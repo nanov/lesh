@@ -302,6 +302,11 @@ struct config {
 	unsigned task_us = 5;    // worker task granularity in the quiesce probe
 	bool tty_as_pipe = false;
 	bool handrolled_async_pipe = false;
+	// Hand-rolled only: time the one-shot with a computed kevent() timeout, the
+	// way libuv does, instead of an EVFILT_TIMER kernel timer object. The two
+	// mechanisms get very different coalescing slack from XNU, so this decides
+	// whether libuv's timer advantage is intrinsic or just a choice of lever.
+	bool kq_timer_poll = false;
 	// libuv only: register the tty and signal fds as streams (uv_tty_t /
 	// uv_pipe_t + uv_read_start) instead of as uv_poll_t readiness watchers.
 	bool uv_stream = false;

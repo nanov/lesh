@@ -33,6 +33,7 @@ public:
 		state_ = &st;
 		fds_ = &fds;
 		async_via_pipe_ = cfg.handrolled_async_pipe;
+		timer_via_poll_ = cfg.kq_timer_poll;
 		timer_ms_ = cfg.timer_ms;
 
 		kq_ = ::kqueue();
@@ -136,6 +137,12 @@ public:
 	// heap that sets the poll timeout. Measuring overshoot against the same
 	// deadline is the only way to compare them without picking a favourite.
 	void arm_timer_once(unsigned ms) {
+		if (timer_via_poll_) {
+			// libuv's mechanism: keep the deadline in userspace and let it
+			// shorten the poll timeout. Loop-thread only, so a plain member.
+			poll_deadline_ns_ = now_ns() + static_cast<uint64_t>(ms) * 1000000ull;
+			return;
+		}
 		struct kevent ch;
 		EV_SET(&ch, kOneShotIdent, EVFILT_TIMER, EV_ADD | EV_ENABLE | EV_ONESHOT, 0, ms,
 		       tag(wake_kind::timer));
@@ -157,8 +164,33 @@ private:
 	}
 
 	void turn(const timespec* ts) {
+		timespec computed;
+		if (timer_via_poll_ && poll_deadline_ns_ != 0) {
+			const uint64_t now = now_ns();
+			uint64_t rem = poll_deadline_ns_ > now ? poll_deadline_ns_ - now : 0;
+			// A caller-supplied timeout still wins if it is shorter, so
+			// poll_nowait stays non-blocking in this mode too.
+			if (ts != nullptr) {
+				const uint64_t given =
+					static_cast<uint64_t>(ts->tv_sec) * 1000000000ull +
+					static_cast<uint64_t>(ts->tv_nsec);
+				if (given < rem)
+					rem = given;
+			}
+			computed.tv_sec = static_cast<time_t>(rem / 1000000000ull);
+			computed.tv_nsec = static_cast<long>(rem % 1000000000ull);
+			ts = &computed;
+		}
 		struct kevent evs[8];
 		const int n = ::kevent(kq_, nullptr, 0, evs, 8, ts);
+		if (timer_via_poll_ && poll_deadline_ns_ != 0) {
+			const uint64_t t = now_ns();
+			if (t >= poll_deadline_ns_) {
+				poll_deadline_ns_ = 0;
+				if (state_->timer_deadline_ns.load(std::memory_order_acquire) != 0)
+					state_->publish(wake_kind::timer, t);
+			}
+		}
 		if (n <= 0)
 			return;
 		const uint64_t t = now_ns();
@@ -220,6 +252,8 @@ private:
 	int async_read_ = -1;
 	int async_write_ = -1;
 	bool async_via_pipe_ = false;
+	bool timer_via_poll_ = false;
+	uint64_t poll_deadline_ns_ = 0; // loop thread only
 	unsigned timer_ms_ = 1;
 	std::atomic<bool> stop_{false};
 };

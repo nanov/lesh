@@ -523,7 +523,8 @@ bool arg_num(const char* a, const char* key, size_t& out) {
 void usage() {
 	std::printf(
 		"usage: lesh_bench_loop [options]\n"
-		"  --probe=dispatch|quiesce|threads|all   (default all)\n"
+		"  --probe=dispatch|wake|timer|iter|quiesce|threads|all   (default all)\n"
+		"                dispatch = wake + timer + iter\n"
 		"  --backend=uv|kqueue|both               (default both)\n"
 		"  --samples=N   wake-latency samples per row     (default 20000)\n"
 		"  --warmup=N    discarded samples per row        (default 2000)\n"
@@ -582,6 +583,8 @@ int main(int argc, char** argv) {
 			cfg.handrolled_async_pipe = true;
 		else if (std::strcmp(a, "--uv-stream") == 0)
 			cfg.uv_stream = true;
+		else if (std::strcmp(a, "--kq-timer-poll") == 0)
+			cfg.kq_timer_poll = true;
 		else {
 			usage();
 			return a[0] == '-' && std::strcmp(a, "--help") != 0 ? 2 : 0;
@@ -604,7 +607,9 @@ int main(int argc, char** argv) {
 	spin_warmup(300);
 	clock_overhead(cfg);
 
-	if (probe == "all" || probe == "dispatch") {
+	const bool all = probe == "all" || probe == "dispatch";
+
+	if (all || probe == "wake") {
 		row_header("dispatch: wake-to-callback latency, ns (fd set: pty, self-pipe, wakeup, timer)");
 		if (want_kq)
 			probe_wake<kqueue_loop>(cfg, "kqueue");
@@ -620,13 +625,28 @@ int main(int argc, char** argv) {
 			s.uv_stream = true;
 			probe_wake<uv_loop_backend>(s, "libuv-stream", true);
 		}
+	}
 
+	// Separately selectable, because the timer row is the one that wants
+	// sweeping: a fixed offset and a coalescing window look identical at a
+	// single deadline and completely different across several.
+	if (all || probe == "timer") {
 		row_header("dispatch: timer lateness against the requested deadline (arm + N ms), ns");
 		if (want_kq)
-			probe_timer<kqueue_loop>(cfg, "kqueue");
+			probe_timer<kqueue_loop>(cfg, "kqueue(EVFILT_TIMER)");
+		if (want_kq) {
+			// The same hand-rolled loop timing its one-shot the way libuv does.
+			// If this row tracks libuv rather than EVFILT_TIMER, the timer gap
+			// is a choice of kernel lever and not a property of either loop.
+			config t = cfg;
+			t.kq_timer_poll = true;
+			probe_timer<kqueue_loop>(t, "kqueue(poll-timeout)");
+		}
 		if (want_uv)
 			probe_timer<uv_loop_backend>(cfg, "libuv-poll");
+	}
 
+	if (all || probe == "iter") {
 		iteration_header();
 		probe_syscall_floor(cfg);
 		probe_poke_baseline(cfg);
