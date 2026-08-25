@@ -93,35 +93,69 @@ uint64_t one_wake_sample(probe_state& st, Poke&& poke) {
 	return t1 > t0 ? t1 - t0 : 0;
 }
 
+// `in_hand`, when supplied, collects the SAME samples measured to a later
+// instant: wake -> libuv's read callback, i.e. bytes actually delivered. It is
+// only meaningful under the stream spelling; on every other path the gap is
+// zero and the two series are identical.
 template <typename Poke>
-stats measure_wake(probe_state& st, const config& cfg, Poke&& poke) {
+stats measure_wake(probe_state& st, const config& cfg, Poke&& poke,
+                   std::vector<uint64_t>* in_hand = nullptr) {
 	for (size_t i = 0; i < cfg.warmup; ++i)
 		(void)one_wake_sample(st, poke);
 	std::vector<uint64_t> samples;
 	samples.reserve(cfg.samples);
-	for (size_t i = 0; i < cfg.samples; ++i)
-		samples.push_back(one_wake_sample(st, poke));
+	if (in_hand)
+		in_hand->reserve(cfg.samples);
+	for (size_t i = 0; i < cfg.samples; ++i) {
+		const uint64_t s = one_wake_sample(st, poke);
+		samples.push_back(s);
+		if (in_hand)
+			in_hand->push_back(s + st.stream_gap_ns.load(std::memory_order_relaxed));
+	}
 	return summarize(samples);
 }
 
 // --------------------------------------------------------------------------
 // Probe 1a: wake-to-callback latency, for the three wake sources leshper has.
 // --------------------------------------------------------------------------
+// `stream_rows` adds, for each fd-backed source, a second row measured to the
+// instant libuv handed over the bytes. Readiness and read-completion are not the
+// same instant, and quoting one path's readiness against another's data-in-hand
+// is exactly the artifact #115 warns about - so both are printed and neither is
+// called "the" number.
 template <typename Backend>
-void probe_wake(const config& cfg, const char* label) {
+void probe_wake(const config& cfg, const char* label, bool stream_rows = false) {
 	running_loop<Backend> rl(cfg);
 	if (!rl.ok) {
-		std::printf("  %-30s FAILED to open\n", label);
+		std::printf("  %-36s FAILED to open\n", label);
 		return;
 	}
 	char row[96];
+	const bool pty = rl.fds.tty_is_pty;
 
-	std::snprintf(row, sizeof row, "%s / tty %s", label, rl.fds.tty_is_pty ? "(pty)" : "(pipe)");
-	print_row(row, measure_wake(rl.st, cfg, [&] { rl.fds.poke_tty(); }));
-
-	std::snprintf(row, sizeof row, "%s / signal self-pipe", label);
-	print_row(row, measure_wake(rl.st, cfg, [&] { rl.fds.poke_sig(); }));
-
+	{
+		std::vector<uint64_t> in_hand;
+		std::snprintf(row, sizeof row, "%s / tty %s", label, pty ? "(pty)" : "(pipe)");
+		print_row(row, measure_wake(rl.st, cfg, [&] { rl.fds.poke_tty(); },
+		                            stream_rows ? &in_hand : nullptr));
+		if (stream_rows) {
+			std::snprintf(row, sizeof row, "%s / tty, data in hand", label);
+			print_row(row, summarize(in_hand));
+		}
+	}
+	{
+		std::vector<uint64_t> in_hand;
+		std::snprintf(row, sizeof row, "%s / signal self-pipe", label);
+		print_row(row, measure_wake(rl.st, cfg, [&] { rl.fds.poke_sig(); },
+		                            stream_rows ? &in_hand : nullptr));
+		if (stream_rows) {
+			std::snprintf(row, sizeof row, "%s / signal, data in hand", label);
+			print_row(row, summarize(in_hand));
+		}
+	}
+	// The wakeup is a uv_async_t in both libuv spellings, so this row is a
+	// control: it should match the uv_poll_t run. If it does not, the harness
+	// moved, not the loop.
 	std::snprintf(row, sizeof row, "%s / worker wakeup", label);
 	print_row(row, measure_wake(rl.st, cfg, [&] { rl.backend.wake_async(); }));
 }
@@ -148,7 +182,7 @@ template <typename Backend>
 void probe_timer(const config& cfg, const char* label) {
 	running_loop<Backend> rl(cfg);
 	if (!rl.ok) {
-		std::printf("  %-30s FAILED to open\n", label);
+		std::printf("  %-36s FAILED to open\n", label);
 		return;
 	}
 	const size_t reps = std::min<size_t>(cfg.samples, 2000);
@@ -174,7 +208,7 @@ void probe_timer(const config& cfg, const char* label) {
 	char row[96];
 	std::snprintf(row, sizeof row, "%s / %ums timer overshoot", label, cfg.timer_ms);
 	print_row(row, summarize(samples));
-	std::printf("  %-30s %8s fired EARLY (before the requested deadline): %zu of %zu\n", "", "",
+	std::printf("  %-36s %8s fired EARLY (before the requested deadline): %zu of %zu\n", "", "",
 	            early, reps);
 }
 
@@ -189,13 +223,13 @@ void probe_timer(const config& cfg, const char* label) {
 // --------------------------------------------------------------------------
 void iteration_header() {
 	std::printf("\ndispatch: per-iteration cost, single-threaded, no handshake\n");
-	std::printf("  %-30s %10s %14s\n", "row", "turns", "ns/turn");
-	std::printf("  %-30s %10s %14s\n", "------------------------------", "----------",
+	std::printf("  %-36s %10s %14s\n", "row", "turns", "ns/turn");
+	std::printf("  %-36s %10s %14s\n", "------------------------------------", "----------",
 	            "--------------");
 }
 
 void iteration_row(const char* label, size_t n, uint64_t elapsed) {
-	std::printf("  %-30s %10zu %14.1f\n", label, n, double(elapsed) / double(n));
+	std::printf("  %-36s %10zu %14.1f\n", label, n, double(elapsed) / double(n));
 }
 
 // Each loop is run twice and only the second is reported: on this platform the
@@ -219,7 +253,7 @@ void probe_iteration(const config& cfg, const char* label) {
 	fd_set_fixture fds;
 	Backend backend;
 	if (!fds.open_all(cfg.tty_as_pipe) || !backend.open(st, fds, cfg)) {
-		std::printf("  %-30s FAILED to open\n", label);
+		std::printf("  %-36s FAILED to open\n", label);
 		return;
 	}
 
@@ -346,7 +380,7 @@ template <typename Backend>
 void probe_quiesce(const config& cfg, const char* label) {
 	running_loop<Backend> rl(cfg);
 	if (!rl.ok) {
-		std::printf("  %-30s FAILED to open\n", label);
+		std::printf("  %-36s FAILED to open\n", label);
 		return;
 	}
 	worker_pool pool;
@@ -499,7 +533,11 @@ void usage() {
 		"  --timer-ms=N  one-shot timer deadline          (default 1)\n"
 		"  --task-us=N   worker task granularity          (default 5)\n"
 		"  --tty-as-pipe use a pipe instead of a real pty for the tty fd\n"
-		"  --async-pipe  hand-rolled wakeup via self-pipe as well as EVFILT_USER\n");
+		"  --async-pipe  hand-rolled wakeup via self-pipe as well as EVFILT_USER\n"
+		"  --uv-stream   libuv reads the tty and signal fds with uv_read_start\n"
+		"                (uv_tty_t / uv_pipe_t) instead of uv_poll_t readiness.\n"
+		"                The dispatch probe runs BOTH spellings regardless; this\n"
+		"                flag forces the stream shape for the other probes too.\n");
 }
 
 } // namespace
@@ -509,6 +547,9 @@ int main(int argc, char** argv) {
 	using namespace lesh::bench_loop;
 
 	pin_qos();
+	// Line-buffered even when redirected: an official run takes minutes, and
+	// rows already measured should survive whatever happens to the rest.
+	::setvbuf(stdout, nullptr, _IOLBF, 0);
 
 	config cfg;
 	std::string probe = "all";
@@ -539,6 +580,8 @@ int main(int argc, char** argv) {
 			cfg.tty_as_pipe = true;
 		else if (std::strcmp(a, "--async-pipe") == 0)
 			cfg.handrolled_async_pipe = true;
+		else if (std::strcmp(a, "--uv-stream") == 0)
+			cfg.uv_stream = true;
 		else {
 			usage();
 			return a[0] == '-' && std::strcmp(a, "--help") != 0 ? 2 : 0;
@@ -571,13 +614,18 @@ int main(int argc, char** argv) {
 			probe_wake<kqueue_loop>(alt, "kqueue(pipe-wake)");
 		}
 		if (want_uv)
-			probe_wake<uv_loop_backend>(cfg, "libuv");
+			probe_wake<uv_loop_backend>(cfg, "libuv-poll");
+		if (want_uv) {
+			config s = cfg;
+			s.uv_stream = true;
+			probe_wake<uv_loop_backend>(s, "libuv-stream", true);
+		}
 
 		row_header("dispatch: timer lateness against the requested deadline (arm + N ms), ns");
 		if (want_kq)
 			probe_timer<kqueue_loop>(cfg, "kqueue");
 		if (want_uv)
-			probe_timer<uv_loop_backend>(cfg, "libuv");
+			probe_timer<uv_loop_backend>(cfg, "libuv-poll");
 
 		iteration_header();
 		probe_syscall_floor(cfg);
@@ -585,7 +633,7 @@ int main(int argc, char** argv) {
 		if (want_kq)
 			probe_iteration<kqueue_loop>(cfg, "kqueue");
 		if (want_uv)
-			probe_iteration<uv_loop_backend>(cfg, "libuv");
+			probe_iteration<uv_loop_backend>(cfg, "libuv-poll");
 	}
 
 	if (probe == "all" || probe == "quiesce") {
@@ -593,7 +641,7 @@ int main(int argc, char** argv) {
 		if (want_kq)
 			probe_quiesce<kqueue_loop>(cfg, "kqueue");
 		if (want_uv)
-			probe_quiesce<uv_loop_backend>(cfg, "libuv");
+			probe_quiesce<uv_loop_backend>(cfg, "libuv-poll");
 	}
 
 	if (probe == "all" || probe == "threads")

@@ -122,15 +122,15 @@ inline stats summarize(std::vector<uint64_t>& samples) {
 
 inline void row_header(const char* title) {
 	std::printf("\n%s\n", title);
-	std::printf("  %-30s %8s %9s %9s %9s %9s %9s\n",
+	std::printf("  %-36s %8s %9s %9s %9s %9s %9s\n",
 	            "row", "n", "min", "p50", "p90", "p99", "max");
-	std::printf("  %-30s %8s %9s %9s %9s %9s %9s\n",
-	            "------------------------------", "--------", "---------",
+	std::printf("  %-36s %8s %9s %9s %9s %9s %9s\n",
+	            "------------------------------------", "--------", "---------",
 	            "---------", "---------", "---------", "---------");
 }
 
 inline void print_row(const char* label, const stats& s) {
-	std::printf("  %-30s %8llu %9.0f %9.0f %9.0f %9.0f %9.0f\n", label,
+	std::printf("  %-36s %8llu %9.0f %9.0f %9.0f %9.0f %9.0f\n", label,
 	            static_cast<unsigned long long>(s.n), s.min, s.p50, s.p90, s.p99, s.max);
 }
 
@@ -160,7 +160,15 @@ struct probe_state {
 	std::atomic<bool> park_requested{false};
 	std::atomic<bool> loop_parked{false};
 
+	// Stream spelling only (uv_read_start): how long libuv spent between
+	// noticing the fd was readable and handing us the bytes - its alloc
+	// callback, its read(2), and its stream bookkeeping. Zero on every other
+	// path, which is why it is reset per sample rather than left to leak into
+	// the async row.
+	std::atomic<uint64_t> stream_gap_ns{0};
+
 	void arm_expectation() {
+		stream_gap_ns.store(0, std::memory_order_relaxed);
 		fired.store(static_cast<int>(wake_kind::none), std::memory_order_release);
 	}
 
@@ -294,6 +302,9 @@ struct config {
 	unsigned task_us = 5;    // worker task granularity in the quiesce probe
 	bool tty_as_pipe = false;
 	bool handrolled_async_pipe = false;
+	// libuv only: register the tty and signal fds as streams (uv_tty_t /
+	// uv_pipe_t + uv_read_start) instead of as uv_poll_t readiness watchers.
+	bool uv_stream = false;
 };
 
 } // namespace lesh::bench_loop
