@@ -13,3 +13,6 @@
 [submodule "include/lua"]
 	path = include/lua
 	url = https://github.com/lua/lua
+[submodule "include/libuv"]
+	path = include/libuv
+	url = https://github.com/libuv/libuv
