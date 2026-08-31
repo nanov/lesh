@@ -342,6 +342,146 @@ TEST_F(LeshniciUtilitiesTest, CatCarriesBytesThatAreNotText) {
 	EXPECT_EQ(capture("cat " + data_file("binary")), payload);
 }
 
+// --- cat's formatting letters (#182) -----------------------------------------
+//
+// TEN LETTERS AND ONE LOOP. Every case below asserts BYTES rather than a shape,
+// because the whole of what these options are is which bytes come out: a `$` one
+// column early, a five-space field instead of six, or an `M-` that swallowed the
+// tab it should have left alone are all silent until something downstream cuts on
+// a column. The expectations were read off coreutils' `cat.c` and are what GNU
+// `cat` writes for the same input.
+
+TEST_F(LeshniciUtilitiesTest, CatMinusNNumbersEveryLineInASixWideField) {
+	write_file("three", "a\n\nb\n");
+	EXPECT_EQ(capture("cat -n " + data_file("three")),
+	          "     1\ta\n     2\t\n     3\tb\n")
+		<< "an empty line is a line and -n numbers it";
+	// The last line without a newline is still numbered - it is a line to every
+	// cat that exists - and gets no newline invented for it.
+	write_file("unterminated", "a\nb");
+	EXPECT_EQ(capture("cat -n " + data_file("unterminated")), "     1\ta\n     2\tb");
+}
+
+TEST_F(LeshniciUtilitiesTest, CatMinusBNumbersOnlyTheNonEmptyLinesAndOverridesMinusN) {
+	write_file("three", "a\n\nb\n");
+	const std::string expected = "     1\ta\n\n     2\tb\n";
+	EXPECT_EQ(capture("cat -b " + data_file("three")), expected);
+	// coreutils lets -b win whichever order the two arrive in, and the counter
+	// never advances over the line it did not number.
+	EXPECT_EQ(capture("cat -nb " + data_file("three")), expected);
+	EXPECT_EQ(capture("cat -bn " + data_file("three")), expected);
+}
+
+TEST_F(LeshniciUtilitiesTest, CatMinusEMarksEveryLineEndButInventsNoNewline) {
+	write_file("three", "a\n\nb\n");
+	EXPECT_EQ(capture("cat -E " + data_file("three")), "a$\n$\nb$\n");
+	write_file("unterminated", "a\nb");
+	EXPECT_EQ(capture("cat -E " + data_file("unterminated")), "a$\nb")
+		<< "the $ belongs to a newline, and there is no last newline here";
+}
+
+TEST_F(LeshniciUtilitiesTest, CatMinusTWritesTabsAsCaretI) {
+	write_file("tabbed", "a\tb\n");
+	EXPECT_EQ(capture("cat -T " + data_file("tabbed")), "a^Ib\n");
+	EXPECT_EQ(capture("cat " + data_file("tabbed")), "a\tb\n");
+	// -v ALONE LEAVES THE TAB ALONE. Two letters and only one of them is about
+	// tabs, which is the pair most often got wrong by a reimplementation.
+	EXPECT_EQ(capture("cat -v " + data_file("tabbed")), "a\tb\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, CatMinusVWritesTheNonPrintingBytesIncludingTheHighHalf) {
+	std::string payload;
+	payload.push_back('\x01');  // a control: ^A
+	payload.push_back('\x7f');  // DEL: ^?
+	payload.push_back('\x80');  // the low end of the high half: M-^@
+	payload.push_back('\xe9');  // a printable one, meta: M-i
+	payload.push_back('\xff');  // the top: M-^?
+	payload.push_back('\n');
+	write_file("odd", payload);
+	EXPECT_EQ(capture("cat -v " + data_file("odd")), "^A^?M-^@M-iM-^?\n");
+	// Without the letter the bytes are carried whole, which is what the fast path
+	// has always done and what a pipe of a tarball depends on.
+	EXPECT_EQ(capture("cat " + data_file("odd")), payload);
+}
+
+TEST_F(LeshniciUtilitiesTest, CatTheThreeAliasesAreExactlyTheirExpansions) {
+	std::string payload = "a\tb";
+	payload.push_back('\xe9');
+	payload.push_back('\n');
+	write_file("mixed", payload);
+	const std::string via_A = capture("cat -A " + data_file("mixed"));
+	EXPECT_EQ(via_A, "a^IbM-i$\n");
+	EXPECT_EQ(capture("cat -vET " + data_file("mixed")), via_A);
+	const std::string via_e = capture("cat -e " + data_file("mixed"));
+	EXPECT_EQ(via_e, "a\tbM-i$\n");
+	EXPECT_EQ(capture("cat -vE " + data_file("mixed")), via_e);
+	const std::string via_t = capture("cat -t " + data_file("mixed"));
+	EXPECT_EQ(via_t, "a^IbM-i\n");
+	EXPECT_EQ(capture("cat -vT " + data_file("mixed")), via_t);
+}
+
+TEST_F(LeshniciUtilitiesTest, CatMinusSKeepsOneOfEachRunOfEmptyLines) {
+	write_file("gappy", "\n\n\na\n\n\n\n\nb\n");
+	EXPECT_EQ(capture("cat -s " + data_file("gappy")), "\na\n\nb\n")
+		<< "a leading run squeezes like any other";
+	// A SQUEEZED LINE IS GONE WHOLE: it takes its number and its $ with it, so
+	// the counter never advances over one.
+	EXPECT_EQ(capture("cat -ns " + data_file("gappy")),
+	          "     1\t\n     2\ta\n     3\t\n     4\tb\n");
+	EXPECT_EQ(capture("cat -sE " + data_file("gappy")), "$\na$\n$\nb$\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, CatMinusSSqueezesARunThatStraddlesTheReadBuffer) {
+	// THE 64 KiB BOUNDARY IS THE ONE PLACE THE SQUEEZE STATE CAN BE LOST. The run
+	// of empty lines below begins five bytes before the first read ends and
+	// finishes fifteen bytes into the second, so an implementation that resets its
+	// counter per block writes two empty lines here and one everywhere else.
+	constexpr std::size_t block = 64 * 1024;
+	std::string content(block - 6, 'x');
+	content.push_back('\n');           // the block ends five bytes into the run
+	content.append(20, '\n');
+	content.append("end\n");
+	ASSERT_GT(content.size(), block);
+	write_file("straddle", content);
+
+	std::string expected(block - 6, 'x');
+	expected.append("\n\nend\n");
+	EXPECT_EQ(capture("cat -s " + data_file("straddle")), expected);
+}
+
+TEST_F(LeshniciUtilitiesTest, CatMinusUIsAcceptedAndChangesNothing) {
+	write_file("one", "first\n");
+	// POSIX's only letter, and the one with no observable effect: the output is
+	// stdio's either way, because the executor's flush around a builtin is what
+	// keeps it in order with echo's.
+	EXPECT_EQ(capture("cat -u " + data_file("one")), "first\n");
+	EXPECT_EQ(capture("cat -un " + data_file("one")), "     1\tfirst\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, CatFormatsAcrossOperandsAsOneStream) {
+	write_file("one", "a\n\n");
+	write_file("two", "\nb\n");
+	// The counter runs straight through, exactly as `cat -n a b` does everywhere.
+	EXPECT_EQ(capture("cat -n " + data_file("one") + " " + data_file("two")),
+	          "     1\ta\n     2\t\n     3\t\n     4\tb\n");
+	// And so does the squeeze: the empty line ending `one` and the one starting
+	// `two` are a run of two, because cat concatenates streams.
+	EXPECT_EQ(capture("cat -s " + data_file("one") + " " + data_file("two")), "a\n\nb\n");
+	// A line one operand left unterminated is finished by the next one's bytes.
+	write_file("half", "a");
+	EXPECT_EQ(capture("cat -E " + data_file("half") + " " + data_file("two")), "a$\nb$\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, CatStillRefusesALetterItDoesNotHave) {
+	// Ten letters is not every letter, and the honest answer to the eleventh is
+	// still a usage error rather than a file called `-Z`.
+	EXPECT_EQ(run("cat -Z 2>/dev/null"), 2);
+	EXPECT_EQ(capture("cat -Z 2>/dev/null; echo reached"), "reached\n");
+	write_file("dash", "kept\n");
+	EXPECT_EQ(capture("cat -- " + data_file("dash")), "kept\n")
+		<< "-- still ends the options";
+}
+
 TEST_F(LeshniciUtilitiesTest, HeadTakesTenLinesByDefaultAndCountWithMinusN) {
 	std::string twelve;
 	for (int i = 1; i <= 12; ++i)

@@ -24,8 +24,11 @@
 // existed.
 //
 // THE FOUR ARE `ls`, `cat`, `head` AND `tail`, and their surface is deliberately
-// small: `-a -l -1` for `ls`, no options for `cat`, `-n N` for `head` and `tail`.
-// Anything wider is a later ticket rather than a guess made here.
+// small: `-a -l -1` for `ls`, `-n N` for `head` and `tail`. `cat` is the one that
+// has grown past its first shape - #182 gave it coreutils' whole set,
+// `-A -b -e -E -n -s -t -T -u -v`, because those ten are what people type and a
+// subset would be a second thing to remember. Anything wider than these is a
+// later ticket rather than a guess made here.
 
 #include "runtime/builtins.h"
 #include "runtime/shell_state.h"
@@ -35,7 +38,9 @@ namespace lesh::leshnici::coreutils {
 // `ls [-a] [-l] [-1] [file...]`. Operands are paths and default to `.`.
 [[nodiscard]] runtime::builtin_result builtin_ls(runtime::shell_state& state, char** argv);
 
-// `cat [file...]`. No options; `-` is standard input, and so is no operand.
+// `cat [-AbeEnstTuv] [file...]`. coreutils' ten letters (#182); `-` is standard
+// input, and so is no operand. With none of them the bytes are copied whole,
+// which is the path a large file still takes.
 [[nodiscard]] runtime::builtin_result builtin_cat(runtime::shell_state& state, char** argv);
 
 // `head [-n count] [file...]`. Ten lines by default; a `==> name <==` header
