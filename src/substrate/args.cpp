@@ -102,6 +102,37 @@ bool convert(std::string_view text, std::uint8_t width, bool is_signed,
 	return true;
 }
 
+// `+5`, `5`, `05` - and NOT `-5`.
+//
+// THE SIGIL COMES OFF THE TEXT HERE rather than in numeric.h, and that division is
+// the same one the whole of that header is built on: what a number MEANS is the
+// caller's. A leading `+` is part of an ordinary signed operand at every other
+// numeric site in the shell and carries no information there; at a count it is the
+// only thing that tells `tail`'s two algorithms apart, so it is lifted into the
+// field before the digits are read and `parse_integer` never sees it.
+//
+// A LEADING `-` IS REFUSED rather than stored. coreutils reads `head -n -5` as
+// "all but the last five" and `tail -n -5` as `tail -n 5` - a second algorithm
+// and a silent reinterpretation - and a `counted` has nowhere to put either, so
+// this returns the row's `invalid argument to option -n` and #178 decides what a
+// minus means when it gets there. `+-5` fails the same way: the sign that is left
+// after the `+` makes the value negative, and the check below catches it.
+bool convert_count(std::string_view text, counted& out) noexcept {
+	bool plus = false;
+	if (!text.empty() && (text[0] == '+' || text[0] == '-')) {
+		if (text[0] == '-')
+			return false;
+		plus = true;
+		text.remove_prefix(1);
+	}
+	const numeric_result read = parse_integer(text, numeric_site::option_argument);
+	if (read.status != numeric_parse::ok || read.value < 0)
+		return false;
+	out.value = read.value;
+	out.plus = plus;
+	return true;
+}
+
 void store_number(std::byte* at, std::uint64_t bits, std::uint8_t width) noexcept {
 	switch (width) {
 	case 1: store<std::uint8_t>(at, static_cast<std::uint8_t>(bits)); break;
@@ -145,6 +176,18 @@ error apply(const option& row, void* into, bool plus, const char* argument) noex
 		if (!convert(std::string_view{argument}, row.width, row.is_signed, bits))
 			return error{error_kind::invalid_argument, row.letter};
 		store_number(at, bits, row.width);
+		break;
+	}
+	case setter::store_count: {
+		// WHOLE, AND THROUGH THE ROW'S OWN LETTER. `counted` is args' own type, so
+		// unlike an integral field there is no width to erase and no byte order to
+		// stay out of - the store is the object. The letter is what makes two rows
+		// sharing one count last-one-wins for the UNIT as well as the number.
+		counted written;
+		if (!convert_count(std::string_view{argument}, written))
+			return error{error_kind::invalid_argument, row.letter};
+		written.letter = row.letter;
+		store<counted>(at, written);
 		break;
 	}
 	}

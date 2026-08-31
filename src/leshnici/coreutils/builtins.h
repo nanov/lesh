@@ -24,8 +24,9 @@
 // existed.
 //
 // THE FOUR ARE `ls`, `cat`, `head` AND `tail`, and their surface is deliberately
-// small: `-a -l -1` for `ls`, `-n N` for `head` and `tail`. `cat` is the one that
-// has grown past its first shape - #182 gave it coreutils' whole set,
+// small: `-a -l -1` for `ls`, and POSIX XCU's `-c` and `-n` for `head` and
+// `tail` - the counts `tail` may spell `+N` (#177). `cat` is the one that has
+// grown past its first shape - #182 gave it coreutils' whole set,
 // `-A -b -e -E -n -s -t -T -u -v`, because those ten are what people type and a
 // subset would be a second thing to remember. Anything wider than these is a
 // later ticket rather than a guess made here.
@@ -43,12 +44,15 @@ namespace lesh::leshnici::coreutils {
 // which is the path a large file still takes.
 [[nodiscard]] runtime::builtin_result builtin_cat(runtime::shell_state& state, char** argv);
 
-// `head [-n count] [file...]`. Ten lines by default; a `==> name <==` header
-// before each file when there is more than one operand, which is what POSIX
-// specifies and what `tail` below does too.
+// `head [-c count] [-n count] [file...]`. Ten lines by default, and the last of
+// `-c`/`-n` says which unit the count is in; a `==> name <==` header before each
+// file when there is more than one operand, which is what POSIX specifies and
+// what `tail` below does too.
 [[nodiscard]] runtime::builtin_result builtin_head(runtime::shell_state& state, char** argv);
 
-// `tail [-n count] [file...]`. The last ten lines by default.
+// `tail [-c count] [-n count] [file...]`. The last ten lines by default; a count
+// spelled `+count` measures from the START instead - line or byte `count` to the
+// end of the input.
 [[nodiscard]] runtime::builtin_result builtin_tail(runtime::shell_state& state, char** argv);
 
 } // namespace lesh::leshnici::coreutils

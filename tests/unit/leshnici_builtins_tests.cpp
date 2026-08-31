@@ -518,7 +518,48 @@ TEST_F(LeshniciUtilitiesTest, HeadRefusesACountItWillNotImplement) {
 	EXPECT_EQ(run("head -n -3 2>/dev/null"), 2)
 		<< "coreutils reads a negative count as `all but the last N`, which is a "
 		<< "second algorithm; refusing beats guessing";
+	EXPECT_EQ(run("head -c -3 2>/dev/null"), 2);
 	EXPECT_EQ(run("head -n 2>/dev/null"), 2);
+	EXPECT_EQ(run("head -c 2>/dev/null"), 2);
+}
+
+TEST_F(LeshniciUtilitiesTest, HeadTakesBytesWithMinusC) {
+	// Bytes, not lines: the count stops mid-line and takes the newline with it when
+	// it happens to land on one. A NUL and a line longer than the buffer are not
+	// special, because nothing here builds a line.
+	write_file("five", "1\n2\n3\n4\n5\n");
+	EXPECT_EQ(capture("head -c 3 " + data_file("five")), "1\n2");
+	EXPECT_EQ(capture("head -c 0 " + data_file("five")), "");
+	EXPECT_EQ(capture("head -c 99 " + data_file("five")), "1\n2\n3\n4\n5\n")
+		<< "a count past the end is the whole file, not an error";
+	EXPECT_EQ(capture("cat " + data_file("five") + " | head -c 3"), "1\n2")
+		<< "a pipe and a file take the same path: there is nothing to seek";
+	EXPECT_EQ(capture("head -c +3 " + data_file("five")), "1\n2")
+		<< "the + sigil names a position from the START, and head already starts "
+		<< "there, so +3 and 3 are one request";
+}
+
+TEST_F(LeshniciUtilitiesTest, HeadMinusCLeavesTheRestOfASharedDescriptorAlone) {
+	// The reason `head_bytes` asks `read` for `remaining` rather than for the whole
+	// 64 KiB buffer. `{ head -c 3; cat; }` is a shell idiom, and a builtin that
+	// over-read would swallow the other seven bytes into a buffer `cat` cannot see -
+	// which is the same answer this assertion gets from /bin/sh.
+	write_file("five", "1\n2\n3\n4\n5\n");
+	EXPECT_EQ(capture("{ head -c 3; cat; } < " + data_file("five")), "1\n2\n3\n4\n5\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, TheLastOfMinusCAndMinusNSaysWhichUnitTheCountIsIn) {
+	// One field, two letters, and the second store wins - `cd`'s -L/-P property
+	// carried up to a count. GNU's head answers these two the same way; BSD's
+	// refuses the combination, which would need an error kind meaning neither
+	// "unknown option" nor "invalid argument".
+	write_file("five", "1\n2\n3\n4\n5\n");
+	EXPECT_EQ(capture("head -c 5 -n 2 " + data_file("five")), "1\n2\n");
+	EXPECT_EQ(capture("head -n 2 -c 5 " + data_file("five")), "1\n2\n3");
+	EXPECT_EQ(capture("tail -c 5 -n 2 " + data_file("five")), "4\n5\n");
+	EXPECT_EQ(capture("tail -n 2 -c 5 " + data_file("five")), "\n4\n5\n")
+		<< "five BYTES of a ten-byte file starts inside the newline that ends line "
+		<< "three, which is exactly how a byte count differs from a line count";
 }
 
 TEST_F(LeshniciUtilitiesTest, TailTakesTheLastTenLinesOfASeekableFile) {
@@ -589,6 +630,90 @@ TEST_F(LeshniciUtilitiesTest, TailHeadsEachFileOnlyWhenMoreThanOneWasAsked) {
 TEST_F(LeshniciUtilitiesTest, TailReportsAFileItCannotOpen) {
 	EXPECT_EQ(run("tail " + data_file("gone") + " 2>/dev/null"), 1);
 	EXPECT_EQ(run("tail -n -1 2>/dev/null"), 2);
+	EXPECT_EQ(run("tail -c -1 2>/dev/null"), 2);
+	EXPECT_EQ(run("tail -c abc 2>/dev/null"), 2);
+}
+
+TEST_F(LeshniciUtilitiesTest, TailFromLineNWithAPlusCount) {
+	// `-n +N` reads the OTHER END of the file, and it reads it FORWARD - so a file
+	// and a pipe take the same path and there is no backward scan to get wrong. The
+	// pair below is the same disagreement-catcher the ring cases are.
+	std::string five;
+	for (int i = 1; i <= 5; ++i)
+		five += std::to_string(i) + "\n";
+	write_file("five", five);
+	EXPECT_EQ(capture("tail -n +2 " + data_file("five")), "2\n3\n4\n5\n");
+	EXPECT_EQ(capture("cat " + data_file("five") + " | tail -n +2"), "2\n3\n4\n5\n");
+	EXPECT_EQ(capture("tail -n +1 " + data_file("five")), five);
+	EXPECT_EQ(capture("tail -n +0 " + data_file("five")), five)
+		<< "line one has nothing before it, so +0 is +1 rather than an error";
+	EXPECT_EQ(capture("tail -n +5 " + data_file("five")), "5\n");
+
+	// A LINE WITH NO NEWLINE IS STILL A LINE, at this end as well as the other.
+	write_file("unterminated", "a\nb\nc");
+	EXPECT_EQ(capture("tail -n +2 " + data_file("unterminated")), "b\nc");
+	EXPECT_EQ(capture("cat " + data_file("unterminated") + " | tail -n +2"), "b\nc");
+	EXPECT_EQ(capture("tail -n +3 " + data_file("unterminated")), "c");
+}
+
+TEST_F(LeshniciUtilitiesTest, TailFromAPositionPastTheEndWritesNothingAndSucceeds) {
+	// Not an error: asking for line 99 of a five-line file is a well-formed request
+	// whose answer is empty, which is what every tail there is says and what the
+	// skip loop running out of input already does.
+	write_file("five", "1\n2\n3\n4\n5\n");
+	EXPECT_EQ(capture("tail -n +99 " + data_file("five")), "");
+	EXPECT_EQ(run("tail -n +99 " + data_file("five")), 0);
+	EXPECT_EQ(capture("cat " + data_file("five") + " | tail -n +99"), "");
+	EXPECT_EQ(capture("tail -c +99 " + data_file("five")), "");
+	EXPECT_EQ(run("tail -c +99 " + data_file("five")), 0);
+	EXPECT_EQ(capture("cat " + data_file("five") + " | tail -c +99"), "");
+}
+
+TEST_F(LeshniciUtilitiesTest, TailTakesTheLastBytesWithMinusC) {
+	// The seekable answer is one subtraction, the pipe's is a ring, and the pair has
+	// to agree - the same argument the line cases make, one level down.
+	write_file("five", "1\n2\n3\n4\n5\n");
+	EXPECT_EQ(capture("tail -c 3 " + data_file("five")), "\n5\n");
+	EXPECT_EQ(capture("cat " + data_file("five") + " | tail -c 3"), "\n5\n");
+	EXPECT_EQ(capture("tail -c 0 " + data_file("five")), "");
+	EXPECT_EQ(capture("cat " + data_file("five") + " | tail -c 0"), "");
+	EXPECT_EQ(capture("tail -c 99 " + data_file("five")), "1\n2\n3\n4\n5\n")
+		<< "a count longer than the file is the whole file, from offset zero";
+	EXPECT_EQ(capture("cat " + data_file("five") + " | tail -c 99"), "1\n2\n3\n4\n5\n");
+
+	write_file("unterminated", "a\nb\nc");
+	EXPECT_EQ(capture("tail -c 2 " + data_file("unterminated")), "\nc");
+	EXPECT_EQ(capture("cat " + data_file("unterminated") + " | tail -c 2"), "\nc")
+		<< "bytes have no terminator, so the last-newline rule the line scan needs "
+		<< "has nothing to do here";
+}
+
+TEST_F(LeshniciUtilitiesTest, TailFromByteNWithAPlusCount) {
+	write_file("five", "1\n2\n3\n4\n5\n");
+	// `+N` IS ONE-BASED: byte 3 of `1\n2\n3\n4\n5\n` is the `2`.
+	EXPECT_EQ(capture("tail -c +3 " + data_file("five")), "2\n3\n4\n5\n");
+	EXPECT_EQ(capture("cat " + data_file("five") + " | tail -c +3"), "2\n3\n4\n5\n");
+	EXPECT_EQ(capture("tail -c +1 " + data_file("five")), "1\n2\n3\n4\n5\n");
+	EXPECT_EQ(capture("tail -c +0 " + data_file("five")), "1\n2\n3\n4\n5\n")
+		<< "byte one has nothing before it, so +0 is +1";
+	EXPECT_EQ(capture("tail -c +10 " + data_file("five")), "\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, TailsByteRingWrapsWhenTheCountIsBiggerThanOneRead) {
+	// THE CASE THE RING ARITHMETIC IS FOR. Reads are 64 KiB, so a count below that
+	// is answered by one block and never wraps at all - the modulo, the two-memcpy
+	// split and the `oldest` index only run when the count spans several reads, and
+	// a ring that is wrong there is right everywhere the smaller cases look.
+	std::string big;
+	while (big.size() < 300 * 1024)
+		big += std::to_string(big.size()) + "\n";
+	write_file("big", big);
+	const std::size_t want = 100 * 1024;  // more than one read, less than the file
+	const std::string expected = big.substr(big.size() - want);
+	EXPECT_EQ(capture("tail -c " + std::to_string(want) + " " + data_file("big")), expected);
+	EXPECT_EQ(capture("cat " + data_file("big") + " | tail -c " + std::to_string(want)),
+	          expected)
+		<< "the ring disagreed with the seek";
 }
 
 TEST_F(LeshniciUtilitiesTest, AnExtensionBuiltinInAPipelineStageStillRuns) {
