@@ -162,6 +162,14 @@ inline void report(const char* fmt, ...) {
 // STATUS 2, because that is what a builtin's usage error is here today, and
 // POSIX only requires "greater than zero".
 //
+// EXCEPT FOR A NUMBER, WHICH IS 1 (#178). `head -n 99999999999999999999` and
+// `head -n abc` are not usage errors in coreutils - `head -x` is, and exits
+// through `usage()`, while a number it cannot read exits through `xdectoumax`
+// with EXIT_FAILURE and a wording of its own. A script that tells the two apart
+// gets the same two answers here as it gets from `/usr/bin/head`, which is the
+// whole reason `args::error_kind` grew a third failure rather than reusing
+// `invalid_argument`.
+//
 // An unknown LONG name has no letter to report - `error` is two bytes and holds
 // a character, not a string - so the letter is dropped from the wording rather
 // than printed as a nul. POSIX builtins declare no long names, so only a ported
@@ -181,6 +189,9 @@ inline void report(const char* fmt, ...) {
 	case args::error_kind::invalid_argument:
 		report("%.*s: invalid argument to option -%c", width, name.data(), err.letter);
 		break;
+	case args::error_kind::invalid_number:
+		report("%.*s: invalid number to option -%c", width, name.data(), err.letter);
+		return 1;
 	case args::error_kind::none:
 		break;
 	}

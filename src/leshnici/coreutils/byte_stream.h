@@ -72,6 +72,28 @@ inline constexpr std::size_t kIoBufferSize = 64 * 1024;
 	}
 }
 
+// FROM WHEREVER THE DESCRIPTOR IS TO THE END OF IT. Three of `tail`'s four
+// algorithms and two of `head`'s are only different ways of deciding where to
+// START; this is the half they then share, written once for the reason the header
+// comment gives.
+[[nodiscard]] inline bool copy_to_end(int fd, std::string_view utility, const char* name) {
+	char* const buffer = io_buffer();
+	for (;;) {
+		const ssize_t got = read_some(fd, buffer, kIoBufferSize);
+		if (got == 0)
+			return true;
+		const int width = static_cast<int>(utility.size());
+		if (got < 0) {
+			runtime::report("%.*s: %s: %s", width, utility.data(), name, std::strerror(errno));
+			return false;
+		}
+		if (!write_all(buffer, static_cast<std::size_t>(got))) {
+			runtime::report("%.*s: %s", width, utility.data(), std::strerror(errno));
+			return false;
+		}
+	}
+}
+
 // WHAT AN OPERAND OPENS. POSIX gives `cat`, `head` and `tail` the same two
 // rules - no operand means standard input, and a lone `-` means it too - so the
 // three of them read one function rather than three copies of one `if`.

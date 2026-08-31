@@ -1,6 +1,7 @@
 #include "leshnici/coreutils/builtins.h"
 
 #include "leshnici/coreutils/byte_stream.h"
+#include "leshnici/coreutils/head_tail.h"
 #include "runtime/diagnostic.h"
 #include "substrate/args.h"
 
@@ -22,117 +23,85 @@ namespace {
 //
 // `-n` and `-c` write the SAME field, so the UNIT is whichever letter wrote it
 // last (`tail -c 5 -n 2` is two lines) for the same reason `cd`'s `-L`/`-P` are
-// last-one-wins: the second store overwrites the first. `plus` is the other axis,
-// and it is the one POSIX actually spells out - `tail -n 5` is the last five
+// last-one-wins: the second store overwrites the first. The SIGIL is the other
+// axis, and it is the one POSIX actually spells out - `tail -n 5` is the last five
 // lines while `tail -n +5` is everything from line five on, which reads the
 // OTHER END of the file. Neither axis is a mode variable this file keeps; both
 // arrive on the count.
 //
-// `store_count` refuses `tail -n -5` before this file sees it. coreutils reads it
-// as `tail -n 5`, silently, which is exactly the kind of reinterpretation a script
-// cannot see going wrong; #178 decides what a minus means.
+// A MINUS IS DATA HERE TOO, AND IT CHANGES NOTHING (#178). #177 refused
+// `tail -n -5` rather than guess; coreutils accepts it and reads it as `tail -n
+// 5`, because a tail has only one end that a bare count can mean. So the sigil
+// arrives as `sigil::minus` and this file folds it into the plain case - which is
+// a deliberate one-line answer rather than a silent one, and is why `head`'s
+// `-5` is a whole second algorithm while `tail`'s is not.
+//
+// `-q`, `-v` and `-z` are `head`'s, from the same header, for the same reasons.
 struct tail_opts {
 	args::counted count{.value = 10, .letter = 'n'};
+	header_mode headers = header_mode::multiple;
+	char delimiter = '\n';
 };
+
+// `tail -5`, `tail +5`, `tail -5c`, `tail +5l` - `tail.c`'s obsolete form, and the
+// one place a `+` word is an option rather than a file name. See
+// parse_obsolete_count.
+[[nodiscard]] bool tail_obsolete(char** argv, tail_opts& into, args::error& err) noexcept {
+	return parse_obsolete_count(argv, /*admits_plus=*/true, into.count, err);
+}
 
 constexpr auto kTail = args::spec<tail_opts>(
 	args::option{'n', args::field<&tail_opts::count>, args::value("COUNT")}
+		.counting(kCoreutilsCount)
 		.help("write the last COUNT lines, or from line COUNT with +COUNT"),
 	args::option{'c', args::field<&tail_opts::count>, args::value("COUNT")}
-		.help("write the last COUNT bytes, or from byte COUNT with +COUNT"));
+		.counting(kCoreutilsCount)
+		.help("write the last COUNT bytes, or from byte COUNT with +COUNT"),
+	args::option{'q', "quiet", args::field<&tail_opts::headers>, header_mode::never}
+		.also_named("silent")
+		.help("never write the ==> name <== header"),
+	args::option{'v', "verbose", args::field<&tail_opts::headers>, header_mode::always}
+		.help("always write the ==> name <== header"),
+	args::option{'z', "zero-terminated", args::field<&tail_opts::delimiter>, '\0'}
+		.help("lines end with NUL rather than newline"))
+	.leading_numeric<&tail_obsolete>();
 
 // From wherever the descriptor now is, to the end of it. The tail of three of the
 // four algorithms - each of them is only a different way of deciding where to
-// start - so it is written once.
+// start - so it is written once, in `byte_stream.h`, where `head`'s eliding paths
+// reach it too.
 [[nodiscard]] bool copy_rest(int fd, const char* name) {
-	char* const buffer = io_buffer();
-	for (;;) {
-		const ssize_t got = read_some(fd, buffer, kIoBufferSize);
-		if (got == 0)
-			return true;
-		if (got < 0) {
-			runtime::report("tail: %s: %s", name, std::strerror(errno));
-			return false;
-		}
-		if (!write_all(buffer, static_cast<std::size_t>(got))) {
-			runtime::report("tail: %s", std::strerror(errno));
-			return false;
-		}
-	}
+	return copy_to_end(fd, "tail", name);
 }
 
 // THE SEEKABLE CASE: FIND THE START, THEN COPY FORWARD.
 //
 // A file's last N lines are a suffix, and a suffix has an offset. Reading the
 // whole file to find it - which is what a naive `tail` and every line-based one
-// does - is O(file); scanning BACKWARD in 64 KiB blocks counting newlines is
+// does - is O(file); scanning BACKWARD in 64 KiB blocks counting delimiters is
 // O(the answer), so `tail -n 10` of a 4 GB log touches one block instead of
 // 65,536 of them. That difference is the reason this branch exists at all;
 // without it there would be one implementation, the pipe one, and it would be
-// correct and unusable.
-//
-// THE TRAILING NEWLINE IS A TERMINATOR, NOT A LINE. A file ending `...z\n` has
-// its last line `z`, so the search wants N newlines BEFORE that final one, which
-// is why the scan starts one byte earlier when the last byte is `'\n'`. Getting
-// this wrong is the classic off-by-one that makes `tail -n 1` print an empty
-// line, and it is why the two cases are spelled out rather than folded.
+// correct and unusable. The scan itself is `find_last_lines` in `head_tail.h`,
+// because `head -n -N` asks the very same question from the other side (#178).
 //
 // Returns false having reported; `handled` says whether the descriptor turned
 // out to be seekable at all, so the caller can fall through to the ring.
-[[nodiscard]] bool tail_seekable(int fd, const char* name, long long count, bool& handled) {
-	handled = false;
-	const off_t size = ::lseek(fd, 0, SEEK_END);
-	if (size < 0)
+[[nodiscard]] bool tail_seekable(int fd, const char* name, long long count, char delimiter,
+                                 bool& handled) {
+	off_t here = 0;
+	off_t end = 0;
+	handled = stream_extent(fd, here, end);
+	if (!handled)
 		return true;  // a pipe or a terminal: not this function's case
-	handled = true;
-	if (size == 0 || count <= 0)
+	if (end <= here || count <= 0)
 		return true;
 
-	char* const buffer = io_buffer();
-	// Where the search begins: past the final newline, which terminates the last
-	// line rather than starting a new one.
-	off_t scan_end = size;
-	{
-		char last = 0;
-		if (::pread(fd, &last, 1, size - 1) == 1 && last == '\n')
-			--scan_end;
-	}
-
-	long long wanted = count; // newlines still to find
-	off_t start = 0;          // where the answer begins; 0 if the file is shorter
-	off_t position = scan_end;
-	while (position > 0 && wanted > 0) {
-		const std::size_t block = position >= static_cast<off_t>(kIoBufferSize)
-			? kIoBufferSize
-			: static_cast<std::size_t>(position);
-		position -= static_cast<off_t>(block);
-		ssize_t got = 0;
-		while (got < static_cast<ssize_t>(block)) {
-			const ssize_t chunk = ::pread(fd, buffer + got, block - static_cast<std::size_t>(got),
-			                              position + got);
-			if (chunk < 0 && errno == EINTR)
-				continue;
-			if (chunk <= 0) {
-				runtime::report("tail: %s: %s", name, std::strerror(errno));
-				return false;
-			}
-			got += chunk;
-		}
-		// Backwards through the block. `memrchr` is a GNU extension, so the walk is
-		// explicit; the block is at most 64 KiB and the loop stops the moment the
-		// count is reached, which is the property that matters.
-		for (std::size_t i = block; i-- > 0;) {
-			if (buffer[i] != '\n')
-				continue;
-			if (--wanted == 0) {
-				start = position + static_cast<off_t>(i) + 1;
-				break;
-			}
-		}
-	}
-
-	// Copy from `start` to the real end of the file - `scan_end` was only where
-	// the SEARCH began, and the trailing newline is part of the output.
+	off_t start = here;
+	if (!find_last_lines(fd, "tail", name, count, delimiter, here, end, start))
+		return false;
+	// Copy from `start` to the real end of the file - the trailing delimiter the
+	// search stepped over is part of the output.
 	if (::lseek(fd, start, SEEK_SET) < 0) {
 		runtime::report("tail: %s: %s", name, std::strerror(errno));
 		return false;
@@ -148,11 +117,11 @@ constexpr auto kTail = args::spec<tail_opts>(
 // seekable, exactly as it does above; `handled` carries that answer back so the
 // caller can fall through to the ring.
 [[nodiscard]] bool tail_last_bytes(int fd, const char* name, long long count, bool& handled) {
-	handled = false;
-	const off_t size = ::lseek(fd, 0, SEEK_END);
-	if (size < 0)
+	off_t here = 0;
+	off_t end = 0;
+	handled = stream_extent(fd, here, end);
+	if (!handled)
 		return true;  // a pipe or a terminal: not this function's case
-	handled = true;
 	if (count <= 0)
 		return true;
 	// COMPARED AS long long, NOT AS off_t. `tail -c 99999999999999999999` is
@@ -160,7 +129,7 @@ constexpr auto kTail = args::spec<tail_opts>(
 	// 32-bit build is not, and casting it down to make the comparison is where
 	// that would silently become a small number.
 	const off_t start =
-		static_cast<long long>(size) > count ? size - static_cast<off_t>(count) : 0;
+		static_cast<long long>(end - here) > count ? end - static_cast<off_t>(count) : here;
 	if (::lseek(fd, start, SEEK_SET) < 0) {
 		runtime::report("tail: %s: %s", name, std::strerror(errno));
 		return false;
@@ -181,7 +150,7 @@ constexpr auto kTail = args::spec<tail_opts>(
 // lines the steady state is allocation-free - the property `head` and `cat` get
 // by never building a line at all, bought here at the one place the algorithm
 // forbids that.
-[[nodiscard]] bool tail_ring(int fd, const char* name, long long count) {
+[[nodiscard]] bool tail_ring(int fd, const char* name, long long count, char delimiter) {
 	if (count <= 0)
 		return true;
 	const std::size_t n = static_cast<std::size_t>(count);
@@ -203,7 +172,7 @@ constexpr auto kTail = args::spec<tail_opts>(
 		const char* const end = buffer + got;
 		while (cursor != end) {
 			const char* const newline = static_cast<const char*>(
-				std::memchr(cursor, '\n', static_cast<std::size_t>(end - cursor)));
+				std::memchr(cursor, delimiter, static_cast<std::size_t>(end - cursor)));
 			if (newline == nullptr) {
 				partial.append(cursor, static_cast<std::size_t>(end - cursor));
 				break;
@@ -380,8 +349,8 @@ constexpr auto kTail = args::spec<tail_opts>(
 	return skip_bytes(fd, name, start - 1) && copy_rest(fd, name);
 }
 
-[[nodiscard]] bool tail_from_line(int fd, const char* name, long long start) {
-	long long skip = start > 1 ? start - 1 : 0;  // the newlines that END the lines before
+[[nodiscard]] bool tail_from_line(int fd, const char* name, long long start, char delimiter) {
+	long long skip = start > 1 ? start - 1 : 0;  // the delimiters that END the lines before
 	char* const buffer = io_buffer();
 	for (;;) {
 		const ssize_t got = read_some(fd, buffer, kIoBufferSize);
@@ -394,8 +363,8 @@ constexpr auto kTail = args::spec<tail_opts>(
 		const char* const end = buffer + got;
 		const char* cursor = buffer;
 		while (skip > 0 && cursor != end) {
-			const char* const newline =
-				static_cast<const char*>(std::memchr(cursor, '\n', static_cast<std::size_t>(end - cursor)));
+			const char* const newline = static_cast<const char*>(
+				std::memchr(cursor, delimiter, static_cast<std::size_t>(end - cursor)));
 			if (newline == nullptr) {
 				cursor = end;  // the whole block is still inside a line being skipped
 				break;
@@ -414,26 +383,34 @@ constexpr auto kTail = args::spec<tail_opts>(
 }
 
 // The four algorithms, and the two bits of the count that choose between them.
-[[nodiscard]] bool tail_stream(int fd, const char* name, const args::counted& count) {
-	if (count.plus)
+//
+// `sigil::minus` IS NOT A FIFTH. coreutils reads `tail -n -5` as `tail -n 5`, so
+// the minus is folded into the plain case here rather than at the parse - which
+// keeps the fold visible to a reader of this file, and keeps the spelling
+// available to `head`, where the same sigil really is a different algorithm.
+[[nodiscard]] bool tail_stream(int fd, const char* name, const tail_opts& opts) {
+	const args::counted& count = opts.count;
+	if (count.spelled == args::sigil::plus)
 		return count.letter == 'c' ? tail_from_byte(fd, name, count.value)
-		                           : tail_from_line(fd, name, count.value);
+		                           : tail_from_line(fd, name, count.value, opts.delimiter);
 	bool handled = false;
 	if (count.letter == 'c') {
 		if (!tail_last_bytes(fd, name, count.value, handled))
 			return false;
 		return handled || tail_byte_ring(fd, name, count.value);
 	}
-	if (!tail_seekable(fd, name, count.value, handled))
+	if (!tail_seekable(fd, name, count.value, opts.delimiter, handled))
 		return false;
-	return handled || tail_ring(fd, name, count.value);
+	return handled || tail_ring(fd, name, count.value, opts.delimiter);
 }
 
 } // namespace
 
-// `tail [-c count] [-n count] [file...]`, where a count may be `+count`. The
-// header rule and the keep-going-after-a-bad-operand rule are `head`'s, from the
-// same helper, for the same reason.
+// `tail [-qvz] [-c count] [-n count] [file...]`, where a count may be `+count` or
+// `-count` or carry a multiplier suffix, and where `tail -5` and `tail +5c` are
+// still the spellings fingers know. The header rule and the
+// keep-going-after-a-bad-operand rule are `head`'s, from the same helper, for the
+// same reason.
 runtime::builtin_result builtin_tail(runtime::shell_state&, char** argv) {
 	const auto parsed = args::parse(kTail, argv);
 	if (parsed.err)
@@ -444,9 +421,12 @@ runtime::builtin_result builtin_tail(runtime::shell_state&, char** argv) {
 	for (char** a = operands; *a != nullptr; ++a)
 		++count;
 
+	const bool headers = wants_headers(parsed.opts.headers, count);
 	int status = 0;
 	if (count == 0) {
-		if (!tail_stream(STDIN_FILENO, "-", parsed.opts.count))
+		if (headers)
+			print_file_header(header_name(nullptr), true);
+		if (!tail_stream(STDIN_FILENO, "-", parsed.opts))
 			status = 1;
 		return {status};
 	}
@@ -457,11 +437,11 @@ runtime::builtin_result builtin_tail(runtime::shell_state&, char** argv) {
 			status = 1;
 			continue;
 		}
-		if (count > 1) {
-			print_file_header(operands[i], !wrote_a_block);
+		if (headers) {
+			print_file_header(header_name(operands[i]), !wrote_a_block);
 			wrote_a_block = true;
 		}
-		if (!tail_stream(fd, operands[i], parsed.opts.count))
+		if (!tail_stream(fd, operands[i], parsed.opts))
 			status = 1;
 		close_operand(fd);
 	}

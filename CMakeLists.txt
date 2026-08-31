@@ -430,6 +430,7 @@ add_library(lesh_leshnici STATIC
 	src/leshnici/coreutils/byte_stream.h
 	src/leshnici/coreutils/cat.cpp
 	src/leshnici/coreutils/head.cpp
+	src/leshnici/coreutils/head_tail.h
 	src/leshnici/coreutils/ls.cpp
 	src/leshnici/coreutils/tail.cpp
 	src/leshnici/leshnici.h

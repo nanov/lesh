@@ -102,35 +102,101 @@ bool convert(std::string_view text, std::uint8_t width, bool is_signed,
 	return true;
 }
 
-// `+5`, `5`, `05` - and NOT `-5`.
+// ---------------------------------------------------------------------------
+// The multiplier suffix
+// ---------------------------------------------------------------------------
 //
-// THE SIGIL COMES OFF THE TEXT HERE rather than in numeric.h, and that division is
-// the same one the whole of that header is built on: what a number MEANS is the
-// caller's. A leading `+` is part of an ordinary signed operand at every other
-// numeric site in the shell and carries no information there; at a count it is the
-// only thing that tells `tail`'s two algorithms apart, so it is lifted into the
-// field before the digits are read and `parse_integer` never sees it.
+// coreutils' `xstrtoumax` suffix grammar, which `head -c 1M` and `tail -c 512b`
+// are the whole reason anyone has ever typed. It is one table because the letters
+// are one table in coreutils, and a second copy in `head` and a third in `tail` is
+// the state args exists to end.
 //
-// A LEADING `-` IS REFUSED rather than stored. coreutils reads `head -n -5` as
-// "all but the last five" and `tail -n -5` as `tail -n 5` - a second algorithm
-// and a silent reinterpretation - and a `counted` has nowhere to put either, so
-// this returns the row's `invalid argument to option -n` and #178 decides what a
-// minus means when it gets there. `+-5` fails the same way: the sign that is left
-// after the `+` makes the value negative, and the check below catches it.
-bool convert_count(std::string_view text, counted& out) noexcept {
-	bool plus = false;
-	if (!text.empty() && (text[0] == '+' || text[0] == '-')) {
-		if (text[0] == '-')
-			return false;
-		plus = true;
-		text.remove_prefix(1);
-	}
-	const numeric_result read = parse_integer(text, numeric_site::option_argument);
-	if (read.status != numeric_parse::ok || read.value < 0)
+// THE POWER, NOT THE PRODUCT. Every letter names an exponent over a base that the
+// SECOND suffix chooses - `K` is base^1 and `M` is base^2, with the base 1024
+// unless a `B` follows (`kB` is 1000) - so one small table serves both families
+// and `KiB` and `K` land on the same answer by naming the same row. Spelling out
+// twenty products instead would be twenty chances to mistype a zero.
+//
+// The lower-case letters are coreutils' own compatibility spellings and are here
+// for the same reason its comment gives: `m` is undocumented and accepted. Which
+// of these a UTILITY admits is the row's `count_spec::suffixes`, so a spec that
+// wants only `b` gets only `b`.
+struct multiplier {
+	char letter;
+	unsigned power; // over the base the second suffix picks
+};
+
+constexpr multiplier kMultipliers[] = {
+	{'k', 1}, {'K', 1}, {'m', 2}, {'M', 2}, {'G', 3}, {'g', 3}, {'T', 4}, {'t', 4},
+	{'P', 5}, {'E', 6}, {'Z', 7}, {'Y', 8}, {'R', 9}, {'Q', 10},
+};
+
+[[nodiscard]] constexpr const multiplier* multiplier_for(char letter) noexcept {
+	for (const multiplier& m : kMultipliers)
+		if (m.letter == letter)
+			return &m;
+	return nullptr;
+}
+
+[[nodiscard]] constexpr bool admits(const char* set, char letter) noexcept {
+	if (set == nullptr)
 		return false;
-	out.value = read.value;
-	out.plus = plus;
+	for (const char* p = set; *p != '\0'; ++p)
+		if (*p == letter)
+			return true;
+	return false;
+}
+
+// `value * base^power`, refused rather than wrapped. `1Q` is 2^100 and `1Y` is
+// 2^80, so overflow is not an exotic input here - it is what the last four letters
+// of the alphabet DO on a 64-bit machine, and the check has to be in the loop
+// rather than after it.
+[[nodiscard]] bool scale_by_power(long long& value, unsigned long long base,
+                                 unsigned power) noexcept {
+	constexpr unsigned long long kMax = static_cast<unsigned long long>(INT64_MAX);
+	unsigned long long scaled = static_cast<unsigned long long>(value);
+	for (unsigned i = 0; i < power; ++i) {
+		if (scaled != 0 && scaled > kMax / base)
+			return false;
+		scaled *= base;
+	}
+	value = static_cast<long long>(scaled);
 	return true;
+}
+
+// THE SUFFIX, EXACTLY AS `xstrtoumax` READS ONE. `text` is what follows the
+// digits; false means the whole count is invalid, which is coreutils' answer to
+// a trailing character it does not know.
+//
+// `b` IS THE ODD ONE OUT and is not in the table above: it is a flat 512 with no
+// base to choose, which is why coreutils' switch handles it before the base is
+// consulted and why `bB` is not a spelling of anything.
+[[nodiscard]] bool apply_suffix(std::string_view text, const count_spec& how,
+                                long long& value) noexcept {
+	if (text.empty())
+		return true;
+	if (!admits(how.suffixes, text[0]))
+		return false;
+	if (text[0] == 'b')
+		return text.size() == 1 && scale_by_power(value, 512, 1);
+
+	const multiplier* const m = multiplier_for(text[0]);
+	if (m == nullptr)
+		return false;
+	// The `0` flag in the admitted set is what says a SECOND suffix may follow -
+	// see count_spec. Without it `1kB` is a trailing `B` and the count is refused,
+	// which is what coreutils does for a caller that did not ask for the flag.
+	std::size_t consumed = 1;
+	unsigned long long base = 1024;
+	if (admits(how.suffixes, '0') && text.size() > 1) {
+		if (text[1] == 'i' && text.size() > 2 && text[2] == 'B') {
+			consumed = 3;
+		} else if (text[1] == 'B' || text[1] == 'D') { // `D` is coreutils' obsolescent spelling
+			base = 1000;
+			consumed = 2;
+		}
+	}
+	return text.size() == consumed && scale_by_power(value, base, m->power);
 }
 
 void store_number(std::byte* at, std::uint64_t bits, std::uint8_t width) noexcept {
@@ -184,8 +250,11 @@ error apply(const option& row, void* into, bool plus, const char* argument) noex
 		// stay out of - the store is the object. The letter is what makes two rows
 		// sharing one count last-one-wins for the UNIT as well as the number.
 		counted written;
-		if (!convert_count(std::string_view{argument}, written))
-			return error{error_kind::invalid_argument, row.letter};
+		if (!read_count(std::string_view{argument}, row.counts, written))
+			// `invalid_number`, NOT `invalid_argument`: coreutils exits 1 for a
+			// number it cannot read and this tree exits 2 for an option it cannot
+			// read, and the two have to stay tellable apart at the reporter (#178).
+			return error{error_kind::invalid_number, row.letter};
 		written.letter = row.letter;
 		store<counted>(at, written);
 		break;
@@ -203,14 +272,78 @@ error apply(const option& row, void* into, bool plus, const char* argument) noex
 
 } // namespace
 
+// `+5`, `5`, `05`, `-5`, `1MiB` - a count as coreutils spells one.
+//
+// THE SIGIL COMES OFF THE TEXT HERE rather than in numeric.h, and that division is
+// the same one the whole of that header is built on: what a number MEANS is the
+// caller's. A leading `+` is part of an ordinary signed operand at every other
+// numeric site in the shell and carries no information there; at a count it is the
+// only thing that tells `tail`'s two algorithms apart, so it is lifted into the
+// field before the digits are read and `parse_integer` never sees it.
+//
+// A LEADING `-` IS DATA ONLY WHERE THE SPEC SAYS SO (#178). `head -n -5` is all but
+// the last five lines and `tail -n -5` is the last five, so the minus reaches the
+// utility as `sigil::minus` and the utility decides; a spec that declares no
+// `minus_is_data` still refuses it, because a count that quietly accepted a sign
+// nothing reads would be a wrong answer wearing a right one's clothes. `+-5` is
+// refused either way: the second sign is not a digit and not a suffix.
+//
+// THE SUFFIX IS SPLIT OFF BEFORE THE DIGITS ARE READ, because parse_integer
+// deliberately refuses a trailing anything (`exit 3x` exiting 3 is the bug that
+// rule exists to prevent). So the digits are found here, handed over whole, and
+// what is left is the suffix's.
+bool read_count(std::string_view text, const count_spec& how, counted& out) noexcept {
+	sigil spelled = sigil::none;
+	if (!text.empty() && (text[0] == '+' || text[0] == '-')) {
+		if (text[0] == '-') {
+			if (!how.minus_is_data)
+				return false;
+			spelled = sigil::minus;
+		} else {
+			spelled = sigil::plus;
+		}
+		text.remove_prefix(1);
+	}
+	std::size_t digits = 0;
+	while (digits < text.size() && text[digits] >= '0' && text[digits] <= '9')
+		++digits;
+	if (digits == 0)
+		return false;
+	const numeric_result read =
+		parse_integer(text.substr(0, digits), numeric_site::option_argument);
+	if (read.status != numeric_parse::ok || read.value < 0)
+		return false;
+	long long value = read.value;
+	if (!apply_suffix(text.substr(digits), how, value))
+		return false;
+	out.value = value;
+	out.spelled = spelled;
+	return true;
+}
+
 namespace detail {
 
 // THE PARSE, and there is one of it in the program. The grammar is the constexpr
 // stepper in the header - shared with the self-tests, so a change to POSIX
 // conformance fails the build before it reaches a test - and everything here is
 // the store the grammar cannot do at compile time.
-scan_result parse_core(std::span<const option> rows, char** argv, void* into) noexcept {
-	cursor c{argv, 1, 1};
+scan_result parse_core(std::span<const option> rows, leading_numeric_hook leading, char** argv,
+                       void* into) noexcept {
+	// THE OBSOLETE LEADING-NUMERIC WORD, BEFORE THE GRAMMAR SEES IT (#178). The
+	// gate is here rather than in the hook so that every spec that declares one is
+	// consulted under the same rule, and so that a spec that declares none pays a
+	// null check: `cd +1` is a directory named `+1` and must not become a call.
+	std::size_t first = 1;
+	if (leading != nullptr && argv[1] != nullptr &&
+	    (argv[1][0] == '-' || argv[1][0] == '+') && argv[1][1] >= '0' && argv[1][1] <= '9') {
+		error err{};
+		if (leading(argv, into, err)) {
+			if (err)
+				return scan_result{nullptr, err};
+			first = 2; // consumed: the ordinary grammar starts after it
+		}
+	}
+	cursor c{argv, first, 1};
 	while (true) {
 		const step s = next(c, rows);
 		if (s.what == step_kind::failed)
@@ -261,6 +394,12 @@ void write_usage(const sink& out, std::string_view name, std::span<const option>
 		if (row.name != nullptr) {
 			out(", --");
 			out(std::string_view{row.name});
+		}
+		// A synonym is a spelling the reader may have typed, so the usage names it
+		// too - it costs one line's worth of text and answers "is it --silent?".
+		if (row.alias != nullptr) {
+			out(", --");
+			out(std::string_view{row.alias});
 		}
 		if (row.takes == arg::required) {
 			out(" ");
