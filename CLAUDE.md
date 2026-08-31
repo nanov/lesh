@@ -40,6 +40,16 @@ the signals `kill2-p.tst` asserts. Build it with `cmake --preset release &&
 cmake --build --preset release -j8`. The tool refuses and tells you how if the
 binary is absent, rather than quietly measuring the wrong thing.
 
+**Task agents run the gate once; conformance is the orchestrator's** (owner,
+2026-08-31). A dispatched implementation agent verifies with its targeted gtest
+filter plus ONE full `ctest --preset debug` on its committed tree - no
+conformance baseline, no after-run, no release build for measurement. The
+conformance sweep runs once per merge on the orchestrating session, compared
+per-file against the stored baseline from the previous merge. Behavioral
+differential harnesses (vs `gls`, `/bin/ls`, coreutils) are not measurement and
+stay with the agent. Exception: a ticket whose acceptance criterion is itself a
+release-binary measurement (an RSS curve, a bench number) keeps that one check.
+
 **There is ONE shell.** `LESH_FRONTEND` and `spec_run.py --frontend` are gone with
 `src/legacy/` (#28); nothing reads the variable, and the corpus runs on one axis.
 A command remembered from an older session that still sets it is harmless, and its
