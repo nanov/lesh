@@ -237,12 +237,14 @@ TEST(LeshperDecorationNormalize, VirtualTextsSortByOffsetAndTiesKeepEmissionOrde
 // are `lesh::ui`'s now. The assertion is the same one and is deliberately not
 // restated over a copy of the list here - a copy is exactly what goes stale.
 
-TEST(LeshperDecorationTheme, ThePensAreTruecolorAndNothingHereQuantizes) {
-	// #97: the theme authors at full precision and `blit.cpp` owns the downmap,
-	// exactly once. A table that pre-quantized would mean a theme is authored
-	// once per terminal instead of once.
+TEST(LeshperDecorationTheme, ThePensNameThePaletteAndNothingHereResolvesThem) {
+	// #215: the default theme names slots in the user's palette instead of
+	// freezing xterm's default RGB for that slot. An indexed colour is resolved
+	// nowhere in this process - not here, not by the theme, not until the
+	// terminal itself paints the slot - because resolving it to RGB would be
+	// substituting our guess for the user's own configured palette.
 	for (const theme_entry& one : default_theme) {
-		EXPECT_EQ(one.pen.fg.kind, color_kind::truecolor) << one.name;
+		EXPECT_EQ(one.pen.fg.kind, color_kind::indexed) << one.name;
 		EXPECT_EQ(one.pen.bg.kind, color_kind::terminal_default)
 			<< one.name << ": the default theme sets no backgrounds";
 	}

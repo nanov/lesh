@@ -21,10 +21,20 @@
 // and on nothing else - and it keeps the one file that must read as geometry
 // from also being the file that knows what green is.
 //
-// TRUECOLOR-VALUED, AND QUANTIZED NOWHERE HERE (#97). The pens below are 24-bit
-// because that is what a theme author authors; `blit.cpp` owns the 256-colour
-// downmap and owns it exactly once, and a table that pre-quantized would mean a
-// theme is authored once per terminal instead of once.
+// INDEXED, AND RESOLVED NOWHERE HERE (#97, #215). The pens below are palette
+// indices, not truecolor: an indexed colour names a slot in the user's palette,
+// which the user may have redefined, and resolving it to RGB here would be
+// substituting our guess for their choice (`surface.h`'s `color_kind::indexed`
+// says the same thing about the type this table returns). Naming slot 2 as
+// "the shell would run this" means the DEFAULT theme inherits whatever the
+// user already made green in their terminal config, for free - the same trade
+// zsh-syntax-highlighting and fish make, and the reason `suggestion` below
+// lands on slot 8: zsh-autosuggestions' `fg=8` and fish's `brblack`. #97's
+// other half still stands: a *configured* theme (stage 2, not this ticket) may
+// still author `color::of_rgb(...)`, because a theme author picking an exact
+// colour is a different act from a default naming a role, and `blit.cpp` still
+// owns the 256-colour downmap for that truecolor case, and owns it exactly
+// once.
 //
 // AN ID THIS TABLE DOES NOT KNOW IS NOT AN ERROR AND IS NOT BLACK. It leaves the
 // pen it was asked to paint over exactly as it was - see `over` - so a plugin
@@ -59,30 +69,36 @@ struct theme_entry {
 // one row; a default that shipped seventeen colours would be a design nobody
 // chose being hard to undo.
 //
-// Legibility is the only criterion applied: every pen is a mid-tone that reads
-// on a light background and on a dark one, and no pen sets a background.
+// Legibility is delegated, not applied: every pen names a palette slot and
+// leaves what that slot LOOKS like to the user's terminal theme, which is the
+// user's own legibility choice, already made, for every other program they
+// run in that terminal. That is the same trade zsh and fish made picking
+// indices over fixed RGB, and no pen sets a background.
 inline constexpr theme_entry default_theme[] = {
 	// The shell would run it.
-	{"command.path", style{color::of_rgb(0x5F, 0xAF, 0x5F)}},
-	{"command.builtin", style{color::of_rgb(0x5F, 0xAF, 0x5F)}},
-	{"command.function", style{color::of_rgb(0x5F, 0xAF, 0x5F)}},
-	{"command.alias", style{color::of_rgb(0x5F, 0xAF, 0x5F)}},
+	{"command.path", style{color::of_index(2)}},
+	{"command.builtin", style{color::of_index(2)}},
+	{"command.function", style{color::of_index(2)}},
+	{"command.alias", style{color::of_index(2)}},
 	// It would not.
-	{"command.unknown", style{color::of_rgb(0xD7, 0x5F, 0x5F)}},
+	{"command.unknown", style{color::of_index(1)}},
 
-	{"keyword", style{color::of_rgb(0xAF, 0x87, 0xD7)}},
-	{"comment", style{color::of_rgb(0x80, 0x80, 0x80)}},
+	// Its own slot rather than yellow's (3, strings) or green's (2, commands):
+	// zsh's yellow keyword would collide with a string, and #124 drew that
+	// vocabulary line on purpose.
+	{"keyword", style{color::of_index(5)}},
+	{"comment", style{color::of_index(8)}},
 
-	{"string.single", style{color::of_rgb(0xD7, 0xAF, 0x5F)}},
-	{"string.double", style{color::of_rgb(0xD7, 0xAF, 0x5F)}},
-	{"string.ansi_c", style{color::of_rgb(0xD7, 0xAF, 0x5F)}},
+	{"string.single", style{color::of_index(3)}},
+	{"string.double", style{color::of_index(3)}},
+	{"string.ansi_c", style{color::of_index(3)}},
 
-	{"expansion.parameter", style{color::of_rgb(0x5F, 0xAF, 0xD7)}},
-	{"expansion.command", style{color::of_rgb(0x5F, 0xAF, 0xD7)}},
-	{"expansion.arithmetic", style{color::of_rgb(0x5F, 0xAF, 0xD7)}},
-	{"expansion.tilde", style{color::of_rgb(0x5F, 0xAF, 0xD7)}},
+	{"expansion.parameter", style{color::of_index(6)}},
+	{"expansion.command", style{color::of_index(6)}},
+	{"expansion.arithmetic", style{color::of_index(6)}},
+	{"expansion.tilde", style{color::of_index(6)}},
 
-	{"redirect.target", style{color::of_rgb(0x5F, 0x87, 0xD7)}},
+	{"redirect.target", style{color::of_index(4)}},
 
 	// The one row that is not a colour alone. An error and an unknown command
 	// are both red, and they are not the same statement: the undercurl is what
@@ -90,11 +106,12 @@ inline constexpr theme_entry default_theme[] = {
 	// and #97 made it the one opportunistic attribute precisely so a terminal
 	// without it degrades to a plain underline rather than to nothing.
 	{"error.syntax",
-	 style{color::of_rgb(0xD7, 0x5F, 0x5F), color::of_default(), attribute::undercurl}},
+	 style{color::of_index(1), color::of_default(), attribute::undercurl}},
 
 	// #133's, and the only one whose job is to be UNOBTRUSIVE: a suggestion the
-	// user has not accepted must not read as text they typed.
-	{"suggestion", style{color::of_rgb(0x6C, 0x6C, 0x6C)}},
+	// user has not accepted must not read as text they typed. Slot 8 is the
+	// same choice zsh-autosuggestions (`fg=8`) and fish (`brblack`) made.
+	{"suggestion", style{color::of_index(8)}},
 };
 
 // The default pen for a semantic name, or null when this table has no opinion.
