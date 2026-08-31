@@ -3449,6 +3449,22 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 		// builtin anyway, on the unredirected fds.
 		if (!apply_redirections(t, stage, nullptr))
 			return kRedirectionError;
+		// POSIX 2.9.1 order for the stage too: the redirections, then the
+		// assignments, then the command. THE PREFIX REACHED NEITHER DISPATCH BELOW
+		// (#227): run_simple_command applies it before its try_run_builtin and its
+		// function call, and try_run_executor_builtin applies it for its four, but
+		// this branch went straight from the redirections to the command - so
+		// `BLOCK_SIZE=1M ls -s . | cat` measured in the default unit while the same
+		// command without the pipe honoured the prefix, a staged `cd` never saw a
+		// `CDPATH=` prefix dash resolves, and a staged function read every prefixed
+		// name as unset. `persist=true` with nothing to restore, for the same
+		// reason the redirections pass nullptr above: this process exists only for
+		// this stage, so there is no later command to hide the variables from
+		// again - and the fork is what keeps POSIX's "affects only that command's
+		// execution environment" true in the parent.
+		std::vector<saved_variable> restore_vars;
+		if (!apply_prefix(assignments, /*persist=*/true, restore_vars))
+			return assignment_error();
 		if (cmd.present || !try_run_function(t, argv, status)) {
 			builtin_result r{};
 			// The discard is safe HERE and nowhere by default, so the invariant is

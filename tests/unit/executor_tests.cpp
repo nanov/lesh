@@ -18,6 +18,7 @@
 #include <tuple>
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace lesh::runtime;
@@ -426,6 +427,58 @@ TEST_F(ExecutorTest, ExecInAPipelineStageReplacesOnlyThatStage) {
 	// all: try_run_builtin has no `exec` entry and reported success.
 	EXPECT_EQ(run("/usr/bin/true | exec /usr/bin/false"), 1);
 	EXPECT_EQ(run("/usr/bin/true | exec /usr/bin/false; exit 42"), 42);
+}
+
+// --- the assignment prefix in a pipeline stage (#227) --------------------------
+//
+// run_pipeline_stage went STRAIGHT FROM THE REDIRECTIONS TO THE DISPATCH, so a
+// prefix assignment reached an external stage (become_command exports it) and
+// the four executor builtins (try_run_executor_builtin applies it itself), and
+// nothing else: a core builtin, an extension builtin and a function in a stage
+// each read every prefixed name as unset. `BLOCK_SIZE=1M ls -s . | cat` was the
+// shape #220's harness caught it in; the extension-builtin half lives with the
+// LeshniciUtilities cases, and these pin the seam itself.
+
+TEST_F(ExecutorTest, APrefixAssignmentReachesABuiltinInAPipelineStage) {
+	// `cd` is a core REGULAR builtin whose OUTPUT depends on a variable read at
+	// run time: resolving through a non-empty CDPATH entry prints the directory
+	// it landed in, which is what makes the prefix observable from inside the
+	// stage's own process. Before the fix the prefix was invisible, the search
+	// fell back to the bare operand, and the stage printed nothing at all -
+	// where dash prints the resolved path.
+	const std::string root = scratch.file("cdpath_root");
+	ASSERT_EQ(::mkdir(root.c_str(), 0755), 0);
+	ASSERT_EQ(::mkdir((root + "/sub").c_str(), 0755), 0);
+	EXPECT_EQ(capture("CDPATH=" + root + " cd sub | cat"), root + "/sub\n");
+}
+
+TEST_F(ExecutorTest, APrefixAssignmentReachesAFunctionInAPipelineStage) {
+	// POSIX makes the prefix visible for the duration of the call, and a stage
+	// is no exception for having forked first. dash prints x=1.
+	EXPECT_EQ(capture("f() { echo \"x=$x\"; }; x=1 f | cat"), "x=1\n");
+}
+
+TEST_F(ExecutorTest, AStagePrefixAssignmentNeverReachesTheParentShell) {
+	// POSIX 2.9.1: the assignment affects only that command's execution
+	// environment - and a stage's environment is its own forked process, so
+	// even a SPECIAL builtin's otherwise-persisting prefix dies with it. dash
+	// agrees: `x=1 : | cat; echo $x` prints an empty line.
+	EXPECT_EQ(run("x=stage : | cat"), 0);
+	std::string_view value;
+	EXPECT_FALSE(state.lookup("x", value));
+}
+
+TEST_F(ExecutorTest, APrefixAssignmentAlwaysReachedABuiltinOutsideAStage) {
+	// The CONTROL for #227: run_simple_command performed the assignments before
+	// try_run_builtin all along - `IFS=' -' read` is read-p.tst's whole
+	// field-splitting section - so the defect was the stage's alone. Pinned so
+	// a fix to one path cannot trade the other away.
+	const std::string path = scratch.file("prefix_input.txt");
+	{
+		std::ofstream out{path};
+		out << "a-b\n";
+	}
+	EXPECT_EQ(capture("IFS=- read v w < " + path + "; echo \"$w\""), "b\n");
 }
 
 // --- redirection file descriptors (#34) ---------------------------------------
