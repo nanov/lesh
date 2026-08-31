@@ -41,8 +41,11 @@ namespace lesh::leshnici::coreutils {
 // `ls [-1AaCcdFfgHiklLmnopqRrSstux] [file...]`. Operands are paths and default
 // to `.`. POSIX XCU's whole option set: the five formats (`-1 -C -x -m -l`, with
 // `-n -g -o` as the long form minus a column), the selection (`-a -A -d -R`, and
-// `-L`/`-H` for what a symlink means), the order (name by `strcoll`, `-t -S -f
-// -r`, keyed by `-c`/`-u`) and the decorations (`-p -F -i -s -k -q`).
+// `-L`/`-H` for what a symlink means), the order (name by the environment's
+// collating sequence, `-t -S -f -r`, keyed by `-c`/`-u`) and the decorations
+// (`-p -F -i -s -k -q`). The order is `strcoll_l` on a `locale_t` the substrate
+// resolves from `LC_ALL`/`LC_COLLATE`/`LC_CTYPE`/`LANG` (#218), which is what
+// `/bin/ls` sorts by; the shell itself still never calls `setlocale`.
 [[nodiscard]] runtime::builtin_result builtin_ls(runtime::shell_state& state, char** argv);
 
 // `cat [-AbeEnstTuv] [file...]`. coreutils' ten letters (#182); `-` is standard

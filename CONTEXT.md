@@ -363,11 +363,20 @@ script — so the POSIX command search a script sees is unchanged.
 — every letter of `-ikqrs -glno -A -C -F -H -L -R -S -a -c -d -f -m -p -t -u -x
 -1`, with coreutils' column layout, its stat-only-when-read rule and its two
 failure statuses; the GNU long-option layer is #181's and the lsd layer #183's.
+Its NAME ORDER is the user's collating sequence since #218 — `strcoll_l` on a
+`locale_t` that `substrate/collate.h` resolves from `LC_ALL`/`LC_COLLATE`/
+`LC_CTYPE`/`LANG` and caches, falling back to byte order when the system has no
+such locale, which is what `/bin/ls` gives under `LC_ALL=C`.
 _Avoid_: calling a leshnici prompt module a built-in; a template naming one on an
 engine without leshnici is refused as an unknown module, like any other name.
 Assuming a leshnici builtin runs in a script: it does not until the option is on.
 Assuming `ls` grew `-G`: it is not in POSIX and #181 owns it, because GNU and BSD
-disagree about what the letter means.
+disagree about what the letter means. Assuming the shell calls `setlocale`: it
+never has, and #218 deliberately did not make it — a global one would move regex
+ranges, ctype and pattern matching all at once, so the collation locale is an
+object handed to one comparison instead. Assuming `export LC_COLLATE=…` re-orders
+a listing mid-session: it does not reach the builtin, which reads the process
+environment the shell started in (raised on #218).
 
 **Prompt** _[lesh]_:
 What the shell draws before the line it is about to read, and the engine that

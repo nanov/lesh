@@ -2,6 +2,7 @@
 
 #include "runtime/diagnostic.h"
 #include "substrate/args.h"
+#include "substrate/collate.h"
 #include "substrate/grapheme.h"
 #include "substrate/numeric.h"
 
@@ -112,7 +113,7 @@ enum class dot_files : std::uint8_t {
 };
 
 enum class ordering : std::uint8_t {
-	name,  // the default, by strcoll
+	name,  // the default, by `strcoll_l` in the environment's locale (#218)
 	time,  // -t
 	size,  // -S
 	none,  // -f, which is -aU
@@ -276,7 +277,7 @@ constexpr auto kLs = args::spec<ls_opts>(
 // ten thousand entries costs about two megabytes of one contiguous block that is
 // reused for the next directory, against ten thousand allocations that are not.
 struct fileinfo {
-	std::size_t name_at = 0;  // into the arena; NUL-terminated there, for strcoll
+	std::size_t name_at = 0;  // into the arena; NUL-terminated there, for strcoll_l
 	std::size_t name_size = 0;
 	std::size_t link_at = 0;  // the symlink's target, when the long format wants it
 	std::size_t link_size = 0;
@@ -721,7 +722,7 @@ void lister::gobble(std::string_view name, const char* full_path, bool command_l
 	f.name_at = _arena.size();
 	f.name_size = name.size();
 	_arena.append(name);
-	_arena.push_back('\0');  // so `strcoll` can be handed the arena directly
+	_arena.push_back('\0');  // so `strcoll_l` can be handed the arena directly
 
 	// AN OPERAND IS ALWAYS STAT'D, whatever the format wants, because the split
 	// between the loose block and the directories is itself a question about the
@@ -855,15 +856,37 @@ void lister::sort_entries() {
 	if (_opts.sort_by == ordering::none)
 		return;
 
-	// LOCALE COLLATION, through `strcoll` - which is byte order today, because the
-	// shell never calls `setlocale`, and becomes the user's collation the moment
-	// it does. The point of routing through it now is that the sort does not have
-	// to be found and changed later; the point of the NAME TIE-BREAK on every
-	// other key is that `ls -t` over files written in the same second must be
-	// reproducible, which a bare time comparison is not.
+	// LOCALE COLLATION, through `strcoll_l` on a locale resolved from the
+	// environment (#218). #180 routed this through plain `strcoll` and said it was
+	// byte order "until the shell calls `setlocale`" - and the shell still does
+	// not, deliberately: a global `setlocale` would move regex ranges, ctype and
+	// pattern matching everywhere at once. `collate::locale()` is the other
+	// answer, an object rather than a mode, and it reaches this one comparison and
+	// nothing else in the shell. See `substrate/collate.h` for why it lives there
+	// and why its mask names LC_CTYPE as well as LC_COLLATE.
+	//
+	// RESOLVED ONCE PER SORT, not once per comparison: the helper reads four
+	// environment variables to decide whether its cache is still good, which is
+	// free next to the `opendir` that produced these names and would not be free
+	// inside an O(n log n) comparator.
+	//
+	// A NULL LOCALE IS BYTE ORDER, because `strcoll_l` with one is undefined.
+	// `newlocale` fails when the environment names a locale the system does not
+	// have, and byte order is what `/bin/ls` gives under `LC_ALL=C` - so the
+	// degradation is a locale a user can recognise rather than a second sort.
+	//
+	// The NAME TIE-BREAK on every other key is #180's and stands: `ls -t` over
+	// files written in the same second must be reproducible, which a bare time
+	// comparison is not - and now that tie-break collates too, so `-t` and `-S`
+	// fall back to the same order a plain `ls` gives, on the names they cannot
+	// separate.
 	const char* const base = _arena.data();
-	const auto by_name = [base](const fileinfo& a, const fileinfo& b) {
-		return std::strcoll(base + a.name_at, base + b.name_at) < 0;
+	const ::locale_t collation = collate::locale();
+	const auto by_name = [base, collation](const fileinfo& a, const fileinfo& b) {
+		const char* const left = base + a.name_at;
+		const char* const right = base + b.name_at;
+		return (collation != nullptr ? ::strcoll_l(left, right, collation)
+		                             : std::strcmp(left, right)) < 0;
 	};
 	const auto compare = [&](const fileinfo& a, const fileinfo& b) {
 		switch (_opts.sort_by) {
