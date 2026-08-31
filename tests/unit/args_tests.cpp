@@ -89,6 +89,69 @@ constexpr auto kCount = args::spec<count_opts>(
 	args::option{'n', args::field<&count_opts::count>, args::value("COUNT")},
 	args::option{'c', args::field<&count_opts::count>, args::value("COUNT")});
 
+// The same shape with coreutils' count grammar on it (#178): a leading `-` is
+// data, and a NUM may carry a multiplier suffix. `--quiet`/`--silent` ride along
+// because a second long name is the third thing this ticket taught a row.
+struct scaled_opts {
+	args::counted count{.value = 10, .letter = 'n'};
+	int quiet = 0;
+};
+
+constexpr args::count_spec kCoreutils{.minus_is_data = true, .suffixes = "bkKmMGTPEZYRQ0"};
+
+constexpr auto kScaled = args::spec<scaled_opts>(
+	args::option{'n', args::field<&scaled_opts::count>, args::value("COUNT")}.counting(kCoreutils),
+	args::option{'c', args::field<&scaled_opts::count>, args::value("COUNT")}.counting(kCoreutils),
+	args::option{'q', "quiet", args::field<&scaled_opts::quiet>, args::count}
+		.also_named("silent"));
+
+// THE OBSOLETE LEADING-NUMERIC HOOK, on the spec that declares one. The hook is a
+// plain function so the test can read exactly what the parser hands it: argv, the
+// struct, and an error to fill.
+[[nodiscard]] bool obsolete_count(char** argv, count_opts& into, args::error& err) noexcept {
+	// `tail.c`'s gate: at most one operand after the word, and it may not itself be
+	// an option word.
+	int argc = 0;
+	for (char** a = argv; *a != nullptr; ++a)
+		++argc;
+	const bool room = argc == 2 || (argc == 3 && !(argv[2][0] == '-' && argv[2][1] != '\0')) ||
+	                  (argc >= 3 && argc <= 4 && std::string_view{argv[2]} == "--");
+	if (!room)
+		return false;
+
+	const char* const word = argv[1];
+	std::size_t at = 1;
+	while (word[at] >= '0' && word[at] <= '9')
+		++at;
+	const std::size_t digits = at - 1;
+	char letter = 'n';
+	bool blocks = false;
+	switch (word[at]) {
+	case 'b': letter = 'c'; blocks = true; ++at; break;
+	case 'c': letter = 'c'; ++at; break;
+	case 'l': letter = 'n'; ++at; break;
+	default: break;
+	}
+	if (word[at] != '\0')
+		return false;
+
+	args::counted parsed;
+	const args::count_spec how{.minus_is_data = false, .suffixes = blocks ? "b" : nullptr};
+	if (!args::read_count({word + 1, digits + (blocks ? 1u : 0u)}, how, parsed)) {
+		err = args::error{args::error_kind::invalid_number, letter};
+		return true;
+	}
+	into.count.value = parsed.value;
+	into.count.letter = letter;
+	into.count.spelled = word[0] == '+' ? args::sigil::plus : args::sigil::none;
+	return true;
+}
+
+constexpr auto kObsolete = args::spec<count_opts>(
+	args::option{'n', args::field<&count_opts::count>, args::value("COUNT")},
+	args::option{'c', args::field<&count_opts::count>, args::value("COUNT")})
+	.leading_numeric<&obsolete_count>();
+
 // A utility's argv, owned and MUTABLE, because that is what a utility is handed
 // and because a `string_view` field points straight into it.
 class words {
@@ -378,28 +441,29 @@ TEST(Args, ACountKeepsThePlusItWasSpelledWith) {
 	// number. So the sigil has to come off the text before the digits do.
 	words plain{{"tail", "-n", "5"}};
 	EXPECT_EQ(args::parse(kCount, plain.argv()).opts.count,
-	          (args::counted{5, false, 'n'}));
+	          (args::counted{5, args::sigil::none, 'n'}));
 
 	words from_start{{"tail", "-n", "+5"}};
 	EXPECT_EQ(args::parse(kCount, from_start.argv()).opts.count,
-	          (args::counted{5, true, 'n'}));
+	          (args::counted{5, args::sigil::plus, 'n'}));
 
 	// Guideline 7 again, and it is worth its own assertion here: the sigil lives in
 	// the option-ARGUMENT, so an attached spelling must not read the `+` as part of
 	// the option word.
 	words attached{{"tail", "-n5"}};
 	EXPECT_EQ(args::parse(kCount, attached.argv()).opts.count,
-	          (args::counted{5, false, 'n'}));
+	          (args::counted{5, args::sigil::none, 'n'}));
 	words attached_plus{{"tail", "-n+5"}};
 	EXPECT_EQ(args::parse(kCount, attached_plus.argv()).opts.count,
-	          (args::counted{5, true, 'n'}));
+	          (args::counted{5, args::sigil::plus, 'n'}));
 }
 
 TEST(Args, TheDefaultCountCarriesItsLetterAsWellAsItsNumber) {
 	// `tail` with no options is `-n 10`, not ten of nothing: a count with no letter
 	// would leave the utility to guess its own default unit in a second place.
 	words w({"tail"});
-	EXPECT_EQ(args::parse(kCount, w.argv()).opts.count, (args::counted{10, false, 'n'}));
+	EXPECT_EQ(args::parse(kCount, w.argv()).opts.count,
+	          (args::counted{10, args::sigil::none, 'n'}));
 }
 
 TEST(Args, TwoLettersSharingOneCountAreLastOneWinsForTheUnitToo) {
@@ -409,49 +473,235 @@ TEST(Args, TwoLettersSharingOneCountAreLastOneWinsForTheUnitToo) {
 	// these two the same way.
 	words lines_last{{"tail", "-c", "5", "-n", "2"}};
 	EXPECT_EQ(args::parse(kCount, lines_last.argv()).opts.count,
-	          (args::counted{2, false, 'n'}));
+	          (args::counted{2, args::sigil::none, 'n'}));
 
 	words bytes_last{{"tail", "-n", "2", "-c", "5"}};
 	EXPECT_EQ(args::parse(kCount, bytes_last.argv()).opts.count,
-	          (args::counted{5, false, 'c'}));
+	          (args::counted{5, args::sigil::none, 'c'}));
 
 	// And the sigil belongs to the winner rather than to the field's history.
 	words plus_then_plain{{"tail", "-c", "+5", "-n", "2"}};
 	EXPECT_EQ(args::parse(kCount, plus_then_plain.argv()).opts.count,
-	          (args::counted{2, false, 'n'}));
+	          (args::counted{2, args::sigil::none, 'n'}));
 }
 
-TEST(Args, ACountRefusesAMinusRatherThanReinterpretingIt) {
-	// coreutils reads `head -n -5` as "all but the last five" and `tail -n -5` as
-	// `tail -n 5`: a second algorithm and a silent reinterpretation. A `counted` has
-	// nowhere to put either, so both are `invalid argument to option -n` until #178
-	// decides what a minus means.
-	for (const char* spelling : {"-5", "-0", "+-5", "-+5"}) {
+TEST(Args, AMinusIsRefusedUnlessTheRowSaysItIsData) {
+	// A count that quietly accepted a sign nothing reads would be a wrong answer
+	// wearing a right one's clothes, so the default is still #177's refusal - and
+	// `+-5` and `-+5` are refused whatever the row says, because the second sign is
+	// neither a digit nor a suffix.
+	for (const char* spelling : {"-5", "-0"}) {
 		words w{{"tail", "-n", spelling}};
 		EXPECT_EQ(args::parse(kCount, w.argv()).err,
-		          (args::error{args::error_kind::invalid_argument, 'n'}))
+		          (args::error{args::error_kind::invalid_number, 'n'}))
 			<< spelling;
 	}
+	for (const char* spelling : {"+-5", "-+5"}) {
+		words w{{"tail", "-n", spelling}};
+		EXPECT_EQ(args::parse(kScaled, w.argv()).err,
+		          (args::error{args::error_kind::invalid_number, 'n'}))
+			<< spelling;
+	}
+}
+
+TEST(Args, ACountKeepsTheMinusItWasSpelledWithWhereTheRowAdmitsOne) {
+	// #178's data-minus. `head -n -5` is all but the last five lines and
+	// `tail -n -5` is the last five: two utilities, one spelling, two meanings, so
+	// the parse hands the sigil on rather than deciding.
+	words w{{"head", "-n", "-5"}};
+	EXPECT_EQ(args::parse(kScaled, w.argv()).opts.count,
+	          (args::counted{5, args::sigil::minus, 'n'}));
+
+	words attached{{"head", "-c-5"}};
+	EXPECT_EQ(args::parse(kScaled, attached.argv()).opts.count,
+	          (args::counted{5, args::sigil::minus, 'c'}));
+
+	words zero{{"head", "-n", "-0"}};
+	EXPECT_EQ(args::parse(kScaled, zero.argv()).opts.count,
+	          (args::counted{0, args::sigil::minus, 'n'}));
 }
 
 TEST(Args, ACountRefusesWhatIsNotANumberAndWhatWillNotFit) {
 	for (const char* spelling : {"abc", "", "+", "4x", "99999999999999999999"}) {
 		words w{{"tail", "-c", spelling}};
 		EXPECT_EQ(args::parse(kCount, w.argv()).err,
-		          (args::error{args::error_kind::invalid_argument, 'c'}))
+		          (args::error{args::error_kind::invalid_number, 'c'}))
 			<< spelling;
 	}
+}
+
+TEST(Args, ACountTakesTheMultiplierSuffixesCoreutilsTakes) {
+	// `xnumtoumax(..., "bkKmMGTPEZYRQ0")`, letter for letter. The `0` in that set
+	// is not a suffix: it says a SECOND one may follow, which is what makes `kB` a
+	// thousand and `K` a kibibyte.
+	struct {
+		const char* spelling;
+		long long value;
+	} const cases[] = {
+		{"1b", 512},          {"1k", 1024},          {"1K", 1024},
+		{"1kB", 1000},        {"1KB", 1000},         {"1KiB", 1024},
+		{"1m", 1024LL * 1024},{"1M", 1024LL * 1024}, {"1MB", 1000LL * 1000},
+		{"1MiB", 1024LL * 1024}, {"1kiB", 1024},
+		{"2G", 2LL * 1024 * 1024 * 1024},
+		{"1T", 1024LL * 1024 * 1024 * 1024},
+		{"1P", 1024LL * 1024 * 1024 * 1024 * 1024},
+		{"1E", 1024LL * 1024 * 1024 * 1024 * 1024 * 1024},
+		// A leading zero is a decimal zero, not an octal escape: coreutils reads
+		// these through `xdectoumax`, which is base ten.
+		{"007", 7},           {"0", 0},              {"010k", 10 * 1024},
+	};
+	for (const auto& c : cases) {
+		words w{{"head", "-c", c.spelling}};
+		const auto r = args::parse(kScaled, w.argv());
+		EXPECT_FALSE(r.err) << c.spelling;
+		EXPECT_EQ(r.opts.count.value, c.value) << c.spelling;
+	}
+}
+
+TEST(Args, ASuffixThatOverflowsOrIsNotAdmittedIsAnInvalidNumber) {
+	// `1Z` is 2^70 and `1Q` is 2^100, so overflow is what the last letters of the
+	// alphabet DO on a 64-bit machine rather than an exotic input. `1w` and `1c`
+	// are `xstrtoumax` suffixes that head and tail deliberately do not pass, and
+	// `1bB` is not a spelling of anything - `b` has no base for a second suffix to
+	// choose.
+	for (const char* spelling : {"1Z", "1Y", "1R", "1Q", "9999E", "1w", "1c", "1bB", "1i", "1KI"}) {
+		words w{{"head", "-c", spelling}};
+		EXPECT_EQ(args::parse(kScaled, w.argv()).err,
+		          (args::error{args::error_kind::invalid_number, 'c'}))
+			<< spelling;
+	}
+}
+
+TEST(Args, ACountWithNoSuffixSetTakesNoSuffix) {
+	// The set is the ROW's, not the library's: a spec that asked for none gets
+	// none, and `-n 1k` is then the trailing character it looks like.
+	words w{{"tail", "-n", "1k"}};
+	EXPECT_EQ(args::parse(kCount, w.argv()).err,
+	          (args::error{args::error_kind::invalid_number, 'n'}));
+}
+
+// ---------------------------------------------------------------------------
+// The obsolete leading-numeric operand (#178)
+// ---------------------------------------------------------------------------
+
+TEST(Args, AnObsoleteLeadingNumericWordIsConsumedBeforeTheGrammar) {
+	// `tail -5` and `tail +5c`: one word carrying a sigil, digits and a unit, read
+	// by the spec's own hook because `5` is not a letter any table can hold.
+	words plain{{"tail", "-5"}};
+	auto r = args::parse(kObsolete, plain.argv());
+	EXPECT_FALSE(r.err);
+	EXPECT_EQ(r.opts.count, (args::counted{5, args::sigil::none, 'n'}));
+	EXPECT_EQ(plain.index_of(r.rest), 2) << "the operands begin after the consumed word";
+
+	words from_start{{"tail", "+5c"}};
+	r = args::parse(kObsolete, from_start.argv());
+	EXPECT_FALSE(r.err);
+	EXPECT_EQ(r.opts.count, (args::counted{5, args::sigil::plus, 'c'}));
+
+	words lines{{"tail", "-5l", "f"}};
+	r = args::parse(kObsolete, lines.argv());
+	EXPECT_FALSE(r.err);
+	EXPECT_EQ(r.opts.count, (args::counted{5, args::sigil::none, 'n'}));
+	EXPECT_STREQ(*r.rest, "f");
+
+	// `b` is 512-byte blocks, which reaches `read_count` as the suffix it already
+	// is rather than as a multiplication of this hook's own.
+	words blocks{{"tail", "-2b"}};
+	r = args::parse(kObsolete, blocks.argv());
+	EXPECT_FALSE(r.err);
+	EXPECT_EQ(r.opts.count, (args::counted{1024, args::sigil::none, 'c'}));
+}
+
+TEST(Args, AnObsoleteWordThatDeclinesFallsThroughToTheOrdinaryGrammar) {
+	// `-5f` is `tail -n 5 -f`, and `-f` is another ticket; the hook declines and
+	// the word comes back as the illegal option it is. `-5x` is the same shape with
+	// no meaning at all.
+	for (const char* word : {"-5f", "-5x", "-5cc"}) {
+		words w{{"tail", word}};
+		EXPECT_EQ(args::parse(kObsolete, w.argv()).err,
+		          (args::error{args::error_kind::unknown_option, '5'}))
+			<< word;
+	}
+}
+
+TEST(Args, TheObsoleteFormIsHonouredOnlyWithAtMostOneOperandAfterIt) {
+	// coreutils' own gate, carried over: `tail -5 a b` is an illegal option there,
+	// not a two-file tail, and a shell that quietly accepted it would be teaching a
+	// script a spelling no other tail takes. `--` is the documented escape.
+	words two{{"tail", "-5", "a", "b"}};
+	EXPECT_EQ(args::parse(kObsolete, two.argv()).err,
+	          (args::error{args::error_kind::unknown_option, '5'}));
+
+	words option_after{{"tail", "-5", "-n", "2"}};
+	EXPECT_EQ(args::parse(kObsolete, option_after.argv()).err,
+	          (args::error{args::error_kind::unknown_option, '5'}));
+
+	words separated{{"tail", "-5", "--", "a"}};
+	auto r = args::parse(kObsolete, separated.argv());
+	EXPECT_FALSE(r.err);
+	EXPECT_EQ(r.opts.count.value, 5);
+	EXPECT_STREQ(*r.rest, "a") << "the -- is still read by the ordinary grammar";
+
+	// A lone `-` is an operand, so it does not count as an option word.
+	words dash{{"tail", "-5", "-"}};
+	EXPECT_FALSE(args::parse(kObsolete, dash.argv()).err);
+}
+
+TEST(Args, OnlyTheFIRSTWordCanBeAnObsoleteOne) {
+	// `tail f -5` is a tail of two files, one of them named `-5`... except that the
+	// grammar stops at the first operand, so `-5` is simply an operand. Either way
+	// the hook must not see it.
+	words w{{"tail", "f", "-5"}};
+	const auto r = args::parse(kObsolete, w.argv());
+	EXPECT_FALSE(r.err);
+	EXPECT_EQ(r.opts.count, (args::counted{10, args::sigil::none, 'n'}));
+	EXPECT_EQ(w.index_of(r.rest), 1);
+}
+
+TEST(Args, ASpecWithNoHookReadsALeadingNumericWordAsAnOperand) {
+	// The gate is the parser's, so a spec that declares no hook is untouched by it:
+	// `cd +1` is still a directory named `+1`.
+	words w{{"cd", "+1"}};
+	const auto r = args::parse(kCd, w.argv());
+	EXPECT_FALSE(r.err);
+	EXPECT_EQ(w.index_of(r.rest), 1);
+}
+
+TEST(Args, AnObsoleteWordWhoseDigitsDoNotFitIsAnInvalidNumber) {
+	words w{{"tail", "-99999999999999999999"}};
+	EXPECT_EQ(args::parse(kObsolete, w.argv()).err,
+	          (args::error{args::error_kind::invalid_number, 'n'}));
+}
+
+// ---------------------------------------------------------------------------
+// A second long name for one row (#178)
+// ---------------------------------------------------------------------------
+
+TEST(Args, ASecondLongNameWritesTheSameField) {
+	// `head --quiet` and `head --silent` are one option with two spellings. The
+	// header's static_asserts already prove the GRAMMAR accepts both; this is the
+	// store.
+	words quiet{{"head", "--quiet"}};
+	EXPECT_EQ(args::parse(kScaled, quiet.argv()).opts.quiet, 1);
+
+	words silent{{"head", "--silent"}};
+	EXPECT_EQ(args::parse(kScaled, silent.argv()).opts.quiet, 1);
+
+	words both{{"head", "--quiet", "--silent"}};
+	EXPECT_EQ(args::parse(kScaled, both.argv()).opts.quiet, 2)
+		<< "two spellings of one row are two occurrences of one option";
 }
 
 TEST(Args, ZeroIsACountAndSoIsPlusZero) {
 	// `tail -n 0` is the last no lines and `tail -n +0` is the whole file, so the
 	// two spellings of zero are not the same request and neither is an error.
 	words zero{{"tail", "-n", "0"}};
-	EXPECT_EQ(args::parse(kCount, zero.argv()).opts.count, (args::counted{0, false, 'n'}));
+	EXPECT_EQ(args::parse(kCount, zero.argv()).opts.count,
+	          (args::counted{0, args::sigil::none, 'n'}));
 
 	words plus_zero{{"tail", "-n", "+0"}};
 	EXPECT_EQ(args::parse(kCount, plus_zero.argv()).opts.count,
-	          (args::counted{0, true, 'n'}));
+	          (args::counted{0, args::sigil::plus, 'n'}));
 }
 
 // ---------------------------------------------------------------------------

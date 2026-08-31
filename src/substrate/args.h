@@ -117,6 +117,12 @@ enum class error_kind : std::uint8_t {
 	unknown_option,    // no row matches the letter, or `+x` where `-x` only
 	missing_argument,  // the last word was an option that needed an argument
 	invalid_argument,  // store_integral could not read the argument, or it did not fit
+	// A COUNT'S TEXT WAS NOT A NUMBER, or was one no field can hold (#178). It is
+	// separate from `invalid_argument` for one reason and it is not the wording:
+	// coreutils exits 1 for a bad NUMBER and the tree exits 2 for a bad OPTION, so
+	// the two have to be distinguishable by the one shared reporter. See
+	// runtime/diagnostic.h, which is where the statuses are.
+	invalid_number,
 };
 
 // Two bytes, returned by value, and it names the LETTER rather than the word so
@@ -156,17 +162,66 @@ static_assert(sizeof(error) == 2, "the error is meant to be two bytes in a regis
 // the last of the two this way; BSD's refuse the combination, and refusing would
 // need an error kind that means neither "unknown" nor "invalid argument".
 //
-// A LEADING `-` NEVER REACHES HERE. args refuses it (see `convert_count` in
-// args.cpp): coreutils reads `head -n -5` as "all but the last five" and
-// `tail -n -5` as `tail -n 5`, a second algorithm and a silent reinterpretation
-// respectively, and neither is guessed (#178).
+// THE SIGIL IS THREE-VALUED AND NOT TWO BOOLEANS (#178). #177 wrote it as
+// `bool plus`, because there were two spellings; a `-N` is the third, and a pair
+// of bools would make `plus && minus` a state the type admits and no reader can
+// name. What each of them means is the utility's - `head -n -5` is all but the
+// last five lines while `tail -n -5` is the last five, which is coreutils being
+// deliberately generous rather than this header being vague - and both of them
+// arrive here as `sigil::minus`.
+enum class sigil : std::uint8_t {
+	none,  // `5`
+	plus,  // `+5`: the position is measured from the START of the input
+	minus, // `-5`: coreutils' data-minus, whatever the utility makes of it
+};
+
 struct counted {
 	long long value = 0;
-	bool plus = false;  // it was spelled `+N`: the position is from the START
+	sigil spelled = sigil::none;
 	char letter = '\0'; // the option letter that last wrote it
 
 	constexpr bool operator==(const counted&) const noexcept = default;
 };
+
+// WHAT A COUNT'S TEXT MAY SAY BESIDES DIGITS, per row (#178).
+//
+// A count is not one grammar. `getopts`-shaped counts want digits and nothing
+// else; coreutils' `head` and `tail` want two more things, and both of them are
+// DATA rather than grammar - the parse still reads one word and stores one
+// number, and what changes is only which words it will read. So this is a field
+// of the row, not a setter kind and not a second parse loop.
+//
+// `minus_is_data`: a leading `-` is part of the NUMBER rather than a malformed
+// one. Without it `head -n -5` is `invalid number`, which is what #177 shipped
+// and what this replaces.
+//
+// `suffixes`: the multiplier letters this count admits, spelled exactly as
+// coreutils spells the same set - `xnumtoumax(..., "bkKmMGTPEZYRQ0")` for `head`
+// and `tail`. WHAT EACH LETTER MULTIPLIES BY lives in args.cpp with the rest of
+// the conversion; which of them a utility ADMITS is the utility's, which is why
+// this is a string and not a bool. The `0` in that set is coreutils' own flag
+// character and not a suffix: it says a second suffix (`B` for a power of 1000,
+// `iB` for a power of 1024) may follow the first, so `kB` is 1000 and `KiB` is
+// 1024. It is carried verbatim so the two spellings stay comparable.
+struct count_spec {
+	bool minus_is_data = false;
+	const char* suffixes = nullptr;
+
+	constexpr bool operator==(const count_spec&) const noexcept = default;
+};
+
+// ONE READING OF A COUNT, for the parse and for whatever else has to read one.
+//
+// `store_count` calls this, and so does the obsolete-option hook that `tail -5`
+// arrives through - which is the reason it is declared here rather than kept in
+// args.cpp with the other setters. Two readings of `5` in one utility is exactly
+// how `tail -5` and `tail -n 5` come to disagree about what a `b` multiplies by,
+// and substrate/numeric.h's whole header comment is about the fifteen sites that
+// happened to.
+//
+// False means the text is not a count this spec admits; `out` is then untouched.
+[[nodiscard]] bool read_count(std::string_view text, const count_spec& how,
+                              counted& out) noexcept;
 
 // ---------------------------------------------------------------------------
 // Binding a field
@@ -248,8 +303,10 @@ struct option {
 	std::uint8_t width = 0; // sizeof the bound field
 	bool is_signed = false; // of an integral field, for the range check
 	const char* name = nullptr;        // the long name, or none
+	const char* alias = nullptr;       // a SECOND long name - see also_named()
 	const char* placeholder = nullptr; // usage: the option-argument's name
 	const char* help_text = nullptr;
+	count_spec counts{};               // store_count's grammar - see count_spec
 	std::byte* (*at)(void*) noexcept = nullptr;
 	const void* bound_to = nullptr; // detail::key<S> of the struct this binds
 	// set_enum_value's value, byte-baked at compile time so the core needs no
@@ -385,6 +442,41 @@ struct option {
 		return also(b, true);
 	}
 
+	// A SECOND LONG NAME FOR THE SAME LETTER (#178).
+	//
+	//     option{'q', "quiet", field<&head_opts::headers>, header_mode::never}
+	//         .also_named("silent")
+	//
+	// `head --quiet` and `head --silent` are one option with two spellings, and
+	// coreutils has had both since the flag existed. A second ROW cannot say that:
+	// the spec refuses duplicate letters, and that refusal is the defect a
+	// hand-rolled if-chain hides forever - trading it away to serve one utility
+	// would be a bad exchange. So the synonym costs one pointer and one compare in
+	// the long-name matcher, which is the same argument `also()` makes for the
+	// companion field.
+	//
+	// ONE ALIAS, DELIBERATELY, for `also()`'s reason: two would widen every row in
+	// the tree for a case no utility here has.
+	[[nodiscard]] consteval option also_named(const char* second) const {
+		option copy = *this;
+		copy.alias = second;
+		return copy;
+	}
+
+	// THE COUNT'S GRAMMAR, for a `store_count` row (#178).
+	//
+	//     option{'n', field<&head_opts::count>, value("COUNT")}
+	//         .counting({.minus_is_data = true, .suffixes = "bkKmMGTPEZYRQ0"})
+	//
+	// See `count_spec`. A row that is not a count may not carry one - the spec
+	// says so at compile time, because a grammar that nothing reads is a grammar
+	// the reader will believe.
+	[[nodiscard]] consteval option counting(count_spec how) const {
+		option copy = *this;
+		copy.counts = how;
+		return copy;
+	}
+
 	// `+o NAME` as well as `-o NAME`.
 	//
 	// A TOGGLE gets the `+` sigil from its tag, because polarity is what a toggle
@@ -444,13 +536,55 @@ void malformed_option_spec_rows_bind_different_structs();
 void malformed_option_spec_more_than_64_rows();
 void malformed_option_spec_setter_disagrees_with_option_argument();
 void malformed_option_spec_companion_binds_a_different_struct();
+void malformed_option_spec_count_grammar_on_a_row_that_is_not_a_count();
+void malformed_option_spec_alias_without_a_long_name();
+
+// THE OBSOLETE LEADING-NUMERIC OPERAND, erased (#178).
+//
+// `tail -5`, `tail +5c`, `head -5l` are the spellings fingers learned before
+// POSIX wrote `-n`, and every tail on every machine still takes them. They are
+// not options: `5` is not a letter any table can hold, and the word is one token
+// whose whole shape - sigil, digits, unit letter - has to be read at once. So a
+// spec that wants them names a FUNCTION, consulted once, before the grammar sees
+// argv[1], and only when argv[1] matches `^[-+][0-9]` - which is the narrowest
+// gate that admits every obsolete spelling and no ordinary option word.
+//
+// IT RETURNS WHETHER IT CONSUMED THE WORD. Declining is the common answer and
+// must be free: `tail -5x` is not an obsolete option, so the word falls through
+// to the ordinary grammar and comes back as the illegal option it is. Consuming
+// means the operands begin one word later, which the parse arranges by starting
+// its cursor at argv[2] - so `tail -5 -- f` still reads the `--` through the same
+// grammar as every other utility.
+//
+// IT IS A PARSE-TIME AFFAIR AND NOT A GRAMMAR ONE. The hook WRITES a field, and
+// `scan` is deliberately store-free so that it can be a constant expression; a
+// spec that declares one therefore has a `scan` that does not know about it.
+// Nothing in the tree scans a hooked spec, and the tests for the hook are the
+// runtime ones in tests/unit/args_tests.cpp for exactly this reason.
+using leading_numeric_hook = bool (*)(char** argv, void* into, error& err) noexcept;
 
 template <class T, std::size_t N>
 struct spec_table {
 	using bound = T;
 	std::array<option, N> rows;
+	leading_numeric_hook leading = nullptr;
 
 	[[nodiscard]] constexpr std::span<const option> view() const noexcept { return rows; }
+
+	// `spec<tail_opts>(...).leading_numeric<&tail_obsolete>()`, where the function
+	// is `bool (char** argv, tail_opts& into, error& err) noexcept`. Typed at the
+	// declaration, erased in the table, exactly as a row's projection is.
+	template <auto Fn>
+	[[nodiscard]] consteval spec_table leading_numeric() const {
+		static_assert(std::is_same_v<decltype(Fn), bool (*)(char**, T&, error&) noexcept>,
+		              "a leading-numeric hook is bool(char**, T&, error&) noexcept, where T "
+		              "is the struct the spec binds");
+		spec_table copy = *this;
+		copy.leading = +[](char** argv, void* into, error& err) noexcept -> bool {
+			return Fn(argv, *static_cast<T*>(into), err);
+		};
+		return copy;
+	}
 };
 
 namespace detail {
@@ -486,14 +620,26 @@ consteval void validate(const std::array<option, N>& rows) {
 				rows[i].set == setter::store_count;
 		if (wants_argument != (rows[i].takes == arg::required))
 			malformed_option_spec_setter_disagrees_with_option_argument();
+		// A grammar nothing reads is a grammar the reader will believe.
+		if (rows[i].counts != count_spec{} && rows[i].set != setter::store_count)
+			malformed_option_spec_count_grammar_on_a_row_that_is_not_a_count();
+		if (rows[i].alias != nullptr && rows[i].name == nullptr)
+			malformed_option_spec_alias_without_a_long_name();
 		for (std::size_t j = i + 1; j < N; ++j) {
 			// The defect a hand-rolled if-chain hides forever, because the
 			// second branch is simply never reached.
 			if (rows[j].letter == rows[i].letter)
 				malformed_option_spec_duplicate_letter();
-			if (same_name(rows[i].name, rows[j].name))
+			// Every spelling against every other one: an alias that collides is
+			// as unreachable as a duplicate primary name, and harder to see.
+			if (same_name(rows[i].name, rows[j].name) ||
+			    same_name(rows[i].name, rows[j].alias) ||
+			    same_name(rows[i].alias, rows[j].name) ||
+			    same_name(rows[i].alias, rows[j].alias))
 				malformed_option_spec_duplicate_long_name();
 		}
+		if (same_name(rows[i].name, rows[i].alias))
+			malformed_option_spec_duplicate_long_name();
 	}
 }
 
@@ -589,7 +735,9 @@ struct step {
 
 	std::size_t i = rows.size();
 	for (std::size_t k = 0; k < rows.size(); ++k)
-		if (rows[k].name != nullptr && std::string_view{rows[k].name} == name) {
+		// Both spellings, because `--silent` is `--quiet` (see also_named()).
+		if ((rows[k].name != nullptr && std::string_view{rows[k].name} == name) ||
+		    (rows[k].alias != nullptr && std::string_view{rows[k].alias} == name)) {
 			i = k;
 			break;
 		}
@@ -719,8 +867,8 @@ namespace detail {
 // THE WHOLE PARSE LOOP, and there is one of it. Defined in args.cpp so it is
 // compiled once for the program rather than once per utility - the property that
 // separates this design from every templated option library the note measured.
-[[nodiscard]] scan_result parse_core(std::span<const option> rows, char** argv,
-                                     void* into) noexcept;
+[[nodiscard]] scan_result parse_core(std::span<const option> rows, leading_numeric_hook leading,
+                                     char** argv, void* into) noexcept;
 
 } // namespace detail
 
@@ -731,7 +879,7 @@ namespace detail {
 template <class T, std::size_t N>
 [[nodiscard]] result<T> parse(const spec_table<T, N>& s, char** argv) noexcept {
 	result<T> out;
-	const scan_result r = detail::parse_core(s.view(), argv, &out.opts);
+	const scan_result r = detail::parse_core(s.view(), s.leading, argv, &out.opts);
 	out.rest = r.rest;
 	out.err = r.err;
 	return out;
@@ -752,7 +900,7 @@ template <class T, std::size_t N>
 // about the grammar is reachable from here.
 template <class T, std::size_t N>
 [[nodiscard]] scan_result parse_into(const spec_table<T, N>& s, char** argv, T& into) noexcept {
-	return detail::parse_core(s.view(), argv, &into);
+	return detail::parse_core(s.view(), s.leading, argv, &into);
 }
 
 // ---------------------------------------------------------------------------
@@ -810,7 +958,7 @@ inline constexpr auto kProbe = spec<opts>(
 	option{'e', field<&opts::e>},
 	option{'x', field<&opts::x>, toggle},
 	option{'v', field<&opts::verbosity>, count},
-	option{'d', "delimiter", field<&opts::delimiter>, value("SEP")});
+	option{'d', "delimiter", field<&opts::delimiter>, value("SEP")}.also_named("sep"));
 
 // The scan, over a mutable argv the way a utility receives one.
 constexpr scan_result run(std::span<char*> argv) { return scan(kProbe.view(), argv.data()); }
@@ -935,8 +1083,22 @@ constexpr bool a_long_name_matches_where_a_row_declares_one() {
 	       run(unknown).err == error{error_kind::unknown_option, '\0'};
 }
 
+constexpr bool a_second_long_name_reaches_the_same_row() {
+	// `head --quiet` and `head --silent` in one row - see also_named(). The alias
+	// is a spelling of the option, so it takes its option-argument the same way and
+	// is refused for the same reasons.
+	char a0[] = "x", a1[] = "--sep", a2[] = ":", a3[] = "v", *separate[] = {a0, a1, a2, a3,
+	                                                                        nullptr};
+	char b0[] = "x", b1[] = "--sep=:", b2[] = "v", *attached[] = {b0, b1, b2, nullptr};
+	char c0[] = "x", c1[] = "--sepp", *near_miss[] = {c0, c1, nullptr};
+	return !run(separate).err && run(separate).rest == separate + 3 && !run(attached).err &&
+	       run(attached).rest == attached + 2 &&
+	       run(near_miss).err == error{error_kind::unknown_option, '\0'};
+}
+
 static_assert(operands_begin_after_a_cluster(), "XBD 12.2 Guideline 5: options may cluster");
 static_assert(a_long_name_matches_where_a_row_declares_one(), "and only where one is declared");
+static_assert(a_second_long_name_reaches_the_same_row(), "--quiet and --silent are one row");
 static_assert(an_attached_option_argument_is_consumed(), "Guideline 7: -dX");
 static_assert(a_separate_option_argument_is_consumed(), "Guideline 7: -d X");
 static_assert(a_cluster_may_end_in_an_argument_taking_option(), "Guideline 5 with Guideline 7");
