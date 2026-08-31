@@ -255,6 +255,73 @@ TEST(Args, ACounterCountsEveryAppearance) {
 	EXPECT_EQ(r.opts.verbosity, 4);
 }
 
+// ---------------------------------------------------------------------------
+// The companion: one letter, two fields (#180)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// `ls`'s shape, reduced to the part that needed the feature. `-n` is the long
+// format AND numeric ids; `-C` is a different format AND clears the flag `-1`
+// sets. Neither pair is derivable from the other, which is the whole argument.
+enum class shape : std::uint8_t { undecided, one, columns, long_form };
+
+struct twin_opts {
+	shape how = shape::undecided;
+	bool numeric = false;
+	bool one_last = false;
+};
+
+constexpr auto kTwin = args::spec<twin_opts>(
+	args::option{'C', args::field<&twin_opts::how>, shape::columns}
+		.also(args::field<&twin_opts::one_last>, false),
+	args::option{'l', args::field<&twin_opts::how>, shape::long_form}
+		.also(args::field<&twin_opts::one_last>, false),
+	args::option{'n', args::field<&twin_opts::how>, shape::long_form}
+		.also(args::field<&twin_opts::numeric>),
+	args::option{'1', args::field<&twin_opts::one_last>});
+
+} // namespace
+
+TEST(Args, ACompanionWritesASecondFieldFromTheSameLetter) {
+	words w{{"x", "-n"}};
+	const auto r = args::parse(kTwin, w.argv());
+	EXPECT_FALSE(r.err);
+	EXPECT_EQ(r.opts.how, shape::long_form);
+	EXPECT_TRUE(r.opts.numeric) << "the companion is the second half of the letter";
+	EXPECT_FALSE(r.opts.one_last);
+}
+
+TEST(Args, ACompanionMayWriteFalseAndTheTwoFieldsStayIndependent) {
+	// `-n -C`: the format moves and the numeric ids stay, which is the case one
+	// wider enum could not hold - it would have to forget the modifier to change
+	// the format.
+	words moved{{"x", "-n", "-C"}};
+	const auto r = args::parse(kTwin, moved.argv());
+	EXPECT_EQ(r.opts.how, shape::columns);
+	EXPECT_TRUE(r.opts.numeric);
+
+	// `-1 -C` and `-C -1`: the flag the companion clears is what makes `-1`'s
+	// position mean something at all.
+	words one_then_columns{{"x", "-1", "-C"}};
+	EXPECT_FALSE(args::parse(kTwin, one_then_columns.argv()).opts.one_last);
+	words columns_then_one{{"x", "-C", "-1"}};
+	EXPECT_TRUE(args::parse(kTwin, columns_then_one.argv()).opts.one_last);
+}
+
+TEST(Args, ACompanionFiresInsideAClusterAndOnEveryAppearance) {
+	words clustered{{"x", "-Cn"}};
+	const auto r = args::parse(kTwin, clustered.argv());
+	EXPECT_EQ(r.opts.how, shape::long_form);
+	EXPECT_TRUE(r.opts.numeric);
+	// The grammar does not know a companion exists: it is the row's store, so a
+	// clustered letter and a separate word are the same thing here as everywhere.
+	words separate{{"x", "-C", "-n"}};
+	const auto s = args::parse(kTwin, separate.argv());
+	EXPECT_EQ(s.opts.how, r.opts.how);
+	EXPECT_EQ(s.opts.numeric, r.opts.numeric);
+}
+
 TEST(Args, AStoredViewPointsIntoArgvRatherThanCopyingIt) {
 	words w{{"x", "-o", "errexit"}};
 	const auto r = args::parse(kWide, w.argv());

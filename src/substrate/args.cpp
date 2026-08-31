@@ -148,6 +148,13 @@ error apply(const option& row, void* into, bool plus, const char* argument) noex
 		break;
 	}
 	}
+	// THE COMPANION, AFTER the setter and never instead of it: a row that failed
+	// to convert its option-argument returned above, so the second field is
+	// written exactly when the first one was. The bytes were baked by
+	// `option::also`, so this is the same type-free, byte-order-free store
+	// `set_enum_value` makes.
+	if (row.also_at != nullptr)
+		std::memcpy(row.also_at(into), row.also_value.data(), row.also_width);
 	return error{};
 }
 

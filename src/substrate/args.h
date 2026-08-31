@@ -216,6 +216,12 @@ struct option {
 	// set_enum_value's value, byte-baked at compile time so the core needs no
 	// knowledge of the field's type and no assumption about byte order.
 	std::array<std::byte, MAX_BOUND_FIELD> value{};
+	// THE COMPANION - see `also()` below. A second field this row writes with a
+	// fixed value, or nothing at all when `also_at` is null.
+	std::byte* (*also_at)(void*) noexcept = nullptr;
+	const void* also_bound_to = nullptr;
+	std::uint8_t also_width = 0;
+	std::array<std::byte, MAX_BOUND_FIELD> also_value{};
 
 	// --- the declaration forms ---------------------------------------------
 
@@ -285,6 +291,54 @@ struct option {
 		return copy;
 	}
 
+	// A SECOND FIELD THE SAME LETTER WRITES (#180).
+	//
+	//     option{'n', field<&ls_opts::shape>, format::long_form}
+	//         .also(field<&ls_opts::numeric_ids>, true)
+	//
+	// One letter, two facts. `ls -n` is "the long format" AND "numeric ids", `ls
+	// -f` is "unsorted" AND "show the dot files", and neither pair is derivable
+	// from the other: a `-C` after the `-n` must take the format away and leave
+	// the numeric ids where they are, which is exactly what two independent
+	// fields do and exactly what one wider enum could not.
+	//
+	// WHY THE COMPANION IS A FIXED VALUE AND NOT A SETTER KIND. Everything a
+	// second field ever needs here is "write this constant" - `true`, `false`,
+	// an enum member. An option-argument has one destination by construction (the
+	// grammar reads one word), and a counter that two rows shared would be a
+	// counter neither of them owns. So the companion is `set_enum_value`'s store
+	// and nothing else, which is why it costs a pointer and a baked value rather
+	// than a second setter switch.
+	//
+	// WHY NOT A SECOND ROW FOR THE SAME LETTER. Because the spec refuses
+	// duplicate letters, and that refusal is load-bearing: it is the defect a
+	// hand-rolled if-chain hides forever. Admitting duplicates to serve one
+	// utility would trade a compile-time error every other spec relies on for a
+	// feature that fits in one field of a row.
+	//
+	// ONE COMPANION, DELIBERATELY. Two would double the row again for a case no
+	// utility in the tree has; a letter that really needs three fields wants a
+	// wider field, not a longer row.
+	template <auto Member, class V>
+	[[nodiscard]] consteval option also(binding<Member>, V v) const {
+		using field_type = typename binding<Member>::type;
+		static_assert(std::is_same_v<V, field_type>,
+		              "the value a companion writes must have the bound field's own type");
+		option copy = *this;
+		copy.also_at = &binding<Member>::at;
+		copy.also_bound_to = &detail::key<typename binding<Member>::klass>;
+		copy.also_width = static_cast<std::uint8_t>(sizeof(field_type));
+		copy.also_value = baked(v);
+		return copy;
+	}
+
+	// `.also(field<&o::all>)` - a bool companion set to true, which is what most
+	// of them are.
+	template <auto Member>
+	[[nodiscard]] consteval option also(binding<Member> b) const {
+		return also(b, true);
+	}
+
 	// `+o NAME` as well as `-o NAME`.
 	//
 	// A TOGGLE gets the `+` sigil from its tag, because polarity is what a toggle
@@ -314,11 +368,18 @@ private:
 	// rather than in the core is what keeps the core free of both the field's
 	// type and any assumption about byte order.
 	template <class V>
-	consteval void bake(V v) {
+	static consteval std::array<std::byte, MAX_BOUND_FIELD> baked(V v) {
 		static_assert(sizeof(V) <= MAX_BOUND_FIELD);
+		std::array<std::byte, MAX_BOUND_FIELD> out{};
 		const auto bytes = std::bit_cast<std::array<std::byte, sizeof(V)>>(v);
 		for (std::size_t i = 0; i < sizeof(V); ++i)
-			value[i] = bytes[i];
+			out[i] = bytes[i];
+		return out;
+	}
+
+	template <class V>
+	consteval void bake(V v) {
+		value = baked(v);
 	}
 };
 
@@ -336,6 +397,7 @@ void malformed_option_spec_duplicate_long_name();
 void malformed_option_spec_rows_bind_different_structs();
 void malformed_option_spec_more_than_64_rows();
 void malformed_option_spec_setter_disagrees_with_option_argument();
+void malformed_option_spec_companion_binds_a_different_struct();
 
 template <class T, std::size_t N>
 struct spec_table {
@@ -367,6 +429,10 @@ consteval void validate(const std::array<option, N>& rows) {
 			malformed_option_spec_non_alphanumeric_letter();
 		if (rows[i].bound_to != &key<T>)
 			malformed_option_spec_rows_bind_different_structs();
+		// A companion is a field of the SAME struct, checked here rather than in
+		// `also()` so the whole family of diagnostics stays in one place.
+		if (rows[i].also_at != nullptr && rows[i].also_bound_to != &key<T>)
+			malformed_option_spec_companion_binds_a_different_struct();
 		// The setter and the grammar have to agree, or a row would silently
 		// read an argument it never stores, or store one it never read.
 		const bool wants_argument =
