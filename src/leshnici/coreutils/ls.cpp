@@ -1,6 +1,7 @@
 #include "leshnici/coreutils/builtins.h"
 
 #include "leshnici/coreutils/filevercmp.h"
+#include "leshnici/coreutils/quoting.h"
 #include "runtime/diagnostic.h"
 #include "substrate/args.h"
 #include "substrate/collate.h"
@@ -29,8 +30,8 @@
 #include <vector>
 
 // POSIX XCU `ls`, WHOLE (#180), plus coreutils' long spellings, selection
-// patterns and layout knobs (#219), its human sizes (#220) and its sort words
-// (#221) - #181's first three sub-tickets.
+// patterns and layout knobs (#219), its human sizes (#220), its sort words
+// (#221) and its quoting styles (#222) - #181's first four sub-tickets.
 //
 // #219 ADDED: every long name coreutils gives a letter this file already had,
 // the long-only rows `--format=WORD`, `--time=WORD`, `--indicator-style=WORD`,
@@ -48,10 +49,15 @@
 // `-c`, `-u` or `--time=` with no long format and no sort of its own sorts by
 // that time. See `sort_entries` and `resolve`.
 //
-// What is still absent is the rest of #181's table - the
-// quoting styles (4/7), `--time=birth` and `--time-style` (5/7) and the colour
-// (6/7) - and where an absence is visible from here it is argued where it
-// happens rather than left to be discovered.
+// #222 ADDED THE QUOTING: `--quoting-style=WORD` over gnulib quotearg's styles
+// (ported whole in quoting.h, with the flavour-selected tty default that put
+// `LESH_LS_G_FLAVOR` into the tree - see flavor.h), the letters `-N -Q -b`,
+// `--show-control-chars` against `-q`, `QUOTING_STYLE`, and coreutils'
+// alignment pad on the unquoted names of a partly-quoted block.
+//
+// What is still absent is the rest of #181's table - `--time=birth` and
+// `--time-style` (5/7) and the colour (6/7) - and where an absence is visible
+// from here it is argued where it happens rather than left to be discovered.
 //
 // What #165 shipped was `-a -l -1`, a byte-order sort and a space-wrapped
 // listing that was not anybody's column layout. That was the right first move
@@ -200,16 +206,20 @@ enum class follow : std::uint8_t {
 
 // `-q`, whose POSIX default is on when the output is a terminal.
 //
-// `literal` IS `--zero`'s, and today only `--zero`'s: coreutils' ZERO_OPTION
-// writes `hide_control_chars_opt = false` outright rather than leaving it
-// undecided, so `ls --zero` at a terminal prints a control byte as itself while
-// `ls --zero -q` - the `-q` LATER, and this is an ordinary last-one-wins group -
-// puts the `?` back. #181's ticket 4/7 owns `-N`/`--literal` and the rest of
-// `--quoting-style`, which land in this same field.
-enum class quoting : std::uint8_t {
+// THIS IS NOT THE QUOTING STYLE, and keeping them apart is #222's first fact:
+// coreutils' `qmark_funny_chars` and its quoting style are independent stores,
+// so `ls --quoting-style=literal` at a terminal STILL writes `?` for a tab
+// (measured) - the substitution runs over the QUOTED bytes, it just finds
+// nothing left to replace under an escaping style. `raw` is written by
+// `--show-control-chars` and by `--zero` - coreutils' ZERO_OPTION writes
+// `hide_control_chars_opt = false` outright rather than leaving it undecided,
+// so `ls --zero` at a terminal prints a control byte as itself while
+// `ls --zero -q` - the `-q` LATER, an ordinary last-one-wins group - puts the
+// `?` back.
+enum class control_chars : std::uint8_t {
 	undecided,
-	question_marks,  // -q
-	literal,         // --zero
+	question_marks,  // -q, --hide-control-chars
+	raw,             // --show-control-chars, and --zero's companion
 };
 
 // HOW A SIZE IS SPELLED (#220), and the three of them are a mode group for
@@ -255,7 +265,11 @@ struct ls_opts {
 	bool explicit_time = false;
 	indicator marks = indicator::none;
 	follow links = follow::undecided;
-	quoting quotes = quoting::undecided;
+	// THE STYLE AND THE `?`s ARE TWO FIELDS because they are coreutils' two
+	// stores - see `control_chars` above. `undecided` on the style is what sends
+	// `resolve` to `QUOTING_STYLE` and then to the flavour's tty default.
+	quote_style quotes = quote_style::undecided;
+	control_chars controls = control_chars::undecided;
 	bool reverse = false;         // -r
 	bool group_dirs = false;      // --group-directories-first
 	bool recursive = false;       // -R
@@ -339,6 +353,71 @@ constexpr std::array<args::word_choice, 4> kIndicatorWords{{
 	args::word("classify", indicator::classify),
 }};
 
+// coreutils' `quoting_style_args`, in its order, minus `c-maybe` (#222) - see
+// quoting.h for why that word is refused rather than guessed at. The prefix
+// grammar is argmatch's again: `--quoting-style=shell` is exact, `shell-e` and
+// `l` are ambiguous, `cl` is `clocale` - and losing `c-maybe` makes `c-` an
+// unknown word here where coreutils accepts it, the refused-now shape.
+//
+// kQuotingEnvWords BELOW IS THE SAME LIST AGAIN, as pairs, because
+// `QUOTING_STYLE` is matched AFTER the parse (resolve reads it off the shell)
+// and `word_choice` bakes its value into bytes only `args` can apply. The two
+// tables must stay in step, which is what the adjacent declaration is for.
+constexpr std::array<args::word_choice, 9> kQuotingWords{{
+	args::word("literal", quote_style::literal),
+	args::word("shell", quote_style::shell),
+	args::word("shell-always", quote_style::shell_always),
+	args::word("shell-escape", quote_style::shell_escape),
+	args::word("shell-escape-always", quote_style::shell_escape_always),
+	args::word("c", quote_style::c),
+	args::word("escape", quote_style::escape),
+	args::word("locale", quote_style::locale),
+	args::word("clocale", quote_style::clocale),
+}};
+
+struct quoting_env_word {
+	std::string_view text;
+	quote_style value;
+};
+constexpr std::array<quoting_env_word, 9> kQuotingEnvWords{{
+	{"literal", quote_style::literal},
+	{"shell", quote_style::shell},
+	{"shell-always", quote_style::shell_always},
+	{"shell-escape", quote_style::shell_escape},
+	{"shell-escape-always", quote_style::shell_escape_always},
+	{"c", quote_style::c},
+	{"escape", quote_style::escape},
+	{"locale", quote_style::locale},
+	{"clocale", quote_style::clocale},
+}};
+
+// argmatch over the environment's word: exact match first, then a prefix that
+// is unique BY VALUE - `shell-escape-a` names one style even though it prefixes
+// nothing else, and `use`-style value collapses do not arise in this list but
+// the rule is the parser's and the two must agree. An unmatched or ambiguous
+// word answers `undecided`, and QUIETLY: coreutils warns about a bogus
+// QUOTING_STYLE where this shell says nothing, for `terminal_width`'s reason
+// about COLUMNS - a diagnostic on every `ls` of a session whose environment is
+// junk is worse than the default it falls back to, and the three environment
+// readers in this file have to answer the same way or the set reads as an
+// accident. (The same quiet swallows `QUOTING_STYLE=c-maybe`, which coreutils
+// would honour; the word is refused wherever it is spelled.)
+[[nodiscard]] quote_style match_quoting_word(std::string_view text) noexcept {
+	if (text.empty())
+		return quote_style::undecided;
+	quote_style found = quote_style::undecided;
+	for (const quoting_env_word& word : kQuotingEnvWords) {
+		if (word.text == text)
+			return word.value;
+		if (word.text.size() > text.size() && word.text.substr(0, text.size()) == text) {
+			if (found != quote_style::undecided && found != word.value)
+				return quote_style::undecided;  // ambiguous
+			found = word.value;
+		}
+	}
+	return found;
+}
+
 // coreutils' `sort_args`, in its order (#221). Every word here is also a
 // letter's meaning except `width`, which has no letter anywhere. Argmatch's
 // value rule does the interesting work again: `--sort=n` is refused because
@@ -380,9 +459,10 @@ constexpr std::array<args::word_choice, 7> kSortWords{{
 // THE LONG NAMES ARE COREUTILS' OWN (#219), taken from its `long_options[]` and
 // not invented: a letter gets the name coreutils gives it or no name at all, so
 // `-p` has none (coreutils spells it `--indicator-style=slash`) and neither do
-// `-C -S -c -f -g -l -m -o -t -u -x -1`. Four rows are LONG-ONLY, exactly as
+// `-C -S -c -f -g -l -m -o -t -u -x -1`. Some rows are LONG-ONLY, exactly as
 // coreutils declares them - `--format`, `--time`, `--indicator-style`, `--hide`,
-// `--file-type`, `--no-group`, `--zero` and
+// `--file-type`, `--no-group`, `--quoting-style`, `--show-control-chars`,
+// `--zero` and
 // `--dereference-command-line-symlink-to-dir` have no short spelling, and
 // inventing one would be a letter `ls` could never take back. `--no-group` is
 // coreutils' `-G`, which is DELIBERATELY ABSENT here for the reason above, so
@@ -404,6 +484,10 @@ constexpr auto kLs = args::spec<ls_opts>(
 		.help("do not list any name matching the shell pattern"),
 	args::option{'L', "dereference", args::field<&ls_opts::links>, follow::always}
 		.help("follow every symbolic link"),
+	args::option{'N', "literal", args::field<&ls_opts::quotes>, quote_style::literal}
+		.help("write names without quoting"),
+	args::option{'Q', "quote-name", args::field<&ls_opts::quotes>, quote_style::c}
+		.help("write names in double quotes, with C escapes"),
 	args::option{'R', "recursive", args::field<&ls_opts::recursive>}
 		.help("list every subdirectory encountered, recursively"),
 	args::option{'S', args::field<&ls_opts::sort_by>, ordering::size}
@@ -424,6 +508,8 @@ constexpr auto kLs = args::spec<ls_opts>(
 		.help("sort by extension - the text from the last dot - then by name"),
 	args::option{'a', "all", args::field<&ls_opts::visibility>, dot_files::all}
 		.help("list entries whose names begin with a dot"),
+	args::option{'b', "escape", args::field<&ls_opts::quotes>, quote_style::escape}
+		.help("write C escapes for spaces and nongraphic characters"),
 	args::option{'c', args::field<&ls_opts::clock>, time_field::changed}
 		.also(args::field<&ls_opts::explicit_time>)
 		.help("use the status change time for sorting and for the long format"),
@@ -456,8 +542,8 @@ constexpr auto kLs = args::spec<ls_opts>(
 		.help("the long format without the group column"),
 	args::option{'p', args::field<&ls_opts::marks>, indicator::slash}
 		.help("append `/` to a directory's name"),
-	args::option{'q', "hide-control-chars", args::field<&ls_opts::quotes>,
-	             quoting::question_marks}
+	args::option{'q', "hide-control-chars", args::field<&ls_opts::controls>,
+	             control_chars::question_marks}
 		.help("write a `?` for each control character in a name"),
 	args::option{'r', "reverse", args::field<&ls_opts::reverse>}
 		.help("reverse whichever order is in force"),
@@ -508,6 +594,13 @@ constexpr auto kLs = args::spec<ls_opts>(
 		.help("none, slash, file-type or classify"),
 	args::option{'\0', "no-group", args::field<&ls_opts::no_group>}
 		.help("leave the group column out of the long format"),
+	args::option{'\0', "quoting-style", args::field<&ls_opts::quotes>,
+	             args::from_words(kQuotingWords)}
+		.help("literal, shell, shell-always, shell-escape, shell-escape-always, "
+		      "c, escape, locale or clocale"),
+	args::option{'\0', "show-control-chars", args::field<&ls_opts::controls>,
+	             control_chars::raw}
+		.help("write control characters in names as themselves"),
 	args::option{'\0', "si", args::field<&ls_opts::sizes>, size_style::si}
 		.help("like -h, but in powers of 1000 rather than 1024"),
 	args::option{'\0', "sort", args::field<&ls_opts::sort_by>, args::from_words(kSortWords)}
@@ -516,15 +609,18 @@ constexpr auto kLs = args::spec<ls_opts>(
 	args::option{'\0', "time", args::field<&ls_opts::clock>, args::from_words(kTimeWords)}
 		.also(args::field<&ls_opts::explicit_time>)
 		.help("access, atime, ctime, modification, mtime, status or use"),
-	// `--zero` IS THREE FACTS, which is why args grew a second companion (#219).
-	// coreutils' ZERO_OPTION sets the terminator, applies `-1`'s rule verbatim -
-	// "one per line unless the format is already long" - and turns the `?`
-	// substitution off; the two it does not do here are the colour and the
-	// quoting style #181's tickets 6/7 and 4/7 own. Each is an ordinary store, so
-	// a later `-C`, `-l` or `-q` takes its own fact back and leaves the others.
+	// `--zero` IS FOUR FACTS, which is why args grew a third companion (#222,
+	// after #219 earned the second). coreutils' ZERO_OPTION sets the terminator,
+	// applies `-1`'s rule verbatim - "one per line unless the format is already
+	// long" - turns the `?` substitution off AND writes the quoting style to
+	// literal; the one it does not do here is the colour #181's ticket 6/7 owns.
+	// Each is an ordinary store, so a later `-C`, `-q` or `--quoting-style` takes
+	// its own fact back and leaves the others - `ls --quoting-style=shell --zero`
+	// is literal and `ls --zero --quoting-style=shell` quotes, both measured.
 	args::option{'\0', "zero", args::field<&ls_opts::eol>, '\0'}
 		.also(args::field<&ls_opts::one_last>, true)
-		.also(args::field<&ls_opts::quotes>, quoting::literal)
+		.also(args::field<&ls_opts::controls>, control_chars::raw)
+		.also(args::field<&ls_opts::quotes>, quote_style::literal)
 		.help("end each output line with NUL rather than a newline"));
 
 // ---------------------------------------------------------------------------
@@ -554,6 +650,12 @@ struct fileinfo {
 	mode_t link_mode = 0;      // the TARGET's mode, for `-l -F`
 	bool link_mode_ok = false;
 	std::size_t width = 0;  // the printed name's display width, indicator included
+	// THE QUOTE PASS REWROTE THIS NAME (#222) - outer quotes or escapes. Read by
+	// the alignment pad: in a block where SOME name got quotes, the ones that did
+	// not are printed one space later so the first columns of the names line up,
+	// which is coreutils' align_variable_outer_quotes. Recorded at `measure` time
+	// because that is the one place the quote pass has already run per entry.
+	bool quoted = false;
 	// The `-i` and `-s` cells' widths, measured once at gobble time. The column
 	// solver reads them once per entry PER CANDIDATE column count, so anything
 	// that formatted a number in there would be the one allocation in this file
@@ -1053,19 +1155,11 @@ using size_buffer = char[48];
 	return false;
 }
 
-// The name as it will be printed. Returns the argument untouched when there is
-// nothing to replace, which is every name on a normal filesystem, so the scratch
-// string is written to only for the names that need it.
-[[nodiscard]] std::string_view printable(std::string_view name, bool hide_control,
-                                         std::string& scratch) {
-	if (!hide_control || !has_control_bytes(name))
-		return name;
-	scratch.assign(name);
-	for (char& c : scratch)
-		if (is_control_byte(static_cast<unsigned char>(c)))
-			c = '?';
-	return scratch;
-}
+// WHAT WAS `printable` IS NOW `lister::shown` (#222): the quote pass first,
+// then this substitution over the QUOTED bytes - ls.c's own order, which is why
+// `--quoting-style=c -q` changes nothing (the escapes already removed every
+// control) while `--quoting-style=shell -q` writes `'a?b'` (plain shell leaves
+// a control raw inside its quotes, and the `?` then lands on it).
 
 // `/ * @ | =`, or nothing. coreutils' `get_type_indicator`, with the Solaris door
 // dropped and with the stat always present - a format that asks for an indicator
@@ -1217,6 +1311,8 @@ private:
 	[[nodiscard]] bool ignored(const char* name) const noexcept;
 	void gobble(std::string_view name, const char* full_path, bool command_line);
 	void measure(fileinfo& f);
+	[[nodiscard]] std::string_view shown(std::string_view raw, std::string_view force,
+	                                     std::string& scratch, bool* quoted = nullptr) const;
 	[[nodiscard]] std::string_view name_of(const fileinfo& f) const noexcept {
 		return std::string_view{_arena.data() + f.name_at, f.name_size};
 	}
@@ -1264,6 +1360,17 @@ private:
 	pattern_lists& _patterns;
 	layout _shape = layout::one_per_line;
 	bool _hide_control = false;
+	// THE RESOLVED QUOTING (#222): the style after the flags, `QUOTING_STYLE` and
+	// the flavour default have all spoken; whether this listing pads unquoted
+	// names (ls.c's align_variable_outer_quotes - a per-invocation fact of the
+	// style and the format); whether the CURRENT BLOCK has a quoted name (a
+	// per-block fact, refreshed in `measure_frills`); and the characters whose
+	// mere presence forces or joins the quoting (gnulib's quote_these_too - a
+	// space under `-b`, the indicator characters under `-F`/`--file-type`).
+	quote_style _quotes = quote_style::literal;
+	bool _align_quotes = false;
+	bool _some_quoted = false;
+	std::string _filename_force;
 	bool _headers = false;
 	bool _wrote_a_block = false;
 	// ZERO IS NO LIMIT, which is coreutils' own sentinel rather than a saving on a
@@ -1460,10 +1567,29 @@ void lister::resolve(runtime::shell_state& state) {
 		_opts.sort_by = ordering::time;
 
 	// `-q` is on by default at a terminal, per POSIX, and off into a pipe - where
-	// a `?` would corrupt the very name a script is about to act on. `--zero`
-	// writes the third state and turns it off at a terminal too.
-	_hide_control = _opts.quotes == quoting::question_marks ||
-	                (_opts.quotes == quoting::undecided && a_terminal);
+	// a `?` would corrupt the very name a script is about to act on.
+	// `--show-control-chars` and `--zero` write the third state and turn it off
+	// at a terminal too.
+	_hide_control = _opts.controls == control_chars::question_marks ||
+	                (_opts.controls == control_chars::undecided && a_terminal);
+
+	// THE QUOTING STYLE, in ls.c's order: an explicit flag - `--quoting-style`,
+	// `-N`, `-Q`, `-b`, or `--zero`'s companion - then `QUOTING_STYLE` off the
+	// shell (the shell's own variable, for `terminal_width`'s reason about
+	// COLUMNS), then the FLAVOUR's tty default (quoting.h): gnu answers
+	// shell-escape at a terminal the way coreutils has since 8.25, bsd keeps
+	// #180's raw bytes with `-q` doing the protecting, and into a pipe both are
+	// literal. The `?` substitution above is a separate store and stays on its
+	// own default - `ls --quoting-style=literal` at a terminal still writes `?`
+	// for a tab, measured.
+	_quotes = _opts.quotes;
+	if (_quotes == quote_style::undecided) {
+		std::string_view style_word;
+		if (state.lookup("QUOTING_STYLE", style_word))
+			_quotes = match_quoting_word(style_word);
+	}
+	if (_quotes == quote_style::undecided)
+		_quotes = default_quote_style<kGFlavor>(a_terminal);
 
 	if (_opts.links == follow::undecided) {
 		// coreutils' rule: a listing that describes the LINK does not follow it.
@@ -1481,6 +1607,32 @@ void lister::resolve(runtime::shell_state& state) {
 	_eol = _opts.eol;
 	resolve_sizes(state);
 	_now = std::time(nullptr);
+
+	// THE ALIGNMENT PAD IS A FACT OF THE STYLE AND THE FORMAT, ls.c's
+	// align_variable_outer_quotes: only the ELIDE styles quote some names and not
+	// others, so only they have anything to line up, and only the formats whose
+	// columns a reader scans down - long, and the two column layouts while a line
+	// length exists - pay the space. `-1`, `-m` and `-w 0` never pad, measured.
+	_align_quotes = (_shape == layout::long_form ||
+	                 ((_shape == layout::many_per_line || _shape == layout::horizontal) &&
+	                  _line_width != 0)) &&
+	                (_quotes == quote_style::shell || _quotes == quote_style::shell_escape);
+
+	// gnulib's quote_these_too, as ls.c fills it: `-b` (and any spelling of the
+	// escape style) escapes the space, and an indicator style that can hang a
+	// mark on a name makes the mark's characters a reason to quote - so `x@y`
+	// under `-F --quoting-style=shell` is `'x@y'` and a real symlink's `y@` is
+	// not, distinguishable again. classify SKIPS the `*` - ls.c indexes
+	// `"*=>@|"[indicator_style - file_type]` and classify is one past file-type -
+	// which reads backwards and is measured: `-F` leaves `a*b` alone where
+	// `--file-type` escapes it.
+	_filename_force.clear();
+	if (_quotes == quote_style::escape)
+		_filename_force.push_back(' ');
+	if (_opts.marks == indicator::file_type)
+		_filename_force.append("*=>@|");
+	else if (_opts.marks == indicator::classify)
+		_filename_force.append("=>@|");
 
 	// `-B` IS TWO PATTERNS AND NOT A FLAG, which is coreutils' own implementation
 	// (`add_ignore_pattern ("*~"); add_ignore_pattern (".*~");`) and matters for
@@ -1709,12 +1861,15 @@ void lister::gobble(std::string_view name, const char* full_path, bool command_l
 // candidate column counts) calls into the width tables; caching it here makes the
 // solver arithmetic and nothing else.
 void lister::measure(fileinfo& f) {
-	const std::string_view shown = printable(name_of(f), _hide_control, _scratch);
+	// THE QUOTED NAME IS WHAT IS MEASURED (#222), or the columns drift: `'a b'`
+	// is two cells wider than `a b`, and a solver fed the raw width would wrap a
+	// line the printer then overflows.
+	const std::string_view text = shown(name_of(f), _filename_force, _scratch, &f.quoted);
 	// The CLUSTER width and not the byte count (#108): a name with a combining
 	// mark in it occupies fewer cells than it has bytes, and a column layout that
 	// counted bytes would leave the terminal's cursor somewhere else than the
 	// listing thinks.
-	f.width = static_cast<std::size_t>(grapheme::string_width(shown));
+	f.width = static_cast<std::size_t>(grapheme::string_width(text));
 	if (type_indicator(_opts.marks, f.stat_ok, f.st.st_mode) != '\0')
 		++f.width;
 
@@ -1725,6 +1880,32 @@ void lister::measure(fileinfo& f) {
 		size_buffer sized;
 		f.block_digits = f.stat_ok ? blocks_text(f, sized).size() : 1;
 	}
+}
+
+// The name as it will be printed: the quote pass (#222), then `-q`'s
+// substitution over the QUOTED bytes - ls.c's order, see the comment above
+// `is_control_byte`'s readers. Returns the argument untouched when neither pass
+// changed anything, which is every name on a normal filesystem under the
+// default styles, so `scratch` is written only for the names that need it - the
+// same no-per-name-allocation shape `printable` had, with the quote pass now
+// inside it.
+std::string_view lister::shown(std::string_view raw, std::string_view force,
+                               std::string& scratch, bool* quoted) const {
+	const bool rewritten = quote_name(raw, _quotes, force, scratch);
+	if (quoted != nullptr)
+		*quoted = rewritten;
+	if (_hide_control) {
+		if (!rewritten) {
+			if (!has_control_bytes(raw))
+				return raw;
+			scratch.assign(raw);
+		}
+		for (char& c : scratch)
+			if (is_control_byte(static_cast<unsigned char>(c)))
+				c = '?';
+		return scratch;
+	}
+	return rewritten ? std::string_view{scratch} : raw;
 }
 
 // ---------------------------------------------------------------------------
@@ -1882,9 +2063,14 @@ void lister::sort_entries() {
 void lister::measure_frills() {
 	_inode_width = 0;
 	_block_width = 0;
+	// A PER-BLOCK FACT, like the frill widths around it: `ls -l a_dir b_dir` pads
+	// each directory's unquoted names only when that directory has a quoted one,
+	// which is why this is not resolved once per invocation.
+	_some_quoted = false;
 	for (const fileinfo& f : _files) {
 		_inode_width = std::max(_inode_width, f.inode_digits);
 		_block_width = std::max(_block_width, f.block_digits);
+		_some_quoted = _some_quoted || f.quoted;
 	}
 }
 
@@ -1897,6 +2083,12 @@ std::size_t lister::entry_width(const fileinfo& f, bool padded_frills) const {
 		width += 1 + (padded_frills ? _inode_width : f.inode_digits);
 	if (_opts.blocks)
 		width += 1 + (padded_frills ? _block_width : f.block_digits);
+	// The alignment pad is part of the entry's width or the column solver would
+	// hand out cells one narrower than the printer fills. `_align_quotes` is
+	// false for every format that reaches here without printing the pad (`-m`,
+	// and the `-w 0` separator form), so no caller needs to know which it got.
+	if (_align_quotes && _some_quoted && !f.quoted)
+		++width;
 	return width;
 }
 
@@ -1913,8 +2105,13 @@ void lister::print_name(const fileinfo& f, bool padded_frills) {
 		std::printf("%*.*s ", static_cast<int>(padded_frills ? _block_width : 0),
 		            static_cast<int>(text.size()), text.data());
 	}
-	const std::string_view shown = printable(name_of(f), _hide_control, _scratch);
-	std::fwrite(shown.data(), 1, shown.size(), stdout);
+	// The pad lands immediately before the name - AFTER the frills - so a mixed
+	// block reads `'a b'` over ` zz` with the opening characters aligned, which
+	// is the whole point of the space (see fileinfo::quoted).
+	if (_align_quotes && _some_quoted && !f.quoted)
+		std::fputc(' ', stdout);
+	const std::string_view text = shown(name_of(f), _filename_force, _scratch);
+	std::fwrite(text.data(), 1, text.size(), stdout);
 	if (const char mark = type_indicator(_opts.marks, f.stat_ok, f.st.st_mode); mark != '\0')
 		std::fputc(mark, stdout);
 }
@@ -2240,13 +2437,20 @@ void lister::print_long() {
 				// other kind of entry prints its own. The `@` still appears in
 				// every columned format, where there is no arrow to say what the
 				// entry is.
-				std::string text{printable(name_of(f), _hide_control, _scratch)};
+				// THE PAD IS THE CELL'S FIRST BYTE and the TARGET NEVER GETS ONE:
+				// ls.c pads only the file's own name, so `-> plain` after a
+				// quoted link keeps its single space, measured.
+				std::string text;
+				if (_align_quotes && _some_quoted && !f.quoted)
+					text.push_back(' ');
+				text += shown(name_of(f), _filename_force, _scratch);
 				if (ok && S_ISLNK(f.st.st_mode)) {
 					if (f.has_link) {
 						text += " -> ";
 						// `_scratch` is free again: the name it may have held was
-						// copied into `text` a line ago.
-						text += printable(link_of(f), _hide_control, _scratch);
+						// copied into `text` a line ago. The target takes the same
+						// style and force set the name does - `'link' -> 'a b'`.
+						text += shown(link_of(f), _filename_force, _scratch);
 						if (const char mark =
 						        type_indicator(_opts.marks, f.link_mode_ok, f.link_mode);
 						    mark != '\0')
@@ -2448,7 +2652,15 @@ void lister::list_directory(const std::string& path, bool command_line) {
 		extract_directories(path.c_str(), false);
 
 	if (_headers) {
-		std::printf(_wrote_a_block ? "\n%s:\n" : "%s:\n", path.c_str());
+		// THE HEADER QUOTES WITH ITS OWN FORCE SET, ls.c's dirname_quoting_options:
+		// a colon and nothing else, so a directory named `c:d` is quoted where the
+		// entry `c:d` inside a listing is not - the colon is this line's own
+		// delimiter, and only here is it worth quoting against. The indicator
+		// characters and `-b`'s space stay out, also measured: `ls -Rb 'h d'`
+		// writes `h d:` raw.
+		const std::string_view label = shown(path, /*force=*/":", _scratch);
+		std::printf(_wrote_a_block ? "\n%.*s:\n" : "%.*s:\n",
+		            static_cast<int>(label.size()), label.data());
 		_wrote_a_block = true;
 	}
 	print_block(/*is_directory_listing=*/true);
@@ -2523,7 +2735,7 @@ int lister::run(char** operands) {
 
 } // namespace
 
-// `ls [-1AaBCcdFfgHiIklLmnopqRrSstTUuvwXx] [--long-name...] [file...]`.
+// `ls [-1AaBbCcdFfgHiIklLmNnopQqRrSstTUuvwXx] [--long-name...] [file...]`.
 //
 // THE OPERAND SPLIT IS POSIX'S: everything that is not a directory is listed
 // first as a block of its own, then each directory's contents, and a `name:`

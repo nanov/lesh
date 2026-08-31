@@ -2,6 +2,7 @@
 
 #include "leshnici/coreutils/builtins.h"
 #include "leshnici/coreutils/filevercmp.h"
+#include "leshnici/coreutils/quoting.h"
 #include "runtime/builtins.h"
 #include "runtime/executor.h"
 #include "runtime/invocation.h"
@@ -786,8 +787,16 @@ TEST_F(LeshniciUtilitiesTest, LsMinusQWritesAQuestionMarkForAControlCharacter) {
 	// POSIX makes the substitution a property of the terminal.
 	EXPECT_EQ(capture("ls " + data), "wi\tde\n");
 	EXPECT_EQ(capture("ls -q " + data), "wi?de\n");
-	// And at a terminal it is the default, `-q` or not.
-	EXPECT_EQ(capture_on_tty("ls -1 " + data), "wi?de\n");
+	// And at a terminal it is the default, `-q` or not - under the bsd flavour.
+	// The gnu flavour's terminal default is the shell-escape QUOTING STYLE
+	// (#222), whose escape removes the control byte before the `?` substitution
+	// finds it, so the same terminal shows `$'\t'` instead. Both sides are
+	// asserted: this line follows the compiled flavour, and the pure-function
+	// cases in the #222 section below hold both flavours in this one binary.
+	EXPECT_EQ(capture_on_tty("ls -1 " + data),
+	          lesh::leshnici::coreutils::kGFlavor == lesh::leshnici::coreutils::g_flavor::bsd
+	              ? "wi?de\n"
+	              : "'wi'$'\\t''de'\n");
 }
 
 // --- ls: coreutils' long spellings (#219) ------------------------------------
@@ -2483,4 +2492,308 @@ TEST_F(LeshniciUtilitiesTest, RedirectionsApplyToAnExtensionBuiltinAndAreUndone)
 	// The shell's own stdout is back: a builtin runs in THIS process, so a
 	// redirection that leaked would take the rest of the session with it.
 	EXPECT_EQ(capture("echo after"), "after\n");
+}
+
+// --- ls: the quoting styles (#222) ---------------------------------------------
+
+// EVERY EXPECTED STRING IN THIS SECTION WAS MEASURED against the GNU coreutils
+// 9.11 on this machine, through an `od -c` differential over these very names.
+// The locale is pinned per case: ASCII behaviour was matched under `LC_ALL=C`,
+// and the multibyte cases under `LC_ALL=en_US.UTF-8`, because this shell treats
+// every name as UTF-8 and that is the locale in which gls answers the same
+// bytes - under `LC_ALL=C` gls escapes `é` as `\303\251` where this shell keeps
+// it a letter, the one standing divergence and the tree's own (#108, and `-q`'s
+// comment in ls.cpp).
+
+namespace {
+using lesh::leshnici::coreutils::default_quote_style;
+using lesh::leshnici::coreutils::g_flavor;
+using lesh::leshnici::coreutils::kGFlavor;
+using lesh::leshnici::coreutils::quote_name;
+using lesh::leshnici::coreutils::quote_style;
+} // namespace
+
+TEST(LeshniciUtilitiesQuoting, BothFlavoursDefaultsAreCompiledIntoThisBinary) {
+	// THE FLAVOUR RULE, exercised: both sides are template instantiations here,
+	// whatever kGFlavor the build chose, so the un-shipped flavour cannot rot.
+	static_assert(default_quote_style<g_flavor::gnu>(true) == quote_style::shell_escape,
+	              "gnu at a terminal is coreutils >= 8.25's shell-escape");
+	static_assert(default_quote_style<g_flavor::gnu>(false) == quote_style::literal,
+	              "into a pipe every flavour writes the bytes");
+	static_assert(default_quote_style<g_flavor::bsd>(true) == quote_style::literal,
+	              "bsd at a terminal is #180's raw bytes; -q does the protecting");
+	static_assert(default_quote_style<g_flavor::bsd>(false) == quote_style::literal);
+	// And the pair really differs in exactly one cell of the four.
+	EXPECT_NE(default_quote_style<g_flavor::gnu>(true),
+	          default_quote_style<g_flavor::bsd>(true));
+	EXPECT_EQ(default_quote_style<g_flavor::gnu>(false),
+	          default_quote_style<g_flavor::bsd>(false));
+}
+
+TEST(LeshniciUtilitiesQuoting, EveryStyleRendersTheBytesCoreutilsRenders) {
+	std::string out;
+	const auto quoted = [&out](std::string_view name, quote_style style,
+	                           std::string_view force = {}) {
+		return quote_name(name, style, force, out) ? out : std::string{name};
+	};
+
+	// literal never rewrites, which is what keeps a plain `ls` allocation-free.
+	EXPECT_FALSE(quote_name("a b", quote_style::literal, {}, out));
+
+	// shell: quote only where a shell would need it. `@`, a control byte other
+	// than \t\n\r, a mid-name `#`/`~`/`{` and a multibyte letter are all
+	// measured as RAW - the elide pass really is quotearg's, not a guess.
+	EXPECT_EQ(quoted("plain", quote_style::shell), "plain");
+	EXPECT_EQ(quoted("a b", quote_style::shell), "'a b'");
+	EXPECT_EQ(quoted("a@b", quote_style::shell), "a@b");
+	EXPECT_EQ(quoted("a\tb", quote_style::shell), "'a\tb'");
+	EXPECT_EQ(quoted("a\001b", quote_style::shell), "a\001b");
+	EXPECT_EQ(quoted("a\ab", quote_style::shell), "a\ab");
+	EXPECT_EQ(quoted("#a", quote_style::shell), "'#a'");
+	EXPECT_EQ(quoted("a#b", quote_style::shell), "a#b");
+	EXPECT_EQ(quoted("~", quote_style::shell), "'~'");
+	EXPECT_EQ(quoted("a~b", quote_style::shell), "a~b");
+	EXPECT_EQ(quoted("{", quote_style::shell), "'{'");
+	EXPECT_EQ(quoted("a{b", quote_style::shell), "a{b");
+	EXPECT_EQ(quoted("aéb", quote_style::shell), "aéb");
+	EXPECT_EQ(quoted("", quote_style::shell), "''");
+
+	// THE QUOTE'S TWO FORMS, gnulib's restart-as-C: a name whose only trouble is
+	// the quote (or the quote plus double-quote-safe company) is `"..."`, and
+	// one unsafe co-character sends it to `'...'\''...'` - each pair measured.
+	EXPECT_EQ(quoted("a'b", quote_style::shell), "\"a'b\"");
+	EXPECT_EQ(quoted("a' b", quote_style::shell), "\"a' b\"");
+	EXPECT_EQ(quoted("q'@w", quote_style::shell), "\"q'@w\"");
+	EXPECT_EQ(quoted("#q'w", quote_style::shell), "\"#q'w\"");
+	EXPECT_EQ(quoted("'", quote_style::shell), "\"'\"");
+	EXPECT_EQ(quoted("a'$b", quote_style::shell), "'a'\\''$b'");
+	EXPECT_EQ(quoted("a'*b", quote_style::shell), "'a'\\''*b'");
+	EXPECT_EQ(quoted("q'#w", quote_style::shell), "'q'\\''#w'");
+	EXPECT_EQ(quoted("q'~w", quote_style::shell), "'q'\\''~w'");
+
+	// shell-escape: the same elide rule, plus $'...' groups for what a terminal
+	// would eat - mnemonics where C has them, three-digit octal otherwise, and
+	// CONSECUTIVE escapes share one group.
+	EXPECT_EQ(quoted("plain", quote_style::shell_escape), "plain");
+	EXPECT_EQ(quoted("a\tb", quote_style::shell_escape), "'a'$'\\t''b'");
+	EXPECT_EQ(quoted("a\nb", quote_style::shell_escape), "'a'$'\\n''b'");
+	EXPECT_EQ(quoted("a\001b", quote_style::shell_escape), "'a'$'\\001''b'");
+	EXPECT_EQ(quoted("a\177b", quote_style::shell_escape), "'a'$'\\177''b'");
+	EXPECT_EQ(quoted("a\200\201b", quote_style::shell_escape), "'a'$'\\200\\201''b'");
+	EXPECT_EQ(quoted("a\tb\tc", quote_style::shell_escape), "'a'$'\\t''b'$'\\t''c'");
+	EXPECT_EQ(quoted("a\t", quote_style::shell_escape), "'a'$'\\t'");
+	EXPECT_EQ(quoted("a'\tb", quote_style::shell_escape), "'a'\\'''$'\\t''b'");
+	EXPECT_EQ(quoted("aéb", quote_style::shell_escape), "aéb");
+	// U+0085 is VALID UTF-8 and a C1 control: printability is a codepoint fact,
+	// not a decodability fact.
+	EXPECT_EQ(quoted("a\302\205b", quote_style::shell_escape), "'a'$'\\302\\205''b'");
+
+	// The always styles quote the boring names too.
+	EXPECT_EQ(quoted("plain", quote_style::shell_always), "'plain'");
+	EXPECT_EQ(quoted("a\tb", quote_style::shell_always), "'a\tb'");
+	EXPECT_EQ(quoted("a'b", quote_style::shell_always), "\"a'b\"");
+	EXPECT_EQ(quoted("plain", quote_style::shell_escape_always), "'plain'");
+	EXPECT_EQ(quoted("a\tb", quote_style::shell_escape_always), "'a'$'\\t''b'");
+
+	// c: "..." with C escapes; the quote and the backslash escape, the single
+	// quote and the question mark do not (ls passes no trigraph flag).
+	EXPECT_EQ(quoted("a b", quote_style::c), "\"a b\"");
+	EXPECT_EQ(quoted("a\tb", quote_style::c), "\"a\\tb\"");
+	EXPECT_EQ(quoted("a\"b", quote_style::c), "\"a\\\"b\"");
+	EXPECT_EQ(quoted("a\\b", quote_style::c), "\"a\\\\b\"");
+	EXPECT_EQ(quoted("a'b", quote_style::c), "\"a'b\"");
+	EXPECT_EQ(quoted("a?b", quote_style::c), "\"a?b\"");
+	EXPECT_EQ(quoted("a\001b", quote_style::c), "\"a\\001b\"");
+	EXPECT_EQ(quoted("a\200b", quote_style::c), "\"a\\200b\"");
+	EXPECT_EQ(quoted("aéb", quote_style::c), "\"aéb\"");
+
+	// escape: c without the outer quotes, so the double quote is nobody's
+	// delimiter and stays raw; the SPACE arrives through the force set, because
+	// escaping it is ls.c's set_char_quoting and not quotearg's own style.
+	EXPECT_EQ(quoted("a\tb", quote_style::escape), "a\\tb");
+	EXPECT_EQ(quoted("a\"b", quote_style::escape), "a\"b");
+	EXPECT_EQ(quoted("a b", quote_style::escape), "a b");
+	EXPECT_EQ(quoted("a b", quote_style::escape, " "), "a\\ b");
+	EXPECT_EQ(quoted("a\\b", quote_style::escape), "a\\\\b");
+
+	// locale and clocale, in the C-locale clothes this shell wears (quoting.h's
+	// argument): '...' with \' for the quote, and c verbatim.
+	EXPECT_EQ(quoted("a'b", quote_style::locale), "'a\\'b'");
+	EXPECT_EQ(quoted("a\"b", quote_style::locale), "'a\"b'");
+	EXPECT_EQ(quoted("a b", quote_style::clocale), "\"a b\"");
+	EXPECT_EQ(quoted("a\"b", quote_style::clocale), "\"a\\\"b\"");
+
+	// The force set: presence quotes under the elide styles, a backslash lands
+	// under the C family, and classify's slice really does skip the `*`.
+	EXPECT_EQ(quoted("x@y", quote_style::shell, "=>@|"), "'x@y'");
+	EXPECT_EQ(quoted("x=y", quote_style::c, "=>@|"), "\"x\\=y\"");
+	EXPECT_EQ(quoted("a*b", quote_style::escape, "*=>@|"), "a\\*b");
+	EXPECT_EQ(quoted("a*b", quote_style::escape, "=>@|"), "a*b");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsQuotingStyleWordsReachTheListing) {
+	// `LC_ALL=C` pins the ORDER only - the quote pass never reads the locale.
+	const scoped_locale c{"C"};
+	write_file("a b", "");
+	write_file("a'b", "");
+	write_file("wi\tde", "");
+	EXPECT_EQ(capture("ls --quoting-style=literal " + data), "a b\na'b\nwi\tde\n");
+	EXPECT_EQ(capture("ls --quoting-style=shell " + data), "'a b'\n\"a'b\"\n'wi\tde'\n");
+	EXPECT_EQ(capture("ls --quoting-style=shell-always " + data),
+	          "'a b'\n\"a'b\"\n'wi\tde'\n");
+	EXPECT_EQ(capture("ls --quoting-style=shell-escape " + data),
+	          "'a b'\n\"a'b\"\n'wi'$'\\t''de'\n");
+	EXPECT_EQ(capture("ls --quoting-style=shell-escape-always " + data),
+	          "'a b'\n\"a'b\"\n'wi'$'\\t''de'\n");
+	EXPECT_EQ(capture("ls --quoting-style=c " + data), "\"a b\"\n\"a'b\"\n\"wi\\tde\"\n");
+	EXPECT_EQ(capture("ls --quoting-style=escape " + data), "a\\ b\na'b\nwi\\tde\n");
+	EXPECT_EQ(capture("ls --quoting-style=locale " + data), "'a b'\n'a\\'b'\n'wi\\tde'\n");
+	EXPECT_EQ(capture("ls --quoting-style=clocale " + data),
+	          "\"a b\"\n\"a'b\"\n\"wi\\tde\"\n");
+	// `c-maybe` is coreutils' tenth word and deliberately not here - refused
+	// loudly, exit 2, the empty-capture shape every refused word in this file has.
+	EXPECT_EQ(capture("ls --quoting-style=c-maybe " + data), "");
+}
+
+TEST_F(LeshniciUtilitiesTest, TheQuotingLettersAreTheirWordsExactly) {
+	const scoped_locale c{"C"};
+	write_file("a b", "");
+	write_file("wi\tde", "");
+	const auto same = [this](const std::string& letters, const std::string& word) {
+		EXPECT_EQ(capture("ls " + letters + " " + data),
+		          capture("ls --quoting-style=" + word + " " + data))
+			<< letters << " should be --quoting-style=" << word;
+	};
+	same("-N", "literal");
+	same("--literal", "literal");
+	same("-Q", "c");
+	same("--quote-name", "c");
+	same("-b", "escape");
+	same("--escape", "escape");
+}
+
+TEST_F(LeshniciUtilitiesTest, QuotingStyleTheVariableIsTheFallbackAndStaysQuiet) {
+	const scoped_locale c{"C"};
+	write_file("a b", "");
+	// The variable is read off the SHELL, like COLUMNS - no export needed.
+	EXPECT_EQ(capture("QUOTING_STYLE=shell-always; ls " + data), "'a b'\n");
+	// An explicit flag beats it, wherever it stands.
+	EXPECT_EQ(capture("QUOTING_STYLE=shell-always; ls -N " + data), "a b\n");
+	// A unique prefix names its word, argmatch's rule.
+	EXPECT_EQ(capture("QUOTING_STYLE=cl; ls " + data), "\"a b\"\n");
+	// Junk and ambiguity fall to the default QUIETLY - coreutils warns here, and
+	// the divergence is argued at `match_quoting_word`: the three environment
+	// readers in ls.cpp answer junk the same way or the set reads as an accident.
+	EXPECT_EQ(capture("QUOTING_STYLE=bogus; ls " + data), "a b\n");
+	EXPECT_EQ(capture("QUOTING_STYLE=shell-e; ls " + data), "a b\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsMinusZeroWritesTheLiteralStylePositionally) {
+	const scoped_locale c{"C"};
+	write_file("a b", "");
+	// coreutils' ZERO_OPTION stores literal outright, an ordinary
+	// last-one-wins member of the style group - both directions measured.
+	EXPECT_EQ(capture("ls --zero " + data), std::string("a b\0", 4));
+	EXPECT_EQ(capture("ls --quoting-style=shell --zero " + data), std::string("a b\0", 4));
+	EXPECT_EQ(capture("ls --zero --quoting-style=shell " + data), std::string("'a b'\0", 6));
+	// And as an explicit style it stops the variable from being consulted.
+	EXPECT_EQ(capture("QUOTING_STYLE=shell-always; ls --zero " + data),
+	          std::string("a b\0", 4));
+}
+
+TEST_F(LeshniciUtilitiesTest, ShowControlCharsIsMinusQsOwnGroupAndNotTheStyles) {
+	write_file("wi\tde", "");
+	// One mode group, last one wins.
+	EXPECT_EQ(capture("ls -q --show-control-chars " + data), "wi\tde\n");
+	EXPECT_EQ(capture("ls --show-control-chars -q " + data), "wi?de\n");
+	// And it is NOT the quoting style: `-N` at a terminal still writes the `?`,
+	// because the substitution's terminal default is its own (measured against
+	// gls on a pty) - while `-N --show-control-chars` turns both off.
+	EXPECT_EQ(capture_on_tty("ls -1 -N " + data), "wi?de\n");
+	EXPECT_EQ(capture_on_tty("ls -1 -N --show-control-chars " + data), "wi\tde\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, TheQuestionMarksRunOverTheQuotedBytes) {
+	write_file("wi\tde", "");
+	// ls.c's order: quote first, substitute second. Plain `shell` leaves the tab
+	// raw inside its quotes for the `?` to find; the escaping styles removed it.
+	EXPECT_EQ(capture("ls -q --quoting-style=shell " + data), "'wi?de'\n");
+	EXPECT_EQ(capture("ls -q --quoting-style=c " + data), "\"wi\\tde\"\n");
+	EXPECT_EQ(capture("ls -q --quoting-style=shell-escape " + data), "'wi'$'\\t''de'\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, TheIndicatorCharactersJoinTheQuoting) {
+	const scoped_locale c{"C"};
+	write_file("a*b", "");
+	write_file("x=y", "");
+	write_file("x@y", "");
+	// Under a plain listing `@` is nobody's special; under `-F` a trailing `@`
+	// would claim the file is a symlink, so its presence in a name becomes a
+	// reason to quote - ls.c's set_char_quoting, measured.
+	EXPECT_EQ(capture("ls --quoting-style=shell " + data), "'a*b'\n'x=y'\nx@y\n");
+	EXPECT_EQ(capture("ls -F --quoting-style=shell " + data), "'a*b'\n'x=y'\n'x@y'\n");
+	// classify SKIPS the star (ls.c indexes one past it); file-type keeps it.
+	EXPECT_EQ(capture("ls -F --quoting-style=escape " + data), "a*b\nx\\=y\nx\\@y\n");
+	EXPECT_EQ(capture("ls --file-type --quoting-style=escape " + data),
+	          "a\\*b\nx\\=y\nx\\@y\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, TheAlignmentPadLinesUpAMixedBlock) {
+	const scoped_locale c{"C"};
+	write_file("a b", "");
+	write_file("zz", "");
+	set_time("a b", 1'700'000'000);
+	set_time("zz", 1'700'000'000);
+	// coreutils' align_variable_outer_quotes: in a block where SOME name took
+	// quotes, an unquoted name is printed one space later, in the long format
+	// and the column layouts - and the space is part of the measured width, so
+	// the gutter shrinks by one. `-1` and `-m` never pad. All measured.
+	EXPECT_EQ(capture("COLUMNS=40; ls -C --quoting-style=shell " + data), "'a b'   zz\n");
+	EXPECT_EQ(capture("COLUMNS=40; ls -x --quoting-style=shell " + data), "'a b'   zz\n");
+	EXPECT_EQ(capture("ls -1 --quoting-style=shell " + data), "'a b'\nzz\n");
+	EXPECT_EQ(capture("COLUMNS=40; ls -m --quoting-style=shell " + data), "'a b', zz\n");
+	// The long format: the quote and the pad land in the same column.
+	const std::string longform = capture("ls -l --quoting-style=shell " + data);
+	const std::size_t first = longform.find('\n') + 1;   // past the total line
+	const std::size_t second = longform.find('\n', first) + 1;
+	const std::size_t quote_at = longform.find("'a b'", first);
+	const std::size_t name_at = longform.find("zz", second);
+	ASSERT_NE(quote_at, std::string::npos);
+	ASSERT_NE(name_at, std::string::npos);
+	EXPECT_EQ(quote_at - first + 1, name_at - second)
+		<< "the unquoted name sits one column past where the quote opens:\n"
+		<< longform;
+	// A block with nothing quoted owes nobody a pad.
+	EXPECT_EQ(capture("ls -1 --quoting-style=shell " + data_file("zz")),
+	          data_file("zz") + "\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, TheTtyQuotingDefaultFollowsTheCompiledFlavour) {
+	write_file("a b", "");
+	// The end-to-end half of the flavour rule: the pty sees whichever default
+	// this binary was built with (the pure-function case above holds the other
+	// side), and a pipe is literal under both.
+	EXPECT_EQ(capture_on_tty("ls -1 " + data),
+	          kGFlavor == g_flavor::bsd ? "a b\n" : "'a b'\n");
+	EXPECT_EQ(capture("ls " + data), "a b\n");
+	// An explicit style overrides the flavour default at the terminal too.
+	EXPECT_EQ(capture_on_tty("ls -1 --quoting-style=shell-always " + data), "'a b'\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, TheHeaderAndTheLinkTargetQuoteToo) {
+	const scoped_locale c{"C"};
+	write_file("a b", "");
+	ASSERT_EQ(::mkdir(data_file("s p").c_str(), 0755), 0);
+	ASSERT_EQ(::symlink("a b", data_file("lnk").c_str()), 0);
+	// The `-R` header takes the dirname options - the style plus a flagged
+	// colon, and NOT the space `-b` flags or the indicator characters - so
+	// `.../s p` is quoted here for its space while a `-b` header stays raw.
+	const std::string tree = capture("ls -R --quoting-style=shell " + data);
+	EXPECT_NE(tree.find("'" + data_file("s p") + "':\n"), std::string::npos) << tree;
+	const std::string escaped = capture("ls -Rb " + data);
+	EXPECT_NE(escaped.find(data_file("s p") + ":\n"), std::string::npos) << escaped;
+	// A symlink's target is quoted with the same style as the name; the target
+	// never takes the alignment pad.
+	const std::string longform = capture("ls -l --quoting-style=shell-always " + data);
+	EXPECT_NE(longform.find("'lnk' -> 'a b'"), std::string::npos) << longform;
 }
