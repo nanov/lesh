@@ -336,9 +336,11 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 		return false;
 	const std::string_view target = fields.empty() ? std::string_view{} : fields[0];
 
-	// NUL-terminate for open(2).
-	char* path = nullptr;
-	_pool.allocate(target.size() + 1, path, 1);
+	// NUL-terminate for open(2). Owned to the end of this function, which is as
+	// long as `path` is read: every open(2) and every error message below takes it
+	// (#226).
+	arena_blocks blocks{_pool};
+	char* path = blocks.take(target.size() + 1, 1);
 	std::memcpy(path, target.data(), target.size());
 	path[target.size()] = '\0';
 
@@ -470,13 +472,14 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 // records the extent a token SPANS rather than the text it means - it owns no
 // memory and cannot rewrite the input (#9) - so every reader of a token's text as
 // a NAME has to do the removal itself. Returns the original view when there is
-// nothing to remove, which is almost always, and costs nothing then.
-std::string_view tree_walking_executor::joined_text(std::string_view text) {
+// nothing to remove, which is almost always, and costs nothing then - and takes
+// no block from `blocks` then either.
+std::string_view tree_walking_executor::joined_text(std::string_view text,
+                                                    arena_blocks& blocks) {
 	size_t at = text.find('\\');
 	if (at == std::string_view::npos)
 		return text;
-	char* block = nullptr;
-	_pool.allocate(text.size() == 0 ? 1 : text.size(), block, 1);
+	char* block = blocks.take(text.size() == 0 ? 1 : text.size(), 1);
 	size_t written = 0;
 	for (size_t i = 0; i < text.size(); ++i) {
 		if (text[i] == '\\' && i + 1 < text.size() && text[i + 1] == '\n') {
@@ -1489,7 +1492,11 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 	// Line continuations removed: `fo\<newline>r i\<newline>x in ...` names the
 	// variable `ix`, and the raw text created one whose name held a backslash and a
 	// newline, so the body saw nothing (quote-p.tst's `for in do done` case).
-	const std::string_view var = joined_text(t.text_of_token(t.token_at(name_token)));
+	// `var` is read on EVERY ITERATION of the loop below, so the owner is the whole
+	// function rather than this statement (#226).
+	arena_blocks blocks{_pool};
+	const std::string_view var =
+		joined_text(t.text_of_token(t.token_at(name_token)), blocks);
 
 	// Every child but the last is a word to iterate; the last is the body.
 	const uint32_t word_count = self.children_count - 1;
@@ -1794,7 +1801,8 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 	// defines `func`, and the raw text registered a function whose name held a
 	// backslash and a newline, so calling `func` reported "No such file or
 	// directory" (quote-p.tst's 'line continuation in function definition').
-	const std::string name{joined_text(t.text_of_token(name_token))};
+	arena_blocks blocks{_pool};
+	const std::string name{joined_text(t.text_of_token(name_token), blocks)};
 	// Recorded in SHELL STATE, which owns the tree this body is a node in - see
 	// shell_state::retain_tree. A redefinition replaces the previous body there.
 	_state.define_function(name, t, t.child_of(self, 0));
@@ -1987,6 +1995,7 @@ int tree_walking_executor::run_subshell(const tree& t, node_index n) {
 
 bool tree_walking_executor::build_argv(const tree& t, node_index n,
                                        arena_array<char*>& argv,
+                                       arena_blocks& blocks,
                                        arena_array<std::string_view>* assignments) {
 	const node& self = t[n];
 
@@ -2018,7 +2027,7 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 			// eligible after an unquoted colon. Going through expand_word instead
 			// made `a='x y'; export A=$a` export `x` and hand `y` to export as a
 			// second operand, and left `export A=~:~` holding both tildes.
-			fields.push(expand_assignment(word));
+			fields.push(expand_assignment(word, blocks));
 			continue;
 		}
 		const size_t before = fields.size();
@@ -2039,9 +2048,12 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	if (fields.empty())
 		return false;
 
+	// One NUL-terminated copy per word, into the CALLER's owner: `argv` outlives
+	// this function and the expander that produced the fields, and every one of
+	// these is a lost `malloc` block once the arena is full - the hot site of #226,
+	// one per argv word per command for the life of the process.
 	for (const auto& f : fields) {
-		char* buf = nullptr;
-		_pool.allocate(f.size() + 1, buf, 1);
+		char* buf = blocks.take(f.size() + 1, 1);
 		std::memcpy(buf, f.data(), f.size());
 		buf[f.size()] = '\0';
 		argv.push(buf);
@@ -2307,7 +2319,8 @@ void tree_walking_executor::become_command(arena_array<char*>& argv,
 // The value is expanded, not stored raw: `x="a b"` assigns `a b` without the
 // quotes, and `x=$y` assigns y's value. Storing the source text meant a later
 // `echo $x` printed the quotes.
-std::string_view tree_walking_executor::expand_assignment(std::string_view text) {
+std::string_view tree_walking_executor::expand_assignment(std::string_view text,
+                                                          arena_blocks& blocks) {
 	const size_t eq = text.find('=');
 	if (eq == std::string_view::npos)
 		return text;
@@ -2320,8 +2333,9 @@ std::string_view tree_walking_executor::expand_assignment(std::string_view text)
 	// to `foo`, and copying the name verbatim created a variable whose name held a
 	// backslash and a newline (quote-p.tst's 'line continuation in assignment').
 	const std::string_view raw_name = text.substr(0, eq);
-	char* joined = nullptr;
-	_pool.allocate(raw_name.size() + 1 + value.size(), joined, 1);
+	// The CALLER's owner: the returned view is what `set -x` traces and what the
+	// assignment is applied from, both after `ex` above has gone (#226).
+	char* joined = blocks.take(raw_name.size() + 1 + value.size(), 1);
 	size_t written = 0;
 	for (size_t i = 0; i < raw_name.size(); ++i) {
 		if (raw_name[i] == '\\' && i + 1 < raw_name.size() && raw_name[i + 1] == '\n') {
@@ -2353,7 +2367,11 @@ bool tree_walking_executor::apply_expanded_assignment(std::string_view expanded)
 
 // Splits NAME=value, expands the value, and applies it.
 bool tree_walking_executor::apply_assignment(std::string_view text) {
-	return apply_expanded_assignment(expand_assignment(text));
+	// The expanded text is read once, by the call it is an argument to, and
+	// shell_state copies the value it is handed (ADR-0007) - so this statement is
+	// the whole of its life and the owner is a local.
+	arena_blocks blocks{_pool};
+	return apply_expanded_assignment(expand_assignment(text, blocks));
 }
 
 bool tree_walking_executor::apply_prefix(const arena_array<std::string_view>& assignments,
@@ -2397,9 +2415,10 @@ void tree_walking_executor::restore_prefix(const std::vector<saved_variable>& re
 }
 
 bool tree_walking_executor::expand_prefix(const arena_array<std::string_view>& assignments,
-                                          arena_array<std::string_view>& expanded) {
+                                          arena_array<std::string_view>& expanded,
+                                          arena_blocks& blocks) {
 	for (const auto& a : assignments) {
-		expanded.push(expand_assignment(a));
+		expanded.push(expand_assignment(a, blocks));
 		// A fatal expansion error - `set -u` on an unset parameter, or `${x?}` - stops
 		// the command rather than exporting the empty string it could not expand.
 		if (_expansion_error)
@@ -3002,10 +3021,15 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// $? alone cannot distinguish them.
 	const uint64_t substitutions_before = _substitutions;
 
+	// Declared BEFORE `argv` so it is destroyed after it: the words argv points at
+	// are this owner's, and every expansion below - the prefix, the assignments -
+	// puts its overflow blocks here too, because all of them are read until this
+	// command is over and none of them after (#226).
+	arena_blocks blocks{_pool};
 	arena_array<char*> argv{_pool, 8};
 	arena_array<std::string_view> assignments{_pool, 4};
 	_expansion_error = false;
-	const bool has_command = build_argv(t, n, argv, &assignments);
+	const bool has_command = build_argv(t, n, argv, blocks, &assignments);
 	// An expansion that failed fatally - `set -u` on an unset parameter, or
 	// `${x?}` - must not go on to run anything. build_argv has already arranged
 	// for a non-interactive shell to stop; all that is left is the status, which
@@ -3035,7 +3059,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// second time, which would run a command substitution in one of them twice.
 		arena_array<std::string_view> traced{_pool, 4};
 		for (const auto& a : assignments) {
-			const std::string_view expanded = expand_assignment(a);
+			const std::string_view expanded = expand_assignment(a, blocks);
 			// Checked BEFORE the assignment lands: dash leaves x unset after
 			// `sh -u -c 'x=${y}'` rather than assigning the empty string it never
 			// managed to expand.
@@ -3290,7 +3314,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// reach - so a command substitution in a prefix value expanded to nothing and
 	// `x=$(echo z) sh -c 'echo $x'` exported x empty (#31).
 	arena_array<std::string_view> expanded{_pool, 4};
-	if (!expand_prefix(assignments, expanded))
+	if (!expand_prefix(assignments, expanded, blocks))
 		return kExpansionError;
 
 	// `foreground`: this is the one call site that has the shell waiting on the
@@ -3359,10 +3383,13 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 	// LAST command substitution it performed, and zero when it performed none.
 	const uint64_t substitutions_before = _substitutions;
 
+	// Before `argv`, and for the same reason as in run_simple_command: it owns the
+	// words argv points at, and outlives them (#226).
+	arena_blocks blocks{_pool};
 	arena_array<char*> argv{_pool, 8};
 	arena_array<std::string_view> assignments{_pool, 4};
 	_expansion_error = false;
-	const bool has_command = build_argv(t, stage, argv, &assignments);
+	const bool has_command = build_argv(t, stage, argv, blocks, &assignments);
 	// A fatal expansion error - `${x?}`, or `set -u` on an unset parameter - stops
 	// the shell it happens in, and that shell is THIS one: the stage's subshell.
 	// Expanding in the parent made `echo a | echo ${x?bad}` exit the whole shell,
@@ -3379,7 +3406,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 		if (has_redirections(t, stage) && !apply_redirections(t, stage, nullptr))
 			return kRedirectionError;
 		for (const auto& a : assignments) {
-			const std::string_view expanded = expand_assignment(a);
+			const std::string_view expanded = expand_assignment(a, blocks);
 			if (_expansion_error)
 				return kExpansionError;
 			if (!apply_expanded_assignment(expanded))
@@ -3449,7 +3476,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 	// the one that execs - and the prefix is expanded here for the same reason the
 	// words are, beside them rather than inside become_command.
 	arena_array<std::string_view> expanded{_pool, 4};
-	if (!expand_prefix(assignments, expanded))
+	if (!expand_prefix(assignments, expanded, blocks))
 		return kExpansionError;
 	become_command(argv, &expanded, &t, stage, cmd.standard_path);
 }

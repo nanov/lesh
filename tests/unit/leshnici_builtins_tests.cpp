@@ -53,19 +53,21 @@ namespace {
 // fall-through to PATH with a marker rather than by eye.
 class LeshniciBuiltinsTest : public ::testing::Test {
 protected:
-	// A MEGABYTE, AND THE SIZE IS LOAD-BEARING - see #226, which this found.
+	// 64 KB, AND THE SIZE IS STILL LOAD-BEARING - it is #226's proof, kept small
+	// ON PURPOSE.
 	//
 	// Every `run()` here parses into this pool and the tree is retained
 	// afterwards, so a case that runs thirty commands - which the long-name cases
-	// below do, one per spelling - exhausts a 64 KB arena part way through. That
-	// is not a test problem on its own. The problem is what the shell does NEXT:
-	// `buffer_pool::allocate` falls back to `malloc` and hands the block to a
-	// caller that never frees it, so LeakSanitizer goes red at process exit on a
-	// suite where all 2103 cases passed (#219 hit exactly that). The defect is the
-	// runtime's, is older than either ticket, has nothing to do with `ls`, and
-	// costs an ordinary `while` loop 134 MB of resident memory on a release build.
-	// PUT THIS BACK TO `1024 * 64` WHEN #226 LANDS - it is that ticket's proof.
-	lesh::buffer_pool pool{1024 * 1024};
+	// below do, one per spelling - exhausts this arena part way through and every
+	// allocation after that is `buffer_pool::allocate`'s malloc fallback. Before
+	// #226 the runtime dropped those blocks and LeakSanitizer went red at process
+	// exit on a suite where all the cases passed - which is how #219 found the
+	// leak, and why that ticket parked the pool at a megabyte with a note pointing
+	// here. Now the overflow blocks are owned (`arena_blocks`), and this fixture
+	// crossing the boundary on every long-name case is precisely what proves it:
+	// enlarging the pool again would put the overflow path back out of the gate's
+	// reach.
+	lesh::buffer_pool pool{1024 * 64};
 	// Kept alive for the same reason BuiltinRegistryTest keeps them: a tree's
 	// spans are views into its source, and shell state holds the tree.
 	std::deque<std::string> sources;

@@ -381,8 +381,7 @@ void expander::append_value(std::string_view bytes, expand_context ctx) noexcept
 std::string_view expander::without_continuations(std::string_view body) noexcept {
 	if (body.find('\\') == std::string_view::npos)
 		return body;
-	char* block = nullptr;
-	_pool.allocate(body.empty() ? 1 : body.size(), block, 1);
+	char* block = _blocks.take(body.empty() ? 1 : body.size(), 1);
 	size_t written = 0;
 	bool in_single_quotes = false;
 	for (size_t i = 0; i < body.size(); ++i) {
@@ -414,8 +413,7 @@ std::string_view expander::unescape_backquotes(std::string_view code,
                                                bool in_double_quotes) noexcept {
 	if (code.find('\\') == std::string_view::npos)
 		return code;
-	char* block = nullptr;
-	_pool.allocate(code.empty() ? 1 : code.size(), block, 1);
+	char* block = _blocks.take(code.empty() ? 1 : code.size(), 1);
 	size_t written = 0;
 	for (size_t i = 0; i < code.size(); ++i) {
 		if (code[i] == '\\' && i + 1 < code.size()) {
@@ -481,10 +479,9 @@ bool expander::finish_field(arena_array<std::string_view>& out, bool even_if_emp
 	if (!_field_started && !even_if_empty)
 		return false;
 	const size_t n = _current->size();
-	char* block = nullptr;
 	// Exact-size copy out of the accumulator: the accumulator relocates as it
 	// grows, so a view into it would dangle the moment the next field is built.
-	_pool.allocate(n == 0 ? 1 : n, block);
+	char* block = _blocks.take(n == 0 ? 1 : n);
 	if (n > 0)
 		std::memcpy(block, _current->data(), n);
 	out.push(std::string_view(block, n));
@@ -499,8 +496,7 @@ bool expander::finish_field(arena_array<std::string_view>& out, bool even_if_emp
 			_pattern_fields->push(std::string_view(block, n));
 		} else {
 			const size_t m = _pattern->size();
-			char* escaped = nullptr;
-			_pool.allocate(m, escaped);
+			char* escaped = _blocks.take(m);
 			std::memcpy(escaped, _pattern->data(), m);
 			_pattern_fields->push(std::string_view(escaped, m));
 			_pattern->truncate(0);
@@ -553,8 +549,7 @@ bool expander::lookup_parameter(std::string_view name, std::string_view& out) no
 			for (const char c : arg)
 				joined.push(c);
 		}
-		char* block = nullptr;
-		_pool.allocate(joined.size() == 0 ? 1 : joined.size(), block, 1);
+		char* block = _blocks.take(joined.size() == 0 ? 1 : joined.size(), 1);
 		if (joined.size() > 0)
 			std::memcpy(block, joined.data(), joined.size());
 		out = std::string_view(block, joined.size());
@@ -627,8 +622,7 @@ std::string_view expander::int_to_scratch(int value) noexcept {
 	char digits[24];
 	const int n = std::snprintf(digits, sizeof(digits), "%d", value);
 	const size_t len = n > 0 ? static_cast<size_t>(n) : 0;
-	char* block = nullptr;
-	_pool.allocate(len == 0 ? 1 : len, block, 1);
+	char* block = _blocks.take(len == 0 ? 1 : len, 1);
 	std::memcpy(block, digits, len);
 	return {block, len};
 }
@@ -1333,8 +1327,7 @@ std::string_view expander::expand_to_value(std::string_view text,
 	std::ignore = expand_text(text, ctx, discard);
 
 	const size_t n = accumulator.size();
-	char* block = nullptr;
-	_pool.allocate(n == 0 ? 1 : n, block, 1);
+	char* block = _blocks.take(n == 0 ? 1 : n, 1);
 	if (n > 0)
 		std::memcpy(block, accumulator.data(), n);
 
@@ -1447,7 +1440,7 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 			// The walk reads the escaped form and falls back to the field: `a\*b*`
 			// matches the file literally called `a*b` and nothing else, and `echo
 			// a\*b*` with no such file prints `a*b` (#210).
-			if (expand_pathnames(_pool, pattern_fields[i - before_fields], out[i], globbed))
+			if (expand_pathnames(_blocks, pattern_fields[i - before_fields], out[i], globbed))
 				any = true;
 			else
 				globbed.push(out[i]);

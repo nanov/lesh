@@ -14,9 +14,12 @@ namespace lesh::runtime {
 namespace {
 
 // Copies a string into the arena so the returned view outlives this call.
-std::string_view intern(buffer_pool& pool, std::string_view text) {
-	char* block = nullptr;
-	pool.allocate(text.empty() ? 1 : text.size(), block, 1);
+//
+// Into the CALLER's block owner, not the arena directly: a matched pathname is
+// pushed into `out` and read long after this returns, and past the arena's
+// boundary the copy is a `malloc` block somebody has to free (#226).
+std::string_view intern(arena_blocks& blocks, std::string_view text) {
+	char* block = blocks.take(text.empty() ? 1 : text.size(), 1);
 	if (!text.empty())
 		std::memcpy(block, text.data(), text.size());
 	return {block, text.size()};
@@ -55,7 +58,7 @@ void expand_component(const std::string& dir, std::string_view component,
 
 } // namespace
 
-bool expand_pathnames(buffer_pool& pool, std::string_view pattern,
+bool expand_pathnames(arena_blocks& blocks, std::string_view pattern,
                       std::string_view quote_removed,
                       arena_array<std::string_view>& out) {
 	// POSIX 2.13.1's bracket rule is applied HERE rather than at the expander's
@@ -149,12 +152,12 @@ bool expand_pathnames(buffer_pool& pool, std::string_view pattern,
 		// form rather than the pattern. `echo a\*b` with no such file prints `a*b`,
 		// while `x='\Q'; echo *$x` prints `*\Q`: a backslash the USER wrote is
 		// removed here and one that arrived in a VALUE was never quoting at all.
-		out.push(intern(pool, quote_removed));
+		out.push(intern(blocks, quote_removed));
 		return true;
 	}
 
 	for (const auto& path : current)
-		out.push(intern(pool, path));
+		out.push(intern(blocks, path));
 	return true;
 }
 

@@ -344,7 +344,9 @@ private:
 	// expanded, WITHOUT applying it. Split out from apply_assignment because
 	// `set -x` has to print the value the assignment takes, and expanding a second
 	// time to print it would run a command substitution in the value twice.
-	std::string_view expand_assignment(std::string_view text);
+	// The joined copy goes into `blocks` - the CALLER's owner, because only the
+	// caller knows how long the returned view is read (#226).
+	std::string_view expand_assignment(std::string_view text, arena_blocks& blocks);
 	// False when the name is READONLY, having reported it. See the definition.
 	[[nodiscard]] bool apply_expanded_assignment(std::string_view expanded);
 	// POSIX 2.8.1's variable assignment error: arranges for a non-interactive
@@ -408,8 +410,10 @@ private:
 	bool save_fd(int fd, arena_array<saved_fd>* restore);
 	bool apply_redirection(const syntax::tree& t, syntax::node_index n,
 	                       arena_array<saved_fd>* restore);
-	// A token's text with its line continuations removed. See the definition.
-	[[nodiscard]] std::string_view joined_text(std::string_view text);
+	// A token's text with its line continuations removed, the rewritten copy - when
+	// one is needed at all - taken from `blocks`. See the definition.
+	[[nodiscard]] std::string_view joined_text(std::string_view text,
+	                                           arena_blocks& blocks);
 	bool apply_here_doc(const syntax::tree& t, syntax::node_index n,
 	                    arena_array<saved_fd>* restore);
 	bool apply_redirections(const syntax::tree& t, syntax::node_index command,
@@ -426,11 +430,14 @@ private:
 	// subshell, and returns the status POSIX gives that command.
 	int run_redirections_only(const syntax::tree& t, syntax::node_index n);
 
-	// Expands a command's words into a NUL-terminated argv the arena owns.
+	// Expands a command's words into a NUL-terminated argv whose bytes `blocks`
+	// owns - the caller's owner, declared beside the argv it fills, because past
+	// the arena's boundary each word's copy is a `malloc` block somebody has to
+	// free and the argv's scope is the only one that knows when (#226).
 	// Returns false when the command expanded to nothing at all, which is not an
 	// error - `$empty` as an entire command is a no-op.
 	bool build_argv(const syntax::tree& t, syntax::node_index n,
-	                arena_array<char*>& argv,
+	                arena_array<char*>& argv, arena_blocks& blocks,
 	                arena_array<std::string_view>* assignments = nullptr);
 	[[nodiscard]] bool apply_assignment(std::string_view text);
 
@@ -462,7 +469,8 @@ private:
 	// no command runner, so a substitution in a prefix value had nothing to run it
 	// and `x=$(echo z) sh -c 'echo $x'` exported x empty (#31).
 	[[nodiscard]] bool expand_prefix(const arena_array<std::string_view>& assignments,
-	                                 arena_array<std::string_view>& expanded);
+	                                 arena_array<std::string_view>& expanded,
+	                                 arena_blocks& blocks);
 
 	// forks, execs, and returns the child's pid. Never returns in the child.
 	[[nodiscard]] pid_t spawn(arena_array<char*>& argv, const spawn_context& ctx,

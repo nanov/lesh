@@ -68,6 +68,36 @@ inline allocation_counters& allocations() noexcept {
 #define LESH_COUNT_HEAP_ALLOC(bytes) ((void)0)
 #endif
 
+// THE RETURN VALUE IS THE WHOLE PROTOCOL, and ignoring it is a leak, not a
+// slowdown.
+//
+// `allocate` and `reallocate` return TRUE when the request was served out of
+// arena storage. That block belongs to the arena: it is reclaimed in one shot by
+// `reset`, tracking it individually would defeat the point of a bump allocator,
+// and freeing it is undefined.
+//
+// They return FALSE when the request did not fit and came from `malloc` instead.
+// THAT BLOCK IS THE CALLER'S, and nothing else will ever release it - the arena
+// does not remember it, so it is unreachable the moment the caller drops the
+// pointer. Twelve sites in the runtime discarded the bool, and every allocation
+// past the 32 KB boundary was lost while the shell ran: an ordinary `while` loop
+// reached 134 MB of resident memory and kept climbing (#226).
+//
+// THE ARENA CANNOT FIX THIS FOR ITSELF, which is why the protocol stands rather
+// than being retired. A pool that kept its own overflow blocks would free them in
+// its destructor - and a pool lives as long as the shell does, so the loop would
+// still climb, with the growth merely reachable instead of leaked. Only the
+// consumer knows how long the bytes are needed for.
+//
+// SO THE CONSUMER SAYS SO, IN ONE PLACE: `arena_blocks` (substrate/arena_blocks.h)
+// is the owner every caller in the runtime goes through, and `arena_array` is the
+// same rule written out for a growing array. Reaching for `allocate` directly is
+// correct only where the false branch is handled on the spot.
+//
+// `reallocate` is the one entry point whose false block a caller may hand to
+// `realloc`, which is why its overflow path mallocs rather than `new[]`-ing. No
+// production caller does - only arena_tests.cpp exercises it - and a block taken
+// through `arena_blocks` must not be one of them: that owner will free it.
 class buffer_pool {
 	public:
 		explicit buffer_pool(size_t size = 1024) : _data(new char[size]) {
@@ -115,10 +145,10 @@ class buffer_pool {
 				lifetime_pool_bytes_allocated += size;
 #endif
 				// malloc, not new char[]: returning false means "this came from the
-				// heap, the caller owns it", and every such caller releases it with
-				// free() or grows it with realloc(). Allocating with new[] here made
-				// both of those undefined. reallocate()'s overflow path below already
-				// uses malloc; this keeps one family behind one protocol.
+				// heap, the caller owns it", and such a caller releases it with free()
+				// or grows it with realloc(). Allocating with new[] here made both of
+				// those undefined. reallocate()'s overflow path above already uses
+				// malloc; this keeps one family behind one protocol.
 				LESH_COUNT_HEAP_ALLOC(size);
 				result = static_cast<char *>(malloc(sizeof(char) * size));
 				return false;
