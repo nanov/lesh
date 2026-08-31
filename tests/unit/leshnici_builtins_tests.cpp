@@ -737,15 +737,14 @@ TEST_F(LeshniciUtilitiesTest, LsMinusIWritesTheSerialNumberAndMinusSTheBlocks) {
 	const std::string inode = std::to_string(static_cast<unsigned long long>(st.st_ino));
 	EXPECT_EQ(capture("ls -i " + data), inode + " a\n");
 
-	// `-s` COUNTS 512-BYTE BLOCKS and `-k` counts kibibytes, which is POSIX and
-	// every BSD. coreutils answers kibibytes for both unless POSIXLY_CORRECT is
-	// set, which makes its own `-k` a no-op; a `-k` that changes nothing is not
-	// an option worth having.
+	// `-s` COUNTS KIBIBYTES, which is coreutils' default block size and NOT the
+	// 512 #180 shipped - see #220 and the retired divergence at the top of
+	// ls.cpp. An eight-kibibyte file occupies eight of them, and `-k` asks for
+	// the unit that is already in force, so the two listings agree.
 	const std::string blocks = capture("ls -s " + data);
 	const std::string kibi = capture("ls -sk " + data);
 	EXPECT_EQ(blocks.compare(0, 6, "total "), 0) << blocks;
-	EXPECT_EQ(kibi.compare(0, 6, "total "), 0) << kibi;
-	EXPECT_NE(blocks, kibi) << "a `-k` that changed nothing would mean nothing";
+	EXPECT_EQ(kibi, blocks) << "`-k` asks for the unit that is already the default";
 	// A directory listing owes a total; a file operand has no directory to total.
 	EXPECT_EQ(capture("ls -s " + data_file("a")).find("total"), std::string::npos);
 }
@@ -798,6 +797,7 @@ TEST_F(LeshniciUtilitiesTest, EveryLongNameIsTheLetterItSpells) {
 	same("--inode", "-i");
 	same("--size", "-s");
 	same("--kibibytes -s", "-sk");
+	same("--human-readable -l", "-lh");
 	same("--numeric-uid-gid", "-n");
 	same("--dereference", "-L");
 	same("--dereference-command-line", "-H");
@@ -1017,6 +1017,256 @@ TEST_F(LeshniciUtilitiesTest, LsMinusZeroTurnsTheQuestionMarksOffAndAMinusQTurns
 	EXPECT_EQ(capture_on_tty("ls --zero " + data), std::string("wi\tde\0", 6));
 	EXPECT_EQ(capture_on_tty("ls -q --zero " + data), std::string("wi\tde\0", 6));
 	EXPECT_EQ(capture_on_tty("ls --zero -q " + data), std::string("wi?de\0", 6));
+}
+
+// --- ls: the human sizes (#220) ----------------------------------------------
+
+namespace {
+
+// The Nth blank-separated field of the first line, one-based. Every case in this
+// section wants ONE cell - the SIZE, the blocks, the total - and none of them
+// wants the owner, the group or the date, which are not this ticket's and are
+// not the same on two machines.
+[[nodiscard]] std::string field_of(std::string_view text, std::size_t which) {
+	const std::string_view line = text.substr(0, text.find('\n'));
+	std::size_t at = 0;
+	for (std::size_t seen = 1;; ++seen) {
+		while (at < line.size() && line[at] == ' ')
+			++at;
+		const std::size_t start = at;
+		while (at < line.size() && line[at] != ' ')
+			++at;
+		if (start == at)
+			return {};
+		if (seen == which)
+			return std::string{line.substr(start, at - start)};
+	}
+}
+
+// The `-l` SIZE column is the fifth, and the `total` line's number is the
+// second. Naming them here is what keeps thirty assertions below from each
+// carrying a magic index.
+inline constexpr std::size_t kSizeColumn = 5;
+inline constexpr std::size_t kTotalNumber = 2;
+
+} // namespace
+
+// EVERY EXPECTATION BELOW WAS MEASURED, not derived. The literals came out of the
+// GNU coreutils 9.11 on this machine under `LC_ALL=C`, through a differential
+// harness that compared the size-bearing columns as `od -c` over the same
+// fixtures. That is the only honest way to write them: the examples in gnulib's
+// own `human.c` header comment (8500 becomes 8.3) describe ROUND-TO-NEAREST,
+// while `ls` passes no rounding mode at all and therefore gets `human_ceiling` -
+// the enumerator whose value is zero - so the same file is 8.4K.
+
+TEST_F(LeshniciUtilitiesTest, LsHumanSizesRoundUpAndKeepOneDecimalUnderTen) {
+	struct sized {
+		std::size_t bytes;
+		const char* human;  // -h, powers of 1024
+		const char* si;     // --si, powers of 1000
+	};
+	// THE CASES THAT SEPARATE THIS FROM A DIVISION:
+	//   1024  is exact and STILL prints `.0`; `human_suppress_point_zero` is
+	//         another bit `ls` never sets.
+	//   1025  is 1.0009 kibibytes, and the ceiling makes it 1.1K.
+	//   1949  is 1.9033, and the carried tenth reaches 2.0K.
+	//   10239 is 9.999, and the carry takes the value OUT of the decimal range,
+	//         so the cell is `10K` and not `10.0K` - which is the SECOND
+	//         `amt < 10` test in human.c and the one a rewrite forgets.
+	//   below the base, nothing is scaled at all: 1023 bytes is `1023` under -h
+	//         and `1.1k` under --si, because the two have different bases.
+	static constexpr sized kCases[] = {
+		{0, "0", "0"},         {1, "1", "1"},         {999, "999", "999"},
+		{1000, "1000", "1.0k"}, {1023, "1023", "1.1k"}, {1024, "1.0K", "1.1k"},
+		{1025, "1.1K", "1.1k"}, {1536, "1.5K", "1.6k"}, {1949, "2.0K", "2.0k"},
+		{8500, "8.4K", "8.5k"}, {9999, "9.8K", "10k"},  {10239, "10K", "11k"},
+		{10241, "11K", "11k"},  {102400, "100K", "103k"},
+	};
+	for (const sized& one : kCases) {
+		const std::string name = "n" + std::to_string(one.bytes);
+		write_file(name, std::string(one.bytes, 'x'));
+		const std::string path = data_file(name);
+		EXPECT_EQ(field_of(capture("ls -lh " + path), kSizeColumn), one.human)
+			<< one.bytes << " bytes under -h";
+		EXPECT_EQ(field_of(capture("ls -l --si " + path), kSizeColumn), one.si)
+			<< one.bytes << " bytes under --si";
+	}
+}
+
+TEST_F(LeshniciUtilitiesTest, LsBlockSizeTakesCoreutilsWholeSizeGrammar) {
+	write_file("f", std::string(1025, 'x'));
+	const std::string path = data_file("f");
+	// DOUBLE-QUOTED IN THE SOURCE, because one of the SIZEs below begins with an
+	// apostrophe and the shell running this would otherwise open a quoted string.
+	const auto cell = [&](const std::string& size) {
+		return field_of(capture("ls -l \"--block-size=" + size + "\" " + path), kSizeColumn);
+	};
+	// A NUMBER, in base ZERO: decimal, `0x` hexadecimal, and leading-zero OCTAL.
+	// `010` is eight bytes and not ten, which is the case that makes reusing the
+	// tree's decimal count grammar a wrong answer rather than a refusal.
+	EXPECT_EQ(cell("1"), "1025");
+	EXPECT_EQ(cell("512"), "3");
+	EXPECT_EQ(cell("010"), "129");
+	EXPECT_EQ(cell("0x100"), "5");
+	EXPECT_EQ(cell("+1"), "1025");
+	// A NUMBER WITH A SUFFIX prints a bare quotient; a BARE SUFFIX prints the
+	// letter too. That is the whole difference between the two spellings and it
+	// is written down nowhere but gnulib's source.
+	EXPECT_EQ(cell("1K"), "2");
+	EXPECT_EQ(cell("00001K"), "2");
+	EXPECT_EQ(cell("1M"), "1");
+	EXPECT_EQ(cell("K"), "2K");
+	EXPECT_EQ(cell("M"), "1M");
+	EXPECT_EQ(cell("E"), "1E");
+	// `K` IS 1024, `KB` IS 1000 AND `KiB` IS 1024 - and the letter each of them
+	// prints says which: a lower-case `k` is the base-1000 first power.
+	EXPECT_EQ(cell("KB"), "2kB");
+	EXPECT_EQ(cell("KiB"), "2KiB");
+	EXPECT_EQ(cell("MB"), "1MB");
+	EXPECT_EQ(cell("MiB"), "1MiB");
+	// `D` is coreutils' obsolescent `B`, and it divides by 1000 while still
+	// printing the 1024 family's letter. That is its inconsistency, reproduced.
+	EXPECT_EQ(cell("KD"), "2K");
+	// THE TWO WORDS, by argmatch's unambiguous-prefix rule: `h` and `hum` reach
+	// `human-readable` and `s` reaches `si`, because there are only two of them.
+	EXPECT_EQ(cell("human-readable"), "1.1K");
+	EXPECT_EQ(cell("h"), "1.1K");
+	EXPECT_EQ(cell("hum"), "1.1K");
+	EXPECT_EQ(cell("si"), "1.1k");
+	EXPECT_EQ(cell("s"), "1.1k");
+	// The leading `'` asks for the locale's digit grouping. ACCEPTED AND INERT,
+	// because the shell never calls `setlocale` - which is also what coreutils
+	// does under `LC_ALL=C`.
+	EXPECT_EQ(cell("'1000"), "2");
+	// WITHOUT AUTOSCALE THE LETTER NAMES THE UNIT, not the value: a bare `K` on a
+	// large file writes however many kibibytes it is, and never rolls over to `M`.
+	write_file("big", std::string(1024 * 1024 + 1, 'x'));
+	EXPECT_EQ(field_of(capture("ls -l --block-size=K " + data_file("big")), kSizeColumn), "1025K");
+	EXPECT_EQ(field_of(capture("ls -lh " + data_file("big")), kSizeColumn), "1.1M");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsBlockSizeRefusesEverySpellingCoreutilsRefuses) {
+	write_file("f", "x");
+	// A SIZE OF ZERO, a word that is neither, a suffix `ls` does not admit (`R`
+	// and `Q` are in the printer's alphabet and NOT in `humblock`'s set; `b`, `c`
+	// and `w` are counts' suffixes and not sizes'; `e p y z` are in the set and
+	// have no multiplier), a `D` that is not a SECOND suffix, a value that
+	// overflows, and a blank the conversion would have skipped but the
+	// bare-suffix test will not.
+	for (const std::string bad : {"0", "abc", "B", "iB", "1R", "1Q", "1b", "1c", "1w", "1B",
+	                              "1D", "1e", "1p", "1y", "1z", "1KiD", "", " K", "1 ", "-1",
+	                              "1.5", "1K1", "999999999999999999999999"}) {
+		const std::string command = "ls --block-size='" + bad + "' " + data;
+		EXPECT_EQ(run(command), 2) << "--block-size=" << bad << " should be a usage error";
+		// AND NOTHING IS LISTED. coreutils diagnoses this inside its option
+		// decoding, so no row ever appears above the complaint - which is what lets
+		// `ls --block-size=$x dir > names` leave an empty file rather than a
+		// listing measured in the wrong unit.
+		EXPECT_EQ(capture(command), "") << "--block-size=" << bad;
+	}
+}
+
+TEST_F(LeshniciUtilitiesTest, LsSizeFlagsAreOneModeGroupAndMinusKIsNotInIt) {
+	write_file("f", std::string(1025, 'x'));
+	const std::string path = data_file("f");
+	const auto cell = [&](const std::string& flags) {
+		return field_of(capture("ls -l " + flags + " " + path), kSizeColumn);
+	};
+	// THE THREE ARE ONE FIELD, so the last one wins for the reason `-C` and `-l`
+	// do: each writes the whole size format outright.
+	EXPECT_EQ(cell("-h --si"), "1.1k");
+	EXPECT_EQ(cell("--si -h"), "1.1K");
+	EXPECT_EQ(cell("-h --block-size=1K"), "2");
+	EXPECT_EQ(cell("--block-size=1K -h"), "1.1K");
+	EXPECT_EQ(cell("--si --block-size=K"), "2K");
+	EXPECT_EQ(cell("--block-size=K --si"), "1.1k");
+	// `-k` IS NOT IN THE GROUP, and this is the one place in `ls`'s table where
+	// the ORDER of two letters does not decide: coreutils asks whether any of the
+	// three was given AT ALL before it looks at `-k`, so `-k -h` and `-h -k` are
+	// both `-h`. (`-k` never reached the size column in the first place, so this
+	// is asserted on the blocks column below as well.)
+	EXPECT_EQ(cell("-k -h"), "1.1K");
+	EXPECT_EQ(cell("-h -k"), "1.1K");
+	// AND `-k` NEVER REACHES THE SIZE COLUMN. coreutils writes it into the blocks
+	// pair alone, so `ls -lk` is bytes.
+	EXPECT_EQ(cell("-k"), "1025");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsHumanSizesReachTheBlocksColumnAndTheTotalLine) {
+	// BIG ENOUGH TO OCCUPY BLOCKS, so the two units cannot agree at zero.
+	write_file("a", std::string(8 * 1024, 'x'));
+	const std::string total = field_of(capture("ls -s " + data), kTotalNumber);
+	// The DEFAULT is coreutils' 1024, so `-k` asks for what is already in force.
+	EXPECT_EQ(field_of(capture("ls -sk " + data), kTotalNumber), total);
+	// A 512-byte block is worth half a kibibyte, so the same directory measured
+	// in the smaller unit is exactly twice the number - which is an assertion
+	// about the arithmetic and not about this filesystem's allocation policy.
+	const std::string half = field_of(capture("ls -s --block-size=512 " + data), kTotalNumber);
+	EXPECT_EQ(half, std::to_string(2 * std::stoull(total)));
+	// AND IT IS THE BLOCKS UNIT THAT REACHES THE TOTAL, never the size column's:
+	// `ls -l` with a block size still totals blocks.
+	EXPECT_EQ(field_of(capture("ls -l --block-size=512 " + data), kTotalNumber), half);
+	// `-h` on the blocks column, and the total with it. A directory holding one
+	// eight-kibibyte file occupies eight of them and a little for itself.
+	EXPECT_EQ(field_of(capture("ls -sh " + data), kTotalNumber).back(), 'K');
+	EXPECT_EQ(field_of(capture("ls -s --si " + data), kTotalNumber).back(), 'k');
+	// The `-s` CELL is the first field of an entry's line, and under `-h` it
+	// carries the same letter.
+	const std::string listing = capture("ls -sh " + data);
+	EXPECT_EQ(field_of(listing.substr(listing.find('\n') + 1), 1), "8.0K") << listing;
+}
+
+TEST_F(LeshniciUtilitiesTest, LsReadsTheBlockSizeChainAndBlocksizeStopsAtTheBlocksColumn) {
+	write_file("a", std::string(8 * 1024, 'x'));
+	const std::string plain = field_of(capture("ls -s " + data), kTotalNumber);
+	const std::string mega = field_of(capture("LS_BLOCK_SIZE=1M ls -s " + data), kTotalNumber);
+	EXPECT_EQ(mega, "1") << "eight kibibytes is one megabyte, rounded up";
+	// FIRST ONE SET, in coreutils' order - and the two that lose are still read,
+	// which is what makes the order provable rather than incidental.
+	EXPECT_EQ(field_of(capture("BLOCK_SIZE=1M ls -s " + data), kTotalNumber), mega);
+	EXPECT_EQ(field_of(capture("BLOCKSIZE=1M ls -s " + data), kTotalNumber), mega);
+	EXPECT_EQ(field_of(capture("BLOCKSIZE=1M BLOCK_SIZE=512 ls -s " + data), kTotalNumber),
+	          field_of(capture("ls -s --block-size=512 " + data), kTotalNumber));
+	EXPECT_EQ(field_of(capture("BLOCK_SIZE=512 LS_BLOCK_SIZE=1M ls -s " + data), kTotalNumber),
+	          mega);
+	// FIRST ONE SET, NOT FIRST ONE VALID: an `LS_BLOCK_SIZE` nobody can read
+	// falls to the DEFAULT and never tries `BLOCK_SIZE`. Silently, which is
+	// coreutils ignoring `human_options`' return value and is measured.
+	EXPECT_EQ(field_of(capture("LS_BLOCK_SIZE=bogus BLOCK_SIZE=1M ls -s " + data), kTotalNumber),
+	          plain);
+	// AN OPTION BEATS THE WHOLE CHAIN, and so does `-k`, which is the job that
+	// letter has: it is what a script writes to get kibibytes out of a session
+	// whose environment says otherwise.
+	EXPECT_EQ(field_of(capture("BLOCK_SIZE=1M ls -sk " + data), kTotalNumber), plain);
+	EXPECT_EQ(field_of(capture("BLOCK_SIZE=1M ls -s --block-size=512 " + data), kTotalNumber),
+	          field_of(capture("ls -s --block-size=512 " + data), kTotalNumber));
+
+	// AND `BLOCKSIZE` DOES NOT REACH THE SIZE COLUMN while the other two do.
+	// coreutils copies the resolved pair into its `file_*` pair only when
+	// `LS_BLOCK_SIZE` or `BLOCK_SIZE` was set, so one row of `ls -ls` can be
+	// measured in two different units at once. That is not a bug here.
+	const std::string file = data_file("a");
+	EXPECT_EQ(field_of(capture("LS_BLOCK_SIZE=1K ls -l " + file), kSizeColumn), "8");
+	EXPECT_EQ(field_of(capture("BLOCK_SIZE=1K ls -l " + file), kSizeColumn), "8");
+	EXPECT_EQ(field_of(capture("BLOCKSIZE=1K ls -l " + file), kSizeColumn), "8192");
+	EXPECT_EQ(field_of(capture("BLOCKSIZE=human-readable ls -l " + file), kSizeColumn), "8192");
+	EXPECT_EQ(field_of(capture("BLOCK_SIZE=human-readable ls -l " + file), kSizeColumn), "8.0K");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsPosixlyCorrectMakesTheDefaultBlockFiveTwelve) {
+	write_file("a", std::string(8 * 1024, 'x'));
+	const std::string plain = field_of(capture("ls -s " + data), kTotalNumber);
+	// ON PRESENCE AND NOT ON VALUE - an empty assignment is still set, which is
+	// what `getenv` says and what coreutils asks.
+	const std::string half = std::to_string(2 * std::stoull(plain));
+	EXPECT_EQ(field_of(capture("POSIXLY_CORRECT=1 ls -s " + data), kTotalNumber), half);
+	EXPECT_EQ(field_of(capture("POSIXLY_CORRECT= ls -s " + data), kTotalNumber), half);
+	// AND `-k` TAKES IT BACK, which is exactly what POSIX says `-k` is for and
+	// what the retired 512-block divergence (see ls.cpp) left the letter no job
+	// to do.
+	EXPECT_EQ(field_of(capture("POSIXLY_CORRECT=1 ls -sk " + data), kTotalNumber), plain);
+	// It never reaches the size column either.
+	EXPECT_EQ(field_of(capture("POSIXLY_CORRECT=1 ls -l " + data_file("a")), kSizeColumn), "8192");
 }
 
 // --- the collating sequence (#218) --------------------------------------------

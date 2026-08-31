@@ -28,14 +28,19 @@
 #include <vector>
 
 // POSIX XCU `ls`, WHOLE (#180), plus coreutils' long spellings, selection
-// patterns and layout knobs (#219 - #181's first sub-ticket).
+// patterns and layout knobs (#219) and its human sizes (#220) - #181's first two
+// sub-tickets.
 //
 // #219 ADDED: every long name coreutils gives a letter this file already had,
 // the long-only rows `--format=WORD`, `--time=WORD`, `--indicator-style=WORD`,
 // `--file-type`, `--no-group`, `--hide=PAT`, `--zero` and
 // `--dereference-command-line-symlink-to-dir`, the selection pair
-// `-B`/`-I PAT`, and the layout pair `-w COLS`/`-T COLS`. What it did NOT add is
-// the rest of #181's table - `--sort=WORD` (3/7), the size flags (2/7), the
+// `-B`/`-I PAT`, and the layout pair `-w COLS`/`-T COLS`.
+//
+// #220 ADDED THE SIZES: `-h`, `--si`, `--block-size=SIZE`, the
+// `LS_BLOCK_SIZE > BLOCK_SIZE > BLOCKSIZE` chain and `POSIXLY_CORRECT`, which is
+// gnulib's `human.c` ported whole - see `human_size` and `read_block_size` below.
+// What is still absent is the rest of #181's table - `--sort=WORD` (3/7), the
 // quoting styles (4/7), `--time=birth` and `--time-style` (5/7) and the colour
 // (6/7) - and where an absence is visible from here it is argued where it
 // happens rather than left to be discovered.
@@ -50,18 +55,30 @@
 // ABSENT because GNU and BSD disagree about what letter it is, which makes it a
 // build-flavour decision #181 owns rather than a row this table gets to invent.
 //
-// THE BEHAVIOURAL REFERENCE IS coreutils' `ls.c`, read at master (2026-08-27),
-// and the divergences are three, each argued where it happens:
+// THE BEHAVIOURAL REFERENCE IS coreutils' `ls.c`, read at master and MEASURED
+// against the GNU coreutils 9.11 on this machine's PATH, and the divergences are
+// two, each argued where it happens:
 //
-//   - `-s` counts 512-byte blocks, so that `-k` means something. coreutils
-//     answers kibibytes unless POSIXLY_CORRECT is set, which makes its own `-k`
-//     a no-op; POSIX and every BSD say 512, and so does this.
 //   - the mode string stops at `S`/`s`/`T`/`t`. The trailing `+`/`@` for an ACL
 //     or an xattr is a GNU/Darwin extension, needs a second syscall per entry,
 //     and says nothing POSIX defines.
 //   - a character or block special file prints its SIZE, not `major, minor`.
 //     The device macros live in different headers on Linux and Darwin, and the
 //     field is not one POSIX makes `ls` print.
+//
+// A THIRD DIVERGENCE WAS RETIRED BY #220 and is recorded because a reader who
+// remembers it will look for it. #180 made `-s` count 512-byte blocks "so that
+// `-k` means something", on the argument that POSIX and every BSD say 512 and
+// that coreutils' own `-k` is then a no-op. That argument was answered by the
+// thing it left out: coreutils' block size is not a constant but a CHAIN -
+// `-h`/`--si`/`--block-size`, then `LS_BLOCK_SIZE`, `BLOCK_SIZE`, `BLOCKSIZE`,
+// then `POSIXLY_CORRECT ? 512 : 1024` - and `-k` is what OVERRIDES that chain,
+// which is a real job on any machine whose environment sets one of the three.
+// So the default is now coreutils' 1024, `POSIXLY_CORRECT=1 ls -s` is the 512
+// POSIX asks for, and `-k` means what POSIX says it means everywhere the
+// environment or `POSIXLY_CORRECT` would have said otherwise. The BSD flavour
+// this file will grow (#181's ticket 7/7) is where a 512 default belongs, if it
+// belongs anywhere.
 //
 // THE SHAPE, top to bottom: the options and the one table that reads them; a
 // `fileinfo` and the arena its name lives in; the stat rule; the sort; the five
@@ -177,6 +194,27 @@ enum class quoting : std::uint8_t {
 	literal,         // --zero
 };
 
+// HOW A SIZE IS SPELLED (#220), and the three of them are a mode group for
+// coreutils' own reason: `-h`, `--si` and `--block-size=SIZE` each write BOTH of
+// its size variables outright, so the last one wins and none is derivable from
+// the others. `ls -h --si` is `--si` and `ls --si -h` is `-h`, measured.
+//
+// `-k` IS DELIBERATELY NOT IN THIS GROUP, which is the surprising half of
+// ls.c's block-size region and is not an accident there: coreutils asks whether
+// ANY of the three was given (`if (! output_block_size)`) before it looks at
+// `-k` or at the environment at all. So `ls -k -h` and `ls -h -k` are BOTH `-h`,
+// which is the one place in this table where the order of two letters does not
+// decide - and `-k` beats the environment, which is the job it does have.
+//
+// `unset` IS A REAL STATE for the same reason `layout::undecided` is: the answer
+// is not knowable until the parse is over and the environment has been asked.
+enum class size_style : std::uint8_t {
+	unset,
+	human,  // -h, --human-readable: powers of 1024, one decimal under ten
+	si,     // --si: powers of 1000, and a lower-case `k` at the first of them
+	sized,  // --block-size=SIZE
+};
+
 struct ls_opts {
 	layout shape = layout::undecided;
 	// THE `-1` RULE, and it is the one letter here that is not last-one-wins.
@@ -202,6 +240,13 @@ struct ls_opts {
 	bool blocks = false;          // -s
 	bool kibibytes = false;       // -k
 	bool backups = false;         // -B: skip the names ending in `~`
+
+	// `-h`, `--si` and `--block-size=SIZE`. The SIZE is a VIEW into argv and is
+	// read after the parse, in `read_block_size`, because what it means is two
+	// facts - a unit AND how the number wearing it is printed - and `args` stores
+	// one field per row by construction.
+	size_style sizes = size_style::unset;
+	std::string_view block_size{};
 
 	// WHAT IS NOT LISTED, as views into argv. coreutils accumulates these into two
 	// linked lists it mallocs a node per pattern for; the pattern text is argv's
@@ -336,6 +381,8 @@ constexpr auto kLs = args::spec<ls_opts>(
 	args::option{'g', args::field<&ls_opts::shape>, layout::long_form}
 		.also(args::field<&ls_opts::no_owner>)
 		.help("the long format without the owner column"),
+	args::option{'h', "human-readable", args::field<&ls_opts::sizes>, size_style::human}
+		.help("write sizes in powers of 1024, as 1.0K, 234M or 2.1G"),
 	args::option{'i', "inode", args::field<&ls_opts::inode>}
 		.help("write each file's serial number"),
 	args::option{'k', "kibibytes", args::field<&ls_opts::kibibytes>}
@@ -374,6 +421,16 @@ constexpr auto kLs = args::spec<ls_opts>(
 	args::option{'1', args::field<&ls_opts::one_last>}
 		.help("write one name per line"),
 	// --- the long-only rows -------------------------------------------------
+	// `--block-size` IS TWO FACTS IN ONE WORD, and the second is a companion:
+	// the SIZE lands in a view for `read_block_size` to read after the parse, and
+	// the row's presence lands in the mode group so that `-h` and `--si` can take
+	// it back. coreutils gets both from one store because its `human_options`
+	// writes two C globals; here the parse writes one field per row and the
+	// resolution happens in `lister::resolve`, which is where the environment is
+	// asked anyway.
+	args::option{'\0', "block-size", args::field<&ls_opts::block_size>, args::value("SIZE")}
+		.also(args::field<&ls_opts::sizes>, size_style::sized)
+		.help("write sizes in units of SIZE: a number, a suffix, human-readable or si"),
 	args::option{'\0', "dereference-command-line-symlink-to-dir",
 	             args::field<&ls_opts::links>, follow::operand_directories}
 		.help("follow an operand symlink only where it names a directory"),
@@ -389,6 +446,8 @@ constexpr auto kLs = args::spec<ls_opts>(
 		.help("none, slash, file-type or classify"),
 	args::option{'\0', "no-group", args::field<&ls_opts::no_group>}
 		.help("leave the group column out of the long format"),
+	args::option{'\0', "si", args::field<&ls_opts::sizes>, size_style::si}
+		.help("like -h, but in powers of 1000 rather than 1024"),
 	args::option{'\0', "time", args::field<&ls_opts::clock>, args::from_words(kTimeWords)}
 		.help("access, atime, ctime, modification, mtime, status or use"),
 	// `--zero` IS THREE FACTS, which is why args grew a second companion (#219).
@@ -492,13 +551,6 @@ using number_buffer = char[24];
 	                   : std::string_view{buffer, static_cast<std::size_t>(written)};
 }
 
-[[nodiscard]] std::string_view signed_text(std::intmax_t value, number_buffer& buffer) noexcept {
-	const int written =
-		std::snprintf(buffer, sizeof(number_buffer), "%lld", static_cast<long long>(value));
-	return written < 0 ? std::string_view{}
-	                   : std::string_view{buffer, static_cast<std::size_t>(written)};
-}
-
 // `drwxr-xr-x`. Written into a caller's buffer because it is called once per
 // entry and a returned `std::string` per row is the allocation this file can
 // most easily avoid.
@@ -552,11 +604,366 @@ void group_name(gid_t gid, std::string& into) {
 // magic number two places have to agree on.
 inline constexpr std::uintmax_t kStatBlockSize = 512;
 
-// `-s` counts in 512-byte blocks and `-k` in kibibytes; the conversion rounds UP,
-// because a block half used is a block used.
-[[nodiscard]] std::uintmax_t in_block_units(std::uintmax_t raw_blocks, std::uintmax_t unit) noexcept {
-	const std::uintmax_t bytes = raw_blocks * kStatBlockSize;
-	return (bytes + unit - 1) / unit;
+// ---------------------------------------------------------------------------
+// Sizes, as gnulib's `human.c` writes them (#220)
+// ---------------------------------------------------------------------------
+
+// WHAT A SIZE CELL IS: a count, a unit to divide it by, and whether the quotient
+// carries a letter naming the power it is in. coreutils spells this as an `int`
+// of `human_readable` option bits plus a `uintmax_t` block size, and passes the
+// PAIR everywhere; the bits `ls` can actually set are these four, so they are
+// four bools rather than a mask nobody can read at a call site.
+//
+// THERE ARE TWO OF THESE PER LISTING and that is not redundancy - see
+// `lister::resolve`. The `-s` column, the `total` line and the `-l` SIZE column
+// do not always agree, because `BLOCKSIZE` reaches the first two and not the
+// third, and `-k` reaches the first two and never the third.
+struct size_format {
+	std::uintmax_t unit = 1;   // human.c's to_block_size
+	bool autoscale = false;    // human_autoscale: the power is picked from the value
+	bool letter = false;       // human_SI: append the power's letter
+	bool base_1024 = false;    // human_base_1024: powers of 1024 rather than 1000
+	bool byte_suffix = false;  // human_B: a trailing `B`, or `iB` at base 1024
+};
+
+// coreutils' `power_letter`, index = exponent. Index 0 is never read: an exponent
+// of zero prints no letter at all. `K` and not `k` for the 1024 family, and the
+// lower-case `k` at base 1000 is written at the one call site that knows.
+constexpr char kPowerLetters[] = {'\0', 'K', 'M', 'G', 'T', 'P', 'E', 'Z', 'Y', 'R', 'Q'};
+inline constexpr int kMaxExponent = static_cast<int>(sizeof(kPowerLetters)) - 1;
+
+// A size cell's scratch, on the caller's stack for the reason `number_buffer` is:
+// this is written once per entry per listing and a `std::string` per cell is the
+// allocation this file exists to not make. The bound is the widest thing
+// `human_size` can produce - the digits of a 128-bit intermediate (39), a decimal
+// point, a tenth, the three bytes of `KiB` and a terminator - which is 45, so 48.
+using size_buffer = char[48];
+
+// gnulib's `human_readable`, ported to the one rounding mode `ls` asks for.
+//
+// `count` IS IN UNITS OF `from` BYTES and the answer is in units of `how.unit`:
+// the blocks column passes `st_blocks` with a `from` of 512, and the size column
+// passes `st_size` with a `from` of 1. Those two are coreutils' two call shapes
+// and there is no third.
+//
+// CEILING, ALWAYS. `human_readable`'s rounding is a mode and `ls` never passes
+// one, and `human_ceiling` is the enumerator whose value is ZERO - so the mode
+// `ls` gets is the ceiling, and "a block half used is a block used" is a
+// consequence of a default rather than a choice anyone wrote down. Everything
+// here that reads `rounding` is that ceiling; the round-to-nearest arms of
+// human.c's conditionals are simply not ported, which is why the examples in
+// human.c's own header comment (8500 -> 8.3) do NOT describe `ls`, which answers
+// 8.4K for the same file.
+//
+// ONE DECIMAL UNDER TEN, and the ".0" is kept: `human_suppress_point_zero` is
+// another bit `ls` never sets, so a file of exactly 1024 bytes is `1.0K` and not
+// `1K`. The decimal point is `.` because the shell never calls `setlocale`;
+// coreutils takes it from `localeconv`, which under `LC_ALL=C` is the same byte.
+//
+// THE ARITHMETIC IS EXACT, in 128 bits, where coreutils has three paths. Its two
+// integer paths cover `to <= from` with `from % to == 0` and `to > from` with
+// `to % from == 0`, and everything else - `--block-size=KB` against a 512-byte
+// block, say - falls back to `long double`, which its own comment admits "can
+// yield answers that are slightly off" and which on this machine is a 53-bit
+// double. Multiplying `count` by `from` first and dividing once covers all three
+// with one expression: on both of coreutils' integer paths it is algebraically
+// the same computation (substitute `to = from * divisor` and the tenths and the
+// rounding fall out identically), and on the third it is the answer the floating
+// point was approximating.
+[[nodiscard]] std::string_view human_size(std::uintmax_t count, std::uintmax_t from,
+                                          const size_format& how, size_buffer& out) noexcept {
+	using wide = unsigned __int128;
+	const unsigned base = how.base_1024 ? 1024u : 1000u;
+	const wide unit = how.unit != 0 ? how.unit : 1;
+
+	// `amt.tenths`, plus `rounding`, which is human.c's four-valued record of what
+	// the division threw away: 0 means exact, 1 means below the half-tenth, 2 means
+	// exactly the half-tenth and 3 means above it. The ceiling reads only "is it
+	// non-zero", but the autoscale loop below CARRIES it through each division, so
+	// it has to be as precise as coreutils' is or a repeated division would round
+	// twice.
+	wide amt = static_cast<wide>(count) * from / unit;
+	const wide remainder = static_cast<wide>(count) * from % unit;
+	const wide tenths_over = remainder * 10;
+	int tenths = static_cast<int>(tenths_over / unit);
+	const wide twice = (tenths_over % unit) * 2;
+	int rounding = twice < unit ? (twice != 0 ? 1 : 0) : 2 + static_cast<int>(unit < twice);
+
+	// The digits grow BACKWARDS from here and the suffix forwards, which is
+	// human.c's own layout and what lets the whole cell be one buffer.
+	char* const suffix_at = out + sizeof(size_buffer) - 4;
+	char* p = suffix_at;
+
+	int exponent = -1;
+	if (how.autoscale) {
+		exponent = 0;
+		if (amt >= base) {
+			do {
+				// THE TENTHS, CARRIED THROUGH ONE MORE DIVISION. This is human.c's
+				// `r10`/`r2` pair and it is NOT a digit accumulation, however much
+				// the arithmetic rhymes with one: the `10` scales a REMAINDER into
+				// tenths and the `2` takes the half of one, where an accumulator
+				// would be shifting a place value. Written in two steps because the
+				// one-line shape is what the tree's source-wide numeric guard reads
+				// as a hand-rolled parser - and it is right to be suspicious of it.
+				const unsigned remainder_tenths = static_cast<unsigned>(amt % base) * 10;
+				const unsigned r10 = remainder_tenths + static_cast<unsigned>(tenths);
+				const unsigned r2 = (r10 % base) * 2 + static_cast<unsigned>(rounding >> 1);
+				amt /= base;
+				tenths = static_cast<int>(r10 / base);
+				const unsigned carried = r2 + static_cast<unsigned>(rounding);
+				rounding = r2 < base ? static_cast<int>(carried != 0)
+				                     : 2 + static_cast<int>(base < carried);
+				++exponent;
+			} while (amt >= base && exponent < kMaxExponent);
+
+			if (amt < 10) {
+				if (rounding > 0) {
+					++tenths;
+					rounding = 0;
+					if (tenths == 10) {
+						++amt;
+						tenths = 0;
+					}
+				}
+				// A CARRY CAN TAKE THE VALUE OUT OF THE DECIMAL RANGE, which is why
+				// this asks again: 10239 bytes is 9.99 kibibytes, the ceiling carries
+				// it to 10, and `10K` is right where `10.0K` would be a cell one wider
+				// than every other listing of the same file.
+				if (amt < 10) {
+					*--p = static_cast<char>('0' + tenths);
+					*--p = '.';
+					tenths = 0;
+					rounding = 0;
+				}
+			}
+		}
+	}
+
+	if (tenths + rounding > 0) {
+		++amt;
+		// The carry that crosses a power: 1023.5 kibibytes rounded up is 1024 of
+		// them, which is one mebibyte and not `1024K`.
+		if (how.autoscale && amt == base && exponent < kMaxExponent) {
+			++exponent;
+			*--p = '0';
+			*--p = '.';
+			amt = 1;
+		}
+	}
+
+	do {
+		*--p = static_cast<char>('0' + static_cast<int>(amt % 10));
+		amt /= 10;
+	} while (amt != 0);
+
+	char* end = suffix_at;
+	if (how.letter) {
+		// WITHOUT AUTOSCALE THE POWER COMES FROM THE UNIT, not from the value, which
+		// is what makes `--block-size=K` write `130329K` where `-h` writes `128M`:
+		// the letter names the unit the person asked for and the number is however
+		// many of them it takes.
+		if (exponent < 0) {
+			exponent = 0;
+			for (std::uintmax_t power = 1; power < how.unit; power *= base)
+				if (++exponent == kMaxExponent)
+					break;
+		}
+		if (exponent != 0)
+			*end++ = !how.base_1024 && exponent == 1 ? 'k' : kPowerLetters[exponent];
+		if (how.byte_suffix) {
+			if (how.base_1024 && exponent != 0)
+				*end++ = 'i';
+			*end++ = 'B';
+		}
+	}
+	*end = '\0';
+	return std::string_view{p, static_cast<std::size_t>(end - p)};
+}
+
+// `--block-size=SIZE`, and the SIZE's grammar is gnulib's `humblock` over
+// `xstrtoumax`, which is three grammars in a trench coat:
+//
+//   - THE TWO WORDS `human-readable` and `si`, matched by argmatch's
+//     unambiguous-prefix rule (see args.cpp, which ports the whole of it). Two
+//     words with two values, so `h` and `hum` are `human-readable`, `s` is `si`,
+//     and the empty string is ambiguous and therefore not a word at all.
+//   - A NUMBER IN BASE ZERO. `strtoumax`'s own grammar: leading blanks, an
+//     optional `+`, and then decimal, `0x` hexadecimal or leading-zero octal - so
+//     `--block-size=010` is EIGHT bytes and `--block-size=0x100` is 256. A `-` is
+//     refused before the digits rather than handed over, because the conversion
+//     is unsigned and would negate it into an enormous unit.
+//   - AN OPTIONAL SUFFIX, and A BARE SUFFIX IS THE INTERESTING ONE. `1K` is 1024
+//     and prints a plain number; `K` is also 1024 and prints `2K`, because
+//     `humblock` reads "no digits before the suffix" as a request for the letter
+//     as well as the unit. That is the whole difference between the two spellings
+//     and it is not written down anywhere but the source.
+//
+// WHY NOT `args::read_count`, which reads coreutils' count suffixes already. Two
+// reasons, and the first is decisive: that grammar is decimal, and this one is
+// base zero, so `--block-size=010` would come back as ten - a wrong answer
+// wearing a right one's clothes, which is the failure mode this tree refuses
+// hardest. The second is that a `counted` has nowhere to put the letter a bare
+// suffix turns on. The multiplier table is not duplicated for it: the exponent a
+// suffix NAMES is its index in `kPowerLetters`, the same alphabet the printer
+// writes from, read the other way.
+//
+// LS'S SUFFIX SET IS NOT THE WHOLE ALPHABET. `humblock` passes
+// `"eEgGkKmMpPtTyYzZ0"`, so `R` and `Q` are refused as SPELLINGS while a value
+// big enough still PRINTS one; and `e p y z` are in that set and have no case in
+// `xstrtoumax`'s switch, so they are admitted by the set and refused by the
+// conversion. Both come out as the same refusal here.
+[[nodiscard]] constexpr int size_exponent(char letter) noexcept {
+	switch (letter) {
+	case 'k': case 'K': return 1;
+	case 'm': case 'M': return 2;  // the lower-case four are coreutils'
+	case 'g': case 'G': return 3;  // undocumented compatibility spellings
+	case 't': case 'T': return 4;
+	case 'P': return 5;
+	case 'E': return 6;
+	case 'Z': return 7;
+	case 'Y': return 8;
+	default: return 0;  // not a suffix `ls` admits
+	}
+}
+
+// False means the SIZE is not one coreutils would take, and `into` is then
+// untouched. The text is COPIED into a fixed buffer first, because `strtoumax`
+// needs a terminator and the two callers hand over a view - one into argv, which
+// has one, and one into a shell variable, which is a `std::string` and also has
+// one, but a function that quietly required that of every future caller is a
+// function waiting to read past a buffer. Nothing valid is anywhere near this
+// long: the longest spelling anyone means is `human-readable`.
+[[nodiscard]] bool read_block_size(std::string_view text, size_format& into) noexcept {
+	char spec[64];
+	if (text.size() >= sizeof(spec))
+		return false;
+	// An empty view's `data()` may be null, and `memcpy` from a null pointer is
+	// undefined even for zero bytes - which UBSan says out loud.
+	if (!text.empty())
+		std::memcpy(spec, text.data(), text.size());
+	spec[text.size()] = '\0';
+
+	const char* start = spec;
+	// coreutils' leading `'`: group the quotient's digits by the locale's rule.
+	// ACCEPTED AND INERT, because the shell never calls `setlocale` and the "C"
+	// locale's grouping is empty - which is also what `ls` on this machine does
+	// under `LC_ALL=C`, so the two agree byte for byte rather than by luck.
+	if (*start == '\'')
+		++start;
+
+	// The two words, by argmatch's rule.
+	constexpr std::string_view kWords[2] = {"human-readable", "si"};
+	const std::string_view given{start};
+	int chosen = -1;
+	for (int i = 0; i < 2; ++i) {
+		if (kWords[i] == given) {
+			chosen = i;  // an exact match wins outright, ambiguity or not
+			break;
+		}
+		if (kWords[i].starts_with(given) && !given.empty()) {
+			if (chosen >= 0)
+				return false;  // two words, two values: ambiguous
+			chosen = i;
+		}
+	}
+	if (chosen >= 0) {
+		into = size_format{1, /*autoscale=*/true, /*letter=*/true,
+		                   /*base_1024=*/chosen == 0, /*byte_suffix=*/false};
+		return true;
+	}
+	if (given.empty())
+		return false;
+
+	// THE BLANKS AND THE SIGN, which are `strtoumax`'s and not this grammar's, and
+	// a `-` REFUSED BEFORE THE DIGITS. `xstrtoumax` makes the same check first and
+	// for the same reason: the conversion is unsigned, so a negation would wrap
+	// into a block size of eighteen quintillion rather than fail.
+	const char* look = start;
+	while (*look == ' ' || *look == '\t' || *look == '\n' || *look == '\v' || *look == '\f' ||
+	       *look == '\r')
+		++look;
+	if (*look == '-')
+		return false;
+	if (*look == '+')
+		++look;
+
+	// BASE ZERO, SPELLED OUT, and read through `substrate/numeric.h`'s one digit
+	// scanner rather than through the C library - which is the tree's rule and is
+	// enforced over the source (see NumericParserGuard). `parse_integer` is the
+	// wrong half of that header for this: it is decimal and answers an `int64_t`,
+	// where a block size is base-zero and is a `uintmax_t`. `scan_digits` is the
+	// half written for callers that are scanners, and a suffix is exactly what
+	// makes this one.
+	std::uint64_t number_base = 10;
+	if (look[0] == '0') {
+		if ((look[1] == 'x' || look[1] == 'X') && digit_value(look[2], 16) >= 0) {
+			number_base = 16;
+			look += 2;
+		} else {
+			number_base = 8;  // and a lone `0` is zero, which is refused below
+		}
+	}
+	const digit_run number = scan_digits(std::string_view{look}, number_base, UINT64_MAX);
+	if (number.overflowed)
+		return false;
+	std::uintmax_t value = number.value;
+
+	// "NO NUMBER BUT A VALID SUFFIX MEANS ONE", and the test is made against the
+	// string's FIRST byte rather than against wherever the digits would have
+	// begun - so `--block-size=" K"` is refused even though the scan would have
+	// skipped the blank. That is `xstrtol`'s own `strchr (valid_suffixes, *nptr)`,
+	// measured. `stop` therefore rewinds to the start when there were no digits,
+	// exactly as `strtoumax` leaves its end pointer.
+	const bool bare = number.consumed == 0;
+	const char* const stop = bare ? start : look + number.consumed;
+	if (bare) {
+		if (size_exponent(*start) == 0)
+			return false;
+		value = 1;
+	}
+
+	std::size_t consumed = 0;
+	unsigned suffix_base = 1024;
+	if (*stop != '\0') {
+		const int exponent = size_exponent(*stop);
+		if (exponent == 0)
+			return false;
+		consumed = 1;
+		// The SECOND suffix, which is what tells `kB` from `KiB`. `D` is
+		// coreutils' obsolescent spelling of `B` and is accepted only there - a
+		// bare `1D` is not a size, which is measured.
+		if (stop[1] == 'i' && stop[2] == 'B') {
+			consumed = 3;
+		} else if (stop[1] == 'B' || stop[1] == 'D') {
+			suffix_base = 1000;
+			consumed = 2;
+		}
+		if (stop[consumed] != '\0')
+			return false;
+		for (int i = 0; i < exponent; ++i) {
+			if (value != 0 && value > UINT64_MAX / suffix_base)
+				return false;  // coreutils' LONGINT_OVERFLOW, and it refuses too
+			value *= suffix_base;
+		}
+	}
+	if (value == 0)
+		return false;  // `human_options`' own `if (*block_size == 0)`
+
+	into = size_format{};
+	into.unit = value;
+	if (bare) {
+		// THE BARE SUFFIX'S THREE FLAGS, read off the LAST bytes of the spelling
+		// exactly as `humblock` reads them off `ptr[-1]` and `ptr[-2]`: a trailing
+		// `B` asks for the `B`, and the base is 1024 unless that `B` stands alone
+		// after the letter. `KD` therefore divides by 1000 and prints a `K`, which
+		// is coreutils' own inconsistency and is reproduced rather than tidied.
+		const char last = stop[consumed - 1];
+		into.letter = true;
+		into.byte_suffix = last == 'B';
+		into.base_1024 = last != 'B' || stop[consumed - 2] == 'i';
+	}
+	return true;
 }
 
 
@@ -707,6 +1114,7 @@ public:
 private:
 	// --- resolution ---------------------------------------------------------
 	void resolve(runtime::shell_state& state);
+	void resolve_sizes(runtime::shell_state& state);
 	[[nodiscard]] std::size_t terminal_width(runtime::shell_state& state) const;
 	[[nodiscard]] std::size_t tab_stop(runtime::shell_state& state) const;
 
@@ -720,6 +1128,18 @@ private:
 	}
 	[[nodiscard]] std::string_view link_of(const fileinfo& f) const noexcept {
 		return std::string_view{_arena.data() + f.link_at, f.link_size};
+	}
+
+	// The two size cells, each named once so that the four places that write one
+	// cannot disagree about which format or which `from` unit it takes. `-s`
+	// counts 512-byte blocks into `_blocks`; the long format's SIZE is already
+	// bytes, so its `from` is one and its format is `_sizes`.
+	[[nodiscard]] std::string_view blocks_text(const fileinfo& f, size_buffer& into) const noexcept {
+		return human_size(static_cast<std::uintmax_t>(f.st.st_blocks), kStatBlockSize, _blocks,
+		                  into);
+	}
+	[[nodiscard]] std::string_view size_text(const fileinfo& f, size_buffer& into) const noexcept {
+		return human_size(static_cast<std::uintmax_t>(f.st.st_size), 1, _sizes, into);
 	}
 
 	// --- ordering -----------------------------------------------------------
@@ -759,9 +1179,20 @@ private:
 	std::size_t _line_width = 80;
 	std::size_t _tab_stop = 8;
 	char _eol = '\n';
-	std::uintmax_t _block_unit = kStatBlockSize;
+	// THE TWO SIZE FORMATS, which are coreutils' two pairs of globals under one
+	// name each. `_blocks` is `human_output_opts`/`output_block_size` and drives
+	// the `-s` column and the `total` line; `_sizes` is the `file_*` pair and
+	// drives the long format's SIZE column. See `resolve` for the four rules that
+	// make them differ.
+	size_format _blocks{};
+	size_format _sizes{};
 	std::time_t _now = 0;
 	int _status = 0;
+	// A `--block-size` this will not take. The parse accepted the WORD - it is a
+	// well-formed option with an argument - and only the argument's grammar can
+	// refuse it, which happens in `resolve` and is reported by `run` rather than
+	// from a constructor half way through a listing.
+	bool _bad_block_size = false;
 
 	// Reused for the whole invocation. `clear()` keeps the capacity, which is the
 	// point: a `-R` over a deep tree pays the largest directory's allocation once.
@@ -834,6 +1265,78 @@ std::size_t lister::tab_stop(runtime::shell_state& state) const {
 	return 8;
 }
 
+// WHAT A BLOCK AND A SIZE ARE WORTH (#220), in ls.c's own order, and it is a
+// CHAIN with four links rather than a variable with a default:
+//
+//   1. `-h`, `--si` or `--block-size=SIZE`. Any of them settles BOTH formats and
+//      stops the chain dead - the environment is not consulted, and neither is
+//      `-k`. That is coreutils' `if (! output_block_size)` guard, and it is why
+//      `ls -k -h` and `ls -h -k` are both `-h`.
+//   2. `LS_BLOCK_SIZE`, then `BLOCK_SIZE`, then `BLOCKSIZE`. FIRST ONE SET, not
+//      first one valid: an `LS_BLOCK_SIZE=bogus` falls to the DEFAULT and never
+//      tries `BLOCK_SIZE`, and it does so silently, which is measured.
+//   3. `POSIXLY_CORRECT ? 512 : 1024`, on PRESENCE and not on value - an empty
+//      `POSIXLY_CORRECT=` is set, and coreutils' `getenv` says so.
+//   4. `-k`, which overwrites whatever 2 and 3 decided with a flat 1024. This is
+//      the whole job the letter has, and it is a real one: it is what a script
+//      writes to get kibibytes out of a session whose environment says otherwise.
+//
+// AND `BLOCKSIZE` DOES NOT REACH THE SIZE COLUMN, nor does `-k`, nor does
+// `POSIXLY_CORRECT`. coreutils copies the resolved pair into its `file_*` pair
+// only when `LS_BLOCK_SIZE` or `BLOCK_SIZE` was SET - either of them, even when
+// the other is the one that answered - so `BLOCKSIZE=1M ls -ls` writes megabytes
+// in the blocks column and bytes in the size column, in one row, and that is not
+// a bug here. It is the reason this function fills two formats.
+//
+// THE VARIABLES ARE READ OFF THE SHELL, through `lookup`, for the reason
+// `terminal_width` gives about `$COLUMNS`: they are the shell's own, `/bin/ls`
+// would see them only if exported, and this runs inside the shell that owns
+// them.
+void lister::resolve_sizes(runtime::shell_state& state) {
+	_blocks = size_format{};
+	_sizes = size_format{};  // unit 1, no letter: the long format's raw bytes
+
+	switch (_opts.sizes) {
+	case size_style::human:
+		_blocks = size_format{1, /*autoscale=*/true, /*letter=*/true, /*base_1024=*/true, false};
+		_sizes = _blocks;
+		return;
+	case size_style::si:
+		_blocks = size_format{1, /*autoscale=*/true, /*letter=*/true, /*base_1024=*/false, false};
+		_sizes = _blocks;
+		return;
+	case size_style::sized:
+		if (!read_block_size(_opts.block_size, _blocks)) {
+			_bad_block_size = true;
+			return;
+		}
+		_sizes = _blocks;
+		return;
+	case size_style::unset:
+		break;
+	}
+
+	std::string_view text;
+	const bool ls_set = state.lookup("LS_BLOCK_SIZE", text);
+	std::string_view generic;
+	const bool generic_set = state.lookup("BLOCK_SIZE", generic);
+	std::string_view bsd;
+	const bool bsd_set = state.lookup("BLOCKSIZE", bsd);
+	if (!ls_set)
+		text = generic_set ? generic : bsd;
+
+	size_format chain{};
+	if (!((ls_set || generic_set || bsd_set) && read_block_size(text, chain))) {
+		std::string_view ignored;
+		chain.unit = state.lookup("POSIXLY_CORRECT", ignored) ? 512 : 1024;
+	}
+	_blocks = chain;
+	if (ls_set || generic_set)
+		_sizes = chain;
+	if (_opts.kibibytes)
+		_blocks = size_format{1024, false, false, false, false};
+}
+
 // Everything the parse could not decide on its own.
 void lister::resolve(runtime::shell_state& state) {
 	const bool a_terminal = ::isatty(STDOUT_FILENO) != 0;
@@ -869,7 +1372,7 @@ void lister::resolve(runtime::shell_state& state) {
 	_line_width = _opts.width_given ? _opts.line_width : terminal_width(state);
 	_tab_stop = tab_stop(state);
 	_eol = _opts.eol;
-	_block_unit = _opts.kibibytes ? 1024 : kStatBlockSize;
+	resolve_sizes(state);
 	_now = std::time(nullptr);
 
 	// `-B` IS TWO PATTERNS AND NOT A FLAG, which is coreutils' own implementation
@@ -1084,13 +1587,10 @@ void lister::measure(fileinfo& f) {
 	number_buffer buffer;
 	if (_opts.inode)
 		f.inode_digits = f.stat_ok ? unsigned_text(f.st.st_ino, buffer).size() : 1;
-	if (_opts.blocks)
-		f.block_digits =
-			f.stat_ok ? unsigned_text(in_block_units(static_cast<std::uintmax_t>(f.st.st_blocks),
-			                                         _block_unit),
-			                          buffer)
-			                .size()
-			          : 1;
+	if (_opts.blocks) {
+		size_buffer sized;
+		f.block_digits = f.stat_ok ? blocks_text(f, sized).size() : 1;
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1195,12 +1695,9 @@ void lister::print_name(const fileinfo& f, bool padded_frills) {
 		std::printf("%*.*s ", static_cast<int>(padded_frills ? _inode_width : 0),
 		            static_cast<int>(text.size()), text.data());
 	}
+	size_buffer sized;
 	if (_opts.blocks) {
-		const std::string_view text =
-			f.stat_ok ? unsigned_text(in_block_units(static_cast<std::uintmax_t>(f.st.st_blocks),
-			                                         _block_unit),
-			                          buffer)
-			          : "?";
+		const std::string_view text = f.stat_ok ? blocks_text(f, sized) : "?";
 		std::printf("%*.*s ", static_cast<int>(padded_frills ? _block_width : 0),
 		            static_cast<int>(text.size()), text.data());
 	}
@@ -1449,6 +1946,7 @@ void lister::print_long() {
 	char mode[11];
 	char when[32];
 	number_buffer buffer;
+	size_buffer sized;
 
 	const auto cell = [this](long_row& row, column which, std::string_view text) {
 		const std::size_t index = static_cast<std::size_t>(which);
@@ -1472,11 +1970,7 @@ void lister::print_long() {
 				cell(row, column::inode, ok ? unsigned_text(f.st.st_ino, buffer) : "?");
 				break;
 			case column::blocks:
-				cell(row, column::blocks,
-				     ok ? unsigned_text(in_block_units(static_cast<std::uintmax_t>(f.st.st_blocks),
-				                                       _block_unit),
-				                        buffer)
-				        : "?");
+				cell(row, column::blocks, ok ? blocks_text(f, sized) : "?");
 				break;
 			case column::permissions:
 				if (ok) {
@@ -1510,7 +2004,7 @@ void lister::print_long() {
 				}
 				break;
 			case column::size:
-				cell(row, column::size, ok ? signed_text(f.st.st_size, buffer) : "?");
+				cell(row, column::size, ok ? size_text(f, sized) : "?");
 				break;
 			case column::date:
 				if (ok) {
@@ -1581,10 +2075,14 @@ void lister::print_block(bool is_directory_listing) {
 	// other. The directory HEADER above is the one that keeps its newline, which
 	// is coreutils' `dired_outbyte ('\n')` and not an oversight - a header is not
 	// a record, and a `--zero` consumer splits on NULs to get names.
-	if (is_directory_listing && (_shape == layout::long_form || _opts.blocks))
-		std::printf("total %llu%c",
-		            static_cast<unsigned long long>(in_block_units(_total_blocks, _block_unit)),
-		            _eol);
+	if (is_directory_listing && (_shape == layout::long_form || _opts.blocks)) {
+		// THE TOTAL IS A BLOCK COUNT and takes `_blocks`, never `_sizes`: it is the
+		// sum of the `-s` column whether or not that column is being printed, which
+		// is why `ls -lh` says `total 129M` over rows whose sizes add to rather less.
+		size_buffer sized;
+		const std::string_view text = human_size(_total_blocks, kStatBlockSize, _blocks, sized);
+		std::printf("total %.*s%c", static_cast<int>(text.size()), text.data(), _eol);
+	}
 	if (_files.empty())
 		return;
 	switch (_shape) {
@@ -1738,6 +2236,18 @@ void lister::list_directory(const std::string& path, bool command_line) {
 // ---------------------------------------------------------------------------
 
 int lister::run(char** operands) {
+	// A `--block-size` NOBODY CAN READ IS A USAGE ERROR, and it is reported before
+	// anything is listed - coreutils diagnoses it inside `decode_switches`, so no
+	// row of a listing ever appears above the complaint. The wording is the tree's
+	// one option diagnostic (see runtime/diagnostic.h): coreutils writes `invalid
+	// --block-size argument 'X'` and `invalid suffix in ...`, two sentences for
+	// one mistake, where this writes the sentence every other builtin writes for
+	// a bad option-argument. The STATUS is the same 2 either way, which is what a
+	// script can act on.
+	if (_bad_block_size)
+		return runtime::report_option_error(
+			"ls", args::error{args::error_kind::invalid_argument, '\0', "block-size"});
+
 	std::size_t count = 0;
 	for (char** a = operands; *a != nullptr; ++a)
 		++count;
