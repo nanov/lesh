@@ -1,5 +1,6 @@
 #include "leshnici/coreutils/builtins.h"
 
+#include "leshnici/coreutils/filevercmp.h"
 #include "runtime/diagnostic.h"
 #include "substrate/args.h"
 #include "substrate/collate.h"
@@ -28,8 +29,8 @@
 #include <vector>
 
 // POSIX XCU `ls`, WHOLE (#180), plus coreutils' long spellings, selection
-// patterns and layout knobs (#219) and its human sizes (#220) - #181's first two
-// sub-tickets.
+// patterns and layout knobs (#219), its human sizes (#220) and its sort words
+// (#221) - #181's first three sub-tickets.
 //
 // #219 ADDED: every long name coreutils gives a letter this file already had,
 // the long-only rows `--format=WORD`, `--time=WORD`, `--indicator-style=WORD`,
@@ -40,7 +41,14 @@
 // #220 ADDED THE SIZES: `-h`, `--si`, `--block-size=SIZE`, the
 // `LS_BLOCK_SIZE > BLOCK_SIZE > BLOCKSIZE` chain and `POSIXLY_CORRECT`, which is
 // gnulib's `human.c` ported whole - see `human_size` and `read_block_size` below.
-// What is still absent is the rest of #181's table - `--sort=WORD` (3/7), the
+//
+// #221 ADDED THE SORT WORDS: `--sort=WORD` over all seven of coreutils' words,
+// the letters `-v` (gnulib's `filevercmp`, ported whole in filevercmp.h), `-X`
+// and `-U`, `--group-directories-first`, and ls.c's explicit-time rule - a
+// `-c`, `-u` or `--time=` with no long format and no sort of its own sorts by
+// that time. See `sort_entries` and `resolve`.
+//
+// What is still absent is the rest of #181's table - the
 // quoting styles (4/7), `--time=birth` and `--time-style` (5/7) and the colour
 // (6/7) - and where an absence is visible from here it is argued where it
 // happens rather than left to be discovered.
@@ -141,11 +149,21 @@ enum class dot_files : std::uint8_t {
 	all,         // -a
 };
 
+// `-t -S -v -X -U -f --sort=WORD`, last one wins - one mode group (#221).
+//
+// `sort_given` RIDES ALONG AS A COMPANION on every row that writes here,
+// because the DEFAULT is not always `name`: ls.c resolves an unset sort to the
+// selected time when `-c`, `-u` or `--time=` was given outside the long format
+// (see `resolve`), and "unset" is not a state this enum can spare a value for -
+// coreutils spells it `sort_opt = -1` for the same reason.
 enum class ordering : std::uint8_t {
-	name,  // the default, by `strcoll_l` in the environment's locale (#218)
-	time,  // -t
-	size,  // -S
-	none,  // -f, which is -aU
+	name,       // the default, by `strcoll_l` in the environment's locale (#218)
+	time,       // -t
+	size,       // -S
+	version,    // -v: gnulib's filevercmp, see filevercmp.h
+	extension,  // -X: the text from the last `.`, collated, then the name
+	width,      // --sort=width: the printed name's display width, narrowest first
+	none,       // -U, and -f which is -aU
 };
 
 // Which of the three times `-l` prints and `-t` sorts by.
@@ -226,11 +244,20 @@ struct ls_opts {
 	bool one_last = false;
 	dot_files visibility = dot_files::hidden;
 	ordering sort_by = ordering::name;
+	// A SORT WAS ASKED FOR BY NAME - coreutils' `0 <= sort_opt` (#221). Written
+	// as a companion by every sort row, read once in `resolve`, where an unasked
+	// sort may become the time sort. See `ordering` above.
+	bool sort_given = false;
 	time_field clock = time_field::modified;
+	// A TIME WAS ASKED FOR BY NAME - coreutils' `explicit_time` (#221), the other
+	// half of the same rule. `-c`, `-u` and `--time=` set it; `-t` does not,
+	// because `-t` names a SORT and leaves the clock alone.
+	bool explicit_time = false;
 	indicator marks = indicator::none;
 	follow links = follow::undecided;
 	quoting quotes = quoting::undecided;
 	bool reverse = false;         // -r
+	bool group_dirs = false;      // --group-directories-first
 	bool recursive = false;       // -R
 	bool immediate_dirs = false;  // -d
 	bool numeric_ids = false;     // -n
@@ -312,6 +339,21 @@ constexpr std::array<args::word_choice, 4> kIndicatorWords{{
 	args::word("classify", indicator::classify),
 }};
 
+// coreutils' `sort_args`, in its order (#221). Every word here is also a
+// letter's meaning except `width`, which has no letter anywhere. Argmatch's
+// value rule does the interesting work again: `--sort=n` is refused because
+// `none` and `name` disagree, while `--sort=na` and `--sort=no` are each one
+// word exactly - the same shape `--time=a` versus `--time=c` has above.
+constexpr std::array<args::word_choice, 7> kSortWords{{
+	args::word("none", ordering::none),
+	args::word("size", ordering::size),
+	args::word("time", ordering::time),
+	args::word("version", ordering::version),
+	args::word("extension", ordering::extension),
+	args::word("name", ordering::name),
+	args::word("width", ordering::width),
+}};
+
 // THE TABLE, in POSIX's own order so it can be read against XCU `ls` line by
 // line. Three shapes appear in it and they are worth naming:
 //
@@ -365,18 +407,31 @@ constexpr auto kLs = args::spec<ls_opts>(
 	args::option{'R', "recursive", args::field<&ls_opts::recursive>}
 		.help("list every subdirectory encountered, recursively"),
 	args::option{'S', args::field<&ls_opts::sort_by>, ordering::size}
+		.also(args::field<&ls_opts::sort_given>)
 		.help("sort by size, largest first"),
 	args::option{'T', "tabsize", args::field<&ls_opts::tab_stop>, args::value("COLS")}
 		.also(args::field<&ls_opts::tab_given>)
 		.help("assume a tab stop every COLS columns rather than every 8"),
+	// `-U` IS `-f` WITHOUT THE `-a` (#221): coreutils' case 'U' writes
+	// `sort_opt = sort_none` and nothing else, so the dot files stay governed by
+	// whatever `-a`/`-A` said. The letter is GNU's and BSD's alike, and it is the
+	// short spelling `--sort=none` names.
+	args::option{'U', args::field<&ls_opts::sort_by>, ordering::none}
+		.also(args::field<&ls_opts::sort_given>)
+		.help("do not sort; list the entries in the directory's own order"),
+	args::option{'X', args::field<&ls_opts::sort_by>, ordering::extension}
+		.also(args::field<&ls_opts::sort_given>)
+		.help("sort by extension - the text from the last dot - then by name"),
 	args::option{'a', "all", args::field<&ls_opts::visibility>, dot_files::all}
 		.help("list entries whose names begin with a dot"),
 	args::option{'c', args::field<&ls_opts::clock>, time_field::changed}
+		.also(args::field<&ls_opts::explicit_time>)
 		.help("use the status change time for sorting and for the long format"),
 	args::option{'d', "directory", args::field<&ls_opts::immediate_dirs>}
 		.help("list a directory operand itself rather than its contents"),
 	args::option{'f', args::field<&ls_opts::sort_by>, ordering::none}
 		.also(args::field<&ls_opts::visibility>, dot_files::all)
+		.also(args::field<&ls_opts::sort_given>)
 		.help("do not sort, and list the dot files; the same as -a -U"),
 	args::option{'g', args::field<&ls_opts::shape>, layout::long_form}
 		.also(args::field<&ls_opts::no_owner>)
@@ -409,9 +464,14 @@ constexpr auto kLs = args::spec<ls_opts>(
 	args::option{'s', "size", args::field<&ls_opts::blocks>}
 		.help("write the number of blocks each file uses"),
 	args::option{'t', args::field<&ls_opts::sort_by>, ordering::time}
+		.also(args::field<&ls_opts::sort_given>)
 		.help("sort by time, newest first"),
 	args::option{'u', args::field<&ls_opts::clock>, time_field::accessed}
+		.also(args::field<&ls_opts::explicit_time>)
 		.help("use the access time for sorting and for the long format"),
+	args::option{'v', args::field<&ls_opts::sort_by>, ordering::version}
+		.also(args::field<&ls_opts::sort_given>)
+		.help("sort by version: digit runs numerically, so a2 comes before a10"),
 	args::option{'w', "width", args::field<&ls_opts::line_width>, args::value("COLS")}
 		.also(args::field<&ls_opts::width_given>)
 		.help("assume the output is COLS columns wide; 0 is no limit"),
@@ -439,6 +499,8 @@ constexpr auto kLs = args::spec<ls_opts>(
 	args::option{'\0', "format", args::field<&ls_opts::shape>, args::from_words(kFormatWords)}
 		.also(args::field<&ls_opts::one_last>, false)
 		.help("across, commas, horizontal, long, single-column, verbose or vertical"),
+	args::option{'\0', "group-directories-first", args::field<&ls_opts::group_dirs>}
+		.help("list the directories ahead of the files, inside whichever sort is on"),
 	args::option{'\0', "hide", args::field<&ls_opts::hides>, args::value("PATTERN")}
 		.help("like --ignore, except that -a or -A turns it off again"),
 	args::option{'\0', "indicator-style", args::field<&ls_opts::marks>,
@@ -448,7 +510,11 @@ constexpr auto kLs = args::spec<ls_opts>(
 		.help("leave the group column out of the long format"),
 	args::option{'\0', "si", args::field<&ls_opts::sizes>, size_style::si}
 		.help("like -h, but in powers of 1000 rather than 1024"),
+	args::option{'\0', "sort", args::field<&ls_opts::sort_by>, args::from_words(kSortWords)}
+		.also(args::field<&ls_opts::sort_given>)
+		.help("none, size, time, version, extension, name or width"),
 	args::option{'\0', "time", args::field<&ls_opts::clock>, args::from_words(kTimeWords)}
+		.also(args::field<&ls_opts::explicit_time>)
 		.help("access, atime, ctime, modification, mtime, status or use"),
 	// `--zero` IS THREE FACTS, which is why args grew a second companion (#219).
 	// coreutils' ZERO_OPTION sets the terminator, applies `-1`'s rule verbatim -
@@ -1054,9 +1120,8 @@ void write_time(std::time_t when, std::time_t now, char out[32]) {
 
 // The time `-c` and `-u` select. POSIX's three, through the `st_atime` /
 // `st_mtime` / `st_ctime` names rather than through `st_mtim` or `st_mtimespec`:
-// the macros are POSIX and identical on both platforms, while the timespec
-// members are spelled differently on Linux and Darwin and would need an `#ifdef`
-// to buy a nanosecond nothing here prints.
+// the macros are POSIX and identical on both platforms, and a nanosecond is
+// nothing the DATE COLUMN prints - `write_time`'s one caller wants seconds.
 [[nodiscard]] std::time_t time_of(const struct stat& st, time_field which) noexcept {
 	switch (which) {
 	case time_field::changed: return st.st_ctime;
@@ -1064,6 +1129,35 @@ void write_time(std::time_t when, std::time_t now, char out[32]) {
 	case time_field::modified: break;
 	}
 	return st.st_mtime;
+}
+
+// The same clock's NANOSECONDS, for the SORT and only the sort (#221).
+//
+// `-t` compares whole timespecs in coreutils (`cmp_mtime` goes through
+// `timespec_cmp`), and the difference is not academic: every file `touch`ed in
+// one shell loop lands in the same second, so a second-resolution `-t` answers
+// the collated-name order for exactly the listings a person sorts by time -
+// measured, and it is where the first run of #221's differential harness
+// diverged. This is the one place the timespec members' two spellings are worth
+// their `#ifdef`: Darwin says `st_mtimespec`, POSIX.1-2008 (and Linux) says
+// `st_mtim`, and the portability rule (#181) is to guard both rather than
+// assume either.
+[[nodiscard]] long time_ns_of(const struct stat& st, time_field which) noexcept {
+#if defined(__APPLE__)
+	switch (which) {
+	case time_field::changed: return st.st_ctimespec.tv_nsec;
+	case time_field::accessed: return st.st_atimespec.tv_nsec;
+	case time_field::modified: break;
+	}
+	return st.st_mtimespec.tv_nsec;
+#else
+	switch (which) {
+	case time_field::changed: return st.st_ctim.tv_nsec;
+	case time_field::accessed: return st.st_atim.tv_nsec;
+	case time_field::modified: break;
+	}
+	return st.st_mtim.tv_nsec;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1352,6 +1446,19 @@ void lister::resolve(runtime::shell_state& state) {
 		_shape = a_terminal ? layout::many_per_line : layout::one_per_line;
 	}
 
+	// THE EXPLICIT-TIME SORT (#221, inherited from #219's reading). ls.c: "if a
+	// time type is explicitly specified (with -c, -u, or --time=) and we're not
+	// showing a time (-l not specified), then sort by that time, rather than by
+	// name" - so a bare `ls -u` is an atime SORT, and `ls -lu` is an atime
+	// COLUMN in name order. ls.c's own comment says the behaviour is unspecified
+	// by POSIX, and it is GNU's answer that is reproduced here. Any
+	// sort asked for by name wins over it - that is `sort_given`, coreutils'
+	// `0 <= sort_opt` - and the test reads the RESOLVED shape because coreutils
+	// tests `format` after its own tty defaulting, so `ls -u` into a pipe sorts
+	// by atime exactly as it does on a terminal.
+	if (!_opts.sort_given && _opts.explicit_time && _shape != layout::long_form)
+		_opts.sort_by = ordering::time;
+
 	// `-q` is on by default at a terminal, per POSIX, and off into a pipe - where
 	// a `?` would corrupt the very name a script is about to act on. `--zero`
 	// writes the third state and turns it off at a terminal too.
@@ -1406,10 +1513,21 @@ void lister::resolve(runtime::shell_state& state) {
 // coreutils' `gobble_file` decision, which is most of why a builtin `ls` is worth
 // having: a plain `ls dir` reads the directory and writes the names, and never
 // asks the filesystem a second question about any of them.
+//
+// THE NEW SORTS COST NOTHING HERE (#221): version, extension and width are all
+// functions of the NAME, which is ls.c's `format_needs_stat` saying `sort_time`
+// and `sort_size` and no other sort. `--group-directories-first` is the one
+// addition, and only while a sort is on - under `--sort=none` the partition is
+// inert (see `sort_entries`), so nothing reads the type and nothing pays for
+// it. coreutils answers the same question with `d_type`, which `readdir` gives
+// away free; this file's type oracle is the stat it already knows how to take,
+// and grouping is an explicit, rare request where the extra syscall per entry
+// buys the exact partition ls.c's `is_linked_directory` defines.
 bool lister::needs_stat() const noexcept {
 	return _shape == layout::long_form || _opts.inode || _opts.blocks ||
 	       _opts.marks != indicator::none || _opts.recursive || _opts.immediate_dirs ||
-	       _opts.sort_by == ordering::time || _opts.sort_by == ordering::size;
+	       _opts.sort_by == ordering::time || _opts.sort_by == ordering::size ||
+	       (_opts.group_dirs && _opts.sort_by != ordering::none);
 }
 
 // coreutils' `file_ignored`, and the three tests are three different rules that
@@ -1566,6 +1684,22 @@ void lister::gobble(std::string_view name, const char* full_path, bool command_l
 		}
 	}
 
+	// `--group-directories-first` GROUPS A SYMLINK BY ITS TARGET (#221):
+	// coreutils' `directories_first` sets `check_symlink_mode`, and
+	// `is_linked_directory` then reads `S_ISDIR (f->linkmode)` - so a link to a
+	// directory sits with the directories even under `-l`, where the entry
+	// itself was lstat'd. That costs one `stat` per SYMLINK, only while grouping
+	// is live (a sort is on - the same gate `needs_stat` uses), and only where
+	// the long-format branch above did not already take it.
+	if (f.stat_ok && S_ISLNK(f.st.st_mode) && !f.link_mode_ok && _opts.group_dirs &&
+	    _opts.sort_by != ordering::none) {
+		struct stat target_stat {};
+		if (::stat(full_path, &target_stat) == 0) {
+			f.link_mode = target_stat.st_mode;
+			f.link_mode_ok = true;
+		}
+	}
+
 	measure(f);
 	_files.push_back(f);
 }
@@ -1598,6 +1732,12 @@ void lister::measure(fileinfo& f) {
 // ---------------------------------------------------------------------------
 
 void lister::sort_entries() {
+	// `--sort=none` LEAVES `readdir`'S ORDER ALONE - AND SO DOES EVERYTHING
+	// ELSE: `-r` has nothing to reverse, and `--group-directories-first` does
+	// not partition either, which is measured and is ls.c's own shape rather
+	// than a judgment call - `sort_files` returns before the `_df_` comparator
+	// variants are ever consulted, and coreutils' `--help` says it out loud:
+	// "any use of --sort=none (-U) disables grouping".
 	if (_opts.sort_by == ordering::none)
 		return;
 
@@ -1622,45 +1762,117 @@ void lister::sort_entries() {
 	//
 	// The NAME TIE-BREAK on every other key is #180's and stands: `ls -t` over
 	// files written in the same second must be reproducible, which a bare time
-	// comparison is not - and now that tie-break collates too, so `-t` and `-S`
-	// fall back to the same order a plain `ls` gives, on the names they cannot
-	// separate.
+	// comparison is not - and that tie-break collates too, so `-t`, `-S`, `-X`
+	// and `--sort=width` all fall back to the same order a plain `ls` gives, on
+	// the entries their own key cannot separate. THE ONE EXCEPTION IS `-v`,
+	// coreutils' own: `cmp_version` pairs `filevercmp` with `strcmp` and never
+	// `strcoll`, because a version order that moved with the locale would not be
+	// a version order - so its tie-break is bytes, and this file grows no second
+	// `strcoll` path for it (#218's comparator stays the only one).
 	const char* const base = _arena.data();
 	const ::locale_t collation = collate::locale();
-	const auto by_name = [base, collation](const fileinfo& a, const fileinfo& b) {
+	const auto collate_names = [collation](const char* left, const char* right) {
+		return collation != nullptr ? ::strcoll_l(left, right, collation)
+		                            : std::strcmp(left, right);
+	};
+	// THE SORT KEY, THREE-WAY, coreutils' `cmp_*` family under one switch. Each
+	// case answers only where its key separates the two entries; falling off the
+	// switch is the collated name tie-break they share.
+	const auto keyed = [&, base](const fileinfo& a, const fileinfo& b) -> int {
 		const char* const left = base + a.name_at;
 		const char* const right = base + b.name_at;
-		return (collation != nullptr ? ::strcoll_l(left, right, collation)
-		                             : std::strcmp(left, right)) < 0;
-	};
-	const auto compare = [&](const fileinfo& a, const fileinfo& b) {
 		switch (_opts.sort_by) {
 		case ordering::time: {
+			// Whole timespecs, as `timespec_cmp` compares them - see `time_ns_of`.
 			const std::time_t ta = time_of(a.st, _opts.clock);
 			const std::time_t tb = time_of(b.st, _opts.clock);
 			if (ta != tb)
-				return ta > tb;  // newest first
+				return ta > tb ? -1 : 1;  // newest first
+			const long na = time_ns_of(a.st, _opts.clock);
+			const long nb = time_ns_of(b.st, _opts.clock);
+			if (na != nb)
+				return na > nb ? -1 : 1;
 			break;
 		}
 		case ordering::size:
 			if (a.st.st_size != b.st.st_size)
-				return a.st.st_size > b.st.st_size;  // largest first
+				return a.st.st_size > b.st.st_size ? -1 : 1;  // largest first
 			break;
+		case ordering::version: {
+			// `cmp_version`, whole: filevercmp, then BYTES - see the collation
+			// comment above for why this one key never collates.
+			const int diff = filevercmp(name_of(a), name_of(b));
+			return diff != 0 ? diff : std::strcmp(left, right);
+		}
+		case ordering::extension: {
+			// `cmp_extension`: the extension IS the last `.` and everything after
+			// it - `strrchr`, so `.bashrc` is all extension and `a.tar.gz` is
+			// `.gz` - and a name without one carries the empty extension, which
+			// collates before every non-empty one. The extensions are collated
+			// exactly as the names are: same comparator, no second path.
+			const char* const ea = std::strrchr(left, '.');
+			const char* const eb = std::strrchr(right, '.');
+			if (const int diff = collate_names(ea != nullptr ? ea : "", eb != nullptr ? eb : "");
+			    diff != 0)
+				return diff;
+			break;
+		}
+		case ordering::width: {
+			// `cmp_width` reads the width ls.c CACHES, `fileinfo_name_width` -
+			// the printed name alone, before `length_of_file_name_and_frills`
+			// adds the indicator - so `-F --sort=width` ranks `b/` with the
+			// one-column names, measured. `f.width` here includes the mark
+			// (`measure` adds it for the column solver, which does want it), so
+			// the key subtracts what `measure` added.
+			//
+			// THE WIDTH IS ALWAYS THE UTF-8 WIDTH, which is `measure`'s standing
+			// decision (#108, and `-q`'s comment above) and diverges from GNU in
+			// exactly one locale: under `LC_ALL=C` gls counts a byte it cannot
+			// decode as ZERO columns, so `日本` sorts ahead of `ab` there. The
+			// shell never calls `setlocale` and treats every name as UTF-8
+			// everywhere else - the column solver, `-q`, the editor - and a sort
+			// key that disagreed with the solver's own cells would misalign the
+			// very listing it ordered. Under a UTF-8 locale the two agree byte
+			// for byte, measured.
+			const auto name_cells = [this](const fileinfo& f) {
+				return f.width -
+				       (type_indicator(_opts.marks, f.stat_ok, f.st.st_mode) != '\0' ? 1 : 0);
+			};
+			const std::size_t wa = name_cells(a);
+			const std::size_t wb = name_cells(b);
+			if (wa != wb)
+				return wa < wb ? -1 : 1;  // narrowest first
+			break;
+		}
 		case ordering::name:
 		case ordering::none:
 			break;
 		}
-		return by_name(a, b);
+		return collate_names(left, right);
 	};
-	// `-r` REVERSES THE WHOLE COMPARISON, tie-break included, which is what
-	// coreutils' `rev_cmp_*` do by swapping their arguments. Reversing only the
+	// `-r` REVERSES THE WHOLE KEY, tie-break included, which is what coreutils'
+	// `rev_*` variants do by swapping their arguments - reversing only the
 	// primary key would leave `ls -rt` grouping equal times forwards inside a
-	// backwards listing.
-	if (_opts.reverse)
-		std::sort(_files.begin(), _files.end(),
-		          [&](const fileinfo& a, const fileinfo& b) { return compare(b, a); });
-	else
-		std::sort(_files.begin(), _files.end(), compare);
+	// backwards listing. THE PARTITION IS OUTSIDE THE REVERSAL: ls.c's
+	// `rev_..._df_` wrappers put `dirfirst_check` around the already-reversed
+	// comparator, so `ls -r --group-directories-first` keeps the directories on
+	// top and reverses each half in place, measured. A directory is anything
+	// whose OWN stat said so plus a symlink whose TARGET did - coreutils'
+	// `is_linked_directory`, whose `linkmode` is the target stat `gobble` took
+	// exactly when grouping was live.
+	const auto linked_directory = [](const fileinfo& f) {
+		return f.is_dir || (f.link_mode_ok && S_ISDIR(f.link_mode));
+	};
+	const bool group = _opts.group_dirs;
+	const bool reverse = _opts.reverse;
+	std::sort(_files.begin(), _files.end(), [&](const fileinfo& a, const fileinfo& b) {
+		if (group) {
+			const bool a_dir = linked_directory(a);
+			if (a_dir != linked_directory(b))
+				return a_dir;  // directories first, whatever `-r` says
+		}
+		return (reverse ? keyed(b, a) : keyed(a, b)) < 0;
+	});
 }
 
 // ---------------------------------------------------------------------------
@@ -2019,18 +2231,30 @@ void lister::print_long() {
 				// indicator, and a symlink's ` -> target` with the TARGET's own
 				// indicator after it. Keeping them in the cell is what lets #183
 				// move the column without moving the arrow.
+				//
+				// A SYMLINK'S OWN NAME CARRIES NO INDICATOR IN THE LONG FORMAT
+				// (#221, measured; #180 put an `@` there and no differential had
+				// yet crossed `-l -F` with a symlink). `print_long_format` ends
+				// with an if/else: a symlink prints the arrow and the TARGET's
+				// indicator - or, unreadable, nothing at all - and only every
+				// other kind of entry prints its own. The `@` still appears in
+				// every columned format, where there is no arrow to say what the
+				// entry is.
 				std::string text{printable(name_of(f), _hide_control, _scratch)};
-				if (const char mark = type_indicator(_opts.marks, ok, f.st.st_mode); mark != '\0')
+				if (ok && S_ISLNK(f.st.st_mode)) {
+					if (f.has_link) {
+						text += " -> ";
+						// `_scratch` is free again: the name it may have held was
+						// copied into `text` a line ago.
+						text += printable(link_of(f), _hide_control, _scratch);
+						if (const char mark =
+						        type_indicator(_opts.marks, f.link_mode_ok, f.link_mode);
+						    mark != '\0')
+							text.push_back(mark);
+					}
+				} else if (const char mark = type_indicator(_opts.marks, ok, f.st.st_mode);
+				           mark != '\0') {
 					text.push_back(mark);
-				if (f.has_link) {
-					text += " -> ";
-					// `_scratch` is free again: the name it may have held was copied
-					// into `text` a line ago.
-					text += printable(link_of(f), _hide_control, _scratch);
-					if (const char mark =
-					        type_indicator(_opts.marks, f.link_mode_ok, f.link_mode);
-					    mark != '\0')
-						text.push_back(mark);
 				}
 				cell(row, column::name, text);
 				break;
@@ -2299,7 +2523,7 @@ int lister::run(char** operands) {
 
 } // namespace
 
-// `ls [-1AaBCcdFfgHiIklLmnopqRrSstTwx] [--long-name...] [file...]`.
+// `ls [-1AaBCcdFfgHiIklLmnopqRrSstTUuvwXx] [--long-name...] [file...]`.
 //
 // THE OPERAND SPLIT IS POSIX'S: everything that is not a directory is listed
 // first as a block of its own, then each directory's contents, and a `name:`

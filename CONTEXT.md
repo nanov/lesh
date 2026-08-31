@@ -376,6 +376,18 @@ Its NAME ORDER is the user's collating sequence since #218 — `strcoll_l` on a
 `locale_t` that `substrate/collate.h` resolves from `LC_ALL`/`LC_COLLATE`/
 `LC_CTYPE`/`LANG` and caches, falling back to byte order when the system has no
 such locale, which is what `/bin/ls` gives under `LC_ALL=C`.
+Its SORT WORDS are coreutils' since #221 — `--sort=` over
+`none size time version extension name width`, the letters `-v` (gnulib's
+`filevercmp`, ported whole in `coreutils/filevercmp.h` — the `~` and dot
+priorities, the suffix cut, digit runs numeric), `-X` and `-U`, and
+`--group-directories-first`, a partition ahead of whichever sort is on that
+`--sort=none` disables and `-r` never flips — the halves reverse, the
+directories stay on top. Last sort wins across the letters and the word; every
+tie-break collates through #218's one comparator EXCEPT `-v`, whose tie-break
+is bytes, coreutils' own pairing. A `-c`, `-u` or `--time=` with no sort and no
+long format asked SORTS by that time — ls.c's explicit-time rule, GNU's answer
+to a case POSIX leaves open — and the time sorts compare whole timespecs, so
+files a loop wrote inside one second still order.
 
 `head` and `tail` take coreutils' whole argument grammar since #178 — `head -n -N`
 and `head -c -N` for all but the last N, the `b kB K KiB M MiB G T P E` multiplier

@@ -1,6 +1,7 @@
 #include "leshnici/leshnici.h"
 
 #include "leshnici/coreutils/builtins.h"
+#include "leshnici/coreutils/filevercmp.h"
 #include "runtime/builtins.h"
 #include "runtime/executor.h"
 #include "runtime/invocation.h"
@@ -699,9 +700,21 @@ TEST_F(LeshniciUtilitiesTest, TheLongFormatNamesASymbolicLinksTarget) {
 	// The arrow and the target are part of the NAME cell, which is what lets
 	// #183 move that column without the arrow coming loose from it.
 	EXPECT_NE(listing.find(link + " -> target\n"), std::string::npos) << listing;
-	// `-F` marks the TARGET's type after the arrow, which is the one place the
-	// long format looks past the link it is describing.
-	EXPECT_NE(capture("ls -lF " + data).find("alink@ -> target"), std::string::npos);
+	// `-F` marks the TARGET's type after the arrow and puts NOTHING on the link's
+	// own name - `print_long_format` ends in an if/else, so the entry gets its
+	// arrow OR its indicator and never both (#221, measured against GNU 9.11;
+	// this line asserted an `alink@` divergence until that harness crossed
+	// `-l -F` with a symlink). A directory target wears its `/`, so both halves
+	// of the rule are visible; the `@` itself still appears in the columned
+	// formats, asserted below.
+	const std::string dir_target = data_file("subdir");
+	ASSERT_EQ(::mkdir(dir_target.c_str(), 0755), 0);
+	ASSERT_EQ(::symlink("subdir", data_file("dlink").c_str()), 0);
+	const std::string marked = capture("ls -lF " + data);
+	EXPECT_NE(marked.find("alink -> target\n"), std::string::npos) << marked;
+	EXPECT_NE(marked.find("dlink -> subdir/\n"), std::string::npos) << marked;
+	EXPECT_EQ(marked.find("alink@"), std::string::npos) << marked;
+	EXPECT_EQ(capture("ls -F " + data_file("alink")), data_file("alink") + "@\n");
 }
 
 TEST_F(LeshniciUtilitiesTest, TheLongFormatDatesRecentFilesByClockAndOldOnesByYear) {
@@ -1477,6 +1490,330 @@ TEST_F(LeshniciUtilitiesTest, ALocaleTheSystemDoesNotHaveFallsBackToByteOrder) {
 	const scoped_locale bogus{"zz_ZZ.no-such-locale"};
 	EXPECT_EQ(capture("ls -1 " + data),
 	          "10-x\n2-y\nBanana\nCherry\napple\nzebra\nÄhre\néclair\n");
+}
+
+// --- ls: the sort words (#221) -----------------------------------------------
+
+// gnulib's own well-sorted example sequence from test-filevercmp.c, verbatim
+// but for the three names no filesystem can hold ("", "." and ".." are asserted
+// separately below, straight through the function). The `\1` bytes are the
+// original's too - a control byte is a legal file name byte and the order has
+// to hold for it.
+static constexpr const char* kVersionExamples[] = {
+	".0", ".9", ".A", ".Z", ".a~", ".a", ".b~", ".b", ".z", ".zz~", ".zz", ".zz.~1~", ".zz.0",
+	".\1", ".\1.txt", ".\1x", ".\1x\1", ".\1.0", "0", "9", "A", "Z", "a~", "a", "a.b~", "a.b",
+	"a.bc~", "a.bc", "a+", "a.", "a..a", "a.+", "b~", "b", "gcc-c++-10.fc9.tar.gz",
+	"gcc-c++-10.fc9.tar.gz.~1~", "gcc-c++-10.fc9.tar.gz.~2~",
+	"gcc-c++-10.8.12-0.7rc2.fc9.tar.bz2", "gcc-c++-10.8.12-0.7rc2.fc9.tar.bz2.~1~",
+	"glibc-2-0.1.beta1.fc10.rpm", "glibc-common-5-0.2.beta2.fc9.ebuild",
+	"glibc-common-5-0.2b.deb", "glibc-common-11b.ebuild", "glibc-common-11-0.6rc2.ebuild",
+	"libstdc++-0.5.8.11-0.7rc2.fc10.tar.gz", "libstdc++-4a.fc8.tar.gz",
+	"libstdc++-4.10.4.20040204svn.rpm", "libstdc++-devel-3.fc8.ebuild",
+	"libstdc++-devel-3a.fc9.tar.gz", "libstdc++-devel-8.fc8.deb",
+	"libstdc++-devel-8.6.2-0.4b.fc8", "nss_ldap-1-0.2b.fc9.tar.bz2",
+	"nss_ldap-1-0.6rc2.fc8.tar.gz", "nss_ldap-1.0-0.1a.tar.gz", "nss_ldap-10beta1.fc8.tar.gz",
+	"nss_ldap-10.11.8.6.20040204cvs.fc10.ebuild", "z", "zz~", "zz", "zz.~1~", "zz.0",
+	"zz.0.txt", "\1", "\1.txt", "\1x", "\1x\1", "\1.0", "#\1.b#", "#.b#",
+};
+
+TEST(LeshniciUtilitiesFilevercmp, TheDocumentedTotalOrderHoldsPairwise) {
+	using lesh::leshnici::coreutils::filevercmp;
+	// The priority names first, straight through the function: nothing sorts
+	// before the empty string, `.` before everything but it, `..` third.
+	EXPECT_EQ(filevercmp("", ""), 0);
+	EXPECT_LT(filevercmp("", "."), 0);
+	EXPECT_LT(filevercmp(".", ".."), 0);
+	EXPECT_LT(filevercmp("..", ".0"), 0);
+	EXPECT_GT(filevercmp("a", ".."), 0);
+	// The strverscmp-derived spot checks gnulib's test opens with.
+	EXPECT_EQ(filevercmp("a", "a"), 0);
+	EXPECT_LT(filevercmp("a", "b"), 0);
+	EXPECT_GT(filevercmp("b", "a"), 0);
+	EXPECT_LT(filevercmp("00", "01"), 0);
+	EXPECT_LT(filevercmp("01", "010"), 0);
+	EXPECT_LT(filevercmp("9", "10"), 0);
+	EXPECT_GT(filevercmp("0a", "0"), 0);
+
+	// Every pair of the example sequence, both ways - the documented order is
+	// TOTAL, so the sign must agree with the indices in every direction and the
+	// diagonal must be zero.
+	constexpr std::size_t count = std::size(kVersionExamples);
+	for (std::size_t i = 0; i < count; ++i) {
+		for (std::size_t j = 0; j < count; ++j) {
+			const int result = filevercmp(kVersionExamples[i], kVersionExamples[j]);
+			if (i < j)
+				EXPECT_LT(result, 0) << kVersionExamples[i] << " vs " << kVersionExamples[j];
+			else if (j < i)
+				EXPECT_GT(result, 0) << kVersionExamples[i] << " vs " << kVersionExamples[j];
+			else
+				EXPECT_EQ(result, 0) << kVersionExamples[i];
+		}
+	}
+}
+
+TEST(LeshniciUtilitiesFilevercmp, TheDocumentedEqualSetsCompareEqual) {
+	using lesh::leshnici::coreutils::filevercmp;
+	// gnulib's `equals` sets: numerically equal digit runs - leading zeros, and
+	// the empty run that reads as zero - compare equal in either direction.
+	static constexpr const char* kEqualSets[] = {
+		"a", "a0", "a0000", nullptr,
+		"a\1c-27.txt", "a\1c-027.txt",
+		"a\1c-00000000000000000000000000000000000000000000000000000027.txt", nullptr,
+		".a\1c-27.txt", ".a\1c-027.txt",
+		".a\1c-00000000000000000000000000000000000000000000000000000027.txt", nullptr,
+		"a\1c-", "a\1c-0", "a\1c-00", nullptr,
+		".a\1c-", ".a\1c-0", ".a\1c-00", nullptr,
+		"a\1c-0.txt", "a\1c-00.txt", nullptr,
+		".a\1c-1\1.txt", ".a\1c-001\1.txt", nullptr,
+	};
+	std::size_t start = 0;
+	while (start < std::size(kEqualSets)) {
+		std::size_t end = start;
+		while (kEqualSets[end] != nullptr)
+			++end;
+		for (std::size_t i = start; i < end; ++i)
+			for (std::size_t j = start; j < end; ++j)
+				EXPECT_EQ(filevercmp(kEqualSets[i], kEqualSets[j]), 0)
+					<< kEqualSets[i] << " vs " << kEqualSets[j];
+		start = end + 1;
+	}
+}
+
+TEST(LeshniciUtilitiesFilevercmp, EmbeddedNulBytesSortJustBeforeOne) {
+	using lesh::leshnici::coreutils::filevercmp;
+	// The port takes VIEWS with lengths, which is gnulib's `filenvercmp`: a NUL
+	// inside the view is an ordinary byte that sorts just before `\1`. gnulib's
+	// test asserts the same property by substitution; a file name can never
+	// contain one, but the arena the caller slices views from must not care.
+	EXPECT_LT(filevercmp(std::string_view{"a\0c", 3}, std::string_view{"a\1c", 3}), 0);
+	EXPECT_EQ(filevercmp(std::string_view{"a\0c-27", 6}, std::string_view{"a\0c-027", 7}), 0);
+	EXPECT_GT(filevercmp(std::string_view{"a\0c", 3}, std::string_view{"a~c", 3}), 0);
+}
+
+TEST_F(LeshniciUtilitiesTest, LsMinusVSortsVersionsAndTiesFallToBytes) {
+	write_file("a10", "");
+	write_file("a2", "");
+	write_file("a1", "");
+	write_file("v1.0", "");
+	write_file("v1.0~rc1", "");
+	// Digit runs numerically - `a2` before `a10`, where every name sort says the
+	// opposite - and `~` before everything, so the release candidate precedes
+	// its release.
+	EXPECT_EQ(capture("ls -v " + data), "a1\na2\na10\nv1.0~rc1\nv1.0\n");
+	EXPECT_EQ(capture("ls --sort=version " + data), "a1\na2\na10\nv1.0~rc1\nv1.0\n");
+	// `-r` reverses the whole of it, tie-break included.
+	EXPECT_EQ(capture("ls -vr " + data), "v1.0\nv1.0~rc1\na10\na2\na1\n");
+	// The tie-break is BYTES and not collation - coreutils' `cmp_version` pairs
+	// filevercmp with strcmp, because a version order that moved with the locale
+	// would not be a version order. `a` and `a0` are version-EQUAL (a trailing
+	// digit run of zero reads as zero), so only the byte order can put `a` first.
+	write_file("a0", "");
+	write_file("a", "");
+	EXPECT_EQ(capture("ls -v " + data_file("a") + " " + data_file("a0")),
+	          data_file("a") + "\n" + data_file("a0") + "\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsMinusXSortsByExtensionThenByName) {
+	write_file("makefile", "");
+	write_file("zz", "");
+	write_file("b.c", "");
+	write_file("a.c", "");
+	write_file("a.tar.gz", "");
+	// The extension is `strrchr`'s answer - the LAST dot and everything after
+	// it, so `a.tar.gz` is a `.gz` file - and a name without one carries the
+	// empty extension, which collates before every non-empty one. Ties fall to
+	// the collated name, whole: the extension key alone cannot tell `a.c` from
+	// `b.c`. The C locale is pinned so the expected bytes are the byte order's.
+	const scoped_locale c{"C"};
+	EXPECT_EQ(capture("ls -X " + data), "makefile\nzz\na.c\nb.c\na.tar.gz\n");
+	EXPECT_EQ(capture("ls --sort=extension " + data), "makefile\nzz\na.c\nb.c\na.tar.gz\n");
+	EXPECT_EQ(capture("ls -Xr " + data), "a.tar.gz\nb.c\na.c\nzz\nmakefile\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsSortWidthOrdersByDisplayWidthAndTheMarkDoesNotCount) {
+	write_file("eeee", "");
+	write_file("dd", "");
+	write_file("c", "");
+	ASSERT_EQ(::mkdir(data_file("bb").c_str(), 0755), 0);
+	// A UTF-8 name of THREE bytes and TWO CELLS: the key is the display width
+	// (#108's tables), not the byte count, or 日 would land beyond `eeee`.
+	write_file("日", "");
+	// Narrowest first; the width-2 names tie and fall to the collated name.
+	// PINNED TO THE C LOCALE, where collation is byte order - under en_US.UTF-8
+	// the same tie collates 日 ahead of `bb`, which the differential harness
+	// covers and a hand-written expectation should not depend on.
+	const scoped_locale c{"C"};
+	EXPECT_EQ(capture("ls --sort=width " + data), "c\nbb\ndd\n日\neeee\n");
+	EXPECT_EQ(capture("ls --sort=width -r " + data), "eeee\n日\ndd\nbb\nc\n");
+	// `-F` puts a `/` on the directory and the SORT does not count it: ls.c's
+	// `cmp_width` reads the cached name width, measured before the frills are
+	// added, so `bb/` still ranks as two columns and holds its place.
+	EXPECT_EQ(capture("ls --sort=width -F " + data), "c\nbb/\ndd\n日\neeee\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsSortWordSpellsTheLettersAndPrefixesUnambiguously) {
+	write_file("a", "x");
+	write_file("bb", "xxx");
+	write_file("c", "xx");
+	const std::time_t now = std::time(nullptr);
+	set_time("a", now - 300);
+	set_time("bb", now - 100);
+	set_time("c", now - 200);
+
+	// Word for letter, letter for word: coreutils' sort_args against the same
+	// fixture the letter cases pin.
+	EXPECT_EQ(capture("ls --sort=time " + data), capture("ls -t " + data));
+	EXPECT_EQ(capture("ls --sort=size " + data), capture("ls -S " + data));
+	EXPECT_EQ(capture("ls --sort=name " + data), "a\nbb\nc\n");
+	// Argmatch prefixes: every word is reachable by its shortest unambiguous
+	// spelling, and `--sort=n` is refused because `none` and `name` disagree.
+	EXPECT_EQ(capture("ls --sort=t " + data), capture("ls -t " + data));
+	EXPECT_EQ(capture("ls --sort=si " + data), capture("ls -S " + data));
+	EXPECT_EQ(capture("ls --sort=w " + data), capture("ls --sort=width " + data));
+	EXPECT_EQ(capture("ls --sort=v " + data), capture("ls -v " + data));
+	EXPECT_EQ(capture("ls --sort=e " + data), capture("ls -X " + data));
+	EXPECT_EQ(capture("ls --sort=na " + data), "a\nbb\nc\n");
+	EXPECT_EQ(run("ls --sort=n " + data + " 2>/dev/null"), 2);
+	EXPECT_EQ(run("ls --sort=bogus " + data + " 2>/dev/null"), 2);
+
+	// LAST SORT WINS across the letters and the word - one mode group, and the
+	// proof is that every earlier sort in the chain leaves no trace.
+	EXPECT_EQ(capture("ls -t -S -v -X --sort=name " + data), "a\nbb\nc\n");
+	EXPECT_EQ(capture("ls --sort=name -t " + data), capture("ls -t " + data));
+	EXPECT_EQ(capture("ls -v -S " + data), capture("ls -S " + data));
+	EXPECT_EQ(capture("ls -S -X " + data), capture("ls -X " + data));
+}
+
+TEST_F(LeshniciUtilitiesTest, LsMinusUIsUnsortedAndUnlikeMinusFImpliesNothing) {
+	write_file(".hidden", "");
+	write_file("plain", "");
+	write_file("also", "");
+	// `-U` is coreutils' case 'U': `sort_opt = sort_none` and NOTHING else - no
+	// `-a`, unlike `-f`, whose row writes visibility as a companion. The order
+	// is the directory's own, so the assertions are about the SET.
+	const std::string listing = capture("ls -U " + data);
+	EXPECT_NE(listing.find("plain\n"), std::string::npos) << listing;
+	EXPECT_NE(listing.find("also\n"), std::string::npos) << listing;
+	EXPECT_EQ(listing.find(".hidden"), std::string::npos) << listing;
+	// `--sort=none` is the word for the same thing, over the same walk.
+	EXPECT_EQ(capture("ls --sort=none " + data), listing);
+	// And the group is still last-one-wins: a `-U` after `-t` unsorts, a `-t`
+	// after `-U` sorts.
+	EXPECT_EQ(capture("ls -t -U " + data), listing);
+	EXPECT_EQ(capture("ls -U -t " + data), capture("ls -t " + data));
+}
+
+TEST_F(LeshniciUtilitiesTest, LsGroupsDirectoriesFirstInsideTheActiveSortAndMinusRKeepsThemOnTop) {
+	ASSERT_EQ(::mkdir(data_file("bdir").c_str(), 0755), 0);
+	ASSERT_EQ(::mkdir(data_file("ydir").c_str(), 0755), 0);
+	write_file("afile", "");
+	write_file("zfile", "");
+	// A symlink is grouped by its TARGET - coreutils' `is_linked_directory`
+	// reads the target's mode, which `gobble` stats exactly when grouping is
+	// live - so `dlink` sits with the directories and `flink` with the files.
+	ASSERT_EQ(::symlink("bdir", data_file("dlink").c_str()), 0);
+	ASSERT_EQ(::symlink("afile", data_file("flink").c_str()), 0);
+
+	EXPECT_EQ(capture("ls --group-directories-first " + data),
+	          "bdir\ndlink\nydir\nafile\nflink\nzfile\n");
+	// THE PARTITION SITS OUTSIDE `-r`: ls.c wraps `dirfirst_check` around the
+	// already-reversed comparator, so the directories stay on top and each half
+	// reverses in place.
+	EXPECT_EQ(capture("ls --group-directories-first -r " + data),
+	          "ydir\ndlink\nbdir\nzfile\nflink\nafile\n");
+	// And it groups under `-l` too, where the entry itself was lstat'd and only
+	// the target stat can say what `dlink` points at.
+	const std::string long_form = capture("ls -l --group-directories-first " + data);
+	EXPECT_LT(long_form.find("dlink"), long_form.find("afile")) << long_form;
+	EXPECT_LT(long_form.find("ydir"), long_form.find("afile")) << long_form;
+}
+
+TEST_F(LeshniciUtilitiesTest, LsSortNoneDisablesTheGrouping) {
+	ASSERT_EQ(::mkdir(data_file("bdir").c_str(), 0755), 0);
+	write_file("afile", "");
+	// ls.c's `sort_files` returns before the dirfirst variants are consulted, and
+	// coreutils' --help says it out loud: "any use of --sort=none (-U) disables
+	// grouping". So the listing under each unsorted spelling is the raw walk,
+	// byte for byte, grouped exactly as much as it is ungrouped.
+	const std::string raw = capture("ls -U " + data);
+	EXPECT_EQ(capture("ls -U --group-directories-first " + data), raw);
+	EXPECT_EQ(capture("ls --group-directories-first -U " + data), raw);
+	EXPECT_EQ(capture("ls --group-directories-first --sort=none " + data), raw);
+	const std::string raw_all = capture("ls -f " + data);
+	EXPECT_EQ(capture("ls -f --group-directories-first " + data), raw_all);
+	// A sort given AFTER the none puts the grouping back - the group is
+	// last-one-wins and the partition follows whichever sort survived.
+	EXPECT_EQ(capture("ls -U --sort=name --group-directories-first " + data),
+	          "bdir\nafile\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsSortsByTheNamedTimeExactlyWhenNoSortAndNoLongFormatWasAsked) {
+	write_file("p", "");
+	write_file("q", "");
+	write_file("r", "");
+	// Distinct ACCESS times over one shared modification time, so `-u` and `-t`
+	// cannot be mistaken for one another: by atime the order is p r q, by name
+	// p q r, and by mtime nothing at all - every tie falls to the name.
+	const std::time_t base_when = 1000000000;
+	const auto set_atime = [&](const char* name, std::time_t atime) {
+		struct timeval when[2];
+		when[0].tv_sec = atime;
+		when[0].tv_usec = 0;
+		when[1].tv_sec = base_when;
+		when[1].tv_usec = 0;
+		ASSERT_EQ(::utimes(data_file(name).c_str(), when), 0) << name;
+	};
+	set_atime("p", base_when + 300);
+	set_atime("q", base_when + 100);
+	set_atime("r", base_when + 200);
+
+	// THE EXPLICIT-TIME RULE, ls.c's: "if a time type is explicitly specified
+	// (with -c, -u, or --time=) and we're not showing a time (-l not specified),
+	// then sort by that time" - #219's open reading, decided here. A bare `ls -u`
+	// SORTS by atime; `ls -lu` shows atime in NAME order.
+	EXPECT_EQ(capture("ls -u " + data), "p\nr\nq\n");
+	EXPECT_EQ(capture("ls --time=atime " + data), "p\nr\nq\n");
+	EXPECT_EQ(capture("ls --time=use " + data), "p\nr\nq\n");
+	EXPECT_EQ(capture("ls -1u " + data), "p\nr\nq\n");
+	// The long format suppresses it - every long spelling, not just `-l`.
+	const std::string by_l = capture("ls -lu " + data);
+	EXPECT_LT(by_l.find(" p\n"), by_l.find(" q\n")) << by_l;
+	EXPECT_LT(by_l.find(" q\n"), by_l.find(" r\n")) << by_l;
+	const std::string by_g = capture("ls -gu " + data);
+	EXPECT_LT(by_g.find(" p\n"), by_g.find(" q\n")) << by_g;
+	// And any sort asked for BY NAME wins over it, in either order on the line:
+	// `sort_opt` beats `explicit_time` however the two were interleaved.
+	EXPECT_EQ(capture("ls -u --sort=name " + data), "p\nq\nr\n");
+	EXPECT_EQ(capture("ls --sort=name -u " + data), "p\nq\nr\n");
+	EXPECT_EQ(capture("ls -u -t " + data), "p\nr\nq\n") << "-t sorts by the -u clock";
+	EXPECT_EQ(capture("ls -u -U " + data), capture("ls -U " + data));
+}
+
+TEST_F(LeshniciUtilitiesTest, LsTimeSortResolvesEqualSecondsByNanoseconds) {
+	// Three files written in quick succession land in one SECOND almost every
+	// run, and coreutils sorts by the whole timespec (`cmp_ctime` goes through
+	// `timespec_cmp`) - so `ls -c` must answer creation order reversed, not the
+	// collated-name order a second-resolution comparison degrades into. This is
+	// also the `-c` half of the explicit-time rule, on the one clock `utimes`
+	// cannot set.
+	write_file("zc_first", "");
+	write_file("mc_second", "");
+	write_file("ac_third", "");
+	EXPECT_EQ(capture("ls -c " + data), "ac_third\nmc_second\nzc_first\n");
+	EXPECT_EQ(capture("ls -c -r " + data), "zc_first\nmc_second\nac_third\n");
+	// And `-t` sees sub-second modification times the same way: `utimes` carries
+	// microseconds, so equal seconds with distinct fractions must still order.
+	struct timeval when[2];
+	when[0].tv_sec = 1000000000;
+	when[0].tv_usec = 0;
+	when[1] = when[0];
+	when[1].tv_usec = 300;
+	ASSERT_EQ(::utimes(data_file("zc_first").c_str(), when), 0);
+	when[1].tv_usec = 100;
+	ASSERT_EQ(::utimes(data_file("mc_second").c_str(), when), 0);
+	when[1].tv_usec = 200;
+	ASSERT_EQ(::utimes(data_file("ac_third").c_str(), when), 0);
+	EXPECT_EQ(capture("ls -t " + data), "zc_first\nac_third\nmc_second\n");
 }
 
 TEST_F(LeshniciUtilitiesTest, CatConcatenatesTwoFiles) {
