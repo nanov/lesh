@@ -4,6 +4,7 @@
 
 #include "substrate/arena.h"
 #include "substrate/arena_array.h"
+#include "substrate/arena_blocks.h"
 #include "syntax/ast.h"
 #include "syntax/lexer.h"
 
@@ -210,8 +211,9 @@ public:
 	         arithmetic_variables* vars = nullptr,
 	         parameter_assigner* assign = nullptr,
 	         bool unset_is_error = false) noexcept
-		: _pool(pool), _params(params), _runner(runner), _glob_enabled(glob_enabled),
-		  _vars(vars), _assign(assign), _unset_is_error(unset_is_error) {}
+		: _pool(pool), _blocks(pool), _params(params), _runner(runner),
+		  _glob_enabled(glob_enabled), _vars(vars), _assign(assign),
+		  _unset_is_error(unset_is_error) {}
 
 	// True when an expansion reported an error POSIX makes FATAL to a
 	// non-interactive shell: `${x?message}` fired, or `set -u` met an unset
@@ -347,6 +349,16 @@ private:
 	bool _run_closed_a_field = false;
 
 	buffer_pool& _pool;
+	// EVERY BLOCK THIS EXPANDER HANDS OUT A VIEW OF, and the reason the views are
+	// safe to return at all. A field, a `$@` join, an unescaped backquote body, a
+	// formatted `$?` and a globbed pathname are all copies into arena storage, and
+	// the arena's answer past 32 KB is a `malloc` block nobody else will free
+	// (#226). One expander is built per construct - `make_expander` in the executor
+	// - and it outlives the fields it produced in every case: build_argv copies
+	// them into the argv, run_for iterates them, apply_here_doc assigns them into a
+	// std::string, and shell_state owns the values it is given (ADR-0007). So the
+	// expander is the CONSUMER's scope, and this is where the blocks go back.
+	arena_blocks _blocks;
 	const parameter_source& _params;
 	command_runner* _runner;
 	// `set -f` disables pathname expansion entirely.

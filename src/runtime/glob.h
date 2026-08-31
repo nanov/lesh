@@ -2,6 +2,7 @@
 
 #include "substrate/arena.h"
 #include "substrate/arena_array.h"
+#include "substrate/arena_blocks.h"
 
 #include <string_view>
 
@@ -27,13 +28,17 @@ namespace lesh::runtime {
 // nothing matched, quote removal having run after the walk either way. The two
 // differ only where a metacharacter arrived quoted, so a word with no quoting in
 // it is its own pattern - which is what the overload below says.
-[[nodiscard]] bool expand_pathnames(buffer_pool& pool, std::string_view pattern,
+// `blocks` is the CONSUMER's, not the walk's. A matched pathname is copied into
+// arena storage so the view in `out` outlives this call, and past the arena's
+// boundary that copy is a `malloc` block - so it is owned by whatever owns `out`,
+// which is the only scope that knows how long the fields are read for (#226).
+[[nodiscard]] bool expand_pathnames(arena_blocks& blocks, std::string_view pattern,
                                     std::string_view quote_removed,
                                     arena_array<std::string_view>& out);
 
-[[nodiscard]] inline bool expand_pathnames(buffer_pool& pool, std::string_view word,
+[[nodiscard]] inline bool expand_pathnames(arena_blocks& blocks, std::string_view word,
                                            arena_array<std::string_view>& out) {
-	return expand_pathnames(pool, word, word, out);
+	return expand_pathnames(blocks, word, word, out);
 }
 
 } // namespace lesh::runtime

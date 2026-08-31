@@ -147,6 +147,7 @@ enable_testing()
 # itself is N calls to `newlocale` and N objects to free.
 add_library(lesh_substrate STATIC
 	src/substrate/arena.h
+	src/substrate/arena_blocks.h
 	src/substrate/args.cpp
 	src/substrate/args.h
 	src/substrate/assert.h

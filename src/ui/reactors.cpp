@@ -61,6 +61,7 @@
 #include "ui/history_search.h"
 
 #include "substrate/arena.h"
+#include "substrate/arena_blocks.h"
 #include "syntax/ast.h"
 #include "syntax/lexer.h"
 #include "syntax/parser.h"
@@ -135,31 +136,15 @@ namespace {
 
 using lesh::ui::highlighter;
 
-// A run of arena bytes that knows whether it came from the arena's MALLOC
-// FALLBACK and is therefore its own to release - arena_array's rule, one layer
-// up, and the one LeakSanitizer found the hard way when a pool was small enough
-// to overflow. From the arena in the ordinary case, which is what "zero heap on
-// the compute path" means.
-class arena_block {
-public:
-	arena_block(buffer_pool& pool, std::size_t bytes) noexcept {
-		if (bytes != 0)
-			_pooled = pool.allocate(bytes, _data, 1);
-	}
-	~arena_block() noexcept {
-		if (!_pooled && _data != nullptr)
-			std::free(_data);
-	}
-
-	arena_block(const arena_block&) = delete;
-	arena_block& operator=(const arena_block&) = delete;
-
-	[[nodiscard]] char* data() const noexcept { return _data; }
-
-private:
-	char* _data = nullptr;
-	bool _pooled = true;
-};
+// The block owner here used to be this file's own `arena_block` - a run of
+// arena bytes that knows whether it came from the arena's MALLOC FALLBACK and
+// is therefore its own to release, the rule LeakSanitizer found the hard way
+// when a pool was small enough to overflow. #226 found the runtime discarding
+// that same fallback twelve times over and promoted the shape to substrate as
+// `arena_blocks`, which owns a RUN of them; the computes below now use the
+// promoted type, so there is one owner everywhere. Still from the arena in the
+// ordinary case, which is what "zero heap on the compute path" means.
+using lesh::arena_blocks;
 
 // --- The painter ------------------------------------------------------------
 //
@@ -551,26 +536,28 @@ std::int32_t highlight(lesh_request* request, void* userdata) {
 	//
 	// Declared before the tree so that it OUTLIVES it: the tree's spans and its
 	// source() view point in here.
-	const arena_block snapshot(self->pool, length);
+	arena_blocks blocks{self->pool};
+	char* snapshot = nullptr;
 	if (length != 0) {
-		if (snapshot.data() == nullptr)
+		snapshot = blocks.take(length, 1);
+		if (snapshot == nullptr)
 			return LESH_ERR_TOOSMALL;
 		std::size_t written = 0;
-		status = lesh_request_buffer(request, snapshot.data(), length, &written);
+		status = lesh_request_buffer(request, snapshot, length, &written);
 		if (status != LESH_OK)
 			return status;
 		length = written;
 	}
 
-	const std::string_view source{snapshot.data() == nullptr ? "" : snapshot.data(),
-	                              length};
+	const std::string_view source{snapshot == nullptr ? "" : snapshot, length};
 	// THE HIGHLIGHT PARSE PASSES NO ALIAS TABLE, which is parse()'s default and
 	// #95's whole finding: with a table, `alias e='echo '` puts the substituted
 	// tokens in a text region and the `e` the user typed is covered by no token
 	// at all. The painter paints what was typed.
 	const tree parsed = parse(self->pool, source);
-	const arena_block assignments(self->pool, parsed.token_count());
-	painter paint{request, parsed, *self, assignments.data()};
+	char* assignments =
+		parsed.token_count() == 0 ? nullptr : blocks.take(parsed.token_count(), 1);
+	painter paint{request, parsed, *self, assignments};
 	return paint.run();
 }
 
@@ -790,15 +777,16 @@ std::int32_t autosuggest(lesh_request* request, void* userdata) {
 	// The snapshot, copied out of the token into the arena. No accessor lends a
 	// pointer (ADR-0006's WASM insurance), so the copy is the contract; the
 	// arena is where it belongs and it is rewound above.
-	const arena_block snapshot(self->pool, length);
-	if (snapshot.data() == nullptr)
+	arena_blocks blocks{self->pool};
+	char* snapshot = blocks.take(length, 1);
+	if (snapshot == nullptr)
 		return LESH_ERR_TOOSMALL;
 	std::size_t written = 0;
-	status = lesh_request_buffer(request, snapshot.data(), length, &written);
+	status = lesh_request_buffer(request, snapshot, length, &written);
 	if (status != LESH_OK)
 		return status;
 
-	const std::string_view typed{snapshot.data(), written};
+	const std::string_view typed{snapshot, written};
 	if (typed.empty())
 		return LESH_OK;
 

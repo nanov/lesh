@@ -294,10 +294,11 @@ TEST(Pattern, ALiteralComponentPastAnUnsearchableDirectoryIsNotConfirmed) {
 	ASSERT_EQ(::chmod(dir.c_str(), 0644), 0);
 
 	lesh::buffer_pool pool{1024 * 32};
+	lesh::arena_blocks blocks{pool};
 	lesh::arena_array<std::string_view> out{pool, 4};
 	const std::string word = scratch.dir() + "/no_search_d*r/file";
 
-	EXPECT_TRUE(expand_pathnames(pool, word, out));
+	EXPECT_TRUE(expand_pathnames(blocks, word, out));
 	// A literal `file` after a directory the walk cannot search is unconfirmable,
 	// not confirmed: POSIX leaves the whole pattern alone rather than have lesh
 	// assert a file exists that it was never permitted to look for.
@@ -328,11 +329,12 @@ TEST(Pattern, AnUnterminatedBracketDoesNotOpenADirectory) {
 	lesh::testing::temp_path absent;  // ...and here none of them do.
 
 	lesh::buffer_pool pool{1024 * 32};
+	lesh::arena_blocks blocks{pool};
 	for (const lesh::testing::temp_path* scratch : {&present, &absent}) {
 		for (const char* name : {"[", "]", "[abc", "a[b", "[]", "\\["}) {
 			lesh::arena_array<std::string_view> out{pool, 4};
 			const std::string word = scratch->file(name);
-			EXPECT_FALSE(expand_pathnames(pool, word, out)) << word;
+			EXPECT_FALSE(expand_pathnames(blocks, word, out)) << word;
 			EXPECT_EQ(out.size(), 0u) << word;
 		}
 	}
@@ -349,21 +351,22 @@ TEST(Pattern, AWellFormedBracketStillWalksTheDirectory) {
 	}
 
 	lesh::buffer_pool pool{1024 * 32};
+	lesh::arena_blocks blocks{pool};
 	{
 		lesh::arena_array<std::string_view> out{pool, 4};
-		EXPECT_TRUE(expand_pathnames(pool, scratch.file("[a]"), out));
+		EXPECT_TRUE(expand_pathnames(blocks, scratch.file("[a]"), out));
 		ASSERT_EQ(out.size(), 1u);
 		EXPECT_EQ(out[0], scratch.file("a"));
 	}
 	{
 		lesh::arena_array<std::string_view> out{pool, 4};
-		EXPECT_TRUE(expand_pathnames(pool, scratch.file("[!a]"), out));
+		EXPECT_TRUE(expand_pathnames(blocks, scratch.file("[!a]"), out));
 		ASSERT_EQ(out.size(), 1u);
 		EXPECT_EQ(out[0], scratch.file("b"));
 	}
 	{
 		lesh::arena_array<std::string_view> out{pool, 4};
-		EXPECT_TRUE(expand_pathnames(pool, scratch.file("[ab]"), out));
+		EXPECT_TRUE(expand_pathnames(blocks, scratch.file("[ab]"), out));
 		ASSERT_EQ(out.size(), 2u);
 		EXPECT_EQ(out[0], scratch.file("a"));
 		EXPECT_EQ(out[1], scratch.file("b"));
@@ -382,12 +385,13 @@ TEST(Pattern, ABracketExpressionCannotSpanAPathComponent) {
 	}
 
 	lesh::buffer_pool pool{1024 * 32};
+	lesh::arena_blocks blocks{pool};
 	lesh::arena_array<std::string_view> out{pool, 4};
 	const std::string word = scratch.file("[a/b]");
 	// True, because the word-level test cannot see that the '/' separates them -
 	// but each COMPONENT is taken literally, so the walk extends the path by name
 	// and confirms it with lstat instead of scanning either directory.
-	EXPECT_TRUE(expand_pathnames(pool, word, out));
+	EXPECT_TRUE(expand_pathnames(blocks, word, out));
 	ASSERT_EQ(out.size(), 1u);
 	EXPECT_EQ(out[0], word);
 }
@@ -427,9 +431,10 @@ TEST(Pattern, AnEscapedMetacharacterIsNotAPatternAndOpensNoDirectory) {
 	}
 
 	lesh::buffer_pool pool{1024 * 32};
+	lesh::arena_blocks blocks{pool};
 	for (const char* name : {"a\\*b", "a\\?b", "\\[a\\]", "a\\*b\\*"}) {
 		lesh::arena_array<std::string_view> out{pool, 4};
-		EXPECT_FALSE(expand_pathnames(pool, scratch.file(name), out)) << name;
+		EXPECT_FALSE(expand_pathnames(blocks, scratch.file(name), out)) << name;
 		EXPECT_EQ(out.size(), 0u) << name;
 	}
 }
@@ -445,9 +450,10 @@ TEST(Pattern, TheWalkReadsThePatternAndFallsBackToTheQuoteRemovedForm) {
 	}
 
 	lesh::buffer_pool pool{1024 * 32};
+	lesh::arena_blocks blocks{pool};
 	{
 		lesh::arena_array<std::string_view> out{pool, 4};
-		EXPECT_TRUE(expand_pathnames(pool, scratch.file("a\\*b*"),
+		EXPECT_TRUE(expand_pathnames(blocks, scratch.file("a\\*b*"),
 		                             scratch.file("a*b*"), out));
 		ASSERT_EQ(out.size(), 1u);
 		EXPECT_EQ(out[0], scratch.file("a*b"));
@@ -457,7 +463,7 @@ TEST(Pattern, TheWalkReadsThePatternAndFallsBackToTheQuoteRemovedForm) {
 		// runs on it, which is the second form and not the first. Passing the
 		// pattern here instead would print the backslash the user typed.
 		lesh::arena_array<std::string_view> out{pool, 4};
-		EXPECT_TRUE(expand_pathnames(pool, scratch.file("a\\*q*"),
+		EXPECT_TRUE(expand_pathnames(blocks, scratch.file("a\\*q*"),
 		                             scratch.file("a*q*"), out));
 		ASSERT_EQ(out.size(), 1u);
 		EXPECT_EQ(out[0], scratch.file("a*q*"));
@@ -471,7 +477,7 @@ TEST(Pattern, TheWalkReadsThePatternAndFallsBackToTheQuoteRemovedForm) {
 		ASSERT_TRUE(touch.good());
 
 		lesh::arena_array<std::string_view> out{pool, 4};
-		EXPECT_TRUE(expand_pathnames(pool, tree.file("a\\*b/*"),
+		EXPECT_TRUE(expand_pathnames(blocks, tree.file("a\\*b/*"),
 		                             tree.file("a*b/*"), out));
 		ASSERT_EQ(out.size(), 1u);
 		EXPECT_EQ(out[0], tree.file("a*b/f"));
