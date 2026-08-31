@@ -955,14 +955,113 @@ TEST_F(LeshniciUtilitiesTest, HeadHeadsEachFileOnlyWhenMoreThanOneWasAsked) {
 	                "\n==> " + data_file("two") + " <==\n2\n");
 }
 
-TEST_F(LeshniciUtilitiesTest, HeadRefusesACountItWillNotImplement) {
-	EXPECT_EQ(run("head -n abc 2>/dev/null"), 2);
-	EXPECT_EQ(run("head -n -3 2>/dev/null"), 2)
-		<< "coreutils reads a negative count as `all but the last N`, which is a "
-		<< "second algorithm; refusing beats guessing";
-	EXPECT_EQ(run("head -c -3 2>/dev/null"), 2);
+TEST_F(LeshniciUtilitiesTest, HeadRefusesACountItCannotRead) {
+	// TWO STATUSES, AND THEY ARE NOT THE SAME ONE (#178) - see the tail case for
+	// why. A number is 1 and an option is 2.
+	EXPECT_EQ(run("head -n abc 2>/dev/null"), 1);
+	EXPECT_EQ(run("head -c 99999999999999999999 2>/dev/null"), 1);
+	EXPECT_EQ(run("head -n 1Q 2>/dev/null"), 1)
+		<< "a suffix that overflows is a number this machine cannot hold";
+	EXPECT_EQ(run("head -Z 2>/dev/null"), 2);
 	EXPECT_EQ(run("head -n 2>/dev/null"), 2);
 	EXPECT_EQ(run("head -c 2>/dev/null"), 2);
+}
+
+TEST_F(LeshniciUtilitiesTest, HeadElidesTheLastLinesWithAMinusCount) {
+	// `head -n -N` is EVERY line but the last N, which is a second algorithm at the
+	// other end of the file - the offset `tail -n N` starts from is the offset this
+	// stops at. The file and the pipe answers are asserted together because they
+	// take entirely different code: a backward scan against a released ring, and a
+	// disagreement between them is the bug this pairing exists to catch.
+	std::string five;
+	for (int i = 1; i <= 5; ++i)
+		five += std::to_string(i) + "\n";
+	write_file("five", five);
+	const std::string path = data_file("five");
+	for (const auto& c : {std::pair{2, "1\n2\n3\n"}, std::pair{1, "1\n2\n3\n4\n"},
+	                      std::pair{4, "1\n"}, std::pair{5, ""}, std::pair{99, ""}}) {
+		const std::string n = std::to_string(c.first);
+		EXPECT_EQ(capture("head -n -" + n + " " + path), c.second) << "file, -n -" << n;
+		EXPECT_EQ(capture("cat " + path + " | head -n -" + n), c.second) << "pipe, -n -" << n;
+	}
+	// `-0` elides nothing, so it is the whole file rather than the `head -n 0`
+	// that a count with no sign would be.
+	EXPECT_EQ(capture("head -n -0 " + path), five);
+	EXPECT_EQ(capture("cat " + path + " | head -n -0"), five);
+}
+
+TEST_F(LeshniciUtilitiesTest, HeadElidingKeepsALastLineWithNoNewline) {
+	// A last line with no newline is still a line, and it is the NEWEST one - so it
+	// enters the ring like any other and displaces whatever was oldest. The
+	// backward scan says the same thing by starting its search AT the end rather
+	// than one byte before it when the last byte is not a delimiter.
+	write_file("unterminated", "a\nb\nc");
+	const std::string path = data_file("unterminated");
+	EXPECT_EQ(capture("head -n -1 " + path), "a\nb\n");
+	EXPECT_EQ(capture("cat " + path + " | head -n -1"), "a\nb\n");
+	EXPECT_EQ(capture("head -n -2 " + path), "a\n");
+	EXPECT_EQ(capture("cat " + path + " | head -n -2"), "a\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, HeadElidingCrossesTheReadBlockBoundary) {
+	// The ring and the backward scan both step in 64 KiB blocks, and a count whose
+	// answer straddles one is where an off-by-one lives. 40,000 short lines is a
+	// few hundred KiB, so both walk several blocks.
+	std::string big;
+	const int lines = 40000;
+	for (int i = 0; i < lines; ++i)
+		big += std::to_string(i) + "\n";
+	write_file("big", big);
+	const std::string path = data_file("big");
+	const std::string expected = big.substr(0, big.size() - std::string("39998\n39999\n").size());
+	EXPECT_EQ(capture("head -n -2 " + path), expected);
+	EXPECT_EQ(capture("cat " + path + " | head -n -2"), expected);
+}
+
+TEST_F(LeshniciUtilitiesTest, HeadElidesTheLastBytesWithAMinusCount) {
+	// The byte side of the same question, and its seekable path is one subtraction
+	// rather than a scan: there is nothing to count.
+	write_file("five", "1\n2\n3\n4\n5\n");
+	const std::string path = data_file("five");
+	EXPECT_EQ(capture("head -c -3 " + path), "1\n2\n3\n4");
+	EXPECT_EQ(capture("cat " + path + " | head -c -3"), "1\n2\n3\n4");
+	EXPECT_EQ(capture("head -c -10 " + path), "");
+	EXPECT_EQ(capture("cat " + path + " | head -c -10"), "");
+	EXPECT_EQ(capture("head -c -99 " + path), "")
+		<< "eliding more bytes than there are is nothing, not an error";
+	EXPECT_EQ(capture("cat " + path + " | head -c -99"), "");
+	EXPECT_EQ(capture("head -c -0 " + path), "1\n2\n3\n4\n5\n");
+	EXPECT_EQ(capture("cat " + path + " | head -c -0"), "1\n2\n3\n4\n5\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, HeadsByteElidingRingWrapsWhenTheCountExceedsOneRead) {
+	// The wrap arithmetic in `elide_bytes_pipe`, which only runs when a block is
+	// SHORTER than the ring - so the ring has to be bigger than one 64 KiB read for
+	// the wrapping branch to be reached at all.
+	std::string big;
+	for (int i = 0; i < 200000; ++i)
+		big += static_cast<char>('0' + i % 10);
+	write_file("big", big);
+	const std::string path = data_file("big");
+	ASSERT_GT(big.size(), 65537u);
+	// 3 is the ordinary case, 65,537 is the one whose ring outlives a single read
+	// and therefore wraps, and 250,000 is past the whole file.
+	EXPECT_EQ(capture("cat " + path + " | head -c -3"), big.substr(0, big.size() - 3));
+	EXPECT_EQ(capture("cat " + path + " | head -c -65537"), big.substr(0, big.size() - 65537));
+	EXPECT_EQ(capture("cat " + path + " | head -c -250000"), "");
+}
+
+TEST_F(LeshniciUtilitiesTest, HeadRingIsReusedAcrossOperands) {
+	// The eliding ring is built once for the whole run and rewound between
+	// operands, which is only observable as the ANSWER being per-operand: a ring
+	// carried over would splice one file's tail onto the next file's head.
+	write_file("a", "a1\na2\na3\n");
+	write_file("b", "b1\nb2\nb3\n");
+	const std::string both = capture("cat " + data_file("a") + " | head -n -1 -q; cat " +
+	                                 data_file("b") + " | head -n -1 -q");
+	EXPECT_EQ(both, "a1\na2\nb1\nb2\n");
+	EXPECT_EQ(capture("head -q -n -1 " + data_file("a") + " " + data_file("b")),
+	          "a1\na2\nb1\nb2\n");
 }
 
 TEST_F(LeshniciUtilitiesTest, HeadTakesBytesWithMinusC) {
@@ -1002,6 +1101,94 @@ TEST_F(LeshniciUtilitiesTest, TheLastOfMinusCAndMinusNSaysWhichUnitTheCountIsIn)
 	EXPECT_EQ(capture("tail -n 2 -c 5 " + data_file("five")), "\n4\n5\n")
 		<< "five BYTES of a ten-byte file starts inside the newline that ends line "
 		<< "three, which is exactly how a byte count differs from a line count";
+}
+
+TEST_F(LeshniciUtilitiesTest, HeadAndTailTakeTheMultiplierSuffixes) {
+	// `-c 1k` is a kibibyte and `-c 1kB` is a thousand bytes, which is the one
+	// place coreutils' suffix grammar is genuinely surprising and therefore the one
+	// worth asserting end to end rather than only at the parse.
+	std::string big(4096, 'x');
+	write_file("big", big);
+	const std::string path = data_file("big");
+	EXPECT_EQ(capture("head -c 1k " + path).size(), 1024u);
+	EXPECT_EQ(capture("head -c 1kB " + path).size(), 1000u);
+	EXPECT_EQ(capture("head -c 1KiB " + path).size(), 1024u);
+	EXPECT_EQ(capture("head -c 2b " + path).size(), 1024u) << "b is a 512-byte block";
+	EXPECT_EQ(capture("tail -c 1k " + path).size(), 1024u);
+	EXPECT_EQ(capture("tail -c 1kB " + path).size(), 1000u);
+}
+
+TEST_F(LeshniciUtilitiesTest, HeadAndTailTakeTheHeaderOverrides) {
+	// `-q` and `-v` are one field with three states, so the last of them wins for
+	// the same reason `-L` and `-P` do. The default is POSIX's own rule - a header
+	// exactly when there is more than one operand - and neither letter changes it
+	// for the OTHER operand count.
+	write_file("one", "1\n");
+	write_file("two", "2\n");
+	const std::string a = data_file("one");
+	const std::string b = data_file("two");
+	EXPECT_EQ(capture("head -q " + a + " " + b), "1\n2\n") << "-q takes the headers away";
+	EXPECT_EQ(capture("head --quiet " + a + " " + b), "1\n2\n");
+	EXPECT_EQ(capture("head --silent " + a + " " + b), "1\n2\n") << "--silent is --quiet";
+	EXPECT_EQ(capture("head -v " + a), "==> " + a + " <==\n1\n") << "-v adds one to a lone file";
+	EXPECT_EQ(capture("head --verbose " + a), "==> " + a + " <==\n1\n");
+	EXPECT_EQ(capture("head -v -q " + a), "1\n") << "last one wins";
+	EXPECT_EQ(capture("head -q -v " + a), "==> " + a + " <==\n1\n");
+	EXPECT_EQ(capture("tail -q -n 1 " + a + " " + b), "1\n2\n");
+	EXPECT_EQ(capture("tail -v -n 1 " + a), "==> " + a + " <==\n1\n");
+	// Standard input is named rather than spelled `-`, which is coreutils' wording
+	// and is only ever visible because `-v` asked for it.
+	EXPECT_EQ(capture("echo x | head -v"), "==> standard input <==\nx\n");
+	EXPECT_EQ(capture("echo x | tail -v -"), "==> standard input <==\nx\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, HeadAndTailTakeNulAsTheLineDelimiterWithMinusZ) {
+	// `-z` is not a mode: it is the byte the `memchr` walks look for, so every line
+	// path takes it as a parameter. Which is why the seekable backward scan, the
+	// pipe ring and the forward `+N` skip are all asserted here - they are three
+	// different loops that must agree about what a line ends with.
+	write_file("nul", std::string("a\0b\0c\0", 6));
+	const std::string path = data_file("nul");
+	EXPECT_EQ(capture("head -z -n 2 " + path), std::string("a\0b\0", 4));
+	EXPECT_EQ(capture("head --zero-terminated -n 1 " + path), std::string("a\0", 2));
+	EXPECT_EQ(capture("tail -z -n 2 " + path), std::string("b\0c\0", 4));
+	EXPECT_EQ(capture("cat " + path + " | tail -z -n 2"), std::string("b\0c\0", 4));
+	EXPECT_EQ(capture("tail -z -n +2 " + path), std::string("b\0c\0", 4));
+	EXPECT_EQ(capture("head -z -n -1 " + path), std::string("a\0b\0", 4));
+	EXPECT_EQ(capture("cat " + path + " | head -z -n -1"), std::string("a\0b\0", 4));
+	// Without -z the same bytes are one line, which is what says the delimiter
+	// really did change rather than the file being unusual.
+	EXPECT_EQ(capture("head -n 1 " + path), std::string("a\0b\0c\0", 6));
+}
+
+TEST_F(LeshniciUtilitiesTest, HeadAndTailTakeTheObsoleteLeadingNumericForms) {
+	// `tail -5`, `tail +5`, `head -5c` - the spellings fingers learned before POSIX
+	// wrote `-n`, and the reason a spec may declare a hook consulted before the
+	// grammar. `+` is tail's alone: `head +5` is a file named `+5`.
+	std::string five;
+	for (int i = 1; i <= 5; ++i)
+		five += std::to_string(i) + "\n";
+	write_file("five", five);
+	const std::string path = data_file("five");
+	EXPECT_EQ(capture("head -2 " + path), "1\n2\n");
+	EXPECT_EQ(capture("head -2l " + path), "1\n2\n");
+	EXPECT_EQ(capture("head -3c " + path), "1\n2");
+	EXPECT_EQ(capture("tail -2 " + path), "4\n5\n");
+	EXPECT_EQ(capture("tail -2l " + path), "4\n5\n");
+	EXPECT_EQ(capture("tail -3c " + path), "\n5\n");
+	EXPECT_EQ(capture("tail +2 " + path), "2\n3\n4\n5\n");
+	EXPECT_EQ(capture("tail +2l " + path), "2\n3\n4\n5\n");
+	EXPECT_EQ(capture("tail +3c " + path), "2\n3\n4\n5\n");
+	EXPECT_EQ(capture("cat " + path + " | tail -2"), "4\n5\n");
+	// A `b` is a 512-byte block, so `-1b` is the whole of this file.
+	EXPECT_EQ(capture("tail -1b " + path), five);
+	// `head +5` is a file, and there is no such file.
+	EXPECT_EQ(run("head +5 2>/dev/null"), 1);
+	// The gate: at most one operand may follow, and it may not be an option word.
+	write_file("one", "1\n");
+	EXPECT_EQ(run("tail -2 " + path + " " + data_file("one") + " 2>/dev/null"), 2)
+		<< "coreutils reads this as an illegal option rather than a two-file tail";
+	EXPECT_EQ(run("tail -2f 2>/dev/null"), 2) << "-f is another ticket; the word declines";
 }
 
 TEST_F(LeshniciUtilitiesTest, TailTakesTheLastTenLinesOfASeekableFile) {
@@ -1071,9 +1258,26 @@ TEST_F(LeshniciUtilitiesTest, TailHeadsEachFileOnlyWhenMoreThanOneWasAsked) {
 
 TEST_F(LeshniciUtilitiesTest, TailReportsAFileItCannotOpen) {
 	EXPECT_EQ(run("tail " + data_file("gone") + " 2>/dev/null"), 1);
-	EXPECT_EQ(run("tail -n -1 2>/dev/null"), 2);
-	EXPECT_EQ(run("tail -c -1 2>/dev/null"), 2);
-	EXPECT_EQ(run("tail -c abc 2>/dev/null"), 2);
+	// TWO STATUSES, AND THEY ARE NOT THE SAME ONE (#178). coreutils exits 1 for a
+	// number it cannot read - `xdectoumax`'s EXIT_FAILURE - and reserves the usage
+	// path for a bad OPTION, which is 2 in this tree. A script that tells the two
+	// apart gets the same two answers here as it gets from /usr/bin/tail.
+	EXPECT_EQ(run("tail -c abc 2>/dev/null"), 1);
+	EXPECT_EQ(run("tail -n 99999999999999999999 2>/dev/null"), 1);
+	EXPECT_EQ(run("tail -Z 2>/dev/null"), 2) << "an illegal option is still a usage error";
+	EXPECT_EQ(run("tail -n 2>/dev/null"), 2) << "and so is an option with nothing after it";
+}
+
+TEST_F(LeshniciUtilitiesTest, TailReadsAMinusCountAsThePlainCount) {
+	// coreutils reads `tail -n -5` as `tail -n 5`: a tail has one end that a bare
+	// count can mean, so the sign carries no information and is accepted rather
+	// than refused. `head`'s identical spelling is a whole second algorithm, which
+	// is exactly why the sigil is data rather than a decision the parse makes.
+	write_file("five", "1\n2\n3\n4\n5\n");
+	EXPECT_EQ(capture("tail -n -2 " + data_file("five")), "4\n5\n");
+	EXPECT_EQ(capture("cat " + data_file("five") + " | tail -n -2"), "4\n5\n");
+	EXPECT_EQ(capture("tail -c -3 " + data_file("five")), "\n5\n");
+	EXPECT_EQ(capture("cat " + data_file("five") + " | tail -c -3"), "\n5\n");
 }
 
 TEST_F(LeshniciUtilitiesTest, TailFromLineNWithAPlusCount) {

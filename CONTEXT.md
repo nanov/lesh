@@ -363,6 +363,11 @@ script — so the POSIX command search a script sees is unchanged.
 — every letter of `-ikqrs -glno -A -C -F -H -L -R -S -a -c -d -f -m -p -t -u -x
 -1`, with coreutils' column layout, its stat-only-when-read rule and its two
 failure statuses; the GNU long-option layer is #181's and the lsd layer #183's.
+`head` and `tail` take coreutils' whole argument grammar since #178 — `head -n -N`
+and `head -c -N` for all but the last N, the `b kB K KiB M MiB G T P E` multiplier
+suffixes, `-q`/`-v` header control, `-z` for a NUL delimiter and the obsolete
+`head -5` / `tail +5c` forms; `-f` is #179's. A count they cannot READ exits 1
+(coreutils' `EXIT_FAILURE`) where an option they cannot read exits 2.
 _Avoid_: calling a leshnici prompt module a built-in; a template naming one on an
 engine without leshnici is refused as an unknown module, like any other name.
 Assuming a leshnici builtin runs in a script: it does not until the option is on.
