@@ -13,10 +13,12 @@
 
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <deque>
 #include <fcntl.h>
 #include <fstream>
+#include <locale.h>
 #include <span>
 #include <sstream>
 #include <string>
@@ -749,6 +751,216 @@ TEST_F(LeshniciUtilitiesTest, LsMinusQWritesAQuestionMarkForAControlCharacter) {
 	EXPECT_EQ(capture("ls -q " + data), "wi?de\n");
 	// And at a terminal it is the default, `-q` or not.
 	EXPECT_EQ(capture_on_tty("ls -1 " + data), "wi?de\n");
+}
+
+// --- the collating sequence (#218) --------------------------------------------
+
+namespace {
+
+// The four variables `collate::locale()` resolves from, in POSIX's order.
+constexpr const char* kLocaleVariables[] = {"LC_ALL", "LC_COLLATE", "LC_CTYPE", "LANG"};
+inline constexpr std::size_t kLocaleVariableCount = 4;
+
+// THE LOCALE A BUILTIN READS IS THE TEST PROCESS'S ENVIRONMENT, and `setenv` here
+// is not a shortcut around the harness - it is the same door `lesh` came through.
+// A builtin runs in the shell's OWN process, and `shell_state` copies `environ`
+// once at startup and never calls `setenv`, so no shell variable this fixture
+// could assign would reach `collate::locale()`. Setting it on the process is
+// therefore the only mechanism that tests the thing.
+//
+// ALL FOUR ARE CLEARED, not just the one being set: a developer whose shell
+// exports `LC_COLLATE` would otherwise get a different answer here than CI does,
+// and a locale test that depends on the tester's locale proves nothing.
+//
+// The restore in the destructor is what keeps the REST of this binary honest -
+// gtest runs every case in one process, and a leaked `LC_ALL` would silently
+// re-order every listing asserted after it.
+class scoped_locale {
+public:
+	explicit scoped_locale(const char* lc_all) {
+		for (std::size_t i = 0; i < kLocaleVariableCount; ++i) {
+			const char* const was = ::getenv(kLocaleVariables[i]);
+			_had[i] = was != nullptr;
+			if (_had[i])
+				_was[i].assign(was);
+			::unsetenv(kLocaleVariables[i]);
+		}
+		::setenv("LC_ALL", lc_all, 1);
+	}
+	~scoped_locale() {
+		for (std::size_t i = 0; i < kLocaleVariableCount; ++i) {
+			if (_had[i])
+				::setenv(kLocaleVariables[i], _was[i].c_str(), 1);
+			else
+				::unsetenv(kLocaleVariables[i]);
+		}
+	}
+	scoped_locale(const scoped_locale&) = delete;
+	scoped_locale& operator=(const scoped_locale&) = delete;
+
+private:
+	std::string _was[kLocaleVariableCount];
+	bool _had[kLocaleVariableCount]{};
+};
+
+// Whether this machine HAS the locale, asked the way the shipping code asks -
+// same mask, same call - so a `GTEST_SKIP` here means the code under test would
+// also have fallen back, rather than meaning the probe disagreed with it.
+[[nodiscard]] bool locale_exists(const char* name) {
+	const ::locale_t probe =
+		::newlocale(LC_COLLATE_MASK | LC_CTYPE_MASK, name, static_cast<::locale_t>(nullptr));
+	if (probe == nullptr)
+		return false;
+	::freelocale(probe);
+	return true;
+}
+
+// `/bin/ls`, the reference. Run through `popen` rather than through the shell so
+// that it inherits THIS process's environment - the same one the builtin reads -
+// which is what makes the two sides of the differential comparable at all.
+[[nodiscard]] std::string reference_ls(const std::string& arguments) {
+	const std::string command = "/bin/ls " + arguments;
+	FILE* const pipe = ::popen(command.c_str(), "r");
+	if (pipe == nullptr)
+		return {};
+	std::string out;
+	char buffer[4096];
+	for (;;) {
+		const std::size_t got = std::fread(buffer, 1, sizeof buffer, pipe);
+		if (got == 0)
+			break;
+		out.append(buffer, got);
+	}
+	::pclose(pipe);
+	return out;
+}
+
+} // namespace
+
+// The fixture the ticket was reported against: two cases, two scripts, an
+// accented pair and two names that begin with a digit.
+static constexpr const char* kCollationFixture[] = {
+	"Banana", "apple", "Cherry", ".dotfile", "zebra", "Ähre", "éclair", "10-x", "2-y",
+};
+
+TEST_F(LeshniciUtilitiesTest, LsSortsByTheEnvironmentsCollatingSequenceAndNotByBytes) {
+	for (const char* name : kCollationFixture)
+		write_file(name, "");
+
+	{
+		// `LC_ALL=C` IS THE ORDER EVERY OTHER TEST IN THIS FILE PINS, and it has to
+		// keep being it: the C locale's collating sequence IS the byte order, so the
+		// locale-aware comparator must reproduce the byte-order one exactly rather
+		// than merely resemble it.
+		const scoped_locale c{"C"};
+		EXPECT_EQ(capture("ls -1 " + data),
+		          "10-x\n2-y\nBanana\nCherry\napple\nzebra\nÄhre\néclair\n");
+	}
+
+	if (!locale_exists("en_US.UTF-8"))
+		GTEST_SKIP() << "en_US.UTF-8 is not installed; the collating sequence this "
+		             << "case asserts does not exist to be asserted";
+	const scoped_locale utf8{"en_US.UTF-8"};
+	// AND THE SAME DIRECTORY COMES BACK IN A DIFFERENT ORDER, which is the whole
+	// ticket: case-insensitive, accents folded onto their base letters, and the
+	// answer changed WITHOUT the process being restarted - the cache re-resolved
+	// because the environment moved under it.
+	EXPECT_EQ(capture("ls -1 " + data),
+	          "10-x\n2-y\nÄhre\napple\nBanana\nCherry\néclair\nzebra\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsAgreesWithBinLsUnderEachLocale) {
+	for (const char* name : kCollationFixture)
+		write_file(name, "");
+
+	// THE DIFFERENTIAL IS THE REAL ASSERTION and the case above is its readable
+	// half: an expected string written by hand encodes what the author BELIEVED
+	// `en_US.UTF-8` collation does, while `/bin/ls` is what the user compared us
+	// against when they filed this. `-a` so that the reference and the builtin
+	// disagree about nothing, `-1` so neither reaches for a column layout.
+	const std::string arguments = "-a1 " + data;
+	{
+		const scoped_locale c{"C"};
+		EXPECT_EQ(capture("ls " + arguments), reference_ls(arguments))
+			<< "byte order was already right and must stay right";
+	}
+
+	if (!locale_exists("en_US.UTF-8"))
+		GTEST_SKIP() << "en_US.UTF-8 is not installed; there is no second collating "
+		             << "sequence on this machine to differ from C";
+	const scoped_locale utf8{"en_US.UTF-8"};
+	EXPECT_EQ(capture("ls " + arguments), reference_ls(arguments));
+}
+
+TEST_F(LeshniciUtilitiesTest, LsMinusFStaysUnsortedWhateverTheLocaleSays) {
+	for (const char* name : kCollationFixture)
+		write_file(name, "");
+
+	// `-f` IS `-aU`: no sort at all, so `sort_entries` returns before it ever asks
+	// for a locale. The proof is that the two locales produce the SAME bytes -
+	// directory order is whatever the filesystem handed back, and a comparator
+	// that had leaked into this path would have imposed one of two orders on it.
+	std::string unsorted;
+	{
+		const scoped_locale c{"C"};
+		unsorted = capture("ls -f " + data);
+	}
+	for (const char* name : kCollationFixture)
+		EXPECT_NE(unsorted.find(std::string{name} + "\n"), std::string::npos)
+			<< name << " is missing from: " << unsorted;
+
+	if (!locale_exists("en_US.UTF-8"))
+		GTEST_SKIP() << "en_US.UTF-8 is not installed";
+	const scoped_locale utf8{"en_US.UTF-8"};
+	EXPECT_EQ(capture("ls -f " + data), unsorted);
+}
+
+TEST_F(LeshniciUtilitiesTest, LsMinusRReversesTheCollatedOrderAndSoDoesTheTieBreak) {
+	if (!locale_exists("en_US.UTF-8"))
+		GTEST_SKIP() << "en_US.UTF-8 is not installed; reversing the C locale's "
+		             << "order would only re-assert the byte order";
+	for (const char* name : kCollationFixture)
+		write_file(name, "");
+	// ONE TIMESTAMP FOR ALL OF THEM, so that `-t` has nothing but the name to go
+	// on. `-t` over files written in the same second already ties on most runs;
+	// forcing it is what makes this case assert the tie-break rather than notice
+	// it. `.dotfile` is left out of the listing by having no `-a`, so `.` and `..`
+	// - whose times this may not touch - never enter the block.
+	struct timeval when[2];
+	when[0].tv_sec = 1000000000;
+	when[0].tv_usec = 0;
+	when[1] = when[0];
+	for (const char* name : kCollationFixture)
+		ASSERT_EQ(::utimes(data_file(name).c_str(), when), 0) << name;
+
+	const scoped_locale utf8{"en_US.UTF-8"};
+	const std::string forwards = "10-x\n2-y\nÄhre\napple\nBanana\nCherry\néclair\nzebra\n";
+	const std::string backwards = "zebra\néclair\nCherry\nBanana\napple\nÄhre\n2-y\n10-x\n";
+	EXPECT_EQ(capture("ls -1 " + data), forwards);
+	// `-r` REVERSES THE WHOLE COMPARISON, so the collated order comes back exactly
+	// inverted - not merely re-sorted by some other rule that happens to end up
+	// close to it.
+	EXPECT_EQ(capture("ls -1r " + data), backwards);
+	// AND `-t` FALLS THROUGH TO IT. Every time here is equal, so `-t` can only be
+	// the name comparison, and `-tr` can only be its reverse: if the tie-break had
+	// stayed on bytes these two would read `Banana Cherry apple zebra Ähre éclair`.
+	EXPECT_EQ(capture("ls -1t " + data), forwards);
+	EXPECT_EQ(capture("ls -1tr " + data), backwards);
+	// `-S` ties on size the same way: every fixture file is empty.
+	EXPECT_EQ(capture("ls -1S " + data), forwards);
+}
+
+TEST_F(LeshniciUtilitiesTest, ALocaleTheSystemDoesNotHaveFallsBackToByteOrder) {
+	for (const char* name : kCollationFixture)
+		write_file(name, "");
+	// `newlocale` ANSWERS NULL rather than approximating, and `strcoll_l` with a
+	// null locale is undefined - so the fallback is not a nicety. Byte order is
+	// what `/bin/ls` gives under `LC_ALL=C`, which makes the degradation a locale
+	// a user can name rather than a second sort nobody can predict.
+	ASSERT_FALSE(locale_exists("zz_ZZ.no-such-locale"));
+	const scoped_locale bogus{"zz_ZZ.no-such-locale"};
+	EXPECT_EQ(capture("ls -1 " + data),
+	          "10-x\n2-y\nBanana\nCherry\napple\nzebra\nÄhre\néclair\n");
 }
 
 TEST_F(LeshniciUtilitiesTest, CatConcatenatesTwoFiles) {

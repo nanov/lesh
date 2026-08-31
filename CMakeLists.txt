@@ -142,13 +142,17 @@ enable_testing()
 # STATIC rather than INTERFACE since #120: the logger owns two descriptors and a
 # gate word, and one translation unit has to own them or every linked target
 # would get its own copy of the state and the gate a keystroke checks would not
-# be the gate `configure` armed. Everything else here is still header-only.
+# be the gate `configure` armed. `collate.cpp` is here for the same reason and
+# not a second one (#218): a cached `locale_t` that every target resolved for
+# itself is N calls to `newlocale` and N objects to free.
 add_library(lesh_substrate STATIC
 	src/substrate/arena.h
 	src/substrate/args.cpp
 	src/substrate/args.h
 	src/substrate/assert.h
 	src/substrate/char_utils.h
+	src/substrate/collate.cpp
+	src/substrate/collate.h
 	src/substrate/fork_guard.h
 	src/substrate/grapheme.h
 	src/substrate/inline_vector.h
