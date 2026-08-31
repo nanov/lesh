@@ -588,14 +588,43 @@ public:
 	// `_own_signals` makes for the hub, and what lets the raise itself be
 	// unconditional (#211 §1.7).
 	//
-	// None of the three is owned and all must outlive the loop.
+	// `knowledge` is what the LOOP ITSELF reads the shell through (#216), as
+	// distinct from `host`, which is what a REACTOR reads it through. The theme's
+	// `LESH_COLOR_*` overrides are resolved on the render path, which is the
+	// loop's own code and has no request token to reach a host with. Null is legal
+	// and means the loop paints the default theme and nothing else - which is what
+	// every test that drives a bare loop wants, and is why it is a parameter here
+	// rather than an attachment that could be forgotten (#151's argument for
+	// `host`, applied again).
+	//
+	// None of the four is owned and all must outlive the loop.
 	void attach_shell(shell_side& shell, const leshper::host* host = nullptr,
-	                  shell_executing_flag* executing = nullptr) noexcept;
+	                  shell_executing_flag* executing = nullptr,
+	                  const shell_knowledge* knowledge = nullptr) noexcept;
 
 	// What every token this loop mints for the shell-thread reactor reads through.
 	// Exposed so the wiring site can assert the loop and the registry are looking
 	// at one object, which is the assertion #151 left behind.
 	[[nodiscard]] const leshper::host* shell_host() const noexcept { return _shell_host; }
+
+	// And the loop's own read of the same shell (#216), exposed on the same terms
+	// and for the same reason: the wiring site asserts it arrived.
+	[[nodiscard]] const shell_knowledge* shell_knowledge_read() const noexcept {
+		return _shell_knowledge;
+	}
+
+	// Times a `LESH_COLOR_*` value has been handed to the grammar (#216).
+	//
+	// A COUNTER BECAUSE THE CLAIM IS OTHERWISE UNOBSERVABLE, and it is the claim
+	// that keeps the live read affordable: a value is parsed when it CHANGES and
+	// never again, so a spec the grammar refuses - the one a typo leaves sitting
+	// in `~/.leshrc` - costs one parse and not one per frame. Neither the picture
+	// nor the allocation count can see the difference (`parse_style` is
+	// `constexpr` and touches no heap, and re-assigning a warm string does not
+	// either), so the number is the only honest instrument. It is the same kind of
+	// thing as `watch_drains` and `applied_batches` above: what the loop DID,
+	// exposed so a test can assert it did it once.
+	[[nodiscard]] std::size_t theme_specs_parsed() const noexcept { return _theme_parses; }
 
 	void attach_signals(signal_hub& hub) noexcept;
 
@@ -965,6 +994,13 @@ private:
 	// keystroke, so the layout it mints is not on N-1's hot path.
 	[[nodiscard]] leshper::cursor_placement frame_top_above_cursor();
 
+	// The user's `LESH_COLOR_*` over the default theme, re-read every repaint
+	// (#216). `names` is the registry's own style vector, whose index IS the id -
+	// the same argument `style_table::sync` is given, and this runs directly after
+	// it so that a name interned this frame has its default in place before its
+	// override is asked about.
+	void apply_theme_overrides(const std::vector<std::string>& names);
+
 	loop_fds _fds;
 	loop_options _options;
 
@@ -1011,12 +1047,59 @@ private:
 	// comparison once the names have stopped arriving.
 	leshper::style_table _theme;
 
+	// THE USER'S OVERRIDES, RIDING THE SAME INCREMENTAL INDEX AS `sync` (#216).
+	//
+	// One row per interned style id, appended when the id first appears, exactly
+	// as `style_table::sync` appends a pen - so a binding that interns a name
+	// mid-session costs the new names and nothing else, and the steady-state
+	// repaint costs a lookup and a `string_view` compare per id.
+	//
+	// WHY EACH FIELD EXISTS.
+	//
+	// `name` is `LESH_COLOR_` plus the interned name, derived ONCE, here, because
+	// deriving it per repaint would be a string built per id per frame - the exact
+	// term the repaint pin in allocation_tests.cpp exists to keep out.
+	//
+	// `base`/`has_base` are `find_default_style`'s answer, captured at the same
+	// moment. They are what an `unset` restores TO, and the pair is not
+	// collapsible: a name the default table has no row for - a plugin's
+	// `rainbow.sparkle` - restores to "the table has no opinion" (`unbind`), which
+	// is theme.h's degradation and not a pen.
+	//
+	// `last`/`present` are the change detector. The value is copied only when it
+	// CHANGES; while it is held constant - which is every repaint of an ordinary
+	// session, the variable having been set once in `~/.leshrc` - the compare is
+	// against a view into the shell's own storage and nothing is copied at all.
+	// `present` is separate from `last.empty()` because an empty value is not an
+	// absent one: `LESH_COLOR_KEYWORD=` is the grammar's legal no-styling, the
+	// user's "uncolor this", and unset is the default coming back.
+	//
+	// A REFUSED SPEC IS REMEMBERED, not re-parsed. `last` holds the raw bytes
+	// whether they parsed or not, so a typo the user leaves on screen costs one
+	// parse and then nothing - and it stays silent, which is fish's behaviour and
+	// the only one available on a path with no place to put a diagnostic.
+	struct theme_override {
+		std::string name;
+		leshper::style base{};
+		bool has_base = false;
+		std::string last;
+		bool present = false;
+	};
+	std::vector<theme_override> _theme_overrides;
+	// See `theme_specs_parsed`: the instrument for the once-per-change rule.
+	std::size_t _theme_parses = 0;
+
 	leshper::registry* _registry = nullptr;
 	shell_side* _shell = nullptr;
 	// The executing shell's own door, stamped on every token the shell reactor is
 	// given, and the flag raised around the two calls that write shell state.
 	// Both arrive with the shell at `attach_shell`.
 	const leshper::host* _shell_host = nullptr;
+	// The loop's OWN read of the shell (#216) - the theme's variables, resolved on
+	// the render path. Borrowed, null until `attach_shell` says otherwise, and read
+	// only from `render`, which is outside `execute` and `port_call` by
+	// construction and therefore inside ADR-0011's window.
+	const shell_knowledge* _shell_knowledge = nullptr;
 	// THE TRIPWIRE, AND THE LOOP ALWAYS HAS ONE. `_own_executing` when nothing
 	// attached its own, exactly as `_own_signals` backs `_signals` - which is what
 	// lets every raise be unconditional and `scope` take a reference (#211 §1.7).

@@ -285,6 +285,46 @@ TEST(LeshperDecorationTheme, SyncIsIncrementalAndABindingSurvivesIt) {
 	EXPECT_TRUE(table.knows(second));
 }
 
+TEST(LeshperDecorationTheme, UnbindTakesTheRowBackToUnknownAndABindRetakesIt) {
+	// #216's half of the seam. `bind`'s inverse cannot be "bind the default pen",
+	// because a name the default table has no row for HAS no default pen - what it
+	// has is this file's degradation, and an override that goes away has to be
+	// able to get back to it. So the row goes to UNKNOWN, `over` hands the under
+	// pen back, and the id is bindable again from there.
+	registry reg;
+	std::uint32_t mine = 0;
+	ASSERT_EQ(lesh_style_intern(&reg, "rainbow.sparkle", &mine), LESH_OK);
+	style_table table;
+	table.sync(reg.styles);
+	ASSERT_FALSE(table.knows(mine));
+
+	table.bind(mine, RED);
+	ASSERT_TRUE(table.knows(mine));
+	ASSERT_EQ(table.over(mine, BLUE), RED);
+
+	table.unbind(mine);
+	EXPECT_FALSE(table.knows(mine));
+	EXPECT_EQ(table.over(mine, BLUE), BLUE) << "an unbound row did not degrade";
+
+	// AND `sync` DOES NOT PUT IT BACK, which is the property the loop's overlay
+	// leans on: `sync` never revisits an id below `_synced`, so the side that took
+	// the row away is the side that owns restoring it. A `sync` that re-decided
+	// here would undo an `unset` on the very next repaint.
+	table.sync(reg.styles);
+	EXPECT_FALSE(table.knows(mine));
+
+	table.bind(mine, BLUE);
+	EXPECT_TRUE(table.knows(mine));
+	EXPECT_EQ(table.over(mine, RED), BLUE);
+
+	// An id no row was ever minted for is already unknown, and asking to unbind it
+	// mints none - there is nothing to say and nothing past the end is written.
+	const std::size_t was = table.size();
+	table.unbind(9999);
+	EXPECT_EQ(table.size(), was);
+	EXPECT_EQ(table.over(9999, RED), RED);
+}
+
 // ===========================================================================
 // The paint (layout.cpp)
 // ===========================================================================

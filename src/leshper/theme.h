@@ -10,6 +10,15 @@
 // configuration, no ticket has decided a user-facing theme table, and what is
 // here is the DEFAULT that a real one replaces by replacing one array.
 //
+// AND STAGE 2 ARRIVED WITHOUT MOVING THIS LINE (#216). The user's overrides are
+// shell variables - `LESH_COLOR_KEYWORD=blue`, read live through the host's
+// `shell_knowledge` - and a variable name is shell vocabulary, which `lesh_leshper`
+// (substrate and nothing else) cannot say. So the configuration lives in the
+// loop, one derived name per interned id, and everything it needs from this file
+// is `find_default_style` to know what it is overriding and `bind`/`unbind` to
+// say so. The default table below is still the default and still the whole of
+// what leshper decides.
+//
 // WHY ITS OWN HEADER, and not `registry.{h,cpp}` beside the interning. The
 // interning is an ABI service - a binding asks for an id by name and the
 // registry hands one back - and it lives in a header that drags `abi.h`,
@@ -152,6 +161,27 @@ public:
 	void bind(std::uint32_t id, style pen) {
 		grow(id);
 		_pens[id] = entry{pen, true};
+	}
+
+	// The inverse, and the row goes back to UNKNOWN rather than to black (#216).
+	//
+	// `bind`'s opposite is not "bind the default pen" - a name the default table
+	// has no row for has no default pen, and the honest state for it is the one
+	// the file header describes: an id this table does not know leaves the pen it
+	// was asked to paint over exactly as it was. `unset LESH_COLOR_RAINBOW_SPARKLE`
+	// has to be able to get back to that, and only this can say it.
+	//
+	// IT DOES NOT UNDO `sync`, deliberately. `sync` never revisits an id below
+	// `_synced`, so an unbound row stays unbound however many times the render
+	// path re-syncs - which is correct, because the side that took the row away is
+	// the side that owns putting it back. In this tree that side is the loop's
+	// variable overlay, which holds each id's default beside the derived name and
+	// re-binds it when the override goes away.
+	//
+	// An id past the end was never bound and needs no row minted to say so.
+	void unbind(std::uint32_t id) noexcept {
+		if (id < _pens.size())
+			_pens[id] = entry{};
 	}
 
 	// Binds every id the registry has interned and this table has not seen yet,

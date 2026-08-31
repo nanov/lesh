@@ -623,7 +623,14 @@ session::session(runtime::shell_state& state, buffer_pool& pool,
 	// THE SHELL, AND WHAT IT KNOWS, AND THE TRIPWIRE, in one call (#201). All
 	// three used to be `shell_actor`'s constructor arguments; the loop is what
 	// calls `execute` and `port_call` now, so the loop is what holds them.
-	_loop.attach_shell(*this, &_host, &_executing);
+	//
+	// AND A FOURTH SINCE #216: the same knowledge, handed to the LOOP ITSELF and
+	// not only stamped on reactor tokens through `_host`. The theme's
+	// `LESH_COLOR_*` overrides are resolved in `render`, which is the loop's own
+	// code with no token in hand, and this is the only route it has to the shell's
+	// variables. One object either way - `_host` reads through `_knowledge` too -
+	// which is what stops a reactor and the repaint from ever seeing two shells.
+	_loop.attach_shell(*this, &_host, &_executing, &_knowledge);
 	// AND THE OTHER DIRECTION (#208): what the RUNTIME may ask of the host. One
 	// pointer, never null, reset to the static no-op in every forked child by
 	// `enter_subshell` - so a `( )`, a `$( )` and a non-exec pipeline stage each
@@ -659,6 +666,9 @@ session::session(runtime::shell_state& state, buffer_pool& pool,
 	// the same host.
 	LESH_ASSERT(_loop.shell_host() == &_host);
 	LESH_ASSERT(context.actions().host == &_host);
+	// And #216's, on the same terms: the repaint's read of `LESH_COLOR_*` reaches
+	// this session's own state and not a default-constructed nothing.
+	LESH_ASSERT(_loop.shell_knowledge_read() == &_knowledge);
 
 	// THE FIRST PAINT, and it needs saying here or the first prompt of every
 	// session is the wrong one. `options_for` seeded the loop's options from the

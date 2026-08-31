@@ -86,12 +86,24 @@ public:
 		return command_kind::unknown;
 	}
 
+	// One scalar variable of the shell's own table (#216). One line, because that
+	// is all the door ever was.
+	[[nodiscard]] bool variable(std::string_view name, std::string_view& out) const override {
+		assert_readable();
+		return _state->lookup(name, out);
+	}
+
 	// The SHELL's `$PATH` - the variable, not the environment. They part company
 	// the moment the line being typed is `PATH=/opt/bin` and the assignment has
 	// run, which is exactly the case #124 recorded `getenv` as getting wrong.
+	//
+	// SPELLED AS THE SPECIAL CASE IT ALWAYS WAS, since #216 gave the general read
+	// a name. What `path` still contributes over `variable("PATH", …)` is that the
+	// name is not the caller's to spell - a highlighter that asked for `Path` would
+	// classify every external unknown, silently, and there would be nothing in the
+	// type to catch it.
 	[[nodiscard]] bool path(std::string_view& out) const override {
-		assert_readable();
-		return _state->lookup(std::string_view{"PATH"}, out);
+		return variable(std::string_view{"PATH"}, out);
 	}
 
 	// The enumeration read (#139, spec 6.9). Copies, because the answer is about
