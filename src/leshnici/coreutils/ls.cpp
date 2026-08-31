@@ -16,6 +16,7 @@
 #include <ctime>
 #include <deque>
 #include <dirent.h>
+#include <fnmatch.h>
 #include <grp.h>
 #include <pwd.h>
 #include <string>
@@ -26,7 +27,18 @@
 #include <unistd.h>
 #include <vector>
 
-// POSIX XCU `ls`, WHOLE (#180).
+// POSIX XCU `ls`, WHOLE (#180), plus coreutils' long spellings, selection
+// patterns and layout knobs (#219 - #181's first sub-ticket).
+//
+// #219 ADDED: every long name coreutils gives a letter this file already had,
+// the long-only rows `--format=WORD`, `--time=WORD`, `--indicator-style=WORD`,
+// `--file-type`, `--no-group`, `--hide=PAT`, `--zero` and
+// `--dereference-command-line-symlink-to-dir`, the selection pair
+// `-B`/`-I PAT`, and the layout pair `-w COLS`/`-T COLS`. What it did NOT add is
+// the rest of #181's table - `--sort=WORD` (3/7), the size flags (2/7), the
+// quoting styles (4/7), `--time=birth` and `--time-style` (5/7) and the colour
+// (6/7) - and where an absence is visible from here it is argued where it
+// happens rather than left to be discovered.
 //
 // What #165 shipped was `-a -l -1`, a byte-order sort and a space-wrapped
 // listing that was not anybody's column layout. That was the right first move
@@ -126,10 +138,13 @@ enum class time_field : std::uint8_t {
 	accessed,  // -u
 };
 
+// `--indicator-style=WORD`, in coreutils' own order, which is also an order of
+// increasing appetite: each style marks everything the one before it does.
 enum class indicator : std::uint8_t {
 	none,
-	slash,     // -p
-	classify,  // -F
+	slash,      // -p, --indicator-style=slash
+	file_type,  // --file-type, --indicator-style=file-type: -F without the `*`
+	classify,   // -F, --classify, --indicator-style=classify
 };
 
 // `-L`, `-H`, and the default that is neither.
@@ -149,9 +164,17 @@ enum class follow : std::uint8_t {
 };
 
 // `-q`, whose POSIX default is on when the output is a terminal.
+//
+// `literal` IS `--zero`'s, and today only `--zero`'s: coreutils' ZERO_OPTION
+// writes `hide_control_chars_opt = false` outright rather than leaving it
+// undecided, so `ls --zero` at a terminal prints a control byte as itself while
+// `ls --zero -q` - the `-q` LATER, and this is an ordinary last-one-wins group -
+// puts the `?` back. #181's ticket 4/7 owns `-N`/`--literal` and the rest of
+// `--quoting-style`, which land in this same field.
 enum class quoting : std::uint8_t {
 	undecided,
 	question_marks,  // -q
+	literal,         // --zero
 };
 
 struct ls_opts {
@@ -178,7 +201,71 @@ struct ls_opts {
 	bool inode = false;           // -i
 	bool blocks = false;          // -s
 	bool kibibytes = false;       // -k
+	bool backups = false;         // -B: skip the names ending in `~`
+
+	// WHAT IS NOT LISTED, as views into argv. coreutils accumulates these into two
+	// linked lists it mallocs a node per pattern for; the pattern text is argv's
+	// either way, so a sink and a vector the lister already owns is the same
+	// bookkeeping without the allocations. `--hide` is the one `-a` and `-A` turn
+	// off, which is the whole reason the two lists are not one.
+	args::view_sink ignores{};  // -I, --ignore=PAT
+	args::view_sink hides{};    // --hide=PAT
+
+	// `-w`/`-T`, each with the bool that says the flag was there at all. A
+	// sentinel would not do for either: `-w 0` means NO LIMIT and `-T 0` means
+	// SPACES ONLY, so zero is an answer rather than an absence.
+	std::size_t line_width = 0;
+	bool width_given = false;
+	std::size_t tab_stop = 0;
+	bool tab_given = false;
+
+	// `--zero`'s terminator. A `char` rather than a bool because it is what the
+	// printers write, and coreutils calls it `eolbyte` for the same reason.
+	char eol = '\n';
 };
+
+// ---------------------------------------------------------------------------
+// The words the long options spell their arguments with
+// ---------------------------------------------------------------------------
+//
+// coreutils' parallel arrays, as `args::word_choice` sets. The duplicates are
+// its own and are not redundancy: `verbose` and `long` are two spellings of one
+// format, and argmatch's ambiguity rule reads the VALUES, so `--format=l` is
+// `long` and `--time=a` is fine while `--time=c` is not. See args.h.
+
+constexpr std::array<args::word_choice, 7> kFormatWords{{
+	args::word("verbose", layout::long_form),
+	args::word("long", layout::long_form),
+	args::word("commas", layout::comma),
+	args::word("horizontal", layout::horizontal),
+	args::word("across", layout::horizontal),
+	args::word("vertical", layout::many_per_line),
+	args::word("single-column", layout::one_per_line),
+}};
+
+// BIRTH IS NOT HERE, and its absence is #181 ticket 5/7's to fill: coreutils
+// offers `birth` and `creation` for `st_birthtime`, which no field of `ls_opts`
+// can name yet. One visible consequence until then - `--time=c` is UNAMBIGUOUS
+// here and ambiguous in coreutils, because `creation` is the other word that
+// begins with a `c`. It becomes ambiguous the moment the two words arrive, which
+// is the right shape of divergence: a spelling that is accepted now and refused
+// later, never a spelling that quietly means the wrong time.
+constexpr std::array<args::word_choice, 7> kTimeWords{{
+	args::word("atime", time_field::accessed),
+	args::word("access", time_field::accessed),
+	args::word("use", time_field::accessed),
+	args::word("ctime", time_field::changed),
+	args::word("status", time_field::changed),
+	args::word("mtime", time_field::modified),
+	args::word("modification", time_field::modified),
+}};
+
+constexpr std::array<args::word_choice, 4> kIndicatorWords{{
+	args::word("none", indicator::none),
+	args::word("slash", indicator::slash),
+	args::word("file-type", indicator::file_type),
+	args::word("classify", indicator::classify),
+}};
 
 // THE TABLE, in POSIX's own order so it can be read against XCU `ls` line by
 // line. Three shapes appear in it and they are worth naming:
@@ -202,27 +289,46 @@ struct ls_opts {
 // not as a rearrangement of it. It is deliberately ABSENT today: `-G` is not in
 // XCU, and guessing which flavour it is would be the one decision this file has
 // no standard to appeal to.
+//
+// THE LONG NAMES ARE COREUTILS' OWN (#219), taken from its `long_options[]` and
+// not invented: a letter gets the name coreutils gives it or no name at all, so
+// `-p` has none (coreutils spells it `--indicator-style=slash`) and neither do
+// `-C -S -c -f -g -l -m -o -t -u -x -1`. Four rows are LONG-ONLY, exactly as
+// coreutils declares them - `--format`, `--time`, `--indicator-style`, `--hide`,
+// `--file-type`, `--no-group`, `--zero` and
+// `--dereference-command-line-symlink-to-dir` have no short spelling, and
+// inventing one would be a letter `ls` could never take back. `--no-group` is
+// coreutils' `-G`, which is DELIBERATELY ABSENT here for the reason above, so
+// the behaviour arrives under its name and the letter waits for #181's flavour
+// decision.
 constexpr auto kLs = args::spec<ls_opts>(
-	args::option{'A', args::field<&ls_opts::visibility>, dot_files::almost_all}
+	args::option{'A', "almost-all", args::field<&ls_opts::visibility>, dot_files::almost_all}
 		.help("list all entries except `.` and `..`"),
+	args::option{'B', "ignore-backups", args::field<&ls_opts::backups>}
+		.help("do not list the names ending in `~`"),
 	args::option{'C', args::field<&ls_opts::shape>, layout::many_per_line}
 		.also(args::field<&ls_opts::one_last>, false)
 		.help("write multi-column output, filling the columns downwards"),
-	args::option{'F', args::field<&ls_opts::marks>, indicator::classify}
+	args::option{'F', "classify", args::field<&ls_opts::marks>, indicator::classify}
 		.help("append `/`, `*`, `@`, `|` or `=` to name a file's type"),
-	args::option{'H', args::field<&ls_opts::links>, follow::operands}
+	args::option{'H', "dereference-command-line", args::field<&ls_opts::links>, follow::operands}
 		.help("follow a symbolic link named as an operand"),
-	args::option{'L', args::field<&ls_opts::links>, follow::always}
+	args::option{'I', "ignore", args::field<&ls_opts::ignores>, args::value("PATTERN")}
+		.help("do not list any name matching the shell pattern"),
+	args::option{'L', "dereference", args::field<&ls_opts::links>, follow::always}
 		.help("follow every symbolic link"),
-	args::option{'R', args::field<&ls_opts::recursive>}
+	args::option{'R', "recursive", args::field<&ls_opts::recursive>}
 		.help("list every subdirectory encountered, recursively"),
 	args::option{'S', args::field<&ls_opts::sort_by>, ordering::size}
 		.help("sort by size, largest first"),
-	args::option{'a', args::field<&ls_opts::visibility>, dot_files::all}
+	args::option{'T', "tabsize", args::field<&ls_opts::tab_stop>, args::value("COLS")}
+		.also(args::field<&ls_opts::tab_given>)
+		.help("assume a tab stop every COLS columns rather than every 8"),
+	args::option{'a', "all", args::field<&ls_opts::visibility>, dot_files::all}
 		.help("list entries whose names begin with a dot"),
 	args::option{'c', args::field<&ls_opts::clock>, time_field::changed}
 		.help("use the status change time for sorting and for the long format"),
-	args::option{'d', args::field<&ls_opts::immediate_dirs>}
+	args::option{'d', "directory", args::field<&ls_opts::immediate_dirs>}
 		.help("list a directory operand itself rather than its contents"),
 	args::option{'f', args::field<&ls_opts::sort_by>, ordering::none}
 		.also(args::field<&ls_opts::visibility>, dot_files::all)
@@ -230,9 +336,9 @@ constexpr auto kLs = args::spec<ls_opts>(
 	args::option{'g', args::field<&ls_opts::shape>, layout::long_form}
 		.also(args::field<&ls_opts::no_owner>)
 		.help("the long format without the owner column"),
-	args::option{'i', args::field<&ls_opts::inode>}
+	args::option{'i', "inode", args::field<&ls_opts::inode>}
 		.help("write each file's serial number"),
-	args::option{'k', args::field<&ls_opts::kibibytes>}
+	args::option{'k', "kibibytes", args::field<&ls_opts::kibibytes>}
 		.help("count blocks in 1024 bytes rather than 512"),
 	args::option{'l', args::field<&ls_opts::shape>, layout::long_form}
 		.also(args::field<&ls_opts::one_last>, false)
@@ -240,7 +346,7 @@ constexpr auto kLs = args::spec<ls_opts>(
 	args::option{'m', args::field<&ls_opts::shape>, layout::comma}
 		.also(args::field<&ls_opts::one_last>, false)
 		.help("write the names as a comma-separated list"),
-	args::option{'n', args::field<&ls_opts::shape>, layout::long_form}
+	args::option{'n', "numeric-uid-gid", args::field<&ls_opts::shape>, layout::long_form}
 		.also(args::field<&ls_opts::numeric_ids>)
 		.help("the long format with numeric user and group ids"),
 	args::option{'o', args::field<&ls_opts::shape>, layout::long_form}
@@ -248,21 +354,53 @@ constexpr auto kLs = args::spec<ls_opts>(
 		.help("the long format without the group column"),
 	args::option{'p', args::field<&ls_opts::marks>, indicator::slash}
 		.help("append `/` to a directory's name"),
-	args::option{'q', args::field<&ls_opts::quotes>, quoting::question_marks}
+	args::option{'q', "hide-control-chars", args::field<&ls_opts::quotes>,
+	             quoting::question_marks}
 		.help("write a `?` for each control character in a name"),
-	args::option{'r', args::field<&ls_opts::reverse>}
+	args::option{'r', "reverse", args::field<&ls_opts::reverse>}
 		.help("reverse whichever order is in force"),
-	args::option{'s', args::field<&ls_opts::blocks>}
+	args::option{'s', "size", args::field<&ls_opts::blocks>}
 		.help("write the number of blocks each file uses"),
 	args::option{'t', args::field<&ls_opts::sort_by>, ordering::time}
 		.help("sort by time, newest first"),
 	args::option{'u', args::field<&ls_opts::clock>, time_field::accessed}
 		.help("use the access time for sorting and for the long format"),
+	args::option{'w', "width", args::field<&ls_opts::line_width>, args::value("COLS")}
+		.also(args::field<&ls_opts::width_given>)
+		.help("assume the output is COLS columns wide; 0 is no limit"),
 	args::option{'x', args::field<&ls_opts::shape>, layout::horizontal}
 		.also(args::field<&ls_opts::one_last>, false)
 		.help("write multi-column output, filling the rows across"),
 	args::option{'1', args::field<&ls_opts::one_last>}
-		.help("write one name per line"));
+		.help("write one name per line"),
+	// --- the long-only rows -------------------------------------------------
+	args::option{'\0', "dereference-command-line-symlink-to-dir",
+	             args::field<&ls_opts::links>, follow::operand_directories}
+		.help("follow an operand symlink only where it names a directory"),
+	args::option{'\0', "file-type", args::field<&ls_opts::marks>, indicator::file_type}
+		.help("append an indicator, but never the `*` that -F puts on an executable"),
+	args::option{'\0', "format", args::field<&ls_opts::shape>, args::from_words(kFormatWords)}
+		.also(args::field<&ls_opts::one_last>, false)
+		.help("across, commas, horizontal, long, single-column, verbose or vertical"),
+	args::option{'\0', "hide", args::field<&ls_opts::hides>, args::value("PATTERN")}
+		.help("like --ignore, except that -a or -A turns it off again"),
+	args::option{'\0', "indicator-style", args::field<&ls_opts::marks>,
+	             args::from_words(kIndicatorWords)}
+		.help("none, slash, file-type or classify"),
+	args::option{'\0', "no-group", args::field<&ls_opts::no_group>}
+		.help("leave the group column out of the long format"),
+	args::option{'\0', "time", args::field<&ls_opts::clock>, args::from_words(kTimeWords)}
+		.help("access, atime, ctime, modification, mtime, status or use"),
+	// `--zero` IS THREE FACTS, which is why args grew a second companion (#219).
+	// coreutils' ZERO_OPTION sets the terminator, applies `-1`'s rule verbatim -
+	// "one per line unless the format is already long" - and turns the `?`
+	// substitution off; the two it does not do here are the colour and the
+	// quoting style #181's tickets 6/7 and 4/7 own. Each is an ordinary store, so
+	// a later `-C`, `-l` or `-q` takes its own fact back and leaves the others.
+	args::option{'\0', "zero", args::field<&ls_opts::eol>, '\0'}
+		.also(args::field<&ls_opts::one_last>, true)
+		.also(args::field<&ls_opts::quotes>, quoting::literal)
+		.help("end each output line with NUL rather than a newline"));
 
 // ---------------------------------------------------------------------------
 // An entry
@@ -459,6 +597,11 @@ inline constexpr std::uintmax_t kStatBlockSize = 512;
 // `/ * @ | =`, or nothing. coreutils' `get_type_indicator`, with the Solaris door
 // dropped and with the stat always present - a format that asks for an indicator
 // is a format that made `stat` necessary, which `needs_stat` below guarantees.
+//
+// THE FOUR STYLES FALL OUT OF TWO TESTS and not out of a switch: the `*` is
+// `classify`'s alone, which is the whole of what `--file-type` takes away, and
+// everything past the `/` is what `slash` stops at. So `file_type` needed no case
+// of its own - it is the path neither test diverts.
 [[nodiscard]] char type_indicator(indicator style, bool stat_ok, mode_t mode) noexcept {
 	if (style == indicator::none || !stat_ok)
 		return '\0';
@@ -532,9 +675,30 @@ struct pending_directory {
 	bool command_line = false;
 };
 
+// THE TWO PATTERN LISTS, owned by the caller so the sinks in `ls_opts` have
+// somewhere to point while `args::parse_into` runs - the parse happens before
+// there is a lister, and a sink into a member of an object that does not exist
+// yet is not a sink.
+//
+// THE PATTERNS ARE ARGV, never copies. Every one of them is either a word of the
+// command line (NUL-terminated by the kernel, which is what lets `fnmatch` take
+// `.data()` straight) or one of `-B`'s two literals.
+struct pattern_lists {
+	std::vector<std::string_view> ignores;
+	std::vector<std::string_view> hides;
+
+	static void push(void* context, std::string_view text) {
+		static_cast<std::vector<std::string_view>*>(context)->push_back(text);
+	}
+
+	[[nodiscard]] args::view_sink ignore_sink() { return {&push, &ignores}; }
+	[[nodiscard]] args::view_sink hide_sink() { return {&push, &hides}; }
+};
+
 class lister {
 public:
-	lister(runtime::shell_state& state, const ls_opts& opts) : _opts{opts} {
+	lister(runtime::shell_state& state, const ls_opts& opts, pattern_lists& patterns)
+		: _opts{opts}, _patterns{patterns} {
 		resolve(state);
 	}
 
@@ -544,9 +708,11 @@ private:
 	// --- resolution ---------------------------------------------------------
 	void resolve(runtime::shell_state& state);
 	[[nodiscard]] std::size_t terminal_width(runtime::shell_state& state) const;
+	[[nodiscard]] std::size_t tab_stop(runtime::shell_state& state) const;
 
 	// --- gathering ----------------------------------------------------------
 	[[nodiscard]] bool needs_stat() const noexcept;
+	[[nodiscard]] bool ignored(const char* name) const noexcept;
 	void gobble(std::string_view name, const char* full_path, bool command_line);
 	void measure(fileinfo& f);
 	[[nodiscard]] std::string_view name_of(const fileinfo& f) const noexcept {
@@ -564,9 +730,10 @@ private:
 	void print_one_per_line();
 	void print_many_per_line();
 	void print_horizontal();
-	void print_with_commas();
+	void print_with_separator(char separator);
 	void print_long();
 	void print_name(const fileinfo& f, bool padded_frills);
+	void indent_to(std::size_t from, std::size_t to) const;
 	[[nodiscard]] std::size_t entry_width(const fileinfo& f, bool padded_frills) const;
 	[[nodiscard]] std::size_t calculate_columns(bool by_columns);
 	void measure_frills();
@@ -580,11 +747,18 @@ private:
 	void failure(bool command_line, const char* what, const char* path, int error_number);
 
 	ls_opts _opts;
+	pattern_lists& _patterns;
 	layout _shape = layout::one_per_line;
 	bool _hide_control = false;
 	bool _headers = false;
 	bool _wrote_a_block = false;
+	// ZERO IS NO LIMIT, which is coreutils' own sentinel rather than a saving on a
+	// second field: `-w 0` says the output line has no length to fit inside, and
+	// every reader of this - the column solver and the separator printer - has a
+	// branch for it already.
 	std::size_t _line_width = 80;
+	std::size_t _tab_stop = 8;
+	char _eol = '\n';
 	std::uintmax_t _block_unit = kStatBlockSize;
 	std::time_t _now = 0;
 	int _status = 0;
@@ -641,6 +815,25 @@ std::size_t lister::terminal_width(runtime::shell_state& state) const {
 	return width;
 }
 
+// WHAT A TAB IS WORTH: `-T`, then `$TABSIZE`, then 8. coreutils' order, and the
+// variable is read off the SHELL for the same reason `$COLUMNS` is one function
+// up - it is the shell's own, and this runs inside the shell that owns it.
+//
+// A VALUE THAT IS NOT A NUMBER IS IGNORED, quietly. coreutils diagnoses it; this
+// does not, for the reason `terminal_width` gives about COLUMNS, and the two
+// have to answer the same way or the pair reads as an accident.
+std::size_t lister::tab_stop(runtime::shell_state& state) const {
+	if (_opts.tab_given)
+		return _opts.tab_stop;
+	std::string_view value;
+	if (state.lookup("TABSIZE", value)) {
+		const numeric_result read = parse_integer(value, numeric_site::terminal_columns);
+		if (read.status == numeric_parse::ok && read.value >= 0)
+			return static_cast<std::size_t>(read.value);
+	}
+	return 8;
+}
+
 // Everything the parse could not decide on its own.
 void lister::resolve(runtime::shell_state& state) {
 	const bool a_terminal = ::isatty(STDOUT_FILENO) != 0;
@@ -657,8 +850,10 @@ void lister::resolve(runtime::shell_state& state) {
 	}
 
 	// `-q` is on by default at a terminal, per POSIX, and off into a pipe - where
-	// a `?` would corrupt the very name a script is about to act on.
-	_hide_control = _opts.quotes == quoting::question_marks || a_terminal;
+	// a `?` would corrupt the very name a script is about to act on. `--zero`
+	// writes the third state and turns it off at a terminal too.
+	_hide_control = _opts.quotes == quoting::question_marks ||
+	                (_opts.quotes == quoting::undecided && a_terminal);
 
 	if (_opts.links == follow::undecided) {
 		// coreutils' rule: a listing that describes the LINK does not follow it.
@@ -668,9 +863,23 @@ void lister::resolve(runtime::shell_state& state) {
 		                  : follow::operand_directories;
 	}
 
-	_line_width = terminal_width(state);
+	// `-w` BEATS BOTH THE TERMINAL AND THE VARIABLE, which is coreutils' order:
+	// `width_opt` is consulted first and the environment is only asked when the
+	// flag was absent. Zero is a real answer here and means no limit.
+	_line_width = _opts.width_given ? _opts.line_width : terminal_width(state);
+	_tab_stop = tab_stop(state);
+	_eol = _opts.eol;
 	_block_unit = _opts.kibibytes ? 1024 : kStatBlockSize;
 	_now = std::time(nullptr);
+
+	// `-B` IS TWO PATTERNS AND NOT A FLAG, which is coreutils' own implementation
+	// (`add_ignore_pattern ("*~"); add_ignore_pattern (".*~");`) and matters for
+	// one visible reason: they go on the IGNORE list, which `-a` does not turn
+	// off, so `ls -aB` shows `.hidden` and still hides `.hidden~`.
+	if (_opts.backups) {
+		_patterns.ignores.emplace_back("*~");
+		_patterns.ignores.emplace_back(".*~");
+	}
 
 	// The long format's columns, in POSIX's order. #183 replaces this function
 	// body with its own selection and nothing else in the printer moves.
@@ -698,6 +907,42 @@ bool lister::needs_stat() const noexcept {
 	return _shape == layout::long_form || _opts.inode || _opts.blocks ||
 	       _opts.marks != indicator::none || _opts.recursive || _opts.immediate_dirs ||
 	       _opts.sort_by == ordering::time || _opts.sort_by == ordering::size;
+}
+
+// coreutils' `file_ignored`, and the three tests are three different rules that
+// only look like one (#219).
+//
+// IT IS ASKED ONLY OF A NAME `readdir` HANDED OVER. An OPERAND is never ignored -
+// `ls -I '*' foo` lists `foo`, because the person named it - which is why this is
+// called from the directory loop and not from `gobble`.
+//
+// THE DOT RULE FIRST, and `name[1 + (name[1] == '.')]` is coreutils' own trick
+// for "is this exactly `.` or `..`": look one past the dot, and one further when
+// that is another dot, and the name is one of the two iff what is there is the
+// terminator. It is safe on a one-byte name because the terminator stops the
+// second index from ever being read past.
+//
+// `--hide` IS THE ONE `-a` AND `-A` TURN OFF, and `--ignore` is the one they do
+// not. That is the whole difference between the two lists and the reason there
+// are two.
+//
+// `fnmatch` PER ENTRY IS PAID ONLY WHERE A PATTERN WAS GIVEN: both vectors are
+// empty on an ordinary `ls`, so this costs the two `empty()` loops that do not
+// run. FNM_PERIOD is coreutils' flag and matters - it stops `*` from matching a
+// leading dot, so `--ignore='*'` still leaves `.` and `..` to the dot rule.
+bool lister::ignored(const char* name) const noexcept {
+	const auto matches = [name](const std::vector<std::string_view>& patterns) {
+		for (const std::string_view pattern : patterns)
+			if (::fnmatch(pattern.data(), name, FNM_PERIOD) == 0)
+				return true;
+		return false;
+	};
+	if (_opts.visibility != dot_files::all && name[0] == '.' &&
+	    (_opts.visibility == dot_files::hidden || name[1 + (name[1] == '.')] == '\0'))
+		return true;
+	if (_opts.visibility == dot_files::hidden && matches(_patterns.hides))
+		return true;
+	return matches(_patterns.ignores);
 }
 
 void lister::failure(bool command_line, const char* what, const char* path, int error_number) {
@@ -968,7 +1213,37 @@ void lister::print_name(const fileinfo& f, bool padded_frills) {
 void lister::print_one_per_line() {
 	for (const fileinfo& f : _files) {
 		print_name(f, /*padded_frills=*/true);
-		std::fputc('\n', stdout);
+		std::fputc(_eol, stdout);
+	}
+}
+
+// coreutils' `indent`, and the whole of what `-T` buys (#219).
+//
+// A TAB IS EMITTED WHERE IT LANDS NO FURTHER THAN THE TARGET, which is what
+// `to / tabsize > (from + 1) / tabsize` says: there is a tab stop strictly after
+// the current column and no later than `to`, so jumping to it is both shorter
+// than the spaces and lands where the spaces would have. Everything else is a
+// space, one at a time, and a `tabsize` of 0 - `-T 0` - is all spaces by
+// construction rather than by a second branch.
+//
+// WHY THE POSITIONS ARE ABSOLUTE. A tab goes to the next multiple of the tab
+// size counted from the START OF THE LINE, so a padder that knew only "eight
+// more columns" could not decide anything; every caller therefore carries the
+// running `pos` that coreutils' printers carry, and passes `pos + width` and
+// `pos + slot_width`.
+//
+// IT ALLOCATES NOTHING, which is not an accident of this being small: the
+// alternative shape - build the padding into a string and write it - is the one
+// thing the print path may not do.
+void lister::indent_to(std::size_t from, std::size_t to) const {
+	while (from < to) {
+		if (_tab_stop != 0 && to / _tab_stop > (from + 1) / _tab_stop) {
+			std::fputc('\t', stdout);
+			from += _tab_stop - from % _tab_stop;
+		} else {
+			std::fputc(' ', stdout);
+			++from;
+		}
 	}
 }
 
@@ -991,14 +1266,36 @@ std::size_t lister::calculate_columns(bool by_columns) {
 	// hold a one-character name and its two-space gutter.
 	constexpr std::size_t kMinColumnWidth = 3;
 	const std::size_t entries = _files.size();
-	const std::size_t max_cols = std::max<std::size_t>(
-		1, std::min(_line_width / kMinColumnWidth, entries));
+
+	// THE CANDIDATE CEILING IS coreutils' `max_idx`, ROUNDING UP, and the rounding
+	// is load-bearing rather than tidy: the LAST column carries no gutter, so a
+	// width of 4 really does hold two one-character names (`a  c`) even though
+	// 4 / 3 is 1. #180 truncated here and answered one column where `/bin/ls`
+	// answers two, and one column fewer than `ls -x -w 8` gives - both measured
+	// against the GNU coreutils 9.11 on this machine, which is what `-w` has to
+	// reproduce (#219).
+	//
+	// A CEILING OF ZERO IS NO CEILING. `-w 0` says the line has no length to fit
+	// inside, and `print_block` sends `-C` and `-x` to the separator printer
+	// before they ever reach here - but the `0 <` guard is coreutils' and is kept,
+	// so this function is correct on its own terms.
+	const std::size_t max_idx = _line_width / kMinColumnWidth +
+	                            (_line_width % kMinColumnWidth != 0 ? 1 : 0);
+	const std::size_t max_cols =
+		(max_idx != 0 && max_idx < entries) ? max_idx : std::max<std::size_t>(entries, 1);
 	_max_cols = max_cols;
 
 	// EVERY COLUMN STARTS AT THE MINIMUM, which is coreutils' `init_column_info`
 	// and not an optimisation: a candidate's line length has to include the
 	// gutters of the columns no entry has widened yet, or a layout that only just
 	// fits would be accepted and then overflow.
+	//
+	// THE LAST COLUMN IS COUNTED AT THE MINIMUM TOO, gutter and all, even though
+	// nothing is ever written in that gutter. It looks like an off-by-two and it
+	// is 9.11's; coreutils' master has since changed the pair to `i * 3 + 1` with
+	// a final column of 1, which moves the width at which a layout is accepted by
+	// two. The shipped `ls` is what a person here can hold this against, so this
+	// is 9.11's arithmetic - the same choice the comma printer's wrap makes.
 	_column_widths.assign(max_cols * max_cols, kMinColumnWidth);
 	_line_lengths.assign(max_cols, 0);
 	_fits.assign(max_cols, true);
@@ -1019,7 +1316,12 @@ std::size_t lister::calculate_columns(bool by_columns) {
 			if (held < needed) {
 				_line_lengths[i] += needed - held;
 				held = needed;
-				_fits[i] = _line_lengths[i] <= _line_width;
+				// STRICTLY LESS, which is 9.11's `line_len < line_length` and not
+				// the `<=` #180 wrote: the running length already counts the last
+				// column's unused gutter, so the comparison that goes with it is the
+				// strict one. The pair moves the switch-over width by two and is the
+				// difference between reproducing `/bin/ls -w N` and nearly doing so.
+				_fits[i] = _line_lengths[i] < _line_width;
 			}
 		}
 	}
@@ -1039,6 +1341,10 @@ void lister::print_many_per_line() {
 	for (std::size_t row = 0; row < rows; ++row) {
 		std::size_t col = 0;
 		std::size_t index = row;
+		// THE RUNNING COLUMN, which `-T` is the whole reason for: a tab jumps to
+		// the next stop counted from the start of the LINE, so the padder has to be
+		// told where on the line it is and not just how far it has to go.
+		std::size_t pos = 0;
 		for (;;) {
 			const fileinfo& f = _files[index];
 			const std::size_t width = entry_width(f, /*padded_frills=*/true);
@@ -1051,10 +1357,10 @@ void lister::print_many_per_line() {
 			index += rows;
 			if (index >= entries)
 				break;
-			for (std::size_t pad = width; pad < slot_width; ++pad)
-				std::fputc(' ', stdout);
+			indent_to(pos + width, pos + slot_width);
+			pos += slot_width;
 		}
-		std::fputc('\n', stdout);
+		std::fputc(_eol, stdout);
 	}
 }
 
@@ -1063,43 +1369,67 @@ void lister::print_horizontal() {
 	const std::size_t cols = calculate_columns(/*by_columns=*/false);
 	const std::size_t base = (cols - 1) * _max_cols;
 
+	std::size_t pos = 0;
 	for (std::size_t index = 0; index < entries; ++index) {
 		const std::size_t col = index % cols;
 		if (col == 0) {
 			if (index != 0)
-				std::fputc('\n', stdout);
+				std::fputc(_eol, stdout);
+			pos = 0;
 		} else {
 			const std::size_t previous = entry_width(_files[index - 1], /*padded_frills=*/true);
 			const std::size_t slot_width = _column_widths[base + col - 1];
-			for (std::size_t pad = previous; pad < slot_width; ++pad)
-				std::fputc(' ', stdout);
+			indent_to(pos + previous, pos + slot_width);
+			pos += slot_width;
 		}
 		print_name(_files[index], /*padded_frills=*/true);
 	}
-	std::fputc('\n', stdout);
+	std::fputc(_eol, stdout);
 }
 
-// `-m`: names separated by `, `, wrapped at the terminal's width. coreutils'
-// `print_with_separator`, whose one subtlety is that the wrap decision is made
-// BEFORE the comma is written, so a line never ends in a bare comma-space.
-void lister::print_with_commas() {
+// coreutils' `print_with_separator`, which is TWO formats rather than one.
+//
+// `-m` reaches it with a comma, and `-C`/`-x` reach it with a space when the
+// line has NO LENGTH - `ls -w 0 -C` is one row of everything, which is what the
+// unlimited width means and which no column solver could express. That is the
+// whole of what `line_length == 0` does to a listing, and it is why the two
+// callers share a printer instead of the comma one being special.
+//
+// THE WRAP IS DECIDED BEFORE THE SEPARATOR IS WRITTEN, so a line never ends in a
+// bare comma-space - and the entry is measured WITH the comma that would follow
+// it, which is where the third column in `pos + width + 2 <` comes from.
+//
+// THAT IS 9.11's ARITHMETIC AND NOT master's, MEASURED. coreutils' git master
+// spends the comma's column only on an entry that is not the last
+// (`sep == ',' && filesno < cwd_n_used - 1`), which changes exactly one case -
+// the final name on a line, at a width where it just fits. The `ls` this machine
+// ships is 9.11 and answers `ls -m -w 10 a b c d` as `a, b, c,` then `d`; the
+// refined rule would keep the `d`. #180 shipped 9.11's and it stays, because the
+// reference a person here can run is the one on their PATH.
+void lister::print_with_separator(char separator) {
+	const std::size_t entries = _files.size();
+	const bool padded = _shape != layout::comma;
 	std::size_t pos = 0;
-	for (std::size_t index = 0; index < _files.size(); ++index) {
+	for (std::size_t index = 0; index < entries; ++index) {
 		const fileinfo& f = _files[index];
-		const std::size_t width = entry_width(f, /*padded_frills=*/false);
+		// An unlimited line never wraps, so the width is never asked for - which
+		// is coreutils' own short-circuit and not an optimisation for its own sake.
+		const std::size_t width = _line_width != 0 ? entry_width(f, padded) : 0;
 		if (index != 0) {
-			if (pos + width + 2 < _line_width) {
+			if (_line_width == 0 || pos + width + 2 < _line_width) {
 				pos += 2;
-				std::fputs(", ", stdout);
+				std::fputc(separator, stdout);
+				std::fputc(' ', stdout);
 			} else {
 				pos = 0;
-				std::fputs(",\n", stdout);
+				std::fputc(separator, stdout);
+				std::fputc(_eol, stdout);
 			}
 		}
-		print_name(f, /*padded_frills=*/false);
+		print_name(f, padded);
 		pos += width;
 	}
-	std::fputc('\n', stdout);
+	std::fputc(_eol, stdout);
 }
 
 // The long format, driven by `_order`.
@@ -1236,7 +1566,7 @@ void lister::print_long() {
 				for (std::size_t pad = width; pad < _widths[index]; ++pad)
 					std::fputc(' ', stdout);
 		}
-		std::fputc('\n', stdout);
+		std::fputc(_eol, stdout);
 	}
 }
 
@@ -1245,16 +1575,36 @@ void lister::print_block(bool is_directory_listing) {
 	// POSIX'S `total` LINE, owed by a DIRECTORY listing in the long format or
 	// under `-s`, and never by the block of loose operands - which is coreutils'
 	// division too, and the reason `ls -l file` has no total to be wrong about.
+	//
+	// IT ENDS WITH THE LINE TERMINATOR and not with a newline: `ls --zero -s`
+	// writes `total 0\0`, because the total is a record of the listing like every
+	// other. The directory HEADER above is the one that keeps its newline, which
+	// is coreutils' `dired_outbyte ('\n')` and not an oversight - a header is not
+	// a record, and a `--zero` consumer splits on NULs to get names.
 	if (is_directory_listing && (_shape == layout::long_form || _opts.blocks))
-		std::printf("total %llu\n",
-		            static_cast<unsigned long long>(in_block_units(_total_blocks, _block_unit)));
+		std::printf("total %llu%c",
+		            static_cast<unsigned long long>(in_block_units(_total_blocks, _block_unit)),
+		            _eol);
 	if (_files.empty())
 		return;
 	switch (_shape) {
 	case layout::long_form: print_long(); break;
-	case layout::many_per_line: print_many_per_line(); break;
-	case layout::horizontal: print_horizontal(); break;
-	case layout::comma: print_with_commas(); break;
+	// A LINE WITH NO LENGTH HAS NO COLUMNS. `-w 0` turns `-C` and `-x` into one
+	// space-separated row, which is coreutils' `print_current_files` branching on
+	// `! line_length` and the only place the two formats stop disagreeing.
+	case layout::many_per_line:
+		if (_line_width == 0)
+			print_with_separator(' ');
+		else
+			print_many_per_line();
+		break;
+	case layout::horizontal:
+		if (_line_width == 0)
+			print_with_separator(' ');
+		else
+			print_horizontal();
+		break;
+	case layout::comma: print_with_separator(','); break;
 	case layout::one_per_line:
 	case layout::undecided: print_one_per_line(); break;
 	}
@@ -1354,9 +1704,9 @@ void lister::list_directory(const std::string& path, bool command_line) {
 		if (entry == nullptr)
 			break;
 		const std::string_view name{entry->d_name};
-		if (_opts.visibility == dot_files::hidden && !name.empty() && name.front() == '.')
-			continue;
-		if (_opts.visibility == dot_files::almost_all && (name == "." || name == ".."))
+		// `d_name` IS THE NUL-TERMINATED STRING the kernel handed over, so it goes
+		// to `fnmatch` as it stands and nothing is copied to ask the question.
+		if (ignored(entry->d_name))
 			continue;
 		_path.assign(path);
 		if (needs_slash)
@@ -1439,7 +1789,7 @@ int lister::run(char** operands) {
 
 } // namespace
 
-// `ls [-1AaCcdFfgHiklLmnopqRrSstux] [file...]`.
+// `ls [-1AaBCcdFfgHiIklLmnopqRrSstTwx] [--long-name...] [file...]`.
 //
 // THE OPERAND SPLIT IS POSIX'S: everything that is not a directory is listed
 // first as a block of its own, then each directory's contents, and a `name:`
@@ -1452,10 +1802,20 @@ int lister::run(char** operands) {
 // named something that is not there, and a 1 means the filesystem moved
 // underneath a command that was right.
 runtime::builtin_result builtin_ls(runtime::shell_state& state, char** argv) {
-	const auto parsed = args::parse(kLs, argv);
+	// `parse_into` RATHER THAN `parse`, because two of the rows write through a
+	// SINK and a sink has to point at something that already exists (#219).
+	// `--ignore` and `--hide` may each be given any number of times, so the
+	// patterns land in vectors this frame owns and the lister borrows; everything
+	// else about the parse is unchanged, including that nothing is copied.
+	pattern_lists patterns;
+	ls_opts opts;
+	opts.ignores = patterns.ignore_sink();
+	opts.hides = patterns.hide_sink();
+
+	const args::scan_result parsed = args::parse_into(kLs, argv, opts);
 	if (parsed.err)
 		return {runtime::report_option_error("ls", parsed.err)};
-	lister one{state, parsed.opts};
+	lister one{state, opts, patterns};
 	return {one.run(parsed.rest)};
 }
 

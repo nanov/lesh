@@ -199,6 +199,53 @@ constexpr multiplier kMultipliers[] = {
 	return text.size() == consumed && scale_by_power(value, base, m->power);
 }
 
+// ---------------------------------------------------------------------------
+// The WORD option-argument
+// ---------------------------------------------------------------------------
+
+// GNU'S `argmatch`, ported whole (#219), because `--format=comm` and
+// `--time=c` are the two halves of one rule and neither is guessable:
+//
+//   - AN EXACT MATCH WINS OUTRIGHT, even where it is also a prefix of something
+//     longer. Nothing in `ls`'s tables needs that today; argmatch does it, and a
+//     later table with `time` and `time-style` in it would.
+//   - OTHERWISE THE UNIQUE PREFIX WINS. `comm` names `commas` because no other
+//     word begins that way.
+//   - AMBIGUITY IS ABOUT VALUES, NOT COUNTS, and this is the half a reader
+//     invents wrongly. `--time=a` matches `atime`, `access` AND `use`... no,
+//     `atime` and `access`, two words meaning ONE time, so it is accepted.
+//     `--time=c` matches `ctime` and `creation`, two words meaning two different
+//     times, so it is refused. argmatch compares the candidates' VALUES with
+//     memcmp, which here means the row's baked bytes, and so does this.
+//
+// The bytes are compared over the FIELD's width rather than the whole baked
+// array: the tail past `width` is zero in every choice and comparing it would
+// cost the same and mean less.
+bool match_word(const option& row, std::string_view text, std::byte* at) noexcept {
+	std::size_t found = row.choice_count;
+	bool ambiguous = false;
+	for (std::size_t i = 0; i < row.choice_count; ++i) {
+		const std::string_view word{row.choices[i].word};
+		if (word.size() < text.size() ||
+		    (!text.empty() && std::memcmp(word.data(), text.data(), text.size()) != 0))
+			continue;
+		if (word.size() == text.size()) {
+			found = i;
+			ambiguous = false;
+			break;
+		}
+		if (found == row.choice_count)
+			found = i;
+		else if (std::memcmp(row.choices[found].value.data(), row.choices[i].value.data(),
+		                     row.width) != 0)
+			ambiguous = true;
+	}
+	if (found == row.choice_count || ambiguous)
+		return false;
+	std::memcpy(at, row.choices[found].value.data(), row.width);
+	return true;
+}
+
 void store_number(std::byte* at, std::uint64_t bits, std::uint8_t width) noexcept {
 	switch (width) {
 	case 1: store<std::uint8_t>(at, static_cast<std::uint8_t>(bits)); break;
@@ -240,8 +287,23 @@ error apply(const option& row, void* into, bool plus, const char* argument) noex
 	case setter::store_integral: {
 		std::uint64_t bits = 0;
 		if (!convert(std::string_view{argument}, row.width, row.is_signed, bits))
-			return error{error_kind::invalid_argument, row.letter};
+			return detail::failure(row, error_kind::invalid_argument);
 		store_number(at, bits, row.width);
+		break;
+	}
+	case setter::store_word:
+		if (!match_word(row, std::string_view{argument}, at))
+			return detail::failure(row, error_kind::invalid_argument);
+		break;
+	case setter::push_view: {
+		// A VIEW INTO argv, handed over rather than stored, so the second
+		// `--ignore=PAT` has somewhere to go and args still owns nothing. A row
+		// whose sink was never wired up drops the word on the floor rather than
+		// dereferencing a null - a utility that declares the row and forgets the
+		// sink has a bug, and a crash inside the parser is not how it should read.
+		const view_sink into = load<view_sink>(at);
+		if (into.push != nullptr)
+			into.push(into.context, std::string_view{argument});
 		break;
 	}
 	case setter::store_count: {
@@ -254,19 +316,19 @@ error apply(const option& row, void* into, bool plus, const char* argument) noex
 			// `invalid_number`, NOT `invalid_argument`: coreutils exits 1 for a
 			// number it cannot read and this tree exits 2 for an option it cannot
 			// read, and the two have to stay tellable apart at the reporter (#178).
-			return error{error_kind::invalid_number, row.letter};
+			return detail::failure(row, error_kind::invalid_number);
 		written.letter = row.letter;
 		store<counted>(at, written);
 		break;
 	}
 	}
-	// THE COMPANION, AFTER the setter and never instead of it: a row that failed
-	// to convert its option-argument returned above, so the second field is
+	// THE COMPANIONS, AFTER the setter and never instead of it: a row that failed
+	// to convert its option-argument returned above, so the further fields are
 	// written exactly when the first one was. The bytes were baked by
-	// `option::also`, so this is the same type-free, byte-order-free store
-	// `set_enum_value` makes.
-	if (row.also_at != nullptr)
-		std::memcpy(row.also_at(into), row.also_value.data(), row.also_width);
+	// `option::also`, so these are the same type-free, byte-order-free store
+	// `set_enum_value` makes, and they land in declaration order.
+	for (std::size_t i = 0; i < row.also_count; ++i)
+		std::memcpy(row.also_at[i](into), row.also_value[i].data(), row.also_width[i]);
 	return error{};
 }
 
@@ -374,26 +436,43 @@ scan_result parse_core(std::span<const option> rows, leading_numeric_hook leadin
 // builtin #148 defers is a later ticket. Today the tests are its only caller.
 
 void write_usage(const sink& out, std::string_view name, std::span<const option> rows) {
+	// A LONG-ONLY ROW IS SPELLED BY ITS NAME in both halves - `[--zero]` in the
+	// synopsis and `  --zero` in the list - because it has no letter to print and
+	// `-` followed by a NUL is not a diagnostic anybody can read (#219).
+	const auto argument_of = [&out](const option& row) {
+		if (row.takes != arg::required)
+			return;
+		out(" ");
+		out(row.placeholder != nullptr ? std::string_view{row.placeholder}
+		                               : std::string_view{"ARG"});
+	};
+
 	out("usage: ");
 	out(name);
 	for (const option& row : rows) {
-		const char spelled[4] = {' ', '[', '-', row.letter};
-		out(std::string_view{spelled, sizeof(spelled)});
-		if (row.takes == arg::required) {
-			out(" ");
-			out(row.placeholder != nullptr ? std::string_view{row.placeholder}
-			                               : std::string_view{"ARG"});
+		if (row.letter == '\0') {
+			out(" [--");
+			out(std::string_view{row.name});
+		} else {
+			const char spelled[4] = {' ', '[', '-', row.letter};
+			out(std::string_view{spelled, sizeof(spelled)});
 		}
+		argument_of(row);
 		out("]");
 	}
 	out(" [operand...]\n");
 
 	for (const option& row : rows) {
-		const char spelled[4] = {' ', ' ', '-', row.letter};
-		out(std::string_view{spelled, sizeof(spelled)});
-		if (row.name != nullptr) {
-			out(", --");
+		if (row.letter == '\0') {
+			out("  --");
 			out(std::string_view{row.name});
+		} else {
+			const char spelled[4] = {' ', ' ', '-', row.letter};
+			out(std::string_view{spelled, sizeof(spelled)});
+			if (row.name != nullptr) {
+				out(", --");
+				out(std::string_view{row.name});
+			}
 		}
 		// A synonym is a spelling the reader may have typed, so the usage names it
 		// too - it costs one line's worth of text and answers "is it --silent?".
@@ -401,11 +480,7 @@ void write_usage(const sink& out, std::string_view name, std::span<const option>
 			out(", --");
 			out(std::string_view{row.alias});
 		}
-		if (row.takes == arg::required) {
-			out(" ");
-			out(row.placeholder != nullptr ? std::string_view{row.placeholder}
-			                               : std::string_view{"ARG"});
-		}
+		argument_of(row);
 		if (row.help_text != nullptr) {
 			out("   ");
 			out(std::string_view{row.help_text});

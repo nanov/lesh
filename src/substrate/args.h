@@ -109,6 +109,8 @@ enum class setter : std::uint8_t {
 	store_view,      // `-d X` -> field = string_view into argv, never copied
 	store_integral,  // `-n 5` -> field = 5, range-checked against the field
 	store_count,     // `-n +5` -> field = a `counted`, sigil and letter kept
+	store_word,      // `--format=long` -> field = the value that WORD names
+	push_view,       // `--ignore=PAT` -> a view handed to a sink, once per occurrence
 	toggle,          // `-x` -> true, `+x` -> false, the same field
 };
 
@@ -125,19 +127,30 @@ enum class error_kind : std::uint8_t {
 	invalid_number,
 };
 
-// Two bytes, returned by value, and it names the LETTER rather than the word so
-// one shared reporter can write every utility's diagnostic (see
-// runtime/diagnostic.h's report_option_error).
+// WHICH OPTION WENT WRONG, so one shared reporter can write every utility's
+// diagnostic (see runtime/diagnostic.h's report_option_error).
+//
+// AN OPTION'S IDENTITY IS ITS LETTER, OR ITS NAME WHEN IT HAS NO LETTER (#219).
+// This was two bytes and a letter until `ls` grew `--format=WORD`,
+// `--indicator-style=WORD` and `--hide=PAT` - long-only rows, exactly as
+// coreutils declares them, with no letter to report. "invalid argument to
+// option" with the option left out is a diagnostic a person cannot act on, so
+// the name travels with the error and `name` is filled in EXACTLY when `letter`
+// is `'\0'`: every short option's error is the two bytes it always was, which is
+// what keeps every existing case comparing equal.
 struct error {
 	error_kind kind = error_kind::none;
 	char letter = '\0';
+	const char* name = nullptr;  // the long name, for a row that has no letter
 
 	// True when there IS an error, so a call site reads `if (r.err)`.
 	constexpr explicit operator bool() const noexcept { return kind != error_kind::none; }
 	constexpr bool operator==(const error&) const noexcept = default;
 };
 
-static_assert(sizeof(error) == 2, "the error is meant to be two bytes in a register");
+static_assert(sizeof(error) == 2 * sizeof(void*),
+              "the error is meant to be two registers: the kind and letter in one, the "
+              "long-only row's name in the other");
 
 // ---------------------------------------------------------------------------
 // A count, whose spelling is data
@@ -227,6 +240,13 @@ struct count_spec {
 // Binding a field
 // ---------------------------------------------------------------------------
 
+// A string_view is the widest field a row may bind; the pre-baked bytes of an
+// enum value never need more.
+inline constexpr std::size_t MAX_BOUND_FIELD = sizeof(std::string_view);
+
+static_assert(sizeof(counted) <= MAX_BOUND_FIELD,
+              "a count is a bound field like any other and may not be the widest");
+
 namespace detail {
 
 template <class>
@@ -242,6 +262,19 @@ struct member_of<M S::*> {
 // that all of its rows bind the SAME struct. Cheaper than carrying the type.
 template <class S>
 inline constexpr char key = 0;
+
+// The value's object representation, written at compile time. Doing it here
+// rather than in the core is what keeps the core free of both the field's type
+// and any assumption about byte order.
+template <class V>
+consteval std::array<std::byte, MAX_BOUND_FIELD> baked(V v) {
+	static_assert(sizeof(V) <= MAX_BOUND_FIELD);
+	std::array<std::byte, MAX_BOUND_FIELD> out{};
+	const auto bytes = std::bit_cast<std::array<std::byte, sizeof(V)>>(v);
+	for (std::size_t i = 0; i < sizeof(V); ++i)
+		out[i] = bytes[i];
+	return out;
+}
 
 } // namespace detail
 
@@ -264,6 +297,87 @@ struct binding {
 template <auto Member>
 inline constexpr binding<Member> field{};
 
+// ---------------------------------------------------------------------------
+// An option-argument spelled as a WORD
+// ---------------------------------------------------------------------------
+
+// `--format=long`, `--time=ctime`, `--indicator-style=file-type` (#219).
+//
+// GNU'S ARGMATCH, WHICH IS A GRAMMAR AND NOT A LOOKUP. coreutils spells these
+// with a pair of parallel arrays - the words and the values they name - and
+// matches an argument against them by UNAMBIGUOUS PREFIX: `--format=comm` is
+// `commas` because nothing else begins that way, and `--time=c` is refused
+// because `ctime` and `creation` both do and mean different things. The last
+// half of that sentence is the subtle part and the reason this is not a plain
+// prefix scan: `--time=a` matches `atime`, `access` and `use`... three words,
+// ONE value, so it is not ambiguous at all. argmatch compares the VALUES of the
+// candidates rather than counting them, and so does the core (see args.cpp).
+//
+// WHY THE VALUES ARE BAKED BYTES, like `set_enum_value`'s: the erased core must
+// be able to store one and to compare two without knowing the field's type, and
+// baking is what buys both. `type` is the same `detail::key` pointer a row
+// carries, so a table whose words write the wrong enum is a compile error rather
+// than sixteen reinterpreted bytes.
+struct word_choice {
+	const char* word = nullptr;
+	const void* type = nullptr;  // detail::key<V> of the value's type
+	std::array<std::byte, MAX_BOUND_FIELD> value{};
+};
+
+// `args::word("verbose", layout::long_form)` - one row of coreutils' pair of
+// arrays, with the two halves next to each other where a reader can check them.
+template <class V>
+[[nodiscard]] consteval word_choice word(const char* text, V v) {
+	return word_choice{text, &detail::key<V>, detail::baked(v)};
+}
+
+struct words_t {
+	const word_choice* items = nullptr;
+	std::size_t count = 0;
+	const char* placeholder = "WORD";
+};
+
+// `option{'\0', "format", field<&o::shape>, from_words(kFormatWords)}`.
+//
+// The set is a `constexpr` array the utility declares beside its table, so the
+// row carries a pointer into .rodata and the words themselves are shared by
+// every row that admits them - which is what `--sort=WORD` and `--time=WORD`
+// will want when they arrive.
+template <std::size_t N>
+[[nodiscard]] consteval words_t from_words(const std::array<word_choice, N>& set,
+                                           const char* placeholder = "WORD") {
+	return words_t{set.data(), N, placeholder};
+}
+
+// ---------------------------------------------------------------------------
+// An option that may be given more than once
+// ---------------------------------------------------------------------------
+
+// WHERE A REPEATABLE OPTION-ARGUMENT GOES (#219).
+//
+// `store_view` keeps the LAST word, which is what `read -d` and `set -o` want
+// and what every row in the tree wanted until `ls --ignore=PAT`. coreutils
+// accumulates that one - `ls -I '*.o' -I '*.a'` drops both - so the second
+// occurrence has nowhere to land, and a field wide enough for a list is a field
+// that allocates.
+//
+// A SINK RATHER THAN A LIST, for the property this whole header is built on:
+// args still owns no memory and copies no word. The utility declares where the
+// views go, the core hands them over one at a time, and whether that is a
+// vector, a fixed array or a bloom filter is none of the parser's business. It
+// is `args::sink` (the usage writer's) with a `string_view` instead of text, and
+// for the same reason.
+//
+// A ROW BOUND TO ONE IS DECLARED WITH `value(...)` LIKE ANY OTHER: the setter
+// follows the FIELD, exactly as `counted`'s does.
+struct view_sink {
+	void (*push)(void* context, std::string_view text) = nullptr;
+	void* context = nullptr;
+};
+
+static_assert(sizeof(view_sink) <= MAX_BOUND_FIELD,
+              "a sink is a bound field like any other and may not be the widest");
+
 // The tags that pick a setter where the field's type alone cannot.
 struct count_t {};
 struct toggle_t {};
@@ -284,17 +398,38 @@ constexpr value_t value(const char* placeholder = "ARG") noexcept { return value
 // The row
 // ---------------------------------------------------------------------------
 
-// A string_view is the widest field a row may bind; the pre-baked bytes of an
-// enum value never need more.
-inline constexpr std::size_t MAX_BOUND_FIELD = sizeof(std::string_view);
+// Declared and deliberately never defined. A malformed table names one of these
+// in the compiler's diagnostic, which reads better than a string literal and -
+// unlike `throw` - is ill-formed in a constant expression under every policy,
+// including the `-fno-exceptions` build the note measured (S8.2).
+void malformed_option_spec_duplicate_letter();
+void malformed_option_spec_non_alphanumeric_letter();
+void malformed_option_spec_row_has_neither_a_letter_nor_a_name();
+void malformed_option_spec_duplicate_long_name();
+void malformed_option_spec_rows_bind_different_structs();
+void malformed_option_spec_more_than_64_rows();
+void malformed_option_spec_setter_disagrees_with_option_argument();
+void malformed_option_spec_companion_binds_a_different_struct();
+void malformed_option_spec_more_than_two_companions();
+void malformed_option_spec_word_writes_a_different_type();
+void malformed_option_spec_count_grammar_on_a_row_that_is_not_a_count();
+void malformed_option_spec_alias_without_a_long_name();
 
-static_assert(sizeof(counted) <= MAX_BOUND_FIELD,
-              "a count is a bound field like any other and may not be the widest");
+// HOW MANY FIELDS ONE ROW MAY WRITE BESIDES ITS OWN. See `also()` below for the
+// argument; two rather than one because `ls --zero` is three facts at once and
+// there is no wider field that could hold them (#219).
+inline constexpr std::size_t MAX_COMPANIONS = 2;
 
 // One entry of a spec, already erased: the letter, the optional long name, a
 // projection to the bound field, and how to write it. Declaring a row and
 // storing one are the same type, so there is no second representation to keep
 // in step.
+//
+// A ROW MAY HAVE NO LETTER (#219). `letter == '\0'` with a `name` is a LONG-ONLY
+// option, which is how coreutils declares `--format`, `--indicator-style`,
+// `--hide` and `--zero`: they have no short spelling, and inventing one would be
+// a letter `ls` would then have to keep forever. Such a row is unreachable from
+// a cluster - `index_of` never answers for `'\0'` - and reports through its name.
 struct option {
 	char letter = '\0';
 	setter set = setter::set_bool;
@@ -312,12 +447,17 @@ struct option {
 	// set_enum_value's value, byte-baked at compile time so the core needs no
 	// knowledge of the field's type and no assumption about byte order.
 	std::array<std::byte, MAX_BOUND_FIELD> value{};
-	// THE COMPANION - see `also()` below. A second field this row writes with a
-	// fixed value, or nothing at all when `also_at` is null.
-	std::byte* (*also_at)(void*) noexcept = nullptr;
-	const void* also_bound_to = nullptr;
-	std::uint8_t also_width = 0;
-	std::array<std::byte, MAX_BOUND_FIELD> also_value{};
+	// store_word's table: the WORDs this row's option-argument may be spelled
+	// with, and the values they name. Points into the utility's own .rodata.
+	const word_choice* choices = nullptr;
+	std::uint8_t choice_count = 0;
+	// THE COMPANIONS - see `also()` below. Further fields this row writes with
+	// fixed values; `also_count` of them, never more than MAX_COMPANIONS.
+	std::uint8_t also_count = 0;
+	std::byte* (*also_at[MAX_COMPANIONS])(void*) noexcept = {};
+	const void* also_bound_to[MAX_COMPANIONS] = {};
+	std::uint8_t also_width[MAX_COMPANIONS] = {};
+	std::array<std::byte, MAX_BOUND_FIELD> also_value[MAX_COMPANIONS] = {};
 
 	// --- the declaration forms ---------------------------------------------
 
@@ -360,11 +500,28 @@ struct option {
 			static_assert(std::is_same_v<field_type, bool>, "toggle binds a bool field");
 			set = setter::toggle;
 			plus = true;
+		} else if constexpr (std::is_same_v<V, words_t>) {
+			// `--format=WORD`. The row takes an option-argument and the WORDS say
+			// what that argument may be; the field's type is checked against every
+			// one of them here, so a table whose words write some other enum is a
+			// compile error and not sixteen reinterpreted bytes.
+			takes = arg::required;
+			placeholder = v.placeholder;
+			set = setter::store_word;
+			choices = v.items;
+			choice_count = static_cast<std::uint8_t>(v.count);
+			for (std::size_t i = 0; i < v.count; ++i)
+				if (v.items[i].type != &detail::key<field_type>)
+					malformed_option_spec_word_writes_a_different_type();
 		} else if constexpr (std::is_same_v<V, value_t>) {
 			takes = arg::required;
 			placeholder = v.placeholder;
 			if constexpr (std::is_same_v<field_type, std::string_view>) {
 				set = setter::store_view;
+			} else if constexpr (std::is_same_v<field_type, view_sink>) {
+				// The setter follows the FIELD, as store_view's and store_count's do:
+				// a row bound to a sink is a row that may be given more than once.
+				set = setter::push_view;
 			} else if constexpr (std::is_same_v<field_type, counted>) {
 				// The setter follows the FIELD, as store_view's does. A count is
 				// declared by binding one, not by a tag of its own: `value("COUNT")`
@@ -373,8 +530,8 @@ struct option {
 				set = setter::store_count;
 			} else {
 				static_assert(std::is_integral_v<field_type> || std::is_enum_v<field_type>,
-				              "value(...) binds a string_view, a counted, an integral or "
-				              "an enum field");
+				              "value(...) binds a string_view, a view_sink, a counted, an "
+				              "integral or an enum field");
 				set = setter::store_integral;
 				is_signed = std::is_signed_v<underlying_of<field_type>>;
 			}
@@ -419,19 +576,33 @@ struct option {
 	// utility would trade a compile-time error every other spec relies on for a
 	// feature that fits in one field of a row.
 	//
-	// ONE COMPANION, DELIBERATELY. Two would double the row again for a case no
-	// utility in the tree has; a letter that really needs three fields wants a
-	// wider field, not a longer row.
+	// TWO COMPANIONS, AND THE SECOND ONE WAS EARNED (#219). This said "one,
+	// deliberately - a letter that really needs three fields wants a wider field"
+	// until `ls --zero` arrived, and that option is the counter-example the
+	// sentence assumed away: coreutils' ZERO_OPTION writes the line TERMINATOR,
+	// the FORMAT (`--zero` is `-1`'s rule, verbatim) and the QUOTING STYLE, three
+	// facts with nothing in common, each of which a later option word must still
+	// be able to overwrite on its own. No wider field can hold them, because
+	// widening them into one is exactly what makes `ls --zero -q` stop working.
+	//
+	// The cap stays, at two. Rows are chained `.also(...).also(...)`, in
+	// declaration order, and a third is a compile error rather than a silently
+	// dropped fact.
 	template <auto Member, class V>
 	[[nodiscard]] consteval option also(binding<Member>, V v) const {
 		using field_type = typename binding<Member>::type;
 		static_assert(std::is_same_v<V, field_type>,
 		              "the value a companion writes must have the bound field's own type");
 		option copy = *this;
-		copy.also_at = &binding<Member>::at;
-		copy.also_bound_to = &detail::key<typename binding<Member>::klass>;
-		copy.also_width = static_cast<std::uint8_t>(sizeof(field_type));
-		copy.also_value = baked(v);
+		if (copy.also_count >= MAX_COMPANIONS) {
+			malformed_option_spec_more_than_two_companions();
+			return copy;
+		}
+		copy.also_at[copy.also_count] = &binding<Member>::at;
+		copy.also_bound_to[copy.also_count] = &detail::key<typename binding<Member>::klass>;
+		copy.also_width[copy.also_count] = static_cast<std::uint8_t>(sizeof(field_type));
+		copy.also_value[copy.also_count] = detail::baked(v);
+		++copy.also_count;
 		return copy;
 	}
 
@@ -502,42 +673,15 @@ private:
 	using underlying_of = typename std::conditional_t<std::is_enum_v<T>, std::underlying_type<T>,
 	                                                  std::type_identity<T>>::type;
 
-	// The value's object representation, written at compile time. Doing it here
-	// rather than in the core is what keeps the core free of both the field's
-	// type and any assumption about byte order.
-	template <class V>
-	static consteval std::array<std::byte, MAX_BOUND_FIELD> baked(V v) {
-		static_assert(sizeof(V) <= MAX_BOUND_FIELD);
-		std::array<std::byte, MAX_BOUND_FIELD> out{};
-		const auto bytes = std::bit_cast<std::array<std::byte, sizeof(V)>>(v);
-		for (std::size_t i = 0; i < sizeof(V); ++i)
-			out[i] = bytes[i];
-		return out;
-	}
-
 	template <class V>
 	consteval void bake(V v) {
-		value = baked(v);
+		value = detail::baked(v);
 	}
 };
 
 // ---------------------------------------------------------------------------
 // The spec, and its compile-time validation
 // ---------------------------------------------------------------------------
-
-// Declared and deliberately never defined. A malformed table names one of these
-// in the compiler's diagnostic, which reads better than a string literal and -
-// unlike `throw` - is ill-formed in a constant expression under every policy,
-// including the `-fno-exceptions` build the note measured (S8.2).
-void malformed_option_spec_duplicate_letter();
-void malformed_option_spec_non_alphanumeric_letter();
-void malformed_option_spec_duplicate_long_name();
-void malformed_option_spec_rows_bind_different_structs();
-void malformed_option_spec_more_than_64_rows();
-void malformed_option_spec_setter_disagrees_with_option_argument();
-void malformed_option_spec_companion_binds_a_different_struct();
-void malformed_option_spec_count_grammar_on_a_row_that_is_not_a_count();
-void malformed_option_spec_alias_without_a_long_name();
 
 // THE OBSOLETE LEADING-NUMERIC OPERAND, erased (#178).
 //
@@ -604,20 +748,28 @@ consteval void validate(const std::array<option, N>& rows) {
 	if constexpr (N > 64)
 		malformed_option_spec_more_than_64_rows();
 	for (std::size_t i = 0; i < N; ++i) {
-		// XBD 12.2 Guideline 3: an option is a single alphanumeric character.
-		if (!alphanumeric(rows[i].letter))
+		// XBD 12.2 Guideline 3: an option is a single alphanumeric character - or
+		// no character at all, for a LONG-ONLY row, which must then have a name to
+		// be reachable by and to report through.
+		if (rows[i].letter == '\0') {
+			if (rows[i].name == nullptr)
+				malformed_option_spec_row_has_neither_a_letter_nor_a_name();
+		} else if (!alphanumeric(rows[i].letter)) {
 			malformed_option_spec_non_alphanumeric_letter();
+		}
 		if (rows[i].bound_to != &key<T>)
 			malformed_option_spec_rows_bind_different_structs();
 		// A companion is a field of the SAME struct, checked here rather than in
 		// `also()` so the whole family of diagnostics stays in one place.
-		if (rows[i].also_at != nullptr && rows[i].also_bound_to != &key<T>)
-			malformed_option_spec_companion_binds_a_different_struct();
+		for (std::size_t c = 0; c < rows[i].also_count; ++c)
+			if (rows[i].also_bound_to[c] != &key<T>)
+				malformed_option_spec_companion_binds_a_different_struct();
 		// The setter and the grammar have to agree, or a row would silently
 		// read an argument it never stores, or store one it never read.
 		const bool wants_argument =
 				rows[i].set == setter::store_view || rows[i].set == setter::store_integral ||
-				rows[i].set == setter::store_count;
+				rows[i].set == setter::store_count || rows[i].set == setter::store_word ||
+				rows[i].set == setter::push_view;
 		if (wants_argument != (rows[i].takes == arg::required))
 			malformed_option_spec_setter_disagrees_with_option_argument();
 		// A grammar nothing reads is a grammar the reader will believe.
@@ -627,8 +779,10 @@ consteval void validate(const std::array<option, N>& rows) {
 			malformed_option_spec_alias_without_a_long_name();
 		for (std::size_t j = i + 1; j < N; ++j) {
 			// The defect a hand-rolled if-chain hides forever, because the
-			// second branch is simply never reached.
-			if (rows[j].letter == rows[i].letter)
+			// second branch is simply never reached. Two long-only rows share the
+			// absent letter and are told apart by their names, which the next
+			// line refuses to let collide.
+			if (rows[i].letter != '\0' && rows[j].letter == rows[i].letter)
 				malformed_option_spec_duplicate_letter();
 			// Every spelling against every other one: an alias that collides is
 			// as unreachable as a duplicate primary name, and harder to see.
@@ -705,8 +859,12 @@ struct step {
 	// A linear scan, which is what zsh and dash do (`strchr` over an optstring).
 	// Tables here run to two or three rows and `set`'s to twelve; at that size a
 	// scan is a few byte compares in one cache line and beats any hash.
+	//
+	// A LONG-ONLY ROW IS NEVER THE ANSWER: its letter is `'\0'`, and a `'\0'`
+	// inside an option word is impossible anyway, but saying so here is what makes
+	// that an invariant rather than a coincidence of the caller's bounds.
 	for (std::size_t i = 0; i < rows.size(); ++i)
-		if (rows[i].letter == letter)
+		if (rows[i].letter != '\0' && rows[i].letter == letter)
 			return i;
 	return rows.size();
 }
@@ -719,9 +877,14 @@ struct step {
 // a spec that names no long option cannot reach this: `--anything` is then an
 // unknown option, exactly as it is today.
 //
-// An unrecognised long name has no letter to report, so the error carries '\0'
-// and the shared reporter drops the letter from its wording. A RECOGNISED one
-// reports through its row's letter, which every row has.
+// An unrecognised long name has no letter to report AND no row to name, so the
+// error carries neither and the shared reporter drops both from its wording. A
+// RECOGNISED one reports through `failure` below - its letter, or its name when
+// it is a long-only row.
+[[nodiscard]] constexpr error failure(const option& row, error_kind kind) noexcept {
+	return error{kind, row.letter, row.letter == '\0' ? row.name : nullptr};
+}
+
 [[nodiscard]] constexpr step long_option(cursor& c, std::span<const option> rows,
                                          std::string_view word) noexcept {
 	// Explicit views rather than substr(): substr throws out_of_range on a bad
@@ -749,7 +912,7 @@ struct step {
 		// and silently dropping it is how a script gets a wrong answer.
 		if (equals != std::string_view::npos)
 			return step{step_kind::failed, 0, false, nullptr,
-			            {error_kind::invalid_argument, rows[i].letter}};
+			            failure(rows[i], error_kind::invalid_argument)};
 		++c.word;
 		return step{step_kind::matched, i, false, nullptr, {}};
 	}
@@ -761,7 +924,7 @@ struct step {
 		argument = c.argv[++c.word];
 	} else {
 		return step{step_kind::failed, 0, false, nullptr,
-		            {error_kind::missing_argument, rows[i].letter}};
+		            failure(rows[i], error_kind::missing_argument)};
 	}
 	++c.word;
 	return step{step_kind::matched, i, false, argument, {}};
