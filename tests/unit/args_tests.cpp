@@ -66,6 +66,7 @@ struct wide_opts {
 	long count = 0;
 	std::uint8_t narrow = 0;
 	cd_mode mode = cd_mode::logical;
+	args::counted lines{};
 };
 
 constexpr auto kWide = args::spec<wide_opts>(
@@ -74,7 +75,19 @@ constexpr auto kWide = args::spec<wide_opts>(
 	args::option{'o', args::field<&wide_opts::name>, args::value("NAME")},
 	args::option{'n', "number", args::field<&wide_opts::count>, args::value("N")},
 	args::option{'b', args::field<&wide_opts::narrow>, args::value("BYTE")},
-	args::option{'P', args::field<&wide_opts::mode>, cd_mode::physical});
+	args::option{'P', args::field<&wide_opts::mode>, cd_mode::physical},
+	args::option{'k', args::field<&wide_opts::lines>, args::value("COUNT")});
+
+// `head`'s and `tail`'s own shape: ONE count, TWO letters (#177). The unit a
+// utility acts on is the letter that last wrote the count, which is the only
+// reason `counted` carries one.
+struct count_opts {
+	args::counted count{.value = 10, .letter = 'n'};
+};
+
+constexpr auto kCount = args::spec<count_opts>(
+	args::option{'n', args::field<&count_opts::count>, args::value("COUNT")},
+	args::option{'c', args::field<&count_opts::count>, args::value("COUNT")});
 
 // A utility's argv, owned and MUTABLE, because that is what a utility is handed
 // and because a `string_view` field points straight into it.
@@ -285,6 +298,93 @@ TEST(Args, AnIntegralOptionArgumentIsConvertedAndRangeChecked) {
 	words unsigned_negative{{"x", "-b", "-1"}};
 	EXPECT_EQ(args::parse(kWide, unsigned_negative.argv()).err,
 	          (args::error{args::error_kind::invalid_argument, 'b'}));
+}
+
+// ---------------------------------------------------------------------------
+// A count, whose spelling is data (#177)
+// ---------------------------------------------------------------------------
+
+TEST(Args, ACountKeepsThePlusItWasSpelledWith) {
+	// The whole reason `counted` exists. `tail -n 5` and `tail -n +5` read opposite
+	// ends of the file, and substrate/numeric.h reads both as the number 5 -
+	// correctly, because at every other numeric site in the shell they ARE the same
+	// number. So the sigil has to come off the text before the digits do.
+	words plain{{"tail", "-n", "5"}};
+	EXPECT_EQ(args::parse(kCount, plain.argv()).opts.count,
+	          (args::counted{5, false, 'n'}));
+
+	words from_start{{"tail", "-n", "+5"}};
+	EXPECT_EQ(args::parse(kCount, from_start.argv()).opts.count,
+	          (args::counted{5, true, 'n'}));
+
+	// Guideline 7 again, and it is worth its own assertion here: the sigil lives in
+	// the option-ARGUMENT, so an attached spelling must not read the `+` as part of
+	// the option word.
+	words attached{{"tail", "-n5"}};
+	EXPECT_EQ(args::parse(kCount, attached.argv()).opts.count,
+	          (args::counted{5, false, 'n'}));
+	words attached_plus{{"tail", "-n+5"}};
+	EXPECT_EQ(args::parse(kCount, attached_plus.argv()).opts.count,
+	          (args::counted{5, true, 'n'}));
+}
+
+TEST(Args, TheDefaultCountCarriesItsLetterAsWellAsItsNumber) {
+	// `tail` with no options is `-n 10`, not ten of nothing: a count with no letter
+	// would leave the utility to guess its own default unit in a second place.
+	words w({"tail"});
+	EXPECT_EQ(args::parse(kCount, w.argv()).opts.count, (args::counted{10, false, 'n'}));
+}
+
+TEST(Args, TwoLettersSharingOneCountAreLastOneWinsForTheUnitToo) {
+	// The `-L`/`-P` property, one level up: the second store overwrites the first,
+	// so `tail -c 5 -n 2` is two lines and `tail -n 2 -c 5` is five bytes with no
+	// mode variable and no group bookkeeping anywhere. GNU's head and tail answer
+	// these two the same way.
+	words lines_last{{"tail", "-c", "5", "-n", "2"}};
+	EXPECT_EQ(args::parse(kCount, lines_last.argv()).opts.count,
+	          (args::counted{2, false, 'n'}));
+
+	words bytes_last{{"tail", "-n", "2", "-c", "5"}};
+	EXPECT_EQ(args::parse(kCount, bytes_last.argv()).opts.count,
+	          (args::counted{5, false, 'c'}));
+
+	// And the sigil belongs to the winner rather than to the field's history.
+	words plus_then_plain{{"tail", "-c", "+5", "-n", "2"}};
+	EXPECT_EQ(args::parse(kCount, plus_then_plain.argv()).opts.count,
+	          (args::counted{2, false, 'n'}));
+}
+
+TEST(Args, ACountRefusesAMinusRatherThanReinterpretingIt) {
+	// coreutils reads `head -n -5` as "all but the last five" and `tail -n -5` as
+	// `tail -n 5`: a second algorithm and a silent reinterpretation. A `counted` has
+	// nowhere to put either, so both are `invalid argument to option -n` until #178
+	// decides what a minus means.
+	for (const char* spelling : {"-5", "-0", "+-5", "-+5"}) {
+		words w{{"tail", "-n", spelling}};
+		EXPECT_EQ(args::parse(kCount, w.argv()).err,
+		          (args::error{args::error_kind::invalid_argument, 'n'}))
+			<< spelling;
+	}
+}
+
+TEST(Args, ACountRefusesWhatIsNotANumberAndWhatWillNotFit) {
+	for (const char* spelling : {"abc", "", "+", "4x", "99999999999999999999"}) {
+		words w{{"tail", "-c", spelling}};
+		EXPECT_EQ(args::parse(kCount, w.argv()).err,
+		          (args::error{args::error_kind::invalid_argument, 'c'}))
+			<< spelling;
+	}
+}
+
+TEST(Args, ZeroIsACountAndSoIsPlusZero) {
+	// `tail -n 0` is the last no lines and `tail -n +0` is the whole file, so the
+	// two spellings of zero are not the same request and neither is an error.
+	words zero{{"tail", "-n", "0"}};
+	EXPECT_EQ(args::parse(kCount, zero.argv()).opts.count, (args::counted{0, false, 'n'}));
+
+	words plus_zero{{"tail", "-n", "+0"}};
+	EXPECT_EQ(args::parse(kCount, plus_zero.argv()).opts.count,
+	          (args::counted{0, true, 'n'}));
 }
 
 // ---------------------------------------------------------------------------

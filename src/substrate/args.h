@@ -108,6 +108,7 @@ enum class setter : std::uint8_t {
 	increment,       // `-v` -> ++field
 	store_view,      // `-d X` -> field = string_view into argv, never copied
 	store_integral,  // `-n 5` -> field = 5, range-checked against the field
+	store_count,     // `-n +5` -> field = a `counted`, sigil and letter kept
 	toggle,          // `-x` -> true, `+x` -> false, the same field
 };
 
@@ -131,6 +132,41 @@ struct error {
 };
 
 static_assert(sizeof(error) == 2, "the error is meant to be two bytes in a register");
+
+// ---------------------------------------------------------------------------
+// A count, whose spelling is data
+// ---------------------------------------------------------------------------
+
+// THE FIELD TYPE `store_count` WRITES: the number, plus the two facts about how
+// it was SPELLED that a plain integral field throws away (#177).
+//
+// THE `+` IS NOT DECORATION. POSIX writes `tail -n number` where the number may
+// carry a `+`, and the two spellings are two different algorithms reading two
+// different ends of the file: `tail -n 5` is the last five lines, `tail -n +5` is
+// everything from line five on. `substrate/numeric.h` reads `+5` and `5` as the
+// same 5 and is right to - at every OTHER numeric site in the shell they are the
+// same number - so the sigil has to be lifted out of the text before the digits
+// are read, and this is where it lands.
+//
+// `letter` IS WHAT LETS TWO ROWS SHARE ONE COUNT. `tail -c 5 -n 2` asks for lines
+// and `tail -n 2 -c 5` asks for bytes; binding both letters to this one field
+// makes the UNIT last-one-wins for the same reason `cd`'s `-L`/`-P` are - the
+// second store overwrites the first - with no mode field to keep in step and no
+// group bookkeeping to get wrong inside a cluster. GNU's `head` and `tail` take
+// the last of the two this way; BSD's refuse the combination, and refusing would
+// need an error kind that means neither "unknown" nor "invalid argument".
+//
+// A LEADING `-` NEVER REACHES HERE. args refuses it (see `convert_count` in
+// args.cpp): coreutils reads `head -n -5` as "all but the last five" and
+// `tail -n -5` as `tail -n 5`, a second algorithm and a silent reinterpretation
+// respectively, and neither is guessed (#178).
+struct counted {
+	long long value = 0;
+	bool plus = false;  // it was spelled `+N`: the position is from the START
+	char letter = '\0'; // the option letter that last wrote it
+
+	constexpr bool operator==(const counted&) const noexcept = default;
+};
 
 // ---------------------------------------------------------------------------
 // Binding a field
@@ -196,6 +232,9 @@ constexpr value_t value(const char* placeholder = "ARG") noexcept { return value
 // A string_view is the widest field a row may bind; the pre-baked bytes of an
 // enum value never need more.
 inline constexpr std::size_t MAX_BOUND_FIELD = sizeof(std::string_view);
+
+static_assert(sizeof(counted) <= MAX_BOUND_FIELD,
+              "a count is a bound field like any other and may not be the widest");
 
 // One entry of a spec, already erased: the letter, the optional long name, a
 // projection to the bound field, and how to write it. Declaring a row and
@@ -263,9 +302,16 @@ struct option {
 			placeholder = v.placeholder;
 			if constexpr (std::is_same_v<field_type, std::string_view>) {
 				set = setter::store_view;
+			} else if constexpr (std::is_same_v<field_type, counted>) {
+				// The setter follows the FIELD, as store_view's does. A count is
+				// declared by binding one, not by a tag of its own: `value("COUNT")`
+				// says the row takes an option-argument and the field says what kind
+				// of number that argument is.
+				set = setter::store_count;
 			} else {
 				static_assert(std::is_integral_v<field_type> || std::is_enum_v<field_type>,
-				              "value(...) binds a string_view, an integral or an enum field");
+				              "value(...) binds a string_view, a counted, an integral or "
+				              "an enum field");
 				set = setter::store_integral;
 				is_signed = std::is_signed_v<underlying_of<field_type>>;
 			}
@@ -370,7 +416,8 @@ consteval void validate(const std::array<option, N>& rows) {
 		// The setter and the grammar have to agree, or a row would silently
 		// read an argument it never stores, or store one it never read.
 		const bool wants_argument =
-			rows[i].set == setter::store_view || rows[i].set == setter::store_integral;
+				rows[i].set == setter::store_view || rows[i].set == setter::store_integral ||
+				rows[i].set == setter::store_count;
 		if (wants_argument != (rows[i].takes == arg::required))
 			malformed_option_spec_setter_disagrees_with_option_argument();
 		for (std::size_t j = i + 1; j < N; ++j) {
