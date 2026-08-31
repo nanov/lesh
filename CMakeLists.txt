@@ -87,6 +87,30 @@ option(LESH_TRACE_LOGGING "Compile trace-level log call sites into the binary" O
 target_compile_definitions(lesh_options INTERFACE
 	$<$<BOOL:${LESH_TRACE_LOGGING}>:LESH_ENABLE_TRACE_LOGGING>)
 
+# ---------------------------------------------------------------------------
+# ls's -G flavour (#181's owner decision; the constant landed with #222).
+#
+# One letter, two systems' meanings - GNU's -G drops the group column, BSD's
+# turns colour on - so the flavour is compiled in, not switched at runtime.
+# UNSET IS THE DEFAULT AND MEANS "the host platform decides": the decision then
+# lives in src/leshnici/coreutils/flavor.h on compiler predefines, so a build
+# configured without a preset - or with none of this file at all, as in an IDE's
+# quick syntax check - still answers correctly. Set gnu or bsd only to build the
+# OTHER platform's ls on this one. Today the constant selects the tty quoting
+# default (#222); ticket 6/7 (#224) adds -G itself on the same constant.
+# ---------------------------------------------------------------------------
+set(LESH_LS_G_FLAVOR "" CACHE STRING
+	"Override ls's -G flavour: gnu or bsd (empty: the host platform decides)")
+set_property(CACHE LESH_LS_G_FLAVOR PROPERTY STRINGS "" gnu bsd)
+if(LESH_LS_G_FLAVOR STREQUAL "gnu")
+	target_compile_definitions(lesh_options INTERFACE LESH_LS_G_FLAVOR_GNU)
+elseif(LESH_LS_G_FLAVOR STREQUAL "bsd")
+	target_compile_definitions(lesh_options INTERFACE LESH_LS_G_FLAVOR_BSD)
+elseif(NOT LESH_LS_G_FLAVOR STREQUAL "")
+	message(FATAL_ERROR "LESH_LS_G_FLAVOR must be gnu, bsd or empty, not "
+	                    "'${LESH_LS_G_FLAVOR}'")
+endif()
+
 # testing
 add_subdirectory("include/googletest")
 enable_testing()

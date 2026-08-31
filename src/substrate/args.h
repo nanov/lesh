@@ -410,15 +410,16 @@ void malformed_option_spec_rows_bind_different_structs();
 void malformed_option_spec_more_than_64_rows();
 void malformed_option_spec_setter_disagrees_with_option_argument();
 void malformed_option_spec_companion_binds_a_different_struct();
-void malformed_option_spec_more_than_two_companions();
+void malformed_option_spec_too_many_companions();
 void malformed_option_spec_word_writes_a_different_type();
 void malformed_option_spec_count_grammar_on_a_row_that_is_not_a_count();
 void malformed_option_spec_alias_without_a_long_name();
 
 // HOW MANY FIELDS ONE ROW MAY WRITE BESIDES ITS OWN. See `also()` below for the
-// argument; two rather than one because `ls --zero` is three facts at once and
-// there is no wider field that could hold them (#219).
-inline constexpr std::size_t MAX_COMPANIONS = 2;
+// argument; the count has grown a fact at a time because `ls --zero` keeps
+// being the widest option anyone ships - three facts at #219, four at #222,
+// each a mode-group store a later option must still overwrite on its own.
+inline constexpr std::size_t MAX_COMPANIONS = 3;
 
 // One entry of a spec, already erased: the letter, the optional long name, a
 // projection to the bound field, and how to write it. Declaring a row and
@@ -576,17 +577,19 @@ struct option {
 	// utility would trade a compile-time error every other spec relies on for a
 	// feature that fits in one field of a row.
 	//
-	// TWO COMPANIONS, AND THE SECOND ONE WAS EARNED (#219). This said "one,
+	// EVERY COMPANION WAS EARNED, and by the same option. This said "one,
 	// deliberately - a letter that really needs three fields wants a wider field"
-	// until `ls --zero` arrived, and that option is the counter-example the
-	// sentence assumed away: coreutils' ZERO_OPTION writes the line TERMINATOR,
-	// the FORMAT (`--zero` is `-1`'s rule, verbatim) and the QUOTING STYLE, three
-	// facts with nothing in common, each of which a later option word must still
-	// be able to overwrite on its own. No wider field can hold them, because
-	// widening them into one is exactly what makes `ls --zero -q` stop working.
+	// until `ls --zero` arrived (#219), and that option is the counter-example
+	// the sentence assumed away: coreutils' ZERO_OPTION writes the line
+	// TERMINATOR, the FORMAT (`--zero` is `-1`'s rule, verbatim), and - once
+	// #222 split what had been one conflated field - the QUOTING STYLE and the
+	// `?`-substitution, four facts with nothing in common, each of which a later
+	// option word must still be able to overwrite on its own. No wider field can
+	// hold them, because widening them into one is exactly what makes
+	// `ls --zero -q` or `ls --zero --quoting-style=shell` stop working.
 	//
-	// The cap stays, at two. Rows are chained `.also(...).also(...)`, in
-	// declaration order, and a third is a compile error rather than a silently
+	// The cap stays, at three. Rows are chained `.also(...).also(...)`, in
+	// declaration order, and a fourth is a compile error rather than a silently
 	// dropped fact.
 	template <auto Member, class V>
 	[[nodiscard]] consteval option also(binding<Member>, V v) const {
@@ -595,7 +598,7 @@ struct option {
 		              "the value a companion writes must have the bound field's own type");
 		option copy = *this;
 		if (copy.also_count >= MAX_COMPANIONS) {
-			malformed_option_spec_more_than_two_companions();
+			malformed_option_spec_too_many_companions();
 			return copy;
 		}
 		copy.also_at[copy.also_count] = &binding<Member>::at;

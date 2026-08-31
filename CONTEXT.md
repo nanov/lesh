@@ -388,6 +388,20 @@ is bytes, coreutils' own pairing. A `-c`, `-u` or `--time=` with no sort and no
 long format asked SORTS by that time — ls.c's explicit-time rule, GNU's answer
 to a case POSIX leaves open — and the time sorts compare whole timespecs, so
 files a loop wrote inside one second still order.
+Its QUOTING is gnulib quotearg's since #222 — `--quoting-style=` over
+`literal shell shell-always shell-escape shell-escape-always c escape locale
+clocale` (`c-maybe` refused, not guessed), the letters `-N -Q -b`,
+`--show-control-chars` against `-q` (two stores, as in ls.c: the `?`
+substitution runs over the QUOTED bytes), `QUOTING_STYLE` read off the shell
+and quietly ignored when junk, and coreutils' alignment pad — an unquoted name
+in a partly-quoted block prints one space later in the long and column formats.
+The port lives in `coreutils/quoting.h` so tests reach it; names are UTF-8
+everywhere (a printable multibyte sequence stays raw, which is gls's UTF-8-
+locale answer, not its `LC_ALL=C` one). The TTY DEFAULT is the first reader of
+`LESH_LS_G_FLAVOR` (`coreutils/flavor.h`: CMake override, else the host
+platform by compiler predefines — gnu means coreutils' shell-escape at a
+terminal, bsd means #180's raw bytes with `-q`; both flavours compile and are
+asserted in one test binary, the `-G` precedent #224 will reuse).
 
 `head` and `tail` take coreutils' whole argument grammar since #178 — `head -n -N`
 and `head -c -N` for all but the last N, the `b kB K KiB M MiB G T P E` multiplier
