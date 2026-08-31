@@ -18,6 +18,7 @@
 #include <ctime>
 #include <deque>
 #include <dirent.h>
+#include <fcntl.h>
 #include <fnmatch.h>
 #include <grp.h>
 #include <pwd.h>
@@ -31,7 +32,8 @@
 
 // POSIX XCU `ls`, WHOLE (#180), plus coreutils' long spellings, selection
 // patterns and layout knobs (#219), its human sizes (#220), its sort words
-// (#221) and its quoting styles (#222) - #181's first four sub-tickets.
+// (#221), its quoting styles (#222) and its time styles (#223) - #181's first
+// five sub-tickets.
 //
 // #219 ADDED: every long name coreutils gives a letter this file already had,
 // the long-only rows `--format=WORD`, `--time=WORD`, `--indicator-style=WORD`,
@@ -55,9 +57,15 @@
 // `--show-control-chars` against `-q`, `QUOTING_STYLE`, and coreutils'
 // alignment pad on the unquoted names of a partly-quoted block.
 //
-// What is still absent is the rest of #181's table - `--time=birth` and
-// `--time-style` (5/7) and the colour (6/7) - and where an absence is visible
-// from here it is argued where it happens rather than left to be discovered.
+// #223 ADDED THE TIME STYLES: `--time-style` over ls.c's four named styles and
+// the two-line `+FORMAT`, the `posix-` prefix, the `TIME_STYLE` variable,
+// `--full-time`, and the birth clock - `--time=birth`/`creation` through
+// `st_birthtimespec` here and `statx` on Linux. See `time_formats` and
+// `birth_time_of` below.
+//
+// What is still absent is the rest of #181's table - the colour (6/7) and the
+// BSD layer (7/7) - and where an absence is visible from here it is argued
+// where it happens rather than left to be discovered.
 //
 // What #165 shipped was `-a -l -1`, a byte-order sort and a space-wrapped
 // listing that was not anybody's column layout. That was the right first move
@@ -172,11 +180,15 @@ enum class ordering : std::uint8_t {
 	none,       // -U, and -f which is -aU
 };
 
-// Which of the three times `-l` prints and `-t` sorts by.
+// Which of the four times `-l` prints and `-t` sorts by. Three are POSIX's;
+// `birth` is GNU's `--time=birth` (#223) and the one of the four a `struct
+// stat` is not guaranteed to carry - see `birth_time_of` for what happens on
+// the platform where it does not.
 enum class time_field : std::uint8_t {
 	modified,  // the default
 	changed,   // -c
 	accessed,  // -u
+	birth,     // --time=birth, --time=creation
 };
 
 // `--indicator-style=WORD`, in coreutils' own order, which is also an order of
@@ -243,6 +255,21 @@ enum class size_style : std::uint8_t {
 	sized,  // --block-size=SIZE
 };
 
+// WHO CHOSE THE TIME STYLE (#223), because two options write ONE fact and the
+// last must win: coreutils' `--full-time` is `format = long_format` plus
+// `time_style_option = "full-iso"` - the SAME variable `--time-style` stores
+// into - so `--time-style=iso --full-time` is full-iso and the reverse is iso,
+// both measured. A `string_view` companion cannot say that (a pointer cannot be
+// baked into a row's bytes at compile time), so the two rows share this enum
+// instead and the view rides along: `flag` says read `ls_opts::time_style`,
+// `full_time` says the style is the literal `full-iso`, and `none` is what
+// sends `resolve` to `TIME_STYLE` off the shell and then to `locale`.
+enum class time_style_source : std::uint8_t {
+	none,
+	flag,       // --time-style=STYLE: the style is `ls_opts::time_style`
+	full_time,  // --full-time: the style is full-iso, whatever the view holds
+};
+
 struct ls_opts {
 	layout shape = layout::undecided;
 	// THE `-1` RULE, and it is the one letter here that is not last-one-wins.
@@ -289,6 +316,13 @@ struct ls_opts {
 	size_style sizes = size_style::unset;
 	std::string_view block_size{};
 
+	// `--time-style=STYLE` and `--full-time` (#223). The STYLE is a view for
+	// `block_size`'s reason - `+FORMAT` is an arbitrary strftime string only
+	// `resolve` can judge, and only under the long format, where coreutils judges
+	// it too: `ls --time-style=bogus` without `-l` exits 0, measured.
+	std::string_view time_style{};
+	time_style_source style_from = time_style_source::none;
+
 	// WHAT IS NOT LISTED, as views into argv. coreutils accumulates these into two
 	// linked lists it mallocs a node per pattern for; the pattern text is argv's
 	// either way, so a sink and a vector the lister already owns is the same
@@ -329,14 +363,13 @@ constexpr std::array<args::word_choice, 7> kFormatWords{{
 	args::word("single-column", layout::one_per_line),
 }};
 
-// BIRTH IS NOT HERE, and its absence is #181 ticket 5/7's to fill: coreutils
-// offers `birth` and `creation` for `st_birthtime`, which no field of `ls_opts`
-// can name yet. One visible consequence until then - `--time=c` is UNAMBIGUOUS
-// here and ambiguous in coreutils, because `creation` is the other word that
-// begins with a `c`. It becomes ambiguous the moment the two words arrive, which
-// is the right shape of divergence: a spelling that is accepted now and refused
-// later, never a spelling that quietly means the wrong time.
-constexpr std::array<args::word_choice, 7> kTimeWords{{
+// BIRTH ARRIVED WITH #223 and made `--time=c` AMBIGUOUS, exactly as the note
+// that stood here predicted: `creation` is the other word beginning with a `c`
+// and it names a different time, so argmatch's value rule refuses the prefix
+// where it used to accept it - coreutils' own answer, and the right shape of
+// change: a spelling that was accepted and is now refused, never one that
+// quietly started meaning the wrong time. `--time=ct` is still one word.
+constexpr std::array<args::word_choice, 9> kTimeWords{{
 	args::word("atime", time_field::accessed),
 	args::word("access", time_field::accessed),
 	args::word("use", time_field::accessed),
@@ -344,6 +377,8 @@ constexpr std::array<args::word_choice, 7> kTimeWords{{
 	args::word("status", time_field::changed),
 	args::word("mtime", time_field::modified),
 	args::word("modification", time_field::modified),
+	args::word("birth", time_field::birth),
+	args::word("creation", time_field::birth),
 }};
 
 constexpr std::array<args::word_choice, 4> kIndicatorWords{{
@@ -460,7 +495,8 @@ constexpr std::array<args::word_choice, 7> kSortWords{{
 // not invented: a letter gets the name coreutils gives it or no name at all, so
 // `-p` has none (coreutils spells it `--indicator-style=slash`) and neither do
 // `-C -S -c -f -g -l -m -o -t -u -x -1`. Some rows are LONG-ONLY, exactly as
-// coreutils declares them - `--format`, `--time`, `--indicator-style`, `--hide`,
+// coreutils declares them - `--format`, `--full-time`, `--time`, `--time-style`,
+// `--indicator-style`, `--hide`,
 // `--file-type`, `--no-group`, `--quoting-style`, `--show-control-chars`,
 // `--zero` and
 // `--dereference-command-line-symlink-to-dir` have no short spelling, and
@@ -585,6 +621,14 @@ constexpr auto kLs = args::spec<ls_opts>(
 	args::option{'\0', "format", args::field<&ls_opts::shape>, args::from_words(kFormatWords)}
 		.also(args::field<&ls_opts::one_last>, false)
 		.help("across, commas, horizontal, long, single-column, verbose or vertical"),
+	// `--full-time` IS TWO STORES, coreutils' own: the long format, and the
+	// full-iso style written into the SAME fact `--time-style` writes - which is
+	// `time_style_source` above, and why the second companion is the enum and
+	// not a view.
+	args::option{'\0', "full-time", args::field<&ls_opts::shape>, layout::long_form}
+		.also(args::field<&ls_opts::one_last>, false)
+		.also(args::field<&ls_opts::style_from>, time_style_source::full_time)
+		.help("the long format with full-iso dates; -l --time-style=full-iso"),
 	args::option{'\0', "group-directories-first", args::field<&ls_opts::group_dirs>}
 		.help("list the directories ahead of the files, inside whichever sort is on"),
 	args::option{'\0', "hide", args::field<&ls_opts::hides>, args::value("PATTERN")}
@@ -608,7 +652,10 @@ constexpr auto kLs = args::spec<ls_opts>(
 		.help("none, size, time, version, extension, name or width"),
 	args::option{'\0', "time", args::field<&ls_opts::clock>, args::from_words(kTimeWords)}
 		.also(args::field<&ls_opts::explicit_time>)
-		.help("access, atime, ctime, modification, mtime, status or use"),
+		.help("access, atime, birth, creation, ctime, modification, mtime, status or use"),
+	args::option{'\0', "time-style", args::field<&ls_opts::time_style>, args::value("STYLE")}
+		.also(args::field<&ls_opts::style_from>, time_style_source::flag)
+		.help("full-iso, long-iso, iso, locale or +FORMAT, for the long format's dates"),
 	// `--zero` IS FOUR FACTS, which is why args grew a third companion (#222,
 	// after #219 earned the second). coreutils' ZERO_OPTION sets the terminator,
 	// applies `-1`'s rule verbatim - "one per line unless the format is already
@@ -715,6 +762,16 @@ using number_buffer = char[24];
 [[nodiscard]] std::string_view unsigned_text(std::uintmax_t value, number_buffer& buffer) noexcept {
 	const int written = std::snprintf(buffer, sizeof(number_buffer), "%llu",
 	                                  static_cast<unsigned long long>(value));
+	return written < 0 ? std::string_view{}
+	                   : std::string_view{buffer, static_cast<std::size_t>(written)};
+}
+
+// The signed twin, for the one signed number the long format can print: a
+// timestamp no format will render falls back to its raw seconds (#223, ls.c's
+// `timetostr` path), and seconds before the epoch are negative.
+[[nodiscard]] std::string_view signed_text(std::intmax_t value, number_buffer& buffer) noexcept {
+	const int written =
+		std::snprintf(buffer, sizeof(number_buffer), "%lld", static_cast<long long>(value));
 	return written < 0 ? std::string_view{}
 	                   : std::string_view{buffer, static_cast<std::size_t>(written)};
 }
@@ -1200,32 +1257,204 @@ using size_buffer = char[48];
 // a file written in the very second `ls` runs is recent here and old there.
 inline constexpr std::time_t kHalfYear = 31556952 / 2;
 
-void write_time(std::time_t when, std::time_t now, char out[32]) {
-	std::tm tm{};
-	if (::localtime_r(&when, &tm) == nullptr) {
-		out[0] = '\0';
-		return;
+// THE TWO FORMATS A LONG LISTING RUNS ON (#223), coreutils' `long_time_format`
+// pair: one for the old rows, one for the recent, chosen per row by the rule
+// above. The defaults are its compiled-in defaults - what `ls -l` has printed
+// since #180 - and every style `--time-style` names is just a different pair.
+struct time_formats {
+	std::string_view old;     // strftime, for rows older than half a year
+	std::string_view recent;  // strftime, for rows within it
+};
+
+// The `locale` style AND the default. coreutils asks `dcgettext` for the
+// locale's own pair and gets these very strings back everywhere LC_TIME is C or
+// POSIX - and for this shell that is EVERYWHERE, deliberately: the shell never
+// calls `setlocale` (see `sort_entries` on why a global locale is refused), no
+// message catalog is loaded, and a translated date in a listing whose every
+// diagnostic is English would be the odd cell out. So `locale` here IS the
+// traditional format, which is also what gls prints under `LC_ALL=C`, measured.
+inline constexpr time_formats kTraditionalTime{"%b %e  %Y", "%b %e %H:%M"};
+
+// ls.c's four named styles, `time_style_args`, in its order. Matched with
+// argmatch's grammar - exact word, else a prefix unique BY VALUE - so `full`
+// is full-iso, `i` is iso, and `l` is refused because long-iso and locale
+// disagree; all measured against gls 9.11.
+enum class named_time_style : std::uint8_t {
+	invalid,
+	full_iso,  // %Y-%m-%d %H:%M:%S.%N %z, both rows: the one style with NANOSECONDS
+	long_iso,  // %Y-%m-%d %H:%M, both rows
+	iso,       // the pair that DIFFERS: %Y-%m-%d (and a pad) old, %m-%d %H:%M recent
+	locale,    // the traditional pair above
+};
+struct time_style_word {
+	std::string_view text;
+	named_time_style value;
+};
+constexpr std::array<time_style_word, 4> kTimeStyleWords{{
+	{"full-iso", named_time_style::full_iso},
+	{"long-iso", named_time_style::long_iso},
+	{"iso", named_time_style::iso},
+	{"locale", named_time_style::locale},
+}};
+
+[[nodiscard]] named_time_style match_time_style_word(std::string_view text) noexcept {
+	if (text.empty())
+		return named_time_style::invalid;  // "" prefixes all four: ambiguous
+	named_time_style found = named_time_style::invalid;
+	for (const time_style_word& word : kTimeStyleWords) {
+		if (word.text == text)
+			return word.value;
+		if (word.text.size() > text.size() && word.text.substr(0, text.size()) == text) {
+			if (found != named_time_style::invalid && found != word.value)
+				return named_time_style::invalid;  // ambiguous
+			found = word.value;
+		}
 	}
-	const bool recent = when >= now - kHalfYear && when <= now;
-	const char* const shape = recent ? "%b %e %H:%M" : "%b %e  %Y";
-	if (std::strftime(out, 32, shape, &tm) == 0)
-		out[0] = '\0';
+	return found;
 }
 
-// The time `-c` and `-u` select. POSIX's three, through the `st_atime` /
-// `st_mtime` / `st_ctime` names rather than through `st_mtim` or `st_mtimespec`:
-// the macros are POSIX and identical on both platforms, and a nanosecond is
-// nothing the DATE COLUMN prints - `write_time`'s one caller wants seconds.
+// THE TIMESTAMP BUFFER, one size for every style. 32 bytes held the two
+// traditional shapes; full-iso's nanoseconds and zone need 35, and a `+FORMAT`
+// is as long as the person made it - coreutils caps the rendered stamp at 1000
+// bytes (`TIME_STAMP_LEN_MAXIMUM`, its own DoS note) and a format that will not
+// fit falls to the numeric path below, which is also what its `nstrftime`
+// returning 0 does. The buffers are the printer's stack frame, once per block
+// and never per row.
+inline constexpr std::size_t kTimeBufferSize = 1024;
+
+// strftime PLUS `%N`, which is the one conversion full-iso needs that libc does
+// not have - it is gnulib nstrftime's. The format is rewritten into a stack
+// buffer with every `%N` already digits (digits are no one's conversion
+// specifier, so the rewrite cannot change what strftime sees), then handed to
+// the libc whole - `%z` and the rest stay the platform's. `%3N` truncates to
+// milliseconds and `%12N` zero-pads on the right, nstrftime's own widths,
+// measured against gls; `%%N` stays a literal because the rewrite copies `%%`
+// as the pair it is.
+//
+// Returns the stamp's length, or -1 when it cannot be rendered - a format that
+// outgrew the buffer, or strftime answering 0. An EMPTY format is length 0 and
+// SUCCESS, which `--time-style=+` needs: gls prints an empty cell there, not a
+// fallback number, measured.
+[[nodiscard]] std::ptrdiff_t format_time(std::string_view format, const std::tm& tm, long nsec,
+                                         char out[kTimeBufferSize]) noexcept {
+	char expanded[kTimeBufferSize];
+	std::size_t at = 0;
+	std::size_t i = 0;
+	while (i < format.size()) {
+		if (format[i] != '%') {
+			if (at + 1 >= sizeof expanded)
+				return -1;
+			expanded[at++] = format[i++];
+			continue;
+		}
+		// `%`, maybe digits, `N` is ours; `%%` is copied as the pair so a later
+		// pass cannot see the second `%` as a prefix; anything else is strftime's.
+		// The width digits go through `scan_digits` - substrate/numeric.h is the
+		// tree's ONE reader of digits, guard-tested - clamped at the buffer, past
+		// which the stamp could not fit anyway.
+		const digit_run run = scan_digits(format.substr(i + 1), 10, kTimeBufferSize);
+		const std::size_t j = i + 1 + run.consumed;
+		if (j < format.size() && format[j] == 'N' && !(run.consumed > 0 && run.value == 0)) {
+			const std::size_t width = run.consumed == 0 ? 9 : static_cast<std::size_t>(run.value);
+			if (run.overflowed || at + width >= sizeof expanded)
+				return -1;
+			char digits[10];
+			std::snprintf(digits, sizeof digits, "%09ld", nsec < 0 ? 0L : nsec);
+			for (std::size_t d = 0; d < width; ++d)
+				expanded[at++] = d < 9 ? digits[d] : '0';
+			i = j + 1;
+			continue;
+		}
+		if (at + 2 >= sizeof expanded)
+			return -1;
+		expanded[at++] = '%';
+		++i;
+		if (i < format.size() && format[i] == '%') {
+			expanded[at++] = '%';
+			++i;
+		}
+	}
+	expanded[at] = '\0';
+	if (at == 0) {
+		out[0] = '\0';
+		return 0;
+	}
+	const std::size_t written = std::strftime(out, kTimeBufferSize, expanded, &tm);
+	if (written == 0) {
+		// Zero is strftime's overflow AND a genuinely empty rendering; a nonempty
+		// format that prints nothing is exotic enough that both fall to the
+		// numeric path, which is where coreutils' nstrftime failure goes too.
+		out[0] = '\0';
+		return -1;
+	}
+	return static_cast<std::ptrdiff_t>(written);
+}
+
+// One row's date cell, or -1 for the numeric fallback - a time `localtime_r`
+// will not break down, or a format that will not render. The recent/old choice
+// compares SECONDS where coreutils compares whole timespecs, which moves
+// exactly one case (see `kHalfYear` above) and moves it identically for every
+// style.
+[[nodiscard]] std::ptrdiff_t write_time(std::time_t when, long nsec, std::time_t now,
+                                        const time_formats& formats,
+                                        char out[kTimeBufferSize]) noexcept {
+	std::tm tm{};
+	if (::localtime_r(&when, &tm) == nullptr)
+		return -1;
+	const bool recent = when >= now - kHalfYear && when <= now;
+	return format_time(recent ? formats.recent : formats.old, tm, nsec, out);
+}
+
+// THE BIRTH TIME, OR THE SENTINEL. gnulib's `get_stat_birthtime` whole: `{-1,
+// -1}` is "this platform or this filesystem cannot say", and the readers - the
+// date column and the sort - treat it as coreutils does (a `?` cell; an order
+// one second before the epoch). Darwin spells the member `st_birthtimespec`,
+// FreeBSD and NetBSD `st_birthtim`, and both families sometimes signal absence
+// with a ZERO or junk timestamp, so the value is validated the way gnulib
+// validates it - which can call a file genuinely born at the epoch unknowable,
+// gnulib's own documented trade. On Linux `struct stat` has no member at all
+// and the answer came from `statx` at gobble time, parked in `st_mtim` -
+// coreutils' own trick ("since we only need one timestamp type, store birth
+// time in st_mtim"), safe because nothing reads the modified clock while the
+// selected clock is birth.
+[[nodiscard]] struct timespec birth_time_of(const struct stat& st) noexcept {
+#if defined(__APPLE__)
+	struct timespec t = st.st_birthtimespec;
+#elif defined(__FreeBSD__) || defined(__NetBSD__)
+	struct timespec t = st.st_birthtim;
+#elif defined(__linux__)
+	return st.st_mtim;  // `gobble` already validated statx's answer
+#else
+	struct timespec t;
+	t.tv_sec = -1;
+	t.tv_nsec = -1;
+	return t;
+#endif
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__)
+	if (!(t.tv_sec != 0 && 0 <= t.tv_nsec && t.tv_nsec < 1000000000)) {
+		t.tv_sec = -1;
+		t.tv_nsec = -1;
+	}
+	return t;
+#endif
+}
+
+// The time `-c`, `-u` and `--time=` select. POSIX's three through the
+// `st_atime` / `st_mtime` / `st_ctime` names - the macros are POSIX and
+// identical on both platforms - and birth through `birth_time_of`, whose
+// nanoseconds `time_ns_of` below reads so the pair stays one timespec.
 [[nodiscard]] std::time_t time_of(const struct stat& st, time_field which) noexcept {
 	switch (which) {
 	case time_field::changed: return st.st_ctime;
 	case time_field::accessed: return st.st_atime;
+	case time_field::birth: return birth_time_of(st).tv_sec;
 	case time_field::modified: break;
 	}
 	return st.st_mtime;
 }
 
-// The same clock's NANOSECONDS, for the SORT and only the sort (#221).
+// The same clock's NANOSECONDS, for the SORT (#221) and, since #223, for the
+// one style that prints them - full-iso's `%N`.
 //
 // `-t` compares whole timespecs in coreutils (`cmp_mtime` goes through
 // `timespec_cmp`), and the difference is not academic: every file `touch`ed in
@@ -1241,6 +1470,7 @@ void write_time(std::time_t when, std::time_t now, char out[32]) {
 	switch (which) {
 	case time_field::changed: return st.st_ctimespec.tv_nsec;
 	case time_field::accessed: return st.st_atimespec.tv_nsec;
+	case time_field::birth: return birth_time_of(st).tv_nsec;
 	case time_field::modified: break;
 	}
 	return st.st_mtimespec.tv_nsec;
@@ -1248,6 +1478,7 @@ void write_time(std::time_t when, std::time_t now, char out[32]) {
 	switch (which) {
 	case time_field::changed: return st.st_ctim.tv_nsec;
 	case time_field::accessed: return st.st_atim.tv_nsec;
+	case time_field::birth: return birth_time_of(st).tv_nsec;
 	case time_field::modified: break;
 	}
 	return st.st_mtim.tv_nsec;
@@ -1303,6 +1534,7 @@ private:
 	// --- resolution ---------------------------------------------------------
 	void resolve(runtime::shell_state& state);
 	void resolve_sizes(runtime::shell_state& state);
+	void resolve_time_style(runtime::shell_state& state);
 	[[nodiscard]] std::size_t terminal_width(runtime::shell_state& state) const;
 	[[nodiscard]] std::size_t tab_stop(runtime::shell_state& state) const;
 
@@ -1388,12 +1620,27 @@ private:
 	size_format _blocks{};
 	size_format _sizes{};
 	std::time_t _now = 0;
+	// THE RESOLVED TIME STYLE (#223): the format pair after the flags,
+	// `TIME_STYLE` and the `posix-` rule have all spoken, and the width the
+	// NUMERIC fallback pads to - coreutils' `long_time_expected_width`, the
+	// epoch rendered through the old-row format ONCE per invocation, so a cell
+	// that cannot be a date (`--time=birth` where the filesystem cannot say) is
+	// still as wide as the dates it sits among.
+	time_formats _time = kTraditionalTime;
+	std::size_t _time_width = 0;
 	int _status = 0;
 	// A `--block-size` this will not take. The parse accepted the WORD - it is a
 	// well-formed option with an argument - and only the argument's grammar can
 	// refuse it, which happens in `resolve` and is reported by `run` rather than
 	// from a constructor half way through a listing.
 	bool _bad_block_size = false;
+	// And a time style this will not take, on the same route. Unlike the block
+	// size the WORD may be the environment's rather than an option's - a junk
+	// `TIME_STYLE` under `-l` is refused too, coreutils' behaviour and NOT the
+	// quiet fallback `QUOTING_STYLE` gets: gls warns about the one and refuses to
+	// run under the other, both measured, so the two variables genuinely differ
+	// and copying the quiet answer here would invent leniency gls does not have.
+	bool _bad_time_style = false;
 
 	// Reused for the whole invocation. `clear()` keeps the capacity, which is the
 	// point: a `-R` over a deep tree pays the largest directory's allocation once.
@@ -1538,6 +1785,109 @@ void lister::resolve_sizes(runtime::shell_state& state) {
 		_blocks = size_format{1024, false, false, false, false};
 }
 
+// WHAT THE DATE COLUMN LOOKS LIKE (#223), ls.c's time-style region whole, and
+// like it this runs ONLY under the long format - `ls --time-style=bogus` into
+// a pipe exits 0 because nothing would have read the style, measured.
+//
+// The chain: `--time-style` or `--full-time` (one store between them, see
+// `time_style_source`), else `TIME_STYLE` off the shell (the shell's own
+// variable, for `terminal_width`'s reason about COLUMNS), else `locale`. Then
+// the `posix-` rule, then a `+FORMAT` or one of the four words.
+//
+// `posix-` IS MAPPED ONTO `POSIXLY_CORRECT`, and this is the one deliberate
+// translation in the region: coreutils' rule is "a posix- style takes effect
+// only outside the POSIX locale" - `hard_locale (LC_TIME)` - and this shell
+// HAS no LC_TIME, by the standing decision that it never calls `setlocale`
+// (see `sort_entries`). The knob a lesh user has for "be POSIX about it" is
+// `POSIXLY_CORRECT`, already honoured three functions up in the block-size
+// chain, so a posix- style defers to THAT: set, the style is ignored and the
+// traditional pair stands; unset, the prefix is stripped - repeatedly, as
+// ls.c's `while` strips it - and the style takes effect. The visible
+// divergence is one-sided and only under `LC_TIME=C`-like environments, where
+// gls ignores the style unconditionally and this shell needs the variable to
+// say so.
+void lister::resolve_time_style(runtime::shell_state& state) {
+	if (_shape != layout::long_form)
+		return;
+
+	std::string_view style;
+	bool have = true;
+	switch (_opts.style_from) {
+	case time_style_source::flag: style = _opts.time_style; break;
+	case time_style_source::full_time: style = "full-iso"; break;
+	case time_style_source::none: have = state.lookup("TIME_STYLE", style); break;
+	}
+
+	bool posix_silenced = false;
+	if (have) {
+		while (style.size() >= 6 && style.substr(0, 6) == "posix-") {
+			std::string_view ignored;
+			if (state.lookup("POSIXLY_CORRECT", ignored)) {
+				posix_silenced = true;  // the traditional pair stands
+				break;
+			}
+			style.remove_prefix(6);
+		}
+	}
+
+	if (have && !posix_silenced) {
+		if (!style.empty() && style.front() == '+') {
+			// `+FORMAT`, with ls.c's newline grammar: none and both rows share the
+			// format, one and it SPLITS - old above, recent below - and a second
+			// newline in the recent half is refused outright. The halves are views
+			// into the argument (or the variable), never copies, which is also why
+			// the environment's format needs no `xmemdup0` here.
+			const std::string_view format = style.substr(1);
+			const std::size_t split = format.find('\n');
+			if (split == std::string_view::npos) {
+				_time.old = format;
+				_time.recent = format;
+			} else {
+				_time.old = format.substr(0, split);
+				_time.recent = format.substr(split + 1);
+				if (_time.recent.find('\n') != std::string_view::npos)
+					_bad_time_style = true;
+			}
+		} else {
+			switch (match_time_style_word(style)) {
+			case named_time_style::full_iso:
+				_time.old = "%Y-%m-%d %H:%M:%S.%N %z";
+				_time.recent = _time.old;
+				break;
+			case named_time_style::long_iso:
+				_time.old = "%Y-%m-%d %H:%M";
+				_time.recent = _time.old;
+				break;
+			case named_time_style::iso:
+				// THE ONE NAMED PAIR THAT DIFFERS, ls.c's own strings: the old row
+				// is the date and a trailing space - its eleventh column, so both
+				// rows are eleven wide and the block still lines up.
+				_time.old = "%Y-%m-%d ";
+				_time.recent = "%m-%d %H:%M";
+				break;
+			case named_time_style::locale:
+				break;  // the traditional pair, argued at `kTraditionalTime`
+			case named_time_style::invalid:
+				_bad_time_style = true;
+				break;
+			}
+		}
+	}
+
+	// `long_time_expected_width`, measured ONCE: the epoch through the old-row
+	// format is what the numeric fallback pads to, so a `?` sits where a date
+	// would. Zero when even the epoch will not render, exactly as in ls.c.
+	_time_width = 0;
+	std::tm tm{};
+	std::time_t epoch = 0;
+	char stamp[kTimeBufferSize];
+	if (::localtime_r(&epoch, &tm) != nullptr) {
+		const std::ptrdiff_t width = format_time(_time.old, tm, 0, stamp);
+		if (width > 0)
+			_time_width = static_cast<std::size_t>(width);
+	}
+}
+
 // Everything the parse could not decide on its own.
 void lister::resolve(runtime::shell_state& state) {
 	const bool a_terminal = ::isatty(STDOUT_FILENO) != 0;
@@ -1606,6 +1956,7 @@ void lister::resolve(runtime::shell_state& state) {
 	_tab_stop = tab_stop(state);
 	_eol = _opts.eol;
 	resolve_sizes(state);
+	resolve_time_style(state);
 	_now = std::time(nullptr);
 
 	// THE ALIGNMENT PAD IS A FACT OF THE STYLE AND THE FORMAT, ls.c's
@@ -1749,6 +2100,7 @@ void lister::gobble(std::string_view name, const char* full_path, bool command_l
 	// rule and the reason a plain `ls dir` asks nothing.
 	if (command_line || needs_stat()) {
 		int err = 0;
+		bool via_lstat = false;
 		switch (_opts.links) {
 		case follow::always:
 			err = ::stat(full_path, &f.st);
@@ -1773,8 +2125,41 @@ void lister::gobble(std::string_view name, const char* full_path, bool command_l
 			// `lstat`, not `stat`: a symlink is listed as the link it is, which is
 			// what makes the `l` in the mode column mean anything.
 			err = ::lstat(full_path, &f.st);
+			via_lstat = true;
 			break;
 		}
+#if defined(__linux__)
+		// THE BIRTH TIME NEEDS A SECOND QUESTION HERE (#223): Linux's `struct
+		// stat` has no birth member, only `statx` answers, and the answer is
+		// parked in `st_mtim` - coreutils' own trick, safe while the selected
+		// clock is birth because nothing then reads the modified clock (see
+		// `birth_time_of`). coreutils replaces the stat with statx wholesale;
+		// this asks TWICE, deliberately - porting `statx_to_stat` is a hundred
+		// untestable lines on a macOS-only test machine, the extra syscall is
+		// paid only under `--time=birth`, and the performance rule's "one
+		// syscall per entry only where the format demands it" is exactly this:
+		// birth is a fact one syscall cannot carry. A kernel or filesystem that
+		// cannot say (statx failing, or the BTIME bit unanswered) leaves the
+		// sentinel, so the row prints `?` rather than a fictitious date - and a
+		// glibc too old to declare statx compiles the sentinel alone, the same
+		// degradation at build time. `via_lstat` keeps the follow decision the
+		// stat above already made.
+		if (_opts.clock == time_field::birth && err == 0) {
+			f.st.st_mtim.tv_sec = -1;
+			f.st.st_mtim.tv_nsec = -1;
+#ifdef STATX_BTIME
+			struct statx stx {};
+			if (::statx(AT_FDCWD, full_path, via_lstat ? AT_SYMLINK_NOFOLLOW : 0, STATX_BTIME,
+			            &stx) == 0 &&
+			    (stx.stx_mask & STATX_BTIME) != 0) {
+				f.st.st_mtim.tv_sec = static_cast<std::time_t>(stx.stx_btime.tv_sec);
+				f.st.st_mtim.tv_nsec = static_cast<long>(stx.stx_btime.tv_nsec);
+			}
+#endif
+		}
+#else
+		(void)via_lstat;
+#endif
 		if (err != 0) {
 			failure(command_line, "cannot access", full_path, errno);
 			// AN OPERAND THAT COULD NOT BE REACHED IS NOT LISTED AT ALL, and the
@@ -2353,7 +2738,7 @@ void lister::print_long() {
 	std::string owner;
 	std::string group;
 	char mode[11];
-	char when[32];
+	char when[kTimeBufferSize];
 	number_buffer buffer;
 	size_buffer sized;
 
@@ -2417,10 +2802,42 @@ void lister::print_long() {
 				break;
 			case column::date:
 				if (ok) {
-					write_time(time_of(f.st, _opts.clock), _now, when);
-					cell(row, column::date, when);
+					// The date, or ls.c's two fallbacks: a time whose format will not
+					// render prints its raw SECONDS, and a birth the filesystem
+					// cannot say prints `?` - both right-aligned to the width a date
+					// would have taken (`_time_width`, measured once in resolve), so
+					// the column holds its shape around them.
+					const std::time_t seconds = time_of(f.st, _opts.clock);
+					const long nanoseconds = time_ns_of(f.st, _opts.clock);
+					const bool known = _opts.clock != time_field::birth || seconds != -1 ||
+					                   nanoseconds != -1;
+					std::ptrdiff_t length =
+						known ? write_time(seconds, nanoseconds, _now, _time, when) : -1;
+					if (length < 0) {
+						const std::string_view text =
+							known ? signed_text(static_cast<std::intmax_t>(seconds), buffer)
+							      : std::string_view{"?"};
+						std::size_t at = 0;
+						for (std::size_t pad = text.size();
+						     pad < _time_width && at + 1 < sizeof when; ++pad)
+							when[at++] = ' ';
+						for (const char c : text)
+							if (at + 1 < sizeof when)
+								when[at++] = c;
+						when[at] = '\0';
+						length = static_cast<std::ptrdiff_t>(at);
+					}
+					cell(row, column::date,
+					     std::string_view{when, static_cast<std::size_t>(length)});
 				} else {
-					cell(row, column::date, "?");
+					// A row `stat` refused takes the same padded `?` the unknowable
+					// birth does - ls.c's one `%*s` serves both.
+					std::size_t at = 0;
+					for (std::size_t pad = 1; pad < _time_width && at + 1 < sizeof when; ++pad)
+						when[at++] = ' ';
+					when[at++] = '?';
+					when[at] = '\0';
+					cell(row, column::date, std::string_view{when, at});
 				}
 				break;
 			case column::name: {
@@ -2478,13 +2895,23 @@ void lister::print_long() {
 					: text.size();
 			if (i != 0)
 				std::fputc(' ', stdout);
+			// THE DATE COLUMN IS NEVER PADDED HERE (#223): ls.c writes the stamp
+			// and one space, full stop, so a ragged `+FORMAT` - one line for the
+			// old rows, a different width for the recent - misaligns the names in
+			// gls and misaligns them identically here, measured byte for byte.
+			// Every alignment the column does have is baked into the CELL: the
+			// named styles render equal widths by construction (iso's old row
+			// carries its trailing space for exactly this), and the two fallbacks
+			// - the raw seconds, the `?` - pad themselves to `_time_width` where
+			// they are rendered.
+			const bool pad_free = _order[i] == column::date;
 			if (kRightAligned[index])
 				for (std::size_t pad = width; pad < _widths[index]; ++pad)
 					std::fputc(' ', stdout);
 			std::fwrite(text.data(), 1, text.size(), stdout);
 			// The LAST column is never padded on the right; a listing whose lines
 			// end in invisible spaces is a listing a `diff` disagrees with.
-			if (!kRightAligned[index] && i + 1 != _order_size)
+			if (!kRightAligned[index] && !pad_free && i + 1 != _order_size)
 				for (std::size_t pad = width; pad < _widths[index]; ++pad)
 					std::fputc(' ', stdout);
 		}
@@ -2683,6 +3110,16 @@ int lister::run(char** operands) {
 	if (_bad_block_size)
 		return runtime::report_option_error(
 			"ls", args::error{args::error_kind::invalid_argument, '\0', "block-size"});
+
+	// A TIME STYLE NOBODY CAN READ, on the same route (#223): an unknown or
+	// ambiguous word, or a `+FORMAT` with a newline in its recent half. The word
+	// may have been `TIME_STYLE`'s rather than the option's - coreutils refuses
+	// that one too, with a wording of its own; here both go through the tree's
+	// one option diagnostic, named for the option the variable stands in for.
+	// The status is coreutils' 2 either way.
+	if (_bad_time_style)
+		return runtime::report_option_error(
+			"ls", args::error{args::error_kind::invalid_argument, '\0', "time-style"});
 
 	std::size_t count = 0;
 	for (char** a = operands; *a != nullptr; ++a)
