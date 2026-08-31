@@ -105,6 +105,7 @@ enum class numeric_site : uint8_t {
 	csi_parameter,                // `ESC [ 1 ; 5 C`                  decode.cpp
 	editor_repeat_count,          // `3dd` at the prompt                  vi.cpp
 	option_argument,              // `-n 5` for any utility              args.cpp
+	terminal_columns,             // `$COLUMNS` read by `ls -C`            ls.cpp
 	count_,                       // must stay last
 };
 
@@ -180,6 +181,13 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// refused there rather than here, because the sign is well formed and the
 	// field is what makes it wrong.
 	{numeric_site::option_argument,            INT64_MIN,      INT64_MAX,      true,  numeric_blanks::none},
+	// `$COLUMNS`, which `ls -C` measures its columns against. Non-negative and
+	// bounded by the representation, because the SEMANTIC bound - a width of
+	// zero is no width at all, and coreutils then falls back to 80 - is the
+	// caller's, exactly as `trap`'s NSIG is. A variable a user typed by hand is
+	// the ordinary way this arrives wrong, so refusing rather than clamping is
+	// what the caller wants, and `not_a_number` is what tells it so.
+	{numeric_site::terminal_columns,           0,              kNumericIntMax, false, numeric_blanks::none},
 };
 
 // The registry guard, in #35's shape. The first catches a site added to the enum

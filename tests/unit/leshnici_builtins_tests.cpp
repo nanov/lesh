@@ -13,14 +13,26 @@
 
 #include <array>
 #include <cstdio>
+#include <ctime>
 #include <deque>
+#include <fcntl.h>
 #include <fstream>
 #include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <termios.h>
+#include <unistd.h>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <util.h>
+#else
+#include <pty.h>
+#endif
 
 using namespace lesh::runtime;
 using namespace lesh::syntax;
@@ -243,6 +255,69 @@ protected:
 		LeshniciBuiltinsTest::SetUp();
 		state.opts().leshnici = true;
 	}
+
+	// A COMMAND WITH A TERMINAL ON THE OTHER SIDE OF FD 1.
+	//
+	// Half of what POSIX says about `ls` is conditional on there being one: the
+	// multi-column default, and `-q`'s. A pipe cannot answer `isatty` and the
+	// process's own terminal is not a test's to borrow (#134's rule), so this
+	// dup's the SLAVE of an `openpty` pair over standard output for exactly the
+	// length of one command and reads the master afterwards.
+	//
+	// KEEP THE OUTPUT SMALL. Nothing reads the master while the command runs, so
+	// a listing bigger than the terminal's output queue would block inside the
+	// builtin and hang the suite. Every caller here writes a handful of names.
+	std::string capture_on_tty(const std::string& src, unsigned short columns = 80) {
+		int master = -1;
+		int slave = -1;
+		struct winsize size {};
+		size.ws_col = columns;
+		size.ws_row = 24;
+		if (::openpty(&master, &slave, nullptr, nullptr, &size) != 0)
+			return {};
+		::fcntl(master, F_SETFL, O_NONBLOCK);
+
+		std::fflush(stdout);
+		const int saved = ::dup(STDOUT_FILENO);
+		(void)::dup2(slave, STDOUT_FILENO);
+		(void)run(src);
+		std::fflush(stdout);
+		(void)::dup2(saved, STDOUT_FILENO);
+		::close(saved);
+
+		// DRAINED BEFORE THE SLAVE IS CLOSED. Closing a terminal descriptor with
+		// output still queued waits for it to go out and then throws it away, which
+		// is 600 ms of nothing per call - the same trap `ui_loop_tests`' pty pair
+		// documents at its destructor.
+		std::string raw;
+		for (;;) {
+			char buffer[4096];
+			const ssize_t got = ::read(master, buffer, sizeof buffer);
+			if (got <= 0)
+				break;
+			raw.append(buffer, static_cast<std::size_t>(got));
+		}
+		::close(slave);
+		::close(master);
+		// A terminal turns every `\n` into `\r\n` on the way out (ONLCR). The
+		// carriage returns are the pty's and not the utility's.
+		std::string text;
+		for (const char c : raw)
+			if (c != '\r')
+				text.push_back(c);
+		return text;
+	}
+
+	// A file's three times, set to `when`. `-t` and the long format's date rule
+	// are both about times a test has to CHOOSE; letting the files carry whatever
+	// the clock said would make the order they come out in a coincidence.
+	void set_time(std::string_view name, std::time_t when) const {
+		struct timeval times[2];
+		times[0].tv_sec = when;
+		times[0].tv_usec = 0;
+		times[1] = times[0];
+		ASSERT_EQ(::utimes(data_file(name).c_str(), times), 0);
+	}
 };
 
 } // namespace
@@ -267,14 +342,24 @@ TEST_F(LeshniciUtilitiesTest, LsMinusAIncludesTheDotFiles) {
 	EXPECT_NE(listing.find("..\n"), std::string::npos) << listing;
 }
 
-TEST_F(LeshniciUtilitiesTest, LsMinusLWritesAModeStringAndTheName) {
+TEST_F(LeshniciUtilitiesTest, LsMinusLWritesATotalAModeStringAndTheName) {
 	write_file("sized", "0123456789");
 	const std::string listing = capture("ls -l " + data);
-	// One row, ending in the name, beginning with a regular file's mode.
-	EXPECT_EQ(listing.compare(0, 1, "-"), 0) << listing;
-	EXPECT_NE(listing.find(" 10 "), std::string::npos)
-		<< "the size column: " << listing;
-	EXPECT_NE(listing.find("sized\n"), std::string::npos) << listing;
+	// THE `total` LINE COMES FIRST, and POSIX owes it for every long listing of a
+	// DIRECTORY's contents - `ls -l dir`, never `ls -l file`, which is the case
+	// below. #165's `ls` did not write one; a listing without it is not the
+	// utility POSIX describes.
+	EXPECT_EQ(listing.compare(0, 6, "total "), 0) << listing;
+	const std::string row = listing.substr(listing.find('\n') + 1);
+	EXPECT_EQ(row.compare(0, 1, "-"), 0) << row;
+	EXPECT_NE(row.find(" 10 "), std::string::npos) << "the size column: " << row;
+	EXPECT_NE(row.find("sized\n"), std::string::npos) << row;
+
+	// A FILE OPERAND HAS NO TOTAL. There is no directory whose blocks it could
+	// be the sum of, which is the line coreutils draws too.
+	const std::string one = capture("ls -l " + data_file("sized"));
+	EXPECT_EQ(one.compare(0, 1, "-"), 0) << one;
+	EXPECT_EQ(one.find("total"), std::string::npos) << one;
 }
 
 TEST_F(LeshniciUtilitiesTest, LsNamesEachDirectoryOnlyWhenMoreThanOneWasAsked) {
@@ -291,15 +376,67 @@ TEST_F(LeshniciUtilitiesTest, LsNamesEachDirectoryOnlyWhenMoreThanOneWasAsked) {
 	EXPECT_NE(both.find(sub + ":\n"), std::string::npos) << both;
 }
 
-TEST_F(LeshniciUtilitiesTest, LsReportsAnOperandItCannotReachAndCarriesOn) {
+TEST_F(LeshniciUtilitiesTest, LsReportsAnOperandItCannotReachAndLeavesItOutOfTheListing) {
 	write_file("here", "");
-	// 1, not 2: the command line was the right shape and the filesystem was not
-	// what the script assumed. coreutils draws the same line.
-	EXPECT_EQ(run("ls " + data_file("nosuch") + " 2>/dev/null"), 1);
+	// 2, AND THE LINE IS WHERE THE NAME CAME FROM. coreutils' `file_failure`
+	// passes `command_line_arg` straight through to `set_exit_status`: an OPERAND
+	// that is not there is the script naming something wrong, which is serious,
+	// and an entry that turned up inside a directory and could not be stat'd is
+	// the filesystem moving under a command that was right, which is minor. #165
+	// answered 1 to both and said coreutils did too; it does not.
+	EXPECT_EQ(run("ls " + data_file("nosuch") + " 2>/dev/null"), 2);
+
+	// NOTHING ON STANDARD OUTPUT. The diagnostic is stderr's and the listing must
+	// not name a path that is not there - `gobble_file` returns before the entry
+	// joins the block, so `ls a b > names` leaves a file the next command can
+	// read. Asserting only that the GOOD operand appears is what let this ship
+	// wrong: the bad one was being printed beside it.
+	EXPECT_EQ(capture("ls " + data_file("nosuch") + " 2>/dev/null"), "");
 	const std::string listing =
 		capture("ls " + data_file("nosuch") + " " + data + " 2>/dev/null");
-	EXPECT_NE(listing.find("here\n"), std::string::npos)
-		<< "the operand after the bad one is still listed: " << listing;
+	EXPECT_EQ(listing, "here\n") << listing;
+	EXPECT_EQ(listing.find("nosuch"), std::string::npos)
+		<< "the operand that was not there must not be in the listing: " << listing;
+
+	// A directory it cannot OPEN is an operand too, and answers the same way -
+	// with nothing on standard output, not even a header.
+	const std::string locked = data_file("locked");
+	ASSERT_EQ(::mkdir(locked.c_str(), 0755), 0);
+	ASSERT_EQ(::chmod(locked.c_str(), 0), 0);
+	if (::geteuid() != 0) {
+		EXPECT_EQ(run("ls " + locked + " 2>/dev/null"), 2);
+		EXPECT_EQ(capture("ls " + locked + " 2>/dev/null"), "");
+	}
+	ASSERT_EQ(::chmod(locked.c_str(), 0755), 0);
+}
+
+TEST_F(LeshniciUtilitiesTest, LsStillListsAnEntryInsideADirectoryThatItCannotStat) {
+	// THE OTHER HALF OF THE RULE ABOVE, and the reason the two cases are not one
+	// branch. A directory that is READABLE but not SEARCHABLE hands out its names
+	// through `readdir` and refuses every `stat` on them, so the entry provably
+	// exists and its attributes provably do not. Dropping it would make the
+	// listing lie about what the directory holds, so it keeps a row of `?`s - and
+	// the status is 1, because the command line was right.
+	if (::geteuid() == 0)
+		GTEST_SKIP() << "root is not refused the stat this case is about";
+	const std::string closed = data_file("closed");
+	ASSERT_EQ(::mkdir(closed.c_str(), 0755), 0);
+	{
+		std::ofstream out{closed + "/entry"};
+		out << "x";
+	}
+	ASSERT_EQ(::chmod(closed.c_str(), 0600), 0);
+
+	const std::string listing = capture("ls -l " + closed + " 2>/dev/null");
+	EXPECT_NE(listing.find("?????????? "), std::string::npos) << listing;
+	EXPECT_NE(listing.find(" entry\n"), std::string::npos)
+		<< "the name readdir handed over is still listed: " << listing;
+	EXPECT_EQ(run("ls -l " + closed + " >/dev/null 2>&1"), 1);
+	// A format that needs no stat is not affected by one it never asked for.
+	EXPECT_EQ(capture("ls " + closed + " 2>/dev/null"), "entry\n");
+	EXPECT_EQ(run("ls " + closed + " >/dev/null 2>&1"), 0);
+
+	ASSERT_EQ(::chmod(closed.c_str(), 0755), 0);
 }
 
 TEST_F(LeshniciUtilitiesTest, LsRefusesALetterItDoesNotHave) {
@@ -307,6 +444,311 @@ TEST_F(LeshniciUtilitiesTest, LsRefusesALetterItDoesNotHave) {
 	// error in one never ends a non-interactive shell however POSIX 2.8.1 reads.
 	EXPECT_EQ(run("ls -Z 2>/dev/null"), 2);
 	EXPECT_EQ(capture("ls -Z 2>/dev/null; echo reached"), "reached\n");
+}
+
+// --- ls: the five formats ----------------------------------------------------
+
+TEST_F(LeshniciUtilitiesTest, LsWritesColumnsAtATerminalAndOneNamePerLineIntoAPipe) {
+	write_file("a", "");
+	write_file("b", "");
+	write_file("c", "");
+	// THE DEFAULT IS A PROPERTY OF FD 1 and of nothing else (ls.c:2270), which is
+	// the one rule #165 got right only by accident of having no other format.
+	EXPECT_EQ(capture("ls " + data), "a\nb\nc\n");
+	EXPECT_EQ(capture_on_tty("ls " + data), "a  b  c\n");
+	// And the letters override it in both directions.
+	EXPECT_EQ(capture_on_tty("ls -1 " + data), "a\nb\nc\n");
+	EXPECT_EQ(capture("ls -C " + data), "a  b  c\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsFillsColumnsDownwardsAndRowsAcross) {
+	for (const std::string_view name : {"a", "b", "c", "d"})
+		write_file(name, "");
+	// FOUR NAMES IN TWO COLUMNS, and the two formats disagree about which name
+	// goes where: `-C` reads DOWN the first column and `-x` reads ACROSS the
+	// first row. It is the single most visible difference between them and the
+	// one a hand-rolled layout gets backwards.
+	EXPECT_EQ(capture("COLUMNS=8; ls -C " + data), "a  c\nb  d\n");
+	EXPECT_EQ(capture("COLUMNS=8; ls -x " + data), "a  b\nc  d\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsMinusMWrapsTheCommaListAtTheLineWidth) {
+	for (const std::string_view name : {"a", "b", "c", "d"})
+		write_file(name, "");
+	// The wrap is decided BEFORE the comma is written, so a line never ends in a
+	// bare comma-space; coreutils' `print_with_separator` is where that lives.
+	EXPECT_EQ(capture("COLUMNS=8; ls -m " + data), "a, b, c,\nd\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsMeasuresItsColumnsAgainstColumnsAndFallsBackToEighty) {
+	for (const std::string_view name : {"a", "b", "c", "d"})
+		write_file(name, "");
+	// `$COLUMNS` IS THE SHELL'S OWN VARIABLE and this builtin reads it there, not
+	// out of the environment - which is the one thing a builtin can do better
+	// than the `/bin/ls` it replaces, because the variable reaches that one only
+	// when it has been exported.
+	EXPECT_EQ(capture("COLUMNS=8; ls -C " + data), "a  c\nb  d\n");
+	EXPECT_EQ(capture("COLUMNS=4; ls -C " + data), "a\nb\nc\nd\n");
+	// Junk is ignored rather than diagnosed: 80 is a better answer than a
+	// complaint on every `ls` of a session whose COLUMNS is wrong.
+	EXPECT_EQ(capture("COLUMNS=nonsense; ls -C " + data), "a  b  c  d\n");
+	EXPECT_EQ(capture("ls -C " + data), "a  b  c  d\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, TheLastFormatLetterWinsExceptThatMinusOneIsInertAfterMinusL) {
+	write_file("a", "");
+	const std::string file = data_file("a");
+	const auto is_long = [](const std::string& text) { return text.compare(0, 1, "-") == 0; };
+
+	// LAST ONE WINS for the mode group, which is what binding them all to one
+	// field buys - the same tie-break `cd -LP` gets.
+	EXPECT_FALSE(is_long(capture("ls -l -C " + file)));
+	EXPECT_TRUE(is_long(capture("ls -C -l " + file)));
+	EXPECT_FALSE(is_long(capture("ls -l -m " + file)));
+	EXPECT_FALSE(is_long(capture("ls -lx " + file)));
+
+	// `-1` IS THE EXCEPTION, and coreutils writes it down in one line: "-1 has no
+	// effect after -l". It is not last-one-wins, and it is not "-l wins" either -
+	// a `-C` in between takes the long format away and the `-1` then lands.
+	EXPECT_TRUE(is_long(capture("ls -l -1 " + file)));
+	EXPECT_TRUE(is_long(capture("ls -1 -l " + file)));
+	EXPECT_TRUE(is_long(capture("ls -C -l -1 " + file)));
+	EXPECT_FALSE(is_long(capture("ls -l -C -1 " + file)));
+	// `-n`, `-g` and `-o` are the long format too, and carry the rule with them.
+	EXPECT_TRUE(is_long(capture("ls -n -1 " + file)));
+	EXPECT_TRUE(is_long(capture("ls -g -1 " + file)));
+	EXPECT_TRUE(is_long(capture("ls -o -1 " + file)));
+}
+
+// --- ls: what is listed ------------------------------------------------------
+
+TEST_F(LeshniciUtilitiesTest, LsMinusBigAKeepsTheDotFilesAndDropsDotAndDotDot) {
+	write_file(".hidden", "");
+	write_file("plain", "");
+	EXPECT_EQ(capture("ls -A " + data), ".hidden\nplain\n");
+	// LAST ONE WINS between them, like every other mode group here.
+	EXPECT_EQ(capture("ls -A -a " + data), ".\n..\n.hidden\nplain\n");
+	EXPECT_EQ(capture("ls -a -A " + data), ".hidden\nplain\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsMinusDListsTheDirectoryItselfAndNotItsContents) {
+	write_file("inside", "");
+	EXPECT_EQ(capture("ls -d " + data), data + "\n");
+	// TWO `-d` OPERANDS ARE ONE BLOCK, and a block never gets a header - which is
+	// what makes `ls -d */` usable in a script.
+	const std::string sub = data_file("sub");
+	ASSERT_EQ(::mkdir(sub.c_str(), 0755), 0);
+	EXPECT_EQ(capture("ls -d " + data + " " + sub), data + "\n" + sub + "\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsMinusBigRWalksTheTreeAndNamesEveryLevel) {
+	write_file("one", "");
+	const std::string sub = data_file("sub");
+	const std::string deep = sub + "/deep";
+	ASSERT_EQ(::mkdir(sub.c_str(), 0755), 0);
+	ASSERT_EQ(::mkdir(deep.c_str(), 0755), 0);
+	{
+		std::ofstream a{sub + "/two"};
+		std::ofstream b{deep + "/three"};
+	}
+	// A HEADER PER LEVEL even for the single operand that would otherwise get
+	// none, because with `-R` the levels are the only thing that says where a
+	// name lives. Depth first, in the same order the names sorted.
+	EXPECT_EQ(capture("ls -R " + data),
+	          data + ":\none\nsub\n" +
+	              "\n" + sub + ":\ndeep\ntwo\n" +
+	              "\n" + deep + ":\nthree\n");
+	// A subdirectory stays in its parent's listing AND gets a level of its own;
+	// `.` and `..` are neither, or the walk would not end.
+	const std::string with_dots = capture("ls -Ra " + data);
+	EXPECT_NE(with_dots.find("\n.\n"), std::string::npos) << with_dots;
+	EXPECT_EQ(with_dots.find(data + "/.:"), std::string::npos)
+		<< "`.` must not be descended into: " << with_dots;
+}
+
+TEST_F(LeshniciUtilitiesTest, LsMinusBigRRefusesToWalkALoopAndSaysSo) {
+	const std::string cycle = data_file("cyc");
+	ASSERT_EQ(::mkdir(cycle.c_str(), 0755), 0);
+	ASSERT_EQ(::symlink(".", (cycle + "/self").c_str()), 0);
+	// WITHOUT `-L` THERE IS NO LOOP: a symlink is listed as the link it is and
+	// never descended, so the walk terminates on its own.
+	EXPECT_EQ(run("ls -R " + cycle + " >/dev/null 2>&1"), 0);
+	// WITH IT, the device and inode of the directory being opened are compared
+	// against the chain that is still open above it. coreutils calls this
+	// serious, not minor - a tree the command cannot finish walking is not the
+	// filesystem being unlucky.
+	EXPECT_EQ(run("ls -RL " + cycle + " >/dev/null 2>&1"), 2);
+}
+
+TEST_F(LeshniciUtilitiesTest, LsFollowsASymbolicLinkOperandOnlyWhereItShould) {
+	const std::string sub = data_file("sub");
+	ASSERT_EQ(::mkdir(sub.c_str(), 0755), 0);
+	{
+		std::ofstream inner{sub + "/inner"};
+	}
+	const std::string link = data_file("tolink");
+	ASSERT_EQ(::symlink("sub", link.c_str()), 0);
+
+	// THE DEFAULT IS coreutils' DEREF_COMMAND_LINE_SYMLINK_TO_DIR: an operand
+	// that is a symlink to a DIRECTORY is the directory, because that is what the
+	// person meant by naming it.
+	EXPECT_EQ(capture("ls " + link), "inner\n");
+	// A format that describes the link does not follow it, and that is decided by
+	// `-l`, `-F` and `-d` rather than said out loud.
+	EXPECT_NE(capture("ls -l " + link).find("-> sub"), std::string::npos);
+	EXPECT_EQ(capture("ls -d " + link), link + "\n");
+	// `-L` follows everything and `-H` follows the operand.
+	EXPECT_EQ(capture("ls -lH " + link).find("-> sub"), std::string::npos);
+	EXPECT_NE(capture("ls -lL " + link).find("inner"), std::string::npos);
+}
+
+// --- ls: the order -----------------------------------------------------------
+
+TEST_F(LeshniciUtilitiesTest, LsSortsByNameByTimeBySizeAndInReverse) {
+	write_file("a", "xxx");
+	write_file("b", "x");
+	write_file("c", "xx");
+	const std::time_t now = std::time(nullptr);
+	set_time("a", now - 300);
+	set_time("b", now - 100);
+	set_time("c", now - 200);
+
+	EXPECT_EQ(capture("ls " + data), "a\nb\nc\n");
+	EXPECT_EQ(capture("ls -t " + data), "b\nc\na\n") << "newest first";
+	EXPECT_EQ(capture("ls -S " + data), "a\nc\nb\n") << "largest first";
+	// `-r` REVERSES THE WHOLE COMPARISON, tie-break included, which is what
+	// coreutils' `rev_cmp_*` do by swapping their arguments.
+	EXPECT_EQ(capture("ls -r " + data), "c\nb\na\n");
+	EXPECT_EQ(capture("ls -rt " + data), "a\nc\nb\n");
+	EXPECT_EQ(capture("ls -rS " + data), "b\nc\na\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsMinusFIsUnsortedAndShowsTheDotFiles) {
+	write_file(".hidden", "");
+	write_file("plain", "");
+	// `-f` IS `-a -U` AND NOTHING ELSE - one letter, two facts, which is what the
+	// row's companion field is for. The order is the directory's own, so the test
+	// asserts the SET rather than a sequence no filesystem promises.
+	const std::string listing = capture("ls -f " + data);
+	EXPECT_NE(listing.find(".hidden\n"), std::string::npos) << listing;
+	EXPECT_NE(listing.find("plain\n"), std::string::npos) << listing;
+	EXPECT_NE(listing.find("..\n"), std::string::npos) << listing;
+	// And a later `-A` still wins over the `-a` it implied.
+	EXPECT_EQ(capture("ls -fA " + data).find("..\n"), std::string::npos);
+}
+
+// --- ls: the long format's columns -------------------------------------------
+
+TEST_F(LeshniciUtilitiesTest, TheLongFormatDropsAColumnForMinusGAndMinusOAndNumbersThemForMinusN) {
+	write_file("a", "0123456789");
+	const std::string file = data_file("a");
+	// THE COLUMN LIST IS THE PRINTER (#183's constraint): `-g` and `-o` are the
+	// long format with one entry taken out of it, and `-n` is the same list with
+	// two of them rendered differently.
+	const std::string owner = capture("ls -l " + file);
+	const std::string numeric = capture("ls -n " + file);
+	const std::string no_owner = capture("ls -g " + file);
+	const std::string no_group = capture("ls -o " + file);
+
+	const std::string uid = std::to_string(static_cast<long long>(::geteuid()));
+	const std::string gid = std::to_string(static_cast<long long>(::getegid()));
+	EXPECT_NE(numeric.find(" " + uid + " " + gid + " "), std::string::npos) << numeric;
+	// Dropping a column shortens the row by exactly that column and its space.
+	EXPECT_LT(no_owner.size(), owner.size()) << owner << no_owner;
+	EXPECT_LT(no_group.size(), owner.size()) << owner << no_group;
+	EXPECT_LT(capture("ls -go " + file).size(), no_owner.size());
+	// Every one of them is still the long format, and still ends in the name.
+	for (const std::string* one : {&owner, &numeric, &no_owner, &no_group}) {
+		EXPECT_EQ(one->compare(0, 1, "-"), 0) << *one;
+		EXPECT_NE(one->find(" 10 "), std::string::npos) << "the size column: " << *one;
+		EXPECT_EQ(one->substr(one->size() - file.size() - 1), file + "\n") << *one;
+	}
+}
+
+TEST_F(LeshniciUtilitiesTest, TheLongFormatNamesASymbolicLinksTarget) {
+	write_file("target", "");
+	const std::string link = data_file("alink");
+	ASSERT_EQ(::symlink("target", link.c_str()), 0);
+	const std::string listing = capture("ls -l " + link);
+	EXPECT_EQ(listing.compare(0, 1, "l"), 0) << listing;
+	// The arrow and the target are part of the NAME cell, which is what lets
+	// #183 move that column without the arrow coming loose from it.
+	EXPECT_NE(listing.find(link + " -> target\n"), std::string::npos) << listing;
+	// `-F` marks the TARGET's type after the arrow, which is the one place the
+	// long format looks past the link it is describing.
+	EXPECT_NE(capture("ls -lF " + data).find("alink@ -> target"), std::string::npos);
+}
+
+TEST_F(LeshniciUtilitiesTest, TheLongFormatDatesRecentFilesByClockAndOldOnesByYear) {
+	write_file("recent", "");
+	write_file("ancient", "");
+	const std::time_t now = std::time(nullptr);
+	set_time("recent", now - 60);
+	// Older than coreutils' half a Gregorian year (31,556,952 / 2 seconds).
+	const std::time_t old_when = now - 20000000;
+	set_time("ancient", old_when);
+
+	std::tm broken {};
+	ASSERT_NE(::localtime_r(&old_when, &broken), nullptr);
+	char year[8];
+	ASSERT_NE(std::strftime(year, sizeof year, "%Y", &broken), 0u);
+
+	const std::string listing = capture("ls -l " + data);
+	// The old row carries a YEAR where the recent one carries a clock, which is
+	// the whole of coreutils' rule and the reason both are twelve columns wide.
+	EXPECT_NE(listing.find(std::string{"  "} + year + " ancient"), std::string::npos) << listing;
+	EXPECT_EQ(listing.find(std::string{"  "} + year + " recent"), std::string::npos) << listing;
+	EXPECT_NE(listing.find(":"), std::string::npos) << "the recent row's clock: " << listing;
+}
+
+// --- ls: the frills ----------------------------------------------------------
+
+TEST_F(LeshniciUtilitiesTest, LsMinusIWritesTheSerialNumberAndMinusSTheBlocks) {
+	// BIG ENOUGH TO OCCUPY BLOCKS. An empty file uses none, and `-s` and `-sk`
+	// would then agree at zero for the wrong reason.
+	write_file("a", std::string(8 * 1024, 'x'));
+	struct stat st {};
+	ASSERT_EQ(::stat(data_file("a").c_str(), &st), 0);
+	const std::string inode = std::to_string(static_cast<unsigned long long>(st.st_ino));
+	EXPECT_EQ(capture("ls -i " + data), inode + " a\n");
+
+	// `-s` COUNTS 512-BYTE BLOCKS and `-k` counts kibibytes, which is POSIX and
+	// every BSD. coreutils answers kibibytes for both unless POSIXLY_CORRECT is
+	// set, which makes its own `-k` a no-op; a `-k` that changes nothing is not
+	// an option worth having.
+	const std::string blocks = capture("ls -s " + data);
+	const std::string kibi = capture("ls -sk " + data);
+	EXPECT_EQ(blocks.compare(0, 6, "total "), 0) << blocks;
+	EXPECT_EQ(kibi.compare(0, 6, "total "), 0) << kibi;
+	EXPECT_NE(blocks, kibi) << "a `-k` that changed nothing would mean nothing";
+	// A directory listing owes a total; a file operand has no directory to total.
+	EXPECT_EQ(capture("ls -s " + data_file("a")).find("total"), std::string::npos);
+}
+
+TEST_F(LeshniciUtilitiesTest, LsMinusPAndMinusFMarkWhatAThingIs) {
+	write_file("plain", "");
+	write_file("runnable", "");
+	ASSERT_EQ(::chmod(data_file("runnable").c_str(), 0755), 0);
+	const std::string sub = data_file("sub");
+	ASSERT_EQ(::mkdir(sub.c_str(), 0755), 0);
+	ASSERT_EQ(::symlink("plain", data_file("alink").c_str()), 0);
+
+	// `-p` MARKS DIRECTORIES AND NOTHING ELSE; `-F` names every type it can.
+	EXPECT_EQ(capture("ls -p " + data), "alink\nplain\nrunnable\nsub/\n");
+	EXPECT_EQ(capture("ls -F " + data), "alink@\nplain\nrunnable*\nsub/\n");
+	// LAST ONE WINS, because they are one field.
+	EXPECT_EQ(capture("ls -Fp " + data), "alink\nplain\nrunnable\nsub/\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsMinusQWritesAQuestionMarkForAControlCharacter) {
+	write_file("wi\tde", "");
+	// INTO A PIPE THE NAME IS THE NAME. A `?` written where a script is about to
+	// read the byte back would corrupt the very thing it is listing, which is why
+	// POSIX makes the substitution a property of the terminal.
+	EXPECT_EQ(capture("ls " + data), "wi\tde\n");
+	EXPECT_EQ(capture("ls -q " + data), "wi?de\n");
+	// And at a terminal it is the default, `-q` or not.
+	EXPECT_EQ(capture_on_tty("ls -1 " + data), "wi?de\n");
 }
 
 TEST_F(LeshniciUtilitiesTest, CatConcatenatesTwoFiles) {

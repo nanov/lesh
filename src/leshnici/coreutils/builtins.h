@@ -23,20 +23,26 @@
 // the POSIX command search a script sees is the one it saw before this file
 // existed.
 //
-// THE FOUR ARE `ls`, `cat`, `head` AND `tail`, and their surface is deliberately
-// small: `-a -l -1` for `ls`, and POSIX XCU's `-c` and `-n` for `head` and
-// `tail` - the counts `tail` may spell `+N` (#177). `cat` is the one that has
-// grown past its first shape - #182 gave it coreutils' whole set,
-// `-A -b -e -E -n -s -t -T -u -v`, because those ten are what people type and a
-// subset would be a second thing to remember. Anything wider than these is a
-// later ticket rather than a guess made here.
+// THE FOUR ARE `ls`, `cat`, `head` AND `tail`, and each has outgrown #165's
+// deliberately small first shape. `ls` is POSIX XCU whole (#180) - the option
+// set is written out on its declaration below. `head` and `tail` are XCU's `-c`
+// and `-n`, the counts `tail` may spell `+N` (#177). `cat` is coreutils' whole
+// set, `-A -b -e -E -n -s -t -T -u -v` (#182), because those ten are what people
+// type and a subset would be a second thing to remember. Anything wider is a
+// later ticket rather than a guess made here, and for `ls` those tickets are
+// named: #181 is the GNU long-option layer (`-G` included, because GNU and BSD
+// disagree about the letter) and #183 is lsd's.
 
 #include "runtime/builtins.h"
 #include "runtime/shell_state.h"
 
 namespace lesh::leshnici::coreutils {
 
-// `ls [-a] [-l] [-1] [file...]`. Operands are paths and default to `.`.
+// `ls [-1AaCcdFfgHiklLmnopqRrSstux] [file...]`. Operands are paths and default
+// to `.`. POSIX XCU's whole option set: the five formats (`-1 -C -x -m -l`, with
+// `-n -g -o` as the long form minus a column), the selection (`-a -A -d -R`, and
+// `-L`/`-H` for what a symlink means), the order (name by `strcoll`, `-t -S -f
+// -r`, keyed by `-c`/`-u`) and the decorations (`-p -F -i -s -k -q`).
 [[nodiscard]] runtime::builtin_result builtin_ls(runtime::shell_state& state, char** argv);
 
 // `cat [-AbeEnstTuv] [file...]`. coreutils' ten letters (#182); `-` is standard
