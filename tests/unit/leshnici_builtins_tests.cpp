@@ -1284,6 +1284,39 @@ TEST_F(LeshniciUtilitiesTest, LsPosixlyCorrectMakesTheDefaultBlockFiveTwelve) {
 	EXPECT_EQ(field_of(capture("POSIXLY_CORRECT=1 ls -l " + data_file("a")), kSizeColumn), "8192");
 }
 
+// --- the assignment prefix in a pipeline stage (#227) --------------------------
+//
+// `BLOCK_SIZE=1M ls -s . | cat` measured in the default unit while the same
+// command without the pipe honoured the prefix - found by #220's differential
+// harness. run_pipeline_stage went straight from the redirections to the
+// dispatch, so the assignments its argv walk had collected reached nothing
+// in-process; and an extension builtin reads its variables OFF THE SHELL
+// (see ls.cpp on `lookup`), so the environment export that covers an external
+// stage never covered for it. The seam's own cases - a core builtin, a
+// function, the not-reaching-the-parent control - are ExecutorTest's; these two
+// are the finding's shapes, on the extension builtin they were found on.
+
+TEST_F(LeshniciUtilitiesTest, TheBlockSizePrefixReachesAStagedLsExactlyAsABareOne) {
+	write_file("a", std::string(8 * 1024, 'x'));
+	const std::string mega = field_of(capture("BLOCK_SIZE=1M ls -s " + data), kTotalNumber);
+	EXPECT_EQ(mega, "1") << "eight kibibytes is one megabyte, rounded up";
+	EXPECT_EQ(field_of(capture("BLOCK_SIZE=1M ls -s " + data + " | cat"), kTotalNumber), mega);
+	// AND THE PREFIX DIES WITH THE STAGE: POSIX 2.9.1 scopes it to the one
+	// command, and the stage's fork is what keeps the parent shell clean.
+	std::string_view value;
+	EXPECT_FALSE(state.lookup("BLOCK_SIZE", value));
+}
+
+TEST_F(LeshniciUtilitiesTest, TheColumnsPrefixReachesAStagedLsExactlyAsABareOne) {
+	for (const std::string_view name : {"a", "b", "c", "d"})
+		write_file(name, "");
+	// #219's `$COLUMNS` read, through the same seam. `-m` wraps at the line
+	// width whether or not fd 1 is a terminal, so the wrap point is the
+	// observable and no pty is needed.
+	EXPECT_EQ(capture("COLUMNS=8 ls -m " + data), "a, b, c,\nd\n");
+	EXPECT_EQ(capture("COLUMNS=8 ls -m " + data + " | cat"), "a, b, c,\nd\n");
+}
+
 // --- the collating sequence (#218) --------------------------------------------
 
 namespace {
