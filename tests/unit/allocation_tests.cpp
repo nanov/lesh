@@ -20,6 +20,8 @@
 
 #include <atomic>
 #include <fcntl.h>
+#include <functional>
+#include <map>
 #include <memory>
 #include <cstddef>
 #include <string>
@@ -876,6 +878,132 @@ TEST_F(AllocationTest, ALoopRepaintCostsAConstantThatDoesNotGrow) {
 
 	EXPECT_GT(fifty, 0u) << "a zero here would mean the hook, not the loop, is broken";
 	EXPECT_EQ(hundred_and_fifty, fifty * 3) << "the per-repaint cost is a constant";
+}
+
+namespace {
+
+// A `shell_knowledge` holding a fixed set of variables and nothing else - what a
+// session that set its colours in `~/.leshrc` looks like to the repaint.
+//
+// NOT `testing::fake_knowledge`. That one records every name it is asked about
+// into a vector, which is an allocation per repaint per id: correct for the
+// suites that assert on WHAT was asked, and the wrong instrument entirely for a
+// file that counts mallocs. This one answers and remembers nothing.
+class settled_variables final : public ui::shell_knowledge {
+public:
+	void set(std::string name, std::string value) {
+		_variables.insert_or_assign(std::move(name), std::move(value));
+	}
+
+	[[nodiscard]] ui::command_kind classify(std::string_view) const override {
+		return ui::command_kind::unknown;
+	}
+	[[nodiscard]] bool path(std::string_view&) const override { return false; }
+	[[nodiscard]] bool variable(std::string_view name, std::string_view& out) const override {
+		const auto found = _variables.find(name);
+		if (found == _variables.end())
+			return false;
+		out = found->second;
+		return true;
+	}
+
+private:
+	std::map<std::string, std::string, std::less<>> _variables;
+};
+
+class silent_shell final : public ui::shell_side {
+public:
+	std::int32_t execute(std::string_view) override { return 0; }
+	std::int32_t port_call(std::string_view) override { return 0; }
+};
+
+} // namespace
+
+TEST_F(AllocationTest, AThemeOverrideHeldConstantCostsTheRepaintNothing) {
+	// #216's number, and the reason the overlay is shaped the way it is. The
+	// user's colours are shell variables read LIVE - every repaint asks the shell
+	// what `LESH_COLOR_KEYWORD` is now - and the whole design risk of that model is
+	// that "live" turns into a string built, copied or parsed per frame.
+	//
+	// It does not, and this is what says so. Per repaint per interned id: one
+	// lookup in the shell's own map (a transparent hash, so no key is constructed)
+	// and one `string_view` compare against bytes the loop already owns. The
+	// derived name was built once when the id was interned; the last-seen value is
+	// copied only when it changes.
+	//
+	// WHAT THIS DOES NOT PROVE, said out loud so nobody leans on it: that a value
+	// is parsed only when it changes. `parse_style` is `constexpr` and reaches no
+	// heap, and re-assigning a string that already has the capacity does not
+	// either, so a re-parse per frame would be invisible here. That claim is the
+	// loop's `theme_specs_parsed` counter's, asserted in `UiLoopTheme`. What is
+	// here is the other half: no string is BUILT per frame - not the derived name,
+	// not a map key, not a copy of the value.
+	//
+	// BOTH A VALID AND A REFUSED SPEC ARE HELD, so neither branch of the parse can
+	// be the one that allocates, and both values are longer than any small-string
+	// buffer so a fresh string could not hide inside one.
+	//
+	// AND A THIRD ID WITH NO VARIABLE AT ALL, which is the ordinary case for
+	// almost every name: absent, was absent, nothing to do and nothing to touch.
+	using namespace lesh::leshper;
+
+	loop_over_a_pipe driven;
+	registry& reg = context_of(driven.loop().editor()).actions();
+	std::uint32_t keyword = 0;
+	std::uint32_t comment = 0;
+	std::uint32_t untouched = 0;
+	ASSERT_EQ(lesh_style_intern(&reg, "keyword", &keyword), LESH_OK);
+	ASSERT_EQ(lesh_style_intern(&reg, "comment", &comment), LESH_OK);
+	ASSERT_EQ(lesh_style_intern(&reg, "string.single", &untouched), LESH_OK);
+
+	settled_variables knowledge;
+	knowledge.set("LESH_COLOR_KEYWORD", "bright-magenta.bold.underline");
+	knowledge.set("LESH_COLOR_COMMENT", "not-a-colour.nor-is-this.nor-this-either");
+
+	silent_shell shell;
+	driven.loop().attach_registry(reg);
+	driven.loop().attach_shell(shell, nullptr, nullptr, &knowledge);
+
+	leshper::state& s = driven.loop().editor();
+	s.buffer.replace(s.buffer.begin_position(), s.buffer.begin_position(),
+	                 std::string("one two three"));
+	s.cursor = s.buffer.end_position();
+	std::vector<leshper::decoration_span> spans{
+		leshper::decoration_span{0, 3, keyword},
+		leshper::decoration_span{4, 7, comment},
+		leshper::decoration_span{8, 13, untouched},
+	};
+	std::vector<leshper::virtual_text> texts;
+	s.marks.apply("test", spans, texts);
+	s.gen.bump();
+
+	// Warm: the first repaint derives three names, copies two values, parses both
+	// and takes every capacity the render path wants. Everything after it is the
+	// steady state this is about.
+	for (int i = 0; i < 4; ++i)
+		driven.loop().render();
+	driven.drain_output();
+
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			driven.loop().render();
+	});
+	// The loop's own repaint is not zero (see the pin above), so what can be
+	// asserted here is a DIFFERENCE: the same hundred repaints with no knowledge
+	// attached, subtracted. The overlay's contribution must be exactly none.
+	driven.loop().attach_shell(shell, nullptr, nullptr, nullptr);
+	driven.drain_output();
+	for (int i = 0; i < 4; ++i)
+		driven.loop().render();
+	driven.drain_output();
+	const size_t without = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			driven.loop().render();
+	});
+
+	EXPECT_GT(without, 0u) << "a zero here would mean the hook, not the loop, is broken";
+	EXPECT_EQ(counted, without)
+		<< "reading the theme's variables allocated on the repaint path";
 }
 
 TEST_F(AllocationTest, PaintingDecorationsAddsNothingToWhatALayoutAlreadyCosts) {

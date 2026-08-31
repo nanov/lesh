@@ -3,6 +3,8 @@
 #include "fiber/slot.h"
 #include "fiber/stack.h"
 #include "leshper/keymap.h"
+#include "leshper/style_grammar.h"
+#include "leshper/theme.h"
 #include "substrate/assert.h"
 #include "substrate/fork_guard.h"
 #include "substrate/log.h"
@@ -59,6 +61,42 @@ void fish_style_handler(int signo) {
 		g_installed_hub->deliver(signo);
 
 	errno = saved;
+}
+
+// --- The theme's variable names (#216) -------------------------------------
+
+// `LESH_COLOR_` + the interned name, INTO a string the caller keeps.
+//
+// THE RULE IS GENERIC AND THAT IS THE WHOLE POINT: ASCII `a-z` uppercased,
+// digits kept, every other byte becoming `_`. `suggestion` is
+// `LESH_COLOR_SUGGESTION`, `command.unknown` is `LESH_COLOR_COMMAND_UNKNOWN`,
+// and a plugin's `rainbow.sparkle` is `LESH_COLOR_RAINBOW_SPARKLE` without
+// anybody adding a row to a list. A curated table of themeable names would be a
+// second vocabulary beside #124's, drifting from it, and it would have made a
+// plugin's own spans the one thing a user could not recolour.
+//
+// EVERY OTHER BYTE, and an uppercase letter is one of them. Interned names are
+// lowercase-dotted by convention (#124's vocabulary, and every reactor in this
+// tree), so this is a rule about bytes rather than a case-folding: `Weird.Name`
+// derives `LESH_COLOR__EIRD__AME`, which is ugly, unambiguous and reachable -
+// where folding it onto the same name as `weird.name` would silently give two
+// distinct ids one variable.
+//
+// APPENDS INTO `out` AFTER CLEARING IT, so the caller's string keeps its
+// capacity. It is called once per interned id, ever.
+void derive_color_variable(std::string_view name, std::string& out) {
+	constexpr std::string_view kPrefix = "LESH_COLOR_";
+	out.clear();
+	out.reserve(kPrefix.size() + name.size());
+	out.append(kPrefix);
+	for (const char c : name) {
+		if (c >= 'a' && c <= 'z')
+			out.push_back(static_cast<char>(c - 'a' + 'A'));
+		else if (c >= '0' && c <= '9')
+			out.push_back(c);
+		else
+			out.push_back('_');
+	}
 }
 
 // What the kernel currently has, reduced to the four cases the ownership rules
@@ -590,10 +628,12 @@ event_loop::~event_loop() {
 void event_loop::attach_registry(leshper::registry& reg) noexcept { _registry = &reg; }
 
 void event_loop::attach_shell(shell_side& shell, const leshper::host* host,
-                             shell_executing_flag* executing) noexcept {
+                             shell_executing_flag* executing,
+                             const shell_knowledge* knowledge) noexcept {
 	_shell = &shell;
 	_shell_host = host;
 	_executing = executing != nullptr ? executing : &_own_executing;
+	_shell_knowledge = knowledge;
 }
 
 void event_loop::attach_signals(signal_hub& hub) noexcept {
@@ -1568,6 +1608,12 @@ void event_loop::render() {
 	// allocation_tests.cpp a constant with highlighting in it.
 	if (_registry != nullptr) {
 		_theme.sync(_registry->styles);
+		// And the user's own opinion over it (#216), read live from the shell.
+		// AFTER the sync and not instead of it: `sync` decides what an id looks
+		// like by default and this decides whether the user disagreed, which is an
+		// order and not a preference - a name interned this very frame must have
+		// its default row in place before anything can restore it.
+		apply_theme_overrides(_registry->styles);
 		in.theme = &_theme;
 	}
 
@@ -1620,6 +1666,103 @@ void event_loop::render() {
 	_previous_input.prompt_pen = in.prompt_pen;
 	_previous_input.text_pen = in.text_pen;
 	LESH_LOG_TRACE(log::category::render, "rendered %zu bytes", _out.size());
+}
+
+// The user's palette, over leshper's (#216; §6.10's grammar, #101's "the shell's
+// variables ARE the configuration").
+//
+// FISH'S MODEL AND NOT A THEME FILE. Configuration is shell variables, read
+// live: `LESH_COLOR_KEYWORD=blue` at the prompt takes effect on the next
+// repaint, `unset` puts the default back, and neither needs a reload verb, a
+// file format or a place to keep one. The only thing that had to be invented is
+// the name, and `derive_color_variable` above invents it once per id.
+//
+// WHAT THIS COSTS PER REPAINT, because the pin in allocation_tests.cpp is the
+// reason the shape is what it is: one `variable()` lookup per interned id -
+// a transparent-hash probe of the shell's own map, no key constructed - and one
+// `string_view` compare against bytes this loop already owns. Nothing is
+// allocated while the answers hold still, which for a session that set its
+// colours in `~/.leshrc` is every repaint after the first. The three things that
+// DO allocate all happen on change: a new id's derived name, a changed value's
+// copy, and neither is on the steady-state path.
+//
+// EVERY BRANCH IS A CASE OF ONE QUESTION - what does this id look like NOW - and
+// the four answers are worth naming because three of them are easy to get wrong:
+// absent-and-was-absent must not re-bind the default (that would make `sync`'s
+// incrementality a lie for any id a `bind` had customized), present-and-unchanged
+// must not re-parse (a refused spec would be re-parsed every frame forever), and
+// absent-after-present must restore rather than leave the last override standing.
+//
+// SILENT ON A REFUSED SPEC, which is fish's behaviour and the only one available
+// here: the render path has no place to put a diagnostic that would not be
+// erased by the next frame, and a shell that printed a warning per repaint over
+// a typo in `~/.leshrc` would be unusable. The pen stays at its default and the
+// raw bytes are remembered so the cost is one parse, not one per frame.
+void event_loop::apply_theme_overrides(const std::vector<std::string>& names) {
+	// The rows for whatever has been interned since last time, appended in id
+	// order so the vector's index IS the id - the same identity `style_table`
+	// relies on, and the reason neither side needs a map.
+	//
+	// UNCONDITIONALLY, even with no knowledge attached. A loop that is later given
+	// one must not then have to rediscover the defaults of ids interned before it
+	// arrived, and the growth is bounded by the intern table either way.
+	while (_theme_overrides.size() < names.size()) {
+		const std::size_t id = _theme_overrides.size();
+		theme_override row;
+		derive_color_variable(names[id], row.name);
+		const leshper::theme_entry* const found = leshper::find_default_style(names[id]);
+		row.has_base = found != nullptr;
+		if (found != nullptr)
+			row.base = found->pen;
+		_theme_overrides.push_back(std::move(row));
+	}
+
+	if (_shell_knowledge == nullptr)
+		return;
+
+	// FROM 1, because id 0 is abi.h's LESH_STYLE_NONE. The registry seeds its
+	// intern table with an empty name at that index and `style_table::knows`
+	// refuses it outright, so it has no pen to override and no name to derive one
+	// from.
+	for (std::size_t id = 1; id < _theme_overrides.size(); ++id) {
+		theme_override& row = _theme_overrides[id];
+		const auto restore_default = [&] {
+			if (row.has_base)
+				_theme.bind(static_cast<std::uint32_t>(id), row.base);
+			else
+				// No default row at all - a plugin's own vocabulary. Back to
+				// theme.h's degradation: the id is unknown again and `over` hands
+				// the caller's pen straight back, which is ordinary text rather
+				// than a colour nobody chose.
+				_theme.unbind(static_cast<std::uint32_t>(id));
+		};
+
+		std::string_view value;
+		if (!_shell_knowledge->variable(row.name, value)) {
+			if (!row.present)
+				continue;
+			row.present = false;
+			row.last.clear();
+			restore_default();
+			continue;
+		}
+
+		if (row.present && value == row.last)
+			continue;
+
+		row.present = true;
+		row.last.assign(value);
+		++_theme_parses;
+		// EMPTY IS NOT INVALID. `style_grammar` defines the empty spec as the legal
+		// "no styling" and answers `style{}`, which is the user's "uncolor this" -
+		// a bound row that paints plain text, and a different statement from an
+		// unset variable, which puts the default back.
+		const leshper::style_parse parsed = leshper::parse_style(value);
+		if (parsed.ok)
+			_theme.bind(static_cast<std::uint32_t>(id), parsed.value);
+		else
+			restore_default();
+	}
 }
 
 leshper::cursor_placement event_loop::frame_top_above_cursor() {

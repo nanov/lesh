@@ -1626,6 +1626,65 @@ TEST(UiPty, AnExtensionBuiltinIsRunnableInAnInteractiveShellWithNoPath) {
 		<< shell.seen();
 }
 
+// #216, the palette unification's second stage, end to end. The unit tests drive
+// the overlay over a fake knowledge; only a real shell on a real pty can say that
+// a variable assigned in `~/.leshrc` reaches the pen the terminal is sent - which
+// is `shell_state`'s table, `shell_state_knowledge::variable`, the loop's derived
+// name, `style_grammar`, `style_table::bind`, the layout and the blitter, in that
+// order and with nothing faked anywhere along it.
+//
+// THE WORD IS AN UNKNOWN COMMAND rather than a keyword or a string, and
+// deliberately: `command.unknown` is the one span whose DEFAULT this file already
+// asserts elsewhere (`kUnknown`), so the before and after are two named constants
+// rather than a colour introduced for the occasion.
+
+// An rc that recolours the one verdict this file already has a constant for. No
+// `export`: what the theme reads is the SHELL's variable, and that distinction is
+// the documented one.
+constexpr std::string_view kIndexedThemeRc =
+	"PS1='lesh-test>'\nLESH_COLOR_COMMAND_UNKNOWN=magenta\n";
+constexpr std::string_view kTruecolorThemeRc =
+	"PS1='lesh-test>'\nLESH_COLOR_COMMAND_UNKNOWN='#89dceb'\n";
+
+// A word with nothing behind it anywhere: not a builtin, not a function, not an
+// alias, and on nobody's `$PATH`.
+constexpr std::string_view kNoSuchCommand = "zzznotacommand";
+
+TEST(UiPty, AnRcVariableRecoloursTheThemeEndToEnd) {
+	const scratch_home home{kIndexedThemeRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+
+	const std::size_t unknown = shell.count_of(kUnknown);
+	shell.type(kNoSuchCommand);
+	// Slot 5, which is what `magenta` is in every ANSI palette and what
+	// `style_grammar` parses it to.
+	EXPECT_TRUE(shell.wait_for("38;5;5"))
+		<< "the rc's LESH_COLOR_COMMAND_UNKNOWN did not reach the wire; saw: "
+		<< shell.seen();
+	EXPECT_EQ(shell.count_of(kUnknown), unknown)
+		<< "the default red painted anyway; saw: " << shell.seen();
+}
+
+TEST(UiPty, AnRcVariableMayAuthorTruecolorAndItSurvivesToTheWire) {
+	// #97's other half and #215's note in one case: the DEFAULT theme names
+	// palette slots, because naming a slot inherits the user's own configured
+	// colour - but a theme the user CONFIGURES may author an exact colour, which
+	// is a different act, and nothing between the grammar and the blitter
+	// quantizes it. The harness sets `COLORTERM=truecolor` (see the constructor),
+	// which is what makes the terminal on the far side one that can be sent a
+	// triple.
+	const scratch_home home{kTruecolorThemeRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+
+	shell.type(kNoSuchCommand);
+	EXPECT_TRUE(shell.wait_for("38;2;137;220;235"))
+		<< "the rc's truecolor spec did not survive to the wire; saw: " << shell.seen();
+}
+
 // #189: growing the window after shrinking it. The wire is the only thing this
 // harness has, so what these two assert is the pair of shapes the defect made -
 // a second whole prompt (the frame appended rather than replaced, #185) and a

@@ -176,6 +176,41 @@ public:
 	// empty element means the current directory.
 	[[nodiscard]] virtual bool path(std::string_view& out) const = 0;
 
+	// ANY of the shell's scalar variables, borrowed, by name (#216).
+	//
+	// `path` above is this method's one special case, and it was always one: the
+	// only reason it has a name of its own is that `$PATH` is the one variable the
+	// classifier needs and the split is POSIX's rather than the caller's. What
+	// made a second, general method necessary is the theme - `LESH_COLOR_KEYWORD`,
+	// `LESH_COLOR_COMMAND_UNKNOWN` and every other name an interning derives - and
+	// there is no curated list of those to hard-wire, because ANY interned id is
+	// themeable, a plugin's included.
+	//
+	// THE SHELL'S VARIABLE, NOT THE ENVIRONMENT'S, and the distinction is the same
+	// one #124 recorded for `$PATH`: `LESH_COLOR_KEYWORD=blue` in `~/.leshrc` needs
+	// no `export` to be seen, because what is read is `shell_state`'s own table.
+	//
+	// A READ AND NOTHING ELSE. It is why this is `shell_knowledge` and not
+	// `shell_side`: shell_side's two verbs RUN CODE, this runs none, and #151's
+	// precedent - the completer reading the tables directly from inside an
+	// action - is the one this follows. ADR-0011 makes it a plain call: one
+	// thread, and a read taken outside `execute`/`port_call` cannot be racing a
+	// write.
+	//
+	// FALSE MEANS UNSET, which for the theme means "the default pen stands"; an
+	// EMPTY value is set, and `style_grammar` reads it as the legal no-styling.
+	// The two must not be flattened.
+	//
+	// A DEFAULTED BODY for `enumerate`'s reason: the growth rule for this door is
+	// additive, every twelve-line fake in the tests keeps compiling, and a
+	// knowledge with no shell behind it has no variables - which is the same
+	// answer as "unset" and the right one.
+	[[nodiscard]] virtual bool variable(std::string_view name, std::string_view& out) const {
+		(void)name;
+		(void)out;
+		return false;
+	}
+
 	// --- The enumeration read (#130's third verb, #139, spec 6.9) -------------
 
 	// Every name of one domain, APPENDED to `into`. The caller clears.
@@ -246,6 +281,15 @@ public:
 		out = std::string_view{value};
 		return true;
 	}
+
+	// AND `variable` IS NOT EXTENDED TO THE ENVIRONMENT (#216). `$PATH` is here
+	// because the classifier is useless without one and the process environment is
+	// the only honest guess left when no shell is attached. A theme has no such
+	// need: with no shell there is nothing to theme but the defaults, and reading
+	// `LESH_COLOR_*` out of `environ` would be a second configuration source with
+	// different rules from the documented one - the shell's variable, no `export`
+	// required. The base class's false is the answer, and it means "no shell, no
+	// overrides".
 };
 
 } // namespace lesh::ui

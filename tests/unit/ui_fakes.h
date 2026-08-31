@@ -54,6 +54,18 @@ public:
 	}
 	void unset_path() noexcept { _has_path = false; }
 
+	// The general variable read (#216). A map, like the tables above - and `set`
+	// and `unset` are separate verbs rather than one taking an optional, because
+	// an empty value is a SET variable and the theme reads it as the grammar's
+	// legal no-styling. Collapsing the two here would make the case untestable.
+	void set_variable(std::string name, std::string value) {
+		_variables.insert_or_assign(std::move(name), std::move(value));
+	}
+	void unset_variable(std::string_view name) {
+		if (const auto found = _variables.find(name); found != _variables.end())
+			_variables.erase(found);
+	}
+
 	[[nodiscard]] ui::command_kind classify(std::string_view name) const override {
 		asked.push_back(std::string{name});
 		const auto found = _names.find(name);
@@ -68,14 +80,28 @@ public:
 		return true;
 	}
 
+	[[nodiscard]] bool variable(std::string_view name, std::string_view& out) const override {
+		++variable_reads;
+		const auto found = _variables.find(name);
+		if (found == _variables.end())
+			return false;
+		// A view into the map's own storage, which is what the real adapter hands
+		// back too - the theme's overlay compares against it and copies only when
+		// it changes, and a fake that returned a temporary would hide that.
+		out = found->second;
+		return true;
+	}
+
 	// Every name this was asked about, in order.
 	mutable std::vector<std::string> asked;
 	mutable int path_reads = 0;
+	mutable int variable_reads = 0;
 
 private:
 	std::map<std::string, ui::command_kind, std::less<>> _names;
 	std::string _path;
 	bool _has_path = false;
+	std::map<std::string, std::string, std::less<>> _variables;
 };
 
 // `$PATH` for the duration of one test, restored - unset included - afterwards.

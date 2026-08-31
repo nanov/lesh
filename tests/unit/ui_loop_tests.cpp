@@ -1298,6 +1298,271 @@ TEST(UiLoopRender, TheFirstPaintOfAReadErasesNothing) {
 }
 
 // ===========================================================================
+// The theme's variable overrides (#216)
+// ===========================================================================
+//
+// STAGE 2 OF THE PALETTE UNIFICATION, and the assertions are about the WIRE
+// rather than about a table, because the wire is the only place the whole chain
+// is visible: the shell's variable, the grammar, the bind, the layout's pen, the
+// blitter's SGR. A test that read the table back would agree with the overlay
+// about everything except whether any of it reached the terminal.
+//
+// THE PENS ARE READ AS `38;5;<slot>`, which is what an indexed colour is on the
+// wire and what the default theme has been since #215; a truecolor override is
+// `38;2;<r>;<g>;<b>`, and the one case that asserts it says so at a terminal
+// that can do it.
+
+namespace {
+
+// A loop with a registry, a shell, a knowledge and one span in one interned
+// style - the smallest thing that can paint a themed cell.
+//
+// The word is four cells wide and the span covers all of it, so the pen the
+// theme resolves is on the wire immediately before the text: what each case
+// below asserts is one `38;...` run and the letters after it.
+class themed_line {
+public:
+	explicit themed_line(std::string_view style_name, bool truecolor = false) {
+		loop_options options = pipe_options();
+		if (truecolor)
+			options.capabilities.colors = color_depth::truecolor;
+		_loop = std::make_unique<event_loop>(_tty.fds(), options);
+
+		registry& reg = context_of(_loop->editor()).actions();
+		const std::string name{style_name};
+		[&] { ASSERT_EQ(lesh_style_intern(&reg, name.c_str(), &_id), LESH_OK); }();
+		_loop->attach_registry(reg);
+		// The fourth argument is the whole of #216's seam on this side.
+		_loop->attach_shell(_shell, nullptr, nullptr, &knowledge);
+		_loop->enter_read();
+
+		state& s = _loop->editor();
+		s.buffer.replace(s.buffer.begin_position(), s.buffer.begin_position(),
+		                 std::string("word"));
+		s.cursor = s.buffer.end_position();
+		std::vector<decoration_span> spans{decoration_span{0, 4, _id}};
+		std::vector<virtual_text> texts;
+		s.marks.apply("test", spans, texts);
+		s.gen.bump();
+	}
+
+	// One FULL repaint's bytes. Invalidated first on purpose: a theme change moves
+	// no text, so the update the differ would emit is the pen and nothing else -
+	// correct, and a needlessly indirect thing to assert on. What comes back here
+	// is the whole picture every time.
+	[[nodiscard]] std::string repaint() {
+		_loop->invalidate();
+		_loop->render();
+		return _tty.painted();
+	}
+
+	[[nodiscard]] std::uint32_t id() const noexcept { return _id; }
+	[[nodiscard]] std::size_t parses() const noexcept {
+		return _loop->theme_specs_parsed();
+	}
+
+	lesh::testing::fake_knowledge knowledge;
+
+private:
+	fake_tty _tty;
+	fake_shell _shell;
+	std::unique_ptr<event_loop> _loop;
+	std::uint32_t _id = 0;
+};
+
+// The wire form of a palette slot, which is the only colour the default theme
+// ever asks for (#215).
+std::string slot(unsigned index) { return "38;5;" + std::to_string(index); }
+
+} // namespace
+
+TEST(UiLoopTheme, AVariableTakesOverThePenOnTheNextRepaint) {
+	// The headline. `keyword` defaults to slot 5 (theme.h) and the user says
+	// blue, which is slot 4 - and the next repaint is where it lands, with no
+	// reload verb, because the read is live.
+	themed_line line{"keyword"};
+	const std::string before = line.repaint();
+	EXPECT_NE(before.find(slot(5)), std::string::npos)
+		<< "the default pen did not reach the wire: " << before;
+
+	line.knowledge.set_variable("LESH_COLOR_KEYWORD", "blue");
+	const std::string after = line.repaint();
+	EXPECT_NE(after.find(slot(4)), std::string::npos)
+		<< "the override did not reach the wire: " << after;
+	EXPECT_EQ(after.find(slot(5)), std::string::npos)
+		<< "the default pen survived the override: " << after;
+}
+
+TEST(UiLoopTheme, TheNameIsDerivedFromTheInternedIdAndNothingIsCurated) {
+	// The rule, on the two shapes that make it a rule rather than a list: a dot
+	// becomes an underscore, and a name NOBODY hard-wired - a plugin's own
+	// vocabulary, which theme.h has no row for - is themeable exactly like a
+	// built-in one. A curated table of themeable names would have failed the
+	// second half of this by construction.
+	themed_line dotted{"command.unknown"};
+	dotted.knowledge.set_variable("LESH_COLOR_COMMAND_UNKNOWN", "cyan");
+	EXPECT_NE(dotted.repaint().find(slot(6)), std::string::npos);
+
+	themed_line plugin{"rainbow.sparkle"};
+	// Unthemed to begin with: theme.h has no row, so the span paints as ordinary
+	// text and no colour parameter is emitted for it at all.
+	EXPECT_EQ(plugin.repaint().find("38;"), std::string::npos)
+		<< "an id the default table does not know arrived coloured";
+	plugin.knowledge.set_variable("LESH_COLOR_RAINBOW_SPARKLE", "yellow");
+	EXPECT_NE(plugin.repaint().find(slot(3)), std::string::npos)
+		<< "a plugin's own style id was not themeable";
+}
+
+TEST(UiLoopTheme, UnsettingRestoresTheDefaultPen) {
+	// `unset LESH_COLOR_KEYWORD` is the documented way back, and the way back is
+	// to the DEFAULT and not to nothing: slot 5 again, which is what a user who
+	// tried a colour and changed their mind expects.
+	themed_line line{"keyword"};
+	line.knowledge.set_variable("LESH_COLOR_KEYWORD", "blue");
+	ASSERT_NE(line.repaint().find(slot(4)), std::string::npos);
+
+	line.knowledge.unset_variable("LESH_COLOR_KEYWORD");
+	const std::string restored = line.repaint();
+	EXPECT_NE(restored.find(slot(5)), std::string::npos)
+		<< "the default pen did not come back: " << restored;
+	EXPECT_EQ(restored.find(slot(4)), std::string::npos) << restored;
+}
+
+TEST(UiLoopTheme, UnsettingANameWithNoDefaultRestoresTheOverDegradation) {
+	// The case `style_table::unbind` exists for, and the one a "restore the
+	// default pen" that only ever called `bind` would get wrong. A plugin's
+	// `rainbow.sparkle` has no default pen; what it has is theme.h's degradation -
+	// the id is unknown and `over` hands the caller's own pen straight back - and
+	// an unset has to get all the way back to THAT, not to a black or a
+	// terminal-default that would have been our invention.
+	themed_line line{"rainbow.sparkle"};
+	line.knowledge.set_variable("LESH_COLOR_RAINBOW_SPARKLE", "red");
+	ASSERT_NE(line.repaint().find(slot(1)), std::string::npos);
+
+	line.knowledge.unset_variable("LESH_COLOR_RAINBOW_SPARKLE");
+	const std::string restored = line.repaint();
+	EXPECT_EQ(restored.find("38;"), std::string::npos)
+		<< "an unset plugin style kept a colour of its own: " << restored;
+}
+
+TEST(UiLoopTheme, AnInvalidSpecIsRefusedWholeAndSilentlyAndTheDefaultStands) {
+	// `style_grammar` is strict on purpose (its header says why), so the WHOLE
+	// spec is refused rather than the good half of it kept: `blue.blod` does not
+	// leave the pen blue. The default stands, nothing is printed, and it stands
+	// on every subsequent repaint too - the raw value is remembered, so the parse
+	// happens once.
+	//
+	// AND IT IS PARSED ONCE. The raw value is remembered whether it parsed or not,
+	// so a typo left in `~/.leshrc` costs one parse and then nothing - and this is
+	// the only instrument that can see that. Neither the picture nor an allocation
+	// count can: `parse_style` is `constexpr`, touches no heap, and re-assigning a
+	// warm string does not either. Hence the counter on the loop.
+	themed_line line{"keyword"};
+	line.knowledge.set_variable("LESH_COLOR_KEYWORD", "blue.blod");
+	const std::size_t before = line.parses();
+	for (int i = 0; i < 5; ++i) {
+		const std::string painted = line.repaint();
+		EXPECT_NE(painted.find(slot(5)), std::string::npos)
+			<< "repaint " << i << " lost the default: " << painted;
+		EXPECT_EQ(painted.find(slot(4)), std::string::npos)
+			<< "repaint " << i << " kept the good half of a refused spec: " << painted;
+	}
+	EXPECT_EQ(line.parses(), before + 1) << "a refused spec was re-parsed every repaint";
+
+	// And a spec that becomes valid is picked up: the refusal is remembered, not
+	// latched. One more parse, for the one more change.
+	line.knowledge.set_variable("LESH_COLOR_KEYWORD", "blue.bold");
+	EXPECT_NE(line.repaint().find(slot(4)), std::string::npos);
+	EXPECT_EQ(line.parses(), before + 2);
+}
+
+TEST(UiLoopTheme, AValueHeldConstantIsNotReParsedEither) {
+	// The same rule on the ordinary path, which is the one that decides whether
+	// "read live" is affordable: the variable is set once in `~/.leshrc` and then
+	// never changes, and every repaint for the rest of the session is a lookup and
+	// a `string_view` compare. `allocation_tests.cpp` pins that this costs no heap;
+	// this pins that it does no work.
+	themed_line line{"keyword"};
+	line.knowledge.set_variable("LESH_COLOR_KEYWORD", "blue");
+	ASSERT_NE(line.repaint().find(slot(4)), std::string::npos);
+	const std::size_t after_first = line.parses();
+
+	for (int i = 0; i < 20; ++i)
+		(void)line.repaint();
+	EXPECT_EQ(line.parses(), after_first)
+		<< "an unchanged value was re-parsed on every repaint";
+
+	// An UNSET does no parsing at all either - there is nothing to parse, and the
+	// default is a pen already held beside the derived name.
+	line.knowledge.unset_variable("LESH_COLOR_KEYWORD");
+	ASSERT_NE(line.repaint().find(slot(5)), std::string::npos);
+	(void)line.repaint();
+	EXPECT_EQ(line.parses(), after_first);
+}
+
+TEST(UiLoopTheme, AnEmptySpecIsNotInvalidAndPaintsPlainText) {
+	// The distinction the overlay must not flatten. An UNSET variable restores the
+	// default; an EMPTY one is the grammar's legal "no styling" (style_grammar.h),
+	// which is the user's "uncolor this" - a bound row that paints ordinary text.
+	// Reading empty as unset would have made that unsayable.
+	themed_line line{"keyword"};
+	ASSERT_NE(line.repaint().find(slot(5)), std::string::npos);
+
+	line.knowledge.set_variable("LESH_COLOR_KEYWORD", "");
+	const std::string plain = line.repaint();
+	EXPECT_EQ(plain.find("38;"), std::string::npos)
+		<< "an empty spec painted a colour: " << plain;
+	EXPECT_NE(plain.find("word"), std::string::npos) << "the text itself went missing";
+
+	// Unset from there, and the default is back - which is what says the two are
+	// different states rather than two spellings of one.
+	line.knowledge.unset_variable("LESH_COLOR_KEYWORD");
+	EXPECT_NE(line.repaint().find(slot(5)), std::string::npos);
+}
+
+TEST(UiLoopTheme, ATruecolorSpecBindsAtFullPrecision) {
+	// #97's other half, and #215's note that a CONFIGURED theme may still author
+	// an exact colour where a default may not. The overlay does not quantize and
+	// does not resolve: it binds what the grammar parsed, and the blitter decides
+	// what the terminal gets - which at a truecolor terminal is the triple, byte
+	// for byte.
+	themed_line line{"keyword", /*truecolor=*/true};
+	line.knowledge.set_variable("LESH_COLOR_KEYWORD", "#89dceb");
+	const std::string painted = line.repaint();
+	EXPECT_NE(painted.find("38;2;137;220;235"), std::string::npos)
+		<< "the truecolor spec did not survive to the wire: " << painted;
+}
+
+TEST(UiLoopTheme, ALoopWithNoKnowledgeAttachedPaintsTheDefaultsAndAsksNothing) {
+	// The null case, which is every test that drives a bare loop and every
+	// embedder that has no shell. `attach_shell`'s fourth argument is defaulted, so
+	// nothing that predates #216 changed - and the theme is exactly what #215
+	// shipped.
+	fake_tty tty;
+	event_loop loop{tty.fds(), pipe_options()};
+	registry& reg = context_of(loop.editor()).actions();
+	std::uint32_t id = 0;
+	ASSERT_EQ(lesh_style_intern(&reg, "keyword", &id), LESH_OK);
+	loop.attach_registry(reg);
+	fake_shell shell;
+	loop.attach_shell(shell);
+	loop.enter_read();
+
+	state& s = loop.editor();
+	s.buffer.replace(s.buffer.begin_position(), s.buffer.begin_position(),
+	                 std::string("word"));
+	s.cursor = s.buffer.end_position();
+	std::vector<decoration_span> spans{decoration_span{0, 4, id}};
+	std::vector<virtual_text> texts;
+	s.marks.apply("test", spans, texts);
+	s.gen.bump();
+
+	loop.render();
+	EXPECT_NE(tty.painted().find(slot(5)), std::string::npos);
+	EXPECT_EQ(loop.shell_knowledge_read(), nullptr);
+}
+
+// ===========================================================================
 // Running (#134's sequencing; ONE call since #201)
 // ===========================================================================
 
