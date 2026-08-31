@@ -14,9 +14,11 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Whether this build can count REAL mallocs. Only an ASan build can, which is
@@ -736,6 +738,193 @@ TEST(Args, AValueOnALongNameThatTakesNoneIsRejected) {
 	words w{{"x", "--verbose=3"}};
 	EXPECT_EQ(args::parse(kWide, w.argv()).err,
 	          (args::error{args::error_kind::invalid_argument, 'v'}));
+}
+
+// ---------------------------------------------------------------------------
+// A row with no letter, WORDs, a sink, and a second companion (#219)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// `ls`'s #219 shape, reduced to the four things the library grew for it. The
+// enum values are deliberately NOT all distinct across the word set: `verbose`
+// and `long` name one format, which is what makes the ambiguity rule about
+// values rather than about counts.
+enum class form : std::uint8_t { undecided, one, columns, long_form, commas };
+
+struct long_opts {
+	form shape = form::undecided;
+	bool one_last = false;
+	bool literal = false;
+	char eol = '\n';
+	args::view_sink patterns{};
+};
+
+constexpr std::array<args::word_choice, 5> kFormWords{{
+	args::word("verbose", form::long_form),
+	args::word("long", form::long_form),
+	args::word("commas", form::commas),
+	args::word("columns", form::columns),
+	args::word("single-column", form::one),
+}};
+
+constexpr auto kLong = args::spec<long_opts>(
+	args::option{'C', args::field<&long_opts::shape>, form::columns}
+		.also(args::field<&long_opts::one_last>, false),
+	args::option{'1', args::field<&long_opts::one_last>},
+	args::option{'I', "ignore", args::field<&long_opts::patterns>, args::value("PATTERN")},
+	args::option{'\0', "format", args::field<&long_opts::shape>, args::from_words(kFormWords)}
+		.also(args::field<&long_opts::one_last>, false),
+	// The three-fact row the second companion exists for.
+	args::option{'\0', "zero", args::field<&long_opts::eol>, '\0'}
+		.also(args::field<&long_opts::one_last>, true)
+		.also(args::field<&long_opts::literal>, true));
+
+// The sink the `-I` row writes through, and the vector it fills.
+struct collector {
+	std::vector<std::string_view> seen;
+
+	static void push(void* context, std::string_view text) {
+		static_cast<collector*>(context)->seen.push_back(text);
+	}
+
+	[[nodiscard]] args::view_sink sink() { return {&push, this}; }
+};
+
+} // namespace
+
+TEST(Args, ALongOnlyRowIsReachedByItsNameAndNotByAnyLetter) {
+	words w{{"ls", "--format=commas"}};
+	long_opts opts;
+	EXPECT_FALSE(args::parse_into(kLong, w.argv(), opts).err);
+	EXPECT_EQ(opts.shape, form::commas);
+
+	// There is no letter to cluster, so nothing can reach the row by accident.
+	words letters{{"ls", "-C1"}};
+	long_opts clustered;
+	EXPECT_FALSE(args::parse_into(kLong, letters.argv(), clustered).err);
+	EXPECT_EQ(clustered.shape, form::columns);
+}
+
+TEST(Args, AWordArgumentMatchesExactlyOrByAnUnambiguousPrefix) {
+	const auto shape_of = [](const char* word) {
+		std::string spelled = "--format=";
+		spelled += word;
+		words w{{"ls", spelled.c_str()}};
+		long_opts opts;
+		const args::scan_result r = args::parse_into(kLong, w.argv(), opts);
+		return std::pair{r.err.kind, opts.shape};
+	};
+
+	// Exact.
+	EXPECT_EQ(shape_of("commas").second, form::commas);
+	// A unique prefix. `comm` is `commas` because `columns` diverges at `o`.
+	EXPECT_EQ(shape_of("comm").second, form::commas);
+	EXPECT_EQ(shape_of("col").second, form::columns);
+	// A prefix of TWO words that name ONE value is not ambiguous - argmatch
+	// compares the values, and `verbose` and `long` are the same format.
+	EXPECT_EQ(shape_of("l").second, form::long_form);
+	// A prefix of two words naming two values IS. `co` is `commas` or `columns`.
+	EXPECT_EQ(shape_of("co").first, args::error_kind::invalid_argument);
+	// And a word nothing begins with is simply not one of them.
+	EXPECT_EQ(shape_of("bogus").first, args::error_kind::invalid_argument);
+	// An empty word is every prefix at once, so it is ambiguous rather than a
+	// silent default.
+	EXPECT_EQ(shape_of("").first, args::error_kind::invalid_argument);
+}
+
+TEST(Args, AWordArgumentIsALastOneWinsStoreLikeAnyOther) {
+	// The row is a store into the same field the letters write, so the whole
+	// group stays last-one-wins across the short and long spellings.
+	words w{{"ls", "-C", "--format=long", "--format=single-column"}};
+	long_opts opts;
+	EXPECT_FALSE(args::parse_into(kLong, w.argv(), opts).err);
+	EXPECT_EQ(opts.shape, form::one);
+
+	// A separate word is the same as an attached one, as for every other
+	// argument-taking row.
+	words separate{{"ls", "--format", "commas"}};
+	long_opts split;
+	EXPECT_FALSE(args::parse_into(kLong, separate.argv(), split).err);
+	EXPECT_EQ(split.shape, form::commas);
+}
+
+TEST(Args, ASinkTakesEveryOccurrenceRatherThanTheLastOne) {
+	collector into;
+	long_opts opts;
+	opts.patterns = into.sink();
+	// All three spellings of an option-argument, so the sink is fed by the
+	// grammar and not by one path through it.
+	words w{{"ls", "-I", "*.o", "-I*.a", "--ignore=*~"}};
+	EXPECT_FALSE(args::parse_into(kLong, w.argv(), opts).err);
+	ASSERT_EQ(into.seen.size(), 3u);
+	EXPECT_EQ(into.seen[0], "*.o");
+	EXPECT_EQ(into.seen[1], "*.a");
+	EXPECT_EQ(into.seen[2], "*~");
+	// VIEWS INTO argv, not copies: the sink is handed the caller's own bytes.
+	EXPECT_EQ(into.seen[0].data(), w.argv()[2]);
+}
+
+TEST(Args, ARowWhoseSinkWasNeverWiredUpDropsTheWordRatherThanCrashing) {
+	words w{{"ls", "--ignore=*~"}};
+	long_opts opts;  // `patterns` left as it is declared: no push, no context
+	EXPECT_FALSE(args::parse_into(kLong, w.argv(), opts).err);
+}
+
+TEST(Args, ARowMayWriteTwoCompanionsAndEachStaysItsOwnFact) {
+	words w{{"ls", "--zero"}};
+	long_opts opts;
+	EXPECT_FALSE(args::parse_into(kLong, w.argv(), opts).err);
+	EXPECT_EQ(opts.eol, '\0');
+	EXPECT_TRUE(opts.one_last) << "the first companion";
+	EXPECT_TRUE(opts.literal) << "the second companion";
+
+	// A later option takes back the fact it owns and leaves the other two. This
+	// is the case one wider field could not hold, and the reason for the second
+	// companion: `--zero -C` is NUL-terminated columns.
+	words then_columns{{"ls", "--zero", "-C"}};
+	long_opts moved;
+	EXPECT_FALSE(args::parse_into(kLong, then_columns.argv(), moved).err);
+	EXPECT_EQ(moved.eol, '\0');
+	EXPECT_FALSE(moved.one_last);
+	EXPECT_TRUE(moved.literal);
+}
+
+TEST(Args, ALongOnlyRowReportsThroughItsNameBecauseItHasNoLetter) {
+	words bad{{"ls", "--format=bogus"}};
+	long_opts opts;
+	const args::scan_result r = args::parse_into(kLong, bad.argv(), opts);
+	EXPECT_EQ(r.err.kind, args::error_kind::invalid_argument);
+	EXPECT_EQ(r.err.letter, '\0');
+	ASSERT_NE(r.err.name, nullptr);
+	EXPECT_STREQ(r.err.name, "format");
+
+	words missing{{"ls", "--format"}};
+	const args::scan_result m = args::parse_into(kLong, missing.argv(), opts);
+	EXPECT_EQ(m.err.kind, args::error_kind::missing_argument);
+	EXPECT_STREQ(m.err.name, "format");
+
+	// A row that HAS a letter still reports the letter and names nothing, which
+	// is what keeps every existing diagnostic byte-identical.
+	words letter{{"ls", "-I"}};
+	const args::scan_result l = args::parse_into(kLong, letter.argv(), opts);
+	EXPECT_EQ(l.err, (args::error{args::error_kind::missing_argument, 'I'}));
+	EXPECT_EQ(l.err.name, nullptr);
+}
+
+TEST(Args, UsageSpellsALongOnlyRowByItsName) {
+	std::string text;
+	const args::sink out{[](void* context, std::string_view piece) {
+		                     static_cast<std::string*>(context)->append(piece);
+	                     },
+	                     &text};
+	args::write_usage(out, "ls", kLong);
+
+	EXPECT_NE(text.find("[--zero]"), std::string::npos) << text;
+	EXPECT_NE(text.find("[--format WORD]"), std::string::npos) << text;
+	// And never a `-` with nothing after it.
+	EXPECT_EQ(text.find("[-]"), std::string::npos) << text;
+	EXPECT_EQ(text.find("  - "), std::string::npos) << text;
 }
 
 // ---------------------------------------------------------------------------

@@ -170,27 +170,41 @@ inline void report(const char* fmt, ...) {
 // whole reason `args::error_kind` grew a third failure rather than reusing
 // `invalid_argument`.
 //
-// An unknown LONG name has no letter to report - `error` is two bytes and holds
-// a character, not a string - so the letter is dropped from the wording rather
-// than printed as a nul. POSIX builtins declare no long names, so only a ported
-// command can reach that line.
+// AN OPTION IS NAMED BY ITS LETTER, OR BY ITS LONG NAME WHEN IT HAS NO LETTER
+// (#219). `ls --format=bogus` is a row coreutils declares long-only, so there is
+// no `-f` to blame and `error` carries the name instead; the wording is the same
+// sentence with `--format` where `-f` would be. An UNRECOGNISED long name has
+// neither - no row matched, so there is nothing to name - and drops the option
+// from the wording altogether, which is the line this already had.
 [[nodiscard]] inline int report_option_error(std::string_view name, args::error err) {
 	const int width = static_cast<int>(name.size());
+	const bool named = err.letter == '\0' && err.name != nullptr;
 	switch (err.kind) {
 	case args::error_kind::unknown_option:
-		if (err.letter == '\0')
+		if (named)
+			report("%.*s: Illegal option --%s", width, name.data(), err.name);
+		else if (err.letter == '\0')
 			report("%.*s: Illegal option", width, name.data());
 		else
 			report("%.*s: Illegal option -%c", width, name.data(), err.letter);
 		break;
 	case args::error_kind::missing_argument:
-		report("%.*s: option requires an argument -%c", width, name.data(), err.letter);
+		if (named)
+			report("%.*s: option requires an argument --%s", width, name.data(), err.name);
+		else
+			report("%.*s: option requires an argument -%c", width, name.data(), err.letter);
 		break;
 	case args::error_kind::invalid_argument:
-		report("%.*s: invalid argument to option -%c", width, name.data(), err.letter);
+		if (named)
+			report("%.*s: invalid argument to option --%s", width, name.data(), err.name);
+		else
+			report("%.*s: invalid argument to option -%c", width, name.data(), err.letter);
 		break;
 	case args::error_kind::invalid_number:
-		report("%.*s: invalid number to option -%c", width, name.data(), err.letter);
+		if (named)
+			report("%.*s: invalid number to option --%s", width, name.data(), err.name);
+		else
+			report("%.*s: invalid number to option -%c", width, name.data(), err.letter);
 		return 1;
 	case args::error_kind::none:
 		break;
