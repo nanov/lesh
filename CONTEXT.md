@@ -402,6 +402,20 @@ locale answer, not its `LC_ALL=C` one). The TTY DEFAULT is the first reader of
 platform by compiler predefines — gnu means coreutils' shell-escape at a
 terminal, bsd means #180's raw bytes with `-q`; both flavours compile and are
 asserted in one test binary, the `-G` precedent #224 will reuse).
+Its TIME STYLES are coreutils' since #223 — `--time-style=` over `full-iso
+long-iso iso locale` and the two-line `+FORMAT` (a newline splits old above,
+recent below; `%N` is rendered in-house, libc strftime has no nanoseconds),
+`--full-time` (one store with `--time-style`, last wins), `TIME_STYLE` read
+off the shell and REFUSED when junk under `-l` (coreutils refuses it too —
+the quiet-junk rule QUOTING_STYLE follows deliberately does not apply), and
+`--time=birth`/`creation` — `st_birthtimespec` here, `statx` parked in
+`st_mtim` on Linux (coreutils' own trick), a padded `?` where the filesystem
+cannot say. `locale` renders as the traditional pair because the shell sets
+no LC_TIME, which is also gls under `LC_ALL=C`; the `posix-` prefix defers to
+`POSIXLY_CORRECT` where coreutils asks `hard_locale (LC_TIME)`, the one
+deliberate translation. The date column is the one long-format column never
+padded by the printer — every named style renders equal widths by
+construction and a ragged `+FORMAT` misaligns exactly as gls's does.
 
 `head` and `tail` take coreutils' whole argument grammar since #178 — `head -n -N`
 and `head -c -N` for all but the last N, the `b kB K KiB M MiB G T P E` multiplier

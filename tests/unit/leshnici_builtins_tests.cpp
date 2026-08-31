@@ -878,9 +878,13 @@ TEST_F(LeshniciUtilitiesTest, LsTimeWordNamesTheSameThreeTimesMinusCAndMinusUDo)
 		EXPECT_EQ(capture("ls -l --time=" + std::string{word} + files), capture("ls -l" + files))
 			<< word;
 	EXPECT_EQ(run("ls -l --time=bogus" + files + " 2>/dev/null"), 2);
-	// `birth`/`creation` are #181's ticket 5/7 and are not words here yet, which
-	// is why `c` is unambiguous for now - it is `ctime` and nothing else.
-	EXPECT_EQ(capture("ls -l --time=c" + files), capture("ls -lc" + files));
+	// `birth` and `creation` arrived with #223 and made `c` AMBIGUOUS - it now
+	// prefixes `ctime` AND `creation`, which name different clocks, so argmatch
+	// refuses it exactly as coreutils does (measured; gls's argmatch exits 1
+	// where every parse error in this tree is #219's 2, the same split the
+	// `--time=bogus` line above already pins). `ct` is still one word.
+	EXPECT_EQ(run("ls -l --time=c" + files + " 2>/dev/null"), 2);
+	EXPECT_EQ(capture("ls -l --time=ct" + files), capture("ls -lc" + files));
 }
 
 TEST_F(LeshniciUtilitiesTest, LsIndicatorStyleNamesTheMarksAndFileTypeDropsTheStar) {
@@ -2796,4 +2800,261 @@ TEST_F(LeshniciUtilitiesTest, TheHeaderAndTheLinkTargetQuoteToo) {
 	// never takes the alignment pad.
 	const std::string longform = capture("ls -l --quoting-style=shell-always " + data);
 	EXPECT_NE(longform.find("'lnk' -> 'a b'"), std::string::npos) << longform;
+}
+
+// --- ls: the time styles (#223) --------------------------------------------------
+
+namespace {
+
+// THE ZONE A DATE RENDERS IN IS THE TEST PROCESS'S ENVIRONMENT, for
+// `scoped_locale`'s reason two sections up: the builtin runs in this process
+// and `localtime_r` reads `TZ`, so a case that asserts bytes pins the zone -
+// UTC0, which has no DST edge for an epoch to fall over - and puts back
+// whatever the machine had.
+class scoped_timezone {
+public:
+	explicit scoped_timezone(const char* zone) {
+		if (const char* was = ::getenv("TZ")) {
+			_had = true;
+			_was = was;
+		}
+		::setenv("TZ", zone, 1);
+		::tzset();
+	}
+	~scoped_timezone() {
+		if (_had)
+			::setenv("TZ", _was.c_str(), 1);
+		else
+			::unsetenv("TZ");
+		::tzset();
+	}
+
+private:
+	bool _had = false;
+	std::string _was;
+};
+
+// The expected bytes, through the same libc the builtin renders with - the
+// recent rows depend on when the test runs, so their needles are computed, and
+// only the FORMAT is asserted as a constant.
+[[nodiscard]] std::string stamp(std::time_t when, const char* format) {
+	std::tm tm{};
+	if (::localtime_r(&when, &tm) == nullptr)
+		return {};
+	char out[128];
+	return std::strftime(out, sizeof out, format, &tm) == 0 ? std::string{} : std::string{out};
+}
+
+// 2020-01-02 03:04:05 UTC: the fixed epoch the old rows wear. Chosen over a
+// `now - constant` so the expected bytes are literals a reader can check
+// against `gls` by hand.
+inline constexpr std::time_t kOldEpoch = 1577934245;
+
+} // namespace
+
+TEST_F(LeshniciUtilitiesTest, LsNamedTimeStylesRenderTheFixedEpochsByteForByte) {
+	const scoped_timezone utc{"UTC0"};
+	write_file("old", "");
+	write_file("recent", "");
+	set_time("old", kOldEpoch);
+	const std::time_t recent = std::time(nullptr) - 3600;
+	set_time("recent", recent);
+
+	// full-iso: one format for both rows, and the one with NANOSECONDS - zeros
+	// here, because `set_time` writes whole seconds; the microsecond case has
+	// its own file below.
+	const std::string full = capture("ls -l --time-style=full-iso " + data);
+	EXPECT_NE(full.find(" 2020-01-02 03:04:05.000000000 +0000 old\n"), std::string::npos) << full;
+	EXPECT_NE(full.find(" " + stamp(recent, "%Y-%m-%d %H:%M:%S") + ".000000000 +0000 recent\n"),
+	          std::string::npos)
+		<< full;
+
+	// The microseconds `utimes` can carry come out as nanoseconds' first six
+	// digits - the same field the `-t` sort compares (#221), now printed.
+	write_file("micro", "");
+	struct timeval fine[2];
+	fine[0].tv_sec = kOldEpoch;
+	fine[0].tv_usec = 123456;
+	fine[1] = fine[0];
+	ASSERT_EQ(::utimes(data_file("micro").c_str(), fine), 0);
+	const std::string nano = capture("ls -l --time-style=full-iso " + data_file("micro"));
+	EXPECT_NE(nano.find(" 2020-01-02 03:04:05.123456000 +0000 "), std::string::npos) << nano;
+
+	// long-iso: one format, no seconds.
+	const std::string longiso = capture("ls -l --time-style=long-iso " + data);
+	EXPECT_NE(longiso.find(" 2020-01-02 03:04 old\n"), std::string::npos) << longiso;
+	EXPECT_NE(longiso.find(" " + stamp(recent, "%Y-%m-%d %H:%M") + " recent\n"),
+	          std::string::npos)
+		<< longiso;
+
+	// iso: the pair that DIFFERS - the old row is the date and a trailing space
+	// (so both rows are eleven columns), the recent row drops the year for the
+	// clock. The two spaces before `old` are the cell's trailing space plus the
+	// column separator, gls's own bytes.
+	const std::string iso = capture("ls -l --time-style=iso " + data);
+	EXPECT_NE(iso.find(" 2020-01-02  old\n"), std::string::npos) << iso;
+	EXPECT_NE(iso.find(" " + stamp(recent, "%m-%d %H:%M") + " recent\n"), std::string::npos)
+		<< iso;
+
+	// locale: the traditional pair, because this shell sets no LC_TIME - which
+	// is also gls's answer under LC_ALL=C, so `locale` and the default are one
+	// listing.
+	const std::string traditional = capture("ls -l --time-style=locale " + data);
+	EXPECT_NE(traditional.find(" Jan  2  2020 old\n"), std::string::npos) << traditional;
+	EXPECT_NE(traditional.find(" " + stamp(recent, "%b %e %H:%M") + " recent\n"),
+	          std::string::npos)
+		<< traditional;
+	EXPECT_EQ(traditional, capture("ls -l " + data))
+		<< "locale IS the default pair, not merely shaped like it";
+}
+
+TEST_F(LeshniciUtilitiesTest, LsPlusFormatSharesOneLineAndSplitsOnTheNewline) {
+	const scoped_timezone utc{"UTC0"};
+	write_file("old", "");
+	write_file("recent", "");
+	set_time("old", kOldEpoch);
+	const std::time_t recent = std::time(nullptr) - 3600;
+	set_time("recent", recent);
+
+	// No newline: both rows wear the one format.
+	const std::string shared = capture("ls -l --time-style=+%Y_%H " + data);
+	EXPECT_NE(shared.find(" 2020_03 old\n"), std::string::npos) << shared;
+	EXPECT_NE(shared.find(" " + stamp(recent, "%Y_%H") + " recent\n"), std::string::npos)
+		<< shared;
+
+	// One newline SPLITS: old rows above it, recent below - and the two widths
+	// need not agree, in which case the names misalign exactly as gls's do (the
+	// date column is the one long-format column that is never padded; ls.c
+	// writes the stamp and one space).
+	const std::string split = capture("ls -l --time-style='+O%Y\nR%H' " + data);
+	EXPECT_NE(split.find(" O2020 old\n"), std::string::npos) << split;
+	EXPECT_NE(split.find(" R" + stamp(recent, "%H") + " recent\n"), std::string::npos) << split;
+
+	// A second newline is refused before anything lists - coreutils' "invalid
+	// time style format", the tree's status 2.
+	EXPECT_EQ(run("ls -l --time-style='+a\nb\nc' " + data + " 2>/dev/null"), 2);
+
+	// A bare `+` is the empty format on both sides: an empty date cell, its two
+	// framing spaces still there, and no fallback number - gls's own bytes.
+	const std::string empty = capture("ls -l --time-style=+ " + data_file("old"));
+	EXPECT_NE(empty.find(" 0  " + data_file("old") + "\n"), std::string::npos) << empty;
+}
+
+TEST_F(LeshniciUtilitiesTest, LsTimeStyleTheVariableSpeaksOnlyWhenNoFlagDid) {
+	const scoped_timezone utc{"UTC0"};
+	write_file("old", "");
+	set_time("old", kOldEpoch);
+
+	const std::string iso = capture("ls -l --time-style=iso " + data);
+	const std::string longiso = capture("ls -l --time-style=long-iso " + data);
+	const std::string fulliso = capture("ls -l --time-style=full-iso " + data);
+
+	// TIME_STYLE is the default's source - read off the SHELL, like COLUMNS and
+	// QUOTING_STYLE, because this runs inside the shell that owns it.
+	ASSERT_TRUE(state.set("TIME_STYLE", "long-iso"));
+	EXPECT_EQ(capture("ls -l " + data), longiso);
+	// ... and only the default's: either flag beats it, in either position.
+	EXPECT_EQ(capture("ls -l --time-style=iso " + data), iso);
+	EXPECT_EQ(capture("ls --full-time " + data), fulliso);
+
+	// The variable takes the `+FORMAT` grammar whole, newline included.
+	ASSERT_TRUE(state.set("TIME_STYLE", "+O%Y\nR%H"));
+	EXPECT_NE(capture("ls -l " + data).find(" O2020 old\n"), std::string::npos);
+
+	// A word nobody can read is refused under the long format - coreutils
+	// refuses TIME_STYLE too, unlike the QUOTING_STYLE it merely warns about,
+	// so the quiet-junk-environment rule deliberately does NOT apply - and is
+	// never consulted outside it.
+	ASSERT_TRUE(state.set("TIME_STYLE", "bogus"));
+	EXPECT_EQ(run("ls -l " + data + " 2>/dev/null"), 2);
+	EXPECT_EQ(run("ls -1 " + data + " 2>/dev/null"), 0);
+	EXPECT_EQ(capture("ls -1 " + data), "old\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsPosixPrefixedStylesDeferToPosixlyCorrect) {
+	const scoped_timezone utc{"UTC0"};
+	write_file("old", "");
+	set_time("old", kOldEpoch);
+
+	const std::string longiso = capture("ls -l --time-style=long-iso " + data);
+	const std::string traditional = capture("ls -l " + data);
+	ASSERT_NE(longiso, traditional);
+
+	// coreutils' rule is "a posix- style takes effect only outside the POSIX
+	// locale"; this shell HAS no LC_TIME (it never calls setlocale), so the
+	// prefix defers to POSIXLY_CORRECT instead - the knob the block-size chain
+	// already honours. Unset: the prefix strips, repeatedly, as ls.c's `while`
+	// strips it.
+	EXPECT_EQ(capture("ls -l --time-style=posix-long-iso " + data), longiso);
+	EXPECT_EQ(capture("ls -l --time-style=posix-posix-long-iso " + data), longiso);
+	// Set - on PRESENCE, like every other reader of the variable - the style is
+	// ignored whole and the traditional pair stands...
+	EXPECT_EQ(capture("POSIXLY_CORRECT=1; ls -l --time-style=posix-long-iso " + data),
+	          traditional);
+	// ... while an unprefixed style is untouched by it.
+	EXPECT_EQ(capture("ls -l --time-style=long-iso " + data), longiso);
+}
+
+TEST_F(LeshniciUtilitiesTest, LsFullTimeIsTheLongFormatWithFullIsoDates) {
+	const scoped_timezone utc{"UTC0"};
+	write_file("old", "");
+	set_time("old", kOldEpoch);
+
+	// The documented equivalence, byte for byte.
+	EXPECT_EQ(capture("ls --full-time " + data),
+	          capture("ls -l --time-style=full-iso " + data));
+	// It is one STORE with --time-style (coreutils' time_style_option), so the
+	// last of the two wins in either order - measured against gls.
+	EXPECT_EQ(capture("ls --full-time --time-style=iso " + data),
+	          capture("ls -l --time-style=iso " + data));
+	EXPECT_EQ(capture("ls --time-style=iso --full-time " + data),
+	          capture("ls -l --time-style=full-iso " + data));
+}
+
+TEST_F(LeshniciUtilitiesTest, LsTimeBirthListsAndSortsByTheBirthClock) {
+#if !defined(__APPLE__)
+	GTEST_SKIP() << "the assertions read st_birthtimespec; Linux's statx path is "
+	             << "correct-by-inspection per the portability rule (#181)";
+#else
+	const scoped_timezone utc{"UTC0"};
+	// Two files whose BIRTH order is their creation order; the filesystem stamps
+	// nanoseconds, so consecutive creats differ, and the sleep is only against
+	// a filesystem that rounds.
+	write_file("first", "");
+	::usleep(20000);
+	write_file("second", "");
+
+	struct stat st {};
+	ASSERT_EQ(::stat(data_file("first").c_str(), &st), 0);
+	if (st.st_birthtimespec.tv_sec == 0 ||
+	    (st.st_birthtimespec.tv_sec == -1 && st.st_birthtimespec.tv_nsec == -1))
+		GTEST_SKIP() << "this filesystem reports no birth time";
+
+	// The MTIMES are set to the REVERSE of the birth order, so the two clocks
+	// give opposite listings and a `-t` that quietly read mtime would fail. The
+	// reversal goes FORWARD in time because APFS lowers a birth time to any
+	// mtime set beneath it - `utimes` into the past would quietly rewrite the
+	// very clock under test, and the first run of this case proved it.
+	const std::time_t now = std::time(nullptr);
+	set_time("first", now + 2000);
+	set_time("second", now + 1000);
+
+	EXPECT_EQ(capture("ls -t " + data), "first\nsecond\n");
+	EXPECT_EQ(capture("ls -t --time=birth " + data), "second\nfirst\n");
+	// The explicit-time rule (#221) covers the new word: `--time=birth` with no
+	// sort and no long format asked SORTS by birth.
+	EXPECT_EQ(capture("ls --time=birth " + data), "second\nfirst\n");
+	// `creation` is the same clock, and an unambiguous prefix of it works.
+	EXPECT_EQ(capture("ls --time=creation " + data), "second\nfirst\n");
+	EXPECT_EQ(capture("ls --time=cr " + data), "second\nfirst\n");
+
+	// The long format prints the birth time as a DATE - never the padded `?`
+	// that stands where a filesystem cannot say (ls.c's `%*s` fallback, which
+	// this machine cannot reach and the differential cannot cross).
+	const std::string listing = capture("ls -l --time=birth " + data);
+	EXPECT_EQ(listing.find(" ? "), std::string::npos) << listing;
+	EXPECT_NE(listing.find(stamp(st.st_birthtimespec.tv_sec, "%b %e %H:%M") + " first\n"),
+	          std::string::npos)
+		<< listing;
+#endif
 }
