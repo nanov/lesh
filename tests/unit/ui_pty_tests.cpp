@@ -122,12 +122,12 @@ public:
 				::_exit(120);
 			::setenv("HOME", home_path.c_str(), 1);
 			::setenv("TERM", term, 1);
-			// SET, NOT INHERITED. The theme's colours are RGB and the blitter
-			// quantizes them to the 256-colour cube unless the terminal says it
-			// can take them literally - so without this, whether an assertion
-			// about `38;2;95;175;95` passes would depend on the developer's own
-			// `$COLORTERM`. Nothing here asserts on the quantized form; that is
-			// blit's own test.
+			// SET, NOT INHERITED. The default theme is indexed now (#215) and an
+			// indexed pen is never rewritten by `$COLORTERM` either way, but a
+			// theme a user configures (stage 2) may still author truecolor, and
+			// this harness should not depend on the developer's own terminal to
+			// decide whether such a pen would be quantized. Nothing here asserts
+			// on the quantized form; that is blit's own test.
 			::setenv("COLORTERM", "truecolor", 1);
 			::unsetenv("ENV");
 			// The redirected `$HOME` only reaches the history if nothing names a
@@ -226,7 +226,7 @@ public:
 	// keystroke, so the first paint of what was typed was UNCOLOURED and the typed
 	// bytes appeared contiguously on the wire; the highlighter runs in place now,
 	// so the first paint of a word already carries its spans and `echo $((6*`
-	// reaches the terminal as `ESC[38;2;...m` `echo` `ESC[39m` ` ` `ESC[...m`
+	// reaches the terminal as `ESC[38;5;...m` `echo` `ESC[39m` ` ` `ESC[...m`
 	// `$((6*`. The SCREEN is identical - one paint instead of two - and a test
 	// that waits for the echo of what it typed has to say so without depending on
 	// which spans the highlighter emitted.
@@ -461,7 +461,11 @@ private:
 constexpr std::string_view kRc = "PS1='lesh-test>'\n";
 
 // The theme's two verdicts about a command name, as the wire sees them (#124's
-// vocabulary, theme.h's colours, `COLORTERM=truecolor` above).
+// vocabulary, theme.h's slots). #215 moved the default theme to indexed pens,
+// so this is `38;5;<slot>` now rather than a truecolor triple - an indexed
+// colour is never rewritten by the blitter regardless of `COLORTERM=truecolor`
+// above, because rewriting it would replace the user's own palette slot with
+// our guess (`blit.cpp`'s `add_color`).
 //
 // ALL FOUR RUNNABLE KINDS SHARE ONE GREEN - external, builtin, function, alias -
 // and #141's pty smoke test could not tell them apart because it used
@@ -469,8 +473,8 @@ constexpr std::string_view kRc = "PS1='lesh-test>'\n";
 // here is not in the colour: it is in the WORD. `exit` and `bind` are green only
 // if the shell's builtin table was consulted, because there is nothing else on
 // the machine they could be.
-constexpr std::string_view kRunnable = "38;2;95;175;95";
-constexpr std::string_view kUnknown = "38;2;215;95;95";
+constexpr std::string_view kRunnable = "38;5;2";
+constexpr std::string_view kUnknown = "38;5;1";
 
 // What the shipped prompt (#157) looks like ON THE WIRE in a given directory:
 // `path_t`'s `$HOME` contraction, then the arrow - and NOT the space after it,
