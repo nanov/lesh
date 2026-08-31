@@ -376,7 +376,7 @@ TEST_F(LeshniciUtilitiesTest, LsNamesEachDirectoryOnlyWhenMoreThanOneWasAsked) {
 	EXPECT_NE(both.find(sub + ":\n"), std::string::npos) << both;
 }
 
-TEST_F(LeshniciUtilitiesTest, LsReportsAnOperandItCannotReachAndCarriesOn) {
+TEST_F(LeshniciUtilitiesTest, LsReportsAnOperandItCannotReachAndLeavesItOutOfTheListing) {
 	write_file("here", "");
 	// 2, AND THE LINE IS WHERE THE NAME CAME FROM. coreutils' `file_failure`
 	// passes `command_line_arg` straight through to `set_exit_status`: an OPERAND
@@ -385,18 +385,58 @@ TEST_F(LeshniciUtilitiesTest, LsReportsAnOperandItCannotReachAndCarriesOn) {
 	// the filesystem moving under a command that was right, which is minor. #165
 	// answered 1 to both and said coreutils did too; it does not.
 	EXPECT_EQ(run("ls " + data_file("nosuch") + " 2>/dev/null"), 2);
+
+	// NOTHING ON STANDARD OUTPUT. The diagnostic is stderr's and the listing must
+	// not name a path that is not there - `gobble_file` returns before the entry
+	// joins the block, so `ls a b > names` leaves a file the next command can
+	// read. Asserting only that the GOOD operand appears is what let this ship
+	// wrong: the bad one was being printed beside it.
+	EXPECT_EQ(capture("ls " + data_file("nosuch") + " 2>/dev/null"), "");
 	const std::string listing =
 		capture("ls " + data_file("nosuch") + " " + data + " 2>/dev/null");
-	EXPECT_NE(listing.find("here\n"), std::string::npos)
-		<< "the operand after the bad one is still listed: " << listing;
-	// A directory it cannot open is an operand too, and answers the same way.
+	EXPECT_EQ(listing, "here\n") << listing;
+	EXPECT_EQ(listing.find("nosuch"), std::string::npos)
+		<< "the operand that was not there must not be in the listing: " << listing;
+
+	// A directory it cannot OPEN is an operand too, and answers the same way -
+	// with nothing on standard output, not even a header.
 	const std::string locked = data_file("locked");
 	ASSERT_EQ(::mkdir(locked.c_str(), 0755), 0);
 	ASSERT_EQ(::chmod(locked.c_str(), 0), 0);
 	if (::geteuid() != 0) {
 		EXPECT_EQ(run("ls " + locked + " 2>/dev/null"), 2);
+		EXPECT_EQ(capture("ls " + locked + " 2>/dev/null"), "");
 	}
 	ASSERT_EQ(::chmod(locked.c_str(), 0755), 0);
+}
+
+TEST_F(LeshniciUtilitiesTest, LsStillListsAnEntryInsideADirectoryThatItCannotStat) {
+	// THE OTHER HALF OF THE RULE ABOVE, and the reason the two cases are not one
+	// branch. A directory that is READABLE but not SEARCHABLE hands out its names
+	// through `readdir` and refuses every `stat` on them, so the entry provably
+	// exists and its attributes provably do not. Dropping it would make the
+	// listing lie about what the directory holds, so it keeps a row of `?`s - and
+	// the status is 1, because the command line was right.
+	if (::geteuid() == 0)
+		GTEST_SKIP() << "root is not refused the stat this case is about";
+	const std::string closed = data_file("closed");
+	ASSERT_EQ(::mkdir(closed.c_str(), 0755), 0);
+	{
+		std::ofstream out{closed + "/entry"};
+		out << "x";
+	}
+	ASSERT_EQ(::chmod(closed.c_str(), 0600), 0);
+
+	const std::string listing = capture("ls -l " + closed + " 2>/dev/null");
+	EXPECT_NE(listing.find("?????????? "), std::string::npos) << listing;
+	EXPECT_NE(listing.find(" entry\n"), std::string::npos)
+		<< "the name readdir handed over is still listed: " << listing;
+	EXPECT_EQ(run("ls -l " + closed + " >/dev/null 2>&1"), 1);
+	// A format that needs no stat is not affected by one it never asked for.
+	EXPECT_EQ(capture("ls " + closed + " 2>/dev/null"), "entry\n");
+	EXPECT_EQ(run("ls " + closed + " >/dev/null 2>&1"), 0);
+
+	ASSERT_EQ(::chmod(closed.c_str(), 0755), 0);
 }
 
 TEST_F(LeshniciUtilitiesTest, LsRefusesALetterItDoesNotHave) {

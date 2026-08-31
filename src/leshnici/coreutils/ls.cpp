@@ -758,8 +758,23 @@ void lister::gobble(std::string_view name, const char* full_path, bool command_l
 		}
 		if (err != 0) {
 			failure(command_line, "cannot access", full_path, errno);
-			// The name is still listed: a listing that silently dropped an entry it
-			// could not stat would be a listing that lied about the directory.
+			// AN OPERAND THAT COULD NOT BE REACHED IS NOT LISTED AT ALL, and the
+			// two halves of that sentence are different cases.
+			//
+			// coreutils' `gobble_file` returns before the entry ever joins
+			// `cwd_file`, so the diagnostic goes to standard error and standard
+			// output says NOTHING about the name - which is what lets `ls a b >
+			// names` leave a file the next command can read, and what stops a
+			// listing from naming a path that is not there.
+			//
+			// An entry found INSIDE a directory is the other case and keeps its
+			// row of `?`s: `readdir` already proved the name exists, so dropping it
+			// would make the listing lie about what the directory holds. That is
+			// the same line the exit status is drawn on, one function up.
+			if (command_line) {
+				_arena.resize(f.name_at);  // the name never joined the listing
+				return;
+			}
 			f.stat_ok = false;
 		} else {
 			f.stat_ok = true;
