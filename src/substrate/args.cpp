@@ -292,6 +292,15 @@ error apply(const option& row, void* into, bool plus, const char* argument) noex
 		break;
 	}
 	case setter::store_word:
+		// A NULL ARGUMENT IS THE BARE SPELLING of an `arg::optional` row (#224):
+		// `--color` with no `=WORD` writes the value the row baked for it, the
+		// same store set_enum_value makes. The grammar hands a required row a
+		// non-null argument or fails before reaching here, so the null is never
+		// ambiguous.
+		if (argument == nullptr) {
+			std::memcpy(at, row.value.data(), row.width);
+			break;
+		}
 		if (!match_word(row, std::string_view{argument}, at))
 			return detail::failure(row, error_kind::invalid_argument);
 		break;
@@ -440,11 +449,15 @@ void write_usage(const sink& out, std::string_view name, std::span<const option>
 	// synopsis and `  --zero` in the list - because it has no letter to print and
 	// `-` followed by a NUL is not a diagnostic anybody can read (#219).
 	const auto argument_of = [&out](const option& row) {
-		if (row.takes != arg::required)
+		if (row.takes == arg::none)
 			return;
-		out(" ");
+		// An optional argument is spelled the only way it can be given: attached
+		// with `=`, and bracketed because it may be left off (`--color[=WHEN]`).
+		out(row.takes == arg::optional ? "[=" : " ");
 		out(row.placeholder != nullptr ? std::string_view{row.placeholder}
 		                               : std::string_view{"ARG"});
+		if (row.takes == arg::optional)
+			out("]");
 	};
 
 	out("usage: ");

@@ -30,11 +30,15 @@
 // set, `-A -b -e -E -n -s -t -T -u -v` (#182), because those ten are what people
 // type and a subset would be a second thing to remember. Anything wider is a
 // later ticket rather than a guess made here, and for `ls` those tickets are
-// named: #181 is the GNU long-option layer (`-G` included, because GNU and BSD
-// disagree about the letter) and #183 is lsd's.
+// named: #181 is the GNU long-option layer - `-G` landed with its colour
+// ticket (#224), build-flavoured because GNU and BSD disagree about the
+// letter - and #183 is lsd's.
 
+#include "leshnici/coreutils/flavor.h"
 #include "runtime/builtins.h"
 #include "runtime/shell_state.h"
+
+#include <string>
 
 namespace lesh::leshnici::coreutils {
 
@@ -47,6 +51,26 @@ namespace lesh::leshnici::coreutils {
 // resolves from `LC_ALL`/`LC_COLLATE`/`LC_CTYPE`/`LANG` (#218), which is what
 // `/bin/ls` sorts by; the shell itself still never calls `setlocale`.
 [[nodiscard]] runtime::builtin_result builtin_ls(runtime::shell_state& state, char** argv);
+
+// THE `-G` FLAVOUR PROBE (#224), for the tests and only for them: `ls`'s spec
+// table is `make_ls_spec<F>()` inside ls.cpp, and flavor.h's rule is that BOTH
+// flavours compile and are ASSERTED in one test binary - so ls.cpp instantiates
+// this for gnu and bsd alike, each parsing the caller's argv with the REAL
+// table of its flavour. `no_group` is what gnu's `-G` writes, `color_auto` is
+// what bsd's writes (`--color=auto`'s store), and `usage` is `args::write_usage`
+// over the table, whose `-G` line names the flavour it was built with.
+struct ls_flavor_probe {
+	bool ok = false;
+	bool no_group = false;
+	bool color_auto = false;
+	std::string usage;
+};
+
+template <g_flavor F>
+[[nodiscard]] ls_flavor_probe probe_ls_g(char** argv);
+
+extern template ls_flavor_probe probe_ls_g<g_flavor::gnu>(char** argv);
+extern template ls_flavor_probe probe_ls_g<g_flavor::bsd>(char** argv);
 
 // `cat [-AbeEnstTuv] [file...]`. coreutils' ten letters (#182); `-` is standard
 // input, and so is no operand. With none of them the bytes are copied whole,

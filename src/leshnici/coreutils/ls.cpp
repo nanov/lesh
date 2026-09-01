@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <deque>
@@ -32,8 +33,8 @@
 
 // POSIX XCU `ls`, WHOLE (#180), plus coreutils' long spellings, selection
 // patterns and layout knobs (#219), its human sizes (#220), its sort words
-// (#221), its quoting styles (#222) and its time styles (#223) - #181's first
-// five sub-tickets.
+// (#221), its quoting styles (#222), its time styles (#223) and its colours
+// (#224) - #181's first six sub-tickets.
 //
 // #219 ADDED: every long name coreutils gives a letter this file already had,
 // the long-only rows `--format=WORD`, `--time=WORD`, `--indicator-style=WORD`,
@@ -63,19 +64,26 @@
 // `st_birthtimespec` here and `statx` on Linux. See `time_formats` and
 // `birth_time_of` below.
 //
-// What is still absent is the rest of #181's table - the colour (6/7) and the
-// BSD layer (7/7) - and where an absence is visible from here it is argued
-// where it happens rather than left to be discovered.
+// #224 ADDED THE COLOURS: `--color[=WHEN]` and `--hyperlink[=WHEN]`, LS_COLORS
+// parsed VERBATIM (ls.c's parse_ls_color and get_funky_string, ported whole),
+// the built-in palette gated by COLORTERM/TERM exactly as ls.c gates it, the
+// OSC 8 file:// wrap, CLICOLOR/CLICOLOR_FORCE in both flavours, and `-G`
+// itself - the letter whose meaning is the build's `kGFlavor` (flavor.h), which
+// ended the "-G is deliberately absent" era this comment used to document. See
+// `make_ls_spec` and the colour section below.
+//
+// What is still absent is the rest of #181's table - the BSD layer (7/7),
+// whose LSCOLORS parser slots into `resolve_palette`'s marked seam - and where
+// an absence is visible from here it is argued where it happens rather than
+// left to be discovered.
 //
 // What #165 shipped was `-a -l -1`, a byte-order sort and a space-wrapped
 // listing that was not anybody's column layout. That was the right first move
 // and the wrong place to stop: `ls` is the builtin a person types most, and the
 // three letters it had are not the three a person types. This file is the XCU
 // option set - `-ikqrs -glno -A -C -F -H -L -R -S -a -c -d -f -m -p -t -u -x -1`
-// - and nothing else. The GNU long-option layer is #181 and the lsd layer is
-// #183; neither is guessed at here, and `-G` in particular is DELIBERATELY
-// ABSENT because GNU and BSD disagree about what letter it is, which makes it a
-// build-flavour decision #181 owns rather than a row this table gets to invent.
+// - plus the GNU layer #181's tickets have added. The lsd layer is #183 and is
+// not guessed at here.
 //
 // THE BEHAVIOURAL REFERENCE IS coreutils' `ls.c`, read at master and MEASURED
 // against the GNU coreutils 9.11 on this machine's PATH, and the divergences are
@@ -255,6 +263,27 @@ enum class size_style : std::uint8_t {
 	sized,  // --block-size=SIZE
 };
 
+// `--color[=WHEN]` AND `--hyperlink[=WHEN]` (#224), coreutils' `when_type`
+// with one state added on the front. ls.c resolves `auto` against `isatty`
+// INSIDE decode_switches and keeps only a bool; here the answer lands in
+// `resolve_colors`, where the terminal is asked anyway, and the raw WHEN is
+// what the parse stores - same final answer, one fewer place that asks.
+//
+// `unset` IS A REAL STATE for `layout::undecided`'s reason: coreutils' default
+// is simply off, but the owner decision on #181 honours CLICOLOR and
+// CLICOLOR_FORCE in both flavours, and the environment may only speak where no
+// option did - `ls --color=never` with CLICOLOR set stays plain, which is what
+// an explicit word is for. `--zero` writes `never` here as a companion
+// (ZERO_OPTION's `print_with_color = false`), an ordinary store a later
+// `--color` takes back - `ls --zero --color=always` colours and NUL-terminates,
+// measured.
+enum class when : std::uint8_t {
+	unset,
+	never,
+	always,
+	automatic,  // at a terminal - what a bare CLICOLOR also means
+};
+
 // WHO CHOSE THE TIME STYLE (#223), because two options write ONE fact and the
 // last must win: coreutils' `--full-time` is `format = long_format` plus
 // `time_style_option = "full-iso"` - the SAME variable `--time-style` stores
@@ -323,6 +352,12 @@ struct ls_opts {
 	std::string_view time_style{};
 	time_style_source style_from = time_style_source::none;
 
+	// `--color[=WHEN]` and `--hyperlink[=WHEN]` (#224) - and, in the bsd
+	// flavour, `-G`, which writes `automatic` here. See `when` above for why
+	// `unset` exists and `resolve_colors` for what it falls back to.
+	when color = when::unset;
+	when hyperlink = when::unset;
+
 	// WHAT IS NOT LISTED, as views into argv. coreutils accumulates these into two
 	// linked lists it mallocs a node per pattern for; the pattern text is argv's
 	// either way, so a sink and a vector the lister already owns is the same
@@ -386,6 +421,23 @@ constexpr std::array<args::word_choice, 4> kIndicatorWords{{
 	args::word("slash", indicator::slash),
 	args::word("file-type", indicator::file_type),
 	args::word("classify", indicator::classify),
+}};
+
+// coreutils' `when_args`, in its order: three spellings per answer, the extra
+// six kept "for compatibility with another color-ls version" (its own comment).
+// Argmatch's value rule earns its keep here - `--color=n` is three matches with
+// ONE value and is accepted, where a count rule would call it ambiguous;
+// `--color=f` is `force`, measured.
+constexpr std::array<args::word_choice, 9> kWhenWords{{
+	args::word("always", when::always),
+	args::word("yes", when::always),
+	args::word("force", when::always),
+	args::word("never", when::never),
+	args::word("no", when::never),
+	args::word("none", when::never),
+	args::word("auto", when::automatic),
+	args::word("tty", when::automatic),
+	args::word("if-tty", when::automatic),
 }};
 
 // coreutils' `quoting_style_args`, in its order, minus `c-maybe` (#222) - see
@@ -483,28 +535,51 @@ constexpr std::array<args::word_choice, 7> kSortWords{{
 // their own modifier instead, and do not need to clear it - a `-1` after one of
 // them leaves the shape long, and `resolve` looks at the shape first.
 //
-// A ROW CHOSEN AT BUILD TIME COSTS NOTHING TO ADD LATER. Every row here is an
-// independent value and `args::spec` is variadic over them, so #181's `-G` -
-// which has to be GNU's colour switch or BSD's, and cannot be both - arrives as
-// a `template <bool> consteval auto make_ls_spec()` wrapped around this call,
-// not as a rearrangement of it. It is deliberately ABSENT today: `-G` is not in
-// XCU, and guessing which flavour it is would be the one decision this file has
-// no standard to appeal to.
+// THE ROW CHOSEN AT BUILD TIME (#224), the shape the note here always promised:
+// `-G` has to be GNU's `--no-group` or BSD's colour switch and cannot be both,
+// so the table is now `make_ls_spec<F>()` - one variadic call with the `-G` row
+// selected by `g_row<F>()` - and `kLs` is the build flavour's instantiation.
+// BOTH flavours compile and are asserted in one test binary (flavor.h's rule;
+// `probe_ls_g` at the bottom of this file is the tests' way in), which is what
+// keeps the un-shipped flavour from rotting on a machine that only builds one.
 //
 // THE LONG NAMES ARE COREUTILS' OWN (#219), taken from its `long_options[]` and
 // not invented: a letter gets the name coreutils gives it or no name at all, so
 // `-p` has none (coreutils spells it `--indicator-style=slash`) and neither do
 // `-C -S -c -f -g -l -m -o -t -u -x -1`. Some rows are LONG-ONLY, exactly as
 // coreutils declares them - `--format`, `--full-time`, `--time`, `--time-style`,
-// `--indicator-style`, `--hide`,
+// `--indicator-style`, `--hide`, `--color`, `--hyperlink`,
 // `--file-type`, `--no-group`, `--quoting-style`, `--show-control-chars`,
 // `--zero` and
 // `--dereference-command-line-symlink-to-dir` have no short spelling, and
-// inventing one would be a letter `ls` could never take back. `--no-group` is
-// coreutils' `-G`, which is DELIBERATELY ABSENT here for the reason above, so
-// the behaviour arrives under its name and the letter waits for #181's flavour
-// decision.
-constexpr auto kLs = args::spec<ls_opts>(
+// inventing one would be a letter `ls` could never take back. `--no-group`
+// stays long-only in BOTH flavours - it is the gnu `-G`'s long name, and the
+// bsd build still needs the column droppable by SOME spelling.
+
+// THE `-G` ROW (#224; owner decision on #181, 2026-08-27, refined 2026-09-01).
+// One letter, two systems, two meanings: GNU coreutils' case 'G' is
+// `print_group = false`, and BSD ls's case 'G' is "colour when the output is a
+// terminal" (apple file_cmds sets CLICOLOR and COLORFLAG_AUTO - the owner
+// decision spells it "--color=auto", and `when::automatic` is exactly that
+// store, so `-G --color=never` and `--color=never -G` are an ordinary mode
+// group). The HELP TEXT names the flavour, which is what makes
+// `write_usage` say which binary this is - the ticket's `--help` requirement.
+template <g_flavor F>
+[[nodiscard]] consteval auto g_row() {
+	if constexpr (F == g_flavor::gnu) {
+		return args::option{'G', args::field<&ls_opts::no_group>}
+			.help("leave the group column out of the long format "
+			      "(this build's -G is the GNU flavour)");
+	} else {
+		return args::option{'G', args::field<&ls_opts::color>, when::automatic}
+			.help("colour the listing when the output is a terminal "
+			      "(this build's -G is the BSD flavour)");
+	}
+}
+
+template <g_flavor F>
+[[nodiscard]] consteval auto make_ls_spec() {
+	return args::spec<ls_opts>(
 	args::option{'A', "almost-all", args::field<&ls_opts::visibility>, dot_files::almost_all}
 		.help("list all entries except `.` and `..`"),
 	args::option{'B', "ignore-backups", args::field<&ls_opts::backups>}
@@ -514,6 +589,8 @@ constexpr auto kLs = args::spec<ls_opts>(
 		.help("write multi-column output, filling the columns downwards"),
 	args::option{'F', "classify", args::field<&ls_opts::marks>, indicator::classify}
 		.help("append `/`, `*`, `@`, `|` or `=` to name a file's type"),
+	// The flavour-selected letter - see g_row above.
+	g_row<F>(),
 	args::option{'H', "dereference-command-line", args::field<&ls_opts::links>, follow::operands}
 		.help("follow a symbolic link named as an operand"),
 	args::option{'I', "ignore", args::field<&ls_opts::ignores>, args::value("PATTERN")}
@@ -613,6 +690,12 @@ constexpr auto kLs = args::spec<ls_opts>(
 	args::option{'\0', "block-size", args::field<&ls_opts::block_size>, args::value("SIZE")}
 		.also(args::field<&ls_opts::sizes>, size_style::sized)
 		.help("write sizes in units of SIZE: a number, a suffix, human-readable or si"),
+	// `--color[=WHEN]` (#224). The argument is OPTIONAL and a bare `--color` is
+	// `--color=always`, coreutils' own reading - which is what put
+	// `arg::optional` into args: `ls --color x` must list `x`, never eat it.
+	args::option{'\0', "color", args::field<&ls_opts::color>,
+	             args::from_words(kWhenWords, "WHEN"), when::always}
+		.help("colour the listing: always, never, or auto - only at a terminal"),
 	args::option{'\0', "dereference-command-line-symlink-to-dir",
 	             args::field<&ls_opts::links>, follow::operand_directories}
 		.help("follow an operand symlink only where it names a directory"),
@@ -633,6 +716,12 @@ constexpr auto kLs = args::spec<ls_opts>(
 		.help("list the directories ahead of the files, inside whichever sort is on"),
 	args::option{'\0', "hide", args::field<&ls_opts::hides>, args::value("PATTERN")}
 		.help("like --ignore, except that -a or -A turns it off again"),
+	// `--hyperlink[=WHEN]` (#224): OSC 8, `file://` and the host's name, so a
+	// terminal that understands the sequence makes every name clickable. The
+	// same optional-WHEN grammar as --color, and independent of it.
+	args::option{'\0', "hyperlink", args::field<&ls_opts::hyperlink>,
+	             args::from_words(kWhenWords, "WHEN"), when::always}
+		.help("wrap each name in a file:// hyperlink: always, never or auto"),
 	args::option{'\0', "indicator-style", args::field<&ls_opts::marks>,
 	             args::from_words(kIndicatorWords)}
 		.help("none, slash, file-type or classify"),
@@ -656,19 +745,27 @@ constexpr auto kLs = args::spec<ls_opts>(
 	args::option{'\0', "time-style", args::field<&ls_opts::time_style>, args::value("STYLE")}
 		.also(args::field<&ls_opts::style_from>, time_style_source::flag)
 		.help("full-iso, long-iso, iso, locale or +FORMAT, for the long format's dates"),
-	// `--zero` IS FOUR FACTS, which is why args grew a third companion (#222,
-	// after #219 earned the second). coreutils' ZERO_OPTION sets the terminator,
-	// applies `-1`'s rule verbatim - "one per line unless the format is already
-	// long" - turns the `?` substitution off AND writes the quoting style to
-	// literal; the one it does not do here is the colour #181's ticket 6/7 owns.
-	// Each is an ordinary store, so a later `-C`, `-q` or `--quoting-style` takes
-	// its own fact back and leaves the others - `ls --quoting-style=shell --zero`
-	// is literal and `ls --zero --quoting-style=shell` quotes, both measured.
+	// `--zero` IS FIVE FACTS, which is why args grew a fourth companion (#224,
+	// after #219 earned the second and #222 the third). coreutils' ZERO_OPTION
+	// sets the terminator, applies `-1`'s rule verbatim - "one per line unless
+	// the format is already long" - turns the `?` substitution off, writes the
+	// quoting style to literal AND writes `print_with_color = false`, the last
+	// of which was owed to this ticket. Each is an ordinary store, so a later
+	// `-C`, `-q`, `--quoting-style` or `--color` takes its own fact back and
+	// leaves the others - `ls --zero --color=always` colours between the NULs
+	// and `ls --color=always --zero` is plain, both measured.
 	args::option{'\0', "zero", args::field<&ls_opts::eol>, '\0'}
 		.also(args::field<&ls_opts::one_last>, true)
 		.also(args::field<&ls_opts::controls>, control_chars::raw)
 		.also(args::field<&ls_opts::quotes>, quote_style::literal)
+		.also(args::field<&ls_opts::color>, when::never)
 		.help("end each output line with NUL rather than a newline"));
+}
+
+// The build's own table. Everything below parses with THIS one; the other
+// flavour's instantiation lives in `probe_ls_g` at the bottom of the file,
+// where the tests assert both meanings of `-G` in one binary.
+inline constexpr auto kLs = make_ls_spec<kGFlavor>();
 
 // ---------------------------------------------------------------------------
 // An entry
@@ -709,6 +806,12 @@ struct fileinfo {
 	// that scales with the square of the terminal's width.
 	std::size_t inode_digits = 0;
 	std::size_t block_digits = 0;
+	// `--hyperlink`'s canonical absolute path (#224), in the arena like the name
+	// and the link target. RAW bytes - the %-escaping happens as the URI is
+	// written, so the arena holds the path once and no escaped copy.
+	std::size_t hyper_at = 0;
+	std::size_t hyper_size = 0;
+	bool has_hyper = false;
 };
 
 // The long format's columns, named and ordered. #183 selects a subset of these
@@ -1192,6 +1295,237 @@ using size_buffer = char[48];
 }
 
 
+// ---------------------------------------------------------------------------
+// The colours (#224)
+// ---------------------------------------------------------------------------
+//
+// ls.c's colour region, ported whole and MEASURED against the GNU coreutils
+// 9.11 on this machine's PATH, byte for byte over `od -c` differentials: the
+// default palette, the COLORTERM/TERM gate, `ln=target`, the orphan rules, the
+// extension case rules, the escape grammar, the first-use reset, `ec`/`rs`/
+// `lc`/`rc` overrides, and the clear-to-eol on a wrapping name.
+//
+// THE DEFAULT PALETTE IS INDICES, NOT COLOURS (owner instruction on #181): the
+// SGR numbers below name slots in the USER'S terminal palette - 34 is "your
+// fourth colour", whatever the terminal maps it to - and that relativity is
+// the feature. Nothing here is a hex value, nothing consults leshper's theme,
+// and the sequences are coreutils' own `color_indicator[]` defaults verbatim,
+// which are also what dircolors' internal database names for the same slots.
+// A user who wants different colours sets LS_COLORS, which is honoured
+// VERBATIM - it is their environment, not a style grammar of ours.
+
+// coreutils' `enum indicator_no`, in its order - the order matters because
+// `kColorNames` and `kDefaultColors` below are parallel to it, exactly as
+// ls.c's `indicator_name` and `color_indicator` are.
+enum class color_kind : std::uint8_t {
+	left,        // lc: left of every sequence, "\033["
+	right,       // rc: right of every sequence, "m"
+	end,         // ec: end colour - REPLACES lc+rs+rc when set
+	reset,       // rs: reset to ordinary colours
+	normal,      // no: normal (non-name) text
+	file,        // fi
+	dir,         // di
+	link,        // ln - the one whose sequence may be the word `target`
+	fifo,        // pi
+	sock,        // so
+	block,       // bd
+	character,   // cd
+	missing,     // mi: the target of a dangling symlink, long format
+	orphan,      // or: the dangling symlink itself
+	exec,        // ex
+	door,        // do: Solaris; the mode never arises here, the key still parses
+	setuid,      // su
+	setgid,      // sg
+	sticky,      // st
+	other_writable,         // ow
+	sticky_other_writable,  // tw
+	capability,  // ca: needs a per-entry xattr read; dircolors disables it by
+	             // default and this lister never classifies it - see color_of
+	multi_hardlink,  // mh
+	clear_line,      // cl: clear to end of line, after a name that may wrap
+};
+inline constexpr std::size_t kColorKinds = 24;
+
+constexpr char kColorNames[kColorKinds][2] = {
+	{'l', 'c'}, {'r', 'c'}, {'e', 'c'}, {'r', 's'}, {'n', 'o'}, {'f', 'i'},
+	{'d', 'i'}, {'l', 'n'}, {'p', 'i'}, {'s', 'o'}, {'b', 'd'}, {'c', 'd'},
+	{'m', 'i'}, {'o', 'r'}, {'e', 'x'}, {'d', 'o'}, {'s', 'u'}, {'s', 'g'},
+	{'s', 't'}, {'o', 'w'}, {'t', 'w'}, {'c', 'a'}, {'m', 'h'}, {'c', 'l'},
+};
+
+// A DEFAULT VIEW WITH NULL DATA MEANS UNSET, and the distinction is
+// load-bearing rather than pedantic: `ec` unset falls back to lc+rs+rc while
+// `ec=` set-empty writes nothing at all, and an `ln=` set-empty still wraps the
+// name in `\033[m` where unset `mi` wraps nothing - all coreutils' own
+// `string != NULL` tests, reproduced through `data() != nullptr`.
+inline constexpr std::array<std::string_view, kColorKinds> kDefaultColors{{
+	"\033[",   // lc
+	"m",       // rc
+	{},        // ec
+	"0",       // rs
+	{},        // no
+	{},        // fi
+	"01;34",   // di
+	"01;36",   // ln
+	"33",      // pi
+	"01;35",   // so
+	"01;33",   // bd
+	"01;33",   // cd
+	{},        // mi
+	{},        // or
+	"01;32",   // ex
+	"01;35",   // do
+	"37;41",   // su
+	"30;43",   // sg
+	"37;44",   // st
+	"34;42",   // ow
+	"30;42",   // tw
+	{},        // ca
+	{},        // mh
+	"\033[K",  // cl
+}};
+
+// One `*.ext=seq` entry, views over the lister's processed-byte buffer. The
+// flags are ls.c's postprocess: `exact` when two same-length extensions differ
+// only by case AND name different sequences (then each matches its own case
+// only), `ignore` when precedence makes an entry unreachable.
+struct color_ext {
+	std::string_view ext{};
+	std::string_view seq{};
+	bool exact = false;
+	bool ignore = false;
+};
+
+// ls.c's `is_colored`: unset and empty are no colour, and so are `0` and `00` -
+// the SGR reset spelled out - which is what lets `ex=00` hand executables back
+// to the extension entries, measured.
+[[nodiscard]] constexpr bool sequence_colors(std::string_view s) noexcept {
+	if (s.empty())
+		return false;
+	if (s.size() <= 2) {
+		bool all_zero = true;
+		for (const char c : s)
+			all_zero = all_zero && c == '0';
+		if (all_zero)
+			return false;
+	}
+	return true;
+}
+
+[[nodiscard]] constexpr char ascii_lower(char c) noexcept {
+	return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+// gnulib's `c_strncasecmp` as the equality the extension match needs: ASCII
+// case only, byte for byte, whatever the bytes are - a multibyte extension
+// folds nothing, which is coreutils' behaviour too.
+[[nodiscard]] inline bool ascii_case_equal(std::string_view a, std::string_view b) noexcept {
+	if (a.size() != b.size())
+		return false;
+	for (std::size_t i = 0; i < a.size(); ++i)
+		if (ascii_lower(a[i]) != ascii_lower(b[i]))
+			return false;
+	return true;
+}
+
+// ls.c's `get_funky_string`: one token of LS_COLORS, with the escape grammar -
+// `\ooo` octal, `\xHH` hex, the seven C mnemonics plus `\e` (escape), `\?`
+// (delete) and `\_` (space), any other escaped byte itself, and `^X` caret
+// controls (`^?` is delete). `equals_end` is the extension-name mode, where an
+// unescaped `=` ends the token as `:` always does. The PROCESSED bytes are
+// appended to `buf`; false is coreutils' ST_ERROR - a `\` or `^` the grammar
+// cannot finish - after which the whole variable is unusable (see the caller).
+[[nodiscard]] bool funky_string(std::string_view src, std::size_t& i, bool equals_end,
+                                std::string& buf, std::size_t& count) {
+	const std::size_t start = buf.size();
+	for (;;) {
+		const char c = i < src.size() ? src[i] : '\0';
+		if (c == '\0' || c == ':' || (c == '=' && equals_end))
+			break;
+		if (c == '^') {
+			++i;
+			const char n = i < src.size() ? src[i] : '\0';
+			if (n >= '@' && n <= '~') {
+				buf.push_back(static_cast<char>(n & 037));
+				++i;
+			} else if (n == '?') {
+				buf.push_back('\177');
+				++i;
+			} else {
+				return false;
+			}
+			continue;
+		}
+		if (c != '\\') {
+			buf.push_back(c);
+			++i;
+			continue;
+		}
+		++i;
+		const char n = i < src.size() ? src[i] : '\0';
+		if (n == '\0')
+			return false;
+		if (n >= '0' && n <= '7') {
+			// Octal, as many digits as follow - the accumulator wraps into a byte
+			// exactly as ls.c's `char num` does, but in unsigned arithmetic the
+			// sanitizers have nothing to say about.
+			unsigned value = static_cast<unsigned>(n - '0');
+			++i;
+			while (i < src.size() && src[i] >= '0' && src[i] <= '7') {
+				value = (value << 3) + static_cast<unsigned>(src[i] - '0');
+				++i;
+			}
+			buf.push_back(static_cast<char>(value & 0xFF));
+			continue;
+		}
+		if (n == 'x' || n == 'X') {
+			// Hex; no digits at all still writes the zero byte, ls.c's own shape.
+			unsigned value = 0;
+			++i;
+			while (i < src.size()) {
+				const int digit = digit_value(src[i], 16);
+				if (digit < 0)
+					break;
+				value = (value << 4) + static_cast<unsigned>(digit);
+				++i;
+			}
+			buf.push_back(static_cast<char>(value & 0xFF));
+			continue;
+		}
+		char translated;
+		switch (n) {
+		case 'a': translated = '\a'; break;
+		case 'b': translated = '\b'; break;
+		case 'e': translated = '\033'; break;
+		case 'f': translated = '\f'; break;
+		case 'n': translated = '\n'; break;
+		case 'r': translated = '\r'; break;
+		case 't': translated = '\t'; break;
+		case 'v': translated = '\v'; break;
+		case '?': translated = '\177'; break;
+		case '_': translated = ' '; break;
+		default: translated = n; break;  // `\\`, `\:`, `\=`, `\^`, anything
+		}
+		buf.push_back(translated);
+		++i;
+	}
+	count = buf.size() - start;
+	return true;
+}
+
+// dircolors' TERM database (dircolors.hin, coreutils 9.11), the patterns
+// `known_term_type` fnmatches TERM against. This is the GATE on the DEFAULT
+// palette only: with LS_COLORS unset, colour survives only where COLORTERM is
+// set non-empty or TERM names a terminal this list believes in - so
+// `TERM=dumb ls --color=always` prints plain bytes, measured, while the same
+// command with LS_COLORS set colours unconditionally.
+inline constexpr std::string_view kColorTerms[] = {
+	"Eterm", "ansi", "*color*", "con[0-9]*x[0-9]*", "cons25", "console",
+	"cygwin", "*direct*", "dtterm", "gnome", "hurd", "jfbterm", "konsole",
+	"kterm", "linux", "linux-c", "mlterm", "putty", "rxvt*", "screen*", "st",
+	"terminator", "tmux*", "vt100", "vt220", "xterm*",
+};
+
 // Whether a byte has to become a `?` under `-q`.
 //
 // ASCII CONTROL CHARACTERS ONLY, and bytes over 0x7F are left alone. coreutils
@@ -1535,6 +1869,9 @@ private:
 	void resolve(runtime::shell_state& state);
 	void resolve_sizes(runtime::shell_state& state);
 	void resolve_time_style(runtime::shell_state& state);
+	void resolve_colors(runtime::shell_state& state, bool a_terminal);
+	void resolve_palette(runtime::shell_state& state);
+	[[nodiscard]] bool parse_ls_colors(std::string_view text);
 	[[nodiscard]] std::size_t terminal_width(runtime::shell_state& state) const;
 	[[nodiscard]] std::size_t tab_stop(runtime::shell_state& state) const;
 
@@ -1574,8 +1911,30 @@ private:
 	void print_horizontal();
 	void print_with_separator(char separator);
 	void print_long();
-	void print_name(const fileinfo& f, bool padded_frills);
+	void print_name(const fileinfo& f, bool padded_frills, std::size_t start_col);
+	void print_long_name(const fileinfo& f, std::size_t start_col);
 	void indent_to(std::size_t from, std::size_t to) const;
+
+	// --- the colours and the hyperlinks (#224) ------------------------------
+	[[nodiscard]] std::string_view seq_of(color_kind k) const noexcept {
+		return _color[static_cast<std::size_t>(k)];
+	}
+	[[nodiscard]] bool colored(color_kind k) const noexcept {
+		return sequence_colors(seq_of(k));
+	}
+	[[nodiscard]] std::string_view hyper_of(const fileinfo& f) const noexcept {
+		return std::string_view{_arena.data() + f.hyper_at, f.hyper_size};
+	}
+	[[nodiscard]] std::string_view color_of(const fileinfo& f, bool symlink_target) const;
+	void put_indicator(std::string_view s);
+	void prep_plain();
+	void set_normal();
+	void start_color(std::string_view seq);
+	void write_decorated(const fileinfo& f, bool symlink_target, std::string_view text,
+	                     bool quoted, std::size_t start_col, std::size_t padded);
+	void write_uri_escaped(std::string_view text, bool is_path) const;
+	void hyperlink_open(const fileinfo& f);
+	void canonical_path(const char* full_path, std::string& out);
 	[[nodiscard]] std::size_t entry_width(const fileinfo& f, bool padded_frills) const;
 	[[nodiscard]] std::size_t calculate_columns(bool by_columns);
 	void measure_frills();
@@ -1641,6 +2000,29 @@ private:
 	// run under the other, both measured, so the two variables genuinely differ
 	// and copying the quiet answer here would invent leniency gls does not have.
 	bool _bad_time_style = false;
+
+	// THE RESOLVED COLOURS (#224). `_color` starts as the built-in palette and
+	// LS_COLORS overwrites the keys it names; the views point into `.rodata` or
+	// into `_color_buf`, which holds every processed sequence of the variable in
+	// ONE allocation reserved up front - coreutils' own bound ("any possible
+	// LS_COLORS string will not generate a color_buf longer than itself") is
+	// what guarantees the buffer never moves under the views. `_link_as_target`
+	// is `ln=target`; `_check_symlink_color` is ls.c's check_symlink_mode, the
+	// colour half - the sort's `--group-directories-first` half stays where it
+	// was in `gobble`. `_used_color` is what owes the terminal a reset.
+	bool _color_live = false;
+	bool _hyperlink_live = false;
+	bool _link_as_target = false;
+	bool _check_symlink_color = false;
+	bool _used_color = false;
+	std::array<std::string_view, kColorKinds> _color = kDefaultColors;
+	std::vector<color_ext> _color_exts;
+	std::string _color_buf;
+	std::string _hostname;
+	std::string _cwd;           // --hyperlink's base for relative operands
+	std::string _hyper_work;    // canonical_path's scratch, reused per entry
+	std::string _hyper_leaf;
+	std::string _hyper_out;
 
 	// Reused for the whole invocation. `clear()` keeps the capacity, which is the
 	// point: a `-R` over a deep tree pays the largest directory's allocation once.
@@ -1888,6 +2270,209 @@ void lister::resolve_time_style(runtime::shell_state& state) {
 	}
 }
 
+// LS_COLORS, VERBATIM (#224): ls.c's parse_ls_color as one pass over the
+// shell's variable. Two-letter keys against `kColorNames`, `*ext=seq` entries,
+// the escape grammar in `funky_string` - and false is coreutils' "unparsable
+// value for LS_COLORS environment variable": an unknown prefix or a broken
+// escape poisons the WHOLE variable and colour is turned off, not the one
+// entry skipped. That refusal is behavioural and is kept; the stderr warning
+// beside it is not, for `terminal_width`'s reason about COLUMNS - a diagnostic
+// on every `ls` of a session whose environment is junk is worse than the plain
+// listing it falls back to, and the environment readers in this file answer
+// junk the same way or the set reads as an accident.
+bool lister::parse_ls_colors(std::string_view text) {
+	_color_buf.clear();
+	_color_buf.reserve(text.size());
+	_color_exts.clear();
+
+	std::size_t i = 0;
+	while (i < text.size()) {
+		if (text[i] == ':') {
+			++i;
+			continue;
+		}
+		std::size_t count = 0;
+		if (text[i] == '*') {
+			++i;
+			color_ext entry;
+			const std::size_t ext_at = _color_buf.size();
+			if (!funky_string(text, i, /*equals_end=*/true, _color_buf, count))
+				return false;
+			entry.ext = std::string_view{_color_buf}.substr(ext_at, count);
+			if (i >= text.size() || text[i] != '=')
+				return false;
+			++i;
+			const std::size_t seq_at = _color_buf.size();
+			if (!funky_string(text, i, /*equals_end=*/false, _color_buf, count))
+				return false;
+			entry.seq = std::string_view{_color_buf}.substr(seq_at, count);
+			_color_exts.push_back(entry);
+			continue;
+		}
+		// A two-letter key. Anything else - one letter, a third before the `=`,
+		// a name not in the table - is the unrecognized prefix that poisons the
+		// variable.
+		if (i + 2 >= text.size() || text[i + 2] != '=')
+			return false;
+		std::size_t which = kColorKinds;
+		for (std::size_t k = 0; k < kColorKinds; ++k)
+			if (kColorNames[k][0] == text[i] && kColorNames[k][1] == text[i + 1]) {
+				which = k;
+				break;
+			}
+		if (which == kColorKinds)
+			return false;
+		i += 3;
+		const std::size_t at = _color_buf.size();
+		if (!funky_string(text, i, /*equals_end=*/false, _color_buf, count))
+			return false;
+		_color[which] = std::string_view{_color_buf}.substr(at, count);
+	}
+
+	// LATER DEFINITIONS WIN. ls.c gets this by PREPENDING each `*.ext` to its
+	// linked list and matching head-first; a reversed vector is the same list.
+	std::reverse(_color_exts.begin(), _color_exts.end());
+
+	// ls.c's postprocess, ported whole: a duplicate spelling later in the walk
+	// (= earlier in the variable) is unreachable and marked `ignore`; two CASES
+	// of one extension naming DIFFERENT sequences make both exact-match, so
+	// `*.tar=01;31:*.TAR=01;33` colours `x.tar` and `X.TAR` and leaves `x.TaR`
+	// alone - all measured.
+	for (std::size_t a = 0; a < _color_exts.size(); ++a) {
+		color_ext& one = _color_exts[a];
+		if (one.ignore)
+			continue;
+		bool case_ignored = false;
+		for (std::size_t b = a + 1; b < _color_exts.size(); ++b) {
+			color_ext& two = _color_exts[b];
+			if (two.ignore || one.ext.size() != two.ext.size())
+				continue;
+			if (one.ext == two.ext) {
+				two.ignore = true;
+			} else if (ascii_case_equal(one.ext, two.ext)) {
+				if (case_ignored) {
+					two.ignore = true;
+				} else if (one.seq == two.seq) {
+					two.ignore = true;
+					case_ignored = true;
+				} else {
+					one.exact = true;
+					two.exact = true;
+				}
+			}
+		}
+	}
+
+	// `ln=target`: the one sequence that is a WORD. The symlink takes its
+	// TARGET's colour, which `color_of` reads through `file_or_link_mode`'s
+	// rule, and a dangling link falls to `or` - or to nothing, when `or` is
+	// unset, which is measured and looks odd on purpose.
+	if (seq_of(color_kind::link) == "target")
+		_link_as_target = true;
+	return true;
+}
+
+// The DEFAULT palette's gate, ls.c's known_term_type: with LS_COLORS unset the
+// built-in colours apply only where COLORTERM says anything at all or TERM
+// matches dircolors' database. The variable is read off the SHELL for
+// `terminal_width`'s reason, and copied out because fnmatch wants terminators.
+[[nodiscard]] bool known_color_term(runtime::shell_state& state) {
+	std::string_view term;
+	if (!state.lookup("TERM", term) || term.empty())
+		return false;
+	char name[64];
+	if (term.size() >= sizeof name)
+		return false;
+	std::memcpy(name, term.data(), term.size());
+	name[term.size()] = '\0';
+	for (const std::string_view pattern : kColorTerms)
+		if (::fnmatch(pattern.data(), name, 0) == 0)
+			return true;
+	return false;
+}
+
+// THE PALETTE SEAM (#224, for #225). This function is the ONE place the
+// palette's SOURCE is chosen, and the owner decision on #181 (2026-08-31) is
+// its spec: colour INPUT is source-based and flavour-independent - LS_COLORS
+// honoured verbatim when set non-empty, else BSD's LSCOLORS (the 22-character
+// fg/bg pairs), else the built-in table behind the COLORTERM/TERM gate. The
+// LSCOLORS half is ticket 7/7's: its parser SLOTS IN at the marked line below,
+// filling the same `_color` array this function already owns - a second
+// parser, not a rework. Everything downstream reads `_color`/`_color_exts` and
+// never asks where they came from.
+void lister::resolve_palette(runtime::shell_state& state) {
+	std::string_view text;
+	if (state.lookup("LS_COLORS", text) && !text.empty()) {
+		if (!parse_ls_colors(text)) {
+			_color = kDefaultColors;  // half-written keys must not leak through
+			_color_exts.clear();
+			_link_as_target = false;
+			_color_live = false;
+		}
+		return;
+	}
+	// #225's LSCOLORS parser slots in HERE: `if (state.lookup("LSCOLORS", ...))
+	// { parse the fg/bg pairs into _color; return; }` - nothing else moves.
+	std::string_view colorterm;
+	const bool believable = (state.lookup("COLORTERM", colorterm) && !colorterm.empty()) ||
+	                        known_color_term(state);
+	if (!believable)
+		_color_live = false;
+}
+
+// WHEN THE COLOURS ARE ON (#224). An explicit WHEN - `--color`, `--zero`'s
+// companion, the bsd flavour's `-G` - answers alone, ls.c's decode_switches
+// resolution with `auto` asked here instead of there. UNSET is where the owner
+// decision adds what GNU never had: CLICOLOR set (any value, presence is the
+// fact) enables colour at a terminal, and CLICOLOR_FORCE set lifts the
+// terminal requirement - which is apple file_cmds' do_color_from_env exactly
+// (`getenv("CLICOLOR") && (isatty || getenv("CLICOLOR_FORCE"))`, measured
+// against /bin/ls: CLICOLOR_FORCE ALONE does nothing there and does nothing
+// here). Both flavours run this same chain; only `-G`'s row differs.
+void lister::resolve_colors(runtime::shell_state& state, bool a_terminal) {
+	std::string_view ignored_value;
+	const bool clicolor = state.lookup("CLICOLOR", ignored_value);
+	const bool clicolor_force = state.lookup("CLICOLOR_FORCE", ignored_value);
+	const auto live = [&](when w, bool from_environment) {
+		switch (w) {
+		case when::never: return false;
+		case when::always: return true;
+		case when::automatic: return a_terminal;
+		case when::unset: break;
+		}
+		return from_environment;
+	};
+	_color_live = live(_opts.color, clicolor && (a_terminal || clicolor_force));
+	// No environment variable turns hyperlinks on; unset is off, as in ls.c.
+	_hyperlink_live = live(_opts.hyperlink, false);
+
+	if (_color_live)
+		resolve_palette(state);
+	if (_color_live) {
+		// No tabs among the colour codes (ls.c: some terminal emulators cannot
+		// take both on one line), and only while colour SURVIVED the palette
+		// resolution - a gate-refused listing keeps its tabs, measured.
+		_tab_stop = 0;
+		// ls.c's check_symlink_mode, the colour half: the target stat is worth
+		// taking exactly where a colour would read the answer. Note `ex` counts
+		// only under ln=target - a plain `ex` never looks through a link.
+		_check_symlink_color = colored(color_kind::orphan) ||
+		                       (colored(color_kind::exec) && _link_as_target) ||
+		                       (colored(color_kind::missing) && _shape == layout::long_form);
+	}
+	if (_hyperlink_live) {
+		// The host's name goes in the URI so a remote terminal can tell local
+		// files from its own; a machine that will not say leaves it empty, which
+		// coreutils also treats as fine.
+		char host[256] = {};
+		if (::gethostname(host, sizeof host - 1) != 0)
+			host[0] = '\0';
+		_hostname.assign(host);
+		char cwd[4096];
+		_cwd.assign(::getcwd(cwd, sizeof cwd) != nullptr ? cwd : "");
+	}
+}
+
 // Everything the parse could not decide on its own.
 void lister::resolve(runtime::shell_state& state) {
 	const bool a_terminal = ::isatty(STDOUT_FILENO) != 0;
@@ -1957,6 +2542,14 @@ void lister::resolve(runtime::shell_state& state) {
 	_eol = _opts.eol;
 	resolve_sizes(state);
 	resolve_time_style(state);
+	// AFTER the tab stop and the follow rule, deliberately: colour zeroes the
+	// tab stop (ls.c: "some terminal emulators can't handle the combination of
+	// tabs and color codes on the same line"), and it does NOT touch
+	// `dereference` - ls.c resolves DEREF_UNDEFINED without consulting
+	// print_with_color, so `--color` changes nothing about which stat `-F` or
+	// `-l` takes; what it adds is the TARGET stat `_check_symlink_color` asks
+	// for in `gobble`, ls.c's check_symlink_mode.
+	resolve_colors(state, a_terminal);
 	_now = std::time(nullptr);
 
 	// THE ALIGNMENT PAD IS A FACT OF THE STYLE AND THE FORMAT, ls.c's
@@ -2027,10 +2620,19 @@ void lister::resolve(runtime::shell_state& state) {
 // and grouping is an explicit, rare request where the extra syscall per entry
 // buys the exact partition ls.c's `is_linked_directory` defines.
 bool lister::needs_stat() const noexcept {
+	// COLOUR STATS EVERYTHING (#224), and that is this port's one deliberate
+	// widening of gobble_file's rule: ls.c dodges the stat wherever readdir's
+	// `d_type` already answers, and pays it only for the classifications a type
+	// cannot settle (ex/su/sg on regular files, ow/st/tw on directories - which
+	// the DEFAULT palette colours, so a plain `ls --color` stats everything
+	// there too). This lister's type oracle is the stat it already knows how to
+	// take, and colour is a fact of the mode - one syscall per entry, where the
+	// format demands it. `--hyperlink` follows ls.c's format_needs_stat.
 	return _shape == layout::long_form || _opts.inode || _opts.blocks ||
 	       _opts.marks != indicator::none || _opts.recursive || _opts.immediate_dirs ||
 	       _opts.sort_by == ordering::time || _opts.sort_by == ordering::size ||
-	       (_opts.group_dirs && _opts.sort_by != ordering::none);
+	       (_opts.group_dirs && _opts.sort_by != ordering::none) || _color_live ||
+	       _hyperlink_live;
 }
 
 // coreutils' `file_ignored`, and the three tests are three different rules that
@@ -2227,14 +2829,30 @@ void lister::gobble(std::string_view name, const char* full_path, bool command_l
 	// directory sits with the directories even under `-l`, where the entry
 	// itself was lstat'd. That costs one `stat` per SYMLINK, only while grouping
 	// is live (a sort is on - the same gate `needs_stat` uses), and only where
-	// the long-format branch above did not already take it.
-	if (f.stat_ok && S_ISLNK(f.st.st_mode) && !f.link_mode_ok && _opts.group_dirs &&
-	    _opts.sort_by != ordering::none) {
+	// the long-format branch above did not already take it. #224 added the
+	// COLOUR half of the same check_symlink_mode: a palette whose `or`, `mi` or
+	// target-read `ex` would be consulted needs to know whether the target is
+	// there, and `link_mode_ok` is ls.c's `linkok` - false is what sends a
+	// symlink to the orphan colour.
+	if (f.stat_ok && S_ISLNK(f.st.st_mode) && !f.link_mode_ok &&
+	    ((_opts.group_dirs && _opts.sort_by != ordering::none) || _check_symlink_color)) {
 		struct stat target_stat {};
 		if (::stat(full_path, &target_stat) == 0) {
 			f.link_mode = target_stat.st_mode;
 			f.link_mode_ok = true;
 		}
+	}
+
+	// `--hyperlink`'s URI wants the file's one true name (#224): canonical,
+	// absolute, symlinks resolved - so two terminals looking at two spellings
+	// of a path open the same file. The path goes to the arena RAW; the
+	// %-escape runs where the URI is written.
+	if (_hyperlink_live) {
+		canonical_path(full_path, _hyper_out);
+		f.hyper_at = _arena.size();
+		f.hyper_size = _hyper_out.size();
+		f.has_hyper = true;
+		_arena.append(_hyper_out);
 	}
 
 	measure(f);
@@ -2291,6 +2909,277 @@ std::string_view lister::shown(std::string_view raw, std::string_view force,
 		return scratch;
 	}
 	return rewritten ? std::string_view{scratch} : raw;
+}
+
+// WHICH SEQUENCE A FILE WEARS, ls.c's get_color_indicator whole. Null data
+// means "no colour" and empty-but-set means "an empty sequence, still wrapped
+// in lc/rc" - the two ARE different, see kDefaultColors. `symlink_target` is
+// the long format's second call, for the name after the arrow: there the mode
+// is the TARGET's and a target that could not be statted is what `mi` paints.
+std::string_view lister::color_of(const fileinfo& f, bool symlink_target) const {
+	std::string_view name;
+	mode_t mode;
+	// ls.c's `linkok`, three-valued at exactly one call site: for the file
+	// itself it is a bool (did the target stat succeed - false covers "nobody
+	// asked", which check_symlink_mode makes the same thing); for the target
+	// print it is 0 or -1, and -1 is the nonexistent file `mi` names.
+	int linkok;
+	if (symlink_target) {
+		name = link_of(f);
+		mode = f.link_mode;
+		linkok = f.link_mode_ok ? 0 : -1;
+	} else {
+		name = name_of(f);
+		// file_or_link_mode: under `ln=target` a healthy symlink is judged - and
+		// coloured - as the thing it points at.
+		mode = _link_as_target && f.link_mode_ok ? f.link_mode : f.st.st_mode;
+		linkok = f.link_mode_ok ? 1 : 0;
+	}
+
+	color_kind type;
+	if (linkok == -1 && colored(color_kind::missing)) {
+		type = color_kind::missing;
+	} else if (!f.stat_ok) {
+		// ls.c falls back to readdir's d_type here; this lister stats every
+		// entry while colour is live (see needs_stat), so no stat means the
+		// filesystem refused - filetype `unknown`, whose slot in ls.c's
+		// filetype_indicator table is C_ORPHAN.
+		type = color_kind::orphan;
+	} else if (S_ISREG(mode)) {
+		type = color_kind::file;
+		if ((mode & S_ISUID) != 0 && colored(color_kind::setuid))
+			type = color_kind::setuid;
+		else if ((mode & S_ISGID) != 0 && colored(color_kind::setgid))
+			type = color_kind::setgid;
+		// ls.c tests has_capability here; reading it is a per-entry xattr call
+		// for a key dircolors DISABLES by default, so `ca` parses and never
+		// classifies - the divergence is visible only to someone who set `ca=`
+		// on a file with a capability, on Linux, by hand.
+		else if ((mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0 && colored(color_kind::exec))
+			type = color_kind::exec;
+		else if (f.st.st_nlink > 1 && colored(color_kind::multi_hardlink))
+			type = color_kind::multi_hardlink;
+	} else if (S_ISDIR(mode)) {
+		type = color_kind::dir;
+		if ((mode & S_ISVTX) != 0 && (mode & S_IWOTH) != 0 &&
+		    colored(color_kind::sticky_other_writable))
+			type = color_kind::sticky_other_writable;
+		else if ((mode & S_IWOTH) != 0 && colored(color_kind::other_writable))
+			type = color_kind::other_writable;
+		else if ((mode & S_ISVTX) != 0 && colored(color_kind::sticky))
+			type = color_kind::sticky;
+	} else if (S_ISLNK(mode)) {
+		type = color_kind::link;
+	} else if (S_ISFIFO(mode)) {
+		type = color_kind::fifo;
+	} else if (S_ISSOCK(mode)) {
+		type = color_kind::sock;
+	} else if (S_ISBLK(mode)) {
+		type = color_kind::block;
+	} else if (S_ISCHR(mode)) {
+		type = color_kind::character;
+	} else {
+		type = color_kind::orphan;  // "a file of some other type", ls.c's words
+	}
+
+	// The suffix, only while still a plain C_FILE - which is why `ex=00` hands
+	// an executable BACK to its extension entry (is_colored said no) while
+	// `ex=01;32` keeps it, both measured. The list is already head-first (later
+	// definitions win); `exact` and `ignore` are the postprocess's.
+	if (type == color_kind::file) {
+		for (const color_ext& entry : _color_exts) {
+			if (entry.ignore || entry.ext.size() > name.size())
+				continue;
+			const std::string_view tail = name.substr(name.size() - entry.ext.size());
+			if (entry.exact ? tail == entry.ext : ascii_case_equal(tail, entry.ext))
+				return entry.seq;
+		}
+	}
+
+	// The orphan adjustment: a symlink whose target is not there - or was never
+	// asked after, which check_symlink_mode makes the same - falls to `or`
+	// exactly when something would read the answer. With `or` unset AND
+	// `ln=target`, that is a dangling link wearing NO colour at all, measured.
+	if (type == color_kind::link && linkok != 1 &&
+	    (_link_as_target || colored(color_kind::orphan)))
+		type = color_kind::orphan;
+
+	return seq_of(type);
+}
+
+// ---------------------------------------------------------------------------
+// Writing the colours and the hyperlinks (#224)
+// ---------------------------------------------------------------------------
+
+// ls.c's put_indicator: the FIRST sequence of the invocation is preceded by a
+// reset (`prep_non_filename_text`), so whatever colour the prompt left behind
+// does not bleed into the listing. ls.c also installs signal handlers here to
+// restore the terminal if `ls` is stopped mid-listing; a BUILTIN does not own
+// the process's signal dispositions - the shell does - so that half stays out.
+void lister::put_indicator(std::string_view s) {
+	if (!_used_color) {
+		_used_color = true;
+		prep_plain();
+	}
+	if (!s.empty())
+		std::fwrite(s.data(), 1, s.size(), stdout);
+}
+
+// prep_non_filename_text: `ec` when the user defined one, else lc+rs+rc.
+void lister::prep_plain() {
+	if (seq_of(color_kind::end).data() != nullptr) {
+		put_indicator(seq_of(color_kind::end));
+	} else {
+		put_indicator(seq_of(color_kind::left));
+		put_indicator(seq_of(color_kind::reset));
+		put_indicator(seq_of(color_kind::right));
+	}
+}
+
+// set_normal_color: what the NON-name text wears when `no` is set - the frills
+// before a name, the whole leading half of a long row.
+void lister::set_normal() {
+	if (_color_live && colored(color_kind::normal)) {
+		put_indicator(seq_of(color_kind::left));
+		put_indicator(seq_of(color_kind::normal));
+		put_indicator(seq_of(color_kind::right));
+	}
+}
+
+// print_color_indicator: an active `no` colour is reset first (lc+rc alone,
+// `\033[m`, measured), "so not dealing with attribute combinations" - ls.c's
+// own words - then lc+seq+rc.
+void lister::start_color(std::string_view seq) {
+	if (colored(color_kind::normal)) {
+		put_indicator(seq_of(color_kind::left));
+		put_indicator(seq_of(color_kind::right));
+	}
+	put_indicator(seq_of(color_kind::left));
+	put_indicator(seq);
+	put_indicator(seq_of(color_kind::right));
+}
+
+// RFC 3986's unreserved set and nothing else - alnum, `~ - . _`, plus the `/`
+// of a path - everything else `%xx`, lower-case, byte by byte. ls.c's
+// file_escape, emitted straight to stdout instead of through a malloc'd copy.
+void lister::write_uri_escaped(std::string_view text, bool is_path) const {
+	for (const char c : text) {
+		const unsigned char u = static_cast<unsigned char>(c);
+		const bool safe = (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') ||
+		                  (u >= '0' && u <= '9') || u == '~' || u == '-' || u == '.' ||
+		                  u == '_' || (is_path && c == '/');
+		if (safe)
+			std::fputc(c, stdout);
+		else
+			std::printf("%%%02x", u);
+	}
+}
+
+void lister::hyperlink_open(const fileinfo& f) {
+	std::fwrite("\033]8;;file://", 1, 12, stdout);
+	write_uri_escaped(_hostname, /*is_path=*/false);
+	const std::string_view path = hyper_of(f);
+	if (path.empty() || path.front() != '/')
+		std::fputc('/', stdout);
+	write_uri_escaped(path, /*is_path=*/true);
+	std::fwrite("\033\\", 1, 2, stdout);
+}
+
+// THE NAME, DRESSED (#224): the core of ls.c's quote_name +
+// print_name_with_quoting, shared by every format. `text` is the QUOTED name
+// (`shown` already ran - colour wraps AFTER quoting and after measurement, so
+// the widths the column solver used cannot see an escape by construction), and
+// `padded` is whether the caller wrote the alignment space, which ls.c counts
+// into the wrap test's length.
+void lister::write_decorated(const fileinfo& f, bool symlink_target, std::string_view text,
+                             bool quoted, std::size_t start_col, std::size_t padded) {
+	const std::string_view seq =
+		_color_live ? color_of(f, symlink_target) : std::string_view{};
+	const bool coloring =
+		_color_live && (seq.data() != nullptr || colored(color_kind::normal));
+	if (_color_live && seq.data() != nullptr)
+		start_color(seq);
+
+	const bool hyper = _hyperlink_live && f.has_hyper;
+	// ls.c keeps a quoted name's OUTER QUOTES outside the URI while the block
+	// is aligning quotes, so the underlined link text starts where the padded
+	// names' first letters do.
+	const bool skip_quotes =
+		hyper && _align_quotes && _some_quoted && quoted && text.size() >= 2;
+	if (hyper) {
+		if (skip_quotes)
+			std::fputc(text.front(), stdout);
+		hyperlink_open(f);
+	}
+	const std::string_view body =
+		skip_quotes ? text.substr(1, text.size() - 2) : text;
+	std::fwrite(body.data(), 1, body.size(), stdout);
+	if (hyper) {
+		std::fwrite("\033]8;;\033\\", 1, 7, stdout);
+		if (skip_quotes)
+			std::fputc(text.back(), stdout);
+	}
+
+	if (coloring) {
+		prep_plain();
+		// The clear-to-eol, with ls.c's own approximation kept: BYTE length,
+		// "because we only output the sequence if the name _might_ wrap".
+		const std::size_t length = text.size() + padded;
+		if (_line_width != 0 && length != 0 &&
+		    start_col / _line_width != (start_col + length - 1) / _line_width)
+			put_indicator(seq_of(color_kind::clear_line));
+	}
+}
+
+// canonicalize_filename_mode (CAN_MISSING), the slice `--hyperlink` needs:
+// resolve every symlink that exists, keep the leaf that does not - so `link ->
+// plain` links to `.../plain` and a dangling `link -> nosuch` links to
+// `.../nosuch`, both measured against gls. realpath answers whole paths whose
+// every component exists; a missing or dangling LEAF is resolved by hand -
+// parent through realpath, the leaf's own symlink chain followed step by step,
+// bounded the way every symlink walk must be.
+void lister::canonical_path(const char* full_path, std::string& out) {
+	std::string& work = _hyper_work;
+	if (full_path[0] == '/') {
+		work.assign(full_path);
+	} else {
+		work.assign(_cwd);
+		if (work.empty() || work.back() != '/')
+			work.push_back('/');
+		work.append(full_path);
+	}
+	char resolved[4096];
+	for (int hops = 0; hops < 32; ++hops) {
+		if (::realpath(work.c_str(), resolved) != nullptr) {
+			out.assign(resolved);
+			return;
+		}
+		const std::size_t slash = work.find_last_of('/');
+		_hyper_leaf.assign(work, slash + 1, std::string::npos);
+		work.resize(slash == 0 ? 1 : slash);  // the parent; "/" survives whole
+		if (::realpath(work.c_str(), resolved) != nullptr)
+			work.assign(resolved);
+		if (work.back() != '/')
+			work.push_back('/');
+		work.append(_hyper_leaf);  // parent canonical, leaf reattached
+		struct stat leaf_stat {};
+		if (::lstat(work.c_str(), &leaf_stat) == 0 && S_ISLNK(leaf_stat.st_mode)) {
+			char target[4096];
+			const ssize_t got = ::readlink(work.c_str(), target, sizeof target - 1);
+			if (got > 0) {
+				target[got] = '\0';
+				work.resize(work.size() - _hyper_leaf.size());  // back to parent/
+				if (target[0] == '/')
+					work.assign(target);
+				else
+					work.append(target);
+				continue;  // and resolve what the link named
+			}
+		}
+		out.assign(work);
+		return;
+	}
+	out.assign(work);  // a symlink loop; the last spelling is the honest answer
 }
 
 // ---------------------------------------------------------------------------
@@ -2477,7 +3366,10 @@ std::size_t lister::entry_width(const fileinfo& f, bool padded_frills) const {
 	return width;
 }
 
-void lister::print_name(const fileinfo& f, bool padded_frills) {
+void lister::print_name(const fileinfo& f, bool padded_frills, std::size_t start_col) {
+	// print_file_name_and_frills opens with set_normal_color, so under a `no`
+	// key the frills wear the normal colour too - measured, `-is` included.
+	set_normal();
 	number_buffer buffer;
 	if (_opts.inode) {
 		const std::string_view text = f.stat_ok ? unsigned_text(f.st.st_ino, buffer) : "?";
@@ -2490,20 +3382,26 @@ void lister::print_name(const fileinfo& f, bool padded_frills) {
 		std::printf("%*.*s ", static_cast<int>(padded_frills ? _block_width : 0),
 		            static_cast<int>(text.size()), text.data());
 	}
-	// The pad lands immediately before the name - AFTER the frills - so a mixed
-	// block reads `'a b'` over ` zz` with the opening characters aligned, which
-	// is the whole point of the space (see fileinfo::quoted).
-	if (_align_quotes && _some_quoted && !f.quoted)
+	// The pad lands immediately before the name - AFTER the frills, and BEFORE
+	// the colour - so a mixed block reads `'a b'` over ` zz` with the opening
+	// characters aligned, which is the whole point of the space (see
+	// fileinfo::quoted), and the space itself stays uncoloured.
+	std::size_t padded = 0;
+	if (_align_quotes && _some_quoted && !f.quoted) {
 		std::fputc(' ', stdout);
+		padded = 1;
+	}
 	const std::string_view text = shown(name_of(f), _filename_force, _scratch);
-	std::fwrite(text.data(), 1, text.size(), stdout);
+	write_decorated(f, /*symlink_target=*/false, text, f.quoted, start_col, padded);
+	// The indicator comes AFTER the colour ends: `sub/` is a blue `sub` and a
+	// plain `/`, measured - the mark is punctuation, not part of the name.
 	if (const char mark = type_indicator(_opts.marks, f.stat_ok, f.st.st_mode); mark != '\0')
 		std::fputc(mark, stdout);
 }
 
 void lister::print_one_per_line() {
 	for (const fileinfo& f : _files) {
-		print_name(f, /*padded_frills=*/true);
+		print_name(f, /*padded_frills=*/true, /*start_col=*/0);
 		std::fputc(_eol, stdout);
 	}
 }
@@ -2641,7 +3539,7 @@ void lister::print_many_per_line() {
 			const std::size_t width = entry_width(f, /*padded_frills=*/true);
 			const std::size_t slot_width = _column_widths[base + col];
 			++col;
-			print_name(f, /*padded_frills=*/true);
+			print_name(f, /*padded_frills=*/true, pos);
 			// FILLED DOWN, so the next name on this line is `rows` further along
 			// the sorted listing - which is what makes `a b c d` read `a c` over
 			// `b d` rather than across.
@@ -2673,7 +3571,7 @@ void lister::print_horizontal() {
 			indent_to(pos + previous, pos + slot_width);
 			pos += slot_width;
 		}
-		print_name(_files[index], /*padded_frills=*/true);
+		print_name(_files[index], /*padded_frills=*/true, pos);
 	}
 	std::fputc(_eol, stdout);
 }
@@ -2717,7 +3615,7 @@ void lister::print_with_separator(char separator) {
 				std::fputc(_eol, stdout);
 			}
 		}
-		print_name(f, padded);
+		print_name(f, padded, pos);
 		pos += width;
 	}
 	std::fputc(_eol, stdout);
@@ -2840,61 +3738,44 @@ void lister::print_long() {
 					cell(row, column::date, std::string_view{when, at});
 				}
 				break;
-			case column::name: {
-				// The name cell carries everything that trails the name: the type
-				// indicator, and a symlink's ` -> target` with the TARGET's own
-				// indicator after it. Keeping them in the cell is what lets #183
-				// move the column without moving the arrow.
-				//
-				// A SYMLINK'S OWN NAME CARRIES NO INDICATOR IN THE LONG FORMAT
-				// (#221, measured; #180 put an `@` there and no differential had
-				// yet crossed `-l -F` with a symlink). `print_long_format` ends
-				// with an if/else: a symlink prints the arrow and the TARGET's
-				// indicator - or, unreadable, nothing at all - and only every
-				// other kind of entry prints its own. The `@` still appears in
-				// every columned format, where there is no arrow to say what the
-				// entry is.
-				// THE PAD IS THE CELL'S FIRST BYTE and the TARGET NEVER GETS ONE:
-				// ls.c pads only the file's own name, so `-> plain` after a
-				// quoted link keeps its single space, measured.
-				std::string text;
-				if (_align_quotes && _some_quoted && !f.quoted)
-					text.push_back(' ');
-				text += shown(name_of(f), _filename_force, _scratch);
-				if (ok && S_ISLNK(f.st.st_mode)) {
-					if (f.has_link) {
-						text += " -> ";
-						// `_scratch` is free again: the name it may have held was
-						// copied into `text` a line ago. The target takes the same
-						// style and force set the name does - `'link' -> 'a b'`.
-						text += shown(link_of(f), _filename_force, _scratch);
-						if (const char mark =
-						        type_indicator(_opts.marks, f.link_mode_ok, f.link_mode);
-						    mark != '\0')
-							text.push_back(mark);
-					}
-				} else if (const char mark = type_indicator(_opts.marks, ok, f.st.st_mode);
-				           mark != '\0') {
-					text.push_back(mark);
-				}
-				cell(row, column::name, text);
+			case column::name:
+				// THE NAME IS NOT PRE-RENDERED (#224). It was, until the colours:
+				// a symlink row wraps the name and the target in two separate
+				// sequences with a bare ` -> ` between them, and a cell that
+				// held one rendered blob could not say where one ended - so the
+				// name cell is emitted directly in the second pass
+				// (`print_long_name`), which also retired the one per-row
+				// std::string this printer used to build. Nothing is lost to the
+				// widths: the name is the LAST column, never padded on the
+				// right, so its measured width was read by no one.
 				break;
-			}
 			}
 		}
 		_rows.push_back(row);
 	}
 
-	for (const long_row& row : _rows) {
+	for (std::size_t r = 0; r < _rows.size(); ++r) {
+		const long_row& row = _rows[r];
+		// print_long_format opens with set_normal_color, so under a `no` key the
+		// whole leading half of the row - mode, links, owner, date - wears the
+		// normal colour, and the name's own sequence resets it first. Measured.
+		set_normal();
+		// The running BYTE position, for the name's clear-to-eol test - ls.c
+		// compares byte offsets into its row buffer, its own approximation, and
+		// this is the same number.
+		std::size_t pos = 0;
 		for (std::size_t i = 0; i < _order_size; ++i) {
 			const std::size_t index = static_cast<std::size_t>(_order[i]);
-			const std::string_view text{_text.data() + row.at[index], row.size[index]};
-			const std::size_t width =
-				_order[i] == column::name
-					? static_cast<std::size_t>(grapheme::string_width(text))
-					: text.size();
-			if (i != 0)
+			if (i != 0) {
 				std::fputc(' ', stdout);
+				++pos;
+			}
+			if (_order[i] == column::name) {
+				print_long_name(_files[r], pos);
+				continue;
+			}
+			const std::string_view text{_text.data() + row.at[index], row.size[index]};
+			const std::size_t width = text.size();
 			// THE DATE COLUMN IS NEVER PADDED HERE (#223): ls.c writes the stamp
 			// and one space, full stop, so a ragged `+FORMAT` - one line for the
 			// old rows, a different width for the recent - misaligns the names in
@@ -2906,16 +3787,61 @@ void lister::print_long() {
 			// they are rendered.
 			const bool pad_free = _order[i] == column::date;
 			if (kRightAligned[index])
-				for (std::size_t pad = width; pad < _widths[index]; ++pad)
+				for (std::size_t pad = width; pad < _widths[index]; ++pad) {
 					std::fputc(' ', stdout);
+					++pos;
+				}
 			std::fwrite(text.data(), 1, text.size(), stdout);
+			pos += text.size();
 			// The LAST column is never padded on the right; a listing whose lines
 			// end in invisible spaces is a listing a `diff` disagrees with.
 			if (!kRightAligned[index] && !pad_free && i + 1 != _order_size)
-				for (std::size_t pad = width; pad < _widths[index]; ++pad)
+				for (std::size_t pad = width; pad < _widths[index]; ++pad) {
 					std::fputc(' ', stdout);
+					++pos;
+				}
 		}
 		std::fputc(_eol, stdout);
+	}
+}
+
+// The long format's name cell, emitted rather than pre-rendered (#224 - see
+// the first pass's note). Everything the old cell carried is here in the same
+// order, with the colour boundaries ls.c draws:
+//
+//   - A SYMLINK'S OWN NAME CARRIES NO INDICATOR IN THE LONG FORMAT (#221,
+//     measured): the arrow and the TARGET's indicator follow instead, and only
+//     every other kind of entry prints its own mark.
+//   - THE PAD IS THE CELL'S FIRST BYTE and the TARGET NEVER GETS ONE: ls.c
+//     pads only the file's own name, so `-> plain` after a quoted link keeps
+//     its single space, measured.
+//   - The name and the target wear their own sequences and the ` -> ` between
+//     them wears none; a dangling target is what `mi` paints. Both measured.
+void lister::print_long_name(const fileinfo& f, std::size_t start_col) {
+	std::size_t padded = 0;
+	if (_align_quotes && _some_quoted && !f.quoted) {
+		std::fputc(' ', stdout);
+		padded = 1;
+	}
+	const std::string_view text = shown(name_of(f), _filename_force, _scratch);
+	write_decorated(f, /*symlink_target=*/false, text, f.quoted, start_col, padded);
+	if (f.stat_ok && S_ISLNK(f.st.st_mode)) {
+		if (f.has_link) {
+			std::fwrite(" -> ", 1, 4, stdout);
+			// `_scratch` is free again: the name it held was written a line ago.
+			// The target takes the same style and force set the name does -
+			// `'link' -> 'a b'` - and ls.c hands the target print the FILE's own
+			// URI, so the arrow's two halves link to one place.
+			const std::string_view target = shown(link_of(f), _filename_force, _scratch);
+			write_decorated(f, /*symlink_target=*/true, target, /*quoted=*/false,
+			                start_col + padded + text.size() + 4, /*padded=*/0);
+			if (const char mark = type_indicator(_opts.marks, f.link_mode_ok, f.link_mode);
+			    mark != '\0')
+				std::fputc(mark, stdout);
+		}
+	} else if (const char mark = type_indicator(_opts.marks, f.stat_ok, f.st.st_mode);
+	           mark != '\0') {
+		std::fputc(mark, stdout);
 	}
 }
 
@@ -3167,6 +4093,17 @@ int lister::run(char** operands) {
 		}
 		list_directory(next.path, next.command_line);
 	}
+
+	// ls.c's exit restore: a listing that coloured anything leaves the terminal
+	// with one last lc+rc - UNLESS the pair is the default `\033[`/`m`, where
+	// every name already ended in a full reset and the restore "would be a
+	// no-op" (its own comment). So only a palette that redefined `lc` or `rc`
+	// sees this, measured: `LS_COLORS='di=34:lc=\e[XX'` ends in `\033[XXm`.
+	if (_color_live && _used_color &&
+	    !(seq_of(color_kind::left) == "\033[" && seq_of(color_kind::right) == "m")) {
+		put_indicator(seq_of(color_kind::left));
+		put_indicator(seq_of(color_kind::right));
+	}
 	return _status;
 }
 
@@ -3201,5 +4138,33 @@ runtime::builtin_result builtin_ls(runtime::shell_state& state, char** argv) {
 	lister one{state, opts, patterns};
 	return {one.run(parsed.rest)};
 }
+
+// THE FLAVOUR PROBE (#224): both `-G` tables, parsed for real, in one binary -
+// flavor.h's rule made checkable. The tests cannot reach `make_ls_spec` (the
+// table is this file's own), so the parse comes to them: each instantiation
+// runs the REAL spec of its flavour over the caller's argv and reports the two
+// facts `-G` can mean plus the usage text, whose `-G` line names the flavour.
+// Both are instantiated HERE, explicitly, so the un-shipped flavour's table is
+// compiled - and its consteval validation run - on every build of this file.
+template <g_flavor F>
+ls_flavor_probe probe_ls_g(char** argv) {
+	static constexpr auto kSpec = make_ls_spec<F>();
+	ls_flavor_probe out;
+	ls_opts opts;
+	const args::scan_result parsed = args::parse_into(kSpec, argv, opts);
+	out.ok = !parsed.err;
+	out.no_group = opts.no_group;
+	out.color_auto = opts.color == when::automatic;
+	const args::sink usage{
+		[](void* context, std::string_view text) {
+			static_cast<std::string*>(context)->append(text);
+		},
+		&out.usage};
+	args::write_usage(usage, "ls", kSpec);
+	return out;
+}
+
+template ls_flavor_probe probe_ls_g<g_flavor::gnu>(char** argv);
+template ls_flavor_probe probe_ls_g<g_flavor::bsd>(char** argv);
 
 } // namespace lesh::leshnici::coreutils

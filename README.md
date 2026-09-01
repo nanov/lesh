@@ -76,6 +76,11 @@ cmake --build build -j8
 
 Tests: `./build/lesh_tests`
 
+`ls -G` is a build flavour (`-DLESH_LS_G_FLAVOR=gnu|bsd`, default: the host
+platform): GNU's `-G` drops the group column, BSD's turns colour on at a
+terminal. `ls`'s usage text names the flavour a binary was built with, and
+`CLICOLOR`/`CLICOLOR_FORCE` work in both.
+
 ## Reading
 
 - [zsh prompt expansion](https://zsh.sourceforge.io/Doc/Release/Prompt-Expansion.html#Prompt-Expansion)

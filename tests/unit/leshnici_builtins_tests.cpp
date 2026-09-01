@@ -3058,3 +3058,395 @@ TEST_F(LeshniciUtilitiesTest, LsTimeBirthListsAndSortsByTheBirthClock) {
 		<< listing;
 #endif
 }
+
+// --- ls: the colours (#224) ------------------------------------------------------
+
+// EVERY EXPECTED STRING IN THIS SECTION WAS MEASURED against the GNU coreutils
+// 9.11 on this machine, through an `od -c` differential over these very names
+// and LS_COLORS values (`--color=always` into a pipe is deterministic; the tty
+// cases went over a pty). The BSD side - CLICOLOR, CLICOLOR_FORCE, `-G` - was
+// measured against `/bin/ls` and read from apple-oss-distributions/file_cmds.
+//
+// EVERY SCRIPT PINS ITS ENVIRONMENT: colour reads five variables off the
+// shell, and a developer's session exports several of them, so each case
+// starts by unsetting the lot and then sets only what it is about.
+
+namespace {
+
+// COLUMNS is pinned WIDE because the scratch directory's absolute paths run
+// past 80 bytes, and a coloured name longer than the line earns ls.c's
+// clear-to-eol - gls appends `\033[K` to these very operands at the default
+// width, measured. The case about that sequence passes its own `-w`.
+const std::string kPlainEnv =
+	"unset LS_COLORS CLICOLOR CLICOLOR_FORCE COLORTERM TERM; COLUMNS=500; ";
+
+// The test's own copy of the URI escape (RFC 3986 unreserved plus the path's
+// `/`), so the hyperlink expectations are computed rather than pasted.
+[[nodiscard]] std::string uri_escaped(std::string_view text) {
+	std::string out;
+	for (const char c : text) {
+		const unsigned char u = static_cast<unsigned char>(c);
+		const bool safe = (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') ||
+		                  (u >= '0' && u <= '9') || u == '~' || u == '-' || u == '.' ||
+		                  u == '_' || u == '/';
+		if (safe) {
+			out.push_back(c);
+		} else {
+			char escaped[8];
+			std::snprintf(escaped, sizeof escaped, "%%%02x", u);
+			out.append(escaped);
+		}
+	}
+	return out;
+}
+
+[[nodiscard]] std::string uri_open(const std::string& canonical_path) {
+	char host[256] = {};
+	if (::gethostname(host, sizeof host - 1) != 0)
+		host[0] = '\0';
+	return "\033]8;;file://" + uri_escaped(host) + uri_escaped(canonical_path) + "\033\\";
+}
+
+inline constexpr std::string_view kUriClose = "\033]8;;\033\\";
+
+[[nodiscard]] std::string canonical(const std::string& path) {
+	char resolved[4096];
+	return ::realpath(path.c_str(), resolved) != nullptr ? std::string{resolved} : path;
+}
+
+} // namespace
+
+TEST_F(LeshniciUtilitiesTest, LsColorIsOffUntilAskedAndAutoNeedsATerminal) {
+	write_file("plain", "");
+	ASSERT_EQ(::mkdir(data_file("sub").c_str(), 0755), 0);
+	// Nothing asked: plain bytes into a pipe AND at a terminal.
+	EXPECT_EQ(capture(kPlainEnv + "COLORTERM=1; ls " + data), "plain\nsub\n");
+	EXPECT_EQ(capture_on_tty(kPlainEnv + "COLORTERM=1; ls -1 " + data), "plain\nsub\n");
+	// `auto` is the terminal's: off into a pipe, on at the pty.
+	EXPECT_EQ(capture(kPlainEnv + "COLORTERM=1; ls --color=auto " + data), "plain\nsub\n");
+	const std::string tty = capture_on_tty(kPlainEnv + "COLORTERM=1; ls --color=auto -1 " + data);
+	EXPECT_NE(tty.find("\033[01;34msub\033[0m"), std::string::npos) << tty;
+	// A bare `--color` is `--color=always`, and it NEVER eats the next word -
+	// `arg::optional`, the grammar #224 added for exactly this row.
+	EXPECT_EQ(capture(kPlainEnv + "COLORTERM=1; ls --color -d " + data_file("sub")),
+	          "\033[0m\033[01;34m" + data_file("sub") + "\033[0m\n");
+	EXPECT_EQ(capture(kPlainEnv + "COLORTERM=1; ls --color " + data_file("plain")),
+	          data_file("plain") + "\n");
+	// The WHEN words are argmatch's: `n` is unambiguous BY VALUE (never, no,
+	// none agree), `f` is force. A word nobody spells is the tree's usual 2.
+	EXPECT_EQ(capture(kPlainEnv + "COLORTERM=1; ls --color=n -d " + data_file("sub")),
+	          data_file("sub") + "\n");
+	EXPECT_EQ(capture(kPlainEnv + "COLORTERM=1; ls --color=f -d " + data_file("sub")),
+	          "\033[0m\033[01;34m" + data_file("sub") + "\033[0m\n");
+	EXPECT_EQ(run("ls --color=bogus 2>/dev/null"), 2);
+}
+
+TEST_F(LeshniciUtilitiesTest, LsColorAlwaysWearsTheDefaultPaletteVerbatim) {
+	// One of each colourable kind, in collation order. The palette is ls.c's
+	// `color_indicator[]` - INDICES into the user's own terminal palette, the
+	// owner instruction on #181 - and carries NO extension entries: file.tar
+	// stays plain, which is gls's own answer with LS_COLORS unset.
+	ASSERT_EQ(::symlink("nosuch", data_file("dangling").c_str()), 0);
+	write_file("exe.sh", "");
+	ASSERT_EQ(::chmod(data_file("exe.sh").c_str(), 0755), 0);
+	ASSERT_EQ(::mkfifo(data_file("fifo").c_str(), 0644), 0);
+	write_file("file.tar", "");
+	write_file("plain", "");
+	ASSERT_EQ(::mkdir(data_file("sub").c_str(), 0755), 0);
+
+	// A dangling symlink wears `ln`: the default palette leaves `or` unset, so
+	// there is no orphan colour to fall to - measured, and surprising enough
+	// that the LS_COLORS case below asserts the opposite under `or=`.
+	EXPECT_EQ(capture(kPlainEnv + "COLORTERM=1; ls --color=always " + data),
+	          "\033[0m\033[01;36mdangling\033[0m\n"
+	          "\033[01;32mexe.sh\033[0m\n"
+	          "\033[33mfifo\033[0m\n"
+	          "file.tar\n"
+	          "plain\n"
+	          "\033[01;34msub\033[0m\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsColorTheDefaultPaletteBelievesOnlyAKnownTerminal) {
+	ASSERT_EQ(::mkdir(data_file("sub").c_str(), 0755), 0);
+	// ls.c's known_term_type gate, on the DEFAULT palette only: no COLORTERM
+	// and no believable TERM means no colour, `--color=always` or not.
+	EXPECT_EQ(capture(kPlainEnv + "ls --color=always " + data), "sub\n");
+	EXPECT_EQ(capture(kPlainEnv + "TERM=dumb; ls --color=always " + data), "sub\n");
+	// A TERM dircolors believes, or ANY non-empty COLORTERM, opens it.
+	EXPECT_EQ(capture(kPlainEnv + "TERM=xterm-256color; ls --color=always " + data),
+	          "\033[0m\033[01;34msub\033[0m\n");
+	EXPECT_EQ(capture(kPlainEnv + "TERM=dumb; COLORTERM=1; ls --color=always " + data),
+	          "\033[0m\033[01;34msub\033[0m\n");
+	EXPECT_EQ(capture(kPlainEnv + "TERM=dumb; COLORTERM=; ls --color=always " + data), "sub\n");
+	// LS_COLORS set bypasses the gate entirely: the user SAID what they want.
+	EXPECT_EQ(capture(kPlainEnv + "TERM=dumb; LS_COLORS='di=34'; ls --color=always " + data),
+	          "\033[0m\033[34msub\033[0m\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsReadsLsColorsVerbatim) {
+	// Byte-order sort (#218's collation would seat UPPER.TAR by the session's
+	// locale), so the expected LINES hold still whatever machine runs this.
+	const scoped_locale c{"C"};
+	ASSERT_EQ(::mkdir(data_file("sub").c_str(), 0755), 0);
+	write_file("file.tar", "");
+	write_file("UPPER.TAR", "");
+	write_file("mixed.TaR", "");
+	write_file("runme.tar", "");
+	ASSERT_EQ(::chmod(data_file("runme.tar").c_str(), 0755), 0);
+
+	// Two-letter keys and `*.ext` entries, case-insensitive by default...
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='di=35:*.tar=01;31:ex=01;32'; "
+	                              "ls --color=always " + data),
+	          "\033[0m\033[01;31mUPPER.TAR\033[0m\n"
+	          "\033[01;31mfile.tar\033[0m\n"
+	          "\033[01;31mmixed.TaR\033[0m\n"
+	          "\033[01;32mrunme.tar\033[0m\n"
+	          "\033[35msub\033[0m\n");
+	// ... unless two CASES of one extension name different sequences: then each
+	// matches its own case exactly and `mixed.TaR` matches neither - ls.c's
+	// postprocess, measured.
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='*.tar=01;31:*.TAR=01;33'; "
+	                              "ls --color=always " + data_file("file.tar") + " " +
+	                              data_file("UPPER.TAR") + " " + data_file("mixed.TaR")),
+	          "\033[0m\033[01;33m" + data_file("UPPER.TAR") + "\033[0m\n" +
+	              "\033[01;31m" + data_file("file.tar") + "\033[0m\n" +
+	              data_file("mixed.TaR") + "\n");
+	// The later of two definitions wins (ls.c prepends to its list)...
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='*.tar=01;31:*.tar=35'; ls --color=always " +
+	                  data_file("file.tar")),
+	          "\033[0m\033[35m" + data_file("file.tar") + "\033[0m\n");
+	// ... `ex` beats the extension while coloured, and `ex=00` - is_colored's
+	// "0"/"00" rule - hands the executable back to its extension entry.
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='*.tar=01;31:ex=00'; ls --color=always " +
+	                  data_file("runme.tar")),
+	          "\033[0m\033[01;31m" + data_file("runme.tar") + "\033[0m\n");
+	// The escape grammar reaches the extension text: `\x3d` is an `=` that does
+	// not end it.
+	write_file("x.c=x", "");
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='*.c\\x3dx=35'; ls --color=always " +
+	                  data_file("x.c=x")),
+	          "\033[0m\033[35m" + data_file("x.c=x") + "\033[0m\n");
+	// An unrecognized prefix poisons the WHOLE variable - colour off, exit 0,
+	// and quietly (the tree's junk-environment rule; gls warns on stderr).
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='zz=35:di=34'; ls --color=always -d " +
+	                  data_file("sub")),
+	          data_file("sub") + "\n");
+	EXPECT_EQ(run(kPlainEnv + "LS_COLORS='zz=35:di=34'; ls --color=always " + data), 0);
+}
+
+TEST_F(LeshniciUtilitiesTest, LsColorLnTargetJudgesALinkByWhatItPointsAt) {
+	write_file("exe.sh", "");
+	ASSERT_EQ(::chmod(data_file("exe.sh").c_str(), 0755), 0);
+	ASSERT_EQ(::symlink("exe.sh", data_file("xlink").c_str()), 0);
+	ASSERT_EQ(::symlink("nosuch", data_file("dangling").c_str()), 0);
+
+	// `ln=target`: the healthy link wears its target's `ex`, the dangling one
+	// falls to `or` - and with `or` UNSET it wears NOTHING, gls's own answer.
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='ln=target:ex=01;32:or=40;31;01'; "
+	                              "ls --color=always " + data),
+	          "\033[0m\033[40;31;01mdangling\033[0m\n"
+	          "\033[01;32mexe.sh\033[0m\n"
+	          "\033[01;32mxlink\033[0m\n");
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='ln=target:ex=01;32'; ls --color=always -d " +
+	                  data_file("dangling")),
+	          data_file("dangling") + "\n");
+	// An ordinary `ln` with `or` set: the letter for the healthy, `or` for the
+	// dangling.
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='ln=01;36:or=40;31;01:ex=01;32'; "
+	                              "ls --color=always " + data_file("xlink") + " " +
+	                              data_file("dangling")),
+	          "\033[0m\033[40;31;01m" + data_file("dangling") + "\033[0m\n" +
+	              "\033[01;36m" + data_file("xlink") + "\033[0m\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsLongFormatColoursTheNameAndTheTargetSeparately) {
+	write_file("plain", "");
+	ASSERT_EQ(::symlink("plain", data_file("link").c_str()), 0);
+	ASSERT_EQ(::symlink("nosuch", data_file("dangling").c_str()), 0);
+
+	// The name and the target wear their own sequences, the ` -> ` between them
+	// wears none, and a dangling TARGET is what `mi` paints while the healthy
+	// target of a plain file wears nothing (`fi` unset).
+	const std::string listing = capture(
+		kPlainEnv + "LS_COLORS='ln=01;36:mi=05;37;41:di=34'; ls --color=always -l " + data);
+	EXPECT_NE(listing.find("\033[0m\033[01;36mdangling\033[0m -> "
+	                       "\033[05;37;41mnosuch\033[0m\n"),
+	          std::string::npos)
+		<< listing;
+	EXPECT_NE(listing.find("\033[01;36mlink\033[0m -> plain\n"), std::string::npos) << listing;
+	// `ln=target` in the long format: both halves wear the target's colour.
+	write_file("exe.sh", "");
+	ASSERT_EQ(::chmod(data_file("exe.sh").c_str(), 0755), 0);
+	ASSERT_EQ(::symlink("exe.sh", data_file("xlink").c_str()), 0);
+	const std::string exe_link = capture(
+		kPlainEnv + "LS_COLORS='ln=target:ex=01;32'; ls --color=always -l " + data_file("xlink"));
+	EXPECT_NE(exe_link.find("\033[0m\033[01;32m" + data_file("xlink") + "\033[0m -> "
+	                        "\033[01;32mexe.sh\033[0m\n"),
+	          std::string::npos)
+		<< exe_link;
+}
+
+TEST_F(LeshniciUtilitiesTest, LsColourEmissionHonoursTheSequenceOverrides) {
+	write_file("plain", "");
+	ASSERT_EQ(::mkdir(data_file("sub").c_str(), 0755), 0);
+	const std::string operands = " -d " + data_file("plain") + " " + data_file("sub");
+
+	// `rs` replaces the reset everywhere it is written - the first-use prep and
+	// the per-name end alike.
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='di=34:rs=00;38'; ls --color=always" + operands),
+	          data_file("plain") + "\n\033[00;38m\033[34m" + data_file("sub") +
+	              "\033[00;38m\n");
+	// `ec` replaces the whole lc+rs+rc assembly.
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='di=34:ec=\\e[999m'; ls --color=always" + operands),
+	          data_file("plain") + "\n\033[999m\033[34m" + data_file("sub") + "\033[999m\n");
+	// A custom `lc` reaches every sequence AND earns the exit restore - the one
+	// place ls.c writes lc+rc at the end, skipped when the pair is the default.
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='di=34:lc=\\e[XX'; ls --color=always" + operands),
+	          data_file("plain") + "\n\033[XX0m\033[XX34m" + data_file("sub") +
+	              "\033[XX0m\n\033[XXm");
+	// `no` paints the non-name text: the whole entry rides in it, and a name's
+	// own sequence resets it first (`\033[m`, lc+rc bare).
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='no=36:di=34'; ls --color=always" + operands),
+	          "\033[0m\033[36m" + data_file("plain") + "\033[0m\n\033[36m\033[m\033[34m" +
+	              data_file("sub") + "\033[0m\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsColourWrapsAfterQuotingAndClearsALineItMayOverflow) {
+	write_file("exe.sh", "");
+	ASSERT_EQ(::chmod(data_file("exe.sh").c_str(), 0755), 0);
+	// Colour wraps the QUOTED name - quotes inside the sequence - and after
+	// measurement, so the solver's widths never see an escape by construction.
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='ex=01;32'; "
+	                              "ls --color=always --quoting-style=shell-always " + data),
+	          "\033[0m\033[01;32m'exe.sh'\033[0m\n");
+	// The clear-to-eol rides on a coloured name that MIGHT wrap - ls.c's byte
+	// arithmetic, kept - and an uncoloured one never earns it.
+	ASSERT_EQ(::symlink("nosuch", data_file("dangling").c_str()), 0);
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='ln=01;36'; ls --color=always -w 4 " +
+	                  data_file("dangling")),
+	          "\033[0m\033[01;36m" + data_file("dangling") + "\033[0m\033[K\n");
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='ln=01;36:ex=01;32'; ls --color=always -w 4 " +
+	                  data),
+	          "\033[0m\033[01;36mdangling\033[0m\033[K\n\033[01;32m"
+	          "exe.sh\033[0m\033[K\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsZeroTurnsColourOffAndALaterColorTakesItBack) {
+	ASSERT_EQ(::mkdir(data_file("sub").c_str(), 0755), 0);
+	// ZERO_OPTION writes `print_with_color = false` - a fifth companion, and an
+	// ordinary store: the later word wins in either order, measured.
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='di=34'; ls --color=always --zero -d " +
+	                  data_file("sub")),
+	          data_file("sub") + std::string(1, '\0'));
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='di=34'; ls --zero --color=always -d " +
+	                  data_file("sub")),
+	          "\033[0m\033[34m" + data_file("sub") + "\033[0m" + std::string(1, '\0'));
+}
+
+TEST_F(LeshniciUtilitiesTest, LsCliColorSpeaksOnlyWhereNoOptionDid) {
+	write_file("plain", "");
+	ASSERT_EQ(::mkdir(data_file("sub").c_str(), 0755), 0);
+	const std::string colored = "\033[0m\033[34m" + data_file("sub") + "\033[0m\n";
+	const std::string plain = data_file("sub") + "\n";
+	const std::string list = "LS_COLORS='di=34'; ls -d " + data_file("sub");
+
+	// CLICOLOR alone: a terminal fact - on at the pty, off into a pipe. Both
+	// flavours honour it (owner decision on #181); the semantics are
+	// /bin/ls's, measured: `CLICOLOR && (isatty || CLICOLOR_FORCE)`.
+	EXPECT_EQ(capture(kPlainEnv + "CLICOLOR=1; " + list), plain);
+	const std::string tty =
+		capture_on_tty(kPlainEnv + "CLICOLOR=1; LS_COLORS='di=34'; ls -1 " + data);
+	EXPECT_NE(tty.find("\033[34msub\033[0m"), std::string::npos) << tty;
+	// CLICOLOR_FORCE lifts the terminal requirement - with CLICOLOR there to
+	// lift; alone it does nothing, exactly as /bin/ls answers.
+	EXPECT_EQ(capture(kPlainEnv + "CLICOLOR=1; CLICOLOR_FORCE=1; " + list), colored);
+	EXPECT_EQ(capture(kPlainEnv + "CLICOLOR_FORCE=1; " + list), plain);
+	// An explicit WHEN - either direction - shuts the environment out.
+	EXPECT_EQ(capture(kPlainEnv + "CLICOLOR=1; CLICOLOR_FORCE=1; LS_COLORS='di=34'; "
+	                              "ls --color=never -d " + data_file("sub")),
+	          plain);
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='di=34'; ls --color=always -d " +
+	                  data_file("sub")),
+	          colored);
+}
+
+TEST(LeshniciUtilitiesColor, BothDashGFlavoursAreCompiledIntoThisBinary) {
+	using lesh::leshnici::coreutils::probe_ls_g;
+	// The flavour rule, exercised on the SPEC itself: both tables are
+	// instantiated by ls.cpp whatever kGFlavor the build chose, and each parses
+	// `-G` as its own system does.
+	char name[] = "ls", dash_g[] = "-G";
+	char* argv[] = {name, dash_g, nullptr};
+	const auto gnu = probe_ls_g<g_flavor::gnu>(argv);
+	EXPECT_TRUE(gnu.ok);
+	EXPECT_TRUE(gnu.no_group) << "GNU's -G drops the group column";
+	EXPECT_FALSE(gnu.color_auto);
+	EXPECT_NE(gnu.usage.find("GNU flavour"), std::string::npos) << gnu.usage;
+
+	const auto bsd = probe_ls_g<g_flavor::bsd>(argv);
+	EXPECT_TRUE(bsd.ok);
+	EXPECT_FALSE(bsd.no_group) << "BSD's -G leaves the group column alone";
+	EXPECT_TRUE(bsd.color_auto) << "BSD's -G is --color=auto";
+	EXPECT_NE(bsd.usage.find("BSD flavour"), std::string::npos) << bsd.usage;
+
+	// `--no-group` stays reachable in BOTH flavours - the bsd build still needs
+	// the column droppable by some spelling.
+	char no_group[] = "--no-group";
+	char* long_argv[] = {name, no_group, nullptr};
+	EXPECT_TRUE(probe_ls_g<g_flavor::bsd>(long_argv).no_group);
+	EXPECT_TRUE(probe_ls_g<g_flavor::gnu>(long_argv).no_group);
+}
+
+TEST_F(LeshniciUtilitiesTest, LsDashGActsAsTheBuiltFlavour) {
+	write_file("plain", "");
+	// The end-to-end half of the flavour rule, like the quoting default's: the
+	// binary behaves as the flavour it was built with, and the probe above
+	// holds the other side.
+	if (kGFlavor == g_flavor::bsd) {
+		// Colour at the terminal, nothing into a pipe, group column untouched.
+		const std::string tty =
+			capture_on_tty(kPlainEnv + "LS_COLORS='fi=32'; ls -G -1 " + data);
+		EXPECT_NE(tty.find("\033[32mplain\033[0m"), std::string::npos) << tty;
+		EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='fi=32'; ls -G " + data), "plain\n");
+		EXPECT_EQ(capture("ls -lG " + data), capture("ls -l " + data));
+		EXPECT_NE(capture("ls -l --no-group " + data), capture("ls -l " + data));
+	} else {
+		EXPECT_EQ(capture("ls -lG " + data), capture("ls -l --no-group " + data));
+		const std::string tty =
+			capture_on_tty(kPlainEnv + "LS_COLORS='fi=32'; ls -G -1 " + data);
+		EXPECT_EQ(tty.find("\033[32m"), std::string::npos) << tty;
+	}
+}
+
+TEST_F(LeshniciUtilitiesTest, LsHyperlinkWrapsEachNameInAFileUri) {
+	write_file("plain", "");
+	write_file("sp ace%", "");
+	ASSERT_EQ(::symlink("plain", data_file("link").c_str()), 0);
+	ASSERT_EQ(::symlink("nosuch", data_file("dangling").c_str()), 0);
+
+	// OSC 8, `file://`, the host's name, minimal %-escaping - and the URI names
+	// the file's CANONICAL path while the printed text stays the operand.
+	EXPECT_EQ(capture(kPlainEnv + "ls --hyperlink=always " + data_file("plain")),
+	          uri_open(canonical(data_file("plain"))) + data_file("plain") +
+	              std::string{kUriClose} + "\n");
+	// A symlink's URI resolves THROUGH it - CAN_MISSING: the healthy link to
+	// its target, the dangling one to the name its target would have. Measured.
+	EXPECT_EQ(capture(kPlainEnv + "ls --hyperlink=always " + data_file("link")),
+	          uri_open(canonical(data_file("plain"))) + data_file("link") +
+	              std::string{kUriClose} + "\n");
+	EXPECT_EQ(capture(kPlainEnv + "ls --hyperlink=always " + data_file("dangling")),
+	          uri_open(canonical(data) + "/nosuch") + data_file("dangling") +
+	              std::string{kUriClose} + "\n");
+	// The escape set is RFC 3986's unreserved and nothing else: the space and
+	// the `%` escape, `~ - . _` and the alphanumerics stay.
+	EXPECT_EQ(capture(kPlainEnv + "cd " + data + "; ls --hyperlink=always 'sp ace%'"),
+	          uri_open(canonical(data) + "/sp ace%") + "sp ace%" + std::string{kUriClose} +
+	              "\n");
+	// The same WHEN grammar as --color: `auto` is the terminal's, bare is
+	// always, and it needs no colour to be on.
+	EXPECT_EQ(capture(kPlainEnv + "ls --hyperlink=auto " + data_file("plain")),
+	          data_file("plain") + "\n");
+	EXPECT_EQ(capture(kPlainEnv + "ls --hyperlink " + data_file("plain")),
+	          uri_open(canonical(data_file("plain"))) + data_file("plain") +
+	              std::string{kUriClose} + "\n");
+}

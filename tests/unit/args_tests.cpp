@@ -849,6 +849,41 @@ TEST(Args, AWordArgumentIsALastOneWinsStoreLikeAnyOther) {
 	EXPECT_EQ(split.shape, form::commas);
 }
 
+TEST(Args, AnOptionalWordRowStoresTheBareValueOrTheGivenWord) {
+	// #224's `--color[=WHEN]`: getopt_long's optional_argument. The argument
+	// arrives only attached with `=`; a bare spelling writes the value the row
+	// baked and NEVER consumes the next word - the header's static_assert holds
+	// the grammar half, this holds the stores.
+	static constexpr auto kOptional = args::spec<long_opts>(
+		args::option{'\0', "format", args::field<&long_opts::shape>,
+	                 args::from_words(kFormWords), form::long_form});
+
+	words bare{{"ls", "--format"}};
+	long_opts opts;
+	EXPECT_FALSE(args::parse_into(kOptional, bare.argv(), opts).err);
+	EXPECT_EQ(opts.shape, form::long_form);
+
+	words given{{"ls", "--format=commas"}};
+	long_opts worded;
+	EXPECT_FALSE(args::parse_into(kOptional, given.argv(), worded).err);
+	EXPECT_EQ(worded.shape, form::commas);
+
+	// The next word is an OPERAND, even when it spells a valid word.
+	words trailing{{"ls", "--format", "commas"}};
+	long_opts kept;
+	const args::scan_result r = args::parse_into(kOptional, trailing.argv(), kept);
+	EXPECT_FALSE(r.err);
+	EXPECT_EQ(kept.shape, form::long_form);
+	ASSERT_NE(r.rest, nullptr);
+	EXPECT_STREQ(*r.rest, "commas");
+
+	// An attached word still goes through argmatch, refusals included.
+	words bogus{{"ls", "--format=bogus"}};
+	long_opts refused;
+	EXPECT_EQ(args::parse_into(kOptional, bogus.argv(), refused).err.kind,
+	          args::error_kind::invalid_argument);
+}
+
 TEST(Args, ASinkTakesEveryOccurrenceRatherThanTheLastOne) {
 	collector into;
 	long_opts opts;

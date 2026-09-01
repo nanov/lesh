@@ -401,7 +401,7 @@ locale answer, not its `LC_ALL=C` one). The TTY DEFAULT is the first reader of
 `LESH_LS_G_FLAVOR` (`coreutils/flavor.h`: CMake override, else the host
 platform by compiler predefines — gnu means coreutils' shell-escape at a
 terminal, bsd means #180's raw bytes with `-q`; both flavours compile and are
-asserted in one test binary, the `-G` precedent #224 will reuse).
+asserted in one test binary, the precedent `-G` reuses since #224).
 Its TIME STYLES are coreutils' since #223 — `--time-style=` over `full-iso
 long-iso iso locale` and the two-line `+FORMAT` (a newline splits old above,
 recent below; `%N` is rendered in-house, libc strftime has no nanoseconds),
@@ -416,6 +416,22 @@ no LC_TIME, which is also gls under `LC_ALL=C`; the `posix-` prefix defers to
 deliberate translation. The date column is the one long-format column never
 padded by the printer — every named style renders equal widths by
 construction and a ragged `+FORMAT` misaligns exactly as gls's does.
+Its COLOURS are ls.c's since #224 — `--color[=WHEN]` and `--hyperlink[=WHEN]`
+(optional arguments, `arg::optional` in args; bare means always), `LS_COLORS`
+parsed VERBATIM (two-letter keys, `*.ext` entries, `ln=target`, the
+`\ooo`/`\xHH`/`^X` escape grammar; an unrecognized prefix poisons the whole
+variable, quietly), the built-in palette as SGR *indices* into the user's own
+terminal palette gated by COLORTERM/dircolors' TERM database, OSC 8 `file://`
+URIs with the hostname and RFC 3986 escaping, and `CLICOLOR`/`CLICOLOR_FORCE`
+in BOTH flavours with /bin/ls's exact semantics. `-G` itself landed here:
+`make_ls_spec<kGFlavor>()` selects the row (`g_row`), gnu `-G` = `--no-group`,
+bsd `-G` = `--color=auto`, both tables instantiated and asserted in one test
+binary through `probe_ls_g`, and the usage's `-G` line names the flavour. The
+palette SOURCE is one seam (`resolve_palette`) so #225's LSCOLORS parser is a
+second parser, not a rework. Colour wraps AFTER quoting and after measurement,
+so column widths never see an escape; `--zero` writes `--color=never` as a
+companion (ZERO_OPTION's own store), and colour zeroes the tab stop as ls.c
+does.
 
 `head` and `tail` take coreutils' whole argument grammar since #178 — `head -n -N`
 and `head -c -N` for all but the last N, the `b kB K KiB M MiB G T P E` multiplier
@@ -425,8 +441,10 @@ suffixes, `-q`/`-v` header control, `-z` for a NUL delimiter and the obsolete
 _Avoid_: calling a leshnici prompt module a built-in; a template naming one on an
 engine without leshnici is refused as an unknown module, like any other name.
 Assuming a leshnici builtin runs in a script: it does not until the option is on.
-Assuming `ls` grew `-G`: it is not in POSIX and #181 owns it, because GNU and BSD
-disagree about what the letter means. Assuming `ls -s` counts 512-byte blocks: it
+Assuming `ls -G` means one thing: since #224 the letter is the BUILD's
+(`kGFlavor`, flavor.h) — gnu drops the group column, bsd is `--color=auto` —
+and the usage's `-G` line is what says which binary this is.
+Assuming `ls -s` counts 512-byte blocks: it
 did until #220 and now counts kibibytes, coreutils' default — `POSIXLY_CORRECT=1`
 or `--block-size=512` is the 512, and `-k` is what takes the kibibytes back from
 an environment that said otherwise. Assuming the shell calls `setlocale`: it
