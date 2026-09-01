@@ -1749,6 +1749,34 @@ TEST(UiPty, ACompletedDirectoryAndFileWearTheShellsLsColors) {
 		<< "an extensionless file matched an entry it should not; saw: " << shell.seen();
 }
 
+TEST(UiPty, TheDemoOverlayAppearsUnderMitkoAndLeavesWithIt) {
+	// #232's demo, end to end: when the word under the cursor is exactly
+	// `mitko` the host fills `layout_input::overlay` and one floating row
+	// appears below the line; one more keystroke makes the word `mitkox` and
+	// the overlay is gone.
+	//
+	// GONE, asserted on an append-only wire, is a COUNT: the repaint that
+	// removes the overlay shrinks the frame by a row, `can_diff` says no, and
+	// the whole frame is repainted - so `mitkox` reaching the wire proves a
+	// full paint happened, and a full paint that still carried the overlay
+	// would have written its text a second time.
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+
+	shell.type("mitko");
+	ASSERT_TRUE(shell.wait_for_uncoloured("is the best"))
+		<< "the overlay never reached the wire; saw: " << shell.seen();
+
+	const std::size_t painted = shell.count_of_uncoloured("is the best");
+	shell.type("x");
+	ASSERT_TRUE(shell.wait_for_uncoloured("mitkox"))
+		<< "the repaint after the keystroke never arrived; saw: " << shell.seen();
+	EXPECT_EQ(shell.count_of_uncoloured("is the best"), painted)
+		<< "the overlay was repainted after the word stopped matching; saw: " << shell.seen();
+}
+
 // #189: growing the window after shrinking it. The wire is the only thing this
 // harness has, so what these two assert is the pair of shapes the defect made -
 // a second whole prompt (the frame appended rather than replaced, #185) and a

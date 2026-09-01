@@ -8,6 +8,7 @@
 #include "leshper/theme.h"
 #include "substrate/grapheme.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
@@ -228,6 +229,37 @@ struct layout_input {
 	// costs a cache hit (four `string_view` compares) and buys a menu that is
 	// never stale and never dangling.
 	const file_palette::palette* file_colors = nullptr;
+
+	// THE OVERLAY (#232): one floating row of text anchored near a buffer
+	// offset, painted OVER the composed cells - the editor's first widget that
+	// is not a full-width band. Empty text - the default - is today's picture
+	// exactly, which is what keeps every caller and every test that predates
+	// the field byte-identical.
+	//
+	// WHY THIS EXACT SHAPE - borrowed text, one style, one buffer offset,
+	// nothing owned: `layout_input` is inputs-only (see the struct's head) and
+	// `lay_out` runs per repaint, so an owned string here would be an
+	// allocation per keystroke. The producer - host-side today, a reactor
+	// later - owns the bytes for the duration of the call, exactly as `marks`
+	// and `pager` are borrowed under ADR-0007. And the anchor is a BUFFER
+	// OFFSET, not a column, because a column is a layout OUTPUT: only the walk
+	// knows where an offset lands once the prompt's width, soft wrap, wide
+	// clusters and the phantom column have had their say, and a producer that
+	// supplied a column would have to be a second layout engine to supply it
+	// correctly.
+	//
+	// WHY ONE LINE ONLY (v1): the row an overlay may claim is decided by what
+	// the surface already owns - below the anchor, or a row of ours above it
+	// (layout.cpp's placement rule) - and a multi-row box would need multi-row
+	// ownership arithmetic and a wrap policy of its own, with no producer yet
+	// to say what either should be. `text` is painted as a single run; a
+	// U+000A in it is a control the surface drops, not a second row.
+	struct overlay_input {
+		std::string_view text;   // empty - the default - is no overlay
+		std::size_t anchor = 0;  // buffer byte offset the box is anchored near
+		style pen{};
+	};
+	overlay_input overlay{};
 
 	// #108's width seam, passed through to every measurement and to the
 	// surface, so one policy answers for the layout and the cells alike.

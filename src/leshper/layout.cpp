@@ -382,6 +382,79 @@ private:
 	style _run_pen;
 };
 
+// Where the overlay goes (#232), or nowhere.
+//
+// THE PLACEMENT RULE, and it is layout.h's origin constraint applied: the
+// surface's origin is wherever the terminal's cursor happened to be, and every
+// row above it is previous output - scrollback - that is not ours to paint.
+// So:
+//
+//   BELOW IS ALWAYS OURS. The surface may grow downward exactly as the
+//   pager's rows do; a row below the anchor either already exists (a
+//   multi-line buffer) and is painted over, or is one new row the terminal
+//   still has height for.
+//
+//   ABOVE IS OURS ONLY WHEN A ROW OF OURS IS ALREADY THERE - the anchor sits
+//   below the surface's first row, i.e. its screen row is at least one. An
+//   overlay must NEVER paint above screen row zero; that is someone else's
+//   output.
+//
+//   PREFER BELOW, always: it needs no precondition, and it is where every
+//   shell's completion UI has taught the eye to look. Above is the fallback
+//   for an anchor on the terminal's last row, and only when we own a row up
+//   there. When neither fits, the answer is NOTHING - an overlay is an
+//   enhancement, never an obligation (#232), and a picture with no room for
+//   one is still a correct picture.
+struct overlay_placement {
+	bool shown = false;
+	bool grows = false;      // the row below is NEW rather than painted over
+	std::uint16_t row = 0;   // screen coordinates
+	std::uint16_t column = 0;
+};
+
+// `anchor` is the walker's answer for the anchor offset, `top` and
+// `visible_rows` the edit view's window. `terminal_rows` bounds the growth:
+// a surface may not outgrow the screen.
+overlay_placement place_overlay(const layout_input& in, const geometry& anchor,
+                                std::uint16_t top, std::uint16_t visible_rows,
+                                std::uint16_t terminal_rows) {
+	overlay_placement out;
+	// An anchor the window scrolled away has no cell to anchor to. The demo's
+	// anchor rides near the cursor, which the window always contains, but the
+	// rule is written for any producer.
+	if (anchor.cursor_row < top)
+		return out;
+	const std::uint16_t a_row = static_cast<std::uint16_t>(anchor.cursor_row - top);
+	if (a_row >= visible_rows)
+		return out;
+
+	const std::uint16_t below = static_cast<std::uint16_t>(a_row + 1);
+	if (below < visible_rows) {
+		out.row = below;             // an existing row of ours, painted over
+	} else if (visible_rows < terminal_rows) {
+		out.row = visible_rows;      // one new row, grown downward
+		out.grows = true;
+	} else if (a_row >= 1) {
+		out.row = static_cast<std::uint16_t>(a_row - 1);  // a row we already own
+	} else {
+		return out;                  // neither fits: nothing, by design
+	}
+
+	// The column: the anchor's, clamped so the box never runs past the right
+	// edge (shift left) and never starts before column zero. A box wider than
+	// the whole terminal starts at zero and `surface::write` clips the rest -
+	// clipping is write's own contract, not a rule invented here.
+	const int width = grapheme::display_width(in.overlay.text, in.width);
+	int start = static_cast<int>(anchor.cursor_column);
+	if (start + width > static_cast<int>(in.columns))
+		start = static_cast<int>(in.columns) - width;
+	if (start < 0)
+		start = 0;
+	out.column = static_cast<std::uint16_t>(start);
+	out.shown = true;
+	return out;
+}
+
 // Which content row the top of the screen shows (layout.h, decision 4):
 // centred on the cursor, clamped to the content's two ends, and derived rather
 // than remembered.
@@ -431,7 +504,37 @@ layout lay_out(cluster_pool& pool, const layout_input& in) {
 	made.first_visible_row = first_visible_row(content, edit_rows);
 
 	const std::uint16_t shown = std::min(content.content_rows, edit_rows);
-	made.screen.resize(in.columns, static_cast<std::uint16_t>(shown + pager_rows));
+
+	// THE OVERLAY (#232), decided HERE because a below-placement may GROW the
+	// surface by one row and `resize` clears - the height must be known before
+	// anything is painted.
+	//
+	// WHY THE ANCHOR'S CELL COMES FROM A THIRD WALK rather than from
+	// arithmetic on the offset: the walker is the only thing that knows where
+	// a buffer offset lands on screen - the prompt's width, soft wrap, wide
+	// clusters and the phantom column all move it - so the probe asks the SAME
+	// function with the anchor in the cursor's seat, geometry pass only (the
+	// no-op emitters). O(bytes), zero allocation, and it cannot disagree with
+	// the picture because it IS the function that draws the picture.
+	//
+	// WHY THE PAGER WINS when both are showing: the pager is something the
+	// user ASKED for - a Tab, a Ctrl-R - and is being navigated key by key;
+	// the overlay is unsolicited annotation. Drawing both would either paint
+	// over the menu mid-navigation or push it down a row, a reflow the overlay
+	// is forbidden to cause. An overlay is an enhancement, never an
+	// obligation, so it is the one suppressed.
+	overlay_placement widget;
+	if (!in.overlay.text.empty() && pager_rows == 0) {
+		layout_input probe = in;
+		probe.cursor = position::from_byte_offset(in.overlay.anchor);
+		const geometry anchor =
+			walker{probe, [](std::uint16_t, std::uint16_t, std::string_view, const style&) {},
+			       [](std::uint16_t, bool) {}}.run();
+		widget = place_overlay(in, anchor, made.first_visible_row, shown, in.rows);
+	}
+
+	made.screen.resize(in.columns, static_cast<std::uint16_t>(shown + pager_rows
+	                                                          + (widget.grows ? 1 : 0)));
 	made.pager_rows = pager_rows;
 
 	surface& screen = made.screen;
@@ -465,6 +568,39 @@ layout lay_out(cluster_pool& pool, const layout_input& in) {
 	for (std::uint16_t row = 0; row < pager_rows; ++row) {
 		for (std::uint16_t column = 0; column < page.columns(); ++column)
 			screen.at(static_cast<std::uint16_t>(shown + row), column) = page.at(row, column);
+	}
+
+	// The overlay's row, painted OVER whatever the walk composed there - or
+	// onto the one grown blank row, which `resize` left hard, so the blitter
+	// positions to it rather than wrapping into it. Painted AFTER the walk and
+	// the pager copy so nothing repaints over it, and BEFORE the cursor
+	// placement below so it provably cannot move the cursor: nothing past this
+	// block reads the overlay. It never paints above the surface's origin -
+	// `widget.row` is a screen coordinate and the placement rule never goes
+	// above screen row zero.
+	if (widget.shown) {
+		LESH_ASSERT(widget.row < screen.rows());
+		const std::uint16_t past = screen.write(pool, widget.row, widget.column,
+		                                        in.overlay.text, in.overlay.pen, in.width);
+		// A wide cluster half-covered at either edge would leave the row
+		// malformed: a base whose continuation column now holds overlay text,
+		// or a continuation whose base the overlay overwrote. Blank the
+		// orphan, keeping its pen, so every row the overlay touches is still a
+		// well-formed grid for the differ and the blitter.
+		if (widget.column > 0) {
+			cell& before = screen.at(widget.row, static_cast<std::uint16_t>(widget.column - 1));
+			if (before.width > 1) {
+				before.glyph = grapheme_ref::blank();
+				before.width = 1;
+			}
+		}
+		if (past < screen.columns()) {
+			cell& after = screen.at(widget.row, past);
+			if (after.glyph.is_continuation()) {
+				after.glyph = grapheme_ref::blank();
+				after.width = 1;
+			}
+		}
 	}
 
 	// The window is derived FROM the cursor, so it contains it by construction.
