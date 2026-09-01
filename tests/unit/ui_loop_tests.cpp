@@ -1563,6 +1563,95 @@ TEST(UiLoopTheme, ALoopWithNoKnowledgeAttachedPaintsTheDefaultsAndAsksNothing) {
 }
 
 // ===========================================================================
+// The completion menu wears the file palette (#229)
+// ===========================================================================
+//
+// The seam under test is `render()`'s per-paint resolve: `LS_COLORS` off the
+// SHELL's variables through `shell_knowledge` - never `getenv` - into #228's
+// cached palette, handed to the layout for exactly one paint. The menu is
+// poked into the state directly, `themed_line`-style: what a completer fills
+// it with is `UiComplete*`'s business, and what a filled menu PAINTS is this
+// one's.
+
+namespace {
+
+// A loop with a knowledge and a menu already open: `word` selected (the bar),
+// a directory and an ordinary FILE unselected (the two file-shaped rows), and
+// a `word` candidate whose NAME is file-shaped (`beta.txt`) - the
+// discriminator for the hard rule that a genuine non-file candidate never
+// wears the file palette, however file-like its name looks.
+class menued_line {
+public:
+	menued_line() {
+		_loop = std::make_unique<event_loop>(_tty.fds(), pipe_options());
+		_loop->attach_shell(_shell, nullptr, nullptr, &knowledge);
+		_loop->enter_read();
+
+		state& s = _loop->editor();
+		s.pager.candidates.push_back(pager_candidate{"word", pager_kind::word});
+		s.pager.candidates.push_back(pager_candidate{"adir", pager_kind::directory});
+		s.pager.candidates.push_back(pager_candidate{"beta.txt", pager_kind::word});
+		s.pager.candidates.push_back(pager_candidate{"afile.tar", pager_kind::file});
+		pager_refilter(s.pager);
+		s.pager.open = true;
+		s.gen.bump();
+	}
+
+	[[nodiscard]] std::string repaint() {
+		_loop->invalidate();
+		_loop->render();
+		return _tty.painted();
+	}
+
+	lesh::testing::fake_knowledge knowledge;
+
+private:
+	fake_tty _tty;
+	fake_shell _shell;
+	std::unique_ptr<event_loop> _loop;
+};
+
+} // namespace
+
+TEST(UiLoopFilePalette, ACraftedLsColorsColoursTheFileRowsAndOnlyThose) {
+	menued_line line;
+	line.knowledge.set_variable("LS_COLORS", "di=38;5;123:*.txt=38;5;99:*.tar=38;5;101");
+	const std::string painted = line.repaint();
+	// The pen change lands immediately before the name it colours, which is the
+	// blitter's one way of saying whose colour it is.
+	EXPECT_NE(painted.find("38;5;123madir"), std::string::npos)
+		<< "the directory did not wear the crafted `di`: " << painted;
+	EXPECT_NE(painted.find("38;5;101mafile.tar"), std::string::npos)
+		<< "an ordinary file did not wear its extension entry: " << painted;
+	EXPECT_EQ(painted.find("38;5;99"), std::string::npos)
+		<< "a word candidate wore the file palette because its NAME looked like a file: "
+		<< painted;
+}
+
+TEST(UiLoopFilePalette, UnsetVariablesWearTheGatedIndexDefaults) {
+	// #229's acceptance row: no LS_COLORS, no LSCOLORS, a COLORTERM the gate
+	// believes - and the directory wears the built-in `di`, `01;34`, which the
+	// blitter spells bold plus slot 4. INDEX 4, never an RGB blue: the defaults
+	// name slots in the user's own palette (#181, #224).
+	menued_line line;
+	line.knowledge.set_variable("COLORTERM", "truecolor");
+	const std::string painted = line.repaint();
+	EXPECT_NE(painted.find("38;5;4madir"), std::string::npos)
+		<< "the default `di` did not reach the wire: " << painted;
+}
+
+TEST(UiLoopFilePalette, AGateThatRefusesPaintsThePlainMenuLsWouldPrint) {
+	// Nothing set at all - no LS_COLORS, no LSCOLORS, no TERM, no COLORTERM on
+	// the SHELL's side. `ls` on these inputs prints plain, and the menu matches
+	// it rather than inventing colour the gate refused.
+	menued_line line;
+	const std::string painted = line.repaint();
+	EXPECT_EQ(painted.find("38;"), std::string::npos)
+		<< "a refused gate still coloured the menu: " << painted;
+	EXPECT_NE(painted.find("adir"), std::string::npos) << "the menu itself went missing";
+}
+
+// ===========================================================================
 // Running (#134's sequencing; ONE call since #201)
 // ===========================================================================
 

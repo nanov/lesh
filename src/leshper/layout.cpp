@@ -413,7 +413,8 @@ layout lay_out(cluster_pool& pool, const layout_input& in) {
 		const pager_grid grid =
 			measure_pager(*in.pager, in.columns, pager_row_budget(in.rows), in.width);
 		if (!grid.empty())
-			page = render_pager(pool, *in.pager, grid, in.pager_pen, in.width);
+			page = render_pager(pool, *in.pager, grid, in.pager_pen, in.file_colors,
+			                    in.width);
 	}
 	const std::uint16_t pager_rows = page.rows();
 	// `pager_row_budget` never takes the last row, so this is at least one.

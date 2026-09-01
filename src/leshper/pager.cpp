@@ -1,5 +1,6 @@
 #include "leshper/pager.h"
 
+#include "leshper/sgr.h"
 #include "substrate/assert.h"
 
 #include <algorithm>
@@ -95,8 +96,39 @@ pager_grid measure_pager(const pager_state& pager, std::uint16_t columns,
 	return grid;
 }
 
+std::string_view pager_file_sequence(const file_palette::palette& colors, pager_kind kind,
+                                     std::string_view name) noexcept {
+	// The header argues every branch; this is `lister::color_of`'s chain with
+	// the modes the pager lacks taken out, in the same order.
+	if (!colors.live)
+		return {};
+	using file_kind = file_palette::color_kind;
+	switch (kind) {
+		case pager_kind::directory:
+			return colors.seq(file_kind::dir);
+		case pager_kind::symlink:
+			return colors.link_as_target ? std::string_view{}
+			                             : colors.seq(file_kind::link);
+		case pager_kind::executable:
+			if (colors.colored(file_kind::exec))
+				return colors.seq(file_kind::exec);
+			// `ex=00`: back to the extension entries, ls.c's fall-through.
+			break;
+		case pager_kind::file:
+			// The ordinary file IS ls.c's C_FILE: extension entry, then `fi`.
+			break;
+		case pager_kind::plain:
+		case pager_kind::word:
+			return {};
+	}
+	if (const file_palette::color_ext* entry = colors.match_extension(name))
+		return entry->seq;
+	return colors.seq(file_kind::file);
+}
+
 surface render_pager(cluster_pool& pool, const pager_state& pager, const pager_grid& grid,
-                     const pager_pens& pens, const grapheme::width_policy& policy) {
+                     const pager_pens& pens, const file_palette::palette* colors,
+                     const grapheme::width_policy& policy) {
 	if (grid.empty() || grid.columns == 0)
 		return surface{};
 
@@ -137,8 +169,42 @@ surface render_pager(cluster_pool& pool, const pager_state& pager, const pager_g
 				one_cell.pen = pen;
 			}
 
+			// THE FILE PALETTE COLOURS THE NAME AND ONLY THE NAME (#229), which
+			// is `ls`'s own footprint - the sequence wraps the filename, never
+			// the padding, and never the `-F` marker (`ls --classify` prints the
+			// marker after the colour's reset).
+			//
+			// WHY THE SELECTION WINS WHOLE rather than compositing reverse video
+			// over the file colour: `LS_COLORS` may say anything - a background,
+			// a dim blue - and reversing an arbitrary pen is a legibility
+			// lottery the one row the user is acting on cannot afford. zsh's
+			// menu selection does the same (its `ma` capability REPLACES the
+			// entry's list-colour) and fish's selected-row pens replace too;
+			// the bar stays the one thing on the menu that is always the
+			// terminal's own contrast.
+			//
+			// WHY THE SEQUENCE IS APPLIED OVER `pens.entry` rather than over a
+			// reset pen: the sequence's own parameters are honoured verbatim
+			// either way, and what it does NOT state is the menu's to decide.
+			// Today `pens.entry` is `style{}` - byte-identical to the reset `ls`
+			// emits before each name - and the day a theme dims the pager, a
+			// name that tore the theme's background out from under itself would
+			// be the wrong parity to keep.
+			//
+			// PER-ROW COST: `pager_file_sequence` is table reads plus ls.c's
+			// suffix walk, `apply_sgr_parameters` is a constexpr scan of a
+			// dozen bytes; nothing here allocates, which is what the
+			// every-keystroke repaint of a filtered menu requires.
+			style name_pen = pen;
+			if (!is_selected && colors != nullptr) {
+				const std::string_view seq =
+					pager_file_sequence(*colors, one.kind, one.text);
+				if (file_palette::sequence_colors(seq))
+					name_pen = apply_sgr_parameters(seq, name_pen);
+			}
+
 			const std::uint16_t after =
-				page.write(pool, row, start, one.text, pen, policy);
+				page.write(pool, row, start, one.text, name_pen, policy);
 			const char mark = pager_marker(one.kind);
 			if (mark != '\0') {
 				marker[0] = mark;

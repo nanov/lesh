@@ -35,6 +35,7 @@
 
 #include "leshper/state.h"
 #include "leshper/surface.h"
+#include "substrate/file_palette.h"
 #include "substrate/grapheme.h"
 
 #include <cstddef>
@@ -60,6 +61,9 @@ namespace lesh::leshper {
 			return '@';
 		case pager_kind::plain:
 		case pager_kind::word:
+		// An ordinary file has no `ls -F` marker either - `-F` decorates the
+		// exceptional kinds and leaves a plain file bare (#229).
+		case pager_kind::file:
 			break;
 	}
 	return '\0';
@@ -81,6 +85,10 @@ namespace lesh::leshper {
 		case pager_kind::word:
 		case pager_kind::executable:
 		case pager_kind::symlink:
+		// A completed file argument closes with a space exactly as a word does
+		// (spec §6.9) - `file` split from `word` for COLOUR, not for what
+		// follows it into the buffer (#229).
+		case pager_kind::file:
 			return " ";
 		case pager_kind::plain:
 			break;
@@ -149,13 +157,62 @@ struct pager_pens {
 	friend bool operator==(const pager_pens&, const pager_pens&) noexcept = default;
 };
 
+// The sequence a file-shaped candidate's name wears out of the FILE palette
+// (#229), or null-data for "no colour" - which is also the whole answer for
+// `word` and `plain`, unconditionally: `word` is commands, options and
+// variables, `plain` is history lines and autosuggestions, and `LS_COLORS`
+// has nothing to say about any of those. A suffix walk over `vim notes.txt`
+// would happily match `*.txt` and paint a history line as a file, which is
+// why the refusal is per KIND and not per name - and why the ordinary file
+// got a kind of its OWN (`pager_kind::file`) rather than a name test here.
+//
+// WHY THE MAPPING IS `color_of`'s CHAIN WITH THE MODES THE PAGER LACKS TAKEN
+// OUT, rather than a fresh di/ex/ln table: parity with `ls` is the ticket's
+// whole point, and the reachable part of ls.c's precedence is exactly this -
+// a directory is `di` outright (the ow/tw/st refinements need a mode word the
+// candidate does not carry); an executable is `ex` only while `ex` COLOURS,
+// because `ex=00` hands an executable back to its extension entry in ls.c
+// (`is_colored` said no, measured on #224) and a pager that kept `ex` anyway
+// would paint the same file two colours in two lists; an ordinary `file`, and
+// everything that falls through to the C_FILE path, wears its `*.ext` entry
+// first and `fi` after, ls.c's suffix rule. A dead palette - poisoned
+// LS_COLORS, or the gated defaults refused by TERM/COLORTERM - is no colour
+// at all, exactly as `ls` goes plain rather than painting the defaults it
+// fell back to.
+//
+// WHY A SYMLINK UNDER `ln=target` WEARS NOTHING: `target` says "colour the
+// link as the thing it points at", and the pager never stats a target - the
+// completer's readdir already answered "is it a link" and no more. ls.c's own
+// nobody-statted-the-target path paints `or`, but that path exists to mark
+// DANGLING links, and a menu that painted every healthy symlink as an orphan
+// would be wrong about almost all of them; no colour is the honest degrade.
+// (The seq under `ln=target` is the literal word `target` anyway, which
+// `apply_sgr_parameters` would refuse - this just says so instead of leaning
+// on it.)
+//
+// A returned sequence may still be set-empty or `00` - the caller keeps
+// `sequence_colors` as the "does this paint" test, exactly as `ls` does.
+[[nodiscard]] std::string_view pager_file_sequence(
+	const file_palette::palette& colors, pager_kind kind, std::string_view name) noexcept;
+
 // The picture, into a surface of this pager's own (A-6).
 //
 // `grid` is passed rather than re-measured so that the caller that already
 // asked - layout, which needed the row count to size the screen - asks once.
+//
+// `colors` is the FILE palette a file-shaped candidate's NAME is painted with
+// (#229), null - the default - for the uncoloured menu every caller that
+// predates it drew. BORROWED FOR THIS ONE CALL: the palette is #228's cached
+// resolution and its contract is "hold it for one paint, never across a
+// yield", which is why it is an argument here and on `layout_input` rather
+// than a field of `pager_state` - the state lives across every keystroke the
+// menu is open for, and a reference parked there would be exactly the dangling
+// view the contract forbids. Nothing in leshper resolves it: the pager cannot
+// name `LS_COLORS` (it has no shell to ask, by construction), so the host
+// resolves per paint and hands the result down.
 [[nodiscard]] surface render_pager(
 	cluster_pool& pool, const pager_state& pager, const pager_grid& grid,
-	const pager_pens& pens = {},
+	const pager_pens& pens = {}, const file_palette::palette* colors = nullptr,
 	const grapheme::width_policy& policy = grapheme::default_width_policy);
 
 // ---------------------------------------------------------------------------

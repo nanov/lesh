@@ -212,6 +212,23 @@ struct layout_input {
 	// configuration (#101) and no ticket has decided it.
 	pager_pens pager_pen{};
 
+	// The FILE palette a file-shaped pager candidate's name wears (#229).
+	// Borrowed for THIS layout call only - it is #228's cached resolution, valid
+	// until the next `resolve` with different arguments, so the host sets it
+	// fresh on every paint and nothing stores it. Null - the default - is the
+	// uncoloured menu, which is what every caller that predates the field and
+	// every host with no shell to read `LS_COLORS` from gets.
+	//
+	// WHY IT ENTERS AT THE PAINT AND NOT AT `lesh_pager_open`: the open call is
+	// C ABI - a candidate list crosses it as bytes and kinds, and a borrowed C++
+	// palette reference has no business in `abi.h` - and an open-time argument
+	// would be exactly the reference-across-yields hold #228 forbids: the menu
+	// stays open across arbitrarily many turns, and the palette a Tab resolved
+	// may be replaced before the next repaint reads it. Handing it per paint
+	// costs a cache hit (four `string_view` compares) and buys a menu that is
+	// never stale and never dangling.
+	const file_palette::palette* file_colors = nullptr;
+
 	// #108's width seam, passed through to every measurement and to the
 	// surface, so one policy answers for the layout and the cells alike.
 	grapheme::width_policy width{};

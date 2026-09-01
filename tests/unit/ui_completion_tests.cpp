@@ -517,7 +517,9 @@ TEST(UiCompletePaths, AFileClosesWithASpace) {
 	const completion_result result = fixture.run("cat RE");
 	ASSERT_EQ(result.candidates.size(), 1u);
 	EXPECT_EQ(result.candidates[0].text, "README");
-	EXPECT_EQ(result.candidates[0].kind, pager_kind::word);
+	// `file`, not `word`, since #229: the trailer is the same space, but the
+	// kind now also says "this is something the file palette colours".
+	EXPECT_EQ(result.candidates[0].kind, pager_kind::file);
 	EXPECT_EQ(pager_trailer(result.candidates[0].kind), " ");
 }
 

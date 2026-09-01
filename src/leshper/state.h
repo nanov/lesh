@@ -333,9 +333,16 @@ struct change_replay {
 //
 // `plain` and `word` are both marker-less and differ only in the second
 // question. A history line is `plain` - it replaces the buffer and nothing
-// trails it; a command name or a plain file is `word`, and a space follows,
-// because the next thing the user types is an argument. That distinction is
-// the reason the enum is not simply the file-type set.
+// trails it; a command name, an option or a variable is `word`, and a space
+// follows, because the next thing the user types is an argument. That
+// distinction is the reason the enum is not simply the file-type set.
+//
+// `file` (#229) is an ORDINARY FILE, and it exists because `word` conflated
+// TYPE with TRAILER: a completed file argument closes with a space exactly as
+// a variable does, but only the file is something the FILE PALETTE colours -
+// `*.ext` first, `fi` after - and the renderer needs the two told apart to
+// colour one and never the other. Marker-less like `word`, space-trailed like
+// `word`, file-shaped for colour like the three marked kinds.
 //
 // Numbered explicitly and appended to, never reordered: the ABI's
 // LESH_PAGER_* constants are these numbers (registry.cpp static_asserts it).
@@ -345,6 +352,7 @@ enum class pager_kind : std::uint32_t {
 	directory = 2,   // `/`, and a `/` trails it
 	executable = 3,  // `*`, a space trails it
 	symlink = 4,     // `@`, a space trails it
+	file = 5,        // no marker, a space trails it, wears the file palette
 };
 
 struct pager_candidate {
