@@ -427,8 +427,14 @@ in BOTH flavours with /bin/ls's exact semantics. `-G` itself landed here:
 `make_ls_spec<kGFlavor>()` selects the row (`g_row`), gnu `-G` = `--no-group`,
 bsd `-G` = `--color=auto`, both tables instantiated and asserted in one test
 binary through `probe_ls_g`, and the usage's `-G` line names the flavour. The
-palette SOURCE is one seam (`resolve_palette`) so #225's LSCOLORS parser is a
-second parser, not a rework. Colour wraps AFTER quoting and after measurement,
+palette SOURCE is one seam so #225's LSCOLORS parser is a second parser, not a
+rework — and since #228 the seam, both parsers and the extension matcher live
+in `substrate/file_palette.h` (`FilePalette*` owns the parser's own tests),
+cached on the four variable strings and NEVER on `getenv` (the shell never
+syncs exports back to `environ`, #218): `ls` keeps a thin `resolve_palette`
+adapter that reads `state.lookup` and hands the strings down, so anything
+below leshnici — #229's completion pager first — can wear the same colours.
+Colour wraps AFTER quoting and after measurement,
 so column widths never see an escape; `--zero` writes `--color=never` as a
 companion (ZERO_OPTION's own store), and colour zeroes the tab stop as ls.c
 does.

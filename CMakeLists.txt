@@ -169,7 +169,10 @@ enable_testing()
 # would get its own copy of the state and the gate a keystroke checks would not
 # be the gate `configure` armed. `collate.cpp` is here for the same reason and
 # not a second one (#218): a cached `locale_t` that every target resolved for
-# itself is N calls to `newlocale` and N objects to free.
+# itself is N calls to `newlocale` and N objects to free. `file_palette.cpp`
+# (#228) is the third tenant of that argument: one cached LS_COLORS resolution,
+# owned by one translation unit, or `ls` and the completion pager each parse
+# and cache their own.
 add_library(lesh_substrate STATIC
 	src/substrate/arena.h
 	src/substrate/arena_blocks.h
@@ -179,6 +182,8 @@ add_library(lesh_substrate STATIC
 	src/substrate/char_utils.h
 	src/substrate/collate.cpp
 	src/substrate/collate.h
+	src/substrate/file_palette.cpp
+	src/substrate/file_palette.h
 	src/substrate/fork_guard.h
 	src/substrate/grapheme.h
 	src/substrate/inline_vector.h
@@ -526,6 +531,7 @@ add_executable(lesh_tests
 	tests/unit/ui_reactor_fiber_tests.cpp
 	tests/unit/args_tests.cpp
 	tests/unit/executor_tests.cpp
+	tests/unit/file_palette_tests.cpp
 	tests/unit/getopts_tests.cpp
 	tests/unit/grapheme_tests.cpp
 	tests/unit/history_store_tests.cpp
