@@ -573,8 +573,9 @@ private:
 // this module. Answers how many were registered.
 std::size_t register_builtin_actions(registry& reg);
 
-// Registers the pager's actions (#138) - cycling, filtering, accepting,
-// closing, and the three that fill it from a reactor's proposals.
+// Registers the pager's actions (#138; #230 replaced the filter pair) -
+// cycling, typing and backspacing into the buffer, accepting, closing, and
+// the three that fill it from a reactor's proposals.
 //
 // ITS OWN TRANSLATION UNIT, and that is the no-side-door rule showing where the
 // boundary is. src/leshper/pager.cpp renders and decides, and to do either it

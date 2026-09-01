@@ -866,6 +866,101 @@ TEST(UiCompleteAction, AVariableCompletesAndTheDollarStays) {
 	EXPECT_EQ(s.buffer.text(), "echo $HOME ");
 }
 
+// ---------------------------------------------------------------------------
+// #230: typing over an open menu edits the BUFFER and completion re-runs.
+//
+// Dispatched by NAME - `pager_self_insert` is the pager keymap's default
+// action and `pager_backspace` its Backspace binding, and this is exactly how
+// the loop reaches them. The keymap routing itself is pinned in
+// leshper_pager_tests.cpp; the wire is the pty's. What is owned here is the
+// join the retired F-29 filter used to occupy: the reported `cat al` Tab `p`
+// sequence, against a real completer.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+invocation typed(std::string_view keys) {
+	invocation how;
+	how.keys.assign(keys);
+	return how;
+}
+
+// The reported reproduction's files: two names that agree on `al` and nothing
+// further, so Tab on `cat al` must open rather than insert.
+void with_al_files(action_fixture& fixture) {
+	fixture.directories.file("", "album.txt");
+	fixture.directories.file("", "alpha.txt");
+}
+
+} // namespace
+
+TEST(UiCompleteTyping, APrintableGrowsTheTokenAndTheMenuNarrowsWithoutInserting) {
+	action_fixture fixture;
+	with_al_files(fixture);
+	lesh::leshper::state s = action_fixture::line("cat al");
+	ASSERT_EQ(fixture.tab(s).status, LESH_OK);
+	ASSERT_TRUE(s.pager.open);
+	ASSERT_EQ(s.pager.candidates.size(), 2u);
+
+	EXPECT_EQ(fixture.loop.invoke(s, "pager_self_insert", typed("p")).status, LESH_OK);
+	// The defect this retires: the keystroke reaches the BUFFER, not a side
+	// channel nobody can see.
+	EXPECT_EQ(s.buffer.text(), "cat alp");
+	EXPECT_EQ(s.cursor.byte_offset(), 7u);
+	// And the menu narrowed because the token grew - to a LIST of one, never
+	// an insertion: F-30 is Tab's decision, and a typed `p` must add exactly a
+	// `p`, not `alpha.txt `.
+	ASSERT_TRUE(s.pager.open) << "typing-to-narrow is continuous";
+	ASSERT_EQ(s.pager.candidates.size(), 1u);
+	EXPECT_EQ(s.pager.candidates[0].text, "alpha.txt");
+	EXPECT_EQ(s.keymaps.layers.back(), "pager");
+	// The span moved with the re-run: an accept now replaces the grown token.
+	EXPECT_EQ(s.pager.replace_from.byte_offset(), 4u);
+	EXPECT_EQ(s.pager.replace_to.byte_offset(), 7u);
+}
+
+TEST(UiCompleteTyping, BackspaceShrinksTheTokenAndTheWiderMenuComesBack) {
+	action_fixture fixture;
+	with_al_files(fixture);
+	lesh::leshper::state s = action_fixture::line("cat al");
+	ASSERT_EQ(fixture.tab(s).status, LESH_OK);
+	ASSERT_EQ(fixture.loop.invoke(s, "pager_self_insert", typed("p")).status, LESH_OK);
+	ASSERT_EQ(s.pager.candidates.size(), 1u);
+
+	EXPECT_EQ(fixture.loop.invoke(s, "pager_backspace", typed("\x7f")).status, LESH_OK);
+	EXPECT_EQ(s.buffer.text(), "cat al") << "an ordinary backspace on the buffer";
+	ASSERT_TRUE(s.pager.open);
+	EXPECT_EQ(s.pager.candidates.size(), 2u) << "the wider menu the shorter token earns";
+}
+
+TEST(UiCompleteTyping, APrintableMatchingNothingKeepsTheCharacterAndClosesTheMenu) {
+	action_fixture fixture;
+	with_al_files(fixture);
+	lesh::leshper::state s = action_fixture::line("cat al");
+	ASSERT_EQ(fixture.tab(s).status, LESH_OK);
+	ASSERT_TRUE(s.pager.open);
+
+	EXPECT_EQ(fixture.loop.invoke(s, "pager_self_insert", typed("z")).status, LESH_OK);
+	EXPECT_EQ(s.buffer.text(), "cat alz") << "the character is the user's either way";
+	EXPECT_FALSE(s.pager.open)
+		<< "no matches is a CLOSE: an empty menu paints nothing, and an open, "
+		   "invisible pager would still swallow Enter";
+	EXPECT_EQ(s.keymaps.layers.size(), 1u) << "the pager's keymap went with it";
+}
+
+TEST(UiCompleteTyping, AcceptingAfterTypingReplacesTheGrownToken) {
+	// The continuity the re-run buys: the narrowed menu is a REAL pager over
+	// the REAL span, so the keys inside it mean what they always meant.
+	action_fixture fixture;
+	with_al_files(fixture);
+	lesh::leshper::state s = action_fixture::line("cat al");
+	ASSERT_EQ(fixture.tab(s).status, LESH_OK);
+	ASSERT_EQ(fixture.loop.invoke(s, "pager_self_insert", typed("p")).status, LESH_OK);
+	ASSERT_EQ(fixture.loop.invoke(s, "pager_accept", invocation{}).status, LESH_OK);
+	EXPECT_EQ(s.buffer.text(), "cat alpha.txt ");
+	EXPECT_FALSE(s.pager.open);
+}
+
 namespace {
 
 // The probe an ABI-level assertion needs: an action is the only place an editor

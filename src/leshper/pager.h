@@ -1,6 +1,7 @@
 #pragma once
 
-// The pager (#138, F-28 to F-30, architecture spec §6.9).
+// The pager (#138, F-28 and F-30, architecture spec §6.9; F-29's filter is
+// retired - #230 - and typing over an open pager edits the buffer instead).
 //
 // ONE SURFACE, THREE CLIENTS. #137's resolution is that tab completion, history
 // search (F-32) and the autosuggestion candidate view are not three UIs but one
@@ -14,11 +15,10 @@
 //   THE STATE is in state.h, because A-1 says the state struct holds it and N-3
 //   compares it. `pager_state` is data with two helpers and no policy.
 //
-//   THE POLICY is here: what the grid looks like at a given width, which
-//   candidates the filter admits, where the selection goes, what an accepted
-//   candidate inserts, and F-30's decision. Pure functions of state - no
-//   terminal, no handle, no registry - so every rule below is testable by
-//   calling it.
+//   THE POLICY is here: what the grid looks like at a given width, where the
+//   selection goes, what an accepted candidate inserts, and F-30's decision.
+//   Pure functions of state - no terminal, no handle, no registry - so every
+//   rule below is testable by calling it.
 //
 //   THE PICTURE is here too, and it is A-6's "own internal surface, unexposed":
 //   `render_pager` mints a `surface` of its own and layout COPIES it below the
@@ -73,9 +73,9 @@ namespace lesh::leshper {
 // complete with `/` and stay open, files with a space").
 //
 // The `/` is here rather than in the candidate's own text so that ONE spelling
-// of a candidate exists: the filter matches what is shown, the pager inserts
-// what the kind says, and a completer cannot hand in a name that displays one
-// way and inserts another. "Stay open" is the completer's half - it re-runs
+// of a candidate exists: what is shown is what the completer compared against
+// the token, the pager inserts what the kind says, and a completer cannot hand
+// in a name that displays one way and inserts another. "Stay open" is the completer's half - it re-runs
 // itself after the accept - and this is the byte that makes re-running find a
 // directory rather than a prefix.
 [[nodiscard]] constexpr std::string_view pager_trailer(pager_kind kind) noexcept {
@@ -116,7 +116,7 @@ void pager_insertion(const pager_candidate& one, std::string& into);
 struct pager_grid {
 	// Columns of candidates across the screen, at least one.
 	std::uint16_t columns = 0;
-	// Rows the whole filtered set needs at this width.
+	// Rows the whole candidate set needs at this width.
 	std::uint16_t rows = 0;
 	// Rows this picture actually shows, `min(rows, budget)`.
 	std::uint16_t visible_rows = 0;
@@ -127,7 +127,7 @@ struct pager_grid {
 	// The first grid row shown: the state's `scroll_row`, clamped, and moved if
 	// it would have left the selection off screen.
 	std::uint16_t first_row = 0;
-	// Candidates the filter admits.
+	// Candidates in the list.
 	std::size_t count = 0;
 
 	[[nodiscard]] bool empty() const noexcept { return count == 0 || visible_rows == 0; }
@@ -220,16 +220,6 @@ struct pager_pens {
 // registry.cpp are one call each into here.
 // ---------------------------------------------------------------------------
 
-// Recomputes `matching` from `filter` and clamps the selection into it (F-29).
-//
-// A candidate matches when its text CONTAINS the filter, byte for byte. Case
-// sensitive, deliberately: a fold that is right for ASCII and wrong for
-// everything above it is the half-answer §9 refuses, and a real one is a
-// Unicode question no ticket has asked. Substring rather than prefix because
-// the filter is a search within a list the user is already looking at, not a
-// second prefix on the token being completed.
-void pager_refilter(pager_state& pager);
-
 // Moves the selection by `by`, WRAPPING at both ends. Wrapping is what makes
 // Tab a cycle rather than a walk that stops (menu completion's behaviour in
 // every shell that has it). No-op on an empty list.
@@ -240,11 +230,6 @@ void pager_move(pager_state& pager, std::int64_t by);
 // resize that shrank the window cannot leave the selection invisible.
 void pager_reveal(pager_state& pager, const pager_grid& grid);
 
-// Drops the last grapheme cluster of the filter (F-29's backspace) and
-// refilters. False - having changed nothing - when the filter was empty, which
-// is what lets the action close the pager instead.
-bool pager_filter_pop(pager_state& pager);
-
 // The selected candidate, or null when nothing is selected.
 [[nodiscard]] const pager_candidate* pager_selected(const pager_state& pager) noexcept;
 
@@ -252,7 +237,7 @@ bool pager_filter_pop(pager_state& pager);
 // F-30: the decision that happens BEFORE a pager opens.
 // ---------------------------------------------------------------------------
 
-// The longest common prefix of every matching candidate's text, on a grapheme
+// The longest common prefix of every candidate's text, on a grapheme
 // cluster boundary. Empty when the list is empty or the candidates share
 // nothing.
 //

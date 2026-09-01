@@ -150,18 +150,19 @@ public:
 	[[nodiscard]] const std::vector<entry>& entries() const noexcept { return _entries; }
 	[[nodiscard]] bool empty() const noexcept { return _entries.empty(); }
 
-	// STOPS LOOKUP, and stops the `self_insert` floor with it (F-29). An opaque
+	// STOPS LOOKUP, and stops the `self_insert` floor with it. An opaque
 	// keymap is the bottom of the stack for as long as it is pushed: nothing
 	// below it is consulted, and neither is the global floor - which is the whole
 	// of what the completion pager and vi command mode need. The pager routes
-	// unbound printables to its filter through `default_action`; vi command mode
-	// declares no default and so swallows them, which is what vi does.
+	// unbound printables through `default_action` (into the buffer, with a
+	// completion re-run, since #230); vi command mode declares no default and so
+	// swallows them, which is what vi does.
 	bool opaque = false;
 
 	// What an unmatched SINGLE key runs, if anything. Topmost declaring keymap
 	// wins. Deliberately not consulted for an unmatched multi-key sequence: a
-	// held prefix that went nowhere is a mistake, and feeding its last key to the
-	// pager's filter would type the `<C-x>` the user was in the middle of.
+	// held prefix that went nowhere is a mistake, and feeding its last key to
+	// the pager's default would type the `<C-x>` the user was in the middle of.
 	std::string default_action;
 
 	// F-40's mode indicator, empty when this keymap does not claim one.

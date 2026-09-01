@@ -2191,3 +2191,123 @@ TEST(UiPtyCompletion, TabPaintsTheCompletionMenu) {
 	EXPECT_TRUE(shell.wait_for_uncoloured("file_b.txt"))
 		<< "half a menu; saw: " << shell.seen();
 }
+
+// ---------------------------------------------------------------------------
+// #230: typing over the open menu edits the BUFFER, and the menu narrows
+// because the token grew. These three run the exact reported reproduction -
+// `cat al`, Tab, then a printable - against the real binary, because the
+// defect was invisible to every layer below the wire: the retired F-29 filter
+// narrowed the menu while the input line and the buffer still read `cat al`.
+//
+// HOW EACH HALF IS ASSERTED. The wire: a keystroke reaches the terminal as a
+// one-character diff, so `cat alp` is made contiguous by forcing one full
+// repaint with a resize - the report's own Ctrl-L check, in the one spelling
+// the harness can trigger - and everything painted after its first contiguous
+// appearance is the narrowed state, which is what makes "album.txt never
+// again" a sound assertion on an append-only wire. The buffer: by RUNNING it -
+// close the menu (Ctrl-G) or let a closed menu's Enter accept the line, and
+// only execution reads the buffer itself, so `cat: alp: No such file` is the
+// buffer speaking.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The reported reproduction's `$HOME`: two names agreeing on `al` and nothing
+// further, so Tab on `cat al` opens the menu rather than inserting (F-30).
+void make_al_files(const scratch_home& home) {
+	std::ofstream album{home.path() + "/album.txt"};
+	std::ofstream alpha{home.path() + "/alpha.txt"};
+}
+
+// Up to the open menu: prompt, `cd "$HOME"`, `cat al`, Tab, both names shown.
+[[nodiscard]] bool menu_is_open(shell_on_a_pty& shell) {
+	if (!shell.wait_for(kPrompt))
+		return false;
+	shell.type("cd \"$HOME\"\r");
+	if (!shell.wait_for(kPrompt, 2))
+		return false;
+	shell.type("cat al");
+	if (!shell.wait_for_uncoloured("cat al"))
+		return false;
+	shell.type("\t");
+	return shell.wait_for_uncoloured("album.txt") && shell.wait_for_uncoloured("alpha.txt");
+}
+
+} // namespace
+
+TEST(UiPtyCompletion, TypingOverTheMenuEditsTheBufferAndNarrowsTheMenu) {
+	const scratch_home home{kRc};
+	make_al_files(home);
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(menu_is_open(shell)) << "saw: " << shell.seen();
+
+	// The reported keystroke, then the report's own confirmation: a forced
+	// full repaint, which paints the input line contiguously.
+	shell.type("p");
+	shell.resize(100);
+	ASSERT_TRUE(shell.wait_for_uncoloured("cat alp"))
+		<< "the keystroke never reached the input line; saw: " << shell.seen();
+
+	// The narrowed menu, on everything from that repaint onwards: the frame
+	// paints top to bottom, so the menu follows the line - `alpha.txt` alone.
+	const std::string plain = shell.uncoloured();
+	const std::string_view tail =
+		std::string_view{plain}.substr(plain.find("cat alp"));
+	EXPECT_NE(tail.find("alpha.txt"), std::string_view::npos)
+		<< "the narrowed menu did not paint; saw: " << shell.seen();
+	EXPECT_EQ(tail.find("album.txt"), std::string_view::npos)
+		<< "the menu did not narrow to the grown token; saw: " << shell.seen();
+
+	// And the BUFFER is `cat alp` - Ctrl-G closes the menu, Enter runs the
+	// line, and only execution reads the buffer itself.
+	shell.type("\x07\r");
+	EXPECT_TRUE(shell.wait_for_uncoloured("alp: No such file"))
+		<< "the buffer did not hold `cat alp`; saw: " << shell.seen();
+}
+
+TEST(UiPtyCompletion, BackspaceOverTheMenuWidensItAndShortensTheBuffer) {
+	const scratch_home home{kRc};
+	make_al_files(home);
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(menu_is_open(shell)) << "saw: " << shell.seen();
+
+	shell.type("p");
+	shell.resize(100);
+	ASSERT_TRUE(shell.wait_for_uncoloured("cat alp")) << "saw: " << shell.seen();
+	const std::size_t album_paints = shell.count_of_uncoloured("album.txt");
+
+	// Backspace: an ordinary buffer edit, and the wider menu comes back -
+	// `album.txt` painted again, which it never is while the token is `alp`.
+	// The same full-repaint trick as above: the widening diff writes only
+	// `bum.txt` after the shared `al` the narrow menu already showed, so the
+	// name is made contiguous by one more resize.
+	shell.type("\x7f");
+	shell.resize(110);
+	EXPECT_TRUE(shell.wait_for_uncoloured("album.txt", album_paints + 1))
+		<< "the wider menu never returned; saw: " << shell.seen();
+
+	// The buffer shortened with it: the line that runs is `cat al`.
+	shell.type("\x07\r");
+	EXPECT_TRUE(shell.wait_for_uncoloured("cat: al: No such file"))
+		<< "the buffer did not hold `cat al`; saw: " << shell.seen();
+}
+
+TEST(UiPtyCompletion, APrintableMatchingNothingKeepsTheCharacterAndClosesTheMenu) {
+	const scratch_home home{kRc};
+	make_al_files(home);
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(menu_is_open(shell)) << "saw: " << shell.seen();
+
+	// `alz` matches nothing: the character stays, the menu CLOSES - so Enter,
+	// with no Ctrl-G first, must accept the LINE rather than a candidate. A
+	// pager left open (even empty) would swallow the Enter and nothing would
+	// run.
+	shell.type("z\r");
+	EXPECT_TRUE(shell.wait_for_uncoloured("alz: No such file"))
+		<< "the menu did not close, or the character never reached the buffer; saw: "
+		<< shell.seen();
+	EXPECT_TRUE(shell.wait_for(kPrompt, 3)) << "no prompt after the run; saw: " << shell.seen();
+}

@@ -906,7 +906,7 @@ int32_t lesh_pager_accept(lesh_editor* editor);
  * pressed twice means. */
 int32_t lesh_pager_close(lesh_editor* editor);
 
-/* Whether it is showing, how many candidates the filter admits, and which one is
+/* Whether it is showing, how many candidates it holds, and which one is
  * selected. Any out pointer may be NULL. */
 int32_t lesh_pager_status(lesh_editor* editor, int32_t* open_out, size_t* count_out,
                           size_t* selected_out);
@@ -927,14 +927,29 @@ int32_t lesh_pager_selected(lesh_editor* editor, char* out, size_t capacity,
  * when the pager is not showing. */
 int32_t lesh_pager_move(lesh_editor* editor, int64_t by, uint32_t axis);
 
-/* F-29: appends to the filter and narrows the list. The bytes are text the user
- * typed, routed here by the pager keymap's default action; they never reach the
- * buffer. */
-int32_t lesh_pager_filter_push(lesh_editor* editor, const char* bytes, size_t length);
+/* Shows the offered candidate set as a LIST, taking none of F-30's decision:
+ * a non-empty set opens the pager (selection at the first entry, keymap
+ * pushed), an empty one closes it. Same fill protocol as `lesh_pager_commit` -
+ * open, add, then this - and `commit` remains what a Tab-shaped client calls.
+ *
+ * WHY IT EXISTS (#230): a re-run under a TYPED character must add exactly the
+ * character the user typed. `commit` would take F-30's insert branch the
+ * moment the grown token became unambiguous, so typing `p` over a menu could
+ * write `alpha.txt ` into the buffer - text nobody typed. This verb is the
+ * refresh half of "typing narrows the menu because the token grew". */
+int32_t lesh_pager_show(lesh_editor* editor);
 
-/* Drops the filter's last grapheme cluster. LESH_ERR_NOTFOUND - having changed
- * nothing - when the filter was already empty, which is what lets a binding
- * close the pager on the backspace that would have emptied it. */
+/* RETIRED (#230, with F-29): the filter these two verbs fed no longer exists -
+ * a printable typed over an open pager edits the BUFFER through the ordinary
+ * `self_insert` floor and the completer re-runs over the grown token. The
+ * declarations stay because this boundary's growth rule is ADDITIVE ONLY
+ * (see the head of this file): removing an exported symbol would break any
+ * binding compiled against it, which is the same contract that keeps a
+ * constant's number. Both are no-ops answering LESH_ERR_NOTFOUND - the
+ * "nothing here changed" status each already had for an empty filter - so an
+ * old binding's backspace fallback (pop failed -> close) still closes, and an
+ * old filter push types nothing rather than half-working. */
+int32_t lesh_pager_filter_push(lesh_editor* editor, const char* bytes, size_t length);
 int32_t lesh_pager_filter_pop(lesh_editor* editor);
 
 /* ------------------------------------------------------------------------- */
