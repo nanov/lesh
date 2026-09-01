@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -96,17 +97,21 @@ public:
 	// user would reach for if a fiber stack ever turned out to be the wrong place
 	// to fork from.
 	explicit shell_on_a_pty(const scratch_home& home, const char* term = "xterm-256color",
-	                        const char* execution = nullptr) {
+	                        const char* execution = nullptr, unsigned short columns = 120,
+	                        unsigned short rows = 24) {
 		// A SIZE, EXPLICITLY. `openpty` with no winsize leaves the pty at 0x0 and
 		// the shell falls back to tty.h's 80x24 - which was fine while every
 		// expectation here was a ten-byte `lesh-test>`, and is not fine now that
 		// one of them is a full filesystem path (#157's native prompt). A prompt
 		// that wrapped would reach the wire with a line break through the middle of
 		// it and no exact match could find it. 24 rows, which is what the fallback
-		// gave, so nothing else in this file sees a different screen.
+		// gave, so nothing else in this file sees a different screen - except the
+		// test that ASKS for one: #231 is about the screen's last row, and the
+		// only way to put a prompt there deterministically is a screen small
+		// enough to fill.
 		struct winsize size{};
-		size.ws_col = 120;
-		size.ws_row = 24;
+		size.ws_col = columns;
+		size.ws_row = rows;
 		if (::openpty(&_master, &_slave, nullptr, nullptr, &size) != 0)
 			return;
 		const std::string home_path = home.path();
@@ -281,6 +286,26 @@ public:
 			}
 		}
 		return out;
+	}
+
+	// Reads for the whole `budget`, keeping whatever arrives (#231). No needle:
+	// the caller is about to REPLAY the wire on a model screen and wants the
+	// bytes, not a match in them - it polls its own predicate between drains.
+	void drain_for(std::chrono::milliseconds budget) {
+		const auto deadline = std::chrono::steady_clock::now() + budget;
+		while (std::chrono::steady_clock::now() < deadline) {
+			char chunk[512];
+			const ssize_t n = ::read(_master, chunk, sizeof(chunk));
+			if (n > 0) {
+				_seen.append(chunk, static_cast<std::size_t>(n));
+				continue;
+			}
+			if (n == 0)
+				break;  // the slave side is gone
+			if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+				break;
+			std::this_thread::sleep_for(std::chrono::milliseconds{5});
+		}
 	}
 
 	[[nodiscard]] std::size_t count_of_uncoloured(std::string_view needle) const {
@@ -2310,4 +2335,270 @@ TEST(UiPtyCompletion, APrintableMatchingNothingKeepsTheCharacterAndClosesTheMenu
 		<< "the menu did not close, or the character never reached the buffer; saw: "
 		<< shell.seen();
 	EXPECT_TRUE(shell.wait_for(kPrompt, 3)) << "no prompt after the run; saw: " << shell.seen();
+}
+
+// ---------------------------------------------------------------------------
+// #231: growth at the screen's last row. A frame that grows downward - a menu
+// opening under a prompt that sits on the bottom row - must scroll the screen
+// deliberately, frame and cursor together; ESC[B clamps there, and the menu
+// painted over the input line ("the menu appeared too high", "hides the whole
+// line"). The wire alone cannot say WHERE a byte landed, so this section owns
+// the one thing `after_the_last_erase` deliberately is not: a model screen
+// that replays the moves.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A model screen, replaying the wire the way a VT does: the blitter's floor
+// (`\r`, ESC[nA/B/C, ESC[K, ESC[J, SGR - dropped - and `\n`, #231's one
+// addition), plus autowrap with pending-wrap semantics and the scroll, because
+// the scroll is the entire question this section asks. ESC[B clamps at the
+// bottom row and `\n` scrolls there - the distinction under test.
+class replayed_screen {
+public:
+	replayed_screen(std::string_view wire, std::uint16_t columns, std::uint16_t rows)
+	    : _columns(columns), _rows(rows),
+	      _cells(static_cast<std::size_t>(columns) * rows, ' ') {
+		feed(wire);
+	}
+
+	// The row's text, trailing blanks trimmed.
+	[[nodiscard]] std::string row(std::uint16_t at) const {
+		std::string text{&_cells[static_cast<std::size_t>(at) * _columns], _columns};
+		while (!text.empty() && text.back() == ' ')
+			text.pop_back();
+		return text;
+	}
+
+	// The first row holding `needle`, or -1.
+	[[nodiscard]] int row_holding(std::string_view needle) const {
+		for (std::uint16_t at = 0; at < _rows; ++at)
+			if (row(at).find(needle) != std::string::npos)
+				return at;
+		return -1;
+	}
+
+	[[nodiscard]] std::uint16_t cursor_row() const noexcept { return _row; }
+	[[nodiscard]] std::uint16_t cursor_column() const noexcept { return _column; }
+
+	// Every row on one line - the failure message a geometry assertion owes.
+	[[nodiscard]] std::string dump() const {
+		std::string out;
+		for (std::uint16_t at = 0; at < _rows; ++at) {
+			out += "[" + row(at) + "]";
+		}
+		return out;
+	}
+
+private:
+	[[nodiscard]] char& cell(std::uint16_t row_at, std::uint16_t column_at) {
+		return _cells[static_cast<std::size_t>(row_at) * _columns + column_at];
+	}
+
+	void scroll() {
+		std::copy(_cells.begin() + _columns, _cells.end(), _cells.begin());
+		std::fill(_cells.end() - _columns, _cells.end(), ' ');
+	}
+
+	// LF and the spent wrap share this: down one row, scrolling on the last.
+	void down_or_scroll() {
+		if (_row + 1 == _rows)
+			scroll();
+		else
+			++_row;
+	}
+
+	void put(char glyph) {
+		if (_pending_wrap) {
+			down_or_scroll();
+			_column = 0;
+			_pending_wrap = false;
+		}
+		cell(_row, _column) = glyph;
+		if (_column + 1 == _columns)
+			_pending_wrap = true;  // the cursor holds the last column (DECAWM)
+		else
+			++_column;
+	}
+
+	void csi(char final, unsigned count, bool counted) {
+		const unsigned n = counted ? (count == 0 ? 1 : count) : 1;
+		switch (final) {
+			case 'A':
+				_row = n >= _row ? 0 : static_cast<std::uint16_t>(_row - n);
+				_pending_wrap = false;
+				break;
+			case 'B':
+				// THE CLAMP, deliberately: xterm's CUD stops at the bottom
+				// margin. This is the byte's real behaviour and the reason the
+				// defect painted where it did.
+				_row = static_cast<std::uint16_t>(
+					std::min<unsigned>(_row + n, _rows > 0 ? _rows - 1u : 0u));
+				_pending_wrap = false;
+				break;
+			case 'C':
+				_column = static_cast<std::uint16_t>(
+					std::min<unsigned>(_column + n, _columns > 0 ? _columns - 1u : 0u));
+				_pending_wrap = false;
+				break;
+			case 'D':
+				_column = n >= _column ? 0 : static_cast<std::uint16_t>(_column - n);
+				_pending_wrap = false;
+				break;
+			case 'K':
+				for (std::uint16_t at = _column; at < _columns; ++at)
+					cell(_row, at) = ' ';
+				break;
+			case 'J':
+				for (std::uint16_t at = _column; at < _columns; ++at)
+					cell(_row, at) = ' ';
+				for (std::uint16_t below = static_cast<std::uint16_t>(_row + 1);
+				     below < _rows; ++below)
+					for (std::uint16_t at = 0; at < _columns; ++at)
+						cell(below, at) = ' ';
+				break;
+			default:
+				break;  // SGR, visibility, bracketed paste: no cell moves
+		}
+	}
+
+	void feed(std::string_view wire) {
+		for (std::size_t at = 0; at < wire.size(); ++at) {
+			const char byte = wire[at];
+			if (byte == '\r') {
+				_column = 0;
+				_pending_wrap = false;
+				continue;
+			}
+			if (byte == '\n') {
+				down_or_scroll();
+				_pending_wrap = false;
+				continue;
+			}
+			if (byte == '\b') {
+				if (_column > 0)
+					--_column;
+				_pending_wrap = false;
+				continue;
+			}
+			if (byte == '\a' || byte == '\t')
+				continue;
+			if (byte != '\x1b') {
+				if (static_cast<unsigned char>(byte) >= 0x20)
+					put(byte);
+				continue;
+			}
+			if (at + 1 >= wire.size())
+				break;
+			const char kind = wire[at + 1];
+			if (kind == '[') {
+				at += 2;
+				unsigned count = 0;
+				bool counted = false;
+				while (at < wire.size() && !(wire[at] >= '@' && wire[at] <= '~')) {
+					if (wire[at] >= '0' && wire[at] <= '9') {
+						count = count * 10 + static_cast<unsigned>(wire[at] - '0');
+						counted = true;
+					}
+					++at;
+				}
+				if (at < wire.size())
+					csi(wire[at], count, counted);
+			} else if (kind == ']') {
+				at += 2;
+				while (at < wire.size() && wire[at] != '\a')
+					++at;
+			} else {
+				++at;
+			}
+		}
+	}
+
+	std::uint16_t _columns;
+	std::uint16_t _rows;
+	std::vector<char> _cells;
+	std::uint16_t _row = 0;
+	std::uint16_t _column = 0;
+	bool _pending_wrap = false;
+};
+
+// Replays the wire every drain until the screen satisfies `settled`, or the
+// budget runs out. Predicate-shaped because a frame arrives in chunks: a
+// needle can be on screen while the trailing cursor move is still in flight,
+// and the assertions below are about geometry, cursor included.
+template <typename Predicate>
+[[nodiscard]] bool screen_reaches(shell_on_a_pty& shell, std::uint16_t columns,
+                                  std::uint16_t rows, Predicate settled,
+                                  std::chrono::milliseconds budget =
+                                      std::chrono::seconds{10}) {
+	const auto deadline = std::chrono::steady_clock::now() + budget;
+	while (true) {
+		if (settled(replayed_screen{shell.seen(), columns, rows}))
+			return true;
+		if (std::chrono::steady_clock::now() >= deadline)
+			return false;
+		shell.drain_for(std::chrono::milliseconds{25});
+	}
+}
+
+} // namespace
+
+TEST(UiPtyCompletion, AMenuOpeningOnTheScreensLastRowScrollsInsteadOfClimbing) {
+	// The reproduction, exactly as reported: a 6x40 screen, filler output until
+	// the prompt sits on the LAST row, then Tab over two candidates. The menu
+	// needs a row the screen does not have below the prompt, so the paint must
+	// scroll - one row, everything up together - and with the stale-origin
+	// defect it did not: ESC[B clamped on the bottom row, the menu painted OVER
+	// the input line, and the walk back up landed one row too high.
+	const scratch_home home{kRc};
+	make_al_files(home);
+	shell_on_a_pty shell{home, "xterm-256color", nullptr, 40, 6};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
+
+	shell.type("cd \"$HOME\"\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
+
+	// Seven lines on a six-row screen: wherever the prompt was, it is on the
+	// last row afterwards.
+	shell.type("printf 'f%s\\n' 1 2 3 4 5 6 7\r");
+	ASSERT_TRUE(shell.wait_for_uncoloured("f7")) << "saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << "saw: " << shell.seen();
+
+	shell.type("cat al");
+	// The PRECONDITION, asserted rather than assumed: the input line is on the
+	// screen's last row, or this test is not testing #231.
+	ASSERT_TRUE(screen_reaches(shell, 40, 6, [](const replayed_screen& screen) {
+		return screen.row_holding("lesh-test>cat al") == 5;
+	})) << "the prompt never reached the last row; screen: "
+	    << replayed_screen{shell.seen(), 40, 6}.dump();
+
+	// Tab. The frame grows by one row at the bottom of the screen.
+	shell.type("\t");
+	const auto menu_below_the_line = [](const replayed_screen& screen) {
+		return screen.row_holding("lesh-test>cat al") == 4
+		    && screen.row_holding("album.txt") == 5 && screen.row_holding("alpha.txt") == 5
+		    && screen.cursor_row() == 4 && screen.cursor_column() == 16;
+	};
+	EXPECT_TRUE(screen_reaches(shell, 40, 6, menu_below_the_line))
+		<< "the input line did not survive the menu opening on the last row; screen: "
+		<< replayed_screen{shell.seen(), 40, 6}.dump();
+	// The scroll was exactly one row: the filler above moved up with the frame,
+	// nothing above the prompt was painted over.
+	EXPECT_EQ((replayed_screen{shell.seen(), 40, 6}.row_holding("f7")), 3)
+		<< "screen: " << replayed_screen{shell.seen(), 40, 6}.dump();
+
+	// THE FOLLOWING REPAINT TARGETS THE RIGHT ROW: narrow the menu with a
+	// keystroke. The diff is computed against the scrolled frame, so the edit
+	// lands on the input line and the menu narrows in place - a stale origin
+	// would put either one a row too high.
+	shell.type("p");
+	const auto narrowed_in_place = [](const replayed_screen& screen) {
+		return screen.row(4).find("lesh-test>cat alp") != std::string::npos
+		    && screen.row_holding("alpha.txt") == 5 && screen.row_holding("album.txt") == -1
+		    && screen.cursor_row() == 4 && screen.cursor_column() == 17;
+	};
+	EXPECT_TRUE(screen_reaches(shell, 40, 6, narrowed_in_place))
+		<< "the repaint after the scroll missed its row; screen: "
+		<< replayed_screen{shell.seen(), 40, 6}.dump();
 }
