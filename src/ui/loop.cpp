@@ -1590,6 +1590,38 @@ std::size_t event_loop::reactor_superseded_sends(std::string_view reactor) const
 // Rendering
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// THE DEMO'S PRODUCER (#232), and a stand-in ON PURPOSE. A real producer is a
+// reactor that computes a description asynchronously and hands it down the way
+// the highlighter hands spans; none exists yet, and the ticket's whole point
+// is to judge the MECHANISM - `layout_input::overlay` and its placement rule -
+// before designing one. So the trigger is hard-coded and this function is the
+// single thing a real producer replaces: when the word under the cursor is
+// exactly `mitko` it answers `is the best` and sets `anchor` to the word's
+// first byte; anything else answers empty, which is layout's "no overlay"
+// exactly. A "word" here is the run of non-blank bytes around the cursor -
+// the demo needs no more, and a real producer brings its own tokenizer.
+// String views in, a literal out, no allocation: this runs on every repaint.
+[[nodiscard]] std::string_view demo_overlay_text(std::string_view buffer, std::size_t cursor,
+                                                 std::size_t& anchor) {
+	const auto is_blank = [](char byte) {
+		return byte == ' ' || byte == '\t' || byte == '\n';
+	};
+	std::size_t begin = std::min(cursor, buffer.size());
+	while (begin > 0 && !is_blank(buffer[begin - 1]))
+		--begin;
+	std::size_t end = std::min(cursor, buffer.size());
+	while (end < buffer.size() && !is_blank(buffer[end]))
+		++end;
+	if (buffer.substr(begin, end - begin) != "mitko")
+		return {};
+	anchor = begin;
+	return "is the best";
+}
+
+} // namespace
+
 void event_loop::render() {
 	if (_state.columns == 0 || _state.rows == 0) {
 		// "There is no honest picture of a screen whose size is unknown"
@@ -1657,6 +1689,26 @@ void event_loop::render() {
 		};
 		in.file_colors = &file_palette::resolve(shell_var("LS_COLORS"), shell_var("LSCOLORS"),
 		                                        shell_var("TERM"), shell_var("COLORTERM"));
+	}
+
+	// THE DEMO OVERLAY (#232), filled the way #229's palette is: the host
+	// computes a thing per paint and hands it down borrowed. The trigger is
+	// `demo_overlay_text` above - hard-coded, and the one thing a real
+	// producer replaces. THE PEN IS THE TERMINAL'S DEFAULT, on purpose: the
+	// box's dim border (layout derives it from this pen) now does the
+	// delimiting that reverse video did when the overlay was one bare row,
+	// and reverse was retired WITH the bare row - the pager's selection bar
+	// wears reverse, and a box wearing it too would read as something
+	// selected, which an unsolicited annotation is not. Default text inside
+	// a dim frame is readable on every terminal, needs no theme and no
+	// ticket.
+	std::size_t overlay_anchor = 0;
+	const std::string_view overlay_text =
+		demo_overlay_text(in.buffer, in.cursor.byte_offset(), overlay_anchor);
+	if (!overlay_text.empty()) {
+		in.overlay.text = overlay_text;
+		in.overlay.anchor = overlay_anchor;
+		in.overlay.pen = leshper::style{};
 	}
 
 	leshper::layout desired = lay_out(_pool, in);
