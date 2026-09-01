@@ -97,7 +97,14 @@ namespace lesh::args {
 // may be attached (`-dX`) or separate (`-d X`), and a row does not get to
 // choose - both spellings are accepted, which is half of what the hand-rolled
 // loops disagreed about.
-enum class arg : std::uint8_t { none, required };
+//
+// `optional` IS getopt_long's optional_argument, WHOLE (#224): the argument
+// arrives only attached with `=` (`--color=auto`), and a bare `--color` NEVER
+// consumes the next word - it means the value the row baked for that spelling,
+// which is how coreutils' `--color` is `--color=always` while `ls --color x`
+// still lists `x`. A greedy variant that read the next word would turn every
+// operand after the option into a WHEN nobody typed.
+enum class arg : std::uint8_t { none, required, optional };
 
 // How a row writes its bound field. This enumerates the SETTERS, not the
 // features: `-L`/`-P` mode groups, `-vvv` counters, `set -o name` sub-options
@@ -414,12 +421,14 @@ void malformed_option_spec_too_many_companions();
 void malformed_option_spec_word_writes_a_different_type();
 void malformed_option_spec_count_grammar_on_a_row_that_is_not_a_count();
 void malformed_option_spec_alias_without_a_long_name();
+void malformed_option_spec_optional_argument_without_words();
 
 // HOW MANY FIELDS ONE ROW MAY WRITE BESIDES ITS OWN. See `also()` below for the
 // argument; the count has grown a fact at a time because `ls --zero` keeps
 // being the widest option anyone ships - three facts at #219, four at #222,
+// five at #224 (coreutils' ZERO_OPTION also writes `print_with_color = false`),
 // each a mode-group store a later option must still overwrite on its own.
-inline constexpr std::size_t MAX_COMPANIONS = 3;
+inline constexpr std::size_t MAX_COMPANIONS = 4;
 
 // One entry of a spec, already erased: the letter, the optional long name, a
 // projection to the bound field, and how to write it. Declaring a row and
@@ -542,6 +551,32 @@ struct option {
 			set = setter::set_enum_value;
 			bake(v);
 		}
+	}
+
+	// `option{'\0', "color", field<&o::color>, from_words(kWhenWords), when::always}`
+	// - a WORD row whose option-argument is OPTIONAL (#224). `--color=WORD` goes
+	// through the word table like any store_word row; a bare `--color` writes the
+	// fifth argument's value - baked here exactly as set_enum_value bakes one -
+	// and consumes nothing else. See `arg::optional` for why bare never reads the
+	// next word. The bare value is checked against the field's type the same way
+	// every word in the table is.
+	template <auto Member, class V>
+	consteval option(char l, const char* long_name, binding<Member>, words_t w, V bare)
+		: letter{l}, name{long_name}, at{&binding<Member>::at},
+		  bound_to{&detail::key<typename binding<Member>::klass>} {
+		using field_type = typename binding<Member>::type;
+		static_assert(std::is_same_v<V, field_type>,
+		              "the bare spelling's value must have the bound field's own type");
+		width = static_cast<std::uint8_t>(sizeof(field_type));
+		takes = arg::optional;
+		placeholder = w.placeholder;
+		set = setter::store_word;
+		choices = w.items;
+		choice_count = static_cast<std::uint8_t>(w.count);
+		for (std::size_t i = 0; i < w.count; ++i)
+			if (w.items[i].type != &detail::key<field_type>)
+				malformed_option_spec_word_writes_a_different_type();
+		bake(bare);
 	}
 
 	// The help text, so the declaration reads as one expression:
@@ -768,13 +803,20 @@ consteval void validate(const std::array<option, N>& rows) {
 			if (rows[i].also_bound_to[c] != &key<T>)
 				malformed_option_spec_companion_binds_a_different_struct();
 		// The setter and the grammar have to agree, or a row would silently
-		// read an argument it never stores, or store one it never read.
-		const bool wants_argument =
-				rows[i].set == setter::store_view || rows[i].set == setter::store_integral ||
-				rows[i].set == setter::store_count || rows[i].set == setter::store_word ||
-				rows[i].set == setter::push_view;
-		if (wants_argument != (rows[i].takes == arg::required))
-			malformed_option_spec_setter_disagrees_with_option_argument();
+		// read an argument it never stores, or store one it never read. An
+		// OPTIONAL argument is store_word's alone: a bare spelling needs baked
+		// bytes to write, and only the word constructor above bakes them.
+		if (rows[i].takes == arg::optional) {
+			if (rows[i].set != setter::store_word)
+				malformed_option_spec_optional_argument_without_words();
+		} else {
+			const bool wants_argument =
+					rows[i].set == setter::store_view || rows[i].set == setter::store_integral ||
+					rows[i].set == setter::store_count || rows[i].set == setter::store_word ||
+					rows[i].set == setter::push_view;
+			if (wants_argument != (rows[i].takes == arg::required))
+				malformed_option_spec_setter_disagrees_with_option_argument();
+		}
 		// A grammar nothing reads is a grammar the reader will believe.
 		if (rows[i].counts != count_spec{} && rows[i].set != setter::store_count)
 			malformed_option_spec_count_grammar_on_a_row_that_is_not_a_count();
@@ -910,7 +952,7 @@ struct step {
 	if (i == rows.size())
 		return step{step_kind::failed, 0, false, nullptr, {error_kind::unknown_option, '\0'}};
 
-	if (rows[i].takes != arg::required) {
+	if (rows[i].takes == arg::none) {
 		// `--verbose=3` on a row that takes nothing: the value has nowhere to go,
 		// and silently dropping it is how a script gets a wrong answer.
 		if (equals != std::string_view::npos)
@@ -923,6 +965,12 @@ struct step {
 	const char* argument = nullptr;
 	if (equals != std::string_view::npos) {
 		argument = c.argv[c.word] + 2 + equals + 1;
+	} else if (rows[i].takes == arg::optional) {
+		// A bare `--color`: matched with NO argument, and the next word stays an
+		// operand - getopt_long's optional_argument, see `arg::optional`. The
+		// setter reads the null and writes the row's baked bare value.
+		++c.word;
+		return step{step_kind::matched, i, false, nullptr, {}};
 	} else if (c.argv[c.word + 1] != nullptr) {
 		argument = c.argv[++c.word];
 	} else {
@@ -1249,6 +1297,23 @@ constexpr bool a_long_name_matches_where_a_row_declares_one() {
 	       run(unknown).err == error{error_kind::unknown_option, '\0'};
 }
 
+constexpr bool an_optional_argument_never_consumes_the_next_word() {
+	// `ls --color x` lists `x`; `ls --color=never x` too; a bare `--color` as the
+	// last word is complete. getopt_long's optional_argument - see arg::optional.
+	static constexpr std::array<word_choice, 2> kWords{{
+		word("always", mode::physical),
+		word("never", mode::logical),
+	}};
+	static constexpr auto kOpt = spec<opts>(
+		option{'\0', "color", field<&opts::m>, from_words(kWords), mode::physical});
+	char a0[] = "ls", a1[] = "--color", a2[] = "x", *bare[] = {a0, a1, a2, nullptr};
+	char b0[] = "ls", b1[] = "--color=never", b2[] = "x", *given[] = {b0, b1, b2, nullptr};
+	char c0[] = "ls", c1[] = "--color", *last[] = {c0, c1, nullptr};
+	return !scan(kOpt.view(), bare).err && scan(kOpt.view(), bare).rest == bare + 2 &&
+	       !scan(kOpt.view(), given).err && scan(kOpt.view(), given).rest == given + 2 &&
+	       !scan(kOpt.view(), last).err && scan(kOpt.view(), last).rest == last + 2;
+}
+
 constexpr bool a_second_long_name_reaches_the_same_row() {
 	// `head --quiet` and `head --silent` in one row - see also_named(). The alias
 	// is a spelling of the option, so it takes its option-argument the same way and
@@ -1264,6 +1329,8 @@ constexpr bool a_second_long_name_reaches_the_same_row() {
 
 static_assert(operands_begin_after_a_cluster(), "XBD 12.2 Guideline 5: options may cluster");
 static_assert(a_long_name_matches_where_a_row_declares_one(), "and only where one is declared");
+static_assert(an_optional_argument_never_consumes_the_next_word(),
+              "getopt_long's optional_argument: bare --color leaves the operands alone");
 static_assert(a_second_long_name_reaches_the_same_row(), "--quiet and --silent are one row");
 static_assert(an_attached_option_argument_is_consumed(), "Guideline 7: -dX");
 static_assert(a_separate_option_argument_is_consumed(), "Guideline 7: -d X");

@@ -96,8 +96,9 @@ target_compile_definitions(lesh_options INTERFACE
 # lives in src/leshnici/coreutils/flavor.h on compiler predefines, so a build
 # configured without a preset - or with none of this file at all, as in an IDE's
 # quick syntax check - still answers correctly. Set gnu or bsd only to build the
-# OTHER platform's ls on this one. Today the constant selects the tty quoting
-# default (#222); ticket 6/7 (#224) adds -G itself on the same constant.
+# OTHER platform's ls on this one. The constant selects the tty quoting
+# default (#222) and, since #224, `-G` itself: gnu makes it --no-group,
+# bsd makes it --color=auto, and `ls`'s usage line says which one was built.
 # ---------------------------------------------------------------------------
 set(LESH_LS_G_FLAVOR "" CACHE STRING
 	"Override ls's -G flavour: gnu or bsd (empty: the host platform decides)")
