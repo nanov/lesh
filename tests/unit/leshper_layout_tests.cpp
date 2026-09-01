@@ -1045,10 +1045,15 @@ TEST(LeshperLayout, TheWidthInvariantSurvivesEveryEscapeForm) {
 }
 
 // ---------------------------------------------------------------------------
-// The overlay (#232): one floating row, anchored to a buffer offset, painted
-// OVER the composed cells. Every test compares against the same layout WITHOUT
-// the overlay, because the two hard rules are subtractions: the cursor must
-// not move, and the line's own text must not reflow.
+// The overlay (#232): one line of text in a three-row bordered box, anchored
+// to a buffer offset, painted OVER the composed cells. Every test compares
+// against the same layout WITHOUT the overlay, because the two hard rules are
+// subtractions: the cursor must not move, and the line's own text must not
+// reflow. The box for `is the best` (text width 11, inner width 13):
+//
+//     ╭─────────────╮
+//     │ is the best │
+//     ╰─────────────╯
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -1056,13 +1061,15 @@ namespace {
 layout_input with_overlay(layout_input in, std::string_view text, std::size_t anchor) {
 	in.overlay.text = text;
 	in.overlay.anchor = anchor;
-	in.overlay.pen = style{color::of_default(), color::of_default(), attribute::reverse};
+	// The default pen, as the demo host passes it: the assertions below then
+	// see the border's `dim` as pure derivation, not as something smuggled in.
+	in.overlay.pen = style{};
 	return in;
 }
 
 } // namespace
 
-TEST(LeshperLayoutOverlay, BelowInTheOrdinaryCaseGrowsTheSurfaceByOneRow) {
+TEST(LeshperLayoutOverlay, BelowInTheOrdinaryCaseGrowsTheSurfaceByThreeRows) {
 	cluster_pool pool;
 	layout_input in = sized(20, 6);
 	in.prompt = "$ ";
@@ -1072,15 +1079,20 @@ TEST(LeshperLayoutOverlay, BelowInTheOrdinaryCaseGrowsTheSurfaceByOneRow) {
 	const layout plain = lay_out(pool, in);
 	const layout made = lay_out(pool, with_overlay(in, "is the best", 0));
 
-	// One new row below, exactly as the pager's rows grow downward; the edit
-	// line itself is byte-identical.
-	ASSERT_EQ(made.screen.rows(), 2);
+	// Three new rows below - the whole box - exactly as the pager's rows grow
+	// downward; the edit line itself is byte-identical.
+	ASSERT_EQ(made.screen.rows(), 4);
 	EXPECT_EQ(glyphs_of(pool, made.screen, 0), padded("$ mitko", 20));
 	// Anchored at the word's own column: offset 0 lands after the two-column
 	// prompt.
-	EXPECT_EQ(glyphs_of(pool, made.screen, 1), padded("  is the best", 20));
-	EXPECT_EQ(made.screen.at(1, 2).pen.attrs, attribute::reverse);
-	EXPECT_EQ(made.screen.at(1, 0), blank_cell) << "the grown row starts blank";
+	EXPECT_EQ(glyphs_of(pool, made.screen, 1), padded("  ╭─────────────╮", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 2), padded("  │ is the best │", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 3), padded("  ╰─────────────╯", 20));
+	// The border is the text's pen dimmed; the text is the pen as given.
+	EXPECT_EQ(made.screen.at(1, 2).pen.attrs, attribute::dim);
+	EXPECT_EQ(made.screen.at(2, 2).pen.attrs, attribute::dim);
+	EXPECT_EQ(made.screen.at(2, 4).pen.attrs, attribute::none);
+	EXPECT_EQ(made.screen.at(1, 0), blank_cell) << "the grown rows start blank";
 
 	// THE cursor rule: drawn or not, the cursor is the same cell.
 	EXPECT_EQ(made.cursor_row, plain.cursor_row);
@@ -1088,7 +1100,7 @@ TEST(LeshperLayoutOverlay, BelowInTheOrdinaryCaseGrowsTheSurfaceByOneRow) {
 	EXPECT_TRUE(made.screen.cursor() == plain.screen.cursor());
 }
 
-TEST(LeshperLayoutOverlay, BelowPaintsOverAnExistingRowWithoutReflowingIt) {
+TEST(LeshperLayoutOverlay, BelowPaintsOverAnExistingRowAndGrowsOnlyTheMissingOnes) {
 	cluster_pool pool;
 	layout_input in = sized(20, 6);
 	in.prompt = "$ ";
@@ -1100,36 +1112,41 @@ TEST(LeshperLayoutOverlay, BelowPaintsOverAnExistingRowWithoutReflowingIt) {
 	ASSERT_EQ(glyphs_of(pool, plain.screen, 1), padded("secondsecondsecond", 20));
 
 	const layout made = lay_out(pool, with_overlay(in, "is the best", 0));
-	// The row below the anchor already exists, so the surface does NOT grow -
-	// the overlay paints over the composed cells and the untouched cells keep
-	// the second line's own text. An overlay, not a reflow.
-	ASSERT_EQ(made.screen.rows(), 2);
+	// The row below the anchor already exists: the box's top rule paints over
+	// its composed cells - the untouched cells keep the second line's own
+	// text, an overlay and not a reflow - and only the two rows the screen
+	// does not show yet are grown.
+	ASSERT_EQ(made.screen.rows(), 4);
 	EXPECT_EQ(glyphs_of(pool, made.screen, 0), padded("$ mitko", 20));
-	EXPECT_EQ(glyphs_of(pool, made.screen, 1), padded("seis the bestecond", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 1), padded("se╭─────────────╮d", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 2), padded("  │ is the best │", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 3), padded("  ╰─────────────╯", 20));
 
 	EXPECT_EQ(made.cursor_row, plain.cursor_row);
 	EXPECT_EQ(made.cursor_column, plain.cursor_column);
 	EXPECT_TRUE(made.screen.cursor() == plain.screen.cursor());
 }
 
-TEST(LeshperLayoutOverlay, AboveWhenThereIsNoRoomBelowAndARowOfOursIsThere) {
+TEST(LeshperLayoutOverlay, AboveWhenThereIsNoRoomBelowAndThreeRowsOfOursAreThere) {
 	cluster_pool pool;
-	// Two terminal rows, both used: below the anchor is off the screen, and
-	// the anchor's own row is not row zero - the multi-line buffer means the
-	// row above is OURS, which is the one licence for above-placement.
-	layout_input in = sized(20, 2);
+	// Four terminal rows, all used: below the anchor the box would outgrow the
+	// screen, and the anchor's row is the fourth - the multi-line buffer means
+	// the three rows above are OURS, which is the licence for above-placement.
+	layout_input in = sized(20, 4);
 	in.prompt = "$ ";
-	in.buffer = "a\nmitko";
-	in.cursor = at(7);
+	in.buffer = "a\nb\nc\nmitko";
+	in.cursor = at(11);
 
 	const layout plain = lay_out(pool, in);
-	ASSERT_EQ(plain.screen.rows(), 2);
+	ASSERT_EQ(plain.screen.rows(), 4);
 	ASSERT_EQ(glyphs_of(pool, plain.screen, 0), padded("$ a", 20));
 
-	const layout made = lay_out(pool, with_overlay(in, "is the best", 2));
-	ASSERT_EQ(made.screen.rows(), 2);
-	EXPECT_EQ(glyphs_of(pool, made.screen, 0), padded("is the best", 20));
-	EXPECT_EQ(glyphs_of(pool, made.screen, 1), padded("mitko", 20));
+	const layout made = lay_out(pool, with_overlay(in, "is the best", 6));
+	ASSERT_EQ(made.screen.rows(), 4);
+	EXPECT_EQ(glyphs_of(pool, made.screen, 0), padded("╭─────────────╮", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 1), padded("│ is the best │", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 2), padded("╰─────────────╯", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 3), padded("mitko", 20));
 
 	EXPECT_EQ(made.cursor_row, plain.cursor_row);
 	EXPECT_EQ(made.cursor_column, plain.cursor_column);
@@ -1149,25 +1166,38 @@ TEST(LeshperLayoutOverlay, NothingWhenNeitherSideFits) {
 	const layout plain = lay_out(pool, in);
 	const layout made = lay_out(pool, with_overlay(in, "is the best", 0));
 	EXPECT_TRUE(made == plain);
+
+	// And a terminal too short for the BOX at all - three rows, one of them
+	// ours: two would fit below, not three, and there is nothing above. The
+	// bare row of the first cut would have fit; the box does not, and the
+	// answer stays nothing rather than a border with no room to be one.
+	layout_input three = sized(20, 3);
+	three.prompt = "$ ";
+	three.buffer = "mitko";
+	three.cursor = at(5);
+	const layout short_plain = lay_out(pool, three);
+	const layout short_made = lay_out(pool, with_overlay(three, "is the best", 0));
+	EXPECT_TRUE(short_made == short_plain);
 }
 
 TEST(LeshperLayoutOverlay, TheRightEdgeShiftsTheBoxLeftRatherThanClipping) {
 	cluster_pool pool;
-	layout_input in = sized(12, 4);
+	layout_input in = sized(20, 6);
 	in.prompt = "1234567890";
 	in.buffer = "mitko";
 	in.cursor = at(5);
 
 	const layout plain = lay_out(pool, in);
-	ASSERT_EQ(plain.screen.rows(), 2) << "the buffer wraps at twelve columns";
-	ASSERT_EQ(glyphs_of(pool, plain.screen, 1), padded("tko", 12));
+	ASSERT_EQ(plain.screen.rows(), 1);
 
-	// The anchor's column is 10 and the box is eleven wide: it starts at
-	// column 1 so it ends exactly at the right edge, painting over the wrapped
-	// row's cells.
+	// The anchor's column is 10 and the box is fifteen wide - borders and
+	// padding included in the clamp: it starts at column 5 so it ends exactly
+	// at the right edge.
 	const layout made = lay_out(pool, with_overlay(in, "is the best", 0));
-	ASSERT_EQ(made.screen.rows(), 2);
-	EXPECT_EQ(glyphs_of(pool, made.screen, 1), "tis the best");
+	ASSERT_EQ(made.screen.rows(), 4);
+	EXPECT_EQ(glyphs_of(pool, made.screen, 1), padded("     ╭─────────────╮", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 2), padded("     │ is the best │", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 3), padded("     ╰─────────────╯", 20));
 
 	EXPECT_EQ(made.cursor_row, plain.cursor_row);
 	EXPECT_EQ(made.cursor_column, plain.cursor_column);
@@ -1176,17 +1206,20 @@ TEST(LeshperLayoutOverlay, TheRightEdgeShiftsTheBoxLeftRatherThanClipping) {
 
 TEST(LeshperLayoutOverlay, ABoxWiderThanTheTerminalStartsAtZeroAndClips) {
 	cluster_pool pool;
-	layout_input in = sized(8, 4);
+	layout_input in = sized(8, 6);
 	in.prompt = "$ ";
 	in.buffer = "mitko";
 	in.cursor = at(5);
 
 	const layout plain = lay_out(pool, in);
 	const layout made = lay_out(pool, with_overlay(in, "is the best", 0));
-	ASSERT_EQ(made.screen.rows(), 2);
-	// Clamped to column zero - never before it - and `write` clips the rest at
-	// the edge, which is its own contract.
-	EXPECT_EQ(glyphs_of(pool, made.screen, 1), "is the b");
+	ASSERT_EQ(made.screen.rows(), 4);
+	// Clamped to column zero - never before it - and the rest clips at the
+	// edge, which is `write`'s own contract: the right border is simply not
+	// painted, exactly as the tail of any clipped run is not.
+	EXPECT_EQ(glyphs_of(pool, made.screen, 1), "╭───────");
+	EXPECT_EQ(glyphs_of(pool, made.screen, 2), "│ is the");
+	EXPECT_EQ(glyphs_of(pool, made.screen, 3), "╰───────");
 
 	EXPECT_EQ(made.cursor_row, plain.cursor_row);
 	EXPECT_EQ(made.cursor_column, plain.cursor_column);

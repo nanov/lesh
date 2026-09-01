@@ -2386,13 +2386,16 @@ class replayed_screen {
 public:
 	replayed_screen(std::string_view wire, std::uint16_t columns, std::uint16_t rows)
 	    : _columns(columns), _rows(rows),
-	      _cells(static_cast<std::size_t>(columns) * rows, ' ') {
+	      _cells(static_cast<std::size_t>(columns) * rows, " ") {
 		feed(wire);
 	}
 
-	// The row's text, trailing blanks trimmed.
+	// The row's text, trailing blanks trimmed. A cell holds a whole UTF-8
+	// sequence, so a box-drawing glyph is one column here as it is on a VT.
 	[[nodiscard]] std::string row(std::uint16_t at) const {
-		std::string text{&_cells[static_cast<std::size_t>(at) * _columns], _columns};
+		std::string text;
+		for (std::uint16_t column = 0; column < _columns; ++column)
+			text += _cells[static_cast<std::size_t>(at) * _columns + column];
 		while (!text.empty() && text.back() == ' ')
 			text.pop_back();
 		return text;
@@ -2419,13 +2422,13 @@ public:
 	}
 
 private:
-	[[nodiscard]] char& cell(std::uint16_t row_at, std::uint16_t column_at) {
+	[[nodiscard]] std::string& cell(std::uint16_t row_at, std::uint16_t column_at) {
 		return _cells[static_cast<std::size_t>(row_at) * _columns + column_at];
 	}
 
 	void scroll() {
 		std::copy(_cells.begin() + _columns, _cells.end(), _cells.begin());
-		std::fill(_cells.end() - _columns, _cells.end(), ' ');
+		std::fill(_cells.end() - _columns, _cells.end(), " ");
 	}
 
 	// LF and the spent wrap share this: down one row, scrolling on the last.
@@ -2436,7 +2439,11 @@ private:
 			++_row;
 	}
 
-	void put(char glyph) {
+	// One glyph - a whole UTF-8 sequence - into one cell. Width one assumed,
+	// which is true of everything these tests send (the box-drawing set is
+	// narrow); a wide cluster would need the real measurer and no test here
+	// sends one.
+	void put(std::string_view glyph) {
 		if (_pending_wrap) {
 			down_or_scroll();
 			_column = 0;
@@ -2475,15 +2482,15 @@ private:
 				break;
 			case 'K':
 				for (std::uint16_t at = _column; at < _columns; ++at)
-					cell(_row, at) = ' ';
+					cell(_row, at) = " ";
 				break;
 			case 'J':
 				for (std::uint16_t at = _column; at < _columns; ++at)
-					cell(_row, at) = ' ';
+					cell(_row, at) = " ";
 				for (std::uint16_t below = static_cast<std::uint16_t>(_row + 1);
 				     below < _rows; ++below)
 					for (std::uint16_t at = 0; at < _columns; ++at)
-						cell(below, at) = ' ';
+						cell(below, at) = " ";
 				break;
 			default:
 				break;  // SGR, visibility, bracketed paste: no cell moves
@@ -2512,8 +2519,22 @@ private:
 			if (byte == '\a' || byte == '\t')
 				continue;
 			if (byte != '\x1b') {
-				if (static_cast<unsigned char>(byte) >= 0x20)
-					put(byte);
+				const unsigned char lead = static_cast<unsigned char>(byte);
+				if (lead >= 0x20) {
+					// A UTF-8 sequence is ONE glyph in ONE cell: the lead byte
+					// names its length, and splitting it across cells would put
+					// a box-drawing character three columns wide.
+					std::size_t length = 1;
+					if ((lead & 0xE0) == 0xC0)
+						length = 2;
+					else if ((lead & 0xF0) == 0xE0)
+						length = 3;
+					else if ((lead & 0xF8) == 0xF0)
+						length = 4;
+					length = std::min(length, wire.size() - at);
+					put(wire.substr(at, length));
+					at += length - 1;
+				}
 				continue;
 			}
 			if (at + 1 >= wire.size())
@@ -2544,7 +2565,7 @@ private:
 
 	std::uint16_t _columns;
 	std::uint16_t _rows;
-	std::vector<char> _cells;
+	std::vector<std::string> _cells;
 	std::uint16_t _row = 0;
 	std::uint16_t _column = 0;
 	bool _pending_wrap = false;
@@ -2627,6 +2648,64 @@ TEST(UiPtyCompletion, AMenuOpeningOnTheScreensLastRowScrollsInsteadOfClimbing) {
 		    && screen.cursor_row() == 4 && screen.cursor_column() == 17;
 	};
 	EXPECT_TRUE(screen_reaches(shell, 40, 6, narrowed_in_place))
+		<< "the repaint after the scroll missed its row; screen: "
+		<< replayed_screen{shell.seen(), 40, 6}.dump();
+}
+
+TEST(UiPty, TheOverlayOpeningOnTheScreensLastRowScrollsAndTheInputLineSurvives) {
+	// THE OWNER'S #232 COMPLAINT, pinned at #231's geometry: the overlay was
+	// the growth path's SECOND grower, and at the bottom of the screen it
+	// "hides the whole line" - ESC[B clamped, the box painted over the input
+	// row. With #231's fix the box's three rows are brought into existence
+	// with `\n` each - a deliberate three-row scroll, frame and cursor
+	// together - so the input line rides up and the box opens under it.
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home, "xterm-256color", nullptr, 40, 6};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
+
+	// Seven lines on a six-row screen: wherever the prompt was, it is on the
+	// last row afterwards.
+	shell.type("printf 'f%s\\n' 1 2 3 4 5 6 7\r");
+	ASSERT_TRUE(shell.wait_for_uncoloured("f7")) << "saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
+
+	// The PRECONDITION, asserted rather than assumed: the input line is on the
+	// screen's last row, or this test is not testing the reported bug.
+	ASSERT_TRUE(screen_reaches(shell, 40, 6, [](const replayed_screen& screen) {
+		return screen.row_holding("lesh-test>") == 5;
+	})) << "the prompt never reached the last row; screen: "
+	    << replayed_screen{shell.seen(), 40, 6}.dump();
+
+	// The demo word. The box needs three rows below a line on the last row, so
+	// the paint must scroll exactly three - everything up together.
+	shell.type("mitko");
+	const auto box_below_the_line = [](const replayed_screen& screen) {
+		return screen.row_holding("lesh-test>mitko") == 2
+		    && screen.row_holding("╭") == 3
+		    && screen.row_holding("is the best") == 4
+		    && screen.row_holding("╰") == 5
+		    && screen.cursor_row() == 2 && screen.cursor_column() == 15;
+	};
+	EXPECT_TRUE(screen_reaches(shell, 40, 6, box_below_the_line))
+		<< "the input line did not survive the box opening on the last row; screen: "
+		<< replayed_screen{shell.seen(), 40, 6}.dump();
+	// The scroll was exactly three rows: the filler above moved up with the
+	// frame, nothing above the prompt was painted over.
+	EXPECT_EQ((replayed_screen{shell.seen(), 40, 6}.row_holding("f7")), 1)
+		<< "screen: " << replayed_screen{shell.seen(), 40, 6}.dump();
+
+	// THE FOLLOWING REPAINT TARGETS THE RIGHT ROW: one more keystroke makes
+	// the word `mitkox`, the overlay leaves, and the shrink repaints against
+	// the scrolled frame - the edit lands on the input line and the box rows
+	// are erased below it.
+	shell.type("x");
+	const auto box_gone_in_place = [](const replayed_screen& screen) {
+		return screen.row(2).find("lesh-test>mitkox") != std::string::npos
+		    && screen.row_holding("is the best") == -1
+		    && screen.cursor_row() == 2 && screen.cursor_column() == 16;
+	};
+	EXPECT_TRUE(screen_reaches(shell, 40, 6, box_gone_in_place))
 		<< "the repaint after the scroll missed its row; screen: "
 		<< replayed_screen{shell.seen(), 40, 6}.dump();
 }

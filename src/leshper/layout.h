@@ -230,11 +230,14 @@ struct layout_input {
 	// never stale and never dangling.
 	const file_palette::palette* file_colors = nullptr;
 
-	// THE OVERLAY (#232): one floating row of text anchored near a buffer
-	// offset, painted OVER the composed cells - the editor's first widget that
-	// is not a full-width band. Empty text - the default - is today's picture
-	// exactly, which is what keeps every caller and every test that predates
-	// the field byte-identical.
+	// THE OVERLAY (#232): one line of text in a floating BORDERED BOX anchored
+	// near a buffer offset, painted OVER the composed cells - the editor's
+	// first widget that is not a full-width band. The border - rounded
+	// corners, one space of padding - makes the box THREE rows tall and four
+	// columns wider than its text; the placement rule in layout.cpp counts in
+	// box rows, never text rows. Empty text - the default - is today's
+	// picture exactly, which is what keeps every caller and every test that
+	// predates the field byte-identical.
 	//
 	// WHY THIS EXACT SHAPE - borrowed text, one style, one buffer offset,
 	// nothing owned: `layout_input` is inputs-only (see the struct's head) and
@@ -257,6 +260,9 @@ struct layout_input {
 	struct overlay_input {
 		std::string_view text;   // empty - the default - is no overlay
 		std::size_t anchor = 0;  // buffer byte offset the box is anchored near
+		// The TEXT's pen. The border's is derived - the same colours with
+		// `dim` added (layout.cpp says why) - so a producer makes one styling
+		// decision and the frame matches it by construction.
 		style pen{};
 	};
 	overlay_input overlay{};

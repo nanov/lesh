@@ -1694,16 +1694,21 @@ void event_loop::render() {
 	// THE DEMO OVERLAY (#232), filled the way #229's palette is: the host
 	// computes a thing per paint and hands it down borrowed. The trigger is
 	// `demo_overlay_text` above - hard-coded, and the one thing a real
-	// producer replaces. The pen is reverse video for the pager-selected
-	// reason: visible on every terminal, and it needs no theme and no ticket.
+	// producer replaces. THE PEN IS THE TERMINAL'S DEFAULT, on purpose: the
+	// box's dim border (layout derives it from this pen) now does the
+	// delimiting that reverse video did when the overlay was one bare row,
+	// and reverse was retired WITH the bare row - the pager's selection bar
+	// wears reverse, and a box wearing it too would read as something
+	// selected, which an unsolicited annotation is not. Default text inside
+	// a dim frame is readable on every terminal, needs no theme and no
+	// ticket.
 	std::size_t overlay_anchor = 0;
 	const std::string_view overlay_text =
 		demo_overlay_text(in.buffer, in.cursor.byte_offset(), overlay_anchor);
 	if (!overlay_text.empty()) {
 		in.overlay.text = overlay_text;
 		in.overlay.anchor = overlay_anchor;
-		in.overlay.pen = leshper::style{leshper::color::of_default(), leshper::color::of_default(),
-		                                leshper::attribute::reverse};
+		in.overlay.pen = leshper::style{};
 	}
 
 	leshper::layout desired = lay_out(_pool, in);
