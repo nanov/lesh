@@ -23,7 +23,10 @@ namespace lesh::leshper {
 //
 //   \r                 column 0 of the current row, and the one sequence that
 //                      reliably cancels a terminal's pending-wrap state
-//   ESC [ n A / B      up / down n rows
+//   \n                 down one row, CREATING it: on the screen's last row it
+//                      scrolls, frame and cursor together, where ESC[B would
+//                      clamp (#231) - so it is the byte a frame GROWS by
+//   ESC [ n A / B      up / down n rows, between rows the screen already shows
 //   ESC [ n C          right n columns
 //   ESC [ K            erase from the cursor to the end of the line
 //   ESC [ J            erase from the cursor to the end of the screen
@@ -142,6 +145,23 @@ public:
 	// Only `start.row` is read. The column is not: `\r` goes to column zero
 	// whatever it was, which is also the one sequence that resolves a pending
 	// wrap, and a frame's top row starts at column zero by construction.
+	//
+	// `frame_rows` is how many rows of the frame being replaced the terminal is
+	// showing (#231) - the same frame `start` is measured in, so the caller that
+	// can answer one can answer both. It is the fact the growth path needs:
+	// rows of `desired` at or beyond it DO NOT EXIST on the screen yet, and the
+	// emitter reaches each of them with `\n` - which scrolls when the frame's
+	// last row is the terminal's last row, and is an ordinary one-row move when
+	// it is not - where ESC[B, which cannot create a row, would have clamped at
+	// the screen's bottom and painted the growth OVER the input line. A frame
+	// and its cursor scroll TOGETHER, which is what keeps every relative move
+	// after the `\n` honest without anyone recording where the origin went.
+	//
+	// The two-argument form is the pre-growth contract, kept for the caller that
+	// knows the frame on screen is at least as tall as `desired` - it passes
+	// `desired.rows()` and is byte-for-byte the old behaviour.
+	void paint_from(const cursor_placement& start, std::uint16_t frame_rows,
+	                const surface& desired, std::string& out) const;
 	void paint_from(const cursor_placement& start, const surface& desired,
 	                std::string& out) const;
 
@@ -153,9 +173,11 @@ private:
 	// to replace rather than a blank origin to paint at. The two are independent
 	// only in principle - `paint_from` is the one caller that passes a `from` -
 	// but keeping them separate parameters is what keeps the diff path's start
-	// (`previous->cursor()`) out of the repaint path's arithmetic.
-	void emit(const surface* previous, const cursor_placement* from, const surface& desired,
-	          std::string& out) const;
+	// (`previous->cursor()`) out of the repaint path's arithmetic. `frame_rows`
+	// is read only when `from` is non-null (#231): it is that frame's height,
+	// the emitter's bound on which rows ESC[B may be trusted to reach.
+	void emit(const surface* previous, const cursor_placement* from,
+	          std::uint16_t frame_rows, const surface& desired, std::string& out) const;
 
 	const cluster_pool* _pool;
 	terminal_capabilities _caps;

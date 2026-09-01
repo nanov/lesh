@@ -1902,6 +1902,87 @@ TEST(LeshperBlitter, PaintFromAppendsLikeEveryOtherIntoForm) {
 	EXPECT_TRUE(out.starts_with("keep:\r\x1b[2A\x1b[J"));
 }
 
+// ---------------------------------------------------------------------------
+// Growth at the screen's last row (#231): a frame taller than the one it
+// replaces has rows the screen DOES NOT SHOW YET, and ESC[B cannot create one -
+// issued on the screen's last row it clamps, and the growth paints over the
+// input line, which is the menu-too-high defect. `\n` is the byte that creates
+// a row: on the last row it scrolls, frame and cursor together, so every
+// relative move after it is still true. `frame_rows` on `paint_from` is the
+// caller's answer to "how many rows is the terminal showing of the frame I am
+// replacing", and it is the bound between the two kinds of down-move.
+// ---------------------------------------------------------------------------
+
+TEST(LeshperBlitter, PaintFromCreatesTheGrownRowsWithLineFeedsNotCursorDown) {
+	// A menu opening: the frame on screen is ONE row (the input line), the
+	// desired frame is two - the input line and a menu row under it. The menu
+	// row must be reached by `\n`, never by ESC[B.
+	cluster_pool pool;
+	surface painted{6, 2};
+	painted.write(pool, 0, 0, "hi", style{});
+	painted.write(pool, 1, 0, "menu", style{});
+	painted.cursor() = cursor_placement{0, 2, true};
+
+	std::string out;
+	blitter{pool}.paint_from(cursor_placement{0, 2}, /*frame_rows=*/1, painted, out);
+	EXPECT_EQ(out, "\r\x1b[Jhi\x1b[K\r\nmenu\x1b[K\r\x1b[1A\x1b[2C");
+	EXPECT_EQ(out.find("\x1b[1B"), std::string::npos)
+		<< "a row the screen does not show was reached by ESC[B, which clamps "
+		   "on the last row: "
+		<< out;
+}
+
+TEST(LeshperBlitter, PaintFromMovesWithinTheReplacedFrameAndCreatesOnlyBeyondIt) {
+	// Two rows on screen, three desired: the second row is reached by ESC[B -
+	// it exists, and moving between existing rows is the diff path's ordinary
+	// vocabulary - and only the third is brought into existence with `\n`.
+	cluster_pool pool;
+	surface painted{6, 3};
+	painted.write(pool, 0, 0, "a", style{});
+	painted.write(pool, 1, 0, "b", style{});
+	painted.write(pool, 2, 0, "c", style{});
+	painted.cursor() = cursor_placement{0, 1, true};
+
+	std::string out;
+	blitter{pool}.paint_from(cursor_placement{1, 0}, /*frame_rows=*/2, painted, out);
+	EXPECT_EQ(out, "\r\x1b[1A\x1b[Ja\x1b[K\r\x1b[1Bb\x1b[K\r\nc\x1b[K\r\x1b[2A\x1b[1C");
+}
+
+TEST(LeshperBlitter, PaintFromWithTheFramesOwnHeightIsTheOldFormByteForByte) {
+	// The two-argument form IS the four-argument form told the frame is as tall
+	// as what replaces it - no growth, no `\n`, the pre-#231 bytes exactly.
+	cluster_pool pool;
+	surface painted{4, 2};
+	painted.write(pool, 0, 0, "hi", style{});
+
+	std::string two_arg;
+	blitter{pool}.paint_from(cursor_placement{1, 3}, painted, two_arg);
+	std::string four_arg;
+	blitter{pool}.paint_from(cursor_placement{1, 3}, painted.rows(), painted, four_arg);
+	EXPECT_EQ(two_arg, four_arg);
+	EXPECT_NE(two_arg.find("\x1b[1B"), std::string::npos)
+		<< "with the frame as tall as the paint, ESC[B is still the move: " << two_arg;
+}
+
+TEST(LeshperBlitter, AWriteThroughEstablishesTheRowItCreated) {
+	// A soft row a write-through created is REAL - the glyph that spent the wrap
+	// scrolled or moved onto it - so a later positioning move down to it is
+	// ESC[B, not a second creation. The hard row after the soft pair proves it:
+	// the frame on screen is one row, the soft row is written through, and the
+	// hard row below is the only one `\n` has to create.
+	cluster_pool pool;
+	surface painted{4, 3};
+	painted.write(pool, 0, 0, "abcd", style{});
+	painted.write(pool, 1, 0, "ef", style{});
+	painted.write(pool, 2, 0, "gh", style{});
+	painted.set_row_starts_hard_line(1, false);
+	painted.cursor() = cursor_placement{2, 2, true};
+
+	std::string out;
+	blitter{pool}.paint_from(cursor_placement{0, 0}, /*frame_rows=*/1, painted, out);
+	EXPECT_EQ(out, "\r\x1b[Jabcdef\x1b[K\r\ngh\x1b[K");
+}
+
 TEST(LeshperBlitter, TheIntoFormAppendsSoTheLoopCanReuseOneBuffer) {
 	// N-2: the hot path keeps one buffer. The returning forms are the
 	// convenience, not the primitive.

@@ -1665,19 +1665,25 @@ void event_loop::render() {
 	if (_have_previous && can_diff(_previous, desired)) {
 		_blitter.update_into(_previous.screen, desired.screen, _out);
 	} else if (_have_previous) {
-		// A REPAINT WITH A FRAME STILL ON SCREEN (#185, F-38): a resize, which is
-		// the only thing that reaches here with a previous frame - `can_diff`
-		// answers no exactly when the sizes differ, and every path that leaves
-		// the screen showing something that is not ours drops `_have_previous`
-		// instead. So there is a frame to REPLACE, and painting from where the
-		// cursor happens to be is what put a second copy of the prompt below the
-		// first, once per resize.
-		const leshper::cursor_placement top = frame_top_above_cursor();
+		// A REPAINT WITH A FRAME STILL ON SCREEN (#185, F-38): a resize or a frame
+		// that changed HEIGHT - a menu opening or closing does that too - which is
+		// what reaches here with a previous frame: `can_diff` answers no exactly
+		// when the sizes differ, and every path that leaves the screen showing
+		// something that is not ours drops `_have_previous` instead. So there is a
+		// frame to REPLACE, and painting from where the cursor happens to be is
+		// what put a second copy of the prompt below the first, once per resize.
+		//
+		// The frame's ROW COUNT rides along (#231): rows of `desired` beyond it do
+		// not exist on the screen yet, and handing the count to the blitter is
+		// what lets it create them with `\n` - a deliberate scroll when the frame
+		// sits on the screen's last row - instead of an ESC[B that clamps there
+		// and paints the menu over the input line.
+		const replaced_frame frame = frame_top_above_cursor();
 		LESH_LOG(log::level::debug, log::category::render,
-		         "repaint: the frame's top is %u row(s) up (%s)",
-		         static_cast<unsigned>(top.row),
+		         "repaint: the frame's top is %u row(s) up, %u row(s) shown (%s)",
+		         static_cast<unsigned>(frame.top.row), static_cast<unsigned>(frame.rows),
 		         _options.assume_reflow ? "reflowed" : "unreflowed");
-		_blitter.paint_from(top, desired.screen, _out);
+		_blitter.paint_from(frame.top, frame.rows, desired.screen, _out);
 	} else {
 		// The first paint of a read: the cursor IS at the surface's origin,
 		// because the shell has just written the newline that put it there.
@@ -1807,12 +1813,12 @@ void event_loop::apply_theme_overrides(const std::vector<std::string>& names) {
 	}
 }
 
-leshper::cursor_placement event_loop::frame_top_above_cursor() {
+event_loop::replaced_frame event_loop::frame_top_above_cursor() {
 	// A NON-REFLOWING TERMINAL LEFT THE ROWS WHERE THEY WERE, so the frame's top
 	// is as many rows up as it was before the resize - which is what the picture
-	// we painted already says.
+	// we painted already says - and so is its height.
 	if (!_options.assume_reflow)
-		return _previous.screen.cursor();
+		return {_previous.screen.cursor(), _previous.screen.rows()};
 
 	// A REFLOWING ONE REWRAPPED THEM, and the honest answer is the same input
 	// laid out at the size the terminal is now: the row the cursor lands on IS
@@ -1836,7 +1842,15 @@ leshper::cursor_placement event_loop::frame_top_above_cursor() {
 	was.text_pen = _previous_input.text_pen;
 	was.columns = _state.columns;
 	was.rows = _state.rows;
-	return lay_out(_pool, was).screen.cursor();
+	// THE ROW COUNT DELIBERATELY UNDER-COUNTS THE PAGER (#231): `was` carries no
+	// pager, so a frame that had one reads as its edit rows alone. Honest, because
+	// how a terminal reflowed the MENU rows is not knowable from here - and safe
+	// in exactly one direction: a row reported missing that in fact exists costs a
+	// `\n` where ESC[B would have done, an identical one-row move anywhere above
+	// the screen's bottom; a row reported existing that is not there is the ESC[B
+	// clamp this ticket is about. Under-report, never over-report.
+	const leshper::layout reflowed = lay_out(_pool, was);
+	return {reflowed.screen.cursor(), reflowed.screen.rows()};
 }
 
 // ---------------------------------------------------------------------------

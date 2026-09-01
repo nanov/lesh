@@ -987,12 +987,21 @@ private:
 	// either verb existed - rather than writing past the end of the table.
 	static constexpr std::size_t kMaxAwaits = 8;
 
-	// How far above the cursor the top of the frame the terminal is showing sits
-	// (#185). `loop_options::assume_reflow` picks the model; the reflowing one
-	// re-lays `_previous_input` at the current size and reads the cursor row off
-	// it. Only ever asked on the repaint path, which is a resize and not a
+	// The frame the terminal is showing, as the repaint that replaces it needs it
+	// described (#185, #231): how far above the cursor its top sits, and how many
+	// rows of it are on screen - the blitter's licence for ESC[B, beyond which a
+	// grown frame's rows are brought into existence with `\n` instead.
+	struct replaced_frame {
+		leshper::cursor_placement top;
+		std::uint16_t rows = 0;
+	};
+
+	// Both facts about that frame (#185). `loop_options::assume_reflow` picks the
+	// model; the reflowing one re-lays `_previous_input` at the current size and
+	// reads the cursor row and the row count off it. Only ever asked on the
+	// repaint path, which is a resize or a frame that changed height and not a
 	// keystroke, so the layout it mints is not on N-1's hot path.
-	[[nodiscard]] leshper::cursor_placement frame_top_above_cursor();
+	[[nodiscard]] replaced_frame frame_top_above_cursor();
 
 	// The user's `LESH_COLOR_*` over the default theme, re-read every repaint
 	// (#216). `names` is the registry's own style vector, whose index IS the id -

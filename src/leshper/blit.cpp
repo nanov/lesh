@@ -54,10 +54,14 @@ void append_uint(std::string& out, unsigned value) {
 //      that line to erase anyway, so the erase is skipped rather than reordered.
 class emitter {
 public:
+	// `established` is the deepest row the terminal is KNOWN to be showing of
+	// this frame (#231) - rows `0..established` exist on screen; anything below
+	// them does not, yet. The distinction decides which byte moves down.
 	emitter(std::string& out, const cluster_pool& pool, terminal_capabilities caps,
-	        cursor_placement start, std::uint16_t columns) noexcept
+	        cursor_placement start, std::uint16_t columns,
+	        std::uint16_t established) noexcept
 	    : _out(out), _pool(pool), _caps(caps), _row(start.row), _column(start.column),
-	      _columns(columns) {}
+	      _columns(columns), _established(established) {}
 
 	void move_to(std::uint16_t row, std::uint16_t column) {
 		if (_row == row && _column == column && !_wrap_pending)
@@ -77,9 +81,36 @@ public:
 			append_uint(_out, static_cast<unsigned>(_row - row));
 			_out.push_back('A');
 		} else if (row > _row) {
-			_out.append("\x1b[");
-			append_uint(_out, static_cast<unsigned>(row - _row));
-			_out.push_back('B');
+			// DOWN IN TWO STEPS, BECAUSE THE TWO BYTES DO DIFFERENT THINGS (#231).
+			// ESC[nB moves between rows the screen already shows and CANNOT
+			// CREATE ONE: issued on the screen's last row it clamps, the paint
+			// lands a row higher than the bookkeeping says, and the growth
+			// overwrites the input line - which is exactly the menu-too-high
+			// defect. `\n` is the byte that CAN create a row: on the last row it
+			// scrolls, and a scroll moves the frame AND the cursor together, so
+			// every relative move after it is computed from geometry that is
+			// still true. So: ESC[B down to the deepest established row, then one
+			// `\n` per row that has to be brought into existence. When the rows
+			// beyond `_established` happen to exist after all - a caller that
+			// under-reported the frame it is replacing - `\n` is an ordinary
+			// one-row move and nothing scrolls, which is why under-reporting is
+			// safe and over-reporting is the bug this fixes.
+			//
+			// The column after `\n` is wherever it was; here it is zero - either
+			// the `\r` above just went there, or `_column` was already zero and
+			// stayed put, LF moving rows and never columns. (The editor's raw
+			// mode leaves `c_oflag` alone, so ONLCR is live and the wire may
+			// carry `\r\n` - which lands at column zero all the same.)
+			const std::uint16_t by_moving = std::min(row, _established);
+			if (by_moving > _row) {
+				_out.append("\x1b[");
+				append_uint(_out, static_cast<unsigned>(by_moving - _row));
+				_out.push_back('B');
+			}
+			for (std::uint16_t made = std::max(by_moving, _row); made < row; ++made)
+				_out.push_back('\n');
+			if (row > _established)
+				_established = row;
 		}
 		_row = row;
 		if (column > 0) {
@@ -127,6 +158,11 @@ public:
 		_row = row;
 		_column = 0;
 		_wrap_pending = false;
+		// A wrap CREATES its row exactly as `\n` does (#231): on the screen's
+		// last row the glyph that spends the wrap scrolls, frame and cursor
+		// together, so the row is real from here on and ESC[B may reach it.
+		if (row > _established)
+			_established = row;
 	}
 
 	// Erase from the cursor to the end of the line. The pen goes back to
@@ -292,6 +328,9 @@ private:
 	std::uint16_t _row = 0;
 	std::uint16_t _column = 0;
 	std::uint16_t _columns = 0;
+	// The deepest row of this frame the screen is known to show (#231). Grows -
+	// never shrinks - as `\n` and the write-through bring rows into existence.
+	std::uint16_t _established = 0;
 	bool _wrap_pending = false;
 	style _pen;
 };
@@ -363,7 +402,8 @@ std::uint8_t quantize_to_256(std::uint8_t r, std::uint8_t g, std::uint8_t b) noe
 // ---------------------------------------------------------------------------
 
 void blitter::emit(const surface* previous, const cursor_placement* from,
-                   const surface& desired, std::string& out) const {
+                   std::uint16_t frame_rows, const surface& desired,
+                   std::string& out) const {
 	// A size change is a repaint. fish computes a whole new layout on resize
 	// rather than diffing across one, and for the same reason: the two grids
 	// stop being comparable cell by cell, and answering what a row means at a
@@ -391,7 +431,22 @@ void blitter::emit(const surface* previous, const cursor_placement* from,
 
 	const cursor_placement start =
 		repaint ? cursor_placement{} : previous->cursor();
-	emitter terminal{out, *_pool, _caps, start, desired.columns()};
+	// WHICH ROWS THE SCREEN ALREADY SHOWS (#231), the bound between the two
+	// down-moves. Replacing a frame: its rows and no more - the cursor's own row
+	// as the floor, because a caller could not have put the cursor on a row that
+	// is not there. Every other entry keeps the contract it always had - `update`
+	// shows exactly `previous`, whose height is `desired`'s, and `paint` starts
+	// at the origin of a frame nothing has contradicted - so their bytes do not
+	// move. The one growth this cannot see is `paint` of a multi-row FIRST frame
+	// on the screen's last row; that frame is a prompt the shell has just pushed
+	// a newline out for, not a widget growing over live input, and widening
+	// `paint`'s contract is not this ticket's to decide.
+	const std::uint16_t established =
+		from != nullptr
+			? std::max(from->row,
+			           static_cast<std::uint16_t>(frame_rows > 0 ? frame_rows - 1 : 0))
+			: static_cast<std::uint16_t>(desired.rows() > 0 ? desired.rows() - 1 : 0);
+	emitter terminal{out, *_pool, _caps, start, desired.columns(), established};
 	if (from != nullptr) {
 		terminal.move_to_frame_top(from->row);
 		terminal.clear_to_end_of_screen();
@@ -512,28 +567,33 @@ void blitter::emit(const surface* previous, const cursor_placement* from,
 
 void blitter::update_into(const surface& previous, const surface& desired,
                           std::string& out) const {
-	emit(&previous, nullptr, desired, out);
+	emit(&previous, nullptr, desired.rows(), desired, out);
 }
 
 std::string blitter::update(const surface& previous, const surface& desired) const {
 	std::string out;
-	emit(&previous, nullptr, desired, out);
+	emit(&previous, nullptr, desired.rows(), desired, out);
 	return out;
 }
 
 void blitter::paint_into(const surface& desired, std::string& out) const {
-	emit(nullptr, nullptr, desired, out);
+	emit(nullptr, nullptr, desired.rows(), desired, out);
 }
 
 std::string blitter::paint(const surface& desired) const {
 	std::string out;
-	emit(nullptr, nullptr, desired, out);
+	emit(nullptr, nullptr, desired.rows(), desired, out);
 	return out;
+}
+
+void blitter::paint_from(const cursor_placement& start, std::uint16_t frame_rows,
+                         const surface& desired, std::string& out) const {
+	emit(nullptr, &start, frame_rows, desired, out);
 }
 
 void blitter::paint_from(const cursor_placement& start, const surface& desired,
                          std::string& out) const {
-	emit(nullptr, &start, desired, out);
+	emit(nullptr, &start, desired.rows(), desired, out);
 }
 
 } // namespace lesh::leshper
