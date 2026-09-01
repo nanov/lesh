@@ -28,6 +28,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/xattr.h>
 #include <termios.h>
 #include <unistd.h>
 #include <vector>
@@ -3078,7 +3079,7 @@ namespace {
 // clear-to-eol - gls appends `\033[K` to these very operands at the default
 // width, measured. The case about that sequence passes its own `-w`.
 const std::string kPlainEnv =
-	"unset LS_COLORS CLICOLOR CLICOLOR_FORCE COLORTERM TERM; COLUMNS=500; ";
+	"unset LS_COLORS LSCOLORS CLICOLOR CLICOLOR_FORCE COLORTERM TERM; COLUMNS=500; ";
 
 // The test's own copy of the URI escape (RFC 3986 unreserved plus the path's
 // `/`), so the hyperlink expectations are computed rather than pasted.
@@ -3449,4 +3450,216 @@ TEST_F(LeshniciUtilitiesTest, LsHyperlinkWrapsEachNameInAFileUri) {
 	EXPECT_EQ(capture(kPlainEnv + "ls --hyperlink " + data_file("plain")),
 	          uri_open(canonical(data_file("plain"))) + data_file("plain") +
 	              std::string{kUriClose} + "\n");
+}
+
+// --- ls: the BSD/macOS layer (#225) ------------------------------------------
+//
+// The reference here is the OTHER ls: apple file_cmds' ls.c/print.c read at
+// main, and `/bin/ls` on this machine measured through `od -c` differentials
+// over these very fixtures - per COLUMN and per sub-line shape, never whole
+// rows, because /bin/ls's long row differs from this lister's in the widths
+// and the date format. What was compared byte for byte: the `-@` lines (TAB,
+// name, TAB, size, SPACE, newline - identical), the 11th mode column's
+// characters and precedence (`@` beats `+`, the sandbox's provenance-stamped
+// files demonstrating it on every row), and the ` %d: ` frame `-e` shares with
+// printacl. gls has no LSCOLORS, no `-@`, no `-e` - there is no GNU
+// differential to run for any of this.
+//
+// THE SANDBOX THIS SUITE DEVELOPS IN STAMPS `com.apple.provenance` ON EVERY
+// FILE IT CREATES and refuses `removexattr` quietly, so no test here may
+// assert that a file it wrote has NO xattrs - the cases that need an unmarked
+// entry probe the fixture first and skip, exactly as the ACL cases skip where
+// the filesystem refuses `chmod +a`.
+
+namespace {
+
+[[nodiscard]] bool test_set_xattr(const std::string& path, const char* name,
+                                  std::string_view value) {
+#if defined(__APPLE__)
+	return ::setxattr(path.c_str(), name, value.data(), value.size(), 0, 0) == 0;
+#else
+	return ::setxattr(path.c_str(), name, value.data(), value.size(), 0) == 0;
+#endif
+}
+
+[[nodiscard]] bool test_has_xattrs(const std::string& path) {
+#if defined(__APPLE__)
+	return ::listxattr(path.c_str(), nullptr, 0, XATTR_NOFOLLOW) > 0;
+#else
+	return ::llistxattr(path.c_str(), nullptr, 0) > 0;
+#endif
+}
+
+// The row a listing gave one name, so a case can read a single column of it
+// without asserting the widths of its neighbours.
+[[nodiscard]] std::string row_of(const std::string& listing, const std::string& name) {
+	const std::size_t at = listing.find(name);
+	if (at == std::string::npos)
+		return {};
+	const std::size_t start = listing.rfind('\n', at);
+	const std::size_t line = start == std::string::npos ? 0 : start + 1;
+	return listing.substr(line, listing.find('\n', at) - line);
+}
+
+} // namespace
+
+TEST_F(LeshniciUtilitiesTest, LsLongFormatMarksXattrsInTheEleventhModeColumn) {
+	write_file("marked", "x");
+	if (!test_set_xattr(data_file("marked"), "com.example.mark", "v"))
+		GTEST_SKIP() << "the filesystem refuses setxattr";
+
+	// The 11th column is `@`, file_cmds' marker, attached to the mode cell.
+	const std::string row = row_of(capture("ls -l " + data_file("marked")), "marked");
+	ASSERT_GE(row.size(), 11u) << row;
+	EXPECT_EQ(row[10], '@') << row;
+
+	// FLAVOUR-INDEPENDENT: the fact is the filesystem's, whatever `-G` means in
+	// this build - both spec tables carry `-@` and `-e`, asserted by the probe
+	// case below - and the marker needs no flag at all: `-l` alone shows it.
+
+	// The PLAIN path never pays for the answer and never shows it: no marker,
+	// no sub-lines, one name.
+	EXPECT_EQ(capture("ls " + data_file("marked")), data_file("marked") + "\n");
+
+	// The block rule is GNU's any_has_acl shape (argued in print_long): an
+	// unmarked row in a marked block wears the pad space so the link counts
+	// still line up. Only assertable where this environment actually produced
+	// an unmarked entry - see the section comment.
+	write_file("plain", "x");
+	if (!test_has_xattrs(data_file("plain"))) {
+		const std::string both = capture("ls -l " + data);
+		const std::string plain_row = row_of(both, "plain");
+		ASSERT_GE(plain_row.size(), 12u) << plain_row;
+		EXPECT_EQ(plain_row[10], ' ') << plain_row;
+		EXPECT_NE(plain_row[11], ' ') << plain_row;
+	}
+}
+
+TEST_F(LeshniciUtilitiesTest, LsMinusAtListsEachAttributeUnderItsRow) {
+	write_file("attr", "12345");
+	if (!test_set_xattr(data_file("attr"), "com.example.one", "abc") ||
+	    !test_set_xattr(data_file("attr"), "com.example.two", "abcdef"))
+		GTEST_SKIP() << "the filesystem refuses setxattr";
+
+	// printxattr's shape, measured byte for byte against `/bin/ls -l@`: TAB,
+	// the name, TAB, the size right-aligned to the block's SIZE column (one
+	// digit here - the file is five bytes), printsize's trailing space, the
+	// newline. The environment may add lines of its own (provenance); the two
+	// asserted lines carry the whole shape.
+	const std::string listing = capture("ls -l@ " + data_file("attr"));
+	EXPECT_NE(listing.find("\tcom.example.one\t3 \n"), std::string::npos) << listing;
+	EXPECT_NE(listing.find("\tcom.example.two\t6 \n"), std::string::npos) << listing;
+
+	// `-@` without `-l` changes nothing - f_xattr lives inside printlong.
+	EXPECT_EQ(capture("ls -@ " + data_file("attr")), data_file("attr") + "\n");
+}
+
+#if defined(__APPLE__)
+TEST_F(LeshniciUtilitiesTest, LsMinusEListsTheAclUnderItsRowAndTheModeMarksIt) {
+	write_file("guarded", "x");
+	// The ACL the way a person makes one; the fixture skips where the
+	// filesystem refuses (a CI tmpfs, an NFS mount).
+	if (std::system(("/bin/chmod +a 'everyone deny delete' " + data_file("guarded")).c_str()) !=
+	    0)
+		GTEST_SKIP() << "the filesystem refuses chmod +a";
+
+	// The marker: `+` where the ACL is the only fact, `@` where xattrs beat it
+	// - file_cmds' precedence, from display()'s `if (xattr_size > 0)` before
+	// `else if (np->acl)`. This sandbox stamps provenance on every file, so
+	// which branch runs is the environment's choice; both are the ticket's.
+	const std::string row = row_of(capture("ls -l " + data_file("guarded")), "guarded");
+	ASSERT_GE(row.size(), 11u) << row;
+	EXPECT_EQ(row[10], test_has_xattrs(data_file("guarded")) ? '@' : '+') << row;
+
+	// `-e`: the ACL under the row in printacl's ` index: ` frame, the entry
+	// text acl_to_text's colon form. `everyone` is gid 12 on every macOS.
+	const std::string listing = capture("ls -le " + data_file("guarded"));
+	EXPECT_NE(listing.find("\n 0: group:"), std::string::npos) << listing;
+	EXPECT_NE(listing.find(":everyone:12:deny:delete\n"), std::string::npos) << listing;
+
+	// And without `-l`, nothing - f_acl lives inside printlong too.
+	EXPECT_EQ(capture("ls -e " + data_file("guarded")), data_file("guarded") + "\n");
+}
+#endif
+
+TEST(LeshniciUtilitiesColor, BothFlavoursCarryTheBsdFactLetters) {
+	using lesh::leshnici::coreutils::probe_ls_g;
+	// Flavour-independence at the spec level: `-@` and `-e` parse in BOTH
+	// tables - the facts are the filesystem's, only DEFAULTS follow kGFlavor.
+	char name[] = "ls", at[] = "-@", e[] = "-e";
+	char* argv[] = {name, at, e, nullptr};
+	const auto gnu = probe_ls_g<g_flavor::gnu>(argv);
+	EXPECT_TRUE(gnu.ok);
+	EXPECT_NE(gnu.usage.find("extended attribute"), std::string::npos) << gnu.usage;
+	const auto bsd = probe_ls_g<g_flavor::bsd>(argv);
+	EXPECT_TRUE(bsd.ok);
+	EXPECT_NE(bsd.usage.find("extended attribute"), std::string::npos) << bsd.usage;
+}
+
+TEST_F(LeshniciUtilitiesTest, LsColorsReadsLscolorsPairsIntoTheSamePalette) {
+	ASSERT_EQ(::mkdir(data_file("sub").c_str(), 0755), 0);
+	write_file("exe.sh", "");
+	ASSERT_EQ(::chmod(data_file("exe.sh").c_str(), 0755), 0);
+	ASSERT_EQ(::symlink("nosuch", data_file("dangling").c_str()), 0);
+	const std::string dir = " -d " + data_file("sub");
+
+	// `E` is bold `e`: position 1 is the directory, and the SGR stays
+	// index-relative - `1;34`, never a hex value (parsecolors' a-h are the
+	// terminal's own palette slots, like #224's defaults).
+	EXPECT_EQ(capture(kPlainEnv + "LSCOLORS=Ex; ls --color=always" + dir),
+	          "\033[0m\033[1;34m" + data_file("sub") + "\033[0m\n");
+	// A short string falls back PER POSITION to print.c's defcolors: `Ex` says
+	// nothing about position 2, so a symlink wears `fx` - magenta - and a
+	// DANGLING one too: BSD has no orphan slot, colortype paints every
+	// S_IFLNK the same, and `or` unset keeps color_of there.
+	EXPECT_EQ(capture(kPlainEnv + "LSCOLORS=Ex; ls --color=always " + data_file("dangling")),
+	          "\033[0m\033[35m" + data_file("dangling") + "\033[0m\n");
+	// Position 5 is the executable; `C` is bold `c`.
+	EXPECT_EQ(capture(kPlainEnv + "LSCOLORS=xxxxxxxxCx; ls --color=always " +
+	                  data_file("exe.sh")),
+	          "\033[0m\033[1;32m" + data_file("exe.sh") + "\033[0m\n");
+	// The legacy digits 0-7 still name their index - parsecolors honours them
+	// (with a warnx this shell drops, like every environment diagnostic here).
+	EXPECT_EQ(capture(kPlainEnv + "LSCOLORS=4x; ls --color=always" + dir),
+	          "\033[0m\033[34m" + data_file("sub") + "\033[0m\n");
+	// `x` is the terminal's default and JUNK reads as `x`, per position - the
+	// forgiving recovery, nothing like LS_COLORS' poisoned-variable rule.
+	EXPECT_EQ(capture(kPlainEnv + "LSCOLORS=xx; ls --color=always" + dir),
+	          data_file("sub") + "\n");
+	EXPECT_EQ(capture(kPlainEnv + "LSCOLORS=zx; ls --color=always" + dir),
+	          data_file("sub") + "\n");
+	// A file has NO position in the BSD model, and the GNU defaults do not
+	// leak through: plain stays plain under any LSCOLORS.
+	write_file("plain", "");
+	EXPECT_EQ(capture(kPlainEnv + "LSCOLORS=Ex; ls --color=always " + data_file("plain")),
+	          data_file("plain") + "\n");
+	// LSCOLORS set bypasses the COLORTERM/TERM gate exactly as LS_COLORS does:
+	// the user SAID what they want, on a dumb TERM as anywhere. Set-EMPTY
+	// falls through to the gate, the same set-vs-unset line LS_COLORS draws.
+	EXPECT_EQ(capture(kPlainEnv + "TERM=dumb; LSCOLORS=Ex; ls --color=always" + dir),
+	          "\033[0m\033[1;34m" + data_file("sub") + "\033[0m\n");
+	EXPECT_EQ(capture(kPlainEnv + "TERM=dumb; LSCOLORS=; ls --color=always" + dir),
+	          data_file("sub") + "\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsColorsPrecedenceLsColorsWinsOverLscolors) {
+	ASSERT_EQ(::mkdir(data_file("sub").c_str(), 0755), 0);
+	const std::string dir = " -d " + data_file("sub");
+
+	// The owner decision on #181, into a pipe: LS_COLORS set wins, even where
+	// LSCOLORS is set beside it; alone, LSCOLORS answers.
+	EXPECT_EQ(capture(kPlainEnv + "LS_COLORS='di=35'; LSCOLORS=Ex; ls --color=always" + dir),
+	          "\033[0m\033[35m" + data_file("sub") + "\033[0m\n");
+	EXPECT_EQ(capture(kPlainEnv + "LSCOLORS=Ex; ls --color=always" + dir),
+	          "\033[0m\033[1;34m" + data_file("sub") + "\033[0m\n");
+
+	// And ON A PTY, through CLICOLOR - the road a Mac user's environment
+	// actually travels: LSCOLORS colours the terminal, and LS_COLORS set
+	// beside it still wins.
+	const std::string lscolors_tty =
+		capture_on_tty(kPlainEnv + "CLICOLOR=1; LSCOLORS=Ex; ls -1 " + data);
+	EXPECT_NE(lscolors_tty.find("\033[1;34msub\033[0m"), std::string::npos) << lscolors_tty;
+	const std::string both_tty = capture_on_tty(
+		kPlainEnv + "CLICOLOR=1; LSCOLORS=Ex; LS_COLORS='di=35'; ls -1 " + data);
+	EXPECT_NE(both_tty.find("\033[35msub\033[0m"), std::string::npos) << both_tty;
 }

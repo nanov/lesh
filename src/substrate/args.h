@@ -775,6 +775,16 @@ constexpr bool alphanumeric(char c) noexcept {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
 }
 
+// XBD 12.2 Guideline 3 says alphanumeric, and `@` is the one letter admitted
+// past it (#225): BSD `ls -@` is a real spelling with decades of fingers behind
+// it, apple file_cmds declares it exactly as a short option, and refusing it
+// here would force an invented long name onto a letter that has none. The
+// refusal below still catches the typo it exists for; it just knows this one
+// deliberate exception.
+constexpr bool option_letter(char c) noexcept {
+	return alphanumeric(c) || c == '@';
+}
+
 constexpr bool same_name(const char* a, const char* b) noexcept {
 	if (a == nullptr || b == nullptr)
 		return false;
@@ -788,11 +798,12 @@ consteval void validate(const std::array<option, N>& rows) {
 	for (std::size_t i = 0; i < N; ++i) {
 		// XBD 12.2 Guideline 3: an option is a single alphanumeric character - or
 		// no character at all, for a LONG-ONLY row, which must then have a name to
-		// be reachable by and to report through.
+		// be reachable by and to report through. `option_letter` carries the one
+		// exception (#225's BSD `-@`); see its comment.
 		if (rows[i].letter == '\0') {
 			if (rows[i].name == nullptr)
 				malformed_option_spec_row_has_neither_a_letter_nor_a_name();
-		} else if (!alphanumeric(rows[i].letter)) {
+		} else if (!option_letter(rows[i].letter)) {
 			malformed_option_spec_non_alphanumeric_letter();
 		}
 		if (rows[i].bound_to != &key<T>)
