@@ -551,12 +551,16 @@ void shell_completer::gather_paths(std::string_view directory, std::string_view 
 		if (one.name.size() < typed.size()
 		    || std::string_view{one.name}.substr(0, typed.size()) != typed)
 			continue;
-		// `word` and not `plain` for an ordinary file: a completed argument is
-		// followed by another word, so it closes with a space (6.9).
+		// `file` and not `word` for an ordinary file (#229): the trailer is the
+		// same space either way - a completed argument is followed by another
+		// word (6.9) - but the KIND now also answers the renderer's colour
+		// question, and an ordinary file wears the file palette (`*.ext`, then
+		// `fi`) where a variable or a builtin never does. `word` conflated type
+		// with trailer, and this branch is where the two were fused.
 		const leshper::pager_kind kind = one.directory ? leshper::pager_kind::directory
 			: one.symlink                     ? leshper::pager_kind::symlink
 			: one.executable                  ? leshper::pager_kind::executable
-			                                  : leshper::pager_kind::word;
+			                                  : leshper::pager_kind::file;
 		add_candidate(one.name, kind, out);
 	}
 }

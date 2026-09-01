@@ -436,6 +436,7 @@ static_assert(static_cast<std::uint32_t>(pager_kind::word) == LESH_PAGER_WORD);
 static_assert(static_cast<std::uint32_t>(pager_kind::directory) == LESH_PAGER_DIRECTORY);
 static_assert(static_cast<std::uint32_t>(pager_kind::executable) == LESH_PAGER_EXECUTABLE);
 static_assert(static_cast<std::uint32_t>(pager_kind::symlink) == LESH_PAGER_SYMLINK);
+static_assert(static_cast<std::uint32_t>(pager_kind::file) == LESH_PAGER_FILE);
 
 // The keymap `commit` pushes and `close` pops, by the ONE name that is its
 // identity (#117 decision 3). Reached through keymap.h rather than spelled again
@@ -445,7 +446,7 @@ static_assert(static_cast<std::uint32_t>(pager_kind::symlink) == LESH_PAGER_SYML
 constexpr std::string_view pager_keymap_name = lesh::leshper::keymap_registry::pager;
 
 bool kind_is_known(std::uint32_t kind) noexcept {
-	return kind <= LESH_PAGER_SYMLINK;
+	return kind <= LESH_PAGER_FILE;
 }
 
 // The grid the CURRENT terminal size implies. The row question a binding cannot

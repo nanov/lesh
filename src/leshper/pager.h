@@ -61,6 +61,9 @@ namespace lesh::leshper {
 			return '@';
 		case pager_kind::plain:
 		case pager_kind::word:
+		// An ordinary file has no `ls -F` marker either - `-F` decorates the
+		// exceptional kinds and leaves a plain file bare (#229).
+		case pager_kind::file:
 			break;
 	}
 	return '\0';
@@ -82,6 +85,10 @@ namespace lesh::leshper {
 		case pager_kind::word:
 		case pager_kind::executable:
 		case pager_kind::symlink:
+		// A completed file argument closes with a space exactly as a word does
+		// (spec §6.9) - `file` split from `word` for COLOUR, not for what
+		// follows it into the buffer (#229).
+		case pager_kind::file:
 			return " ";
 		case pager_kind::plain:
 			break;
@@ -152,12 +159,12 @@ struct pager_pens {
 
 // The sequence a file-shaped candidate's name wears out of the FILE palette
 // (#229), or null-data for "no colour" - which is also the whole answer for
-// `word` and `plain`, unconditionally: `word` is commands, options, variables
-// and plain files at argument position, `plain` is history lines and
-// autosuggestions, and `LS_COLORS` has nothing to say about any of those. A
-// suffix walk over `vim notes.txt` would happily match `*.txt` and paint a
-// history line as a file, which is why the refusal is per KIND and not per
-// name.
+// `word` and `plain`, unconditionally: `word` is commands, options and
+// variables, `plain` is history lines and autosuggestions, and `LS_COLORS`
+// has nothing to say about any of those. A suffix walk over `vim notes.txt`
+// would happily match `*.txt` and paint a history line as a file, which is
+// why the refusal is per KIND and not per name - and why the ordinary file
+// got a kind of its OWN (`pager_kind::file`) rather than a name test here.
 //
 // WHY THE MAPPING IS `color_of`'s CHAIN WITH THE MODES THE PAGER LACKS TAKEN
 // OUT, rather than a fresh di/ex/ln table: parity with `ls` is the ticket's
@@ -166,11 +173,12 @@ struct pager_pens {
 // candidate does not carry); an executable is `ex` only while `ex` COLOURS,
 // because `ex=00` hands an executable back to its extension entry in ls.c
 // (`is_colored` said no, measured on #224) and a pager that kept `ex` anyway
-// would paint the same file two colours in two lists; what falls through wears
-// its `*.ext` entry first and `fi` after, ls.c's suffix rule. A dead palette -
-// poisoned LS_COLORS, or the gated defaults refused by TERM/COLORTERM - is no
-// colour at all, exactly as `ls` goes plain rather than painting the defaults
-// it fell back to.
+// would paint the same file two colours in two lists; an ordinary `file`, and
+// everything that falls through to the C_FILE path, wears its `*.ext` entry
+// first and `fi` after, ls.c's suffix rule. A dead palette - poisoned
+// LS_COLORS, or the gated defaults refused by TERM/COLORTERM - is no colour
+// at all, exactly as `ls` goes plain rather than painting the defaults it
+// fell back to.
 //
 // WHY A SYMLINK UNDER `ln=target` WEARS NOTHING: `target` says "colour the
 // link as the thing it points at", and the pager never stats a target - the

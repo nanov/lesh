@@ -114,6 +114,9 @@ std::string_view pager_file_sequence(const file_palette::palette& colors, pager_
 				return colors.seq(file_kind::exec);
 			// `ex=00`: back to the extension entries, ls.c's fall-through.
 			break;
+		case pager_kind::file:
+			// The ordinary file IS ls.c's C_FILE: extension entry, then `fi`.
+			break;
 		case pager_kind::plain:
 		case pager_kind::word:
 			return {};

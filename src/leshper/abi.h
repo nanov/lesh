@@ -854,6 +854,13 @@ int32_t lesh_last_change_replayable(lesh_editor* editor, int32_t* out);
 #define LESH_PAGER_DIRECTORY 2u   /* `/`, and a `/` follows it */
 #define LESH_PAGER_EXECUTABLE 3u  /* `*` */
 #define LESH_PAGER_SYMLINK 4u     /* `@` */
+/* An ORDINARY FILE (#229): marker-less and space-trailed exactly like WORD -
+ * appended, per the rule above, so every existing constant keeps its number.
+ * The kind exists because WORD conflated TYPE with TRAILER: a completed
+ * argument closes with a space whether it is a file or a variable, but only
+ * the file is something `LS_COLORS` has an opinion about, and the renderer
+ * needs the two told apart to colour one and never the other. */
+#define LESH_PAGER_FILE 5u
 
 /* What `lesh_pager_commit` did. */
 #define LESH_PAGER_NOTHING 0u   /* no candidates; nothing changed */

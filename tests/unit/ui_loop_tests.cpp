@@ -1576,9 +1576,10 @@ TEST(UiLoopTheme, ALoopWithNoKnowledgeAttachedPaintsTheDefaultsAndAsksNothing) {
 namespace {
 
 // A loop with a knowledge and a menu already open: `word` selected (the bar),
-// a directory unselected (the file-shaped row), and a `word` candidate whose
-// NAME is file-shaped (`beta.txt`) - the discriminator for the hard rule that
-// `word` never wears the file palette, however file-like it looks.
+// a directory and an ordinary FILE unselected (the two file-shaped rows), and
+// a `word` candidate whose NAME is file-shaped (`beta.txt`) - the
+// discriminator for the hard rule that a genuine non-file candidate never
+// wears the file palette, however file-like its name looks.
 class menued_line {
 public:
 	menued_line() {
@@ -1590,6 +1591,7 @@ public:
 		s.pager.candidates.push_back(pager_candidate{"word", pager_kind::word});
 		s.pager.candidates.push_back(pager_candidate{"adir", pager_kind::directory});
 		s.pager.candidates.push_back(pager_candidate{"beta.txt", pager_kind::word});
+		s.pager.candidates.push_back(pager_candidate{"afile.tar", pager_kind::file});
 		pager_refilter(s.pager);
 		s.pager.open = true;
 		s.gen.bump();
@@ -1613,12 +1615,14 @@ private:
 
 TEST(UiLoopFilePalette, ACraftedLsColorsColoursTheFileRowsAndOnlyThose) {
 	menued_line line;
-	line.knowledge.set_variable("LS_COLORS", "di=38;5;123:*.txt=38;5;99");
+	line.knowledge.set_variable("LS_COLORS", "di=38;5;123:*.txt=38;5;99:*.tar=38;5;101");
 	const std::string painted = line.repaint();
 	// The pen change lands immediately before the name it colours, which is the
 	// blitter's one way of saying whose colour it is.
 	EXPECT_NE(painted.find("38;5;123madir"), std::string::npos)
 		<< "the directory did not wear the crafted `di`: " << painted;
+	EXPECT_NE(painted.find("38;5;101mafile.tar"), std::string::npos)
+		<< "an ordinary file did not wear its extension entry: " << painted;
 	EXPECT_EQ(painted.find("38;5;99"), std::string::npos)
 		<< "a word candidate wore the file palette because its NAME looked like a file: "
 		<< painted;
