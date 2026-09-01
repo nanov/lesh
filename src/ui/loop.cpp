@@ -6,6 +6,7 @@
 #include "leshper/style_grammar.h"
 #include "leshper/theme.h"
 #include "substrate/assert.h"
+#include "substrate/file_palette.h"
 #include "substrate/fork_guard.h"
 #include "substrate/log.h"
 
@@ -1615,6 +1616,47 @@ void event_loop::render() {
 		// its default row in place before anything can restore it.
 		apply_theme_overrides(_registry->styles);
 		in.theme = &_theme;
+	}
+
+	// THE FILE PALETTE, RESOLVED PER PAINT AND HANDED DOWN (#229). This is the
+	// one place the two sides can meet: the pager colours by `(kind, name)`
+	// through a palette it is handed and cannot name `LS_COLORS` itself -
+	// `lesh_leshper` links `lesh_substrate` and nothing else, and keeping it
+	// that way is the boundary's whole point - while THIS side reads shell
+	// state through `shell_knowledge` exactly as the theme overrides above do.
+	// The four variables are read off SHELL STATE and never `getenv`, for
+	// #218's reason: the shell never syncs exports back to `environ`, and a
+	// menu reading `environ` would disagree with the `ls` builtin it exists to
+	// match. Resolving EVERY paint is what #228's contract asks for - the
+	// reference is valid until the next resolve with different arguments, so it
+	// must be taken fresh inside the turn and never cached across a yield - and
+	// what makes it affordable is the same contract's cache: a Tab, and every
+	// filtering keystroke after it, is four `string_view` compares and zero
+	// allocation unless a variable actually changed. Gated on the pager
+	// SHOWING so a plain repaint - the steady state the allocation pin in
+	// allocation_tests.cpp measures - reads no variables at all.
+	//
+	// WHY THE MENU HONOURS NO `--color`-STYLE SUPPRESSION: `--color` and
+	// `CLICOLOR` govern when one `ls` INVOCATION activates colour on a stream
+	// that may be a pipe; the menu is always a terminal and is not an `ls`
+	// invocation, so those flags have no jurisdiction here - which is zsh's and
+	// fish's answer too (zsh colours its listings by its own `list-colors`
+	// style, fish by its own theme; neither reads ls's flags). Where they gate
+	// on their own configuration, this menu gates on the palette's own
+	// liveness: `LS_COLORS`/`LSCOLORS` when set, the gated index defaults when
+	// not - default-on, fish's choice and the one #229's acceptance list fixes
+	// ("unset both gives the index defaults") - and a poisoned `LS_COLORS` or a
+	// TERM/COLORTERM pair the gate refuses paints plain, exactly as `ls` goes
+	// plain on the same inputs.
+	if (in.pager != nullptr && in.pager->showing() && _shell_knowledge != nullptr) {
+		const auto shell_var = [this](const char* name) -> std::string_view {
+			std::string_view value;
+			if (!_shell_knowledge->variable(name, value))
+				return {};  // null data: UNSET, the facility's own convention
+			return value.data() != nullptr ? value : std::string_view{""};
+		};
+		in.file_colors = &file_palette::resolve(shell_var("LS_COLORS"), shell_var("LSCOLORS"),
+		                                        shell_var("TERM"), shell_var("COLORTERM"));
 	}
 
 	leshper::layout desired = lay_out(_pool, in);

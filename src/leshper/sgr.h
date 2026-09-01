@@ -80,16 +80,23 @@ namespace sgr_detail {
 // colours would be inventing a meaning for bytes nothing here emits. Those
 // sequences keep the treatment #114 and #123 already gave them: consumed whole,
 // zero width, no pen.
+//
+// The parameter-byte half stands alone because #229 has a caller that holds
+// BARE parameter bytes - an LS_COLORS sequence is `01;34` with no `ESC[`/`m`
+// around it - and the refusal has to be the same test in both places or the
+// two entry points would accept different grammars.
+[[nodiscard]] constexpr bool is_sgr_parameters(std::string_view fields) noexcept {
+	for (const char one : fields)
+		if (!(one >= '0' && one <= '9') && one != ';' && one != ':')
+			return false;
+	return true;
+}
+
 [[nodiscard]] constexpr bool is_sgr(std::string_view sequence) noexcept {
 	if (sequence.size() < 3 || sequence.front() != '\x1B' || sequence[1] != '['
 	    || sequence.back() != 'm')
 		return false;
-	for (std::size_t i = 2; i + 1 < sequence.size(); ++i) {
-		const char one = sequence[i];
-		if (!(one >= '0' && one <= '9') && one != ';' && one != ':')
-			return false;
-	}
-	return true;
+	return is_sgr_parameters(sequence.substr(2, sequence.size() - 3));
 }
 
 // The parameter bytes of an SGR sequence, read one field at a time and never
@@ -198,18 +205,22 @@ constexpr void read_extended_color(parameters& params, color& out) noexcept {
 
 } // namespace sgr_detail
 
-// `pen`, as `sequence` leaves it. `sequence` is one whole escape as
-// `grapheme::measure_detail::escape_length` measured it; anything that is not
-// SGR answers with `pen` unchanged, which is what lets a caller apply this to
-// every escape it skips and keep exactly #114's treatment of the rest.
+// `pen`, as the BARE parameter bytes `fields` leave it - `apply_sgr` below with
+// the `ESC[`/`m` frame already taken off, and the entry point #229's pager uses:
+// an LS_COLORS sequence is stored frameless (`01;34`), and wrapping it in a
+// frame just to strip it again would put a per-row string build on a paint path
+// that must not allocate. Anything that is not pure SGR parameter bytes - and a
+// processed LS_COLORS sequence may hold ANY bytes, `di=^[[34m` included -
+// answers with `pen` unchanged, the same degradation `apply_sgr` gives a
+// non-SGR escape (N-4: malformed bytes degrade, they do not abort).
 //
 // Pure, allocation-free and `constexpr`: it reads its arguments and the
 // constexpr policy table in `numeric.h`, and touches nothing else.
-[[nodiscard]] constexpr style apply_sgr(std::string_view sequence, style pen) noexcept {
-	if (!sgr_detail::is_sgr(sequence))
+[[nodiscard]] constexpr style apply_sgr_parameters(std::string_view fields, style pen) noexcept {
+	if (!sgr_detail::is_sgr_parameters(fields))
 		return pen;
 
-	sgr_detail::parameters params{sequence.substr(2, sequence.size() - 3)};
+	sgr_detail::parameters params{fields};
 	unsigned code = 0;
 	bool sub = false;
 	unsigned qualified = 0;   // the top-level parameter a `:` field belongs to
@@ -280,6 +291,16 @@ constexpr void read_extended_color(parameters& params, color& out) noexcept {
 		}
 	}
 	return pen;
+}
+
+// `pen`, as `sequence` leaves it. `sequence` is one whole escape as
+// `grapheme::measure_detail::escape_length` measured it; anything that is not
+// SGR answers with `pen` unchanged, which is what lets a caller apply this to
+// every escape it skips and keep exactly #114's treatment of the rest.
+[[nodiscard]] constexpr style apply_sgr(std::string_view sequence, style pen) noexcept {
+	if (!sgr_detail::is_sgr(sequence))
+		return pen;
+	return apply_sgr_parameters(sequence.substr(2, sequence.size() - 3), pen);
 }
 
 } // namespace lesh::leshper

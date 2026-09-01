@@ -974,3 +974,116 @@ TEST(LeshperPagerRepaint, ANoOpPagerActionStillAsksForNothing) {
 	EXPECT_EQ(ran.status, LESH_OK);
 	EXPECT_FALSE(asks_for_repaint(ran.produced));
 }
+
+// ---------------------------------------------------------------------------
+// The file palette (#229): file-shaped candidates wear ls's colours, and the
+// two non-file kinds never do. The palettes are #228's real resolutions - a
+// fake table would re-test the parser; what these own is the KIND mapping and
+// the paint.
+// ---------------------------------------------------------------------------
+
+namespace fp = lesh::file_palette;
+
+TEST(LeshperPagerFileColors, TheThreeMarkedKindsMapToDiExAndLn) {
+	const fp::palette& pal =
+		fp::resolve("di=01;34:ln=01;36:ex=01;32:*.txt=38;5;9", {}, {}, {});
+	ASSERT_TRUE(pal.live);
+	EXPECT_EQ(pager_file_sequence(pal, pager_kind::directory, "adir"), "01;34");
+	EXPECT_EQ(pager_file_sequence(pal, pager_kind::symlink, "alink"), "01;36");
+	EXPECT_EQ(pager_file_sequence(pal, pager_kind::executable, "run"), "01;32");
+	// ls's precedence, not the suffix's: a COLOURED `ex` outranks `*.txt`.
+	EXPECT_EQ(pager_file_sequence(pal, pager_kind::executable, "run.txt"), "01;32");
+}
+
+TEST(LeshperPagerFileColors, ExZeroHandsAnExecutableToItsExtensionEntry) {
+	// `ex=00` is "not coloured" by ls.c's `is_colored`, and the executable falls
+	// through to the C_FILE path: extension entry first, `fi` after - here
+	// unset, so null data and no colour.
+	const fp::palette& pal = fp::resolve("ex=00:*.sh=38;5;9", {}, {}, {});
+	ASSERT_TRUE(pal.live);
+	EXPECT_EQ(pager_file_sequence(pal, pager_kind::executable, "run.sh"), "38;5;9");
+	EXPECT_EQ(pager_file_sequence(pal, pager_kind::executable, "run").data(), nullptr);
+}
+
+TEST(LeshperPagerFileColors, WordAndPlainNeverWearTheFilePalette) {
+	// The hard constraint, on the two names most likely to fool a suffix walk: a
+	// `word` candidate that IS a file name at argument position, and a `plain`
+	// history line that merely ENDS in one.
+	const fp::palette& pal = fp::resolve("fi=32:*.txt=38;5;9", {}, {}, {});
+	ASSERT_TRUE(pal.live);
+	EXPECT_EQ(pager_file_sequence(pal, pager_kind::word, "notes.txt").data(), nullptr);
+	EXPECT_EQ(pager_file_sequence(pal, pager_kind::plain, "vim notes.txt").data(), nullptr);
+}
+
+TEST(LeshperPagerFileColors, ADeadPaletteColoursNothing) {
+	// Unset everything behind an unbelievable TERM: `ls` goes plain on these
+	// inputs and so does the menu - `live` false is the facility saying so.
+	const fp::palette& dead = fp::resolve({}, {}, {}, {});
+	ASSERT_FALSE(dead.live);
+	EXPECT_EQ(pager_file_sequence(dead, pager_kind::directory, "adir").data(), nullptr);
+}
+
+TEST(LeshperPagerFileColors, LnTargetDegradesToNoColour) {
+	// The pager never stats a target, so "colour the link as its target" has no
+	// answer here; pager.h argues why no colour beats guessing orphan.
+	const fp::palette& pal = fp::resolve("ln=target", {}, {}, {});
+	ASSERT_TRUE(pal.link_as_target);
+	EXPECT_EQ(pager_file_sequence(pal, pager_kind::symlink, "alink").data(), nullptr);
+}
+
+TEST(LeshperPagerFileColors, TheNameWearsThePaletteAndTheMarkerAndWordsDoNot) {
+	cluster_pool pool;
+	state s = sized_state(40, 10);
+	feed what;
+	// "word" first so IT is the selection and "adir" is painted unselected; the
+	// third is the discriminating case: a file-shaped NAME whose kind says
+	// argument word, which must ignore the `*.txt` entry.
+	what.candidates = {{"word", LESH_PAGER_WORD},
+	                   {"adir", LESH_PAGER_DIRECTORY},
+	                   {"plain.txt", LESH_PAGER_WORD}};
+	ASSERT_EQ(fill(s, what), LESH_PAGER_OPENED);
+
+	const fp::palette& pal = fp::resolve("di=38;5;123:*.txt=38;5;99", {}, {}, {});
+	const pager_grid grid = grid_of(s);
+	const surface painted = render_pager(pool, s.pager, grid, {}, &pal);
+
+	// The entry width is `plain.txt`'s nine, so the second column starts at 11.
+	ASSERT_EQ(glyphs_of(pool, painted, 0),
+	          padded("word       adir/      plain.txt", painted));
+	const style di{color::of_index(123), color::of_default(), attribute::none};
+	for (std::uint16_t column = 11; column < 15; ++column)
+		EXPECT_EQ(painted.at(0, column).pen, di) << "column " << column;
+	EXPECT_EQ(painted.at(0, 15).pen, style{})
+		<< "the `/` marker is outside the colour, as ls -F prints it";
+	EXPECT_EQ(painted.at(0, 16).pen, style{}) << "the padding is not a filename";
+	EXPECT_EQ(painted.at(0, 22).pen, style{})
+		<< "a word candidate never wears the file palette";
+}
+
+TEST(LeshperPagerFileColors, TheSelectionBarWinsOverAColouredName) {
+	cluster_pool pool;
+	state s = sized_state(40, 10);
+	feed what;
+	what.candidates = {{"adir", LESH_PAGER_DIRECTORY}, {"word", LESH_PAGER_WORD}};
+	ASSERT_EQ(fill(s, what), LESH_PAGER_OPENED);
+
+	const fp::palette& pal = fp::resolve("di=38;5;123", {}, {}, {});
+	const surface painted = render_pager(pool, s.pager, grid_of(s), {}, &pal);
+	// The selected directory is the BAR and only the bar: reverse video over an
+	// arbitrary LS_COLORS pen is a legibility lottery, and zsh's `ma` and
+	// fish's selected-row pens both replace rather than composite.
+	const style selected = pager_pens{}.selected;
+	for (std::uint16_t column = 0; column < 5; ++column)
+		EXPECT_EQ(painted.at(0, column).pen, selected) << "column " << column;
+}
+
+TEST(LeshperPagerFileColors, NoPaletteMeansTheMenuEveryCallerThatPredatesItDrew) {
+	cluster_pool pool;
+	state s = sized_state(40, 10);
+	feed what;
+	what.candidates = {{"word", LESH_PAGER_WORD}, {"adir", LESH_PAGER_DIRECTORY}};
+	ASSERT_EQ(fill(s, what), LESH_PAGER_OPENED);
+	const surface painted = render_pager(pool, s.pager, grid_of(s));
+	for (std::uint16_t column = 7; column < 12; ++column)
+		EXPECT_EQ(painted.at(0, column).pen, style{}) << "column " << column;
+}

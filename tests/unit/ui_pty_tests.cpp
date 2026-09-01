@@ -1685,6 +1685,41 @@ TEST(UiPty, AnRcVariableMayAuthorTruecolorAndItSurvivesToTheWire) {
 		<< "the rc's truecolor spec did not survive to the wire; saw: " << shell.seen();
 }
 
+// The completion menu wears the file palette (#229), end to end: the SHELL's
+// `LS_COLORS` - no `export` needed here either, though a real dircolors setup
+// exports it - through `shell_knowledge` into #228's resolver and onto the
+// wire around exactly the file-shaped candidate's name.
+//
+// `pala.txt` sorts FIRST and is therefore the selection bar, which never wears
+// a file colour; `palb-dir` is the unselected row the `di` sequence lands on.
+// A plain file at argument position is a `word` candidate and wears no file
+// colour at all - which is the `pala.txt` half of the assertion.
+constexpr std::string_view kFilePaletteRc =
+	"PS1='lesh-test>'\n"
+	"LS_COLORS='di=38;5;123'\n"
+	"cd \"$HOME\"\n";
+
+TEST(UiPty, ACompletedDirectoryWearsTheShellsLsColors) {
+	const scratch_home home{kFilePaletteRc};
+	// The fixture is made HERE rather than by the rc: an external `mkdir` at rc
+	// time runs before the session owns the terminal and gets itself stopped.
+	std::filesystem::create_directories(home.path() + "/pal/palb-dir");
+	{ std::ofstream file{home.path() + "/pal/pala.txt"}; }
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+
+	// `pal` is the whole common prefix, so the second Tab's question is already
+	// ambiguous and the menu opens at once.
+	shell.type("ls pal/pal\t");
+	EXPECT_TRUE(shell.wait_for("38;5;123mpalb-dir"))
+		<< "the directory candidate did not wear the crafted `di`; saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for_uncoloured("pala.txt"))
+		<< "the plain candidate never reached the menu; saw: " << shell.seen();
+	EXPECT_EQ(shell.count_of("38;5;123mpala.txt"), 0u)
+		<< "a plain file wore the directory's colour; saw: " << shell.seen();
+}
+
 // #189: growing the window after shrinking it. The wire is the only thing this
 // harness has, so what these two assert is the pair of shapes the defect made -
 // a second whole prompt (the frame appended rather than replaced, #185) and a
