@@ -366,7 +366,16 @@ struct pager_candidate {
 	friend bool operator==(const pager_candidate&, const pager_candidate&) noexcept = default;
 };
 
-// The pager's whole state (F-28: candidates, selection, scroll; F-29: filter).
+// The pager's whole state (F-28: candidates, selection, scroll).
+//
+// THERE IS NO FILTER AND NO SECOND LIST (#230, retiring F-29). What the user
+// types over an open pager edits the BUFFER through the ordinary `self_insert`
+// floor, and the client re-runs itself over the grown token - so the one list
+// below is always exactly what the client last offered, and `selected` indexes
+// it directly. The retired shape was a `filter` string plus a `matching` index
+// vector narrowing `candidates`; it died because the filter had no visible
+// representation, and the screen and the buffer silently disagreed until an
+// accept.
 //
 // IN THE REPLAY COMPARE, CANDIDATES INCLUDED, and that is the deliberate answer
 // N-3 asks for. `decorations` is compared-always-equal because a reactor's
@@ -381,18 +390,7 @@ struct pager_state {
 	// Everything the client offered, in the order it offered it.
 	std::vector<pager_candidate> candidates;
 
-	// Indices into `candidates` that match `filter`, recomputed whenever either
-	// changes (F-29). Materialized rather than re-derived per read so that
-	// `selected` indexes ONE list and the renderer and the movement actions
-	// cannot disagree about which one.
-	std::vector<std::uint32_t> matching;
-
-	// What the user has typed since the pager opened (F-29). NOT in the buffer:
-	// the pager's own keymap routes unbound printables here through its default
-	// action, so filtering never edits the line it is completing.
-	std::string filter;
-
-	// Into `matching`, never into `candidates`.
+	// Into `candidates`.
 	std::size_t selected = 0;
 
 	// The first grid row shown. A HINT rather than the answer: the renderer
@@ -412,12 +410,10 @@ struct pager_state {
 	position replace_from;
 	position replace_to;
 
-	[[nodiscard]] bool showing() const noexcept { return open && !matching.empty(); }
+	[[nodiscard]] bool showing() const noexcept { return open && !candidates.empty(); }
 
 	void clear() {
 		candidates.clear();
-		matching.clear();
-		filter.clear();
 		selected = 0;
 		scroll_row = 0;
 		open = false;

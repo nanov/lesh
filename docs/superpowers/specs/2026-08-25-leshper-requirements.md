@@ -130,7 +130,7 @@ lesh (POSIX sh with a curated layer — ADR-0001) provides the lexer and parser.
 
 - **F-28** Pager: columns + per-candidate descriptions, scrolls, keyboard-navigable via own keymap. Renders into its own internal surface (A-6); surface API not exposed in v1.
   - Ref: fish `src/pager.cpp` + `pager_t` usage in reader. Note fish 3.4 reused this same pager for Ctrl-R history search (`fill_history_pager` in `src/reader.cpp`) — proof the component generalizes; design ours the same way.
-- **F-29** Typing while pager is open filters candidates incrementally.
+- **F-29** ~~Typing while pager is open filters candidates incrementally.~~ **RETIRED (#230, 2026-09-01).** The filter had no visible representation, so the menu narrowed while the input line and the buffer silently still read the old token. A printable typed over an open pager now edits the BUFFER through the ordinary `self_insert` floor and completion re-runs, so the menu narrows because the token grew; Backspace is an ordinary buffer backspace with the same re-run. fish's behaviour (insert and re-run), preferred over an invisible substring search.
 - **F-30** Unambiguous common prefix inserted without opening pager. Candidate metadata (trailing `/` vs space, quoting) honored.
 - **F-31** Large candidate sets stream from a worker into the pager, generation-gated.
 - **F-32** Incremental history search fwd/back, matches highlighted, own keymap. (fish: `reader_history_search_t`, modes line/prefix/token — token search is worth copying.)

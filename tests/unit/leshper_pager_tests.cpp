@@ -229,13 +229,12 @@ TEST(LeshperPagerCommonPrefix, TheAgreementStopsOnAClusterBoundary) {
 	EXPECT_EQ(text_of(s), "\xE2\x82\xAC") << "the euro sign, whole or not at all";
 }
 
-TEST(LeshperPagerCommonPrefix, TheCommonPrefixIsTakenOverTheFilteredListOnly) {
+TEST(LeshperPagerCommonPrefix, TheCommonPrefixIsTakenOverTheWholeList) {
+	// One list and no second one (#230): the agreement is over exactly what
+	// the client offered, which is exactly what is on screen.
 	pager_state pager;
 	pager.candidates = {{"alpha", pager_kind::word},
-	                    {"alps", pager_kind::word},
-	                    {"beta", pager_kind::word}};
-	pager.filter = "al";
-	pager_refilter(pager);
+	                    {"alps", pager_kind::word}};
 	EXPECT_EQ(pager_common_prefix(pager), "alp");
 }
 
@@ -243,12 +242,15 @@ TEST(LeshperPagerCommonPrefix, TheCommonPrefixIsTakenOverTheFilteredListOnly) {
 // The keymap: #117's opaque-with-a-default, which is the whole of dispatch.
 // ---------------------------------------------------------------------------
 
-TEST(LeshperPagerKeymap, ThePagerMapIsOpaqueAndRoutesUnboundPrintablesToItsFilter) {
+TEST(LeshperPagerKeymap, ThePagerMapIsOpaqueAndRoutesUnboundPrintablesToTheBuffer) {
 	state s;
 	const keymap* map = context_of(s).keymaps().find(keymap_registry::pager);
 	ASSERT_NE(map, nullptr);
+	// Opaque STAYS after #230: the floor would type the character but nothing
+	// would re-run the completer, and every other unbound key must still stop
+	// here rather than fall through to the maps below.
 	EXPECT_TRUE(map->opaque) << "an open pager must take the self_insert floor with it";
-	EXPECT_EQ(map->default_action, "pager_filter_key");
+	EXPECT_EQ(map->default_action, "pager_self_insert");
 }
 
 TEST(LeshperPagerKeymap, ThePagerDeclaresNoIndicator) {
@@ -284,7 +286,7 @@ TEST(LeshperPagerKeymap, ThePagerActionsAreAllRegistered) {
 	registry& reg = context_of(s).actions();
 	for (const char* name : {"pager_next", "pager_previous", "pager_next_row",
 	                         "pager_previous_row", "pager_accept", "pager_close",
-	                         "pager_filter_key", "pager_filter_backspace",
+	                         "pager_self_insert", "pager_backspace",
 	                         "pager_show_completions", "pager_show_history_matches",
 	                         "pager_show_suggestions"}) {
 		int32_t exists = 0;
@@ -342,29 +344,17 @@ TEST(LeshperPagerSelection, MovingWithNoPagerIsHarmless) {
 }
 
 // ---------------------------------------------------------------------------
-// F-29: filtering while typing.
+// #230: typing over an open pager edits the BUFFER. The F-29 filter these
+// cases used to pin is retired; what is pinned instead is the shape the
+// editor alone can promise - the keystroke reaches the buffer through the
+// ordinary `self_insert`, and with NO COMPLETER wired (this fixture's
+// registry has no host) the re-run has nothing to vouch for the list, so the
+// menu closes - zsh's answer, and the honest one when the span under the
+// pager just changed. The with-a-completer narrowing lives in
+// ui_completion_tests.cpp and on the pty, where a completer exists.
 // ---------------------------------------------------------------------------
 
-TEST(LeshperPagerFilter, TypingNarrowsTheListIncrementally) {
-	state s = sized_state();
-	feed what = words({"alpha", "alps", "beta"});
-	ASSERT_EQ(fill(s, what), LESH_PAGER_OPENED);
-	EXPECT_EQ(s.pager.matching.size(), 3u);
-
-	press(s, U'a');
-	EXPECT_EQ(s.pager.filter, "a");
-	EXPECT_EQ(s.pager.matching.size(), 3u) << "beta contains an `a` too";
-	press(s, U'l');
-	EXPECT_EQ(s.pager.matching.size(), 2u);
-	press(s, U'p');
-	press(s, U'h');
-	EXPECT_EQ(s.pager.matching.size(), 1u);
-	EXPECT_EQ(selected_text(s), "alpha");
-}
-
-TEST(LeshperPagerFilter, TheFilterNeverReachesTheBuffer) {
-	// The opaque flag takes the `self_insert` floor with it, which is the whole
-	// of why a printable typed over a pager filters instead of typing.
+TEST(LeshperPagerTyping, APrintableEditsTheBufferAndTheCompleterlessMenuCloses) {
 	state s = sized_state();
 	type(s, "ls ");
 	const generation before = s.gen;
@@ -373,61 +363,73 @@ TEST(LeshperPagerFilter, TheFilterNeverReachesTheBuffer) {
 	what.to = 3;
 	ASSERT_EQ(fill(s, what), LESH_PAGER_OPENED);
 	press(s, U'a');
+	EXPECT_EQ(text_of(s), "ls a") << "what you type is in your buffer";
+	EXPECT_EQ(cursor_of(s), 4u);
+	EXPECT_FALSE(s.gen == before) << "a buffer edit is a generation";
+	EXPECT_FALSE(s.pager.open) << "no completer can re-vouch for the list";
+	EXPECT_EQ(s.keymaps.layers.size(), 1u) << "the pager's keymap went with it";
+	// And the next key means what the line says: another ordinary insert.
 	press(s, U'l');
-	EXPECT_EQ(text_of(s), "ls ") << "filtering is not editing";
-	EXPECT_TRUE(s.gen == before);
-	EXPECT_EQ(s.pager.filter, "al");
+	EXPECT_EQ(text_of(s), "ls al");
 }
 
-TEST(LeshperPagerFilter, BackspaceShortensTheFilterAndThenClosesThePager) {
+TEST(LeshperPagerTyping, BackspaceEditsTheBufferAndTheCompleterlessMenuCloses) {
 	state s = sized_state();
+	type(s, "ls x");
 	feed what = words({"alpha", "beta"});
+	what.from = 4;
+	what.to = 4;
 	ASSERT_EQ(fill(s, what), LESH_PAGER_OPENED);
-	press(s, U'a');
-	press(s, U'l');
-	ASSERT_EQ(s.pager.filter, "al");
 	press(s, delete_key);
-	EXPECT_EQ(s.pager.filter, "a");
-	EXPECT_TRUE(s.pager.open);
-	press(s, delete_key);
-	EXPECT_TRUE(s.pager.filter.empty());
-	EXPECT_TRUE(s.pager.open);
-	// Nothing left to shorten: backing out of the filter backs out of the pager.
-	press(s, delete_key);
+	EXPECT_EQ(text_of(s), "ls ") << "an ordinary backspace, not a filter drop";
 	EXPECT_FALSE(s.pager.open);
 	EXPECT_EQ(s.keymaps.layers.size(), 1u);
 }
 
-TEST(LeshperPagerFilter, BackspaceRemovesAWholeCluster) {
-	pager_state pager;
-	pager.filter = "a\xE2\x82\xAC";  // a€
-	EXPECT_TRUE(pager_filter_pop(pager));
-	EXPECT_EQ(pager.filter, "a");
-	EXPECT_TRUE(pager_filter_pop(pager));
-	EXPECT_TRUE(pager.filter.empty());
-	EXPECT_FALSE(pager_filter_pop(pager));
+TEST(LeshperPagerTyping, ATypedCharacterCoalescesWithTheTypingThatFollows) {
+	// The insert goes through `self_insert` BY NAME, so F-4's coalescing sees
+	// an ordinary keystroke: the character typed over the menu and the ones
+	// typed after it are one run and one undo entry. (The run BEFORE the menu
+	// is its own entry - opening the pager is an action, and every non-typing
+	// action breaks coalescing on both sides.)
+	state s = sized_state();
+	type(s, "ls ");
+	feed what = words({"alpha", "beta"});
+	what.from = 3;
+	what.to = 3;
+	ASSERT_EQ(fill(s, what), LESH_PAGER_OPENED);
+	press(s, U'a');   // over the menu; the completerless re-run closes it
+	press(s, U'l');   // plain typing now, and it must join the same run
+	ASSERT_EQ(text_of(s), "ls al");
+	EXPECT_TRUE(s.undo_one());
+	EXPECT_EQ(text_of(s), "ls ") << "one typing run, one undo entry";
 }
 
-TEST(LeshperPagerFilter, AFilterThatMatchesNothingLeavesNothingSelected) {
+TEST(LeshperPagerTyping, ANamedKeyContributesNoTextAndTheMenuStaysPut) {
+	// `<F5>` bound to nothing reaches the default action with no typable text:
+	// nothing to insert, nothing to re-run, and the menu must not flinch.
 	state s = sized_state();
 	feed what = words({"alpha", "beta"});
 	ASSERT_EQ(fill(s, what), LESH_PAGER_OPENED);
-	press(s, U'z');
-	EXPECT_TRUE(s.pager.matching.empty());
-	EXPECT_EQ(selected_text(s), "<none>");
-	// Accepting nothing is a no-op, not a crash and not an empty insertion.
-	press(s, enter_key);
+	press(s, named_key::f5);
 	EXPECT_EQ(text_of(s), "");
+	EXPECT_TRUE(s.pager.open);
+	EXPECT_EQ(s.pager.candidates.size(), 2u);
 }
 
-TEST(LeshperPagerFilter, FilteringKeepsPointingAtTheSelectedCandidateWhereItCan) {
+TEST(LeshperPagerTyping, AnUnboundControlCharacterIsSwallowedNotTyped) {
+	// #230's scope is unbound PRINTABLES and Backspace, nothing else. The
+	// default action fires for any lone key, so it must restate the floor's
+	// printable rule itself: an unbound Ctrl-L over the menu neither writes a
+	// control byte into the buffer nor disturbs the list.
 	state s = sized_state();
-	feed what = words({"alpha", "beta", "gamma"});
+	feed what = words({"alpha", "beta"});
 	ASSERT_EQ(fill(s, what), LESH_PAGER_OPENED);
-	press(s, tab_key);
-	ASSERT_EQ(selected_text(s), "beta");
-	press(s, U'a');   // all three still match
-	EXPECT_EQ(selected_text(s), "beta");
+	press(s, static_cast<char32_t>(0x0C));   // Ctrl-L, unbound in the pager map
+	EXPECT_EQ(text_of(s), "");
+	EXPECT_TRUE(s.pager.open);
+	EXPECT_EQ(s.pager.candidates.size(), 2u);
+	EXPECT_EQ(s.keymaps.layers.back(), "pager");
 }
 
 // ---------------------------------------------------------------------------
@@ -797,7 +799,7 @@ TEST(LeshperPagerClients, HistoryMatchesFillTheSameSurfaceThroughTheSameAction) 
 
 	fixture.loop.invoke(s, "pager_show_history_matches", invocation{});
 	ASSERT_TRUE(s.pager.open) << "two entries that share no extension of `git` open a list";
-	EXPECT_EQ(s.pager.matching.size(), 2u);
+	EXPECT_EQ(s.pager.candidates.size(), 2u);
 	EXPECT_EQ(s.pager.candidates[0].kind, pager_kind::plain);
 	// A history entry replaces the whole line, which is the span this client
 	// opened on.
@@ -898,7 +900,7 @@ TEST(LeshperPagerReplay, TwoStatesThatWereFedAndDrivenAlikeCompareEqual) {
 	feed second = words({"alpha", "alps", "beta"});
 	ASSERT_EQ(fill(one, first), LESH_PAGER_OPENED);
 	ASSERT_EQ(fill(two, second), LESH_PAGER_OPENED);
-	press(one, U'a');
+	press(one, U'a');   // #230: edits the buffer and (completerless) closes
 	press(two, U'a');
 	press(one, tab_key);
 	press(two, tab_key);
@@ -925,7 +927,6 @@ TEST(LeshperPagerReplay, AClosedPagerCompareEqualToOneThatNeverOpened) {
 	state two = sized_state();
 	feed what = words({"alpha", "beta"});
 	ASSERT_EQ(fill(one, what), LESH_PAGER_OPENED);
-	press(one, U'a');
 	press(one, tab_key);
 	press(one, escape_key);
 	EXPECT_TRUE(one == two);

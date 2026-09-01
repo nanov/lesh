@@ -1631,7 +1631,7 @@ void event_loop::render() {
 	// reference is valid until the next resolve with different arguments, so it
 	// must be taken fresh inside the turn and never cached across a yield - and
 	// what makes it affordable is the same contract's cache: a Tab, and every
-	// filtering keystroke after it, is four `string_view` compares and zero
+	// menu-narrowing keystroke after it, is four `string_view` compares and zero
 	// allocation unless a variable actually changed. Gated on the pager
 	// SHOWING so a plain repaint - the steady state the allocation pin in
 	// allocation_tests.cpp measures - reads no variables at all.

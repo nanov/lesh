@@ -435,7 +435,7 @@ TEST(LeshperKeymapRegistry, DismissAndThePerCharacterAcceptAreBoundInNoDefaultKe
 TEST(LeshperKeymapRegistry, ViCommandIsOpaqueAndViInsertIsNot) {
 	// The skeleton's one load-bearing property. Command mode must swallow an
 	// unbound printable, and the flag that does it is the same one the completion
-	// pager will set (F-29) - not a mode-specific rule in dispatch.
+	// pager sets - not a mode-specific rule in dispatch.
 	keymap_registry maps;
 	maps.install_defaults();
 	ASSERT_NE(maps.find(keymap_registry::vi_command), nullptr);
@@ -629,11 +629,12 @@ TEST(LeshperKeymapDispatch, TheTopmostKeymapWinsAndTheOneBelowStillAnswersForThe
 }
 
 TEST(LeshperKeymapDispatch, AnOpaqueKeymapStopsLookupAndTakesTheFloorWithIt) {
-	// F-29's hatch, and the rule that makes vi command mode possible without a
+	// #117's hatch, and the rule that makes vi command mode possible without a
 	// mode-specific branch anywhere in dispatch: an opaque keymap is the bottom of
 	// the stack while it is pushed, and the `self_insert` floor is conceptually
-	// beneath the bottom - so it goes too. A pager whose map swallowed keys but
-	// still let printables type themselves would be no pager at all.
+	// beneath the bottom - so it goes too. The real pager map catches printables
+	// with a default action (#230 made that default TYPE, then re-list); what is
+	// pinned here is the bare flag with no default, which must swallow.
 	state s;
 	editing_context& context = context_of(s);
 	keymap* pager = context.keymaps().create("pager");
@@ -652,13 +653,13 @@ TEST(LeshperKeymapDispatch, AnOpaqueKeymapStopsLookupAndTakesTheFloorWithIt) {
 }
 
 TEST(LeshperKeymapDispatch, AnOpaqueKeymapsDefaultActionCatchesWhatItSwallowed) {
-	// The other half of F-29: the pager routes unbound printables to its filter
-	// action. Nothing in dispatch knows what a pager is.
+	// The other half of the hatch: the pager routes unbound printables to its
+	// default action. Nothing in dispatch knows what a pager is.
 	state s;
 	editing_context& context = context_of(s);
 	keymap* pager = context.keymaps().create("pager");
 	pager->opaque = true;
-	pager->default_action = "self_insert";   // stands in for the filter action
+	pager->default_action = "self_insert";   // stands in for `pager_self_insert`
 
 	s.keymaps.push("pager");
 	type(s, "zq");

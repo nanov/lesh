@@ -1438,7 +1438,6 @@ int32_t lesh_pager_add(lesh_editor* editor, const char* bytes, size_t length,
 int32_t lesh_pager_commit(lesh_editor* editor, uint32_t* outcome_out) {
 	LESH_EDITOR_HANDLE(editor);
 	pager_state& pager = editor->target->pager;
-	lesh::leshper::pager_refilter(pager);
 
 	// What the user has typed of the span, read from the STAGED bytes: an action
 	// that edited before committing is completing what it wrote.
@@ -1500,7 +1499,7 @@ int32_t lesh_pager_status(lesh_editor* editor, int32_t* open_out, size_t* count_
 	if (open_out != nullptr)
 		*open_out = pager.showing() ? 1 : 0;
 	if (count_out != nullptr)
-		*count_out = pager.matching.size();
+		*count_out = pager.candidates.size();
 	if (selected_out != nullptr)
 		*selected_out = pager.selected;
 	return LESH_OK;
@@ -1552,30 +1551,44 @@ int32_t lesh_pager_move(lesh_editor* editor, int64_t by, uint32_t axis) {
 	return LESH_OK;
 }
 
+int32_t lesh_pager_show(lesh_editor* editor) {
+	LESH_EDITOR_HANDLE(editor);
+	lesh::leshper::state& target = *editor->target;
+	pager_state& pager = target.pager;
+	// An empty set is a close, exactly as an empty commit is: a menu with
+	// nothing in it is `showing() == false` anyway, so "open but empty" would
+	// be an invisible pager whose opaque keymap still swallowed every key -
+	// the same invisible-state shape #230 retired the filter for.
+	if (pager.candidates.empty()) {
+		close_pager(editor);
+		return LESH_OK;
+	}
+	pager.open = true;
+	pager.selected = 0;
+	pager.scroll_row = 0;
+	// Guarded where `commit`'s push is not, because `show` is the verb a
+	// refresh calls: `lesh_pager_open` popped the layer if this pager held it,
+	// but a caller that showed twice without reopening must not stack two.
+	if (target.keymaps.layers.empty()
+	    || target.keymaps.layers.back() != pager_keymap_name)
+		target.keymaps.push(pager_keymap_name);
+	return LESH_OK;
+}
+
+/* The two retired F-29 verbs (#230). No-ops by design - abi.h argues why the
+ * symbols stay - and LESH_ERR_NOTFOUND is the status each already answered
+ * for an empty filter, which every caller these verbs ever had treated as the
+ * ordinary nothing. */
 int32_t lesh_pager_filter_push(lesh_editor* editor, const char* bytes, size_t length) {
 	LESH_EDITOR_HANDLE(editor);
 	if (bytes == nullptr && length != 0)
 		return LESH_ERR_INVAL;
-	pager_state& pager = editor->target->pager;
-	if (!pager.open)
-		return LESH_ERR_NOTFOUND;
-	if (length == 0)
-		return LESH_OK;
-	pager.filter.append(bytes, length);
-	lesh::leshper::pager_refilter(pager);
-	lesh::leshper::pager_reveal(pager, grid_of(editor));
-	return LESH_OK;
+	return LESH_ERR_NOTFOUND;
 }
 
 int32_t lesh_pager_filter_pop(lesh_editor* editor) {
 	LESH_EDITOR_HANDLE(editor);
-	pager_state& pager = editor->target->pager;
-	if (!pager.open)
-		return LESH_ERR_NOTFOUND;
-	if (!lesh::leshper::pager_filter_pop(pager))
-		return LESH_ERR_NOTFOUND;
-	lesh::leshper::pager_reveal(pager, grid_of(editor));
-	return LESH_OK;
+	return LESH_ERR_NOTFOUND;
 }
 
 } // extern "C"
@@ -1643,16 +1656,17 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	const generation before = target.gen;
 	const position cursor_before = target.cursor;
 	// THE PAGER'S IDENTITY, for the repaint rule at the bottom (#214). A pager
-	// open, cycle, refilter or close changes neither the generation nor the
+	// open, cycle, re-list or close changes neither the generation nor the
 	// cursor - the two things that rule compares - so without this snapshot the
 	// menu waited, invisible, for the next unrelated repaint, and Tab read as a
 	// hang. Sizes rather than contents: every mutation the pager can undergo
-	// moves at least one of these five.
+	// moves at least one of these four. (The filter's size was the fifth until
+	// #230 retired it; a typed character now edits the buffer, which the
+	// generation half of the rule already sees.)
 	const bool pager_open_before = target.pager.open;
 	const std::size_t pager_selected_before = target.pager.selected;
 	const std::uint16_t pager_scroll_before = target.pager.scroll_row;
-	const std::size_t pager_matching_before = target.pager.matching.size();
-	const std::size_t pager_filter_before = target.pager.filter.size();
+	const std::size_t pager_count_before = target.pager.candidates.size();
 
 	// The handle is a member, reused: dispatch happens once per keystroke and
 	// N-2 wants the hot path free of allocation the loop did not have to do.
@@ -1824,8 +1838,7 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	const bool pager_changed = target.pager.open != pager_open_before
 	                           || target.pager.selected != pager_selected_before
 	                           || target.pager.scroll_row != pager_scroll_before
-	                           || target.pager.matching.size() != pager_matching_before
-	                           || target.pager.filter.size() != pager_filter_before;
+	                           || target.pager.candidates.size() != pager_count_before;
 	if (target.gen != before || result.cursor_moved || pager_changed) {
 		result.produced.push_back(render_request{});
 		if (target.gen != before)

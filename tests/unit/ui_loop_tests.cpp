@@ -1592,7 +1592,6 @@ public:
 		s.pager.candidates.push_back(pager_candidate{"adir", pager_kind::directory});
 		s.pager.candidates.push_back(pager_candidate{"beta.txt", pager_kind::word});
 		s.pager.candidates.push_back(pager_candidate{"afile.tar", pager_kind::file});
-		pager_refilter(s.pager);
 		s.pager.open = true;
 		s.gen.bump();
 	}

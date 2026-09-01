@@ -697,8 +697,8 @@ void keymap_registry::install_defaults() {
 	// Opaque is what makes command mode command mode. The `self_insert` floor is
 	// the bottom of the stack, and a mode where an unbound `z` types a `z` is not
 	// vi - so the map that must swallow unbound printables says exactly that,
-	// through the same flag the completion pager will use (F-29), with no default
-	// action to catch them.
+	// through the same flag the completion pager uses, with no default action to
+	// catch them.
 	keymap* command_map = create(vi_command);
 	command_map->indicator = "NORMAL";
 	command_map->opaque = true;
@@ -811,7 +811,7 @@ void keymap_registry::install_defaults() {
 	// as a binding, and #117 already built the shape for it: an opaque keymap
 	// whose default action catches whatever arrives. No second input mode, no
 	// "read a character" call anywhere - the same machinery the completion pager
-	// uses to route unbound printables to its filter (F-29).
+	// uses to route unbound printables into the buffer (#230).
 	keymap* find_map = create("vi_find_char");
 	find_map->opaque = true;
 	find_map->default_action = "vi_find_char_target";
@@ -820,13 +820,21 @@ void keymap_registry::install_defaults() {
 	replace_map->opaque = true;
 	replace_map->default_action = "vi_replace_char_with";
 
-	// --- pager: the map #117 was shaped for (#138, F-28 to F-30) -------------
+	// --- pager: the map #117 was shaped for (#138; #230 retired F-29) --------
 	//
-	// OPAQUE WITH A DEFAULT ACTION, which is the whole of the pager's dispatch.
+	// OPAQUE WITH A DEFAULT ACTION, which is the whole of the pager's dispatch -
 	// #117 decision 4 promised "the pager needs zero special dispatch" and this
-	// is what cashes it: opaque stops the lookup AND takes the `self_insert`
-	// floor with it, so a printable typed over an open pager cannot reach the
-	// buffer; the default action then routes it to the filter, which is F-29.
+	// still cashes it. What the default DOES reversed in #230: F-29 routed a
+	// printable to an invisible side-channel filter, so the menu narrowed while
+	// the input line and the buffer silently read something else until an
+	// accept. Now `pager_self_insert` puts the character IN THE BUFFER through
+	// the ordinary `self_insert` and re-runs completion, so the menu narrows
+	// because the token grew - what you type is in your buffer, which both
+	// reference shells agree on (fish inserts and re-runs; zsh's `menu-select`
+	// ends menu selection on a self-insert). Opaque STAYS: the floor would type
+	// the character but nothing would re-run the completer, and every other
+	// unbound key must still stop here rather than fall through to the maps
+	// below - only unbound printables and Backspace changed hands.
 	// editor.cpp has no branch for any of it.
 	//
 	// NO INDICATOR, deliberately. F-40's indicator reads the topmost keymap that
@@ -835,7 +843,7 @@ void keymap_registry::install_defaults() {
 	// over visual mode, which is the case keymap.h's note about this map names.
 	keymap* pager_map = create(pager);
 	pager_map->opaque = true;
-	pager_map->default_action = "pager_filter_key";
+	pager_map->default_action = "pager_self_insert";
 	// Tab cycles, which is what Tab has meant in a menu since tcsh. `<S-Tab>`
 	// parses today and the decoder does not read CSI Z yet (keymap.h says so);
 	// binding it is the notation and the decoder growing into each other.
@@ -859,10 +867,11 @@ void keymap_registry::install_defaults() {
 	bind_notation(*pager_map, "<Esc>", "pager_close");
 	bind_notation(*pager_map, "<C-g>", "pager_close");
 	// Three spellings of Backspace, the same three every other default table
-	// carries.
-	bind_notation(*pager_map, "<BS>", "pager_filter_backspace");
-	bind_notation(*pager_map, "<C-h>", "pager_filter_backspace");
-	bind_notation(*pager_map, "<BSKey>", "pager_filter_backspace");
+	// carries. An ordinary buffer backspace plus the re-run since #230 - the
+	// filter-drop it used to mean went with the filter.
+	bind_notation(*pager_map, "<BS>", "pager_backspace");
+	bind_notation(*pager_map, "<C-h>", "pager_backspace");
+	bind_notation(*pager_map, "<BSKey>", "pager_backspace");
 }
 
 // ---------------------------------------------------------------------------
@@ -930,7 +939,7 @@ found walk_stack(const keymap_registry& maps, const keymap_stack& stack,
 			// Nothing below is consulted, and that includes the floor: the floor
 			// is conceptually the bottom of the stack, and a keymap that stops
 			// lookup stops it too. This is what lets vi command mode swallow an
-			// unbound printable and the pager route one to its filter.
+			// unbound printable and the pager route one through its own default.
 			seen.floored = false;
 			break;
 		}
@@ -942,7 +951,7 @@ found walk_stack(const keymap_registry& maps, const keymap_stack& stack,
 //
 // The default action and the floor both apply to a LONE key and deliberately
 // not to a sequence. An abandoned `<C-x>q` is a mistake, and typing the `q` out
-// of it - or handing it to the pager's filter - is the wrong recovery from one.
+// of it - into the buffer, over a pager or not - is the wrong recovery from one.
 // zle's answer, not vim's: vim replays an unmatched prefix as literal input,
 // which needs dispatch to re-enter itself, and zsh is the lineage F-11 names.
 resolution settle(const found& seen, std::string_view candidate, bool printable) {

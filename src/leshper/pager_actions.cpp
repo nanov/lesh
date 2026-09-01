@@ -17,7 +17,7 @@
 // #117 CALLED THIS ONE OUT BY NAME: "the pager needs zero special dispatch".
 // Nothing below is reached by a branch in editor.cpp. The pager's keymap is
 // opaque with a default action, and that is the whole mechanism - unbound
-// printables arrive at `pager_filter_key` through the same per-keymap default
+// printables arrive at `pager_self_insert` through the same per-keymap default
 // that hands `f` its target character in vi.
 
 #include "leshper/abi.h"
@@ -74,31 +74,115 @@ int32_t pager_close(lesh_editor* editor, const lesh_invocation*, void*) {
 	return lesh_pager_close(editor);
 }
 
-// --- Filtering (F-29) -------------------------------------------------------
+// --- Typing (#230, which retired F-29's filter) -----------------------------
 
-// The keymap's DEFAULT ACTION, which is the whole of F-29's mechanism. #117
-// decision 4 built the per-keymap default for exactly this: an unbound printable
-// reaches the filter because the pager's map is opaque and names a default, and
-// editor.cpp needed no branch to make it so.
+// Re-runs completion over the just-edited buffer and SHOWS what it finds -
+// the second half of both actions below, and the fill loop is deliberately
+// `offer_completion`'s (builtin_actions.cpp) with `lesh_pager_show` where
+// that one commits: a re-run under a typed key must never take F-30's insert
+// branch, or typing `p` over `album.txt alpha.txt` would write `alpha.txt `
+// into the buffer - text nobody typed. `show` keeps a one-entry list ON
+// SCREEN for the same reason.
 //
-// `keys` is the text the sequence would have typed - a named key contributes
-// nothing, so `<F5>` bound to nothing filters by nothing rather than by garbage.
-int32_t pager_filter_key(lesh_editor* editor, const lesh_invocation* how, void*) {
-	if (how == nullptr || how->keys == nullptr || how->keys_length == 0)
-		return LESH_OK;
-	const int32_t status = lesh_pager_filter_push(editor, how->keys, how->keys_length);
-	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
+// WHY THE PAGER STAYS OPEN ACROSS THE RE-RUN: continuity is the point of
+// typing-to-narrow. The list closes and reopens inside this one action turn -
+// `lesh_pager_open` drops the old set, `show` raises the new one - and the
+// screen only ever sees the finished state, so to the user the menu simply
+// narrows as the token grows. fish is the reference: it inserts the character
+// and re-runs completion with the pager up.
+//
+// WHY A TOKEN THAT MATCHES NOTHING CLOSES rather than showing an empty menu:
+// an empty menu paints zero rows (`showing()` is already false), so "open but
+// empty" would be an INVISIBLE pager whose opaque keymap still swallowed
+// Enter and Tab - the exact silently-disagreeing-state shape this ticket
+// retired the filter for. Closing pops the keymap too, so the next key means
+// what the line says it means.
+//
+// AND NO COMPLETER AT ALL ALSO CLOSES: the buffer just changed under a list
+// that only a re-run could vouch for, and the span the pager opened on may no
+// longer be the token's. With nothing to re-ask, dropping the stale menu is
+// the honest degrade - zsh's `menu-select` does exactly this (a self-insert
+// ends menu selection), and zsh is the lineage F-11 names.
+//
+// WHAT THE RE-RUN COSTS, per keystroke and only while a menu is open: exactly
+// one Tab. Synchronous on the loop thread, which is §6.9 decision 2's v1
+// shape, and the same price `complete_word` already pays a SECOND time when a
+// completed directory stays open. For a path token that is one readdir of one
+// directory - never a tree walk; for command position it is the `$PATH` walk,
+// memoized per call (completion.cpp). The pager's own keys - cycling, accept,
+// close - never come through here and pay nothing, and the paint path is
+// untouched: `render_pager` allocates nothing new for a shorter list.
+int32_t relist_completions(lesh_editor* editor) {
+	size_t count = 0;
+	int32_t status = lesh_complete(editor, &count);
+	if (status == LESH_ERR_NOTFOUND)
+		return lesh_pager_close(editor);   // no completer can vouch for the list
+	if (status != LESH_OK)
+		return status;
+	size_t from = 0;
+	size_t to = 0;
+	status = lesh_completion_range(editor, &from, &to);
+	if (status != LESH_OK)
+		return status;
+	status = lesh_pager_open(editor, from, to);
+	if (status != LESH_OK)
+		return status;
+	char candidate[kCandidateBytes];
+	for (size_t index = 0; index < count; ++index) {
+		size_t length = 0;
+		uint32_t kind = LESH_PAGER_WORD;
+		// A candidate too long for the scratch is SKIPPED, not truncated -
+		// offer_completion's rule, for offer_completion's reason.
+		if (lesh_completion_candidate(editor, index, candidate, sizeof(candidate),
+		                              &length, &kind) != LESH_OK)
+			continue;
+		if (length > sizeof(candidate))
+			continue;
+		(void)lesh_pager_add(editor, candidate, length, kind);
+	}
+	return lesh_pager_show(editor);
 }
 
-// Backspace: shorten the filter, and CLOSE when there is nothing left to
-// shorten. Closing is the decision - a pager whose filter is empty is a pager
-// the user has backed out of, and leaving it open would make Backspace a key
-// that does nothing at exactly the moment it looks like it should undo the
-// opening.
-int32_t pager_filter_backspace(lesh_editor* editor, const lesh_invocation*, void*) {
-	if (lesh_pager_filter_pop(editor) == LESH_ERR_NOTFOUND)
-		return lesh_pager_close(editor);
-	return LESH_OK;
+// The keymap's DEFAULT ACTION (#230). #117 decision 4 built the per-keymap
+// default for exactly this dispatch shape; what changed is what it DOES: the
+// key edits the buffer through the ordinary `self_insert` - composed by name,
+// so it is the same staged write with the same F-4 coalescing a bare keystroke
+// gets - and then the menu is re-listed over the grown token.
+//
+// `keys` is the text the sequence would have typed - a named key contributes
+// nothing, so `<F5>` bound to nothing types nothing and the menu stays put.
+//
+// ONLY A PRINTABLE TYPES, restated here because a default action fires for
+// ANY lone key where the `self_insert` floor fires only for printables
+// (`is_self_inserting`): an unbound C0 control - Ctrl-L, say - arrives as
+// one raw byte of "text", and writing it into the buffer would hand a
+// control character to a rule that only ever moved PRINTABLES (#230's scope:
+// unbound printables and Backspace, nothing else). Swallowed instead, which
+// is what opaque did with it before and what the floor would do below.
+int32_t pager_self_insert(lesh_editor* editor, const lesh_invocation* how, void*) {
+	if (how == nullptr || how->keys == nullptr || how->keys_length == 0)
+		return LESH_OK;
+	const unsigned char first = static_cast<unsigned char>(how->keys[0]);
+	if (how->keys_length == 1 && (first < 0x20 || first == 0x7F))
+		return LESH_OK;
+	const int32_t status = lesh_action_invoke(editor, "self_insert", how);
+	if (status != LESH_OK)
+		return status;
+	return relist_completions(editor);
+}
+
+// Backspace: an ordinary `delete_backward_char` on the buffer, then the same
+// re-run - so backing out of a typed character returns to the wider menu the
+// shorter token earns. At the start of the line the delete is its usual
+// no-op and the re-run simply re-lists; the close-when-empty rule above is
+// what retires the old "backspace on an empty filter closes" special case.
+int32_t pager_backspace(lesh_editor* editor, const lesh_invocation* how, void*) {
+	lesh_invocation none{};
+	const int32_t status =
+		lesh_action_invoke(editor, "delete_backward_char", how != nullptr ? how : &none);
+	if (status != LESH_OK)
+		return status;
+	return relist_completions(editor);
 }
 
 // --- The three clients (#137 decision 3: one pager, three clients) ----------
@@ -186,8 +270,8 @@ constexpr builtin builtins[] = {
 	{"pager_previous_row", pager_previous_row},
 	{"pager_accept", pager_accept},
 	{"pager_close", pager_close},
-	{"pager_filter_key", pager_filter_key},
-	{"pager_filter_backspace", pager_filter_backspace},
+	{"pager_self_insert", pager_self_insert},
+	{"pager_backspace", pager_backspace},
 	{"pager_show_completions", pager_show_completions},
 	{"pager_show_history_matches", pager_show_history_matches},
 	{"pager_show_suggestions", pager_show_suggestions},

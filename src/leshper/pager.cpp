@@ -1,7 +1,6 @@
 #include "leshper/pager.h"
 
 #include "leshper/sgr.h"
-#include "substrate/assert.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -47,7 +46,7 @@ std::uint16_t pager_row_budget(std::uint16_t rows) noexcept {
 pager_grid measure_pager(const pager_state& pager, std::uint16_t columns,
                          std::uint16_t max_rows, const grapheme::width_policy& policy) {
 	pager_grid grid;
-	grid.count = pager.matching.size();
+	grid.count = pager.candidates.size();
 	if (grid.count == 0 || columns == 0 || max_rows == 0)
 		return grid;
 
@@ -55,8 +54,7 @@ pager_grid measure_pager(const pager_state& pager, std::uint16_t columns,
 	// "columns sized to the longest candidate", with the marker counted because
 	// the marker is drawn inside the column.
 	int widest = 1;
-	for (const std::uint32_t index : pager.matching) {
-		const pager_candidate& one = pager.candidates[index];
+	for (const pager_candidate& one : pager.candidates) {
 		int width = grapheme::string_width(one.text, policy);
 		if (pager_marker(one.kind) != '\0')
 			++width;
@@ -151,7 +149,7 @@ surface render_pager(cluster_pool& pool, const pager_state& pager, const pager_g
 			                           * grid.columns + column;
 			if (at >= grid.count)
 				break;
-			const pager_candidate& one = pager.candidates[pager.matching[at]];
+			const pager_candidate& one = pager.candidates[at];
 			const bool is_selected = at == pager.selected;
 			const style& pen = is_selected ? pens.selected : pens.entry;
 			const std::uint16_t start =
@@ -194,7 +192,7 @@ surface render_pager(cluster_pool& pool, const pager_state& pager, const pager_g
 			// PER-ROW COST: `pager_file_sequence` is table reads plus ls.c's
 			// suffix walk, `apply_sgr_parameters` is a constexpr scan of a
 			// dozen bytes; nothing here allocates, which is what the
-			// every-keystroke repaint of a filtered menu requires.
+			// every-keystroke repaint of a narrowing menu requires.
 			style name_pen = pen;
 			if (!is_selected && colors != nullptr) {
 				const std::string_view seq =
@@ -219,38 +217,8 @@ surface render_pager(cluster_pool& pool, const pager_state& pager, const pager_g
 // The operations.
 // ---------------------------------------------------------------------------
 
-void pager_refilter(pager_state& pager) {
-	// The candidate the selection was on, so that filtering keeps pointing at
-	// it where it can. Typing a filter that narrows past the selected entry is
-	// the ordinary case and lands on the first match, which is what a user
-	// typing to find something means.
-	const pager_candidate* was =
-		pager.selected < pager.matching.size()
-			? &pager.candidates[pager.matching[pager.selected]]
-			: nullptr;
-
-	pager.matching.clear();
-	for (std::size_t index = 0; index < pager.candidates.size(); ++index) {
-		if (pager.filter.empty()
-		    || pager.candidates[index].text.find(pager.filter) != std::string::npos)
-			pager.matching.push_back(static_cast<std::uint32_t>(index));
-	}
-
-	pager.selected = 0;
-	if (was != nullptr) {
-		for (std::size_t at = 0; at < pager.matching.size(); ++at) {
-			if (&pager.candidates[pager.matching[at]] == was) {
-				pager.selected = at;
-				break;
-			}
-		}
-	}
-	if (pager.matching.empty())
-		pager.scroll_row = 0;
-}
-
 void pager_move(pager_state& pager, std::int64_t by) {
-	const std::int64_t count = static_cast<std::int64_t>(pager.matching.size());
+	const std::int64_t count = static_cast<std::int64_t>(pager.candidates.size());
 	if (count == 0) {
 		pager.selected = 0;
 		return;
@@ -283,27 +251,10 @@ void pager_reveal(pager_state& pager, const pager_grid& grid) {
 	pager.scroll_row = first;
 }
 
-bool pager_filter_pop(pager_state& pager) {
-	if (pager.filter.empty())
-		return false;
-	// The last CLUSTER, not the last byte: a filter is text a human typed and
-	// backspace removes what they see (F-3's rule, at the one place the pager
-	// shortens text).
-	std::size_t last = 0;
-	for (std::size_t at = 0; at < pager.filter.size();) {
-		last = at;
-		at = grapheme::next_boundary(pager.filter, at);
-		LESH_ASSERT(at > last);
-	}
-	pager.filter.resize(last);
-	pager_refilter(pager);
-	return true;
-}
-
 const pager_candidate* pager_selected(const pager_state& pager) noexcept {
-	if (pager.selected >= pager.matching.size())
+	if (pager.selected >= pager.candidates.size())
 		return nullptr;
-	return &pager.candidates[pager.matching[pager.selected]];
+	return &pager.candidates[pager.selected];
 }
 
 // ---------------------------------------------------------------------------
@@ -311,12 +262,12 @@ const pager_candidate* pager_selected(const pager_state& pager) noexcept {
 // ---------------------------------------------------------------------------
 
 std::string pager_common_prefix(const pager_state& pager) {
-	if (pager.matching.empty())
+	if (pager.candidates.empty())
 		return {};
 
-	std::string_view shared{pager.candidates[pager.matching.front()].text};
-	for (const std::uint32_t index : pager.matching) {
-		const std::string_view one{pager.candidates[index].text};
+	std::string_view shared{pager.candidates.front().text};
+	for (const pager_candidate& candidate : pager.candidates) {
+		const std::string_view one{candidate.text};
 		std::size_t agree = 0;
 		while (agree < shared.size() && agree < one.size() && shared[agree] == one[agree])
 			++agree;
@@ -330,7 +281,7 @@ std::string pager_common_prefix(const pager_state& pager) {
 	// Back off to the last cluster boundary the agreement reached. Two names
 	// agreeing on the first two bytes of a three-byte character agree on nothing
 	// anybody can insert.
-	const std::string_view whole{pager.candidates[pager.matching.front()].text};
+	const std::string_view whole{pager.candidates.front().text};
 	std::size_t boundary = 0;
 	for (std::size_t at = 0; at < whole.size();) {
 		const std::size_t next = grapheme::next_boundary(whole, at);
@@ -344,16 +295,16 @@ std::string pager_common_prefix(const pager_state& pager) {
 
 pager_decision decide_pager(const pager_state& pager, std::string_view typed) {
 	pager_decision answer;
-	if (pager.matching.empty())
+	if (pager.candidates.empty())
 		return answer;
 
-	if (pager.matching.size() == 1) {
+	if (pager.candidates.size() == 1) {
 		// One candidate is never ambiguous, and it inserts WHOLE - text plus its
 		// kind's trailer - even when the user had already typed all of it. That
 		// is what makes a second Tab on a finished word add the space rather
 		// than open a pager over one entry.
 		answer.what = pager_decision::kind::insert;
-		pager_insertion(pager.candidates[pager.matching.front()], answer.text);
+		pager_insertion(pager.candidates.front(), answer.text);
 		return answer;
 	}
 
