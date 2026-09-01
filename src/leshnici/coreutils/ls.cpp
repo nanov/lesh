@@ -31,6 +31,17 @@
 #include <unistd.h>
 #include <vector>
 
+// The BSD layer's two questions (#225): what the extended attributes say and
+// what the ACL says. Darwin has both APIs; Linux spells the first `llistxattr`
+// in the same header and answers the second THROUGH it (an ACL there IS the
+// `system.posix_acl_access` attribute), so no libacl dependency is taken.
+#if defined(__APPLE__)
+#include <sys/acl.h>
+#include <sys/xattr.h>
+#elif defined(__linux__)
+#include <sys/xattr.h>
+#endif
+
 // POSIX XCU `ls`, WHOLE (#180), plus coreutils' long spellings, selection
 // patterns and layout knobs (#219), its human sizes (#220), its sort words
 // (#221), its quoting styles (#222), its time styles (#223) and its colours
@@ -72,10 +83,16 @@
 // ended the "-G is deliberately absent" era this comment used to document. See
 // `make_ls_spec` and the colour section below.
 //
-// What is still absent is the rest of #181's table - the BSD layer (7/7),
-// whose LSCOLORS parser slots into `resolve_palette`'s marked seam - and where
-// an absence is visible from here it is argued where it happens rather than
-// left to be discovered.
+// #225 ADDED THE BSD/macOS LAYER, and its reference is the OTHER ls - apple
+// file_cmds' `ls.c`/`print.c`, read at main and measured against `/bin/ls` on
+// this machine: `LSCOLORS` as `resolve_palette`'s second parser (parsecolors'
+// 11 fg/bg letter pairs translated into the SAME `_color` slots LS_COLORS
+// fills), the long format's 11th mode column (`@` for xattrs, `+` for an ACL,
+// file_cmds' precedence), and `-@`/`-e` printing the attributes and the ACL
+// under the row. The FACTS are flavour-independent - a gnu-flavoured build
+// shows them the moment it is asked - and only the palette DEFAULTS ever
+// follow `kGFlavor`. Where an absence is visible from here it is argued where
+// it happens rather than left to be discovered.
 //
 // What #165 shipped was `-a -l -1`, a byte-order sort and a space-wrapped
 // listing that was not anybody's column layout. That was the right first move
@@ -87,11 +104,12 @@
 //
 // THE BEHAVIOURAL REFERENCE IS coreutils' `ls.c`, read at master and MEASURED
 // against the GNU coreutils 9.11 on this machine's PATH, and the divergences are
-// two, each argued where it happens:
+// down to one, argued where it happens (#225 RETIRED the other: "the mode
+// string stops at `S`/`s`/`T`/`t`" was #180 calling the trailing `@`/`+` a
+// GNU-only nicety, which the owner's GNU-vs-BSD table found to be exactly
+// backwards - it is the BSD/macOS convention, and it lives in `print_long` and
+// `gobble_bsd_facts` now):
 //
-//   - the mode string stops at `S`/`s`/`T`/`t`. The trailing `+`/`@` for an ACL
-//     or an xattr is a GNU/Darwin extension, needs a second syscall per entry,
-//     and says nothing POSIX defines.
 //   - a character or block special file prints its SIZE, not `major, minor`.
 //     The device macros live in different headers on Linux and Darwin, and the
 //     field is not one POSIX makes `ls` print.
@@ -337,6 +355,11 @@ struct ls_opts {
 	bool blocks = false;          // -s
 	bool kibibytes = false;       // -k
 	bool backups = false;         // -B: skip the names ending in `~`
+	// The BSD pair (#225), file_cmds' `f_xattr` and `f_acl`: each is read ONLY
+	// by the long format, exactly as apple ls reads them only in printlong - a
+	// bare `ls -@` changes nothing, measured against /bin/ls.
+	bool list_xattrs = false;  // -@: each xattr's name and size under the row
+	bool list_acl = false;     // -e: the ACL under the row
 
 	// `-h`, `--si` and `--block-size=SIZE`. The SIZE is a VIEW into argv and is
 	// read after the parse, in `read_block_size`, because what it means is two
@@ -628,6 +651,12 @@ template <g_flavor F>
 		.help("use the status change time for sorting and for the long format"),
 	args::option{'d', "directory", args::field<&ls_opts::immediate_dirs>}
 		.help("list a directory operand itself rather than its contents"),
+	// `-e` and `-@` (#225) are apple file_cmds' letters, short-only exactly as
+	// it declares them - inventing long names for another system's letters would
+	// be names `ls` could never take back. Both flavours carry them: the facts
+	// they print are the filesystem's, not a flavour's.
+	args::option{'e', args::field<&ls_opts::list_acl>}
+		.help("with -l, write each file's ACL on the lines under its row"),
 	args::option{'f', args::field<&ls_opts::sort_by>, ordering::none}
 		.also(args::field<&ls_opts::visibility>, dot_files::all)
 		.also(args::field<&ls_opts::sort_given>)
@@ -679,6 +708,11 @@ template <g_flavor F>
 		.help("write multi-column output, filling the rows across"),
 	args::option{'1', args::field<&ls_opts::one_last>}
 		.help("write one name per line"),
+	// The letter that made args' validator learn one exception to XBD Guideline
+	// 3 - see `option_letter` in args.h. `-e`'s comment above says why it is
+	// short-only and in both flavours.
+	args::option{'@', args::field<&ls_opts::list_xattrs>}
+		.help("with -l, write each extended attribute's name and size under its row"),
 	// --- the long-only rows -------------------------------------------------
 	// `--block-size` IS TWO FACTS IN ONE WORD, and the second is a companion:
 	// the SIZE lands in a view for `read_block_size` to read after the parse, and
@@ -812,6 +846,22 @@ struct fileinfo {
 	std::size_t hyper_at = 0;
 	std::size_t hyper_size = 0;
 	bool has_hyper = false;
+	// THE BSD FACTS (#225), gathered in `gobble_bsd_facts` only under the long
+	// format. `mode_marker` is the 11th mode column - `'@'` for extended
+	// attributes, `'+'` for an ACL that says more than the mode, `'\0'` for
+	// neither, with file_cmds' precedence: `@` wins when a file has both. The
+	// offsets follow the arena rule above: `-@`'s name list (NUL-separated, as
+	// `listxattr` hands it over) and `-e`'s `acl_to_text` bytes live in the
+	// arena, and the per-name sizes in the lister's `_xattr_sizes` - a member
+	// vector for the same reason the arena is one, so a sorted entry carries
+	// offsets and no pointers.
+	char mode_marker = '\0';
+	std::size_t xattr_at = 0;
+	std::size_t xattr_bytes = 0;
+	std::size_t xattr_sizes_at = 0;
+	std::size_t xattr_count = 0;
+	std::size_t acl_at = 0;
+	std::size_t acl_size = 0;
 };
 
 // The long format's columns, named and ordered. #183 selects a subset of these
@@ -1872,6 +1922,7 @@ private:
 	void resolve_colors(runtime::shell_state& state, bool a_terminal);
 	void resolve_palette(runtime::shell_state& state);
 	[[nodiscard]] bool parse_ls_colors(std::string_view text);
+	void parse_lscolors(std::string_view text);
 	[[nodiscard]] std::size_t terminal_width(runtime::shell_state& state) const;
 	[[nodiscard]] std::size_t tab_stop(runtime::shell_state& state) const;
 
@@ -1879,6 +1930,7 @@ private:
 	[[nodiscard]] bool needs_stat() const noexcept;
 	[[nodiscard]] bool ignored(const char* name) const noexcept;
 	void gobble(std::string_view name, const char* full_path, bool command_line);
+	void gobble_bsd_facts(fileinfo& f, const char* full_path);
 	void measure(fileinfo& f);
 	[[nodiscard]] std::string_view shown(std::string_view raw, std::string_view force,
 	                                     std::string& scratch, bool* quoted = nullptr) const;
@@ -1911,6 +1963,8 @@ private:
 	void print_horizontal();
 	void print_with_separator(char separator);
 	void print_long();
+	void print_xattrs(const fileinfo& f);
+	void print_acl(const fileinfo& f) const;
 	void print_name(const fileinfo& f, bool padded_frills, std::size_t start_col);
 	void print_long_name(const fileinfo& f, std::size_t start_col);
 	void indent_to(std::size_t from, std::size_t to) const;
@@ -2030,6 +2084,12 @@ private:
 	std::string _arena;
 	std::string _path;     // the stat path being built, reused per entry
 	std::string _scratch;  // `-q`'s rewrite, reused per name
+	// The BSD facts' two buffers (#225): `listxattr`'s name list lands in the
+	// scratch (reused per entry, so the largest list of the walk is paid once)
+	// and the per-name sizes `-@` prints go here, offset-addressed like the
+	// arena because the entries above them get sorted. Cleared with `_files`.
+	std::string _xattr_scratch;
+	std::vector<long long> _xattr_sizes;
 	std::deque<pending_directory> _pending;
 	std::vector<std::pair<dev_t, ino_t>> _active;  // the `-R` chain, for cycles
 
@@ -2391,14 +2451,130 @@ bool lister::parse_ls_colors(std::string_view text) {
 	return false;
 }
 
+// LSCOLORS (#225): apple/FreeBSD ls's `parsecolors` (file_cmds print.c), the
+// SEAM's second parser. The variable is 11 positions of fg/bg letter pairs -
+// `a`-`h` name palette indices 0-7, `A`-`H` the same bold, `x` the terminal's
+// default - and the parser is FORGIVING where LS_COLORS' is poisonous, because
+// parsecolors is: a string shorter than 22 characters falls back to the
+// BUILT-IN pair per missing position (so `LSCOLORS=Ex` recolours directories
+// and leaves the other ten slots BSD's), a legacy digit `0`-`7` still names its
+// index, and any other byte reads as `x`. The warnx beside each of those in
+// print.c is dropped for `terminal_width`'s reason about COLUMNS; the RECOVERY
+// is what is behavioural, and it is kept.
+//
+// Each position is translated to the equivalent SGR sequence and stored in the
+// SAME `_color` slot LS_COLORS would fill, so everything downstream - the
+// emission machinery, `color_of`'s classification - never asks where the
+// palette came from. INDICES, NEVER RGB (the owner instruction kDefaultColors
+// argues): bold is `1`, foreground `f` is `3f`, background `b` is `4b`, joined
+// with `;` - the one SGR /bin/ls's termcap route writes as three sequences and
+// its --color=always route as one, semantically identical either way.
+//
+// The 11 positions, in ls(1)'s documented order, named by the slot each fills.
+// Position 10 is "writable+sticky" and 11 "writable, no sticky", which are
+// GNU's `tw` and `ow` in that order. file_cmds' 12th pair (Darwin's dataless
+// files) has no slot here because nothing in this lister classifies dataless -
+// the pair parses by falling off the end of this table, exactly as a too-long
+// LS_COLORS entry list would not.
+inline constexpr std::size_t kLscolorsSlots = 11;
+constexpr color_kind kLscolorsSlot[kLscolorsSlots] = {
+	color_kind::dir,        // 1. directory
+	color_kind::link,       // 2. symbolic link
+	color_kind::sock,       // 3. socket
+	color_kind::fifo,       // 4. pipe
+	color_kind::exec,       // 5. executable
+	color_kind::block,      // 6. block special
+	color_kind::character,  // 7. character special
+	color_kind::setuid,     // 8. setuid executable
+	color_kind::setgid,     // 9. setgid executable
+	color_kind::sticky_other_writable,  // 10. dir writable to others, sticky
+	color_kind::other_writable,         // 11. dir writable to others, no sticky
+};
+// print.c's `defcolors`, first 11 pairs (the 12th, dataless `ah`, argued away
+// above).
+inline constexpr std::string_view kLscolorsDefaults = "exfxcxdxbxegedabagacad";
+
+void lister::parse_lscolors(std::string_view text) {
+	// BSD's model has no slot for plain files, orphans, missing targets, doors,
+	// sticky-only directories, capabilities or hard links, and no extension
+	// entries - so the GNU defaults for those go dark rather than leak into a
+	// palette the user wrote in another grammar. A sticky-only directory
+	// therefore wears the DIRECTORY colour, which is colortype's own answer,
+	// and a dangling symlink wears `ln` (`or` unset keeps it there in
+	// `color_of`, and keeps `_check_symlink_color` from paying target stats
+	// nothing would read). The machinery slots - lc/rc/ec/rs/no/cl - keep their
+	// defaults: they are how this renderer writes ANY palette.
+	for (const color_kind k : {color_kind::file, color_kind::missing, color_kind::orphan,
+	                           color_kind::door, color_kind::sticky, color_kind::capability,
+	                           color_kind::multi_hardlink})
+		_color[static_cast<std::size_t>(k)] = {};
+	_color_exts.clear();
+	_link_as_target = false;
+
+	// The sequences live in `_color_buf` like LS_COLORS' would; the bound is
+	// eleven of the widest sequence a pair can make (`1;3f;4b`, seven bytes),
+	// reserved up front so the buffer never moves under the views.
+	_color_buf.clear();
+	_color_buf.reserve(kLscolorsSlots * 7);
+	for (std::size_t i = 0; i < kLscolorsSlots; ++i) {
+		// The slot answers to THIS grammar now, whatever GNU default it held.
+		_color[static_cast<std::size_t>(kLscolorsSlot[i])] = {};
+		// parsecolors' per-position fallback: a short string keeps the built-in
+		// pair from this position on; an ODD length leaves a lone byte whose
+		// partner reads as junk, which is print.c's own out-of-bounds NUL
+		// answered the same way (`x`).
+		char pair[2];
+		if (text.size() <= 2 * i) {
+			pair[0] = kLscolorsDefaults[2 * i];
+			pair[1] = kLscolorsDefaults[2 * i + 1];
+		} else {
+			pair[0] = text[2 * i];
+			pair[1] = 2 * i + 1 < text.size() ? text[2 * i + 1] : '\0';
+		}
+		bool bold = false;
+		int index[2];
+		for (int j = 0; j < 2; ++j) {
+			const char c = pair[j];
+			if (c >= 'a' && c <= 'h') {
+				index[j] = c - 'a';
+			} else if (c >= 'A' && c <= 'H') {
+				index[j] = c - 'A';
+				bold = true;
+			} else if (c >= '0' && c <= '7') {
+				index[j] = c - '0';  // the legacy spelling, honoured quietly
+			} else {
+				index[j] = -1;  // `x`, `X`, and parsecolors' answer to junk
+			}
+		}
+		const std::size_t at = _color_buf.size();
+		if (bold)
+			_color_buf.push_back('1');
+		for (int j = 0; j < 2; ++j) {
+			if (index[j] < 0)
+				continue;
+			if (_color_buf.size() != at)
+				_color_buf.push_back(';');
+			_color_buf.push_back(j == 0 ? '3' : '4');
+			_color_buf.push_back(static_cast<char>('0' + index[j]));
+		}
+		// A fully-default pair leaves the slot UNSET rather than set-empty:
+		// /bin/ls still wraps such a name in a bare reset, and this renderer
+		// deliberately writes nothing at all - `colored()` saying no is also
+		// what keeps an `xx` setuid slot from eating the exec classification.
+		if (_color_buf.size() != at)
+			_color[static_cast<std::size_t>(kLscolorsSlot[i])] =
+				std::string_view{_color_buf}.substr(at);
+	}
+}
+
 // THE PALETTE SEAM (#224, for #225). This function is the ONE place the
 // palette's SOURCE is chosen, and the owner decision on #181 (2026-08-31) is
 // its spec: colour INPUT is source-based and flavour-independent - LS_COLORS
 // honoured verbatim when set non-empty, else BSD's LSCOLORS (the 22-character
 // fg/bg pairs), else the built-in table behind the COLORTERM/TERM gate. The
-// LSCOLORS half is ticket 7/7's: its parser SLOTS IN at the marked line below,
-// filling the same `_color` array this function already owns - a second
-// parser, not a rework. Everything downstream reads `_color`/`_color_exts` and
+// LSCOLORS half arrived with #225 exactly as this seam promised: a second
+// parser filling the same `_color` array this function already owns, and
+// nothing else moved. Everything downstream reads `_color`/`_color_exts` and
 // never asks where they came from.
 void lister::resolve_palette(runtime::shell_state& state) {
 	std::string_view text;
@@ -2411,8 +2587,17 @@ void lister::resolve_palette(runtime::shell_state& state) {
 		}
 		return;
 	}
-	// #225's LSCOLORS parser slots in HERE: `if (state.lookup("LSCOLORS", ...))
-	// { parse the fg/bg pairs into _color; return; }` - nothing else moves.
+	// LSCOLORS (#225), exactly where the seam said it would slot in. The same
+	// set-non-empty test LS_COLORS gets above - the two sources answer the one
+	// question the same way or the pair reads as an accident - and the same
+	// return past the gate below: a user who SET the variable said what they
+	// want, on a dumb TERM as anywhere. Set-empty falls through, like
+	// LS_COLORS=''. LSCOLORS has no failure mode to handle: parsecolors
+	// recovers per position (see parse_lscolors), never poisons.
+	if (state.lookup("LSCOLORS", text) && !text.empty()) {
+		parse_lscolors(text);
+		return;
+	}
 	std::string_view colorterm;
 	const bool believable = (state.lookup("COLORTERM", colorterm) && !colorterm.empty()) ||
 	                        known_color_term(state);
@@ -2843,6 +3028,14 @@ void lister::gobble(std::string_view name, const char* full_path, bool command_l
 		}
 	}
 
+	// THE BSD FACTS (#225), and ONLY the long format pays for them - the one
+	// place the 11th mode column, `-@` and `-e` are ever read, which is apple
+	// ls's own line (f_xattr/f_acl live inside printlong). The plain path never
+	// reaches this, `command_line || needs_stat()` notwithstanding: a stat'd
+	// operand in a column listing still asks the filesystem nothing here.
+	if (f.stat_ok && _shape == layout::long_form)
+		gobble_bsd_facts(f, full_path);
+
 	// `--hyperlink`'s URI wants the file's one true name (#224): canonical,
 	// absolute, symlinks resolved - so two terminals looking at two spellings
 	// of a path open the same file. The path goes to the arena RAW; the
@@ -2857,6 +3050,126 @@ void lister::gobble(std::string_view name, const char* full_path, bool command_l
 
 	measure(f);
 	_files.push_back(f);
+}
+
+// THE BSD FACTS OF ONE ENTRY (#225), apple ls.c's xattr/ACL region in
+// display(), called only under the long format (see the call site's comment).
+// The budget is the ticket's and the file's: ONE extra syscall pair per entry -
+// `listxattr` and the ACL question - plus, only where `-@` asked, a `getxattr`
+// per attribute NAME, which is apple ls's own bill for the sizes it prints.
+//
+// The mode marker's precedence is display()'s, read off the source: xattrs
+// beat the ACL (`xattr_size > 0` answers `@` before `np->acl` answers `+`),
+// and a file with both wears `@` - measured against /bin/ls, whose every
+// sandbox-provenance-stamped file demonstrates it. The NOFOLLOW spelling is
+// unconditional exactly as ls.c's is: the long format lstat'd the entry, so
+// the attributes described are the entry's own, symlink or not.
+void lister::gobble_bsd_facts(fileinfo& f, const char* full_path) {
+#if defined(__APPLE__)
+	ssize_t xattr_size = ::listxattr(full_path, nullptr, 0, XATTR_NOFOLLOW);
+	if (xattr_size < 0)
+		xattr_size = 0;  // ls.c zeroes every failure; a refused list is no list
+	if (xattr_size > 0 && _opts.list_xattrs) {
+		// The names for `-@`, into the arena; the size of each via `getxattr`
+		// with a null buffer, into `_xattr_sizes` - a failed size is the -1
+		// apple ls stores and prints, reproduced rather than prettied.
+		_xattr_scratch.resize(static_cast<std::size_t>(xattr_size));
+		const ssize_t got =
+			::listxattr(full_path, _xattr_scratch.data(), _xattr_scratch.size(), XATTR_NOFOLLOW);
+		if (got > 0) {
+			f.xattr_at = _arena.size();
+			f.xattr_bytes = static_cast<std::size_t>(got);
+			_arena.append(_xattr_scratch.data(), f.xattr_bytes);
+			f.xattr_sizes_at = _xattr_sizes.size();
+			const char* name = _xattr_scratch.data();
+			const char* const end = name + got;
+			while (name < end) {
+				_xattr_sizes.push_back(::getxattr(full_path, name, nullptr, 0, 0, XATTR_NOFOLLOW));
+				++f.xattr_count;
+				name += std::strlen(name) + 1;
+			}
+		}
+	}
+	// "symlinks can not have ACLs" - ls.c's comment on this very call, and why
+	// the `_link_np` spelling asks about the entry itself. An ACL with no
+	// entries reads as no ACL, its test too.
+	acl_t acl = ::acl_get_link_np(full_path, ACL_TYPE_EXTENDED);
+	if (acl != nullptr) {
+		acl_entry_t first = nullptr;
+		if (::acl_get_entry(acl, ACL_FIRST_ENTRY, &first) != 0) {
+			::acl_free(acl);
+			acl = nullptr;
+		}
+	}
+	if (xattr_size > 0)
+		f.mode_marker = '@';
+	else if (acl != nullptr)
+		f.mode_marker = '+';
+	if (acl != nullptr) {
+		if (_opts.list_acl) {
+			// `acl_to_text` is the ONE allocation this file's print paths
+			// permit, because it is the platform API's own and it is freed
+			// before this function returns; the bytes live on in the arena.
+			ssize_t length = 0;
+			if (char* text = ::acl_to_text(acl, &length); text != nullptr) {
+				if (length > 0) {
+					f.acl_at = _arena.size();
+					f.acl_size = static_cast<std::size_t>(length);
+					_arena.append(text, f.acl_size);
+				}
+				::acl_free(text);
+			}
+		}
+		::acl_free(acl);
+	}
+#elif defined(__linux__)
+	// Linux, correct by inspection (#181's portability rule): ONE `llistxattr`
+	// answers both columns, because a POSIX ACL there IS the
+	// `system.posix_acl_access` attribute (`system.posix_acl_default` for a
+	// directory's inherited half) - so `@` is any OTHER name in the list, `+`
+	// is either ACL name, and the precedence is file_cmds' as above. `-@`
+	// prints the list verbatim, ACL attributes included - they are attributes,
+	// and hiding them would make the listing lie about what `llistxattr` says.
+	// `-e` prints nothing here: rendering the ACL means libacl's acl_to_text,
+	// a dependency this builtin does not take.
+	ssize_t list_size = ::llistxattr(full_path, nullptr, 0);
+	if (list_size > 0) {
+		_xattr_scratch.resize(static_cast<std::size_t>(list_size));
+		const ssize_t got =
+			::llistxattr(full_path, _xattr_scratch.data(), _xattr_scratch.size());
+		if (got > 0) {
+			bool plain_xattr = false;
+			bool posix_acl = false;
+			if (_opts.list_xattrs) {
+				f.xattr_at = _arena.size();
+				f.xattr_bytes = static_cast<std::size_t>(got);
+				_arena.append(_xattr_scratch.data(), f.xattr_bytes);
+				f.xattr_sizes_at = _xattr_sizes.size();
+			}
+			const char* name = _xattr_scratch.data();
+			const char* const end = name + got;
+			while (name < end) {
+				const std::string_view one{name};
+				if (one == "system.posix_acl_access" || one == "system.posix_acl_default")
+					posix_acl = true;
+				else
+					plain_xattr = true;
+				if (_opts.list_xattrs) {
+					_xattr_sizes.push_back(::lgetxattr(full_path, name, nullptr, 0));
+					++f.xattr_count;
+				}
+				name += one.size() + 1;
+			}
+			if (plain_xattr)
+				f.mode_marker = '@';
+			else if (posix_acl)
+				f.mode_marker = '+';
+		}
+	}
+#else
+	(void)f;
+	(void)full_path;
+#endif
 }
 
 // The display width of what will be printed, computed ONCE per entry. coreutils
@@ -3635,7 +3948,7 @@ void lister::print_long() {
 
 	std::string owner;
 	std::string group;
-	char mode[11];
+	char mode[12];  // 10 mode characters, the BSD marker (#225), the terminator
 	char when[kTimeBufferSize];
 	number_buffer buffer;
 	size_buffer sized;
@@ -3667,6 +3980,21 @@ void lister::print_long() {
 			case column::permissions:
 				if (ok) {
 					mode_string(f.st.st_mode, mode);
+					// THE 11TH COLUMN (#225): `@` for xattrs, `+` for an ACL,
+					// file_cmds' precedence, gathered in `gobble_bsd_facts`. The
+					// LAYOUT is the block's, not file_cmds': apple ls widens every
+					// long row by a space-or-marker unconditionally, GNU grows the
+					// column only when SOME row in the block has a marker
+					// (`any_has_acl`) - and this printer's per-block width pass IS
+					// that rule, for free: an 11-byte cell here pads its unmarked
+					// neighbours' 10-byte cells with the trailing space /bin/ls
+					// prints, and a block with no markers stays 10 wide, which is
+					// the one place the two references disagree and GNU's block
+					// shape is this file's.
+					if (f.mode_marker != '\0') {
+						mode[10] = f.mode_marker;
+						mode[11] = '\0';
+					}
 					cell(row, column::permissions, mode);
 				} else {
 					cell(row, column::permissions, "??????????");
@@ -3801,6 +4129,82 @@ void lister::print_long() {
 					++pos;
 				}
 		}
+		std::fputc(_eol, stdout);
+		// The BSD sub-lines (#225), in printlong's own order: the attributes,
+		// then the ACL, each under the row they describe.
+		if (_opts.list_xattrs && _files[r].xattr_count != 0)
+			print_xattrs(_files[r]);
+		if (_opts.list_acl && _files[r].acl_size != 0)
+			print_acl(_files[r]);
+	}
+}
+
+// `-@`'s lines (#225), file_cmds' printxattr byte for byte: TAB, the name,
+// TAB, the size right-aligned to the block's SIZE column, ONE trailing space
+// (printsize's own, it ends every size it writes), the terminator. The size
+// cell takes `_sizes` like the row's does, so `-lh@` humanizes here too and
+// `BLOCKSIZE` still reaches neither; a size `getxattr` refused prints the -1
+// apple ls stores. The name goes through `-q`'s substitution exactly as
+// printname sends it through prn_printable - the quote pass does NOT run,
+// because printname's octal-escape mode is BSD quoting this lister does not
+// wear and an attribute name is not a filename cell to align.
+void lister::print_xattrs(const fileinfo& f) {
+	const char* name = _arena.data() + f.xattr_at;
+	const char* const end = name + f.xattr_bytes;
+	for (std::size_t i = 0; i < f.xattr_count && name < end; ++i) {
+		const std::string_view text{name};
+		std::fputc('\t', stdout);
+		if (_hide_control && has_control_bytes(text)) {
+			for (const char c : text)
+				std::fputc(is_control_byte(static_cast<unsigned char>(c)) ? '?' : c, stdout);
+		} else {
+			std::fwrite(text.data(), 1, text.size(), stdout);
+		}
+		std::fputc('\t', stdout);
+		const long long size = _xattr_sizes[f.xattr_sizes_at + i];
+		size_buffer sized;
+		number_buffer digits;
+		const std::string_view rendered =
+			size < 0 ? signed_text(size, digits)
+			         : human_size(static_cast<std::uintmax_t>(size), 1, _sizes, sized);
+		for (std::size_t pad = rendered.size();
+		     pad < _widths[static_cast<std::size_t>(column::size)]; ++pad)
+			std::fputc(' ', stdout);
+		std::fwrite(rendered.data(), 1, rendered.size(), stdout);
+		std::fputc(' ', stdout);
+		std::fputc(_eol, stdout);
+		name += text.size() + 1;
+	}
+}
+
+// `-e`'s lines (#225): the ACL under the row, one ` index: entry` line per
+// entry - printacl's frame, whose ` %d: ` prefix is what a reader of /bin/ls
+// -le expects to scan down. The entry TEXT is `acl_to_text`'s colon form
+// (user:UUID:name:id:allow:perms), not printacl's resolved rendering - that
+// trade is the ticket's, made where the alternative is porting uuid_to_name
+// and two permission tables for a cell the colon form already states. The
+// `!#acl <version>` header line is the FILE FORMAT's, not the ACL's, and is
+// skipped.
+void lister::print_acl(const fileinfo& f) const {
+	const std::string_view text{_arena.data() + f.acl_at, f.acl_size};
+	std::size_t line_start = 0;
+	std::uintmax_t index = 0;
+	while (line_start < text.size()) {
+		std::size_t line_end = text.find('\n', line_start);
+		if (line_end == std::string_view::npos)
+			line_end = text.size();
+		const bool leads = line_start == 0;
+		const std::string_view line = text.substr(line_start, line_end - line_start);
+		line_start = line_end + 1;
+		if (line.empty() || (leads && line.substr(0, 2) == "!#"))
+			continue;
+		number_buffer digits;
+		const std::string_view number = unsigned_text(index++, digits);
+		std::fputc(' ', stdout);
+		std::fwrite(number.data(), 1, number.size(), stdout);
+		std::fputc(':', stdout);
+		std::fputc(' ', stdout);
+		std::fwrite(line.data(), 1, line.size(), stdout);
 		std::fputc(_eol, stdout);
 	}
 }
@@ -3974,6 +4378,7 @@ void lister::list_directory(const std::string& path, bool command_line) {
 
 	_files.clear();
 	_arena.clear();
+	_xattr_sizes.clear();
 	_total_blocks = 0;
 
 	const bool needs_slash = !path.empty() && path.back() != '/';
@@ -4053,6 +4458,7 @@ int lister::run(char** operands) {
 
 	_files.clear();
 	_arena.clear();
+	_xattr_sizes.clear();
 	_total_blocks = 0;
 	if (count == 0) {
 		// A bare `ls` is `ls .`, and coreutils QUEUES the dot rather than gobbling
@@ -4109,7 +4515,7 @@ int lister::run(char** operands) {
 
 } // namespace
 
-// `ls [-1AaBbCcdFfgHiIklLmNnopQqRrSstTUuvwXx] [--long-name...] [file...]`.
+// `ls [-1@AaBbCcdeFfgHiIklLmNnopQqRrSstTUuvwXx] [--long-name...] [file...]`.
 //
 // THE OPERAND SPLIT IS POSIX'S: everything that is not a directory is listed
 // first as a block of its own, then each directory's contents, and a `name:`
