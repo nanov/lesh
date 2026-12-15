@@ -51,6 +51,8 @@ namespace lesh::leshnici::coreutils {
 // resolves from `LC_ALL`/`LC_COLLATE`/`LC_CTYPE`/`LANG` (#218), which is what
 // `/bin/ls` sorts by; the shell itself still never calls `setlocale`.
 [[nodiscard]] runtime::builtin_result builtin_ls(runtime::shell_state& state, char** argv);
+// `help ls`: `args::write_usage` over the table above, beside it in ls.cpp.
+void usage_ls(const args::sink& out);
 
 // THE `-G` FLAVOUR PROBE (#224), for the tests and only for them: `ls`'s spec
 // table is `make_ls_spec<F>()` inside ls.cpp, and flavor.h's rule is that BOTH
@@ -76,16 +78,22 @@ extern template ls_flavor_probe probe_ls_g<g_flavor::bsd>(char** argv);
 // input, and so is no operand. With none of them the bytes are copied whole,
 // which is the path a large file still takes.
 [[nodiscard]] runtime::builtin_result builtin_cat(runtime::shell_state& state, char** argv);
+// `help cat`: `args::write_usage` over the table above, beside it in cat.cpp.
+void usage_cat(const args::sink& out);
 
 // `head [-c count] [-n count] [file...]`. Ten lines by default, and the last of
 // `-c`/`-n` says which unit the count is in; a `==> name <==` header before each
 // file when there is more than one operand, which is what POSIX specifies and
 // what `tail` below does too.
 [[nodiscard]] runtime::builtin_result builtin_head(runtime::shell_state& state, char** argv);
+// `help head`: `args::write_usage` over the table above, beside it in head.cpp.
+void usage_head(const args::sink& out);
 
 // `tail [-c count] [-n count] [file...]`. The last ten lines by default; a count
 // spelled `+count` measures from the START instead - line or byte `count` to the
 // end of the input.
 [[nodiscard]] runtime::builtin_result builtin_tail(runtime::shell_state& state, char** argv);
+// `help tail`: `args::write_usage` over the table above, beside it in tail.cpp.
+void usage_tail(const args::sink& out);
 
 } // namespace lesh::leshnici::coreutils

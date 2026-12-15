@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <csignal>
@@ -175,6 +176,43 @@ TEST_F(LeshniciBuiltinsTest, EveryExtensionNameIsVisibleExactlyWhenTheOptionIs) 
 		EXPECT_EQ(classify_builtin(state, one.name), builtin_kind::regular) << one.name;
 		EXPECT_TRUE(builtin_has_handler(state, one.name)) << one.name;
 	}
+}
+
+TEST_F(LeshniciBuiltinsTest, HelpListsAndDescribesTheExtensionSetOnlyWhenTheOptionIsOn) {
+	// `help` lists what the command search would find (#148): the same gate as
+	// `classify_builtin(state, name)`, so an extension name is absent while the
+	// option is off and `help ls` does not describe a builtin that will not run.
+	const auto lines = [](const std::string& text) {
+		std::vector<std::string> out;
+		std::istringstream in{text};
+		for (std::string line; std::getline(in, line);)
+			out.push_back(line);
+		return out;
+	};
+	const auto has = [](const std::vector<std::string>& v, std::string_view name) {
+		return std::find(v.begin(), v.end(), name) != v.end();
+	};
+
+	const std::vector<std::string> off = lines(capture("help"));
+	EXPECT_TRUE(std::is_sorted(off.begin(), off.end()));
+	EXPECT_TRUE(has(off, "cd"));
+	for (const extension_builtin& one : state.extension_builtins())
+		EXPECT_FALSE(has(off, one.name)) << one.name;
+	EXPECT_EQ(run("help ls 2>/dev/null"), 1);
+
+	state.opts().leshnici = true;
+	const std::vector<std::string> on = lines(capture("help"));
+	EXPECT_TRUE(std::is_sorted(on.begin(), on.end()));
+	EXPECT_EQ(on.size(), off.size() + state.extension_builtins().size());
+	for (const extension_builtin& one : state.extension_builtins()) {
+		EXPECT_TRUE(has(on, one.name)) << one.name;
+		const std::string name{one.name};
+		const std::string text = capture("help " + name);
+		EXPECT_EQ(text.rfind("usage: " + name + " [-", 0), 0u) << text;
+		EXPECT_EQ(run("help " + name + " >/dev/null"), 0) << name;
+	}
+	EXPECT_NE(capture("help head").find("  -n COUNT   "), std::string::npos)
+		<< "an extension's usage is write_usage over its own spec";
 }
 
 TEST_F(LeshniciBuiltinsTest, WithTheOptionOffTheNameFallsThroughToPath) {

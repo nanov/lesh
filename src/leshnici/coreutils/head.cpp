@@ -463,4 +463,9 @@ runtime::builtin_result builtin_head(runtime::shell_state&, char** argv) {
 	return {status};
 }
 
+// What `help head` writes (#148): the usage of the table the parse above reads.
+void usage_head(const args::sink& out) {
+	args::write_usage(out, "head", kHead);
+}
+
 } // namespace lesh::leshnici::coreutils
