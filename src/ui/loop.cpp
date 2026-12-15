@@ -1281,7 +1281,8 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				if (_options.manage_terminal || _fds.output >= 0)
 					write_all(_fds.output, "^C\r\n");
 				apply_edit(_state, leshper::position{}, _state.buffer.end_position(), "");
-				_state.undo.break_coalescing();
+				// The history goes with the line, as at accept (#173).
+				_state.undo.reset();
 				// The same rule accept follows, on both halves of what was applied.
 				_state.marks.clear();
 				_state.proposals.clear();
@@ -2051,12 +2052,14 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	_state.marks.clear();
 	_state.proposals.clear();
 
-	// A fresh line: the accepted text is gone, and it is gone as ONE edit so
-	// that undo does not walk back into a command that has already run.
-	if (!_state.buffer.text().empty()) {
+	// A fresh line: the accepted text is gone, and so is its history. Undo
+	// never walks back into a command that has already run - Ctrl-_ on a fresh
+	// prompt does nothing, as in zsh and readline (F-1 as amended by #173). The
+	// reset keeps the history's storage, which is what lets the next line's
+	// typing cost no heap.
+	if (!_state.buffer.text().empty())
 		apply_edit(_state, leshper::position{}, _state.buffer.end_position(), "");
-		_state.undo.break_coalescing();
-	}
+	_state.undo.reset();
 	_needs_render = true;
 	render();
 	return status;

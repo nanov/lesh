@@ -78,6 +78,7 @@ lesh (POSIX sh with a curated layer — ADR-0001) provides the lexer and parser.
 
 - **F-1** Standard repertoire: char/word/line insert & delete, transpose, kill ring, unlimited linear undo/redo, selection region.
   - Ref: fish `editable_line_t` (`src/reader.cpp`) — note `edit_t` records old text + cursor for undo, coalesces single-char insertions, and supports edit groups (`begin_edit_group`). Adopt all three ideas.
+  - Amended (#173): unlimited linear undo **within a line**. Accepting or cancelling a line resets the history, as zsh and readline do, so undo never reaches a command that has already run. The reset keeps the history's storage, so typing on a warm editor costs no heap.
 - **F-2** Multiline buffer is a first-class 2D text object: vertical movement, edit any line anytime, always rendered whole.
 - **F-3** Cursor and word boundaries operate on grapheme clusters, not bytes/codepoints. Double-width chars occupy correct columns.
 - **F-4** Undo restores text + cursor; coalesces runs of plain typing into one step (see F-1 ref).
