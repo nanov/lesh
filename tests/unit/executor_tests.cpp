@@ -792,6 +792,27 @@ TEST_F(PipelineStdinTest, ASubstitutionInsideArithmeticInAStageReadsThePipe) {
 	EXPECT_EQ(unread_stdin(), "TERMINAL\n");
 }
 
+// A STAGE MUST NOT HOLD THE READ END OF ITS OWN OUTPUT. A stage that kept a copy
+// of it is a reader that never goes away: once the real reader exits, writes
+// still succeed until the pipe fills and then block forever, so `yes | head -1`
+// never returned and `tail -f log | head -1` could not notice `head` had gone.
+// The last stage closes fd 0 and only THEN leaves the marker, so when the first
+// stage writes, the only reader left is whatever the first stage itself holds.
+// SIGPIPE is ignored in that stage, so the write's failure is a status and the
+// test never hangs either way; the wait for the marker is bounded.
+TEST_F(ExecutorTest, AStageHoldsNoReadEndOfItsOwnOutputPipe) {
+	const std::string marker = scratch.file("reader_gone");
+	const std::string verdict = scratch.file("write_status");
+	(void)run("{ trap '' PIPE; i=0; while [ ! -e " + marker + " ] && [ $i -lt 500 ]; do sleep 0.01;"
+	          " i=$((i+1)); done; echo b; echo $? > " + verdict + "; } | { exec <&-; : > " +
+	          marker + "; }");
+	std::ifstream in{verdict};
+	std::string status;
+	std::getline(in, status);
+	EXPECT_NE(status, "0") << "the write found a reader: the stage held its own pipe's read end";
+	EXPECT_FALSE(status.empty());
+}
+
 // Assignment prefixes (#31). Four paths apply a prefix - a function call, a
 // builtin in the table, one of the executor's own, and `exec` - and two of them
 // did not apply it at all, while a fifth expanded it in the wrong process.

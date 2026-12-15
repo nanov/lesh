@@ -3589,7 +3589,15 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n) {
 			// the parent's EXIT trap.
 			_exit_trap_ran = false;
 			if (input_fd != STDIN_FILENO) { dup2(input_fd, STDIN_FILENO); close(input_fd); }
-			if (!is_last) { dup2(pipe_fds[1], STDOUT_FILENO); close(pipe_fds[1]); }
+			// The READ end of this stage's own output goes too: a stage holding it
+			// is a reader that never leaves, so once the real reader exits the
+			// stage's writes neither fail nor raise SIGPIPE - `yes | head -1` blocked
+			// forever on a full pipe, and `tail -f`'s gone-reader poll never fired.
+			if (!is_last) {
+				close(pipe_fds[0]);
+				dup2(pipe_fds[1], STDOUT_FILENO);
+				close(pipe_fds[1]);
+			}
 			// A stage may be a COMPOUND command - `echo x | { read v; ... }` and
 			// `... | while read l; do ...; done` are both ordinary shell. Only a
 			// simple command has words to expand and a name to dispatch on, which is
