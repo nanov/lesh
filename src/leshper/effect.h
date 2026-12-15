@@ -182,6 +182,27 @@ struct want_completion {
 	}
 };
 
+// Run a shell function with the terminal, mid-edit (#186).
+//
+// `bind -x KEY FUNCTION`'s whole effect. The editor knows nothing about shell
+// functions - it carries a NAME that an action asked for (`lesh_run_shell_
+// function`) and the generation the buffer was at when it asked, and the host
+// does the rest: hands the terminal back, runs the function the way it runs an
+// accepted line, and answers with a `set_buffer` event if the function wrote
+// `$BUFFER`, `$LBUFFER`, `$RBUFFER` or `$CURSOR`. The generation travels so that
+// answer can be told stale, exactly as a worker's can.
+//
+// Raised AFTER the action's writes are committed, like the four outcomes above:
+// the function reads the buffer the user can see, edits and all.
+struct run_shell_function {
+	std::string name;
+	generation computed_against;
+
+	friend bool operator==(const run_shell_function& a, const run_shell_function& b) noexcept {
+		return a.name == b.name && a.computed_against == b.computed_against;
+	}
+};
+
 // NOTHING ON THIS CHANNEL ALLOCATES (N-2), and the compiler is what says so.
 //
 // An effect is emitted per turn and, for a timer, per expiry - once a second on a
@@ -193,6 +214,11 @@ struct want_completion {
 // silent: it carries an already-expanded argv, it has no producer anywhere in the
 // tree (#168 kept it as lane 2's future hook), and giving it a bounded shape is
 // the work of the ticket that gives it a caller.
+//
+// `run_shell_function` is the second, also by name: it is emitted once per press
+// of a key that is about to hand the terminal to a shell function and, usually,
+// fork a process. A copy of a function's name is noise beside that, and a
+// handle would need a table the host and the editor both read.
 static_assert(std::is_trivially_copyable_v<render_request>);
 static_assert(std::is_trivially_copyable_v<worker_request>);
 static_assert(std::is_trivially_copyable_v<line_accepted>);
@@ -210,7 +236,7 @@ static_assert(std::is_trivially_copyable_v<want_completion>);
 // and a callback would have to be intercepted to be observed.
 using effect = std::variant<render_request, worker_request, spawn_request, line_accepted,
                             line_cancelled, end_of_file, recursive_edit_request, arm_timer,
-                            disarm_timer>;
+                            disarm_timer, run_shell_function>;
 
 // EIGHT INLINE, THEN THE HEAP (the reorg cleanup). This was a `std::vector`, and
 // since `step` returns it by value that was one malloc and one free per

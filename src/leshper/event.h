@@ -215,6 +215,26 @@ struct timer_fired {
 	std::uint32_t action = 0;
 };
 
+// The buffer a bound shell function left behind (#186).
+//
+// `run_shell_function`'s answer, and the only way a function's writes to
+// `$BUFFER`, `$LBUFFER`, `$RBUFFER` and `$CURSOR` reach the editor: the host
+// collects them while the function runs (last write wins) and hands the result
+// back as ONE event when it returns, so `step` applies it as one mutation - one
+// undo entry, one generation bump, one repaint - however many assignments the
+// function made.
+//
+// `computed_against` is the generation the function ran against. An answer for
+// a buffer that has since moved is dropped, the rule every other answer from
+// outside the editor follows (N-4). `cursor` is a byte offset; it clamps into
+// the text and snaps back onto a cluster boundary (F-3), so no host has to know
+// where a cluster ends.
+struct set_buffer {
+	generation computed_against;
+	std::string text;
+	std::size_t cursor = 0;
+};
+
 // The HOST's answer to `want_completion` (#168 Phase B).
 //
 // BORROWED, AND THE HOST OWNS THE STORAGE. `items` points into a list the host
@@ -266,6 +286,7 @@ static_assert(std::is_trivially_copyable_v<completion_candidates>);
 // alternative here - which is what #111 did for paste_event, F-6 being
 // unstateable in the other six, and what #168 did for timer_fired.
 using event = std::variant<key_event, resize_event, worker_result, job_notice,
-                           injected_input, signal_event, paste_event, timer_fired>;
+                           injected_input, signal_event, paste_event, timer_fired,
+                           set_buffer>;
 
 } // namespace lesh::leshper
