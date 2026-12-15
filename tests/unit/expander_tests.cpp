@@ -546,11 +546,13 @@ TEST_F(ExpanderTest, TheLengthFormNeedsAnAmeAfterTheHash) {
 // A pattern keeps its quoting, as escapes. Removing the quotes made every quoted
 // metacharacter a metacharacter again.
 TEST_F(ExpanderTest, AQuotedMetacharacterInATrimPatternIsData) {
+	// Quoted, because the `**` left behind is glob-eligible unquoted (#213) and
+	// would match whatever the test's working directory holds.
 	params.vars["s"] = "***";
-	EXPECT_EQ(expand("echo ${s#'*'}"), (std::vector<std::string>{"echo", "**"}))
+	EXPECT_EQ(expand("echo \"${s#'*'}\""), (std::vector<std::string>{"echo", "**"}))
 		<< "one literal asterisk, not all three";
-	EXPECT_EQ(expand("echo ${s##'*'}"), (std::vector<std::string>{"echo", "**"}));
-	EXPECT_EQ(expand("echo ${s#\\*}"), (std::vector<std::string>{"echo", "**"}));
+	EXPECT_EQ(expand("echo \"${s##'*'}\""), (std::vector<std::string>{"echo", "**"}));
+	EXPECT_EQ(expand("echo \"${s#\\*}\""), (std::vector<std::string>{"echo", "**"}));
 }
 
 TEST_F(ExpanderTest, AnUnquotedMetacharacterInATrimPatternStillWildcards) {
@@ -560,6 +562,35 @@ TEST_F(ExpanderTest, AnUnquotedMetacharacterInATrimPatternStillWildcards) {
 	EXPECT_EQ(expand("echo ${a##*-}"), (std::vector<std::string>{"echo", "4"}));
 	EXPECT_EQ(expand("echo \"${a#*1}\""), (std::vector<std::string>{"echo", "-2-3-4"}))
 		<< "and the outer double quotes do not quote the pattern";
+}
+
+TEST_F(ExpanderTest, AMetacharacterSurvivingATrimIsGlobEligible) {
+	// #213: the RESULT of a trim is a value like any other, so an unquoted one is
+	// subject to pathname expansion - the eligibility check the bare `$x` and
+	// command-substitution branches make was missing here. A real directory,
+	// because a field-only test cannot tell `**` from an unmatched `**`. Checked
+	// against /bin/dash and bash: unquoted prints the files, quoted prints `**`.
+	lesh::testing::temp_path scratch;
+	for (const char* name : {"afile", "bfile"}) {
+		std::ofstream touch(scratch.file(name));
+		ASSERT_TRUE(touch.good()) << name;
+	}
+	const std::vector<std::string> both{"echo", scratch.file("afile"),
+	                                    scratch.file("bfile")};
+	params.vars["s"] = scratch.file("***");
+
+	EXPECT_EQ(expand("echo ${s%'*'}"), both) << "a suffix trim";
+	EXPECT_EQ(expand("echo ${s%%'*'}"), both);
+	params.vars["s"] = "***" + scratch.file("**");
+	EXPECT_EQ(expand("echo ${s#'***'}"), both) << "a prefix trim";
+	EXPECT_EQ(expand("echo ${s##\"***\"}"), both);
+
+	// The control: quoted, the same result is one literal field.
+	EXPECT_EQ(expand("echo \"${s#'***'}\""),
+	          (std::vector<std::string>{"echo", scratch.file("**")}));
+	params.vars["s"] = scratch.file("***");
+	EXPECT_EQ(expand("echo \"${s%'*'}\""),
+	          (std::vector<std::string>{"echo", scratch.file("**")}));
 }
 
 TEST_F(ExpanderTest, AnExpansionInAPatternIsAPatternUnlessItWasQuoted) {
