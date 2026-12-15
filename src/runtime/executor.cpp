@@ -2248,6 +2248,11 @@ void tree_walking_executor::note_interrupt_after_handoff(int wait_status) {
 // Answers true when it changed the disposition, with the old one in `was`, so a
 // caller whose exec can fail can put it back.
 //
+// STILL NEEDED BESIDE #233's CATCH. A caught SIGPIPE is reset to SIG_DFL by
+// execve on its own, and a subshell puts the catch back over the host's ignore -
+// but the host forks a plain command straight to here, and `exec` replaces the
+// host itself, both still holding the host's SIG_IGN.
+//
 // NOT GATED ON THE TERMINAL, unlike `reset_job_control_signals`: the rule is
 // computed from the shell's own records rather than assumed from interactivity,
 // so in a non-interactive shell - where the kernel already holds exactly what

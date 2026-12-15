@@ -473,11 +473,35 @@ protected:
 // from its registry and handler table, and this table has neither, so each row
 // carries a function that writes its own - `args::write_usage` over the spec
 // beside the utility's definition. Null writes the bare `usage: NAME`.
+//
+// `write_failure` is the status the utility's external exits with when a write
+// fails - here, when SIGPIPE is ignored and its reader is gone (#233): 1 for
+// coreutils' cat, head and tail, 2 for ls.
 struct extension_builtin {
 	std::string_view name;
 	builtin_result (*fn)(shell_state&, char**);
 	void (*usage)(const args::sink& out) = nullptr;
+	int write_failure = 1;
 };
+
+// A LESHNICI BUILTIN'S OUTPUT FOUND ITS READER GONE (#233). Each one ends the
+// way the external it replaces ends, seen from the shell - status 141 and not a
+// word, or, when SIGPIPE is ignored in a way an exec'd utility would inherit,
+// `write_failure` and GNU's message once - and that is decided in ONE place, the
+// extension seam in `try_run_builtin`, not by each utility.
+//
+// What a utility owes the seam is this call, on the failure path only: where a
+// write to standard output fails with EPIPE, say so instead of reporting, and
+// stop. `words` is what GNU 9.12 says for that write - `error writing 'standard
+// output'` from head's and tail's fwrite, `write error` from cat's - or null
+// for a reader found gone WITHOUT a write (`tail -f`'s poll), which GNU never
+// reports. A failure the utility did not notice itself - stdio that kept the
+// bytes for a flush - the seam finds on its own flush and words `write error`,
+// which is GNU's for that path in all four.
+void note_broken_pipe(const char* words) noexcept;
+// Whether this invocation has already noted it: a utility that walks several
+// operands asks before the next one, because the external would be dead.
+[[nodiscard]] bool broken_pipe_noted() noexcept;
 
 // The two registry questions that have to be asked of a SHELL rather than of
 // the tables.

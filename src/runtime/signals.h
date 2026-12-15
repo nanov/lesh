@@ -173,8 +173,9 @@ public:
 	// nothing from the ui layer to make the decision.
 	//
 	// ONE RULE, TWO READERS: `become_command` resets SIGPIPE by it before execve, and
-	// the builtin `tail` answers its broken-pipe status by it (1 where an exec'd
-	// tail would see EPIPE, 141 where it would be killed), so the two cannot drift.
+	// the extension seam answers every leshnici builtin's broken pipe by it (1 where
+	// an exec'd utility would see EPIPE, 141 where it would be killed, #233), so the
+	// two cannot drift.
 	[[nodiscard]] bool ignore_reaches_command(int signo) const;
 
 	// Name to number, accepting `INT`, `SIGINT`, `2`, and `EXIT`. Returns -1 when
@@ -229,5 +230,29 @@ private:
 // internal linkage in the .cpp would be cleaner, but a signal handler cannot
 // reach a member, so this is the one place a global is the right answer.
 extern volatile sig_atomic_t g_pending[kMaxSignal];
+
+// SIGPIPE WHEN ITS RULE IS THE DEFAULT ACTION (#233). The shell does not hold
+// SIG_DFL for it but a handler that BEHAVES as SIG_DFL - it ends the process the
+// way the signal would, from inside the handler - except while a leshnici
+// coreutils builtin is running in this process. There it only sets
+// `g_pipe_caught`, the failing write returns EPIPE, and the builtin ends as the
+// external it replaces would have ended, seen from the shell: status 141, and the
+// shell lives. See `run_extension` in builtins.cpp, which is the one owner.
+//
+// ZERO COST PER CALL: no mask, no syscall. The window is two stores around the
+// builtin, and nothing happens on a write until one fails. A caught handler is
+// reset to SIG_DFL by execve, so an external command gets the default for free.
+//
+// `g_pipe_owned` is non-zero for exactly that window; `g_pipe_caught` is what the
+// handler sets inside it, and only there. A user's `trap 'cmd' PIPE` is still the
+// plain flag-setting handler and `trap '' PIPE` still SIG_IGN; this is installed
+// only where the shell's own records say the default action.
+extern volatile sig_atomic_t g_pipe_owned;
+extern volatile sig_atomic_t g_pipe_caught;
+
+// The death the default action would have dealt: SIGPIPE back to SIG_DFL,
+// unblocked, raised. No flush and no EXIT trap - a signal death runs neither.
+// Async-signal-safe, because the handler calls it too.
+[[noreturn]] void die_of_sigpipe() noexcept;
 
 } // namespace lesh::runtime
