@@ -60,6 +60,20 @@ public:
 	// it is synchronous by being a call rather than by a round trip that ends in
 	// one.
 	virtual std::int32_t port_call(std::string_view code) = 0;
+
+	// `bind -x` (#186): run the shell function `name` with the terminal, the way
+	// `execute` runs a line - same thread, same execution mode, same handoff -
+	// but as an editor action rather than a command: nothing is recorded in the
+	// history and `$?` is left as the last command set it. The loop has already
+	// opened the editor console, so `$BUFFER` and friends mean something for the
+	// length of the call.
+	//
+	// NOT PURE, and the default is the honest one for a shell side that has no
+	// functions to run - every fake in the loop's tests is one.
+	virtual std::int32_t run_function(std::string_view name) {
+		(void)name;
+		return 127;
+	}
 };
 
 } // namespace lesh::ui

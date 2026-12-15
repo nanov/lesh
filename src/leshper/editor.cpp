@@ -5,6 +5,7 @@
 #include "leshper/text.h"
 #include "leshper/undo.h"
 #include "substrate/assert.h"
+#include "substrate/grapheme.h"
 #include "substrate/log.h"
 
 #include <chrono>
@@ -97,6 +98,17 @@ void log_event(const event& incoming) {
 		LESH_LOG(log::level::debug, log::category::event, "timer id=%llu action=%u",
 		         static_cast<unsigned long long>(timer->id),
 		         static_cast<unsigned>(timer->action));
+	} else if (const auto* written = std::get_if<set_buffer>(&incoming)) {
+		// The text is the user's line, so it is `trace`-only on the human sink,
+		// as a paste's is.
+		entry.text("kind", "set_buffer")
+			.number("gen", written->computed_against.value())
+			.text("text", written->text)
+			.number("cursor", static_cast<std::uint64_t>(written->cursor));
+		LESH_LOG(log::level::debug, log::category::event, "set_buffer %zu bytes cursor=%zu",
+		         written->text.size(), written->cursor);
+		LESH_LOG_TRACE(log::category::event, "set_buffer text=%.*s",
+		               static_cast<int>(written->text.size()), written->text.data());
 	}
 	entry.commit();
 }
@@ -423,6 +435,48 @@ effects keymap_expire(state& current, std::chrono::steady_clock::time_point now)
 	return out;
 }
 
+// A bound shell function's writes, landing (#186).
+//
+// ONE MUTATION for the whole of what the function assigned, so one undo step
+// takes the line back to what it was before the key - however many of
+// `$BUFFER`, `$LBUFFER`, `$RBUFFER` and `$CURSOR` it wrote, in whatever order.
+// A function that only moved the cursor moves the cursor: no generation bump,
+// because the buffer did not change (A-10).
+//
+// The cursor clamps into the text and snaps BACK onto a cluster boundary, the
+// rule `lesh_cursor_set` follows at commit (F-3): `$CURSOR` counts characters
+// the way zsh's does, and a character offset can fall inside a cluster that the
+// editor never lets the cursor split.
+namespace {
+
+void apply_set_buffer(state& current, const set_buffer& written, effects& out) {
+	if (!(written.computed_against == current.gen))
+		return;   // N-4: an answer for a buffer that has since moved
+	const std::string_view text{written.text};
+	std::size_t at = written.cursor < text.size() ? written.cursor : text.size();
+	if (at != 0 && at < text.size()
+	    && grapheme::next_boundary(text, grapheme::prev_boundary(text, at)) != at)
+		at = grapheme::prev_boundary(text, at);
+	const position cursor = position::from_byte_offset(at);
+
+	if (current.buffer.text() == text) {
+		if (!(current.cursor == cursor)) {
+			current.cursor = cursor;
+			out.push_back(render_request{});
+		}
+		return;
+	}
+	// Its own undo step, on both sides - a paste's reasoning (below), and for
+	// the same reason: this is a mutation, not typing.
+	current.undo.break_coalescing();
+	apply_edit(current, position{}, current.buffer.end_position(), text, &cursor);
+	current.undo.break_coalescing();
+	out.push_back(render_request{});
+	out.push_back(worker_request{current.gen});
+}
+
+} // namespace
+
 effects step(state& current, const event& incoming,
              std::optional<std::chrono::steady_clock::time_point> now) {
 	log_event(incoming);   // #109's `event` category, and N-3's replay file
@@ -475,6 +529,8 @@ effects step(state& current, const event& incoming,
 			timer_action_name(context_of(current).actions(), timer->action);
 		if (!named.empty())
 			invoke_action(current, named, {}, out);
+	} else if (const auto* written = std::get_if<set_buffer>(&incoming)) {
+		apply_set_buffer(current, *written, out);
 	} else if (const auto* pasted = std::get_if<paste_event>(&incoming)) {
 		// F-6, #111's decoder having already established the wholeness: the
 		// payload lands through the one apply_edit as ONE buffer mutation, ONE

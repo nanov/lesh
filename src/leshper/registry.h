@@ -301,6 +301,10 @@ struct lesh_editor {
 
 	std::uint8_t outcome = 0;  // lesh::leshper::loop_outcome
 	std::int32_t exit_status = 0;
+	// The function `lesh_run_shell_function` named, meaningful only while
+	// `outcome` is `run_shell_function` (#186). A member so its capacity is kept
+	// across dispatches.
+	std::string shell_function;
 
 	// Validity, debug-asserted. Zero between calls, so the common bug - an
 	// action stashing the handle and using it later - fires an assertion instead
@@ -413,6 +417,10 @@ enum class loop_outcome : std::uint8_t {
 	cancel_line,
 	exit,
 	recursive_edit,
+	// `bind -x` (#186): the host runs a shell function with the terminal and may
+	// answer with a `set_buffer`. An outcome rather than a side channel, so "two
+	// requests in one action: the last wins" holds for it as for the other four.
+	run_shell_function,
 };
 
 // One invocation, C++-side. Copied into a lesh_invocation at the call.

@@ -487,6 +487,10 @@ glossary's until #84.
 A named, invocable, rebindable unit of editing behaviour. Built-in actions are
 native code; user actions are lesh functions. The only thing that mutates
 buffer, cursor or selection, and it runs synchronously, only when invoked.
+A key bound with `bind -x` names an action whose whole body asks the **host**
+to run a shell function (`lesh_run_shell_function`, #186): the function runs
+outside the action, the way an accepted line runs, and what it writes to
+`$BUFFER`/`$LBUFFER`/`$RBUFFER`/`$CURSOR` comes back as one `set_buffer` event.
 _Avoid_: widget, zsh's word for this — reserved here for future UI surfaces.
 
 **Mode** _[lesh]_:
@@ -597,7 +601,9 @@ turn and, for a timer, per expiry, and text on the channel travels as a borrowed
 view into storage the host owns. `spawn_request` is the exception — it carries an
 already-expanded argv and has no producer yet — and `effect.h` names it in the
 comment above those assertions, the way `event.h` names
-`completion_candidates`. `want_completion` is carried out where it is raised rather
+`completion_candidates`. `run_shell_function` (#186, `bind -x`) is the second,
+named there too: it carries a function's name once per keypress that is about
+to fork. `want_completion` is carried out where it is raised rather
 than after the turn, because `lesh_complete` answers a count the same ABI call
 reads back; it is the same value type either way.
 _Avoid_: using it for a reactor's output, which is a decoration or proposal
@@ -851,6 +857,19 @@ First-class data: created, copied, modified, pushed and popped at runtime —
 modal input is a stack of keymaps, never a second dispatch system.
 _Avoid_: binding a key to another key sequence; a binding names an action,
 so vim's map-vs-noremap distinction has nothing to distinguish here.
+
+**Bind** _[lesh]_:
+The builtin that edits keymaps from shell code: `bind KEYS ACTION`, `bind -m
+KEYMAP`, `bind -N`, `bind -l` (#117), and `bind -x KEYS FUNCTION` (#186), which
+binds KEYS to run a shell function with the terminal, bash's spelling of zsh's
+`zle -N` + `bindkey`. The function is looked up when the key is pressed, not
+when it is bound. While it runs, `$BUFFER`, `$LBUFFER`, `$RBUFFER` and `$CURSOR`
+(characters, zsh's unit) read and write the line through the **editor
+console**; outside it they are unset and a write is refused ("not editing").
+Every row of `bind`'s listing is the operands that rebuild it, so a `-x`
+binding lists as `-x KEYS FUNCTION`.
+_Avoid_: calling a `-x` binding a widget; the function is shell code the host
+runs, and the action that asks for it is the only editor part.
 
 **Autosuggestion** _[lesh]_:
 The greyed-out completion of the current line drawn from history.

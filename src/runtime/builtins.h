@@ -303,6 +303,22 @@ public:
 	virtual outcome list_bindings(std::string_view keymap,
 	                              std::vector<std::pair<std::string, std::string>>& into) const = 0;
 
+	// `bind -x [-m map] keys function` (#186): binds `keys` to run the shell
+	// function `function` with the terminal. The function is NOT looked up here:
+	// bash's `bind -x` and zsh's `zle -N` both accept a name nothing defines yet,
+	// which is what lets an rc file bind a key before it sources the plugin that
+	// defines the function. A missing function is reported when the key is
+	// pressed.
+	virtual outcome bind_function(std::string_view keymap, std::string_view notation,
+	                              std::string_view function) = 0;
+
+	// Whether `action` - a name `lookup_key` or `list_bindings` answered - is
+	// the one `bind_function` made for a shell function, and which. This is
+	// what lets the listing print `-x KEYS FUNCTION`, the operands that rebuild
+	// the binding, rather than the editor's internal name for it.
+	[[nodiscard]] virtual bool function_of(std::string_view action,
+	                                       std::string& function_out) const = 0;
+
 protected:
 	binding_console() = default;
 };
@@ -437,6 +453,74 @@ protected:
 // the same reason `console()` is - a `lesh -c` has no line editor and therefore
 // no prompt engine, and the honest answer to configuring one is that there is
 // none.
+
+// ---------------------------------------------------------------------------
+// The line being edited, as variables (#186, spec §6.4 and §6.8).
+// ---------------------------------------------------------------------------
+//
+// `$BUFFER`, `$LBUFFER`, `$RBUFFER` and `$CURSOR` - zsh's names, because atuin,
+// fzf, zoxide and mcfly all target them - resolved through ONE console the host
+// installs, on the shape `binding_console` and `prompt_console` already have:
+// the runtime declares what it needs to ask, `src/ui/` implements it over the
+// editor, and `lesh_runtime` still links nothing above itself.
+//
+// WHEN THEY MEAN ANYTHING. While a function bound with `bind -x` runs, reads
+// give the line and the cursor the user left when they pressed the key, and
+// writes are collected and land as ONE edit when the function returns (last
+// write wins). At any other moment of an interactive shell they read as unset
+// and a write is refused - "not editing". A shell with no console installed (a
+// `lesh -c`, a script) has no line editor, and the four names are ordinary
+// variables there, which is zsh's answer outside a widget too.
+//
+// `$CURSOR` COUNTS CHARACTERS, not bytes: zsh's does (`CURSOR=2` on `é中x`
+// puts `é中` in `$LBUFFER`), and a widget written for zsh does arithmetic on it.
+//
+// #102's `vared` is the same console in the opposite direction - a builtin that
+// starts an edit rather than a key that interrupts one - and step 2 of #186
+// (`leshper accept-line`, `leshper reset-prompt`) reaches the editor through it
+// too; both are verbs on this class when they arrive.
+class editor_console {
+public:
+	virtual ~editor_console();
+
+	editor_console(const editor_console&) = delete;
+	editor_console& operator=(const editor_console&) = delete;
+
+	enum class variable : std::uint8_t {
+		buffer,    // BUFFER
+		lbuffer,   // LBUFFER: the text before the cursor
+		rbuffer,   // RBUFFER: the text from the cursor on
+		cursor,    // CURSOR: the cursor, in characters
+	};
+
+	enum class outcome : std::uint8_t {
+		ok,
+		not_editing,    // no bound function is running
+		not_a_number,   // `CURSOR=abc`
+	};
+
+	// Which of the four `name` is. False for every other name, and cheap: it is
+	// asked on every variable read and write of an interactive shell.
+	[[nodiscard]] static bool variable_named(std::string_view name, variable& out) noexcept;
+
+	// Whether a bound function is running, which is the window both verbs below
+	// mean anything in.
+	[[nodiscard]] virtual bool editing() const noexcept = 0;
+
+	// The value, or false when not editing. The view is valid until the next
+	// call of either verb.
+	virtual bool read(variable which, std::string_view& out) = 0;
+
+	// Collects a write, visible to the next read at once and applied to the
+	// editor when the function returns.
+	virtual outcome write(variable which, std::string_view value) = 0;
+
+protected:
+	editor_console() = default;
+};
+
+// Installed like the other two: `state.set_editor_console(&c)` by the session,
+// read back through `state.editor()`, null in every non-interactive shell.
 
 // ---------------------------------------------------------------------------
 // THE EXTENSION BUILTIN TABLE (#165), and the third thing installed console-style.

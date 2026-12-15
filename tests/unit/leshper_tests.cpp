@@ -3040,3 +3040,100 @@ TEST(LeshperAbiReactors, EmittedPositionsClampIntoTheSnapshot) {
 	EXPECT_EQ(batches[0].spans[1].start, 1u);
 	EXPECT_EQ(batches[0].spans[1].end, 3u);
 }
+
+// ===========================================================================
+// `bind -x`, from the editor's side (#186)
+// ===========================================================================
+//
+// The editor's half of a key bound to a shell function is two things: an action
+// that asks the host to run one (`lesh_run_shell_function`, an effect after the
+// commit), and the answer coming back (`set_buffer`, one mutation). Neither
+// knows what a shell function is.
+
+TEST(LeshperShellFunction, TheRequestLeavesAsAnEffectAfterTheActionsWrites) {
+	registry reg;
+	ASSERT_EQ(lesh_action_register(&reg, "edit_then_ask",
+	          [](lesh_editor* editor, const lesh_invocation*, void*) -> int32_t {
+		          (void)lesh_buffer_set(editor, "staged", 6);
+		          return lesh_run_shell_function(editor, "atuin-search");
+	          }, nullptr), LESH_OK);
+	state s;
+	loop_harness loop(reg);
+	const action_result out = loop.invoke(s, "edit_then_ask", invocation{});
+	EXPECT_EQ(out.outcome, loop_outcome::run_shell_function);
+	ASSERT_EQ(count_of<run_shell_function>(out.produced), 1u);
+	for (const effect& one : out.produced) {
+		if (const auto* asked = std::get_if<run_shell_function>(&one)) {
+			EXPECT_EQ(asked->name, "atuin-search");
+			// The generation the COMMIT produced: the host answers against the
+			// buffer the user can see, the staged write included.
+			EXPECT_TRUE(asked->computed_against == s.gen);
+		}
+	}
+	EXPECT_EQ(text_of(s), "staged");
+}
+
+TEST(LeshperShellFunction, ANullOrEmptyNameIsRefusedAndAsksForNothing) {
+	registry reg;
+	static const char* name = nullptr;
+	ASSERT_EQ(lesh_action_register(&reg, "ask",
+	          [](lesh_editor* editor, const lesh_invocation*, void*) -> int32_t {
+		          return lesh_run_shell_function(editor, name);
+	          }, nullptr), LESH_OK);
+	state s;
+	loop_harness loop(reg);
+	EXPECT_EQ(loop.invoke(s, "ask", invocation{}).status, LESH_ERR_INVAL);
+	name = "";
+	const action_result empty = loop.invoke(s, "ask", invocation{});
+	EXPECT_EQ(empty.status, LESH_ERR_INVAL);
+	EXPECT_EQ(count_of<run_shell_function>(empty.produced), 0u);
+	name = nullptr;
+}
+
+TEST(LeshperShellFunction, AnAnswerLandsAsOneMutationAndOneUndoStep) {
+	state s;
+	(void)type(s, "git sta");
+	const generation asked = s.gen;
+	const effects produced = step(s, set_buffer{asked, "git status --short", 10});
+	EXPECT_EQ(text_of(s), "git status --short");
+	EXPECT_EQ(cursor_of(s), 10u);
+	EXPECT_EQ(count_of<render_request>(produced), 1u);
+	EXPECT_EQ(count_of<worker_request>(produced), 1u);
+	EXPECT_FALSE(s.gen == asked);
+
+	// One undo takes the whole answer back, however many writes made it.
+	(void)press(s, undo_key);
+	EXPECT_EQ(text_of(s), "git sta");
+}
+
+TEST(LeshperShellFunction, AnAnswerForABufferThatHasMovedIsDropped) {
+	state s;
+	(void)type(s, "ab");
+	const generation asked = s.gen;
+	(void)type(s, "c");
+	const effects produced = step(s, set_buffer{asked, "replaced", 0});
+	EXPECT_EQ(text_of(s), "abc");
+	EXPECT_TRUE(produced.empty());
+}
+
+TEST(LeshperShellFunction, ACursorOnlyAnswerMovesTheCursorWithoutABump) {
+	state s;
+	(void)type(s, "hello");
+	const generation asked = s.gen;
+	const effects produced = step(s, set_buffer{asked, "hello", 2});
+	EXPECT_EQ(cursor_of(s), 2u);
+	EXPECT_TRUE(s.gen == asked);
+	EXPECT_EQ(count_of<render_request>(produced), 1u);
+	EXPECT_EQ(count_of<worker_request>(produced), 0u);
+}
+
+TEST(LeshperShellFunction, TheCursorClampsAndNeverSplitsACluster) {
+	state s;
+	const generation asked = s.gen;
+	// `e` + U+0301: one cluster of three bytes. Offset 1 is inside it.
+	(void)step(s, set_buffer{asked, "e\xCC\x81z", 1});
+	EXPECT_EQ(cursor_of(s), 0u);
+	const generation now = s.gen;
+	(void)step(s, set_buffer{now, "e\xCC\x81z", 99});
+	EXPECT_EQ(cursor_of(s), 4u);
+}

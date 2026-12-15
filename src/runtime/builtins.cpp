@@ -2168,6 +2168,7 @@ int report_bind_outcome(binding_console::outcome what, std::string_view subject)
 // consumer the substrate placement of lesh::args was argued from (#148).
 struct bind_opts {
 	bool list_keymaps = false;   // -l
+	bool run_function = false;   // -x
 	std::string_view keymap{};   // -m KEYMAP
 	std::string_view create{};   // -N NAME
 };
@@ -2178,7 +2179,21 @@ constexpr auto kBind = args::spec<bind_opts>(
 	args::option{'m', args::field<&bind_opts::keymap>, args::value("KEYMAP")}
 		.help("act on KEYMAP rather than the current one"),
 	args::option{'N', args::field<&bind_opts::create>, args::value("NAME")}
-		.help("create keymap NAME, optionally copying an existing one"));
+		.help("create keymap NAME, optionally copying an existing one"),
+	args::option{'x', args::field<&bind_opts::run_function>}
+		.help("bind KEYS to run shell function FUNCTION with the terminal"));
+
+// One binding as `bind` prints it: the operands that would make it again. A
+// binding `bind -x` made prints as `-x KEYS FUNCTION` rather than as the action
+// the editor holds for it, which is a name nobody typed (#186).
+void print_binding(const binding_console& console, std::string_view keys,
+                   const std::string& action, std::string& function) {
+	if (console.function_of(action, function))
+		std::printf("-x %.*s %s\n", static_cast<int>(keys.size()), keys.data(),
+		            function.c_str());
+	else
+		std::printf("%.*s %s\n", static_cast<int>(keys.size()), keys.data(), action.c_str());
+}
 
 builtin_result builtin_bind(shell_state& state, char** argv) {
 	binding_console* console = state.console();
@@ -2204,8 +2219,34 @@ builtin_result builtin_bind(shell_state& state, char** argv) {
 		report("bind: -l takes no operands");
 		return {2};
 	}
+	// `bind -x KEYS FUNCTION` (#186): exactly two operands, and nothing else to
+	// do in the same breath. bash spells the pair as one `"keys": command`
+	// operand; lesh's keys are vim notation and its operands are words, so the
+	// pair is two of them - the shape `bind KEYS ACTION` already has.
+	if (parsed.opts.run_function) {
+		if (list_keymaps || !create.empty()) {
+			report("bind: -x cannot be combined with -l or -N");
+			return {2};
+		}
+		if (argv[at] == nullptr || argv[at + 1] == nullptr || argv[at + 2] != nullptr) {
+			report("bind: -x takes a key sequence and a function name");
+			return {2};
+		}
+		if (argv[at + 1][0] == '\0') {
+			report("bind: -x: empty function name");
+			return {2};
+		}
+	}
 	if (console == nullptr)
 		return bind_without_an_editor();
+
+	if (parsed.opts.run_function) {
+		const std::string_view keys{argv[at]};
+		const binding_console::outcome what =
+			console->bind_function(keymap, keys, std::string_view{argv[at + 1]});
+		return {report_bind_outcome(what, what == binding_console::outcome::no_such_keymap
+		                                      ? keymap : keys)};
+	}
 
 	if (list_keymaps) {
 		std::vector<std::string> names;
@@ -2236,8 +2277,9 @@ builtin_result builtin_bind(shell_state& state, char** argv) {
 		const binding_console::outcome what = console->list_bindings(keymap, bindings);
 		if (what != binding_console::outcome::ok)
 			return {report_bind_outcome(what, keymap)};
+		std::string function;
 		for (const auto& [keys, action] : bindings)
-			std::printf("%s %s\n", keys.c_str(), action.c_str());
+			print_binding(*console, keys, action, function);
 		return {0};
 	}
 
@@ -2252,7 +2294,8 @@ builtin_result builtin_bind(shell_state& state, char** argv) {
 			                                      ? keymap : keys)};
 		if (action.empty())
 			return {1};
-		std::printf("%.*s %s\n", static_cast<int>(keys.size()), keys.data(), action.c_str());
+		std::string function;
+		print_binding(*console, keys, action, function);
 		return {0};
 	}
 
@@ -2834,6 +2877,38 @@ binding_console::~binding_console() = default;
 // something asked it a question. The ABI verbs still reach the engine through
 // the registry rather than through here, and the two doors stay unlayered.
 prompt_console::~prompt_console() = default;
+
+// And the editor's (#186): the third console, with the one question about names
+// that has to be answered before anything reaches it.
+editor_console::~editor_console() = default;
+
+bool editor_console::variable_named(std::string_view name, variable& out) noexcept {
+	// By length first: this runs on every variable read and write of an
+	// interactive shell, and nearly every name is neither six nor seven bytes
+	// of these four.
+	if (name.size() == 6) {
+		if (name == "BUFFER") {
+			out = variable::buffer;
+			return true;
+		}
+		if (name == "CURSOR") {
+			out = variable::cursor;
+			return true;
+		}
+		return false;
+	}
+	if (name.size() == 7 && name.substr(1) == "BUFFER") {
+		if (name[0] == 'L') {
+			out = variable::lbuffer;
+			return true;
+		}
+		if (name[0] == 'R') {
+			out = variable::rbuffer;
+			return true;
+		}
+	}
+	return false;
+}
 
 int report_bad_number(std::string_view builtin, std::string_view operand,
                       numeric_parse why) {

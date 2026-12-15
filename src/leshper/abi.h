@@ -338,6 +338,14 @@ int32_t lesh_cancel_line(lesh_editor* editor);
 int32_t lesh_exit(lesh_editor* editor, int32_t status);
 int32_t lesh_recursive_edit(lesh_editor* editor);
 
+/* Asks the host to run the shell function `name` with the terminal, once the
+ * action's writes are committed (#186, `bind -x`). The host hands the terminal
+ * back the way it does for an accepted line, runs the function, and applies
+ * whatever it left in `$BUFFER`/`$LBUFFER`/`$RBUFFER`/`$CURSOR` as one edit.
+ * What a name means is the host's business; the editor only carries it.
+ * LESH_ERR_INVAL for a null or empty name. */
+int32_t lesh_run_shell_function(lesh_editor* editor, const char* name);
+
 /* Undo and redo (F-1, F-4).
  *
  * History movement, not a staged write: it restores text AND cursor and bumps

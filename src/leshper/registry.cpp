@@ -967,6 +967,14 @@ int32_t lesh_recursive_edit(lesh_editor* editor) {
 	return request_outcome(editor, loop_outcome::recursive_edit, 0);
 }
 
+int32_t lesh_run_shell_function(lesh_editor* editor, const char* name) {
+	LESH_EDITOR_HANDLE(editor);
+	if (name == nullptr || name[0] == '\0')
+		return LESH_ERR_INVAL;
+	editor->shell_function.assign(name);
+	return request_outcome(editor, loop_outcome::run_shell_function, 0);
+}
+
 int32_t lesh_undo(lesh_editor* editor) {
 	LESH_EDITOR_HANDLE(editor);
 	// History movement is not a staged write, and mixing the two in one call is
@@ -1819,6 +1827,11 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 			break;
 		case loop_outcome::recursive_edit:
 			result.produced.push_back(recursive_edit_request{});
+			break;
+		case loop_outcome::run_shell_function:
+			// AFTER THE COMMIT ABOVE, so the generation is the one the committed
+			// writes produced and the function reads the buffer the user sees.
+			result.produced.push_back(run_shell_function{_handle.shell_function, target.gen});
 			break;
 	}
 	result.cursor_moved = target.cursor != cursor_before;

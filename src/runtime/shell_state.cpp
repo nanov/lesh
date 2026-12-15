@@ -1,4 +1,5 @@
 #include "runtime/shell_state.h"
+#include "runtime/builtins.h"
 
 #include "runtime/diagnostic.h"
 #include "substrate/numeric.h"
@@ -45,6 +46,12 @@ std::string resolve_own_path() {
 	return buffer;
 #endif
 }
+
+// Why the last refused `set` refused, for `report_readonly` to word (#186). Null
+// is "readonly", the only reason there was before the editor's variables.
+// Thread-local because diagnostics are per thread; static storage because the
+// reporter is static.
+thread_local const char* t_refusal = nullptr;
 
 } // namespace
 
@@ -221,6 +228,16 @@ bool shell_state::shift_positional(size_t n) {
 }
 
 bool shell_state::lookup(std::string_view name, std::string_view& value) const {
+	// THE LINE BEING EDITED, FIRST (#186), and only where there is a line editor.
+	// Before the table, because the console's answer is the whole answer: while a
+	// bound function runs the four names are the buffer, and at any other moment
+	// of an interactive shell they are unset - never a stale copy somebody
+	// assigned once.
+	if (_editor_console != nullptr) {
+		editor_console::variable which{};
+		if (editor_console::variable_named(name, which))
+			return _editor_console->read(which, value);
+	}
 	const auto it = _vars.find(name);
 	// An entry that holds nothing but a readonly flag - `readonly x` on an unset x -
 	// is ABSENT to every reader: `${x-unset}` says unset in dash too, and reporting
@@ -409,6 +426,28 @@ bool shell_state::assign_parameter(std::string_view name, std::string_view value
 }
 
 bool shell_state::set(std::string_view name, std::string_view value) {
+	// See `report_readonly`: the reason the LAST refused write gives, cleared on
+	// every write so a refusal nobody reported cannot word a later one.
+	t_refusal = nullptr;
+	// The line being edited (#186): a write is the console's to collect, and
+	// outside a bound function it is refused - which every caller reports
+	// through `report_readonly`, worded by the console's reason.
+	if (_editor_console != nullptr) {
+		editor_console::variable which{};
+		if (editor_console::variable_named(name, which)) {
+			switch (_editor_console->write(which, value)) {
+				case editor_console::outcome::ok:
+					return true;
+				case editor_console::outcome::not_editing:
+					t_refusal = "not editing";
+					return false;
+				case editor_console::outcome::not_a_number:
+					t_refusal = "not a number";
+					return false;
+			}
+			return false;
+		}
+	}
 	// `set -a`: every variable CREATED OR MODIFIED by an assignment is marked for
 	// export. Applied here rather than at each assignment site so `x=1`, a `for`
 	// loop's variable, `read`, and `${x=default}` all obey it - which is what dash
@@ -481,14 +520,20 @@ bool shell_state::is_readonly(std::string_view name) const {
 }
 
 void shell_state::report_readonly(std::string_view who, std::string_view name) {
+	// THE REASON A WRITE WAS REFUSED, which since #186 is not always readonly:
+	// `BUFFER=x` at the prompt is refused because nothing is being edited. Every
+	// writer already turns a false `set` into this call, so the wording rides
+	// along from the refusal rather than through sixteen call sites that would
+	// each have to learn a second reason.
+	const char* const why = t_refusal != nullptr ? t_refusal : "is read only";
+	t_refusal = nullptr;
 	if (who.empty()) {
-		report("%.*s: is read only",
-		       static_cast<int>(name.size()), name.data());
+		report("%.*s: %s", static_cast<int>(name.size()), name.data(), why);
 		return;
 	}
-	report("%.*s: %.*s: is read only",
+	report("%.*s: %.*s: %s",
 	       static_cast<int>(who.size()), who.data(),
-	       static_cast<int>(name.size()), name.data());
+	       static_cast<int>(name.size()), name.data(), why);
 }
 
 std::vector<shell_state::variable_row> shell_state::variables() const {

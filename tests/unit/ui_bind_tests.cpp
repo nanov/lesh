@@ -14,12 +14,16 @@
 
 #include "leshper/abi.h"
 #include "leshper/editor.h"
+#include "leshper/effect.h"
 #include "leshper/event.h"
 #include "leshper/keymap.h"
 #include "leshper/registry.h"
 #include "leshper/state.h"
 #include "runtime/builtins.h"
+#include "runtime/executor.h"
 #include "runtime/shell_state.h"
+#include "ui/consoles.h"
+#include "substrate/arena.h"
 
 #include "temp_path.h"
 
@@ -27,6 +31,7 @@
 
 #include <cstddef>
 #include <cstdio>
+#include <deque>
 #include <fcntl.h>
 #include <fstream>
 #include <sstream>
@@ -56,81 +61,11 @@ void type(state& s, std::string_view text) {
 
 std::size_t cursor_of(const state& s) { return s.cursor.byte_offset(); }
 
-// THE ADAPTER, and it lives in a TEST because of where the link graph puts it.
-//
-// `lesh_runtime` does not link `lesh_leshper` - `lesh` is built on
-// `lesh_runtime lesh_syntax lesh_ui` and nothing else - so a builtin cannot call
-// a keymap function directly, and making it able to would drag the whole editor
-// into every `lesh -c`. `binding_console` is the narrow interface that crosses,
-// declared by the runtime and implemented wherever both sides are linked. This
-// class is that implementation; the loop will need the same twenty lines when it
-// is wired up, and this test proves they are enough.
-class leshper_binding_console final : public lesh::runtime::binding_console {
-public:
-	explicit leshper_binding_console(editing_context& context) : _context(&context) {}
-
-	void keymap_names(std::vector<std::string>& into) const override {
-		_context->keymaps().names(into);
-	}
-
-	outcome create_keymap(std::string_view name, std::string_view from) override {
-		return _context->keymaps().create(name, from) != nullptr ? outcome::ok
-		                                                         : outcome::no_such_keymap;
-	}
-
-	outcome bind_key(std::string_view name, std::string_view notation,
-	                 std::string_view action) override {
-		keymap* map = keymap_for(name);
-		if (map == nullptr)
-			return outcome::no_such_keymap;
-		std::string encoded;
-		if (!parse_key_notation(notation, encoded))
-			return outcome::bad_notation;
-		if (!action.empty()) {
-			// Bound to something that exists, or the binding is a typo that only
-			// shows up as a dead key months later.
-			int32_t exists = 0;
-			const std::string name_of_action{action};
-			if (lesh_action_exists(&_context->actions(), name_of_action.c_str(), &exists)
-			        != LESH_OK
-			    || exists == 0)
-				return outcome::no_such_action;
-		}
-		map->bind(encoded, action);
-		return outcome::ok;
-	}
-
-	outcome lookup_key(std::string_view name, std::string_view notation,
-	                   std::string& action_out) const override {
-		const keymap* map = keymap_for(name);
-		if (map == nullptr)
-			return outcome::no_such_keymap;
-		std::string encoded;
-		if (!parse_key_notation(notation, encoded))
-			return outcome::bad_notation;
-		const std::string* bound = map->action_for(encoded);
-		action_out = bound != nullptr ? *bound : std::string{};
-		return outcome::ok;
-	}
-
-	outcome list_bindings(std::string_view name,
-	                      std::vector<std::pair<std::string, std::string>>& into) const override {
-		const keymap* map = keymap_for(name);
-		if (map == nullptr)
-			return outcome::no_such_keymap;
-		into.clear();
-		for (const keymap::entry& one : map->entries())
-			into.emplace_back(render_key_notation(one.keys), one.action);
-		return outcome::ok;
-	}
-
-private:
-	[[nodiscard]] keymap* keymap_for(std::string_view name) const {
-		return _context->keymaps().find(name.empty() ? keymap_registry::emacs : name);
-	}
-
-	editing_context* _context;
-};
+// THE ADAPTER IS THE REAL ONE since #186. This file kept a copy of it - "the
+// same twenty lines the loop will need" - from before the loop existed; `-x`
+// would have made the copy a second implementation of `bind -x`, so the tests
+// drive `ui/consoles.h`'s class instead.
+using lesh::ui::leshper_binding_console;
 
 // Runs one `bind` command line and answers what it wrote and what it returned.
 //
@@ -327,4 +262,310 @@ TEST(UiBind, ARefusedCommandLineIsAUsageErrorAndAWrongNameIsNot) {
 	const bind_run garbage = run_bind({"bind", "<Nonesuch>", "undo"});
 	EXPECT_EQ(garbage.status, 1);
 	EXPECT_NE(garbage.output.find("not a key sequence"), std::string::npos);
+}
+
+// ===========================================================================
+// `bind -x KEYS FUNCTION` (#186)
+// ===========================================================================
+
+namespace {
+
+// The `run_shell_function` effects one keystroke raised, as the names they carry.
+std::vector<std::string> functions_asked(const effects& produced) {
+	std::vector<std::string> names;
+	for (const effect& one : produced)
+		if (const auto* asked = std::get_if<run_shell_function>(&one))
+			names.push_back(asked->name);
+	return names;
+}
+
+} // namespace
+
+TEST(UiBindFunction, AKeyBoundWithMinusXAsksTheHostToRunTheFunction) {
+	state s;
+	const console_guard guard{context_of(s)};
+	ASSERT_EQ(run_bind({"bind", "-x", "<C-t>", "atuin-search"}).status, 0);
+
+	type(s, "git st");
+	const generation before = s.gen;
+	const effects produced = step(s, key_event::of(0x14));   // Ctrl-T
+	EXPECT_EQ(functions_asked(produced), std::vector<std::string>{"atuin-search"});
+	// Asking is not editing: the line is untouched until the host answers.
+	EXPECT_EQ(std::string(s.buffer.text()), "git st");
+	EXPECT_TRUE(s.gen == before);
+}
+
+TEST(UiBindFunction, TheFunctionIsNotLookedUpWhenTheKeyIsBound) {
+	// bash's `bind -x` and zsh's `zle -N` both take a name nothing defines yet,
+	// which is what lets an rc file bind before it sources the plugin. The
+	// missing function is reported when the key is pressed (UiPty covers that).
+	state s;
+	const console_guard guard{context_of(s)};
+	const bind_run ran = run_bind({"bind", "-x", "<C-o>", "defined-later"});
+	EXPECT_EQ(ran.status, 0);
+	EXPECT_TRUE(ran.output.empty());
+}
+
+TEST(UiBindFunction, ItListsAndAnswersAsTheOperandsThatRebuildIt) {
+	state s;
+	const console_guard guard{context_of(s)};
+	ASSERT_EQ(run_bind({"bind", "-x", "<C-t>", "atuin-search"}).status, 0);
+
+	const bind_run asked = run_bind({"bind", "<C-t>"});
+	EXPECT_EQ(asked.status, 0);
+	EXPECT_EQ(asked.output, "-x <C-t> atuin-search\n");
+
+	const bind_run listed = run_bind({"bind"});
+	EXPECT_EQ(listed.status, 0);
+	EXPECT_NE(listed.output.find("\n-x <C-t> atuin-search\n"), std::string::npos)
+		<< listed.output;
+	// And the ordinary rows are as they were.
+	EXPECT_NE(listed.output.find("<C-a> beginning_of_line\n"), std::string::npos);
+}
+
+TEST(UiBindFunction, MinusMPutsItInAnotherKeymapAndOnlyThere) {
+	state s;
+	const console_guard guard{context_of(s)};
+	ASSERT_EQ(run_bind({"bind", "-m", "vi_insert", "-x", "<C-r>", "history-pick"}).status, 0);
+	EXPECT_EQ(run_bind({"bind", "-m", "vi_insert", "<C-r>"}).output, "-x <C-r> history-pick\n");
+	EXPECT_NE(run_bind({"bind", "<C-r>"}).output, "-x <C-r> history-pick\n");
+}
+
+TEST(UiBindFunction, OneActionPerFunctionAndNamesThatFoldAlikeStayApart) {
+	state s;
+	editing_context& context = context_of(s);
+	const console_guard guard{context};
+	ASSERT_EQ(run_bind({"bind", "-x", "<C-t>", "a-b"}).status, 0);
+	ASSERT_EQ(run_bind({"bind", "-x", "<C-g>", "a-b"}).status, 0);
+	// `a_b` folds to the same snake_case as `a-b`; it must get its own action.
+	ASSERT_EQ(run_bind({"bind", "-x", "<C-o>", "a_b"}).status, 0);
+
+	const keymap* emacs = context.keymaps().find(keymap_registry::emacs);
+	std::string t, g, o;
+	ASSERT_TRUE(parse_key_notation("<C-t>", t));
+	ASSERT_TRUE(parse_key_notation("<C-g>", g));
+	ASSERT_TRUE(parse_key_notation("<C-o>", o));
+	ASSERT_NE(emacs->action_for(t), nullptr);
+	EXPECT_EQ(*emacs->action_for(t), *emacs->action_for(g));
+	EXPECT_NE(*emacs->action_for(t), *emacs->action_for(o));
+
+	EXPECT_EQ(run_bind({"bind", "<C-g>"}).output, "-x <C-g> a-b\n");
+	EXPECT_EQ(run_bind({"bind", "<C-o>"}).output, "-x <C-o> a_b\n");
+	EXPECT_EQ(functions_asked(step(s, key_event::of(0x0F))), std::vector<std::string>{"a_b"});
+}
+
+TEST(UiBindFunction, ARefusedMinusXIsAUsageErrorAndAWrongNameIsNot) {
+	state s;
+	const console_guard guard{context_of(s)};
+
+	// The command line is wrong: status 2, as for every usage error.
+	EXPECT_EQ(run_bind({"bind", "-x", "<C-t>"}).status, 2);
+	EXPECT_EQ(run_bind({"bind", "-x"}).status, 2);
+	EXPECT_EQ(run_bind({"bind", "-x", "<C-t>", "f", "extra"}).status, 2);
+	EXPECT_EQ(run_bind({"bind", "-x", "<C-t>", ""}).status, 2);
+	EXPECT_EQ(run_bind({"bind", "-x", "-l"}).status, 2);
+	EXPECT_EQ(run_bind({"bind", "-x", "-N", "map", "<C-t>", "f"}).status, 2);
+
+	// The command line is right and a name in it does not resolve: status 1.
+	const bind_run keymap = run_bind({"bind", "-m", "nonesuch", "-x", "<C-t>", "f"});
+	EXPECT_EQ(keymap.status, 1);
+	EXPECT_NE(keymap.output.find("nonesuch: no such keymap"), std::string::npos);
+	const bind_run notation = run_bind({"bind", "-x", "<Nonesuch>", "f"});
+	EXPECT_EQ(notation.status, 1);
+	EXPECT_NE(notation.output.find("not a key sequence"), std::string::npos);
+}
+
+TEST(UiBindFunction, WithNoLineEditorItSaysSoButAWrongCommandLineIsStillWrong) {
+	g_test_console = nullptr;
+	const bind_run ran = run_bind({"bind", "-x", "<C-t>", "f"});
+	EXPECT_EQ(ran.status, 1);
+	EXPECT_NE(ran.output.find("no line editor"), std::string::npos);
+	EXPECT_EQ(run_bind({"bind", "-x", "<C-t>"}).status, 2);
+}
+
+// ===========================================================================
+// `$BUFFER`, `$LBUFFER`, `$RBUFFER`, `$CURSOR` (#186)
+// ===========================================================================
+//
+// The console the loop opens round a bound function, driven through a real
+// executor and a real `shell_state` - the variables are resolved in
+// `shell_state::lookup` and `set`, so a stub of either would test nothing.
+// Every expectation marked "zsh" was measured against zsh 5.9 with the same
+// assignments in a `zle -N` widget.
+
+namespace {
+
+class UiEditorVariables : public ::testing::Test {
+protected:
+	UiEditorVariables() { state.set_editor_console(&console); }
+	~UiEditorVariables() override { state.set_editor_console(nullptr); }
+
+	// Runs `src` the way the session does: on a kept copy, because a tree's
+	// words are views into its source.
+	int run(std::string_view src) {
+		const std::string& source = sources.emplace_back(src);
+		lesh::runtime::tree_walking_executor ex{pool, state};
+		return ex.run_input(source);
+	}
+
+	// Runs `src` and answers what it wrote on standard error.
+	std::string run_for_stderr(std::string_view src, int& status) {
+		const lesh::testing::temp_path scratch;
+		const std::string path = scratch.file("err");
+		std::fflush(stderr);
+		const int saved = ::dup(STDERR_FILENO);
+		const int into = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		::dup2(into, STDERR_FILENO);
+		::close(into);
+		status = run(src);
+		std::fflush(stderr);
+		::dup2(saved, STDERR_FILENO);
+		::close(saved);
+		std::ifstream in{path};
+		std::ostringstream text;
+		text << in.rdbuf();
+		return text.str();
+	}
+
+	std::string value_of(std::string_view name) {
+		std::string_view value;
+		return state.lookup(name, value) ? std::string{value} : std::string{"<unset>"};
+	}
+
+	lesh::buffer_pool pool{1024 * 64};
+	std::deque<std::string> sources;
+	lesh::runtime::shell_state state;
+	lesh::ui::buffer_console console;
+};
+
+// "héllo wörld" with the cursor before `rld`: eight characters, ten bytes in.
+constexpr std::string_view kHello = "h\xC3\xA9llo w\xC3\xB6rld";
+constexpr std::size_t kBeforeRld = 10;
+
+} // namespace
+
+TEST_F(UiEditorVariables, ReadsAreTheLineAndTheCursorCountsCharacters) {
+	console.begin(kHello, kBeforeRld);
+	ASSERT_EQ(run("b=$BUFFER l=$LBUFFER r=$RBUFFER c=$CURSOR"), 0);
+	EXPECT_EQ(value_of("b"), kHello);
+	EXPECT_EQ(value_of("l"), "h\xC3\xA9llo w\xC3\xB6");
+	EXPECT_EQ(value_of("r"), "rld");
+	EXPECT_EQ(value_of("c"), "8");   // zsh: CURSOR=8, not 10
+	std::string text;
+	std::size_t cursor = 0;
+	EXPECT_FALSE(console.end(text, cursor)) << "nothing was written";
+}
+
+TEST_F(UiEditorVariables, LbufferMovesTheCursorToItsEndAndRbufferLeavesIt) {
+	console.begin("abcdefghij", 4);
+	ASSERT_EQ(run("LBUFFER=XY; b1=$BUFFER c1=$CURSOR"), 0);
+	EXPECT_EQ(value_of("b1"), "XYefghij");   // zsh
+	EXPECT_EQ(value_of("c1"), "2");          // zsh
+	ASSERT_EQ(run("RBUFFER=__; b2=$BUFFER c2=$CURSOR"), 0);
+	EXPECT_EQ(value_of("b2"), "XY__");       // zsh
+	EXPECT_EQ(value_of("c2"), "2");          // zsh
+
+	std::string text;
+	std::size_t cursor = 0;
+	ASSERT_TRUE(console.end(text, cursor));
+	EXPECT_EQ(text, "XY__");
+	EXPECT_EQ(cursor, 2u);
+}
+
+TEST_F(UiEditorVariables, BufferKeepsTheCursorsCharacterOffsetClampedToTheEnd) {
+	console.begin(kHello, kBeforeRld);
+	ASSERT_EQ(run("BUFFER=ab; c1=$CURSOR"), 0);
+	EXPECT_EQ(value_of("c1"), "2");   // zsh: 8 clamped to the new end
+	ASSERT_EQ(run("BUFFER=abcdefghij; c2=$CURSOR"), 0);
+	EXPECT_EQ(value_of("c2"), "2");   // zsh: it stays where the clamp put it
+	ASSERT_EQ(run("CURSOR=3; BUFFER=abcdef; c3=$CURSOR"), 0);
+	EXPECT_EQ(value_of("c3"), "3");   // zsh
+}
+
+TEST_F(UiEditorVariables, CursorClampsAndCountsCharactersOnAWideLine) {
+	console.begin("e\xCC\x81z", 0);   // placeholder; replaced below
+	ASSERT_EQ(run("BUFFER='\xC3\xA9\xE4\xB8\xADx'; CURSOR=2; l=$LBUFFER n=$CURSOR"), 0);
+	EXPECT_EQ(value_of("l"), "\xC3\xA9\xE4\xB8\xAD");   // zsh: `é中`
+	EXPECT_EQ(value_of("n"), "2");
+	ASSERT_EQ(run("CURSOR=99; hi=$CURSOR; CURSOR=-3; lo=$CURSOR"), 0);
+	EXPECT_EQ(value_of("hi"), "3");   // zsh: clamped to ${#BUFFER} in characters
+	EXPECT_EQ(value_of("lo"), "0");   // zsh
+	ASSERT_EQ(run("CURSOR=$((CURSOR + 1)); up=$CURSOR"), 0);
+	EXPECT_EQ(value_of("up"), "1");
+
+	std::string text;
+	std::size_t cursor = 0;
+	ASSERT_TRUE(console.end(text, cursor));
+	EXPECT_EQ(cursor, 2u) << "a byte offset: `é` is two bytes";
+}
+
+TEST_F(UiEditorVariables, ACursorInsideAClusterSnapsBackToItsStart) {
+	// THE ONE DIVERGENCE FROM ZSH, and it is the editor's F-3: zsh puts CURSOR=1
+	// between `e` and U+0301 and answers `e` for LBUFFER; lesh's cursor never
+	// splits a cluster, and the read after the write says where it really is.
+	console.begin("e\xCC\x81z", 0);
+	ASSERT_EQ(run("CURSOR=1; c=$CURSOR l=$LBUFFER"), 0);
+	EXPECT_EQ(value_of("c"), "0");
+	EXPECT_EQ(value_of("l"), "");
+	ASSERT_EQ(run("CURSOR=2; c=$CURSOR"), 0);
+	EXPECT_EQ(value_of("c"), "2");
+}
+
+TEST_F(UiEditorVariables, TheLastWriteWinsAndOnlyTheResultLeaves) {
+	console.begin("start", 5);
+	ASSERT_EQ(run("BUFFER=one; BUFFER=two; LBUFFER=x; RBUFFER=yz; CURSOR=0"), 0);
+	std::string text;
+	std::size_t cursor = 99;
+	ASSERT_TRUE(console.end(text, cursor));
+	// BUFFER=two keeps the cursor at 3 (clamped from 5); LBUFFER=x replaces
+	// `two` with `x`; RBUFFER=yz replaces the empty rest; CURSOR=0 moves it.
+	EXPECT_EQ(text, "xyz");
+	EXPECT_EQ(cursor, 0u);
+}
+
+TEST_F(UiEditorVariables, NotACursorIsRefusedInTheShellsVoice) {
+	console.begin("abc", 1);
+	int status = 0;
+	const std::string err = run_for_stderr("CURSOR=abc", status);
+	EXPECT_NE(status, 0);
+	EXPECT_NE(err.find("CURSOR: not a number"), std::string::npos) << err;
+	EXPECT_EQ(value_of("CURSOR"), "1");
+}
+
+TEST_F(UiEditorVariables, OutsideABoundFunctionTheyAreUnsetAndWritesAreRefused) {
+	ASSERT_EQ(run("r=${BUFFER-unset}:${LBUFFER-unset}:${RBUFFER-unset}:${CURSOR-unset}"), 0);
+	EXPECT_EQ(value_of("r"), "unset:unset:unset:unset");
+
+	int status = 0;
+	const std::string err = run_for_stderr("BUFFER=x", status);
+	EXPECT_NE(status, 0);
+	EXPECT_NE(err.find("BUFFER: not editing"), std::string::npos) << err;
+	EXPECT_EQ(err.find("read only"), std::string::npos) << err;
+
+	// And a real readonly refusal afterwards is still worded as one.
+	const std::string ro = run_for_stderr("readonly k=1; k=2", status);
+	EXPECT_NE(ro.find("k: is read only"), std::string::npos) << ro;
+}
+
+TEST_F(UiEditorVariables, AWriteInASubshellDiesWithIt) {
+	console.begin("abc", 3);
+	ASSERT_EQ(run("(LBUFFER=zz); seen=$(printf %s \"$BUFFER\")"), 0);
+	EXPECT_EQ(value_of("seen"), "abc");
+	std::string text;
+	std::size_t cursor = 0;
+	EXPECT_FALSE(console.end(text, cursor));
+}
+
+TEST(UiEditorVariablesWithoutAnEditor, TheyAreOrdinaryVariables) {
+	// No console is no line editor: a script's own `BUFFER` is its own.
+	lesh::buffer_pool pool{1024 * 64};
+	const std::string source = "BUFFER=mine; CURSOR=abc";
+	lesh::runtime::shell_state state;
+	lesh::runtime::tree_walking_executor ex{pool, state};
+	ASSERT_EQ(ex.run_input(source), 0);
+	std::string_view value;
+	ASSERT_TRUE(state.lookup("BUFFER", value));
+	EXPECT_EQ(value, "mine");
+	ASSERT_TRUE(state.lookup("CURSOR", value));
+	EXPECT_EQ(value, "abc");
 }
