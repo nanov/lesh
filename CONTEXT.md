@@ -288,6 +288,22 @@ one shell rather than a shell — the accept path's stack, nothing else.
 Variables, scopes, functions, aliases, options, working directory, and `$?`. Read by
 both the expander and the executor.
 
+**Function body** _[lesh]_:
+What a shell function runs: a copy of its definition's subtree, taken when the
+definition RUNS, that owns the nodes, the tokens, the here-document records and
+the bytes its words point into, alias bodies included (`syntax::owned_subtree`,
+#234). It is valid wherever it was parsed (the shell's input, `eval`, `.`, a trap
+action, an rc file) because no command's tree or text is kept once the command
+has run. A shell's memory therefore grows with the functions it defines and not
+with the commands it runs. A body is reference-counted: the function table holds
+one reference and a running call holds another, so `f` can replace or unset
+itself mid-call. Redefinition and `unset -f` free the old body. The copy starts at
+a line start and carries its first line number, so `$LINENO` inside it counts the
+lines of the text it was written in.
+_Avoid_: re-parsing a body's text at call or definition time. POSIX substitutes
+aliases when the definition is READ, and a here-document body can sit past the
+closing brace, outside the body's own text.
+
 **Logical working directory** _[floor]_:
 Where the shell BELIEVES it is: `$PWD`, maintained by `cd` out of the pathnames it
 was given, with `.` and `..` resolved lexically. A symlink followed on the way in is
