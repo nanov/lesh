@@ -4118,4 +4118,9 @@ ls_flavor_probe probe_ls_g(char** argv) {
 template ls_flavor_probe probe_ls_g<g_flavor::gnu>(char** argv);
 template ls_flavor_probe probe_ls_g<g_flavor::bsd>(char** argv);
 
+// What `help ls` writes (#148): the usage of the table the parse above reads.
+void usage_ls(const args::sink& out) {
+	args::write_usage(out, "ls", kLs);
+}
+
 } // namespace lesh::leshnici::coreutils

@@ -30,10 +30,10 @@ namespace {
 // matter; when this list is long enough for that to be false it wants a sorted
 // table and a binary search, not a rearrangement.
 constexpr std::array<runtime::extension_builtin, 4> kExtensionBuiltins = {{
-	{"cat", &coreutils::builtin_cat},
-	{"head", &coreutils::builtin_head},
-	{"ls", &coreutils::builtin_ls},
-	{"tail", &coreutils::builtin_tail},
+	{"cat", &coreutils::builtin_cat, &coreutils::usage_cat},
+	{"head", &coreutils::builtin_head, &coreutils::usage_head},
+	{"ls", &coreutils::builtin_ls, &coreutils::usage_ls},
+	{"tail", &coreutils::builtin_tail, &coreutils::usage_tail},
 }};
 
 } // namespace

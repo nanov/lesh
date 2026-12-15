@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <deque>
 #include <filesystem>
@@ -136,10 +137,80 @@ TEST_F(BuiltinRegistryTest, SpecialBuiltinsAreExactlyThePosixList) {
 	// end an rc file, and 2.14's fatality belongs to the fifteen names only.
 	for (const auto& name : {"cd", "echo", "false", "pwd", "true", "test", "[",
 	                         "alias", "unalias", "read", "command", "kill",
-	                         "getopts", "wait", "bind", "prompt"})
+	                         "getopts", "wait", "bind", "prompt", "help"})
 		EXPECT_EQ(classify_builtin(name), builtin_kind::regular) << name;
 	EXPECT_EQ(classify_builtin("grep"), builtin_kind::none);
 	EXPECT_EQ(classify_builtin(""), builtin_kind::none);
+}
+
+// --- `help` (issue #148) -------------------------------------------------------
+//
+// bash's `help`, kept small: no operand lists the builtins this shell has, a name
+// writes that builtin's usage from its own `lesh::args` spec (or the one-line
+// synopsis its registry row carries when #155 left it outside the parser), and
+// an unknown name is reported without stopping the rest.
+
+TEST_F(BuiltinRegistryTest, HelpWithNoOperandListsEveryCoreBuiltinSorted) {
+	std::vector<std::string> expected;
+	for (const auto& d : kBuiltinRegistry)
+		expected.emplace_back(d.name);
+	std::sort(expected.begin(), expected.end());
+	std::string joined;
+	for (const auto& name : expected)
+		joined += name + "\n";
+	EXPECT_EQ(capture("help"), joined);
+	EXPECT_EQ(run("help"), 0);
+}
+
+TEST_F(BuiltinRegistryTest, HelpCdIsTheUsageWriterOverCdsSpec) {
+	// Exactly `args::write_usage` over kCd's three rows: the synopsis line, then
+	// one line per row with the row's own help text.
+	EXPECT_EQ(capture("help cd"),
+	          "usage: cd [-L] [-P] [-e] [operand...]\n"
+	          "  -L   resolve .. against the logical working directory\n"
+	          "  -P   resolve .. against the physical working directory\n"
+	          "  -e   with -P, fail when the new working directory cannot be "
+	          "determined\n");
+	EXPECT_EQ(run("help cd"), 0);
+}
+
+TEST_F(BuiltinRegistryTest, HelpForASpeclessBuiltinWritesItsRegistrySynopsis) {
+	EXPECT_EQ(capture("help echo"), "usage: echo [string...]\n");
+	EXPECT_EQ(capture("help exit"), "usage: exit [n]\n");
+	EXPECT_EQ(capture("help command"),
+	          "usage: command [-p] [-v|-V] command_name [argument...]\n");
+	EXPECT_EQ(capture("help help"), "usage: help [name...]\n");
+}
+
+TEST_F(BuiltinRegistryTest, HelpAnswersForEveryRegisteredName) {
+	// The static_assert holds each name to exactly one source of help; this is
+	// the running half - every name `help` lists, `help` describes.
+	for (const auto& d : kBuiltinRegistry) {
+		const std::string name{d.name};
+		const std::string text = capture("help '" + name + "'");
+		EXPECT_EQ(text.rfind("usage: " + name, 0), 0u) << name << ": " << text;
+		EXPECT_EQ(run("help '" + name + "' >/dev/null"), 0) << name;
+	}
+}
+
+TEST_F(BuiltinRegistryTest, HelpReportsAnUnknownNameAndAnswersTheRest) {
+	const std::string text = capture("help nosuch 2>&1");
+	EXPECT_NE(text.find("help: no help topics match 'nosuch'\n"), std::string::npos)
+		<< text;
+	EXPECT_EQ(run("help nosuch 2>/dev/null"), 1);
+
+	// Mixed: the known names are still written, in order, and the status is 1.
+	const std::string mixed = capture("help echo nosuch true 2>/dev/null");
+	EXPECT_EQ(mixed, "usage: echo [string...]\nusage: true\n");
+	EXPECT_EQ(run("help echo nosuch true >/dev/null 2>&1"), 1);
+	EXPECT_EQ(run("help echo true >/dev/null"), 0);
+}
+
+TEST_F(BuiltinRegistryTest, HelpIsRegularSoItsFailureDoesNotEndTheShell) {
+	EXPECT_EQ(capture("help nosuch 2>/dev/null; echo reached"), "reached\n");
+	EXPECT_EQ(capture("help -x 2>/dev/null; echo $?"), "2\n")
+		<< "help has no options beyond --";
+	EXPECT_EQ(capture("help -- echo"), "usage: echo [string...]\n");
 }
 
 // --- which of a special builtin's failures is fatal (issue #66) ---------------

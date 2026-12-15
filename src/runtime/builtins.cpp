@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <span>
 #include <string>
 #include <tuple>
 #include <string_view>
@@ -2622,23 +2623,37 @@ builtin_result builtin_return(shell_state& state, char** argv) {
 // The handler table. Names, kinds and the executor's share of the work all live
 // in kBuiltinRegistry (runtime/builtins.h); this table carries only the functions,
 // and the static_assert below is what keeps the two from drifting.
+//
+// `options` is the builtin's spec, for `help` (#148): the rows the parse reads
+// are the rows `args::write_usage` formats, so the usage is the parse's own. A
+// builtin with no spec leaves it empty and carries a synopsis in its registry
+// row instead; `every_builtin_has_help` below holds the two to exactly one.
 struct entry {
 	std::string_view name;
 	builtin_result (*fn)(shell_state&, char**);
+	std::span<const args::option> options = {};
 };
+
+// Defined after the table it reads.
+builtin_result builtin_help(shell_state& state, char** argv);
 
 constexpr entry kBuiltins[] = {
 	{"true", builtin_true},   {"false", builtin_false}, {"echo", builtin_echo},
-	{"pwd", builtin_pwd},     {"cd", builtin_cd},       {":", builtin_colon},
-	{"exit", builtin_exit},   {"export", builtin_export}, {"unset", builtin_unset},
-	{"set", builtin_set},     {"break", builtin_break}, {"continue", builtin_continue},
+	{"pwd", builtin_pwd, kPwd.view()},     {"cd", builtin_cd, kCd.view()},
+	{":", builtin_colon},
+	{"exit", builtin_exit},   {"export", builtin_export, kDeclaration.view()},
+	{"unset", builtin_unset, kUnset.view()},
+	{"set", builtin_set, kSet.view()},     {"break", builtin_break},
+	{"continue", builtin_continue},
 	{"return", builtin_return}, {"shift", builtin_shift},
-	{"alias", builtin_alias}, {"unalias", builtin_unalias},
-	{"bind", builtin_bind}, {"prompt", builtin_prompt},
-	{"read", builtin_read}, {"times", builtin_times},
-	{"trap", builtin_trap}, {"kill", builtin_kill}, {"getopts", builtin_getopts},
-	{"readonly", builtin_readonly},
+	{"alias", builtin_alias}, {"unalias", builtin_unalias, kUnalias.view()},
+	{"bind", builtin_bind, kBind.view()}, {"prompt", builtin_prompt, kPrompt.view()},
+	{"read", builtin_read, kRead.view()}, {"times", builtin_times},
+	{"trap", builtin_trap, kTrap.view()}, {"kill", builtin_kill, kKill.view()},
+	{"getopts", builtin_getopts},
+	{"readonly", builtin_readonly, kDeclaration.view()},
 	{"test", builtin_test}, {"[", builtin_test},
+	{"help", builtin_help},
 };
 
 constexpr bool has_handler(std::string_view name) {
@@ -2683,6 +2698,114 @@ static_assert(registry_agrees_with_handlers(),
               "builtin_home::table needs a handler here, every handler needs a "
               "registry entry, and a name the executor implements must be marked "
               "builtin_home::executor. See issue #35.");
+
+constexpr const entry* handler_of(std::string_view name) {
+	for (const auto& b : kBuiltins)
+		if (b.name == name)
+			return &b;
+	return nullptr;
+}
+
+// EVERY BUILTIN HAS EXACTLY ONE HELP (#148): a synopsis in its registry row, or a
+// spec in its handler row - never neither, which would make `help NAME` answer
+// nothing for a name it lists, and never both, which would leave a reader to
+// guess which one `help` writes and the other to drift.
+constexpr bool every_builtin_has_help() {
+	for (const auto& d : kBuiltinRegistry) {
+		const entry* handler = handler_of(d.name);
+		const bool has_spec = handler != nullptr && !handler->options.empty();
+		if (d.synopsis.empty() == !has_spec)
+			return false;
+	}
+	return true;
+}
+
+static_assert(every_builtin_has_help(),
+              "every kBuiltinRegistry name needs exactly one of a synopsis in its "
+              "registry row or a spec in its kBuiltins row. See issue #148.");
+
+// `help` writes to standard output through stdio, as every other builtin here
+// does, so its text interleaves with theirs in the order it was written.
+void write_stdout(void*, std::string_view text) {
+	std::fwrite(text.data(), 1, text.size(), stdout);
+}
+
+// `help` has no options beyond `--`, and the table says so: a zero-row spec
+// refuses every other option word, which is what bash's `help -x` does too.
+struct help_opts {};
+constexpr auto kHelp = args::spec<help_opts>();
+
+// `help [name...]` (#148), bash's `help` kept small.
+//
+// NO OPERAND lists the builtins THIS shell has now: the core registry, and
+// leshnici's extension table only while `set -o leshnici` is on - the same gate
+// `classify_builtin(state, name)` reads, so `help` never lists a name the
+// command search would send to PATH.
+//
+// A NAME writes that builtin's usage: `args::write_usage` over its own spec, or
+// its registry row's synopsis when #155 left it outside the parser. An unknown
+// name is reported and the rest are still answered; the status is 1 if any was.
+builtin_result builtin_help(shell_state& state, char** argv) {
+	const auto parsed = args::parse(kHelp, argv);
+	if (parsed.err)
+		return {report_option_error("help", parsed.err)};
+	const bool extensions = state.extension_builtins_enabled();
+
+	if (*parsed.rest == nullptr) {
+		std::vector<std::string_view> names;
+		names.reserve(kBuiltinRegistry.size() + state.extension_builtins().size());
+		for (const auto& d : kBuiltinRegistry)
+			names.push_back(d.name);
+		if (extensions)
+			for (const extension_builtin& one : state.extension_builtins())
+				names.push_back(one.name);
+		std::sort(names.begin(), names.end());
+		for (const std::string_view name : names) {
+			std::fwrite(name.data(), 1, name.size(), stdout);
+			std::fputc('\n', stdout);
+		}
+		return {0};
+	}
+
+	const args::sink out{write_stdout, nullptr};
+	int status = 0;
+	for (char** at = parsed.rest; *at != nullptr; ++at) {
+		const std::string_view name{*at};
+		const builtin_descriptor* core = nullptr;
+		for (const auto& d : kBuiltinRegistry)
+			if (d.name == name)
+				core = &d;
+		if (core != nullptr) {
+			if (!core->synopsis.empty()) {
+				out("usage: ");
+				out(core->synopsis);
+				out("\n");
+			} else {
+				args::write_usage(out, name, handler_of(name)->options);
+			}
+			continue;
+		}
+		const extension_builtin* found = nullptr;
+		if (extensions)
+			for (const extension_builtin& one : state.extension_builtins())
+				if (one.name == name)
+					found = &one;
+		if (found != nullptr) {
+			if (found->usage != nullptr) {
+				found->usage(out);
+			} else {
+				out("usage: ");
+				out(name);
+				out("\n");
+			}
+			continue;
+		}
+		report("help: no help topics match '%.*s'", static_cast<int>(name.size()),
+		       name.data());
+		status = 1;
+	}
+	return {status};
+}
 
 } // namespace
 

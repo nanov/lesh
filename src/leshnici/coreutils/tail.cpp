@@ -1003,4 +1003,9 @@ runtime::builtin_result builtin_tail(runtime::shell_state& state, char** argv) {
 	return {status};
 }
 
+// What `help tail` writes (#148): the usage of the table the parse above reads.
+void usage_tail(const args::sink& out) {
+	args::write_usage(out, "tail", kTail);
+}
+
 } // namespace lesh::leshnici::coreutils

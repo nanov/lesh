@@ -1,4 +1,5 @@
 #pragma once
+#include "substrate/args.h"
 #include "substrate/numeric.h"
 
 #include "runtime/shell_state.h"
@@ -129,11 +130,20 @@ enum class builtin_report {
 	pathname,  // written as the absolute pathname the search finds
 };
 
+// WHAT `help NAME` WRITES (#148) comes from one of two places, and the
+// registry's `static_assert` in builtins.cpp checks every name has exactly one.
+// A builtin that parses through `lesh::args` is described by its own spec - the
+// handler table carries the rows and `args::write_usage` formats them, so the
+// usage cannot drift from the parse. One that #155 ruled outside the parser (the
+// operand-only utilities `first_operand` reads, `echo`, `command`'s precedence
+// loop, `test`'s expression grammar) has no rows to format, so its row here
+// carries a one-line `synopsis` instead, written after `usage: ` as it stands.
 struct builtin_descriptor {
 	std::string_view name;
 	builtin_kind kind;
 	builtin_home home;
 	builtin_report report = builtin_report::name;
+	std::string_view synopsis = {};
 };
 
 // THE registry: every name POSIX gives this shell as a builtin, its kind, and
@@ -154,23 +164,33 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-constexpr std::array<builtin_descriptor, 31> kBuiltinRegistry = {{
+constexpr std::array<builtin_descriptor, 32> kBuiltinRegistry = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
-	{"break", builtin_kind::special, builtin_home::table},
-	{":", builtin_kind::special, builtin_home::table},
-	{"continue", builtin_kind::special, builtin_home::table},
-	{".", builtin_kind::special, builtin_home::executor},
-	{"eval", builtin_kind::special, builtin_home::executor},
-	{"exec", builtin_kind::special, builtin_home::executor},
-	{"exit", builtin_kind::special, builtin_home::table},
+	{"break", builtin_kind::special, builtin_home::table, builtin_report::name,
+	 "break [n]"},
+	{":", builtin_kind::special, builtin_home::table, builtin_report::name,
+	 ": [argument...]"},
+	{"continue", builtin_kind::special, builtin_home::table, builtin_report::name,
+	 "continue [n]"},
+	{".", builtin_kind::special, builtin_home::executor, builtin_report::name,
+	 ". file"},
+	{"eval", builtin_kind::special, builtin_home::executor, builtin_report::name,
+	 "eval [argument...]"},
+	{"exec", builtin_kind::special, builtin_home::executor, builtin_report::name,
+	 "exec [command [argument...]]"},
+	{"exit", builtin_kind::special, builtin_home::table, builtin_report::name,
+	 "exit [n]"},
 	{"export", builtin_kind::special, builtin_home::table},
 	{"readonly", builtin_kind::special, builtin_home::table},
-	{"return", builtin_kind::special, builtin_home::table},
+	{"return", builtin_kind::special, builtin_home::table, builtin_report::name,
+	 "return [n]"},
 	{"set", builtin_kind::special, builtin_home::table},
-	{"shift", builtin_kind::special, builtin_home::table},
-	{"times", builtin_kind::special, builtin_home::table},
+	{"shift", builtin_kind::special, builtin_home::table, builtin_report::name,
+	 "shift [n]"},
+	{"times", builtin_kind::special, builtin_home::table, builtin_report::name,
+	 "times"},
 	{"trap", builtin_kind::special, builtin_home::table},
 	// `unset` is here for BOTH forms. The `-f` form used to be intercepted by the
 	// executor, because the function table was the executor's; #106 moved it to
@@ -181,7 +201,8 @@ constexpr std::array<builtin_descriptor, 31> kBuiltinRegistry = {{
 	// ones that are also utilities on PATH are reported by pathname. `alias`,
 	// `cd`, `command`, `getopts`, `read`, `unalias` and `wait` are in the first
 	// group because none of them could do its job in a separate process at all.
-	{"alias", builtin_kind::regular, builtin_home::table},
+	{"alias", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "alias [name[=value]...]"},
 	// `bind` is the rc surface for the keymap registry (#117). Reported by name
 	// and never by pathname: there is no `/usr/bin/bind` it could stand in for,
 	// and its whole purpose is to change the shell it runs in.
@@ -190,10 +211,19 @@ constexpr std::array<builtin_descriptor, 31> kBuiltinRegistry = {{
 	// `command` is the executor's: the RUNNING form has to bypass function lookup
 	// on its way to a command the executor alone knows how to run, and the
 	// DESCRIBING form needs the reserved words the parser holds.
-	{"command", builtin_kind::regular, builtin_home::executor},
-	{"echo", builtin_kind::regular, builtin_home::table, builtin_report::pathname},
-	{"false", builtin_kind::regular, builtin_home::table, builtin_report::pathname},
-	{"getopts", builtin_kind::regular, builtin_home::table},
+	{"command", builtin_kind::regular, builtin_home::executor, builtin_report::name,
+	 "command [-p] [-v|-V] command_name [argument...]"},
+	{"echo", builtin_kind::regular, builtin_home::table, builtin_report::pathname,
+	 "echo [string...]"},
+	{"false", builtin_kind::regular, builtin_home::table, builtin_report::pathname,
+	 "false"},
+	// `help` is lesh's own, like `bind`: there is no POSIX `help`, and bash's is
+	// the model (#148). Regular, so `help nosuch` reports and carries on, and
+	// described by its synopsis because its spec has no rows to format.
+	{"help", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "help [name...]"},
+	{"getopts", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "getopts optstring name [parameter...]"},
 	{"kill", builtin_kind::regular, builtin_home::table, builtin_report::pathname},
 	{"pwd", builtin_kind::regular, builtin_home::table, builtin_report::pathname},
 	// `prompt` is `bind` one console over (#157): the rc surface for the prompt
@@ -203,11 +233,15 @@ constexpr std::array<builtin_descriptor, 31> kBuiltinRegistry = {{
 	// the shell it runs in - a prompt set in a subprocess would die with it.
 	{"prompt", builtin_kind::regular, builtin_home::table},
 	{"read", builtin_kind::regular, builtin_home::table},
-	{"test", builtin_kind::regular, builtin_home::table, builtin_report::pathname},
-	{"[", builtin_kind::regular, builtin_home::table, builtin_report::pathname},
-	{"true", builtin_kind::regular, builtin_home::table, builtin_report::pathname},
+	{"test", builtin_kind::regular, builtin_home::table, builtin_report::pathname,
+	 "test [expression]"},
+	{"[", builtin_kind::regular, builtin_home::table, builtin_report::pathname,
+	 "[ [expression] ]"},
+	{"true", builtin_kind::regular, builtin_home::table, builtin_report::pathname,
+	 "true"},
 	{"unalias", builtin_kind::regular, builtin_home::table},
-	{"wait", builtin_kind::regular, builtin_home::executor},
+	{"wait", builtin_kind::regular, builtin_home::executor, builtin_report::name,
+	 "wait [pid...]"},
 }};
 
 // ---------------------------------------------------------------------------
@@ -434,9 +468,15 @@ protected:
 // outside it may join. `command -v` reports the bare NAME for one (the shell
 // really is what would run), which is what `builtin_report_of` already answers
 // for a name it does not know.
+//
+// `usage` is what `help NAME` writes for the row (#148). The core's answer comes
+// from its registry and handler table, and this table has neither, so each row
+// carries a function that writes its own - `args::write_usage` over the spec
+// beside the utility's definition. Null writes the bare `usage: NAME`.
 struct extension_builtin {
 	std::string_view name;
 	builtin_result (*fn)(shell_state&, char**);
+	void (*usage)(const args::sink& out) = nullptr;
 };
 
 // The two registry questions that have to be asked of a SHELL rather than of

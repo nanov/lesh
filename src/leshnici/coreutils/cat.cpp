@@ -368,4 +368,9 @@ runtime::builtin_result builtin_cat(runtime::shell_state&, char** argv) {
 	return {status};
 }
 
+// What `help cat` writes (#148): the usage of the table the parse above reads.
+void usage_cat(const args::sink& out) {
+	args::write_usage(out, "cat", kCat);
+}
+
 } // namespace lesh::leshnici::coreutils
