@@ -3,13 +3,13 @@
 #include "runtime/cooperation.h"
 #include "runtime/expander.h"
 #include "runtime/signals.h"
+#include "syntax/owned_subtree.h"
 #include "syntax/parser.h"
 #include "syntax/source_map.h"
 #include "substrate/traits.h"
 
 #include <array>
 #include <cstddef>
-#include <deque>
 #include <optional>
 #include <span>
 #include <string>
@@ -264,13 +264,49 @@ public:
 	// from inside an `eval` whose own source is a different string entirely.
 	// Keeping only an offset would measure a script offset against an eval string.
 	void set_command_origin(const syntax::tree& t, uint32_t offset) noexcept {
-		// The mapper is re-seated only when the SOURCE changes, so its memo survives
-		// a whole script. Comparing the data pointer rather than the text: two
-		// sources may hold equal bytes and still be different buffers.
-		if (_lines.source().data() != t.source().data())
-			_lines = syntax::source_map{t.source()};
+		(void)lines_over(t.source());
 		_origin = &t;
 		_origin_offset = offset;
+	}
+
+	// The line mapper over `source`, re-seated only when the SOURCE changes, so
+	// its memo survives a whole script. Comparing the buffer rather than the text:
+	// two sources may hold equal bytes and still be different buffers.
+	//
+	// TWO MAPPERS, most recent first, because a function body is a source of its
+	// own (#234): a loop at the bottom of a script calling a function at the top
+	// alternates between the two on every iteration, and one mapper would lose
+	// its memo each time and rescan from byte zero for every `$LINENO`.
+	const syntax::source_map& lines_over(std::string_view source) const noexcept {
+		if (!seated_on(_lines[0], source)) {
+			if (seated_on(_lines[1], source)) {
+				std::swap(_lines[0], _lines[1]);
+			} else {
+				_lines[1] = _lines[0];
+				_lines[0] = syntax::source_map{source};
+			}
+		}
+		return _lines[0];
+	}
+
+	// A SOURCE IS GOING AWAY: nothing here may go on pointing into it. Called by
+	// whoever owns the text - the read loop when its input ends, `eval` and `.`
+	// when theirs does, a function body when its last reference goes - because a
+	// later buffer at the same address would otherwise inherit a memo counted in
+	// different text, and an origin left on a dead tree is a dangling pointer the
+	// next `$LINENO` follows.
+	void forget_source(std::string_view source) noexcept {
+		for (syntax::source_map& mapper : _lines)
+			if (mapper.source().data() == source.data())
+				mapper = syntax::source_map{{}};
+		if (_origin != nullptr && _origin->source().data() == source.data())
+			_origin = nullptr;
+	}
+	// One TREE is going away, its source staying: the read loop parses a tree per
+	// command over one input.
+	void forget_origin(const syntax::tree& t) noexcept {
+		if (_origin == &t)
+			_origin = nullptr;
 	}
 
 	// Save and restore around a nested source - an `eval`, a dot script, a trap
@@ -321,7 +357,10 @@ public:
 		const syntax::invocation_site at = _origin->invocation_of(_origin_offset);
 		if (site != nullptr)
 			*site = at;
-		return _lines.at(at.offset);
+		syntax::source_position position = lines_over(_origin->source()).at(at.offset);
+		// A function body's text starts on the line its definition did (#234).
+		position.line += _origin->first_line() - 1;
+		return position;
 	}
 
 	// POSIX: `shift n` discards the first n, and is an error if n exceeds $#.
@@ -466,26 +505,62 @@ public:
 	// replaced, while functions are shell state in exactly the way variables and
 	// aliases are (#106).
 	//
-	// A body is A NODE IN THE TREE its definition was parsed from, so the state
-	// that holds the function has to hold the tree too - see retain_tree. That
-	// works for one invocation - `-c 'f() {...}; f'` is a single parse - and is
-	// the ONLY case that works today: a function defined inside an `eval` or a dot
-	// script points into a tree that dies with the call. Persisting a function
-	// past the input it was defined in, which an interactive shell needs, requires
-	// copying the body into storage the function owns; that is ADR-0007 work and
-	// lands with the line editor. Recorded rather than pretended.
+	// A body is A COPY THE FUNCTION OWNS (#234): the subtree, the bytes its words
+	// view and the alias bodies it was read with, taken when the definition RUNS
+	// - see syntax::owned_subtree. So a function is valid wherever it was parsed:
+	// the shell's input, an `eval`, a dot script, a trap action, an rc file. The
+	// trees and texts those were parsed from die with the command, and the
+	// shell's memory is proportional to the functions it defines rather than to
+	// the commands it has run.
+	//
+	// A COPY OF THIS STRUCT IS A REFERENCE to the body, which is how a running
+	// call keeps a body alive that its own code replaced or unset. Copying is a
+	// non-atomic increment, never an allocation: the call path pays nothing it did
+	// not pay for the two words this used to be.
 	struct function_definition {
+		function_definition() = default;
+		// Adopts the one reference `copy` hands back.
+		explicit function_definition(syntax::owned_subtree* adopted) noexcept
+			: owner(adopted), tree(&adopted->tree()), body(adopted->root()) {}
+		function_definition(const function_definition& other) noexcept
+			: owner(other.owner), tree(other.tree), body(other.body) {
+			if (owner != nullptr)
+				owner->retain();
+		}
+		function_definition(function_definition&& other) noexcept
+			: owner(other.owner), tree(other.tree), body(other.body) {
+			other.owner = nullptr;
+		}
+		function_definition& operator=(function_definition other) noexcept {
+			std::swap(owner, other.owner);
+			tree = other.tree;
+			body = other.body;
+			return *this;
+		}
+		~function_definition() {
+			if (owner != nullptr)
+				owner->release();
+		}
+		// True when no other reference shares the body - when THIS one going away
+		// frees it.
+		[[nodiscard]] bool last_reference() const noexcept {
+			return owner != nullptr && !owner->shared();
+		}
+
+		syntax::owned_subtree* owner = nullptr;
 		const syntax::tree* tree = nullptr;
 		syntax::node_index body = syntax::no_node;
 	};
 
 	// A redefinition replaces the previous body, which is what POSIX requires and
-	// what makes reloading an rc file work.
+	// what makes reloading an rc file work. `body` is a node of `t`, and is COPIED:
+	// neither needs to outlive this call.
 	void define_function(std::string_view name, const syntax::tree& t,
 	                     syntax::node_index body);
 	// nullptr when there is no such function. The result is a POINTER INTO the
 	// table, so a caller that runs the body must take a copy first: the body may
-	// redefine the function, and an insertion rehashes.
+	// redefine the function, and an insertion rehashes. The copy is also what keeps
+	// the body alive if the call replaces or unsets it.
 	[[nodiscard]] const function_definition* lookup_function(std::string_view name) const;
 	[[nodiscard]] bool has_function(std::string_view name) const {
 		return lookup_function(name) != nullptr;
@@ -504,20 +579,10 @@ public:
 	// is a copy of the names and nothing that points back in here.
 	[[nodiscard]] std::vector<std::string_view> function_names() const;
 
-	// Keeps a parsed tree alive for as long as this state, and hands back the copy
-	// it now owns. The read loop calls it for every command it parses, because the
-	// command may define a function whose body is a node in that tree - and the
-	// next command may call it (ADR-0007: state owns its values).
-	//
-	// A DEQUE, not a vector: a function_definition points INTO these trees, and a
-	// vector reallocating would move them out from under it. Reading one command at
-	// a time is what makes this necessary - a whole-input parse had exactly one
-	// tree and the question never came up.
-	//
-	// The trees' own nodes live in the CALLER's buffer_pool, which must therefore
-	// outlive this object. main builds the pool before the state for that reason,
-	// and every test fixture declares it first for the same one.
-	syntax::tree& retain_tree(syntax::tree t);
+	// What the function table holds on the heap, bodies and all. Proportional to
+	// the functions defined and NOTHING ELSE: no command's tree or text is kept
+	// once it has run (#234).
+	[[nodiscard]] size_t function_storage_bytes() const noexcept;
 
 	// What a SUBSHELL changes about the state it was forked from, in ONE place.
 	//
@@ -769,9 +834,14 @@ private:
 	std::unordered_map<std::string, std::string, lesh::transparent_string_hash, std::equal_to<>> _aliases;
 	std::unordered_map<std::string, function_definition, lesh::transparent_string_hash,
 	                   std::equal_to<>> _functions;
-	// The trees the function bodies point into. See retain_tree for why it is a
-	// deque and why the pool has to outlive this object.
-	std::deque<syntax::tree> _retained_trees;
+	// Lets go of a body the table held, forgetting its source if this was the last
+	// reference. See forget_source.
+	void drop_function(function_definition& old) noexcept;
+	[[nodiscard]] static bool seated_on(const syntax::source_map& mapper,
+	                                    std::string_view source) noexcept {
+		return mapper.source().data() == source.data() &&
+		       mapper.source().size() == source.size();
+	}
 	std::vector<std::string> _positional;
 	// $0 for a state nobody invoked - a unit test's, chiefly. A real shell always
 	// overrides it: parse_invocation names $0 from an operand or from argv[0], so
@@ -782,7 +852,10 @@ private:
 	const syntax::tree* _origin = nullptr;
 	uint32_t _origin_offset = 0;
 	std::string_view _origin_file;
-	syntax::source_map _lines{{}};
+	// See lines_over. `mutable` for the reason the mapper's own memo is: which
+	// source is seated changes nothing an observer can see.
+	mutable std::array<syntax::source_map, 2> _lines{syntax::source_map{{}},
+	                                                 syntax::source_map{{}}};
 	// `$LINENO`'s digits. A member because lookup() hands back a view and has
 	// nowhere else to put them; 12 bytes holds every uint32_t and its NUL. Mutable
 	// because writing them changes nothing an observer can see - the same offset

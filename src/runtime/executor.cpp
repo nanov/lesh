@@ -55,6 +55,21 @@ private:
 	shell_state::command_origin _saved;
 };
 
+// Tells the state a nested source's text is going away, on every way out of the
+// frame that owns it. See shell_state::forget_source (#234).
+class source_forgetter {
+public:
+	source_forgetter(shell_state& state, std::string_view source) noexcept
+		: _state(state), _source(source) {}
+	~source_forgetter() { _state.forget_source(_source); }
+	source_forgetter(const source_forgetter&) = delete;
+	source_forgetter& operator=(const source_forgetter&) = delete;
+
+private:
+	shell_state& _state;
+	std::string_view _source;
+};
+
 // Turns a wait(2) status into the value POSIX defines for `$?`.
 int status_from_wait(int wait_status) noexcept {
 	if (WIFEXITED(wait_status))
@@ -791,6 +806,8 @@ void tree_walking_executor::restore_fds(arena_array<saved_fd>& saved) {
 
 int tree_walking_executor::run(const tree& t) {
 	int status = run_parsed(t);
+	// The caller owns the tree and may drop it the moment this returns (#234).
+	_state.forget_origin(t);
 	// The EXIT trap runs on the way out, whether that is the end of input or an
 	// explicit `exit` - which is why it cannot live at the `exit` builtin. An
 	// `exit` INSIDE the body replaces the status the shell was leaving with.
@@ -892,20 +909,17 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 	size_t at = 0;
 	while (at < source.size()) {
 		const size_t from = at;
-		// The tree is handed to SHELL STATE, not dropped: a function defined by one
-		// command is a node in the tree that command was parsed from, and the next
-		// command may call it. Reading a command at a time is what makes that
-		// lifetime visible - with one whole-input parse it held for free. The state
-		// owns it because the state owns the function (#106, ADR-0007); the executor
-		// is a replaceable back end and outlives nothing.
-		const tree& parsed =
-			_state.retain_tree(syntax::parse_next_command(_pool, source, at, &_state));
+		// The tree dies with this command. A function it defines COPIES its body
+		// into storage the function owns (#234, syntax::owned_subtree), so nothing
+		// the next command can reach points back into this tree or this text.
+		const tree parsed = syntax::parse_next_command(_pool, source, at, &_state);
 		echo_if_verbose(source.substr(from, at - from), echo_when_verbose);
 		// BEFORE the command runs, not after: the whole point is that a command
 		// reading fd 0 finds it positioned at the byte after itself (#67).
 		if (input != nullptr)
 			input->hand_back(at);
 		status = run_parsed(parsed);
+		_state.forget_origin(parsed);
 		// THIS is the prompt an interrupted command returns to (#52). Clearing the
 		// unwind here and not in run_parsed is what makes the interrupt travel out of
 		// a function, an `eval` and a `.` script the same way it travels out of a
@@ -927,6 +941,8 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		if (input != nullptr)
 			at = input->resume_at(at, source.size());
 	}
+	// The caller owns the text and may free it once this returns (#234).
+	_state.forget_source(source);
 	if (_defer_exit_trap)
 		return status;
 	int from_trap = 0;
@@ -1629,14 +1645,18 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 // `. ./config` able to set variables the caller then reads.
 int tree_walking_executor::run_source(std::string_view source, bool echo_as_read,
                                       std::string_view file) {
-	// A nested pool: the trees live only as long as this call. Functions defined
-	// here would not outlive it, which is the same limitation #25 recorded. A deque
-	// of them rather than one, because POSIX says `eval` and `.` READ their
-	// argument as shell input - and a shell reads one command at a time, so
-	// `eval 'alias e=echo<newline>e hi'` prints hi in dash. The trees must all
-	// stand while any of them runs: a function defined by one is a node in it.
+	// A nested pool, holding ONE command's tree at a time: POSIX says `eval` and
+	// `.` READ their argument as shell input, and a shell reads one command at a
+	// time, so `eval 'alias e=echo<newline>e hi'` prints hi in dash. Each tree
+	// dies before the next is parsed and the pool is rewound under it - a function
+	// one command defines owns a copy of its body (#234), so nothing later points
+	// back in here, and a dot script's memory is one command's rather than the
+	// whole file's.
 	buffer_pool nested{BUFFER_POOL_SIZE};
-	std::deque<tree> trees;
+	char* const nothing_parsed = nested.at();
+	// The text dies with the caller's frame. Declared BEFORE the origin guard so it
+	// runs after it, once the caller's origin is back. See forget_source.
+	const source_forgetter forget{_state, source};
 	// The trees below die with this call, so where the shell says it is has to go
 	// back to the caller's source before they do. See origin_guard.
 	const origin_guard origin{_state};
@@ -1658,7 +1678,8 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 	size_t at = 0;
 	while (at < source.size()) {
 		const size_t from = at;
-		trees.push_back(syntax::parse_next_command(nested, source, at, &_state));
+		nested.reset(nothing_parsed);
+		const tree parsed = syntax::parse_next_command(nested, source, at, &_state);
 		// `set -v` writes input to standard error AS IT IS READ, and a dot script is
 		// input: dash echoes each of its commands, in the script's own bytes, right
 		// where this reads them. lesh echoed the `. ./script` line and then nothing,
@@ -1667,7 +1688,6 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 		// option'). After the parse and not before it, so the unit echoed is the one
 		// about to run - the same order run_input uses.
 		echo_if_verbose(source.substr(from, at - from), echo_as_read);
-		const tree& parsed = trees.back();
 		// An empty unit is SKIPPED rather than handed to run_parsed, which answers
 		// one with `$?` - right for the shell's own input, wrong here. `eval` and `.`
 		// report ZERO when no command is executed, and `$?` is the status of whatever
@@ -1685,6 +1705,7 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 		// `set -e` all live there and are now reached by both readers instead of by
 		// whichever copy last remembered to grow them.
 		status = run_parsed(parsed, source_kind::nested);
+		_state.forget_origin(parsed);
 		// `status` and not `_state.last_status()`: run_parsed already re-reads the
 		// state for every unwind it can take - so the two agree wherever the old loop
 		// re-read - and it returns 2 for a syntax error, which is BEFORE any command
@@ -1803,8 +1824,9 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 	// directory" (quote-p.tst's 'line continuation in function definition').
 	arena_blocks blocks{_pool};
 	const std::string name{joined_text(t.text_of_token(name_token), blocks)};
-	// Recorded in SHELL STATE, which owns the tree this body is a node in - see
-	// shell_state::retain_tree. A redefinition replaces the previous body there.
+	// Recorded in SHELL STATE, which COPIES the body into storage the function
+	// owns (#234): `t` may be an `eval`'s or a dot script's tree, and dies with
+	// it. A redefinition replaces - and frees - the previous body there.
 	_state.define_function(name, t, t.child_of(self, 0));
 	return 0;
 }
@@ -1817,7 +1839,12 @@ bool tree_walking_executor::try_run_function(const tree&, arena_array<char*>& ar
 	// A COPY, taken before the body runs: the body may define a function, and an
 	// insertion rehashes the table the pointer above points into. `f() { g() { :; }; }`
 	// is that case, and the tree pointer read afterwards would be a dead one.
+	//
+	// The copy is also a REFERENCE (#234): `f() { f() { :; }; echo; }` replaces f
+	// while f's old body is still running, and this is what keeps that body alive
+	// until the call is done with it. An increment, not an allocation.
 	const shell_state::function_definition target = *found;
+	const shell_state::command_origin caller = _state.command_origin_now();
 
 	if (_function_depth >= kMaxFunctionDepth) {
 		report("%s: recursion too deep", argv[0]);
@@ -1861,6 +1888,13 @@ bool tree_walking_executor::try_run_function(const tree&, arena_array<char*>& ar
 		_flow = control_flow::normal;
 
 	_state.set_positional(std::move(saved));
+	// The call replaced or unset the function it was running, so the body goes
+	// when `target` does. Where the shell says it is was left inside that body;
+	// it goes back to the call, which is where it is (#234).
+	if (target.last_reference()) {
+		_state.forget_source(target.tree->source());
+		_state.restore_command_origin(caller);
+	}
 	// A function CALL is a command in its own right, so `set -e; f` exits when the
 	// body's last list short-circuited. The exemption stops at the call boundary.
 	_status_tested = false;
