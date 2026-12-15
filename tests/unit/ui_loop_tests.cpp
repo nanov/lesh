@@ -3155,6 +3155,187 @@ TEST(UiLoopExecution, OnAFiberTheLoopIsALIVEWhileAREADWaitsAndInlineItIsNot) {
 	}
 }
 
+// ===========================================================================
+// THE TIMED WAIT (#179)
+// ===========================================================================
+//
+// `await_deadline` is the third entry in the same table, so these are the input
+// wait's cases read across once more: both modes wait and the table is empty
+// afterwards, the loop is ALIVE on a fiber and not inline, and - the half that
+// is new - a caught signal ends the wait early, which is how Ctrl-C reaches a
+// `tail -f` between two looks.
+
+namespace {
+
+class sleeping_shell : public shell_side {
+public:
+	event_loop* loop = nullptr;
+	int ms = 60;
+	// A child that sends this process SIGINT after `signal_after_ms` and then
+	// waits to be killed - so the only signal that can end the wait is that one,
+	// and not the SIGCHLD its exit would ring.
+	bool signal_from_a_child = false;
+	unsigned signal_after_ms = 40;
+
+	pid_t sender = -1;
+	double waited_ms = 0;
+	bool on_a_fiber_inside = false;
+	std::size_t slices_at_the_await = 0;
+	std::size_t awaited_inside = 0;
+
+	std::int32_t execute(std::string_view) override {
+		on_a_fiber_inside = loop->scheduler().current() != nullptr;
+		if (signal_from_a_child) {
+			const pid_t parent = ::getpid();
+			sender = ::fork();
+			if (sender == 0) {
+				::usleep(signal_after_ms * 1000);
+				(void)::kill(parent, SIGINT);
+				for (;;)
+					::pause();
+			}
+		}
+		slices_at_the_await = loop->execution_slices();
+		const auto began = std::chrono::steady_clock::now();
+		loop->await_deadline(ms);
+		waited_ms = std::chrono::duration<double, std::milli>(
+			std::chrono::steady_clock::now() - began).count();
+		awaited_inside = loop->awaited();
+		if (sender > 0) {
+			(void)::kill(sender, SIGKILL);
+			int ignored = 0;
+			(void)::waitpid(sender, &ignored, 0);
+		}
+		return 0;
+	}
+
+	std::int32_t port_call(std::string_view) override { return 0; }
+};
+
+} // namespace
+
+TEST(UiLoopExecution, BothModesAwaitADeadlineAndItLastsAsLongAsAsked) {
+	for (const execution_mode how : {execution_mode::on_a_fiber, execution_mode::inline_}) {
+		const every_hub_disposition guards;
+		guards.child().default_action();
+
+		fake_tty tty;
+		signal_hub hub;
+		sleeping_shell shell;
+		event_loop loop{tty.fds(), pipe_options_with(how)};
+		ASSERT_TRUE(hub.install());
+		loop.attach_signals(hub);
+		loop.attach_shell(shell);
+		shell.loop = &loop;
+		shell.ms = 60;
+		loop.enter_read();
+
+		(void)loop.accept_current_line();
+
+		// AT LEAST THE INTERVAL: a turn whose poll timeout ignored the entry's due
+		// instant would block until some other topic spoke - here, never - and a
+		// wait completed on the spot would be ~0 ms.
+		EXPECT_GE(shell.waited_ms, 59.0) << name_of(how);
+		EXPECT_LT(shell.waited_ms, 2000.0) << name_of(how) << ": the deadline was not kept";
+		EXPECT_EQ(shell.awaited_inside, 0u) << name_of(how) << ": an entry outlived its wait";
+		EXPECT_EQ(loop.awaited(), 0u) << name_of(how);
+
+		if (how == execution_mode::on_a_fiber) {
+			EXPECT_TRUE(shell.on_a_fiber_inside);
+			EXPECT_GE(loop.execution_slices(), shell.slices_at_the_await + 1)
+				<< "one slice for the whole command would mean the await never parked";
+		} else {
+			EXPECT_FALSE(loop.has_execution_fiber()) << name_of(how);
+			EXPECT_FALSE(shell.on_a_fiber_inside) << name_of(how);
+		}
+
+		loop.leave_read();
+		hub.uninstall();
+	}
+}
+
+TEST(UiLoopExecution, ACaughtSignalEndsADeadlineWaitEarlyInBothModes) {
+	// THE NO-OP'S EINTR, IN THE LOOP'S WORDS. Inline, the wait is `poll` with no
+	// descriptors, which no signal handler restarts; on the fiber, the hub's byte
+	// is drained, counted, and the entry is over on that turn. Five seconds asked
+	// for, SIGINT after 40 ms: anything near the five is a wait that ignored it.
+	for (const execution_mode how : {execution_mode::on_a_fiber, execution_mode::inline_}) {
+		const every_hub_disposition guards;
+		guards.child().default_action();
+
+		fake_tty tty;
+		signal_hub hub;
+		sleeping_shell shell;
+		event_loop loop{tty.fds(), pipe_options_with(how)};
+		ASSERT_TRUE(hub.install());
+		loop.attach_signals(hub);
+		loop.attach_shell(shell);
+		shell.loop = &loop;
+		shell.ms = 5000;
+		shell.signal_from_a_child = true;
+		loop.enter_read();
+
+		(void)loop.accept_current_line();
+
+		EXPECT_LT(shell.waited_ms, 2500.0)
+			<< name_of(how) << ": SIGINT did not end the wait";
+		EXPECT_GE(shell.waited_ms, 20.0)
+			<< name_of(how) << ": the wait ended before anything could have ended it";
+		EXPECT_EQ(loop.awaited(), 0u) << name_of(how);
+
+		loop.leave_read();
+		hub.uninstall();
+	}
+}
+
+TEST(UiLoopExecution, OnAFiberTheLoopIsALIVEWhileADeadlineWaitsAndInlineItIsNot) {
+	// What `tail -f` at an interactive prompt buys: the history watch - the
+	// observable the other ALIVE cases use - is served while the command sleeps
+	// between two looks.
+	for (const execution_mode how : {execution_mode::on_a_fiber, execution_mode::inline_}) {
+		const every_hub_disposition guards;
+		guards.child().default_action();
+
+		int watch_fds[2] = {-1, -1};
+		ASSERT_EQ(::pipe(watch_fds), 0);
+		ASSERT_EQ(::fcntl(watch_fds[0], F_SETFL, O_NONBLOCK), 0);
+		watch_probe probe;
+		probe.fd = watch_fds[0];
+
+		fake_tty tty;
+		signal_hub hub;
+		sleeping_shell shell;
+		event_loop loop{tty.fds(), pipe_options_with(how)};
+		ASSERT_TRUE(hub.install());
+		loop.attach_signals(hub);
+		loop.attach_shell(shell);
+		loop.attach_watch(watch_fds[0], &watch_probe::on_readable, &probe);
+		shell.loop = &loop;
+		shell.ms = 60;
+		loop.enter_read();
+
+		const char one = 'w';
+		ASSERT_EQ(::write(watch_fds[1], &one, 1), 1);
+
+		(void)loop.accept_current_line();
+
+		if (how == execution_mode::on_a_fiber) {
+			EXPECT_GE(probe.runs, 1u)
+				<< "the loop polled the watch topic while the deadline was pending";
+		} else {
+			EXPECT_EQ(probe.runs, 0u) << "the inline path sleeps in `poll`: nothing else runs";
+			(void)loop.turn(0);
+			EXPECT_GE(probe.runs, 1u);
+		}
+
+		loop.detach_watch();
+		loop.leave_read();
+		hub.uninstall();
+		::close(watch_fds[0]);
+		::close(watch_fds[1]);
+	}
+}
+
 TEST(UiLoopExecution, AwaitingTheTTYPUTSITBACKInThePollSetWithoutMakingItATopic) {
 	// POINT 2 OF THE TICKET, and the reason an interest is not a topic. #208 took
 	// the tty topic out of the turn during `executing` - the bytes belong to the

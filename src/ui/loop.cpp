@@ -745,13 +745,20 @@ int event_loop::poll_timeout_ms() const noexcept {
 	// the loop blocks exactly as it always did.
 	if (_sched.runnable(sliced_lanes))
 		return 0;
-	// WHILE A COMMAND RUNS THERE IS NO CLOCK (#208). The timer topic is out of the
-	// turn - a timer would dispatch an action into an editor with no terminal -
-	// and the decoder's ESC deadline belongs to bytes nothing is reading. What is
-	// left to wait for is the signal topic (the SIGCHLD that ends the wait) and
-	// the watch, and both of those are descriptors, so the poll blocks on them.
+	// WHILE A COMMAND RUNS THERE IS NO CLOCK (#208) - BUT THE COMMAND'S OWN. The
+	// timer topic is out of the turn - a timer would dispatch an action into an
+	// editor with no terminal - and the decoder's ESC deadline belongs to bytes
+	// nothing is reading. What is left to wait for is the signal topic (the
+	// SIGCHLD that ends the wait), the watch, and any wait that has a due instant
+	// of its own (#179: `tail -f`'s interval), which is the one clock a command
+	// may bring with it.
 	if (_phase == phase::executing)
-		return -1;
+		soonest.reset();
+	for (std::size_t i = 0; i < _await_count; ++i) {
+		const clock::time_point due = _awaits[i]->due;
+		if (due != clock::time_point::max() && (!soonest.has_value() || due < *soonest))
+			soonest = due;
+	}
 	if (!soonest.has_value())
 		return -1;  // nothing waits on time; block until a topic speaks
 
@@ -1053,6 +1060,7 @@ void event_loop::drain_signal_topic(turn_result& result) {
 	// and its counter bump is after our read, so the next turn re-queries.
 	const std::size_t signals = _signals->drain(_signal_numbers);
 	const unsigned resizes = _signals->resize_count();
+	_signals_drained += signals;
 
 	if (signals != 0 || resizes != _resizes_seen)
 		++result.topics_drained;
@@ -2265,6 +2273,29 @@ bool fd_is_readable(void* self, std::intptr_t& answer) noexcept {
 	}
 }
 
+// OVER WHEN THE INSTANT HAS PASSED, OR WHEN A SIGNAL HAS BEEN DRAINED SINCE THE
+// WAIT BEGAN (#179). The second half is the no-op's EINTR in this loop's terms:
+// see `event_loop::await_deadline`. Both answers are the end of the wait and the
+// caller is told neither, so the number written is only what a test can read.
+struct deadline_frame {
+	std::chrono::steady_clock::time_point due;
+	const std::uint64_t* drained = nullptr;  // the loop's `_signals_drained`
+	std::uint64_t seen = 0;                  // its value when the wait began
+};
+
+bool deadline_is_over(void* self, std::intptr_t& answer) noexcept {
+	const auto& waiting = *static_cast<const deadline_frame*>(self);
+	if (*waiting.drained != waiting.seen) {
+		answer = 0;
+		return true;
+	}
+	if (std::chrono::steady_clock::now() >= waiting.due) {
+		answer = 1;
+		return true;
+	}
+	return false;
+}
+
 } // namespace
 
 pid_t event_loop::await_child(pid_t pid, int flags, int* status) noexcept {
@@ -2307,6 +2338,21 @@ void event_loop::await_readable(int fd) noexcept {
 		// before #209 - which is the same answer the no-op cooperation gives every
 		// non-interactive shell.
 		[] { return 0; },
+		[&] { enlist(waiting); });
+}
+
+void event_loop::await_deadline(int ms) noexcept {
+	if (ms < 0)
+		ms = 0;
+	deadline_frame frame{clock::now() + std::chrono::milliseconds(ms), &_signals_drained,
+	                     _signals_drained};
+	awaiter waiting{&deadline_is_over, &frame, -1, {}, frame.due};
+	(void)_sched.block_or_park(
+		waiting.slot,
+		// NO FIBER TO PARK: inline mode, an action's `port_call`, the EXIT trap
+		// after `run()` has returned. The no-op's sleep, on this stack, with the
+		// no-op's EINTR.
+		[&] { return ::poll(nullptr, 0, ms); },
 		[&] { enlist(waiting); });
 }
 

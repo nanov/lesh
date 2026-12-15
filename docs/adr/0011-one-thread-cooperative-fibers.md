@@ -352,8 +352,15 @@ its first customer; both are struck from this list, and `wait` was already one. 
 #209 deliberately did NOT build is the rest of coost's `io_event(fd, ev).wait(ms)`:
 there is one interest, readable, with no timeout and no writable case, because
 building a `select` nobody has asked for is how a ten-line waiter table becomes an
-event library. What is left of the line is: `tail -f` as an await on the same verb,
-which is phase 2's second customer and the one that brings the timeout with it;
+event library. `tail -f` brought the timeout as its OWN verb, `await_deadline(ms)`
+(#179), and not as a timeout on `await_readable`: the stat-polling follow needs a
+deadline and nothing else, so the waiter table grew a due instant (bounding the
+turn's poll timeout, the one clock a running command may bring) and a probe that
+is over when the instant passes OR when a signal byte has been drained since it
+enlisted - the no-op's `poll` EINTR, in the loop's words, and the opposite of
+`await_readable`'s rule for a reason: the caller goes back to stat'ing files, not
+into a blocking `::read`. Readable-or-deadline is the kqueue/inotify backend's
+(#217), which extends the seam then. What is left of the line is:
 **`vared`'s nested read as a plain nested await**, which is
 what retires its slot-refusal plumbing; `request<Req,Rep>` for the port, WHICH #208
 DECLINED TO BUILD because it would not have removed code (the waiter table is
