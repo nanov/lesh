@@ -154,6 +154,11 @@ public:
 			// does. #157's prompt test computes its expectation with `getcwd`; this
 			// is what makes the shell answer the same question the same way.
 			::unsetenv("PWD");
+			// SIGPIPE AT THE DEFAULT, as a terminal emulator starts a shell. An
+			// ignore inherited from whatever ran this binary (a Python runner, a
+			// CI wrapper) would be the shell's ignore-on-entry, which #37 says its
+			// commands keep - and the SIGPIPE cases below would measure the runner.
+			(void)::signal(SIGPIPE, SIG_DFL);
 			::execl(LESH_BINARY, "lesh", static_cast<char*>(nullptr));
 			::_exit(121);
 		}
@@ -2092,6 +2097,83 @@ TEST(UiPtyExecution, TailFollowWritesWhatIsAppendedAndControlCEndsItWith130InBot
 		shell.type("echo st=$? alive-$((1 + 1))\r");
 		EXPECT_TRUE(shell.wait_for("st=130 alive-2"))
 			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+// THE HOST'S SIGPIPE IGNORE IS ITS OWN. The editing loop ignores SIGPIPE for
+// itself (ui/loop.cpp), and SIG_IGN is the one disposition that survives
+// execve: every command an interactive lesh ran inherited it, where zsh and bash
+// hand theirs the default, and `yes | head -1` said `yes: stdout: Broken pipe`.
+// A user's `trap '' PIPE` is different - POSIX has an ignored trap inherited -
+// and so is the reporter's verdict on it. The reporter is `/bin/sh` sending
+// itself SIGPIPE: killed is 141, ignored prints a marker only arithmetic makes.
+TEST(UiPtyExecution, ACommandGetsTheDefaultSigpipeUnlessTheUserIgnoredItInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		std::size_t prompts = 1;
+		const auto run = [&](const std::string& line) {
+			shell.type(line + "\r");
+			++prompts;
+			EXPECT_TRUE(shell.wait_for(kPrompt, prompts))
+				<< mode_name(execution) << ": no prompt after `" << line << "`; saw: "
+				<< shell.seen();
+		};
+
+		run("/bin/sh -c 'kill -PIPE $$; echo ign-$((1 + 1))'; echo \"st=$?.\"");
+		EXPECT_TRUE(shell.wait_for("st=141."))
+			<< mode_name(execution) << ": the command inherited an ignored SIGPIPE; saw: "
+			<< shell.seen();
+		EXPECT_FALSE(shell.wait_for("ign-2", 1, std::chrono::milliseconds{0}))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+
+		run("yes | head -1; echo done-$((1 + 1))");
+		EXPECT_TRUE(shell.wait_for("done-2")) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.seen().find("Broken pipe"), std::string::npos)
+			<< mode_name(execution) << ": `yes` saw EPIPE instead of dying of SIGPIPE; saw: "
+			<< shell.seen();
+
+		run("trap '' PIPE");
+		run("/bin/sh -c 'kill -PIPE $$; echo ign-$((1 + 1))'; echo \"st=$?.\"");
+		EXPECT_TRUE(shell.wait_for("ign-2"))
+			<< mode_name(execution) << ": the user's `trap '' PIPE` did not reach the command; saw: "
+			<< shell.seen();
+		EXPECT_TRUE(shell.wait_for("st=0.")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+// AND THE BUILTIN `tail` ANSWERS BY THE SAME RULE. A forked stage that runs it
+// never execs, so it still holds the host's SIG_IGN; asking the kernel answered
+// 1 there, where an exec'd tail - now handed the default - is killed and bash
+// with gtail reads 141. A user's `trap '' PIPE` is what an exec'd tail would
+// inherit, and then it is 1.
+TEST(UiPtyExecution, TailIntoAGoneReaderIs141UnlessTheUserIgnoredSigpipeInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		const std::string log = home.path() + "/quiet.log";
+		{
+			std::ofstream out{log};
+			out << "only-line\n";
+		}
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		const std::string line = "( PATH=/nonexistent tail -f -s 0.05 " + log +
+		                         "; echo \"tailst=$?.\" >&2 ) | head -1\r";
+		shell.type(line);
+		EXPECT_TRUE(shell.wait_for("tailst=141."))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution) << ": saw: " << shell.seen();
+
+		shell.type("trap '' PIPE\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type(line);
+		EXPECT_TRUE(shell.wait_for("tailst=1."))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for(kPrompt, 4)) << mode_name(execution) << ": saw: " << shell.seen();
 	}
 }
 

@@ -437,6 +437,15 @@ bool signal_state::interrupts_command(int signo) const {
 	       interactive_default(signo);
 }
 
+bool signal_state::ignore_reaches_command(int signo) const {
+	if (signo <= 0 || signo >= kMaxSignal)
+		return false;
+	// `inherited_ignore_stands` and not `ignored_on_entry`: an interactive shell may
+	// `trap - PIPE` over an ignore it was given (#37 is lifted there), and after
+	// that the command gets the default exactly as the shell asked.
+	return _entries[signo].how == disposition::ignore || _entries[signo].inherited_ignore_stands;
+}
+
 bool signal_state::cannot_be_trapped(int signo) const {
 	if (signo <= 0 || signo >= kMaxSignal)
 		return false;  // EXIT is a condition, not an inherited disposition
