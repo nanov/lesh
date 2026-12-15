@@ -3011,3 +3011,39 @@ TEST(UiPty, AFunctionThatDoesNotExistIsReportedWhenTheKeyIsPressed) {
 	shell.type("\x15" "echo still-$((1 + 1))\r");
 	EXPECT_TRUE(shell.wait_for("still-2")) << shell.seen();
 }
+
+// ===========================================================================
+// A FUNCTION OWNS ITS BODY, ACROSS INPUTS (#234)
+// ===========================================================================
+//
+// The session used to keep every input's text alive, because a function's body
+// was a view into the text it was parsed from. It keeps nothing now: each of
+// these is defined by an input whose text is gone - the rc file's, an `eval`'s
+// inside it, a dot script's, an earlier prompt line's - and called from a later
+// line, with commands in between to reuse the memory.
+
+TEST(UiPtyExecution, FunctionsDefinedByEarlierInputsRunFromALaterLineInBothModes) {
+	constexpr std::string_view rc =
+		"PS1='lesh-test>'\n"
+		"eval 'fromeval() { echo eval-$((1 + 1))-ran; }'\n"
+		". \"$HOME/defs.sh\"\n"
+		"fromrc() { echo rc-$((3 + 1))-ran; }\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		std::ofstream{home.path() + "/defs.sh"} << "fromdot() { echo dot-$((2 + 1))-ran; }\n";
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type("atprompt() { echo prompt-$((4 + 1))-ran; }\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+		shell.type("x=$(printf %s padding-padding-padding); y=$x$x\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
+
+		shell.type("fromeval; fromdot; fromrc; atprompt\r");
+		EXPECT_TRUE(shell.wait_for("eval-2-ran")) << mode_name(execution) << ": " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("dot-3-ran")) << mode_name(execution) << ": " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("rc-4-ran")) << mode_name(execution) << ": " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("prompt-5-ran")) << mode_name(execution) << ": " << shell.seen();
+	}
+}

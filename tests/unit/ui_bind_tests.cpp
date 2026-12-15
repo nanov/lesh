@@ -400,10 +400,11 @@ protected:
 	UiEditorVariables() { state.set_editor_console(&console); }
 	~UiEditorVariables() override { state.set_editor_console(nullptr); }
 
-	// Runs `src` the way the session does: on a kept copy, because a tree's
-	// words are views into its source.
+	// Runs `src` the way the session does: through `run_input`.
 	int run(std::string_view src) {
-		const std::string& source = sources.emplace_back(src);
+		// A copy that dies with this call: a function the snippet defines owns
+		// its body (#234), so nothing may lean on the text outliving the run.
+		const std::string source{src};
 		lesh::runtime::tree_walking_executor ex{pool, state};
 		return ex.run_input(source);
 	}
@@ -433,7 +434,6 @@ protected:
 	}
 
 	lesh::buffer_pool pool{1024 * 64};
-	std::deque<std::string> sources;
 	lesh::runtime::shell_state state;
 	lesh::ui::buffer_console console;
 };
