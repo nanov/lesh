@@ -4086,12 +4086,15 @@ TEST_F(LeshniciUtilitiesFollowTest, AGoneReaderEndsTheFollowBeforeItsFirstWaitWi
 	ASSERT_EQ(::pipe(ends), 0);
 	::close(ends[0]);  // the reader has gone before the follow begins
 
-	// SIGPIPE IGNORED, the way an interactive lesh has it: coreutils' `die_pipe`
-	// raises the signal and, when that returns, exits 1 without a word.
-	struct sigaction ignore {};
+	// SIGPIPE IGNORED BY THE USER, which is what an exec'd tail would inherit:
+	// coreutils' `die_pipe` raises the signal and, when that returns, exits 1
+	// without a word. A `trap` and not a bare `sigaction`, because a kernel
+	// ignore the shell did not ask for is the interactive host's and is NOT
+	// inherited (see TheHostsOwnIgnoreIsStill141OnBothPaths). The saved
+	// disposition is put back whatever the trap did to this process.
 	struct sigaction saved {};
-	ignore.sa_handler = SIG_IGN;
-	::sigaction(SIGPIPE, &ignore, &saved);
+	::sigaction(SIGPIPE, nullptr, &saved);
+	(void)run("trap '' PIPE");
 	const std::string err = scratch.file("gone_err.txt");
 	std::fflush(stdout);
 	const int out = ::dup(STDOUT_FILENO);
@@ -4101,6 +4104,7 @@ TEST_F(LeshniciUtilitiesFollowTest, AGoneReaderEndsTheFollowBeforeItsFirstWaitWi
 	std::fflush(stdout);
 	(void)::dup2(out, STDOUT_FILENO);
 	::close(out);
+	(void)run("trap - PIPE");
 	::sigaction(SIGPIPE, &saved, nullptr);
 
 	EXPECT_EQ(status, 1);
@@ -4130,8 +4134,13 @@ struct gone_reader_report {
 
 class LeshniciUtilitiesGoneReaderTest : public LeshniciUtilitiesFollowTest {
 protected:
+	// `ignored_on_entry` is SIGPIPE's disposition as this shell STARTED: the
+	// child sets it and then captures the shell's signal state afresh, so what
+	// the runner that started lesh_tests did with SIGPIPE cannot leak in as the
+	// fixture's entry disposition. `before` runs after that, as the session would.
 	gone_reader_report follow_into_gone_reader(reader_leaves when,
-	                                           const std::function<void()>& before = {}) {
+	                                           const std::function<void()>& before = {},
+	                                           bool ignored_on_entry = false) {
 		write_file("f", "a\n");
 		const std::string err = scratch.file("gone_reader_err.txt");
 		int report[2] = {-1, -1};
@@ -4141,7 +4150,8 @@ protected:
 		EXPECT_GE(child, 0);
 		if (child == 0) {
 			::close(report[0]);
-			(void)::signal(SIGPIPE, SIG_DFL);
+			(void)::signal(SIGPIPE, ignored_on_entry ? SIG_IGN : SIG_DFL);
+			state.signals() = lesh::runtime::signal_state{};
 			if (before)
 				before();
 			int ends[2] = {-1, -1};
@@ -4203,17 +4213,26 @@ protected:
 };
 
 // THE REAL BINARY, where the defect was seen.
-std::string lesh_output(const std::string& dir, const std::string& script) {
+// SIGPIPE's disposition as lesh STARTS is the test's to choose, and never the
+// runner's: `popen`'s shell inherits this process's, and hands it on.
+std::string lesh_output(const std::string& dir, const std::string& script,
+                        bool pipe_ignored_on_entry = false) {
 	const std::string command =
 		"cd '" + dir + "' && '" LESH_BINARY "' -c '" + script + "' 2>&1";
+	struct sigaction entry {};
+	struct sigaction saved {};
+	entry.sa_handler = pipe_ignored_on_entry ? SIG_IGN : SIG_DFL;
+	sigemptyset(&entry.sa_mask);
+	::sigaction(SIGPIPE, &entry, &saved);
 	FILE* const pipe = ::popen(command.c_str(), "r");
 	std::string got;
-	if (pipe == nullptr)
-		return got;
-	char buffer[256];
-	for (std::size_t n = 0; (n = std::fread(buffer, 1, sizeof buffer, pipe)) > 0;)
-		got.append(buffer, n);
-	(void)::pclose(pipe);
+	if (pipe != nullptr) {
+		char buffer[256];
+		for (std::size_t n = 0; (n = std::fread(buffer, 1, sizeof buffer, pipe)) > 0;)
+			got.append(buffer, n);
+		(void)::pclose(pipe);
+	}
+	::sigaction(SIGPIPE, &saved, nullptr);
 	return got;
 }
 
@@ -4239,12 +4258,43 @@ TEST_F(LeshniciUtilitiesGoneReaderTest, SeenByAFailedWriteItIs141AndTheShellLive
 	EXPECT_EQ(r.death, SIGPIPE) << "the next writer to a dead pipe did not die of it";
 }
 
-TEST_F(LeshniciUtilitiesGoneReaderTest, IgnoredItIsStatusOneOnBothPaths) {
-	const auto ignore = [] { (void)::signal(SIGPIPE, SIG_IGN); };
+// IGNORED IS STATUS 1 WHEN AN EXEC'D TAIL WOULD INHERIT THE IGNORE: a user's
+// `trap '' PIPE`, or an ignore the shell was started with (#37). The `next
+// writer` then survives too, because the kernel ignore is real.
+TEST_F(LeshniciUtilitiesGoneReaderTest, IgnoredByTheUserItIsStatusOneOnBothPaths) {
+	const auto trap_ignore = [&] { (void)run("trap '' PIPE"); };
 	for (const reader_leaves when :
 	     {reader_leaves::before_the_follow, reader_leaves::between_looks}) {
-		const gone_reader_report r = follow_into_gone_reader(when, ignore);
+		const gone_reader_report r = follow_into_gone_reader(when, trap_ignore);
 		EXPECT_EQ(r.status, 1) << static_cast<int>(when);
+		EXPECT_EQ(r.err, "") << static_cast<int>(when);
+		EXPECT_FALSE(r.pending) << static_cast<int>(when);
+		EXPECT_EQ(r.death, 0) << static_cast<int>(when);
+	}
+}
+
+TEST_F(LeshniciUtilitiesGoneReaderTest, IgnoredOnEntryItIsStatusOneOnBothPaths) {
+	for (const reader_leaves when :
+	     {reader_leaves::before_the_follow, reader_leaves::between_looks}) {
+		const gone_reader_report r = follow_into_gone_reader(when, {}, true);
+		EXPECT_EQ(r.status, 1) << static_cast<int>(when);
+		EXPECT_EQ(r.err, "") << static_cast<int>(when);
+		EXPECT_FALSE(r.pending) << static_cast<int>(when);
+		EXPECT_EQ(r.death, 0) << static_cast<int>(when);
+	}
+}
+
+// THE INTERACTIVE HOST'S OWN IGNORE IS NOT INHERITED, so it is 141 - what an
+// exec'd tail, handed the default by `become_command`, would die of. Simulated
+// the way the host does it: a bare `sigaction` the shell's trap table never saw,
+// after the shell captured its entry disposition. The kernel ignore is real, so
+// the next writer survives it.
+TEST_F(LeshniciUtilitiesGoneReaderTest, TheHostsOwnIgnoreIsStill141OnBothPaths) {
+	const auto host_ignore = [] { (void)::signal(SIGPIPE, SIG_IGN); };
+	for (const reader_leaves when :
+	     {reader_leaves::before_the_follow, reader_leaves::between_looks}) {
+		const gone_reader_report r = follow_into_gone_reader(when, host_ignore);
+		EXPECT_EQ(r.status, 141) << static_cast<int>(when);
 		EXPECT_EQ(r.err, "") << static_cast<int>(when);
 		EXPECT_FALSE(r.pending) << static_cast<int>(when);
 		EXPECT_EQ(r.death, 0) << static_cast<int>(when);
@@ -4288,6 +4338,20 @@ TEST_F(LeshniciUtilitiesGoneReaderTest, TheSubshellCarriesOnWithStatus141) {
 	EXPECT_EQ(lesh_output(data, "set -o leshnici; trap \"\" PIPE; "
 	                            "( tail -f -s 0.05 q; echo \"after st=$?\" >&2 ) | head -1"),
 	          "a\nafter st=1\n");
+}
+
+// AN IGNORE GIVEN ON ENTRY STANDS (#37), for an exec'd command and for the
+// builtin alike - and the default given on entry is the default for both. The
+// reporter is `/bin/sh` sending itself SIGPIPE: killed, nothing is printed.
+TEST_F(LeshniciUtilitiesGoneReaderTest, TheEntryDispositionReachesACommandAndTailAlike) {
+	write_file("q", "a\n");
+	const std::string reporter = "/bin/sh -c \"kill -PIPE \\$\\$; echo ignored\"; echo st=$?";
+	EXPECT_EQ(lesh_output(data, reporter, true), "ignored\nst=0\n");
+	EXPECT_EQ(lesh_output(data, reporter, false), "st=141\n");
+	const std::string follow = "set -o leshnici; "
+	                           "( tail -f -s 0.05 q; echo \"after st=$?\" >&2 ) | head -1";
+	EXPECT_EQ(lesh_output(data, follow, true), "a\nafter st=1\n");
+	EXPECT_EQ(lesh_output(data, follow, false), "a\nafter st=141\n");
 }
 
 TEST_F(LeshniciUtilitiesGoneReaderTest, PipefailStillReports141) {

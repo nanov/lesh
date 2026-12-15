@@ -2240,6 +2240,28 @@ void tree_walking_executor::note_interrupt_after_handoff(int wait_status) {
 	(void)raise(SIGINT);
 }
 
+// SIGPIPE TO THE DEFAULT FOR A COMMAND ABOUT TO EXEC, unless the shell's own
+// rule says the ignore is the command's to inherit - see
+// `signal_state::ignore_reaches_command`. The interactive host ignores SIGPIPE
+// for itself, and SIG_IGN survives execve, so without this `yes | head -1` typed
+// at the prompt said `yes: stdout: Broken pipe` where zsh and bash say nothing.
+// Answers true when it changed the disposition, with the old one in `was`, so a
+// caller whose exec can fail can put it back.
+//
+// NOT GATED ON THE TERMINAL, unlike `reset_job_control_signals`: the rule is
+// computed from the shell's own records rather than assumed from interactivity,
+// so in a non-interactive shell - where the kernel already holds exactly what
+// those records say - it changes nothing.
+static bool default_pipe_for_command(const signal_state& signals, struct sigaction& was) noexcept {
+	if (signals.ignore_reaches_command(SIGPIPE))
+		return false;
+	struct sigaction dfl{};
+	dfl.sa_handler = SIG_DFL;
+	sigemptyset(&dfl.sa_mask);
+	dfl.sa_flags = 0;
+	return ::sigaction(SIGPIPE, &dfl, &was) == 0;
+}
+
 void tree_walking_executor::become_command(arena_array<char*>& argv,
                                            const arena_array<std::string_view>* assignments,
                                            const tree* t, node_index command,
@@ -2277,6 +2299,11 @@ void tree_walking_executor::become_command(arena_array<char*>& argv,
 	// `spawn` for a simple command, in `run_pipeline` for a stage - and every path
 	// to here passes through one of those first.
 	reset_job_control_signals(_state.tty_fd());
+	// And SIGPIPE, by #37's rule rather than the always-drop one above: a user's
+	// `trap '' PIPE` and an ignore inherited on entry reach the command, the
+	// host's own ignore does not. Per process that execs, for the same reason.
+	struct sigaction pipe_was{};
+	(void)default_pipe_for_command(_state.signals(), pipe_was);
 
 	// Redirections are applied AFTER the pipeline's fds, so an explicit
 	// `> file` on a pipeline stage overrides the pipe - which is what POSIX
@@ -2573,11 +2600,15 @@ int tree_walking_executor::run_exec(const tree& t, node_index n,
 	// fork, so this process IS the one being replaced. `exec "$TESTEE"` from an
 	// interactive shell must hand over a killable SIGTERM (#52).
 	_state.signals().drop_interactive_defaults();
+	struct sigaction pipe_was{};
+	const bool pipe_dropped = default_pipe_for_command(_state.signals(), pipe_was);
 	const int failure = search_and_exec(argv.data(), _state.environment_block(),
 	                                   path_value, _state.own_path());
 	// The exec did not happen, and an interactive shell reports and carries on - so
 	// the dispositions dropped for an image that never arrived have to come back.
 	_state.signals().restore_interactive_defaults();
+	if (pipe_dropped)
+		(void)::sigaction(SIGPIPE, &pipe_was, nullptr);
 
 	// dash's shape, minus the line number lesh does not track:
 	// `dash: 1: exec: ./_no_such_command_: not found`. exec-p.tst only requires

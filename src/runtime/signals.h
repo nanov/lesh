@@ -156,6 +156,27 @@ public:
 	// SIG_IGN under the same rule, so they never arrive at all.
 	[[nodiscard]] bool interrupts_command(int signo) const;
 
+	// True when a command this shell execs must INHERIT SIG_IGN for `signo`: a user
+	// `trap '' SIG`, or an ignore this process was given on entry and has never
+	// replaced (#37). False for everything else - the default action, a `trap 'cmd'`
+	// (a handler, which execve resets anyway) and, the case this exists for, an
+	// ignore some other layer of this process imposed on itself without telling the
+	// shell. The interactive host ignores SIGPIPE for its own sake (ui/loop.cpp),
+	// and SIG_IGN is the one disposition that survives execve, so without this every
+	// command an interactive lesh ran inherited an ignored SIGPIPE and `yes | head -1`
+	// said `yes: stdout: Broken pipe`. zsh and bash hand their commands the default.
+	//
+	// THE KERNEL CANNOT ANSWER THIS, which is why it is asked here: the host's ignore
+	// and a user's look the same to `sigaction`. This class already holds both
+	// facts that tell them apart - the entry disposition, captured in the
+	// constructor before any host exists, and the trap table - so the runtime needs
+	// nothing from the ui layer to make the decision.
+	//
+	// ONE RULE, TWO READERS: `become_command` resets SIGPIPE by it before execve, and
+	// the builtin `tail` answers its broken-pipe status by it (1 where an exec'd
+	// tail would see EPIPE, 141 where it would be killed), so the two cannot drift.
+	[[nodiscard]] bool ignore_reaches_command(int signo) const;
+
 	// Name to number, accepting `INT`, `SIGINT`, `2`, and `EXIT`. Returns -1 when
 	// the name is not recognised - and "not recognised" is a real answer, not a
 	// gap: the conformance suite probes `trap : RTMAX RTMIN` and SKIPS its

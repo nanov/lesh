@@ -617,12 +617,15 @@ void record_open(followed& f, int fd, off_t size, const struct stat& st) noexcep
 // exec'd tail inherits: it then sees EPIPE, and coreutils' `die_pipe` exits 1
 // without a word. A `trap 'cmd' PIPE` is a handler, which exec resets to the
 // default, so the external tail is still killed - 141, and the trap does not run.
-// SA_SIGINFO is asked first because `sa_handler` is not meaningful under it.
-[[nodiscard]] int broken_pipe_status() noexcept {
-	struct sigaction now {};
-	const bool ignored = ::sigaction(SIGPIPE, nullptr, &now) == 0 &&
-	                     (now.sa_flags & SA_SIGINFO) == 0 && now.sa_handler == SIG_IGN;
-	return ignored ? 1 : 128 + SIGPIPE;
+//
+// ASKED OF THE SHELL, NOT THE KERNEL. Which ignore an exec'd tail would inherit
+// is `become_command`'s decision, and this answers by the same predicate: a
+// user's `trap '' PIPE` or an ignore given on entry reaches it, the interactive
+// host's own ignore does not. A forked stage that runs this builtin never execs,
+// so it still HOLDS the host's SIG_IGN - asking `sigaction` answered 1 there,
+// where bash with gtail answers 141.
+[[nodiscard]] int broken_pipe_status(const runtime::shell_state& state) noexcept {
+	return state.signals().ignore_reaches_command(SIGPIPE) ? 1 : 128 + SIGPIPE;
 }
 
 // What stdio still holds for a pipe nobody reads, thrown away, and the error
@@ -815,10 +818,10 @@ inline constexpr long long kBrokenPipe = -2;
 		// This look's writes, from the first byte to the flush; reset before the
 		// wait, which the hold must never span.
 		std::optional<sigpipe_held> held{std::in_place};
-		const auto broken_pipe = [&held]() noexcept {
+		const auto broken_pipe = [&held, &state]() noexcept {
 			held->broke();
 			discard_unwritten_output();
-			return broken_pipe_status();
+			return broken_pipe_status(state);
 		};
 
 		bool any_input = false;
@@ -898,7 +901,7 @@ inline constexpr long long kBrokenPipe = -2;
 		// every look, as tail.c asks it, so a follow whose file never grows still
 		// notices `head` has gone.
 		if (monitor_output && reader_gone())
-			return broken_pipe_status();
+			return broken_pipe_status(state);
 		if (any_input)
 			continue;
 		// ONCE THE WRITER IS GONE THE FILES ARE READ ONE MORE TIME, which is
