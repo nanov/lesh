@@ -29,7 +29,9 @@
 // Header-only for the reason `runtime/option_word.h` is: CMakeLists.txt lists
 // sources explicitly and there is nothing here that wants a translation unit.
 
+#include "runtime/builtins.h"
 #include "runtime/diagnostic.h"
+#include "runtime/signals.h"
 
 #include <cerrno>
 #include <cstddef>
@@ -57,30 +59,58 @@ inline constexpr std::size_t kIoBufferSize = 64 * 1024;
 	return size == 0 || std::fwrite(data, 1, size, stdout) == size;
 }
 
+// A SIGPIPE THAT NO WRITE OF OURS CAUSED (#233): `kill -PIPE` while a utility
+// runs. Its default action is the shell's death, held off only because the
+// handler cannot tell it from a write's - so it is dealt here, the next time the
+// utility comes up for air. A caught SIGPIPE with standard output in error is
+// the utility's own dead reader, which the seam answers; one with standard
+// output intact is not. A `volatile` load per call until then.
+inline void answer_stray_sigpipe() noexcept {
+	if (runtime::g_pipe_caught != 0 && std::ferror(stdout) == 0)
+		runtime::die_of_sigpipe();
+}
+
 // `read(2)` that retries an interruption. Returns -1 on a real error, 0 at EOF.
 //
 // The raw descriptor rather than stdio, and deliberately: the shell's own stdin
 // is drained and re-offered as a descriptor (#67), the `read` builtin already
 // reads it that way, and a second buffered reader over the same fd would steal
 // bytes from whatever runs next.
+//
+// Every read is where a stray SIGPIPE is answered, so a utility streaming a slow
+// pipe for hours still dies of `kill -PIPE` at its next block.
 [[nodiscard]] inline ssize_t read_some(int fd, char* into, std::size_t size) noexcept {
 	for (;;) {
 		const ssize_t got = ::read(fd, into, size);
+		answer_stray_sigpipe();
 		if (got < 0 && errno == EINTR)
 			continue;
 		return got;
 	}
 }
 
+// A WRITE TO STANDARD OUTPUT THAT FAILED. EPIPE is the reader gone, and is the
+// extension seam's to answer (`runtime::note_broken_pipe`): noted with the words
+// GNU's utility uses for a failed write, and nothing said here. Anything else is
+// reported as it always was. False either way, for the `return`.
+//
+// GNU's words differ by utility: cat's `write_error` says `write error`, head's
+// and tail's `xwrite_stdout` says `error writing 'standard output'`.
+[[nodiscard]] inline bool write_failed(std::string_view utility) {
+	if (errno == EPIPE)
+		runtime::note_broken_pipe(utility == "cat" ? "write error"
+		                                           : "error writing 'standard output'");
+	else
+		runtime::report("%.*s: %s", static_cast<int>(utility.size()), utility.data(),
+		                std::strerror(errno));
+	return false;
+}
+
 // FROM WHEREVER THE DESCRIPTOR IS TO THE END OF IT. Three of `tail`'s four
 // algorithms and two of `head`'s are only different ways of deciding where to
 // START; this is the half they then share, written once for the reason the header
 // comment gives.
-//
-// `broken_pipe`, when given, is the caller taking a write that found no reader
-// as ITS to answer: the flag is set and nothing is reported (`tail -f`, #179).
-[[nodiscard]] inline bool copy_to_end(int fd, std::string_view utility, const char* name,
-                                      bool* broken_pipe = nullptr) {
+[[nodiscard]] inline bool copy_to_end(int fd, std::string_view utility, const char* name) {
 	char* const buffer = io_buffer();
 	for (;;) {
 		const ssize_t got = read_some(fd, buffer, kIoBufferSize);
@@ -91,13 +121,8 @@ inline constexpr std::size_t kIoBufferSize = 64 * 1024;
 			runtime::report("%.*s: %s: %s", width, utility.data(), name, std::strerror(errno));
 			return false;
 		}
-		if (!write_all(buffer, static_cast<std::size_t>(got))) {
-			if (broken_pipe != nullptr && errno == EPIPE)
-				*broken_pipe = true;
-			else
-				runtime::report("%.*s: %s", width, utility.data(), std::strerror(errno));
-			return false;
-		}
+		if (!write_all(buffer, static_cast<std::size_t>(got)))
+			return write_failed(utility);
 	}
 }
 

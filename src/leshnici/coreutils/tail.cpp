@@ -19,24 +19,13 @@
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
-#include <optional>
 #include <poll.h>
-#include <pthread.h>
 #include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
-
-// The buffer-discarding call is `__fpurge` on glibc and musl, `fpurge` on the
-// BSDs and macOS, which have no <stdio_ext.h>.
-#if __has_include(<stdio_ext.h>)
-#include <stdio_ext.h>
-#define LESH_TAIL_HAS_STDIO_EXT 1
-#else
-#define LESH_TAIL_HAS_STDIO_EXT 0
-#endif
 
 namespace lesh::leshnici::coreutils {
 
@@ -134,22 +123,8 @@ constexpr auto kTail = args::spec<tail_opts>(
 // four algorithms - each of them is only a different way of deciding where to
 // start - so it is written once, in `byte_stream.h`, where `head`'s eliding paths
 // reach it too.
-//
-// `broken_pipe` THROUGHOUT THE INITIAL PASS: null for a plain `tail`, which
-// reports a failed write here as it always has; given by `tail -f`, which answers
-// a write that found no reader itself, the way its follow loop does (#179).
-[[nodiscard]] bool copy_rest(int fd, const char* name, bool* broken_pipe) {
-	return copy_to_end(fd, "tail", name, broken_pipe);
-}
-
-// A write to standard output that failed: reported, or - EPIPE with a caller
-// that asked - only flagged. False either way, for the `return`.
-[[nodiscard]] bool write_failed(bool* broken_pipe) {
-	if (broken_pipe != nullptr && errno == EPIPE)
-		*broken_pipe = true;
-	else
-		runtime::report("tail: %s", std::strerror(errno));
-	return false;
+[[nodiscard]] bool copy_rest(int fd, const char* name) {
+	return copy_to_end(fd, "tail", name);
 }
 
 // THE SEEKABLE CASE: FIND THE START, THEN COPY FORWARD.
@@ -166,7 +141,7 @@ constexpr auto kTail = args::spec<tail_opts>(
 // Returns false having reported; `handled` says whether the descriptor turned
 // out to be seekable at all, so the caller can fall through to the ring.
 [[nodiscard]] bool tail_seekable(int fd, const char* name, long long count, char delimiter,
-                                 bool& handled, bool* broken_pipe) {
+                                 bool& handled) {
 	off_t here = 0;
 	off_t end = 0;
 	handled = stream_extent(fd, here, end);
@@ -184,7 +159,7 @@ constexpr auto kTail = args::spec<tail_opts>(
 		runtime::report("tail: %s: %s", name, std::strerror(errno));
 		return false;
 	}
-	return copy_rest(fd, name, broken_pipe);
+	return copy_rest(fd, name);
 }
 
 // `-c N` ON A SEEKABLE DESCRIPTOR: THE START IS ARITHMETIC.
@@ -194,8 +169,7 @@ constexpr auto kTail = args::spec<tail_opts>(
 // shorter than N is the whole file. The seek is what says the descriptor is
 // seekable, exactly as it does above; `handled` carries that answer back so the
 // caller can fall through to the ring.
-[[nodiscard]] bool tail_last_bytes(int fd, const char* name, long long count, bool& handled,
-                                   bool* broken_pipe) {
+[[nodiscard]] bool tail_last_bytes(int fd, const char* name, long long count, bool& handled) {
 	off_t here = 0;
 	off_t end = 0;
 	handled = stream_extent(fd, here, end);
@@ -213,7 +187,7 @@ constexpr auto kTail = args::spec<tail_opts>(
 		runtime::report("tail: %s: %s", name, std::strerror(errno));
 		return false;
 	}
-	return copy_rest(fd, name, broken_pipe);
+	return copy_rest(fd, name);
 }
 
 // THE PIPE CASE: A RING OF THE LAST N LINES.
@@ -229,8 +203,7 @@ constexpr auto kTail = args::spec<tail_opts>(
 // lines the steady state is allocation-free - the property `head` and `cat` get
 // by never building a line at all, bought here at the one place the algorithm
 // forbids that.
-[[nodiscard]] bool tail_ring(int fd, const char* name, long long count, char delimiter,
-                             bool* broken_pipe) {
+[[nodiscard]] bool tail_ring(int fd, const char* name, long long count, char delimiter) {
 	if (count <= 0)
 		return true;
 	const std::size_t n = static_cast<std::size_t>(count);
@@ -283,7 +256,7 @@ constexpr auto kTail = args::spec<tail_opts>(
 	for (std::size_t i = 0; i < held; ++i) {
 		const std::string& line = ring[(first + i) % n];
 		if (!write_all(line.data(), line.size()))
-			return write_failed(broken_pipe);
+			return write_failed("tail");
 	}
 	return true;
 }
@@ -306,7 +279,7 @@ constexpr auto kTail = args::spec<tail_opts>(
 // it is not an optimisation: without it the wrap arithmetic below would have to
 // handle a span longer than the ring, which is the one input that would make it
 // wrong rather than merely slow.
-[[nodiscard]] bool tail_byte_ring(int fd, const char* name, long long count, bool* broken_pipe) {
+[[nodiscard]] bool tail_byte_ring(int fd, const char* name, long long count) {
 	if (count <= 0)
 		return true;
 	// A count wider than an index is a count no stream on this machine can reach.
@@ -365,7 +338,7 @@ constexpr auto kTail = args::spec<tail_opts>(
 	const bool wrote = full ? write_all(ring.data() + oldest, n - oldest) &&
 	                              write_all(ring.data(), oldest)
 	                        : write_all(ring.data(), ring.size());
-	return wrote || write_failed(broken_pipe);
+	return wrote || write_failed("tail");
 }
 
 // `+N`: FORWARD, ON ANYTHING, BECAUSE THE START IS THE END IT COUNTS FROM.
@@ -419,12 +392,11 @@ constexpr auto kTail = args::spec<tail_opts>(
 	return true;
 }
 
-[[nodiscard]] bool tail_from_byte(int fd, const char* name, long long start, bool* broken_pipe) {
-	return skip_bytes(fd, name, start - 1) && copy_rest(fd, name, broken_pipe);
+[[nodiscard]] bool tail_from_byte(int fd, const char* name, long long start) {
+	return skip_bytes(fd, name, start - 1) && copy_rest(fd, name);
 }
 
-[[nodiscard]] bool tail_from_line(int fd, const char* name, long long start, char delimiter,
-                                  bool* broken_pipe) {
+[[nodiscard]] bool tail_from_line(int fd, const char* name, long long start, char delimiter) {
 	long long skip = start > 1 ? start - 1 : 0;  // the delimiters that END the lines before
 	char* const buffer = io_buffer();
 	for (;;) {
@@ -451,7 +423,7 @@ constexpr auto kTail = args::spec<tail_opts>(
 		// once it is - `cursor` is the first byte of line `start` the moment `skip`
 		// reaches zero, which is what makes one span serve both.
 		if (!write_all(cursor, static_cast<std::size_t>(end - cursor)))
-			return write_failed(broken_pipe);
+			return write_failed("tail");
 	}
 }
 
@@ -461,22 +433,21 @@ constexpr auto kTail = args::spec<tail_opts>(
 // the minus is folded into the plain case here rather than at the parse - which
 // keeps the fold visible to a reader of this file, and keeps the spelling
 // available to `head`, where the same sigil really is a different algorithm.
-[[nodiscard]] bool tail_stream(int fd, const char* name, const tail_opts& opts,
-                               bool* broken_pipe = nullptr) {
+[[nodiscard]] bool tail_stream(int fd, const char* name, const tail_opts& opts) {
 	const args::counted& count = opts.count;
 	if (count.spelled == args::sigil::plus)
 		return count.letter == 'c'
-			? tail_from_byte(fd, name, count.value, broken_pipe)
-			: tail_from_line(fd, name, count.value, opts.delimiter, broken_pipe);
+			? tail_from_byte(fd, name, count.value)
+			: tail_from_line(fd, name, count.value, opts.delimiter);
 	bool handled = false;
 	if (count.letter == 'c') {
-		if (!tail_last_bytes(fd, name, count.value, handled, broken_pipe))
+		if (!tail_last_bytes(fd, name, count.value, handled))
 			return false;
-		return handled || tail_byte_ring(fd, name, count.value, broken_pipe);
+		return handled || tail_byte_ring(fd, name, count.value);
 	}
-	if (!tail_seekable(fd, name, count.value, opts.delimiter, handled, broken_pipe))
+	if (!tail_seekable(fd, name, count.value, opts.delimiter, handled))
 		return false;
-	return handled || tail_ring(fd, name, count.value, opts.delimiter, broken_pipe);
+	return handled || tail_ring(fd, name, count.value, opts.delimiter);
 }
 
 // ===========================================================================
@@ -617,117 +588,18 @@ void record_open(followed& f, int fd, off_t size, const struct stat& st) noexcep
 	return ::poll(&one, 1, 0) > 0 && (one.revents & (POLLHUP | POLLERR)) != 0;
 }
 
-// A BROKEN PIPE ENDS THE FOLLOW THE WAY IT ENDS AN EXTERNAL TAIL, SEEN FROM THE
-// SHELL: status 141, and the shell carries on. An external tail dies of the
-// signal and its parent reads 128+SIGPIPE; this one runs inside the shell, so
-// the signal would take the shell with it - `( tail -f q; echo $? ) | head -1`
-// never reached its `echo`. bash, zsh, dash and fish with GNU tail all print
-// 141 there. The status is the whole of what is kept, so nothing is raised.
+// A BROKEN PIPE ENDS THE FOLLOW THE WAY IT ENDS AN EXTERNAL TAIL, and how is
+// not decided here: the extension seam answers every leshnici builtin's dead
+// reader in one place (#233, `runtime::note_broken_pipe`). What the follow owes
+// it is to NOTE how it found the reader gone and stop - a failed fwrite in
+// GNU's `xwrite_stdout` words, a failed flush in `write_error`'s, the interval
+// poll with none, because gtail's poll path is silent too.
 //
-// IGNORED IS THE ONE DISPOSITION THAT CHANGES IT, because SIG_IGN is the one an
-// exec'd tail inherits: it then sees EPIPE, and coreutils' `die_pipe` exits 1
-// without a word. A `trap 'cmd' PIPE` is a handler, which exec resets to the
-// default, so the external tail is still killed - 141, and the trap does not run.
-//
-// ASKED OF THE SHELL, NOT THE KERNEL. Which ignore an exec'd tail would inherit
-// is `become_command`'s decision, and this answers by the same predicate: a
-// user's `trap '' PIPE` or an ignore given on entry reaches it, the interactive
-// host's own ignore does not. A forked stage that runs this builtin never execs,
-// so it still HOLDS the host's SIG_IGN - asking `sigaction` answered 1 there,
-// where bash with gtail answers 141.
-[[nodiscard]] int broken_pipe_status(const runtime::shell_state& state) noexcept {
-	return state.signals().ignore_reaches_command(SIGPIPE) ? 1 : 128 + SIGPIPE;
-}
-
-// What stdio still holds for a pipe nobody reads, thrown away, and the error
-// with it - or the executor's flush after the builtin would write it again, this
-// time with SIGPIPE delivered, and `drop_unwritable_output` would add an
-// `I/O error` no external tail ever prints.
-void discard_unwritten_output() noexcept {
-#if LESH_TAIL_HAS_STDIO_EXT
-	__fpurge(stdout);
-#else
-	(void)::fpurge(stdout);
-#endif
-	std::clearerr(stdout);
-}
-
-// SIGPIPE HELD OFF FOR ONE LOOK'S WRITES. With the default disposition the
-// kernel sends the signal on the failing `write` itself, before EPIPE is ever
-// returned, so the status above could not be reached without it. Blocked for the
-// calling thread only - a fiber is on this thread, and the scope never spans the
-// wait, where another one may run.
-//
-// THE SIGNAL THIS WRITE CAUSED IS TAKEN BACK before the mask is restored, or the
-// restore would deliver it. ONLY that one: a SIGPIPE already pending when the
-// look began (a `kill -PIPE`, or one the caller had blocked) is not this tail's
-// to swallow, and is left to be delivered as it would have been. `sigwait` and
-// not `sigtimedwait`, which macOS lacks - it cannot block, because it is only
-// called with the signal pending.
-class sigpipe_held {
-public:
-	sigpipe_held() noexcept {
-		sigemptyset(&_pipe);
-		sigaddset(&_pipe, SIGPIPE);
-		(void)::pthread_sigmask(SIG_BLOCK, &_pipe, &_before);
-		_already_pending = pending();
-	}
-	~sigpipe_held() {
-		if (_broke && !_already_pending && pending()) {
-			int taken = 0;
-			(void)::sigwait(&_pipe, &taken);
-		}
-		(void)::pthread_sigmask(SIG_SETMASK, &_before, nullptr);
-	}
-	sigpipe_held(const sigpipe_held&) = delete;
-	sigpipe_held& operator=(const sigpipe_held&) = delete;
-
-	// A write in this scope failed with EPIPE: the signal it raised is ours.
-	void broke() noexcept { _broke = true; }
-
-private:
-	[[nodiscard]] static bool pending() noexcept {
-		sigset_t now;
-		sigemptyset(&now);
-		return ::sigpending(&now) == 0 && sigismember(&now, SIGPIPE) == 1;
-	}
-
-	sigset_t _pipe;
-	sigset_t _before;
-	bool _already_pending = false;
-	bool _broke = false;
-};
-
-// HOW THE BROKEN PIPE WAS FOUND, which decides GNU's words when there are any:
-// a failed `fwrite` is tail.c's `xwrite_stdout`, a failed `fflush` its
-// `write_error`. The interval poll finds it without a write, and is silent.
-enum class pipe_found : std::uint8_t { by_write, by_flush };
-
-// A WRITE THAT FOUND NO READER ENDS THE FOLLOW, in the initial pass or in a
-// look: see broken_pipe_status. 141 says nothing, because an external tail dies
-// of the signal before it could. Status 1 is the exec'd tail that inherited the
-// ignore and saw EPIPE, and it speaks, ONCE, in gtail 9.12's words:
-//
-//   failed fwrite: `tail: error writing 'standard output': Broken pipe`
-//   failed fflush: `tail: write error: Broken pipe`
-//
-// gtail on macOS follows the first with a second line, `write error: Broken
-// pipe`, from `close_stdout` re-flushing what stdio kept back - the very line
-// tail.c's `clearerr` is there to prevent. That line is not copied. What stdio
-// kept is discarded instead, so the executor's own flush finds nothing to add an
-// `I/O error` about either.
-[[nodiscard]] int end_broken_pipe(const runtime::shell_state& state, sigpipe_held& held,
-                                  pipe_found how) {
-	held.broke();
-	const int status = broken_pipe_status(state);
-	if (status == 1)
-		runtime::report(how == pipe_found::by_flush
-		                    ? "tail: write error: %s"
-		                    : "tail: error writing 'standard output': %s",
-		                std::strerror(EPIPE));
-	discard_unwritten_output();
-	return status;
-}
+// gtail on macOS follows a failed fwrite with a second line, `write error:
+// Broken pipe`, from `close_stdout` re-flushing what stdio kept back - the very
+// line tail.c's `clearerr` is there to prevent. That line is not copied: the
+// seam discards what stdio kept.
+inline constexpr const char* kFlushWords = "write error";
 
 // tail.c's `recheck`: open the NAME again and decide what it is now. The
 // messages and their spacing are coreutils 9.12's, measured against gtail.
@@ -799,13 +671,9 @@ void recheck(followed& f, const follow_plan& plan) {
 	}
 }
 
-// What `dump_remainder` answers for a write that found no reader: nothing is
-// reported here, because whether anything is is end_broken_pipe's to decide.
-inline constexpr long long kBrokenPipe = -2;
-
-// What a file has grown by, written. Answers the byte count, -1 having
-// reported a read or write failure - both of which end the follow, as they end
-// coreutils' - or kBrokenPipe.
+// What a file has grown by, written. Answers the byte count, or -1 having
+// reported a read or write failure (or noted a dead reader) - each of which
+// ends the follow, as it ends coreutils'.
 [[nodiscard]] long long dump_remainder(followed& f) {
 	long long total = 0;
 	char* const buffer = io_buffer();
@@ -822,9 +690,7 @@ inline constexpr long long kBrokenPipe = -2;
 			return -1;
 		}
 		if (!write_all(buffer, static_cast<std::size_t>(got))) {
-			if (errno == EPIPE)
-				return kBrokenPipe;
-			runtime::report("tail: %s", std::strerror(errno));
+			(void)write_failed("tail");
 			return -1;
 		}
 		total += got;
@@ -856,10 +722,10 @@ inline constexpr long long kBrokenPipe = -2;
 		// is where the trap or the interactive default runs.
 		if (state.signals().pending(SIGINT))
 			return 128 + SIGINT;
-
-		// This look's writes, from the first byte to the flush; reset before the
-		// wait, which the hold must never span.
-		std::optional<sigpipe_held> held{std::in_place};
+		// And a `kill -PIPE` that landed during the wait is the default action,
+		// dealt here at the latest - `poll` is never restarted, so the wait ends
+		// with it (#233).
+		answer_stray_sigpipe();
 
 		bool any_input = false;
 		for (std::size_t i = 0; i < files.size(); ++i) {
@@ -908,16 +774,8 @@ inline constexpr long long kBrokenPipe = -2;
 				last = i;
 			}
 			const long long bytes = dump_remainder(f);
-			if (bytes == kBrokenPipe)
-				return end_broken_pipe(state, *held, pipe_found::by_write);
-			if (bytes < 0) {
-				// Reported already; a reader gone as well must not outlive the hold.
-				if (std::fflush(stdout) != 0 && errno == EPIPE) {
-					held->broke();
-					discard_unwritten_output();
-				}
+			if (bytes < 0)
 				return 1;
-			}
 			any_input = any_input || bytes != 0;
 			f.size += static_cast<off_t>(bytes);
 		}
@@ -930,17 +788,19 @@ inline constexpr long long kBrokenPipe = -2;
 		// does not return.
 		if (std::fflush(stdout) != 0) {
 			if (errno == EPIPE)
-				return end_broken_pipe(state, *held, pipe_found::by_flush);
-			runtime::report("tail: %s", std::strerror(errno));
+				runtime::note_broken_pipe(kFlushWords);
+			else
+				runtime::report("tail: %s", std::strerror(errno));
 			return 1;
 		}
-		held.reset();
 		// THE READER GONE IS A BROKEN PIPE, ended the way a failed write ends it:
-		// tail.c's `die_pipe`, seen from the shell - see broken_pipe_status. Asked
-		// every look, as tail.c asks it, so a follow whose file never grows still
-		// notices `head` has gone.
-		if (monitor_output && reader_gone())
-			return broken_pipe_status(state);
+		// tail.c's `die_pipe`. Asked every look, as tail.c asks it, so a follow
+		// whose file never grows still notices `head` has gone - and silent,
+		// because nothing was written to fail.
+		if (monitor_output && reader_gone()) {
+			runtime::note_broken_pipe(nullptr);
+			return 1;
+		}
 		if (any_input)
 			continue;
 		// ONCE THE WRITER IS GONE THE FILES ARE READ ONE MORE TIME, which is
@@ -1004,14 +864,12 @@ inline constexpr long long kBrokenPipe = -2;
 
 	int status = 0;
 	bool wrote_a_block = false;
-	// THE INITIAL PASS IS HELD LIKE A LOOK. `tail -f big | head -1` meets its
-	// dead reader here, long before the loop, and an unguarded write there killed
-	// the shell running the builtin - `( tail -f big; echo $? ) | head -1` never
-	// reached its `echo`. Flushed inside the hold, for the same reason a look is.
-	std::optional<sigpipe_held> held{std::in_place};
-	bool broke = false;
+	// THE INITIAL PASS ENDS ON A DEAD READER LIKE A LOOK. `tail -f big | head -1`
+	// meets it here, long before the loop - `( tail -f big; echo $? ) | head -1`
+	// must still reach its `echo`. Flushed before the loop for the reason a look
+	// is: a small first chunk is all still in stdio.
 	for (followed& f : files) {
-		if (broke)
+		if (runtime::broken_pipe_noted())
 			break;
 		const int fd = open_operand("tail", f.name);
 		if (fd < 0) {
@@ -1026,8 +884,8 @@ inline constexpr long long kBrokenPipe = -2;
 			print_file_header(header_name(f.name), !wrote_a_block);
 			wrote_a_block = true;
 		}
-		bool ok = tail_stream(fd, f.name, opts, &broke);
-		if (broke) {
+		bool ok = tail_stream(fd, f.name, opts);
+		if (runtime::broken_pipe_noted()) {
 			close_followed(f);
 			break;
 		}
@@ -1060,20 +918,15 @@ inline constexpr long long kBrokenPipe = -2;
 		record_open(f, fd, at < 0 ? 0 : at, st);
 	}
 	int answer = status;
-	bool ended = false;
-	if (broke) {
-		answer = end_broken_pipe(state, *held, pipe_found::by_write);
-		ended = true;
-	} else if (std::fflush(stdout) != 0) {
-		if (errno == EPIPE) {
-			answer = end_broken_pipe(state, *held, pipe_found::by_flush);
-		} else {
+	bool ended = runtime::broken_pipe_noted();
+	if (!ended && std::fflush(stdout) != 0) {
+		if (errno == EPIPE)
+			runtime::note_broken_pipe(kFlushWords);
+		else
 			runtime::report("tail: %s", std::strerror(errno));
-			answer = 1;
-		}
+		answer = 1;
 		ended = true;
 	}
-	held.reset();
 
 	// POSIX: with no operand and standard input a pipe, `-f` is ignored - and
 	// coreutils extends that to every `-` operand that is a pipe or a FIFO.
@@ -1163,7 +1016,8 @@ runtime::builtin_result builtin_tail(runtime::shell_state& state, char** argv) {
 		return {status};
 	}
 	bool wrote_a_block = false;
-	for (int i = 0; i < count; ++i) {
+	// Stopped by a dead reader, as the external would be (#233).
+	for (int i = 0; i < count && !runtime::broken_pipe_noted(); ++i) {
 		const int fd = open_operand("tail", operands[i]);
 		if (fd < 0) {
 			status = 1;

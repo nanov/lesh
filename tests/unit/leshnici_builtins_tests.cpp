@@ -8,6 +8,7 @@
 #include "runtime/executor.h"
 #include "runtime/invocation.h"
 #include "runtime/shell_state.h"
+#include "runtime/signals.h"
 #include "syntax/parser.h"
 
 #include "temp_path.h"
@@ -25,6 +26,7 @@
 #include <ctime>
 #include <deque>
 #include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <locale.h>
 #include <span>
@@ -3784,9 +3786,9 @@ protected:
 			end = end == std::string::npos ? text.size() : end + 1;
 			std::string_view line{text.data() + at, end - at};
 			if (line.starts_with("lesh:")) {
-				const std::size_t tail = line.find(": tail:");
-				if (tail != std::string_view::npos)
-					line.remove_prefix(tail + 2);
+				const std::size_t words = line.find(": ");
+				if (words != std::string_view::npos)
+					line.remove_prefix(words + 2);
 			}
 			kept.append(line);
 			at = end;
@@ -4215,6 +4217,113 @@ protected:
 		r.err = without_locations(slurp(err));
 		return r;
 	}
+
+	// ANY LESHNICI UTILITY INTO A PIPE WHOSE READER IS ALREADY GONE (#233), the
+	// same forked child and the same report as the follow above. `reader_stays`
+	// keeps the reader open instead, for a SIGPIPE that no write caused. The
+	// fourth byte is the seam's two flags once the command has returned - both
+	// must be back to zero.
+	gone_reader_report utility_into_gone_reader(const std::string& command,
+	                                            const std::function<void()>& before = {},
+	                                            bool ignored_on_entry = false,
+	                                            bool reader_stays = false) {
+		const std::string err = scratch.file("utility_err.txt");
+		int report[2] = {-1, -1};
+		EXPECT_EQ(::pipe(report), 0);
+		std::fflush(nullptr);
+		const pid_t child = ::fork();
+		EXPECT_GE(child, 0);
+		if (child == 0) {
+			::close(report[0]);
+			(void)::signal(SIGPIPE, ignored_on_entry ? SIG_IGN : SIG_DFL);
+			state.signals() = lesh::runtime::signal_state{};
+			if (before)
+				before();
+			int ends[2] = {-1, -1};
+			if (::pipe(ends) != 0)
+				::_exit(90);
+			if (!reader_stays)
+				::close(ends[0]);
+			(void)::dup2(ends[1], STDOUT_FILENO);
+			::close(ends[1]);
+			(void)run("{ " + command + "; s=$?; : ; } 2>" + err);
+			const int status = run("(exit $s)");
+			sigset_t pending;
+			sigemptyset(&pending);
+			(void)::sigpending(&pending);
+			sigset_t mask;
+			sigemptyset(&mask);
+			(void)::pthread_sigmask(SIG_BLOCK, nullptr, &mask);
+			const unsigned char said[4] = {
+				static_cast<unsigned char>(status),
+				static_cast<unsigned char>(sigismember(&pending, SIGPIPE) == 1),
+				static_cast<unsigned char>(sigismember(&mask, SIGPIPE) == 1),
+				static_cast<unsigned char>(lesh::runtime::g_pipe_caught != 0 ||
+				                           lesh::runtime::g_pipe_owned != 0)};
+			(void)!::write(report[1], said, sizeof said);
+			::close(report[1]);
+			// THE NEXT WRITER: it must die the ordinary way.
+			(void)!::write(STDOUT_FILENO, "x", 1);
+			sigset_t pipe_only;
+			sigemptyset(&pipe_only);
+			sigaddset(&pipe_only, SIGPIPE);
+			(void)::pthread_sigmask(SIG_UNBLOCK, &pipe_only, nullptr);
+			::_exit(0);
+		}
+		::close(report[1]);
+		gone_reader_report r;
+		unsigned char said[4] = {};
+		if (::read(report[0], said, sizeof said) == static_cast<ssize_t>(sizeof said)) {
+			r.status = said[0];
+			r.pending = said[1] != 0;
+			r.blocked = said[2] != 0;
+			r.looks = said[3];  // here: a seam flag left set
+		}
+		::close(report[0]);
+		int wait_status = 0;
+		EXPECT_EQ(::waitpid(child, &wait_status, 0), child);
+		if (WIFSIGNALED(wait_status))
+			r.death = WTERMSIG(wait_status);
+		r.err = without_locations(slurp(err));
+		return r;
+	}
+
+	// A big input is far past stdio's buffer, so the write that meets the dead
+	// reader is the utility's own; a small one is all still in stdio when it
+	// returns, so the FLUSH meets it. The words are GNU 9.12's, measured with
+	// gcat, ghead, gtail and gls with SIGPIPE ignored.
+	struct utility_case {
+		std::string label;
+		std::string command;
+		std::string ignored_words;
+		int ignored_status;
+	};
+
+	std::vector<utility_case> every_utility() {
+		write_file("big", std::string(std::size_t{1} << 18, 'x') + "\n");
+		write_file("small", "a\nb\n");
+		namespace fs = std::filesystem;
+		fs::create_directories(data_file("bigdir"));
+		fs::create_directories(data_file("smalldir"));
+		for (int i = 0; i < 3000; ++i)
+			std::ofstream{data_file("bigdir/a_rather_long_name_to_fill_a_pipe_" + std::to_string(i))};
+		std::ofstream{data_file("smalldir/x")};
+		const std::string big = data_file("big");
+		const std::string small = data_file("small");
+		const std::string fwrite = "error writing 'standard output': Broken pipe\n";
+		const std::string flush = "write error: Broken pipe\n";
+		return {
+			{"cat big", "cat " + big, "cat: " + flush, 1},
+			{"cat small", "cat " + small, "cat: " + flush, 1},
+			{"cat -n big", "cat -n " + big, "cat: " + flush, 1},
+			{"head big", "head -c 200000 " + big, "head: " + fwrite, 1},
+			{"head small", "head " + small, "head: " + flush, 1},
+			{"tail big", "tail -c +1 " + big, "tail: " + fwrite, 1},
+			{"tail small", "tail " + small, "tail: " + flush, 1},
+			{"ls big", "ls " + data_file("bigdir"), "ls: " + flush, 2},
+			{"ls small", "ls " + data_file("smalldir"), "ls: " + flush, 2},
+		};
+	}
 };
 
 // THE REAL BINARY, where the defect was seen.
@@ -4437,17 +4546,128 @@ TEST_F(LeshniciUtilitiesGoneReaderTest, ABigInitialPassLetsTheSubshellCarryOn) {
 	          said);
 }
 
-// WITHOUT `-f` NOTHING CHANGED, and this pins what that is: the builtin dies of
-// the signal and takes the subshell with it, and an ignore gets the shell's own
-// `tail: Broken pipe` and the executor's `I/O error`. Whether a plain builtin
-// should answer like an external program there is a wider question than #179.
-TEST_F(LeshniciUtilitiesGoneReaderTest, APlainTailIntoAGoneReaderIsUnchanged) {
+// EVERY LESHNICI UTILITY ENDS LIKE ITS EXTERNAL (#233), where only `tail -f`
+// did: the reader gone is 141 and the subshell carries on, as bash, zsh and dash
+// print for gcat, ghead, gtail and gls; ignored, it is GNU's one line and its
+// status. Before the seam a plain `tail` died of the signal and took the
+// subshell with it, and an ignore printed `tail: Broken pipe` and `tail: I/O
+// error`.
+TEST_F(LeshniciUtilitiesGoneReaderTest, APlainTailIntoAGoneReaderLetsTheSubshellCarryOn) {
 	write_file("big", numbered_lines(20000));
 	const std::string plain = "( tail -n +1 big; echo \"after st=$?\" >&2 ) | head -1";
-	EXPECT_EQ(lesh_output(data, "set -o leshnici; " + plain), "line 0\n");
+	EXPECT_EQ(lesh_output(data, "set -o leshnici; " + plain), "line 0\nafter st=141\n");
 	EXPECT_EQ(without_binary_location(
 		          lesh_output(data, "set -o leshnici; trap \"\" PIPE; " + plain)),
-	          "line 0\ntail: Broken pipe\ntail: I/O error\nafter st=1\n");
+	          "line 0\ntail: error writing 'standard output': Broken pipe\nafter st=1\n");
+}
+
+TEST_F(LeshniciUtilitiesGoneReaderTest, EveryUtilityIs141AndSilentAndTheShellLives) {
+	for (const utility_case& c : every_utility()) {
+		const gone_reader_report r = utility_into_gone_reader(c.command);
+		EXPECT_EQ(r.status, 141) << c.label << ": -1 is the shell killed by the signal";
+		EXPECT_EQ(r.err, "") << c.label;
+		EXPECT_FALSE(r.pending) << c.label;
+		EXPECT_FALSE(r.blocked) << c.label;
+		EXPECT_EQ(r.looks, 0) << c.label << ": a seam flag was left set";
+		EXPECT_EQ(r.death, SIGPIPE) << c.label << ": the next writer did not die of it";
+	}
+}
+
+TEST_F(LeshniciUtilitiesGoneReaderTest, IgnoredByTheUserEveryUtilitySaysGnusWordsOnce) {
+	const auto trap_ignore = [&] { (void)run("trap '' PIPE"); };
+	for (const utility_case& c : every_utility()) {
+		const gone_reader_report r = utility_into_gone_reader(c.command, trap_ignore);
+		EXPECT_EQ(r.status, c.ignored_status) << c.label;
+		EXPECT_EQ(r.err, c.ignored_words) << c.label << ": and no `I/O error` after it";
+		EXPECT_FALSE(r.pending) << c.label;
+		EXPECT_EQ(r.death, 0) << c.label;
+	}
+}
+
+TEST_F(LeshniciUtilitiesGoneReaderTest, IgnoredOnEntryEveryUtilitySaysGnusWordsOnce) {
+	for (const utility_case& c : every_utility()) {
+		const gone_reader_report r = utility_into_gone_reader(c.command, {}, true);
+		EXPECT_EQ(r.status, c.ignored_status) << c.label;
+		EXPECT_EQ(r.err, c.ignored_words) << c.label;
+		EXPECT_EQ(r.death, 0) << c.label;
+	}
+}
+
+// The interactive host's own SIG_IGN, which the trap table never saw: what an
+// exec'd utility would get is the default, so it is 141 - and silent.
+TEST_F(LeshniciUtilitiesGoneReaderTest, TheHostsOwnIgnoreIsStill141ForEveryUtility) {
+	const auto host_ignore = [] { (void)::signal(SIGPIPE, SIG_IGN); };
+	for (const utility_case& c : every_utility()) {
+		const gone_reader_report r = utility_into_gone_reader(c.command, host_ignore);
+		EXPECT_EQ(r.status, 141) << c.label;
+		EXPECT_EQ(r.err, "") << c.label;
+	}
+}
+
+TEST_F(LeshniciUtilitiesGoneReaderTest, ATrapOnPipeDoesNotRunForAUtilitysOwnBrokenPipe) {
+	const auto trap = [&] { (void)run("trap 'echo TRAPPED >&2' PIPE"); };
+	for (const utility_case& c : every_utility()) {
+		const gone_reader_report r = utility_into_gone_reader(c.command, trap);
+		EXPECT_EQ(r.status, 141) << c.label;
+		EXPECT_EQ(r.err, "") << c.label;
+	}
+}
+
+TEST_F(LeshniciUtilitiesGoneReaderTest, ASigpipeAlreadyPendingIsNotSwallowedByAnyUtility) {
+	const auto pending_already = [] {
+		sigset_t pipe_only;
+		sigemptyset(&pipe_only);
+		sigaddset(&pipe_only, SIGPIPE);
+		(void)::pthread_sigmask(SIG_BLOCK, &pipe_only, nullptr);
+		(void)::raise(SIGPIPE);
+	};
+	for (const utility_case& c : every_utility()) {
+		const gone_reader_report r = utility_into_gone_reader(c.command, pending_already);
+		EXPECT_EQ(r.status, 141) << c.label;
+		EXPECT_TRUE(r.pending) << c.label << ": a SIGPIPE pending before the write was swallowed";
+		EXPECT_TRUE(r.blocked) << c.label << ": the caller's mask was not left alone";
+		EXPECT_EQ(r.death, SIGPIPE) << c.label << ": unblocked, it must still be delivered";
+	}
+}
+
+// A SIGPIPE NO WRITE CAUSED is the default action, late: `kill -PIPE` landing
+// while a utility runs still kills the shell, at the utility's next breath -
+// here the follow's next look, after the wait the signal interrupted.
+TEST_F(LeshniciUtilitiesGoneReaderTest, AStraySigpipeDuringAUtilityIsStillDeath) {
+	write_file("f", "a\n");
+	host.steps = {[] { (void)::raise(SIGPIPE); }};
+	const gone_reader_report r =
+		utility_into_gone_reader("tail -f " + data_file("f"), {}, false, true);
+	EXPECT_EQ(r.status, -1) << "the shell answered instead of dying";
+	EXPECT_EQ(r.death, SIGPIPE);
+}
+
+// THE SHELL'S OWN SIGPIPE (#233). The default action is a handler now, so these
+// pin that it still behaves as the default everywhere a leshnici utility is not
+// running: `kill -PIPE $$` kills, a trap runs, an ignore spares, and a builtin
+// `echo` into a dead pipe ends the loop - bash, zsh and dash, measured.
+TEST_F(LeshniciUtilitiesGoneReaderTest, TheShellsOwnSigpipeIsStillTheDefaultAction) {
+	EXPECT_EQ(lesh_output(data, "kill -PIPE $$; echo survived"), "");
+	EXPECT_EQ(lesh_output(data, "trap \"echo T\" PIPE; kill -PIPE $$; echo survived"),
+	          "T\nsurvived\n");
+	EXPECT_EQ(lesh_output(data, "trap \"\" PIPE; kill -PIPE $$; echo survived"), "survived\n");
+	EXPECT_EQ(lesh_output(data, "while :; do echo y; done | head -1; echo after"), "y\nafter\n");
+	EXPECT_EQ(lesh_output(data, "( while :; do echo y; done; echo inner >&2 ) | head -1; "
+	                            "echo after"),
+	          "y\nafter\n");
+}
+
+TEST_F(LeshniciUtilitiesGoneReaderTest, KillPipeEndsANonInteractiveShellWith141) {
+	const std::string command =
+		"'" LESH_BINARY "' -c 'kill -PIPE $$; echo survived'; echo \"st=$?\"";
+	FILE* const pipe = ::popen(command.c_str(), "r");
+	ASSERT_NE(pipe, nullptr);
+	std::string got;
+	char buffer[256];
+	for (std::size_t n = 0; (n = std::fread(buffer, 1, sizeof buffer, pipe)) > 0;)
+		got.append(buffer, n);
+	(void)::pclose(pipe);
+	EXPECT_EQ(got, "st=141\n");
 }
 
 TEST_F(LeshniciUtilitiesGoneReaderTest, PipefailStillReports141) {

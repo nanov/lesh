@@ -134,10 +134,8 @@ struct elide_ring {
 			cursor = found + 1;
 			--remaining;
 		}
-		if (!write_all(buffer, static_cast<std::size_t>(cursor - buffer))) {
-			runtime::report("head: %s", std::strerror(errno));
-			return false;
-		}
+		if (!write_all(buffer, static_cast<std::size_t>(cursor - buffer)))
+			return write_failed("head");
 		if (remaining == 0)
 			return true;
 	}
@@ -172,10 +170,8 @@ struct elide_ring {
 			runtime::report("head: %s: %s", name, std::strerror(errno));
 			return false;
 		}
-		if (!write_all(buffer, static_cast<std::size_t>(got))) {
-			runtime::report("head: %s", std::strerror(errno));
-			return false;
-		}
+		if (!write_all(buffer, static_cast<std::size_t>(got)))
+			return write_failed("head");
 		remaining -= got;
 	}
 	return true;
@@ -284,10 +280,8 @@ struct elide_ring {
 			// Everything the ring holds is displaced, and so is all but the last n
 			// bytes of this block.
 			if (!write_all(ring.bytes.data() + ring.oldest, n - ring.oldest) ||
-			    !write_all(ring.bytes.data(), ring.oldest) || !write_all(from, left - n)) {
-				runtime::report("head: %s", std::strerror(errno));
-				return false;
-			}
+			    !write_all(ring.bytes.data(), ring.oldest) || !write_all(from, left - n))
+				return write_failed("head");
 			ring.bytes.assign(from + (left - n), n);
 			ring.oldest = 0;
 			continue;
@@ -296,10 +290,8 @@ struct elide_ring {
 		const std::size_t to_the_end = n - ring.oldest;
 		const std::size_t first = to_the_end < left ? to_the_end : left;
 		if (!write_all(ring.bytes.data() + ring.oldest, first) ||
-		    !write_all(ring.bytes.data(), left - first)) {
-			runtime::report("head: %s", std::strerror(errno));
-			return false;
-		}
+		    !write_all(ring.bytes.data(), left - first))
+			return write_failed("head");
 		std::memcpy(ring.bytes.data() + ring.oldest, from, first);
 		if (left > first)
 			std::memcpy(ring.bytes.data(), from + first, left - first);
@@ -314,10 +306,8 @@ struct elide_ring {
 		// `next` is the OLDEST slot once the ring is full, so the line about to be
 		// overwritten is the one that has just stopped being among the last N.
 		const std::string& out = ring.lines[ring.next];
-		if (!write_all(out.data(), out.size())) {
-			runtime::report("head: %s", std::strerror(errno));
-			return false;
-		}
+		if (!write_all(out.data(), out.size()))
+			return write_failed("head");
 	}
 	// `assign` on a slot that already has capacity copies bytes and allocates
 	// nothing, which is what makes the steady state allocation-free.
@@ -446,7 +436,8 @@ runtime::builtin_result builtin_head(runtime::shell_state&, char** argv) {
 	// operand that would not open printed nothing, and a leading blank line after
 	// its diagnostic would be a separator with nothing on the other side.
 	bool wrote_a_block = false;
-	for (int i = 0; i < count; ++i) {
+	// Stopped by a dead reader, as the external would be (#233).
+	for (int i = 0; i < count && !runtime::broken_pipe_noted(); ++i) {
 		const int fd = open_operand("head", operands[i]);
 		if (fd < 0) {
 			status = 1;
