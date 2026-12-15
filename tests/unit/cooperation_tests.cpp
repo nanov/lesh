@@ -18,6 +18,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
+#include <csignal>
+#include <sys/time.h>
 #include <cerrno>
 #include <cstddef>
 #include <deque>
@@ -58,11 +61,21 @@ public:
 		fds_awaited.push_back(fd);
 	}
 
+	// AND THIS ONE COUNTS AND RETURNS AT ONCE (#179). Nothing in the runtime's
+	// own tree says it - `tail -f` is a leshnici builtin - so the counts here are
+	// that absence; the follow loop's own seam cases are LeshniciFollow's.
+	void await_deadline(int ms) noexcept override {
+		++deadlines;
+		deadline_ms.push_back(ms);
+	}
+
 	std::size_t calls = 0;
 	std::size_t waits = 0;
 	std::vector<int> flags_seen;
 	std::size_t awaits = 0;
 	std::vector<int> fds_awaited;
+	std::size_t deadlines = 0;
+	std::vector<int> deadline_ms;
 };
 
 class CooperationTest : public ::testing::Test {
@@ -300,6 +313,71 @@ TEST_F(CooperationTest, TheNoOpWaitIsWaitpidAndTheStatusIsRight) {
 }
 
 // ---------------------------------------------------------------------------
+// THE TIMED WAIT (#179)
+// ---------------------------------------------------------------------------
+//
+// The no-op IS `poll(nullptr, 0, ms)`, so its two promises are the syscall's:
+// it lasts as long as asked, and a caught signal ends it early even though every
+// handler this shell installs carries SA_RESTART. The second is the whole reason
+// the verb is `poll` and not `nanosleep`-until-done: it is how Ctrl-C reaches a
+// script's `tail -f` between two looks.
+
+namespace {
+
+volatile sig_atomic_t g_alarm_rang = 0;
+void ring(int) { g_alarm_rang = 1; }
+
+[[nodiscard]] double milliseconds_of(void (*body)()) {
+	const auto began = std::chrono::steady_clock::now();
+	body();
+	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began)
+		.count();
+}
+
+} // namespace
+
+TEST_F(CooperationTest, TheNoOpDeadlineWaitsAsLongAsAsked) {
+	const double waited = milliseconds_of([] { noop_cooperation().await_deadline(50); });
+	EXPECT_GE(waited, 49.0);
+	EXPECT_LT(waited, 2000.0);
+	// Zero and a negative are "do not wait", never "wait for ever" - poll's -1.
+	EXPECT_LT(milliseconds_of([] { noop_cooperation().await_deadline(0); }), 50.0);
+	EXPECT_LT(milliseconds_of([] { noop_cooperation().await_deadline(-1); }), 50.0);
+}
+
+TEST_F(CooperationTest, ACaughtSignalEndsTheNoOpDeadlineEarlyDespiteSaRestart) {
+	struct sigaction ours {};
+	struct sigaction saved {};
+	ours.sa_handler = &ring;
+	sigemptyset(&ours.sa_mask);
+	ours.sa_flags = SA_RESTART;  // the shell's own flag, which `poll` ignores
+	ASSERT_EQ(::sigaction(SIGALRM, &ours, &saved), 0);
+	g_alarm_rang = 0;
+
+	struct itimerval in_30ms {};
+	in_30ms.it_value.tv_usec = 30 * 1000;
+	ASSERT_EQ(::setitimer(ITIMER_REAL, &in_30ms, nullptr), 0);
+	const double waited = milliseconds_of([] { noop_cooperation().await_deadline(5000); });
+
+	struct itimerval off {};
+	(void)::setitimer(ITIMER_REAL, &off, nullptr);
+	(void)::sigaction(SIGALRM, &saved, nullptr);
+
+	EXPECT_EQ(g_alarm_rang, 1);
+	EXPECT_LT(waited, 2500.0) << "the handler ran and the wait went on regardless";
+}
+
+TEST_F(CooperationTest, NothingInTheCoreTreeReachesTheTimedWait) {
+	// Its one caller is a leshnici builtin; the core shell never says it - not for
+	// a child, not for a `read` - so a script with neither the option nor
+	// `tail -f` pays nothing.
+	state.set_cooperation(host);
+	(void)run(":\n/bin/sh -c 'exit 0'\necho x >/dev/null\n");
+	EXPECT_EQ(host.deadlines, 0u);
+	state.set_cooperation(noop_cooperation());
+}
+
+// ---------------------------------------------------------------------------
 // THE INPUT WAIT (#209, phase 2b of #145)
 // ---------------------------------------------------------------------------
 //
@@ -427,6 +505,7 @@ public:
 	// Nothing, for the reason the no-op says nothing: this test is about which
 	// PROCESS reaches the seam, and no snippet in it reads.
 	void await_readable(int) noexcept override {}
+	void await_deadline(int) noexcept override {}
 
 	void on_command_boundary() noexcept override {
 		const char who = ::getpid() == _owner ? 'P' : 'C';

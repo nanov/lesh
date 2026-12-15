@@ -786,6 +786,26 @@ public:
 	// the kernel buffer for the next `read` or for the next prompt.
 	void await_readable(int fd) noexcept;
 
+	// --- The timed wait (#179) ----------------------------------------------
+
+	// WHAT `cooperation::await_deadline` BECOMES ON AN INTERACTIVE HOST, the third
+	// entry in the same table and the third five-line function over the same
+	// primitive:
+	//
+	//   nobody to park -> `::poll(nullptr, 0, ms)`, the no-op's own sleep;
+	//   on the execution fiber -> an entry with a due instant and no descriptor,
+	//   the turn's poll timeout bounded by it, and the fiber parked until either
+	//   the instant passes or a signal byte is drained.
+	//
+	// THE SIGNAL HALF IS WHAT MAKES Ctrl-C WORK, and it is the no-op's EINTR said
+	// in this loop's words. `poll` with no descriptors is never restarted, so a
+	// script's `tail -f` wakes the moment SIGINT's handler has run and finds it
+	// pending; here the same SIGINT rings the hub's pipe, `drain_signal_topic`
+	// counts it, and the wait is over on that turn rather than at the interval's
+	// end. What the woken caller does with the wake is the caller's - the verb
+	// answers nothing, as `await_readable` answers nothing.
+	void await_deadline(int ms) noexcept;
+
 	// --- Rendering -----------------------------------------------------------
 
 	// Lays out and blits. `previous` is kept here, and a full repaint is what
@@ -965,6 +985,11 @@ private:
 		// on the signal topic.
 		int fd = -1;
 		fiber::await_slot slot;
+		// The instant this wait is over whether or not anything happens, for a
+		// wait that has one (#179's `await_deadline`); `time_point::max()` for one
+		// that does not. The turn's poll timeout is bounded by the soonest of them,
+		// which is the whole of what the table learns about time.
+		clock::time_point due = clock::time_point::max();
 	};
 
 	// One entry into the table, and the probe that follows it. The `enlist` half of
@@ -1144,6 +1169,11 @@ private:
 	// hub's own `_pending` is a level and not a count, so this is bounded by
 	// `kMaxTrackedSignal` however long the command runs.
 	std::vector<int> _deferred_signals;
+	// SIGNAL BYTES DRAINED, EVER - in either phase, counted before the executing
+	// branch drops them. A deadline wait records it when it enlists and is over
+	// the moment it moves (#179): that is how "a handler ran" reaches a fiber that
+	// has no `poll` of its own to be interrupted.
+	std::uint64_t _signals_drained = 0;
 	std::string _out;
 	std::string _accepted;
 	leshper::effects _carried;         // what the registry queued, taken per turn
@@ -1304,6 +1334,9 @@ public:
 	// purpose: the verb hands the question to the loop, and the loop hands the
 	// DECISION to `scheduler::block_or_park`. Two verbs, one branch, one place.
 	void await_readable(int fd) noexcept override { _loop->await_readable(fd); }
+
+	// AND THE THIRD (#179), the same five lines again.
+	void await_deadline(int ms) noexcept override { _loop->await_deadline(ms); }
 
 private:
 	event_loop* _loop;

@@ -95,6 +95,35 @@ public:
 	// end the blocking read the no-op takes. The host may well WAKE for it; what
 	// it must not do is return to a caller whose read would then block.
 	virtual void await_readable(int fd) noexcept = 0;
+
+	// THE TIMED WAIT (#179).
+	//
+	// "I have nothing to do for `ms` milliseconds; whoever is hosting me may use
+	// the thread until then." `tail -f`'s poll interval is the first caller: it
+	// stats its files, finds nothing new, and says this before it looks again.
+	//
+	// THE NO-OP IMPLEMENTATION IS `::poll(nullptr, 0, ms)`, so a script, `lesh -c`,
+	// a unit test and every forked child sleep on their own stack exactly as an
+	// external `tail` would. Only an interactive host answers differently, and
+	// even it only when there is a fiber to park - see
+	// `ui::event_loop::await_deadline`.
+	//
+	// A CAUGHT SIGNAL ENDS THE WAIT EARLY, and that is the point of `poll` over
+	// `nanosleep`: `poll` is never restarted under `SA_RESTART`, so the no-op
+	// returns the moment any handler has run, and the interactive host completes
+	// the wait when it drains a signal byte. This is the one place the seam's
+	// waits differ from `await_readable`, deliberately: a caller that has just
+	// waited here goes back to stat'ing files, not into a blocking `::read`, so
+	// an early return costs one look and blocks nothing. What the caller does
+	// with the wake - `tail` asks whether SIGINT is pending and answers 130 - is
+	// the caller's, and the verb answers nothing about it, for
+	// `await_readable`'s reason: a verb that reported would put the host inside
+	// the builtin's behaviour.
+	//
+	// AND IT IS A DEADLINE, NOT A READABLE-OR-DEADLINE. The kqueue/inotify
+	// backend (#217) will want both at once and extends the seam then; this
+	// verb's contract does not change to make room.
+	virtual void await_deadline(int ms) noexcept = 0;
 };
 
 // The non-interactive answer, and the default every `shell_state` starts with.

@@ -1,5 +1,6 @@
 #include "runtime/cooperation.h"
 
+#include <poll.h>
 #include <sys/wait.h>
 
 namespace lesh::runtime {
@@ -26,6 +27,15 @@ public:
 	// which is what every shell in this tree did before #209 and what every
 	// non-interactive one still does. One indirect call to a `return`.
 	void await_readable(int) noexcept override {}
+
+	// AND THIS ONE IS A SLEEP (#179). Cooperating with nobody about time is
+	// waiting it out on this stack. `poll` with no descriptors rather than
+	// `nanosleep`, because `poll` is never restarted under `SA_RESTART` on either
+	// platform: a caught signal ends it with EINTR, which is the wake the caller
+	// checks its interrupt state on. The answer is not reported - see the verb.
+	void await_deadline(int ms) noexcept override {
+		(void)::poll(nullptr, 0, ms < 0 ? 0 : ms);
+	}
 };
 
 } // namespace

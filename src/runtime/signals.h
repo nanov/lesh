@@ -69,6 +69,11 @@ public:
 	// case and must stay cheap.
 	[[nodiscard]] bool take_pending(int& signo);
 	[[nodiscard]] bool any_pending() const;
+	// Whether `signo` in particular has arrived and not yet been taken, WITHOUT
+	// taking it (#179). A builtin that waits - `tail -f` - asks this on each wake
+	// to answer 130 for a SIGINT, and leaves the flag for the command boundary,
+	// which is where the trap or the interactive default still has to run.
+	[[nodiscard]] bool pending(int signo) const;
 
 	// Records a signal the shell must ACT ON but did not RECEIVE (#159).
 	//

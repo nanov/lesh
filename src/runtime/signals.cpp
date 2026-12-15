@@ -499,6 +499,10 @@ bool signal_state::any_pending() const {
 	return false;
 }
 
+bool signal_state::pending(int signo) const {
+	return signo > 0 && signo < kMaxSignal && g_pending[signo] != 0;
+}
+
 void signal_state::note_pending(int signo) {
 	if (signo > 0 && signo < kMaxSignal)
 		g_pending[signo] = 1;

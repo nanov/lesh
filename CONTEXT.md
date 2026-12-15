@@ -703,11 +703,14 @@ _Avoid_: giving an observer a **slot**; cancelling one on supersede.
 
 **Cooperation** _[lesh]_:
 What the runtime wants of whatever is hosting it — `runtime::cooperation`
-(`src/runtime/cooperation.h`, #199). Three verbs: `on_command_boundary()`, called
+(`src/runtime/cooperation.h`, #199). Four verbs: `on_command_boundary()`, called
 where the executor already polls `g_pending`; `wait_child(pid, flags, status)`
-(#208), whose no-op implementation IS `::waitpid`; and `await_readable(fd)` (#209),
+(#208), whose no-op implementation IS `::waitpid`; `await_readable(fd)` (#209),
 said by `read` before each blocking read, whose no-op implementation is EMPTY —
-which is why neither of the last two moved a behaviour. NEVER NULL: `shell_state` starts with a static no-op, so
+which is why neither of those two moved a behaviour; and `await_deadline(ms)`
+(#179), `tail -f`'s poll interval, whose no-op IS `poll(nullptr, 0, ms)` and which
+a caught signal ends early (the interactive host completes it when it drains a
+signal byte). NEVER NULL: `shell_state` starts with a static no-op, so
 `lesh -c`, a script, a test and a forked child all cooperate with nobody at the
 cost of an indirect call. The name says "cooperation" and never "fibers" on
 purpose - the runtime must not learn what is on the other side.
