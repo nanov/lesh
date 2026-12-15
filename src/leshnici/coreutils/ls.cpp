@@ -37,6 +37,10 @@
 // in the same header and answers the second THROUGH it (an ACL there IS the
 // `system.posix_acl_access` attribute), so no libacl dependency is taken.
 #if defined(__APPLE__)
+// `strcoll_l` is declared by <string.h> only under `_USE_EXTENDED_LOCALES_`,
+// which <xlocale.h> defines. libc++ through LLVM 22 pulled it in
+// transitively; LLVM 23 does not, so the collated tie-break names it here.
+#include <xlocale.h>
 #include <sys/acl.h>
 #include <sys/xattr.h>
 #elif defined(__linux__)
