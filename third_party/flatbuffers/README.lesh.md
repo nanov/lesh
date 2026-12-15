@@ -1,9 +1,9 @@
 # FlatBuffers (vendored header-only runtime)
 
 Upstream: <https://github.com/google/flatbuffers>
-Version: **25.12.19** — release tag `v25.12.19`.
-Tarball: <https://github.com/google/flatbuffers/archive/refs/tags/v25.12.19.tar.gz>
-SHA-256 of that tarball: `f81c3162b1046fe8b84b9a0dbdd383e24fdbcf88583b9cb6028f90d04d90696a`
+Version: **26.12.11** — release tag `v26.12.11`.
+Tarball: <https://github.com/google/flatbuffers/archive/refs/tags/v26.12.11.tar.gz>
+SHA-256 of that tarball: `e08a67d118193cde575ad720f8c153984cfa2309971343cf7196612e689cb301`
 Licence: Apache License 2.0 — the upstream `LICENSE`, copied here verbatim.
 
 Segregated under `third_party/` because these files are Google's, not lesh's.
@@ -58,7 +58,7 @@ compiles.
 
 The generated header `static_assert`s on `FLATBUFFERS_VERSION_*`, so **the
 `flatc` that regenerates it must be the same version as these headers**. That
-is the pin above: 25.12.19 (`brew install flatbuffers`, at time of writing).
+is the pin above: 26.12.11 (`brew install flatbuffers`, at time of writing).
 
 ## Re-vendoring
 

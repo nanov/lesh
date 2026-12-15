@@ -692,7 +692,7 @@ TEST(UiHistoryBlobSchema, GeneratedHeaderIsCurrent) {
 	// So: regenerate here, and diff.
 	if (!have_flatc())
 		GTEST_SKIP() << "flatc is not on PATH; install it (brew install flatbuffers, "
-		                "version 25.12.19 - see third_party/flatbuffers/README.lesh.md) "
+		                "version 26.12.11 - see third_party/flatbuffers/README.lesh.md) "
 		                "to check the committed header against the schema";
 
 	lesh::testing::temp_path scratch;
