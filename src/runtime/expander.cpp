@@ -1040,7 +1040,15 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							result = prefix ? value.substr(n)
 							                : value.substr(0, value.size() - n);
 						}
-						if (ctx.split) append_split(result, out); else append_value(result, ctx);
+						if (ctx.split) {
+							// The result is glob-eligible like any value (#213): `${s#'*'}`
+							// on `***` leaves `**`, which dash and bash expand.
+							if (has_pattern_characters(result))
+								_field_globbable = true;
+							append_split(result, out);
+						} else {
+							append_value(result, ctx);
+						}
 						break;
 					}
 
