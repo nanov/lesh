@@ -3,6 +3,9 @@
 #include "substrate/numeric.h"
 
 #include <cctype>
+#include <csignal>
+#include <pthread.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -28,6 +31,26 @@
 namespace lesh::runtime {
 
 volatile sig_atomic_t g_pending[kMaxSignal] = {};
+volatile sig_atomic_t g_pipe_owned = 0;
+volatile sig_atomic_t g_pipe_caught = 0;
+
+void die_of_sigpipe() noexcept {
+	// Inside the handler SIGPIPE is blocked, so the raise stays pending and is
+	// delivered - now with SIG_DFL - the moment the handler returns; from
+	// ordinary code the unblock makes it immediate. Both calls are on POSIX's
+	// async-signal-safe list. The `_exit` is unreachable unless the kernel
+	// refused all of it, and then it is still the status a parent would read.
+	struct sigaction dfl {};
+	dfl.sa_handler = SIG_DFL;
+	sigemptyset(&dfl.sa_mask);
+	(void)::sigaction(SIGPIPE, &dfl, nullptr);
+	sigset_t pipe_only;
+	sigemptyset(&pipe_only);
+	sigaddset(&pipe_only, SIGPIPE);
+	(void)::raise(SIGPIPE);
+	(void)::pthread_sigmask(SIG_UNBLOCK, &pipe_only, nullptr);
+	::_exit(128 + SIGPIPE);
+}
 
 namespace {
 
@@ -37,6 +60,18 @@ namespace {
 extern "C" void record_signal(int signo) {
 	if (signo > 0 && signo < kMaxSignal)
 		g_pending[signo] = 1;
+}
+
+// SIGPIPE's DEFAULT ACTION, kept answerable (#233): see g_pipe_owned. Outside a
+// leshnici builtin this is SIG_DFL with one more step - the process dies of the
+// signal at once, exactly as it would have, so `kill -PIPE $$` and `echo` into a
+// dead pipe end the shell with the same 141 a parent has always read.
+extern "C" void catch_broken_pipe(int) {
+	if (g_pipe_owned != 0) {
+		g_pipe_caught = 1;
+		return;
+	}
+	die_of_sigpipe();
 }
 
 struct name_entry {
@@ -307,6 +342,10 @@ signal_state::signal_state() : _entries(kMaxSignal) {
 			_entries[signo].inherited_ignore_stands = _entries[signo].ignored_on_entry;
 		}
 	}
+	// SIGPIPE's default action is the answerable one from the start (#233) - see
+	// g_pipe_owned. Not over an ignore given on entry, which #37 says stands.
+	if (!_entries[SIGPIPE].ignored_on_entry)
+		install(SIGPIPE);
 }
 
 // The seam between the two halves above, asserted rather than assumed: the policy
@@ -383,7 +422,9 @@ void signal_state::install(int signo) {
 
 	struct sigaction sa{};
 	switch (effective) {
-		case disposition::default_action: sa.sa_handler = SIG_DFL; break;
+		case disposition::default_action:
+			sa.sa_handler = signo == SIGPIPE ? catch_broken_pipe : SIG_DFL;
+			break;
 		case disposition::ignore:         sa.sa_handler = SIG_IGN; break;
 		case disposition::handler:        sa.sa_handler = record_signal; break;
 	}
@@ -563,9 +604,20 @@ void signal_state::reset_for_subshell() {
 			install(i);  // the text stays; only the action reverts
 		}
 	}
+	// SIGPIPE'S DEFAULT IS PUT BACK EXPLICITLY (#233), handler or not: a child of
+	// the interactive host forks holding the host's own SIG_IGN, which the trap
+	// table never saw, and a builtin running there must still die of a dead pipe
+	// - `while :; do echo y; done | head -1` typed at the prompt has to end, as it
+	// does in bash, zsh and dash. A user's ignore, or one given on entry that
+	// still stands, is left exactly where it is.
+	if (_entries[SIGPIPE].how == disposition::default_action &&
+	    !_entries[SIGPIPE].inherited_ignore_stands)
+		install(SIGPIPE);
 	// Pending signals do not carry into a subshell either.
 	for (int i = 0; i < kMaxSignal; ++i)
 		g_pending[i] = 0;
+	g_pipe_owned = 0;
+	g_pipe_caught = 0;
 }
 
 void signal_state::ignore_interrupts_for_async() {

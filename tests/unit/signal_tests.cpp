@@ -463,3 +463,45 @@ TEST(Signals, DroppingTheDefaultsTwiceIsHarmlessAndRestoringPutsThemBack) {
 	s.restore_interactive_defaults();
 	EXPECT_EQ(guard.terminate().installed(), reinterpret_cast<void*>(SIG_IGN));
 }
+
+// SIGPIPE'S DEFAULT ACTION IS A HANDLER THAT ACTS AS ONE (#233), so a leshnici
+// builtin can answer its own dead reader while everything else still dies of
+// the signal. The kernel must hold that handler exactly where the trap table
+// says the default, and nothing else anywhere else.
+TEST(Signals, SigpipesDefaultIsCaughtAndEveryOtherDispositionIsItsOwn) {
+	const saved_disposition guard{SIGPIPE};
+	guard.default_action();
+	signal_state s;
+	void* const caught = guard.installed();
+	EXPECT_NE(caught, reinterpret_cast<void*>(SIG_DFL));
+	EXPECT_NE(caught, reinterpret_cast<void*>(SIG_IGN));
+
+	s.set_ignore(SIGPIPE);
+	EXPECT_EQ(guard.installed(), reinterpret_cast<void*>(SIG_IGN));
+	s.set_trap(SIGPIPE, "echo trapped");
+	EXPECT_NE(guard.installed(), caught) << "a user trap is the flag-setting handler";
+	s.reset(SIGPIPE);
+	EXPECT_EQ(guard.installed(), caught);
+}
+
+TEST(Signals, AnIgnoreGivenOnEntryIsNotReplacedByTheCatch) {
+	const saved_disposition guard{SIGPIPE};
+	guard.ignore();
+	signal_state s;
+	EXPECT_EQ(guard.installed(), reinterpret_cast<void*>(SIG_IGN));
+	s.reset_for_subshell();
+	EXPECT_EQ(guard.installed(), reinterpret_cast<void*>(SIG_IGN));
+}
+
+// A child of the interactive host forks holding the host's own SIG_IGN, which
+// the trap table never saw; the subshell puts the default - the catch - back,
+// so `echo` into a dead pipe there dies as it does in bash and zsh.
+TEST(Signals, ASubshellTakesSigpipesDefaultBackFromAForeignIgnore) {
+	const saved_disposition guard{SIGPIPE};
+	guard.default_action();
+	signal_state s;
+	void* const caught = guard.installed();
+	guard.ignore();
+	s.reset_for_subshell();
+	EXPECT_EQ(guard.installed(), caught);
+}

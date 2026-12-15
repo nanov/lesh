@@ -122,10 +122,8 @@ struct cat_format {
 			runtime::report("cat: %s: %s", name, std::strerror(errno));
 			return false;
 		}
-		if (!write_all(buffer, static_cast<std::size_t>(got))) {
-			runtime::report("cat: %s", std::strerror(errno));
-			return false;
-		}
+		if (!write_all(buffer, static_cast<std::size_t>(got)))
+			return write_failed("cat");
 	}
 }
 
@@ -167,10 +165,8 @@ struct block {
 	}
 
 	[[nodiscard]] bool flush() {
-		if (!write_all(at, used)) {
-			runtime::report("cat: %s", std::strerror(errno));
-			return false;
-		}
+		if (!write_all(at, used))
+			return write_failed("cat");
 		used = 0;
 		return true;
 	}
@@ -349,7 +345,9 @@ runtime::builtin_result builtin_cat(runtime::shell_state&, char** argv) {
 		if (!one(STDIN_FILENO, "-"))
 			status = 1;
 	} else {
-		for (; *operand != nullptr; ++operand) {
+		// An external cat is dead once its reader is: no operand after that one
+		// is opened, so none can add a diagnostic (#233).
+		for (; *operand != nullptr && !runtime::broken_pipe_noted(); ++operand) {
 			const int fd = open_operand("cat", *operand);
 			if (fd < 0) {
 				status = 1;

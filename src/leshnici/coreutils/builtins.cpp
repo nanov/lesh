@@ -32,7 +32,9 @@ namespace {
 constexpr std::array<runtime::extension_builtin, 4> kExtensionBuiltins = {{
 	{"cat", &coreutils::builtin_cat, &coreutils::usage_cat},
 	{"head", &coreutils::builtin_head, &coreutils::usage_head},
-	{"ls", &coreutils::builtin_ls, &coreutils::usage_ls},
+	// 2: GNU ls's LS_FAILURE for a write that failed (#233), where the other
+	// three exit 1.
+	{"ls", &coreutils::builtin_ls, &coreutils::usage_ls, 2},
 	{"tail", &coreutils::builtin_tail, &coreutils::usage_tail},
 }};
 

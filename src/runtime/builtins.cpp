@@ -23,6 +23,14 @@
 #include <algorithm>
 #include <sys/stat.h>
 #include <unistd.h>
+// `__fpurge` lives here on glibc and musl; the BSDs and macOS spell it `fpurge`
+// in <stdio.h> and have no <stdio_ext.h>.
+#if __has_include(<stdio_ext.h>)
+#include <stdio_ext.h>
+#define LESH_HAS_STDIO_EXT 1
+#else
+#define LESH_HAS_STDIO_EXT 0
+#endif
 
 namespace lesh::runtime {
 
@@ -2939,6 +2947,107 @@ builtin_report builtin_report_of(std::string_view name) noexcept {
 	return builtin_report::name;
 }
 
+namespace {
+
+// What one leshnici invocation noted - see note_broken_pipe. Plain statics: a
+// builtin runs on the shell's one thread, and the seam below resets them per
+// invocation, so the only reader is the invocation that wrote them.
+bool g_noted = false;
+const char* g_noted_words = nullptr;
+
+// What stdio still holds for a pipe nobody reads, thrown away with the error, or
+// the executor's flush after the builtin would write it again and
+// `drop_unwritable_output` add an `I/O error` no external utility prints.
+void discard_unwritten_output() noexcept {
+#if LESH_HAS_STDIO_EXT
+	__fpurge(stdout);
+#else
+	(void)::fpurge(stdout);
+#endif
+	std::clearerr(stdout);
+}
+
+// THE ONE GUARD (#233): every leshnici builtin ends on a dead pipe the way the
+// external it replaces ends, seen from the shell. An external dies of the
+// signal - 141, nothing said, and an enclosing `( )` carries on, as it does in
+// bash, zsh, dash and fish. An external that INHERITED an ignore - a user's
+// `trap '' PIPE`, or one the shell was started with - sees EPIPE instead and
+// exits `write_failure` with GNU's message; `ignore_reaches_command` is the same
+// predicate `become_command` hands the external its disposition by, so the two
+// cannot drift. A `trap 'cmd' PIPE` does not run: the exec'd utility has the
+// handler reset to the default and dies, so the shell never receives it.
+//
+// NOTHING PER WRITE AND NO SYSCALL PER CALL. The window is two stores to a
+// `sig_atomic_t`, inside which the shell's SIGPIPE handler only records (see
+// g_pipe_owned); a write that fails returns EPIPE and the utility notes it on
+// its failure path. The flush is the executor's own, moved inside the window so
+// a small output - all of it still in stdio when the utility returns - breaks
+// here and not after. Three ways to learn of it, all off the hot path:
+//
+//   - the utility noted EPIPE (its own write failed, or `tail -f` polled);
+//   - this flush failed with EPIPE (stdio kept the bytes);
+//   - stdout is in error and the handler fired (a write the utility does not
+//     check, which is `ls`'s whole output path, as it is GNU ls's).
+//
+// A SIGPIPE THE UTILITY DID NOT CAUSE - `kill -PIPE` landing inside the window -
+// is not this guard's to answer: it is the default action, delivered late, and
+// the shell dies of it here. Pending before the window began, under a user's
+// trap, it is left for the trap.
+[[nodiscard]] builtin_result run_extension(shell_state& state, const extension_builtin& one,
+                                           char** argv) {
+	const bool trap_pending = g_pending[SIGPIPE] != 0;
+	g_noted = false;
+	g_noted_words = nullptr;
+	g_pipe_caught = 0;
+	g_pipe_owned = 1;
+
+	builtin_result out = one.fn(state, argv);
+
+	bool broke = g_noted;
+	const char* words = g_noted_words;
+	if (!broke && std::fflush(stdout) != 0 && errno == EPIPE) {
+		broke = true;
+		words = "write error";
+	}
+	if (!broke && g_pipe_caught != 0 && std::ferror(stdout) != 0) {
+		broke = true;
+		words = "write error";
+	}
+	g_pipe_owned = 0;
+	if (!broke) {
+		if (g_pipe_caught != 0)
+			die_of_sigpipe();
+		return out;
+	}
+	g_pipe_caught = 0;
+	if (!trap_pending)
+		g_pending[SIGPIPE] = 0;  // a user handler's flag, set by this write
+	discard_unwritten_output();
+	if (state.signals().ignore_reaches_command(SIGPIPE)) {
+		out.status = one.write_failure;
+		if (words != nullptr)
+			report("%.*s: %s: %s", static_cast<int>(one.name.size()), one.name.data(), words,
+			       std::strerror(EPIPE));
+	} else {
+		out.status = 128 + SIGPIPE;
+	}
+	out.flow = control_flow::normal;
+	return out;
+}
+
+} // namespace
+
+void note_broken_pipe(const char* words) noexcept {
+	if (g_noted)
+		return;  // the first failure is the one the external would have died on
+	g_noted = true;
+	g_noted_words = words;
+}
+
+bool broken_pipe_noted() noexcept {
+	return g_noted;
+}
+
 bool try_run_builtin(shell_state& state, char** argv, builtin_result& out,
                      bool demoted) {
 	if (argv == nullptr || argv[0] == nullptr)
@@ -2978,7 +3087,7 @@ bool try_run_builtin(shell_state& state, char** argv, builtin_result& out,
 	// and the executor has already taken the function table out of the question
 	// before it got here.
 	if (const extension_builtin* found = find_extension(state, name); found != nullptr) {
-		out = found->fn(state, argv);
+		out = run_extension(state, *found, argv);
 		return true;
 	}
 	return false;
