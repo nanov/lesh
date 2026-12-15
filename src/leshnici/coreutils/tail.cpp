@@ -19,13 +19,24 @@
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <optional>
 #include <poll.h>
+#include <pthread.h>
 #include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
+
+// The buffer-discarding call is `__fpurge` on glibc and musl, `fpurge` on the
+// BSDs and macOS, which have no <stdio_ext.h>.
+#if __has_include(<stdio_ext.h>)
+#include <stdio_ext.h>
+#define LESH_TAIL_HAS_STDIO_EXT 1
+#else
+#define LESH_TAIL_HAS_STDIO_EXT 0
+#endif
 
 namespace lesh::leshnici::coreutils {
 
@@ -595,6 +606,84 @@ void record_open(followed& f, int fd, off_t size, const struct stat& st) noexcep
 	return ::poll(&one, 1, 0) > 0 && (one.revents & (POLLHUP | POLLERR)) != 0;
 }
 
+// A BROKEN PIPE ENDS THE FOLLOW THE WAY IT ENDS AN EXTERNAL TAIL, SEEN FROM THE
+// SHELL: status 141, and the shell carries on. An external tail dies of the
+// signal and its parent reads 128+SIGPIPE; this one runs inside the shell, so
+// the signal would take the shell with it - `( tail -f q; echo $? ) | head -1`
+// never reached its `echo`. bash, zsh, dash and fish with GNU tail all print
+// 141 there. The status is the whole of what is kept, so nothing is raised.
+//
+// IGNORED IS THE ONE DISPOSITION THAT CHANGES IT, because SIG_IGN is the one an
+// exec'd tail inherits: it then sees EPIPE, and coreutils' `die_pipe` exits 1
+// without a word. A `trap 'cmd' PIPE` is a handler, which exec resets to the
+// default, so the external tail is still killed - 141, and the trap does not run.
+// SA_SIGINFO is asked first because `sa_handler` is not meaningful under it.
+[[nodiscard]] int broken_pipe_status() noexcept {
+	struct sigaction now {};
+	const bool ignored = ::sigaction(SIGPIPE, nullptr, &now) == 0 &&
+	                     (now.sa_flags & SA_SIGINFO) == 0 && now.sa_handler == SIG_IGN;
+	return ignored ? 1 : 128 + SIGPIPE;
+}
+
+// What stdio still holds for a pipe nobody reads, thrown away, and the error
+// with it - or the executor's flush after the builtin would write it again, this
+// time with SIGPIPE delivered, and `drop_unwritable_output` would add an
+// `I/O error` no external tail ever prints.
+void discard_unwritten_output() noexcept {
+#if LESH_TAIL_HAS_STDIO_EXT
+	__fpurge(stdout);
+#else
+	(void)::fpurge(stdout);
+#endif
+	std::clearerr(stdout);
+}
+
+// SIGPIPE HELD OFF FOR ONE LOOK'S WRITES. With the default disposition the
+// kernel sends the signal on the failing `write` itself, before EPIPE is ever
+// returned, so the status above could not be reached without it. Blocked for the
+// calling thread only - a fiber is on this thread, and the scope never spans the
+// wait, where another one may run.
+//
+// THE SIGNAL THIS WRITE CAUSED IS TAKEN BACK before the mask is restored, or the
+// restore would deliver it. ONLY that one: a SIGPIPE already pending when the
+// look began (a `kill -PIPE`, or one the caller had blocked) is not this tail's
+// to swallow, and is left to be delivered as it would have been. `sigwait` and
+// not `sigtimedwait`, which macOS lacks - it cannot block, because it is only
+// called with the signal pending.
+class sigpipe_held {
+public:
+	sigpipe_held() noexcept {
+		sigemptyset(&_pipe);
+		sigaddset(&_pipe, SIGPIPE);
+		(void)::pthread_sigmask(SIG_BLOCK, &_pipe, &_before);
+		_already_pending = pending();
+	}
+	~sigpipe_held() {
+		if (_broke && !_already_pending && pending()) {
+			int taken = 0;
+			(void)::sigwait(&_pipe, &taken);
+		}
+		(void)::pthread_sigmask(SIG_SETMASK, &_before, nullptr);
+	}
+	sigpipe_held(const sigpipe_held&) = delete;
+	sigpipe_held& operator=(const sigpipe_held&) = delete;
+
+	// A write in this scope failed with EPIPE: the signal it raised is ours.
+	void broke() noexcept { _broke = true; }
+
+private:
+	[[nodiscard]] static bool pending() noexcept {
+		sigset_t now;
+		sigemptyset(&now);
+		return ::sigpending(&now) == 0 && sigismember(&now, SIGPIPE) == 1;
+	}
+
+	sigset_t _pipe;
+	sigset_t _before;
+	bool _already_pending = false;
+	bool _broke = false;
+};
+
 // tail.c's `recheck`: open the NAME again and decide what it is now. The
 // messages and their spacing are coreutils 9.12's, measured against gtail.
 void recheck(followed& f, const follow_plan& plan) {
@@ -665,9 +754,13 @@ void recheck(followed& f, const follow_plan& plan) {
 	}
 }
 
-// What a file has grown by, written. Answers the byte count, or -1 having
+// What `dump_remainder` answers for a write that found no reader: nothing is
+// reported, because an external tail would have died of the signal first.
+inline constexpr long long kBrokenPipe = -2;
+
+// What a file has grown by, written. Answers the byte count, -1 having
 // reported a read or write failure - both of which end the follow, as they end
-// coreutils'.
+// coreutils' - or kBrokenPipe.
 [[nodiscard]] long long dump_remainder(followed& f) {
 	long long total = 0;
 	char* const buffer = io_buffer();
@@ -684,6 +777,8 @@ void recheck(followed& f, const follow_plan& plan) {
 			return -1;
 		}
 		if (!write_all(buffer, static_cast<std::size_t>(got))) {
+			if (errno == EPIPE)
+				return kBrokenPipe;
 			runtime::report("tail: %s", std::strerror(errno));
 			return -1;
 		}
@@ -716,6 +811,15 @@ void recheck(followed& f, const follow_plan& plan) {
 		// is where the trap or the interactive default runs.
 		if (state.signals().pending(SIGINT))
 			return 128 + SIGINT;
+
+		// This look's writes, from the first byte to the flush; reset before the
+		// wait, which the hold must never span.
+		std::optional<sigpipe_held> held{std::in_place};
+		const auto broken_pipe = [&held]() noexcept {
+			held->broke();
+			discard_unwritten_output();
+			return broken_pipe_status();
+		};
 
 		bool any_input = false;
 		for (std::size_t i = 0; i < files.size(); ++i) {
@@ -764,8 +868,12 @@ void recheck(followed& f, const follow_plan& plan) {
 				last = i;
 			}
 			const long long bytes = dump_remainder(f);
+			if (bytes == kBrokenPipe)
+				return broken_pipe();
 			if (bytes < 0) {
-				std::fflush(stdout);
+				// Reported already; a reader gone as well must not outlive the hold.
+				if (std::fflush(stdout) != 0 && errno == EPIPE)
+					(void)broken_pipe();
 				return 1;
 			}
 			any_input = any_input || bytes != 0;
@@ -779,17 +887,18 @@ void recheck(followed& f, const follow_plan& plan) {
 		// FLUSHED EVERY LOOK: the executor flushes around a builtin, and this one
 		// does not return.
 		if (std::fflush(stdout) != 0) {
+			if (errno == EPIPE)
+				return broken_pipe();
 			runtime::report("tail: %s", std::strerror(errno));
 			return 1;
 		}
-		// THE READER GONE IS A BROKEN PIPE, ended the way a failed write would
-		// end it - which is tail.c's `die_pipe`: the signal, and status 1 for
-		// whoever ignores it. Asked every look, as tail.c asks it, so a follow
-		// whose file never grows still notices `head` has gone.
-		if (monitor_output && reader_gone()) {
-			(void)::raise(SIGPIPE);
-			return 1;
-		}
+		held.reset();
+		// THE READER GONE IS A BROKEN PIPE, ended the way a failed write ends it:
+		// tail.c's `die_pipe`, seen from the shell - see broken_pipe_status. Asked
+		// every look, as tail.c asks it, so a follow whose file never grows still
+		// notices `head` has gone.
+		if (monitor_output && reader_gone())
+			return broken_pipe_status();
 		if (any_input)
 			continue;
 		// ONCE THE WRITER IS GONE THE FILES ARE READ ONE MORE TIME, which is

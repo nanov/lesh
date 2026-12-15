@@ -4108,29 +4108,193 @@ TEST_F(LeshniciUtilitiesFollowTest, AGoneReaderEndsTheFollowBeforeItsFirstWaitWi
 	EXPECT_TRUE(host.intervals.empty()) << "the follow waited before it asked about its reader";
 }
 
-TEST_F(LeshniciUtilitiesFollowTest, AGoneReaderIsSigpipeWhenTheSignalIsNotIgnored) {
-	// THE DEFAULT DISPOSITION is coreutils' 141: `raise(SIGPIPE)` ends the
-	// process. In a child, because here the process is the test.
-	write_file("f", "a\n");
-	int ends[2] = {-1, -1};
-	ASSERT_EQ(::pipe(ends), 0);
-	std::fflush(nullptr);
-	const pid_t child = ::fork();
-	ASSERT_GE(child, 0);
-	if (child == 0) {
-		(void)::signal(SIGPIPE, SIG_DFL);
-		::close(ends[0]);
-		(void)::dup2(ends[1], STDOUT_FILENO);
-		::close(ends[1]);
-		const int status = run("tail -n 0 -f " + data_file("f") + " 2>/dev/null");
-		::_exit(status == 1 ? 3 : 4);  // reached only if the signal did not end it
+// A GONE READER IS STATUS 141 AND THE SHELL LIVES. An external tail dies of
+// SIGPIPE and its parent reads 141; the builtin runs inside the shell, so it
+// answers the status instead of taking the shell down with it. Each case runs
+// in a child, because with the default disposition a regression kills the
+// process - and here the process is the test. The child reports what `tail`
+// answered over a pipe of its own, and then writes to its dead stdout once
+// more: that write must still kill it, or tail left SIGPIPE blocked or taken.
+namespace {
+
+enum class reader_leaves { before_the_follow, between_looks };
+
+struct gone_reader_report {
+	int status = -1;       // what `tail -f` answered; -1 if the child never said
+	bool pending = false;  // SIGPIPE pending once it had returned
+	bool blocked = false;  // SIGPIPE blocked once it had returned
+	int looks = -1;        // waits the follow made
+	std::string err;
+	int death = 0;         // the signal that then ended the child, 0 if none
+};
+
+class LeshniciUtilitiesGoneReaderTest : public LeshniciUtilitiesFollowTest {
+protected:
+	gone_reader_report follow_into_gone_reader(reader_leaves when,
+	                                           const std::function<void()>& before = {}) {
+		write_file("f", "a\n");
+		const std::string err = scratch.file("gone_reader_err.txt");
+		int report[2] = {-1, -1};
+		EXPECT_EQ(::pipe(report), 0);
+		std::fflush(nullptr);
+		const pid_t child = ::fork();
+		EXPECT_GE(child, 0);
+		if (child == 0) {
+			::close(report[0]);
+			(void)::signal(SIGPIPE, SIG_DFL);
+			if (before)
+				before();
+			int ends[2] = {-1, -1};
+			if (::pipe(ends) != 0)
+				::_exit(90);
+			if (when == reader_leaves::before_the_follow)
+				::close(ends[0]);
+			else
+				// After the first look has flushed and asked, before the second
+				// writes: what ends the follow is the failed write.
+				host.steps = {[&] {
+					::close(ends[0]);
+					append("f", "b\n");
+				}};
+			(void)::dup2(ends[1], STDOUT_FILENO);
+			::close(ends[1]);
+			// The `: ;` is a command boundary inside the redirection, where a
+			// trap the follow left pending would run and be seen.
+			(void)run("{ tail -n 0 -f " + data_file("f") + "; s=$?; : ; } 2>" + err);
+			const int status = run("(exit $s)");
+			sigset_t pending;
+			sigemptyset(&pending);
+			(void)::sigpending(&pending);
+			sigset_t mask;
+			sigemptyset(&mask);
+			(void)::pthread_sigmask(SIG_BLOCK, nullptr, &mask);
+			const unsigned char said[4] = {
+				static_cast<unsigned char>(status),
+				static_cast<unsigned char>(sigismember(&pending, SIGPIPE) == 1),
+				static_cast<unsigned char>(sigismember(&mask, SIGPIPE) == 1),
+				static_cast<unsigned char>(host.intervals.size())};
+			(void)!::write(report[1], said, sizeof said);
+			::close(report[1]);
+			// THE NEXT WRITER: it must die the ordinary way.
+			(void)!::write(STDOUT_FILENO, "x", 1);
+			sigset_t pipe_only;
+			sigemptyset(&pipe_only);
+			sigaddset(&pipe_only, SIGPIPE);
+			(void)::pthread_sigmask(SIG_UNBLOCK, &pipe_only, nullptr);
+			::_exit(0);
+		}
+		::close(report[1]);
+		gone_reader_report r;
+		unsigned char said[4] = {};
+		if (::read(report[0], said, sizeof said) == static_cast<ssize_t>(sizeof said)) {
+			r.status = said[0];
+			r.pending = said[1] != 0;
+			r.blocked = said[2] != 0;
+			r.looks = said[3];
+		}
+		::close(report[0]);
+		int wait_status = 0;
+		EXPECT_EQ(::waitpid(child, &wait_status, 0), child);
+		if (WIFSIGNALED(wait_status))
+			r.death = WTERMSIG(wait_status);
+		r.err = without_locations(slurp(err));
+		return r;
 	}
-	::close(ends[0]);
-	::close(ends[1]);
-	int status = 0;
-	ASSERT_EQ(::waitpid(child, &status, 0), child);
-	ASSERT_TRUE(WIFSIGNALED(status)) << "exited " << WEXITSTATUS(status);
-	EXPECT_EQ(WTERMSIG(status), SIGPIPE);
+};
+
+// THE REAL BINARY, where the defect was seen.
+std::string lesh_output(const std::string& dir, const std::string& script) {
+	const std::string command =
+		"cd '" + dir + "' && '" LESH_BINARY "' -c '" + script + "' 2>&1";
+	FILE* const pipe = ::popen(command.c_str(), "r");
+	std::string got;
+	if (pipe == nullptr)
+		return got;
+	char buffer[256];
+	for (std::size_t n = 0; (n = std::fread(buffer, 1, sizeof buffer, pipe)) > 0;)
+		got.append(buffer, n);
+	(void)::pclose(pipe);
+	return got;
+}
+
+} // namespace
+
+TEST_F(LeshniciUtilitiesGoneReaderTest, SeenByThePollItIs141AndTheShellLives) {
+	const gone_reader_report r = follow_into_gone_reader(reader_leaves::before_the_follow);
+	EXPECT_EQ(r.status, 141) << "-1 is the shell killed by the signal";
+	EXPECT_EQ(r.looks, 0) << "the follow waited before it asked about its reader";
+	EXPECT_EQ(r.err, "");
+	EXPECT_FALSE(r.pending);
+	EXPECT_FALSE(r.blocked);
+	EXPECT_EQ(r.death, SIGPIPE) << "the next writer to a dead pipe did not die of it";
+}
+
+TEST_F(LeshniciUtilitiesGoneReaderTest, SeenByAFailedWriteItIs141AndTheShellLives) {
+	const gone_reader_report r = follow_into_gone_reader(reader_leaves::between_looks);
+	EXPECT_EQ(r.status, 141) << "-1 is the shell killed by the signal";
+	EXPECT_EQ(r.looks, 1);
+	EXPECT_EQ(r.err, "") << "an external tail dies of the signal without a word";
+	EXPECT_FALSE(r.pending) << "the signal the write raised was left to be delivered";
+	EXPECT_FALSE(r.blocked) << "SIGPIPE was left blocked";
+	EXPECT_EQ(r.death, SIGPIPE) << "the next writer to a dead pipe did not die of it";
+}
+
+TEST_F(LeshniciUtilitiesGoneReaderTest, IgnoredItIsStatusOneOnBothPaths) {
+	const auto ignore = [] { (void)::signal(SIGPIPE, SIG_IGN); };
+	for (const reader_leaves when :
+	     {reader_leaves::before_the_follow, reader_leaves::between_looks}) {
+		const gone_reader_report r = follow_into_gone_reader(when, ignore);
+		EXPECT_EQ(r.status, 1) << static_cast<int>(when);
+		EXPECT_EQ(r.err, "") << static_cast<int>(when);
+		EXPECT_FALSE(r.pending) << static_cast<int>(when);
+		EXPECT_EQ(r.death, 0) << static_cast<int>(when);
+	}
+}
+
+TEST_F(LeshniciUtilitiesGoneReaderTest, ATrapOnPipeDoesNotRunForTailsOwnBrokenPipe) {
+	// An exec'd tail has the trap reset to the default and is killed: 141, and
+	// the parent's trap does not fire for a signal it never received.
+	const auto trap = [&] { (void)run("trap 'echo TRAPPED >&2' PIPE"); };
+	for (const reader_leaves when :
+	     {reader_leaves::before_the_follow, reader_leaves::between_looks}) {
+		const gone_reader_report r = follow_into_gone_reader(when, trap);
+		EXPECT_EQ(r.status, 141) << static_cast<int>(when);
+		EXPECT_EQ(r.err, "") << static_cast<int>(when);
+	}
+}
+
+TEST_F(LeshniciUtilitiesGoneReaderTest, ASigpipeAlreadyPendingIsNotSwallowed) {
+	// Blocked and pending before the follow begins - not this tail's to take.
+	const auto pending_already = [] {
+		sigset_t pipe_only;
+		sigemptyset(&pipe_only);
+		sigaddset(&pipe_only, SIGPIPE);
+		(void)::pthread_sigmask(SIG_BLOCK, &pipe_only, nullptr);
+		(void)::raise(SIGPIPE);
+	};
+	const gone_reader_report r =
+		follow_into_gone_reader(reader_leaves::between_looks, pending_already);
+	EXPECT_EQ(r.status, 141);
+	EXPECT_TRUE(r.pending) << "a SIGPIPE pending before the write was swallowed";
+	EXPECT_TRUE(r.blocked) << "the caller's mask was not restored";
+	EXPECT_EQ(r.death, SIGPIPE) << "unblocked, the pending signal must still be delivered";
+}
+
+TEST_F(LeshniciUtilitiesGoneReaderTest, TheSubshellCarriesOnWithStatus141) {
+	write_file("q", "a\n");
+	EXPECT_EQ(lesh_output(data, "set -o leshnici; "
+	                            "( tail -f -s 0.05 q; echo \"after st=$?\" >&2 ) | head -1"),
+	          "a\nafter st=141\n");
+	EXPECT_EQ(lesh_output(data, "set -o leshnici; trap \"\" PIPE; "
+	                            "( tail -f -s 0.05 q; echo \"after st=$?\" >&2 ) | head -1"),
+	          "a\nafter st=1\n");
+}
+
+TEST_F(LeshniciUtilitiesGoneReaderTest, PipefailStillReports141) {
+	write_file("q", "a\n");
+	EXPECT_EQ(lesh_output(data, "set -o leshnici; set -o pipefail; "
+	                            "tail -f -s 0.05 q | head -1; echo \"st=$?\""),
+	          "a\nst=141\n");
 }
 
 TEST_F(LeshniciUtilitiesFollowTest, ALiveReaderKeepsTheFollowGoingAndLosesNothing) {
