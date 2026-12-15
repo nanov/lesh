@@ -228,7 +228,7 @@ using effect = std::variant<render_request, worker_request, spawn_request, line_
 // so the count is bounded by what a binding chooses to inject, which is user
 // code. `inline_vector` spills to the heap there instead of dropping an effect
 // (which could lose a `line_accepted`) or asserting (which would make a legal
-// script a crash). `AllocationTest.AKeystrokeStepCostsNoHeapBeyondUndo` is the
+// script a crash). `AllocationTest.AKeystrokeStepCostsNoHeap` is the
 // pin on the ordinary case.
 using effects = inline_vector<effect, 8>;
 

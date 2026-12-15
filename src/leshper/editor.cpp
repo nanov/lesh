@@ -377,20 +377,16 @@ void apply_edit(state& current, position from, position to, std::string_view wit
 	if (end < begin)
 		end = begin;
 
-	edit_record edit;
-	edit.at = from;
-	edit.removed = std::string(current.buffer.slice(from, to));
-	edit.inserted = std::string(with);
-	edit.cursor_before = current.cursor;
-	edit.anchor_before = current.selection_anchor();
-	edit.selection_active_before = current.selection_active();
+	// Both texts go into the history's arena BEFORE the replace: the removed
+	// slice is a view into the bytes about to be overwritten (#173).
+	current.undo.stage(from, current.buffer.slice(from, to), with);
+	const edit_sides before{current.cursor, current.selection_anchor(),
+	                        current.selection_active()};
 	const position landed = current.buffer.replace(from, to, with);
 	current.cursor = cursor_after != nullptr ? *cursor_after : landed;
-	edit.cursor_after = current.cursor;
 	adjust_anchor_for_edit(current, begin, end, with.size());
-	edit.anchor_after = current.selection_anchor();
-	edit.selection_active_after = current.selection_active();
-	current.undo.record(std::move(edit));
+	current.undo.commit(before, edit_sides{current.cursor, current.selection_anchor(),
+	                                       current.selection_active()});
 	current.gen.bump();
 }
 

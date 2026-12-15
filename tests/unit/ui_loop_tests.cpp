@@ -835,6 +835,67 @@ TEST(UiLoopShell, AcceptCallsExecuteOnThisThreadBeforeTheTurnReturns) {
 	EXPECT_FALSE(result.exiting);
 }
 
+namespace {
+
+int32_t cancelling_action(lesh_editor* editor, const lesh_invocation*, void*) {
+	return lesh_cancel_line(editor);
+}
+
+} // namespace
+
+TEST(UiLoopShell, UndoNeverReachesBackPastAnAcceptOrACancel) {
+	// F-1 as amended by #173: undo is unlimited WITHIN a line, and the line
+	// boundary resets it - zsh beeps at Ctrl-_ on a fresh prompt, readline frees
+	// its undo list at accept. Before #173 the history outlived the line, and
+	// Ctrl-_ on a fresh prompt put the command that had just run back.
+	fake_tty tty;
+	fake_shell shell;
+	event_loop loop{tty.fds(), pipe_options()};
+	loop.attach_shell(shell);
+	loop.enter_read();
+
+	editing_context& context = context_of(loop.editor());
+	ASSERT_EQ(lesh_action_register(&context.actions(), "ask_accept", &accepting_action, nullptr),
+	          LESH_OK);
+	ASSERT_EQ(lesh_action_register(&context.actions(), "ask_cancel", &cancelling_action, nullptr),
+	          LESH_OK);
+	keymap* map = context.keymaps().find(keymap_registry::emacs);
+	ASSERT_NE(map, nullptr);
+	std::string accept_key;
+	std::string cancel_key;
+	ASSERT_TRUE(parse_key_notation("<C-a>", accept_key));
+	ASSERT_TRUE(parse_key_notation("<C-g>", cancel_key));
+	map->bind(accept_key, "ask_accept");
+	map->bind(cancel_key, "ask_cancel");
+
+	// Accept, then Ctrl-_ (the emacs `undo`): nothing comes back.
+	tty.type("echo hi\x01");
+	loop.turn(50);
+	ASSERT_EQ(shell.executed, "echo hi");
+	ASSERT_EQ(buffer_of(loop), "");
+	EXPECT_FALSE(loop.editor().undo.can_undo());
+	tty.type("\x1f");
+	loop.turn(50);
+	EXPECT_EQ(buffer_of(loop), "") << "undo reached back into an accepted line";
+
+	// Undo still works within the new line.
+	tty.type("ls");
+	loop.turn(50);
+	tty.type("\x1f");
+	loop.turn(50);
+	EXPECT_EQ(buffer_of(loop), "");
+
+	// Cancel, then Ctrl-_: nothing comes back either.
+	tty.type("abc\x07");
+	loop.turn(50);
+	ASSERT_EQ(buffer_of(loop), "");
+	EXPECT_FALSE(loop.editor().undo.can_undo());
+	tty.type("\x1f");
+	loop.turn(50);
+	EXPECT_EQ(buffer_of(loop), "") << "undo reached back into a cancelled line";
+	EXPECT_FALSE(loop.editor().undo.can_redo());
+}
+
 TEST(UiLoopShell, APortCallIsSynchronousFromTheActionsPointOfView) {
 	// #92's contract, and the implementation change #92 predicted, twice: ADR-0009
 	// made it a cross-thread round trip, #201 made it a call. The action blocks

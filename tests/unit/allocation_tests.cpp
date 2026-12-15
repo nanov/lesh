@@ -374,11 +374,11 @@ TEST_F(AllocationTest, AWarmIdleLoopTurnCostsNoHeap) {
 	// all members with capacity taken in the constructor, and this is what says
 	// so.
 	//
-	// It measures THE LOOP, not the editor. A keystroke turn that INSERTS still
-	// allocates, and for one reason now rather than two: `apply_edit` records an
-	// undo entry, which owns the replaced and inserted text (#173). The other
-	// reason - `step` returning `effects` by value as a `std::vector` - is gone;
-	// `AKeystrokeStepCostsNoHeapBeyondUndo` below is the number that replaced it.
+	// It measures THE LOOP, not the editor. The editor's two former per-keystroke
+	// costs are gone and each has its own number below: `step` returning
+	// `effects` by value as a `std::vector` (`AKeystrokeStepCostsNoHeap`), and
+	// `apply_edit`'s undo entry owning its texts in fresh allocations
+	// (`ATypedCharacterCostsTheEditorNoHeap`, #173).
 	loop_over_a_pipe driven;
 	for (int i = 0; i < 4; ++i)
 		driven.loop().turn(0);
@@ -515,17 +515,18 @@ TEST_F(AllocationTest, AWarmShellReactorRoundCostsNoHeap) {
 
 // --- The keystroke path (the reorg cleanup) --------------------------------
 
-TEST_F(AllocationTest, AKeystrokeStepCostsNoHeapBeyondUndo) {
+TEST_F(AllocationTest, AKeystrokeStepCostsNoHeap) {
 	// `effects` USED TO BE A `std::vector`, and `step` returns it BY VALUE. So
 	// every key pressed cost one malloc and one free for a list that is almost
 	// always two elements long. It is `inline_vector<effect, 8>` now - eight
 	// being four per dispatch times the two dispatches an operator-pending verb
 	// takes - and this is the number that says so.
 	//
-	// A CURSOR MOTION AND NOT AN INSERT. An insertion still allocates, and not
-	// for the effect channel: `apply_edit` records an undo entry, which owns the
-	// replaced and inserted text. That is #173's, and folding it in here would
-	// make this test unable to fail for the reason it exists.
+	// A CURSOR MOTION AND NOT AN INSERT. An insertion is warm only once the
+	// undo history's storage has seen a line as long, which is a warm-up of its
+	// own; `ATypedCharacterCostsTheEditorNoHeap` below owns that number (#173),
+	// and folding it in here would make this test fail for a reason it does not
+	// exist for.
 	//
 	// The line is long enough that the motions have somewhere to go, and the pair
 	// of them returns the cursor to where it started, so the hundred rounds below
@@ -556,6 +557,51 @@ TEST_F(AllocationTest, AKeystrokeStepCostsNoHeapBeyondUndo) {
 	EXPECT_EQ(counted, 0u) << "a cursor-motion keystroke reached the heap";
 }
 
+TEST_F(AllocationTest, ATypedCharacterCostsTheEditorNoHeap) {
+	// #173. Every key that types recorded an undo entry, and the entry cost the
+	// heap three ways: the first key of a run allocated its step's own
+	// `std::vector` of records (and grew the step vector), and every coalesced
+	// key after it appended to the record's own `std::string`, which reallocated
+	// each time it outgrew its capacity. Nothing of it was ever reused, because
+	// the history outlived the line.
+	//
+	// The history is flat now - one text arena, one record vector, one vector of
+	// step boundaries - and the loop resets it at accept, keeping the storage.
+	// So the WHOLE run is measured, first key included: after a few lines of the
+	// same length, typing one more costs nothing.
+	//
+	// THE LINE IS LONGER THAN A SHORT STRING (libc++ keeps 22 bytes inside the
+	// object), so a zero means capacity was reused rather than never needed.
+	using namespace lesh::leshper;
+	log::shutdown();
+
+	state s;
+	const std::string line = "git log --oneline --graph --decorate --all | head -40";
+	const auto type_line = [&] {
+		for (const char c : line)
+			(void)step(s, key_event::of(static_cast<char32_t>(c)));
+	};
+	// What `accept_current_line` does to the editor.
+	const auto accept = [&] {
+		apply_edit(s, position{}, s.buffer.end_position(), "");
+		s.undo.reset();
+	};
+
+	for (int i = 0; i < 4; ++i) {
+		type_line();
+		accept();
+	}
+
+	const size_t counted = mallocs_during([&] { type_line(); });
+	EXPECT_EQ(counted, 0u) << "typing a line on a warm editor reached the heap";
+	EXPECT_EQ(std::string{s.buffer.text()}, line);
+	EXPECT_EQ(s.undo.step_count(), 1u) << "the run was recorded, and as one step";
+
+	// And the accept that follows is warm too: it records the clear into the
+	// same arena before resetting it.
+	EXPECT_EQ(mallocs_during([&] { accept(); }), 0u) << "the accept reached the heap";
+}
+
 // --- The fan-out (#202, where the submit path was) -------------------------
 
 namespace {
@@ -578,7 +624,7 @@ TEST_F(AllocationTest, TwoReactorFibersAddNothingToWhatAKeystrokeAlreadyCost) {
 	// branch. Asserting zero here would fail for a reason that has nothing to do
 	// with fibers and would hide the number that does. The isolated compute is
 	// pinned at zero separately by `AWarmShellReactorRoundCostsNoHeap`, and the
-	// editor's own half by `AKeystrokeStepCostsNoHeapBeyondUndo`; this is the
+	// editor's own half by `AKeystrokeStepCostsNoHeap`; this is the
 	// channel between them, and its contribution is what this measures.
 	//
 	// EACH HALF OF THAT ZERO WAS SEPARATELY WORTH A MALLOC PER KEYSTROKE, and each
@@ -596,8 +642,8 @@ TEST_F(AllocationTest, TwoReactorFibersAddNothingToWhatAKeystrokeAlreadyCost) {
 	//     copied, so the storage cycles both ways.
 	//
 	// A CURSOR MOTION AND NOT AN INSERT, for the reason
-	// `AKeystrokeStepCostsNoHeapBeyondUndo` gives: an insertion records an undo
-	// entry, which owns the replaced and inserted text. So the key is Ctrl-B -
+	// `AKeystrokeStepCostsNoHeap` gives: an insertion's cost depends on how
+	// warm the undo history is, which is not this channel's. So the key is Ctrl-B -
 	// `backward_char`, one byte, no escape sequence to disambiguate - the cursor is
 	// put back by assignment between rounds (two integers), and the reactors are
 	// registered for `cursor_moved`.
