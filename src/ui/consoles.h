@@ -1,0 +1,130 @@
+#pragma once
+
+// The runtime's consoles, implemented over the editor (#118, #134, #186).
+//
+// `lesh_runtime` declares what a builtin or a variable lookup needs to SAY to
+// the line editor (runtime/builtins.h) and links nothing above itself; this is
+// the side that links both and says it. `prompt_console`'s implementation stays
+// in session.cpp beside the engine it fronts - it crosses the runtime/ui line,
+// not the ui/editor one.
+//
+// IN A HEADER since #186 rather than in session.cpp's anonymous namespace, so
+// the `bind` tests drive THIS class instead of a copy of it: the copy they kept
+// could not grow `-x` without becoming a second implementation of it.
+
+#include "leshper/abi.h"
+#include "runtime/builtins.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace lesh::leshper {
+class editing_context;
+}
+
+namespace lesh::ui {
+
+// `bind`, from the other side of the link boundary.
+//
+// `bind -x KEYS FUNCTION` (#186) registers one ACTION per function, through
+// `lesh_action_register` like every other action, and binds KEYS to it. The
+// action's body is one call - `lesh_run_shell_function` - so what a key bound
+// with `-x` does is raise the `run_shell_function` effect, and the host does
+// the rest. Its name is derived from the function's (`atuin-search` becomes
+// `function_atuin_search`) because action names are snake_case and function
+// names need not be; `function_of` maps it back, which is how `bind` lists the
+// binding as `-x KEYS FUNCTION`.
+class leshper_binding_console final : public runtime::binding_console {
+public:
+	explicit leshper_binding_console(leshper::editing_context& context) noexcept
+		: _context(&context) {}
+
+	void keymap_names(std::vector<std::string>& into) const override;
+	outcome create_keymap(std::string_view name, std::string_view from) override;
+	outcome bind_key(std::string_view name, std::string_view notation,
+	                 std::string_view action) override;
+	outcome lookup_key(std::string_view name, std::string_view notation,
+	                   std::string& action_out) const override;
+	outcome list_bindings(
+		std::string_view name,
+		std::vector<std::pair<std::string, std::string>>& into) const override;
+	outcome bind_function(std::string_view name, std::string_view notation,
+	                      std::string_view function) override;
+	[[nodiscard]] bool function_of(std::string_view action,
+	                               std::string& function_out) const override;
+
+private:
+	// One per function ever bound, and the action's userdata: a deque so the
+	// address the registry holds never moves.
+	struct bound_function {
+		std::string function;
+		std::string action;
+	};
+
+	[[nodiscard]] const bound_function* record_for_action(std::string_view action) const;
+	// The record for `function`, registering its action on first use.
+	[[nodiscard]] const bound_function* record_for_function(std::string_view function);
+
+	static std::int32_t run_bound(lesh_editor* editor, const lesh_invocation* how,
+	                              void* record);
+
+	leshper::editing_context* _context;
+	std::deque<bound_function> _functions;
+};
+
+// The line being edited, as `$BUFFER`, `$LBUFFER`, `$RBUFFER` and `$CURSOR`
+// (#186), for the length of one bound function.
+//
+// A SNAPSHOT AND A WORKING COPY, NOT A WINDOW ONTO THE EDITOR. `begin` takes the
+// line and the cursor the user left when they pressed the key; reads answer from
+// the copy and writes change it, so a function that assigns `LBUFFER` and then
+// reads `BUFFER` sees its own write, as it does in zsh. Nothing reaches the
+// editor until `end`, which hands back the copy if anything was written - and
+// the loop applies it as ONE `set_buffer`. The editor's own state is never read
+// or written from the shell's side of the boundary.
+//
+// THE SEMANTICS ARE ZSH'S, measured against zsh 5.9 (`zle -N` widgets):
+//   - `CURSOR` counts characters (code points), not bytes, and clamps into
+//     `[0, ${#BUFFER}]` in characters.
+//   - `BUFFER=x` keeps the cursor at the same character offset, clamped to the
+//     end of the new text.
+//   - `LBUFFER=x` replaces the text before the cursor and leaves the cursor at
+//     the end of the new left part; `RBUFFER=x` replaces the rest and leaves the
+//     cursor where it was.
+// ONE DIVERGENCE, and it is the editor's invariant rather than a choice: zsh
+// lets `CURSOR` fall between a base letter and its combining mark; lesh's
+// cursor never splits a grapheme cluster (F-3), so a write that lands inside
+// one snaps back to its start - and a read after it says so.
+//
+// FORKS INHERIT IT AS MEMORY. A `$( )` inside the function reads the snapshot
+// like any variable, and a write made in a subshell dies with it, like any
+// variable.
+class buffer_console final : public runtime::editor_console {
+public:
+	// The function starts: `cursor` is a byte offset into `text`.
+	void begin(std::string_view text, std::size_t cursor);
+	// The function returned. True when it wrote anything, with the result in
+	// `text_out` and `cursor_out` (a byte offset); either way the window closes.
+	[[nodiscard]] bool end(std::string& text_out, std::size_t& cursor_out);
+
+	[[nodiscard]] bool editing() const noexcept override { return _editing; }
+	bool read(variable which, std::string_view& out) override;
+	outcome write(variable which, std::string_view value) override;
+
+private:
+	void set_cursor_bytes(std::size_t at) noexcept;
+
+	std::string _text;
+	std::string _scratch;   // a write's new text, built before it replaces `_text`
+	std::string _digits;    // CURSOR's value, as text
+	std::size_t _cursor = 0;
+	bool _editing = false;
+	bool _written = false;
+};
+
+} // namespace lesh::ui

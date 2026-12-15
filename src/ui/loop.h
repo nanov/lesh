@@ -94,6 +94,7 @@
 #include "fiber/scheduler.h"
 #include "fiber/slot.h"
 #include "runtime/cooperation.h"
+#include "ui/consoles.h"
 #include "ui/reactor_call.h"
 #include "ui/shell_knowledge.h"
 #include "ui/shell_side.h"
@@ -741,6 +742,20 @@ public:
 	// because a trap body may fork. A no-op with no shell attached.
 	void finish_cancelled_line();
 
+	// `bind -x` (#186): the `run_shell_function` effect, performed. The accept
+	// path with a different call in the middle - the frame is erased, the
+	// editor quiesced, the function run through `run_the_line` (so on the
+	// execution fiber, or inline under `LESH_EXECUTION=inline`, exactly as a line
+	// would be), and the editor resumed. What the function wrote to `$BUFFER` and
+	// friends comes back as ONE `set_buffer` event for `step`, and the line is
+	// repainted in full whether it wrote anything or not.
+	void run_bound_function(const leshper::run_shell_function& request);
+
+	// The console `$BUFFER`, `$LBUFFER`, `$RBUFFER` and `$CURSOR` resolve
+	// through (#186). The session installs it on `shell_state`; it is open only
+	// while `run_bound_function` is running one.
+	[[nodiscard]] buffer_console& editor_console() noexcept { return _editor_console; }
+
 	// #92's port, from the loop's side: call `shell_side::port_call` and answer
 	// what it said. The action sees a synchronous call because it IS one; the
 	// terminal keeps the EDITOR's modes throughout (fish #7770 - an action's shell
@@ -957,7 +972,12 @@ private:
 	// The two ways to run an accepted line, and the ONE place the choice is made.
 	// `accept_current_line` and `finish_cancelled_line` both call this and neither
 	// knows which it got.
-	std::int32_t run_the_line(std::string_view line);
+	//
+	// AND A BOUND FUNCTION (#186): `as_function` sends `line` as a function's
+	// name, for `shell_side::run_function` instead of `execute`. One door, so a
+	// key bound with `bind -x` cannot run its function any other way than an
+	// accepted line runs.
+	std::int32_t run_the_line(std::string_view line, bool as_function = false);
 	// THE FIBER BODY: `for(;;){ line = inbox.recv(); done.send(shell.execute(line)); }`.
 	// A static member for the reason `reactor_body` is one: `fiber::entry_fn` is a
 	// plain function pointer and a `void*`.
@@ -1176,6 +1196,9 @@ private:
 	std::uint64_t _signals_drained = 0;
 	std::string _out;
 	std::string _accepted;
+	// `bind -x` (#186): the console and what a function left in it.
+	buffer_console _editor_console;
+	std::string _function_text;
 	leshper::effects _carried;         // what the registry queued, taken per turn
 
 	// THE REACTOR TABLE, FLATTENED. `registry::reactors` is a red-black tree keyed
@@ -1274,7 +1297,14 @@ private:
 	// owns what it carries - which is ADR-0007's rule and what `slot` is for.
 	// `done` carries the status back, and the host takes it with `try_recv`
 	// because the host cannot park.
-	fiber::slot<std::string> _exec_inbox{_sched};
+	//
+	// A REQUEST AND NOT A BARE LINE since #186: the same fiber runs a `bind -x`
+	// function, and `function` is which verb of the shell side it calls.
+	struct execution_request {
+		std::string text;
+		bool function = false;
+	};
+	fiber::slot<execution_request> _exec_inbox{_sched};
 	fiber::slot<std::int32_t> _exec_done{_sched};
 	// WHO IS WAITING FOR WHAT. Pointers into the awaiting fibers' own frames - see
 	// `awaiter` - in a fixed array, because both verbs are reached through a

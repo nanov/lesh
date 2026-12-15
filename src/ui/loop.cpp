@@ -1296,6 +1296,10 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				_exit_status = std::get<leshper::end_of_file>(one).status;
 				break;
 
+			case effect_index<leshper::run_shell_function>:
+				run_bound_function(std::get<leshper::run_shell_function>(one));
+				break;
+
 			case effect_index<leshper::recursive_edit_request>:
 				// F-18's recovery shape. Nothing in v1 nests reads, and inventing
 				// half of it here would be building the thing its ticket must.
@@ -2096,6 +2100,61 @@ void event_loop::finish_cancelled_line() {
 		_exiting = true;
 }
 
+void event_loop::run_bound_function(const leshper::run_shell_function& request) {
+	if (_shell == nullptr)
+		return;
+
+	// THE FRAME GOES FIRST. A function that draws a TUI or prints a line is
+	// writing where the prompt was, and the prompt comes back below whatever it
+	// left - so there is nothing on screen to keep, and a frame left standing
+	// would be a dead copy of the line above the live one. zsh's `zle -I` is the
+	// same idea, which a zsh widget has to remember to call; here it is the
+	// host's job. Up to the frame's top row, then erase to the end of the screen.
+	if (_have_previous && _fds.output >= 0) {
+		const replaced_frame frame = frame_top_above_cursor();
+		std::string erase{"\r"};
+		if (frame.top.row > 0) {
+			erase += "\x1b[";
+			erase += std::to_string(frame.top.row);
+			erase += 'A';
+		}
+		erase += "\x1b[J";
+		write_all(_fds.output, erase);
+	}
+	_have_previous = false;
+
+	// THE ACCEPT PATH'S ORDER, for the accept path's reason: the function may
+	// fork, so the emitters are parked and the terminal handed back first.
+	quiesce();
+	assert_quiesced();
+
+	// The window `$BUFFER` and friends mean something in: exactly the call.
+	_editor_console.begin(_state.buffer.text(), _state.cursor.byte_offset());
+	(void)run_the_line(request.name, true);
+	std::size_t cursor = 0;
+	const bool written = _editor_console.end(_function_text, cursor);
+
+	// THE SAME QUESTION `accept_current_line` ASKS: the function may have run
+	// `exit`, and the poll may have failed while it ran.
+	const bool ending = _stopping || _exiting;
+	resume_after_execution();
+	if (ending) {
+		_exiting = true;
+		return;
+	}
+
+	// AN EVENT, FOR `step`, and not an edit made here. The buffer is the
+	// editor's, and `step` is the one place it changes - so the writes land as
+	// one mutation through the path every other input takes, and the turn's walk
+	// picks it up after this effect. The generation is the one the function ran
+	// against; `step` drops the answer if the buffer has moved since.
+	if (written)
+		_events.push_back(
+			leshper::set_buffer{request.computed_against, std::move(_function_text), cursor});
+	// `resume_after_execution` asked for the full repaint already: the screen is
+	// whatever the function left.
+}
+
 // ---------------------------------------------------------------------------
 // Running a line: the execution fiber, or the host's own stack (#208)
 // ---------------------------------------------------------------------------
@@ -2129,7 +2188,7 @@ void event_loop::execution_body(fiber::scheduler& on, void* userdata) {
 	// sole resumer and every yield inside `execute` - which is what a foreground
 	// wait's park is - comes back to `turn`.
 	for (;;) {
-		const std::string line = me._exec_inbox.recv();
+		const execution_request request = me._exec_inbox.recv();
 		std::int32_t status = 0;
 		if (me._shell != nullptr) {
 			// ADR-0009's one writer, ANNOUNCED (#151): this is where a `PATH=`
@@ -2139,13 +2198,14 @@ void event_loop::execution_body(fiber::scheduler& on, void* userdata) {
 			// is exactly right: the shell IS writing for the whole of it, and the
 			// emitters that would read through the adapter are a parked group.
 			const shell_executing_flag::scope executing{*me._executing};
-			status = me._shell->execute(line);
+			status = request.function ? me._shell->run_function(request.text)
+			                          : me._shell->execute(request.text);
 		}
 		me._exec_done.send(status);
 	}
 }
 
-std::int32_t event_loop::run_the_line(std::string_view line) {
+std::int32_t event_loop::run_the_line(std::string_view line, bool as_function) {
 	if (_options.execution == execution_mode::inline_) {
 		// THE DIRECT CALL, KEPT FIRST-CLASS. `execute` runs on this stack,
 		// `scheduler::current()` is null throughout, and every `wait_child` under
@@ -2153,7 +2213,7 @@ std::int32_t event_loop::run_the_line(std::string_view line) {
 		// ticket, and the honest fallback if a fiber stack ever turns out to be
 		// the wrong place to fork from.
 		const shell_executing_flag::scope executing{*_executing};
-		return _shell->execute(line);
+		return as_function ? _shell->run_function(line) : _shell->execute(line);
 	}
 
 	// SPAWNED ON THE FIRST LINE AND NEVER AGAIN. A loop that never accepts one -
@@ -2171,7 +2231,7 @@ std::int32_t event_loop::run_the_line(std::string_view line) {
 	// `accept_current_line`, which is a rule nothing wrote down and `vared`'s
 	// nested read will break. One copy per accepted line is human frequency and
 	// buys a message that owns its bytes.
-	_exec_inbox.send(std::string{line});
+	_exec_inbox.send(execution_request{std::string{line}, as_function});
 
 	// AND THE HOST KEEPS TURNING. This is the whole of what the ticket buys: the
 	// signal topic and the watch are polled, the execution fiber gets its slices,

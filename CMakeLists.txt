@@ -372,6 +372,8 @@ set_source_files_properties(src/fiber/minicoro.cpp PROPERTIES COMPILE_OPTIONS "-
 add_library(lesh_ui STATIC
 	src/ui/completion.cpp
 	src/ui/completion.h
+	src/ui/consoles.cpp
+	src/ui/consoles.h
 	src/ui/editor_host.cpp
 	src/ui/editor_host.h
 	src/ui/history_search.cpp

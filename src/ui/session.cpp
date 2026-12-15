@@ -4,6 +4,7 @@
 #include "leshper/keymap.h"
 #include "leshper/registry.h"
 #include "ui/completion.h"
+#include "ui/consoles.h"
 #include "ui/editor_host.h"
 #include "ui/history/store.h"
 #include "ui/loop.h"
@@ -13,6 +14,7 @@
 #include "ui/shell_state_knowledge.h"
 #include "ui/tty.h"
 #include "runtime/builtins.h"
+#include "runtime/diagnostic.h"
 #include "runtime/executor.h"
 #include "runtime/history_store.h"
 #include "runtime/shell_state.h"
@@ -27,6 +29,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <ctime>
 #include <optional>
 #include <string>
@@ -99,83 +102,8 @@ bool terminal_meets_floor(const char* term) noexcept {
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// `bind`, from the other side of the link boundary.
-// ---------------------------------------------------------------------------
-
-// The runtime declares `binding_console` because `lesh_runtime` cannot call a
-// keymap function - `lesh_runtime` links `lesh_syntax` and nothing above it,
-// and the editor must not be reachable from a builtin or every `lesh -c` would
-// link it. `lesh_ui` links both halves. This is the implementation, and it
-// is the same twenty lines `leshper_keymap_tests.cpp` proved were enough.
-class leshper_binding_console final : public runtime::binding_console {
-public:
-	explicit leshper_binding_console(leshper::editing_context& context) noexcept
-		: _context(&context) {}
-
-	void keymap_names(std::vector<std::string>& into) const override {
-		_context->keymaps().names(into);
-	}
-
-	outcome create_keymap(std::string_view name, std::string_view from) override {
-		return _context->keymaps().create(name, from) != nullptr ? outcome::ok
-		                                                         : outcome::no_such_keymap;
-	}
-
-	outcome bind_key(std::string_view name, std::string_view notation,
-	                 std::string_view action) override {
-		leshper::keymap* map = keymap_for(name);
-		if (map == nullptr)
-			return outcome::no_such_keymap;
-		std::string encoded;
-		if (!leshper::parse_key_notation(notation, encoded))
-			return outcome::bad_notation;
-		if (!action.empty()) {
-			// Bound to something that exists, or the binding is a typo that only
-			// shows up as a dead key months later.
-			std::int32_t exists = 0;
-			const std::string name_of_action{action};
-			if (lesh_action_exists(&_context->actions(), name_of_action.c_str(), &exists)
-			        != LESH_OK
-			    || exists == 0)
-				return outcome::no_such_action;
-		}
-		map->bind(encoded, action);
-		return outcome::ok;
-	}
-
-	outcome lookup_key(std::string_view name, std::string_view notation,
-	                   std::string& action_out) const override {
-		const leshper::keymap* map = keymap_for(name);
-		if (map == nullptr)
-			return outcome::no_such_keymap;
-		std::string encoded;
-		if (!leshper::parse_key_notation(notation, encoded))
-			return outcome::bad_notation;
-		const std::string* bound = map->action_for(encoded);
-		action_out = bound != nullptr ? *bound : std::string{};
-		return outcome::ok;
-	}
-
-	outcome list_bindings(
-		std::string_view name,
-		std::vector<std::pair<std::string, std::string>>& into) const override {
-		const leshper::keymap* map = keymap_for(name);
-		if (map == nullptr)
-			return outcome::no_such_keymap;
-		into.clear();
-		for (const leshper::keymap::entry& one : map->entries())
-			into.emplace_back(leshper::render_key_notation(one.keys), one.action);
-		return outcome::ok;
-	}
-
-private:
-	[[nodiscard]] leshper::keymap* keymap_for(std::string_view name) const {
-		return _context->keymaps().find(name.empty() ? leshper::keymap_registry::emacs : name);
-	}
-
-	leshper::editing_context* _context;
-};
+// `bind`'s console is `leshper_binding_console`, in ui/consoles.h since #186 -
+// the `bind` tests drive it directly rather than a copy of it.
 
 // ---------------------------------------------------------------------------
 // The prompt, from the other side of the same boundary (#157, §6.10).
@@ -357,6 +285,7 @@ public:
 
 	std::int32_t execute(std::string_view line) override;
 	std::int32_t port_call(std::string_view code) override;
+	std::int32_t run_function(std::string_view name) override;
 
 	// --- what the loop reads, between calls ---------------------------------
 
@@ -373,6 +302,13 @@ private:
 	void fill_prompt_facts();
 	void reconcile_prompt_timer();
 	void source_rc(std::string_view path);
+
+	// The text every input this session runs was parsed from, kept for the life
+	// of the session; answers the kept copy, which is what `run_input` must be
+	// handed. See `_sources`.
+	[[nodiscard]] std::string_view keep(std::string_view text) {
+		return _sources.emplace_back(text);
+	}
 
 	// The composer's door to `shell_state`, for the `env` module. A trampoline
 	// because `prompt::state` carries a C function pointer and a context - it is
@@ -470,6 +406,24 @@ private:
 	loop_cooperation _cooperation;
 	std::optional<leshper_binding_console> _console;
 	std::optional<prompt_console_impl> _prompt_console;
+
+	// EVERY INPUT'S SOURCE TEXT, FOR AS LONG AS ITS TREE (#186). `run_input`
+	// hands each command's tree to `shell_state::retain_tree` so that a function
+	// defined by one input can be called by the next - but a tree's words are
+	// VIEWS into the text it was parsed from, and that text was a local here: the
+	// rc file's contents in `source_rc`, the accepted line in `execute`. So a
+	// function defined in `~/.leshrc` or at the prompt pointed into freed memory
+	// the moment its input returned, and calling it later was a heap
+	// use-after-free (found by `bind -x`, whose functions are defined in exactly
+	// those two places and called from a later input by construction). The
+	// trees are already kept for the life of the state; their text is kept here
+	// for the life of the session, which covers every caller of a function this
+	// session defined, the EXIT trap included. A deque, so a kept string never
+	// moves. Human-frequency growth, the same as the trees'.
+	//
+	// NOT the general fix shell_state.h records for `eval` and dot scripts - a
+	// body copied into storage the function owns - which this does not touch.
+	std::deque<std::string> _sources;
 
 	bool _cancelled = false;
 	// Scratch for the accept action, and scratch for the prompt. Members so
@@ -619,6 +573,11 @@ session::session(runtime::shell_state& state, buffer_pool& pool,
 	// route (#157) - see the class above.
 	_state.set_prompt_console(&*_prompt_console);
 
+	// And the editor's (#186): `$BUFFER` and friends, answered by the loop's
+	// console - open only while a `bind -x` function runs, so every other read
+	// of them in this shell is unset and every other write is "not editing".
+	_state.set_editor_console(&_loop.editor_console());
+
 	_loop.attach_registry(context.actions());
 	// THE SHELL, AND WHAT IT KNOWS, AND THE TRIPWIRE, in one call (#201). All
 	// three used to be `shell_actor`'s constructor arguments; the loop is what
@@ -697,6 +656,8 @@ session::~session() {
 	// And the prompt's, before the engine it points at goes. Same rule, same
 	// sentence: the owner takes the view away as it takes the object.
 	_state.set_prompt_console(nullptr);
+	// And the editor's, before the loop that owns it goes.
+	_state.set_editor_console(nullptr);
 	// And the host (#208), by the same rule and with the same sentence - except
 	// that here "nothing" is an object rather than a null, because a command
 	// boundary happens in every shell and "nobody is waiting for it" is a
@@ -951,7 +912,7 @@ std::int32_t session::execute(std::string_view line) {
 		// because this call is the only side that knows when the command began and
 		// when it ended - the loop is inside it for the whole of it.
 		const auto began = std::chrono::steady_clock::now();
-		const int status = _executor.run_input(line);
+		const int status = _executor.run_input(keep(line));
 		const auto elapsed = std::chrono::steady_clock::now() - began;
 
 		// AFTER THE WAIT, which is the point of the split: this is where the
@@ -995,12 +956,52 @@ std::int32_t session::port_call(std::string_view code) {
 	// what it is given. The refusal of the forking forms belongs with the door
 	// that opens this, and there is none.
 	LESH_LOG(log::level::debug, log::category::exec, "port: %zu bytes", code.size());
-	(void)_executor.run_input(code);
+	(void)_executor.run_input(keep(code));
 	refresh_prompt();
 	// The other door onto `run_input`, so the other place a `trap` can have run;
 	// see `execute`.
 	_signals.reassert();
 	return _state.last_status();
+}
+
+std::int32_t session::run_function(std::string_view name) {
+	// AN EDITOR ACTION, NOT A COMMAND (#186): nothing goes into the history, the
+	// `duration` module keeps the last command's time, and `$?` is put back the
+	// way the last command left it - zsh restores it round a widget too - so a
+	// prompt that shows the status does not start reporting the key.
+	const int status_before = _state.last_status();
+
+	std::int32_t status = 127;
+	if (!_state.has_function(name)) {
+		// ONLY A FUNCTION, and checked HERE rather than at `bind -x` time: bash
+		// and zsh both take a name nothing defines yet - an rc file binds before
+		// the plugin that defines the function is sourced - and both say so when
+		// the key is pressed.
+		runtime::report("%.*s: no such function", static_cast<int>(name.size()), name.data());
+	} else {
+		// BY NAME, QUOTED, through the executor's own door: a quoted word still
+		// finds a function and never an alias, and the name may hold any byte a
+		// function name may.
+		std::string call{"'"};
+		for (const char c : name) {
+			if (c == '\'')
+				call += "'\\''";
+			else
+				call += c;
+		}
+		call += '\'';
+		status = _executor.run_input(keep(call));
+	}
+	_state.set_last_status(status_before);
+
+	// The rest is `execute`'s way out, for `execute`'s reasons: an `exit` in the
+	// function ends the session, a `cd` in it (zoxide's widget) moves the prompt,
+	// and a `trap` in it re-takes a disposition.
+	if (_executor.exit_requested())
+		_loop.request_stop();
+	refresh_prompt();
+	_signals.reassert();
+	return status;
 }
 
 // --- The actions ------------------------------------------------------------
@@ -1128,7 +1129,7 @@ void session::source_rc(std::string_view path) {
 	// ON THIS EXECUTOR, so a function or a trap the rc defines belongs to the
 	// session rather than to a throwaway - and so the deferred EXIT trap stays
 	// deferred rather than firing at the end of the config file.
-	(void)_executor.run_input(source);
+	(void)_executor.run_input(keep(source));
 	// The prompt the rc set, before the first paint.
 	refresh_prompt();
 }

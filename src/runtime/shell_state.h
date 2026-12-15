@@ -48,6 +48,8 @@ enum class builtin_kind {
 class binding_console;
 // The prompt's, on the same terms (#157). Two consoles, one rule.
 class prompt_console;
+// And the editor's (#186): the line being edited, as `$BUFFER` and friends.
+class editor_console;
 // And the third thing installed on those terms (#165): one row of the extension
 // builtin table leshnici hands the runtime at startup. Declared in
 // runtime/builtins.h, where `builtin_result` is, and only NAMED here - the span
@@ -667,6 +669,16 @@ public:
 	}
 	[[nodiscard]] prompt_console* prompts() const noexcept { return _prompt_console; }
 
+	// The line editor's buffer, as variables (#186), or null when there is no
+	// line editor. Installed and taken away like the two consoles above. While
+	// it is installed, `BUFFER`, `LBUFFER`, `RBUFFER` and `CURSOR` are answered
+	// by it in `lookup` and `set` rather than by the variable table - see the
+	// class in runtime/builtins.h.
+	void set_editor_console(editor_console* console) noexcept {
+		_editor_console = console;
+	}
+	[[nodiscard]] editor_console* editor() const noexcept { return _editor_console; }
+
 	// --- cooperation (#199, step 1a of #145) -----------------------------------
 	//
 	// WHOEVER IS HOSTING THIS SHELL, and the third thing installed on the consoles'
@@ -794,6 +806,9 @@ private:
 	// which is what a prompt-configuration builtin will answer "no line editor"
 	// from, exactly as `bind` does today.
 	prompt_console* _prompt_console = nullptr;
+	// Non-owning; see set_editor_console. Null in every non-interactive shell,
+	// where the four names it answers are ordinary variables.
+	editor_console* _editor_console = nullptr;
 	// Non-owning; see set_cooperation. NEVER NULL - the static no-op is what a
 	// shell nobody hosts cooperates with, so the runtime has no null check for it.
 	runtime::cooperation* _cooperation = &noop_cooperation();

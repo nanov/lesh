@@ -2845,3 +2845,169 @@ TEST(UiPty, TheOverlayOpeningOnTheScreensLastRowScrollsAndTheInputLineSurvives) 
 		<< "the repaint after the scroll missed its row; screen: "
 		<< replayed_screen{shell.seen(), 40, 6}.dump();
 }
+
+// ===========================================================================
+// `bind -x`, ON THE REAL BINARY, IN BOTH MODES (#186)
+// ===========================================================================
+//
+// A key bound to a shell function runs it THE WAY AN ACCEPTED LINE RUNS - on the
+// execution fiber by default, on the host's stack under `LESH_EXECUTION=inline`
+// - so every case here runs in both, as the rest of this section does.
+//
+// THE KEYS have no meaning to the terminal driver: Ctrl-O (VDISCARD), Ctrl-R
+// (VREPRINT) and Ctrl-Y (VDSUSP) are claimed by the line discipline on this
+// platform in some of the modes the shell passes through, so a case bound to
+// them measures the driver.
+//
+// THE FAKE TUI is atuin's shape (`atuin.zsh`) with nothing of atuin's in it: it
+// draws on standard error, which is the terminal, and hands its answer back
+// through a `$( )` that the function itself writes - the host captures nothing.
+
+namespace {
+
+constexpr std::string_view kBindRc =
+	"PS1='lesh-test>'\n"
+	"pick() {\n"
+	"  printf 'tui-%s\\n' drawn >&2\n"
+	"  out=$(printf 'echo picked-%s' \"$((1 + 1))\")\n"
+	"  RBUFFER=\n"
+	"  LBUFFER=$out\n"
+	"}\n"
+	"show() { printf 'saw-[%s]-[%s]-%s\\n' \"$LBUFFER\" \"$RBUFFER\" \"$CURSOR\" >&2; }\n"
+	"slow() { sleep 5; LBUFFER='echo never'; }\n"
+	"slowsub() { out=$(sleep 2); LBUFFER='echo never'; }\n"
+	"bind -x '<C-t>' pick\n"
+	"bind -x '<C-]>' show\n"
+	"bind -x '<C-g>' slow\n"
+	"bind -x '<C-n>' slowsub\n"
+	"bind -x '<C-p>' nosuch\n";
+
+} // namespace
+
+TEST(UiPtyExecution, ABoundFunctionDrawsAndItsLineRunsOnEnterInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kBindRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		// A status to keep: the key must not change it.
+		shell.type("false\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+
+		shell.type("draft words");
+		ASSERT_TRUE(shell.wait_for_uncoloured("draft words")) << mode_name(execution);
+		shell.type("\x14");   // Ctrl-T
+		EXPECT_TRUE(shell.wait_for("tui-drawn"))
+			<< mode_name(execution) << ": the function never drew; saw: " << shell.seen();
+		// THE REPAINT: a fresh prompt, holding what the function left.
+		EXPECT_TRUE(shell.wait_for(kPrompt, 3))
+			<< mode_name(execution) << ": no repaint after the function; saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for_uncoloured("echo picked-2"))
+			<< mode_name(execution) << ": LBUFFER did not land; saw: " << shell.seen();
+
+		// And Enter runs THAT line - the draft is gone, replaced whole.
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("picked-2\r\n"))
+			<< mode_name(execution) << ": the edited line did not run; saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of_uncoloured("draft words"), 1u) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << mode_name(execution);
+
+		// `$?` before the key was `false`'s 1, and `echo picked-2` made it 0 -
+		// so ask about it with a key BETWEEN two commands: `false`, the key,
+		// then the status.
+		shell.type("false\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 5)) << mode_name(execution);
+		shell.type("echo st=$?");
+		ASSERT_TRUE(shell.wait_for_uncoloured("echo st=$?")) << mode_name(execution);
+		shell.type("\x02\x02");   // two to the left, so the read sees both halves
+		shell.type("\x1d");       // Ctrl-]: `show`
+		EXPECT_TRUE(shell.wait_for("saw-[echo st=]-[$?]-8"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 6)) << mode_name(execution);
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("st=1"))
+			<< mode_name(execution) << ": the key changed `$?`; saw: " << shell.seen();
+
+		// Outside a bound function the four are unset and a write is refused.
+		shell.type("echo out=${BUFFER-unset}; BUFFER=x\r");
+		EXPECT_TRUE(shell.wait_for("out=unset")) << mode_name(execution);
+		EXPECT_TRUE(shell.wait_for("BUFFER: not editing"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, ControlCInsideABoundFunctionLeavesTheShellAliveInBothModes) {
+	// The terminal is handed over exactly as for a foreground command, so Ctrl-C
+	// reaches the child - and the shell, like after any interrupted command,
+	// comes back to a prompt with the rest of the function abandoned.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kBindRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type("kept");
+		ASSERT_TRUE(shell.wait_for_uncoloured("kept")) << mode_name(execution);
+		shell.type("\x07");   // Ctrl-G: `slow`, a `sleep 5` in the foreground
+		// The wait the other mid-command interrupts take, so `sleep` is certainly
+		// the terminal's foreground job.
+		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("\x03");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2, std::chrono::seconds{4}))
+			<< mode_name(execution) << ": no prompt after Ctrl-C in a bound function; saw: "
+			<< shell.seen();
+		EXPECT_EQ(shell.count_of_uncoloured("echo never"), 0u)
+			<< mode_name(execution) << ": the interrupt did not abandon the function; saw: "
+			<< shell.seen();
+
+		shell.type("\x15" "echo alive-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("alive-2"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, ControlCInABoundFunctionsCommandSubstitutionLeavesTheShellAliveInBothModes) {
+	// atuin's shape: the child is inside `$( )`, in the shell's own process
+	// group, so Ctrl-C reaches the shell as well as the child.
+	//
+	// ONLY "ALIVE" IS ASSERTED, and the reason is a defect that is not this
+	// ticket's: on this tree Ctrl-C does not end a `$( )`'s child at all - typed
+	// at the prompt, `x=$(sleep 5)` runs its five seconds too - so the shell
+	// waits the child out. What `bind -x` owes is that the shell survives it and
+	// paints a prompt afterwards, as it does for the typed line. A real TUI reads
+	// Ctrl-C as a key in raw mode and never sees the signal.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kBindRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type("\x0e");   // Ctrl-N: `slowsub`
+		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("\x03");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2, std::chrono::seconds{6}))
+			<< mode_name(execution) << ": no prompt after Ctrl-C in a bound function; saw: "
+			<< shell.seen();
+
+		shell.type("\x15" "echo alive-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("alive-2"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPty, AFunctionThatDoesNotExistIsReportedWhenTheKeyIsPressed) {
+	const scratch_home home{kBindRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+
+	shell.type("kept");
+	ASSERT_TRUE(shell.wait_for_uncoloured("kept"));
+	shell.type("\x10");   // Ctrl-P: `nosuch`
+	EXPECT_TRUE(shell.wait_for("nosuch: no such function")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	// The line is still there, and still runs.
+	shell.type("\x15" "echo still-$((1 + 1))\r");
+	EXPECT_TRUE(shell.wait_for("still-2")) << shell.seen();
+}
