@@ -2048,6 +2048,53 @@ TEST(UiPtyExecution, ControlZStopsTheForegroundCommandInBothModes) {
 	}
 }
 
+// `tail -f` ON THE REAL BINARY, IN BOTH MODES (#179).
+//
+// The builtin that waits on a CLOCK rather than on a child or a descriptor: its
+// interval goes through `await_deadline`, which parks the execution fiber in the
+// default mode and sleeps in `poll` in the inline one. What a user sees must be
+// the same in both - the appended line arrives, and Ctrl-C ends the follow with
+// 130 and a usable prompt.
+//
+// `PATH=/nonexistent` IN FRONT is what proves it is the BUILTIN: an external
+// `tail` would not be found, and an external `tail` killed by SIGINT reports 130
+// too, so the status alone could not tell them apart.
+TEST(UiPtyExecution, TailFollowWritesWhatIsAppendedAndControlCEndsItWith130InBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		const std::string log = home.path() + "/followed.log";
+		{
+			std::ofstream out{log};
+			out << "first-line\n";
+		}
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type("PATH=/nonexistent tail -f -s 0.05 " + log + "\r");
+		// The file's own line, which nothing but the follow's first pass writes.
+		ASSERT_TRUE(shell.wait_for("first-line"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		{
+			std::ofstream out{log, std::ios::app};
+			out << "appended-later\n";
+		}
+		EXPECT_TRUE(shell.wait_for("appended-later"))
+			<< mode_name(execution) << ": the follow did not write the new line; saw: "
+			<< shell.seen();
+		// STILL FOLLOWING: no second prompt until the interrupt.
+		EXPECT_EQ(shell.count_of(kPrompt), 1u)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+
+		shell.type("\x03");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2))
+			<< mode_name(execution) << ": Ctrl-C did not end the follow; saw: " << shell.seen();
+		shell.type("echo st=$? alive-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("st=130 alive-2"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 TEST(UiPtyExecution, TheExitBuiltinEndsTheSessionInBothModes) {
 	// Point 8: `exit` is a status the shell reports from inside the `execute` the
 	// loop is waiting on, and the execution fiber must be left in a state the

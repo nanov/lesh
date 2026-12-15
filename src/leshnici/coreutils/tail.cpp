@@ -2,15 +2,28 @@
 
 #include "leshnici/coreutils/byte_stream.h"
 #include "leshnici/coreutils/head_tail.h"
+#include "leshnici/coreutils/quoting.h"
+#include "runtime/cooperation.h"
 #include "runtime/diagnostic.h"
+#include "runtime/shell_state.h"
 #include "substrate/args.h"
+#include "substrate/numeric.h"
 
+#include <array>
 #include <cerrno>
+#include <cmath>
+#include <csignal>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <limits>
+#include <poll.h>
 #include <string>
+#include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -37,17 +50,40 @@ namespace {
 // `-5` is a whole second algorithm while `tail`'s is not.
 //
 // `-q`, `-v` and `-z` are `head`'s, from the same header, for the same reasons.
+//
+// THE FOLLOW HALF (#179) is coreutils' option set over a stat-polling loop:
+// `-f` and a bare `--follow` follow the DESCRIPTOR, `--follow=name` the NAME,
+// `-F` is `--follow=name --retry`, and the three values below are kept as the
+// words that were typed and read after the parse, because each has its own
+// coreutils diagnostic and status 1 rather than the grammar's status 2.
+enum class follow_mode : std::uint8_t { none, descriptor, name };
+
+constexpr std::array<args::word_choice, 2> kFollowWords{{
+	args::word("name", follow_mode::name),
+	args::word("descriptor", follow_mode::descriptor),
+}};
+
 struct tail_opts {
 	args::counted count{.value = 10, .letter = 'n'};
 	header_mode headers = header_mode::multiple;
 	char delimiter = '\n';
+	follow_mode follow = follow_mode::none;
+	bool retry = false;
+	std::string_view pid;        // --pid=PID
+	std::string_view sleep;      // -s N, --sleep-interval=N
+	std::string_view unchanged;  // --max-unchanged-stats=N
 };
 
 // `tail -5`, `tail +5`, `tail -5c`, `tail +5l` - `tail.c`'s obsolete form, and the
 // one place a `+` word is an option rather than a file name. See
-// parse_obsolete_count.
+// parse_obsolete_count. `tail -5f` is the same word with the follow on (#179).
 [[nodiscard]] bool tail_obsolete(char** argv, tail_opts& into, args::error& err) noexcept {
-	return parse_obsolete_count(argv, /*admits_plus=*/true, into.count, err);
+	bool follow = false;
+	const bool consumed =
+		parse_obsolete_count(argv, /*admits_plus=*/true, into.count, err, &follow);
+	if (follow)
+		into.follow = follow_mode::descriptor;
+	return consumed;
 }
 
 constexpr auto kTail = args::spec<tail_opts>(
@@ -63,7 +99,24 @@ constexpr auto kTail = args::spec<tail_opts>(
 	args::option{'v', "verbose", args::field<&tail_opts::headers>, header_mode::always}
 		.help("always write the ==> name <== header"),
 	args::option{'z', "zero-terminated", args::field<&tail_opts::delimiter>, '\0'}
-		.help("lines end with NUL rather than newline"))
+		.help("lines end with NUL rather than newline"),
+	args::option{'f', args::field<&tail_opts::follow>, follow_mode::descriptor}
+		.help("keep writing what is appended to each file"),
+	args::option{'\0', "follow", args::field<&tail_opts::follow>,
+	             args::from_words(kFollowWords, "HOW"), follow_mode::descriptor}
+		.help("follow by name or by descriptor; bare --follow is the descriptor"),
+	args::option{'F', args::field<&tail_opts::follow>, follow_mode::name}
+		.also(args::field<&tail_opts::retry>)
+		.help("--follow=name --retry"),
+	args::option{'\0', "retry", args::field<&tail_opts::retry>}
+		.help("keep trying to open a file that cannot be opened"),
+	args::option{'\0', "pid", args::field<&tail_opts::pid>, args::value("PID")}
+		.help("with -f, stop once process PID is gone"),
+	args::option{'s', "sleep-interval", args::field<&tail_opts::sleep>, args::value("N")}
+		.help("with -f, wait N seconds between looks (default 1.0)"),
+	args::option{'\0', "max-unchanged-stats", args::field<&tail_opts::unchanged>,
+	             args::value("N")}
+		.help("with --follow=name, reopen a file unchanged for N looks (default 5)"))
 	.leading_numeric<&tail_obsolete>();
 
 // From wherever the descriptor now is, to the end of it. The tail of three of the
@@ -404,29 +457,501 @@ constexpr auto kTail = args::spec<tail_opts>(
 	return handled || tail_ring(fd, name, count.value, opts.delimiter);
 }
 
+// ===========================================================================
+// FOLLOWING (#179)
+// ===========================================================================
+//
+// coreutils' `tail_forever` on its stat-polling path, which is the path it takes
+// itself wherever inotify is unavailable: look at every file, write what each
+// has grown by, and when nothing has, wait `-s` seconds and look again. The
+// kqueue/inotify backend is #217; nothing here would change for it but the wait.
+//
+// THE WAIT IS THE SHELL'S, NOT THIS FILE'S. A builtin runs on the thread that is
+// also the line editor, so the interval goes through the cooperation seam: a
+// script or `lesh -c` sleeps in `poll` exactly as an external `tail` would, and
+// an interactive host parks the execution fiber and keeps the loop turning.
+// Either way a caught SIGINT ends the wait early and the loop answers 130 - the
+// `read` builtin's model, from `runtime::cooperation::await_deadline`.
+
+// One followed operand: coreutils' `File_spec`, cut to what polling needs.
+struct followed {
+	const char* name = nullptr;  // the operand, `-` for standard input
+	int fd = -1;
+	off_t size = 0;              // what has been written of it so far
+	struct timespec mtime {};
+	mode_t mode = 0;
+	dev_t dev = 0;
+	ino_t ino = 0;
+	int errnum = 0;              // the last open/stat error, -1 for "untailable"
+	bool ignore = false;         // given up on: never looked at again
+	bool tailable = true;
+	unsigned long long unchanged = 0;  // consecutive looks that found nothing
+};
+
+struct follow_plan {
+	follow_mode mode = follow_mode::descriptor;
+	bool retry = false;
+	bool headers = false;
+	int interval_ms = 1000;
+	pid_t pid = 0;
+	unsigned long long max_unchanged = 5;
+};
+
+[[nodiscard]] bool names_stdin(const char* name) noexcept {
+	return name == nullptr || std::string_view{name} == "-";
+}
+
+// coreutils' `quoteaf` (always quoted) and `quotef` (quoted when it must be),
+// over the same quoting `ls` wears. The C locale's quotes, because this shell
+// never calls `setlocale` - the divergence quoting.h already records.
+[[nodiscard]] std::string quoted(const char* name, bool always) {
+	std::string out;
+	if (!quote_name(name, always ? quote_style::shell_escape_always : quote_style::shell_escape,
+	                {}, out))
+		out = name;
+	return out;
+}
+
+[[nodiscard]] struct timespec mtime_of(const struct stat& st) noexcept {
+#if defined(__APPLE__)
+	return st.st_mtimespec;
+#else
+	return st.st_mtim;
+#endif
+}
+
+[[nodiscard]] bool same_time(const struct timespec& a, const struct timespec& b) noexcept {
+	return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+}
+
+// tail.c's IS_TAILABLE_FILE_TYPE: what can grow.
+[[nodiscard]] bool tailable_type(mode_t mode) noexcept {
+	return S_ISREG(mode) || S_ISFIFO(mode) || S_ISSOCK(mode) || S_ISCHR(mode);
+}
+
+// Something to read on a descriptor that is not a regular file, asked without
+// blocking. Never `O_NONBLOCK` on a descriptor this file did not open: standard
+// input may be the terminal the shell itself reads, and that flag lives on the
+// shared file description.
+[[nodiscard]] bool readable_now(int fd) noexcept {
+	struct pollfd one {};
+	one.fd = fd;
+	one.events = POLLIN;
+	return ::poll(&one, 1, 0) > 0 && (one.revents & (POLLIN | POLLHUP)) != 0;
+}
+
+void close_followed(followed& f) noexcept {
+	if (f.fd >= 0 && f.fd != STDIN_FILENO)
+		::close(f.fd);
+	f.fd = -1;
+}
+
+void record_open(followed& f, int fd, off_t size, const struct stat& st) noexcept {
+	f.fd = fd;
+	f.size = size;
+	f.mtime = mtime_of(st);
+	f.mode = st.st_mode;
+	f.dev = st.st_dev;
+	f.ino = st.st_ino;
+	f.unchanged = 0;
+	f.ignore = false;
+}
+
+// IS THE WRITER STILL THERE. coreutils' `kill(pid, 0)`, which answers "exists"
+// for a ZOMBIE - and here that is not a corner: the builtin runs inside the
+// shell, so `sleep 1 & tail -f --pid=$! log` names the shell's OWN child, and
+// lesh leaves a finished background job a zombie until `wait` asks for it. An
+// external tail never meets this because its parent shell is the one that
+// reaps. So an exited child is asked about with `WNOWAIT`, which looks without
+// reaping: a `wait $!` afterwards still gets the status.
+[[nodiscard]] bool process_alive(pid_t pid) noexcept {
+	if (::kill(pid, 0) != 0 && errno != EPERM)
+		return false;
+	siginfo_t info {};
+	if (::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0 &&
+	    info.si_pid == pid)
+		return false;
+	return true;
+}
+
+// tail.c's `recheck`: open the NAME again and decide what it is now. The
+// messages and their spacing are coreutils 9.12's, measured against gtail.
+void recheck(followed& f, const follow_plan& plan) {
+	const bool from_stdin = names_stdin(f.name);
+	const char* const pretty = header_name(f.name);
+	const int fd = from_stdin ? STDIN_FILENO
+	                          : ::open(f.name, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	const int open_errno = errno;
+	const bool was_tailable = f.tailable;
+	const int previous = f.errnum;
+	f.tailable = fd >= 0;
+
+	struct stat st {};
+	bool ok = true;
+	if (fd < 0 || ::fstat(fd, &st) != 0) {
+		ok = false;
+		f.errnum = fd < 0 ? open_errno : errno;
+		if (!f.tailable) {
+			if (was_tailable)
+				runtime::report("tail: %s has become inaccessible: %s",
+				                quoted(pretty, true).c_str(), std::strerror(f.errnum));
+		} else if (previous != f.errnum) {
+			runtime::report("tail: %s: %s", quoted(pretty, false).c_str(),
+			                std::strerror(f.errnum));
+		}
+	} else if (!tailable_type(st.st_mode)) {
+		ok = false;
+		f.errnum = -1;
+		f.tailable = false;
+		f.ignore = !(plan.retry && plan.mode == follow_mode::name);
+		if (was_tailable || previous != f.errnum)
+			runtime::report("tail: %s has been replaced with an untailable file%s",
+			                quoted(pretty, true).c_str(),
+			                f.ignore ? "; giving up on this name" : "");
+	} else {
+		f.errnum = 0;
+	}
+
+	bool fresh = false;
+	if (!ok) {
+		if (fd >= 0 && !from_stdin)
+			::close(fd);
+		close_followed(f);
+	} else if (previous != 0 && previous != ENOENT) {
+		fresh = true;
+		close_followed(f);
+		runtime::report("tail: %s has become accessible", quoted(pretty, true).c_str());
+	} else if (f.fd < 0) {
+		// A NEW FILE even if the inode is the old one: it was missing a look ago,
+		// so a name renamed away and back is written again from its start.
+		fresh = true;
+		runtime::report("tail: %s has appeared;  following new file",
+		                quoted(pretty, true).c_str());
+	} else if (f.ino != st.st_ino || f.dev != st.st_dev) {
+		// Log rotation: the name is another file now, and that one is followed.
+		fresh = true;
+		runtime::report("tail: %s has been replaced;  following new file",
+		                quoted(pretty, true).c_str());
+		close_followed(f);
+	} else if (!from_stdin) {
+		::close(fd);  // nothing changed; the descriptor already held is the file
+	}
+
+	if (fresh) {
+		record_open(f, fd, 0, st);
+		if (S_ISREG(st.st_mode))
+			(void)::lseek(fd, 0, SEEK_SET);
+	}
+}
+
+// What a file has grown by, written. Answers the byte count, or -1 having
+// reported a read or write failure - both of which end the follow, as they end
+// coreutils'.
+[[nodiscard]] long long dump_remainder(followed& f) {
+	long long total = 0;
+	char* const buffer = io_buffer();
+	for (;;) {
+		if (!S_ISREG(f.mode) && !readable_now(f.fd))
+			return total;
+		const ssize_t got = read_some(f.fd, buffer, kIoBufferSize);
+		if (got == 0)
+			return total;
+		if (got < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				return total;
+			runtime::report("tail: %s: %s", header_name(f.name), std::strerror(errno));
+			return -1;
+		}
+		if (!write_all(buffer, static_cast<std::size_t>(got))) {
+			runtime::report("tail: %s", std::strerror(errno));
+			return -1;
+		}
+		total += got;
+	}
+}
+
+[[nodiscard]] bool any_live(const std::vector<followed>& files, const follow_plan& plan) noexcept {
+	// A name being retried may come back at any look, so it never runs out.
+	if (plan.retry && plan.mode == follow_mode::name)
+		return true;
+	for (const followed& f : files)
+		if (f.fd >= 0 || (!f.ignore && plan.retry))
+			return true;
+	return false;
+}
+
+// The loop. `status` is what the initial pass earned, and is the answer when the
+// writer is gone (`--pid`); coreutils' "no files remaining" is a failure of its
+// own, and an interrupt is 130.
+[[nodiscard]] int follow_files(runtime::shell_state& state, std::vector<followed>& files,
+                               const follow_plan& plan, int status, bool& wrote_a_block) {
+	std::size_t last = files.size() - 1;  // the file whose bytes were written last
+	bool writer_dead = false;
+	for (;;) {
+		// THE INTERRUPT IS ASKED AT THE TOP, not only after a wait: a file that
+		// grows faster than it is read never lets the loop reach the wait, and
+		// Ctrl-C must still end it. The flag is LEFT SET - the command boundary
+		// is where the trap or the interactive default runs.
+		if (state.signals().pending(SIGINT))
+			return 128 + SIGINT;
+
+		bool any_input = false;
+		for (std::size_t i = 0; i < files.size(); ++i) {
+			followed& f = files[i];
+			if (f.ignore)
+				continue;
+			if (f.fd < 0) {
+				recheck(f, plan);
+				continue;
+			}
+			struct stat st {};
+			if (::fstat(f.fd, &st) != 0) {
+				f.errnum = errno;
+				runtime::report("tail: %s: %s", quoted(header_name(f.name), false).c_str(),
+				                std::strerror(f.errnum));
+				close_followed(f);
+				continue;
+			}
+			// A regular file's size and time say whether it grew; anything else
+			// says so by having bytes to read.
+			const bool unchanged = S_ISREG(st.st_mode)
+				? f.mode == st.st_mode && f.size == st.st_size && same_time(f.mtime, mtime_of(st))
+				: f.mode == st.st_mode && !readable_now(f.fd);
+			if (unchanged) {
+				if (plan.max_unchanged <= f.unchanged++ && plan.mode == follow_mode::name) {
+					recheck(f, plan);
+					f.unchanged = 0;
+				}
+				continue;
+			}
+			f.mtime = mtime_of(st);
+			f.mode = st.st_mode;
+			f.unchanged = 0;
+			if (S_ISREG(st.st_mode) && st.st_size < f.size) {
+				// Assume it was truncated to nothing: everything there now is new.
+				runtime::report("tail: %s: file truncated",
+				                quoted(header_name(f.name), false).c_str());
+				(void)::lseek(f.fd, 0, SEEK_SET);
+				f.size = 0;
+			}
+			if (i != last) {
+				if (plan.headers) {
+					print_file_header(header_name(f.name), !wrote_a_block);
+					wrote_a_block = true;
+				}
+				last = i;
+			}
+			const long long bytes = dump_remainder(f);
+			if (bytes < 0) {
+				std::fflush(stdout);
+				return 1;
+			}
+			any_input = any_input || bytes != 0;
+			f.size += static_cast<off_t>(bytes);
+		}
+
+		if (!any_live(files, plan)) {
+			runtime::report("tail: no files remaining");
+			return 1;
+		}
+		// FLUSHED EVERY LOOK: the executor flushes around a builtin, and this one
+		// does not return.
+		if (std::fflush(stdout) != 0) {
+			runtime::report("tail: %s", std::strerror(errno));
+			return 1;
+		}
+		if (any_input)
+			continue;
+		// ONCE THE WRITER IS GONE THE FILES ARE READ ONE MORE TIME, which is
+		// coreutils' answer to the race between its last write and this check.
+		if (writer_dead)
+			return status;
+		writer_dead = plan.pid != 0 && !process_alive(plan.pid);
+		if (!writer_dead)
+			state.cooperation().await_deadline(plan.interval_ms);
+	}
+}
+
+// The option values `args` keeps as words, read the way tail.c reads them. Each
+// answers false having reported, and the builtin then exits 1.
+[[nodiscard]] bool read_interval(std::string_view text, int& ms) {
+	const std::string word{text};
+	char* end = nullptr;
+	const double seconds = word.empty() ? -1 : std::strtod(word.c_str(), &end);
+	if (word.empty() || end == nullptr || *end != '\0' || !(seconds >= 0)) {
+		runtime::report("tail: invalid number of seconds: %s", quoted(word.c_str(), true).c_str());
+		return false;
+	}
+	const double millis = std::ceil(seconds * 1000.0);
+	ms = millis >= static_cast<double>(std::numeric_limits<int>::max())
+		? std::numeric_limits<int>::max()
+		: static_cast<int>(millis);
+	return true;
+}
+
+// `tail -f`, `-F`, `--follow[=HOW]`: the initial pass `tail` always makes, with
+// every descriptor kept, and then the loop.
+[[nodiscard]] int tail_and_follow(runtime::shell_state& state, char** operands, int count,
+                                  const tail_opts& opts, const follow_plan& plan) {
+	// coreutils refuses before it writes anything: a name is what is reopened.
+	if (plan.mode == follow_mode::name) {
+		bool hyphen = count == 0;
+		for (int i = 0; i < count; ++i)
+			hyphen = hyphen || names_stdin(operands[i]);
+		if (hyphen) {
+			runtime::report("tail: cannot follow '-' by name");
+			return 1;
+		}
+	}
+
+	static const char kStdinWord[] = "-";
+	std::vector<followed> files(static_cast<std::size_t>(count == 0 ? 1 : count));
+	for (std::size_t i = 0; i < files.size(); ++i)
+		files[i].name = count == 0 ? kStdinWord : operands[i];
+
+	bool found_hyphen = false;
+	for (const followed& f : files)
+		found_hyphen = found_hyphen || names_stdin(f.name);
+	if (found_hyphen && ::isatty(STDIN_FILENO)) {
+		struct stat in {};
+		const bool blocking_stdin = plan.pid == 0 && plan.mode == follow_mode::descriptor &&
+		                            files.size() == 1 && ::fstat(STDIN_FILENO, &in) == 0 &&
+		                            !S_ISREG(in.st_mode);
+		if (!blocking_stdin)
+			runtime::report("tail: warning: following standard input indefinitely is ineffective");
+	}
+
+	int status = 0;
+	bool wrote_a_block = false;
+	for (followed& f : files) {
+		const int fd = open_operand("tail", f.name);
+		if (fd < 0) {
+			f.errnum = errno;
+			f.tailable = false;
+			f.ignore = !plan.retry;
+			status = 1;
+			continue;
+		}
+		f.fd = fd;
+		if (plan.headers) {
+			print_file_header(header_name(f.name), !wrote_a_block);
+			wrote_a_block = true;
+		}
+		bool ok = tail_stream(fd, f.name, opts);
+		struct stat st {};
+		if (::fstat(fd, &st) != 0) {
+			f.errnum = errno;
+			runtime::report("tail: %s: %s", header_name(f.name), std::strerror(errno));
+			ok = false;
+		} else if (!tailable_type(st.st_mode)) {
+			f.errnum = -1;
+			runtime::report("tail: %s: cannot follow end of this type of file%s",
+			                quoted(header_name(f.name), false).c_str(),
+			                plan.retry && plan.mode == follow_mode::name
+			                    ? ""
+			                    : "; giving up on this name");
+			ok = false;
+		}
+		if (!ok) {
+			status = 1;
+			f.ignore = !(plan.retry && plan.mode == follow_mode::name);
+			close_followed(f);
+			continue;
+		}
+		// `tail -n 0 -f` wrote nothing and must still start at the END: what
+		// follows is what is appended, never what was there.
+		if (S_ISREG(st.st_mode) && opts.count.spelled != args::sigil::plus &&
+		    opts.count.value <= 0)
+			(void)::lseek(fd, 0, SEEK_END);
+		const off_t at = S_ISREG(st.st_mode) ? ::lseek(fd, 0, SEEK_CUR) : 0;
+		record_open(f, fd, at < 0 ? 0 : at, st);
+	}
+
+	// POSIX: with no operand and standard input a pipe, `-f` is ignored - and
+	// coreutils extends that to every `-` operand that is a pipe or a FIFO.
+	std::size_t viable = 0;
+	for (followed& f : files) {
+		if (names_stdin(f.name) && !f.ignore && f.fd >= 0 && S_ISFIFO(f.mode)) {
+			f.fd = -1;
+			f.ignore = true;
+		} else {
+			++viable;
+		}
+	}
+	int answer = status;
+	if (viable != 0)
+		answer = follow_files(state, files, plan, status, wrote_a_block);
+	std::fflush(stdout);
+	for (followed& f : files)
+		close_followed(f);
+	return answer;
+}
+
 } // namespace
 
-// `tail [-qvz] [-c count] [-n count] [file...]`, where a count may be `+count` or
-// `-count` or carry a multiplier suffix, and where `tail -5` and `tail +5c` are
+// `tail [-fFqvz] [-c count] [-n count] [--follow[=HOW]] [--retry] [--pid=PID]
+// [-s N] [--max-unchanged-stats=N] [file...]`, where a count may be `+count` or
+// `-count` or carry a multiplier suffix, and where `tail -5` and `tail +5cf` are
 // still the spellings fingers know. The header rule and the
 // keep-going-after-a-bad-operand rule are `head`'s, from the same helper, for the
 // same reason.
-runtime::builtin_result builtin_tail(runtime::shell_state&, char** argv) {
+runtime::builtin_result builtin_tail(runtime::shell_state& state, char** argv) {
 	const auto parsed = args::parse(kTail, argv);
 	if (parsed.err)
 		return {runtime::report_option_error("tail", parsed.err)};
+	const tail_opts& opts = parsed.opts;
+
+	// THE FOLLOW VALUES, in tail.c's order and with its words and its status 1.
+	follow_plan plan;
+	if (opts.sleep.data() != nullptr && !read_interval(opts.sleep, plan.interval_ms))
+		return {1};
+	if (opts.pid.data() != nullptr) {
+		const numeric_result pid = parse_integer(opts.pid, numeric_site::follow_pid);
+		if (pid.status != numeric_parse::ok) {
+			runtime::report("tail: invalid PID: %s",
+			                quoted(std::string{opts.pid}.c_str(), true).c_str());
+			return {1};
+		}
+		plan.pid = static_cast<pid_t>(pid.value);
+	}
+	if (opts.unchanged.data() != nullptr) {
+		const numeric_result stats =
+			parse_integer(opts.unchanged, numeric_site::follow_unchanged_stats);
+		if (stats.status != numeric_parse::ok) {
+			runtime::report("tail: invalid maximum number of unchanged stats between opens: %s",
+			                quoted(std::string{opts.unchanged}.c_str(), true).c_str());
+			return {1};
+		}
+		plan.max_unchanged = static_cast<unsigned long long>(stats.value);
+	}
+	const bool following = opts.follow != follow_mode::none;
+	if (opts.retry) {
+		if (!following)
+			runtime::report("tail: warning: --retry ignored; --retry is useful only when following");
+		else if (opts.follow == follow_mode::descriptor)
+			runtime::report("tail: warning: --retry only effective for the initial open");
+	}
+	if (plan.pid != 0 && !following)
+		runtime::report("tail: warning: PID ignored; --pid=PID is useful only when following");
 
 	char** const operands = parsed.rest;
 	int count = 0;
 	for (char** a = operands; *a != nullptr; ++a)
 		++count;
 
-	const bool headers = wants_headers(parsed.opts.headers, count);
+	const bool headers = wants_headers(opts.headers, count);
+	if (following) {
+		plan.mode = opts.follow;
+		plan.retry = opts.retry;
+		plan.headers = headers;
+		return {tail_and_follow(state, operands, count, opts, plan)};
+	}
+
 	int status = 0;
 	if (count == 0) {
 		if (headers)
 			print_file_header(header_name(nullptr), true);
-		if (!tail_stream(STDIN_FILENO, "-", parsed.opts))
+		if (!tail_stream(STDIN_FILENO, "-", opts))
 			status = 1;
 		return {status};
 	}
@@ -441,7 +966,7 @@ runtime::builtin_result builtin_tail(runtime::shell_state&, char** argv) {
 			print_file_header(header_name(operands[i]), !wrote_a_block);
 			wrote_a_block = true;
 		}
-		if (!tail_stream(fd, operands[i], parsed.opts))
+		if (!tail_stream(fd, operands[i], opts))
 			status = 1;
 		close_operand(fd);
 	}

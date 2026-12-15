@@ -4,6 +4,7 @@
 #include "leshnici/coreutils/filevercmp.h"
 #include "leshnici/coreutils/quoting.h"
 #include "runtime/builtins.h"
+#include "runtime/cooperation.h"
 #include "runtime/executor.h"
 #include "runtime/invocation.h"
 #include "runtime/shell_state.h"
@@ -14,6 +15,10 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
+#include <csignal>
+#include <functional>
+#include <sys/wait.h>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -2302,7 +2307,8 @@ TEST_F(LeshniciUtilitiesTest, HeadAndTailTakeTheObsoleteLeadingNumericForms) {
 	write_file("one", "1\n");
 	EXPECT_EQ(run("tail -2 " + path + " " + data_file("one") + " 2>/dev/null"), 2)
 		<< "coreutils reads this as an illegal option rather than a two-file tail";
-	EXPECT_EQ(run("tail -2f 2>/dev/null"), 2) << "-f is another ticket; the word declines";
+	// `tail -2f` is the obsolete form WITH a follow now (#179); its cases are
+	// LeshniciUtilitiesFollowTest's, where a scripted host can end the follow.
 }
 
 TEST_F(LeshniciUtilitiesTest, TailTakesTheLastTenLinesOfASeekableFile) {
@@ -3662,4 +3668,370 @@ TEST_F(LeshniciUtilitiesTest, LsColorsPrecedenceLsColorsWinsOverLscolors) {
 	const std::string both_tty = capture_on_tty(
 		kPlainEnv + "CLICOLOR=1; LSCOLORS=Ex; LS_COLORS='di=35'; ls -1 " + data);
 	EXPECT_NE(both_tty.find("\033[35msub\033[0m"), std::string::npos) << both_tty;
+}
+
+// ===========================================================================
+// `tail -f` (#179)
+// ===========================================================================
+//
+// THE WAIT IS THE TEST'S HANDLE. Every interval the follow loop sleeps goes
+// through `cooperation::await_deadline`, so a scripted host that runs the NEXT
+// STEP of the test instead of sleeping turns a timing-dependent utility into a
+// deterministic one: look, step, look, step - and when the steps run out the
+// host raises SIGINT exactly as a caught Ctrl-C would, and the loop answers 130.
+// The real sleep is asserted separately, once, with the no-op host (script mode).
+
+namespace {
+
+class scripted_cooperation final : public cooperation {
+public:
+	shell_state* state = nullptr;
+	std::vector<std::function<void()>> steps;
+	std::size_t taken = 0;
+	std::vector<int> intervals;
+
+	void on_command_boundary() noexcept override {}
+	pid_t wait_child(pid_t pid, int flags, int* status) noexcept override {
+		return ::waitpid(pid, status, flags);
+	}
+	void await_readable(int) noexcept override {}
+	void await_deadline(int ms) noexcept override {
+		intervals.push_back(ms);
+		if (taken < steps.size()) {
+			steps[taken++]();
+			return;
+		}
+		// THE SCRIPTED Ctrl-C: the same flag the handler writes.
+		state->signals().note_pending(SIGINT);
+	}
+};
+
+struct followed_run {
+	std::string out;
+	std::string err;
+	int status = -1;
+};
+
+class LeshniciUtilitiesFollowTest : public LeshniciUtilitiesTest {
+protected:
+	scripted_cooperation host;
+
+	void SetUp() override {
+		LeshniciUtilitiesTest::SetUp();
+		host.state = &state;
+		state.set_cooperation(host);
+	}
+
+	void TearDown() override {
+		state.set_cooperation(noop_cooperation());
+		int signo = 0;
+		while (state.signals().take_pending(signo)) {
+		}
+	}
+
+	[[nodiscard]] static std::string slurp(const std::string& path) {
+		std::ifstream in{path};
+		std::ostringstream text;
+		text << in.rdbuf();
+		return text.str();
+	}
+
+	// The executor prefixes a builtin's diagnostic with where in the input it
+	// ran (`lesh:1:3: `); what is asserted here is the utility's own words.
+	[[nodiscard]] static std::string without_locations(const std::string& text) {
+		std::string kept;
+		std::size_t at = 0;
+		while (at < text.size()) {
+			std::size_t end = text.find('\n', at);
+			end = end == std::string::npos ? text.size() : end + 1;
+			std::string_view line{text.data() + at, end - at};
+			if (line.starts_with("lesh:")) {
+				const std::size_t tail = line.find(": tail:");
+				if (tail != std::string_view::npos)
+					line.remove_prefix(tail + 2);
+			}
+			kept.append(line);
+			at = end;
+		}
+		return kept;
+	}
+
+	followed_run follow(const std::string& src) {
+		const std::string out = scratch.file("follow_out.txt");
+		const std::string err = scratch.file("follow_err.txt");
+		followed_run result;
+		result.status = run("{ " + src + "; } >" + out + " 2>" + err);
+		result.out = slurp(out);
+		result.err = without_locations(slurp(err));
+		std::remove(out.c_str());
+		std::remove(err.c_str());
+		return result;
+	}
+
+	void append(std::string_view name, std::string_view text) {
+		std::ofstream out{data_file(name), std::ios::binary | std::ios::app};
+		out << text;
+	}
+};
+
+} // namespace
+
+TEST_F(LeshniciUtilitiesFollowTest, FollowWritesWhatIsAppendedAndCtrlCEndsItWith130) {
+	write_file("f", "a\nb\n");
+	host.steps = {[&] { append("f", "c\n"); }, [&] { append("f", "d\n"); }};
+	const followed_run r = follow("tail -f -s 0.25 " + data_file("f"));
+	EXPECT_EQ(r.out, "a\nb\nc\nd\n");
+	EXPECT_EQ(r.status, 130) << "the interrupt ends a follow with 128+SIGINT";
+	EXPECT_EQ(r.err, "");
+	// The interval reached the seam in milliseconds, and nothing else did.
+	ASSERT_FALSE(host.intervals.empty());
+	EXPECT_EQ(host.intervals.front(), 250);
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, TheDefaultIntervalIsOneSecond) {
+	write_file("f", "a\n");
+	(void)follow("tail -f " + data_file("f"));
+	ASSERT_EQ(host.intervals.size(), 1u);
+	EXPECT_EQ(host.intervals.front(), 1000);
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, ATrapOnIntRunsAfterTheFollowReturns130) {
+	write_file("f", "a\n");
+	const followed_run r =
+		follow("trap 'echo trapped' INT; tail -f " + data_file("f") + "; echo st=$?");
+	EXPECT_EQ(r.out, "a\ntrapped\nst=130\n");
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, ATruncatedFileIsReportedAndWrittenFromItsStart) {
+	write_file("f", "a\nb\n");
+	host.steps = {[&] { write_file("f", "x\n"); }};
+	const followed_run r = follow("tail -f " + data_file("f"));
+	EXPECT_EQ(r.out, "a\nb\nx\n");
+	EXPECT_EQ(r.err, "tail: " + data_file("f") + ": file truncated\n");
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, MinusNZeroFollowsFromTheEndAndPlusCFromItsByte) {
+	write_file("f", "a\nb\n");
+	host.steps = {[&] { append("f", "c\n"); }};
+	EXPECT_EQ(follow("tail -n 0 -f " + data_file("f")).out, "c\n")
+		<< "nothing that was already there, only what is appended";
+	write_file("f", "a\nb\n");
+	host.taken = 0;
+	EXPECT_EQ(follow("tail -c +2 -f " + data_file("f")).out, "\nb\nc\n");
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, TheObsoleteFormTakesAnFSuffix) {
+	std::string five;
+	for (int i = 1; i <= 5; ++i)
+		five += std::to_string(i) + "\n";
+	write_file("five", five);
+	host.steps = {[&] { append("five", "6\n"); }};
+	const followed_run r = follow("tail -2f " + data_file("five"));
+	EXPECT_EQ(r.out, "4\n5\n6\n");
+	EXPECT_EQ(r.status, 130);
+	// `head` has no follow, so the same word is still the illegal option `-f`.
+	EXPECT_EQ(run("head -2f " + data_file("five") + " 2>/dev/null"), 2);
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, AHeaderIsWrittenWhenTheGrowingFileChanges) {
+	write_file("f", "1\n");
+	write_file("g", "2\n");
+	host.steps = {[&] { append("f", "f2\n"); }, [&] { append("g", "g2\n"); },
+	              [&] { append("g", "g3\n"); }};
+	const std::string f = data_file("f");
+	const std::string g = data_file("g");
+	EXPECT_EQ(follow("tail -f " + f + " " + g).out,
+	          "==> " + f + " <==\n1\n\n==> " + g + " <==\n2\n\n==> " + f + " <==\nf2\n\n==> " + g +
+	              " <==\ng2\ng3\n")
+		<< "coreutils writes a header only when the file being written changes";
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, ByDescriptorTheRenamedFileIsStillFollowed) {
+	write_file("f", "a\n");
+	host.steps = {[&] {
+		ASSERT_EQ(::rename(data_file("f").c_str(), data_file("g").c_str()), 0);
+		append("g", "b\n");
+	}};
+	const followed_run r = follow("tail -f " + data_file("f"));
+	EXPECT_EQ(r.out, "a\nb\n");
+	EXPECT_EQ(r.err, "");
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, ByNameWithoutRetryARenameEndsTheFollow) {
+	write_file("f", "a\n");
+	host.steps = {[&] { ASSERT_EQ(::rename(data_file("f").c_str(), data_file("g").c_str()), 0); }};
+	const followed_run r = follow("tail --follow=name --max-unchanged-stats=0 " + data_file("f"));
+	EXPECT_EQ(r.out, "a\n");
+	EXPECT_EQ(r.status, 1) << "coreutils' \"no files remaining\" is a failure";
+	EXPECT_EQ(r.err, "tail: '" + data_file("f") +
+	                     "' has become inaccessible: No such file or directory\n"
+	                     "tail: no files remaining\n");
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, CapitalFRetriesARenamedNameAndFollowsTheFileThatReappears) {
+	write_file("f", "a\nb\n");
+	host.steps = {
+		[&] { ASSERT_EQ(::rename(data_file("f").c_str(), data_file("g").c_str()), 0); },
+		[&] { write_file("f", "new\n"); },
+		[] {},
+	};
+	const std::string f = data_file("f");
+	const followed_run r = follow("tail -F --max-unchanged-stats=0 " + f);
+	EXPECT_EQ(r.out, "a\nb\nnew\n");
+	EXPECT_EQ(r.status, 130);
+	EXPECT_EQ(r.err, "tail: '" + f + "' has become inaccessible: No such file or directory\n"
+	                 "tail: '" + f + "' has appeared;  following new file\n");
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, CapitalFFollowsANameReplacedByAnotherFile) {
+	write_file("f", "a\n");
+	host.steps = {[&] {
+		write_file("g", "z\n");
+		ASSERT_EQ(::rename(data_file("g").c_str(), data_file("f").c_str()), 0);
+	}, [] {}};
+	const std::string f = data_file("f");
+	const followed_run r = follow("tail -F --max-unchanged-stats=0 " + f);
+	EXPECT_EQ(r.out, "a\nz\n");
+	EXPECT_EQ(r.err, "tail: '" + f + "' has been replaced;  following new file\n");
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, CapitalFWaitsForAFileThatDoesNotExistYet) {
+	const std::string f = data_file("later");
+	host.steps = {[&] { write_file("later", "hi\n"); }, [] {}};
+	const followed_run r = follow("tail -F " + f);
+	EXPECT_EQ(r.out, "hi\n");
+	EXPECT_EQ(r.status, 130);
+	EXPECT_EQ(r.err, "tail: " + f + ": No such file or directory\n"
+	                 "tail: '" + f + "' has appeared;  following new file\n");
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, MaxUnchangedStatsIsHowManyQuietLooksBeforeTheNameIsReopened) {
+	// The rename happens at the first wait and is noticed only by a reopen, so
+	// the number of waits before "no files remaining" IS the setting - and one
+	// at least, since the rename needs a wait to happen in.
+	for (const int n : {0, 1, 4}) {
+		write_file("f", "a\n");
+		host.taken = 0;
+		host.intervals.clear();
+		host.steps = {[&] { ASSERT_EQ(::rename(data_file("f").c_str(), data_file("g").c_str()), 0); }};
+		for (int quiet = 0; quiet < 8; ++quiet)
+			host.steps.emplace_back([] {});  // looks that find nothing, not a Ctrl-C
+		const followed_run r = follow("tail --follow=name --max-unchanged-stats=" +
+		                              std::to_string(n) + " " + data_file("f"));
+		EXPECT_EQ(r.status, 1) << n;
+		EXPECT_EQ(host.intervals.size(), static_cast<std::size_t>(n < 1 ? 1 : n)) << n;
+	}
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, PidEndsTheFollowOnceTheWriterIsGoneEvenAsAZombie) {
+	// THE SHELL'S OWN CHILD, LEFT UNREAPED, because that is what `cmd & tail -f
+	// --pid=$!` names in lesh: a finished background job is a zombie until
+	// `wait`, and `kill(pid, 0)` says a zombie exists. The follow must end
+	// anyway - and must not have reaped it.
+	write_file("f", "a\n");
+	const pid_t child = ::fork();
+	ASSERT_GE(child, 0);
+	if (child == 0) {
+		::pause();
+		::_exit(7);
+	}
+	host.steps = {[&] { append("f", "b\n"); },
+	              [&] {
+		              (void)::kill(child, SIGKILL);
+		              // Until it IS a zombie - SIGKILL is asynchronous - and without
+		              // reaping it, which is the state under test.
+		              siginfo_t info{};
+		              (void)::waitid(P_PID, static_cast<id_t>(child), &info, WEXITED | WNOWAIT);
+	              }};
+	const followed_run r = follow("tail -f --pid=" + std::to_string(child) + " " + data_file("f"));
+	EXPECT_EQ(r.out, "a\nb\n");
+	EXPECT_EQ(r.status, 0) << "the writer going away is the ordinary end";
+	int status = 0;
+	ASSERT_EQ(::waitpid(child, &status, 0), child) << "the follow reaped a child it had no claim on";
+	EXPECT_TRUE(WIFSIGNALED(status));
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, InAScriptTheFollowSleepsForRealAndEndsViaPid) {
+	// SCRIPT MODE: the no-op host, whose wait is `poll(nullptr, 0, ms)`. A writer
+	// that lives ~150 ms and an interval of 20 ms: the follow sleeps, notices, and
+	// returns 0 - without a test step anywhere.
+	state.set_cooperation(noop_cooperation());
+	write_file("f", "a\n");
+	const pid_t child = ::fork();
+	ASSERT_GE(child, 0);
+	if (child == 0) {
+		::usleep(150 * 1000);
+		::_exit(0);
+	}
+	const auto began = std::chrono::steady_clock::now();
+	const followed_run r =
+		follow("tail -f -s 0.02 --pid=" + std::to_string(child) + " " + data_file("f"));
+	const double took =
+		std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+	EXPECT_EQ(r.out, "a\n");
+	EXPECT_EQ(r.status, 0);
+	EXPECT_GE(took, 100.0) << "the follow did not wait for its writer";
+	EXPECT_LT(took, 5000.0);
+	int status = 0;
+	EXPECT_EQ(::waitpid(child, &status, 0), child);
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, AFileThatCannotBeOpenedIsGivenUpWithoutRetry) {
+	const std::string f = data_file("missing");
+	const followed_run r = follow("tail -f " + f);
+	EXPECT_EQ(r.status, 1);
+	EXPECT_EQ(r.err, "tail: " + f + ": No such file or directory\ntail: no files remaining\n");
+	EXPECT_TRUE(host.intervals.empty()) << "there was nothing to wait for";
+
+	ASSERT_EQ(::mkdir(data_file("dir").c_str(), 0755), 0);
+	const followed_run d = follow("tail -f " + data_file("dir"));
+	EXPECT_EQ(d.status, 1);
+	EXPECT_NE(d.err.find("cannot follow end of this type of file; giving up on this name"),
+	          std::string::npos)
+		<< d.err;
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, APipeOnStandardInputIsNotFollowed) {
+	// POSIX: with no operand and standard input a pipe, `-f` is ignored.
+	const followed_run r = follow("printf 'p\\n' | tail -f");
+	EXPECT_EQ(r.out, "p\n");
+	EXPECT_EQ(r.status, 0);
+	EXPECT_TRUE(host.intervals.empty());
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, TheFollowOptionsAreReadTheWayTailCReadsThem) {
+	write_file("f", "a\n");
+	const std::string f = data_file("f");
+	followed_run r = follow("tail -s x " + f);
+	EXPECT_EQ(r.status, 1);
+	EXPECT_EQ(r.err, "tail: invalid number of seconds: 'x'\n");
+	EXPECT_EQ(follow("tail -s -1 " + f).status, 1);
+	r = follow("tail --pid=abc " + f);
+	EXPECT_EQ(r.status, 1);
+	EXPECT_EQ(r.err, "tail: invalid PID: 'abc'\n");
+	r = follow("tail --max-unchanged-stats=x " + f);
+	EXPECT_EQ(r.status, 1);
+	EXPECT_EQ(r.err, "tail: invalid maximum number of unchanged stats between opens: 'x'\n");
+
+	// Without a follow these are warnings, and the tail still happens.
+	r = follow("tail --retry " + f);
+	EXPECT_EQ(r.status, 0);
+	EXPECT_EQ(r.out, "a\n");
+	EXPECT_EQ(r.err, "tail: warning: --retry ignored; --retry is useful only when following\n");
+	r = follow("tail --pid=1 " + f);
+	EXPECT_EQ(r.err, "tail: warning: PID ignored; --pid=PID is useful only when following\n");
+	r = follow("tail --retry -f " + f);
+	EXPECT_EQ(r.err, "tail: warning: --retry only effective for the initial open\n");
+
+	// A name is what is reopened, so standard input cannot be followed by one.
+	r = follow("tail -F - < " + f);
+	EXPECT_EQ(r.status, 1);
+	EXPECT_EQ(r.out, "");
+	EXPECT_EQ(r.err, "tail: cannot follow '-' by name\n");
+	EXPECT_EQ(follow("tail --follow=name < " + f).status, 1);
+
+	// `--follow=descriptor` and a bare `--follow` are `-f`.
+	EXPECT_EQ(follow("tail --follow=descriptor " + f).status, 130);
+	EXPECT_EQ(follow("tail --follow " + f).status, 130);
+	EXPECT_EQ(follow("tail --follow=bogus " + f).status, 2);
 }

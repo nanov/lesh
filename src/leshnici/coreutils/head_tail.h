@@ -85,10 +85,10 @@ enum class header_mode : std::uint8_t {
 // choose between them. coreutils says the same by giving `head.c` an obsolete
 // parser that reads only `-`.
 //
-// AND THE `f` SUFFIX IS NOT HERE. `tail -5f` is `tail -n 5 -f`, and `-f` is #179;
-// accepting the spelling while ignoring the follow would be the worst of the
-// three available answers, so the word declines and comes back as the illegal
-// option `-f` already is.
+// AND THE `f` SUFFIX IS TAIL'S (#179). `tail -5f` is `tail -n 5 -f` and
+// `tail +5cf` is `tail -c +5 -f`: `tail.c` reads one optional `f` after the unit
+// letter. A caller that cannot follow passes no `follow` out-parameter, and the
+// word then declines exactly as before - `head -5f` is the illegal option `-f`.
 //
 // coreutils' OWN GATE IS CARRIED WITH IT: the obsolete form is honoured only when
 // at most one operand follows, and only when that operand is not itself an option
@@ -111,7 +111,7 @@ enum class header_mode : std::uint8_t {
 // Returns false to DECLINE - the word is then an ordinary one and the grammar
 // reports on it - and true having either written `into` or set `err`.
 [[nodiscard]] inline bool parse_obsolete_count(char** argv, bool admits_plus, args::counted& into,
-                                               args::error& err) noexcept {
+                                               args::error& err, bool* follow = nullptr) noexcept {
 	if (!obsolete_operand_follows(argv))
 		return false;
 	const char* const word = argv[1];
@@ -132,6 +132,9 @@ enum class header_mode : std::uint8_t {
 	case 'l': letter = 'n'; ++at; break;
 	default: break;
 	}
+	const bool follows = follow != nullptr && word[at] == 'f';
+	if (follows)
+		++at;
 	if (word[at] != '\0')
 		return false; // not an obsolete option at all: let the grammar have it
 
@@ -151,6 +154,8 @@ enum class header_mode : std::uint8_t {
 	into.value = parsed.value;
 	into.letter = letter;
 	into.spelled = word[0] == '+' ? args::sigil::plus : args::sigil::none;
+	if (follows)
+		*follow = true;
 	return true;
 }
 

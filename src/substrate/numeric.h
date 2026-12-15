@@ -106,6 +106,8 @@ enum class numeric_site : uint8_t {
 	editor_repeat_count,          // `3dd` at the prompt                  vi.cpp
 	option_argument,              // `-n 5` for any utility              args.cpp
 	terminal_columns,             // `$COLUMNS` read by `ls -C`            ls.cpp
+	follow_pid,                   // `tail -f --pid=123`                 tail.cpp
+	follow_unchanged_stats,       // `tail --max-unchanged-stats=5`      tail.cpp
 	count_,                       // must stay last
 };
 
@@ -188,6 +190,12 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// the ordinary way this arrives wrong, so refusing rather than clamping is
 	// what the caller wants, and `not_a_number` is what tells it so.
 	{numeric_site::terminal_columns,           0,              kNumericIntMax, false, numeric_blanks::none},
+	// `tail --pid` and `--max-unchanged-stats` (#179): tail.c's `xdectoumax` with
+	// no suffixes - plain decimal, no sign, no blanks. A pid is an `int`; the
+	// stat count is a counter that only has to fit, so the representation is the
+	// bound.
+	{numeric_site::follow_pid,                 0,              kNumericIntMax, false, numeric_blanks::none},
+	{numeric_site::follow_unchanged_stats,     0,              INT64_MAX,      false, numeric_blanks::none},
 };
 
 // The registry guard, in #35's shape. The first catches a site added to the enum
