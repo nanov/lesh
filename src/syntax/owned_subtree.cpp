@@ -1,0 +1,229 @@
+#include "syntax/owned_subtree.h"
+
+#include <algorithm>
+#include <limits>
+#include <vector>
+
+namespace lesh::syntax {
+
+namespace {
+
+constexpr uint32_t kNone = std::numeric_limits<uint32_t>::max();
+
+// Where one array lands in an arena that starts max-aligned, which `new char[]`
+// guarantees and every element here needs no more than.
+size_t place(size_t at, size_t count, size_t size, size_t align) noexcept {
+	if (count == 0)
+		return at;
+	at = (at + align - 1) / align * align;
+	return at + count * size;
+}
+
+// The subtree's extent: what it holds, and which tokens it spans.
+struct extent {
+	tree::capacities sizes;
+	uint32_t first_token = kNone;
+	uint32_t last_token = 0;
+	std::vector<uint32_t> here_docs;  // the source tree's records, by index
+};
+
+extent measure(const tree& from, node_index root) {
+	extent e;
+	std::vector<node_index> pending{root};
+	while (!pending.empty()) {
+		const node& n = from[pending.back()];
+		pending.pop_back();
+		++e.sizes.nodes;
+		e.sizes.children += n.children_count;
+		e.first_token = std::min(e.first_token, n.first_token);
+		e.last_token = std::max(e.last_token, std::max(n.first_token, n.last_token));
+		if (n.kind == node_kind::here_doc)
+			e.here_docs.push_back(n.aux);
+		for (uint32_t i = 0; i < n.children_count; ++i)
+			pending.push_back(from.child_of(n, i));
+	}
+	e.sizes.here_docs = static_cast<uint32_t>(e.here_docs.size());
+	e.sizes.regions = static_cast<uint32_t>(from.region_count());
+	e.sizes.tokens = e.first_token == kNone ? 0 : e.last_token - e.first_token + 1;
+	return e;
+}
+
+// Rebases a byte offset from the source tree's virtual space into the copy's.
+// Input offsets move down by where the copy starts; offsets above the input -
+// alias bodies - move by the difference in input sizes, which is uniform because
+// the copy registers the same regions in the same order.
+struct rebase {
+	uint32_t old_size = 0;
+	uint32_t new_size = 0;
+	uint32_t start = 0;
+
+	[[nodiscard]] uint32_t operator()(uint32_t offset) const noexcept {
+		if (offset >= old_size)
+			return offset - old_size + new_size;
+		return offset >= start ? offset - start : 0;
+	}
+};
+
+class copier {
+public:
+	copier(const tree& from, tree& into, uint32_t token_base, const rebase& bytes) noexcept
+		: _from(from), _into(into), _token_base(token_base), _bytes(bytes) {}
+
+	// Post-order, as the parser itself adds nodes: a node's children are complete
+	// and committed as one contiguous run before the node is.
+	node_index copy(node_index at) {
+		const node& n = _from[at];
+		const size_t mark = _scratch.size();
+		for (uint32_t i = 0; i < n.children_count; ++i) {
+			const node_index child = copy(_from.child_of(n, i));
+			_scratch.push_back(child);
+		}
+		node out = n;
+		out.first_token = n.first_token - _token_base;
+		out.last_token = n.last_token - _token_base;
+		out.children_start = n.children_count == 0
+		                         ? 0
+		                         : _into.add_children(_scratch.data() + mark, n.children_count);
+		_scratch.resize(mark);
+		// `aux` is a TOKEN INDEX on three kinds and a here-document record on one;
+		// everywhere else it is a value (a count, an fd, a word role) and travels
+		// as it is. See node_kind.
+		switch (n.kind) {
+			case node_kind::and_or:
+			case node_kind::function_definition:
+				out.aux = n.aux - _token_base;
+				break;
+			case node_kind::for_loop:
+				out.aux = ((n.aux & 0x7FFFFFFFu) - _token_base) | (n.aux & 0x80000000u);
+				break;
+			case node_kind::here_doc: {
+				here_doc_body body = _from.here_doc_at(n.aux);
+				body.offset = _bytes(body.offset);
+				out.aux = _into.add_here_doc(body);
+				break;
+			}
+			default:
+				break;
+		}
+		return _into.add_node(out);
+	}
+
+private:
+	const tree& _from;
+	tree& _into;
+	uint32_t _token_base;
+	rebase _bytes;
+	std::vector<node_index> _scratch;
+};
+
+} // namespace
+
+owned_subtree::owned_subtree(std::string text, size_t source_length, size_t arena_bytes,
+                             const syntax::tree::capacities& sizes)
+	: _text(std::move(text)), _arena(arena_bytes),
+	  _tree(_arena, std::string_view{_text}.substr(0, source_length), sizes) {
+	_live.fetch_add(1, std::memory_order_relaxed);
+}
+
+owned_subtree::~owned_subtree() {
+	_live.fetch_sub(1, std::memory_order_relaxed);
+}
+
+size_t owned_subtree::bytes() const noexcept {
+	return sizeof(*this) + _text.capacity() + _arena.pool_size();
+}
+
+owned_subtree* owned_subtree::copy(const syntax::tree& from, node_index root, const source_map& lines) {
+	const extent e = measure(from, root);
+	const std::string_view input = from.source();
+	const uint32_t old_size = static_cast<uint32_t>(input.size());
+
+	// The input bytes the copy must hold: every token's, every here-document
+	// body's, and every alias invocation site, since a diagnostic inside an alias
+	// body walks out to one (tree::invocation_of).
+	uint32_t low = kNone;
+	uint32_t high = 0;
+	const auto take = [&](uint32_t offset, uint32_t length) noexcept {
+		if (offset >= old_size)
+			return;
+		low = std::min(low, offset);
+		high = std::max(high, std::min(old_size, offset + length));
+	};
+	for (uint32_t i = 0; i < e.sizes.tokens; ++i) {
+		const token& t = from.token_at(e.first_token + i);
+		take(t.offset, t.length);
+		if (t.is_error())
+			take(t.error_offset, 0);
+	}
+	for (const uint32_t record : e.here_docs) {
+		const here_doc_body& body = from.here_doc_at(record);
+		take(body.offset, body.length);
+	}
+	for (uint32_t i = 0; i < from.region_count(); ++i)
+		take(from.region_at(i).invoked_at, 0);
+
+	// From the START of the line, so a column inside the body is the column it was
+	// written at, and the line number is the one thing that has to be carried.
+	uint32_t start = 0;
+	uint32_t end = 0;
+	if (low != kNone) {
+		const size_t newline = low == 0 ? std::string_view::npos : input.rfind('\n', low - 1);
+		start = newline == std::string_view::npos ? 0 : static_cast<uint32_t>(newline + 1);
+		end = std::max(high, low);
+	}
+	const uint32_t first_line = from.first_line() + (low == kNone ? 0 : lines.at(start).line - 1);
+
+	// The text: the input slice, then each alias body, then each alias name.
+	size_t text_bytes = end - start;
+	for (uint32_t i = 0; i < from.region_count(); ++i)
+		text_bytes += from.region_at(i).text.size() + from.region_at(i).name.size();
+	std::string text;
+	text.reserve(text_bytes);
+	text.append(input.substr(start, end - start));
+	for (uint32_t i = 0; i < from.region_count(); ++i)
+		text.append(from.region_at(i).text);
+	for (uint32_t i = 0; i < from.region_count(); ++i)
+		text.append(from.region_at(i).name);
+
+	size_t arena = 0;
+	arena = place(arena, e.sizes.nodes, sizeof(node), alignof(node));
+	arena = place(arena, e.sizes.children, sizeof(node_index), alignof(node_index));
+	arena = place(arena, e.sizes.tokens, sizeof(token), alignof(token));
+	arena = place(arena, e.sizes.here_docs, sizeof(here_doc_body), alignof(here_doc_body));
+	arena = place(arena, e.sizes.regions, sizeof(tree::text_region), alignof(tree::text_region));
+
+	auto* self = new owned_subtree(std::move(text), end - start, arena, e.sizes);
+	syntax::tree& into = self->_tree;
+	const rebase bytes{old_size, end - start, start};
+
+	for (uint32_t i = 0; i < e.sizes.tokens; ++i) {
+		token t = from.token_at(e.first_token + i);
+		t.offset = bytes(t.offset);
+		if (t.is_error())
+			t.error_offset = bytes(t.error_offset);
+		into.add_token(t);
+	}
+
+	// The views point into the copy's own text, now that it will not move.
+	const std::string_view owned{self->_text};
+	size_t body_at = end - start;
+	size_t name_at = body_at;
+	for (uint32_t i = 0; i < from.region_count(); ++i)
+		name_at += from.region_at(i).text.size();
+	for (uint32_t i = 0; i < from.region_count(); ++i) {
+		const tree::text_region& region = from.region_at(i);
+		(void)into.add_text_region(owned.substr(body_at, region.text.size()),
+		                           owned.substr(name_at, region.name.size()),
+		                           bytes(region.invoked_at));
+		body_at += region.text.size();
+		name_at += region.name.size();
+	}
+
+	copier nodes{from, into, e.first_token == kNone ? 0 : e.first_token, bytes};
+	into.set_root(nodes.copy(root));
+	into.set_first_line(first_line);
+	self->_root = into.root();
+	return self;
+}
+
+} // namespace lesh::syntax
