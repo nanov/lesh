@@ -574,6 +574,27 @@ void record_open(followed& f, int fd, off_t size, const struct stat& st) noexcep
 	return true;
 }
 
+// IS ANYONE STILL READING. coreutils' `check_output_alive`, asked of standard
+// output only when it is a pipe or a FIFO (tail.c's `monitor_output`), so a
+// terminal or a regular file is never touched. A zero-timeout `poll` reads
+// nothing and writes nothing. The event asked for is iopoll.c's POLLRDBAND
+// rather than 0: measured on macOS, a pipe whose reader has closed answers
+// POLLHUP to POLLRDBAND, POLLIN or POLLOUT, and answers NOTHING to an empty
+// event mask - and a live pipe answers 0 to POLLRDBAND, full or not. A NAMED
+// FIFO answers nothing either way on macOS; there the next failed write is still
+// what ends the follow.
+[[nodiscard]] bool output_is_monitored() noexcept {
+	struct stat out {};
+	return ::fstat(STDOUT_FILENO, &out) == 0 && S_ISFIFO(out.st_mode);
+}
+
+[[nodiscard]] bool reader_gone() noexcept {
+	struct pollfd one {};
+	one.fd = STDOUT_FILENO;
+	one.events = POLLRDBAND;
+	return ::poll(&one, 1, 0) > 0 && (one.revents & (POLLHUP | POLLERR)) != 0;
+}
+
 // tail.c's `recheck`: open the NAME again and decide what it is now. The
 // messages and their spacing are coreutils 9.12's, measured against gtail.
 void recheck(followed& f, const follow_plan& plan) {
@@ -687,6 +708,7 @@ void recheck(followed& f, const follow_plan& plan) {
                                const follow_plan& plan, int status, bool& wrote_a_block) {
 	std::size_t last = files.size() - 1;  // the file whose bytes were written last
 	bool writer_dead = false;
+	const bool monitor_output = output_is_monitored();
 	for (;;) {
 		// THE INTERRUPT IS ASKED AT THE TOP, not only after a wait: a file that
 		// grows faster than it is read never lets the loop reach the wait, and
@@ -758,6 +780,14 @@ void recheck(followed& f, const follow_plan& plan) {
 		// does not return.
 		if (std::fflush(stdout) != 0) {
 			runtime::report("tail: %s", std::strerror(errno));
+			return 1;
+		}
+		// THE READER GONE IS A BROKEN PIPE, ended the way a failed write would
+		// end it - which is tail.c's `die_pipe`: the signal, and status 1 for
+		// whoever ignores it. Asked every look, as tail.c asks it, so a follow
+		// whose file never grows still notices `head` has gone.
+		if (monitor_output && reader_gone()) {
+			(void)::raise(SIGPIPE);
 			return 1;
 		}
 		if (any_input)

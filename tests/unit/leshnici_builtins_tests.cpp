@@ -4035,3 +4035,90 @@ TEST_F(LeshniciUtilitiesFollowTest, TheFollowOptionsAreReadTheWayTailCReadsThem)
 	EXPECT_EQ(follow("tail --follow " + f).status, 130);
 	EXPECT_EQ(follow("tail --follow=bogus " + f).status, 2);
 }
+
+// A GONE READER ENDS THE FOLLOW. coreutils' `check_output_alive`: when standard
+// output is a pipe, every look asks it - without writing - whether anyone still
+// reads, so `tail -f quiet.log | head -1` ends once `head` has, rather than at
+// the next line the file grows by. Each case puts a pipe of its own on fd 1 for
+// the length of one command; `-n 0` keeps the initial pass from writing, so
+// what ends the follow is the question and never a failed write.
+TEST_F(LeshniciUtilitiesFollowTest, AGoneReaderEndsTheFollowBeforeItsFirstWaitWithStatusOne) {
+	write_file("f", "a\n");
+	int ends[2] = {-1, -1};
+	ASSERT_EQ(::pipe(ends), 0);
+	::close(ends[0]);  // the reader has gone before the follow begins
+
+	// SIGPIPE IGNORED, the way an interactive lesh has it: coreutils' `die_pipe`
+	// raises the signal and, when that returns, exits 1 without a word.
+	struct sigaction ignore {};
+	struct sigaction saved {};
+	ignore.sa_handler = SIG_IGN;
+	::sigaction(SIGPIPE, &ignore, &saved);
+	const std::string err = scratch.file("gone_err.txt");
+	std::fflush(stdout);
+	const int out = ::dup(STDOUT_FILENO);
+	(void)::dup2(ends[1], STDOUT_FILENO);
+	::close(ends[1]);
+	const int status = run("tail -n 0 -f " + data_file("f") + " 2>" + err);
+	std::fflush(stdout);
+	(void)::dup2(out, STDOUT_FILENO);
+	::close(out);
+	::sigaction(SIGPIPE, &saved, nullptr);
+
+	EXPECT_EQ(status, 1);
+	EXPECT_EQ(without_locations(slurp(err)), "");
+	EXPECT_TRUE(host.intervals.empty()) << "the follow waited before it asked about its reader";
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, AGoneReaderIsSigpipeWhenTheSignalIsNotIgnored) {
+	// THE DEFAULT DISPOSITION is coreutils' 141: `raise(SIGPIPE)` ends the
+	// process. In a child, because here the process is the test.
+	write_file("f", "a\n");
+	int ends[2] = {-1, -1};
+	ASSERT_EQ(::pipe(ends), 0);
+	std::fflush(nullptr);
+	const pid_t child = ::fork();
+	ASSERT_GE(child, 0);
+	if (child == 0) {
+		(void)::signal(SIGPIPE, SIG_DFL);
+		::close(ends[0]);
+		(void)::dup2(ends[1], STDOUT_FILENO);
+		::close(ends[1]);
+		const int status = run("tail -n 0 -f " + data_file("f") + " 2>/dev/null");
+		::_exit(status == 1 ? 3 : 4);  // reached only if the signal did not end it
+	}
+	::close(ends[0]);
+	::close(ends[1]);
+	int status = 0;
+	ASSERT_EQ(::waitpid(child, &status, 0), child);
+	ASSERT_TRUE(WIFSIGNALED(status)) << "exited " << WEXITSTATUS(status);
+	EXPECT_EQ(WTERMSIG(status), SIGPIPE);
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, ALiveReaderKeepsTheFollowGoingAndLosesNothing) {
+	// THE CONTROL: the same pipe with its reader still open. The question must
+	// neither end the follow nor take a byte from the pipe.
+	write_file("f", "a\n");
+	int ends[2] = {-1, -1};
+	ASSERT_EQ(::pipe(ends), 0);
+	host.steps = {[&] { append("f", "b\n"); }, [&] { append("f", "c\n"); }};
+	const std::string err = scratch.file("live_err.txt");
+	std::fflush(stdout);
+	const int out = ::dup(STDOUT_FILENO);
+	(void)::dup2(ends[1], STDOUT_FILENO);
+	::close(ends[1]);
+	const int status = run("tail -n 0 -f " + data_file("f") + " 2>" + err);
+	std::fflush(stdout);
+	(void)::dup2(out, STDOUT_FILENO);  // the pipe's last writer closes here
+	::close(out);
+
+	std::string got;
+	char buffer[64];
+	for (ssize_t n = 0; (n = ::read(ends[0], buffer, sizeof buffer)) > 0;)
+		got.append(buffer, static_cast<std::size_t>(n));
+	::close(ends[0]);
+	EXPECT_EQ(status, 130) << "only the interrupt ends a follow whose reader is there";
+	EXPECT_EQ(got, "b\nc\n");
+	EXPECT_EQ(without_locations(slurp(err)), "");
+	EXPECT_EQ(host.intervals.size(), 3u);
+}
