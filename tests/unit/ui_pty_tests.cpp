@@ -168,15 +168,22 @@ public:
 	}
 
 	~shell_on_a_pty() {
-		if (_child > 0) {
+		// THE MASTER CLOSES BEFORE THE WAIT (#197). A child that dies with output
+		// still queued on its slave side blocks, inside exit, in the slave's close
+		// until that output drains - and only this end could drain it. Waiting
+		// first was a deadlock SIGKILL cannot break (the child is already dying):
+		// observed as a child in state `E` for twenty minutes under
+		// `waitpid`, which then exited 200 ms after the master closed.
+		if (_child > 0)
 			// Whatever the test did or did not do, this process does not outlive
 			// it. SIGKILL because by here we no longer care how it dies.
 			::kill(_child, SIGKILL);
+		if (_master >= 0)
+			::close(_master);
+		if (_child > 0) {
 			int ignored = 0;
 			::waitpid(_child, &ignored, 0);
 		}
-		if (_master >= 0)
-			::close(_master);
 	}
 
 	shell_on_a_pty(const shell_on_a_pty&) = delete;
