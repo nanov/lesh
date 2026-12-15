@@ -4121,7 +4121,10 @@ TEST_F(LeshniciUtilitiesFollowTest, AGoneReaderEndsTheFollowBeforeItsFirstWaitWi
 // more: that write must still kill it, or tail left SIGPIPE blocked or taken.
 namespace {
 
-enum class reader_leaves { before_the_follow, between_looks };
+// `before_a_big_initial_pass` is the reader gone before a `tail -c +1 -f` of a
+// mebibyte - far past stdio's buffer - so what meets it is the INITIAL pass's
+// write, before the loop ever runs.
+enum class reader_leaves { before_the_follow, between_looks, before_a_big_initial_pass };
 
 struct gone_reader_report {
 	int status = -1;       // what `tail -f` answered; -1 if the child never said
@@ -4141,7 +4144,8 @@ protected:
 	gone_reader_report follow_into_gone_reader(reader_leaves when,
 	                                           const std::function<void()>& before = {},
 	                                           bool ignored_on_entry = false) {
-		write_file("f", "a\n");
+		const bool big = when == reader_leaves::before_a_big_initial_pass;
+		write_file("f", big ? std::string(std::size_t{1} << 20, 'x') : std::string{"a\n"});
 		const std::string err = scratch.file("gone_reader_err.txt");
 		int report[2] = {-1, -1};
 		EXPECT_EQ(::pipe(report), 0);
@@ -4157,7 +4161,7 @@ protected:
 			int ends[2] = {-1, -1};
 			if (::pipe(ends) != 0)
 				::_exit(90);
-			if (when == reader_leaves::before_the_follow)
+			if (when != reader_leaves::between_looks)
 				::close(ends[0]);
 			else
 				// After the first look has flushed and asked, before the second
@@ -4170,7 +4174,8 @@ protected:
 			::close(ends[1]);
 			// The `: ;` is a command boundary inside the redirection, where a
 			// trap the follow left pending would run and be seen.
-			(void)run("{ tail -n 0 -f " + data_file("f") + "; s=$?; : ; } 2>" + err);
+			(void)run(std::string{"{ tail "} + (big ? "-c +1" : "-n 0") + " -f " + data_file("f") +
+			          "; s=$?; : ; } 2>" + err);
 			const int status = run("(exit $s)");
 			sigset_t pending;
 			sigemptyset(&pending);
@@ -4236,6 +4241,30 @@ std::string lesh_output(const std::string& dir, const std::string& script,
 	return got;
 }
 
+// `lesh -c` names itself by the path it was started as, so a diagnostic there
+// reads `/path/to/lesh:1:34: tail: ...`; what is asserted is the words.
+std::string without_binary_location(const std::string& text) {
+	std::string kept;
+	std::size_t at = 0;
+	while (at < text.size()) {
+		std::size_t end = text.find('\n', at);
+		end = end == std::string::npos ? text.size() : end + 1;
+		std::string_view line{text.data() + at, end - at};
+		if (const std::size_t words = line.find(": tail: "); words != std::string_view::npos)
+			line.remove_prefix(words + 2);
+		kept.append(line);
+		at = end;
+	}
+	return kept;
+}
+
+std::string numbered_lines(int count) {
+	std::string lines;
+	for (int i = 0; i < count; ++i)
+		lines += "line " + std::to_string(i) + "\n";
+	return lines;
+}
+
 } // namespace
 
 TEST_F(LeshniciUtilitiesGoneReaderTest, SeenByThePollItIs141AndTheShellLives) {
@@ -4261,25 +4290,48 @@ TEST_F(LeshniciUtilitiesGoneReaderTest, SeenByAFailedWriteItIs141AndTheShellLive
 // IGNORED IS STATUS 1 WHEN AN EXEC'D TAIL WOULD INHERIT THE IGNORE: a user's
 // `trap '' PIPE`, or an ignore the shell was started with (#37). The `next
 // writer` then survives too, because the kernel ignore is real.
-TEST_F(LeshniciUtilitiesGoneReaderTest, IgnoredByTheUserItIsStatusOneOnBothPaths) {
+//
+// AND A FAILED WRITE SAYS SO, once, in gtail 9.12's words: the initial pass's
+// fwrite is `xwrite_stdout`'s, a look's flush is `write_error`'s. The poll finds
+// the reader gone without writing, and is silent - gtail too.
+namespace {
+
+[[nodiscard]] std::string ignored_pipe_words(reader_leaves when) {
+	switch (when) {
+	case reader_leaves::before_the_follow:
+		return "";
+	case reader_leaves::between_looks:
+		return "tail: write error: Broken pipe\n";
+	case reader_leaves::before_a_big_initial_pass:
+		return "tail: error writing 'standard output': Broken pipe\n";
+	}
+	return "?";
+}
+
+constexpr std::array kEveryPath{reader_leaves::before_the_follow, reader_leaves::between_looks,
+                                reader_leaves::before_a_big_initial_pass};
+
+} // namespace
+
+TEST_F(LeshniciUtilitiesGoneReaderTest, IgnoredByTheUserItIsStatusOneAndAFailedWriteSaysSo) {
 	const auto trap_ignore = [&] { (void)run("trap '' PIPE"); };
-	for (const reader_leaves when :
-	     {reader_leaves::before_the_follow, reader_leaves::between_looks}) {
+	for (const reader_leaves when : kEveryPath) {
 		const gone_reader_report r = follow_into_gone_reader(when, trap_ignore);
 		EXPECT_EQ(r.status, 1) << static_cast<int>(when);
-		EXPECT_EQ(r.err, "") << static_cast<int>(when);
+		EXPECT_EQ(r.err, ignored_pipe_words(when)) << static_cast<int>(when);
 		EXPECT_FALSE(r.pending) << static_cast<int>(when);
+		EXPECT_FALSE(r.blocked) << static_cast<int>(when);
 		EXPECT_EQ(r.death, 0) << static_cast<int>(when);
 	}
 }
 
-TEST_F(LeshniciUtilitiesGoneReaderTest, IgnoredOnEntryItIsStatusOneOnBothPaths) {
-	for (const reader_leaves when :
-	     {reader_leaves::before_the_follow, reader_leaves::between_looks}) {
+TEST_F(LeshniciUtilitiesGoneReaderTest, IgnoredOnEntryItIsStatusOneAndAFailedWriteSaysSo) {
+	for (const reader_leaves when : kEveryPath) {
 		const gone_reader_report r = follow_into_gone_reader(when, {}, true);
 		EXPECT_EQ(r.status, 1) << static_cast<int>(when);
-		EXPECT_EQ(r.err, "") << static_cast<int>(when);
+		EXPECT_EQ(r.err, ignored_pipe_words(when)) << static_cast<int>(when);
 		EXPECT_FALSE(r.pending) << static_cast<int>(when);
+		EXPECT_FALSE(r.blocked) << static_cast<int>(when);
 		EXPECT_EQ(r.death, 0) << static_cast<int>(when);
 	}
 }
@@ -4289,10 +4341,9 @@ TEST_F(LeshniciUtilitiesGoneReaderTest, IgnoredOnEntryItIsStatusOneOnBothPaths) 
 // the way the host does it: a bare `sigaction` the shell's trap table never saw,
 // after the shell captured its entry disposition. The kernel ignore is real, so
 // the next writer survives it.
-TEST_F(LeshniciUtilitiesGoneReaderTest, TheHostsOwnIgnoreIsStill141OnBothPaths) {
+TEST_F(LeshniciUtilitiesGoneReaderTest, TheHostsOwnIgnoreIsStill141OnEveryPath) {
 	const auto host_ignore = [] { (void)::signal(SIGPIPE, SIG_IGN); };
-	for (const reader_leaves when :
-	     {reader_leaves::before_the_follow, reader_leaves::between_looks}) {
+	for (const reader_leaves when : kEveryPath) {
 		const gone_reader_report r = follow_into_gone_reader(when, host_ignore);
 		EXPECT_EQ(r.status, 141) << static_cast<int>(when);
 		EXPECT_EQ(r.err, "") << static_cast<int>(when);
@@ -4305,8 +4356,7 @@ TEST_F(LeshniciUtilitiesGoneReaderTest, ATrapOnPipeDoesNotRunForTailsOwnBrokenPi
 	// An exec'd tail has the trap reset to the default and is killed: 141, and
 	// the parent's trap does not fire for a signal it never received.
 	const auto trap = [&] { (void)run("trap 'echo TRAPPED >&2' PIPE"); };
-	for (const reader_leaves when :
-	     {reader_leaves::before_the_follow, reader_leaves::between_looks}) {
+	for (const reader_leaves when : kEveryPath) {
 		const gone_reader_report r = follow_into_gone_reader(when, trap);
 		EXPECT_EQ(r.status, 141) << static_cast<int>(when);
 		EXPECT_EQ(r.err, "") << static_cast<int>(when);
@@ -4314,7 +4364,8 @@ TEST_F(LeshniciUtilitiesGoneReaderTest, ATrapOnPipeDoesNotRunForTailsOwnBrokenPi
 }
 
 TEST_F(LeshniciUtilitiesGoneReaderTest, ASigpipeAlreadyPendingIsNotSwallowed) {
-	// Blocked and pending before the follow begins - not this tail's to take.
+	// Blocked and pending before the follow begins - not this tail's to take,
+	// whether the write that fails is a look's or the initial pass's.
 	const auto pending_already = [] {
 		sigset_t pipe_only;
 		sigemptyset(&pipe_only);
@@ -4322,12 +4373,28 @@ TEST_F(LeshniciUtilitiesGoneReaderTest, ASigpipeAlreadyPendingIsNotSwallowed) {
 		(void)::pthread_sigmask(SIG_BLOCK, &pipe_only, nullptr);
 		(void)::raise(SIGPIPE);
 	};
+	for (const reader_leaves when :
+	     {reader_leaves::between_looks, reader_leaves::before_a_big_initial_pass}) {
+		const gone_reader_report r = follow_into_gone_reader(when, pending_already);
+		EXPECT_EQ(r.status, 141) << static_cast<int>(when);
+		EXPECT_TRUE(r.pending) << "a SIGPIPE pending before the write was swallowed";
+		EXPECT_TRUE(r.blocked) << "the caller's mask was not restored";
+		EXPECT_EQ(r.death, SIGPIPE) << "unblocked, the pending signal must still be delivered";
+	}
+}
+
+// THE INITIAL PASS IS HELD TOO. A mebibyte is far past what stdio buffers, so
+// the write that meets the dead reader is the initial pass's own, before the
+// loop ever runs - and unguarded, it killed the process running the builtin.
+TEST_F(LeshniciUtilitiesGoneReaderTest, AFailedInitialPassIs141AndTheShellLives) {
 	const gone_reader_report r =
-		follow_into_gone_reader(reader_leaves::between_looks, pending_already);
-	EXPECT_EQ(r.status, 141);
-	EXPECT_TRUE(r.pending) << "a SIGPIPE pending before the write was swallowed";
-	EXPECT_TRUE(r.blocked) << "the caller's mask was not restored";
-	EXPECT_EQ(r.death, SIGPIPE) << "unblocked, the pending signal must still be delivered";
+		follow_into_gone_reader(reader_leaves::before_a_big_initial_pass);
+	EXPECT_EQ(r.status, 141) << "-1 is the shell killed by the signal";
+	EXPECT_EQ(r.looks, 0) << "the follow went on after its initial pass broke";
+	EXPECT_EQ(r.err, "") << "an external tail dies of the signal without a word";
+	EXPECT_FALSE(r.pending) << "the signal the write raised was left to be delivered";
+	EXPECT_FALSE(r.blocked) << "SIGPIPE was left blocked";
+	EXPECT_EQ(r.death, SIGPIPE) << "the next writer to a dead pipe did not die of it";
 }
 
 TEST_F(LeshniciUtilitiesGoneReaderTest, TheSubshellCarriesOnWithStatus141) {
@@ -4352,6 +4419,35 @@ TEST_F(LeshniciUtilitiesGoneReaderTest, TheEntryDispositionReachesACommandAndTai
 	                           "( tail -f -s 0.05 q; echo \"after st=$?\" >&2 ) | head -1";
 	EXPECT_EQ(lesh_output(data, follow, true), "a\nafter st=1\n");
 	EXPECT_EQ(lesh_output(data, follow, false), "a\nafter st=141\n");
+}
+
+// THE INITIAL PASS IN THE REAL BINARY: a file far bigger than stdio's buffer, so
+// `head -1` has gone while tail is still writing what was already there.
+TEST_F(LeshniciUtilitiesGoneReaderTest, ABigInitialPassLetsTheSubshellCarryOn) {
+	write_file("big", numbered_lines(20000));
+	const std::string follow =
+		"( tail -n +1 -f -s 0.05 big; echo \"after st=$?\" >&2 ) | head -1";
+	EXPECT_EQ(lesh_output(data, "set -o leshnici; " + follow), "line 0\nafter st=141\n");
+	const std::string said =
+		"line 0\ntail: error writing 'standard output': Broken pipe\nafter st=1\n";
+	EXPECT_EQ(without_binary_location(
+		          lesh_output(data, "set -o leshnici; trap \"\" PIPE; " + follow)),
+	          said);
+	EXPECT_EQ(without_binary_location(lesh_output(data, "set -o leshnici; " + follow, true)),
+	          said);
+}
+
+// WITHOUT `-f` NOTHING CHANGED, and this pins what that is: the builtin dies of
+// the signal and takes the subshell with it, and an ignore gets the shell's own
+// `tail: Broken pipe` and the executor's `I/O error`. Whether a plain builtin
+// should answer like an external program there is a wider question than #179.
+TEST_F(LeshniciUtilitiesGoneReaderTest, APlainTailIntoAGoneReaderIsUnchanged) {
+	write_file("big", numbered_lines(20000));
+	const std::string plain = "( tail -n +1 big; echo \"after st=$?\" >&2 ) | head -1";
+	EXPECT_EQ(lesh_output(data, "set -o leshnici; " + plain), "line 0\n");
+	EXPECT_EQ(without_binary_location(
+		          lesh_output(data, "set -o leshnici; trap \"\" PIPE; " + plain)),
+	          "line 0\ntail: Broken pipe\ntail: I/O error\nafter st=1\n");
 }
 
 TEST_F(LeshniciUtilitiesGoneReaderTest, PipefailStillReports141) {

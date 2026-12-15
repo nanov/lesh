@@ -76,7 +76,11 @@ inline constexpr std::size_t kIoBufferSize = 64 * 1024;
 // algorithms and two of `head`'s are only different ways of deciding where to
 // START; this is the half they then share, written once for the reason the header
 // comment gives.
-[[nodiscard]] inline bool copy_to_end(int fd, std::string_view utility, const char* name) {
+//
+// `broken_pipe`, when given, is the caller taking a write that found no reader
+// as ITS to answer: the flag is set and nothing is reported (`tail -f`, #179).
+[[nodiscard]] inline bool copy_to_end(int fd, std::string_view utility, const char* name,
+                                      bool* broken_pipe = nullptr) {
 	char* const buffer = io_buffer();
 	for (;;) {
 		const ssize_t got = read_some(fd, buffer, kIoBufferSize);
@@ -88,7 +92,10 @@ inline constexpr std::size_t kIoBufferSize = 64 * 1024;
 			return false;
 		}
 		if (!write_all(buffer, static_cast<std::size_t>(got))) {
-			runtime::report("%.*s: %s", width, utility.data(), std::strerror(errno));
+			if (broken_pipe != nullptr && errno == EPIPE)
+				*broken_pipe = true;
+			else
+				runtime::report("%.*s: %s", width, utility.data(), std::strerror(errno));
 			return false;
 		}
 	}
