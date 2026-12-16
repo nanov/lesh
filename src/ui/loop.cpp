@@ -691,6 +691,28 @@ void event_loop::take_terminal() {
 		         "could not reclaim the terminal (%d)", static_cast<int>(took));
 }
 
+void event_loop::start_job_control() {
+	if (!_options.manage_terminal)
+		return;
+	const int fd = _fds.input;
+	if (!wait_for_foreground(fd))
+		LESH_LOG(log::level::warn, log::category::loop,
+		         "the terminal is another group's and this one cannot be stopped");
+	ignore_background_write_signals();
+	struct sigaction ignore{};
+	ignore.sa_handler = SIG_IGN;
+	sigemptyset(&ignore.sa_mask);
+	(void)::sigaction(SIGTSTP, &ignore, nullptr);
+	_original_group = take_own_process_group(fd);
+	take_terminal();
+}
+
+void event_loop::end_job_control() {
+	if (!_options.manage_terminal)
+		return;
+	give_back_process_group(_fds.input, std::exchange(_original_group, 0));
+}
+
 void event_loop::enter_read() {
 	if (_options.manage_terminal) {
 		take_terminal();
@@ -1204,8 +1226,16 @@ void event_loop::handle(const leshper::event& incoming, turn_result& result) {
 	// much: the entrance for a signal exists and the binding does not. The
 	// binding is HERE, by action name, so it is still the rebindable
 	// `cancel_line` of F-13 and not a hardcoded behaviour.
+	//
+	// AND ONLY AN INTERRUPT THE SHELL STILL OWES (#241). A SIGINT that landed
+	// while a command ran was answered by that command - the line abandoned, or
+	// the INT trap run - and what reaches this turn afterwards is the same signal
+	// a second time: `_deferred_signals` on the fiber, the self-pipe byte inline.
+	// Cancelling for it painted `^C` and a prompt twice and set `$?` to 130 over
+	// a trap's line. A Ctrl-C typed at the prompt is still pending in the shell.
 	if (const auto* signal = std::get_if<leshper::signal_event>(&incoming);
-	    signal != nullptr && signal->signal_number == SIGINT && !_options.interrupt_action.empty()) {
+	    signal != nullptr && signal->signal_number == SIGINT && !_options.interrupt_action.empty()
+	    && (_shell_knowledge == nullptr || _shell_knowledge->interrupt_pending())) {
 		leshper::editing_context& context = context_of(_state);
 		leshper::action_result what =
 			context.loop().invoke(_state, _options.interrupt_action, leshper::invocation{});
@@ -2350,14 +2380,31 @@ bool child_is_done(void* self, std::intptr_t& answer) noexcept {
 // `ready < 0` is a poll that refuses the set at all. In every one of those the
 // caller's `::read` is the thing with the right answer - a byte, end of file, or
 // EBADF, which `read` reports as end of input - and a wait would be for ever.
+// READABLE, OR A KEYBOARD INTERRUPT THE SHELL WILL ABANDON THE COMMAND FOR
+// (#242). The second half is asked only when a signal has been drained since the
+// wait began, so a wait that nothing signalled costs what it always did.
+// Readiness first, so a byte and a signal in one wake read as the byte.
+struct fd_frame {
+	int fd = -1;
+	const std::uint64_t* drained = nullptr;   // the loop's `_signals_drained`
+	std::uint64_t seen = 0;                   // its value when the wait began
+	const shell_knowledge* shell = nullptr;   // null: no shell, no interrupt
+};
+
 bool fd_is_readable(void* self, std::intptr_t& answer) noexcept {
+	const auto& waiting = *static_cast<const fd_frame*>(self);
 	for (;;) {
 		struct pollfd one{};
-		one.fd = *static_cast<const int*>(self);
+		one.fd = waiting.fd;
 		one.events = POLLIN;
 		const int ready = ready_now(&one, 1, 0);
-		if (ready == 0)
-			return false;
+		if (ready == 0) {
+			if (*waiting.drained == waiting.seen || waiting.shell == nullptr
+			    || !waiting.shell->interrupt_abandons_command())
+				return false;
+			answer = 0;
+			return true;
+		}
 		// EINTR IS NOT AN ANSWER: ask again about the same descriptor. See
 		// `child_is_done`.
 		if (ready < 0 && errno == EINTR)
@@ -2422,8 +2469,8 @@ void event_loop::await_readable(int fd) noexcept {
 	if (fd < 0)
 		return;
 
-	int descriptor = fd;
-	awaiter waiting{&fd_is_readable, &descriptor, fd, {}};
+	fd_frame frame{fd, &_signals_drained, _signals_drained, _shell_knowledge};
+	awaiter waiting{&fd_is_readable, &frame, fd, {}};
 	(void)_sched.block_or_park(
 		waiting.slot,
 		// NO FIBER TO PARK, so there is nothing to say: `execution_mode::inline_`,

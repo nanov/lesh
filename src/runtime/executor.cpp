@@ -925,8 +925,18 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		// a function, an `eval` and a `.` script the same way it travels out of a
 		// loop - and clearing it before the exit test below is what leaves the EXIT
 		// trap free to run its whole body afterwards.
-		if (_flow == control_flow::interrupted)
+		//
+		// AND `$?` IS 130 HERE, whichever frame noticed the interrupt (#241). The
+		// unwind's own status is whatever the command it cut short last returned:
+		// `while :; do :; done` interrupted between the condition and the body
+		// returned the `:`'s 0, and the list above it set `$?` from that after
+		// `run_pending_traps` had set 130. The cancel the loop used to replay at the
+		// next prompt papered over it by setting 130 a second time.
+		if (_flow == control_flow::interrupted) {
 			_flow = control_flow::normal;
+			status = 128 + SIGINT;
+			_state.set_last_status(status);
+		}
 		// `_input_ended` is a `return` outside any function or dot script, which
 		// dash and zsh both answer by ending the input. Not folded into
 		// `_exit_requested`: that flag is `exit`, and every construct that stops

@@ -253,6 +253,37 @@ public:
 		(void)which;
 		(void)into;
 	}
+
+	// --- The interrupt read (#241) -------------------------------------------
+
+	// Whether the shell still owes a SIGINT: its handler recorded one, and no
+	// command boundary has answered it yet.
+	//
+	// ASKED BY THE LOOP BEFORE A SIGINT BECOMES `cancel_line`. The hub hears every
+	// SIGINT the shell does, including the ones that land while a command runs -
+	// a busy loop, a `$( )` whose child shares the shell's group - and the command
+	// answers those itself: it abandons the line, or the INT trap runs and the
+	// line goes on. By the time the loop is back at the prompt, the byte the
+	// signal left in the self-pipe (inline) or in `_deferred_signals` (on the
+	// fiber) is the SAME interrupt, and replaying it painted `^C` and a prompt a
+	// second time and overwrote `$?` with 130. A Ctrl-C typed at the prompt is
+	// still pending here when the loop asks, because nothing between the
+	// handler and this read runs a command boundary.
+	//
+	// A READ AND NOTHING ELSE, so it is knowledge and not a `shell_side` verb.
+	// DEFAULTED TO TRUE: with no shell behind the loop, every SIGINT is the
+	// editor's - which is what every fake in the loop's tests has always meant.
+	[[nodiscard]] virtual bool interrupt_pending() const { return true; }
+
+	// Whether that interrupt ABANDONS the command running now (#242): pending,
+	// no INT trap, an interactive shell - #52's interactive default. Asked by
+	// the input wait, which ends early for exactly this and nothing else, so
+	// `read` can return 130 rather than go on reading the next line. With a trap
+	// the command goes on, and so does the read.
+	//
+	// DEFAULTED TO FALSE: with no shell behind the loop there is no command for
+	// an interrupt to abandon, and an input wait ends only when it is readable.
+	[[nodiscard]] virtual bool interrupt_abandons_command() const { return false; }
 };
 
 // The answer when no shell has been attached to the token.

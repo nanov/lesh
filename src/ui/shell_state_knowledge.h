@@ -26,6 +26,7 @@
 #include "runtime/shell_state.h"
 #include "substrate/assert.h"
 
+#include <csignal>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -104,6 +105,21 @@ public:
 	// type to catch it.
 	[[nodiscard]] bool path(std::string_view& out) const override {
 		return variable(std::string_view{"PATH"}, out);
+	}
+
+	// The handler's flag, read without taking it (#241): the command boundary
+	// that answers it - `interrupt_at_prompt`, via the cancel this gates - is
+	// still the one that clears it.
+	[[nodiscard]] bool interrupt_pending() const override {
+		return _state->signals().pending(SIGINT);
+	}
+
+	// NO `assert_readable` IN EITHER, on purpose: they are asked while a command
+	// runs (the input wait is inside `execute`), and what they read is the
+	// handler's `sig_atomic_t` and the trap table, neither of which a running
+	// command can be half-way through writing on this one thread.
+	[[nodiscard]] bool interrupt_abandons_command() const override {
+		return _state->signals().pending(SIGINT) && _state->signals().interrupts_command(SIGINT);
 	}
 
 	// The enumeration read (#139, spec 6.9). Copies, because the answer is about

@@ -386,6 +386,19 @@ TEST_F(ExecutorTest, ExecFailureLeavesAnInteractiveShellAlive) {
 	EXPECT_EQ(run("exec /nonexistent/command/xyz; exit 42"), 42);
 }
 
+TEST_F(ExecutorTest, AnInterruptNoticedInALoopConditionLeavesTheStatusAt130) {
+	// #241. The unwind out of a `while` noticed in its CONDITION returns the
+	// status the loop last had - the body's, 0 here - and the list above it set
+	// `$?` from that after the interrupt had set 130. The prompt the shell returns
+	// to says 130, whichever frame noticed.
+	const lesh::testing::interactive_disposition_guard dispositions;
+	state.set_interactive(true);
+	tree_walking_executor ex{pool, state};
+	const std::string source{"while kill -INT $$; do :; done; echo never"};
+	EXPECT_EQ(ex.run_input(source), 130);
+	EXPECT_EQ(state.last_status(), 130);
+}
+
 TEST_F(ExecutorTest, ExecRedirectionFailureIsFatalToANonInteractiveShell) {
 	// A redirection error on a SPECIAL builtin kills a non-interactive shell.
 	// dash exits 2 here, for both a missing file and a closed fd.

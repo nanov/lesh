@@ -96,9 +96,15 @@ public:
 	// door they have onto the host's execution mode - and it is the same door a
 	// user would reach for if a fiber stack ever turned out to be the wrong place
 	// to fork from.
+	//
+	// `parent` (#243) puts ANOTHER shell on the pty instead, `parent -i` with
+	// `$LESH` naming the binary, so a test can start lesh the way a user does
+	// from inside a shell - as a foreground job, as a background one - in a
+	// process group that is not orphaned, which is the only kind the terminal
+	// driver will stop.
 	explicit shell_on_a_pty(const scratch_home& home, const char* term = "xterm-256color",
 	                        const char* execution = nullptr, unsigned short columns = 120,
-	                        unsigned short rows = 24) {
+	                        unsigned short rows = 24, const char* parent = nullptr) {
 		// A SIZE, EXPLICITLY. `openpty` with no winsize leaves the pty at 0x0 and
 		// the shell falls back to tty.h's 80x24 - which was fine while every
 		// expectation here was a ten-byte `lesh-test>`, and is not fine now that
@@ -159,6 +165,13 @@ public:
 			// CI wrapper) would be the shell's ignore-on-entry, which #37 says its
 			// commands keep - and the SIGPIPE cases below would measure the runner.
 			(void)::signal(SIGPIPE, SIG_DFL);
+			if (parent != nullptr) {
+				::setenv("LESH", LESH_BINARY, 1);
+				::setenv("PS1", "parent$ ", 1);
+				::setenv("BASH_SILENCE_DEPRECATION_WARNING", "1", 1);
+				::execl(parent, parent, "-i", static_cast<char*>(nullptr));
+				::_exit(121);
+			}
 			::execl(LESH_BINARY, "lesh", static_cast<char*>(nullptr));
 			::_exit(121);
 		}
@@ -2041,6 +2054,72 @@ TEST(UiPtyExecution, ControlCMidCommandAbandonsTheLineInBothModes) {
 	}
 }
 
+// #241: ONE `^C` AND ONE PROMPT, as zsh paints it. The shell's own SIGINT - the
+// one a busy loop or a `$( )` child shares with it - is answered by the command
+// it interrupted, so the prompt after it has nothing left to cancel. The `^C`
+// on the wire is the terminal's echo of the key; a second one was the editor's
+// `cancel_line` replaying a signal the command had already acted on.
+TEST(UiPtyExecution, ControlCInAShellOwnCommandPaintsOneCaretCAndOnePromptInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		for (const char* line : {"while :; do :; done; echo $((1 + 1))-ran-anyway",
+		                         "x=$(sleep 5); echo $((1 + 1))-ran-anyway"}) {
+			const scratch_home home{kRc};
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.alive()) << mode_name(execution);
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+			shell.type(std::string{line} + "\r");
+			std::this_thread::sleep_for(std::chrono::milliseconds{300});
+			shell.type("\x03");
+			ASSERT_TRUE(shell.wait_for(kPrompt, 2, std::chrono::seconds{3}))
+				<< mode_name(execution) << ": `" << line << "`: no prompt; saw: " << shell.seen();
+			// Long enough for a replayed signal to have painted its second frame.
+			shell.drain_for(std::chrono::milliseconds{500});
+			EXPECT_EQ(shell.count_of("^C"), 1u)
+				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
+			EXPECT_EQ(shell.count_of(kPrompt), 2u)
+				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
+			EXPECT_EQ(shell.count_of("2-ran-anyway"), 0u) << mode_name(execution);
+
+			// And the interrupt is still the line's: abandoned, `$?` 130.
+			shell.type("echo status=$?\r");
+			EXPECT_TRUE(shell.wait_for("status=130"))
+				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
+		}
+	}
+}
+
+TEST(UiPtyExecution, ControlCInABusyLoopFiresTheIntTrapOnceAndNoCancelFollowsInBothModes) {
+	// zsh: the trap runs, the loop it ended finishes the line, and the prompt that
+	// follows is not cancelled - `$?` is the line's own, not 130.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type("trap 'echo caught-$((1 + 1)); stop=1' INT\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+		shell.type("stop=; while [ -z \"$stop\" ]; do :; done; echo loop-$((1 + 1))\r");
+		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("\x03");
+		ASSERT_TRUE(shell.wait_for("loop-2", 1, std::chrono::seconds{3}))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
+		shell.drain_for(std::chrono::milliseconds{500});
+		EXPECT_EQ(shell.count_of("caught-2"), 1u)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of("^C"), 1u)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of(kPrompt), 3u)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+
+		shell.type("echo status=$?\r");
+		EXPECT_TRUE(shell.wait_for("status=0"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 TEST(UiPtyExecution, ControlZStopsTheForegroundCommandInBothModes) {
 	// #161's case in both modes, which is what makes `WUNTRACED` on the awaited
 	// wait load-bearing rather than inherited: `waitpid(pid, &st, WUNTRACED |
@@ -2302,43 +2381,69 @@ TEST(UiPtyExecution, AWhileReadLoopTakesThreeLinesInBothModes) {
 	}
 }
 
-TEST(UiPtyExecution, ControlCDuringAReadBehavesExactlyAsItAlwaysHasInBothModes) {
-	// THE DECISION THIS TICKET HAD TO MAKE, WRITTEN AS A TEST. The wait is NOT
-	// completed with an EINTR-shaped answer: the shell's handlers carry
-	// `SA_RESTART`, so a SIGINT has never interrupted this read, and the byte it
-	// rings the self-pipe with wakes the HOST - which drains it, defers the number
-	// past the command (#208) and goes back to polling - while the fiber stays
-	// parked on the descriptor.
+TEST(UiPtyExecution, ControlCDuringAReadAbandonsTheLineAndAssignsNothingInBothModes) {
+	// #242, which reverses #209's "behaves exactly as it always has": that ticket
+	// changed no behaviour on purpose, and what it kept was a `read` that went on
+	// reading after Ctrl-C. zsh and bash both end the read at once, abandon the
+	// rest of the line and prompt again; `$?` is 130 as zsh says (bash says 1),
+	// and the variable keeps its old value as bash leaves it (zsh empties it).
 	//
-	// So `read` still finishes with the line the user goes on to type, `$x` is
-	// assigned, and the deferred SIGINT settles `$?` at 130 at the command
-	// boundary. Byte for byte what the shell did before this ticket, in both
-	// modes, and the reason the alternative was rejected: waking the fiber early
-	// would return it to a `::read` that then blocks the whole loop.
+	// Three shapes, because the interrupt has to travel out of each: the builtin
+	// at the top level, inside a function, and as a `while` condition.
+	for (const char* execution : kExecutionModes) {
+		for (const char* line : {"x=old; read x; echo after-$((1 + 1))",
+		                         "x=old; f() { read x; echo in-f-$((1 + 1)); }; f; echo after-$((1 + 1))",
+		                         "x=old; while read x; do :; done; echo after-$((1 + 1))"}) {
+			const scratch_home home{kRc};
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.alive()) << mode_name(execution);
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+			shell.type(std::string{line} + "\r");
+			std::this_thread::sleep_for(std::chrono::milliseconds{300});
+			shell.type("\x03");
+			EXPECT_TRUE(shell.wait_for(kPrompt, 2, std::chrono::seconds{3}))
+				<< mode_name(execution) << ": `" << line << "`: Ctrl-C did not end the read; saw: "
+				<< shell.seen();
+			shell.drain_for(std::chrono::milliseconds{300});
+			EXPECT_EQ(shell.count_of(kPrompt), 2u)
+				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
+			EXPECT_EQ(shell.count_of("after-2"), 0u)
+				<< mode_name(execution) << ": `" << line << "`: the line went on; saw: "
+				<< shell.seen();
+			EXPECT_EQ(shell.count_of("in-f-2"), 0u) << mode_name(execution);
+
+			shell.type("echo got=[$x] st=$?\r");
+			EXPECT_TRUE(shell.wait_for("got=[old] st=130"))
+				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
+		}
+	}
+}
+
+TEST(UiPtyExecution, ControlCDuringAReadWithAnIntTrapRunsItOnceAndTheReadGoesOnInBothModes) {
+	// zsh: with a trap the read is not ended - the trap runs and the read takes
+	// the line typed after it. zsh runs the trap at the keypress; lesh runs it at
+	// the command boundary after the read, as every other trap. Once either way.
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};
 		shell_on_a_pty shell{home, "xterm-256color", execution};
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 
-		shell.type("read x\r");
+		shell.type("trap 'echo caught-$((1 + 1))' INT\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+		shell.type("read x; echo got=[$x]-$((1 + 1))\r");
 		std::this_thread::sleep_for(std::chrono::milliseconds{300});
 		shell.type("\x03");
-		std::this_thread::sleep_for(std::chrono::milliseconds{400});
-
-		// NO SECOND PROMPT YET: the interrupt did not end the read.
-		EXPECT_EQ(shell.count_of(kPrompt), 1u)
-			<< mode_name(execution) << ": Ctrl-C ended the read; saw: " << shell.seen();
-
-		shell.type("after-the-interrupt\r");
-		shell.type("echo got=[$x] st=$?\r");
-		EXPECT_TRUE(shell.wait_for("got=[after-the-interrupt] st=130"))
+		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("typed\r");
+		EXPECT_TRUE(shell.wait_for("got=[typed]-2", 1, std::chrono::seconds{3}))
 			<< mode_name(execution) << ": saw: " << shell.seen();
-
-		// And the session is usable, which is what "behaves as today" has to mean
-		// on the far side of the interrupt.
-		shell.type("echo alive-$((1 + 1))\r");
-		EXPECT_TRUE(shell.wait_for("alive-2"))
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
+		shell.drain_for(std::chrono::milliseconds{300});
+		EXPECT_EQ(shell.count_of("caught-2"), 1u)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of(kPrompt), 3u)
 			<< mode_name(execution) << ": saw: " << shell.seen();
 	}
 }
@@ -2422,6 +2527,102 @@ TEST(UiPtyExecution, AnRcRunsItsExternalCommandsInTheForegroundInBothModes) {
 			<< mode_name(execution) << ": saw: " << shell.seen();
 		EXPECT_TRUE(shell.wait_for(kPrompt, 2))
 			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+// --- Interactive startup's job control (#243) ------------------------------
+//
+// Each of these starts lesh from ANOTHER shell on the pty, because the cases
+// are about the process group lesh lands in: a group whose only outside parent
+// is this test process is orphaned, and the driver never stops an orphaned
+// group - so a Ctrl-Z that should have stopped it would pass unnoticed here.
+
+namespace {
+
+constexpr const char* kParentShell = "/bin/sh";
+
+} // namespace
+
+TEST(UiPtyExecution, ControlZWhileTheRcRunsDoesNotStopTheShellInBothModes) {
+	// zsh and bash ignore SIGTSTP before they read a startup file. lesh ignored
+	// it only when the signal hub installed, after the rc, so a Ctrl-Z in a
+	// builtin-only stretch of `~/.leshrc` stopped the shell itself.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{
+			"PS1='lesh-test>'\n"
+			"echo rc-start; i=0; while [ $i -lt 100000 ]; do i=$((i + 1)); done; echo rc-end\n"};
+		shell_on_a_pty shell{home, "xterm-256color", execution, 120, 24, kParentShell};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for("parent$ ")) << mode_name(execution);
+
+		shell.type("\"$LESH\"\r");
+		ASSERT_TRUE(shell.wait_for("rc-start")) << mode_name(execution) << ": " << shell.seen();
+		shell.type("\x1a");
+		EXPECT_TRUE(shell.wait_for("rc-end", 1, std::chrono::seconds{60}))
+			<< mode_name(execution) << ": Ctrl-Z stopped the shell in its rc; saw: "
+			<< shell.seen();
+		EXPECT_LT(shell.seen().find("^Z"), shell.seen().find("rc-end"))
+			<< mode_name(execution) << ": the rc ended before the Ctrl-Z, so this proved "
+			<< "nothing; saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": " << shell.seen();
+		shell.type("echo alive-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("alive-2")) << mode_name(execution) << ": " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, AShellStartedInTheBackgroundWaitsForFgAndThenWorksInBothModes) {
+	// bash and zsh stop themselves until `fg` rather than painting over, and
+	// reading from under, the job that has the terminal (bash's
+	// `initialize_job_control` loop on `tcgetpgrp` with SIGTTIN).
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution, 120, 24, kParentShell};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for("parent$ ")) << mode_name(execution);
+
+		shell.type("\"$LESH\" &\r");
+		std::this_thread::sleep_for(std::chrono::milliseconds{1000});
+		EXPECT_EQ(shell.count_of(kPrompt), 0u)
+			<< mode_name(execution) << ": a background lesh painted; saw: " << shell.seen();
+		shell.type("jobs; echo listed-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("listed-2")) << mode_name(execution) << ": " << shell.seen();
+		EXPECT_NE(shell.seen().find("Stopped"), std::string::npos)
+			<< mode_name(execution) << ": a background lesh did not stop; saw: " << shell.seen();
+
+		shell.type("fg\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": " << shell.seen();
+		shell.type("echo inside-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("inside-2")) << mode_name(execution) << ": " << shell.seen();
+		const std::size_t parent_prompts = shell.count_of("parent$ ");
+		shell.type("exit\r");
+		ASSERT_TRUE(shell.wait_for("parent$ ", parent_prompts + 1))
+			<< mode_name(execution) << ": " << shell.seen();
+		shell.type("echo parent-$((2 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("parent-3")) << mode_name(execution) << ": " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, AShellThatIsNotAGroupLeaderLeadsOneAndGivesTheTerminalBackInBothModes) {
+	// `sh -c 'lesh; ...'` runs lesh in the script's own process group. zsh and
+	// bash put themselves in a group of their own with the terminal, and give
+	// both back on the way out - which is what lets the `read` after it, in the
+	// script's group, still reach the terminal.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution, 120, 24, kParentShell};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for("parent$ ")) << mode_name(execution);
+
+		shell.type("sh -c '\"$LESH\"; read y; echo parent-read=$y-$((2 + 1))'\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": " << shell.seen();
+		shell.type("[ \"$(ps -o pgid= -p $$ | tr -d ' ')\" = \"$$\" ] && echo leads-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("leads-2"))
+			<< mode_name(execution) << ": lesh is not its group's leader; saw: " << shell.seen();
+		shell.type("exit\r");
+		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("typed\r");
+		EXPECT_TRUE(shell.wait_for("parent-read=typed-3"))
+			<< mode_name(execution) << ": the terminal did not go back; saw: " << shell.seen();
 	}
 }
 
@@ -3191,9 +3392,11 @@ TEST(UiPtyExecution, ControlCInACommandSubstitutionAbandonsTheLineInBothModes) {
 			EXPECT_TRUE(shell.wait_for(kPrompt, prompts, std::chrono::seconds{3}))
 				<< mode_name(execution) << ": no prompt soon after Ctrl-C in `" << line
 				<< "`; saw: " << shell.seen();
-			// The deferred SIGINT the shell also received may repaint once more.
-			std::this_thread::sleep_for(std::chrono::milliseconds{300});
-			prompts = shell.count_of(kPrompt);
+			// And no second prompt: the SIGINT the shell also received was the
+			// command's, not the next prompt's (#241).
+			shell.drain_for(std::chrono::milliseconds{300});
+			EXPECT_EQ(shell.count_of(kPrompt), prompts)
+				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
 		};
 
 		interrupt("x=$(sleep 5); echo $((1 + 1))-ran-anyway");

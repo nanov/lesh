@@ -1130,7 +1130,11 @@ int session::run(std::string_view rc_path) {
 	// the job-control signals before they read a startup file; this is that take.
 	// Only SIGTTOU and SIGTTIN - the precondition, not the hub - so #142's rule
 	// below, that the hub's first take follows the rc, still holds.
-	_loop.take_terminal();
+	//
+	// AND THE WHOLE OF JOB CONTROL'S STARTUP SINCE #243: wait to be the
+	// foreground job, ignore SIGTSTP as well, lead a process group of our own.
+	// Ctrl-Z in a builtin-only stretch of the rc used to stop the shell itself.
+	_loop.start_job_control();
 	source_rc(rc_path);
 
 	// AFTER THE RC AND BEFORE THE LOOP, and both halves matter (#142). `install`
@@ -1166,7 +1170,11 @@ int session::run(std::string_view rc_path) {
 		(void)_providers.recorder->save();
 
 	// The EXIT trap, deferred all session, runs exactly once and here.
-	return _executor.finish(_state.last_status());
+	const int status = _executor.finish(_state.last_status());
+	// And the terminal back to the group that had it before us (#243), after
+	// the trap - whose commands are still this session's foreground jobs.
+	_loop.end_job_control();
+	return status;
 }
 
 } // namespace
