@@ -677,8 +677,10 @@ int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out);
 /* rows again inside the call.                                                 */
 /* ------------------------------------------------------------------------- */
 
-/* What the rows are. The host interprets it; the editor only carries it. */
+/* What the rows are. The host interprets it; the editor only carries it.
+ * DIRECTORIES is `zi`'s (#251): the host's visited directories, best first. */
 #define LESH_PICKER_HISTORY 1u
+#define LESH_PICKER_DIRECTORIES 2u
 
 /* The query edits `lesh_picker_edit` performs. Cursor-relative, grapheme-wise. */
 #define LESH_PICKER_INSERT 0u             /* `bytes` at the cursor            */
@@ -715,6 +717,8 @@ int32_t lesh_picker_cycle_filter(lesh_editor* editor);
 
 /* Stages the selected row as the WHOLE buffer, cursor at its end, and closes
  * the picker. One undo entry: undo brings back the line the picker opened over.
+ * The host is told WHICH match was accepted as the picker closes, so a host
+ * that opened the picker for its own question (`zi`) has its answer.
  * LESH_ERR_NOTFOUND - and the picker stays open - when nothing is selected
  * (no picker, or no matches). */
 int32_t lesh_picker_accept(lesh_editor* editor);

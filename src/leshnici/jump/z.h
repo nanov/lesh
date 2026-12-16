@@ -27,4 +27,14 @@ namespace lesh::leshnici {
 // `help z`.
 void usage_z(const args::sink& out);
 
+// `zi` (#251): zoxide's interactive jump. `zi [WORD...]` opens the editor's
+// picker - the list Ctrl-R draws - over the visited directories, best first,
+// with WORD... as the initial query, matched by `z`'s keyword rule. Enter (or
+// Tab) cds to the selected directory and answers cd's status; Esc, Ctrl-G or
+// Ctrl-C answer 1 and leave the directory as it was. Without a store, or with
+// no terminal to draw on - a script, a `$( )`, a pipeline stage - it says so
+// and answers 1.
+[[nodiscard]] runtime::builtin_result builtin_zi(runtime::shell_state& state, char** argv);
+void usage_zi(const args::sink& out);
+
 } // namespace lesh::leshnici

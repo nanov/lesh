@@ -4149,6 +4149,98 @@ TEST(UiPtyExecution, AVisitInOneTerminalIsAJumpTargetInAnotherInBothModes) {
 	}
 }
 
+// `zi`: the picker opened by a COMMAND (#251). The list is drawn by the editor
+// mid-command, so the case runs in both execution modes - on the execution
+// fiber the pick parks and the host's turns draw it; inline, the pick's own
+// frame turns the loop.
+TEST(UiPtyExecution, ZiOpensTheListNarrowsAndEnterCdsWhileEscStaysInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		const std::string alpha = home.path() + "/work/alpha-proj";
+		const std::string beta = home.path() + "/work/beta-proj";
+		const std::string other = home.path() + "/other";
+		for (const std::string& one : {alpha, beta, other})
+			std::filesystem::create_directories(one);
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		std::size_t prompts = 1;
+		const auto run = [&](const std::string& line) {
+			shell.type(line + "\r");
+			++prompts;
+			ASSERT_TRUE(shell.wait_for(kPrompt, prompts))
+				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
+		};
+		run("cd \"$HOME/work/alpha-proj\"");
+		run("cd \"$HOME/work/beta-proj\"");
+		run("cd \"$HOME/other\"");
+
+		// Opens on every visited directory, the header naming the source.
+		shell.type("zi\r");
+		EXPECT_TRUE(shell.wait_for_uncoloured("dirs  1/3"))
+			<< mode_name(execution) << ": no list; saw: " << shell.seen();
+		// Typing narrows, by `z`'s keyword rule.
+		shell.type("alp");
+		EXPECT_TRUE(shell.wait_for_uncoloured("dirs  1/1"))
+			<< mode_name(execution) << ": typing did not narrow; saw: " << shell.seen();
+		shell.type("\r");
+		++prompts;
+		ASSERT_TRUE(shell.wait_for(kPrompt, prompts))
+			<< mode_name(execution) << ": no prompt after the pick; saw: " << shell.seen();
+		run("echo \"at=$((1+1))$PWD st=$?\"");
+		EXPECT_TRUE(shell.wait_for("at=2" + alpha + " st=0"))
+			<< mode_name(execution) << ": Enter did not cd; saw: " << shell.seen();
+
+		// Words are the initial query; Esc leaves the directory and answers 1.
+		shell.type("zi beta\r");
+		EXPECT_TRUE(shell.wait_for_uncoloured("dirs  1/1", 2))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\x1b");
+		++prompts;
+		ASSERT_TRUE(shell.wait_for(kPrompt, prompts))
+			<< mode_name(execution) << ": Esc did not close the list; saw: " << shell.seen();
+		run("echo \"esc=$((1+1)) st=$? $PWD\"");
+		EXPECT_TRUE(shell.wait_for("esc=2 st=1 " + alpha))
+			<< mode_name(execution) << ": Esc moved or answered 0; saw: " << shell.seen();
+
+		// Words that match nothing end it at once, as zoxide's `--exit-0` does.
+		run("zi nothing-like-it; echo \"miss=$((0+0))$?\"");
+		EXPECT_TRUE(shell.wait_for("zi: no match found")) << mode_name(execution);
+		EXPECT_TRUE(shell.wait_for("miss=01")) << mode_name(execution);
+	}
+}
+
+// The same list as a key: `directory_picker`, bound by the rc and by nothing
+// by default. The line being typed survives it and runs in the new directory.
+TEST(UiPtyExecution, TheDirectoryPickerKeyCdsAndKeepsTheLineInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{"PS1='lesh-test>'\nbind '<M-c>' directory_picker\n"};
+		const std::string gamma = home.path() + "/proj/gamma-dir";
+		std::filesystem::create_directories(gamma);
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		// Two lines: a line that passes THROUGH a directory scores only where it
+		// ends, and $HOME is never ranked.
+		shell.type("cd \"$HOME/proj/gamma-dir\"\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+		shell.type("cd\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
+
+		shell.type("echo kept");
+		ASSERT_TRUE(shell.wait_for_uncoloured("echo kept")) << mode_name(execution);
+		shell.type("\x1b" "c");
+		EXPECT_TRUE(shell.wait_for_uncoloured("dirs  1/1"))
+			<< mode_name(execution) << ": the key opened no list; saw: " << shell.seen();
+		shell.type("\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 4))
+			<< mode_name(execution) << ": no repaint after the pick; saw: " << shell.seen();
+		shell.type(" at-$((1+1))$PWD\r");
+		EXPECT_TRUE(shell.wait_for("kept at-2" + gamma))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 TEST(UiPty, LeshperImportZoxideMergesItsDatabaseOnceAndZUsesIt) {
 	const scratch_home home{kRc};
 	const std::string gamma = home.path() + "/proj/gamma";

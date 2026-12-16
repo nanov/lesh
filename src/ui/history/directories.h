@@ -80,6 +80,12 @@ inline constexpr std::uint8_t k_directory_log_version = 1;
 // occur, in order, before the one after it. No words match everything.
 [[nodiscard]] bool matches_keywords(std::string_view folded_path,
                                     std::span<const std::string> folded_words) noexcept;
+// The same rule, and where each word matched: `starts[i]` is word i's offset in
+// the path when it answers true and `starts` holds a slot per word (`zi`'s
+// highlighting, #251). Shorter `starts` records nothing.
+[[nodiscard]] bool matches_keywords(std::string_view folded_path,
+                                    std::span<const std::string> folded_words,
+                                    std::span<std::size_t> starts) noexcept;
 
 // ASCII case folding, which is what `matches_keywords` expects on both sides.
 // zoxide folds Unicode too; lesh folds ASCII only (#251's recorded deviation).

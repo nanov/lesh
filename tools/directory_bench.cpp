@@ -4,6 +4,7 @@
 //   lesh_directory_bench --query <dir> [n]       `z WORDS` over 10k real directories
 //   lesh_directory_bench --import <db> <dir>     `leshper import zoxide <db>`, timed
 //   lesh_directory_bench --list <db> <dir> [w..] import, then `z -l w..`'s lines
+//   lesh_directory_bench --zi <dir> [n]          `zi`'s list over 10k real directories
 //
 // `<dir>` must not exist or be empty: each mode writes a store into it (and
 // `--query` 10k directories under it).
@@ -16,8 +17,18 @@
 // QUERY is `z`'s question - best existing match, the current directory
 // excluded - for a one-word hit, a two-word hit, and a miss (which matches
 // every path against the words and stats nothing).
+//
+// ZI is the host's half of `zi`'s picker, through `editor_host` as the editor
+// asks it: OPEN is the fresh question - the store's one query, an existence
+// check per directory, the copy into the index - and a KEYSTROKE is the
+// question one typed character raises, over every prefix of a two-word query.
 
+#include "ui/editor_host.h"
 #include "ui/history/directories.h"
+
+#include "leshper/abi.h"
+#include "leshper/effect.h"
+#include "leshper/event.h"
 
 #include <algorithm>
 #include <chrono>
@@ -121,6 +132,84 @@ int query(const std::string& dir, int iterations) {
 	return 0;
 }
 
+int zi(const std::string& dir, int iterations) {
+	directory_store store;
+	if (!store.open(dir + "/lesh").log_writable)
+		return 1;
+	const std::vector<imported_directory> rows = ten_thousand(dir);
+	for (const imported_directory& row : rows)
+		std::filesystem::create_directories(row.path);
+	(void)store.import(rows);
+
+	lesh::ui::editor_host host;
+	host.set_visited(&store);
+	lesh::leshper::picker_rows answer{};
+	const auto ask = [&](std::string_view query, bool fresh, std::size_t first = 0) {
+		const lesh::leshper::want_picker what{.source = LESH_PICKER_DIRECTORIES,
+		                                      .query = query.data(),
+		                                      .query_length = query.size(),
+		                                      .first = first,
+		                                      .count = 10,
+		                                      .fresh = fresh};
+		(void)host.carry_out(what, answer);
+	};
+
+	std::vector<double> open_ms;
+	for (int i = 0; i < std::max(1, iterations / 10); ++i) {
+		const std::int64_t begin = now_ns();
+		ask("", true);
+		open_ms.push_back(static_cast<double>(now_ns() - begin) / 1e6);
+	}
+	report("zi open (10k existing directories)", open_ms, "ms");
+	std::printf("  -> %zu rows listed\n", answer.total);
+	// How much of the open is the store's own walk with its existence checks.
+	std::vector<double> walk_ms;
+	for (int i = 0; i < std::max(1, iterations / 10); ++i) {
+		directory_query question;
+		question.now = unix_now();
+		const std::int64_t begin = now_ns();
+		store.query(question, [](std::string_view, double) { return true; });
+		walk_ms.push_back(static_cast<double>(now_ns() - begin) / 1e6);
+	}
+	report("  of which: the store's query", walk_ms, "ms");
+
+	const std::string typed = "project-7 module-4";
+	std::vector<double> key_us;
+	for (int i = 0; i < iterations; ++i) {
+		for (std::size_t length = 1; length <= typed.size(); ++length) {
+			const std::int64_t begin = now_ns();
+			ask(std::string_view{typed}.substr(0, length), false);
+			key_us.push_back(static_cast<double>(now_ns() - begin) / 1000.0);
+		}
+		for (std::size_t length = typed.size(); length-- > 0;) {
+			const std::int64_t begin = now_ns();
+			ask(std::string_view{typed}.substr(0, length), false);
+			key_us.push_back(static_cast<double>(now_ns() - begin) / 1000.0);
+		}
+	}
+	report("zi keystroke (type and erase)", key_us, "us");
+	ask(typed, false);
+	std::printf("  -> %zu matches for '%s'\n", answer.total, typed.c_str());
+
+	std::vector<double> miss_us;
+	for (int i = 0; i < iterations; ++i) {
+		const std::int64_t begin = now_ns();
+		ask(i % 2 == 0 ? "nothing-like-it" : "nothing-like-iu", false);
+		miss_us.push_back(static_cast<double>(now_ns() - begin) / 1000.0);
+	}
+	report("zi keystroke, a miss over 10k", miss_us, "us");
+
+	std::vector<double> page_us;
+	ask("", false);
+	for (int i = 0; i < iterations; ++i) {
+		const std::int64_t begin = now_ns();
+		ask("", false, static_cast<std::size_t>((i * 10) % 9990));
+		page_us.push_back(static_cast<double>(now_ns() - begin) / 1000.0);
+	}
+	report("zi page down (window move)", page_us, "us");
+	return 0;
+}
+
 bool read_database(const std::string& db, std::vector<imported_directory>& rows,
                    std::size_t& unreadable) {
 	std::ifstream in{db, std::ios::binary};
@@ -188,7 +277,7 @@ int list(const std::string& db, const std::string& dir, std::vector<std::string_
 int main(int argc, char** argv) {
 	if (argc < 3) {
 		std::fprintf(stderr,
-		             "usage: %s --visit|--query <dir> [n] | --import <db> <dir> | "
+		             "usage: %s --visit|--query|--zi <dir> [n] | --import <db> <dir> | "
 		             "--list <db> <dir> [word...]\n",
 		             argv[0]);
 		return 2;
@@ -198,6 +287,8 @@ int main(int argc, char** argv) {
 		return visit(argv[2], argc > 3 ? std::atoi(argv[3]) : 20'000);
 	if (mode == "--query")
 		return query(argv[2], argc > 3 ? std::atoi(argv[3]) : 200);
+	if (mode == "--zi")
+		return zi(argv[2], argc > 3 ? std::atoi(argv[3]) : 200);
 	if (mode == "--import" && argc > 3)
 		return import(argv[2], argv[3]);
 	if (mode == "--list" && argc > 3)

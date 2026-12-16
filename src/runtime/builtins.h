@@ -605,6 +605,19 @@ public:
 	// 0..9999, a space, the path), appended to `out`.
 	virtual void list(std::span<const std::string_view> words, std::string& out) = 0;
 
+	// `zi`'s three ends (#251).
+	enum class pick_outcome : std::uint8_t {
+		picked,        // `out` is the directory
+		cancelled,     // Esc, Ctrl-G or Ctrl-C: nothing chosen
+		no_match,      // nothing to list: zoxide's `--exit-0`, "no match found"
+		no_terminal,   // nothing to draw the list on - a forked child, no tty
+	};
+
+	// Opens the interactive list of the visited directories, best first, with
+	// `words` as its initial query, and waits for the user. The terminal is the
+	// host's for the length of the call.
+	virtual pick_outcome pick(std::span<const std::string_view> words, std::string& out) = 0;
+
 	// `leshper import zoxide [PATH]`: reads zoxide's database - `PATH`, or
 	// where zoxide keeps it when `PATH` is empty - and merges it. True with the
 	// one-line summary in `line`, false with the reason in `line`.

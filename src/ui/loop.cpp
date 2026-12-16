@@ -807,8 +807,10 @@ int event_loop::poll_timeout_ms() const noexcept {
 	// SIGCHLD that ends the wait), the watch, and any wait that has a due instant
 	// of its own (#179: `tail -f`'s interval), which is the one clock a command
 	// may bring with it.
+	// A PICK BRINGS THE ESC DEADLINE BACK (#251) and nothing else: its keys are
+	// decoded, and a lone Esc that closes it must resolve on time.
 	if (_phase == phase::executing)
-		soonest.reset();
+		soonest = _picking ? _decoder.deadline() : std::nullopt;
 	for (std::size_t i = 0; i < _await_count; ++i) {
 		const clock::time_point due = _awaits[i]->due;
 		if (due != clock::time_point::max() && (!soonest.has_value() || due < *soonest))
@@ -890,7 +892,9 @@ turn_result event_loop::turn(int timeout_ms) {
 	// and not to a line editor that is not on screen. The signal topic and the
 	// watch stay in: the first is how the foreground wait ends, and a history
 	// written by another shell is no less true during a command.
-	if (_fds.input >= 0 && _phase != phase::executing)
+	// UNLESS A COMMAND IS PICKING (#251): `zi` took the terminal back for the
+	// length of its list, and the keys are the picker's.
+	if (_fds.input >= 0 && (_phase != phase::executing || _picking))
 		tty_at = poll_on(_fds.input);
 	if (_signals != nullptr)
 		signal_at = poll_on(_signals->wakeup_fd());
@@ -985,7 +989,7 @@ turn_result event_loop::turn(int timeout_ms) {
 	// resolve a sequence that is still legitimately in flight (#111). Nothing to
 	// disambiguate while a command runs: `quiesce` reset the decoder and no byte
 	// has reached it since.
-	if (_phase != phase::executing)
+	if (_phase != phase::executing || _picking)
 		_decoder.expire(now, _events);
 
 	if (signal_at >= 0
@@ -1035,29 +1039,42 @@ turn_result event_loop::turn(int timeout_ms) {
 	// than deferred. Walking once more after the slices is three lines and keeps
 	// #201's property - the highlight lands in the turn that produced the
 	// keystroke, one paint where there used to be two.
+	// A NESTED PICK'S TURN WALKS ITS OWN VECTOR (#251). It runs from inside
+	// the outer walk - the line that ran `zi` was accepted by an event of it -
+	// and swapping `_carried_events` here would free what that walk is reading.
+	std::vector<leshper::event>& carried = _walk_depth == 0 ? _carried_events : _nested_events;
+	LESH_ASSERT(_walk_depth < 2 && "a pick nested inside a pick");
 	for (bool sliced = false;;) {
 		while (!_events.empty()) {
-			_carried_events.clear();
-			_carried_events.swap(_events);
-			for (const leshper::event& one : _carried_events) {
+			carried.clear();
+			carried.swap(_events);
+			++_walk_depth;
+			for (const leshper::event& one : carried) {
 				handle(one, result);
 				if (_exiting)
 					break;
 			}
-			result.events += _carried_events.size();
+			--_walk_depth;
+			result.events += carried.size();
 			if (_exiting)
 				break;
 		}
 		if (sliced || _exiting)
 			break;
 		sliced = true;
+		// THE PICK'S WAIT IS ANSWERED BY AN EVENT, not by a descriptor: the key
+		// that closed the picker was walked just now. Asked here, so the fiber
+		// waiting in `pick` gets its slice below rather than after a poll that
+		// has nothing left to wake it.
+		if (_picking && _await_count != 0)
+			service_awaits();
 		tick_fibers();
 	}
 
 	// NO RENDER WHILE A COMMAND RUNS (#208). The screen is the command's, the
 	// terminal is out of raw mode, and the frame that goes back up is the full
 	// repaint `resume_after_execution` asks for.
-	if (_needs_render && !_exiting && _phase != phase::executing) {
+	if (_needs_render && !_exiting && (_phase != phase::executing || _picking)) {
 		render();
 		result.rendered = true;
 	}
@@ -1143,6 +1160,20 @@ void event_loop::drain_signal_topic(turn_result& result) {
 	// `g_pending` for the signal (#134), and `resume_after_execution` re-reads the
 	// resize counter and the winsize on the way back.
 	if (_phase == phase::executing) {
+		// A PICK ANSWERS TWO OF THEM ITSELF (#251). A resize reflows its list,
+		// so it is an event as at a prompt; a SIGINT ends it, as Ctrl-C ends
+		// fzf, and is deferred as well - the shell's own handler has it pending
+		// for the command, which is the command's business.
+		if (_picking) {
+			if (resizes != _resizes_seen) {
+				_resizes_seen = resizes;
+				const terminal_size size = _terminal.size();
+				_events.push_back(leshper::resize_event{size.columns, size.rows});
+			}
+			if (std::find(_signal_numbers.begin(), _signal_numbers.end(), SIGINT)
+			    != _signal_numbers.end())
+				_pick_interrupted = true;
+		}
 		for (const int signo : _signal_numbers) {
 			// A LEVEL AND NOT A COUNT, exactly as the hub's own `_pending` is, which
 			// is what bounds this list by the number of signals that exist.
@@ -1309,7 +1340,9 @@ void event_loop::handle(const leshper::event& incoming, turn_result& result) {
 	    || _state.selection_active() != before_active)
 		kinds |= LESH_EVENT_SELECTION_CHANGED;
 
-	if (kinds != 0)
+	// NOT WHILE PICKING (#251): the emitters are parked with the command, and
+	// what a pick does to the state is put back when it ends.
+	if (kinds != 0 && !_picking)
 		notify_reactors(kinds);
 
 	// EVERYTHING THE TURN ASKED FOR, IN ORDER (#168). What an action requested -
@@ -1351,10 +1384,16 @@ void event_loop::carry_out(const leshper::effects& produced) {
 			}
 
 			case effect_index<leshper::line_accepted>:
+				// A PICK'S ENTER (#251) accepts the pick, not a line: the line is
+				// the one running. The same for the three below.
+				if (_picking)
+					break;
 				accept_current_line();
 				break;
 
 			case effect_index<leshper::line_cancelled>:
+				if (_picking)
+					break;
 				// #98 decision 2: discard the buffer, paint the indicator, fresh
 				// prompt. `$?` = 130 and the user's INT trap are the SHELL's, and
 				// `finish_cancelled_line` is how they are asked for - the loop still
@@ -1378,11 +1417,15 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				break;
 
 			case effect_index<leshper::end_of_file>:
+				if (_picking)
+					break;
 				_exiting = true;
 				_exit_status = std::get<leshper::end_of_file>(one).status;
 				break;
 
 			case effect_index<leshper::run_shell_function>:
+				if (_picking)
+					break;
 				run_bound_function(std::get<leshper::run_shell_function>(one));
 				break;
 
@@ -1428,9 +1471,17 @@ void event_loop::drain_registry_effects() {
 	// runs would otherwise be walked by the loop that is draining the queue it
 	// was appended to. The member keeps its capacity, which is what N-2 asks of
 	// everything a turn touches.
+	// AND NOT FROM A NESTED TURN (#251): a pick's turns run inside the carry
+	// below when the line that ran `zi` came off this queue, and swapping
+	// `_carried` there would free what the outer walk is reading. The queue
+	// waits for the outer drain's next turn.
+	if (_carrying_registry)
+		return;
 	_carried.clear();
 	_carried.swap(_registry->pending);
+	_carrying_registry = true;
 	carry_out(_carried);
+	_carrying_registry = false;
 }
 
 void event_loop::refresh_dispatch_table() {
@@ -2210,18 +2261,7 @@ void event_loop::run_bound_function(const leshper::run_shell_function& request) 
 	// would be a dead copy of the line above the live one. zsh's `zle -I` is the
 	// same idea, which a zsh widget has to remember to call; here it is the
 	// host's job. Up to the frame's top row, then erase to the end of the screen.
-	if (_have_previous && _fds.output >= 0) {
-		const replaced_frame frame = frame_top_above_cursor();
-		std::string erase{"\r"};
-		if (frame.top.row > 0) {
-			erase += "\x1b[";
-			erase += std::to_string(frame.top.row);
-			erase += 'A';
-		}
-		erase += "\x1b[J";
-		write_all(_fds.output, erase);
-	}
-	_have_previous = false;
+	erase_frame();
 
 	// THE ACCEPT PATH'S ORDER, for the accept path's reason: the function may
 	// fork, so the emitters are parked and the terminal handed back first.
@@ -2270,6 +2310,123 @@ void event_loop::run_bound_function(const leshper::run_shell_function& request) 
 	// whatever the function left. The prompt in it is fresh too, which is the
 	// whole of `leshper reset-prompt`: `run_function` re-evaluated it on its way
 	// out, `cd` and all.
+}
+
+void event_loop::erase_frame() {
+	if (_have_previous && _fds.output >= 0) {
+		const replaced_frame frame = frame_top_above_cursor();
+		std::string erase{"\r"};
+		if (frame.top.row > 0) {
+			erase += "\x1b[";
+			erase += std::to_string(frame.top.row);
+			erase += 'A';
+		}
+		erase += "\x1b[J";
+		write_all(_fds.output, erase);
+	}
+	_have_previous = false;
+}
+
+// ---------------------------------------------------------------------------
+// The nested pick (#251)
+// ---------------------------------------------------------------------------
+
+event_loop::pick_end event_loop::pick(std::uint32_t source, std::string_view query,
+                                      std::string_view prompt) {
+	// NOTHING TO DRAW ON, OR NOBODY TO DRAW FOR. The terminal is the loop's only
+	// when it manages one; a forked child - `$(zi)`, `zi | cat` - has a copy of
+	// this object and no business with the tty its parent is reading; and a pick
+	// opened from inside a pick would be a second frame over the first.
+	if (!_options.manage_terminal || _fds.input < 0 || _fds.output < 0 || _picking
+	    || _registry == nullptr || ::getpid() != g_main_pid || _phase != phase::executing)
+		return pick_end::unavailable;
+
+	// THE SHELL IS STOPPED IN `zi` FOR THE LENGTH OF THIS, so ADR-0009's
+	// tripwire comes down: a repaint reads the theme's variables, and nothing
+	// writes them until the builtin returns.
+	const shell_executing_flag::pause reading{*_executing};
+
+	// THE READ ENTRY'S ORDER, minus the phase: the terminal, the modes, the size.
+	// The emitters stay parked and the phase stays `executing` - this is a
+	// command's own read, like `read`'s, and everything a turn gates on the phase
+	// stays gated except what `_picking` lets back in.
+	ignore_background_write_signals();
+	(void)_terminal.reclaim();
+	_terminal.enter_raw();
+
+	// THE EDITOR STATE, WHOLE. The picker's accept stages its row into the
+	// buffer and Enter asks for `accept_line`; neither is wanted here, and the
+	// line under the pick may be one the user is still typing (a
+	// `directory_picker` key). A copy is human frequency and puts back every
+	// field - buffer, undo, walk, keymaps - without a list of them to keep.
+	leshper::state saved = _state;
+	_state.marks.clear();
+	_state.proposals.clear();
+	if (_signals != nullptr)
+		_resizes_seen = _signals->resize_count();
+	refresh_size_from_terminal();
+
+	std::string saved_prompt = std::move(_options.prompt);
+	_options.prompt.assign(prompt);
+
+	pick_end ended = pick_end::closed;
+	if (context_of(_state).loop().open_picker(_state, source, query) != LESH_OK) {
+		ended = pick_end::unavailable;
+	} else {
+		_picking = true;
+		_pick_interrupted = false;
+		_have_previous = false;
+		render();
+
+		const auto over = [this] {
+			return !_state.picker.active || _pick_interrupted || _exiting || _poll_failed;
+		};
+		struct pick_frame {
+			event_loop* loop;
+		} frame{this};
+		awaiter waiting{[](void* self, std::intptr_t& answer) noexcept {
+			                event_loop& me = *static_cast<pick_frame*>(self)->loop;
+			                answer = 0;
+			                return !me._state.picker.active || me._pick_interrupted
+			                       || me._exiting || me._poll_failed;
+		                },
+		                &frame,
+		                {-1, -1},
+		                {}};
+		(void)_sched.block_or_park(
+			waiting.slot,
+			// INLINE: this frame turns the loop itself, as `run_the_line` does
+			// for the fiber.
+			[&] {
+				while (!over())
+					(void)turn();
+				return 0;
+			},
+			[&] { enlist(waiting); });
+		_picking = false;
+		if (_pick_interrupted)
+			ended = pick_end::interrupted;
+
+		// A PICKER STILL OPEN - an interrupt, a terminal gone - is closed for the
+		// host too, so its snapshot goes and no choice is left behind.
+		if (_state.picker.active && _registry->host != nullptr) {
+			leshper::want_picker closing{};
+			closing.source = _state.picker.source;
+			closing.closing = true;
+			leshper::picker_rows ignored{};
+			(void)_registry->host->carry_out(closing, ignored);
+		}
+		erase_frame();
+	}
+
+	_options.prompt = std::move(saved_prompt);
+	_state = std::move(saved);
+	_needs_render = false;
+	// THE COMMAND GETS ITS TERMINAL BACK as `quiesce` left it: cooked, and the
+	// decoder's held bytes dropped.
+	_terminal.leave_raw();
+	_decoder.reset();
+	return ended;
 }
 
 // ---------------------------------------------------------------------------

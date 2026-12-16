@@ -533,6 +533,12 @@ public:
 	// through a name the user has not bound is a miss, not a crash.
 	action_result invoke(state& target, std::string_view name, const invocation& how);
 
+	// Opens a picker over `source` with `query` on `target`, as
+	// `lesh_picker_open` does from an action - for the HOST, which opens one for
+	// a command rather than for a key (`zi`, #251). No action runs and nothing is
+	// staged: the picker is state of its own. The ABI's status.
+	int32_t open_picker(state& target, std::uint32_t source, std::string_view query);
+
 	// Runs every reactor subscribed to `kinds`, against a snapshot of `target`.
 	//
 	// Synchronous, on this thread, which is the fake part. The token each

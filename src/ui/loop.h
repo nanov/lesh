@@ -809,6 +809,34 @@ public:
 	// repainted in full whether it wrote anything or not.
 	void run_bound_function(const leshper::run_shell_function& request);
 
+	// THE NESTED PICK (#251): a COMMAND asking for the editor's picker. `zi` is
+	// the one caller - a builtin that, like zoxide's `zi` running fzf, takes the
+	// terminal mid-command, shows a list, and returns what was chosen.
+	//
+	// Called from INSIDE `run_the_line` - on the execution fiber, or on this
+	// stack under `LESH_EXECUTION=inline` - with the loop quiesced. It takes the
+	// terminal back into raw mode, saves the editor state, opens a picker over
+	// `source` with `query` on a frame of its own (`prompt` before the query),
+	// and turns the loop until the picker closes: the turns read the tty and
+	// render while `_picking` is up, as they do at a prompt. The fiber parks on
+	// the waiter table meanwhile; inline, this frame turns the loop itself. Then
+	// the frame is erased, the editor state put back exactly as it was - a
+	// `directory_picker` key run from a half-typed line finds its line again -
+	// and the terminal handed back cooked.
+	//
+	// WHAT WAS PICKED IS THE HOST'S, not the loop's: the editor's closing
+	// question names the accepted match, and the host that answers the source
+	// keeps it (`editor_host::take_directory_choice`). The loop says only how the
+	// picker ended. While it is open, a line accept, a cancel, an end of file and
+	// a bound function are dropped: there is no line of the user's to act on.
+	enum class pick_end : std::uint8_t {
+		closed,        // an accept or a cancel; the host knows which
+		interrupted,   // SIGINT while it was open
+		unavailable,   // no terminal, a forked child, already picking, no source
+	};
+	pick_end pick(std::uint32_t source, std::string_view query, std::string_view prompt);
+	[[nodiscard]] bool picking() const noexcept { return _picking; }
+
 	// The console `$BUFFER`, `$LBUFFER`, `$RBUFFER` and `$CURSOR` resolve
 	// through (#186). The session installs it on `shell_state`; it is open only
 	// while `run_bound_function` is running one.
@@ -1123,6 +1151,11 @@ private:
 	// keystroke, so the layout it mints is not on N-1's hot path.
 	[[nodiscard]] replaced_frame frame_top_above_cursor();
 
+	// The frame on screen, gone: up to its top row, then erase to the end of the
+	// screen, and nothing left to diff against. What a bound function (#186) and
+	// a pick (#251) do before and after they draw over where the prompt was.
+	void erase_frame();
+
 	// The user's `LESH_COLOR_*` over the default theme, re-read every repaint
 	// (#216). `names` is the registry's own style vector, whose index IS the id -
 	// the same argument `style_table::sync` is given, and this runs directly after
@@ -1349,6 +1382,20 @@ private:
 	// terminal handoff's bookkeeping and nothing else: the emitters group's own bit
 	// is the scheduler's, derived from `_phase`.
 	bool _quiesced = false;
+	// THE NESTED PICK (#251), up while `pick` is waiting for its picker. It lets
+	// the tty, the ESC deadline and the render back into a turn taken during a
+	// command, and nothing else: timers, the emitters and the dropped signals
+	// stay as `executing` has them.
+	bool _picking = false;
+	// SIGINT drained while picking: the pick ends on it.
+	bool _pick_interrupted = false;
+	// How deep the event walk is. A nested pick's turns walk events from inside
+	// the outer walk - the line that ran `zi` was accepted from it - so the
+	// inner walk takes `_nested_events` and never the vector the outer one holds.
+	std::size_t _walk_depth = 0;
+	std::vector<leshper::event> _nested_events;
+	// A registry drain in progress; a nested turn leaves the queue to it.
+	bool _carrying_registry = false;
 	std::size_t _applied = 0;
 	std::size_t _dropped = 0;
 	std::size_t _timer_dispatches = 0;

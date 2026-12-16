@@ -130,6 +130,12 @@ namespace {
 } // namespace
 
 bool matches_keywords(std::string_view path, std::span<const std::string> words) noexcept {
+	return matches_keywords(path, words, std::span<std::size_t>{});
+}
+
+bool matches_keywords(std::string_view path, std::span<const std::string> words,
+                      std::span<std::size_t> starts) noexcept {
+	const bool record = starts.size() >= words.size();
 	if (words.empty())
 		return true;
 	// The LAST word first, and its LAST occurrence: nothing after it may be a
@@ -140,6 +146,8 @@ bool matches_keywords(std::string_view path, std::span<const std::string> words)
 		return false;
 	if (path.find('/', at + last.size()) != std::string_view::npos)
 		return false;
+	if (record)
+		starts[words.size() - 1] = at;
 	path = path.substr(0, at);
 	// Then every earlier word, right to left, each strictly before the one after
 	// it - which is "in order" and is why `foo o bar` does not match `/foo/bar`.
@@ -147,6 +155,8 @@ bool matches_keywords(std::string_view path, std::span<const std::string> words)
 		const std::size_t found = last_occurrence(path, words[i]);
 		if (found == std::string_view::npos)
 			return false;
+		if (record)
+			starts[i] = found;
 		path = path.substr(0, found);
 	}
 	return true;
