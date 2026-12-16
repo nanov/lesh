@@ -729,29 +729,30 @@ namespace {
 // A substring operand that is nothing but a decimal number - `${x:3:5}`, `${x: -2}`
 // - which is nearly every one written. Answered without expanding or evaluating
 // anything, so the common case costs a few compares, and so completion's mode,
-// which has no arithmetic state, can still take it. Anything else, a leading zero
-// (octal) included, is left to the evaluator. Blank or empty is zero, as
-// arithmetic on nothing is.
+// which has no arithmetic state, can still take it. The digits are read by
+// scan_digits against numeric.h's substring_operand row, which saturates an
+// overlong literal exactly as the evaluator does, so the fast path and `$(( ))`
+// agree on every input both accept (#239). A leading zero (octal) is left to the evaluator. Blank or empty is
+// zero, as arithmetic on nothing is.
 bool plain_integer(std::string_view text, int64_t& out) noexcept {
-	size_t i = 0;
-	const auto blank = [&] { return text[i] == ' ' || text[i] == '\t' || text[i] == '\n'; };
-	while (i < text.size() && blank())
-		++i;
-	const bool negative = i < text.size() && text[i] == '-';
-	if (negative)
-		++i;
-	const size_t digits_at = i;
-	int64_t value = 0;
-	while (i < text.size() && text[i] >= '0' && text[i] <= '9' && i - digits_at < 18)
-		value = value * 10 + (text[i++] - '0');
-	const size_t digits = i - digits_at;
-	if ((digits == 0 && negative) || (digits > 1 && text[digits_at] == '0'))
-		return false;
-	while (i < text.size() && blank())
-		++i;
-	if (i != text.size())
-		return false;  // an operator, a name, an expansion, or a 19th digit
-	out = negative ? -value : value;
+	const numeric_policy& policy = policy_for(numeric_site::substring_operand);
+	size_t at = 0;
+	while (at < text.size() && is_blank(text[at], policy.blanks))
+		++at;
+	const bool negative = at < text.size() && text[at] == '-';
+	at += negative || (at < text.size() && text[at] == '+');
+	const digit_run run = scan_digits(text.substr(at), 10, numeric_limit(policy, negative));
+	if (run.consumed == 0 && at != 0 && !is_blank(text[at - 1], policy.blanks))
+		return false;  // a sign alone is no number
+	if (run.consumed > 1 && text[at] == '0')
+		return false;  // octal
+	at += run.consumed;
+	while (at < text.size() && is_blank(text[at], policy.blanks))
+		++at;
+	if (at != text.size())
+		return false;  // an operator, a name, an expansion
+	// Unsigned negation, defined for every magnitude the row's limit admits.
+	out = static_cast<int64_t>(negative ? uint64_t{0} - run.value : run.value);
 	return true;
 }
 

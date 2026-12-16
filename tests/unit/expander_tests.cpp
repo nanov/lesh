@@ -1610,6 +1610,22 @@ TEST_F(SubstringTest, ALiteralOffsetNeedsNoArithmeticState) {
 	EXPECT_EQ(status, expansion_status::unsupported_construct);
 }
 
+TEST_F(SubstringTest, APlainNumberAgreesWithArithmeticPastTheLimit) {
+	// The fast path reads the digits itself, and must answer what `$(( ))`
+	// answers for the same text: an overlong literal saturates, and its negation
+	// is -INT64_MAX (#239).
+	params.vars["x"] = "abcdef";
+	EXPECT_EQ(e("echo \"${x:99999999999999999999}\""), (fields_t{"echo", ""}));
+	EXPECT_EQ(e("echo \"${x:$((99999999999999999999))}\""), (fields_t{"echo", ""}));
+	EXPECT_EQ(e("echo ${x: -99999999999999999999}"), (fields_t{"echo", "abcdef"}));
+	EXPECT_EQ(e("echo ${x:$((-99999999999999999999))}"), (fields_t{"echo", "abcdef"}));
+	EXPECT_EQ(e("echo ${x:1:99999999999999999999}"), (fields_t{"echo", "bcdef"}));
+	EXPECT_EQ(e("echo ${x: -9223372036854775807:2}"), (fields_t{"echo", "ab"}));
+	EXPECT_TRUE(refused("echo ${x:1:-99999999999999999999}"));
+	EXPECT_TRUE(refused("echo ${x:1:$((-99999999999999999999))}"));
+	EXPECT_EQ(e("echo ${x: +2}"), (fields_t{"echo", "cdef"})) << "a unary plus";
+}
+
 TEST_F(SubstringTest, CountsCharactersNotBytes) {
 	params.vars["m"] = "h\xC3\xA9llo";                                         // héllo
 	EXPECT_EQ(e("echo ${m:1:3}"), (fields_t{"echo", "\xC3\xA9ll"}));

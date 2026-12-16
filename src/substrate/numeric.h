@@ -108,6 +108,7 @@ enum class numeric_site : uint8_t {
 	terminal_columns,             // `$COLUMNS` read by `ls -C`            ls.cpp
 	follow_pid,                   // `tail -f --pid=123`                 tail.cpp
 	follow_unchanged_stats,       // `tail --max-unchanged-stats=5`      tail.cpp
+	substring_operand,            // `${x:3:5}`                     expander.cpp
 	count_,                       // must stay last
 };
 
@@ -196,6 +197,15 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// bound.
 	{numeric_site::follow_pid,                 0,              kNumericIntMax, false, numeric_blanks::none},
 	{numeric_site::follow_unchanged_stats,     0,              INT64_MAX,      false, numeric_blanks::none},
+	// A substring offset or length written as a plain decimal (#239), read
+	// without evaluating it but answering exactly what arithmetic would for the
+	// same text: blanks are arithmetic's, a sign is unary, and a literal too
+	// large SATURATES at INT64_MAX before the minus applies - so the low bound is
+	// -INT64_MAX, not INT64_MIN, and `${x: -99999999999999999999}` lands where
+	// `${x:$((-99999999999999999999))}` does. The caller scans with this row's
+	// limit and takes the clamp without refusing, because arithmetic does not
+	// refuse an overlong literal either.
+	{numeric_site::substring_operand,          -INT64_MAX,     INT64_MAX,      true,  numeric_blanks::whitespace},
 };
 
 // The registry guard, in #35's shape. The first catches a site added to the enum
