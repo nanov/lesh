@@ -136,8 +136,17 @@ struct elide_ring {
 		}
 		if (!write_all(buffer, static_cast<std::size_t>(cursor - buffer)))
 			return write_failed("head");
-		if (remaining == 0)
+		if (remaining == 0) {
+			// THE OVER-READ GOES BACK where it can. A line count only learns where
+			// line N ends by reading past it, so unlike `head_bytes` it cannot ask
+			// for just what it wants; a descriptor that seeks is handed the rest of
+			// the block back, which is POSIX's rule for a utility that stops before
+			// end of file and what keeps `{ head -n 1; cat; } < file` whole. A pipe
+			// refuses the seek, and there the bytes are gone as they are for GNU's.
+			if (cursor != end)
+				(void)::lseek(fd, -static_cast<off_t>(end - cursor), SEEK_CUR);
 			return true;
+		}
 	}
 }
 

@@ -2250,6 +2250,19 @@ TEST_F(LeshniciUtilitiesTest, HeadMinusCLeavesTheRestOfASharedDescriptorAlone) {
 	EXPECT_EQ(capture("{ head -c 3; cat; } < " + data_file("five")), "1\n2\n3\n4\n5\n");
 }
 
+TEST_F(LeshniciUtilitiesTest, HeadMinusNLeavesASeekableDescriptorJustPastTheLastLine) {
+	// The line count cannot ask `read` for only what it wants - it does not know
+	// where line N ends until it has read past it - so on a descriptor that can
+	// seek it gives the over-read back. POSIX asks this of every utility that stops
+	// before end of file, and BSD's and GNU's `head` both do it.
+	write_file("five", "1\n2\n3\n4\n5\n");
+	EXPECT_EQ(capture("{ head -n 2; cat; } < " + data_file("five")), "1\n2\n3\n4\n5\n");
+	EXPECT_EQ(capture("{ head -n 2 >/dev/null; head -n 1; } < " + data_file("five")), "3\n");
+	write_file("nul", std::string{"a\0b\0c\0", 6});
+	EXPECT_EQ(capture("{ head -z -n 1 >/dev/null; cat; } < " + data_file("nul")),
+	          std::string("b\0c\0", 4));
+}
+
 TEST_F(LeshniciUtilitiesTest, TheLastOfMinusCAndMinusNSaysWhichUnitTheCountIsIn) {
 	// One field, two letters, and the second store wins - `cd`'s -L/-P property
 	// carried up to a count. GNU's head answers these two the same way; BSD's
