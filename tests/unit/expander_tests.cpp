@@ -1484,3 +1484,215 @@ TEST_F(ExpanderTest, QuotingStillSuppressesTheWalkEntirely) {
 	          (std::vector<std::string>{"echo", scratch.file("aXb")}))
 		<< "an escape before an ordinary byte is removed too, and opens nothing";
 }
+
+// --- ${x:offset:length} (#239) -------------------------------------------------
+//
+// Every expectation below was measured against zsh 5.9 and bash 5.3 on macOS;
+// where they differ the test says which one lesh follows, and it is zsh.
+
+namespace {
+
+using fields_t = std::vector<std::string>;
+
+class SubstringTest : public ExpanderTest {
+protected:
+	FakeVars vars;
+
+	fields_t e(std::string_view src) {
+		return expand(src, nullptr, nullptr, nullptr, &vars);
+	}
+	// Expands `src` and reports whether it was refused: a fatal error at
+	// expansion_error, which is what stops a non-interactive shell.
+	bool refused(std::string_view src) {
+		expansion_status status = expansion_status::ok;
+		bool fatal = false;
+		std::ignore = expand(src, nullptr, &status, &fatal, &vars);
+		return fatal && status == expansion_status::expansion_error;
+	}
+};
+
+} // namespace
+
+TEST_F(SubstringTest, TakesCharactersFromAnOffset) {
+	params.vars["x"] = "abcdef";
+	EXPECT_EQ(e("echo ${x:1}"), (fields_t{"echo", "bcdef"}));
+	EXPECT_EQ(e("echo ${x:1:2}"), (fields_t{"echo", "bc"}));
+	EXPECT_EQ(e("echo ${x:0}"), (fields_t{"echo", "abcdef"}));
+	EXPECT_EQ(e("echo ${x::2}"), (fields_t{"echo", "ab"})) << "an empty offset is zero";
+	EXPECT_EQ(e("echo ${x:3:100}"), (fields_t{"echo", "def"}));
+	EXPECT_EQ(e("echo \"${x:2:0}\""), (fields_t{"echo", ""})) << "length zero";
+	EXPECT_EQ(e("echo \"${x:6}\""), (fields_t{"echo", ""}));
+	EXPECT_EQ(e("echo \"${x:10}\""), (fields_t{"echo", ""})) << "past the end";
+	EXPECT_EQ(e("echo ${x:1 :2 }"), (fields_t{"echo", "bc"})) << "blanks are arithmetic's";
+	EXPECT_EQ(e("echo [${x:1:2}${x:3:1}]"), (fields_t{"echo", "[bcd]"}));
+}
+
+TEST_F(SubstringTest, ANegativeOffsetCountsFromTheEnd) {
+	params.vars["x"] = "abcdef";
+	EXPECT_EQ(e("echo ${x: -2}"), (fields_t{"echo", "ef"}));
+	EXPECT_EQ(e("echo ${x:(-2)}"), (fields_t{"echo", "ef"}));
+	EXPECT_EQ(e("echo ${x: -2:1}"), (fields_t{"echo", "e"}));
+	EXPECT_EQ(e("echo ${x:-2}"), (fields_t{"echo", "abcdef"}))
+		<< "`:-` is still the default-value operator, in both shells";
+	EXPECT_EQ(e("echo ${unset:-2}"), (fields_t{"echo", "2"}));
+	// zsh clamps an offset before the start to the start; bash substitutes
+	// nothing. zsh is the parity target.
+	EXPECT_EQ(e("echo ${x: -10}"), (fields_t{"echo", "abcdef"}));
+	EXPECT_EQ(e("echo ${x: -10:2}"), (fields_t{"echo", "ab"}));
+}
+
+TEST_F(SubstringTest, ANegativeLengthCountsFromTheEnd) {
+	params.vars["x"] = "abcdef";
+	EXPECT_EQ(e("echo ${x:1:-2}"), (fields_t{"echo", "bcd"}));
+	EXPECT_EQ(e("echo ${x: -3:-1}"), (fields_t{"echo", "de"}));
+	EXPECT_EQ(e("echo ${x: -10:-1}"), (fields_t{"echo", "abcde"}));
+	EXPECT_EQ(e("echo \"${x:5:-1}\""), (fields_t{"echo", ""})) << "end meets offset";
+	// An end before the offset is an error in both shells.
+	EXPECT_TRUE(refused("echo ${x:1:-10}"));
+	EXPECT_TRUE(refused("echo ${x:4:-3}"));
+	EXPECT_TRUE(refused("echo ${x:6:-1}"));
+	EXPECT_TRUE(refused("echo ${x:10:-1}")) << "zsh: an offset past the end is not clamped first";
+}
+
+TEST_F(SubstringTest, OffsetAndLengthAreArithmetic) {
+	params.vars["x"] = "abcdef";
+	params.vars["n"] = "1";
+	vars.values["i"] = 2;
+	EXPECT_EQ(e("echo ${x:1+1:2*2}"), (fields_t{"echo", "cdef"}));
+	EXPECT_EQ(e("echo ${x: i}"), (fields_t{"echo", "cdef"}));
+	EXPECT_EQ(e("echo ${x:1: i}"), (fields_t{"echo", "bc"}));
+	EXPECT_EQ(e("echo ${x:1+i}"), (fields_t{"echo", "def"}));
+	EXPECT_EQ(e("echo ${x:_}"), (fields_t{"echo", "abcdef"})) << "`_` is no letter";
+	EXPECT_EQ(e("echo ${x:$n:2}"), (fields_t{"echo", "bc"}));
+	EXPECT_EQ(e("echo ${x:${n}:2}"), (fields_t{"echo", "bc"}));
+	EXPECT_EQ(e("echo ${x:${z:-2}:2}"), (fields_t{"echo", "cd"}))
+		<< "a colon inside a nested expansion does not end the offset";
+	EXPECT_EQ(e("echo ${x:$((1?2:3))}"), (fields_t{"echo", "cdef"}));
+	EXPECT_EQ(e("echo ${x:0x2}"), (fields_t{"echo", "cdef"}));
+	EXPECT_EQ(e("echo \"${x:010}\""), (fields_t{"echo", ""})) << "octal eight";
+	EXPECT_EQ(e("echo ${x:!1}"), (fields_t{"echo", "abcdef"}));
+	EXPECT_EQ(e("echo ${x:~1}"), (fields_t{"echo", "ef"}));
+	EXPECT_EQ(e("echo \"${x:1:$nothing}\""), (fields_t{"echo", ""}))
+		<< "a length that EXPANDS to nothing is zero";
+	EXPECT_EQ(e("echo ${x:$nothing:2}"), (fields_t{"echo", "ab"}));
+	vars.values["k"] = 0;
+	std::ignore = e("echo ${unset:(k+=1)}");
+	EXPECT_EQ(vars.values["k"], 1) << "zsh evaluates the offset of an unset parameter too";
+	EXPECT_TRUE(refused("echo ${x:1/0}"));
+	EXPECT_TRUE(refused("echo ${x:1a}"));
+}
+
+TEST_F(SubstringTest, ALiteralOffsetNeedsNoArithmeticState) {
+	// Completion's mode has no variables to evaluate against. A plain number does
+	// not need any, and the fast path that answers it is the common case.
+	params.vars["x"] = "abcdef";
+	EXPECT_EQ(expand("echo ${x:1:2} ${x: -2}"), (fields_t{"echo", "bc", "ef"}));
+	expansion_status status = expansion_status::ok;
+	std::ignore = expand("echo ${x:i}", nullptr, &status);
+	EXPECT_NE(status, expansion_status::ok);
+	std::ignore = expand("echo ${x:1+1}", nullptr, &status);
+	EXPECT_EQ(status, expansion_status::unsupported_construct);
+}
+
+TEST_F(SubstringTest, CountsCharactersNotBytes) {
+	params.vars["m"] = "h\xC3\xA9llo";                                         // héllo
+	EXPECT_EQ(e("echo ${m:1:3}"), (fields_t{"echo", "\xC3\xA9ll"}));
+	EXPECT_EQ(e("echo ${m: -3}"), (fields_t{"echo", "llo"}));
+	EXPECT_EQ(e("echo ${m:0:2}"), (fields_t{"echo", "h\xC3\xA9"}));
+	params.vars["j"] = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xE3\x83\x86\xE3\x82\xAD";  // 日本語テキ
+	EXPECT_EQ(e("echo ${j:2:2}"), (fields_t{"echo", "\xE8\xAA\x9E\xE3\x83\x86"}));
+	EXPECT_EQ(e("echo ${j: -1}"), (fields_t{"echo", "\xE3\x82\xAD"}));
+	params.vars["c"] = "e\xCC\x81x";
+	EXPECT_EQ(e("echo ${c:1:1}"), (fields_t{"echo", "\xCC\x81"})) << "code points";
+	params.vars["bad"] = "\xFF\xFE" "ab";
+	EXPECT_EQ(e("echo ${bad:1:2}"), (fields_t{"echo", "\xFE" "a"})) << "a bad byte is one";
+}
+
+TEST_F(SubstringTest, UnsetAndEmptyAreEmpty) {
+	params.vars["empty"] = "";
+	EXPECT_EQ(e("echo \"${unset:1:2}\""), (fields_t{"echo", ""}));
+	EXPECT_EQ(e("echo \"${empty:1:2}\""), (fields_t{"echo", ""}));
+	EXPECT_EQ(e("echo ${unset:1:2}"), (fields_t{"echo"})) << "unquoted, no field at all";
+}
+
+TEST_F(SubstringTest, TheResultIsSplitUnquotedAndKeptWholeQuoted) {
+	params.vars["x"] = "a b  c";
+	EXPECT_EQ(e("echo ${x:0:5}"), (fields_t{"echo", "a", "b"}));
+	EXPECT_EQ(e("echo \"${x:0:5}\""), (fields_t{"echo", "a b  "}));
+	EXPECT_EQ(e("echo \"<${x:2}>\""), (fields_t{"echo", "<b  c>"}));
+}
+
+TEST_F(SubstringTest, SlicesThePositionalParameters) {
+	params.args = {"a", "b", "c", "d", "e"};
+	EXPECT_EQ(e("printf \"${@:2:2}\""), (fields_t{"printf", "b", "c"}));
+	EXPECT_EQ(e("printf \"${*:2:2}\""), (fields_t{"printf", "b c"}));
+	EXPECT_EQ(e("printf ${@:2:2}"), (fields_t{"printf", "b", "c"}));
+	EXPECT_EQ(e("printf \"${@:2}\""), (fields_t{"printf", "b", "c", "d", "e"}));
+	EXPECT_EQ(e("printf \"${@: -2}\""), (fields_t{"printf", "d", "e"}));
+	EXPECT_EQ(e("printf \"${@: -2:1}\""), (fields_t{"printf", "d"}));
+	EXPECT_EQ(e("printf \"x${@:2:2}y\""), (fields_t{"printf", "xb", "cy"}));
+	// Offset zero is $0 in both shells.
+	EXPECT_EQ(e("printf \"${@:0:2}\""), (fields_t{"printf", "lesh", "a"}));
+	EXPECT_EQ(e("printf \"${*:0}\""), (fields_t{"printf", "lesh a b c d e"}));
+	// zsh takes a negative length from the end and clamps a negative offset; bash
+	// refuses the first and substitutes nothing for the second.
+	EXPECT_EQ(e("printf \"${@:1:-1}\""), (fields_t{"printf", "a", "b", "c", "d"}));
+	EXPECT_EQ(e("printf \"${@:0:-1}\""), (fields_t{"printf", "lesh", "a", "b", "c", "d"}));
+	EXPECT_EQ(e("printf \"${@: -7}\""), (fields_t{"printf", "a", "b", "c", "d", "e"}));
+	EXPECT_EQ(e("printf \"${@:5:-1}\""), (fields_t{"printf"}));
+	EXPECT_TRUE(refused("printf \"${@:7:-1}\""));
+	EXPECT_TRUE(refused("printf \"${@:2:-9}\""));
+	// Nothing selected is zero fields for "$@" and one empty one for "$*".
+	EXPECT_EQ(e("printf \"${@:7}\" z"), (fields_t{"printf", "z"}));
+	EXPECT_EQ(e("printf \"${@:2:0}\" z"), (fields_t{"printf", "z"}));
+	EXPECT_EQ(e("printf \"${*:7}\" z"), (fields_t{"printf", "", "z"}));
+	params.separators = "-";
+	EXPECT_EQ(e("printf \"${*:2:2}\""), (fields_t{"printf", "b-c"}));
+}
+
+TEST_F(SubstringTest, SlicesOnePositionalParameter) {
+	params.args = {"abcdef"};
+	EXPECT_EQ(e("echo ${1:2:2}"), (fields_t{"echo", "cd"}));
+}
+
+TEST_F(SubstringTest, ShapesZshReadsAsModifiersAreRefused) {
+	// A letter straight after the colon is a zsh modifier - `${x:a}` is an
+	// absolute path there, `${x:h}` a dirname - so reading it as bash's
+	// arithmetic would make a zsh script silently wrong. lesh has no modifiers yet,
+	// so it refuses, as zsh does for a letter it does not know.
+	params.vars["x"] = "abcdef";
+	vars.values["i"] = 2;
+	EXPECT_TRUE(refused("echo ${x:i}"));
+	EXPECT_TRUE(refused("echo ${x:a}"));
+	EXPECT_TRUE(refused("echo ${x:1:i}"));
+	// And the shapes zsh rejects outright.
+	EXPECT_TRUE(refused("echo ${x:}"));
+	EXPECT_TRUE(refused("echo ${x:2:}")) << "bash reads an empty length as zero";
+	EXPECT_TRUE(refused("echo ${x:1:2:3}"));
+	EXPECT_TRUE(refused("echo ${x:1::}"));
+}
+
+// Every modifier lesh does not implement is a "bad substitution", never the
+// whole value and never an empty one. Before #239 each of these substituted one
+// or the other at status zero.
+TEST_F(SubstringTest, AnUnsupportedModifierIsABadSubstitution) {
+	params.vars["x"] = "abcdef";
+	params.vars["y"] = "x";
+	params.args = {"a"};
+	for (const char* form :
+	     {"${x/b/X}", "${x//b/X}", "${x^^}", "${x^}", "${x,,}", "${x,}", "${x~}",
+	      "${x@Q}", "${!y}", "${x!}", "${x.y}", "${x;}", "${x }", "${ x}", "${=x}",
+	      "${(U)x}", "${#x:1}", "${a[1]}", "${1a}", "${}", "${x*}", "${@/a/b}"}) {
+		const std::string src = std::string("echo ") + form;
+		EXPECT_TRUE(refused(src)) << form;
+	}
+}
+
+TEST_F(SubstringTest, TheOperatorsAroundItAreUntouched) {
+	params.vars["x"] = "abcdef";
+	params.args = {"a", "b"};
+	EXPECT_EQ(e("echo ${x:+2:2} ${x:-2} ${x:=q} ${x:?m}"),
+	          (fields_t{"echo", "2:2", "abcdef", "abcdef", "abcdef"}));
+	EXPECT_EQ(e("echo ${#:-y} ${#x} ${x#a} ${x%f} ${10-ten}"),
+	          (fields_t{"echo", "2", "6", "bcdef", "abcde", "ten"}));
+}

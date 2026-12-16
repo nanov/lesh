@@ -697,3 +697,21 @@ TEST(HereDocDelimiter, DollarSingleQuoteIsDecodedAndQuotes) {
 	EXPECT_TRUE(here_doc_delimiter_matches("x$'E'y", "xEy"))
 		<< "and it composes with the rest of the word";
 }
+
+// --- ${x:offset:length} is delimited like any other ${...} (#239) -------------
+
+TEST(Lexer, ASubstringExpansionIsOneSegmentBlanksAndAll) {
+	// The interior is the expander's grammar; the lexer only has to keep the
+	// blank in `${x: -2}` and the parenthesis in `${x:(-2)}` inside the word.
+	const auto words = lex_all("echo ${x: -2} ${x:(-2)} ${@:2:2} ${x:1:${n:-2}}x");
+	ASSERT_EQ(words.size(), 5u);
+	EXPECT_EQ(words[1].text, "${x: -2}");
+	EXPECT_EQ(words[2].text, "${x:(-2)}");
+	EXPECT_EQ(words[3].text, "${@:2:2}");
+	EXPECT_EQ(words[4].text, "${x:1:${n:-2}}x");
+
+	lexer seg{"${x: -2:1}"};
+	const token t = seg.next(lex_mode::word_interior);
+	EXPECT_EQ(t.kind, token_kind::seg_parameter);
+	EXPECT_EQ(t.length, 10u) << "one segment, the whole expansion";
+}

@@ -387,6 +387,34 @@ private:
 	// input, and the message that names neither is the one nobody can act on.
 	void report_arithmetic(const char* why, std::string_view expression) noexcept;
 
+	// `text` expanded and then evaluated as arithmetic: the interior of `$((...))`
+	// and each operand of `${x:offset:length}`. Every refusal is reported and
+	// recorded here; `value` is set only when the result is ok. `blank_is_zero`
+	// is the operands': one that expands to nothing is zero there.
+	[[nodiscard]] expansion_status evaluate_arithmetic(std::string_view text,
+	                                                   int64_t& value,
+	                                                   bool blank_is_zero = false) noexcept;
+
+	// `${x:offset:length}` (#239), its operands evaluated.
+	struct substring_bounds {
+		int64_t offset = 0;
+		int64_t length = 0;
+		bool has_length = false;
+	};
+	[[nodiscard]] expansion_status evaluate_substring(std::string_view offset,
+	                                                  std::string_view length,
+	                                                  bool has_length,
+	                                                  substring_bounds& out) noexcept;
+	// The characters of `value` the bounds select. False, reported, when a negative
+	// length ends before the offset.
+	[[nodiscard]] bool slice_characters(std::string_view value, const substring_bounds& b,
+	                                    std::string_view& out) noexcept;
+	// The same for `${@:offset:length}`: the half-open run of argument indices the
+	// bounds select, where index 0 is `$0`.
+	[[nodiscard]] bool slice_arguments(const substring_bounds& b, size_t& first,
+	                                   size_t& last) noexcept;
+	void report_substring_order(int64_t end, int64_t start) noexcept;
+
 	// How deep expansion may nest.
 	//
 	// The expander is re-entrant BY DESIGN - a parameter default, an assignment

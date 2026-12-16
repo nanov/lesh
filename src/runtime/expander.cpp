@@ -157,19 +157,117 @@ enum class param_op {
 	trim_prefix_long,   // ${x##pat}
 	trim_suffix_short,  // ${x%pat}
 	trim_suffix_long,   // ${x%%pat}
+	substring,          // ${x:offset}  ${x:offset:length}  (#239)
+	// Anything else. A "bad substitution", never a value: before #239 an operator
+	// lesh did not know was read as part of the NAME or dropped, so `${x:1:1}`
+	// substituted all of x and `${x/a/b}` nothing, both at status zero.
+	invalid,
 };
 
 struct parsed_parameter {
 	std::string_view name;
 	param_op op = param_op::none;
-	std::string_view argument;
+	std::string_view argument;   // for `substring`, the offset
+	std::string_view length;     // `substring` only, when has_length
 	bool colon = false;  // the colon variants also treat empty as unset
+	bool has_length = false;
 };
+
+// How many bytes of `body` are the parameter's NAME: a variable name, a run of
+// digits, or one special parameter. Zero when it starts with none of them.
+size_t parameter_name_length(std::string_view body) noexcept {
+	const unsigned char first = static_cast<unsigned char>(body[0]);
+	size_t n = 1;
+	if (first >= '0' && first <= '9') {
+		while (n < body.size() && body[n] >= '0' && body[n] <= '9')
+			++n;
+		return n;
+	}
+	switch (first) {
+		case '?': case '#': case '$': case '!': case '@': case '*': case '-':
+			return 1;
+		default:
+			break;
+	}
+	if (!lesh::string_utils::is_valid_var_name_first_char(first))
+		return 0;
+	while (n < body.size() && lesh::string_utils::is_valid_var_name_non_first_char(
+	                              static_cast<unsigned char>(body[n])))
+		++n;
+	return n;
+}
+
+constexpr bool is_ascii_letter(char c) noexcept {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+// The first `:` in `text` that is not quoted and not inside a nested `${...}`,
+// `$(...)` or `$((...))` - what separates a substring's offset from its length.
+//
+// A bare parenthesis does NOT hide a colon, which is zsh's rule and not bash's:
+// `${x:(1?2:3)}` is an error in zsh 5.9 and `cdef` in bash 5.3. The nested
+// expansion is the spelling both accept, `${x:$((1?2:3))}`.
+size_t substring_colon(std::string_view text) noexcept {
+	size_t depth = 0;
+	for (size_t i = 0; i < text.size(); ++i) {
+		const char c = text[i];
+		if (c == '\\') {
+			++i;
+		} else if (c == '\'' || c == '"' || c == '`') {
+			for (++i; i < text.size() && text[i] != c; ++i)
+				if (c != '\'' && text[i] == '\\')
+					++i;
+		} else if (c == '$' && i + 1 < text.size() &&
+		           (text[i + 1] == '{' || text[i + 1] == '(')) {
+			++depth;
+			++i;
+		} else if (depth > 0 && (c == '{' || c == '(')) {
+			++depth;
+		} else if (depth > 0 && (c == '}' || c == ')')) {
+			--depth;
+		} else if (depth == 0 && c == ':') {
+			return i;
+		}
+	}
+	return std::string_view::npos;
+}
+
+// `${name:` has been read and what follows is not `-`, `=`, `?` or `+`: the
+// substring form, or one of the shapes zsh refuses (#239).
+//
+// zsh reads a LETTER straight after the colon as a history modifier - `${x:a}` is
+// an absolute path, `${x:h}` a dirname - where bash reads it as arithmetic on a
+// variable. lesh has no modifiers yet, and taking bash's reading would make a zsh
+// script silently wrong, so it is refused, as zsh refuses a letter it does not
+// know. A blank first makes it arithmetic in both: `${x: i}`.
+//
+// zsh also refuses an empty length (`${x:2:}`, which bash reads as zero) and
+// anything after the length (`${x:1:2:3}`). An empty OFFSET is zero in both.
+void parse_substring(std::string_view rest, parsed_parameter& out) noexcept {
+	if (rest.empty() || is_ascii_letter(rest[0])) {
+		out.op = param_op::invalid;
+		return;
+	}
+	out.op = param_op::substring;
+	const size_t colon = substring_colon(rest);
+	if (colon == std::string_view::npos) {
+		out.argument = rest;
+		return;
+	}
+	out.argument = rest.substr(0, colon);
+	out.length = rest.substr(colon + 1);
+	out.has_length = true;
+	if (out.length.empty() || is_ascii_letter(out.length[0]) ||
+	    substring_colon(out.length) != std::string_view::npos)
+		out.op = param_op::invalid;
+}
 
 parsed_parameter parse_parameter(std::string_view body) noexcept {
 	parsed_parameter out;
-	if (body.empty())
+	if (body.empty()) {
+		out.op = param_op::invalid;  // `${}`
 		return out;
+	}
 
 	// A body that is exactly one special parameter is a NAME, not an operator.
 	// `$?` is the exit status; `${x?msg}` is the error-if-unset form. Without this
@@ -198,20 +296,28 @@ parsed_parameter parse_parameter(std::string_view body) noexcept {
 		return out;
 	}
 
-	// Scan for the operator, which starts after the name. It starts at 1 for `#`
-	// because `#` is itself a parameter name and every operator character can
-	// follow it: `${#-y}`, `${#+y}`, `${#=y}`. Starting at 0 read the `#` AS the
-	// operator and left the name empty.
-	size_t at = body[0] == '#' ? 1 : 0;
-	while (at < body.size() && body[at] != ':' && body[at] != '-' && body[at] != '=' &&
-	       body[at] != '?' && body[at] != '+' && body[at] != '#' && body[at] != '%')
-		++at;
-
+	// The operator starts right after the NAME, read by the name's own grammar.
+	// `#` is itself a parameter name and every operator character can follow it:
+	// `${#-y}`, `${#+y}`, `${#=y}`.
+	//
+	// This used to scan forward to the first operator character instead, which
+	// made whatever came before it part of the name: `${x/a/b}` looked up a
+	// variable called `x/a/b` and substituted nothing at status zero (#239).
+	size_t at = parameter_name_length(body);
+	if (at == 0) {
+		out.op = param_op::invalid;  // `${!y}`, `${=x}`, `${ x}`
+		return out;
+	}
 	out.name = body.substr(0, at);
 	if (at >= body.size())
 		return out;
 
-	if (body[at] == ':' && at + 1 < body.size()) {
+	if (body[at] == ':') {
+		const char next = at + 1 < body.size() ? body[at + 1] : '\0';
+		if (next != '-' && next != '=' && next != '?' && next != '+') {
+			parse_substring(body.substr(at + 1), out);
+			return out;
+		}
 		out.colon = true;
 		++at;
 	}
@@ -230,7 +336,7 @@ parsed_parameter parse_parameter(std::string_view body) noexcept {
 		case '+': out.op = param_op::use_alternate; break;
 		case '#': out.op = doubled ? param_op::trim_prefix_long : param_op::trim_prefix_short; break;
 		case '%': out.op = doubled ? param_op::trim_suffix_long : param_op::trim_suffix_short; break;
-		default: return out;
+		default: out.op = param_op::invalid; return out;  // `${x/a/b}`, `${x^^}`
 	}
 	at += doubled ? 2 : 1;
 	out.argument = at <= body.size() ? body.substr(at) : std::string_view{};
@@ -618,6 +724,200 @@ void expander::report_arithmetic(const char* why, std::string_view expression) n
 	_fatal_error = true;
 }
 
+namespace {
+
+// A substring operand that is nothing but a decimal number - `${x:3:5}`, `${x: -2}`
+// - which is nearly every one written. Answered without expanding or evaluating
+// anything, so the common case costs a few compares, and so completion's mode,
+// which has no arithmetic state, can still take it. Anything else, a leading zero
+// (octal) included, is left to the evaluator. Blank or empty is zero, as
+// arithmetic on nothing is.
+bool plain_integer(std::string_view text, int64_t& out) noexcept {
+	size_t i = 0;
+	const auto blank = [&] { return text[i] == ' ' || text[i] == '\t' || text[i] == '\n'; };
+	while (i < text.size() && blank())
+		++i;
+	const bool negative = i < text.size() && text[i] == '-';
+	if (negative)
+		++i;
+	const size_t digits_at = i;
+	int64_t value = 0;
+	while (i < text.size() && text[i] >= '0' && text[i] <= '9' && i - digits_at < 18)
+		value = value * 10 + (text[i++] - '0');
+	const size_t digits = i - digits_at;
+	if ((digits == 0 && negative) || (digits > 1 && text[digits_at] == '0'))
+		return false;
+	while (i < text.size() && blank())
+		++i;
+	if (i != text.size())
+		return false;  // an operator, a name, an expansion, or a 19th digit
+	out = negative ? -value : value;
+	return true;
+}
+
+} // namespace
+
+expansion_status expander::evaluate_arithmetic(std::string_view text, int64_t& value,
+                                               bool blank_is_zero) noexcept {
+	// The text is expanded first: `$((x + $y))` is legal, and the evaluator sees
+	// only arithmetic. Double-quoted rules, because the evaluator wants the bytes
+	// the user wrote rather than a shell-quoted version of them.
+	const std::string_view resolved = expand_to_value(
+		text, expand_context{.split = false,
+		                     .fields = false,
+		                     .double_quoted = true,
+		                     .mode = lex_mode::word_interior});
+
+	// A substring operand that EXPANDED to nothing is zero in zsh and bash alike:
+	// `${x:1:$unset}` is empty. `$(( ))` is not an operand, and keeps its refusal.
+	if (blank_is_zero && plain_integer(resolved, value))
+		return expansion_status::ok;
+
+	if (_vars == nullptr) {
+		// No mutable state - completion's mode. Evaluating would still be safe for
+		// reads, but an assignment would mutate the shell as a side effect of
+		// drawing a suggestion.
+		return expansion_status::unsupported_construct;
+	}
+	const arithmetic_result r = evaluate(resolved, *_vars);
+	if (!r.ok) {
+		// A refused assignment - `readonly x; echo $((x=1))` - is a variable
+		// assignment error rather than a malformed expression, and POSIX makes it
+		// fatal to a non-interactive shell. shell_state has already named the
+		// variable, the way dash does, so there is nothing to add here.
+		if (r.assignment_refused) {
+			_fatal_error = true;
+			return expansion_status::expansion_error;
+		}
+		// EVERY other refusal is an expansion error too, and this is the line #39
+		// named: it turned all of them into unsupported_construct, which nothing
+		// treats as fatal, so `echo $((1/0))` and `echo $((--))` reached the command
+		// line as an empty field at status zero. The evaluator had already refused
+		// both; the report was thrown away above it.
+		//
+		// unsupported_construct now means only what it says - a construct lesh has
+		// not built - and the one such case here is the branch above, where there is
+		// no mutable state to evaluate against.
+		report_arithmetic(r.error, resolved);
+		return expansion_status::expansion_error;
+	}
+	// POSIX applies `set -u` inside arithmetic too, so `$((x))` on an unset x is an
+	// error rather than zero. dash does NOT do this and fails option-p.tst's
+	// 'nounset on: unset variable $((foo))'; divergence in lesh's favour, recorded
+	// rather than copied.
+	if (!r.unset_name.empty() && report_unset(r.unset_name))
+		return expansion_status::parameter_unset;
+	value = r.value;
+	return expansion_status::ok;
+}
+
+
+expansion_status expander::evaluate_substring(std::string_view offset,
+                                              std::string_view length, bool has_length,
+                                              substring_bounds& out) noexcept {
+	out.has_length = has_length;
+	if (!plain_integer(offset, out.offset)) {
+		const expansion_status s = evaluate_arithmetic(offset, out.offset, true);
+		if (s != expansion_status::ok)
+			return s;
+	}
+	if (has_length && !plain_integer(length, out.length))
+		return evaluate_arithmetic(length, out.length, true);
+	return expansion_status::ok;
+}
+
+// zsh's words, which say which two positions crossed: `${x:4:-3}` on `abcdef` is
+// "substring expression: 3 < 4". bash's "-3: substring expression < 0" names
+// only the operand.
+void expander::report_substring_order(int64_t end, int64_t start) noexcept {
+	report("substring expression: %lld < %lld", static_cast<long long>(end),
+	       static_cast<long long>(start));
+	_fatal_error = true;
+}
+
+// zsh 5.9's rules, measured against bash 5.3 where they part:
+//   - a negative offset counts from the end and is CLAMPED to the start
+//     (`${x: -10}` is all of x; bash substitutes nothing);
+//   - a negative length counts from the end too, and an end before the offset is
+//     an error, the offset not clamped first (`${x:10:-1}` on six characters is
+//     "5 < 10" in zsh; bash substitutes nothing).
+bool expander::slice_characters(std::string_view value, const substring_bounds& b,
+                                std::string_view& out) noexcept {
+	if (b.offset >= 0 && (!b.has_length || b.length >= 0)) {
+		// Counted from the front only, so the length of the whole value is never
+		// needed - and on ASCII, never decoded.
+		const size_t start =
+			grapheme::advance_characters(value, 0, static_cast<size_t>(b.offset));
+		const size_t end =
+			b.has_length ? grapheme::advance_characters(value, start,
+			                                            static_cast<size_t>(b.length))
+			             : value.size();
+		out = value.substr(start, end - start);
+		return true;
+	}
+	const auto n = static_cast<int64_t>(grapheme::characters(value));
+	int64_t first = b.offset;
+	if (first < 0)
+		first = first + n < 0 ? 0 : first + n;
+	int64_t last = n;
+	if (b.has_length) {
+		if (b.length >= 0) {
+			last = b.length > n - first ? n : first + b.length;
+		} else {
+			last = n + b.length;
+			if (last < first) {
+				report_substring_order(last, first);
+				return false;
+			}
+		}
+	}
+	if (first >= last) {
+		out = {};
+		return true;
+	}
+	const size_t start = grapheme::advance_characters(value, 0, static_cast<size_t>(first));
+	const size_t end =
+		grapheme::advance_characters(value, start, static_cast<size_t>(last - first));
+	out = value.substr(start, end - start);
+	return true;
+}
+
+// The list `${@:...}` slices is the positional parameters, with `$0` in front of
+// them only when the offset is ZERO - in zsh and bash alike, so `${@:0:2}` is `$0
+// $1` while `${@: -2}` counts back from the last argument and never reaches `$0`.
+// The bounds otherwise follow slice_characters, zsh's rules: a negative offset
+// clamps, a negative length counts from the end.
+bool expander::slice_arguments(const substring_bounds& b, size_t& first,
+                               size_t& last) noexcept {
+	const auto count = static_cast<int64_t>(_params.positional_count());
+	const int64_t base = b.offset == 0 ? 0 : 1;
+	const int64_t size = b.offset == 0 ? count + 1 : count;
+	int64_t start = 0;
+	if (b.offset > 0)
+		start = b.offset - 1;
+	else if (b.offset < 0)
+		start = count + b.offset < 0 ? 0 : count + b.offset;
+	int64_t end = size;
+	if (b.has_length) {
+		if (b.length >= 0) {
+			end = b.length > size - start ? size : start + b.length;
+		} else {
+			end = size + b.length;
+			if (end < start) {
+				report_substring_order(end, start);
+				return false;
+			}
+		}
+	}
+	if (start > size)
+		start = size;
+	if (end < start)
+		end = start;
+	first = static_cast<size_t>(base + start);
+	last = static_cast<size_t>(base + end);
+	return true;
+}
+
 // Formats an integer into arena storage so the returned view outlives the call.
 std::string_view expander::int_to_scratch(int value) noexcept {
 	char digits[24];
@@ -817,14 +1117,54 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					parameter_body(without_continuations(body));
 				const parsed_parameter p = parse_parameter(pbody);
 
+				if (p.op == param_op::invalid) {
+					// bash's words. Fatal, as it is in dash, bash and zsh alike: the
+					// script asked for something lesh cannot give, and substituting
+					// anything at all would be a guess (#239).
+					report("%.*s: bad substitution", static_cast<int>(body.size()),
+					       body.data());
+					status = expansion_status::expansion_error;
+					_fatal_error = true;
+					break;
+				}
+
+				// `${x:offset:length}` evaluates its operands whatever x holds and
+				// whether or not it is set: zsh does, so `${unset:(i+=1)}` still
+				// increments i.
+				substring_bounds bounds;
+				if (p.op == param_op::substring) {
+					const expansion_status evaluated =
+						evaluate_substring(p.argument, p.length, p.has_length, bounds);
+					if (evaluated != expansion_status::ok) {
+						status = evaluated;
+						break;
+					}
+				}
+
 				// $@ and $* are the only expansions whose FIELD COUNT depends on
 				// quoting: "$@" produces one field per positional parameter, while
 				// "$*" produces exactly one, joined by the first character of IFS.
 				// Getting this wrong breaks every argument-forwarding script ever
 				// written, which is why it is handled before anything else.
-				if (p.op == param_op::none && (p.name == "@" || p.name == "*")) {
-					const size_t count = _params.positional_count();
-					if (ctx.double_quoted && ctx.fields && p.name == "@" && count == 0) {
+				//
+				// `${@:2:3}` is the same, over a run of the arguments rather than all
+				// of them - and only there can the run include `$0`, at index zero.
+				if ((p.op == param_op::none || p.op == param_op::substring) &&
+				    (p.name == "@" || p.name == "*")) {
+					size_t first = 1;
+					size_t last = _params.positional_count() + 1;
+					if (p.op == param_op::substring && !slice_arguments(bounds, first, last)) {
+						status = expansion_status::expansion_error;
+						break;
+					}
+					const auto argument = [this](size_t i, std::string_view& arg) {
+						if (i == 0) {
+							arg = _params.script_name_value();
+							return true;
+						}
+						return _params.positional_at(i, arg);
+					};
+					if (ctx.double_quoted && ctx.fields && p.name == "@" && first == last) {
 						// Nothing at all - not even the field the quotes would start.
 						// The enclosing seg_double_quoted reads this.
 						segment_is_content = false;
@@ -832,11 +1172,11 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						break;
 					}
 					if (ctx.double_quoted && ctx.fields && p.name == "@") {
-						for (size_t i = 1; i <= count; ++i) {
+						for (size_t i = first; i < last; ++i) {
 							std::string_view arg;
-							if (!_params.positional_at(i, arg))
+							if (!argument(i, arg))
 								continue;
-							if (i > 1)
+							if (i > first)
 								finish_field(out);   // one field each
 							append(arg);
 						}
@@ -847,22 +1187,24 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						// assigned `c`).
 						const std::string_view sep = _params.ifs();
 						const char joiner = sep.empty() ? '\0' : sep[0];
-						for (size_t i = 1; i <= count; ++i) {
+						for (size_t i = first; i < last; ++i) {
 							std::string_view arg;
-							if (!_params.positional_at(i, arg))
+							if (!argument(i, arg))
 								continue;
-							if (i > 1 && joiner != '\0')
+							if (i > first && joiner != '\0')
 								append(std::string_view(&joiner, 1));
 							append(arg);
 						}
 						_field_started = true;
 					} else {
 						// Unquoted, both behave alike: split like any other expansion.
-						for (size_t i = 1; i <= count; ++i) {
+						// So `${@:1:2}` on `'a b' c` is three fields, as in bash; zsh,
+						// which does not split unquoted expansions at all, gives two.
+						for (size_t i = first; i < last; ++i) {
 							std::string_view arg;
-							if (!_params.positional_at(i, arg))
+							if (!argument(i, arg))
 								continue;
-							if (i > 1)
+							if (i > first)
 								finish_field(out);
 							append_split(arg, out);
 						}
@@ -1054,6 +1396,29 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						break;
 					}
 
+					case param_op::substring: {
+						if (!found) {
+							if (report_unset(p.name))
+								status = expansion_status::parameter_unset;
+							break;
+						}
+						std::string_view slice;
+						if (!slice_characters(value, bounds, slice)) {
+							status = expansion_status::expansion_error;
+							break;
+						}
+						// A value like any other from here: split and glob-eligible
+						// unquoted, one piece of data inside double quotes.
+						if (ctx.split) {
+							if (has_pattern_characters(slice))
+								_field_globbable = true;
+							append_split(slice, out);
+						} else {
+							append_value(slice, ctx);
+						}
+						break;
+					}
+
 					case param_op::none:
 					substitute_value:
 						if (!found && report_unset(p.name)) {
@@ -1160,59 +1525,15 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				if (inner.size() >= 5)
 					inner = inner.substr(3, inner.size() - 5);
 
-				// The inner text is expanded first: `$((x + $y))` is legal, and the
-				// evaluator sees only arithmetic. Double-quoted rules, because the
-				// evaluator wants the bytes the user wrote rather than a shell-quoted
-				// version of them.
-				const std::string_view resolved = expand_to_value(
-					inner, expand_context{.split = false,
-					                      .fields = false,
-					                      .double_quoted = true,
-					                      .mode = lex_mode::word_interior});
-
-				if (_vars == nullptr) {
-					// No mutable state - completion's mode. Evaluating would still be
-					// safe for reads, but an assignment would mutate the shell as a
-					// side effect of drawing a suggestion.
-					status = expansion_status::unsupported_construct;
-					break;
-				}
-				const arithmetic_result r = evaluate(resolved, *_vars);
-				if (!r.ok) {
-					// A refused assignment - `readonly x; echo $((x=1))` - is a variable
-					// assignment error rather than a malformed expression, and POSIX makes
-					// it fatal to a non-interactive shell. shell_state has already named
-					// the variable, the way dash does, so there is nothing to add here.
-					if (r.assignment_refused) {
-						_fatal_error = true;
-						status = expansion_status::expansion_error;
-						break;
-					}
-					// EVERY other refusal is an expansion error too, and this is the line
-					// #39 named: it turned all of them into unsupported_construct, which
-					// nothing treats as fatal, so `echo $((1/0))` and `echo $((--))`
-					// reached the command line as an empty field at status zero. The
-					// evaluator had already refused both; the report was thrown away above
-					// it.
-					//
-					// unsupported_construct now means only what it says - a construct lesh
-					// has not built - and the one such case here is the branch above, where
-					// there is no mutable state to evaluate against.
-					report_arithmetic(r.error, resolved);
-					status = expansion_status::expansion_error;
-					break;
-				}
-				// POSIX applies `set -u` inside arithmetic too, so `$((x))` on an
-				// unset x is an error rather than zero. dash does NOT do this and
-				// fails option-p.tst's 'nounset on: unset variable $((foo))';
-				// divergence in lesh's favour, recorded rather than copied.
-				if (!r.unset_name.empty() && report_unset(r.unset_name)) {
-					status = expansion_status::parameter_unset;
+				int64_t value = 0;
+				const expansion_status evaluated = evaluate_arithmetic(inner, value);
+				if (evaluated != expansion_status::ok) {
+					status = evaluated;
 					break;
 				}
 				char digits[24];
 				const int n = std::snprintf(digits, sizeof(digits), "%lld",
-				                            static_cast<long long>(r.value));
+				                            static_cast<long long>(value));
 				// Split like any other expansion result. Digits look unsplittable
 				// until IFS holds one: fsplit-p.tst's 'field splitting applies to
 				// results of expansions' sets `IFS=' 0'` and requires `$((708))` to

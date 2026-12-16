@@ -188,6 +188,41 @@ inline std::size_t characters(std::string_view text) noexcept {
 	return count;
 }
 
+// The byte offset `count` characters past `pos`, counted by characters()'s rule
+// - so the slices of `${x:offset:length}` (#239) fall where `${#x}` counts, and
+// `${x:0:${#x}}` is all of x. Stops at the end of `text`. `pos` must be a
+// boundary this function or characters() would reach.
+//
+// ASCII costs no decode: eight bytes at a time while at least eight remain to
+// skip, then one at a time.
+inline std::size_t advance_characters(std::string_view text, std::size_t pos,
+                                      std::size_t count) noexcept {
+	const char* const data = text.data();
+	const std::size_t size = text.size();
+	while (count >= 8 && pos + 8 <= size) {
+		std::uint64_t word;
+		__builtin_memcpy(&word, data + pos, 8);
+		if (word & 0x8080808080808080ull)
+			break;
+		pos += 8;
+		count -= 8;
+	}
+	for (; count > 0 && pos < size; --count) {
+		if (static_cast<unsigned char>(data[pos]) < 0x80) {
+			++pos;
+			continue;
+		}
+		const decoded d = decode(text, pos);
+		if (d.valid)
+			pos += d.length;
+		else if (detail::is_viable_tail(text.substr(pos)))
+			pos = size;
+		else
+			++pos;
+	}
+	return pos;
+}
+
 // ---------------------------------------------------------------------------
 // The boundary state machine: GB1-GB13 plus GB999, sixteen rules.
 //

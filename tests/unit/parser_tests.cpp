@@ -1489,3 +1489,16 @@ TEST_F(ParserTest, TheKeywordFlagIsAdditiveAndLeavesTheOtherBitsAlone) {
 	EXPECT_NE(kw.flags & flag_literal, 0) << "still a plain literal word";
 	EXPECT_EQ(sizeof(token), 16u);
 }
+
+TEST_F(ParserTest, SubstringExpansionsAreOneWordEach) {
+	// #239: `${x: -2}` holds a blank and `${x:(-2)}` a parenthesis, and neither
+	// may end the word or open a subshell.
+	const tree t = parse_it("echo ${x: -2} ${x:(-2)} \"${x:1:2}\" ${@:2:2}");
+	EXPECT_FALSE(t.has_errors());
+	const node_index cmd = t.child_of(t[t.root()], 0);
+	EXPECT_EQ(t[cmd].kind, node_kind::simple_command);
+	ASSERT_EQ(t[cmd].children_count, 5u);
+	EXPECT_EQ(t.text_of(t[t.child_of(t[cmd], 1)]), "${x: -2}");
+	EXPECT_EQ(t.text_of(t[t.child_of(t[cmd], 2)]), "${x:(-2)}");
+	EXPECT_EQ(t.text_of(t[t.child_of(t[cmd], 4)]), "${@:2:2}");
+}

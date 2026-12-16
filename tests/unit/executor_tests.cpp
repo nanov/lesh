@@ -2032,3 +2032,23 @@ TEST(ScriptInputTest, AnOffsetPastTheEndOfWhatWasReadIsEndOfInput) {
 	EXPECT_EQ(input.resume_at(0, 4), 4u);
 	::close(fd);
 }
+
+// #239, end to end: `${@:2:2}` slices the arguments a script was given, and a
+// substring that cannot be taken stops the script as zsh and bash stop it.
+TEST_F(ExecutorTest, SubstringSlicesTheScriptsArguments) {
+	EXPECT_EQ(capture("set -- a b c d e; printf '<%s>' \"${@:2:2}\"; echo"), "<b><c>\n");
+	EXPECT_EQ(capture("set -- a b c d e; printf '<%s>' \"${*:2:2}\"; echo"), "<b c>\n");
+	EXPECT_EQ(capture("set -- 'a b' c; printf '<%s>' ${@:1:2}; echo"), "<a><b><c>\n");
+	EXPECT_EQ(capture("set -- a b c; x=${@:2}; echo \"[$x]\""), "[b c]\n");
+	EXPECT_EQ(capture("x=abcdef; i=2; y=${x: i+1:2}; echo \"$y ${x: -2} ${x:-2}\""),
+	          "de ef abcdef\n");
+}
+
+TEST_F(ExecutorTest, ASubstringThatCannotBeTakenIsFatal) {
+	EXPECT_EQ(run("x=abc; echo ${x:1:-9}; exit 42"), 2);
+	EXPECT_EQ(run("x=abc; echo ${x/b/c}; exit 42"), 2) << "an unsupported modifier";
+	EXPECT_EQ(run("x=abc; echo ${x:}; exit 42"), 2);
+	EXPECT_EQ(run("set -u; echo ${unset:1}; exit 42"), 2);
+	EXPECT_EQ(run("set -u; x=abc; echo ${x:1+unset}; exit 42"), 2);
+	EXPECT_EQ(run("x=abc; echo ${x:1:1} > /dev/null; exit 42"), 42) << "the control";
+}
