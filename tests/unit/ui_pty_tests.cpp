@@ -2207,6 +2207,46 @@ TEST(UiPtyExecution, TailFollowWritesWhatIsAppendedAndControlCEndsItWith130InBot
 	}
 }
 
+// AND ON A WATCH THE INTERVAL IS NOT WHAT TIMES THE LINE (#217). `-s 60` and a
+// 3-second budget: the appended line can only arrive in time if the follow woke
+// for the file, which on the fiber is the execution fiber parked on the watch's
+// descriptor in the loop's own poll, and inline is the no-op's `poll` on it.
+// The quiet follow is then still ended by Ctrl-C with 130 - an input wait with
+// no deadline must end on the interrupt that abandons the command (#242).
+TEST(UiPtyExecution, TailFollowOnAWatchWritesTheLineLongBeforeTheIntervalInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		const std::string log = home.path() + "/watched.log";
+		{
+			std::ofstream out{log};
+			out << "first-line\n";
+		}
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type("PATH=/nonexistent tail -f -s 60 " + log + "\r");
+		ASSERT_TRUE(shell.wait_for("first-line"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		for (const char* line : {"appended-once", "appended-twice"}) {
+			{
+				std::ofstream out{log, std::ios::app};
+				out << line << "\n";
+			}
+			EXPECT_TRUE(shell.wait_for(line, 1, std::chrono::seconds{3}))
+				<< mode_name(execution) << ": the line waited for the interval; saw: "
+				<< shell.seen();
+		}
+
+		shell.type("\x03");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2, std::chrono::seconds{3}))
+			<< mode_name(execution) << ": Ctrl-C did not end the follow; saw: " << shell.seen();
+		shell.type("echo st=$? alive-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("st=130 alive-2"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 // THE HOST'S SIGPIPE IGNORE IS ITS OWN. The editing loop ignores SIGPIPE for
 // itself (ui/loop.cpp), and SIG_IGN is the one disposition that survives
 // execve: every command an interactive lesh ran inherited it, where zsh and bash

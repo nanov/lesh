@@ -3758,6 +3758,9 @@ struct followed_run {
 class LeshniciUtilitiesFollowTest : public LeshniciUtilitiesTest {
 protected:
 	scripted_cooperation host;
+	// THE POLLING LOOP, forced (#217): every `tail -` in a followed source gets
+	// coreutils' hidden `---disable-inotify`. See LeshniciUtilitiesFollowBothTest.
+	bool polling = false;
 
 	void SetUp() override {
 		LeshniciUtilitiesTest::SetUp();
@@ -3799,9 +3802,13 @@ protected:
 		return kept;
 	}
 
-	followed_run follow(const std::string& src) {
+	followed_run follow(std::string src) {
 		const std::string out = scratch.file("follow_out.txt");
 		const std::string err = scratch.file("follow_err.txt");
+		if (polling)
+			for (std::size_t at = 0; (at = src.find("tail -", at)) != std::string::npos;
+			     at += 5)
+				src.insert(at + 5, "---disable-inotify ");
 		followed_run result;
 		result.status = run("{ " + src + "; } >" + out + " 2>" + err);
 		result.out = slurp(out);
@@ -3817,35 +3824,63 @@ protected:
 	}
 };
 
+// THE SAME BEHAVIOUR ON BOTH BACKENDS (#217). The watch decides when a look
+// happens and never what a look is, so every case here runs twice - on the
+// kqueue/inotify watch and on the polling loop `---disable-inotify` forces - and
+// must say the same thing both times. The scripted host stands in for the wait
+// either way: a step that appends is the event the watch would have woken for.
+class LeshniciUtilitiesFollowBothTest : public LeshniciUtilitiesFollowTest,
+                                        public ::testing::WithParamInterface<bool> {
+protected:
+	void SetUp() override {
+		LeshniciUtilitiesFollowTest::SetUp();
+		polling = GetParam();
+	}
+};
+
 } // namespace
 
-TEST_F(LeshniciUtilitiesFollowTest, FollowWritesWhatIsAppendedAndCtrlCEndsItWith130) {
+INSTANTIATE_TEST_SUITE_P(, LeshniciUtilitiesFollowBothTest, ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+	                         return std::string{info.param ? "polling" : "watch"};
+                         });
+
+TEST_P(LeshniciUtilitiesFollowBothTest, FollowWritesWhatIsAppendedAndCtrlCEndsItWith130) {
 	write_file("f", "a\nb\n");
 	host.steps = {[&] { append("f", "c\n"); }, [&] { append("f", "d\n"); }};
 	const followed_run r = follow("tail -f -s 0.25 " + data_file("f"));
 	EXPECT_EQ(r.out, "a\nb\nc\nd\n");
 	EXPECT_EQ(r.status, 130) << "the interrupt ends a follow with 128+SIGINT";
 	EXPECT_EQ(r.err, "");
-	// The interval reached the seam in milliseconds, and nothing else did.
 	ASSERT_FALSE(host.intervals.empty());
-	EXPECT_EQ(host.intervals.front(), 250);
+	if (polling) {
+		// The interval reached the seam in milliseconds, and nothing else did.
+		EXPECT_EQ(host.intervals.front(), 250);
+		EXPECT_TRUE(host.woken_by.front().empty());
+	} else {
+		// WATCHED: no deadline at all, and the wait is on the watch alone - `-s`
+		// has nothing left to time when there is no `--pid`.
+		EXPECT_EQ(host.intervals.front(), -1);
+		ASSERT_EQ(host.woken_by.front().size(), 1u);
+		EXPECT_GE(host.woken_by.front().front(), 0);
+	}
 }
 
 TEST_F(LeshniciUtilitiesFollowTest, TheDefaultIntervalIsOneSecond) {
 	write_file("f", "a\n");
-	(void)follow("tail -f " + data_file("f"));
+	(void)follow("tail ---disable-inotify -f " + data_file("f"));
 	ASSERT_EQ(host.intervals.size(), 1u);
 	EXPECT_EQ(host.intervals.front(), 1000);
 }
 
-TEST_F(LeshniciUtilitiesFollowTest, ATrapOnIntRunsAfterTheFollowReturns130) {
+TEST_P(LeshniciUtilitiesFollowBothTest, ATrapOnIntRunsAfterTheFollowReturns130) {
 	write_file("f", "a\n");
 	const followed_run r =
 		follow("trap 'echo trapped' INT; tail -f " + data_file("f") + "; echo st=$?");
 	EXPECT_EQ(r.out, "a\ntrapped\nst=130\n");
 }
 
-TEST_F(LeshniciUtilitiesFollowTest, ATruncatedFileIsReportedAndWrittenFromItsStart) {
+TEST_P(LeshniciUtilitiesFollowBothTest, ATruncatedFileIsReportedAndWrittenFromItsStart) {
 	write_file("f", "a\nb\n");
 	host.steps = {[&] { write_file("f", "x\n"); }};
 	const followed_run r = follow("tail -f " + data_file("f"));
@@ -3853,7 +3888,7 @@ TEST_F(LeshniciUtilitiesFollowTest, ATruncatedFileIsReportedAndWrittenFromItsSta
 	EXPECT_EQ(r.err, "tail: " + data_file("f") + ": file truncated\n");
 }
 
-TEST_F(LeshniciUtilitiesFollowTest, MinusNZeroFollowsFromTheEndAndPlusCFromItsByte) {
+TEST_P(LeshniciUtilitiesFollowBothTest, MinusNZeroFollowsFromTheEndAndPlusCFromItsByte) {
 	write_file("f", "a\nb\n");
 	host.steps = {[&] { append("f", "c\n"); }};
 	EXPECT_EQ(follow("tail -n 0 -f " + data_file("f")).out, "c\n")
@@ -3876,7 +3911,7 @@ TEST_F(LeshniciUtilitiesFollowTest, TheObsoleteFormTakesAnFSuffix) {
 	EXPECT_EQ(run("head -2f " + data_file("five") + " 2>/dev/null"), 2);
 }
 
-TEST_F(LeshniciUtilitiesFollowTest, AHeaderIsWrittenWhenTheGrowingFileChanges) {
+TEST_P(LeshniciUtilitiesFollowBothTest, AHeaderIsWrittenWhenTheGrowingFileChanges) {
 	write_file("f", "1\n");
 	write_file("g", "2\n");
 	host.steps = {[&] { append("f", "f2\n"); }, [&] { append("g", "g2\n"); },
@@ -3889,7 +3924,7 @@ TEST_F(LeshniciUtilitiesFollowTest, AHeaderIsWrittenWhenTheGrowingFileChanges) {
 		<< "coreutils writes a header only when the file being written changes";
 }
 
-TEST_F(LeshniciUtilitiesFollowTest, ByDescriptorTheRenamedFileIsStillFollowed) {
+TEST_P(LeshniciUtilitiesFollowBothTest, ByDescriptorTheRenamedFileIsStillFollowed) {
 	write_file("f", "a\n");
 	host.steps = {[&] {
 		ASSERT_EQ(::rename(data_file("f").c_str(), data_file("g").c_str()), 0);
@@ -3900,7 +3935,7 @@ TEST_F(LeshniciUtilitiesFollowTest, ByDescriptorTheRenamedFileIsStillFollowed) {
 	EXPECT_EQ(r.err, "");
 }
 
-TEST_F(LeshniciUtilitiesFollowTest, ByNameWithoutRetryARenameEndsTheFollow) {
+TEST_P(LeshniciUtilitiesFollowBothTest, ByNameWithoutRetryARenameEndsTheFollow) {
 	write_file("f", "a\n");
 	host.steps = {[&] { ASSERT_EQ(::rename(data_file("f").c_str(), data_file("g").c_str()), 0); }};
 	const followed_run r = follow("tail --follow=name --max-unchanged-stats=0 " + data_file("f"));
@@ -3911,7 +3946,7 @@ TEST_F(LeshniciUtilitiesFollowTest, ByNameWithoutRetryARenameEndsTheFollow) {
 	                     "tail: no files remaining\n");
 }
 
-TEST_F(LeshniciUtilitiesFollowTest, CapitalFRetriesARenamedNameAndFollowsTheFileThatReappears) {
+TEST_P(LeshniciUtilitiesFollowBothTest, CapitalFRetriesARenamedNameAndFollowsTheFileThatReappears) {
 	write_file("f", "a\nb\n");
 	host.steps = {
 		[&] { ASSERT_EQ(::rename(data_file("f").c_str(), data_file("g").c_str()), 0); },
@@ -3926,7 +3961,7 @@ TEST_F(LeshniciUtilitiesFollowTest, CapitalFRetriesARenamedNameAndFollowsTheFile
 	                 "tail: '" + f + "' has appeared;  following new file\n");
 }
 
-TEST_F(LeshniciUtilitiesFollowTest, CapitalFFollowsANameReplacedByAnotherFile) {
+TEST_P(LeshniciUtilitiesFollowBothTest, CapitalFFollowsANameReplacedByAnotherFile) {
 	write_file("f", "a\n");
 	host.steps = {[&] {
 		write_file("g", "z\n");
@@ -3938,7 +3973,7 @@ TEST_F(LeshniciUtilitiesFollowTest, CapitalFFollowsANameReplacedByAnotherFile) {
 	EXPECT_EQ(r.err, "tail: '" + f + "' has been replaced;  following new file\n");
 }
 
-TEST_F(LeshniciUtilitiesFollowTest, CapitalFWaitsForAFileThatDoesNotExistYet) {
+TEST_P(LeshniciUtilitiesFollowBothTest, CapitalFWaitsForAFileThatDoesNotExistYet) {
 	const std::string f = data_file("later");
 	host.steps = {[&] { write_file("later", "hi\n"); }, [] {}};
 	const followed_run r = follow("tail -F " + f);
@@ -3959,14 +3994,16 @@ TEST_F(LeshniciUtilitiesFollowTest, MaxUnchangedStatsIsHowManyQuietLooksBeforeTh
 		host.steps = {[&] { ASSERT_EQ(::rename(data_file("f").c_str(), data_file("g").c_str()), 0); }};
 		for (int quiet = 0; quiet < 8; ++quiet)
 			host.steps.emplace_back([] {});  // looks that find nothing, not a Ctrl-C
-		const followed_run r = follow("tail --follow=name --max-unchanged-stats=" +
+		// POLLING: counting quiet looks is the polling loop's (see
+		// TheWatchReopensANameAtItsEventAndRechecksAfterIntervalTimesN).
+		const followed_run r = follow("tail ---disable-inotify --follow=name --max-unchanged-stats=" +
 		                              std::to_string(n) + " " + data_file("f"));
 		EXPECT_EQ(r.status, 1) << n;
 		EXPECT_EQ(host.intervals.size(), static_cast<std::size_t>(n < 1 ? 1 : n)) << n;
 	}
 }
 
-TEST_F(LeshniciUtilitiesFollowTest, PidEndsTheFollowOnceTheWriterIsGoneEvenAsAZombie) {
+TEST_P(LeshniciUtilitiesFollowBothTest, PidEndsTheFollowOnceTheWriterIsGoneEvenAsAZombie) {
 	// THE SHELL'S OWN CHILD, LEFT UNREAPED, because that is what `cmd & tail -f
 	// --pid=$!` names in lesh: a finished background job is a zombie until
 	// `wait`, and `kill(pid, 0)` says a zombie exists. The follow must end
@@ -3994,7 +4031,7 @@ TEST_F(LeshniciUtilitiesFollowTest, PidEndsTheFollowOnceTheWriterIsGoneEvenAsAZo
 	EXPECT_TRUE(WIFSIGNALED(status));
 }
 
-TEST_F(LeshniciUtilitiesFollowTest, InAScriptTheFollowSleepsForRealAndEndsViaPid) {
+TEST_P(LeshniciUtilitiesFollowBothTest, InAScriptTheFollowSleepsForRealAndEndsViaPid) {
 	// SCRIPT MODE: the no-op host, whose wait is `poll(nullptr, 0, ms)`. A writer
 	// that lives ~150 ms and an interval of 20 ms: the follow sleeps, notices, and
 	// returns 0 - without a test step anywhere.
@@ -4019,7 +4056,7 @@ TEST_F(LeshniciUtilitiesFollowTest, InAScriptTheFollowSleepsForRealAndEndsViaPid
 	EXPECT_EQ(::waitpid(child, &status, 0), child);
 }
 
-TEST_F(LeshniciUtilitiesFollowTest, AFileThatCannotBeOpenedIsGivenUpWithoutRetry) {
+TEST_P(LeshniciUtilitiesFollowBothTest, AFileThatCannotBeOpenedIsGivenUpWithoutRetry) {
 	const std::string f = data_file("missing");
 	const followed_run r = follow("tail -f " + f);
 	EXPECT_EQ(r.status, 1);
@@ -4034,12 +4071,155 @@ TEST_F(LeshniciUtilitiesFollowTest, AFileThatCannotBeOpenedIsGivenUpWithoutRetry
 		<< d.err;
 }
 
-TEST_F(LeshniciUtilitiesFollowTest, APipeOnStandardInputIsNotFollowed) {
+TEST_P(LeshniciUtilitiesFollowBothTest, APipeOnStandardInputIsNotFollowed) {
 	// POSIX: with no operand and standard input a pipe, `-f` is ignored.
 	const followed_run r = follow("printf 'p\\n' | tail -f");
 	EXPECT_EQ(r.out, "p\n");
 	EXPECT_EQ(r.status, 0);
 	EXPECT_TRUE(host.intervals.empty());
+}
+
+// ---------------------------------------------------------------------------
+// The watch (#217)
+// ---------------------------------------------------------------------------
+
+TEST_F(LeshniciUtilitiesFollowTest, InAScriptTheWatchWakesTheFollowAtTheAppendNotTheInterval) {
+	// SCRIPT MODE, the no-op host, whose wait is now `poll` on the watch with no
+	// deadline. The interval is thirty seconds, so a line written before the
+	// test's Ctrl-C can only have been seen through the watch; the Ctrl-C is a
+	// real SIGINT into a real `trap`, which is what ends a real `poll`.
+	state.set_cooperation(noop_cooperation());
+	write_file("f", "a\n");
+	const pid_t parent = ::getpid();
+	const std::string f = data_file("f");
+	const pid_t child = ::fork();
+	ASSERT_GE(child, 0);
+	if (child == 0) {
+		::usleep(150 * 1000);
+		const int fd = ::open(f.c_str(), O_WRONLY | O_APPEND);
+		[[maybe_unused]] const ssize_t wrote = ::write(fd, "b\n", 2);
+		::usleep(300 * 1000);
+		(void)::kill(parent, SIGINT);
+		::_exit(0);
+	}
+	const auto began = std::chrono::steady_clock::now();
+	const followed_run r =
+		follow("trap 'echo trapped' INT; tail -f -s 30 " + f + "; echo st=$?; trap - INT");
+	const double took =
+		std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+	int status = 0;
+	(void)::waitpid(child, &status, 0);
+	EXPECT_EQ(r.out, "a\nb\ntrapped\nst=130\n");
+	EXPECT_LT(took, 10000.0);
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, TheWatchReopensANameAtItsEventAndRechecksAfterIntervalTimesN) {
+	// A ROTATION IS SEEN AT ITS EVENT, not after N quiet looks: the rename and
+	// the new file land in one step, and the very next look follows the new
+	// file - where the polling loop would have counted five quiet looks first.
+	write_file("f", "a\n");
+	host.steps = {[&] {
+		ASSERT_EQ(::rename(data_file("f").c_str(), data_file("f.1").c_str()), 0);
+		write_file("f", "z\n");
+	}, [] {}};
+	const std::string f = data_file("f");
+	const followed_run r = follow("tail -F -s 0.5 --max-unchanged-stats=4 " + f);
+	EXPECT_EQ(r.out, "a\nz\n");
+	EXPECT_EQ(r.err, "tail: '" + f + "' has been replaced;  following new file\n");
+	EXPECT_EQ(r.status, 130);
+	EXPECT_LE(host.intervals.size(), 3u) << "the rotation waited for quiet looks";
+	// AND THE PERIODIC RE-CHECK IS STILL THERE: `--max-unchanged-stats` forces
+	// one every `-s` x N, the time the polling loop would have taken.
+	ASSERT_FALSE(host.intervals.empty());
+	EXPECT_EQ(host.intervals.front(), 2000);
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, WithPidTheWaitIsStillTheIntervalAndAlsoTheWatch) {
+	// `--pid` stays interval-based in both modes (coreutils' own rule): the
+	// writer is asked about every `-s`, and the watch ends the wait sooner.
+	write_file("f", "a\n");
+	const pid_t child = ::fork();
+	ASSERT_GE(child, 0);
+	if (child == 0) {
+		::pause();
+		::_exit(0);
+	}
+	host.steps = {[&] { append("f", "b\n"); }};
+	const followed_run r =
+		follow("tail -f -s 0.3 --pid=" + std::to_string(child) + " " + data_file("f"));
+	(void)::kill(child, SIGKILL);
+	int status = 0;
+	(void)::waitpid(child, &status, 0);
+	EXPECT_EQ(r.out, "a\nb\n");
+	ASSERT_FALSE(host.intervals.empty());
+	EXPECT_EQ(host.intervals.front(), 300);
+	ASSERT_EQ(host.woken_by.front().size(), 1u);
+	EXPECT_GE(host.woken_by.front().front(), 0) << "the watch is in the wait";
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, ANonRegularFileFallsBackToPollingAndSoDoesTheWholeFollow) {
+	// A CHARACTER DEVICE is tailable and never watched: kqueue has no vnode
+	// event for its data and inotify none worth trusting. One such file puts
+	// the whole follow on the polling loop, regular files with it, because a
+	// wait the device's growth could not end would delay it by the deadline.
+	write_file("f", "a\n");
+	host.steps = {[&] { append("f", "b\n"); }};
+	const followed_run r = follow("tail -q -f /dev/null " + data_file("f"));
+	EXPECT_EQ(r.out, "a\nb\n");
+	ASSERT_FALSE(host.intervals.empty());
+	EXPECT_EQ(host.intervals.front(), 1000);
+	EXPECT_TRUE(host.woken_by.front().empty()) << "a watch was used beside a device";
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, StandardInputIsWatchedWhereTheKernelNeedsNoName) {
+	// A REGULAR FILE ON STANDARD INPUT has a descriptor and no name. kqueue
+	// registers against the descriptor, so macOS watches it; inotify watches
+	// what a name resolves to, so Linux cannot - coreutils' `tailable_stdin`
+	// rule - and polls. Same output either way.
+	write_file("f", "a\n");
+	host.steps = {[&] { append("f", "b\n"); }};
+	const followed_run r = follow("tail -f < " + data_file("f"));
+	EXPECT_EQ(r.out, "a\nb\n");
+	ASSERT_FALSE(host.intervals.empty());
+#if defined(__linux__)
+	EXPECT_EQ(host.intervals.front(), 1000);
+	EXPECT_TRUE(host.woken_by.front().empty());
+#else
+	EXPECT_EQ(host.intervals.front(), -1);
+	EXPECT_EQ(host.woken_by.front().size(), 1u);
+#endif
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, ASymlinkFollowedByNameIsPolled) {
+	// coreutils' `any_symlinks`: a watch sees the target, and a link re-pointed
+	// elsewhere would go unheard. By descriptor the link is irrelevant - what is
+	// open is the target - and the watch is used.
+	write_file("target", "a\n");
+	ASSERT_EQ(::symlink(data_file("target").c_str(), data_file("link").c_str()), 0);
+	(void)follow("tail -F " + data_file("link"));
+	ASSERT_FALSE(host.intervals.empty());
+	EXPECT_EQ(host.intervals.front(), 1000);
+	EXPECT_TRUE(host.woken_by.front().empty());
+
+	host.taken = 0;
+	host.intervals.clear();
+	host.woken_by.clear();
+	(void)follow("tail -f " + data_file("link"));
+	ASSERT_FALSE(host.intervals.empty());
+	EXPECT_EQ(host.intervals.front(), -1);
+}
+
+TEST_F(LeshniciUtilitiesFollowTest, ACapitalFRetryForAMissingFileWaitsOnItsDirectory) {
+	// The name does not exist yet: nothing to watch but where it will appear.
+	// The wait is on the directory's watch, with the re-check period as its
+	// deadline, and the file appearing is what ends it.
+	const std::string f = data_file("later");
+	host.steps = {[&] { write_file("later", "hi\n"); }, [] {}};
+	const followed_run r = follow("tail -F " + f);
+	EXPECT_EQ(r.out, "hi\n");
+	ASSERT_FALSE(host.intervals.empty());
+	EXPECT_EQ(host.intervals.front(), 5000) << "-s 1 x the default five unchanged stats";
+	ASSERT_EQ(host.woken_by.front().size(), 1u);
 }
 
 TEST_F(LeshniciUtilitiesFollowTest, TheFollowOptionsAreReadTheWayTailCReadsThem) {
@@ -4706,4 +4886,9 @@ TEST_F(LeshniciUtilitiesFollowTest, ALiveReaderKeepsTheFollowGoingAndLosesNothin
 	EXPECT_EQ(got, "b\nc\n");
 	EXPECT_EQ(without_locations(slurp(err)), "");
 	EXPECT_EQ(host.intervals.size(), 3u);
+	// #217: STANDARD OUTPUT IS IN THE WAIT, after the watch, so a reader that
+	// leaves ends a follow that has no deadline at all.
+	ASSERT_FALSE(host.woken_by.empty());
+	ASSERT_EQ(host.woken_by.front().size(), 2u);
+	EXPECT_EQ(host.woken_by.front().back(), STDOUT_FILENO);
 }
