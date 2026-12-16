@@ -2372,6 +2372,56 @@ constexpr leshper_verb kLeshperVerbs[] = {
 struct leshper_opts {};
 constexpr auto kLeshper = args::spec<leshper_opts>();
 
+// `leshper import atuin [path]` (#251). NOT an editor verb - it needs no bound
+// function and works in a script - so it is answered before the verb table and
+// through the history console rather than the editor's. One line out on
+// success, the one the ticket asks for; the path defaults the way atuin's own
+// does, read from the shell's variables so `ATUIN_DB_PATH=... leshper import
+// atuin` means what it says.
+builtin_result leshper_import(shell_state& state, char** at) {
+	if (at[0] == nullptr) {
+		report("leshper: import: missing source (atuin)");
+		return {2};
+	}
+	if (std::string_view{at[0]} != "atuin") {
+		report("leshper: import: %s: no such source", at[0]);
+		return {2};
+	}
+	if (at[1] != nullptr && at[2] != nullptr) {
+		report("leshper: import: too many operands");
+		return {2};
+	}
+	std::string path;
+	if (at[1] != nullptr) {
+		path = at[1];
+	} else {
+		std::string_view value;
+		if (state.lookup("ATUIN_DB_PATH", value) && !value.empty())
+			path.assign(value);
+		else if (state.lookup("XDG_DATA_HOME", value) && !value.empty() && value.front() == '/')
+			path.assign(value).append("/atuin/history.db");
+		else if (state.lookup("HOME", value) && !value.empty())
+			path.assign(value).append("/.local/share/atuin/history.db");
+		else {
+			report("leshper: import: atuin: HOME not set");
+			return {1, control_flow::normal, 1, failure_kind::operational};
+		}
+	}
+	history_console* const history = state.history();
+	if (history == nullptr) {
+		report("leshper: import: no history in this shell");
+		return {1, control_flow::normal, 1, failure_kind::operational};
+	}
+	const history_console::import_result done = history->import_atuin(path);
+	if (!done.error.empty()) {
+		report("leshper: import: %s: %s", path.c_str(), done.error.c_str());
+		return {1, control_flow::normal, 1, failure_kind::operational};
+	}
+	std::printf("imported %zu, skipped %zu\n", done.imported, done.skipped);
+	std::fflush(stdout);
+	return {0};
+}
+
 builtin_result builtin_leshper(shell_state& state, char** argv) {
 	const auto parsed = args::parse(kLeshper, argv);
 	if (parsed.err)
@@ -2381,9 +2431,11 @@ builtin_result builtin_leshper(shell_state& state, char** argv) {
 	// THE COMMAND LINE FIRST, `bind`'s order: a wrong command line is wrong in
 	// every shell, editing or not.
 	if (at[0] == nullptr) {
-		report("leshper: missing verb (accept-line or reset-prompt)");
+		report("leshper: missing verb (accept-line, reset-prompt or import)");
 		return {2};
 	}
+	if (std::string_view{at[0]} == "import")
+		return leshper_import(state, at + 1);
 	if (at[1] != nullptr) {
 		report("leshper: too many operands");
 		return {2};
@@ -2985,6 +3037,7 @@ prompt_console::~prompt_console() = default;
 // And the editor's (#186): the third console, with the one question about names
 // that has to be answered before anything reaches it.
 editor_console::~editor_console() = default;
+history_console::~history_console() = default;
 
 bool editor_console::variable_named(std::string_view name, variable& out) noexcept {
 	// By length first: this runs on every variable read and write of an

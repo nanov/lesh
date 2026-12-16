@@ -910,7 +910,7 @@ void store::maybe_vacuum() {
 	(void)vacuum_now();
 }
 
-vacuum_result store::vacuum_now() {
+vacuum_result store::vacuum_now(std::span<const record> imported) {
 	++_vacuums;
 	if (_data_path.empty())
 		return vacuum_result{.status = vacuum_status::refused};
@@ -919,7 +919,8 @@ vacuum_result store::vacuum_now() {
 	// unwritten ones alone are not enough. The spans borrow `_new_items`, which
 	// nothing touches until `vacuum` returns.
 	std::vector<record> session;
-	session.reserve(_new_items.size());
+	session.reserve(_new_items.size() + imported.size());
+	session.assign(imported.begin(), imported.end());
 	for (const std::shared_ptr<const item>& one : _new_items) {
 		if (one->pending || one->mode != persist_mode::disk)
 			continue;

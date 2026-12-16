@@ -230,7 +230,7 @@ constexpr std::array<builtin_descriptor, 33> kBuiltinRegistry = {{
 	// key is bound to with `bind -x`. Reported by name for `bind`'s reason, and
 	// described by its synopsis because its verbs are operands, not options.
 	{"leshper", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "leshper accept-line|reset-prompt"},
+	 "leshper accept-line|reset-prompt|import atuin [path]"},
 	{"pwd", builtin_kind::regular, builtin_home::table, builtin_report::pathname},
 	// `prompt` is `bind` one console over (#157): the rc surface for the prompt
 	// engine, where `bind` is the rc surface for the keymap registry. Reported by
@@ -537,6 +537,35 @@ protected:
 
 // Installed like the other two: `state.set_editor_console(&c)` by the session,
 // read back through `state.editor()`, null in every non-interactive shell.
+
+// ---------------------------------------------------------------------------
+// The history console (#251)
+// ---------------------------------------------------------------------------
+//
+// `leshper import atuin [path]` writes lesh's history file, which `src/ui/`
+// owns - the store, its vacuum, the SQLite reader - and the runtime may not
+// name. The console's shape for the same reason the three above have it: the
+// runtime declares the verb, `shell_state` holds a borrowed pointer, and the
+// wiring site that links both halves installs the implementation.
+class history_console {
+public:
+	virtual ~history_console();
+
+	history_console(const history_console&) = delete;
+	history_console& operator=(const history_console&) = delete;
+
+	struct import_result {
+		std::size_t imported = 0;
+		std::size_t skipped = 0;
+		std::string error;   // empty on success
+	};
+
+	// atuin's `history.db` at `path` into lesh's history. Never writes `path`.
+	virtual import_result import_atuin(const std::string& path) = 0;
+
+protected:
+	history_console() = default;
+};
 
 // ---------------------------------------------------------------------------
 // THE EXTENSION BUILTIN TABLE (#165), and the third thing installed console-style.
