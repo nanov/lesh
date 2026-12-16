@@ -150,41 +150,6 @@ std::uint64_t g_now_override = 0;
 	return ::stat(built.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
 }
 
-// Reads a whole file. Empty on any failure, which is the same answer as an
-// empty log and wants the same handling.
-[[nodiscard]] std::vector<std::byte> read_whole_file(const std::string& path) {
-	std::vector<std::byte> out;
-	const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
-		return out;
-
-	struct ::stat info {};
-	if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
-		::close(fd);
-		return out;
-	}
-
-	out.resize(static_cast<std::size_t>(info.st_size));
-	std::size_t filled = 0;
-	while (filled < out.size()) {
-		const ::ssize_t got = ::read(fd, out.data() + filled, out.size() - filled);
-		if (got < 0) {
-			if (errno == EINTR)
-				continue;
-			break;
-		}
-		if (got == 0)
-			break;
-		filled += static_cast<std::size_t>(got);
-	}
-	::close(fd);
-	// A file that shrank between the `fstat` and the reads is a file somebody
-	// truncated under us. Keep what arrived; the framing layer's torn-tail rule
-	// covers the rest.
-	out.resize(filled);
-	return out;
-}
-
 // ---------------------------------------------------------------------------
 // The per-walk dedup set
 // ---------------------------------------------------------------------------
@@ -346,6 +311,8 @@ store::~store() {
 	// descriptor the appender writes through, which is ours alone.
 	if (_log_fd >= 0)
 		::close(_log_fd);
+	if (_log_read_fd >= 0)
+		::close(_log_read_fd);
 }
 
 std::size_t store::scratch_growths() noexcept {
@@ -375,6 +342,11 @@ open_report store::open(const std::string& directory) {
 		::close(_log_fd);
 		_log_fd = -1;
 	}
+	if (_log_read_fd >= 0) {
+		::close(_log_read_fd);
+		_log_read_fd = -1;
+	}
+	_watch.close();
 	// A reload owed to the file the PREVIOUS `open` mapped is not owed to this
 	// one: `map_tier1` below re-establishes both the mapping and its id.
 	_reload_needed = false;
@@ -402,23 +374,27 @@ open_report store::open(const std::string& directory) {
 	out.tier1_untouchable = _tier1_untouchable;
 	out.tier1_corrupt = _tier1_corrupt;
 
-	// --- Tier 2, read ---------------------------------------------------------
-	load_log();
-	out.log_frames = _log_frames;
-	out.log_discarded_bytes = _log_discarded_bytes;
-
 	// --- Tier 2, write --------------------------------------------------------
+	//
+	// BEFORE THE READ since #248: the read side is a descriptor the watch is
+	// registered on, so the file has to exist - and a first run creates it here.
 	_log_fd = ::open(_log_path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
 	out.log_writable = _log_fd >= 0;
 
 	// --- The directory watch (#195, fish #3565) -------------------------------
 	//
-	// LAST, and after the log has been created, so that this session's own two
-	// files are already there and the first notification is somebody else's.
-	// A failure is a degradation `open_report` names and nothing more.
+	// After the log has been created, so that this session's own two files are
+	// already there and the first notification is somebody else's. A failure is
+	// a degradation `open_report` names and nothing more.
 	out.watching = _watch.open() && _watch.add_directory(directory.c_str());
 	if (!out.watching)
 		_watch.close();  // a watch with nothing in it would only be a descriptor to poll
+
+	// --- Tier 2, read, and the log's watch (#248) -----------------------------
+	reread_log();
+	out.log_frames = _log_frames;
+	out.log_discarded_bytes = _log_discarded_bytes;
+	out.log_watched = _log_watched;
 
 	publish();
 	return out;
@@ -491,15 +467,72 @@ blob_status store::map_tier1() {
 	return status;
 }
 
-// READ WHOLE AND ONCE (at open, and again after this session's own vacuum). The
-// log holds the frames since the last rewrite - ~`k_vacuum_frequency` of them -
-// so this is a few kilobytes, and the alternative (re-reading per request) is
-// exactly the per-keystroke file I/O ADR-0010 exists to remove.
-void store::load_log() {
-	const std::vector<std::byte> bytes = read_whole_file(_log_path);
-	auto loaded = std::make_shared<std::vector<item>>();
-	const log_scan scan = for_each(bytes, [&loaded](const record& one) {
-		loaded->push_back(item{
+// THE LOG'S READ SIDE (#248). At `open` this is the whole read, and after a
+// vacuum - ours, or a sibling's noticed by the watch - it is the re-read: the
+// frames the log held are in the blob now, and what is left (or what siblings
+// appended since) is all the log tier is.
+void store::reread_log() {
+	if (_log_read_fd >= 0) {
+		// Closing it is also what takes its kqueue registration away (a knote
+		// dies with its descriptor); inotify's is by name and is replaced below.
+		::close(_log_read_fd);
+		_log_read_fd = -1;
+	}
+	_log_read_id = k_invalid_file_id;
+	_log_read_offset = 0;
+	_log_watched = false;
+	_log_frames = 0;
+	_log_discarded_bytes = 0;
+	_logged = std::make_shared<const std::vector<std::shared_ptr<const item>>>();
+	++_log_rereads;
+	if (_log_path.empty())
+		return;
+
+	_log_read_fd = ::open(_log_path.c_str(), O_RDONLY | O_CLOEXEC);
+	if (_log_read_fd < 0)
+		return;
+	_log_read_id = file_id_of_fd(_log_read_fd);
+	// A refusal (remote directory, no watches left) is the degradation
+	// `open_report::log_watched` names: the frames still arrive at a vacuum.
+	_log_watched = _watch.is_open() && _watch.add_file(_log_read_fd, _log_path.c_str());
+	(void)read_log_tail();
+}
+
+bool store::read_log_tail() {
+	if (_log_read_fd < 0)
+		return false;
+	const file_id_t now = file_id_of_fd(_log_read_fd);
+	if (now == k_invalid_file_id || now.size <= _log_read_offset)
+		return false;
+
+	// THE TAIL AND NOTHING BEFORE IT. The log holds the frames since the last
+	// vacuum, and a sibling's append is one of them - reading the whole file per
+	// append would be the per-command I/O ADR-0010 exists to remove.
+	std::vector<std::byte> bytes(static_cast<std::size_t>(now.size) - _log_read_offset);
+	std::size_t filled = 0;
+	while (filled < bytes.size()) {
+		const ::ssize_t got =
+			::pread(_log_read_fd, bytes.data() + filled, bytes.size() - filled,
+			        static_cast<::off_t>(_log_read_offset + filled));
+		if (got < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (got == 0)
+			break;
+		filled += static_cast<std::size_t>(got);
+	}
+	bytes.resize(filled);
+	_log_bytes_read += filled;
+
+	std::vector<std::shared_ptr<const item>> fresh;
+	const log_scan scan = for_each(bytes, [this, &fresh](const record& one) {
+		// OUR OWN FRAMES ARE ALREADY RANKED: the own tiers hold every item this
+		// session wrote, so a copy here would only be deduplicated away.
+		if (one.session_id == _session_id)
+			return;
+		fresh.push_back(std::make_shared<const item>(item{
 			.cmd = std::string{as_text(one.cmd)},
 			.cwd = std::string{as_text(one.cwd)},
 			.when = one.when,
@@ -509,13 +542,41 @@ void store::load_log() {
 			// `resolve_pending` is the only thing that writes one.
 			.mode = persist_mode::disk,
 			.pending = false,
-		});
+		}));
 	});
-	// The log is APPEND ORDER, oldest first; the walk is newest first.
-	std::reverse(loaded->begin(), loaded->end());
-	_log_frames = scan.frames;
-	_log_discarded_bytes = scan.discarded_bytes;
-	_logged = std::move(loaded);
+	// PAST WHOLE FRAMES ONLY. A torn tail is an append still landing (or one a
+	// crash cut short); it is re-read from its first byte next time.
+	_log_read_offset += filled - scan.tail_bytes;
+	_log_frames += scan.frames;
+	_log_discarded_bytes += scan.discarded_bytes - scan.tail_bytes;
+	if (fresh.empty())
+		return false;
+
+	auto grown = std::make_shared<std::vector<std::shared_ptr<const item>>>();
+	grown->reserve(_logged->size() + fresh.size());
+	grown->insert(grown->end(), _logged->begin(), _logged->end());
+	grown->insert(grown->end(), std::make_move_iterator(fresh.begin()),
+	              std::make_move_iterator(fresh.end()));
+	_logged = std::move(grown);
+	return true;
+}
+
+bool store::refresh_log() {
+	if (_log_path.empty())
+		return false;
+	// ONE `stat` OF THE PATH, which answers all three questions: was it replaced
+	// (inode), truncated (smaller than what we took) or appended to (larger).
+	const file_id_t at_path = file_id_of_path(_log_path);
+	if (at_path == k_invalid_file_id)
+		return false;  // gone; the next append's O_CREAT brings it back, and wakes us
+	if (_log_read_fd < 0 || at_path.device != _log_read_id.device
+	    || at_path.inode != _log_read_id.inode || at_path.size < _log_read_offset) {
+		reread_log();
+		return true;
+	}
+	if (at_path.size == _log_read_offset)
+		return false;  // THE NO-CHANGE DRAIN: nothing allocated, nothing published
+	return read_log_tail();
 }
 
 void store::reload_tier1() {
@@ -528,14 +589,11 @@ void store::reload_tier1() {
 		return;
 	++_reloads;
 	map_tier1();
-	// THE LOG IS NOT RE-READ, and that is ADR-0010's wording rather than an
-	// omission: "the next view build re-maps, re-verifies, re-caches the id".
-	// The frames this session read at `open` are the same commands the vacuum
-	// just folded into the blob, and the merge walk's dedup puts the log's copy
-	// first, so the result is identical either way. Re-reading would also pull
-	// in a sibling's UNVACUUMED frames, which is a different feature. OUR OWN
-	// vacuum is not this path: it truncated the log it merged and re-reads it
-	// itself, which is bookkeeping about a file this process just wrote.
+	// AND THE LOG IS RE-READ (#248, which was "a different feature" here
+	// before). A `history.data` that changed is a vacuum, and a vacuum truncates
+	// the log it merged - possibly with a sibling's frames appended since, which
+	// a tail read from the old offset would miss had they outgrown it.
+	reread_log();
 }
 
 void store::note_tier1_identity() {
@@ -561,6 +619,12 @@ void store::drain_watch() {
 	if (_watch.drain() == 0)
 		return;
 	note_tier1_identity();
+	// The log (#248). Not when a reload is owed: `reload_tier1` re-reads it
+	// from zero anyway, and reading the tail first would be reading it twice.
+	if (!_reload_needed && refresh_log()) {
+		publish();
+		return;
+	}
 	// STRAIGHT AWAY, on this thread, rather than at the next mutation. A session
 	// that only reads has no next mutation - that IS fish #3565 - so the whole
 	// point of the watch is that the new view is up before the next keystroke
@@ -920,19 +984,36 @@ vacuum_result store::vacuum_now() {
 	// written anywhere, and dropping it here would be forgetting it. A pending
 	// item is behind the cursor by construction and is kept for the same
 	// reason.
+	//
+	// AND THE ITEMS THAT LEAVE GO TO THE OWN ARCHIVE (#248), not away: in the
+	// blob they would rank by recency among every session's, and the owner's
+	// order puts this session's first. The archive is newest first and only
+	// this rebuild touches it - O(session) every `k_vacuum_frequency` commands,
+	// never per publish.
 	std::deque<std::shared_ptr<const item>> keeping;
+	std::vector<std::shared_ptr<const item>> leaving;
 	std::size_t cursor = 0;
 	for (std::size_t at = 0; at < _new_items.size(); ++at) {
 		const std::shared_ptr<const item>& one = _new_items[at];
 		const bool below_cursor = at < _first_unwritten;
-		if (below_cursor && !one->pending && one->mode == persist_mode::disk)
+		if (below_cursor && !one->pending && one->mode == persist_mode::disk) {
+			leaving.push_back(one);
 			continue;
+		}
 		keeping.push_back(one);
 		if (below_cursor)
 			++cursor;
 	}
 	_new_items = std::move(keeping);
 	_first_unwritten = cursor;
+	if (!leaving.empty()) {
+		auto archived = std::make_shared<std::vector<std::shared_ptr<const item>>>();
+		archived->reserve(leaving.size() + (_own_archive ? _own_archive->size() : 0));
+		archived->insert(archived->end(), leaving.rbegin(), leaving.rend());
+		if (_own_archive)
+			archived->insert(archived->end(), _own_archive->begin(), _own_archive->end());
+		_own_archive = std::move(archived);
+	}
 
 	// THE REMAP. #195 owns the flag - its directory watch is the other thing
 	// that sets it - and here the reload happens in the same call, because a
@@ -940,7 +1021,7 @@ vacuum_result store::vacuum_now() {
 	// replaced.
 	_reload_needed = true;
 	(void)map_tier1();
-	load_log();
+	reread_log();
 	_reload_needed = false;
 
 	publish();
@@ -969,6 +1050,7 @@ void store::publish() {
 		if (!(*it)->pending)
 			fresh->own.push_back(*it);
 	}
+	fresh->archive = _own_archive;
 	fresh->logged = _logged;
 	fresh->blob = _blob;
 	std::atomic_store(&_view, std::shared_ptr<const view>{std::move(fresh)});
@@ -1017,14 +1099,34 @@ void store::for_each_merged_newest_first(
 			return;
 	}
 
-	// 2. THE LOG, newest first. Every frame in it was written before this
-	//    session started - the log is read once, at `open`, and a reload is
-	//    #195 - so it is uniformly older than anything above and uniformly
-	//    newer than anything below, which is why a concatenation and not a
-	//    merge sort is the right shape here.
+	// 1b. THIS SESSION'S ARCHIVE (#248): what our own vacuums moved into the
+	//     blob, newest first, and still ranked as ours. Uniformly older than
+	//     the tier above, so the own tiers together are newest first.
+	if (taken->archive) {
+		for (const std::shared_ptr<const item>& one : *taken->archive) {
+			const std::string_view cmd{one->cmd};
+			if (!(*seen).insert(cmd))
+				continue;
+			yielding.what = record{
+				.cmd = as_bytes(cmd),
+				.when = one->when,
+				.cwd = as_bytes(one->cwd),
+				.exit_code = one->exit_code,
+				.session_id = one->session_id,
+			};
+			if (!fn(yielding))
+				return;
+		}
+	}
+
+	// 2. THE LOG, newest first: every other session's frames since the last
+	//    vacuum, a sibling's live append included (#248). Stored in append
+	//    order, walked backwards. Newer than anything in the blob below it, so
+	//    a concatenation and not a merge sort is still the right shape.
 	if (taken->logged) {
 		yielding.from = merged_entry::origin::log;
-		for (const item& one : *taken->logged) {
+		for (auto it = taken->logged->rbegin(); it != taken->logged->rend(); ++it) {
+			const item& one = **it;
 			const std::string_view cmd{one.cmd};
 			if (!(*seen).insert(cmd))
 				continue;
