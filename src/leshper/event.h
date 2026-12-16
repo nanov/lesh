@@ -7,6 +7,7 @@
 #include <string>
 #include <type_traits>
 #include <variant>
+#include <vector>
 
 namespace lesh::leshper {
 
@@ -229,10 +230,20 @@ struct timer_fired {
 // outside the editor follows (N-4). `cursor` is a byte offset; it clamps into
 // the text and snaps back onto a cluster boundary (F-3), so no host has to know
 // where a cluster ends.
+//
+// `then` is what the function asked the editor to DO once its writes are in
+// (#186 step 2, the `leshper` builtin): registry action names, invoked in order
+// right after the buffer lands, inside the same `step` - so `leshper
+// accept-line` accepts the function's FINAL buffer through the action Enter is
+// bound to, history and all. A stale answer drops them with the text: an accept
+// meant for a line the user has since changed is not an accept of the new one.
+// A function that asked for an action and wrote nothing still answers, with the
+// buffer it was given.
 struct set_buffer {
 	generation computed_against;
 	std::string text;
 	std::size_t cursor = 0;
+	std::vector<std::string> then{};
 };
 
 // The HOST's answer to `want_completion` (#168 Phase B).

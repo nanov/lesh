@@ -556,6 +556,93 @@ TEST_F(UiEditorVariables, AWriteInASubshellDiesWithIt) {
 	EXPECT_FALSE(console.end(text, cursor));
 }
 
+// ===========================================================================
+// `leshper VERB` (#186 step 2)
+// ===========================================================================
+//
+// The builtin's half: inside a bound function a verb is QUEUED on the console by
+// its registry name, for the loop to run after the writes land; outside one it
+// is refused in the variables' own words. What the loop does with the queue is
+// `UiPtyExecution`'s and `LeshperShellFunction`'s to show.
+
+namespace {
+
+std::vector<std::string> taken(lesh::ui::buffer_console& console) {
+	std::vector<std::string> out;
+	console.take_actions(out);
+	return out;
+}
+
+} // namespace
+
+TEST_F(UiEditorVariables, AcceptLineQueuesTheRegistrysActionOnce) {
+	console.begin("echo hi", 7);
+	// Twice, with a write between and after: zsh's accept-line is a flag, and
+	// the buffer it accepts is the function's final one - neither is the
+	// builtin's business beyond queueing the name once.
+	ASSERT_EQ(run("leshper accept-line; LBUFFER=x; leshper accept-line; LBUFFER=y"), 0);
+	std::string text;
+	std::size_t cursor = 0;
+	ASSERT_TRUE(console.end(text, cursor));
+	EXPECT_EQ(text, "y");
+	EXPECT_EQ(taken(console), std::vector<std::string>{"accept_line"});
+	EXPECT_TRUE(taken(console).empty()) << "taking empties the queue";
+}
+
+TEST_F(UiEditorVariables, ResetPromptIsAcceptedAndQueuesNothing) {
+	// The host re-evaluates the prompt and repaints after every bound function,
+	// so there is nothing left for the verb to ask for.
+	console.begin("abc", 3);
+	ASSERT_EQ(run("leshper reset-prompt"), 0);
+	std::string text;
+	std::size_t cursor = 0;
+	EXPECT_FALSE(console.end(text, cursor));
+	EXPECT_TRUE(taken(console).empty());
+}
+
+TEST_F(UiEditorVariables, ANewFunctionStartsWithAnEmptyQueue) {
+	console.begin("abc", 3);
+	ASSERT_EQ(run("leshper accept-line"), 0);
+	std::string text;
+	std::size_t cursor = 0;
+	(void)console.end(text, cursor);
+	// Nobody took it: the next function must not inherit an accept.
+	console.begin("def", 3);
+	(void)console.end(text, cursor);
+	EXPECT_TRUE(taken(console).empty());
+}
+
+TEST_F(UiEditorVariables, LeshperOutsideABoundFunctionIsNotEditing) {
+	int status = 0;
+	const std::string err = run_for_stderr("leshper accept-line", status);
+	EXPECT_EQ(status, 1);
+	EXPECT_NE(err.find("leshper: accept-line: not editing"), std::string::npos) << err;
+	EXPECT_TRUE(taken(console).empty());
+
+	const std::string reset = run_for_stderr("leshper reset-prompt", status);
+	EXPECT_EQ(status, 1);
+	EXPECT_NE(reset.find("leshper: reset-prompt: not editing"), std::string::npos) << reset;
+}
+
+TEST_F(UiEditorVariables, LeshperRefusesAWrongCommandLineWithAUsageStatus) {
+	console.begin("abc", 3);
+	int status = 0;
+	const std::string unknown = run_for_stderr("leshper self-insert", status);
+	EXPECT_EQ(status, 2);
+	EXPECT_NE(unknown.find("leshper: self-insert: no such verb"), std::string::npos) << unknown;
+	(void)run_for_stderr("leshper", status);
+	EXPECT_EQ(status, 2);
+	(void)run_for_stderr("leshper accept-line reset-prompt", status);
+	EXPECT_EQ(status, 2);
+	// The underscore spelling is the registry's, not a verb: v1 is exactly two.
+	(void)run_for_stderr("leshper accept_line", status);
+	EXPECT_EQ(status, 2);
+	std::string text;
+	std::size_t cursor = 0;
+	(void)console.end(text, cursor);
+	EXPECT_TRUE(taken(console).empty()) << "nothing wrong was queued";
+}
+
 TEST(UiEditorVariablesWithoutAnEditor, TheyAreOrdinaryVariables) {
 	// No console is no line editor: a script's own `BUFFER` is its own.
 	lesh::buffer_pool pool{1024 * 64};

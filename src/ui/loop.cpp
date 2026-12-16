@@ -2009,6 +2009,14 @@ void event_loop::assert_quiesced() const noexcept {
 std::optional<std::int32_t> event_loop::accept_current_line() {
 	_accepted.assign(_state.buffer.text());
 
+	// A LINE ACCEPTED WITH NO FRAME ON SCREEN gets one first (#186 step 2). A
+	// bound function's `leshper accept-line` arrives here with the frame erased
+	// for the function and its repaint still owed - and the scrollback should
+	// read as Enter's does, the prompt and the line that ran above its output,
+	// not the output under whatever the function drew.
+	if (!_have_previous && _fds.output >= 0)
+		render();
+
 	// The cursor is left wherever the layout put it; the command's output has to
 	// start on a fresh row below the edit line (F-39 scrolls output above the
 	// prompt, which only works if the prompt is the last thing on screen).
@@ -2139,6 +2147,8 @@ void event_loop::run_bound_function(const leshper::run_shell_function& request) 
 	(void)run_the_line(request.name, true);
 	std::size_t cursor = 0;
 	const bool written = _editor_console.end(_function_text, cursor);
+	std::vector<std::string> then;
+	_editor_console.take_actions(then);
 
 	// THE SAME QUESTION `accept_current_line` ASKS: the function may have run
 	// `exit`, and the poll may have failed while it ran.
@@ -2154,11 +2164,26 @@ void event_loop::run_bound_function(const leshper::run_shell_function& request) 
 	// one mutation through the path every other input takes, and the turn's walk
 	// picks it up after this effect. The generation is the one the function ran
 	// against; `step` drops the answer if the buffer has moved since.
-	if (written)
-		_events.push_back(
-			leshper::set_buffer{request.computed_against, std::move(_function_text), cursor});
+	//
+	// WHAT `leshper` ASKED FOR RIDES ON THE SAME EVENT (#186 step 2), after the
+	// text, so the order is the event's and not this function's: the writes
+	// land, then `accept_line` runs as the action Enter is bound to - against
+	// the final buffer, whichever the function did first, as zsh's
+	// `zle accept-line` does. A function that wrote nothing but asked for an
+	// action answers with the buffer it was given, which `step` applies as no
+	// change at all.
+	if (!written && !then.empty()) {
+		_function_text.assign(_state.buffer.text());
+		cursor = _state.cursor.byte_offset();
+	}
+	if (written || !then.empty())
+		_events.push_back(leshper::set_buffer{request.computed_against,
+		                                      std::move(_function_text), cursor,
+		                                      std::move(then)});
 	// `resume_after_execution` asked for the full repaint already: the screen is
-	// whatever the function left.
+	// whatever the function left. The prompt in it is fresh too, which is the
+	// whole of `leshper reset-prompt`: `run_function` re-evaluated it on its way
+	// out, `cd` and all.
 }
 
 // ---------------------------------------------------------------------------

@@ -164,7 +164,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-constexpr std::array<builtin_descriptor, 32> kBuiltinRegistry = {{
+constexpr std::array<builtin_descriptor, 33> kBuiltinRegistry = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -225,6 +225,12 @@ constexpr std::array<builtin_descriptor, 32> kBuiltinRegistry = {{
 	{"getopts", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "getopts optstring name [parameter...]"},
 	{"kill", builtin_kind::regular, builtin_home::table, builtin_report::pathname},
+	// `leshper` is the editor's door from shell code (#186, owner decision Q2):
+	// `leshper VERB` runs one of the editor's actions from inside a function a
+	// key is bound to with `bind -x`. Reported by name for `bind`'s reason, and
+	// described by its synopsis because its verbs are operands, not options.
+	{"leshper", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "leshper accept-line|reset-prompt"},
 	{"pwd", builtin_kind::regular, builtin_home::table, builtin_report::pathname},
 	// `prompt` is `bind` one console over (#157): the rc surface for the prompt
 	// engine, where `bind` is the rc surface for the keymap registry. Reported by
@@ -476,9 +482,10 @@ protected:
 // puts `é中` in `$LBUFFER`), and a widget written for zsh does arithmetic on it.
 //
 // #102's `vared` is the same console in the opposite direction - a builtin that
-// starts an edit rather than a key that interrupts one - and step 2 of #186
-// (`leshper accept-line`, `leshper reset-prompt`) reaches the editor through it
-// too; both are verbs on this class when they arrive.
+// starts an edit rather than a key that interrupts one. Step 2 of #186 is the
+// third verb, `queue_action`: the `leshper` builtin's door to the editor's own
+// actions (`leshper accept-line`), queued by REGISTRY NAME and run when the
+// function returns, after its writes have landed.
 class editor_console {
 public:
 	virtual ~editor_console();
@@ -514,6 +521,15 @@ public:
 	// Collects a write, visible to the next read at once and applied to the
 	// editor when the function returns.
 	virtual outcome write(variable which, std::string_view value) = 0;
+
+	// Queues the editor action registered as `action` (`accept_line`) to run
+	// when the function returns, AFTER its writes land - so the line an
+	// `accept_line` accepts is the function's final buffer, whatever order the
+	// two were asked for in, which is zsh's `zle accept-line` (measured, zsh
+	// 5.9). In the order asked, and a name already queued is not queued again:
+	// zsh's accept-line is a flag, and asking twice runs the line once.
+	// `not_editing` outside a bound function.
+	virtual outcome queue_action(std::string_view action) = 0;
 
 protected:
 	editor_console() = default;

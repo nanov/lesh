@@ -5,6 +5,7 @@
 #include "leshper/registry.h"
 #include "substrate/grapheme.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <limits>
@@ -216,6 +217,7 @@ void buffer_console::begin(std::string_view text, std::size_t cursor) {
 	_text.assign(text);
 	_editing = true;
 	_written = false;
+	_actions.clear();
 	set_cursor_bytes(cursor);
 }
 
@@ -227,6 +229,21 @@ bool buffer_console::end(std::string& text_out, std::size_t& cursor_out) {
 	text_out.assign(_text);
 	cursor_out = _cursor;
 	return true;
+}
+
+runtime::editor_console::outcome buffer_console::queue_action(std::string_view action) {
+	if (!_editing)
+		return outcome::not_editing;
+	// ONCE, in the order first asked: zsh's accept-line is a flag, and a widget
+	// that calls it twice runs its line once (measured, zsh 5.9).
+	if (std::find(_actions.begin(), _actions.end(), action) == _actions.end())
+		_actions.emplace_back(action);
+	return outcome::ok;
+}
+
+void buffer_console::take_actions(std::vector<std::string>& out) {
+	out.clear();
+	out.swap(_actions);
 }
 
 void buffer_console::set_cursor_bytes(std::size_t at) noexcept {
