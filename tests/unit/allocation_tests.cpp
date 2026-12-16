@@ -1,5 +1,6 @@
 #include "leshper/abi.h"
 #include "leshper/editor.h"
+#include "ui/directory_cache.h"
 #include "ui/loop.h"
 #include "ui/reactor_call.h"
 #include "leshper/event.h"
@@ -1269,5 +1270,42 @@ TEST_F(AllocationTest, ACachedGitPromptInAnUnchangedRepositoryNeverReachesTheHea
 	});
 	EXPECT_EQ(warm, 0u) << "a cached git prompt reached the heap";
 	EXPECT_EQ(which.output(prompt::surface_id::left), "main> ");
+}
+
+TEST_F(AllocationTest, ADirectoryCacheHitCostsNoHeap) {
+	// #249's rule: the highlighter's "is this a command" and Tab's listing,
+	// answered from the cache, are a drain, a compare and binary searches over
+	// storage the cache already owns - per keystroke, so not one allocation.
+	const lesh::testing::temp_path scratch;
+	const std::string a = scratch.file("a");
+	const std::string b = scratch.file("b");
+	std::filesystem::create_directories(a);
+	std::filesystem::create_directories(b);
+	for (const std::string& one : {a + "/tool", b + "/other", b + "/zz"}) {
+		std::ofstream{one} << "#!/bin/sh\n";
+		std::filesystem::permissions(one, std::filesystem::perms::owner_all);
+	}
+	const std::string path = a + ":" + b + ":" + scratch.file("absent");
+	lesh::ui::directory_cache cache;
+	// Warm: every element established and read, every kind resolved once.
+	ASSERT_TRUE(cache.path_has_command(path, "tool"));
+	ASSERT_TRUE(cache.path_has_command(path, "zz"));
+	ASSERT_FALSE(cache.path_has_command(path, "nothing"));
+	ASSERT_NE(cache.listing(b), nullptr);
+	ASSERT_NE(cache.listing(""), nullptr);
+	ASSERT_TRUE(cache.path_watching());
+
+	bool all = true;
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i) {
+			all = all && cache.path_has_command(path, "tool");
+			all = all && cache.path_has_command(path, "zz");
+			all = all && !cache.path_has_command(path, "nothing");
+			all = all && cache.listing(b) != nullptr;
+			all = all && cache.listing("") != nullptr;
+		}
+	});
+	EXPECT_TRUE(all);
+	EXPECT_EQ(counted, 0u) << "a directory cache hit reached the heap";
 }
 #endif

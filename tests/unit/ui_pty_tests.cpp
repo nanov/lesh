@@ -2027,6 +2027,76 @@ TEST(UiPtyExecution, ControlCAtThePromptYields130InBothModes) {
 	}
 }
 
+TEST(UiPtyExecution, TheDirectoryCacheFollowsCdPathAndChmodInBothModes) {
+	// #249 end to end: Tab's listing and the highlighter's `$PATH` lookup are
+	// served from the session's directory cache, and every way the shell changes
+	// what they should answer - a `cd`, a `PATH=` assignment, a file created by a
+	// command, a `chmod` - is seen at the next keystroke. Both modes, because the
+	// command boundary that makes a `chmod` visible is the end of `execute`,
+	// which the fiber and the inline path reach differently.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		std::filesystem::create_directories(home.path() + "/one");
+		std::filesystem::create_directories(home.path() + "/two");
+		std::filesystem::create_directories(home.path() + "/bin");
+		{
+			std::ofstream a{home.path() + "/one/only_one_x.txt"};
+			std::ofstream b{home.path() + "/two/only_two_x.txt"};
+		}
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		std::size_t prompts = 1;
+		const auto run = [&](const std::string& line) {
+			shell.type(line + "\r");
+			++prompts;
+			ASSERT_TRUE(shell.wait_for(kPrompt, prompts))
+				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
+		};
+		const auto cancel = [&] {
+			shell.type("\x03");
+			++prompts;
+			ASSERT_TRUE(shell.wait_for(kPrompt, prompts)) << mode_name(execution);
+		};
+
+		run("cd \"$HOME/one\"");
+		shell.type("cat only_\t");
+		EXPECT_TRUE(shell.wait_for_uncoloured("only_one_x.txt"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		cancel();
+
+		// `cd`: the working directory's listing is a different directory now.
+		run("cd ../two");
+		shell.type("cat only_\t");
+		EXPECT_TRUE(shell.wait_for_uncoloured("only_two_x.txt"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		cancel();
+
+		// A file a command created, in the directory already listed.
+		run(": > only_two_y.txt");
+		shell.type("cat only_two_\t");
+		EXPECT_TRUE(shell.wait_for_uncoloured("only_two_y.txt"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		cancel();
+
+		// A `PATH` assignment and a command that is not executable yet - typed,
+		// so its kind is resolved and kept - then a `chmod +x`, which no
+		// directory watch hears and the command boundary does.
+		run("PATH=\"$HOME/bin:$PATH\"; printf '#!/bin/sh\\n' > \"$HOME/bin/zzcachecmd\"");
+		const std::size_t unknown = shell.count_of(kUnknown);
+		shell.type("zzcachecmd");
+		EXPECT_TRUE(shell.wait_for(kUnknown, unknown + 1)) << mode_name(execution);
+		EXPECT_TRUE(shell.wait_for_uncoloured("zzcachecmd")) << mode_name(execution);
+		cancel();
+		run("chmod +x \"$HOME/bin/zzcachecmd\"");
+		const std::size_t runnable = shell.count_of(kRunnable);
+		shell.type("zzcachecmd");
+		EXPECT_TRUE(shell.wait_for(kRunnable, runnable + 1))
+			<< mode_name(execution) << ": a chmod'ed command stayed unknown; saw: "
+			<< shell.seen();
+	}
+}
+
 TEST(UiPtyExecution, ControlCMidCommandAbandonsTheLineInBothModes) {
 	// The during-a-command path in both modes. On a fiber the SIGINT lands while
 	// the host is blocked in a `poll` over the signal topic and the execution

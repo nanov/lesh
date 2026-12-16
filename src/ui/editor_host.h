@@ -40,6 +40,8 @@
 
 namespace lesh::ui {
 
+class directory_cache;
+
 class editor_host final : public leshper::host {
 public:
 	// Both BORROWED and both allowed to be null. A null `knowledge` is "no shell
@@ -51,6 +53,12 @@ public:
 	                     const completer* completion = nullptr) noexcept
 		: _knowledge(knowledge), _completion(completion) {}
 
+	// And the `$PATH` sweep answered from `directories` (#249) instead of a
+	// `stat` per directory per name. BORROWED; null is the uncached sweep.
+	editor_host(const shell_knowledge* knowledge, const completer* completion,
+	            directory_cache* directories) noexcept
+		: _knowledge(knowledge), _completion(completion), _directories(directories) {}
+
 	[[nodiscard]] std::uint32_t classify_command(std::string_view name) const override;
 
 	[[nodiscard]] bool carry_out(const leshper::want_completion& what,
@@ -59,6 +67,9 @@ public:
 private:
 	const shell_knowledge* _knowledge;
 	const completer* _completion;
+	// Mutated from the const `classify_command`: what it remembers, never what it
+	// answers. One thread (ADR-0011).
+	directory_cache* _directories = nullptr;
 	// The address-stable storage the event above points into. Mutable in spirit
 	// and in fact: `carry_out` is the only writer and it runs inside a turn.
 	completion_result _answer;
@@ -67,8 +78,10 @@ private:
 // The whole resolution, tables then filesystem, as a free function so a test can
 // assert on it without a host (#135's `classify_command_name`, moved out of
 // `registry.cpp` by #168 Phase B). No memo and no validity checks - the ABI
-// entry point owns both, and the memo stayed with it.
+// entry point owns both, and the memo stayed with it. With `directories`, the
+// `$PATH` half is a lookup in the cached listings (#249) - the same answer.
 [[nodiscard]] command_kind classify_command_name(const shell_knowledge& shell,
-                                                 std::string_view name) noexcept;
+                                                 std::string_view name,
+                                                 directory_cache* directories = nullptr);
 
 } // namespace lesh::ui

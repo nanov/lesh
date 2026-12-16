@@ -1,6 +1,7 @@
 #include "ui/editor_host.h"
 
 #include "leshper/abi.h"
+#include "ui/directory_cache.h"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -89,8 +90,8 @@ bool resolves_as_pathname(std::string_view name) noexcept {
 
 } // namespace
 
-command_kind classify_command_name(const shell_knowledge& shell,
-                                   std::string_view name) noexcept {
+command_kind classify_command_name(const shell_knowledge& shell, std::string_view name,
+                                   directory_cache* directories) {
 	if (!names_a_pathname(name)) {
 		const command_kind known = shell.classify(name);
 		if (known != command_kind::unknown)
@@ -101,6 +102,9 @@ command_kind classify_command_name(const shell_knowledge& shell,
 	std::string_view path;
 	if (!shell.path(path))
 		return command_kind::unknown;
+	if (directories != nullptr)
+		return directories->path_has_command(path, name) ? command_kind::external
+		                                                 : command_kind::unknown;
 	return resolves_on_path(path, name) ? command_kind::external : command_kind::unknown;
 }
 
@@ -111,7 +115,7 @@ std::uint32_t editor_host::classify_command(std::string_view name) const {
 	// reads the harmless answer.
 	if (_knowledge == nullptr)
 		return LESH_COMMAND_UNKNOWN;
-	return static_cast<std::uint32_t>(classify_command_name(*_knowledge, name));
+	return static_cast<std::uint32_t>(classify_command_name(*_knowledge, name, _directories));
 }
 
 bool editor_host::carry_out(const leshper::want_completion& what,
