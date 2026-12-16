@@ -114,9 +114,6 @@ public:
 	// `take_directory_choice`, which is how the session learns what `zi` picked.
 	void set_visited(history::directory_store* store) noexcept { _visited = store; }
 	bool take_directory_choice(std::string& out) { return _directory_picker.take_choice(out); }
-	[[nodiscard]] const directory_picker& directories_picker() const noexcept {
-		return _directory_picker;
-	}
 
 private:
 	bool answer_directories(const leshper::want_picker& what, leshper::picker_rows& answer);

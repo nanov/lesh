@@ -964,7 +964,6 @@ template <fixed_string Template>
 
 inline constexpr style kCyan = style{.fg = color::of_index(6)};
 inline constexpr style kMagenta = style{.fg = color::of_index(5)};
-inline constexpr style kRed = style{.fg = color::of_index(1)};
 
 // `~/src> `: the working directory, `$HOME` contracted to `~`, and an arrow.
 // Nothing else - no colour, no branch, no status (owner's ruling on #157).

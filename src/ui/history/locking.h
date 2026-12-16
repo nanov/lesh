@@ -176,7 +176,6 @@ void unlock(int fd) noexcept;
 // directory, and a second `history` object in the process (a test's) is over the
 // same one or over a temp dir the test also controls.
 void set_data_directory_remote(bool remote) noexcept;
-[[nodiscard]] bool data_directory_remote() noexcept;
 
 // ---------------------------------------------------------------------------
 // The test seam
