@@ -271,7 +271,7 @@ TEST(LeshperKeymapRegistry, TheDefaultsAreTheModesPlusTheirSubModes) {
 	maps.install_defaults();
 	std::vector<std::string> names;
 	maps.names(names);
-	EXPECT_EQ(names, (std::vector<std::string>{"emacs", "pager", "vi_command",
+	EXPECT_EQ(names, (std::vector<std::string>{"emacs", "pager", "picker", "vi_command",
 	                                           "vi_find_char", "vi_insert",
 	                                           "vi_operator_pending",
 	                                           "vi_replace_char", "vi_visual"}));

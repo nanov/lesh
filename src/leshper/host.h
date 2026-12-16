@@ -102,6 +102,23 @@ public:
 		(void)answer;
 		return false;
 	}
+
+	// A window of the picker's rows (#251): matches `[what.first, what.first +
+	// what.count)` of `what.query` under `what.filter`, from the snapshot this
+	// host took at the last `fresh` question. False when the host has no such
+	// source, which closes the picker; a source with no matches answers TRUE
+	// with `total` 0. `what.closing` asks nothing and lets the snapshot go.
+	//
+	// NOT PURE, and the default is "no such source", for `want_history`'s reason.
+	//
+	// THE COST RULE IS THE HOST'S TO KEEP, and it is the ticket's: a keystroke
+	// must stay inside an interactive budget over 100k entries. `ui::editor_host`
+	// answers from an index built once per picker session.
+	[[nodiscard]] virtual bool carry_out(const want_picker& what, picker_rows& answer) {
+		(void)what;
+		(void)answer;
+		return false;
+	}
 };
 
 } // namespace lesh::leshper

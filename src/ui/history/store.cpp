@@ -1219,6 +1219,18 @@ public:
 		return true;
 	}
 
+	// #251's step: the record's `cwd`, and "own" as the merge walk ranks it -
+	// the session tier and its archive - so the picker's session filter is the
+	// same set Up ranks first, never a scan of `session_id`.
+	bool next_item(item& entry) override {
+		if (!_walk.next(_scratch))
+			return false;
+		entry.text = as_text(_scratch.what.cmd);
+		entry.cwd = as_text(_scratch.what.cwd);
+		entry.own = _scratch.from == merged_entry::origin::session;
+		return true;
+	}
+
 private:
 	// Declared in the order they are built: the walker borrows both.
 	std::shared_ptr<const view> _taken;

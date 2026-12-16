@@ -253,6 +253,122 @@ int32_t pager_show_suggestions(lesh_editor* editor, const lesh_invocation*, void
 	                      cursor);
 }
 
+// --- The picker (#251): Ctrl-R's incremental history search ------------------
+//
+// THE PAGER'S SHAPE, ONE LAYER OVER. An opaque keymap with a default action,
+// verbs through abi.h and nothing else - so a binding could write every one of
+// these, and `zi` (#251's second track) reuses all but the opener.
+
+// `<C-r>` in emacs: open the picker over the history with the LINE AS THE
+// QUERY, atuin's and fish's behaviour - `git` then Ctrl-R searches for `git`.
+// A line longer than the scratch opens with an empty query rather than a
+// truncated one: half a query matches things the whole one would not.
+int32_t history_search(lesh_editor* editor, const lesh_invocation*, void*) {
+	char query[kCandidateBytes];
+	size_t length = 0;
+	if (lesh_buffer_get(editor, query, sizeof(query), &length) != LESH_OK
+	    || length > sizeof(query))
+		length = 0;
+	const int32_t status = lesh_picker_open(editor, LESH_PICKER_HISTORY, query, length);
+	// No host is no history: the key does nothing, which is not an error.
+	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
+}
+
+int32_t picker_edit(lesh_editor* editor, uint32_t op) {
+	const int32_t status = lesh_picker_edit(editor, op, nullptr, 0);
+	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
+}
+
+// The keymap's default: a printable types into the QUERY. A lone control byte
+// is swallowed, `pager_self_insert`'s rule and reason.
+int32_t picker_self_insert(lesh_editor* editor, const lesh_invocation* how, void*) {
+	if (how == nullptr || how->keys == nullptr || how->keys_length == 0)
+		return LESH_OK;
+	const unsigned char first = static_cast<unsigned char>(how->keys[0]);
+	if (how->keys_length == 1 && (first < 0x20 || first == 0x7F))
+		return LESH_OK;
+	const int32_t status =
+		lesh_picker_edit(editor, LESH_PICKER_INSERT, how->keys, how->keys_length);
+	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
+}
+
+int32_t picker_backward_delete_char(lesh_editor* e, const lesh_invocation*, void*) {
+	return picker_edit(e, LESH_PICKER_DELETE_BACKWARD);
+}
+int32_t picker_delete_char(lesh_editor* e, const lesh_invocation*, void*) {
+	return picker_edit(e, LESH_PICKER_DELETE_FORWARD);
+}
+int32_t picker_backward_kill_word(lesh_editor* e, const lesh_invocation*, void*) {
+	return picker_edit(e, LESH_PICKER_KILL_WORD_BACKWARD);
+}
+int32_t picker_kill_to_start(lesh_editor* e, const lesh_invocation*, void*) {
+	return picker_edit(e, LESH_PICKER_KILL_TO_START);
+}
+int32_t picker_kill_to_end(lesh_editor* e, const lesh_invocation*, void*) {
+	return picker_edit(e, LESH_PICKER_KILL_TO_END);
+}
+int32_t picker_backward_char(lesh_editor* e, const lesh_invocation*, void*) {
+	return picker_edit(e, LESH_PICKER_CURSOR_LEFT);
+}
+int32_t picker_forward_char(lesh_editor* e, const lesh_invocation*, void*) {
+	return picker_edit(e, LESH_PICKER_CURSOR_RIGHT);
+}
+int32_t picker_beginning_of_line(lesh_editor* e, const lesh_invocation*, void*) {
+	return picker_edit(e, LESH_PICKER_CURSOR_START);
+}
+int32_t picker_end_of_line(lesh_editor* e, const lesh_invocation*, void*) {
+	return picker_edit(e, LESH_PICKER_CURSOR_END);
+}
+
+int32_t picker_step(lesh_editor* editor, int64_t by) {
+	const int32_t status = lesh_picker_move(editor, by);
+	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
+}
+int32_t picker_next(lesh_editor* e, const lesh_invocation*, void*) { return picker_step(e, 1); }
+int32_t picker_previous(lesh_editor* e, const lesh_invocation*, void*) {
+	return picker_step(e, -1);
+}
+// A page is the ten rows a picker shows on an ordinary terminal; on a short one
+// the window scrolls by its own height regardless, because the selection leads.
+int32_t picker_next_page(lesh_editor* e, const lesh_invocation*, void*) {
+	return picker_step(e, 10);
+}
+int32_t picker_previous_page(lesh_editor* e, const lesh_invocation*, void*) {
+	return picker_step(e, -10);
+}
+
+int32_t picker_cycle_filter(lesh_editor* editor, const lesh_invocation*, void*) {
+	const int32_t status = lesh_picker_cycle_filter(editor);
+	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
+}
+
+// Tab and Right (#251, owner): the selection goes on the line to be EDITED.
+int32_t picker_accept(lesh_editor* editor, const lesh_invocation*, void*) {
+	const int32_t status = lesh_picker_accept(editor);
+	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
+}
+
+// Enter (#251, owner; atuin's `enter_accept = true`): the selection RUNS. By
+// name through `accept_line`, so it is the action Enter runs anywhere - the
+// syntax layer's F-35 decision included - and a user who rebound
+// `accept_line` gets theirs. With nothing selected Enter does nothing: running
+// the query, or the line the picker opened over, would be running something the
+// user did not pick.
+int32_t picker_accept_line(lesh_editor* editor, const lesh_invocation*, void*) {
+	const int32_t status = lesh_picker_accept(editor);
+	if (status == LESH_ERR_NOTFOUND)
+		return LESH_OK;
+	if (status != LESH_OK)
+		return status;
+	lesh_invocation none{};
+	return lesh_action_invoke(editor, "accept_line", &none);
+}
+
+// Esc and Ctrl-G: close, and the line is what it was - it was never touched.
+int32_t picker_cancel(lesh_editor* editor, const lesh_invocation*, void*) {
+	return lesh_picker_close(editor);
+}
+
 struct builtin {
 	const char* name;
 	lesh_action_fn fn;
@@ -275,6 +391,27 @@ constexpr builtin builtins[] = {
 	{"pager_show_completions", pager_show_completions},
 	{"pager_show_history_matches", pager_show_history_matches},
 	{"pager_show_suggestions", pager_show_suggestions},
+	// #251's. `history_search` is what emacs's `<C-r>` opens; the rest are the
+	// picker keymap's.
+	{"history_search", history_search},
+	{"picker_self_insert", picker_self_insert},
+	{"picker_backward_delete_char", picker_backward_delete_char},
+	{"picker_delete_char", picker_delete_char},
+	{"picker_backward_kill_word", picker_backward_kill_word},
+	{"picker_kill_to_start", picker_kill_to_start},
+	{"picker_kill_to_end", picker_kill_to_end},
+	{"picker_backward_char", picker_backward_char},
+	{"picker_forward_char", picker_forward_char},
+	{"picker_beginning_of_line", picker_beginning_of_line},
+	{"picker_end_of_line", picker_end_of_line},
+	{"picker_next", picker_next},
+	{"picker_previous", picker_previous},
+	{"picker_next_page", picker_next_page},
+	{"picker_previous_page", picker_previous_page},
+	{"picker_cycle_filter", picker_cycle_filter},
+	{"picker_accept", picker_accept},
+	{"picker_accept_line", picker_accept_line},
+	{"picker_cancel", picker_cancel},
 };
 
 } // namespace

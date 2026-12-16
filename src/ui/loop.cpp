@@ -1366,6 +1366,9 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				// history WALK with it (#253).
 				_state.undo.reset();
 				_state.walk.end();
+				// And an open Ctrl-R picker (#251): Ctrl-C is SIGINT, never a key
+				// the picker's map could see, so it ends the line under it.
+				leshper::end_picker(_state);
 				// The same rule accept follows, on both halves of what was applied.
 				_state.marks.clear();
 				_state.proposals.clear();
@@ -2158,6 +2161,9 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	// And so is the history walk (#253): the next Up starts from the newest
 	// entry with an empty draft, whatever this line recalled.
 	_state.walk.end();
+	// A picker accept closed its picker before the line was accepted; this is
+	// for an accept that came some other way while one was open (#251).
+	leshper::end_picker(_state);
 	_needs_render = true;
 	render();
 	return status;

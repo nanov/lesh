@@ -202,6 +202,9 @@ public:
 	// above are: registry.cpp's ABI doors push and pop it through THIS constant,
 	// so the map the pager opens and the map that closes it cannot drift.
 	static constexpr std::string_view pager = "pager";
+	// The picker's (#251): Ctrl-R's history search, and `zi` next. Opaque, so a
+	// key it does not bind never reaches the buffer it is searching on behalf of.
+	static constexpr std::string_view picker = "picker";
 
 	// Creates (or replaces) `name`, optionally as a copy of `copy_from`. Null
 	// `copy_from` makes an empty one; a non-null name that does not exist is a

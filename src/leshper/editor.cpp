@@ -404,6 +404,15 @@ void apply_edit(state& current, position from, position to, std::string_view wit
 	current.gen.bump();
 }
 
+void end_picker(state& current) {
+	if (!current.picker.active)
+		return;
+	if (!current.keymaps.layers.empty()
+	    && current.keymaps.layers.back() == keymap_registry::picker)
+		current.keymaps.pop();
+	current.picker.end();
+}
+
 // F-5's hold, and the loop's two calls around it. See editor.h.
 std::optional<std::chrono::steady_clock::time_point>
 keymap_deadline(const state& current) noexcept {

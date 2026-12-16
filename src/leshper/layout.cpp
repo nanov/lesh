@@ -513,7 +513,12 @@ layout lay_out(cluster_pool& pool, const layout_input& in) {
 	// pushing the edit line off the screen. It renders into a surface of its own
 	// (A-6); this file only copies it.
 	surface page;
-	if (in.pager != nullptr && in.pager->showing()) {
+	if (in.picker != nullptr && in.picker->active) {
+		// The picker's own budget is the pager's: half the screen, never the
+		// last row, so the edit line - which is the query - stays on screen.
+		page = render_picker(pool, *in.picker, in.columns, pager_row_budget(in.rows),
+		                     in.picker_pen, in.width);
+	} else if (in.pager != nullptr && in.pager->showing()) {
 		const pager_grid grid =
 			measure_pager(*in.pager, in.columns, pager_row_budget(in.rows), in.width);
 		if (!grid.empty())

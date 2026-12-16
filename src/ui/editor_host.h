@@ -33,6 +33,7 @@
 #include "leshper/event.h"
 #include "leshper/host.h"
 #include "ui/completion.h"
+#include "ui/history_picker.h"
 #include "ui/history_search.h"
 #include "ui/shell_knowledge.h"
 
@@ -90,6 +91,17 @@ public:
 	// cost rule ("an Up step must not walk the whole store") is asserted by it.
 	[[nodiscard]] std::size_t history_entries_walked() const noexcept { return _walked.size(); }
 
+	// Ctrl-R's door (#251). A `fresh` question opens the picker's index on the
+	// history as it is NOW and against the logical `$PWD` the shell holds now;
+	// every later question is answered from that index, and `closing` - or the
+	// next `end_history_walk` - lets it go. A source this host does not know is
+	// false, which closes the editor's picker.
+	[[nodiscard]] bool carry_out(const leshper::want_picker& what,
+	                             leshper::picker_rows& answer) override;
+
+	// The picker's index, for the tests and the bench that measure it.
+	[[nodiscard]] const history_picker& picker() const noexcept { return _picker; }
+
 private:
 	const shell_knowledge* _knowledge;
 	const completer* _completion;
@@ -105,6 +117,8 @@ private:
 	// point into the cursor's snapshot, so they die with it.
 	std::unique_ptr<history_cursor> _walk;
 	std::vector<std::string_view> _walked;
+
+	history_picker _picker;
 };
 
 // The whole resolution, tables then filesystem, as a free function so a test can

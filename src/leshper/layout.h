@@ -213,6 +213,13 @@ struct layout_input {
 	// configuration (#101) and no ticket has decided it.
 	pager_pens pager_pen{};
 
+	// The picker (#251), composited where the pager is and INSTEAD of it: the
+	// two are never open at once (`lesh_picker_open` closes the pager), and the
+	// picker wins if a hand-built input says otherwise. Borrowed like the pager;
+	// null or inactive is no picker.
+	const picker_state* picker = nullptr;
+	picker_pens picker_pen{};
+
 	// The FILE palette a file-shaped pager candidate's name wears (#229).
 	// Borrowed for THIS layout call only - it is #228's cached resolution, valid
 	// until the next `resolve` with different arguments, so the host sets it
@@ -286,6 +293,18 @@ struct layout_input {
 	in.pager = &s.pager;
 	in.columns = s.columns;
 	in.rows = s.rows;
+	// AN OPEN PICKER IS EDITED ON THE EDIT LINE (#251): the prompt stays, and
+	// what follows it is the QUERY with the query's cursor - so the terminal
+	// cursor never leaves the edit line, and the frame arithmetic a resize does
+	// (`frame_top_above_cursor`) holds with no picker case in it. The buffer's
+	// decorations are about the buffer, not the query, so they are not drawn.
+	if (s.picker.active) {
+		in.picker = &s.picker;
+		in.buffer = s.picker.query;
+		in.cursor = position::from_byte_offset(s.picker.cursor);
+		in.marks = nullptr;
+		in.pager = nullptr;
+	}
 	return in;
 }
 

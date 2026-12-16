@@ -1309,6 +1309,49 @@ TEST_F(AllocationTest, AnUpStepOnAHeldWalkNeverReachesTheHeap) {
 	EXPECT_EQ(std::string_view(answer.text, answer.length), "command number 299");
 }
 
+TEST_F(AllocationTest, ACtrlRKeystrokeOnAWarmPickerNeverReachesTheHeap) {
+	// #251's steady path. Opening the picker copies the history's folded bytes
+	// into an arena once per Ctrl-R - at the speed of a human pressing it. Every
+	// keystroke after that narrows into a level whose vector is reused, answers
+	// a window into a reused row and span vector, and copies no entry. So a
+	// query typed, erased and typed again costs nothing the second time.
+	ui::history::store storage;   // memory-only: nothing to open
+	for (int at = 0; at < 2000; ++at) {
+		const std::string cmd = (at % 7 == 0 ? "git status --short " : "make test ")
+		                        + std::to_string(at);
+		ASSERT_EQ(storage.add(cmd, "/tmp", false), ui::history::add_status::added);
+	}
+	ui::editor_host host;
+	host.set_history(&storage);
+	lesh::leshper::picker_rows answer{};
+	const std::string query = "git status sh";
+	const auto ask = [&](std::size_t length, bool fresh) {
+		return host.carry_out(lesh::leshper::want_picker{.source = LESH_PICKER_HISTORY,
+		                                                  .query = query.data(),
+		                                                  .query_length = length,
+		                                                  .count = 10,
+		                                                  .fresh = fresh},
+		                      answer);
+	};
+	const auto type_and_erase = [&] {
+		for (std::size_t length = 1; length <= query.size(); ++length)
+			(void)ask(length, false);
+		for (std::size_t length = query.size(); length-- > 0;)
+			(void)ask(length, false);
+	};
+	ASSERT_TRUE(ask(0, true));
+	type_and_erase();
+	type_and_erase();
+
+	const size_t typed = mallocs_during([&] {
+		type_and_erase();
+		for (std::size_t length = 1; length <= query.size(); ++length)
+			(void)ask(length, false);
+	});
+	EXPECT_EQ(typed, 0u) << "a keystroke on a warm picker reached the heap";
+	EXPECT_EQ(answer.total, 286u);
+}
+
 TEST_F(AllocationTest, AHistoryDrainThatFindsNoChangeNeverReachesTheHeap) {
 	// #248: the history's watch covers the data directory and the log, so a
 	// sibling creating a vacuum temp file - or anything else in the directory -
