@@ -359,17 +359,20 @@ public:
 		while (std::chrono::steady_clock::now() < deadline) {
 			int status = 0;
 			const pid_t done = ::waitpid(_child, &status, WNOHANG);
-			if (done == _child) {
-				_child = -1;
-				return status;
-			}
 			// Keep draining, or a child writing into a full pty buffer never
 			// reaches its own exit - and KEEP what was drained, because the last
 			// thing a shell writes on the way out is usually the reason it went.
+			// That includes a drain AFTER the reap: whatever the child wrote
+			// between the previous drain and its exit is still on the master, and
+			// on Linux it routinely is the final `\r\n` (#246).
 			char chunk[512];
 			for (ssize_t n = ::read(_master, chunk, sizeof(chunk)); n > 0;
 			     n = ::read(_master, chunk, sizeof(chunk)))
 				_seen.append(chunk, static_cast<std::size_t>(n));
+			if (done == _child) {
+				_child = -1;
+				return status;
+			}
 			std::this_thread::sleep_for(std::chrono::milliseconds{5});
 		}
 		return std::nullopt;

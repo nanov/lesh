@@ -392,12 +392,15 @@ TEST_F(BuiltinRegistryTest, CommandDescribesEveryCategoryOfName) {
 TEST_F(BuiltinRegistryTest, CommandDescribesAUtilityByPathnameAndTheRestByName) {
 	// The builtin_report split: a REGULAR built-in utility is written as the
 	// pathname the search finds and a must-be-built-in one as its own name.
-	EXPECT_EQ(capture("command -v echo"), "/bin/echo\n");
+	// PATH is pinned to /bin because the pathname is whatever the search reaches
+	// first: a usrmerge Linux has the same file at /usr/bin/echo, and its default
+	// PATH lists /usr/bin before /bin (#246).
+	EXPECT_EQ(capture("PATH=/bin; command -v echo"), "/bin/echo\n");
 	// The -V line repeats the pathname because command-p.tst greps the -V output for
 	// the whole of the -v output.
-	EXPECT_EQ(capture("command -V echo"), "echo is a shell builtin (/bin/echo)\n");
-	EXPECT_EQ(capture("command -v cat"), "/bin/cat\n");
-	EXPECT_EQ(capture("command -V cat"), "cat is /bin/cat\n");
+	EXPECT_EQ(capture("PATH=/bin; command -V echo"), "echo is a shell builtin (/bin/echo)\n");
+	EXPECT_EQ(capture("PATH=/bin; command -v cat"), "/bin/cat\n");
+	EXPECT_EQ(capture("PATH=/bin; command -V cat"), "cat is /bin/cat\n");
 	// `bind` and `prompt` are the must-be-built-in end of that split, and the
 	// clearest case of it: there is no `/usr/bin/prompt` for the search to find,
 	// and a prompt configured in a subprocess would die with the subprocess.
