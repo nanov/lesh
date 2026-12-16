@@ -81,7 +81,12 @@ constexpr void emit_reduced_path(sink& out, std::string_view head, std::string_v
 			for (std::size_t k = i; k < end; ++k)
 				out.append_byte(byte(k));
 		} else if (initials) {
+			// THE FIRST CHARACTER, NOT THE FIRST BYTE: a UTF-8 lead byte alone is
+			// invalid output, so its continuation bytes come with it.
 			out.append_byte(byte(i));
+			for (std::size_t k = i + 1;
+			     k < end && (static_cast<unsigned char>(byte(k)) & 0xC0u) == 0x80u; ++k)
+				out.append_byte(byte(k));
 		} else {
 			bool wrote = false;
 			for (std::size_t k = i; k < end; ++k)

@@ -217,6 +217,15 @@ TEST(UiPromptModules, PathOmitsWithoutAPwd) {
 // the two questions a constant expression cannot ask - what a variant does to a
 // path with no home in it, and what the module says to a spelling it does not
 // know.
+// AN INITIAL IS A CHARACTER, NOT A BYTE. The first byte of `Документы` is half
+// of `Д`, and a prompt that printed it alone handed the terminal invalid UTF-8.
+TEST(UiPromptModules, PathInitialsKeepAWholeMultibyteCharacter) {
+	prompt::state facts = quiet();
+	facts.pwd = "/home/u/\xD0\x94\xD0\xBE\xD0\xBA/\xE6\x96\x87\xE6\x9B\xB8/x";
+	EXPECT_EQ(run_module(prompt::kModulePath, "i", facts).bytes,
+	          "~/\xD0\x94/\xE6\x96\x87/x");
+}
+
 TEST(UiPromptModules, PathHasFiveVariantsAndRefusesAnySixth) {
 	prompt::state facts = quiet();
 	facts.pwd = "/home/u/private/github/lesh";
