@@ -2121,3 +2121,33 @@ TEST_F(ExecutorTest, TrimsOnThePositionalParametersActPerParameter) {
 	// The unquoted result is a pattern like any trimmed value's.
 	EXPECT_EQ(capture("set -- '/d?v' x; echo ${@#x}"), "/dev\n");
 }
+
+// Unquoted $@ and $*, and their substitution, slice and trim forms, pathname-expand
+// their fields as an unquoted scalar does (#245): bash and dash both do, so `$@`
+// leaving `c*.py` alone while `$1` expanded it was an inconsistency. Quoted they
+// never glob, `set -f` turns it off, and a pattern that matches nothing stays.
+TEST_F(ExecutorTest, UnquotedPositionalParametersArePathnameExpanded) {
+	const lesh::testing::temp_path tmp;
+	for (const char* name : {"cc.py", "cd.py", "ab.py", "a b.py"})
+		std::ofstream{tmp.file(name)} << "";
+	const std::string d = tmp.dir();
+	const std::string set = "set -- '" + d + "/c*.py'; ";
+	const std::string both = d + "/cc.py " + d + "/cd.py";
+
+	for (const char* form : {"$@", "$*", "${@/qqq/z}", "${*/qqq/z}", "${@:1}", "${*:1}",
+	                         "${@#qqq}", "$1"}) {
+		const std::string f = form;
+		EXPECT_EQ(capture(set + "echo " + f), both + "\n") << form;
+		EXPECT_EQ(capture(set + "(set -f; echo " + f + ")"), d + "/c*.py\n") << form;
+		EXPECT_EQ(capture(set + "echo \"" + f + "\""), d + "/c*.py\n") << form;
+	}
+	// No match: the field stays as it was.
+	EXPECT_EQ(capture("set -- '" + d + "/q*.py'; echo $@ $* ${@/qqq/z} ${@:1}"),
+	          d + "/q*.py " + d + "/q*.py " + d + "/q*.py " + d + "/q*.py\n");
+	// Split first, then each field globbed: `a <dir>/c*.py` is `a` and two files.
+	EXPECT_EQ(capture("set -- 'a " + d + "/c*.py'; printf '[%s]' $@; echo"),
+	          "[a][" + d + "/cc.py][" + d + "/cd.py]\n");
+	// Each parameter is its own field; only the one with a pattern expands.
+	EXPECT_EQ(capture(set + "set -- \"$1\" x; for a in $@; do printf '[%s]' \"$a\"; done; echo"),
+	          "[" + d + "/cc.py][" + d + "/cd.py][x]\n");
+}

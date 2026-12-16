@@ -1047,7 +1047,8 @@ bool expander::slice_arguments(const substring_bounds& b, size_t& first,
 // The positional parameters one at a time, laid out exactly as `$@` and `$*` are
 // in expand_text: a field each in "${@...}", joined by IFS's first character
 // where there is one value to make (`x=${@...}`, `x="${@...}"`), and split
-// unquoted. "${@...}" with no parameters is no field at all, as "$@" is.
+// unquoted, and glob-eligible unquoted as any value is (#213, #245). "${@...}"
+// with no parameters is no field at all, as "$@" is.
 template <class Each>
 void expander::each_argument(expand_context ctx, arena_array<std::string_view>& out,
                              bool& nothing, Each&& each) noexcept {
@@ -1058,7 +1059,11 @@ void expander::each_argument(expand_context ctx, arena_array<std::string_view>& 
 		return;
 	}
 	const auto into_field = [this](std::string_view piece) { append(piece); };
-	const auto into_split = [&](std::string_view piece) { append_split(piece, out); };
+	const auto into_split = [&](std::string_view piece) {
+		if (has_pattern_characters(piece))
+			_field_globbable = true;
+		append_split(piece, out);
+	};
 	const std::string_view sep = _params.ifs();
 	const char joiner = sep.empty() ? '\0' : sep[0];
 	for (size_t i = 1; i <= count; ++i) {
@@ -1105,10 +1110,7 @@ void expander::each_argument(expand_context ctx, arena_array<std::string_view>& 
 		                        : match_suffix(pat, arg, longest);
 		if (n != no_match && n > 0)
 			arg = prefix ? arg.substr(n) : arg.substr(0, arg.size() - n);
-		// Glob-eligible unquoted, as a trimmed value is (#213).
-		if (ctx.split && has_pattern_characters(arg))
-			_field_globbable = true;
-		into(arg);
+		into(arg);  // glob-eligible unquoted: each_argument marks it
 	});
 	return expansion_status::ok;
 }
@@ -1468,12 +1470,16 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						// Unquoted, both behave alike: split like any other expansion.
 						// So `${@:1:2}` on `'a b' c` is three fields, as in bash; zsh,
 						// which does not split unquoted expansions at all, gives two.
+						// And glob-eligible, as `$1` is (#213, #245): bash and dash
+						// expand `c*.py` from `$@` too.
 						for (size_t i = first; i < last; ++i) {
 							std::string_view arg;
 							if (!argument(i, arg))
 								continue;
 							if (i > first)
 								finish_field(out);
+							if (has_pattern_characters(arg))
+								_field_globbable = true;
 							append_split(arg, out);
 						}
 					}
