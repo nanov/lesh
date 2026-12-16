@@ -5,10 +5,12 @@
 #include "runtime/shell_state.h"
 #include "syntax/ast.h"
 
+#include <csignal>
 #include <string>
 #include <vector>
 
 #include <sys/types.h>
+#include <unistd.h>
 
 namespace lesh::runtime {
 
@@ -560,6 +562,24 @@ private:
 	// two of the seven are.
 	pid_t reap(pid_t pid, int flags, int* status) noexcept {
 		return _state.cooperation().wait_child(pid, flags, status);
+	}
+
+	// True when this shell has RECEIVED a keyboard interrupt it has not yet acted
+	// on, and acting on it means abandoning the command (#52's interactive
+	// default, no INT trap). A command substitution asks it before it forks and
+	// after it reaps (#237): its child shares the terminal's group with the shell,
+	// so a Ctrl-C meant for the child reaches the shell's handler as well.
+	[[nodiscard]] bool interrupted_at_the_keyboard() const {
+		return _state.signals().pending(SIGINT) && _state.signals().interrupts_command(SIGINT);
+	}
+
+	// EVERY `setpgid` a fork site makes, child side and parent side alike (#237).
+	// A no-op inside a command substitution, whose children stay in the group it
+	// inherited - see shell_state::stop_forming_process_groups. One function so
+	// that a fork site added later cannot form a group inside `$( )` by omission.
+	void place_in_group(pid_t pid, pid_t group) noexcept {
+		if (_state.forms_process_groups())
+			(void)setpgid(pid, group);
 	}
 
 	// The other half, on the shell thread: takes the terminal back the instant a

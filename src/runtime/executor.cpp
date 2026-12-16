@@ -605,7 +605,7 @@ bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
 		std::fflush(nullptr);
 		const pid_t writer = fork();
 		if (writer == 0) {
-			setpgid(0, 0);
+			place_in_group(0, 0);
 			close(pipe_fds[0]);
 			size_t written = 0;
 			while (written < text.size()) {
@@ -711,7 +711,7 @@ int tree_walking_executor::run_redirections_only(const tree& t, node_index n) {
 	}
 	if (pid == 0) {
 		close(result_pipe[0]);
-		setpgid(0, 0);
+		place_in_group(0, 0);
 		const bool ok = apply_redirections(t, n, nullptr);
 		if (ok) {
 			// A struct this small is far under PIPE_BUF, so POSIX makes the write
@@ -728,7 +728,7 @@ int tree_walking_executor::run_redirections_only(const tree& t, node_index n) {
 		_exit(ok ? 0 : kRedirectionError);
 	}
 	close(result_pipe[1]);
-	setpgid(pid, pid);
+	place_in_group(pid, pid);
 	redirection_substitution result{false, 0};
 	const ssize_t got = read(result_pipe[0], &result, sizeof(result));
 	close(result_pipe[0]);
@@ -1914,7 +1914,7 @@ int tree_walking_executor::run_async(const tree& t, node_index n) {
 		return 1;
 	}
 	if (pid == 0) {
-		setpgid(0, 0);
+		place_in_group(0, 0);
 		_state.enter_subshell();
 		// POSIX XCU 2.11: with job control disabled, an asynchronous command has
 		// SIGINT and SIGQUIT ignored. lesh has no job control (ADR-0001 puts it in
@@ -1939,7 +1939,7 @@ int tree_walking_executor::run_async(const tree& t, node_index n) {
 		_exit(status);
 	}
 
-	setpgid(pid, pid);
+	place_in_group(pid, pid);
 	// Remembered so `wait` can reap it, and so it is not left as a zombie.
 	_background.push_back(pid);
 	// `!` is not a NAME, so nothing can have made it readonly and the refusal path
@@ -1956,7 +1956,7 @@ int tree_walking_executor::run_subshell(const tree& t, node_index n) {
 	if (pid == -1)
 		return 1;
 	if (pid == 0) {
-		setpgid(0, 0);
+		place_in_group(0, 0);
 		// POSIX: a subshell resets traps to default, except those set to ignore.
 		//
 		// `foreground_job` IS #160's SCOPE DECISION FOR `( )`, and it is the one
@@ -1998,7 +1998,7 @@ int tree_walking_executor::run_subshell(const tree& t, node_index n) {
 		std::fflush(nullptr);
 		_exit(status);
 	}
-	setpgid(pid, pid);
+	place_in_group(pid, pid);
 	int wait_status = 0;
 	// A `( )` IS A FOREGROUND JOB, so it reaps like one (#158 decision 5, which
 	// names "the foreground subshell waits" beside the simple command and the
@@ -2114,7 +2114,7 @@ pid_t tree_walking_executor::spawn(arena_array<char*>& argv, const spawn_context
 		// setpgid in the child AND in the parent below: whichever runs first wins,
 		// and neither ordering can leave a child outside a group. This is the
 		// documented way to avoid the race.
-		setpgid(0, ctx.group);
+		place_in_group(0, ctx.group);
 
 		// FIRST THING AFTER THE GROUP EXISTS, and before the dup2s below (#158
 		// decision 1). The group has to be settled - the child hands the terminal to
@@ -2137,7 +2137,7 @@ pid_t tree_walking_executor::spawn(arena_array<char*>& argv, const spawn_context
 		become_command(argv, assignments, t, command, standard_path);
 	}
 
-	setpgid(pid, ctx.group == 0 ? pid : ctx.group);
+	place_in_group(pid, ctx.group == 0 ? pid : ctx.group);
 	return pid;
 }
 
@@ -3596,7 +3596,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n) {
 		std::fflush(nullptr);
 		const pid_t pid = fork();
 		if (pid == 0) {
-			setpgid(0, group);
+			place_in_group(0, group);
 			// ONE HANDOFF FOR THE WHOLE PIPELINE (#160, #158 decision 3): a pipeline
 			// is ONE foreground job, so the terminal goes to its process group and
 			// the later stages inherit it by joining that group. `group == 0` is
@@ -3690,7 +3690,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n) {
 		if (pid == -1)
 			report("fork: %s", std::strerror(errno));
 		if (pid > 0) {
-			setpgid(pid, group == 0 ? pid : group);
+			place_in_group(pid, group == 0 ? pid : group);
 			pids.push(pid);
 			if (group == 0)
 				group = pid;
@@ -3844,6 +3844,13 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 		return substitution_result::malformed;
 	}
 
+	// A LINE ALREADY INTERRUPTED RUNS NO MORE SUBSTITUTIONS (#237). Ctrl-C during
+	// the first `$( )` of `echo "[$(sleep 3)]" "[$(echo second >&2)]"` prints
+	// nothing in zsh or bash - the second body never runs. See the matching test
+	// after the reap below for why the shell has the SIGINT at all.
+	if (interrupted_at_the_keyboard())
+		return substitution_result::interrupted;
+
 	int pipe_fds[2];
 	if (pipe(pipe_fds) == -1) {
 		report("pipe: %s", std::strerror(errno));
@@ -3862,7 +3869,23 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	if (pid == 0) {
 		// A subshell: a separate environment whose changes do not escape. Forking
 		// gives that for free - the child mutates its own copy of shell state.
-		setpgid(0, 0);
+		//
+		// IN THE SHELL'S OWN PROCESS GROUP, and so is everything it runs (#237,
+		// reversing #160's "a command substitution that reads the tty fails
+		// cleanly"). At a prompt that group is the terminal's foreground group, so
+		// `x=$(head -1)` reads a typed line and `$(atuin search -i)` and
+		// `$(... | fzf)` can run a TUI - zsh's and bash's behaviour, measured with
+		// `ps -o pgid,tpgid` from inside each shape. There is no setpgid here and
+		// none below it: see shell_state::stop_forming_process_groups.
+		//
+		// STILL DETACHED, which is a separate fact: `enter_subshell` below clears
+		// the tty fd, so nothing in here hands the terminal anywhere or resets the
+		// job-control signals. The child never needs the handoff - it never left
+		// the group that has the terminal - and it keeps the shell's ignored
+		// SIGTSTP all the way through exec, which is what zsh and bash do too:
+		// Ctrl-Z in `x=$(sleep 3)` stops nothing in either, and the substitution
+		// finishes its three seconds.
+		_state.stop_forming_process_groups();
 		close(pipe_fds[0]);
 		dup2(pipe_fds[1], STDOUT_FILENO);
 		close(pipe_fds[1]);
@@ -3896,14 +3919,20 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 		_exit(status);
 	}
 
-	setpgid(pid, pid);
 	close(pipe_fds[1]);
 
 	// Drain before waiting. Waiting first would deadlock the moment the output
 	// exceeds the pipe buffer: the child blocks writing, we block waiting.
+	//
+	// EINTR IS NOT THE END (#237). The child shares the shell's group, so a
+	// Ctrl-C reaches the shell too, and the interactive host catches SIGINT
+	// without SA_RESTART - a read that stopped on it would cut the output short
+	// of a child that caught the interrupt and went on writing.
 	char buffer[4096];
 	for (;;) {
 		const ssize_t got = read(pipe_fds[0], buffer, sizeof(buffer));
+		if (got < 0 && errno == EINTR)
+			continue;
 		if (got <= 0)
 			break;
 		for (ssize_t i = 0; i < got; ++i)
@@ -3912,16 +3941,39 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	close(pipe_fds[0]);
 
 	int wait_status = 0;
-	// NO WUNTRACED (#161). A command substitution never receives the terminal -
-	// #158 decision 3 forbids it by name, since a `$(read x)` stealing the tty from
-	// the line editor would be its own bug - so Ctrl-Z cannot reach this child, and
-	// there is no prompt to return to either: the substitution's output is a word
-	// the shell is still in the middle of expanding, and a stop has no status the
-	// enclosing command could be finished with. The read above has already drained
-	// the pipe to EOF, so by here the child is on its way out regardless.
+	// NO WUNTRACED (#161). There is no prompt to return to: the substitution's
+	// output is a word the shell is still in the middle of expanding, and a stop
+	// has no status the enclosing command could be finished with. Nor can Ctrl-Z
+	// stop it: the child is in the terminal's group but keeps the shell's ignored
+	// SIGTSTP through exec (see the fork above), as in zsh and bash. The read
+	// above has already drained the pipe to EOF, so by here the child is on its
+	// way out regardless.
 	(void)reap(pid, 0, &wait_status);
 	_state.set_last_status(status_from_wait(wait_status));
 	++_substitutions;
+
+	// CTRL-C ABANDONS THE COMMAND AROUND THE SUBSTITUTION (#237). The keyboard
+	// interrupt went to the whole foreground group - the child AND this shell -
+	// so the shell's own handler has recorded it, exactly as it would between
+	// commands. Measured on a pty with no INT trap: zsh and bash both abandon
+	// the rest of the line WITHOUT running the command the substitution was an
+	// argument of - `x=$(sleep 5); echo after`, `echo "[$(sleep 5)]"; echo
+	// after` and `f() { x=$(sleep 5); echo in-f; }; f; echo next` print nothing
+	// after the Ctrl-C, and the shell is back at its prompt.
+	//
+	// THE SHELL'S OWN RECORD DECIDES, not how the child ended. A child that
+	// catches SIGINT and exits normally - `sh -c 'trap ... INT; sleep 2; echo
+	// done'` - is abandoned all the same in both shells, because the shell itself
+	// was interrupted. That is unlike a foreground command, whose cooperative exit
+	// carries the line on: there the shell is outside the terminal's group and
+	// never received the signal, which is #159's whole reason for keying on
+	// WIFSIGNALED.
+	//
+	// WITH AN INT TRAP the command goes on: both shells run the trap and then
+	// `echo "after st=$?"` prints `after st=130`. `interrupted_at_the_keyboard`
+	// is false then, and the boundary after the command runs the trap.
+	if (interrupted_at_the_keyboard())
+		return substitution_result::interrupted;
 	return substitution_result::ok;
 }
 

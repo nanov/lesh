@@ -893,7 +893,9 @@ when it is bound. While it runs, `$BUFFER`, `$LBUFFER`, `$RBUFFER` and `$CURSOR`
 (characters, zsh's unit) read and write the line through the **editor
 console**; outside it they are unset and a write is refused ("not editing").
 Every row of `bind`'s listing is the operands that rebuild it, so a `-x`
-binding lists as `-x KEYS FUNCTION`.
+binding lists as `-x KEYS FUNCTION`. A TUI the function runs inside `$( )`
+reads the terminal, because a command substitution's child stays in the
+shell's process group, the terminal's foreground group, as in zsh (#237).
 _Avoid_: calling a `-x` binding a widget; the function is shell code the host
 runs, and the action that asks for it is the only editor part.
 
