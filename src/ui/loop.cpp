@@ -677,17 +677,23 @@ void event_loop::refresh_size_from_terminal() {
 	_needs_render = true;
 }
 
+void event_loop::take_terminal() {
+	if (!_options.manage_terminal)
+		return;
+	// SIGTTOU first, always, and before anything that could stop us.
+	ignore_background_write_signals();
+	// UNCONDITIONALLY (fish #9181): "a command we ran when job control was
+	// disabled nevertheless stole the tty from us ... So just unconditionally
+	// reclaim the tty."
+	const tty_transfer took = _terminal.reclaim();
+	if (took == tty_transfer::not_ours || took == tty_transfer::failed)
+		LESH_LOG(log::level::warn, log::category::loop,
+		         "could not reclaim the terminal (%d)", static_cast<int>(took));
+}
+
 void event_loop::enter_read() {
 	if (_options.manage_terminal) {
-		// SIGTTOU first, always, and before anything that could stop us.
-		ignore_background_write_signals();
-		// UNCONDITIONALLY (fish #9181): "a command we ran when job control was
-		// disabled nevertheless stole the tty from us ... So just unconditionally
-		// reclaim the tty."
-		const tty_transfer took = _terminal.reclaim();
-		if (took == tty_transfer::not_ours || took == tty_transfer::failed)
-			LESH_LOG(log::level::warn, log::category::loop,
-			         "read entry could not reclaim the terminal (%d)", static_cast<int>(took));
+		take_terminal();
 		_terminal.enter_raw();
 	}
 
