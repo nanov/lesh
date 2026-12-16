@@ -4158,8 +4158,8 @@ TEST_F(LeshniciUtilitiesFollowTest, WithPidTheWaitIsStillTheIntervalAndAlsoTheWa
 }
 
 TEST_F(LeshniciUtilitiesFollowTest, ANonRegularFileFallsBackToPollingAndSoDoesTheWholeFollow) {
-	// A CHARACTER DEVICE is tailable and never watched: kqueue has no vnode
-	// event for its data and inotify none worth trusting. One such file puts
+	// A CHARACTER DEVICE is tailable and never watched: only regular files are
+	// (see `follow_watch` in tail.cpp). One such file puts
 	// the whole follow on the polling loop, regular files with it, because a
 	// wait the device's growth could not end would delay it by the deadline.
 	write_file("f", "a\n");

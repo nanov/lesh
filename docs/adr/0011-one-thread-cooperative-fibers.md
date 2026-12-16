@@ -7,8 +7,9 @@ Supersedes [ADR-0009](0009-two-owner-threads.md). Written when step 3 of #145
 landed (#203), against the design recorded on #145 — the grilling record, the
 architecture review, the tick statement and the later notes — and implemented by
 #198, #199, #200, #201 and #202. Amended by #206 (the yield's price), #208
-(phase 2a: execution as a fiber) and #209 (phase 2b: `read` awaits its
-descriptor). The library evidence is the research note,
+(phase 2a: execution as a fiber), #209 (phase 2b: `read` awaits its
+descriptor), #242 (an input wait ends at an abandoning Ctrl-C) and #217 (the
+timed wait takes descriptors). The library evidence is the research note,
 [2026-08-26 stackful fibers: Tarantool and minicoro](../superpowers/research/2026-08-26-stackful-fibers-tarantool-minicoro.md).
 
 ## Context
@@ -211,6 +212,26 @@ reaches a read that could block. Inline, the hub's SIGINT handler has no
 `SA_RESTART`, so the `::read` itself returns EINTR and `read_byte` looks there.
 With an INT trap the read goes on, as in zsh; the trap runs at the boundary after it.
 
+**#217 GAVE THE TIMED WAIT DESCRIPTORS, AND NOT THE INPUT WAIT A TIMEOUT.** `tail -f`
+on a kqueue/inotify watch needs readable-or-deadline: the watch's descriptor, its
+output pipe (a reader leaving must end the follow), and a deadline only for
+`--pid` or a name's periodic re-check. Two shapes were weighed. A timeout on
+`await_readable` would break that verb's one promise - the read after it does not
+block - since a timeout returns precisely when there is nothing to read; and the
+no-op could not keep it anyway, because its `await_readable` is empty and the
+blocking `::read` IS its wait. `await_deadline` promised neither: its caller goes
+back to looking, not into a read, and it already ends on any drained signal. So it
+became `await_deadline(ms, wake_on)`: at most two descriptors
+(`kMaxWakeDescriptors`), `ms < 0` for no deadline, still no answer. The no-op is
+`poll(wake_on, n, ms)`; inline mode calls the no-op; on the fiber the descriptors
+ride in the same `awaiter` entry (which now holds two, and the poll array two per
+entry), join the poll set for the length of the wait, and the probe asks each with
+the fd interest's readiness rule. #242 holds because the timed wait already ends
+on every drained signal, a superset of the abandoning Ctrl-C. The descriptor is a
+`file_watch` (CONTEXT.md **Watch**), in the substrate so the prompt, the history
+and the completion caches can hold one too; the history's #195 directory watch is
+that class now.
+
 **There is no fiber call stack.** Fibers are long-lived and wait for messages;
 they are never called. The host is the sole resumer, every yield returns to the
 host, and fibers reach each other only through a `slot` and a wake. minicoro's
@@ -370,8 +391,10 @@ turn's poll timeout, the one clock a running command may bring) and a probe that
 is over when the instant passes OR when a signal byte has been drained since it
 enlisted - the no-op's `poll` EINTR, in the loop's words, and the opposite of
 `await_readable`'s rule for a reason: the caller goes back to stat'ing files, not
-into a blocking `::read`. Readable-or-deadline is the kqueue/inotify backend's
-(#217), which extends the seam then. What is left of the line is:
+into a blocking `::read`. Readable-or-deadline LANDED IN #217 as descriptors on
+that verb (see Decision), which is also the first, bounded step of the
+`select`-shaped composite waiter: two descriptors and a deadline, answering
+nothing. What is left of the line is:
 **`vared`'s nested read as a plain nested await**, which is
 what retires its slot-refusal plumbing; `request<Req,Rep>` for the port, WHICH #208
 DECLINED TO BUILD because it would not have removed code (the waiter table is

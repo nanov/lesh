@@ -765,10 +765,15 @@ What the runtime wants of whatever is hosting it — `runtime::cooperation`
 where the executor already polls `g_pending`; `wait_child(pid, flags, status)`
 (#208), whose no-op implementation IS `::waitpid`; `await_readable(fd)` (#209),
 said by `read` before each blocking read, whose no-op implementation is EMPTY —
-which is why neither of those two moved a behaviour; and `await_deadline(ms)`
-(#179), `tail -f`'s poll interval, whose no-op IS `poll(nullptr, 0, ms)` and which
-a caught signal ends early (the interactive host completes it when it drains a
-signal byte). `await_readable` on the interactive host also ends early for
+which is why neither of those two moved a behaviour; and
+`await_deadline(ms, wake_on)` (#179, #217), `tail -f`'s wait, whose no-op IS
+`poll(wake_on, n, ms)` and which a caught signal ends early (the interactive host
+completes it when it drains a signal byte). `wake_on` is at most two descriptors
+(`kMaxWakeDescriptors`: a **Watch** and an output pipe) that end it as soon as
+either has something to say, and `ms < 0` is no deadline - the readable-or-deadline
+wait, said as a deadline that a descriptor may cut short rather than as a timeout
+on `await_readable`, whose promise (the read after it does not block) a timeout
+would break. `await_readable` on the interactive host also ends early for
 one signal: a Ctrl-C the shell will abandon the command for (#242), so `read`
 returns 130. NEVER NULL: `shell_state` starts with a static no-op, so
 `lesh -c`, a script, a test and a forked child all cooperate with nobody at the
@@ -777,7 +782,9 @@ purpose - the runtime must not learn what is on the other side.
 _Avoid_: a null check; a template parameter; naming a scheduler from the runtime;
 a `waitpid` anywhere in `src/runtime/` except `reap`'s one line; giving
 `await_readable` a return value — a verb that could report an error would put the
-host inside `read`'s POSIX behaviour.
+host inside `read`'s POSIX behaviour; giving `await_readable` a timeout (#217) -
+it would return to a read that blocks; telling `await_deadline`'s caller which
+of its ends happened - the caller drains and looks.
 
 **Reap** _[lesh]_:
 `tree_walking_executor::reap(pid, flags, &status)`, the runtime's ONE wait (#208).
@@ -800,9 +807,9 @@ in `src/fiber/`; reaping `-1`.
 
 **Awaiter** _[lesh]_:
 One outstanding wait, on the waiting fiber's own frozen frame — a probe
-(`bool(void* self, intptr_t& answer)`), the `void*` it reads, the descriptor the
-turn's poll set needs (`-1` for a child, whose wake is the SIGCHLD byte) and the
-`await_slot`. ONE TABLE FOR EVERY KIND OF WAIT since #211: `event_loop::_awaits`
+(`bool(void* self, intptr_t& answer)`), the `void*` it reads, the descriptors the
+turn's poll set needs (up to two since #217; all `-1` for a child, whose wake is
+the SIGCHLD byte), an optional due instant, and the `await_slot`. ONE TABLE FOR EVERY KIND OF WAIT since #211: `event_loop::_awaits`
 is a fixed array of eight pointers, `service_awaits()` is the one servicer, and
 `awaited()` the one counter. The pid, its flags, the status pointer and the fd
 live in the caller's frame, so `src/fiber/` still sees neither.
@@ -816,6 +823,28 @@ set during `executing`, where #208 took its topic out.
 _Avoid_: draining an interest; a `revents` mapping back from the poll set
 (`service_awaits` asks per waiter, which is what gives it the enlist probe for
 free); waiting on a descriptor `poll` reports POLLNVAL for.
+
+**Watch** _[lesh]_:
+`lesh::file_watch` (`src/substrate/file_watch.h`, #217): ONE pollable descriptor
+that becomes readable when something a consumer asked about changes on disk -
+kqueue `EVFILT_VNODE` on macOS, inotify on Linux. A watch is a SET: files (their
+contents and identity, held by the caller's descriptor on macOS and by name on
+Linux) and directories (their entries - how a `rename` over a name, which the old
+inode never hears, is seen). `drain()` reads to empty and answers which KINDS of
+thing happened (`watch_content`, `watch_identity`, `watch_entries`), never which
+entry: every consumer re-looks at what it cares about when woken. Edge-triggered,
+no thread, no allocation on the drain. It REFUSES a file on a filesystem other
+hosts write, so a watch that is established is one that will fire; every refusal
+is a degradation the consumer already has (it polls, or re-checks on its next
+action). In the substrate because its consumers are in leshnici (`tail -f`, the
+first) and ui (the history's directory watch, #195, which is this class now).
+Not the loop's `watch` **Topic**, which is a descriptor somebody else owns - today
+the history's `file_watch` - drained by a hook; and not an **Fd interest**, which
+is one wait's question about a descriptor. `tail -f` reaches its watch through
+`await_deadline`'s `wake_on`.
+_Avoid_: per-entry answers from `drain` (own one watch per entry instead); a
+watch on a network filesystem; a level-triggered registration; trusting a wake
+to say what changed rather than looking.
 
 **Group** _[lesh]_:
 A scheduler tag, eight of them, that parks a SET of fibers with one bit (#200).
