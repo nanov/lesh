@@ -242,7 +242,7 @@ void put_byte(block& out, unsigned char ch, const cat_format& f) noexcept {
 // finished by `b`'s first byte, not by the operand boundary.
 struct cat_state {
 	unsigned long line_number = 0;
-	int blank_run = 0;        // consecutive empty lines ending here
+	int blank_run = 0;        // consecutive empty lines ending here, counted to 2
 	bool at_line_start = true;
 };
 
@@ -295,7 +295,11 @@ struct cat_state {
 			// and a dropped line is dropped WHOLE - it takes its `$`, its newline
 			// and its number with it, which is why the counter is only reached
 			// past the squeeze.
-			++st.blank_run;
+			// SATURATED AT 2, which is all `-s` asks of it: `yes ''` runs past
+			// INT_MAX empty lines in a few seconds, and a signed increment there
+			// is undefined behaviour.
+			if (st.blank_run < 2)
+				++st.blank_run;
 			if (f.squeeze_blank && st.blank_run > 1)
 				continue;
 			if (f.number && !f.number_nonblank)
