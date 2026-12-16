@@ -92,6 +92,11 @@ public:
 		return true;
 	}
 
+	// The shell's SIGINT flag (#241), settable: true is "a Ctrl-C at the prompt",
+	// false is "the command that heard it already answered it".
+	[[nodiscard]] bool interrupt_pending() const override { return interrupt_owed; }
+	bool interrupt_owed = true;
+
 	// Every name this was asked about, in order.
 	mutable std::vector<std::string> asked;
 	mutable int path_reads = 0;

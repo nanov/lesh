@@ -1043,6 +1043,35 @@ TEST(UiLoopQuiesce, QuiesceIsIdempotentAndOneResumeUndoesIt) {
 	EXPECT_FALSE(loop.scheduler().group_parked(group_index(fiber_group::emitters)));
 }
 
+TEST(UiLoopSignals, ASigintRunsTheInterruptActionOnlyWhileTheShellStillOwesIt) {
+	// #241. The hub hears a SIGINT the running command already answered - the
+	// line abandoned, or the INT trap run - and hands it to the first turn back at
+	// the prompt. Cancelling for it painted `^C` and a prompt a second time. The
+	// shell's own pending flag is what tells the two apart, and the event still
+	// reaches the editor either way: only the cancel is gated.
+	for (const bool owed : {true, false}) {
+		fake_tty tty;
+		fake_shell shell;
+		lesh::testing::fake_knowledge knowledge;
+		knowledge.interrupt_owed = owed;
+		loop_options options = pipe_options();
+		options.interrupt_action = "count_interrupts";
+		event_loop loop{tty.fds(), options};
+		registry& reg = context_of(loop.editor()).actions();
+		ASSERT_EQ(lesh_action_register(&reg, "count_interrupts", &counting_action, nullptr),
+		          LESH_OK);
+		loop.attach_shell(shell, nullptr, nullptr, &knowledge);
+		loop.enter_read();
+
+		const int before = g_action_runs.load();
+		loop.signals().deliver(SIGINT);
+		const turn_result result = loop.turn(50);
+		EXPECT_EQ(result.events, 1u) << "owed=" << owed;
+		EXPECT_EQ(g_action_runs.load() - before, owed ? 1 : 0) << "owed=" << owed;
+		loop.leave_read();
+	}
+}
+
 TEST(UiLoopQuiesce, ASignalArrivingDuringExecutionIsNotLost) {
 	// #201 moved the mechanism and kept the fact. The loop used to be blocked in a
 	// second poll over the `shell` and `signal` topics for the whole execution and

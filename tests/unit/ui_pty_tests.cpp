@@ -2041,6 +2041,72 @@ TEST(UiPtyExecution, ControlCMidCommandAbandonsTheLineInBothModes) {
 	}
 }
 
+// #241: ONE `^C` AND ONE PROMPT, as zsh paints it. The shell's own SIGINT - the
+// one a busy loop or a `$( )` child shares with it - is answered by the command
+// it interrupted, so the prompt after it has nothing left to cancel. The `^C`
+// on the wire is the terminal's echo of the key; a second one was the editor's
+// `cancel_line` replaying a signal the command had already acted on.
+TEST(UiPtyExecution, ControlCInAShellOwnCommandPaintsOneCaretCAndOnePromptInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		for (const char* line : {"while :; do :; done; echo $((1 + 1))-ran-anyway",
+		                         "x=$(sleep 5); echo $((1 + 1))-ran-anyway"}) {
+			const scratch_home home{kRc};
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.alive()) << mode_name(execution);
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+			shell.type(std::string{line} + "\r");
+			std::this_thread::sleep_for(std::chrono::milliseconds{300});
+			shell.type("\x03");
+			ASSERT_TRUE(shell.wait_for(kPrompt, 2, std::chrono::seconds{3}))
+				<< mode_name(execution) << ": `" << line << "`: no prompt; saw: " << shell.seen();
+			// Long enough for a replayed signal to have painted its second frame.
+			shell.drain_for(std::chrono::milliseconds{500});
+			EXPECT_EQ(shell.count_of("^C"), 1u)
+				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
+			EXPECT_EQ(shell.count_of(kPrompt), 2u)
+				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
+			EXPECT_EQ(shell.count_of("2-ran-anyway"), 0u) << mode_name(execution);
+
+			// And the interrupt is still the line's: abandoned, `$?` 130.
+			shell.type("echo status=$?\r");
+			EXPECT_TRUE(shell.wait_for("status=130"))
+				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
+		}
+	}
+}
+
+TEST(UiPtyExecution, ControlCInABusyLoopFiresTheIntTrapOnceAndNoCancelFollowsInBothModes) {
+	// zsh: the trap runs, the loop it ended finishes the line, and the prompt that
+	// follows is not cancelled - `$?` is the line's own, not 130.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type("trap 'echo caught-$((1 + 1)); stop=1' INT\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+		shell.type("stop=; while [ -z \"$stop\" ]; do :; done; echo loop-$((1 + 1))\r");
+		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("\x03");
+		ASSERT_TRUE(shell.wait_for("loop-2", 1, std::chrono::seconds{3}))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
+		shell.drain_for(std::chrono::milliseconds{500});
+		EXPECT_EQ(shell.count_of("caught-2"), 1u)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of("^C"), 1u)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of(kPrompt), 3u)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+
+		shell.type("echo status=$?\r");
+		EXPECT_TRUE(shell.wait_for("status=0"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 TEST(UiPtyExecution, ControlZStopsTheForegroundCommandInBothModes) {
 	// #161's case in both modes, which is what makes `WUNTRACED` on the awaited
 	// wait load-bearing rather than inherited: `waitpid(pid, &st, WUNTRACED |
@@ -3191,9 +3257,11 @@ TEST(UiPtyExecution, ControlCInACommandSubstitutionAbandonsTheLineInBothModes) {
 			EXPECT_TRUE(shell.wait_for(kPrompt, prompts, std::chrono::seconds{3}))
 				<< mode_name(execution) << ": no prompt soon after Ctrl-C in `" << line
 				<< "`; saw: " << shell.seen();
-			// The deferred SIGINT the shell also received may repaint once more.
-			std::this_thread::sleep_for(std::chrono::milliseconds{300});
-			prompts = shell.count_of(kPrompt);
+			// And no second prompt: the SIGINT the shell also received was the
+			// command's, not the next prompt's (#241).
+			shell.drain_for(std::chrono::milliseconds{300});
+			EXPECT_EQ(shell.count_of(kPrompt), prompts)
+				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
 		};
 
 		interrupt("x=$(sleep 5); echo $((1 + 1))-ran-anyway");

@@ -1204,8 +1204,16 @@ void event_loop::handle(const leshper::event& incoming, turn_result& result) {
 	// much: the entrance for a signal exists and the binding does not. The
 	// binding is HERE, by action name, so it is still the rebindable
 	// `cancel_line` of F-13 and not a hardcoded behaviour.
+	//
+	// AND ONLY AN INTERRUPT THE SHELL STILL OWES (#241). A SIGINT that landed
+	// while a command ran was answered by that command - the line abandoned, or
+	// the INT trap run - and what reaches this turn afterwards is the same signal
+	// a second time: `_deferred_signals` on the fiber, the self-pipe byte inline.
+	// Cancelling for it painted `^C` and a prompt twice and set `$?` to 130 over
+	// a trap's line. A Ctrl-C typed at the prompt is still pending in the shell.
 	if (const auto* signal = std::get_if<leshper::signal_event>(&incoming);
-	    signal != nullptr && signal->signal_number == SIGINT && !_options.interrupt_action.empty()) {
+	    signal != nullptr && signal->signal_number == SIGINT && !_options.interrupt_action.empty()
+	    && (_shell_knowledge == nullptr || _shell_knowledge->interrupt_pending())) {
 		leshper::editing_context& context = context_of(_state);
 		leshper::action_result what =
 			context.loop().invoke(_state, _options.interrupt_action, leshper::invocation{});
