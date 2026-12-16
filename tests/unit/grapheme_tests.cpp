@@ -392,3 +392,30 @@ TEST(GraphemeCharacters, AnIncompleteTailCountsOnceOnlyIfItCouldStillBeValid) {
 	EXPECT_EQ(characters("\xF4\x90"), 2u) << "can only pass U+10FFFF";
 	EXPECT_EQ(characters("\xF0\x9F\x98\x98\x98"), 2u) << "complete, then a stray byte";
 }
+
+// `${x:offset:length}` (#239) slices by the rule characters() counts by, so the
+// character at every index advance_characters() reaches is one of the ones
+// characters() counted, and `${x:0:${#x}}` is always all of x.
+TEST(GraphemeCharacters, AdvancingStepsOverWhatCharactersCounts) {
+	EXPECT_EQ(advance_characters("abcdef", 0, 0), 0u);
+	EXPECT_EQ(advance_characters("abcdef", 0, 2), 2u);
+	EXPECT_EQ(advance_characters("abcdef", 2, 3), 5u);
+	EXPECT_EQ(advance_characters("abcdef", 0, 99), 6u) << "stops at the end";
+	EXPECT_EQ(advance_characters("abcdefghijklmnopqrstuvwxyz", 1, 17), 18u)
+		<< "past the eight-byte stride and back to single steps";
+	const std::string_view mixed = "\xC3\xA9\xE4\xB8\xAD" "x";   // é中x
+	EXPECT_EQ(advance_characters(mixed, 0, 1), 2u);
+	EXPECT_EQ(advance_characters(mixed, 0, 2), 5u);
+	EXPECT_EQ(advance_characters(mixed, 2, 1), 5u);
+	EXPECT_EQ(advance_characters(mixed, 0, 3), 6u);
+	EXPECT_EQ(advance_characters("e\xCC\x81x", 0, 1), 1u) << "a code point, not a cluster";
+	EXPECT_EQ(advance_characters("\xFF\xFE" "ab", 0, 1), 1u) << "a bad byte is one";
+	EXPECT_EQ(advance_characters("a\xE3\x81", 0, 2), 3u)
+		<< "a viable unfinished tail is one character, as characters() counts it";
+	EXPECT_EQ(advance_characters("\xE0\x80", 0, 1), 1u) << "a dead tail is byte by byte";
+
+	for (const std::string_view s :
+	     {std::string_view("hello"), mixed, std::string_view("a\xE3\x81"),
+	      std::string_view("\x80\xC3\xA9\xF0\x9F\x98")})
+		EXPECT_EQ(advance_characters(s, 0, characters(s)), s.size()) << s;
+}

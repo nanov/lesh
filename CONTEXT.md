@@ -87,7 +87,17 @@ _Avoid_: word splitting, tokenizing. Also avoid calling the run between two fiel
 a "delimiter" when it may be several characters — separator is the POSIX word.
 
 **Parameter expansion** _[floor]_:
-The `${...}` family, including the bare `$name` form.
+The `${...}` family, including the bare `$name` form. An operator lesh does not
+implement (`${x/a/b}`, `${x^^}`, `${!x}`) is a fatal "bad substitution", never a
+value.
+
+**Substring expansion** _[curated]_:
+`${x:offset}` and `${x:offset:length}`, counted in characters as `${#x}` counts
+them, and `${@:offset:length}` over the positional parameters. Follows zsh where it
+and bash differ: a negative offset clamps to the start, a negative length counts
+from the end, and a letter right after the colon (`${x:a}`, a zsh modifier) is
+refused. `${x:-2}` is still the default-value operator; `${x: -2}` is the
+substring.
 
 **Command substitution** _[floor]_:
 `$(...)` — replacing a command with its standard output, trailing newlines removed.
