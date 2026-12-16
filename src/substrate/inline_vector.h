@@ -60,11 +60,6 @@ public:
 		return _spilled ? _spill.size() : _count;
 	}
 	[[nodiscard]] bool empty() const noexcept { return size() == 0; }
-	// How many fit before the heap is touched. A constant, exposed so a test can
-	// say what it is measuring.
-	[[nodiscard]] static constexpr size_type inline_capacity() noexcept { return N; }
-	// True once this object has fallen back to the heap. For tests and logs.
-	[[nodiscard]] bool spilled() const noexcept { return _spilled; }
 
 	[[nodiscard]] T* data() noexcept { return _spilled ? _spill.data() : _inline.data(); }
 	[[nodiscard]] const T* data() const noexcept {
