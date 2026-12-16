@@ -839,7 +839,8 @@ no thread, no allocation on the drain. It REFUSES a file on a filesystem other
 hosts write, so a watch that is established is one that will fire; every refusal
 is a degradation the consumer already has (it polls, or re-checks on its next
 action). In the substrate because its consumers are in leshnici (`tail -f`, the
-first) and ui (the history's directory watch, #195, which is this class now).
+first) and ui (the history's watch, #195, which is this class now: the data
+directory, and since #248 the append log too).
 Not the loop's `watch` **Topic**, which since #247 is a fixed list of up to four
 `(fd, hook, consumer)` registrations keyed by the consumer, each consumer owning
 its own `file_watch` (one shared instance could not say whose change a drain was
@@ -979,6 +980,26 @@ at the moment it is called; zsh does not either.
 **Autosuggestion** _[lesh]_:
 The greyed-out completion of the current line drawn from history.
 _Avoid_: hint, which was replxx's word and left with replxx (#28).
+
+**Shared history** _[lesh]_:
+Every running session reads every other session's commands as they are
+written (#248), and ranks its OWN first (owner, 2026-12-16). Ingestion: the
+store's **Watch** holds the append log beside the data directory, so a
+sibling's append wakes `store::drain_watch`, which reads only the bytes past
+the last whole frame it took. A log that shrank or changed inode, or a
+`history.data` that changed (a vacuum renames one, then truncates the log),
+is re-read from zero. A wake that finds nothing new is two `stat`s and no
+allocation. Ranking is the ORDER OF TIERS in the merge walk, never a sort or
+a scan: this session's items since its last vacuum, then its OWN ARCHIVE
+(the items its vacuums moved into the blob), then the other sessions' log
+frames newest first, then the blob. A command line shows once, at its
+highest-ranked occurrence, so a line this session ever ran stays in the own
+tiers however recently a sibling ran it too. The autosuggester and any
+search over the store inherit the order; Up/Down and Ctrl-R do not exist yet
+(Up/Down is its own ticket, which takes one snapshot per walk; Ctrl-R is #251).
+_Avoid_: re-reading the whole log on a wake; telling own from foreign by
+scanning the blob for `session_id`; calling a sibling's command "imported" -
+nothing is copied into this session's own tiers.
 
 **Capability surface** _[lesh]_:
 The flat C ABI a plugin is written against. Everything a plugin can do, and nothing

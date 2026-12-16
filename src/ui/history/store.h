@@ -12,8 +12,9 @@
 //
 // THAT IS THE WHOLE DESIGN PROBLEM, and ADR-0011 answers it with SNAPSHOT
 // VIEWS. A mutation never edits anything a reader can see: it builds a fresh
-// immutable `view` - the resolved items of this session, the items loaded from
-// the log at open, and a refcounted handle on the mapping - and swaps a
+// immutable `view` - the resolved items of this session and its own archive,
+// the other sessions' log frames (read live since #248), and a refcounted
+// handle on the mapping - and swaps a
 // `shared_ptr` to it. A walk takes the current view ONCE, at the top, and is
 // then reading a graph nothing will ever touch again. A view a walk is still
 // reading keeps its mapping alive by holding the handle, so the mapping cannot
@@ -172,6 +173,11 @@ struct open_report {
 	// session with no write on its side. False costs fish #3565's freshness and
 	// nothing else - an appending session still notices at its next append.
 	bool watching = false;
+	// The append log itself is in that watch too (#248), so a sibling's
+	// command reaches this session's walk as soon as it is written. False -
+	// a remote directory, or a kernel out of watches - costs that liveness and
+	// nothing else: a sibling's frames still arrive with the next vacuum.
+	bool log_watched = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -308,6 +314,14 @@ public:
 	// the DIRECTORY (it has to be - a `rename` over a file never fires on that
 	// file), so a sibling shell creating its vacuum temp file wakes every
 	// terminal on the machine, and only the `rename` that follows changes the id.
+	//
+	// AND ON THE LOG (#248): a sibling's append wakes this drain, which reads
+	// ONLY THE BYTES PAST `_log_read_offset` - never the whole log - and
+	// publishes a view with the new frames in the log tier. A log that shrank
+	// or changed inode (a vacuum truncated or replaced it), or a `history.data`
+	// that changed (a vacuum always renames one before it truncates), re-reads
+	// the log from zero instead. A drain that finds nothing new is two `stat`s
+	// and allocates nothing (`AllocationTest` holds it to that).
 	void drain_watch();
 
 	// Whether something has told this history that its Tier 1 mapping is out of
@@ -323,6 +337,13 @@ public:
 	// instrument, and the one that tells "the reload happened" from "the records
 	// were there all along".
 	[[nodiscard]] std::size_t reloads() const noexcept { return _reloads; }
+
+	// Bytes of `history.new.log` this history has read, ever, and the times it
+	// re-read the log from the start (#248). Test instruments: the first is how
+	// "only the tail is read" is asserted, the second how "a vacuum re-opens"
+	// is.
+	[[nodiscard]] std::size_t log_bytes_read() const noexcept { return _log_bytes_read; }
+	[[nodiscard]] std::size_t log_rereads() const noexcept { return _log_rereads; }
 
 	// Whether Tier 1 is a heap buffer rather than a mapping, because the data
 	// directory is remote (#195, fish PR #5097). Nothing above this line
@@ -374,9 +395,14 @@ public:
 
 	// --- The read seam (#125's `history_source`) -----------------------------
 
-	// The merge walk, newest first, deduplicated on `cmd` bytes: this session's
-	// resolved items, then the log's, then the mapping's. Safe from anywhere, at
-	// any time, including from a fiber suspended across a recording.
+	// The merge walk, deduplicated on `cmd` bytes, in the owner's order (#248):
+	// THIS SESSION FIRST - its resolved items since the last vacuum, then the
+	// ones a vacuum archived - newest first; THEN EVERY OTHER SESSION by
+	// recency - the log (live, a sibling's append included), then the mapping.
+	// A command line shows ONCE, at its highest-ranked occurrence: one this
+	// session ever ran sits in the own tiers however recently a sibling ran it
+	// too. Safe from anywhere, at any time, including from a fiber suspended
+	// across a recording.
 	void for_each_newest_first(
 		const std::function<bool(std::string_view)>& fn) const override;
 
@@ -447,9 +473,18 @@ private:
 		// than two string copies, and #194's trim of `new_items` will make even
 		// that vanish.
 		std::vector<std::shared_ptr<const item>> own;
-		// The log's frames as they were at `open`, newest first. Shared between
-		// views because only a reload changes them, and a reload is #195.
-		std::shared_ptr<const std::vector<item>> logged;
+		// THIS SESSION'S ITEMS A VACUUM HAS MOVED INTO THE BLOB (#248), newest
+		// first. They used to leave memory at the vacuum (#193's trim) and then
+		// ranked in the blob by recency among everybody's; the owner's order
+		// puts them before every other session's, and this list is what keeps
+		// that ranking an ORDER of tiers rather than a scan of the blob for our
+		// `session_id`. Rebuilt at our own vacuum only, shared between views.
+		std::shared_ptr<const std::vector<std::shared_ptr<const item>>> archive;
+		// OTHER sessions' log frames, in APPEND ORDER (oldest first; the walk
+		// runs it backwards), this session's own frames left out because the
+		// tiers above hold them. Grows as siblings append (#248); shared between
+		// views, and a tail read copies pointers, never commands.
+		std::shared_ptr<const std::vector<std::shared_ptr<const item>>> logged;
 		// The mapping, refcounted: a view outliving a reload keeps the pages it
 		// points into alive. Null when there is no Tier 1.
 		std::shared_ptr<const mapped_blob> blob;
@@ -466,8 +501,18 @@ private:
 	void publish();
 	// Writes resolved, unwritten `disk` items to the log, advancing the cursor.
 	bool flush();
-	// Reads `history.new.log` whole into `_logged`, newest first.
-	void load_log();
+	// Re-opens the log's READ descriptor (adding it to the watch) and reads it
+	// from byte zero into a fresh `_logged`: at `open`, after a vacuum (ours or
+	// a sibling's), and when the log changed inode.
+	void reread_log();
+	// Reads `[_log_read_offset, end)` and appends the other sessions' frames
+	// to `_logged`. True when the log tier changed. A torn tail is left for the
+	// next read: the offset only ever moves past whole frames.
+	bool read_log_tail();
+	// What a drain does about the log: nothing (no allocation) when it has not
+	// grown, the tail when it has, a re-read when it shrank or was replaced.
+	// True when the log tier changed.
+	bool refresh_log();
 	// The countdown (ADR-0010 §Vacuum), and `vacuum_now` when it reaches zero.
 	void maybe_vacuum();
 	// One line on stderr, once per process lifetime of this object.
@@ -505,8 +550,18 @@ private:
 	std::deque<std::shared_ptr<const item>> _new_items;
 	// The write cursor: everything below it has been offered to the log.
 	std::size_t _first_unwritten = 0;
-	std::shared_ptr<const std::vector<item>> _logged;
-	// `load_log`'s counters, forwarded into the `open_report`.
+	std::shared_ptr<const std::vector<std::shared_ptr<const item>>> _logged;
+	std::shared_ptr<const std::vector<std::shared_ptr<const item>>> _own_archive;
+	// THE LOG'S READ SIDE (#248): a descriptor of our own, `O_RDONLY`, which is
+	// also what the macOS watch is registered on; the identity it had when it
+	// was opened; and how far into it every frame has been taken.
+	int _log_read_fd = -1;
+	file_id_t _log_read_id = k_invalid_file_id;
+	std::size_t _log_read_offset = 0;
+	std::size_t _log_bytes_read = 0;
+	std::size_t _log_rereads = 0;
+	bool _log_watched = false;
+	// The read counters, forwarded into the `open_report`.
 	std::size_t _log_frames = 0;
 	std::size_t _log_discarded_bytes = 0;
 	std::shared_ptr<const mapped_blob> _blob;

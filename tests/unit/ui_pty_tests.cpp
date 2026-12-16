@@ -3771,3 +3771,65 @@ TEST(UiPtyExecution, FunctionsDefinedByEarlierInputsRunFromALaterLineInBothModes
 		EXPECT_TRUE(shell.wait_for("prompt-5-ran")) << mode_name(execution) << ": " << shell.seen();
 	}
 }
+
+// ===========================================================================
+// Shared history (#248): two real sessions, one data directory
+// ===========================================================================
+
+TEST(UiPtyExecution, ASiblingsCommandIsSuggestedOnlyWhenThisSessionHasNoMatchInBothModes) {
+	// THE OWNER'S ORDER, end to end: B's command reaches A as it is written (the
+	// log watch, no command on A's side), and A's autosuggestion offers it - but
+	// only when A has no matching command of its own, however much newer B's is.
+	//
+	// THE ARITHMETIC IS THE ASSERTION, as in #144's test: every marker is
+	// computed, so `shared-42` on A's wire is A RUNNING B's line - typed
+	// nowhere in A, painted nowhere in A in that form - and `rank-6b` would be A
+	// running B's line when its own should have won.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty a{home, "xterm-256color", execution};
+		shell_on_a_pty b{home, "xterm-256color", execution};
+		ASSERT_TRUE(a.alive() && b.alive()) << mode_name(execution);
+		ASSERT_TRUE(a.wait_for(kPrompt)) << mode_name(execution);
+		ASSERT_TRUE(b.wait_for(kPrompt)) << mode_name(execution);
+
+		// --- A has no match: B's command is A's suggestion ------------------------
+		b.type("echo shared-$((40+2))\r");
+		ASSERT_TRUE(b.wait_for("shared-42")) << mode_name(execution) << ": " << b.seen();
+		ASSERT_TRUE(b.wait_for(kPrompt, 2)) << mode_name(execution);
+		// B's frame is on disk before its prompt; A's loop takes it on a wake.
+		std::this_thread::sleep_for(std::chrono::milliseconds{100});
+
+		a.type("echo shared-$((");
+		ASSERT_TRUE(a.wait_for_uncoloured("echo shared-$((")) << mode_name(execution);
+		// The ghost text: the rest of B's line, painted in A.
+		EXPECT_TRUE(a.wait_for_uncoloured("40+2))"))
+			<< mode_name(execution) << ": B's command was not suggested in A; saw: " << a.seen();
+		a.type("\x1b[C\r");
+		EXPECT_TRUE(a.wait_for("shared-42"))
+			<< mode_name(execution) << ": the suggestion A accepted was not B's; saw: "
+			<< a.seen();
+		ASSERT_TRUE(a.wait_for(kPrompt, 2)) << mode_name(execution);
+
+		// --- A has its own match: it outranks B's NEWER one ---------------------
+		a.type("echo rank-$((2+2))a\r");
+		ASSERT_TRUE(a.wait_for("rank-4a")) << mode_name(execution) << ": " << a.seen();
+		ASSERT_TRUE(a.wait_for(kPrompt, 3)) << mode_name(execution);
+		b.type("echo rank-$((3+3))b\r");
+		ASSERT_TRUE(b.wait_for("rank-6b")) << mode_name(execution) << ": " << b.seen();
+		ASSERT_TRUE(b.wait_for(kPrompt, 3)) << mode_name(execution);
+		std::this_thread::sleep_for(std::chrono::milliseconds{100});
+
+		a.type("echo rank-");
+		// The first paint of this prefix: the line above was typed with its Enter
+		// in one write and accepted in the same turn, so it was never painted.
+		ASSERT_TRUE(a.wait_for_uncoloured("echo rank-")) << mode_name(execution);
+		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		a.type("\x1b[C\r");
+		EXPECT_TRUE(a.wait_for("rank-4a", 2))
+			<< mode_name(execution) << ": A's own command was not the suggestion; saw: "
+			<< a.seen();
+		EXPECT_EQ(a.seen().find("rank-6b"), std::string::npos)
+			<< mode_name(execution) << ": B's newer command outranked A's own";
+	}
+}

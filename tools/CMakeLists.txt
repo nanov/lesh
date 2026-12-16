@@ -22,3 +22,9 @@ target_link_libraries(lesh_bench PRIVATE lesh_ui lesh_runtime lesh_syntax lesh_f
 # write under `.git` to the cache hearing it (#247). Release numbers only.
 add_executable(lesh_git_prompt_bench git_prompt_bench.cpp)
 target_link_libraries(lesh_git_prompt_bench PRIVATE lesh_leshnici)
+
+# Shared history (#248): a sibling's append to this store's next walk, the cost
+# of a drain that finds nothing, and the prefix walk at 100k records across
+# three sessions. Release numbers only.
+add_executable(lesh_history_share_bench history_share_bench.cpp)
+target_link_libraries(lesh_history_share_bench PRIVATE lesh_ui)

@@ -8,6 +8,7 @@
 #include "leshper/registry.h"
 #include "leshnici/leshnici.h"
 #include "ui/prompt/prompt.h"
+#include "ui/history/store.h"
 #include "leshper/state.h"
 #include "runtime/expander.h"
 #include "runtime/shell_state.h"
@@ -24,6 +25,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <poll.h>
 #include <memory>
 #include <cstddef>
 #include <string>
@@ -1269,5 +1271,44 @@ TEST_F(AllocationTest, ACachedGitPromptInAnUnchangedRepositoryNeverReachesTheHea
 	});
 	EXPECT_EQ(warm, 0u) << "a cached git prompt reached the heap";
 	EXPECT_EQ(which.output(prompt::surface_id::left), "main> ");
+}
+
+TEST_F(AllocationTest, AHistoryDrainThatFindsNoChangeNeverReachesTheHeap) {
+	// #248: the history's watch covers the data directory and the log, so a
+	// sibling creating a vacuum temp file - or anything else in the directory -
+	// wakes every terminal. Such a wake is a `stat` of each file and nothing
+	// else: no tail read, no view, no allocation.
+	lesh::testing::temp_path scratch;
+	const std::string dir = scratch.file("history");
+	ui::history::store storage;
+	storage.set_automatic_vacuum(false);
+	ASSERT_TRUE(storage.open(dir).log_watched);
+	ASSERT_EQ(storage.add("echo warm", "/tmp"), ui::history::add_status::added);
+	storage.resolve_pending(0);
+
+	// Our own append has queued a wake; take it, so the next one is the probe.
+	for (int round = 0; round < 8; ++round) {
+		struct ::pollfd waiting {};
+		waiting.fd = storage.watch_fd();
+		waiting.events = POLLIN;
+		if (::poll(&waiting, 1, 50) <= 0)
+			break;
+		storage.drain_watch();
+	}
+
+	{
+		std::ofstream unrelated{dir + "/somebody-elses-file"};
+		unrelated << "x";
+	}
+	struct ::pollfd waiting {};
+	waiting.fd = storage.watch_fd();
+	waiting.events = POLLIN;
+	ASSERT_EQ(::poll(&waiting, 1, 2000), 1) << "the directory watch never fired";
+
+	const std::size_t read_before = storage.log_bytes_read();
+	const size_t drained = mallocs_during([&] { storage.drain_watch(); });
+	EXPECT_EQ(drained, 0u) << "a drain that found nothing reached the heap";
+	EXPECT_EQ(storage.log_bytes_read(), read_before);
+	EXPECT_EQ(storage.reloads(), 0u);
 }
 #endif

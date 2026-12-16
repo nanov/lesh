@@ -316,9 +316,11 @@ struct session_state {
 	std::set<std::string> owed;
 
 	// The log's frames as they were when this store last READ the log - at
-	// `open`, and again after each of its own successful vacuums. The walk's
+	// `open`, after any re-read (its own vacuum, a reload: `log_rereads`), and
+	// after a drain, which reads the tail siblings appended (#248). The walk's
 	// log tier is a subsequence of this reversed, and nothing else.
 	std::vector<std::string> log_at_load;
+	std::size_t log_rereads_seen = 0;
 	// The blob's records as they were when this store last MAPPED `history.data`
 	// - at `open`, after its own vacuum, and after any reload.
 	std::vector<std::string> blob_at_map;
@@ -620,6 +622,7 @@ private:
 		one.log_at_load = now.log;
 		one.blob_at_map = now.blob;
 		one.reloads_seen = one.storage->reloads();
+		one.log_rereads_seen = one.storage->log_rereads();
 		one.owed.clear();
 		note_disk(now);
 	}
@@ -643,6 +646,10 @@ private:
 					break;
 				one.storage->drain_watch();
 			}
+			// A DRAIN READS THE LOG'S TAIL (#248), so after one the log this
+			// store has read is the log as it is now - nothing else in this
+			// single-threaded program is writing it.
+			one.log_at_load = scan(_dir).log;
 		}
 		one.storage->incorporate_external_changes();
 	}
@@ -693,6 +700,7 @@ private:
 		one.log_at_load = now.log;
 		one.blob_at_map = now.blob;
 		one.reloads_seen = one.storage->reloads();
+		one.log_rereads_seen = one.storage->log_rereads();
 		note_disk(now);
 	}
 
@@ -735,6 +743,12 @@ private:
 			if (one.storage->reloads() != one.reloads_seen) {
 				one.reloads_seen = one.storage->reloads();
 				one.blob_at_map = now.blob;
+			}
+			// And a re-read of the log - which every reload does since #248 -
+			// makes the log as it is now what this store holds.
+			if (one.storage->log_rereads() != one.log_rereads_seen) {
+				one.log_rereads_seen = one.storage->log_rereads();
+				one.log_at_load = now.log;
 			}
 			// Anything this session owed the disk and the disk now has is
 			// settled, whichever step put it there.
