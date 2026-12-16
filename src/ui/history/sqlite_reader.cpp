@@ -326,12 +326,24 @@ bool reader::open(const std::string& path, std::string& error) {
 
 	_wal_fd = ::open((path + "-wal").c_str(), O_RDONLY | O_CLOEXEC);
 	if (_wal_fd < 0) {
-		if (errno == ENOENT)
-			return true;   // no log: the main file is the whole database
-		error = std::strerror(errno);
+		if (errno != ENOENT) {
+			error = std::strerror(errno);
+			return false;
+		}
+		// No log: the main file is the whole database.
+	} else if (!read_wal(error)) {
 		return false;
 	}
-	return read_wal(error);
+	// THE COUNT IS A CLAIM, and the header's and a commit frame's are both the
+	// file's own word. The walk's guards are sized by it, so it may say no more
+	// than the files can hold: the main file's whole pages plus each page the
+	// log supplies (which may lie past the main file's end, for a database that
+	// grew since its last checkpoint). A page reached past what really exists is
+	// then the read error `page` already gives.
+	const std::uint64_t held = static_cast<std::uint64_t>(_db_size) / _page_size + _wal.size();
+	if (_page_count > held)
+		_page_count = static_cast<std::uint32_t>(held);
+	return true;
 }
 
 // §4.1-4.4. The log is a header and frames; a frame counts only if its salts
@@ -452,15 +464,24 @@ bool reader::payload_of(const std::uint8_t* cell, const std::uint8_t* end, std::
 		error = "a cell past its page";
 		return false;
 	}
+	// No payload is longer than the pages that could carry it, so what the file
+	// holds bounds what is reassembled, whatever the cell claims.
+	if (size - local > static_cast<std::uint64_t>(_page_count) * (usable - 4)) {
+		error = "a broken overflow chain";
+		return false;
+	}
 	_payload.assign(cell, cell + local);
 	std::uint32_t next = be32(cell + local);
 	std::uint64_t remaining = size - local;
-	std::size_t hops = 0;
 	while (remaining > 0) {
-		if (next == 0 || ++hops > _page_count) {
+		// One page belongs to one chain. A page this scan already used, in this
+		// chain or anywhere else, is a loop or a shared page; neither is a
+		// database, and following it is how one cell claims 2 GiB.
+		if (next == 0 || next > _page_count || _seen[next]) {
 			error = "a broken overflow chain";
 			return false;
 		}
+		_seen[next] = true;
 		const std::uint8_t* overflow = page(next, error);
 		if (overflow == nullptr)
 			return false;
@@ -477,13 +498,20 @@ bool reader::payload_of(const std::uint8_t* cell, const std::uint8_t* end, std::
 // pages (0x0D) are rows. Rowid order is in-order: each cell's left child, then
 // the right-most child.
 bool reader::walk(std::uint32_t number, int depth, const payload_fn& payload, std::string& error) {
-	if (depth > k_max_depth || ++_visited > static_cast<std::size_t>(_page_count) + 1) {
-		error = "a b-tree that does not end";
-		return false;
-	}
 	const std::uint8_t* const bytes = page(number, error);
 	if (bytes == nullptr)
 		return false;
+	// EACH PAGE AT MOST ONCE PER SCAN. A b-tree reaches every page by exactly
+	// one path, so a second arrival is a cycle or a page two parents share -
+	// and either, followed, is a walk exponential in the file's size (a few
+	// pages, each pointing hundreds of ways at the next). Refusing it makes the
+	// walk linear in the pages the file holds. `page` has range-checked
+	// `number` against the count `_seen` is sized by.
+	if (depth > k_max_depth || _seen[number]) {
+		error = "a b-tree that does not end";
+		return false;
+	}
+	_seen[number] = true;
 	const std::uint8_t* const end = bytes + _usable;
 	const std::size_t header = number == 1 ? 100 : 0;
 	const std::uint8_t type = bytes[header];
@@ -545,7 +573,7 @@ bool reader::scan(std::string_view table, std::span<const std::string_view> colu
 		const char alias[] = {0, 0, 0, 0};
 		value got[4];
 		bool malformed = false;
-		_visited = 0;
+		_seen.assign(static_cast<std::size_t>(_page_count) + 1, false);
 		_stop = false;
 		const bool walked = walk(1, 0, [&](std::int64_t rowid, std::span<const std::uint8_t> record) {
 			if (!decode(record, rowid, wanted, alias, got)) {
@@ -584,7 +612,7 @@ bool reader::scan(std::string_view table, std::span<const std::string_view> colu
 	std::vector<value> values(columns.size());
 
 	bool malformed = false;
-	_visited = 0;
+	_seen.assign(static_cast<std::size_t>(_page_count) + 1, false);
 	_stop = false;
 	const bool walked = walk(root, 0, [&](std::int64_t rowid, std::span<const std::uint8_t> record) {
 		if (!decode(record, rowid, wanted, alias_bytes, values)) {

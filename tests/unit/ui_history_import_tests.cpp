@@ -22,6 +22,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstring>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -171,18 +173,271 @@ TEST(UiHistorySqlite, WhatIsNotADatabaseOrATableIsAnError) {
 TEST(UiHistorySqlite, ADamagedFileIsAnErrorOrFewerRowsNeverACrash) {
 	// Every page, cell and record is bounds-checked; under the sanitized gate a
 	// read past a buffer here is a red test. Random single-byte damage across
-	// the whole file, a few hundred times.
+	// the whole file - the 100-byte header included, where the page size, the
+	// page count and the encoding live - a few hundred times, and a hundred
+	// more aimed at the header alone.
 	const std::string pristine = bytes_of(k_fixtures + "/main.db");
 	const lesh::testing::temp_path temp;
 	std::mt19937 random{251};
-	for (int round = 0; round < 300; ++round) {
+	for (int round = 0; round < 400; ++round) {
 		std::string damaged = pristine;
-		const std::size_t at = 100 + random() % (damaged.size() - 100);
+		const std::size_t at = round < 100 ? random() % 100 : random() % damaged.size();
 		damaged[at] = static_cast<char>(random());
 		write_bytes(temp.file("d.db"), damaged);
 		std::string error;
+		const auto started = std::chrono::steady_clock::now();
 		const std::vector<read_row> rows = read_all(temp.file("d.db"), error);
 		EXPECT_LE(rows.size(), 302u);
+		EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds{1})
+			<< "damage at byte " << at;
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Hostile files (#251 review): a page count the file cannot hold, a b-tree
+// that reaches one page many ways or loops, an overflow chain that loops. Each
+// must be an error, quickly - in time proportional to the file, not to the
+// count it claims.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr std::size_t k_page = 512;
+
+void put_be16(std::string& out, std::size_t at, std::uint32_t v) {
+	out[at] = static_cast<char>(v >> 8);
+	out[at + 1] = static_cast<char>(v);
+}
+
+void put_be32(std::string& out, std::size_t at, std::uint32_t v) {
+	for (int i = 0; i < 4; ++i)
+		out[at + static_cast<std::size_t>(i)] = static_cast<char>(v >> (24 - 8 * i));
+}
+
+std::string varint_of(std::uint64_t v) {
+	// Seven bits a byte, big-endian; never more than the eight-byte form here.
+	std::string out;
+	do {
+		out.insert(out.begin(), static_cast<char>(v & 0x7F));
+		v >>= 7;
+	} while (v != 0);
+	for (std::size_t i = 0; i + 1 < out.size(); ++i)
+		out[i] = static_cast<char>(out[i] | 0x80);
+	return out;
+}
+
+// A record of text columns (and one integer for the schema's rootpage).
+std::string record_of(std::initializer_list<std::string_view> texts, std::int64_t rootpage = -1) {
+	std::string header;
+	std::string body;
+	std::size_t index = 0;
+	for (const std::string_view text : texts) {
+		if (index++ == 3 && rootpage >= 0) {
+			header += varint_of(1);
+			body += static_cast<char>(rootpage);
+		}
+		header += varint_of(13 + 2 * text.size());
+		body += text;
+	}
+	return varint_of(header.size() + 1) + header + body;
+}
+
+// A database of `pages` 512-byte pages: page 1 is the schema leaf naming table
+// `history` rooted at page 2; the rest is the caller's. The header claims
+// `claimed` pages (0 for the honest count).
+std::string database(std::size_t pages, std::uint32_t claimed = 0) {
+	std::string db(pages * k_page, '\0');
+	std::memcpy(db.data(), "SQLite format 3", 16);
+	put_be16(db, 16, k_page);
+	db[18] = db[19] = 1;
+	db[21] = 64;
+	db[22] = db[23] = 32;
+	put_be32(db, 24, 7);                                    // change counter
+	put_be32(db, 28, claimed != 0 ? claimed : static_cast<std::uint32_t>(pages));
+	put_be32(db, 44, 4);                                    // schema format
+	put_be32(db, 56, 1);                                    // UTF-8
+	put_be32(db, 92, 7);                                    // valid for
+	put_be32(db, 96, 3045000);
+	const std::string schema = record_of(
+		{"table", "history", "history", "CREATE TABLE history (command text, cwd text)"}, 2);
+	const std::string leaf = varint_of(schema.size()) + varint_of(1) + schema;
+	const std::size_t at = k_page - leaf.size();
+	db[100] = 0x0D;
+	put_be16(db, 103, 1);
+	put_be16(db, 105, static_cast<std::uint32_t>(at));
+	put_be16(db, 108, static_cast<std::uint32_t>(at));
+	std::memcpy(db.data() + at, leaf.data(), leaf.size());
+	return db;
+}
+
+// Page `number` (1-based) as an interior table page with `pointers` cell
+// pointers all at ONE cell whose left child is `child`, and `right` as its
+// right-most child.
+void interior(std::string& db, std::size_t number, std::uint32_t child, std::uint32_t right,
+              std::uint32_t pointers) {
+	const std::size_t base = (number - 1) * k_page;
+	const std::size_t cell = k_page - 8;
+	db[base] = 0x05;
+	put_be16(db, base + 3, pointers);
+	put_be16(db, base + 5, static_cast<std::uint32_t>(cell));
+	put_be32(db, base + 8, right);
+	for (std::uint32_t i = 0; i < pointers; ++i)
+		put_be16(db, base + 12 + 2 * i, static_cast<std::uint32_t>(cell));
+	put_be32(db, base + cell, child);
+	db[base + cell + 4] = 1;   // the key, a one-byte varint
+}
+
+// Page `number` as a leaf holding one row: `command`.
+void leaf(std::string& db, std::size_t number, std::string_view command) {
+	const std::size_t base = (number - 1) * k_page;
+	const std::string payload = record_of({command, "/w"});
+	const std::string cell = varint_of(payload.size()) + varint_of(1) + payload;
+	const std::size_t at = k_page - cell.size();
+	db[base] = 0x0D;
+	put_be16(db, base + 3, 1);
+	put_be16(db, base + 5, static_cast<std::uint32_t>(at));
+	put_be16(db, base + 8, static_cast<std::uint32_t>(at));
+	std::memcpy(db.data() + base + at, cell.data(), cell.size());
+}
+
+// A WAL over `db` holding one commit frame - page `number`'s bytes as they
+// are in `db` - that claims the database is `commit` pages long.
+std::string wal_over(const std::string& db, std::uint32_t number, std::uint32_t commit) {
+	const auto be32_at = [](const std::string& s, std::size_t at) {
+		std::uint32_t v = 0;
+		for (std::size_t i = 0; i < 4; ++i)
+			v = v << 8 | static_cast<std::uint8_t>(s[at + i]);
+		return v;
+	};
+	// Big-endian checksums (magic's low bit set), the simpler to write here.
+	const auto sum = [&](std::uint32_t s[2], const std::string& data, std::size_t at,
+	                     std::size_t length) {
+		for (std::size_t i = 0; i + 8 <= length; i += 8) {
+			s[0] += be32_at(data, at + i) + s[1];
+			s[1] += be32_at(data, at + i + 4) + s[0];
+		}
+	};
+	std::string wal(32 + 24 + k_page, '\0');
+	put_be32(wal, 0, 0x377F0683u);
+	put_be32(wal, 4, 3007000u);
+	put_be32(wal, 8, k_page);
+	put_be32(wal, 16, 0x11111111u);
+	put_be32(wal, 20, 0x22222222u);
+	std::uint32_t s[2] = {0, 0};
+	sum(s, wal, 0, 24);
+	put_be32(wal, 24, s[0]);
+	put_be32(wal, 28, s[1]);
+	put_be32(wal, 32, number);
+	put_be32(wal, 36, commit);
+	put_be32(wal, 40, 0x11111111u);
+	put_be32(wal, 44, 0x22222222u);
+	std::memcpy(wal.data() + 56, db.data() + (number - 1) * k_page, k_page);
+	sum(s, wal, 32, 8);
+	sum(s, wal, 56, k_page);
+	put_be32(wal, 48, s[0]);
+	put_be32(wal, 52, s[1]);
+	return wal;
+}
+
+// Reads `path` and answers the error, asserting it took under a second - a
+// bound loose enough for the sanitized debug build, and four hundred times what
+// a 4 KiB file needs.
+std::string hostile(const std::string& path, std::size_t& rows) {
+	std::string error;
+	const auto started = std::chrono::steady_clock::now();
+	rows = read_all(path, error).size();
+	EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds{1});
+	return error;
+}
+
+// Seven interior pages, each pointing 240 ways at the next, over one leaf:
+// 241^6 paths through nine pages. The reviewer's file.
+std::string a_dag(std::uint32_t claimed) {
+	std::string db = database(9, claimed);
+	for (std::uint32_t page = 2; page <= 8; ++page)
+		interior(db, page, page + 1, page + 1, 240);
+	leaf(db, 9, "echo once");
+	return db;
+}
+
+} // namespace
+
+TEST(UiHistorySqlite, TheHonestDagFixtureIsWellFormedEnoughToReach) {
+	// The builder's control: one interior page, one pointer, one leaf, reads.
+	const lesh::testing::temp_path temp;
+	std::string db = database(3);
+	interior(db, 2, 3, 3, 0);
+	leaf(db, 3, "echo once");
+	write_bytes(temp.file("ok.db"), db);
+	std::string error;
+	const std::vector<read_row> rows = read_all(temp.file("ok.db"), error);
+	ASSERT_EQ(rows.size(), 1u) << error;
+	EXPECT_EQ(rows[0].command, "echo once");
+	EXPECT_EQ(rows[0].cwd, "/w");
+}
+
+TEST(UiHistorySqlite, ABTreeThatReachesOnePageManyWaysIsAnErrorEvenUnderAnInflatedCount) {
+	const lesh::testing::temp_path temp;
+	for (const std::uint32_t claimed : {0u, 0xFFFFFFFFu}) {
+		write_bytes(temp.file("dag.db"), a_dag(claimed));
+		std::size_t rows = 0;
+		EXPECT_EQ(hostile(temp.file("dag.db"), rows), "a b-tree that does not end") << claimed;
+		EXPECT_EQ(rows, 0u);
+	}
+}
+
+TEST(UiHistorySqlite, AWalCommitThatClaimsFourBillionPagesIsClampedToTheFiles) {
+	const lesh::testing::temp_path temp;
+	const std::string db = a_dag(0);
+	write_bytes(temp.file("w.db"), db);
+	write_bytes(temp.file("w.db-wal"), wal_over(db, 2, 0xFFFFFFFFu));
+	sqlite::reader probe;
+	std::string error;
+	ASSERT_TRUE(probe.open(temp.file("w.db"), error)) << error;
+	ASSERT_EQ(probe.wal_pages(), 1u) << "the frame's checksums are what the reader computes";
+	std::size_t rows = 0;
+	EXPECT_EQ(hostile(temp.file("w.db"), rows), "a b-tree that does not end");
+}
+
+TEST(UiHistorySqlite, ACycleOfInteriorPagesIsAnError) {
+	// Two pages, each pointing 240 ways at the other: the depth limit alone
+	// would allow 241^40 visits.
+	const lesh::testing::temp_path temp;
+	std::string db = database(3, 0xFFFFFFFFu);
+	interior(db, 2, 3, 3, 240);
+	interior(db, 3, 2, 2, 240);
+	write_bytes(temp.file("cycle.db"), db);
+	std::size_t rows = 0;
+	EXPECT_EQ(hostile(temp.file("cycle.db"), rows), "a b-tree that does not end");
+}
+
+TEST(UiHistorySqlite, ASelfReferencingOverflowChainIsAnError) {
+	// One cell spilling onto page 3, whose next overflow page is page 3. Under
+	// an inflated count, a cell claiming 2 GiB was four billion hops and 2 GiB
+	// reassembled; one claiming 1000 bytes - which the file could carry - must
+	// still stop at the second visit of page 3. Both sizes keep 39 bytes local.
+	const lesh::testing::temp_path temp;
+	for (const std::uint64_t size : {std::uint64_t{1} << 31, std::uint64_t{1000}})
+	for (const std::uint32_t claimed : {0u, 0xFFFFFFFFu}) {
+		std::string db = database(3, claimed);
+		const std::size_t base = k_page;   // page 2
+		const std::string cell = varint_of(size) + varint_of(1);
+		// `least` for 512-byte pages: (512 - 12) * 32 / 255 - 23 = 39 local bytes.
+		std::string whole = cell + std::string(39, 'x');
+		whole += std::string(4, '\0');
+		const std::size_t at = k_page - whole.size();
+		db[base] = 0x0D;
+		put_be16(db, base + 3, 1);
+		put_be16(db, base + 5, static_cast<std::uint32_t>(at));
+		put_be16(db, base + 8, static_cast<std::uint32_t>(at));
+		std::memcpy(db.data() + base + at, whole.data(), whole.size());
+		put_be32(db, base + at + whole.size() - 4, 3);   // first overflow page
+		put_be32(db, 2 * k_page, 3);                      // page 3's next: itself
+		write_bytes(temp.file("overflow.db"), db);
+		std::size_t rows = 0;
+		const std::string error = hostile(temp.file("overflow.db"), rows);
+		EXPECT_TRUE(error == "a broken overflow chain" || error == "a cell past its page") << error;
+		EXPECT_EQ(rows, 0u);
 	}
 }
 
