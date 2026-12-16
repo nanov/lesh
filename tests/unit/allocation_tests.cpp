@@ -390,6 +390,55 @@ TEST_F(AllocationTest, AWarmIdleLoopTurnCostsNoHeap) {
 	EXPECT_EQ(counted, 0u) << "an idle loop turn reached the heap";
 }
 
+TEST_F(AllocationTest, DispatchingTheWatchTopicCostsNoHeap) {
+	// #247: the topic is a fixed array of registrations, so neither attaching a
+	// consumer, re-targeting one nor draining every one of them in a turn may
+	// reach the allocator.
+	struct counted_pipe {
+		int fds[2]{-1, -1};
+		std::size_t runs = 0;
+		static void on_readable(void* userdata) {
+			auto* self = static_cast<counted_pipe*>(userdata);
+			++self->runs;
+			char sink[16];
+			while (::read(self->fds[0], sink, sizeof(sink)) > 0) {
+			}
+		}
+	};
+	std::array<counted_pipe, ui::event_loop::kMaxWatches> pipes;
+	for (counted_pipe& one : pipes) {
+		ASSERT_EQ(::pipe(one.fds), 0);
+		ASSERT_EQ(::fcntl(one.fds[0], F_SETFL, O_NONBLOCK), 0);
+	}
+
+	loop_over_a_pipe driven;
+	for (int i = 0; i < 4; ++i)
+		driven.loop().turn(0);
+
+	std::size_t attached = 0;
+	const size_t counted = mallocs_during([&] {
+		for (counted_pipe& one : pipes)
+			attached += driven.loop().attach_watch(one.fds[0], &counted_pipe::on_readable, &one)
+			                ? 1
+			                : 0;
+		// The same consumer again: a re-target, in place.
+		(void)driven.loop().attach_watch(pipes[0].fds[0], &counted_pipe::on_readable, &pipes[0]);
+		for (int round = 0; round < 10; ++round) {
+			for (counted_pipe& one : pipes)
+				(void)::write(one.fds[1], "x", 1);
+			driven.loop().turn(0);
+		}
+	});
+	EXPECT_EQ(attached, pipes.size());
+	EXPECT_EQ(counted, 0u) << "the watch topic reached the heap";
+	for (counted_pipe& one : pipes) {
+		EXPECT_GT(one.runs, 0u);
+		driven.loop().detach_watch(&one);
+		::close(one.fds[0]);
+		::close(one.fds[1]);
+	}
+}
+
 TEST_F(AllocationTest, ATimerExpiryCostsNoHeap) {
 	// N-2 ON THE ONE PATH THAT REPEATS FOREVER (#168). A `{time}` prompt arms a
 	// one-second timer for the life of the session, so every byte the expiry path

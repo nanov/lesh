@@ -2189,8 +2189,9 @@ TEST(UiLoopWatch, AReadableWatchFdRunsTheHookOnTheLoopThread) {
 	probe.fd = pipe_fds[0];
 
 	event_loop loop{tty.fds(), pipe_options()};
-	loop.attach_watch(pipe_fds[0], &watch_probe::on_readable, &probe);
-	EXPECT_EQ(loop.watch_fd(), pipe_fds[0]);
+	EXPECT_TRUE(loop.attach_watch(pipe_fds[0], &watch_probe::on_readable, &probe));
+	EXPECT_EQ(loop.watch_fd(&probe), pipe_fds[0]);
+	EXPECT_EQ(loop.watch_count(), 1u);
 	loop.enter_read();
 
 	// Nothing on the pipe: the topic exists and stays quiet.
@@ -2210,8 +2211,9 @@ TEST(UiLoopWatch, AReadableWatchFdRunsTheHookOnTheLoopThread) {
 	loop.turn(0);
 	EXPECT_EQ(probe.runs, after);
 
-	loop.detach_watch();
-	EXPECT_EQ(loop.watch_fd(), -1);
+	loop.detach_watch(&probe);
+	EXPECT_EQ(loop.watch_fd(&probe), -1);
+	EXPECT_EQ(loop.watch_count(), 0u);
 	::close(pipe_fds[0]);
 	::close(pipe_fds[1]);
 }
@@ -2229,7 +2231,7 @@ TEST(UiLoopWatch, ADetachedWatchIsNeverPolled) {
 
 	event_loop loop{tty.fds(), pipe_options()};
 	loop.attach_watch(pipe_fds[0], &watch_probe::on_readable, &probe);
-	loop.detach_watch();
+	loop.detach_watch(&probe);
 	loop.enter_read();
 
 	ASSERT_EQ(::write(pipe_fds[1], "x", 1), 1);
@@ -2251,14 +2253,177 @@ TEST(UiLoopWatch, AnFdWithNoHookIsNotATopic) {
 	ASSERT_EQ(::pipe(pipe_fds), 0);
 
 	event_loop loop{tty.fds(), pipe_options()};
-	loop.attach_watch(pipe_fds[0], nullptr, nullptr);
-	EXPECT_EQ(loop.watch_fd(), -1);
+	EXPECT_FALSE(loop.attach_watch(pipe_fds[0], nullptr, nullptr));
+	EXPECT_EQ(loop.watch_fd(nullptr), -1);
 
-	loop.attach_watch(-1, &watch_probe::on_readable, nullptr);
-	EXPECT_EQ(loop.watch_fd(), -1);
+	EXPECT_FALSE(loop.attach_watch(-1, &watch_probe::on_readable, nullptr));
+	EXPECT_EQ(loop.watch_fd(nullptr), -1);
+	EXPECT_EQ(loop.watch_count(), 0u);
 
 	::close(pipe_fds[0]);
 	::close(pipe_fds[1]);
+}
+
+// --- the topic as a list of consumers (#247) ---------------------------------
+//
+// The history's directory watch was the topic's only descriptor until the git
+// prompt cache and the completion caches queued behind it. Each consumer owns its
+// own `file_watch` - a drain says what kind of thing changed and never which
+// entry, so one shared kernel instance could not say WHOSE change it was - and
+// the topic holds one registration per consumer, keyed by the consumer's own
+// address.
+
+namespace {
+
+struct watch_pipe {
+	int fds[2] = {-1, -1};
+	watch_probe probe;
+
+	watch_pipe() {
+		EXPECT_EQ(::pipe(fds), 0);
+		EXPECT_EQ(::fcntl(fds[0], F_SETFL, O_NONBLOCK), 0);
+		probe.fd = fds[0];
+	}
+	~watch_pipe() {
+		::close(fds[0]);
+		::close(fds[1]);
+	}
+	watch_pipe(const watch_pipe&) = delete;
+	watch_pipe& operator=(const watch_pipe&) = delete;
+
+	void ring() const { EXPECT_EQ(::write(fds[1], "x", 1), 1); }
+};
+
+} // namespace
+
+TEST(UiLoopWatch, EachConsumerIsDrainedOnlyForItsOwnDescriptor) {
+	fake_tty tty;
+	watch_pipe history, git, completion;
+
+	event_loop loop{tty.fds(), pipe_options()};
+	ASSERT_TRUE(loop.attach_watch(history.fds[0], &watch_probe::on_readable, &history.probe));
+	ASSERT_TRUE(loop.attach_watch(git.fds[0], &watch_probe::on_readable, &git.probe));
+	ASSERT_TRUE(
+		loop.attach_watch(completion.fds[0], &watch_probe::on_readable, &completion.probe));
+	EXPECT_EQ(loop.watch_count(), 3u);
+	loop.enter_read();
+
+	git.ring();
+	ASSERT_TRUE(turn_until(loop, [&] { return git.probe.runs > 0; }));
+	EXPECT_EQ(git.probe.runs, 1u);
+	EXPECT_EQ(history.probe.runs, 0u);
+	EXPECT_EQ(completion.probe.runs, 0u);
+
+	// Two at once: both hooks, in one turn, once each.
+	history.ring();
+	completion.ring();
+	ASSERT_TRUE(turn_until(loop, [&] {
+		return history.probe.runs > 0 && completion.probe.runs > 0;
+	}));
+	EXPECT_EQ(history.probe.runs, 1u);
+	EXPECT_EQ(completion.probe.runs, 1u);
+	EXPECT_EQ(git.probe.runs, 1u);
+	EXPECT_EQ(loop.watch_drains(), 3u);
+
+	loop.detach_watch(&history.probe);
+	loop.detach_watch(&git.probe);
+	loop.detach_watch(&completion.probe);
+}
+
+TEST(UiLoopWatch, AttachingAgainRetargetsTheConsumersOwnSlot) {
+	// A consumer that re-opens its `file_watch` - the git cache on `cd` into a
+	// different repository - may be handed a different descriptor. Attaching with
+	// the same consumer replaces its registration; it never takes a second slot,
+	// and the old descriptor is never polled again.
+	fake_tty tty;
+	watch_pipe before, after;
+
+	event_loop loop{tty.fds(), pipe_options()};
+	ASSERT_TRUE(loop.attach_watch(before.fds[0], &watch_probe::on_readable, &before.probe));
+	// The same consumer identity, a new descriptor. The probe whose `fd` the hook
+	// drains is `after`'s, so the consumer key is `before.probe`'s address but
+	// the hook reads `after`'s pipe through a second probe pointing at it.
+	before.probe.fd = after.fds[0];
+	ASSERT_TRUE(loop.attach_watch(after.fds[0], &watch_probe::on_readable, &before.probe));
+	EXPECT_EQ(loop.watch_count(), 1u);
+	EXPECT_EQ(loop.watch_fd(&before.probe), after.fds[0]);
+	loop.enter_read();
+
+	before.ring();
+	for (int i = 0; i < 5; ++i)
+		loop.turn(0);
+	EXPECT_EQ(before.probe.runs, 0u) << "the old descriptor was still polled";
+
+	after.ring();
+	ASSERT_TRUE(turn_until(loop, [&] { return before.probe.runs > 0; }));
+	loop.detach_watch(&before.probe);
+}
+
+TEST(UiLoopWatch, AFullTopicRefusesAndKeepsEveryoneItHas) {
+	fake_tty tty;
+	std::array<watch_pipe, event_loop::kMaxWatches + 1> pipes;
+
+	event_loop loop{tty.fds(), pipe_options()};
+	for (std::size_t i = 0; i < event_loop::kMaxWatches; ++i)
+		ASSERT_TRUE(
+			loop.attach_watch(pipes[i].fds[0], &watch_probe::on_readable, &pipes[i].probe));
+	watch_pipe& extra = pipes[event_loop::kMaxWatches];
+	EXPECT_FALSE(loop.attach_watch(extra.fds[0], &watch_probe::on_readable, &extra.probe));
+	EXPECT_EQ(loop.watch_count(), event_loop::kMaxWatches);
+	EXPECT_EQ(loop.watch_fd(&extra.probe), -1);
+
+	// And a freed slot is reused.
+	loop.detach_watch(&pipes[1].probe);
+	EXPECT_TRUE(loop.attach_watch(extra.fds[0], &watch_probe::on_readable, &extra.probe));
+	loop.enter_read();
+	extra.ring();
+	ASSERT_TRUE(turn_until(loop, [&] { return extra.probe.runs > 0; }));
+	EXPECT_EQ(pipes[1].probe.runs, 0u);
+
+	for (watch_pipe& one : pipes)
+		loop.detach_watch(&one.probe);
+	EXPECT_EQ(loop.watch_count(), 0u);
+}
+
+namespace {
+
+// A consumer whose hook detaches ANOTHER consumer - the teardown order a session
+// cannot promise, since hooks run in slot order and either may go first.
+struct detaching_probe {
+	watch_probe own;
+	event_loop* loop = nullptr;
+	const void* victim = nullptr;
+
+	static void on_readable(void* userdata) {
+		auto* self = static_cast<detaching_probe*>(userdata);
+		watch_probe::on_readable(&self->own);
+		self->loop->detach_watch(self->victim);
+	}
+};
+
+} // namespace
+
+TEST(UiLoopWatch, AHookThatDetachesALaterConsumerStopsItsDrainInTheSameTurn) {
+	fake_tty tty;
+	watch_pipe first, second;
+
+	event_loop loop{tty.fds(), pipe_options()};
+	detaching_probe killer;
+	killer.own.fd = first.fds[0];
+	killer.loop = &loop;
+	killer.victim = &second.probe;
+	ASSERT_TRUE(loop.attach_watch(first.fds[0], &detaching_probe::on_readable, &killer));
+	ASSERT_TRUE(loop.attach_watch(second.fds[0], &watch_probe::on_readable, &second.probe));
+	loop.enter_read();
+
+	// Both readable before the turn, so one poll reports both.
+	first.ring();
+	second.ring();
+	ASSERT_TRUE(turn_until(loop, [&] { return killer.own.runs > 0; }));
+	EXPECT_EQ(second.probe.runs, 0u)
+		<< "a hook ran for a consumer an earlier hook in the same turn had detached";
+	EXPECT_EQ(loop.watch_count(), 1u);
+	loop.detach_watch(&killer);
 }
 
 // ===========================================================================
@@ -2562,7 +2727,7 @@ TEST(UiLoopExecution, TheHistoryWatchFiresBetweenAddPendingAndResolvePending) {
 	});
 	EXPECT_TRUE(resolved_is_visible);
 
-	loop.detach_watch();
+	loop.detach_watch(&history);
 	loop.leave_read();
 	hub.uninstall();
 }
@@ -2669,7 +2834,7 @@ TEST(UiLoopExecution, OnAFiberTheLoopIsALIVEWhileACommandRunsAndInlineItIsNot) {
 			EXPECT_GE(probe.runs, 1u);
 		}
 
-		loop.detach_watch();
+		loop.detach_watch(&probe);
 		loop.leave_read();
 		hub.uninstall();
 		::close(watch_fds[0]);
@@ -3235,7 +3400,7 @@ TEST(UiLoopExecution, OnAFiberTheLoopIsALIVEWhileAREADWaitsAndInlineItIsNot) {
 			EXPECT_GE(probe.runs, 1u);
 		}
 
-		loop.detach_watch();
+		loop.detach_watch(&probe);
 		loop.leave_read();
 		hub.uninstall();
 		::close(pipe_fds[0]);
@@ -3684,7 +3849,7 @@ TEST(UiLoopExecution, OnAFiberTheLoopIsALIVEWhileADeadlineWaitsAndInlineItIsNot)
 			EXPECT_GE(probe.runs, 1u);
 		}
 
-		loop.detach_watch();
+		loop.detach_watch(&probe);
 		loop.leave_read();
 		hub.uninstall();
 		::close(watch_fds[0]);
