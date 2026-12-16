@@ -440,6 +440,20 @@ private:
 	                                                  replace_kind kind, expand_context ctx,
 	                                                  arena_array<std::string_view>& out,
 	                                                  bool& nothing) noexcept;
+	// `${@#pat}` and the other trims on each positional parameter (#244): `#`/`##`
+	// trim a prefix, `##`/`%%` the longest match. "${*#pat}" is not one of these:
+	// it trims the joined value, as zsh does.
+	[[nodiscard]] expansion_status expand_trim_arguments(bool prefix, bool longest,
+	                                                     std::string_view pattern,
+	                                                     expand_context ctx,
+	                                                     arena_array<std::string_view>& out,
+	                                                     bool& nothing) noexcept;
+	// Lays the positional parameters out one at a time, exactly as `$@` and `$*`
+	// are: `each(arg, sink)` puts what the operator makes of `arg` into `sink`.
+	// Shared by the replacement and the trims.
+	template <class Each>
+	void each_argument(expand_context ctx, arena_array<std::string_view>& out,
+	                   bool& nothing, Each&& each) noexcept;
 
 	// How deep expansion may nest.
 	//

@@ -1044,6 +1044,75 @@ bool expander::slice_arguments(const substring_bounds& b, size_t& first,
 	return true;
 }
 
+// The positional parameters one at a time, laid out exactly as `$@` and `$*` are
+// in expand_text: a field each in "${@...}", joined by IFS's first character
+// where there is one value to make (`x=${@...}`, `x="${@...}"`), and split
+// unquoted. "${@...}" with no parameters is no field at all, as "$@" is.
+template <class Each>
+void expander::each_argument(expand_context ctx, arena_array<std::string_view>& out,
+                             bool& nothing, Each&& each) noexcept {
+	const size_t count = _params.positional_count();
+	if (ctx.double_quoted && ctx.fields && count == 0) {
+		nothing = true;
+		_saw_empty_at = true;
+		return;
+	}
+	const auto into_field = [this](std::string_view piece) { append(piece); };
+	const auto into_split = [&](std::string_view piece) { append_split(piece, out); };
+	const std::string_view sep = _params.ifs();
+	const char joiner = sep.empty() ? '\0' : sep[0];
+	for (size_t i = 1; i <= count; ++i) {
+		std::string_view arg;
+		if (!_params.positional_at(i, arg))
+			continue;
+		if (ctx.double_quoted && ctx.fields) {
+			if (i > 1)
+				finish_field(out);  // one field each
+			each(arg, into_field);
+		} else if (!ctx.split) {
+			if (i > 1 && joiner != '\0')
+				append(std::string_view(&joiner, 1));
+			each(arg, into_field);
+		} else {
+			if (i > 1)
+				finish_field(out);
+			each(arg, into_split);
+		}
+	}
+	if (!ctx.split && !(ctx.double_quoted && ctx.fields))
+		_field_started = true;
+}
+
+// ${@#pat} and its kin (#244), out of line for the reason expand_replacement is:
+// the trim on one parameter keeps the code it had. The pattern is expanded once,
+// as ${x#pat}'s is, and shared by every parameter; what it expands is not content
+// of the word, so "${@#$u}" with no parameters is still zero fields.
+[[gnu::noinline]] expansion_status expander::expand_trim_arguments(
+	bool prefix, bool longest, std::string_view pattern, expand_context ctx,
+	arena_array<std::string_view>& out, bool& nothing) noexcept {
+	const bool outer_empty_at = _saw_empty_at;
+	const bool outer_other = _saw_other_content;
+	const std::string_view pat = expand_to_value(
+		pattern, expand_context{.split = false,
+		                        .fields = false,
+		                        .double_quoted = false,
+		                        .pattern = true,
+		                        .mode = lex_mode::word_interior});
+	_saw_empty_at = outer_empty_at;
+	_saw_other_content = outer_other;
+	each_argument(ctx, out, nothing, [&](std::string_view arg, const auto& into) {
+		const size_t n = prefix ? match_prefix(pat, arg, longest)
+		                        : match_suffix(pat, arg, longest);
+		if (n != no_match && n > 0)
+			arg = prefix ? arg.substr(n) : arg.substr(0, arg.size() - n);
+		// Glob-eligible unquoted, as a trimmed value is (#213).
+		if (ctx.split && has_pattern_characters(arg))
+			_field_globbable = true;
+		into(arg);
+	});
+	return expansion_status::ok;
+}
+
 // ${x/pat/rep} (#240), all of it. Out of line, so that a word without one pays
 // nothing for the code: measured, the same code inlined into expand_text cost
 // every plain `${x}` about fifty instructions, unused.
@@ -1085,44 +1154,13 @@ bool expander::slice_arguments(const substring_bounds& b, size_t& first,
 		pat.find('\\') != std::string_view::npos ? _blocks.take(pat.size(), 1) : nullptr;
 	const search_pattern search = prepare_search(pat, scratch);
 
-	const auto into_field = [this](std::string_view piece) { append(piece); };
-	const auto into_split = [&](std::string_view piece) { append_split(piece, out); };
-
-	// Each positional parameter on its own, laid out exactly as `$@` and `$*` are
-	// in expand_text - except "${*/...}", which zsh joins FIRST and substitutes
-	// into once, as lesh already does for "${*#pat}"; bash substitutes element by
-	// element.
+	// Each positional parameter on its own - except "${*/...}", which zsh joins
+	// FIRST and substitutes into once, as lesh does for "${*#pat}" too; bash
+	// substitutes element by element.
 	if ((name == "@" || name == "*") && !(name == "*" && ctx.double_quoted)) {
-		const size_t count = _params.positional_count();
-		if (ctx.double_quoted && ctx.fields && count == 0) {
-			// "${@/a/b}" with no parameters: nothing, as "$@" is.
-			nothing = true;
-			_saw_empty_at = true;
-			return expansion_status::ok;
-		}
-		const std::string_view sep = _params.ifs();
-		const char joiner = sep.empty() ? '\0' : sep[0];
-		for (size_t i = 1; i <= count; ++i) {
-			std::string_view arg;
-			if (!_params.positional_at(i, arg))
-				continue;
-			if (ctx.double_quoted && ctx.fields) {
-				if (i > 1)
-					finish_field(out);  // one field each
-				substitute(arg, search, kind, with, into_field);
-			} else if (!ctx.split) {
-				// One value: `x=${@/a/b}` and `x="${@/a/b}"` join.
-				if (i > 1 && joiner != '\0')
-					append(std::string_view(&joiner, 1));
-				substitute(arg, search, kind, with, into_field);
-			} else {
-				if (i > 1)
-					finish_field(out);
-				substitute(arg, search, kind, with, into_split);
-			}
-		}
-		if (!ctx.split && !(ctx.double_quoted && ctx.fields))
-			_field_started = true;
+		each_argument(ctx, out, nothing, [&](std::string_view arg, const auto& into) {
+			substitute(arg, search, kind, with, into);
+		});
 		return expansion_status::ok;
 	}
 
@@ -1576,6 +1614,24 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					case param_op::trim_prefix_long:
 					case param_op::trim_suffix_short:
 					case param_op::trim_suffix_long: {
+						// Each positional parameter trimmed on its own (#244), as bash
+						// and zsh do - except "${*#pat}", the joined value trimmed once
+						// below: zsh's reading, where bash trims each and joins after.
+						if ((p.name == "@" || p.name == "*") &&
+						    !(p.name == "*" && ctx.double_quoted)) {
+							bool nothing = false;
+							const expansion_status trimmed = expand_trim_arguments(
+								p.op == param_op::trim_prefix_short ||
+									p.op == param_op::trim_prefix_long,
+								p.op == param_op::trim_prefix_long ||
+									p.op == param_op::trim_suffix_long,
+								p.argument, ctx, out, nothing);
+							if (trimmed != expansion_status::ok)
+								status = trimmed;
+							if (nothing)
+								segment_is_content = false;
+							break;
+						}
 						if (!found) {
 							if (report_unset(p.name))
 								status = expansion_status::parameter_unset;
