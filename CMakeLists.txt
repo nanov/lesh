@@ -25,6 +25,11 @@ if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+# libc++ everywhere, compiled AND linked (#246). It is clang's default on macOS,
+# so there the compile flag changes nothing; on Linux clang defaults to
+# libstdc++, and a link-only flag mixed the two. Global rather than on
+# lesh_options because googletest's objects must use the same library.
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -stdlib=libc++")
 set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -stdlib=libc++ -lc++abi")
 
 # ---------------------------------------------------------------------------
