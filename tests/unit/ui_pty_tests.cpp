@@ -4241,6 +4241,214 @@ TEST(UiPtyExecution, TheDirectoryPickerKeyCdsAndKeepsTheLineInBothModes) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// The pickers and the keys around them (#251's review)
+// ---------------------------------------------------------------------------
+//
+// THE KERNEL'S TTY BUFFER IS THE MODEL. A key typed after `zi`'s Enter belongs
+// to whatever reads the terminal next - with fzf in zoxide's own `zi`, that is
+// the picker - and a key typed after the picker's closing key belongs to the
+// prompt `zi` returns to. The type-ahead cases send their keys in ONE write, so
+// they reach the shell in one read and the order is the shell's to keep.
+
+namespace {
+
+void make_three(const scratch_home& home) {
+	for (const char* where : {"/work/alpha-proj", "/work/beta-proj", "/other"})
+		std::filesystem::create_directories(home.path() + where);
+}
+
+// Visits the three, `other` last, so `zi` opens on `dirs  1/3` from
+// `$HOME/other`. Answers the number of prompts painted so far.
+std::size_t visit_three(shell_on_a_pty& shell, const char* execution) {
+	std::size_t prompts = 1;
+	for (const char* where : {"work/alpha-proj", "work/beta-proj", "other"}) {
+		shell.type(std::string{"cd \"$HOME/"} + where + "\"\r");
+		++prompts;
+		EXPECT_TRUE(shell.wait_for(kPrompt, prompts))
+			<< mode_name(execution) << ": cd " << where << "; saw: " << shell.seen();
+	}
+	return prompts;
+}
+
+} // namespace
+
+TEST(UiPtyExecution, KeysTypedAheadOfZiGoToThePickerAndTheRestToThePromptInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		make_three(home);
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		(void)visit_three(shell, execution);
+
+		// `be` and Enter are the picker's; the echo is the prompt's, after.
+		shell.type("zi\rbe\recho \"kept=$((1+1))$PWD\"\r");
+		EXPECT_TRUE(shell.wait_for("kept=2" + home.path() + "/work/beta-proj"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of("not found"), 0u)
+			<< mode_name(execution) << ": a picker key ran at the prompt; saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, KeysAfterThePickersClosingKeyReachThePromptInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		make_three(home);
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		(void)visit_three(shell, execution);
+
+		shell.type("zi\r");
+		ASSERT_TRUE(shell.wait_for_uncoloured("dirs  1/3"))
+			<< mode_name(execution) << ": no list; saw: " << shell.seen();
+		shell.type("be\recho \"kept=$((1+1))$PWD\"\r");
+		EXPECT_TRUE(shell.wait_for("kept=2" + home.path() + "/work/beta-proj"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		// Never painted onto the picker's query line either.
+		EXPECT_EQ(shell.count_of_uncoloured("beta-projecho"), 0u)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+// A key bound to a shell function (#186) is the same hazard: the keys after it
+// in the same read are typed into the line the function's answer replaces.
+TEST(UiPtyExecution, KeysTypedAheadOfABoundFunctionLandAfterItsAnswerInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kBindRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type("\x14 more-$((2+3))\r");   // Ctrl-T, then the rest
+		EXPECT_TRUE(shell.wait_for("picked-2 more-5\r\n"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of("not found"), 0u) << mode_name(execution);
+	}
+}
+
+TEST(UiPtyExecution, ControlCInsideZiAnswers130AndLeavesTheDirectoryInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		make_three(home);
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		std::size_t prompts = visit_three(shell, execution);
+
+		shell.type("zi alp\r");
+		ASSERT_TRUE(shell.wait_for_uncoloured("dirs  1/1"))
+			<< mode_name(execution) << ": no list; saw: " << shell.seen();
+		shell.type("\x03");
+		++prompts;
+		ASSERT_TRUE(shell.wait_for(kPrompt, prompts))
+			<< mode_name(execution) << ": Ctrl-C did not end the list; saw: " << shell.seen();
+
+		shell.type("echo \"c=$((1+1)) st=$? $PWD\"\r");
+		EXPECT_TRUE(shell.wait_for("c=2 st=130 " + home.path() + "/other\r\n"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		++prompts;
+		ASSERT_TRUE(shell.wait_for(kPrompt, prompts)) << mode_name(execution);
+		// The editor holds the terminal at the prompt, and a command gets it back
+		// cooked.
+		struct termios editing{};
+		ASSERT_TRUE(shell.modes(editing)) << mode_name(execution);
+		EXPECT_FALSE(is_cooked(editing)) << mode_name(execution);
+		shell.type("stty -a | grep -q -- -icanon && echo \"raw=$((1+1))\" || echo \"cooked=$((1+1))\"\r");
+		EXPECT_TRUE(shell.wait_for("cooked=2\r\n"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, AResizeWhileZiIsOpenRepaintsAndThePickStillCdsInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		make_three(home);
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		std::size_t prompts = visit_three(shell, execution);
+
+		shell.type("zi\r");
+		ASSERT_TRUE(shell.wait_for_uncoloured("dirs  1/3"))
+			<< mode_name(execution) << ": no list; saw: " << shell.seen();
+		// A repaint at the new size: the header comes again.
+		shell.resize(50, 15);
+		EXPECT_TRUE(shell.wait_for_uncoloured("dirs  1/3", 2))
+			<< mode_name(execution) << ": no repaint on resize; saw: " << shell.seen();
+		shell.type("alp");
+		EXPECT_TRUE(shell.wait_for_uncoloured("dirs  1/1"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\r");
+		++prompts;
+		ASSERT_TRUE(shell.wait_for(kPrompt, prompts)) << mode_name(execution);
+		shell.type("echo \"at=$((1+1))$PWD\"\r");
+		EXPECT_TRUE(shell.wait_for("at=2" + home.path() + "/work/alpha-proj"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, APasteIntoCtrlRIsTheQueryAndNeverTheLineInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		shell.type("echo alpha-$((1+1)) one\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+		shell.type("echo beta-$((2+2)) two\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
+
+		// A newline in the paste is a space in the query: two words, any order.
+		shell.type("\x12");
+		ASSERT_TRUE(shell.wait_for("history · global")) << mode_name(execution);
+		shell.type("\x1b[200~one\nalp\x1b[201~");
+		EXPECT_TRUE(shell.wait_for_uncoloured("one alp"))
+			<< mode_name(execution) << ": the paste is not the query; saw: " << shell.seen();
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("alpha-2 one", 2))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << mode_name(execution);
+
+		// Esc leaves the line as it was - empty - whatever was pasted.
+		shell.type("\x12");
+		ASSERT_TRUE(shell.wait_for("history · global", 2)) << mode_name(execution);
+		shell.type("\x1b[200~beta\x1b[201~");
+		ASSERT_TRUE(shell.wait_for_uncoloured("1/1")) << mode_name(execution);
+		shell.type("\x1b");
+		// Past the lone Esc's disambiguation, so the next key is not Alt-e.
+		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("echo \"after=$((1+1))\"\r");
+		EXPECT_TRUE(shell.wait_for("after=2\r\n"))
+			<< mode_name(execution) << ": the paste reached the line; saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, APasteIntoZiNarrowsTheListInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		make_three(home);
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		std::size_t prompts = visit_three(shell, execution);
+
+		shell.type("zi\r");
+		ASSERT_TRUE(shell.wait_for_uncoloured("dirs  1/3"))
+			<< mode_name(execution) << ": no list; saw: " << shell.seen();
+		shell.type("\x1b[200~alp\x1b[201~");
+		EXPECT_TRUE(shell.wait_for_uncoloured("dirs  1/1"))
+			<< mode_name(execution) << ": the paste did not narrow; saw: " << shell.seen();
+		shell.type("\r");
+		++prompts;
+		ASSERT_TRUE(shell.wait_for(kPrompt, prompts)) << mode_name(execution);
+		shell.type("echo \"at=$((1+1))$PWD\"\r");
+		EXPECT_TRUE(shell.wait_for("at=2" + home.path() + "/work/alpha-proj"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 TEST(UiPty, LeshperImportZoxideMergesItsDatabaseOnceAndZUsesIt) {
 	const scratch_home home{kRc};
 	const std::string gamma = home.path() + "/proj/gamma";

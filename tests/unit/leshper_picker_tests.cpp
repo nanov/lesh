@@ -427,6 +427,41 @@ TEST(LeshperPicker, EndPickerDropsItAndItsLayer) {
 	EXPECT_EQ(s.keymaps.layers.size(), 1u);
 }
 
+// An end no picker key made - Ctrl-C, an accept from outside - still reaches the
+// host, so its snapshot does not outlive the picker (#251's review).
+TEST(LeshperPicker, EndPickerAsksTheHostItsClosingQuestion) {
+	vector_host door{{"echo hi"}};
+	state s = attached(door);
+	(void)press(s, ctrl_r);
+	ASSERT_FALSE(door.asked.empty());
+	ASSERT_FALSE(door.asked.back().closing);
+	end_picker(s);
+	ASSERT_FALSE(door.asked.empty());
+	EXPECT_TRUE(door.asked.back().closing);
+	EXPECT_FALSE(door.asked.back().accepted);
+	const std::size_t asked = door.asked.size();
+	end_picker(s);   // a closed picker asks nothing
+	EXPECT_EQ(door.asked.size(), asked);
+}
+
+// A bracketed paste while a picker is open edits the QUERY at its cursor, never
+// the hidden line (fish's and atuin's rule). A line break is a space - fish
+// 4.9.3 types a literal newline into its search field, which then matches
+// nothing - and the other control bytes go, as fish's `__fish_paste` drops them.
+TEST(LeshperPicker, APasteEditsTheQueryAndNeverTheBuffer) {
+	vector_host door{{"git status", "git log", "make"}};
+	state s = attached(door, "draft");
+	(void)press(s, ctrl_r);
+	ASSERT_TRUE(s.picker.active);
+	const generation before = s.gen;
+	(void)step(s, paste_event{"\r\ngit\r\nlo\tg\x01"});
+	EXPECT_EQ(text_of(s), "draft");
+	EXPECT_TRUE(s.gen == before) << "the paste reached the buffer";
+	EXPECT_EQ(s.picker.query, "draft git lo g");
+	EXPECT_EQ(s.picker.cursor, s.picker.query.size());
+	EXPECT_TRUE(s.picker.active);
+}
+
 // ===========================================================================
 // A picker the host opens for a command (`zi`, #251)
 // ===========================================================================

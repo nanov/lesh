@@ -1068,7 +1068,8 @@ renderer, with the query on the edit line and the buffer untouched until the
 picker closes. The query opens as the current line. Its words are split on
 spaces and every word must appear as a substring, in any order; a word with an
 uppercase letter is case-sensitive and the rest are not (fzf's per-word smart
-case, which atuin also follows). Up/Down and `<C-p>`/`<C-n>` move the selection;
+case, which atuin also follows). A paste types into the query at its cursor, a
+line break as a space. Up/Down and `<C-p>`/`<C-n>` move the selection;
 Enter puts the selection on the line and runs it, Tab and Right put it on the
 line to edit, Esc and `<C-g>` leave the line as it was. `<C-r>` again cycles
 the FILTER: global (the **Shared history** order, own first), session (this
@@ -1133,7 +1134,10 @@ to edit a directory onto. Esc and `<C-g>` leave the directory alone and answer
 end `zi` at once with "no match found" (zoxide's `--exit-0`). The list is a
 NESTED READ: the builtin waits inside its command while the loop draws the
 picker and reads keys, then gets the answer back from the host, never from
-the buffer. So `zi && make` makes in the picked directory. `directory_picker`
+the buffer. So `zi && make` makes in the picked directory. Keys typed ahead
+are read in order, as they would be from the terminal: the keys after `zi`'s
+Enter go to the list, as they go to fzf in zoxide's `zi`, and the keys after the
+key that closed it go to the prompt after `zi` returns. `directory_picker`
 is the same thing as a key, bound to nothing (`bind '<M-c>' directory_picker`):
 it keeps the line being typed and adds nothing to the history. With no terminal
 to draw on (`$(zi)`, a pipeline stage, a script) `zi` says so and answers 1.

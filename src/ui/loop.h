@@ -1155,6 +1155,9 @@ private:
 	// screen, and nothing left to diff against. What a bound function (#186) and
 	// a pick (#251) do before and after they draw over where the prompt was.
 	void erase_frame();
+	// The outer walk's events after the one being handled, moved onto the end
+	// of `into` and gone from the walk. Nothing when no outer walk is running.
+	void take_walk_tail(std::vector<leshper::event>& into);
 
 	// The user's `LESH_COLOR_*` over the default theme, re-read every repaint
 	// (#216). `names` is the registry's own style vector, whose index IS the id -
@@ -1394,6 +1397,20 @@ private:
 	// inner walk takes `_nested_events` and never the vector the outer one holds.
 	std::size_t _walk_depth = 0;
 	std::vector<leshper::event> _nested_events;
+	// Where the OUTER walk is in `_carried_events`: the index of the event it is
+	// handling. Read only while `_walk_depth` is up, by the two things that take
+	// the outer walk's remaining events away from it - a pick and a bound
+	// function (see `take_walk_tail`).
+	std::size_t _walk_at = 0;
+	// DECODED KEYS NO WALK HAS HANDLED YET, IN ORDER, for whatever reads the
+	// terminal next (#251's review) - the kernel's tty buffer, modelled one
+	// level up. A pick opens by taking the outer walk's remaining events here
+	// (the keys typed after `zi`'s Enter are the picker's, as they are fzf's in
+	// zoxide's `zi`), and its walk puts here whatever followed the picker's
+	// closing key (they are the prompt's, after `zi` returns). The first turn
+	// that reads the terminal - at a prompt, or a pick's - walks them before
+	// anything it reads, and a turn during an ordinary command leaves them be.
+	std::vector<leshper::event> _typeahead;
 	// A registry drain in progress; a nested turn leaves the queue to it.
 	bool _carrying_registry = false;
 	std::size_t _applied = 0;

@@ -59,8 +59,8 @@ void apply_edit(state& current, position from, position to, std::string_view wit
                 const position* cursor_after = nullptr);
 
 // Drops an open picker (#251) and the keymap layer it pushed, for a line that
-// ends while one is open - an accept or a Ctrl-C the host carried out. The
-// host's snapshot is the host's to drop; this is the editor's half.
+// ends while one is open - an accept or a Ctrl-C the host carried out - and
+// asks the host its `closing` question, so the snapshot goes with it.
 void end_picker(state& current);
 
 // One turn of the state machine (A-2).
