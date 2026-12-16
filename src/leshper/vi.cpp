@@ -312,6 +312,48 @@ std::int32_t vi_line_up(lesh_editor* e, const lesh_invocation* how, void*) {
 std::int32_t vi_line_down(lesh_editor* e, const lesh_invocation* how, void*) {
 	return move_repeated(e, LESH_MOTION_LINE_DOWN, count_of(how));
 }
+// Command mode's `k`/`j` (#253). zsh 5.9 binds them in `vicmd` to the same
+// `up-line-or-history` the arrows run; what differs is only that command mode
+// has no position past the end of a line, so a recalled entry lands ON its last
+// character - zsh's cursor after `k` onto `echo c` is 5, not 6. A move between
+// lines is `vi_line_up`'s exactly, column rule and all. Operator-pending keeps
+// `vi_line_up` (`dk` is a linewise motion, not a recall), and so does visual
+// mode, as in zsh.
+std::int32_t vi_line_or_history(lesh_editor* e, const lesh_invocation* how, std::int64_t older) {
+	for (std::int64_t count = count_of(how); count > 0; --count) {
+		const std::size_t at = cursor_now(e);
+		bool at_edge = false;
+		if (older > 0) {
+			at_edge = moved(e, at, LESH_MOTION_LINE_START) == 0;
+		} else {
+			std::size_t length = 0;
+			lesh_buffer_length(e, &length);
+			at_edge = moved(e, at, LESH_MOTION_LINE_END) >= length;
+		}
+		if (!at_edge) {
+			lesh_cursor_set(e, moved(e, at, older > 0 ? LESH_MOTION_LINE_UP : LESH_MOTION_LINE_DOWN));
+			continue;
+		}
+		std::int64_t went = 0;
+		const std::int32_t status = lesh_history_move(e, older, &went);
+		if (status == LESH_ERR_NOTFOUND)
+			return LESH_OK;   // no host, no history: the key does nothing
+		if (status != LESH_OK)
+			return status;
+		if (went == 0)
+			break;
+		const std::size_t end = cursor_now(e);
+		if (end > moved(e, end, LESH_MOTION_LINE_START))
+			lesh_cursor_set(e, moved(e, end, LESH_MOTION_PREV_CLUSTER));
+	}
+	return LESH_OK;
+}
+std::int32_t vi_up_line_or_history(lesh_editor* e, const lesh_invocation* how, void*) {
+	return vi_line_or_history(e, how, 1);
+}
+std::int32_t vi_down_line_or_history(lesh_editor* e, const lesh_invocation* how, void*) {
+	return vi_line_or_history(e, how, -1);
+}
 std::int32_t vi_first_nonblank(lesh_editor* e, const lesh_invocation*, void*) {
 	return simple_motion(e, LESH_MOTION_LINE_FIRST_NONBLANK);
 }
@@ -978,6 +1020,8 @@ constexpr entry actions[] = {
 	{"vi_forward_char", vi_forward_char},
 	{"vi_line_up", vi_line_up},
 	{"vi_line_down", vi_line_down},
+	{"vi_up_line_or_history", vi_up_line_or_history},
+	{"vi_down_line_or_history", vi_down_line_or_history},
 	{"vi_first_nonblank", vi_first_nonblank},
 	{"vi_word_next", vi_word_next},
 	{"vi_word_prev", vi_word_prev},

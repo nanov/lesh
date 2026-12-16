@@ -1395,6 +1395,91 @@ int32_t lesh_completion_candidate(lesh_editor* editor, size_t index, char* out,
 	return copy_out(one.text, out, capacity, length_out);
 }
 
+// --- History navigation, from the action side (#253) -----------------------
+
+int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out) {
+	LESH_EDITOR_HANDLE(editor);
+	if (moved_out != nullptr)
+		*moved_out = 0;
+	if (editor->registry == nullptr || editor->registry->host == nullptr)
+		return LESH_ERR_NOTFOUND;
+	if (by == 0)
+		return LESH_OK;
+
+	lesh::leshper::state& target = *editor->target;
+	lesh::leshper::history_walk& walk = target.walk;
+	lesh::leshper::host& door = *editor->registry->host;
+
+	// STILL WALKING, or the line was edited since the last move. An edit is any
+	// generation other than the one the last move left - an undo included - and
+	// any write this action staged before asking; a move earlier in THIS call is
+	// the one staged write that does not count.
+	const bool live = walk.active
+	                  && (editor->history_landed
+	                      || (walk.landed == target.gen && !editor->buffer_written));
+	if (!live) {
+		// Newer than the line being typed is nothing, in zsh and fish alike.
+		if (by < 0)
+			return LESH_OK;
+		walk.active = false;
+		walk.index = 0;
+	}
+
+	std::size_t index = walk.index;
+	lesh::leshper::history_entry found{};
+	bool have = false;
+	if (by > 0) {
+		// ONE QUESTION PER STEP, and each is an index into the walk the host
+		// holds - the first of a new walk is `fresh`, which is where the host
+		// takes its snapshot. A step past the oldest entry stops the count.
+		bool fresh = !live;
+		for (int64_t step = 0; step < by; ++step) {
+			const lesh::leshper::want_history asked{target.gen, index + 1, fresh};
+			lesh::leshper::history_entry answer{};
+			if (!door.carry_out(asked, answer))
+				break;
+			fresh = false;
+			++index;
+			found = answer;
+			have = true;
+		}
+		if (!have)
+			return LESH_OK;
+		if (!live) {
+			// THE DRAFT IS WHAT WAS STAGED, so a wrapper that edited first and
+			// then recalled gets its edit back on the way down.
+			walk.draft.assign(editor->staged);
+			walk.active = true;
+		}
+	} else {
+		const std::size_t back = static_cast<std::size_t>(-(by + 1)) + 1;
+		if (index == 0)
+			return LESH_OK;
+		index = back >= index ? 0 : index - back;
+		if (index > 0) {
+			if (!door.carry_out(lesh::leshper::want_history{target.gen, index, false}, found))
+				return LESH_ERR_NOTFOUND;
+			have = true;
+		}
+	}
+
+	// THE CURSOR GOES TO THE END, for an entry and for the draft alike: zsh 5.9
+	// and fish 4 both land there, and zsh puts a draft typed with the cursor in
+	// its middle back with the cursor at its end too.
+	const std::string_view text = have ? std::string_view{found.text, found.length}
+	                                   : std::string_view{walk.draft};
+	editor->staged.assign(text.data(), text.size());
+	editor->staged_cursor = editor->staged.size();
+	editor->buffer_written = true;
+	editor->cursor_written = true;
+	editor->history_landed = true;
+
+	if (moved_out != nullptr)
+		*moved_out = static_cast<int64_t>(index) - static_cast<int64_t>(walk.index);
+	walk.index = index;
+	return LESH_OK;
+}
+
 int32_t lesh_proposal_dismiss(lesh_editor* editor, uint32_t kind) {
 	LESH_EDITOR_HANDLE(editor);
 	// Requested, never performed - see the header. The loop reads this once the
@@ -1698,6 +1783,7 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	// used to be the reason this is a member lives in the host's own storage.
 	_handle.completion = lesh::leshper::completion_candidates{};
 	_handle.completion_ran = false;
+	_handle.history_landed = false;
 	_handle.outcome = static_cast<std::uint8_t>(loop_outcome::none);
 	_handle.exit_status = 0;
 	_handle.depth = 0;
@@ -1787,6 +1873,12 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 			position::from_byte_offset(snap_back(target.buffer.text(), _handle.staged_anchor)),
 			_handle.staged_selection_active);
 	}
+
+	// THE WALK'S STAMP (#253), after the commit so it is the generation the
+	// recall produced. A recall of the text already in the buffer changed
+	// nothing and bumped nothing, and the stamp is still right.
+	if (_handle.history_landed)
+		target.walk.landed = target.gen;
 
 	if (!_handle.pushed_input.empty())
 		target.pending.injected += _handle.pushed_input;

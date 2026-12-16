@@ -666,6 +666,14 @@ void keymap_registry::install_defaults() {
 	// kill wrote, which is the same table vi's `p` reads.
 	bind_notation(*emacs_map, "<C-y>", "yank");
 
+	// #253: zsh's emacs keymap binds the arrows AND `^P`/`^N` to
+	// `up-line-or-history` / `down-line-or-history` (verified against zsh 5.9's
+	// `bindkey -M emacs`); fish binds `ctrl-p`/`ctrl-n` to the same pair.
+	bind_notation(*emacs_map, "<Up>", "up_line_or_history");
+	bind_notation(*emacs_map, "<Down>", "down_line_or_history");
+	bind_notation(*emacs_map, "<C-p>", "up_line_or_history");
+	bind_notation(*emacs_map, "<C-n>", "down_line_or_history");
+
 	// --- vi_insert ---------------------------------------------------------
 	//
 	// The editing keys that work the same in every mode, plus F-40's indicator,
@@ -686,6 +694,9 @@ void keymap_registry::install_defaults() {
 	bind_notation(*insert_map, "<Left>", "backward_char");
 	bind_notation(*insert_map, "<Home>", "beginning_of_line");
 	bind_notation(*insert_map, "<Esc>", "vi_command_mode");
+	// #253: zsh's `viins` binds the arrows to `up-line-or-history` too.
+	bind_notation(*insert_map, "<Up>", "up_line_or_history");
+	bind_notation(*insert_map, "<Down>", "down_line_or_history");
 	// The same six as emacs (#140: "same four, same two"). Insert mode is where
 	// a suggestion is being typed into, so it is the mode the table matters most
 	// in - and the four emacs keys are what a vi user's fingers reach for there
@@ -757,6 +768,18 @@ void keymap_registry::install_defaults() {
 	bind_notation(*command_map, "w", "accept_suggestion_or_word_start_next");
 	bind_notation(*command_map, "e", "accept_suggestion_or_word_end_next");
 
+	// #253, the same AFTER-the-motions rebinding: in command mode `k`/`j` and
+	// the arrows are zsh's `up-line-or-history` (`bindkey -M vicmd k` in zsh
+	// 5.9), so a single-line buffer recalls history. Operator-pending keeps the
+	// motions - `dk` deletes two lines, it does not recall one - and visual mode
+	// binds them back below, as zsh's `visual` keymap does (`k` is `up-line`).
+	// `<C-r>` above stays `redo`: Ctrl-R as history search is #251's, and in
+	// zsh's `vicmd` it is `redo` too.
+	bind_notation(*command_map, "k", "vi_up_line_or_history");
+	bind_notation(*command_map, "j", "vi_down_line_or_history");
+	bind_notation(*command_map, "<Up>", "vi_up_line_or_history");
+	bind_notation(*command_map, "<Down>", "vi_down_line_or_history");
+
 	// --- vi_operator_pending: zle's `viopp` ---------------------------------
 	//
 	// OPAQUE, and that is the decision worth naming. Non-opaque would have let
@@ -804,6 +827,13 @@ void keymap_registry::install_defaults() {
 	bind_notation(*visual_map, "o", "vi_visual_swap_ends");
 	bind_notation(*visual_map, "v", "vi_visual_exit");
 	bind_notation(*visual_map, "<Esc>", "vi_visual_exit");
+	// #253: command mode's `k`/`j` recall history now, and a selection is not a
+	// thing to recall over - zsh's `visual` keymap binds all four to
+	// `up-line`/`down-line`.
+	bind_notation(*visual_map, "k", "vi_line_up");
+	bind_notation(*visual_map, "j", "vi_line_down");
+	bind_notation(*visual_map, "<Up>", "vi_line_up");
+	bind_notation(*visual_map, "<Down>", "vi_line_down");
 
 	// --- The two one-shot maps ----------------------------------------------
 	//

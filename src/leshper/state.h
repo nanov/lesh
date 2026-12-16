@@ -443,6 +443,30 @@ struct pending_input {
 
 // ---------------------------------------------------------------------------
 
+// Where Up/Down are in the history (#253): the editor's half of a walk whose
+// entries are the host's (`want_history`, effect.h).
+//
+// `active` from the first Up that found something until the line is EDITED or
+// ACCEPTED; `index` 0 is the draft, 1 the newest entry. `landed` is the
+// generation the last move left the buffer at, and an edit is any generation
+// that is not it - one comparison, no hook in every editing action. Walking back
+// down to the draft keeps the walk active, so a second Up reads the same held
+// snapshot instead of a newer one (#253's stable walk).
+struct history_walk {
+	bool active = false;
+	std::size_t index = 0;
+	std::string draft;
+	generation landed;
+
+	// A fresh line. Keeps the draft's capacity, so the next walk's first Up
+	// costs no heap for a line no longer than this one.
+	void end() noexcept {
+		active = false;
+		index = 0;
+		draft.clear();
+	}
+};
+
 // The one editor state (A-1).
 //
 // Explicit and whole: no editor state in globals. That is the thing zle got
@@ -476,6 +500,12 @@ struct state {
 	pager_state pager; // #138
 	generation gen;
 	undo_history undo;
+
+	// Up/Down's position in the history (#253). OUT OF `operator==` for
+	// `marks`'s reason: what an index means is the host's snapshot, which is
+	// environment, not input - the buffer a recall produced is compared, the
+	// walk that produced it is not.
+	history_walk walk;
 
 	// The one kill store (#99 answer 3, spec §6.5): emacs's kill ring and vi's
 	// unnamed register, keyed, with the unnamed key as the default.

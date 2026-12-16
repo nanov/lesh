@@ -182,6 +182,37 @@ struct want_completion {
 	}
 };
 
+// Ask the HOST for one entry of a history walk (#253; #168's skeleton named the
+// pair `want_history` / `history_entry`).
+//
+// THE EDITOR OWNS THE POSITION AND THE HOST OWNS THE SNAPSHOT. Which entry the
+// user is on, the line they were typing before the first Up (the draft), and
+// whether they have edited since are all editor state - a keystroke decides
+// each of them. What the entries ARE is the store's, and #253's owner decision
+// is that one walk reads ONE view of it: taken at the first Up, held until the
+// line is edited or accepted, so a sibling session's arrival never shifts the
+// next Up. So the question carries an INDEX into that held walk rather than a
+// direction: 1 is the newest entry, and `fresh` says "this is a new walk, take a
+// new snapshot". The skeleton wrote `{direction/prefix, generation}`; an index
+// is what lets the host stay a pure function of (snapshot, index), lets Down
+// re-read an entry it already produced without a second cursor, and keeps the
+// draft - which is buffer text - on the side that owns buffers. A prefix
+// (F-33's constrained navigation) is a field this grows when that ticket lands.
+//
+// SYNCHRONOUS, carried out where it is raised, for `want_completion`'s reason:
+// `lesh_history_move` stages the answer in the same ABI call. The generation
+// travels anyway so the pair stays droppable if it ever moves off the loop.
+struct want_history {
+	generation computed_against;
+	std::size_t index = 0;
+	bool fresh = false;
+
+	friend bool operator==(const want_history& a, const want_history& b) noexcept {
+		return a.computed_against == b.computed_against && a.index == b.index
+		       && a.fresh == b.fresh;
+	}
+};
+
 // Run a shell function with the terminal, mid-edit (#186).
 //
 // `bind -x KEY FUNCTION`'s whole effect. The editor knows nothing about shell
@@ -228,6 +259,7 @@ static_assert(std::is_trivially_copyable_v<recursive_edit_request>);
 static_assert(std::is_trivially_copyable_v<arm_timer>);
 static_assert(std::is_trivially_copyable_v<disarm_timer>);
 static_assert(std::is_trivially_copyable_v<want_completion>);
+static_assert(std::is_trivially_copyable_v<want_history>);
 
 // What one turn of the state machine emits (A-2).
 //

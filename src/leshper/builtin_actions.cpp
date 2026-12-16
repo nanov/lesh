@@ -567,6 +567,78 @@ int32_t complete_word(lesh_editor* editor, const lesh_invocation*, void*) {
 	return offer_completion(editor, &outcome);
 }
 
+// zsh's `up-line-or-history` / `down-line-or-history`, and fish's `up-or-search`
+// without the search (#253): inside a multi-line buffer the key moves between
+// lines, and only from the first line (last, for Down) does it step through
+// the history. A recalled entry lands with the cursor at its END, so Up on a
+// recalled multi-line entry walks up its lines before it walks on - zsh 5.9
+// does exactly that.
+//
+// A count repeats the whole decision, one step at a time; a walk that hits the
+// oldest entry stops the count rather than spinning on it.
+int32_t line_or_history(lesh_editor* editor, const lesh_invocation* how, int64_t older) {
+	int64_t count = 1;
+	if (how != nullptr && how->has_numeric_argument != 0 && how->numeric_argument > 1)
+		count = how->numeric_argument > 100000 ? 100000 : how->numeric_argument;
+	for (; count > 0; --count) {
+		size_t cursor = 0;
+		int32_t status = lesh_cursor_get(editor, &cursor);
+		if (status != LESH_OK)
+			return status;
+		size_t edge = 0;
+		bool at_edge = false;
+		if (older > 0) {
+			status = lesh_position_move(editor, cursor, LESH_MOTION_LINE_START, &edge);
+			at_edge = edge == 0;
+		} else {
+			size_t length = 0;
+			status = lesh_position_move(editor, cursor, LESH_MOTION_LINE_END, &edge);
+			if (status == LESH_OK)
+				status = lesh_buffer_length(editor, &length);
+			at_edge = edge >= length;
+		}
+		if (status != LESH_OK)
+			return status;
+		if (!at_edge) {
+			status = cursor_to(editor, older > 0 ? LESH_MOTION_LINE_UP : LESH_MOTION_LINE_DOWN);
+			if (status != LESH_OK)
+				return status;
+			continue;
+		}
+		int64_t moved = 0;
+		status = lesh_history_move(editor, older, &moved);
+		// No host is no history: the key does nothing, which is not an error.
+		if (status == LESH_ERR_NOTFOUND)
+			return LESH_OK;
+		if (status != LESH_OK)
+			return status;
+		if (moved == 0)
+			break;
+	}
+	return LESH_OK;
+}
+
+int32_t up_line_or_history(lesh_editor* editor, const lesh_invocation* how, void*) {
+	return line_or_history(editor, how, 1);
+}
+
+int32_t down_line_or_history(lesh_editor* editor, const lesh_invocation* how, void*) {
+	return line_or_history(editor, how, -1);
+}
+
+// The two halves alone, unbound by default: zsh's `up-history` and
+// `down-history`, readline's `previous-history` / `next-history`. For a user
+// who wants Up to skip the lines of a multi-line buffer.
+int32_t previous_history(lesh_editor* editor, const lesh_invocation*, void*) {
+	const int32_t status = lesh_history_move(editor, 1, nullptr);
+	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
+}
+
+int32_t next_history(lesh_editor* editor, const lesh_invocation*, void*) {
+	const int32_t status = lesh_history_move(editor, -1, nullptr);
+	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
+}
+
 int32_t undo_action(lesh_editor* editor, const lesh_invocation*, void*) {
 	return lesh_undo(editor);
 }
@@ -598,6 +670,12 @@ constexpr builtin builtins[] = {
 	{"forward_word", forward_word},
 	{"undo", undo_action},
 	{"redo", redo_action},
+	// #253's. The first two are what Up and Down are bound to; the second two
+	// are their history halves, bound to nothing.
+	{"up_line_or_history", up_line_or_history},
+	{"down_line_or_history", down_line_or_history},
+	{"previous_history", previous_history},
+	{"next_history", next_history},
 	// F-25's three, plus #149's. THE ACCEPTS ARE STILL BOUND TO NO KEY
 	// THEMSELVES, and that is unchanged by #140: what the default table binds is
 	// the five wrappers below, which compose these. A user who wants a key that
