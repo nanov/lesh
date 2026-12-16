@@ -49,9 +49,11 @@
 // "unambiguous" means. This file finds candidates and stops; the `complete_word`
 // action feeds them to the pager and commits.
 //
-// v2, RECORDED IN §6.9 AND DELIBERATELY ABSENT: a command index/registry done
-// properly, a cached command list refreshed at the boundary, per-command and option completion,
-// user completers through A-13, and `$VAR`-in-prefix expansion by a safe path.
+// v2, RECORDED IN §6.9 AND DELIBERATELY ABSENT: per-command and option
+// completion, user completers through A-13, and `$VAR`-in-prefix expansion by a
+// safe path. The cached command list §6.9 also recorded arrived with #249 as
+// `directory_cache` (`ui/directory_cache.h`): the `$PATH` directories and the
+// directories Tab lists, kept until a file watch says their entries changed.
 
 #include "ui/shell_knowledge.h"
 #include "leshper/state.h"
@@ -63,6 +65,8 @@
 #include <vector>
 
 namespace lesh::ui {
+
+class directory_cache;
 
 // ---------------------------------------------------------------------------
 // What a candidate is (#94's `Completer` contract, spoken in the pager's words)
@@ -196,6 +200,14 @@ public:
 	                         = posix_directory_reader()) noexcept
 		: _knowledge(knowledge), _directories(&directories) {}
 
+	// THE CACHED ONE (#249): every directory walk - the `$PATH` sweep and the
+	// path listing - goes through `cache` instead of a `directory_reader`, which
+	// is the real filesystem by definition (a watch needs one). BORROWED, and
+	// mutated from a const `complete`: the cache is the session's, on the loop's
+	// one thread, and what it changes is what it remembers, never an answer.
+	shell_completer(const shell_knowledge* knowledge, directory_cache& cache) noexcept
+		: _knowledge(knowledge), _directories(&posix_directory_reader()), _cache(&cache) {}
+
 	void complete(const completion_query& query, completion_result& into) const override;
 
 private:
@@ -209,8 +221,13 @@ private:
 	void gather_paths(std::string_view directory, std::string_view typed,
 	                  std::vector<candidate>& out) const;
 
+	void gather_cached_commands(std::string_view typed, std::vector<candidate>& out) const;
+	void gather_cached_paths(std::string_view where, std::string_view typed,
+	                         std::vector<candidate>& out) const;
+
 	const shell_knowledge* _knowledge;
 	const directory_reader* _directories;
+	directory_cache* _cache = nullptr;
 };
 
 // ---------------------------------------------------------------------------

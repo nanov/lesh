@@ -28,3 +28,9 @@ target_link_libraries(lesh_git_prompt_bench PRIVATE lesh_leshnici)
 # three sessions. Release numbers only.
 add_executable(lesh_history_share_bench history_share_bench.cpp)
 target_link_libraries(lesh_history_share_bench PRIVATE lesh_ui)
+
+# The directory cache's consumers, uncached and cached: the highlighter's
+# exists-check and Tab over the real `$PATH`, and Tab in a directory (#249).
+# Release numbers only.
+add_executable(lesh_completion_bench completion_bench.cpp)
+target_link_libraries(lesh_completion_bench PRIVATE lesh_ui)

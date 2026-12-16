@@ -1,5 +1,6 @@
 #include "ui/completion.h"
 
+#include "ui/directory_cache.h"
 #include "syntax/lexer.h"
 #include "syntax/token.h"
 
@@ -15,8 +16,9 @@
 
 // LOOK AT THE INCLUDES, the way `ui/reactors.cpp` asks you to.
 //
-// `syntax/` and `substrate/` and the POSIX headers the directory walk needs -
-// and NO `runtime/` header. THAT USED TO BE A LINK PROPERTY AND IS NOT ANY MORE
+// `syntax/` and `substrate/` (and `ui/directory_cache.h`, which is substrate's
+// file watch and POSIX) and the POSIX headers the directory walk needs - and NO
+// `runtime/` header. THAT USED TO BE A LINK PROPERTY AND IS NOT ANY MORE
 // (#168 Phase B): while this file was `src/leshper/complete.cpp`, the expander
 // lived in `lesh_runtime` and `lesh_leshper` did not link it, so an include that
 // reached for it would not have LINKED. This file is `lesh_ui`'s now, the one
@@ -501,14 +503,18 @@ void shell_completer::gather_commands(std::string_view typed, std::vector<candid
 	// the same readdir path completion is already doing and the same place a memo
 	// would go.
 	//
-	// MEMOIZED PER TAB AND NOT ACROSS TABS: the directories are visited once per
-	// call, and a `$PATH` element that appears twice is walked once. A cache that
-	// survived between Tabs is spec 6.9's recorded v2 ("per-thread cached copies
-	// of the command list - it changes rarely"), and it is deliberately not built
-	// here, because a stale one answers a question about a shell that no longer
-	// exists.
+	// MEMOIZED PER TAB AND NOT ACROSS TABS, on this path: the directories are
+	// visited once per call, and a `$PATH` element that appears twice is walked
+	// once. The cache that survives between Tabs - spec 6.9's recorded v2 - is
+	// `directory_cache` (#249), taken above when the completer was built with
+	// one; it cannot go stale because a file watch guards every listing it keeps,
+	// and this uncached walk is what an injected `directory_reader` still gets.
 	if (_knowledge == nullptr)
 		return;
+	if (_cache != nullptr) {
+		gather_cached_commands(typed, out);
+		return;
+	}
 	scratch.clear();
 	_knowledge->enumerate(name_domain::path_directory, scratch);
 	std::vector<directory_reader::entry> entries;
@@ -538,6 +544,10 @@ void shell_completer::gather_paths(std::string_view directory, std::string_view 
 	const std::string where = expand_tilde_for_listing(unquoted_directory);
 	if (where.empty() && !unquoted_directory.empty())
 		return;  // `~user/`, or a `$HOME` that is not set: nothing to walk
+	if (_cache != nullptr) {
+		gather_cached_paths(where, typed, out);
+		return;
+	}
 
 	std::vector<directory_reader::entry> entries;
 	if (!_directories->read(where, entries))
@@ -562,6 +572,58 @@ void shell_completer::gather_paths(std::string_view directory, std::string_view 
 			: one.executable                  ? leshper::pager_kind::executable
 			                                  : leshper::pager_kind::file;
 		add_candidate(one.name, kind, out);
+	}
+}
+
+// --- The cached walks (#249) ------------------------------------------------
+//
+// THE SAME RULES AS THE TWO ABOVE, over a sorted listing: a binary search finds
+// the prefix's rows instead of a scan comparing every entry, and an entry's kind
+// is `stat`ed only when its name has already matched - and then remembered.
+
+void shell_completer::gather_cached_commands(std::string_view typed,
+                                             std::vector<candidate>& out) const {
+	// The value, not the split: the cache compares it with the one its watch was
+	// built for, and that compare is how an assignment to `PATH` re-targets it.
+	std::string_view path;
+	if (!_knowledge->path(path))
+		return;
+	const std::size_t count = _cache->sync_path(path);
+	for (std::size_t i = 0; i < count; ++i) {
+		const directory_listing* listing = _cache->path_listing(i);
+		if (listing == nullptr)
+			continue;
+		const directory_listing::row* first = nullptr;
+		const directory_listing::row* last = nullptr;
+		listing->with_prefix(typed, first, last);
+		for (const directory_listing::row* one = first; one != last; ++one) {
+			const std::uint8_t kind = listing->kind_of(*one);
+			if ((kind & entry_directory) != 0 || (kind & entry_executable) == 0)
+				continue;
+			add_candidate(listing->name(*one), leshper::pager_kind::executable, out);
+		}
+	}
+}
+
+void shell_completer::gather_cached_paths(std::string_view where, std::string_view typed,
+                                          std::vector<candidate>& out) const {
+	const directory_listing* listing = _cache->listing(where);
+	if (listing == nullptr)
+		return;
+	const bool wants_hidden = !typed.empty() && typed.front() == '.';
+	const directory_listing::row* first = nullptr;
+	const directory_listing::row* last = nullptr;
+	listing->with_prefix(typed, first, last);
+	for (const directory_listing::row* one = first; one != last; ++one) {
+		const std::string_view name = listing->name(*one);
+		if (!wants_hidden && name.front() == '.')
+			continue;
+		const std::uint8_t kind = listing->kind_of(*one);
+		const leshper::pager_kind as = (kind & entry_directory) != 0 ? leshper::pager_kind::directory
+			: (kind & entry_symlink) != 0                           ? leshper::pager_kind::symlink
+			: (kind & entry_executable) != 0                        ? leshper::pager_kind::executable
+			                                                        : leshper::pager_kind::file;
+		add_candidate(name, as, out);
 	}
 }
 

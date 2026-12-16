@@ -5,6 +5,7 @@
 #include "leshper/registry.h"
 #include "ui/completion.h"
 #include "ui/consoles.h"
+#include "ui/directory_cache.h"
 #include "ui/editor_host.h"
 #include "ui/history/store.h"
 #include "ui/loop.h"
@@ -339,6 +340,12 @@ private:
 	// every read. One flag, so the two cannot be talking about different windows.
 	shell_executing_flag _executing;
 	shell_state_knowledge _knowledge;
+	// THE DIRECTORY CACHE (#249): the `$PATH` directories and the directories
+	// Tab lists, each kept until a file watch says its entries changed. The
+	// completer's walks and the highlighter's "is `gi` a command" both read
+	// through it, so it is declared before both. `refresh_prompt` - the end of
+	// every command this session runs - is its command boundary.
+	directory_cache _directories;
 	// --- The completer, and the one door the editor has ----------------------
 
 	// THE SAME ADAPTER THE HIGHLIGHTER'S TOKENS READ THROUGH (#139, direct since
@@ -479,12 +486,13 @@ session::session(runtime::shell_state& state, buffer_pool& pool,
 	  _providers(providers),
 	  _executor(pool, state),
 	  _knowledge(state, &_executing),
-	  _completer(&_knowledge),
+	  _completer(&_knowledge, _directories),
 	  // #94's `Completer` override point, filled (#139). The bundle's field wins
 	  // when a caller supplied one - which is what makes it an override point and
 	  // not a hard-wired provider - and the session's own trio is the default.
 	  _host(&_knowledge,
-	        providers.completion != nullptr ? providers.completion : &_completer),
+	        providers.completion != nullptr ? providers.completion : &_completer,
+	        &_directories),
 	  _autosuggester(providers.history),
 	  _loop(loop_fds{in, out}, options_for(providers, true)),
 	  _cooperation(_loop) {
@@ -763,6 +771,17 @@ void session::refresh_prompt() {
 	// That means "one caller at a time and no locking", and this is the other
 	// moment the loop is provably not a caller - the same window
 	// `_loop.options()` is written in, one line down, and has been since #129.
+	//
+	// AND THE DIRECTORY CACHE'S COMMAND BOUNDARY (#249). Every way a command runs
+	// here - `execute`, `port_call`, `run_function`, the rc - ends in this call,
+	// so this is where an entry's kept kind goes stale: a `chmod +x` the command
+	// just ran is seen by the next highlight and the next Tab.
+	_directories.command_boundary();
+	// And the cold `$PATH` read, here rather than on the next keystroke. The
+	// STATE's variable and not `_knowledge`'s: this runs inside `execute`, where
+	// the adapter's ADR-0011 tripwire is raised.
+	if (std::string_view path; _state.lookup(std::string_view{"PATH"}, path))
+		_directories.warm_path(path);
 	fill_prompt_facts();
 	_prompt_engine.render_full(_prompt_facts.view());
 

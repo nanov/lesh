@@ -1,0 +1,192 @@
+// The directory cache's two consumers, uncached and cached (#249): the
+// highlighter's "is this a command" over the real `$PATH`, Tab on a command
+// prefix over the same, and Tab in a directory. Timings are only meaningful in
+// release.
+//
+//   lesh_completion_bench                                   every case, ns per call
+//   lesh_completion_bench classify <name> <n> uncached|cached
+//   lesh_completion_bench tab <prefix> <n> uncached|cached
+//   lesh_completion_bench list <dir> <prefix> <n> uncached|cached
+//
+// The three single-case forms run one case `n` times and nothing else, so
+// `/usr/bin/time -l` around two values of `n` gives instructions retired per
+// call. `$PATH` is the process environment's - this machine's real one.
+
+#include "ui/completion.h"
+#include "ui/directory_cache.h"
+#include "ui/editor_host.h"
+#include "ui/shell_knowledge.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using lesh::ui::completion_query;
+using lesh::ui::completion_result;
+using lesh::ui::directory_cache;
+using lesh::ui::name_domain;
+using lesh::ui::shell_completer;
+using lesh::ui::shell_knowledge;
+
+namespace {
+
+// The process's `$PATH`, answered both ways the completer asks: the value (the
+// cached walk) and POSIX's split of it (the uncached one), as the real adapter
+// answers them. No tables - every name goes to the `$PATH` half.
+class environment_path final : public shell_knowledge {
+public:
+	[[nodiscard]] lesh::ui::command_kind classify(std::string_view) const override {
+		return lesh::ui::command_kind::unknown;
+	}
+	[[nodiscard]] bool path(std::string_view& out) const override {
+		const char* value = std::getenv("PATH");
+		if (value == nullptr)
+			return false;
+		out = value;
+		return true;
+	}
+	void enumerate(name_domain which, std::vector<std::string>& into) const override {
+		std::string_view value;
+		if (which != name_domain::path_directory || !path(value))
+			return;
+		for (std::size_t at = 0;;) {
+			const std::size_t colon = value.find(':', at);
+			const std::string_view element = colon == std::string_view::npos
+				? value.substr(at)
+				: value.substr(at, colon - at);
+			into.emplace_back(element.empty() ? std::string_view{"."} : element);
+			if (colon == std::string_view::npos)
+				break;
+			at = colon + 1;
+		}
+	}
+};
+
+std::int64_t now_ns() {
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(
+		       std::chrono::steady_clock::now().time_since_epoch())
+		.count();
+}
+
+template <typename F>
+double ns_per(std::size_t n, F&& body) {
+	const std::int64_t start = now_ns();
+	for (std::size_t i = 0; i < n; ++i)
+		body();
+	return static_cast<double>(now_ns() - start) / static_cast<double>(n);
+}
+
+const environment_path g_shell;
+
+struct runner {
+	directory_cache cache;
+	std::optional<shell_completer> completer;
+	completion_result result;
+	std::size_t found = 0;
+
+	explicit runner(bool cached) {
+		if (cached)
+			completer.emplace(&g_shell, cache);
+		else
+			completer.emplace(&g_shell);
+	}
+
+	void classify(std::string_view name, bool cached) {
+		found += lesh::ui::classify_command_name(g_shell, name, cached ? &cache : nullptr)
+		                 == lesh::ui::command_kind::external
+		             ? 1
+		             : 0;
+	}
+	void complete(std::string_view line) {
+		completer->complete(completion_query{line, line.size()}, result);
+		found += result.candidates.size();
+	}
+};
+
+void report(const char* what, bool cached, double ns, const runner& r, std::size_t n) {
+	std::printf("%-34s %-8s %12.0f ns/call  (reads/call=%.2f, answers=%zu)\n", what,
+	            cached ? "cached" : "uncached", ns,
+	            static_cast<double>(r.cache.reads()) / static_cast<double>(n), r.found / n);
+}
+
+int all() {
+	for (const bool cached : {false, true}) {
+		for (const char* name : {"gi", "git", "ls", "zzz-not-a-command"}) {
+			runner r{cached};
+			r.classify(name, cached);  // warm
+			r.found = 0;
+			const std::size_t n = cached ? 200000 : 20000;
+			const double ns = ns_per(n, [&] { r.classify(name, cached); });
+			std::string label = std::string{"highlight exists-check `"} + name + "`";
+			report(label.c_str(), cached, ns, r, n);
+		}
+	}
+	{
+		// The session's command boundary: the cold read once, then what every
+		// later boundary costs when nothing on `$PATH` changed.
+		std::string_view path;
+		(void)g_shell.path(path);
+		directory_cache cache;
+		const double cold = ns_per(1, [&] { cache.warm_path(path); });
+		const double idle = ns_per(100000, [&] {
+			cache.command_boundary();
+			cache.warm_path(path);
+		});
+		std::printf("%-34s %-8s %12.0f ns (cold)  %8.0f ns (nothing changed)\n",
+		            "command-boundary warm_path", "cached", cold, idle);
+	}
+	for (const bool cached : {false, true}) {
+		for (const char* prefix : {"gi", "l", ""}) {
+			runner r{cached};
+			r.complete(prefix);
+			r.found = 0;
+			const std::size_t n = cached ? 2000 : 50;
+			const double ns = ns_per(n, [&] { r.complete(prefix); });
+			std::string label = std::string{"Tab on command `"} + prefix + "`";
+			report(label.c_str(), cached, ns, r, n);
+		}
+	}
+	return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+	if (argc == 1)
+		return all();
+	const std::string_view mode = argv[1];
+	if (mode == "classify" && argc == 5) {
+		const bool cached = std::strcmp(argv[4], "cached") == 0;
+		runner r{cached};
+		const std::size_t n = std::strtoull(argv[3], nullptr, 10);
+		const double ns = ns_per(n, [&] { r.classify(argv[2], cached); });
+		report("highlight exists-check", cached, ns, r, n);
+		return 0;
+	}
+	if (mode == "tab" && argc == 5) {
+		const bool cached = std::strcmp(argv[4], "cached") == 0;
+		runner r{cached};
+		const std::size_t n = std::strtoull(argv[3], nullptr, 10);
+		const double ns = ns_per(n, [&] { r.complete(argv[2]); });
+		report("Tab on command prefix", cached, ns, r, n);
+		return 0;
+	}
+	if (mode == "list" && argc == 6) {
+		const bool cached = std::strcmp(argv[5], "cached") == 0;
+		runner r{cached};
+		const std::string line = std::string{"ls "} + argv[2] + "/" + argv[3];
+		const std::size_t n = std::strtoull(argv[4], nullptr, 10);
+		const double ns = ns_per(n, [&] { r.complete(line); });
+		report("Tab in a directory", cached, ns, r, n);
+		return 0;
+	}
+	std::fprintf(stderr,
+	             "usage: lesh_completion_bench [classify <name> <n> | tab <prefix> <n> | "
+	             "list <dir> <prefix> <n>] uncached|cached\n");
+	return 2;
+}

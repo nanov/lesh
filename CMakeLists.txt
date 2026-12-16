@@ -388,6 +388,8 @@ set_source_files_properties(src/fiber/minicoro.cpp PROPERTIES COMPILE_OPTIONS "-
 add_library(lesh_ui STATIC
 	src/ui/completion.cpp
 	src/ui/completion.h
+	src/ui/directory_cache.cpp
+	src/ui/directory_cache.h
 	src/ui/consoles.cpp
 	src/ui/consoles.h
 	src/ui/editor_host.cpp
@@ -567,6 +569,7 @@ add_executable(lesh_tests
 	tests/unit/ui_command_kind_tests.cpp
 	tests/unit/ui_knowledge_tests.cpp
 	tests/unit/ui_completion_tests.cpp
+	tests/unit/ui_directory_cache_tests.cpp
 	tests/unit/invocation_tests.cpp
 	tests/unit/measure_tests.cpp
 	tests/unit/options_tests.cpp
