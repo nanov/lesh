@@ -7,6 +7,7 @@
 #include "ui/consoles.h"
 #include "ui/directory_cache.h"
 #include "ui/editor_host.h"
+#include "ui/history/directories.h"
 #include "ui/history/store.h"
 #include "ui/loop.h"
 #include "ui/prompt/prompt.h"
@@ -24,8 +25,14 @@
 #include "substrate/log.h"
 #include "syntax/parser.h"
 
+#include <sys/stat.h>
+
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <iterator>
+#include <span>
 #include <fstream>
 #include <cstdint>
 #include <cstdlib>
@@ -175,6 +182,118 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// The visited directories, from the other side of the boundary (#251)
+// ---------------------------------------------------------------------------
+
+[[nodiscard]] std::uint64_t unix_seconds() noexcept {
+	return static_cast<std::uint64_t>(std::time(nullptr));
+}
+
+// `z`'s and `leshper import zoxide`'s door onto the session's directory store:
+// the fourth console, verb for verb over `history::directory_store`. Every call
+// arrives inside a builtin, so the shell's variables (`$HOME`, `$_ZO_DATA_DIR`,
+// `$XDG_DATA_HOME`) are read here, in the window where the shell owns them.
+class directory_console_impl final : public runtime::directory_console {
+public:
+	directory_console_impl(history::directory_store& store, runtime::shell_state& state) noexcept
+		: _store(&store), _state(&state) {}
+
+	outcome best(std::span<const std::string_view> words, std::string_view exclude,
+	             std::string& out) override {
+		history::directory_query question;
+		question.words = words;
+		question.now = unix_seconds();
+		switch (_store->best(question, exclude, out)) {
+		case history::jump_outcome::found:
+			return outcome::found;
+		case history::jump_outcome::only_excluded:
+			return outcome::only_excluded;
+		case history::jump_outcome::no_match:
+			break;
+		}
+		return outcome::no_match;
+	}
+
+	void list(std::span<const std::string_view> words, std::string& out) override {
+		history::directory_query question;
+		question.words = words;
+		question.now = unix_seconds();
+		char score[32];
+		_store->query(question, [&](std::string_view path, double value) {
+			// zoxide's `DirDisplay::with_score`: `{score:>6.1}`, clamped.
+			const int n = std::snprintf(score, sizeof(score), "%6.1f ",
+			                            std::clamp(value, 0.0, 9999.0));
+			out.append(score, static_cast<std::size_t>(n));
+			out.append(path);
+			out.push_back('\n');
+			return true;
+		});
+	}
+
+	bool import_zoxide(std::string_view path, std::string& line) override {
+		std::vector<std::string> candidates;
+		if (!path.empty()) {
+			// A directory is zoxide's data directory; anything else is the file.
+			struct ::stat st{};
+			const std::string given{path};
+			if (::stat(given.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+				candidates = {given + "/db.txt", given + "/db.zo"};
+			else
+				candidates = {given};
+		} else {
+			candidates = history::zoxide_database_candidates(variable("_ZO_DATA_DIR"),
+			                                                 variable("XDG_DATA_HOME"),
+			                                                 variable("HOME"));
+		}
+
+		std::string file;
+		std::string bytes;
+		for (const std::string& candidate : candidates) {
+			std::ifstream in{candidate, std::ios::binary};
+			if (!in)
+				continue;
+			bytes.assign(std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{});
+			file = candidate;
+			break;
+		}
+		if (file.empty()) {
+			line = candidates.empty() ? "no zoxide database found"
+			                          : "no zoxide database found (looked for " + candidates.front()
+			                                + (candidates.size() > 1 ? " and others)" : ")");
+			return false;
+		}
+
+		std::vector<history::imported_directory> rows;
+		std::size_t unreadable = 0;
+		if (file.ends_with(".zo")) {
+			if (!history::parse_zoxide_binary(
+				    std::as_bytes(std::span<const char>{bytes.data(), bytes.size()}), rows)) {
+				line = file + ": not a zoxide database this lesh can read (db.zo version 3)";
+				return false;
+			}
+		} else {
+			history::parse_zoxide_text(bytes, rows, unreadable);
+		}
+
+		const history::directory_import_report report = _store->import(rows, variable("HOME"));
+		line = "zoxide: " + std::to_string(report.read + unreadable) + " directories from " + file
+		       + ": " + std::to_string(report.added) + " new, " + std::to_string(report.raised)
+		       + " raised, " + std::to_string(report.unchanged) + " unchanged, "
+		       + std::to_string(report.skipped + unreadable) + " skipped";
+		return true;
+	}
+
+private:
+	[[nodiscard]] std::string_view variable(std::string_view name) const {
+		std::string_view value;
+		return _state->lookup(name, value) ? value : std::string_view{};
+	}
+
+	history::directory_store* _store;
+	runtime::shell_state* _state;
+};
+
+// ---------------------------------------------------------------------------
 // The facts a prompt is a function of
 // ---------------------------------------------------------------------------
 
@@ -302,6 +421,9 @@ private:
 	void fill_prompt_facts();
 	void reconcile_prompt_timer();
 	void source_rc(std::string_view path);
+	// Scores a visit when the logical `$PWD` is not the one the last boundary
+	// saw (#251).
+	void note_working_directory();
 
 	// The composer's door to `shell_state`, for the `env` module. A trampoline
 	// because `prompt::state` carries a C function pointer and a context - it is
@@ -405,6 +527,13 @@ private:
 	loop_cooperation _cooperation;
 	std::optional<leshper_binding_console> _console;
 	std::optional<prompt_console_impl> _prompt_console;
+	// `z`'s door (#251); empty when the bundle has no directory store.
+	std::optional<directory_console_impl> _directory_console;
+	// The logical `$PWD` the last command boundary saw - zoxide's
+	// `__zoxide_oldpwd`. Seeded by the first boundary, which scores nothing: the
+	// directory a shell starts in is not a visit, as it is not to zoxide's hook.
+	std::string _visited_pwd;
+	bool _visited_seeded = false;
 
 	bool _cancelled = false;
 	// Scratch for the accept action, and scratch for the prompt. Members so
@@ -559,6 +688,12 @@ session::session(runtime::shell_state& state, buffer_pool& pool,
 	// route (#157) - see the class above.
 	_state.set_prompt_console(&*_prompt_console);
 
+	// And the visited directories' (#251), which `z` reaches and nothing else.
+	if (providers.directories != nullptr) {
+		_directory_console.emplace(*providers.directories, _state);
+		_state.set_directory_console(&*_directory_console);
+	}
+
 	// And the editor's (#186): `$BUFFER` and friends, answered by the loop's
 	// console - open only while a `bind -x` function runs, so every other read
 	// of them in this shell is unset and every other write is "not editing".
@@ -649,6 +784,7 @@ session::~session() {
 	_state.set_prompt_console(nullptr);
 	// And the editor's, before the loop that owns it goes.
 	_state.set_editor_console(nullptr);
+	_state.set_directory_console(nullptr);
 	// And the host (#208), by the same rule and with the same sentence - except
 	// that here "nothing" is an object rather than a null, because a command
 	// boundary happens in every shell and "nobody is waiting for it" is a
@@ -781,6 +917,10 @@ void session::refresh_prompt() {
 	// so this is where an entry's kept kind goes stale: a `chmod +x` the command
 	// just ran is seen by the next highlight and the next Tab.
 	_directories.command_boundary();
+	// AND THE VISIT (#251), at the same boundary for the same reason: a `cd`,
+	// a `z`, a sourced script that moved, a bound function that moved - every
+	// way the shell's directory changes ends here.
+	note_working_directory();
 	// And the cold `$PATH` read, here rather than on the next keystroke. The
 	// STATE's variable and not `_knowledge`'s: this runs inside `execute`, where
 	// the adapter's ADR-0011 tripwire is raised.
@@ -836,6 +976,30 @@ void session::refresh_prompt() {
 	}
 
 	reconcile_prompt_timer();
+}
+
+void session::note_working_directory() {
+	// zoxide's `--hook pwd` as bash and every POSIX shell run it: at the prompt,
+	// compare `$PWD` with the last one seen and add it if it moved. One lookup
+	// and one compare when nothing moved; `visit`'s own cost when something did.
+	// zsh's `chpwd` variant would also score the directories a single line
+	// passed THROUGH (`cd a; cd b`) - the boundary sees where it ended.
+	if (_providers.directories == nullptr)
+		return;
+	std::string_view pwd;
+	if (!_state.lookup(std::string_view{"PWD"}, pwd) || pwd.empty())
+		return;
+	if (_visited_seeded && pwd == _visited_pwd)
+		return;
+	const bool first = !_visited_seeded;
+	_visited_pwd.assign(pwd);
+	_visited_seeded = true;
+	if (first)
+		return;
+	std::string_view home;
+	if (!_state.lookup(std::string_view{"HOME"}, home))
+		home = {};
+	_providers.directories->visit(_visited_pwd, unix_seconds(), home);
 }
 
 void session::reconcile_prompt_timer() {
@@ -1246,12 +1410,22 @@ int run_interactive_shell(runtime::shell_state& state, buffer_pool& pool,
 	// from here on. The class stays in the tree, compiling and tested, as the
 	// historical implementation (ADR-0010 §Placement).
 	std::optional<history::store> own_history;
+	// AND THE VISITED DIRECTORIES (#251), on the same terms and in the same data
+	// directory: built only when the caller left the history to this function
+	// (so a test that injects a history never writes `directories.log` either),
+	// and only when there is a directory to keep it in.
+	std::optional<history::directory_store> own_directories;
 	const vector_history_source empty_history;
 	provider_bundle providers = given;
 	if (providers.history == nullptr && providers.recorder == nullptr) {
 		if (const std::optional<std::string> dir = history::store::default_data_directory()) {
 			own_history.emplace();
 			(void)own_history->open(*dir);
+			if (providers.directories == nullptr) {
+				own_directories.emplace();
+				(void)own_directories->open(*dir);
+				providers.directories = &*own_directories;
+			}
 		}
 		// ONE OBJECT, TWO VERBS: the read side is the `history_source` it already
 		// is, and the write side is the same pointer under the other name.

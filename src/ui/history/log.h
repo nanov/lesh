@@ -52,6 +52,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <vector>
 
 namespace lesh::ui::history {
 
@@ -149,6 +150,74 @@ struct log_scan {
 	// A crash during an append leaves exactly this and nothing else.
 	std::size_t tail_bytes = 0;
 };
+
+// ---------------------------------------------------------------------------
+// The framing on its own (#251)
+// ---------------------------------------------------------------------------
+//
+// THE SAME FRAME CARRIES A SECOND FILE: the directory store's
+// `directories.log` (`directories.h`) is an append log shared live between
+// terminals exactly as this one is, so it takes the frame, the CRC and the
+// resyncing walk from here rather than growing a format of its own. What
+// differs is only the payload, which is why these three take bytes and a
+// version and know nothing of `record`.
+
+// Is there a frame at `offset`, and if so how long is its payload and what
+// version does it claim? The ONE predicate both the walk and its resync ask.
+// A zero length is never a frame (nine zero bytes validate themselves).
+[[nodiscard]] bool frame_at(std::span<const std::byte> bytes, std::size_t offset,
+                            std::size_t& length, std::uint8_t& version) noexcept;
+
+// Appends one frame - header, then `payload` - to `out`, for a writer that
+// batches several into one `write` (the directory store's import and its
+// compaction). `payload` must fit a `u32` length.
+void encode_frame(std::vector<std::byte>& out, std::span<const std::byte> payload,
+                  std::uint8_t version);
+
+// What a sink says about one CRC-checked frame.
+enum class frame_verdict : std::uint8_t {
+	// A frame, used.
+	taken,
+	// A frame of a version the sink does not read: walked over by its length.
+	skipped,
+	// The CRC agreed and the payload is not one: NOT a boundary, so the walk
+	// resyncs from the next byte as it would for a CRC mismatch.
+	not_a_frame,
+};
+
+// The walk `for_each` below is, over raw payloads: `sink(version, payload)`
+// answers a `frame_verdict` per CRC-checked frame, in file order. A template so
+// the directory store's tail read - which runs at a visit - costs no
+// `std::function` and no allocation. The torn-tail, resync and unknown-version
+// rules are `for_each`'s, documented there.
+template <typename Sink>
+log_scan for_each_frame(std::span<const std::byte> bytes, Sink&& sink) {
+	log_scan result;
+	std::size_t offset = 0;
+	std::size_t after_last_frame = 0;
+	while (offset < bytes.size()) {
+		std::size_t length = 0;
+		std::uint8_t version = 0;
+		if (frame_at(bytes, offset, length, version)) {
+			const frame_verdict verdict =
+				sink(version, bytes.subspan(offset + k_frame_header_bytes, length));
+			if (verdict != frame_verdict::not_a_frame) {
+				if (verdict == frame_verdict::taken)
+					++result.frames;
+				else
+					++result.skipped_frames;
+				offset += k_frame_header_bytes + length;
+				after_last_frame = offset;
+				continue;
+			}
+		}
+		// RESYNC, one byte at a time, and framing-only (see `for_each`).
+		++offset;
+		++result.discarded_bytes;
+	}
+	result.tail_bytes = bytes.size() - after_last_frame;
+	return result;
+}
 
 // Walks `bytes` and calls `sink` once per good frame, in file order (which is
 // APPEND ORDER, oldest first - the opposite of Tier 1's, because a log grows at

@@ -2367,6 +2367,59 @@ constexpr leshper_verb kLeshperVerbs[] = {
 	{"reset-prompt", ""},
 };
 
+// `leshper import SOURCE [PATH]` (#251): another tool's data merged into
+// lesh's own, idempotently. Not an editor verb - it works at any prompt, not
+// only inside a bound function - so it is dispatched before the editing check,
+// and each SOURCE is one row naming the function that reads it: a second
+// source is a row and a function, never a new parse.
+builtin_result operational_failure() {
+	return {1, control_flow::normal, 1, failure_kind::operational};
+}
+
+builtin_result import_zoxide(shell_state& state, const char* path) {
+	directory_console* const directories = state.directories();
+	if (directories == nullptr) {
+		report("leshper: import zoxide: no directory store in this shell");
+		return operational_failure();
+	}
+	std::string line;
+	if (!directories->import_zoxide(path != nullptr ? std::string_view{path} : std::string_view{},
+	                                line)) {
+		report("leshper: import zoxide: %s", line.c_str());
+		return operational_failure();
+	}
+	std::printf("%s\n", line.c_str());
+	return {0};
+}
+
+struct leshper_import_source {
+	std::string_view source;
+	// The operand after SOURCE, or null.
+	builtin_result (*run)(shell_state&, const char* path);
+};
+
+constexpr leshper_import_source kLeshperImports[] = {
+	{"zoxide", &import_zoxide},
+};
+
+builtin_result leshper_import(shell_state& state, char** operands) {
+	if (operands[0] == nullptr) {
+		report("leshper: import: missing source (zoxide)");
+		return {2};
+	}
+	if (operands[1] != nullptr && operands[2] != nullptr) {
+		report("leshper: import: too many operands");
+		return {2};
+	}
+	const std::string_view source{operands[0]};
+	for (const leshper_import_source& row : kLeshperImports)
+		if (row.source == source)
+			return row.run(state, operands[1]);
+	report("leshper: import: %.*s: no such source", static_cast<int>(source.size()),
+	       source.data());
+	return {2};
+}
+
 // No options beyond `--`: a zero-row spec, `help`'s shape, so `leshper -x` is
 // the usage error every other builtin gives for an option it does not know.
 struct leshper_opts {};
@@ -2381,9 +2434,11 @@ builtin_result builtin_leshper(shell_state& state, char** argv) {
 	// THE COMMAND LINE FIRST, `bind`'s order: a wrong command line is wrong in
 	// every shell, editing or not.
 	if (at[0] == nullptr) {
-		report("leshper: missing verb (accept-line or reset-prompt)");
+		report("leshper: missing verb (accept-line, reset-prompt or import)");
 		return {2};
 	}
+	if (std::string_view{at[0]} == "import")
+		return leshper_import(state, at + 1);
 	if (at[1] != nullptr) {
 		report("leshper: too many operands");
 		return {2};
@@ -2985,6 +3040,9 @@ prompt_console::~prompt_console() = default;
 // And the editor's (#186): the third console, with the one question about names
 // that has to be answered before anything reaches it.
 editor_console::~editor_console() = default;
+
+// And the visited directories' (#251).
+directory_console::~directory_console() = default;
 
 bool editor_console::variable_named(std::string_view name, variable& out) noexcept {
 	// By length first: this runs on every variable read and write of an

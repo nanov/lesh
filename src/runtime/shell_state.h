@@ -50,6 +50,8 @@ class binding_console;
 class prompt_console;
 // And the editor's (#186): the line being edited, as `$BUFFER` and friends.
 class editor_console;
+// #251's: see runtime/builtins.h.
+class directory_console;
 // And the third thing installed on those terms (#165): one row of the extension
 // builtin table leshnici hands the runtime at startup. Declared in
 // runtime/builtins.h, where `builtin_result` is, and only NAMED here - the span
@@ -769,6 +771,13 @@ public:
 	}
 	[[nodiscard]] editor_console* editor() const noexcept { return _editor_console; }
 
+	// The visited-directory store `z` asks (#251), or null when there is no
+	// interactive host. Installed and taken away like the three consoles above.
+	void set_directory_console(directory_console* console) noexcept {
+		_directory_console = console;
+	}
+	[[nodiscard]] directory_console* directories() const noexcept { return _directory_console; }
+
 	// --- cooperation (#199, step 1a of #145) -----------------------------------
 	//
 	// WHOEVER IS HOSTING THIS SHELL, and the third thing installed on the consoles'
@@ -909,6 +918,8 @@ private:
 	// Non-owning; see set_editor_console. Null in every non-interactive shell,
 	// where the four names it answers are ordinary variables.
 	editor_console* _editor_console = nullptr;
+	// Non-owning; see set_directory_console. Null in every non-interactive shell.
+	directory_console* _directory_console = nullptr;
 	// Non-owning; see set_cooperation. NEVER NULL - the static no-op is what a
 	// shell nobody hosts cooperates with, so the runtime has no null check for it.
 	runtime::cooperation* _cooperation = &noop_cooperation();

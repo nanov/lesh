@@ -61,6 +61,8 @@ void write_u32_le(std::byte* at, std::uint32_t value) noexcept {
 	at[3] = static_cast<std::byte>((value >> 24) & 0xFFu);
 }
 
+} // namespace
+
 // Is there a frame at `offset`, and if so how long is its payload and what
 // version does it claim?
 //
@@ -77,7 +79,7 @@ void write_u32_le(std::byte* at, std::uint32_t value) noexcept {
 // length zero costs a frame we could never have written (the smallest finished
 // FlatBuffer is a dozen bytes) and takes away the one systematic way a resync
 // could latch onto garbage.
-[[nodiscard]] bool frame_at(std::span<const std::byte> bytes, std::size_t offset,
+bool frame_at(std::span<const std::byte> bytes, std::size_t offset,
                             std::size_t& length, std::uint8_t& version) noexcept {
 	const std::size_t left = bytes.size() - offset;
 	if (left < k_frame_header_bytes)
@@ -98,7 +100,6 @@ void write_u32_le(std::byte* at, std::uint32_t value) noexcept {
 	return true;
 }
 
-} // namespace
 
 std::uint32_t crc32(std::span<const std::byte> bytes) noexcept {
 	std::uint32_t remainder = 0xFFFF'FFFFu;
@@ -175,71 +176,45 @@ append_status log_appender::append(int fd, const record& one) {
 	return append_status::ok;
 }
 
+void encode_frame(std::vector<std::byte>& out, std::span<const std::byte> payload,
+                  std::uint8_t version) {
+	std::array<std::byte, k_frame_header_bytes> header{};
+	write_u32_le(header.data(), static_cast<std::uint32_t>(payload.size()));
+	write_u32_le(header.data() + 4, crc32(payload));
+	header[8] = static_cast<std::byte>(version);
+	out.insert(out.end(), header.begin(), header.end());
+	out.insert(out.end(), payload.begin(), payload.end());
+}
+
 // ---------------------------------------------------------------------------
 // Reading
 // ---------------------------------------------------------------------------
 
 log_scan for_each(std::span<const std::byte> bytes,
                   const std::function<void(const record&)>& sink) {
-	log_scan result;
-
 	// One reader for the walk, not one per frame: it owns the aligned scratch
 	// every payload is verified in (`blob.h`), and a log with a thousand frames
 	// should grow that buffer once.
 	record_reader reader;
-
-	std::size_t offset = 0;
-	// Where the last frame this walk believed in ended. Everything past it at
-	// the end of the walk is the torn tail, however it got that way.
-	std::size_t after_last_frame = 0;
-
-	while (offset < bytes.size()) {
-		std::size_t length = 0;
-		std::uint8_t version = 0;
-		if (frame_at(bytes, offset, length, version)) {
-			const auto payload = bytes.subspan(offset + k_frame_header_bytes, length);
-
-			record one;
-			if (version != k_log_format_version) {
-				// Somebody else's format, framed by rules we still share. Its
-				// length is as trustworthy as any other frame's, so walking over
-				// it is not a guess.
-				++result.skipped_frames;
-			} else if (reader.read(payload, one)) {
-				++result.frames;
-				sink(one);
-			} else {
-				// THE CRC AGREED AND THE PAYLOAD IS NOT A RECORD. Either a
-				// coincidence at a candidate header the resync should not have
-				// stopped at, or a frame whose bytes were replaced wholesale
-				// with something equally self-consistent. Neither is a frame,
-				// and the safe reading is the pessimistic one: this position is
-				// not a boundary, so fall through and resync from the next byte
-				// exactly as a CRC mismatch does. Yielding it instead would put
-				// bytes the Verifier refused in front of a caller that trusts
-				// the spans it is handed.
-				++offset;
-				++result.discarded_bytes;
-				continue;
-			}
-
-			offset += k_frame_header_bytes + length;
-			after_last_frame = offset;
-			continue;
-		}
-
-		// RESYNC, one byte at a time, and framing-only: the loop re-asks
-		// `frame_at` at every offset and never looks at payload bytes as
-		// anything but CRC input. Quadratic in the worst case - each candidate
-		// costs a CRC over the length it claims - and that is accepted, because
-		// the region between two good frames is a torn write or a damaged
-		// block, not a file, and a shell pays it once at startup.
-		++offset;
-		++result.discarded_bytes;
-	}
-
-	result.tail_bytes = bytes.size() - after_last_frame;
-	return result;
+	return for_each_frame(bytes, [&](std::uint8_t version, std::span<const std::byte> payload) {
+		// Somebody else's format, framed by rules we still share. Its length is
+		// as trustworthy as any other frame's, so walking over it is not a guess.
+		if (version != k_log_format_version)
+			return frame_verdict::skipped;
+		record one;
+		// THE CRC AGREED AND THE PAYLOAD IS NOT A RECORD. Either a coincidence
+		// at a candidate header the resync should not have stopped at, or a
+		// frame whose bytes were replaced wholesale with something equally
+		// self-consistent. Neither is a frame, and the safe reading is the
+		// pessimistic one: this position is not a boundary, so the walk resyncs
+		// from the next byte exactly as a CRC mismatch does. Yielding it instead
+		// would put bytes the Verifier refused in front of a caller that trusts
+		// the spans it is handed.
+		if (!reader.read(payload, one))
+			return frame_verdict::not_a_frame;
+		sink(one);
+		return frame_verdict::taken;
+	});
 }
 
 } // namespace lesh::ui::history

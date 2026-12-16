@@ -1,0 +1,434 @@
+#include "ui/history/directories.h"
+
+#include "ui/history/locking.h"
+#include "ui/history/log.h"
+
+#include "temp_path.h"
+
+#include <gtest/gtest.h>
+
+#include <bit>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <fcntl.h>
+#include <unistd.h>
+
+using namespace lesh::ui::history;
+
+// THE DIRECTORY STORE (#251): zoxide's ranks, aging and matching, kept in an
+// append log shared live between terminals. The zoxide rules are checked
+// against zoxide 0.11.0's own source and test table (`src/db/`), and the
+// expectations below that are not in that table were measured with the real
+// `zoxide query` in a scratch `_ZO_DATA_DIR` (see #251's report).
+
+namespace {
+
+constexpr std::uint64_t kNow = 1'800'000'000;
+constexpr std::uint64_t kHour = 3600;
+constexpr std::uint64_t kDay = 24 * kHour;
+
+[[nodiscard]] std::vector<std::string> folded(std::initializer_list<std::string_view> words) {
+	std::vector<std::string> out;
+	for (const std::string_view w : words) {
+		std::string one;
+		fold_case(w, one);
+		out.push_back(one);
+	}
+	return out;
+}
+
+// Every match, best first, as `(path, score)`.
+[[nodiscard]] std::vector<std::pair<std::string, double>> ranked(
+	directory_store& store, std::vector<std::string_view> words, bool existing_only = false,
+	std::uint64_t now = kNow) {
+	std::vector<std::pair<std::string, double>> out;
+	directory_query question;
+	question.words = words;
+	question.now = now;
+	question.existing_only = existing_only;
+	store.query(question, [&](std::string_view path, double score) {
+		out.emplace_back(std::string{path}, score);
+		return true;
+	});
+	return out;
+}
+
+void import_one(directory_store& store, std::string path, double rank, std::uint64_t when) {
+	const std::vector<imported_directory> rows{{std::move(path), rank, when}};
+	(void)store.import(rows);
+}
+
+class UiDirectoryStore : public ::testing::Test {
+protected:
+	void SetUp() override { test_hooks::reset_locking_state(); }
+	void TearDown() override { test_hooks::reset_locking_state(); }
+};
+
+} // namespace
+
+// --- zoxide's rules ------------------------------------------------------------
+
+TEST(UiDirectoryFrecency, MultipliesTheRankByHowRecentTheLastAccessIs) {
+	// `Dir::score`: < 1 hour x4, < 1 day x2, < 1 week x0.5, older x0.25.
+	EXPECT_DOUBLE_EQ(frecency(3.0, kNow, kNow), 12.0);
+	EXPECT_DOUBLE_EQ(frecency(3.0, kNow - kHour + 1, kNow), 12.0);
+	EXPECT_DOUBLE_EQ(frecency(3.0, kNow - kHour, kNow), 6.0);
+	EXPECT_DOUBLE_EQ(frecency(3.0, kNow - kDay + 1, kNow), 6.0);
+	EXPECT_DOUBLE_EQ(frecency(3.0, kNow - kDay, kNow), 1.5);
+	EXPECT_DOUBLE_EQ(frecency(3.0, kNow - 7 * kDay, kNow), 0.75);
+	// A last access in the future (a clock that went back) is "now".
+	EXPECT_DOUBLE_EQ(frecency(3.0, kNow + 50, kNow), 12.0);
+}
+
+TEST(UiDirectoryKeywords, MatchesZoxidesOwnTable) {
+	// zoxide 0.11.0 `src/db/stream.rs`, `mod tests`, case for case.
+	struct row {
+		std::initializer_list<std::string_view> words;
+		std::string_view path;
+		bool match;
+	};
+	const row table[] = {
+		// Case normalization
+		{{"fOo", "bAr"}, "/foo/bar", true},
+		// Last component
+		{{"ba"}, "/foo/bar", true},
+		{{"fo"}, "/foo/bar", false},
+		// Slash as suffix
+		{{"foo/"}, "/foo", false},
+		{{"foo/"}, "/foo/bar", true},
+		{{"foo/"}, "/foo/bar/baz", false},
+		{{"foo", "/"}, "/foo", false},
+		{{"foo", "/"}, "/foo/bar", true},
+		{{"foo", "/"}, "/foo/bar/baz", true},
+		// Split components
+		{{"/", "fo", "/", "ar"}, "/foo/bar", true},
+		{{"oo/ba"}, "/foo/bar", true},
+		// Overlap
+		{{"foo", "o", "bar"}, "/foo/bar", false},
+		{{"/foo/", "/bar"}, "/foo/bar", false},
+		{{"/foo/", "/bar"}, "/foo/baz/bar", true},
+	};
+	for (const row& one : table) {
+		const std::vector<std::string> words = folded(one.words);
+		std::string path;
+		fold_case(one.path, path);
+		EXPECT_EQ(matches_keywords(path, words), one.match) << one.path;
+	}
+	EXPECT_TRUE(matches_keywords("/anything", {}));
+}
+
+// --- The table ---------------------------------------------------------------
+
+TEST_F(UiDirectoryStore, AVisitAddsOneAndStampsTheAccess) {
+	directory_store store;
+	store.visit("/w/proj", kNow - 10);
+	ASSERT_TRUE(store.entry("/w/proj").has_value());
+	EXPECT_DOUBLE_EQ(store.entry("/w/proj")->first, 1.0);
+	store.visit("/w/proj", kNow);
+	EXPECT_DOUBLE_EQ(store.entry("/w/proj")->first, 2.0);
+	EXPECT_EQ(store.entry("/w/proj")->second, kNow);
+	EXPECT_DOUBLE_EQ(store.total_rank(), 2.0);
+}
+
+TEST_F(UiDirectoryStore, TheHomeDirectoryIsRemovedRatherThanRanked) {
+	// zoxide's default `_ZO_EXCLUDE_DIRS` is `$HOME`, and `add` of an excluded
+	// path removes it.
+	directory_store store;
+	import_one(store, "/home/u", 5.0, kNow);
+	store.visit("/home/u", kNow, "/home/u");
+	EXPECT_FALSE(store.entry("/home/u").has_value());
+	store.visit("/home/u", kNow, "/home/u");
+	EXPECT_FALSE(store.entry("/home/u").has_value());
+	// Relative, and newline-bearing, are never ranked at all.
+	store.visit("relative", kNow);
+	store.visit("/a\nb", kNow);
+	EXPECT_EQ(store.size(), 0u);
+}
+
+TEST_F(UiDirectoryStore, AgingScalesToNinetyPercentAndDropsRanksUnderOne) {
+	// `Database::age`: past 10000 in total, every rank is multiplied by
+	// 0.9 * 10000 / total and anything under 1 goes.
+	directory_store store;
+	import_one(store, "/big", 9'999.0, kNow);
+	import_one(store, "/small", 1.0, kNow);
+	EXPECT_DOUBLE_EQ(store.total_rank(), 10'000.0);   // not past it: no aging
+	store.visit("/small", kNow);                      // 10001 > 10000
+	const double factor = 0.9 * 10'000.0 / 10'001.0;
+	ASSERT_TRUE(store.entry("/big").has_value());
+	EXPECT_DOUBLE_EQ(store.entry("/big")->first, 9'999.0 * factor);
+	EXPECT_DOUBLE_EQ(store.entry("/small")->first, 2.0 * factor);
+	EXPECT_NEAR(store.total_rank(), 9'000.0, 1e-6);
+
+	// A rank under one after the scale is dropped.
+	directory_store second;
+	import_one(second, "/big", 10'000.0, kNow);
+	import_one(second, "/tiny", 1.0, kNow - kDay);
+	second.visit("/other", kNow);
+	EXPECT_FALSE(second.entry("/tiny").has_value());
+	EXPECT_FALSE(second.entry("/other").has_value());
+	EXPECT_TRUE(second.entry("/big").has_value());
+}
+
+TEST_F(UiDirectoryStore, AQueryIsBestFirstAndAMatchMustExist) {
+	const lesh::testing::temp_path scratch;
+	const std::string often = scratch.file("work/often");
+	const std::string rare = scratch.file("work/rare");
+	const std::string gone = scratch.file("work/gone");
+	std::filesystem::create_directories(often);
+	std::filesystem::create_directories(rare);
+
+	directory_store store;
+	import_one(store, often, 10.0, kNow - 2 * kDay);   // 10 x 0.5 = 5
+	import_one(store, rare, 2.0, kNow);                // 2 x 4 = 8
+	import_one(store, gone, 50.0, kNow);               // the best, and missing
+
+	const auto all = ranked(store, {});
+	ASSERT_EQ(all.size(), 3u);
+	EXPECT_EQ(all[0].first, gone);
+	EXPECT_EQ(all[1].first, rare);
+	EXPECT_DOUBLE_EQ(all[1].second, 8.0);
+	EXPECT_EQ(all[2].first, often);
+
+	const auto existing = ranked(store, {}, true);
+	ASSERT_EQ(existing.size(), 2u);
+	EXPECT_EQ(existing[0].first, rare);
+	// Missing, but accessed within the TTL: skipped, KEPT.
+	EXPECT_TRUE(store.entry(gone).has_value());
+
+	std::string out;
+	directory_query question;
+	std::vector<std::string_view> words{"OFT"};
+	question.words = words;
+	question.now = kNow;
+	EXPECT_EQ(store.best(question, "", out), jump_outcome::found);
+	EXPECT_EQ(out, often);
+	// The current directory is not a jump target.
+	EXPECT_EQ(store.best(question, often, out), jump_outcome::only_excluded);
+	words = {"nothing-like-this"};
+	question.words = words;
+	EXPECT_EQ(store.best(question, "", out), jump_outcome::no_match);
+}
+
+TEST_F(UiDirectoryStore, AMissingDirectoryPastTheTtlIsDroppedWhenAQueryMeetsIt) {
+	const lesh::testing::temp_path scratch;
+	directory_store store;
+	const std::string gone = scratch.file("gone");
+	import_one(store, gone, 5.0, kNow - k_directory_ttl_seconds - 1);
+	(void)ranked(store, {}, true);
+	EXPECT_FALSE(store.entry(gone).has_value());
+}
+
+TEST_F(UiDirectoryStore, AnImportMergesByMaxAndASecondImportChangesNothing) {
+	directory_store store;
+	store.visit("/mine", kNow);
+	store.visit("/mine", kNow);   // 2
+	const std::vector<imported_directory> rows{
+		{"/mine", 1.5, kNow - kDay},   // lower: unchanged
+		{"/theirs", 7.25, kNow - kDay},
+		{"relative", 3.0, kNow},
+		{"/home/u", 3.0, kNow},
+	};
+	const directory_import_report first = store.import(rows, "/home/u");
+	EXPECT_EQ(first.read, 4u);
+	EXPECT_EQ(first.added, 1u);
+	EXPECT_EQ(first.unchanged, 1u);
+	EXPECT_EQ(first.skipped, 2u);
+	EXPECT_DOUBLE_EQ(store.entry("/mine")->first, 2.0);
+	EXPECT_DOUBLE_EQ(store.entry("/theirs")->first, 7.25);
+
+	const directory_import_report again = store.import(rows, "/home/u");
+	EXPECT_EQ(again.added, 0u);
+	EXPECT_EQ(again.raised, 0u);
+	EXPECT_EQ(again.unchanged, 2u);
+	EXPECT_DOUBLE_EQ(store.entry("/theirs")->first, 7.25);
+	EXPECT_DOUBLE_EQ(store.total_rank(), 9.25);
+
+	// A higher rank raises.
+	const std::vector<imported_directory> higher{{"/mine", 4.0, kNow - kDay}};
+	EXPECT_EQ(store.import(higher).raised, 1u);
+	EXPECT_DOUBLE_EQ(store.entry("/mine")->first, 4.0);
+	EXPECT_EQ(store.entry("/mine")->second, kNow);   // the newer access is kept
+}
+
+// --- The file ------------------------------------------------------------------
+
+TEST_F(UiDirectoryStore, VisitsSurviveTheSession) {
+	const lesh::testing::temp_path scratch;
+	{
+		directory_store store;
+		const directory_open_report report = store.open(scratch.file("lesh"));
+		EXPECT_TRUE(report.log_writable);
+		store.visit("/w/a", kNow);
+		store.visit("/w/a", kNow);
+		store.visit("/w/b", kNow);
+	}
+	directory_store later;
+	const directory_open_report report = later.open(scratch.file("lesh"));
+	EXPECT_EQ(report.entries, 2u);
+	EXPECT_EQ(report.frames, 3u);
+	EXPECT_DOUBLE_EQ(later.entry("/w/a")->first, 2.0);
+}
+
+TEST_F(UiDirectoryStore, ASiblingsVisitIsSeenAtTheNextQuery) {
+	const lesh::testing::temp_path scratch;
+	directory_store a;
+	directory_store b;
+	(void)a.open(scratch.file("lesh"));
+	(void)b.open(scratch.file("lesh"));
+	a.visit("/w/shared", kNow);
+	const auto seen = ranked(b, {"shared"});
+	ASSERT_EQ(seen.size(), 1u);
+	EXPECT_EQ(seen[0].first, "/w/shared");
+	// And the two fold in file order, so interleaved visits agree to the bit.
+	b.visit("/w/shared", kNow + 1);
+	a.visit("/w/other", kNow + 2);
+	b.refresh();
+	a.refresh();
+	EXPECT_EQ(a.size(), b.size());
+	EXPECT_EQ(a.entry("/w/shared"), b.entry("/w/shared"));
+	EXPECT_EQ(a.entry("/w/other"), b.entry("/w/other"));
+}
+
+TEST_F(UiDirectoryStore, CompactionRewritesTheLogAndASiblingReReadsIt) {
+	const lesh::testing::temp_path scratch;
+	const std::string dir = scratch.file("lesh");
+	directory_store a;
+	directory_store b;
+	(void)a.open(dir);
+	(void)b.open(dir);
+	for (int i = 0; i < 50; ++i)
+		a.visit(i % 2 == 0 ? "/w/even" : "/w/odd", kNow + static_cast<std::uint64_t>(i));
+	const auto before = std::filesystem::file_size(dir + "/" + directory_store::k_file_name);
+	a.compact_now();
+	EXPECT_EQ(a.compactions(), 1u);
+	EXPECT_EQ(a.frames_since_compaction(), 2u);
+	EXPECT_LT(std::filesystem::file_size(dir + "/" + directory_store::k_file_name), before);
+
+	// B finds a different inode at its next use, reads from zero, agrees - and
+	// its own next visit lands in the new file.
+	b.refresh();
+	EXPECT_GE(b.log_rereads(), 1u);
+	EXPECT_EQ(b.entry("/w/even"), a.entry("/w/even"));
+	b.visit("/w/even", kNow + 100);
+	a.refresh();
+	EXPECT_DOUBLE_EQ(a.entry("/w/even")->first, 26.0);
+
+	directory_store fresh;
+	(void)fresh.open(dir);
+	EXPECT_EQ(fresh.entry("/w/odd"), a.entry("/w/odd"));
+	EXPECT_DOUBLE_EQ(fresh.entry("/w/even")->first, 26.0);
+}
+
+TEST_F(UiDirectoryStore, ATornTailIsLeftForTheNextReadAndDamageIsSkipped) {
+	const lesh::testing::temp_path scratch;
+	const std::string dir = scratch.file("lesh");
+	directory_store a;
+	(void)a.open(dir);
+	a.visit("/w/a", kNow);
+	{
+		// Garbage, then half a frame header: what a crash mid-write leaves.
+		std::ofstream log{dir + "/" + directory_store::k_file_name, std::ios::app | std::ios::binary};
+		log << "\x07garbage\x05\x00";
+	}
+	a.visit("/w/b", kNow);
+	directory_store fresh;
+	(void)fresh.open(dir);
+	EXPECT_TRUE(fresh.entry("/w/a").has_value());
+	EXPECT_TRUE(fresh.entry("/w/b").has_value());
+	EXPECT_EQ(a.entry("/w/b"), fresh.entry("/w/b"));
+}
+
+TEST_F(UiDirectoryStore, AWarmVisitGrowsNothing) {
+	// The table's index grows on new directories only; the zero-heap assertion
+	// proper is `AllocationTest`'s.
+	const lesh::testing::temp_path scratch;
+	directory_store store;
+	(void)store.open(scratch.file("lesh"));
+	store.visit("/w/a", kNow);
+	const std::size_t growths = store.index_growths();
+	for (int i = 0; i < 100; ++i)
+		store.visit("/w/a", kNow);
+	EXPECT_EQ(store.index_growths(), growths);
+	EXPECT_DOUBLE_EQ(store.entry("/w/a")->first, 101.0);
+}
+
+// --- zoxide's files ------------------------------------------------------------
+
+TEST(UiZoxideImport, ParsesTheTextDatabase) {
+	// zoxide 0.11.0's `db.txt`, as `Database::serialize` writes it
+	// (`{epoch:010}\t{rank:010.2}\t{path}`), with the reader's tolerances: a
+	// BOM, CRLF, blank lines, and a path with spaces in it.
+	const std::string text =
+		"\xEF\xBB\xBF" "1797443498\t0000002.00\t/w/foo bar\r\n"
+		"\n"
+		"1797443000\t0000001.50\t/w/baz\n"
+		"not a line\n"
+		"17974\tnan\t/w/nan\n"
+		"1797443000\t0012345.25\t/w/last";
+	std::vector<imported_directory> rows;
+	std::size_t bad = 0;
+	parse_zoxide_text(text, rows, bad);
+	ASSERT_EQ(rows.size(), 3u);
+	EXPECT_EQ(bad, 2u);
+	EXPECT_EQ(rows[0].path, "/w/foo bar");
+	EXPECT_DOUBLE_EQ(rows[0].rank, 2.0);
+	EXPECT_EQ(rows[0].last_accessed, 1'797'443'498u);
+	EXPECT_EQ(rows[1].path, "/w/baz");
+	EXPECT_DOUBLE_EQ(rows[2].rank, 12'345.25);
+}
+
+TEST(UiZoxideImport, ParsesTheBincodeDatabase) {
+	// zoxide 0.9-0.10's `db.zo`: u32 version 3, u64 count, then per directory
+	// a u64-prefixed path, an f64 rank and a u64 epoch, little-endian.
+	std::vector<std::byte> bytes;
+	const auto u = [&](std::uint64_t v, int n) {
+		for (int i = 0; i < n; ++i)
+			bytes.push_back(static_cast<std::byte>((v >> (8 * i)) & 0xFF));
+	};
+	const auto dir = [&](std::string_view path, double rank, std::uint64_t when) {
+		u(path.size(), 8);
+		for (const char c : path)
+			bytes.push_back(static_cast<std::byte>(c));
+		u(std::bit_cast<std::uint64_t>(rank), 8);
+		u(when, 8);
+	};
+	u(3, 4);
+	u(2, 8);
+	dir("/w/one", 3.5, 100);
+	dir("/w/two", 1.0, 200);
+	std::vector<imported_directory> rows;
+	ASSERT_TRUE(parse_zoxide_binary(bytes, rows));
+	ASSERT_EQ(rows.size(), 2u);
+	EXPECT_EQ(rows[0].path, "/w/one");
+	EXPECT_DOUBLE_EQ(rows[0].rank, 3.5);
+	EXPECT_EQ(rows[1].last_accessed, 200u);
+
+	// Another version, or a file cut short, is refused whole.
+	bytes[0] = std::byte{2};
+	rows.clear();
+	EXPECT_FALSE(parse_zoxide_binary(bytes, rows));
+	bytes[0] = std::byte{3};
+	bytes.resize(bytes.size() - 3);
+	EXPECT_FALSE(parse_zoxide_binary(bytes, rows));
+	EXPECT_TRUE(rows.empty());
+}
+
+TEST(UiZoxideImport, LooksWhereZoxideKeepsItsDatabase) {
+	// `_ZO_DATA_DIR` replaces every default.
+	EXPECT_EQ(zoxide_database_candidates("/z", "/x", "/h"),
+	          (std::vector<std::string>{"/z/db.txt", "/z/db.zo"}));
+	// A relative `XDG_DATA_HOME` is ignored, as zoxide's `is_absolute` filter does.
+	const std::vector<std::string> from_home = zoxide_database_candidates("", "rel", "/h");
+	ASSERT_GE(from_home.size(), 2u);
+	EXPECT_EQ(from_home[0], "/h/.local/share/zoxide/db.txt");
+	EXPECT_EQ(from_home[1], "/h/.local/share/zoxide/db.zo");
+	EXPECT_EQ(zoxide_database_candidates("", "/x", "/h")[0], "/x/zoxide/db.txt");
+#if defined(__APPLE__)
+	EXPECT_EQ(from_home.back(), "/h/Library/Application Support/zoxide/db.zo");
+#endif
+}

@@ -398,6 +398,8 @@ add_library(lesh_ui STATIC
 	src/ui/history_search.h
 	src/ui/history/blob.cpp
 	src/ui/history/blob.h
+	src/ui/history/directories.cpp
+	src/ui/history/directories.h
 	src/ui/history/store.cpp
 	src/ui/history/store.h
 	src/ui/history/history_generated.h
@@ -483,6 +485,8 @@ add_library(lesh_leshnici STATIC
 	src/leshnici/coreutils/head_tail.h
 	src/leshnici/coreutils/ls.cpp
 	src/leshnici/coreutils/tail.cpp
+	src/leshnici/jump/z.cpp
+	src/leshnici/jump/z.h
 	src/leshnici/leshnici.h
 	src/leshnici/prompt/git.h
 	src/leshnici/prompt/git_head.cpp
@@ -572,6 +576,7 @@ add_executable(lesh_tests
 	tests/unit/ui_knowledge_tests.cpp
 	tests/unit/ui_completion_tests.cpp
 	tests/unit/ui_directory_cache_tests.cpp
+	tests/unit/ui_directory_store_tests.cpp
 	tests/unit/invocation_tests.cpp
 	tests/unit/measure_tests.cpp
 	tests/unit/options_tests.cpp
