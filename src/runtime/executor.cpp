@@ -10,7 +10,6 @@
 #include "syntax/parser.h"
 
 #include <cerrno>
-#include <climits>
 #include <fcntl.h>
 #include <csignal>
 #include <cstdio>
