@@ -28,6 +28,7 @@
 #include <util.h>
 #else
 #include <pty.h>
+#include <utmp.h> // login_tty: glibc declares it here, macOS in <util.h>
 #endif
 
 // SWITCH-ON, END TO END (#134): a real pty, the real binary, a real session.
