@@ -543,6 +543,30 @@ TEST_F(ExpanderTest, TheLengthFormNeedsAnAmeAfterTheHash) {
 	EXPECT_EQ(expand("echo ${#v}"), (std::vector<std::string>{"echo", "5"}));
 }
 
+// `${#x}` counts characters - code points - as bash 5.3 and zsh 5.9 do under a
+// UTF-8 locale, not bytes as dash does (#235).
+TEST_F(ExpanderTest, TheLengthIsInCharactersNotBytes) {
+	params.vars["a"] = "abc";
+	EXPECT_EQ(expand("echo ${#a}"), (std::vector<std::string>{"echo", "3"}));
+	params.vars["m"] = "\xC3\xA9\xE4\xB8\xAD" "x";                  // é中x
+	EXPECT_EQ(expand("echo ${#m}"), (std::vector<std::string>{"echo", "3"}));
+	params.vars["c"] = "e\xCC\x81";                                 // e + U+0301
+	EXPECT_EQ(expand("echo ${#c}"), (std::vector<std::string>{"echo", "2"}))
+		<< "code points, not grapheme clusters";
+	params.vars["bad"] = "\xFF\xFE" "a";
+	EXPECT_EQ(expand("echo ${#bad}"), (std::vector<std::string>{"echo", "3"}))
+		<< "an invalid byte is one character each";
+	params.vars["e"] = "";
+	EXPECT_EQ(expand("echo ${#e}"), (std::vector<std::string>{"echo", "0"}));
+	EXPECT_EQ(expand("echo ${#nope}"), (std::vector<std::string>{"echo", "0"}));
+}
+
+TEST_F(ExpanderTest, PositionalLengthsCountCharactersAndCountsStayCounts) {
+	params.args = {"\xC3\xA9\xE4\xB8\xAD", "b"};
+	EXPECT_EQ(expand("echo ${#1} ${#2} ${#@} ${#*} $#"),
+	          (std::vector<std::string>{"echo", "2", "1", "2", "2", "2"}));
+}
+
 // A pattern keeps its quoting, as escapes. Removing the quotes made every quoted
 // metacharacter a metacharacter again.
 TEST_F(ExpanderTest, AQuotedMetacharacterInATrimPatternIsData) {

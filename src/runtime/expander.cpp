@@ -9,6 +9,7 @@
 
 #include "substrate/assert.h"
 #include "substrate/char_utils.h"
+#include "substrate/grapheme.h"
 
 #include "syntax/lexer.h"
 
@@ -873,12 +874,13 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				bool found = lookup_parameter(p.name, value);
 
 				if (p.op == param_op::length) {
-					// ${#x} is the length in bytes; ${#@} and ${#*} the count.
+					// ${#x} is the length in characters - code points, as bash
+					// and zsh count under UTF-8 (#235); ${#@} and ${#*} the count.
 					size_t n = 0;
 					if (p.name == "@" || p.name == "*") {
 						n = _params.positional_count();
 					} else if (found) {
-						n = value.size();
+						n = grapheme::characters(value);
 					} else if (report_unset(p.name)) {
 						// `set -u` covers ${#x} as much as $x: dash exits 2 for
 						// `dash -u -c 'echo "${#x}"'`, and option-p.tst's

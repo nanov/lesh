@@ -352,3 +352,43 @@ TEST(GraphemeTables, CodepointsPastTheCodespaceDegradeRatherThanReadOffTheEnd) {
 	EXPECT_EQ(lookup(0x110000).cluster_break, lookup(0xFFFD).cluster_break);
 	EXPECT_EQ(lookup(0xFFFFFFFF).east_asian_width, lookup(0xFFFD).east_asian_width);
 }
+
+// `${#x}` (#235). Code points, not clusters and not bytes - bash 5.3 and zsh 5.9
+// both count `e` + U+0301 as two. Malformed bytes follow zsh 5.9 on macOS,
+// measured: each counts one, except a tail that is still a well-formed PREFIX
+// when the string ends, which counts one in all.
+TEST(GraphemeCharacters, CountsCodePoints) {
+	EXPECT_EQ(characters(""), 0u);
+	EXPECT_EQ(characters("hello"), 5u);
+	EXPECT_EQ(characters("\xC3\xA9\xE4\xB8\xAD" "x"), 3u);          // é中x
+	EXPECT_EQ(characters("e\xCC\x81"), 2u) << "a combining mark is its own code point";
+	EXPECT_EQ(characters("\xF0\x9F\x98\x80"), 1u);
+	EXPECT_EQ(characters(std::string_view("a\0b", 3)), 3u);
+}
+
+TEST(GraphemeCharacters, MalformedBytesCountAsZshCountsThem) {
+	EXPECT_EQ(characters("\xFF\xFE" "a"), 3u);
+	EXPECT_EQ(characters("\x80\x80" "a"), 3u) << "a stray continuation is a character";
+	EXPECT_EQ(characters("\xC0\x80"), 2u) << "overlong";
+	EXPECT_EQ(characters("\xED\xA0\x80"), 3u) << "surrogate";
+	EXPECT_EQ(characters("\xF4\x90\x80\x80"), 4u) << "past U+10FFFF";
+	EXPECT_EQ(characters("\xF8\x88\x80\x80\x80"), 5u);
+	EXPECT_EQ(characters("\xE3\x81" "a"), 3u) << "truncated by an ASCII byte";
+	EXPECT_EQ(characters("\xE3\x81\xE3\x81"), 3u) << "truncated by a lead, then a tail";
+	EXPECT_EQ(characters("\xC3\xA9\x80"), 2u);
+	EXPECT_EQ(characters("\x80\xC3\xA9"), 2u);
+	EXPECT_EQ(characters("\xE1\x80\x80\x80"), 2u);
+}
+
+TEST(GraphemeCharacters, AnIncompleteTailCountsOnceOnlyIfItCouldStillBeValid) {
+	EXPECT_EQ(characters("\xE3\x81"), 1u);
+	EXPECT_EQ(characters("\xF0\x9F\x98"), 1u);
+	EXPECT_EQ(characters("x\xF0\x9F\x98"), 2u);
+	EXPECT_EQ(characters("a\xF0\x9F"), 2u);
+	EXPECT_EQ(characters("\xE0\xA0"), 1u);
+	EXPECT_EQ(characters("\xC3"), 1u);
+	EXPECT_EQ(characters("\xE0\x80"), 2u) << "can only become an overlong";
+	EXPECT_EQ(characters("\xED\xA0"), 2u) << "can only become a surrogate";
+	EXPECT_EQ(characters("\xF4\x90"), 2u) << "can only pass U+10FFFF";
+	EXPECT_EQ(characters("\xF0\x9F\x98\x98\x98"), 2u) << "complete, then a stray byte";
+}
