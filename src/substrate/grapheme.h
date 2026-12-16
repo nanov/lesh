@@ -116,6 +116,78 @@ constexpr decoded decode(std::string_view text, std::size_t pos) {
 	return decoded{cp, length, true};
 }
 
+namespace detail {
+
+// True when `tail` - which runs to the end of the input - is a proper prefix of
+// a well-formed sequence: a lead that can start one, followed only by bytes that
+// could continue it. The second byte carries the overlong, surrogate and
+// codespace limits (Unicode Table 3-7), so `E0 80` and `ED A0` are not viable.
+constexpr bool is_viable_tail(std::string_view tail) {
+	const auto byte = [&](std::size_t i) { return static_cast<unsigned char>(tail[i]); };
+	const unsigned char lead = byte(0);
+	std::size_t need = 0;
+	unsigned char lo = 0x80, hi = 0xBF;
+	if (lead >= 0xC2 && lead <= 0xDF) need = 2;
+	else if (lead >= 0xE0 && lead <= 0xEF) {
+		need = 3;
+		if (lead == 0xE0) lo = 0xA0;
+		if (lead == 0xED) hi = 0x9F;
+	} else if (lead >= 0xF0 && lead <= 0xF4) {
+		need = 4;
+		if (lead == 0xF0) lo = 0x90;
+		if (lead == 0xF4) hi = 0x8F;
+	} else
+		return false;
+	if (tail.size() >= need)
+		return false;
+	if (tail.size() > 1 && (byte(1) < lo || byte(1) > hi))
+		return false;
+	for (std::size_t i = 2; i < tail.size(); ++i)
+		if (!is_continuation(byte(i)))
+			return false;
+	return true;
+}
+
+} // namespace detail
+
+// Characters - code points, not clusters - in `text`: what `${#x}` counts (#235).
+// bash 5.3 and zsh 5.9 both say `e` + U+0301 is two, so this is not
+// cluster-aware, and a combining sequence is no special case.
+//
+// MALFORMED INPUT COUNTS AS ZSH 5.9 COUNTS IT (macOS, measured), which is
+// mbrtowc's: every byte that cannot start a well-formed sequence is one
+// character, except a viable but unfinished sequence at the very end, which is
+// one character in all - `printf '\343\201'` is 1, `printf '\340\200'` is 2.
+// bash 5.3 counts that tail byte by byte; zsh is the parity target.
+//
+// ASCII costs no decode: the leading ASCII run is skipped eight bytes at a time,
+// and a value that is all ASCII is answered by that scan alone.
+inline std::size_t characters(std::string_view text) noexcept {
+	const char* const data = text.data();
+	const std::size_t size = text.size();
+	std::size_t i = 0;
+	for (; i + 8 <= size; i += 8) {
+		std::uint64_t word;
+		__builtin_memcpy(&word, data + i, 8);
+		if (word & 0x8080808080808080ull)
+			break;
+	}
+	while (i < size && static_cast<unsigned char>(data[i]) < 0x80)
+		++i;
+	std::size_t count = i;
+	while (i < size) {
+		const decoded d = decode(text, i);
+		++count;
+		if (d.valid)
+			i += d.length;
+		else if (detail::is_viable_tail(text.substr(i)))
+			break;
+		else
+			++i;
+	}
+	return count;
+}
+
 // ---------------------------------------------------------------------------
 // The boundary state machine: GB1-GB13 plus GB999, sixteen rules.
 //
