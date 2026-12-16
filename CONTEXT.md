@@ -629,7 +629,8 @@ The only way into the editor: a closed variant the host constructs and hands to
 a paste, a timer expiry. There is no side channel — a new kind of input has
 to be argued for by adding an alternative to the variant (`event.h`). `completion_candidates`
 is an event type without being a variant alternative, because it answers a
-`want_completion` inside the turn that asked rather than arriving at `step`; it
+`want_completion` inside the turn that asked rather than arriving at `step`
+(`history_entry` answers `want_history` the same way, #253); it
 obeys the channel's rules regardless — trivially copyable, and the candidate list
 is a pointer into storage the **host** owns and keeps alive until the next
 `want_completion` it carries out. Anything an event carries that is not a scalar
@@ -650,7 +651,9 @@ comment above those assertions, the way `event.h` names
 named there too: it carries a function's name once per keypress that is about
 to fork. `want_completion` is carried out where it is raised rather
 than after the turn, because `lesh_complete` answers a count the same ABI call
-reads back; it is the same value type either way.
+reads back; it is the same value type either way. `want_history{generation,
+index, fresh}` (#253) is carried out the same way, for the same reason:
+`lesh_history_move` stages the entry it gets back in the same call.
 _Avoid_: using it for a reactor's output, which is a decoration or proposal
 arriving later as an event; a host reaching into the editor for something an
 effect should have carried.
@@ -1021,12 +1024,33 @@ a scan: this session's items since its last vacuum, then its OWN ARCHIVE
 (the items its vacuums moved into the blob), then the other sessions' log
 frames newest first, then the blob. A command line shows once, at its
 highest-ranked occurrence, so a line this session ever ran stays in the own
-tiers however recently a sibling ran it too. The autosuggester and any
-search over the store inherit the order; Up/Down and Ctrl-R do not exist yet
-(Up/Down is its own ticket, which takes one snapshot per walk; Ctrl-R is #251).
+tiers however recently a sibling ran it too. The autosuggester, any search
+over the store and Up/Down (#253) inherit the order; Ctrl-R does not exist yet
+(#251).
 _Avoid_: re-reading the whole log on a wake; telling own from foreign by
 scanning the blob for `session_id`; calling a sibling's command "imported" -
 nothing is copied into this session's own tiers.
+
+**History walk** _[lesh]_:
+What Up and Down step through (#253). Up and Down are zsh's
+`up-line-or-history` / `down-line-or-history`: in a multi-line buffer they
+move between lines, and only from the first line (the last, for Down) do they
+step into the history. vi command mode's `k`/`j` do the same, landing on the
+last character. The order is the **Shared history** order: this session's
+commands first, then other sessions' by recency. The EDITOR holds the
+position, the draft (the line being typed before the first Up, put back with
+the cursor at its end when Down walks past the newest entry) and the
+generation the last move left; the HOST holds one snapshot of the store,
+taken at the walk's first Up (`want_history.fresh`) and kept until the line is
+edited or accepted, so a sibling's command that arrives mid-walk never shifts
+the next Up. An edit (any other generation, an undo included) ends the walk
+and the edited line becomes the next walk's draft, which is fish's behaviour;
+zsh keeps the edit in the walk instead. A step is an index into what the
+host's cursor has already yielded, or one more entry from it - never a walk
+of the store. Every entry shows once (#248's rule), so there are no
+consecutive duplicates to skip.
+_Avoid_: calling it a search - Ctrl-R is #251's, and vi command mode's `<C-r>`
+is still redo; re-walking the store per keypress.
 
 **Capability surface** _[lesh]_:
 The flat C ABI a plugin is written against. Everything a plugin can do, and nothing

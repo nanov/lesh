@@ -3,6 +3,7 @@
 //   lesh_history_share_bench --latency <dir> [trials]   sibling append -> visible here
 //   lesh_history_share_bench --drain <dir> [iterations] a wake that finds no change
 //   lesh_history_share_bench --walk <dir> [iterations]  prefix-search cost, 100k entries
+//   lesh_history_share_bench --up <dir> [iterations]    one Up/Down step (#253), same data
 //
 // `<dir>` must not exist or be empty: each mode writes a history into it.
 //
@@ -18,9 +19,12 @@
 // session's own 40 commands (30 of them already vacuumed), for an own hit, a
 // hit deep in the blob, and a miss that walks everything.
 
+#include "ui/editor_host.h"
 #include "ui/history/blob.h"
 #include "ui/history/store.h"
 #include "ui/history_search.h"
+#include "leshper/effect.h"
+#include "leshper/event.h"
 
 #include <poll.h>
 #include <sys/stat.h>
@@ -164,7 +168,10 @@ int drain(const std::string& dir, int iterations) {
 	return 0;
 }
 
-int walk(const std::string& dir, int iterations) {
+// The #248 data set, shared by --walk and --up: 100k blob records from three
+// other sessions, 50 sibling log frames and this session's own 40 commands (30
+// of them already vacuumed into the archive).
+void seed(const std::string& dir, store& mine) {
 	std::filesystem::create_directories(dir);
 	constexpr std::size_t k_records = 100'000;
 	// Three other sessions, interleaved, newest first.
@@ -198,7 +205,6 @@ int walk(const std::string& dir, int iterations) {
 		for (int at = 0; at < 50; ++at)
 			run_command(sibling, "sibling-" + std::to_string(at) + " make test");
 	}
-	store mine;
 	mine.set_automatic_vacuum(false);
 	(void)mine.open(dir);
 	for (int at = 0; at < 30; ++at)
@@ -206,6 +212,59 @@ int walk(const std::string& dir, int iterations) {
 	(void)mine.vacuum_now();
 	for (int at = 30; at < 40; ++at)
 		run_command(mine, "own-" + std::to_string(at) + " git status");
+}
+
+// UP is #253's question: the cost of one Up/Down step through `editor_host`
+// over the data set above. The first Up of a walk opens a cursor on the view;
+// every later step is one `next` (Up) or an index read (Down). "re-walk" is
+// what a step would cost if the host kept no cursor and re-ran the merge walk to
+// the Nth entry on every keypress - the design this ticket's cost rule forbids.
+int up(const std::string& dir, int iterations) {
+	store mine;
+	seed(dir, mine);
+	const auto timed = [](auto&& body) {
+		const std::int64_t start = now_ns();
+		body();
+		return static_cast<double>(now_ns() - start) / 1000.0;
+	};
+	lesh::leshper::history_entry answer{};
+	for (const std::size_t depth : {std::size_t{1}, std::size_t{100}, std::size_t{1000}}) {
+		std::vector<double> first;
+		std::vector<double> step;
+		std::vector<double> back;
+		std::vector<double> rewalk;
+		for (int at = 0; at < iterations; ++at) {
+			lesh::ui::editor_host host;
+			host.set_history(&mine);
+			first.push_back(timed([&] {
+				(void)host.carry_out(lesh::leshper::want_history{{}, 1, true}, answer);
+			}));
+			for (std::size_t index = 2; index < depth; ++index)
+				(void)host.carry_out(lesh::leshper::want_history{{}, index, false}, answer);
+			step.push_back(timed([&] {
+				(void)host.carry_out(lesh::leshper::want_history{{}, depth + 1, false}, answer);
+			}));
+			back.push_back(timed([&] {
+				(void)host.carry_out(lesh::leshper::want_history{{}, depth, false}, answer);
+			}));
+			rewalk.push_back(timed([&] {
+				std::size_t seen = 0;
+				static_cast<const lesh::ui::history_source&>(mine).for_each_newest_first(
+					[&](std::string_view) { return ++seen <= depth; });
+			}));
+		}
+		const std::string at = " @" + std::to_string(depth);
+		report(("up: first of a walk" + at).c_str(), first, "us");
+		report(("up: one step older" + at).c_str(), step, "us");
+		report(("down: one step newer" + at).c_str(), back, "us");
+		report(("re-walk to that depth" + at).c_str(), rewalk, "us");
+	}
+	return 0;
+}
+
+int walk(const std::string& dir, int iterations) {
+	store mine;
+	seed(dir, mine);
 
 	const struct {
 		const char* label;
@@ -236,7 +295,7 @@ int walk(const std::string& dir, int iterations) {
 
 int main(int argc, char** argv) {
 	if (argc < 3) {
-		std::fprintf(stderr, "usage: %s --latency|--drain|--walk <dir> [n]\n", argv[0]);
+		std::fprintf(stderr, "usage: %s --latency|--drain|--walk|--up <dir> [n]\n", argv[0]);
 		return 2;
 	}
 	const std::string mode = argv[1];
@@ -246,6 +305,8 @@ int main(int argc, char** argv) {
 		return latency(dir, n > 0 ? n : 200);
 	if (mode == "--drain")
 		return drain(dir, n > 0 ? n : 2000);
+	if (mode == "--up")
+		return up(dir, n > 0 ? n : 200);
 	if (mode == "--walk")
 		return walk(dir, n > 0 ? n : 200);
 	return 2;

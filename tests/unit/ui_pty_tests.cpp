@@ -3905,3 +3905,112 @@ TEST(UiPtyExecution, ASiblingsCommandIsSuggestedOnlyWhenThisSessionHasNoMatchInB
 			<< mode_name(execution) << ": B's newer command outranked A's own";
 	}
 }
+
+// ===========================================================================
+// Up/Down history navigation, on the real binary (#253)
+// ===========================================================================
+//
+// What is typed is a key and what is asserted is what RUNS: a recalled line is
+// accepted with Enter and its computed marker - `$((1+1))` is only ever `2` by
+// being executed - shows up again. A line the walk did not produce cannot pass.
+
+TEST(UiPtyExecution, UpRecallsNewestFirstAndDownRestoresTheDraftInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type("echo first-$((0+1))\r");
+		ASSERT_TRUE(shell.wait_for("first-1")) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+		shell.type("echo second-$((1+1))\r");
+		ASSERT_TRUE(shell.wait_for("second-2")) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
+
+		// Up once is the newest, Up twice the one before it.
+		shell.type("\x1b[A\x1b[A\r");
+		EXPECT_TRUE(shell.wait_for("first-1", 2))
+			<< mode_name(execution) << ": Up Up did not recall the older line; saw: "
+			<< shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << mode_name(execution);
+		EXPECT_EQ(shell.count_of("second-2"), 1u) << mode_name(execution);
+
+		// The draft survives a trip into the history and back.
+		shell.type("echo dra");
+		ASSERT_TRUE(shell.wait_for_uncoloured("echo dra")) << mode_name(execution);
+		shell.type("\x1b[A\x1b[A\x1b[B\x1b[B");
+		shell.type("ft-$((2+2))\r");
+		EXPECT_TRUE(shell.wait_for("draft-4"))
+			<< mode_name(execution) << ": the draft did not come back; saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 5)) << mode_name(execution);
+	}
+}
+
+TEST(UiPtyExecution, InAMultiLineBufferUpMovesALineFirstInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		shell.type("echo history-$((1+1))\r");
+		ASSERT_TRUE(shell.wait_for("history-2")) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+
+		// Enter on an incomplete line inserts a newline (F-35): two lines, the
+		// cursor at the end of the second.
+		shell.type("if true; then\r");
+		shell.type("echo inner-$((4+4)); fi");
+		ASSERT_TRUE(shell.wait_for_uncoloured("; fi")) << mode_name(execution);
+		// Up moves to the FIRST LINE - its end, the column clamped - so what is
+		// typed next lands in this buffer. Had Up stepped into the history,
+		// Enter would rerun `history-2` instead.
+		shell.type("\x1b[A");
+		shell.type(" :");
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("inner-8"))
+			<< mode_name(execution) << ": the edit did not land on line one; saw: "
+			<< shell.seen();
+		EXPECT_FALSE(shell.wait_for("history-2", 2, std::chrono::milliseconds{200}))
+			<< mode_name(execution) << ": Up left the multi-line buffer for the history";
+	}
+}
+
+TEST(UiPtyExecution, ASiblingsNewerCommandComesAfterOwnOnesInTheWalkInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty a{home, "xterm-256color", execution};
+		ASSERT_TRUE(a.alive()) << mode_name(execution);
+		ASSERT_TRUE(a.wait_for(kPrompt)) << mode_name(execution);
+		shell_on_a_pty b{home, "xterm-256color", execution};
+		ASSERT_TRUE(b.alive()) << mode_name(execution);
+		ASSERT_TRUE(b.wait_for(kPrompt)) << mode_name(execution);
+
+		a.type("echo own-$((1+1))a\r");
+		ASSERT_TRUE(a.wait_for("own-2a")) << mode_name(execution);
+		ASSERT_TRUE(a.wait_for(kPrompt, 2)) << mode_name(execution);
+		// B's command is NEWER than A's, and reaches A through the watch.
+		b.type("echo sib-$((5+5))b\r");
+		ASSERT_TRUE(b.wait_for("sib-10b")) << mode_name(execution);
+		ASSERT_TRUE(b.wait_for(kPrompt, 2)) << mode_name(execution);
+		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+
+		// Up, Up, Down, Enter runs entry ONE of a walk that HAS an entry two. By
+		// recency entry one would be B's `sib`; own-first makes it A's `own`. And
+		// had B's never arrived, the second Up would have gone nowhere and the
+		// Down would have come back to the empty draft, running nothing.
+		a.type("\x1b[A\x1b[A\x1b[B\r");
+		EXPECT_TRUE(a.wait_for("own-2a", 2))
+			<< mode_name(execution) << ": A's own command did not lead the walk; saw: "
+			<< a.seen();
+		ASSERT_TRUE(a.wait_for(kPrompt, 3)) << mode_name(execution);
+		EXPECT_EQ(a.seen().find("sib-10b"), std::string::npos)
+			<< mode_name(execution) << ": B's newer command outranked A's own";
+
+		// And the sibling's is the walk's second entry.
+		a.type("\x1b[A\x1b[A\r");
+		EXPECT_TRUE(a.wait_for("sib-10b"))
+			<< mode_name(execution) << ": the sibling's command was not after A's; saw: "
+			<< a.seen();
+	}
+}

@@ -412,6 +412,14 @@ public:
 	void for_each_merged_newest_first(
 		const std::function<bool(const merged_entry&)>& fn) const;
 
+	// The same walk, HELD (#253): the view is taken now and kept by the cursor,
+	// which yields one entry per `next` in exactly the order above - the two
+	// share one stepping function, so the order cannot drift between Up and the
+	// autosuggester. Copies nothing: entries point into the held view's items
+	// and mapping. The dedup set is the cursor's own, not the thread-local one,
+	// because a cursor lives across reactor slices that run walks of their own.
+	[[nodiscard]] std::unique_ptr<history_cursor> open_cursor() const override;
+
 	// --- What the session and #194 ask -------------------------------------
 
 	// Low 64 bits of this session's uuidv7 (ADR-0010 §Tier 1). It exists for the
@@ -489,6 +497,11 @@ private:
 		// points into alive. Null when there is no Tier 1.
 		std::shared_ptr<const mapped_blob> blob;
 	};
+
+	// One step of the merge walk over one view (store.cpp), and the cursor that
+	// holds a view and a walker (#253). Declared here because both read `view`.
+	struct walker;
+	class held_cursor;
 
 	[[nodiscard]] std::shared_ptr<const view> snapshot() const noexcept;
 	// Freezes the current state into a new view and swaps it in. LOOP THREAD.

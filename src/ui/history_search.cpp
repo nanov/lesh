@@ -18,7 +18,34 @@ namespace {
 	return source.substr(one.offset, one.length);
 }
 
+// `history_source::open_cursor`'s default: the whole walk, copied once.
+class copied_cursor final : public history_cursor {
+public:
+	explicit copied_cursor(const history_source& source) {
+		source.for_each_newest_first([this](std::string_view entry) {
+			if (_entries.empty() || _entries.back() != entry)
+				_entries.emplace_back(entry);
+			return true;
+		});
+	}
+
+	bool next(std::string_view& entry) override {
+		if (_at >= _entries.size())
+			return false;
+		entry = _entries[_at++];
+		return true;
+	}
+
+private:
+	std::vector<std::string> _entries;
+	std::size_t _at = 0;
+};
+
 } // namespace
+
+std::unique_ptr<history_cursor> history_source::open_cursor() const {
+	return std::make_unique<copied_cursor>(*this);
+}
 
 void vector_history_source::for_each_newest_first(
 	const std::function<bool(std::string_view)>& fn) const {

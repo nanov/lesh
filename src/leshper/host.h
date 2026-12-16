@@ -84,6 +84,24 @@ public:
 	// `want_completion` this host carries out).
 	[[nodiscard]] virtual bool carry_out(const want_completion& what,
 	                                     completion_candidates& answer) = 0;
+
+	// The `what.index`-th entry (1 = newest) of the history walk this host is
+	// holding (#253), or false when the walk has no such entry - past the
+	// oldest, or no history at all. `what.fresh` starts a new walk: the host
+	// drops the snapshot it held and takes the current one.
+	//
+	// NOT PURE, and the default is the ordinary nothing: a host with no history
+	// answers no entries, which `lesh_history_move` reports as "did not move".
+	// `answer` is untouched on false.
+	//
+	// THE COST RULE IS THE HOST'S TO KEEP: a step must not re-walk the store.
+	// `ui::editor_host` indexes into a walk it materializes lazily, so Up is
+	// amortised O(1) and Down is a read of an entry it already has.
+	[[nodiscard]] virtual bool carry_out(const want_history& what, history_entry& answer) {
+		(void)what;
+		(void)answer;
+		return false;
+	}
 };
 
 } // namespace lesh::leshper

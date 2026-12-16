@@ -496,6 +496,10 @@ session::session(runtime::shell_state& state, buffer_pool& pool,
 	  _autosuggester(providers.history),
 	  _loop(loop_fds{in, out}, options_for(providers, true)),
 	  _cooperation(_loop) {
+	// UP/DOWN'S HISTORY (#253): the same read side the autosuggester walks, so
+	// the two agree on the order.
+	_host.set_history(providers.history);
+
 	// THE SHIPPED EXTENSION SET, ON THE ENGINE THAT WAS JUST BUILT (#163),
 	// THROUGH A HOOK THIS LAYER CANNOT NAME ITSELF (#164).
 	//
@@ -877,6 +881,13 @@ std::int32_t session::execute(std::string_view line) {
 	// it is for.
 	if (std::exchange(_cancelled, false))
 		_executor.interrupt_at_prompt();
+
+	// UP/DOWN'S HELD SNAPSHOT GOES WITH THE LINE (#253): accepted or
+	// cancelled, the next Up is a new walk over the history this command is
+	// about to join. Dropped here rather than left to the next `fresh` question
+	// so a view - and a mapping a vacuum has since replaced - is not kept alive
+	// for as long as the user stays away from the arrow keys.
+	_host.end_history_walk();
 
 	// ZEROED FIRST, so that a cancel and an Enter on an empty line both report
 	// nothing rather than re-reporting the last command's time. A prompt redrawn

@@ -273,6 +273,19 @@ struct completion_candidates {
 	std::size_t replace_to = 0;
 };
 
+// The HOST's answer to `want_history` (#253).
+//
+// BORROWED, like `completion_candidates`: `text` points into the snapshot the
+// host is holding for this walk (a frozen item, or a record in the mapped
+// blob), which stays alive until the walk ends. The one reader is
+// `lesh_history_move`, which copies it into the staged buffer inside the call
+// that asked, so the editor never keeps the pointer.
+struct history_entry {
+	generation computed_against;
+	const char* text = nullptr;
+	std::size_t length = 0;
+};
+
 // NOTHING THE HOST CONSTRUCTS PER TURN ALLOCATES (N-2), and the compiler says so.
 //
 // TWO EXCEPTIONS, both of them text the user produced and neither of them a
@@ -287,6 +300,7 @@ static_assert(std::is_trivially_copyable_v<job_notice>);
 static_assert(std::is_trivially_copyable_v<signal_event>);
 static_assert(std::is_trivially_copyable_v<timer_fired>);
 static_assert(std::is_trivially_copyable_v<completion_candidates>);
+static_assert(std::is_trivially_copyable_v<history_entry>);
 
 // The only way into the editor (A-9).
 //

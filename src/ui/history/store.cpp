@@ -1067,6 +1067,120 @@ auto store::snapshot() const noexcept -> std::shared_ptr<const view> {
 // The merge walk
 // ---------------------------------------------------------------------------
 
+// ONE STEP OF THE WALK, AND THE ORDER LIVES HERE (#253). The callback walk
+// below and the held cursor Up reads both step through this, so "own first,
+// then the archive, then the siblings' log, then the blob" is written once and
+// Up cannot disagree with the autosuggester about which entry is newer.
+//
+// A position is a tier and an index into it; a step is a switch and an index
+// bump on top of the hash the dedup was already paying, which is all the
+// callback walk's inlined loops cost too.
+struct store::walker {
+	enum class tier : std::uint8_t { own, archive, logged, blob, done };
+
+	const view& over;
+	seen_commands& seen;
+	tier at = tier::own;
+	std::size_t index = 0;
+
+	// The next entry in the owner's order (#248), deduplicated on `cmd`; false
+	// once every tier is exhausted.
+	// ALWAYS INLINED into the callback walk, the autosuggester's hot path:
+	// inlined, the position stays in registers across the loop.
+	[[gnu::always_inline]] bool next(merged_entry& out) {
+		while (true) {
+			switch (at) {
+			case tier::own:
+				// 1. THIS SESSION, newest first. First because of the tie-break:
+				//    "on equal `when`, own `session_id` wins" (ADR-0010 §Read
+				//    path) is not a comparison anywhere, it is this ordering. An
+				//    own item is seen before any copy of it, so the dedup keeps
+				//    the own one.
+				if (index < over.own.size()) {
+					if (yield(*over.own[index++], merged_entry::origin::session, out))
+						return true;
+					continue;
+				}
+				advance(tier::archive);
+				continue;
+			case tier::archive:
+				// 1b. THIS SESSION'S ARCHIVE (#248): what our own vacuums moved
+				//     into the blob, newest first, and still ranked as ours.
+				//     Uniformly older than the tier above, so the own tiers
+				//     together are newest first.
+				if (over.archive && index < over.archive->size()) {
+					if (yield(*(*over.archive)[index++], merged_entry::origin::session, out))
+						return true;
+					continue;
+				}
+				advance(tier::logged);
+				continue;
+			case tier::logged:
+				// 2. THE LOG, newest first: every other session's frames since
+				//    the last vacuum, a sibling's live append included (#248).
+				//    Stored in append order, walked backwards. Newer than
+				//    anything in the blob below it, so a concatenation and not a
+				//    merge sort is still the right shape.
+				if (over.logged && index < over.logged->size()) {
+					const item& one = *(*over.logged)[over.logged->size() - 1 - index++];
+					if (yield(one, merged_entry::origin::log, out))
+						return true;
+					continue;
+				}
+				advance(tier::blob);
+				continue;
+			case tier::blob:
+				// 3. THE MAPPING, which is already newest first because the
+				//    format says so. Pointer arithmetic and no copies -
+				//    `records()` yields spans into the pages, and this adds a
+				//    hash and a compare per entry.
+				//    The tightest loop of the four, and the one a miss runs 100k
+				//    times: the index lives in a register until something is
+				//    yielded.
+				if (over.blob) {
+					const record_range records = over.blob->records();
+					const std::size_t count = records.size();
+					std::size_t at_record = index;
+					while (at_record < count) {
+						const record one = records[at_record++];
+						if (!seen.insert(as_text(one.cmd)))
+							continue;
+						index = at_record;
+						out.what = one;
+						out.from = merged_entry::origin::blob;
+						return true;
+					}
+				}
+				advance(tier::done);
+				continue;
+			case tier::done:
+				return false;
+			}
+		}
+	}
+
+private:
+	void advance(tier to) noexcept {
+		at = to;
+		index = 0;
+	}
+
+	bool yield(const item& one, merged_entry::origin from, merged_entry& out) {
+		const std::string_view cmd{one.cmd};
+		if (!seen.insert(cmd))
+			return false;
+		out.what = record{
+			.cmd = as_bytes(cmd),
+			.when = one.when,
+			.cwd = as_bytes(one.cwd),
+			.exit_code = one.exit_code,
+			.session_id = one.session_id,
+		};
+		out.from = from;
+		return true;
+	}
+};
+
 void store::for_each_merged_newest_first(
 	const std::function<bool(const merged_entry&)>& fn) const {
 	// ONCE, AT THE TOP. Everything below reads a graph that nothing will modify
@@ -1077,84 +1191,44 @@ void store::for_each_merged_newest_first(
 		return;
 
 	const seen_scope seen;
+	walker walk{*taken, *seen};
 	merged_entry yielding;
-
-	// 1. THIS SESSION, newest first. First because of the tie-break: "on equal
-	//    `when`, own `session_id` wins" (ADR-0010 §Read path) is not a
-	//    comparison anywhere in this function, it is this ordering. An own item
-	//    is seen before any copy of it, so the dedup keeps the own one.
-	yielding.from = merged_entry::origin::session;
-	for (const std::shared_ptr<const item>& one : taken->own) {
-		const std::string_view cmd{one->cmd};
-		if (!(*seen).insert(cmd))
-			continue;
-		yielding.what = record{
-			.cmd = as_bytes(cmd),
-			.when = one->when,
-			.cwd = as_bytes(one->cwd),
-			.exit_code = one->exit_code,
-			.session_id = one->session_id,
-		};
+	while (walk.next(yielding))
 		if (!fn(yielding))
 			return;
+}
+
+// A walk that outlives the call that started it (#253): Up's.
+//
+// It owns everything the walk reads - the view by refcount, so a vacuum or a
+// sibling's append that publishes a newer view leaves this one exactly as it
+// was, and its own dedup set, because the thread-local one is borrowed by
+// whichever walk is running NOW and this one runs a step at a time, across
+// slices in which the autosuggester runs walks of its own.
+class store::held_cursor final : public history_cursor {
+public:
+	explicit held_cursor(std::shared_ptr<const view> taken)
+		: _taken(std::move(taken)), _walk{*_taken, _seen} {
+		_seen.begin();
 	}
 
-	// 1b. THIS SESSION'S ARCHIVE (#248): what our own vacuums moved into the
-	//     blob, newest first, and still ranked as ours. Uniformly older than
-	//     the tier above, so the own tiers together are newest first.
-	if (taken->archive) {
-		for (const std::shared_ptr<const item>& one : *taken->archive) {
-			const std::string_view cmd{one->cmd};
-			if (!(*seen).insert(cmd))
-				continue;
-			yielding.what = record{
-				.cmd = as_bytes(cmd),
-				.when = one->when,
-				.cwd = as_bytes(one->cwd),
-				.exit_code = one->exit_code,
-				.session_id = one->session_id,
-			};
-			if (!fn(yielding))
-				return;
-		}
+	bool next(std::string_view& entry) override {
+		if (!_walk.next(_scratch))
+			return false;
+		entry = as_text(_scratch.what.cmd);
+		return true;
 	}
 
-	// 2. THE LOG, newest first: every other session's frames since the last
-	//    vacuum, a sibling's live append included (#248). Stored in append
-	//    order, walked backwards. Newer than anything in the blob below it, so
-	//    a concatenation and not a merge sort is still the right shape.
-	if (taken->logged) {
-		yielding.from = merged_entry::origin::log;
-		for (auto it = taken->logged->rbegin(); it != taken->logged->rend(); ++it) {
-			const item& one = **it;
-			const std::string_view cmd{one.cmd};
-			if (!(*seen).insert(cmd))
-				continue;
-			yielding.what = record{
-				.cmd = as_bytes(cmd),
-				.when = one.when,
-				.cwd = as_bytes(one.cwd),
-				.exit_code = one.exit_code,
-				.session_id = one.session_id,
-			};
-			if (!fn(yielding))
-				return;
-		}
-	}
+private:
+	// Declared in the order they are built: the walker borrows both.
+	std::shared_ptr<const view> _taken;
+	seen_commands _seen;
+	walker _walk;
+	merged_entry _scratch;
+};
 
-	// 3. THE MAPPING, which is already newest first because the format says so.
-	//    Pointer arithmetic and no copies - `record_range` yields spans into the
-	//    pages, and this loop adds a hash and a compare per entry.
-	if (taken->blob) {
-		yielding.from = merged_entry::origin::blob;
-		for (const record& one : taken->blob->records()) {
-			if (!(*seen).insert(as_text(one.cmd)))
-				continue;
-			yielding.what = one;
-			if (!fn(yielding))
-				return;
-		}
-	}
+std::unique_ptr<history_cursor> store::open_cursor() const {
+	return std::make_unique<held_cursor>(snapshot());
 }
 
 void store::for_each_newest_first(const std::function<bool(std::string_view)>& fn) const {

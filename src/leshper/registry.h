@@ -299,6 +299,12 @@ struct lesh_editor {
 	lesh::leshper::completion_candidates completion;
 	bool completion_ran = false;
 
+	// `lesh_history_move` staged a history entry or the draft this call (#253).
+	// The commit reads it to stamp `state::walk.landed` with the generation the
+	// write produced - the one the next Up compares against to tell "still
+	// walking" from "edited since".
+	bool history_landed = false;
+
 	std::uint8_t outcome = 0;  // lesh::leshper::loop_outcome
 	std::int32_t exit_status = 0;
 	// The function `lesh_run_shell_function` named, meaningful only while

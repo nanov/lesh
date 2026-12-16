@@ -33,10 +33,13 @@
 #include "leshper/event.h"
 #include "leshper/host.h"
 #include "ui/completion.h"
+#include "ui/history_search.h"
 #include "ui/shell_knowledge.h"
 
 #include <cstdint>
+#include <memory>
 #include <string_view>
+#include <vector>
 
 namespace lesh::ui {
 
@@ -59,10 +62,33 @@ public:
 	            directory_cache* directories) noexcept
 		: _knowledge(knowledge), _completion(completion), _directories(directories) {}
 
+	// The history Up/Down walk (#253). BORROWED and nullable the same way: null
+	// is "no history", and Up finds nothing. A setter rather than a constructor
+	// argument so it composes with either constructor above.
+	void set_history(const history_source* history) noexcept { _history = history; }
+
 	[[nodiscard]] std::uint32_t classify_command(std::string_view name) const override;
 
 	[[nodiscard]] bool carry_out(const leshper::want_completion& what,
 	                             leshper::completion_candidates& answer) override;
+
+	// Up/Down's door (#253). A `fresh` question opens a cursor on the history
+	// as it is NOW and holds it; every later question indexes into what that
+	// cursor has yielded, pulling only the entries it has not reached yet. So a
+	// step is amortised O(1) whatever the history's size, Down re-reads an entry
+	// it already has, and a sibling's append mid-walk is in the NEXT walk's
+	// snapshot, never this one's (the owner's stable walk).
+	[[nodiscard]] bool carry_out(const leshper::want_history& what,
+	                             leshper::history_entry& answer) override;
+
+	// Drops the held walk - its snapshot, and the mapping that snapshot may be
+	// keeping alive. The session calls it when a line is accepted; a walk that
+	// outlived its line would answer the next line's Up from an old view.
+	void end_history_walk() noexcept;
+
+	// Entries the held walk has pulled from its cursor. A test instrument: the
+	// cost rule ("an Up step must not walk the whole store") is asserted by it.
+	[[nodiscard]] std::size_t history_entries_walked() const noexcept { return _walked.size(); }
 
 private:
 	const shell_knowledge* _knowledge;
@@ -73,6 +99,12 @@ private:
 	// The address-stable storage the event above points into. Mutable in spirit
 	// and in fact: `carry_out` is the only writer and it runs inside a turn.
 	completion_result _answer;
+
+	const history_source* _history = nullptr;
+	// The held walk and what it has yielded so far, index 0 = newest. The views
+	// point into the cursor's snapshot, so they die with it.
+	std::unique_ptr<history_cursor> _walk;
+	std::vector<std::string_view> _walked;
 };
 
 // The whole resolution, tables then filesystem, as a free function so a test can

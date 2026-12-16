@@ -141,4 +141,35 @@ bool editor_host::carry_out(const leshper::want_completion& what,
 	return true;
 }
 
+bool editor_host::carry_out(const leshper::want_history& what, leshper::history_entry& answer) {
+	if (_history == nullptr || what.index == 0)
+		return false;
+	// A NEW WALK TAKES A NEW SNAPSHOT, and only a new walk does. A question that
+	// is not fresh but finds no walk held - the session dropped it at accept and
+	// the editor's walk outlived the line - opens one too, rather than answering
+	// nothing for a key that obviously meant something.
+	if (what.fresh || !_walk) {
+		_walk = _history->open_cursor();
+		_walked.clear();
+	}
+	// PULL ONLY WHAT THE INDEX NEEDS. An Up asks for one more than it has; a
+	// Down asks for one it already holds and pulls nothing.
+	std::string_view entry;
+	while (_walked.size() < what.index) {
+		if (!_walk || !_walk->next(entry))
+			return false;
+		_walked.push_back(entry);
+	}
+	const std::string_view found = _walked[what.index - 1];
+	answer.computed_against = what.computed_against;
+	answer.text = found.data();
+	answer.length = found.size();
+	return true;
+}
+
+void editor_host::end_history_walk() noexcept {
+	_walk.reset();
+	_walked.clear();
+}
+
 } // namespace lesh::ui

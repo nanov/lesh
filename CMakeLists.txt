@@ -561,11 +561,13 @@ add_executable(lesh_tests
 	tests/unit/ui_history_property_tests.cpp
 	tests/unit/ui_history_stale_tests.cpp
 	tests/unit/ui_history_shared_tests.cpp
+	tests/unit/ui_history_recall_tests.cpp
 	tests/unit/ui_history_tests.cpp
 	tests/unit/ui_history_vacuum_tests.cpp
 	tests/unit/leshper_keymap_tests.cpp
 	tests/unit/ui_bind_tests.cpp
 	tests/unit/leshper_vi_tests.cpp
+	tests/unit/leshper_history_tests.cpp
 	tests/unit/ui_command_kind_tests.cpp
 	tests/unit/ui_knowledge_tests.cpp
 	tests/unit/ui_completion_tests.cpp

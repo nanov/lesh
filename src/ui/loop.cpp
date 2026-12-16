@@ -1362,8 +1362,10 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				if (_options.manage_terminal || _fds.output >= 0)
 					write_all(_fds.output, "^C\r\n");
 				apply_edit(_state, leshper::position{}, _state.buffer.end_position(), "");
-				// The history goes with the line, as at accept (#173).
+				// The history goes with the line, as at accept (#173), and the
+				// history WALK with it (#253).
 				_state.undo.reset();
+				_state.walk.end();
 				// The same rule accept follows, on both halves of what was applied.
 				_state.marks.clear();
 				_state.proposals.clear();
@@ -2153,6 +2155,9 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	if (!_state.buffer.text().empty())
 		apply_edit(_state, leshper::position{}, _state.buffer.end_position(), "");
 	_state.undo.reset();
+	// And so is the history walk (#253): the next Up starts from the newest
+	// entry with an empty draft, whatever this line recalled.
+	_state.walk.end();
 	_needs_render = true;
 	render();
 	return status;

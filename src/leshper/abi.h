@@ -644,6 +644,29 @@ int32_t lesh_completion_candidate(lesh_editor* editor, size_t index, char* out,
                                   size_t capacity, size_t* length_out, uint32_t* kind_out);
 
 /* ------------------------------------------------------------------------- */
+/* History navigation, from the ACTION side (#253)                            */
+/*                                                                            */
+/* `previous-history` / `next-history` as ONE verb with a signed step. The     */
+/* host holds the walk's snapshot (`want_history`); the editor holds where the */
+/* walk is and the draft, the line that was being typed before the first Up.  */
+/* ------------------------------------------------------------------------- */
+
+/* Moves the history walk `by` entries - positive is OLDER - and stages what it
+ * lands on as the whole buffer, cursor at the end.
+ *
+ * The first move of a walk keeps the staged buffer as the draft and asks the
+ * host for a fresh snapshot; walking newer past the newest entry stages the
+ * draft again. A walk lasts until the line is EDITED (any generation other
+ * than the one the last move left, an undo included) or accepted, and then the
+ * next older move starts a new one - so a recalled line that was edited
+ * becomes the next walk's draft.
+ *
+ * `*moved_out` (may be NULL) is how far the walk actually went, signed: zero
+ * past the oldest entry, or newer than the draft, and then nothing is staged.
+ * LESH_ERR_NOTFOUND when no host is attached. */
+int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out);
+
+/* ------------------------------------------------------------------------- */
 /* Modes and the keymap stack (#117 decision 5, #119)                         */
 /*                                                                            */
 /* THE DECISION #118 LEFT OPEN, and it is decided here. The actions that enter */
