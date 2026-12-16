@@ -170,6 +170,16 @@ it redundant, and a `stat` per keystroke is a syscall on the autosuggest path.
   there is no `history merge` command. Foreign items appear as soon as a reload
   produces a new view. `session_id` exists only for the dedup tie-break.
 
+Amended by #248 (owner decision, 2026-12-16: own session first). The log is
+in the watch too, and a drain reads its TAIL past the last whole frame; a
+shrunk or replaced log, or a reload of Tier 1, re-reads it from zero, so "the
+log is read at open and vacuum only" no longer holds. The walk is now FOUR
+tiers: own items since the last vacuum, the own archive (what this session's
+vacuums moved into the blob, kept so it still ranks first), other sessions'
+log frames (this session's own frames are skipped on read), then the blob.
+`session_id` now also decides which tier an item ranks in, not only the
+dedup tie-break.
+
 ### Vacuum (fish `save_internal_via_rewrite`)
 
 Countdown starts random in `[0, 25)`, then every 25 appends (`kVacuumFrequency`,
