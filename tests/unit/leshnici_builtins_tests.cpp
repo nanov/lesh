@@ -3016,6 +3016,42 @@ TEST_F(LeshniciUtilitiesTest, LsPlusFormatSharesOneLineAndSplitsOnTheNewline) {
 	EXPECT_NE(empty.find(" 0  " + data_file("old") + "\n"), std::string::npos) << empty;
 }
 
+TEST_F(LeshniciUtilitiesTest, LsPlusFormatTakesNstrftimesFlagsOnN) {
+	// gnulib's `%N` takes the `_`, `-` and `0` padding flags (and `^`, `#`, which
+	// change nothing for digits) before its width, and a width of none or zero is
+	// nine. The digits are trimmed of trailing zeros and padded back to the width
+	// with the flag's pad - so `-` is the trimmed digits alone. Every expected
+	// value here is gls 9.12's, for a time whose nanoseconds are 500000000.
+	write_file("half", "");
+	struct timeval half[2];
+	half[0].tv_sec = kOldEpoch;
+	half[0].tv_usec = 500000;
+	half[1] = half[0];
+	ASSERT_EQ(::utimes(data_file("half").c_str(), half), 0);
+	const auto cell = [&](const std::string& format) {
+		const std::string line =
+			capture("ls -g --time-style='+[" + format + "]' " + data_file("half"));
+		const std::size_t open = line.find('[');
+		const std::size_t close = line.find(']', open);
+		return open == std::string::npos || close == std::string::npos
+			? line
+			: line.substr(open + 1, close - open - 1);
+	};
+	EXPECT_EQ(cell("%N"), "500000000");
+	EXPECT_EQ(cell("%0N"), "500000000");
+	EXPECT_EQ(cell("%00N"), "500000000");
+	EXPECT_EQ(cell("%-N"), "5");
+	EXPECT_EQ(cell("%_N"), "5        ");
+	EXPECT_EQ(cell("%_3N"), "5  ");
+	EXPECT_EQ(cell("%-3N"), "5");
+	EXPECT_EQ(cell("%03N"), "500");
+	EXPECT_EQ(cell("%3N"), "500");
+	EXPECT_EQ(cell("%12N"), "500000000000");
+	EXPECT_EQ(cell("%_12N"), "5           ");
+	EXPECT_EQ(cell("%^N"), "500000000");
+	EXPECT_EQ(cell("%#N"), "500000000");
+}
+
 TEST_F(LeshniciUtilitiesTest, LsTimeStyleTheVariableSpeaksOnlyWhenNoFlagDid) {
 	const scoped_timezone utc{"UTC0"};
 	write_file("old", "");
