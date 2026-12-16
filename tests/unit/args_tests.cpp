@@ -962,6 +962,35 @@ TEST(Args, UsageSpellsALongOnlyRowByItsName) {
 	EXPECT_EQ(text.find("  - "), std::string::npos) << text;
 }
 
+namespace {
+struct hidden_opts {
+	bool plain = false;
+	bool secret = false;
+};
+// coreutils' own shape (#217): `tail ---disable-inotify` is a long name that
+// itself begins with a dash, and it is not in `--help`.
+constexpr auto kHidden = args::spec<hidden_opts>(
+	args::option{'p', "plain", args::field<&hidden_opts::plain>}.help("listed"),
+	args::option{'\0', "-disable-inotify", args::field<&hidden_opts::secret>}.hidden());
+} // namespace
+
+TEST(Args, AHiddenRowIsParsedButNeverListed) {
+	words w{{"tail", "---disable-inotify", "-p", "f"}};
+	const auto r = args::parse(kHidden, w.argv());
+	ASSERT_FALSE(r.err);
+	EXPECT_TRUE(r.opts.secret) << "three dashes are `--` and a name that starts with one";
+	EXPECT_TRUE(r.opts.plain);
+
+	std::string text;
+	const args::sink out{[](void* context, std::string_view piece) {
+		                     static_cast<std::string*>(context)->append(piece);
+	                     },
+	                     &text};
+	args::write_usage(out, "tail", kHidden);
+	EXPECT_EQ(text.find("inotify"), std::string::npos) << text;
+	EXPECT_NE(text.find("--plain"), std::string::npos) << text;
+}
+
 // ---------------------------------------------------------------------------
 // The error kinds
 // ---------------------------------------------------------------------------
