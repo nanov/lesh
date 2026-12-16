@@ -1962,3 +1962,66 @@ TEST_F(PatternSubstitutionTest, AssignmentsJoinWhatTheyCannotKeepApart) {
 	EXPECT_EQ(value("${x/b/'q'}", value_context::assignment), "aqc");
 	EXPECT_EQ(value("${x/b/~}", value_context::assignment), "a/home/testerc");
 }
+
+// --- trims on the positional parameters: ${@#pat} and its kin (#244) ---------
+
+class ExpanderTrimArgumentsTest : public SubstringTest {};
+
+// bash 5.3 and zsh 5.9 agree: "${@#?}" trims each parameter into a field of its
+// own, and unquoted ${@...} and ${*...} trim each one and then split.
+TEST_F(ExpanderTrimArgumentsTest, EachPositionalParameterOnItsOwn) {
+	params.args = {"ab", "cb"};
+	EXPECT_EQ(e("printf \"${@#?}\""), (fields_t{"printf", "b", "b"}));
+	EXPECT_EQ(e("printf \"${@##*a}\""), (fields_t{"printf", "b", "cb"}));
+	EXPECT_EQ(e("printf \"${@%b}\""), (fields_t{"printf", "a", "c"}));
+	EXPECT_EQ(e("printf \"${@%%?*}\""), (fields_t{"printf", "", ""}));
+	EXPECT_EQ(e("printf \"${@#}\""), (fields_t{"printf", "ab", "cb"}));
+	EXPECT_EQ(e("printf \"x${@#?}y\""), (fields_t{"printf", "xb", "by"}));
+	EXPECT_EQ(e("printf ${*#?}"), (fields_t{"printf", "b", "b"}));
+	params.args = {"a.b.c", "d.e"};
+	EXPECT_EQ(e("printf ${*%%.*}"), (fields_t{"printf", "a", "d"}));
+	EXPECT_EQ(e("printf ${@%.*}"), (fields_t{"printf", "a.b", "d"}));
+	params.args = {"a b", "c d"};
+	EXPECT_EQ(e("printf ${@#?}"), (fields_t{"printf", "b", "d"}));
+	EXPECT_EQ(e("printf \"${@#?}\""), (fields_t{"printf", " b", " d"}));
+	params.args = {"ab", ""};
+	EXPECT_EQ(e("printf \"${@#a}\""), (fields_t{"printf", "b", ""}));
+	EXPECT_EQ(e("printf ${@#a}"), (fields_t{"printf", "b"}));
+}
+
+// "${*#pat}" is ONE value. zsh trims it after joining, bash trims each parameter
+// first (`b b` here); lesh follows zsh, as "${*/a/b}" does (#240).
+TEST_F(ExpanderTrimArgumentsTest, QuotedStarTrimsTheJoinedValue) {
+	params.args = {"ab", "cb"};
+	EXPECT_EQ(e("printf \"${*#?}\""), (fields_t{"printf", "b cb"}));
+	EXPECT_EQ(e("printf \"${*%?}\""), (fields_t{"printf", "ab c"}));
+	params.separators = "-";
+	EXPECT_EQ(e("printf \"${*##*-}\""), (fields_t{"printf", "cb"}));
+	params.separators = "";
+	EXPECT_EQ(e("printf \"${*#?}\""), (fields_t{"printf", "bcb"}));
+}
+
+TEST_F(ExpanderTrimArgumentsTest, NoParametersAreNoFields) {
+	params.args = {};
+	EXPECT_EQ(e("printf \"${@#a}\" z"), (fields_t{"printf", "z"}));
+	EXPECT_EQ(e("printf ${@#a} ${*%a} z"), (fields_t{"printf", "z"}));
+	EXPECT_EQ(e("printf \"${*#a}\""), (fields_t{"printf", ""}));
+	EXPECT_EQ(e("printf x\"${@#a}\"y"), (fields_t{"printf", "xy"}));
+	EXPECT_EQ(e("printf \"${@#$u}\" z"), (fields_t{"printf", "z"}))
+		<< "what the pattern expands is not content of the word";
+}
+
+TEST_F(ExpanderTrimArgumentsTest, MultibyteParametersTrimByCharacter) {
+	params.args = {"\xC3\xA9" "1", "\xC3\xA9\xC3\xA9" "2"};
+	EXPECT_EQ(e("printf \"${@#?}\""), (fields_t{"printf", "1", "\xC3\xA9" "2"}));
+	EXPECT_EQ(e("printf \"${@%?}\""), (fields_t{"printf", "\xC3\xA9", "\xC3\xA9\xC3\xA9"}));
+	EXPECT_EQ(e("printf \"${@##*\xC3\xA9}\""), (fields_t{"printf", "1", "2"}));
+}
+
+TEST_F(ExpanderTrimArgumentsTest, AssignmentsJoinEachTrimmedParameter) {
+	params.args = {"ab", "ac"};
+	EXPECT_EQ(value("${@#a}", value_context::assignment), "b c");
+	EXPECT_EQ(value("\"${@#a}\"", value_context::assignment), "b c");
+	EXPECT_EQ(value("${*#a}", value_context::assignment), "b c");
+	EXPECT_EQ(value("\"${*#a}\"", value_context::assignment), "b ac");
+}

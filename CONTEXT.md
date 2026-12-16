@@ -110,6 +110,12 @@ substitutes once into the joined value while `"${@/a/b}"` and unquoted
 `${*/a/b}` substitute per parameter. Follows bash in reading a QUOTED `/` as part
 of the pattern, and lesh's own rules in splitting an unquoted result (#240).
 
+**Trims** _[curated]_:
+`${x#pat}`, `${x##pat}`, `${x%pat}` and `${x%%pat}`: the shortest or longest
+match removed from the start or the end, by character. On `$@`, and on unquoted
+`$*`, each positional parameter is trimmed on its own. `"${*#pat}"` trims the
+joined value once, as zsh does; bash trims each parameter and then joins (#244).
+
 **Command substitution** _[floor]_:
 `$(...)` — replacing a command with its standard output, trailing newlines removed.
 _Avoid_: subshell, which names an execution environment, not this.

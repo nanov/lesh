@@ -2088,3 +2088,23 @@ TEST_F(ExecutorTest, PatternSubstitutionOfAnUnsetParameterUnderSetU) {
 	EXPECT_EQ(run("set -u; echo \"${unset/#/b}\"; exit 42"), 2);
 	EXPECT_EQ(run("set -u; x=; echo \"${x/#/b}\" > /dev/null; exit 42"), 42) << "set but empty";
 }
+
+// Trims on $@ and $* (#244), end to end: per parameter, except "${*#..}", which
+// trims the joined value as zsh does; and `set -u` with no parameters is no error.
+TEST_F(ExecutorTest, TrimsOnThePositionalParametersActPerParameter) {
+	EXPECT_EQ(capture("set -- ab cb; printf '<%s>' \"${@#?}\"; echo"), "<b><b>\n");
+	EXPECT_EQ(capture("set -- 'a b' 'c d'; printf '<%s>' ${@#?}; echo"), "<b><d>\n");
+	EXPECT_EQ(capture("set -- ab cb; printf '<%s>' \"${*#?}\"; echo"), "<b cb>\n");
+	EXPECT_EQ(capture("set -- a.b.c d.e; printf '<%s>' ${*%%.*}; echo"), "<a><d>\n");
+	EXPECT_EQ(capture("set -- ab ac; y=${@#a}; echo \"$y\""), "b c\n");
+	EXPECT_EQ(capture("set --; f() { echo $#; }; f \"${@#a}\"; f ${@#a}; f \"${*#a}\""),
+	          "0\n0\n1\n");
+	EXPECT_EQ(capture("set -u; set --; f() { echo $#; }; f \"${@#a}\" ${*%a} \"${*##a}\"; "
+	                  "y=${@#a}; echo \"[$y]\""),
+	          "1\n[]\n");
+	EXPECT_EQ(run("set -u; set --; echo \"${1#a}\"; exit 42"), 2) << "the control";
+	EXPECT_EQ(capture("set -- '\xC3\xA9" "1' '\xC3\xA9\xC3\xA9" "2'; printf '<%s>' \"${@#?}\"; echo"),
+	          "<1><\xC3\xA9" "2>\n");
+	// The unquoted result is a pattern like any trimmed value's.
+	EXPECT_EQ(capture("set -- '/d?v' x; echo ${@#x}"), "/dev\n");
+}
