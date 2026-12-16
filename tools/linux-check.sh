@@ -2,7 +2,7 @@
 # The gate, on Linux: `cmake --preset debug`, the build, and `ctest --preset debug`
 # in an Ubuntu 24.04 container with apt.llvm.org's clang and libc++ (#246).
 #
-#   tools/linux-check.sh                 # build and run the whole gate
+#   tools/linux-check.sh                 # build and run the whole gate, spec_dash included
 #   tools/linux-check.sh -R lesh_tests   # extra arguments go to ctest
 #   LLVM_VERSION=22 tools/linux-check.sh # another apt.llvm.org major
 #
@@ -13,15 +13,11 @@
 # them chmod a directory away from themselves, which root ignores.
 set -euo pipefail
 
-# spec_dash is left out unless asked for (`tools/linux-check.sh -R spec_dash`).
-# Its oracle is whatever `dash` the machine has, and Ubuntu's 0.5.12 is built
-# without LINENO and without collating symbols in brackets, and leaves signal 16
-# unnamed: 14 cases there measure that build rather than lesh (#246).
-if [ "$#" -eq 0 ]; then
-	set -- -E '^spec_dash$'
-	echo "linux-check: spec_dash excluded (Ubuntu's dash is not the oracle the corpus was written against)" >&2
-fi
-
+# spec_dash compares lesh with `dash`, and Ubuntu's own dash is not the one the
+# corpus was written against: Debian builds it without LINENO, and its matcher
+# has no collating symbols or equivalence classes in brackets. The image builds
+# upstream dash 0.5.12 with --enable-fnmatch (glibc's matcher has both), pinned
+# by checksum, and the configure step names it as the oracle (#246).
 llvm_version="${LLVM_VERSION:-23}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 image="lesh-linux-check:llvm${llvm_version}"
@@ -41,6 +37,15 @@ RUN apt-get update \
       "libc++-${LLVM_VERSION}-dev" "libc++abi-${LLVM_VERSION}-dev" \
  && locale-gen en_US.UTF-8 \
  && rm -rf /var/lib/apt/lists/* /tmp/llvm.sh
+ARG DASH_VERSION=0.5.12
+ARG DASH_SHA256=6a474ac46e8b0b32916c4c60df694c82058d3297d8b385b74508030ca4a8f28a
+RUN wget -qO /tmp/dash.tar.gz "http://gondor.apana.org.au/~herbert/dash/files/dash-${DASH_VERSION}.tar.gz" \
+ && echo "${DASH_SHA256}  /tmp/dash.tar.gz" | sha256sum -c - \
+ && tar -xzf /tmp/dash.tar.gz -C /tmp \
+ && cd "/tmp/dash-${DASH_VERSION}" \
+ && ./configure --enable-fnmatch --prefix=/opt/dash CC="clang-${LLVM_VERSION}" >/dev/null \
+ && make -j"$(nproc)" >/dev/null && make install >/dev/null \
+ && cd / && rm -rf /tmp/dash.tar.gz "/tmp/dash-${DASH_VERSION}"
 RUN mkdir -p /opt/homebrew/opt/llvm/bin \
  && ln -s "/usr/bin/clang-${LLVM_VERSION}" /opt/homebrew/opt/llvm/bin/clang \
  && ln -s "/usr/bin/clang++-${LLVM_VERSION}" /opt/homebrew/opt/llvm/bin/clang++ \
@@ -56,5 +61,5 @@ exec docker run --rm \
 	--volume "${root}:/src" \
 	--volume "${volume}:/src/build" \
 	"$image" \
-	bash -c 'cmake --preset debug >/dev/null && cmake --build --preset debug -j"$(nproc)" >/dev/null \
+	bash -c 'cmake --preset debug -DDASH_EXECUTABLE=/opt/dash/bin/dash >/dev/null && cmake --build --preset debug -j"$(nproc)" >/dev/null \
 	         && ctest --preset debug "$@"' ctest "$@"
