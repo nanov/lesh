@@ -4076,3 +4076,98 @@ TEST(UiPtyExecution, CtrlRTabPutsThePickOnTheLineAndCtrlGRestoresInBothModes) {
 		ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << mode_name(execution);
 	}
 }
+
+// ===========================================================================
+// `z` and the visited directories, on the real binary (#251)
+// ===========================================================================
+//
+// Every marker is COMPUTED (`$((1+1))`), so what is asserted is what ran: the
+// echo of a typed line never contains `at=2/`.
+
+TEST(UiPtyExecution, ACdIsAVisitAndZJumpsBackByKeywordInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		const std::string alpha = home.path() + "/work/alpha-proj";
+		const std::string other = home.path() + "/other";
+		std::filesystem::create_directories(alpha);
+		std::filesystem::create_directories(other);
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		std::size_t prompts = 1;
+		const auto run = [&](const std::string& line) {
+			shell.type(line + "\r");
+			++prompts;
+			ASSERT_TRUE(shell.wait_for(kPrompt, prompts))
+				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
+		};
+
+		run("cd \"$HOME/work/alpha-proj\"");
+		run("cd \"$HOME/other\"");
+		// The keyword is matched case-insensitively within the last component.
+		run("z ALPHA");
+		run("echo \"at=$((1+1))$PWD\"");
+		EXPECT_TRUE(shell.wait_for("at=2" + alpha))
+			<< mode_name(execution) << ": z did not jump; saw: " << shell.seen();
+
+		// The current directory is never the answer, and a miss says so with 1.
+		run("z alpha; echo \"st=$((0+0))$?\"");
+		EXPECT_TRUE(shell.wait_for("you are already in the only match")) << mode_name(execution);
+		EXPECT_TRUE(shell.wait_for("st=01")) << mode_name(execution);
+		run("z nothing-like-it; echo \"miss=$((0+0))$?\"");
+		EXPECT_TRUE(shell.wait_for("no match found")) << mode_name(execution);
+		EXPECT_TRUE(shell.wait_for("miss=01")) << mode_name(execution);
+
+		// `z -` is the previous directory, and `z -l` lists with scores.
+		run("z -");
+		run("echo \"back=$((1+1))$PWD\"");
+		EXPECT_TRUE(shell.wait_for("back=2" + other)) << mode_name(execution);
+		run("z -l");
+		EXPECT_TRUE(shell.wait_for_uncoloured(alpha + "\r\n")) << mode_name(execution);
+	}
+}
+
+TEST(UiPtyExecution, AVisitInOneTerminalIsAJumpTargetInAnotherInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		const std::string beta = home.path() + "/shared/beta-dir";
+		std::filesystem::create_directories(beta);
+		shell_on_a_pty a{home, "xterm-256color", execution};
+		shell_on_a_pty b{home, "xterm-256color", execution};
+		ASSERT_TRUE(a.alive() && b.alive()) << mode_name(execution);
+		ASSERT_TRUE(a.wait_for(kPrompt)) << mode_name(execution);
+		ASSERT_TRUE(b.wait_for(kPrompt)) << mode_name(execution);
+
+		a.type("cd \"$HOME/shared/beta-dir\"\r");
+		ASSERT_TRUE(a.wait_for(kPrompt, 2)) << mode_name(execution);
+
+		// B never visited it: only A's visit, read from the shared log, can
+		// make `z beta` go there.
+		b.type("z beta; echo \"b-at=$((1+1))$PWD\"\r");
+		EXPECT_TRUE(b.wait_for("b-at=2" + beta))
+			<< mode_name(execution) << ": B did not see A's visit; saw: " << b.seen();
+	}
+}
+
+TEST(UiPty, LeshperImportZoxideMergesItsDatabaseOnceAndZUsesIt) {
+	const scratch_home home{kRc};
+	const std::string gamma = home.path() + "/proj/gamma";
+	std::filesystem::create_directories(gamma);
+	std::filesystem::create_directories(home.path() + "/zo");
+	{
+		std::ofstream db{home.path() + "/zo/db.txt"};
+		db << "1797443498\t0000004.00\t" << gamma << "\n"
+		   << "1797443498\t0000001.00\t/nonexistent/delta\n";
+	}
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("_ZO_DATA_DIR=\"$HOME/zo\" leshper import zoxide\r");
+	EXPECT_TRUE(shell.wait_for(": 2 new, 0 raised, 0 unchanged, 0 skipped")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+	shell.type("leshper import zoxide \"$HOME/zo/db.txt\"\r");
+	EXPECT_TRUE(shell.wait_for(": 0 new, 0 raised, 2 unchanged, 0 skipped")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3));
+	shell.type("z gam; echo \"g-at=$((1+1))$PWD\"\r");
+	EXPECT_TRUE(shell.wait_for("g-at=2" + gamma)) << shell.seen();
+}

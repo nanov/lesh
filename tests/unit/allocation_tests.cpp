@@ -9,6 +9,7 @@
 #include "leshper/registry.h"
 #include "leshnici/leshnici.h"
 #include "ui/prompt/prompt.h"
+#include "ui/history/directories.h"
 #include "ui/history/store.h"
 #include "ui/editor_host.h"
 #include "leshper/state.h"
@@ -1389,6 +1390,41 @@ TEST_F(AllocationTest, AHistoryDrainThatFindsNoChangeNeverReachesTheHeap) {
 	EXPECT_EQ(drained, 0u) << "a drain that found nothing reached the heap";
 	EXPECT_EQ(storage.log_bytes_read(), read_before);
 	EXPECT_EQ(storage.reloads(), 0u);
+}
+
+TEST_F(AllocationTest, AWarmDirectoryVisitAndQueryNeverReachTheHeap) {
+	// #251: a visit runs at every command boundary that moved, and `z` asks at
+	// every jump. A visit to a directory the store already knows is a lookup,
+	// a frame encoded into a kept buffer, the locked append and the tail read
+	// into another kept buffer - and a warm query reuses its candidate heap.
+	lesh::testing::temp_path scratch;
+	ui::history::directory_store store;
+	ASSERT_TRUE(store.open(scratch.file("lesh")).log_writable);
+	for (int i = 0; i < 64; ++i)
+		store.visit("/w/dir-" + std::to_string(i), 1'800'000'000);
+	store.visit("/w/dir-7", 1'800'000'001);
+
+	const std::vector<std::string_view> words{"w", "DIR-7"};
+	ui::history::directory_query question;
+	question.words = words;
+	question.now = 1'800'000'002;
+	question.existing_only = false;
+	std::size_t seen = 0;
+	const std::function<bool(std::string_view, double)> count = [&seen](std::string_view, double) {
+		++seen;
+		return true;
+	};
+	store.query(question, count);
+
+	const size_t visited = mallocs_during([&] {
+		for (int i = 0; i < 20; ++i)
+			store.visit("/w/dir-7", 1'800'000'003);
+	});
+	EXPECT_EQ(visited, 0u) << "a visit to a known directory reached the heap";
+	const size_t asked = mallocs_during([&] { store.query(question, count); });
+	EXPECT_EQ(asked, 0u) << "a warm query reached the heap";
+	EXPECT_EQ(seen, 2u);
+	EXPECT_DOUBLE_EQ(store.entry("/w/dir-7")->first, 22.0);
 }
 
 TEST_F(AllocationTest, ADirectoryCacheHitCostsNoHeap) {

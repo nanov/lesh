@@ -52,6 +52,8 @@ class prompt_console;
 class editor_console;
 // And the history's (#251): `leshper import`, which writes lesh's history file.
 class history_console;
+// #251's: see runtime/builtins.h.
+class directory_console;
 // And the third thing installed on those terms (#165): one row of the extension
 // builtin table leshnici hands the runtime at startup. Declared in
 // runtime/builtins.h, where `builtin_result` is, and only NAMED here - the span
@@ -779,6 +781,12 @@ public:
 		_history_console = console;
 	}
 	[[nodiscard]] history_console* history() const noexcept { return _history_console; }
+	// The visited-directory store `z` asks (#251), or null when there is no
+	// interactive host. Installed and taken away like the three consoles above.
+	void set_directory_console(directory_console* console) noexcept {
+		_directory_console = console;
+	}
+	[[nodiscard]] directory_console* directories() const noexcept { return _directory_console; }
 
 	// --- cooperation (#199, step 1a of #145) -----------------------------------
 	//
@@ -922,6 +930,8 @@ private:
 	editor_console* _editor_console = nullptr;
 	// Non-owning; see set_history_console.
 	history_console* _history_console = nullptr;
+	// Non-owning; see set_directory_console. Null in every non-interactive shell.
+	directory_console* _directory_console = nullptr;
 	// Non-owning; see set_cooperation. NEVER NULL - the static no-op is what a
 	// shell nobody hosts cooperates with, so the runtime has no null check for it.
 	runtime::cooperation* _cooperation = &noop_cooperation();

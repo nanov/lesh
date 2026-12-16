@@ -1086,6 +1086,32 @@ beside them. atuin's duration is dropped: `history.fbs` has no field for it.
 _Avoid_: calling it sync (#255); expecting imported commands to rank as this
 session's own.
 
+**Visit** _[lesh]_:
+One change of an interactive session's logical `$PWD`, seen at the command
+boundary (`refresh_prompt`), which scores one in the **Directory store** (#251).
+zoxide's `--hook pwd` as bash runs it: `cd`, `z`, a sourced script or a bound
+function that moved all count once, the directory a shell starts in does not,
+and `$HOME` is removed rather than ranked. A line that passes THROUGH
+directories (`cd a; cd b`) scores only where it ended, where zsh's `chpwd` hook
+would score both.
+_Avoid_: deriving visits from history entries' `cwd` - a command run in a
+directory is not a visit to it.
+
+**Directory store** _[lesh]_:
+`ui::history::directory_store` (`src/ui/history/directories.h`, #251): zoxide's
+database, kept by lesh. Ranks, frecency, aging, keyword matching and the lazy
+drop are zoxide 0.11's to the constant, so an imported database keeps its
+meaning. Its file is `directories.log` beside the history, in the history's
+frame format, appended under the history's lock and shared live the same way:
+each append reads the log's tail, so every terminal folds every visit in file
+order and holds the same ranks. Frames are visits, imports (merged by max, so
+`leshper import zoxide` twice changes nothing) and removals; a log far longer
+than its table is compacted into one import frame per directory. `z` asks it
+through `runtime::directory_console`, which only an interactive session
+installs.
+_Avoid_: calling it the history, or a cache - it is the only place the ranks
+live.
+
 **Capability surface** _[lesh]_:
 The flat C ABI a plugin is written against. Everything a plugin can do, and nothing
 that requires C++ types or pointers into the arena.

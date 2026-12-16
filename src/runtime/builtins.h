@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -565,6 +566,52 @@ public:
 
 protected:
 	history_console() = default;
+};
+
+// ---------------------------------------------------------------------------
+// The visited directories (#251).
+// ---------------------------------------------------------------------------
+//
+// zoxide's database, kept by the interactive host: `z` asks it for the
+// best-ranked directory matching some words, `z -l` lists it, and `leshper
+// import zoxide` merges zoxide's own file into it. The fourth console on the
+// same terms as the three above - declared here, implemented in `src/ui/` over
+// the store (`ui/history/directories.h`), installed by the session with
+// `state.set_directory_console(&c)` and read back through
+// `state.directories()`, NULL IN EVERY NON-INTERACTIVE SHELL. The visits
+// themselves never cross this door: the host scores one at its own command
+// boundary when it sees `$PWD` change, so `cd` knows nothing of it.
+class directory_console {
+public:
+	virtual ~directory_console();
+
+	directory_console(const directory_console&) = delete;
+	directory_console& operator=(const directory_console&) = delete;
+
+	// zoxide's three answers to `z foo bar`.
+	enum class outcome : std::uint8_t {
+		found,
+		no_match,        // "no match found"
+		only_excluded,   // "you are already in the only match"
+	};
+
+	// The best-ranked EXISTING directory matching every word (zoxide's rules),
+	// other than `exclude` - the current directory - into `out`.
+	virtual outcome best(std::span<const std::string_view> words, std::string_view exclude,
+	                     std::string& out) = 0;
+
+	// Every existing match, best first, one `zoxide query -ls` line each (the
+	// score to one decimal, right-aligned in six columns and clamped to
+	// 0..9999, a space, the path), appended to `out`.
+	virtual void list(std::span<const std::string_view> words, std::string& out) = 0;
+
+	// `leshper import zoxide [PATH]`: reads zoxide's database - `PATH`, or
+	// where zoxide keeps it when `PATH` is empty - and merges it. True with the
+	// one-line summary in `line`, false with the reason in `line`.
+	virtual bool import_zoxide(std::string_view path, std::string& line) = 0;
+
+protected:
+	directory_console() = default;
 };
 
 // ---------------------------------------------------------------------------

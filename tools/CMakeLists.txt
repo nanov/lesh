@@ -34,3 +34,8 @@ target_link_libraries(lesh_history_share_bench PRIVATE lesh_ui)
 # Release numbers only.
 add_executable(lesh_completion_bench completion_bench.cpp)
 target_link_libraries(lesh_completion_bench PRIVATE lesh_ui)
+
+# The directory store (#251): one visit, `z` over 10k directories, and a zoxide
+# import. Release numbers only.
+add_executable(lesh_directory_bench directory_bench.cpp)
+target_link_libraries(lesh_directory_bench PRIVATE lesh_ui)

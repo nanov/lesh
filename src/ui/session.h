@@ -62,6 +62,7 @@ class engine;
 
 namespace lesh::ui::history {
 class store;
+class directory_store;
 }
 
 namespace lesh::ui {
@@ -245,6 +246,12 @@ struct provider_bundle {
 	// historical implementation), and nothing wires it any more; `~/.lesh_history`
 	// is neither written nor read by a running lesh.
 	history_recorder* recorder = nullptr;
+
+	// THE VISITED DIRECTORIES (#251): zoxide's database, which `z` asks and
+	// which the session scores a visit in whenever it sees the logical `$PWD`
+	// change at a command boundary. Null - every test that does not ask for one
+	// - scores nothing, and `z` with words then has no store to ask.
+	history::directory_store* directories = nullptr;
 };
 
 // ---------------------------------------------------------------------------

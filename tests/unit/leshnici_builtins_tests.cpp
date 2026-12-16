@@ -4892,3 +4892,123 @@ TEST_F(LeshniciUtilitiesFollowTest, ALiveReaderKeepsTheFollowGoingAndLosesNothin
 	ASSERT_EQ(host.woken_by.front().size(), 2u);
 	EXPECT_EQ(host.woken_by.front().back(), STDOUT_FILENO);
 }
+
+// ---------------------------------------------------------------------------
+// `z` and `leshper import` (#251), over a console the test owns
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The directory store's door, answered by the test: what `z` asked is recorded
+// and what it gets is scripted. The store behind the real one is
+// `UiDirectoryStore`'s; this is the builtin's branches.
+class scripted_directories final : public directory_console {
+public:
+	outcome answer = outcome::found;
+	std::string target;
+	std::vector<std::string> asked;
+	std::string excluded;
+	std::string imported_from = "(none)";
+
+	outcome best(std::span<const std::string_view> words, std::string_view exclude,
+	             std::string& out) override {
+		asked.assign(words.begin(), words.end());
+		excluded.assign(exclude);
+		out = target;
+		return answer;
+	}
+	void list(std::span<const std::string_view> words, std::string& out) override {
+		asked.assign(words.begin(), words.end());
+		out += "   4.0 /listed\n";
+	}
+	bool import_zoxide(std::string_view path, std::string& line) override {
+		imported_from.assign(path);
+		line = "zoxide: 1 directories from x: 1 new, 0 raised, 0 unchanged, 0 skipped";
+		return true;
+	}
+};
+
+// `z` cds IN THIS PROCESS, so every case puts the working directory back. An
+// earlier case may have left the process in a directory since deleted, where
+// getcwd fails on Linux; the temp directory stands in for it then.
+std::filesystem::path working_directory_or_temp() {
+	std::error_code error;
+	std::filesystem::path here = std::filesystem::current_path(error);
+	return error ? std::filesystem::temp_directory_path() : here;
+}
+
+class LeshniciZTest : public LeshniciBuiltinsTest {
+protected:
+	std::filesystem::path before = working_directory_or_temp();
+	scripted_directories directories;
+
+	void SetUp() override {
+		LeshniciBuiltinsTest::SetUp();
+		state.opts().leshnici = true;
+	}
+	void TearDown() override {
+		state.set_directory_console(nullptr);
+		std::filesystem::current_path(before);
+	}
+};
+
+} // namespace
+
+TEST_F(LeshniciZTest, WordsAskTheStoreAndTheAnswerIsCdsToCarryOut) {
+	state.set_directory_console(&directories);
+	directories.target = data;
+	EXPECT_EQ(run("cd " + scratch.dir() + "; z Da TA"), 0);
+	EXPECT_EQ(directories.asked, (std::vector<std::string>{"Da", "TA"}));
+	EXPECT_EQ(directories.excluded, scratch.dir()) << "the current directory is excluded";
+	std::string_view pwd;
+	ASSERT_TRUE(state.lookup("PWD", pwd));
+	EXPECT_EQ(pwd, data);
+	ASSERT_TRUE(state.lookup("OLDPWD", pwd));
+	EXPECT_EQ(pwd, scratch.dir());
+
+	directories.answer = directory_console::outcome::no_match;
+	EXPECT_EQ(capture("z nothing 2>&1; echo \"st=$?\""), "lesh:1:3: z: no match found\nst=1\n");
+	directories.answer = directory_console::outcome::only_excluded;
+	EXPECT_EQ(capture("z data 2>&1; echo \"st=$?\""),
+	          "lesh:1:3: z: you are already in the only match\nst=1\n");
+	EXPECT_EQ(capture("z -l a b"), "   4.0 /listed\n");
+	EXPECT_EQ(directories.asked, (std::vector<std::string>{"a", "b"}));
+}
+
+TEST_F(LeshniciZTest, ThePathFormsAreCdAndNeedNoStore) {
+	// No console: a script with `set -o leshnici` has no store, and the forms
+	// that are a plain `cd` still work.
+	EXPECT_EQ(run("cd " + data + "; z " + scratch.dir()), 0);
+	std::string_view pwd;
+	ASSERT_TRUE(state.lookup("PWD", pwd));
+	EXPECT_EQ(pwd, scratch.dir());
+	EXPECT_EQ(run("z -"), 0);
+	ASSERT_TRUE(state.lookup("PWD", pwd));
+	EXPECT_EQ(pwd, data);
+	EXPECT_EQ(run("z -- " + scratch.dir()), 0);
+	ASSERT_TRUE(state.lookup("PWD", pwd));
+	EXPECT_EQ(pwd, scratch.dir());
+	EXPECT_EQ(run("HOME=" + data + "; z"), 0);
+	ASSERT_TRUE(state.lookup("PWD", pwd));
+	EXPECT_EQ(pwd, data);
+	// A query has nothing to ask.
+	EXPECT_EQ(capture("z somewhere 2>&1; echo \"st=$?\""),
+	          "lesh:1:3: z: no directory store in this shell\nst=1\n");
+}
+
+TEST_F(LeshniciZTest, LeshperImportDispatchesBySourceAndNeedsAStore) {
+	EXPECT_EQ(capture("leshper import zoxide 2>&1; echo \"st=$?\""),
+	          "lesh:1:3: leshper: import zoxide: no directory store in this shell\nst=1\n");
+	state.set_directory_console(&directories);
+	EXPECT_EQ(capture("leshper import zoxide /some/db.txt 2>&1; echo \"st=$?\""),
+	          "zoxide: 1 directories from x: 1 new, 0 raised, 0 unchanged, 0 skipped\nst=0\n");
+	EXPECT_EQ(directories.imported_from, "/some/db.txt");
+	(void)capture("leshper import zoxide");
+	EXPECT_EQ(directories.imported_from, "") << "no PATH: the console looks where zoxide does";
+	EXPECT_EQ(capture("leshper import nosuch 2>&1; echo \"st=$?\""),
+	          "lesh:1:3: leshper: import: nosuch: no such source\nst=2\n");
+	EXPECT_EQ(capture("leshper import 2>&1; echo \"st=$?\""),
+	          "lesh:1:3: leshper: import: missing source (atuin or zoxide)\nst=2\n");
+	EXPECT_EQ(capture("leshper import zoxide a b 2>&1; echo \"st=$?\""),
+	          "lesh:1:3: leshper: import: too many operands\nst=2\n");
+}

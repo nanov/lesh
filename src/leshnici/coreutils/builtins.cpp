@@ -1,6 +1,7 @@
 #include "leshnici/leshnici.h"
 
 #include "leshnici/coreutils/builtins.h"
+#include "leshnici/jump/z.h"
 #include "runtime/builtins.h"
 #include "runtime/diagnostic.h"
 #include "runtime/shell_state.h"
@@ -29,13 +30,16 @@ namespace {
 // four rows, which is cheaper than any structure that would make the order
 // matter; when this list is long enough for that to be false it wants a sorted
 // table and a binary search, not a rearrangement.
-constexpr std::array<runtime::extension_builtin, 4> kExtensionBuiltins = {{
+constexpr std::array<runtime::extension_builtin, 5> kExtensionBuiltins = {{
 	{"cat", &coreutils::builtin_cat, &coreutils::usage_cat},
 	{"head", &coreutils::builtin_head, &coreutils::usage_head},
 	// 2: GNU ls's LS_FAILURE for a write that failed (#233), where the other
 	// three exit 1.
 	{"ls", &coreutils::builtin_ls, &coreutils::usage_ls, 2},
 	{"tail", &coreutils::builtin_tail, &coreutils::usage_tail},
+	// zoxide's jump (#251). Not a coreutils clone, but an interactive builtin
+	// with the same visibility rule, so the same table.
+	{"z", &builtin_z, &usage_z},
 }};
 
 } // namespace
