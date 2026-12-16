@@ -232,6 +232,41 @@ on every drained signal, a superset of the abandoning Ctrl-C. The descriptor is 
 and the completion caches can hold one too; the history's #195 directory watch is
 that class now.
 
+**The watch topic is a list of consumers, each with its own watch (#247).** The
+loop's `watch` topic held one descriptor, the history's. With the git prompt
+cache (#247), the shared history log (#248) and the completion caches (#249)
+queued behind it, there were two shapes to choose from. One shared, host-owned
+`file_watch` that consumers add paths to would cost one kernel instance per shell
+instead of one per consumer. It fails on what a drain can say: `drain()` reports
+the KINDS of change and never which entry, so a shared instance cannot tell two
+consumers whose change it was. It also has no way to remove one consumer's
+entries, which a re-target on `cd` needs, and on Linux two consumers watching one
+inode in one instance share a single watch descriptor whose mask the second add
+replaces. So each consumer owns its watch, and the topic is a fixed array of
+`kMaxWatches` (4) `(fd, hook, consumer)` registrations keyed by the consumer's
+address. `attach_watch` with a consumer already there replaces its descriptor in
+place, which is how a consumer re-targets. `detach_watch(consumer)` frees the
+slot, and a full topic refuses, which is the same degradation a kernel that will
+not give out an instance already forces. Nothing allocates on attach or dispatch.
+The price is one kqueue or inotify instance per consumer: three per shell with
+all three consumers, against Linux's default `max_user_instances` of 128, and
+past that limit the consumer falls back as it would on any refusal.
+
+**The git cache drains at the read and is not on the topic.** A `git checkout`
+typed in this shell queues its event before the command exits, and the prompt
+drawn after it can come before the loop's next poll. In `LESH_EXECUTION=inline`
+no poll runs during a command at all. So the read has to ask the kernel itself in
+any case, and a drain is one `kevent64(..., KEVENT_FLAG_IMMEDIATE)` (macOS) or one
+`read` answering EAGAIN (Linux). Registering on the topic as well would wake the
+loop for every `git status` an editor runs in the background and buy nothing,
+because the prompt is not repainted while the user waits at it (zsh and fish do
+not repaint either). If a live repaint is ever wanted, the cache's `watch_fd()`
+joins the topic with a hook that re-renders. #248 can add its log-file watch to
+the history store's existing `file_watch`, where the kinds tell the two apart
+(`watch_content` for the log, `watch_entries` for the directory), and then needs
+no new registration. #249's consumer takes a slot of its own if it wants a wake,
+or drains at completion time on the same argument as git.
+
 **There is no fiber call stack.** Fibers are long-lived and wait for messages;
 they are never called. The host is the sole resumer, every yield returns to the
 host, and fibers reach each other only through a `slot` and a wake. minicoro's
