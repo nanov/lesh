@@ -2072,9 +2072,11 @@ TEST(UiPtyExecution, TheDirectoryCacheFollowsCdPathAndChmodInBothModes) {
 			<< mode_name(execution) << ": saw: " << shell.seen();
 		cancel();
 
-		// A file a command created, in the directory already listed.
+		// A file a command created, in the directory already listed. A prefix only
+		// the new file matches, so Tab inserts rather than opening a menu - and a
+		// listing that missed the create would offer nothing at all.
 		run(": > only_two_y.txt");
-		shell.type("cat only_two_\t");
+		shell.type("cat only_two_y\t");
 		EXPECT_TRUE(shell.wait_for_uncoloured("only_two_y.txt"))
 			<< mode_name(execution) << ": saw: " << shell.seen();
 		cancel();
