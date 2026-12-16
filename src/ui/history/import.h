@@ -26,6 +26,7 @@
 #include "ui/history/store.h"
 
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -52,6 +53,15 @@ struct import_report {
 // an interactive session's store picks the new `history.data` up through its
 // watch exactly as it does a sibling terminal's. So one implementation serves
 // both modes, and `src/main.cpp` installs it in both.
+namespace test_hooks {
+
+// Called with the attempt number (from 0) between each snapshot's `open` and
+// its `scan`, where a checkpoint landing would tear the read. Null in every
+// shipping run.
+void set_between_open_and_scan(std::function<void(int attempt)> hook);
+
+} // namespace test_hooks
+
 class import_console final : public runtime::history_console {
 public:
 	// `data_directory` is lesh's (`store::default_data_directory()`); nullopt

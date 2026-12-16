@@ -569,6 +569,59 @@ TEST_F(UiHistoryImport, ANewerRunInLeshIsKeptAndOwnCommandsStillComeFirst) {
 	EXPECT_EQ(first, "echo row 7") << "this session's command ranks before every import";
 }
 
+TEST_F(UiHistoryImport, ACheckpointThatTearsTheReadIsReadAgain) {
+	// A checkpoint landing between `open` and `scan` usually shows up as a page
+	// that does not parse - the scan's ERROR path - and `stable()` is what says
+	// it was a race and not damage. Attempt 0: the main file is rewritten in
+	// place mid-checkpoint (every page torn, one page longer). Attempt 1: the
+	// checkpoint finishes, so what that attempt read changed under it too.
+	// Attempt 2 reads a still file.
+	const std::string db = _temp.file("history.db");
+	const std::string pristine = bytes_of(k_fixtures + "/wal.db");
+	write_bytes(db, pristine);
+	write_bytes(db + "-wal", bytes_of(k_fixtures + "/wal.db-wal"));
+	const auto in_place = [](const std::string& path, const std::string& bytes) {
+		// `ofstream`'s truncation keeps the inode, as a checkpoint does.
+		write_bytes(path, bytes);
+	};
+	std::vector<int> attempts;
+	test_hooks::set_between_open_and_scan([&](int attempt) {
+		attempts.push_back(attempt);
+		if (attempt == 0) {
+			std::string torn = pristine;
+			std::fill(torn.begin() + 100, torn.end(), '\0');
+			torn.append(512, '\0');
+			in_place(db, torn);
+		} else if (attempt == 1) {
+			in_place(db, pristine);
+		}
+	});
+	store target;
+	target.set_automatic_vacuum(false);
+	(void)target.open(_temp.dir());
+	import_report report;
+	std::string error;
+	const bool imported = import_atuin(target, db, report, error);
+	test_hooks::set_between_open_and_scan(nullptr);
+	ASSERT_TRUE(imported) << error;
+	EXPECT_EQ(attempts, (std::vector<int>{0, 1, 2}));
+	EXPECT_EQ(report.retries, 2u);
+	EXPECT_EQ(report.rows, 302u);
+	EXPECT_EQ(report.imported, 122u);
+
+	// A file that is damaged and STILL is an error at once, never a retry.
+	std::string damaged = pristine;
+	std::fill(damaged.begin() + 100, damaged.end(), '\0');
+	write_bytes(db, damaged);
+	attempts.clear();
+	test_hooks::set_between_open_and_scan([&](int attempt) { attempts.push_back(attempt); });
+	EXPECT_FALSE(import_atuin(target, db, report, error));
+	test_hooks::set_between_open_and_scan(nullptr);
+	EXPECT_FALSE(error.empty());
+	EXPECT_EQ(attempts, std::vector<int>{0});
+	EXPECT_EQ(report.retries, 0u);
+}
+
 TEST_F(UiHistoryImport, AFileThatIsNotADatabaseImportsNothing) {
 	store target;
 	target.set_automatic_vacuum(false);
