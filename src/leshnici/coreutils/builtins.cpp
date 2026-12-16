@@ -3,7 +3,6 @@
 #include "leshnici/coreutils/builtins.h"
 #include "leshnici/jump/z.h"
 #include "runtime/builtins.h"
-#include "runtime/diagnostic.h"
 #include "runtime/shell_state.h"
 
 #include <array>
