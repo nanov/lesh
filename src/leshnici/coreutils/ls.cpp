@@ -134,8 +134,7 @@
 // So the default is now coreutils' 1024, `POSIXLY_CORRECT=1 ls -s` is the 512
 // POSIX asks for, and `-k` means what POSIX says it means everywhere the
 // environment or `POSIXLY_CORRECT` would have said otherwise. The BSD flavour
-// this file will grow (#181's ticket 7/7) is where a 512 default belongs, if it
-// belongs anywhere.
+// (#225) kept the same chain rather than taking a 512 default.
 //
 // THE SHAPE, top to bottom: the options and the one table that reads them; a
 // `fileinfo` and the arena its name lives in; the stat rule; the sort; the five
@@ -157,7 +156,7 @@
 //     `gobble_file`'s rule and most of the reason this beats the fork.
 //   - THE COLUMN SOLVER ALLOCATES NOTHING PER ATTEMPT. coreutils tries every
 //     column count from the widest down and keeps a running line length for
-//     each; the two vectors that hold those live on the lister and are resized,
+//     each; the vectors that hold those live on the lister and are resized,
 //     not reallocated, per directory.
 //
 // THE LONG FORMAT IS AN ORDERED COLUMN LIST, and that is #183's constraint
@@ -1915,7 +1914,7 @@ private:
 	std::deque<pending_directory> _pending;
 	std::vector<std::pair<dev_t, ino_t>> _active;  // the `-R` chain, for cycles
 
-	// The column solver's two arrays, sized to `max_cols` and reused.
+	// The column solver's arrays, sized from `max_cols` and reused.
 	std::vector<std::size_t> _column_widths;  // max_cols x max_cols, row-major
 	std::vector<std::size_t> _line_lengths;
 	std::vector<bool> _fits;
