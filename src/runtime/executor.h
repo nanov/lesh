@@ -120,11 +120,6 @@ public:
 	[[nodiscard]] int run_input(std::string_view source, bool echo_when_verbose = true,
 	                            script_input* input = nullptr);
 
-	// The port the expander takes (#11). The executor supplies it, rather than the
-	// expander depending on the executor - which is what breaks the cycle every
-	// shell surveyed in #14 has.
-	[[nodiscard]] command_runner& as_command_runner() noexcept { return _runner; }
-
 	// --- The interactive caller (#134) ---------------------------------------
 	//
 	// An INTERACTIVE shell reads many inputs through ONE executor - one per line

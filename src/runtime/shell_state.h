@@ -250,7 +250,6 @@ public:
 		return _positional;
 	}
 	void set_script_name(std::string name) { _script_name = std::move(name); }
-	[[nodiscard]] std::string_view script_name() const noexcept { return _script_name; }
 
 	// --- where the shell is (#76) ----------------------------------------------
 	//
@@ -373,8 +372,6 @@ public:
 
 	// POSIX: `shift n` discards the first n, and is an error if n exceeds $#.
 	[[nodiscard]] bool shift_positional(size_t n);
-
-	[[nodiscard]] int process_id() const noexcept { return _pid; }
 
 	// The path to this shell's own executable, resolved once at startup.
 	//

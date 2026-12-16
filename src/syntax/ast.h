@@ -485,7 +485,6 @@ public:
 	[[nodiscard]] uint32_t first_line() const noexcept { return _first_line; }
 	void set_first_line(uint32_t line) noexcept { _first_line = line; }
 
-	[[nodiscard]] size_t here_doc_count() const noexcept { return _here_docs.size(); }
 	[[nodiscard]] size_t region_count() const noexcept { return _regions.size(); }
 	[[nodiscard]] const text_region& region_at(uint32_t i) const noexcept { return _regions[i]; }
 

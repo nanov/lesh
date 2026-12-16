@@ -103,10 +103,6 @@ public:
 		return {line, column_at(start, offset)};
 	}
 
-	[[nodiscard]] uint32_t line_at(uint32_t offset) const noexcept {
-		return at(offset).line;
-	}
-
 private:
 	// COLUMNS COUNT CHARACTERS, NOT BYTES, and the case that distinguishes them is a
 	// UTF-8 line with a multi-byte character ahead of the fault.
