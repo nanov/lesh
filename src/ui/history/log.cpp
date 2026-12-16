@@ -191,7 +191,8 @@ void encode_frame(std::vector<std::byte>& out, std::span<const std::byte> payloa
 // ---------------------------------------------------------------------------
 
 log_scan for_each(std::span<const std::byte> bytes,
-                  const std::function<void(const record&)>& sink) {
+                  const std::function<void(const record&)>& sink,
+                  std::vector<std::byte>* foreign) {
 	// One reader for the walk, not one per frame: it owns the aligned scratch
 	// every payload is verified in (`blob.h`), and a log with a thousand frames
 	// should grow that buffer once.
@@ -199,8 +200,13 @@ log_scan for_each(std::span<const std::byte> bytes,
 	return for_each_frame(bytes, [&](std::uint8_t version, std::span<const std::byte> payload) {
 		// Somebody else's format, framed by rules we still share. Its length is
 		// as trustworthy as any other frame's, so walking over it is not a guess.
-		if (version != k_log_format_version)
+		if (version != k_log_format_version) {
+			// The same version and payload re-encode to the same length and
+			// CRC, so this is the frame verbatim.
+			if (foreign != nullptr)
+				encode_frame(*foreign, payload, version);
 			return frame_verdict::skipped;
+		}
 		record one;
 		// THE CRC AGREED AND THE PAYLOAD IS NOT A RECORD. Either a coincidence
 		// at a candidate header the resync should not have stopped at, or a

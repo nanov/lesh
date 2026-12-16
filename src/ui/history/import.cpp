@@ -15,6 +15,11 @@ namespace {
 // Snapshot reads before giving up on a database atuin keeps checkpointing.
 constexpr int k_attempts = 3;
 
+std::function<void(int)>& between_open_and_scan() {
+	static std::function<void(int)> hook;
+	return hook;
+}
+
 struct row {
 	std::string cmd;
 	std::string cwd;
@@ -61,6 +66,8 @@ bool read_rows(const std::string& path, std::vector<row>& rows, import_report& r
 		sqlite::reader db;
 		if (!db.open(path, error))
 			return false;
+		if (between_open_and_scan())
+			between_open_and_scan()(attempt);
 		const bool read = db.scan("history", columns, [&](std::span<const sqlite::value> got) {
 			++report.rows;
 			// Deleted (`atuin history delete`), or nothing to run: never imported.
@@ -81,10 +88,12 @@ bool read_rows(const std::string& path, std::vector<row>& rows, import_report& r
 			rows.push_back(std::move(one));
 			return true;
 		}, error);
-		if (!read)
-			return false;
+		// STABLE IS ASKED ON BOTH PATHS. A checkpoint landing mid-read usually
+		// shows up as a page that does not parse, which is the scan's error, not
+		// a wrong row; only a file that is still what `open` saw makes that
+		// error the file's own.
 		if (db.stable())
-			return true;
+			return read;
 		++report.retries;
 	}
 	error = "the database kept changing while it was read";
@@ -92,6 +101,10 @@ bool read_rows(const std::string& path, std::vector<row>& rows, import_report& r
 }
 
 } // namespace
+
+void test_hooks::set_between_open_and_scan(std::function<void(int attempt)> hook) {
+	between_open_and_scan() = std::move(hook);
+}
 
 bool import_atuin(store& target, const std::string& atuin_db, import_report& report,
                   std::string& error) {
@@ -145,6 +158,11 @@ bool import_atuin(store& target, const std::string& atuin_db, import_report& rep
 	const vacuum_result done = target.vacuum_now(records);
 	switch (done.status) {
 		case vacuum_status::renamed:
+			// WHAT WAS KEPT, not what was offered: at the cap the vacuum evicts
+			// the genuinely oldest records, and an imported one it took is a
+			// skip like any other.
+			report.skipped += records.size() - done.imported_kept;
+			report.imported = done.imported_kept;
 			return true;
 		case vacuum_status::refused:
 			error = "lesh's history file is not one this lesh may rewrite";

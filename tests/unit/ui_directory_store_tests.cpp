@@ -8,11 +8,13 @@
 #include <gtest/gtest.h>
 
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <fcntl.h>
@@ -322,6 +324,112 @@ TEST_F(UiDirectoryStore, CompactionRewritesTheLogAndASiblingReReadsIt) {
 	(void)fresh.open(dir);
 	EXPECT_EQ(fresh.entry("/w/odd"), a.entry("/w/odd"));
 	EXPECT_DOUBLE_EQ(fresh.entry("/w/even")->first, 26.0);
+}
+
+TEST_F(UiDirectoryStore, AFrameOfAnotherVersionSurvivesCompaction) {
+	// `read_tail` walks over a frame of another version by its length; the
+	// compaction must not then rewrite the log without it, or an older lesh
+	// erases a newer one's frames. Carried verbatim, in order, after the table.
+	const lesh::testing::temp_path scratch;
+	const std::string dir = scratch.file("lesh");
+	const std::string path = dir + "/" + directory_store::k_file_name;
+	directory_store a;
+	(void)a.open(dir);
+	a.visit("/w/a", kNow);
+	std::vector<std::byte> future;
+	const std::string_view one = "\x01" "a version-2 payload";
+	const std::string_view two = "and a second, in order";
+	encode_frame(future, std::span{reinterpret_cast<const std::byte*>(one.data()), one.size()},
+	             static_cast<std::uint8_t>(k_directory_log_version + 1));
+	encode_frame(future, std::span{reinterpret_cast<const std::byte*>(two.data()), two.size()},
+	             static_cast<std::uint8_t>(k_directory_log_version + 7));
+	{
+		std::ofstream log{path, std::ios::app | std::ios::binary};
+		log.write(reinterpret_cast<const char*>(future.data()),
+		          static_cast<std::streamsize>(future.size()));
+	}
+	a.visit("/w/b", kNow);
+	a.compact_now();
+	ASSERT_EQ(a.compactions(), 1u);
+
+	const auto contains = [&](const std::string& file) {
+		std::ifstream in{file, std::ios::binary};
+		const std::string bytes{std::istreambuf_iterator<char>{in}, {}};
+		const std::string wanted{reinterpret_cast<const char*>(future.data()), future.size()};
+		return bytes.find(wanted) != std::string::npos;
+	};
+	EXPECT_TRUE(contains(path)) << "both frames, adjacent and in their order";
+	directory_store fresh;
+	(void)fresh.open(dir);
+	EXPECT_EQ(fresh.entry("/w/a"), a.entry("/w/a"));
+	EXPECT_EQ(fresh.entry("/w/b"), a.entry("/w/b"));
+	EXPECT_EQ(fresh.size(), 2u);
+
+	// A second compaction - by the store that only ever read them from the
+	// compacted file - still carries them.
+	fresh.compact_now();
+	EXPECT_TRUE(contains(path));
+}
+
+TEST_F(UiDirectoryStore, AnAppendInsideTheCompactionsWindowIsNotLost) {
+	// The compactor renames the new log in, then opens it, then re-arms its
+	// watch. A sibling that already moved to the new inode can append in that
+	// window; the compactor must see it at its next use, not at the next event
+	// that happens to come. The hook puts the sibling's append exactly there,
+	// many times over.
+	const lesh::testing::temp_path scratch;
+	const std::string dir = scratch.file("lesh");
+	directory_store a;
+	directory_store b;
+	(void)a.open(dir);
+	(void)b.open(dir);
+	int round = 0;
+	a.set_compaction_hook([&] {
+		b.refresh();
+		b.visit("/w/raced/" + std::to_string(round), kNow);
+	});
+	for (round = 0; round < 50; ++round) {
+		a.visit("/w/mine", kNow);
+		a.compact_now();
+		a.refresh();
+		ASSERT_EQ(a.entry("/w/raced/" + std::to_string(round)), std::make_optional(std::pair{1.0, kNow}))
+			<< "round " << round;
+	}
+	a.set_compaction_hook(nullptr);
+	b.refresh();
+	EXPECT_EQ(a.size(), b.size());
+}
+
+TEST_F(UiDirectoryStore, CompactionsRacingAppendsLoseNoVisit) {
+	// The same race with no hook: one thread compacting, one appending, on two
+	// stores over one log. Every visit the appender made is in the compactor's
+	// table at the end, and the two tables agree.
+	const lesh::testing::temp_path scratch;
+	const std::string dir = scratch.file("lesh");
+	directory_store a;
+	directory_store b;
+	(void)a.open(dir);
+	(void)b.open(dir);
+	constexpr int k_visits = 300;
+	std::thread compactor{[&] {
+		// A pause between compactions: back to back, they starve the
+		// appender past `commit`'s four tries, which is its documented give-up
+		// (a sibling compacts once per thousands of visits), not this race.
+		for (int i = 0; i < 60; ++i) {
+			a.compact_now();
+			std::this_thread::sleep_for(std::chrono::milliseconds{2});
+		}
+	}};
+	for (int i = 0; i < k_visits; ++i) {
+		b.refresh();
+		b.visit("/w/visit/" + std::to_string(i), kNow);
+	}
+	compactor.join();
+	a.refresh();
+	b.refresh();
+	for (int i = 0; i < k_visits; ++i)
+		ASSERT_TRUE(a.entry("/w/visit/" + std::to_string(i)).has_value()) << i;
+	EXPECT_EQ(a.size(), b.size());
 }
 
 TEST_F(UiDirectoryStore, ATornTailIsLeftForTheNextReadAndDamageIsSkipped) {

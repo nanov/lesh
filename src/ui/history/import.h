@@ -15,7 +15,9 @@
 // IDEMPOTENT BY CONSTRUCTION. A row is SKIPPED when lesh already holds its
 // command line at the same time or later, when a newer row of this import
 // already carries that command line, when atuin marked it deleted, or when it
-// has no command. Everything else is IMPORTED. A second run over the same file
+// has no command, and when the history cap evicts it as older than everything
+// kept (the vacuum places imported runs by their own times). Everything else
+// is IMPORTED. A second run over the same file
 // therefore finds every command already there at its newest time and imports
 // nothing.
 //
@@ -26,6 +28,7 @@
 #include "ui/history/store.h"
 
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -52,6 +55,15 @@ struct import_report {
 // an interactive session's store picks the new `history.data` up through its
 // watch exactly as it does a sibling terminal's. So one implementation serves
 // both modes, and `src/main.cpp` installs it in both.
+namespace test_hooks {
+
+// Called with the attempt number (from 0) between each snapshot's `open` and
+// its `scan`, where a checkpoint landing would tear the read. Null in every
+// shipping run.
+void set_between_open_and_scan(std::function<void(int attempt)> hook);
+
+} // namespace test_hooks
+
 class import_console final : public runtime::history_console {
 public:
 	// `data_directory` is lesh's (`store::default_data_directory()`); nullopt

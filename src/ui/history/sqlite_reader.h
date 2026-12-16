@@ -108,7 +108,9 @@ private:
 	// they are while others are added.
 	std::unordered_map<std::uint32_t, std::vector<std::uint8_t>> _pages;
 	std::vector<std::uint8_t> _payload;   // an overflowing record, reassembled
-	std::size_t _visited = 0;             // pages walked in this scan: a cycle guard
+	// Pages this scan has walked or followed, by number. A b-tree or overflow
+	// page is used at most once, which bounds a scan by the file's own size.
+	std::vector<bool> _seen;
 	bool _stop = false;                   // the row callback said stop
 };
 

@@ -363,10 +363,12 @@ public:
 	// calls do exactly this, and a suite that had to make twenty-five of them
 	// per assertion would be a suite nobody reads.
 	//
-	// `imported` (#251) rides along with this session's records: commands from
-	// another shell's history, which the merge treats like any other session's
-	// - deduplicated on `cmd`, the newest run kept, ranked by recency among the
-	// OTHERS, because they enter the blob and never this session's archive.
+	// `imported` (#251) is merged with this vacuum: commands from another
+	// shell's history, which the merge treats like any other session's -
+	// deduplicated on `cmd`, the newest run kept, ranked by recency among the
+	// OTHERS, because they enter the blob and never this session's archive -
+	// and placed by their own timestamps, so the cap evicts the genuinely
+	// oldest (`vacuum_request::imported`). Oldest first.
 	vacuum_result vacuum_now(std::span<const record> imported = {});
 
 	// Vacuums attempted this session, whatever they answered.

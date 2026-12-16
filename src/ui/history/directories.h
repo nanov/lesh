@@ -195,6 +195,11 @@ public:
 	// tests.
 	void compact_now();
 
+	// Test-only: called inside a compaction, after the new log is renamed in
+	// and before this store has opened it - the window a sibling's append can
+	// land in. Null in every shipping run.
+	void set_compaction_hook(std::function<void()> hook) { _compaction_hook = std::move(hook); }
+
 	// --- Instruments -------------------------------------------------------
 	[[nodiscard]] std::size_t size() const noexcept { return _entries.size(); }
 	// The rank and last access of `path`, if it is in the table.
@@ -273,6 +278,13 @@ private:
 	std::vector<std::string> _words;
 	std::vector<candidate> _candidates;
 	std::vector<std::string> _drops;
+
+	// Whole frames this build skipped - another version's, or a kind it does
+	// not read - verbatim and in file order, for `compact_locked` to carry
+	// into the new log. Empty unless a newer lesh shares the file.
+	std::vector<std::byte> _foreign;
+	std::size_t _foreign_frames = 0;
+	std::function<void()> _compaction_hook;
 
 	std::size_t _compactions = 0;
 	std::size_t _rereads = 0;
