@@ -647,11 +647,35 @@ public:
 	//
 	// The descriptor is BORROWED. The loop never closes it and never reads it;
 	// whoever attached it owns it and must detach before it dies.
-	void attach_watch(int fd, void (*on_readable)(void* userdata),
-	                  void* userdata) noexcept;
-	void detach_watch() noexcept;
-	[[nodiscard]] int watch_fd() const noexcept { return _watch_fd; }
-	// Times the `watch` topic's hook has been run. A test waits on this.
+	//
+	// A LIST OF REGISTRATIONS, KEYED BY CONSUMER (#247). `userdata` is the
+	// consumer's identity: attaching again with the same one REPLACES that
+	// consumer's descriptor and hook - which is how a consumer re-targets, since
+	// re-opening its `file_watch` may hand it a different descriptor number - and
+	// a new one takes a free slot. Each consumer owns its own `file_watch`, so a
+	// drain needs no demultiplexing: `file_watch::drain` says what KIND of thing
+	// changed and never which entry, and one kernel instance shared by two
+	// consumers could not tell them which of them it was about. ADR-0011 §The
+	// watch topic has the alternative that was weighed.
+	//
+	// `kMaxWatches` SLOTS, FIXED, and no allocation anywhere: not at attach, not
+	// per turn, not on a drain. False when every slot is taken by somebody else -
+	// a refusal is the same degradation a kernel that will not give out an
+	// instance already forces on every consumer.
+	//
+	// A descriptor below zero or a null hook DETACHES that consumer, the
+	// both-or-neither rule: a descriptor with nothing to consume it would be
+	// polled forever and never drained.
+	static constexpr std::size_t kMaxWatches = 4;
+	bool attach_watch(int fd, void (*on_readable)(void* userdata), void* userdata) noexcept;
+	// Idempotent; a consumer that never attached is a no-op. Safe from inside a
+	// hook, including the consumer's own.
+	void detach_watch(const void* userdata) noexcept;
+	// The consumer's descriptor, or -1 when it has none.
+	[[nodiscard]] int watch_fd(const void* userdata) const noexcept;
+	[[nodiscard]] std::size_t watch_count() const noexcept;
+	// Times any `watch` hook has been run, over every consumer. A test waits on
+	// this.
 	[[nodiscard]] std::size_t watch_drains() const noexcept { return _watch_drains; }
 
 	// --- The read entry (#98, fish #9181) -----------------------------------
@@ -948,7 +972,7 @@ private:
 
 	void drain_tty(leshper::input_instant now, turn_result& result);
 	void drain_signal_topic(turn_result& result);
-	void drain_watch_topic(turn_result& result);
+	void drain_watch_topic(std::size_t slot, int polled_fd, turn_result& result);
 	void fire_timers(leshper::input_instant now, turn_result& result);
 
 	void handle(const leshper::event& incoming, turn_result& result);
@@ -1286,7 +1310,8 @@ private:
 	// THE TOPICS AND THE INTERESTS SHARE ONE ARRAY (#209). A turn's poll set is
 	// the fixed topics plus whatever descriptors `_awaits` names, so the array is
 	// sized for both and `turn` fills as many of its slots as this turn needs.
-	std::array<struct pollfd, static_cast<std::size_t>(topic::count_) +
+	// The `watch` topic is one topic and up to `kMaxWatches` descriptors.
+	std::array<struct pollfd, static_cast<std::size_t>(topic::count_) + (kMaxWatches - 1) +
 	                              kMaxAwaits * runtime::cooperation::kMaxWakeDescriptors>
 		_poll{};
 
@@ -1307,13 +1332,16 @@ private:
 	};
 	std::vector<timer_due> _timers;
 
-	// The `watch` topic (#195). Borrowed, and -1 means the topic does not exist
-	// this session - which is the ordinary state of every test that does not
-	// attach one, and of a shell whose data directory would not give out a
-	// notification descriptor.
-	int _watch_fd = -1;
-	void (*_watch_hook)(void*) = nullptr;
-	void* _watch_userdata = nullptr;
+	// The `watch` topic (#195; a list since #247). A slot whose `fd` is -1 is
+	// free, and all of them free means the topic does not exist this session -
+	// the ordinary state of every test that does not attach one, and of a shell
+	// whose data directory would not give out a notification descriptor.
+	struct watch_registration {
+		int fd = -1;
+		void (*hook)(void*) = nullptr;
+		void* userdata = nullptr;
+	};
+	std::array<watch_registration, kMaxWatches> _watches{};
 	std::size_t _watch_drains = 0;
 
 	unsigned _resizes_seen = 0;

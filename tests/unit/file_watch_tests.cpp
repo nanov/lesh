@@ -202,3 +202,31 @@ TEST_F(FileWatch, AMovedWatchIsTheSameWatch) {
 	ASSERT_TRUE(readable_within(moved.fd(), 2000));
 	EXPECT_NE(moved.drain() & watch_entries, 0u);
 }
+
+TEST_F(FileWatch, AChangeIsInTheNextDrainWithoutAPoll) {
+	// #247's cache drains at the read and never polls first: a change made before
+	// the drain must already be in it - the kernel queues it inside the writer's
+	// own syscall - and an unchanged watch must drain as nothing.
+	ASSERT_TRUE(watch.open());
+	ASSERT_TRUE(watch.add_directory(scratch.dir().c_str()));
+	EXPECT_EQ(watch.drain(), 0u);
+	for (int round = 0; round < 3; ++round) {
+		const std::string name = at("n" + std::to_string(round));
+		write_to(name, "x");
+		EXPECT_NE(watch.drain() & watch_entries, 0u) << "round " << round;
+		EXPECT_EQ(watch.drain(), 0u) << "round " << round;
+		ASSERT_EQ(::rename(name.c_str(), (name + ".moved").c_str()), 0);
+		EXPECT_NE(watch.drain() & watch_entries, 0u) << "round " << round;
+	}
+}
+
+TEST_F(FileWatch, ADrainThatCannotReadReportsEverything) {
+	// "Nothing changed" is a claim a broken descriptor cannot make (#247): a
+	// consumer that trusts a drain to keep a cached answer would keep it forever.
+	ASSERT_TRUE(watch.open());
+	ASSERT_TRUE(watch.add_directory(scratch.dir().c_str()));
+	// The instance closed behind the watch's back. Nothing is opened before the
+	// drain, so the number stays unused and the drain's call fails with EBADF.
+	::close(watch.fd());
+	EXPECT_EQ(watch.drain(), lesh::watch_everything);
+}

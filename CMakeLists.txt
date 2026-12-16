@@ -538,6 +538,7 @@ add_executable(lesh_tests
 	tests/unit/leshper_pager_tests.cpp
 	tests/unit/leshnici_builtins_tests.cpp
 	tests/unit/leshnici_git_tests.cpp
+	tests/unit/leshnici_git_cache_tests.cpp
 	tests/unit/ui_prompt_tests.cpp
 	tests/unit/leshper_style_grammar_tests.cpp
 	tests/unit/ui_style_grammar_tests.cpp

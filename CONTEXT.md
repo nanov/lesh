@@ -711,6 +711,8 @@ A source of loop events — `tty`, `signal`, `timer`, `watch`. Four since #202,
 which took the `worker` topic with the pool that wrote to it. The loop polls
 topics and drains each into events; a topic's file descriptor or deadline
 is its implementation detail. A plugin's fd-readable hook is one more topic.
+`watch` is one topic over a list of consumers (#247): each registers its own
+descriptor and hook, and a readable descriptor runs only its own consumer's hook.
 _Avoid_: naming the fd; the topic is what the editor sees.
 
 **Quiesce** _[lesh]_:
@@ -838,10 +840,15 @@ hosts write, so a watch that is established is one that will fire; every refusal
 is a degradation the consumer already has (it polls, or re-checks on its next
 action). In the substrate because its consumers are in leshnici (`tail -f`, the
 first) and ui (the history's directory watch, #195, which is this class now).
-Not the loop's `watch` **Topic**, which is a descriptor somebody else owns - today
-the history's `file_watch` - drained by a hook; and not an **Fd interest**, which
+Not the loop's `watch` **Topic**, which since #247 is a fixed list of up to four
+`(fd, hook, consumer)` registrations keyed by the consumer, each consumer owning
+its own `file_watch` (one shared instance could not say whose change a drain was
+about); today the history's is the only one. And not an **Fd interest**, which
 is one wait's question about a descriptor. `tail -f` reaches its watch through
-`await_deadline`'s `wake_on`.
+`await_deadline`'s `wake_on`. The git prompt's cache (`git_head_cache`, #247)
+holds one too and drains it at each read instead of joining the topic: the
+prompt after a `git checkout` can come before any poll, and the prompt is not
+repainted while waiting, so a wake would buy nothing.
 _Avoid_: per-entry answers from `drain` (own one watch per entry instead); a
 watch on a network filesystem; a level-triggered registration; trusting a wake
 to say what changed rather than looking.

@@ -582,8 +582,13 @@ session::session(runtime::shell_state& state, buffer_pool& pool,
 	// the write-side pointer. A bundle with no recorder (every test, and `vared`)
 	// attaches nothing and the topic does not exist, which is exactly right - a
 	// memory-only history has no directory to watch.
+	//
+	// ONE REGISTRATION AMONG SEVERAL since #247: the topic is keyed by consumer,
+	// and the recorder is this one's key. A topic that is full refuses, and the
+	// history then does what it does without a watch - re-checks on its next
+	// action - so the answer is not checked here.
 	if (_providers.recorder != nullptr) {
-		_loop.attach_watch(
+		(void)_loop.attach_watch(
 			_providers.recorder->watch_fd(),
 			[](void* userdata) {
 				static_cast<history_recorder*>(userdata)->drain_watch();

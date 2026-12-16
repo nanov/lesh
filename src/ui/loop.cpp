@@ -642,23 +642,50 @@ void event_loop::attach_signals(signal_hub& hub) noexcept {
 	_resizes_seen = hub.resize_count();
 }
 
-void event_loop::attach_watch(int fd, void (*on_readable)(void* userdata),
+bool event_loop::attach_watch(int fd, void (*on_readable)(void* userdata),
                               void* userdata) noexcept {
 	// BOTH OR NEITHER. A descriptor with no hook would be polled forever and
 	// never consumed, which is the spin this topic's whole contract is about.
 	if (fd < 0 || on_readable == nullptr) {
-		detach_watch();
-		return;
+		detach_watch(userdata);
+		return false;
 	}
-	_watch_fd = fd;
-	_watch_hook = on_readable;
-	_watch_userdata = userdata;
+	// The consumer's own slot first - a re-target replaces in place - and only
+	// then a free one, so a consumer can never hold two.
+	watch_registration* free_slot = nullptr;
+	for (watch_registration& slot : _watches) {
+		if (slot.fd >= 0 && slot.userdata == userdata) {
+			slot.fd = fd;
+			slot.hook = on_readable;
+			return true;
+		}
+		if (slot.fd < 0 && free_slot == nullptr)
+			free_slot = &slot;
+	}
+	if (free_slot == nullptr)
+		return false;
+	*free_slot = watch_registration{fd, on_readable, userdata};
+	return true;
 }
 
-void event_loop::detach_watch() noexcept {
-	_watch_fd = -1;
-	_watch_hook = nullptr;
-	_watch_userdata = nullptr;
+void event_loop::detach_watch(const void* userdata) noexcept {
+	for (watch_registration& slot : _watches)
+		if (slot.fd >= 0 && slot.userdata == userdata)
+			slot = watch_registration{};
+}
+
+int event_loop::watch_fd(const void* userdata) const noexcept {
+	for (const watch_registration& slot : _watches)
+		if (slot.fd >= 0 && slot.userdata == userdata)
+			return slot.fd;
+	return -1;
+}
+
+std::size_t event_loop::watch_count() const noexcept {
+	std::size_t count = 0;
+	for (const watch_registration& slot : _watches)
+		count += slot.fd >= 0 ? 1 : 0;
+	return count;
 }
 
 // ---------------------------------------------------------------------------
@@ -845,7 +872,12 @@ turn_result event_loop::turn(int timeout_ms) {
 	tick_fibers();
 
 	int at = 0;
-	int tty_at = -1, signal_at = -1, watch_at = -1;
+	int tty_at = -1, signal_at = -1;
+	// Where each watch slot's descriptor landed in the poll set. A hook run
+	// earlier in this turn may detach or re-target a later slot, so the drain
+	// re-checks the slot against the descriptor that was polled.
+	std::array<int, kMaxWatches> watch_at{};
+	watch_at.fill(-1);
 	const auto poll_on = [&](int fd) {
 		_poll[static_cast<std::size_t>(at)].fd = fd;
 		_poll[static_cast<std::size_t>(at)].events = POLLIN;
@@ -862,8 +894,9 @@ turn_result event_loop::turn(int timeout_ms) {
 		tty_at = poll_on(_fds.input);
 	if (_signals != nullptr)
 		signal_at = poll_on(_signals->wakeup_fd());
-	if (_watch_fd >= 0)
-		watch_at = poll_on(_watch_fd);
+	for (std::size_t i = 0; i < kMaxWatches; ++i)
+		if (_watches[i].fd >= 0)
+			watch_at[i] = poll_on(_watches[i].fd);
 	// AND THEN THE FD INTERESTS (#209), WHICH ARE NOT TOPICS. A topic is a fixed
 	// descriptor with a drain behind it; an interest is one fiber's question about
 	// one descriptor, for the length of one wait, with nothing behind it at all -
@@ -884,7 +917,8 @@ turn_result event_loop::turn(int timeout_ms) {
 	// what lets the turns go on until the command has finished.
 	if (_poll_failed) {
 		at = 0;
-		tty_at = watch_at = -1;
+		tty_at = -1;
+		watch_at.fill(-1);
 		signal_at = _signals != nullptr ? poll_on(_signals->wakeup_fd()) : -1;
 	}
 
@@ -975,8 +1009,14 @@ turn_result event_loop::turn(int timeout_ms) {
 	// turn - a history that is one turn out of date is a history that is one turn
 	// out of date - and because running it after the drains means the view it
 	// swaps in is the one the events below will read.
-	if (watch_at >= 0 && revents_of(_poll[static_cast<std::size_t>(watch_at)]) != 0)
-		drain_watch_topic(result);
+	//
+	// IN SLOT ORDER, one hook per readable consumer, each told nothing about the
+	// others (#247).
+	for (std::size_t i = 0; i < kMaxWatches; ++i) {
+		const int polled = watch_at[i];
+		if (polled >= 0 && revents_of(_poll[static_cast<std::size_t>(polled)]) != 0)
+			drain_watch_topic(i, _poll[static_cast<std::size_t>(polled)].fd, result);
+	}
 
 	// SWAPPED OUT BEFORE THE WALK, the way `drain_registry_effects` does it
 	// (#162). `handle` PUSHES onto `_events` - the shell reactor's `worker_result`
@@ -1191,17 +1231,21 @@ void event_loop::take_batch(leshper::reactor_batch& answer) {
 	_needs_render = true;
 }
 
-void event_loop::drain_watch_topic(turn_result& result) {
-	if (_watch_hook == nullptr)
+void event_loop::drain_watch_topic(std::size_t slot, int polled_fd, turn_result& result) {
+	const watch_registration registration = _watches[slot];
+	// DETACHED OR RE-TARGETED BY AN EARLIER HOOK IN THIS TURN: what the poll
+	// said was about a descriptor this slot no longer holds.
+	if (registration.hook == nullptr || registration.fd != polled_fd)
 		return;
 	++result.topics_drained;
 	++_watch_drains;
-	LESH_LOG(log::level::debug, log::category::loop, "topic=watch fd=%d", _watch_fd);
+	LESH_LOG(log::level::debug, log::category::loop, "topic=watch fd=%d slot=%zu",
+	         registration.fd, slot);
 	// THE HOOK CONSUMES THE DESCRIPTOR, not this function - see `attach_watch`.
 	// The loop never reads the fd, because it does not know what a read off it
 	// means: an inotify record and a kevent are two different shapes and neither
 	// is the loop's business.
-	_watch_hook(_watch_userdata);
+	registration.hook(registration.userdata);
 }
 
 // ---------------------------------------------------------------------------

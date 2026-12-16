@@ -43,10 +43,16 @@
 // prompt frequency: no global state, no `chdir`, no environment read, no cached
 // answer between calls, and no exception out (an I/O error is an answer here,
 // not a throw). Two threads may call it at once on different directories.
+// `git_head_cache` below is the stateful layer over it (#247), and the module
+// reads through that.
 
+#include "substrate/file_watch.h"
+
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace lesh::leshnici::prompt {
 
@@ -92,5 +98,105 @@ struct git_probe_options {
 // `budget_ms` of 0 is a deadline already past: the answer is not-found and the
 // filesystem is not touched.
 [[nodiscard]] git_head read_git_head(std::string_view directory, const git_probe_options& options = {});
+
+// THE CACHE OVER IT (#247): the same answer, read again only when the disk says
+// it may have changed.
+//
+// A miss resolves as `read_git_head` does and, when the answer came from the
+// fast path (a branch, a detached head, an unborn branch, or no repository at
+// all), puts a `file_watch` on every directory that answer depends on: each
+// directory the discovery walk looked for `.git` in, the gitdir, the common dir
+// and the loose ref's directory. They are DIRECTORIES because git writes HEAD,
+// refs and `packed-refs` by renaming a lock file over them, and a watch on the
+// old file would never hear it. A hit is then one non-blocking `drain` - a
+// zero-timeout `kevent` on macOS, a `read` that answers EAGAIN on Linux - with no
+// path built, no file opened and no allocation.
+//
+// THE DRAIN IS HERE, AT THE READ, and not on the loop's `watch` topic. A `git
+// checkout` typed in this shell queues its event before the command exits, and
+// the prompt drawn after it can come before any poll of the loop (in
+// `LESH_EXECUTION=inline` there is no poll during the command at all), so the
+// read has to ask the kernel itself either way. Joining the topic as well would
+// add a loop wakeup for every `git status` an editor runs in the background and
+// buy nothing, unless the prompt is to be repainted while the user waits at it.
+// It is not repainted: zsh and fish redraw the prompt only when a command ends.
+//
+// WHAT IS NOT CACHED: an answer that needed the `git` fallback (an unrecognized
+// layout, reftable), and one cut short by the budget. Both are read per call, as
+// before. A place where the watch cannot be established (a network filesystem,
+// no kernel instance left) is read per call until the directory changes.
+//
+// ONE THREAD. Unlike `read_git_head`, this holds state and is not to be shared
+// between threads; the prompt renders on the loop thread.
+// What a cached answer was read from: the directories whose entries it depends
+// on and the files whose bytes it does. `git_head.cpp`'s walk fills it.
+struct git_watch_targets {
+	std::vector<std::string> dirs;
+	std::vector<std::string> files;
+
+	bool operator==(const git_watch_targets&) const = default;
+};
+
+class git_head_cache {
+public:
+	git_head_cache() = default;
+	~git_head_cache();
+	git_head_cache(const git_head_cache&) = delete;
+	git_head_cache& operator=(const git_head_cache&) = delete;
+
+	// The answer for `directory`, valid until the next call.
+	[[nodiscard]] const git_head& read(std::string_view directory,
+	                                   const git_probe_options& options = {});
+
+	// Test seam: false is a cache that never establishes a watch, so every read
+	// takes the per-call path - what a network filesystem gets.
+	void allow_watch(bool allowed) noexcept {
+		_watch_allowed = allowed;
+		if (!allowed) {
+			unwatch();
+			_valid = false;
+		}
+	}
+
+	// What a test and the measurement read: reads answered from the cache, layout
+	// walks run, and watches opened.
+	[[nodiscard]] std::size_t hits() const noexcept { return _hits; }
+	[[nodiscard]] std::size_t resolves() const noexcept { return _resolves; }
+	[[nodiscard]] std::size_t watches_opened() const noexcept { return _watches_opened; }
+	[[nodiscard]] bool watching() const noexcept { return _watch.is_open(); }
+	// The watch's pollable descriptor, -1 when there is none. BORROWED. What a
+	// poller would wait on to learn of a change without reading; the latency
+	// measurement does, and a live prompt repaint would.
+	[[nodiscard]] int watch_fd() const noexcept { return _watch.fd(); }
+
+private:
+	[[nodiscard]] bool watch(const git_watch_targets& targets);
+	void unwatch() noexcept;
+
+	file_watch _watch;
+	// The files' descriptors, held because on macOS a file's registration lives
+	// exactly as long as the descriptor it was made with. ADR-0007: closed by
+	// `unwatch`, which the destructor calls.
+	std::vector<int> _held;
+	std::string _directory;
+	// What `_watch` covers, and the same from the second resolve, compared
+	// against it.
+	git_watch_targets _targets;
+	git_watch_targets _scratch;
+	// The last directory a watch could not be established for.
+	std::string _unwatchable;
+	git_head _head;
+	bool _valid = false;
+	bool _watch_allowed = true;
+	std::size_t _hits = 0;
+	std::size_t _resolves = 0;
+	std::size_t _watches_opened = 0;
+};
+
+// The cache the `git` prompt module reads through: one per process. The answer
+// is a function of the disk and the directory, not of the session, and every
+// cached answer is guarded by its own watch, so a second engine reading through
+// it cannot be handed a stale one.
+[[nodiscard]] git_head_cache& prompt_git_cache() noexcept;
 
 } // namespace lesh::leshnici::prompt
