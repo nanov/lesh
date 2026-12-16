@@ -52,6 +52,7 @@
 #include <functional>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace lesh::ui::history {
 
@@ -242,6 +243,11 @@ struct vacuum_result {
 	// left alone, its frames are duplicated in the blob, the merge walk hides
 	// the duplicates and the next vacuum removes them.
 	std::size_t log_bytes_merged = 0;
+	// THE LOG'S FRAMES OF ANOTHER VERSION, whole and in file order (#251).
+	// This build skips them, so they never reach the blob; a caller that
+	// truncates the log must write these back, or an older lesh erases a newer
+	// one's commands. Empty unless a newer lesh shares the file.
+	std::vector<std::byte> foreign_frames;
 	// The errno from the syscall that ended a `gave_up`; zero otherwise.
 	int error = 0;
 	// Set when a `corrupt` Tier 1 - ours, and rejected by the Verifier - was

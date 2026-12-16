@@ -270,6 +270,40 @@ TEST(UiHistoryVacuumMerge, AllThreeSourcesReachTheBlobAndTheLogIsEmptiedAfter) {
 	EXPECT_EQ(read_file(log).size(), 0u);
 }
 
+TEST(UiHistoryVacuumMerge, AFrameOfAnotherVersionSurvivesTheLogsTruncation) {
+	// Forward compatibility (#251 review): this build skips a frame whose
+	// version it does not know, so it never reaches the blob - and the log's
+	// truncation after the rename would erase it, a newer lesh's command lost
+	// to an older one. The vacuum carries such frames through, verbatim and in
+	// order, and the log afterwards holds them and nothing else.
+	const lesh::testing::temp_path scratch;
+	const std::string log = scratch.file("history.new.log");
+	append_frame(log, record{.cmd = as_bytes("ours, before"), .when = 100});
+	std::vector<std::byte> future;
+	encode_frame(future, as_bytes("a version-2 payload"), 2);
+	encode_frame(future, as_bytes("and a second, in order"), 7);
+	{
+		std::ofstream out{log, std::ios::binary | std::ios::app};
+		out.write(reinterpret_cast<const char*>(future.data()),
+		          static_cast<std::streamsize>(future.size()));
+	}
+	append_frame(log, record{.cmd = as_bytes("ours, after"), .when = 200});
+
+	store storage;
+	ASSERT_TRUE(storage.open(scratch.dir()).log_writable);
+	run_command(storage, "from this session");
+	ASSERT_EQ(storage.vacuum_now().status, vacuum_status::renamed);
+
+	EXPECT_EQ(blob_commands(scratch.file("history.data")),
+	          (std::vector<std::string>{"from this session", "ours, after", "ours, before"}));
+	EXPECT_EQ(read_file(log), future) << "the other versions' frames, and only those";
+
+	// And a second vacuum leaves them exactly where they are.
+	run_command(storage, "later");
+	ASSERT_EQ(storage.vacuum_now().status, vacuum_status::renamed);
+	EXPECT_EQ(read_file(log), future);
+}
+
 TEST(UiHistoryVacuumMerge, TheWalkIsUnchangedAndNewItemsIsEmptyAfterwards) {
 	// #193's amendment, from this side: a SUCCESSFUL vacuum clears `new_items`
 	// in the same `publish()` that maps the new blob, and the user cannot tell.

@@ -456,7 +456,8 @@ vacuum_result vacuum(const vacuum_request& request) {
 		};
 		for (auto at = old_records.rbegin(); at != old_records.rend(); ++at)
 			add_lesh(*at);
-		(void)for_each(log_bytes, add_lesh);
+		out.foreign_frames.clear();
+		(void)for_each(log_bytes, add_lesh, &out.foreign_frames);
 		for (const record& one : request.session)
 			add_lesh(one);
 		while (next_import < request.imported.size())

@@ -1093,8 +1093,9 @@ sessions. A row lesh already holds at that time or later is skipped, so a
 second run imports nothing. Each imported record ranks by its own time, so
 past the history cap the genuinely oldest go whichever history they came
 from, and the summary counts what was kept. atuin's `history.db` is read by a
-minimal SQLite reader that opens the database and its `-wal` read-only and creates nothing
-beside them. atuin's duration is dropped: `history.fbs` has no field for it.
+minimal SQLite reader that opens the database and its `-wal` read-only and
+creates nothing beside them. atuin's duration is dropped: `history.fbs` has
+no field for it.
 _Avoid_: calling it sync (#255); expecting imported commands to rank as this
 session's own.
 
@@ -1118,9 +1119,10 @@ frame format, appended under the history's lock and shared live the same way:
 each append reads the log's tail, so every terminal folds every visit in file
 order and holds the same ranks. Frames are visits, imports (merged by max, so
 `leshper import zoxide` twice changes nothing) and removals; a log far longer
-than its table is compacted into one import frame per directory. `z` and `zi`
-ask it through `runtime::directory_console`, which only an interactive session
-installs.
+than its table is compacted into one import frame per directory, followed
+verbatim by any frame of another version, which an older lesh never erases.
+`z` and `zi` ask it through `runtime::directory_console`, which only an
+interactive session installs.
 _Avoid_: calling it the history, or a cache - it is the only place the ranks
 live.
 

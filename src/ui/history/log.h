@@ -241,7 +241,10 @@ log_scan for_each_frame(std::span<const std::byte> bytes, Sink&& sink) {
 //     the bytes it frames - and the payload is never searched for a delimiter,
 //     because there are none to search for. Frames after the damage survive.
 //
-//   - AN UNKNOWN VERSION. Skipped by its length, counted, walk continues.
+//   - AN UNKNOWN VERSION. Skipped by its length, counted, walk continues -
+//     and, when `foreign` is given, appended to it whole (header and payload,
+//     in file order), for a caller about to truncate the log that must not
+//     erase a newer lesh's frames with it (#251).
 //
 // THE ONE PLACE THIS READS ADR-0010 GENEROUSLY. The ADR states the torn-tail
 // rule as "`offset + 9 + len > size` -> stop", and a length field is exactly
@@ -255,6 +258,7 @@ log_scan for_each_frame(std::span<const std::byte> bytes, Sink&& sink) {
 // ADR's to the byte; the generosity only shows up in the case the ADR does not
 // describe.
 log_scan for_each(std::span<const std::byte> bytes,
-                  const std::function<void(const record&)>& sink);
+                  const std::function<void(const record&)>& sink,
+                  std::vector<std::byte>* foreign = nullptr);
 
 } // namespace lesh::ui::history

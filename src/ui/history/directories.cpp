@@ -240,6 +240,9 @@ void directory_store::clear_table() {
 	_entries.clear();
 	std::fill(_slots.begin(), _slots.end(), 0u);
 	_total = 0;
+	// Every caller re-reads the log from zero, which finds them again.
+	_foreign.clear();
+	_foreign_frames = 0;
 }
 
 void directory_store::age() {
@@ -453,9 +456,15 @@ void directory_store::read_tail() {
 	const log_scan scan = for_each_frame(bytes, [this](std::uint8_t version,
 	                                                   std::span<const std::byte> payload) {
 		// A frame of another version, or one this build cannot read, is still a
-		// frame: walked over by its length, never resynced through.
-		if (version != k_directory_log_version || !fold(payload))
+		// frame: walked over by its length, never resynced through - and KEPT,
+		// byte for byte, because a compaction by this build must not erase what
+		// a newer one wrote. Re-encoding the same version and payload gives the
+		// same length and CRC, so the copy is the frame verbatim.
+		if (version != k_directory_log_version || !fold(payload)) {
+			encode_frame(_foreign, payload, version);
+			++_foreign_frames;
 			return frame_verdict::skipped;
+		}
 		return frame_verdict::taken;
 	});
 	// Only past whole frames: a torn tail - a sibling mid-write with locking
@@ -496,7 +505,9 @@ void directory_store::commit() {
 				                     (void)fold(payload);
 				                     return frame_verdict::taken;
 			                     });
-		if (_frames > std::max(k_compaction_floor, 4 * _entries.size()))
+		// Carried frames are part of the compacted log too, so they count on
+		// the table's side: a log of them alone never compacts every commit.
+		if (_frames > std::max(k_compaction_floor, 4 * (_entries.size() + _foreign_frames)))
 			compact_locked();
 		if (locked)
 			unlock(held);
@@ -525,6 +536,12 @@ void directory_store::compact_locked() {
 		encode_import(one.path, one.rank, one.last_accessed);
 		encode_frame(out, _payload, k_directory_log_version);
 	}
+	// THEN EVERY FRAME THIS BUILD SKIPPED, verbatim and in their order. A newer
+	// lesh's frames mean nothing to this table, so this build cannot fold them
+	// into it - but dropping them would have an older binary erase a newer
+	// one's history. Their place relative to the table is lost, which nothing
+	// can avoid: the table they were interleaved with is now one frame each.
+	out.insert(out.end(), _foreign.begin(), _foreign.end());
 	const std::string temp = _log_path + ".compact." + std::to_string(::getpid());
 	const int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 	if (fd < 0)
@@ -535,6 +552,8 @@ void directory_store::compact_locked() {
 		::unlink(temp.c_str());
 		return;
 	}
+	if (_compaction_hook)
+		_compaction_hook();
 	const int fresh = ::open(_log_path.c_str(), O_RDWR | O_APPEND | O_CLOEXEC);
 	if (fresh < 0)
 		return;
@@ -542,14 +561,22 @@ void directory_store::compact_locked() {
 	// a sibling waiting on that lock finds a different inode and re-reads.
 	_fd = fresh;
 	_offset = out.size();
-	_frames = _entries.size();
+	_frames = _entries.size() + _foreign_frames;
 	_total = 0;
 	for (const entry_t& one : _entries)
 		_total += one.rank;
 	++_compactions;
+	// THE WATCH IS ARMED FIRST AND THE TAIL READ AFTER, so no append goes
+	// unseen. The new name has been the log since the rename, and a sibling
+	// that already moved to it holds no lock this store holds: its append can
+	// land at any point from the rename on. One that landed before the watch
+	// existed raised no event this store will drain, so the read below takes
+	// it; one after it raises an event. Arming last left a window in which a
+	// visit sat in the file unseen until some later, unrelated event.
 	if (_watch.open()
 	    && !(_watch.add_directory(_directory.c_str()) && _watch.add_file(_fd, _log_path.c_str())))
 		_watch.close();
+	read_tail();
 }
 
 void directory_store::compact_now() {
