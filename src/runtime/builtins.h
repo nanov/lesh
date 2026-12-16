@@ -293,12 +293,17 @@ public:
 	// `bind -l`: every keymap's name, sorted.
 	virtual void keymap_names(std::vector<std::string>& into) const = 0;
 
+	// `bind -a` (#256): every registered action's name, sorted. Raw registry
+	// names: an action `bind_function` made is in here under its own name, and
+	// `function_of` is how the builtin shows it as the function's.
+	virtual void action_names(std::vector<std::string>& into) const = 0;
+
 	// `bind -N name [from]`: creates, optionally as a copy. `from` empty means an
 	// empty keymap.
 	virtual outcome create_keymap(std::string_view name, std::string_view from) = 0;
 
 	// `bind [-m map] keys action`: binds `keys`, written in vim notation, to the
-	// named action. An empty action unbinds.
+	// named action. An empty action unbinds - which is all `bind -r` is (#256).
 	virtual outcome bind_key(std::string_view keymap, std::string_view notation,
 	                         std::string_view action) = 0;
 

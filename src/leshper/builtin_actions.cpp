@@ -574,13 +574,18 @@ int32_t complete_word(lesh_editor* editor, const lesh_invocation*, void*) {
 // recalled multi-line entry walks up its lines before it walks on - zsh 5.9
 // does exactly that.
 //
+// How many times a vertical action repeats: its count, at least one, capped so
+// a fat-fingered argument cannot spin the keystroke.
+int64_t vertical_count(const lesh_invocation* how) {
+	if (how == nullptr || how->has_numeric_argument == 0 || how->numeric_argument <= 1)
+		return 1;
+	return how->numeric_argument > 100000 ? 100000 : how->numeric_argument;
+}
+
 // A count repeats the whole decision, one step at a time; a walk that hits the
 // oldest entry stops the count rather than spinning on it.
 int32_t line_or_history(lesh_editor* editor, const lesh_invocation* how, int64_t older) {
-	int64_t count = 1;
-	if (how != nullptr && how->has_numeric_argument != 0 && how->numeric_argument > 1)
-		count = how->numeric_argument > 100000 ? 100000 : how->numeric_argument;
-	for (; count > 0; --count) {
+	for (int64_t count = vertical_count(how); count > 0; --count) {
 		size_t cursor = 0;
 		int32_t status = lesh_cursor_get(editor, &cursor);
 		if (status != LESH_OK)
@@ -639,6 +644,41 @@ int32_t next_history(lesh_editor* editor, const lesh_invocation*, void*) {
 	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
 }
 
+// The LINE halves alone (#256): zsh's `up-line` / `down-line`, unbound by
+// default, for a user who wants Up to move within a multi-line buffer and
+// never recall. The move is the same `cursor_to(LESH_MOTION_LINE_UP)` the
+// *_or_history pair makes between lines, so the column rule is theirs (and
+// `vi_line_up`'s: one motion behind all three).
+//
+// At the first line (last, for down) the cursor stays and the action still
+// answers LESH_OK. zsh fails the widget there, and its `up-line` also drops the
+// cursor to the start of the line on the way out; lesh has no failed-widget
+// beep, and a key that does nothing is the clearer edge.
+int32_t line_only(lesh_editor* editor, const lesh_invocation* how, lesh_motion motion) {
+	for (int64_t count = vertical_count(how); count > 0; --count) {
+		size_t before = 0;
+		int32_t status = lesh_cursor_get(editor, &before);
+		if (status == LESH_OK)
+			status = cursor_to(editor, motion);
+		size_t after = 0;
+		if (status == LESH_OK)
+			status = lesh_cursor_get(editor, &after);
+		if (status != LESH_OK)
+			return status;
+		if (after == before)
+			break;
+	}
+	return LESH_OK;
+}
+
+int32_t up_line(lesh_editor* editor, const lesh_invocation* how, void*) {
+	return line_only(editor, how, LESH_MOTION_LINE_UP);
+}
+
+int32_t down_line(lesh_editor* editor, const lesh_invocation* how, void*) {
+	return line_only(editor, how, LESH_MOTION_LINE_DOWN);
+}
+
 int32_t undo_action(lesh_editor* editor, const lesh_invocation*, void*) {
 	return lesh_undo(editor);
 }
@@ -676,6 +716,9 @@ constexpr builtin builtins[] = {
 	{"down_line_or_history", down_line_or_history},
 	{"previous_history", previous_history},
 	{"next_history", next_history},
+	// #256's: the line halves, also bound to nothing.
+	{"up_line", up_line},
+	{"down_line", down_line},
 	// F-25's three, plus #149's. THE ACCEPTS ARE STILL BOUND TO NO KEY
 	// THEMSELVES, and that is unchanged by #140: what the default table binds is
 	// the five wrappers below, which compose these. A user who wants a key that

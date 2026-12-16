@@ -982,7 +982,7 @@ so vim's map-vs-noremap distinction has nothing to distinguish here.
 
 **Bind** _[lesh]_:
 The builtin that edits keymaps from shell code: `bind KEYS ACTION`, `bind -m
-KEYMAP`, `bind -N`, `bind -l` (#117), and `bind -x KEYS FUNCTION` (#186), which
+KEYMAP`, `bind -N`, `bind -l` (#117), `bind -a` and `bind -r` (#256), and `bind -x KEYS FUNCTION` (#186), which
 binds KEYS to run a shell function with the terminal, bash's spelling of zsh's
 `zle -N` + `bindkey`. The function is looked up when the key is pressed, not
 when it is bound. While it runs, `$BUFFER`, `$LBUFFER`, `$RBUFFER` and `$CURSOR`
@@ -992,6 +992,16 @@ Every row of `bind`'s listing is the operands that rebuild it, so a `-x`
 binding lists as `-x KEYS FUNCTION`. A TUI the function runs inside `$( )`
 reads the terminal, because a command substitution's child stays in the
 shell's process group, the terminal's foreground group, as in zsh (#237).
+`bind -a` (#256) writes every action name, sorted, one per line: zsh's
+`zle -la`, bash's `bind -l` and fish's `bind -f`. `-l` was already zsh's
+keymap listing, and bash's `-f` reads a file, so the letter is `-a` for
+"actions". A `-x` function's action is listed under the function's name.
+`bind [-m KEYMAP] -r KEYS...` (#256) is zsh's `bindkey -r`: it removes exactly
+those sequences, keeps any longer binding they prefix, and answers 0 for a
+sequence nothing binds, as zsh, bash and fish all do. The key then resolves as
+any unbound key: a printable in emacs types itself through the `self_insert`
+floor (zsh's emacs map binds printables, so there it becomes `undefined-key`),
+and in opaque vi command mode it is swallowed.
 _Avoid_: calling a `-x` binding a widget; the function is shell code the host
 runs, and the action that asks for it is the only editor part.
 

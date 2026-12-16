@@ -58,6 +58,14 @@ void leshper_binding_console::keymap_names(std::vector<std::string>& into) const
 	_context->keymaps().names(into);
 }
 
+void leshper_binding_console::action_names(std::vector<std::string>& into) const {
+	// The registry's map is already ordered by name.
+	into.clear();
+	into.reserve(_context->actions().actions.size());
+	for (const auto& one : _context->actions().actions)
+		into.push_back(one.first);
+}
+
 runtime::binding_console::outcome
 leshper_binding_console::create_keymap(std::string_view name, std::string_view from) {
 	return _context->keymaps().create(name, from) != nullptr ? outcome::ok

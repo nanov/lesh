@@ -4171,3 +4171,27 @@ TEST(UiPty, LeshperImportZoxideMergesItsDatabaseOnceAndZUsesIt) {
 	shell.type("z gam; echo \"g-at=$((1+1))$PWD\"\r");
 	EXPECT_TRUE(shell.wait_for("g-at=2" + gamma)) << shell.seen();
 }
+
+TEST(UiPtyExecution, BindMinusRUnbindsAKeyTheNextKeystrokeSeesInBothModes) {
+	// #256: `bind -r` typed at the prompt, then the key pressed over the real
+	// terminal. Ctrl-A no longer moves to the start of the line, and the
+	// printable an rc file bound types itself again through the floor. That key
+	// is named through $k, because typing it on the command line would run it.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{"PS1='lesh-test>'\nk=%\nbind % end_of_line\n"};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type("bind -r '<C-a>' \"$k\"\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution) << ": " << shell.seen();
+
+		shell.type("echo ab");
+		ASSERT_TRUE(shell.wait_for_uncoloured("echo ab")) << mode_name(execution);
+		shell.type("\x01");   // Ctrl-A: unbound now, so the cursor stays at the end
+		shell.type("%-X\r");
+		EXPECT_TRUE(shell.wait_for("ab%-X\r\n"))
+			<< mode_name(execution) << ": the unbound keys still acted; saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
+	}
+}

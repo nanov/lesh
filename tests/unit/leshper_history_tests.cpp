@@ -416,3 +416,105 @@ TEST(LeshperHistoryVerb, ReportsHowFarItMovedAndNotFoundWithNoHost) {
 	moved = 0;
 	by = 0;
 }
+
+// ===========================================================================
+// up_line / down_line (#256): the line half alone, zsh's up-line / down-line
+// ===========================================================================
+
+namespace {
+
+void bind_emacs(state& s, std::string_view notation, std::string_view action) {
+	std::string encoded;
+	ASSERT_TRUE(parse_key_notation(notation, encoded)) << notation;
+	context_of(s).keymaps().find(keymap_registry::emacs)->bind(encoded, action);
+}
+
+// Where one `name` leaves the cursor of `text` started at byte `at`, run
+// through the loop's own invoke so the action is the registered one.
+std::size_t after(std::string_view name, std::string_view text, std::size_t at,
+                  vector_host& door) {
+	state s = attached(door, text);
+	s.cursor = position::from_byte_offset(at);
+	registry& reg = context_of(s).actions();
+	loop_harness loop(reg);
+	EXPECT_EQ(loop.invoke(s, name, invocation{}).status, LESH_OK) << name;
+	EXPECT_EQ(text_of(s), text) << name << " edited the line";
+	return cursor_of(s);
+}
+
+} // namespace
+
+TEST(LeshperLineMotion, UpLineMovesBetweenLinesAndNeverRecalls) {
+	vector_host door{{"echo c"}};
+	state s = attached(door, "l1\nl2");
+	bind_emacs(s, "<Up>", "up_line");
+	bind_emacs(s, "<Down>", "down_line");
+
+	up(s);
+	EXPECT_EQ(cursor_of(s), 2u) << "same column, first line - up_line_or_history's 2";
+	up(s);
+	EXPECT_EQ(text_of(s), "l1\nl2") << "the first line is the end of the road";
+	EXPECT_EQ(cursor_of(s), 2u) << "and the cursor stays where it was";
+	down(s);
+	EXPECT_EQ(cursor_of(s), 5u);
+	down(s);
+	EXPECT_EQ(text_of(s), "l1\nl2");
+	EXPECT_EQ(cursor_of(s), 5u);
+	EXPECT_TRUE(door.asked.empty()) << "neither ever asks the history";
+	EXPECT_FALSE(s.walk.active);
+}
+
+TEST(LeshperLineMotion, OnASingleLineBothDoNothing) {
+	vector_host door{{"echo c"}};
+	EXPECT_EQ(after("up_line", "echo hi", 4, door), 4u);
+	EXPECT_EQ(after("down_line", "echo hi", 4, door), 4u);
+	EXPECT_TRUE(door.asked.empty());
+}
+
+TEST(LeshperLineMotion, TheColumnRuleIsUpLineOrHistorysLineHalf) {
+	// Every start position of a three-line buffer whose middle line is short:
+	// wherever the *_or_history action moves between lines, the line-only one
+	// lands on the same byte.
+	const std::string_view text = "abcdef\nxy\nlonger line";
+	vector_host door{{}};
+	for (std::size_t at = 0; at <= text.size(); ++at) {
+		const std::size_t line_start = text.substr(0, at).rfind('\n');
+		const bool first_line = line_start == std::string_view::npos;
+		const bool last_line = text.find('\n', at) == std::string_view::npos;
+		if (!first_line)
+			EXPECT_EQ(after("up_line", text, at, door),
+			          after("up_line_or_history", text, at, door)) << "from " << at;
+		if (!last_line)
+			EXPECT_EQ(after("down_line", text, at, door),
+			          after("down_line_or_history", text, at, door)) << "from " << at;
+	}
+	EXPECT_EQ(after("up_line", text, 15, door), 9u) << "column 5 clamps to the end of `xy`";
+}
+
+TEST(LeshperLineMotion, ACountMovesThatManyLinesAndStopsAtTheEdge) {
+	vector_host door{{"echo c"}};
+	state s = attached(door, "a\nb\nc\nd");
+	registry& reg = context_of(s).actions();
+	loop_harness loop(reg);
+	invocation three;
+	three.numeric_argument = 3;
+	three.has_numeric_argument = true;
+	EXPECT_EQ(loop.invoke(s, "up_line", three).status, LESH_OK);
+	EXPECT_EQ(cursor_of(s), 1u);
+	invocation nine = three;
+	nine.numeric_argument = 9;
+	EXPECT_EQ(loop.invoke(s, "down_line", nine).status, LESH_OK);
+	EXPECT_EQ(cursor_of(s), 7u);
+	EXPECT_TRUE(door.asked.empty());
+}
+
+TEST(LeshperLineMotion, NeitherIsBoundByDefault) {
+	state s;
+	const keymap_registry& maps = context_of(s).keymaps();
+	std::vector<std::string> names;
+	maps.names(names);
+	for (const std::string& name : names)
+		for (const keymap::entry& one : maps.find(name)->entries())
+			EXPECT_TRUE(one.action != "up_line" && one.action != "down_line")
+				<< name << " binds " << render_key_notation(one.keys) << " to " << one.action;
+}

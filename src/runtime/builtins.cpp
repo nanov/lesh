@@ -2194,19 +2194,25 @@ int report_bind_outcome(binding_console::outcome what, std::string_view subject)
 // `bind`'s table. It is leshper's builtin rather than POSIX's, and the third
 // consumer the substrate placement of lesh::args was argued from (#148).
 struct bind_opts {
+	bool list_actions = false;   // -a
 	bool list_keymaps = false;   // -l
+	bool unbind = false;         // -r
 	bool run_function = false;   // -x
 	std::string_view keymap{};   // -m KEYMAP
 	std::string_view create{};   // -N NAME
 };
 
 constexpr auto kBind = args::spec<bind_opts>(
+	args::option{'a', args::field<&bind_opts::list_actions>}
+		.help("write the action names"),
 	args::option{'l', args::field<&bind_opts::list_keymaps>}
 		.help("write the keymap names"),
 	args::option{'m', args::field<&bind_opts::keymap>, args::value("KEYMAP")}
 		.help("act on KEYMAP rather than the current one"),
 	args::option{'N', args::field<&bind_opts::create>, args::value("NAME")}
 		.help("create keymap NAME, optionally copying an existing one"),
+	args::option{'r', args::field<&bind_opts::unbind>}
+		.help("unbind each KEYS operand"),
 	args::option{'x', args::field<&bind_opts::run_function>}
 		.help("bind KEYS to run shell function FUNCTION with the terminal"));
 
@@ -2242,6 +2248,31 @@ builtin_result builtin_bind(shell_state& state, char** argv) {
 	const std::string_view create = parsed.opts.create;
 	size_t at = static_cast<size_t>(parsed.rest - argv);
 
+	// `bind -a` (#256): zsh's `zle -la`. A verb of its own, so it takes nothing
+	// else - not even `-m`, because an action belongs to no keymap.
+	if (parsed.opts.list_actions) {
+		if (list_keymaps || parsed.opts.unbind || parsed.opts.run_function
+		    || !create.empty() || !keymap.empty()) {
+			report("bind: -a cannot be combined with -l, -m, -N, -r or -x");
+			return {2};
+		}
+		if (argv[at] != nullptr) {
+			report("bind: -a takes no operands");
+			return {2};
+		}
+	}
+	// `bind [-m KEYMAP] -r KEYS...` (#256): zsh's `bindkey -r`, one or more
+	// sequences, and `-m` is the only option that means anything beside it.
+	if (parsed.opts.unbind) {
+		if (list_keymaps || parsed.opts.run_function || !create.empty()) {
+			report("bind: -r cannot be combined with -l, -N or -x");
+			return {2};
+		}
+		if (argv[at] == nullptr) {
+			report("bind: -r takes at least one key sequence");
+			return {2};
+		}
+	}
 	if (list_keymaps && (!create.empty() || argv[at] != nullptr)) {
 		report("bind: -l takes no operands");
 		return {2};
@@ -2273,6 +2304,41 @@ builtin_result builtin_bind(shell_state& state, char** argv) {
 			console->bind_function(keymap, keys, std::string_view{argv[at + 1]});
 		return {report_bind_outcome(what, what == binding_console::outcome::no_such_keymap
 		                                      ? keymap : keys)};
+	}
+
+	if (parsed.opts.list_actions) {
+		// A `-x` function's action shows as the function's name: the one the
+		// user typed, and the one `bind`'s listing prints. Two keys bound to one
+		// function share one action, so it appears once. Sorted again, because
+		// the function's name need not sort where `function_...` does.
+		std::vector<std::string> names;
+		console->action_names(names);
+		std::string function;
+		for (std::string& one : names)
+			if (console->function_of(one, function))
+				one = function;
+		std::sort(names.begin(), names.end());
+		names.erase(std::unique(names.begin(), names.end()), names.end());
+		for (const std::string& one : names)
+			std::printf("%s\n", one.c_str());
+		return {0};
+	}
+
+	if (parsed.opts.unbind) {
+		// Each sequence in turn. One nothing binds is not an error (zsh's
+		// `bindkey -r`, bash's `bind -r` and fish's `bind -e` all answer 0), and
+		// only the exact sequence goes: a longer binding it is a prefix of stays,
+		// as in zsh. A bad sequence is reported and the rest still go.
+		int status = 0;
+		for (; argv[at] != nullptr; ++at) {
+			const std::string_view keys{argv[at]};
+			const binding_console::outcome what = console->bind_key(keymap, keys, {});
+			if (what == binding_console::outcome::no_such_keymap)
+				return {report_bind_outcome(what, keymap)};
+			if (what != binding_console::outcome::ok)
+				status = report_bind_outcome(what, keys);
+		}
+		return {status};
 	}
 
 	if (list_keymaps) {
