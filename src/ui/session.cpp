@@ -1119,6 +1119,18 @@ int session::run(std::string_view rc_path) {
 	// and the binding console already exist - this object's constructor built
 	// them - so `bind` in an rc file reaches a real keymap registry, while
 	// anything that needs a live read answers "the editor is not reading" (F-18).
+	//
+	// THE TERMINAL FIRST, THEN THE RC (#236). The rc's commands are foreground
+	// commands like any typed one: each hands the terminal to its own group with
+	// `tcsetpgrp` and the executor takes it back after the wait, and both calls
+	// are made from a background group - legal only while SIGTTOU is ignored.
+	// Until the first read entry nothing ignored it, so every external command in
+	// `~/.leshrc` was stopped by the kernel before its exec and reported `stopped:
+	// (job control not implemented)`. bash and zsh take the terminal and ignore
+	// the job-control signals before they read a startup file; this is that take.
+	// Only SIGTTOU and SIGTTIN - the precondition, not the hub - so #142's rule
+	// below, that the hub's first take follows the rc, still holds.
+	_loop.take_terminal();
 	source_rc(rc_path);
 
 	// AFTER THE RC AND BEFORE THE LOOP, and both halves matter (#142). `install`

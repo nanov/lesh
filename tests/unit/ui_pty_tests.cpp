@@ -2355,6 +2355,74 @@ TEST(UiPtyExecution, ReadFromAPipeAndFromAFileAreUnchangedInBothModes) {
 	}
 }
 
+// ===========================================================================
+// THE RC RUNS IN THE FOREGROUND (#236)
+// ===========================================================================
+//
+// `~/.leshrc` is sourced before the first read, and every external command in
+// it used to be reported `stopped: pid N (job control not implemented)` and
+// never run: the child moves into its own group and takes the terminal with
+// `tcsetpgrp` from what is, for that instant, a background group - legal only
+// while SIGTTOU is ignored, and nothing ignored it until the editor's first
+// read entry. The kernel stopped every child before its exec. These assert the
+// rc's commands run exactly as a typed one does, in both execution modes.
+
+TEST(UiPtyExecution, AnRcRunsItsExternalCommandsInTheForegroundInBothModes) {
+	const std::string rc = std::string{kRc} +
+		"/usr/bin/touch \"$HOME/rc-touched\"\n"
+		"/bin/echo rc-external-visible\n"
+		"x=$(/bin/echo subst); /bin/echo \"rc-got-$x\"\n"
+		"/bin/echo rc-piped | /usr/bin/tr p P\n" +
+		owns_terminal_probe("rc") + "\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt))
+			<< mode_name(execution) << ": no prompt; saw: " << shell.seen();
+
+		EXPECT_TRUE(shell.wait_for("rc-external-visible", 1, std::chrono::milliseconds{0}))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("rc-got-subst", 1, std::chrono::milliseconds{0}))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("rc-PiPed", 1, std::chrono::milliseconds{0}))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		// The rc's command was the terminal's foreground group while it ran.
+		EXPECT_TRUE(shell.wait_for("rc2=owns", 1, std::chrono::milliseconds{0}))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(::access((home.path() + "/rc-touched").c_str(), F_OK), 0)
+			<< mode_name(execution);
+		EXPECT_EQ(shell.seen().find("stopped:"), std::string::npos)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+
+		// And the session the rc handed over to runs a typed external as before.
+		shell.type("/bin/echo typed-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("typed-2"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for(kPrompt, 2))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, AnRcReadTakesALineFromTheTerminalInBothModes) {
+	// zsh and bash both let a startup file `read` from the terminal: the shell
+	// owns it before the file is read. The line is typed before the first prompt.
+	const std::string rc = std::string{kRc} + "read rcline; echo \"rc-read=[$rcline]\"\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("from-tty\r");
+		EXPECT_TRUE(shell.wait_for("rc-read=[from-tty]"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for(kPrompt))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.seen().find("stopped:"), std::string::npos)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 // #214: Tab with several matches must PAINT the menu. The pager state machine
 // always worked - keys cycled, Enter accepted - but no repaint was requested,
 // so the menu was invisible and Tab read as a hang. On the real binary, over

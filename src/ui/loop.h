@@ -661,6 +661,19 @@ public:
 	// resize during a command structurally impossible rather than handled.
 	void enter_read();
 
+	// The first half of `enter_read`, and the part that is not about the editor:
+	// SIGTTOU and SIGTTIN ignored, then the foreground group reclaimed. No modes,
+	// no size. A no-op when the loop does not manage the terminal.
+	//
+	// PUBLIC FOR THE SESSION'S STARTUP (#236). The rc file runs before the first
+	// read, and every external command in it hands the terminal to its own group
+	// with `tcsetpgrp` from a background group - legal only while the inherited
+	// SIGTTOU ignore stands. Without this the kernel stopped every one of them
+	// before its exec. bash (`initialize_job_control`) and zsh (`init_io`) take the
+	// terminal and ignore the job-control signals before any startup file is read;
+	// this is the same take, made at the same point.
+	void take_terminal();
+
 	// Gives the terminal back: cooked modes, bracketed paste off, held input
 	// dropped. What `quiesce` calls, and what the caller calls when the editor
 	// is finished for good.
