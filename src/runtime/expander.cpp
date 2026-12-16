@@ -158,6 +158,7 @@ enum class param_op {
 	trim_suffix_short,  // ${x%pat}
 	trim_suffix_long,   // ${x%%pat}
 	substring,          // ${x:offset}  ${x:offset:length}  (#239)
+	replace,            // ${x/pat/rep} and its forms, see replace_kind  (#240)
 	// Anything else. A "bad substitution", never a value: before #239 an operator
 	// lesh did not know was read as part of the NAME or dropped, so `${x:1:1}`
 	// substituted all of x and `${x/a/b}` nothing, both at status zero.
@@ -167,10 +168,12 @@ enum class param_op {
 struct parsed_parameter {
 	std::string_view name;
 	param_op op = param_op::none;
-	std::string_view argument;   // for `substring`, the offset
+	std::string_view argument;   // for `substring`, the offset; for `replace`, the pattern
 	std::string_view length;     // `substring` only, when has_length
+	std::string_view replacement;  // `replace` only
 	bool colon = false;  // the colon variants also treat empty as unset
 	bool has_length = false;
+	replace_kind kind = replace_kind::first;
 };
 
 // How many bytes of `body` are the parameter's NAME: a variable name, a run of
@@ -201,13 +204,15 @@ constexpr bool is_ascii_letter(char c) noexcept {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
 
-// The first `:` in `text` that is not quoted and not inside a nested `${...}`,
-// `$(...)` or `$((...))` - what separates a substring's offset from its length.
+// The first `separator` in `text` that is not quoted and not inside a nested
+// `${...}`, `$(...)` or `$((...))` - what separates a substring's offset from its
+// length, and a substitution's pattern from its replacement.
 //
 // A bare parenthesis does NOT hide a colon, which is zsh's rule and not bash's:
 // `${x:(1?2:3)}` is an error in zsh 5.9 and `cdef` in bash 5.3. The nested
-// expansion is the spelling both accept, `${x:$((1?2:3))}`.
-size_t substring_colon(std::string_view text) noexcept {
+// expansion is the spelling both accept, `${x:$((1?2:3))}`. Nor does a bracket
+// hide a slash, in either shell: `${x/[/]/X}` is the pattern `[`.
+size_t unnested(std::string_view text, char separator) noexcept {
 	size_t depth = 0;
 	for (size_t i = 0; i < text.size(); ++i) {
 		const char c = text[i];
@@ -225,7 +230,7 @@ size_t substring_colon(std::string_view text) noexcept {
 			++depth;
 		} else if (depth > 0 && (c == '}' || c == ')')) {
 			--depth;
-		} else if (depth == 0 && c == ':') {
+		} else if (depth == 0 && c == separator) {
 			return i;
 		}
 	}
@@ -249,7 +254,7 @@ void parse_substring(std::string_view rest, parsed_parameter& out) noexcept {
 		return;
 	}
 	out.op = param_op::substring;
-	const size_t colon = substring_colon(rest);
+	const size_t colon = unnested(rest, ':');
 	if (colon == std::string_view::npos) {
 		out.argument = rest;
 		return;
@@ -258,8 +263,44 @@ void parse_substring(std::string_view rest, parsed_parameter& out) noexcept {
 	out.length = rest.substr(colon + 1);
 	out.has_length = true;
 	if (out.length.empty() || is_ascii_letter(out.length[0]) ||
-	    substring_colon(out.length) != std::string_view::npos)
+	    unnested(out.length, ':') != std::string_view::npos)
 		out.op = param_op::invalid;
+}
+
+// `${name/` has been read: pattern substitution (#240). `rest` is what follows
+// that slash, or for zsh's `${name:/pat/rep}` what follows `:/`.
+//
+// zsh's grammar, which is bash's plus two readings bash does not have: an anchor
+// after the DOUBLED slash (`${x//#a/X}` anchors in zsh and looks for `#a` in
+// bash), and `#%`, which anchors both ends. Only the first byte or two can be
+// an anchor: `${x/%#c/X}` is the suffix `#c` in both shells.
+//
+// The pattern ends at the first unquoted `/` - a QUOTED one is part of it, which
+// is bash's reading. zsh ends the pattern at a quoted slash too, but that cuts
+// the quotes in half, and the lexer has already read them as balanced.
+void parse_replacement(std::string_view rest, bool whole, parsed_parameter& out) noexcept {
+	out.op = param_op::replace;
+	out.kind = whole ? replace_kind::whole : replace_kind::first;
+	if (!whole) {
+		if (!rest.empty() && rest[0] == '/') {
+			out.kind = replace_kind::all;
+			rest.remove_prefix(1);
+		}
+		if (rest.starts_with("#%")) {
+			out.kind = replace_kind::whole;
+			rest.remove_prefix(2);
+		} else if (!rest.empty() && rest[0] == '#') {
+			out.kind = replace_kind::prefix;
+			rest.remove_prefix(1);
+		} else if (!rest.empty() && rest[0] == '%') {
+			out.kind = replace_kind::suffix;
+			rest.remove_prefix(1);
+		}
+	}
+	const size_t slash = unnested(rest, '/');
+	out.argument = rest.substr(0, slash);
+	if (slash != std::string_view::npos)
+		out.replacement = rest.substr(slash + 1);
 }
 
 parsed_parameter parse_parameter(std::string_view body) noexcept {
@@ -312,8 +353,17 @@ parsed_parameter parse_parameter(std::string_view body) noexcept {
 	if (at >= body.size())
 		return out;
 
+	if (body[at] == '/') {
+		parse_replacement(body.substr(at + 1), false, out);
+		return out;
+	}
 	if (body[at] == ':') {
 		const char next = at + 1 < body.size() ? body[at + 1] : '\0';
+		if (next == '/') {
+			// zsh's whole-value form; bash reads `/...` as arithmetic and fails.
+			parse_replacement(body.substr(at + 2), true, out);
+			return out;
+		}
 		if (next != '-' && next != '=' && next != '?' && next != '+') {
 			parse_substring(body.substr(at + 1), out);
 			return out;
@@ -336,11 +386,86 @@ parsed_parameter parse_parameter(std::string_view body) noexcept {
 		case '+': out.op = param_op::use_alternate; break;
 		case '#': out.op = doubled ? param_op::trim_prefix_long : param_op::trim_prefix_short; break;
 		case '%': out.op = doubled ? param_op::trim_suffix_long : param_op::trim_suffix_short; break;
-		default: out.op = param_op::invalid; return out;  // `${x/a/b}`, `${x^^}`
+		default: out.op = param_op::invalid; return out;  // `${x^^}`, `${x,}`
 	}
 	at += doubled ? 2 : 1;
 	out.argument = at <= body.size() ? body.substr(at) : std::string_view{};
 	return out;
+}
+
+// ${x/pat/rep} on one value (#240), handed to `sink` a piece at a time: the
+// unmatched runs of `value` and a copy of `replacement` for each match. Pieces
+// rather than a built string, because every caller appends what it gets - to a
+// field, to a split field, to one element of "$@" - so building it first would
+// copy every byte twice. `sink` is called at least once, so an empty result
+// still reaches it.
+//
+// At each position the LONGEST match wins, and the search resumes after it: the
+// replacement is never rescanned, so `${x//a/aa}` terminates. An empty match
+// (`${x///X}`, `${x//$empty/X}`) inserts the replacement and steps over one
+// character, and the end of a non-empty value is never a match position - so
+// zsh's `XaXbXc` for `abc`, and its `X` for an empty value. bash substitutes
+// nothing for an empty pattern; zsh is the parity target.
+template <class Sink>
+void substitute(std::string_view value, const search_pattern& pattern, replace_kind kind,
+                std::string_view replacement, Sink&& sink) {
+	const bool ascii = pattern.is_literal || is_ascii_text(value);
+	switch (kind) {
+		case replace_kind::whole:
+			sink(pattern_match(pattern.text, value) ? replacement : value);
+			return;
+		case replace_kind::prefix: {
+			const size_t n = match_longest_at(pattern, value, 0, ascii);
+			if (n == no_match) {
+				sink(value);
+				return;
+			}
+			sink(replacement);
+			sink(value.substr(n));
+			return;
+		}
+		case replace_kind::suffix: {
+			const size_t n = match_longest_suffix(pattern, value, ascii);
+			if (n == no_match) {
+				sink(value);
+				return;
+			}
+			sink(value.substr(0, value.size() - n));
+			sink(replacement);
+			return;
+		}
+		case replace_kind::first:
+		case replace_kind::all:
+			break;
+	}
+
+	size_t copied = 0;
+	for (size_t at = 0;;) {
+		const match_span m = find_longest(pattern, value, at, ascii);
+		if (m.start == no_match || (m.start == value.size() && !value.empty()))
+			break;
+		if (m.start > copied)
+			sink(value.substr(copied, m.start - copied));
+		sink(replacement);
+		at = m.start + m.length;
+		copied = at;
+		if (kind == replace_kind::first || at >= value.size())
+			break;
+		if (m.length == 0)  // the character after an empty match is kept
+			at += grapheme::character_length(value, at);
+	}
+	sink(value.substr(copied));
+}
+
+// True when expanding `text` as a word could only give back `text`: no quote, no
+// escape, no expansion, no tilde. Conservative - a `~` anywhere sends it the
+// long way, though only some positions are tilde prefixes.
+bool is_plain_text(std::string_view text) noexcept {
+	for (const char c : text) {
+		if (c == '$' || c == '`' || c == '\\' || c == '\'' || c == '"' || c == '~')
+			return false;
+	}
+	return true;
 }
 
 // The code inside `$(...)` or backticks.
@@ -919,6 +1044,110 @@ bool expander::slice_arguments(const substring_bounds& b, size_t& first,
 	return true;
 }
 
+// ${x/pat/rep} (#240), all of it. Out of line, so that a word without one pays
+// nothing for the code: measured, the same code inlined into expand_text cost
+// every plain `${x}` about fifty instructions, unused.
+//
+// The pattern and the replacement are expanded once, first - expand_to_value
+// borrows the expander, so nothing may be half-appended while it runs - and
+// shared by every element of "$@". The pattern exactly as ${x#pat}'s. The
+// replacement as the word of `${x=word}`: quote removal, no splitting of its own,
+// and inside double quotes the reading `"${x-'q'}"` already has (zsh's: `'` is a
+// byte there). `&` is an ordinary byte, as in zsh; bash 5.2+ reads it as the
+// match.
+[[gnu::noinline]] expansion_status expander::expand_replacement(
+	std::string_view name, bool found, std::string_view value, std::string_view pattern,
+	std::string_view replacement,
+	replace_kind kind, expand_context ctx, arena_array<std::string_view>& out,
+	bool& nothing) noexcept {
+	// What the two expansions see is theirs, not this word's: content in them must
+	// not stop `"${@/a/b}"` with no parameters from being zero fields.
+	//
+	// Text with nothing to expand or remove IS its value, in both roles, and is
+	// most of what scripts write - `${x//-/_}`, `${x/.txt/.md}` - so it skips the
+	// lexer and the copy (measured: a third of a literal substitution's cost).
+	const bool outer_empty_at = _saw_empty_at;
+	const bool outer_other = _saw_other_content;
+	const std::string_view pat = is_plain_text(pattern)
+		? pattern
+		: expand_to_value(pattern, expand_context{.split = false,
+		                                          .fields = false,
+		                                          .double_quoted = false,
+		                                          .pattern = true,
+		                                          .mode = lex_mode::word_interior});
+	expand_context word = brace_ctx(ctx);
+	word.pattern = false;
+	const std::string_view with =
+		is_plain_text(replacement) ? replacement : expand_to_value(replacement, word);
+	_saw_empty_at = outer_empty_at;
+	_saw_other_content = outer_other;
+	char* const scratch =
+		pat.find('\\') != std::string_view::npos ? _blocks.take(pat.size(), 1) : nullptr;
+	const search_pattern search = prepare_search(pat, scratch);
+
+	const auto into_field = [this](std::string_view piece) { append(piece); };
+	const auto into_split = [&](std::string_view piece) { append_split(piece, out); };
+
+	// Each positional parameter on its own, laid out exactly as `$@` and `$*` are
+	// in expand_text - except "${*/...}", which zsh joins FIRST and substitutes
+	// into once, as lesh already does for "${*#pat}"; bash substitutes element by
+	// element.
+	if ((name == "@" || name == "*") && !(name == "*" && ctx.double_quoted)) {
+		const size_t count = _params.positional_count();
+		if (ctx.double_quoted && ctx.fields && count == 0) {
+			// "${@/a/b}" with no parameters: nothing, as "$@" is.
+			nothing = true;
+			_saw_empty_at = true;
+			return expansion_status::ok;
+		}
+		const std::string_view sep = _params.ifs();
+		const char joiner = sep.empty() ? '\0' : sep[0];
+		for (size_t i = 1; i <= count; ++i) {
+			std::string_view arg;
+			if (!_params.positional_at(i, arg))
+				continue;
+			if (ctx.double_quoted && ctx.fields) {
+				if (i > 1)
+					finish_field(out);  // one field each
+				substitute(arg, search, kind, with, into_field);
+			} else if (!ctx.split) {
+				// One value: `x=${@/a/b}` and `x="${@/a/b}"` join.
+				if (i > 1 && joiner != '\0')
+					append(std::string_view(&joiner, 1));
+				substitute(arg, search, kind, with, into_field);
+			} else {
+				if (i > 1)
+					finish_field(out);
+				substitute(arg, search, kind, with, into_split);
+			}
+		}
+		if (!ctx.split && !(ctx.double_quoted && ctx.fields))
+			_field_started = true;
+		return expansion_status::ok;
+	}
+
+	// Unset is EMPTY, and substituted into: `${u/#/b}` is `b` in zsh and nothing
+	// in bash.
+	if (!found) {
+		if (report_unset(name))
+			return expansion_status::parameter_unset;
+		value = {};
+	}
+	// A value like any other from here: split and glob-eligible unquoted, one
+	// piece of data inside double quotes.
+	if (ctx.split) {
+		substitute(value, search, kind, with, [&](std::string_view piece) {
+			if (has_pattern_characters(piece))
+				_field_globbable = true;
+			append_split(piece, out);
+		});
+	} else {
+		substitute(value, search, kind, with,
+		           [&](std::string_view piece) { append_value(piece, ctx); });
+	}
+	return expansion_status::ok;
+}
+
 // Formats an integer into arena storage so the returned view outlives the call.
 std::string_view expander::int_to_scratch(int value) noexcept {
 	char digits[24];
@@ -1417,6 +1646,21 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						} else {
 							append_value(slice, ctx);
 						}
+						break;
+					}
+
+					// Out of line, all of it, and reached through this switch rather than
+					// a test of its own: measured (#240), a test and a call on the path
+					// every `$x` takes cost a plain `${x}` thirty instructions, through
+					// what they did to the code around them.
+					case param_op::replace: {
+						bool nothing = false;
+						const expansion_status replaced = expand_replacement(
+							p.name, found, value, p.argument, p.replacement, p.kind, ctx, out, nothing);
+						if (replaced != expansion_status::ok)
+							status = replaced;
+						if (nothing)
+							segment_is_content = false;
 						break;
 					}
 

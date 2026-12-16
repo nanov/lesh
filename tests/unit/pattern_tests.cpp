@@ -646,3 +646,97 @@ TEST(Pattern, TheWalkReadsThePatternAndFallsBackToTheQuoteRemovedForm) {
 		EXPECT_EQ(out[0], tree.file("a*b/f"));
 	}
 }
+
+// --- searching, for ${x/pat/rep} (#240) ---------------------------------------
+//
+// The leftmost position that matches, and the LONGEST match there - which is
+// what bash 5.3 and zsh 5.9 both substitute.
+
+namespace {
+match_span search(std::string_view pattern, std::string_view text, size_t from = 0) {
+	char scratch[64];
+	const search_pattern p = prepare_search(pattern, scratch);
+	return find_longest(p, text, from, is_ascii_text(text));
+}
+size_t at(std::string_view pattern, std::string_view text, size_t from) {
+	char scratch[64];
+	const search_pattern p = prepare_search(pattern, scratch);
+	return match_longest_at(p, text, from, is_ascii_text(text));
+}
+size_t suffix(std::string_view pattern, std::string_view text) {
+	char scratch[64];
+	const search_pattern p = prepare_search(pattern, scratch);
+	return match_longest_suffix(p, text, is_ascii_text(text));
+}
+} // namespace
+
+TEST(PatternSearch, FindsTheLeftmostLongestMatch) {
+	EXPECT_EQ(search("l", "hello").start, 2u);
+	EXPECT_EQ(search("l", "hello").length, 1u);
+	EXPECT_EQ(search("l", "hello", 3).start, 3u);
+	EXPECT_EQ(search("l*", "hello").start, 2u);
+	EXPECT_EQ(search("l*", "hello").length, 3u) << "longest, not shortest";
+	EXPECT_EQ(search("a*b", "abcabc").length, 5u);
+	EXPECT_EQ(search("b?", "abcabc", 2).start, 4u);
+	EXPECT_EQ(search("[ab]", "xxbxa").start, 2u);
+	EXPECT_EQ(search("z", "hello").start, no_match);
+	EXPECT_EQ(search("*", "abc").length, 3u);
+	EXPECT_EQ(search("*c", "abc").length, 3u);
+}
+
+TEST(PatternSearch, AnEmptyPatternMatchesEmptyWhereTheSearchStarts) {
+	EXPECT_EQ(search("", "abc").start, 0u);
+	EXPECT_EQ(search("", "abc").length, 0u);
+	EXPECT_EQ(search("", "abc", 2).start, 2u);
+	EXPECT_EQ(search("", "").start, 0u);
+	EXPECT_EQ(search("*", "").length, 0u);
+}
+
+TEST(PatternSearch, EscapedMetacharactersAreLiteral) {
+	EXPECT_EQ(search("\\*", "a*b").start, 1u);
+	EXPECT_EQ(search("\\*", "ab").start, no_match);
+	EXPECT_EQ(search("b\\*", "ab*bc").start, 1u);
+	EXPECT_EQ(search("\\\\", "a\\b").start, 1u);
+	EXPECT_EQ(search("[", "a[c").start, 1u) << "an unclosed bracket is a literal `[`";
+	EXPECT_EQ(search("[c", "a[c").length, 2u);
+}
+
+TEST(PatternSearch, AnchoredAtAPosition) {
+	EXPECT_EQ(at("h", "hello", 0), 1u);
+	EXPECT_EQ(at("e", "hello", 0), no_match);
+	EXPECT_EQ(at("*l", "hello", 0), 4u);
+	EXPECT_EQ(at("??", "hello", 4), no_match) << "past the end";
+	EXPECT_EQ(at("", "hello", 5), 0u);
+}
+
+TEST(PatternSearch, TheLongestSuffixStartsEarliest) {
+	EXPECT_EQ(suffix("o", "hello"), 1u);
+	EXPECT_EQ(suffix("l", "hello"), no_match);
+	EXPECT_EQ(suffix("b*", "abab"), 3u);
+	EXPECT_EQ(suffix("*", "ab"), 2u);
+	EXPECT_EQ(suffix("", "ab"), 0u);
+	EXPECT_EQ(suffix("??", "hello"), 2u);
+}
+
+TEST(PatternUtf8, SearchingStepsWholeCharacters) {
+	// 日本語日本, `本` - zsh and bash.
+	const std::string_view j = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\xE6\x97\xA5\xE6\x9C\xAC";
+	EXPECT_EQ(search("\xE6\x9C\xAC", j).start, 3u);
+	EXPECT_EQ(search("\xE6\x9C\xAC", j, 6).start, 12u);
+	EXPECT_EQ(search("?", j).length, 3u);
+	EXPECT_EQ(search("?", j, 3).length, 3u);
+	EXPECT_EQ(search("[\xE6\x9C\xAC\xE8\xAA\x9E]", j).start, 3u);
+	EXPECT_EQ(search("\xE6\x97\xA5*", j).length, j.size());
+	EXPECT_EQ(search("\xE6\x97\xA5?", j).length, 6u);
+	EXPECT_EQ(suffix("?", j), 3u);
+	EXPECT_EQ(search("?", kEacute).length, 2u);
+	EXPECT_EQ(search("[!a]", "a\xC3\xA9" "a").length, 2u);
+	// A tail byte is not a character of its own, so a pattern that is one never
+	// finds it inside a character.
+	EXPECT_EQ(search("\xAC", j).start, no_match);
+	EXPECT_EQ(search("\xAC*", j).start, no_match);
+	// An invalid byte is one character - zsh and bash both give `...` for
+	// ${x//?/.} on a\351b.
+	EXPECT_EQ(search("?", "a\xE9" "b", 1).length, 1u);
+	EXPECT_EQ(search("a?", "a\xE9" "b").length, 2u);
+}

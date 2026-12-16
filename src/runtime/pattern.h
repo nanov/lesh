@@ -111,4 +111,58 @@ struct prepared_pattern {
 
 inline constexpr size_t no_match = static_cast<size_t>(-1);
 
+// True when no byte of `text` is above 0x7F - the test that picks the byte
+// matcher over the character one. Asked once per subject by a caller that
+// searches the same subject many times, rather than once per attempt.
+[[nodiscard]] bool is_ascii_text(std::string_view text) noexcept;
+
+// One pattern SEARCHED FOR inside a subject, for ${x/pat/rep} (#240).
+//
+// A search asks "does it match here, and how far" at many positions, so what
+// can be known about the pattern alone is worked out once:
+//
+// - A pattern with no metacharacter is LITERAL, and is found with a byte search
+//   instead of a match attempt per position. Only when its bytes are valid UTF-8:
+//   then a byte hit always starts and ends on character boundaries, which is the
+//   rule every other caller of this matcher keeps (#238).
+// - A pattern with no `*` matches a FIXED number of characters - `?`, a bracket
+//   and a literal are one each - so the longest match at a position needs one
+//   attempt, not one per possible length.
+// - An ASCII character every match starts with lets the search skip to its
+//   occurrences rather than try every position.
+struct search_pattern {
+	std::string_view text;     // the pattern, escapes and all
+	std::string_view literal;  // when is_literal: the bytes it matches
+	size_t fixed = no_match;   // characters every match spans, or no_match
+	char first = '\0';         // an ASCII byte every match starts with, or '\0'
+	bool ascii = false;
+	bool is_literal = false;
+};
+
+// `scratch` holds the unescaped literal when the pattern has escapes; it needs
+// pattern.size() bytes and may be null, in which case an escaped literal is
+// searched for as a pattern - the same answer, more slowly.
+[[nodiscard]] search_pattern prepare_search(std::string_view pattern, char* scratch) noexcept;
+
+struct match_span {
+	size_t start = no_match;
+	size_t length = 0;
+};
+
+// The LONGEST match starting exactly at `at`, which must be a character boundary,
+// or no_match. `text_ascii` is is_ascii_text(text).
+[[nodiscard]] size_t match_longest_at(const search_pattern& pattern, std::string_view text,
+                                      size_t at, bool text_ascii) noexcept;
+
+// The leftmost position at or after `from` where the pattern matches, and the
+// longest match there. Positions run up to and including text.size(), where only
+// an empty match is possible; start is no_match when there is none.
+[[nodiscard]] match_span find_longest(const search_pattern& pattern, std::string_view text,
+                                      size_t from, bool text_ascii) noexcept;
+
+// The longest suffix the pattern matches - the earliest start - as a length, or
+// no_match.
+[[nodiscard]] size_t match_longest_suffix(const search_pattern& pattern, std::string_view text,
+                                          bool text_ascii) noexcept;
+
 } // namespace lesh::runtime

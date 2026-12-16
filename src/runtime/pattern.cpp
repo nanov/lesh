@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <tuple>
 
 namespace lesh::runtime {
@@ -663,6 +664,190 @@ size_t match_suffix(std::string_view pattern, std::string_view text, bool longes
 			start = grapheme::character_before(text, start);
 		}
 	}
+}
+
+// ===========================================================================
+// Searching (#240)
+// ===========================================================================
+
+bool is_ascii_text(std::string_view text) noexcept {
+	return is_ascii(text);
+}
+
+namespace {
+
+// True when every character of `s` is a well-formed sequence - the condition
+// under which a byte search for it can only land on character boundaries.
+bool is_valid_utf8(std::string_view s) noexcept {
+	for (size_t i = 0; i < s.size();) {
+		if (static_cast<unsigned char>(s[i]) < 0x80) {
+			++i;
+			continue;
+		}
+		const grapheme::decoded d = grapheme::decode(s, i);
+		if (!d.valid)
+			return false;
+		i += d.length;
+	}
+	return true;
+}
+
+// How many characters every match of a `*`-free pattern spans, or no_match when
+// it has a `*`. Reads the grammar match_characters reads: an escape is the one
+// character after it, a bracket that closes is one, and one that does not is a
+// literal `[`.
+size_t fixed_characters(std::string_view pattern) noexcept {
+	size_t count = 0;
+	for (size_t i = 0; i < pattern.size(); ++count) {
+		const char c = pattern[i];
+		if (c == '*')
+			return no_match;
+		if (c == '\\' && i + 1 < pattern.size()) {
+			i += 1 + grapheme::character_length(pattern, i + 1);
+		} else if (c == '[') {
+			size_t past = i;
+			bool well_formed = true;
+			std::ignore = match_char_bracket(pattern, past, 0, well_formed);
+			i = well_formed ? past : i + 1;
+		} else {
+			i += grapheme::character_length(pattern, i);
+		}
+	}
+	return count;
+}
+
+// The end of `count` characters from `at`, or no_match when the text runs out.
+size_t characters_on(std::string_view text, size_t at, size_t count, bool ascii) noexcept {
+	if (ascii)
+		return count <= text.size() - at ? at + count : no_match;
+	for (; count > 0; --count) {
+		if (at >= text.size())
+			return no_match;
+		at += grapheme::character_length(text, at);
+	}
+	return at;
+}
+
+} // namespace
+
+search_pattern prepare_search(std::string_view pattern, char* scratch) noexcept {
+	search_pattern p;
+	p.text = pattern;
+	p.ascii = is_ascii(pattern);
+	p.fixed = fixed_characters(pattern);
+
+	if (!is_pattern(pattern)) {
+		std::string_view literal = pattern;
+		if (pattern.find('\\') != std::string_view::npos) {
+			literal = scratch != nullptr
+				? std::string_view(scratch, remove_pattern_escapes(pattern, scratch))
+				: std::string_view{};
+			if (scratch == nullptr)
+				return p;  // searched for as a pattern instead
+		}
+		if (p.ascii || is_valid_utf8(literal)) {
+			p.literal = literal;
+			p.is_literal = true;
+		}
+	}
+
+	// The first character, when every match must start with that ASCII byte.
+	// An ASCII byte is always a character of its own, so a hit is a boundary.
+	if (!pattern.empty()) {
+		char c = pattern[0];
+		if (c == '\\' && pattern.size() > 1)
+			c = pattern[1];
+		else if (c == '*' || c == '?' || c == '[' || c == '\\')
+			c = '\0';
+		if (static_cast<unsigned char>(c) >= 0x80)
+			c = '\0';
+		p.first = c;
+	}
+	return p;
+}
+
+size_t match_longest_at(const search_pattern& p, std::string_view text, size_t at,
+                        bool text_ascii) noexcept {
+	if (p.is_literal)
+		return text.substr(at).starts_with(p.literal) ? p.literal.size() : no_match;
+
+	const bool bytes = p.ascii && text_ascii;
+	const std::string_view rest = text.substr(at);
+	if (p.fixed != no_match) {
+		// One attempt: no `*`, so there is one length a match can have.
+		const size_t end = characters_on(text, at, p.fixed, text_ascii);
+		if (end == no_match)
+			return no_match;
+		const bool hit = bytes ? match_bytes(p.text, rest.substr(0, end - at), false)
+		                       : match_characters(p.text, rest, end - at, false);
+		return hit ? end - at : no_match;
+	}
+
+	// Longest first, so the first hit is the answer.
+	if (bytes) {
+		for (size_t len = rest.size();; --len) {
+			if (match_bytes(p.text, rest.substr(0, len), false))
+				return len;
+			if (len == 0)
+				return no_match;
+		}
+	}
+	for (size_t len = rest.size();;) {
+		if (match_characters(p.text, rest, len, false))
+			return len;
+		if (len == 0)
+			return no_match;
+		len = grapheme::character_before(rest, len);
+	}
+}
+
+match_span find_longest(const search_pattern& p, std::string_view text, size_t from,
+                        bool text_ascii) noexcept {
+	if (p.is_literal) {
+		const size_t at = text.find(p.literal, from);
+		if (at == std::string_view::npos)
+			return {};
+		return {at, p.literal.size()};
+	}
+	for (size_t at = from; at <= text.size();) {
+		if (p.first != '\0') {
+			// Straight to the next place a match could start. Every match begins
+			// with this byte, so the position at the very end cannot match either.
+			const void* hit = at < text.size()
+				? std::memchr(text.data() + at, p.first, text.size() - at)
+				: nullptr;
+			if (hit == nullptr)
+				return {};
+			at = static_cast<size_t>(static_cast<const char*>(hit) - text.data());
+		}
+		const size_t len = match_longest_at(p, text, at, text_ascii);
+		if (len != no_match)
+			return {at, len};
+		if (at == text.size())
+			break;
+		at += text_ascii ? 1 : grapheme::character_length(text, at);
+	}
+	return {};
+}
+
+size_t match_longest_suffix(const search_pattern& p, std::string_view text,
+                            bool text_ascii) noexcept {
+	if (p.is_literal)
+		return text.ends_with(p.literal) ? p.literal.size() : no_match;
+	if (p.fixed != no_match) {
+		// The one suffix of the right length in characters.
+		size_t start = text.size();
+		for (size_t k = 0; k < p.fixed; ++k) {
+			if (start == 0)
+				return no_match;
+			start = text_ascii ? start - 1 : grapheme::character_before(text, start);
+		}
+		const std::string_view tail = text.substr(start);
+		const bool hit = p.ascii && text_ascii ? match_bytes(p.text, tail, false)
+		                                       : match_characters(p.text, tail, tail.size(), false);
+		return hit ? tail.size() : no_match;
+	}
+	return match_suffix(p.text, text, true);
 }
 
 } // namespace lesh::runtime
