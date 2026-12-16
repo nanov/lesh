@@ -191,6 +191,39 @@ bool ignore_background_write_signals() noexcept;
 //   EINTR   retried, always.
 tty_transfer set_foreground_pgrp(int fd, pid_t pgid) noexcept;
 
+// --- Interactive startup (#243): bash's `initialize_job_control`, zsh's
+// `acquire_pgrp`. Once per session, before the rc file and before anything
+// else that touches the terminal.
+
+// Waits until this process's group is the terminal's foreground group.
+//
+// A shell started as a background job of another shell (`lesh &`) must not
+// read, write or take the terminal from the job that has it. bash and zsh both
+// stop themselves until somebody runs `fg`: `kill(0, SIGTTIN)` with SIGTTIN at
+// its default for the call, repeated until `tcgetpgrp` names their group. zsh
+// stops on SIGTTOU from its own `tcsetpgrp` and prints "can't set tty pgrp:
+// interrupt" on the way out; bash's quiet SIGTTIN is the shape taken here.
+//
+// BOUNDED. An ORPHANED process group never stops - the kernel discards SIGTTIN
+// for it - so the loop gives up after zsh's hundred tries and answers false, and
+// the caller goes on without the terminal, as zsh does with MONITOR off. True
+// when the group is in the foreground, or when there is no terminal to ask.
+bool wait_for_foreground(int fd) noexcept;
+
+// Puts this process in a process group of its own and gives it the terminal,
+// when it is not already a group leader: `setpgid(0, 0)` and `tcsetpgrp`, as
+// zsh and bash do at interactive startup. Answers the group to give the
+// terminal back to at exit - the one that was in the foreground before - or 0
+// when there is nothing to give back (already a leader, or no terminal).
+//
+// SIGTTOU must already be ignored: the `tcsetpgrp` is made from a group that
+// is, for that one call, in the background.
+[[nodiscard]] pid_t take_own_process_group(int fd) noexcept;
+
+// The other half, at exit: the terminal and the process to `original`, as
+// bash's `end_job_control` and zsh's `release_pgrp` do. A no-op for 0.
+void give_back_process_group(int fd, pid_t original) noexcept;
+
 // True when this process's group is the terminal's foreground group.
 //
 // The predicate behind "restore at exit only if we still own the tty" and

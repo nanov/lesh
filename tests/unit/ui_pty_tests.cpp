@@ -96,9 +96,15 @@ public:
 	// door they have onto the host's execution mode - and it is the same door a
 	// user would reach for if a fiber stack ever turned out to be the wrong place
 	// to fork from.
+	//
+	// `parent` (#243) puts ANOTHER shell on the pty instead, `parent -i` with
+	// `$LESH` naming the binary, so a test can start lesh the way a user does
+	// from inside a shell - as a foreground job, as a background one - in a
+	// process group that is not orphaned, which is the only kind the terminal
+	// driver will stop.
 	explicit shell_on_a_pty(const scratch_home& home, const char* term = "xterm-256color",
 	                        const char* execution = nullptr, unsigned short columns = 120,
-	                        unsigned short rows = 24) {
+	                        unsigned short rows = 24, const char* parent = nullptr) {
 		// A SIZE, EXPLICITLY. `openpty` with no winsize leaves the pty at 0x0 and
 		// the shell falls back to tty.h's 80x24 - which was fine while every
 		// expectation here was a ten-byte `lesh-test>`, and is not fine now that
@@ -159,6 +165,13 @@ public:
 			// CI wrapper) would be the shell's ignore-on-entry, which #37 says its
 			// commands keep - and the SIGPIPE cases below would measure the runner.
 			(void)::signal(SIGPIPE, SIG_DFL);
+			if (parent != nullptr) {
+				::setenv("LESH", LESH_BINARY, 1);
+				::setenv("PS1", "parent$ ", 1);
+				::setenv("BASH_SILENCE_DEPRECATION_WARNING", "1", 1);
+				::execl(parent, parent, "-i", static_cast<char*>(nullptr));
+				::_exit(121);
+			}
 			::execl(LESH_BINARY, "lesh", static_cast<char*>(nullptr));
 			::_exit(121);
 		}
@@ -2514,6 +2527,102 @@ TEST(UiPtyExecution, AnRcRunsItsExternalCommandsInTheForegroundInBothModes) {
 			<< mode_name(execution) << ": saw: " << shell.seen();
 		EXPECT_TRUE(shell.wait_for(kPrompt, 2))
 			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+// --- Interactive startup's job control (#243) ------------------------------
+//
+// Each of these starts lesh from ANOTHER shell on the pty, because the cases
+// are about the process group lesh lands in: a group whose only outside parent
+// is this test process is orphaned, and the driver never stops an orphaned
+// group - so a Ctrl-Z that should have stopped it would pass unnoticed here.
+
+namespace {
+
+constexpr const char* kParentShell = "/bin/sh";
+
+} // namespace
+
+TEST(UiPtyExecution, ControlZWhileTheRcRunsDoesNotStopTheShellInBothModes) {
+	// zsh and bash ignore SIGTSTP before they read a startup file. lesh ignored
+	// it only when the signal hub installed, after the rc, so a Ctrl-Z in a
+	// builtin-only stretch of `~/.leshrc` stopped the shell itself.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{
+			"PS1='lesh-test>'\n"
+			"echo rc-start; i=0; while [ $i -lt 100000 ]; do i=$((i + 1)); done; echo rc-end\n"};
+		shell_on_a_pty shell{home, "xterm-256color", execution, 120, 24, kParentShell};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for("parent$ ")) << mode_name(execution);
+
+		shell.type("\"$LESH\"\r");
+		ASSERT_TRUE(shell.wait_for("rc-start")) << mode_name(execution) << ": " << shell.seen();
+		shell.type("\x1a");
+		EXPECT_TRUE(shell.wait_for("rc-end", 1, std::chrono::seconds{60}))
+			<< mode_name(execution) << ": Ctrl-Z stopped the shell in its rc; saw: "
+			<< shell.seen();
+		EXPECT_LT(shell.seen().find("^Z"), shell.seen().find("rc-end"))
+			<< mode_name(execution) << ": the rc ended before the Ctrl-Z, so this proved "
+			<< "nothing; saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": " << shell.seen();
+		shell.type("echo alive-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("alive-2")) << mode_name(execution) << ": " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, AShellStartedInTheBackgroundWaitsForFgAndThenWorksInBothModes) {
+	// bash and zsh stop themselves until `fg` rather than painting over, and
+	// reading from under, the job that has the terminal (bash's
+	// `initialize_job_control` loop on `tcgetpgrp` with SIGTTIN).
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution, 120, 24, kParentShell};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for("parent$ ")) << mode_name(execution);
+
+		shell.type("\"$LESH\" &\r");
+		std::this_thread::sleep_for(std::chrono::milliseconds{1000});
+		EXPECT_EQ(shell.count_of(kPrompt), 0u)
+			<< mode_name(execution) << ": a background lesh painted; saw: " << shell.seen();
+		shell.type("jobs; echo listed-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("listed-2")) << mode_name(execution) << ": " << shell.seen();
+		EXPECT_NE(shell.seen().find("Stopped"), std::string::npos)
+			<< mode_name(execution) << ": a background lesh did not stop; saw: " << shell.seen();
+
+		shell.type("fg\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": " << shell.seen();
+		shell.type("echo inside-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("inside-2")) << mode_name(execution) << ": " << shell.seen();
+		const std::size_t parent_prompts = shell.count_of("parent$ ");
+		shell.type("exit\r");
+		ASSERT_TRUE(shell.wait_for("parent$ ", parent_prompts + 1))
+			<< mode_name(execution) << ": " << shell.seen();
+		shell.type("echo parent-$((2 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("parent-3")) << mode_name(execution) << ": " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, AShellThatIsNotAGroupLeaderLeadsOneAndGivesTheTerminalBackInBothModes) {
+	// `sh -c 'lesh; ...'` runs lesh in the script's own process group. zsh and
+	// bash put themselves in a group of their own with the terminal, and give
+	// both back on the way out - which is what lets the `read` after it, in the
+	// script's group, still reach the terminal.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution, 120, 24, kParentShell};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for("parent$ ")) << mode_name(execution);
+
+		shell.type("sh -c '\"$LESH\"; read y; echo parent-read=$y-$((2 + 1))'\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": " << shell.seen();
+		shell.type("[ \"$(ps -o pgid= -p $$ | tr -d ' ')\" = \"$$\" ] && echo leads-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("leads-2"))
+			<< mode_name(execution) << ": lesh is not its group's leader; saw: " << shell.seen();
+		shell.type("exit\r");
+		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("typed\r");
+		EXPECT_TRUE(shell.wait_for("parent-read=typed-3"))
+			<< mode_name(execution) << ": the terminal did not go back; saw: " << shell.seen();
 	}
 }
 

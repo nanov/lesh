@@ -674,6 +674,26 @@ public:
 	// this is the same take, made at the same point.
 	void take_terminal();
 
+	// THE SESSION'S FIRST TAKE (#243), once, before the rc file - what bash's
+	// `initialize_job_control` and zsh's `acquire_pgrp` do at interactive
+	// startup, in their order:
+	//
+	//   1. wait until this process's group is the foreground one - a `lesh &`
+	//      stops itself until `fg` rather than fighting the job that has it;
+	//   2. SIGTSTP ignored with SIGTTOU and SIGTTIN, so a Ctrl-Z during the rc
+	//      cannot stop the shell (the hub ignores it too, but only after the rc);
+	//   3. a process group of its own when it is not already a leader, with the
+	//      terminal handed to it, the group that had it remembered;
+	//   4. `take_terminal`.
+	//
+	// A no-op when the loop does not manage the terminal.
+	void start_job_control();
+
+	// The other half, after the session's last command: the terminal and the
+	// process back to the group `start_job_control` took them from, if it took
+	// them from one. A no-op otherwise.
+	void end_job_control();
+
 	// Gives the terminal back: cooked modes, bracketed paste off, held input
 	// dropped. What `quiesce` calls, and what the caller calls when the editor
 	// is finished for good.
@@ -1210,6 +1230,9 @@ private:
 	// hub's own `_pending` is a level and not a count, so this is bounded by
 	// `kMaxTrackedSignal` however long the command runs.
 	std::vector<int> _deferred_signals;
+	// The foreground group `start_job_control` took the terminal from, for
+	// `end_job_control` to give it back to; 0 when it took nothing (#243).
+	pid_t _original_group = 0;
 	// SIGNAL BYTES DRAINED, EVER - in either phase, counted before the executing
 	// branch drops them. A deadline wait records it when it enlists and is over
 	// the moment it moves (#179): that is how "a handler ran" reaches a fiber that

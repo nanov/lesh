@@ -158,6 +158,60 @@ tty_transfer set_foreground_pgrp(int fd, pid_t pgid) noexcept {
 	return tty_transfer::group_gone;
 }
 
+bool wait_for_foreground(int fd) noexcept {
+	if (fd < 0)
+		return true;
+	// zsh's bound (`acquire_pgrp`): an orphaned group is never stopped, so the
+	// SIGTTIN below returns at once and a loop without one would spin for ever.
+	constexpr int kTries = 100;
+	for (int tries = 0; tries < kTries; ++tries) {
+		const pid_t owner = tcgetpgrp(fd);
+		const pid_t self = getpgrp();
+		// No terminal, nobody owns it (FreeBSD, pid namespaces), or ours.
+		if (owner < 0 || owner == 0 || owner == self)
+			return true;
+		// bash's loop: SIGTTIN at its DEFAULT for the call, whatever it was, so
+		// the kill stops this group until a `fg` continues it.
+		struct sigaction dfl{};
+		struct sigaction previous{};
+		dfl.sa_handler = SIG_DFL;
+		sigemptyset(&dfl.sa_mask);
+		(void)sigaction(SIGTTIN, &dfl, &previous);
+		(void)kill(-self, SIGTTIN);
+		(void)sigaction(SIGTTIN, &previous, nullptr);
+	}
+	return false;
+}
+
+pid_t take_own_process_group(int fd) noexcept {
+	if (fd < 0)
+		return 0;
+	const pid_t self = getpid();
+	const pid_t group = getpgrp();
+	if (group == self)
+		return 0;
+	const pid_t original = tcgetpgrp(fd);
+	if (original < 0)
+		return 0;  // no terminal: nothing to lead and nothing to give back
+	if (setpgid(0, 0) != 0)
+		return 0;
+	// NOT `set_foreground_pgrp`, whose ownership test reads `getpgrp()` - which
+	// is the new group now, and the terminal is still the old one's.
+	while (tcsetpgrp(fd, self) != 0 && errno == EINTR) {
+	}
+	return original;
+}
+
+void give_back_process_group(int fd, pid_t original) noexcept {
+	if (fd < 0 || original <= 0)
+		return;
+	// Only a terminal that is still ours: a session that lost it has nothing to
+	// give, and taking it from whoever holds it now would be theft.
+	if (tcgetpgrp(fd) == getpgrp())
+		(void)tcsetpgrp(fd, original);
+	(void)setpgid(0, original);
+}
+
 bool owns_terminal(int fd) noexcept {
 	if (fd < 0)
 		return false;

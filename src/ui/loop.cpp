@@ -691,6 +691,28 @@ void event_loop::take_terminal() {
 		         "could not reclaim the terminal (%d)", static_cast<int>(took));
 }
 
+void event_loop::start_job_control() {
+	if (!_options.manage_terminal)
+		return;
+	const int fd = _fds.input;
+	if (!wait_for_foreground(fd))
+		LESH_LOG(log::level::warn, log::category::loop,
+		         "the terminal is another group's and this one cannot be stopped");
+	ignore_background_write_signals();
+	struct sigaction ignore{};
+	ignore.sa_handler = SIG_IGN;
+	sigemptyset(&ignore.sa_mask);
+	(void)::sigaction(SIGTSTP, &ignore, nullptr);
+	_original_group = take_own_process_group(fd);
+	take_terminal();
+}
+
+void event_loop::end_job_control() {
+	if (!_options.manage_terminal)
+		return;
+	give_back_process_group(_fds.input, std::exchange(_original_group, 0));
+}
+
 void event_loop::enter_read() {
 	if (_options.manage_terminal) {
 		take_terminal();
