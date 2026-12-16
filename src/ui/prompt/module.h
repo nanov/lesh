@@ -263,8 +263,13 @@ public:
 
 	constexpr void write_style(const style& pen) { emit_sgr(pen, _bytes); }
 
+	// CLAMPED AT THE OTHER END TOO: a wake is added to the tick and then counted in
+	// milliseconds, and one past this ceiling - millions of years - wrapped either
+	// sum into "past due", which the timer re-arms at its 10 ms floor.
+	static constexpr std::uint64_t kLongestWake = UINT64_MAX / 100;
+
 	constexpr void wake_in(std::uint64_t ticks) noexcept {
-		const std::uint64_t want = ticks == 0 ? 1 : ticks;
+		const std::uint64_t want = ticks == 0 ? 1 : ticks < kLongestWake ? ticks : kLongestWake;
 		if (_wake == 0 || want < _wake)
 			_wake = want;
 	}
