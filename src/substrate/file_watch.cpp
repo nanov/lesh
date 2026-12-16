@@ -155,7 +155,11 @@ unsigned file_watch::drain() noexcept {
 		const ::ssize_t got = ::read(_fd, buffer, sizeof(buffer));
 		if (got < 0 && errno == EINTR)
 			continue;
-		// EAGAIN - drained - or a read error, which leaves nothing to consume.
+		// EAGAIN is drained. Any other error is a watch that can no longer say
+		// what happened, and "nothing" would be a claim (#247: a cache trusting
+		// it would never re-read), so it is everything.
+		if (got < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+			fired |= watch_everything;
 		if (got <= 0)
 			break;
 		for (::ssize_t at = 0; at + static_cast<::ssize_t>(sizeof(inotify_event)) <= got;) {
@@ -197,16 +201,16 @@ bool file_watch::add_file(int fd, const char*) noexcept {
 		return refuse(EBADF);
 	if (remote(fd))
 		return refuse(ENOTSUP);
-	struct ::kevent change {};
+	struct ::kevent64_s change {};
 	// NOTE_DELETE fires at the unlink even while the file is held open, which is
 	// the case a follower is always in; NOTE_LINK is the link count moving the
 	// other way. A pipe or a socket is refused here with EINVAL: kqueue has no
 	// vnode for either.
-	EV_SET(&change, static_cast<::uintptr_t>(fd), EVFILT_VNODE, EV_ADD | EV_CLEAR,
-	       NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_LINK | NOTE_DELETE | NOTE_RENAME |
-	           NOTE_REVOKE,
-	       0, reinterpret_cast<void*>(entry_kind::file));
-	return ::kevent(_fd, &change, 1, nullptr, 0, nullptr) == 0 || refuse(errno);
+	EV_SET64(&change, static_cast<std::uint64_t>(fd), EVFILT_VNODE, EV_ADD | EV_CLEAR,
+	         NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_LINK | NOTE_DELETE | NOTE_RENAME |
+	             NOTE_REVOKE,
+	         0, static_cast<std::uint64_t>(entry_kind::file), 0, 0);
+	return ::kevent64(_fd, &change, 1, nullptr, 0, 0, nullptr) == 0 || refuse(errno);
 }
 
 bool file_watch::add_directory(const char* path) noexcept {
@@ -221,14 +225,14 @@ bool file_watch::add_directory(const char* path) noexcept {
 		::close(held);
 		return refuse(ENOTSUP);
 	}
-	struct ::kevent change {};
+	struct ::kevent64_s change {};
 	// A directory's NOTE_WRITE is its entries changing - the only thing a
 	// directory's vnode reports a write for - and NOTE_LINK a subdirectory
 	// coming or going; NOTE_DELETE and NOTE_RENAME are the directory itself.
-	EV_SET(&change, static_cast<::uintptr_t>(held), EVFILT_VNODE, EV_ADD | EV_CLEAR,
-	       NOTE_WRITE | NOTE_EXTEND | NOTE_LINK | NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE, 0,
-	       reinterpret_cast<void*>(entry_kind::directory));
-	if (::kevent(_fd, &change, 1, nullptr, 0, nullptr) != 0) {
+	EV_SET64(&change, static_cast<std::uint64_t>(held), EVFILT_VNODE, EV_ADD | EV_CLEAR,
+	         NOTE_WRITE | NOTE_EXTEND | NOTE_LINK | NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE, 0,
+	         static_cast<std::uint64_t>(entry_kind::directory), 0, 0);
+	if (::kevent64(_fd, &change, 1, nullptr, 0, 0, nullptr) != 0) {
 		const int errnum = errno;
 		::close(held);
 		return refuse(errnum);
@@ -240,22 +244,35 @@ bool file_watch::add_directory(const char* path) noexcept {
 unsigned file_watch::drain() noexcept {
 	if (_fd < 0)
 		return 0;
-	struct ::kevent events[16];
-	const struct ::timespec immediately {};
+	// `kevent64` WITH `KEVENT_FLAG_IMMEDIATE`, NOT `kevent` WITH A ZERO TIMEOUT
+	// (#247). Both return at once; measured on macOS, an empty drain costs about
+	// 11 us with the zero `timespec` and about 0.3 us with the flag. A drain is
+	// what the git prompt's cache pays on every prompt, so that difference is the
+	// whole of its hit cost.
+	//
+	// EVERY CALL ON THIS QUEUE IS `kevent64`, the registrations in `add_*`
+	// included. XNU fixes a kqueue's flavour at its first use and refuses the
+	// other with EINVAL, so one `kevent` registration followed by `kevent64`
+	// drains would read as an empty queue forever.
+	struct ::kevent64_s events[16];
 	unsigned fired = 0;
 	for (;;) {
-		const int got = ::kevent(_fd, nullptr, 0, events, static_cast<int>(std::size(events)),
-		                         &immediately);
+		const int got = ::kevent64(_fd, nullptr, 0, events, static_cast<int>(std::size(events)),
+		                           KEVENT_FLAG_IMMEDIATE, nullptr);
 		if (got < 0 && errno == EINTR)
 			continue;
+		// An error is a watch that can no longer say what happened, and
+		// "nothing" would be a claim (#247: a cache trusting it would never
+		// re-read), so it is everything.
+		if (got < 0)
+			fired |= watch_everything;
 		if (got <= 0)
 			break;
 		for (int i = 0; i < got; ++i) {
-			const struct ::kevent& event = events[i];
+			const struct ::kevent64_s& event = events[i];
 			const unsigned flags = event.fflags;
 			const bool directory =
-				reinterpret_cast<std::uintptr_t>(event.udata) ==
-				static_cast<std::uintptr_t>(entry_kind::directory);
+				event.udata == static_cast<std::uint64_t>(entry_kind::directory);
 			if ((flags & (NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE)) != 0)
 				fired |= watch_identity;
 			if (directory) {
