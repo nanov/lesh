@@ -2,6 +2,7 @@
 
 #include "ui/history/locking.h"
 #include "ui/history/log.h"
+#include "substrate/numeric.h"
 
 #include <algorithm>
 #include <bit>
@@ -742,21 +743,20 @@ void parse_zoxide_text(std::string_view text, std::vector<imported_directory>& o
 		const std::string_view path = trim_start(rest);
 
 		imported_directory row;
-		number.assign(epoch);
-		char* stop = nullptr;
-		errno = 0;
-		const unsigned long long when = std::strtoull(number.c_str(), &stop, 10);
-		if (number.empty() || *stop != '\0' || errno != 0 || number.front() == '-') {
+		// The epoch is digits and nothing else, through the one digit scanner.
+		const digit_run when = scan_digits(epoch, 10, UINT64_MAX);
+		if (when.consumed == 0 || when.consumed != epoch.size() || when.overflowed) {
 			++bad;
 			continue;
 		}
+		char* stop = nullptr;
 		number.assign(rank);
 		const double value = std::strtod(number.c_str(), &stop);
 		if (number.empty() || *stop != '\0' || std::isnan(value) || path.empty()) {
 			++bad;
 			continue;
 		}
-		row.last_accessed = when;
+		row.last_accessed = when.value;
 		// zoxide's MIN_RANK and MAX_RANK, which its reader clamps to.
 		row.rank = std::clamp(value, 0.01, 9'999'999.99);
 		row.path.assign(path);

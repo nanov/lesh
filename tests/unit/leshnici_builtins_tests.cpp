@@ -4928,10 +4928,18 @@ public:
 	}
 };
 
-// `z` cds IN THIS PROCESS, so every case puts the working directory back.
+// `z` cds IN THIS PROCESS, so every case puts the working directory back. An
+// earlier case may have left the process in a directory since deleted, where
+// getcwd fails on Linux; the temp directory stands in for it then.
+std::filesystem::path working_directory_or_temp() {
+	std::error_code error;
+	std::filesystem::path here = std::filesystem::current_path(error);
+	return error ? std::filesystem::temp_directory_path() : here;
+}
+
 class LeshniciZTest : public LeshniciBuiltinsTest {
 protected:
-	std::filesystem::path before = std::filesystem::current_path();
+	std::filesystem::path before = working_directory_or_temp();
 	scripted_directories directories;
 
 	void SetUp() override {
