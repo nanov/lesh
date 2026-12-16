@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <stdlib.h> // mkstemp
 #include <sys/stat.h>
 #include <unistd.h>
 

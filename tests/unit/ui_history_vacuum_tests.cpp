@@ -458,6 +458,9 @@ TEST(UiHistoryVacuumMerge, ADirectoryItCannotWriteGivesUpAndKeepsEverything) {
 	// A directory the store can read and not write: no log, and no temp
 	// either. The honest outcome is `gave_up` - never a silent drop, and never
 	// a claim that anything was saved.
+	if (::geteuid() == 0)
+		GTEST_SKIP() << "root writes through a 0500 directory, so there is no "
+		                "unwritable directory to give this fixture";
 	const lesh::testing::temp_path scratch;
 	const std::string dir = scratch.file("ro");
 	ASSERT_EQ(::mkdir(dir.c_str(), 0700), 0);

@@ -498,26 +498,30 @@ TEST_F(ExecutorTest, APrefixAssignmentAlwaysReachedABuiltinOutsideAStage) {
 // restore_fds never closed it again - the descriptor a redirection opened outlived
 // the construct that opened it. saved_fd::closed is the sentinel that fixes it,
 // and every case below failed before it existed.
+//
+// Each case closes fd 3 first (`exec 3>&-`) rather than assume it starts closed:
+// the process that runs the tests is free to hand one down, and CMake 3.28's
+// ctest on Linux does - its LastTest.log is fd 3 in the test (#246).
 
 TEST_F(ExecutorTest, ARedirectionOnAGroupingClosesTheFdItOpened) {
 	// The bug in one line: `3>&2` opens fd 3 for the group, the group ends, and
 	// `>&3` afterwards must fail. It printed `foo` and reported success.
-	EXPECT_EQ(run("{ :; } 3>&2; /bin/echo foo >&3"), 2);
+	EXPECT_EQ(run("exec 3>&-; { :; } 3>&2; /bin/echo foo >&3"), 2);
 }
 
 TEST_F(ExecutorTest, ARedirectionOnALoopClosesTheFdItOpened) {
 	// Loops reach the same save/restore path through the synthesised brace group,
 	// so they leaked identically.
-	EXPECT_EQ(run("for i in 1; do :; done 3>&2; /bin/echo x >&3"), 2);
-	EXPECT_EQ(run("while false; do :; done 3>&2; /bin/echo x >&3"), 2);
+	EXPECT_EQ(run("exec 3>&-; for i in 1; do :; done 3>&2; /bin/echo x >&3"), 2);
+	EXPECT_EQ(run("exec 3>&-; while false; do :; done 3>&2; /bin/echo x >&3"), 2);
 }
 
 TEST_F(ExecutorTest, ARedirectionOnAFunctionCallClosesTheFdItOpened) {
-	EXPECT_EQ(run("f() { :; }; f 3>&2; /bin/echo x >&3"), 2);
+	EXPECT_EQ(run("exec 3>&-; f() { :; }; f 3>&2; /bin/echo x >&3"), 2);
 }
 
 TEST_F(ExecutorTest, ARedirectionOnABuiltinClosesTheFdItOpened) {
-	EXPECT_EQ(run("cd . 3>&2; /bin/echo x >&3"), 2);
+	EXPECT_EQ(run("exec 3>&-; cd . 3>&2; /bin/echo x >&3"), 2);
 }
 
 TEST_F(ExecutorTest, ADisplacedFdThatWasOpenIsPutBackRatherThanClosed) {
