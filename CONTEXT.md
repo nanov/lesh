@@ -291,7 +291,9 @@ autosuggester reactors (`ui/reactors.h`), the history searcher (`ui/history_sear
 and the two-tier history store itself (`ui/history/`, ADR-0010 — #113's
 `runtime::history_store` and its `history_store_source` adapter stay in the tree
 as the historical implementation and are wired to nothing), the completion sources
-and the token-finding lex behind Tab (`ui/completion.h`), the shell's own tables
+and the token-finding lex behind Tab (`ui/completion.h`), the **directory cache**
+both of them and the highlighter read directories through (`ui/directory_cache.h`,
+#249), the shell's own tables
 (`ui/shell_knowledge.h`, `shell_state_knowledge` over shell state), and the one
 object that fills leshper's one door (`ui/editor_host.h` — `leshper::host`). The
 **prompt** engine is its state too (#170): `src/ui/prompt/` is the engine, the
@@ -848,10 +850,35 @@ is one wait's question about a descriptor. `tail -f` reaches its watch through
 `await_deadline`'s `wake_on`. The git prompt's cache (`git_head_cache`, #247)
 holds one too and drains it at each read instead of joining the topic: the
 prompt after a `git checkout` can come before any poll, and the prompt is not
-repainted while waiting, so a wake would buy nothing.
+repainted while waiting, so a wake would buy nothing. The **directory cache**
+(#249) holds two on the same terms, drained at each highlight and Tab.
 _Avoid_: per-entry answers from `drain` (own one watch per entry instead); a
 watch on a network filesystem; a level-triggered registration; trusting a wake
 to say what changed rather than looking.
+
+**Directory cache** _[lesh]_:
+`ui::directory_cache` (`src/ui/directory_cache.h`, #249): the `$PATH` directories
+and the directories Tab lists, each read once into a sorted listing and kept until
+a **Watch** says its entries changed. Its consumers are the completer (`$PATH`
+sweep and path listing, by binary search on the typed prefix) and the
+highlighter's "is this a command" (`classify_command_name`), so Tab and a keystroke
+cost a drain and a few lookups instead of a `readdir`/`stat` per directory.
+TWO watches, one per side: a drain says which kinds, never which directory, so a
+watch invalidates everything it covers, and the working directory churns where
+`$PATH` does not. Drained on use, never a **Topic** consumer (nothing is
+repainted at an idle prompt). An entry's kind (directory, symlink, executable)
+is `stat`ed once and kept for a COMMAND EPOCH: the session's command boundary
+(`refresh_prompt`, the end of every `execute`, `port_call` and `run_function`)
+calls `command_boundary()`, which makes every kept kind stale, because no
+directory watch hears a `chmod`; the same boundary warms the `$PATH` side so the
+cold read is not the next keystroke's. Re-targeted by value: `$PATH` is compared
+at each use, and a relative listing remembers the working directory's device and
+inode (`cd`). NOT cached: a relative `$PATH` element, a directory no watch can be
+established for (network filesystem, out of instances), one over `kMaxRows`
+entries; those are read exactly as before. There is no `hash` builtin in lesh;
+the command boundary is what `hash -r` would have to be.
+_Avoid_: "rehash" as a user-facing step - nothing here needs one; a cached
+listing of a directory no watch covers.
 
 **Group** _[lesh]_:
 A scheduler tag, eight of them, that parks a SET of fibers with one bit (#200).
