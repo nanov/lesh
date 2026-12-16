@@ -69,6 +69,13 @@ target_link_options(lesh_options INTERFACE
 # a broken invariant rather than produce a fast wrong answer.
 target_compile_definitions(lesh_options INTERFACE
 	$<$<NOT:$<CONFIG:Release>>:LESH_ENABLE_ASSERTS>)
+# libc++'s bounds and precondition checks, in Debug only (#246). ASan cannot see
+# `std::string_view{""}[0]`: the byte it reads is the terminator, inside the
+# allocation. The library's own check can, at run time and inside a constant
+# expression alike, so a constexpr self-test that steps off the end fails to
+# compile here instead of only under libstdc++.
+target_compile_definitions(lesh_options INTERFACE
+	$<$<CONFIG:Debug>:_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE>)
 
 # ---------------------------------------------------------------------------
 # trace-level logging.
