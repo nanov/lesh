@@ -475,8 +475,16 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 		return false;
 	}
 	if (opened != fd) {
-		dup2(opened, fd);
+		// dup2 can still refuse `fd` - one past what the system allows - and the
+		// redirection has not happened then: carrying on would run the command
+		// with its output going wherever the fd already pointed.
+		const bool moved = dup2(opened, fd) != -1;
+		const int error = errno;
 		close(opened);
+		if (!moved) {
+			report("%d: %s", fd, std::strerror(error));
+			return false;
+		}
 	}
 	return true;
 }
@@ -624,8 +632,13 @@ bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
 	// descriptors and `fd` is free whenever it was closed. Closing it then would
 	// throw away the body.
 	if (pipe_fds[0] != fd) {
-		dup2(pipe_fds[0], fd);
+		const bool moved = dup2(pipe_fds[0], fd) != -1;
+		const int error = errno;
 		close(pipe_fds[0]);
+		if (!moved) {
+			report("%d: %s", fd, std::strerror(error));
+			return false;
+		}
 	}
 	return true;
 }

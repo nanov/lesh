@@ -561,6 +561,16 @@ TEST_F(ExecutorTest, ARedirectionFailureReportsTwo) {
 	EXPECT_EQ(run("/bin/echo x >&9"), 2);
 }
 
+TEST_F(ExecutorTest, ARedirectionToAnFdTheSystemCannotHaveFails) {
+	// The file opens, but dup2 onto INT_MAX cannot succeed on any system: the
+	// redirection did not happen, and output aimed at that fd must not quietly
+	// go to wherever the command's fd already pointed. bash reports `Bad file
+	// descriptor` at status 1; 2 is what every other redirection failure here is.
+	const std::string path = scratch.file("unreachable_fd.txt");
+	EXPECT_EQ(run("{ :; } 2147483647>" + path), 2);
+	EXPECT_EQ(run("{ :; } 2147483647<<END\nbody\nEND\n"), 2);
+}
+
 TEST_F(ExecutorTest, ARedirectionFailureOnASpecialBuiltinExitsANonInteractiveShell) {
 	// POSIX 2.8.1, and dash agrees: `: </missing` exits 2 without reaching the
 	// next command, while the same redirection on a regular builtin does not.
