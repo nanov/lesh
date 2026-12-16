@@ -15,7 +15,9 @@
 // IDEMPOTENT BY CONSTRUCTION. A row is SKIPPED when lesh already holds its
 // command line at the same time or later, when a newer row of this import
 // already carries that command line, when atuin marked it deleted, or when it
-// has no command. Everything else is IMPORTED. A second run over the same file
+// has no command, and when the history cap evicts it as older than everything
+// kept (the vacuum places imported runs by their own times). Everything else
+// is IMPORTED. A second run over the same file
 // therefore finds every command already there at its newest time and imports
 // nothing.
 //

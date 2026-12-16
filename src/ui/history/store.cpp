@@ -919,8 +919,7 @@ vacuum_result store::vacuum_now(std::span<const record> imported) {
 	// unwritten ones alone are not enough. The spans borrow `_new_items`, which
 	// nothing touches until `vacuum` returns.
 	std::vector<record> session;
-	session.reserve(_new_items.size() + imported.size());
-	session.assign(imported.begin(), imported.end());
+	session.reserve(_new_items.size());
 	for (const std::shared_ptr<const item>& one : _new_items) {
 		if (one->pending || one->mode != persist_mode::disk)
 			continue;
@@ -937,6 +936,8 @@ vacuum_result store::vacuum_now(std::span<const record> imported) {
 		.data_path = _data_path,
 		.log_path = _log_path,
 		.session = session,
+		// Interleaved by its own timestamps, not fed as the newest source.
+		.imported = imported,
 		.policy = may_rewrite_tier1() ? tier1_policy::rewritable
 		                              : tier1_policy::untouchable,
 		// `k_history_save_max` unless a test lowered it (#196).

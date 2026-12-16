@@ -569,6 +569,51 @@ TEST_F(UiHistoryImport, ANewerRunInLeshIsKeptAndOwnCommandsStillComeFirst) {
 	EXPECT_EQ(first, "echo row 7") << "this session's command ranks before every import";
 }
 
+TEST_F(UiHistoryImport, UnderTheCapTheGenuinelyOldestGoWhicheverHistoryTheyCameFrom) {
+	// lesh's own three commands are in the blob at 1.8e9; every atuin row is
+	// from 1.7e9. Past the cap, the import's oldest must go - not lesh's, as
+	// they did when imported records were merged as the most recently seen.
+	{
+		// An earlier session, whose commands are in the blob and nowhere else.
+		store earlier;
+		earlier.set_automatic_vacuum(false);
+		(void)earlier.open(_temp.dir());
+		for (const char* mine : {"make mine", "git mine", "ls mine"})
+			ASSERT_EQ(earlier.add(mine, "/mine", false), add_status::added);
+		ASSERT_EQ(earlier.vacuum_now().status, vacuum_status::renamed);
+	}
+	store target;
+	target.set_automatic_vacuum(false);
+	(void)target.open(_temp.dir());
+
+	target.set_vacuum_cap(100);
+	import_report report;
+	std::string error;
+	ASSERT_TRUE(import_atuin(target, k_fixtures + "/main.db", report, error)) << error;
+	EXPECT_EQ(report.imported, 97u) << "121 to import, 24 over a cap of 100 with lesh's 3";
+	EXPECT_EQ(report.skipped, 204u) << "the 180 skips and the 24 the cap took";
+	EXPECT_EQ(report.imported + report.skipped, report.rows);
+
+	store fresh;
+	fresh.set_automatic_vacuum(false);
+	(void)fresh.open(_temp.dir());
+	for (const char* mine : {"make mine", "git mine", "ls mine"})
+		EXPECT_TRUE(look_up(fresh, mine).present) << mine;
+	// atuin's oldest runs are the ones evicted. `echo row N` last ran at
+	// i = 240 + N for N <= 60 and i = 120 + N above, so the 24 oldest of the 121
+	// are N = 61..84 (i = 181..204), and N = 85 (i = 205) is the oldest kept.
+	EXPECT_FALSE(look_up(fresh, "echo row 61").present);
+	EXPECT_FALSE(look_up(fresh, "echo row 84").present);
+	EXPECT_TRUE(look_up(fresh, "echo row 85").present);
+	EXPECT_TRUE(look_up(fresh, "echo row 0").present);
+	std::size_t held = 0;
+	fresh.for_each_merged_newest_first([&held](const merged_entry&) {
+		++held;
+		return true;
+	});
+	EXPECT_EQ(held, 100u);
+}
+
 TEST_F(UiHistoryImport, ACheckpointThatTearsTheReadIsReadAgain) {
 	// A checkpoint landing between `open` and `scan` usually shows up as a page
 	// that does not parse - the scan's ERROR path - and `stable()` is what says

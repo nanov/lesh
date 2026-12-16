@@ -1090,8 +1090,10 @@ elsewhere - one entry is kept per command line, with that run's cwd.
 record per command line with its newest run's time, cwd, exit status and
 session, entered through an ordinary vacuum so it ranks with the other
 sessions. A row lesh already holds at that time or later is skipped, so a
-second run imports nothing. atuin's `history.db` is read by a minimal SQLite
-reader that opens the database and its `-wal` read-only and creates nothing
+second run imports nothing. Each imported record ranks by its own time, so
+past the history cap the genuinely oldest go whichever history they came
+from, and the summary counts what was kept. atuin's `history.db` is read by a
+minimal SQLite reader that opens the database and its `-wal` read-only and creates nothing
 beside them. atuin's duration is dropped: `history.fbs` has no field for it.
 _Avoid_: calling it sync (#255); expecting imported commands to rank as this
 session's own.

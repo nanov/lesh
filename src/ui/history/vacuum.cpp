@@ -141,7 +141,10 @@ public:
 	// caller inserts oldest source first. A repeat of a command line already in
 	// here does not add a second entry: it promotes the one that is there and
 	// takes the later timestamp.
-	void add(const record& one) {
+	//
+	// `imported` marks a record from another shell's history (#251), so that
+	// `finish` can say how many of those the new blob actually holds.
+	void add(const record& one, bool imported = false) {
 		// fish skips empty items, and so does the schema - `cmd` is
 		// `(required)`, so a record without one could not be written back.
 		if (one.cmd.empty())
@@ -150,7 +153,7 @@ public:
 		const std::string_view key = as_text(one.cmd);
 		const auto [at, fresh] = _index.try_emplace(key, _entries.size());
 		if (fresh) {
-			_entries.push_back(entry{one, ++_seq});
+			_entries.push_back(entry{one, ++_seq, imported});
 			return;
 		}
 
@@ -168,11 +171,15 @@ public:
 		// code would produce a record that never happened; every field belongs
 		// to one run of the command, and the newest run is the one to keep.
 		stored.what = one;
+		stored.imported = imported;
 	}
 
-	// The survivors, newest first, with the cap applied.
-	[[nodiscard]] std::vector<record> finish(std::size_t cap, std::size_t& evicted) {
+	// The survivors, newest first, with the cap applied. `imported_kept` is how
+	// many of them carry an imported record.
+	[[nodiscard]] std::vector<record> finish(std::size_t cap, std::size_t& evicted,
+	                                         std::size_t& imported_kept) {
 		evicted = 0;
+		imported_kept = 0;
 		if (_entries.size() > cap) {
 			// THE CAP EVICTS THE OLDEST, where "oldest" is least recently seen
 			// and not smallest timestamp - fish's rule, and the right one: a
@@ -203,8 +210,10 @@ public:
 
 		std::vector<record> out;
 		out.reserve(_entries.size());
-		for (const entry& one : _entries)
+		for (const entry& one : _entries) {
 			out.push_back(one.what);
+			imported_kept += one.imported ? 1 : 0;
+		}
 		return out;
 	}
 
@@ -212,6 +221,8 @@ private:
 	struct entry {
 		record what;
 		std::uint64_t seq = 0;
+		// `what` came from `vacuum_request::imported`.
+		bool imported = false;
 	};
 
 	// Keyed on the FIRST insertion's bytes, which stay alive as long as every
@@ -428,13 +439,31 @@ vacuum_result vacuum(const vacuum_request& request) {
 		// `merge_set`'s promotion and its tie-break both mean what the merge
 		// walk means by "newer": the blob, then the log (which is already in
 		// append order), then this session.
-		for (auto at = old_records.rbegin(); at != old_records.rend(); ++at)
-			merged.add(*at);
-		(void)for_each(log_bytes, [&merged](const record& one) { merged.add(one); });
-		for (const record& one : request.session)
+		//
+		// AN IMPORT IS INTERLEAVED BY ITS OWN TIMESTAMPS (#251): before each of
+		// lesh's records goes in, every imported record no newer than it does,
+		// so an imported run ranks where its time puts it among lesh's - and a
+		// tie goes to lesh's, which is added after. Whatever is newer than all
+		// of lesh's history goes in last. Clock skew in lesh's own sources makes
+		// this a merge by position rather than a sort, which is the point: it
+		// never reorders lesh's history, only places the import inside it.
+		std::size_t next_import = 0;
+		const auto add_lesh = [&](const record& one) {
+			while (next_import < request.imported.size()
+			       && request.imported[next_import].when <= one.when)
+				merged.add(request.imported[next_import++], true);
 			merged.add(one);
+		};
+		for (auto at = old_records.rbegin(); at != old_records.rend(); ++at)
+			add_lesh(*at);
+		(void)for_each(log_bytes, add_lesh);
+		for (const record& one : request.session)
+			add_lesh(one);
+		while (next_import < request.imported.size())
+			merged.add(request.imported[next_import++], true);
 
-		const std::vector<record> keeping = merged.finish(request.cap, out.evicted);
+		const std::vector<record> keeping =
+			merged.finish(request.cap, out.evicted, out.imported_kept);
 
 		blob_writer writer;
 		if (const int failed = write_all(temp.fd(), writer.build(keeping)); failed != 0) {

@@ -158,6 +158,11 @@ bool import_atuin(store& target, const std::string& atuin_db, import_report& rep
 	const vacuum_result done = target.vacuum_now(records);
 	switch (done.status) {
 		case vacuum_status::renamed:
+			// WHAT WAS KEPT, not what was offered: at the cap the vacuum evicts
+			// the genuinely oldest records, and an imported one it took is a
+			// skip like any other.
+			report.skipped += records.size() - done.imported_kept;
+			report.imported = done.imported_kept;
 			return true;
 		case vacuum_status::refused:
 			error = "lesh's history file is not one this lesh may rewrite";

@@ -169,6 +169,14 @@ struct vacuum_request {
 	// nothing: the dedup below collapses the overlap with the log, and
 	// `new_items` is bounded by this very cadence at ~25 entries.
 	session_records session;
+	// Another shell's history being imported (#251), oldest first by `when`.
+	//
+	// MERGED BY ITS OWN TIMESTAMPS, not as the newest source. Fed after
+	// everything else, an import of years-old commands would be the "most
+	// recently seen" and the cap would evict lesh's own history to keep it.
+	// Interleaved by `when` into lesh's sources instead, each imported record
+	// ranks where its time puts it, and the cap takes the genuinely oldest.
+	session_records imported;
 	// False when `history.data` must never be written. The vacuum re-derives
 	// this from the file's current bytes as well; this is the early-out, and
 	// the two agree except when the file changed since startup.
@@ -220,6 +228,9 @@ struct vacuum_result {
 	std::size_t retries = 0;
 	// Records the cap evicted. Non-zero only on a history at 256 Ki.
 	std::size_t evicted = 0;
+	// Records of `vacuum_request::imported` that are in the new blob as
+	// written: neither evicted by the cap nor replaced by a newer run lesh held.
+	std::size_t imported_kept = 0;
 	// BYTES OF THE LOG THAT WENT INTO THE BLOB, and the caller may truncate the
 	// log only if it is still exactly this long.
 	//
