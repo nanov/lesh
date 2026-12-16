@@ -114,18 +114,11 @@ bool is_length_target(std::string_view name) noexcept {
 	return is_assignable_name(name);
 }
 
-// Past any line continuations at `at`.
-constexpr size_t past_continuations(std::string_view text, size_t at) noexcept {
-	while (at + 1 < text.size() && text[at] == '\\' && text[at + 1] == '\n')
-		at += 2;
-	return at;
-}
-
 // The body of a parameter segment: what sits between `${` and `}`, or after `$`.
 std::string_view parameter_body(std::string_view segment) noexcept {
 	// Past the line continuations after the `$`, which POSIX removed before the
 	// input was tokenised: `$\<newline>{f}` is `${f}`.
-	const size_t at = past_continuations(segment, 1);
+	const size_t at = syntax::past_continuations(segment, 1);
 	if (at < segment.size() && segment[at] == '{') {
 		const size_t close = segment.rfind('}');
 		if (close == std::string_view::npos || close < at + 1)
