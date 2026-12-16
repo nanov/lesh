@@ -887,6 +887,18 @@ binding lists as `-x KEYS FUNCTION`.
 _Avoid_: calling a `-x` binding a widget; the function is shell code the host
 runs, and the action that asks for it is the only editor part.
 
+**leshper builtin** _[lesh]_:
+The door from shell code to the editor's own actions (#186), zsh's `zle VERB`:
+`leshper accept-line` and `leshper reset-prompt`, and nothing else yet. It works
+only inside a function run by a `bind -x` key; anywhere else it reports "not
+editing". A verb is queued on the **editor console** by its registry action name
+and runs when the function returns, after the buffer writes land, so
+`accept-line` accepts the function's final buffer the way Enter would, with a
+history entry. `reset-prompt` is accepted and does nothing extra, because the
+prompt is re-evaluated and repainted after every bound function anyway.
+_Avoid_: calling the verbs widgets, and expecting `accept-line` to run the line
+at the moment it is called; zsh does not either.
+
 **Autosuggestion** _[lesh]_:
 The greyed-out completion of the current line drawn from history.
 _Avoid_: hint, which was replxx's word and left with replxx (#28).

@@ -38,6 +38,52 @@ highlighting driven by the real lexer, autosuggestions from history, path
 completion, rebindable keys (`bind`), and a prompt built from a template
 (`prompt`, with `{path}`, `{git}`, `{status}`, `{time}` and the rest).
 
+A key can also run a shell function mid-edit (`bind -x`). Inside it, `$BUFFER`,
+`$LBUFFER`, `$RBUFFER` and `$CURSOR` read and write the line, and `leshper
+accept-line` / `leshper reset-prompt` do what zsh's `zle accept-line` /
+`zle reset-prompt` do. That is enough for the zsh widgets of atuin, fzf and
+zoxide, adapted:
+
+```sh
+# atuin: Ctrl-R opens its search; Enter puts the pick on the line and runs it,
+# Tab only puts it there (needs `enter_accept = true` in atuin's config).
+_atuin_search() {
+  _f=$(mktemp)
+  ATUIN_SHELL=zsh ATUIN_LOG=error ATUIN_QUERY=$BUFFER atuin search "$@" -i 2>"$_f"
+  output=$(cat "$_f"); rm -f "$_f"
+  leshper reset-prompt
+  if [ -n "$output" ]; then
+    RBUFFER=''
+    LBUFFER=$output
+    case $LBUFFER in __atuin_accept__:*)
+      LBUFFER=${LBUFFER#__atuin_accept__:}
+      leshper accept-line;;
+    esac
+  fi
+}
+bind -x '<C-r>' _atuin_search
+
+# fzf: append a picked file to the line.
+_fzf_file() {
+  _f=$(mktemp)
+  fzf --height 40% >"$_f" && LBUFFER="$LBUFFER$(cat "$_f")"
+  rm -f "$_f"
+}
+bind -x '<C-t>' _fzf_file
+
+# zoxide: jump to the best match for what is typed; the prompt follows.
+_z_jump() { d=$(zoxide query -- $BUFFER) && cd "$d" && BUFFER='' && leshper reset-prompt; }
+bind -x '<C-g>' _z_jump
+```
+
+One difference from the zsh originals: each TUI runs as an ordinary command and
+writes its answer to a file, instead of running inside `$( )`. In lesh, a
+command substitution's child cannot read the terminal yet, so atuin's own
+`output=$(atuin search -i ... 3>&1 1>&2 2>&3)` never receives a key.
+
+`tools/bind_x_e2e.py` runs these against the real tools on a pseudo-terminal,
+with a throwaway home directory.
+
 What does not work yet: **job control** — a stopped or backgrounded child is
 reported and the terminal reclaimed, but there is no job table and no `fg`/`bg`.
 Brace expansion and array/map variables went with the old shell; they return with
