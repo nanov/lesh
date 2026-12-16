@@ -212,14 +212,25 @@ constexpr auto kTail = args::spec<tail_opts>(
 // lines the steady state is allocation-free - the property `head` and `cat` get
 // by never building a line at all, bought here at the one place the algorithm
 // forbids that.
+//
+// AND IT GROWS INTO N, for `tail_byte_ring`'s reason: a slot is made only for a
+// line that arrived, so `tail -n 99999999999` of a three-line pipe holds three
+// strings rather than asking the allocator for N empty ones up front.
 [[nodiscard]] bool tail_ring(int fd, const char* name, long long count, char delimiter) {
 	if (count <= 0)
 		return true;
 	const std::size_t n = static_cast<std::size_t>(count);
-	std::vector<std::string> ring(n);
-	std::size_t next = 0;    // where the NEXT completed line goes
-	std::size_t held = 0;    // how many slots are live, capped at n
+	std::vector<std::string> ring;  // one slot per line held, at most n
+	std::size_t next = 0;    // once the ring is full, the oldest slot and the next one written
 	std::string partial;     // the line still being read across block boundaries
+	const auto keep = [&](const char* data, std::size_t size) {
+		if (ring.size() < n) {
+			ring.emplace_back(data, size);
+			return;
+		}
+		ring[next].assign(data, size);
+		next = (next + 1) % n;
+	};
 
 	char* const buffer = io_buffer();
 	for (;;) {
@@ -241,29 +252,22 @@ constexpr auto kTail = args::spec<tail_opts>(
 			}
 			const std::size_t span = static_cast<std::size_t>(newline - cursor) + 1;
 			if (partial.empty()) {
-				ring[next].assign(cursor, span);
+				keep(cursor, span);
 			} else {
 				partial.append(cursor, span);
-				ring[next].assign(partial);
+				keep(partial.data(), partial.size());
 				partial.clear();
 			}
-			next = (next + 1) % n;
-			if (held < n)
-				++held;
 			cursor = newline + 1;
 		}
 	}
 	// A last line with no newline is still a line, and it is the NEWEST one.
-	if (!partial.empty()) {
-		ring[next].assign(partial);
-		next = (next + 1) % n;
-		if (held < n)
-			++held;
-	}
+	if (!partial.empty())
+		keep(partial.data(), partial.size());
 
-	const std::size_t first = (next + n - held) % n;
-	for (std::size_t i = 0; i < held; ++i) {
-		const std::string& line = ring[(first + i) % n];
+	// A ring that never filled is in order from slot zero, where `next` still is.
+	for (std::size_t i = 0; i < ring.size(); ++i) {
+		const std::string& line = ring[(next + i) % ring.size()];
 		if (!write_all(line.data(), line.size()))
 			return write_failed("tail");
 	}

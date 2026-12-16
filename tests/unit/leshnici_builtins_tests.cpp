@@ -2414,6 +2414,20 @@ TEST_F(LeshniciUtilitiesTest, TailOverAPipeUsesTheRingAndAgreesWithTheFile) {
 	EXPECT_EQ(capture("cat " + data_file("six") + " | tail -n 0"), "");
 }
 
+TEST_F(LeshniciUtilitiesTest, TheLineRingsGrowIntoAHugeCountRatherThanReservingIt) {
+	// `tail -n N` and `head -n -N` over a pipe hold up to N lines, and N is the
+	// user's: a count past what the stream holds must cost what the stream holds,
+	// not N empty strings up front - the byte rings' rule, carried to the lines.
+	// Reserving it asked the allocator for terabytes and died.
+	write_file("three", "1\n2\n3\n");
+	const std::string path = data_file("three");
+	EXPECT_EQ(capture("cat " + path + " | tail -n 99999999999"), "1\n2\n3\n");
+	EXPECT_EQ(capture("cat " + path + " | head -n -99999999999"), "");
+	// And a ring that does fill still wraps, from a count smaller than the stream.
+	EXPECT_EQ(capture("cat " + path + " | tail -n 2"), "2\n3\n");
+	EXPECT_EQ(capture("cat " + path + " | head -n -2"), "1\n");
+}
+
 TEST_F(LeshniciUtilitiesTest, TailKeepsALastLineWithNoNewline) {
 	write_file("unterminated", "a\nb\nc");
 	EXPECT_EQ(capture("tail -n 2 " + data_file("unterminated")), "b\nc");
