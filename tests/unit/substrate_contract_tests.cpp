@@ -158,6 +158,18 @@ TEST(NumericParse, BlanksAreToleratedOnlyWhereTheSiteSaysSo) {
 	          numeric_parse::not_a_number);
 }
 
+TEST(NumericParse, ASubstringOperandSaturatesAsAnArithmeticLiteralDoes) {
+	// `${x:N}` read without evaluating must land where `${x:$((N))}` does, and
+	// arithmetic saturates the literal BEFORE unary minus applies - so the
+	// negative end is -INT64_MAX, not INT64_MIN (#239).
+	EXPECT_EQ(parsed("99999999999999999999", numeric_site::substring_operand).value, INT64_MAX);
+	EXPECT_EQ(parsed("-99999999999999999999", numeric_site::substring_operand).value,
+	          -INT64_MAX);
+	EXPECT_EQ(parsed("-9223372036854775808", numeric_site::substring_operand).value,
+	          -INT64_MAX);
+	EXPECT_EQ(parsed(" -2 ", numeric_site::substring_operand).value, -2);
+}
+
 TEST(NumericParse, EverySiteHasExactlyOneRowAndItIsItsOwn) {
 	// The runtime half of the registry guard the header static_asserts. A row
 	// silently shifted by one would hand a site another's range, and every one of
