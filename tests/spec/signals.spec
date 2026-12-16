@@ -56,7 +56,11 @@ for s in URG CHLD CONT WINCH; do "$TESTEE" -c "kill -s $s \$\$" && echo "$s spar
 for s in TERM HUP USR1 USR2 SYS XCPU; do "$TESTEE" -c "kill -s $s \$\$" 2>/dev/null; kill -l $?; done
 
 --- kill -l lists the null signal first and one name per line
-kill -l | sed -n 1p; kill -l | grep -x URG; kill -l | grep -c '^[A-Z]'
+# STKFLT is left out of the count. Linux defines SIGSTKFLT as 16 in
+# <signal.h>, and lesh names it as bash does; dash's name table lacks it
+# and lists a bare `16`. macOS has no such signal, so there the count is
+# unchanged (#246).
+kill -l | sed -n 1p; kill -l | grep -x URG; kill -l | grep -vx STKFLT | grep -c '^[A-Z]'
 
 --- every name kill -l lists is a name trap accepts
 kill -l | tail -n +2 | while read s; do trap : "$s" 2>/dev/null || echo "trap rejected $s"; done; echo checked
