@@ -67,8 +67,8 @@
 #include "ui/history/locking.h"
 #include "ui/history/log.h"
 #include "ui/history/vacuum.h"
-#include "ui/history/watch.h"
 #include "ui/history_search.h"
+#include "substrate/file_watch.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -538,7 +538,12 @@ private:
 	// Settled at `open` and never re-asked - a directory does not change
 	// filesystems under a running shell.
 	bool _remote = false;
-	directory_watch _watch;
+	// THE DIRECTORY WATCH (#195, ADR-0010 §Locking and staleness): the data
+	// directory's entries, because a vacuum `rename`s a new `history.data` over
+	// the old one and the old inode never hears about it. The substrate's
+	// `file_watch` since #217, which was this class's own kqueue/inotify code
+	// made reusable; -1 when the directory would not give one.
+	file_watch _watch;
 
 	std::uint64_t _session_id = 0;
 	bool _tier1_untouchable = false;

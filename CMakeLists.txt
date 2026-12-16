@@ -393,8 +393,6 @@ add_library(lesh_ui STATIC
 	src/ui/history/log.h
 	src/ui/history/vacuum.cpp
 	src/ui/history/vacuum.h
-	src/ui/history/watch.cpp
-	src/ui/history/watch.h
 	src/ui/loop.cpp
 	src/ui/loop.h
 	src/ui/prompt/abi.h

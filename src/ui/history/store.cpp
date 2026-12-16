@@ -416,7 +416,9 @@ open_report store::open(const std::string& directory) {
 	// LAST, and after the log has been created, so that this session's own two
 	// files are already there and the first notification is somebody else's.
 	// A failure is a degradation `open_report` names and nothing more.
-	out.watching = _watch.open(directory);
+	out.watching = _watch.open() && _watch.add_directory(directory.c_str());
+	if (!out.watching)
+		_watch.close();  // a watch with nothing in it would only be a descriptor to poll
 
 	publish();
 	return out;
@@ -556,7 +558,7 @@ void store::incorporate_external_changes() {
 void store::drain_watch() {
 	// CONSUME FIRST, whatever we decide afterwards. An undrained notification
 	// leaves the descriptor readable and turns the loop's `poll` into a spin.
-	if (!_watch.drain())
+	if (_watch.drain() == 0)
 		return;
 	note_tier1_identity();
 	// STRAIGHT AWAY, on this thread, rather than at the next mutation. A session
