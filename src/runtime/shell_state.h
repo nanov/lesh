@@ -260,11 +260,14 @@ public:
 	//
 	// The tree travels with the offset because a tree carries the SOURCE it was
 	// parsed from, and the shell runs trees from more than one: a function body
-	// belongs to the tree its definition was parsed from, and it may be called
-	// from inside an `eval` whose own source is a different string entirely.
-	// Keeping only an offset would measure a script offset against an eval string.
+	// owns a copy of its own text (#234), and it may be called from inside an
+	// `eval` whose own source is a different string entirely. Keeping only an
+	// offset would measure a script offset against an eval string.
+	//
+	// Two stores and nothing else: the line mapper is seated when a line is ASKED
+	// for (see where), so entering and leaving a function body - a different
+	// source on every call - costs the call path nothing.
 	void set_command_origin(const syntax::tree& t, uint32_t offset) noexcept {
-		(void)lines_over(t.source());
 		_origin = &t;
 		_origin_offset = offset;
 	}
