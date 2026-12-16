@@ -406,8 +406,8 @@ std::size_t scheduler::resume_group(std::uint8_t group) {
 	LESH_ASSERT(group < group_count && "up to 8 groups: the park set is one byte");
 	_parked_groups = static_cast<std::uint8_t>(_parked_groups & ~group_mask_of(group));
 
-	// Front to back, so each `wake` below stamps a larger arrival than the last
-	// and the next tick's sort hands out slices in exactly this order. Everything
+	// Front to back, so each `wake` below appends behind the last at the ready
+	// list's tail and the next tick hands out slices in exactly this order. Everything
 	// belonging to another group keeps its place in the queue, and its relative
 	// order, for its own resume.
 	std::size_t replayed = 0;

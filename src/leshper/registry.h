@@ -22,7 +22,7 @@
 //   applied" is structural (ADR-0008).
 //
 // THE HARNESS IS A FAKE SCHEDULER AND NOTHING ELSE NOW. `loop_harness` runs
-// reactors synchronously on the calling thread instead of on #126's pool, and
+// reactors synchronously on the calling stack instead of on their fibers, and
 // dispatches an action by name. It no longer holds what it applied: applying is
 // `apply_batch` below, the one implementation the real loop calls too, and what
 // it applies lands in the state (#144). What was never fake is everything under
@@ -383,7 +383,7 @@ struct lesh_request {
 	// LESH_COMMAND_UNKNOWN, which is what a leshper embedded in something that is
 	// not this shell would see.
 	//
-	// CONST, where `registry::host` is not, and the difference is the thread. The
+	// CONST, where `registry::host` is not, and the difference is the caller. The
 	// only verb a token asks is `classify_command`, which is const and re-entrant;
 	// `carry_out` writes the host's own scratch and is the loop's alone. A token
 	// that cannot name the second cannot be the route by which a worker reaches

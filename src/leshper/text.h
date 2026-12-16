@@ -90,13 +90,11 @@ public:
 		return std::string_view{_bytes}.substr(begin, end - begin);
 	}
 
-	// The next and previous positions, which is where #88's tables slot in.
-	//
-	// Today they step one UTF-8 SCALAR VALUE, by skipping continuation bytes -
-	// enough to keep the cursor off the middle of a multi-byte character, which
-	// is the property the tests assert. It is NOT F-3: a combining mark or a ZWJ
-	// sequence is several scalar values and one grapheme cluster, and the cursor
-	// will stop inside it until #88 replaces these two function bodies.
+	// The next and previous positions, one UTF-8 SCALAR VALUE at a time, by
+	// skipping continuation bytes. NOT F-3's cluster-wise motion: the editor's
+	// motion is the ABI's (`lesh_position_move`), which asks #108's segmenter,
+	// and nothing in the editor steps through these. They remain for the tests
+	// that walk a buffer byte-boundary by byte-boundary.
 	[[nodiscard]] position next_position(position from) const noexcept {
 		size_t at = clamp(from.byte_offset());
 		if (at >= _bytes.size())
@@ -128,8 +126,8 @@ public:
 		return position::from_byte_offset(begin + with.size());
 	}
 
-	// True when `at` is inside a multi-byte character rather than on its first
-	// byte. An edit that lands here would split a character in two; the editor
+	// False when `at` is inside a multi-byte character rather than on its first
+	// byte. An anchor that lands there would split a character in two; the state
 	// asserts against it rather than repairing it silently.
 	[[nodiscard]] bool is_boundary(position at) const noexcept {
 		const size_t offset = at.byte_offset();

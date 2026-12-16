@@ -7,9 +7,10 @@
 //
 // WHAT IT IS NOT: it does not own `poll(2)`, it has no phase, it has no timers,
 // and it does not know what a file descriptor is. `lesh_fiber` links
-// `lesh_substrate` and nothing else, which is the same argument that makes
-// `Fiber*` sweep-exempt: a change here provably cannot reach syntax, the runtime
-// or an fd. `event_loop::run` is the host that calls `tick()`.
+// `lesh_substrate` and nothing else - but `lesh_ui` links it and every reactor
+// runs on one of its fibers (#202), so a change here is NOT sweep-exempt: it
+// reaches the interactive path. `event_loop::run` is the host that calls
+// `tick()`.
 //
 // THE SLICE IS THE UNIT. One slice = one `mco_resume`: the fiber runs until it
 // yields, parks, or returns. `tick()` runs one slice for each fiber that was
