@@ -16,9 +16,9 @@ namespace lesh::leshper {
 //
 // Small and closed on purpose. F-12 says any key sequence binds to any action,
 // which makes the real key model keymap data (#93) over a decoder's output (F-5,
-// map #82's input-decoding fog). This enum is neither - it is the handful of
-// named keys the first editing slice binds, and it grows only until #93 replaces
-// it with the sequence-to-action table.
+// map #82's input-decoding fog). This enum is neither - it is the closed set of
+// named keys the decoder can produce, and the keymap (#93) binds sequences of
+// them; it grows only when the decoder learns a new escape.
 enum class named_key : uint8_t {
 	backspace,
 	left,
