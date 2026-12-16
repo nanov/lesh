@@ -4,6 +4,7 @@
 //   lesh_history_share_bench --drain <dir> [iterations] a wake that finds no change
 //   lesh_history_share_bench --walk <dir> [iterations]  prefix-search cost, 100k entries
 //   lesh_history_share_bench --up <dir> [iterations]    one Up/Down step (#253), same data
+//   lesh_history_share_bench --search <dir> [iterations] one Ctrl-R keystroke (#251), same data
 //
 // `<dir>` must not exist or be empty: each mode writes a history into it.
 //
@@ -14,6 +15,13 @@
 // until its walk's first entry is that command and stamps again. The number is
 // "the sibling started recording" to "this store's next walk sees it".
 //
+// SEARCH is Ctrl-R's (#251): the picker opened through `editor_host` (the one
+// walk that builds its index), then a query typed a character at a time, each
+// keystroke one `want_picker` for a ten-row window, then erased, then the
+// filter cycled. A keystroke is reported per query as the distribution over
+// every character typed; the first character of a query, which matches the
+// most, is reported on its own as well.
+//
 // WALK is the autosuggester's question - prefix mode, first match - over 100k
 // blob records from three other sessions, 50 sibling log frames and this
 // session's own 40 commands (30 of them already vacuumed), for an own hit, a
@@ -23,6 +31,7 @@
 #include "ui/history/blob.h"
 #include "ui/history/store.h"
 #include "ui/history_search.h"
+#include "leshper/abi.h"
 #include "leshper/effect.h"
 #include "leshper/event.h"
 
@@ -38,6 +47,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -262,6 +272,71 @@ int up(const std::string& dir, int iterations) {
 	return 0;
 }
 
+int search(const std::string& dir, int iterations) {
+	store mine;
+	seed(dir, mine);
+	const auto timed = [](auto&& body) {
+		const std::int64_t start = now_ns();
+		body();
+		return static_cast<double>(now_ns() - start) / 1000.0;
+	};
+	lesh::leshper::picker_rows answer{};
+	const auto ask = [&](lesh::ui::editor_host& host, std::string_view query, std::uint32_t filter,
+	                     bool fresh) {
+		(void)host.carry_out(lesh::leshper::want_picker{.source = LESH_PICKER_HISTORY,
+		                                                .filter = filter,
+		                                                .query = query.data(),
+		                                                .query_length = query.size(),
+		                                                .count = 10,
+		                                                .fresh = fresh},
+		                     answer);
+	};
+
+	const char* const queries[] = {
+		"git status",        // this session's 40, out of 100k
+		"value/69993",       // one sibling entry deep in the blob
+		"flag cmd-2 777",    // three words, any order, most of the blob at first
+		"zzz nothing here",  // a miss
+	};
+	lesh::ui::editor_host host;
+	host.set_history(&mine);
+	std::vector<double> open;
+	std::vector<double> cycle;
+	std::vector<double> erase;
+	std::vector<std::vector<double>> typed(std::size(queries));
+	std::vector<double> first_char;
+	std::size_t totals[std::size(queries)] = {};
+	for (int at = 0; at < iterations; ++at) {
+		open.push_back(timed([&] { ask(host, {}, 0, true); }));
+		for (std::size_t which = 0; which < std::size(queries); ++which) {
+			const std::string_view query = queries[which];
+			for (std::size_t length = 1; length <= query.size(); ++length) {
+				const double us = timed([&] { ask(host, query.substr(0, length), 0, false); });
+				typed[which].push_back(us);
+				if (length == 1)
+					first_char.push_back(us);
+			}
+			totals[which] = answer.total;
+			for (std::size_t length = query.size(); length-- > 0;)
+				erase.push_back(timed([&] { ask(host, query.substr(0, length), 0, false); }));
+		}
+		ask(host, "status", 0, false);
+		for (std::uint32_t filter = 1; filter <= 3; ++filter)
+			cycle.push_back(timed([&] { ask(host, "status", filter, false); }));
+	}
+	std::printf("entries indexed: %zu\n", host.picker().entries());
+	report("search: open (index the history)", open, "us");
+	for (std::size_t which = 0; which < std::size(queries); ++which) {
+		const std::string label = std::string{"search: type \""} + queries[which] + "\" ("
+		                          + std::to_string(totals[which]) + ")";
+		report(label.c_str(), typed[which], "us");
+	}
+	report("search: first character", first_char, "us");
+	report("search: backspace", erase, "us");
+	report("search: cycle filter", cycle, "us");
+	return 0;
+}
+
 int walk(const std::string& dir, int iterations) {
 	store mine;
 	seed(dir, mine);
@@ -295,7 +370,7 @@ int walk(const std::string& dir, int iterations) {
 
 int main(int argc, char** argv) {
 	if (argc < 3) {
-		std::fprintf(stderr, "usage: %s --latency|--drain|--walk|--up <dir> [n]\n", argv[0]);
+		std::fprintf(stderr, "usage: %s --latency|--drain|--walk|--up|--search <dir> [n]\n", argv[0]);
 		return 2;
 	}
 	const std::string mode = argv[1];
@@ -307,6 +382,8 @@ int main(int argc, char** argv) {
 		return drain(dir, n > 0 ? n : 2000);
 	if (mode == "--up")
 		return up(dir, n > 0 ? n : 200);
+	if (mode == "--search")
+		return search(dir, n > 0 ? n : 20);
 	if (mode == "--walk")
 		return walk(dir, n > 0 ? n : 200);
 	return 2;
