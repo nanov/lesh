@@ -20,6 +20,8 @@
 
 #include <atomic>
 #include <fcntl.h>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -1233,5 +1235,39 @@ TEST_F(AllocationTest, AWarmPromptRenderNeverReachesTheHeap) {
 	const size_t animated = mallocs_during([&] { moved = ticking.render_tick(facts); });
 	EXPECT_TRUE(moved) << "the clock did not advance, so this measured nothing";
 	EXPECT_EQ(animated, 0u) << "animating the prompt reached the heap";
+}
+
+TEST_F(AllocationTest, ACachedGitPromptInAnUnchangedRepositoryNeverReachesTheHeap) {
+	// #247: with the filesystem allowed, a warm `{git}` render in a repository
+	// nothing has touched is a drain of the cache's watch and a copy of bytes it
+	// already holds. The uncached walk built four strings per render.
+	namespace prompt = ui::prompt;
+	lesh::testing::temp_path scratch;
+	const std::string repo = scratch.file("repo");
+	std::filesystem::create_directories(repo + "/.git/refs/heads");
+	{
+		std::ofstream head{repo + "/.git/HEAD"};
+		head << "ref: refs/heads/main\n";
+		std::ofstream ref{repo + "/.git/refs/heads/main"};
+		ref << std::string(40, 'a') << "\n";
+	}
+
+	prompt::engine which;
+	leshnici::install_prompt_modules(which);
+	std::string error;
+	ASSERT_TRUE(which.set_template(prompt::surface_id::left, "{git}> ", error)) << error;
+	prompt::state facts;
+	facts.pwd = repo;
+	facts.fs_allowed = true;
+	for (int i = 0; i < 4; ++i)
+		which.render_full(facts);
+	ASSERT_EQ(which.output(prompt::surface_id::left), "main> ");
+
+	const size_t warm = mallocs_during([&] {
+		for (int i = 0; i < 10; ++i)
+			which.render_full(facts);
+	});
+	EXPECT_EQ(warm, 0u) << "a cached git prompt reached the heap";
+	EXPECT_EQ(which.output(prompt::surface_id::left), "main> ");
 }
 #endif

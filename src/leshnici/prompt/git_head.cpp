@@ -11,6 +11,8 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include <cerrno>
 #include <fcntl.h>
@@ -305,9 +307,31 @@ enum class layout_outcome : std::uint8_t {
 	expired,
 };
 
-layout_outcome resolve_head(std::string_view directory, const budget& deadline, git_head& out) {
+// `watched`, when not null, collects what the answer depends on (#247). Its
+// DIRECTORIES are each one the discovery walk looked for a `.git` in, the gitdir
+// (HEAD is replaced by rename there), the common dir (`packed-refs` is), and the
+// directory holding the loose ref (a commit renames it); a change to their
+// entries is how every write git makes arrives. Its FILES are every file the
+// answer was read from - the gitfile, `commondir`, HEAD, the loose ref,
+// `packed-refs` - for the writer that rewrites one in place, which git does not
+// and a hand or another tool may. A change anywhere else cannot move the answer.
+// Built only on a miss of the cache.
+layout_outcome resolve_head(std::string_view directory, const budget& deadline, git_head& out,
+                            git_watch_targets* watched = nullptr) {
 	if (directory.empty())
 		return layout_outcome::not_a_repo;
+	const auto note_in = [](std::vector<std::string>& list, const std::string& one) {
+		if (std::find(list.begin(), list.end(), one) == list.end())
+			list.push_back(one);
+	};
+	const auto note = [&](const std::string& dir) {
+		if (watched != nullptr)
+			note_in(watched->dirs, dir);
+	};
+	const auto note_file = [&](const std::string& file) {
+		if (watched != nullptr)
+			note_in(watched->files, file);
+	};
 
 	// One scratch string for every path this function builds, and one for every
 	// file's contents. At prompt frequency the steady state is zero
@@ -332,6 +356,7 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
 		if (deadline.expired())
 			return layout_outcome::expired;
 
+		note(scan);
 		join_into(path, scan, ".git");
 		struct ::stat st{};
 		// stat, not lstat: a `.git` SYMLINK to a directory elsewhere is a
@@ -348,6 +373,7 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
 			// say "my real gitdir is over there". One line, `gitdir: <path>`.
 			if (read_file_capped(path, 4096, content) != read_result::ok)
 				return layout_outcome::unrecognized;
+			note_file(path);
 			trim_trailing(content);
 			constexpr std::string_view kMarker = "gitdir:";
 			if (!std::string_view{content}.starts_with(kMarker))
@@ -393,6 +419,7 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
 		if (status == read_result::failed)
 			return layout_outcome::unrecognized;
 		if (status == read_result::ok) {
+			note_file(path);
 			trim_trailing(content);
 			std::string_view target = trim_leading_blanks(content);
 			if (target.empty() || target.find('\n') != std::string_view::npos)
@@ -403,6 +430,9 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
 				join_into(commondir, gitdir, target);   // git writes `../..`
 		}
 	}
+
+	note(gitdir);
+	note(commondir);
 
 	// 4. REFTABLE, the ref store this reader does not speak. It is a binary
 	// format with its own tables and its own compaction, and no amount of
@@ -420,6 +450,7 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
 	join_into(path, gitdir, "HEAD");
 	if (read_file_capped(path, 1024, content) != read_result::ok)
 		return layout_outcome::unrecognized;
+	note_file(path);
 	trim_trailing(content);
 
 	constexpr std::string_view kRef = "ref:";
@@ -453,11 +484,21 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
 	if (deadline.expired())
 		return layout_outcome::expired;
 	join_into(path, commondir, refname);
+	// Its directory, or for a `feature/x` that is only packed, whatever part of
+	// that directory exists: creating the rest is an entry in the part that does.
+	if (watched != nullptr) {
+		std::string dir = path.substr(0, path.rfind('/'));
+		struct ::stat st{};
+		while (dir.size() > commondir.size() && ::stat(dir.c_str(), &st) != 0)
+			dir.resize(dir.rfind('/'));
+		note(dir);
+	}
 	{
 		const read_result status = read_file_capped(path, 1024, content);
 		if (status == read_result::failed)
 			return layout_outcome::unrecognized;
 		if (status == read_result::ok) {
+			note_file(path);
 			trim_trailing(content);
 			// Present but not an object name: git can write a symref here
 			// (`ref: refs/heads/other`), and chasing it is a loop this reader
@@ -475,6 +516,8 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
 	if (deadline.expired())
 		return layout_outcome::expired;
 	join_into(path, commondir, "packed-refs");
+	if (watched != nullptr && path_exists(path))
+		note_file(path);
 	switch (packed_ref_lookup(path, refname, deadline, content)) {
 	case packed_result::found:
 		out.short_sha = content.substr(0, 7);
@@ -795,6 +838,131 @@ git_head read_git_head(std::string_view directory, const git_probe_options& opti
 	} catch (...) {
 		return {};
 	}
+}
+
+// ---------------------------------------------------------------------------
+// The cache (#247)
+// ---------------------------------------------------------------------------
+
+git_head_cache::~git_head_cache() { unwatch(); }
+
+void git_head_cache::unwatch() noexcept {
+	// The instance first: on macOS a file's registration is held by its
+	// descriptor, and the instance going is what ends every one of them.
+	_watch.close();
+	for (const int fd : _held)
+		::close(fd);
+	_held.clear();
+}
+
+bool git_head_cache::watch(const git_watch_targets& targets) {
+	unwatch();
+	if (!_watch.open())
+		return false;
+	for (const std::string& dir : targets.dirs) {
+		if (!_watch.add_directory(dir.c_str())) {
+			unwatch();
+			return false;
+		}
+	}
+	for (const std::string& file : targets.files) {
+		// `O_EVTONLY` on macOS for the reason `file_watch` opens its directories
+		// with it: a descriptor held for notifications must not pin the volume.
+#ifdef O_EVTONLY
+		const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_EVTONLY);
+#else
+		const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
+#endif
+		if (fd < 0) {
+			unwatch();
+			return false;
+		}
+		_held.push_back(fd);
+		if (!_watch.add_file(fd, file.c_str())) {
+			unwatch();
+			return false;
+		}
+	}
+	++_watches_opened;
+	return true;
+}
+
+const git_head& git_head_cache::read(std::string_view directory,
+                                     const git_probe_options& options) {
+	// THE HIT: one non-blocking drain, nothing else. Draining HERE rather than
+	// waiting for the loop's poll is what makes the answer right after a `git
+	// checkout` typed in this shell: the kernel queued the event before the
+	// command exited, and the render that follows may come before any poll.
+	if (_valid && _watch.is_open() && directory == _directory && _watch.drain() == 0) {
+		++_hits;
+		return _head;
+	}
+
+	// A MISS STARTS OVER, watch and all. A rename over HEAD leaves a file
+	// registration on the old inode, so re-using the instance would mean
+	// re-adding the files one by one; a miss is rare enough - a `cd`, or git
+	// having written something - that a fresh instance is the simpler price.
+	_valid = false;
+	unwatch();
+
+	const budget deadline{options.budget_ms};
+	try {
+		_directory.assign(directory);
+		_targets.dirs.clear();
+		_targets.files.clear();
+		git_head head;
+		++_resolves;
+		const layout_outcome first = resolve_head(directory, deadline, head, &_targets);
+		const bool cacheable =
+			first == layout_outcome::answered || first == layout_outcome::not_a_repo;
+		if (!cacheable || !_watch_allowed || directory == _unwatchable) {
+			// Today's answer, today's way: not cached, read again next time.
+			if (first == layout_outcome::unrecognized && options.allow_spawn)
+				head = spawn_fallback(directory, options, deadline);
+			else if (first != layout_outcome::answered)
+				head = git_head{};
+			_head = std::move(head);
+			return _head;
+		}
+
+		// THE WATCH BEFORE THE ANSWER IT GUARDS. The first resolve said where to
+		// look; a change between it and the watch going up would never be
+		// reported, so the answer kept is a second resolve made with the watch
+		// already in place.
+		if (deadline.expired() || !watch(_targets)) {
+			// A network filesystem, no instance left, a file gone: this place is
+			// read per call, as before #247, until the directory changes.
+			if (!deadline.expired())
+				_unwatchable.assign(directory);
+			_head = std::move(head);
+			return _head;
+		}
+		_scratch.dirs.clear();
+		_scratch.files.clear();
+		git_head second;
+		++_resolves;
+		const layout_outcome again = resolve_head(directory, deadline, second, &_scratch);
+		if ((again == layout_outcome::answered || again == layout_outcome::not_a_repo)
+		    && _scratch == _targets) {
+			_head = std::move(second);
+			_valid = true;
+			return _head;
+		}
+		// It moved while the watch went up. Answer what was just read, uncached;
+		// the next call starts over.
+		unwatch();
+		_head = again == layout_outcome::answered ? std::move(second) : git_head{};
+		return _head;
+	} catch (...) {
+		unwatch();
+		_head = git_head{};
+		return _head;
+	}
+}
+
+git_head_cache& prompt_git_cache() noexcept {
+	static git_head_cache cache;
+	return cache;
 }
 
 } // namespace lesh::leshnici::prompt

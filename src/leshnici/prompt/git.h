@@ -51,7 +51,9 @@ protected:
 		if (!facts.fs_allowed || facts.pwd.empty())
 			return code(element_status::omitted);
 
-		const git_head head = read_git_head(facts.pwd, git_probe_options{
+		// THROUGH THE CACHE (#247): in an unchanged repository this is one
+		// non-blocking drain of a file watch, not a walk.
+		const git_head& head = prompt_git_cache().read(facts.pwd, git_probe_options{
 			.budget_ms = facts.fs_budget_ms,
 			.allow_spawn = true,
 			.git_command = "git",
