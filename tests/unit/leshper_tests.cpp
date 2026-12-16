@@ -3127,6 +3127,58 @@ TEST(LeshperShellFunction, ACursorOnlyAnswerMovesTheCursorWithoutABump) {
 	EXPECT_EQ(count_of<worker_request>(produced), 0u);
 }
 
+// `leshper VERB` from the function (#186 step 2): what it asked for rides on the
+// answer and runs AFTER the writes land, by name through the registry.
+
+TEST(LeshperShellFunction, AnAnswersActionsRunAfterItsWritesLand) {
+	state s;
+	(void)type(s, "draft");
+	const generation asked = s.gen;
+	// `beginning_of_line` sees the NEW text: it moves the cursor from the end
+	// of `echo hi`, where the answer put it, to 0.
+	const effects produced =
+		step(s, set_buffer{asked, "echo hi", 7, {"beginning_of_line"}});
+	EXPECT_EQ(text_of(s), "echo hi");
+	EXPECT_EQ(cursor_of(s), 0u);
+	EXPECT_GE(count_of<render_request>(produced), 1u);
+}
+
+TEST(LeshperShellFunction, AnActionWithNoWritesRunsOnTheBufferAsItWas) {
+	state s;
+	(void)type(s, "hello");
+	const generation asked = s.gen;
+	(void)step(s, set_buffer{asked, "hello", 5, {"beginning_of_line"}});
+	EXPECT_EQ(text_of(s), "hello");
+	EXPECT_EQ(cursor_of(s), 0u);
+	EXPECT_TRUE(s.gen == asked) << "nothing was written, so nothing was bumped";
+}
+
+TEST(LeshperShellFunction, AStaleAnswerDropsItsActionsWithItsText) {
+	state s;
+	(void)type(s, "ab");
+	const generation asked = s.gen;
+	(void)type(s, "c");
+	const effects produced = step(s, set_buffer{asked, "replaced", 0, {"beginning_of_line"}});
+	EXPECT_EQ(text_of(s), "abc");
+	EXPECT_EQ(cursor_of(s), 3u) << "an accept meant for another line is not run";
+	EXPECT_TRUE(produced.empty());
+}
+
+TEST(LeshperShellFunction, AnAcceptLineActionAcceptsTheFinalBuffer) {
+	// The host's `accept_line` is registered by the session; here a stand-in
+	// that does what it does when the line is complete.
+	state s;
+	ASSERT_EQ(lesh_action_register(&context_of(s).actions(), "accept_line",
+	          [](lesh_editor* editor, const lesh_invocation*, void*) -> int32_t {
+		          return lesh_accept_line(editor);
+	          }, nullptr), LESH_OK);
+	(void)type(s, "draft");
+	const generation asked = s.gen;
+	const effects produced = step(s, set_buffer{asked, "echo final", 10, {"accept_line"}});
+	EXPECT_EQ(text_of(s), "echo final") << "the host reads the line it accepts off the state";
+	EXPECT_EQ(count_of<line_accepted>(produced), 1u);
+}
+
 TEST(LeshperShellFunction, TheCursorClampsAndNeverSplitsACluster) {
 	state s;
 	const generation asked = s.gen;

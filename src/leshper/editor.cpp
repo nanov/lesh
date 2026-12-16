@@ -104,9 +104,11 @@ void log_event(const event& incoming) {
 		entry.text("kind", "set_buffer")
 			.number("gen", written->computed_against.value())
 			.text("text", written->text)
-			.number("cursor", static_cast<std::uint64_t>(written->cursor));
-		LESH_LOG(log::level::debug, log::category::event, "set_buffer %zu bytes cursor=%zu",
-		         written->text.size(), written->cursor);
+			.number("cursor", static_cast<std::uint64_t>(written->cursor))
+			.number("then", static_cast<std::uint64_t>(written->then.size()));
+		LESH_LOG(log::level::debug, log::category::event,
+		         "set_buffer %zu bytes cursor=%zu then=%zu", written->text.size(),
+		         written->cursor, written->then.size());
 		LESH_LOG_TRACE(log::category::event, "set_buffer text=%.*s",
 		               static_cast<int>(written->text.size()), written->text.data());
 	}
@@ -449,9 +451,11 @@ effects keymap_expire(state& current, std::chrono::steady_clock::time_point now)
 // editor never lets the cursor split.
 namespace {
 
-void apply_set_buffer(state& current, const set_buffer& written, effects& out) {
+// True when the answer was current - applied, or already what the buffer held -
+// which is the condition its `then` actions run on.
+bool apply_set_buffer(state& current, const set_buffer& written, effects& out) {
 	if (!(written.computed_against == current.gen))
-		return;   // N-4: an answer for a buffer that has since moved
+		return false;   // N-4: an answer for a buffer that has since moved
 	const std::string_view text{written.text};
 	std::size_t at = written.cursor < text.size() ? written.cursor : text.size();
 	if (at != 0 && at < text.size()
@@ -464,7 +468,7 @@ void apply_set_buffer(state& current, const set_buffer& written, effects& out) {
 			current.cursor = cursor;
 			out.push_back(render_request{});
 		}
-		return;
+		return true;
 	}
 	// Its own undo step, on both sides - a paste's reasoning (below), and for
 	// the same reason: this is a mutation, not typing.
@@ -473,6 +477,7 @@ void apply_set_buffer(state& current, const set_buffer& written, effects& out) {
 	current.undo.break_coalescing();
 	out.push_back(render_request{});
 	out.push_back(worker_request{current.gen});
+	return true;
 }
 
 } // namespace
@@ -530,7 +535,13 @@ effects step(state& current, const event& incoming,
 		if (!named.empty())
 			invoke_action(current, named, {}, out);
 	} else if (const auto* written = std::get_if<set_buffer>(&incoming)) {
-		apply_set_buffer(current, *written, out);
+		// The writes, then what the function asked for (#186 step 2) - by name,
+		// through `invoke_action`, a timer's reasoning: no keys were typed. So
+		// `accept_line` here is the action Enter runs, F-35 included: an
+		// incomplete line grows a newline rather than running.
+		if (apply_set_buffer(current, *written, out))
+			for (const std::string& name : written->then)
+				invoke_action(current, name, {}, out);
 	} else if (const auto* pasted = std::get_if<paste_event>(&incoming)) {
 		// F-6, #111's decoder having already established the wholeness: the
 		// payload lands through the one apply_edit as ONE buffer mutation, ONE

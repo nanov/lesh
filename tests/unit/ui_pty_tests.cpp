@@ -3081,6 +3081,172 @@ TEST(UiPty, AFunctionThatDoesNotExistIsReportedWhenTheKeyIsPressed) {
 }
 
 // ===========================================================================
+// `leshper accept-line` and `reset-prompt`, ON THE REAL BINARY (#186 step 2)
+// ===========================================================================
+//
+// atuin's zsh widget, adapted line for line: the fake TUI draws on what is its
+// STDOUT and answers on its STDERR, and the function swaps the two round a
+// `$( )` - `3>&1 1>&2 2>&3`, atuin's own redirection - so the drawing reaches
+// the terminal and only the answer is captured. An answer with the
+// `__atuin_accept__:` marker is put on the line AND run (Enter in atuin's TUI);
+// one without is put on the line only (Tab). It reads no keys: a `$( )` child
+// cannot read the terminal in lesh, which is why the widgets in
+// `tools/bind_x_e2e.py` run the real TUIs as foreground commands instead.
+//
+// THE COMMANDS ARE SINGLE-QUOTED ARITHMETIC, so the line on screen
+// (`echo ran-$((2 + 3))`) and what running it prints (`ran-5`) are different
+// strings, and a wait for one cannot be satisfied by the other.
+
+namespace {
+
+constexpr std::string_view kLeshperRc =
+	"PS1='lesh-test>'\n"
+	"fake_tui() { printf 'tui-%s\\n' drawn; printf '%s' \"$1\" >&2; }\n"
+	"_search() {\n"
+	"  output=$(fake_tui \"$answer\" 3>&1 1>&2 2>&3)\n"
+	"  leshper reset-prompt\n"
+	"  if [ -n \"$output\" ]; then\n"
+	"    RBUFFER=''\n"
+	"    LBUFFER=$output\n"
+	"    case $LBUFFER in __atuin_accept__:*)\n"
+	"      LBUFFER=${LBUFFER#__atuin_accept__:}\n"
+	"      leshper accept-line;;\n"
+	"    esac\n"
+	"  fi\n"
+	"}\n"
+	"enter_pick() { answer='__atuin_accept__:echo ran-$((2 + 3))'; _search; }\n"
+	"tab_pick() { answer='echo put-$((3 + 4))'; _search; }\n"
+	"late() { leshper accept-line; LBUFFER='echo late-$((1 + 5))'; RBUFFER=; }\n"
+	"twice() { BUFFER='echo twice-$((1 + 1))'; leshper accept-line; leshper accept-line; }\n"
+	"empty() { BUFFER=; leshper accept-line; }\n"
+	"bind -x '<C-t>' enter_pick\n"
+	"bind -x '<C-n>' tab_pick\n"
+	"bind -x '<C-g>' late\n"
+	"bind -x '<C-]>' twice\n"
+	"bind -x '<C-p>' empty\n";
+
+} // namespace
+
+TEST(UiPtyExecution, AcceptLineFromABoundFunctionRunsItsFinalBufferInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kLeshperRc};
+		{
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.alive()) << mode_name(execution);
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+			// THE ATUIN SHAPE, WITH THE MARKER: drawn, put on the line, run.
+			shell.type("draft words");
+			ASSERT_TRUE(shell.wait_for_uncoloured("draft words")) << mode_name(execution);
+			shell.type("\x14");   // Ctrl-T
+			EXPECT_TRUE(shell.wait_for("tui-drawn"))
+				<< mode_name(execution) << ": the TUI never drew; saw: " << shell.seen();
+			EXPECT_TRUE(shell.wait_for("ran-5\r\n"))
+				<< mode_name(execution) << ": the picked line did not run; saw: " << shell.seen();
+			// AS ENTER WOULD HAVE IT: the prompt and the line that ran are in the
+			// scrollback above its output.
+			EXPECT_TRUE(shell.wait_for_uncoloured("lesh-test>echo ran-$((2 + 3))"))
+				<< mode_name(execution) << ": the accepted line was never painted; saw: "
+				<< shell.seen();
+			ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
+			EXPECT_EQ(shell.count_of("ran-5\r\n"), 1u) << mode_name(execution);
+
+			// WITHOUT THE MARKER: on the line, not run - until Enter.
+			shell.type("\x0e");   // Ctrl-N
+			ASSERT_TRUE(shell.wait_for("tui-drawn", 2)) << mode_name(execution);
+			EXPECT_TRUE(shell.wait_for_uncoloured("echo put-$((3 + 4))"))
+				<< mode_name(execution) << ": saw: " << shell.seen();
+			std::this_thread::sleep_for(std::chrono::milliseconds{200});
+			EXPECT_EQ(shell.count_of("put-7"), 0u)
+				<< mode_name(execution) << ": ran without the marker; saw: " << shell.seen();
+			shell.type("\r");
+			EXPECT_TRUE(shell.wait_for("put-7\r\n")) << mode_name(execution);
+			ASSERT_TRUE(shell.wait_for(kPrompt, 5)) << mode_name(execution);
+
+			// ACCEPT FIRST, WRITE AFTER: the final buffer runs (zsh 5.9, measured).
+			shell.type("draft");
+			ASSERT_TRUE(shell.wait_for_uncoloured("draft")) << mode_name(execution);
+			shell.type("\x07");   // Ctrl-G
+			EXPECT_TRUE(shell.wait_for("late-6\r\n"))
+				<< mode_name(execution) << ": saw: " << shell.seen();
+			ASSERT_TRUE(shell.wait_for(kPrompt, 6)) << mode_name(execution);
+
+			// TWICE IS ONCE (zsh 5.9: accept-line is a flag). The second accept
+			// would be of the empty line the first left, which leaves nothing on
+			// screen to count; the history below counts the line, and
+			// `UiEditorVariables` the queue.
+			shell.type("\x1d");   // Ctrl-]
+			EXPECT_TRUE(shell.wait_for("twice-2\r\n"))
+				<< mode_name(execution) << ": saw: " << shell.seen();
+
+			// AN EMPTY BUFFER ACCEPTS AS ENTER ON AN EMPTY LINE DOES: a fresh
+			// prompt, the draft gone. The marker command proves both: it runs,
+			// so the line was empty when it was typed.
+			std::this_thread::sleep_for(std::chrono::milliseconds{200});
+			shell.type("doomed");
+			ASSERT_TRUE(shell.wait_for_uncoloured("doomed")) << mode_name(execution);
+			const std::size_t prompts = shell.count_of(kPrompt);
+			shell.type("\x10");   // Ctrl-P
+			ASSERT_TRUE(shell.wait_for(kPrompt, prompts + 2)) << mode_name(execution);
+			std::this_thread::sleep_for(std::chrono::milliseconds{200});
+			shell.type("echo after-$((4 + 4))\r");
+			EXPECT_TRUE(shell.wait_for("after-8\r\n"))
+				<< mode_name(execution) << ": saw: " << shell.seen();
+			EXPECT_EQ(shell.count_of("command not found"), 0u) << mode_name(execution);
+
+			// And outside a bound function the builtin says so.
+			shell.type("leshper accept-line\r");
+			EXPECT_TRUE(shell.wait_for("leshper: accept-line: not editing"))
+				<< mode_name(execution) << ": saw: " << shell.seen();
+			std::this_thread::sleep_for(std::chrono::milliseconds{200});
+			shell.type("\x04");
+			EXPECT_TRUE(shell.reap().has_value()) << mode_name(execution);
+		}
+
+		// THE HISTORY HAS WHAT RAN, as for Enter: the accepted lines, final text.
+		lesh::ui::history::store storage;
+		(void)storage.open(home.history_dir());
+		std::vector<std::string> entries;
+		storage.for_each_merged_newest_first([&](const lesh::ui::history::merged_entry& one) {
+			entries.emplace_back(reinterpret_cast<const char*>(one.what.cmd.data()),
+			                     one.what.cmd.size());
+			return true;
+		});
+		const auto has = [&](std::string_view line) {
+			return std::find(entries.begin(), entries.end(), line) != entries.end();
+		};
+		EXPECT_TRUE(has("echo ran-$((2 + 3))")) << mode_name(execution);
+		EXPECT_TRUE(has("echo late-$((1 + 5))")) << mode_name(execution);
+		EXPECT_EQ(std::count(entries.begin(), entries.end(), "echo twice-$((1 + 1))"), 1)
+			<< mode_name(execution);
+		EXPECT_FALSE(has("draft")) << mode_name(execution);
+	}
+}
+
+TEST(UiPtyExecution, ResetPromptAfterACdShowsTheNewDirectoryInBothModes) {
+	// zoxide's widget: `cd` somewhere, then `zle reset-prompt`. The prompt the
+	// function comes back to is re-evaluated whether or not it asks.
+	constexpr std::string_view rc =
+		"prompt '[{path}]>'\n"
+		"hop() { cd \"$HOME/elsewhere\"; leshper reset-prompt; }\n"
+		"bind -x '<C-t>' hop\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		std::filesystem::create_directory(home.path() + "/elsewhere");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for("]>")) << mode_name(execution);
+
+		shell.type("kept");
+		ASSERT_TRUE(shell.wait_for_uncoloured("kept")) << mode_name(execution);
+		shell.type("\x14");
+		EXPECT_TRUE(shell.wait_for_uncoloured("[~/elsewhere]>kept"))
+			<< mode_name(execution) << ": the prompt did not follow the cd; saw: "
+			<< shell.seen();
+	}
+}
+
+// ===========================================================================
 // A FUNCTION OWNS ITS BODY, ACROSS INPUTS (#234)
 // ===========================================================================
 //
