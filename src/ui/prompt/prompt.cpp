@@ -347,6 +347,13 @@ std::int32_t engine::register_module(std::string_view name, const module* which)
 	// the placements already made keep pointing at the module they resolved to -
 	// which is the old one until the surface is configured again. That is the same
 	// rule the action registry has: registration is not re-binding.
+	//
+	// THE OLD MODULE MUST OUTLIVE THOSE PLACEMENTS, and every caller of this
+	// door guarantees it: the built-ins are static, leshnici's are static, and a
+	// C module is one `_abi_modules` object per name that is refilled rather
+	// than freed (see `register_abi_module`, #252). Re-pointing placements here
+	// instead would be wrong, not just slower: their params were parsed by the
+	// old module's grammar, and the new one would read them as its own type.
 	_modules[std::string{name}] = which;
 	return LESH_OK;
 }
@@ -356,18 +363,29 @@ std::int32_t engine::register_abi_module(std::string_view name, lesh_prompt_modu
 	if (fn == nullptr || !is_snake_case(name))
 		return LESH_ERR_INVAL;
 
-	auto owned = std::make_unique<abi_module>();
-	owned->named.assign(name);
-	owned->fn = fn;
-	owned->validate = validate;
-	owned->userdata = userdata;
-	abi_module* borrowed = owned.get();
-
-	// Owned BY NAME, so a re-registration replaces the object rather than stacking
+	// Owned BY NAME, so a re-registration reuses the object rather than stacking
 	// another one behind it - the same idempotence #101 asks of the registration
 	// itself, applied to the storage the registration needs.
-	_abi_modules[std::string{name}] = std::move(owned);
-	return register_module(name, borrowed);
+	//
+	// THE OBJECT IS NEVER REPLACED, ONLY REFILLED (#252). Every placement made
+	// from this name holds a pointer to it, so freeing it here and allocating a
+	// new one left those placements calling through freed memory on the next
+	// render. Refilling it in place keeps every such pointer valid, costs the
+	// render path nothing, and makes a C re-registration take effect on the next
+	// render: the old `fn` and `userdata` are never called again, which is what
+	// a binding that frees its old context after re-registering is owed. The
+	// placement's params are `abi_params` on both sides, so they still mean
+	// what they meant. What was validated stays validated: the new `validate`
+	// answers the next configuration, not the placements already made.
+	auto [slot, fresh] = _abi_modules.try_emplace(std::string{name});
+	if (fresh)
+		slot->second = std::make_unique<abi_module>();
+	abi_module& target = *slot->second;
+	target.named.assign(name);
+	target.fn = fn;
+	target.validate = validate;
+	target.userdata = userdata;
+	return register_module(name, &target);
 }
 
 bool engine::module_exists(std::string_view name) const {
