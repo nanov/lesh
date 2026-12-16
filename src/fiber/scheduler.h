@@ -297,7 +297,9 @@ public:
 
 	// One slice for one fiber. `tick()` is this in a loop; step 1 wants it
 	// separately for the "reactors before and after the UI part" ordering.
-	// Asserts if the fiber's group is parked: see GROUPS.
+	// Asserts if the fiber's group is parked: see GROUPS. A fiber that is itself
+	// parked or finished is not sliced - parked waits for `wake` - and the call
+	// does nothing.
 	void run_one_slice(fiber& f);
 
 	// Called from INSIDE a fiber. `yield` stays runnable; `park` does not, until

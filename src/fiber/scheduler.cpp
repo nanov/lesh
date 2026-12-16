@@ -258,7 +258,10 @@ void scheduler::run_one_slice(fiber& f) {
 	LESH_ASSERT(_current == nullptr && "slices do not nest: park, do not recurse");
 	LESH_ASSERT(!group_parked(f._group) &&
 	            "a fiber in a parked group is not runnable: resume the group first");
-	if (f._state == fiber_state::finished)
+	// Finished and parked are both inert. A parked fiber resumed here would come
+	// back from `park` unlinked from the ready list, and `wake` - which ignores a
+	// fiber that is not parked - could never relink it.
+	if (f._state == fiber_state::finished || f._state == fiber_state::parked)
 		return;
 
 	_current = &f;
