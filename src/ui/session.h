@@ -124,7 +124,7 @@ public:
 // author never does width arithmetic and zsh's `%{ %}` folklore never has to
 // exist here.
 //
-// ON THE SHELL THREAD, always: the answer comes out of `shell_state`, which has
+// ON THE SHELL SIDE, always: the answer comes out of `shell_state`, which has
 // one owner (ADR-0009).
 class prompt_source {
 public:

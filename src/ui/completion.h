@@ -191,8 +191,8 @@ public:
 // means "no shell attached" - path completion still works, which is what a
 // leshper embedded in something that is not this shell would want.
 //
-// ON THE LOOP THREAD, and the pointer is only safe there because the loop is not
-// turning while the shell writes; see the file header and ADR-0009.
+// INSIDE THE LOOP'S DISPATCH, and the pointer is only safe there because the loop
+// is not turning while the shell writes; see the file header and ADR-0009.
 class shell_completer final : public completer {
 public:
 	explicit shell_completer(const shell_knowledge* knowledge,

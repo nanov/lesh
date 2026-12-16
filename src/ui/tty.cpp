@@ -38,9 +38,9 @@ bool set_modes(int fd, const struct termios& modes) noexcept {
 	for (;;) {
 		if (tcsetattr(fd, TCSANOW, &modes) == 0)
 			return true;
-		// EINTR is ordinary. EIO is what a terminal gives after SIGHUP, and fish
-		// retries it once for the same reason it retries EINTR: the descriptor
-		// may still come back. A second EIO means it will not.
+		// EINTR is ordinary. Anything else - EIO is what a terminal gives after
+		// SIGHUP - is answered as false, which the caller reads as "the
+		// terminal is gone".
 		if (errno == EINTR)
 			continue;
 		return false;
