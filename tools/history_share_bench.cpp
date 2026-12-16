@@ -1,0 +1,252 @@
+// Shared history's three numbers (#248). Timings are only meaningful in release.
+//
+//   lesh_history_share_bench --latency <dir> [trials]   sibling append -> visible here
+//   lesh_history_share_bench --drain <dir> [iterations] a wake that finds no change
+//   lesh_history_share_bench --walk <dir> [iterations]  prefix-search cost, 100k entries
+//
+// `<dir>` must not exist or be empty: each mode writes a history into it.
+//
+// LATENCY forks a sibling with a store of its own over the same directory. Per
+// trial the parent asks for one command over a pipe and blocks in `poll` on its
+// own store's watch; the child stamps the clock, records the command (the real
+// append: stat, open, flock, writev) and reports the stamp. The parent drains
+// until its walk's first entry is that command and stamps again. The number is
+// "the sibling started recording" to "this store's next walk sees it".
+//
+// WALK is the autosuggester's question - prefix mode, first match - over 100k
+// blob records from three other sessions, 50 sibling log frames and this
+// session's own 40 commands (30 of them already vacuumed), for an own hit, a
+// hit deep in the blob, and a miss that walks everything.
+
+#include "ui/history/blob.h"
+#include "ui/history/store.h"
+#include "ui/history_search.h"
+
+#include <poll.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+using namespace lesh::ui::history;
+
+namespace {
+
+std::int64_t now_ns() {
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(
+		       std::chrono::steady_clock::now().time_since_epoch())
+		.count();
+}
+
+void report(const char* what, std::vector<double> samples, const char* unit) {
+	std::sort(samples.begin(), samples.end());
+	const auto at = [&](double q) {
+		return samples[std::min(samples.size() - 1,
+		                        static_cast<std::size_t>(q * static_cast<double>(samples.size())))];
+	};
+	std::printf("%-34s median %10.1f  p90 %10.1f  p99 %10.1f  max %10.1f %s (n=%zu)\n", what,
+	            at(0.5), at(0.9), at(0.99), samples.back(), unit, samples.size());
+}
+
+void run_command(store& storage, const std::string& cmd) {
+	if (storage.add(cmd, "/tmp") != add_status::rejected)
+		storage.resolve_pending(0);
+}
+
+bool front_is(const store& storage, const std::string& cmd) {
+	bool hit = false;
+	static_cast<const lesh::ui::history_source&>(storage).for_each_newest_first(
+		[&](std::string_view entry) {
+			hit = entry == cmd;
+			return false;
+		});
+	return hit;
+}
+
+int latency(const std::string& dir, int trials) {
+	std::filesystem::create_directories(dir);
+	int ask[2];
+	int tell[2];
+	if (::pipe(ask) != 0 || ::pipe(tell) != 0)
+		return 1;
+	const pid_t child = ::fork();
+	if (child == 0) {
+		::close(ask[1]);
+		::close(tell[0]);
+		store sibling;
+		sibling.set_automatic_vacuum(false);
+		(void)sibling.open(dir);
+		int index = 0;
+		while (::read(ask[0], &index, sizeof(index)) == sizeof(index)) {
+			const std::int64_t stamp = now_ns();
+			run_command(sibling, "sibling command " + std::to_string(index));
+			(void)::write(tell[1], &stamp, sizeof(stamp));
+		}
+		::_exit(0);
+	}
+	::close(ask[0]);
+	::close(tell[1]);
+
+	store mine;
+	mine.set_automatic_vacuum(false);
+	const open_report opened = mine.open(dir);
+	if (!opened.log_watched) {
+		std::fprintf(stderr, "the log is not watched here\n");
+		return 1;
+	}
+	std::vector<double> us;
+	for (int index = 0; index < trials; ++index) {
+		const std::string wanted = "sibling command " + std::to_string(index);
+		(void)::write(ask[1], &index, sizeof(index));
+		std::int64_t visible = 0;
+		while (true) {
+			struct ::pollfd waiting {};
+			waiting.fd = mine.watch_fd();
+			waiting.events = POLLIN;
+			if (::poll(&waiting, 1, 2000) <= 0) {
+				std::fprintf(stderr, "trial %d: no wake in 2 s\n", index);
+				return 1;
+			}
+			mine.drain_watch();
+			if (front_is(mine, wanted)) {
+				visible = now_ns();
+				break;
+			}
+		}
+		std::int64_t started = 0;
+		(void)::read(tell[0], &started, sizeof(started));
+		us.push_back(static_cast<double>(visible - started) / 1000.0);
+	}
+	::close(ask[1]);
+	int status = 0;
+	::waitpid(child, &status, 0);
+	report("sibling append -> visible here", us, "us");
+	return 0;
+}
+
+int drain(const std::string& dir, int iterations) {
+	std::filesystem::create_directories(dir);
+	store mine;
+	mine.set_automatic_vacuum(false);
+	(void)mine.open(dir);
+	for (int at = 0; at < 30; ++at)
+		run_command(mine, "own command " + std::to_string(at));
+	const std::string other = dir + "/unrelated";
+	std::vector<double> ns;
+	for (int at = 0; at < iterations; ++at) {
+		// A NEW ENTRY each time (a directory watch hears entries, not bytes),
+		// which is a sibling's vacuum temp file as far as this store can tell.
+		if (at % 2 == 0) {
+			std::ofstream touch{other, std::ios::trunc};
+			touch << at;
+		} else {
+			std::filesystem::remove(other);
+		}
+		struct ::pollfd waiting {};
+		waiting.fd = mine.watch_fd();
+		waiting.events = POLLIN;
+		if (::poll(&waiting, 1, 2000) <= 0)
+			return 1;
+		const std::int64_t start = now_ns();
+		mine.drain_watch();
+		ns.push_back(static_cast<double>(now_ns() - start));
+	}
+	report("drain, nothing changed", ns, "ns");
+	return 0;
+}
+
+int walk(const std::string& dir, int iterations) {
+	std::filesystem::create_directories(dir);
+	constexpr std::size_t k_records = 100'000;
+	// Three other sessions, interleaved, newest first.
+	std::vector<std::string> cmds;
+	cmds.reserve(k_records);
+	for (std::size_t at = 0; at < k_records; ++at)
+		cmds.push_back("cmd-" + std::to_string(at % 3) + "-" + std::to_string(at)
+		               + " --flag value/" + std::to_string(at * 7));
+	std::vector<record> records;
+	records.reserve(k_records);
+	for (std::size_t at = 0; at < k_records; ++at) {
+		records.push_back(record{
+			.cmd = {reinterpret_cast<const std::byte*>(cmds[at].data()), cmds[at].size()},
+			.when = 1'700'000'000 + (k_records - at),
+			.cwd = {},
+			.exit_code = 0,
+			.session_id = 1000 + at % 3,
+		});
+	}
+	{
+		blob_writer writer;
+		const std::span<const std::byte> bytes = writer.build(records);
+		std::ofstream out{dir + "/history.data", std::ios::binary | std::ios::trunc};
+		out.write(reinterpret_cast<const char*>(bytes.data()),
+		          static_cast<std::streamsize>(bytes.size()));
+	}
+	{
+		store sibling;
+		sibling.set_automatic_vacuum(false);
+		(void)sibling.open(dir);
+		for (int at = 0; at < 50; ++at)
+			run_command(sibling, "sibling-" + std::to_string(at) + " make test");
+	}
+	store mine;
+	mine.set_automatic_vacuum(false);
+	(void)mine.open(dir);
+	for (int at = 0; at < 30; ++at)
+		run_command(mine, "own-" + std::to_string(at) + " git status");
+	(void)mine.vacuum_now();
+	for (int at = 30; at < 40; ++at)
+		run_command(mine, "own-" + std::to_string(at) + " git status");
+
+	const struct {
+		const char* label;
+		const char* query;
+	} queries[] = {
+		{"prefix: own hit (archived)", "own-5 "},
+		{"prefix: sibling hit, deep blob", "cmd-1-99997"},
+		{"prefix: miss, walks everything", "zzz-nothing"},
+	};
+	for (const auto& one : queries) {
+		lesh::ui::history_search searcher{{.search = lesh::ui::history_search::mode::prefix}};
+		std::vector<double> us;
+		std::size_t found = 0;
+		for (int at = 0; at < iterations; ++at) {
+			const std::int64_t start = now_ns();
+			(void)searcher.run(one.query, mine, [&found](const lesh::ui::history_search::match&) {
+				++found;
+				return false;
+			});
+			us.push_back(static_cast<double>(now_ns() - start) / 1000.0);
+		}
+		report(one.label, us, "us");
+	}
+	return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+	if (argc < 3) {
+		std::fprintf(stderr, "usage: %s --latency|--drain|--walk <dir> [n]\n", argv[0]);
+		return 2;
+	}
+	const std::string mode = argv[1];
+	const std::string dir = argv[2];
+	const int n = argc > 3 ? std::atoi(argv[3]) : 0;
+	if (mode == "--latency")
+		return latency(dir, n > 0 ? n : 200);
+	if (mode == "--drain")
+		return drain(dir, n > 0 ? n : 2000);
+	if (mode == "--walk")
+		return walk(dir, n > 0 ? n : 200);
+	return 2;
+}
