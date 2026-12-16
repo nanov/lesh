@@ -64,8 +64,8 @@ enum class lex_mode : uint8_t {
 //
 // Owning nothing is what lets the same lexer serve the parser and a highlighter
 // that runs on every keystroke over a buffer the editor owns. Never modifying is
-// what the legacy parser could not offer: it null-terminated the input in place
-// as it consumed it, which is why highlighting and completion were impossible.
+// what highlighting and completion need: a lexer that null-terminates the input
+// in place as it consumes it, as the parser this one replaced did, rules both out.
 //
 // Restartable by construction: build one at any offset and lex from there.
 class lexer {

@@ -120,7 +120,7 @@ public:
 	// --- variables ------------------------------------------------------------
 
 	// Copies the value in. The state owns it from here, which is what makes the
-	// zero-leak gate reachable - the alternative is what legacy does.
+	// zero-leak gate reachable.
 	//
 	// Returns FALSE when the name is readonly, having written nothing. The result
 	// is [[nodiscard]] because a refused assignment that the caller ignores is the
