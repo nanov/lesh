@@ -567,6 +567,22 @@ TEST_F(ExpanderTest, PositionalLengthsCountCharactersAndCountsStayCounts) {
 	          (std::vector<std::string>{"echo", "2", "1", "2", "2", "2"}));
 }
 
+// The trims match characters, not bytes (#238): the issue's table, x=é中x, each
+// row measured against bash 5.3 and zsh 5.9 under en_US.UTF-8.
+TEST_F(ExpanderTest, TrimsTakeWholeCharacters) {
+	params.vars["x"] = "\xC3\xA9\xE4\xB8\xAD" "x";                // é中x
+	EXPECT_EQ(expand("echo \"${x#?}\""), (std::vector<std::string>{"echo", "\xE4\xB8\xAD" "x"}));
+	EXPECT_EQ(expand("echo \"${x#??}\""), (std::vector<std::string>{"echo", "x"}));
+	EXPECT_EQ(expand("echo \"${x#[\xC3\xA9]}\""),
+	          (std::vector<std::string>{"echo", "\xE4\xB8\xAD" "x"}));
+	EXPECT_EQ(expand("echo \"${x%?}\""), (std::vector<std::string>{"echo", "\xC3\xA9\xE4\xB8\xAD"}));
+	EXPECT_EQ(expand("echo \"${x%??}\""), (std::vector<std::string>{"echo", "\xC3\xA9"}));
+	EXPECT_EQ(expand("echo \"${x%%?*}\""), (std::vector<std::string>{"echo", ""}));
+	params.vars["bad"] = "\x80\x80" "a";
+	EXPECT_EQ(expand("echo \"${bad#?}\""), (std::vector<std::string>{"echo", "\x80" "a"}))
+		<< "an invalid byte is one character";
+}
+
 // A pattern keeps its quoting, as escapes. Removing the quotes made every quoted
 // metacharacter a metacharacter again.
 TEST_F(ExpanderTest, AQuotedMetacharacterInATrimPatternIsData) {

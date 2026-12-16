@@ -648,8 +648,17 @@ the erase eats the glyph just written.
 What a user calls a character: the unit the cursor rests on, one Backspace deletes,
 one `forward-char` crosses. UAX #29 extended grapheme cluster boundaries, computed
 against tables lesh generates rather than a library's.
-_Avoid_: character, which the shell language already uses for a byte; codepoint,
-which is one of the several a cluster may hold.
+_Avoid_: character, which the shell language uses for a code point (see below);
+codepoint, which is one of the several a cluster may hold.
+
+**Character** _[lesh]_:
+What `${#x}` counts, `?` and a bracket expression match, the `#`/`%` trims cut
+between, and `$CURSOR` counts: one UTF-8 code point, read as UTF-8 whatever the
+locale. An invalid byte is one character on its own, and an unfinished but still
+viable sequence at the very end of a value is one. One definition,
+`grapheme::character_length` (#235, #238); a pattern and a subject that are both
+ASCII skip it, since there a byte is a character.
+_Avoid_: byte, except for ASCII; grapheme cluster, which is the editor's unit.
 
 **Cluster width** _[lesh]_:
 How many terminal cells one grapheme cluster occupies. Not the sum of its
