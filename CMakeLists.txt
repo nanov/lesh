@@ -529,6 +529,8 @@ target_link_libraries(lesh PRIVATE lesh_leshnici)
 
 add_executable(lesh_tests
 	tests/base_tests.cpp
+	tests/unit/test_main.cpp
+	tests/unit/working_directory_tests.cpp
 	tests/unit/allocation_tests.cpp
 	tests/unit/arithmetic_tests.cpp
 	tests/unit/builtin_registry_tests.cpp
@@ -603,7 +605,9 @@ add_executable(lesh_tests
 # else in the tree linked it; `lesh_ui` links it PUBLIC now, so it arrives
 # transitively through `lesh_leshnici`, and naming it as well makes the linker say
 # "ignoring duplicate libraries" on every build.
-target_link_libraries(lesh_tests PRIVATE lesh_leshnici gtest_main)
+# `gtest`, not `gtest_main`: tests/unit/test_main.cpp is gtest_main plus the
+# listener that fails a case which leaves the working directory moved (#257).
+target_link_libraries(lesh_tests PRIVATE lesh_leshnici gtest)
 # The grapheme tests read the vendored UCD conformance file rather than a
 # generated fixture, so a stale table cannot be validated by an equally stale
 # expectation (#108).

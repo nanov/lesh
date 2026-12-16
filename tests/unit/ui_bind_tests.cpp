@@ -29,6 +29,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <deque>
@@ -679,4 +680,173 @@ TEST(UiEditorVariablesWithoutAnEditor, TheyAreOrdinaryVariables) {
 	EXPECT_EQ(value, "mine");
 	ASSERT_TRUE(state.lookup("CURSOR", value));
 	EXPECT_EQ(value, "abc");
+}
+
+// ===========================================================================
+// `bind -a` and `bind -r` (#256)
+// ===========================================================================
+
+namespace {
+
+std::vector<std::string> lines_of(const std::string& text) {
+	std::vector<std::string> lines;
+	std::istringstream in{text};
+	for (std::string one; std::getline(in, one);)
+		lines.push_back(one);
+	return lines;
+}
+
+} // namespace
+
+TEST(UiBindActions, MinusAWritesEveryActionNameOncePerLineSorted) {
+	// zsh's `zle -la`, bash's `bind -l`, fish's `bind --function-names`.
+	state s;
+	editing_context& context = context_of(s);
+	const console_guard guard{context};
+
+	const bind_run ran = run_bind({"bind", "-a"});
+	EXPECT_EQ(ran.status, 0);
+	const std::vector<std::string> names = lines_of(ran.output);
+	EXPECT_TRUE(std::is_sorted(names.begin(), names.end()));
+	EXPECT_EQ(std::adjacent_find(names.begin(), names.end()), names.end());
+	EXPECT_EQ(names.size(), context.actions().actions.size());
+	for (const char* one : {"self_insert", "up_line_or_history", "up_line", "down_line",
+	                        "previous_history", "vi_line_up"})
+		EXPECT_NE(std::find(names.begin(), names.end(), one), names.end()) << one;
+}
+
+TEST(UiBindActions, AFunctionBoundWithMinusXListsAsTheFunctionsName) {
+	// The name the user typed, as `bind`'s listing prints `-x KEYS FUNCTION`,
+	// and once however many keys run it.
+	state s;
+	const console_guard guard{context_of(s)};
+	ASSERT_EQ(run_bind({"bind", "-x", "<C-t>", "atuin-search"}).status, 0);
+	ASSERT_EQ(run_bind({"bind", "-x", "<C-g>", "atuin-search"}).status, 0);
+
+	const std::vector<std::string> names = lines_of(run_bind({"bind", "-a"}).output);
+	EXPECT_EQ(std::count(names.begin(), names.end(), "atuin-search"), 1);
+	EXPECT_EQ(std::find(names.begin(), names.end(), "function_atuin_search"), names.end());
+	EXPECT_TRUE(std::is_sorted(names.begin(), names.end()));
+}
+
+TEST(UiBindActions, MinusATakesNoOperandsAndNoOtherVerb) {
+	state s;
+	const console_guard guard{context_of(s)};
+	EXPECT_EQ(run_bind({"bind", "-a", "extra"}).status, 2);
+	EXPECT_EQ(run_bind({"bind", "-a", "-l"}).status, 2);
+	EXPECT_EQ(run_bind({"bind", "-a", "-r", "<C-a>"}).status, 2);
+	EXPECT_EQ(run_bind({"bind", "-a", "-N", "map"}).status, 2);
+	EXPECT_EQ(run_bind({"bind", "-a", "-x", "<C-t>", "f"}).status, 2);
+	// Actions belong to no keymap, so naming one is a mistake worth saying.
+	EXPECT_EQ(run_bind({"bind", "-a", "-m", "emacs"}).status, 2);
+
+	g_test_console = nullptr;
+	const bind_run ran = run_bind({"bind", "-a"});
+	EXPECT_EQ(ran.status, 1);
+	EXPECT_NE(ran.output.find("no line editor"), std::string::npos);
+}
+
+TEST(UiBindUnbind, MinusRRemovesTheBindingAndTheListingForgetsIt) {
+	state s;
+	const console_guard guard{context_of(s)};
+	ASSERT_NE(run_bind({"bind"}).output.find("<C-a> beginning_of_line\n"), std::string::npos);
+
+	const bind_run ran = run_bind({"bind", "-r", "<C-a>"});
+	EXPECT_EQ(ran.status, 0);
+	EXPECT_TRUE(ran.output.empty());
+	EXPECT_EQ(run_bind({"bind", "<C-a>"}).status, 1);
+	EXPECT_EQ(run_bind({"bind"}).output.find("<C-a> "), std::string::npos);
+
+	// And the key is unbound: Ctrl-A is no printable, so it does nothing at all.
+	type(s, "echo");
+	press(s, static_cast<char32_t>(0x01));
+	EXPECT_EQ(std::string(s.buffer.text()), "echo");
+	EXPECT_EQ(cursor_of(s), 4u);
+}
+
+TEST(UiBindUnbind, AnUnboundPrintableInEmacsFallsThroughToSelfInsert) {
+	// emacs binds no printable itself; they type through the `self_insert` floor
+	// under every non-opaque keymap. Unbinding one returns it to that floor -
+	// where zsh's emacs map, which binds every printable, leaves it
+	// `undefined-key`.
+	state s;
+	const console_guard guard{context_of(s)};
+	ASSERT_EQ(run_bind({"bind", "q", "end_of_line"}).status, 0);
+	type(s, "ab");
+	press(s, named_key::home);
+	press(s, U'q');
+	EXPECT_EQ(std::string(s.buffer.text()), "ab");
+	EXPECT_EQ(cursor_of(s), 2u);
+
+	ASSERT_EQ(run_bind({"bind", "-r", "q"}).status, 0);
+	press(s, U'q');
+	EXPECT_EQ(std::string(s.buffer.text()), "abq");
+}
+
+TEST(UiBindUnbind, MinusMUnbindsInThatKeymapOnly) {
+	state s;
+	const console_guard guard{context_of(s)};
+	ASSERT_EQ(run_bind({"bind", "-m", "vi_command", "-r", "x"}).status, 0);
+	EXPECT_EQ(run_bind({"bind", "-m", "vi_command", "x"}).status, 1);
+	EXPECT_EQ(run_bind({"bind", "-m", "vi_visual", "x"}).output, "x vi_visual_delete\n");
+
+	// vi command mode is opaque with no default: an unbound `x` is swallowed.
+	type(s, "abc");
+	s.keymaps.set_mode(keymap_registry::vi_command);
+	s.cursor = position::from_byte_offset(1);
+	press(s, U'x');
+	EXPECT_EQ(std::string(s.buffer.text()), "abc");
+}
+
+TEST(UiBindUnbind, UnbindingAPrefixKeepsTheLongerBindings) {
+	// zsh 5.9: `bindkey '^Y' yank; bindkey '^Y^Y' kill-line; bindkey -r '^Y'`
+	// leaves `^Y^Y` bound. Only the exact sequence goes.
+	state s;
+	const console_guard guard{context_of(s)};
+	ASSERT_EQ(run_bind({"bind", "<C-x>", "undo"}).status, 0);
+	ASSERT_EQ(run_bind({"bind", "<C-x><C-e>", "end_of_line"}).status, 0);
+	ASSERT_EQ(run_bind({"bind", "-r", "<C-x>"}).status, 0);
+	EXPECT_EQ(run_bind({"bind", "<C-x>"}).status, 1);
+	EXPECT_EQ(run_bind({"bind", "<C-x><C-e>"}).output, "<C-x><C-e> end_of_line\n");
+
+	type(s, "ab");
+	press(s, named_key::home);
+	press(s, static_cast<char32_t>(0x18));   // Ctrl-X: still a prefix, so it holds
+	press(s, static_cast<char32_t>(0x05));   // Ctrl-E
+	EXPECT_EQ(cursor_of(s), 2u);
+}
+
+TEST(UiBindUnbind, AKeyThatIsNotBoundIsNotAnErrorAndSeveralMayBeNamed) {
+	// zsh's `bindkey -r`, bash's `bind -r` and fish's `bind -e` all answer 0 for
+	// a sequence nothing binds; zsh and fish take several.
+	state s;
+	const console_guard guard{context_of(s)};
+	EXPECT_EQ(run_bind({"bind", "-r", "<C-q>"}).status, 0);
+	EXPECT_EQ(run_bind({"bind", "-r", "<C-a>", "<C-e>"}).status, 0);
+	EXPECT_EQ(run_bind({"bind", "<C-a>"}).status, 1);
+	EXPECT_EQ(run_bind({"bind", "<C-e>"}).status, 1);
+}
+
+TEST(UiBindUnbind, ARefusedMinusRIsAUsageErrorAndAWrongNameIsNot) {
+	state s;
+	const console_guard guard{context_of(s)};
+	// No sequence: zsh says "not enough arguments for -r", bash prints usage.
+	EXPECT_EQ(run_bind({"bind", "-r"}).status, 2);
+	EXPECT_EQ(run_bind({"bind", "-r", "-l"}).status, 2);
+	EXPECT_EQ(run_bind({"bind", "-r", "-N", "map"}).status, 2);
+	EXPECT_EQ(run_bind({"bind", "-r", "-x", "<C-t>", "f"}).status, 2);
+
+	const bind_run keymap = run_bind({"bind", "-m", "nonesuch", "-r", "<C-a>"});
+	EXPECT_EQ(keymap.status, 1);
+	EXPECT_NE(keymap.output.find("nonesuch: no such keymap"), std::string::npos);
+
+	// A bad sequence among good ones is reported and the good ones still go.
+	const bind_run mixed = run_bind({"bind", "-r", "<Nonesuch>", "<C-a>"});
+	EXPECT_EQ(mixed.status, 1);
+	EXPECT_NE(mixed.output.find("<Nonesuch>: not a key sequence"), std::string::npos);
+	EXPECT_EQ(run_bind({"bind", "<C-a>"}).status, 1);
+
+	g_test_console = nullptr;
+	EXPECT_EQ(run_bind({"bind", "-r", "<C-a>"}).status, 1);
+	EXPECT_EQ(run_bind({"bind", "-r"}).status, 2);
 }

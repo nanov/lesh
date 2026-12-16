@@ -45,6 +45,7 @@ public:
 		: _context(&context) {}
 
 	void keymap_names(std::vector<std::string>& into) const override;
+	void action_names(std::vector<std::string>& into) const override;
 	outcome create_keymap(std::string_view name, std::string_view from) override;
 	outcome bind_key(std::string_view name, std::string_view notation,
 	                 std::string_view action) override;
