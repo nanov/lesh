@@ -1017,8 +1017,11 @@ struct step {
 			// A lone `-` is an operand - cd's OLDPWD, trap's reset action - and a
 			// word starting with neither sigil ends the options. POSIX does not
 			// permute: everything from here on is an operand.
+			// Length first: an empty word (`cd ''`) has no [0] to read.
+			if (word.size() < 2)
+				return step{};
 			const bool sigil = word[0] == '-' || (word[0] == '+' && admits_plus(rows));
-			if (word.size() < 2 || !sigil)
+			if (!sigil)
 				return step{};
 			if (word[0] == '-' && word[1] == '-')
 				return long_option(c, rows, word);
