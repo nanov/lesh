@@ -281,7 +281,7 @@ std::int32_t history_search_compute(lesh_request* request, void* userdata) {
 
 	const std::string_view query{snapshot.data(), cursor};
 
-	// On the worker's stack: see `history_search_provider`. Two requests in
+	// On the compute's own stack: see `history_search_provider`. Two requests in
 	// flight against the same provider must not share scratch.
 	history_search searcher{provider->options};
 
