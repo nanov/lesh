@@ -4,7 +4,6 @@
 #include "leshper/registry.h"
 #include "leshper/text.h"
 #include "leshper/undo.h"
-#include "substrate/assert.h"
 #include "substrate/grapheme.h"
 #include "substrate/log.h"
 
