@@ -21,7 +21,10 @@ set -euo pipefail
 llvm_version="${LLVM_VERSION:-23}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 image="lesh-linux-check:llvm${llvm_version}"
-volume="lesh-linux-check-build-llvm${llvm_version}"
+# One build volume per checkout: worktrees running the check side by side would
+# otherwise link each other's objects (#248 hit #249's signature this way).
+checkout_id="$(printf '%s' "$root" | cksum | cut -d' ' -f1)"
+volume="lesh-linux-check-build-llvm${llvm_version}-${checkout_id}"
 
 docker build --quiet --tag "$image" --build-arg "LLVM_VERSION=${llvm_version}" - <<'DOCKERFILE' >/dev/null
 FROM ubuntu:24.04
