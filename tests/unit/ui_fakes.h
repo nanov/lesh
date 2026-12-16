@@ -96,6 +96,8 @@ public:
 	// false is "the command that heard it already answered it".
 	[[nodiscard]] bool interrupt_pending() const override { return interrupt_owed; }
 	bool interrupt_owed = true;
+	[[nodiscard]] bool interrupt_abandons_command() const override { return interrupt_abandons; }
+	bool interrupt_abandons = false;
 
 	// Every name this was asked about, in order.
 	mutable std::vector<std::string> asked;

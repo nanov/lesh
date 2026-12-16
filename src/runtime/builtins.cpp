@@ -1637,17 +1637,36 @@ builtin_result builtin_kill(shell_state&, char** argv) {
 // the first, and the await returns at once whenever the descriptor already has
 // something (which, mid-line, it always does).
 //
-// WHAT IT IS NOT is an error path. The await answers nothing, so the read below
-// is unchanged and every one of `read`'s behaviours - EINTR under SA_RESTART,
-// EOF, EBADF from a closed fd - is decided exactly where it always was.
-bool read_byte(cooperation& host, char& c) {
+// WHAT IT IS NOT is an error path. EOF and EBADF from a closed fd are decided
+// exactly where they always were, by the read.
+//
+// A KEYBOARD INTERRUPT ENDS IT (#242), as it ends `read` in zsh and bash: the
+// line is abandoned, nothing is assigned, and the command boundary after it
+// answers the interrupt. Asked in the three places one can arrive: before the
+// read; after the wait, which an interactive host on a fiber ends early for this
+// interrupt and for nothing else, so the await still answers nothing; and after
+// an EINTR, because an interactive host's SIGINT handler carries no SA_RESTART
+// and inline the read itself is what the signal ends. With an INT trap, or in a
+// shell that is not interactive, the interrupt does not end the command, and
+// the read goes on as before.
+enum class byte_read { byte, end, interrupted };
+
+byte_read read_byte(shell_state& state, char& c) {
+	cooperation& host = state.cooperation();
+	const auto interrupted = [&state] {
+		return state.signals().pending(SIGINT) && state.signals().interrupts_command(SIGINT);
+	};
 	for (;;) {
+		if (interrupted())
+			return byte_read::interrupted;
 		host.await_readable(STDIN_FILENO);
+		if (interrupted())
+			return byte_read::interrupted;
 		const ssize_t n = ::read(STDIN_FILENO, &c, 1);
 		if (n == 1)
-			return true;
+			return byte_read::byte;
 		if (n == 0 || errno != EINTR)
-			return false;  // handlers carry SA_RESTART, so EINTR here is rare
+			return byte_read::end;
 	}
 }
 
@@ -1663,24 +1682,27 @@ struct input_line {
 	std::string text;
 	std::string escaped;  // '\1' where text[i] came from a backslash escape
 	bool at_eof = false;  // input ended before the delimiter was seen
+	bool interrupted = false;  // a keyboard interrupt ended it (#242)
 };
 
-input_line read_input_line(cooperation& host, char delimiter, bool raw) {
+input_line read_input_line(shell_state& state, char delimiter, bool raw) {
 	input_line line;
 	for (;;) {
 		char c = '\0';
-		if (!read_byte(host, c)) {
+		if (const byte_read got = read_byte(state, c); got != byte_read::byte) {
 			line.at_eof = true;
+			line.interrupted = got == byte_read::interrupted;
 			break;
 		}
 		if (c == delimiter)
 			break;
 		if (!raw && c == '\\') {
 			char next = '\0';
-			if (!read_byte(host, next)) {
+			if (const byte_read got = read_byte(state, next); got != byte_read::byte) {
 				// "orphan backslash is ignored": a trailing backslash at end of input
 				// contributes nothing rather than being kept as a literal.
 				line.at_eof = true;
+				line.interrupted = got == byte_read::interrupted;
 				break;
 			}
 			if (next == '\n')
@@ -1775,7 +1797,12 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	const char delimiter = parsed.opts.delimiter.empty() ? '\0' : parsed.opts.delimiter.front();
 	size_t first = static_cast<size_t>(parsed.rest - argv);
 
-	const input_line line = read_input_line(state.cooperation(), delimiter, raw);
+	const input_line line = read_input_line(state, delimiter, raw);
+	// INTERRUPTED: nothing assigned, 130, and the SIGINT left pending for the
+	// boundary, which abandons the rest of the line (#242). bash leaves the
+	// variables as they were too; zsh empties them.
+	if (line.interrupted)
+		return {128 + SIGINT};
 
 	// A readonly target makes `read` FAIL rather than discard the line quietly.
 	// dash reports `read: v: is read only` and returns 2 and, being a regular

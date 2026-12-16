@@ -2358,14 +2358,31 @@ bool child_is_done(void* self, std::intptr_t& answer) noexcept {
 // `ready < 0` is a poll that refuses the set at all. In every one of those the
 // caller's `::read` is the thing with the right answer - a byte, end of file, or
 // EBADF, which `read` reports as end of input - and a wait would be for ever.
+// READABLE, OR A KEYBOARD INTERRUPT THE SHELL WILL ABANDON THE COMMAND FOR
+// (#242). The second half is asked only when a signal has been drained since the
+// wait began, so a wait that nothing signalled costs what it always did.
+// Readiness first, so a byte and a signal in one wake read as the byte.
+struct fd_frame {
+	int fd = -1;
+	const std::uint64_t* drained = nullptr;   // the loop's `_signals_drained`
+	std::uint64_t seen = 0;                   // its value when the wait began
+	const shell_knowledge* shell = nullptr;   // null: no shell, no interrupt
+};
+
 bool fd_is_readable(void* self, std::intptr_t& answer) noexcept {
+	const auto& waiting = *static_cast<const fd_frame*>(self);
 	for (;;) {
 		struct pollfd one{};
-		one.fd = *static_cast<const int*>(self);
+		one.fd = waiting.fd;
 		one.events = POLLIN;
 		const int ready = ready_now(&one, 1, 0);
-		if (ready == 0)
-			return false;
+		if (ready == 0) {
+			if (*waiting.drained == waiting.seen || waiting.shell == nullptr
+			    || !waiting.shell->interrupt_abandons_command())
+				return false;
+			answer = 0;
+			return true;
+		}
 		// EINTR IS NOT AN ANSWER: ask again about the same descriptor. See
 		// `child_is_done`.
 		if (ready < 0 && errno == EINTR)
@@ -2430,8 +2447,8 @@ void event_loop::await_readable(int fd) noexcept {
 	if (fd < 0)
 		return;
 
-	int descriptor = fd;
-	awaiter waiting{&fd_is_readable, &descriptor, fd, {}};
+	fd_frame frame{fd, &_signals_drained, _signals_drained, _shell_knowledge};
+	awaiter waiting{&fd_is_readable, &frame, fd, {}};
 	(void)_sched.block_or_park(
 		waiting.slot,
 		// NO FIBER TO PARK, so there is nothing to say: `execution_mode::inline_`,

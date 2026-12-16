@@ -200,6 +200,17 @@ wait with an EINTR-shaped answer was the alternative and is rejected: `await_rea
 answers nothing, so the woken fiber would go straight into a `::read` that then
 blocks the whole loop - strictly worse than what it replaced.
 
+**#242 changed the behaviour and kept the verb.** zsh and bash end `read` at Ctrl-C,
+abandon the line and assign nothing, and the paragraph above is the bug the owner
+filed against it. `await_readable` still answers nothing. What ends the wait is
+narrower than "a signal": on a drained signal the fd probe asks
+`shell_knowledge::interrupt_abandons_command` (a pending SIGINT, no INT trap, an
+interactive shell), and completes only on yes. In exactly that case `read_byte`
+looks before its `::read` and returns without reading, so the woken fiber never
+reaches a read that could block. Inline, the hub's SIGINT handler has no
+`SA_RESTART`, so the `::read` itself returns EINTR and `read_byte` looks there.
+With an INT trap the read goes on, as in zsh; the trap runs at the boundary after it.
+
 **There is no fiber call stack.** Fibers are long-lived and wait for messages;
 they are never called. The host is the sole resumer, every yield returns to the
 host, and fibers reach each other only through a `slot` and a wake. minicoro's

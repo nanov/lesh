@@ -2368,43 +2368,69 @@ TEST(UiPtyExecution, AWhileReadLoopTakesThreeLinesInBothModes) {
 	}
 }
 
-TEST(UiPtyExecution, ControlCDuringAReadBehavesExactlyAsItAlwaysHasInBothModes) {
-	// THE DECISION THIS TICKET HAD TO MAKE, WRITTEN AS A TEST. The wait is NOT
-	// completed with an EINTR-shaped answer: the shell's handlers carry
-	// `SA_RESTART`, so a SIGINT has never interrupted this read, and the byte it
-	// rings the self-pipe with wakes the HOST - which drains it, defers the number
-	// past the command (#208) and goes back to polling - while the fiber stays
-	// parked on the descriptor.
+TEST(UiPtyExecution, ControlCDuringAReadAbandonsTheLineAndAssignsNothingInBothModes) {
+	// #242, which reverses #209's "behaves exactly as it always has": that ticket
+	// changed no behaviour on purpose, and what it kept was a `read` that went on
+	// reading after Ctrl-C. zsh and bash both end the read at once, abandon the
+	// rest of the line and prompt again; `$?` is 130 as zsh says (bash says 1),
+	// and the variable keeps its old value as bash leaves it (zsh empties it).
 	//
-	// So `read` still finishes with the line the user goes on to type, `$x` is
-	// assigned, and the deferred SIGINT settles `$?` at 130 at the command
-	// boundary. Byte for byte what the shell did before this ticket, in both
-	// modes, and the reason the alternative was rejected: waking the fiber early
-	// would return it to a `::read` that then blocks the whole loop.
+	// Three shapes, because the interrupt has to travel out of each: the builtin
+	// at the top level, inside a function, and as a `while` condition.
+	for (const char* execution : kExecutionModes) {
+		for (const char* line : {"x=old; read x; echo after-$((1 + 1))",
+		                         "x=old; f() { read x; echo in-f-$((1 + 1)); }; f; echo after-$((1 + 1))",
+		                         "x=old; while read x; do :; done; echo after-$((1 + 1))"}) {
+			const scratch_home home{kRc};
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.alive()) << mode_name(execution);
+			ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+			shell.type(std::string{line} + "\r");
+			std::this_thread::sleep_for(std::chrono::milliseconds{300});
+			shell.type("\x03");
+			EXPECT_TRUE(shell.wait_for(kPrompt, 2, std::chrono::seconds{3}))
+				<< mode_name(execution) << ": `" << line << "`: Ctrl-C did not end the read; saw: "
+				<< shell.seen();
+			shell.drain_for(std::chrono::milliseconds{300});
+			EXPECT_EQ(shell.count_of(kPrompt), 2u)
+				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
+			EXPECT_EQ(shell.count_of("after-2"), 0u)
+				<< mode_name(execution) << ": `" << line << "`: the line went on; saw: "
+				<< shell.seen();
+			EXPECT_EQ(shell.count_of("in-f-2"), 0u) << mode_name(execution);
+
+			shell.type("echo got=[$x] st=$?\r");
+			EXPECT_TRUE(shell.wait_for("got=[old] st=130"))
+				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
+		}
+	}
+}
+
+TEST(UiPtyExecution, ControlCDuringAReadWithAnIntTrapRunsItOnceAndTheReadGoesOnInBothModes) {
+	// zsh: with a trap the read is not ended - the trap runs and the read takes
+	// the line typed after it. zsh runs the trap at the keypress; lesh runs it at
+	// the command boundary after the read, as every other trap. Once either way.
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};
 		shell_on_a_pty shell{home, "xterm-256color", execution};
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 
-		shell.type("read x\r");
+		shell.type("trap 'echo caught-$((1 + 1))' INT\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+		shell.type("read x; echo got=[$x]-$((1 + 1))\r");
 		std::this_thread::sleep_for(std::chrono::milliseconds{300});
 		shell.type("\x03");
-		std::this_thread::sleep_for(std::chrono::milliseconds{400});
-
-		// NO SECOND PROMPT YET: the interrupt did not end the read.
-		EXPECT_EQ(shell.count_of(kPrompt), 1u)
-			<< mode_name(execution) << ": Ctrl-C ended the read; saw: " << shell.seen();
-
-		shell.type("after-the-interrupt\r");
-		shell.type("echo got=[$x] st=$?\r");
-		EXPECT_TRUE(shell.wait_for("got=[after-the-interrupt] st=130"))
+		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("typed\r");
+		EXPECT_TRUE(shell.wait_for("got=[typed]-2", 1, std::chrono::seconds{3}))
 			<< mode_name(execution) << ": saw: " << shell.seen();
-
-		// And the session is usable, which is what "behaves as today" has to mean
-		// on the far side of the interrupt.
-		shell.type("echo alive-$((1 + 1))\r");
-		EXPECT_TRUE(shell.wait_for("alive-2"))
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
+		shell.drain_for(std::chrono::milliseconds{300});
+		EXPECT_EQ(shell.count_of("caught-2"), 1u)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of(kPrompt), 3u)
 			<< mode_name(execution) << ": saw: " << shell.seen();
 	}
 }

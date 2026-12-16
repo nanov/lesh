@@ -274,6 +274,16 @@ public:
 	// DEFAULTED TO TRUE: with no shell behind the loop, every SIGINT is the
 	// editor's - which is what every fake in the loop's tests has always meant.
 	[[nodiscard]] virtual bool interrupt_pending() const { return true; }
+
+	// Whether that interrupt ABANDONS the command running now (#242): pending,
+	// no INT trap, an interactive shell - #52's interactive default. Asked by
+	// the input wait, which ends early for exactly this and nothing else, so
+	// `read` can return 130 rather than go on reading the next line. With a trap
+	// the command goes on, and so does the read.
+	//
+	// DEFAULTED TO FALSE: with no shell behind the loop there is no command for
+	// an interrupt to abandon, and an input wait ends only when it is readable.
+	[[nodiscard]] virtual bool interrupt_abandons_command() const { return false; }
 };
 
 // The answer when no shell has been attached to the token.

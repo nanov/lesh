@@ -3378,6 +3378,86 @@ TEST(UiLoopExecution, ACaughtSignalEndsADeadlineWaitEarlyInBothModes) {
 	}
 }
 
+namespace {
+
+// Awaits a pipe while a child sends SIGINT at 40 ms and writes a byte at 600 ms
+// (#242) - so the wait ends at the signal only if the signal is what ended it.
+class interrupted_reader : public shell_side {
+public:
+	event_loop* loop = nullptr;
+	int read_fd = -1;
+	int write_fd = -1;
+	double waited_ms = 0;
+
+	std::int32_t execute(std::string_view) override {
+		const pid_t parent = ::getpid();
+		const pid_t sender = ::fork();
+		if (sender == 0) {
+			::usleep(40 * 1000);
+			(void)::kill(parent, SIGINT);
+			::usleep(560 * 1000);
+			const char one = 'x';
+			[[maybe_unused]] const ssize_t wrote = ::write(write_fd, &one, 1);
+			for (;;)
+				::pause();
+		}
+		const auto began = std::chrono::steady_clock::now();
+		loop->await_readable(read_fd);
+		waited_ms = std::chrono::duration<double, std::milli>(
+			std::chrono::steady_clock::now() - began).count();
+		(void)::kill(sender, SIGKILL);
+		int ignored = 0;
+		(void)::waitpid(sender, &ignored, 0);
+		return 0;
+	}
+
+	std::int32_t port_call(std::string_view) override { return 0; }
+};
+
+} // namespace
+
+TEST(UiLoopExecution, OnAFiberAnInputWaitEndsAtAnInterruptThatAbandonsTheCommandAndNoOther) {
+	// #242: the `read` builtin can only answer a Ctrl-C if its fiber wakes to
+	// look - and it must wake ONLY for that, because the verb answers nothing
+	// and the fiber goes straight into `::read`. With the shell saying the
+	// interrupt abandons the command, the wait ends at the signal; with it saying
+	// not (an INT trap), the wait lasts until the byte. Inline there is no wait
+	// to end: the read itself takes the EINTR, which is the builtin's own case.
+	for (const bool abandons : {true, false}) {
+		const every_hub_disposition guards;
+		guards.child().default_action();
+
+		int fds[2] = {-1, -1};
+		ASSERT_EQ(::pipe(fds), 0);
+		fake_tty tty;
+		signal_hub hub;
+		interrupted_reader shell;
+		lesh::testing::fake_knowledge knowledge;
+		knowledge.interrupt_abandons = abandons;
+		event_loop loop{tty.fds(), pipe_options_with(execution_mode::on_a_fiber)};
+		ASSERT_TRUE(hub.install());
+		loop.attach_signals(hub);
+		loop.attach_shell(shell, nullptr, nullptr, &knowledge);
+		shell.loop = &loop;
+		shell.read_fd = fds[0];
+		shell.write_fd = fds[1];
+		loop.enter_read();
+
+		(void)loop.accept_current_line();
+
+		if (abandons)
+			EXPECT_LT(shell.waited_ms, 400.0) << "the interrupt did not end the wait";
+		else
+			EXPECT_GE(shell.waited_ms, 400.0) << "a signal the command goes on through ended it";
+		EXPECT_EQ(loop.awaited(), 0u);
+
+		loop.leave_read();
+		hub.uninstall();
+		::close(fds[0]);
+		::close(fds[1]);
+	}
+}
+
 TEST(UiLoopExecution, OnAFiberTheLoopIsALIVEWhileADeadlineWaitsAndInlineItIsNot) {
 	// What `tail -f` at an interactive prompt buys: the history watch - the
 	// observable the other ALIVE cases use - is served while the command sleeps

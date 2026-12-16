@@ -751,7 +751,9 @@ said by `read` before each blocking read, whose no-op implementation is EMPTY â€
 which is why neither of those two moved a behaviour; and `await_deadline(ms)`
 (#179), `tail -f`'s poll interval, whose no-op IS `poll(nullptr, 0, ms)` and which
 a caught signal ends early (the interactive host completes it when it drains a
-signal byte). NEVER NULL: `shell_state` starts with a static no-op, so
+signal byte). `await_readable` on the interactive host also ends early for
+one signal: a Ctrl-C the shell will abandon the command for (#242), so `read`
+returns 130. NEVER NULL: `shell_state` starts with a static no-op, so
 `lesh -c`, a script, a test and a forked child all cooperate with nobody at the
 cost of an indirect call. The name says "cooperation" and never "fibers" on
 purpose - the runtime must not learn what is on the other side.
@@ -817,7 +819,8 @@ accept path's park, and `resume_after_execution()`, which runs when `execute`
 returns â€” and the emitters group's bit is written FROM it. Since #208 it also says
 what a turn polls: while `executing` the tty and timer topics are OUT of the poll
 set, render is suppressed, and the signal topic's events are deferred rather than
-dispatched.
+dispatched. A deferred SIGINT becomes `cancel_line` at the prompt only if the
+shell still has it pending (#241): one the command already answered paints nothing.
 
 **Execution fiber** _[lesh]_:
 The fiber an accepted line runs on (#208): `for(;;){ line = inbox.recv();

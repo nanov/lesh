@@ -812,6 +812,14 @@ public:
 	// kernel for the builtin's own `::read` to take. A key that arrives while
 	// nothing awaits the tty does exactly what it did before: nothing. It waits in
 	// the kernel buffer for the next `read` or for the next prompt.
+	//
+	// AND A KEYBOARD INTERRUPT THAT ABANDONS THE COMMAND ENDS IT (#242). A Ctrl-C
+	// at `read x` is the shell's to answer, and the builtin can only answer it
+	// if its fiber wakes to look - so a drained signal ends the wait when
+	// `shell_knowledge::interrupt_abandons_command` says so, and only then. Any
+	// other signal (a SIGCHLD, a SIGINT with an INT trap) leaves the fiber
+	// parked: the verb still answers nothing, so a fiber it woke goes straight
+	// into `::read`, and that read must not block the loop.
 	void await_readable(int fd) noexcept;
 
 	// --- The timed wait (#179) ----------------------------------------------
