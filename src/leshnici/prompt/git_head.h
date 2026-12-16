@@ -164,6 +164,10 @@ public:
 	[[nodiscard]] std::size_t resolves() const noexcept { return _resolves; }
 	[[nodiscard]] std::size_t watches_opened() const noexcept { return _watches_opened; }
 	[[nodiscard]] bool watching() const noexcept { return _watch.is_open(); }
+	// The watch's pollable descriptor, -1 when there is none. BORROWED. What a
+	// poller would wait on to learn of a change without reading; the latency
+	// measurement does, and a live prompt repaint would.
+	[[nodiscard]] int watch_fd() const noexcept { return _watch.fd(); }
 
 private:
 	[[nodiscard]] bool watch(const git_watch_targets& targets);
