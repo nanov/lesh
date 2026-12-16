@@ -16,6 +16,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <iterator>
+#include <limits>
 #include <sys/select.h>
 #include <sys/wait.h>
 #include <type_traits>
@@ -184,6 +185,24 @@ constexpr short kReadable = POLLIN | POLLHUP | POLLERR;
 // own self-pipe, which is a shell with nothing left to wait on; what the sleep
 // buys is a `waitpid` sweep that ends the command rather than a spun core.
 constexpr int kBlindWaitMs = 20;
+
+// The instant `interval_ms` after `from`, SATURATED at the clock's end.
+//
+// `lesh_timer_start` takes any non-zero `uint64_t`, and handed straight to the
+// signed `milliseconds` an interval past 2^63 read as negative - due at once, on
+// every turn, with a zero poll timeout - while one past the clock's headroom
+// overflowed the nanosecond conversion. An interval the clock cannot reach is
+// "never", which is `max()`: `fire_timers` never finds it due.
+[[nodiscard]] std::chrono::steady_clock::time_point
+due_after(std::chrono::steady_clock::time_point from, std::uint64_t interval_ms) noexcept {
+	using clock = std::chrono::steady_clock;
+	const auto headroom =
+		std::chrono::duration_cast<std::chrono::milliseconds>(clock::time_point::max() - from)
+			.count();
+	if (headroom <= 0 || interval_ms >= static_cast<std::uint64_t>(headroom))
+		return clock::time_point::max();
+	return from + std::chrono::milliseconds(static_cast<std::int64_t>(interval_ms));
+}
 
 constexpr short revents_of(const struct pollfd& one) noexcept {
 	return static_cast<short>(one.revents & kReadable);
@@ -826,6 +845,10 @@ int event_loop::poll_timeout_ms() const noexcept {
 		return 0;
 	const auto left =
 		std::chrono::duration_cast<std::chrono::milliseconds>(*soonest - now).count();
+	// CLAMPED to what `poll` takes: a far timer wakes the loop early, and the
+	// turn it wakes recomputes from the same deadline.
+	if (left >= std::numeric_limits<int>::max())
+		return std::numeric_limits<int>::max();
 	// Rounded UP: a timeout that expires a fraction of a millisecond early makes
 	// `expire()` decline (it re-checks `now`) and the loop spin.
 	return static_cast<int>(left) + 1;
@@ -1243,7 +1266,7 @@ void event_loop::fire_timers(leshper::input_instant now, turn_result& result) {
 		// Rearmed from NOW rather than from the missed due instant: a loop that
 		// was blocked in an execution for a minute must not then fire a
 		// one-second timer sixty times.
-		armed.due = now + std::chrono::milliseconds(armed.interval_ms);
+		armed.due = due_after(now, armed.interval_ms);
 		++result.topics_drained;
 		++_timer_dispatches;
 		// The name is resolved ONLY here, and `LESH_LOG` evaluates its arguments
@@ -1474,7 +1497,7 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				const auto& arm = std::get<leshper::arm_timer>(one);
 				_timers.push_back(
 					timer_due{arm.id, arm.interval_ms, arm.action,
-				              clock::now() + std::chrono::milliseconds(arm.interval_ms)});
+				              due_after(clock::now(), arm.interval_ms)});
 				break;
 			}
 
