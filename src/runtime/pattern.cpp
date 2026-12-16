@@ -3,6 +3,7 @@
 #include "substrate/grapheme.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <tuple>
 
 namespace lesh::runtime {
@@ -14,39 +15,18 @@ namespace {
 // grapheme::character_length's - the one definition `${#x}` and `$CURSOR` use -
 // read as UTF-8 whatever the locale, as everything in lesh is (#235).
 //
-// TWO INSTANTIATIONS OF ONE MATCHER, chosen once per call. `Utf8 == false` is the
-// byte matcher exactly as it was, and is taken whenever the pattern and the
-// subject are both pure ASCII - where a byte IS a character, so the answer is the
-// same and the decode would be pure cost. The test is grapheme::ascii_prefix,
-// eight bytes a step, once per call: a trim asks it once, not once per split.
-// `Utf8 == true` is the same loop with every step a character long.
-
-// What one character IS, for comparison: its code point when it has one, and
-// otherwise its bytes, packed above the codespace with their count so an invalid
-// byte matches only itself and never a code point. Two characters are the same
-// exactly when their bytes are.
-struct character {
-	char32_t value;
-	size_t length;
-};
-
-template <bool Utf8>
-character read_character(std::string_view s, size_t at) {
-	const unsigned char lead = static_cast<unsigned char>(s[at]);
-	if constexpr (!Utf8)
-		return {lead, 1};
-	if (lead < 0x80)
-		return {lead, 1};
-	const grapheme::decoded d = grapheme::decode(s, at);
-	if (d.valid)
-		return {d.cp, d.length};
-	// An invalid byte, or an unfinished sequence that runs to the end.
-	const size_t length = grapheme::character_length(s, at);
-	char32_t packed = static_cast<char32_t>(length) << 24;
-	for (size_t i = 0; i < length; ++i)
-		packed |= static_cast<char32_t>(static_cast<unsigned char>(s[at + i])) << (16 - 8 * i);
-	return {packed, length};
-}
+// TWO LOOPS FOR ONE GRAMMAR, chosen once per call by is_ascii below. When the
+// pattern and the subject are both pure ASCII a byte IS a character, so the byte
+// matcher gives the same answer without a decode; anything else takes the
+// character matcher. A trim asks once, not once per split point.
+//
+// Why two loops and not one template over "byte" and "character": that was tried,
+// and the byte instantiation came out 25-50 instructions a call slower than the
+// loop it replaced (clang 21, -O3, measured with instructions retired) - the
+// extra parameter and the shared element type cost it the loop unswitching the
+// old code got. So the byte half below is the pre-#238 matcher, unchanged but
+// for names, and the character half follows it line for line. A grammar change
+// lands in both; the PatternUtf8 tests are written to catch one that does not.
 
 // One of POSIX's twelve character classes.
 //
@@ -85,6 +65,10 @@ bool in_class(std::string_view name, char32_t c) {
 	return false;
 }
 
+// ===========================================================================
+// The byte matcher: pure ASCII on both sides
+// ===========================================================================
+
 // One element of a bracket expression, which is not always one character.
 //
 // POSIX admits three bracketed forms inside the brackets - `[:class:]`,
@@ -94,17 +78,16 @@ bool in_class(std::string_view name, char32_t c) {
 // lookahead runs on what it produced rather than on raw bytes: `[[.0.]-[.2.]]`
 // is the range `0` to `2` written the long way, and stepping over the endpoints
 // a character at a time cannot see that.
-struct bracket_element {
+struct byte_element {
 	bool well_formed = true;
 	bool is_class = false;  // a set, so not a range endpoint
-	bool matched = false;   // is_class only: the class holds the subject
-	char32_t value = 0;     // otherwise: the one character it denotes
+	bool matched = false;   // is_class only: the class holds the subject byte
+	char value = 0;         // otherwise: the one character it denotes
 };
 
 // Reads the element at `at` and advances past it.
-template <bool Utf8>
-bracket_element read_element(std::string_view pattern, size_t& at, char32_t c) {
-	bracket_element e;
+byte_element read_byte_element(std::string_view pattern, size_t& at, unsigned char c) {
+	byte_element e;
 
 	if (pattern[at] == '[' && at + 1 < pattern.size() &&
 	    (pattern[at + 1] == ':' || pattern[at + 1] == '.' || pattern[at + 1] == '=')) {
@@ -120,11 +103,11 @@ bracket_element read_element(std::string_view pattern, size_t& at, char32_t c) {
 		if (delimiter == ':') {
 			e.is_class = true;
 			e.matched = in_class(name, c);
-		} else if (!name.empty() && read_character<Utf8>(name, 0).length == name.size()) {
+		} else if (name.size() == 1) {
 			// A collating symbol and an equivalence class both name exactly one
 			// character in the C locale, and in the C locale a character is
 			// equivalent to itself and nothing else.
-			e.value = read_character<Utf8>(name, 0).value;
+			e.value = name[0];
 		} else {
 			e.well_formed = false;  // no multi-character collating element in C
 			return e;
@@ -133,17 +116,16 @@ bracket_element read_element(std::string_view pattern, size_t& at, char32_t c) {
 		return e;
 	}
 
-	// A backslash escapes the next character, including a `]` that would
-	// otherwise close the expression. POSIX leaves a backslash inside brackets to
-	// the locale, but the SHELL has already put this one there deliberately:
-	// quoting a metacharacter is translated into `\` on its way to the matcher, so
+	// A backslash escapes the next byte, including a `]` that would otherwise
+	// close the expression. POSIX leaves a backslash inside brackets to the
+	// locale, but the SHELL has already put this one there deliberately: quoting
+	// a metacharacter is translated into `\` on its way to the matcher, so
 	// `["*"]` has to be the set holding an asterisk rather than the set holding a
 	// backslash as well.
 	if (pattern[at] == '\\' && at + 1 < pattern.size())
 		++at;
-	const character member = read_character<Utf8>(pattern, at);
-	e.value = member.value;
-	at += member.length;
+	e.value = pattern[at];
+	++at;
 	return e;
 }
 
@@ -153,11 +135,11 @@ bracket_element read_element(std::string_view pattern, size_t& at, char32_t c) {
 // An unterminated '[' is a literal '[' - POSIX's rule, and the reason this
 // returns a separate "well formed" flag rather than just failing.
 //
-// A range compares CODE POINTS (#238): `[à-ÿ]` holds `é`, as it does in zsh and
-// bash under a UTF-8 locale. An invalid byte's value lies above the codespace,
-// so it falls in a range only between two invalid bytes.
-template <bool Utf8>
-bool match_bracket(std::string_view pattern, size_t& pattern_at, char32_t c, bool& well_formed) {
+// Out of line on purpose: inlined into match_bytes' loop it crowds the loop's
+// registers, and every `?` and `*` pays for the bracket nobody wrote (measured).
+[[gnu::noinline]] bool match_byte_bracket(std::string_view pattern, size_t& pattern_at, char c,
+                                          bool& well_formed) {
+	const unsigned char subject = static_cast<unsigned char>(c);
 	size_t at = pattern_at + 1;
 	bool negated = false;
 	if (at < pattern.size() && (pattern[at] == '!' || pattern[at] == '^')) {
@@ -177,7 +159,7 @@ bool match_bracket(std::string_view pattern, size_t& pattern_at, char32_t c, boo
 			break;
 		first = false;
 
-		const bracket_element low = read_element<Utf8>(pattern, at, c);
+		const byte_element low = read_byte_element(pattern, at, subject);
 		if (!low.well_formed) {
 			well_formed = false;
 			return false;
@@ -195,7 +177,7 @@ bool match_bracket(std::string_view pattern, size_t& pattern_at, char32_t c, boo
 		// of this lookahead is for.
 		if (at + 1 < pattern.size() && pattern[at] == '-' && pattern[at + 1] != ']') {
 			size_t after = at + 1;
-			const bracket_element high = read_element<Utf8>(pattern, after, c);
+			const byte_element high = read_byte_element(pattern, after, subject);
 			if (!high.well_formed || high.is_class) {
 				well_formed = false;
 				return false;
@@ -214,34 +196,226 @@ bool match_bracket(std::string_view pattern, size_t& pattern_at, char32_t c, boo
 	return negated ? !matched : matched;
 }
 
-// Iterative backtracking match of `pattern` against text[0, end). Recursion on
-// `*` would be O(2^n) on pathological patterns and can blow the stack on input a
-// user can type; this remembers the last `*` and resumes there instead, which is
-// linear in practice.
+// Iterative backtracking match. Recursion on `*` would be O(2^n) on pathological
+// patterns and can blow the stack on input a user can type; this remembers the
+// last `*` and resumes there instead, which is linear in practice.
+[[gnu::always_inline]] inline bool match_bytes(std::string_view pattern, std::string_view text,
+                                              bool period_is_special) {
+	size_t p = 0, t = 0;
+	size_t star_p = std::string_view::npos, star_t = 0;
+
+	// A leading period must be matched explicitly, never by a wildcard.
+	if (period_is_special && !text.empty() && text[0] == '.') {
+		if (pattern.empty() || (pattern[0] != '.' && pattern[0] != '\\'))
+			return false;
+	}
+
+	while (t < text.size()) {
+		if (p < pattern.size()) {
+			const char pc = pattern[p];
+
+			if (pc == '\\' && p + 1 < pattern.size()) {
+				if (pattern[p + 1] == text[t]) {
+					p += 2;
+					++t;
+					continue;
+				}
+			} else if (pc == '?') {
+				++p;
+				++t;
+				continue;
+			} else if (pc == '[') {
+				size_t next = p;
+				bool well_formed = true;
+				const bool ok = match_byte_bracket(pattern, next, text[t], well_formed);
+				if (!well_formed) {
+					if (text[t] == '[') {  // literal '['
+						++p;
+						++t;
+						continue;
+					}
+				} else if (ok) {
+					p = next;
+					++t;
+					continue;
+				}
+			} else if (pc == '*') {
+				star_p = p++;
+				star_t = t;
+				continue;
+			} else if (pc == text[t]) {
+				++p;
+				++t;
+				continue;
+			}
+		}
+
+		// No match at this position: back up to the last '*' and let it swallow one
+		// more character.
+		if (star_p != std::string_view::npos) {
+			p = star_p + 1;
+			t = ++star_t;
+			continue;
+		}
+		return false;
+	}
+
+	// Trailing '*'s can match the empty string.
+	while (p < pattern.size() && pattern[p] == '*')
+		++p;
+	return p == pattern.size();
+}
+
+// ===========================================================================
+// The character matcher: the same grammar, a character at a time
+// ===========================================================================
+
+// What one character IS, for comparison: its code point when it has one, and
+// otherwise its bytes, packed above the codespace with their count so an invalid
+// byte matches only itself and never a code point. Two characters are the same
+// exactly when their bytes are.
+struct character {
+	char32_t value;
+	size_t length;
+};
+
+character read_character(std::string_view s, size_t at) {
+	const unsigned char lead = static_cast<unsigned char>(s[at]);
+	if (lead < 0x80)
+		return {lead, 1};
+	const grapheme::decoded d = grapheme::decode(s, at);
+	if (d.valid)
+		return {d.cp, d.length};
+	// An invalid byte, or an unfinished sequence that runs to the end.
+	const size_t length = grapheme::character_length(s, at);
+	char32_t packed = static_cast<char32_t>(length) << 24;
+	for (size_t i = 0; i < length; ++i)
+		packed |= static_cast<char32_t>(static_cast<unsigned char>(s[at + i])) << (16 - 8 * i);
+	return {packed, length};
+}
+
+struct char_element {
+	bool well_formed = true;
+	bool is_class = false;
+	bool matched = false;
+	char32_t value = 0;
+};
+
+// read_byte_element, reading the member - and the name inside `[.x.]` and
+// `[=x=]` - as one character: `[[.é.]]` is a collating symbol, not two bytes of
+// one, and `[\é]` escapes all of `é`.
+char_element read_char_element(std::string_view pattern, size_t& at, char32_t c) {
+	char_element e;
+
+	if (pattern[at] == '[' && at + 1 < pattern.size() &&
+	    (pattern[at + 1] == ':' || pattern[at + 1] == '.' || pattern[at + 1] == '=')) {
+		const char delimiter = pattern[at + 1];
+		const size_t body = at + 2;
+		const char closing[3] = {delimiter, ']', '\0'};
+		const size_t close = pattern.find(closing, body);
+		if (close == std::string_view::npos) {
+			e.well_formed = false;
+			return e;
+		}
+		const std::string_view name = pattern.substr(body, close - body);
+		if (delimiter == ':') {
+			e.is_class = true;
+			e.matched = in_class(name, c);
+		} else if (!name.empty() && read_character(name, 0).length == name.size()) {
+			e.value = read_character(name, 0).value;
+		} else {
+			e.well_formed = false;
+			return e;
+		}
+		at = close + 2;
+		return e;
+	}
+
+	if (pattern[at] == '\\' && at + 1 < pattern.size())
+		++at;
+	const character member = read_character(pattern, at);
+	e.value = member.value;
+	at += member.length;
+	return e;
+}
+
+// match_byte_bracket over characters. A range compares CODE POINTS: `[à-ÿ]`
+// holds `é`, as it does in zsh and bash under a UTF-8 locale. An invalid byte's
+// value lies above the codespace, so it falls in a range only between two
+// invalid bytes.
+bool match_char_bracket(std::string_view pattern, size_t& pattern_at, char32_t c,
+                        bool& well_formed) {
+	size_t at = pattern_at + 1;
+	bool negated = false;
+	if (at < pattern.size() && (pattern[at] == '!' || pattern[at] == '^')) {
+		negated = true;
+		++at;
+	}
+
+	bool matched = false;
+	bool first = true;
+	for (;;) {
+		if (at >= pattern.size()) {
+			well_formed = false;
+			return false;
+		}
+		if (pattern[at] == ']' && !first)
+			break;
+		first = false;
+
+		const char_element low = read_char_element(pattern, at, c);
+		if (!low.well_formed) {
+			well_formed = false;
+			return false;
+		}
+		if (low.is_class) {
+			matched = matched || low.matched;
+			continue;
+		}
+		if (at + 1 < pattern.size() && pattern[at] == '-' && pattern[at + 1] != ']') {
+			size_t after = at + 1;
+			const char_element high = read_char_element(pattern, after, c);
+			if (!high.well_formed || high.is_class) {
+				well_formed = false;
+				return false;
+			}
+			at = after;
+			if (c >= low.value && c <= high.value)
+				matched = true;
+			continue;
+		}
+		if (c == low.value)
+			matched = true;
+	}
+
+	well_formed = true;
+	pattern_at = at + 1;
+	return negated ? !matched : matched;
+}
+
+// match_bytes a character at a time, against text[0, end).
 //
 // `end` rather than a shorter view, because a character is judged against the
 // whole value: a trim that cut the view at a boundary would make the bytes before
 // the cut "the end of the input", and two invalid bytes there an unfinished
 // sequence - one character where the value has two.
-template <bool Utf8>
-bool match_here(std::string_view pattern, std::string_view text, size_t end,
-                bool period_is_special) {
+bool match_characters(std::string_view pattern, std::string_view text, size_t end,
+                      bool period_is_special) {
 	size_t p = 0, t = 0;
 	size_t star_p = std::string_view::npos, star_t = 0;
 
-	// A leading period must be matched explicitly, never by a wildcard.
 	if (period_is_special && end != 0 && text[0] == '.') {
 		if (pattern.empty() || (pattern[0] != '.' && pattern[0] != '\\'))
 			return false;
 	}
 
 	while (t < end) {
-		const character tc = read_character<Utf8>(text, t);
+		const character tc = read_character(text, t);
 		if (p < pattern.size()) {
 			const char pc = pattern[p];
 
 			if (pc == '\\' && p + 1 < pattern.size()) {
-				const character escaped = read_character<Utf8>(pattern, p + 1);
+				const character escaped = read_character(pattern, p + 1);
 				if (escaped.value == tc.value) {
 					p += 1 + escaped.length;
 					t += tc.length;
@@ -254,9 +428,9 @@ bool match_here(std::string_view pattern, std::string_view text, size_t end,
 			} else if (pc == '[') {
 				size_t next = p;
 				bool well_formed = true;
-				const bool ok = match_bracket<Utf8>(pattern, next, tc.value, well_formed);
+				const bool ok = match_char_bracket(pattern, next, tc.value, well_formed);
 				if (!well_formed) {
-					if (tc.value == '[') {  // literal '['
+					if (tc.value == '[') {
 						++p;
 						++t;
 						continue;
@@ -271,7 +445,7 @@ bool match_here(std::string_view pattern, std::string_view text, size_t end,
 				star_t = t;
 				continue;
 			} else {
-				const character literal = read_character<Utf8>(pattern, p);
+				const character literal = read_character(pattern, p);
 				if (literal.value == tc.value) {
 					p += literal.length;
 					t += tc.length;
@@ -280,27 +454,53 @@ bool match_here(std::string_view pattern, std::string_view text, size_t end,
 			}
 		}
 
-		// No match at this position: back up to the last '*' and let it swallow one
-		// more character.
 		if (star_p != std::string_view::npos) {
 			p = star_p + 1;
-			star_t += read_character<Utf8>(text, star_t).length;
+			star_t += read_character(text, star_t).length;
 			t = star_t;
 			continue;
 		}
 		return false;
 	}
 
-	// Trailing '*'s can match the empty string.
 	while (p < pattern.size() && pattern[p] == '*')
 		++p;
 	return p == pattern.size();
 }
 
-// The fast-path test: true when neither string has a byte a decode could change.
+// ===========================================================================
+
+// True when no byte of `s` is above 0x7F: the fast path's whole test. Words, not
+// bytes, even for a short string - two overlapping loads cover any length from 2
+// to 16 - because it runs on every call, and most patterns and most names are
+// shorter than the eight bytes a word loop would want before it starts paying.
+bool is_ascii(std::string_view s) noexcept {
+	const char* const d = s.data();
+	const size_t n = s.size();
+	if (n >= 8) {
+		std::uint64_t a, b;
+		for (size_t i = 0; i + 8 < n; i += 8) {
+			__builtin_memcpy(&a, d + i, 8);
+			if (a & 0x8080808080808080ull)
+				return false;
+		}
+		__builtin_memcpy(&b, d + n - 8, 8);
+		return (b & 0x8080808080808080ull) == 0;
+	}
+	if (n >= 4) {
+		std::uint32_t a, b;
+		__builtin_memcpy(&a, d, 4);
+		__builtin_memcpy(&b, d + n - 4, 4);
+		return ((a | b) & 0x80808080u) == 0;
+	}
+	unsigned char any = 0;
+	for (size_t i = 0; i < n; ++i)
+		any |= static_cast<unsigned char>(d[i]);
+	return any < 0x80;
+}
+
 bool both_ascii(std::string_view pattern, std::string_view text) noexcept {
-	return grapheme::ascii_prefix(pattern) == pattern.size() &&
-	       grapheme::ascii_prefix(text) == text.size();
+	return is_ascii(pattern) && is_ascii(text);
 }
 
 } // namespace
@@ -308,8 +508,19 @@ bool both_ascii(std::string_view pattern, std::string_view text) noexcept {
 bool pattern_match(std::string_view pattern, std::string_view text,
                    bool period_is_special) noexcept {
 	if (both_ascii(pattern, text))
-		return match_here<false>(pattern, text, text.size(), period_is_special);
-	return match_here<true>(pattern, text, text.size(), period_is_special);
+		return match_bytes(pattern, text, period_is_special);
+	return match_characters(pattern, text, text.size(), period_is_special);
+}
+
+prepared_pattern prepare_pattern(std::string_view pattern) noexcept {
+	return {pattern, is_ascii(pattern)};
+}
+
+bool pattern_match(const prepared_pattern& pattern, std::string_view text,
+                   bool period_is_special) noexcept {
+	if (pattern.ascii && is_ascii(text))
+		return match_bytes(pattern.text, text, period_is_special);
+	return match_characters(pattern.text, text, text.size(), period_is_special);
 }
 
 bool has_pattern_characters(std::string_view text) noexcept {
@@ -361,18 +572,17 @@ bool is_pattern(std::string_view word) noexcept {
 		// is a question about bracket grammar - `[]a]` holds a literal `]`, and the
 		// `]` inside `[[:alpha:]]` terminates the class rather than the expression -
 		// and a second opinion about that grammar is exactly what #23 exists to
-		// prevent. The subject cannot change the answer: match_bracket reads it
-		// only to decide whether the expression MATCHED. The character-reading
-		// instantiation, because that is the grammar a non-ASCII word is matched
-		// with - `[[.é.]]` is one collating symbol, not two bytes of one - and on
-		// ASCII the two read identically.
+		// prevent. The subject cannot change the answer: the bracket reads it only
+		// to decide whether the expression MATCHED. The character reading, because
+		// that is the grammar a non-ASCII word is matched with - `[[.é.]]` closes -
+		// and on ASCII the two read identically.
 		//
 		// Every `[` is tried, not just the first, because the matcher re-reads from
 		// the byte after one that opened nothing: `[[:alpha:]` is a literal `[`
 		// followed by a character class, and so is a pattern after all.
 		size_t past = i;
 		bool well_formed = true;
-		std::ignore = match_bracket<true>(word, past, 0, well_formed);
+		std::ignore = match_char_bracket(word, past, 0, well_formed);
 		if (well_formed)
 			return true;
 	}
@@ -383,7 +593,7 @@ size_t remove_pattern_escapes(std::string_view pattern, char* out) noexcept {
 	size_t written = 0;
 	for (size_t i = 0; i < pattern.size(); ++i) {
 		// The escaped byte is kept and the backslash is not - and a backslash with
-		// nothing after it is kept, exactly as match_here reads it: that branch
+		// nothing after it is kept, exactly as match_bytes reads it: that branch
 		// tests `p + 1 < pattern.size()` too, so a trailing one compares as data.
 		// An escaped multibyte character loses only its backslash: the bytes after
 		// its first are copied by the iterations that follow.
@@ -404,7 +614,7 @@ size_t match_prefix(std::string_view pattern, std::string_view text, bool longes
 	if (both_ascii(pattern, text)) {
 		for (size_t n = 0; n <= text.size(); ++n) {
 			const size_t len = longest ? text.size() - n : n;
-			if (match_here<false>(pattern, text, len, false))
+			if (match_bytes(pattern, text.substr(0, len), false))
 				return len;
 		}
 		return no_match;
@@ -412,7 +622,7 @@ size_t match_prefix(std::string_view pattern, std::string_view text, bool longes
 
 	size_t len = longest ? text.size() : 0;
 	for (;;) {
-		if (match_here<true>(pattern, text, len, false))
+		if (match_characters(pattern, text, len, false))
 			return len;
 		if (longest) {
 			if (len == 0)
@@ -430,8 +640,7 @@ size_t match_suffix(std::string_view pattern, std::string_view text, bool longes
 	if (both_ascii(pattern, text)) {
 		for (size_t n = 0; n <= text.size(); ++n) {
 			const size_t len = longest ? text.size() - n : n;
-			const std::string_view tail = text.substr(text.size() - len);
-			if (match_here<false>(pattern, tail, tail.size(), false))
+			if (match_bytes(pattern, text.substr(text.size() - len), false))
 				return len;
 		}
 		return no_match;
@@ -442,7 +651,7 @@ size_t match_suffix(std::string_view pattern, std::string_view text, bool longes
 	size_t start = longest ? 0 : text.size();
 	for (;;) {
 		const std::string_view tail = text.substr(start);
-		if (match_here<true>(pattern, tail, tail.size(), false))
+		if (match_characters(pattern, tail, tail.size(), false))
 			return tail.size();
 		if (longest) {
 			if (start == text.size())
