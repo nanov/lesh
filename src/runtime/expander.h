@@ -12,6 +12,15 @@
 
 namespace lesh::runtime {
 
+// Which occurrences ${x/pat/rep} replaces (#240).
+enum class replace_kind : uint8_t {
+	first,   // ${x/pat/rep}
+	all,     // ${x//pat/rep}
+	prefix,  // ${x/#pat/rep}
+	suffix,  // ${x/%pat/rep}
+	whole,   // ${x/#%pat/rep}  ${x:/pat/rep}  - zsh only
+};
+
 // Word expansion. See issue #11.
 //
 // The expander is a pure function of (word node, shell state) producing zero or
@@ -420,6 +429,17 @@ private:
 	[[nodiscard]] bool slice_arguments(const substring_bounds& b, size_t& first,
 	                                   size_t& last) noexcept;
 	void report_substring_order(int64_t end, int64_t start) noexcept;
+
+	// `${x/pat/rep}` and its forms (#240), on one parameter - `found` and `value`
+	// are its lookup - or on each positional one. `nothing` is set for a
+	// "${@/a/b}" with no parameters, which is zero fields rather than an empty one.
+	[[nodiscard]] expansion_status expand_replacement(std::string_view name, bool found,
+	                                                  std::string_view value,
+	                                                  std::string_view pattern,
+	                                                  std::string_view replacement,
+	                                                  replace_kind kind, expand_context ctx,
+	                                                  arena_array<std::string_view>& out,
+	                                                  bool& nothing) noexcept;
 
 	// How deep expansion may nest.
 	//

@@ -88,8 +88,7 @@ a "delimiter" when it may be several characters — separator is the POSIX word.
 
 **Parameter expansion** _[floor]_:
 The `${...}` family, including the bare `$name` form. An operator lesh does not
-implement (`${x/a/b}`, `${x^^}`, `${!x}`) is a fatal "bad substitution", never a
-value.
+implement (`${x^^}`, `${!x}`) is a fatal "bad substitution", never a value.
 
 **Substring expansion** _[curated]_:
 `${x:offset}` and `${x:offset:length}`, counted in characters as `${#x}` counts
@@ -98,6 +97,18 @@ and bash differ: a negative offset clamps to the start, a negative length counts
 from the end, and a letter right after the colon (`${x:a}`, a zsh modifier) is
 refused. `${x:-2}` is still the default-value operator; `${x: -2}` is the
 substring.
+
+**Pattern substitution** _[curated]_:
+`${x/pat/rep}` (first match), `${x//pat/rep}` (every match), `${x/#pat/rep}` and
+`${x/%pat/rep}` (anchored at the start or the end), and zsh's `${x/#%pat/rep}` and
+`${x:/pat/rep}` (the whole value). The longest match at the leftmost position
+wins and the replacement is never rescanned; matching is by **character**, as for
+the trims. Follows zsh where it and bash differ: `&` in the replacement is an
+ordinary byte, an empty pattern matches before every character, an unset
+parameter is substituted into as empty, `//#` and `//%` anchor, and `"${*/a/b}"`
+substitutes once into the joined value while `"${@/a/b}"` and unquoted
+`${*/a/b}` substitute per parameter. Follows bash in reading a QUOTED `/` as part
+of the pattern, and lesh's own rules in splitting an unquoted result (#240).
 
 **Command substitution** _[floor]_:
 `$(...)` — replacing a command with its standard output, trailing newlines removed.

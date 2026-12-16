@@ -1712,9 +1712,9 @@ TEST_F(SubstringTest, AnUnsupportedModifierIsABadSubstitution) {
 	params.vars["y"] = "x";
 	params.args = {"a"};
 	for (const char* form :
-	     {"${x/b/X}", "${x//b/X}", "${x^^}", "${x^}", "${x,,}", "${x,}", "${x~}",
+	     {"${x^^}", "${x^}", "${x,,}", "${x,}", "${x~}",
 	      "${x@Q}", "${!y}", "${x!}", "${x.y}", "${x;}", "${x }", "${ x}", "${=x}",
-	      "${(U)x}", "${#x:1}", "${a[1]}", "${1a}", "${}", "${x*}", "${@/a/b}"}) {
+	      "${(U)x}", "${#x:1}", "${a[1]}", "${1a}", "${}", "${x*}"}) {
 		const std::string src = std::string("echo ") + form;
 		EXPECT_TRUE(refused(src)) << form;
 	}
@@ -1727,4 +1727,238 @@ TEST_F(SubstringTest, TheOperatorsAroundItAreUntouched) {
 	          (fields_t{"echo", "2:2", "abcdef", "abcdef", "abcdef"}));
 	EXPECT_EQ(e("echo ${#:-y} ${#x} ${x#a} ${x%f} ${10-ten}"),
 	          (fields_t{"echo", "2", "6", "bcdef", "abcde", "ten"}));
+}
+
+// --- pattern substitution: ${x/pat/rep} and its anchored forms (#240) --------
+//
+// Every expectation was measured against zsh 5.9 and bash 5.3 on macOS. Where
+// they differ the test names the shell lesh follows - zsh, unless the comment
+// says why not.
+
+namespace {
+
+class PatternSubstitutionTest : public SubstringTest {};
+
+} // namespace
+
+TEST_F(PatternSubstitutionTest, FirstAllAndAnchored) {
+	params.vars["x"] = "hello";
+	EXPECT_EQ(e("echo ${x/l/L}"), (fields_t{"echo", "heLlo"}));
+	EXPECT_EQ(e("echo ${x//l/L}"), (fields_t{"echo", "heLLo"}));
+	EXPECT_EQ(e("echo ${x/#h/H}"), (fields_t{"echo", "Hello"}));
+	EXPECT_EQ(e("echo ${x/#e/E}"), (fields_t{"echo", "hello"}));
+	EXPECT_EQ(e("echo ${x/%o/O}"), (fields_t{"echo", "hellO"}));
+	EXPECT_EQ(e("echo ${x/%l/L}"), (fields_t{"echo", "hello"}));
+	EXPECT_EQ(e("echo ${x//l/LL}"), (fields_t{"echo", "heLLLLo"}));
+	EXPECT_EQ(e("echo ${x/z/Z}"), (fields_t{"echo", "hello"}));
+	params.vars["a"] = "aaa";
+	EXPECT_EQ(e("echo ${a//a/aa}"), (fields_t{"echo", "aaaaaa"})) << "no rescan of the replacement";
+	EXPECT_EQ(e("echo ${a//aa/b}"), (fields_t{"echo", "ba"}));
+	params.vars["c"] = "abcabc";
+	EXPECT_EQ(e("echo ${c/%c/X} ${c/#abc/X}"), (fields_t{"echo", "abcabX", "Xabc"}));
+}
+
+TEST_F(PatternSubstitutionTest, AnOmittedOrEmptyReplacementDeletes) {
+	params.vars["x"] = "hello";
+	EXPECT_EQ(e("echo ${x/l} ${x//l} ${x/l/} ${x/lo/}"),
+	          (fields_t{"echo", "helo", "heo", "helo", "hel"}));
+	EXPECT_EQ(e("echo ${x/} ${x//} ${x/#} ${x/%}"),
+	          (fields_t{"echo", "hello", "hello", "hello", "hello"}));
+	params.vars["s"] = "x";
+	EXPECT_EQ(e("echo \"${s/#x/}\""), (fields_t{"echo", ""}));
+}
+
+TEST_F(PatternSubstitutionTest, TheMatchIsTheLongestAtTheLeftmostPosition) {
+	params.vars["x"] = "hello";
+	EXPECT_EQ(e("echo ${x/l*/X} ${x//l*/X} ${x/e*l/X} ${x//*l/X}"),
+	          (fields_t{"echo", "heX", "heX", "hXo", "Xo"}));
+	EXPECT_EQ(e("echo ${x//?/.} ${x//l?/X} ${x//[el]*/X} ${x/h*o/X}"),
+	          (fields_t{"echo", ".....", "heXo", "hX", "X"}));
+	params.vars["c"] = "abcabc";
+	EXPECT_EQ(e("echo ${c/a*b/X} ${c//a*c/X} ${c//b?/X} ${c//[ab]/.} ${c//[!a]/.}"),
+	          (fields_t{"echo", "Xc", "X", "aXaX", "..c..c", "a..a.."}));
+	params.vars["abab"] = "abab";
+	EXPECT_EQ(e("echo ${abab/%b*/X} ${abab/#*b/X} ${abab/%a*/X}"),
+	          (fields_t{"echo", "aX", "X", "X"}));
+	params.vars["y"] = "abc";
+	EXPECT_EQ(e("echo ${y//*/X} ${y//c*/X} ${y//*c/X} ${y//[a-b]/}"),
+	          (fields_t{"echo", "X", "abX", "X", "c"}));
+}
+
+TEST_F(PatternSubstitutionTest, AnEmptyPatternMatchesBeforeEachCharacter) {
+	// zsh. bash substitutes nothing for an empty pattern.
+	params.vars["x"] = "abc";
+	params.vars["empty"] = "";
+	EXPECT_EQ(e("echo ${x///X}"), (fields_t{"echo", "XaXbXc"})) << "never at the very end";
+	EXPECT_EQ(e("echo ${x/$empty/X}"), (fields_t{"echo", "Xabc"}));
+	EXPECT_EQ(e("echo ${x//$empty/X}"), (fields_t{"echo", "XaXbXc"}));
+	EXPECT_EQ(e("echo ${x/\"\"/X}"), (fields_t{"echo", "Xabc"}));
+	EXPECT_EQ(e("echo ${x/#/X} ${x/%/X}"), (fields_t{"echo", "Xabc", "abcX"}));
+	EXPECT_EQ(e("echo ${empty///X} ${empty//*/X} ${empty/#/X} ${empty/%/X}"),
+	          (fields_t{"echo", "X", "X", "X", "X"}));
+}
+
+TEST_F(PatternSubstitutionTest, ZshAnchorsAfterTheDoubledSlashAndAnchorsBothEnds) {
+	// zsh reads `#`, `%` and `#%` after `//` as anchors too; bash reads them as
+	// part of the pattern. `#%` and `${x:/pat/rep}` match the whole value (zsh;
+	// bash has neither).
+	params.vars["x"] = "abab";
+	EXPECT_EQ(e("echo ${x//#a/X} ${x//%b/X}"), (fields_t{"echo", "Xbab", "abaX"}));
+	params.vars["h"] = "a#b";
+	EXPECT_EQ(e("echo ${h//#/X}"), (fields_t{"echo", "Xa#b"}));
+	params.vars["y"] = "abc";
+	EXPECT_EQ(e("echo ${y/#%abc/X} ${y/#%b/X} ${y//#%abc/X} ${y/#%/X}"),
+	          (fields_t{"echo", "X", "abc", "X", "abc"}));
+	EXPECT_EQ(e("echo ${y:/abc/X} ${y:/b/X} ${y:/a*/X}"), (fields_t{"echo", "X", "abc", "X"}));
+	params.vars["empty"] = "";
+	EXPECT_EQ(e("echo ${empty/#%/X}"), (fields_t{"echo", "X"}));
+	// Only the FIRST byte after the operator can be an anchor - both shells.
+	params.vars["p"] = "a%c";
+	EXPECT_EQ(e("echo ${p/%#c/X} ${p/'%'c/X}"), (fields_t{"echo", "a%c", "aX"}));
+	params.vars["q"] = "#c";
+	EXPECT_EQ(e("echo ${q/#\\#/X} ${q/'#'/X}"), (fields_t{"echo", "Xc", "Xc"}));
+}
+
+TEST_F(PatternSubstitutionTest, TheSeparatorIsTheFirstUnquotedSlash) {
+	params.vars["x"] = "a/b/c";
+	EXPECT_EQ(e("echo ${x//\\//X} ${x/\\//}"), (fields_t{"echo", "aXbXc", "ab/c"}));
+	// bash. zsh splits at a quoted slash too, which leaves an unterminated quote
+	// in the pattern - lesh's lexer has already balanced it.
+	EXPECT_EQ(e("echo ${x//'/'/X} ${x//\"/\"/X}"), (fields_t{"echo", "aXbXc", "aXbXc"}));
+	// A bracket does not hide a slash, in either shell: the pattern is `[`.
+	params.vars["b"] = "a[/]c";
+	EXPECT_EQ(e("echo ${b/[/]/X}"), (fields_t{"echo", "a]/X/]c"}));
+	params.vars["y"] = "abc";
+	EXPECT_EQ(e("echo ${y/b/a/b} ${y/b//} ${y/b/\\/}"), (fields_t{"echo", "aa/bc", "a/c", "a/c"}));
+	EXPECT_EQ(e("echo ${y/${y:1:1}/E} ${y/${y:2}/X}"), (fields_t{"echo", "aEc", "abX"}))
+		<< "a slash inside a nested expansion is the nested one's";
+	params.vars["br"] = "a}c";
+	EXPECT_EQ(e("echo ${br/\\}/X} ${y/b/\\}} ${y/b/\"}\"}"), (fields_t{"echo", "aXc", "a}c", "a}c"}));
+}
+
+TEST_F(PatternSubstitutionTest, QuotedPatternCharactersAreLiteral) {
+	params.vars["s"] = "a*b";
+	EXPECT_EQ(e("echo ${s/'*'/X} ${s/\\*/X} \"${s/\"*\"/X}\""),
+	          (fields_t{"echo", "aXb", "aXb", "aXb"}));
+	params.vars["x"] = "abc";
+	params.vars["p"] = "b*";
+	// An unquoted expansion in the pattern is a pattern, as it is for ${x#pat}
+	// (POSIX, bash and zsh under `emulate sh`; native zsh has GLOB_SUBST off).
+	EXPECT_EQ(e("echo ${x/$p/X} ${x/\"$p\"/X}"), (fields_t{"echo", "aX", "abc"}));
+	params.vars["t"] = "ab*c";
+	EXPECT_EQ(e("echo ${t/\"$p\"/X}"), (fields_t{"echo", "aXc"}));
+	params.vars["bs"] = "a\\b";
+	EXPECT_EQ(e("echo ${bs/\\\\/X} ${bs/'\\'/X}"), (fields_t{"echo", "aXb", "aXb"}));
+	params.vars["q"] = "a?c";
+	EXPECT_EQ(e("echo ${q/\"?\"/X} ${x/?/X}"), (fields_t{"echo", "aXc", "Xbc"}));
+	params.vars["u"] = "a[c";
+	EXPECT_EQ(e("echo ${u/[/X} ${u/[c/X} ${x/[/X}"), (fields_t{"echo", "aXc", "aX", "abc"}))
+		<< "an unclosed bracket is literal, as everywhere else in lesh (bash; zsh: bad pattern)";
+}
+
+TEST_F(PatternSubstitutionTest, TheReplacementIsAWordAndAmpersandIsLiteral) {
+	params.vars["x"] = "abc";
+	// `&` is the matched text in bash 5.2+ (patsub_replacement); zsh has no such
+	// thing, and lesh follows zsh.
+	EXPECT_EQ(e("echo ${x/b/&} ${x/b/\\&} ${x/b/\"&\"} ${x/b*/[&]}"),
+	          (fields_t{"echo", "a&c", "a&c", "a&c", "a[&]"}));
+	EXPECT_EQ(e("echo ${x//?/&&}"), (fields_t{"echo", "&&&&&&"}));
+	EXPECT_EQ(e("echo ${x/b/'q'} ${x/b/\\a} ${x/b/\\\\} ${x/b/\\$}"),
+	          (fields_t{"echo", "aqc", "aac", "a\\c", "a$c"}));
+	EXPECT_EQ(e("echo ${x/b/${x}} ${x/b/$nothing}"), (fields_t{"echo", "aabcc", "ac"}));
+	params.vars["h"] = "hello";
+	EXPECT_EQ(e("echo ${h/l/${h/e/E}}"), (fields_t{"echo", "hehEllolo"}));
+	params.vars["r"] = "[$r&]";
+	EXPECT_EQ(e("echo \"${x/b/$r}\""), (fields_t{"echo", "a[$r&]c"}));
+	// Inside double quotes the replacement reads as `${x-word}` does there: a
+	// single quote is a byte and `\/` keeps its backslash (zsh; bash removes both).
+	EXPECT_EQ(e("echo \"${x/b/'q'}\" \"${x/b/\\/}\" \"${x/b/\\x}\" \"${x/b/\\}}\""),
+	          (fields_t{"echo", "a'q'c", "a\\/c", "a\\xc", "a}c"}));
+}
+
+TEST_F(PatternSubstitutionTest, ATildeInTheReplacementIsAHome) {
+	params.vars["x"] = "abc";
+	EXPECT_EQ(e("echo ${x/b/~} ${x/a/~}"), (fields_t{"echo", "a/home/testerc", "/home/testerbc"}));
+	EXPECT_EQ(e("echo \"${x/b/~}\""), (fields_t{"echo", "a~c"})) << "zsh; bash expands it";
+}
+
+TEST_F(PatternSubstitutionTest, TheResultIsSplitUnquotedAndKeptWholeQuoted) {
+	// lesh splits an unquoted result as it does every other expansion's - bash's
+	// reading; zsh does not split at all.
+	params.vars["x"] = "abc";
+	EXPECT_EQ(e("echo ${x/b/ }"), (fields_t{"echo", "a", "c"}));
+	EXPECT_EQ(e("echo ${x/b/\"1 2\"}"), (fields_t{"echo", "a1", "2c"}));
+	EXPECT_EQ(e("echo \"${x/b/1 2}\""), (fields_t{"echo", "a1 2c"}));
+	params.vars["s"] = "a b c";
+	EXPECT_EQ(e("echo ${s// /_}"), (fields_t{"echo", "a_b_c"}));
+	EXPECT_EQ(e("echo [${s/b/}]"), (fields_t{"echo", "[a", "c]"}));
+}
+
+TEST_F(PatternSubstitutionTest, AnUnsetParameterIsEmpty) {
+	// zsh substitutes into the empty string; bash substitutes nothing at all.
+	EXPECT_EQ(e("echo \"${u/a/b}\""), (fields_t{"echo", ""}));
+	EXPECT_EQ(e("echo ${u/a/b}"), (fields_t{"echo"}));
+	EXPECT_EQ(e("echo ${u/#/b} ${u//*/b} ${u/%/b}"), (fields_t{"echo", "b", "b", "b"}));
+}
+
+TEST_F(PatternSubstitutionTest, CharactersNotBytes) {
+	params.vars["m"] = "h\xC3\xA9llo";  // héllo
+	EXPECT_EQ(e("echo ${m//?/.}"), (fields_t{"echo", "....."}));
+	EXPECT_EQ(e("echo ${m/\xC3\xA9/e}"), (fields_t{"echo", "hello"}));
+	EXPECT_EQ(e("echo ${m/h?/X}"), (fields_t{"echo", "Xllo"}));
+	EXPECT_EQ(e("echo ${m//[\xC3\xA0-\xC3\xBF]/X}"), (fields_t{"echo", "hXllo"}));
+	EXPECT_EQ(e("echo ${m//l/\xC5\x82}"), (fields_t{"echo", "h\xC3\xA9\xC5\x82\xC5\x82o"}));
+	params.vars["j"] = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E";  // 日本語
+	EXPECT_EQ(e("echo ${j//\xE6\x9C\xAC/X}"), (fields_t{"echo", "\xE6\x97\xA5X\xE8\xAA\x9E"}));
+	EXPECT_EQ(e("echo ${j/#?/X}"), (fields_t{"echo", "X\xE6\x9C\xAC\xE8\xAA\x9E"}));
+	EXPECT_EQ(e("echo ${j/%?/X}"), (fields_t{"echo", "\xE6\x97\xA5\xE6\x9C\xAC" "X"}));
+	EXPECT_EQ(e("echo ${j//[\xE6\x9C\xAC\xE8\xAA\x9E]/X}"), (fields_t{"echo", "\xE6\x97\xA5XX"}));
+	EXPECT_EQ(e("echo ${j///.}"), (fields_t{"echo", ".\xE6\x97\xA5.\xE6\x9C\xAC.\xE8\xAA\x9E"}));
+	params.vars["bad"] = "a\xE9" "b";
+	EXPECT_EQ(e("echo ${bad//?/.} ${bad/a?/X}"), (fields_t{"echo", "...", "Xb"}));
+	params.vars["tail"] = "ab\xE3\x81";
+	// An unfinished sequence at the end is ONE character, #238's rule for every
+	// caller of the matcher. zsh counts it as one for ${#x} but lets `?` take its
+	// bytes one at a time, so it and bash print `....` here.
+	EXPECT_EQ(e("echo ${tail//?/.}"), (fields_t{"echo", "..."}));
+}
+
+TEST_F(PatternSubstitutionTest, EachPositionalParameterOnItsOwn) {
+	params.args = {"ab", "cb", "d b"};
+	EXPECT_EQ(e("printf \"${@/b/X}\""), (fields_t{"printf", "aX", "cX", "d X"}));
+	EXPECT_EQ(e("printf ${@/b/X}"), (fields_t{"printf", "aX", "cX", "d", "X"}));
+	EXPECT_EQ(e("printf ${*/b/X}"), (fields_t{"printf", "aX", "cX", "d", "X"}));
+	EXPECT_EQ(e("printf \"${*//b/X}\""), (fields_t{"printf", "aX cX d X"}));
+	EXPECT_EQ(e("printf \"x${@/b/X}y\""), (fields_t{"printf", "xaX", "cX", "d Xy"}));
+	// "${*...}" is ONE value, and zsh substitutes into it after joining; bash
+	// substitutes each parameter first. lesh follows zsh, as ${*#pat} already did.
+	EXPECT_EQ(e("printf \"${*/b/X}\""), (fields_t{"printf", "aX cb d b"}));
+	EXPECT_EQ(e("printf \"${*/%b/X}\""), (fields_t{"printf", "ab cb d X"}));
+	EXPECT_EQ(e("printf \"${*/#a/X}\""), (fields_t{"printf", "Xb cb d b"}));
+	params.args = {"ab", "", "cb"};
+	EXPECT_EQ(e("printf \"${@/b/X}\""), (fields_t{"printf", "aX", "", "cX"}));
+	EXPECT_EQ(e("printf \"${@/#/X}\""), (fields_t{"printf", "Xab", "X", "Xcb"}));
+	params.args = {};
+	EXPECT_EQ(e("printf \"${@/b/X}\" z"), (fields_t{"printf", "z"}));
+	params.args = {"ab", "cb"};
+	params.separators = "-";
+	EXPECT_EQ(e("printf \"${*/b/X}\""), (fields_t{"printf", "aX-cb"}));
+	params.args = {"abc"};
+	params.separators = " \t\n";
+	EXPECT_EQ(e("echo ${1/b/X}"), (fields_t{"echo", "aXc"}));
+	EXPECT_EQ(e("printf \"${@/b/1 2}\""), (fields_t{"printf", "a1 2c"}));
+	EXPECT_EQ(e("printf ${@/b/1 2}"), (fields_t{"printf", "a1", "2c"}));
+}
+
+TEST_F(PatternSubstitutionTest, AssignmentsJoinWhatTheyCannotKeepApart) {
+	params.args = {"ab", "cb", "d b"};
+	// zsh: `y=${*/...}` and `y="${@/...}"` substitute each parameter, while
+	// `y="${*/...}"` substitutes into the joined value.
+	EXPECT_EQ(value("${*/b/X}", value_context::assignment), "aX cX d X");
+	EXPECT_EQ(value("${@/b/X}", value_context::assignment), "aX cX d X");
+	EXPECT_EQ(value("\"${@/b/X}\"", value_context::assignment), "aX cX d X");
+	EXPECT_EQ(value("\"${*/b/X}\"", value_context::assignment), "aX cb d b");
+	params.vars["x"] = "abc";
+	EXPECT_EQ(value("${x/b/'q'}", value_context::assignment), "aqc");
+	EXPECT_EQ(value("${x/b/~}", value_context::assignment), "a/home/testerc");
 }

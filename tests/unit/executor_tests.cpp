@@ -2055,9 +2055,36 @@ TEST_F(ExecutorTest, SubstringSlicesTheScriptsArguments) {
 
 TEST_F(ExecutorTest, ASubstringThatCannotBeTakenIsFatal) {
 	EXPECT_EQ(run("x=abc; echo ${x:1:-9}; exit 42"), 2);
-	EXPECT_EQ(run("x=abc; echo ${x/b/c}; exit 42"), 2) << "an unsupported modifier";
+	EXPECT_EQ(run("x=abc; echo ${x^^}; exit 42"), 2) << "an unsupported modifier";
 	EXPECT_EQ(run("x=abc; echo ${x:}; exit 42"), 2);
 	EXPECT_EQ(run("set -u; echo ${unset:1}; exit 42"), 2);
 	EXPECT_EQ(run("set -u; x=abc; echo ${x:1+unset}; exit 42"), 2);
 	EXPECT_EQ(run("x=abc; echo ${x:1:1} > /dev/null; exit 42"), 42) << "the control";
+}
+
+// ${x/pat/rep} (#240), end to end: the positional parameters per element, the
+// unquoted result split and globbed, and `set -u`.
+TEST_F(ExecutorTest, PatternSubstitutionRunsEndToEnd) {
+	EXPECT_EQ(capture("set -- ab cb 'd b'; printf '<%s>' \"${@/b/X}\"; echo"),
+	          "<aX><cX><d X>\n");
+	EXPECT_EQ(capture("set -- ab cb 'd b'; printf '<%s>' ${@/b/X}; echo"),
+	          "<aX><cX><d><X>\n");
+	EXPECT_EQ(capture("set -- ab cb 'd b'; printf '<%s>' \"${*/b/X}\"; echo"),
+	          "<aX cb d b>\n");
+	EXPECT_EQ(capture("set -- ab cb 'd b'; y=${*/b/X}; z=\"${*/b/X}\"; echo \"$y|$z\""),
+	          "aX cX d X|aX cb d b\n");
+	EXPECT_EQ(capture("x=hello; y=${x//l/L}; echo \"$y ${x/#h/H} ${x/%o/O} ${x//?/.}\""),
+	          "heLLo Hello hellO .....\n");
+	EXPECT_EQ(capture("x=abc; case aXc in ${x/b/X}) echo hit;; *) echo miss;; esac"), "hit\n");
+	EXPECT_EQ(capture("x=/a/b/c; IFS=/; set -- ${x#/}; IFS=' '; echo \"$# ${x//\\//:}\""),
+	          "3 :a:b:c\n");
+	EXPECT_EQ(capture("x=abc; echo ${x/$(echo b)/$(echo /)}"), "a/c\n");
+	// The unquoted result is a pattern like any value's; the quoted one is not.
+	EXPECT_EQ(capture("x='/d?v'; echo ${x/d/d} \"${x/d/d}\""), "/dev /d?v\n");
+}
+
+TEST_F(ExecutorTest, PatternSubstitutionOfAnUnsetParameterUnderSetU) {
+	EXPECT_EQ(run("set -u; echo \"${unset/a/b}\"; exit 42"), 2);
+	EXPECT_EQ(run("set -u; echo \"${unset/#/b}\"; exit 42"), 2);
+	EXPECT_EQ(run("set -u; x=; echo \"${x/#/b}\" > /dev/null; exit 42"), 42) << "set but empty";
 }
