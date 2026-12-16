@@ -22,3 +22,9 @@ target_link_libraries(lesh_bench PRIVATE lesh_ui lesh_runtime lesh_syntax lesh_f
 # write under `.git` to the cache hearing it (#247). Release numbers only.
 add_executable(lesh_git_prompt_bench git_prompt_bench.cpp)
 target_link_libraries(lesh_git_prompt_bench PRIVATE lesh_leshnici)
+
+# The directory cache's consumers, uncached and cached: the highlighter's
+# exists-check and Tab over the real `$PATH`, and Tab in a directory (#249).
+# Release numbers only.
+add_executable(lesh_completion_bench completion_bench.cpp)
+target_link_libraries(lesh_completion_bench PRIVATE lesh_ui)
