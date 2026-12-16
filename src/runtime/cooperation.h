@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstddef>
+#include <span>
+
 #include <sys/types.h>
 
 namespace lesh::runtime {
@@ -96,14 +99,33 @@ public:
 	// it must not do is return to a caller whose read would then block.
 	virtual void await_readable(int fd) noexcept = 0;
 
-	// THE TIMED WAIT (#179).
+	// THE TIMED WAIT (#179), AND SINCE #217 THE TIMED WAIT THAT A DESCRIPTOR MAY
+	// END EARLY.
 	//
-	// "I have nothing to do for `ms` milliseconds; whoever is hosting me may use
-	// the thread until then." `tail -f`'s poll interval is the first caller: it
-	// stats its files, finds nothing new, and says this before it looks again.
+	// "I have nothing to do for `ms` milliseconds, or until one of these
+	// descriptors has something to say; whoever is hosting me may use the thread
+	// until then." `tail -f` is the caller: polling, it stats its files, finds
+	// nothing new, and says this with no descriptors before it looks again;
+	// watching, it says it with its `file_watch` descriptor (and its standard
+	// output, when that is a pipe whose reader may go) and a deadline only if
+	// `--pid` or a name's periodic re-check needs one.
 	//
-	// THE NO-OP IMPLEMENTATION IS `::poll(nullptr, 0, ms)`, so a script, `lesh -c`,
-	// a unit test and every forked child sleep on their own stack exactly as an
+	// `ms < 0` IS NO DEADLINE, as it is to `poll`: the wait then ends only on a
+	// descriptor or a signal.
+	//
+	// "HAS SOMETHING TO SAY" IS `await_readable`'s READINESS: POLLIN, a hangup, an
+	// error, or a descriptor that is not open - anything that is not a definite
+	// "nothing there yet". A pipe's WRITE end is never readable while its reader
+	// lives and reports a hangup once it has gone, which is how `tail` hears
+	// `head` leave without a wake per interval. A negative entry is skipped.
+	//
+	// AT MOST `kMaxWakeDescriptors`: a watch and an output are what the one
+	// caller has, and the interactive host keeps the set in a fixed-size table
+	// because the verb is `noexcept` with nothing to reserve in. More is an
+	// assertion there, and the extra descriptors are ignored by every host.
+	//
+	// THE NO-OP IMPLEMENTATION IS `::poll(fds, n, ms)`, so a script, `lesh -c`, a
+	// unit test and every forked child wait on their own stack exactly as an
 	// external `tail` would. Only an interactive host answers differently, and
 	// even it only when there is a fiber to park - see
 	// `ui::event_loop::await_deadline`.
@@ -120,10 +142,18 @@ public:
 	// `await_readable`'s reason: a verb that reported would put the host inside
 	// the builtin's behaviour.
 	//
-	// AND IT IS A DEADLINE, NOT A READABLE-OR-DEADLINE. The kqueue/inotify
-	// backend (#217) will want both at once and extends the seam then; this
-	// verb's contract does not change to make room.
-	virtual void await_deadline(int ms) noexcept = 0;
+	// WHY THE DESCRIPTORS ARE HERE AND NOT A TIMEOUT ON `await_readable` (#217).
+	// `await_readable` promises that the read after it will not block, and never
+	// ends on a signal but the one that abandons the command (#242); a timeout
+	// would break the first promise, since it returns when there is nothing to
+	// read, and the no-op could not keep it anyway: its `await_readable` is EMPTY
+	// and the blocking read is the wait. This verb never promised readiness - its
+	// caller goes back to looking, not into a read - and it already ends on any
+	// signal, so a descriptor is one more way for it to end and nothing else
+	// moves. Still no answer: what woke the caller is the caller's to find out,
+	// by draining its watch and stat'ing its files.
+	static constexpr std::size_t kMaxWakeDescriptors = 2;
+	virtual void await_deadline(int ms, std::span<const int> wake_on) noexcept = 0;
 };
 
 // The non-interactive answer, and the default every `shell_state` starts with.

@@ -3729,14 +3729,17 @@ public:
 	std::vector<std::function<void()>> steps;
 	std::size_t taken = 0;
 	std::vector<int> intervals;
+	// The descriptors each wait could have been ended by (#217).
+	std::vector<std::vector<int>> woken_by;
 
 	void on_command_boundary() noexcept override {}
 	pid_t wait_child(pid_t pid, int flags, int* status) noexcept override {
 		return ::waitpid(pid, status, flags);
 	}
 	void await_readable(int) noexcept override {}
-	void await_deadline(int ms) noexcept override {
+	void await_deadline(int ms, std::span<const int> wake_on) noexcept override {
 		intervals.push_back(ms);
+		woken_by.emplace_back(wake_on.begin(), wake_on.end());
 		if (taken < steps.size()) {
 			steps[taken++]();
 			return;

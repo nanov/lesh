@@ -874,8 +874,9 @@ turn_result event_loop::turn(int timeout_ms) {
 	// is out during `executing` (#208) and `await_readable(0)` from the `read`
 	// builtin puts the same descriptor here instead - polled, never drained.
 	for (std::size_t i = 0; i < _await_count; ++i)
-		if (_awaits[i]->fd >= 0)
-			(void)poll_on(_awaits[i]->fd);
+		for (const int fd : _awaits[i]->fds)
+			if (fd >= 0)
+				(void)poll_on(fd);
 	// AND A POLL THAT HAS ALREADY FAILED KEEPS ONLY THE SIGNAL TOPIC (#211 §4.1).
 	// One of the descriptors in the set has gone and the kernel does not say which;
 	// the self-pipe is this process's own, and the SIGCHLD byte on it is the one
@@ -2415,14 +2416,32 @@ bool fd_is_readable(void* self, std::intptr_t& answer) noexcept {
 }
 
 // OVER WHEN THE INSTANT HAS PASSED, OR WHEN A SIGNAL HAS BEEN DRAINED SINCE THE
-// WAIT BEGAN (#179). The second half is the no-op's EINTR in this loop's terms:
-// see `event_loop::await_deadline`. Both answers are the end of the wait and the
-// caller is told neither, so the number written is only what a test can read.
+// WAIT BEGAN (#179), OR WHEN ONE OF ITS DESCRIPTORS HAS SOMETHING TO SAY (#217).
+// The second half is the no-op's EINTR in this loop's terms: see
+// `event_loop::await_deadline`. The third is `fd_is_readable`'s readiness rule,
+// asked the same way - anything that is not a definite "nothing there yet" -
+// because a hung-up output and a watch that will not answer are both reasons to
+// go and look. Every answer is the end of the wait and the caller is told none
+// of them, so the number written is only what a test can read.
 struct deadline_frame {
-	std::chrono::steady_clock::time_point due;
-	const std::uint64_t* drained = nullptr;  // the loop's `_signals_drained`
-	std::uint64_t seen = 0;                  // its value when the wait began
+	std::chrono::steady_clock::time_point due;  // `max()` for no deadline
+	const std::uint64_t* drained = nullptr;     // the loop's `_signals_drained`
+	std::uint64_t seen = 0;                     // its value when the wait began
+	std::array<int, runtime::cooperation::kMaxWakeDescriptors> fds{-1, -1};
 };
+
+// One descriptor asked without waiting: true for anything but "nothing yet".
+bool has_something_to_say(int fd) noexcept {
+	for (;;) {
+		struct pollfd one{};
+		one.fd = fd;
+		one.events = POLLIN;
+		const int ready = ready_now(&one, 1, 0);
+		if (ready < 0 && errno == EINTR)
+			continue;  // not an answer; see `child_is_done`
+		return ready != 0;
+	}
+}
 
 bool deadline_is_over(void* self, std::intptr_t& answer) noexcept {
 	const auto& waiting = *static_cast<const deadline_frame*>(self);
@@ -2430,7 +2449,14 @@ bool deadline_is_over(void* self, std::intptr_t& answer) noexcept {
 		answer = 0;
 		return true;
 	}
-	if (std::chrono::steady_clock::now() >= waiting.due) {
+	for (const int fd : waiting.fds) {
+		if (fd >= 0 && has_something_to_say(fd)) {
+			answer = 2;
+			return true;
+		}
+	}
+	if (waiting.due != std::chrono::steady_clock::time_point::max() &&
+	    std::chrono::steady_clock::now() >= waiting.due) {
 		answer = 1;
 		return true;
 	}
@@ -2454,7 +2480,7 @@ pid_t event_loop::await_child(pid_t pid, int flags, int* status) noexcept {
 		return ::waitpid(pid, status, flags);
 
 	child_frame frame{pid, flags, status};
-	awaiter waiting{&child_is_done, &frame, -1, {}};
+	awaiter waiting{&child_is_done, &frame, {-1, -1}, {}};
 	return static_cast<pid_t>(_sched.block_or_park(
 		waiting.slot,
 		// No fiber to park: an action's `port_call`, the EXIT trap after `run()`
@@ -2470,7 +2496,7 @@ void event_loop::await_readable(int fd) noexcept {
 		return;
 
 	fd_frame frame{fd, &_signals_drained, _signals_drained, _shell_knowledge};
-	awaiter waiting{&fd_is_readable, &frame, fd, {}};
+	awaiter waiting{&fd_is_readable, &frame, {fd, -1}, {}};
 	(void)_sched.block_or_park(
 		waiting.slot,
 		// NO FIBER TO PARK, so there is nothing to say: `execution_mode::inline_`,
@@ -2482,18 +2508,24 @@ void event_loop::await_readable(int fd) noexcept {
 		[&] { enlist(waiting); });
 }
 
-void event_loop::await_deadline(int ms) noexcept {
-	if (ms < 0)
-		ms = 0;
-	deadline_frame frame{clock::now() + std::chrono::milliseconds(ms), &_signals_drained,
-	                     _signals_drained};
-	awaiter waiting{&deadline_is_over, &frame, -1, {}, frame.due};
+void event_loop::await_deadline(int ms, std::span<const int> wake_on) noexcept {
+	LESH_ASSERT(wake_on.size() <= runtime::cooperation::kMaxWakeDescriptors &&
+	            "more wake descriptors than the seam admits");
+	deadline_frame frame{ms < 0 ? clock::time_point::max()
+	                            : clock::now() + std::chrono::milliseconds(ms),
+	                     &_signals_drained, _signals_drained};
+	for (std::size_t i = 0; i < frame.fds.size() && i < wake_on.size(); ++i)
+		frame.fds[i] = wake_on[i];
+	awaiter waiting{&deadline_is_over, &frame, frame.fds, {}, frame.due};
 	(void)_sched.block_or_park(
 		waiting.slot,
 		// NO FIBER TO PARK: inline mode, an action's `port_call`, the EXIT trap
-		// after `run()` has returned. The no-op's sleep, on this stack, with the
-		// no-op's EINTR.
-		[&] { return ::poll(nullptr, 0, ms); },
+		// after `run()` has returned. The no-op's own wait, on this stack, with
+		// the no-op's EINTR - called rather than copied, so the two cannot drift.
+		[&] {
+			runtime::noop_cooperation().await_deadline(ms, frame.fds);
+			return 0;
+		},
 		[&] { enlist(waiting); });
 }
 

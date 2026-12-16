@@ -24,6 +24,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <deque>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -64,7 +65,7 @@ public:
 	// AND THIS ONE COUNTS AND RETURNS AT ONCE (#179). Nothing in the runtime's
 	// own tree says it - `tail -f` is a leshnici builtin - so the counts here are
 	// that absence; the follow loop's own seam cases are LeshniciFollow's.
-	void await_deadline(int ms) noexcept override {
+	void await_deadline(int ms, std::span<const int>) noexcept override {
 		++deadlines;
 		deadline_ms.push_back(ms);
 	}
@@ -336,12 +337,39 @@ void ring(int) { g_alarm_rang = 1; }
 } // namespace
 
 TEST_F(CooperationTest, TheNoOpDeadlineWaitsAsLongAsAsked) {
-	const double waited = milliseconds_of([] { noop_cooperation().await_deadline(50); });
+	const double waited = milliseconds_of([] { noop_cooperation().await_deadline(50, {}); });
 	EXPECT_GE(waited, 49.0);
 	EXPECT_LT(waited, 2000.0);
-	// Zero and a negative are "do not wait", never "wait for ever" - poll's -1.
-	EXPECT_LT(milliseconds_of([] { noop_cooperation().await_deadline(0); }), 50.0);
-	EXPECT_LT(milliseconds_of([] { noop_cooperation().await_deadline(-1); }), 50.0);
+	EXPECT_LT(milliseconds_of([] { noop_cooperation().await_deadline(0, {}); }), 50.0);
+}
+
+// #217: A DESCRIPTOR ENDS IT, AND A NEGATIVE IS NO DEADLINE - poll's -1. A pipe
+// with a byte in it is ready already, so "no deadline" returns at once; one with
+// nothing in it holds the wait for the whole of a short deadline; a write end
+// whose reader has gone is ready, which is how `tail` hears `head` leave.
+TEST_F(CooperationTest, TheNoOpDeadlineEndsOnADescriptorAndNegativeIsNoDeadline) {
+	static int ends[2] = {-1, -1};
+	ASSERT_EQ(::pipe(ends), 0);
+	ASSERT_EQ(::write(ends[1], "x", 1), 1);
+	EXPECT_LT(milliseconds_of([] {
+		const int wake[] = {-1, ends[0]};
+		noop_cooperation().await_deadline(-1, wake);
+	}), 1000.0) << "a readable descriptor did not end a wait with no deadline";
+
+	char byte = 0;
+	ASSERT_EQ(::read(ends[0], &byte, 1), 1);
+	const double quiet = milliseconds_of([] {
+		const int wake[] = {ends[0], ends[1]};
+		noop_cooperation().await_deadline(40, wake);
+	});
+	EXPECT_GE(quiet, 39.0) << "an empty pipe and a live write end ended the wait";
+
+	::close(ends[0]);
+	EXPECT_LT(milliseconds_of([] {
+		const int wake[] = {ends[1]};
+		noop_cooperation().await_deadline(-1, wake);
+	}), 1000.0) << "a write end whose reader has gone did not end the wait";
+	::close(ends[1]);
 }
 
 TEST_F(CooperationTest, ACaughtSignalEndsTheNoOpDeadlineEarlyDespiteSaRestart) {
@@ -356,7 +384,7 @@ TEST_F(CooperationTest, ACaughtSignalEndsTheNoOpDeadlineEarlyDespiteSaRestart) {
 	struct itimerval in_30ms {};
 	in_30ms.it_value.tv_usec = 30 * 1000;
 	ASSERT_EQ(::setitimer(ITIMER_REAL, &in_30ms, nullptr), 0);
-	const double waited = milliseconds_of([] { noop_cooperation().await_deadline(5000); });
+	const double waited = milliseconds_of([] { noop_cooperation().await_deadline(5000, {}); });
 
 	struct itimerval off {};
 	(void)::setitimer(ITIMER_REAL, &off, nullptr);
@@ -504,7 +532,7 @@ public:
 	// Nothing, for the reason the no-op says nothing: this test is about which
 	// PROCESS reaches the seam, and no snippet in it reads.
 	void await_readable(int) noexcept override {}
-	void await_deadline(int) noexcept override {}
+	void await_deadline(int, std::span<const int>) noexcept override {}
 
 	void on_command_boundary() noexcept override {
 		const char who = ::getpid() == _owner ? 'P' : 'C';

@@ -110,6 +110,7 @@
 #include <memory>
 #include <optional>
 #include <poll.h>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -860,7 +861,13 @@ public:
 	// counts it, and the wait is over on that turn rather than at the interval's
 	// end. What the woken caller does with the wake is the caller's - the verb
 	// answers nothing, as `await_readable` answers nothing.
-	void await_deadline(int ms) noexcept;
+	//
+	// AND A DESCRIPTOR MAY END IT TOO (#217): `wake_on` joins the poll set for
+	// the length of the wait exactly as `await_readable`'s descriptor does, and
+	// the probe asks each with the same readiness rule. `ms < 0` is no deadline,
+	// so a `tail -f` on a watch parks until its file changes and the loop's poll
+	// has no timeout of its own to wake for.
+	void await_deadline(int ms, std::span<const int> wake_on = {}) noexcept;
 
 	// --- Rendering -----------------------------------------------------------
 
@@ -1041,10 +1048,13 @@ private:
 	struct awaiter {
 		bool (*ready)(void* self, std::intptr_t& answer) noexcept = nullptr;
 		void* self = nullptr;
-		// The descriptor this wait needs in the turn's poll set, or -1 for a wait
-		// whose wake arrives some other way - a child's does, as the SIGCHLD byte
-		// on the signal topic.
-		int fd = -1;
+		// The descriptors this wait needs in the turn's poll set, -1 for none: a
+		// child's wake arrives some other way, as the SIGCHLD byte on the signal
+		// topic; a read needs one; a deadline that a watch may end (#217) needs
+		// the watch and, when it is a pipe, the caller's output. Every
+		// construction site writes all of them, because a defaulted 0 would be
+		// the terminal.
+		std::array<int, runtime::cooperation::kMaxWakeDescriptors> fds;
 		fiber::await_slot slot;
 		// The instant this wait is over whether or not anything happens, for a
 		// wait that has one (#179's `await_deadline`); `time_point::max()` for one
@@ -1276,7 +1286,8 @@ private:
 	// THE TOPICS AND THE INTERESTS SHARE ONE ARRAY (#209). A turn's poll set is
 	// the fixed topics plus whatever descriptors `_awaits` names, so the array is
 	// sized for both and `turn` fills as many of its slots as this turn needs.
-	std::array<struct pollfd, static_cast<std::size_t>(topic::count_) + kMaxAwaits>
+	std::array<struct pollfd, static_cast<std::size_t>(topic::count_) +
+	                              kMaxAwaits * runtime::cooperation::kMaxWakeDescriptors>
 		_poll{};
 
 	// One armed timer, WHOLE (#168), and the host owns it: an `arm_timer` effect
@@ -1410,7 +1421,9 @@ public:
 	void await_readable(int fd) noexcept override { _loop->await_readable(fd); }
 
 	// AND THE THIRD (#179), the same five lines again.
-	void await_deadline(int ms) noexcept override { _loop->await_deadline(ms); }
+	void await_deadline(int ms, std::span<const int> wake_on) noexcept override {
+		_loop->await_deadline(ms, wake_on);
+	}
 
 private:
 	event_loop* _loop;

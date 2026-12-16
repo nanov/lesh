@@ -809,7 +809,7 @@ void recheck(followed& f, const follow_plan& plan) {
 			return status;
 		writer_dead = plan.pid != 0 && !process_alive(plan.pid);
 		if (!writer_dead)
-			state.cooperation().await_deadline(plan.interval_ms);
+			state.cooperation().await_deadline(plan.interval_ms, {});
 	}
 }
 
