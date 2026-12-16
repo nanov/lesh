@@ -2312,6 +2312,82 @@ builtin_result builtin_bind(shell_state& state, char** argv) {
 	return {report_bind_outcome(what, keys)};
 }
 
+// --- `leshper` -------------------------------------------------------------
+//
+// The editor's verbs, from shell code (#186 step 2): `zle accept-line` and
+// `zle reset-prompt` in zsh's widgets, spelled after the editor because the
+// owner named the door after it (Q2). It means something only inside a function
+// a key is bound to with `bind -x`, and it reaches the editor through the same
+// `editor_console` the four buffer variables do.
+//
+// A TABLE BY NAME, so that exposing another of the editor's actions later is a
+// row and not a new parse: each verb names the registry action the console
+// queues. v1 is exactly the two the owner asked for.
+//
+// `reset-prompt` QUEUES NOTHING, and that is the honest answer rather than a
+// stub: the host re-evaluates the prompt (`session::run_function` ends in
+// `refresh_prompt`) and repaints the whole frame after EVERY bound function, so
+// a `cd` inside one shows in the prompt it comes back to whether or not the
+// function asked. zsh repaints only when asked; a widget written for zsh asks,
+// and here the asking is accepted and costs nothing.
+struct leshper_verb {
+	std::string_view verb;
+	std::string_view action;   // the registry's name; empty: nothing to queue
+};
+
+constexpr leshper_verb kLeshperVerbs[] = {
+	{"accept-line", "accept_line"},
+	{"reset-prompt", ""},
+};
+
+// No options beyond `--`: a zero-row spec, `help`'s shape, so `leshper -x` is
+// the usage error every other builtin gives for an option it does not know.
+struct leshper_opts {};
+constexpr auto kLeshper = args::spec<leshper_opts>();
+
+builtin_result builtin_leshper(shell_state& state, char** argv) {
+	const auto parsed = args::parse(kLeshper, argv);
+	if (parsed.err)
+		return {report_option_error("leshper", parsed.err)};
+	char** const at = parsed.rest;
+
+	// THE COMMAND LINE FIRST, `bind`'s order: a wrong command line is wrong in
+	// every shell, editing or not.
+	if (at[0] == nullptr) {
+		report("leshper: missing verb (accept-line or reset-prompt)");
+		return {2};
+	}
+	if (at[1] != nullptr) {
+		report("leshper: too many operands");
+		return {2};
+	}
+	const std::string_view verb{at[0]};
+	const leshper_verb* found = nullptr;
+	for (const leshper_verb& row : kLeshperVerbs)
+		if (row.verb == verb)
+			found = &row;
+	if (found == nullptr) {
+		report("leshper: %.*s: no such verb", static_cast<int>(verb.size()), verb.data());
+		return {2};
+	}
+
+	// NOT EDITING: no console at all (a script, `lesh -c`), or one that is not
+	// inside a bound function. One wording for both, the four variables' own -
+	// and operational rather than usage, `bind`'s reason: the command line was
+	// right and there was nothing to apply it to.
+	editor_console* const editor = state.editor();
+	if (editor == nullptr || !editor->editing()) {
+		report("leshper: %.*s: not editing", static_cast<int>(verb.size()), verb.data());
+		return {1, control_flow::normal, 1, failure_kind::operational};
+	}
+	if (!found->action.empty()
+	    && editor->queue_action(found->action) != editor_console::outcome::ok) {
+		report("leshper: %.*s: not editing", static_cast<int>(verb.size()), verb.data());
+		return {1, control_flow::normal, 1, failure_kind::operational};
+	}
+	return {0};
+}
+
 // --- `prompt` --------------------------------------------------------------
 //
 // `bind`'s shape, one console over (#157, spec §6.10). Where `bind` is the rc
@@ -2699,6 +2775,7 @@ constexpr entry kBuiltins[] = {
 	{"return", builtin_return}, {"shift", builtin_shift},
 	{"alias", builtin_alias}, {"unalias", builtin_unalias, kUnalias.view()},
 	{"bind", builtin_bind, kBind.view()}, {"prompt", builtin_prompt, kPrompt.view()},
+	{"leshper", builtin_leshper},
 	{"read", builtin_read, kRead.view()}, {"times", builtin_times},
 	{"trap", builtin_trap, kTrap.view()}, {"kill", builtin_kill, kKill.view()},
 	{"getopts", builtin_getopts},

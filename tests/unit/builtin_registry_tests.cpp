@@ -136,7 +136,7 @@ TEST_F(BuiltinRegistryTest, SpecialBuiltinsAreExactlyThePosixList) {
 	// end an rc file, and 2.14's fatality belongs to the fifteen names only.
 	for (const auto& name : {"cd", "echo", "false", "pwd", "true", "test", "[",
 	                         "alias", "unalias", "read", "command", "kill",
-	                         "getopts", "wait", "bind", "prompt", "help"})
+	                         "getopts", "wait", "bind", "prompt", "help", "leshper"})
 		EXPECT_EQ(classify_builtin(name), builtin_kind::regular) << name;
 	EXPECT_EQ(classify_builtin("grep"), builtin_kind::none);
 	EXPECT_EQ(classify_builtin(""), builtin_kind::none);
@@ -179,6 +179,26 @@ TEST_F(BuiltinRegistryTest, HelpForASpeclessBuiltinWritesItsRegistrySynopsis) {
 	EXPECT_EQ(capture("help command"),
 	          "usage: command [-p] [-v|-V] command_name [argument...]\n");
 	EXPECT_EQ(capture("help help"), "usage: help [name...]\n");
+	EXPECT_EQ(capture("help leshper"), "usage: leshper accept-line|reset-prompt\n");
+}
+
+// --- `leshper` with no line editor (#186 step 2) ------------------------------
+//
+// The editor's verbs exist in every shell, like `bind`, and mean nothing in one
+// with no editor: a right command line is "not editing", operational, status 1,
+// and a wrong one is a usage error, status 2, either way.
+
+TEST_F(BuiltinRegistryTest, LeshperWithoutAnEditorIsNotEditingAndRegular) {
+	EXPECT_EQ(capture("leshper accept-line 2>&1; echo st=$?"),
+	          "lesh:1:3: leshper: accept-line: not editing\nst=1\n");
+	EXPECT_EQ(capture("leshper reset-prompt 2>/dev/null; echo st=$?"), "st=1\n");
+	EXPECT_EQ(capture("leshper nosuch-verb 2>&1; echo st=$?"),
+	          "lesh:1:3: leshper: nosuch-verb: no such verb\nst=2\n");
+	EXPECT_EQ(capture("leshper 2>/dev/null; echo st=$?"), "st=2\n");
+	EXPECT_EQ(capture("leshper accept-line extra 2>/dev/null; echo st=$?"), "st=2\n");
+	EXPECT_EQ(capture("leshper -x 2>/dev/null; echo st=$?"), "st=2\n");
+	EXPECT_EQ(capture("leshper -- accept-line 2>/dev/null; echo st=$?"), "st=1\n")
+		<< "`--` ends the options, as for every builtin";
 }
 
 TEST_F(BuiltinRegistryTest, HelpAnswersForEveryRegisteredName) {

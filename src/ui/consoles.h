@@ -115,6 +115,12 @@ public:
 	[[nodiscard]] bool editing() const noexcept override { return _editing; }
 	bool read(variable which, std::string_view& out) override;
 	outcome write(variable which, std::string_view value) override;
+	outcome queue_action(std::string_view action) override;
+
+	// The actions `leshper` queued during the last function, in order, moved
+	// into `out` (#186 step 2). Kept past `end` so the caller can take them
+	// after the window closes; `begin` clears what nobody took.
+	void take_actions(std::vector<std::string>& out);
 
 private:
 	void set_cursor_bytes(std::size_t at) noexcept;
@@ -122,6 +128,7 @@ private:
 	std::string _text;
 	std::string _scratch;   // a write's new text, built before it replaces `_text`
 	std::string _digits;    // CURSOR's value, as text
+	std::vector<std::string> _actions;   // queued by `leshper`, by registry name
 	std::size_t _cursor = 0;
 	bool _editing = false;
 	bool _written = false;
