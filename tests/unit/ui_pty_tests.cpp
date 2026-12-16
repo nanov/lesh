@@ -1059,29 +1059,50 @@ TEST(UiPty, ABackgroundJobNeverBecomesTheTerminalsForegroundGroup) {
 		<< "a background job took the terminal; saw: " << shell.seen();
 }
 
-TEST(UiPty, ACommandSubstitutionNeverBecomesTheTerminalsForegroundGroup) {
-	// The other negative, and the one with a reader on the other end of it: the
-	// LINE EDITOR is reading that terminal while a substitution runs, so a
-	// `$(read x)` that became the foreground group would take the user's keystrokes
-	// away from the prompt they were typed at. #158 decision 3 names it as its own
-	// bug, and it stays one.
+namespace {
+
+// Whether the process running it is in the process group whose id is `$1` AND
+// that group is the terminal's foreground group - the two `ps` columns zsh and
+// bash both answer with the interactive shell's own pgid from inside `$( )`.
+// `$1` is the shell's `$$`, which is its pgid: the pty harness makes lesh a
+// session leader.
+[[nodiscard]] std::string in_shell_group_probe(std::string_view tag) {
+	return std::string{R"(sh -c 'set -- $(ps -o pgid=,tpgid= -p $$) "$0"; )"
+	                   R"([ "$1" = "$3" ] && [ "$2" = "$3" ] && echo )"} +
+	       std::string{tag} + R"($((1 + 1))=shell || echo )" + std::string{tag} +
+	       R"($((1 + 1))=other' $$)";
+}
+
+} // namespace
+
+TEST(UiPty, ACommandSubstitutionStaysInTheShellsForegroundGroup) {
+	// #237, reversing #160's "a command substitution that reads the tty fails
+	// cleanly": zsh's rule, everywhere. Measured over a pty with `ps -o
+	// pgid,tpgid` from inside each shape, zsh and bash both put a `$( )` child,
+	// a pipeline stage inside one and a subshell inside one in the INTERACTIVE
+	// SHELL's own group, which is the terminal's foreground group. That is what
+	// lets `$(atuin search -i)` and `$(... | fzf)` read the terminal.
 	//
-	// The probe's output is CAPTURED by the substitution rather than written to the
-	// terminal, so it is echoed back out - which also proves the substitution ran
-	// at all, making the absence of `owns` an assertion about the handoff rather
-	// than about a command that never happened.
+	// The probe's output is CAPTURED by the substitution and echoed back out,
+	// which also proves each substitution ran at all.
 	const scratch_home home{kRc};
 	shell_on_a_pty shell{home};
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt));
 
-	shell.type("echo captured-$(" + owns_terminal_probe("cs") + ")\r");
-	ASSERT_TRUE(shell.wait_for("captured-cs2="))
-		<< "the substitution never ran; saw: " << shell.seen();
-	EXPECT_TRUE(shell.wait_for("captured-cs2=lost"))
-		<< "a command substitution took the terminal from the editor; saw: " << shell.seen();
-	EXPECT_EQ(shell.count_of("cs2=owns"), 0u)
-		<< "a command substitution took the terminal from the editor; saw: " << shell.seen();
+	shell.type("echo captured-$(" + in_shell_group_probe("cs") + ")\r");
+	EXPECT_TRUE(shell.wait_for("captured-cs2=shell"))
+		<< "a command substitution left the shell's group; saw: " << shell.seen();
+
+	shell.type("echo captured-$(" + in_shell_group_probe("pipe") + " | cat)\r");
+	EXPECT_TRUE(shell.wait_for("captured-pipe2=shell"))
+		<< "a pipeline inside `$( )` formed a group; saw: " << shell.seen();
+
+	shell.type("echo captured-$( (" + in_shell_group_probe("sub") + ") )\r");
+	EXPECT_TRUE(shell.wait_for("captured-sub2=shell"))
+		<< "a subshell inside `$( )` formed a group; saw: " << shell.seen();
+
+	EXPECT_EQ(shell.count_of("2=other"), 0u) << shell.seen();
 }
 
 TEST(UiPty, ControlZStopsEveryStageOfAForegroundPipeline) {
@@ -1952,7 +1973,7 @@ TEST(UiPtyExecution, EveryForkLaneRunsFromTheInteractiveShellInBothModes) {
 		// `enter_subshell` resets the cooperation for.
 		run("( echo a$((1 + 1)); echo b$((1 + 1)) )", "b2");
 		// A command substitution: the third fork that runs shell code without
-		// exec'ing, and the one that never receives the terminal.
+		// exec'ing, and the one that stays in the shell's own process group (#237).
 		run("x=$(echo hi); echo got-$x-$((1 + 1))", "got-hi-2");
 		// A pipeline: two children, both foreground, both awaited with WUNTRACED.
 		run("echo pipe-$((1 + 1)) | cat", "pipe-2");
@@ -2943,7 +2964,7 @@ constexpr std::string_view kBindRc =
 	"}\n"
 	"show() { printf 'saw-[%s]-[%s]-%s\\n' \"$LBUFFER\" \"$RBUFFER\" \"$CURSOR\" >&2; }\n"
 	"slow() { sleep 5; LBUFFER='echo never'; }\n"
-	"slowsub() { out=$(sleep 2); LBUFFER='echo never'; }\n"
+	"slowsub() { out=$(sleep 5); echo \"went-on-$((1 + 1))\" >&2; LBUFFER='echo never'; }\n"
 	"bind -x '<C-t>' pick\n"
 	"bind -x '<C-]>' show\n"
 	"bind -x '<C-g>' slow\n"
@@ -3035,32 +3056,253 @@ TEST(UiPtyExecution, ControlCInsideABoundFunctionLeavesTheShellAliveInBothModes)
 	}
 }
 
-TEST(UiPtyExecution, ControlCInABoundFunctionsCommandSubstitutionLeavesTheShellAliveInBothModes) {
+TEST(UiPtyExecution, ControlCInABoundFunctionsCommandSubstitutionAbandonsTheFunctionInBothModes) {
 	// atuin's shape: the child is inside `$( )`, in the shell's own process
-	// group, so Ctrl-C reaches the shell as well as the child.
-	//
-	// ONLY "ALIVE" IS ASSERTED, and the reason is a defect that is not this
-	// ticket's: on this tree Ctrl-C does not end a `$( )`'s child at all - typed
-	// at the prompt, `x=$(sleep 5)` runs its five seconds too - so the shell
-	// waits the child out. What `bind -x` owes is that the shell survives it and
-	// paints a prompt afterwards, as it does for the typed line. A real TUI reads
-	// Ctrl-C as a key in raw mode and never sees the signal.
+	// group - the terminal's foreground group (#237) - so Ctrl-C reaches the
+	// child AND the shell. zsh 5.9, measured with the same function as a zle
+	// widget: the `sleep` dies at once, the rest of the widget does not run
+	// (LBUFFER is never written), and the shell is back at a prompt. A real TUI
+	// reads Ctrl-C as a key in raw mode and never sees the signal; this is the
+	// canonical-mode child that does.
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kBindRc};
 		shell_on_a_pty shell{home, "xterm-256color", execution};
 		ASSERT_TRUE(shell.alive()) << mode_name(execution);
 		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 
-		shell.type("\x0e");   // Ctrl-N: `slowsub`
+		shell.type("\x0e");   // Ctrl-N: `slowsub`, a `$(sleep 5)`
 		std::this_thread::sleep_for(std::chrono::milliseconds{300});
 		shell.type("\x03");
-		ASSERT_TRUE(shell.wait_for(kPrompt, 2, std::chrono::seconds{6}))
-			<< mode_name(execution) << ": no prompt after Ctrl-C in a bound function; saw: "
+		// WELL INSIDE THE FIVE SECONDS: the child died rather than being waited out.
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2, std::chrono::seconds{3}))
+			<< mode_name(execution) << ": no prompt soon after Ctrl-C in a bound function; saw: "
+			<< shell.seen();
+		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		EXPECT_EQ(shell.count_of("went-on-2"), 0u)
+			<< mode_name(execution) << ": the function ran on past the interrupt; saw: "
+			<< shell.seen();
+		EXPECT_EQ(shell.count_of_uncoloured("echo never"), 0u)
+			<< mode_name(execution) << ": the function wrote LBUFFER after the interrupt; saw: "
 			<< shell.seen();
 
 		shell.type("\x15" "echo alive-$((1 + 1))\r");
 		EXPECT_TRUE(shell.wait_for("alive-2"))
 			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+// ===========================================================================
+// A `$( )` child reads the terminal (#237)
+// ===========================================================================
+//
+// zsh's behaviour everywhere, the owner's decision, reversing #160's "a command
+// substitution that reads the tty fails cleanly". The child stays in the
+// shell's process group, which at a prompt, in an rc file and in a bound
+// function is the terminal's foreground group. Every outcome below was measured
+// against zsh 5.9 (and bash, where it agrees) over a pty first.
+
+namespace {
+
+// atuin's widget shape around a TUI that READS A KEY LINE: it draws on its
+// stdout, `head -1` reads the terminal (fd 0 is the tty, as it is for atuin),
+// and the answer goes to its stderr - which `3>&1 1>&2 2>&3` turns into the
+// substitution's pipe.
+constexpr std::string_view kTuiRc =
+	"PS1='lesh-test>'\n"
+	"tui() { printf 'tui-%s\\n' drawn; head -1 >&2; }\n"
+	"_pick() {\n"
+	"  output=$(tui 3>&1 1>&2 2>&3)\n"
+	"  leshper reset-prompt\n"
+	"  RBUFFER=''\n"
+	"  LBUFFER=$output\n"
+	"  leshper accept-line\n"
+	"}\n"
+	"bind -x '<C-t>' _pick\n";
+
+} // namespace
+
+TEST(UiPtyExecution, ACommandSubstitutionReadsATypedLineAtThePromptInBothModes) {
+	// `x=$(head -1)` was `head: -: Input/output error` while the child had a
+	// group of its own; zsh and bash read the line.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type("x=$(head -1); echo \"got-[$x]-$((1 + 1))\"\r");
+		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("typed-line\r");
+		EXPECT_TRUE(shell.wait_for("got-[typed-line]-2"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of("Input/output error"), 0u)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+
+		shell.type("echo alive-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("alive-2"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, ATuiInABoundFunctionsCommandSubstitutionReadsTheTerminalInBothModes) {
+	// The ticket's own case: atuin's stock `output=$(... 3>&1 1>&2 2>&3)` in a
+	// `bind -x` function hung on a stopped `stty`. Here the TUI reads the line
+	// the user types, the function puts it on the line and accepts it.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kTuiRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type("\x14");   // Ctrl-T: `_pick`
+		ASSERT_TRUE(shell.wait_for("tui-drawn"))
+			<< mode_name(execution) << ": the TUI never drew; saw: " << shell.seen();
+		std::this_thread::sleep_for(std::chrono::milliseconds{200});
+		shell.type("echo tui-$((2 + 5))\r");
+		EXPECT_TRUE(shell.wait_for("tui-7\r\n"))
+			<< mode_name(execution) << ": the line the TUI read did not run; saw: "
+			<< shell.seen();
+		EXPECT_TRUE(shell.wait_for(kPrompt, 3))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of("Input/output error"), 0u)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, ControlCInACommandSubstitutionAbandonsTheLineInBothModes) {
+	// zsh and bash over a pty, no INT trap: the `sleep` dies at once, the
+	// command the substitution belongs to does NOT run, nor does anything after
+	// it on the line, nor a later `$( )` in the same command; `$?` is 130 in
+	// bash and in lesh's existing rule for an interrupted line (zsh says 2).
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		std::size_t prompts = 1;
+
+		const auto interrupt = [&](const std::string& line) {
+			shell.type(line + "\r");
+			std::this_thread::sleep_for(std::chrono::milliseconds{300});
+			shell.type("\x03");
+			++prompts;
+			// Well inside the five seconds: the child died rather than being waited out.
+			EXPECT_TRUE(shell.wait_for(kPrompt, prompts, std::chrono::seconds{3}))
+				<< mode_name(execution) << ": no prompt soon after Ctrl-C in `" << line
+				<< "`; saw: " << shell.seen();
+			// The deferred SIGINT the shell also received may repaint once more.
+			std::this_thread::sleep_for(std::chrono::milliseconds{300});
+			prompts = shell.count_of(kPrompt);
+		};
+
+		interrupt("x=$(sleep 5); echo $((1 + 1))-ran-anyway");
+		interrupt("echo \"[$(sleep 5)]-$((1 + 1))\" \"$(echo second-$((1 + 1)) >&2)\"");
+		interrupt("f() { x=$(sleep 5); echo in-f-$((1 + 1)); }; f; echo next-$((1 + 1))");
+		EXPECT_EQ(shell.count_of("2-ran-anyway"), 0u)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of("]-2"), 0u)
+			<< mode_name(execution) << ": the command around the `$( )` ran; saw: "
+			<< shell.seen();
+		EXPECT_EQ(shell.count_of("second-2"), 0u)
+			<< mode_name(execution) << ": a later `$( )` ran; saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of("in-f-2"), 0u) << mode_name(execution);
+		EXPECT_EQ(shell.count_of("next-2"), 0u) << mode_name(execution);
+
+		shell.type("echo status=$?\r");
+		EXPECT_TRUE(shell.wait_for("status=130"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, ControlCInACommandSubstitutionFiresTheIntTrapAndTheLineGoesOnInBothModes) {
+	// zsh and bash alike: with a trap, the trap runs and the command goes on
+	// with the substitution's status, 130.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type("trap 'echo caught-$((1 + 1))' INT\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+		shell.type("x=$(sleep 5); echo after-st=$?-$((1 + 1))\r");
+		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("\x03");
+		EXPECT_TRUE(shell.wait_for("caught-2", 1, std::chrono::seconds{3}))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("after-st=130-2", 1, std::chrono::seconds{3}))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, ControlCInACommandSubstitutionsRawModeTuiIsItsKeyInBothModes) {
+	// A TUI in raw mode reads Ctrl-C as a byte and no signal is sent: it exits on
+	// its own terms, and zsh and bash both carry the line on with its status.
+	// The TUI here is `stty raw` and a one-byte `dd`, exiting 130 on ^C as fzf
+	// and atuin do.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type(
+			"x=$(sh -c 's=$(stty -g); stty raw -echo; echo ready-$((1 + 1)) >&2;"
+			" c=$(dd bs=1 count=1 2>/dev/null); stty \"$s\";"
+			" [ \"$c\" = \"$(printf \"\\003\")\" ] && exit 130; exit 0');"
+			" echo after-st=$?-$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("ready-2"))
+			<< mode_name(execution) << ": the TUI never started; saw: " << shell.seen();
+		std::this_thread::sleep_for(std::chrono::milliseconds{100});
+		shell.type("\x03");
+		EXPECT_TRUE(shell.wait_for("after-st=130-2", 1, std::chrono::seconds{3}))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+		shell.type("echo alive-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("alive-2"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, ControlZInACommandSubstitutionStopsNothingInBothModes) {
+	// zsh and bash: the child keeps the shell's ignored SIGTSTP through exec, so
+	// `x=$(sleep 1)` finishes its second and the line goes on - nothing is
+	// stopped and nothing is reported. What lesh owes at minimum is not to stop
+	// itself or hang, and this is that and zsh's answer at once.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type("x=$(sleep 1 | cat); echo after-st=$?-$((1 + 1))\r");
+		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("\x1a");   // Ctrl-Z
+		EXPECT_TRUE(shell.wait_for("after-st=0-2", 1, std::chrono::seconds{4}))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+		EXPECT_EQ(shell.count_of("stopped"), 0u)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("echo alive-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("alive-2"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, ACommandSubstitutionInTheRcFileReadsTheTerminalInBothModes) {
+	// zsh reads it from `.zshrc` the same way: the rc runs before the first
+	// prompt with the shell in the terminal's foreground group.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{"PS1='lesh-test>'\n"
+		                        "x=$(head -1); echo \"rc-got-[$x]-$((1 + 1))\"\n"};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("from-rc\r");
+		EXPECT_TRUE(shell.wait_for("rc-got-[from-rc]-2"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 	}
 }
 
@@ -3089,9 +3331,10 @@ TEST(UiPty, AFunctionThatDoesNotExistIsReportedWhenTheKeyIsPressed) {
 // `$( )` - `3>&1 1>&2 2>&3`, atuin's own redirection - so the drawing reaches
 // the terminal and only the answer is captured. An answer with the
 // `__atuin_accept__:` marker is put on the line AND run (Enter in atuin's TUI);
-// one without is put on the line only (Tab). It reads no keys: a `$( )` child
-// cannot read the terminal in lesh, which is why the widgets in
-// `tools/bind_x_e2e.py` run the real TUIs as foreground commands instead.
+// one without is put on the line only (Tab). This TUI reads no keys, to keep
+// these cases about the verbs; `ATuiInABoundFunctionsCommandSubstitution...`
+// below is the one that reads the terminal from inside `$( )` (#237), and
+// `tools/bind_x_e2e.py` runs the real TUIs in that same stock shape.
 //
 // THE COMMANDS ARE SINGLE-QUOTED ARITHMETIC, so the line on screen
 // (`echo ran-$((2 + 3))`) and what running it prints (`ran-5`) are different
