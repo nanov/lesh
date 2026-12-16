@@ -120,6 +120,10 @@ cmake --build build -j8
 
 Tests: `./build/lesh_tests`
 
+Linux: `tools/linux-check.sh` builds the sanitized debug preset and runs its
+`ctest` in an Ubuntu 24.04 container with apt.llvm.org's clang and libc++
+(needs Docker).
+
 `ls -G` is a build flavour (`-DLESH_LS_G_FLAVOR=gnu|bsd`, default: the host
 platform): GNU's `-G` drops the group column, BSD's turns colour on at a
 terminal. `ls`'s usage text names the flavour a binary was built with, and
