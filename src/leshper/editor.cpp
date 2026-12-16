@@ -405,12 +405,11 @@ void apply_edit(state& current, position from, position to, std::string_view wit
 }
 
 void end_picker(state& current) {
-	if (!current.picker.active)
-		return;
-	if (!current.keymaps.layers.empty()
-	    && current.keymaps.layers.back() == keymap_registry::picker)
-		current.keymaps.pop();
-	current.picker.end();
+	// THROUGH THE ABI'S CLOSE, so the host hears `closing` and drops its
+	// snapshot - the history view it pinned, the arena it filled - whichever
+	// way the picker ended (#251's review).
+	if (current.picker.active)
+		context_of(current).loop().close_picker(current);
 }
 
 // F-5's hold, and the loop's two calls around it. See editor.h.
@@ -489,6 +488,36 @@ bool apply_set_buffer(state& current, const set_buffer& written, effects& out) {
 	return true;
 }
 
+// A PASTE WHILE A PICKER IS OPEN TYPES INTO ITS QUERY (#251's review), at the
+// query's cursor, as fish's `__fish_paste` does into its search field and atuin
+// into its own. The picker's keymap is opaque - the buffer under it is untouched
+// until the picker closes - so a paste is the picker's as every key is, and it
+// goes through the same action the keymap's default runs for a typed one.
+//
+// ONE LINE OF QUERY. A line break is a space (CRLF one space, not two), and so
+// is a tab; every other control byte goes, as fish's `string replace -ra
+// [[:cntrl:]] ''` drops it. fish 4.9.3 keeps the newline itself - it types a
+// literal line break into the search field, which then matches nothing - and
+// that is the half not copied: a paste of two words on two lines is two words.
+void paste_into_picker(state& current, std::string_view pasted, effects& out) {
+	invocation how;
+	how.keys.reserve(pasted.size());
+	for (std::size_t at = 0; at < pasted.size(); ++at) {
+		const unsigned char byte = static_cast<unsigned char>(pasted[at]);
+		if (byte == '\r' && at + 1 < pasted.size() && pasted[at + 1] == '\n')
+			continue;   // the CR of a CRLF: its LF is the space
+		if (byte == '\r' || byte == '\n' || byte == '\t')
+			how.keys.push_back(' ');
+		else if (byte >= 0x20 && byte != 0x7F)
+			how.keys.push_back(static_cast<char>(byte));
+	}
+	if (how.keys.empty())
+		return;
+	action_result ran = context_of(current).loop().invoke(current, "picker_self_insert", how);
+	out.append(std::make_move_iterator(ran.produced.begin()),
+	           std::make_move_iterator(ran.produced.end()));
+}
+
 } // namespace
 
 effects step(state& current, const event& incoming,
@@ -565,14 +594,18 @@ effects step(state& current, const event& incoming,
 		// again afterwards (a paste is shaped like a plain insertion), letting
 		// the next typed character fold into it. A paste is its own undo step,
 		// full stop.
-		current.undo.break_coalescing();
-		apply_edit(current, current.cursor, current.cursor, pasted->text);
-		current.undo.break_coalescing();
-		// Mirrors what a mutating action's commit emits (loop_harness::invoke):
-		// a redraw, plus a worker request tagged with the generation the mutation
-		// just produced.
-		out.push_back(render_request{});
-		out.push_back(worker_request{current.gen});
+		if (current.picker.active) {
+			paste_into_picker(current, pasted->text, out);
+		} else {
+			current.undo.break_coalescing();
+			apply_edit(current, current.cursor, current.cursor, pasted->text);
+			current.undo.break_coalescing();
+			// Mirrors what a mutating action's commit emits (loop_harness::invoke):
+			// a redraw, plus a worker request tagged with the generation the
+			// mutation just produced.
+			out.push_back(render_request{});
+			out.push_back(worker_request{current.gen});
+		}
 	}
 
 	// Pending input is drained before the next real event is read, so a lesh

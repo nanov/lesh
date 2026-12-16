@@ -12,8 +12,10 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
 #include <fcntl.h>
+#include <iterator>
 #include <sys/select.h>
 #include <sys/wait.h>
 #include <type_traits>
@@ -845,6 +847,14 @@ turn_result event_loop::turn() {
 turn_result event_loop::turn(int timeout_ms) {
 	turn_result result;
 	_events.clear();
+	// THE TYPE-AHEAD FIRST, and without waiting for the poll (#251's review):
+	// keys read before a pick or a bound function took the terminal, which this
+	// turn's reader owns now. Not during an ordinary command - the terminal is
+	// the command's and these wait for the prompt after it.
+	if (!_typeahead.empty() && (_phase != phase::executing || _picking)) {
+		_events.swap(_typeahead);
+		timeout_ms = 0;
+	}
 	_needs_render = false;
 	drain_registry_effects();
 
@@ -1044,13 +1054,33 @@ turn_result event_loop::turn(int timeout_ms) {
 	// and swapping `_carried_events` here would free what that walk is reading.
 	std::vector<leshper::event>& carried = _walk_depth == 0 ? _carried_events : _nested_events;
 	LESH_ASSERT(_walk_depth < 2 && "a pick nested inside a pick");
+	// BY INDEX, AND THE SIZE RE-READ EVERY STEP: a pick or a bound function
+	// handled by the outer walk takes the events after it away (`take_walk_tail`),
+	// which shortens `carried` under this loop without reallocating it.
 	for (bool sliced = false;;) {
 		while (!_events.empty()) {
 			carried.clear();
 			carried.swap(_events);
+			const bool outer = _walk_depth == 0;
 			++_walk_depth;
-			for (const leshper::event& one : carried) {
-				handle(one, result);
+			for (std::size_t at = 0; at < carried.size(); ++at) {
+				// A PICK'S CLOSING KEY ENDS WHAT IT READS (#251's review). The
+				// events after it were typed for the prompt `zi` returns to, so
+				// they wait for it in `_typeahead`, in order, unhandled - with
+				// whatever this walk's handling pushed behind them.
+				if (_picking && (!_state.picker.active || _pick_interrupted)) {
+					_typeahead.insert(_typeahead.end(),
+					                  std::make_move_iterator(carried.begin() + static_cast<std::ptrdiff_t>(at)),
+					                  std::make_move_iterator(carried.end()));
+					_typeahead.insert(_typeahead.end(), std::make_move_iterator(_events.begin()),
+					                  std::make_move_iterator(_events.end()));
+					_events.clear();
+					carried.resize(at);
+					break;
+				}
+				if (outer)
+					_walk_at = at;
+				handle(carried[at], result);
 				if (_exiting)
 					break;
 			}
@@ -2306,10 +2336,30 @@ void event_loop::run_bound_function(const leshper::run_shell_function& request) 
 		_events.push_back(leshper::set_buffer{request.computed_against,
 		                                      std::move(_function_text), cursor,
 		                                      std::move(then)});
+	// AND THE KEYS TYPED AFTER THE BOUND KEY COME AFTER ITS ANSWER (#251's
+	// review). They were decoded in the same read and are still in the outer
+	// walk, which would type them into the line the answer replaces - moving
+	// the buffer, so the answer arrived stale and was dropped. Behind it in
+	// `_events`, they are typed into the line the function left.
+	take_walk_tail(_events);
 	// `resume_after_execution` asked for the full repaint already: the screen is
 	// whatever the function left. The prompt in it is fresh too, which is the
 	// whole of `leshper reset-prompt`: `run_function` re-evaluated it on its way
 	// out, `cd` and all.
+}
+
+void event_loop::take_walk_tail(std::vector<leshper::event>& into) {
+	// THE OUTER WALK ONLY. It is the one walking `_carried_events`, and it is
+	// the one a line, a pick or a bound function is handled from; a nested
+	// walk's own vector holds what a pick's turns read, and that is the pick's.
+	if (_walk_depth == 0 || _walk_at + 1 >= _carried_events.size())
+		return;
+	const auto from = _carried_events.begin() + static_cast<std::ptrdiff_t>(_walk_at + 1);
+	into.insert(into.end(), std::make_move_iterator(from),
+	            std::make_move_iterator(_carried_events.end()));
+	// ERASED FROM THE END, so nothing before it moves: the walk is still
+	// holding a reference to the event at `_walk_at`.
+	_carried_events.erase(from, _carried_events.end());
 }
 
 void event_loop::erase_frame() {
@@ -2369,6 +2419,12 @@ event_loop::pick_end event_loop::pick(std::uint32_t source, std::string_view que
 	std::string saved_prompt = std::move(_options.prompt);
 	_options.prompt.assign(prompt);
 
+	// THE KEYS ALREADY READ AFTER `zi`'s ENTER ARE THE PICKER'S (#251's
+	// review), as the kernel would have given them to fzf: the outer walk's
+	// remaining events join the type-ahead, behind whatever an earlier pick of
+	// this line left there, and the pick's first turn walks them.
+	take_walk_tail(_typeahead);
+
 	pick_end ended = pick_end::closed;
 	if (context_of(_state).loop().open_picker(_state, source, query) != LESH_OK) {
 		ended = pick_end::unavailable;
@@ -2409,13 +2465,12 @@ event_loop::pick_end event_loop::pick(std::uint32_t source, std::string_view que
 
 		// A PICKER STILL OPEN - an interrupt, a terminal gone - is closed for the
 		// host too, so its snapshot goes and no choice is left behind.
-		if (_state.picker.active && _registry->host != nullptr) {
-			leshper::want_picker closing{};
-			closing.source = _state.picker.source;
-			closing.closing = true;
-			leshper::picker_rows ignored{};
-			(void)_registry->host->carry_out(closing, ignored);
-		}
+		leshper::end_picker(_state);
+		// AN INTERRUPT FLUSHES WHAT WAS TYPED, as the line discipline's VINTR
+		// does to its own input queue: the keys after a Ctrl-C are not the
+		// prompt's.
+		if (_pick_interrupted)
+			_typeahead.clear();
 		erase_frame();
 	}
 

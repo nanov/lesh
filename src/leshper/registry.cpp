@@ -2056,6 +2056,16 @@ int32_t loop_harness::open_picker(state& target, std::uint32_t source, std::stri
 	return status;
 }
 
+void loop_harness::close_picker(state& target) {
+	if (!target.picker.active)
+		return;
+	_handle.target = &target;
+	_handle.registry = _registry;
+	_handle.call_token = ++_registry->calls;
+	(void)lesh_picker_close(&_handle);
+	_handle.call_token = 0;
+}
+
 action_result loop_harness::invoke(state& target, std::string_view name,
                                    const invocation& how) {
 	action_result result;

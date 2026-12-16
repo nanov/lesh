@@ -539,6 +539,12 @@ public:
 	// staged: the picker is state of its own. The ABI's status.
 	int32_t open_picker(state& target, std::uint32_t source, std::string_view query);
 
+	// Closes `target`'s picker as `lesh_picker_close` does: its keymap layer,
+	// the host's `closing` question and the state. For an END that no picker
+	// key made - a Ctrl-C, an accept from outside - so the host's snapshot goes
+	// whichever way the picker ended. A closed picker is a no-op.
+	void close_picker(state& target);
+
 	// Runs every reactor subscribed to `kinds`, against a snapshot of `target`.
 	//
 	// Synchronous, on this thread, which is the fake part. The token each
