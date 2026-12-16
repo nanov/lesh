@@ -66,9 +66,10 @@ struct extension_builtin;
 // would have to re-derive the second. `detached` is the DEFAULT: every fork that
 // does not claim to be a foreground job gets no terminal.
 enum class subshell_role {
-	// `&`, `$( )`, and every helper fork. No terminal: an asynchronous job or a
-	// command substitution taking the terminal from the line editor would be its
-	// own bug, which is #158 decision 3's whole point.
+	// `&`, `$( )`, and every helper fork. No terminal: an asynchronous job taking
+	// the terminal from the line editor would be its own bug, which is #158
+	// decision 3's whole point. A `$( )` hands the terminal to nobody either - it
+	// never leaves the shell's own group, which already has it (#237).
 	detached,
 	// A `( )` the shell is WAITING ON, or a stage of a foreground pipeline. Keeps
 	// the fd, which two things then read: the handoff at the inner fork, so
@@ -605,7 +606,8 @@ public:
 		//
 		// DETACHED CLEARS, and that is the default because it is the safe answer.
 		// The fd is what gates the handoff in `spawn`, so dropping it here is what
-		// keeps `nvim &` and `$(nvim)` from taking the terminal away from the editor
+		// keeps `nvim &` from taking the terminal away from the editor (a `$(nvim)`
+		// needs no handoff: it stays in the shell's foreground group, #237)
 		// - #158 decision 3 scopes the handoff to FOREGROUND jobs, and every one of
 		// those constructs reaches the same `run_simple_command` a foreground
 		// command does, one fork further down. Gating on `interactive()` instead
@@ -707,6 +709,26 @@ public:
 	// that one child is the exception and why a pipeline stage is not.
 	void set_tty_fd(int fd) noexcept { _tty_fd = fd; }
 	[[nodiscard]] int tty_fd() const noexcept { return _tty_fd; }
+
+	// Whether a child this shell forks gets a process group of its own (#237).
+	//
+	// TRUE EVERYWHERE BUT INSIDE A COMMAND SUBSTITUTION. A `$( )` child stays in
+	// the group of the shell that forked it - which at a prompt is the terminal's
+	// foreground group - and so does everything it runs, pipelines and
+	// subshells included. Measured on this machine over a pty, `ps -o pgid,tpgid`
+	// from inside `$(cmd)`, `$(cmd | cat)` and `$( (cmd) )`: zsh and bash both
+	// report the interactive shell's own pgid for every one, and that is what
+	// lets `$(atuin search -i)` and `$(... | fzf)` read the terminal. A group of
+	// its own made the child a background job: `x=$(head -1)` at the prompt
+	// failed with EIO, and atuin's stock widget hung on a stopped `stty`.
+	//
+	// SET ONCE, in the substitution's child, and inherited by fork from there:
+	// nothing inside a substitution can form a group again, which is the whole
+	// of what zsh does. It does not touch `_tty_fd`: the child is still detached
+	// and hands the terminal to nobody - it simply never left the group that has
+	// it.
+	void stop_forming_process_groups() noexcept { _forms_process_groups = false; }
+	[[nodiscard]] bool forms_process_groups() const noexcept { return _forms_process_groups; }
 
 	// The keymap registry `bind` reaches, or null when there is no line editor
 	// (#118, #134). NON-OWNING and per-shell: the interactive wiring site owns
@@ -875,6 +897,8 @@ private:
 	// Non-owning; see set_tty_fd. -1 in every non-interactive shell and in every
 	// detached subshell, which is what makes the terminal handoff opt-in.
 	int _tty_fd = -1;
+	// See stop_forming_process_groups. False only inside a command substitution.
+	bool _forms_process_groups = true;
 	// Non-owning; see set_binding_console. Null in every non-interactive shell,
 	// which is what makes `bind` say "no line editor" rather than pretend.
 	binding_console* _binding_console = nullptr;

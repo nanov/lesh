@@ -1118,6 +1118,16 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						status = expansion_status::malformed_expansion;
 						break;
 
+					case substitution_result::interrupted:
+						// Stops the command without a diagnostic. Not fatal in the sense
+						// of exiting: only an interactive shell's top level answers
+						// `interrupted`, and an interactive shell never exits on an
+						// expansion error. The rest of the line is abandoned at the
+						// boundary, by the SIGINT the runner left pending.
+						_fatal_error = true;
+						status = expansion_status::expansion_error;
+						break;
+
 					case substitution_result::unavailable:
 						// No pipe or no process. The shell is out of resources rather than
 						// the input being wrong, so this is not the input's fault - but it is

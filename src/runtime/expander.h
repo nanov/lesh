@@ -76,6 +76,12 @@ enum class substitution_result {
 	// is one - dash refuses `$(if true)` at 2 without running the command around
 	// it.
 	malformed,
+	// A keyboard interrupt arrived while the body ran, or before it could start,
+	// and the interactive default is what answers it (#237): the command the
+	// substitution belongs to must not run. Nothing is reported - the boundary
+	// after the command abandons the rest of the line and sets `$?` to 130, as
+	// zsh and bash do after a Ctrl-C in `$( )`.
+	interrupted,
 };
 
 // The port that breaks the cycle.
