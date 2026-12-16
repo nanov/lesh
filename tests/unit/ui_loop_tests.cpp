@@ -3266,6 +3266,14 @@ public:
 	// and not the SIGCHLD its exit would ring.
 	bool signal_from_a_child = false;
 	unsigned signal_after_ms = 40;
+	// #217: the descriptors that may end the wait early, and a child that writes
+	// a byte to `write_fd` after `byte_after_ms` - or, with `close_after_ms`
+	// instead, closes the READ end it inherited, so the parent's `wake` holds a
+	// write end whose last reader goes away.
+	std::array<int, 2> wake{-1, -1};
+	int write_fd = -1;
+	bool byte_from_a_child = false;
+	unsigned byte_after_ms = 40;
 
 	pid_t sender = -1;
 	double waited_ms = 0;
@@ -3285,12 +3293,26 @@ public:
 					::pause();
 			}
 		}
+		pid_t writer = -1;
+		if (byte_from_a_child) {
+			writer = ::fork();
+			if (writer == 0) {
+				::usleep(byte_after_ms * 1000);
+				const char one = 'x';
+				[[maybe_unused]] const ssize_t wrote = ::write(write_fd, &one, 1);
+				::_exit(0);
+			}
+		}
 		slices_at_the_await = loop->execution_slices();
 		const auto began = std::chrono::steady_clock::now();
-		loop->await_deadline(ms);
+		loop->await_deadline(ms, wake);
 		waited_ms = std::chrono::duration<double, std::milli>(
 			std::chrono::steady_clock::now() - began).count();
 		awaited_inside = loop->awaited();
+		if (writer > 0) {
+			int ignored = 0;
+			(void)::waitpid(writer, &ignored, 0);
+		}
 		if (sender > 0) {
 			(void)::kill(sender, SIGKILL);
 			int ignored = 0;
@@ -3375,6 +3397,170 @@ TEST(UiLoopExecution, ACaughtSignalEndsADeadlineWaitEarlyInBothModes) {
 
 		loop.leave_read();
 		hub.uninstall();
+	}
+}
+
+// #217: THE TIMED WAIT THAT A DESCRIPTOR ENDS. `tail -f` on a watch parks on the
+// watch's descriptor with no deadline at all, so these are the three ways such a
+// wait has to end - the descriptor speaking, the output's reader going, and
+// Ctrl-C - in both execution modes, because inline mode is the no-op's own
+// `poll` and the fiber is the waiter table.
+TEST(UiLoopExecution, ADescriptorEndsADeadlineWaitInBothModes) {
+	for (const execution_mode how : {execution_mode::on_a_fiber, execution_mode::inline_}) {
+		for (const int ms : {5000, -1}) {
+			const every_hub_disposition guards;
+			guards.child().default_action();
+
+			int ends[2] = {-1, -1};
+			ASSERT_EQ(::pipe(ends), 0);
+			fake_tty tty;
+			signal_hub hub;
+			sleeping_shell shell;
+			event_loop loop{tty.fds(), pipe_options_with(how)};
+			ASSERT_TRUE(hub.install());
+			loop.attach_signals(hub);
+			loop.attach_shell(shell);
+			shell.loop = &loop;
+			shell.ms = ms;
+			shell.wake = {-1, ends[0]};  // a skipped slot first: -1 is "none"
+			shell.write_fd = ends[1];
+			shell.byte_from_a_child = true;
+			loop.enter_read();
+
+			(void)loop.accept_current_line();
+
+			EXPECT_LT(shell.waited_ms, 2500.0)
+				<< name_of(how) << " ms=" << ms << ": the byte did not end the wait";
+			EXPECT_GE(shell.waited_ms, 20.0)
+				<< name_of(how) << " ms=" << ms << ": over before the byte could be there";
+			EXPECT_EQ(shell.awaited_inside, 0u) << name_of(how);
+			EXPECT_EQ(loop.awaited(), 0u) << name_of(how);
+			if (how == execution_mode::on_a_fiber)
+				EXPECT_GE(loop.execution_slices(), shell.slices_at_the_await + 1)
+					<< "one slice for the whole command would mean the await never parked";
+
+			loop.leave_read();
+			hub.uninstall();
+			::close(ends[0]);
+			::close(ends[1]);
+		}
+	}
+}
+
+TEST(UiLoopExecution, AQuietDescriptorHoldsTheWaitToItsDeadlineInBothModes) {
+	// The other half of the probe: a descriptor with nothing to say - an empty
+	// pipe, and a write end whose reader is alive - must not end the wait, or a
+	// `tail -f` on a quiet file would spin.
+	for (const execution_mode how : {execution_mode::on_a_fiber, execution_mode::inline_}) {
+		const every_hub_disposition guards;
+		guards.child().default_action();
+
+		int ends[2] = {-1, -1};
+		ASSERT_EQ(::pipe(ends), 0);
+		fake_tty tty;
+		signal_hub hub;
+		sleeping_shell shell;
+		event_loop loop{tty.fds(), pipe_options_with(how)};
+		ASSERT_TRUE(hub.install());
+		loop.attach_signals(hub);
+		loop.attach_shell(shell);
+		shell.loop = &loop;
+		shell.ms = 80;
+		shell.wake = {ends[0], ends[1]};
+		loop.enter_read();
+
+		(void)loop.accept_current_line();
+
+		EXPECT_GE(shell.waited_ms, 79.0) << name_of(how) << ": a quiet descriptor ended the wait";
+		EXPECT_LT(shell.waited_ms, 2000.0) << name_of(how) << ": the deadline was not kept";
+		EXPECT_EQ(loop.awaited(), 0u) << name_of(how);
+
+		loop.leave_read();
+		hub.uninstall();
+		::close(ends[0]);
+		::close(ends[1]);
+	}
+}
+
+TEST(UiLoopExecution, AnOutputWhoseReaderGoesEndsAWaitWithNoDeadlineInBothModes) {
+	// `tail -f quiet.log | head -1`: head has gone, nothing will ever be written,
+	// and the follow must still end. The child holds the only other read end and
+	// closes it at 40 ms by exiting.
+	for (const execution_mode how : {execution_mode::on_a_fiber, execution_mode::inline_}) {
+		const every_hub_disposition guards;
+		guards.child().default_action();
+
+		int ends[2] = {-1, -1};
+		ASSERT_EQ(::pipe(ends), 0);
+		const pid_t reader = ::fork();
+		ASSERT_GE(reader, 0);
+		if (reader == 0) {
+			::close(ends[1]);
+			::usleep(40 * 1000);
+			::_exit(0);
+		}
+		::close(ends[0]);
+
+		fake_tty tty;
+		signal_hub hub;
+		sleeping_shell shell;
+		event_loop loop{tty.fds(), pipe_options_with(how)};
+		ASSERT_TRUE(hub.install());
+		loop.attach_signals(hub);
+		loop.attach_shell(shell);
+		shell.loop = &loop;
+		shell.ms = -1;
+		shell.wake = {ends[1], -1};
+		loop.enter_read();
+
+		(void)loop.accept_current_line();
+
+		EXPECT_LT(shell.waited_ms, 2500.0) << name_of(how) << ": the gone reader did not end it";
+		EXPECT_EQ(loop.awaited(), 0u) << name_of(how);
+
+		loop.leave_read();
+		hub.uninstall();
+		int ignored = 0;
+		(void)::waitpid(reader, &ignored, 0);
+		::close(ends[1]);
+	}
+}
+
+TEST(UiLoopExecution, AnInterruptEndsADescriptorWaitWithNoDeadlineInBothModes) {
+	// #242's rule for every input wait, kept for this one: Ctrl-C at a
+	// `tail -f` on a quiet watched file ends the wait so the builtin can answer
+	// 130. Nothing else could end it - no deadline, a pipe nobody writes.
+	for (const execution_mode how : {execution_mode::on_a_fiber, execution_mode::inline_}) {
+		const every_hub_disposition guards;
+		guards.child().default_action();
+
+		int ends[2] = {-1, -1};
+		ASSERT_EQ(::pipe(ends), 0);
+		fake_tty tty;
+		signal_hub hub;
+		sleeping_shell shell;
+		lesh::testing::fake_knowledge knowledge;
+		knowledge.interrupt_abandons = true;
+		event_loop loop{tty.fds(), pipe_options_with(how)};
+		ASSERT_TRUE(hub.install());
+		loop.attach_signals(hub);
+		loop.attach_shell(shell, nullptr, nullptr, &knowledge);
+		shell.loop = &loop;
+		shell.ms = -1;
+		shell.wake = {ends[0], -1};
+		shell.signal_from_a_child = true;
+		loop.enter_read();
+
+		(void)loop.accept_current_line();
+
+		EXPECT_LT(shell.waited_ms, 2500.0) << name_of(how) << ": SIGINT did not end the wait";
+		EXPECT_GE(shell.waited_ms, 20.0) << name_of(how);
+		EXPECT_EQ(loop.awaited(), 0u) << name_of(how);
+
+		loop.leave_read();
+		hub.uninstall();
+		::close(ends[0]);
+		::close(ends[1]);
 	}
 }
 

@@ -463,6 +463,8 @@ void write_usage(const sink& out, std::string_view name, std::span<const option>
 	out("usage: ");
 	out(name);
 	for (const option& row : rows) {
+		if (row.unlisted)
+			continue;
 		if (row.letter == '\0') {
 			out(" [--");
 			out(std::string_view{row.name});
@@ -476,6 +478,8 @@ void write_usage(const sink& out, std::string_view name, std::span<const option>
 	out(" [operand...]\n");
 
 	for (const option& row : rows) {
+		if (row.unlisted)
+			continue;
 		if (row.letter == '\0') {
 			out("  --");
 			out(std::string_view{row.name});

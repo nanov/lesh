@@ -451,6 +451,7 @@ struct option {
 	const char* alias = nullptr;       // a SECOND long name - see also_named()
 	const char* placeholder = nullptr; // usage: the option-argument's name
 	const char* help_text = nullptr;
+	bool unlisted = false;             // parsed, never in the usage - see hidden()
 	count_spec counts{};               // store_count's grammar - see count_spec
 	std::byte* (*at)(void*) noexcept = nullptr;
 	const void* bound_to = nullptr; // detail::key<S> of the struct this binds
@@ -584,6 +585,16 @@ struct option {
 	[[nodiscard]] consteval option help(const char* text) const {
 		option copy = *this;
 		copy.help_text = text;
+		return copy;
+	}
+
+	// A ROW THE PARSE KNOWS AND THE USAGE DOES NOT (#217). coreutils keeps a few
+	// options out of `--help` on purpose - `tail ---disable-inotify` is its test
+	// suite's way to force the polling path - and a row spelled for one of those
+	// is parsed like any other and simply not written by `write_usage`.
+	[[nodiscard]] consteval option hidden() const {
+		option copy = *this;
+		copy.unlisted = true;
 		return copy;
 	}
 

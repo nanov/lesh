@@ -1,5 +1,8 @@
 #include "runtime/cooperation.h"
 
+#include <algorithm>
+#include <array>
+
 #include <poll.h>
 #include <sys/wait.h>
 
@@ -28,13 +31,24 @@ public:
 	// non-interactive one still does. One indirect call to a `return`.
 	void await_readable(int) noexcept override {}
 
-	// AND THIS ONE IS A SLEEP (#179). Cooperating with nobody about time is
-	// waiting it out on this stack. `poll` with no descriptors rather than
-	// `nanosleep`, because `poll` is never restarted under `SA_RESTART` on either
-	// platform: a caught signal ends it with EINTR, which is the wake the caller
-	// checks its interrupt state on. The answer is not reported - see the verb.
-	void await_deadline(int ms) noexcept override {
-		(void)::poll(nullptr, 0, ms < 0 ? 0 : ms);
+	// AND THIS ONE IS A SLEEP (#179) THAT A DESCRIPTOR MAY END (#217).
+	// Cooperating with nobody about time is waiting it out on this stack. `poll`
+	// rather than `nanosleep`, because `poll` is never restarted under
+	// `SA_RESTART` on either platform: a caught signal ends it with EINTR, which
+	// is the wake the caller checks its interrupt state on - and because `poll`
+	// is also the thing that waits on descriptors. The answer is not reported -
+	// see the verb.
+	void await_deadline(int ms, std::span<const int> wake_on) noexcept override {
+		std::array<struct pollfd, kMaxWakeDescriptors> set{};
+		nfds_t count = 0;
+		for (const int fd : wake_on.first(std::min(wake_on.size(), set.size()))) {
+			if (fd < 0)
+				continue;
+			set[count].fd = fd;
+			set[count].events = POLLIN;
+			++count;
+		}
+		(void)::poll(count != 0 ? set.data() : nullptr, count, ms < 0 ? -1 : ms);
 	}
 };
 

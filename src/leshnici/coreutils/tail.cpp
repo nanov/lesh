@@ -7,10 +7,13 @@
 #include "runtime/diagnostic.h"
 #include "runtime/shell_state.h"
 #include "substrate/args.h"
+#include "substrate/file_watch.h"
 #include "substrate/numeric.h"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstddef>
@@ -20,6 +23,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <poll.h>
+#include <span>
 #include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -72,6 +76,7 @@ struct tail_opts {
 	std::string_view pid;        // --pid=PID
 	std::string_view sleep;      // -s N, --sleep-interval=N
 	std::string_view unchanged;  // --max-unchanged-stats=N
+	bool no_watch = false;       // ---disable-inotify (#217)
 };
 
 // `tail -5`, `tail +5`, `tail -5c`, `tail +5l` - `tail.c`'s obsolete form, and the
@@ -116,7 +121,11 @@ constexpr auto kTail = args::spec<tail_opts>(
 		.help("with -f, wait N seconds between looks (default 1.0)"),
 	args::option{'\0', "max-unchanged-stats", args::field<&tail_opts::unchanged>,
 	             args::value("N")}
-		.help("with --follow=name, reopen a file unchanged for N looks (default 5)"))
+		.help("with --follow=name, reopen a file unchanged for N looks (default 5)"),
+	// coreutils' own hidden switch, kept under its own name although on macOS it
+	// turns off kqueue: GNU's test suite spells it, and it is how a test - or a
+	// user on a filesystem whose events lie - asks for the polling loop (#217).
+	args::option{'\0', "-disable-inotify", args::field<&tail_opts::no_watch>}.hidden())
 	.leading_numeric<&tail_obsolete>();
 
 // From wherever the descriptor now is, to the end of it. The tail of three of the
@@ -456,8 +465,16 @@ constexpr auto kTail = args::spec<tail_opts>(
 //
 // coreutils' `tail_forever` on its stat-polling path, which is the path it takes
 // itself wherever inotify is unavailable: look at every file, write what each
-// has grown by, and when nothing has, wait `-s` seconds and look again. The
-// kqueue/inotify backend is #217; nothing here would change for it but the wait.
+// has grown by, and when nothing has, wait `-s` seconds and look again.
+//
+// AND THE WATCH DECIDES WHEN TO LOOK, NEVER WHAT A LOOK IS (#217). Where a
+// `file_watch` can be established on every followed file - kqueue on macOS,
+// inotify on Linux - the wait is on its descriptor instead of on the interval,
+// so a line is written the moment it lands and a quiet file costs no wake at
+// all. The look itself is the polling loop's, unchanged: every wake `fstat`s
+// every file, which is what keeps the two backends one behaviour, and what
+// makes a missed or coalesced event harmless rather than a lost line. See
+// `follow_watch` for when the watch is and is not used.
 //
 // THE WAIT IS THE SHELL'S, NOT THIS FILE'S. A builtin runs on the thread that is
 // also the line editor, so the interval goes through the cooperation seam: a
@@ -488,6 +505,7 @@ struct follow_plan {
 	int interval_ms = 1000;
 	pid_t pid = 0;
 	unsigned long long max_unchanged = 5;
+	bool watch = true;  // false: `---disable-inotify`, the polling loop throughout
 };
 
 [[nodiscard]] bool names_stdin(const char* name) noexcept {
@@ -600,6 +618,144 @@ void record_open(followed& f, int fd, off_t size, const struct stat& st) noexcep
 // line tail.c's `clearerr` is there to prevent. That line is not copied: the
 // seam discards what stdio kept.
 inline constexpr const char* kFlushWords = "write error";
+
+// ---------------------------------------------------------------------------
+// THE WATCH (#217)
+// ---------------------------------------------------------------------------
+//
+// WHEN IT IS USED. coreutils turns inotify off, silently, for standard input
+// with no name, a file on a remote filesystem, a symlink followed by name, and
+// anything that is neither a regular file nor a FIFO; and when a descriptor
+// follow could not open a file it was told to retry. lesh keeps those rules
+// and is one step stricter: ONLY REGULAR FILES ARE WATCHED. A FIFO, a socket
+// or a character device is followed by the polling loop, as it was before -
+// kqueue has no vnode event for a pipe at all, and a FIFO whose writer has
+// gone reads as end of file on every look, which a readiness wait would turn
+// into a spin. Any one file that cannot be watched puts the whole follow on
+// the polling loop, because a wait that some file's growth cannot end is a
+// wait that delays that file by the length of the deadline.
+//
+// WHAT IS WATCHED. Every open regular file, for its contents and its identity;
+// and with `--follow=name`, each name's DIRECTORY, because a rotation renames
+// a new file over the name and the old inode never hears about it.
+//
+// WHAT THE WAIT IS. The watch's descriptor, standard output when it is a pipe
+// (a reader leaving ends the wait - tail.c's `check_output_alive`, without a
+// wake per interval), and a deadline only when something is still
+// interval-based: `--pid` (every `-s` seconds, as coreutils does), and a name
+// follow's periodic re-check, which `--max-unchanged-stats` still forces: a
+// name is re-opened after `-s` x N seconds without an event, the time the
+// polling loop would have taken to count N quiet looks. A descriptor follow
+// with neither waits with no deadline at all.
+//
+// WHEN THE SET CHANGES - a name re-opened onto a new file, a file given up -
+// the watch is rebuilt before the next look, so the look after it sees
+// everything the gap could have hidden.
+//
+// AND WHEN THE KERNEL SAYS NO, the follow goes on polling, as coreutils does:
+// silently for a refusal that is about the file (a pipe, a remote filesystem),
+// and on Linux with coreutils' two lines for running out of inotify watches or
+// instances, which is a machine-wide limit a user may want to know about.
+struct follow_watch {
+	file_watch watch;
+	bool live = false;     // the waits are on `watch`
+	bool off = false;      // given up for the rest of the follow: polling
+	// The (descriptor, inode) of every followed file when the watch was built;
+	// a look that changes either rebuilds it.
+	std::vector<std::pair<int, ino_t>> built_from;
+	// --follow=name: a name event or the periodic re-check has asked for the
+	// names to be re-opened, and a look has not yet found every file quiet.
+	bool names_pending = false;
+	std::chrono::steady_clock::time_point next_recheck{};
+};
+
+[[nodiscard]] std::vector<std::pair<int, ino_t>> watched_set(const std::vector<followed>& files) {
+	std::vector<std::pair<int, ino_t>> set;
+	set.reserve(files.size());
+	for (const followed& f : files)
+		set.emplace_back(f.ignore ? -1 : f.fd, f.ino);
+	return set;
+}
+
+[[nodiscard]] std::string parent_of(const char* name) {
+	const std::string_view path{name};
+	const std::size_t slash = path.find_last_of('/');
+	if (slash == std::string_view::npos)
+		return ".";
+	return slash == 0 ? std::string{"/"} : std::string{path.substr(0, slash)};
+}
+
+// Ends the watch for the rest of the follow. `errnum` is why, or 0 for a
+// refusal that is about the files and is not worth a word.
+void give_up_watching(follow_watch& w, [[maybe_unused]] int errnum) {
+#if defined(__linux__)
+	// tail.c's two messages for a machine-wide inotify limit. Only Linux says
+	// them: coreutils never uses kqueue, so on macOS gtail's polling is silent
+	// and so is this.
+	if (errnum == ENOSPC || errnum == ENOMEM || errnum == EMFILE) {
+		runtime::report("tail: inotify resources exhausted");
+		runtime::report("tail: inotify cannot be used, reverting to polling");
+	}
+#endif
+	w.watch.close();
+	w.live = false;
+	w.off = true;
+}
+
+// Builds the watch over `files` as they are now, or gives up on it. Answers
+// whether the waits may be on it.
+bool watch_files(follow_watch& w, const std::vector<followed>& files, const follow_plan& plan) {
+	if (!plan.watch || w.off)
+		return false;
+	for (const followed& f : files) {
+		if (f.ignore)
+			continue;
+		const bool by_name = plan.mode == follow_mode::name;
+		struct stat link {};
+		// coreutils' quiet refusals: a descriptor follow still retrying an open,
+		// a symlink followed by name, and anything that is not a regular file.
+		if ((f.fd < 0 && !by_name) || (f.fd >= 0 && !S_ISREG(f.mode)) ||
+		    (by_name && ::lstat(f.name, &link) == 0 && S_ISLNK(link.st_mode))) {
+			give_up_watching(w, 0);
+			return false;
+		}
+	}
+	if (!w.watch.open()) {
+		give_up_watching(w, w.watch.error());
+		return false;
+	}
+	std::vector<std::string> directories;
+	for (const followed& f : files) {
+		if (f.ignore)
+			continue;
+		if (f.fd >= 0 && !w.watch.add_file(f.fd, names_stdin(f.name) ? nullptr : f.name)) {
+			give_up_watching(w, w.watch.error());
+			return false;
+		}
+		if (plan.mode != follow_mode::name)
+			continue;
+		std::string parent = parent_of(f.name);
+		if (std::find(directories.begin(), directories.end(), parent) != directories.end())
+			continue;
+		if (!w.watch.add_directory(parent.c_str())) {
+			give_up_watching(w, w.watch.error());
+			return false;
+		}
+		directories.push_back(std::move(parent));
+	}
+	w.built_from = watched_set(files);
+	w.live = true;
+	return true;
+}
+
+// The periodic re-check's period: N quiet looks of `-s` each, and at least one.
+[[nodiscard]] int recheck_ms(const follow_plan& plan) noexcept {
+	const unsigned long long looks = std::max<unsigned long long>(plan.max_unchanged, 1);
+	const unsigned long long ms = looks * static_cast<unsigned long long>(plan.interval_ms);
+	return ms >= static_cast<unsigned long long>(std::numeric_limits<int>::max())
+		? std::numeric_limits<int>::max()
+		: static_cast<int>(ms);
+}
 
 // tail.c's `recheck`: open the NAME again and decide what it is now. The
 // messages and their spacing are coreutils 9.12's, measured against gtail.
@@ -715,6 +871,8 @@ void recheck(followed& f, const follow_plan& plan) {
 	std::size_t last = files.size() - 1;  // the file whose bytes were written last
 	bool writer_dead = false;
 	const bool monitor_output = output_is_monitored();
+	follow_watch watching;
+	const bool by_name = plan.mode == follow_mode::name;
 	for (;;) {
 		// THE INTERRUPT IS ASKED AT THE TOP, not only after a wait: a file that
 		// grows faster than it is read never lets the loop reach the wait, and
@@ -726,6 +884,22 @@ void recheck(followed& f, const follow_plan& plan) {
 		// dealt here at the latest - `poll` is never restarted, so the wait ends
 		// with it (#233).
 		answer_stray_sigpipe();
+
+		// THE WATCH, BUILT OR REBUILT BEFORE THE LOOK, never after it: a change
+		// that lands between the two is then either in the look or in the queue.
+		// And DRAINED before the look for the same reason - what the look is
+		// about to see is what the drain consumed.
+		if (!watching.off && (!watching.live || watched_set(files) != watching.built_from) &&
+		    watch_files(watching, files, plan))
+			watching.next_recheck =
+				std::chrono::steady_clock::now() + std::chrono::milliseconds(recheck_ms(plan));
+		if (watching.live) {
+			const unsigned fired = watching.watch.drain();
+			const auto now = std::chrono::steady_clock::now();
+			if (by_name && ((fired & (watch_identity | watch_entries)) != 0 ||
+			                now >= watching.next_recheck))
+				watching.names_pending = true;
+		}
 
 		bool any_input = false;
 		for (std::size_t i = 0; i < files.size(); ++i) {
@@ -750,7 +924,14 @@ void recheck(followed& f, const follow_plan& plan) {
 				? f.mode == st.st_mode && f.size == st.st_size && same_time(f.mtime, mtime_of(st))
 				: f.mode == st.st_mode && !readable_now(f.fd);
 			if (unchanged) {
-				if (plan.max_unchanged <= f.unchanged++ && plan.mode == follow_mode::name) {
+				// POLLING counts quiet looks; WATCHING is told when a name may
+				// have moved. Either way only a file found quiet is re-opened, so
+				// the last lines written to a file before it was rotated away are
+				// read from it first.
+				if (watching.live) {
+					if (watching.names_pending)
+						recheck(f, plan);
+				} else if (plan.max_unchanged <= f.unchanged++ && by_name) {
 					recheck(f, plan);
 					f.unchanged = 0;
 				}
@@ -803,13 +984,32 @@ void recheck(followed& f, const follow_plan& plan) {
 		}
 		if (any_input)
 			continue;
+		// A look that found every file quiet has re-opened every name.
+		if (watching.names_pending) {
+			watching.names_pending = false;
+			watching.next_recheck =
+				std::chrono::steady_clock::now() + std::chrono::milliseconds(recheck_ms(plan));
+		}
 		// ONCE THE WRITER IS GONE THE FILES ARE READ ONE MORE TIME, which is
 		// coreutils' answer to the race between its last write and this check.
 		if (writer_dead)
 			return status;
 		writer_dead = plan.pid != 0 && !process_alive(plan.pid);
-		if (!writer_dead)
-			state.cooperation().await_deadline(plan.interval_ms);
+		if (writer_dead)
+			continue;
+		// WHAT ENDS THE WAIT: see `follow_watch`. Polling, the interval; watching,
+		// the watch, and a deadline only for `--pid` or a name's re-check.
+		std::array<int, runtime::cooperation::kMaxWakeDescriptors> wake{-1, -1};
+		std::size_t count = 0;
+		int ms = plan.interval_ms;
+		if (watching.live) {
+			wake[count++] = watching.watch.fd();
+			if (plan.pid == 0)
+				ms = by_name ? recheck_ms(plan) : -1;
+		}
+		if (monitor_output)
+			wake[count++] = STDOUT_FILENO;
+		state.cooperation().await_deadline(ms, std::span<const int>{wake.data(), count});
 	}
 }
 
@@ -1004,6 +1204,7 @@ runtime::builtin_result builtin_tail(runtime::shell_state& state, char** argv) {
 		plan.mode = opts.follow;
 		plan.retry = opts.retry;
 		plan.headers = headers;
+		plan.watch = !opts.no_watch;
 		return {tail_and_follow(state, operands, count, opts, plan)};
 	}
 

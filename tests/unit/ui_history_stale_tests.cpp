@@ -3,7 +3,6 @@
 #include "ui/history/blob.h"
 #include "ui/history/locking.h"
 #include "ui/history/log.h"
-#include "ui/history/watch.h"
 
 #include "temp_path.h"
 

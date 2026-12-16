@@ -184,6 +184,8 @@ add_library(lesh_substrate STATIC
 	src/substrate/collate.h
 	src/substrate/file_palette.cpp
 	src/substrate/file_palette.h
+	src/substrate/file_watch.cpp
+	src/substrate/file_watch.h
 	src/substrate/fork_guard.h
 	src/substrate/grapheme.h
 	src/substrate/inline_vector.h
@@ -391,8 +393,6 @@ add_library(lesh_ui STATIC
 	src/ui/history/log.h
 	src/ui/history/vacuum.cpp
 	src/ui/history/vacuum.h
-	src/ui/history/watch.cpp
-	src/ui/history/watch.h
 	src/ui/loop.cpp
 	src/ui/loop.h
 	src/ui/prompt/abi.h
@@ -536,6 +536,7 @@ add_executable(lesh_tests
 	tests/unit/args_tests.cpp
 	tests/unit/executor_tests.cpp
 	tests/unit/file_palette_tests.cpp
+	tests/unit/file_watch_tests.cpp
 	tests/unit/getopts_tests.cpp
 	tests/unit/grapheme_tests.cpp
 	tests/unit/history_store_tests.cpp
