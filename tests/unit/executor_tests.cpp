@@ -1220,6 +1220,15 @@ TEST_F(ExecutorTest, AnEmptyCompoundBodyAnswersZeroAndNotThePreviousStatus) {
 	EXPECT_EQ(run("(exit 9); case a in a) ;; esac"), 0);
 }
 
+TEST_F(ExecutorTest, CasePatternsMatchCharactersNotBytes) {
+	// #238: x=é中x is three characters - bash 5.3 and zsh 5.9 both match `???`.
+	EXPECT_EQ(capture("x='\xC3\xA9\xE4\xB8\xAD" "x'; case $x in ?\?\?) echo three;; *) echo no;; esac"),
+	          "three\n");
+	EXPECT_EQ(capture("case '\xE4\xB8\xAD' in [!a]) echo one;; *) echo no;; esac"), "one\n");
+	EXPECT_EQ(capture("case '\xC3\xA9' in [\xC3\xA0-\xC3\xBF]) echo in;; *) echo out;; esac"),
+	          "in\n");
+}
+
 TEST_F(ExecutorTest, AnEscapingUnwindStillTravelsOutOfACompoundBody) {
 	// A compound list is a BODY: an escaping `break`, `continue` or `return`
 	// belongs to the construct AROUND it, so it must travel outward rather than be

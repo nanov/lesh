@@ -184,31 +184,31 @@ std::int32_t leshper_binding_console::run_bound(lesh_editor* editor, const lesh_
 
 namespace {
 
-[[nodiscard]] bool continuation_byte(char c) noexcept {
-	return (static_cast<unsigned char>(c) & 0xC0) == 0x80;
-}
-
-// Characters - code points - in `text`. A stray continuation byte is not a
-// character, which is UTF-8's own rule and zsh's count for it.
-[[nodiscard]] std::size_t characters_in(std::string_view text) noexcept {
-	std::size_t count = 0;
-	for (const char c : text)
-		if (!continuation_byte(c))
-			++count;
+// Characters - code points - before byte `end` of `text`, by
+// grapheme::character_length's rule: the one `${#BUFFER}` and the pattern
+// matcher count with, so `$'\x80\x80a'` is three characters to all of them, as
+// it is to zsh's CURSOR and ${#BUFFER} (#238). Walked over the WHOLE text and
+// stopped at `end`, rather than counted in a prefix view: the view's end would
+// make two invalid bytes before the cursor an unfinished sequence, one character
+// where the line has two.
+//
+// `end` may fall inside a character - a cursor written in bytes is snapped to a
+// CLUSTER, which a run of malformed bytes need not share boundaries with - and a
+// character that straddles it counts, as the one the cursor sits on.
+[[nodiscard]] std::size_t characters_in(std::string_view text, std::size_t end) noexcept {
+	std::size_t at = grapheme::ascii_prefix(text.substr(0, end));
+	std::size_t count = at;
+	for (; at < end; at += grapheme::character_length(text, at))
+		++count;
 	return count;
 }
 
 // The byte offset of character `n`, or the end when there are fewer.
 [[nodiscard]] std::size_t byte_of_character(std::string_view text, std::size_t n) noexcept {
 	std::size_t at = 0;
-	for (std::size_t seen = 0; at < text.size(); ++at) {
-		if (continuation_byte(text[at]))
-			continue;
-		if (seen == n)
-			return at;
-		++seen;
-	}
-	return text.size();
+	for (std::size_t seen = 0; at < text.size() && seen < n; ++seen)
+		at += grapheme::character_length(text, at);
+	return at;
 }
 
 } // namespace
@@ -273,7 +273,7 @@ bool buffer_console::read(variable which, std::string_view& out) {
 			out = text.substr(_cursor);
 			return true;
 		case variable::cursor:
-			_digits = std::to_string(characters_in(text.substr(0, _cursor)));
+			_digits = std::to_string(characters_in(text, _cursor));
 			out = _digits;
 			return true;
 	}
@@ -289,7 +289,7 @@ runtime::editor_console::outcome buffer_console::write(variable which, std::stri
 	// and the old text is what the cursor arithmetic below is measured against.
 	switch (which) {
 		case variable::buffer: {
-			const std::size_t keep = characters_in(std::string_view{_text}.substr(0, _cursor));
+			const std::size_t keep = characters_in(_text, _cursor);
 			_scratch.assign(value);
 			_text.swap(_scratch);
 			set_cursor_bytes(byte_of_character(_text, keep));

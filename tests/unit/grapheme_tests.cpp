@@ -419,3 +419,26 @@ TEST(GraphemeCharacters, AdvancingStepsOverWhatCharactersCounts) {
 	      std::string_view("\x80\xC3\xA9\xF0\x9F\x98")})
 		EXPECT_EQ(advance_characters(s, 0, characters(s)), s.size()) << s;
 }
+
+// character_length and character_before are the step behind characters() (#238):
+// walked forwards they must count what characters() counts, and walked backwards
+// they must land on exactly the boundaries the forward walk found.
+TEST(GraphemeCharacters, TheStepWalksTheSameBoundariesBothWays) {
+	for (const std::string_view text :
+	     {std::string_view{"hello"}, std::string_view{"\xC3\xA9\xE4\xB8\xAD" "x"},
+	      std::string_view{"\x80\x80" "a"}, std::string_view{"\xE3\x81" "a"},
+	      std::string_view{"\xE3\x81\xE3\x81"}, std::string_view{"\xC3\xA9\x80"},
+	      std::string_view{"\xE1\x80\x80\x80"}, std::string_view{"\xF0\x9F\x98\x98\x98"},
+	      std::string_view{"a\xF0\x9F\x98"}, std::string_view{"\xE0\x80"},
+	      std::string_view{"\x80\x80\x80\x80\x80\xC3\xA9"},
+	      std::string_view{"\xF0\x9F\x98\x80\x80\x80\x80"}}) {
+		std::vector<std::size_t> forward{0};
+		for (std::size_t at = 0; at < text.size();)
+			forward.push_back(at += character_length(text, at));
+		EXPECT_EQ(forward.size() - 1, characters(text));
+		std::vector<std::size_t> backward{text.size()};
+		for (std::size_t at = text.size(); at > 0;)
+			backward.insert(backward.begin(), at = character_before(text, at));
+		EXPECT_EQ(forward, backward);
+	}
+}

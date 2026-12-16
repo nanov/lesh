@@ -150,6 +150,67 @@ constexpr bool is_viable_tail(std::string_view tail) {
 
 } // namespace detail
 
+// The length of the leading run of ASCII bytes - all of `text` when it is pure
+// ASCII. Eight bytes per step: the scan every "is there anything to decode at
+// all" question in the shell asks first.
+inline std::size_t ascii_prefix(std::string_view text) noexcept {
+	const char* const data = text.data();
+	const std::size_t size = text.size();
+	std::size_t i = 0;
+	for (; i + 8 <= size; i += 8) {
+		std::uint64_t word;
+		__builtin_memcpy(&word, data + i, 8);
+		if (word & 0x8080808080808080ull)
+			break;
+	}
+	while (i < size && static_cast<unsigned char>(data[i]) < 0x80)
+		++i;
+	return i;
+}
+
+// THE ONE DEFINITION OF A CHARACTER, as a step: the length in bytes of the
+// character that starts at `pos`, which must be a character boundary of `text`
+// (zero, or the end of an earlier step). A well-formed sequence is its length,
+// an invalid byte is one, and a viable but unfinished sequence that runs to the
+// end of `text` is the rest of it. characters() counts these steps; the pattern
+// matcher (#238) and $CURSOR (#186) walk them, so a character is the same thing
+// to `${#x}`, to `?` and to the cursor.
+//
+// Judged against the WHOLE of `text`: a viable tail is one only at the true end,
+// so a caller measuring a prefix passes the full value and stops early rather
+// than handing over a substring, whose end would invent a tail.
+inline std::size_t character_length(std::string_view text, std::size_t pos) noexcept {
+	if (static_cast<unsigned char>(text[pos]) < 0x80)
+		return 1;
+	const decoded d = decode(text, pos);
+	if (d.valid)
+		return d.length;
+	if (detail::is_viable_tail(text.substr(pos)))
+		return text.size() - pos;
+	return 1;
+}
+
+// The start of the character that ENDS at `at`, which must be a character
+// boundary of `text` greater than zero: character_length run backwards, for a
+// caller that walks from the end - the longest-prefix and shortest-suffix trims.
+//
+// Local, because the rule synchronises: every byte that is not a continuation
+// starts a character (nothing but continuations follow a lead, valid or viable),
+// so the only question is whether a continuation before `at` belongs to the
+// nearest lead at most three bytes back, and stepping from that lead answers it.
+inline std::size_t character_before(std::string_view text, std::size_t at) noexcept {
+	const auto byte = [&](std::size_t i) { return static_cast<unsigned char>(text[i]); };
+	if (!is_continuation(byte(at - 1)))
+		return at - 1;
+	const std::size_t floor = at >= 4 ? at - 4 : 0;
+	std::size_t lead = at - 1;
+	while (lead > floor && is_continuation(byte(lead)))
+		--lead;
+	if (!is_continuation(byte(lead)) && lead + character_length(text, lead) == at)
+		return lead;
+	return at - 1;   // a stray continuation byte: a character of its own
+}
+
 // Characters - code points, not clusters - in `text`: what `${#x}` counts (#235).
 // bash 5.3 and zsh 5.9 both say `e` + U+0301 is two, so this is not
 // cluster-aware, and a combining sequence is no special case.
@@ -163,28 +224,10 @@ constexpr bool is_viable_tail(std::string_view tail) {
 // ASCII costs no decode: the leading ASCII run is skipped eight bytes at a time,
 // and a value that is all ASCII is answered by that scan alone.
 inline std::size_t characters(std::string_view text) noexcept {
-	const char* const data = text.data();
-	const std::size_t size = text.size();
-	std::size_t i = 0;
-	for (; i + 8 <= size; i += 8) {
-		std::uint64_t word;
-		__builtin_memcpy(&word, data + i, 8);
-		if (word & 0x8080808080808080ull)
-			break;
-	}
-	while (i < size && static_cast<unsigned char>(data[i]) < 0x80)
-		++i;
+	std::size_t i = ascii_prefix(text);
 	std::size_t count = i;
-	while (i < size) {
-		const decoded d = decode(text, i);
+	for (; i < text.size(); i += character_length(text, i))
 		++count;
-		if (d.valid)
-			i += d.length;
-		else if (detail::is_viable_tail(text.substr(i)))
-			break;
-		else
-			++i;
-	}
 	return count;
 }
 
@@ -212,13 +255,7 @@ inline std::size_t advance_characters(std::string_view text, std::size_t pos,
 			++pos;
 			continue;
 		}
-		const decoded d = decode(text, pos);
-		if (d.valid)
-			pos += d.length;
-		else if (detail::is_viable_tail(text.substr(pos)))
-			pos = size;
-		else
-			++pos;
+		pos += character_length(text, pos);
 	}
 	return pos;
 }

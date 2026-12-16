@@ -26,6 +26,20 @@ namespace lesh::runtime {
 [[nodiscard]] bool pattern_match(std::string_view pattern, std::string_view text,
                                  bool period_is_special = false) noexcept;
 
+// One pattern matched against many subjects - a directory scan (#238).
+//
+// pattern_match takes a byte-at-a-time path when the pattern and the subject are
+// both pure ASCII, and a character-at-a-time one otherwise, and asks which on
+// every call. A walk over a thousand names would ask about the same pattern a
+// thousand times; this asks once, and the matching is otherwise identical.
+struct prepared_pattern {
+	std::string_view text;
+	bool ascii;
+};
+[[nodiscard]] prepared_pattern prepare_pattern(std::string_view pattern) noexcept;
+[[nodiscard]] bool pattern_match(const prepared_pattern& pattern, std::string_view text,
+                                 bool period_is_special = false) noexcept;
+
 // True when this FRAGMENT of a word contributes an unquoted metacharacter.
 //
 // A cheap over-approximation, and deliberately so: the expander asks it of one

@@ -499,6 +499,30 @@ TEST_F(UiEditorVariables, CursorClampsAndCountsCharactersOnAWideLine) {
 	EXPECT_EQ(cursor, 2u) << "a byte offset: `é` is two bytes";
 }
 
+TEST_F(UiEditorVariables, MalformedBytesAreCharactersAsInTheLength) {
+	// #238: one definition of a character. A stray continuation byte is one, as
+	// it is to ${#BUFFER} and to zsh's CURSOR; counting only non-continuation
+	// bytes made `\x80\x80a` a single character here and three in ${#BUFFER}.
+	console.begin("\x80\x80" "a", 3);
+	ASSERT_EQ(run("c=$CURSOR n=${#BUFFER}"), 0);
+	EXPECT_EQ(value_of("c"), "3");
+	EXPECT_EQ(value_of("n"), "3");
+	ASSERT_EQ(run("CURSOR=1; c1=$CURSOR l1=$LBUFFER; CURSOR=2; l2=$LBUFFER"), 0);
+	EXPECT_EQ(value_of("c1"), "1");
+	EXPECT_EQ(value_of("l1"), "\x80");
+	EXPECT_EQ(value_of("l2"), "\x80\x80");
+
+	// Two invalid bytes BEFORE more text are two characters, though the same two
+	// at the very end of a value would be one unfinished sequence: the cursor
+	// counts them inside the whole line, not as a prefix cut out of it.
+	console.begin("\xE3\x81" "a", 2);
+	ASSERT_EQ(run("c=$CURSOR n=${#BUFFER}"), 0);
+	EXPECT_EQ(value_of("c"), "2");
+	EXPECT_EQ(value_of("n"), "3");
+	ASSERT_EQ(run("BUFFER=xyz; c2=$CURSOR"), 0);
+	EXPECT_EQ(value_of("c2"), "2") << "the character offset survives a BUFFER write";
+}
+
 TEST_F(UiEditorVariables, ACursorInsideAClusterSnapsBackToItsStart) {
 	// THE ONE DIVERGENCE FROM ZSH, and it is the editor's F-3: zsh puts CURSOR=1
 	// between `e` and U+0301 and answers `e` for LBUFFER; lesh's cursor never

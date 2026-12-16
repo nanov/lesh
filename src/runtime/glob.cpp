@@ -33,11 +33,12 @@ void expand_component(const std::string& dir, std::string_view component,
 		return;
 
 	std::vector<std::string> matches;
+	const prepared_pattern pattern = prepare_pattern(component);
 	while (const dirent* entry = readdir(handle)) {
 		const std::string_view name{entry->d_name};
 		// A leading period must be matched explicitly. `.` and `..` are never
 		// returned by a wildcard either, which the same rule covers.
-		if (!pattern_match(component, name, /*period_is_special=*/true))
+		if (!pattern_match(pattern, name, /*period_is_special=*/true))
 			continue;
 		if (!is_last && entry->d_type != DT_DIR && entry->d_type != DT_LNK && entry->d_type != DT_UNKNOWN)
 			continue;

@@ -6,8 +6,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <fstream>
 #include <string>
+#include <vector>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -394,6 +396,167 @@ TEST(Pattern, ABracketExpressionCannotSpanAPathComponent) {
 	EXPECT_TRUE(expand_pathnames(blocks, word, out));
 	ASSERT_EQ(out.size(), 1u);
 	EXPECT_EQ(out[0], word);
+}
+
+// --- characters, not bytes (#238) --------------------------------------------
+//
+// lesh reads text as UTF-8 whatever the locale (#235), and a character here is
+// grapheme::characters' character: a code point, an invalid byte on its own, or
+// a viable but unfinished sequence at the very end. Every expectation marked
+// "zsh" was measured against zsh 5.9 under en_US.UTF-8; bash 5.3 agrees except
+// where noted.
+
+namespace {
+constexpr std::string_view kEacute = "\xC3\xA9";                   // é
+constexpr std::string_view kZhong = "\xE4\xB8\xAD";                // 中
+constexpr std::string_view kMixed = "\xC3\xA9\xE4\xB8\xAD" "x";    // é中x
+} // namespace
+
+TEST(PatternUtf8, QuestionMatchesOneCharacter) {
+	EXPECT_TRUE(pattern_match("???", kMixed));    // zsh, bash: `case $x in ???)`
+	EXPECT_FALSE(pattern_match("??", kMixed));
+	EXPECT_FALSE(pattern_match("????", kMixed));
+	EXPECT_FALSE(pattern_match("??????", kMixed)) << "six bytes are three characters";
+	EXPECT_TRUE(pattern_match("?", kZhong));
+}
+
+TEST(PatternUtf8, TheIssueTableTrims) {
+	// ${x#?} ${x#??} ${x#[é]} ${x%?} on x=é中x - zsh and bash.
+	EXPECT_EQ(match_prefix("?", kMixed, false), 2u);
+	EXPECT_EQ(match_prefix("??", kMixed, false), 5u);
+	EXPECT_EQ(match_prefix("[\xC3\xA9]", kMixed, false), 2u);
+	EXPECT_EQ(match_suffix("?", kMixed, false), 1u);
+	EXPECT_EQ(match_suffix("?", "x\xE4\xB8\xAD", false), 3u);
+	EXPECT_EQ(match_suffix("??", "x\xE4\xB8\xAD", true), 4u);
+}
+
+TEST(PatternUtf8, StarStopsOnlyOnCharacterBoundaries) {
+	EXPECT_EQ(match_prefix("*", kMixed, false), 0u);
+	EXPECT_EQ(match_prefix("*", kMixed, true), 6u);
+	EXPECT_EQ(match_prefix("?*", "\xE4\xB8\xAD" "a", false), 3u);
+	EXPECT_EQ(match_suffix("*?", "a\xE4\xB8\xAD", false), 3u);
+	EXPECT_EQ(match_suffix("?*", kMixed, true), 6u);
+	EXPECT_EQ(match_suffix("*", kMixed, false), 0u);
+	// `*` backtracking resumes a character on, not a byte on.
+	EXPECT_TRUE(pattern_match("*\xE4\xB8\xAD", "a\xE4\xB8\xAD"));
+	EXPECT_TRUE(pattern_match("*?x", kMixed));
+	EXPECT_FALSE(pattern_match("*\xB8\xAD", "\xE4\xB8\xAD"))
+	    << "the tail bytes of a character are not characters of their own";
+	EXPECT_EQ(match_prefix("*\xE4\xB8\xAD", "\xE4\xB8\xAD\xE4\xB8\xAD", false), 3u);
+	EXPECT_EQ(match_prefix("*\xE4\xB8\xAD", "\xE4\xB8\xAD\xE4\xB8\xAD", true), 6u);
+}
+
+TEST(PatternUtf8, ABracketMatchesOneCharacter) {
+	EXPECT_TRUE(pattern_match("[\xC3\xA9]", kEacute));
+	EXPECT_TRUE(pattern_match("[a\xC3\xA9z]", kEacute));
+	EXPECT_FALSE(pattern_match("[\xC3\xA9]", "\xC3")) << "half of é is not é";
+	EXPECT_FALSE(pattern_match("[\xC3\xA9]", "\xA9"));
+	EXPECT_FALSE(pattern_match("[\xC3\xA9]?", kEacute))
+	    << "the set took the whole character, leaving nothing for `?`";
+}
+
+TEST(PatternUtf8, ANegatedBracketMatchesOneWholeCharacter) {
+	EXPECT_TRUE(pattern_match("[!a]", kZhong));           // zsh
+	EXPECT_TRUE(pattern_match("[^a]", kZhong));
+	EXPECT_FALSE(pattern_match("[!\xC3\xA9]", kEacute));  // zsh
+	EXPECT_TRUE(pattern_match("[!\xC3\xA9]", "e"));
+	EXPECT_EQ(match_prefix("[!a]", kMixed, false), 2u);
+}
+
+TEST(PatternUtf8, RangesCompareCodePoints) {
+	// [à-ÿ] is U+00E0..U+00FF and holds é (U+00E9) - zsh and bash.
+	EXPECT_TRUE(pattern_match("[\xC3\xA0-\xC3\xBF]", kEacute));
+	// ÿ is past é - zsh and bash.
+	EXPECT_FALSE(pattern_match("[\xC3\xA0-\xC3\xA9]", "\xC3\xBF"));
+	EXPECT_TRUE(pattern_match("[a-\xC3\xA9]", "z"));
+	EXPECT_FALSE(pattern_match("[a-\xC3\xA9]", kZhong));
+	EXPECT_TRUE(pattern_match("[\xC3\xA9-\xE4\xB8\xAD]", kZhong));
+	EXPECT_FALSE(pattern_match("[a-z]", kEacute));
+}
+
+TEST(PatternUtf8, ClassesStayAsciiAndTakeOneCharacter) {
+	// POSIX classes keep their locale-free ASCII meaning (see in_class), so é is
+	// not [:alpha:] here - zsh and bash say it is; a divergence kept deliberately
+	// until lesh has Unicode categories. What #238 fixes is the WIDTH: whichever
+	// way the class answers, it answers for the whole character.
+	EXPECT_FALSE(pattern_match("[[:alpha:]]", kEacute));
+	EXPECT_TRUE(pattern_match("[![:alpha:]]", kEacute));
+	EXPECT_TRUE(pattern_match("[[:alpha:]\xC3\xA9]", kEacute));
+	EXPECT_EQ(match_prefix("[![:alpha:]]", kMixed, false), 2u);
+}
+
+TEST(PatternUtf8, CollatingSymbolsAndEscapesTakeAWholeCharacter) {
+	EXPECT_TRUE(pattern_match("[[.\xC3\xA9.]]", kEacute));
+	EXPECT_TRUE(pattern_match("[[=\xC3\xA9=]]", kEacute));
+	EXPECT_TRUE(pattern_match("[[.a.]-[.\xC3\xA9.]]", "z"));
+	EXPECT_TRUE(pattern_match("\\\xC3\xA9", kEacute));
+	EXPECT_TRUE(pattern_match("[\\\xC3\xA9]", kEacute));
+	EXPECT_TRUE(is_pattern("[\xC3\xA9]"));
+	EXPECT_TRUE(is_pattern("[[.\xC3\xA9.]]"));
+}
+
+TEST(PatternUtf8, AnInvalidByteIsOneCharacter) {
+	// x=$'\x80\x80a' - zsh and bash: ${x#?} leaves `\x80a`.
+	constexpr std::string_view kBad = "\x80\x80" "a";
+	EXPECT_EQ(match_prefix("?", kBad, false), 1u);
+	EXPECT_TRUE(pattern_match("???", kBad));
+	EXPECT_TRUE(pattern_match("[!a]", "\x80"));   // zsh, bash
+	EXPECT_TRUE(pattern_match("[\x80]", "\x80"));  // zsh, bash
+	EXPECT_TRUE(pattern_match("\x80", "\x80"));
+	EXPECT_FALSE(pattern_match("\x81", "\x80"));
+	EXPECT_FALSE(pattern_match("[\x80-\x81]", "a"));
+	// A lone lead byte in the pattern is a character of its own, not the first
+	// byte of the subject's é - zsh (bash matches byte-wise here).
+	EXPECT_FALSE(pattern_match("\xC3?", kEacute));
+	EXPECT_FALSE(pattern_match("\xC3*", kEacute));
+	// Two invalid bytes mid-text are two characters, even though the same two at
+	// the very end would be one: the prefix is cut from the WHOLE value.
+	EXPECT_EQ(match_prefix("??", "\xE3\x81" "a", false), 2u);
+	EXPECT_EQ(match_prefix("?", "\xE3\x81" "a", true), 1u);
+	EXPECT_EQ(match_suffix("?", "\xE3\x81" "a", false), 1u);
+	EXPECT_EQ(match_suffix("??", "\xE3\x81" "a", false), 2u);
+}
+
+TEST(PatternUtf8, AnUnfinishedSequenceAtTheEndIsOneCharacterAsInTheLength) {
+	// ONE DEFINITION OF A CHARACTER: ${#x} counts `a\343\201` as two (zsh too),
+	// so `??` matches it here. zsh's matcher, unlike its own ${#x}, walks that
+	// tail byte by byte (`???` matches, ${x%?} leaves `a\343`) - lesh keeps the
+	// count and the match in agreement instead.
+	constexpr std::string_view kTail = "a\xE3\x81";
+	EXPECT_TRUE(pattern_match("??", kTail));
+	EXPECT_FALSE(pattern_match("???", kTail));
+	EXPECT_TRUE(pattern_match(kTail, kTail));
+	EXPECT_EQ(match_suffix("?", kTail, false), 2u);
+	EXPECT_EQ(match_prefix("a?", kTail, false), 3u);
+}
+
+TEST(PatternUtf8, ALeadingPeriodRuleIsUnchanged) {
+	EXPECT_FALSE(pattern_match("?\xC3\xA9", ".\xC3\xA9", true));
+	EXPECT_TRUE(pattern_match(".?", ".\xC3\xA9", true));
+}
+
+TEST(PatternUtf8, GlobbingMatchesMultibyteNamesByCharacter) {
+	lesh::testing::temp_path scratch;
+	for (const char* name : {"\xC3\xA9", "a", "ab", "\xE4\xB8\xAD\xC3\xA9"}) {
+		std::ofstream touch(scratch.file(name));
+		ASSERT_TRUE(touch.good()) << name;
+	}
+
+	lesh::buffer_pool pool{1024 * 32};
+	lesh::arena_blocks blocks{pool};
+	const auto names = [&](const char* pattern) {
+		lesh::arena_array<std::string_view> out{pool, 8};
+		EXPECT_TRUE(expand_pathnames(blocks, scratch.file(pattern), out)) << pattern;
+		std::vector<std::string> got;
+		for (const std::string_view path : out)
+			got.emplace_back(path.substr(scratch.dir().size() + 1));
+		std::sort(got.begin(), got.end());
+		return got;
+	};
+	EXPECT_EQ(names("?"), (std::vector<std::string>{"a", "\xC3\xA9"}));
+	EXPECT_EQ(names("??"), (std::vector<std::string>{"ab", "\xE4\xB8\xAD\xC3\xA9"}));
+	EXPECT_EQ(names("[\xC3\xA9]"), (std::vector<std::string>{"\xC3\xA9"}));
+	EXPECT_EQ(names("?\xC3\xA9"), (std::vector<std::string>{"\xE4\xB8\xAD\xC3\xA9"}));
 }
 
 // --- quote removal, and the two forms of one field (#210) ---------------------
