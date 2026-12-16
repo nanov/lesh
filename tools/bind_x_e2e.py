@@ -9,8 +9,9 @@ because it needs three third-party binaries and their TUIs' timing:
      to Ctrl-R. Enter in atuin's TUI puts the picked command on the line AND
      runs it (`__atuin_accept__:` -> `leshper accept-line`); Tab puts it on the
      line only, and the user's Enter runs it.
-  b. fzf: a picker over a fixed list, driven through fzf's own TUI (a query
-     typed, Enter), whose pick is appended to the line and not run.
+  b. fzf: a picker over a fixed list in fzf's widget shape, `$(... | fzf)`,
+     driven through fzf's own TUI (a query typed, Enter), whose pick is
+     appended to the line and not run.
   c. zoxide: `cd "$(zoxide query ...)"; leshper reset-prompt`, zoxide's widget
      shape, with a `{path}` prompt that has to show the new directory.
 
@@ -20,7 +21,12 @@ user's own `~/.leshrc` is never read (HOME points elsewhere).
 
 A tool that is not installed is SKIPPED, not failed.
 
+Both TUIs run inside `$( )` exactly as their stock zsh widgets have them,
+which needs a command substitution's child to stay in the terminal's
+foreground group (#237).
+
 Usage: tools/bind_x_e2e.py [path-to-lesh]   (default ./build/debug/lesh)
+       LESH_EXECUTION=inline tools/bind_x_e2e.py ...   for the inline mode
 """
 
 import fcntl
@@ -54,22 +60,14 @@ ZOXIDE = find_tool("zoxide", ["/opt/homebrew/bin/zoxide"])
 
 # atuin's zsh widget, in lesh: `zle -N` + `bindkey` is `bind -x`, `zle
 # reset-prompt` and `zle accept-line` are `leshper`'s two verbs, and `[[ == ]]`
-# is a `case`.
-#
-# THE TUI RUNS AS A FOREGROUND COMMAND, not inside `$( )`. atuin's own widget
-# captures it with `$( ... 3>&1 1>&2 2>&3)`, and in lesh that cannot work today:
-# a command substitution's child is put in a process group of its own, which is
-# never the terminal's foreground group (#160's rule, "a command substitution
-# that reads the tty fails cleanly instead of taking the terminal"), so the TUI's
-# first read of the terminal fails or stops it. A foreground command is handed
-# the terminal like any typed one; atuin draws on its stdout (the terminal) and
-# answers on its stderr, which goes to a file the function reads back.
-# `SUBST_RC` below is atuin's exact shape, run separately as a probe of that rule.
+# is a `case`. The capture is atuin's own, verbatim: `$( ... 3>&1 1>&2 2>&3)`,
+# so the TUI draws on what was stderr (the terminal) and answers on what was
+# stdout (the substitution's pipe). It reads the terminal from INSIDE `$( )`,
+# which works because a command substitution's child stays in the shell's
+# process group - the terminal's foreground group - as in zsh and bash (#237).
 ATUIN_RC = r"""
 _atuin_search() {
-  _f=$(mktemp)
-  ATUIN_SHELL=zsh ATUIN_LOG=error ATUIN_QUERY=$BUFFER atuin search "$@" -i 2>"$_f"
-  output=$(cat "$_f"); rm -f "$_f"
+  output=$(ATUIN_SHELL=zsh ATUIN_LOG=error ATUIN_QUERY=$BUFFER atuin search "$@" -i 3>&1 1>&2 2>&3)
   leshper reset-prompt
   if [ -n "$output" ]; then
     RBUFFER=''
@@ -84,31 +82,12 @@ _atuin_search() {
 bind -x '<C-r>' _atuin_search
 """
 
-# The same widget with atuin's own `$( )` capture, verbatim.
-SUBST_RC = r"""
-_atuin_subst() {
-  output=$(ATUIN_SHELL=zsh ATUIN_LOG=error ATUIN_QUERY=$BUFFER atuin search "$@" -i 3>&1 1>&2 2>&3)
-  leshper reset-prompt
-  if [ -n "$output" ]; then
-    RBUFFER=''
-    LBUFFER=$output
-    case $LBUFFER in
-      __atuin_accept__:*)
-        LBUFFER=${LBUFFER#__atuin_accept__:}
-        leshper accept-line;;
-    esac
-  fi
-}
-bind -x '<C-r>' _atuin_subst
-"""
-
-# fzf as a foreground pipeline, for the same reason: it reads its keys from
-# /dev/tty, which a `$( )` child cannot.
+# fzf's stock widget shape: the picker at the end of a pipeline inside `$( )`,
+# reading its keys from /dev/tty - in the terminal's foreground group because
+# the whole substitution is (#237).
 FZF_RC = r"""
 _fzf_pick() {
-  _f=$(mktemp)
-  printf '%s\n' 'echo fzf-one' 'echo fzf-two-$((5 + 5))' | fzf --height 6 --reverse >"$_f"
-  sel=$(cat "$_f"); rm -f "$_f"
+  sel=$(printf '%s\n' 'echo fzf-one' 'echo fzf-two-$((5 + 5))' | fzf --height 6 --reverse)
   if [ -n "$sel" ]; then LBUFFER=$LBUFFER$sel; fi
   leshper reset-prompt
 }
@@ -273,6 +252,11 @@ def main():
 		"_ZO_DATA_DIR": os.path.join(home, "zoxide"),
 	}
 
+	# `LESH_EXECUTION=inline tools/bind_x_e2e.py` runs the same checks in the
+	# other execution mode (#208); unset is the fiber.
+	if os.environ.get("LESH_EXECUTION"):
+		env["LESH_EXECUTION"] = os.environ["LESH_EXECUTION"]
+
 	rc = "prompt '[{path}]>'\n"
 	if ATUIN:
 		env.update(atuin_env(home))
@@ -353,22 +337,6 @@ def main():
 	finally:
 		shell.close()
 
-	# ATUIN'S OWN `$( )` SHAPE, as information and not as a check: it is expected
-	# to fail while a command substitution's child cannot read the terminal.
-	if ATUIN:
-		with open(os.path.join(home, ".leshrc"), "w") as f:
-			f.write("prompt '[{path}]>'\n" + SUBST_RC)
-		probe = Shell(path, home, env)
-		try:
-			probe.wait_for("[~]>")
-			probe.send("\x12")
-			drew = probe.wait_for("echo atuin-picked-$((6 * 7))", timeout=5)
-			print(("  INFO  " if not drew else "  NOTE  ")
-			      + "atuin with its own `$( )` capture: "
-			      + ("the TUI drew" if drew else "the TUI never drew (a `$( )` child cannot "
-			                                     "read the terminal)"))
-		finally:
-			probe.close()
 	shutil.rmtree(home, ignore_errors=True)
 
 	for name, tool in (("atuin", ATUIN), ("fzf", FZF), ("zoxide", ZOXIDE)):

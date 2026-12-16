@@ -42,15 +42,13 @@ A key can also run a shell function mid-edit (`bind -x`). Inside it, `$BUFFER`,
 `$LBUFFER`, `$RBUFFER` and `$CURSOR` read and write the line, and `leshper
 accept-line` / `leshper reset-prompt` do what zsh's `zle accept-line` /
 `zle reset-prompt` do. That is enough for the zsh widgets of atuin, fzf and
-zoxide, adapted:
+zoxide, in their stock shape:
 
 ```sh
 # atuin: Ctrl-R opens its search; Enter puts the pick on the line and runs it,
 # Tab only puts it there (needs `enter_accept = true` in atuin's config).
 _atuin_search() {
-  _f=$(mktemp)
-  ATUIN_SHELL=zsh ATUIN_LOG=error ATUIN_QUERY=$BUFFER atuin search "$@" -i 2>"$_f"
-  output=$(cat "$_f"); rm -f "$_f"
+  output=$(ATUIN_SHELL=zsh ATUIN_LOG=error ATUIN_QUERY=$BUFFER atuin search "$@" -i 3>&1 1>&2 2>&3)
   leshper reset-prompt
   if [ -n "$output" ]; then
     RBUFFER=''
@@ -65,9 +63,8 @@ bind -x '<C-r>' _atuin_search
 
 # fzf: append a picked file to the line.
 _fzf_file() {
-  _f=$(mktemp)
-  fzf --height 40% >"$_f" && LBUFFER="$LBUFFER$(cat "$_f")"
-  rm -f "$_f"
+  LBUFFER="$LBUFFER$(fzf --height 40%)"
+  leshper reset-prompt
 }
 bind -x '<C-t>' _fzf_file
 
@@ -76,10 +73,11 @@ _z_jump() { d=$(zoxide query -- $BUFFER) && cd "$d" && BUFFER='' && leshper rese
 bind -x '<C-g>' _z_jump
 ```
 
-One difference from the zsh originals: each TUI runs as an ordinary command and
-writes its answer to a file, instead of running inside `$( )`. In lesh, a
-command substitution's child cannot read the terminal yet, so atuin's own
-`output=$(atuin search -i ... 3>&1 1>&2 2>&3)` never receives a key.
+The TUIs read the terminal from inside `$( )`, as they do in zsh: a command
+substitution's child stays in the shell's process group, which is the
+terminal's foreground group. The same rule lets `x=$(head -1)` at the prompt
+read a typed line. Ctrl-C during a `$( )` ends the child and abandons the rest
+of the line.
 
 `tools/bind_x_e2e.py` runs these against the real tools on a pseudo-terminal,
 with a throwaway home directory.
