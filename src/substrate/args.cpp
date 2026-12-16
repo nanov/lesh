@@ -441,8 +441,8 @@ scan_result parse_core(std::span<const option> rows, leading_numeric_hook leadin
 //     usage: cd [-L] [-P] [-e] [operand...]
 //       -L            resolve `..` against the logical working directory
 //
-// No `--help` is wired to it: POSIX builtins do not have one, and the `help`
-// builtin #148 defers is a later ticket. Today the tests are its only caller.
+// No `--help` is wired to it: POSIX builtins do not have one. The `help`
+// builtin (#148) is its caller, through each utility's `usage_*`.
 
 void write_usage(const sink& out, std::string_view name, std::span<const option> rows) {
 	// A LONG-ONLY ROW IS SPELLED BY ITS NAME in both halves - `[--zero]` in the

@@ -116,7 +116,7 @@ constexpr std::size_t escape_length(std::string_view bytes, std::size_t pos) {
 // recognized escape sequences (CSI/OSC/SS3, see above), which contribute
 // nothing themselves. Pure, allocation-free, thread-safe on an immutable
 // `bytes` view (C-4): reads only its arguments and the constexpr tables
-// `string_width` already reads, so it is as callable from a worker as from
+// `string_width` already reads, so it is callable from any thread, not only
 // the loop thread.
 constexpr int display_width(std::string_view bytes,
                             const width_policy& policy = default_width_policy) {

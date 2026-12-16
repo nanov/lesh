@@ -12,6 +12,7 @@
 // src/legacy/; #28 deleted that caller and #100 threw the containers after it. The
 // two DISABLED tests that recorded their defects went too: a permanently disabled
 // test is a comment with a build cost, and the defects belong to code that is gone.
+// (The `inline_vector` in substrate/ today is #162's, a different container.)
 //
 // ---------------------------------------------------------------------------
 // THE ONE NUMERIC-OPERAND PARSER (substrate/numeric.h, issue #63).

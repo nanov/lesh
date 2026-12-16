@@ -30,7 +30,7 @@
 //   any correctness decision rests on, because atfork handlers "may have not
 //   yet run" - fish's own comment, and the reason its signal handler compares
 //   `getpid()` to the main pid instead. The signal path in the host's loop does
-//   the same; this flag is for `assert_no_alloc_in_child()` and nothing else.
+//   the same; this flag is for `assert_not_in_forked_child()` and nothing else.
 //
 // WHY A HEADER IN THE SUBSTRATE. The exec lanes are the shell's - the executor
 // forks, and those lanes never enter the editor - while the quiesce-boundary
