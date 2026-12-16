@@ -514,9 +514,7 @@ std::string_view tree_walking_executor::joined_text(std::string_view text,
 	return {block, written};
 }
 
-// Applies every redirection on a command, LEFT TO RIGHT. The order is
-// observable: `>a >b` leaves the fd pointing at b while creating both files.
-// Feeds a here-document body to stdin.
+// Feeds a here-document body to its fd - stdin unless one was written.
 //
 // Written into a pipe rather than a temporary file: no filesystem, no cleanup,
 // and no window where a signal leaves a stray file behind. The cost is the pipe
@@ -643,6 +641,8 @@ bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
 	return true;
 }
 
+// Applies every redirection on a command, LEFT TO RIGHT. The order is
+// observable: `>a >b` leaves the fd pointing at b while creating both files.
 bool tree_walking_executor::apply_redirections(const tree& t, node_index command,
                                                arena_array<saved_fd>* restore) {
 	const node& self = t[command];
