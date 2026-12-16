@@ -1751,7 +1751,10 @@ int32_t lesh_pager_move(lesh_editor* editor, int64_t by, uint32_t axis) {
 	const std::int64_t step = axis == LESH_PAGER_BY_ROW
 	                              ? static_cast<std::int64_t>(std::max<std::uint16_t>(1, grid.columns))
 	                              : 1;
-	lesh::leshper::pager_move(pager, by * step);
+	// Folded to one lap before the multiply: the wrap makes every lap the same
+	// answer, and `by` is an extension's int64 that a product can overflow.
+	const auto lap = static_cast<std::int64_t>(pager.candidates.size());
+	lesh::leshper::pager_move(pager, (by % lap) * step);
 	lesh::leshper::pager_reveal(pager, grid);
 	return LESH_OK;
 }
