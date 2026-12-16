@@ -71,10 +71,6 @@ bool request_ok(const lesh_request* token) noexcept {
 	} while (0)
 
 // ---------------------------------------------------------------------------
-// Names
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // Text geometry, over the staged bytes.
 //
 // The editor owns this so no binding has to. #108's segmenter is the authority
@@ -131,10 +127,10 @@ std::size_t line_end_of(std::string_view text, std::size_t offset) noexcept {
 	return offset;
 }
 
-// Skip trailing blanks, then take the run of non-blanks. The same rule
-// editor.cpp's `backward_word_start` uses, and the same placeholder: C-6 makes
-// the lexer independently callable so this becomes token-wise, at which point
-// both sites change to a call into the syntax layer.
+// Skip trailing blanks, then take the run of non-blanks - readline's
+// `unix-word-rubout`, which is also what C-w in the picker's query deletes. A
+// placeholder: C-6 makes the lexer independently callable so this becomes
+// token-wise, at which point it changes to a call into the syntax layer.
 std::size_t prev_word_of(std::string_view text, std::size_t offset) noexcept {
 	offset = clamp_into(text, offset);
 	while (offset > 0 && is_blank(text[offset - 1]))
@@ -595,16 +591,6 @@ int32_t requery(lesh_editor* editor) {
 		return LESH_ERR_NOTFOUND;
 	}
 	return LESH_OK;
-}
-
-// A word for C-w is blank-delimited, readline's `unix-word-rubout`: back over
-// blanks, then back over what is not blank.
-std::size_t word_start_before(std::string_view text, std::size_t at) noexcept {
-	while (at > 0 && is_blank(text[at - 1]))
-		--at;
-	while (at > 0 && !is_blank(text[at - 1]))
-		--at;
-	return at;
 }
 } // namespace
 
@@ -1868,7 +1854,7 @@ int32_t lesh_picker_edit(lesh_editor* editor, uint32_t op, const char* bytes, si
 			return requery(editor);
 		}
 		case LESH_PICKER_KILL_WORD_BACKWARD: {
-			const std::size_t from = word_start_before(query, at);
+			const std::size_t from = prev_word_of(query, at);
 			if (from == at)
 				return LESH_OK;
 			query.erase(from, at - from);

@@ -69,7 +69,6 @@ public:
 	text_buffer() = default;
 
 	[[nodiscard]] std::string_view text() const noexcept { return _bytes; }
-	[[nodiscard]] size_t size_in_bytes() const noexcept { return _bytes.size(); }
 	[[nodiscard]] bool empty() const noexcept { return _bytes.empty(); }
 
 	[[nodiscard]] position begin_position() const noexcept {
