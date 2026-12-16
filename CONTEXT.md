@@ -1025,8 +1025,8 @@ a scan: this session's items since its last vacuum, then its OWN ARCHIVE
 frames newest first, then the blob. A command line shows once, at its
 highest-ranked occurrence, so a line this session ever ran stays in the own
 tiers however recently a sibling ran it too. The autosuggester, any search
-over the store and Up/Down (#253) inherit the order; Ctrl-R does not exist yet
-(#251).
+over the store, Up/Down (#253) and Ctrl-R's **History picker** (#251) inherit
+the order.
 _Avoid_: re-reading the whole log on a wake; telling own from foreign by
 scanning the blob for `session_id`; calling a sibling's command "imported" -
 nothing is copied into this session's own tiers.
@@ -1049,8 +1049,42 @@ zsh keeps the edit in the walk instead. A step is an index into what the
 host's cursor has already yielded, or one more entry from it - never a walk
 of the store. Every entry shows once (#248's rule), so there are no
 consecutive duplicates to skip.
-_Avoid_: calling it a search - Ctrl-R is #251's, and vi command mode's `<C-r>`
-is still redo; re-walking the store per keypress.
+_Avoid_: calling it a search - that is the **History picker**, and vi command
+mode's `<C-r>` is still redo; re-walking the store per keypress.
+
+**History picker** _[lesh]_:
+Emacs `<C-r>` (#251): a ten-row list under the prompt, drawn by the pager's
+renderer, with the query on the edit line and the buffer untouched until the
+picker closes. The query opens as the current line. Its words are split on
+spaces and every word must appear as a substring, in any order; a word with an
+uppercase letter is case-sensitive and the rest are not (fzf's per-word smart
+case, which atuin also follows). Up/Down and `<C-p>`/`<C-n>` move the selection;
+Enter puts the selection on the line and runs it, Tab and Right put it on the
+line to edit, Esc and `<C-g>` leave the line as it was. `<C-r>` again cycles
+the FILTER: global (the **Shared history** order, own first), session (this
+session's commands only) and directory (entries whose recorded cwd is the
+logical `$PWD`). The header names the filter and shows `N/T`. The EDITOR owns
+the query, the filter number, the selection and the ten-row window; the HOST
+owns the matches, answering `want_picker` synchronously from one snapshot
+taken when the picker opens (`fresh`), as the **History walk** does. A longer
+query narrows the previous answer, Backspace returns to an answer already
+computed, and a warm keystroke allocates nothing. vi modes leave `<C-r>`
+alone: zsh 5.9's viins binds it to redisplay, fish 4.9's vi insert leaves it
+unbound, and vi command mode's is redo.
+_Avoid_: calling it the pager (it reuses the pager's drawing, not its state or
+keymap); expecting the directory filter to find a command whose newest run was
+elsewhere - one entry is kept per command line, with that run's cwd.
+
+**History import** _[lesh]_:
+`leshper import atuin [path]` (#251) copies atuin's history into lesh's: one
+record per command line with its newest run's time, cwd, exit status and
+session, entered through an ordinary vacuum so it ranks with the other
+sessions. A row lesh already holds at that time or later is skipped, so a
+second run imports nothing. atuin's `history.db` is read by a minimal SQLite
+reader that opens the database and its `-wal` read-only and creates nothing
+beside them. atuin's duration is dropped: `history.fbs` has no field for it.
+_Avoid_: calling it sync (#255); expecting imported commands to rank as this
+session's own.
 
 **Capability surface** _[lesh]_:
 The flat C ABI a plugin is written against. Everything a plugin can do, and nothing

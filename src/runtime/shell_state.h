@@ -50,6 +50,8 @@ class binding_console;
 class prompt_console;
 // And the editor's (#186): the line being edited, as `$BUFFER` and friends.
 class editor_console;
+// And the history's (#251): `leshper import`, which writes lesh's history file.
+class history_console;
 // And the third thing installed on those terms (#165): one row of the extension
 // builtin table leshnici hands the runtime at startup. Declared in
 // runtime/builtins.h, where `builtin_result` is, and only NAMED here - the span
@@ -769,6 +771,15 @@ public:
 	}
 	[[nodiscard]] editor_console* editor() const noexcept { return _editor_console; }
 
+	// lesh's history, for the verbs that import into it (#251), or null when
+	// nothing installed one. Unlike the consoles above it is installed in BOTH
+	// modes by `src/main.cpp`: an import is a file operation, and `lesh -c
+	// 'leshper import atuin'` is as good a place to run it as the prompt.
+	void set_history_console(history_console* console) noexcept {
+		_history_console = console;
+	}
+	[[nodiscard]] history_console* history() const noexcept { return _history_console; }
+
 	// --- cooperation (#199, step 1a of #145) -----------------------------------
 	//
 	// WHOEVER IS HOSTING THIS SHELL, and the third thing installed on the consoles'
@@ -909,6 +920,8 @@ private:
 	// Non-owning; see set_editor_console. Null in every non-interactive shell,
 	// where the four names it answers are ordinary variables.
 	editor_console* _editor_console = nullptr;
+	// Non-owning; see set_history_console.
+	history_console* _history_console = nullptr;
 	// Non-owning; see set_cooperation. NEVER NULL - the static no-op is what a
 	// shell nobody hosts cooperates with, so the runtime has no null check for it.
 	runtime::cooperation* _cooperation = &noop_cooperation();

@@ -494,6 +494,115 @@ void close_pager(lesh_editor* editor) {
 		target.keymaps.pop();
 	target.pager.clear();
 }
+
+// --- The picker's two helpers (#251) ----------------------------------------
+
+constexpr std::string_view picker_keymap_name = lesh::leshper::keymap_registry::picker;
+
+// Asks the host for the window the selection is in and copies it into the
+// state. The window is the VISIBLE one - `picker_visible_rows` at the state's
+// terminal height - and it scrolls the least it can to keep the selection in
+// it, the pager's `pager_reveal` rule in one dimension.
+//
+// COPIES INTO WHAT IS THERE: `assign` into each row's string and `clear` plus
+// `push_back` on the span vector keep every capacity, so a settled picker's
+// keystroke allocates only when a row longer than any it has held arrives.
+bool ask_picker(lesh_editor* editor, bool fresh) {
+	lesh::leshper::state& target = *editor->target;
+	lesh::leshper::picker_state& picker = target.picker;
+	if (editor->registry == nullptr || editor->registry->host == nullptr)
+		return false;
+	lesh::leshper::host& door = *editor->registry->host;
+
+	const std::size_t count = lesh::leshper::picker_visible_rows(target.rows);
+	if (picker.selected < picker.first)
+		picker.first = picker.selected;
+	else if (picker.selected >= picker.first + count)
+		picker.first = picker.selected - count + 1;
+
+	const lesh::leshper::want_picker asked{
+		.computed_against = target.gen,
+		.source = picker.source,
+		.filter = picker.filter,
+		.query = picker.query.data(),
+		.query_length = picker.query.size(),
+		.first = picker.first,
+		.count = count,
+		.fresh = fresh,
+		.closing = false,
+	};
+	lesh::leshper::picker_rows answer{};
+	if (!door.carry_out(asked, answer))
+		return false;
+
+	picker.filter = answer.filter;
+	picker.label.assign(answer.label == nullptr ? "" : answer.label, answer.label_length);
+	picker.total = answer.total;
+	if (picker.rows.size() < answer.row_count)
+		picker.rows.resize(answer.row_count);
+	picker.spans.clear();
+	for (std::size_t at = 0; at < answer.row_count; ++at) {
+		const lesh::leshper::picker_row_view& from = answer.rows[at];
+		lesh::leshper::picker_row& into = picker.rows[at];
+		into.text.assign(from.text == nullptr ? "" : from.text, from.length);
+		into.first_span = static_cast<std::uint32_t>(picker.spans.size());
+		into.span_count = static_cast<std::uint32_t>(from.span_count);
+		for (std::size_t s = 0; s < from.span_count; ++s)
+			picker.spans.push_back(from.spans[s]);
+	}
+	picker.row_count = answer.row_count;
+	// A list that shrank under the selection - it cannot, today, because every
+	// question that changes the list also resets the selection; this is the
+	// guard for the day one does not.
+	if (picker.total == 0) {
+		picker.selected = 0;
+		picker.first = 0;
+	} else if (picker.selected >= picker.total) {
+		picker.selected = picker.total - 1;
+	}
+	++picker.revision;
+	return true;
+}
+
+// Closes the picker: the layer it pushed, the host's snapshot, the state.
+void close_picker(lesh_editor* editor) {
+	lesh::leshper::state& target = *editor->target;
+	if (!target.picker.active)
+		return;
+	if (!target.keymaps.layers.empty() && target.keymaps.layers.back() == picker_keymap_name)
+		target.keymaps.pop();
+	if (editor->registry->host != nullptr) {
+		lesh::leshper::want_picker closing{};
+		closing.computed_against = target.gen;
+		closing.source = target.picker.source;
+		closing.closing = true;
+		lesh::leshper::picker_rows ignored{};
+		(void)editor->registry->host->carry_out(closing, ignored);
+	}
+	target.picker.end();
+}
+
+// The query changed: back to the best row, and the window with it.
+int32_t requery(lesh_editor* editor) {
+	lesh::leshper::picker_state& picker = editor->target->picker;
+	picker.selected = 0;
+	picker.first = 0;
+	if (!ask_picker(editor, false)) {
+		close_picker(editor);
+		return LESH_ERR_NOTFOUND;
+	}
+	return LESH_OK;
+}
+
+// A word for C-w is blank-delimited, readline's `unix-word-rubout`: back over
+// blanks, then back over what is not blank.
+std::size_t word_start_before(std::string_view text, std::size_t at) noexcept {
+	while (at > 0 && is_blank(text[at - 1]))
+		--at;
+	while (at > 0 && !is_blank(text[at - 1]))
+		--at;
+	return at;
+}
 } // namespace
 
 // ===========================================================================
@@ -1684,6 +1793,202 @@ int32_t lesh_pager_filter_pop(lesh_editor* editor) {
 	return LESH_ERR_NOTFOUND;
 }
 
+// --- The picker (#251) -------------------------------------------------------
+//
+// WRITTEN THROUGH TO THE STATE, the pager's reasoning: the picker is not in the
+// undo history and dispatch reads the keymap stack back the instant the action
+// returns. The one write that touches the buffer - the accept - stages, so it
+// is one undo entry through the ordinary commit.
+
+int32_t lesh_picker_open(lesh_editor* editor, uint32_t source, const char* query,
+                         size_t length) {
+	LESH_EDITOR_HANDLE(editor);
+	if (query == nullptr && length != 0)
+		return LESH_ERR_INVAL;
+	if (editor->registry == nullptr || editor->registry->host == nullptr)
+		return LESH_ERR_NOTFOUND;
+	close_picker(editor);
+	// ONE MENU AT A TIME: a completion pager open under the picker would be a
+	// second opaque layer the picker's Esc does not close.
+	close_pager(editor);
+
+	lesh::leshper::picker_state& picker = editor->target->picker;
+	picker.active = true;
+	picker.source = source;
+	picker.filter = 0;
+	picker.query.assign(query == nullptr ? "" : query, length);
+	picker.cursor = picker.query.size();
+	picker.selected = 0;
+	picker.first = 0;
+	if (!ask_picker(editor, true)) {
+		picker.end();
+		return LESH_ERR_NOTFOUND;
+	}
+	editor->target->keymaps.push(picker_keymap_name);
+	return LESH_OK;
+}
+
+int32_t lesh_picker_edit(lesh_editor* editor, uint32_t op, const char* bytes, size_t length) {
+	LESH_EDITOR_HANDLE(editor);
+	if (bytes == nullptr && length != 0)
+		return LESH_ERR_INVAL;
+	lesh::leshper::picker_state& picker = editor->target->picker;
+	if (!picker.active)
+		return LESH_ERR_NOTFOUND;
+
+	std::string& query = picker.query;
+	const std::size_t at = snap_back(query, picker.cursor);
+	switch (op) {
+		case LESH_PICKER_INSERT:
+			if (length == 0)
+				return LESH_OK;
+			query.insert(at, bytes, length);
+			picker.cursor = at + length;
+			return requery(editor);
+		case LESH_PICKER_DELETE_BACKWARD: {
+			if (at == 0)
+				return LESH_OK;
+			const std::size_t from = lesh::grapheme::prev_boundary(query, at);
+			query.erase(from, at - from);
+			picker.cursor = from;
+			return requery(editor);
+		}
+		case LESH_PICKER_DELETE_FORWARD: {
+			if (at >= query.size())
+				return LESH_OK;
+			const std::size_t to = lesh::grapheme::next_boundary(query, at);
+			query.erase(at, to - at);
+			picker.cursor = at;
+			return requery(editor);
+		}
+		case LESH_PICKER_KILL_WORD_BACKWARD: {
+			const std::size_t from = word_start_before(query, at);
+			if (from == at)
+				return LESH_OK;
+			query.erase(from, at - from);
+			picker.cursor = from;
+			return requery(editor);
+		}
+		case LESH_PICKER_KILL_TO_START:
+			if (at == 0)
+				return LESH_OK;
+			query.erase(0, at);
+			picker.cursor = 0;
+			return requery(editor);
+		case LESH_PICKER_KILL_TO_END:
+			if (at >= query.size())
+				return LESH_OK;
+			query.erase(at);
+			picker.cursor = at;
+			return requery(editor);
+		case LESH_PICKER_CURSOR_LEFT:
+			picker.cursor = at == 0 ? 0 : lesh::grapheme::prev_boundary(query, at);
+			break;
+		case LESH_PICKER_CURSOR_RIGHT:
+			picker.cursor = at >= query.size() ? at : lesh::grapheme::next_boundary(query, at);
+			break;
+		case LESH_PICKER_CURSOR_START:
+			picker.cursor = 0;
+			break;
+		case LESH_PICKER_CURSOR_END:
+			picker.cursor = query.size();
+			break;
+		default:
+			return LESH_ERR_INVAL;
+	}
+	++picker.revision;
+	return LESH_OK;
+}
+
+int32_t lesh_picker_move(lesh_editor* editor, int64_t by) {
+	LESH_EDITOR_HANDLE(editor);
+	lesh::leshper::picker_state& picker = editor->target->picker;
+	if (!picker.active)
+		return LESH_ERR_NOTFOUND;
+	if (picker.total == 0 || by == 0)
+		return LESH_OK;
+	// CLAMPED, not wrapped: the far end of a history is its oldest entry, and a
+	// Down that wrapped to the top of a ten-thousand-line list would be a jump
+	// nobody meant. atuin clamps too.
+	const std::size_t last = picker.total - 1;
+	std::size_t to = picker.selected;
+	if (by > 0)
+		to = static_cast<std::uint64_t>(by) >= last - to ? last : to + static_cast<std::size_t>(by);
+	else
+		to = static_cast<std::uint64_t>(-(by + 1)) + 1 >= to
+		         ? 0
+		         : to - (static_cast<std::size_t>(-(by + 1)) + 1);
+	if (to == picker.selected)
+		return LESH_OK;
+	picker.selected = to;
+	// INSIDE THE WINDOW IS A REPAINT, OUTSIDE IS A QUESTION: the host is asked
+	// only when the selection scrolls the list.
+	if (picker.selected_row() < picker.row_count) {
+		++picker.revision;
+		return LESH_OK;
+	}
+	if (!ask_picker(editor, false)) {
+		close_picker(editor);
+		return LESH_ERR_NOTFOUND;
+	}
+	return LESH_OK;
+}
+
+int32_t lesh_picker_cycle_filter(lesh_editor* editor) {
+	LESH_EDITOR_HANDLE(editor);
+	lesh::leshper::picker_state& picker = editor->target->picker;
+	if (!picker.active)
+		return LESH_ERR_NOTFOUND;
+	++picker.filter;   // the host wraps it into the source's range
+	return requery(editor);
+}
+
+int32_t lesh_picker_accept(lesh_editor* editor) {
+	LESH_EDITOR_HANDLE(editor);
+	const lesh::leshper::picker_state& picker = editor->target->picker;
+	if (!picker.active)
+		return LESH_ERR_NOTFOUND;
+	const std::size_t row = picker.selected_row();
+	if (row >= picker.row_count)
+		return LESH_ERR_NOTFOUND;
+	// THE WHOLE BUFFER, cursor at the end - where a recall lands (#253), and
+	// where atuin and fish leave it.
+	editor->staged.assign(picker.rows[row].text);
+	editor->staged_cursor = editor->staged.size();
+	editor->buffer_written = true;
+	editor->cursor_written = true;
+	close_picker(editor);
+	return LESH_OK;
+}
+
+int32_t lesh_picker_close(lesh_editor* editor) {
+	LESH_EDITOR_HANDLE(editor);
+	close_picker(editor);
+	return LESH_OK;
+}
+
+int32_t lesh_picker_status(lesh_editor* editor, int32_t* open_out, uint32_t* source_out,
+                           uint32_t* filter_out, size_t* total_out, size_t* selected_out) {
+	LESH_EDITOR_HANDLE(editor);
+	const lesh::leshper::picker_state& picker = editor->target->picker;
+	if (open_out != nullptr)
+		*open_out = picker.active ? 1 : 0;
+	if (source_out != nullptr)
+		*source_out = picker.source;
+	if (filter_out != nullptr)
+		*filter_out = picker.filter;
+	if (total_out != nullptr)
+		*total_out = picker.total;
+	if (selected_out != nullptr)
+		*selected_out = picker.selected;
+	return LESH_OK;
+}
+
+int32_t lesh_picker_query(lesh_editor* editor, char* out, size_t capacity, size_t* length_out) {
+	LESH_EDITOR_HANDLE(editor);
+	return copy_out(editor->target->picker.query, out, capacity, length_out);
+}
+
 } // extern "C"
 
 // ===========================================================================
@@ -1760,6 +2065,9 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	const std::size_t pager_selected_before = target.pager.selected;
 	const std::uint16_t pager_scroll_before = target.pager.scroll_row;
 	const std::size_t pager_count_before = target.pager.candidates.size();
+	// The picker's, the same rule with one integer (#251): its query is not the
+	// buffer, so a typed character moves neither half of the rule below.
+	const std::uint64_t picker_revision_before = target.picker.revision;
 
 	// The handle is a member, reused: dispatch happens once per keystroke and
 	// N-2 wants the hot path free of allocation the loop did not have to do.
@@ -1943,7 +2251,8 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	const bool pager_changed = target.pager.open != pager_open_before
 	                           || target.pager.selected != pager_selected_before
 	                           || target.pager.scroll_row != pager_scroll_before
-	                           || target.pager.candidates.size() != pager_count_before;
+	                           || target.pager.candidates.size() != pager_count_before
+	                           || target.picker.revision != picker_revision_before;
 	if (target.gen != before || result.cursor_moved || pager_changed) {
 		result.produced.push_back(render_request{});
 		if (target.gen != before)

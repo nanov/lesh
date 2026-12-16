@@ -38,3 +38,10 @@ which is what this rule actually protects against.
   this rule. If a library does the job better and fits the data-oriented constraints, it
   is a candidate. See the substrate hardening phase.
 - Binary size and startup time stay measurable and attributable.
+- Reading atuin's SQLite history (#251) was the second test. libsqlite was allowed
+  vendored and was not taken: the import needs a few percent of SQLite (header, WAL
+  frames, one table b-tree, overflow pages), the amalgamation is ~9 MB of source, and
+  a read-only connection to a WAL database still writes the `-shm` file beside it,
+  which breaks the owner's rule that atuin's files are never written. A ~700-line
+  read-only reader over the frozen file format (`src/ui/history/sqlite_reader.*`)
+  writes nothing.

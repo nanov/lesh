@@ -910,7 +910,7 @@ void store::maybe_vacuum() {
 	(void)vacuum_now();
 }
 
-vacuum_result store::vacuum_now() {
+vacuum_result store::vacuum_now(std::span<const record> imported) {
 	++_vacuums;
 	if (_data_path.empty())
 		return vacuum_result{.status = vacuum_status::refused};
@@ -919,7 +919,8 @@ vacuum_result store::vacuum_now() {
 	// unwritten ones alone are not enough. The spans borrow `_new_items`, which
 	// nothing touches until `vacuum` returns.
 	std::vector<record> session;
-	session.reserve(_new_items.size());
+	session.reserve(_new_items.size() + imported.size());
+	session.assign(imported.begin(), imported.end());
 	for (const std::shared_ptr<const item>& one : _new_items) {
 		if (one->pending || one->mode != persist_mode::disk)
 			continue;
@@ -1216,6 +1217,18 @@ public:
 		if (!_walk.next(_scratch))
 			return false;
 		entry = as_text(_scratch.what.cmd);
+		return true;
+	}
+
+	// #251's step: the record's `cwd`, and "own" as the merge walk ranks it -
+	// the session tier and its archive - so the picker's session filter is the
+	// same set Up ranks first, never a scan of `session_id`.
+	bool next_item(item& entry) override {
+		if (!_walk.next(_scratch))
+			return false;
+		entry.text = as_text(_scratch.what.cmd);
+		entry.cwd = as_text(_scratch.what.cwd);
+		entry.own = _scratch.from == merged_entry::origin::session;
 		return true;
 	}
 

@@ -41,6 +41,7 @@ x .d88"               z`    ^%    .uef^"
 #include "runtime/shell_state.h"
 #include "substrate/log.h"
 #include "syntax/parser.h"
+#include "ui/history/import.h"
 #include "ui/session.h"
 
 namespace {
@@ -270,6 +271,11 @@ int main(int argc, char **argv) {
 	// search and nothing else - which is what keeps the conformance corpus, every
 	// line of it non-interactive, measuring the same shell it measured before.
 	state.opts().leshnici = inv.leshnici.value_or(interactive);
+	// `leshper import` (#251), in both modes for the same reason: what it writes
+	// is lesh's history file, and a script may write it as well as a prompt.
+	// The data directory is the one an interactive session's store opens.
+	lesh::ui::history::import_console importer{lesh::ui::history::store::default_data_directory()};
+	state.set_history_console(&importer);
 	// $0. With -c the operand after the command string is the command name, not
 	// the first positional parameter - which is why first_argument is past it.
 	// parse_invocation falls back to argv[0] when no operand names $0, so this

@@ -286,6 +286,34 @@ struct history_entry {
 	std::size_t length = 0;
 };
 
+// The HOST's answer to `want_picker` (#251).
+//
+// BORROWED, like the other two answers: every pointer is into storage the host
+// keeps until the next `want_picker` it carries out, and the one reader is the
+// `lesh_picker_*` call that asked, which copies the window into
+// `state::picker` before it returns.
+//
+// `filter` is the filter the host APPLIED, which is the asked one wrapped into
+// the source's range - so cycling is "ask for the next one" and the editor never
+// needs to know how many filters a source has. `label` is the host's word for
+// it, drawn in the list's header row.
+struct picker_row_view {
+	const char* text = nullptr;
+	std::size_t length = 0;
+	const picker_span* spans = nullptr;
+	std::size_t span_count = 0;
+};
+
+struct picker_rows {
+	generation computed_against;
+	std::uint32_t filter = 0;
+	const char* label = nullptr;
+	std::size_t label_length = 0;
+	std::size_t total = 0;
+	const picker_row_view* rows = nullptr;
+	std::size_t row_count = 0;
+};
+
 // NOTHING THE HOST CONSTRUCTS PER TURN ALLOCATES (N-2), and the compiler says so.
 //
 // TWO EXCEPTIONS, both of them text the user produced and neither of them a
@@ -301,6 +329,7 @@ static_assert(std::is_trivially_copyable_v<signal_event>);
 static_assert(std::is_trivially_copyable_v<timer_fired>);
 static_assert(std::is_trivially_copyable_v<completion_candidates>);
 static_assert(std::is_trivially_copyable_v<history_entry>);
+static_assert(std::is_trivially_copyable_v<picker_rows>);
 
 // The only way into the editor (A-9).
 //

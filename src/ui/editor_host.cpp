@@ -170,6 +170,30 @@ bool editor_host::carry_out(const leshper::want_history& what, leshper::history_
 void editor_host::end_history_walk() noexcept {
 	_walk.reset();
 	_walked.clear();
+	// And a picker's snapshot, for the same reason: a line ended under it.
+	_picker.close();
+}
+
+bool editor_host::carry_out(const leshper::want_picker& what, leshper::picker_rows& answer) {
+	if (what.source != LESH_PICKER_HISTORY || _history == nullptr)
+		return false;
+	if (what.closing) {
+		_picker.close();
+		return true;
+	}
+	// A NEW PICKER TAKES A NEW SNAPSHOT, and only a new one does - the rule Up's
+	// walk follows. A question that finds none held (the line ended under an
+	// open picker) opens one rather than answering nothing.
+	if (what.fresh || !_picker.is_open()) {
+		std::string_view pwd;
+		if (_knowledge == nullptr || !_knowledge->variable("PWD", pwd))
+			pwd = {};
+		_picker.open(*_history, pwd);
+	}
+	_picker.answer(std::string_view{what.query == nullptr ? "" : what.query, what.query_length},
+	               what.filter, what.first, what.count, answer);
+	answer.computed_against = what.computed_against;
+	return true;
 }
 
 } // namespace lesh::ui

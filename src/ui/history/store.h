@@ -78,6 +78,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -361,7 +362,12 @@ public:
 	// thing between this and the ordinary path - twenty-five `resolve_pending`
 	// calls do exactly this, and a suite that had to make twenty-five of them
 	// per assertion would be a suite nobody reads.
-	vacuum_result vacuum_now();
+	//
+	// `imported` (#251) rides along with this session's records: commands from
+	// another shell's history, which the merge treats like any other session's
+	// - deduplicated on `cmd`, the newest run kept, ranked by recency among the
+	// OTHERS, because they enter the blob and never this session's archive.
+	vacuum_result vacuum_now(std::span<const record> imported = {});
 
 	// Vacuums attempted this session, whatever they answered.
 	[[nodiscard]] std::size_t vacuums() const noexcept { return _vacuums; }

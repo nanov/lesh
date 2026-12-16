@@ -4014,3 +4014,65 @@ TEST(UiPtyExecution, ASiblingsNewerCommandComesAfterOwnOnesInTheWalkInBothModes)
 			<< a.seen();
 	}
 }
+
+// ===========================================================================
+// Ctrl-R's history picker, on the real binary (#251)
+// ===========================================================================
+//
+// The same rule as Up's: what is asserted is what RUNS. A picked line shows its
+// computed marker a second time only by being executed.
+
+TEST(UiPtyExecution, CtrlRFindsByAnyWordAndEnterRunsItInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type("echo alpha-$((1+1)) one\r");
+		ASSERT_TRUE(shell.wait_for("alpha-2 one")) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+		shell.type("echo beta-$((2+2)) two\r");
+		ASSERT_TRUE(shell.wait_for("beta-4 two")) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
+
+		// Words in the other order, the older entry: the header names the filter.
+		shell.type("\x12one alp");
+		EXPECT_TRUE(shell.wait_for("history · global"))
+			<< mode_name(execution) << ": no picker header; saw: " << shell.seen();
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("alpha-2 one", 2))
+			<< mode_name(execution) << ": Enter did not run the pick; saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << mode_name(execution);
+		EXPECT_EQ(shell.count_of("beta-4 two"), 1u) << mode_name(execution);
+	}
+}
+
+TEST(UiPtyExecution, CtrlRTabPutsThePickOnTheLineAndCtrlGRestoresInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		shell.type("echo gamma-$((1+2))\r");
+		ASSERT_TRUE(shell.wait_for("gamma-3")) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+
+		// Tab: the pick lands on the line to be edited, not run.
+		shell.type("\x12gam\t");
+		shell.type(" edited-$((3+3))\r");
+		EXPECT_TRUE(shell.wait_for("gamma-3 edited-6"))
+			<< mode_name(execution) << ": Tab did not put the pick on the line; saw: "
+			<< shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
+
+		// Ctrl-G: the line the picker opened over comes back as it was.
+		shell.type("echo dra");
+		ASSERT_TRUE(shell.wait_for_uncoloured("echo dra")) << mode_name(execution);
+		shell.type("\x12gamma\x07");
+		shell.type("ft-$((2+2))\r");
+		EXPECT_TRUE(shell.wait_for("draft-4"))
+			<< mode_name(execution) << ": the draft did not come back; saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << mode_name(execution);
+	}
+}

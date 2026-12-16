@@ -394,10 +394,16 @@ add_library(lesh_ui STATIC
 	src/ui/consoles.h
 	src/ui/editor_host.cpp
 	src/ui/editor_host.h
+	src/ui/history_picker.cpp
+	src/ui/history_picker.h
 	src/ui/history_search.cpp
 	src/ui/history_search.h
 	src/ui/history/blob.cpp
+	src/ui/history/import.cpp
+	src/ui/history/import.h
 	src/ui/history/blob.h
+	src/ui/history/sqlite_reader.cpp
+	src/ui/history/sqlite_reader.h
 	src/ui/history/store.cpp
 	src/ui/history/store.h
 	src/ui/history/history_generated.h
@@ -561,6 +567,8 @@ add_executable(lesh_tests
 	tests/unit/ui_history_property_tests.cpp
 	tests/unit/ui_history_stale_tests.cpp
 	tests/unit/ui_history_shared_tests.cpp
+	tests/unit/ui_history_import_tests.cpp
+	tests/unit/ui_history_picker_tests.cpp
 	tests/unit/ui_history_recall_tests.cpp
 	tests/unit/ui_history_tests.cpp
 	tests/unit/ui_history_vacuum_tests.cpp
@@ -568,6 +576,7 @@ add_executable(lesh_tests
 	tests/unit/ui_bind_tests.cpp
 	tests/unit/leshper_vi_tests.cpp
 	tests/unit/leshper_history_tests.cpp
+	tests/unit/leshper_picker_tests.cpp
 	tests/unit/ui_command_kind_tests.cpp
 	tests/unit/ui_knowledge_tests.cpp
 	tests/unit/ui_completion_tests.cpp
@@ -603,6 +612,10 @@ target_compile_definitions(lesh_tests PRIVATE
 # machine with one catches a hand-edited generated file.
 target_compile_definitions(lesh_tests PRIVATE
 	LESH_HISTORY_SCHEMA_DIR="${PROJECT_SOURCE_DIR}/src/ui/history")
+# Real SQLite files for `leshper import atuin` (#251), made by the script beside
+# them with the sqlite3 CLI and committed, so the tests need no sqlite3.
+target_compile_definitions(lesh_tests PRIVATE
+	LESH_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures")
 # The pty test drives the REAL binary rather than a session forked out of the
 # test process (#134). It has to: `loop.cpp` captures the process's pid at static
 # initialization to tell a forked child from the shell, so a session forked out

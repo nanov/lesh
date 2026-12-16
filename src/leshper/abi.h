@@ -667,6 +667,70 @@ int32_t lesh_completion_candidate(lesh_editor* editor, size_t index, char* out,
 int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out);
 
 /* ------------------------------------------------------------------------- */
+/* The picker, from the ACTION side (#251)                                    */
+/*                                                                            */
+/* Ctrl-R's incremental history search, and the list `zi` will reuse: a query */
+/* line the editor owns, drawn on the edit line while the picker is open, over */
+/* rows the host owns, drawn as a list under it with a header row. The buffer */
+/* is not touched until an accept, so closing without one leaves the line as  */
+/* it was. Every verb that changes what the list shows asks the host for the   */
+/* rows again inside the call.                                                 */
+/* ------------------------------------------------------------------------- */
+
+/* What the rows are. The host interprets it; the editor only carries it. */
+#define LESH_PICKER_HISTORY 1u
+
+/* The query edits `lesh_picker_edit` performs. Cursor-relative, grapheme-wise. */
+#define LESH_PICKER_INSERT 0u             /* `bytes` at the cursor            */
+#define LESH_PICKER_DELETE_BACKWARD 1u    /* one cluster before the cursor    */
+#define LESH_PICKER_DELETE_FORWARD 2u     /* one cluster after it             */
+#define LESH_PICKER_KILL_WORD_BACKWARD 3u /* back to the previous word start  */
+#define LESH_PICKER_KILL_TO_START 4u      /* everything before the cursor     */
+#define LESH_PICKER_KILL_TO_END 5u        /* everything after it              */
+#define LESH_PICKER_CURSOR_LEFT 6u
+#define LESH_PICKER_CURSOR_RIGHT 7u
+#define LESH_PICKER_CURSOR_START 8u
+#define LESH_PICKER_CURSOR_END 9u
+
+/* Opens a picker over `source` with `query` as the initial query (may be
+ * empty), cursor at its end, the selection on the best row, and pushes the
+ * `picker` keymap. Asks the host for a FRESH snapshot. LESH_ERR_NOTFOUND when
+ * no host is attached or the host has no such source; nothing is opened then.
+ * Opening over an open picker re-opens it. */
+int32_t lesh_picker_open(lesh_editor* editor, uint32_t source, const char* query,
+                         size_t length);
+
+/* One edit of the query (LESH_PICKER_*). A change of the text re-asks the
+ * host and puts the selection back on the best row; a cursor move only moves
+ * the cursor. LESH_ERR_NOTFOUND when no picker is open. */
+int32_t lesh_picker_edit(lesh_editor* editor, uint32_t op, const char* bytes, size_t length);
+
+/* Moves the selection `by` rows, positive toward WORSE matches, clamped at both
+ * ends of the list. LESH_ERR_NOTFOUND when no picker is open. */
+int32_t lesh_picker_move(lesh_editor* editor, int64_t by);
+
+/* The next filter of the source, wrapping (Ctrl-R again: global, session,
+ * directory for history). The selection goes back to the best row. */
+int32_t lesh_picker_cycle_filter(lesh_editor* editor);
+
+/* Stages the selected row as the WHOLE buffer, cursor at its end, and closes
+ * the picker. One undo entry: undo brings back the line the picker opened over.
+ * LESH_ERR_NOTFOUND - and the picker stays open - when nothing is selected
+ * (no picker, or no matches). */
+int32_t lesh_picker_accept(lesh_editor* editor);
+
+/* Closes the picker, leaving the buffer as it is. LESH_OK when none is open. */
+int32_t lesh_picker_close(lesh_editor* editor);
+
+/* What is open: `*open_out` 1 or 0, the source, the filter, how many matches,
+ * which is selected. Any out pointer may be NULL. */
+int32_t lesh_picker_status(lesh_editor* editor, int32_t* open_out, uint32_t* source_out,
+                           uint32_t* filter_out, size_t* total_out, size_t* selected_out);
+
+/* The query, copied out under the protocol `lesh_buffer_get` uses. */
+int32_t lesh_picker_query(lesh_editor* editor, char* out, size_t capacity, size_t* length_out);
+
+/* ------------------------------------------------------------------------- */
 /* Modes and the keymap stack (#117 decision 5, #119)                         */
 /*                                                                            */
 /* THE DECISION #118 LEFT OPEN, and it is decided here. The actions that enter */

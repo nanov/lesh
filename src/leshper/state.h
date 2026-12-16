@@ -467,6 +467,103 @@ struct history_walk {
 	}
 };
 
+// ---------------------------------------------------------------------------
+// The picker (#251): Ctrl-R's history search, and the list `zi` will reuse.
+//
+// A QUERY THE EDITOR OWNS OVER ROWS THE HOST OWNS. The user types into
+// `query` - a line of its own, not the buffer, so the command line being typed
+// is untouched until something is accepted and Esc has nothing to restore - and
+// every change to it, or to `filter`, or a selection that leaves the window,
+// asks the host for the rows again (`want_picker`, effect.h). The host holds
+// ONE snapshot for the whole session of the picker and answers a WINDOW of its
+// match list: `rows[0]` is match number `first`, and `total` is how many there
+// are. The editor copies the window it is shown, never the whole list, so a
+// keystroke over 100k entries copies at most a screenful.
+//
+// NOTHING HERE NAMES HISTORY. `source` is a number the host interprets
+// (LESH_PICKER_HISTORY today; `zi`'s directories next), `filter` is an index
+// into whatever filters that source has, and `label` is the host's own words
+// for it - "global", "session", "directory" are history knowledge and live on
+// the host's side.
+// ---------------------------------------------------------------------------
+
+// A matched span of one row: half-open byte offsets into that row's text.
+struct picker_span {
+	std::uint32_t start = 0;
+	std::uint32_t end = 0;
+
+	friend bool operator==(const picker_span&, const picker_span&) noexcept = default;
+};
+
+// One row of the window. Its spans are a run of `picker_state::spans`, so a
+// row is one string and two integers and the window's spans are one vector.
+struct picker_row {
+	std::string text;
+	std::uint32_t first_span = 0;
+	std::uint32_t span_count = 0;
+
+	friend bool operator==(const picker_row&, const picker_row&) noexcept = default;
+};
+
+struct picker_state {
+	bool active = false;
+	std::uint32_t source = 0;
+	std::uint32_t filter = 0;
+	std::string query;
+	// Byte offset into `query`, on a grapheme boundary.
+	std::size_t cursor = 0;
+
+	// The host's last answer: its words for the filter, the window and the
+	// count. Rows and spans are REUSED across answers - assigned into, never
+	// rebuilt - so a keystroke that refills the window allocates nothing once
+	// the window has held rows as long as these.
+	std::string label;
+	std::vector<picker_row> rows;
+	std::size_t row_count = 0;   // rows in use; `rows` may hold more, idle
+	std::vector<picker_span> spans;
+	std::size_t first = 0;
+	std::size_t total = 0;
+
+	// The selected match, as an index into the WHOLE list (0 = best).
+	std::size_t selected = 0;
+
+	// Bumped by every change a repaint must show - query, cursor, rows,
+	// selection - so the commit can ask for a repaint without comparing
+	// contents (the pager's #214 rule, one integer instead of four).
+	std::uint64_t revision = 0;
+
+	// The row of the window the selection is on, or `row_count` when it is not
+	// in the window (which a settled picker never is).
+	[[nodiscard]] std::size_t selected_row() const noexcept {
+		return selected >= first && selected - first < row_count ? selected - first : row_count;
+	}
+
+	// Closed. Keeps every capacity, so the next Ctrl-R's first answer reuses
+	// what this one grew.
+	void end() noexcept {
+		active = false;
+		source = 0;
+		filter = 0;
+		query.clear();
+		cursor = 0;
+		label.clear();
+		row_count = 0;
+		spans.clear();
+		first = 0;
+		total = 0;
+		selected = 0;
+		++revision;
+	}
+
+	// The INPUT half, for N-3: what the user typed and chose is replayed and
+	// compared; the rows are the host's snapshot - environment, like `walk`'s
+	// index - and are not.
+	friend bool operator==(const picker_state& a, const picker_state& b) noexcept {
+		return a.active == b.active && a.source == b.source && a.filter == b.filter
+		    && a.query == b.query && a.cursor == b.cursor;
+	}
+};
+
 // The one editor state (A-1).
 //
 // Explicit and whole: no editor state in globals. That is the thing zle got
@@ -506,6 +603,9 @@ struct state {
 	// environment, not input - the buffer a recall produced is compared, the
 	// walk that produced it is not.
 	history_walk walk;
+
+	// Ctrl-R's picker (#251). Its input half is in `operator==`; see the type.
+	picker_state picker;
 
 	// The one kill store (#99 answer 3, spec §6.5): emacs's kill ring and vi's
 	// unnamed register, keyed, with the unnamed key as the default.
@@ -659,7 +759,7 @@ struct state {
 	friend bool operator==(const state& a, const state& b) noexcept {
 		return a.buffer == b.buffer && a.cursor == b.cursor && a._selected == b._selected
 		    && a.keymaps == b.keymaps && a.pending == b.pending
-		    && a.pager == b.pager && a.gen == b.gen && a.undo == b.undo
+		    && a.pager == b.pager && a.picker == b.picker && a.gen == b.gen && a.undo == b.undo
 		    && a.kills == b.kills && a.repeat == b.repeat
 		    && a.columns == b.columns && a.rows == b.rows;
 	}

@@ -673,6 +673,12 @@ void keymap_registry::install_defaults() {
 	bind_notation(*emacs_map, "<Down>", "down_line_or_history");
 	bind_notation(*emacs_map, "<C-p>", "up_line_or_history");
 	bind_notation(*emacs_map, "<C-n>", "down_line_or_history");
+	// #251: Ctrl-R opens the history picker - zsh 5.9's emacs `^R` is
+	// `history-incremental-search-backward`, fish 4.9's `ctrl-r` is
+	// `history-pager`. EMACS ONLY: zsh's `viins` `^R` is `redisplay` and fish's
+	// vi insert mode leaves `ctrl-r` unbound (both checked over a pty), and vi
+	// command mode's `<C-r>` is `redo` in all three.
+	bind_notation(*emacs_map, "<C-r>", "history_search");
 
 	// --- vi_insert ---------------------------------------------------------
 	//
@@ -902,6 +908,49 @@ void keymap_registry::install_defaults() {
 	bind_notation(*pager_map, "<BS>", "pager_backspace");
 	bind_notation(*pager_map, "<C-h>", "pager_backspace");
 	bind_notation(*pager_map, "<BSKey>", "pager_backspace");
+
+	// --- picker: Ctrl-R's list (#251) -----------------------------------------
+	//
+	// THE PAGER'S SHAPE: opaque, with a default action that types. What it types
+	// INTO is the difference - the picker's own query line, never the buffer, so
+	// a key this map does not bind is swallowed here and the line the picker
+	// opened over is exactly as it was when Esc closes it.
+	//
+	// The owner's keys: Enter RUNS the selection (atuin's `enter_accept`), Tab
+	// and Right put it on the line to edit, Esc and Ctrl-G cancel, Ctrl-R again
+	// cycles the filter. Up/Down and Ctrl-P/Ctrl-N move the selection. The rest
+	// is the editing a one-line query wants, emacs-spelled.
+	keymap* picker_map = create(picker);
+	picker_map->opaque = true;
+	picker_map->default_action = "picker_self_insert";
+	bind_notation(*picker_map, "<C-m>", "picker_accept_line");
+	bind_notation(*picker_map, "<C-j>", "picker_accept_line");
+	bind_notation(*picker_map, "<Tab>", "picker_accept");
+	bind_notation(*picker_map, "<Right>", "picker_accept");
+	bind_notation(*picker_map, "<Esc>", "picker_cancel");
+	bind_notation(*picker_map, "<C-g>", "picker_cancel");
+	bind_notation(*picker_map, "<C-r>", "picker_cycle_filter");
+	bind_notation(*picker_map, "<Up>", "picker_previous");
+	bind_notation(*picker_map, "<C-p>", "picker_previous");
+	bind_notation(*picker_map, "<Down>", "picker_next");
+	bind_notation(*picker_map, "<C-n>", "picker_next");
+	bind_notation(*picker_map, "<PageUp>", "picker_previous_page");
+	bind_notation(*picker_map, "<PageDown>", "picker_next_page");
+	bind_notation(*picker_map, "<BS>", "picker_backward_delete_char");
+	bind_notation(*picker_map, "<C-h>", "picker_backward_delete_char");
+	bind_notation(*picker_map, "<BSKey>", "picker_backward_delete_char");
+	bind_notation(*picker_map, "<Del>", "picker_delete_char");
+	bind_notation(*picker_map, "<C-d>", "picker_delete_char");
+	bind_notation(*picker_map, "<C-w>", "picker_backward_kill_word");
+	bind_notation(*picker_map, "<C-u>", "picker_kill_to_start");
+	bind_notation(*picker_map, "<C-k>", "picker_kill_to_end");
+	bind_notation(*picker_map, "<Left>", "picker_backward_char");
+	bind_notation(*picker_map, "<C-b>", "picker_backward_char");
+	bind_notation(*picker_map, "<C-f>", "picker_forward_char");
+	bind_notation(*picker_map, "<Home>", "picker_beginning_of_line");
+	bind_notation(*picker_map, "<C-a>", "picker_beginning_of_line");
+	bind_notation(*picker_map, "<End>", "picker_end_of_line");
+	bind_notation(*picker_map, "<C-e>", "picker_end_of_line");
 }
 
 // ---------------------------------------------------------------------------

@@ -213,6 +213,35 @@ struct want_history {
 	}
 };
 
+// Ask the HOST for a window of a picker's rows (#251: Ctrl-R, and `zi` next).
+//
+// `want_history`'s split, for the same reason: the editor owns the query, the
+// filter and where the selection is, because a keystroke decides each; the host
+// owns what the rows ARE and holds ONE snapshot of them per picker session,
+// taken when `fresh` is set at the open, so a sibling session's command never
+// reorders the list while the user is typing. The question names a WINDOW -
+// `count` matches starting at `first` - because the editor shows a screenful
+// and the host may hold a hundred thousand.
+//
+// `query` is BORROWED from the editor's own state for the length of the call.
+// `closing` is the one question with no answer: the picker is gone, so the
+// host may drop the snapshot it was holding for it.
+//
+// SYNCHRONOUS, carried out where raised, like the other two: `lesh_picker_*`
+// copies the answer into the editor's state inside the call that asked. The
+// generation travels so the pair stays droppable if it ever moves off the loop.
+struct want_picker {
+	generation computed_against;
+	std::uint32_t source = 0;
+	std::uint32_t filter = 0;
+	const char* query = nullptr;
+	std::size_t query_length = 0;
+	std::size_t first = 0;
+	std::size_t count = 0;
+	bool fresh = false;
+	bool closing = false;
+};
+
 // Run a shell function with the terminal, mid-edit (#186).
 //
 // `bind -x KEY FUNCTION`'s whole effect. The editor knows nothing about shell
@@ -260,6 +289,7 @@ static_assert(std::is_trivially_copyable_v<arm_timer>);
 static_assert(std::is_trivially_copyable_v<disarm_timer>);
 static_assert(std::is_trivially_copyable_v<want_completion>);
 static_assert(std::is_trivially_copyable_v<want_history>);
+static_assert(std::is_trivially_copyable_v<want_picker>);
 
 // What one turn of the state machine emits (A-2).
 //

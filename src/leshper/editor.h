@@ -58,6 +58,11 @@ keymap_deadline(const state& current) noexcept;
 void apply_edit(state& current, position from, position to, std::string_view with,
                 const position* cursor_after = nullptr);
 
+// Drops an open picker (#251) and the keymap layer it pushed, for a line that
+// ends while one is open - an accept or a Ctrl-C the host carried out. The
+// host's snapshot is the host's to drop; this is the editor's half.
+void end_picker(state& current);
+
 // One turn of the state machine (A-2).
 //
 // The whole editor is this function: an event goes in, the state is advanced in

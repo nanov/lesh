@@ -94,6 +94,26 @@ public:
 	// The next entry, older than the last; false when there are none. `entry`
 	// stays valid for the cursor's lifetime.
 	[[nodiscard]] virtual bool next(std::string_view& entry) = 0;
+
+	// The same step with what a picker filters on (#251): the logical `$PWD`
+	// the command ran in, and whether it is THIS session's. Both views stay
+	// valid for the cursor's lifetime, like `entry`.
+	struct item {
+		std::string_view text;
+		std::string_view cwd;
+		bool own = false;
+	};
+
+	// THE DEFAULT KNOWS ONLY THE TEXT: no directory, nobody's own - which is
+	// what a vector or a user's provider (A-13) can say. `history::store`
+	// overrides it with what its records carry.
+	[[nodiscard]] virtual bool next_item(item& entry) {
+		std::string_view text;
+		if (!next(text))
+			return false;
+		entry = item{text, {}, false};
+		return true;
+	}
 };
 
 class history_source {
