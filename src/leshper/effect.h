@@ -225,7 +225,10 @@ struct want_history {
 //
 // `query` is BORROWED from the editor's own state for the length of the call.
 // `closing` is the one question with no answer: the picker is gone, so the
-// host may drop the snapshot it was holding for it.
+// host may drop the snapshot it was holding for it. A closing question with
+// `accepted` set says the picker closed BY AN ACCEPT, of match number `first`
+// (`zi`, #251: a picker the host opened for a command is answered this way,
+// and the buffer the accept also staged is not the answer).
 //
 // SYNCHRONOUS, carried out where raised, like the other two: `lesh_picker_*`
 // copies the answer into the editor's state inside the call that asked. The
@@ -240,6 +243,7 @@ struct want_picker {
 	std::size_t count = 0;
 	bool fresh = false;
 	bool closing = false;
+	bool accepted = false;
 };
 
 // Run a shell function with the terminal, mid-edit (#186).

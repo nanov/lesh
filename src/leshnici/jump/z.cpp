@@ -3,6 +3,7 @@
 #include "runtime/diagnostic.h"
 
 #include <cstdio>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -112,6 +113,42 @@ runtime::builtin_result builtin_z(runtime::shell_state& state, char** argv) {
 		return failed();
 	case runtime::directory_console::outcome::only_excluded:
 		runtime::report("z: you are already in the only match");
+		return failed();
+	}
+	return failed();
+}
+
+void usage_zi(const args::sink& out) {
+	args::write_usage(out, "zi", std::span<const args::option>{});
+}
+
+runtime::builtin_result builtin_zi(runtime::shell_state& state, char** argv) {
+	// zoxide's `__zoxide_zi`: every operand is a word of the initial query
+	// (`zoxide query --interactive -- "$@"`); a leading `--` only separates.
+	char** at = argv + 1;
+	if (*at != nullptr && std::string_view{*at} == "--")
+		++at;
+	std::vector<std::string_view> words;
+	for (; *at != nullptr; ++at)
+		words.emplace_back(*at);
+
+	runtime::directory_console* const directories = state.directories();
+	if (directories == nullptr) {
+		runtime::report("zi: no directory store in this shell");
+		return failed();
+	}
+	std::string target;
+	switch (directories->pick(words, target)) {
+	case runtime::directory_console::pick_outcome::picked:
+		return change_to(state, std::move(target));
+	case runtime::directory_console::pick_outcome::cancelled:
+		// Silent, as zoxide's `zi` is when fzf is left without a pick.
+		return failed();
+	case runtime::directory_console::pick_outcome::no_match:
+		runtime::report("zi: no match found");
+		return failed();
+	case runtime::directory_console::pick_outcome::no_terminal:
+		runtime::report("zi: no terminal to pick on");
 		return failed();
 	}
 	return failed();

@@ -211,7 +211,8 @@ TEST_F(LeshniciBuiltinsTest, HelpListsAndDescribesTheExtensionSetOnlyWhenTheOpti
 		EXPECT_TRUE(has(on, one.name)) << one.name;
 		const std::string name{one.name};
 		const std::string text = capture("help " + name);
-		EXPECT_EQ(text.rfind("usage: " + name + " [-", 0), 0u) << text;
+		// `[-` for one with options, `[operand...]` for `zi`, which has none.
+		EXPECT_EQ(text.rfind("usage: " + name + " [", 0), 0u) << text;
 		EXPECT_EQ(run("help " + name + " >/dev/null"), 0) << name;
 	}
 	EXPECT_NE(capture("help head").find("  -n COUNT   "), std::string::npos)
@@ -4930,6 +4931,12 @@ public:
 		line = "zoxide: 1 directories from x: 1 new, 0 raised, 0 unchanged, 0 skipped";
 		return true;
 	}
+	pick_outcome picked = pick_outcome::picked;
+	pick_outcome pick(std::span<const std::string_view> words, std::string& out) override {
+		asked.assign(words.begin(), words.end());
+		out = target;
+		return picked;
+	}
 };
 
 // `z` cds IN THIS PROCESS, so every case puts the working directory back. An
@@ -4998,6 +5005,41 @@ TEST_F(LeshniciZTest, ThePathFormsAreCdAndNeedNoStore) {
 	// A query has nothing to ask.
 	EXPECT_EQ(capture("z somewhere 2>&1; echo \"st=$?\""),
 	          "lesh:1:3: z: no directory store in this shell\nst=1\n");
+}
+
+TEST_F(LeshniciZTest, ZiAsksForAPickWithItsWordsAndCdsToIt) {
+	state.set_directory_console(&directories);
+	directories.target = data;
+	EXPECT_EQ(run("cd " + scratch.dir() + "; zi -- Da TA"), 0);
+	EXPECT_EQ(directories.asked, (std::vector<std::string>{"Da", "TA"}))
+		<< "a leading -- only separates";
+	std::string_view pwd;
+	ASSERT_TRUE(state.lookup("PWD", pwd));
+	EXPECT_EQ(pwd, data);
+	ASSERT_TRUE(state.lookup("OLDPWD", pwd));
+	EXPECT_EQ(pwd, scratch.dir());
+	EXPECT_EQ(run("zi"), 0);
+	EXPECT_TRUE(directories.asked.empty());
+}
+
+TEST_F(LeshniciZTest, ZiCancelledStaysAndAnswersOne) {
+	state.set_directory_console(&directories);
+	directories.target = data;
+	ASSERT_EQ(run("cd " + scratch.dir()), 0);
+	directories.picked = directory_console::pick_outcome::cancelled;
+	EXPECT_EQ(capture("zi 2>&1; echo \"st=$?\""), "st=1\n") << "a cancel is silent";
+	std::string_view pwd;
+	ASSERT_TRUE(state.lookup("PWD", pwd));
+	EXPECT_EQ(pwd, scratch.dir());
+	directories.picked = directory_console::pick_outcome::no_match;
+	EXPECT_EQ(capture("zi nope 2>&1; echo \"st=$?\""), "lesh:1:3: zi: no match found\nst=1\n");
+	directories.picked = directory_console::pick_outcome::no_terminal;
+	EXPECT_EQ(capture("zi 2>&1; echo \"st=$?\""), "lesh:1:3: zi: no terminal to pick on\nst=1\n");
+}
+
+TEST_F(LeshniciZTest, ZiWithoutAStoreSaysSo) {
+	EXPECT_EQ(capture("zi 2>&1; echo \"st=$?\""),
+	          "lesh:1:3: zi: no directory store in this shell\nst=1\n");
 }
 
 TEST_F(LeshniciZTest, LeshperImportDispatchesBySourceAndNeedsAStore) {

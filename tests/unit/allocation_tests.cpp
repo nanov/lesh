@@ -1353,6 +1353,57 @@ TEST_F(AllocationTest, ACtrlRKeystrokeOnAWarmPickerNeverReachesTheHeap) {
 	EXPECT_EQ(answer.total, 286u);
 }
 
+TEST_F(AllocationTest, AZiKeystrokeOnAWarmPickerNeverReachesTheHeap) {
+	// #251's `zi`. Opening snapshots the store's existing directories into an
+	// arena once per `zi`; every keystroke after that re-runs the keyword rule
+	// into a reused match vector, parses the query into reused word strings and
+	// answers a window into reused row and span vectors. So a query typed,
+	// erased and typed again costs nothing the second time - words added and
+	// taken away included.
+	lesh::testing::temp_path scratch;
+	ui::history::directory_store store;   // memory-only: nothing to open
+	std::vector<ui::history::imported_directory> rows;
+	for (int project = 0; project < 20; ++project)
+		for (int sub = 0; sub < 10; ++sub) {
+			const std::string path = scratch.dir() + "/src/project-" + std::to_string(project)
+			                         + "/module-" + std::to_string(sub);
+			std::filesystem::create_directories(path);
+			rows.push_back({path, 1.0 + project + sub, 1'800'000'000});
+		}
+	(void)store.import(rows);
+	ui::editor_host host;
+	host.set_visited(&store);
+	lesh::leshper::picker_rows answer{};
+	const std::string query = "Project-1 mod 3";
+	const auto ask = [&](std::size_t length, bool fresh) {
+		return host.carry_out(lesh::leshper::want_picker{.source = LESH_PICKER_DIRECTORIES,
+		                                                  .query = query.data(),
+		                                                  .query_length = length,
+		                                                  .count = 10,
+		                                                  .fresh = fresh},
+		                      answer);
+	};
+	const auto type_and_erase = [&] {
+		for (std::size_t length = 1; length <= query.size(); ++length)
+			(void)ask(length, false);
+		for (std::size_t length = query.size(); length-- > 0;)
+			(void)ask(length, false);
+	};
+	ASSERT_TRUE(ask(0, true));
+	ASSERT_EQ(answer.total, 200u);
+	type_and_erase();
+	type_and_erase();
+
+	const size_t typed = mallocs_during([&] {
+		type_and_erase();
+		for (std::size_t length = 1; length <= query.size(); ++length)
+			(void)ask(length, false);
+	});
+	EXPECT_EQ(typed, 0u) << "a keystroke on a warm `zi` picker reached the heap";
+	// project-1 and project-10..19, each with module-3 alone.
+	EXPECT_EQ(answer.total, 11u);
+}
+
 TEST_F(AllocationTest, AHistoryDrainThatFindsNoChangeNeverReachesTheHeap) {
 	// #248: the history's watch covers the data directory and the log, so a
 	// sibling creating a vacuum temp file - or anything else in the directory -

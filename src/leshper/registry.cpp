@@ -565,7 +565,8 @@ bool ask_picker(lesh_editor* editor, bool fresh) {
 }
 
 // Closes the picker: the layer it pushed, the host's snapshot, the state.
-void close_picker(lesh_editor* editor) {
+// `accepted`: closed by an accept of the selected match, which the host is told.
+void close_picker(lesh_editor* editor, bool accepted = false) {
 	lesh::leshper::state& target = *editor->target;
 	if (!target.picker.active)
 		return;
@@ -576,6 +577,8 @@ void close_picker(lesh_editor* editor) {
 		closing.computed_against = target.gen;
 		closing.source = target.picker.source;
 		closing.closing = true;
+		closing.accepted = accepted;
+		closing.first = accepted ? target.picker.selected : 0;
 		lesh::leshper::picker_rows ignored{};
 		(void)editor->registry->host->carry_out(closing, ignored);
 	}
@@ -1957,7 +1960,7 @@ int32_t lesh_picker_accept(lesh_editor* editor) {
 	editor->staged_cursor = editor->staged.size();
 	editor->buffer_written = true;
 	editor->cursor_written = true;
-	close_picker(editor);
+	close_picker(editor, true);
 	return LESH_OK;
 }
 
@@ -2039,6 +2042,18 @@ bool handle_is_live(const editor_handle* handle) noexcept {
 
 bool token_is_live(const request_token* token) noexcept {
 	return token != nullptr && token->live();
+}
+
+int32_t loop_harness::open_picker(state& target, std::uint32_t source, std::string_view query) {
+	// The handle is live for exactly this call, as an action's is. The picker
+	// verbs write `target.picker` and the keymap stack directly and stage
+	// nothing, so no commit follows.
+	_handle.target = &target;
+	_handle.registry = _registry;
+	_handle.call_token = ++_registry->calls;
+	const int32_t status = lesh_picker_open(&_handle, source, query.data(), query.size());
+	_handle.call_token = 0;
+	return status;
 }
 
 action_result loop_harness::invoke(state& target, std::string_view name,

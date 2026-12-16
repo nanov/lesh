@@ -2,12 +2,15 @@
 
 #include "leshper/abi.h"
 #include "ui/directory_cache.h"
+#include "ui/history/directories.h"
 
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstddef>
 #include <cstring>
+#include <ctime>
+#include <string>
 #include <string_view>
 
 namespace lesh::ui {
@@ -175,6 +178,8 @@ void editor_host::end_history_walk() noexcept {
 }
 
 bool editor_host::carry_out(const leshper::want_picker& what, leshper::picker_rows& answer) {
+	if (what.source == LESH_PICKER_DIRECTORIES)
+		return answer_directories(what, answer);
 	if (what.source != LESH_PICKER_HISTORY || _history == nullptr)
 		return false;
 	if (what.closing) {
@@ -192,6 +197,27 @@ bool editor_host::carry_out(const leshper::want_picker& what, leshper::picker_ro
 	}
 	_picker.answer(std::string_view{what.query == nullptr ? "" : what.query, what.query_length},
 	               what.filter, what.first, what.count, answer);
+	answer.computed_against = what.computed_against;
+	return true;
+}
+
+// `zi`'s source (#251). One filter, so the asked one is ignored and 0 is
+// answered: Ctrl-R in a `zi` picker asks for the next and stays where it is.
+bool editor_host::answer_directories(const leshper::want_picker& what,
+                                     leshper::picker_rows& answer) {
+	if (_visited == nullptr)
+		return false;
+	if (what.closing) {
+		if (what.accepted)
+			_directory_picker.accept(what.first);
+		_directory_picker.close();
+		return true;
+	}
+	if (what.fresh || !_directory_picker.is_open())
+		_directory_picker.open(*_visited, static_cast<std::uint64_t>(std::time(nullptr)));
+	_directory_picker.answer(
+		std::string_view{what.query == nullptr ? "" : what.query, what.query_length},
+		what.first, what.count, answer);
 	answer.computed_against = what.computed_against;
 	return true;
 }

@@ -1116,11 +1116,29 @@ frame format, appended under the history's lock and shared live the same way:
 each append reads the log's tail, so every terminal folds every visit in file
 order and holds the same ranks. Frames are visits, imports (merged by max, so
 `leshper import zoxide` twice changes nothing) and removals; a log far longer
-than its table is compacted into one import frame per directory. `z` asks it
-through `runtime::directory_console`, which only an interactive session
+than its table is compacted into one import frame per directory. `z` and `zi`
+ask it through `runtime::directory_console`, which only an interactive session
 installs.
 _Avoid_: calling it the history, or a cache - it is the only place the ranks
 live.
+
+**Directory picker** _[lesh]_:
+`zi [WORD...]` (#251): the **History picker**'s list over the **Directory
+store**, opened by a command. The header says `dirs`; the rows are the store's
+existing directories, best first, snapshotted once per `zi`; WORD... is the
+initial query, matched by `z`'s keyword rule as it is typed. Enter cds (a
+**Visit**, as any `cd` is), and so do Tab and Right, since there is no line
+to edit a directory onto. Esc and `<C-g>` leave the directory alone and answer
+1, Ctrl-C answers the interrupted line's 130, and words that match nothing
+end `zi` at once with "no match found" (zoxide's `--exit-0`). The list is a
+NESTED READ: the builtin waits inside its command while the loop draws the
+picker and reads keys, then gets the answer back from the host, never from
+the buffer. So `zi && make` makes in the picked directory. `directory_picker`
+is the same thing as a key, bound to nothing (`bind '<M-c>' directory_picker`):
+it keeps the line being typed and adds nothing to the history. With no terminal
+to draw on (`$(zi)`, a pipeline stage, a script) `zi` says so and answers 1.
+_Avoid_: expecting fzf's fuzzy match - the words are zoxide's keywords, in
+order, the last one in the last path component.
 
 **Capability surface** _[lesh]_:
 The flat C ABI a plugin is written against. Everything a plugin can do, and nothing

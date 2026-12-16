@@ -185,6 +185,11 @@ private:
 // The visited directories, from the other side of the boundary (#251)
 // ---------------------------------------------------------------------------
 
+// What the `directory_picker` action runs (#251): the `zi` builtin, by name,
+// through the door `bind -x` uses - which takes only functions, and this one
+// builtin as well, so that the action is `zi` and not a second copy of it.
+constexpr const char* kDirectoryPickerCommand = "zi";
+
 [[nodiscard]] std::uint64_t unix_seconds() noexcept {
 	return static_cast<std::uint64_t>(std::time(nullptr));
 }
@@ -283,6 +288,50 @@ public:
 		return true;
 	}
 
+	// `zi` (#251). The words are the picker's initial query, joined as typed;
+	// the list is the editor's picker over LESH_PICKER_DIRECTORIES, which
+	// `editor_host` answers from this same store, opened by the loop as a
+	// nested read; the choice comes back through the host, never the buffer.
+	pick_outcome pick(std::span<const std::string_view> words, std::string& out) override {
+		if (_loop == nullptr || _host == nullptr)
+			return pick_outcome::no_terminal;
+		// zoxide's `--exit-0`: words that match nothing end `zi` with "no match
+		// found" rather than an empty list - and so does an empty store.
+		history::directory_query question;
+		question.words = words;
+		question.now = unix_seconds();
+		std::string first;
+		if (_store->best(question, {}, first) == history::jump_outcome::no_match)
+			return pick_outcome::no_match;
+
+		_query.clear();
+		for (const std::string_view word : words) {
+			if (!_query.empty())
+				_query.push_back(' ');
+			_query.append(word);
+		}
+		std::string stale;
+		(void)_host->take_directory_choice(stale);
+		switch (_loop->pick(LESH_PICKER_DIRECTORIES, _query, "> ")) {
+		case event_loop::pick_end::unavailable:
+			return pick_outcome::no_terminal;
+		case event_loop::pick_end::interrupted:
+			(void)_host->take_directory_choice(stale);
+			return pick_outcome::cancelled;
+		case event_loop::pick_end::closed:
+			break;
+		}
+		return _host->take_directory_choice(out) ? pick_outcome::picked : pick_outcome::cancelled;
+	}
+
+	// The loop that draws the list and the host that answers it. Set by the
+	// session once both exist; null - a console built by a test - is no
+	// terminal.
+	void attach_picker(event_loop& loop, editor_host& host) noexcept {
+		_loop = &loop;
+		_host = &host;
+	}
+
 private:
 	[[nodiscard]] std::string_view variable(std::string_view name) const {
 		std::string_view value;
@@ -291,6 +340,9 @@ private:
 
 	history::directory_store* _store;
 	runtime::shell_state* _state;
+	event_loop* _loop = nullptr;
+	editor_host* _host = nullptr;
+	std::string _query;
 };
 
 // ---------------------------------------------------------------------------
@@ -692,6 +744,10 @@ session::session(runtime::shell_state& state, buffer_pool& pool,
 	if (providers.directories != nullptr) {
 		_directory_console.emplace(*providers.directories, _state);
 		_state.set_directory_console(&*_directory_console);
+		// And `zi`'s list (#251): the host answers the directory source from the
+		// same store, and the loop draws it.
+		_host.set_visited(providers.directories);
+		_directory_console->attach_picker(_loop, _host);
 	}
 
 	// And the editor's (#186): `$BUFFER` and friends, answered by the loop's
@@ -804,6 +860,16 @@ void session::register_line_actions() {
 	// same rule a key follows, which is the point of routing the prompt's wake
 	// through the action table at all rather than through a private callback.
 	lesh_action_register(&actions, "prompt_tick", &session::prompt_tick, this);
+	// `zi` as a key (#251), bound to nothing: `bind '<M-c>' directory_picker`.
+	// It runs `zi` through `bind -x`'s door, so the line under it is kept, the
+	// prompt comes back in the new directory and nothing enters the history -
+	// fish's Alt-C, and zoxide's own advice for a key.
+	lesh_action_register(
+		&actions, "directory_picker",
+		[](lesh_editor* editor, const lesh_invocation*, void*) -> std::int32_t {
+			return lesh_run_shell_function(editor, kDirectoryPickerCommand);
+		},
+		this);
 }
 
 void session::bind_line_keys() {
@@ -1145,7 +1211,9 @@ std::int32_t session::run_function(std::string_view name) {
 	const int status_before = _state.last_status();
 
 	std::int32_t status = 127;
-	if (!_state.has_function(name)) {
+	// A user's own `zi` function - zoxide's init script defines one - wins, as
+	// it does at the prompt; the builtin is what runs otherwise.
+	if (!_state.has_function(name) && name != kDirectoryPickerCommand) {
 		// ONLY A FUNCTION, and checked HERE rather than at `bind -x` time: bash
 		// and zsh both take a name nothing defines yet - an rc file binds before
 		// the plugin that defines the function is sourced - and both say so when

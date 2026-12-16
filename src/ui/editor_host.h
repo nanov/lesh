@@ -33,18 +33,23 @@
 #include "leshper/event.h"
 #include "leshper/host.h"
 #include "ui/completion.h"
+#include "ui/directory_picker.h"
 #include "ui/history_picker.h"
 #include "ui/history_search.h"
 #include "ui/shell_knowledge.h"
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
 namespace lesh::ui {
 
 class directory_cache;
+namespace history {
+class directory_store;
+}
 
 class editor_host final : public leshper::host {
 public:
@@ -102,7 +107,20 @@ public:
 	// The picker's index, for the tests and the bench that measure it.
 	[[nodiscard]] const history_picker& picker() const noexcept { return _picker; }
 
+	// `zi`'s source (#251): LESH_PICKER_DIRECTORIES is answered from the visited
+	// directories in `store`, BORROWED; null - every host but an interactive
+	// session's - is no such source. A `fresh` question snapshots the store; a
+	// closing question that names an accepted match leaves it for
+	// `take_directory_choice`, which is how the session learns what `zi` picked.
+	void set_visited(history::directory_store* store) noexcept { _visited = store; }
+	bool take_directory_choice(std::string& out) { return _directory_picker.take_choice(out); }
+	[[nodiscard]] const directory_picker& directories_picker() const noexcept {
+		return _directory_picker;
+	}
+
 private:
+	bool answer_directories(const leshper::want_picker& what, leshper::picker_rows& answer);
+
 	const shell_knowledge* _knowledge;
 	const completer* _completion;
 	// Mutated from the const `classify_command`: what it remembers, never what it
@@ -119,6 +137,9 @@ private:
 	std::vector<std::string_view> _walked;
 
 	history_picker _picker;
+
+	history::directory_store* _visited = nullptr;
+	directory_picker _directory_picker;
 };
 
 // The whole resolution, tables then filesystem, as a free function so a test can

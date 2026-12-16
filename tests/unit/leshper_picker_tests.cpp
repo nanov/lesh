@@ -426,3 +426,44 @@ TEST(LeshperPicker, EndPickerDropsItAndItsLayer) {
 	EXPECT_FALSE(s.picker.active);
 	EXPECT_EQ(s.keymaps.layers.size(), 1u);
 }
+
+// ===========================================================================
+// A picker the host opens for a command (`zi`, #251)
+// ===========================================================================
+
+TEST(LeshperPicker, TheClosingQuestionSaysWhichMatchAnAcceptTook) {
+	vector_host door{{"git status", "git log", "make"}};
+	state s = attached(door, "g");
+	(void)press(s, ctrl_r);
+	(void)press(s, named_key::down);
+	(void)press(s, char32_t{0x09});
+	ASSERT_TRUE(door.asked.back().closing);
+	EXPECT_TRUE(door.asked.back().accepted);
+	EXPECT_EQ(door.asked.back().first, 1u) << "match number 1 of the whole list";
+
+	(void)press(s, ctrl_r);
+	(void)press(s, ctrl_g);
+	ASSERT_TRUE(door.asked.back().closing);
+	EXPECT_FALSE(door.asked.back().accepted) << "a cancel accepted nothing";
+}
+
+TEST(LeshperPicker, TheHostOpensAPickerWithNoActionAndNoBufferChange) {
+	vector_host door{{"git status", "make"}};
+	state s = attached(door, "draft");
+	const generation before = s.gen;
+	EXPECT_EQ(context_of(s).loop().open_picker(s, LESH_PICKER_HISTORY, "mak"), LESH_OK);
+	EXPECT_TRUE(s.picker.active);
+	EXPECT_EQ(s.picker.query, "mak");
+	EXPECT_EQ(s.picker.total, 1u);
+	EXPECT_TRUE(door.asked.back().fresh);
+	EXPECT_EQ(s.keymaps.layers.back(), keymap_registry::picker);
+	EXPECT_EQ(text_of(s), "draft");
+	EXPECT_TRUE(s.gen == before);
+
+	// A source the host does not have opens nothing.
+	state t = attached(door);
+	EXPECT_EQ(context_of(t).loop().open_picker(t, LESH_PICKER_DIRECTORIES, ""),
+	          LESH_ERR_NOTFOUND);
+	EXPECT_FALSE(t.picker.active);
+	EXPECT_EQ(t.keymaps.layers.size(), 1u);
+}

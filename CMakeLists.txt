@@ -390,6 +390,8 @@ add_library(lesh_ui STATIC
 	src/ui/completion.h
 	src/ui/directory_cache.cpp
 	src/ui/directory_cache.h
+	src/ui/directory_picker.cpp
+	src/ui/directory_picker.h
 	src/ui/consoles.cpp
 	src/ui/consoles.h
 	src/ui/editor_host.cpp
@@ -575,6 +577,7 @@ add_executable(lesh_tests
 	tests/unit/ui_history_shared_tests.cpp
 	tests/unit/ui_history_import_tests.cpp
 	tests/unit/ui_history_picker_tests.cpp
+	tests/unit/ui_directory_picker_tests.cpp
 	tests/unit/ui_history_recall_tests.cpp
 	tests/unit/ui_history_tests.cpp
 	tests/unit/ui_history_vacuum_tests.cpp

@@ -139,6 +139,26 @@ public:
 		shell_executing_flag* _flag;
 	};
 
+	// Lowered for the length of a NESTED READ (#251's `zi`): the command is
+	// stopped inside a builtin that is waiting for the editor, so nothing writes
+	// shell state until it returns, and the editor's reads - the theme's
+	// variables on a repaint - are the reads of an idle shell. Put back as it was.
+	class pause {
+	public:
+		explicit pause(shell_executing_flag& flag) noexcept
+			: _flag(&flag), _was(flag._executing) {
+			_flag->_executing = false;
+		}
+		~pause() { _flag->_executing = _was; }
+
+		pause(const pause&) = delete;
+		pause& operator=(const pause&) = delete;
+
+	private:
+		shell_executing_flag* _flag;
+		bool _was;
+	};
+
 private:
 	bool _executing = false;
 };
