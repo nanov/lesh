@@ -12,6 +12,7 @@
 #include "syntax/parser.h"
 
 #include "temp_path.h"
+#include "working_directory.h"
 
 #include <gtest/gtest.h>
 
@@ -3466,6 +3467,9 @@ TEST_F(LeshniciUtilitiesTest, LsDashGActsAsTheBuiltFlavour) {
 }
 
 TEST_F(LeshniciUtilitiesTest, LsHyperlinkWrapsEachNameInAFileUri) {
+	// The `cd` below is a chdir of this process into a directory TearDown removes
+	// (#257).
+	const lesh::testing::working_directory_guard restore;
 	write_file("plain", "");
 	write_file("sp ace%", "");
 	ASSERT_EQ(::symlink("plain", data_file("link").c_str()), 0);
