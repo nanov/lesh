@@ -63,14 +63,13 @@ namespace {
 // Runs input through the shell: read, parse, execute, one complete command at a
 // time.
 //
-// The read loop lives in the executor, not here. The TREES it parses do not: a
-// function defined by one command is a node in the tree that command was parsed
-// from, and shell state owns the function, so shell state holds the tree (#106).
-// See tree_walking_executor::run_input and shell_state::retain_tree.
+// The read loop lives in the executor, not here. Each command's tree dies once
+// it has run: a function it defines copies its body into storage shell state
+// owns (#234). See tree_walking_executor::run_input and
+// syntax::owned_subtree.
 //
-// THE POOL IS THE CALLER'S, and that is the whole reason it is a parameter. Those
-// trees' nodes live in it, so it has to outlive the state that holds them - which
-// it cannot do when it is a local here and the state is main's.
+// THE POOL IS THE CALLER'S: the trees are parsed into it, and it outlives the
+// executor built over it here.
 //
 // `echo_when_verbose` is false for `-c`: POSIX makes `set -v` a property of
 // reading INPUT, and dash prints nothing for `dash -v -c 'echo hi'`.

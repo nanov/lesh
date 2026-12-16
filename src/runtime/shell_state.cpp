@@ -190,11 +190,13 @@ bool shell_state::lookup_alias(std::string_view name, std::string_view& value) c
 
 void shell_state::define_function(std::string_view name, const syntax::tree& t,
                                   syntax::node_index body) {
+	function_definition fresh{syntax::owned_subtree::copy(t, body, lines_over(t.source()))};
 	if (const auto it = _functions.find(name); it != _functions.end()) {
-		it->second = {&t, body};
+		drop_function(it->second);
+		it->second = std::move(fresh);
 		return;
 	}
-	_functions.emplace(std::string(name), function_definition{&t, body});
+	_functions.emplace(std::string(name), std::move(fresh));
 }
 
 const shell_state::function_definition*
@@ -204,13 +206,24 @@ shell_state::lookup_function(std::string_view name) const {
 }
 
 void shell_state::unset_function(std::string_view name) {
-	if (const auto it = _functions.find(name); it != _functions.end())
+	if (const auto it = _functions.find(name); it != _functions.end()) {
+		drop_function(it->second);
 		_functions.erase(it);
+	}
 }
 
-syntax::tree& shell_state::retain_tree(syntax::tree t) {
-	_retained_trees.push_back(std::move(t));
-	return _retained_trees.back();
+void shell_state::drop_function(function_definition& old) noexcept {
+	// A body a running call still holds is the CALL's to forget, when it lets go -
+	// see tree_walking_executor::try_run_function.
+	if (old.last_reference())
+		forget_source(old.tree->source());
+}
+
+size_t shell_state::function_storage_bytes() const noexcept {
+	size_t total = 0;
+	for (const auto& [name, definition] : _functions)
+		total += definition.owner->bytes();
+	return total;
 }
 
 bool shell_state::positional_at(size_t index, std::string_view& out) const {

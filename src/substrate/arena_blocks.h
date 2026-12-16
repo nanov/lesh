@@ -33,12 +33,13 @@ namespace lesh {
 // WHY THE POOL DOES NOT OWN THEM INSTEAD. It was the cheaper change - one place
 // against twelve - and it does not meet the requirement. A pool lives as long as
 // the shell does, so a pool that kept its overflow blocks would turn a leak into
-// reachable growth and the loop would climb exactly as before. Nor can the main
-// path simply rewind between commands: `shell_state::retain_tree` keeps every
-// parsed tree for the life of the state and those trees' nodes live in the pool,
-// so a bump-reset would pull the ground out from under a function defined
-// earlier in the session (ADR-0007). The lifetime has to be the CONSUMER's, and
-// only the consumer knows it.
+// reachable growth and the loop would climb exactly as before. Nor does the main
+// path rewind between commands: the pool is shared with whatever else its owner
+// built on it, and an array that grew during a command would have its block
+// handed out again under it. (Parsed trees no longer stand in the way - since
+// #234 a function owns a copy of its body and a command's tree dies with it -
+// and `eval`/`.` do rewind their own nested pool per command.) The lifetime has
+// to be the CONSUMER's, and only the consumer knows it.
 //
 // COSTS NOTHING WHEN THE ARENA SERVES THE REQUEST, which is the case this design
 // exists to keep fast: `take` is `allocate` plus one branch on its return, the

@@ -29,7 +29,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <ctime>
 #include <optional>
 #include <string>
@@ -303,13 +302,6 @@ private:
 	void reconcile_prompt_timer();
 	void source_rc(std::string_view path);
 
-	// The text every input this session runs was parsed from, kept for the life
-	// of the session; answers the kept copy, which is what `run_input` must be
-	// handed. See `_sources`.
-	[[nodiscard]] std::string_view keep(std::string_view text) {
-		return _sources.emplace_back(text);
-	}
-
 	// The composer's door to `shell_state`, for the `env` module. A trampoline
 	// because `prompt::state` carries a C function pointer and a context - it is
 	// the shape the ABI hands a module, and the C++ side uses the same one rather
@@ -406,24 +398,6 @@ private:
 	loop_cooperation _cooperation;
 	std::optional<leshper_binding_console> _console;
 	std::optional<prompt_console_impl> _prompt_console;
-
-	// EVERY INPUT'S SOURCE TEXT, FOR AS LONG AS ITS TREE (#186). `run_input`
-	// hands each command's tree to `shell_state::retain_tree` so that a function
-	// defined by one input can be called by the next - but a tree's words are
-	// VIEWS into the text it was parsed from, and that text was a local here: the
-	// rc file's contents in `source_rc`, the accepted line in `execute`. So a
-	// function defined in `~/.leshrc` or at the prompt pointed into freed memory
-	// the moment its input returned, and calling it later was a heap
-	// use-after-free (found by `bind -x`, whose functions are defined in exactly
-	// those two places and called from a later input by construction). The
-	// trees are already kept for the life of the state; their text is kept here
-	// for the life of the session, which covers every caller of a function this
-	// session defined, the EXIT trap included. A deque, so a kept string never
-	// moves. Human-frequency growth, the same as the trees'.
-	//
-	// NOT the general fix shell_state.h records for `eval` and dot scripts - a
-	// body copied into storage the function owns - which this does not touch.
-	std::deque<std::string> _sources;
 
 	bool _cancelled = false;
 	// Scratch for the accept action, and scratch for the prompt. Members so
@@ -912,7 +886,7 @@ std::int32_t session::execute(std::string_view line) {
 		// because this call is the only side that knows when the command began and
 		// when it ended - the loop is inside it for the whole of it.
 		const auto began = std::chrono::steady_clock::now();
-		const int status = _executor.run_input(keep(line));
+		const int status = _executor.run_input(line);
 		const auto elapsed = std::chrono::steady_clock::now() - began;
 
 		// AFTER THE WAIT, which is the point of the split: this is where the
@@ -956,7 +930,7 @@ std::int32_t session::port_call(std::string_view code) {
 	// what it is given. The refusal of the forking forms belongs with the door
 	// that opens this, and there is none.
 	LESH_LOG(log::level::debug, log::category::exec, "port: %zu bytes", code.size());
-	(void)_executor.run_input(keep(code));
+	(void)_executor.run_input(code);
 	refresh_prompt();
 	// The other door onto `run_input`, so the other place a `trap` can have run;
 	// see `execute`.
@@ -990,7 +964,7 @@ std::int32_t session::run_function(std::string_view name) {
 				call += c;
 		}
 		call += '\'';
-		status = _executor.run_input(keep(call));
+		status = _executor.run_input(call);
 	}
 	_state.set_last_status(status_before);
 
@@ -1129,7 +1103,7 @@ void session::source_rc(std::string_view path) {
 	// ON THIS EXECUTOR, so a function or a trap the rc defines belongs to the
 	// session rather than to a throwaway - and so the deferred EXIT trap stays
 	// deferred rather than firing at the end of the config file.
-	(void)_executor.run_input(keep(source));
+	(void)_executor.run_input(source);
 	// The prompt the rc set, before the first paint.
 	refresh_prompt();
 }

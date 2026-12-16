@@ -29,21 +29,18 @@ namespace {
 class ExecutorTest : public ::testing::Test {
 protected:
 	lesh::buffer_pool pool{1024 * 64};
-	// Every snippet this fixture has run, kept alive. A tree's spans are VIEWS into
-	// its source, and the state keeps the tree a function body is a node in (#106) -
-	// so a snippet that defines a function outlives the call that ran it. Declared
-	// between `pool` and `state` so the three die in the order that points at:
-	// state first, then these, then the arena their nodes live in.
-	std::deque<std::string> sources;
 	shell_state state;
 	lesh::testing::temp_path scratch;
 
-	// Handed to SHELL STATE, the way run_input hands it: the state owns the trees
-	// now, so a function defined by one snippet is still callable from the next.
+	// Each snippet on a FRESH executor over one shell state, so a function defined
+	// by one snippet is still callable from the next.
 	int run(std::string_view src) {
-		const std::string& source = sources.emplace_back(src);
+		// A copy that dies with this call: a function the snippet defines owns
+		// its body (#234), so nothing may lean on the text outliving the run.
+		const std::string source{src};
 		tree_walking_executor ex{pool, state};
-		return ex.run(state.retain_tree(parse(pool, source)));
+		const auto parsed = parse(pool, source);
+		return ex.run(parsed);
 	}
 
 	// The standard output of `src`, taken through a FILE rather than a pipe: an
@@ -1335,6 +1332,134 @@ TEST_F(ExecutorTest, UnsetMinusFRemovesTheFunctionFromShellState) {
 	EXPECT_EQ(run("unset -f nosuchfunction"), 0);
 	EXPECT_EQ(run("g() { echo g; }; unset -v g"), 0);
 	EXPECT_TRUE(state.has_function("g"));
+}
+
+// --- a function owns its body (#234) ------------------------------------------
+//
+// A body used to be a node in the tree its definition was parsed in, so a
+// function defined by `eval` or `.` - whose trees die with the call - read freed
+// memory when it was called later. Every snippet here is run on a copy of its
+// text that dies with the run, and every one leaves commands in between that
+// reuse memory, which is how the issue's repros turned the read into garbage.
+
+TEST_F(ExecutorTest, AFunctionDefinedByEvalOutlivesTheEval) {
+	EXPECT_EQ(run("eval 'f() { echo from-eval; }'; x=$(printf %s padding)"), 0);
+	EXPECT_EQ(run("y=$(printf %s more-padding); z=another"), 0);
+	EXPECT_EQ(capture("f"), "from-eval\n");
+	// And in the one input the issue gives.
+	EXPECT_EQ(capture("eval \"g() { echo from-eval; }\"; x=$(printf %s padding); g"),
+	          "from-eval\n");
+}
+
+TEST_F(ExecutorTest, AFunctionDefinedByADotScriptOutlivesTheScript) {
+	const std::string script = scratch.file("def.sh");
+	{
+		std::ofstream out{script};
+		out << "# a comment first, so the body is not at byte zero\n"
+		       "g() { echo from-dot \"$@\"; }\n";
+	}
+	EXPECT_EQ(run(". " + script + "; y=$(printf %s padding)"), 0);
+	EXPECT_EQ(run("z=$(printf %s more)"), 0);
+	EXPECT_EQ(capture("g a b"), "from-dot a b\n");
+}
+
+TEST_F(ExecutorTest, AFunctionDefinedByATrapActionOutlivesTheAction) {
+	const lesh::testing::saved_disposition guard{SIGUSR1};
+	EXPECT_EQ(run("trap 'h() { echo from-trap; }' USR1; kill -s USR1 $$; :"), 0);
+	EXPECT_EQ(run("trap - USR1; x=$(printf %s padding)"), 0);
+	EXPECT_EQ(capture("h"), "from-trap\n");
+}
+
+TEST_F(ExecutorTest, AFunctionDefinedInsideAFunctionBodyOutlivesBoth) {
+	// The inner definition is copied out of the OUTER body's own copy - a tree
+	// that is itself owned by a function rather than by any input.
+	EXPECT_EQ(run("eval 'outer() { inner() { echo nested \"$1\"; }; }'"), 0);
+	EXPECT_EQ(run("outer; unset -f outer; x=$(printf %s padding)"), 0);
+	EXPECT_EQ(capture("inner deep"), "nested deep\n");
+}
+
+TEST_F(ExecutorTest, AHereDocumentInABodyIsCopiedWithIt) {
+	EXPECT_EQ(run("eval 'f() { cat <<EOF\nhello $1\nEOF\n}'"), 0);
+	// The body of THIS one is past the closing brace, outside the function's
+	// own text entirely - only the here-document record says where it is.
+	EXPECT_EQ(run("eval 'g() { cat <<\"EOF\"; }\nliteral $1\nEOF\n'"), 0);
+	EXPECT_EQ(run("x=$(printf %s padding)"), 0);
+	EXPECT_EQ(capture("f world"), "hello world\n");
+	EXPECT_EQ(capture("g world"), "literal $1\n");
+}
+
+TEST_F(ExecutorTest, AnAliasInABodyIsTheOneInForceWhenItWasDefined) {
+	// POSIX substitutes aliases when the definition is READ. The body's tokens
+	// were lexed out of the alias text, which `unalias` then frees - so the copy
+	// has to own that text too.
+	// Through `run_input`, the reader that substitutes aliases; `run` parses
+	// without them.
+	{
+		const std::string input{"alias say='echo aliased'\nf() { say it; }\n"};
+		tree_walking_executor ex{pool, state};
+		EXPECT_EQ(ex.run_input(input, false), 0);
+	}
+	EXPECT_EQ(run("unalias say; alias say='echo redefined'; x=$(printf %s padding)"), 0);
+	EXPECT_EQ(capture("f"), "aliased it\n");
+}
+
+TEST_F(ExecutorTest, LinenoInsideAFunctionCountsTheLinesItWasWrittenOn) {
+	EXPECT_EQ(run("\n\nf() {\n  echo $LINENO\n}\n"), 0);
+	EXPECT_EQ(run("x=$(printf %s padding)"), 0);
+	EXPECT_EQ(capture("f"), "4\n");
+	// An eval's lines are the eval string's, as they are while it runs.
+	EXPECT_EQ(run("eval '\n\ng() {\n\n  echo $LINENO\n}'"), 0);
+	EXPECT_EQ(capture("g"), "5\n");
+	// And a dot script's are the file's.
+	const std::string script = scratch.file("lines.sh");
+	{
+		std::ofstream out{script};
+		out << "one=1\ntwo=2\nh() { echo $LINENO; }\n";
+	}
+	EXPECT_EQ(run(". " + script), 0);
+	EXPECT_EQ(capture("h"), "3\n");
+}
+
+TEST_F(ExecutorTest, ARedefinitionAndUnsetFreeTheOldBody) {
+	const size_t before = lesh::syntax::owned_subtree::live();
+	EXPECT_EQ(run("i=0; while [ $i -lt 50 ]; do f() { echo $i; }; i=$((i+1)); done"), 0);
+	EXPECT_EQ(lesh::syntax::owned_subtree::live(), before + 1);
+	EXPECT_EQ(capture("f"), "50\n");
+	EXPECT_EQ(run("unset -f f"), 0);
+	EXPECT_EQ(lesh::syntax::owned_subtree::live(), before);
+	EXPECT_EQ(state.function_storage_bytes(), 0u);
+}
+
+TEST_F(ExecutorTest, AFunctionThatReplacesItselfFinishesTheOldBody) {
+	// The old body is still RUNNING when the table lets go of it; the call's own
+	// reference is what keeps the rest of it valid.
+	const size_t before = lesh::syntax::owned_subtree::live();
+	EXPECT_EQ(capture("f() { f() { echo second; }; x=$(printf %s padding); echo first; }; f; f"),
+	          "first\nsecond\n");
+	EXPECT_EQ(capture("g() { unset -f g; x=$(printf %s padding); echo gone $LINENO; }; g; echo $LINENO"),
+	          "gone 1\n1\n");
+	EXPECT_EQ(run("unset -f f"), 0);
+	EXPECT_EQ(lesh::syntax::owned_subtree::live(), before);
+}
+
+TEST_F(ExecutorTest, CommandsThatDefineNothingRetainNothing) {
+	// THE GROWTH the issue names: the read loop used to keep every command's tree
+	// and an interactive session every command's text. Now the only storage that
+	// outlives a command is a function body, so it is flat in the commands run and
+	// proportional to the functions defined.
+	EXPECT_EQ(run("f() { echo one; }"), 0);
+	const size_t one_function = state.function_storage_bytes();
+	EXPECT_GT(one_function, 0u);
+	const size_t live = lesh::syntax::owned_subtree::live();
+	std::string many;
+	for (int i = 0; i < 2000; ++i) {
+		const std::string n = std::to_string(i);
+		many += "v" + n + "=$((" + n + " + 1)); : \"$v" + n + "\"\n";
+	}
+	tree_walking_executor ex{pool, state};
+	EXPECT_EQ(ex.run_input(many, false), 0);
+	EXPECT_EQ(state.function_storage_bytes(), one_function);
+	EXPECT_EQ(lesh::syntax::owned_subtree::live(), live);
 }
 
 TEST_F(ExecutorTest, UnsetRejectsAnUnknownOptionInsteadOfSelectingTheFunctionTable) {

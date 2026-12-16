@@ -79,9 +79,6 @@ protected:
 	// enlarging the pool again would put the overflow path back out of the gate's
 	// reach.
 	lesh::buffer_pool pool{1024 * 64};
-	// Kept alive for the same reason BuiltinRegistryTest keeps them: a tree's
-	// spans are views into its source, and shell state holds the tree.
-	std::deque<std::string> sources;
 	shell_state state;
 	lesh::testing::temp_path scratch;
 
@@ -106,9 +103,12 @@ protected:
 	}
 
 	int run(std::string_view src) {
-		const std::string& source = sources.emplace_back(src);
+		// A copy that dies with this call: a function the snippet defines owns
+		// its body (#234), so nothing may lean on the text outliving the run.
+		const std::string source{src};
 		tree_walking_executor ex{pool, state};
-		return ex.run(state.retain_tree(parse(pool, source)));
+		const auto parsed = parse(pool, source);
+		return ex.run(parsed);
 	}
 
 	std::string capture(std::string_view src) {

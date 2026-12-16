@@ -81,9 +81,6 @@ public:
 class CooperationTest : public ::testing::Test {
 protected:
 	lesh::buffer_pool pool{1024 * 64};
-	// See ExecutorTest for why the sources outlive the runs and why the three
-	// members are declared in this order.
-	std::deque<std::string> sources;
 	shell_state state;
 	counting_cooperation host;
 
@@ -91,7 +88,9 @@ protected:
 	// both the script path and the interactive path reach, and `run_input` is the
 	// door both of them use. `echo_when_verbose` is false so nothing is printed.
 	int run(std::string_view src) {
-		const std::string& source = sources.emplace_back(src);
+		// A copy that dies with this call: a function the snippet defines owns
+		// its body (#234), so nothing may lean on the text outliving the run.
+		const std::string source{src};
 		tree_walking_executor ex{pool, state};
 		return ex.run_input(source, false);
 	}

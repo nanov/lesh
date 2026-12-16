@@ -202,6 +202,8 @@ add_library(lesh_syntax STATIC
 	src/syntax/ast.h
 	src/syntax/lexer.cpp
 	src/syntax/lexer.h
+	src/syntax/owned_subtree.cpp
+	src/syntax/owned_subtree.h
 	src/syntax/parser.cpp
 	src/syntax/parser.h
 	src/syntax/token.h)

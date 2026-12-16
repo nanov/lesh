@@ -315,9 +315,35 @@ struct invocation_site {
 
 class tree {
 public:
+	// Text that is not the input, and where the user's own text asked for it. One
+	// entry per alias substitution. See add_text_region and invocation_of.
+	struct text_region {
+		std::string_view text;
+		std::string_view name;
+		uint32_t invoked_at = 0;
+	};
+
 	tree(buffer_pool& pool, std::string_view source) noexcept
 		: _source(source), _nodes(pool, 32), _children(pool, 64), _tokens(pool, 32),
 		  _here_docs(pool, 4), _comments(pool, 4), _sub_parses(pool, 4), _regions(pool, 4),
+		  _region_end(static_cast<uint32_t>(source.size())) {}
+
+	// EXACT capacities, for a tree whose size is known before it is built: a
+	// function body copied out of the tree it was parsed in (#234, see
+	// owned_subtree). No array grows, so none abandons a block in the arena, and
+	// the two side tables a body never reads - comments and command-substitution
+	// interiors, both painter-only - take nothing at all.
+	struct capacities {
+		uint32_t nodes = 0;
+		uint32_t children = 0;
+		uint32_t tokens = 0;
+		uint32_t here_docs = 0;
+		uint32_t regions = 0;
+	};
+	tree(buffer_pool& pool, std::string_view source, const capacities& exact) noexcept
+		: _source(source), _nodes(pool, exact.nodes), _children(pool, exact.children),
+		  _tokens(pool, exact.tokens), _here_docs(pool, exact.here_docs), _comments(pool, 0),
+		  _sub_parses(pool, 0), _regions(pool, exact.regions),
 		  _region_end(static_cast<uint32_t>(source.size())) {}
 
 	// --- construction ---------------------------------------------------------
@@ -451,6 +477,17 @@ public:
 	[[nodiscard]] size_t node_count() const noexcept { return _nodes.size(); }
 	[[nodiscard]] size_t token_count() const noexcept { return _tokens.size(); }
 	[[nodiscard]] std::string_view source() const noexcept { return _source; }
+
+	// Which line of the text it was written in source()'s first byte is on. 1 for
+	// every tree the parser builds; a function body copied out of one starts at
+	// the line its definition did (#234), so `$LINENO` inside it still counts the
+	// script's lines rather than the body's.
+	[[nodiscard]] uint32_t first_line() const noexcept { return _first_line; }
+	void set_first_line(uint32_t line) noexcept { _first_line = line; }
+
+	[[nodiscard]] size_t here_doc_count() const noexcept { return _here_docs.size(); }
+	[[nodiscard]] size_t region_count() const noexcept { return _regions.size(); }
+	[[nodiscard]] const text_region& region_at(uint32_t i) const noexcept { return _regions[i]; }
 
 	[[nodiscard]] const node& operator[](node_index i) const noexcept { return _nodes[i]; }
 	[[nodiscard]] const token& token_at(uint32_t i) const noexcept { return _tokens[i]; }
@@ -664,14 +701,6 @@ public:
 	}
 
 private:
-	// Text that is not the input, and where the user's own text asked for it. One
-	// entry per alias substitution. See add_text_region and invocation_of.
-	struct text_region {
-		std::string_view text;
-		std::string_view name;
-		uint32_t invoked_at = 0;
-	};
-
 	std::string_view _source;
 	arena_array<node> _nodes;
 	arena_array<uint32_t> _children;
@@ -681,6 +710,7 @@ private:
 	arena_array<sub_parse> _sub_parses;
 	arena_array<text_region> _regions;
 	uint32_t _region_end = 0;
+	uint32_t _first_line = 1;
 	node_index _root = no_node;
 	// Where the nodes the executor is answerable for end. All of them until
 	// seal_top_level() says otherwise, so a tree nobody sealed - a hand-built one,
