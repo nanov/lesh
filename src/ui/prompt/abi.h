@@ -144,6 +144,14 @@ typedef int32_t (*lesh_prompt_validate_fn)(const char* type, size_t length, void
  * rule again, so re-sourcing an rc file is idempotent. Names are snake_case;
  * anything else, or a null function, is LESH_ERR_INVAL.
  *
+ * RE-REGISTERING A NAME THIS VERB ALREADY REGISTERED takes effect on the next
+ * render, placements already made included (#252): from the moment this returns
+ * the old `fn` and `userdata` are never called again, so a binding may free the
+ * old context right after. Their type slots stay as they were set; a new
+ * validator answers the next configuration. Re-registering a BUILT-IN's name
+ * replaces it for the next configuration only - those placements were parsed by
+ * the built-in's grammar, and keep it until the surface is set again.
+ *
  * A module registered this way ACCEPTS ANY TYPE SLOT: it has no grammar this side
  * can check, so nothing is refused at set time and the bytes arrive at
  * `lesh_prompt_arg` as written. Use `lesh_prompt_module_register_with` below to

@@ -1022,6 +1022,42 @@ TEST(UiPromptAbi, ARegisteredModuleIsReplacedNotStacked) {
 	EXPECT_EQ(second.calls, 1);
 }
 
+// #252: RE-REGISTERING A MODULE THAT IS ALREADY PLACED. The placement holds a
+// pointer to the module object, so replacing the object under it left the
+// next render calling through freed memory - ASan's heap-use-after-free. The
+// re-registration now takes effect on the next render, with no reconfiguration:
+// the old function and its userdata are never called again, which is what a
+// binding that frees the old context after re-registering needs.
+TEST(UiPromptAbi, ReRegisteringAPlacedModuleTakesEffectOnTheNextRender) {
+	abi_probe first;
+	abi_probe second;
+
+	engine which;
+	lesh_registry registry;
+	registry.host_prompt = &which;
+
+	ASSERT_EQ(lesh_prompt_module_register(&registry, "probe", &abi_module, &first), LESH_OK);
+	const lesh_prompt_placement items[] = { { .module = "probe", .options = { .type = "x" } } };
+	ASSERT_EQ(prompt::set_placements(&registry, LESH_PROMPT_LEFT, items), LESH_OK);
+	which.render_full(quiet());
+	EXPECT_EQ(first.calls, 1);
+
+	ASSERT_EQ(lesh_prompt_module_register(&registry, "probe", &abi_module, &second), LESH_OK);
+	which.render_full(quiet());
+	EXPECT_EQ(first.calls, 1);
+	EXPECT_EQ(second.calls, 1);
+	EXPECT_EQ(second.arg, "x");
+	EXPECT_EQ(which.output(surface_id::left), "<x>");
+
+	// AND ON A TICK, the other render path: the module asked for a wake, so the
+	// slot is due, and the second registration is what answers it.
+	prompt::state later = quiet();
+	later.tick = which.next_wake();
+	which.render_tick(later);
+	EXPECT_EQ(first.calls, 1);
+	EXPECT_EQ(second.calls, 2);
+}
+
 // A type-slot validator: accepts one spelling, refuses everything else, and
 // names why through the same `error_out`/`capacity`/`length_out` copy-out
 // convention every reader in this ABI uses.
@@ -1077,6 +1113,59 @@ TEST(UiPromptAbi, RegisterWithAValidatorRefusesAndNamesWhy) {
 	std::string error;
 	EXPECT_FALSE(which.set_template(surface_id::left, "{checked::nope}", error));
 	EXPECT_EQ(error, "checked: must be 'ok' at byte 10");
+}
+
+// A C module over a BUILT-IN's name is the other replacement, and it does not
+// re-point what is placed: the placement's params are the built-in's type, so
+// the built-in keeps rendering it until the surface is configured again.
+TEST(UiPromptAbi, ReRegisteringABuiltInsNameTakesEffectOnTheNextConfiguration) {
+	abi_probe probe;
+
+	engine which;
+	lesh_registry registry;
+	registry.host_prompt = &which;
+
+	std::string error;
+	ASSERT_TRUE(which.set_template(surface_id::left, "{status}", error)) << error;
+	ASSERT_EQ(lesh_prompt_module_register(&registry, "status", &abi_module, &probe), LESH_OK);
+
+	prompt::state failed = quiet();
+	failed.status = 5;
+	which.render_full(failed);
+	EXPECT_EQ(probe.calls, 0);
+	EXPECT_EQ(which.output(surface_id::left), "5");
+
+	ASSERT_TRUE(which.set_template(surface_id::left, "{status}", error)) << error;
+	which.render_full(failed);
+	EXPECT_EQ(probe.calls, 1);
+	EXPECT_EQ(which.output(surface_id::left), "<>");
+}
+
+// The same through a template, and through the validating verb: the replacing
+// registration's validator is the one the NEXT configuration answers to.
+TEST(UiPromptAbi, ReRegisteringAPlacedTemplateModuleSwapsItsGrammarToo) {
+	abi_probe first;
+	abi_probe second;
+
+	engine which;
+	lesh_registry registry;
+	registry.host_prompt = &which;
+
+	ASSERT_EQ(lesh_prompt_module_register(&registry, "probe", &abi_module, &first), LESH_OK);
+	std::string error;
+	ASSERT_TRUE(which.set_template(surface_id::left, "{probe::ok}", error)) << error;
+	which.render_full(quiet());
+
+	ASSERT_EQ(lesh_prompt_module_register_with(&registry, "probe", &abi_module, &second,
+	                                           { .validate = &only_ok_validate }),
+	          LESH_OK);
+	which.render_full(quiet());
+	EXPECT_EQ(first.calls, 1);
+	EXPECT_EQ(second.calls, 1);
+	EXPECT_EQ(which.output(surface_id::left), "<ok>");
+
+	EXPECT_FALSE(which.set_template(surface_id::left, "{probe::nope}", error));
+	EXPECT_EQ(error, "probe: must be 'ok' at byte 8");
 }
 
 TEST(UiPromptAbi, AGroupVanishesWithItsModule) {
