@@ -50,6 +50,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -69,6 +70,32 @@ namespace lesh::ui {
 // spans already in memory (the v1 store reads the whole file before it calls
 // anybody) and no further I/O. The adapter belongs at the wiring site, which
 // is where lesh-side and leshper-side types are allowed to meet.
+// ONE WALK, HELD (#253): Up/Down's view of a history.
+//
+// `for_each_newest_first` runs a walk to its end inside one call, which is
+// what a search and the autosuggester want. Up wants the opposite shape: one
+// entry per keypress, minutes apart, from the SAME snapshot - #253's owner
+// decision is that a sibling session's append never shifts the next Up. So a
+// cursor is the walk turned inside out: it holds the source's snapshot and
+// yields the entries in `for_each_newest_first`'s order one at a time, each
+// borrowed until the cursor is destroyed.
+//
+// The cost rule is a step's, not a walk's: `next` does the work for one entry
+// and no more, so a hundred Ups into a 100k-entry history read a hundred and
+// some entries - never the store.
+class history_cursor {
+public:
+	history_cursor() = default;
+	virtual ~history_cursor() = default;
+
+	history_cursor(const history_cursor&) = delete;
+	history_cursor& operator=(const history_cursor&) = delete;
+
+	// The next entry, older than the last; false when there are none. `entry`
+	// stays valid for the cursor's lifetime.
+	[[nodiscard]] virtual bool next(std::string_view& entry) = 0;
+};
+
 class history_source {
 public:
 	history_source() = default;
@@ -82,6 +109,16 @@ public:
 	// all (F-34), borrowed for the duration of the call.
 	virtual void for_each_newest_first(
 		const std::function<bool(std::string_view)>& fn) const = 0;
+
+	// A held walk over this history as it is NOW (#253).
+	//
+	// THE DEFAULT COPIES: it runs `for_each_newest_first` once, into strings the
+	// cursor owns, and skips an entry identical to the one before it. That is a
+	// snapshot by construction and correct for any source, and it is O(history)
+	// at the first Up - fine for a vector and for a user's provider (A-13), and
+	// the reason `history::store` overrides it with a cursor over its own
+	// immutable view that copies nothing.
+	[[nodiscard]] virtual std::unique_ptr<history_cursor> open_cursor() const;
 };
 
 // A history that is a vector, which is what a test has and what F-17 wants.

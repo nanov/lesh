@@ -10,6 +10,7 @@
 #include "leshnici/leshnici.h"
 #include "ui/prompt/prompt.h"
 #include "ui/history/store.h"
+#include "ui/editor_host.h"
 #include "leshper/state.h"
 #include "runtime/expander.h"
 #include "runtime/shell_state.h"
@@ -879,6 +880,8 @@ public:
 		return LESH_COMMAND_UNKNOWN;
 	}
 
+	// The history overload keeps the base's "no history" (#253).
+	using lesh::leshper::host::carry_out;
 	[[nodiscard]] bool carry_out(const lesh::leshper::want_completion& what,
 	                             lesh::leshper::completion_candidates& answer) override {
 		answer.computed_against = what.computed_against;
@@ -1272,6 +1275,38 @@ TEST_F(AllocationTest, ACachedGitPromptInAnUnchangedRepositoryNeverReachesTheHea
 	});
 	EXPECT_EQ(warm, 0u) << "a cached git prompt reached the heap";
 	EXPECT_EQ(which.output(prompt::surface_id::left), "main> ");
+}
+
+TEST_F(AllocationTest, AnUpStepOnAHeldWalkNeverReachesTheHeap) {
+	// #253's cost rule, from the allocator's side. The first Up of a walk opens a
+	// cursor - a view by refcount, a dedup table of its own - and that is one
+	// allocation burst per WALK, at the speed of a human pressing Up. Every step
+	// after it, up or down, is an index into what the cursor has already yielded
+	// or one more `next` over the held view: no copy of an entry, no new view.
+	//
+	// Within one capacity step of the warm-up, so this measures the step and not
+	// the amortised doubling of the walked-entries vector or the dedup table,
+	// both of which grow a handful of times per process and never per keypress.
+	ui::history::store storage;   // memory-only: nothing to open
+	for (int at = 0; at < 300; ++at) {
+		ASSERT_EQ(storage.add("command number " + std::to_string(at), "/tmp", false),
+		          ui::history::add_status::added);
+	}
+	ui::editor_host host;
+	host.set_history(&storage);
+	lesh::leshper::history_entry answer{};
+	ASSERT_TRUE(host.carry_out(lesh::leshper::want_history{{}, 1, true}, answer));
+	for (std::size_t index = 2; index <= 100; ++index)
+		ASSERT_TRUE(host.carry_out(lesh::leshper::want_history{{}, index, false}, answer));
+
+	const size_t stepped = mallocs_during([&] {
+		for (std::size_t index = 101; index <= 120; ++index)
+			(void)host.carry_out(lesh::leshper::want_history{{}, index, false}, answer);
+		for (std::size_t index = 120; index >= 1; --index)
+			(void)host.carry_out(lesh::leshper::want_history{{}, index, false}, answer);
+	});
+	EXPECT_EQ(stepped, 0u) << "an Up or Down step on a held walk reached the heap";
+	EXPECT_EQ(std::string_view(answer.text, answer.length), "command number 299");
 }
 
 TEST_F(AllocationTest, AHistoryDrainThatFindsNoChangeNeverReachesTheHeap) {
