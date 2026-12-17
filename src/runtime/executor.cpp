@@ -524,16 +524,21 @@ bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
 	const syntax::here_doc_body& body = t.here_doc_at(t[n].aux);
 	std::string_view text = t.here_doc_text(t[n].aux);
 
-	// `<<-` strips leading tabs from every line of the body.
+	// `<<-` strips leading tabs from every LINE of the body. In an expanding body
+	// a backslash-newline joins two physical lines into one, so the tabs after it
+	// are mid-line and stay, as in dash, bash and zsh; an escaped backslash
+	// before the newline joins nothing.
 	std::string stripped;
 	if (body.strip_tabs) {
 		stripped.reserve(text.size());
 		bool at_line_start = true;
+		bool escaped = false;
 		for (const char c : text) {
 			if (at_line_start && c == '\t')
 				continue;
 			stripped += c;
-			at_line_start = c == '\n';
+			at_line_start = c == '\n' && !(escaped && body.expand);
+			escaped = c == '\\' && !escaped;
 		}
 		text = stripped;
 	}

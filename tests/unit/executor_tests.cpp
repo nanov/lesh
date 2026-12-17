@@ -2435,3 +2435,13 @@ TEST_F(ExecutorTest, CompoundCommandsNestedToTheParseLimitRun) {
 	          2)
 		<< "past the limit is refused rather than crashing";
 }
+
+TEST_F(ExecutorTest, AHereDocumentContinuationLineKeepsItsTabsUnderDashLessThan) {
+	// `<<-` strips the tabs that begin a LINE. A backslash-newline in an
+	// expanding body joins two physical lines, so the tabs after it are mid-line
+	// - dash, bash and zsh all print `a<TAB>E` here. An escaped backslash joins
+	// nothing, and a quoted body has no continuations at all.
+	EXPECT_EQ(capture("{ cat <<-E\n\ta\\\n\tE\n\tE\n}"), "a\tE\n");
+	EXPECT_EQ(capture("{ cat <<-E\n\tb\\\\\n\tc\n\tE\n}"), "b\\\nc\n");
+	EXPECT_EQ(capture("{ cat <<-'E'\n\tq\\\n\tr\n\tE\n}"), "q\\\nr\n");
+}
