@@ -1394,44 +1394,63 @@ int tree_walking_executor::run_negation(const tree& t, node_index n) {
 }
 
 int tree_walking_executor::run_and_or(const tree& t, node_index n) {
-	const node& self = t[n];
-	LESH_ASSERT(self.children_count == 2);
+	// A LOOP UP THE LEFT SPINE, not recursion down it. The list is a left-deep
+	// tree with a node per operator and the parser builds it in a loop, so its
+	// length is no nesting and no depth limit bounds it: recursing overflowed the
+	// main stack at ~4,650 operators under ASan (#272 follow-up).
+	arena_array<node_index> spine{_pool, 16};
+	node_index leftmost = n;
+	while (t[leftmost].kind == node_kind::and_or) {
+		LESH_ASSERT(t[leftmost].children_count == 2);
+		spine.push(leftmost);
+		leftmost = t.child_of(t[leftmost], 0);
+	}
 
-	// The left operand's status is TESTED, so `set -e` must not fire on it. Only
-	// the last command of an and-or list can exit the shell. Nesting is left-deep,
-	// so suppressing the left child covers every operand but the last.
-	int left = 0;
+	// Every operand but the last is TESTED, so `set -e` must not fire on it. Only
+	// the last command of an and-or list can exit the shell.
+	int status = 0;
 	{
 		const errexit_suppression quiet{*this};
-		left = run_node(t, t.child_of(self, 0));
+		status = run_node(t, leftmost);
 	}
-	_state.set_last_status(left);
+	for (size_t i = spine.size(); i-- > 0;) {
+		const node& self = t[spine[i]];
+		_state.set_last_status(status);
 
-	// A `break`, `continue`, `return` or `exit` in the LEFT operand unwinds PAST
-	// the operator rather than being something the list gets to test: POSIX makes
-	// the unwind immediate, so `break && echo x` never reaches the echo.
-	//
-	// Reading `left` alone ran the right-hand side of every one of them, because
-	// `break`, `continue` and a bare `return` all report 0 and 0 is exactly what
-	// `&&` continues on - break-p.tst's 'breaking before &&', continue-p.tst's
-	// 'continuing before &&' and return-p.tst's 'returning before &&'. The `||`
-	// cases passed only because 0 is also what `||` stops on.
-	//
-	// `_status_tested` is deliberately left alone: this list did not short-circuit
-	// on a STATUS, and the unwind reaches the enclosing construct before any
-	// `set -e` test does.
-	if (_flow != control_flow::normal || _exit_requested)
-		return left;
+		// A `break`, `continue`, `return` or `exit` in the LEFT operand unwinds PAST
+		// the operator rather than being something the list gets to test: POSIX makes
+		// the unwind immediate, so `break && echo x` never reaches the echo.
+		//
+		// Reading the status alone ran the right-hand side of every one of them,
+		// because `break`, `continue` and a bare `return` all report 0 and 0 is
+		// exactly what `&&` continues on - break-p.tst's 'breaking before &&',
+		// continue-p.tst's 'continuing before &&' and return-p.tst's 'returning
+		// before &&'. The `||` cases passed only because 0 is also what `||` stops on.
+		//
+		// `_status_tested` is deliberately left alone: this list did not short-circuit
+		// on a STATUS, and the unwind reaches the enclosing construct before any
+		// `set -e` test does.
+		if (_flow != control_flow::normal || _exit_requested)
+			return status;
 
-	const bool is_and = t.token_at(self.aux).kind == syntax::token_kind::and_if;
-	if (is_and ? (left != 0) : (left == 0)) {
-		// Short-circuit: the list's LAST command never ran, so this status was
-		// tested rather than acted on and `set -e` must not fire on it.
-		_status_tested = true;
-		return left;
+		const bool is_and = t.token_at(self.aux).kind == syntax::token_kind::and_if;
+		if (is_and ? (status != 0) : (status == 0)) {
+			// Short-circuit: the list's LAST command never ran, so this status was
+			// tested rather than acted on and `set -e` must not fire on it.
+			_status_tested = true;
+			continue;
+		}
+
+		// The right operand of every operator but the outermost is a left operand
+		// of the one above it.
+		if (i == 0) {
+			status = run_node(t, t.child_of(self, 1));
+		} else {
+			const errexit_suppression quiet{*this};
+			status = run_node(t, t.child_of(self, 1));
+		}
 	}
-
-	return run_node(t, t.child_of(self, 1));
+	return status;
 }
 
 int tree_walking_executor::run_compound_list(const tree& t, node_index n) {

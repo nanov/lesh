@@ -2381,3 +2381,57 @@ TEST_F(ExecutorTest, ABraceInsideAParameterExpansionIsAnOrdinaryByte) {
 	EXPECT_EQ(capture("x=; echo ${x:-{a}b}"), "{ab}\n");
 	EXPECT_EQ(capture("x=; echo \"${x:-{a}b}\""), "{ab}\n");
 }
+
+namespace {
+std::string repeated(std::string_view piece, uint32_t times) {
+	std::string out;
+	out.reserve(piece.size() * times);
+	for (uint32_t i = 0; i < times; ++i)
+		out += piece;
+	return out;
+}
+} // namespace
+
+TEST_F(ExecutorTest, ALongAndOrChainRunsInConstantStack) {
+	// An and-or list is a LEFT-DEEP tree, one node per operator, and the parser
+	// builds it in a loop - so its length is not nesting and no depth limit bounds
+	// it. Walking it by recursion overflowed the main stack at ~4,650 operators
+	// under ASan and ~14,900 in release; bash and dash run 100,000.
+	EXPECT_EQ(capture(repeated("true && ", 100000) + "echo and"), "and\n");
+	EXPECT_EQ(capture(repeated("false || ", 100000) + "echo or"), "or\n");
+	EXPECT_EQ(capture(repeated("true && false || ", 50000) + "echo both"), "both\n");
+	// Short-circuiting still skips exactly what it should, all the way up.
+	EXPECT_EQ(capture(repeated("false && ", 100000) + "echo no; echo $?"), "1\n");
+	EXPECT_EQ(capture("true && false && echo no || echo yes"), "yes\n");
+	EXPECT_EQ(capture("false || true && echo yes || echo no"), "yes\n");
+}
+
+TEST_F(ExecutorTest, AnAndOrChainKeepsSetEOnItsLastCommandOnly) {
+	// The left operands are tested; only the last command can exit the shell.
+	EXPECT_EQ(capture("set -e; false && true && true; echo survived"), "survived\n");
+	EXPECT_EQ(capture("set -e; true && false || false && true; echo survived"), "survived\n");
+	EXPECT_EQ(capture("set -e; true && true && false; echo unreachable"), "");
+	EXPECT_EQ(capture("f() { return 3; }; f || f && echo no; echo $?"), "3\n");
+	// An unwind in any operand leaves the whole list, not just its own node.
+	EXPECT_EQ(capture("for i in 1 2; do true && break && echo no || echo no; done; echo out"),
+	          "out\n");
+}
+
+TEST_F(ExecutorTest, CompoundCommandsNestedToTheParseLimitRun) {
+	// The execution limit is sized so the dearest production parses with a quarter
+	// of the 8 MB main stack free under ASan; a tree that parsed must also RUN.
+	// capture() wraps the snippet in one more group, hence the two.
+	const uint32_t at_limit = kMaxParseDepth - 2;
+	EXPECT_EQ(capture(repeated("{ ", at_limit) + "echo brace; " + repeated("} ", at_limit)),
+	          "brace\n");
+	EXPECT_EQ(capture(repeated("if true; then ", at_limit) + "echo if; " +
+	                  repeated("fi; ", at_limit - 1) + "fi"),
+	          "if\n");
+	EXPECT_EQ(capture(repeated("case x in x) ", at_limit) + "echo case;; " +
+	                  repeated("esac;; ", at_limit - 1) + "esac"),
+	          "case\n");
+	EXPECT_EQ(run(repeated("{ ", kMaxParseDepth + 1) + "echo no; " +
+	              repeated("} ", kMaxParseDepth + 1)),
+	          2)
+		<< "past the limit is refused rather than crashing";
+}
