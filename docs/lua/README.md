@@ -252,7 +252,10 @@ lesh.builtin("mkcd", function(argv)
   return lesh.cmd('mkdir -p -- "$_mkcd" && cd -- "$_mkcd"')
 end)
 
+-- The prompt, in either form; both lines set the same prompt (keep one).
 local P, S = lesh.prompt, lesh.styles
+P.set("{path:cyan.bold}( {literal:magenta.bold::\u{e0a0}} {git:magenta.bold}) {char:blue.bold:» #} ",
+      "{literal:red::\\\\} ")
 P.set(
   P(P.path(S(S.cyan, S.bold)),
     P.group(" ", P.literal("\u{e0a0}", S(S.magenta, S.bold)), " ", P.git(S(S.magenta, S.bold))),
@@ -275,6 +278,31 @@ lesh.lazy{ module = "fzf_widgets", keys = { "<C-t>" }, commands = { "fcd" } }
 -- Modules in <config>/lua/
 require("prompt")
 ```
+
+### The prompt: a template or typed values
+
+`lesh.prompt.set` takes either form, and the example above sets the same prompt
+both ways. A **template** is the `prompt` builtin's language in a string, the
+same text `.leshrc` would hold. **Typed values** are the prompt built from
+`lesh.prompt` and `lesh.styles` values. The engine builds the same program from
+both, so a prompt renders in the same time whichever form set it. What differs
+is the cost of setting it, which is paid once per `set` at config time:
+
+| | Template | Typed values |
+|---|---|---|
+| Render | the same program | the same program |
+| One set, in-process (JIT off) | about 0.6 µs | about 3.1 µs |
+| One set, at shell start | about 1.1 µs | about 3.6 µs |
+| Lua allocations per set | none | none once warm |
+| lesh's allocations per set | 11, the template's scan and the program | 6, the program |
+
+The figures are for the example's prompt on the release binary, measured with
+`lesh_bench prompt` and `tools/lua_vs_rc_bench.py --prompt` (1,000 sets each;
+the same prompt from `.leshrc` costs about 3.1 µs a set at shell start). A
+typed value is checked where you build it, so a bad style or argument raises
+at your line rather than at `set`; a template is checked by `set`. A typed
+value other than a module with no options or a plain string is valid until the
+next `set` in its coroutine (see `lesh.prompt` in the reference).
 
 Check a config without applying it (planned, no ticket yet):
 

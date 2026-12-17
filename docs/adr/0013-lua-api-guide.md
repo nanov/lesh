@@ -246,38 +246,86 @@ time on a terminal that did not report support.
 
 ### Prompts are typed values
 
-(Owner, 2026-12-17, #260.) A prompt is set from values, the way a key is, not
-from a format string. Styles first: a **style value** is one integer from
+(Owner, 2026-12-17, #260; revised in #284.) A prompt can be set from values,
+the way a key is, as well as from a format string; `set` takes either, and the
+docs show both side by side and recommend neither (below). Styles first: a **style value** is one integer from
 `lesh.styles` (`S`). `S.cyan`, `S.bold`, `S.fg(n)`, `S.hex(0x89dceb)` and
 `S.bg(style)` are styles, and `S(...)` merges its arguments (a later colour
-wins, attributes OR), as `K(...)` does for keys. Unlike a key code, a style
-cannot be the bits themselves: two colours (each the default, a 256-palette
-index or 24-bit truecolour, so 25 bits) and seven attribute bits need 57 bits,
-and a Lua number holds 53 exactly. So the integer is an interned id for a row of
-three numbers kept in the prelude. Merging is a lookup through three nested
-tables, and allocates nothing once that style exists. A style string
-(`"cyan.bold"`) is sugar, parsed once by the style grammar into the same id, and
-`lesh.theme.set` takes either.
+wins, attributes OR), as `K(...)` does for keys. A style is the bits themselves
+wherever they fit (#284): `attrs + fg * 2^7 + bg * 2^32`, seven attribute bits,
+a 25-bit foreground code (0 the default, 1-256 the palette, 257 + rgb a
+truecolour) and a 9-bit background code (the default or the palette). That is
+41 bits, exact in a Lua number, and 0 is `S.none`. Every number in range is a
+style, so checking one is a few comparisons. Merging is arithmetic on the parts
+with no table read. Only a truecolour background does not fit; that style alone
+is an interned id, `2^41 + a row` of three numbers kept in the prelude. Named
+styles resolve on first touch from a constant map; nothing is built at load. A
+style string (`"cyan.bold"`) is sugar, parsed once by the style grammar and
+kept, and `lesh.theme.set` takes either.
 
 Segments are values too. `P.path(style)`, `P.git(style)`, `P.char(normal,
 root, style)`, `P.literal(text, style)`, `P.text(text)`, `P.group(...)`, any
 other module by name, and a Lua module's constructor (what
-`P.module(name, fn)` answers) each return one table. A module with options takes
+`P.module(name, fn)` answers) each return one value. A module with options takes
 them as a table after the style (`type`, `prefix`, `postfix`). `lesh.prompt(...)`
 takes segments as varargs and returns one prompt value; a string among them is
-plain text. Composing allocates the value and nothing else: two blocks per
-segment and per list (a table and its one part), so 18 for the seven segments,
-one group and one list of the worked example.
+plain text.
 
-`lesh.prompt.set(main[, continuation])` is one crossing. It lays both values
-out into one array of `lesh_prompt_segment` and calls
-`lesh_prompt_set_surfaces`, which feeds the engine's builder directly, the same
-builder a template's scanner feeds. No template string is written and re-parsed.
-A bad segment (an unknown module, a type slot the module refuses) raises with
-your file:line, and neither surface changes. An omitted continuation is left as
-it is. A string passed to `set` is the `prompt` builtin's template language,
-compiled once, so `P.set("{path:cyan.bold} ")` still works. A render of a typed
-prompt allocates nothing on lesh's side, with a Lua module in it or not.
+No value is a table (owner, 2026-12-17, #284). The #260 design made one table
+per segment and per list, 18 Lua allocations for the worked example, all garbage
+after `set`. Now:
+
+- **A leaf is a number computed in Lua.** A module with no options
+  (`P.path(s)`, `P.git(s)`, a Lua module's constructor) is a tag, the module's
+  code and the style id packed into one integer. A plain string, `P.text(s)`
+  and `P.space` are the string itself. A leaf never expires: `local branch =
+  P.git(s)` can be used in any number of later sets.
+- **An aggregate is a record on the scratch stack.** `P.literal`, `P.char`,
+  `P.env`, a module given options, `P.group(...)` and `P(...)` write one record
+  and return a handle: a tag, a generation and the record's position packed into
+  one integer. Lua evaluates arguments before the call, so a parent's children
+  are always below it. Writing a record is pure Lua and calls nothing in C.
+- **`P.set` is the only C call.** It walks the records from the two handles,
+  lays them out into one array of `lesh_prompt_segment` held by the binding and
+  reused, and calls `lesh_prompt_set_surfaces`. That function feeds the engine's
+  builder directly, the same builder a template's scanner feeds, so no template
+  string is written and re-parsed. Then it releases the records it read.
+
+Composing the worked example and setting it costs no allocation on either side
+once the stack has reached its high-water mark; with an engine attached, `set`
+also compiles the program the engine stores.
+
+**The scratch stack's contract.** The stack is one Lua array, made once on first
+use and never replaced, and any builder API may share it. It grows only past its
+high-water mark, and keeps that size.
+
+1. **A set releases its coroutine's build.** `P.set` releases every record
+   its coroutine wrote, passed to it or not, and moves the generation on. A
+   value built and never set is cleaned up rather than left to pin the stack.
+   A set from another coroutine releases nothing.
+2. **Generation check.** A handle whose records were released raises
+   `prompt value used after P.set; build it again` at the user's file:line,
+   whether it is passed to `set` or placed in a new value. It never renders as
+   something else.
+3. **One owner coroutine, while records are unconsumed.** A build opened in
+   one coroutine and continued from another raises until the owner's next
+   `set`. Once it is released, the next build may start anywhere.
+
+A bad segment (an unknown module, a type slot the module refuses) raises at
+`set` with your file:line, and neither surface changes. An omitted continuation
+is left as it is. A string passed to `set` is the `prompt` builtin's template
+language, compiled once, so `P.set("{path:cyan.bold} ")` still works. A render
+of a typed prompt allocates nothing on lesh's side, with a Lua module in it or
+not, and costs what the same prompt compiled from its template costs.
+
+**Both forms, neither recommended** (owner, 2026-12-17, #284). The README and
+the reference show the template and the typed form side by side, with what each
+costs: the render is the same; a set differs. Measured on the release binary
+for the README's prompt: about 0.6 µs a set from a template and 3.1 µs typed
+in-process, 1.1 and 3.6 µs at shell start; with an engine attached a set costs
+lesh 11 allocations from a template (the scan and the stored program) and 6
+typed (the program), and neither costs the Lua heap anything. The typed form
+reports a mistake at the constructor's line; the template at `set`.
 
 ### No blocking primitives
 
