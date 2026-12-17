@@ -18,6 +18,8 @@
 #include <tuple>
 
 #include <climits>
+#include <functional>
+#include <pthread.h>
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/resource.h>
@@ -1443,6 +1445,62 @@ TEST_F(ExecutorTest, FunctionNestingCountsAcrossSubshells) {
 	EXPECT_EQ(capture("FUNCNEST=3; f() { x=$(f 2>/dev/null); echo \"[$x]\"; }; f"), "[[[]]]\n");
 	EXPECT_EQ(capture("FUNCNEST=3; f() { (f 2>/dev/null); echo \"lvl $?\"; }; f"),
 	          "lvl 1\nlvl 0\nlvl 0\n");
+}
+
+// Runs `body` on a thread with a 64 MB stack. The source-depth limit is sized for
+// the release build; under ASan a dot script costs 18 KB a level, and 500 of them
+// do not fit the 8 MB main stack these tests otherwise run on.
+static void on_a_big_stack(const std::function<void()>& body) {
+	pthread_attr_t attr;
+	ASSERT_EQ(pthread_attr_init(&attr), 0);
+	ASSERT_EQ(pthread_attr_setstacksize(&attr, size_t{64} * 1024 * 1024), 0);
+	pthread_t thread;
+	auto run = [](void* p) -> void* {
+		(*static_cast<const std::function<void()>*>(p))();
+		return nullptr;
+	};
+	ASSERT_EQ(pthread_create(&thread, &attr, run, const_cast<std::function<void()>*>(&body)), 0);
+	pthread_join(thread, nullptr);
+	pthread_attr_destroy(&attr);
+}
+
+// #271 follow-up: `e='eval "$e"'; eval "$e"` recursed until SIGSEGV. zsh stops
+// near 1,000 levels with `job table full or recursion limit exceeded`, fails that
+// one eval with 1 and carries on.
+TEST_F(ExecutorTest, EvalRecursionStopsWithZshsDiagnosticAndCarriesOn) {
+	const std::string err = scratch.file("eval_rec_err.txt");
+	std::string out;
+	on_a_big_stack([&] {
+		out = capture("n=0; e='n=$((n+1)); eval \"$e\"'; eval \"$e\" 2>" + err +
+		              "; echo \"after $? $n\"");
+	});
+	EXPECT_EQ(out, "after 1 500\n");
+	std::ifstream in{err};
+	const std::string said{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+	EXPECT_NE(said.find("job table full or recursion limit exceeded"), std::string::npos) << said;
+}
+
+TEST_F(ExecutorTest, ADotScriptThatSourcesItselfStopsAndCarriesOn) {
+	const std::string self = scratch.file("self.sh");
+	{
+		std::ofstream script{self};
+		script << "n=$((n+1)); . " << self << "\n";
+	}
+	std::string out;
+	on_a_big_stack([&] {
+		out = capture("n=0; . " + self + " 2>/dev/null; echo \"after $? $n\"");
+	});
+	EXPECT_EQ(out, "after 1 500\n");
+}
+
+// A trap does not interrupt itself: a signal that arrives while its own trap body
+// runs is taken after the body ends, so a trap that re-raises its signal runs in
+// sequence, as in bash and zsh, rather than nesting a body per delivery until
+// SIGSEGV.
+TEST_F(ExecutorTest, ATrapThatRaisesItsOwnSignalRunsInSequenceNotNested) {
+	EXPECT_EQ(capture("n=0; trap 'n=$((n+1)); [ $n -lt 2000 ] && kill -s USR1 $$' USR1; "
+	                  "kill -s USR1 $$; echo $n; trap - USR1"),
+	          "2000\n");
 }
 
 TEST_F(ExecutorTest, ARedefinitionReplacesTheBody) {
