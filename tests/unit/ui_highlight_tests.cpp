@@ -375,6 +375,23 @@ TEST(UiHighlight, AMalformedLineGetsASquiggleAndAnIncompleteOneDoesNot) {
 	EXPECT_FALSE(fixture.any_of_style("echo hi", "error.syntax"));
 }
 
+TEST(UiHighlight, ALineDeeperThanTheReactorsLimitIsNotADefect) {
+	// The highlighter parses with kMaxReactorParseDepth, sized for a reactor
+	// fiber's stack; the line runs with kMaxParseDepth. Past the first, the tree
+	// below that level is the limit's artefact, and the line is one the shell
+	// will run - so nothing is painted as an error, and what lies above the limit
+	// still paints.
+	std::string line;
+	for (int i = 0; i < 150; ++i)
+		line += "{ ";
+	line += "echo deep; ";
+	for (int i = 0; i < 150; ++i)
+		line += "} ";
+	highlight_fixture fixture;
+	EXPECT_FALSE(fixture.any_of_style(line, "error.syntax"));
+	EXPECT_TRUE(fixture.any_of_style(line, "keyword"));
+}
+
 TEST(UiHighlight, ADefectInsideACommandSubstitutionIsNotThisLinesDefect) {
 	// #104's watermark, read forward. The expander reports an interior defect at
 	// expansion time, at status 2, and has_errors() declines to see it - so

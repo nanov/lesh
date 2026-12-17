@@ -294,22 +294,40 @@ struct sub_parse {
 // path and each level re-reads the text of every level inside it.
 inline constexpr uint32_t kMaxSubParseDepth = 256;
 
-// How deeply compound commands may nest before the parse refuses with "nested
-// too deeply" (#271 B-2). The parser is recursive descent, so a level is stack:
-// a `(` is six frames, and 10,000 of them killed `lesh -n` with SIGSEGV.
+// How deeply compound commands may nest before an EXECUTION parse refuses with
+// "nested too deeply" (#271 B-2; parse_context). The parser is recursive
+// descent, so a level is stack: a `(` is six frames, and 10,000 of them killed
+// `lesh -n` with SIGSEGV.
 //
-// SIZED FROM THE SMALLEST STACK A PARSE RUNS ON, which is a reactor fiber's: the
-// highlighter parses the buffer on every keystroke on fiber::default_stack_size(),
-// 512 KB in release and 1 MB under ASan, so a paste deeper than that killed the
-// session. Measured per level (2026-12): ~1.1 KB in release and ~5.2 KB under
-// ASan for a subshell, ~6.2 KB under ASan for `case`, the dearest production.
-// ASan makes the frames five times fatter and the stack only twice as big, so
-// the sanitized build is the one that binds: 100 levels of `case` peak at 615 KB
-// of that 1 MB including the fiber's own frames, and ParserStack asserts a
-// quarter of it stays free. 128 would leave a quarter of that quarter.
+// SIZED FROM THE SMALLEST STACK AN EXECUTION PARSE RUNS ON, the 8 MB main
+// stack (the execution fiber has 8 MB in release and 16 MB under ASan), and from
+// the dearest production, `case`, under ASan - the build where frames are five
+// times fatter. Measured on that stack (2026-12): `case` overflows at 1,336
+// levels under ASan, `if` at 1,556, `{` at 1,599; every shape at ~7,900 in
+// release. 1,000 levels of `case` peak at 6,100 KB of the 8,176 under ASan,
+// just over a quarter free; ParserStack asserts a fifth, so frame layout may
+// drift a little without the test calling it an overflow.
+//
+// ONE NUMBER FOR BOTH BUILDS, though release could take five times as many: a
+// script must not parse in the shell the user runs and be refused by the one
+// the corpus gates on. bash, dash and zsh take 20,000; no script a person wrote
+// nests a thousand deep, and a generated one that does gets a diagnostic
+// instead of a crash.
+//
+// The executor is cheaper per level than the parser on every shape: a tree that
+// parsed has never overflowed running, on either build, at any depth probed.
 //
 // A counter compare per command, and nothing else: see depth_guard.
-inline constexpr uint32_t kMaxParseDepth = 100;
+inline constexpr uint32_t kMaxParseDepth = 1000;
+
+// The same limit for a REACTOR parse - the editor's, on every keystroke, on a
+// fiber::default_stack_size() stack: 512 KB in release and 1 MB under ASan.
+// Measured per level (2026-12): ~1.1 KB in release and ~5.2 KB under ASan for
+// a subshell, ~6.2 KB under ASan for `case`. 100 levels of `case` peak at 615 KB
+// of that 1 MB including the fiber's own frames, and ParserStack asserts a
+// quarter of it stays free. Past it the parse degrades rather than refuses: see
+// parse_context.
+inline constexpr uint32_t kMaxReactorParseDepth = 100;
 
 // How many alias bodies a chain may cross. The parser's own substitution ceiling,
 // so the chain below can never be truncated - `alias a=b; alias b=c; ...` stops
@@ -675,6 +693,14 @@ public:
 	[[nodiscard]] bool incomplete() const noexcept { return _incomplete; }
 	void set_incomplete(bool v) noexcept { _incomplete = v; }
 
+	// The parse stopped descending at its depth limit (parse_context), so the
+	// tree below that level is error nodes rather than the input's structure. An
+	// execution parse has also recorded the nested_too_deeply defect; a reactor's
+	// has a tree whose defects past the limit are an artefact of the limit, and the
+	// highlighter paints none of them.
+	[[nodiscard]] bool too_deep() const noexcept { return _too_deep; }
+	void set_too_deep(bool v) noexcept { _too_deep = v; }
+
 	// The first node carrying a defect, or no_node. Nodes are added as they are
 	// completed, so among defective ones the first is the earliest in the source -
 	// which is the one worth naming in a diagnostic.
@@ -759,6 +785,7 @@ private:
 	// did before #104.
 	uint32_t _top_level_node_end = 0xFFFFFFFFu;
 	bool _incomplete = false;
+	bool _too_deep = false;
 };
 
 } // namespace lesh::syntax
