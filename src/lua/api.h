@@ -16,7 +16,15 @@ typedef struct lesh_shell lesh_shell;
 
 namespace lesh::lua {
 
-// Pushes a new `lesh.api` table whose functions act on `shell`.
-void push_api(lua_State* L, lesh_shell* shell);
+class key_bindings;
+struct run_outcome;
+
+// Pushes a new `lesh.api` table whose functions act on `shell` and, for the
+// editor's verbs (#259), on `bindings`' registry.
+void push_api(lua_State* L, lesh_shell* shell, key_bindings& bindings);
+
+// `lesh.run`'s answer: the result table, or `nil, err` when the program never
+// started. Answers how many values it pushed.
+int push_run_answer(lua_State* L, const run_outcome& outcome);
 
 } // namespace lesh::lua

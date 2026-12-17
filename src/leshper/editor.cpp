@@ -173,6 +173,7 @@ void invoke_action(state& current, std::string_view name, std::string_view keys,
 	// inserts and what the ABI documents `keys` to be. A named key contributes
 	// nothing: `<Up>` is not text.
 	encoded_keys_as_text(keys, how.keys);
+	how.key = last_key_code(keys);
 	// THE COUNT (#119), read and CLEARED before the call. An action that leaves
 	// a numeric argument behind (`lesh_numeric_argument_set` - vi's digits,
 	// emacs's `universal-argument`) is always setting the NEXT dispatch's and

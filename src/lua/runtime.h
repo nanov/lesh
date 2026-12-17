@@ -24,10 +24,12 @@
 
 #include "lua/locations.h"
 
+#include <memory>
 #include <string>
 #include <string_view>
 
 struct lua_State;
+typedef struct lesh_registry lesh_registry;
 
 namespace lesh::runtime {
 class shell_state;
@@ -35,6 +37,9 @@ class tree_walking_executor;
 } // namespace lesh::runtime
 
 namespace lesh::lua {
+
+class binding_host;
+class key_bindings;
 
 class runtime {
 public:
@@ -68,6 +73,19 @@ public:
 	// tests turn it off and read `last_error`.
 	void set_reporting(bool on) noexcept { _report = on; }
 
+	// The line editor's registry, for `lesh.keymap`, `lesh.action` and the keys
+	// bound to Lua (#259), and the host that runs a suspended binding's request.
+	// Either may be null - no editor, or nothing to suspend to - and either may
+	// be attached before or after the state exists. Both must outlive this
+	// object or be detached first.
+	void attach_editor(lesh_registry* registry, binding_host* host) noexcept;
+
+	// The bindings: null until the state exists.
+	[[nodiscard]] key_bindings* bindings() noexcept { return _bindings.get(); }
+
+	// The state, created on first use (null if it cannot be).
+	[[nodiscard]] lua_State* lua() { return state(); }
+
 	[[nodiscard]] const locations& where() const noexcept { return _where; }
 	[[nodiscard]] lesh::runtime::shell_state& shell() noexcept { return _state; }
 	[[nodiscard]] lesh::runtime::tree_walking_executor& executor() noexcept { return _executor; }
@@ -80,6 +98,9 @@ private:
 	lesh::runtime::tree_walking_executor& _executor;
 	locations _where;
 	lua_State* _L = nullptr;
+	lesh_registry* _registry = nullptr;
+	binding_host* _host = nullptr;
+	std::unique_ptr<key_bindings> _bindings;
 	std::string _last_error;
 	bool _report = true;
 };

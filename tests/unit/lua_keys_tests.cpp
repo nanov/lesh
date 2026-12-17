@@ -1,0 +1,542 @@
+#include "leshper/editor.h"
+#include "leshper/event.h"
+#include "leshper/keymap.h"
+#include "leshper/registry.h"
+#include "leshper/state.h"
+#include "lua/key_bindings.h"
+#include "lua/locations.h"
+#include "lua/run.h"
+#include "lua/runtime.h"
+#include "runtime/executor.h"
+#include "runtime/shell_state.h"
+
+#include "temp_path.h"
+
+#include <gtest/gtest.h>
+
+#include <string>
+#include <string_view>
+
+// #259: keys, keymaps, actions, the theme, lesh.run and the blocking
+// primitives - in process, against a real `leshper::state` whose context is the
+// registry the runtime binds into. What the interactive loop does with a
+// suspended binding is UiPty's; the suspension's own protocol is here, with a
+// test host standing in for the loop.
+
+namespace {
+
+using namespace lesh::leshper;
+
+std::string text_of(const state& s) { return std::string(s.buffer.text()); }
+size_t cursor_of(const state& s) { return s.cursor.byte_offset(); }
+
+void press(state& s, char32_t codepoint, key_modifiers modifiers = {}) {
+	(void)step(s, key_event::of(codepoint, modifiers));
+}
+void press(state& s, named_key key, key_modifiers modifiers = {}) {
+	(void)step(s, key_event::of(key, modifiers));
+}
+void type(state& s, std::string_view text) {
+	for (const char byte : text)
+		press(s, static_cast<char32_t>(static_cast<unsigned char>(byte)));
+}
+
+constexpr char32_t ctrl_g = 0x07;
+constexpr char32_t ctrl_x = 0x18;
+constexpr char32_t ctrl_underscore = 0x1F;   // undo
+
+// A host that only records: the test plays the loop's part by hand.
+class recording_host : public lesh::lua::binding_host {
+public:
+	bool kitty = false;
+	int suspended = 0;
+	[[nodiscard]] bool kitty_keyboard() const noexcept override { return kitty; }
+	void binding_suspended() noexcept override { ++suspended; }
+};
+
+class lua_keys : public ::testing::Test {
+protected:
+	lesh::testing::temp_path dir;
+	lesh::buffer_pool pool{1024 * 64};
+	lesh::runtime::shell_state shell;
+	lesh::runtime::tree_walking_executor executor{pool, shell};
+	lesh::lua::runtime lua{shell, executor,
+	                       lesh::lua::locations{dir.file("config/lesh"), dir.file("cache/luac")}};
+	state s;
+	recording_host host;
+
+	void SetUp() override {
+		lua.set_reporting(false);
+		lua.attach_editor(&context_of(s).actions(), nullptr);
+	}
+
+	bool run(std::string_view code) { return lua.run_string(code, "t"); }
+
+	std::string stderr_of(std::string_view code, bool* ok = nullptr) {
+		::testing::internal::CaptureStderr();
+		const bool ran = run(code);
+		std::string err = ::testing::internal::GetCapturedStderr();
+		if (ok != nullptr)
+			*ok = ran;
+		return err;
+	}
+
+	template <typename F>
+	std::string stderr_during(F&& f) {
+		::testing::internal::CaptureStderr();
+		f();
+		return ::testing::internal::GetCapturedStderr();
+	}
+
+	[[nodiscard]] std::string var(std::string_view name) const {
+		std::string_view value;
+		return shell.lookup(name, value) ? std::string{value} : std::string{"<unset>"};
+	}
+};
+
+// --- keys ---------------------------------------------------------------------
+
+using LuaKeys = lua_keys;
+
+TEST_F(LuaKeys, KComposesByOrAndIsOrderFree) {
+	EXPECT_TRUE(run("local K = lesh.keys\n"
+	                "assert(type(K.g) == 'number' and type(K.ctrl) == 'number')\n"
+	                "assert(K(K.ctrl, K.g) == K(K.g, K.ctrl))\n"
+	                "assert(K(K.ctrl, K.ctrl, K.g) == K(K.ctrl, K.g))\n"
+	                "assert(K.G == K(K.shift, K.g))\n"
+	                "assert(K.enter ~= K.tab and K.f12 ~= nil)\n"
+	                "assert(K.any_digit ~= K.any_letter)"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaKeys, AnUnknownKeyWarnsWithTheNearestNameAndAnswersNil) {
+	bool ok = false;
+	const std::string err = stderr_of("assert(lesh.keys.entr == nil)", &ok);
+	EXPECT_TRUE(ok) << lua.last_error();
+	EXPECT_EQ(err, "lesh: t:1: unknown key 'entr' (did you mean 'enter'?)\n");
+}
+
+TEST_F(LuaKeys, AModifierAddedTwiceRaisesAtBindTime) {
+	EXPECT_FALSE(run("local K = lesh.keys\n"
+	                 "lesh.keymap.set(lesh.keymaps.emacs, K.ctrl + K.ctrl + K.g, 'kill_line')"));
+	EXPECT_NE(lua.last_error().find("modifier given twice"), std::string::npos) << lua.last_error();
+}
+
+// --- keymaps ------------------------------------------------------------------
+
+using LuaKeymap = lua_keys;
+
+TEST_F(LuaKeymap, SetBindsANamedActionByIdOrName) {
+	ASSERT_TRUE(run("local K, M, A = lesh.keys, lesh.keymaps, lesh.actions\n"
+	                "lesh.keymap.set(M.emacs, K(K.ctrl, K.g), A.beginning_of_line)\n"
+	                "lesh.keymap.set('emacs', K(K.ctrl, K.x), 'end_of_line')"))
+		<< lua.last_error();
+	type(s, "echo hi");
+	press(s, ctrl_g);
+	EXPECT_EQ(cursor_of(s), 0u);
+	press(s, ctrl_x);
+	EXPECT_EQ(cursor_of(s), 7u);
+}
+
+TEST_F(LuaKeymap, ASequenceTakesTheActionFirstAndTheKeysAfter) {
+	ASSERT_TRUE(run("local K = lesh.keys\n"
+	                "lesh.keymap.set(lesh.keymaps.emacs, 'beginning_of_line', K(K.ctrl, K.x), K.b)"))
+		<< lua.last_error();
+	type(s, "echo");
+	press(s, ctrl_x);
+	press(s, U'b');
+	EXPECT_EQ(cursor_of(s), 0u);
+	EXPECT_EQ(text_of(s), "echo");
+}
+
+TEST_F(LuaKeymap, AStringIsSugarForTheSameCodes) {
+	ASSERT_TRUE(run("lesh.keymap.set('emacs', 'ctrl+x b', 'beginning_of_line')")) << lua.last_error();
+	type(s, "echo");
+	press(s, ctrl_x);
+	press(s, U'b');
+	EXPECT_EQ(cursor_of(s), 0u);
+}
+
+TEST_F(LuaKeymap, TheTableFormAppliesTheKnownAndWarnsPerUnknownAction) {
+	bool ok = false;
+	const std::string err = stderr_of("local K, M = lesh.keys, lesh.keymaps\n"
+	                                  "lesh.keymap{ [M.emacs] = {\n"
+	                                  "  [K(K.ctrl, K.g)] = 'beginning_of_line',\n"
+	                                  "  [K(K.ctrl, K.x)] = 'begining_of_line' } }",
+	                                  &ok);
+	EXPECT_TRUE(ok) << lua.last_error();
+	EXPECT_EQ(err, "lesh: t:2: unknown action 'begining_of_line' (did you mean 'beginning_of_line'?)\n");
+	type(s, "echo");
+	press(s, ctrl_g);
+	EXPECT_EQ(cursor_of(s), 0u);
+}
+
+TEST_F(LuaKeymap, TheTableFormRaisesOnATypeErrorBeforeApplyingAnything) {
+	EXPECT_FALSE(run("local K, M = lesh.keys, lesh.keymaps\n"
+	                 "lesh.keymap{ [M.emacs] = { [K(K.ctrl, K.g)] = 'beginning_of_line', [K.x] = 42.5 + {} } }"));
+	EXPECT_FALSE(run("local K, M = lesh.keys, lesh.keymaps\n"
+	                 "lesh.keymap{ [M.emacs] = { [K(K.ctrl, K.g)] = 'beginning_of_line', [{}] = 'kill_line' } }"));
+	EXPECT_NE(lua.last_error().find("a key must be"), std::string::npos) << lua.last_error();
+	type(s, "echo");
+	press(s, ctrl_g);
+	EXPECT_EQ(cursor_of(s), 4u) << "an entry before the bad one was applied";
+}
+
+TEST_F(LuaKeymap, FalseUnbinds) {
+	ASSERT_TRUE(run("local K, M = lesh.keys, lesh.keymaps\n"
+	                "lesh.keymap{ [M.emacs] = { [K(K.ctrl, K.a)] = false } }"))
+		<< lua.last_error();
+	type(s, "echo");
+	press(s, static_cast<char32_t>(0x01));
+	EXPECT_EQ(cursor_of(s), 4u) << "Ctrl-A still moved";
+}
+
+TEST_F(LuaKeymap, NewMakesAKeymapAndCanCopyOne) {
+	EXPECT_TRUE(run("local id = lesh.keymap.new('mine', lesh.keymaps.emacs)\n"
+	                "assert(type(id) == 'number')\n"
+	                "assert(lesh.keymaps.mine == id)\n"
+	                "assert(lesh.api.keymap_id('mine') == id)"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaKeymap, AnUnknownKeymapWarnsWithTheNearestName) {
+	bool ok = false;
+	const std::string err = stderr_of("lesh.keymap.set('emac', 'ctrl+g', 'kill_line')", &ok);
+	EXPECT_TRUE(ok) << lua.last_error();
+	EXPECT_EQ(err, "lesh: t:1: unknown keymap 'emac' (did you mean 'emacs'?)\n");
+}
+
+TEST_F(LuaKeymap, CtrlShiftLetterWarnsWithoutTheKittyProtocol) {
+	lua.attach_editor(&context_of(s).actions(), &host);
+	const std::string legacy = stderr_of("local K = lesh.keys\n"
+	                                     "lesh.keymap.set('emacs', K(K.ctrl, K.G), 'kill_line')");
+	EXPECT_NE(legacy.find("needs the kitty keyboard protocol"), std::string::npos) << legacy;
+	host.kitty = true;
+	EXPECT_EQ(stderr_of("local K = lesh.keys\n"
+	                    "lesh.keymap.set('emacs', K(K.ctrl, K.G), 'kill_line')"),
+	          "");
+}
+
+TEST_F(LuaKeymap, AClassBindingSeesItsKeyAndTheExactOnesComeFirst) {
+	ASSERT_TRUE(run("local K = lesh.keys\n"
+	                "lesh.keymap.set('emacs', function(buf, inv)\n"
+	                "  buf:insert('<' .. string.char(inv.key) .. '>')\n"
+	                "end, K(K.ctrl, K.x), K.any_digit)\n"
+	                "lesh.keymap.set('emacs', 'beginning_of_line', K(K.ctrl, K.x), K['5'])"))
+		<< lua.last_error();
+	press(s, ctrl_x);
+	press(s, U'7');
+	EXPECT_EQ(text_of(s), "<7>");
+	press(s, ctrl_x);
+	press(s, U'5');
+	EXPECT_EQ(text_of(s), "<7>") << "the exact Ctrl-X 5 lost to the class";
+	EXPECT_EQ(cursor_of(s), 0u);
+}
+
+TEST_F(LuaKeymap, TheInvocationsKeyIsTheCodeKSpells) {
+	ASSERT_TRUE(run("local K = lesh.keys\n"
+	                "lesh.keymap.set('emacs', 'ctrl+g', function(buf, inv)\n"
+	                "  buf:insert(inv.key == K(K.ctrl, K.g) and 'y' or 'n')\n"
+	                "end)"))
+		<< lua.last_error();
+	press(s, ctrl_g);
+	EXPECT_EQ(text_of(s), "y");
+}
+
+// --- actions ------------------------------------------------------------------
+
+using LuaActions = lua_keys;
+
+TEST_F(LuaActions, AFunctionBoundToAKeyRunsWithAView) {
+	ASSERT_TRUE(run("lesh.keymap.set('emacs', 'ctrl+g', function(buf)\n"
+	                "  assert(buf:len() == 4 and buf:cursor() == 5)\n"
+	                "  assert(buf:byte(1) == string.byte('e') and buf:has_prefix('ec'))\n"
+	                "  assert(buf:text() == 'echo' and buf:sub(2, 3) == 'ch')\n"
+	                "  buf:insert(' hi')\n"
+	                "end)"))
+		<< lua.last_error();
+	type(s, "echo");
+	press(s, ctrl_g);
+	EXPECT_EQ(text_of(s), "echo hi");
+	EXPECT_EQ(cursor_of(s), 7u);
+}
+
+TEST_F(LuaActions, AnActionsEditsAreOneUndoStep) {
+	ASSERT_TRUE(run("lesh.keymap.set('emacs', 'ctrl+g', function(buf)\n"
+	                "  buf:insert('a'); buf:insert('b'); buf:replace(1, 1, 'E')\n"
+	                "end)"))
+		<< lua.last_error();
+	type(s, "echo ");
+	press(s, ctrl_g);
+	ASSERT_EQ(text_of(s), "Echo ab");
+	press(s, ctrl_underscore);
+	EXPECT_EQ(text_of(s), "echo ");
+}
+
+TEST_F(LuaActions, AViewUsedAfterItsCallbackReturnedRaises) {
+	ASSERT_TRUE(run("lesh.keymap.set('emacs', 'ctrl+g', function(buf) kept = buf end)")) << lua.last_error();
+	press(s, ctrl_g);
+	EXPECT_FALSE(run("return kept:len()"));
+	EXPECT_NE(lua.last_error().find("after its callback returned"), std::string::npos) << lua.last_error();
+}
+
+TEST_F(LuaActions, LeshActionSharesTheNamespaceAndKeepsTheOriginal) {
+	ASSERT_TRUE(run("local id = lesh.action{ name = 'beginning_of_line', desc = 'mine',\n"
+	                "  run = function(buf) buf:insert('!') end }\n"
+	                "assert(lesh.actions.beginning_of_line == id)\n"
+	                "lesh.keymap.set('emacs', 'ctrl+g', 'beginning_of_line')\n"
+	                "lesh.keymap.set('emacs', 'ctrl+x', '.beginning_of_line')"))
+		<< lua.last_error();
+	type(s, "ab");
+	press(s, ctrl_g);
+	EXPECT_EQ(text_of(s), "ab!");
+	press(s, ctrl_x);
+	EXPECT_EQ(cursor_of(s), 0u) << "the original was not reachable as .name";
+}
+
+TEST_F(LuaActions, ABadActionSpecRaises) {
+	EXPECT_FALSE(run("lesh.action{ name = 'Bad Name', run = function() end }"));
+	EXPECT_FALSE(run("lesh.action{ name = 'ok_name', run = 3 }"));
+	EXPECT_FALSE(run("lesh.action{ name = 'ok_name', run = function() end, desc = 5 }"));
+}
+
+TEST_F(LuaActions, AnErrorIsReportedOncePerAction) {
+	ASSERT_TRUE(run("lesh.keymap.set('emacs', 'ctrl+g', function() error('boom') end)")) << lua.last_error();
+	const std::string first = stderr_during([&] { press(s, ctrl_g); });
+	EXPECT_NE(first.find("boom"), std::string::npos) << first;
+	const std::string second = stderr_during([&] { press(s, ctrl_g); });
+	EXPECT_EQ(second, "");
+	// And the slot that errored got a fresh thread.
+	ASSERT_TRUE(run("lesh.keymap.set('emacs', 'ctrl+x', function(buf) buf:insert('y') end)")) << lua.last_error();
+	press(s, ctrl_x);
+	EXPECT_EQ(text_of(s), "y");
+}
+
+// --- the duration warning -------------------------------------------------------
+
+using LuaBinding = lua_keys;
+
+constexpr std::string_view kSlowBinding =
+	"lesh.keymap.set('emacs', 'ctrl+g', function()\n"
+	"  local t = os.clock() + 0.2\n"
+	"  while os.clock() < t do end\n"
+	"end)\n"
+	"lesh.keymap.set('emacs', 'ctrl+x', function(buf) buf:insert('.') end)";
+
+TEST_F(LuaBinding, ASlowBindingWarnsExactlyOnce) {
+	ASSERT_TRUE(run(kSlowBinding)) << lua.last_error();
+	const std::string err = stderr_during([&] {
+		press(s, ctrl_g);
+		press(s, ctrl_g);
+	});
+	EXPECT_NE(err.find("blocked the line for"), std::string::npos) << err;
+	EXPECT_NE(err.find("(t:1)"), std::string::npos) << err;
+	EXPECT_EQ(err.find("blocked the line", err.find("blocked the line") + 1), std::string::npos)
+		<< "warned twice: " << err;
+	EXPECT_EQ(lua.bindings()->warnings(), 1u);
+}
+
+TEST_F(LuaBinding, AFastBindingNeverWarns) {
+	ASSERT_TRUE(run(kSlowBinding)) << lua.last_error();
+	const std::string err = stderr_during([&] {
+		for (int i = 0; i < 20; ++i)
+			press(s, ctrl_x);
+	});
+	EXPECT_EQ(err, "");
+	EXPECT_EQ(lua.bindings()->warnings(), 0u);
+}
+
+TEST_F(LuaBinding, ZeroTurnsTheWarningOff) {
+	ASSERT_TRUE(run(kSlowBinding)) << lua.last_error();
+	ASSERT_TRUE(run("lesh.var.LESH_KEY_BLOCK_WARN_MS = 0")) << lua.last_error();
+	EXPECT_EQ(stderr_during([&] { press(s, ctrl_g); }), "");
+}
+
+TEST_F(LuaBinding, AThresholdAboveTheSliceDoesNotWarn) {
+	ASSERT_TRUE(run(kSlowBinding)) << lua.last_error();
+	ASSERT_TRUE(run("lesh.var.LESH_KEY_BLOCK_WARN_MS = 5000")) << lua.last_error();
+	EXPECT_EQ(stderr_during([&] { press(s, ctrl_g); }), "");
+}
+
+// --- suspension: lesh.run from a binding, the host played by hand ---------------
+
+TEST_F(LuaBinding, LeshRunSuspendsAndTheResumeSeesTheResultAndChanges) {
+	lua.attach_editor(&context_of(s).actions(), &host);
+	ASSERT_TRUE(run("lesh.keymap.set('emacs', 'ctrl+g', function(buf)\n"
+	                "  buf:insert('[')\n"
+	                "  local r = lesh.run{ 'sh', '-c', 'echo out' }\n"
+	                "  buf:insert(r.stdout:sub(1, -2) .. (buf:changed() and ' changed' or ' same') .. ']')\n"
+	                "end)"))
+		<< lua.last_error();
+	press(s, ctrl_g);
+	EXPECT_EQ(host.suspended, 1);
+	EXPECT_EQ(text_of(s), "[") << "the half before the yield is committed";
+
+	const std::uint64_t generation = s.gen.value();
+	std::uint32_t slot = 0;
+	const lesh::lua::run_spec* spec = nullptr;
+	ASSERT_TRUE(lua.bindings()->take_request(slot, spec, generation));
+	ASSERT_EQ(spec->argv.size(), 3u);
+
+	// Typing goes on while the program runs.
+	type(s, "x");
+
+	lesh::lua::run_outcome& outcome = lua.bindings()->outcome_of(slot);
+	lesh::lua::run_blocking(*spec, shell, outcome);
+	lua.bindings()->complete(slot, outcome);
+	EXPECT_EQ(lua.bindings()->waiting(), 0u);
+	(void)context_of(s).loop().invoke(s, lesh::lua::kResumeAction, {});
+	EXPECT_EQ(text_of(s), "[xout changed]");
+}
+
+TEST_F(LuaBinding, AResumeWithNothingTypedReportsUnchanged) {
+	lua.attach_editor(&context_of(s).actions(), &host);
+	ASSERT_TRUE(run("lesh.keymap.set('emacs', 'ctrl+g', function(buf)\n"
+	                "  local r = lesh.run{ 'true' }\n"
+	                "  buf:insert(buf:changed() and 'changed' or 'same')\n"
+	                "end)"))
+		<< lua.last_error();
+	press(s, ctrl_g);
+	std::uint32_t slot = 0;
+	const lesh::lua::run_spec* spec = nullptr;
+	ASSERT_TRUE(lua.bindings()->take_request(slot, spec, s.gen.value()));
+	lesh::lua::run_outcome& outcome = lua.bindings()->outcome_of(slot);
+	lesh::lua::run_blocking(*spec, shell, outcome);
+	lua.bindings()->complete(slot, outcome);
+	(void)context_of(s).loop().invoke(s, lesh::lua::kResumeAction, {});
+	EXPECT_EQ(text_of(s), "same");
+}
+
+TEST_F(LuaBinding, WithNoHostLeshRunInABindingBlocksAndAnswers) {
+	ASSERT_TRUE(run("lesh.keymap.set('emacs', 'ctrl+g', function(buf)\n"
+	                "  buf:insert(lesh.run{ 'sh', '-c', 'printf ok' }.stdout)\n"
+	                "end)"))
+		<< lua.last_error();
+	press(s, ctrl_g);
+	EXPECT_EQ(text_of(s), "ok");
+}
+
+// --- the theme ----------------------------------------------------------------
+
+using LuaTheme = lua_keys;
+
+TEST_F(LuaTheme, SetWritesTheSlotsVariable) {
+	ASSERT_TRUE(run("lesh.theme.set('command.unknown', 'red.bold')")) << lua.last_error();
+	EXPECT_EQ(var("LESH_COLOR_COMMAND_UNKNOWN"), "red.bold");
+}
+
+TEST_F(LuaTheme, TheTableFormSetsEverySlot) {
+	ASSERT_TRUE(run("lesh.theme.set{ suggestion = 'bright-black', ['command.unknown'] = 'red' }"))
+		<< lua.last_error();
+	EXPECT_EQ(var("LESH_COLOR_SUGGESTION"), "bright-black");
+	EXPECT_EQ(var("LESH_COLOR_COMMAND_UNKNOWN"), "red");
+}
+
+TEST_F(LuaTheme, ABadStyleRaisesAndSetsNothing) {
+	EXPECT_FALSE(run("lesh.theme.set{ suggestion = 'red', ['command.unknown'] = 'not-a-colour' }"));
+	EXPECT_NE(lua.last_error().find("not a style"), std::string::npos) << lua.last_error();
+	EXPECT_EQ(var("LESH_COLOR_SUGGESTION"), "<unset>");
+	EXPECT_FALSE(run("lesh.theme.set('suggestion', 3)"));
+}
+
+// --- no blocking primitives -----------------------------------------------------
+
+using LuaBlocking = lua_keys;
+
+TEST_F(LuaBlocking, EachRaisesNamingItsReplacement) {
+	const struct {
+		const char* code;
+		const char* names;
+	} cases[] = {
+		{"os.execute('true')", "lesh.run"},
+		{"io.popen('true')", "lesh.run"},
+		{"os.exit(0)", "lesh.cmd('exit')"},
+		{"io.read()", "reading stdin"},
+		{"io.stdin:read()", "reading stdin"},
+		{"io.lines()", "reading stdin"},
+	};
+	for (const auto& c : cases) {
+		EXPECT_FALSE(run(c.code)) << c.code;
+		EXPECT_NE(lua.last_error().find(c.names), std::string::npos) << c.code << ": " << lua.last_error();
+		EXPECT_NE(lua.last_error().find("t:1:"), std::string::npos) << c.code << ": " << lua.last_error();
+	}
+}
+
+TEST_F(LuaBlocking, TheNamesStayFunctions) {
+	EXPECT_TRUE(run("assert(type(os.execute) == 'function')\n"
+	                "assert(type(io.popen) == 'function')\n"
+	                "assert(type(os.exit) == 'function')\n"
+	                "assert(type(io.read) == 'function')"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaBlocking, FilesStillOpenAndLinesOfAPathStillRead) {
+	const std::string path = dir.file("f.txt");
+	ASSERT_TRUE(run("local f = assert(io.open('" + path + "', 'w'))\n"
+	                "f:write('a\\nb\\n'); f:close()\n"
+	                "local n = 0\n"
+	                "for l in io.lines('" + path + "') do n = n + 1 end\n"
+	                "assert(n == 2)"))
+		<< lua.last_error();
+}
+
+// --- lesh.run -------------------------------------------------------------------
+
+using LuaRun = lua_keys;
+
+TEST_F(LuaRun, ANonZeroExitIsAResultNotAnError) {
+	EXPECT_TRUE(run("local r = lesh.run{ 'sh', '-c', 'echo out; echo err >&2; exit 3' }\n"
+	                "assert(r.code == 3 and r.ok == false, r.code)\n"
+	                "assert(r.stdout == 'out\\n' and r.stderr == 'err\\n')\n"
+	                "assert(r.signal == nil and r.timed_out == false and r.truncated == false)"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaRun, ASuccessIsOk) {
+	EXPECT_TRUE(run("local r = lesh.run{ 'true' }\n"
+	                "assert(r.ok and r.code == 0 and r.stdout == '' and r.stderr == '')"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaRun, AProgramThatCannotStartIsNilAndWhy) {
+	EXPECT_TRUE(run("local r, err = lesh.run{ 'lesh-no-such-program-anywhere' }\n"
+	                "assert(r == nil and type(err) == 'string' and #err > 0)"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaRun, ATimeoutTerminatesTheProgram) {
+	EXPECT_TRUE(run("local r = lesh.run({ 'sleep', '5' }, { timeout = 0.1 })\n"
+	                "assert(r.timed_out and not r.ok, 'not timed out')\n"
+	                "assert(r.code == -1 and r.signal == 'SIGTERM', tostring(r.signal))"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaRun, MaxBytesTruncates) {
+	EXPECT_TRUE(run("local r = lesh.run({ 'sh', '-c', 'printf 0123456789' }, { max_bytes = 4 })\n"
+	                "assert(r.stdout == '0123' and r.truncated, r.stdout)"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaRun, CwdEnvStdinAndDiscardedStreams) {
+	ASSERT_TRUE(run("lesh.env.LESH_RUN_KEEP = 'kept'")) << lua.last_error();
+	ASSERT_TRUE(run("lesh.env.LESH_RUN_DROP = 'dropped'")) << lua.last_error();
+	EXPECT_TRUE(run("local r = lesh.run({ 'sh', '-c', 'pwd; echo $LESH_RUN_KEEP-$LESH_RUN_DROP-$X; cat; echo e >&2' },\n"
+	                "  { cwd = '/', env = { X = 'x', LESH_RUN_DROP = false }, stdin = 'in', stderr = false })\n"
+	                "assert(r.stdout == '/\\nkept--x\\nin', r.stdout)\n"
+	                "assert(r.stderr == '')\n"
+	                "local c = lesh.run({ 'sh', '-c', 'echo ${LESH_RUN_KEEP:-none}' }, { clear_env = true })\n"
+	                "assert(c.stdout == 'none\\n', c.stdout)"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaRun, AnUnknownOptionWarnsAndAWrongTypeRaises) {
+	bool ok = false;
+	const std::string err = stderr_of("lesh.run({ 'true' }, { timout = 1 })", &ok);
+	EXPECT_TRUE(ok) << lua.last_error();
+	EXPECT_EQ(err, "lesh: t:1: unknown lesh.run option 'timout' (did you mean 'timeout'?)\n");
+	EXPECT_FALSE(run("lesh.run({ 'true' }, { timeout = '1' })"));
+	EXPECT_FALSE(run("lesh.run('true')"));
+	EXPECT_FALSE(run("lesh.run{}"));
+}
+
+} // namespace

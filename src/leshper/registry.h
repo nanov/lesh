@@ -44,6 +44,8 @@
 
 namespace lesh::leshper {
 
+class keymap_registry;
+
 // What a reactor emits. `decoration_span` and `virtual_text` are NOT declared
 // here any more: they are `decoration.h`'s, which `state.h` includes, because
 // `state::marks` holds them (#141). `proposal` went the same way for the same
@@ -235,6 +237,21 @@ struct lesh_registry {
 	//
 	// NOT const: configuring is the point of the door.
 	void* host_prompt = nullptr;
+
+	// THE KEYMAPS, BORROWED (#259). `lesh_keymap_*` take the registry - the one
+	// long-lived handle a binding keeps - and the keymap table is its sibling in
+	// `editing_context`, which points this at it on construction. Null for a
+	// registry with no editing context: every keymap verb answers NOTFOUND.
+	lesh::leshper::keymap_registry* keymaps = nullptr;
+
+	// The names behind action and keymap ids (#259): the id is the index plus
+	// one. Interned on first ask and never removed, so an id stays the same name
+	// for the registry's life - and a name, not an entry: re-registering an action
+	// re-points every binding to it, the late binding a keymap always had.
+	std::vector<std::string> action_ids;
+	std::vector<std::string> keymap_ids;
+	// `lesh_keymap_bind`'s scratch for one entry's encoded keys, reused.
+	std::string key_scratch;
 };
 
 // The editor, for the duration of one action call.
@@ -447,6 +464,8 @@ enum class loop_outcome : std::uint8_t {
 // with it - or allocate, on a path that runs once per keystroke.
 struct invocation {
 	std::string keys;
+	// The last key as an abi.h key code (#259); 0 when no key dispatched.
+	std::uint32_t key = 0;
 	std::int64_t numeric_argument = 0;
 	bool has_numeric_argument = false;
 };

@@ -60,6 +60,18 @@ void encode_key(const key_event& key, std::string& into);
 
 [[nodiscard]] std::string encode_key(const key_event& key);
 
+// Key classes (#259): one record standing for every digit or every letter,
+// with the modifiers it carries. Bound as the LAST key of a sequence only, and
+// matched after an exact lookup missed. Values are the low bits of abi.h's
+// LESH_KEY_ANY_* codes.
+inline constexpr std::uint32_t key_class_any_digit = 1;
+inline constexpr std::uint32_t key_class_any_letter = 2;
+
+void encode_key_class(std::uint32_t which, const key_modifiers& modifiers, std::string& into);
+
+// The class a key belongs to, or 0: digits and ASCII letters, either case.
+[[nodiscard]] std::uint32_t key_class_of(const key_event& key) noexcept;
+
 // Reads one key event out of an encoded sequence, advancing `at`. False when
 // there are not `encoded_key_size` bytes left or the record is malformed - which
 // only a corrupted table could produce, and is answered rather than asserted so
@@ -105,6 +117,10 @@ void encode_key(const key_event& key, std::string& into);
 // what makes `self_insert` bound to `<Up>` insert nothing rather than garbage.
 void encoded_keys_as_text(std::string_view encoded, std::string& into);
 
+// The last key of an encoded sequence as an abi.h key code, for
+// `lesh_invocation::key` (#259). 0 for an empty or malformed sequence.
+[[nodiscard]] std::uint32_t last_key_code(std::string_view encoded) noexcept;
+
 // True when EVERY key in the sequence contributes text - which is the same as
 // saying that pushing `encoded_keys_as_text` of it back through F-7's input
 // stack would re-type the sequence exactly.
@@ -148,6 +164,10 @@ public:
 	[[nodiscard]] bool has_longer(std::string_view keys) const noexcept;
 
 	[[nodiscard]] const std::vector<entry>& entries() const noexcept { return _entries; }
+
+	// Room for `more` bindings in one step, for a batch that knows its size
+	// (#259's `lesh_keymap_bind`).
+	void reserve(std::size_t more) { _entries.reserve(_entries.size() + more); }
 	[[nodiscard]] bool empty() const noexcept { return _entries.empty(); }
 
 	// STOPS LOOKUP, and stops the `self_insert` floor with it. An opaque
@@ -167,6 +187,10 @@ public:
 
 	// F-40's mode indicator, empty when this keymap does not claim one.
 	std::string indicator;
+
+	// Whether any entry ends in a key class (#259) - what lets a keymap that has
+	// none skip the class lookup with one test. Set by `bind`, never cleared.
+	bool has_classes = false;
 
 	friend bool operator==(const keymap&, const keymap&) noexcept = default;
 
@@ -218,6 +242,10 @@ public:
 
 	// Sorted, because `bind -l` is read by a human.
 	void names(std::vector<std::string>& into) const;
+
+	// The `index`th name in that order, or empty past the last. A walk: for
+	// config-time listing, never for a keypress.
+	[[nodiscard]] std::string_view name_at(std::size_t index) const noexcept;
 
 	[[nodiscard]] std::size_t size() const noexcept { return _maps.size(); }
 

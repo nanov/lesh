@@ -1,0 +1,520 @@
+#include "lua/key_bindings.h"
+
+#include "lua/api.h"
+
+#include "leshper/abi.h"
+#include "runtime/shell_state.h"
+
+extern "C" {
+#include "lauxlib.h"
+#include "lua.h"
+}
+
+#include <atomic>
+#include <charconv>
+#include <cstdio>
+#include <cstdlib>
+
+// See key_bindings.h. Every `luaL_error` here is raised with no C++ object
+// that has a destructor live in the raising frame, as bindings.cpp does.
+
+namespace lesh::lua {
+
+namespace {
+
+constexpr const char* kViewMeta = "lesh.buffer_view";
+
+std::atomic<std::uint64_t> g_lua_allocations{0};
+lua_Alloc g_original_alloc = nullptr;
+
+void* counting_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
+	if (nsize != 0)
+		g_lua_allocations.fetch_add(1, std::memory_order_relaxed);
+	return g_original_alloc(ud, ptr, osize, nsize);
+}
+
+} // namespace
+
+// --- the records ---------------------------------------------------------------
+
+struct key_bindings::action_record {
+	key_bindings* owner = nullptr;
+	int fn_ref = LUA_NOREF;
+	std::string name;
+	std::string label;
+	std::string file;
+	std::uint32_t line = 0;
+	bool warned_slow = false;
+	bool reported_error = false;
+};
+
+struct key_bindings::slot {
+	enum class phase : std::uint8_t { idle, running, requested, waiting, ready };
+	phase at = phase::idle;
+	std::uint32_t index = 0;
+	lua_State* thread = nullptr;
+	int thread_ref = LUA_NOREF;
+	int view_ref = LUA_NOREF;
+	int inv_ref = LUA_NOREF;
+	action_record* action = nullptr;
+	lesh_editor* editor = nullptr;
+	// The buffer, copied out once per slice on the first read that needs bytes,
+	// and kept: its capacity is what makes a warm read free.
+	std::string scratch;
+	bool filled = false;
+	bool suspended = false;
+	std::uint64_t generation = 0;
+	std::uint64_t order = 0;
+	run_spec spec;
+	run_outcome outcome;
+};
+
+struct key_bindings::view {
+	slot* s = nullptr;
+};
+
+std::uint64_t key_bindings::lua_allocations() noexcept {
+	return g_lua_allocations.load(std::memory_order_relaxed);
+}
+
+void key_bindings::count_lua_allocations(lua_State* L) {
+	void* ud = nullptr;
+	const lua_Alloc current = lua_getallocf(L, &ud);
+	if (current == &counting_alloc)
+		return;
+	g_original_alloc = current;
+	lua_setallocf(L, &counting_alloc, ud);
+}
+
+// --- the buffer view -------------------------------------------------------------
+
+namespace {
+
+key_bindings::slot& live_slot(lua_State* L) {
+	auto* const v = static_cast<key_bindings::view*>(luaL_checkudata(L, 1, kViewMeta));
+	if (v->s == nullptr || v->s->editor == nullptr)
+		luaL_error(L, "buffer view used after its callback returned");
+	return *v->s;
+}
+
+const std::string& filled(key_bindings::slot& s) {
+	if (!s.filled) {
+		size_t length = 0;
+		(void)lesh_buffer_get(s.editor, nullptr, 0, &length);
+		s.scratch.resize(length);
+		(void)lesh_buffer_get(s.editor, s.scratch.data(), s.scratch.size(), &length);
+		s.filled = true;
+	}
+	return s.scratch;
+}
+
+lua_Integer check_index(lua_State* L, int at) {
+	if (lua_type(L, at) != LUA_TNUMBER)
+		luaL_error(L, "bad argument #%d: an integer index expected, got %s", at - 1,
+		           luaL_typename(L, at));
+	return lua_tointeger(L, at);
+}
+
+std::string_view check_text(lua_State* L, int at) {
+	if (lua_type(L, at) != LUA_TSTRING)
+		luaL_error(L, "bad argument #%d: a string expected, got %s", at - 1, luaL_typename(L, at));
+	size_t n = 0;
+	const char* s = lua_tolstring(L, at, &n);
+	return {s, n};
+}
+
+// A 1-based Lua position to a 0-based byte offset, clamped.
+size_t offset_of(lua_Integer i, size_t length) {
+	if (i < 1)
+		return 0;
+	const auto at = static_cast<size_t>(i - 1);
+	return at > length ? length : at;
+}
+
+int view_len(lua_State* L) {
+	auto& s = live_slot(L);
+	size_t n = 0;
+	(void)lesh_buffer_length(s.editor, &n);
+	lua_pushinteger(L, static_cast<lua_Integer>(n));
+	return 1;
+}
+
+int view_cursor(lua_State* L) {
+	auto& s = live_slot(L);
+	size_t at = 0;
+	(void)lesh_cursor_get(s.editor, &at);
+	lua_pushinteger(L, static_cast<lua_Integer>(at + 1));
+	return 1;
+}
+
+int view_byte(lua_State* L) {
+	auto& s = live_slot(L);
+	const lua_Integer i = check_index(L, 2);
+	const std::string& text = filled(s);
+	if (i < 1 || static_cast<size_t>(i) > text.size()) {
+		lua_pushnil(L);
+		return 1;
+	}
+	lua_pushinteger(L, static_cast<unsigned char>(text[static_cast<size_t>(i - 1)]));
+	return 1;
+}
+
+int view_has_prefix(lua_State* L) {
+	auto& s = live_slot(L);
+	const std::string_view prefix = check_text(L, 2);
+	lua_pushboolean(L, std::string_view{filled(s)}.starts_with(prefix));
+	return 1;
+}
+
+int view_text(lua_State* L) {
+	auto& s = live_slot(L);
+	const std::string& text = filled(s);
+	lua_pushlstring(L, text.data(), text.size());
+	return 1;
+}
+
+int view_sub(lua_State* L) {
+	auto& s = live_slot(L);
+	const std::string& text = filled(s);
+	const auto n = static_cast<lua_Integer>(text.size());
+	lua_Integer i = check_index(L, 2);
+	lua_Integer j = lua_isnoneornil(L, 3) ? -1 : check_index(L, 3);
+	// string.sub's rules: negative counts from the end, then clamp.
+	if (i < 0)
+		i = n + i + 1;
+	if (j < 0)
+		j = n + j + 1;
+	if (i < 1)
+		i = 1;
+	if (j > n)
+		j = n;
+	if (i > j) {
+		lua_pushliteral(L, "");
+		return 1;
+	}
+	lua_pushlstring(L, text.data() + (i - 1), static_cast<size_t>(j - i + 1));
+	return 1;
+}
+
+int view_insert(lua_State* L) {
+	auto& s = live_slot(L);
+	const std::string_view text = check_text(L, 2);
+	size_t at = 0;
+	(void)lesh_cursor_get(s.editor, &at);
+	(void)lesh_buffer_replace(s.editor, at, at, text.data(), text.size());
+	s.filled = false;
+	return 0;
+}
+
+int view_replace(lua_State* L) {
+	auto& s = live_slot(L);
+	const lua_Integer i = check_index(L, 2);
+	const lua_Integer j = check_index(L, 3);
+	const std::string_view text = check_text(L, 4);
+	size_t length = 0;
+	(void)lesh_buffer_length(s.editor, &length);
+	const size_t from = offset_of(i, length);
+	const size_t to = j < i ? from : offset_of(j + 1, length);
+	(void)lesh_buffer_replace(s.editor, from, to, text.data(), text.size());
+	s.filled = false;
+	return 0;
+}
+
+int view_set(lua_State* L) {
+	auto& s = live_slot(L);
+	const std::string_view text = check_text(L, 2);
+	(void)lesh_buffer_set(s.editor, text.data(), text.size());
+	s.filled = false;
+	return 0;
+}
+
+int view_set_cursor(lua_State* L) {
+	auto& s = live_slot(L);
+	const lua_Integer i = check_index(L, 2);
+	size_t length = 0;
+	(void)lesh_buffer_length(s.editor, &length);
+	(void)lesh_cursor_set(s.editor, offset_of(i, length));
+	return 0;
+}
+
+int view_changed(lua_State* L) {
+	auto& s = live_slot(L);
+	std::uint64_t now = 0;
+	(void)lesh_generation(s.editor, &now);
+	lua_pushboolean(L, s.suspended && now != s.generation);
+	return 1;
+}
+
+constexpr luaL_Reg kViewMethods[] = {
+	{"len", view_len},       {"cursor", view_cursor},   {"byte", view_byte},
+	{"has_prefix", view_has_prefix}, {"text", view_text},     {"sub", view_sub},
+	{"insert", view_insert}, {"replace", view_replace}, {"set", view_set},
+	{"set_cursor", view_set_cursor}, {"changed", view_changed},
+};
+
+// The last key of the invocation, as a code - which digit an `any_digit`
+// binding was pressed with. Nil when the action did not come from a key.
+void push_key(lua_State* L, const lesh_invocation* how) {
+	if (how != nullptr && how->key != 0)
+		lua_pushinteger(L, static_cast<lua_Integer>(how->key));
+	else
+		lua_pushnil(L);
+}
+
+void push_result(lua_State* L, const run_outcome& outcome) {
+	lua_createtable(L, 0, 7);
+	lua_pushinteger(L, outcome.code);
+	lua_setfield(L, -2, "code");
+	if (outcome.signal != 0) {
+		const std::string name = signal_name(outcome.signal);
+		lua_pushlstring(L, name.data(), name.size());
+		lua_setfield(L, -2, "signal");
+	}
+	lua_pushlstring(L, outcome.out.data(), outcome.out.size());
+	lua_setfield(L, -2, "stdout");
+	lua_pushlstring(L, outcome.err.data(), outcome.err.size());
+	lua_setfield(L, -2, "stderr");
+	lua_pushboolean(L, outcome.timed_out);
+	lua_setfield(L, -2, "timed_out");
+	lua_pushboolean(L, outcome.truncated);
+	lua_setfield(L, -2, "truncated");
+	lua_pushboolean(L, outcome.code == 0 && !outcome.timed_out);
+	lua_setfield(L, -2, "ok");
+}
+
+} // namespace
+
+// Pushes `lesh.run`'s answer: the result table, or `nil, err` when the program
+// never started. Answers the number of values pushed.
+int push_run_answer(lua_State* L, const run_outcome& outcome) {
+	if (!outcome.started) {
+		lua_pushnil(L);
+		lua_pushlstring(L, outcome.error.data(), outcome.error.size());
+		return 2;
+	}
+	push_result(L, outcome);
+	return 1;
+}
+
+// --- the bindings -----------------------------------------------------------------
+
+key_bindings::key_bindings(lua_State* L, ::lesh::runtime::shell_state& shell,
+                           lesh_registry* registry) noexcept
+	: _L(L), _shell(shell), _registry(registry) {}
+
+key_bindings::~key_bindings() = default;  // the state owns every Lua object
+
+std::int32_t key_bindings::register_action(lua_State* L, std::string_view name, int fn_index,
+                                           std::string_view file, std::uint32_t line,
+                                           std::string_view label) {
+	if (_registry == nullptr)
+		return LESH_ERR_NOTFOUND;
+	if (!_resume_registered) {
+		const std::string resume{kResumeAction};
+		if (lesh_action_register(_registry, resume.c_str(), &resume_action, this) != LESH_OK)
+			return LESH_ERR_INVAL;
+		_resume_registered = true;
+	}
+	action_record& record = *_actions.emplace_back(std::make_unique<action_record>());
+	record.owner = this;
+	record.name.assign(name);
+	record.label.assign(label.empty() ? name : label);
+	record.file.assign(file);
+	record.line = line;
+	const std::int32_t rc = lesh_action_register(_registry, record.name.c_str(), &run_action, &record);
+	if (rc != LESH_OK) {
+		_actions.pop_back();
+		return rc;
+	}
+	lua_pushvalue(L, fn_index);
+	record.fn_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	return LESH_OK;
+}
+
+key_bindings::slot& key_bindings::idle_slot() {
+	for (const std::unique_ptr<slot>& each : _slots)
+		if (each->at == slot::phase::idle)
+			return *each;
+	auto made = std::make_unique<slot>();
+	made->index = static_cast<std::uint32_t>(_slots.size());
+	slot& s = *made;
+	_slots.push_back(std::move(made));
+	return s;
+}
+
+void key_bindings::push_view(slot& s) {
+	// The thread, the view and the invocation table, made once per slot and
+	// anchored in the registry. A slot is reused, so a warm call makes none.
+	if (s.thread == nullptr) {
+		s.thread = lua_newthread(_L);
+		s.thread_ref = luaL_ref(_L, LUA_REGISTRYINDEX);
+	}
+	if (s.view_ref == LUA_NOREF) {
+		auto* v = static_cast<view*>(lua_newuserdata(_L, sizeof(view)));
+		v->s = &s;
+		if (luaL_newmetatable(_L, kViewMeta) != 0) {
+			lua_createtable(_L, 0, static_cast<int>(sizeof kViewMethods / sizeof kViewMethods[0]));
+			for (const luaL_Reg& m : kViewMethods) {
+				lua_pushcfunction(_L, m.func);
+				lua_setfield(_L, -2, m.name);
+			}
+			lua_setfield(_L, -2, "__index");
+		}
+		lua_setmetatable(_L, -2);
+		s.view_ref = luaL_ref(_L, LUA_REGISTRYINDEX);
+		lua_createtable(_L, 0, 2);
+		s.inv_ref = luaL_ref(_L, LUA_REGISTRYINDEX);
+	}
+}
+
+std::int32_t key_bindings::run_action(lesh_editor* editor, const lesh_invocation* how,
+                                      void* record) {
+	auto& action = *static_cast<action_record*>(record);
+	key_bindings& self = *action.owner;
+	slot& s = self.idle_slot();
+	self.push_view(s);
+	s.action = &action;
+	s.suspended = false;
+	lua_State* const co = s.thread;
+	lua_settop(co, 0);
+	lua_rawgeti(co, LUA_REGISTRYINDEX, action.fn_ref);
+	lua_rawgeti(co, LUA_REGISTRYINDEX, s.view_ref);
+	lua_rawgeti(co, LUA_REGISTRYINDEX, s.inv_ref);
+	push_key(co, how);
+	lua_setfield(co, -2, "key");
+	if (how != nullptr && how->has_numeric_argument != 0)
+		lua_pushinteger(co, static_cast<lua_Integer>(how->numeric_argument));
+	else
+		lua_pushnil(co);
+	lua_setfield(co, -2, "count");
+	return self.drive(s, editor, 2);
+}
+
+std::int32_t key_bindings::resume_action(lesh_editor* editor, const lesh_invocation* how,
+                                         void* self_) {
+	(void)how;
+	key_bindings& self = *static_cast<key_bindings*>(self_);
+	slot* next = nullptr;
+	for (const std::unique_ptr<slot>& each : self._slots)
+		if (each->at == slot::phase::ready && (next == nullptr || each->order < next->order))
+			next = each.get();
+	if (next == nullptr)
+		return LESH_OK;
+	slot& s = *next;
+	const int answers = push_run_answer(s.thread, s.outcome);
+	return self.drive(s, editor, answers);
+}
+
+std::int32_t key_bindings::drive(slot& s, lesh_editor* editor, int nargs) {
+	s.editor = editor;
+	s.filled = false;
+	s.at = slot::phase::running;
+	const auto started = std::chrono::steady_clock::now();
+	const int status = lua_resume(s.thread, nargs);
+	time_slice(*s.action, std::chrono::steady_clock::now() - started);
+	s.editor = nullptr;
+
+	if (status == LUA_YIELD && s.at == slot::phase::requested) {
+		lua_settop(s.thread, 0);
+		++_waiting;
+		s.order = ++_resume_order;
+		if (_host != nullptr)
+			_host->binding_suspended();
+		return LESH_OK;
+	}
+	if (status == 0) {
+		lua_settop(s.thread, 0);
+		s.at = slot::phase::idle;
+		return LESH_OK;
+	}
+	// AN ERROR, OR A YIELD NOTHING WILL RESUME. Either way the thread is done
+	// for: a dead coroutine cannot be resumed, so the slot gets a new one.
+	if (status == LUA_YIELD)
+		report(*s.action, "a key binding yielded outside lesh.run; it was abandoned");
+	else {
+		const char* message = lua_tostring(s.thread, -1);
+		report(*s.action, message != nullptr ? message : "(error object is not a string)");
+	}
+	luaL_unref(_L, LUA_REGISTRYINDEX, s.thread_ref);
+	s.thread = nullptr;
+	s.thread_ref = LUA_NOREF;
+	s.thread = lua_newthread(_L);
+	s.thread_ref = luaL_ref(_L, LUA_REGISTRYINDEX);
+	s.at = slot::phase::idle;
+	return LESH_OK;
+}
+
+void key_bindings::report(action_record& action, std::string_view message) {
+	// ONCE PER ACTION (ADR-0013 "errors"): a key pressed again repeats nothing.
+	if (action.reported_error)
+		return;
+	action.reported_error = true;
+	std::fprintf(stderr, "lesh: %.*s\n", static_cast<int>(message.size()), message.data());
+	std::fflush(stderr);
+}
+
+void key_bindings::time_slice(action_record& action, std::chrono::steady_clock::duration took) {
+	// UNDER A MILLISECOND - every ordinary binding - this is the whole cost:
+	// a subtraction and a compare. The threshold is read only past it.
+	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(took).count();
+	if (ms < 1 || action.warned_slow)
+		return;
+	std::uint64_t threshold = kDefaultBlockWarnMs;
+	std::string_view value;
+	if (_shell.lookup(kBlockWarnVariable, value)) {
+		std::uint64_t parsed = 0;
+		const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+		if (ec == std::errc{} && end == value.data() + value.size())
+			threshold = parsed;
+	}
+	if (threshold == 0 || static_cast<std::uint64_t>(ms) < threshold)
+		return;
+	action.warned_slow = true;
+	++_warnings;
+	std::fprintf(stderr, "lesh: %s (%s:%u) blocked the line for %lld ms; use lesh.run (it doesn't block)\n",
+	             action.label.c_str(), action.file.c_str(), action.line, static_cast<long long>(ms));
+	std::fflush(stderr);
+}
+
+bool key_bindings::suspend(lua_State* L, run_spec*& spec) {
+	if (_host == nullptr)
+		return false;
+	for (const std::unique_ptr<slot>& each : _slots)
+		if (each->thread == L && each->at == slot::phase::running) {
+			each->at = slot::phase::requested;
+			each->spec.clear();
+			spec = &each->spec;
+			return true;
+		}
+	return false;
+}
+
+bool key_bindings::take_request(std::uint32_t& index, const run_spec*& spec,
+                                std::uint64_t generation) {
+	slot* oldest = nullptr;
+	for (const std::unique_ptr<slot>& each : _slots)
+		if (each->at == slot::phase::requested && (oldest == nullptr || each->order < oldest->order))
+			oldest = each.get();
+	if (oldest == nullptr)
+		return false;
+	oldest->at = slot::phase::waiting;
+	oldest->generation = generation;
+	oldest->suspended = true;
+	oldest->outcome.clear();
+	index = oldest->index;
+	spec = &oldest->spec;
+	return true;
+}
+
+run_outcome& key_bindings::outcome_of(std::uint32_t index) { return _slots[index]->outcome; }
+
+void key_bindings::complete(std::uint32_t index, run_outcome& outcome) {
+	slot& s = *_slots[index];
+	if (&outcome != &s.outcome)
+		std::swap(s.outcome, outcome);
+	s.at = slot::phase::ready;
+	if (_waiting > 0)
+		--_waiting;
+}
+
+} // namespace lesh::lua

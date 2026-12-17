@@ -374,49 +374,6 @@ kitty_key parse_kitty_key(std::string_view text) noexcept {
 	};
 }
 
-// The legacy control spelling of a Ctrl chord: what xterm sends for it with
-// modifyOtherKeys off, which is what every binding in the default tables was
-// written against. Ctrl-A is U+0001; Ctrl-Space and Ctrl-2 are NUL; Ctrl-3..7
-// are ESC..U+001F and Ctrl-8 is DEL, the VT220's digit row.
-constexpr std::optional<char32_t> control_spelling(char32_t key) noexcept {
-	if (key >= U'a' && key <= U'z')
-		return key - 0x60;
-	switch (key) {
-	case U' ':
-	case U'@':
-	case U'2':
-		return char32_t{0x00};
-	case U'[':
-	case U'\\':
-	case U']':
-	case U'^':
-	case U'_':
-		return key & 0x1F;
-	case U'3':
-	case U'4':
-	case U'5':
-	case U'6':
-	case U'7':
-		return 0x1B + (key - U'3');
-	case U'/':
-		return char32_t{0x1F};
-	case U'8':
-	case U'?':
-		return char32_t{0x7F};
-	default:
-		return std::nullopt;
-	}
-}
-
-// The control codes a KEY also sends on its own: Tab, Enter, Escape, Backspace.
-// A Ctrl chord that lands on one of them keeps its `ctrl`, so Ctrl-I is not Tab
-// and Ctrl-M is not Enter - the distinction the protocol exists for - and the
-// keymap's `legacy_spelling` folds it back to the key when nothing is bound to
-// the chord.
-constexpr bool is_key_control(char32_t code) noexcept {
-	return code == 0x09 || code == 0x0D || code == 0x1B || code == 0x7F;
-}
-
 // The keypad's private-use codes. Flag 1 reports every non-text keypad key in
 // this range; the navigation ones become the named keys the floor already has,
 // the text ones the characters they type, and the rest (KP_BEGIN) nothing.

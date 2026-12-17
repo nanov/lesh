@@ -2146,6 +2146,7 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	crossing.keys_length = how.keys.size();
 	crossing.numeric_argument = how.numeric_argument;
 	crossing.has_numeric_argument = how.has_numeric_argument ? 1 : 0;
+	crossing.key = how.key;
 
 	result.status = found->second.fn(&_handle, &crossing, found->second.userdata);
 

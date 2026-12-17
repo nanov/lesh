@@ -1,0 +1,391 @@
+#include "lua/run.h"
+
+#include "runtime/shell_state.h"
+
+#include <cerrno>
+#include <csignal>
+#include <cstring>
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace lesh::lua {
+
+namespace {
+
+void set_cloexec_nonblock(int fd) noexcept {
+	(void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+	(void)::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK);
+}
+
+bool make_pipe(int (&fds)[2]) noexcept {
+	if (::pipe(fds) != 0)
+		return false;
+	(void)::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+	(void)::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+	return true;
+}
+
+void close_fd(int& fd) noexcept {
+	if (fd >= 0)
+		::close(fd);
+	fd = -1;
+}
+
+bool executable(const std::string& path) noexcept {
+	struct stat st{};
+	return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && ::access(path.c_str(), X_OK) == 0;
+}
+
+// `name` through `path`, the shell's rule: a name with a slash is a path.
+bool resolve(const std::string& name, std::string_view path, std::string& out) {
+	if (name.find('/') != std::string::npos) {
+		out = name;
+		return true;
+	}
+	while (true) {
+		const std::size_t colon = path.find(':');
+		std::string_view dir = path.substr(0, colon);
+		if (dir.empty())
+			dir = ".";
+		out.assign(dir);
+		out += '/';
+		out += name;
+		if (executable(out))
+			return true;
+		if (colon == std::string_view::npos)
+			return false;
+		path.remove_prefix(colon + 1);
+	}
+}
+
+} // namespace
+
+std::string signal_name(int signo) {
+	switch (signo) {
+		case SIGHUP: return "SIGHUP";
+		case SIGINT: return "SIGINT";
+		case SIGQUIT: return "SIGQUIT";
+		case SIGILL: return "SIGILL";
+		case SIGABRT: return "SIGABRT";
+		case SIGFPE: return "SIGFPE";
+		case SIGKILL: return "SIGKILL";
+		case SIGSEGV: return "SIGSEGV";
+		case SIGPIPE: return "SIGPIPE";
+		case SIGALRM: return "SIGALRM";
+		case SIGTERM: return "SIGTERM";
+		case SIGUSR1: return "SIGUSR1";
+		case SIGUSR2: return "SIGUSR2";
+		case SIGBUS: return "SIGBUS";
+		default: return "SIG" + std::to_string(signo);
+	}
+}
+
+child_run::~child_run() {
+	if (_pid > 0 && !_reaped) {
+		signal_group(SIGKILL);
+		int status = 0;
+		(void)::waitpid(_pid, &status, 0);
+	}
+	close_all();
+}
+
+void child_run::close_all() noexcept {
+	close_fd(_out);
+	close_fd(_err);
+	close_fd(_in);
+}
+
+void child_run::signal_group(int signo) noexcept {
+	if (_pid <= 0 || _reaped)
+		return;
+	(void)::kill(_own_group ? -_pid : _pid, signo);
+}
+
+bool child_run::start(const run_spec& spec, ::lesh::runtime::shell_state& shell, run_outcome& into) {
+	into.clear();
+	_pid = -1;
+	_reaped = false;
+	_status = 0;
+	_term_at.reset();
+	_kill_at.reset();
+	_max_bytes = spec.max_bytes;
+	if (spec.argv.empty() || spec.argv[0].empty()) {
+		into.error = "empty argv";
+		return false;
+	}
+
+	// The environment: the shell's exported variables (or none), then `env`.
+	std::vector<std::string> env;
+	if (!spec.clear_env)
+		for (char** at = shell.environment_block(); at != nullptr && *at != nullptr; ++at)
+			env.emplace_back(*at);
+	for (const auto& [name, value] : spec.env) {
+		const std::string prefix = name + "=";
+		std::erase_if(env, [&](const std::string& e) { return e.starts_with(prefix); });
+		if (value.has_value())
+			env.push_back(prefix + *value);
+	}
+	std::string_view path = shell.search_path();
+	for (const std::string& e : env)
+		if (e.starts_with("PATH="))
+			path = std::string_view{e}.substr(5);
+	std::string program;
+	if (!resolve(spec.argv[0], path, program)) {
+		into.error = spec.argv[0] + ": command not found";
+		return false;
+	}
+
+	std::vector<char*> envp;
+	envp.reserve(env.size() + 1);
+	for (std::string& e : env)
+		envp.push_back(e.data());
+	envp.push_back(nullptr);
+	std::vector<char*> argv;
+	argv.reserve(spec.argv.size() + 1);
+	for (const std::string& a : spec.argv)
+		argv.push_back(const_cast<char*>(a.c_str()));
+	argv.push_back(nullptr);
+
+	int out_pipe[2] = {-1, -1}, err_pipe[2] = {-1, -1}, in_pipe[2] = {-1, -1};
+	const int devnull = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+	const auto fail = [&](const char* why) {
+		for (int* p : {out_pipe, err_pipe, in_pipe})
+			for (int i = 0; i < 2; ++i)
+				close_fd(p[i]);
+		if (devnull >= 0)
+			::close(devnull);
+		into.error = why;
+		return false;
+	};
+	if (devnull < 0)
+		return fail("cannot open /dev/null");
+	if (spec.capture_stdout && !make_pipe(out_pipe))
+		return fail("cannot make a pipe");
+	if (spec.capture_stderr && !spec.tty && !make_pipe(err_pipe))
+		return fail("cannot make a pipe");
+	if (spec.stdin_data.has_value() && !make_pipe(in_pipe))
+		return fail("cannot make a pipe");
+
+	posix_spawn_file_actions_t actions;
+	::posix_spawn_file_actions_init(&actions);
+	// IN TTY MODE stdin and stderr are the terminal, and stdout is captured
+	// unless `stdout = false` gives it the terminal too ($EDITOR). Otherwise
+	// nothing of the terminal reaches the child: stdin is /dev/null or the
+	// given string, and a discarded stream is /dev/null.
+	if (in_pipe[0] >= 0)
+		::posix_spawn_file_actions_adddup2(&actions, in_pipe[0], STDIN_FILENO);
+	else if (!spec.tty)
+		::posix_spawn_file_actions_adddup2(&actions, devnull, STDIN_FILENO);
+	if (out_pipe[1] >= 0)
+		::posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
+	else if (!spec.tty)
+		::posix_spawn_file_actions_adddup2(&actions, devnull, STDOUT_FILENO);
+	if (err_pipe[1] >= 0)
+		::posix_spawn_file_actions_adddup2(&actions, err_pipe[1], STDERR_FILENO);
+	else if (!spec.tty)
+		::posix_spawn_file_actions_adddup2(&actions, devnull, STDERR_FILENO);
+	if (spec.cwd.has_value())
+		// The `_np` spelling is the one both libcs have; macOS 26 deprecates it
+		// for a name glibc does not offer yet.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+		::posix_spawn_file_actions_addchdir_np(&actions, spec.cwd->c_str());
+#pragma GCC diagnostic pop
+
+	posix_spawnattr_t attr;
+	::posix_spawnattr_init(&attr);
+	sigset_t none;
+	sigemptyset(&none);
+	sigset_t all;
+	sigfillset(&all);
+	::posix_spawnattr_setsigmask(&attr, &none);
+	::posix_spawnattr_setsigdefault(&attr, &all);
+	short flags = POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK;
+	// A GROUP OF ITS OWN, unless it is to read the terminal: Ctrl-C at the
+	// prompt reaches it only as the loop forwards it, and a timeout's kill takes
+	// whatever it started with it. A tty child stays in the shell's group, which
+	// is the terminal's foreground group, so it may read.
+	_own_group = !spec.tty;
+	if (_own_group) {
+		::posix_spawnattr_setpgroup(&attr, 0);
+		flags |= POSIX_SPAWN_SETPGROUP;
+	}
+	::posix_spawnattr_setflags(&attr, flags);
+
+	pid_t pid = -1;
+	const int rc = ::posix_spawn(&pid, program.c_str(), &actions, &attr, argv.data(), envp.data());
+	::posix_spawn_file_actions_destroy(&actions);
+	::posix_spawnattr_destroy(&attr);
+	close_fd(out_pipe[1]);
+	close_fd(err_pipe[1]);
+	close_fd(in_pipe[0]);
+	::close(devnull);
+	if (rc != 0) {
+		close_fd(out_pipe[0]);
+		close_fd(err_pipe[0]);
+		close_fd(in_pipe[1]);
+		into.error = spec.argv[0] + ": " + std::strerror(rc);
+		return false;
+	}
+
+	_pid = pid;
+	_out = out_pipe[0];
+	_err = err_pipe[0];
+	_in = in_pipe[1];
+	for (const int fd : {_out, _err, _in})
+		if (fd >= 0)
+			set_cloexec_nonblock(fd);
+	if (_in >= 0) {
+		_stdin_owned = *spec.stdin_data;
+		_stdin_left = _stdin_owned;
+		if (_stdin_left.empty())
+			close_fd(_in);
+	}
+	if (spec.timeout > 0)
+		_term_at = clock::now()
+		           + std::chrono::duration_cast<clock::duration>(
+		               std::chrono::duration<double>(spec.timeout));
+	into.started = true;
+	return true;
+}
+
+bool child_run::read_into(int& fd, std::string& into, run_outcome& outcome) {
+	if (fd < 0)
+		return false;
+	for (;;) {
+		// STRAIGHT INTO THE RESULT'S STRING: grown in place and read into, no
+		// intermediate buffer.
+		const std::size_t had = into.size();
+		const std::size_t room = had < _max_bytes ? std::min<std::size_t>(_max_bytes - had, 65536) : 0;
+		char sink[4096];
+		ssize_t n = 0;
+		if (room > 0) {
+			into.resize(had + room);
+			n = ::read(fd, into.data() + had, room);
+			into.resize(had + (n > 0 ? static_cast<std::size_t>(n) : 0));
+		} else {
+			// Past the cap: keep reading and discard, so the child is not left
+			// blocked in write() and a bounded run stays bounded.
+			n = ::read(fd, sink, sizeof sink);
+			if (n > 0)
+				outcome.truncated = true;
+		}
+		if (n > 0)
+			continue;
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+			return false;
+		close_fd(fd);
+		return true;
+	}
+}
+
+bool child_run::service(run_outcome& into) {
+	if (_pid <= 0)
+		return true;
+	(void)read_into(_out, into.out, into);
+	(void)read_into(_err, into.err, into);
+	while (_in >= 0 && !_stdin_left.empty()) {
+		const ssize_t n = ::write(_in, _stdin_left.data(), _stdin_left.size());
+		if (n > 0) {
+			_stdin_left.remove_prefix(static_cast<std::size_t>(n));
+			continue;
+		}
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+			break;
+		close_fd(_in);   // EPIPE: the child stopped reading
+	}
+	if (_in >= 0 && _stdin_left.empty())
+		close_fd(_in);
+
+	const auto now = clock::now();
+	if (_term_at.has_value() && now >= *_term_at) {
+		_term_at.reset();
+		into.timed_out = true;
+		signal_group(SIGTERM);
+		_kill_at = now + kKillGrace;
+	}
+	if (_kill_at.has_value() && now >= *_kill_at) {
+		_kill_at.reset();
+		signal_group(SIGKILL);
+	}
+
+	if (!_reaped) {
+		int status = 0;
+		pid_t got = 0;
+		do
+			got = ::waitpid(_pid, &status, WNOHANG);
+		while (got < 0 && errno == EINTR);
+		if (got == _pid || got < 0) {
+			_reaped = true;
+			_status = status;
+			if (got > 0 && _own_group)
+				// What it started may still hold the pipes; the group goes with it.
+				(void)::kill(-_pid, SIGKILL);
+		}
+	}
+	// Over when the child is reaped and its output is all in. A grandchild that
+	// kept a pipe open past the child is killed with the group above.
+	if (!_reaped || _out >= 0 || _err >= 0) {
+		if (_reaped) {
+			(void)read_into(_out, into.out, into);
+			(void)read_into(_err, into.err, into);
+			if (_out >= 0 || _err >= 0)
+				return false;
+		} else {
+			return false;
+		}
+	}
+	close_all();
+	if (WIFEXITED(_status)) {
+		into.code = WEXITSTATUS(_status);
+	} else if (WIFSIGNALED(_status)) {
+		into.code = -1;
+		into.signal = WTERMSIG(_status);
+	}
+	_pid = -1;
+	return true;
+}
+
+std::optional<child_run::clock::time_point> child_run::deadline() const noexcept {
+	if (_term_at.has_value())
+		return _term_at;
+	return _kill_at;
+}
+
+void child_run::interrupt(run_outcome& into) {
+	into.interrupted = true;
+	_term_at.reset();
+	signal_group(SIGINT);
+	_kill_at = clock::now() + kKillGrace;
+}
+
+void run_blocking(const run_spec& spec, ::lesh::runtime::shell_state& shell, run_outcome& into) {
+	child_run child;
+	if (!child.start(spec, shell, into))
+		return;
+	while (!child.service(into)) {
+		struct pollfd fds[3];
+		nfds_t n = 0;
+		for (const int fd : {child.out_fd(), child.err_fd()})
+			if (fd >= 0)
+				fds[n++] = {fd, POLLIN, 0};
+		if (child.in_fd() >= 0)
+			fds[n++] = {child.in_fd(), POLLOUT, 0};
+		int timeout = 50;   // the reap has no descriptor; poll it
+		if (const auto due = child.deadline()) {
+			const auto left = std::chrono::ceil<std::chrono::milliseconds>(*due - child_run::clock::now());
+			timeout = static_cast<int>(std::max<long long>(0, std::min<long long>(timeout, left.count())));
+		}
+		(void)::poll(fds, n, timeout);
+	}
+}
+
+} // namespace lesh::lua

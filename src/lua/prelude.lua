@@ -1,5 +1,6 @@
--- lesh.opt, lesh.var, lesh.env and lesh.alias, written over lesh.api
--- (#276, ADR-0013).
+-- lesh.opt, lesh.var, lesh.env and lesh.alias (#276), and lesh.keys,
+-- lesh.actions, lesh.keymaps, lesh.keymap, lesh.action, lesh.theme and lesh.run
+-- (#259), written over lesh.api (ADR-0013).
 --
 -- TWO LAYERS. `lesh.api` is one lua_CFunction per shell-state verb
 -- (src/runtime/abi.h, src/lua/api.cpp): thin, 1:1, 0-based. This file is the
@@ -269,4 +270,507 @@ local alias = setmetatable({}, {
 	end,
 })
 
-return { api = api, opt = opt, var = var, env = env, alias = alias }
+-- --- keys, actions and keymaps (#259) ----------------------------------------------
+--
+-- A KEY IS ONE INTEGER (abi.h "Key codes"): the base key in the low bits and
+-- four modifiers above, each with a guard bit that adding it twice carries
+-- into. `lesh.keys` holds base keys, the modifiers and the two classes, fetched
+-- from the editor's own table (`api.key_lookup`) on first touch and then kept
+-- in the table - there is no second copy of the table to drift. `K(...)` ORs
+-- its arguments: no allocation, order-free, a repeated modifier harmless.
+--
+-- Keymaps and actions are integer ids too. A binding carries integers only;
+-- strings are sugar resolved here, once, at config time.
+
+local bor, band = bit.bor, bit.band
+local gmatch, lower, upper, gsub, sub = string.gmatch, string.lower, string.upper, string.gsub, string.sub
+local select = select
+
+local function names_from(fetch)
+	local list, i = {}, 0
+	while true do
+		local s = fetch(i)
+		if s == nil then
+			return list
+		end
+		list[#list + 1] = s
+		i = i + 1
+	end
+end
+
+local function closest(name, list)
+	local best, best_d = nil, 3
+	for _, candidate in next, list do
+		local d = distance(name, candidate)
+		if d < best_d then
+			best, best_d = candidate, d
+		end
+	end
+	return best
+end
+
+local function hint(near)
+	return near and (" (did you mean '" .. near .. "'?)") or ""
+end
+
+local function unknown(file, line, what, name, list)
+	warn(file, line, "unknown " .. what .. " '" .. tostring(name) .. "'" .. hint(closest(name, list)))
+end
+
+local CTRL, ALT, SHIFT, SUPER =
+	api.key_lookup("ctrl"), api.key_lookup("alt"), api.key_lookup("shift"), api.key_lookup("super")
+local GUARDS = (CTRL + ALT + SHIFT + SUPER) * 2
+local MODIFIERS = CTRL + ALT + SHIFT + SUPER
+local LOW_A, LOW_Z = byte("a"), byte("z")
+
+local key_names
+local keys = setmetatable({}, {
+	__index = function(t, name)
+		if type(name) ~= "string" then
+			error("lesh.keys: key name must be a string, not " .. type(name), 2)
+		end
+		local code = api.key_lookup(name)
+		if code == nil then
+			key_names = key_names or names_from(api.key_name)
+			local file, line = caller(1)
+			unknown(file, line, "key", name, key_names)
+			return nil
+		end
+		rawset(t, name, code)
+		return code
+	end,
+	__call = function(_, ...)
+		return bor(0, ...)
+	end,
+})
+
+local modifier_words = {
+	ctrl = CTRL, control = CTRL, c = CTRL,
+	alt = ALT, meta = ALT, option = ALT, a = ALT, m = ALT,
+	shift = SHIFT, s = SHIFT,
+	super = SUPER, cmd = SUPER,
+}
+
+-- "ctrl+g", "alt+Left", "ctrl++": one chord to one code, or nil and why.
+local function parse_chord(chord)
+	local code, rest = 0, chord
+	while true do
+		local plus = find(rest, "+", 2, true)
+		if plus == nil then
+			break
+		end
+		local word = sub(rest, 1, plus - 1)
+		local m = modifier_words[lower(word)]
+		if m == nil then
+			return nil, "unknown modifier '" .. word .. "'"
+		end
+		code = bor(code, m)
+		rest = sub(rest, plus + 1)
+	end
+	local base = api.key_lookup(rest)
+	if base == nil and #rest > 1 then
+		base = api.key_lookup(lower(rest))
+	end
+	if base == nil then
+		key_names = key_names or names_from(api.key_name)
+		return nil, "unknown key '" .. rest .. "'" .. hint(closest(lower(rest), key_names))
+	end
+	return bor(code, base)
+end
+
+-- Appends the codes `k` stands for to `out`: a code is one, a string may be a
+-- space-separated sequence. Answers the count, or nil and why.
+local function codes_of(k, out)
+	if type(k) == "number" then
+		out[#out + 1] = k
+		return 1
+	end
+	local n = 0
+	for chord in gmatch(k, "%S+") do
+		local code, why = parse_chord(chord)
+		if code == nil then
+			return nil, why
+		end
+		out[#out + 1] = code
+		n = n + 1
+	end
+	if n == 0 then
+		return nil, "empty key"
+	end
+	return n
+end
+
+local function check_key(k, who)
+	local t = type(k)
+	if t ~= "number" and t ~= "string" then
+		error(who .. ": a key must be a key code or a string, not " .. t, 3)
+	end
+	if t == "number" and band(k, GUARDS) ~= 0 then
+		error(who .. ": modifier given twice (use K(...), which ORs, rather than +)", 3)
+	end
+end
+
+local function check_action(a, who)
+	local t = type(a)
+	if t ~= "number" and t ~= "string" and t ~= "function" and a ~= false then
+		error(who .. ": an action must be an id, a name, a function or false, not " .. t, 3)
+	end
+end
+
+local function check_map(m, who)
+	local t = type(m)
+	if t ~= "number" and t ~= "string" then
+		error(who .. ": a keymap must be an id or a name, not " .. t, 3)
+	end
+end
+
+local action_names, keymap_names
+
+local actions = setmetatable({}, {
+	__index = function(t, name)
+		if type(name) ~= "string" then
+			error("lesh.actions: action name must be a string, not " .. type(name), 2)
+		end
+		local id = api.action_id(name)
+		if id == nil then
+			action_names = names_from(api.action_name)
+			local file, line = caller(1)
+			unknown(file, line, "action", name, action_names)
+			return nil
+		end
+		rawset(t, name, id)
+		return id
+	end,
+})
+
+local keymaps = setmetatable({}, {
+	__index = function(t, name)
+		if type(name) ~= "string" then
+			error("lesh.keymaps: keymap name must be a string, not " .. type(name), 2)
+		end
+		local id = api.keymap_id(name)
+		if id == nil then
+			keymap_names = names_from(api.keymap_name)
+			local file, line = caller(1)
+			unknown(file, line, "keymap", name, keymap_names)
+			return nil
+		end
+		rawset(t, name, id)
+		return id
+	end,
+})
+
+local function resolve_map(m, file, line)
+	if type(m) == "number" then
+		return m
+	end
+	local id = rawget(keymaps, m) or api.keymap_id(m)
+	if id == nil then
+		keymap_names = names_from(api.keymap_name)
+		unknown(file, line, "keymap", m, keymap_names)
+	end
+	return id
+end
+
+-- A Lua function bound to a key is registered ONCE as an action; binding it
+-- again reuses the id.
+local function_actions = {}
+local next_function = 0
+
+local function resolve_action(a, label, file, line)
+	if a == false then
+		return 0
+	end
+	local t = type(a)
+	if t == "number" then
+		return a
+	end
+	if t == "string" then
+		local id = api.action_id(a)
+		if id == nil then
+			action_names = names_from(api.action_name)
+			unknown(file, line, "action", a, action_names)
+		end
+		return id
+	end
+	local id = function_actions[a]
+	if id == nil then
+		next_function = next_function + 1
+		local why
+		id, why = api.action_register("lua_key_" .. next_function, a, file, line, label)
+		if id == nil then
+			warn(file, line, "cannot bind a function: " .. tostring(why) .. " (no line editor)")
+			return nil
+		end
+		function_actions[a] = id
+	end
+	return id
+end
+
+-- Ctrl+Shift+letter needs the kitty keyboard protocol: without it the
+-- terminal sends Ctrl+letter for both.
+local function warn_chords(codes, from, n, label, file, line)
+	for i = from, from + n - 1 do
+		local c = codes[i]
+		local base = band(c, 0x1FFFFF)
+		if band(c, CTRL) ~= 0 and band(c, SHIFT) ~= 0 and base >= LOW_A and base <= LOW_Z then
+			if api.keyboard_protocol() ~= "kitty" then
+				warn(file, line, tostring(label) .. ": ctrl+shift+" .. string.char(base)
+					.. " needs the kitty keyboard protocol, which this terminal did not report;"
+					.. " it will arrive as ctrl+" .. string.char(base))
+			end
+			return
+		end
+	end
+end
+
+-- One entry onto the flat list `api.keymap_bind` takes. False when it was
+-- skipped with a warning.
+local function add_entry(flat, map, keys_list, action, label, file, line)
+	local map_id = resolve_map(map, file, line)
+	if map_id == nil then
+		return false
+	end
+	local codes = {}
+	for i = 1, #keys_list do
+		local n, why = codes_of(keys_list[i], codes)
+		if n == nil then
+			warn(file, line, label .. ": " .. why)
+			return false
+		end
+	end
+	local action_id = resolve_action(action, label, file, line)
+	if action_id == nil then
+		return false
+	end
+	warn_chords(codes, 1, #codes, label, file, line)
+	flat[#flat + 1] = map_id
+	flat[#flat + 1] = action_id
+	flat[#flat + 1] = #codes
+	for i = 1, #codes do
+		flat[#flat + 1] = codes[i]
+	end
+	return true
+end
+
+local function label_of(keys_list)
+	local parts = {}
+	for i = 1, #keys_list do
+		parts[i] = tostring(keys_list[i])
+	end
+	return table.concat(parts, " ")
+end
+
+local function bind_flat(flat, labels, file, line)
+	if #flat == 0 then
+		return
+	end
+	local failed, failures = api.keymap_bind(flat)
+	if failed == nil then
+		warn(file, line, "no line editor to bind keys in")
+		return
+	end
+	if failed ~= 0 then
+		for i, status in next, failures do
+			warn(file, line, labels[i] .. ": " .. (status == "inval" and "not a key that can be bound"
+				or "unknown keymap or action"))
+		end
+	end
+end
+
+local keymap = setmetatable({
+	-- set(map, key, action) or set(map, action, k1, k2, ...)
+	set = function(map, a, b, ...)
+		check_map(map, "lesh.keymap.set")
+		local key_list, action
+		if select("#", ...) == 0 then
+			check_key(a, "lesh.keymap.set")
+			check_action(b, "lesh.keymap.set")
+			key_list, action = { a }, b
+		else
+			check_action(a, "lesh.keymap.set")
+			key_list, action = { b, ... }, a
+			for i = 1, #key_list do
+				check_key(key_list[i], "lesh.keymap.set")
+			end
+		end
+		local file, line = caller(1)
+		local flat = {}
+		local label = label_of(key_list)
+		if add_entry(flat, map, key_list, action, label, file, line) then
+			bind_flat(flat, { label }, file, line)
+		end
+	end,
+
+	new = function(name, copy_of)
+		if type(name) ~= "string" or name == "" then
+			error("lesh.keymap.new: name must be a non-empty string", 2)
+		end
+		local from = 0
+		if copy_of ~= nil then
+			check_map(copy_of, "lesh.keymap.new")
+			from = type(copy_of) == "number" and copy_of or api.keymap_id(copy_of)
+			if from == nil then
+				error("lesh.keymap.new: no keymap '" .. copy_of .. "' to copy", 2)
+			end
+		end
+		local id, why = api.keymap_create(name, from)
+		if id == nil then
+			error("lesh.keymap.new: " .. name .. ": " .. tostring(why), 2)
+		end
+		rawset(keymaps, name, id)
+		return id
+	end,
+}, {
+	-- lesh.keymap{ [map] = { [key] = action, ... }, ... }: one crossing.
+	__call = function(_, spec)
+		if type(spec) ~= "table" then
+			error("lesh.keymap: expected a table, not " .. type(spec), 2)
+		end
+		for map, entries in next, spec do
+			check_map(map, "lesh.keymap")
+			if type(entries) ~= "table" then
+				error("lesh.keymap: the entries of a keymap must be a table, not " .. type(entries), 2)
+			end
+			for k, a in next, entries do
+				check_key(k, "lesh.keymap")
+				check_action(a, "lesh.keymap")
+			end
+		end
+		local file, line = caller(1)
+		local flat, labels = {}, {}
+		for map, entries in next, spec do
+			for k, a in next, entries do
+				local label = tostring(k)
+				if add_entry(flat, map, { k }, a, label, file, line) then
+					labels[#labels + 1] = label
+				end
+			end
+		end
+		bind_flat(flat, labels, file, line)
+	end,
+})
+
+-- --- lesh.action ----------------------------------------------------------------
+
+local action_descriptions = {}
+
+local action = setmetatable({}, {
+	__call = function(_, spec)
+		if type(spec) ~= "table" then
+			error("lesh.action: expected a table, not " .. type(spec), 2)
+		end
+		local name, run, desc = spec.name, spec.run, spec.desc
+		if type(name) ~= "string" or find(name, "^[a-z][a-z0-9_]*$") == nil then
+			error("lesh.action: name must be snake_case, not " .. tostring(name), 2)
+		end
+		if type(run) ~= "function" then
+			error("lesh.action: " .. name .. ": run must be a function, not " .. type(run), 2)
+		end
+		if desc ~= nil and type(desc) ~= "string" then
+			error("lesh.action: " .. name .. ": desc must be a string, not " .. type(desc), 2)
+		end
+		local file, line = caller(1)
+		local id, why = api.action_register(name, run, file, line, name)
+		if id == nil then
+			warn(file, line, "lesh.action: " .. name .. ": " .. tostring(why) .. " (no line editor)")
+			return nil
+		end
+		action_descriptions[name] = desc
+		rawset(actions, name, id)
+		return id
+	end,
+})
+
+-- --- lesh.theme -----------------------------------------------------------------
+--
+-- A slot's style is the `LESH_COLOR_<SLOT>` variable the loop reads, written
+-- here; `command.unknown` is `LESH_COLOR_COMMAND_UNKNOWN`.
+
+local function color_variable(slot)
+	return "LESH_COLOR_" .. upper((gsub(slot, "[^a-z0-9]", "_")))
+end
+
+local function check_styles(map)
+	for slot, style in next, map do
+		if type(slot) ~= "string" or slot == "" then
+			error("lesh.theme.set: a slot must be a non-empty string, not " .. type(slot), 3)
+		end
+		if type(style) ~= "string" then
+			error("lesh.theme.set: " .. slot .. ": a style must be a string, not " .. type(style), 3)
+		end
+	end
+	local bad = api.style_check(map)
+	if bad ~= nil then
+		error("lesh.theme.set: " .. bad .. ": not a style: '" .. map[bad] .. "'", 3)
+	end
+end
+
+local theme = {
+	set = function(slot, style)
+		local map = slot
+		if type(slot) ~= "table" or style ~= nil then
+			map = { [slot] = style }
+		end
+		check_styles(map)
+		local vars = {}
+		for s, v in next, map do
+			vars[color_variable(s)] = v
+		end
+		local file, line = caller(1)
+		api.var_set(vars, file, line)
+	end,
+}
+
+-- --- lesh.run -------------------------------------------------------------------
+
+local run_options = {
+	cwd = "string", env = "table", clear_env = "boolean", stdin = "string",
+	stdout = "boolean", stderr = "boolean", timeout = "number", max_bytes = "number",
+	tty = "boolean",
+}
+local run_option_names = sorted_keys(run_options)
+
+local function run(argv, opts)
+	if type(argv) ~= "table" then
+		error("lesh.run: argv must be a list of strings, not " .. type(argv), 2)
+	end
+	if #argv == 0 then
+		error("lesh.run: argv is empty", 2)
+	end
+	for i = 1, #argv do
+		if type(argv[i]) ~= "string" then
+			error("lesh.run: argv[" .. i .. "] must be a string, not " .. type(argv[i]), 2)
+		end
+	end
+	if opts ~= nil then
+		if type(opts) ~= "table" then
+			error("lesh.run: options must be a table, not " .. type(opts), 2)
+		end
+		for k, v in next, opts do
+			local want = run_options[k]
+			if want == nil then
+				local file, line = caller(1)
+				unknown(file, line, "lesh.run option", k, run_option_names)
+			elseif type(v) ~= want then
+				error("lesh.run: option " .. k .. " must be a " .. want .. ", not " .. type(v), 2)
+			end
+		end
+		if opts.env ~= nil then
+			for k, v in next, opts.env do
+				local t = type(v)
+				if type(k) ~= "string" or (t ~= "string" and t ~= "number" and v ~= false) then
+					error("lesh.run: env entries must be name = string | number | false", 2)
+				end
+			end
+		end
+	end
+	local result, err = api.run(argv, opts)
+	return result, err
+end
+
+return {
+	api = api, opt = opt, var = var, env = env, alias = alias,
+	keys = keys, actions = actions, keymaps = keymaps, keymap = keymap, action = action,
+	theme = theme, run = run,
+}

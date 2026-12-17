@@ -19,6 +19,10 @@ namespace {
 // in a switch would hide that.
 constexpr char kind_codepoint = 1;
 constexpr char kind_named = 2;
+// A key CLASS (#259): `any_digit`, `any_letter`. Only ever the LAST record of a
+// bound sequence, and never a key a terminal sends - a candidate is matched
+// against it by rewriting its last record, after the exact lookup missed.
+constexpr char kind_class = 3;
 
 constexpr unsigned char modifier_shift = 1u;
 constexpr unsigned char modifier_alt = 2u;
@@ -102,6 +106,16 @@ constexpr std::array<named_spelling, 24> named_spellings{{
 	// event.h's `backspace` is the named key a terminal that sends BS rather
 	// than DEL produces. The DEL spelling below is the ordinary one.
 	{"BSKey", named_key::backspace},
+}};
+
+// The two key classes (#259), as notation: `<AnyDigit>`, `<A-AnyLetter>`.
+struct class_spelling {
+	std::string_view text;
+	std::uint32_t value;
+};
+constexpr std::array<class_spelling, 2> class_spellings{{
+	{"AnyDigit", key_class_any_digit},
+	{"AnyLetter", key_class_any_letter},
 }};
 
 struct codepoint_spelling {
@@ -248,6 +262,15 @@ void encode_utf8(char32_t codepoint, std::string& out) {
 	if (body.empty())
 		return false;
 
+	for (const class_spelling& one : class_spellings) {
+		if (!same_name(one.text, body))
+			continue;
+		if (modifiers.ctrl || modifiers.shift)
+			return false;
+		encode_key_class(one.value, modifiers, into);
+		return true;
+	}
+
 	for (const named_spelling& one : named_spellings) {
 		if (!same_name(one.text, body))
 			continue;
@@ -318,6 +341,25 @@ void encode_key(const key_event& key, std::string& into) {
 	into.push_back(static_cast<char>(value & 0xFF));
 }
 
+void encode_key_class(std::uint32_t which, const key_modifiers& modifiers, std::string& into) {
+	into.push_back(kind_class);
+	into.push_back(static_cast<char>(modifier_bits(modifiers)));
+	into.push_back(0);
+	into.push_back(0);
+	into.push_back(static_cast<char>((which >> 8) & 0xFF));
+	into.push_back(static_cast<char>(which & 0xFF));
+}
+
+std::uint32_t key_class_of(const key_event& key) noexcept {
+	if (key.named)
+		return 0;
+	if (key.codepoint >= U'0' && key.codepoint <= U'9')
+		return key_class_any_digit;
+	if (is_ascii_letter(key.codepoint))
+		return key_class_any_letter;
+	return 0;
+}
+
 std::string encode_key(const key_event& key) {
 	std::string out;
 	encode_key(key, out);
@@ -375,7 +417,20 @@ std::string render_key_notation(std::string_view encoded) {
 	std::string out;
 	std::size_t at = 0;
 	key_event key;
-	while (decode_key(encoded, at, key)) {
+	for (;;) {
+		if (at + encoded_key_size <= encoded.size() && encoded[at] == kind_class) {
+			const auto which = static_cast<std::uint32_t>(
+				(static_cast<unsigned char>(encoded[at + 4]) << 8)
+				| static_cast<unsigned char>(encoded[at + 5]));
+			const key_modifiers mods = modifiers_of(static_cast<unsigned char>(encoded[at + 1]));
+			out += mods.alt ? "<A-" : "<";
+			out += which == key_class_any_digit ? "AnyDigit" : "AnyLetter";
+			out.push_back('>');
+			at += encoded_key_size;
+			continue;
+		}
+		if (!decode_key(encoded, at, key))
+			break;
 		std::string body;
 		if (key.named) {
 			for (const named_spelling& one : named_spellings) {
@@ -472,6 +527,8 @@ void keymap::bind(std::string_view keys, std::string_view action) {
 	}
 	if (action.empty())
 		return;
+	if (keys.size() >= encoded_key_size && keys[keys.size() - encoded_key_size] == kind_class)
+		has_classes = true;
 	_entries.insert(at, entry{std::string(keys), std::string(action)});
 }
 
@@ -536,6 +593,13 @@ bool keymap_registry::erase(std::string_view name) {
 		return false;
 	_maps.erase(at);
 	return true;
+}
+
+std::string_view keymap_registry::name_at(std::size_t index) const noexcept {
+	for (const auto& [name, unused] : _maps)
+		if (index-- == 0)
+			return name;
+	return {};
 }
 
 void keymap_registry::names(std::vector<std::string>& into) const {
@@ -962,6 +1026,7 @@ void keymap_registry::install_defaults() {
 // ---------------------------------------------------------------------------
 
 editing_context::editing_context() {
+	_actions.keymaps = &_keymaps;
 	register_builtin_actions(_actions);
 	// The vi repertoire, registered through the same ABI and by the same rule
 	// (#119). Its context is a member above, which is what gives the userdata
@@ -1006,20 +1071,61 @@ namespace {
 // differ in exactly one thing: whether a longer binding may still arrive.
 struct found {
 	const std::string* exact = nullptr;
+	const std::string* by_class = nullptr;
 	const std::string* fallback = nullptr;
 	bool prefix = false;
 	bool floored = true;
 };
 
+// The candidate with its last key rewritten as that key's class, into `room`;
+// empty when the last key has no class or the candidate is too long to copy.
+// On the stack, so a keystroke builds it without the heap.
+constexpr std::size_t class_room = encoded_key_size * 8;
+
+std::string_view class_candidate(std::string_view candidate, char (&room)[class_room]) {
+	if (candidate.size() < encoded_key_size || candidate.size() > class_room)
+		return {};
+	std::size_t at = candidate.size() - encoded_key_size;
+	key_event last;
+	if (!decode_key(candidate, at, last))
+		return {};
+	const std::uint32_t which = key_class_of(last);
+	if (which == 0 || last.modifiers.ctrl || last.modifiers.shift)
+		return {};
+	const std::size_t head = candidate.size() - encoded_key_size;
+	std::copy(candidate.begin(), candidate.begin() + static_cast<std::ptrdiff_t>(head), room);
+	char* const tail = room + head;
+	tail[0] = kind_class;
+	tail[1] = static_cast<char>(modifier_bits(last.modifiers));
+	tail[2] = 0;
+	tail[3] = 0;
+	tail[4] = static_cast<char>((which >> 8) & 0xFF);
+	tail[5] = static_cast<char>(which & 0xFF);
+	return {room, candidate.size()};
+}
+
 found walk_stack(const keymap_registry& maps, const keymap_stack& stack,
                  std::string_view candidate) {
 	found seen;
+	char room[class_room];
+	std::string_view classed;
+	bool classed_built = false;
 	for (std::size_t depth = stack.layers.size(); depth-- > 0;) {
 		const keymap* map = maps.find(stack.layers[depth]);
 		if (map == nullptr)
 			continue;   // a stack naming a keymap `bind` deleted: skipped, not fatal
 		if (seen.exact == nullptr)
 			seen.exact = map->action_for(candidate);
+		// A CLASS ENTRY (#259) answers only where no exact one did, and costs a
+		// keymap that has none one flag test.
+		if (seen.exact == nullptr && seen.by_class == nullptr && map->has_classes) {
+			if (!classed_built) {
+				classed = class_candidate(candidate, room);
+				classed_built = true;
+			}
+			if (!classed.empty())
+				seen.by_class = map->action_for(classed);
+		}
 		if (!seen.prefix)
 			seen.prefix = map->has_longer(candidate);
 		if (seen.fallback == nullptr && !map->default_action.empty())
@@ -1046,6 +1152,8 @@ found walk_stack(const keymap_registry& maps, const keymap_stack& stack,
 resolution settle(const found& seen, std::string_view candidate, bool printable) {
 	if (seen.exact != nullptr)
 		return resolution{resolution::kind::dispatch, *seen.exact};
+	if (seen.by_class != nullptr)
+		return resolution{resolution::kind::dispatch, *seen.by_class};
 	if (candidate.size() != encoded_key_size)
 		return resolution{};
 	if (seen.fallback != nullptr)
