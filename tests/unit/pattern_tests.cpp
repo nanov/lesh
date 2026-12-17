@@ -398,6 +398,42 @@ TEST(Pattern, ABracketExpressionCannotSpanAPathComponent) {
 	EXPECT_EQ(out[0], word);
 }
 
+TEST(Pattern, ATrailingSlashSelectsOnlyDirectories) {
+	// `*/` names directories, so every match is checked for being one: a symlink
+	// to a directory stays, while a regular file, a symlink to one and a dangling
+	// symlink go. The last named component before the slash has no later opendir
+	// to drop it, and readdir reports every symlink as DT_LNK whatever it points
+	// at. bash, dash and zsh all print `d/ ld/` here.
+	lesh::testing::temp_path scratch;
+	{
+		std::ofstream touch(scratch.file("f"));
+		ASSERT_TRUE(touch.good());
+	}
+	ASSERT_EQ(::mkdir(scratch.file("d").c_str(), 0755), 0);
+	ASSERT_EQ(::symlink("f", scratch.file("lf").c_str()), 0);
+	ASSERT_EQ(::symlink("d", scratch.file("ld").c_str()), 0);
+	ASSERT_EQ(::symlink("nowhere", scratch.file("dang").c_str()), 0);
+
+	lesh::buffer_pool pool{1024 * 32};
+	lesh::arena_blocks blocks{pool};
+	{
+		lesh::arena_array<std::string_view> out{pool, 8};
+		EXPECT_TRUE(expand_pathnames(blocks, scratch.file("*/"), out));
+		ASSERT_EQ(out.size(), 2u);
+		EXPECT_EQ(out[0], scratch.file("d/"));
+		EXPECT_EQ(out[1], scratch.file("ld/"));
+	}
+	{
+		// A literal component before the slash is confirmed the same way: `*/f/`
+		// names no directory anywhere here, so the word stands for itself.
+		lesh::arena_array<std::string_view> out{pool, 8};
+		const std::string word = scratch.file("*/f/");
+		EXPECT_TRUE(expand_pathnames(blocks, word, out));
+		ASSERT_EQ(out.size(), 1u);
+		EXPECT_EQ(out[0], word);
+	}
+}
+
 // --- characters, not bytes (#238) --------------------------------------------
 //
 // lesh reads text as UTF-8 whatever the locale (#235), and a character here is

@@ -69,6 +69,21 @@ constexpr bool is_unterminated_substitution(token_error error) noexcept {
 	return false;
 }
 
+// True for a name `${x=...}` may assign to: a variable, and nothing else. A
+// positional or special parameter is not assignable, which is a diagnostic rather
+// than a silent substitution.
+bool is_assignable_name(std::string_view name) noexcept {
+	if (name.empty() || !lesh::string_utils::is_valid_var_name_first_char(
+	                        static_cast<unsigned char>(name[0])))
+		return false;
+	for (const char c : name.substr(1)) {
+		if (!lesh::string_utils::is_valid_var_name_non_first_char(
+		        static_cast<unsigned char>(c)))
+			return false;
+	}
+	return true;
+}
+
 // True for a name the LENGTH form can be taken of: a variable name, `*`, `@`, or
 // a positional number. What decides whether `${#...}` is a length at all.
 //
@@ -96,44 +111,14 @@ bool is_length_target(std::string_view name) noexcept {
 		all_digits = all_digits && c >= '0' && c <= '9';
 	if (all_digits)
 		return true;
-	if (!lesh::string_utils::is_valid_var_name_first_char(
-	        static_cast<unsigned char>(name[0])))
-		return false;
-	for (const char c : name.substr(1)) {
-		if (!lesh::string_utils::is_valid_var_name_non_first_char(
-		        static_cast<unsigned char>(c)))
-			return false;
-	}
-	return true;
-}
-
-// True for a name `${x=...}` may assign to: a variable, and nothing else. A
-// positional or special parameter is not assignable, which is a diagnostic rather
-// than a silent substitution.
-bool is_assignable_name(std::string_view name) noexcept {
-	if (name.empty() || !lesh::string_utils::is_valid_var_name_first_char(
-	                        static_cast<unsigned char>(name[0])))
-		return false;
-	for (const char c : name.substr(1)) {
-		if (!lesh::string_utils::is_valid_var_name_non_first_char(
-		        static_cast<unsigned char>(c)))
-			return false;
-	}
-	return true;
-}
-
-// Past any line continuations at `at`.
-constexpr size_t past_continuations(std::string_view text, size_t at) noexcept {
-	while (at + 1 < text.size() && text[at] == '\\' && text[at + 1] == '\n')
-		at += 2;
-	return at;
+	return is_assignable_name(name);
 }
 
 // The body of a parameter segment: what sits between `${` and `}`, or after `$`.
 std::string_view parameter_body(std::string_view segment) noexcept {
 	// Past the line continuations after the `$`, which POSIX removed before the
 	// input was tokenised: `$\<newline>{f}` is `${f}`.
-	const size_t at = past_continuations(segment, 1);
+	const size_t at = syntax::past_continuations(segment, 1);
 	if (at < segment.size() && segment[at] == '{') {
 		const size_t close = segment.rfind('}');
 		if (close == std::string_view::npos || close < at + 1)

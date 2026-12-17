@@ -1272,10 +1272,7 @@ private:
 			// The delimiter is compared with quote removal applied on the fly - see
 			// here_doc_delimiter_matches. `raw` is the word exactly as it was typed.
 
-			node& n = const_cast<node&>(_tree[pending.node]);
-			const bool strip = n.error == parse_error::none && _strip_tabs_for.size() > 0
-			                   ? false : false;
-			(void)strip;
+			const node& n = _tree[pending.node];
 
 			const uint32_t body_start = at;
 			uint32_t body_end = at;
@@ -1696,7 +1693,6 @@ private:
 	bool _plain_word_position = false;
 	size_t _alias_depth = 0;
 	static constexpr int kMaxAliasDepth = 16;
-	std::vector<uint32_t> _strip_tabs_for;
 	uint32_t _index = 0;
 	uint32_t _input_cursor = 0;
 	// Parsing a command substitution's interior rather than the input itself. What

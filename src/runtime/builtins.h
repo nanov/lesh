@@ -231,7 +231,7 @@ constexpr std::array<builtin_descriptor, 33> kBuiltinRegistry = {{
 	// key is bound to with `bind -x`. Reported by name for `bind`'s reason, and
 	// described by its synopsis because its verbs are operands, not options.
 	{"leshper", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "leshper accept-line|reset-prompt|import atuin [path]"},
+	 "leshper accept-line|reset-prompt|import atuin|zoxide [path]"},
 	{"pwd", builtin_kind::regular, builtin_home::table, builtin_report::pathname},
 	// `prompt` is `bind` one console over (#157): the rc surface for the prompt
 	// engine, where `bind` is the rc surface for the keymap registry. Reported by

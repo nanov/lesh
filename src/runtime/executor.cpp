@@ -10,7 +10,6 @@
 #include "syntax/parser.h"
 
 #include <cerrno>
-#include <climits>
 #include <fcntl.h>
 #include <csignal>
 #include <cstdio>
@@ -475,8 +474,16 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 		return false;
 	}
 	if (opened != fd) {
-		dup2(opened, fd);
+		// dup2 can still refuse `fd` - one past what the system allows - and the
+		// redirection has not happened then: carrying on would run the command
+		// with its output going wherever the fd already pointed.
+		const bool moved = dup2(opened, fd) != -1;
+		const int error = errno;
 		close(opened);
+		if (!moved) {
+			report("%d: %s", fd, std::strerror(error));
+			return false;
+		}
 	}
 	return true;
 }
@@ -506,9 +513,7 @@ std::string_view tree_walking_executor::joined_text(std::string_view text,
 	return {block, written};
 }
 
-// Applies every redirection on a command, LEFT TO RIGHT. The order is
-// observable: `>a >b` leaves the fd pointing at b while creating both files.
-// Feeds a here-document body to stdin.
+// Feeds a here-document body to its fd - stdin unless one was written.
 //
 // Written into a pipe rather than a temporary file: no filesystem, no cleanup,
 // and no window where a signal leaves a stray file behind. The cost is the pipe
@@ -604,6 +609,14 @@ bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
 	} else {
 		std::fflush(nullptr);
 		const pid_t writer = fork();
+		if (writer == -1) {
+			// No writer means no body: the command would read an empty document
+			// and carry on as if it had been given one.
+			report("fork: %s", std::strerror(errno));
+			close(pipe_fds[0]);
+			close(pipe_fds[1]);
+			return false;
+		}
 		if (writer == 0) {
 			place_in_group(0, 0);
 			close(pipe_fds[0]);
@@ -624,12 +637,19 @@ bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
 	// descriptors and `fd` is free whenever it was closed. Closing it then would
 	// throw away the body.
 	if (pipe_fds[0] != fd) {
-		dup2(pipe_fds[0], fd);
+		const bool moved = dup2(pipe_fds[0], fd) != -1;
+		const int error = errno;
 		close(pipe_fds[0]);
+		if (!moved) {
+			report("%d: %s", fd, std::strerror(error));
+			return false;
+		}
 	}
 	return true;
 }
 
+// Applies every redirection on a command, LEFT TO RIGHT. The order is
+// observable: `>a >b` leaves the fd pointing at b while creating both files.
 bool tree_walking_executor::apply_redirections(const tree& t, node_index command,
                                                arena_array<saved_fd>* restore) {
 	const node& self = t[command];
@@ -1963,8 +1983,10 @@ int tree_walking_executor::run_subshell(const tree& t, node_index n) {
 	// that for free: the child mutates its own copy of shell state.
 	std::fflush(nullptr);
 	const pid_t pid = fork();
-	if (pid == -1)
+	if (pid == -1) {
+		report("fork: %s", std::strerror(errno));
 		return 1;
+	}
 	if (pid == 0) {
 		place_in_group(0, 0);
 		// POSIX: a subshell resets traps to default, except those set to ignore.

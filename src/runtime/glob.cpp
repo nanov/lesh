@@ -140,8 +140,15 @@ bool expand_pathnames(arena_blocks& blocks, std::string_view pattern,
 	}
 
 	// A trailing slash is part of the word: `*/` selects directories and keeps the
-	// slash, which is how `for d in */` is written.
+	// slash, which is how `for d in */` is written. SELECTS: the component before
+	// the slash was never a non-last one with a later opendir to drop it, and
+	// readdir's DT_LNK says nothing about the target, so each survivor is checked
+	// here with stat - following the link, since one to a directory qualifies.
 	if (!pattern.empty() && pattern.back() == '/') {
+		std::erase_if(current, [](const std::string& path) {
+			struct stat st;
+			return ::stat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode);
+		});
 		for (auto& path : current)
 			if (path.empty() || path.back() != '/')
 				path += '/';

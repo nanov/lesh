@@ -3,7 +3,6 @@
 #include "substrate/char_utils.h"
 #include "substrate/numeric.h"
 
-#include <string>
 
 namespace lesh::runtime {
 

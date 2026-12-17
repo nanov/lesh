@@ -3,9 +3,9 @@
 #include "runtime/diagnostic.h"
 #include "runtime/option_word.h"
 #include "substrate/args.h"
+#include "substrate/char_utils.h"
 #include "substrate/numeric.h"
 
-#include <cctype>
 #include <cerrno>
 #include <cstdint>
 #include <csignal>
@@ -15,10 +15,8 @@
 #include <limits>
 #include <span>
 #include <string>
-#include <tuple>
 #include <string_view>
 #include <utility>
-#include <vector>
 #include <vector>
 #include <algorithm>
 #include <sys/stat.h>
@@ -1869,10 +1867,10 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 bool is_name(std::string_view text) {
 	if (text.empty())
 		return false;
-	if (!(std::isalpha(static_cast<unsigned char>(text[0])) || text[0] == '_'))
+	if (!lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(text[0])))
 		return false;
 	for (const char c : text.substr(1))
-		if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_')
+		if (!lesh::string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c)))
 			return false;
 	return true;
 }
