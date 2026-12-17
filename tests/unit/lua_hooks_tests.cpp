@@ -359,6 +359,97 @@ TEST_F(LuaPrompt, AnOmittedContinuationIsLeftAlone) {
 	EXPECT_EQ(continuation(), "b");
 }
 
+// --- the scratch stack's contract (#284) ----------------------------------------------
+
+TEST_F(LuaPrompt, AHandleUsedAfterSetRaisesAtTheUsersLine) {
+	EXPECT_FALSE(run("local P = lesh.prompt\n"
+	                 "local lit = P.literal('x')\n"
+	                 "P.set(P(lit))\n"
+	                 "P.set(P(lit))"));
+	EXPECT_NE(lua.last_error().find("t:4: lesh.prompt: prompt value used after P.set; build it again"),
+	          std::string::npos)
+		<< lua.last_error();
+	EXPECT_EQ(render(), "x");
+	EXPECT_FALSE(run("local P = lesh.prompt\n"
+	                 "local p = P('y')\n"
+	                 "P.set(p)\n"
+	                 "P.set(p)"));
+	EXPECT_NE(lua.last_error().find("t:4: lesh.prompt.set: prompt value used after P.set"), std::string::npos)
+		<< lua.last_error();
+	EXPECT_EQ(render(), "y");
+}
+
+TEST_F(LuaPrompt, AConstructorsErrorNamesTheUsersLine) {
+	const struct {
+		const char* code;
+		const char* message;
+	} cases[] = {
+		{"\nlesh.prompt.path('not a style')", "t:2: lesh.prompt.path: not a style"},
+		{"\nlesh.prompt.path(nil, 5)", "t:2: lesh.prompt.path: options must be a table"},
+		{"\nlesh.prompt.path(nil, { type = 1 })", "t:2: lesh.prompt.path: option type must be a string"},
+		{"\nlesh.prompt.literal('x', {})", "t:2: lesh.prompt.literal: a style must be"},
+		{"\nlesh.prompt.group()", "t:2: lesh.prompt.group: needs at least one segment"},
+		{"\nlesh.prompt('a', lesh.styles.red)", "t:2: lesh.prompt: argument 2 is not a segment (a number)"},
+		{"\nlesh.prompt.group(lesh.prompt('a'))", "t:2: lesh.prompt.group: argument 1 is not a segment (a prompt)"},
+		{"\nlesh.prompt.set(lesh.prompt.git())", "t:2: lesh.prompt.set: expected lesh.prompt(...) or a template string, not a segment"},
+	};
+	for (const auto& c : cases) {
+		EXPECT_FALSE(run(c.code)) << c.code;
+		EXPECT_NE(lua.last_error().find(c.message), std::string::npos) << c.code << ": " << lua.last_error();
+	}
+}
+
+TEST_F(LuaPrompt, LeavesNeverExpire) {
+	ASSERT_TRUE(run("local P = lesh.prompt\n"
+	                "local m = P.module('word', function() return 'w' end)()\n"
+	                "P.set(P(m))\n"
+	                "P.set(P(m, P.space, m))"))
+		<< lua.last_error();
+	EXPECT_EQ(render(), "w w");
+}
+
+TEST_F(LuaPrompt, ASetReleasesOnlyItsOwnRecords) {
+	// LIFO: `kept` was built first, below the records the first set reads, so
+	// that set leaves it standing and a later set can still use it.
+	ASSERT_TRUE(run("local P = lesh.prompt\n"
+	                "local kept = P('kept', P.literal('!'))\n"
+	                "P.set(P('a'), P('b'))\n"
+	                "assert(lesh.prompt.set(kept))"))
+		<< lua.last_error();
+	EXPECT_EQ(render(), "kept!");
+	EXPECT_EQ(continuation(), "b");
+}
+
+TEST_F(LuaPrompt, ABuildBelongsToOneCoroutine) {
+	ASSERT_TRUE(run("local P = lesh.prompt\n"
+	                "local open = P.literal('x')\n"
+	                "local ok, err = coroutine.resume(coroutine.create(function() return P('y') end))\n"
+	                "assert(not ok and err:find('being built in another coroutine'), err)\n"
+	                "P.set(P(open))"))
+		<< lua.last_error();
+	EXPECT_EQ(render(), "x");
+	// Released, the stack belongs to whoever builds next.
+	ASSERT_TRUE(run("local P = lesh.prompt\n"
+	                "local co = coroutine.create(function() P.set(P('z')) end)\n"
+	                "assert(coroutine.resume(co))"))
+		<< lua.last_error();
+	EXPECT_EQ(render(), "z");
+}
+
+TEST_F(LuaPrompt, ModuleOptionsAndCharSlotsReachTheEngine) {
+	// A module given options is a record rather than a leaf; its slots and a
+	// char's two texts render as the template's do.
+	ASSERT_TRUE(run("lesh.prompt.module('word', function(ctx) return ctx.arg end)\n"
+	                "lesh.prompt.set('{word::T:<:>} {char::% #}')"))
+		<< lua.last_error();
+	const std::string templated = render();
+	EXPECT_EQ(templated, "<T> %");
+	ASSERT_TRUE(run("local P = lesh.prompt\n"
+	                "P.set(P(P.word(nil, { type = 'T', prefix = '<', postfix = '>' }), ' ', P.char('%', '#')))"))
+		<< lua.last_error();
+	EXPECT_EQ(render(), templated);
+}
+
 TEST_F(LuaPrompt, ThemeSetTakesStyleValues) {
 	ASSERT_TRUE(run("local S = lesh.styles\n"
 	                "lesh.theme.set('command', S(S.cyan, S.bold))\n"

@@ -3,6 +3,7 @@
 
     python3 tools/lua_vs_rc_bench.py                    # 180 and 1,800 lines, 200 runs
     python3 tools/lua_vs_rc_bench.py --lines 600 --runs 100
+    python3 tools/lua_vs_rc_bench.py --prompt           # the prompt set 1,000 times (#284)
     python3 tools/lua_vs_rc_bench.py --lesh build/debug/lesh   # not for numbers
 
 For each size it writes three homes:
@@ -66,6 +67,56 @@ def generate(root, lines):
     write(f"{root}/lua/home/.config/lesh/init.lua", "\n".join(lua) + "\n")
     os.makedirs(f"{root}/none/home", exist_ok=True)
     return len(rc), len(lua)
+
+
+# --prompt (#284): the README's prompt set N times, as a template from the rc
+# file (`prompt` and `prompt -c`, the two surfaces) and as typed values from
+# init.lua (one `P.set` of both).
+PROMPT_MAIN = ("{path:cyan.bold}( {literal:magenta.bold::} {git:magenta.bold})"
+               " {char:blue.bold:» #} ")
+PROMPT_CONTINUATION = "{literal:red::\\\\} "
+PROMPT_LUA = ("P.set(P(P.path(S(S.cyan, S.bold)), P.group(' ', P.literal('\\u{e0a0}', "
+              "S(S.magenta, S.bold)), ' ', P.git(S(S.magenta, S.bold))), ' ', "
+              "P.char('»', '#', S(S.blue, S.bold)), ' '), P(P.literal('\\\\', S.red), ' '))")
+
+
+def generate_prompt(root, sets):
+    """Three homes under `root` that set the same prompt `sets` times."""
+    rc = []
+    for _ in range(sets):
+        rc.append(f"prompt '{PROMPT_MAIN}'")
+        rc.append(f"prompt -c '{PROMPT_CONTINUATION}'")
+    write(f"{root}/rc/home/.leshrc", "\n".join(rc) + "\n")
+    lua = ["local P, S = lesh.prompt, lesh.styles"] + [PROMPT_LUA] * sets
+    write(f"{root}/lua/home/.config/lesh/init.lua", "\n".join(lua) + "\n")
+    os.makedirs(f"{root}/none/home", exist_ok=True)
+    return len(rc), len(lua)
+
+
+def prompt_of(lesh, root, case):
+    """The first prompt a start draws (what follows the editor's ready mark,
+    up to its clear-to-end-of-line), after a continuation line has shown the
+    continuation prompt's backslash."""
+    pid, fd = spawn(lesh, root, case)
+    try:
+        seen = read_until(fd, MARK)
+        if b"\x1b[K" not in seen[seen.index(MARK):]:
+            seen += read_until(fd, b"\x1b[K")
+        drawn = seen[seen.index(MARK) + len(MARK):]
+        os.write(fd, b"if true\r")
+        read_until(fd, b"\\")
+    finally:
+        stop(pid, fd)
+    return drawn
+
+
+def check_prompt(lesh, root):
+    rc, lua = prompt_of(lesh, root, "rc"), prompt_of(lesh, root, "lua")
+    if rc != lua:
+        print(f"  rc  draws {rc!r}\n  lua draws {lua!r}", file=sys.stderr)
+        raise SystemExit("rc and init.lua draw different prompts")
+    if "\ue0a0".encode() not in rc:
+        raise SystemExit(f"the prompt drawn is not the one set: {rc!r}")
 
 
 def environment(root, case):
@@ -183,6 +234,9 @@ def main():
     parser.add_argument("--lines", type=int, nargs="+", default=[180, 1800])
     parser.add_argument("--runs", type=int, default=200)
     parser.add_argument("--keep", help="write the homes here and keep them")
+    parser.add_argument("--prompt", type=int, nargs="?", const=1000, metavar="SETS",
+                        help="time setting the README's prompt SETS times (default 1,000): "
+                             "`prompt` in .leshrc against `P.set` in init.lua (#284)")
     args = parser.parse_args()
 
     lesh = os.path.abspath(args.lesh)
@@ -194,6 +248,22 @@ def main():
 
     base = args.keep or tempfile.mkdtemp(prefix="lesh-lua-vs-rc-")
     try:
+        if args.prompt:
+            root = os.path.join(base, "prompt")
+            shutil.rmtree(root, ignore_errors=True)
+            rc_lines, lua_lines = generate_prompt(root, args.prompt)
+            check_prompt(lesh, root)
+            samples = measure(lesh, root, args.runs)
+            none = statistics.median(samples["none"])
+            print(f"\n{args.prompt} prompt sets (.leshrc {rc_lines} lines, init.lua {lua_lines}), "
+                  f"{args.runs} interleaved starts each; prompts checked identical")
+            print(f"{'case':6} {'median ms':>10} {'p10':>8} {'p90':>8} {'vs none':>9} {'ns/set':>9}")
+            for case in ["none", "rc", "lua"]:
+                xs = samples[case]
+                m = statistics.median(xs)
+                print(f"{case:6} {m:10.2f} {quantile(xs, .1):8.2f} {quantile(xs, .9):8.2f} "
+                      f"{m - none:+9.2f} {(m - none) * 1e6 / args.prompt:9.0f}")
+            return
         for lines in args.lines:
             root = os.path.join(base, f"{lines}")
             shutil.rmtree(root, ignore_errors=True)

@@ -947,12 +947,15 @@ local styles_methods = {
 }
 
 local styles = setmetatable({}, {
-	__index = function(_, name)
+	__index = function(t, name)
 		local v = styles_base[name] or styles_methods[name]
 		if v == nil then
 			local file, line = caller(1)
 			unknown(file, line, "style", tostring(name), style_names)
+			return nil
 		end
+		-- Kept on the table, so a second `S.cyan` is a plain lookup (#284).
+		rawset(t, name, v)
 		return v
 	end,
 	__call = function(_, ...)
@@ -1001,42 +1004,174 @@ style_to_spec = function(id)
 	return style_spec(id)
 end
 
--- --- lesh.prompt (#260) -------------------------------------------------------------
+-- --- lesh.prompt (#260, #284) ---------------------------------------------------------
 --
--- A PROMPT IS A TYPED VALUE. Each constructor returns one segment table - a
--- module's name, its pen as three numbers, its slots - and `P(...)` one list of
--- them: one table per segment, one per prompt, nothing else. `P.set` hands the
--- lists to the engine in ONE crossing, which builds them through the same
--- builder a template reaches: no string is written and re-parsed. A string
--- argument to `P.set` is the `prompt` builtin's template language; a string
--- inside `P(...)` or `P.group(...)` is plain text.
+-- A PROMPT IS A TYPED VALUE, AND NO VALUE IS A TABLE (#284). `P.set` builds
+-- the engine's program through the same builder a template reaches, in one
+-- crossing; nothing before it calls C or allocates once warm.
+--
+-- LEAVES ARE NUMBERS. `P.path(style)`, `P.git(style)`, any module by name and a
+-- Lua module's constructor answer LEAF + module code * 2^24 + style id, worked
+-- out here; a plain string (and `P.text(s)`, and `P.space`) is itself, a
+-- literal. A leaf never touches the stack and never expires.
+--
+-- AGGREGATES ARE RECORDS ON THE SCRATCH STACK. `P.literal`, `P.char`, `P.env`,
+-- a module given options, `P.group(...)` and `P(...)` write one record to
+-- `stack` and answer a HANDLE: HANDLE + generation * 2^24 + the record's
+-- position. A record is `kind, generation` then its fields: LITERAL style,
+-- text; CHAR style, normal, root; MODULE code, style, type, prefix, postfix
+-- (absent fields `false`, seven slots in all); GROUP and PROMPT n and n
+-- children (leaves, handles or strings). Lua evaluates arguments before the
+-- call, so a parent's children are always below it.
+--
+-- THE SCRATCH STACK'S CONTRACT (ADR-0013). One array, made once, shared by
+-- every builder API and never replaced; it grows only past its high-water
+-- mark. (1) LIFO: a consumer resets the top to where ITS OWN records began,
+-- never to 0, and bumps the generation. (2) A handle whose records were
+-- released raises "prompt value used after P.set; build it again" at the
+-- user's line, never renders something else. (3) One owner coroutine: a build
+-- opened in one coroutine and continued from another raises.
 
-local SEGMENT, PROMPT = {}, {}
+local floor, running = math.floor, coroutine.running
+local FIELD, TAG = 0x1000000, 0x1000000000000  -- 2^24, 2^48
+local LEAF, HANDLE = TAG, 2 * TAG
+local LITERAL, CHAR, MODULE, GROUP, PROMPT = -1, -2, -3, -4, -5
+local STALE = "prompt value used after P.set; build it again"
+
+-- Module names by code, for `P.set` to resolve a leaf; codes by name.
+local module_names, module_codes = {}, {}
+local function module_code(name)
+	local code = module_codes[name]
+	if code == nil then
+		code = #module_names + 1
+		module_names[code] = name
+		module_codes[name] = code
+	end
+	return code
+end
+
+local stack, top, generation, owner = nil, 0, 0, nil
+
+local function new_stack()
+	local ok, new = pcall(require, "table.new")
+	if ok and type(new) == "function" then
+		return new(64, 0)
+	end
+	local t = {}
+	for i = 1, 64 do
+		t[i] = false
+	end
+	return t
+end
+
+-- Opens or continues a build: the stack exists and this coroutine owns it.
+-- Inlined into both pushers as `if top == 0 then ... elseif running() ~= owner`.
+local function open_stack()
+	if stack == nil then
+		stack = new_stack()
+	end
+	owner = running()
+end
+
+local function other_coroutine(who)
+	-- other_coroutine (1), pusher (2), constructor (3), user (4)
+	error(who .. ": a prompt value is being built in another coroutine", 4)
+end
+
+-- The position of a live handle's record, or nil once it was released.
+local function record_of(h)
+	local base = h % FIELD
+	if base < 1 or base > top or stack[base + 1] ~= floor(h / FIELD) % FIELD then
+		return nil
+	end
+	local kind = stack[base]
+	if type(kind) ~= "number" or kind >= 0 then
+		return nil
+	end
+	return base
+end
+
+-- Why child `i` is refused; the cold half of push_list's check.
+local function bad_child(who, i, c)
+	-- bad_child (1), push_list (2), constructor (3), user (4)
+	if type(c) == "number" and floor(c / TAG) == 2 then
+		if record_of(c) == nil then
+			error(who .. ": " .. STALE, 4)
+		end
+		error(who .. ": argument " .. i .. " is not a segment (a prompt)", 4)
+	end
+	error(who .. ": argument " .. i .. " is not a segment (a " .. type(c) .. ")", 4)
+end
+
+-- The two pushers are called as `local h = push_...(...); return h`, never as
+-- a tail call: a tail call drops the constructor's frame, and the error levels
+-- below, counted from it, would name the wrong line.
+
+-- GROUP or PROMPT: n, then the children, as varargs - no table. Up to eight
+-- children land in one multiple assignment (the slots past `n` get nil, above
+-- the top); `select` copies the rest. Then each is checked where it lies: a
+-- string or a leaf passes, a handle must be live and not a whole prompt.
+local function push_list(kind, who, ...)
+	if top == 0 then
+		open_stack()
+	elseif running() ~= owner then
+		other_coroutine(who)
+	end
+	local n = select("#", ...)
+	local base = top + 1
+	local s = stack
+	s[base + 3], s[base + 4], s[base + 5], s[base + 6], s[base + 7], s[base + 8], s[base + 9],
+		s[base + 10] = ...
+	for i = 9, n do
+		s[base + 2 + i] = (select(i, ...))
+	end
+	for i = 1, n do
+		local c = s[base + 2 + i]
+		if type(c) ~= "string" then
+			if type(c) ~= "number" then
+				bad_child(who, i, c)
+			end
+			local tag = floor(c / TAG)
+			if tag ~= 1 then
+				local at = c % FIELD
+				local k = s[at]
+				if tag ~= 2 or at < 1 or at > top or s[at + 1] ~= floor(c / FIELD) % FIELD
+						or type(k) ~= "number" or k >= 0 or k == PROMPT then
+					bad_child(who, i, c)
+				end
+			end
+		end
+	end
+	s[base], s[base + 1], s[base + 2] = kind, generation, n
+	top = base + 2 + n
+	return HANDLE + generation * FIELD + base
+end
+
+-- LITERAL, CHAR or MODULE: seven slots.
+local function push_record(who, kind, a, b, c, d, e)
+	if top == 0 then
+		open_stack()
+	elseif running() ~= owner then
+		other_coroutine(who)
+	end
+	local s = stack
+	local base = top + 1
+	s[base], s[base + 1], s[base + 2] = kind, generation, a
+	s[base + 3], s[base + 4] = b or false, c or false
+	s[base + 5], s[base + 6] = d or false, e or false
+	top = base + 6
+	return HANDLE + generation * FIELD + base
+end
+
 local segment_options = { type = "string", prefix = "string", postfix = "string" }
 local segment_option_names = sorted_keys(segment_options)
 
--- ONE TABLE, SIZED ONCE: every field a segment can carry is named in the
--- constructor, so the table is made with room for all of them and an option
--- set after never grows it. Two blocks (the table and its hash part).
-local function segment(module, style, who, level, type_slot, prefix)
-	local id = style == nil and NONE or check_style(style, who, level + 1)
-	return setmetatable({
-		module = module, fg = style_fg[id], bg = style_bg[id], attrs = style_attrs[id],
-		type = type_slot, prefix = prefix, postfix = nil,
-	}, SEGMENT)
-end
-
-local function text_segment(text)
-	return segment("literal", nil, nil, 0, nil, text)
-end
-
-local function apply_options(seg, opts, who)
-	if opts == nil then
-		return seg
-	end
+-- `{ type, prefix, postfix }` as three values; called by a constructor.
+local function read_options(opts, who)
 	if type(opts) ~= "table" then
 		error(who .. ": options must be a table, not " .. type(opts), 3)
 	end
+	local slot, prefix, postfix
 	for k, v in next, opts do
 		local want = segment_options[k]
 		if want == nil then
@@ -1044,26 +1179,31 @@ local function apply_options(seg, opts, who)
 			unknown(file, line, who .. " option", tostring(k), segment_option_names)
 		elseif type(v) ~= want then
 			error(who .. ": option " .. k .. " must be a " .. want .. ", not " .. type(v), 3)
+		elseif k == "type" then
+			slot = v
+		elseif k == "prefix" then
+			prefix = v
 		else
-			seg[k] = v
+			postfix = v
 		end
 	end
-	return seg
+	return slot, prefix, postfix
 end
 
--- Segments from varargs, as one list made at its final size: a segment as it
--- is, a string as text.
-local function segments_of(who, ...)
-	local list = { ... }
-	for i = 1, select("#", ...) do
-		local s = list[i]
-		if type(s) == "string" then
-			list[i] = text_segment(s)
-		elseif getmetatable(s) ~= SEGMENT then
-			error(who .. ": argument " .. i .. " is not a segment (a " .. type(s) .. ")", 3)
+-- `P.path(style, opts)` and every other module by name: a leaf, or a MODULE
+-- record when it has options.
+local function module_constructor(name)
+	local code = module_code(name)
+	local who = "lesh.prompt." .. name
+	return function(style, opts)
+		local id = style == nil and NONE or check_style(style, who, 2)
+		if opts == nil then
+			return LEAF + code * FIELD + id
 		end
+		local slot, prefix, postfix = read_options(opts, who)
+		local h = push_record(who, MODULE, code, id, slot, prefix, postfix)
+		return h
 	end
-	return list
 end
 
 local function check_char_text(t)
@@ -1078,49 +1218,93 @@ local function check_text(text, who)
 	end
 end
 
+local ENV = module_code("env")
+
 local prompt_constructors = {
 	text = function(text)
 		check_text(text, "lesh.prompt.text")
-		return text_segment(text)
+		return text
 	end,
 	literal = function(text, style)
 		check_text(text, "lesh.prompt.literal")
-		return segment("literal", style, "lesh.prompt.literal", 2, nil, text)
+		local id = style == nil and NONE or check_style(style, "lesh.prompt.literal", 2)
+		local h = push_record("lesh.prompt.literal", LITERAL, id, text)
+		return h
 	end,
 	-- The prompt character: `normal` for a user, `root` for uid 0.
 	char = function(normal, root, style)
 		check_char_text(normal)
 		check_char_text(root)
-		local slot = root == nil and (normal or "") or ((normal or "") .. " " .. root)
-		return segment("char", style, "lesh.prompt.char", 2, slot)
+		local id = style == nil and NONE or check_style(style, "lesh.prompt.char", 2)
+		local h = push_record("lesh.prompt.char", CHAR, id, normal, root)
+		return h
 	end,
 	env = function(name, style, opts)
 		if type(name) ~= "string" or not is_name(name) then
 			error("lesh.prompt.env: a variable name, not " .. tostring(name), 2)
 		end
-		local seg = apply_options(segment("env", style, "lesh.prompt.env", 2, name), opts,
-			"lesh.prompt.env")
-		seg.type = name
-		return seg
+		local id = style == nil and NONE or check_style(style, "lesh.prompt.env", 2)
+		local prefix, postfix
+		if opts ~= nil then
+			local _
+			_, prefix, postfix = read_options(opts, "lesh.prompt.env")
+		end
+		local h = push_record("lesh.prompt.env", MODULE, ENV, id, name, prefix, postfix)
+		return h
 	end,
 	group = function(...)
-		return setmetatable(segments_of("lesh.prompt.group", ...), SEGMENT)
+		if select("#", ...) == 0 then
+			error("lesh.prompt.group: needs at least one segment", 2)
+		end
+		local h = push_list(GROUP, "lesh.prompt.group", ...)
+		return h
 	end,
 }
+
+-- `P.set`'s argument: nil, a template, or a live prompt handle.
+local function check_surface(v)
+	if v == nil or type(v) == "string" then
+		return
+	end
+	local what = type(v)
+	if what == "number" then
+		local tag = floor(v / TAG)
+		if tag == 2 then
+			local base = record_of(v)
+			if base == nil then
+				error("lesh.prompt.set: " .. STALE, 3)
+			end
+			if running() ~= owner then
+				error("lesh.prompt.set: a prompt value is being built in another coroutine", 3)
+			end
+			if stack[base] == PROMPT then
+				return
+			end
+			what = "a segment"
+		elseif tag == 1 then
+			what = "a segment"
+		end
+	end
+	error("lesh.prompt.set: expected lesh.prompt(...) or a template string, not " .. what, 3)
+end
 
 local prompt_methods = {
 	MAIN = 0,
 	CONTINUATION = 1,
+	-- One blank: a plain string, so a constant.
+	space = " ",
 	-- `set(main[, continuation])`: prompt values or template strings; nil
-	-- leaves that surface as it is. Both apply, or neither.
+	-- leaves that surface as it is. Both apply, or neither. The one C call of
+	-- a typed prompt; it releases the records it consumed.
 	set = function(main, continuation)
-		for _, v in ipairs{ main or false, continuation or false } do
-			if v ~= false and type(v) ~= "string" and getmetatable(v) ~= PROMPT then
-				error("lesh.prompt.set: expected lesh.prompt(...) or a template string, not "
-					.. type(v), 2)
-			end
+		check_surface(main)
+		check_surface(continuation)
+		local low, surface, why = api.prompt_set(stack or false, module_names, style_fg, style_bg,
+			style_attrs, main, continuation)
+		if low > 0 then
+			top = low - 1
+			generation = (generation + 1) % FIELD
 		end
-		local surface, why = api.prompt_set(main, continuation)
 		if surface == false then
 			return nil, "no prompt engine (no line editor)"
 		end
@@ -1156,17 +1340,15 @@ local prompt = setmetatable({}, {
 			if type(name) ~= "string" or find(name, "^[a-z][a-z0-9_]*$") == nil then
 				return nil
 			end
-			local who = "lesh.prompt." .. name
-			v = function(style, opts)
-				return apply_options(segment(name, style, who, 2), opts, who)
-			end
+			v = module_constructor(name)
 			prompt_constructors[name] = v
 		end
 		rawset(t, name, v)
 		return v
 	end,
 	__call = function(_, ...)
-		return setmetatable(segments_of("lesh.prompt", ...), PROMPT)
+		local h = push_list(PROMPT, "lesh.prompt", ...)
+		return h
 	end,
 })
 

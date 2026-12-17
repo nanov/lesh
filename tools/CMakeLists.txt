@@ -16,7 +16,7 @@ add_executable(lesh_bench bench.cpp)
 # comes back - so the number can only be measured with the real loop, the real
 # autosuggester and the real fiber under it. `lesh_ui` links `lesh_runtime` and
 # `lesh_leshper` itself, so this is a superset of what was already here.
-target_link_libraries(lesh_bench PRIVATE lesh_ui lesh_runtime lesh_syntax lesh_fiber)
+target_link_libraries(lesh_bench PRIVATE lesh_ui lesh_runtime lesh_syntax lesh_fiber lesh_leshnici)
 
 # The git prompt's per-render cost, cached and uncached, and the latency from a
 # write under `.git` to the cache hearing it (#247). Release numbers only.

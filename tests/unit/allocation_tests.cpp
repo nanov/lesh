@@ -2089,35 +2089,41 @@ TEST_F(AllocationTest, TheCharModuleRendersWithNoHeap) {
 	}
 }
 
-
-TEST_F(AllocationTest, ComposingATypedPromptAllocatesOnlyTheValue) {
-	// "As cheap as keys" (#260): composing allocates the value itself and
-	// nothing else - each segment one Lua table, each `P(...)` or group one
-	// more. A style is an interned number and costs
-	// nothing once it exists. The count is per compose, the chunk's own compile
-	// cancelled by a same-shaped chunk calling a function that builds nothing.
+TEST_F(AllocationTest, ComposingATypedPromptCostsNothingWarm) {
+	// #284: a leaf is a number worked out in Lua, an aggregate a record on the
+	// scratch stack, and `P.set` the one crossing, releasing what it read. With
+	// no engine attached `set` is that crossing alone - the walk and the
+	// release - so the README's prompt, composed and handed over, costs nothing
+	// on either side once the stack has reached its high-water mark. (With an
+	// engine, `set` also compiles the program the engine stores.) Each count is
+	// a chunk's, cancelled by a same-shaped chunk calling a function that does
+	// nothing.
 	lua_editor e;
 	ASSERT_TRUE(e.run("local P, S = lesh.prompt, lesh.styles\n"
 	                  "function compose()\n"
-	                  "  return P(P.path(S(S.cyan, S.bold)), P.group(P.text(' '), P.literal('x', S(S.magenta, S.bold)),\n"
-	                  "           P.text(' ')), P.text(' '), P.char('>', '#', S(S.blue, S.bold)), P.text(' '))\n"
+	                  "  P.set(P(P.path(S(S.cyan, S.bold)),\n"
+	                  "          P.group(' ', P.literal('\\u{e0a0}', S(S.magenta, S.bold)), ' ',\n"
+	                  "                  P.git(S(S.magenta, S.bold))),\n"
+	                  "          ' ', P.char('\xc2\xbb', '#', S(S.blue, S.bold)), ' '),\n"
+	                  "        P(P.literal('\\\\', S.red), ' '))\n"
 	                  "end\n"
 	                  "function nothing() end\n"
 	                  "function many(f) for i = 1, 100 do f() end end\n"
 	                  "many(compose); many(nothing)\n"
 	                  "collectgarbage('stop')"))
 		<< e.lua.last_error();
-	std::uint64_t before = lua::key_bindings::lua_allocations();
-	ASSERT_TRUE(e.run("many(compose)")) << e.lua.last_error();
-	const std::uint64_t with = lua::key_bindings::lua_allocations() - before;
-	before = lua::key_bindings::lua_allocations();
-	ASSERT_TRUE(e.run("many(nothing)")) << e.lua.last_error();
-	const std::uint64_t without = lua::key_bindings::lua_allocations() - before;
-	const double per = static_cast<double>(with - without) / 100.0;
-	std::printf("composing a typed prompt of 7 segments, 1 group and 1 list: %.1f Lua allocations\n", per);
-	// Seven segment tables, the group's and the prompt's, two blocks
-	// each: a table's header and its one part. Measured: 18.
-	EXPECT_LE(per, 2.0 * 9.0);
+	std::uint64_t lua_before = lua::key_bindings::lua_allocations();
+	const size_t with = mallocs_during([&] { ASSERT_TRUE(e.run("many(compose)")) << e.lua.last_error(); });
+	const std::uint64_t lua_with = lua::key_bindings::lua_allocations() - lua_before;
+	lua_before = lua::key_bindings::lua_allocations();
+	const size_t without = mallocs_during([&] { ASSERT_TRUE(e.run("many(nothing)")) << e.lua.last_error(); });
+	const std::uint64_t lua_without = lua::key_bindings::lua_allocations() - lua_before;
+	std::printf("composing and setting the README's typed prompt 100 times: %zu mallocs and %llu Lua "
+	            "allocations beyond an empty loop\n",
+	            with - std::min(with, without),
+	            static_cast<unsigned long long>(lua_with - std::min(lua_with, lua_without)));
+	EXPECT_EQ(lua_with, lua_without) << "composing reached the Lua heap";
+	EXPECT_EQ(with, without) << "composing or the crossing reached the heap";
 	(void)e.run("collectgarbage('restart')");
 }
 

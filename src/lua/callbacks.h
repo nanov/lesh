@@ -69,6 +69,11 @@ public:
 	[[nodiscard]] const prompt_abi* prompt() const noexcept { return _prompt; }
 	[[nodiscard]] lesh_registry* registry() const noexcept { return _registry; }
 
+	// `lesh.prompt.set`'s layout block and the char slots' text (#284): reused
+	// by every set, grown only past their high-water marks.
+	[[nodiscard]] std::vector<lesh_prompt_segment>& prompt_layout() noexcept { return _layout; }
+	[[nodiscard]] std::string& prompt_text() noexcept { return _layout_text; }
+
 	// `lesh.api.hook_add(event, fn, file, line)`: subscribes the function at
 	// `fn_index`. LESH_OK with `id_out` set, or the verb's status.
 	std::int32_t add_hook(lua_State* L, std::uint32_t event, int fn_index, std::string_view file,
@@ -125,6 +130,8 @@ private:
 	// A module's placement argument, copied out; capacity kept so a warm read
 	// is free.
 	std::string _arg_scratch;
+	std::vector<lesh_prompt_segment> _layout;
+	std::string _layout_text;
 	std::size_t _reports = 0;
 	bool _in_module = false;
 };
