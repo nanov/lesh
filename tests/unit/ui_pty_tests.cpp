@@ -2037,6 +2037,44 @@ TEST(UiPtyExecution, APipeWithNothingAfterItAsksForMoreInBothModes) {
 	}
 }
 
+TEST(UiPtyExecution, ALineDeeperThanTheEditorsLimitTypesAndRunsInBothModes) {
+	// #272 follow-up. The highlighter parses on a reactor fiber (512 KB, 1 MB
+	// under ASan) and a line runs on the main stack or the execution fiber, so
+	// the two parses have different depth limits. 200 levels of `case` - the
+	// dearest production, ~6.2 KB a level under ASan - overflowed the reactor's
+	// 1 MB before it had a limit of its own (150 still fit, so 150 proves
+	// nothing on this build), and must not be refused by the shell for
+	// the editor's sake: it types, and it runs when accepted. No forks.
+	std::string line;
+	for (int i = 0; i < 200; ++i)
+		line += "case x in x) ";
+	line += "echo deep-$((6 * 7));; ";
+	for (int i = 0; i < 199; ++i)
+		line += "esac;; ";
+	line += "esac";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		// IN PIECES, reading in between: a terminal's input queue holds about a
+		// kilobyte and drops the rest, and the shell repaints this whole line on
+		// every read, so three kilobytes at once arrive as one.
+		for (std::size_t at = 0; at < line.size(); at += 256) {
+			shell.type(std::string_view{line}.substr(at, 256));
+			shell.drain_for(std::chrono::milliseconds{150});
+		}
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("deep-42"))
+			<< mode_name(execution) << ": the line did not run; saw: " << shell.seen();
+		shell.type("echo still-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("still-2"))
+			<< mode_name(execution) << ": the shell did not survive; saw: " << shell.seen();
+	}
+}
+
 TEST(UiPtyExecution, ControlCAtThePromptYields130InBothModes) {
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};

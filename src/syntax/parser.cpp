@@ -101,9 +101,12 @@ public:
 	// and a line editor's highlighting honest when input is read one command at a
 	// time.
 	parser_impl(buffer_pool& pool, std::string_view source,
-	            const alias_source* aliases, uint32_t from = 0) noexcept
+	            const alias_source* aliases, uint32_t from = 0,
+	            parse_context context = parse_context::execution) noexcept
 		: _lexer(source, from), _tree(pool, source), _scratch(pool, 64),
-		  _aliases(aliases), _input_cursor(from) {
+		  _aliases(aliases), _input_cursor(from),
+		  _max_depth(context == parse_context::reactor ? kMaxReactorParseDepth
+		                                               : kMaxParseDepth) {
 		fill();
 	}
 
@@ -112,8 +115,10 @@ public:
 		// every construct would leave it exactly as deep, and an interactive reader
 		// that saw incomplete() would hold the user at PS2 for a line no
 		// continuation can fix.
-		if (_too_deep)
+		if (_too_deep) {
 			_tree.set_incomplete(false);
+			_tree.set_too_deep(true);
+		}
 		return std::move(_tree);
 	}
 
@@ -1050,7 +1055,7 @@ private:
 		~depth_guard() { --_p._depth; }
 		depth_guard(const depth_guard&) = delete;
 		depth_guard& operator=(const depth_guard&) = delete;
-		[[nodiscard]] bool too_deep() const noexcept { return _p._depth > kMaxParseDepth; }
+		[[nodiscard]] bool too_deep() const noexcept { return _p._depth > _p._max_depth; }
 
 	private:
 		parser_impl& _p;
@@ -1804,13 +1809,15 @@ private:
 	uint32_t _depth = 0;
 	// A level was refused for depth, in the input itself rather than an interior.
 	bool _too_deep = false;
+	// kMaxParseDepth or kMaxReactorParseDepth, by the stack the parse runs on.
+	uint32_t _max_depth;
 };
 
 } // namespace
 
 tree parse(buffer_pool& pool, std::string_view source,
-           const alias_source* aliases) noexcept {
-	parser_impl p{pool, source, aliases};
+           const alias_source* aliases, parse_context context) noexcept {
+	parser_impl p{pool, source, aliases, 0, context};
 	p.parse_program();
 	p.parse_sub_interiors();
 	return p.take();

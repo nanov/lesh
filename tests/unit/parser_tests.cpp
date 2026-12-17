@@ -1667,7 +1667,31 @@ TEST_F(ParserTest, NestingPastTheLimitIsRefusedRatherThanOverflowingTheStack) {
 		EXPECT_STREQ(t.error_detail(t[at]), "nested too deeply") << src.substr(0, 40);
 		// No continuation helps: closing every paren would still be too deep.
 		EXPECT_FALSE(t.incomplete()) << src.substr(0, 40);
+		EXPECT_TRUE(t.too_deep()) << src.substr(0, 40);
 	}
+}
+
+TEST_F(ParserTest, AReactorParsePastItsLimitStopsDescendingAndSaysSo) {
+	// The editor parses on a stack a sixteenth the size of the one the line will
+	// run on, so a line 150 deep is past the reactor's limit and well inside the
+	// executor's. The reactor's tree is marked rather than refused - the user is
+	// typing a line the shell will run.
+	const std::string src = nested("{ ", "true; ", "} ", 150);
+	const tree typing = parse(pool, src, nullptr, parse_context::reactor);
+	EXPECT_TRUE(typing.too_deep());
+	EXPECT_FALSE(typing.incomplete()) << "no continuation can make it shallower";
+
+	const tree running = parse(pool, src, nullptr, parse_context::execution);
+	EXPECT_FALSE(running.too_deep());
+	EXPECT_FALSE(running.has_errors());
+
+	const tree shallow = parse(pool, nested("{ ", "true; ", "} ", 10), nullptr,
+	                           parse_context::reactor);
+	EXPECT_FALSE(shallow.too_deep());
+	EXPECT_FALSE(shallow.has_errors());
+	// An unfinished line under the limit is still incomplete, so the editor
+	// still asks for more.
+	EXPECT_TRUE(parse(pool, "{ { true;", nullptr, parse_context::reactor).incomplete());
 }
 
 namespace {
@@ -1675,9 +1699,11 @@ namespace {
 // One parse on a fiber, and how much of the fiber's stack it touched.
 struct stack_probe {
 	const std::string* input = nullptr;
+	parse_context context = parse_context::execution;
 	unsigned char* low = nullptr;   // the lowest byte of the stack
 	std::size_t painted = 0;        // bytes from `low` up that were painted
 	bool too_deep = false;
+	bool has_errors = false;
 	std::size_t untouched = 0;
 };
 
@@ -1696,39 +1722,36 @@ __attribute__((no_sanitize("address"))) std::size_t count_painted(const unsigned
 void parse_and_measure(lesh::fiber::scheduler&, void* userdata) {
 	auto& probe = *static_cast<stack_probe*>(userdata);
 	lesh::buffer_pool pool{1024 * 64};
-	const tree t = parse(pool, *probe.input);
-	const node_index at = t.first_error();
-	probe.too_deep = at != no_node && t[at].error == parse_error::nested_too_deeply;
+	const tree t = parse(pool, *probe.input, nullptr, probe.context);
+	probe.too_deep = t.too_deep();
+	probe.has_errors = t.has_errors();
 	probe.untouched = count_painted(probe.low, probe.painted);
 }
 
-} // namespace
-
-TEST(ParserStack, TheDeepestParseFitsOnAReactorFiberWithRoomToSpare) {
-	// #271 B-2's sizing, measured where it binds. The highlighter parses the
-	// buffer on every keystroke on a REACTOR fiber - fiber::default_stack_size(),
-	// 512 KB in release and 1 MB under ASan - and that is the smallest stack any
-	// parse runs on. The stack below the fiber's entry is painted, the parse runs,
-	// and the high-water mark is read back: the deepest input the guard admits,
-	// in its most expensive shape, must leave at least a QUARTER of the stack
-	// untouched, and an input a thousand times deeper must cost no more.
-	const std::size_t stack = lesh::fiber::default_stack_size();
-	const uint32_t at_limit = kMaxParseDepth - 1;
+// Parses each input on a fresh fiber of `stack` bytes and asserts the deepest
+// one the limit admits, in its most expensive shape, leaves at least
+// 1/`spare` of the stack untouched - and that an input a hundred times deeper
+// costs no more, because it stops at the same depth. The stack below the
+// fiber's entry is painted, the parse runs, and the high-water mark is read back.
+void expect_room_to_spare(parse_context context, uint32_t limit, std::size_t stack,
+                          std::size_t spare) {
+	const uint32_t at_limit = limit - 1;
 	// `case` costs the most per level (measured: ~1.1 KB release, ~6.2 KB ASan).
-	const std::string inputs[] = {
-		nested("case a in a) ", "true ", ";; esac ", at_limit),
-		nested("while true; do ", "true; ", "done; ", at_limit),
-		nested("(", "true", ")", at_limit),
-		nested("case a in a) ", "true ", ";; esac ", 100000),
-		nested("(", "true", ")", 100000),
+	const std::pair<std::string, bool> cases[] = {
+		{nested("case a in a) ", "true ", ";; esac ", at_limit), false},
+		{nested("while true; do ", "true; ", "done; ", at_limit), false},
+		{nested("(", "true", ")", at_limit), false},
+		{nested("case a in a) ", "true ", ";; esac ", limit * 100), true},
+		{nested("(", "true", ")", limit * 100), true},
 	};
-	for (const std::string& input : inputs) {
+	for (const auto& [input, past] : cases) {
 		lesh::fiber::scheduler sched;
 		stack_probe probe;
 		probe.input = &input;
-		lesh::fiber::fiber& f = sched.spawn(&parse_and_measure, &probe, "parse-probe");
+		probe.context = context;
+		lesh::fiber::fiber& f = sched.spawn(&parse_and_measure, &probe, "parse-probe", 0, stack);
 		const lesh::fiber::stack_extents e = f.stack();
-		ASSERT_EQ(e.stack_size, stack);
+		ASSERT_GE(e.stack_size, stack);
 		// The top is left alone: minicoro keeps the coroutine's first frame there.
 		probe.low = const_cast<unsigned char*>(e.stack_base);
 		probe.painted = e.stack_size - 64u * 1024u;
@@ -1738,11 +1761,35 @@ TEST(ParserStack, TheDeepestParseFitsOnAReactorFiberWithRoomToSpare) {
 
 		const std::size_t used = e.stack_size - probe.untouched;
 		std::cout << "[ stack    ] " << input.substr(0, 14) << "... " << input.size()
-		          << " bytes: " << used / 1024 << " KB of " << stack / 1024 << " KB\n";
-		EXPECT_LT(used, stack - stack / 4)
-			<< "the deepest parse must leave a quarter of a reactor's stack free";
-		EXPECT_EQ(probe.too_deep, input.size() > 100000) << input.substr(0, 14);
+		          << " bytes: " << used / 1024 << " KB of " << e.stack_size / 1024 << " KB\n";
+		EXPECT_LT(used, e.stack_size - e.stack_size / spare)
+			<< "the deepest parse must leave 1/" << spare << " of the stack free";
+		EXPECT_EQ(probe.too_deep, past) << input.substr(0, 14);
+		if (!past)
+			EXPECT_FALSE(probe.has_errors) << input.substr(0, 14);
 	}
+}
+
+} // namespace
+
+TEST(ParserStack, TheDeepestReactorParseFitsOnAReactorFiberWithRoomToSpare) {
+	// #271 B-2's sizing, measured where it binds. The highlighter parses the
+	// buffer on every keystroke on a REACTOR fiber - fiber::default_stack_size(),
+	// 512 KB in release and 1 MB under ASan. A quarter stays free (measured
+	// 2026-12: 620 KB of 1 MB under ASan, 115 KB of 512 KB in release).
+	expect_room_to_spare(parse_context::reactor, kMaxReactorParseDepth,
+	                     lesh::fiber::default_stack_size(), 4);
+}
+
+TEST(ParserStack, TheDeepestExecutionParseFitsOnTheMainStackWithRoomToSpare) {
+	// The smallest stack an EXECUTION parse runs on is the main thread's, 8 MB
+	// less the 16 KB macOS keeps (`ulimit -s` says 8176): `-c`, a script and `.`
+	// parse there. The execution fiber is 8 MB in release and 16 MB under ASan.
+	// Measured 2026-12: `case` at the limit peaks at 6,100 KB under ASan, a
+	// quarter free with 30 KB to spare - so a FIFTH is asserted, leaving room for
+	// a compiler's frame layout to drift without the test calling it overflow.
+	// The fifth is what a `.` or `eval` deep in a running script has below it.
+	expect_room_to_spare(parse_context::execution, kMaxParseDepth, 8176u * 1024u, 5);
 }
 
 TEST_F(ParserTest, ACopiedFunctionBodyMayBeAsDeepAsTheTreeIs) {
