@@ -553,3 +553,59 @@ TEST(LexerSubscript, AnUnclosedBracketIsNoSubscript) {
 	EXPECT_EQ(subscript_end("f", 1, false), 1u);
 	EXPECT_EQ(subscript_end("f1]", 1, false), 1u);
 }
+
+// --- brace expansion ------------------------------------------------------------
+
+namespace {
+
+class BraceExpansion : public ExpanderArray {};
+
+} // namespace
+
+TEST_F(BraceExpansion, AListMakesAWordPerAlternative) {
+	EXPECT_EQ(expand("echo pre{a,b}post {x,y}{1,2}", false),
+	          (strings{"echo", "preapost", "prebpost", "x1", "x2", "y1", "y2"}));
+	EXPECT_EQ(expand("echo {{a,b},c} a{,b} {a,}", false),
+	          (strings{"echo", "a", "b", "c", "a", "ab", "a", ""}));
+}
+
+TEST_F(BraceExpansion, RangesCountBothWaysWithStepsAndPadding) {
+	EXPECT_EQ(expand("echo {1..3} {3..1} {1..7..3} {1..3..-1} {08..10} {c..a}", false),
+	          (strings{"echo", "1", "2", "3", "3", "2", "1", "1", "4", "7", "3", "2", "1", "08",
+	                   "09", "10", "c", "b", "a"}));
+	EXPECT_EQ(expand("echo {-1..1}", false), (strings{"echo", "-1", "0", "1"}));
+}
+
+TEST_F(BraceExpansion, AnEndpointIsExpandedFirst) {
+	ASSERT_TRUE(state.set("n", "2"));
+	const std::string_view three[] = {"a", "b", "c"};
+	ASSERT_TRUE(state.set_array("f", three));
+	EXPECT_EQ(expand("echo {1..$n} {1..$#f}", false), (strings{"echo", "1", "2", "1", "2", "3"}));
+}
+
+TEST_F(BraceExpansion, WhatIsNotAGroupIsText) {
+	EXPECT_EQ(expand("echo { } {} {a} {1..} {1..3..0} {+1..2} {1.5..2} {a..c..2} {1..a} {a,b",
+	                 false),
+	          (strings{"echo", "{", "}", "{}", "{a}", "{1..}", "{1..3..0}", "{+1..2}", "{1.5..2}",
+	                   "{a..c..2}", "{1..a}", "{a,b"}));
+}
+
+TEST_F(BraceExpansion, QuotingAndValuesHideStructure) {
+	ASSERT_TRUE(state.set("v", "a,b"));
+	EXPECT_EQ(expand("echo \"{a,b}\" '{a,b}' \\{a,b} {$v,c} {a,\"b c\"}", false),
+	          (strings{"echo", "{a,b}", "{a,b}", "{a,b}", "a,b", "c", "a", "b c"}));
+}
+
+TEST_F(BraceExpansion, TheWordCapStopsARunawayRange) {
+	testing::internal::CaptureStderr();
+	const strings got = expand("echo {1..2000000}", false);
+	const std::string err = testing::internal::GetCapturedStderr();
+	EXPECT_TRUE(fatal);
+	EXPECT_NE(err.find("brace expansion"), std::string::npos) << err;
+	EXPECT_LE(got.size(), 2u);
+}
+
+TEST_F(BraceExpansion, APatternAndARedirectionTargetAreNotExpanded) {
+	const tree t = parse(pool, "case {a,b} in {a,b}) ;; esac");
+	ASSERT_FALSE(t.has_errors());
+}

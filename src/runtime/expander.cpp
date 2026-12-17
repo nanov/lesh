@@ -13,6 +13,7 @@
 
 #include "syntax/lexer.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <tuple>
@@ -2432,7 +2433,10 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 	// field makes it its own pattern, since the bytes flag_literal rules out are
 	// exactly the quoting a pattern would have to escape and the metacharacters it
 	// would have to keep.
-	if ((tok.flags & syntax::flag_literal) != 0) {
+	//
+	// A `{` takes a literal word off it (#283): `{a,b}` holds no byte the rest
+	// of expansion cares about, and is still two words.
+	if ((tok.flags & (syntax::flag_literal | syntax::flag_brace)) == syntax::flag_literal) {
 		out.push(text);
 		return expansion_status::ok;
 	}
@@ -2466,6 +2470,18 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 		                 .pattern = role == syntax::word_role::pattern}
 		: expand_context{};
 
+	// Brace expansion, on the words that are argument lists: a command's words,
+	// a `for` list's and an array literal's - never a pattern, a case subject or
+	// a redirection target, which is where zsh and bash leave it too.
+	if ((tok.flags & syntax::flag_brace) != 0 && !one_value) [[unlikely]] {
+		_brace_words = 0;
+		return expand_braces(text, ctx, out, 0);
+	}
+	return expand_one(text, ctx, one_value, out);
+}
+
+expansion_status expander::expand_one(std::string_view text, expand_context ctx, bool one_value,
+                                      arena_array<std::string_view>& out) noexcept {
 	arena_array<char> accumulator{_pool, 64};
 	_current = &accumulator;
 	_field_started = false;
@@ -2527,6 +2543,255 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 	_pattern = nullptr;
 	_pattern_fields = nullptr;
 	return status;
+}
+
+// --- brace expansion (#283) ----------------------------------------------------
+//
+// Textual and first, as in bash and zsh: the structure is read from the word AS
+// WRITTEN - an unquoted, unescaped `{`, `,`, `..` or `}` outside every
+// expansion - so braces arriving in a value are never structure. Each word it
+// makes is prefix + alternative + suffix, expanded on from the start, which is
+// bash's order and its cost: a `$(cmd)` in the prefix runs once per alternative
+// where zsh runs it once. The owner accepted that rather than carrying brace
+// marks through expand_text, the hottest loop in the shell.
+//
+// A range's endpoints are expanded, lazily, when the group is read: that is what
+// makes `{1..$#f}` and `{1..$n}` work.
+
+namespace {
+
+// Past this many words from one word, brace expansion refuses: `{1..9999999}`
+// is a typo far more often than a request for ten million arguments.
+constexpr size_t kMaxBraceWords = size_t{1} << 20;
+// Groups taken out of one word, one inside the next.
+constexpr uint32_t kMaxBraceDepth = 256;
+
+struct brace_mark {
+	uint32_t at;
+	char c;  // `{`, `,`, `}`, or `.` for the first byte of a `..`
+};
+
+// A decimal endpoint: an optional `-`, then digits. A `+` is not one, as in zsh.
+bool brace_integer(std::string_view text, int64_t& out) noexcept {
+	size_t i = 0;
+	const bool negative = !text.empty() && text[0] == '-';
+	if (negative)
+		++i;
+	if (i >= text.size() || text.size() - i > 18)
+		return false;
+	int64_t v = 0;
+	for (; i < text.size(); ++i) {
+		if (text[i] < '0' || text[i] > '9')
+			return false;
+		v = v * 10 + (text[i] - '0');
+	}
+	out = negative ? -v : v;
+	return true;
+}
+
+// The width a zero-padded endpoint asks for, or zero: `{001..3}` pads to three.
+size_t brace_padding(std::string_view text) noexcept {
+	const size_t digits_at = !text.empty() && text[0] == '-' ? 1 : 0;
+	return text.size() > digits_at + 1 && text[digits_at] == '0' ? text.size() : 0;
+}
+
+bool single_letter(std::string_view text) noexcept {
+	return text.size() == 1 && ((text[0] >= 'a' && text[0] <= 'z') ||
+	                            (text[0] >= 'A' && text[0] <= 'Z'));
+}
+
+} // namespace
+
+expansion_status expander::brace_word(std::string_view prefix, std::string_view middle,
+                                      std::string_view suffix, expand_context ctx,
+                                      arena_array<std::string_view>& out,
+                                      uint32_t depth) noexcept {
+	if (++_brace_words > kMaxBraceWords) {
+		if (_brace_words == kMaxBraceWords + 1)
+			report("brace expansion: more than %zu words", kMaxBraceWords);
+		_fatal_error = true;
+		return expansion_status::expansion_error;
+	}
+	const size_t n = prefix.size() + middle.size() + suffix.size();
+	if (n == 0) {
+		// `{a,}`'s empty alternative is an empty word, as in zsh - not no word.
+		out.push(std::string_view{});
+		return expansion_status::ok;
+	}
+	char* block = _blocks.take(n, 1);
+	std::memcpy(block, prefix.data(), prefix.size());
+	std::memcpy(block + prefix.size(), middle.data(), middle.size());
+	std::memcpy(block + prefix.size() + middle.size(), suffix.data(), suffix.size());
+	return expand_braces(std::string_view{block, n}, ctx, out, depth + 1);
+}
+
+expansion_status expander::expand_braces(std::string_view text, expand_context ctx,
+                                         arena_array<std::string_view>& out,
+                                         uint32_t depth) noexcept {
+	if (depth >= kMaxBraceDepth) {
+		report("brace expansion nested too deeply");
+		_fatal_error = true;
+		return expansion_status::malformed_expansion;
+	}
+
+	// The structural bytes, read off the word's unquoted literal runs: a quoted
+	// run or an expansion is a segment of its own and holds none.
+	arena_array<brace_mark> marks{_pool, 16};
+	{
+		lexer lx{text};
+		for (;;) {
+			const token seg = lx.next(lex_mode::word_interior);
+			if (seg.kind == token_kind::end)
+				break;
+			if (seg.kind != token_kind::seg_literal)
+				continue;
+			const uint32_t end = seg.offset + seg.length;
+			for (uint32_t i = seg.offset; i < end; ++i) {
+				const char c = text[i];
+				if (c == '\\') {
+					++i;
+				} else if (c == '{' || c == ',' || c == '}') {
+					marks.push({i, c});
+				} else if (c == '.' && i + 1 < end && text[i + 1] == '.') {
+					marks.push({i, '.'});
+					++i;
+				}
+			}
+		}
+	}
+
+	// The first `{` that opens a valid group, scanning left to right: a `{`
+	// that is not one - unbalanced, `{a}`, `{}`, `{1..}` - is text, and a later
+	// one may still be (`{a}{b,c}` is `{a}b {a}c`).
+	for (size_t k = 0; k < marks.size(); ++k) {
+		if (marks[k].c != '{')
+			continue;
+		int nest = 0;
+		size_t close = 0;
+		bool comma = false;
+		bool inner_braces = false;
+		size_t dots[3] = {0, 0, 0};
+		size_t dot_count = 0;
+		for (size_t j = k; j < marks.size(); ++j) {
+			const char c = marks[j].c;
+			if (c == '{') {
+				inner_braces = inner_braces || nest > 0;
+				++nest;
+			} else if (c == '}') {
+				if (--nest == 0) {
+					close = j;
+					break;
+				}
+			} else if (nest == 1 && c == ',') {
+				comma = true;
+			} else if (nest == 1 && c == '.') {
+				if (dot_count < 3)
+					dots[dot_count] = j;
+				++dot_count;
+			}
+		}
+		if (close == 0)
+			continue;  // unbalanced: this `{` is text
+
+		const uint32_t open_at = marks[k].at;
+		const uint32_t close_at = marks[close].at;
+		const std::string_view prefix = text.substr(0, open_at);
+		const std::string_view suffix = text.substr(close_at + 1);
+
+		if (comma) {
+			// The alternatives, split at the group's own commas.
+			uint32_t from = open_at + 1;
+			int level = 0;
+			for (size_t j = k + 1; j <= close; ++j) {
+				const char c = marks[j].c;
+				if (c == '{') {
+					++level;
+					continue;
+				}
+				if (c == '}' && level > 0) {
+					--level;
+					continue;
+				}
+				if (level == 0 && (c == ',' || j == close)) {
+					const expansion_status s = brace_word(
+						prefix, text.substr(from, marks[j].at - from), suffix, ctx, out, depth);
+					if (s != expansion_status::ok && _fatal_error)
+						return s;
+					from = marks[j].at + 1;
+				}
+			}
+			return expansion_status::ok;
+		}
+
+		// A range: `{A..B}` or `{A..B..C}`, nothing else inside the braces.
+		if (inner_braces || dot_count == 0 || dot_count > 2)
+			continue;
+		const uint32_t first_dots = marks[dots[0]].at;
+		const uint32_t second_dots = dot_count == 2 ? marks[dots[1]].at : close_at;
+		const expand_context value_ctx{.split = false,
+		                               .fields = false,
+		                               .double_quoted = false,
+		                               .mode = lex_mode::word_interior};
+		const std::string_view a_text =
+			expand_to_value(text.substr(open_at + 1, first_dots - open_at - 1), value_ctx);
+		const std::string_view b_text =
+			expand_to_value(text.substr(first_dots + 2, second_dots - first_dots - 2), value_ctx);
+		int64_t step = 1;
+		if (dot_count == 2) {
+			const std::string_view c_text =
+				expand_to_value(text.substr(second_dots + 2, close_at - second_dots - 2), value_ctx);
+			if (!brace_integer(c_text, step) || step == 0)
+				continue;
+		}
+		if (_fatal_error)
+			return expansion_status::expansion_error;
+
+		int64_t a = 0;
+		int64_t b = 0;
+		const bool letters = dot_count == 1 && single_letter(a_text) && single_letter(b_text) &&
+		                     ((a_text[0] >= 'a') == (b_text[0] >= 'a'));
+		if (letters) {
+			a = a_text[0];
+			b = b_text[0];
+		} else if (!brace_integer(a_text, a) || !brace_integer(b_text, b)) {
+			continue;
+		}
+		const uint64_t stride = step < 0 ? static_cast<uint64_t>(-step) : static_cast<uint64_t>(step);
+		const uint64_t span = a <= b ? static_cast<uint64_t>(b - a) : static_cast<uint64_t>(a - b);
+		const uint64_t count = span / stride + 1;
+		if (count > kMaxBraceWords - _brace_words) {
+			report("brace expansion: more than %zu words", kMaxBraceWords);
+			_fatal_error = true;
+			return expansion_status::expansion_error;
+		}
+		const int width = static_cast<int>(
+			letters ? 0 : std::max(brace_padding(a_text), brace_padding(b_text)));
+		const int64_t direction = a <= b ? 1 : -1;
+		for (uint64_t i = 0; i < count; ++i) {
+			// A negative step walks the same values backwards: `{1..3..-1}` is
+			// `3 2 1` in zsh.
+			const uint64_t nth = step < 0 ? count - 1 - i : i;
+			const int64_t v = a + direction * static_cast<int64_t>(nth * stride);
+			char digits[32];
+			int written = 0;
+			if (letters) {
+				digits[0] = static_cast<char>(v);
+				written = 1;
+			} else {
+				written = std::snprintf(digits, sizeof(digits), "%0*lld", width,
+				                        static_cast<long long>(v));
+			}
+			const expansion_status s =
+				brace_word(prefix, std::string_view{digits, static_cast<size_t>(written)}, suffix,
+				           ctx, out, depth);
+			if (s != expansion_status::ok && _fatal_error)
+				return s;
+		}
+		return expansion_status::ok;
+	}
+
+	// No group: the word is itself.
+	return expand_one(text, ctx, false, out);
 }
 
 } // namespace lesh::runtime

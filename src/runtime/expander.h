@@ -545,6 +545,23 @@ private:
 		parameter_value v;
 		return _params.lookup_value(name, v) && v.is_array;
 	}
+	// One word's expansion after brace expansion has made it: the split, the
+	// glob and the field list (#283 factored it out of expand_word).
+	[[nodiscard]] expansion_status expand_one(std::string_view text, expand_context ctx,
+	                                          bool one_value,
+	                                          arena_array<std::string_view>& out) noexcept;
+	// Brace expansion of a word as written (#283), then expand_one on each word
+	// it makes. `depth` is how many groups have been taken out above this call.
+	[[nodiscard]] expansion_status expand_braces(std::string_view text, expand_context ctx,
+	                                             arena_array<std::string_view>& out,
+	                                             uint32_t depth) noexcept;
+	// One generated word: counted against the cap, then expanded on.
+	[[nodiscard]] expansion_status brace_word(std::string_view prefix, std::string_view middle,
+	                                          std::string_view suffix, expand_context ctx,
+	                                          arena_array<std::string_view>& out,
+	                                          uint32_t depth) noexcept;
+	// Words brace expansion has made for the current word; capped (#283).
+	size_t _brace_words = 0;
 	[[nodiscard]] expansion_status select_subscripts(std::string_view name,
 	                                                 std::string_view subscripts,
 	                                                 bool inside_double_quotes,

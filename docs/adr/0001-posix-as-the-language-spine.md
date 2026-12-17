@@ -48,7 +48,7 @@ the exact stdout lesh is expected to produce
 
 `tools/spec_run.py` reports these in their own tally - neither a pass nor a
 known-fail, so `known-fail` counts only gaps that are not yet implemented - and
-FAILs if a recorded expectation stops holding. There are 74 such cases today.
+FAILs if a recorded expectation stops holding. There are 78 such cases today.
 
 The entries below are the divergences argued in this ADR. The rest are argued where
 the cases are, in the block comments of `tests/spec/posix_gaps.spec` and
@@ -121,3 +121,15 @@ assertion that settles it, which is the source to write them up from.
   `[ out -nt in ]` is how a hand-written build rule spells "rebuild" and there is
   no `out` on the first run. POSIX did not define these operators when dash
   adopted them; the suite and bash define them the useful way.
+- **Brace expansion is always on** (issue #283). `echo {a,b}` prints `a b`, and
+  `echo {1..3}` prints `1 2 3`, where dash prints each word as written. This is
+  the one divergence that changes the meaning of a word a POSIX script can
+  contain. The owner accepted it: bash and zsh both do it, the yash conformance
+  suite has no brace list or range in any of its 122 files, and the only spec
+  cases it moves are the three in `tests/spec/curated_layer.spec`. Quoting or
+  escaping the brace keeps the word as written. A word holding a group is
+  expanded once per generated word, as in bash, so `$(cmd){a,b}` runs `cmd`
+  twice where zsh runs it once. ADR-0014 has the rules.
+- **An array assignment makes an array** (issue #283). `a=(x y)` is a syntax
+  error in dash and an Array in lesh. No POSIX script can contain the syntax,
+  so no POSIX script changes meaning.

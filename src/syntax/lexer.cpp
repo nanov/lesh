@@ -917,6 +917,7 @@ token lexer::lex_operator() noexcept {
 token lexer::lex_word(lex_mode mode) noexcept {
 	const uint32_t start = _position;
 	bool literal = true;
+	bool brace = false;
 
 	// In a here-document delimiter, quoting still delimits (it decides whether the
 	// body is expanded) but nothing else is special.
@@ -938,6 +939,8 @@ token lexer::lex_word(lex_mode mode) noexcept {
 		t.error_offset = (error != token_error::none) ? error_at : 0;
 		if (literal)
 			t.flags |= flag_literal;
+		if (brace)
+			t.flags |= flag_brace;
 		return t;
 	};
 
@@ -1117,6 +1120,7 @@ token lexer::lex_word(lex_mode mode) noexcept {
 
 		if (needs_expansion(c))
 			literal = false;
+		brace = brace || c == '{';
 		++_position;
 	}
 

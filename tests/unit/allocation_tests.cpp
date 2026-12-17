@@ -2231,4 +2231,25 @@ TEST_F(AllocationTest, ExpandingAnArrayNeverFallsBackToTheHeap) {
 	}
 }
 
+TEST_F(AllocationTest, BraceExpansionStaysInTheArena) {
+	// LiteralWordsExpandWithoutAllocatingAtAll still holds for a word with no
+	// `{`; one with a group leaves the fast path and must not leave the arena.
+	runtime::shell_state state;
+	for (const char* src : {"echo {a,b}", "echo pre{1..20}post", "echo {a,b}{1..3}"}) {
+		buffer_pool fresh{BUFFER_POOL_SIZE};
+		const syntax::tree t = syntax::parse(fresh, src);
+		const syntax::node_index cmd = t.child_of(t[t.root()], 0);
+		metrics::allocations().reset();
+		runtime::expander ex{fresh, state, nullptr, true, &state, &state};
+		arena_array<std::string_view> fields{fresh, 8};
+		const size_t counted = mallocs_during([&] {
+			for (uint32_t i = 0; i < t[cmd].children_count; ++i)
+				std::ignore = ex.expand_word(t, t.child_of(t[cmd], i), fields);
+		});
+		EXPECT_EQ(heap(), 0u) << "expanding \"" << src << "\" fell back to malloc";
+		EXPECT_EQ(counted, 0u) << "expanding \"" << src << "\" reached malloc";
+		EXPECT_GT(fields.size(), 2u);
+	}
+}
+
 #endif
