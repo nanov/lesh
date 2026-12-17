@@ -31,7 +31,11 @@ upstream's `make` for a static `libluajit.a`, with the preset's clang and
 `MACOSX_DEPLOYMENT_TARGET` set. The JIT is compiled in. LuaJIT gets none of
 lesh's sanitizer or warning flags, because UBSan fires inside the VM by design.
 Debug builds add `LUAJIT_USE_SYSMALLOC` (so ASan sees the Lua heap),
-`LUA_USE_APICHECK` and `LUA_USE_ASSERT`.
+`LUA_USE_APICHECK` and `LUA_USE_ASSERT`, except that aarch64 Linux gets no
+SYSMALLOC. ASan's heap there starts near `0xfc00'0000'0000`, above the 47 bits
+GC64 can address, so a malloc'd Lua heap makes `luaL_newstate` return NULL.
+LuaJIT's own allocator maps low memory itself, which leaves ASan blind to the
+Lua heap on that one platform.
 
 **Layering.** A new target, `lesh_lua` (`src/lua/`), links `lesh_runtime` and,
 privately, LuaJIT. `lesh_ui` links it. No header under `src/lua/` includes a Lua

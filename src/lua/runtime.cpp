@@ -70,8 +70,14 @@ lua_State* runtime::state() {
 	if (_L != nullptr)
 		return _L;
 	lua_State* const L = luaL_newstate();
-	if (L == nullptr)
+	if (L == nullptr) {
+		// Out of memory, or a heap above GC64's 47-bit reach. Said, because a
+		// config that silently did nothing is worse than one line.
+		_last_error = "cannot create a Lua state";
+		if (_report)
+			std::fprintf(stderr, "lesh: %s\n", _last_error.c_str());
 		return nullptr;
+	}
 	luaL_openlibs(L);
 	// ADR-0006: the interpreter, not the compiler. A script opts back in with
 	// `jit.on()`.

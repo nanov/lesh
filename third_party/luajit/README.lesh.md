@@ -37,7 +37,9 @@ our side, in `CMakeLists.txt`'s LuaJIT block:
   shifts of negative values), and lesh's `-fno-sanitize-recover=undefined`
   would abort on the first one. Debug builds add `LUAJIT_USE_SYSMALLOC` (Lua
   heap objects go through malloc, so ASan in the host sees them),
-  `LUA_USE_APICHECK` and `LUA_USE_ASSERT`;
+  `LUA_USE_APICHECK` and `LUA_USE_ASSERT`. The exception is aarch64 Linux,
+  which gets no SYSMALLOC: ASan's heap there sits above 2^47, and GC64 refuses
+  a state whose memory it cannot address (`luaL_newstate` returns NULL);
 - the JIT is compiled in; lesh turns it off at run time (`jit.off()` by
   default, ADR-0006, ADR-0012).
 

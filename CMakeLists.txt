@@ -390,7 +390,16 @@ file(GLOB_RECURSE LUAJIT_VENDORED CONFIGURE_DEPENDS
 	"${PROJECT_SOURCE_DIR}/third_party/luajit/dynasm/*")
 set(LUAJIT_XCFLAGS "")
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-	set(LUAJIT_XCFLAGS "-DLUAJIT_USE_SYSMALLOC -DLUA_USE_APICHECK -DLUA_USE_ASSERT")
+	set(LUAJIT_XCFLAGS "-DLUA_USE_APICHECK -DLUA_USE_ASSERT")
+	# SYSMALLOC EXCEPT ON aarch64 LINUX. GC64 keeps every GC object below 2^47
+	# and refuses a state whose first block is not (`checkptrGC`, lj_state.c),
+	# and ASan's heap on aarch64 Linux starts near 0xfc00'0000'0000 - so there a
+	# malloc'd Lua heap means `luaL_newstate` returns NULL. LuaJIT's own
+	# allocator maps below 2^47 itself; ASan then cannot see into the Lua heap
+	# on that one platform, and APICHECK and ASSERT still run.
+	if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$"))
+		string(APPEND LUAJIT_XCFLAGS " -DLUAJIT_USE_SYSMALLOC")
+	endif()
 endif()
 set(LUAJIT_ENV "")
 if(APPLE)
@@ -402,15 +411,22 @@ if(APPLE)
 	endif()
 	set(LUAJIT_ENV "MACOSX_DEPLOYMENT_TARGET=${LUAJIT_DEPLOYMENT_TARGET}")
 endif()
+# The flags are a dependency too: upstream's Makefile does not track them, so a
+# change here must rebuild from clean. `file(CONFIGURE)` rewrites the file only
+# when its content changes, which is what makes it a usable stamp.
+file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/luajit-flags.txt"
+	CONTENT "${CMAKE_C_COMPILER} ${LUAJIT_ENV} ${LUAJIT_XCFLAGS}\n")
 add_custom_command(
 	OUTPUT "${LUAJIT_LIBRARY}" "${LUAJIT_BUILD_DIR}/src/luajit.h"
 	COMMAND ${CMAKE_COMMAND} -E copy_directory
 		"${PROJECT_SOURCE_DIR}/third_party/luajit" "${LUAJIT_BUILD_DIR}"
 	COMMAND ${CMAKE_COMMAND} -E env ${LUAJIT_ENV}
+		${LESH_MAKE} -C "${LUAJIT_BUILD_DIR}/src" --no-print-directory -s clean
+	COMMAND ${CMAKE_COMMAND} -E env ${LUAJIT_ENV}
 		${LESH_MAKE} -C "${LUAJIT_BUILD_DIR}/src" -j8 --no-print-directory -s
 		libluajit.a luajit.h BUILDMODE=static
 		"CC=${CMAKE_C_COMPILER}" "XCFLAGS=${LUAJIT_XCFLAGS}"
-	DEPENDS ${LUAJIT_VENDORED}
+	DEPENDS ${LUAJIT_VENDORED} "${CMAKE_BINARY_DIR}/luajit-flags.txt"
 	COMMENT "Building vendored LuaJIT"
 	VERBATIM)
 add_custom_target(lesh_luajit_build DEPENDS "${LUAJIT_LIBRARY}")
