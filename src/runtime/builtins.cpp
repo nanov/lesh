@@ -543,6 +543,10 @@ bool test_unary(std::string_view op, const char* operand, test_failure& fail) {
 			fail = {"Illegal number", text};
 			return false;
 		}
+		// No descriptor is outside an int, and casting one there asked about a
+		// different fd: 4294967296 + N truncated to N (#273).
+		if (fd < 0 || fd > INT32_MAX)
+			return false;
 		return isatty(static_cast<int>(fd)) == 1;
 	}
 	// -h and -L ask about the LINK, so they must not follow it; everything else
@@ -627,9 +631,19 @@ bool test_binary(const char* left, std::string_view op, const char* right,
 			return op == "-ot";
 		if (!have_second)
 			return op == "-nt";
+		// Nanoseconds, as bash, dash and zsh compare: two files written in the same
+		// second are still ordered (#273).
+		const auto mtime = [](const struct stat& s) {
+#if defined(__APPLE__)
+			const timespec& t = s.st_mtimespec;
+#else
+			const timespec& t = s.st_mtim;
+#endif
+			return std::pair{static_cast<int64_t>(t.tv_sec), static_cast<int64_t>(t.tv_nsec)};
+		};
 		if (op == "-nt")
-			return first.st_mtime > second.st_mtime;
-		return first.st_mtime < second.st_mtime;
+			return mtime(first) > mtime(second);
+		return mtime(first) < mtime(second);
 	}
 	int64_t x = 0;
 	int64_t y = 0;
