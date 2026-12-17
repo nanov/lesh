@@ -1077,6 +1077,18 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 	return expansion_status::ok;
 }
 
+expansion_status expander::evaluate_subscript(std::string_view interior, int64_t& first,
+                                              int64_t& last, bool& range) noexcept {
+	const size_t comma = unnested(interior, ',');
+	range = comma != std::string_view::npos;
+	expansion_status s = evaluate_arithmetic(interior.substr(0, comma), first);
+	if (s == expansion_status::ok && range)
+		s = evaluate_arithmetic(interior.substr(comma + 1), last);
+	if (s != expansion_status::ok)
+		_fatal_error = true;
+	return s;
+}
+
 // `set -u` met an unset parameter. Returns true when that is an error, so the
 // caller can stop rather than substitute nothing.
 //
@@ -1778,25 +1790,33 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				// parameter at the name, so what follows is in `text`: one group
 				// binds, as in zsh. Without `set -o zsh` only on an Array, so a
 				// POSIX script's `$x[1]` and `$#x` keep their POSIX meaning.
+				//
+				// What it costs a plain `$x` is the one test of the byte after it.
 				std::string_view subscripts = p.subscripts;
 				bool subscripts_quoted = false;
-				if (p.op == param_op::none && body.size() > 1 && body[1] != '{') {
-					const size_t end = seg.offset + seg.length;
-					if (end < text.size() && text[end] == '[') [[unlikely]] {
-						const uint32_t close = syntax::subscript_end(
-							text, static_cast<uint32_t>(end), ctx.double_quoted);
-						if (close > end && is_assignable_name(p.name) &&
-						    (_zsh || names_an_array(p.name))) {
-							subscripts = text.substr(end, close - end);
-							subscripts_quoted = ctx.double_quoted;
-							lx.seek(close);
+				if (const size_t end = seg.offset + seg.length;
+				    end < text.size() && (text[end] == '[' || p.name == "#")) [[unlikely]] {
+					const auto take = [&]() __attribute__((noinline)) {
+						if (p.op != param_op::none || body.size() < 2 || body[1] == '{')
+							return;
+						if (text[end] == '[') {
+							const uint32_t close = syntax::subscript_end(
+								text, static_cast<uint32_t>(end), ctx.double_quoted);
+							if (close > end && is_assignable_name(p.name) &&
+							    (_zsh || names_an_array(p.name))) {
+								subscripts = text.substr(end, close - end);
+								subscripts_quoted = ctx.double_quoted;
+								lx.seek(close);
+							}
+							return;
 						}
-					} else if (end < text.size() && p.name == "#" &&
-					           lesh::string_utils::is_valid_var_name_first_char(
-								   static_cast<unsigned char>(text[end]))) [[unlikely]] {
+						if (!lesh::string_utils::is_valid_var_name_first_char(
+						        static_cast<unsigned char>(text[end])))
+							return;
 						size_t e = end + 1;
-						while (e < text.size() && lesh::string_utils::is_valid_var_name_non_first_char(
-						                              static_cast<unsigned char>(text[e])))
+						while (e < text.size() &&
+						       lesh::string_utils::is_valid_var_name_non_first_char(
+								   static_cast<unsigned char>(text[e])))
 							++e;
 						const std::string_view counted = text.substr(end, e - end);
 						if (_zsh || names_an_array(counted)) {
@@ -1804,7 +1824,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							p.op = param_op::length;
 							lx.seek(static_cast<uint32_t>(e));
 						}
-					}
+					};
+					take();
 				}
 
 				std::string_view value;

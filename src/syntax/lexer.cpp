@@ -1120,7 +1120,7 @@ token lexer::lex_word(lex_mode mode) noexcept {
 
 		if (needs_expansion(c))
 			literal = false;
-		brace = brace || c == '{';
+		brace |= c == '{';
 		++_position;
 	}
 

@@ -477,6 +477,11 @@ private:
 	                                             arena_array<std::string_view>& traced);
 	// D6 of #283: an extended assignment may not prefix a command. Reports the
 	// first and returns the status, or returns 0 when there is none.
+	[[nodiscard]] bool apply_element_assignment(const syntax::tree& t, syntax::node_index n,
+	                                            std::string_view head, std::string_view name,
+	                                            std::string_view subscript, size_t eq,
+	                                            expander& ex, arena_blocks& blocks,
+	                                            arena_array<std::string_view>& traced);
 	[[nodiscard]] int refuse_extended_prefix(const syntax::tree& t, syntax::node_index n);
 	// Expands the values of an assignment prefix, leaving the names alone, so the
 	// child of a fork is handed text it only has to split and set.

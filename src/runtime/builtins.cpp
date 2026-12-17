@@ -1,5 +1,7 @@
 #include "runtime/builtins.h"
 
+#include "runtime/arithmetic.h"
+
 #include "runtime/diagnostic.h"
 #include "runtime/option_word.h"
 #include "substrate/args.h"
@@ -1105,6 +1107,28 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 		// The `-f` form never reaches here - it returned above - and it is
 		// deliberately NOT validated: `unset -f 1bad` succeeds silently in dash, so
 		// a check on every operand of every form would have been a fix past the bug.
+		// `unset 'f[i]'` on an Array (#283): the element is blanked and the count
+		// stays, as in zsh. The subscript is arithmetic; the shell has already
+		// expanded the operand, so `unset "f[$i]"` arrives as `f[2]`.
+		if (const char* bracket = std::strchr(argv[i], '[');
+		    bracket != nullptr && bracket != argv[i]) [[unlikely]] {
+			const std::string_view operand{argv[i]};
+			const auto open = static_cast<size_t>(bracket - argv[i]);
+			const std::string_view name = operand.substr(0, open);
+			if (operand.back() == ']' && is_name(name) && state.is_array(name)) {
+				const arithmetic_result r =
+					evaluate(operand.substr(open + 1, operand.size() - open - 2), state);
+				if (!r.ok) {
+					report("unset: %s: %s", argv[i], r.error != nullptr ? r.error : "bad subscript");
+					return {2};
+				}
+				if (!state.clear_element(name, r.value)) {
+					shell_state::report_readonly("unset", name);
+					status = 2;
+				}
+				continue;
+			}
+		}
 		if (!is_name(argv[i])) {
 			report("unset: %s: bad variable name", argv[i]);
 			return {2};

@@ -267,6 +267,12 @@ public:
 		  _glob_enabled(glob_enabled), _vars(vars), _assign(assign),
 		  _unset_is_error(unset_is_error), _zsh(zsh) {}
 
+	// The interior of one `[...]` an element write names (#283): `i` or `a,b`,
+	// each side expanded and then evaluated as arithmetic. A refusal is
+	// reported here and makes fatal_error() true.
+	[[nodiscard]] expansion_status evaluate_subscript(std::string_view interior, int64_t& first,
+	                                                  int64_t& last, bool& range) noexcept;
+
 	// True when an expansion reported an error POSIX makes FATAL to a
 	// non-interactive shell: `${x?message}` fired, or `set -u` met an unset
 	// parameter.

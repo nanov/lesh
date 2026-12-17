@@ -1073,6 +1073,172 @@ bool shell_state::append_array(std::string_view name, std::span<const std::strin
 	return false;
 }
 
+shell_state::variable* shell_state::element_target(std::string_view name, bool& created) {
+	variable* v = array_target(name, created);
+	if (v == nullptr)
+		return nullptr;
+	if (v->assigned && v->array_slot == 0) {
+		t_refusal = "subscript assignment to a scalar is not supported";
+		return nullptr;
+	}
+	if (v->array_slot == 0) {
+		(void)make_array(*v);
+		v->assigned = true;
+	}
+	return v;
+}
+
+bool shell_state::replace_elements(array_storage& a, size_t first, size_t last,
+                                   std::span<const std::string_view> with) {
+	const size_t count = a.ends.size();
+	const size_t at = first < count ? first : count;  // where the run starts now
+	const size_t pad = first > count ? first - count : 0;
+	const size_t removed = pad != 0 ? 0 : (last < count ? last : count) - at;
+	const size_t added = pad + with.size();
+	if (count - removed + added > kMaxArrayElements) {
+		t_refusal = "array too large";
+		return false;
+	}
+	const size_t begin = at == 0 ? 0 : a.ends[at - 1];
+	const size_t end = at + removed == 0 ? 0 : a.ends[at + removed - 1];
+	size_t inserted = 0;
+	for (const std::string_view e : with)
+		inserted += e.size();
+	const size_t total = a.bytes.size() - (end - begin) + inserted;
+	if (total > UINT32_MAX) {
+		t_refusal = "array too large";
+		return false;
+	}
+	// A value read out of this very Array - `f[1]=$f[2]` - views the bytes the
+	// move below shifts, so it is copied out first. Rare, and the one case that
+	// pays for a copy.
+	std::vector<std::string> held;
+	const char* const lo = a.bytes.data();
+	const char* const hi = lo + a.bytes.size();
+	for (const std::string_view e : with) {
+		if (!e.empty() && e.data() < hi && e.data() + e.size() > lo) {
+			held.assign(with.begin(), with.end());
+			break;
+		}
+	}
+
+	// The bytes: the tail moved once, then the new elements written in.
+	const size_t tail = a.bytes.size() - end;
+	if (inserted > end - begin) {
+		a.bytes.resize(total);
+		std::memmove(a.bytes.data() + begin + inserted, a.bytes.data() + end, tail);
+	} else {
+		std::memmove(a.bytes.data() + begin + inserted, a.bytes.data() + end, tail);
+		a.bytes.resize(total);
+	}
+	size_t put = begin;
+	for (size_t i = 0; i < with.size(); ++i) {
+		const std::string_view e = held.empty() ? with[i] : std::string_view{held[i]};
+		if (!e.empty())
+			std::memcpy(a.bytes.data() + put, e.data(), e.size());
+		put += e.size();
+	}
+
+	// The ends: the tail's offsets moved by the byte delta, the new ones filled in.
+	const size_t old_tail = count - at - removed;
+	const auto shift = static_cast<int64_t>(inserted) - static_cast<int64_t>(end - begin);
+	if (added > removed) {
+		a.ends.resize(count - removed + added);
+		std::memmove(a.ends.data() + at + added, a.ends.data() + at + removed,
+		             old_tail * sizeof(uint32_t));
+	} else {
+		std::memmove(a.ends.data() + at + added, a.ends.data() + at + removed,
+		             old_tail * sizeof(uint32_t));
+		a.ends.resize(count - removed + added);
+	}
+	for (size_t i = at + added; i < at + added + old_tail; ++i)
+		a.ends[i] = static_cast<uint32_t>(static_cast<int64_t>(a.ends[i]) + shift);
+	size_t offset = begin;
+	for (size_t i = 0; i < pad; ++i)
+		a.ends[at + i] = static_cast<uint32_t>(offset);
+	for (size_t i = 0; i < with.size(); ++i) {
+		offset += with[i].size();
+		a.ends[at + pad + i] = static_cast<uint32_t>(offset);
+	}
+	return true;
+}
+
+namespace {
+
+// A 1-based write index, negatives counted back from `count`. False, worded,
+// for one that lands at 0 or before the start.
+bool write_position(int64_t index, size_t count, size_t& out) noexcept {
+	const int64_t resolved = index < 0 ? static_cast<int64_t>(count) + 1 + index : index;
+	if (resolved < 1) {
+		t_refusal = "assignment to invalid subscript range";
+		return false;
+	}
+	if (resolved > static_cast<int64_t>(shell_state::kMaxArrayElements)) {
+		t_refusal = "array too large";
+		return false;
+	}
+	out = static_cast<size_t>(resolved);
+	return true;
+}
+
+} // namespace
+
+bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
+                         std::span<const std::string_view> with) {
+	bool created = false;
+	variable* v = element_target(name, created);
+	if (v == nullptr)
+		return false;
+	array_storage& a = storage_of(*v);
+	const size_t count = a.ends.size();
+	size_t from = 0;
+	bool ok = write_position(first, count, from);
+	if (ok) {
+		const int64_t to = last < 0 ? static_cast<int64_t>(count) + 1 + last : last;
+		// `a > b` is an insertion before `a`: nothing replaced.
+		const size_t upto = to < static_cast<int64_t>(from) ? from - 1 : static_cast<size_t>(to);
+		ok = replace_elements(a, from - 1, upto, with);
+	}
+	if (!ok && created) {
+		release_array(*v);
+		_vars.erase(_vars.find(name));
+	}
+	return ok;
+}
+
+bool shell_state::set_element(std::string_view name, int64_t index, std::string_view value) {
+	const std::string_view one[] = {value};
+	return splice(name, index, index, one);
+}
+
+bool shell_state::append_element(std::string_view name, int64_t index, std::string_view value) {
+	parameter_value now;
+	std::string joined;
+	if (lookup_value(name, now) && now.is_array) {
+		const int64_t count = now.elements.count;
+		const int64_t i = index < 0 ? count + 1 + index : index;
+		if (i >= 1 && i <= count)
+			joined = now.elements[static_cast<uint32_t>(i - 1)];
+	}
+	joined.append(value);
+	return set_element(name, index, joined);
+}
+
+bool shell_state::clear_element(std::string_view name, int64_t index) {
+	const auto it = _vars.find(name);
+	if (it == _vars.end() || it->second.array_slot == 0)
+		return true;
+	if (it->second.readonly)
+		return false;
+	const auto count = static_cast<int64_t>(storage_of(it->second).ends.size());
+	const int64_t i = index < 0 ? count + 1 + index : index;
+	if (i < 1 || i > count)
+		return true;
+	const std::string_view blank[] = {std::string_view{}};
+	return replace_elements(storage_of(it->second), static_cast<size_t>(i - 1),
+	                        static_cast<size_t>(i), blank);
+}
+
 bool shell_state::is_array(std::string_view name) const {
 	const auto it = _vars.find(name);
 	return it != _vars.end() && it->second.array_slot != 0;

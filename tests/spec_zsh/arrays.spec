@@ -242,3 +242,66 @@ s=xyz; echo $#s
 echo $nosuch[1]
 === expect
 [1]
+
+# --- element writes -------------------------------------------------------------
+
+--- a write past the end fills the gap
+f=(a b c); f[5]=e; echo $#f; printf '<%s>' "$f[@]"; echo
+
+--- a negative write counts from the end
+f=(a b c); f[-1]=z; echo $f; f[-3]=y; echo $f
+
+--- a write by subscript creates an array
+f[3]=x; echo $#f; printf '<%s>' "$f[@]"; echo
+
+--- an element is assigned, emptied and given blanks
+n(){ printf '<%s>' "$@"; echo; }
+f=(a b c); f[2]=; n "$f[@]"; f[2]="x y"; n "$f[@]"
+i=3; f[i]=Q; f[i-2]=P; f[$i]=R; echo $f
+
+--- text is appended to an element
+f=(a b c); f[2]+=X; echo $f; f[4]+=Y; echo $f $#f
+
+--- a splice replaces, deletes and inserts
+f=(a b c); f[2]=(); echo $#f $f
+f=(a b c); f[2]=(x y z); echo $#f $f
+f=(a b c d e); f[2,4]=(X); echo $#f $f
+f=(a b c d e); f[2,5]=(); echo $#f $f
+f=(a b c); f[5,6]=(x y); printf '<%s>' "$f[@]"; echo
+f=(a b c); f[2,1]=(I); echo $f
+f=(a b c); f[1,2]=z; echo $#f $f
+
+--- unset blanks an element and keeps the count
+f=(a b c); unset "f[2]"; echo $#f; printf '<%s>' "$f[@]"; echo
+i=3; unset "f[i]" "f[9]"; echo $#f; printf '<%s>' "$f[@]"; echo
+
+--- an element write is traced
+f=(a b); set -x; f[2]=x; f[3]=(y z); set +x
+
+--- element assignments interleave with scalars
+a=2 f[a]=x b=$f[2]; echo $b
+
+--- a write to index zero is refused [divergence: zsh exits 1; refused assignments exit 2 in lesh]
+f=(a b); f[0]=z
+echo not reached
+=== expect [status: 2] [stderr]
+
+--- a negative write before the start is refused [divergence: zsh prepends the element; lesh refuses, as the owner decided]
+f=(y b z); f[-4]=q
+echo not reached
+=== expect [status: 2] [stderr]
+
+--- an element write to a readonly array is refused [divergence: zsh exits 1; 2 in lesh]
+f=(a); readonly f; f[1]=x
+echo not reached
+=== expect [status: 2] [stderr]
+
+--- an element write to a scalar is refused [divergence: zsh assigns the scalar's characters; lesh has not built that and refuses]
+s=abc; s[1]=X
+echo not reached
+=== expect [status: 2] [stderr]
+
+--- an element write cannot prefix a command [divergence: zsh makes it temporary for the command; lesh refuses, as the owner decided]
+f=(a b); f[1]=x true
+echo not reached
+=== expect [status: 2] [stderr]

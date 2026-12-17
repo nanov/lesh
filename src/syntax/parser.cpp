@@ -47,6 +47,9 @@ struct assignment_head {
 	bool list_capable = false;
 	// Not a plain `NAME=value`: it is an extended assignment whatever follows.
 	bool extended = false;
+	// An assignment of either kind; false for every other word. One scan
+	// answers both questions, so a command word is read once, as it was before.
+	bool assignment = false;
 	uint32_t flags = 0;  // extended_assignment_flags
 };
 
@@ -56,10 +59,17 @@ assignment_head classify_head(std::string_view text) noexcept {
 	                        static_cast<unsigned char>(text[0])))
 		return head;
 	size_t i = 1;
-	while (i < text.size() && lesh::string_utils::is_valid_var_name_non_first_char(
-	                              static_cast<unsigned char>(text[i])))
-		++i;
-	if (i < text.size() && text[i] == '[') {
+	for (; i < text.size(); ++i) {
+		// A line continuation inside the name, as looks_like_assignment reads it.
+		if (text[i] == '\\' && i + 1 < text.size() && text[i + 1] == '\n') {
+			++i;
+			continue;
+		}
+		if (!lesh::string_utils::is_valid_var_name_non_first_char(
+		        static_cast<unsigned char>(text[i])))
+			break;
+	}
+	if (i < text.size() && text[i] == '[') [[unlikely]] {
 		const uint32_t close = subscript_end(text, static_cast<uint32_t>(i), false);
 		if (close == i)
 			return head;
@@ -75,6 +85,7 @@ assignment_head classify_head(std::string_view text) noexcept {
 	if (i >= text.size() || text[i] != '=')
 		return {};
 	head.list_capable = i + 1 == text.size();
+	head.assignment = true;
 	return head;
 }
 
@@ -1374,32 +1385,34 @@ private:
 						continue;
 				}
 				const uint32_t at = advance();
-				// An assignment POSIX has no spelling for (#283), in the prefix only:
-				// after the command name `f+=x` is an argument like any other.
+				node_kind kind = node_kind::word;
+				word_role role = word_role::ordinary;
 				if (!seen_command_name) {
-					const assignment_head head = extended_head_at(at);
+					// One read of the word answers both: a plain assignment, an
+					// assignment POSIX has no spelling for (#283), or the command
+					// name. After the name `f+=x` is an argument like any other.
+					const assignment_head head = classify_head(text_of_token(at));
 					if (head.list_capable && peek().kind == token_kind::lparen &&
-					    (peek().flags & flag_preceded_by_blank) == 0) {
+					    (peek().flags & flag_preceded_by_blank) == 0) [[unlikely]] {
 						_scratch.push(parse_array_list(at, head.flags));
 						continue;
 					}
-					if (head.extended) {
+					if (head.extended) [[unlikely]] {
 						// word_node's `aux` slot carries the flags here, not a role.
 						_scratch.push(word_node(at, node_kind::extended_assignment,
 						                        static_cast<word_role>(head.flags)));
 						continue;
 					}
-				}
-				node_kind kind = node_kind::word;
-				word_role role = word_role::ordinary;
-				if (!seen_command_name && looks_like_assignment(text_of_token(at)))
-					kind = node_kind::assignment;
-				else if (!seen_command_name) {
-					seen_command_name = true;
-					// The flip IS the classification: this word names the command
-					// (#103). The expander treats it exactly as ordinary; the role is
-					// for the readers that resolve it - highlighter, completer.
-					role = word_role::command_name;
+					if (head.assignment) {
+						kind = node_kind::assignment;
+					} else {
+						seen_command_name = true;
+						// The flip IS the classification: this word names the
+						// command (#103). The expander treats it exactly as
+						// ordinary; the role is for the readers that resolve it -
+						// highlighter, completer.
+						role = word_role::command_name;
+					}
 				}
 				_scratch.push(word_node(at, kind, role));
 				continue;
@@ -1828,11 +1841,7 @@ private:
 	[[nodiscard]] assignment_head extended_head_at(uint32_t i) const noexcept {
 		if (_tree.token_at(i).kind != token_kind::word)
 			return {};
-		const assignment_head head = classify_head(text_of_token(i));
-		// The subscripted heads are step 4's.
-		if ((head.flags & extended_subscript) != 0)
-			return {};
-		return head;
+		return classify_head(text_of_token(i));
 	}
 
 	// `NAME=(`, the `(` not yet consumed: the list's words up to the `)` (#283).

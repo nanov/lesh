@@ -2252,4 +2252,19 @@ TEST_F(AllocationTest, BraceExpansionStaysInTheArena) {
 	}
 }
 
+TEST_F(AllocationTest, AssigningAnElementInPlaceCostsNoHeap) {
+	const std::vector<std::string> text = numbered(64);
+	const std::vector<std::string_view> elements = views_of(text);
+	runtime::shell_state state;
+	ASSERT_TRUE(state.set_array("f", elements));
+	bool ok = false;
+	const size_t counted = mallocs_during([&] {
+		ok = state.set_element("f", 10, "same-len") && state.set_element("f", 20, "short") &&
+		     state.clear_element("f", 30);
+	});
+	EXPECT_TRUE(ok);
+	EXPECT_EQ(counted, 0u) << "a same-or-shorter element write reallocated";
+	EXPECT_EQ(state.array_length("f"), 64u);
+}
+
 #endif

@@ -212,6 +212,24 @@ public:
 	// an unset name becomes a new Array.
 	[[nodiscard]] bool append_array(std::string_view name,
 	                                std::span<const std::string_view> elements);
+	// ELEMENT WRITES (#283 step 4). An index is 1-based and a negative one counts
+	// back from the end; one that lands at 0 or before the start is refused,
+	// where zsh would prepend. A write past the end fills the gap with empty
+	// elements. An unset name becomes an Array; a scalar is refused, since
+	// assigning a scalar's characters is not built.
+	//
+	// `f[i]=v`.
+	[[nodiscard]] bool set_element(std::string_view name, int64_t index, std::string_view value);
+	// `f[i]+=v`: text appended to the element, which is empty when absent.
+	[[nodiscard]] bool append_element(std::string_view name, int64_t index,
+	                                  std::string_view value);
+	// `f[a,b]=(...)`, `f[i]=(...)` and `f[a,b]=v`: elements a..b replaced by
+	// `with`. `a > b` inserts before `a`, so `f[2]=()` deletes the second.
+	[[nodiscard]] bool splice(std::string_view name, int64_t first, int64_t last,
+	                          std::span<const std::string_view> with);
+	// `unset 'f[i]'`: the element becomes empty and the count stays, as in zsh.
+	// An index outside the Array is no write at all, and succeeds.
+	[[nodiscard]] bool clear_element(std::string_view name, int64_t index);
 	[[nodiscard]] bool is_array(std::string_view name) const;
 	// The element count, or zero for a name that is not an Array.
 	[[nodiscard]] size_t array_length(std::string_view name) const;
@@ -1098,6 +1116,14 @@ private:
 	[[nodiscard]] variable* array_target(std::string_view name, bool& created);
 	[[nodiscard]] bool fill_array(variable& v, std::span<const std::string_view> elements,
 	                              bool append);
+	// The entry an element write lands in, an Array whatever it was: null, with
+	// the refusal worded, for a readonly name or a scalar.
+	[[nodiscard]] variable* element_target(std::string_view name, bool& created);
+	// Elements [first, last) of `a`, 0-based, replaced by `with`; a `first` past
+	// the end pads with empty elements first. The one primitive every element
+	// write is, so a same-size replace moves no byte it does not have to.
+	[[nodiscard]] static bool replace_elements(array_storage& a, size_t first, size_t last,
+	                                           std::span<const std::string_view> with);
 	struct alias_entry {
 		explicit alias_entry(std::string_view v, origin w = {}) : value(v), where(w) {}
 		std::string value;

@@ -2634,7 +2634,19 @@ bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index 
 	const std::string_view head = t.text_of_token(t.token_at(self.first_token));
 	const std::string_view name = extended_name(head);
 	const bool append = (self.aux & syntax::extended_append) != 0;
+	// The `=` after the name and its subscript: `f[i=1]=v` has one inside.
+	size_t eq = name.size();
+	std::string_view subscript;
+	if (eq < head.size() && head[eq] == '[') {
+		const uint32_t close = syntax::subscript_end(head, static_cast<uint32_t>(eq), false);
+		subscript = head.substr(eq + 1, close - eq - 2);
+		eq = close;
+	}
+	if (append)
+		++eq;
 	expander ex = make_expander();
+	if ((self.aux & syntax::extended_subscript) != 0)
+		return apply_element_assignment(t, n, head, name, subscript, eq, ex, blocks, traced);
 	if ((self.aux & syntax::extended_list) != 0) {
 		// Every word of the list expanded as a command's argument is - split,
 		// globbed, quote-removed - into ONE run of fields, then copied in whole.
@@ -2672,7 +2684,6 @@ bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index 
 		return true;
 	}
 	// `NAME+=value`: one more element of an Array, or more text on a scalar.
-	const size_t eq = head.find('=');
 	const std::string_view value =
 		ex.expand_value(head.substr(eq + 1), value_context::assignment);
 	if (expansion_failed(ex))
@@ -2701,6 +2712,78 @@ bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index 
 		std::memcpy(line, head.data(), eq + 1);
 		std::memcpy(line + eq + 1, value.data(), value.size());
 		traced.push({line, eq + 1 + value.size()});
+	}
+	return true;
+}
+
+// `f[i]=v`, `f[i]+=v`, `f[a,b]=v`, `f[i]=(...)` and `f[a,b]=(...)` (#283 step
+// 4). The subscript is evaluated first, then the value, as zsh orders them, and
+// nothing is written until both have expanded.
+bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n,
+                                                     std::string_view head, std::string_view name,
+                                                     std::string_view subscript, size_t eq,
+                                                     expander& ex, arena_blocks& blocks,
+                                                     arena_array<std::string_view>& traced) {
+	const node& self = t[n];
+	const bool append = (self.aux & syntax::extended_append) != 0;
+	const bool list = (self.aux & syntax::extended_list) != 0;
+	int64_t first = 0;
+	int64_t last = 0;
+	bool range = false;
+	if (ex.evaluate_subscript(subscript, first, last, range) != expansion_status::ok) {
+		(void)expansion_failed(ex);
+		return true;
+	}
+	if (append && (list || range)) {
+		// zsh's `f[i]+=(...)` and `f[a,b]+=v` have no lesh spelling yet.
+		report("%.*s: appending to a subscript range or with a list is not supported",
+		       static_cast<int>(head.size() - 1), head.data());
+		return false;
+	}
+	arena_array<std::string_view> values{_pool, 8};
+	if (list) {
+		for (uint32_t i = 0; i < self.children_count; ++i)
+			(void)ex.expand_word(t, t.child_of(self, i), values);
+	} else {
+		values.push(ex.expand_value(head.substr(eq + 1), value_context::assignment));
+	}
+	if (expansion_failed(ex))
+		return true;
+	const std::span<const std::string_view> with{values.data(), values.size()};
+	bool ok = false;
+	if (list || range)
+		ok = _state.splice(name, first, range ? last : first, with);
+	else if (append)
+		ok = _state.append_element(name, first, values[0]);
+	else
+		ok = _state.set_element(name, first, values[0]);
+	if (!ok) {
+		shell_state::report_readonly({}, name);
+		return false;
+	}
+	if (_state.opts().trace) {
+		// The head as written, then what landed: `f[2]=v`, `f[2]=( a b )`.
+		size_t bytes = eq + 1 + 3;
+		for (const std::string_view v : values)
+			bytes += v.size() + 1;
+		char* line = blocks.take(bytes, 1);
+		size_t at = 0;
+		const auto put = [&](std::string_view piece) {
+			std::memcpy(line + at, piece.data(), piece.size());
+			at += piece.size();
+		};
+		put(head.substr(0, eq + 1));
+		if (list) {
+			put("( ");
+			for (const std::string_view v : values) {
+				put(v);
+				put(" ");
+			}
+			put(")");
+		} else {
+			put(values[0]);
+		}
+		traced.push({line, at});
 	}
 	return true;
 }

@@ -609,3 +609,122 @@ TEST_F(BraceExpansion, APatternAndARedirectionTargetAreNotExpanded) {
 	const tree t = parse(pool, "case {a,b} in {a,b}) ;; esac");
 	ASSERT_FALSE(t.has_errors());
 }
+
+// --- element writes (step 4) ----------------------------------------------------
+
+TEST(ShellStateArray, SetElementReplacesFillsAndCreates) {
+	shell_state state;
+	ASSERT_TRUE(state.set_element("f", 3, "x"));
+	EXPECT_EQ(elements_of(state, "f"), (strings{"", "", "x"}));
+	ASSERT_TRUE(state.set_element("f", 1, "longer"));
+	ASSERT_TRUE(state.set_element("f", -1, "z"));
+	EXPECT_EQ(elements_of(state, "f"), (strings{"longer", "", "z"}));
+}
+
+TEST(ShellStateArray, AWriteBeforeTheStartIsRefusedAndChangesNothing) {
+	shell_state state;
+	const std::string_view abc[] = {"a", "b", "c"};
+	ASSERT_TRUE(state.set_array("f", abc));
+	EXPECT_FALSE(state.set_element("f", 0, "z"));
+	EXPECT_FALSE(state.set_element("f", -4, "z"));
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "b", "c"}));
+	EXPECT_FALSE(state.set_element("g", 0, "z"));
+	EXPECT_FALSE(state.is_array("g")) << "a refused write created the name";
+}
+
+TEST(ShellStateArray, AScalarRefusesAnElementWrite) {
+	shell_state state;
+	ASSERT_TRUE(state.set("s", "abc"));
+	EXPECT_FALSE(state.set_element("s", 1, "X"));
+	std::string_view value;
+	ASSERT_TRUE(state.lookup("s", value));
+	EXPECT_EQ(value, "abc");
+}
+
+TEST(ShellStateArray, SpliceReplacesDeletesInsertsAndPads) {
+	shell_state state;
+	const std::string_view abcde[] = {"a", "b", "c", "d", "e"};
+	const std::string_view x[] = {"X"};
+	const std::string_view xyz[] = {"x", "y", "z"};
+	ASSERT_TRUE(state.set_array("f", abcde));
+	ASSERT_TRUE(state.splice("f", 2, 4, x));
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "X", "e"}));
+	ASSERT_TRUE(state.splice("f", 2, 2, {}));
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "e"}));
+	ASSERT_TRUE(state.splice("f", 2, 1, xyz));
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "x", "y", "z", "e"}));
+	ASSERT_TRUE(state.splice("f", 7, 8, x));
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "x", "y", "z", "e", "", "X"}));
+}
+
+TEST(ShellStateArray, AValueReadFromTheSameArrayIsCopiedBeforeTheMove) {
+	shell_state state;
+	const std::string_view in[] = {"first", "second"};
+	ASSERT_TRUE(state.set_array("f", in));
+	parameter_value v;
+	ASSERT_TRUE(state.lookup_value("f", v));
+	const std::string_view second = v.elements[1];
+	ASSERT_TRUE(state.set_element("f", 1, second));
+	EXPECT_EQ(elements_of(state, "f"), (strings{"second", "second"}));
+}
+
+TEST(ShellStateArray, AppendElementAddsText) {
+	shell_state state;
+	const std::string_view abc[] = {"a", "b", "c"};
+	ASSERT_TRUE(state.set_array("f", abc));
+	ASSERT_TRUE(state.append_element("f", 2, "X"));
+	ASSERT_TRUE(state.append_element("f", 4, "Y"));
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "bX", "c", "Y"}));
+}
+
+TEST(ShellStateArray, ClearElementBlanksAndKeepsTheCount) {
+	shell_state state;
+	const std::string_view abc[] = {"a", "b", "c"};
+	ASSERT_TRUE(state.set_array("f", abc));
+	ASSERT_TRUE(state.clear_element("f", 2));
+	ASSERT_TRUE(state.clear_element("f", 9));
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "", "c"}));
+	state.mark_readonly("f");
+	EXPECT_FALSE(state.clear_element("f", 1));
+}
+
+TEST_F(ParserArray, ASubscriptedHeadIsAnExtendedAssignment) {
+	const tree t = parse(pool, "f[i+1]=x g[2]+=y h[1,2]=(a b)");
+	ASSERT_FALSE(t.has_errors());
+	const node& cmd = t[first_command(t)];
+	ASSERT_EQ(cmd.children_count, 3u);
+	EXPECT_EQ(t[t.child_of(cmd, 0)].aux, uint32_t{extended_subscript});
+	EXPECT_EQ(t[t.child_of(cmd, 1)].aux, uint32_t{extended_subscript | extended_append});
+	EXPECT_EQ(t[t.child_of(cmd, 2)].aux, uint32_t{extended_subscript | extended_list});
+}
+
+TEST_F(ParserArray, ASubscriptedWordAfterTheCommandNameIsAnArgument) {
+	const tree t = parse(pool, "echo a[1]=x");
+	ASSERT_FALSE(t.has_errors());
+	EXPECT_EQ(t[t.child_of(t[first_command(t)], 1)].kind, node_kind::word);
+}
+
+TEST_F(ExecutorArray, ElementWritesEvaluateTheSubscript) {
+	EXPECT_EQ(run("i=2; f=(a b c); f[i]=X; f[i+1]+=Y; f[1,1]=(p q)"), 0);
+	EXPECT_EQ(elements_of(state, "f"), (strings{"p", "q", "X", "cY"}));
+}
+
+TEST_F(ExecutorArray, UnsetBlanksAnElement) {
+	ASSERT_EQ(run("f=(a b c); i=1; unset 'f[2]' \"f[$i]\" 'f[9]'"), 0);
+	EXPECT_EQ(elements_of(state, "f"), (strings{"", "", "c"}));
+	state.set_interactive(true);
+	EXPECT_EQ(run("unset 'x[1]' 2>/dev/null"), 2) << "not an array: still not a name";
+}
+
+TEST_F(ExecutorArray, ARefusedElementWriteIsAnAssignmentError) {
+	state.set_interactive(true);
+	ASSERT_EQ(run("f=(a b)"), 0);
+	EXPECT_EQ(run("f[0]=z 2>/dev/null"), 2);
+	EXPECT_EQ(run("f[2]+=(x) 2>/dev/null"), 2);
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "b"}));
+}
+
+TEST_F(ExecutorArray, AnElementWriteIsTraced) {
+	EXPECT_EQ(capture("f=(a b); set -x; f[2]=x; f[3]=(y z); set +x", "2"),
+	          "+ f[2]=x\n+ f[3]=( y z )\n+ set +x\n");
+}

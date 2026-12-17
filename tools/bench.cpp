@@ -338,6 +338,47 @@ int main() {
 		}
 	}
 
+	// Arrays and brace expansion (#283), apart from the rows above so those stay
+	// the scalar gate. The expander gets the state as its arithmetic variables,
+	// because a subscript is arithmetic.
+	report_header("expansion: arrays and braces (per word, no execution)");
+	{
+		runtime::shell_state state;
+		const std::string_view elements[] = {"one", "two", "three", "four", "five"};
+		std::ignore = state.set_array("f", elements);
+		std::ignore = state.set("i", "2");
+		const Case array_cases[] = {
+			{"element $f[i]",      "echo $f[i]"},
+			{"all \"$f[@]\"",      "echo \"$f[@]\""},
+			{"range {1..100}",     "echo {1..100}"},
+		};
+		for (const auto& c : array_cases) {
+			buffer_pool pool{BUFFER_POOL_SIZE};
+			const syntax::tree t = syntax::parse(pool, c.source);
+			metrics::allocations().reset();
+			{
+				runtime::expander ex{pool, state, nullptr, true, &state, &state};
+				arena_array<std::string_view> fields{pool, 8};
+				const syntax::node_index cmd = t.child_of(t[t.root()], 0);
+				for (uint32_t k = 0; k < t[cmd].children_count; ++k)
+					ex.expand_word(t, t.child_of(t[cmd], k), fields);
+			}
+			const auto counts = metrics::allocations();
+			const double ns = time_ns(kIterations, [&] {
+				buffer_pool inner{BUFFER_POOL_SIZE};
+				const syntax::tree u = syntax::parse(inner, c.source);
+				runtime::expander ex{inner, state, nullptr, true, &state, &state};
+				arena_array<std::string_view> fields{inner, 8};
+				const syntax::node_index cmd = u.child_of(u[u.root()], 0);
+				for (uint32_t k = 0; k < u[cmd].children_count; ++k)
+					ex.expand_word(u, u.child_of(u[cmd], k), fields);
+			});
+			std::printf("%-22s %10zu %10zu %10zu %12.0f\n", c.name,
+			            counts.pool_allocations, counts.heap_allocations,
+			            counts.bytes_from_pool + counts.bytes_from_heap, ns);
+		}
+	}
+
 	// Keystroke latency. The line editor re-lexes on every keystroke for
 	// highlighting, so this is the number that decides whether that is viable. It
 	// becomes a gate in Phase 4; until then it is a reading.
