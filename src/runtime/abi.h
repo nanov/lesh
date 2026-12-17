@@ -81,7 +81,9 @@ int32_t lesh_option_name(lesh_shell* shell, size_t index, char* out, size_t capa
 
 /* --- variables and the environment --------------------------------------- */
 
-/* A shell variable's value. LESH_ERR_NOTFOUND when unset. */
+/* A shell variable's value. LESH_ERR_NOTFOUND when unset. An Array (#283)
+ * reads as its elements joined by one space; setting the name replaces it with
+ * a scalar. */
 int32_t lesh_var_get(lesh_shell* shell, const char* name, size_t name_len, char* out,
                      size_t capacity, size_t* length_out);
 

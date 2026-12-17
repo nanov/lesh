@@ -1,0 +1,433 @@
+#include "runtime/abi.h"
+#include "runtime/executor.h"
+#include "runtime/shell_state.h"
+#include "syntax/parser.h"
+
+#include "temp_path.h"
+
+#include <gtest/gtest.h>
+
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using namespace lesh::runtime;
+using namespace lesh::syntax;
+
+// zsh arrays (#283): the state that holds them, and the executor that writes
+// them. The expander's half is in expander_tests.cpp, the parser's in
+// parser_tests.cpp, and what they cost in allocation_tests.cpp.
+
+namespace {
+
+std::vector<std::string> elements_of(const shell_state& state, std::string_view name) {
+	parameter_value v;
+	std::vector<std::string> out;
+	if (!state.lookup_value(name, v) || !v.is_array)
+		return {"<not an array>"};
+	for (uint32_t i = 0; i < v.elements.count; ++i)
+		out.emplace_back(v.elements[i]);
+	return out;
+}
+
+using strings = std::vector<std::string>;
+
+} // namespace
+
+// --- the state ----------------------------------------------------------------
+
+TEST(ShellStateArray, SetStoresTheElementsInOrder) {
+	shell_state state;
+	const std::string_view in[] = {"a", "", "b c"};
+	ASSERT_TRUE(state.set_array("f", in));
+	EXPECT_TRUE(state.is_array("f"));
+	EXPECT_EQ(state.array_length("f"), 3u);
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "", "b c"}));
+}
+
+TEST(ShellStateArray, AnArrayIsUnsetToEveryScalarReader) {
+	shell_state state;
+	const std::string_view in[] = {"7"};
+	ASSERT_TRUE(state.set_array("f", in));
+	std::string_view value;
+	EXPECT_FALSE(state.lookup("f", value));
+	EXPECT_FALSE(state.defined("f"));
+	EXPECT_EQ(state.get("f"), 0);
+}
+
+TEST(ShellStateArray, AppendGrowsAnArrayAndPromotesAScalar) {
+	shell_state state;
+	const std::string_view ab[] = {"a", "b"};
+	const std::string_view cd[] = {"c", "d"};
+	ASSERT_TRUE(state.set_array("f", ab));
+	ASSERT_TRUE(state.append_array("f", cd));
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "b", "c", "d"}));
+
+	ASSERT_TRUE(state.set("s", "x"));
+	ASSERT_TRUE(state.append_array("s", cd));
+	EXPECT_EQ(elements_of(state, "s"), (strings{"x", "c", "d"}));
+
+	ASSERT_TRUE(state.append_array("u", cd));
+	EXPECT_EQ(elements_of(state, "u"), (strings{"c", "d"}));
+}
+
+TEST(ShellStateArray, AScalarWriteMakesTheNameAScalarAgain) {
+	shell_state state;
+	const std::string_view ab[] = {"a", "b"};
+	ASSERT_TRUE(state.set_array("f", ab));
+	ASSERT_TRUE(state.set("f", "c"));
+	EXPECT_FALSE(state.is_array("f"));
+	std::string_view value;
+	ASSERT_TRUE(state.lookup("f", value));
+	EXPECT_EQ(value, "c");
+}
+
+TEST(ShellStateArray, AReleasedSlotIsReusedByTheNextArray) {
+	// ASan cannot see a stale slot - it is an index, not a pointer - so reuse is
+	// asserted by what the NEW array holds rather than by a crash.
+	shell_state state;
+	const std::string_view ab[] = {"a", "b"};
+	const std::string_view xyz[] = {"x", "y", "z"};
+	ASSERT_TRUE(state.set_array("f", ab));
+	ASSERT_TRUE(state.unset("f"));
+	ASSERT_TRUE(state.set_array("g", xyz));
+	EXPECT_EQ(elements_of(state, "g"), (strings{"x", "y", "z"}));
+	EXPECT_FALSE(state.is_array("f"));
+	ASSERT_TRUE(state.set("g", "scalar"));
+	ASSERT_TRUE(state.set_array("h", ab));
+	EXPECT_EQ(elements_of(state, "h"), (strings{"a", "b"}));
+	ASSERT_TRUE(state.set_array("g", xyz));
+	EXPECT_EQ(elements_of(state, "h"), (strings{"a", "b"})) << "two names, one slot";
+	EXPECT_EQ(elements_of(state, "g"), (strings{"x", "y", "z"}));
+}
+
+TEST(ShellStateArray, AReadonlyNameRefusesEveryArrayWrite) {
+	shell_state state;
+	const std::string_view ab[] = {"a", "b"};
+	ASSERT_TRUE(state.set_array("f", ab));
+	state.mark_readonly("f");
+	EXPECT_FALSE(state.set_array("f", ab));
+	EXPECT_FALSE(state.append_array("f", ab));
+	EXPECT_FALSE(state.unset("f"));
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "b"}));
+	state.mark_readonly("r");
+	EXPECT_FALSE(state.set_array("r", ab));
+	EXPECT_FALSE(state.is_array("r"));
+}
+
+TEST(ShellStateArray, TheListingRowsCarryTheElements) {
+	shell_state state;
+	const std::string_view ab[] = {"a", "b"};
+	ASSERT_TRUE(state.set_array("f", ab));
+	bool seen = false;
+	for (const auto& row : state.variables()) {
+		if (row.name != "f")
+			continue;
+		seen = true;
+		EXPECT_TRUE(row.is_array);
+		ASSERT_EQ(row.elements.count, 2u);
+		EXPECT_EQ(row.elements[1], "b");
+	}
+	EXPECT_TRUE(seen);
+}
+
+TEST(ShellStateArray, TheEnvironmentLeavesAnExportedArrayOut) {
+	shell_state state;
+	const std::string_view ab[] = {"a", "b"};
+	ASSERT_TRUE(state.set_array("LESH_ARRAY_TEST", ab));
+	state.mark_exported("LESH_ARRAY_TEST");
+	EXPECT_TRUE(state.is_exported("LESH_ARRAY_TEST"));
+	for (char** e = state.environment_block(); *e != nullptr; ++e)
+		EXPECT_NE(std::strncmp(*e, "LESH_ARRAY_TEST=", 16), 0) << *e;
+	// The flag stays, and catches the next scalar.
+	ASSERT_TRUE(state.set("LESH_ARRAY_TEST", "now"));
+	bool found = false;
+	for (char** e = state.environment_block(); *e != nullptr; ++e)
+		found = found || std::strcmp(*e, "LESH_ARRAY_TEST=now") == 0;
+	EXPECT_TRUE(found);
+}
+
+TEST(ShellStateArray, ASavedValueRoundTripsAnArray) {
+	shell_state state;
+	const std::string_view ab[] = {"a", "b c"};
+	ASSERT_TRUE(state.set_array("f", ab));
+	shell_state::saved_value saved = state.save_value("f");
+	ASSERT_TRUE(state.set("f", "temporary"));
+	state.restore_value(std::move(saved));
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "b c"}));
+
+	shell_state::saved_value none = state.save_value("nothing");
+	ASSERT_TRUE(state.set("nothing", "x"));
+	state.restore_value(std::move(none));
+	std::string_view value;
+	EXPECT_FALSE(state.lookup("nothing", value));
+}
+
+TEST(ShellStateArray, TooManyElementsIsRefusedAndChangesNothing) {
+	shell_state state;
+	const std::string_view ab[] = {"a", "b"};
+	ASSERT_TRUE(state.set_array("f", ab));
+	// A span that claims more than the cap; no element is read before the
+	// count is checked, so the pointer is never dereferenced.
+	const std::string_view* const many = ab;
+	const std::span<const std::string_view> huge{many, shell_state::kMaxArrayElements + 1};
+	EXPECT_FALSE(state.set_array("f", huge));
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "b"}));
+	EXPECT_FALSE(state.set_array("g", huge));
+	EXPECT_FALSE(state.is_array("g"));
+}
+
+TEST(ShellStateArray, TheAbiReadsAnArrayJoinedAndWritesAScalar) {
+	shell_state state;
+	const std::string_view in[] = {"a", "b c", ""};
+	ASSERT_TRUE(state.set_array("f", in));
+	char out[16];
+	size_t length = 0;
+	ASSERT_EQ(lesh_var_get(abi_handle(state), "f", 1, out, sizeof out, &length), LESH_OK);
+	EXPECT_EQ(std::string_view(out, length), "a b c ");
+	EXPECT_EQ(lesh_var_get(abi_handle(state), "f", 1, out, 2, &length), LESH_ERR_TOOSMALL);
+	EXPECT_EQ(length, 6u);
+
+	const char* names[] = {"f"};
+	const size_t name_lens[] = {1};
+	const char* values[] = {"scalar"};
+	const size_t value_lens[] = {6};
+	int32_t status = -1;
+	ASSERT_EQ(lesh_var_set(abi_handle(state), names, name_lens, values, value_lens, 1, nullptr,
+	                       &status),
+	          0);
+	EXPECT_FALSE(state.is_array("f"));
+}
+
+// --- the executor -------------------------------------------------------------
+
+namespace {
+
+class ExecutorArray : public ::testing::Test {
+protected:
+	lesh::buffer_pool pool{1024 * 64};
+	shell_state state;
+	lesh::testing::temp_path scratch;
+
+	int run(std::string_view src) {
+		const tree t = parse(pool, src);
+		tree_walking_executor ex{pool, state};
+		return ex.run(t);
+	}
+	std::string capture(std::string_view src, std::string_view fd = "1") {
+		const std::string path = scratch.file("array_capture.txt");
+		std::remove(path.c_str());
+		std::string wrapped{"{ "};
+		wrapped.append(src);
+		wrapped += "; } ";
+		wrapped.append(fd);
+		wrapped += "> ";
+		wrapped += path;
+		(void)run(wrapped);
+		std::ifstream in{path};
+		std::ostringstream text;
+		text << in.rdbuf();
+		std::remove(path.c_str());
+		return text.str();
+	}
+};
+
+} // namespace
+
+TEST_F(ExecutorArray, AssignmentsApplyInTheOrderTheyAreWritten) {
+	EXPECT_EQ(run("a=1 f=($a 2) b=$f"), 0);
+	EXPECT_EQ(elements_of(state, "f"), (strings{"1", "2"}));
+	std::string_view b;
+	ASSERT_TRUE(state.lookup("b", b));
+	EXPECT_EQ(b, "1 2");
+}
+
+TEST_F(ExecutorArray, AListIsExpandedLikeArguments) {
+	ASSERT_TRUE(state.set("x", "p q"));
+	EXPECT_EQ(run("f=($x \"$x\" '' 'lit*')"), 0);
+	EXPECT_EQ(elements_of(state, "f"), (strings{"p", "q", "p q", "", "lit*"}));
+}
+
+TEST_F(ExecutorArray, TheStatusIsTheLastCommandSubstitutions) {
+	EXPECT_EQ(run("f=($(exit 3))"), 3);
+	EXPECT_EQ(run("f=(a)"), 0);
+}
+
+TEST_F(ExecutorArray, ATraceSpellsTheListAsZshDoes) {
+	EXPECT_EQ(capture("set -x; f=(a b); f+=c; set +x", "2"), "+ f=( a b )\n+ f+=c\n+ set +x\n");
+}
+
+TEST_F(ExecutorArray, AnArrayAssignmentCannotPrefixACommand) {
+	state.set_interactive(true);  // report and carry on
+	EXPECT_EQ(run("f=(a b) true 2>/dev/null"), 2);
+	EXPECT_FALSE(state.is_array("f"));
+	EXPECT_EQ(run("f+=x true 2>/dev/null"), 2);
+}
+
+TEST_F(ExecutorArray, AScalarPrefixPutsAnArrayBack) {
+	ASSERT_EQ(run("f=(a b)"), 0);
+	EXPECT_EQ(capture("f=x command eval 'echo $f'; g() { echo $f; }; f=y g; echo $f"), "x\ny\na b\n");
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a", "b"}));
+}
+
+TEST_F(ExecutorArray, AppendingAValueToAScalarConcatenates) {
+	EXPECT_EQ(capture("s=x; s+=y; s+=$s; echo $s; u+=q; echo $u"), "xyxy\nq\n");
+}
+
+TEST_F(ExecutorArray, AReadonlyArrayRefusesTheWriteAndTheShellGoesOn) {
+	state.set_interactive(true);
+	ASSERT_EQ(run("f=(a); readonly f"), 0);
+	EXPECT_EQ(run("f+=(b) 2>/dev/null"), 2);
+	EXPECT_EQ(run("f+=b 2>/dev/null"), 2);
+	EXPECT_EQ(elements_of(state, "f"), (strings{"a"}));
+}
+
+TEST_F(ExecutorArray, TheListingsSayAnArrayInAFormTheShellReadsBack) {
+	ASSERT_EQ(run("f=(a 'b c' ''); readonly f"), 0);
+	EXPECT_EQ(capture("set | grep '^f='"), "f=('a' 'b c' '')\n");
+	EXPECT_EQ(capture("readonly -p | grep -A1 '^f='"), "f=('a' 'b c' '')\nreadonly f\n");
+	EXPECT_EQ(capture("export f; export -p | grep -c ' f'"), "0\n");
+}
+
+TEST_F(ExecutorArray, AnEmptyListIsNotAFunctionDefinition) {
+	EXPECT_EQ(run("f=()"), 0);
+	EXPECT_TRUE(state.is_array("f"));
+	EXPECT_EQ(state.array_length("f"), 0u);
+	EXPECT_FALSE(state.has_function("f="));
+}
+
+// --- the parser ---------------------------------------------------------------
+
+namespace {
+
+class ParserArray : public ::testing::Test {
+protected:
+	lesh::buffer_pool pool{1024 * 64};
+	node_index first_command(const tree& t) const { return t.child_of(t[t.root()], 0); }
+};
+
+} // namespace
+
+TEST_F(ParserArray, AListHeadIsOneNodeHoldingItsWords) {
+	const tree t = parse(pool, "f=(a 'b c' $x)");
+	ASSERT_FALSE(t.has_errors());
+	const node& cmd = t[first_command(t)];
+	ASSERT_EQ(cmd.children_count, 1u);
+	const node& list = t[t.child_of(cmd, 0)];
+	EXPECT_EQ(list.kind, node_kind::extended_assignment);
+	EXPECT_EQ(list.aux & extended_list, uint32_t{extended_list});
+	EXPECT_EQ(list.aux & extended_append, 0u);
+	EXPECT_EQ(list.children_count, 3u);
+}
+
+TEST_F(ParserArray, AppendFormsCarryTheirFlag) {
+	const tree t = parse(pool, "f+=(a) g+=b");
+	ASSERT_FALSE(t.has_errors());
+	const node& cmd = t[first_command(t)];
+	ASSERT_EQ(cmd.children_count, 2u);
+	EXPECT_EQ(t[t.child_of(cmd, 0)].aux, uint32_t{extended_append | extended_list});
+	const node& value = t[t.child_of(cmd, 1)];
+	EXPECT_EQ(value.kind, node_kind::extended_assignment);
+	EXPECT_EQ(value.aux, uint32_t{extended_append});
+}
+
+TEST_F(ParserArray, ABlankBeforeTheParenIsNotAList) {
+	EXPECT_TRUE(parse(pool, "f= (a)").has_errors());
+}
+
+TEST_F(ParserArray, AnEmptyListIsNotAFunction) {
+	const tree t = parse(pool, "f=()");
+	ASSERT_FALSE(t.has_errors());
+	EXPECT_EQ(t[t.child_of(t[first_command(t)], 0)].kind, node_kind::extended_assignment);
+}
+
+TEST_F(ParserArray, AListSpansLinesAndSkipsComments) {
+	const tree t = parse(pool, "f=(a\nb # c\nd)");
+	ASSERT_FALSE(t.has_errors());
+	EXPECT_EQ(t[t.child_of(t[first_command(t)], 0)].children_count, 3u);
+}
+
+TEST_F(ParserArray, AnOperatorInsideAListIsASyntaxError) {
+	EXPECT_TRUE(parse(pool, "f=(a;b)").has_errors());
+	EXPECT_TRUE(parse(pool, "f=(a|b)").has_errors());
+}
+
+TEST_F(ParserArray, AnUnclosedListIsIncompleteForTheEditor) {
+	const tree t = parse(pool, "f=(a b");
+	EXPECT_TRUE(t.has_errors());
+	EXPECT_TRUE(t.incomplete());
+}
+
+TEST_F(ParserArray, AfterTheCommandNameItIsAnArgument) {
+	const tree t = parse(pool, "echo f+=x");
+	ASSERT_FALSE(t.has_errors());
+	const node& cmd = t[first_command(t)];
+	EXPECT_EQ(t[t.child_of(cmd, 1)].kind, node_kind::word);
+}
+
+// --- the expander -------------------------------------------------------------
+
+namespace {
+
+class ExpanderArray : public ::testing::Test {
+protected:
+	lesh::buffer_pool pool{1024 * 64};
+	shell_state state;
+
+	strings expand(std::string_view src, bool zsh) {
+		const tree t = parse(pool, src);
+		const node_index cmd = t.child_of(t[t.root()], 0);
+		expander ex{pool, state, nullptr, true, nullptr, nullptr, false, zsh};
+		lesh::arena_array<std::string_view> fields{pool, 8};
+		for (uint32_t i = 0; i < t[cmd].children_count; ++i)
+			std::ignore = ex.expand_word(t, t.child_of(t[cmd], i), fields);
+		strings out;
+		for (const auto& f : fields)
+			out.emplace_back(f);
+		return out;
+	}
+	void set(std::string_view name, std::initializer_list<std::string_view> in) {
+		ASSERT_TRUE(state.set_array(name, std::span<const std::string_view>{in.begin(), in.size()}));
+	}
+};
+
+} // namespace
+
+TEST_F(ExpanderArray, OffSplitsEachElementLikeDollarAt) {
+	set("f", {"a b", "", "c"});
+	EXPECT_EQ(expand("echo $f", false), (strings{"echo", "a", "b", "c"}));
+	EXPECT_EQ(expand("echo x${f}y", false), (strings{"echo", "xa", "b", "cy"}));
+}
+
+TEST_F(ExpanderArray, OnKeepsEachElementWholeAndDropsEmpties) {
+	set("f", {"a b", "", "c*"});
+	EXPECT_EQ(expand("echo $f", true), (strings{"echo", "a b", "c*"}));
+	EXPECT_EQ(expand("echo x${f}y", true), (strings{"echo", "xa b", "c*y"}));
+}
+
+TEST_F(ExpanderArray, QuotedIsOneFieldJoinedOnIfs) {
+	set("f", {"a", "", "b"});
+	EXPECT_EQ(expand("echo \"$f\"", false), (strings{"echo", "a  b"}));
+	EXPECT_EQ(expand("echo \"$f\"", true), (strings{"echo", "a  b"}));
+}
+
+TEST_F(ExpanderArray, LengthIsTheElementCount) {
+	set("f", {"aaa", "", "b"});
+	EXPECT_EQ(expand("echo ${#f}", false), (strings{"echo", "3"}));
+}
+
+TEST_F(ExpanderArray, AnEmptyArrayIsNoFieldUnquotedAndOneQuoted) {
+	set("f", {});
+	EXPECT_EQ(expand("echo $f \"$f\"", true), (strings{"echo", ""}));
+	EXPECT_EQ(expand("echo $f \"$f\"", false), (strings{"echo", ""}));
+}
+
+TEST_F(ExpanderArray, TheColonTestIsAbsentWhenTheJoinIsEmpty) {
+	set("e", {""});
+	set("two", {"", ""});
+	EXPECT_EQ(expand("echo ${e:-x} ${e:+y}", false), (strings{"echo", "x"}));
+	EXPECT_EQ(expand("echo \"${two:-x}\"", false), (strings{"echo", " "}));
+}

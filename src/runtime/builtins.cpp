@@ -919,7 +919,31 @@ builtin_result builtin_exit(shell_state& state, char** argv) {
 // trip checks. A name that is MARKED BUT UNSET prints bare - `readonly x`,
 // `export x` - and printing `x=''` for it would create the variable on re-input,
 // naming something that does not exist. dash prints both forms bare (#71).
+// An Array's elements as a list a shell reads back (#283): `('a' 'b c' '')`.
+void print_array_list(const array_view& elements) {
+	std::fputc('(', stdout);
+	for (uint32_t i = 0; i < elements.count; ++i) {
+		if (i > 0)
+			std::fputc(' ', stdout);
+		print_single_quoted(elements[i]);
+	}
+	std::fputc(')', stdout);
+}
+
 void print_declaration(std::string_view keyword, const shell_state::variable_row& row) {
+	// An Array is not in the environment, so `export -p` has nothing to say of
+	// it; `readonly -p` says it in two lines a shell reads back, since a
+	// declaration utility takes no list (#283).
+	if (row.is_array) {
+		if (keyword != "readonly")
+			return;
+		std::fwrite(row.name.data(), 1, row.name.size(), stdout);
+		std::fputc('=', stdout);
+		print_array_list(row.elements);
+		std::fputc('\n', stdout);
+		std::printf("readonly %.*s\n", static_cast<int>(row.name.size()), row.name.data());
+		return;
+	}
 	std::printf("%.*s %.*s", static_cast<int>(keyword.size()), keyword.data(),
 	            static_cast<int>(row.name.size()), row.name.data());
 	if (row.assigned) {
@@ -1204,6 +1228,11 @@ void print_variables(const shell_state& state) {
 			continue;
 		std::fwrite(row.name.data(), 1, row.name.size(), stdout);
 		std::fputc('=', stdout);
+		if (row.is_array) {
+			print_array_list(row.elements);  // #283
+			std::fputc('\n', stdout);
+			continue;
+		}
 		bool bare = !row.value.empty();
 		for (const char c : row.value)
 			bare = bare && plain(static_cast<unsigned char>(c));

@@ -193,10 +193,32 @@ int32_t lesh_var_get(lesh_shell* shell, const char* name, size_t name_len, char*
 	++g_crossings;
 	if (malformed_get(shell, name, name_len, out, capacity))
 		return LESH_ERR_INVAL;
-	std::string_view value;
-	if (!state_of(shell).lookup(view(name, name_len), value))
+	parameter_value value;
+	if (!state_of(shell).lookup_value(view(name, name_len), value))
 		return LESH_ERR_NOTFOUND;
-	return copy_out(value, out, capacity, length_out);
+	if (!value.is_array)
+		return copy_out(value.scalar, out, capacity, length_out);
+	// An Array (#283) comes out as its elements joined by one space, which is
+	// what `"$f"` gives under the default IFS. Written piece by piece, so the
+	// copy-in/copy-out contract still allocates nothing.
+	const array_view& e = value.elements;
+	size_t total = e.count == 0 ? 0 : e.count - 1;
+	for (uint32_t i = 0; i < e.count; ++i)
+		total += e[i].size();
+	if (length_out != nullptr)
+		*length_out = total;
+	if (total > capacity)
+		return LESH_ERR_TOOSMALL;
+	size_t at = 0;
+	for (uint32_t i = 0; i < e.count; ++i) {
+		if (i > 0)
+			out[at++] = ' ';
+		const std::string_view piece = e[i];
+		if (!piece.empty())
+			std::memcpy(out + at, piece.data(), piece.size());
+		at += piece.size();
+	}
+	return LESH_OK;
 }
 
 int32_t lesh_var_set(lesh_shell* shell, const char* const* names, const size_t* name_lens,

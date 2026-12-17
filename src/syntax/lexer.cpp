@@ -1390,6 +1390,36 @@ token lexer::lex_word_segment(lex_mode mode) noexcept {
 	return finish(token_kind::seg_literal);
 }
 
+uint32_t subscript_end(std::string_view text, uint32_t open, bool inside_double_quotes) noexcept {
+	if (open >= text.size() || text[open] != '[')
+		return open;
+	const lexer scan{text};
+	uint32_t depth = 0;
+	const auto size = static_cast<uint32_t>(text.size());
+	for (uint32_t p = open; p < size;) {
+		const char c = text[p];
+		if (c == '\\' && p + 1 < size) {
+			p += 2;
+			continue;
+		}
+		if (c == '\'' || c == '"' || c == '`' ||
+		    (c == '$' && p + 1 < size && (text[p + 1] == '(' || text[p + 1] == '{'))) {
+			const uint32_t after = scan.skip_quoted_or_expansion(p, inside_double_quotes);
+			if (after > p) {
+				p = after;
+				continue;
+			}
+		}
+		if (c == '[') {
+			++depth;
+		} else if (c == ']' && --depth == 0) {
+			return p + 1;
+		}
+		++p;
+	}
+	return open;
+}
+
 token lexer::next(lex_mode mode) noexcept {
 	_incomplete = false;
 	_too_deep = false;

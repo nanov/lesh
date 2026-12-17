@@ -76,6 +76,20 @@ enum class node_kind : uint16_t {
 	// flag on `pipeline`, because a negated single command is not wrapped in a
 	// pipeline node at all.
 	negation,
+	// An assignment POSIX has no spelling for (#283): `f=(a b)`, `f+=(c)`,
+	// `f+=x`, and the subscripted `f[i]=x`, `f[i]+=x`, `f[a,b]=(...)`. Its first
+	// token is the HEAD word - `f=`, `f+=`, `f[i]=` for a list, where the text
+	// ends at the `=`, and the whole `f+=x` or `f[i]=x` otherwise. `aux` is
+	// extended_assignment_flags. With a list, the children are its words
+	// (`word_role::ordinary`), in order.
+	extended_assignment,
+};
+
+// What an extended_assignment says beyond its head's text.
+enum extended_assignment_flags : uint32_t {
+	extended_append = 1u << 0,     // `+=`
+	extended_list = 1u << 1,       // `=( ... )`: the children are the list's words
+	extended_subscript = 1u << 2,  // the head names an element: `f[i]=`
 };
 
 // What the GRAMMAR makes of a word, which decides how the expander treats it.
@@ -160,6 +174,7 @@ enum class parse_error : uint16_t {
 		case node_kind::case_item:   return "unterminated case pattern list";
 		case node_kind::subshell:    return "unterminated subshell";
 		case node_kind::brace_group: return "unterminated brace group";
+		case node_kind::extended_assignment: return "unterminated array assignment";
 		default:                     return nullptr;
 	}
 }

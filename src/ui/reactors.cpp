@@ -228,7 +228,8 @@ private:
 		const std::size_t nodes = _tree->node_count();
 		for (std::uint32_t i = 0; i < nodes; ++i) {
 			const node& n = (*_tree)[i];
-			if (n.kind == node_kind::assignment && n.first_token < tokens)
+			if ((n.kind == node_kind::assignment || n.kind == node_kind::extended_assignment) &&
+			    n.first_token < tokens)
 				_is_assignment[n.first_token] = 1;
 		}
 	}

@@ -68,7 +68,22 @@ enum class lex_mode : uint8_t {
 // in place as it consumes it, as the parser this one replaced did, rules both out.
 //
 // Restartable by construction: build one at any offset and lex from there.
+class lexer;
+
+// WHERE A SUBSCRIPT ENDS (#283): one past the `]` that matches the `[` at
+// `open`, or `open` itself when `text` holds no such `]`.
+//
+// Brackets are COUNTED, so `f[g[1]]` closes at the last one, and a quoted run
+// or a nested `$(...)`, `${...}` or backquote is stepped over whole by the same
+// scan the word lexer uses - a `]` inside one closes nothing. The token stream
+// does not change: the parser reads an assignment's head with this and the
+// expander a parameter's subscript, both over text the lexer already delimited.
+[[nodiscard]] uint32_t subscript_end(std::string_view text, uint32_t open,
+                                     bool inside_double_quotes) noexcept;
+
 class lexer {
+	friend uint32_t subscript_end(std::string_view, uint32_t, bool) noexcept;
+
 public:
 	constexpr lexer(std::string_view source, uint32_t position = 0) noexcept
 		: _source(source), _position(position) {}

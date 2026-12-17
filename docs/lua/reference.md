@@ -130,8 +130,8 @@ lesh: init.lua:9: unknown option 'noclober' (did you mean 'noclobber'?)
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| read | `lesh.var.NAME -> string` or `nil` | config | raises on a non-string key | available |
-| write | `lesh.var.NAME = string \| number \| false \| nil` | config, one crossing | raises for a bad name, a readonly variable, or another type. The export flag is left alone; `false` or nil unsets. | available |
+| read | `lesh.var.NAME -> string` or `nil` | config | raises on a non-string key. An Array (#283) reads as its elements joined by one space; there is no array-typed access yet. | available |
+| write | `lesh.var.NAME = string \| number \| false \| nil` | config, one crossing | raises for a bad name, a readonly variable, or another type. The export flag is left alone; `false` or nil unsets. Writing over an Array makes the name a scalar. | available |
 | table form | `lesh.var{ NAME = value, ... }` | config, one crossing | raises for a bad type or name before anything applies; a readonly variable raises after the crossing, with the other entries applied | available |
 
 A Lua table cannot hold nil, so a table form unsets with `false`. The single

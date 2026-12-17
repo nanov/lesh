@@ -8,6 +8,7 @@
 #include "syntax/ast.h"
 #include "syntax/lexer.h"
 
+#include <cstdint>
 #include <string_view>
 
 namespace lesh::runtime {
@@ -33,6 +34,32 @@ enum class replace_kind : uint8_t {
 // surveyed in #14 has: command substitution must run a command, and running a
 // command must expand words.
 
+// An Array's elements as the state stores them (#283): every element's bytes
+// packed into one buffer, and `ends[i]` one past element i's last byte. Reading
+// element i is two loads and no scan.
+//
+// A VIEW, VALID UNTIL THE NEXT WRITE TO ANY VARIABLE. A subscript can assign
+// (`$f[i++]`), so the expander evaluates every subscript first and looks the
+// name up again afterwards; it never holds one of these across an expansion
+// that could run code (#271 B-5's hazard, one level up).
+struct array_view {
+	const char* bytes = nullptr;
+	const uint32_t* ends = nullptr;
+	uint32_t count = 0;
+	// 0-based; `i < count`.
+	[[nodiscard]] std::string_view operator[](uint32_t i) const noexcept {
+		const uint32_t begin = i == 0 ? 0 : ends[i - 1];
+		return {bytes + begin, ends[i] - begin};
+	}
+};
+
+// One parameter's value: a scalar, or an Array's elements.
+struct parameter_value {
+	std::string_view scalar;
+	array_view elements;
+	bool is_array = false;
+};
+
 // What the expander needs from shell state, as a port - so it does not depend on
 // the state's representation, which #12 has not designed yet, and so tests can
 // supply a fake.
@@ -41,7 +68,17 @@ public:
 	virtual ~parameter_source() = default;
 	// False when the parameter is unset. An unset parameter expands to nothing;
 	// whether that is an error under `set -u` is the caller's policy, not ours.
+	//
+	// An ARRAY is not a scalar and this reports it unset (#283): every reader of
+	// `PATH`, `IFS` or `HOME` - and arithmetic - asks a scalar question.
 	[[nodiscard]] virtual bool lookup(std::string_view name, std::string_view& value) const = 0;
+	// The same lookup, answering an Array too. The default is a source with no
+	// arrays, so a fake that predates them keeps compiling and keeps meaning
+	// what it meant.
+	[[nodiscard]] virtual bool lookup_value(std::string_view name, parameter_value& out) const {
+		out.is_array = false;
+		return lookup(name, out.scalar);
+	}
 	[[nodiscard]] virtual std::string_view home_directory() const = 0;
 	// A NAMED user's home directory, for `~user`. False when there is no such user,
 	// which POSIX leaves unspecified and dash answers by leaving the word alone -
@@ -225,10 +262,10 @@ public:
 	         command_runner* runner = nullptr, bool glob_enabled = true,
 	         arithmetic_variables* vars = nullptr,
 	         parameter_assigner* assign = nullptr,
-	         bool unset_is_error = false) noexcept
+	         bool unset_is_error = false, bool zsh = false) noexcept
 		: _pool(pool), _blocks(pool), _params(params), _runner(runner),
 		  _glob_enabled(glob_enabled), _vars(vars), _assign(assign),
-		  _unset_is_error(unset_is_error) {}
+		  _unset_is_error(unset_is_error), _zsh(zsh) {}
 
 	// True when an expansion reported an error POSIX makes FATAL to a
 	// non-interactive shell: `${x?message}` fired, or `set -u` met an unset
@@ -385,6 +422,9 @@ private:
 	// POSIX makes it the CALLER's policy - completion expands the same words
 	// without wanting the shell to die over an unset variable.
 	bool _unset_is_error = false;
+	// `set -o zsh` (#283): an unquoted Array element is one field, never split
+	// or globbed, and an empty one is dropped.
+	bool _zsh = false;
 	bool _fatal_error = false;
 
 	// Reports an unset parameter under `set -u` and records the fatal error.
@@ -473,7 +513,18 @@ private:
 	static constexpr int kMaxExpansionDepth = 256;
 	int _depth = 0;
 
-	bool lookup_parameter(std::string_view name, std::string_view& out) noexcept;
+	// `elements` and `is_array` are set when the name holds an Array (#283);
+	// `out` is then empty.
+	bool lookup_parameter(std::string_view name, std::string_view& out,
+	                      array_view& elements, bool& is_array) noexcept;
+	// Elements [first, last) of an Array, laid out as the context asks (#283):
+	// `as_fields` is the `[@]` reading, a field each inside double quotes, and
+	// otherwise they are joined by IFS's first character wherever one value is
+	// being made. Unquoted, a field each - split and globbed as `$@`'s are, or
+	// under `set -o zsh` exactly one field each with the empty ones dropped.
+	// Returns false for "$f[@]" with no elements, which is no content at all.
+	bool emit_elements(array_view elements, uint32_t first, uint32_t last, bool as_fields,
+	                   expand_context ctx, arena_array<std::string_view>& out) noexcept;
 	std::string_view int_to_scratch(int value) noexcept;
 	// A value held still while its operator word is expanded (#271 B-5).
 	std::string_view pin_value(std::string_view value, std::string_view word) noexcept;

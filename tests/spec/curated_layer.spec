@@ -29,6 +29,10 @@ echo pre{1,2}post
 --- a brace range is literal text
 echo {1..3}
 
+# PERMANENT, not a gap waiting for Phase 3 (#283): an unbraced subscript binds
+# only to a name that holds an Array, or to anything at all under `set -o zsh`,
+# which is off in every script. A scalar's `$a[1]` is POSIX text in this mode for
+# good, so this case stays asserted against dash.
 --- a subscript after a parameter is literal text, not an array element
 a=x
 echo $a[1]
@@ -36,5 +40,8 @@ echo $a[1]
 --- braces around a word list are a grouping keyword, not a list
 { echo grouped; }
 
---- an array assignment is a syntax error, not an array
+--- an array assignment makes an array [divergence: dash reads the `(` as a syntax error and exits 2; lesh has zsh's arrays (#283), a syntax no POSIX script can contain, so no POSIX script changes meaning]
 a=(x y)
+echo ${#a} $a
+=== expect
+2 x y

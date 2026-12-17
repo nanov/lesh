@@ -750,7 +750,8 @@ bool expander::finish_field(arena_array<std::string_view>& out, bool even_if_emp
 
 // Resolves a parameter name, including the special ones. `$?`, `$#`, `$$` and
 // `$1` are not variables and are not in the variable table.
-bool expander::lookup_parameter(std::string_view name, std::string_view& out) noexcept {
+bool expander::lookup_parameter(std::string_view name, std::string_view& out,
+                                array_view& elements, bool& is_array) noexcept {
 	if (name.empty())
 		return false;
 
@@ -822,7 +823,78 @@ bool expander::lookup_parameter(std::string_view name, std::string_view& out) no
 		}
 		return _params.positional_at(static_cast<size_t>(parsed.value), out);
 	}
-	return _params.lookup(name, out);
+	// A variable, which may hold an Array (#283). One virtual call either way,
+	// as `lookup` was.
+	parameter_value v;
+	if (!_params.lookup_value(name, v))
+		return false;
+	if (v.is_array) [[unlikely]] {
+		elements = v.elements;
+		is_array = true;
+		out = {};
+		return true;
+	}
+	out = v.scalar;
+	return true;
+}
+
+bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last, bool as_fields,
+                             expand_context ctx, arena_array<std::string_view>& out) noexcept {
+	if (ctx.double_quoted && ctx.fields && as_fields) {
+		// "$f[@]": "$@"'s layout. No elements is no field at all, not even the
+		// one the quotes would start - the enclosing seg_double_quoted reads this.
+		if (first >= last) {
+			_saw_empty_at = true;
+			return false;
+		}
+		for (uint32_t i = first; i < last; ++i) {
+			if (i > first)
+				finish_field(out);
+			append_value(elements[i], ctx);  // data: an element's `*` is a byte
+		}
+		return true;
+	}
+	if (!ctx.split) {
+		// One value: "$f", x=$f, x="$f[@]" - joined by IFS's first character, as
+		// "$*" is, so `IFS=:; echo "$f"` prints `a:b`.
+		const std::string_view sep = _params.ifs();
+		const char joiner = sep.empty() ? '\0' : sep[0];
+		for (uint32_t i = first; i < last; ++i) {
+			if (i > first && joiner != '\0')
+				append_value(std::string_view(&joiner, 1), ctx);
+			append_value(elements[i], ctx);
+		}
+		_field_started = true;
+		return true;
+	}
+	if (_zsh) {
+		// zsh's own reading: an element is one field, whatever it holds, and an
+		// empty one is nothing. QUOTED bytes, so a `*` in one is data to a glob
+		// the rest of the word may still be.
+		bool emitted = false;
+		for (uint32_t i = first; i < last; ++i) {
+			const std::string_view e = elements[i];
+			if (e.empty())
+				continue;
+			if (emitted)
+				finish_field(out);
+			append_quoted(e, ctx);
+			emitted = true;
+		}
+		return true;
+	}
+	// sh's reading, which is `$@`'s: a field per element, then each split and
+	// glob-eligible as any unquoted value is - zsh under `setopt shwordsplit
+	// globsubst`. An empty element vanishes, as an empty `$1` does.
+	for (uint32_t i = first; i < last; ++i) {
+		const std::string_view e = elements[i];
+		if (i > first)
+			finish_field(out);
+		if (has_pattern_characters(e))
+			_field_globbable = true;
+		append_split(e, out);
+	}
+	return true;
 }
 
 // `set -u` met an unset parameter. Returns true when that is an error, so the
@@ -1523,7 +1595,38 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				}
 
 				std::string_view value;
-				bool found = lookup_parameter(p.name, value);
+				array_view elements;
+				bool is_array = false;
+				bool found = lookup_parameter(p.name, value, elements, is_array);
+				// What the colon forms make of an Array: absent when its elements
+				// join to nothing, which is zsh's reading - `()` and `("")` are
+				// both "empty" to `${f:-d}`, `("" "")` is not.
+				bool array_absent = false;
+				if (is_array) [[unlikely]] {
+					if (p.op == param_op::none) {
+						if (!emit_elements(elements, 0, elements.count, false, ctx, out))
+							segment_is_content = false;
+						break;
+					}
+					if (p.op != param_op::length && p.op != param_op::use_default &&
+					    p.op != param_op::assign_default && p.op != param_op::error_if_unset &&
+					    p.op != param_op::use_alternate) {
+						// The pattern operators, the substring and the replacement
+						// are not built for a whole Array: a refusal, never a
+						// guessed value.
+						report("%.*s: bad substitution", static_cast<int>(body.size()),
+						       body.data());
+						status = expansion_status::expansion_error;
+						_fatal_error = true;
+						break;
+					}
+					if (p.colon) {
+						const std::string_view sep = _params.ifs();
+						array_absent = true;
+						for (uint32_t i = 0; i < elements.count && array_absent; ++i)
+							array_absent = elements[i].empty() && (i == 0 || sep.empty());
+					}
+				}
 
 				if (p.op == param_op::length) {
 					// ${#x} is the length in characters - code points, as bash
@@ -1531,6 +1634,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					size_t n = 0;
 					if (p.name == "@" || p.name == "*") {
 						n = _params.positional_count();
+					} else if (is_array) {
+						n = elements.count;  // an Array's length is its count (#283)
 					} else if (found) {
 						n = grapheme::characters(value);
 					} else if (report_unset(p.name)) {
@@ -1549,7 +1654,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				// The colon variants treat an EMPTY value as unset. Without the
 				// colon only a genuinely unset parameter qualifies - a real
 				// difference that `${x:-d}` versus `${x-d}` turns on.
-				const bool absent = !found || (p.colon && value.empty());
+				const bool absent = is_array ? array_absent : (!found || (p.colon && value.empty()));
 
 				switch (p.op) {
 					// The argument of `-` and `+` is expanded IN PLACE, in the context
@@ -1772,6 +1877,12 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 
 					case param_op::none:
 					substitute_value:
+						if (is_array) {
+							// A set Array under `-`, `=` or `?`: the Array itself.
+							if (!emit_elements(elements, 0, elements.count, false, ctx, out))
+								segment_is_content = false;
+							break;
+						}
 						if (!found && report_unset(p.name)) {
 							status = expansion_status::parameter_unset;
 							break;

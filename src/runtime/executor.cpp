@@ -2179,12 +2179,18 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	// dash - so the scan runs here, where the words arrive in order and their
 	// fields arrive with them. See declaration_scan (#55).
 	declaration_scan declaration;
+	_saw_extended_assignment = false;
 
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		const node_index child = t.child_of(self, i);
 		if (t[child].kind == node_kind::assignment) {
 			if (assignments != nullptr)
 				assignments->push(t.text_of(t[child]));
+			continue;
+		}
+		// Applied by the caller, in order with the scalar ones (#283).
+		if (t[child].kind == node_kind::extended_assignment) {
+			_saw_extended_assignment = true;
 			continue;
 		}
 		if (t[child].kind != node_kind::word)
@@ -2590,15 +2596,8 @@ bool tree_walking_executor::apply_prefix(const arena_array<std::string_view>& as
 			continue;
 		// The old value is read BEFORE the new one lands, and only when it will be
 		// needed: a persisting prefix has nothing to put back by definition.
-		if (!persist) {
-			saved_variable sv;
-			sv.name.assign(a.substr(0, eq));
-			std::string_view previous;
-			sv.was_set = _state.lookup(sv.name, previous);
-			if (sv.was_set)
-				sv.value.assign(previous);
-			restore.push_back(std::move(sv));
-		}
+		if (!persist)
+			restore.push_back(_state.save_value(a.substr(0, eq)));
 		// Applied one at a time, in order, because `a=1 b=$a cmd` must see a's new
 		// value - dash does the same.
 		if (!apply_assignment(a))
@@ -2607,17 +2606,149 @@ bool tree_walking_executor::apply_prefix(const arena_array<std::string_view>& as
 	return true;
 }
 
-void tree_walking_executor::restore_prefix(const std::vector<saved_variable>& restore) {
-	for (const auto& sv : restore) {
-		// A name the command itself made readonly cannot be put back, and POSIX says
-		// a readonly variable stays readonly - so the refusal is the correct outcome
-		// here rather than an error to report twice.
-		if (sv.was_set)
-			std::ignore = _state.set(sv.name, sv.value);
-		else
-			std::ignore = _state.unset(sv.name);
-	}
+void tree_walking_executor::restore_prefix(std::vector<saved_variable>& restore) {
+	// A name the command itself made readonly cannot be put back, and POSIX says a
+	// readonly variable stays readonly - so the refusal is the correct outcome here
+	// rather than an error to report twice.
+	for (auto& sv : restore)
+		_state.restore_value(std::move(sv));
 }
+
+namespace {
+
+// An extended assignment's NAME: its head up to the subscript, the `+` or the
+// `=` (#283).
+std::string_view extended_name(std::string_view head) noexcept {
+	size_t i = 0;
+	while (i < head.size() && head[i] != '[' && head[i] != '+' && head[i] != '=')
+		++i;
+	return head.substr(0, i);
+}
+
+} // namespace
+
+bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index n,
+                                                      arena_blocks& blocks,
+                                                      arena_array<std::string_view>& traced) {
+	const node& self = t[n];
+	const std::string_view head = t.text_of_token(t.token_at(self.first_token));
+	const std::string_view name = extended_name(head);
+	const bool append = (self.aux & syntax::extended_append) != 0;
+	expander ex = make_expander();
+	if ((self.aux & syntax::extended_list) != 0) {
+		// Every word of the list expanded as a command's argument is - split,
+		// globbed, quote-removed - into ONE run of fields, then copied in whole.
+		arena_array<std::string_view> elements{_pool, 8};
+		for (uint32_t i = 0; i < self.children_count; ++i)
+			(void)ex.expand_word(t, t.child_of(self, i), elements);
+		// Checked BEFORE anything lands, as a scalar assignment's is.
+		if (expansion_failed(ex))
+			return true;
+		const std::span<const std::string_view> list{elements.data(), elements.size()};
+		if (!(append ? _state.append_array(name, list) : _state.set_array(name, list))) {
+			shell_state::report_readonly({}, name);
+			return false;
+		}
+		if (_state.opts().trace) {
+			// `f=( a b )`, zsh's spelling of the trace.
+			size_t bytes = head.size() + 3;
+			for (const std::string_view e : elements)
+				bytes += e.size() + 1;
+			char* line = blocks.take(bytes, 1);
+			size_t at = 0;
+			const auto put = [&](std::string_view piece) {
+				std::memcpy(line + at, piece.data(), piece.size());
+				at += piece.size();
+			};
+			put(head);
+			put("( ");
+			for (const std::string_view e : elements) {
+				put(e);
+				put(" ");
+			}
+			put(")");
+			traced.push({line, at});
+		}
+		return true;
+	}
+	// `NAME+=value`: one more element of an Array, or more text on a scalar.
+	const size_t eq = head.find('=');
+	const std::string_view value =
+		ex.expand_value(head.substr(eq + 1), value_context::assignment);
+	if (expansion_failed(ex))
+		return true;
+	bool ok = false;
+	if (_state.is_array(name)) {
+		const std::string_view one[] = {value};
+		ok = _state.append_array(name, one);
+	} else {
+		std::string_view previous;
+		if (_state.lookup(name, previous)) {
+			// A copy, because the write replaces the bytes `previous` views.
+			std::string joined{previous};
+			joined.append(value);
+			ok = _state.set(name, joined);
+		} else {
+			ok = _state.set(name, value);
+		}
+	}
+	if (!ok) {
+		shell_state::report_readonly({}, name);
+		return false;
+	}
+	if (_state.opts().trace) {
+		char* line = blocks.take(eq + 1 + value.size(), 1);
+		std::memcpy(line, head.data(), eq + 1);
+		std::memcpy(line + eq + 1, value.data(), value.size());
+		traced.push({line, eq + 1 + value.size()});
+	}
+	return true;
+}
+
+int tree_walking_executor::apply_assignments_in_order(const tree& t, node_index n,
+                                                      arena_blocks& blocks,
+                                                      arena_array<std::string_view>& traced) {
+	const node& self = t[n];
+	for (uint32_t i = 0; i < self.children_count; ++i) {
+		const node_index child = t.child_of(self, i);
+		const node_kind kind = t[child].kind;
+		if (kind == node_kind::assignment) {
+			const std::string_view expanded = expand_assignment(t.text_of(t[child]), blocks);
+			// Checked BEFORE the assignment lands: dash leaves x unset after
+			// `sh -u -c 'x=${y}'` rather than assigning the empty string it never
+			// managed to expand.
+			if (_expansion_error)
+				return kExpansionError;
+			if (!apply_expanded_assignment(expanded))
+				return assignment_error();
+			traced.push(expanded);
+		} else if (kind == node_kind::extended_assignment) {
+			if (!apply_extended_assignment(t, child, blocks, traced))
+				return assignment_error();
+			if (_expansion_error)
+				return kExpansionError;
+		}
+	}
+	return 0;
+}
+
+int tree_walking_executor::refuse_extended_prefix(const tree& t, node_index n) {
+	if (!_saw_extended_assignment)
+		return 0;
+	const node& self = t[n];
+	for (uint32_t i = 0; i < self.children_count; ++i) {
+		const node_index child = t.child_of(self, i);
+		if (t[child].kind != node_kind::extended_assignment)
+			continue;
+		const std::string_view name =
+			extended_name(t.text_of_token(t.token_at(t[child].first_token)));
+		report("%.*s: an array assignment cannot prefix a command",
+		       static_cast<int>(name.size()), name.data());
+		break;
+	}
+	return assignment_error();
+}
+
 
 bool tree_walking_executor::expand_prefix(const arena_array<std::string_view>& assignments,
                                           arena_array<std::string_view>& expanded,
@@ -3276,17 +3407,8 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// `set -x` can print the values the assignments took without expanding a
 		// second time, which would run a command substitution in one of them twice.
 		arena_array<std::string_view> traced{_pool, 4};
-		for (const auto& a : assignments) {
-			const std::string_view expanded = expand_assignment(a, blocks);
-			// Checked BEFORE the assignment lands: dash leaves x unset after
-			// `sh -u -c 'x=${y}'` rather than assigning the empty string it never
-			// managed to expand.
-			if (_expansion_error)
-				return kExpansionError;
-			if (!apply_expanded_assignment(expanded))
-				return assignment_error();
-			traced.push(expanded);
-		}
+		if (const int refused = apply_assignments_in_order(t, n, blocks, traced); refused != 0)
+			return refused;
 		if (_state.opts().trace)
 			trace_command(traced, nullptr);
 		return _substitutions != substitutions_before ? _state.last_status() : 0;
@@ -3306,6 +3428,10 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// front, so the diagnostic is written by try_run_executor_builtin with this
 	// command's redirections applied. dash is silent for `command -z cat
 	// 2>/dev/null`.
+	// An Array cannot be a command's temporary (#283, D6): refused before
+	// anything runs, as a readonly prefix is below.
+	if (const int refused = refuse_extended_prefix(t, n); refused != 0)
+		return refused;
 	const command_prefix cmd = take_command_prefix(argv);
 	// A readonly name in an assignment PREFIX is a variable assignment error, and
 	// POSIX makes it fatal BEFORE the command runs: `readonly a=1; a=2 echo prefix`
@@ -3631,15 +3757,13 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 		// The stage used to be skipped entirely, so `echo a | >out` created no file.
 		if (has_redirections(t, stage) && !apply_redirections(t, stage, nullptr))
 			return kRedirectionError;
-		for (const auto& a : assignments) {
-			const std::string_view expanded = expand_assignment(a, blocks);
-			if (_expansion_error)
-				return kExpansionError;
-			if (!apply_expanded_assignment(expanded))
-				return assignment_error();
-		}
+		arena_array<std::string_view> traced{_pool, 4};
+		if (const int refused = apply_assignments_in_order(t, stage, blocks, traced); refused != 0)
+			return refused;
 		return _substitutions != substitutions_before ? _state.last_status() : 0;
 	}
+	if (const int refused = refuse_extended_prefix(t, stage); refused != 0)
+		return refused;
 
 	// A `command` prefix has to be stripped HERE too, and not only in
 	// run_simple_command. Without it argv[0] stayed `command`, the registry said
