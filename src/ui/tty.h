@@ -308,12 +308,53 @@ public:
 	// write whatever was in the uninitialised struct to the user's terminal.
 	void arm_exit_restore() const noexcept;
 
+	// THE KITTY KEYBOARD PROTOCOL (#278), a terminal mode like bracketed paste:
+	// on while the editor owns the terminal, off whenever anything else may read
+	// it. Pushed by `enter_raw`, popped by `leave_raw` and by the exit restore,
+	// and only ever on a terminal that SAID it speaks it.
+	//
+	// Asked once, never waited for here. The next `enter_raw` after
+	// `request_keyboard_query` writes `CSI ? u` and a DA1 `CSI c` behind it -
+	// AFTER the raw modes are in, so the answer cannot be echoed by a cooked
+	// line discipline, and BEFORE bracketed paste goes on, so the prompt still
+	// follows the paste toggle directly on the wire. The answers arrive as
+	// input, the decoder notes them (`terminal_report`), and the loop hands them
+	// here. A `CSI ? flags u` is support, and pushes at once if the editor is
+	// reading; a DA1 answer with none before it is a terminal that does not -
+	// terminals answer in the order asked. A terminal that answers neither stays
+	// `unknown`, which behaves exactly as `legacy` does.
+	enum class keyboard_protocol : std::uint8_t { unknown, legacy, kitty };
+
+	// Asks for the query at the next `enter_raw`. True the first time, on a
+	// terminal - which is to say, when that `enter_raw` will write it.
+	bool request_keyboard_query() noexcept;
+	// The decoder saw the `CSI ? flags u` answer.
+	void keyboard_flags_reported() noexcept;
+	// The decoder saw the DA1 answer: the query is settled either way.
+	void primary_attributes_reported() noexcept;
+
+	// What the terminal reported - #259's bind-time question.
+	[[nodiscard]] keyboard_protocol keyboard() const noexcept { return _keyboard; }
+	// Asked and not yet settled by the DA1 sentinel.
+	[[nodiscard]] bool keyboard_query_outstanding() const noexcept {
+		return _keyboard_queried && !_keyboard_settled;
+	}
+	// The flags are on the terminal's stack right now.
+	[[nodiscard]] bool keyboard_pushed() const noexcept { return _keyboard_pushed; }
+
 private:
 	bool apply(const struct termios& modes) noexcept;
+	void push_keyboard() noexcept;
+	void pop_keyboard() noexcept;
 
 	int _fd = -1;
 	bool _raw = false;
 	bool _saved = false;
+	keyboard_protocol _keyboard = keyboard_protocol::unknown;
+	bool _keyboard_query_wanted = false;
+	bool _keyboard_queried = false;
+	bool _keyboard_settled = false;
+	bool _keyboard_pushed = false;
 	// The modes at the first `enter_raw`: what the world gets back.
 	struct termios _original{};
 };
@@ -327,7 +368,8 @@ private:
 // every command.
 //
 // Async-signal-safe means what it says: one `tcgetpgrp`, one `tcsetattr`, one
-// `write(2)` of the bracketed-paste-off sequence, and no allocation, no stdio,
+// `write(2)` of the keyboard-protocol pop when one is pushed (#278) and one of
+// the bracketed-paste-off sequence, and no allocation, no stdio,
 // no lock. It reads a file-scope POD armed by `terminal::arm_exit_restore`.
 //
 // Restores ONLY IF WE STILL OWN THE TTY (fish's `restore_term_mode`:
@@ -371,5 +413,17 @@ int install_fatal_restore_handlers() noexcept;
 // rather than an escape literal it retyped.
 inline constexpr std::string_view kBracketedPasteOn = "\x1b[?2004h";
 inline constexpr std::string_view kBracketedPasteOff = "\x1b[?2004l";
+
+// The kitty keyboard protocol's three (#278). PUSH flag 1, disambiguate - Esc,
+// Alt and Ctrl chords as `CSI ... u` - plus flag 4, report alternate keys, and
+// 4 is NEEDED rather than nice: under flag 1 alone Alt-Shift-. arrives as `.`
+// with two modifiers, losing the `>` that `ESC >` carried and that M-> binds,
+// and a Ctrl chord on a non-Latin layout needs the base-layout key to find its
+// control code. POP one entry, the one we pushed, so whatever a parent pushed
+// beneath it survives. QUERY is the support question, with DA1 behind it as
+// the sentinel the spec recommends.
+inline constexpr std::string_view kKeyboardProtocolPush = "\x1b[>5u";
+inline constexpr std::string_view kKeyboardProtocolPop = "\x1b[<u";
+inline constexpr std::string_view kKeyboardProtocolQuery = "\x1b[?u\x1b[c";
 
 } // namespace lesh::ui

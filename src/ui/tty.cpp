@@ -19,6 +19,10 @@ struct exit_restore_state {
 	int fd = -1;
 	struct termios modes{};
 	volatile sig_atomic_t armed = 0;
+	// The kitty keyboard flags are on the terminal's stack (#278): the restore
+	// pops them, so a shell that dies at the prompt does not leave the parent's
+	// terminal sending `CSI 99;5u` for Ctrl-C.
+	volatile sig_atomic_t keyboard_pushed = 0;
 };
 
 exit_restore_state g_exit_restore;
@@ -308,6 +312,15 @@ bool terminal::enter_raw() noexcept {
 
 	_raw = true;
 	arm_exit_restore();
+	// THE KITTY QUERY AND PUSH (#278) once the modes are raw - an answer echoed
+	// by a cooked line discipline would land on the screen - and before the
+	// paste toggle, which stays the last thing written ahead of the prompt.
+	if (_keyboard_query_wanted && !_keyboard_queried) {
+		_keyboard_queried = true;
+		write_all(_fd, kKeyboardProtocolQuery);
+	}
+	if (_keyboard == keyboard_protocol::kitty)
+		push_keyboard();
 	// #97's floor includes bracketed paste, and #111's decoder is written
 	// against the markers, so turning it on is part of entering the editor's
 	// modes rather than a separate feature.
@@ -322,7 +335,10 @@ bool terminal::leave_raw() noexcept {
 
 	// Bracketed paste goes off BEFORE the modes go back: a foreground command
 	// that reads the terminal must not be handed paste markers, and the order
-	// matters because the write is what the child would otherwise race.
+	// matters because the write is what the child would otherwise race. The
+	// keyboard protocol goes first for the same reason (#278): a child reading
+	// keys must get the legacy bytes it was written for.
+	pop_keyboard();
 	write_all(_fd, kBracketedPasteOff);
 
 	struct termios cooked = _original;
@@ -333,6 +349,49 @@ bool terminal::leave_raw() noexcept {
 	cooked.c_lflag |= static_cast<tcflag_t>(ICANON | ECHO);
 	cooked.c_oflag |= static_cast<tcflag_t>(OPOST | ONLCR);
 	return apply(cooked);
+}
+
+void terminal::push_keyboard() noexcept {
+	// Once: `enter_raw` re-asserts on every read entry, and a second push would
+	// leave an entry behind on the terminal's stack after the pop.
+	if (_keyboard_pushed)
+		return;
+	_keyboard_pushed = true;
+	if (g_exit_restore.fd == _fd)
+		g_exit_restore.keyboard_pushed = 1;
+	write_all(_fd, kKeyboardProtocolPush);
+}
+
+void terminal::pop_keyboard() noexcept {
+	if (!_keyboard_pushed)
+		return;
+	write_all(_fd, kKeyboardProtocolPop);
+	_keyboard_pushed = false;
+	if (g_exit_restore.fd == _fd)
+		g_exit_restore.keyboard_pushed = 0;
+}
+
+bool terminal::request_keyboard_query() noexcept {
+	if (_keyboard_query_wanted || !is_terminal())
+		return false;
+	_keyboard_query_wanted = true;
+	return true;
+}
+
+void terminal::keyboard_flags_reported() noexcept {
+	_keyboard = keyboard_protocol::kitty;
+	// The answer usually lands while the first prompt is up: push now rather than
+	// at the next read entry, or the first line would be typed in legacy keys.
+	if (_raw)
+		push_keyboard();
+}
+
+void terminal::primary_attributes_reported() noexcept {
+	// Answers arrive in the order asked, so DA1 with nothing before it is a no.
+	// A flags answer arriving after one is still believed.
+	if (_keyboard == keyboard_protocol::unknown)
+		_keyboard = keyboard_protocol::legacy;
+	_keyboard_settled = true;
 }
 
 tty_transfer terminal::reclaim() noexcept {
@@ -382,7 +441,12 @@ void restore_terminal_for_exit() noexcept {
 
 	// A raw `write(2)`, not `write_all`: this path may be a signal handler and
 	// a short write of eight bytes to a terminal is not a case worth a loop.
-	ssize_t ignored = ::write(fd, kBracketedPasteOff.data(), kBracketedPasteOff.size());
+	ssize_t ignored = 0;
+	if (g_exit_restore.keyboard_pushed != 0) {
+		ignored = ::write(fd, kKeyboardProtocolPop.data(), kKeyboardProtocolPop.size());
+		g_exit_restore.keyboard_pushed = 0;
+	}
+	ignored = ::write(fd, kBracketedPasteOff.data(), kBracketedPasteOff.size());
 	(void)ignored;
 }
 
