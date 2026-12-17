@@ -122,6 +122,12 @@ public:
 	[[nodiscard]] int run_input(std::string_view source, bool echo_when_verbose = true,
 	                            script_input* input = nullptr);
 
+	// `eval SOURCE` without the word: in this environment, one command at a
+	// time, under the same 500-deep bound as `eval` and `.`. Lua's `lesh.cmd`
+	// (#258) is the caller - a foreign entry that re-enters the shell is a
+	// nesting like any other, and counts against the same limit.
+	[[nodiscard]] int run_eval(std::string_view source) { return run_source(source); }
+
 	// --- The interactive caller (#134) ---------------------------------------
 	//
 	// An INTERACTIVE shell reads many inputs through ONE executor - one per line

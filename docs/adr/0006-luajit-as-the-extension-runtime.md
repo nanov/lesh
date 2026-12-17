@@ -3,6 +3,7 @@
 **Status:** Accepted
 **Date:** 2026-08-20
 **Supersedes:** ADR-0003 (Remove Lua and sol2), ADR-0004 (TypeScript via ScriptC)
+**Amended by:** ADR-0012 (init.lua and the LuaJIT runtime)
 
 ## Context
 
@@ -63,9 +64,10 @@ constructing the environment — global tables, metatables, bindings.
 - **ScriptC is not ruled out**, it is unscheduled. Should a native or sandboxed tier be
   wanted later, the capability surface still admits it — that was the point of designing
   it C-first.
-- **`.leshrc` stays shell.** That decision was independent of which runtime exists, and
-  a POSIX shell configured by POSIX shell remains more coherent than one that boots an
-  interpreter to configure itself.
+- **`.leshrc` stays, and init.lua joins** (amended by [ADR-0012](0012-init-lua-and-the-luajit-runtime.md), #258).
+  This originally read "`.leshrc` stays shell". The shell rc is unchanged and still
+  runs. An interactive shell also reads `~/.config/lesh/init.lua` when it exists, before
+  the rc, and a shell without one boots no interpreter.
 - **The line editor stays configurable from the shell language** (`bindkey`-style
   builtins). The extension runtime is an additional way to register actions, never the
   only way.

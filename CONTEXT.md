@@ -200,7 +200,7 @@ One directory, one namespace, one target: `src/X/Y.cpp` holds `lesh::X::Y` and i
 compiled into `lesh_X`. `src/substrate/` is the one flat exception — it is
 `lesh::` with no second component, because it is what everything else is built
 out of. The order is
-`substrate ← {syntax ← runtime, leshper} ← ui ← leshnici ← lesh`, and each target
+`substrate ← {syntax ← runtime ← lua, leshper} ← ui ← leshnici ← lesh`, and each target
 names every dependency it uses rather than inheriting one: a layer violation is a
 link failure, not a review comment. Two rules are load-bearing and worth saying
 out loud — **leshper never includes `ui/` or `runtime/`** (the editor declares
@@ -1163,6 +1163,38 @@ order, the last one in the last path component.
 **Capability surface** _[lesh]_:
 The flat C ABI a plugin is written against. Everything a plugin can do, and nothing
 that requires C++ types or pointers into the arena.
+
+**Lua runtime** _[lesh]_:
+The process's one `lua_State` (`src/lua/`, #258, ADR-0012). The session owns it,
+and it is created on first use: a shell without an init.lua never creates one.
+Every entry is a protected call, so a Lua error is one `lesh: file:line: msg`
+line and never ends the shell. It runs on the host stack only, for now.
+_Avoid_: "the interpreter" when the shell's own executor is also in the sentence.
+
+**init.lua** _[lesh]_:
+`${XDG_CONFIG_HOME:-~/.config}/lesh/init.lua`, the Lua config an interactive
+shell runs before its **shell rc** (`$ENV`, else `~/.leshrc`). When both exist,
+both run, init.lua first. Its modules live in `<config>/lua/`, and `require`
+searches nowhere else.
+_Avoid_: "the rc" for init.lua; the rc is the shell file.
+
+**Bytecode cache** _[lesh]_:
+`${XDG_CACHE_HOME:-~/.cache}/lesh/luac/`: one entry per chunk, a header (LuaJIT
+build id, source size, source mtime in seconds and nanoseconds, source path)
+followed by bytecode with its line info. A hit skips the parser, and any mismatch is a
+miss. Written by temp file and rename. A cache directory that cannot be written
+means the chunk runs uncached, silently. `require`'s entries are keyed by
+module name and record what the name resolved to.
+
+**Lazy binding** _[lesh]_:
+A `lesh.<name>` submodule built the first time a script reads it, through the
+`lesh` table's `__index`, and stored so the next read is a plain table read
+(ADR-0006).
+
+**`lesh.var` / `lesh.env`** _[lesh]_:
+`lesh.var` is every shell variable; writing one is `NAME=value` and leaves its
+export flag alone. `lesh.env` is the environment: it reads only exported
+names, and writing one is `export NAME=value`. Nil unsets either.
 
 **The floor** _[lesh]_:
 The POSIX language lesh conforms to. Contrasted with **the curated layer**, the

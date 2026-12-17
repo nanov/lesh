@@ -36,6 +36,7 @@ x .d88"               z`    ^%    .uef^"
 #include <vector>
 
 #include "leshnici/leshnici.h"
+#include "lua/locations.h"
 #include "runtime/executor.h"
 #include "runtime/invocation.h"
 #include "runtime/shell_state.h"
@@ -163,8 +164,7 @@ int run_interactive(lesh::runtime::shell_state& state, lesh::buffer_pool& pool,
 
 	// WHICH rc, decided here; WHEN it runs is the session's (#101 decision 3).
 	// `$ENV` wins when it is set, per POSIX for an interactive shell; otherwise
-	// `~/.leshrc`, one file, no search - the neovim-shaped lookup arrives with
-	// the Lua runtime.
+	// `~/.leshrc`, one file, no search. init.lua is looked up beside it, below.
 	std::string rc;
 	if (const char* env = std::getenv("ENV"); env != nullptr && env[0] != '\0') {
 		rc = env;
@@ -197,9 +197,14 @@ int run_interactive(lesh::runtime::shell_state& state, lesh::buffer_pool& pool,
 	// session, not inside it - so the session takes an installer and this is the
 	// one caller that can supply the real one. A session built by a test passes
 	// nothing and gets the bare seven-module engine.
+	// AND init.lua (#258, ADR-0012): `${XDG_CONFIG_HOME:-~/.config}/lesh/`,
+	// read only here, so only an interactive shell ever looks. The session runs
+	// it before the rc when both exist.
+	const lesh::lua::locations lua = lesh::lua::locations::from_environment();
 	const int status = lesh::ui::run_interactive_shell(state, pool, providers,
 	                                                   STDIN_FILENO, STDOUT_FILENO, rc,
-	                                                   &lesh::leshnici::install_prompt_modules);
+	                                                   &lesh::leshnici::install_prompt_modules,
+	                                                   &lua);
 	// The state outlives this function (main built it), so the borrowed fd is
 	// taken back before it is closed - ADR-0007's ownership, and it also means a
 	// late `tcsetpgrp` cannot reach a descriptor that has been reused.

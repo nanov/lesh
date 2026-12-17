@@ -141,8 +141,8 @@ enable_testing()
 #
 # Current graph:
 #
-#   lesh_options ──► lesh_substrate ──► lesh_syntax ──► lesh_runtime ──┐
-#                            │                                          ▼
+#   lesh_options ──► lesh_substrate ──► lesh_syntax ──► lesh_runtime ──► lesh_lua ─┐
+#                            │                                          ▼          ▼
 #                            └───────────► lesh_leshper ──────────► lesh_ui ─────────────────► lesh
 #                                                                      │                       ▲
 #                                                                      └─► lesh_leshnici ──────┘
@@ -364,6 +364,103 @@ target_include_directories(lesh_fiber SYSTEM PRIVATE
 	"${PROJECT_SOURCE_DIR}/third_party/minicoro")
 set_source_files_properties(src/fiber/minicoro.cpp PROPERTIES COMPILE_OPTIONS "-w")
 
+# LuaJIT (#258, ADR-0012): the vendored tree, built by UPSTREAM'S OWN `make`.
+#
+# Neovim's route rather than a CMake port: minilua, DynASM and buildvm generate
+# the interpreter and half the headers, and a port would be 200 lines of that
+# logic to re-check on every re-vendor. The tree is COPIED into the build
+# directory first, because the Makefile writes its products beside its sources
+# and `third_party/` stays exactly what upstream published.
+#
+# NOT `lesh_options`, and that is the point: no sanitizer and no warning flag of
+# ours reaches LuaJIT's C. UBSan fires inside the VM by design (tagged pointers,
+# shifts of negatives) and our `-fno-sanitize-recover=undefined` would abort on
+# the first one. Debug instead gets LuaJIT's own checks - SYSMALLOC so the Lua
+# heap is malloc'd and the host's ASan sees it, APICHECK and ASSERT.
+#
+# The JIT is compiled in; `src/lua/runtime.cpp` turns it off at state creation
+# (ADR-0006's default). `MACOSX_DEPLOYMENT_TARGET` is mandatory on Darwin, and is
+# the host's version unless a deployment target was configured - the same minos
+# clang gives every other object in the link.
+find_program(LESH_MAKE NAMES gmake make REQUIRED)
+set(LUAJIT_BUILD_DIR "${CMAKE_BINARY_DIR}/luajit")
+set(LUAJIT_LIBRARY "${LUAJIT_BUILD_DIR}/src/libluajit.a")
+file(GLOB_RECURSE LUAJIT_VENDORED CONFIGURE_DEPENDS
+	"${PROJECT_SOURCE_DIR}/third_party/luajit/src/*"
+	"${PROJECT_SOURCE_DIR}/third_party/luajit/dynasm/*")
+set(LUAJIT_XCFLAGS "")
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+	set(LUAJIT_XCFLAGS "-DLUA_USE_APICHECK -DLUA_USE_ASSERT")
+	# SYSMALLOC EXCEPT ON aarch64 LINUX. GC64 keeps every GC object below 2^47
+	# and refuses a state whose first block is not (`checkptrGC`, lj_state.c),
+	# and ASan's heap on aarch64 Linux starts near 0xfc00'0000'0000 - so there a
+	# malloc'd Lua heap means `luaL_newstate` returns NULL. LuaJIT's own
+	# allocator maps below 2^47 itself; ASan then cannot see into the Lua heap
+	# on that one platform, and APICHECK and ASSERT still run.
+	if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$"))
+		string(APPEND LUAJIT_XCFLAGS " -DLUAJIT_USE_SYSMALLOC")
+	endif()
+endif()
+set(LUAJIT_ENV "")
+if(APPLE)
+	set(LUAJIT_DEPLOYMENT_TARGET "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+	if(NOT LUAJIT_DEPLOYMENT_TARGET)
+		execute_process(COMMAND sw_vers -productVersion
+			OUTPUT_VARIABLE LUAJIT_DEPLOYMENT_TARGET OUTPUT_STRIP_TRAILING_WHITESPACE)
+		string(REGEX MATCH "^[0-9]+\\.[0-9]+" LUAJIT_DEPLOYMENT_TARGET "${LUAJIT_DEPLOYMENT_TARGET}.0")
+	endif()
+	set(LUAJIT_ENV "MACOSX_DEPLOYMENT_TARGET=${LUAJIT_DEPLOYMENT_TARGET}")
+endif()
+# The flags are a dependency too: upstream's Makefile does not track them, so a
+# change here must rebuild from clean. `file(CONFIGURE)` rewrites the file only
+# when its content changes, which is what makes it a usable stamp.
+file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/luajit-flags.txt"
+	CONTENT "${CMAKE_C_COMPILER} ${LUAJIT_ENV} ${LUAJIT_XCFLAGS}\n")
+add_custom_command(
+	OUTPUT "${LUAJIT_LIBRARY}" "${LUAJIT_BUILD_DIR}/src/luajit.h"
+	COMMAND ${CMAKE_COMMAND} -E copy_directory
+		"${PROJECT_SOURCE_DIR}/third_party/luajit" "${LUAJIT_BUILD_DIR}"
+	COMMAND ${CMAKE_COMMAND} -E env ${LUAJIT_ENV}
+		${LESH_MAKE} -C "${LUAJIT_BUILD_DIR}/src" --no-print-directory -s clean
+		"CC=${CMAKE_C_COMPILER}"
+	COMMAND ${CMAKE_COMMAND} -E env ${LUAJIT_ENV}
+		${LESH_MAKE} -C "${LUAJIT_BUILD_DIR}/src" -j8 --no-print-directory -s
+		libluajit.a luajit.h BUILDMODE=static
+		"CC=${CMAKE_C_COMPILER}" "XCFLAGS=${LUAJIT_XCFLAGS}"
+	DEPENDS ${LUAJIT_VENDORED} "${CMAKE_BINARY_DIR}/luajit-flags.txt"
+	COMMENT "Building vendored LuaJIT"
+	VERBATIM)
+add_custom_target(lesh_luajit_build DEPENDS "${LUAJIT_LIBRARY}")
+# The include directory must exist at configure time for an IMPORTED target.
+file(MAKE_DIRECTORY "${LUAJIT_BUILD_DIR}/src")
+add_library(lesh_luajit STATIC IMPORTED GLOBAL)
+set_target_properties(lesh_luajit PROPERTIES IMPORTED_LOCATION "${LUAJIT_LIBRARY}")
+target_include_directories(lesh_luajit SYSTEM INTERFACE "${LUAJIT_BUILD_DIR}/src")
+target_link_libraries(lesh_luajit INTERFACE ${CMAKE_DL_LIBS} m)
+add_dependencies(lesh_luajit lesh_luajit_build)
+
+# lua: THE EXTENSION RUNTIME (#258, ADR-0012). One lazily created `lua_State`
+# per interactive process, init.lua, the bytecode cache and the `lesh` global.
+#
+# ABOVE lesh_runtime and BELOW lesh_ui: the bindings read and write
+# `shell_state` and run shell code through the session's executor, and the
+# session is what decides when init.lua runs. NOT linked by lesh_leshper, which
+# still links the substrate and nothing else.
+#
+# LuaJIT is PRIVATE: no header under `src/lua/` includes a Lua header (they
+# forward-declare `lua_State`), so nothing above this target compiles against
+# LuaJIT's API, and the header self-containment check proves it.
+add_library(lesh_lua STATIC
+	src/lua/bindings.cpp
+	src/lua/bindings.h
+	src/lua/cache.cpp
+	src/lua/cache.h
+	src/lua/locations.cpp
+	src/lua/locations.h
+	src/lua/runtime.cpp
+	src/lua/runtime.h)
+target_link_libraries(lesh_lua PUBLIC lesh_runtime PRIVATE lesh_luajit)
+
 
 # ui: THE HOST. The session that runs an interactive shell, the loop that drives
 # the editor, the terminal, the workers, the timers, and the adapters that carry
@@ -449,7 +546,7 @@ add_library(lesh_ui STATIC
 # registered reactor a fiber in it, so the target that was named by nothing above
 # `lesh_substrate` is now named by the host. PUBLIC because `ui/loop.h` includes
 # `fiber/scheduler.h` and every consumer of the loop compiles it.
-target_link_libraries(lesh_ui PUBLIC lesh_leshper lesh_runtime lesh_fiber)
+target_link_libraries(lesh_ui PUBLIC lesh_leshper lesh_runtime lesh_fiber lesh_lua)
 # The vendored FlatBuffers runtime (#191, ADR-0010): Tier 1 of the history is
 # one mmap'd FlatBuffer, and `src/ui/history/blob.cpp` plus the committed
 # `history_generated.h` are the only files in the tree that include it.
@@ -552,6 +649,7 @@ add_executable(lesh_tests
 	tests/unit/ui_session_tests.cpp
 	tests/unit/leshper_replay_tests.cpp
 	tests/unit/log_tests.cpp
+	tests/unit/lua_tests.cpp
 	tests/unit/leshper_decoration_tests.cpp
 	tests/unit/leshper_layout_tests.cpp
 	tests/unit/leshper_pager_tests.cpp
@@ -690,6 +788,7 @@ file(GLOB_RECURSE LESH_PUBLIC_HEADERS
 	${PROJECT_SOURCE_DIR}/src/leshper/*.h
 	${PROJECT_SOURCE_DIR}/src/leshnici/*.h
 	${PROJECT_SOURCE_DIR}/src/runtime/*.h
+	${PROJECT_SOURCE_DIR}/src/lua/*.h
 	${PROJECT_SOURCE_DIR}/src/ui/*.h)
 set(SELF_CONTAINMENT_DIR ${CMAKE_CURRENT_BINARY_DIR}/self_containment)
 file(MAKE_DIRECTORY ${SELF_CONTAINMENT_DIR})

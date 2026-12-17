@@ -80,6 +80,16 @@ public:
 	}
 
 	[[nodiscard]] const std::string& path() const { return _dir.dir(); }
+
+	// A file under `~/.config/lesh/` (#258): `init.lua`, or `lua/<module>.lua`.
+	// The child unsets `$XDG_CONFIG_HOME` and `$XDG_CACHE_HOME`, so this is the
+	// config directory the shell reads and `~/.cache/lesh/luac` the cache.
+	void write_config(std::string_view relative, std::string_view body) const {
+		const std::filesystem::path file{_dir.file(".config/lesh/" + std::string{relative})};
+		std::filesystem::create_directories(file.parent_path());
+		std::ofstream out{file};
+		out << body;
+	}
 	// Where #193's two-tier history lands under this `$HOME`, given that the
 	// child unsets `$XDG_DATA_HOME`.
 	[[nodiscard]] std::string history_dir() const { return _dir.file(".local/share/lesh"); }
@@ -145,6 +155,10 @@ public:
 			// The redirected `$HOME` only reaches the history if nothing names a
 			// data directory outright (#193, ADR-0010 §Placement).
 			::unsetenv("XDG_DATA_HOME");
+			// And init.lua's config and cache homes (#258), for the same reason:
+			// the developer's own init.lua must not run in a test's shell.
+			::unsetenv("XDG_CONFIG_HOME");
+			::unsetenv("XDG_CACHE_HOME");
 			::unsetenv("LESH_LOG");
 			::unsetenv("LESH_LOG_FILE");
 			// EXPLICITLY EITHER WAY, never inherited: a developer with
@@ -2902,6 +2916,89 @@ TEST(UiPtyExecution, AnRcReadTakesALineFromTheTerminalInBothModes) {
 			<< mode_name(execution) << ": saw: " << shell.seen();
 		EXPECT_EQ(shell.seen().find("stopped:"), std::string::npos)
 			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+// --- init.lua (#258, ADR-0012) ---------------------------------------------
+//
+// Through the real binary, because main.cpp's lookup and the session's order
+// are both on the path. Every case starts twice per mode: once to parse and
+// write the cache, once to load from it - a cached start that behaved
+// differently from a parsed one is the bug the cache could introduce.
+
+TEST(UiPtyExecution, InitLuaSetsAVariableAndAnOptionAndTheShellSeesBothInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{""};
+		home.write_config("init.lua",
+		                  "lesh.var.PS1 = 'lesh-test>'\n"
+		                  "lesh.env.FROM_LUA = 'lua-' .. (1 + 1)\n"
+		                  "lesh.opt.noglob = true\n");
+		for (int start = 0; start < 2; ++start) {
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.alive()) << mode_name(execution);
+			ASSERT_TRUE(shell.wait_for(kPrompt))
+				<< mode_name(execution) << " start " << start << ": saw: " << shell.seen();
+			shell.type("echo \"got=$FROM_LUA\"; case $- in *f*) echo noglob-on-$((1 + 1));; esac\r");
+			EXPECT_TRUE(shell.wait_for("got=lua-2"))
+				<< mode_name(execution) << ": saw: " << shell.seen();
+			EXPECT_TRUE(shell.wait_for("noglob-on-2"))
+				<< mode_name(execution) << ": noglob is not on; saw: " << shell.seen();
+			EXPECT_TRUE(shell.wait_for(kPrompt, 2))
+				<< mode_name(execution) << ": saw: " << shell.seen();
+		}
+		EXPECT_TRUE(std::filesystem::exists(home.path() + "/.cache/lesh/luac"))
+			<< mode_name(execution);
+	}
+}
+
+TEST(UiPtyExecution, InitLuaRunsBeforeTheRcAndBothRunInBothModes) {
+	const std::string rc = std::string{kRc} + "order=\"$order,rc\"\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		home.write_config("init.lua", "lesh.var.order = 'lua'\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("echo \"order=[$order]\" | /usr/bin/tr a A\r");
+		EXPECT_TRUE(shell.wait_for("order=[luA,rc]"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, ASyntaxErrorInInitLuaIsOneDiagnosticAndThePromptComesUpInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua", "lesh.var.x = 1\nlocal = 2\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("lesh: init.lua:2:", 1, std::chrono::milliseconds{0}))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("lesh:", 1, std::chrono::milliseconds{0}));
+		EXPECT_FALSE(shell.wait_for("lesh:", 2, std::chrono::milliseconds{0}))
+			<< mode_name(execution) << ": more than one diagnostic: " << shell.seen();
+		// And the shell works.
+		shell.type("echo alive-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("alive-2")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, InitLuaRequiresAModuleUnderLuaInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		home.write_config("lua/greet.lua", "return { word = 'hello-from-module' }\n");
+		home.write_config("init.lua",
+		                  "lesh.var.greeting = require('greet').word\n"
+		                  "lesh.cmd('lua_status_seen=yes')\n");
+		for (int start = 0; start < 2; ++start) {
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.alive()) << mode_name(execution);
+			ASSERT_TRUE(shell.wait_for(kPrompt))
+				<< mode_name(execution) << ": saw: " << shell.seen();
+			shell.type("echo \"[$greeting/$lua_status_seen]\" | /usr/bin/tr h H\r");
+			EXPECT_TRUE(shell.wait_for("[Hello-from-module/yes]"))
+				<< mode_name(execution) << " start " << start << ": saw: " << shell.seen();
+		}
 	}
 }
 

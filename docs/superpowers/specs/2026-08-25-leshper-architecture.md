@@ -183,6 +183,8 @@ The bundle proves A-5: null completer, empty history (`vector_history_source{}`)
 
 [#101](https://github.com/nanov/lesh/issues/101): **neovim's model, staged.** Non-interactive reads no rc, ever. Interactive reads `~/.leshrc` now; when Lua lands, the nvim lookup (`~/.config/lesh/init.lua` preferred) — the owner's stated biggest win. `$ENV` honored per POSIX when set. Dot-script error semantics; state → rc → first read; **no config store** — configuration is builtins (now) and capability calls (later) mutating the registries.
 
+**Lua landed ([#258](https://github.com/nanov/lesh/issues/258), [ADR-0012](../../adr/0012-init-lua-and-the-luajit-runtime.md)).** An interactive shell reads `${XDG_CONFIG_HOME:-~/.config}/lesh/init.lua` and then the shell rc (`$ENV`, else `~/.leshrc`); when both exist both run, init.lua first. `require` searches `<config>/lua/?.lua` and `<config>/lua/?/init.lua` only. Chunks are cached as bytecode, line info kept, under `${XDG_CACHE_HOME:-~/.cache}/lesh/luac/`, invalidated by LuaJIT build id, source size and mtime. An error is one `lesh: file:line: msg` line and the prompt comes up. The first bindings are `lesh.cmd`, `lesh.var`, `lesh.env`, `lesh.opt` and `lesh.version`. They still mutate the same registries the builtins do, so there is still no config store.
+
 ## 9. Unicode
 
 [#88](https://github.com/nanov/lesh/issues/88), accepted: **generate our own tables** — UAX #29 grapheme boundaries as a two-stage trie + 16-rule machine, cluster width (which no library solves), width as runtime policy (the helix lesson), validated by Unicode's own 766 cases. Implementation: [#108](https://github.com/nanov/lesh/issues/108).
