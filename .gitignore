@@ -85,3 +85,7 @@ tmp.h
 .envrc
 .direnv/
 .claude/worktrees/
+
+# Vendored LuaJIT (#258): upstream ships files named Makefile, which the
+# CMake rule above would hide. Nothing in that tree is a build product.
+!third_party/luajit/**
