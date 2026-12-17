@@ -76,6 +76,7 @@ enum class numeric_blanks : uint8_t {
 	none,
 	space_tab,    // dash's `kill`: a pid may already arrive with blanks around it
 	whitespace,   // dash's `getn`, which `test` copies: space, tab and newline
+	c_space,      // C's isspace, LEADING only: what strtoimax skips (`printf`)
 };
 
 // EVERY SITE IN THE SHELL THAT READS A NUMBER, named once.
@@ -114,6 +115,7 @@ enum class numeric_site : uint8_t {
 	ulimit_value,                 // `ulimit -n 64`         builtins_utility.cpp
 	fc_event,                     // `fc -l -5 12`          builtins_utility.cpp
 	brace_range_endpoint,         // `{1..10..3}`                   expander.cpp
+	printf_argument,              // `printf %d 0x1f`        builtin_printf.cpp
 	count_,                       // must stay last
 };
 
@@ -237,6 +239,12 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// not a range at all, and the word stays as written; the caller refuses a
 	// leading `+`, which zsh does not read as a range either.
 	{numeric_site::brace_range_endpoint,       -INT64_MAX,     INT64_MAX,      true,  numeric_blanks::none},
+	// A `printf` numeric argument (#299), read as dash reads it: strtoimax with
+	// base 0, so leading blanks, a sign, `0x` and a leading-`0` octal, and a
+	// PREFIX - `12abc` prints 12 and complains. The prefix scan is
+	// scan_c_integer below; the range is %d's, and %u's wider one is the
+	// caller's, because an unsigned 64-bit limit has no row to live in.
+	{numeric_site::printf_argument,            INT64_MIN,      INT64_MAX,      true,  numeric_blanks::c_space, true},
 };
 
 // The registry guard, in #35's shape. The first catches a site added to the enum
@@ -324,6 +332,8 @@ struct digit_run {
 		case numeric_blanks::none:      return false;
 		case numeric_blanks::space_tab: return c == ' ' || c == '\t';
 		case numeric_blanks::whitespace: return c == ' ' || c == '\t' || c == '\n';
+		case numeric_blanks::c_space:
+			return c == ' ' || (c >= '\t' && c <= '\r');
 	}
 	return false;
 }
@@ -373,6 +383,59 @@ struct digit_run {
 	result.value = static_cast<int64_t>(negative ? uint64_t{0} - run.value : run.value);
 	result.status = run.overflowed ? numeric_parse::out_of_range : numeric_parse::ok;
 	return result;
+}
+
+// THE PREFIX FORM, for the one site that reads a number the way C's
+// strtoimax/strtoumax with base 0 does (#299): `printf` prints what it could read
+// from `12abc` and says it stopped early, so it needs to know HOW FAR the number
+// went, which parse_integer's whole-string answer cannot say.
+//
+// Blanks are skipped in FRONT only - `'12 '` is not completely converted, in dash
+// as in C. A leading `0` makes the run octal and is itself a digit, so `08` reads
+// as 0 with `8` left over; `0x` is hex only when a hex digit follows, so `0x`
+// alone reads as 0 with `x` left over. Both are strtoimax's answers.
+//
+// The MAGNITUDE is accumulated against UINT64_MAX, the widest thing either %d or
+// %u can be; which range applies is the caller's, through numeric_limit for the
+// signed one.
+struct c_integer {
+	size_t consumed = 0;      // 0: there was no number at the front at all
+	bool negative = false;
+	uint64_t magnitude = 0;   // saturated at UINT64_MAX when `overflowed`
+	bool overflowed = false;
+};
+
+[[nodiscard]] constexpr c_integer scan_c_integer(std::string_view text,
+                                                 numeric_site site) noexcept {
+	const numeric_policy& policy = policy_for(site);
+	c_integer out;
+
+	size_t at = 0;
+	while (at < text.size() && is_blank(text[at], policy.blanks))
+		++at;
+	bool negative = false;
+	if (policy.sign && at < text.size() && (text[at] == '-' || text[at] == '+'))
+		negative = text[at++] == '-';
+
+	uint64_t base = 10;
+	if (policy.c_bases && at < text.size() && text[at] == '0') {
+		if (at + 2 < text.size() && (text[at + 1] == 'x' || text[at + 1] == 'X') &&
+		    digit_value(text[at + 2], 16) >= 0) {
+			base = 16;
+			at += 2;
+		} else {
+			base = 8;   // the `0` is an octal digit itself
+		}
+	}
+
+	const digit_run run = scan_digits(text.substr(at), base, UINT64_MAX);
+	if (run.consumed == 0)
+		return out;
+	out.consumed = at + run.consumed;
+	out.negative = negative;
+	out.magnitude = run.value;
+	out.overflowed = run.overflowed;
+	return out;
 }
 
 } // namespace lesh

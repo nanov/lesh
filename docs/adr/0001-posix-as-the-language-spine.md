@@ -130,6 +130,15 @@ assertion that settles it, which is the source to write them up from.
   escaping the brace keeps the word as written. A word holding a group is
   expanded once per generated word, as in bash, so `$(cmd){a,b}` runs `cmd`
   twice where zsh runs it once. ADR-0014 has the rules.
+- **`printf` reads `\e` and `\E` as ESC, and takes `-v VAR`** (issue #299). dash
+  prints `\e` as written and refuses every option. POSIX leaves an escape outside
+  its list unspecified, bash reads both spellings as ESC and zsh reads `\e`, and a
+  prompt that cannot say `printf '\e[1A'` is the defect the issue was opened for.
+  `-v VAR` is bash's and zsh's: it assigns the output instead of writing it, so
+  `x=$(printf ...)` need not fork. Every other byte of `printf` is dash's, asserted
+  in `tests/spec/printf.spec`; these two are asserted against zsh in
+  `tests/spec_zsh/printf.spec`, with `\E` and a clustered `-vNAME` as divergences
+  from zsh too.
 - **An array assignment makes an array** (issue #283). `a=(x y)` is a syntax
   error in dash and an Array in lesh. No POSIX script can contain the syntax,
   so no POSIX script changes meaning.
