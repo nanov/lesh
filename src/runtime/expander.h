@@ -467,7 +467,7 @@ private:
 	// 18000, so the reference implementation has this bug too and answers it with
 	// a crash.
 	//
-	// 256 mirrors the executor's kMaxFunctionDepth, for the same reason and with
+	// 256, for the same reason as the executor's function nesting limit and with
 	// the same shape of answer: a diagnostic and a non-zero status, never a silent
 	// empty result. Human-written expansion nests less than ten deep.
 	static constexpr int kMaxExpansionDepth = 256;
@@ -475,6 +475,8 @@ private:
 
 	bool lookup_parameter(std::string_view name, std::string_view& out) noexcept;
 	std::string_view int_to_scratch(int value) noexcept;
+	// A value held still while its operator word is expanded (#271 B-5).
+	std::string_view pin_value(std::string_view value, std::string_view word) noexcept;
 
 	// Accumulates the field under construction. Completed fields are copied into
 	// exact-size arena blocks, because this buffer relocates as it grows and a

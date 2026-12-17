@@ -1124,6 +1124,8 @@ void expander::each_argument(expand_context ctx, arena_array<std::string_view>& 
 	// lexer and the copy (measured: a third of a literal substitution's cost).
 	const bool outer_empty_at = _saw_empty_at;
 	const bool outer_other = _saw_other_content;
+	// Either word may assign the variable being substituted into; see pin_value.
+	value = pin_value(value, is_plain_text(pattern) ? replacement : pattern);
 	const std::string_view pat = is_plain_text(pattern)
 		? pattern
 		: expand_to_value(pattern, expand_context{.split = false,
@@ -1181,6 +1183,22 @@ std::string_view expander::int_to_scratch(int value) noexcept {
 	char* block = _blocks.take(len == 0 ? 1 : len, 1);
 	std::memcpy(block, digits, len);
 	return {block, len};
+}
+
+// A parameter's value is a VIEW into the variable's own storage, and expanding
+// the operator word that follows it can assign that variable: in
+// `${x#$((x=1111111111111111111))}` the pattern rewrites x under the view, which
+// printed `111` where bash and dash print `abc` - and a write that reallocates
+// leaves the view dangling outright (#271 B-5). The value is copied into the
+// arena first, but only when the word could assign anything: plain text cannot,
+// and it is what nearly every `${x#pat}` and `${x/a/b}` holds.
+std::string_view expander::pin_value(std::string_view value,
+                                     std::string_view word) noexcept {
+	if (value.empty() || is_plain_text(word))
+		return value;
+	char* block = _blocks.take(value.size(), 1);
+	std::memcpy(block, value.data(), value.size());
+	return {block, value.size()};
 }
 
 expansion_status expander::expand_text(std::string_view text, expand_context ctx,
@@ -1628,6 +1646,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 								status = expansion_status::parameter_unset;
 							break;
 						}
+						// Before the pattern, which may assign this variable.
+						value = pin_value(value, p.argument);
 						// The pattern is expanded but NOT globbed - it is a pattern,
 						// not a filename. The matcher is #23's, shared with `case`.
 						//

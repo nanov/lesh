@@ -2163,6 +2163,23 @@ TEST_F(ExecutorTest, PatternSubstitutionOfAnUnsetParameterUnderSetU) {
 
 // Trims on $@ and $* (#244), end to end: per parameter, except "${*#..}", which
 // trims the joined value as zsh does; and `set -u` with no parameters is no error.
+TEST_F(ExecutorTest, AnAssignmentInsideTheOperatorWordLeavesTheValueAsItWas) {
+	// #271 B-5. The expander looked the value up as a VIEW into the variable's
+	// storage and then expanded the pattern, and an assignment in the pattern
+	// rewrote that storage under the view: `${x#$((x=1111111111111111111))}` on
+	// `abc` printed `111`. bash and dash take the value first: `abc`.
+	EXPECT_EQ(capture("x=abc; echo \"${x#$((x=1111111111111111111))}\" $x"),
+	          "abc 1111111111111111111\n");
+	EXPECT_EQ(capture("x=abcdefghijklmnopqrstuvwxyzabcdefghijklmnop; "
+	                  "echo \"${x%$((x=1111111111111111111))}\""),
+	          "abcdefghijklmnopqrstuvwxyzabcdefghijklmnop\n");
+	// And ${x/pat/rep} the same, through either of its two words.
+	EXPECT_EQ(capture("y=abcdefghijklmnopqrstuvwxyzabcdefghijklmnop; "
+	                  "echo \"${y/abc/$((y=1111111111111111111))}\""),
+	          "1111111111111111111defghijklmnopqrstuvwxyzabcdefghijklmnop\n");
+	EXPECT_EQ(capture("y=abc; echo \"${y/$((y=1111111111111111111))/z}\""), "abc\n");
+}
+
 TEST_F(ExecutorTest, TrimsOnThePositionalParametersActPerParameter) {
 	EXPECT_EQ(capture("set -- ab cb; printf '<%s>' \"${@#?}\"; echo"), "<b><b>\n");
 	EXPECT_EQ(capture("set -- 'a b' 'c d'; printf '<%s>' ${@#?}; echo"), "<b><d>\n");
