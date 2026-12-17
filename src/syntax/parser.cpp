@@ -677,6 +677,12 @@ private:
 		if (peek().kind == token_kind::semi)
 			advance();
 		skip_newlines();
+		// The stray separator is the defect worth naming, rather than the `do`
+		// it stands in front of - which is there, and would be reported missing.
+		while (peek().kind == token_kind::semi || peek().kind == token_kind::amp) {
+			_scratch.push(error_node(advance(), parse_error::unexpected_operator));
+			skip_newlines();
+		}
 
 		// The `do_group`'s list is required even though the WORDLIST is not: `for i in;
 		// do echo x; done` iterates nothing and is valid, `for i in a; do done` is not.
