@@ -1943,7 +1943,7 @@ bool tree_walking_executor::try_run_function(const tree&, arena_array<char*>& ar
 
 	// POSIX: the positional parameters are REPLACED for the duration of the call
 	// and restored afterwards. $0 is not replaced - it stays the shell's name.
-	std::vector<std::string> saved = _state.positional();
+	std::vector<std::string> saved = _state.take_positional();
 	std::vector<std::string> arguments;
 	for (size_t i = 1; argv[i] != nullptr; ++i)
 		arguments.emplace_back(argv[i]);

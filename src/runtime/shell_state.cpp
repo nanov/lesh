@@ -231,16 +231,21 @@ size_t shell_state::function_storage_bytes() const noexcept {
 }
 
 bool shell_state::positional_at(size_t index, std::string_view& out) const {
-	if (index == 0 || index > _positional.size())
+	if (index == 0 || index > positional_count())
 		return false;
-	out = _positional[index - 1];
+	out = _positional[_positional_offset + index - 1];
 	return true;
 }
 
 bool shell_state::shift_positional(size_t n) {
-	if (n > _positional.size())
+	if (n > positional_count())
 		return false;
-	_positional.erase(_positional.begin(), _positional.begin() + static_cast<long>(n));
+	_positional_offset += n;
+	if (_positional_offset * 2 > _positional.size()) {
+		_positional.erase(_positional.begin(),
+		                  _positional.begin() + static_cast<long>(_positional_offset));
+		_positional_offset = 0;
+	}
 	return true;
 }
 

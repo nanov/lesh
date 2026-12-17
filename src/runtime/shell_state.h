@@ -103,7 +103,9 @@ public:
 	[[nodiscard]] std::string_view ifs() const override;
 	[[nodiscard]] int last_status_value() const override { return _last_status; }
 	[[nodiscard]] int process_id_value() const override { return _pid; }
-	[[nodiscard]] size_t positional_count() const override { return _positional.size(); }
+	[[nodiscard]] size_t positional_count() const override {
+		return _positional.size() - _positional_offset;
+	}
 	[[nodiscard]] bool positional_at(size_t index, std::string_view& out) const override;
 	[[nodiscard]] std::string_view script_name_value() const override { return _script_name; }
 	[[nodiscard]] std::string_view option_flags() const override;
@@ -245,9 +247,17 @@ public:
 	// separately from variables because they are not variables: they have no
 	// names, `shift` renumbers them, and a function replaces them for the
 	// duration of a call (#25).
-	void set_positional(std::vector<std::string> args) { _positional = std::move(args); }
-	[[nodiscard]] const std::vector<std::string>& positional() const noexcept {
-		return _positional;
+	void set_positional(std::vector<std::string> args) {
+		_positional = std::move(args);
+		_positional_offset = 0;
+	}
+	// The parameters, MOVED out - what a function call saves and puts back with
+	// set_positional. A move, so a call costs nothing per argument the caller has.
+	[[nodiscard]] std::vector<std::string> take_positional() {
+		_positional.erase(_positional.begin(),
+		                  _positional.begin() + static_cast<long>(_positional_offset));
+		_positional_offset = 0;
+		return std::move(_positional);
 	}
 	void set_script_name(std::string name) { _script_name = std::move(name); }
 
@@ -903,6 +913,11 @@ private:
 		       mapper.source().size() == source.size();
 	}
 	std::vector<std::string> _positional;
+	// How many of _positional's front entries `shift` has discarded (#273). A
+	// shift moves this instead of every remaining parameter, and the dead front
+	// is erased only once it is more than half the vector, so draining N
+	// parameters one at a time is O(N) rather than O(N^2).
+	size_t _positional_offset = 0;
 	// $0 for a state nobody invoked - a unit test's, chiefly. A real shell always
 	// overrides it: parse_invocation names $0 from an operand or from argv[0], so
 	// this literal is never what a running shell reports. It WAS, for every
