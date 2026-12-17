@@ -130,6 +130,10 @@ struct numeric_policy {
 	// `read_flow_level` tell `break -1` from `break 1`.
 	bool sign;
 	numeric_blanks blanks;
+	// C's bases after the sign - `0x` hex, a leading `0` then an octal digit -
+	// as strtoimax(base 0) reads them. One site has it: a variable's value read
+	// inside `$(( ))`, where bash, dash and zsh all take `0x10` as 16 (#273 B-8).
+	bool c_bases = false;
 };
 
 // An fd, a pid, a signal number and a `break` level are all `int` (or, for a pid,
@@ -144,7 +148,11 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// An arithmetic literal has no sign: `-1` is unary minus applied to `1`, which
 	// is why `$((-9223372036854775808))` is a SATURATED INT64_MAX negated.
 	{numeric_site::arithmetic_literal,         0,              INT64_MAX,      false, numeric_blanks::none},
-	{numeric_site::variable_as_number,         INT64_MIN,      INT64_MAX,      true,  numeric_blanks::none},
+	// A variable's value is what the three reference shells' strtoimax-shaped
+	// reader takes: whitespace round it and C's bases, so a count `wc -l` padded
+	// with spaces is still a count (#273 B-8). The leading-zero rule is the
+	// literal's own - `08` is decimal 8, as parse_number reads it.
+	{numeric_site::variable_as_number,         INT64_MIN,      INT64_MAX,      true,  numeric_blanks::whitespace, true},
 	// INT64_MIN is a LEGAL `test` operand - dash, bash and zsh all compare it
 	// without complaint - so the low bound admits magnitude 2^63 and the negation
 	// below happens in the unsigned domain, where it is defined (#62).
@@ -320,11 +328,22 @@ struct digit_run {
 	if (policy.sign && at < text.size() && (text[at] == '-' || text[at] == '+'))
 		negative = text[at++] == '-';
 
+	uint64_t base = 10;
+	if (policy.c_bases && at + 1 < text.size() && text[at] == '0') {
+		if (text[at + 1] == 'x' || text[at + 1] == 'X') {
+			base = 16;
+			at += 2;
+		} else if (text[at + 1] >= '0' && text[at + 1] <= '7') {
+			base = 8;
+			++at;
+		}
+	}
+
 	const uint64_t limit = numeric_limit(policy, negative);
-	const digit_run run = scan_digits(text.substr(at), 10, limit);
+	const digit_run run = scan_digits(text.substr(at), base, limit);
 	at += run.consumed;
 	if (run.consumed == 0)
-		return result;   // not_a_number: a sign or a blank alone is not a number
+		return result;   // not_a_number: a sign, a blank or a bare `0x` is not a number
 
 	while (at < text.size() && is_blank(text[at], policy.blanks))
 		++at;
