@@ -332,6 +332,13 @@ loop; the per-binding duration warning and Ctrl-C cover it.
 - **Blocking `wait` and `sleep` on the loop** (Rex has them). A blocked loop is
   a frozen terminal: no keys, no repaint, no Ctrl-C. Waits exist only inside a
   coroutine, where they yield.
+- **`lesh.exec` as the name for running a program** (Rex's `rex.exec`, Go's
+  `os/exec`, Node's `exec`). In a shell, `exec` already means replacing the
+  shell (`exec zsh`) or redirecting its own descriptors (`exec 2>log`), so
+  `lesh.exec{...}` would read as the opposite of what it does. `system` was also
+  rejected: in C, Ruby and Perl it means running a shell string, which is
+  `lesh.cmd`. The name is `lesh.run` (Python, Julia, Zig, WezTerm), paired with
+  `lesh.job` for the handle (owner, 2026-12-17).
 - **Unlimited timers.** A leaked repeating timer would grow without a signal.
 - **Lua on the keystroke path by default.** Highlight, autosuggest and keymaps
   stay native and are configured as data. Lua runs per key only for what the
