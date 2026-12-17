@@ -179,7 +179,7 @@ TEST_F(BuiltinRegistryTest, HelpForASpeclessBuiltinWritesItsRegistrySynopsis) {
 	EXPECT_EQ(capture("help command"),
 	          "usage: command [-p] [-v|-V] command_name [argument...]\n");
 	EXPECT_EQ(capture("help help"), "usage: help [name...]\n");
-	EXPECT_EQ(capture("help leshper"), "usage: leshper accept-line|reset-prompt|import atuin [path]\n");
+	EXPECT_EQ(capture("help leshper"), "usage: leshper accept-line|reset-prompt|import atuin|zoxide [path]\n");
 }
 
 // --- `leshper` with no line editor (#186 step 2) ------------------------------
