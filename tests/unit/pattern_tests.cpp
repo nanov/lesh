@@ -745,6 +745,65 @@ TEST(PatternSearch, AnchoredAtAPosition) {
 	EXPECT_EQ(at("", "hello", 5), 0u);
 }
 
+// #273 B-19: `${x//a*b/c}` was cubic on a value with no match - every start
+// position tried every length longest first, and each try was a match of its
+// own. 2,000 a's took 0.9 s in release and 10,000 over a minute; bash answers
+// in milliseconds. The search is one pass per start now, and a start whose
+// star-free head matched but whose tail found nothing ends the whole search.
+TEST(PatternSearch, ANonMatchingStarPatternOnALongValueIsLinear) {
+	const std::string many(20'000, 'a');
+	EXPECT_EQ(search("a*b", many).start, no_match);
+	EXPECT_EQ(search("*b", many).start, no_match);
+	EXPECT_EQ(search("a?*[bc]", many).start, no_match);
+	EXPECT_EQ(search("a*b*c", many + "b").start, no_match);
+	EXPECT_EQ(search("a*", many).length, many.size());
+	EXPECT_EQ(search("a*b", many + "b").length, many.size() + 1);
+	EXPECT_EQ(at("a*b", many, 0), no_match);
+}
+
+// The one-pass search against the definition, on every boundary of every text
+// over an alphabet that has a multi-byte character, a bracket and a star in it.
+TEST(PatternSearch, TheOnePassSearchAgreesWithMatchingEverySubstring) {
+	const std::vector<std::string> patterns = {
+		"a*b", "*", "*a", "a*", "a**b", "?*?", "a*b*a", "[ab]*c", "*[!a]",
+		"\\**", "*\\*", "a*[", "[*", "\xC3\xA9*a", "*?\xC3\xA9", "b*?*b", "a?*",
+	};
+	const std::vector<std::string> pieces = {"a", "b", "c", "\xC3\xA9", "*", "["};
+	std::vector<std::string> texts = {""};
+	std::vector<std::string> level = {""};
+	for (int len = 1; len <= 4; ++len) {
+		std::vector<std::string> next;
+		for (const auto& t : level)
+			for (const auto& p : pieces)
+				next.push_back(t + p);
+		texts.insert(texts.end(), next.begin(), next.end());
+		level = std::move(next);
+	}
+	const auto boundaries = [](const std::string& t) {
+		std::vector<size_t> b;
+		for (size_t i = 0; i <= t.size(); ++i)
+			if (i == t.size() || (static_cast<unsigned char>(t[i]) & 0xC0) != 0x80)
+				b.push_back(i);
+		return b;
+	};
+	for (const auto& pat : patterns) {
+		for (const auto& t : texts) {
+			const auto b = boundaries(t);
+			match_span want;
+			for (size_t i = 0; i < b.size() && want.start == no_match; ++i)
+				for (size_t j = b.size(); j-- > i;)
+					if (pattern_match(pat, std::string_view(t).substr(b[i], b[j] - b[i]))) {
+						want = {b[i], b[j] - b[i]};
+						break;
+					}
+			const match_span got = search(pat, t);
+			EXPECT_EQ(got.start, want.start) << pat << " in " << t;
+			if (want.start != no_match)
+				EXPECT_EQ(got.length, want.length) << pat << " in " << t;
+		}
+	}
+}
+
 TEST(PatternSearch, TheLongestSuffixStartsEarliest) {
 	EXPECT_EQ(suffix("o", "hello"), 1u);
 	EXPECT_EQ(suffix("l", "hello"), no_match);
