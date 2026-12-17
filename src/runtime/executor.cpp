@@ -119,6 +119,15 @@ int foreground_status(pid_t pid, int wait_status) {
 	return 128 + WSTOPSIG(wait_status);
 }
 
+// Whether a command's prefix assignments (`NAME=value`, already expanded) set
+// PATH, which is what keeps such a command out of the hash table (#254).
+bool assigns_path(const arena_array<std::string_view>& assignments) noexcept {
+	for (const std::string_view a : assignments)
+		if (a.starts_with("PATH="))
+			return true;
+	return false;
+}
+
 // The path `command -p` searches: the one the system guarantees finds the standard
 // utilities, whatever $PATH holds. That is the whole point of the option -
 // `PATH= command -p cat` must still run cat, which is command-p.tst's 'executing
@@ -195,13 +204,24 @@ void exec_as_script(std::string_view self, const char* file, char** argv, char**
 // Split out of exec_or_die because the `exec` builtin must be able to SURVIVE a
 // failure: POSIX lets an interactive shell report and carry on, and a process
 // that has already _exit()ed cannot. A forked child still wants exec_or_die.
+//
+// `remembered` is the command hash table's pathname for argv[0] (#254), tried
+// FIRST and alone - one `execve` where the search below makes one per `$PATH`
+// directory up to the match. Any failure falls through to the full search, so
+// a remembered pathname whose file has gone costs one ENOENT and is never the
+// answer by itself.
 int search_and_exec(char** argv, char** env, std::string_view path_value,
-                    std::string_view self_path) {
+                    std::string_view self_path, const char* remembered = nullptr) {
 	if (std::strchr(argv[0], '/') != nullptr) {
 		execve(argv[0], argv, env);
 		if (errno == ENOEXEC)
 			exec_as_script(self_path, argv[0], argv, env);
 	} else {
+		if (remembered != nullptr) {
+			execve(remembered, argv, env);
+			if (errno == ENOEXEC)
+				exec_as_script(self_path, remembered, argv, env);
+		}
 		std::string candidate;
 		size_t at = 0;
 		int last_errno = ENOENT;
@@ -231,8 +251,8 @@ int search_and_exec(char** argv, char** env, std::string_view path_value,
 }
 
 [[noreturn]] void exec_or_die(char** argv, char** env, std::string_view path_value,
-                              std::string_view self_path) {
-	const int failure = search_and_exec(argv, env, path_value, self_path);
+                              std::string_view self_path, const char* remembered) {
+	const int failure = search_and_exec(argv, env, path_value, self_path, remembered);
 	// `not found`, dash's wording, rather than strerror's `No such file or
 	// directory`. The search looked in every directory on $PATH; naming the errno
 	// of the last attempt describes one of them and reads as a complaint about a
@@ -2407,8 +2427,12 @@ void tree_walking_executor::become_command(arena_array<char*>& argv,
 	std::string_view path_value = standard_path();
 	if (!standard_path_wanted && !_state.lookup("PATH", path_value))
 		path_value = "/usr/bin:/bin";
+	// The table this child inherited (#254). Keyed by the `$PATH` value, so a
+	// prefix `PATH=... cmd` applied just above - or `command -p` - simply misses.
+	const std::string* remembered =
+		standard_path_wanted ? nullptr : _state.commands().find(argv[0], path_value);
 	exec_or_die(argv.data(), _state.environment_block(), path_value,
-	            _state.own_path());
+	            _state.own_path(), remembered != nullptr ? remembered->c_str() : nullptr);
 }
 
 // Expands the value of a NAME=value assignment, returning the whole thing with
@@ -2953,7 +2977,8 @@ bool tree_walking_executor::try_run_executor_builtin(
 	// `command` in its DESCRIBING form, `eval`, `.` and `wait`. Only the running
 	// form of `command` is stripped from argv before this point, so a `command`
 	// arriving here is asking about a name rather than to run one.
-	if (name != "command" && name != "eval" && name != "." && name != "wait")
+	if (name != "command" && name != "eval" && name != "." && name != "wait" &&
+	    name != "fc")
 		return false;
 
 	// POSIX 2.9.1 order: the redirections, then the assignments, then the command -
@@ -3032,6 +3057,14 @@ bool tree_walking_executor::try_run_executor_builtin(
 		} else {
 			status = describe_command(cmd, argv.data());
 		}
+	} else if (name == "fc") {
+		// `fc -s` and `fc -e` run what they found as `eval` runs its operands.
+		status = run_fc(
+			_state, argv.data(),
+			[](void* self, std::string_view source) {
+				return static_cast<tree_walking_executor*>(self)->run_source(source);
+			},
+			this);
 	} else {
 		status = run_wait(argv.data());
 	}
@@ -3432,6 +3465,14 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// the screen. Everything below - the handoff, the per-job reclaim, the
 	// interrupt note - then runs in the subshell exactly as it runs here, because
 	// a subshell waiting on a foreground child IS this situation.
+	// THE COMMAND HASH TABLE IS FILLED HERE, in the shell, before the fork
+	// (#254): the child inherits the answer and execs it directly, and the next
+	// run of the same name searches nothing. Not for `command -p`, whose search
+	// is the standard path's, and not when a prefix assigns PATH - that child
+	// searches a value the table was not filled under, and misses by itself.
+	if (!cmd.standard_path && std::strchr(argv[0], '/') == nullptr &&
+	    !assigns_path(expanded))
+		(void)_state.commands().remember(argv[0], _state.search_path(), true);
 	const pid_t pid = spawn(argv, {.foreground = true}, &expanded, &t, n,
 	                        cmd.standard_path);
 	if (pid == -1)

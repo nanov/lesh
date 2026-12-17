@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/command_hash.h"
 #include "runtime/cooperation.h"
 #include "runtime/expander.h"
 #include "runtime/signals.h"
@@ -417,7 +418,7 @@ public:
 	// as `sh +i +m`:
 	//   -b notify, -m monitor  job control, out of scope per ADR-0001
 	//   -o vi, -o ignoreeof    the line editor's business (Phase 4)
-	//   -h hashondef           command-path hashing; lesh keeps no hash table
+	//   -h hashondef           lesh always hashes (runtime/command_hash.h, #254)
 	//   -o nolog               history, which needs the line editor too
 	// Each is listed by `set -o` and reported by `$-` all the same: a shell that
 	// accepts an option must say what it holds, and lying about the value would be
@@ -785,6 +786,19 @@ public:
 	}
 	[[nodiscard]] directory_console* directories() const noexcept { return _directory_console; }
 
+	// --- the command hash table (#254) -----------------------------------------
+	//
+	// Where `$PATH` found each external command this shell ran; see
+	// runtime/command_hash.h. Copied into every forked child with the rest of
+	// this object, which is what lets the child exec a remembered pathname.
+	[[nodiscard]] command_hash& commands() noexcept { return _commands; }
+	[[nodiscard]] const command_hash& commands() const noexcept { return _commands; }
+	// `$PATH`, or the default the command search uses when it is unset.
+	[[nodiscard]] std::string_view search_path() const {
+		std::string_view value;
+		return lookup("PATH", value) ? value : std::string_view{"/usr/bin:/bin"};
+	}
+
 	// --- cooperation (#199, step 1a of #145) -----------------------------------
 	//
 	// WHOEVER IS HOSTING THIS SHELL, and the third thing installed on the consoles'
@@ -929,6 +943,7 @@ private:
 	history_console* _history_console = nullptr;
 	// Non-owning; see set_directory_console. Null in every non-interactive shell.
 	directory_console* _directory_console = nullptr;
+	command_hash _commands;
 	// Non-owning; see set_cooperation. NEVER NULL - the static no-op is what a
 	// shell nobody hosts cooperates with, so the runtime has no null check for it.
 	runtime::cooperation* _cooperation = &noop_cooperation();

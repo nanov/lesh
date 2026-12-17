@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -165,7 +166,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-constexpr std::array<builtin_descriptor, 33> kBuiltinRegistry = {{
+constexpr std::array<builtin_descriptor, 38> kBuiltinRegistry = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -216,11 +217,23 @@ constexpr std::array<builtin_descriptor, 33> kBuiltinRegistry = {{
 	 "command [-p] [-v|-V] command_name [argument...]"},
 	{"echo", builtin_kind::regular, builtin_home::table, builtin_report::pathname,
 	 "echo [string...]"},
+	// `fc` re-runs history, so it is the executor's for `eval`'s reason: running a
+	// command line re-enters the front end. Its listing and its history reads are
+	// `run_fc` in builtins_utility.cpp, handed a runner (#274).
+	{"fc", builtin_kind::regular, builtin_home::executor, builtin_report::name,
+	 "fc [-e ename] [-lnr] [first [last]] | fc -s [old=new] [command]"},
 	{"false", builtin_kind::regular, builtin_home::table, builtin_report::pathname,
 	 "false"},
 	// `help` is lesh's own, like `bind`: there is no POSIX `help`, and bash's is
 	// the model (#148). Regular, so `help nosuch` reports and carries on, and
 	// described by its synopsis because its spec has no rows to format.
+	// `hash` (#254) and the four below it (#274) are reported by NAME although
+	// macOS ships a `/usr/bin/` wrapper for each: every one of them exists to
+	// read or change THIS shell - its hash table, its aliases and functions, its
+	// file mode creation mask, its resource limits - and a wrapper in a child
+	// does nothing, which is the defect #274 was opened for.
+	{"hash", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "hash [-lr] [-p pathname] [-dt] [name...]"},
 	{"help", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "help [name...]"},
 	{"getopts", builtin_kind::regular, builtin_home::table, builtin_report::name,
@@ -246,6 +259,12 @@ constexpr std::array<builtin_descriptor, 33> kBuiltinRegistry = {{
 	 "[ [expression] ]"},
 	{"true", builtin_kind::regular, builtin_home::table, builtin_report::pathname,
 	 "true"},
+	{"type", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "type [-afptP] name..."},
+	{"ulimit", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "ulimit [-SHa] [-cdeflmnpqrstuvx] [limit]"},
+	{"umask", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "umask [-p] [-S] [mode]"},
 	{"unalias", builtin_kind::regular, builtin_home::table},
 	{"wait", builtin_kind::regular, builtin_home::executor, builtin_report::name,
 	 "wait [pid...]"},
@@ -569,9 +588,41 @@ public:
 	// atuin's `history.db` at `path` into lesh's history. Never writes `path`.
 	virtual import_result import_atuin(const std::string& path) = 0;
 
+	// `fc` (#274): this shell's history, NEWEST FIRST, the line running now
+	// excluded - so the first entry is `fc`'s "previous command". `fn` answers
+	// false to stop. The base has no history at all, which is what a
+	// non-interactive shell's `fc` sees (bash's answer there too: `fc -l` lists
+	// nothing, `fc -s` finds no command); the interactive session overrides it
+	// over its store.
+	virtual void for_each_event_newest_first(
+		const std::function<bool(std::string_view)>& fn) const;
+
+	// `fc -s` and `fc -e` (#274): the command line they ran takes the place of
+	// the `fc` line in the history, as it does in bash and zsh, so Up recalls
+	// what ran rather than the `fc` that ran it. The base records nothing.
+	virtual void replace_current(std::string_view command);
+
 protected:
 	history_console() = default;
 };
+
+// ---------------------------------------------------------------------------
+// The utilities #274 added: umask, ulimit, type, hash, and fc's listing half.
+// ---------------------------------------------------------------------------
+//
+// Defined in builtins_utility.cpp - builtins.cpp was past three thousand lines
+// - and named here only so the handler table there can hold them.
+namespace utility {
+builtin_result umask(shell_state& state, char** argv);
+builtin_result ulimit(shell_state& state, char** argv);
+builtin_result type(shell_state& state, char** argv);
+builtin_result hash(shell_state& state, char** argv);
+} // namespace utility
+
+// `fc` (#274), whose `-s` and `-e` forms RUN a command line: `run(self,
+// text)` is the executor's `eval`, and its status is `fc`'s.
+using source_runner = int (*)(void* self, std::string_view source);
+[[nodiscard]] int run_fc(shell_state& state, char** argv, source_runner run, void* self);
 
 // ---------------------------------------------------------------------------
 // The visited directories (#251).

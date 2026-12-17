@@ -2967,6 +2967,8 @@ constexpr entry kBuiltins[] = {
 	{"readonly", builtin_readonly, kDeclaration.view()},
 	{"test", builtin_test}, {"[", builtin_test},
 	{"help", builtin_help},
+	{"hash", utility::hash}, {"type", utility::type},
+	{"ulimit", utility::ulimit}, {"umask", utility::umask},
 };
 
 constexpr bool has_handler(std::string_view name) {
@@ -3144,6 +3146,9 @@ prompt_console::~prompt_console() = default;
 // that has to be answered before anything reaches it.
 editor_console::~editor_console() = default;
 history_console::~history_console() = default;
+void history_console::for_each_event_newest_first(
+	const std::function<bool(std::string_view)>&) const {}
+void history_console::replace_current(std::string_view) {}
 
 // And the visited directories' (#251).
 directory_console::~directory_console() = default;
