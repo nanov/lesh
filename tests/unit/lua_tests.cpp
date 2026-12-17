@@ -1,6 +1,7 @@
 #include "lua/cache.h"
 #include "lua/locations.h"
 #include "lua/runtime.h"
+#include "runtime/abi.h"
 #include "runtime/executor.h"
 #include "runtime/shell_state.h"
 
@@ -473,20 +474,246 @@ TEST_F(LuaBindings, OptReadsAndWritesSetOptionsByName) {
 	EXPECT_FALSE(state.opts().exit_on_error);
 }
 
-TEST_F(LuaBindings, OptRefusesUnknownNamesAndNonBooleans) {
-	EXPECT_FALSE(run("local _ = lesh.opt.bogus"));
-	EXPECT_EQ(lua.last_error(), "t:1: lesh.opt: bogus: no such option");
-	EXPECT_FALSE(run("lesh.opt.bogus = true"));
+TEST_F(LuaBindings, OptRaisesForANonBooleanAndAppliesNothing) {
 	EXPECT_FALSE(run("lesh.opt.errexit = 1"));
-	EXPECT_NE(lua.last_error().find("must be a boolean"), std::string::npos) << lua.last_error();
+	EXPECT_EQ(lua.last_error(), "t:1: lesh.opt: errexit: value must be a boolean, not number");
 	EXPECT_FALSE(state.opts().exit_on_error);
 }
 
 TEST_F(LuaBindings, VersionNamesLeshLuaJitAndTheApiLevel) {
 	EXPECT_TRUE(run("assert(type(lesh.version.lesh) == 'string')\n"
 	                "assert(lesh.version.luajit:match('^LuaJIT 2%.1%.'))\n"
-	                "assert(lesh.version.api == 1)"))
+	                "assert(lesh.version.api == 2)"))
 		<< lua.last_error();
+}
+
+// --- #276: the table forms, lesh.alias, warnings, lesh.api -----------------
+
+// Runs `code` with stderr captured, and returns what it wrote.
+class LuaConfig : public LuaBindings {
+protected:
+	std::string stderr_of(std::string_view code, bool* ok = nullptr) {
+		::testing::internal::CaptureStderr();
+		const bool ran = run(code);
+		std::string err = ::testing::internal::GetCapturedStderr();
+		if (ok != nullptr)
+			*ok = ran;
+		return err;
+	}
+	[[nodiscard]] std::string alias(std::string_view name) const {
+		std::string_view value;
+		return state.lookup_alias(name, value) ? std::string{value} : std::string{"<none>"};
+	}
+};
+
+TEST_F(LuaConfig, AnUnknownOptionWarnsWithTheNearestNameAndLoadingContinues) {
+	bool ok = false;
+	const std::string err = stderr_of("lesh.opt.noclober = true\n"
+	                                  "lesh.opt.pipefail = true\n",
+	                                  &ok);
+	EXPECT_TRUE(ok) << lua.last_error();
+	EXPECT_EQ(err, "lesh: t:1: unknown option 'noclober' (did you mean 'noclobber'?)\n");
+	EXPECT_TRUE(state.opts().pipefail) << "the statement after the warning did not run";
+	EXPECT_FALSE(state.opts().no_clobber);
+}
+
+TEST_F(LuaConfig, AnUnknownOptionWithNothingCloseWarnsWithoutAGuess) {
+	EXPECT_EQ(stderr_of("lesh.opt.zzzzzzzz = true"), "lesh: t:1: unknown option 'zzzzzzzz'\n");
+}
+
+TEST_F(LuaConfig, ReadingAnUnknownOptionWarnsAndReturnsNil) {
+	bool ok = false;
+	const std::string err = stderr_of("assert(lesh.opt.pipefial == nil)", &ok);
+	EXPECT_TRUE(ok) << lua.last_error();
+	EXPECT_EQ(err, "lesh: t:1: unknown option 'pipefial' (did you mean 'pipefail'?)\n");
+}
+
+TEST_F(LuaConfig, TheOptionTableFormAppliesTheKnownAndWarnsPerUnknownName) {
+	bool ok = false;
+	const std::string err = stderr_of("\n"
+	                                  "lesh.opt{ noclobber = true, pipefail = true, bogus = true, "
+	                                  "errexti = false }\n",
+	                                  &ok);
+	EXPECT_TRUE(ok) << lua.last_error();
+	EXPECT_TRUE(state.opts().no_clobber);
+	EXPECT_TRUE(state.opts().pipefail);
+	// Sorted by name, each on the table form's own line.
+	EXPECT_EQ(err, "lesh: t:2: unknown option 'bogus'\n"
+	               "lesh: t:2: unknown option 'errexti' (did you mean 'errexit'?)\n");
+}
+
+TEST_F(LuaConfig, TheOptionTableFormRaisesForAWrongTypeBeforeApplyingAnything) {
+	EXPECT_FALSE(run("lesh.opt{ noclobber = true, pipefail = 'yes' }"));
+	EXPECT_EQ(lua.last_error(), "t:1: lesh.opt: pipefail: value must be a boolean, not string");
+	EXPECT_FALSE(state.opts().no_clobber) << "an entry applied before the type error";
+	EXPECT_FALSE(run("lesh.opt(true)"));
+	EXPECT_NE(lua.last_error().find("expected a table"), std::string::npos) << lua.last_error();
+}
+
+TEST_F(LuaConfig, AliasWritesStraightIntoTheAliasTable) {
+	EXPECT_TRUE(run("lesh.alias.ll = 'ls -l'\n"
+	                "assert(lesh.alias.ll == 'ls -l')\n"
+	                "assert(lesh.alias.nothing == nil)"))
+		<< lua.last_error();
+	EXPECT_EQ(alias("ll"), "ls -l");
+	EXPECT_TRUE(run("lesh.alias.ll = false")) << lua.last_error();
+	EXPECT_EQ(alias("ll"), "<none>");
+	EXPECT_TRUE(run("lesh.alias.gs = 'git status'\nlesh.alias.gs = nil")) << lua.last_error();
+	EXPECT_EQ(alias("gs"), "<none>");
+}
+
+TEST_F(LuaConfig, TheAliasTableFormDefinesEveryEntry) {
+	EXPECT_TRUE(run("lesh.alias{ a1 = 'echo one', a2 = 'echo two', ['g-'] = 'git -' }"))
+		<< lua.last_error();
+	EXPECT_EQ(alias("a1"), "echo one");
+	EXPECT_EQ(alias("a2"), "echo two");
+	EXPECT_EQ(alias("g-"), "git -");
+	// And the parser sees them: the table the `alias` builtin uses.
+	EXPECT_TRUE(run("assert(lesh.cmd('a1 >/dev/null') == 0)")) << lua.last_error();
+}
+
+TEST_F(LuaConfig, TheAliasTableFormRaisesBeforeApplyingAnything) {
+	EXPECT_FALSE(run("lesh.alias{ ok = 'echo ok', bad = 42 }"));
+	EXPECT_EQ(lua.last_error(), "t:1: lesh.alias: bad: value must be a string, false or nil, not number");
+	EXPECT_EQ(alias("ok"), "<none>");
+	EXPECT_FALSE(run("lesh.alias{ ['a=b'] = 'x' }"));
+	EXPECT_EQ(lua.last_error(), "t:1: lesh.alias: a=b: bad alias name");
+	EXPECT_FALSE(run("lesh.alias['two words'] = 'x'"));
+	EXPECT_EQ(lua.last_error(), "t:1: lesh.alias: two words: bad alias name");
+}
+
+TEST_F(LuaConfig, RemovingAnAliasThatDoesNotExistWarns) {
+	bool ok = false;
+	const std::string err = stderr_of("lesh.alias{ keep = 'echo k', nope = false }\n"
+	                                  "lesh.alias.never = false\n",
+	                                  &ok);
+	EXPECT_TRUE(ok) << lua.last_error();
+	EXPECT_EQ(alias("keep"), "echo k");
+	EXPECT_EQ(err, "lesh: t:1: unknown alias 'nope'\nlesh: t:2: unknown alias 'never'\n");
+}
+
+TEST_F(LuaConfig, TheVariableAndEnvironmentTableForms) {
+	ASSERT_TRUE(state.set("gone", "x"));
+	ASSERT_TRUE(state.set_exported("ALSO_GONE", "y"));
+	EXPECT_TRUE(run("lesh.var{ plain = 'p', count = 3, gone = false }\n"
+	                "lesh.env{ EXPORTED = 'e', NUMBER = 1.5, ALSO_GONE = false }"))
+		<< lua.last_error();
+	EXPECT_EQ(var("plain"), "p");
+	EXPECT_EQ(var("count"), "3");
+	EXPECT_EQ(var("gone"), "<unset>");
+	EXPECT_FALSE(state.is_exported("plain"));
+	EXPECT_EQ(var("EXPORTED"), "e");
+	EXPECT_EQ(var("NUMBER"), "1.5");
+	EXPECT_TRUE(state.is_exported("EXPORTED"));
+	EXPECT_EQ(var("ALSO_GONE"), "<unset>");
+}
+
+TEST_F(LuaConfig, FalseUnsetsInTheSingleFormToo) {
+	ASSERT_TRUE(state.set("gone", "x"));
+	EXPECT_TRUE(run("lesh.var.gone = false")) << lua.last_error();
+	EXPECT_EQ(var("gone"), "<unset>");
+}
+
+TEST_F(LuaConfig, TheVariableTableFormRaisesForATypeOrNameBeforeApplyingAnything) {
+	EXPECT_FALSE(run("lesh.var{ fine = 'x', bad = true }"));
+	EXPECT_EQ(lua.last_error(),
+	          "t:1: lesh.var: bad: value must be a string, a number, false or nil, not boolean");
+	EXPECT_EQ(var("fine"), "<unset>");
+	EXPECT_FALSE(run("lesh.env{ fine = 'x', ['1x'] = 'y' }"));
+	EXPECT_EQ(lua.last_error(), "t:1: lesh.env: 1x: bad variable name");
+	EXPECT_EQ(var("fine"), "<unset>");
+}
+
+TEST_F(LuaConfig, AReadonlyVariableInATableFormRaisesAndTheRestApply) {
+	ASSERT_TRUE(state.set("fixed", "1"));
+	state.mark_readonly("fixed");
+	EXPECT_FALSE(run("lesh.var{ before = 'b', fixed = '2', after = 'a' }"));
+	EXPECT_EQ(lua.last_error(), "t:1: lesh.var: fixed: is read only");
+	EXPECT_EQ(var("fixed"), "1");
+	EXPECT_EQ(var("before"), "b");
+	EXPECT_EQ(var("after"), "a");
+}
+
+TEST_F(LuaConfig, ATableFormIsExactlyOneCrossing) {
+	// Touched once first, so loading the prelude is not what is counted.
+	ASSERT_TRUE(run("local _ = lesh.api")) << lua.last_error();
+	for (const char* code : {
+	         "lesh.alias{ a1 = 'echo 1', a2 = 'echo 2', a3 = 'echo 3', a4 = 'echo 4' }",
+	         "lesh.opt{ noclobber = true, pipefail = true, nounset = false }",
+	         "lesh.var{ v1 = 'a', v2 = 'b', v3 = 3, v4 = false }",
+	         "lesh.env{ E1 = 'a', E2 = 'b', E3 = 'c' }",
+	         "lesh.alias.single = 'echo s'",
+	         "lesh.opt.xtrace = false",
+	     }) {
+		const uint64_t before = lesh::runtime::abi_crossings();
+		ASSERT_TRUE(run(code)) << code << ": " << lua.last_error();
+		EXPECT_EQ(lesh::runtime::abi_crossings() - before, 1u) << code;
+	}
+	// And a 600-entry table is still one.
+	const uint64_t before = lesh::runtime::abi_crossings();
+	ASSERT_TRUE(run("local t = {}\n"
+	                "for i = 1, 600 do t['b' .. i] = 'echo ' .. i end\n"
+	                "lesh.alias(t)"))
+		<< lua.last_error();
+	EXPECT_EQ(lesh::runtime::abi_crossings() - before, 1u);
+	EXPECT_EQ(alias("b600"), "echo 600");
+}
+
+TEST_F(LuaConfig, EveryBindingRecordsTheFileAndLineThatMadeIt) {
+	write(init(),
+	      "-- line 1\n"
+	      "lesh.alias{ ll = 'ls -l' }\n"
+	      "lesh.var.EDITOR_NAME = 'vi'\n"
+	      "lesh.env{ PAGER = 'less' }\n"
+	      "lesh.opt.noclobber = true\n");
+	std::string error;
+	ASSERT_TRUE(run_init(&error)) << error;
+	const auto check = [this](lesh::runtime::shell_state::origin where, uint32_t line) {
+		EXPECT_EQ(state.origin_file(where), "init.lua");
+		EXPECT_EQ(where.line, line);
+	};
+	check(state.alias_origin("ll"), 2);
+	check(state.variable_origin("EDITOR_NAME"), 3);
+	check(state.variable_origin("PAGER"), 4);
+	check(state.option_origin("noclobber"), 5);
+	// A name never written from Lua has none.
+	EXPECT_EQ(state.option_origin("pipefail").file, 0u);
+	EXPECT_EQ(state.variable_origin("HOME").file, 0u);
+}
+
+TEST_F(LuaConfig, TheApiLayerIsOneToOneWithNilAndAStatusName) {
+	EXPECT_TRUE(run("local api = lesh.api\n"
+	                "assert(api.option_name(0) == 'allexport')\n"
+	                "local v, err = api.option_get('nonsense')\n"
+	                "assert(v == nil and err == 'notfound', tostring(err))\n"
+	                "assert(api.option_get('noclobber') == false)\n"
+	                "local s, e2 = api.alias_get('missing')\n"
+	                "assert(s == nil and e2 == 'notfound')\n"
+	                "local n, failures = api.alias_set({ ok = 'x', nope = false })\n"
+	                "assert(n == 1 and failures.nope == 'notfound' and failures.ok == nil)\n"
+	                "assert(api.alias_get('ok') == 'x')\n"
+	                "assert(api.var_set({ v = 'y' }) == 0)\n"
+	                "assert(api.var_get('v') == 'y')\n"
+	                "assert(api.env_get('v') == nil)\n"))
+		<< lua.last_error();
+	// A value longer than the binding's first scratch buffer: the TOOSMALL retry
+	// happens inside, and never reaches Lua.
+	EXPECT_TRUE(run("local long = string.rep('x', 5000)\n"
+	                "lesh.var.long = long\n"
+	                "assert(lesh.api.var_get('long') == long)\n"
+	                "assert(lesh.var.long == long)"))
+		<< lua.last_error();
+	// An empty table is a batch of nothing, and still one call.
+	EXPECT_TRUE(run("assert(lesh.api.alias_set({}) == 0)\nlesh.opt{}")) << lua.last_error();
+	EXPECT_FALSE(run("lesh.api.var_get(42)"));
+	EXPECT_EQ(lua.last_error(), "t:1: lesh.api.var_get: name must be a string, not number");
+}
+
+TEST_F(LuaConfig, AScriptThatReplacedRequireAndDebugStillGetsTheApi) {
+	EXPECT_TRUE(run("require = nil; debug = nil\n"
+	                "lesh.alias.x = 'echo x'\n"))
+		<< lua.last_error();
+	EXPECT_EQ(alias("x"), "echo x");
 }
 
 TEST(LuaLocations, XdgWinsWhenAbsoluteAndHomeOtherwise) {

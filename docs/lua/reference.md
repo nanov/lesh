@@ -37,7 +37,7 @@ digits and underscores.
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
 | `lesh.cmd` | `lesh.cmd(source) -> status` | command | raises on a non-string `source`. A failing command is not an error: its status is returned and set as `$?`. Counts against the 500-deep nesting limit `eval` and `.` share. | available |
-| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 1`; #276 bumps it) |
+| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276) |
 | `lesh.lazy` | `lesh.lazy{ module = name, keys = {...}, commands = {...}, events = {...} }` | config | raises on a bad spec, or when called after config time (config-only) | no ticket |
 | `lesh.reload` | `lesh.reload() -> true` or `nil, err` | config | `nil, err` when the new config failed; the previous config stays in force. Raises when called while a config is loading. | no ticket |
 
@@ -49,42 +49,52 @@ call.
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| read | `lesh.opt.NAME -> boolean` | config | today: raises for an unknown name. From #276: warns and returns nil. | available |
-| write | `lesh.opt.NAME = boolean` | config | raises for a non-boolean. Unknown name: today raises; from #276 warns and skips. | available |
-| table form | `lesh.opt{ NAME = boolean, ... }` | config, one crossing | raises for any non-boolean before anything applies; warns per unknown name and applies the rest | #276 |
+| read | `lesh.opt.NAME -> boolean` or `nil` | config | warns for an unknown name and returns nil | available |
+| write | `lesh.opt.NAME = boolean` | config, one crossing | raises for a non-boolean; warns for an unknown name and skips it | available |
+| table form | `lesh.opt{ NAME = boolean, ... }` | config, one crossing | raises for any non-boolean before anything applies; warns per unknown name and applies the rest | available |
 
 Names are `set -o` long names (`noclobber`, `pipefail`, `errexit`, `leshnici`,
 ...). Writes go through the same table `set -o` uses, so the two always agree.
+The warning is one line, with a guess only when a name is close:
+
+```
+lesh: init.lua:9: unknown option 'noclober' (did you mean 'noclobber'?)
+```
 
 ## `lesh.var` — shell variables
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
 | read | `lesh.var.NAME -> string` or `nil` | config | raises on a non-string key | available |
-| write | `lesh.var.NAME = string \| number \| nil` | config | raises for a bad name, a readonly variable, or another type. The export flag is left alone; nil unsets. | available |
-| unset with `false` | `lesh.var.NAME = false` | config | as above | #276 |
-| table form | `lesh.var{ NAME = value, ... }` | config, one crossing | raises for a bad type or name before anything applies; raises for a readonly variable | #276 |
+| write | `lesh.var.NAME = string \| number \| false \| nil` | config, one crossing | raises for a bad name, a readonly variable, or another type. The export flag is left alone; `false` or nil unsets. | available |
+| table form | `lesh.var{ NAME = value, ... }` | config, one crossing | raises for a bad type or name before anything applies; a readonly variable raises after the crossing, with the other entries applied | available |
 
 A Lua table cannot hold nil, so a table form unsets with `false`. The single
-form accepts `false` too from #276, so both forms read the same.
+form accepts `false` too, so both forms read the same.
 
 ## `lesh.env` — the environment
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
 | read | `lesh.env.NAME -> string` or `nil` | config | as `lesh.var`. Returns nil for a variable that exists but is not exported. | available |
-| write | `lesh.env.NAME = string \| number \| nil` | config | as `lesh.var`. Writing is `export NAME=value`. | available |
-| table form | `lesh.env{ NAME = value, ... }` | config, one crossing | as `lesh.var{}` | #276 |
+| write | `lesh.env.NAME = string \| number \| false \| nil` | config, one crossing | as `lesh.var`. Writing is `export NAME=value`. | available |
+| table form | `lesh.env{ NAME = value, ... }` | config, one crossing | as `lesh.var{}` | available |
 
 ## `lesh.alias`
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| read | `lesh.alias.NAME -> string` or `nil` | config | raises on a non-string key | #276 |
-| write | `lesh.alias.NAME = string \| false \| nil` | config | raises for a bad alias name or a non-string value. `false` or nil removes. | #276 |
-| table form | `lesh.alias{ NAME = string, ... }` | config, one crossing | raises before anything applies | #276 |
+| read | `lesh.alias.NAME -> string` or `nil` | config | raises on a non-string key | available |
+| write | `lesh.alias.NAME = string \| false \| nil` | config, one crossing | raises for a bad alias name or a non-string value. `false` or nil removes; removing an alias that does not exist warns. | available |
+| table form | `lesh.alias{ NAME = string \| false, ... }` | config, one crossing | raises for a bad name or value before anything applies; warns per removed alias that did not exist | available |
 
-Writes go straight into the alias table `alias` uses, without the parser.
+Writes go straight into the alias table `alias` uses, without the parser. A
+bad alias name is empty or holds `=`, a blank, a quote, `$`, a backquote, a
+backslash or one of `|&;<>()`.
+
+Every write from `lesh.opt`, `lesh.var`, `lesh.env` and `lesh.alias` records the
+file:line of the statement that made it, on the option, variable or alias it
+wrote. #277 lists them.
 
 ## Settings that are not options yet
 
@@ -276,11 +286,26 @@ A reactor receives a request view like `buf` (read-only) and returns early when
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `lesh.api.<verb>` | the verb in `src/leshper/abi.h` or `src/ui/prompt/abi.h`, `lesh_` dropped, arguments in the verb's order | the class of its caller | `LESH_ERR_INVAL` raises. Other negatives return `nil, name` (`"notfound"`, `"refused"`, `"superseded"`, `"recursion"`). `LESH_ERR_TOOSMALL` is retried inside and never returned. | #276 (skeleton), #259 (FFI function table) |
+| `lesh.api.<verb>` | the verb in `src/leshper/abi.h`, `src/ui/prompt/abi.h` or `src/runtime/abi.h`, `lesh_` dropped, arguments in the verb's order | the class of its caller | `LESH_ERR_INVAL` raises. Other negatives return `nil, name` (`"notfound"`, `"refused"`, `"superseded"`, `"recursion"`). `LESH_ERR_TOOSMALL` is retried inside and never returned. | available for the shell-state verbs below (#276); the editor and prompt verbs with #259 |
+| `option_get` | `lesh.api.option_get(name) -> boolean` or `nil, "notfound"` | config | raises for a non-string name | available |
+| `option_name` | `lesh.api.option_name(index) -> string` or `nil, "notfound"`, 0-based, in `set -o` order | config | raises for a negative or non-number index | available |
+| `option_set` | `lesh.api.option_set({ NAME = boolean, ... }, file, line) -> failed[, failures]` | config, one crossing | raises for a wrong type before the crossing | available |
+| `var_get`, `env_get`, `alias_get` | `lesh.api.var_get(name) -> string` or `nil, "notfound"` | config | raises for a non-string name | available |
+| `var_set`, `env_set` | `lesh.api.var_set({ NAME = string \| number \| false, ... }, file, line) -> failed[, failures]` | config, one crossing | raises for a wrong type before the crossing; per entry `"inval"` (bad name) or `"refused"` (readonly) | available |
+| `alias_set` | `lesh.api.alias_set({ NAME = string \| false, ... }, file, line) -> failed[, failures]` | config, one crossing | raises for a wrong type before the crossing; per entry `"inval"` (empty or `=`) or `"notfound"` (removing what is not there) | available |
+| `report` | `lesh.api.report(text)` writes `lesh: text` to stderr | config | raises for a non-string | available |
 
 Offsets are 0-based bytes, as in the ABI. Out-parameters become return values:
-`lesh.api.buffer_length(editor)` returns the length. The layer grows only by
-new verbs and never changes an existing one.
+`lesh.api.buffer_length(editor)` returns the length. A batch verb's per-entry
+status array becomes `failed`, the count of entries that did not apply, and,
+when it is not zero, a table from each such name to its status name. `file` and
+`line` are the origin the shell records; leave them out for none. The layer
+grows only by new verbs and never changes an existing one.
+
+Each function is a `lua_CFunction` that calls its verb once. Strings reach the
+verb as views of the Lua strings' own bytes, and the shell copies each one once,
+into the entry that keeps it. With the JIT off, as lesh ships, this measured
+7-8 times faster than an FFI call for a small verb (ADR-0013, "Two layers").
 
 ## Commands
 

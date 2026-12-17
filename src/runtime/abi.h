@@ -1,0 +1,145 @@
+#ifndef LESH_RUNTIME_ABI_H
+#define LESH_RUNTIME_ABI_H
+
+/* The shell-state verbs (#276, ADR-0013): options, variables, the environment
+ * and aliases, as flat C on the same boundary as leshper/abi.h and
+ * ui/prompt/abi.h, under the same rules - one status space
+ * (substrate/abi_status.h), copy-in and copy-out, lists as a pointer and a
+ * count, additive growth only. Lua reaches them through the FFI function table
+ * (src/lua/bindings.cpp), never `ffi.C`; any other binding may call them
+ * directly.
+ *
+ * BATCHES ARE THE SHAPE. Every setter takes PARALLEL ARRAYS - names, their
+ * lengths, values, their lengths - and a count, and writes one status per
+ * entry into `status` (which has `count` slots), so a
+ * Lua table form is one call however many names it holds - one CROSSING - and
+ * an unknown name is reported for its own entry while the rest apply. A setter
+ * returns how many entries did not apply (zero when all did), or
+ * LESH_ERR_INVAL for a malformed call (a null handle; a null array or status
+ * with a nonzero count), which applies nothing. Arrays of scalars rather than
+ * of structs because that is what an FFI fills cheapest: with the JIT off,
+ * LuaJIT writes `names[i] = s` straight into the array, while touching a field
+ * of `entries[i]` first boxes a reference to the element.
+ *
+ * STRINGS ARE BORROWED VIEWS: a pointer and a length, not NUL-terminated, read
+ * during the call only. The shell copies each one once, into the entry that
+ * keeps it. A setter reserves room for `count` new entries in one step and
+ * builds nothing temporary: no allocation for the crossing itself, at most one
+ * per stored value, and none for re-setting an existing name to a value that
+ * fits in the storage it has.
+ *
+ * ORIGIN. Every setter takes the file:line the write came from, recorded on
+ * each entry it writes for introspection (#277). NULL is "no origin".
+ *
+ * Getters follow leshper/abi.h's copy-out convention: `out` with `capacity`
+ * bytes, the length written to `*length_out` - and LESH_ERR_TOOSMALL, with the
+ * length still written, when it does not fit. `out` may be NULL when
+ * `capacity` is 0.
+ *
+ * THREADING: the loop thread, and never re-entrantly from inside a shell
+ * command a verb is running - none of these runs one. */
+
+#include "substrate/abi_status.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The shell's state. Long-lived: valid for as long as the shell. */
+typedef struct lesh_shell lesh_shell;
+
+/* Where a write came from: a file name (borrowed, interned by the shell) and a
+ * 1-based line. */
+typedef struct lesh_origin {
+	const char* file;
+	size_t file_len;
+	uint32_t line;
+} lesh_origin;
+
+/* --- options -------------------------------------------------------------- */
+
+/* `*enable_out` is 0 or 1. LESH_ERR_NOTFOUND for a name `set -o` does not
+ * know. */
+int32_t lesh_option_get(lesh_shell* shell, const char* name, size_t name_len,
+                        int32_t* enable_out);
+
+/* `enable[i]` is 0 or 1. Per entry: LESH_OK, or LESH_ERR_NOTFOUND for an
+ * unknown name (nothing changed for it). */
+int32_t lesh_option_set(lesh_shell* shell, const char* const* names, const size_t* name_lens,
+                        const int32_t* enable, size_t count, const lesh_origin* origin,
+                        int32_t* status);
+
+/* The `index`th option long name (0-based), in `set -o`'s order;
+ * LESH_ERR_NOTFOUND past the last. For did-you-mean, and for listing. */
+int32_t lesh_option_name(lesh_shell* shell, size_t index, char* out, size_t capacity,
+                         size_t* length_out);
+
+/* --- variables and the environment --------------------------------------- */
+
+/* A shell variable's value. LESH_ERR_NOTFOUND when unset. */
+int32_t lesh_var_get(lesh_shell* shell, const char* name, size_t name_len, char* out,
+                     size_t capacity, size_t* length_out);
+
+/* `values[i] == NULL` unsets the name (`value_lens[i]` is then unread).
+ *
+ * Sets or unsets shell variables, leaving each one's export flag as it was.
+ * Per entry: LESH_OK; LESH_ERR_INVAL for a name that is not a shell name;
+ * LESH_ERR_REFUSED for a readonly variable (or a line-editor variable outside a
+ * bound function). Unsetting a name that is not set is LESH_OK, as `unset`. */
+int32_t lesh_var_set(lesh_shell* shell, const char* const* names, const size_t* name_lens,
+                     const char* const* values, const size_t* value_lens, size_t count,
+                     const lesh_origin* origin, int32_t* status);
+
+/* An EXPORTED variable's value. LESH_ERR_NOTFOUND when unset or not exported. */
+int32_t lesh_env_get(lesh_shell* shell, const char* name, size_t name_len, char* out,
+                     size_t capacity, size_t* length_out);
+
+/* `export NAME=value` per entry, or unset; statuses as lesh_var_set. */
+int32_t lesh_env_set(lesh_shell* shell, const char* const* names, const size_t* name_lens,
+                     const char* const* values, const size_t* value_lens, size_t count,
+                     const lesh_origin* origin, int32_t* status);
+
+/* --- aliases -------------------------------------------------------------- */
+
+/* An alias's value. LESH_ERR_NOTFOUND when there is none. */
+int32_t lesh_alias_get(lesh_shell* shell, const char* name, size_t name_len, char* out,
+                       size_t capacity, size_t* length_out);
+
+/* Defines or removes (`values[i] == NULL`) aliases, straight into the table `alias` uses - no parser.
+ * Per entry: LESH_OK; LESH_ERR_INVAL for an empty name or one holding `=`;
+ * LESH_ERR_NOTFOUND for removing an alias that does not exist. */
+int32_t lesh_alias_set(lesh_shell* shell, const char* const* names, const size_t* name_lens,
+                       const char* const* values, const size_t* value_lens, size_t count,
+                       const lesh_origin* origin, int32_t* status);
+
+/* --- diagnostics ---------------------------------------------------------- */
+
+/* Writes `lesh: <text>\n` to standard error, as one write. For a binding's
+ * warnings, so they look like every other diagnostic. */
+int32_t lesh_report(lesh_shell* shell, const char* text, size_t text_len);
+
+#ifdef __cplusplus
+}
+
+#include <cstdint>
+
+namespace lesh::runtime {
+
+class shell_state;
+
+// The handle for `state`. A `lesh_shell*` IS the `shell_state*`, renamed for C.
+[[nodiscard]] inline lesh_shell* abi_handle(shell_state& state) noexcept {
+	return reinterpret_cast<lesh_shell*>(&state);
+}
+
+// Every call into one of the verbs above, process-wide: the crossing counter
+// ADR-0013's "one crossing per table" is asserted with.
+[[nodiscard]] uint64_t abi_crossings() noexcept;
+
+} // namespace lesh::runtime
+#endif
+
+#endif

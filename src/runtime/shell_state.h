@@ -84,6 +84,13 @@ enum class subshell_role {
 	foreground_job,
 };
 
+// Where a binding came from (#276); see shell_state::make_origin. At namespace
+// scope so its member initializers are usable inside shell_state's definition.
+struct binding_origin {
+	uint32_t file = 0;  // 1-based index into the shell's interned file names; 0 is none
+	uint32_t line = 0;
+};
+
 class shell_state final : public parameter_source,
                           public arithmetic_variables,
                           public parameter_assigner,
@@ -134,6 +141,47 @@ public:
 	// that refused: `export: a: is read only` but a bare `a: is read only`.
 	[[nodiscard]] bool set(std::string_view name, std::string_view value);
 	[[nodiscard]] bool set_exported(std::string_view name, std::string_view value);
+
+	// --- provenance and batches (#276) ----------------------------------------
+	//
+	// WHERE A BINDING CAME FROM. A write from Lua carries the file:line of the
+	// statement that made it, and the entry keeps it for introspection (#277
+	// lists them). A shell write leaves an entry's origin alone, so an origin
+	// reads "the Lua statement that last wrote this". `file == 0` is no origin.
+	//
+	// The file name is interned once, so an entry carries eight bytes of
+	// provenance and no allocation of its own.
+	using origin = binding_origin;
+	// Interns `file`. Allocates nothing when `file` is the name interned last,
+	// which is every call but the first from one config file.
+	[[nodiscard]] origin make_origin(std::string_view file, uint32_t line);
+	// The file an origin names, or empty for none.
+	[[nodiscard]] std::string_view origin_file(origin where) const noexcept;
+
+	// THE BATCH SETTERS: the writes a batch verb (runtime/abi.h) makes, one per
+	// entry, recording the entry's origin. Results as for the plain forms.
+	//
+	// SIZED ONCE PER BATCH. `still_to_come` is how many writes the batch has
+	// left, this one included. The first write that CREATES a name reserves room
+	// for all of them in one step, so a table form of N new names does not rehash
+	// its way up - and a batch that only re-sets or removes names reserves
+	// nothing, because nothing in it creates one.
+	[[nodiscard]] bool set(std::string_view name, std::string_view value, origin where,
+	                       size_t still_to_come);
+	[[nodiscard]] bool set_exported(std::string_view name, std::string_view value, origin where,
+	                                size_t still_to_come);
+
+	// Room for `more` entries beyond the current count, in one step. A no-op
+	// when the room is there already: it never shrinks, which a bare `reserve`
+	// with a smaller count can.
+	void reserve_variables(size_t more);
+	void reserve_aliases(size_t more);
+
+	// Origins, for introspection. `{}` for none, or for no such name.
+	[[nodiscard]] origin variable_origin(std::string_view name) const;
+	[[nodiscard]] origin alias_origin(std::string_view name) const;
+	[[nodiscard]] origin option_origin(std::string_view name) const;
+
 	bool assign_parameter(std::string_view name, std::string_view value) override;
 	[[nodiscard]] bool unset(std::string_view name);
 	[[nodiscard]] bool is_exported(std::string_view name) const;
@@ -501,6 +549,9 @@ public:
 	[[nodiscard]] static bool apply_option_letter(options& o, char letter, bool enable);
 	[[nodiscard]] static bool apply_option_name(options& o, std::string_view name,
 	                                            bool enable);
+	// `apply_option_name` on this shell's options, recording `where` (#276).
+	// False for an unknown name, having changed nothing.
+	[[nodiscard]] bool set_option(std::string_view name, bool enable, origin where);
 	[[nodiscard]] options& opts() noexcept { return _options; }
 	[[nodiscard]] const options& opts() const noexcept { return _options; }
 
@@ -513,6 +564,10 @@ public:
 	// text outlives every use and is released in the destructor.
 
 	void set_alias(std::string_view name, std::string_view value);
+	// A batch's write (#276): records where it came from, and sizes the table
+	// once per batch as the variable batch setters do.
+	void set_alias(std::string_view name, std::string_view value, origin where,
+	               size_t still_to_come);
 	// False when there was no such alias, which POSIX makes an error for `unalias`.
 	bool unset_alias(std::string_view name);
 	// `unalias -a`.
@@ -896,6 +951,11 @@ public:
 
 private:
 	struct variable {
+		variable() = default;
+		// From a view, so a new entry's value is built IN the map's node, copied
+		// once from the caller's bytes rather than through a temporary (#276).
+		variable(std::string_view v, bool exported_, bool readonly_ = false, bool assigned_ = true)
+			: value(v), exported(exported_), readonly(readonly_), assigned(assigned_) {}
 		std::string value;
 		bool exported = false;
 		bool readonly = false;
@@ -904,7 +964,16 @@ private:
 		// the environment block leaves it out - otherwise `export x` would send an
 		// empty x to every child, which dash does not (#71).
 		bool assigned = true;
+		origin where{};
 	};
+	struct alias_entry {
+		explicit alias_entry(std::string_view v, origin w = {}) : value(v), where(w) {}
+		std::string value;
+		origin where{};
+	};
+	// The one body of both public `set` forms; `where` may be null.
+	[[nodiscard]] bool set_variable(std::string_view name, std::string_view value, const origin* where,
+	                                size_t still_to_come);
 
 	std::unordered_map<std::string, variable, lesh::transparent_string_hash, std::equal_to<>> _vars;
 	std::string _ifs_default = " \t\n";
@@ -915,7 +984,10 @@ private:
 	// `mutable`: this is a cache behind a const query, not state the shell has.
 	mutable std::unordered_map<std::string, std::string, lesh::transparent_string_hash,
 	                           std::equal_to<>> _user_homes;
-	std::unordered_map<std::string, std::string, lesh::transparent_string_hash, std::equal_to<>> _aliases;
+	std::unordered_map<std::string, alias_entry, lesh::transparent_string_hash, std::equal_to<>> _aliases;
+	// Interned origin file names (#276); an origin's `file` is an index + 1.
+	std::vector<std::string> _origin_files;
+	std::array<origin, kOptionCount> _option_origins{};
 	std::unordered_map<std::string, function_definition, lesh::transparent_string_hash,
 	                   std::equal_to<>> _functions;
 	// Lets go of a body the table held, forgetting its source if this was the last

@@ -2974,6 +2974,35 @@ TEST(UiPtyExecution, InitLuaRequiresAModuleUnderLuaInBothModes) {
 	}
 }
 
+// #276: the table forms reach the shell's own tables, and an unknown option is
+// one warning line after which init.lua keeps loading - parsed and cached.
+TEST(UiPtyExecution, InitLuaTableFormsAndAnUnknownOptionWarningInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua",
+		                  "lesh.alias{ hi = 'echo alias-says-hi' }\n"
+		                  "lesh.opt{ noglob = true, noclober = true }\n"
+		                  "lesh.env{ FROM_TABLE = 'env-ok' }\n"
+		                  "lesh.var{ plain_var = 'var-ok' }\n");
+		for (int start = 0; start < 2; ++start) {
+			shell_on_a_pty shell{home, "xterm-256color", execution};
+			ASSERT_TRUE(shell.alive()) << mode_name(execution);
+			ASSERT_TRUE(shell.wait_for(kPrompt))
+				<< mode_name(execution) << " start " << start << ": saw: " << shell.seen();
+			EXPECT_TRUE(shell.wait_for(
+				"lesh: init.lua:2: unknown option 'noclober' (did you mean 'noclobber'?)", 1,
+				std::chrono::milliseconds{0}))
+				<< mode_name(execution) << ": saw: " << shell.seen();
+			shell.type("hi; echo \"[$FROM_TABLE/$plain_var]\"; case $- in *f*) echo glob-$((1 + 1))-off;; esac\r");
+			EXPECT_TRUE(shell.wait_for("alias-says-hi"))
+				<< mode_name(execution) << " start " << start << ": saw: " << shell.seen();
+			EXPECT_TRUE(shell.wait_for("[env-ok/var-ok]"))
+				<< mode_name(execution) << ": saw: " << shell.seen();
+			EXPECT_TRUE(shell.wait_for("glob-2-off")) << mode_name(execution) << ": saw: " << shell.seen();
+		}
+	}
+}
+
 // #214: Tab with several matches must PAINT the menu. The pager state machine
 // always worked - keys cycled, Enter accepted - but no repaint was requested,
 // so the menu was invisible and Tab read as a hang. On the real binary, over

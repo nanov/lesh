@@ -186,6 +186,7 @@ enable_testing()
 # owned by one translation unit, or `ls` and the completion pager each parse
 # and cache their own.
 add_library(lesh_substrate STATIC
+	src/substrate/abi_status.h
 	src/substrate/arena.h
 	src/substrate/arena_blocks.h
 	src/substrate/args.cpp
@@ -226,6 +227,8 @@ target_link_libraries(lesh_syntax PUBLIC lesh_substrate)
 # runtime: expansion, and later shell state and execution. Depends on syntax and
 # the substrate; never on legacy, never on the editor.
 add_library(lesh_runtime STATIC
+	src/runtime/abi.cpp
+	src/runtime/abi.h
 	src/runtime/arithmetic.cpp
 	src/runtime/arithmetic.h
 	src/runtime/builtins.cpp
@@ -450,13 +453,34 @@ add_dependencies(lesh_luajit lesh_luajit_build)
 # LuaJIT is PRIVATE: no header under `src/lua/` includes a Lua header (they
 # forward-declare `lua_State`), so nothing above this target compiles against
 # LuaJIT's API, and the header self-containment check proves it.
+#
+# `src/lua/prelude.lua` (#276) - the config half of `lesh.*`, written in Lua
+# over `lesh.api` - is compiled to bytecode at BUILD time by a host tool linked
+# against the same libluajit.a, and embedded as a byte array: loading bytecode
+# instead of parsing the source took ~0.14 ms off every start that uses it.
+# The tool links LuaJIT and nothing of lesh's, so it gets no sanitizer.
+add_executable(lesh_embed_bytecode src/lua/embed_bytecode.cpp)
+target_link_libraries(lesh_embed_bytecode PRIVATE lesh_luajit)
+add_custom_command(
+	OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/lua/prelude.cpp"
+	COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated/lua"
+	COMMAND lesh_embed_bytecode "${PROJECT_SOURCE_DIR}/src/lua/prelude.lua"
+		"${CMAKE_CURRENT_BINARY_DIR}/generated/lua/prelude.cpp" lesh
+	DEPENDS lesh_embed_bytecode "${PROJECT_SOURCE_DIR}/src/lua/prelude.lua"
+	COMMENT "Compiling the Lua prelude to bytecode"
+	VERBATIM)
 add_library(lesh_lua STATIC
+	src/lua/api.cpp
+	src/lua/api.h
 	src/lua/bindings.cpp
 	src/lua/bindings.h
 	src/lua/cache.cpp
 	src/lua/cache.h
 	src/lua/locations.cpp
 	src/lua/locations.h
+	src/lua/prelude.h
+	src/lua/prelude.lua
+	"${CMAKE_CURRENT_BINARY_DIR}/generated/lua/prelude.cpp"
 	src/lua/runtime.cpp
 	src/lua/runtime.h)
 target_link_libraries(lesh_lua PUBLIC lesh_runtime PRIVATE lesh_luajit)
