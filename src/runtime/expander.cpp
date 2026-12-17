@@ -59,6 +59,7 @@ constexpr bool is_unterminated_substitution(token_error error) noexcept {
 		case token_error::unterminated_backquote:
 		case token_error::unterminated_arithmetic:
 		case token_error::unterminated_parameter_expansion:
+		case token_error::nested_too_deeply:
 			return true;
 		case token_error::unterminated_single_quote:
 		case token_error::unterminated_double_quote:
@@ -457,8 +458,12 @@ bool is_plain_text(std::string_view text) noexcept {
 std::string_view substitution_body(std::string_view segment) noexcept {
 	if (segment.size() >= 2 && segment[0] == '`')
 		return segment.substr(1, segment.size() >= 2 ? segment.size() - 2 : 0);
-	if (segment.size() >= 3)
-		return segment.substr(2, segment.size() - 3);
+	// `$\<newline>(` is a command substitution too, so the paren is looked for
+	// past the continuations rather than assumed at offset 1 (#272 B-11: the body
+	// is no longer stripped of them first).
+	const size_t open = syntax::past_continuations(segment, 1);
+	if (open < segment.size() && segment[open] == '(' && segment.size() >= open + 2)
+		return segment.substr(open + 1, segment.size() - open - 2);
 	return {};
 }
 
@@ -600,16 +605,31 @@ std::string_view expander::without_continuations(std::string_view body) noexcept
 		return body;
 	char* block = _blocks.take(body.empty() ? 1 : body.size(), 1);
 	size_t written = 0;
+	// The quoting that decides whether a backslash-newline is one: a single quote
+	// is a quote only outside double quotes, and an ESCAPED byte - `\\` before a
+	// newline, `\'` - is data that neither joins a line nor toggles a quote. The
+	// bare toggle this replaced read `${u-a\\<newline>b}` as a continuation
+	// (#272 B-11).
 	bool in_single_quotes = false;
+	bool in_double_quotes = false;
 	for (size_t i = 0; i < body.size(); ++i) {
-		if (body[i] == '\'')
-			in_single_quotes = !in_single_quotes;
-		if (!in_single_quotes && body[i] == '\\' && i + 1 < body.size() &&
-		    body[i + 1] == '\n') {
-			++i;
+		const char c = body[i];
+		if (in_single_quotes) {
+			in_single_quotes = c != '\'';
+		} else if (c == '\\' && i + 1 < body.size()) {
+			if (body[i + 1] == '\n') {
+				++i;
+				continue;
+			}
+			block[written++] = c;
+			block[written++] = body[++i];
 			continue;
+		} else if (c == '"') {
+			in_double_quotes = !in_double_quotes;
+		} else if (c == '\'' && !in_double_quotes) {
+			in_single_quotes = true;
 		}
-		block[written++] = body[i];
+		block[written++] = c;
 	}
 	return {block, written};
 }
@@ -1782,7 +1802,12 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				arena_array<char> captured{_pool, 256};
 				// The backquoted form escapes; `$(...)` does not, which is the whole
 				// reason POSIX prefers it.
-				std::string_view code = substitution_body(without_continuations(body));
+				// The interior is SHELL INPUT, and its own parse removes the line
+				// continuations POSIX means - and only those: stripping them here
+				// first turned `$(echo a\\<newline>echo b)` into `aecho b` (#272
+				// B-11). Backquotes unescape first, as POSIX 2.6.3 says, and the
+				// parse sees what is left.
+				std::string_view code = substitution_body(body);
 				if (!body.empty() && body[0] == '`')
 					code = unescape_backquotes(code, ctx.double_quoted);
 				switch (_runner->run_and_capture(code, captured)) {

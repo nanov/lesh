@@ -331,6 +331,99 @@ for i in done esac fi; do echo $i; done
 --- a for loop with no separator before `do` is a syntax error
 for i in a b do echo $i; done
 
+--- a pipeline missing its last command is a syntax error
+echo a |
+
+--- an and-list missing its right-hand side is a syntax error
+echo a &&
+
+--- an empty command between a pipe and a semicolon is a syntax error
+echo a | ; echo b
+
+--- a pipe with nothing before it is a syntax error
+| echo hi
+
+--- a leading semicolon is a syntax error
+; echo b
+
+--- a leading ampersand is a syntax error
+& echo b
+
+--- two semicolons with nothing between them are a syntax error
+echo a; ; echo b
+
+--- a semicolon after an ampersand is a syntax error
+echo a & ; echo b
+
+--- a semicolon straight after an and-or operator is a syntax error
+echo a && ; echo b
+
+--- a leading semicolon in a brace group is a syntax error
+{ ; echo b; }
+
+--- a lone semicolon in a case item is a syntax error
+case a in
+a) ;
+;; esac
+
+--- a case with no subject is a syntax error
+case; echo x
+
+--- a case item with no pattern is a syntax error
+case a in ) echo y;; esac
+
+--- a function definition with no body is a syntax error
+f()
+
+--- an ampersand between a function name and its body is a syntax error
+f() & { echo; }
+
+--- an ampersand before do is a syntax error
+for i in a & do echo $i; done
+
+--- a bang after a pipe is a syntax error
+true | ! true
+
+--- a function body may start on the next line
+f()
+{ echo ff; }
+f
+
+--- an ampersand-terminated loop is still a background job
+for i in a; do echo $i; done & wait
+
+--- blank lines and a leading newline are not empty commands
+echo a
+
+
+echo b
+
+--- a here-document line continuation joins before the delimiter is compared
+cat <<E
+a\
+E
+E
+
+--- a here-document continued line is compared whole
+cat <<E
+E\
+E
+echo after
+E
+
+--- a quoted here-document delimiter joins nothing
+cat <<'E'
+a\
+E
+
+--- a here-document continuation inside a command substitution
+x=$(cat <<E
+a\
+E
+)
+E
+); echo "$x"
+
 --- a trailing backslash is incomplete without being an error
 echo one\
 
