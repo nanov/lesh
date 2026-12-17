@@ -488,7 +488,8 @@ uint32_t lexer::skip_dollar_single_quote(uint32_t at, bool* terminated) const no
 }
 
 uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
-                                         bool* terminated) const noexcept {
+                                         bool* terminated, bool as_command,
+                                         uint32_t* inner_close) const noexcept {
 	// What ONE open construct has to remember. A struct rather than the parallel
 	// arrays this began as, because the list grew past a closer: whether a single
 	// quote is a quote there, whether the level is arithmetic rather than a
@@ -540,7 +541,11 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 		}
 		p += width;
 	};
+	if (inner_close != nullptr)
+		*inner_close = UINT32_MAX;
 	auto close = [&] {
+		if (depth == 2 && inner_close != nullptr && *inner_close == UINT32_MAX)
+			*inner_close = p;
 		--depth;
 		// A here-document operator whose body never arrived dies with its level
 		// rather than attaching itself to the next newline outside it - which is
@@ -587,7 +592,7 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 		} else if (char_at(after_dollar) == '(') {
 			p = after_dollar;
 			open(')', 1, /*single_is_ordinary=*/false,
-			     char_at(past_continuations(after_dollar + 1)) == '(');
+			     !as_command && char_at(past_continuations(after_dollar + 1)) == '(');
 		} else {
 			return at;
 		}
@@ -761,11 +766,18 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 		// one word today and has to stay one. The `in` is required before a `)` is
 		// treated as a pattern's: without it `$(echo $(echo a) case)`, where `case`
 		// is an ARGUMENT that happens to follow a paren, would lose its own closer.
-		if (command_list && (c == 'c' || c == 'i' || c == 'e')) {
+		//
+		// Only where a word BEGINS, and only as far as four letters. Every `c`, `i`
+		// and `e` used to read to the end of its word, so a long word of them made
+		// the scan quadratic - `x=$(echo eeee...)` took five seconds at 100,000
+		// bytes (#272 B-18) - and `xcase` was read as `case`.
+		if (command_list && (c == 'c' || c == 'i' || c == 'e') &&
+		    (p == at || is_word_terminator(_source[p - 1]))) {
 			uint32_t w = p;
-			while (w < _source.size() && !is_word_terminator(_source[w]))
+			while (w < _source.size() && w - p <= 4 && _source[w] >= 'a' && _source[w] <= 'z')
 				++w;
-			const std::string_view word = _source.substr(p, w - p);
+			const bool whole = w >= _source.size() || is_word_terminator(_source[w]);
+			const std::string_view word = whole ? _source.substr(p, w - p) : std::string_view{};
 			if (word == "case" && starts_a_command(p, at)) {
 				// Saturating rather than wrapping. A count that wrapped to zero would
 				// hand a pattern's paren back to the substitution and mis-scan; stuck at
@@ -801,19 +813,46 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 			open(')', 1, cur.ordinary_single, cur.arithmetic);
 			continue;
 		}
-		if (c == '{' && cur.closer == '}') {
-			open('}', 1, cur.ordinary_single);
-			continue;
-		}
+		// A bare BRACE does not: `${x#{}` trims a `{`, and dash and bash both close
+		// `${...}` at its first unquoted `}` (#272 B-15). Only a `${` nests, above.
 		++p;
 	}
 	if (terminated != nullptr)
 		*terminated = depth == 0 && !too_deep;
+	if (too_deep)
+		_too_deep = true;
 	// Nested deeper than the scan will follow: report it as running to the end of
 	// the input, which the callers already treat as unterminated. Continuing with a
 	// stack that lost its closers would put `p` somewhere arbitrary and hand the
 	// expander a word nobody wrote.
 	return too_deep ? static_cast<uint32_t>(_source.size()) : p;
+}
+
+lexer::paren_extent lexer::scan_dollar_paren(uint32_t at) const noexcept {
+	paren_extent out;
+	uint32_t inner_close = UINT32_MAX;
+	out.end = skip_quoted_or_expansion(at, false, &out.closed, false, &inner_close);
+	const uint32_t at_paren = past_continuations(at + 1);
+	if (char_at(past_continuations(at_paren + 1)) != '(')
+		return out;
+	// `$((` is ARITHMETIC only when the paren matching its second `(` is followed
+	// at once by the one matching its first - `$((1+2))`, `$(( (1) + 2 ))`.
+	// Anything else is `$(` around a subshell, which is how bash and zsh read
+	// `$((echo a); echo b)` and `$((1)+(2))`; dash refuses both. The segment scan
+	// counted parens and the word scan did not, so the two disagreed about where
+	// the first of those ended, and it printed `0; echo b)` (#272 B-12).
+	//
+	// An expansion that never closed stays arithmetic, which is the diagnostic it
+	// has always had.
+	out.arithmetic = true;
+	if (!out.closed || (inner_close != UINT32_MAX &&
+	                    past_continuations(inner_close + 1) == out.end - 1))
+		return out;
+	// Scanned again as a command list, because the two disagree about the bytes
+	// in between: a `case` pattern's `)`, a here-document, a comment.
+	out.arithmetic = false;
+	out.end = skip_quoted_or_expansion(at, false, &out.closed, /*as_command=*/true);
+	return out;
 }
 
 token lexer::lex_operator() noexcept {
@@ -889,6 +928,12 @@ token lexer::lex_word(lex_mode mode) noexcept {
 
 	auto finish = [&](token_error error = token_error::none, uint32_t error_at = 0) {
 		t.length = _position - start;
+		// A scan inside this word gave up for depth: whatever it looked like from
+		// here, it is not unterminated and more input will not close it.
+		if (_too_deep && error != token_error::none) {
+			error = token_error::nested_too_deeply;
+			_incomplete = false;
+		}
 		t.error = error;
 		t.error_offset = (error != token_error::none) ? error_at : 0;
 		if (literal)
@@ -1016,8 +1061,9 @@ token lexer::lex_word(lex_mode mode) noexcept {
 						continue;
 					}
 				}
-				if (peek() == '{') ++depth;
-				else if (peek() == '}') --depth;
+				// A bare `{` does not nest: dash and bash close at the first unquoted
+				// `}`, so `${x#{}` trims a brace (#272 B-15).
+				if (peek() == '}') --depth;
 				++_position;
 			}
 			if (depth > 0) {
@@ -1033,21 +1079,17 @@ token lexer::lex_word(lex_mode mode) noexcept {
 		if (c == '$' && char_at(past_continuations(_position + 1)) == '(') {
 			literal = false;
 			const uint32_t opened_at = _position;
-			const uint32_t at_paren = past_continuations(_position + 1);
-			// `$((` is arithmetic, and counting parens closes it correctly either way -
-			// but the two are worth telling apart in a diagnostic, which is the only
-			// reason this is looked at here rather than by counting alone.
-			const bool arithmetic = char_at(past_continuations(at_paren + 1)) == '(';
 			// The whole construct at once, so a paren inside quotes or inside a
 			// comment closes nothing: `echo $(echo ')')` reported an unterminated
 			// quoted string, because counting parens alone ended the substitution
-			// inside the quotes and left the closing one to open a new word.
-			bool closed = false;
-			_position = skip_quoted_or_expansion(opened_at, false, &closed);
-			if (!closed) {
+			// inside the quotes and left the closing one to open a new word. The
+			// segment scan asks the same function, so the two agree (#272 B-12).
+			const paren_extent e = scan_dollar_paren(opened_at);
+			_position = e.end;
+			if (!e.closed) {
 				_incomplete = true;
-				return finish(arithmetic ? token_error::unterminated_arithmetic
-				                         : token_error::unterminated_command_sub,
+				return finish(e.arithmetic ? token_error::unterminated_arithmetic
+				                           : token_error::unterminated_command_sub,
 				              opened_at);
 			}
 			continue;
@@ -1099,6 +1141,11 @@ token lexer::lex_word_segment(lex_mode mode) noexcept {
 	                  uint32_t error_at = 0) {
 		t.kind = kind;
 		t.length = _position - start;
+		// As lex_word's finish: a scan that gave up for depth (#272).
+		if (_too_deep && error != token_error::none) {
+			error = token_error::nested_too_deeply;
+			_incomplete = false;
+		}
 		t.error = error;
 		t.error_offset = (error != token_error::none) ? error_at : 0;
 		return t;
@@ -1207,7 +1254,6 @@ token lexer::lex_word_segment(lex_mode mode) noexcept {
 		// was "a lone dollar" and the `(` went on to terminate the word, which is
 		// three of quote-p.tst's cases.
 		const uint32_t at_next = past_continuations(_position + 1);
-		const uint32_t at_next2 = past_continuations(at_next + 1);
 		const char next = char_at(at_next);
 		// `$'...'` - ANSI-C quoting. Recognised only where a single quote is a
 		// QUOTE: inside double quotes and in a here-document body it is an ordinary
@@ -1236,39 +1282,24 @@ token lexer::lex_word_segment(lex_mode mode) noexcept {
 		// reports, on the same construct. Saying it in only one of the two scans is
 		// what let `echo $(` through: the word carried no error, so the tree the
 		// executor refused to run was not the tree it was given (#47).
-		if (next == '(' && char_at(at_next2) == '(') {
-			_position = at_next2 + 1;
-			int depth = 1;
-			while (!at_end() && depth > 0) {
-				if (peek() == '(') ++depth;
-				else if (peek() == ')') --depth;
-				++_position;
-			}
-			// The second `)` of `))` may be separated from the first by a line
-			// continuation, so it is looked for past them: `$((1)\<newline>)` closes.
-			// Without this the paren count ended at the first `)` and the second was
-			// left in the word as literal text, which printed a stray `)`.
-			const uint32_t at_close = past_continuations(_position);
-			if (char_at(at_close) == ')')
-				_position = at_close + 1;
-			else if (at_end()) {
-				_incomplete = true;
-				return finish(token_kind::seg_arithmetic,
-				              token_error::unterminated_arithmetic, start);
-			}
-			return finish(token_kind::seg_arithmetic);
-		}
 		if (next == '(') {
 			// The whole construct at once, for the same reason the command-mode scan
-			// does it: a paren inside quotes or inside a comment closes nothing.
-			bool closed = false;
-			_position = skip_quoted_or_expansion(start, false, &closed);
-			if (!closed) {
+			// does it: a paren inside quotes or inside a comment closes nothing. And
+			// through the same function, which decides whether a `$((` is arithmetic
+			// at all - this scan used to count parens and stop at the first `)`
+			// (#272 B-12).
+			const paren_extent e = scan_dollar_paren(start);
+			_position = e.end;
+			const token_kind kind =
+				e.arithmetic ? token_kind::seg_arithmetic : token_kind::seg_command_sub;
+			if (!e.closed) {
 				_incomplete = true;
-				return finish(token_kind::seg_command_sub,
-				              token_error::unterminated_command_sub, start);
+				return finish(kind,
+				              e.arithmetic ? token_error::unterminated_arithmetic
+				                           : token_error::unterminated_command_sub,
+				              start);
 			}
-			return finish(token_kind::seg_command_sub);
+			return finish(kind);
 		}
 		if (next == '{') {
 			// Braces are COUNTED: `${x:-${y:-z}}` nests, and stopping at the first
@@ -1290,8 +1321,9 @@ token lexer::lex_word_segment(lex_mode mode) noexcept {
 						continue;
 					}
 				}
-				if (peek() == '{') ++depth;
-				else if (peek() == '}') --depth;
+				// A bare `{` does not nest: dash and bash close at the first unquoted
+				// `}`, so `${x#{}` trims a brace (#272 B-15).
+				if (peek() == '}') --depth;
 				++_position;
 			}
 			if (depth > 0) {
@@ -1360,6 +1392,7 @@ token lexer::lex_word_segment(lex_mode mode) noexcept {
 
 token lexer::next(lex_mode mode) noexcept {
 	_incomplete = false;
+	_too_deep = false;
 
 	if (mode == lex_mode::word_interior || mode == lex_mode::assignment_interior ||
 	    mode == lex_mode::double_quote_interior || mode == lex_mode::here_doc_body) {

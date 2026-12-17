@@ -104,6 +104,10 @@ private:
 	std::string_view _source;
 	uint32_t _position = 0;
 	bool _incomplete = false;
+	// The last scan gave up for DEPTH rather than running out of input. Set by
+	// the const scan, read by whoever finishes the token, cleared by next(): the
+	// token's error is then nested_too_deeply, and it is not incomplete (#272).
+	mutable bool _too_deep = false;
 
 	[[nodiscard]] constexpr bool at_end() const noexcept { return _position >= _source.size(); }
 	[[nodiscard]] constexpr char peek(size_t ahead = 0) const noexcept {
@@ -136,9 +140,23 @@ private:
 	// `terminated`, when given, reports whether the construct actually closed - the
 	// caller needs it to say `unterminated command substitution` rather than
 	// guessing from the returned position.
+	//
+	// `as_command` reads a `$((` as `$(` around a subshell; see scan_dollar_paren,
+	// which is the one caller that asks. `inner_close`, when given, receives where
+	// the level a starting `$((`'s SECOND paren opened first closed.
 	[[nodiscard]] uint32_t skip_quoted_or_expansion(
 		uint32_t at, bool inside_double_quotes = false,
-		bool* terminated = nullptr) const noexcept;
+		bool* terminated = nullptr, bool as_command = false,
+		uint32_t* inner_close = nullptr) const noexcept;
+
+	// A `$(` or `$((` at `at` (the `$`): where it ends, whether it closed, and
+	// which of the two it turned out to be (#272 B-12).
+	struct paren_extent {
+		uint32_t end = 0;
+		bool closed = false;
+		bool arithmetic = false;
+	};
+	[[nodiscard]] paren_extent scan_dollar_paren(uint32_t at) const noexcept;
 	// Advances past a `$'...'` beginning at `at`, returning the position just after
 	// the closing quote - or the end of the input when it never closes, which
 	// `terminated` reports.
@@ -165,10 +183,12 @@ private:
 	[[nodiscard]] bool starts_a_command(uint32_t p, uint32_t begin) const noexcept;
 	// How deep the scan will follow nesting. 256 matches the expander's own
 	// kMaxExpansionDepth, which is the layer that refuses well-formed input nested
-	// deeper than that anyway. PAST it the construct is reported as UNTERMINATED
-	// rather than mis-scanned: an unmatched closer would otherwise leave the scan
-	// somewhere arbitrary and produce a silently wrong word, and a diagnostic at
-	// status 2 is the answer this project gives to input it will not follow.
+	// deeper than that anyway. PAST it the construct is reported as NESTED TOO
+	// DEEPLY rather than mis-scanned: an unmatched closer would otherwise leave the
+	// scan somewhere arbitrary and produce a silently wrong word, and a diagnostic
+	// at status 2 is the answer this project gives to input it will not follow.
+	// It said "unterminated" until #272, which sent a reader looking for a paren
+	// that was there all along.
 	static constexpr int kMaxScanNesting = 256;
 
 	// Blanks and line continuations only. Comments are TOKENS now (#103), so

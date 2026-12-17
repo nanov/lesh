@@ -2210,3 +2210,48 @@ TEST_F(ExecutorTest, UnquotedPositionalParametersArePathnameExpanded) {
 	EXPECT_EQ(capture(set + "set -- \"$1\" x; for a in $@; do printf '[%s]' \"$a\"; done; echo"),
 	          "[" + d + "/cc.py][" + d + "/cd.py][x]\n");
 }
+
+// --- #272: what the lexer's word boundaries mean once expanded ---------------
+
+TEST_F(ExecutorTest, ABackslashNewlineInsideACommandSubstitutionIsTheInteriorsToRead) {
+	// B-11. The expander stripped every backslash-newline from a `$(...)` body
+	// before parsing it, tracking only a bare `'` - so an ESCAPED backslash before
+	// a newline lost the newline (`aecho b` where dash and bash print `a\ b`), an
+	// apostrophe inside double quotes turned the stripping off, and a quoted
+	// here-document's body lost its `\<newline>`. The interior is shell input, and
+	// its own parse removes exactly the continuations POSIX means.
+	EXPECT_EQ(capture("echo $(echo a\\\\\necho b)"), "a\\ b\n");
+	EXPECT_EQ(capture("echo \"$(echo a\\\\\necho b)\""), "a\\\nb\n");
+	EXPECT_EQ(capture("echo $(echo \"it's\" a\\\\\necho b)"), "it's a\\ b\n");
+	EXPECT_EQ(capture("echo $(cat <<'E'\nx\\\ny\nE\n)"), "x\\ y\n");
+	// And a continuation that IS one still joins - in the interior, and between
+	// the `$` and its paren.
+	EXPECT_EQ(capture("echo $(echo a\\\nb)"), "ab\n");
+	EXPECT_EQ(capture("echo $\\\n(echo c)"), "c\n");
+	EXPECT_EQ(capture("echo $(cat <<E\nx\\\ny\nE\n)"), "xy\n");
+	EXPECT_EQ(capture("echo `echo a\\\\\necho b`"), "aecho b\n") << "backquotes unescape first";
+}
+
+TEST_F(ExecutorTest, ABackslashNewlineInAParameterExpansionIsJoinedOnlyWhereItIsOne) {
+	// The same scan serves `${...}`, where the name and operator are read off the
+	// raw bytes: `${f\<newline>#x}` must still be `${f#x}`. An escaped backslash
+	// is not a continuation there either.
+	EXPECT_EQ(capture("f=xab; echo ${f\\\n#x}"), "ab\n");
+	EXPECT_EQ(capture("unset u; echo \"${u-it's\\\nok}\""), "it'sok\n");
+	EXPECT_EQ(capture("unset u; echo ${u-a\\\\\nb}"), "a\\ b\n");
+}
+
+TEST_F(ExecutorTest, ADollarDoubleParenThatIsNotArithmeticRunsAsACommand) {
+	// B-12, bash's and zsh's reading.
+	EXPECT_EQ(capture("echo $((echo a); echo b)"), "a b\n");
+	EXPECT_EQ(capture("echo \"$((echo a); echo b)\""), "a\nb\n");
+	EXPECT_EQ(capture("echo $(( $(echo 1 \")\" >/dev/null; echo 2) + 1 ))"), "3\n");
+	EXPECT_EQ(capture("echo $((1+2)) $(( (1+2) * 3 ))"), "3 9\n");
+}
+
+TEST_F(ExecutorTest, ABraceInsideAParameterExpansionIsAnOrdinaryByte) {
+	// B-15, as dash and bash read it.
+	EXPECT_EQ(capture("x=\"{a\"; echo ${x#{}"), "a\n");
+	EXPECT_EQ(capture("x=; echo ${x:-{a}b}"), "{ab}\n");
+	EXPECT_EQ(capture("x=; echo \"${x:-{a}b}\""), "{ab}\n");
+}
