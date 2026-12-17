@@ -1,1 +1,3 @@
 * text=auto
+# Vendored LuaJIT (#258) is kept byte for byte: upstream ships CRLF .bat files.
+third_party/luajit/** -text
