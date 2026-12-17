@@ -422,6 +422,7 @@ add_custom_command(
 		"${PROJECT_SOURCE_DIR}/third_party/luajit" "${LUAJIT_BUILD_DIR}"
 	COMMAND ${CMAKE_COMMAND} -E env ${LUAJIT_ENV}
 		${LESH_MAKE} -C "${LUAJIT_BUILD_DIR}/src" --no-print-directory -s clean
+		"CC=${CMAKE_C_COMPILER}"
 	COMMAND ${CMAKE_COMMAND} -E env ${LUAJIT_ENV}
 		${LESH_MAKE} -C "${LUAJIT_BUILD_DIR}/src" -j8 --no-print-directory -s
 		libluajit.a luajit.h BUILDMODE=static
