@@ -514,6 +514,11 @@ bool shell_state::set(std::string_view name, std::string_view value) {
 		// parse as a side effect of failing.
 		if (name == "OPTIND")
 			_getopts_offset = 0;
+		// POSIX: ANY assignment to PATH forgets every remembered command, even one
+		// that leaves the value unchanged - `PATH="$PATH"` is the documented way to
+		// make the shell see a newly installed command (yash simple-p.tst:249).
+		if (name == "PATH")
+			_commands.clear();
 		if (name == "FUNCNEST")
 			note_function_nest(&value);
 		it->second.value = value;
@@ -523,6 +528,8 @@ bool shell_state::set(std::string_view name, std::string_view value) {
 	}
 	if (name == "OPTIND")
 		_getopts_offset = 0;
+	if (name == "PATH")
+		_commands.clear();
 	if (name == "FUNCNEST")
 		note_function_nest(&value);
 	_vars.emplace(std::string(name), variable{std::string(value), exported, false, true});

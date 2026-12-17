@@ -13,10 +13,11 @@
 //
 // INVALIDATED BY VALUE, NOT BY SIGNAL. The table remembers the `$PATH` it was
 // filled under and compares it on every use (one `memcmp`); a different value -
-// an assignment, `export PATH=...`, a function's restored `local` - empties it.
-// That is bash's rule ("the hash table is reset when PATH is assigned") without
-// a hook in every writer of a variable, which is the drift #35 found between
-// two tables that were meant to agree.
+// an `export PATH=...`, a function's restored `local` - empties it. ON TOP of
+// that, shell_state::set clears it on EVERY assignment to PATH, even one that
+// keeps the value: POSIX and bash make `PATH="$PATH"` the way to see a command
+// installed earlier in the search (yash simple-p.tst:249). The value compare
+// stays for the writers that do not go through set().
 //
 // A REMEMBERED PATHNAME THAT HAS GONE IS NOT AN ERROR. The child tries it first
 // and falls back to the full search on ENOENT, so an uninstalled tool that

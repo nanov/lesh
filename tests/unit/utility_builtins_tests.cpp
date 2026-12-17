@@ -307,6 +307,12 @@ TEST_F(UtilityHash, ChangingPathEmptiesTheTable) {
 	EXPECT_EQ(r.out, "hash: hash table empty\n");
 }
 
+// POSIX: any assignment to PATH forgets the table, even one that keeps the value.
+TEST_F(UtilityHash, AssigningPathItsOwnValueEmptiesTheTable) {
+	const outcome r = run("cat </dev/null; PATH=\"$PATH\"; hash");
+	EXPECT_EQ(r.out, "hash: hash table empty\n");
+}
+
 TEST_F(UtilityHash, APrefixPathAssignmentIsNotAnsweredFromTheTable) {
 	const outcome r = run("cat </dev/null; PATH=/nonexistent cat </dev/null; echo $?");
 	EXPECT_EQ(r.out, "127\n");
