@@ -277,6 +277,51 @@ TEST(Pattern, NoMatchIsDistinctFromAnEmptyMatch) {
 // walk in glob.cpp that turns matches into pathnames is what asserted a file
 // existed without being permitted to check. See issue #69.
 
+// #273: `.*` returned `.` and `..`. bash 5.2 (globskipdots, on by default) and zsh
+// never let a pattern match either; dash does. zsh parity, and `rm -rf .*` no
+// longer reaches the parent.
+TEST(Pattern, AGlobNeverMatchesDotOrDotDot) {
+	lesh::testing::temp_path scratch;
+	{
+		std::ofstream touch(scratch.file(".hidden"));
+		ASSERT_TRUE(touch.good());
+	}
+	lesh::buffer_pool pool{1024 * 32};
+	lesh::arena_blocks blocks{pool};
+	for (const char* pattern : {".*", ".?", ".[.]*", "[.]*"}) {
+		lesh::arena_array<std::string_view> out{pool, 8};
+		EXPECT_TRUE(expand_pathnames(blocks, scratch.file(pattern), out));
+		std::vector<std::string> got(out.begin(), out.end());
+		const std::string want = std::string(pattern) == ".*" ? scratch.file(".hidden")
+		                                                      : scratch.file(pattern);
+		EXPECT_EQ(got, (std::vector<std::string>{want})) << pattern;
+	}
+}
+
+// #273: a run of slashes in the word came back as one. bash, dash and zsh keep
+// the word's own separators: `d//*` is `d//e`.
+TEST(Pattern, AGlobKeepsTheWordsOwnSlashes) {
+	lesh::testing::temp_path scratch;
+	ASSERT_EQ(::mkdir(scratch.file("d").c_str(), 0755), 0);
+	ASSERT_EQ(::mkdir(scratch.file("d/e").c_str(), 0755), 0);
+	{
+		std::ofstream touch(scratch.file("d/e/f"));
+		ASSERT_TRUE(touch.good());
+	}
+	lesh::buffer_pool pool{1024 * 32};
+	lesh::arena_blocks blocks{pool};
+	const std::pair<const char*, const char*> cases[] = {
+		{"d//*", "d//e"}, {"d//e//*", "d//e//f"}, {"d/e//f*", "d/e//f"},
+		{"d//*//", "d//e//"}, {"d///*/f", "d///e/f"},
+	};
+	for (const auto& [pattern, want] : cases) {
+		lesh::arena_array<std::string_view> out{pool, 8};
+		EXPECT_TRUE(expand_pathnames(blocks, scratch.file(pattern), out));
+		ASSERT_EQ(out.size(), 1u) << pattern;
+		EXPECT_EQ(out[0], scratch.file(want)) << pattern;
+	}
+}
+
 TEST(Pattern, ALiteralComponentPastAnUnsearchableDirectoryIsNotConfirmed) {
 	// Root bypasses directory search permission entirely, so this would pass for
 	// the wrong reason - the walk would never even attempt the check this test
