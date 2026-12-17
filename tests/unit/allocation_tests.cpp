@@ -14,6 +14,7 @@
 #include "ui/history/store.h"
 #include "ui/editor_host.h"
 #include "leshper/state.h"
+#include "runtime/abi.h"
 #include "runtime/expander.h"
 #include "runtime/shell_state.h"
 #include "substrate/log.h"
@@ -1590,5 +1591,149 @@ TEST_F(AllocationTest, ADirectoryCacheHitCostsNoHeap) {
 	});
 	EXPECT_TRUE(all);
 	EXPECT_EQ(counted, 0u) << "a directory cache hit reached the heap";
+}
+
+// --- config-time batches (#276, ADR-0013's config-time class) ----------------
+//
+// A table form is one call to a batch verb, measured here at the verb: what
+// lesh's side spends on the crossing, apart from the Lua that fills the
+// arrays. The rule: at most one allocation per stored value, none for the
+// crossing itself, and none for re-setting a name to a value that fits.
+
+namespace {
+
+// N names and values, laid out as the verbs take them, built outside any
+// measured window. `width` pads each value, so a test can choose one that does
+// or does not fit a string's inline buffer.
+struct batch {
+	std::vector<std::string> name_text, value_text;
+	std::vector<const char*> names, values;
+	std::vector<size_t> name_lens, value_lens;
+	std::vector<int32_t> status;
+
+	batch(const char* prefix, size_t n, size_t width = 0, char fill = 'v') {
+		for (size_t i = 0; i < n; ++i) {
+			name_text.push_back(prefix + std::to_string(i));
+			std::string v = "v" + std::to_string(i);
+			if (v.size() < width)
+				v.append(width - v.size(), fill);
+			value_text.push_back(std::move(v));
+		}
+		for (size_t i = 0; i < n; ++i) {
+			names.push_back(name_text[i].data());
+			name_lens.push_back(name_text[i].size());
+			values.push_back(value_text[i].data());
+			value_lens.push_back(value_text[i].size());
+		}
+		status.assign(n, 0);
+	}
+	[[nodiscard]] size_t size() const { return names.size(); }
+};
+
+constexpr lesh_origin kInitLua{"init.lua", 8, 1};
+
+int32_t set_aliases(runtime::shell_state& state, batch& b) {
+	return lesh_alias_set(runtime::abi_handle(state), b.names.data(), b.name_lens.data(),
+	                      b.values.data(), b.value_lens.data(), b.size(), &kInitLua, b.status.data());
+}
+
+int32_t set_variables(runtime::shell_state& state, batch& b, bool exported) {
+	auto* const fn = exported ? &lesh_env_set : &lesh_var_set;
+	return fn(runtime::abi_handle(state), b.names.data(), b.name_lens.data(), b.values.data(),
+	          b.value_lens.data(), b.size(), &kInitLua, b.status.data());
+}
+
+} // namespace
+
+TEST_F(AllocationTest, AWarmAliasTableFormOfNNewNamesCostsOneAllocationPerAlias) {
+	runtime::shell_state state;
+	batch first{"warm", 4};
+	batch fresh{"a", 64};
+	// Warm: the origin's file interned, the table already sized for the batch.
+	ASSERT_EQ(set_aliases(state, first), 0);
+	state.reserve_aliases(fresh.size());
+	int32_t failed = -1;
+	const size_t counted = mallocs_during([&] { failed = set_aliases(state, fresh); });
+	EXPECT_EQ(failed, 0);
+	EXPECT_EQ(counted, fresh.size()) << "an alias cost more than its one node, or the crossing allocated";
+	std::string_view value;
+	ASSERT_TRUE(state.lookup_alias("a63", value));
+	EXPECT_EQ(value, "v63");
+}
+
+TEST_F(AllocationTest, AColdTableFormIsSizedInOneStep) {
+	// From an empty alias table: one node per alias, plus ONE bucket array for
+	// the whole batch and one slot for the origin's file name - not a rehash per
+	// doubling, which 64 entries would otherwise take several of.
+	runtime::shell_state state;
+	batch fresh{"a", 64};
+	const size_t counted = mallocs_during([&] { (void)set_aliases(state, fresh); });
+	EXPECT_LE(counted, fresh.size() + 2);
+}
+
+TEST_F(AllocationTest, AWarmVariableTableFormOfNNewNamesCostsOneAllocationPerVariable) {
+	for (const bool exported : {false, true}) {
+		runtime::shell_state state;
+		batch first{"WARM", 4};
+		batch fresh{exported ? "E" : "V", 64};
+		ASSERT_EQ(set_variables(state, first, exported), 0);
+		state.reserve_variables(fresh.size());
+		int32_t failed = -1;
+		const size_t counted = mallocs_during([&] { failed = set_variables(state, fresh, exported); });
+		EXPECT_EQ(failed, 0);
+		EXPECT_EQ(counted, fresh.size()) << (exported ? "env" : "var");
+		EXPECT_EQ(state.is_exported(exported ? "E7" : "V7"), exported);
+	}
+}
+
+TEST_F(AllocationTest, TheCrossingItselfAllocatesNothing) {
+	runtime::shell_state state;
+	// Every entry refused or a no-op, so what is left is the crossing.
+	batch absent{"never_defined", 64};
+	for (auto& v : absent.values)
+		v = nullptr;  // removing aliases that do not exist
+	const char* const option_names[] = {"bogus", "noclobber", "pipefail", "nonsense"};
+	const size_t option_lens[] = {5, 9, 8, 8};
+	const int32_t enable[] = {1, 1, 1, 0};
+	int32_t option_status[4] = {};
+	ASSERT_EQ(lesh_option_set(runtime::abi_handle(state), option_names, option_lens, enable, 4,
+	                          &kInitLua, option_status),
+	          2);
+	int32_t unknown = 0;
+	int32_t options = 0;
+	const size_t counted = mallocs_during([&] {
+		unknown = set_aliases(state, absent);
+		options = lesh_option_set(runtime::abi_handle(state), option_names, option_lens, enable, 4,
+		                          &kInitLua, option_status);
+	});
+	EXPECT_EQ(unknown, 64);
+	EXPECT_EQ(options, 2);
+	EXPECT_EQ(option_status[0], LESH_ERR_NOTFOUND);
+	EXPECT_EQ(option_status[1], LESH_OK);
+	EXPECT_EQ(counted, 0u);
+}
+
+TEST_F(AllocationTest, ReSettingANameToAValueThatFitsReusesItsStorage) {
+	// Values past any inline buffer, so the storage reused is a heap one; the
+	// second values are shorter, so each fits where the first one was.
+	runtime::shell_state state;
+	batch first_aliases{"a", 32, 48, 'x'};
+	batch again_aliases{"a", 32, 40, 'y'};
+	batch first_vars{"V", 32, 48, 'x'};
+	batch again_vars{"V", 32, 40, 'y'};
+	ASSERT_EQ(set_aliases(state, first_aliases), 0);
+	ASSERT_EQ(set_variables(state, first_vars, false), 0);
+	int32_t failed = -1;
+	const size_t counted = mallocs_during([&] {
+		failed = set_aliases(state, again_aliases) + set_variables(state, again_vars, true);
+	});
+	EXPECT_EQ(failed, 0);
+	EXPECT_EQ(counted, 0u) << "a re-set reallocated storage it could have reused";
+	std::string_view value;
+	ASSERT_TRUE(state.lookup_alias("a5", value));
+	EXPECT_EQ(value, again_aliases.value_text[5]);
+	ASSERT_TRUE(state.lookup("V5", value));
+	EXPECT_EQ(value, again_vars.value_text[5]);
+	EXPECT_TRUE(state.is_exported("V5"));
 }
 #endif

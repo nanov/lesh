@@ -151,10 +151,92 @@ shell_state::~shell_state() { unbind_diagnostics(this); }
 
 void shell_state::set_alias(std::string_view name, std::string_view value) {
 	if (const auto it = _aliases.find(name); it != _aliases.end()) {
-		it->second = value;
+		it->second.value = value;
 		return;
 	}
-	_aliases.emplace(std::string(name), std::string(value));
+	_aliases.emplace(std::piecewise_construct, std::forward_as_tuple(name),
+	                 std::forward_as_tuple(value));
+}
+
+namespace {
+
+// Room for `more` beyond `size`, in one rehash, and never a shrink: libc++'s
+// `rehash` to a smaller count than it has can reallocate the buckets downwards.
+// Called by every creating write of a batch with the writes still to come, so
+// `size + more` is the same number each time and only the first call rehashes.
+template <typename Map>
+void reserve_more(Map& map, size_t more) {
+	const size_t want = map.size() + more;
+	if (static_cast<float>(want) > static_cast<float>(map.bucket_count()) * map.max_load_factor())
+		map.reserve(want);
+}
+
+} // namespace
+
+void shell_state::set_alias(std::string_view name, std::string_view value, origin where,
+                            size_t still_to_come) {
+	// A re-set assigns into the string it has, which reuses its storage when the
+	// new value fits: zero allocations (#276). A new name is built in its node,
+	// key and value each copied once from the caller's bytes.
+	if (const auto it = _aliases.find(name); it != _aliases.end()) {
+		it->second.value = value;
+		it->second.where = where;
+		return;
+	}
+	reserve_more(_aliases, still_to_come);
+	_aliases.emplace(std::piecewise_construct, std::forward_as_tuple(name),
+	                 std::forward_as_tuple(value, where));
+}
+
+void shell_state::reserve_variables(size_t more) { reserve_more(_vars, more); }
+void shell_state::reserve_aliases(size_t more) { reserve_more(_aliases, more); }
+
+shell_state::origin shell_state::make_origin(std::string_view file, uint32_t line) {
+	if (file.empty())
+		return {0, line};
+	// Newest first: one config file interns its name once and every later call
+	// from it matches on the first comparison.
+	for (size_t i = _origin_files.size(); i-- > 0;)
+		if (_origin_files[i] == file)
+			return {static_cast<uint32_t>(i + 1), line};
+	_origin_files.emplace_back(file);
+	return {static_cast<uint32_t>(_origin_files.size()), line};
+}
+
+std::string_view shell_state::origin_file(origin where) const noexcept {
+	if (where.file == 0 || where.file > _origin_files.size())
+		return {};
+	return _origin_files[where.file - 1];
+}
+
+shell_state::origin shell_state::variable_origin(std::string_view name) const {
+	const auto it = _vars.find(name);
+	return it == _vars.end() ? origin{} : it->second.where;
+}
+
+shell_state::origin shell_state::alias_origin(std::string_view name) const {
+	const auto it = _aliases.find(name);
+	return it == _aliases.end() ? origin{} : it->second.where;
+}
+
+shell_state::origin shell_state::option_origin(std::string_view name) const {
+	const auto& table = option_table();
+	for (size_t i = 0; i < table.size(); ++i)
+		if (!table[i].name.empty() && table[i].name == name)
+			return _option_origins[i];
+	return {};
+}
+
+bool shell_state::set_option(std::string_view name, bool enable, origin where) {
+	const auto& table = option_table();
+	for (size_t i = 0; i < table.size(); ++i) {
+		if (!table[i].name.empty() && table[i].name == name) {
+			_options.*(table[i].field) = enable;
+			_option_origins[i] = where;
+			return true;
+		}
+	}
+	return false;
 }
 
 bool shell_state::unset_alias(std::string_view name) {
@@ -168,8 +250,8 @@ bool shell_state::unset_alias(std::string_view name) {
 std::vector<shell_state::alias_row> shell_state::aliases() const {
 	std::vector<alias_row> rows;
 	rows.reserve(_aliases.size());
-	for (const auto& [name, value] : _aliases)
-		rows.push_back({name, value});
+	for (const auto& [name, entry] : _aliases)
+		rows.push_back({name, entry.value});
 	std::sort(rows.begin(), rows.end(),
 	          [](const alias_row& a, const alias_row& b) { return a.name < b.name; });
 	return rows;
@@ -188,7 +270,7 @@ bool shell_state::lookup_alias(std::string_view name, std::string_view& value) c
 	const auto it = _aliases.find(name);
 	if (it == _aliases.end())
 		return false;
-	value = it->second;
+	value = it->second.value;
 	return true;
 }
 
@@ -471,6 +553,24 @@ bool shell_state::assign_parameter(std::string_view name, std::string_view value
 }
 
 bool shell_state::set(std::string_view name, std::string_view value) {
+	return set_variable(name, value, nullptr, 1);
+}
+
+bool shell_state::set(std::string_view name, std::string_view value, origin where,
+                      size_t still_to_come) {
+	return set_variable(name, value, &where, still_to_come);
+}
+
+bool shell_state::set_exported(std::string_view name, std::string_view value, origin where,
+                               size_t still_to_come) {
+	if (!set_variable(name, value, &where, still_to_come))
+		return false;
+	_vars.find(name)->second.exported = true;
+	return true;
+}
+
+bool shell_state::set_variable(std::string_view name, std::string_view value, const origin* where,
+                               size_t still_to_come) {
 	// See `report_readonly`: the reason the LAST refused write gives, cleared on
 	// every write so a refusal nobody reported cannot word a later one.
 	t_refusal = nullptr;
@@ -521,9 +621,13 @@ bool shell_state::set(std::string_view name, std::string_view value) {
 			_commands.clear();
 		if (name == "FUNCNEST")
 			note_function_nest(&value);
+		// Assigned into the string it has: a value that fits reuses its storage,
+		// so a re-set allocates nothing (#276).
 		it->second.value = value;
 		it->second.exported = it->second.exported || exported;
 		it->second.assigned = true;
+		if (where != nullptr)
+			it->second.where = *where;
 		return true;
 	}
 	if (name == "OPTIND")
@@ -532,7 +636,13 @@ bool shell_state::set(std::string_view name, std::string_view value) {
 		_commands.clear();
 	if (name == "FUNCNEST")
 		note_function_nest(&value);
-	_vars.emplace(std::string(name), variable{std::string(value), exported, false, true});
+	// Key and value built in the node, each copied once from the caller's bytes.
+	if (still_to_come > 1)
+		reserve_more(_vars, still_to_come);
+	const auto placed = _vars.emplace(std::piecewise_construct, std::forward_as_tuple(name),
+	                                  std::forward_as_tuple(value, exported));
+	if (where != nullptr)
+		placed.first->second.where = *where;
 	return true;
 }
 

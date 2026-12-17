@@ -63,6 +63,8 @@
  * stashing one is undefined behaviour, asserted in debug builds.
  */
 
+#include "substrate/abi_status.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -70,39 +72,9 @@
 extern "C" {
 #endif
 
-/* ------------------------------------------------------------------------- */
-/* Status                                                                     */
-/*                                                                            */
-/* One int32_t space. Zero is ok, negatives are owned by this file, positives  */
-/* pass through as the binding's domain status - a user action's exit status   */
-/* crosses without the ABI knowing that shells have exit statuses.             */
-/* ------------------------------------------------------------------------- */
-
-#define LESH_OK 0
-
-/* A malformed argument: a null pointer, an out-of-range enumerator, a name
- * that is not snake_case. */
-#define LESH_ERR_INVAL (-1)
-
-/* An out buffer too small for the answer. The length out-parameter is still
- * filled in with what would have been needed, so the caller can retry. */
-#define LESH_ERR_TOOSMALL (-2)
-
-/* The request this token belongs to has been superseded. Returned by the
- * cooperative poll, and the conventional status for a reactor that noticed and
- * gave up. */
-#define LESH_ERR_SUPERSEDED (-3)
-
-/* The action recursion ceiling (#92: 64) was reached. */
-#define LESH_ERR_RECURSION (-4)
-
-/* Structurally refused: shadowing an unshadowable original, a capability that
- * does not exist yet (selection writes until #96), an operation whose
- * combination is not meaningful (history movement with staged edits pending). */
-#define LESH_ERR_REFUSED (-5)
-
-/* No action or reactor of that name is registered. */
-#define LESH_ERR_NOTFOUND (-6)
+/* Status: LESH_OK and the LESH_ERR_* negatives live in substrate/abi_status.h,
+ * shared with the shell-state verbs (runtime/abi.h, #276) so the boundary keeps
+ * ONE status space. */
 
 /* ------------------------------------------------------------------------- */
 /* Handles                                                                    */

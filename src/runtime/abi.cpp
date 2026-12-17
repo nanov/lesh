@@ -1,0 +1,254 @@
+#include "runtime/abi.h"
+
+#include "runtime/shell_state.h"
+
+#include <cstring>
+#include <string_view>
+#include <sys/uio.h>
+#include <unistd.h>
+
+// The shell-state verbs (#276). Each one is a loop over borrowed views into the
+// shell's own tables: no std::string or std::vector is built per call, and a
+// batch is reserved once by its count. See runtime/abi.h for the contract.
+
+namespace lesh::runtime {
+
+namespace {
+
+uint64_t g_crossings = 0;
+
+shell_state& state_of(lesh_shell* shell) noexcept { return *reinterpret_cast<shell_state*>(shell); }
+
+std::string_view view(const char* data, size_t length) noexcept {
+	return length == 0 ? std::string_view{} : std::string_view{data, length};
+}
+
+// A shell NAME (XCU 3.235): a letter or underscore, then letters, digits and
+// underscores. ASCII only, whatever the locale says.
+bool is_name(std::string_view name) noexcept {
+	if (name.empty() || (name[0] >= '0' && name[0] <= '9'))
+		return false;
+	for (const char c : name)
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
+			return false;
+	return true;
+}
+
+// `alias NAME=value` takes a name up to its first `=`, so a name holding one
+// could not be written back by the listing; empty is no name at all.
+bool is_alias_name(std::string_view name) noexcept {
+	return !name.empty() && name.find('=') == std::string_view::npos;
+}
+
+shell_state::origin origin_of(shell_state& state, const lesh_origin* origin) {
+	if (origin == nullptr || origin->file == nullptr)
+		return {};
+	return state.make_origin(view(origin->file, origin->file_len), origin->line);
+}
+
+// A batch's arrays: a handle, and every array there when the count says
+// entries exist. `values` is the one array a batch may leave null: an
+// option batch has none.
+bool malformed_batch(lesh_shell* shell, size_t count, const void* names, const void* name_lens,
+                     const void* values, const void* value_lens, const int32_t* status) noexcept {
+	return shell == nullptr
+	       || (count != 0
+	           && (names == nullptr || name_lens == nullptr || values == nullptr
+	               || value_lens == nullptr || status == nullptr));
+}
+
+std::string_view entry(const char* const* strings, const size_t* lengths, size_t i) noexcept {
+	return strings[i] == nullptr ? std::string_view{} : view(strings[i], lengths[i]);
+}
+
+int32_t copy_out(std::string_view value, char* out, size_t capacity, size_t* length_out) noexcept {
+	if (length_out != nullptr)
+		*length_out = value.size();
+	if (value.size() > capacity)
+		return LESH_ERR_TOOSMALL;
+	if (!value.empty())
+		std::memcpy(out, value.data(), value.size());
+	return LESH_OK;
+}
+
+// The getters' shared preamble: a handle, a name, and an out buffer that is
+// there when it is claimed to be.
+bool malformed_get(lesh_shell* shell, const char* name, size_t name_len, const char* out,
+                   size_t capacity) noexcept {
+	return shell == nullptr || (name == nullptr && name_len != 0) || (out == nullptr && capacity != 0);
+}
+
+int32_t set_variables(lesh_shell* shell, const char* const* names, const size_t* name_lens,
+                      const char* const* values, const size_t* value_lens, size_t count,
+                      const lesh_origin* origin, int32_t* status, bool exported) {
+	++g_crossings;
+	if (malformed_batch(shell, count, names, name_lens, values, value_lens, status))
+		return LESH_ERR_INVAL;
+	shell_state& state = state_of(shell);
+	const shell_state::origin where = origin_of(state, origin);
+	int32_t failed = 0;
+	for (size_t i = 0; i < count; ++i) {
+		const std::string_view name = entry(names, name_lens, i);
+		int32_t result = LESH_OK;
+		if (!is_name(name)) {
+			result = LESH_ERR_INVAL;
+		} else if (values[i] == nullptr) {
+			if (!state.unset(name))
+				result = LESH_ERR_REFUSED;
+		} else {
+			const std::string_view value = entry(values, value_lens, i);
+			const bool ok = exported ? state.set_exported(name, value, where, count - i)
+			                         : state.set(name, value, where, count - i);
+			if (!ok)
+				result = LESH_ERR_REFUSED;
+		}
+		status[i] = result;
+		failed += result != LESH_OK ? 1 : 0;
+	}
+	return failed;
+}
+
+} // namespace
+
+uint64_t abi_crossings() noexcept { return g_crossings; }
+
+} // namespace lesh::runtime
+
+using lesh::runtime::shell_state;
+using namespace lesh::runtime;
+
+extern "C" {
+
+int32_t lesh_option_get(lesh_shell* shell, const char* name, size_t name_len, int32_t* enable_out) {
+	++g_crossings;
+	if (shell == nullptr || enable_out == nullptr || (name == nullptr && name_len != 0))
+		return LESH_ERR_INVAL;
+	const std::string_view wanted = view(name, name_len);
+	for (const auto& row : shell_state::option_table()) {
+		if (!row.name.empty() && row.name == wanted) {
+			*enable_out = state_of(shell).opts().*(row.field) ? 1 : 0;
+			return LESH_OK;
+		}
+	}
+	return LESH_ERR_NOTFOUND;
+}
+
+int32_t lesh_option_set(lesh_shell* shell, const char* const* names, const size_t* name_lens,
+                        const int32_t* enable, size_t count, const lesh_origin* origin,
+                        int32_t* status) {
+	++g_crossings;
+	if (malformed_batch(shell, count, names, name_lens, enable, enable, status))
+		return LESH_ERR_INVAL;
+	shell_state& state = state_of(shell);
+	const shell_state::origin where = origin_of(state, origin);
+	int32_t failed = 0;
+	for (size_t i = 0; i < count; ++i) {
+		const std::string_view name = entry(names, name_lens, i);
+		const bool known = !name.empty() && state.set_option(name, enable[i] != 0, where);
+		status[i] = known ? LESH_OK : LESH_ERR_NOTFOUND;
+		failed += known ? 0 : 1;
+	}
+	return failed;
+}
+
+int32_t lesh_option_name(lesh_shell* shell, size_t index, char* out, size_t capacity,
+                         size_t* length_out) {
+	++g_crossings;
+	if (shell == nullptr || (out == nullptr && capacity != 0))
+		return LESH_ERR_INVAL;
+	for (const auto& row : shell_state::option_table()) {
+		if (row.name.empty())
+			continue;
+		if (index-- == 0)
+			return copy_out(row.name, out, capacity, length_out);
+	}
+	return LESH_ERR_NOTFOUND;
+}
+
+int32_t lesh_var_get(lesh_shell* shell, const char* name, size_t name_len, char* out,
+                     size_t capacity, size_t* length_out) {
+	++g_crossings;
+	if (malformed_get(shell, name, name_len, out, capacity))
+		return LESH_ERR_INVAL;
+	std::string_view value;
+	if (!state_of(shell).lookup(view(name, name_len), value))
+		return LESH_ERR_NOTFOUND;
+	return copy_out(value, out, capacity, length_out);
+}
+
+int32_t lesh_var_set(lesh_shell* shell, const char* const* names, const size_t* name_lens,
+                     const char* const* values, const size_t* value_lens, size_t count,
+                     const lesh_origin* origin, int32_t* status) {
+	return set_variables(shell, names, name_lens, values, value_lens, count, origin, status, false);
+}
+
+int32_t lesh_env_get(lesh_shell* shell, const char* name, size_t name_len, char* out,
+                     size_t capacity, size_t* length_out) {
+	++g_crossings;
+	if (malformed_get(shell, name, name_len, out, capacity))
+		return LESH_ERR_INVAL;
+	const std::string_view wanted = view(name, name_len);
+	std::string_view value;
+	shell_state& state = state_of(shell);
+	if (!state.lookup(wanted, value) || !state.is_exported(wanted))
+		return LESH_ERR_NOTFOUND;
+	return copy_out(value, out, capacity, length_out);
+}
+
+int32_t lesh_env_set(lesh_shell* shell, const char* const* names, const size_t* name_lens,
+                     const char* const* values, const size_t* value_lens, size_t count,
+                     const lesh_origin* origin, int32_t* status) {
+	return set_variables(shell, names, name_lens, values, value_lens, count, origin, status, true);
+}
+
+int32_t lesh_alias_get(lesh_shell* shell, const char* name, size_t name_len, char* out,
+                       size_t capacity, size_t* length_out) {
+	++g_crossings;
+	if (malformed_get(shell, name, name_len, out, capacity))
+		return LESH_ERR_INVAL;
+	std::string_view value;
+	if (!state_of(shell).lookup_alias(view(name, name_len), value))
+		return LESH_ERR_NOTFOUND;
+	return copy_out(value, out, capacity, length_out);
+}
+
+int32_t lesh_alias_set(lesh_shell* shell, const char* const* names, const size_t* name_lens,
+                       const char* const* values, const size_t* value_lens, size_t count,
+                       const lesh_origin* origin, int32_t* status) {
+	++g_crossings;
+	if (malformed_batch(shell, count, names, name_lens, values, value_lens, status))
+		return LESH_ERR_INVAL;
+	shell_state& state = state_of(shell);
+	const shell_state::origin where = origin_of(state, origin);
+	int32_t failed = 0;
+	for (size_t i = 0; i < count; ++i) {
+		const std::string_view name = entry(names, name_lens, i);
+		int32_t result = LESH_OK;
+		if (!is_alias_name(name))
+			result = LESH_ERR_INVAL;
+		else if (values[i] == nullptr)
+			result = state.unset_alias(name) ? LESH_OK : LESH_ERR_NOTFOUND;
+		else
+			state.set_alias(name, entry(values, value_lens, i), where, count - i);
+		status[i] = result;
+		failed += result != LESH_OK ? 1 : 0;
+	}
+	return failed;
+}
+
+int32_t lesh_report(lesh_shell* shell, const char* text, size_t text_len) {
+	++g_crossings;
+	if (shell == nullptr || (text == nullptr && text_len != 0))
+		return LESH_ERR_INVAL;
+	// One writev, so the line cannot interleave with another writer's, and no
+	// buffer is built to join the three parts.
+	char prefix[] = "lesh: ";
+	char newline[] = "\n";
+	iovec parts[3] = {{prefix, sizeof prefix - 1},
+	                  {const_cast<char*>(text), text_len},
+	                  {newline, 1}};
+	(void)::writev(STDERR_FILENO, parts, 3);
+	return LESH_OK;
+}
+
+} // extern "C"
