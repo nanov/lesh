@@ -144,6 +144,46 @@ TEST(FiberSwitch, SpawnRunsTheBodyOnceAndFinishes) {
 
 namespace {
 
+// Parks once, then yields forever, counting what it got to do after the park.
+void parks_then_yields(scheduler& on, void* userdata) {
+	auto* const after_park = static_cast<int*>(userdata);
+	on.park();
+	for (;;) {
+		++*after_park;
+		on.yield();
+	}
+}
+
+} // namespace
+
+TEST(FiberSwitch, AnExplicitSliceOfAParkedFiberIsInertAndLosesNothing) {
+	// A parked fiber is waiting for a `wake`, and a tick skips it; an explicit
+	// slice is the same question asked by hand and gets the same answer. Were it
+	// resumed instead, it would come back from `park` without having been put
+	// back on the ready list - `ready()` true, `runnable()` false - and no tick
+	// would ever slice it again, because `wake` ignores a fiber that is not
+	// parked.
+	scheduler sched;
+	int after_park = 0;
+	fiber& f = sched.spawn(&parks_then_yields, &after_park, "parks-then-yields");
+	EXPECT_FALSE(sched.tick());
+	ASSERT_TRUE(f.parked());
+
+	sched.run_one_slice(f);
+	EXPECT_EQ(after_park, 0) << "a parked fiber is woken, not sliced";
+	EXPECT_TRUE(f.parked());
+	EXPECT_EQ(f.slices(), 1u);
+
+	sched.wake(f);
+	EXPECT_TRUE(sched.runnable());
+	EXPECT_TRUE(sched.tick());
+	EXPECT_EQ(after_park, 1);
+	EXPECT_TRUE(sched.tick()) << "still on the ready list after its slice";
+	EXPECT_EQ(after_park, 2);
+}
+
+namespace {
+
 struct ordering_state {
 	char id = '?';
 	int yields = 0;

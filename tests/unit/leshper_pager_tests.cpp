@@ -334,6 +334,56 @@ TEST(LeshperPagerSelection, DownMovesByAWholeGridRow) {
 	EXPECT_EQ(selected_text(s), "ff") << "one row down from index 0 is index 5";
 }
 
+namespace {
+
+struct extreme_move {
+	std::int64_t by = 0;
+	std::uint32_t axis = LESH_PAGER_BY_CANDIDATE;
+	std::int32_t status = LESH_OK;
+};
+
+int32_t extreme_move_action(lesh_editor* editor, const lesh_invocation*, void* self) {
+	extreme_move& me = *static_cast<extreme_move*>(self);
+	me.status = lesh_pager_move(editor, me.by, me.axis);
+	return me.status;
+}
+
+} // namespace
+
+TEST(LeshperPagerSelection, AnExtremeCountWrapsWithoutOverflowing) {
+	// The count is an extension's int64 and nothing bounds it. The wrap is a
+	// modulus, so the answer exists for every value - it must be reached without
+	// the sum, or the row step's product, overflowing on the way there.
+	state s = sized_state(20, 10);
+	feed what = words({"aa", "bb", "cc", "dd", "ee", "ff"});
+	ASSERT_EQ(fill(s, what), LESH_PAGER_OPENED);
+	ASSERT_EQ(grid_of(s).columns, 5);
+	press(s, tab_key);
+	ASSERT_EQ(selected_text(s), "bb");
+
+	registry& reg = context_of(s).actions();
+	extreme_move move;
+	ASSERT_EQ(lesh_action_register(&reg, "test_extreme_move", &extreme_move_action, &move),
+	          LESH_OK);
+
+	// INT64_MAX % 6 == 1: one step on from `bb`.
+	move.by = INT64_MAX;
+	context_of(s).loop().invoke(s, "test_extreme_move", invocation{});
+	EXPECT_EQ(move.status, LESH_OK);
+	EXPECT_EQ(selected_text(s), "cc");
+
+	// INT64_MIN % 6 == -2: two steps back from `cc`.
+	move.by = INT64_MIN;
+	context_of(s).loop().invoke(s, "test_extreme_move", invocation{});
+	EXPECT_EQ(selected_text(s), "aa");
+
+	// By row, five candidates a step: (INT64_MAX % 6) * 5 == 5.
+	move.by = INT64_MAX;
+	move.axis = LESH_PAGER_BY_ROW;
+	context_of(s).loop().invoke(s, "test_extreme_move", invocation{});
+	EXPECT_EQ(selected_text(s), "ff");
+}
+
 TEST(LeshperPagerSelection, MovingWithNoPagerIsHarmless) {
 	// A user who bound `pager_next` outside the pager gets nothing, not a beep
 	// and not an error.

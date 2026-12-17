@@ -653,8 +653,15 @@ layout lay_out(cluster_pool& pool, const layout_input& in) {
 		const auto rule = [&](std::uint16_t row, std::string_view head,
 		                      std::string_view tail) {
 			std::uint16_t column = put(row, left, head, frame_pen);
-			while (column < right && column < screen.columns())
-				column = put(row, column, "─", frame_pen);
+			// Until the rule stops advancing, too: under a width policy that
+			// makes `─` two columns, the last one may not fit before the edge,
+			// and `write` then answers the column it was given.
+			while (column < right && column < screen.columns()) {
+				const std::uint16_t next = put(row, column, "─", frame_pen);
+				if (next == column)
+					break;
+				column = next;
+			}
 			put(row, right, tail, frame_pen);
 		};
 		rule(widget.row, "╭", "╮");

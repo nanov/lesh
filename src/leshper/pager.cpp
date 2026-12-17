@@ -225,8 +225,11 @@ void pager_move(pager_state& pager, std::int64_t by) {
 		return;
 	}
 	// Wrapping, so Tab is a cycle. The modulus is taken twice because C++'s is
-	// signed: `-1 % 5` is -1, and the second fold is what turns it into 4.
-	std::int64_t at = static_cast<std::int64_t>(pager.selected) + by;
+	// signed: `-1 % 5` is -1, and the second fold is what turns it into 4. `by`
+	// is folded BEFORE the add: it is an extension's int64, and the sum of it and
+	// the selection is not guaranteed to exist.
+	std::int64_t at = static_cast<std::int64_t>(pager.selected % pager.candidates.size())
+	                + by % count;
 	at %= count;
 	if (at < 0)
 		at += count;

@@ -1226,6 +1226,27 @@ TEST(LeshperLayoutOverlay, ABoxWiderThanTheTerminalStartsAtZeroAndClips) {
 	EXPECT_TRUE(made.screen.cursor() == plain.screen.cursor());
 }
 
+TEST(LeshperLayoutOverlay, AClippedBoxUnderWideAmbiguousGlyphsTerminates) {
+	cluster_pool pool;
+	// The box-drawing characters are East Asian Ambiguous, so a CJK width
+	// policy makes every one of them two columns. On an odd-width terminal a
+	// clipped rule then ends one column short of the edge with a glyph that
+	// does not fit: `write` paints nothing and answers the column it was given,
+	// and the rule's loop must stop there rather than ask again forever.
+	layout_input in = sized(9, 6);
+	in.width.ambiguous = 2;
+	in.prompt = "$ ";
+	in.buffer = "mitko";
+	in.cursor = at(5);
+
+	const layout plain = lay_out(pool, in);
+	const layout made = lay_out(pool, with_overlay(in, "is the best", 0));
+	ASSERT_EQ(made.screen.rows(), 4);
+	EXPECT_EQ(glyphs_of(pool, made.screen, 1), "╭─── ");
+	EXPECT_EQ(made.cursor_row, plain.cursor_row);
+	EXPECT_EQ(made.cursor_column, plain.cursor_column);
+}
+
 TEST(LeshperLayoutOverlay, ThePagerWinsWhenBothWouldShow) {
 	cluster_pool pool;
 	pager_state pager;

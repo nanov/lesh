@@ -258,7 +258,10 @@ void scheduler::run_one_slice(fiber& f) {
 	LESH_ASSERT(_current == nullptr && "slices do not nest: park, do not recurse");
 	LESH_ASSERT(!group_parked(f._group) &&
 	            "a fiber in a parked group is not runnable: resume the group first");
-	if (f._state == fiber_state::finished)
+	// Finished and parked are both inert. A parked fiber resumed here would come
+	// back from `park` unlinked from the ready list, and `wake` - which ignores a
+	// fiber that is not parked - could never relink it.
+	if (f._state == fiber_state::finished || f._state == fiber_state::parked)
 		return;
 
 	_current = &f;
@@ -406,8 +409,8 @@ std::size_t scheduler::resume_group(std::uint8_t group) {
 	LESH_ASSERT(group < group_count && "up to 8 groups: the park set is one byte");
 	_parked_groups = static_cast<std::uint8_t>(_parked_groups & ~group_mask_of(group));
 
-	// Front to back, so each `wake` below stamps a larger arrival than the last
-	// and the next tick's sort hands out slices in exactly this order. Everything
+	// Front to back, so each `wake` below appends behind the last at the ready
+	// list's tail and the next tick hands out slices in exactly this order. Everything
 	// belonging to another group keeps its place in the queue, and its relative
 	// order, for its own resume.
 	std::size_t replayed = 0;

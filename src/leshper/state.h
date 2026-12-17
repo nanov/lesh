@@ -735,9 +735,9 @@ struct state {
 	//
 	// N-3 replays a RECORDED EVENT SEQUENCE against a fresh state and demands an
 	// equal state at the end. Decorations are not in that sequence: they are what
-	// a reactor computed, off this thread, against a snapshot - a worker's, or
-	// the shell thread's (ADR-0009) - and whether the answer had come back by the
-	// time the last recorded event was consumed is a matter of scheduling. Two
+	// a reactor computed, on its own fiber, against a snapshot - and whether the
+	// answer had come back by the time the last recorded event was consumed is a
+	// matter of scheduling. Two
 	// runs of the same recording can differ in `marks` while agreeing on every
 	// byte the user typed and every byte the buffer holds, so comparing them
 	// would make N-3's guarantee a race. Worse, the answers themselves are a

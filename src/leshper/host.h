@@ -24,8 +24,8 @@
 // `completion_candidates` is droppable on it, even though today the round trip
 // is inside one turn and the generation provably cannot have moved.
 //
-// TWO THREADS, AND THEY ASK DIFFERENT QUESTIONS. `classify_command` is asked
-// from a WORKER - it is `lesh_request_command_kind`'s answer and the highlighter
+// TWO CALLERS, AND THEY ASK DIFFERENT QUESTIONS. `classify_command` is asked
+// from a REACTOR - it is `lesh_request_command_kind`'s answer and the highlighter
 // is the caller (F-22 put the `$PATH` sweep off the keystroke path on purpose).
 // `carry_out` is asked from the LOOP, inside an action, because `lesh_complete`
 // answers a count the same call reads back. An implementation therefore has to
