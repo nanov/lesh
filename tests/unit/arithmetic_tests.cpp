@@ -353,3 +353,38 @@ TEST_F(ArithmeticTest, OverflowInASkippedOperandIsNotReported) {
 	EXPECT_EQ(eval("0 && (x = 99999999999999999999)"), 0);
 	EXPECT_FALSE(vars.assigned("x")) << "a skipped operand still writes nothing";
 }
+
+// #271 B-3. The evaluator recurses on parentheses, on unary operators, on the
+// right of an assignment and on the false branch of `?:` - and nothing bounded
+// any of it. The lexer's own 256-paren limit only sees what is WRITTEN in
+// `$(( ))`; parentheses that arrive through a variable reach the evaluator
+// unchecked, so `$(( $p 1 $q ))` with 10,000 of each took the shell down with
+// SIGSEGV. Every one of these must fail with a diagnostic instead.
+TEST_F(ArithmeticTest, NestingTooDeepFailsInsteadOfOverflowingTheStack) {
+	const auto deep = [this](std::string_view what) {
+		const auto r = evaluate(what, vars);
+		EXPECT_FALSE(r.ok);
+		EXPECT_STREQ(r.error, "nested too deeply");
+	};
+	deep(std::string(10'000, '(') + "1" + std::string(10'000, ')'));
+	deep(std::string(200'000, '-') + "1");
+	deep(std::string(200'000, '!') + "1");
+	std::string chain;
+	for (int i = 0; i < 200'000; ++i)
+		chain += "a=";
+	deep(chain + "1");
+	std::string ternary;
+	for (int i = 0; i < 100'000; ++i)
+		ternary += "0?1:";
+	deep(ternary + "1");
+}
+
+TEST_F(ArithmeticTest, OrdinaryNestingIsWellInsideTheLimit) {
+	// What a person writes nests a handful deep; generated code a few hundred.
+	EXPECT_EQ(eval(std::string(400, '(') + "7" + std::string(400, ')')), 7) << "each takes two levels";
+	EXPECT_EQ(eval(std::string(500, '-') + "7"), 7);
+	std::string ternary;
+	for (int i = 0; i < 500; ++i)
+		ternary += "0?1:";
+	EXPECT_EQ(eval(ternary + "7"), 7);
+}

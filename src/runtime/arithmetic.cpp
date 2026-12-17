@@ -135,6 +135,8 @@ private:
 	// the class: the text is still read, nothing it describes is done.
 	bool _live = true;
 	const char* _error = nullptr;
+	// How many of the recursive productions are open. See kMaxNesting.
+	int _depth = 0;
 	// The first name read that the caller had never set. Only the first, because
 	// that is the one `set -u` reports and the evaluation stops mattering after it.
 	std::string_view _unset_name;
@@ -168,6 +170,41 @@ private:
 		fail("division by zero");
 		return true;
 	}
+
+	// BOUNDED RECURSION (#271 B-3). The evaluator is recursive descent, so nesting
+	// in the expression is nesting on the C++ stack, and four productions recurse
+	// on their own input: a parenthesis, a unary operator, the right of an
+	// assignment and the false branch of `?:`. The lexer's 256-paren limit sees only
+	// what is WRITTEN between `$((` and `))`; `$(( $p 1 $q ))` hands the evaluator
+	// whatever the variables hold, and 10,000 parentheses that way, or a
+	// 200,000-long `-` chain, took the shell down with SIGSEGV.
+	//
+	// Each of the four takes one level, and a parenthesis takes two - its
+	// assignment and its unary - so 1,024 levels is 512 parentheses. Measured per
+	// level, release / debug: a parenthesis 495 / 3,358 bytes (half of the fifteen
+	// precedence frames from the comma down to the primary), an assignment 128 /
+	// 1,408, `?:` 96 / 549, a unary 48 / 480. The worst case is 0.5 MB in release
+	// and 3.4 MB under ASan, against the smallest stack this runs on: the 8 MB main
+	// stack of `lesh -c` (the execution fiber is 8 MB, 16 under ASan) - which is
+	// also holding whatever function calls led here. bash refuses at 1,024
+	// recursion levels too.
+	static constexpr int kMaxNesting = 1024;
+
+	// One level of a recursive production, refused past kMaxNesting. A counter and
+	// a compare, which is all the guard may cost: the evaluator is on the path of
+	// every `$(( ))`.
+	struct nesting {
+		evaluator& e;
+		bool too_deep;
+		explicit nesting(evaluator& owner) noexcept
+			: e(owner), too_deep(++owner._depth > kMaxNesting) {
+			if (too_deep)
+				e.fail("nested too deeply");
+		}
+		~nesting() { --e._depth; }
+		nesting(const nesting&) = delete;
+		nesting& operator=(const nesting&) = delete;
+	};
 
 	void skip_blanks() noexcept {
 		while (_at < _text.size() && (_text[_at] == ' ' || _text[_at] == '\t' ||
@@ -208,6 +245,9 @@ private:
 	}
 
 	int64_t parse_assignment() noexcept {
+		const nesting level{*this};
+		if (level.too_deep)
+			return 0;
 		// An assignment needs a NAME on the left, so look ahead rather than
 		// parsing a full expression and trying to undo it.
 		const size_t save = _at;
@@ -291,6 +331,9 @@ private:
 		}
 		if (condition != 0)
 			_live = false;
+		const nesting level{*this};
+		if (level.too_deep)
+			return 0;
 		const int64_t when_false = parse_conditional();
 		_live = live;
 		return condition != 0 ? when_true : when_false;
@@ -405,6 +448,9 @@ private:
 		}
 	}
 	int64_t parse_unary() noexcept {
+		const nesting level{*this};
+		if (level.too_deep)
+			return 0;
 		skip_blanks();
 		if (consume("!")) return parse_unary() == 0 ? 1 : 0;
 		if (consume("~")) return ~parse_unary();
