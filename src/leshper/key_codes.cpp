@@ -364,4 +364,35 @@ int32_t lesh_style_check(const char* spec, size_t spec_len) {
 	           : LESH_ERR_INVAL;
 }
 
+namespace {
+
+uint32_t encode_color(const lesh::leshper::color& c) noexcept {
+	using lesh::leshper::color_kind;
+	switch (c.kind) {
+	case color_kind::indexed:
+		return LESH_COLOR_INDEXED | c.index;
+	case color_kind::truecolor:
+		return LESH_COLOR_RGB | (uint32_t{c.r} << 16) | (uint32_t{c.g} << 8) | c.b;
+	default:
+		return LESH_COLOR_DEFAULT;
+	}
+}
+
+} // namespace
+
+int32_t lesh_style_parse(const char* spec, size_t spec_len, uint32_t* fg_out, uint32_t* bg_out,
+                         uint32_t* attrs_out) {
+	if ((spec == nullptr && spec_len != 0) || fg_out == nullptr || bg_out == nullptr
+	    || attrs_out == nullptr)
+		return LESH_ERR_INVAL;
+	const auto parsed =
+		lesh::leshper::parse_style(std::string_view{spec == nullptr ? "" : spec, spec_len});
+	if (!parsed.ok)
+		return LESH_ERR_INVAL;
+	*fg_out = encode_color(parsed.value.fg);
+	*bg_out = encode_color(parsed.value.bg);
+	*attrs_out = static_cast<uint32_t>(parsed.value.attrs);
+	return LESH_OK;
+}
+
 } // extern "C"

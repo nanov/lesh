@@ -27,6 +27,7 @@
 #include "substrate/char_utils.h"
 
 #include <algorithm>
+#include <unistd.h>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -296,16 +297,16 @@ protected:
 // Construction
 // ---------------------------------------------------------------------------
 
-// The seven built-ins go in through `register_module` and by no other route -
+// The eight built-ins go in through `register_module` and by no other route -
 // A-11's no-side-door rule, one layer up from the ABI. A user module replacing
 // `path` replaces the one a template resolves, because there is only ever one
 // table and one lookup.
 //
-// SEVEN AND NOT EIGHT (#163): `git` is leshnici's, not a built-in, and arrives
+// EIGHT AND NOT NINE (#163; `char` joined in #260): `git` is leshnici's, not a built-in, and arrives
 // through this same door when the wiring site calls `install_prompt_modules`.
 // An engine built by anybody else does not have it, and a template naming it is
 // refused as an unknown module rather than special-cased anywhere.
-engine::engine() {
+engine::engine() : _privileged(::geteuid() == 0) {
 	for (const builtin_module& one : kBuiltinModules)
 		register_module(one.name, one.which);
 
@@ -687,6 +688,127 @@ bool engine::set_template(surface_id which, std::string_view text, std::string& 
 	return true;
 }
 
+namespace {
+
+color decode_color(std::uint32_t value) noexcept {
+	if ((value & LESH_COLOR_RGB) != 0)
+		return color::of_rgb(static_cast<std::uint8_t>(value >> 16), static_cast<std::uint8_t>(value >> 8),
+		                     static_cast<std::uint8_t>(value));
+	if ((value & LESH_COLOR_INDEXED) != 0)
+		return color::of_index(static_cast<std::uint8_t>(value));
+	return color::of_default();
+}
+
+std::string_view counted(const char* data, std::size_t length) noexcept {
+	return data == nullptr || length == 0 ? std::string_view{} : std::string_view{data, length};
+}
+
+} // namespace
+
+// THE TYPED DOOR (#260): `build_placements` with the pen already a value and
+// the strings counted. Nothing here parses a style; a module's type slot is
+// still the module's own grammar, as it is from a template.
+std::int32_t engine::build_segments(builder& build, const lesh_prompt_segment* items,
+                                    std::size_t count, std::string& error_out) {
+	for (std::size_t i = 0; i < count; ++i) {
+		const lesh_prompt_segment& item = items[i];
+		const bool has_children = item.children != nullptr && item.child_count != 0;
+		const bool has_module = item.module != nullptr && item.module[0] != '\0';
+		if (!has_module) {
+			if (!has_children)
+				return LESH_ERR_INVAL;
+			build.on_open_group();
+			if (const std::int32_t nested = build_segments(build, item.children, item.child_count, error_out);
+			    nested != LESH_OK)
+				return nested;
+			build.on_close_group();
+			continue;
+		}
+		if (item.children != nullptr)
+			return LESH_ERR_INVAL;
+
+		const std::string_view name{item.module};
+		const bool literal_keyword = name == kLiteralPlacement;
+		const module* core = nullptr;
+		if (!literal_keyword) {
+			core = build.resolve(name);
+			if (core == nullptr) {
+				error_out = "unknown module '" + std::string{name} + "'";
+				return 1;
+			}
+		}
+		style pen{};
+		pen.fg = decode_color(item.pen.fg);
+		pen.bg = decode_color(item.pen.bg);
+		pen.attrs = static_cast<attribute>(item.pen.attrs & 0x7F);
+
+		const std::string_view type = counted(item.type, item.type_len);
+		params_blob params;
+		if (core != nullptr) {
+			parse_error why;
+			if (!core->parse(type, params, why)) {
+				error_out = std::string{name} + ": bad type '" + std::string{type} + "'"
+				            + std::string{why.what};
+				return 1;
+			}
+		} else if (!type.empty()) {
+			error_out = "literal takes no type";
+			return 1;
+		}
+		const std::string_view prefix = counted(item.prefix, item.prefix_len);
+		const std::string_view postfix = counted(item.postfix, item.postfix_len);
+		if (literal_keyword && prefix.empty() && postfix.empty()) {
+			error_out = "literal needs text";
+			return 1;
+		}
+		build.on_placement(core, params, pen, prefix, postfix);
+	}
+	return LESH_OK;
+}
+
+std::int32_t engine::set_surfaces(std::span<const lesh_prompt_surface_spec> specs,
+                                  std::size_t& failed_out, std::string& error_out) {
+	// Config time: one builder per spec, kept until every one has compiled.
+	std::vector<builder> built(specs.size());
+	std::vector<surface_id> targets(specs.size());
+	for (std::size_t i = 0; i < specs.size(); ++i) {
+		const lesh_prompt_surface_spec& spec = specs[i];
+		failed_out = i;
+		if (!surface_of(spec.surface, targets[i]))
+			return LESH_ERR_INVAL;
+		builder& build = built[i];
+		build.owner = this;
+		if (spec.text != nullptr) {
+			const std::string_view text{spec.text, spec.text_len};
+			build.arena.reserve(text.size());
+			const template_check checked = scan_template(text, build);
+			if (!checked.ok) {
+				error_out = describe_template_error(checked);
+				return 1;
+			}
+			continue;
+		}
+		if (spec.segment_count != 0 && spec.segments == nullptr)
+			return LESH_ERR_INVAL;
+		build.program.reserve(spec.segment_count);
+		if (const std::int32_t rc = build_segments(build, spec.segments, spec.segment_count, error_out);
+		    rc != LESH_OK)
+			return rc;
+	}
+	for (std::size_t i = 0; i < specs.size(); ++i) {
+		surface& target = at(targets[i]);
+		adopt(target, std::move(built[i].program), std::move(built[i].arena));
+		// A typed surface has no template string - `template_text`'s rule.
+		if (specs[i].text != nullptr)
+			target.text.assign(specs[i].text, specs[i].text_len);
+		else
+			target.text.clear();
+	}
+	if (!specs.empty())
+		_configured = true;
+	return LESH_OK;
+}
+
 std::string_view engine::template_text(surface_id which) const {
 	return at(which).text;
 }
@@ -861,13 +983,18 @@ void engine::render_surface(surface& target, const state& facts) {
 	rebuild(target);
 }
 
-void engine::render_full(const state& facts) {
+void engine::render_full(const state& given) {
+	// THE ONE FACT THE ENGINE SUPPLIES ITSELF (#260): read once, at construction.
+	state facts = given;
+	facts.privileged = _privileged;
 	_memo_used = 0;
 	for (surface& target : _surfaces)
 		render_surface(target, facts);
 }
 
-bool engine::render_tick(const state& facts) {
+bool engine::render_tick(const state& given) {
+	state facts = given;
+	facts.privileged = _privileged;
 	_memo_used = 0;
 	bool anything_moved = false;
 
@@ -1105,6 +1232,29 @@ std::int32_t lesh_prompt_set(lesh_registry* registry, std::uint32_t surface, con
 	// status 1 is what a caller sees once the message has actually been handed over
 	// - TOOSMALL can only happen on this path, so the two together are "refused,
 	// ask again with room".
+	const std::int32_t copied = copy_out(message, error_out, error_capacity, error_length_out);
+	return copied == LESH_OK ? 1 : copied;
+}
+
+std::int32_t lesh_prompt_set_surfaces(lesh_registry* registry,
+                                      const lesh_prompt_surface_spec* specs, std::size_t count,
+                                      std::size_t* failed_out, char* error_out,
+                                      std::size_t error_capacity, std::size_t* error_length_out) {
+	if (registry == nullptr || failed_out == nullptr || error_length_out == nullptr)
+		return LESH_ERR_INVAL;
+	engine* which = engine_of(registry);
+	if (which == nullptr)
+		return LESH_ERR_NOTFOUND;
+	*error_length_out = 0;
+	if (count == 0)
+		return LESH_OK;
+	if (specs == nullptr)
+		return LESH_ERR_INVAL;
+	std::string message;
+	const std::int32_t rc =
+		which->set_surfaces(std::span<const lesh_prompt_surface_spec>{specs, count}, *failed_out, message);
+	if (rc != 1)
+		return rc;
 	const std::int32_t copied = copy_out(message, error_out, error_capacity, error_length_out);
 	return copied == LESH_OK ? 1 : copied;
 }

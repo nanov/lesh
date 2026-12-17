@@ -28,6 +28,7 @@
 #include "ui/prompt/module_env.h"
 #include "ui/prompt/module_jobs.h"
 #include "ui/prompt/module_mode.h"
+#include "ui/prompt/module_char.h"
 #include "ui/prompt/module_path.h"
 #include "ui/prompt/module_status.h"
 #include "ui/prompt/module_time.h"
@@ -50,12 +51,13 @@ struct builtin_module {
 	const module* which;
 };
 
-// The seven `engine()` registers, as a compile-time table. It is a SECOND
+// The eight `engine()` registers (`char` since #260), as a compile-time table. It is a SECOND
 // statement of the constructor's list, and deliberately so: the constructor is
 // the live registry, this is what a template compiled inside a `static_assert`
 // is allowed to assume, and a `constexpr` walk cannot consult a `std::map`. The
 // two agreeing is asserted at runtime (`TheValidatorsBuiltInTableIsTheRegistrys`).
 inline constexpr builtin_module kBuiltinModules[] = {
+	{"char", &kModuleChar},
 	{"duration", &kModuleDuration},
 	{"env", &kModuleEnv},
 	{"jobs", &kModuleJobs},

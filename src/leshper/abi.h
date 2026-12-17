@@ -1174,6 +1174,29 @@ int32_t lesh_keymap_bind(lesh_registry* registry, const uint32_t* keymaps, const
  * `#89dceb`, `#fff+#333`, the empty spec), LESH_ERR_INVAL when not. Pure. */
 int32_t lesh_style_check(const char* spec, size_t spec_len);
 
+/* A COLOUR AS ONE INTEGER (#260): zero is the terminal's default,
+ * LESH_COLOR_INDEXED | n the 256-colour palette's entry n (the first sixteen
+ * are the named colours), LESH_COLOR_RGB | 0xRRGGBB a truecolour. */
+#define LESH_COLOR_DEFAULT 0u
+#define LESH_COLOR_INDEXED 0x100u
+#define LESH_COLOR_RGB 0x1000000u
+
+/* The attribute bits a style carries. */
+#define LESH_ATTR_BOLD 0x01u
+#define LESH_ATTR_DIM 0x02u
+#define LESH_ATTR_ITALIC 0x04u
+#define LESH_ATTR_UNDERLINE 0x08u
+#define LESH_ATTR_UNDERCURL 0x10u
+#define LESH_ATTR_STRIKETHROUGH 0x20u
+#define LESH_ATTR_REVERSE 0x40u
+
+/* `spec` parsed by `lesh_style_check`'s grammar into the three integers a
+ * typed style is (#260): `*fg_out` and `*bg_out` as LESH_COLOR_* values,
+ * `*attrs_out` as LESH_ATTR_* bits. LESH_ERR_INVAL when it does not parse,
+ * with nothing written. Pure. */
+int32_t lesh_style_parse(const char* spec, size_t spec_len, uint32_t* fg_out, uint32_t* bg_out,
+                         uint32_t* attrs_out);
+
 /* ------------------------------------------------------------------------- */
 /* The prompt: `ui/prompt/abi.h` (#170)                                       */
 /*                                                                            */

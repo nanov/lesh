@@ -372,6 +372,67 @@ int32_t lesh_prompt_set(lesh_registry* registry, uint32_t surface,
                         const char* text, size_t length,
                         char* error_out, size_t error_capacity, size_t* error_length_out);
 
+/* A TYPED PEN (#260): the style a segment paints in, as the three integers
+ * `lesh_style_parse` answers - colours as LESH_COLOR_* values, attributes as
+ * LESH_ATTR_* bits (both in `leshper/abi.h`). All zero is unstyled. No string
+ * is parsed for it. Frozen at birth. */
+typedef struct lesh_prompt_pen {
+	uint32_t fg;
+	uint32_t bg;
+	uint32_t attrs;
+} lesh_prompt_pen;
+
+/* ONE SEGMENT OF A TYPED PROMPT (#260) - `lesh_prompt_placement`'s shapes with
+ * a typed pen and counted strings:
+ *
+ *   MODULE  `module` names a module, or the keyword "literal", whose text is
+ *           `prefix` (and `postfix`). `type`, `prefix` and `postfix` are the
+ *           placement's slots; a length of zero is an empty slot.
+ *   GROUP   `module` NULL or "", `children` a non-empty array: shown only when
+ *           one of its children is, as `(…)` in a template. Nests.
+ *
+ * Built into the engine through the same builder a template's text reaches, so
+ * the program is the one `lesh_prompt_set` would build for the same prompt.
+ * Frozen at birth. */
+typedef struct lesh_prompt_segment {
+	const char* module;
+	lesh_prompt_pen pen;
+	const char* type;
+	size_t type_len;
+	const char* prefix;
+	size_t prefix_len;
+	const char* postfix;
+	size_t postfix_len;
+	const struct lesh_prompt_segment* children;
+	size_t child_count;
+} lesh_prompt_segment;
+
+/* What one surface is set from: a TEMPLATE when `text` is not NULL (the
+ * `prompt` builtin's language, `text_len` bytes), else the `segment_count`
+ * typed segments at `segments` (zero clears the surface). Frozen at birth. */
+typedef struct lesh_prompt_surface_spec {
+	uint32_t surface;
+	const char* text;
+	size_t text_len;
+	const lesh_prompt_segment* segments;
+	size_t segment_count;
+} lesh_prompt_surface_spec;
+
+/* SEVERAL SURFACES, ONE CALL, ATOMIC (#260): every spec is compiled before any
+ * surface is touched, and one that is refused changes NOTHING, the other
+ * surfaces included. A surface named twice takes the later spec.
+ *
+ * On a refusal (1, or LESH_ERR_TOOSMALL for a sentence that did not fit)
+ * `*failed_out` is the index of the first spec refused and `error_out` one
+ * human sentence ("unknown module 'gti'", a template's byte-offset sentence),
+ * under `lesh_prompt_set`'s convention. LESH_ERR_INVAL for a malformed call or
+ * a structural error (a segment with neither module nor children, or both).
+ * `failed_out` and `error_length_out` may not be NULL; `count == 0` sets
+ * nothing. */
+int32_t lesh_prompt_set_surfaces(lesh_registry* registry, const lesh_prompt_surface_spec* specs,
+                                 size_t count, size_t* failed_out, char* error_out,
+                                 size_t error_capacity, size_t* error_length_out);
+
 /* The SOURCE the surface was last set from, copied out - the template text
  * itself, never a rendering of it and never a walk of the elements back into a
  * spelling.

@@ -109,6 +109,12 @@ struct state {
 	// gives up, so prompt-appearance time never depends on an NFS mount.
 	std::uint32_t fs_budget_ms = 50;
 
+	// Whether the shell runs with an effective uid of 0 - the `char` module's
+	// one fact (#260). The ENGINE sets it, from the `geteuid()` it read once
+	// when it was built (`engine::set_privileged` overrides it for tests); a
+	// caller's value is replaced, so no render makes the syscall.
+	bool privileged = false;
+
 	// Variable lookup, as a function pointer rather than a `std::function`: this
 	// struct has to stay a literal type. Null is "no variables reachable", which
 	// `env` reports as `omitted` rather than as an error.
