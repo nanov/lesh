@@ -377,13 +377,17 @@ protected:
 	lesh::buffer_pool pool{1024 * 64};
 	shell_state state;
 
+	bool unset_is_error = false;
+	bool fatal = false;  // the last expand's expander::fatal_error()
+
 	strings expand(std::string_view src, bool zsh) {
 		const tree t = parse(pool, src);
 		const node_index cmd = t.child_of(t[t.root()], 0);
-		expander ex{pool, state, nullptr, true, nullptr, nullptr, false, zsh};
+		expander ex{pool, state, nullptr, true, &state, &state, unset_is_error, zsh};
 		lesh::arena_array<std::string_view> fields{pool, 8};
 		for (uint32_t i = 0; i < t[cmd].children_count; ++i)
 			std::ignore = ex.expand_word(t, t.child_of(t[cmd], i), fields);
+		fatal = ex.fatal_error();
 		strings out;
 		for (const auto& f : fields)
 			out.emplace_back(f);
@@ -430,4 +434,122 @@ TEST_F(ExpanderArray, TheColonTestIsAbsentWhenTheJoinIsEmpty) {
 	set("two", {"", ""});
 	EXPECT_EQ(expand("echo ${e:-x} ${e:+y}", false), (strings{"echo", "x"}));
 	EXPECT_EQ(expand("echo \"${two:-x}\"", false), (strings{"echo", " "}));
+}
+
+TEST_F(ExpanderArray, AnElementIndexIsOneBasedAndOutsideIsUnset) {
+	set("f", {"a", "b", "c"});
+	EXPECT_EQ(expand("echo $f[1] $f[-1] ${f[2]} x$f[0]x ${f[9]-d}", false),
+	          (strings{"echo", "a", "c", "b", "xx", "d"}));
+}
+
+TEST_F(ExpanderArray, ARangeClampsAndRunsForwardOnly) {
+	set("f", {"a", "b", "c", "d", "e"});
+	EXPECT_EQ(expand("echo $f[2,3] $f[0,1] $f[4,99] x$f[4,2]x", false),
+	          (strings{"echo", "b", "c", "a", "d", "e", "xx"}));
+	EXPECT_EQ(expand("echo ${#f[2,4]} \"${f[2,3]}\"", false), (strings{"echo", "3", "b c"}));
+}
+
+TEST_F(ExpanderArray, AScalarSelectsCharactersAndStaysSet) {
+	ASSERT_TRUE(state.set("s", "h\xc3\xa9llo"));
+	EXPECT_EQ(expand("echo ${s[2]} ${s[2,4]} ${s[-1]} ${s[9]-unset}x", false),
+	          (strings{"echo", "\xc3\xa9", "\xc3\xa9ll", "o", "x"}));
+}
+
+TEST_F(ExpanderArray, SubscriptsChainLeftToRight) {
+	set("f", {"abcd", "wxyz"});
+	ASSERT_TRUE(state.set("i", "2"));
+	EXPECT_EQ(expand("echo ${f[i][2,3]} ${f[1,2][2]} ${f[-1][-1]}", false),
+	          (strings{"echo", "xy", "wxyz", "z"}));
+}
+
+TEST_F(ExpanderArray, WithoutTheOptionAnUnbracedSubscriptBindsOnlyToAnArray) {
+	ASSERT_TRUE(state.set("s", "xyz"));
+	set("f", {"a", "b"});
+	EXPECT_EQ(expand("echo $s[1] $#s $nosuch[1] $f[2] $#f", false),
+	          (strings{"echo", "xyz[1]", "0s", "[1]", "b", "2"}));
+}
+
+TEST_F(ExpanderArray, WithTheOptionAnUnbracedSubscriptBindsToAnything) {
+	ASSERT_TRUE(state.set("s", "xyz"));
+	EXPECT_EQ(expand("echo $s[1] $#s x$nosuch[1]x $#nosuch", true),
+	          (strings{"echo", "x", "3", "xx", "0"}));
+}
+
+TEST_F(ExpanderArray, OnlyOneUnbracedSubscriptBinds) {
+	set("f", {"abcd"});
+	EXPECT_EQ(expand("echo $f[1][2]", false), (strings{"echo", "abcd[2]"}));
+}
+
+TEST_F(ExpanderArray, WithTheOptionAnElementIsOneField) {
+	set("f", {"a b", "", "c*"});
+	EXPECT_EQ(expand("echo $f[1] $f[2] $f[3]", true), (strings{"echo", "a b", "c*"}));
+	EXPECT_EQ(expand("echo $f[1] $f[2]", false), (strings{"echo", "a", "b"}));
+}
+
+TEST_F(ExpanderArray, AtAsksForFieldsInsideQuotes) {
+	set("f", {"a", "", "c"});
+	EXPECT_EQ(expand("echo \"$f[@]\" \"${f[*]}\"", false), (strings{"echo", "a", "", "c", "a  c"}));
+	EXPECT_EQ(expand("echo x\"${f[@][1,2]}\"y", false), (strings{"echo", "xa", "y"}));
+}
+
+TEST_F(ExpanderArray, SetUNamesTheSelectionAsWritten) {
+	set("f", {"a"});
+	unset_is_error = true;
+	testing::internal::CaptureStderr();
+	(void)expand("echo $f[5]", false);
+	const std::string err = testing::internal::GetCapturedStderr();
+	EXPECT_TRUE(fatal);
+	EXPECT_NE(err.find("f[5]: parameter not set"), std::string::npos) << err;
+}
+
+TEST_F(ExpanderArray, ASubscriptThatRewritesTheArrayIsReadAfterIt) {
+	// The view discipline of D2, which only ASan can fail: the subscript makes
+	// `f` a scalar and frees its slot, and the name is read after - so what is
+	// selected is the scalar's character, not a dangling element.
+	set("f", {"a", "b", "c"});
+	EXPECT_EQ(expand("echo ${f[$((f=7))]}x", false), (strings{"echo", "x"}));
+	EXPECT_FALSE(state.is_array("f"));
+	set("g", {"a", "b", "c"});
+	set("h", {"p", "q"});
+	EXPECT_EQ(expand("echo ${g[$((h=2))]}", false), (strings{"echo", "b"}));
+}
+
+TEST_F(ExpanderArray, AWholeArrayPatternOperatorIsRefused) {
+	set("f", {"abc"});
+	testing::internal::CaptureStderr();
+	(void)expand("echo ${f#a}", false);
+	(void)testing::internal::GetCapturedStderr();
+	EXPECT_TRUE(fatal);
+	EXPECT_EQ(expand("echo ${f[1]#a}", false), (strings{"echo", "bc"}));
+}
+
+TEST_F(ExpanderArray, AnAbsentDefaultCannotAssignThroughASubscript) {
+	set("f", {"a"});
+	testing::internal::CaptureStderr();
+	(void)expand("echo ${f[3]=x}", false);
+	(void)testing::internal::GetCapturedStderr();
+	EXPECT_TRUE(fatal);
+	EXPECT_EQ(state.array_length("f"), 1u);
+}
+
+// --- subscript_end -------------------------------------------------------------
+
+TEST(LexerSubscript, FindsTheMatchingBracket) {
+	EXPECT_EQ(subscript_end("f[1]", 1, false), 4u);
+	EXPECT_EQ(subscript_end("f[a[1]]x", 1, false), 7u);
+	EXPECT_EQ(subscript_end("f[1][2]", 1, false), 4u);
+}
+
+TEST(LexerSubscript, StepsOverQuotesAndExpansions) {
+	EXPECT_EQ(subscript_end("f[$(echo ])]", 1, false), 12u);
+	EXPECT_EQ(subscript_end("f[${x-]}]", 1, false), 9u);
+	EXPECT_EQ(subscript_end("f[']']", 1, false), 6u);
+	EXPECT_EQ(subscript_end("f[\\]]", 1, false), 5u);
+}
+
+TEST(LexerSubscript, AnUnclosedBracketIsNoSubscript) {
+	EXPECT_EQ(subscript_end("f[1", 1, false), 1u);
+	EXPECT_EQ(subscript_end("f[$(]", 1, false), 1u);
+	EXPECT_EQ(subscript_end("f", 1, false), 1u);
+	EXPECT_EQ(subscript_end("f1]", 1, false), 1u);
 }

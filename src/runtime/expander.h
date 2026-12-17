@@ -523,6 +523,32 @@ private:
 	// being made. Unquoted, a field each - split and globbed as `$@`'s are, or
 	// under `set -o zsh` exactly one field each with the empty ones dropped.
 	// Returns false for "$f[@]" with no elements, which is no content at all.
+	//
+	// What a run of subscripts selects (#283): nothing (`found` false), one
+	// scalar, or elements [first, last) of an Array. `from_array` says the value
+	// came out of an Array, which `set -o zsh` reads as one field unquoted.
+	struct selection {
+		std::string_view scalar;
+		array_view elements;
+		uint32_t first = 0;
+		uint32_t last = 0;
+		bool found = false;
+		bool is_array = false;
+		bool as_fields = false;
+		bool from_array = false;
+	};
+	// `subscripts` is one or more `[...]` groups after `name`. Every group is
+	// evaluated before the name is read, since a subscript may assign to it.
+	// Whether `name` holds an Array: the test an unbraced subscript makes
+	// without `set -o zsh`, paid only when a `[` follows the name.
+	[[nodiscard]] bool names_an_array(std::string_view name) const noexcept {
+		parameter_value v;
+		return _params.lookup_value(name, v) && v.is_array;
+	}
+	[[nodiscard]] expansion_status select_subscripts(std::string_view name,
+	                                                 std::string_view subscripts,
+	                                                 bool inside_double_quotes,
+	                                                 selection& out) noexcept;
 	bool emit_elements(array_view elements, uint32_t first, uint32_t last, bool as_fields,
 	                   expand_context ctx, arena_array<std::string_view>& out) noexcept;
 	std::string_view int_to_scratch(int value) noexcept;

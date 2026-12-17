@@ -2208,4 +2208,27 @@ TEST_F(AllocationTest, AnArrayAssignmentCommandIsArenaOnly) {
 	EXPECT_EQ(state.array_length("f"), 3u);
 }
 
+TEST_F(AllocationTest, ExpandingAnArrayNeverFallsBackToTheHeap) {
+	runtime::shell_state state;
+	const std::string_view elements[] = {"one", "t\xc3\xa9o", "three", "four"};
+	ASSERT_TRUE(state.set_array("f", elements));
+	for (const char* src : {"echo $f", "echo \"$f[@]\"", "echo ${f[2]}", "echo ${f[2][1,2]}",
+	                        "echo $#f", "echo $f[2,3]", "echo \"$f\""}) {
+		for (const bool zsh : {false, true}) {
+			buffer_pool fresh{BUFFER_POOL_SIZE};
+			const syntax::tree t = syntax::parse(fresh, src);
+			const syntax::node_index cmd = t.child_of(t[t.root()], 0);
+			metrics::allocations().reset();
+			runtime::expander ex{fresh, state, nullptr, true, &state, &state, false, zsh};
+			arena_array<std::string_view> fields{fresh, 8};
+			const size_t counted = mallocs_during([&] {
+				for (uint32_t i = 0; i < t[cmd].children_count; ++i)
+					std::ignore = ex.expand_word(t, t.child_of(t[cmd], i), fields);
+			});
+			EXPECT_EQ(heap(), 0u) << "expanding \"" << src << "\" fell back to malloc";
+			EXPECT_EQ(counted, 0u) << "expanding \"" << src << "\" reached malloc";
+		}
+	}
+}
+
 #endif

@@ -160,7 +160,21 @@ struct parsed_parameter {
 	bool colon = false;  // the colon variants also treat empty as unset
 	bool has_length = false;
 	replace_kind kind = replace_kind::first;
+	std::string_view subscripts;  // `[...]` groups after the name (#283), or empty
 };
+
+// One past a run of `[...]` groups starting at `at`, or npos when a bracket
+// there does not close. `at` itself when there is no group (#283).
+size_t subscript_run(std::string_view text, size_t at, bool inside_double_quotes) noexcept {
+	while (at < text.size() && text[at] == '[') {
+		const uint32_t close =
+			syntax::subscript_end(text, static_cast<uint32_t>(at), inside_double_quotes);
+		if (close == at)
+			return std::string_view::npos;
+		at = close;
+	}
+	return at;
+}
 
 // How many bytes of `body` are the parameter's NAME: a variable name, a run of
 // digits, or one special parameter. Zero when it starts with none of them.
@@ -322,6 +336,19 @@ parsed_parameter parse_parameter(std::string_view body) noexcept {
 		out.name = body.substr(1);
 		return out;
 	}
+	if (body[0] == '#' && body.size() > 1) [[unlikely]] {
+		// `${#f[2]}`, `${#f[1,2]}`: the length of a selection (#283). The name
+		// and its subscripts are the whole rest of the body, or this is not it.
+		const std::string_view rest = body.substr(1);
+		const size_t n = parameter_name_length(rest);
+		if (n > 0 && n < rest.size() && rest[n] == '[' && is_assignable_name(rest.substr(0, n)) &&
+		    subscript_run(rest, n, false) == rest.size()) {
+			out.op = param_op::length;
+			out.name = rest.substr(0, n);
+			out.subscripts = rest.substr(n);
+			return out;
+		}
+	}
 
 	// The operator starts right after the NAME, read by the name's own grammar.
 	// `#` is itself a parameter name and every operator character can follow it:
@@ -338,6 +365,19 @@ parsed_parameter parse_parameter(std::string_view body) noexcept {
 	out.name = body.substr(0, at);
 	if (at >= body.size())
 		return out;
+
+	if (body[at] == '[') [[unlikely]] {
+		// Subscripts (#283), on a variable only: `${1[1]}` is not one.
+		const size_t end = subscript_run(body, at, false);
+		if (end == std::string_view::npos || !is_assignable_name(out.name)) {
+			out.op = param_op::invalid;
+			return out;
+		}
+		out.subscripts = body.substr(at, end - at);
+		at = end;
+		if (at >= body.size())
+			return out;
+	}
 
 	if (body[at] == '/') {
 		parse_replacement(body.substr(at + 1), false, out);
@@ -895,6 +935,145 @@ bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last,
 		append_split(e, out);
 	}
 	return true;
+}
+
+// The selection model of #283. Every group is evaluated first - `$f[i++]`
+// assigns, and an array_view held across that would point at storage the
+// assignment may have moved - and the name is read after, once.
+//
+// zsh's rules: an Array's element index is 1-based, a negative one counts from
+// the end, and one outside 1..count is UNSET; a range clamps to the elements
+// there are and is empty when it runs backwards. A scalar's subscripts select
+// characters, and one out of range is empty but SET.
+expansion_status expander::select_subscripts(std::string_view name, std::string_view subscripts,
+                                             bool inside_double_quotes,
+                                             selection& out) noexcept {
+	enum class group_kind : uint8_t { all_fields, all_joined, index, range };
+	struct group {
+		group_kind kind;
+		int64_t a;
+		int64_t b;
+	};
+	// Bounded so a chain costs no allocation. Sixteen is more than any chain
+	// anyone writes; zsh has no limit, and past this lesh refuses rather than
+	// guessing.
+	constexpr size_t kMaxGroups = 16;
+	group groups[kMaxGroups];
+	size_t count = 0;
+	for (size_t at = 0; at < subscripts.size();) {
+		const uint32_t close = syntax::subscript_end(subscripts, static_cast<uint32_t>(at),
+		                                             inside_double_quotes);
+		LESH_ASSERT(close > at);
+		const std::string_view inner = subscripts.substr(at + 1, close - at - 2);
+		at = close;
+		if (count == kMaxGroups) {
+			report("%.*s: too many subscripts", static_cast<int>(name.size()), name.data());
+			_fatal_error = true;
+			return expansion_status::expansion_error;
+		}
+		group& g = groups[count++];
+		g.a = g.b = 0;
+		if (inner == "@") {
+			g.kind = group_kind::all_fields;
+			continue;
+		}
+		if (inner == "*") {
+			g.kind = group_kind::all_joined;
+			continue;
+		}
+		const size_t comma = unnested(inner, ',');
+		g.kind = comma == std::string_view::npos ? group_kind::index : group_kind::range;
+		const expansion_status first = evaluate_arithmetic(inner.substr(0, comma), g.a);
+		if (first != expansion_status::ok)
+			return first;
+		if (g.kind == group_kind::range) {
+			const expansion_status second = evaluate_arithmetic(inner.substr(comma + 1), g.b);
+			if (second != expansion_status::ok)
+				return second;
+		}
+	}
+
+	std::string_view value;
+	array_view elements;
+	bool is_array = false;
+	out = selection{};
+	if (!lookup_parameter(name, value, elements, is_array))
+		return expansion_status::ok;  // unset, and every subscript of it too
+
+	// A 1-based position from a subscript, negatives counted back from `n`.
+	const auto from_end = [](int64_t i, int64_t n) { return i < 0 ? n + 1 + i : i; };
+	enum class state : uint8_t { unset, scalar, list };
+	state now = is_array ? state::list : state::scalar;
+	uint32_t first = 0;
+	uint32_t last = is_array ? elements.count : 0;
+	bool as_fields = false;
+	for (size_t k = 0; k < count && now != state::unset; ++k) {
+		const group& g = groups[k];
+		if (g.kind == group_kind::all_fields || g.kind == group_kind::all_joined) {
+			as_fields = g.kind == group_kind::all_fields;  // on a scalar, the scalar
+			continue;
+		}
+		if (now == state::list) {
+			const int64_t n = last - first;
+			if (g.kind == group_kind::index) {
+				const int64_t i = from_end(g.a, n);
+				if (i < 1 || i > n) {
+					now = state::unset;
+				} else {
+					value = elements[first + static_cast<uint32_t>(i) - 1];
+					now = state::scalar;
+				}
+				continue;
+			}
+			int64_t a = from_end(g.a, n);
+			int64_t b = from_end(g.b, n);
+			a = a < 1 ? 1 : a;
+			b = b > n ? n : b;
+			if (a > b) {
+				last = first;
+			} else {
+				last = first + static_cast<uint32_t>(b);
+				first = first + static_cast<uint32_t>(a) - 1;
+			}
+			continue;
+		}
+		// Characters of a scalar, in the unit `${#x}` counts.
+		int64_t a = g.a;
+		int64_t b = g.kind == group_kind::index ? g.a : g.b;
+		if (a < 0 || b < 0) {
+			const auto n = static_cast<int64_t>(grapheme::characters(value));
+			a = from_end(a, n);
+			b = from_end(b, n);
+		}
+		if (g.kind == group_kind::index && a < 1) {
+			value = {};  // `$s[0]` and before the start: empty, still set
+			continue;
+		}
+		a = a < 1 ? 1 : a;
+		if (a > b) {
+			value = {};
+			continue;
+		}
+		const size_t start = grapheme::advance_characters(value, 0, static_cast<size_t>(a - 1));
+		const size_t end =
+			grapheme::advance_characters(value, start, static_cast<size_t>(b - a + 1));
+		value = value.substr(start, end - start);
+	}
+
+	out.from_array = is_array;
+	if (now == state::unset)
+		return expansion_status::ok;
+	out.found = true;
+	if (now == state::scalar) {
+		out.scalar = value;
+		return expansion_status::ok;
+	}
+	out.is_array = true;
+	out.elements = elements;
+	out.first = first;
+	out.last = last;
+	out.as_fields = as_fields;
+	return expansion_status::ok;
 }
 
 // `set -u` met an unset parameter. Returns true when that is an error, so the
@@ -1493,7 +1672,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 			case token_kind::seg_parameter: {
 				const std::string_view pbody =
 					parameter_body(without_continuations(body));
-				const parsed_parameter p = parse_parameter(pbody);
+				parsed_parameter p = parse_parameter(pbody);
 
 				if (p.op == param_op::invalid) {
 					// bash's words. Fatal, as it is in dash, bash and zsh alike: the
@@ -1594,17 +1773,80 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					break;
 				}
 
+				// An unbraced `$f[...]` or `$#f` (#283). The lexer ended the
+				// parameter at the name, so what follows is in `text`: one group
+				// binds, as in zsh. Without `set -o zsh` only on an Array, so a
+				// POSIX script's `$x[1]` and `$#x` keep their POSIX meaning.
+				std::string_view subscripts = p.subscripts;
+				bool subscripts_quoted = false;
+				if (p.op == param_op::none && body.size() > 1 && body[1] != '{') {
+					const size_t end = seg.offset + seg.length;
+					if (end < text.size() && text[end] == '[') [[unlikely]] {
+						const uint32_t close = syntax::subscript_end(
+							text, static_cast<uint32_t>(end), ctx.double_quoted);
+						if (close > end && is_assignable_name(p.name) &&
+						    (_zsh || names_an_array(p.name))) {
+							subscripts = text.substr(end, close - end);
+							subscripts_quoted = ctx.double_quoted;
+							lx.seek(close);
+						}
+					} else if (end < text.size() && p.name == "#" &&
+					           lesh::string_utils::is_valid_var_name_first_char(
+								   static_cast<unsigned char>(text[end]))) [[unlikely]] {
+						size_t e = end + 1;
+						while (e < text.size() && lesh::string_utils::is_valid_var_name_non_first_char(
+						                              static_cast<unsigned char>(text[e])))
+							++e;
+						const std::string_view counted = text.substr(end, e - end);
+						if (_zsh || names_an_array(counted)) {
+							p.name = counted;
+							p.op = param_op::length;
+							lx.seek(static_cast<uint32_t>(e));
+						}
+					}
+				}
+
 				std::string_view value;
 				array_view elements;
 				bool is_array = false;
-				bool found = lookup_parameter(p.name, value, elements, is_array);
+				bool found = false;
+				uint32_t first = 0;
+				uint32_t last = 0;
+				bool as_fields = false;
+				bool from_array = false;
+				if (subscripts.empty()) [[likely]] {
+					found = lookup_parameter(p.name, value, elements, is_array);
+					last = elements.count;
+				} else {
+					selection sel;
+					const expansion_status selected =
+						select_subscripts(p.name, subscripts, subscripts_quoted, sel);
+					if (selected != expansion_status::ok) {
+						status = selected;
+						break;
+					}
+					found = sel.found;
+					value = sel.scalar;
+					elements = sel.elements;
+					is_array = sel.is_array;
+					first = sel.first;
+					last = sel.last;
+					as_fields = sel.as_fields;
+					from_array = sel.from_array;
+					// Every message from here names the selection as written,
+					// `f[5]: parameter not set`, and `${f[9]=x}` is refused as a
+					// name that cannot be assigned. Contiguous unless a line
+					// continuation was taken out of the body.
+					if (subscripts.data() == p.name.data() + p.name.size())
+						p.name = std::string_view(p.name.data(), p.name.size() + subscripts.size());
+				}
 				// What the colon forms make of an Array: absent when its elements
 				// join to nothing, which is zsh's reading - `()` and `("")` are
 				// both "empty" to `${f:-d}`, `("" "")` is not.
 				bool array_absent = false;
 				if (is_array) [[unlikely]] {
 					if (p.op == param_op::none) {
-						if (!emit_elements(elements, 0, elements.count, false, ctx, out))
+						if (!emit_elements(elements, first, last, as_fields, ctx, out))
 							segment_is_content = false;
 						break;
 					}
@@ -1623,8 +1865,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					if (p.colon) {
 						const std::string_view sep = _params.ifs();
 						array_absent = true;
-						for (uint32_t i = 0; i < elements.count && array_absent; ++i)
-							array_absent = elements[i].empty() && (i == 0 || sep.empty());
+						for (uint32_t i = first; i < last && array_absent; ++i)
+							array_absent = elements[i].empty() && (i == first || sep.empty());
 					}
 				}
 
@@ -1635,7 +1877,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					if (p.name == "@" || p.name == "*") {
 						n = _params.positional_count();
 					} else if (is_array) {
-						n = elements.count;  // an Array's length is its count (#283)
+						n = last - first;  // an Array's length is its count (#283)
 					} else if (found) {
 						n = grapheme::characters(value);
 					} else if (report_unset(p.name)) {
@@ -1879,7 +2121,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					substitute_value:
 						if (is_array) {
 							// A set Array under `-`, `=` or `?`: the Array itself.
-							if (!emit_elements(elements, 0, elements.count, false, ctx, out))
+							if (!emit_elements(elements, first, last, as_fields, ctx, out))
 								segment_is_content = false;
 							break;
 						}
@@ -1888,7 +2130,11 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							break;
 						}
 						if (found) {
-							if (ctx.split) {
+							if (from_array && _zsh && ctx.split) [[unlikely]] {
+								// An element under `set -o zsh`: one field, or none.
+								if (!value.empty())
+									append_quoted(value, ctx);
+							} else if (ctx.split) {
 								if (has_pattern_characters(value))
 									_field_globbable = true;
 								append_split(value, out);
