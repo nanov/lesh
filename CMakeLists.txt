@@ -670,6 +670,7 @@ add_executable(lesh_tests
 	tests/unit/test_main.cpp
 	tests/unit/working_directory_tests.cpp
 	tests/unit/allocation_tests.cpp
+	tests/unit/array_tests.cpp
 	tests/unit/arithmetic_tests.cpp
 	tests/unit/builtin_registry_tests.cpp
 	tests/unit/cd_tests.cpp
@@ -864,4 +865,30 @@ if(DASH_EXECUTABLE AND Python3_Interpreter_FOUND)
 			${PROJECT_SOURCE_DIR}/tests/spec)
 else()
 	message(STATUS "spec_dash test skipped: need dash and python3")
+endif()
+# THE ZSH AXIS (#283): the curated zsh layer, against the shell it curates. Two
+# corpora because lesh has two readings of it, selected by `set -o zsh`:
+#   spec_zsh         OFF - lesh's script default - against zsh in its sh-like
+#                    mode: unquoted expansions split and glob, and a pattern
+#                    that matches nothing stays itself.
+#   spec_zsh_native  ON - the interactive default - against zsh's own defaults.
+# `-f` in both, or `zsh -c` sources the user's .zshenv.
+find_program(ZSH_EXECUTABLE zsh)
+if(ZSH_EXECUTABLE AND Python3_Interpreter_FOUND)
+	add_test(NAME spec_zsh
+		COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/spec_run.py
+			--shell $<TARGET_FILE:lesh>
+			--ref ${ZSH_EXECUTABLE}
+			--ref-arg=-f --ref-arg=-o --ref-arg=shwordsplit --ref-arg=-o --ref-arg=globsubst
+			--ref-arg=+o --ref-arg=nomatch
+			${PROJECT_SOURCE_DIR}/tests/spec_zsh)
+	add_test(NAME spec_zsh_native
+		COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/spec_run.py
+			--shell $<TARGET_FILE:lesh>
+			--shell-arg=-o --shell-arg=zsh
+			--ref ${ZSH_EXECUTABLE}
+			--ref-arg=-f
+			${PROJECT_SOURCE_DIR}/tests/spec_zsh_native)
+else()
+	message(STATUS "spec_zsh tests skipped: need zsh and python3")
 endif()

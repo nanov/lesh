@@ -113,6 +113,7 @@ enum class numeric_site : uint8_t {
 	umask_octal,                  // `umask 022`            builtins_utility.cpp
 	ulimit_value,                 // `ulimit -n 64`         builtins_utility.cpp
 	fc_event,                     // `fc -l -5 12`          builtins_utility.cpp
+	brace_range_endpoint,         // `{1..10..3}`                   expander.cpp
 	count_,                       // must stay last
 };
 
@@ -232,6 +233,10 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// An event number: negative counts back from the newest. Out of range is
 	// CLAMPED into the history by the caller, as bash clamps `fc -l 99`.
 	{numeric_site::fc_event,                   -INT64_MAX,     INT64_MAX,      true,  numeric_blanks::none},
+	// A brace range's endpoint or step (#283), after expansion. Out of range is
+	// not a range at all, and the word stays as written; the caller refuses a
+	// leading `+`, which zsh does not read as a range either.
+	{numeric_site::brace_range_endpoint,       -INT64_MAX,     INT64_MAX,      true,  numeric_blanks::none},
 };
 
 // The registry guard, in #35's shape. The first catches a site added to the enum

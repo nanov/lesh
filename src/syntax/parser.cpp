@@ -37,6 +37,58 @@ bool looks_like_assignment(std::string_view text) noexcept {
 	return false;
 }
 
+// THE HEAD OF AN ASSIGNMENT POSIX HAS NO SPELLING FOR (#283): `NAME+=...`,
+// `NAME[...]=...`, `NAME[...]+=...`, and `NAME=` when a list follows. dash runs
+// every one of them as a command name (or a syntax error, for the list), so
+// reading them as assignments changes nothing a POSIX script can rely on;
+// bash, ksh and zsh all read them this way.
+struct assignment_head {
+	// The word ends at its `=`, so a `(` straight after it opens a list.
+	bool list_capable = false;
+	// Not a plain `NAME=value`: it is an extended assignment whatever follows.
+	bool extended = false;
+	// An assignment of either kind; false for every other word. One scan
+	// answers both questions, so a command word is read once, as it was before.
+	bool assignment = false;
+	uint32_t flags = 0;  // extended_assignment_flags
+};
+
+assignment_head classify_head(std::string_view text) noexcept {
+	assignment_head head;
+	if (text.empty() || !lesh::string_utils::is_valid_var_name_first_char(
+	                        static_cast<unsigned char>(text[0])))
+		return head;
+	size_t i = 1;
+	for (; i < text.size(); ++i) {
+		// A line continuation inside the name, as looks_like_assignment reads it.
+		if (text[i] == '\\' && i + 1 < text.size() && text[i + 1] == '\n') {
+			++i;
+			continue;
+		}
+		if (!lesh::string_utils::is_valid_var_name_non_first_char(
+		        static_cast<unsigned char>(text[i])))
+			break;
+	}
+	if (i < text.size() && text[i] == '[') [[unlikely]] {
+		const uint32_t close = subscript_end(text, static_cast<uint32_t>(i), false);
+		if (close == i)
+			return head;
+		i = close;
+		head.flags |= extended_subscript;
+		head.extended = true;
+	}
+	if (i < text.size() && text[i] == '+') {
+		head.flags |= extended_append;
+		head.extended = true;
+		++i;
+	}
+	if (i >= text.size() || text[i] != '=')
+		return {};
+	head.list_capable = i + 1 == text.size();
+	head.assignment = true;
+	return head;
+}
+
 // Reserved words are recognised by POSITION, not lexically. `if` is a keyword in
 // command position and an ordinary argument elsewhere - `echo if` prints `if`.
 // The lexer deliberately has no reserved-word token kind (#9); this is where the
@@ -848,6 +900,12 @@ private:
 			return false;
 		token after[2];
 		probe_ahead(after, 2);
+		// `f=()` is an empty Array, not a function called `f=` (#283): a list head
+		// with its `(` right against it. dash calls the old reading a syntax error.
+		if (after[0].kind == token_kind::lparen &&
+		    (after[0].flags & flag_preceded_by_blank) == 0 &&
+		    extended_head_at(_index).list_capable)
+			return false;
 		return after[0].kind == token_kind::lparen &&
 		       after[1].kind == token_kind::rparen;
 	}
@@ -1319,7 +1377,8 @@ private:
 				// its command word deserves the same turn. A word that is not an alias
 				// falls through and is consumed, so the loop cannot spin.
 				if (!seen_command_name && _scratch.size() > mark &&
-				    !looks_like_assignment(text_of_token(_index))) {
+				    !looks_like_assignment(text_of_token(_index)) &&
+				    !extended_head_at(_index).extended) {
 					const uint32_t before = _index;
 					substitute_word();
 					if (_index != before)
@@ -1328,14 +1387,32 @@ private:
 				const uint32_t at = advance();
 				node_kind kind = node_kind::word;
 				word_role role = word_role::ordinary;
-				if (!seen_command_name && looks_like_assignment(text_of_token(at)))
-					kind = node_kind::assignment;
-				else if (!seen_command_name) {
-					seen_command_name = true;
-					// The flip IS the classification: this word names the command
-					// (#103). The expander treats it exactly as ordinary; the role is
-					// for the readers that resolve it - highlighter, completer.
-					role = word_role::command_name;
+				if (!seen_command_name) {
+					// One read of the word answers both: a plain assignment, an
+					// assignment POSIX has no spelling for (#283), or the command
+					// name. After the name `f+=x` is an argument like any other.
+					const assignment_head head = classify_head(text_of_token(at));
+					if (head.list_capable && peek().kind == token_kind::lparen &&
+					    (peek().flags & flag_preceded_by_blank) == 0) [[unlikely]] {
+						_scratch.push(parse_array_list(at, head.flags));
+						continue;
+					}
+					if (head.extended) [[unlikely]] {
+						// word_node's `aux` slot carries the flags here, not a role.
+						_scratch.push(word_node(at, node_kind::extended_assignment,
+						                        static_cast<word_role>(head.flags)));
+						continue;
+					}
+					if (head.assignment) {
+						kind = node_kind::assignment;
+					} else {
+						seen_command_name = true;
+						// The flip IS the classification: this word names the
+						// command (#103). The expander treats it exactly as
+						// ordinary; the role is for the readers that resolve it -
+						// highlighter, completer.
+						role = word_role::command_name;
+					}
 				}
 				_scratch.push(word_node(at, kind, role));
 				continue;
@@ -1758,6 +1835,54 @@ private:
 		// it now would interleave the interior's tokens with this command's.
 		queue_sub_parses(at);
 		return _tree.add_node(w);
+	}
+
+	// The token at `i` as an assignment head (#283); nothing for a non-word.
+	[[nodiscard]] assignment_head extended_head_at(uint32_t i) const noexcept {
+		if (_tree.token_at(i).kind != token_kind::word)
+			return {};
+		return classify_head(text_of_token(i));
+	}
+
+	// `NAME=(`, the `(` not yet consumed: the list's words up to the `)` (#283).
+	// Newlines inside are blanks; reserved words are words and aliases are not
+	// substituted, as in zsh. Any other operator is an error node and the scan
+	// goes on to the `)`, so the rest of the line still parses. Running out of
+	// input first is incomplete, so an interactive `f=(a` gets PS2.
+	[[nodiscard]] node_index parse_array_list(uint32_t head, uint32_t flags) noexcept {
+		const uint32_t mark = mark_scratch();
+		parse_error defect = parse_error::none;
+		advance();  // `(`
+		for (;;) {
+			const token_kind k = peek().kind;
+			if (k == token_kind::rparen) {
+				advance();
+				break;
+			}
+			if (k == token_kind::end) {
+				record_missing(defect, parse_error::missing_terminator);
+				break;
+			}
+			if (k == token_kind::newline) {
+				advance();
+				continue;
+			}
+			if (k == token_kind::word) {
+				_scratch.push(word_node(advance(), node_kind::word));
+				continue;
+			}
+			_scratch.push(error_node(advance(), parse_error::unexpected_operator));
+		}
+		node n;
+		n.kind = node_kind::extended_assignment;
+		n.error = defect;
+		n.first_token = head;
+		n.last_token = _index > head ? _index - 1 : head;
+		n.aux = flags | extended_list;
+		if (_tree.token_at(head).is_error() && n.error == parse_error::none)
+			n.error = parse_error::unterminated_word;
+		commit_children(n, mark);
+		return _tree.add_node(n);
 	}
 
 	[[nodiscard]] std::string_view text_of_token(uint32_t i) const noexcept {

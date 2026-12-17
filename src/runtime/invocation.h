@@ -50,6 +50,8 @@ struct invocation {
 	// `-o` word would make this look like it had been named. The `-o` branch
 	// records it directly instead.
 	std::optional<bool> leshnici;
+	// `-o zsh` / `+o zsh` (#283), the same tri-state for the same reason.
+	std::optional<bool> zsh;
 	shell_state::options options{};
 	// Non-null when the invocation cannot be honoured. The caller reports it and
 	// exits; a shell that cannot parse its own command line must not guess.

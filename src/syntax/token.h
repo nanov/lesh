@@ -149,6 +149,12 @@ enum token_flags : uint8_t {
 	// not read it: the flag says how the word was PARSED, and every consequence of
 	// that is already in the tree's shape.
 	flag_keyword = 1 << 2,
+	// The word holds an unquoted `{` outside every expansion, so it MAY be a
+	// brace expansion (#283). A hint and not a verdict: `{`, `{}` and `{a}` set
+	// it too, and the expander decides. What it buys is that a word without one
+	// costs a brace test of one bit, and a literal word keeps its fast path
+	// unless it has one.
+	flag_brace = 1 << 3,
 };
 
 // 16 bytes, trivially copyable, owns nothing. Offsets rather than pointers so a

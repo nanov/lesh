@@ -10,6 +10,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <string>
+#include <tuple>
 #include <climits>
 #include <pwd.h>
 #include <sys/stat.h>
@@ -415,6 +416,10 @@ bool shell_state::lookup(std::string_view name, std::string_view& value) const {
 	// is ABSENT to every reader: `${x-unset}` says unset in dash too, and reporting
 	// it as an empty string would make `set -u` accept it.
 	if (it != _vars.end() && it->second.assigned) {
+		// An Array is not a scalar, and every caller of this asks a scalar
+		// question (#283).
+		if (it->second.array_slot != 0)
+			return false;
 		value = it->second.value;
 		return true;
 	}
@@ -689,6 +694,9 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 			_commands.clear();
 		if (name == "FUNCNEST")
 			note_function_nest(&value);
+		// A scalar write over an Array makes the name a scalar again (#283).
+		if (it->second.array_slot != 0)
+			release_array(it->second);
 		// Assigned into the string it has: a value that fits reuses its storage,
 		// so a re-set allocates nothing (#276).
 		it->second.value = value;
@@ -773,8 +781,14 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 std::vector<shell_state::variable_row> shell_state::variables() const {
 	std::vector<variable_row> rows;
 	rows.reserve(_vars.size());
-	for (const auto& [name, var] : _vars)
-		rows.push_back({name, var.value, var.assigned, var.exported, var.readonly});
+	for (const auto& [name, var] : _vars) {
+		variable_row row{name, var.value, var.assigned, var.exported, var.readonly, false, {}};
+		if (var.array_slot != 0) {
+			row.is_array = true;
+			row.elements = view_of(var);
+		}
+		rows.push_back(row);
+	}
 	std::sort(rows.begin(), rows.end(),
 	          [](const variable_row& a, const variable_row& b) { return a.name < b.name; });
 	return rows;
@@ -791,6 +805,8 @@ bool shell_state::unset(std::string_view name) {
 			_getopts_offset = 0;  // same restart as an assignment; see set()
 		if (name == "FUNCNEST")
 			note_function_nest(nullptr);
+		if (it->second.array_slot != 0)
+			release_array(it->second);
 		_vars.erase(it);
 		return true;
 	}
@@ -863,6 +879,8 @@ shell_state::option_table() noexcept {
 		{'\0', "nolog",     &options::no_log},
 		{'\0', "pipefail",  &options::pipefail},
 		{'\0', "vi",        &options::vi},
+		// lesh's own, as leshnici is (#283): zsh's readings where sh's conflict.
+		{'\0', "zsh",       &options::zsh},
 	}};
 	return table;
 }
@@ -905,11 +923,407 @@ std::string_view shell_state::option_flags() const {
 	return _option_flags;
 }
 
+// --- arrays (#283) ------------------------------------------------------------
+
+shell_state::array_storage& shell_state::make_array(variable& v) {
+	if (v.array_slot != 0) {
+		array_storage& a = storage_of(v);
+		// Emptied, not freed: a reassignment that fits reuses both blocks.
+		a.bytes.clear();
+		a.ends.clear();
+		return a;
+	}
+	if (!_free_array_slots.empty()) {
+		v.array_slot = _free_array_slots.back();
+		_free_array_slots.pop_back();
+	} else {
+		_arrays.emplace_back();
+		v.array_slot = static_cast<uint32_t>(_arrays.size());
+	}
+	// A scalar that becomes an Array leaves no value behind.
+	v.value.clear();
+	array_storage& a = storage_of(v);
+	a.bytes.clear();
+	a.ends.clear();
+	return a;
+}
+
+void shell_state::release_array(variable& v) noexcept {
+	array_storage& a = storage_of(v);
+	// A slot keeps its blocks for the next Array to reuse - unless they are big
+	// enough that holding them for a name that may never come back is the cost.
+	constexpr size_t kKeep = 64 * 1024;
+	if (a.bytes.capacity() > kKeep || a.ends.capacity() * sizeof(uint32_t) > kKeep) {
+		std::vector<char>().swap(a.bytes);
+		std::vector<uint32_t>().swap(a.ends);
+	} else {
+		a.bytes.clear();
+		a.ends.clear();
+	}
+	_free_array_slots.push_back(v.array_slot);
+	v.array_slot = 0;
+}
+
+shell_state::variable* shell_state::array_target(std::string_view name, bool& created) {
+	t_refusal = nullptr;
+	created = false;
+	// The line being edited has four scalar names and no arrays.
+	if (_editor_console != nullptr) {
+		editor_console::variable which{};
+		if (editor_console::variable_named(name, which)) {
+			t_refusal = "is not an array";
+			return nullptr;
+		}
+	}
+	const auto it = _vars.find(name);
+	if (it != _vars.end() && it->second.readonly)
+		return nullptr;
+	// The hooks every write runs, after the readonly test as set_variable's are.
+	if (name == "OPTIND")
+		_getopts_offset = 0;
+	if (name == "PATH")
+		_commands.clear();
+	if (name == "FUNCNEST")
+		note_function_nest(nullptr);
+	if (it != _vars.end()) {
+		it->second.exported = it->second.exported || _options.all_export;
+		return &it->second;
+	}
+	const auto placed = _vars.emplace(std::piecewise_construct, std::forward_as_tuple(name),
+	                                  std::forward_as_tuple(std::string_view{},
+	                                                        _options.all_export));
+	placed.first->second.assigned = false;  // fill_array assigns it, or nothing does
+	created = true;
+	return &placed.first->second;
+}
+
+bool shell_state::fill_array(variable& v, std::span<const std::string_view> elements,
+                             bool append) {
+	// The size is checked before anything is written, so a refusal leaves the
+	// name exactly as it was.
+	const bool onto_array = append && v.assigned && v.array_slot != 0;
+	const bool onto_scalar = append && v.assigned && v.array_slot == 0;
+	size_t count = elements.size();
+	size_t total = 0;
+	if (onto_array) {
+		count += storage_of(v).ends.size();
+		total += storage_of(v).bytes.size();
+	} else if (onto_scalar) {
+		count += 1;
+		total += v.value.size();
+	}
+	// The count first: a refused list is never read.
+	if (count > kMaxArrayElements) {
+		t_refusal = "array too large";
+		return false;
+	}
+	for (const std::string_view e : elements)
+		total += e.size();
+	if (total > UINT32_MAX) {
+		t_refusal = "array too large";
+		return false;
+	}
+	array_storage* a = nullptr;
+	if (onto_array) {
+		a = &storage_of(v);
+	} else if (onto_scalar) {
+		// `s=x; s+=(y z)` is `(x y z)`: the scalar becomes the first element.
+		std::string scalar = std::move(v.value);
+		a = &make_array(v);
+		a->bytes.reserve(total);
+		a->ends.reserve(count);
+		a->bytes.insert(a->bytes.end(), scalar.begin(), scalar.end());
+		a->ends.push_back(static_cast<uint32_t>(a->bytes.size()));
+	} else {
+		a = &make_array(v);
+		// Exactly once, so an Array of N elements costs the same two blocks
+		// whatever N is - and a reassignment that fits costs none.
+		a->bytes.reserve(total);
+		a->ends.reserve(count);
+	}
+	for (const std::string_view e : elements) {
+		a->bytes.insert(a->bytes.end(), e.begin(), e.end());
+		a->ends.push_back(static_cast<uint32_t>(a->bytes.size()));
+	}
+	v.assigned = true;
+	return true;
+}
+
+bool shell_state::set_array(std::string_view name, std::span<const std::string_view> elements) {
+	bool created = false;
+	variable* v = array_target(name, created);
+	if (v == nullptr)
+		return false;
+	if (fill_array(*v, elements, false))
+		return true;
+	if (created)
+		_vars.erase(_vars.find(name));
+	return false;
+}
+
+bool shell_state::append_array(std::string_view name, std::span<const std::string_view> elements) {
+	bool created = false;
+	variable* v = array_target(name, created);
+	if (v == nullptr)
+		return false;
+	if (fill_array(*v, elements, true))
+		return true;
+	if (created)
+		_vars.erase(_vars.find(name));
+	return false;
+}
+
+shell_state::variable* shell_state::element_target(std::string_view name, bool& created) {
+	variable* v = array_target(name, created);
+	if (v == nullptr)
+		return nullptr;
+	if (v->assigned && v->array_slot == 0) {
+		t_refusal = "subscript assignment to a scalar is not supported";
+		return nullptr;
+	}
+	if (v->array_slot == 0) {
+		(void)make_array(*v);
+		v->assigned = true;
+	}
+	return v;
+}
+
+bool shell_state::replace_elements(array_storage& a, size_t first, size_t last,
+                                   std::span<const std::string_view> with) {
+	const size_t count = a.ends.size();
+	const size_t at = first < count ? first : count;  // where the run starts now
+	const size_t pad = first > count ? first - count : 0;
+	const size_t removed = pad != 0 ? 0 : (last < count ? last : count) - at;
+	const size_t added = pad + with.size();
+	if (count - removed + added > kMaxArrayElements) {
+		t_refusal = "array too large";
+		return false;
+	}
+	const size_t begin = at == 0 ? 0 : a.ends[at - 1];
+	const size_t end = at + removed == 0 ? 0 : a.ends[at + removed - 1];
+	size_t inserted = 0;
+	for (const std::string_view e : with)
+		inserted += e.size();
+	const size_t total = a.bytes.size() - (end - begin) + inserted;
+	if (total > UINT32_MAX) {
+		t_refusal = "array too large";
+		return false;
+	}
+	// A value read out of this very Array - `f[1]=$f[2]` - views the bytes the
+	// move below shifts, so it is copied out first. Rare, and the one case that
+	// pays for a copy.
+	std::vector<std::string> held;
+	const char* const lo = a.bytes.data();
+	const char* const hi = lo + a.bytes.size();
+	for (const std::string_view e : with) {
+		if (!e.empty() && e.data() < hi && e.data() + e.size() > lo) {
+			held.assign(with.begin(), with.end());
+			break;
+		}
+	}
+
+	// The bytes: the tail moved once, then the new elements written in.
+	const size_t tail = a.bytes.size() - end;
+	if (inserted > end - begin) {
+		a.bytes.resize(total);
+		std::memmove(a.bytes.data() + begin + inserted, a.bytes.data() + end, tail);
+	} else {
+		std::memmove(a.bytes.data() + begin + inserted, a.bytes.data() + end, tail);
+		a.bytes.resize(total);
+	}
+	size_t put = begin;
+	for (size_t i = 0; i < with.size(); ++i) {
+		const std::string_view e = held.empty() ? with[i] : std::string_view{held[i]};
+		if (!e.empty())
+			std::memcpy(a.bytes.data() + put, e.data(), e.size());
+		put += e.size();
+	}
+
+	// The ends: the tail's offsets moved by the byte delta, the new ones filled in.
+	const size_t old_tail = count - at - removed;
+	const auto shift = static_cast<int64_t>(inserted) - static_cast<int64_t>(end - begin);
+	if (added > removed) {
+		a.ends.resize(count - removed + added);
+		std::memmove(a.ends.data() + at + added, a.ends.data() + at + removed,
+		             old_tail * sizeof(uint32_t));
+	} else {
+		std::memmove(a.ends.data() + at + added, a.ends.data() + at + removed,
+		             old_tail * sizeof(uint32_t));
+		a.ends.resize(count - removed + added);
+	}
+	for (size_t i = at + added; i < at + added + old_tail; ++i)
+		a.ends[i] = static_cast<uint32_t>(static_cast<int64_t>(a.ends[i]) + shift);
+	size_t offset = begin;
+	for (size_t i = 0; i < pad; ++i)
+		a.ends[at + i] = static_cast<uint32_t>(offset);
+	for (size_t i = 0; i < with.size(); ++i) {
+		offset += with[i].size();
+		a.ends[at + pad + i] = static_cast<uint32_t>(offset);
+	}
+	return true;
+}
+
+namespace {
+
+// A 1-based write index, negatives counted back from `count`. False, worded,
+// for one that lands at 0 or before the start.
+bool write_position(int64_t index, size_t count, size_t& out) noexcept {
+	const int64_t resolved = index < 0 ? static_cast<int64_t>(count) + 1 + index : index;
+	if (resolved < 1) {
+		t_refusal = "assignment to invalid subscript range";
+		return false;
+	}
+	if (resolved > static_cast<int64_t>(shell_state::kMaxArrayElements)) {
+		t_refusal = "array too large";
+		return false;
+	}
+	out = static_cast<size_t>(resolved);
+	return true;
+}
+
+} // namespace
+
+bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
+                         std::span<const std::string_view> with) {
+	bool created = false;
+	variable* v = element_target(name, created);
+	if (v == nullptr)
+		return false;
+	array_storage& a = storage_of(*v);
+	const size_t count = a.ends.size();
+	size_t from = 0;
+	bool ok = write_position(first, count, from);
+	if (ok) {
+		const int64_t to = last < 0 ? static_cast<int64_t>(count) + 1 + last : last;
+		// `a > b` is an insertion before `a`: nothing replaced.
+		const size_t upto = to < static_cast<int64_t>(from) ? from - 1 : static_cast<size_t>(to);
+		ok = replace_elements(a, from - 1, upto, with);
+	}
+	if (!ok && created) {
+		release_array(*v);
+		_vars.erase(_vars.find(name));
+	}
+	return ok;
+}
+
+bool shell_state::set_element(std::string_view name, int64_t index, std::string_view value) {
+	const std::string_view one[] = {value};
+	return splice(name, index, index, one);
+}
+
+bool shell_state::append_element(std::string_view name, int64_t index, std::string_view value) {
+	parameter_value now;
+	std::string joined;
+	if (lookup_value(name, now) && now.is_array) {
+		const int64_t count = now.elements.count;
+		const int64_t i = index < 0 ? count + 1 + index : index;
+		if (i >= 1 && i <= count)
+			joined = now.elements[static_cast<uint32_t>(i - 1)];
+	}
+	joined.append(value);
+	return set_element(name, index, joined);
+}
+
+bool shell_state::clear_element(std::string_view name, int64_t index) {
+	const auto it = _vars.find(name);
+	if (it == _vars.end() || it->second.array_slot == 0)
+		return true;
+	if (it->second.readonly)
+		return false;
+	const auto count = static_cast<int64_t>(storage_of(it->second).ends.size());
+	const int64_t i = index < 0 ? count + 1 + index : index;
+	if (i < 1 || i > count)
+		return true;
+	const std::string_view blank[] = {std::string_view{}};
+	return replace_elements(storage_of(it->second), static_cast<size_t>(i - 1),
+	                        static_cast<size_t>(i), blank);
+}
+
+bool shell_state::is_array(std::string_view name) const {
+	const auto it = _vars.find(name);
+	return it != _vars.end() && it->second.array_slot != 0;
+}
+
+size_t shell_state::array_length(std::string_view name) const {
+	const auto it = _vars.find(name);
+	return it == _vars.end() || it->second.array_slot == 0 ? 0
+	                                                        : storage_of(it->second).ends.size();
+}
+
+bool shell_state::lookup_value(std::string_view name, parameter_value& out) const {
+	// ONE hash lookup for a variable, scalar or Array. The editor's four names
+	// and LINENO are answered by lookup(), and none of them is an Array.
+	if (_editor_console == nullptr) {
+		const auto it = _vars.find(name);
+		if (it != _vars.end() && it->second.assigned) {
+			if (it->second.array_slot != 0) {
+				out.is_array = true;
+				out.elements = view_of(it->second);
+				return true;
+			}
+			out.is_array = false;
+			out.scalar = it->second.value;
+			return true;
+		}
+		if (name != "LINENO")
+			return false;
+	}
+	out.is_array = false;
+	if (lookup(name, out.scalar))
+		return true;
+	const auto it = _vars.find(name);
+	if (it == _vars.end() || !it->second.assigned || it->second.array_slot == 0)
+		return false;
+	out.is_array = true;
+	out.elements = view_of(it->second);
+	return true;
+}
+
+shell_state::saved_value shell_state::save_value(std::string_view name) const {
+	saved_value saved;
+	saved.name.assign(name);
+	const auto it = _vars.find(name);
+	if (it != _vars.end() && it->second.assigned && it->second.array_slot != 0) {
+		saved.was_set = true;
+		saved.was_array = true;
+		const array_storage& a = storage_of(it->second);
+		saved.bytes = a.bytes;
+		saved.ends = a.ends;
+		return saved;
+	}
+	std::string_view previous;
+	saved.was_set = lookup(name, previous);
+	if (saved.was_set)
+		saved.value.assign(previous);
+	return saved;
+}
+
+void shell_state::restore_value(saved_value&& saved) {
+	if (!saved.was_set) {
+		std::ignore = unset(saved.name);
+		return;
+	}
+	if (!saved.was_array) {
+		std::ignore = set(saved.name, saved.value);
+		return;
+	}
+	bool created = false;
+	variable* v = array_target(saved.name, created);
+	if (v == nullptr)
+		return;
+	array_storage& a = make_array(*v);
+	a.bytes = std::move(saved.bytes);
+	a.ends = std::move(saved.ends);
+	v->assigned = true;
+}
+
 char** shell_state::environment_block() {
 	_env_strings.clear();
 	_env_pointers.clear();
 	for (const auto& [name, var] : _vars) {
-		if (!var.exported || !var.assigned)
+		// An Array is never exported: zsh accepts `export f` on one and puts
+		// nothing in the environment, and so does this (#283).
+		if (!var.exported || !var.assigned || var.array_slot != 0)
 			continue;
 		_env_strings.emplace_back(name + "=" + var.value);
 	}

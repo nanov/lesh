@@ -53,6 +53,11 @@ _Avoid_: constant, immutable, frozen.
 
 **Subscript** _[curated]_:
 What sits between the brackets in `$var[key]` — the selector into a map or an array.
+On an Array it is arithmetic and 1-based, a negative one counts from the end, and
+`[a,b]` is a range; on a scalar it selects characters. The braced form `${f[i]}`
+always takes one, and chains (`${f[i][1,2]}`). The unbraced `$f[i]` and `$#f` take
+one only on an Array, unless `set -o zsh` is on, which makes them take one on any
+name (#283).
 _Avoid_: key, index. The code currently uses both, for opposite halves of the same
 call.
 
@@ -62,7 +67,12 @@ associative array; POSIX has no equivalent. lesh keeps the shorter name.
 _Avoid_: associative array, dictionary, hash.
 
 **Array** _[curated]_:
-A variable whose values are addressed by integer subscript.
+A variable whose values are addressed by integer subscript. Exists in every mode
+(#283): `f=(a b)`, `f+=(c)`, `f[i]=v`. Every scalar reader sees an Array as unset,
+it is never in the environment, and an element outside it is unset. Unquoted, each
+element is its own field: split and globbed as `$@`'s are, or exactly one field
+with empty elements dropped under `set -o zsh`. See ADR-0014.
+_Avoid_: list, vector.
 
 ### Expansion
 
@@ -88,7 +98,9 @@ a "delimiter" when it may be several characters — separator is the POSIX word.
 
 **Parameter expansion** _[floor]_:
 The `${...}` family, including the bare `$name` form. An operator lesh does not
-implement (`${x^^}`, `${!x}`) is a fatal "bad substitution", never a value.
+implement (`${x^^}`, `${!x}`, a parameter flag such as `${(@)f}`, or a pattern
+operator on a whole Array such as `${f#a}`) is a fatal "bad substitution", never a
+value.
 
 **Substring expansion** _[curated]_:
 `${x:offset}` and `${x:offset:length}`, counted in characters as `${#x}` counts
@@ -125,7 +137,10 @@ Replacing a word containing `*`, `?`, or `[...]` with matching pathnames.
 _Avoid_: globbing in prose, though "glob pattern" is fine for the pattern itself.
 
 **Brace expansion** _[curated]_:
-`{a,b,c}` producing one word per alternative. Not a POSIX feature.
+`{a,b,c}` producing one word per alternative, and `{1..3}`, `{1..10..3}`, `{01..03}`
+or `{a..c}` producing a range. Not a POSIX feature, and always on (#283). The
+structure is read from the word as written, so braces from a value are text; a
+range's endpoints are expanded first, which is what makes `{1..$#f}` work.
 _Avoid_: list expansion, which is what `README.md` currently calls it.
 
 **Alias substitution** _[floor]_:

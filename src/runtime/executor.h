@@ -199,12 +199,9 @@ private:
 
 	// A variable's value before an assignment prefix overwrote it, so the command
 	// it preceded can put it back. Owns its strings: the state's own storage is
-	// what is being overwritten, so a view into it would dangle.
-	struct saved_variable {
-		std::string name;
-		std::string value;
-		bool was_set = false;
-	};
+	// what is being overwritten, so a view into it would dangle. An Array is put
+	// aside whole (#283): `f=x cmd` must not destroy one.
+	using saved_variable = shell_state::saved_value;
 
 	// What a `command` prefix asked for, POSIX XCU `command`:
 	// `command [-p] name [argument...]` runs a command with function lookup
@@ -328,7 +325,7 @@ private:
 	// whether a pattern globs; no caller chooses whether `set -u` applies.
 	[[nodiscard]] expander make_expander(bool glob_enabled) noexcept {
 		return expander{_pool, _state, &_runner, glob_enabled, &_state,
-		                &_state, _state.opts().error_on_unset};
+		                &_state, _state.opts().error_on_unset, _state.opts().zsh};
 	}
 	[[nodiscard]] expander make_expander() noexcept {
 		return make_expander(!_state.opts().no_glob);
@@ -466,7 +463,26 @@ private:
 	[[nodiscard]] bool apply_prefix(const arena_array<std::string_view>& assignments,
 	                                bool persist, std::vector<saved_variable>& restore);
 	// Puts back what apply_prefix displaced.
-	void restore_prefix(const std::vector<saved_variable>& restore);
+	void restore_prefix(std::vector<saved_variable>& restore);
+	// One extended assignment (#283) - `f=(...)`, `f+=(...)`, `f+=x` - expanded
+	// and applied, its trace text pushed to `traced`. False when it was refused,
+	// having reported why; an expansion error sets _expansion_error instead.
+	[[nodiscard]] bool apply_extended_assignment(const syntax::tree& t, syntax::node_index n,
+	                                             arena_blocks& blocks,
+	                                             arena_array<std::string_view>& traced);
+	// A command with no command name: its assignments, scalar and extended, in
+	// the order they were written. 0, or the status the command ends with.
+	[[nodiscard]] int apply_assignments_in_order(const syntax::tree& t, syntax::node_index n,
+	                                             arena_blocks& blocks,
+	                                             arena_array<std::string_view>& traced);
+	// D6 of #283: an extended assignment may not prefix a command. Reports the
+	// first and returns the status, or returns 0 when there is none.
+	[[nodiscard]] bool apply_element_assignment(const syntax::tree& t, syntax::node_index n,
+	                                            std::string_view head, std::string_view name,
+	                                            std::string_view subscript, size_t eq,
+	                                            expander& ex, arena_blocks& blocks,
+	                                            arena_array<std::string_view>& traced);
+	[[nodiscard]] int refuse_extended_prefix(const syntax::tree& t, syntax::node_index n);
 	// Expands the values of an assignment prefix, leaving the names alone, so the
 	// child of a fork is handed text it only has to split and set.
 	//
@@ -721,6 +737,9 @@ private:
 	// the start of every simple command, so it answers about THIS command and not
 	// about one three constructs ago.
 	bool _expansion_error = false;
+	// Set by build_argv when the command holds an extended assignment (#283), so
+	// the common command pays nothing to ask whether it does.
+	bool _saw_extended_assignment = false;
 	bool _exit_trap_ran = false;
 	// Set by break, continue and return; consumed by the enclosing loop or
 	// function. _flow_level implements `break 2`.

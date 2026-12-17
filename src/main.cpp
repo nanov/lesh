@@ -276,6 +276,9 @@ int main(int argc, char **argv) {
 	// search and nothing else - which is what keeps the conformance corpus, every
 	// line of it non-interactive, measuring the same shell it measured before.
 	state.opts().leshnici = inv.leshnici.value_or(interactive);
+	// `-o zsh` (#283), by the same rule and for the same reason: zsh's readings
+	// at the prompt, sh's in every script the corpus runs.
+	state.opts().zsh = inv.zsh.value_or(interactive);
 	// `leshper import` (#251), in both modes for the same reason: what it writes
 	// is lesh's history file, and a script may write it as well as a prompt.
 	// The data directory is the one an interactive session's store opens.

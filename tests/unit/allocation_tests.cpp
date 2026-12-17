@@ -2121,4 +2121,150 @@ TEST_F(AllocationTest, ComposingATypedPromptAllocatesOnlyTheValue) {
 	(void)e.run("collectgarbage('restart')");
 }
 
+// --- #283: arrays -------------------------------------------------------------
+//
+// A scalar pays nothing for arrays existing - the `static_assert` beside
+// `shell_state::variable` holds that, and the two variable-table tests above
+// still pass unchanged. What follows is what an Array itself costs: two heap
+// blocks whatever its length, reused when a new value fits.
+
+namespace {
+
+std::vector<std::string> numbered(size_t n) {
+	std::vector<std::string> out;
+	out.reserve(n);
+	for (size_t i = 0; i < n; ++i)
+		out.push_back("element-" + std::to_string(i));
+	return out;
+}
+
+std::vector<std::string_view> views_of(const std::vector<std::string>& in) {
+	return {in.begin(), in.end()};
+}
+
+} // namespace
+
+TEST_F(AllocationTest, AnArrayOfNElementsCostsAConstantNumberOfAllocations) {
+	const std::vector<std::string> ten_text = numbered(10);
+	const std::vector<std::string> thousand_text = numbered(1000);
+	const std::vector<std::string_view> ten = views_of(ten_text);
+	const std::vector<std::string_view> thousand = views_of(thousand_text);
+	runtime::shell_state small_state;
+	runtime::shell_state large_state;
+	// One array first in each, so the side table itself is warm in both.
+	ASSERT_TRUE(small_state.set_array("warm", ten));
+	ASSERT_TRUE(large_state.set_array("warm", ten));
+	bool ok_small = false;
+	bool ok_large = false;
+	const size_t small = mallocs_during([&] { ok_small = small_state.set_array("f", ten); });
+	const size_t large = mallocs_during([&] { ok_large = large_state.set_array("f", thousand); });
+	EXPECT_TRUE(ok_small);
+	EXPECT_TRUE(ok_large);
+	EXPECT_EQ(small, large) << "an array's cost grew with its length";
+	EXPECT_LE(large, 4u);
+}
+
+TEST_F(AllocationTest, ReassigningAnArrayThatFitsReusesItsStorage) {
+	const std::vector<std::string> first_text = numbered(64);
+	const std::vector<std::string> again_text = numbered(48);
+	const std::vector<std::string_view> first = views_of(first_text);
+	const std::vector<std::string_view> again = views_of(again_text);
+	runtime::shell_state state;
+	ASSERT_TRUE(state.set_array("f", first));
+	bool ok = false;
+	const size_t counted = mallocs_during([&] { ok = state.set_array("f", again); });
+	EXPECT_TRUE(ok);
+	EXPECT_EQ(counted, 0u) << "a reassignment that fits reallocated";
+	EXPECT_EQ(state.array_length("f"), 48u);
+}
+
+TEST_F(AllocationTest, AppendingIsAmortized) {
+	runtime::shell_state state;
+	const std::string_view first[] = {"seed"};
+	ASSERT_TRUE(state.set_array("f", first));
+	bool ok = true;
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 1024; ++i) {
+			const std::string_view one[] = {"element"};
+			ok = state.append_array("f", one) && ok;
+		}
+	});
+	EXPECT_TRUE(ok);
+	EXPECT_EQ(state.array_length("f"), 1025u);
+	EXPECT_LE(counted, 2u * 10u + 4u) << "appends are not amortized";
+}
+
+TEST_F(AllocationTest, AnArrayAssignmentCommandIsArenaOnly) {
+	runtime::shell_state state;
+	runtime::tree_walking_executor executor{pool, state};
+	const syntax::tree t = syntax::parse(pool, "f=(a b c)");
+	ASSERT_EQ(executor.run(t), 0);
+	metrics::allocations().reset();
+	int status = -1;
+	const size_t counted = mallocs_during([&] { status = executor.run(t); });
+	EXPECT_EQ(status, 0);
+	EXPECT_EQ(heap(), 0u);
+	EXPECT_EQ(counted, 0u) << "a warm array assignment reached malloc";
+	EXPECT_EQ(state.array_length("f"), 3u);
+}
+
+TEST_F(AllocationTest, ExpandingAnArrayNeverFallsBackToTheHeap) {
+	runtime::shell_state state;
+	const std::string_view elements[] = {"one", "t\xc3\xa9o", "three", "four"};
+	ASSERT_TRUE(state.set_array("f", elements));
+	for (const char* src : {"echo $f", "echo \"$f[@]\"", "echo ${f[2]}", "echo ${f[2][1,2]}",
+	                        "echo $#f", "echo $f[2,3]", "echo \"$f\""}) {
+		for (const bool zsh : {false, true}) {
+			buffer_pool fresh{BUFFER_POOL_SIZE};
+			const syntax::tree t = syntax::parse(fresh, src);
+			const syntax::node_index cmd = t.child_of(t[t.root()], 0);
+			metrics::allocations().reset();
+			runtime::expander ex{fresh, state, nullptr, true, &state, &state, false, zsh};
+			arena_array<std::string_view> fields{fresh, 8};
+			const size_t counted = mallocs_during([&] {
+				for (uint32_t i = 0; i < t[cmd].children_count; ++i)
+					std::ignore = ex.expand_word(t, t.child_of(t[cmd], i), fields);
+			});
+			EXPECT_EQ(heap(), 0u) << "expanding \"" << src << "\" fell back to malloc";
+			EXPECT_EQ(counted, 0u) << "expanding \"" << src << "\" reached malloc";
+		}
+	}
+}
+
+TEST_F(AllocationTest, BraceExpansionStaysInTheArena) {
+	// LiteralWordsExpandWithoutAllocatingAtAll still holds for a word with no
+	// `{`; one with a group leaves the fast path and must not leave the arena.
+	runtime::shell_state state;
+	for (const char* src : {"echo {a,b}", "echo pre{1..20}post", "echo {a,b}{1..3}"}) {
+		buffer_pool fresh{BUFFER_POOL_SIZE};
+		const syntax::tree t = syntax::parse(fresh, src);
+		const syntax::node_index cmd = t.child_of(t[t.root()], 0);
+		metrics::allocations().reset();
+		runtime::expander ex{fresh, state, nullptr, true, &state, &state};
+		arena_array<std::string_view> fields{fresh, 8};
+		const size_t counted = mallocs_during([&] {
+			for (uint32_t i = 0; i < t[cmd].children_count; ++i)
+				std::ignore = ex.expand_word(t, t.child_of(t[cmd], i), fields);
+		});
+		EXPECT_EQ(heap(), 0u) << "expanding \"" << src << "\" fell back to malloc";
+		EXPECT_EQ(counted, 0u) << "expanding \"" << src << "\" reached malloc";
+		EXPECT_GT(fields.size(), 2u);
+	}
+}
+
+TEST_F(AllocationTest, AssigningAnElementInPlaceCostsNoHeap) {
+	const std::vector<std::string> text = numbered(64);
+	const std::vector<std::string_view> elements = views_of(text);
+	runtime::shell_state state;
+	ASSERT_TRUE(state.set_array("f", elements));
+	bool ok = false;
+	const size_t counted = mallocs_during([&] {
+		ok = state.set_element("f", 10, "same-len") && state.set_element("f", 20, "short") &&
+		     state.clear_element("f", 30);
+	});
+	EXPECT_TRUE(ok);
+	EXPECT_EQ(counted, 0u) << "a same-or-shorter element write reallocated";
+	EXPECT_EQ(state.array_length("f"), 64u);
+}
+
 #endif

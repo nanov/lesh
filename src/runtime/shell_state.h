@@ -189,6 +189,67 @@ public:
 	[[nodiscard]] bool unset(std::string_view name);
 	[[nodiscard]] bool is_exported(std::string_view name) const;
 
+	// --- arrays (#283) ----------------------------------------------------------
+	//
+	// AN ARRAY IS A VARIABLE WHOSE VALUE IS A LIST. Its elements live packed in a
+	// side table - one byte buffer, one table of end offsets - and the variable
+	// holds a slot number in what was padding, so a scalar pays nothing for
+	// arrays existing: see the static_assert beside `variable`.
+	//
+	// Every scalar reader - `lookup`, so PATH, IFS, HOME, arithmetic - sees an
+	// Array as UNSET; `lookup_value` is the one reader that sees it. A scalar
+	// write (`set`) over an Array makes the name a scalar again.
+	//
+	// Every writer below returns FALSE having written nothing when the write is
+	// refused, and the refusal is worded by `report_readonly` like any other:
+	// `f: is read only`, `f: array too large`, `f: assignment to invalid
+	// subscript range`.
+	static constexpr uint32_t kMaxArrayElements = 1u << 24;
+	// The elements are copied in; the state owns them from here.
+	[[nodiscard]] bool set_array(std::string_view name,
+	                             std::span<const std::string_view> elements);
+	// `f+=(...)`: an Array grows, a scalar becomes `(scalar, elements...)`, and
+	// an unset name becomes a new Array.
+	[[nodiscard]] bool append_array(std::string_view name,
+	                                std::span<const std::string_view> elements);
+	// ELEMENT WRITES (#283 step 4). An index is 1-based and a negative one counts
+	// back from the end; one that lands at 0 or before the start is refused,
+	// where zsh would prepend. A write past the end fills the gap with empty
+	// elements. An unset name becomes an Array; a scalar is refused, since
+	// assigning a scalar's characters is not built.
+	//
+	// `f[i]=v`.
+	[[nodiscard]] bool set_element(std::string_view name, int64_t index, std::string_view value);
+	// `f[i]+=v`: text appended to the element, which is empty when absent.
+	[[nodiscard]] bool append_element(std::string_view name, int64_t index,
+	                                  std::string_view value);
+	// `f[a,b]=(...)`, `f[i]=(...)` and `f[a,b]=v`: elements a..b replaced by
+	// `with`. `a > b` inserts before `a`, so `f[2]=()` deletes the second.
+	[[nodiscard]] bool splice(std::string_view name, int64_t first, int64_t last,
+	                          std::span<const std::string_view> with);
+	// `unset 'f[i]'`: the element becomes empty and the count stays, as in zsh.
+	// An index outside the Array is no write at all, and succeeds.
+	[[nodiscard]] bool clear_element(std::string_view name, int64_t index);
+	[[nodiscard]] bool is_array(std::string_view name) const;
+	// The element count, or zero for a name that is not an Array.
+	[[nodiscard]] size_t array_length(std::string_view name) const;
+	[[nodiscard]] bool lookup_value(std::string_view name, parameter_value& out) const override;
+
+	// A NAME'S WHOLE VALUE, put aside and put back - what an assignment that
+	// prefixes a command needs (`f=x cmd` must not destroy an Array `f`).
+	struct saved_value {
+		std::string name;
+		bool was_set = false;
+		bool was_array = false;
+		std::string value;
+		std::vector<char> bytes;
+		std::vector<uint32_t> ends;
+	};
+	[[nodiscard]] saved_value save_value(std::string_view name) const;
+	// Puts it back. A refusal - the command made the name readonly - is the
+	// correct outcome and nobody is told: a readonly variable stays readonly.
+	void restore_value(saved_value&& saved);
+
 	// --- the working directory, logical and physical --------------------------
 	//
 	// POSIX gives `cd`, `pwd` and the shell's own initialization ONE rule, and it
@@ -262,6 +323,8 @@ public:
 		bool assigned = false;   // false for a name marked but never assigned
 		bool exported = false;
 		bool readonly = false;
+		bool is_array = false;   // `value` is empty and `elements` holds it
+		array_view elements;
 	};
 	[[nodiscard]] std::vector<variable_row> variables() const;
 
@@ -527,6 +590,12 @@ public:
 		// command search and nothing else, and a script that wants `ls` in-process
 		// says `set -o leshnici` at its top.
 		bool leshnici = false;        // -o leshnici
+		// -o zsh (#283): zsh's readings where they conflict with sh's. Defaulted
+		// as leshnici is - ON interactively, OFF in a script and `-c` - so the
+		// corpus sees sh. ON, an unquoted Array element is exactly one field and an
+		// empty one is dropped; OFF, elements split and glob as `$@`'s do (zsh's
+		// `emulate sh`). Array SYNTAX works either way.
+		bool zsh = false;             // -o zsh
 	};
 
 	// One row per POSIX shell option: the letter, the `-o` spelling, and where the
@@ -540,7 +609,7 @@ public:
 		std::string_view name;  // empty when POSIX gives it no `-o` spelling
 		bool options::*field;
 	};
-	static constexpr size_t kOptionCount = 16;
+	static constexpr size_t kOptionCount = 17;
 	[[nodiscard]] static const std::array<option_descriptor, kOptionCount>&
 		option_table() noexcept;
 
@@ -1002,7 +1071,59 @@ private:
 		// empty x to every child, which dash does not (#71).
 		bool assigned = true;
 		origin where{};
+		// Which `_arrays` entry holds this name's elements, plus one; zero is a
+		// scalar (#283). In the padding after `where`: see the assert below.
+		uint32_t array_slot = 0;
 	};
+	// SCALARS PAY NOTHING FOR ARRAYS: the slot sits in padding the struct had
+	// anyway. Against a mirror rather than a literal, because the string's size
+	// is the library's (24 on libc++, 32 on libstdc++).
+	struct variable_without_arrays {
+		std::string value;
+		bool exported, readonly, assigned;
+		origin where;
+	};
+	static_assert(sizeof(variable) == sizeof(variable_without_arrays),
+	              "an array slot must not grow the scalar variable");
+
+	// An Array's elements (#283), packed: every element's bytes concatenated in
+	// `bytes`, and `ends[i]` one past element i's last byte, so `ends.size()` is
+	// the count. Two heap blocks whatever the length; `std::vector<char>` rather
+	// than a string, because a moved short string changes address and `_arrays`
+	// relocates as it grows.
+	struct array_storage {
+		std::vector<char> bytes;
+		std::vector<uint32_t> ends;
+	};
+	std::vector<array_storage> _arrays;
+	std::vector<uint32_t> _free_array_slots;  // released slots, reused last-in first
+	[[nodiscard]] array_storage& storage_of(const variable& v) noexcept {
+		return _arrays[v.array_slot - 1];
+	}
+	[[nodiscard]] const array_storage& storage_of(const variable& v) const noexcept {
+		return _arrays[v.array_slot - 1];
+	}
+	[[nodiscard]] array_view view_of(const variable& v) const noexcept {
+		const array_storage& a = storage_of(v);
+		return {a.bytes.data(), a.ends.data(), static_cast<uint32_t>(a.ends.size())};
+	}
+	// Gives `v` an empty Array of its own, or empties the one it has.
+	array_storage& make_array(variable& v);
+	// Makes `v` a scalar again, its slot back on the free list.
+	void release_array(variable& v) noexcept;
+	// The entry an array write lands in: refused (null) when readonly, created
+	// when absent. The hooks every write runs - PATH, OPTIND, FUNCNEST - run here.
+	[[nodiscard]] variable* array_target(std::string_view name, bool& created);
+	[[nodiscard]] bool fill_array(variable& v, std::span<const std::string_view> elements,
+	                              bool append);
+	// The entry an element write lands in, an Array whatever it was: null, with
+	// the refusal worded, for a readonly name or a scalar.
+	[[nodiscard]] variable* element_target(std::string_view name, bool& created);
+	// Elements [first, last) of `a`, 0-based, replaced by `with`; a `first` past
+	// the end pads with empty elements first. The one primitive every element
+	// write is, so a same-size replace moves no byte it does not have to.
+	[[nodiscard]] static bool replace_elements(array_storage& a, size_t first, size_t last,
+	                                           std::span<const std::string_view> with);
 	struct alias_entry {
 		explicit alias_entry(std::string_view v, origin w = {}) : value(v), where(w) {}
 		std::string value;

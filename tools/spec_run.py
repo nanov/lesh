@@ -273,7 +273,8 @@ def child_env(testee: str) -> dict[str, str]:
     return env
 
 
-def run_shell(shell: str, testee: str, code: str, timeout: float, on_stdin: bool) -> Run:
+def run_shell(shell: str, testee: str, code: str, timeout: float, on_stdin: bool,
+              extra: list[str] | None = None) -> Run:
     """Run one snippet in its own process group, reaping the whole group on timeout.
 
     `on_stdin` picks the invocation form. The default is `shell -c code`; a
@@ -291,9 +292,12 @@ def run_shell(shell: str, testee: str, code: str, timeout: float, on_stdin: bool
     the rule stays: a runner that litters the tree it is testing is a runner nobody
     trusts, and any shell can be made to misread a case.
     """
+    # `extra` goes between the shell and `-c` - `zsh -f -o shwordsplit` for the
+    # zsh axis (#283), whose reference needs options to be the shell it stands for.
+    argv = [shell, *(extra or [])]
     with tempfile.TemporaryDirectory(prefix="spec.") as work:
         proc = subprocess.Popen(
-            [shell] if on_stdin else [shell, "-c", code],
+            argv if on_stdin else [*argv, "-c", code],
             cwd=work,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -326,6 +330,11 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--shell", default="./build/debug/lesh", help="shell under test")
     ap.add_argument("--ref", default="dash", help="reference shell (dash for the POSIX floor)")
+    ap.add_argument("--ref-arg", action="append", default=[],
+                    help="an argument for the reference shell before -c; repeatable "
+                         "(#283: `zsh -f` needs its options named)")
+    ap.add_argument("--shell-arg", action="append", default=[],
+                    help="an argument for the shell under test before -c; repeatable")
     ap.add_argument("--timeout", type=float, default=5.0)
     ap.add_argument("--verbose", "-v", action="store_true", help="show diffs for expected failures too")
     ap.add_argument("paths", nargs="*", default=["tests/spec"])
@@ -355,7 +364,8 @@ def main() -> int:
             # A DIVERGENCE IS NOT COMPARED. Its own expectation stands in for the
             # reference shell, which is not run at all here.
             if case.divergence is not None:
-                got = run_shell(args.shell, shell_testee, case.code, args.timeout, case.on_stdin)
+                got = run_shell(args.shell, shell_testee, case.code, args.timeout, case.on_stdin,
+                                args.shell_arg)
                 problems = ["      TIMED OUT (process group killed)"] if got.timed_out else []
                 problems += diff("stdout", got.stdout, case.expect.stdout)
                 problems += diff("status", str(got.status), str(case.expect.status))
@@ -370,8 +380,10 @@ def main() -> int:
                     print(f"  diverge {label}  ({case.divergence})")
                 continue
 
-            ref = run_shell(args.ref, ref_testee, case.code, args.timeout, case.on_stdin)
-            got = run_shell(args.shell, shell_testee, case.code, args.timeout, case.on_stdin)
+            ref = run_shell(args.ref, ref_testee, case.code, args.timeout, case.on_stdin,
+                            args.ref_arg)
+            got = run_shell(args.shell, shell_testee, case.code, args.timeout, case.on_stdin,
+                            args.shell_arg)
 
             problems = []
             if got.timed_out:
