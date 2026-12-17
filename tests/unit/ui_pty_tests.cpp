@@ -4409,13 +4409,19 @@ TEST(UiPtyExecution, APasteIntoCtrlRIsTheQueryAndNeverTheLineInBothModes) {
 		shell.type("\r");
 		EXPECT_TRUE(shell.wait_for("alpha-2 one", 2))
 			<< mode_name(execution) << ": saw: " << shell.seen();
-		ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << mode_name(execution);
+		// A FRESH prompt, counted by the bracketed-paste switch only a new prompt
+		// writes: the picker repaints `kPrompt` while it is open, so counting
+		// `kPrompt` alone is satisfied before the command has even run, and the
+		// next Ctrl-R would reach a cooked terminal (VREPRINT on macOS).
+		const std::string fresh_prompt = std::string{"\x1b[?2004h"} + std::string{kPrompt};
+		ASSERT_TRUE(shell.wait_for(fresh_prompt, 4)) << mode_name(execution);
 
 		// Esc leaves the line as it was - empty - whatever was pasted.
 		shell.type("\x12");
 		ASSERT_TRUE(shell.wait_for("history · global", 2)) << mode_name(execution);
 		shell.type("\x1b[200~beta\x1b[201~");
-		ASSERT_TRUE(shell.wait_for_uncoloured("1/1")) << mode_name(execution);
+		// The second `1/1`: the first picker already showed one.
+		ASSERT_TRUE(shell.wait_for_uncoloured("1/1", 2)) << mode_name(execution);
 		shell.type("\x1b");
 		// Past the lone Esc's disambiguation, so the next key is not Alt-e.
 		std::this_thread::sleep_for(std::chrono::milliseconds{300});
