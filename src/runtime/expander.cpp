@@ -792,7 +792,9 @@ bool expander::lookup_parameter(std::string_view name, std::string_view& out) no
 		out = std::string_view(block, joined.size());
 		return true;
 	}
-	if (name[0] >= '1' && name[0] <= '9') {
+	// From `0`, because a leading zero is still a decimal index: `${01}` is `$1`,
+	// `${010}` the tenth and `${00}` `$0` in bash, dash and zsh (#273).
+	if (name[0] >= '0' && name[0] <= '9') {
 		// AN INDEX PAST THE END IS AN UNSET PARAMETER, so this site CLAMPS - and the
 		// clamp is not a compromise here, it is the right answer arrived at cheaply.
 		// INT64_MAX is past every $# there can be, so a value too large to represent
@@ -809,6 +811,10 @@ bool expander::lookup_parameter(std::string_view name, std::string_view& out) no
 			parse_integer(name, numeric_site::positional_parameter_index);
 		if (parsed.status == numeric_parse::not_a_number)
 			return _params.lookup(name, out);
+		if (parsed.value == 0) {
+			out = _params.script_name_value();
+			return true;
+		}
 		return _params.positional_at(static_cast<size_t>(parsed.value), out);
 	}
 	return _params.lookup(name, out);

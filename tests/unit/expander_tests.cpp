@@ -1188,6 +1188,16 @@ TEST_F(ExpanderTest, APositionalIndexTooLargeToBeOneIsUnsetRatherThanWrapped) {
 	EXPECT_EQ(expand("echo [${4}]"), (std::vector<std::string>{"echo", "[]"}));
 }
 
+TEST_F(ExpanderTest, APositionalIndexWithLeadingZerosIsDecimal) {
+	// #273: `${01}` was empty. bash, dash and zsh read the digits as a decimal
+	// index - `${010}` is the tenth, not the eighth - and `${00}` is `$0`.
+	params.args = {"a", "b", "c", "d", "e", "f", "g", "h", "i", "j"};
+	EXPECT_EQ(expand("echo [${01}] [${002}] [${010}]"),
+	          (std::vector<std::string>{"echo", "[a]", "[b]", "[j]"}));
+	EXPECT_EQ(expand("echo [${00}]"),
+	          (std::vector<std::string>{"echo", "[lesh]"}));
+}
+
 // --- $'...' : the decoding, which is the EXPANDER's job (#75) ---------------
 //
 // Where the decoded bytes live is the whole design question, and the answer is
