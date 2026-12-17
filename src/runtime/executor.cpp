@@ -119,6 +119,15 @@ int foreground_status(pid_t pid, int wait_status) {
 	return 128 + WSTOPSIG(wait_status);
 }
 
+// Whether a command's prefix assignments (`NAME=value`, already expanded) set
+// PATH, which is what keeps such a command out of the hash table (#254).
+bool assigns_path(const arena_array<std::string_view>& assignments) noexcept {
+	for (const std::string_view a : assignments)
+		if (a.starts_with("PATH="))
+			return true;
+	return false;
+}
+
 // The path `command -p` searches: the one the system guarantees finds the standard
 // utilities, whatever $PATH holds. That is the whole point of the option -
 // `PATH= command -p cat` must still run cat, which is command-p.tst's 'executing
@@ -195,13 +204,24 @@ void exec_as_script(std::string_view self, const char* file, char** argv, char**
 // Split out of exec_or_die because the `exec` builtin must be able to SURVIVE a
 // failure: POSIX lets an interactive shell report and carry on, and a process
 // that has already _exit()ed cannot. A forked child still wants exec_or_die.
+//
+// `remembered` is the command hash table's pathname for argv[0] (#254), tried
+// FIRST and alone - one `execve` where the search below makes one per `$PATH`
+// directory up to the match. Any failure falls through to the full search, so
+// a remembered pathname whose file has gone costs one ENOENT and is never the
+// answer by itself.
 int search_and_exec(char** argv, char** env, std::string_view path_value,
-                    std::string_view self_path) {
+                    std::string_view self_path, const char* remembered = nullptr) {
 	if (std::strchr(argv[0], '/') != nullptr) {
 		execve(argv[0], argv, env);
 		if (errno == ENOEXEC)
 			exec_as_script(self_path, argv[0], argv, env);
 	} else {
+		if (remembered != nullptr) {
+			execve(remembered, argv, env);
+			if (errno == ENOEXEC)
+				exec_as_script(self_path, remembered, argv, env);
+		}
 		std::string candidate;
 		size_t at = 0;
 		int last_errno = ENOENT;
@@ -231,8 +251,8 @@ int search_and_exec(char** argv, char** env, std::string_view path_value,
 }
 
 [[noreturn]] void exec_or_die(char** argv, char** env, std::string_view path_value,
-                              std::string_view self_path) {
-	const int failure = search_and_exec(argv, env, path_value, self_path);
+                              std::string_view self_path, const char* remembered) {
+	const int failure = search_and_exec(argv, env, path_value, self_path, remembered);
 	// `not found`, dash's wording, rather than strerror's `No such file or
 	// directory`. The search looked in every directory on $PATH; naming the errno
 	// of the last attempt describes one of them and reads as a complaint about a
@@ -524,16 +544,21 @@ bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
 	const syntax::here_doc_body& body = t.here_doc_at(t[n].aux);
 	std::string_view text = t.here_doc_text(t[n].aux);
 
-	// `<<-` strips leading tabs from every line of the body.
+	// `<<-` strips leading tabs from every LINE of the body. In an expanding body
+	// a backslash-newline joins two physical lines into one, so the tabs after it
+	// are mid-line and stay, as in dash, bash and zsh; an escaped backslash
+	// before the newline joins nothing.
 	std::string stripped;
 	if (body.strip_tabs) {
 		stripped.reserve(text.size());
 		bool at_line_start = true;
+		bool escaped = false;
 		for (const char c : text) {
 			if (at_line_start && c == '\t')
 				continue;
 			stripped += c;
-			at_line_start = c == '\n';
+			at_line_start = c == '\n' && !(escaped && body.expand);
+			escaped = c == '\\' && !escaped;
 		}
 		text = stripped;
 	}
@@ -850,6 +875,15 @@ int tree_walking_executor::finish(int status) {
 	return status;
 }
 
+// ABANDONS THE LINE an interactive shell is running, the way SIGINT does (#52)
+// - out of every loop, function, `eval` and `.` back to run_input - but leaving
+// `status` as `$?` rather than 130. One unwind rather than two: every construct
+// that lets an interrupt out already lets this out.
+void tree_walking_executor::abandon_line(int status) {
+	_flow = control_flow::interrupted;
+	_abandoned_with = status;
+}
+
 void tree_walking_executor::interrupt_at_prompt() {
 	// BEFORE the traps, so a trap body reads the 130 the cancel produced - and
 	// after them too, because `run_pending_traps` restores `$?` around a body it
@@ -859,6 +893,7 @@ void tree_walking_executor::interrupt_at_prompt() {
 	run_pending_traps();
 	if (_flow == control_flow::interrupted)
 		_flow = control_flow::normal;
+	_abandoned_with.reset();
 	_state.set_last_status(128 + SIGINT);
 	// A CANCELLED LINE IS A BOUNDARY TOO (#199): no command ran, but the shell is
 	// between commands and about to read again, which is the whole of what the
@@ -952,9 +987,13 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		// returned the `:`'s 0, and the list above it set `$?` from that after
 		// `run_pending_traps` had set 130. The cancel the loop used to replay at the
 		// next prompt papered over it by setting 130 a second time.
+		//
+		// Unless the line was ABANDONED rather than interrupted, which unwinds the
+		// same way and leaves its own status: see abandon_line.
 		if (_flow == control_flow::interrupted) {
 			_flow = control_flow::normal;
-			status = 128 + SIGINT;
+			status = _abandoned_with.value_or(128 + SIGINT);
+			_abandoned_with.reset();
 			_state.set_last_status(status);
 		}
 		// `_input_ended` is a `return` outside any function or dot script, which
@@ -1189,6 +1228,8 @@ void tree_walking_executor::run_pending_traps() {
 
 	int signo = 0;
 	int interrupted_by = 0;
+	// Signals whose OWN trap body is running further up this stack. See below.
+	std::bitset<kMaxSignal> deferred;
 	while (_state.signals().take_pending(signo)) {
 		// ISSUE #52. SIGINT with no trap, in an interactive shell. Recorded and acted
 		// on AFTER the loop rather than here, so a trap on some other pending signal
@@ -1203,6 +1244,17 @@ void tree_walking_executor::run_pending_traps() {
 		const std::string command{_state.signals().trap_command(signo)};
 		if (command.empty())
 			continue;
+		// A TRAP DOES NOT INTERRUPT ITSELF. A signal that arrives while its own trap
+		// body runs waits until that body is done, and then the body runs again -
+		// from the loop it was taken in, not from inside itself. Running it at the
+		// body's next command boundary nested one body per delivery, so `trap 'kill
+		// -USR1 $$' USR1; kill -USR1 $$` recursed until SIGSEGV; zsh and bash run it
+		// in sequence instead (bash: `n=5` from a trap that re-raises until n is 5),
+		// which is what a blocked signal does in C. Left pending for the caller.
+		if (_trap_running[static_cast<size_t>(signo)]) {
+			deferred.set(static_cast<size_t>(signo));
+			continue;
+		}
 		// The status around a trap is preserved: a trap must not clobber `$?` for
 		// the command that follows it.
 		const int saved = _state.last_status();
@@ -1210,7 +1262,9 @@ void tree_walking_executor::run_pending_traps() {
 		// `return` with no operand report from inside it. See shell_state.
 		const std::optional<int> outer = _state.trap_entry_status();
 		_state.set_trap_entry_status(saved);
+		_trap_running.set(static_cast<size_t>(signo));
 		const int in_trap = run_source(command);
+		_trap_running.reset(static_cast<size_t>(signo));
 		_state.set_trap_entry_status(outer);
 		// An `exit` in the trap BODY decides the shell's status, and lesh threw that
 		// status away: `trap '(exit 2); exit 3' INT; kill -INT $$` exited 0, the
@@ -1222,6 +1276,12 @@ void tree_walking_executor::run_pending_traps() {
 		else
 			_state.set_last_status(saved);
 	}
+	// Put back AFTER the loop: noted inside it, take_pending would hand the same
+	// signal straight back and this would spin.
+	if (deferred.any())
+		for (int s = 1; s < kMaxSignal; ++s)
+			if (deferred.test(static_cast<size_t>(s)))
+				_state.signals().note_pending(s);
 	if (interrupted_by == 0)
 		return;
 
@@ -1359,44 +1419,63 @@ int tree_walking_executor::run_negation(const tree& t, node_index n) {
 }
 
 int tree_walking_executor::run_and_or(const tree& t, node_index n) {
-	const node& self = t[n];
-	LESH_ASSERT(self.children_count == 2);
+	// A LOOP UP THE LEFT SPINE, not recursion down it. The list is a left-deep
+	// tree with a node per operator and the parser builds it in a loop, so its
+	// length is no nesting and no depth limit bounds it: recursing overflowed the
+	// main stack at ~4,650 operators under ASan (#272 follow-up).
+	arena_array<node_index> spine{_pool, 16};
+	node_index leftmost = n;
+	while (t[leftmost].kind == node_kind::and_or) {
+		LESH_ASSERT(t[leftmost].children_count == 2);
+		spine.push(leftmost);
+		leftmost = t.child_of(t[leftmost], 0);
+	}
 
-	// The left operand's status is TESTED, so `set -e` must not fire on it. Only
-	// the last command of an and-or list can exit the shell. Nesting is left-deep,
-	// so suppressing the left child covers every operand but the last.
-	int left = 0;
+	// Every operand but the last is TESTED, so `set -e` must not fire on it. Only
+	// the last command of an and-or list can exit the shell.
+	int status = 0;
 	{
 		const errexit_suppression quiet{*this};
-		left = run_node(t, t.child_of(self, 0));
+		status = run_node(t, leftmost);
 	}
-	_state.set_last_status(left);
+	for (size_t i = spine.size(); i-- > 0;) {
+		const node& self = t[spine[i]];
+		_state.set_last_status(status);
 
-	// A `break`, `continue`, `return` or `exit` in the LEFT operand unwinds PAST
-	// the operator rather than being something the list gets to test: POSIX makes
-	// the unwind immediate, so `break && echo x` never reaches the echo.
-	//
-	// Reading `left` alone ran the right-hand side of every one of them, because
-	// `break`, `continue` and a bare `return` all report 0 and 0 is exactly what
-	// `&&` continues on - break-p.tst's 'breaking before &&', continue-p.tst's
-	// 'continuing before &&' and return-p.tst's 'returning before &&'. The `||`
-	// cases passed only because 0 is also what `||` stops on.
-	//
-	// `_status_tested` is deliberately left alone: this list did not short-circuit
-	// on a STATUS, and the unwind reaches the enclosing construct before any
-	// `set -e` test does.
-	if (_flow != control_flow::normal || _exit_requested)
-		return left;
+		// A `break`, `continue`, `return` or `exit` in the LEFT operand unwinds PAST
+		// the operator rather than being something the list gets to test: POSIX makes
+		// the unwind immediate, so `break && echo x` never reaches the echo.
+		//
+		// Reading the status alone ran the right-hand side of every one of them,
+		// because `break`, `continue` and a bare `return` all report 0 and 0 is
+		// exactly what `&&` continues on - break-p.tst's 'breaking before &&',
+		// continue-p.tst's 'continuing before &&' and return-p.tst's 'returning
+		// before &&'. The `||` cases passed only because 0 is also what `||` stops on.
+		//
+		// `_status_tested` is deliberately left alone: this list did not short-circuit
+		// on a STATUS, and the unwind reaches the enclosing construct before any
+		// `set -e` test does.
+		if (_flow != control_flow::normal || _exit_requested)
+			return status;
 
-	const bool is_and = t.token_at(self.aux).kind == syntax::token_kind::and_if;
-	if (is_and ? (left != 0) : (left == 0)) {
-		// Short-circuit: the list's LAST command never ran, so this status was
-		// tested rather than acted on and `set -e` must not fire on it.
-		_status_tested = true;
-		return left;
+		const bool is_and = t.token_at(self.aux).kind == syntax::token_kind::and_if;
+		if (is_and ? (status != 0) : (status == 0)) {
+			// Short-circuit: the list's LAST command never ran, so this status was
+			// tested rather than acted on and `set -e` must not fire on it.
+			_status_tested = true;
+			continue;
+		}
+
+		// The right operand of every operator but the outermost is a left operand
+		// of the one above it.
+		if (i == 0) {
+			status = run_node(t, t.child_of(self, 1));
+		} else {
+			const errexit_suppression quiet{*this};
+			status = run_node(t, t.child_of(self, 1));
+		}
 	}
-
-	return run_node(t, t.child_of(self, 1));
+	return status;
 }
 
 int tree_walking_executor::run_compound_list(const tree& t, node_index n) {
@@ -1675,6 +1754,17 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 // `. ./config` able to set variables the caller then reads.
 int tree_walking_executor::run_source(std::string_view source, bool echo_as_read,
                                       std::string_view file) {
+	// BOUNDED, like function calls (#271 follow-up): `e='eval "$e"'; eval "$e"` and
+	// a file that sources itself recursed here until SIGSEGV. zsh stops both near
+	// 1,000 levels with these words, fails that one `eval` or `.` with status 1 and
+	// carries on; FUNCNEST does not count them, and neither does this count
+	// functions. See kMaxSourceDepth for the number.
+	if (_source_depth >= kMaxSourceDepth) {
+		report("job table full or recursion limit exceeded");
+		return 1;
+	}
+	++_source_depth;
+	struct leave { int& d; ~leave() { --d; } } const leave_depth{_source_depth};
 	// A nested pool, holding ONE command's tree at a time: POSIX says `eval` and
 	// `.` READ their argument as shell input, and a shell reads one command at a
 	// time, so `eval 'alias e=echo<newline>e hi'` prints hi in dash. Each tree
@@ -1876,15 +1966,28 @@ bool tree_walking_executor::try_run_function(const tree&, arena_array<char*>& ar
 	const shell_state::function_definition target = *found;
 	const shell_state::command_origin caller = _state.command_origin_now();
 
-	if (_function_depth >= kMaxFunctionDepth) {
-		report("%s: recursion too deep", argv[0]);
+	// zsh's FUNCNEST (#269), and zsh's words. The depth is this PROCESS's, and a
+	// subshell is a fork that inherits it, so `f() { x=$(f); }` stops at the limit
+	// too instead of forking until fork fails - which is what zsh does.
+	//
+	// A non-interactive shell EXITS, as zsh's does: returning 1 and carrying on
+	// let `f() { f; f; }` make 2^500 calls. An interactive one ABANDONS THE LINE
+	// and is back at the prompt with `$?` at 1 - measured on zsh 5.9 over a pty:
+	// `f() { f; f; }; f; echo same-line` prints the message and nothing else, and
+	// `echo $?` then prints 1.
+	if (_function_depth >= _state.function_nest_limit()) {
+		report("%s: maximum nested function level reached; increase FUNCNEST?", argv[0]);
 		status = 1;
+		if (!_state.interactive())
+			_exit_requested = true;
+		else
+			abandon_line(status);
 		return true;
 	}
 
 	// POSIX: the positional parameters are REPLACED for the duration of the call
 	// and restored afterwards. $0 is not replaced - it stays the shell's name.
-	std::vector<std::string> saved = _state.positional();
+	std::vector<std::string> saved = _state.take_positional();
 	std::vector<std::string> arguments;
 	for (size_t i = 1; argv[i] != nullptr; ++i)
 		arguments.emplace_back(argv[i]);
@@ -2407,8 +2510,12 @@ void tree_walking_executor::become_command(arena_array<char*>& argv,
 	std::string_view path_value = standard_path();
 	if (!standard_path_wanted && !_state.lookup("PATH", path_value))
 		path_value = "/usr/bin:/bin";
+	// The table this child inherited (#254). Keyed by the `$PATH` value, so a
+	// prefix `PATH=... cmd` applied just above - or `command -p` - simply misses.
+	const std::string* remembered =
+		standard_path_wanted ? nullptr : _state.commands().find(argv[0], path_value);
 	exec_or_die(argv.data(), _state.environment_block(), path_value,
-	            _state.own_path());
+	            _state.own_path(), remembered != nullptr ? remembered->c_str() : nullptr);
 }
 
 // Expands the value of a NAME=value assignment, returning the whole thing with
@@ -2953,7 +3060,8 @@ bool tree_walking_executor::try_run_executor_builtin(
 	// `command` in its DESCRIBING form, `eval`, `.` and `wait`. Only the running
 	// form of `command` is stripped from argv before this point, so a `command`
 	// arriving here is asking about a name rather than to run one.
-	if (name != "command" && name != "eval" && name != "." && name != "wait")
+	if (name != "command" && name != "eval" && name != "." && name != "wait" &&
+	    name != "fc")
 		return false;
 
 	// POSIX 2.9.1 order: the redirections, then the assignments, then the command -
@@ -3032,6 +3140,14 @@ bool tree_walking_executor::try_run_executor_builtin(
 		} else {
 			status = describe_command(cmd, argv.data());
 		}
+	} else if (name == "fc") {
+		// `fc -s` and `fc -e` run what they found as `eval` runs its operands.
+		status = run_fc(
+			_state, argv.data(),
+			[](void* self, std::string_view source) {
+				return static_cast<tree_walking_executor*>(self)->run_source(source);
+			},
+			this);
 	} else {
 		status = run_wait(argv.data());
 	}
@@ -3432,6 +3548,14 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// the screen. Everything below - the handoff, the per-job reclaim, the
 	// interrupt note - then runs in the subshell exactly as it runs here, because
 	// a subshell waiting on a foreground child IS this situation.
+	// THE COMMAND HASH TABLE IS FILLED HERE, in the shell, before the fork
+	// (#254): the child inherits the answer and execs it directly, and the next
+	// run of the same name searches nothing. Not for `command -p`, whose search
+	// is the standard path's, and not when a prefix assigns PATH - that child
+	// searches a value the table was not filled under, and misses by itself.
+	if (!cmd.standard_path && std::strchr(argv[0], '/') == nullptr &&
+	    !assigns_path(expanded))
+		(void)_state.commands().remember(argv[0], _state.search_path(), true);
 	const pid_t pid = spawn(argv, {.foreground = true}, &expanded, &t, n,
 	                        cmd.standard_path);
 	if (pid == -1)

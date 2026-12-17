@@ -50,10 +50,10 @@
 // command, or when the directory's entries next change - zsh's command table and
 // fish's cache are staler than that.
 //
-// THE BOUNDARY IS ALSO THE `hash -r`. lesh keeps no command hash table and has
-// no `hash` builtin (`shell_state.h`, option `-h`); the one thing a `hash -r`
-// would have to flush here - kinds that could be stale - every command boundary
-// already flushes, `hash -r` included.
+// NOT THE COMMAND HASH TABLE. `hash -r` empties the runtime's table
+// (`runtime/command_hash.h`, #254); what it would have to flush here - kinds
+// that could be stale - every command boundary already flushes, `hash -r`
+// included.
 //
 // RE-TARGETED BY VALUE, NOT BY SIGNAL. `$PATH` is passed in on every call and
 // compared with the value the PATH side was built for (one `memcmp`); a

@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -472,7 +473,8 @@ TEST(Lexer, AnUnterminatedSubstitutionIsStillReportedAsOne) {
 TEST(Lexer, NestingDeeperThanTheScanFollowsIsReportedRatherThanMisScanned) {
 	// A stack that has lost its closers would leave the scan somewhere arbitrary
 	// and hand the expander a word nobody wrote, so past the limit the construct is
-	// reported as unterminated - a diagnostic, never a silently wrong answer.
+	// refused - a diagnostic, never a silently wrong answer. Since #272 the
+	// diagnostic says what happened: nested too deeply, not unterminated.
 	std::string deep;
 	for (int i = 0; i < 400; ++i)
 		deep += "${x-";
@@ -480,7 +482,7 @@ TEST(Lexer, NestingDeeperThanTheScanFollowsIsReportedRatherThanMisScanned) {
 	deep.append(400, '}');
 	lexer lx{deep};
 	const token t = lx.next();
-	EXPECT_EQ(t.error, token_error::unterminated_parameter_expansion);
+	EXPECT_EQ(t.error, token_error::nested_too_deeply);
 
 	std::string shallow;
 	for (int i = 0; i < 200; ++i)
@@ -714,4 +716,110 @@ TEST(Lexer, ASubstringExpansionIsOneSegmentBlanksAndAll) {
 	const token t = seg.next(lex_mode::word_interior);
 	EXPECT_EQ(t.kind, token_kind::seg_parameter);
 	EXPECT_EQ(t.length, 10u) << "one segment, the whole expansion";
+}
+
+// --- #272 ---------------------------------------------------------------------
+
+namespace {
+
+// Every segment of one word, by kind and text.
+std::vector<Lexed> segments_of(std::string_view word, lex_mode mode = lex_mode::word_interior) {
+	lexer lx{word};
+	std::vector<Lexed> out;
+	for (;;) {
+		const token t = lx.next(mode);
+		if (t.kind == token_kind::end || t.length == 0)
+			break;
+		out.push_back({t.kind, std::string(lx.text(t))});
+	}
+	return out;
+}
+
+} // namespace
+
+TEST(Lexer, DollarDoubleParenIsArithmeticOnlyWhenItClosesWithTwoParens) {
+	// B-12. `$((` opens arithmetic only if the paren matching its SECOND `(` is
+	// followed at once by the one matching its first; otherwise it is `$(` around
+	// a subshell, as bash and zsh read it. The segment scan counted parens and
+	// stopped at the first `)`, so `echo $((echo a); echo b)` printed `0; echo b)`
+	// while the word scan took the whole thing.
+	const struct { const char* word; token_kind kind; } cases[] = {
+		{"$((echo a); echo b)", token_kind::seg_command_sub},
+		{"$((echo a) )", token_kind::seg_command_sub},
+		{"$((1)+(2))", token_kind::seg_command_sub},
+		{"$((echo a) | cat)", token_kind::seg_command_sub},
+		{"$((1+2))", token_kind::seg_arithmetic},
+		{"$(( (1+2) * 3 ))", token_kind::seg_arithmetic},
+		{"$((1)\\\n)", token_kind::seg_arithmetic},
+		{"$((echo a))", token_kind::seg_arithmetic},
+		// A paren inside a quoted string or an inner substitution closes nothing.
+		{"$(( $(echo 1 \")\" >/dev/null; echo 2) + 1 ))", token_kind::seg_arithmetic},
+	};
+	for (const auto& c : cases) {
+		const auto segments = segments_of(c.word);
+		ASSERT_EQ(segments.size(), 1u) << c.word;
+		EXPECT_EQ(segments[0].kind, c.kind) << c.word;
+		EXPECT_EQ(segments[0].text, c.word);
+		// And the word scan agrees on where the word ends.
+		const auto words = lex_all(std::string("echo ") + c.word + " z");
+		ASSERT_EQ(words.size(), 3u) << c.word;
+		EXPECT_EQ(words[1].text, c.word);
+	}
+	// The same decision inside double quotes.
+	const auto quoted = segments_of("$((echo a); echo b)", lex_mode::double_quote_interior);
+	ASSERT_EQ(quoted.size(), 1u);
+	EXPECT_EQ(quoted[0].kind, token_kind::seg_command_sub);
+}
+
+TEST(Lexer, ABraceInsideAParameterExpansionDoesNotNest) {
+	// B-15. dash and bash close `${...}` at the first unquoted `}`: `${x#{}`
+	// trims a `{`, and `${x:-{a}b}` is `${x:-{a}` followed by `b}`. Counting the
+	// brace as nesting reported the first as unterminated.
+	EXPECT_EQ(lex_all("echo ${x#{}")[1].text, "${x#{}");
+	const auto segments = segments_of("${x:-{a}b}");
+	ASSERT_EQ(segments.size(), 2u);
+	EXPECT_EQ(segments[0].kind, token_kind::seg_parameter);
+	EXPECT_EQ(segments[0].text, "${x:-{a}");
+	EXPECT_EQ(segments[1].text, "b}");
+	// Inside `$(...)` the scan agrees.
+	EXPECT_EQ(lex_all("echo $(echo ${x#{}) z")[1].text, "$(echo ${x#{})");
+	// A nested EXPANSION still nests.
+	EXPECT_EQ(segments_of("${x:-${y}}")[0].text, "${x:-${y}}");
+}
+
+TEST(Lexer, NestingPastTheScanLimitSaysSoRatherThanUnterminated) {
+	// Lower item of #272: 300 nested `$(` were reported as "unterminated command
+	// substitution", which sends a reader to look for a paren that is there.
+	std::string deep;
+	for (int i = 0; i < 300; ++i)
+		deep += "$(";
+	for (int i = 0; i < 300; ++i)
+		deep += ")";
+	for (const lex_mode mode : {lex_mode::command, lex_mode::word_interior}) {
+		lexer lx{deep};
+		const token t = lx.next(mode);
+		EXPECT_EQ(t.error, token_error::nested_too_deeply);
+		EXPECT_STREQ(error_phrase(t.error), "nested too deeply");
+		EXPECT_FALSE(lx.incomplete()) << "closing more parens cannot help";
+	}
+	const std::string in_quotes = "\"" + deep + "\"";
+	lexer quoted{in_quotes};
+	EXPECT_EQ(quoted.next().error, token_error::nested_too_deeply);
+}
+
+TEST(Lexer, AKeywordScanInsideACommandSubstitutionIsLinear) {
+	// B-18. Every `c`, `i` and `e` inside `$(...)` scanned to the end of its word
+	// looking for `case`, `in` or `esac`, so a long word of them was quadratic:
+	// `x=$(echo eeee...)` with 100,000 of them took five seconds.
+	std::string word = "$(echo ";
+	word.append(400000, 'e');
+	word += "; case x in x) echo;; esac)";
+	const auto start = std::chrono::steady_clock::now();
+	const auto words = lex_all("x=" + word);
+	const auto took = std::chrono::steady_clock::now() - start;
+	ASSERT_EQ(words.size(), 1u);
+	EXPECT_EQ(words[0].text, "x=" + word);
+	EXPECT_LT(took, std::chrono::seconds(2)) << "quadratic again";
+	// A keyword spelled inside a longer word is not a keyword.
+	EXPECT_EQ(lex_all("echo $(echo xcase a in a) z")[1].text, "$(echo xcase a in a)");
 }

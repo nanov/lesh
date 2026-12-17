@@ -37,23 +37,6 @@ bool looks_like_assignment(std::string_view text) noexcept {
 	return false;
 }
 
-// True when a here-document delimiter carries quoting that suppresses expansion
-// in the body. A line continuation is not quoting, which flag_literal cannot say.
-bool delimiter_is_quoted(std::string_view raw) noexcept {
-	for (size_t i = 0; i < raw.size(); ++i) {
-		if (raw[i] == '\\') {
-			if (i + 1 < raw.size() && raw[i + 1] == '\n') {
-				++i;
-				continue;  // a continuation, not an escape
-			}
-			return true;
-		}
-		if (raw[i] == '\'' || raw[i] == '"')
-			return true;
-	}
-	return false;
-}
-
 // Reserved words are recognised by POSITION, not lexically. `if` is a keyword in
 // command position and an ordinary argument elsewhere - `echo if` prints `if`.
 // The lexer deliberately has no reserved-word token kind (#9); this is where the
@@ -118,13 +101,26 @@ public:
 	// and a line editor's highlighting honest when input is read one command at a
 	// time.
 	parser_impl(buffer_pool& pool, std::string_view source,
-	            const alias_source* aliases, uint32_t from = 0) noexcept
+	            const alias_source* aliases, uint32_t from = 0,
+	            parse_context context = parse_context::execution) noexcept
 		: _lexer(source, from), _tree(pool, source), _scratch(pool, 64),
-		  _aliases(aliases), _input_cursor(from) {
+		  _aliases(aliases), _input_cursor(from),
+		  _max_depth(context == parse_context::reactor ? kMaxReactorParseDepth
+		                                               : kMaxParseDepth) {
 		fill();
 	}
 
-	tree take() noexcept { return std::move(_tree); }
+	tree take() noexcept {
+		// Too deep is not incomplete, whatever ran out of input on the way: closing
+		// every construct would leave it exactly as deep, and an interactive reader
+		// that saw incomplete() would hold the user at PS2 for a line no
+		// continuation can fix.
+		if (_too_deep) {
+			_tree.set_incomplete(false);
+			_tree.set_too_deep(true);
+		}
+		return std::move(_tree);
+	}
 
 	void parse_program() noexcept { _tree.set_root(parse_body(false)); }
 
@@ -203,9 +199,13 @@ private:
 	node_index parse_body(bool one_command) noexcept {
 		const uint32_t mark = mark_scratch();
 		const uint32_t first = _index;
+		bool after_item = false;
 
 		while (peek().kind != token_kind::end) {
 			if (is_separator(peek().kind)) {
+				if (refuse_stray_separator(after_item))
+					continue;
+				after_item = false;
 				// A NEWLINE of the input ends a complete command: POSIX substitutes an
 				// alias when the command is READ, so `alias e=echo` on one line has to
 				// take effect before the next line is read. A newline drawn from an
@@ -221,7 +221,9 @@ private:
 			}
 
 			const uint32_t before = _index;
-			_scratch.push(parse_list_item());
+			const node_index item = parse_list_item();
+			_scratch.push(item);
+			after_item = _tree[item].kind != node_kind::async_list;
 
 			// PROGRESS GUARANTEE. Recovery that consumes nothing is not recovery, it
 			// is a hang. `;;` at top level ends a command without being a separator,
@@ -249,6 +251,23 @@ private:
 
 	static constexpr bool is_separator(token_kind k) noexcept {
 		return k == token_kind::newline || k == token_kind::semi || k == token_kind::amp;
+	}
+
+	// A `;` or `&` with no command before it, consumed as an error node (#272).
+	//
+	// The grammar has no empty `and_or`: a `separator_op` always FOLLOWS one, so
+	// `; echo b`, `echo a; ; echo b` and `echo a & ; echo b` are each a syntax
+	// error in dash and bash - lesh skipped every separator as if it were a
+	// newline and ran them all. A NEWLINE is different, because `newline_list` may
+	// stand anywhere a linebreak may: blank lines are not empty commands.
+	//
+	// `after_item` is whether the last thing read was a list item that did not
+	// consume its own `&` - `echo a &` already ended with its separator.
+	bool refuse_stray_separator(bool after_item) noexcept {
+		if (after_item || peek().kind == token_kind::newline)
+			return false;
+		_scratch.push(error_node(advance(), parse_error::unexpected_operator));
+		return true;
 	}
 
 	// One and-or list plus the `&` that may follow it, which makes it ASYNCHRONOUS.
@@ -481,7 +500,9 @@ private:
 
 	// A sequence of and_or lists, ending at a terminator or end of input. The body
 	// of every compound command, and what `program` is - so one walker handles all.
-	node_index parse_compound_list() noexcept {
+	// `empty_is_valid` for a case item's list, the one POSIX makes optional - where
+	// a stray separator has no require_list to speak for it.
+	node_index parse_compound_list(bool empty_is_valid = false) noexcept {
 		const uint32_t first = _index;
 		const uint32_t mark = mark_scratch();
 
@@ -489,8 +510,18 @@ private:
 		// item. All three end a compound list without being reserved words, and
 		// without them the list loops making no progress and error-nodes the
 		// closer.
+		bool after_item = false;
+		// The first stray `;` or `&` (see refuse_stray_separator), recorded rather
+		// than refused on the spot: in a list that ends up EMPTY - `if; then` -
+		// require_list names the construct, which says more than the separator
+		// does, and an error node made now would be the first defect in the tree.
+		constexpr uint32_t no_token = 0xFFFFFFFFu;
+		uint32_t stray = no_token;
 		for (;;) {
 			if (is_separator(peek().kind)) {
+				if (!after_item && peek().kind != token_kind::newline && stray == no_token)
+					stray = _index;
+				after_item = false;
 				advance();
 				continue;
 			}
@@ -512,10 +543,14 @@ private:
 			    at_list_terminator())
 				break;
 			const uint32_t before = _index;
-			_scratch.push(parse_list_item());
+			const node_index item = parse_list_item();
+			_scratch.push(item);
+			after_item = _tree[item].kind != node_kind::async_list;
 			if (_index == before)  // progress guarantee, as in parse_program
 				_scratch.push(error_node(advance(), parse_error::unexpected_operator));
 		}
+		if (stray != no_token && (_scratch.size() > mark || empty_is_valid))
+			_scratch.push(error_node(stray, parse_error::unexpected_operator));
 
 		node n;
 		n.kind = node_kind::compound_list;
@@ -641,8 +676,18 @@ private:
 			while (peek().kind == token_kind::word)
 				_scratch.push(word_node(advance(), node_kind::word));
 		}
-		while (is_separator(peek().kind))
+		// `sequential_sep: ';' linebreak | newline_list` - at most one `;`, and never
+		// an `&`. Skipping every separator ran `for i in a & do echo $i; done`, which
+		// dash, bash and zsh all refuse (#272).
+		if (peek().kind == token_kind::semi)
 			advance();
+		skip_newlines();
+		// The stray separator is the defect worth naming, rather than the `do`
+		// it stands in front of - which is there, and would be reported missing.
+		while (peek().kind == token_kind::semi || peek().kind == token_kind::amp) {
+			_scratch.push(error_node(advance(), parse_error::unexpected_operator));
+			skip_newlines();
+		}
 
 		// The `do_group`'s list is required even though the WORDLIST is not: `for i in;
 		// do echo x; done` iterates nothing and is valid, `for i in a; do done` is not.
@@ -668,18 +713,26 @@ private:
 		accept_keyword();  // `case`
 		parse_error defect = parse_error::none;
 
-		if (peek().kind == token_kind::word)    // the subject
+		// The subject is REQUIRED: `case; echo x` ran `echo x` at status 0 (#272).
+		if (peek().kind == token_kind::word)
 			_scratch.push(word_node(advance(), node_kind::word, word_role::case_subject));
+		else
+			record_missing(defect, parse_error::missing_operand);
 		// A `linebreak` is allowed on either side of `in`: `case a<newline>in` is one
 		// clause in dash. Without skipping it the `in` was read as the first PATTERN
 		// of the first item, which happened to produce dash's output for the cases
 		// that reach it and would have become a syntax error here.
+		//
+		// And ONLY a linebreak: `case a in ; a) ...` is a syntax error in dash, and
+		// skipping every separator here accepted it (#272).
 		skip_newlines();
-		require(reserved::kw_in, defect);
-		while (is_separator(peek().kind))
-			advance();
+		// Without its `in` there are no items to read: what follows is not a
+		// pattern list, and reading it as one named the wrong defect first.
+		const bool has_in = require(reserved::kw_in, defect);
+		skip_newlines();
 
-		while (peek().kind != token_kind::end && peek_reserved() != reserved::kw_esac) {
+		while (has_in && peek().kind != token_kind::end &&
+		       peek_reserved() != reserved::kw_esac) {
 			const uint32_t item_first = _index;
 			const uint32_t item_mark = mark_scratch();
 			uint32_t patterns = 0;
@@ -696,6 +749,10 @@ private:
 					break;
 				advance();  // `|` separates alternative patterns
 			}
+			// `case a in ) echo y;; esac` has no pattern at all, which the grammar's
+			// `pattern: WORD | pattern '|' WORD` does not allow (#272).
+			if (patterns == 0)
+				record_missing(item_defect, parse_error::missing_operand);
 			// The `)` closing the pattern list is what dash names for `case a in`
 			// itself - `expecting ")"`. Recorded on the ITEM rather than on the clause
 			// so `case a in a) x;; b x;; esac` points at the item that is wrong.
@@ -704,7 +761,7 @@ private:
 			// NOT require_list: a case item's `compound_list` is the one POSIX makes
 			// optional, so `case a in b) ;; esac` and `case a in esac` are both valid
 			// and dash runs them. The other exception is `program` itself (#58).
-			_scratch.push(parse_compound_list());
+			_scratch.push(parse_compound_list(/*empty_is_valid=*/true));
 
 			// Read before the terminator is consumed, so the node records which one
 			// closed IT rather than whatever follows.
@@ -725,8 +782,9 @@ private:
 
 			if (peek().kind == token_kind::dsemi || peek().kind == token_kind::semi_and)
 				advance();
-			while (is_separator(peek().kind))
-				advance();
+			// `case_item: pattern ')' compound_list DSEMI linebreak` - a linebreak and
+			// nothing else, so `a) echo;; ; esac` is refused as dash refuses it.
+			skip_newlines();
 			if (_index == item_first)  // progress guarantee
 				break;
 		}
@@ -904,8 +962,10 @@ private:
 		const uint32_t name_token = advance();  // the name
 		advance();  // (
 		advance();  // )
-		while (is_separator(peek().kind))
-			advance();
+		// `fname '(' ')' linebreak function_body`: newlines may stand here and
+		// nothing else may. Skipping every separator made `f() & { ...; }` and
+		// `f() ; { ...; }` definitions (#272).
+		skip_newlines();
 
 		const uint32_t mark = mark_scratch();
 		// The body is a compound command - in practice a brace group, but POSIX
@@ -961,7 +1021,15 @@ private:
 			try_substitute_alias();
 	}
 
-	[[nodiscard]] node_index parse_command_or_compound() noexcept {
+	// `required` is false only where the grammar lets a command be absent - see
+	// parse_command.
+	[[nodiscard]] node_index parse_command_or_compound(bool required = true) noexcept {
+		// THE ONE PLACE A LEVEL OF NESTING IS ENTERED. Every compound command and
+		// every function body arrives through here, so a counter compare here is
+		// the whole of the guard; see kMaxParseDepth for the size.
+		const depth_guard guard{*this};
+		if (guard.too_deep())
+			return too_deep_node();
 		substitute_word();
 		if (peek().kind == token_kind::lparen)
 			return attach_trailing_redirects(parse_subshell());
@@ -974,8 +1042,34 @@ private:
 			case reserved::kw_for:    return attach_trailing_redirects(parse_for());
 			case reserved::kw_case:   return attach_trailing_redirects(parse_case());
 			case reserved::kw_lbrace: return attach_trailing_redirects(parse_brace_group());
-			default:                  return parse_command();
+			default:                  return parse_command(required);
 		}
+	}
+
+	// Counts one level of recursion for as long as it lives. Entering past the
+	// limit is still counted, so the destructor is unconditional; the caller asks
+	// too_deep() and does not descend.
+	class depth_guard {
+	public:
+		explicit depth_guard(parser_impl& p) noexcept : _p(p) { ++_p._depth; }
+		~depth_guard() { --_p._depth; }
+		depth_guard(const depth_guard&) = delete;
+		depth_guard& operator=(const depth_guard&) = delete;
+		[[nodiscard]] bool too_deep() const noexcept { return _p._depth > _p._max_depth; }
+
+	private:
+		parser_impl& _p;
+	};
+
+	// Where the next level would have begun, an error node that consumes nothing.
+	// Every caller already has a progress guarantee, so the rest of the input is
+	// read at this depth as a run of error nodes - linear, and no deeper.
+	node_index too_deep_node() noexcept {
+		// An interior's depth is the expander's to report, as every other defect
+		// inside one is (mark_incomplete).
+		if (!_in_sub_parse)
+			_too_deep = true;
+		return error_node(_index, parse_error::nested_too_deeply);
 	}
 
 	// One token of lookahead, lexed on demand so the parser keeps control of the
@@ -1125,13 +1219,30 @@ private:
 
 		// Before the `!` test, because an alias may expand to one: `alias e='! echo'`.
 		substitute_word();
+		// An alias that substituted to NOTHING may leave nothing to run, and that is
+		// not the user's syntax error: `alias a=` then `a` alone runs in dash and
+		// bash. Only this position is excused; the substitution is what consumed the
+		// word, so the empty command is the alias's, not the grammar's.
+		const bool aliased = _index != first;
 
 		// `! pipeline` inverts the pipeline's status: zero becomes one and anything
 		// non-zero becomes zero. POSIX puts Bang in the pipeline production, so it
 		// binds to the WHOLE pipeline - `! a | b` negates the pipeline, not `a`.
 		if (accept(reserved::kw_bang)) {
+			// Each `!` is a level, so `! ! ! ...` a million long is refused rather
+			// than recursed through (#271 B-2).
+			const depth_guard guard{*this};
 			const uint32_t child_mark = mark_scratch();
-			_scratch.push(parse_pipeline());
+			if (guard.too_deep())
+				_scratch.push(too_deep_node());
+			// A BARE `!`, with nothing after it but the end of the command: bash and
+			// zsh run it to status 1, and only dash refuses. Kept running rather than
+			// becoming #272's empty-command error, which is for a command an
+			// OPERATOR promised.
+			else if (ends_command(peek().kind) && peek().kind != token_kind::pipe)
+				_scratch.push(parse_command(/*required=*/false));
+			else
+				_scratch.push(parse_pipeline());
 			node neg;
 			neg.kind = node_kind::negation;
 			neg.first_token = first;
@@ -1141,10 +1252,15 @@ private:
 		}
 
 		const uint32_t mark = mark_scratch();
-		_scratch.push(parse_command_or_compound());
+		_scratch.push(parse_command_or_compound(/*required=*/!aliased));
 		while (peek().kind == token_kind::pipe) {
 			advance();
 			skip_linebreak();
+			// `!` opens a PIPELINE, so after a `|` it is a word in command position
+			// that the grammar never accepts: `true | ! true` ran a command called
+			// `!`. dash, bash and zsh all refuse it (#272).
+			if (peek_reserved() == reserved::kw_bang)
+				_scratch.push(error_node(advance(), parse_error::unexpected_operator));
 			_scratch.push(parse_command_or_compound());
 		}
 
@@ -1164,7 +1280,14 @@ private:
 		return _tree.add_node(n);
 	}
 
-	node_index parse_command() noexcept {
+	// `required` says the grammar promised a command here, which is everywhere but
+	// after a bare `!` and after an alias that substituted to nothing. A required
+	// command that turns out EMPTY - no word, no assignment, no redirection - is
+	// #272's B-7: `echo a |` ran `echo a`, `echo a | ; echo b` ran `echo b`, and
+	// `| echo hi` ran `echo hi`, each at status 0 where dash and bash refuse. At the
+	// END of the input it is incomplete as well, which is what makes an
+	// interactive `echo a |` answer with PS2 rather than run.
+	node_index parse_command(bool required = true) noexcept {
 		const uint32_t first = _index;
 		const uint32_t mark = mark_scratch();
 		bool seen_command_name = false;
@@ -1227,6 +1350,8 @@ private:
 		n.kind = node_kind::simple_command;
 		n.first_token = first;
 		n.last_token = _index > first ? _index - 1 : first;
+		if (required && _scratch.size() == mark)
+			record_missing(n.error, parse_error::missing_operand);
 		commit_children(n, mark);
 		return _tree.add_node(n);
 	}
@@ -1268,43 +1393,22 @@ private:
 			// expands. Re-scanned for the real thing.
 			const bool quoted = (_tree.token_at(pending.delimiter_token).flags &
 			                     syntax::flag_literal) == 0 &&
-			                    delimiter_is_quoted(text_of_token(pending.delimiter_token));
+			                    here_doc_delimiter_is_quoted(raw);
 			// The delimiter is compared with quote removal applied on the fly - see
 			// here_doc_delimiter_matches. `raw` is the word exactly as it was typed.
 
 			const node& n = _tree[pending.node];
 
 			const uint32_t body_start = at;
-			uint32_t body_end = at;
-			bool terminated = false;
+			// One logical line at a time - see find_here_doc_end, which the scan
+			// inside `$(...)` asks too, so the two cannot disagree.
+			const here_doc_extent extent = find_here_doc_end(
+				src, at, raw, n.aux != 0xFFFFFFFFu && _tree.here_doc_at(n.aux).strip_tabs,
+				/*joins_lines=*/!quoted);
+			const uint32_t body_end = extent.body_end;
+			at = extent.resume;
 
-			while (at <= src.size()) {
-				const size_t nl = src.find('\n', at);
-				const std::string_view line = src.substr(
-					at, nl == std::string_view::npos ? std::string_view::npos : nl - at);
-
-				// <<- strips leading tabs from the body AND from the delimiter line.
-				std::string_view compared = line;
-				if (n.aux != 0xFFFFFFFFu && _tree.here_doc_at(n.aux).strip_tabs)
-					while (!compared.empty() && compared.front() == '\t')
-						compared.remove_prefix(1);
-
-				if (here_doc_delimiter_matches(raw, compared)) {
-					terminated = true;
-					at = nl == std::string_view::npos ? static_cast<uint32_t>(src.size())
-					                                  : static_cast<uint32_t>(nl + 1);
-					break;
-				}
-				if (nl == std::string_view::npos) {
-					body_end = static_cast<uint32_t>(src.size());
-					at = body_end;
-					break;
-				}
-				body_end = static_cast<uint32_t>(nl + 1);
-				at = body_end;
-			}
-
-			if (!terminated) {
+			if (!extent.terminated) {
 				// An unterminated here-doc is INCOMPLETE, not malformed: an
 				// interactive shell answers it with a continuation prompt.
 				mark_incomplete();
@@ -1701,13 +1805,19 @@ private:
 	bool _in_sub_parse = false;
 	// The depth a substitution found right now would have. See kMaxSubParseDepth.
 	uint32_t _sub_depth = 0;
+	// Compound levels entered and not yet left. See depth_guard.
+	uint32_t _depth = 0;
+	// A level was refused for depth, in the input itself rather than an interior.
+	bool _too_deep = false;
+	// kMaxParseDepth or kMaxReactorParseDepth, by the stack the parse runs on.
+	uint32_t _max_depth;
 };
 
 } // namespace
 
 tree parse(buffer_pool& pool, std::string_view source,
-           const alias_source* aliases) noexcept {
-	parser_impl p{pool, source, aliases};
+           const alias_source* aliases, parse_context context) noexcept {
+	parser_impl p{pool, source, aliases, 0, context};
 	p.parse_program();
 	p.parse_sub_interiors();
 	return p.take();

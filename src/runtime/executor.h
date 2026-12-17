@@ -5,7 +5,9 @@
 #include "runtime/shell_state.h"
 #include "syntax/ast.h"
 
+#include <bitset>
 #include <csignal>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -388,6 +390,7 @@ private:
 		tree_walking_executor& _owner;
 	};
 	void run_pending_traps();
+	void abandon_line(int status);
 	// Runs the EXIT trap. True when the BODY itself called `exit`, in which case
 	// `status` is the status the shell must exit with - `trap 'exit 7' EXIT` wins
 	// over the `exit 1` that reached the trap, and a body that merely ran commands
@@ -734,10 +737,28 @@ private:
 	// not, which is dash's answer for all three.
 	int _loop_depth = 0;
 
-	// Guards runaway recursion. A shell function that calls itself unconditionally
-	// would otherwise exhaust the stack rather than reporting anything.
-	static constexpr int kMaxFunctionDepth = 256;
+	// Guards runaway recursion: shell functions running in this process, compared
+	// against FUNCNEST (shell_state::function_nest_limit). A function that calls
+	// itself unconditionally would otherwise exhaust the stack rather than
+	// reporting anything.
 	int _function_depth = 0;
+	// How many run_source calls are open: `eval`, `.`, trap bodies and command
+	// substitutions. A command substitution is a fork that inherits the count,
+	// so recursion through `$(eval ...)` stops too rather than forking on.
+	int _source_depth = 0;
+	// The status an ABANDONED line leaves, while that unwind is in flight. See
+	// abandon_line.
+	std::optional<int> _abandoned_with;
+	// Signals whose trap body is running: a trap does not interrupt itself. See
+	// run_pending_traps.
+	std::bitset<kMaxSignal> _trap_running;
+	// Measured per level, release / debug: `eval` 1,552 / 11,488 bytes, `eval`
+	// inside a loop, a group, a `for` and a `case` 3,632 / 28,800, and a dot
+	// script that sources itself 5,904 / 18,176. zsh stops near 1,000, which on
+	// the 8 MB main stack of `lesh -c` - the smallest this runs on - would put the
+	// dot script at 5.9 MB in release. 500 keeps it at 2.9 MB, the same budget
+	// FUNCNEST's default leaves.
+	static constexpr int kMaxSourceDepth = 500;
 	// Background jobs, so `wait` can reap them and they do not become zombies.
 	std::vector<pid_t> _background;
 

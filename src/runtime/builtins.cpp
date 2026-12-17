@@ -6,6 +6,7 @@
 #include "substrate/char_utils.h"
 #include "substrate/numeric.h"
 
+#include <cctype>
 #include <cerrno>
 #include <cstdint>
 #include <csignal>
@@ -19,6 +20,7 @@
 #include <utility>
 #include <vector>
 #include <algorithm>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 // `__fpurge` lives here on glibc and musl; the BSDs and macOS spell it `fpurge`
@@ -189,7 +191,15 @@ builtin_result builtin_pwd(shell_state& state, char** argv) {
 // and 'non-existing file in operand component (-L)' fail dash for. `offender` is
 // the prefix that failed so the diagnostic can name it, with errno as the stat
 // left it.
-bool canonicalize_logical(std::string_view path, std::string& out, std::string& offender) {
+//
+// `trusted` is the length of the PWD the operand was joined onto, or 0. A prefix
+// inside it is the shell's own last-known directory, not a claim the operand
+// made, and it is not stat()ed: a directory removed under the shell would fail
+// the check and `cd ..` from it would be refused, where bash, dash and zsh all go
+// to the surviving parent (#273 B-9). The chdir still decides whether the result
+// exists.
+bool canonicalize_logical(std::string_view path, std::string& out, std::string& offender,
+                          size_t trusted = 0) {
 	std::vector<std::string_view> parts;
 	// The check is only meaningful for an ABSOLUTE path, which is all cd hands over:
 	// curpath has PWD prepended before it gets here. A relative path would be
@@ -203,12 +213,18 @@ bool canonicalize_logical(std::string_view path, std::string& out, std::string& 
 			at, slash == std::string_view::npos ? std::string_view::npos : slash - at);
 		if (part == "..") {
 			if (!parts.empty()) {
+				std::string prefix;
 				if (absolute) {
-					std::string prefix;
 					for (const auto& kept : parts) {
 						prefix += '/';
 						prefix.append(kept);
 					}
+				}
+				// The shell's own PWD is not checked: see the note above the function.
+				const bool own = prefix.size() <= trusted &&
+					path.compare(0, prefix.size(), prefix) == 0 &&
+					(prefix.size() == path.size() || path[prefix.size()] == '/');
+				if (absolute && !own) {
 					struct stat info{};
 					if (::stat(prefix.c_str(), &info) != 0) {
 						offender = std::move(prefix);
@@ -361,7 +377,17 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 	// would make every relative operand resolve against a directory the shell is not
 	// in. `pwd` falls back by the same rule, so the two cannot disagree.
 	const std::string previous_pwd = state.logical_working_directory();
+	if (previous_pwd.empty() && (curpath.empty() || curpath[0] != '/')) {
+		// No directory to extend a relative operand onto: getcwd failed (the
+		// directory was removed) and PWD offers no absolute name. Joining onto ""
+		// would resolve against `/` - the one answer that must never come out of
+		// `cd ..` (#273 B-9). dash refuses here too.
+		report("cd: %s: %s", operand.c_str(), std::strerror(errno ? errno : ENOENT));
+		return {2};
+	}
+	size_t trusted = 0;
 	if (curpath.empty() || curpath[0] != '/') {
+		trusted = previous_pwd.size();
 		std::string joined = previous_pwd;
 		joined += '/';
 		joined += curpath;
@@ -392,7 +418,7 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 		}
 	} else {
 		std::string offender;
-		if (!canonicalize_logical(curpath, next_pwd, offender)) {
+		if (!canonicalize_logical(curpath, next_pwd, offender, trusted)) {
 			report("cd: %s: %s", offender.c_str(), std::strerror(errno));
 			return {2};
 		}
@@ -517,6 +543,10 @@ bool test_unary(std::string_view op, const char* operand, test_failure& fail) {
 			fail = {"Illegal number", text};
 			return false;
 		}
+		// No descriptor is outside an int, and casting one there asked about a
+		// different fd: 4294967296 + N truncated to N (#273).
+		if (fd < 0 || fd > INT32_MAX)
+			return false;
 		return isatty(static_cast<int>(fd)) == 1;
 	}
 	// -h and -L ask about the LINK, so they must not follow it; everything else
@@ -601,9 +631,19 @@ bool test_binary(const char* left, std::string_view op, const char* right,
 			return op == "-ot";
 		if (!have_second)
 			return op == "-nt";
+		// Nanoseconds, as bash, dash and zsh compare: two files written in the same
+		// second are still ordered (#273).
+		const auto mtime = [](const struct stat& s) {
+#if defined(__APPLE__)
+			const timespec& t = s.st_mtimespec;
+#else
+			const timespec& t = s.st_mtim;
+#endif
+			return std::pair{static_cast<int64_t>(t.tv_sec), static_cast<int64_t>(t.tv_nsec)};
+		};
 		if (op == "-nt")
-			return first.st_mtime > second.st_mtime;
-		return first.st_mtime < second.st_mtime;
+			return mtime(first) > mtime(second);
+		return mtime(first) < mtime(second);
 	}
 	int64_t x = 0;
 	int64_t y = 0;
@@ -638,6 +678,13 @@ bool test_two(char** args, test_failure& fail) {
 	return false;
 }
 
+// How deep `(` may nest in a `test` expression (#271 B-4). Each level is four
+// frames - expression, and, negation, primary - measured at 176 bytes in release
+// and 2,656 under ASan, so 1,024 levels is 0.2 MB and 2.7 MB against the 8 MB
+// main stack of `lesh -c`, the smallest this runs on. No script nests a `test`
+// expression a tenth as deep.
+constexpr int kMaxTestNesting = 1024;
+
 // The expression grammar, for more than four arguments and for the counts POSIX
 // leaves unspecified. Only reached after the count rules have had their say.
 //
@@ -651,6 +698,8 @@ struct test_parser {
 	size_t count = 0;
 	size_t at = 0;
 	test_failure fail;
+	// Open parentheses. See kMaxTestNesting.
+	int depth = 0;
 
 	[[nodiscard]] std::string_view peek() const {
 		return at < count ? std::string_view{args[at]} : std::string_view{};
@@ -679,12 +728,15 @@ struct test_parser {
 		return value;
 	}
 
+	// A run of `!` is a PARITY, counted rather than recursed on (#271 B-4): one
+	// frame per `!` let 300,000 of them overflow the stack.
 	bool parse_negation() {
-		if (peek() == "!") {
+		bool negate = false;
+		while (peek() == "!") {
 			++at;
-			return !parse_negation();
+			negate = !negate;
 		}
-		return parse_primary();
+		return parse_primary() != negate;
 	}
 
 	bool parse_primary() {
@@ -693,8 +745,17 @@ struct test_parser {
 			return false;
 		}
 		if (peek() == "(") {
+			// A parenthesis IS a recursion, through the whole grammar - four frames
+			// a level. Bounded so that a run of them is a diagnostic rather than
+			// SIGSEGV (#271 B-4); see kMaxTestNesting.
+			if (depth >= kMaxTestNesting) {
+				fail = {"expression nested too deeply", {}};
+				return false;
+			}
 			++at;
+			++depth;
 			const bool value = parse_expression();
+			--depth;
 			if (!fail.message && peek() != ")") {
 				fail = {"closing paren expected", {}};
 				return false;
@@ -1130,7 +1191,36 @@ constexpr auto kSet = args::spec<set_scan>(
 		.plus_sigil()
 		.help("set the option NAME names; with no NAME, list the options"));
 
+// Bare `set`: every assigned variable, sorted, one `NAME=VALUE` a line in a form
+// the shell reads back (#273 B-13). The quoting is bash's and zsh's - bare when
+// no byte needs it, single quotes otherwise - where dash quotes every value.
+void print_variables(const shell_state& state) {
+	const auto plain = [](unsigned char c) {
+		return std::isalnum(c) || c == '_' || c == '/' || c == '.' || c == ',' ||
+		       c == ':' || c == '@' || c == '%' || c == '+' || c == '-' || c == '=';
+	};
+	for (const auto& row : state.variables()) {
+		if (!row.assigned)
+			continue;
+		std::fwrite(row.name.data(), 1, row.name.size(), stdout);
+		std::fputc('=', stdout);
+		bool bare = !row.value.empty();
+		for (const char c : row.value)
+			bare = bare && plain(static_cast<unsigned char>(c));
+		if (bare)
+			std::fwrite(row.value.data(), 1, row.value.size(), stdout);
+		else
+			print_single_quoted(row.value);
+		std::fputc('\n', stdout);
+	}
+}
+
 builtin_result builtin_set(shell_state& state, char** argv) {
+	if (argv[1] == nullptr) {
+		print_variables(state);
+		return {0};
+	}
+
 	// The scan IS the option state, seeded from it. A word that is refused half way
 	// therefore leaves the letters it had already applied applied - `set -x -Z`
 	// turns on xtrace and then reports - which is what the loop this replaces did,
@@ -1195,6 +1285,14 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 	// than unconditional. A bare `set --` DOES clear them, which is why the
 	// separator is a fact the driver hands back rather than one re-read from argv.
 	size_t i = static_cast<size_t>(cur + 1 - argv);
+	// A lone `-` is not an operand: bash and dash end the options there and turn
+	// -x and -v off, POSIX's obsolescent spelling of `set +xv --` (#273 B-13).
+	// Alone it keeps the positional parameters, as `set --` does not.
+	if (!separator && argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] == '\0') {
+		state.opts().trace = false;
+		state.opts().verbose = false;
+		++i;
+	}
 	if (argv[i] != nullptr || separator) {
 		std::vector<std::string> positional;
 		for (; argv[i] != nullptr; ++i)
@@ -1555,7 +1653,9 @@ builtin_result builtin_kill(shell_state&, char** argv) {
 		}
 		if (o.list)
 			list = true;
-		if (!o.signal.empty())
+		// NULL data is "no -s"; an empty view is `-s ''`, which names no signal
+		// and is refused below rather than taken for SIGTERM (#273 B-14).
+		if (o.signal.data() != nullptr)
 			signal_operand = o.signal.data();  // a view into argv, nul-terminated
 		cur += step.consumed;
 		if (step.done)
@@ -1825,7 +1925,12 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	if (argv[first] == nullptr)
 		return {assign("REPLY", line.text) ? status : 2};
 
-	const std::string_view ifs = state.ifs();
+	// A COPY, because IFS may be one of the targets (#271 B-1): `read IFS x y`
+	// assigns IFS from the first field and goes on splitting with this value, and
+	// a view of the old one dangled the moment that assignment reallocated it - a
+	// heap-use-after-free. bash and dash split the whole line on the IFS `read`
+	// started with. Three bytes by default, so the small-string buffer holds it.
+	const std::string ifs{state.ifs()};
 	const std::vector<line_field> fields = split_line(line, ifs);
 	const size_t names = argc_of(argv) - first;
 
@@ -2085,8 +2190,26 @@ builtin_result builtin_getopts(shell_state& state, char** argv) {
 }
 
 builtin_result builtin_times(shell_state&, char**) {
-	// POSIX requires the format; the values come from the process itself.
-	std::printf("0m0.000s 0m0.000s\n0m0.000s 0m0.000s\n");
+	// The shell's own user and system time, then its waited-for children's, in
+	// POSIX's `%dm%fs` shape with bash's three decimals (#273: this printed
+	// zeros, a stub that succeeds). getrusage rather than times(3), whose clock
+	// ticks are coarser than the microseconds rusage carries.
+	const auto print = [](const timeval& t) {
+		const long long ms = static_cast<long long>(t.tv_sec) * 1000 + t.tv_usec / 1000;
+		std::printf("%lldm%lld.%03llds", ms / 60000, (ms / 1000) % 60, ms % 1000);
+	};
+	struct rusage self{};
+	struct rusage children{};
+	::getrusage(RUSAGE_SELF, &self);
+	::getrusage(RUSAGE_CHILDREN, &children);
+	print(self.ru_utime);
+	std::fputc(' ', stdout);
+	print(self.ru_stime);
+	std::fputc('\n', stdout);
+	print(children.ru_utime);
+	std::fputc(' ', stdout);
+	print(children.ru_stime);
+	std::fputc('\n', stdout);
 	return {0};
 }
 
@@ -2967,6 +3090,8 @@ constexpr entry kBuiltins[] = {
 	{"readonly", builtin_readonly, kDeclaration.view()},
 	{"test", builtin_test}, {"[", builtin_test},
 	{"help", builtin_help},
+	{"hash", utility::hash}, {"type", utility::type},
+	{"ulimit", utility::ulimit}, {"umask", utility::umask},
 };
 
 constexpr bool has_handler(std::string_view name) {
@@ -3144,6 +3269,9 @@ prompt_console::~prompt_console() = default;
 // that has to be answered before anything reaches it.
 editor_console::~editor_console() = default;
 history_console::~history_console() = default;
+void history_console::for_each_event_newest_first(
+	const std::function<bool(std::string_view)>&) const {}
+void history_console::replace_current(std::string_view) {}
 
 // And the visited directories' (#251).
 directory_console::~directory_console() = default;

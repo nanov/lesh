@@ -135,6 +135,11 @@ enum class parse_error : uint16_t {
 	// carried by the word - a construct with a piece missing is still that
 	// construct, which is what the line editor wants to highlight (#49).
 	missing_terminator,
+	// The input nests compound commands deeper than kMaxParseDepth. Not
+	// incomplete - closing every construct would leave it just as deep - and
+	// carried by an ERROR node standing where the next level would have begun
+	// (#271 B-2).
+	nested_too_deeply,
 };
 
 // What a compound command with a piece missing is CALLED in a diagnostic. The
@@ -179,6 +184,10 @@ enum class parse_error : uint16_t {
 		case node_kind::for_loop:    return "for loop with no variable name or an empty body";
 		case node_kind::subshell:    return "empty subshell";
 		case node_kind::brace_group: return "empty brace group";
+		// `case; echo x` and `case a in ) ...` (#272): the subject and a pattern
+		// are the two operands a case clause cannot do without.
+		case node_kind::case_clause: return "case command with no word";
+		case node_kind::case_item:   return "case item with no pattern";
 		default:                     return nullptr;
 	}
 }
@@ -285,6 +294,41 @@ struct sub_parse {
 // path and each level re-reads the text of every level inside it.
 inline constexpr uint32_t kMaxSubParseDepth = 256;
 
+// How deeply compound commands may nest before an EXECUTION parse refuses with
+// "nested too deeply" (#271 B-2; parse_context). The parser is recursive
+// descent, so a level is stack: a `(` is six frames, and 10,000 of them killed
+// `lesh -n` with SIGSEGV.
+//
+// SIZED FROM THE SMALLEST STACK AN EXECUTION PARSE RUNS ON, the 8 MB main
+// stack (the execution fiber has 8 MB in release and 16 MB under ASan), and from
+// the dearest production, `case`, under ASan - the build where frames are five
+// times fatter. Measured on that stack (2026-12): `case` overflows at 1,336
+// levels under ASan, `if` at 1,556, `{` at 1,599; every shape at ~7,900 in
+// release. 1,000 levels of `case` peak at 6,100 KB of the 8,176 under ASan,
+// just over a quarter free; ParserStack asserts a fifth, so frame layout may
+// drift a little without the test calling it an overflow.
+//
+// ONE NUMBER FOR BOTH BUILDS, though release could take five times as many: a
+// script must not parse in the shell the user runs and be refused by the one
+// the corpus gates on. bash, dash and zsh take 20,000; no script a person wrote
+// nests a thousand deep, and a generated one that does gets a diagnostic
+// instead of a crash.
+//
+// The executor is cheaper per level than the parser on every shape: a tree that
+// parsed has never overflowed running, on either build, at any depth probed.
+//
+// A counter compare per command, and nothing else: see depth_guard.
+inline constexpr uint32_t kMaxParseDepth = 1000;
+
+// The same limit for a REACTOR parse - the editor's, on every keystroke, on a
+// fiber::default_stack_size() stack: 512 KB in release and 1 MB under ASan.
+// Measured per level (2026-12): ~1.1 KB in release and ~5.2 KB under ASan for
+// a subshell, ~6.2 KB under ASan for `case`. 100 levels of `case` peak at 615 KB
+// of that 1 MB including the fiber's own frames, and ParserStack asserts a
+// quarter of it stays free. Past it the parse degrades rather than refuses: see
+// parse_context.
+inline constexpr uint32_t kMaxReactorParseDepth = 100;
+
 // How many alias bodies a chain may cross. The parser's own substitution ceiling,
 // so the chain below can never be truncated - `alias a=b; alias b=c; ...` stops
 // being substituted before it stops being reportable.
@@ -321,6 +365,9 @@ public:
 		std::string_view text;
 		std::string_view name;
 		uint32_t invoked_at = 0;
+		// The virtual offset of the region's first byte. Ascending across the
+		// array, which is what lets region_of search rather than walk.
+		uint32_t base = 0;
 	};
 
 	tree(buffer_pool& pool, std::string_view source) noexcept
@@ -388,7 +435,7 @@ public:
 	uint32_t add_text_region(std::string_view text, std::string_view name,
 	                         uint32_t invoked_at) noexcept {
 		const uint32_t base = _region_end;
-		_regions.push({text, name, invoked_at});
+		_regions.push({text, name, invoked_at, base});
 		_region_end += static_cast<uint32_t>(text.size());
 		return base;
 	}
@@ -538,15 +585,35 @@ public:
 	[[nodiscard]] std::string_view text_at(uint32_t offset, uint32_t length) const noexcept {
 		if (offset < _source.size())
 			return _source.substr(offset, std::min<size_t>(length, _source.size() - offset));
-		uint32_t base = static_cast<uint32_t>(_source.size());
-		for (const text_region& region : _regions) {
-			const uint32_t end = base + static_cast<uint32_t>(region.text.size());
-			if (offset < end)
-				return region.text.substr(offset - base,
-				                          std::min<size_t>(length, end - offset));
-			base = end;
+		const text_region* region = region_of(offset);
+		if (region == nullptr)
+			return {};
+		const uint32_t end = region->base + static_cast<uint32_t>(region->text.size());
+		return region->text.substr(offset - region->base,
+		                           std::min<size_t>(length, end - offset));
+	}
+
+	// The registered region a virtual offset above the input falls in, or nullptr.
+	//
+	// A BINARY SEARCH, because there is one region per alias substitution and a
+	// script that leans on aliases registers tens of thousands: every token from
+	// an alias body is read back through here, so the linear walk this replaced
+	// made 80,000 `a x` lines in a brace group take 14 seconds where dash takes
+	// 0.17 (#272). An empty region holds no offset and is passed over.
+	[[nodiscard]] const text_region* region_of(uint32_t offset) const noexcept {
+		size_t lo = 0;
+		size_t hi = _regions.size();
+		while (lo < hi) {
+			const size_t mid = lo + (hi - lo) / 2;
+			const text_region& r = _regions[mid];
+			if (r.base + r.text.size() <= offset)
+				lo = mid + 1;
+			else
+				hi = mid;
 		}
-		return {};
+		if (lo == _regions.size() || offset < _regions[lo].base)
+			return nullptr;
+		return &_regions[lo];
 	}
 
 	// Walks a virtual offset out to the text the user typed. See invocation_site.
@@ -562,16 +629,7 @@ public:
 	[[nodiscard]] invocation_site invocation_of(uint32_t offset) const noexcept {
 		invocation_site site;
 		while (offset >= _source.size() && site.depth < kMaxAliasChain) {
-			uint32_t base = static_cast<uint32_t>(_source.size());
-			const text_region* found = nullptr;
-			for (const text_region& region : _regions) {
-				const uint32_t end = base + static_cast<uint32_t>(region.text.size());
-				if (offset < end) {
-					found = &region;
-					break;
-				}
-				base = end;
-			}
+			const text_region* found = region_of(offset);
 			// Above every region: nothing named this offset, so there is no invocation
 			// site to fall back to and the last real position is the best answer.
 			if (found == nullptr)
@@ -635,6 +693,14 @@ public:
 	[[nodiscard]] bool incomplete() const noexcept { return _incomplete; }
 	void set_incomplete(bool v) noexcept { _incomplete = v; }
 
+	// The parse stopped descending at its depth limit (parse_context), so the
+	// tree below that level is error nodes rather than the input's structure. An
+	// execution parse has also recorded the nested_too_deeply defect; a reactor's
+	// has a tree whose defects past the limit are an artefact of the limit, and the
+	// highlighter paints none of them.
+	[[nodiscard]] bool too_deep() const noexcept { return _too_deep; }
+	void set_too_deep(bool v) noexcept { _too_deep = v; }
+
 	// The first node carrying a defect, or no_node. Nodes are added as they are
 	// completed, so among defective ones the first is the earliest in the source -
 	// which is the one worth naming in a diagnostic.
@@ -687,6 +753,8 @@ public:
 		if (n.error == parse_error::missing_operand)
 			if (const char* phrase = missing_operand_phrase(n.kind))
 				return phrase;
+		if (n.error == parse_error::nested_too_deeply)
+			return "nested too deeply";
 		for (uint32_t i = n.first_token; i <= n.last_token && i < _tokens.size(); ++i)
 			if (const char* phrase = error_phrase(_tokens[i].error))
 				return phrase;
@@ -717,6 +785,7 @@ private:
 	// did before #104.
 	uint32_t _top_level_node_end = 0xFFFFFFFFu;
 	bool _incomplete = false;
+	bool _too_deep = false;
 };
 
 } // namespace lesh::syntax

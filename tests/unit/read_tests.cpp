@@ -299,4 +299,22 @@ TEST_F(ReadTest, AnAssignmentPrefixIsVisibleToTheBuiltinAndDoesNotOutliveIt) {
 	EXPECT_EQ(value_of("keep"), "1");
 }
 
+TEST_F(ReadTest, IfsAsATargetSplitsTheWholeLineOnTheIfsReadStartedWith) {
+	// #271 B-1. `read` took a VIEW of IFS, then assigned IFS from the first field,
+	// which freed the storage the view pointed into - and the rest of the line was
+	// split through the dangling view, a heap-use-after-free under ASan. A first
+	// field too long for the small-string buffer is what frees it. bash and dash
+	// split the whole line on the IFS `read` started with: `[b] [c]`.
+	feed(std::string(200, 'A') + ":b:c\n");
+	EXPECT_EQ(run("IFS=' :::::::::::::::::::::::::::::::::::'; read IFS x y"), 0);
+	EXPECT_EQ(value_of("IFS"), std::string(200, 'A'));
+	EXPECT_EQ(value_of("x"), "b");
+	EXPECT_EQ(value_of("y"), "c");
+
+	// The last variable's remainder is trimmed on the old IFS too.
+	feed(std::string(200, 'B') + ":b:c:\n");
+	EXPECT_EQ(run("IFS=':::::::::::::::::::::::::::::::::::'; read IFS x"), 0);
+	EXPECT_EQ(value_of("x"), "b:c:");
+}
+
 } // namespace

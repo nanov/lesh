@@ -9,6 +9,10 @@
 #include <gtest/gtest.h>
 
 #include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -218,6 +222,41 @@ TEST_F(TestBuiltinTest, FreshnessComparisonsAgainstAMissingFile) {
 	std::remove(present.c_str());
 }
 
+// #273: -nt and -ot compared whole seconds, so two files written in the same
+// second were neither newer nor older. bash, zsh and dash compare nanoseconds.
+TEST_F(TestBuiltinTest, FreshnessComparesBelowTheSecond) {
+	const lesh::testing::temp_path scratch;
+	const std::string older = scratch.file("older");
+	const std::string newer = scratch.file("newer");
+	std::ofstream{older} << "x";
+	std::ofstream{newer} << "x";
+	const timespec at_older[2] = {{1'700'000'000, 100'000'000}, {1'700'000'000, 100'000'000}};
+	const timespec at_newer[2] = {{1'700'000'000, 900'000'000}, {1'700'000'000, 900'000'000}};
+	ASSERT_EQ(::utimensat(AT_FDCWD, older.c_str(), at_older, 0), 0);
+	ASSERT_EQ(::utimensat(AT_FDCWD, newer.c_str(), at_newer, 0), 0);
+	EXPECT_EQ(run("test " + newer + " -nt " + older), 0);
+	EXPECT_EQ(run("test " + older + " -ot " + newer), 0);
+	EXPECT_EQ(run("test " + older + " -nt " + newer), 1);
+	EXPECT_EQ(run("test " + older + " -nt " + older), 1);
+}
+
+// #273: `test -t N` cast N to an int, so 4294967296 + fd asked about fd. A number
+// no descriptor can have is not a terminal.
+TEST_F(TestBuiltinTest, ATerminalFdPastTheIntRangeIsNotTruncated) {
+	const int master = ::posix_openpt(O_RDWR | O_NOCTTY);
+	ASSERT_GE(master, 0);
+	ASSERT_EQ(::grantpt(master), 0);
+	ASSERT_EQ(::unlockpt(master), 0);
+	const int slave = ::open(::ptsname(master), O_RDWR | O_NOCTTY);
+	ASSERT_GE(slave, 0);
+	const std::string fd = std::to_string(slave);
+	EXPECT_EQ(run("test -t " + fd), 0) << "the control";
+	EXPECT_EQ(run("test -t " + std::to_string(4294967296LL + slave)), 1);
+	EXPECT_EQ(run("test -t -" + std::to_string(4294967296LL - slave)), 1);
+	::close(slave);
+	::close(master);
+}
+
 // --- the `test` operand, read through the one numeric parser (issue #63) -----
 
 TEST_F(TestBuiltinTest, TheIntegerLimitsAreOperandsRatherThanOverflows) {
@@ -250,4 +289,39 @@ TEST_F(TestBuiltinTest, TheOperandKeepsDashsBlankAndSignTolerances) {
 	EXPECT_EQ(run("test ' 1 ' -eq 1"), 0);
 	EXPECT_EQ(run("test '+1' -eq 1"), 0);
 	EXPECT_EQ(fails("test '1 2' -eq 1"), 2);
+}
+
+// #271 B-4. The expression grammar recursed once per `!` and once per `(`, so a
+// long enough run of either took the shell down with SIGSEGV: 300,000 `!`
+// arguments did. A run of `!` needs no stack at all - it is a parity - and a run of
+// `(` is refused with a diagnostic once it is deeper than any script nests.
+TEST_F(TestBuiltinTest, ALongRunOfNegationsIsAParityNotARecursion) {
+	std::string script{"test"};
+	for (int i = 0; i < 300'000; ++i)
+		script += " !";
+	EXPECT_EQ(run(script + " x"), 0) << "an even number of `!`";
+	EXPECT_EQ(run(script + " ! x"), 1) << "an odd number of `!`";
+	EXPECT_EQ(run(script + " ''"), 1);
+	EXPECT_EQ(run(script + " x -a ! ''"), 0) << "the run binds tighter than -a";
+}
+
+TEST_F(TestBuiltinTest, ParenthesesNestedTooDeeplyAreAnErrorNotACrash) {
+	std::string open;
+	std::string close;
+	for (int i = 0; i < 300'000; ++i) {
+		open += " '('";
+		close += " ')'";
+	}
+	EXPECT_EQ(fails("test" + open + " x" + close), 2);
+	EXPECT_EQ(fails("[" + open + " x" + close + " ]"), 2);
+
+	// What a script writes still works, a long way short of the limit.
+	std::string some_open;
+	std::string some_close;
+	for (int i = 0; i < 200; ++i) {
+		some_open += " '('";
+		some_close += " ')'";
+	}
+	EXPECT_EQ(run("test" + some_open + " x" + some_close), 0);
+	EXPECT_EQ(run("test" + some_open + " ''" + some_close), 1);
 }

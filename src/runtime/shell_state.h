@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/command_hash.h"
 #include "runtime/cooperation.h"
 #include "runtime/expander.h"
 #include "runtime/signals.h"
@@ -103,7 +104,9 @@ public:
 	[[nodiscard]] std::string_view ifs() const override;
 	[[nodiscard]] int last_status_value() const override { return _last_status; }
 	[[nodiscard]] int process_id_value() const override { return _pid; }
-	[[nodiscard]] size_t positional_count() const override { return _positional.size(); }
+	[[nodiscard]] size_t positional_count() const override {
+		return _positional.size() - _positional_offset;
+	}
 	[[nodiscard]] bool positional_at(size_t index, std::string_view& out) const override;
 	[[nodiscard]] std::string_view script_name_value() const override { return _script_name; }
 	[[nodiscard]] std::string_view option_flags() const override;
@@ -245,9 +248,17 @@ public:
 	// separately from variables because they are not variables: they have no
 	// names, `shift` renumbers them, and a function replaces them for the
 	// duration of a call (#25).
-	void set_positional(std::vector<std::string> args) { _positional = std::move(args); }
-	[[nodiscard]] const std::vector<std::string>& positional() const noexcept {
-		return _positional;
+	void set_positional(std::vector<std::string> args) {
+		_positional = std::move(args);
+		_positional_offset = 0;
+	}
+	// The parameters, MOVED out - what a function call saves and puts back with
+	// set_positional. A move, so a call costs nothing per argument the caller has.
+	[[nodiscard]] std::vector<std::string> take_positional() {
+		_positional.erase(_positional.begin(),
+		                  _positional.begin() + static_cast<long>(_positional_offset));
+		_positional_offset = 0;
+		return std::move(_positional);
 	}
 	void set_script_name(std::string name) { _script_name = std::move(name); }
 
@@ -396,6 +407,25 @@ public:
 	// getoptsreset), for the same reason.
 	[[nodiscard]] size_t getopts_offset() const noexcept { return _getopts_offset; }
 
+	// --- function nesting (#269) ------------------------------------------------
+	//
+	// How deep shell functions may call one another: zsh's FUNCNEST, read once
+	// whenever the variable is assigned or unset rather than on every call, so a
+	// call pays an integer compare for it and nothing else. Unset, empty or not a
+	// number is the default; negative is no limit at all, as in zsh.
+	//
+	// THE DEFAULT IS zsh's 500, measured rather than borrowed. Per level of
+	// `f() { if ...; then f; fi; }`, release / debug: 1,536 / 12,896 bytes, and
+	// 3,552 / 28,480 for a call nested in a loop, a group, a `for` and a `case`;
+	// `eval f` costs 3,072 / 22,304. The smallest stack a function runs on is
+	// the 8 MB main stack of `lesh -c` (the execution fiber is 8 MB in release
+	// and 16 under ASan), and 500 levels of the heavy shape is 1.8 MB of it in
+	// release. 1,000 would put `eval "eval \"eval f\""` (6,144 bytes a level) at
+	// 6 MB, too close to the guard page to call safe, so the default stays at
+	// zsh's.
+	static constexpr int kDefaultFunctionNest = 500;
+	[[nodiscard]] int function_nest_limit() const noexcept { return _function_nest_limit; }
+
 	// getopts' own write of OPTIND. The one path that does NOT clear the offset,
 	// since getopts is reporting the position it just reached rather than asking to
 	// start over. dash spells this `setvarsafe("OPTIND", s, VNOFUNC)`.
@@ -417,7 +447,7 @@ public:
 	// as `sh +i +m`:
 	//   -b notify, -m monitor  job control, out of scope per ADR-0001
 	//   -o vi, -o ignoreeof    the line editor's business (Phase 4)
-	//   -h hashondef           command-path hashing; lesh keeps no hash table
+	//   -h hashondef           lesh always hashes (runtime/command_hash.h, #254)
 	//   -o nolog               history, which needs the line editor too
 	// Each is listed by `set -o` and reported by `$-` all the same: a shell that
 	// accepts an option must say what it holds, and lying about the value would be
@@ -785,6 +815,19 @@ public:
 	}
 	[[nodiscard]] directory_console* directories() const noexcept { return _directory_console; }
 
+	// --- the command hash table (#254) -----------------------------------------
+	//
+	// Where `$PATH` found each external command this shell ran; see
+	// runtime/command_hash.h. Copied into every forked child with the rest of
+	// this object, which is what lets the child exec a remembered pathname.
+	[[nodiscard]] command_hash& commands() noexcept { return _commands; }
+	[[nodiscard]] const command_hash& commands() const noexcept { return _commands; }
+	// `$PATH`, or the default the command search uses when it is unset.
+	[[nodiscard]] std::string_view search_path() const {
+		std::string_view value;
+		return lookup("PATH", value) ? value : std::string_view{"/usr/bin:/bin"};
+	}
+
 	// --- cooperation (#199, step 1a of #145) -----------------------------------
 	//
 	// WHOEVER IS HOSTING THIS SHELL, and the third thing installed on the consoles'
@@ -884,6 +927,11 @@ private:
 		       mapper.source().size() == source.size();
 	}
 	std::vector<std::string> _positional;
+	// How many of _positional's front entries `shift` has discarded (#273). A
+	// shift moves this instead of every remaining parameter, and the dead front
+	// is erased only once it is more than half the vector, so draining N
+	// parameters one at a time is O(N) rather than O(N^2).
+	size_t _positional_offset = 0;
 	// $0 for a state nobody invoked - a unit test's, chiefly. A real shell always
 	// overrides it: parse_invocation names $0 from an operand or from argv[0], so
 	// this literal is never what a running shell reports. It WAS, for every
@@ -908,6 +956,9 @@ private:
 	int _last_status = 0;
 	std::optional<int> _trap_entry_status;
 	size_t _getopts_offset = 0;
+	// FUNCNEST, as a number. See function_nest_limit.
+	int _function_nest_limit = kDefaultFunctionNest;
+	void note_function_nest(const std::string_view* value) noexcept;
 	options _options;
 	bool _interactive = false;
 	// Non-owning; see set_tty_fd. -1 in every non-interactive shell and in every
@@ -929,6 +980,7 @@ private:
 	history_console* _history_console = nullptr;
 	// Non-owning; see set_directory_console. Null in every non-interactive shell.
 	directory_console* _directory_console = nullptr;
+	command_hash _commands;
 	// Non-owning; see set_cooperation. NEVER NULL - the static no-op is what a
 	// shell nobody hosts cooperates with, so the runtime has no null check for it.
 	runtime::cooperation* _cooperation = &noop_cooperation();

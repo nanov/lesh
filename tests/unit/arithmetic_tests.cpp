@@ -138,6 +138,69 @@ TEST_F(ArithmeticTest, CompoundAssignment) {
 	EXPECT_EQ(eval("i <<= 1"), 32);
 }
 
+// #273: an assignment whose own value failed to compute stored it anyway, so
+// `x=5; $((x/=0))` left x at 0. bash and zsh leave x at 5; dash exits.
+TEST_F(ArithmeticTest, AFailedAssignmentStoresNothing) {
+	vars.values["x"] = 5;
+	EXPECT_TRUE(fails("x /= 0"));
+	EXPECT_EQ(vars.values["x"], 5);
+	EXPECT_TRUE(fails("x %= 0"));
+	EXPECT_TRUE(fails("x = x / 0"));
+	EXPECT_EQ(vars.values["x"], 5);
+	// An assignment that COMPLETED before a later failure stays, as in bash and
+	// zsh: `y=3, 1/0` leaves y at 3.
+	EXPECT_TRUE(fails("y = 3, 1 / 0"));
+	EXPECT_EQ(vars.values["y"], 3);
+}
+
+// #273, zsh parity (bash agrees): `++`, `--` both ways, and `**`.
+TEST_F(ArithmeticTest, IncrementAndDecrement) {
+	vars.values["i"] = 1;
+	EXPECT_EQ(eval("++i"), 2);
+	EXPECT_EQ(vars.values["i"], 2);
+	EXPECT_EQ(eval("i++"), 2) << "postfix answers the old value";
+	EXPECT_EQ(vars.values["i"], 3);
+	EXPECT_EQ(eval("i--"), 3);
+	EXPECT_EQ(eval("--i"), 1);
+	EXPECT_EQ(eval("i ++"), 1) << "blanks between are allowed, as in bash and zsh";
+	EXPECT_EQ(eval("++ i"), 3);
+	EXPECT_EQ(eval("i++ + ++i"), 8) << "3, then i is 4, then 5";
+	EXPECT_EQ(vars.values["i"], 5);
+	EXPECT_EQ(eval("i+++1"), 6) << "i++ + 1";
+	EXPECT_EQ(eval("-++i"), -7);
+	EXPECT_EQ(eval("u++"), 0) << "unset counts from zero";
+	EXPECT_EQ(vars.values["u"], 1);
+	// Not before a name, it is two unary operators, as in bash and dash.
+	EXPECT_EQ(eval("--5"), 5);
+	EXPECT_EQ(eval("- -5"), 5);
+	EXPECT_TRUE(fails("++"));
+	EXPECT_TRUE(fails("i--1")) << "bash and zsh: an operand after the postfix";
+	// The decrement before the error stands, as in bash (zsh parses first).
+	EXPECT_EQ(vars.values["i"], 6);
+	// A skipped operand increments nothing.
+	EXPECT_EQ(eval("0 && i++"), 0);
+	EXPECT_EQ(vars.values["i"], 6);
+	vars.refusing.insert("r");
+	EXPECT_TRUE(fails("r++"));
+}
+
+TEST_F(ArithmeticTest, Exponentiation) {
+	EXPECT_EQ(eval("2 ** 10"), 1024);
+	EXPECT_EQ(eval("2 ** 3 ** 2"), 512) << "right associative";
+	EXPECT_EQ(eval("2 * 3 ** 2"), 18) << "tighter than *";
+	EXPECT_EQ(eval("-3 ** 2"), 9) << "looser than unary minus, as in bash and zsh";
+	EXPECT_EQ(eval("0 ** 0"), 1);
+	EXPECT_EQ(eval("2 ** 63"), INT64_MIN) << "wraps, as every operator here does";
+	EXPECT_EQ(eval("2 ** 64"), 0);
+	EXPECT_TRUE(fails("2 ** -1")) << "bash refuses; zsh answers a float lesh has not got";
+	EXPECT_EQ(eval("0 && 2 ** -1"), 0) << "only when evaluated";
+	vars.values["i"] = 2;
+	EXPECT_EQ(eval("i **= 3"), 8) << "zsh's compound form";
+	EXPECT_EQ(vars.values["i"], 8);
+	EXPECT_EQ(eval("3*2"), 6);
+	EXPECT_EQ(eval("i *= 2"), 16);
+}
+
 TEST_F(ArithmeticTest, AssignmentIsNotConfusedWithEquality) {
 	vars.values["i"] = 5;
 	EXPECT_EQ(eval("i == 5"), 1);
@@ -352,4 +415,44 @@ TEST_F(ArithmeticTest, OverflowInASkippedOperandIsNotReported) {
 	EXPECT_EQ(eval("0 && 9223372036854775807 + 1"), 0);
 	EXPECT_EQ(eval("0 && (x = 99999999999999999999)"), 0);
 	EXPECT_FALSE(vars.assigned("x")) << "a skipped operand still writes nothing";
+}
+
+// #271 B-3. The evaluator recurses on parentheses, on unary operators, on the
+// right of an assignment and on the false branch of `?:` - and nothing bounded
+// any of it. The lexer's own 256-paren limit only sees what is WRITTEN in
+// `$(( ))`; parentheses that arrive through a variable reach the evaluator
+// unchecked, so `$(( $p 1 $q ))` with 10,000 of each took the shell down with
+// SIGSEGV. Every one of these must fail with a diagnostic instead.
+TEST_F(ArithmeticTest, NestingTooDeepFailsInsteadOfOverflowingTheStack) {
+	const auto deep = [this](std::string_view what) {
+		const auto r = evaluate(what, vars);
+		EXPECT_FALSE(r.ok);
+		EXPECT_STREQ(r.error, "nested too deeply");
+	};
+	deep(std::string(10'000, '(') + "1" + std::string(10'000, ')'));
+	deep(std::string(200'000, '-') + "1");
+	deep(std::string(200'000, '!') + "1");
+	std::string chain;
+	for (int i = 0; i < 200'000; ++i)
+		chain += "a=";
+	deep(chain + "1");
+	std::string ternary;
+	for (int i = 0; i < 100'000; ++i)
+		ternary += "0?1:";
+	deep(ternary + "1");
+	// `**` is right associative, so it recurses on its right operand too (#273).
+	std::string power;
+	for (int i = 0; i < 200'000; ++i)
+		power += "1**";
+	deep(power + "1");
+}
+
+TEST_F(ArithmeticTest, OrdinaryNestingIsWellInsideTheLimit) {
+	// What a person writes nests a handful deep; generated code a few hundred.
+	EXPECT_EQ(eval(std::string(400, '(') + "7" + std::string(400, ')')), 7) << "each takes two levels";
+	EXPECT_EQ(eval(std::string(500, '-') + "7"), 7);
+	std::string ternary;
+	for (int i = 0; i < 500; ++i)
+		ternary += "0?1:";
+	EXPECT_EQ(eval(ternary + "7"), 7);
 }

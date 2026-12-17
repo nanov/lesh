@@ -774,3 +774,19 @@ x=0; echo $(( (x = 7), x + 1 )); echo "x=$x"
 === expect
 8
 x=7
+
+# `<<-` strips the tabs that begin a LINE, and a backslash-newline in an
+# expanding body joins two physical lines into one: the second's tabs are in
+# the middle of it, and stay. dash, bash and zsh agree. An escaped backslash
+# before the newline joins nothing, and a quoted body has no continuations.
+--- a here-document continuation line keeps its leading tabs under <<-
+cat <<-E
+	a\
+	E
+	b\\
+	c
+	E
+cat <<-'E'
+	q\
+	r
+	E

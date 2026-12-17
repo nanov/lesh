@@ -55,6 +55,16 @@ release-binary measurement (an RSS curve, a bench number) keeps that one check.
 A command remembered from an older session that still sets it is harmless, and its
 output is the shell you wanted either way.
 
+**Never probe deep recursion or fork chains on the DEBUG binary - it panicked
+this machine twice (2026-12-17).** On macOS every process forked from the
+ASan build costs the kernel ~150k-330k `VM.map.entries` (release: ~70; bash
+the same), so ~40-60 nested `$( )`/subshell levels exhaust the kernel zone and
+the machine panics ("zone map exhausted ... VM map entries"). Fork-heavy or
+unbounded-recursion probes run on `./build/release/lesh`, under `ulimit -u 64`;
+if a debug run must nest, cap it well under 20 levels. Watch with
+`zprint | awk '$1=="VM.map.entries"{print $7}'` (no sudo needed; a healthy
+idle machine is ~330k).
+
 **Never invoke `third_party/yash-tests/run-test.sh` directly.** It has no timeout
 and reaps nothing, so one hung case spins a core until you notice - nineteen
 minutes, once, on this machine. `tools/conformance.py` gives every case its own

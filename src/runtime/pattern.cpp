@@ -716,6 +716,132 @@ size_t fixed_characters(std::string_view pattern) noexcept {
 	return count;
 }
 
+// --- the one-pass search (#273 B-19) -----------------------------------------
+//
+// The longest match at a position used to try every length, longest first, each
+// a match of its own: O(n) tries of O(n) each, at each of O(n) positions. On a
+// value with no match at all - `${x//a*b/c}` over 10,000 a's - that was over a
+// minute where bash takes milliseconds.
+//
+// Now one pass reads the text once from the start position, carrying the SET of
+// pattern positions still alive - a Thompson simulation of the glob, whose only
+// loop is `*` - and the last length at which the set held the end is the
+// longest match. Up to 63 elements, so a set is one word; a longer pattern takes
+// the old path, which is still correct.
+//
+// And one failed start can end the whole search. Call the elements before the
+// first `*` the HEAD: it has no `*`, so it spans a fixed number of characters,
+// and a later start puts the `*` at a later position. If the set reached the
+// `*` and the rest of the text still held no match, the tail matches no span
+// starting there or anywhere after it - so no later start can match either.
+
+struct search_token {
+	enum class kind : uint8_t { literal, any, bracket, star };
+	kind what = kind::literal;
+	char32_t value = 0;   // a literal's character
+	size_t at = 0;        // a bracket's `[` in the pattern
+};
+
+inline constexpr size_t kMaxSearchTokens = 63;
+
+struct token_program {
+	search_token tokens[kMaxSearchTokens];
+	size_t count = 0;
+	uint64_t stars = 0;      // bit j set: element j is a `*`
+	uint64_t head = 0;       // the first `*`'s bit, or 0 when there is none
+};
+
+// The grammar match_characters reads, one element at a time. False when the
+// pattern has more elements than a word has bits.
+bool compile_search(std::string_view pattern, token_program& prog) noexcept {
+	for (size_t i = 0; i < pattern.size(); ++prog.count) {
+		if (prog.count == kMaxSearchTokens)
+			return false;
+		search_token& t = prog.tokens[prog.count];
+		const char c = pattern[i];
+		if (c == '*') {
+			t.what = search_token::kind::star;
+			prog.stars |= uint64_t{1} << prog.count;
+			if (prog.head == 0)
+				prog.head = uint64_t{1} << prog.count;
+			++i;
+		} else if (c == '?') {
+			t.what = search_token::kind::any;
+			++i;
+		} else if (c == '\\' && i + 1 < pattern.size()) {
+			const character escaped = read_character(pattern, i + 1);
+			t.value = escaped.value;
+			i += 1 + escaped.length;
+		} else if (c == '[') {
+			size_t past = i;
+			bool well_formed = true;
+			std::ignore = match_char_bracket(pattern, past, 0, well_formed);
+			if (well_formed) {
+				t.what = search_token::kind::bracket;
+				t.at = i;
+				i = past;
+			} else {
+				t.value = '[';   // an unclosed bracket is a literal `[`
+				++i;
+			}
+		} else {
+			const character literal = read_character(pattern, i);
+			t.value = literal.value;
+			i += literal.length;
+		}
+	}
+	return true;
+}
+
+// Every position a `*` can step over without reading anything.
+uint64_t through_stars(uint64_t set, uint64_t stars) noexcept {
+	for (;;) {
+		const uint64_t more = set | ((set & stars) << 1);
+		if (more == set)
+			return set;
+		set = more;
+	}
+}
+
+// The longest match at `at`, or no_match. `tail_dead` is set when no later start
+// can match either - see the note above.
+size_t longest_one_pass(const token_program& prog, std::string_view pattern,
+                        std::string_view text, size_t at, bool text_ascii,
+                        bool& tail_dead) noexcept {
+	const uint64_t accept = uint64_t{1} << prog.count;
+	const uint64_t reading = (accept - 1) & ~prog.stars;
+	uint64_t set = through_stars(1, prog.stars);
+	size_t best = (set & accept) != 0 ? 0 : no_match;
+	bool reached_head = (set & prog.head) != 0;
+	for (size_t t = at; t < text.size() && set != 0;) {
+		character c{static_cast<unsigned char>(text[t]), 1};
+		if (!text_ascii)
+			c = read_character(text, t);
+		uint64_t next = set & prog.stars;
+		for (uint64_t live = set & reading; live != 0; live &= live - 1) {
+			const unsigned j = static_cast<unsigned>(__builtin_ctzll(live));
+			const search_token& token = prog.tokens[j];
+			bool hit = true;
+			if (token.what == search_token::kind::literal) {
+				hit = token.value == c.value;
+			} else if (token.what == search_token::kind::bracket) {
+				size_t past = token.at;
+				bool well_formed = true;
+				hit = match_char_bracket(pattern, past, c.value, well_formed);
+			}
+			if (hit)
+				next |= uint64_t{1} << (j + 1);
+		}
+		set = through_stars(next, prog.stars);
+		t += c.length;
+		if ((set & accept) != 0)
+			best = t - at;
+		reached_head = reached_head || (set & prog.head) != 0;
+	}
+	tail_dead = best == no_match && reached_head;
+	return best;
+}
+
 // The end of `count` characters from `at`, or no_match when the text runs out.
 size_t characters_on(std::string_view text, size_t at, size_t count, bool ascii) noexcept {
 	if (ascii)
@@ -783,7 +909,12 @@ size_t match_longest_at(const search_pattern& p, std::string_view text, size_t a
 		return hit ? end - at : no_match;
 	}
 
-	// Longest first, so the first hit is the answer.
+	if (token_program prog; compile_search(p.text, prog)) {
+		bool tail_dead = false;
+		return longest_one_pass(prog, p.text, text, at, text_ascii, tail_dead);
+	}
+
+	// Too long for a word of state: longest first, so the first hit is the answer.
 	if (bytes) {
 		for (size_t len = rest.size();; --len) {
 			if (match_bytes(p.text, rest.substr(0, len), false))
@@ -809,6 +940,10 @@ match_span find_longest(const search_pattern& p, std::string_view text, size_t f
 			return {};
 		return {at, p.literal.size()};
 	}
+	// Compiled once for every start, rather than once per start as
+	// match_longest_at would.
+	token_program prog;
+	const bool one_pass = p.fixed == no_match && compile_search(p.text, prog);
 	for (size_t at = from; at <= text.size();) {
 		if (p.first != '\0') {
 			// Straight to the next place a match could start. Every match begins
@@ -820,9 +955,14 @@ match_span find_longest(const search_pattern& p, std::string_view text, size_t f
 				return {};
 			at = static_cast<size_t>(static_cast<const char*>(hit) - text.data());
 		}
-		const size_t len = match_longest_at(p, text, at, text_ascii);
+		bool tail_dead = false;
+		const size_t len = one_pass
+			? longest_one_pass(prog, p.text, text, at, text_ascii, tail_dead)
+			: match_longest_at(p, text, at, text_ascii);
 		if (len != no_match)
 			return {at, len};
+		if (tail_dead)
+			return {};
 		if (at == text.size())
 			break;
 		at += text_ascii ? 1 : grapheme::character_length(text, at);

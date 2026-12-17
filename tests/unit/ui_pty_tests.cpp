@@ -765,6 +765,54 @@ TEST(UiPty, ALeadingSpaceKeepsACommandOutOfTheHistoryFile) {
 	EXPECT_EQ(entries, (std::vector<std::string>{"echo ordinary"}));
 }
 
+// `fc` over the session's history (#274), end to end: the listing numbers the
+// walk Up reads, `-s` substitutes and re-runs, `-e` runs an editor and then
+// what it left, and the history keeps the commands that RAN rather than the
+// `fc` lines that ran them - bash's and zsh's answer. The outputs are computed
+// (`$((1+1))`) so that a typed line echoed back can never satisfy a wait.
+TEST(UiPty, FcListsReRunsAndRecordsWhatRan) {
+	const scratch_home home{kRc};
+	{
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt));
+		shell.type("echo first-$((1+1))\r");
+		ASSERT_TRUE(shell.wait_for("first-2"));
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+		shell.type("echo second-$((2+2))\r");
+		ASSERT_TRUE(shell.wait_for("second-4"));
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3));
+
+		shell.type("fc -l\r");
+		EXPECT_TRUE(shell.wait_for_uncoloured("1\t echo first-$((1+1))\r\n"
+		                                      "2\t echo second-$((2+2))\r\n"))
+			<< shell.uncoloured();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 4));
+
+		shell.type("fc -s first=again 1\r");
+		EXPECT_TRUE(shell.wait_for("again-2")) << shell.uncoloured();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 5));
+
+		// The previous command is now the one `fc -s` RAN, not `fc -s` itself.
+		shell.type("fc -e true\r");
+		EXPECT_TRUE(shell.wait_for("again-2", 2)) << shell.uncoloured();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 6));
+		shell.type("\x04");
+		EXPECT_TRUE(shell.reap().has_value()) << "Ctrl-D did not end the session";
+	}
+
+	lesh::ui::history::store storage;
+	ASSERT_FALSE(storage.open(home.history_dir()).directory_unusable);
+	std::vector<std::string> entries;
+	storage.for_each_newest_first([&](std::string_view entry) {
+		entries.emplace_back(entry);
+		return true;
+	});
+	EXPECT_EQ(entries, (std::vector<std::string>{"echo again-$((1+1))", "fc -l",
+	                                             "echo second-$((2+2))",
+	                                             "echo first-$((1+1))"}));
+}
+
 TEST(UiPty, ControlCCancelsTheLineAndLeavesTheStatusAt130) {
 	const scratch_home home{kRc};
 	shell_on_a_pty shell{home};
@@ -2008,6 +2056,73 @@ TEST(UiPtyExecution, EveryForkLaneRunsFromTheInteractiveShellInBothModes) {
 	}
 }
 
+TEST(UiPtyExecution, APipeWithNothingAfterItAsksForMoreInBothModes) {
+	// #272 B-7: `echo a |` and Enter ran `echo a` and came back with a fresh
+	// prompt. bash, zsh and dash all answer it with PS2, because the pipeline is
+	// not finished - and the line the user then types is its right-hand side.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{"PS1='lesh-test>'\nPS2='more>'\n"};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type("echo pipe-$((1 + 1)) |\r");
+		ASSERT_TRUE(shell.wait_for("more>"))
+			<< mode_name(execution) << ": no continuation; saw: " << shell.seen();
+		shell.type("tr i I\r");
+		EXPECT_TRUE(shell.wait_for("pIpe-2"))
+			<< mode_name(execution) << ": the two lines are one pipeline; saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for(kPrompt, 2))
+			<< mode_name(execution) << ": no prompt after it; saw: " << shell.seen();
+
+		// And `&&` the same way.
+		shell.type("true &&\r");
+		ASSERT_TRUE(shell.wait_for("more>", 2))
+			<< mode_name(execution) << ": no continuation after &&; saw: " << shell.seen();
+		shell.type("echo and-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("and-2"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, ALineDeeperThanTheEditorsLimitTypesAndRunsInBothModes) {
+	// #272 follow-up. The highlighter parses on a reactor fiber (512 KB, 1 MB
+	// under ASan) and a line runs on the main stack or the execution fiber, so
+	// the two parses have different depth limits. 200 levels of `case` - the
+	// dearest production, ~6.2 KB a level under ASan - overflowed the reactor's
+	// 1 MB before it had a limit of its own (150 still fit, so 150 proves
+	// nothing on this build), and must not be refused by the shell for
+	// the editor's sake: it types, and it runs when accepted. No forks.
+	std::string line;
+	for (int i = 0; i < 200; ++i)
+		line += "case x in x) ";
+	line += "echo deep-$((6 * 7));; ";
+	for (int i = 0; i < 199; ++i)
+		line += "esac;; ";
+	line += "esac";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		// IN PIECES, reading in between: a terminal's input queue holds about a
+		// kilobyte and drops the rest, and the shell repaints this whole line on
+		// every read, so three kilobytes at once arrive as one.
+		for (std::size_t at = 0; at < line.size(); at += 256) {
+			shell.type(std::string_view{line}.substr(at, 256));
+			shell.drain_for(std::chrono::milliseconds{150});
+		}
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("deep-42"))
+			<< mode_name(execution) << ": the line did not run; saw: " << shell.seen();
+		shell.type("echo still-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("still-2"))
+			<< mode_name(execution) << ": the shell did not survive; saw: " << shell.seen();
+	}
+}
+
 TEST(UiPtyExecution, ControlCAtThePromptYields130InBothModes) {
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};
@@ -2096,6 +2211,35 @@ TEST(UiPtyExecution, TheDirectoryCacheFollowsCdPathAndChmodInBothModes) {
 		EXPECT_TRUE(shell.wait_for(kRunnable, runnable + 1))
 			<< mode_name(execution) << ": a chmod'ed command stayed unknown; saw: "
 			<< shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, RunawayRecursionAbandonsTheLineAtFuncnestInBothModes) {
+	// zsh 5.9 over a pty: `f() { f; f; }; f; echo same-line` prints `f: maximum
+	// nested function level reached; increase FUNCNEST?`, runs nothing else on the
+	// line, and `$?` is then 1 - not 130, which is an interrupt's. Failing only the
+	// innermost call let the doubling recursion make 2^500 calls, so the prompt
+	// never came back.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type("f() { f; f; }; f; echo $((1 + 1))-same-line\r");
+		ASSERT_TRUE(shell.wait_for("f: maximum nested function level reached; increase FUNCNEST?"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2))
+			<< mode_name(execution) << ": no prompt after the limit; saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of("2-same-line"), 0u)
+			<< mode_name(execution) << ": the line was not abandoned; saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of("increase FUNCNEST?"), 1u)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+
+		shell.type("echo status=$?-$((2 + 3))\r");
+		EXPECT_TRUE(shell.wait_for("status=1-5"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
 	}
 }
 

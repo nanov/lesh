@@ -1,8 +1,15 @@
 #include "syntax/parser.h"
+#include "syntax/owned_subtree.h"
 #include "syntax/source_map.h"
+
+#include "fiber/scheduler.h"
+#include "fiber/stack.h"
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <cstring>
+#include <iostream>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -1501,4 +1508,404 @@ TEST_F(ParserTest, SubstringExpansionsAreOneWordEach) {
 	EXPECT_EQ(t.text_of(t[t.child_of(t[cmd], 1)]), "${x: -2}");
 	EXPECT_EQ(t.text_of(t[t.child_of(t[cmd], 2)]), "${x:(-2)}");
 	EXPECT_EQ(t.text_of(t[t.child_of(t[cmd], 4)]), "${@:2:2}");
+}
+
+// --- #272: incomplete and empty commands, malformed forms ---------------------
+
+TEST_F(ParserTest, ACommandMissingAfterAnOperatorIsIncompleteAndADefect) {
+	// B-7. `echo a |` ran `echo a` and reported 0; dash and bash both refuse it,
+	// and an interactive shell answers it with PS2 - so the missing command is
+	// BOTH channels, exactly like an unterminated quote.
+	for (const std::string_view src : {"echo a |", "echo a &&", "echo a ||",
+	                                   "echo a |\n", "echo a &&\n\n", "f()"}) {
+		const tree t = parse_it(src);
+		EXPECT_TRUE(t.has_errors()) << "dash refuses this: " << src;
+		EXPECT_TRUE(t.incomplete()) << "more input would complete it: " << src;
+	}
+}
+
+TEST_F(ParserTest, AnEmptyCommandBetweenOperatorsIsADefectNoContinuationFixes) {
+	// B-7's other half. Each of these ran its right-hand side; dash and bash both
+	// say "syntax error", and no further line could make them valid.
+	const std::string_view cases[] = {
+		"echo a | ; echo b",
+		"| echo hi",
+		"; echo b",
+		"& echo b",
+		"\n; echo b",
+		"echo a; ; echo b",
+		"echo a & ; echo b",
+		"echo a && ; echo b",
+		"echo a | | echo b",
+		"{ ; echo b; }",
+		"( ; echo b )",
+		"if true; then ; echo b; fi",
+		"case a in\na) ;\n;; esac",
+		"case a in a) echo;; ; esac",
+		"x; ;",
+		"echo a | )",
+	};
+	for (const std::string_view src : cases) {
+		const tree t = parse_it(src);
+		EXPECT_TRUE(t.has_errors()) << "dash refuses this: " << src;
+		EXPECT_FALSE(t.incomplete()) << "no continuation completes this: " << src;
+	}
+}
+
+TEST_F(ParserTest, TheMalformedFormsTheReviewFoundAreRefused) {
+	// The lower items of #272: each was accepted at status 0, and dash, bash and
+	// zsh all refuse every one.
+	const std::string_view cases[] = {
+		"case; echo x",                      // no subject
+		"case a in ) echo y;; esac",         // an empty pattern list
+		"f() & { echo; }",                   // `&` is not a linebreak
+		"f() ; { echo; }",                   // nor is `;`
+		"for i in a & do echo $i; done",     // `&` is not a sequential_sep
+		"for i in a ; ; do echo $i; done",   // and one `;` is all there is
+		"true | ! true",                     // `!` begins a PIPELINE, not a command
+		"case a in ; a) echo;; esac",        // only a linebreak may follow `in`
+	};
+	for (const std::string_view src : cases) {
+		const tree t = parse_it(src);
+		EXPECT_TRUE(t.has_errors()) << "dash refuses this: " << src;
+	}
+}
+
+TEST_F(ParserTest, TheFormsNextToTheMalformedOnesStayValid) {
+	// The over-eager half: what tightening the separators must not catch.
+	const std::string_view cases[] = {
+		"!",                                  // bash and zsh run it, status 1
+		"! ; echo x",
+		"! true | true",
+		"true && ! true",
+		"echo a &",
+		"echo a & echo b",
+		"echo a &\necho b",
+		"echo a;",
+		"\n\necho a",
+		"f()\n{ echo; }",
+		"f()\n\n{ echo; }",
+		"for i in a b; do echo $i; done",
+		"for i in a b\ndo echo $i; done",
+		"for i in a b;\n\ndo echo $i; done",
+		"for i; do echo; done",
+		"for i do echo; done",
+		"case a in\n\na) echo;;\n\nesac",
+		"case a in a) echo &;; esac",
+		"case a in a) ;; esac",
+		"case a in (a) echo;; esac",
+		"{ echo a & }",
+		"echo a | \n cat",
+		"echo a && # comment\n echo b",
+	};
+	for (const std::string_view src : cases) {
+		const tree t = parse_it(src);
+		EXPECT_FALSE(t.has_errors()) << "this is valid: " << src;
+		EXPECT_FALSE(t.incomplete()) << src;
+	}
+}
+
+TEST_F(ParserTest, ACaseWithNoSubjectAndAnItemWithNoPatternSaySo) {
+	const struct { std::string_view src; std::string_view detail; } cases[] = {
+		{"case; echo x", "case command with no word"},
+		{"case a in ) echo y;; esac", "case item with no pattern"},
+	};
+	for (const auto& c : cases) {
+		const tree t = parse_it(c.src);
+		const node_index at = t.first_error();
+		ASSERT_NE(at, no_node) << c.src;
+		ASSERT_NE(t.error_detail(t[at]), nullptr) << c.src;
+		EXPECT_EQ(std::string_view(t.error_detail(t[at])), c.detail) << c.src;
+	}
+}
+
+// --- #271 B-2: the parse depth guard ------------------------------------------
+
+namespace {
+
+std::string nested(std::string_view open, std::string_view middle, std::string_view close,
+                   uint32_t levels) {
+	std::string s;
+	s.reserve((open.size() + close.size()) * levels + middle.size());
+	for (uint32_t i = 0; i < levels; ++i)
+		s += open;
+	s += middle;
+	for (uint32_t i = 0; i < levels; ++i)
+		s += close;
+	return s;
+}
+
+} // namespace
+
+TEST_F(ParserTest, NestingAtTheLimitParses) {
+	// The guard counts COMPOUND levels; one fewer than the limit leaves room for
+	// the simple command at the bottom.
+	const uint32_t levels = kMaxParseDepth - 1;
+	for (const std::string& src :
+	     {nested("(", "true", ")", levels), nested("{ ", "true; ", "} ", levels),
+	      nested("if true; then ", "true; ", "fi; ", levels),
+	      nested("! ", "true", "", levels)}) {
+		const tree t = parse_it(src);
+		EXPECT_FALSE(t.has_errors()) << src.substr(0, 40);
+	}
+}
+
+TEST_F(ParserTest, NestingPastTheLimitIsRefusedRatherThanOverflowingTheStack) {
+	// #271 B-2: 10,000 nested `(` killed `lesh -n` with SIGSEGV. The refusal is
+	// the same for every recursive production - parens, keywords, `!`, and a
+	// function whose body is a function definition.
+	for (const std::string& src :
+	     {nested("(", "true", ")", 100000), nested("{ ", "true; ", "} ", 100000),
+	      nested("if true; then ", "true; ", "fi; ", 100000),
+	      nested("while true; do ", "true; ", "done; ", 100000),
+	      nested("! ", "true", "", 1000000), nested("f() ", "{ true; }", "", 100000),
+	      nested("(", "true", ")", kMaxParseDepth + 1), nested("(", "", "", 100000)}) {
+		const tree t = parse_it(src);
+		ASSERT_TRUE(t.has_errors()) << src.substr(0, 40);
+		const node_index at = t.first_error();
+		ASSERT_NE(t.error_detail(t[at]), nullptr) << src.substr(0, 40);
+		EXPECT_STREQ(t.error_detail(t[at]), "nested too deeply") << src.substr(0, 40);
+		// No continuation helps: closing every paren would still be too deep.
+		EXPECT_FALSE(t.incomplete()) << src.substr(0, 40);
+		EXPECT_TRUE(t.too_deep()) << src.substr(0, 40);
+	}
+}
+
+TEST_F(ParserTest, AReactorParsePastItsLimitStopsDescendingAndSaysSo) {
+	// The editor parses on a stack a sixteenth the size of the one the line will
+	// run on, so a line 150 deep is past the reactor's limit and well inside the
+	// executor's. The reactor's tree is marked rather than refused - the user is
+	// typing a line the shell will run.
+	const std::string src = nested("{ ", "true; ", "} ", 150);
+	const tree typing = parse(pool, src, nullptr, parse_context::reactor);
+	EXPECT_TRUE(typing.too_deep());
+	EXPECT_FALSE(typing.incomplete()) << "no continuation can make it shallower";
+
+	const tree running = parse(pool, src, nullptr, parse_context::execution);
+	EXPECT_FALSE(running.too_deep());
+	EXPECT_FALSE(running.has_errors());
+
+	const tree shallow = parse(pool, nested("{ ", "true; ", "} ", 10), nullptr,
+	                           parse_context::reactor);
+	EXPECT_FALSE(shallow.too_deep());
+	EXPECT_FALSE(shallow.has_errors());
+	// An unfinished line under the limit is still incomplete, so the editor
+	// still asks for more.
+	EXPECT_TRUE(parse(pool, "{ { true;", nullptr, parse_context::reactor).incomplete());
+}
+
+namespace {
+
+// One parse on a fiber, and how much of the fiber's stack it touched.
+struct stack_probe {
+	const std::string* input = nullptr;
+	parse_context context = parse_context::execution;
+	unsigned char* low = nullptr;   // the lowest byte of the stack
+	std::size_t painted = 0;        // bytes from `low` up that were painted
+	bool too_deep = false;
+	bool has_errors = false;
+	std::size_t untouched = 0;
+};
+
+constexpr unsigned char kPaint = 0xA5;
+
+// Reads stack memory below the live frames, which ASan's shadow may still mark
+// as a dead frame's redzone. The bytes are plain mapped memory either way.
+__attribute__((no_sanitize("address"))) std::size_t count_painted(const unsigned char* p,
+                                                                  std::size_t n) {
+	std::size_t i = 0;
+	while (i < n && p[i] == kPaint)
+		++i;
+	return i;
+}
+
+void parse_and_measure(lesh::fiber::scheduler&, void* userdata) {
+	auto& probe = *static_cast<stack_probe*>(userdata);
+	lesh::buffer_pool pool{1024 * 64};
+	const tree t = parse(pool, *probe.input, nullptr, probe.context);
+	probe.too_deep = t.too_deep();
+	probe.has_errors = t.has_errors();
+	probe.untouched = count_painted(probe.low, probe.painted);
+}
+
+// Parses each input on a fresh fiber of `stack` bytes and asserts the deepest
+// one the limit admits, in its most expensive shape, leaves at least
+// 1/`spare` of the stack untouched - and that an input a hundred times deeper
+// costs no more, because it stops at the same depth. The stack below the
+// fiber's entry is painted, the parse runs, and the high-water mark is read back.
+void expect_room_to_spare(parse_context context, uint32_t limit, std::size_t stack,
+                          std::size_t spare) {
+	const uint32_t at_limit = limit - 1;
+	// `case` costs the most per level (measured: ~1.1 KB release, ~6.2 KB ASan).
+	const std::pair<std::string, bool> cases[] = {
+		{nested("case a in a) ", "true ", ";; esac ", at_limit), false},
+		{nested("while true; do ", "true; ", "done; ", at_limit), false},
+		{nested("(", "true", ")", at_limit), false},
+		{nested("case a in a) ", "true ", ";; esac ", limit * 100), true},
+		{nested("(", "true", ")", limit * 100), true},
+	};
+	for (const auto& [input, past] : cases) {
+		lesh::fiber::scheduler sched;
+		stack_probe probe;
+		probe.input = &input;
+		probe.context = context;
+		lesh::fiber::fiber& f = sched.spawn(&parse_and_measure, &probe, "parse-probe", 0, stack);
+		const lesh::fiber::stack_extents e = f.stack();
+		ASSERT_GE(e.stack_size, stack);
+		// The top is left alone: minicoro keeps the coroutine's first frame there.
+		probe.low = const_cast<unsigned char*>(e.stack_base);
+		probe.painted = e.stack_size - 64u * 1024u;
+		std::memset(probe.low, kPaint, probe.painted);
+		EXPECT_FALSE(sched.tick());
+		ASSERT_TRUE(f.finished());
+
+		const std::size_t used = e.stack_size - probe.untouched;
+		std::cout << "[ stack    ] " << input.substr(0, 14) << "... " << input.size()
+		          << " bytes: " << used / 1024 << " KB of " << e.stack_size / 1024 << " KB\n";
+		EXPECT_LT(used, e.stack_size - e.stack_size / spare)
+			<< "the deepest parse must leave 1/" << spare << " of the stack free";
+		EXPECT_EQ(probe.too_deep, past) << input.substr(0, 14);
+		if (!past)
+			EXPECT_FALSE(probe.has_errors) << input.substr(0, 14);
+	}
+}
+
+} // namespace
+
+TEST(ParserStack, TheDeepestReactorParseFitsOnAReactorFiberWithRoomToSpare) {
+	// #271 B-2's sizing, measured where it binds. The highlighter parses the
+	// buffer on every keystroke on a REACTOR fiber - fiber::default_stack_size(),
+	// 512 KB in release and 1 MB under ASan. A quarter stays free (measured
+	// 2026-12: 620 KB of 1 MB under ASan, 115 KB of 512 KB in release).
+	expect_room_to_spare(parse_context::reactor, kMaxReactorParseDepth,
+	                     lesh::fiber::default_stack_size(), 4);
+}
+
+TEST(ParserStack, TheDeepestExecutionParseFitsOnTheMainStackWithRoomToSpare) {
+	// The smallest stack an EXECUTION parse runs on is the main thread's, 8 MB
+	// less the 16 KB macOS keeps (`ulimit -s` says 8176): `-c`, a script and `.`
+	// parse there. The execution fiber is 8 MB in release and 16 MB under ASan.
+	// Measured 2026-12: `case` at the limit peaks at 6,100 KB under ASan, a
+	// quarter free with 30 KB to spare - so a FIFTH is asserted, leaving room for
+	// a compiler's frame layout to drift without the test calling it overflow.
+	// The fifth is what a `.` or `eval` deep in a running script has below it.
+	expect_room_to_spare(parse_context::execution, kMaxParseDepth, 8176u * 1024u, 5);
+}
+
+TEST_F(ParserTest, ACopiedFunctionBodyMayBeAsDeepAsTheTreeIs) {
+	// owned_subtree::copy recursed on TREE depth, which the nesting guard does not
+	// bound: `a && b && ...` is a left-deep chain the parser builds in a loop. A
+	// function body holding 200,000 of them is what a definition copies.
+	std::string src = "f() { true";
+	for (int i = 0; i < 200000; ++i)
+		src += " && true";
+	src += "; }";
+	const tree t = parse_it(src);
+	ASSERT_FALSE(t.has_errors());
+	const node_index def = t.child_of(t[t.root()], 0);
+	ASSERT_EQ(t[def].kind, node_kind::function_definition);
+	const node_index body = t.child_of(t[def], 0);
+	const source_map lines{t.source()};
+	owned_subtree* copy = owned_subtree::copy(t, body, lines);
+	ASSERT_NE(copy, nullptr);
+	EXPECT_EQ(copy->tree()[copy->root()].kind, node_kind::brace_group);
+	// Every node but the program and the definition itself came across.
+	EXPECT_EQ(copy->tree().node_count(), t.node_count() - 2);
+	copy->release();
+}
+
+TEST_F(ParserTest, AnAliasHeavyCompoundCommandParsesInLinearTime) {
+	// #272: 80,000 `a x` lines in a brace group took 14 s in release, dash 0.17.
+	// Each substitution registers a text region, and every token read back from
+	// one walked the list of them from the start.
+	fake_aliases aliases;
+	aliases.define("a", "true");
+	std::string src = "{\n";
+	for (int i = 0; i < 80000; ++i)
+		src += "a x\n";
+	src += "}\n";
+	const auto start = std::chrono::steady_clock::now();
+	const tree t = parse(pool, src, &aliases);
+	const auto took = std::chrono::steady_clock::now() - start;
+	EXPECT_FALSE(t.has_errors());
+	EXPECT_EQ(t.region_count(), 80000u);
+	EXPECT_EQ(first_command_name(t), "true") << "the alias was substituted";
+	// The last region still reads back, and names the word that invoked it.
+	const uint32_t last = static_cast<uint32_t>(src.size()) + 4u * 79999u;
+	EXPECT_EQ(t.text_at(last, 4), "true");
+	EXPECT_EQ(t.invocation_of(last).depth, 1u);
+	EXPECT_LT(took, std::chrono::seconds(5)) << "quadratic again";
+}
+
+TEST_F(ParserTest, ALongFlatInputIsNotDeep) {
+	// The counter measures NESTING, not length: a long and-or chain and a long
+	// pipeline are built in a loop and must not trip it.
+	std::string chain = "true";
+	std::string pipe = "true";
+	for (int i = 0; i < 20000; ++i) {
+		chain += " && true";
+		pipe += " | true";
+	}
+	EXPECT_FALSE(parse_it(chain).has_errors());
+	EXPECT_FALSE(parse_it(pipe).has_errors());
+	std::string seq;
+	for (int i = 0; i < 20000; ++i)
+		seq += "( true )\n";
+	EXPECT_FALSE(parse_it(seq).has_errors());
+}
+
+// --- #272 B-16: a here-document line continuation joins before the match -----
+
+TEST_F(ParserTest, AHereDocLineContinuationJoinsBeforeTheDelimiterIsCompared) {
+	// bash and dash both print `aE`: the `E` after `a\` is the second half of a
+	// line, not a line of its own, and the delimiter is the NEXT `E`.
+	{
+		const tree t = parse_it("cat <<E\na\\\nE\nE\n");
+		EXPECT_FALSE(t.has_errors());
+		EXPECT_FALSE(t.incomplete());
+		ASSERT_EQ(t[t.root()].children_count, 1u) << "the last `E` is not a command";
+		const auto body = first_here_doc_body(t);
+		ASSERT_TRUE(body.has_value());
+		EXPECT_EQ(*body, "a\\\nE\n");
+	}
+	{
+		// The joined line is compared whole: `E\` then `E` is `EE`, which is not the
+		// delimiter, so the body runs to the end - as dash, bash and zsh all read it.
+		const tree t = parse_it("cat <<E\nE\\\nE\necho after\n");
+		EXPECT_TRUE(t.incomplete());
+		ASSERT_EQ(t[t.root()].children_count, 1u);
+	}
+	{
+		// A QUOTED delimiter makes the body literal, and a backslash there joins
+		// nothing: the first `E` ends it.
+		const tree t = parse_it("cat <<'E'\na\\\nE\necho after\n");
+		const auto body = first_here_doc_body(t);
+		ASSERT_TRUE(body.has_value());
+		EXPECT_EQ(*body, "a\\\n");
+		EXPECT_EQ(t[t.root()].children_count, 2u);
+	}
+	{
+		// An ESCAPED backslash is not a continuation.
+		const tree t = parse_it("cat <<E\na\\\\\nE\necho after\n");
+		const auto body = first_here_doc_body(t);
+		ASSERT_TRUE(body.has_value());
+		EXPECT_EQ(*body, "a\\\\\n");
+		EXPECT_EQ(t[t.root()].children_count, 2u);
+	}
+	{
+		// `<<-` strips the tabs of the line the delimiter is ON.
+		const tree t = parse_it("cat <<-E\n\ta\\\n\tE\n\tE\necho after\n");
+		const auto body = first_here_doc_body(t);
+		ASSERT_TRUE(body.has_value());
+		EXPECT_EQ(*body, "\ta\\\n\tE\n");
+		EXPECT_EQ(t[t.root()].children_count, 2u);
+	}
+}
+
+TEST_F(ParserTest, AHereDocInsideACommandSubstitutionJoinsTheSameWay) {
+	// The word scan delimits `$(...)` with its own reading of the body, and it
+	// must agree with the parser's: the `)` here is body text.
+	const tree t = parse_it("x=$(cat <<E\na\\\nE\n)\nE\n)\necho after\n");
+	EXPECT_FALSE(t.has_errors());
+	EXPECT_EQ(t[t.root()].children_count, 2u);
 }

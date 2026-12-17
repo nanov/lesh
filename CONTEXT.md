@@ -879,10 +879,22 @@ cold read is not the next keystroke's. Re-targeted by value: `$PATH` is compared
 at each use, and a relative listing remembers the working directory's device and
 inode (`cd`). NOT cached: a relative `$PATH` element, a directory no watch can be
 established for (network filesystem, out of instances), one over `kMaxRows`
-entries; those are read exactly as before. There is no `hash` builtin in lesh;
-the command boundary is what `hash -r` would have to be.
+entries; those are read exactly as before. It is not the **Command hash
+table**: `hash -r` empties that one, and the command boundary already makes this
+one's kinds stale.
 _Avoid_: "rehash" as a user-facing step - nothing here needs one; a cached
 listing of a directory no watch covers.
+
+**Command hash table** _[lesh]_:
+`runtime::command_hash` (`src/runtime/command_hash.h`, #254): where `$PATH` found
+each external command the shell ran, kept on `shell_state` in every shell mode.
+The shell fills it before the fork, and the child execs the remembered pathname
+first, falling back to the full search when that file has gone. Emptied when
+`$PATH`'s VALUE changes (compared at each use), by `hash -r`, and never filled
+through a relative `$PATH` element or for a command with a `PATH=` prefix. The
+`hash` builtin reads and edits it; `type` reports a name in it as hashed.
+_Avoid_: "cache" alone - the **Directory cache** is the interactive host's and a
+different thing.
 
 **Group** _[lesh]_:
 A scheduler tag, eight of them, that parks a SET of fibers with one bit (#200).

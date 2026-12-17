@@ -424,7 +424,9 @@ private:
 	// Painting it here would put the tree and the paint in disagreement about
 	// what is wrong with the line.
 	void paint_defects() const noexcept {
-		if (_tree->incomplete())
+		// Past the reactor's depth limit the tree's defects are the limit's, not
+		// the line's: the shell may run it happily (parse_context).
+		if (_tree->incomplete() || _tree->too_deep())
 			return;
 		const std::size_t count = _tree->node_count();
 		for (std::uint32_t i = 0; i < count; ++i) {
@@ -554,7 +556,12 @@ std::int32_t highlight(lesh_request* request, void* userdata) {
 	// #95's whole finding: with a table, `alias e='echo '` puts the substituted
 	// tokens in a text region and the `e` the user typed is covered by no token
 	// at all. The painter paints what was typed.
-	const tree parsed = parse(self->pool, source);
+	//
+	// THE REACTOR'S DEPTH LIMIT, because this runs on a reactor fiber's stack and
+	// not on the one the line will run on (parse_context). A line deeper than it
+	// is painted down to the limit and left plain below; the accepted line is
+	// parsed again with the execution limit.
+	const tree parsed = parse(self->pool, source, nullptr, parse_context::reactor);
 	char* assignments =
 		parsed.token_count() == 0 ? nullptr : blocks.take(parsed.token_count(), 1);
 	painter paint{request, parsed, *self, assignments};

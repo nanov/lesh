@@ -33,8 +33,23 @@ public:
 	                                        std::string_view& value) const = 0;
 };
 
+// Which stack the parse runs on, and so how deep it may nest (#271 B-2).
+//
+// EXECUTION is everything whose tree is run: `-c`, a script, `.`, `eval`, an
+// accepted interactive line, a `$( )` body at run time. Those run on the main
+// stack or the execution fiber, and a tree deeper than kMaxParseDepth is refused
+// with "nested too deeply".
+//
+// REACTOR is the editor's parse of the buffer on every keystroke, on a reactor
+// fiber a sixteenth of that size. Past kMaxReactorParseDepth it stops descending
+// and marks the tree too_deep() rather than reporting anything: the user may be
+// typing a line the shell will happily run, and Enter re-parses it with the
+// execution limit.
+enum class parse_context : uint8_t { execution, reactor };
+
 tree parse(buffer_pool& pool, std::string_view source,
-           const alias_source* aliases = nullptr) noexcept;
+           const alias_source* aliases = nullptr,
+           parse_context context = parse_context::execution) noexcept;
 
 // Parses ONE complete command out of `source`, starting at `position`, and moves
 // `position` past what was read.

@@ -230,6 +230,9 @@ add_library(lesh_runtime STATIC
 	src/runtime/arithmetic.h
 	src/runtime/builtins.cpp
 	src/runtime/builtins.h
+	src/runtime/builtins_utility.cpp
+	src/runtime/command_hash.cpp
+	src/runtime/command_hash.h
 	src/runtime/cooperation.cpp
 	src/runtime/cooperation.h
 	src/runtime/executor.cpp
@@ -602,6 +605,7 @@ add_executable(lesh_tests
 	tests/unit/read_tests.cpp
 	tests/unit/readonly_tests.cpp
 	tests/unit/test_builtin_tests.cpp
+	tests/unit/utility_builtins_tests.cpp
 	tests/unit/signal_tests.cpp
 	tests/unit/substrate_contract_tests.cpp)
 # `lesh_fiber` IS NO LONGER NAMED HERE (#202). It used to be, because nothing

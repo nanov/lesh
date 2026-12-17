@@ -17,6 +17,9 @@
 #include <string_view>
 #include <tuple>
 
+#include <climits>
+#include <functional>
+#include <pthread.h>
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/resource.h>
@@ -1394,6 +1397,112 @@ TEST_F(ExecutorTest, AFunctionOUTLIVESTheExecutorThatDefinedIt) {
 	EXPECT_EQ(capture("f"), "hi\n");
 }
 
+// #269: zsh's FUNCNEST. A function that recurses without end took the shell down
+// with SIGSEGV at the guard page; zsh 5.9 says `f: maximum nested function level
+// reached; increase FUNCNEST?` and a non-interactive zsh exits 1.
+TEST_F(ExecutorTest, FunctionNestingStopsAtFuncnestWithZshsDiagnostic) {
+	const std::string err = scratch.file("funcnest_err.txt");
+	EXPECT_EQ(run("FUNCNEST=5; n=0; f() { n=$((n+1)); f; echo never; }; f 2>" + err +
+	              "; echo after"),
+	          1)
+		<< "a non-interactive shell exits, as zsh's does";
+	std::string_view n;
+	ASSERT_TRUE(state.lookup("n", n));
+	EXPECT_EQ(n, "5") << "FUNCNEST levels run, and the next call is refused";
+	std::ifstream in{err};
+	const std::string said{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+	EXPECT_NE(said.find("f: maximum nested function level reached; increase FUNCNEST?"),
+	          std::string::npos)
+		<< said;
+}
+
+TEST_F(ExecutorTest, FunctionNestingDefaultsToZshs500) {
+	EXPECT_EQ(state.function_nest_limit(), 500);
+	EXPECT_EQ(run("n=0; f() { n=$((n+1)); f; }; f 2>/dev/null"), 1);
+	std::string_view n;
+	ASSERT_TRUE(state.lookup("n", n));
+	EXPECT_EQ(n, "500");
+}
+
+TEST_F(ExecutorTest, FuncnestIsReadWhenItIsAssignedOrUnset) {
+	EXPECT_EQ(run("FUNCNEST=7"), 0);
+	EXPECT_EQ(state.function_nest_limit(), 7);
+	EXPECT_EQ(run("FUNCNEST=-1"), 0);
+	EXPECT_EQ(state.function_nest_limit(), INT_MAX) << "negative is no limit, as in zsh";
+	EXPECT_EQ(run("FUNCNEST=lots"), 0);
+	EXPECT_EQ(state.function_nest_limit(), 500) << "not a number is the default";
+	EXPECT_EQ(run("FUNCNEST=9; unset FUNCNEST"), 0);
+	EXPECT_EQ(state.function_nest_limit(), 500);
+	EXPECT_EQ(run("FUNCNEST=2 true"), 0);
+	EXPECT_EQ(state.function_nest_limit(), 500) << "a prefix assignment ends with its command";
+}
+
+TEST_F(ExecutorTest, FunctionNestingCountsAcrossSubshells) {
+	// The depth is the process's and a subshell inherits it, so recursion through
+	// `$( )` stops at the limit rather than forking until fork fails. zsh prints
+	// `[[[]]]` for this at FUNCNEST=3. Kept two forks deep: an ASan fork is costly
+	// for the kernel, see CLAUDE.md.
+	EXPECT_EQ(capture("FUNCNEST=3; f() { x=$(f 2>/dev/null); echo \"[$x]\"; }; f"), "[[[]]]\n");
+	EXPECT_EQ(capture("FUNCNEST=3; f() { (f 2>/dev/null); echo \"lvl $?\"; }; f"),
+	          "lvl 1\nlvl 0\nlvl 0\n");
+}
+
+// Runs `body` on a thread with a 64 MB stack. The source-depth limit is sized for
+// the release build; under ASan a dot script costs 18 KB a level, and 500 of them
+// do not fit the 8 MB main stack these tests otherwise run on.
+static void on_a_big_stack(const std::function<void()>& body) {
+	pthread_attr_t attr;
+	ASSERT_EQ(pthread_attr_init(&attr), 0);
+	ASSERT_EQ(pthread_attr_setstacksize(&attr, size_t{64} * 1024 * 1024), 0);
+	pthread_t thread;
+	auto run = [](void* p) -> void* {
+		(*static_cast<const std::function<void()>*>(p))();
+		return nullptr;
+	};
+	ASSERT_EQ(pthread_create(&thread, &attr, run, const_cast<std::function<void()>*>(&body)), 0);
+	pthread_join(thread, nullptr);
+	pthread_attr_destroy(&attr);
+}
+
+// #271 follow-up: `e='eval "$e"'; eval "$e"` recursed until SIGSEGV. zsh stops
+// near 1,000 levels with `job table full or recursion limit exceeded`, fails that
+// one eval with 1 and carries on.
+TEST_F(ExecutorTest, EvalRecursionStopsWithZshsDiagnosticAndCarriesOn) {
+	const std::string err = scratch.file("eval_rec_err.txt");
+	std::string out;
+	on_a_big_stack([&] {
+		out = capture("n=0; e='n=$((n+1)); eval \"$e\"'; eval \"$e\" 2>" + err +
+		              "; echo \"after $? $n\"");
+	});
+	EXPECT_EQ(out, "after 1 500\n");
+	std::ifstream in{err};
+	const std::string said{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+	EXPECT_NE(said.find("job table full or recursion limit exceeded"), std::string::npos) << said;
+}
+
+TEST_F(ExecutorTest, ADotScriptThatSourcesItselfStopsAndCarriesOn) {
+	const std::string self = scratch.file("self.sh");
+	{
+		std::ofstream script{self};
+		script << "n=$((n+1)); . " << self << "\n";
+	}
+	std::string out;
+	on_a_big_stack([&] {
+		out = capture("n=0; . " + self + " 2>/dev/null; echo \"after $? $n\"");
+	});
+	EXPECT_EQ(out, "after 1 500\n");
+}
+
+// A trap does not interrupt itself: a signal that arrives while its own trap body
+// runs is taken after the body ends, so a trap that re-raises its signal runs in
+// sequence, as in bash and zsh, rather than nesting a body per delivery until
+// SIGSEGV.
+TEST_F(ExecutorTest, ATrapThatRaisesItsOwnSignalRunsInSequenceNotNested) {
+	EXPECT_EQ(capture("n=0; trap 'n=$((n+1)); [ $n -lt 2000 ] && kill -s USR1 $$' USR1; "
+	                  "kill -s USR1 $$; echo $n; trap - USR1"),
+	          "2000\n");
+}
+
 TEST_F(ExecutorTest, ARedefinitionReplacesTheBody) {
 	// POSIX requires it, and it is what makes reloading an rc file work. Split
 	// across two runs as well as within one, because the second spelling is the one
@@ -1870,6 +1979,20 @@ TEST_F(ExecutorTest, ShiftRefusesBothWaysWithTheSAMEStatus) {
 	EXPECT_EQ(capture("set -- a b c; shift 2; echo \"[$#][$1]\""), "[1][c]\n");
 }
 
+// #273: every `shift` moved every remaining parameter, so draining N of them one
+// at a time was O(N^2) - 80,000 took 2.07 s in release, bash 0.14 s. A shift
+// moves an offset now, and the vector is compacted only when more than half of
+// it is dead.
+TEST_F(ExecutorTest, ShiftingParametersOneAtATimeIsLinear) {
+	state.set_positional(std::vector<std::string>(60'000, "p"));
+	EXPECT_EQ(capture("n=0; while [ $# -gt 0 ]; do shift; n=$((n+1)); done; echo $n"),
+	          "60000\n");
+	EXPECT_EQ(capture("set -- a b c d e; shift; shift 2; echo \"$# $1 $*\"; "
+	                  "f() { shift; echo \"$# $1\"; }; f x y z; echo \"$# $1 $@\"; "
+	                  "set -- q; echo \"$# $1\""),
+	          "2 d d e\n2 y\n2 d d e\n1 q\n");
+}
+
 TEST_F(ExecutorTest, ShiftSilentlyShiftedNothingForABadOperand) {
 	// The failure mode, asserted directly: atoi's 0 asked to shift ZERO parameters,
 	// which succeeds, so the script carried on with its arguments untouched and no
@@ -2163,6 +2286,23 @@ TEST_F(ExecutorTest, PatternSubstitutionOfAnUnsetParameterUnderSetU) {
 
 // Trims on $@ and $* (#244), end to end: per parameter, except "${*#..}", which
 // trims the joined value as zsh does; and `set -u` with no parameters is no error.
+TEST_F(ExecutorTest, AnAssignmentInsideTheOperatorWordLeavesTheValueAsItWas) {
+	// #271 B-5. The expander looked the value up as a VIEW into the variable's
+	// storage and then expanded the pattern, and an assignment in the pattern
+	// rewrote that storage under the view: `${x#$((x=1111111111111111111))}` on
+	// `abc` printed `111`. bash and dash take the value first: `abc`.
+	EXPECT_EQ(capture("x=abc; echo \"${x#$((x=1111111111111111111))}\" $x"),
+	          "abc 1111111111111111111\n");
+	EXPECT_EQ(capture("x=abcdefghijklmnopqrstuvwxyzabcdefghijklmnop; "
+	                  "echo \"${x%$((x=1111111111111111111))}\""),
+	          "abcdefghijklmnopqrstuvwxyzabcdefghijklmnop\n");
+	// And ${x/pat/rep} the same, through either of its two words.
+	EXPECT_EQ(capture("y=abcdefghijklmnopqrstuvwxyzabcdefghijklmnop; "
+	                  "echo \"${y/abc/$((y=1111111111111111111))}\""),
+	          "1111111111111111111defghijklmnopqrstuvwxyzabcdefghijklmnop\n");
+	EXPECT_EQ(capture("y=abc; echo \"${y/$((y=1111111111111111111))/z}\""), "abc\n");
+}
+
 TEST_F(ExecutorTest, TrimsOnThePositionalParametersActPerParameter) {
 	EXPECT_EQ(capture("set -- ab cb; printf '<%s>' \"${@#?}\"; echo"), "<b><b>\n");
 	EXPECT_EQ(capture("set -- 'a b' 'c d'; printf '<%s>' ${@#?}; echo"), "<b><d>\n");
@@ -2209,4 +2349,138 @@ TEST_F(ExecutorTest, UnquotedPositionalParametersArePathnameExpanded) {
 	// Each parameter is its own field; only the one with a pattern expands.
 	EXPECT_EQ(capture(set + "set -- \"$1\" x; for a in $@; do printf '[%s]' \"$a\"; done; echo"),
 	          "[" + d + "/cc.py][" + d + "/cd.py][x]\n");
+}
+
+// --- #272: what the lexer's word boundaries mean once expanded ---------------
+
+TEST_F(ExecutorTest, ABackslashNewlineInsideACommandSubstitutionIsTheInteriorsToRead) {
+	// B-11. The expander stripped every backslash-newline from a `$(...)` body
+	// before parsing it, tracking only a bare `'` - so an ESCAPED backslash before
+	// a newline lost the newline (`aecho b` where dash and bash print `a\ b`), an
+	// apostrophe inside double quotes turned the stripping off, and a quoted
+	// here-document's body lost its `\<newline>`. The interior is shell input, and
+	// its own parse removes exactly the continuations POSIX means.
+	EXPECT_EQ(capture("echo $(echo a\\\\\necho b)"), "a\\ b\n");
+	EXPECT_EQ(capture("echo \"$(echo a\\\\\necho b)\""), "a\\\nb\n");
+	EXPECT_EQ(capture("echo $(echo \"it's\" a\\\\\necho b)"), "it's a\\ b\n");
+	EXPECT_EQ(capture("echo $(cat <<'E'\nx\\\ny\nE\n)"), "x\\ y\n");
+	// And a continuation that IS one still joins - in the interior, and between
+	// the `$` and its paren.
+	EXPECT_EQ(capture("echo $(echo a\\\nb)"), "ab\n");
+	EXPECT_EQ(capture("echo $\\\n(echo c)"), "c\n");
+	EXPECT_EQ(capture("echo $(cat <<E\nx\\\ny\nE\n)"), "xy\n");
+	EXPECT_EQ(capture("echo `echo a\\\\\necho b`"), "aecho b\n") << "backquotes unescape first";
+}
+
+TEST_F(ExecutorTest, ABackslashNewlineInAParameterExpansionIsJoinedOnlyWhereItIsOne) {
+	// The same scan serves `${...}`, where the name and operator are read off the
+	// raw bytes: `${f\<newline>#x}` must still be `${f#x}`. An escaped backslash
+	// is not a continuation there either.
+	EXPECT_EQ(capture("f=xab; echo ${f\\\n#x}"), "ab\n");
+	EXPECT_EQ(capture("unset u; echo \"${u-it's\\\nok}\""), "it'sok\n");
+	EXPECT_EQ(capture("unset u; echo ${u-a\\\\\nb}"), "a\\ b\n");
+}
+
+TEST_F(ExecutorTest, ADollarDoubleParenThatIsNotArithmeticRunsAsACommand) {
+	// B-12, bash's and zsh's reading.
+	EXPECT_EQ(capture("echo $((echo a); echo b)"), "a b\n");
+	EXPECT_EQ(capture("echo \"$((echo a); echo b)\""), "a\nb\n");
+	EXPECT_EQ(capture("echo $(( $(echo 1 \")\" >/dev/null; echo 2) + 1 ))"), "3\n");
+	EXPECT_EQ(capture("echo $((1+2)) $(( (1+2) * 3 ))"), "3 9\n");
+}
+
+TEST_F(ExecutorTest, ABraceInsideAParameterExpansionIsAnOrdinaryByte) {
+	// B-15, as dash and bash read it.
+	EXPECT_EQ(capture("x=\"{a\"; echo ${x#{}"), "a\n");
+	EXPECT_EQ(capture("x=; echo ${x:-{a}b}"), "{ab}\n");
+	EXPECT_EQ(capture("x=; echo \"${x:-{a}b}\""), "{ab}\n");
+}
+
+namespace {
+std::string repeated(std::string_view piece, uint32_t times) {
+	std::string out;
+	out.reserve(piece.size() * times);
+	for (uint32_t i = 0; i < times; ++i)
+		out += piece;
+	return out;
+}
+} // namespace
+
+TEST_F(ExecutorTest, ALongAndOrChainRunsInConstantStack) {
+	// An and-or list is a LEFT-DEEP tree, one node per operator, and the parser
+	// builds it in a loop - so its length is not nesting and no depth limit bounds
+	// it. Walking it by recursion overflowed the main stack at ~4,650 operators
+	// under ASan and ~14,900 in release; bash and dash run 100,000.
+	EXPECT_EQ(capture(repeated("true && ", 100000) + "echo and"), "and\n");
+	EXPECT_EQ(capture(repeated("false || ", 100000) + "echo or"), "or\n");
+	EXPECT_EQ(capture(repeated("true && false || ", 50000) + "echo both"), "both\n");
+	// Short-circuiting still skips exactly what it should, all the way up.
+	EXPECT_EQ(capture(repeated("false && ", 100000) + "echo no; echo $?"), "1\n");
+	EXPECT_EQ(capture("true && false && echo no || echo yes"), "yes\n");
+	EXPECT_EQ(capture("false || true && echo yes || echo no"), "yes\n");
+}
+
+TEST_F(ExecutorTest, AnAndOrChainKeepsSetEOnItsLastCommandOnly) {
+	// The left operands are tested; only the last command can exit the shell.
+	EXPECT_EQ(capture("set -e; false && true && true; echo survived"), "survived\n");
+	EXPECT_EQ(capture("set -e; true && false || false && true; echo survived"), "survived\n");
+	EXPECT_EQ(capture("set -e; true && true && false; echo unreachable"), "");
+	EXPECT_EQ(capture("f() { return 3; }; f || f && echo no; echo $?"), "3\n");
+	// An unwind in any operand leaves the whole list, not just its own node.
+	EXPECT_EQ(capture("for i in 1 2; do true && break && echo no || echo no; done; echo out"),
+	          "out\n");
+}
+
+TEST_F(ExecutorTest, CompoundCommandsNestedToTheParseLimitRun) {
+	// The execution limit is sized so the dearest production parses with a quarter
+	// of the 8 MB main stack free under ASan; a tree that parsed must also RUN.
+	// capture() wraps the snippet in one more group, hence the two.
+	const uint32_t at_limit = kMaxParseDepth - 2;
+	EXPECT_EQ(capture(repeated("{ ", at_limit) + "echo brace; " + repeated("} ", at_limit)),
+	          "brace\n");
+	EXPECT_EQ(capture(repeated("if true; then ", at_limit) + "echo if; " +
+	                  repeated("fi; ", at_limit - 1) + "fi"),
+	          "if\n");
+	EXPECT_EQ(capture(repeated("case x in x) ", at_limit) + "echo case;; " +
+	                  repeated("esac;; ", at_limit - 1) + "esac"),
+	          "case\n");
+	EXPECT_EQ(run(repeated("{ ", kMaxParseDepth + 1) + "echo no; " +
+	              repeated("} ", kMaxParseDepth + 1)),
+	          2)
+		<< "past the limit is refused rather than crashing";
+}
+
+TEST_F(ExecutorTest, AHereDocumentContinuationLineKeepsItsTabsUnderDashLessThan) {
+	// `<<-` strips the tabs that begin a LINE. A backslash-newline in an
+	// expanding body joins two physical lines, so the tabs after it are mid-line
+	// - dash, bash and zsh all print `a<TAB>E` here. An escaped backslash joins
+	// nothing, and a quoted body has no continuations at all.
+	EXPECT_EQ(capture("{ cat <<-E\n\ta\\\n\tE\n\tE\n}"), "a\tE\n");
+	EXPECT_EQ(capture("{ cat <<-E\n\tb\\\\\n\tc\n\tE\n}"), "b\\\nc\n");
+	EXPECT_EQ(capture("{ cat <<-'E'\n\tq\\\n\tr\n\tE\n}"), "q\\\nr\n");
+}
+
+// #273 B-10: a metacharacter from a QUOTED expansion is data even when a live one
+// beside it makes the word a pattern. `"$1"*` always was; "$@", "$*", their trim,
+// slice and substitution forms, `"${u=...}"` and a tilde's home were appended
+// unescaped, so `set -- "*x"; echo "$@"*` matched every file ending in x-anything.
+// bash and dash both select only the file literally named `*x1`.
+TEST_F(ExecutorTest, QuotedPositionalMetacharactersStayLiteralBesideALiveGlob) {
+	const lesh::testing::temp_path tmp;
+	for (const char* name : {"*x1", "ax1", "bx1"})
+		std::ofstream{tmp.file(name)} << "";
+	const std::string d = tmp.dir();
+	const std::string only = d + "/*x1\n";
+	for (const char* form : {"\"$@\"", "\"$*\"", "\"${@#qqq}\"", "\"${*%qqq}\"", "\"${@:1}\"",
+	                         "\"${*:1}\"", "\"${@/qqq/z}\"", "\"${*/qqq/z}\"", "\"$1\""}) {
+		EXPECT_EQ(capture("set -- '" + d + "/*x'; echo " + form + "*"), only) << form;
+	}
+	EXPECT_EQ(capture("unset u; echo \"${u=" + d + "/*x}\"*"), only) << "${u=...}";
+	EXPECT_EQ(capture("HOME='" + d + "/*1'; echo ~"), d + "/*1\n") << "a tilde's home";
+	EXPECT_EQ(capture("HOME='h*d'; case hxd in ~) echo match;; *) echo literal;; esac"),
+	          "literal\n");
+	// The lower item: unquoted, `${u=...}`'s value is a value like any other and
+	// globs - bash and dash both expand it.
+	EXPECT_EQ(capture("unset u; echo ${u=" + d + "/*1}"),
+	          d + "/*x1 " + d + "/ax1 " + d + "/bx1\n");
 }
