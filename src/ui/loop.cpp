@@ -853,6 +853,19 @@ int event_loop::poll_timeout_ms() const noexcept {
 	// decoded, and a lone Esc that closes it must resolve on time.
 	if (_phase == phase::executing)
 		soonest = _picking ? _decoder.deadline() : std::nullopt;
+	// A LUA RUN'S DEADLINE (#259) - its timeout, or the kill after it - in
+	// every phase: the program is the loop's to end whatever else is running.
+	if (_lua_busy != 0)
+		for (const lua_run& each : _lua_runs) {
+			if (!each.busy)
+				continue;
+			const std::optional<clock::time_point> due = each.child.deadline();
+			if (due.has_value() && (!soonest.has_value() || *due < *soonest))
+				soonest = due;
+		}
+	// And a resume owed at the prompt is work for this turn.
+	if (_lua_resumes_owed != 0 && _phase == phase::editing && !_picking)
+		return 0;
 	for (std::size_t i = 0; i < _await_count; ++i) {
 		const clock::time_point due = _awaits[i]->due;
 		if (due != clock::time_point::max() && (!soonest.has_value() || due < *soonest))
@@ -968,6 +981,20 @@ turn_result event_loop::turn(int timeout_ms) {
 		for (const int fd : _awaits[i]->fds)
 			if (fd >= 0)
 				(void)poll_on(fd);
+	// THE LUA RUNS' PIPES (#259), polled and never drained here: whatever the
+	// poll says, `service_lua_runs` below reads what is there and reaps what
+	// has ended - the SIGCHLD byte is what wakes the turn for the second.
+	if (_lua_busy != 0)
+		for (const lua_run& each : _lua_runs) {
+			if (!each.busy)
+				continue;
+			if (each.child.out_fd() >= 0)
+				(void)poll_on(each.child.out_fd());
+			if (each.child.err_fd() >= 0)
+				(void)poll_on(each.child.err_fd());
+			if (each.child.in_fd() >= 0)
+				_poll[static_cast<std::size_t>(poll_on(each.child.in_fd()))].events = POLLOUT;
+		}
 	// AND A POLL THAT HAS ALREADY FAILED KEEPS ONLY THE SIGNAL TOPIC (#211 §4.1).
 	// One of the descriptors in the set has gone and the kernel does not say which;
 	// the self-pipe is this process's own, and the SIGCHLD byte on it is the one
@@ -1056,6 +1083,10 @@ turn_result event_loop::turn(int timeout_ms) {
 	// way, and costing one probe per outstanding wait per wake.
 	if (_await_count != 0)
 		service_awaits();
+	// THE LUA RUNS (#259), every phase; their resumes only at the prompt.
+	if (_lua_busy != 0)
+		service_lua_runs();
+	owe_lua_resumes();
 	// AND NO TIMERS WHILE A COMMAND RUNS. A timer expiring here would dispatch an
 	// action into an editor that has no terminal; the arming survives, and the
 	// first turn after `resume_after_execution` fires whatever is due.
@@ -1463,8 +1494,16 @@ void event_loop::handle(const leshper::event& incoming, turn_result& result) {
 	// a second time: `_deferred_signals` on the fiber, the self-pipe byte inline.
 	// Cancelling for it painted `^C` and a prompt twice and set `$?` to 130 over
 	// a trap's line. A Ctrl-C typed at the prompt is still pending in the shell.
+	//
+	// UNLESS A LUA BINDING IS WAITING ON A PROGRAM (#259). Then Ctrl-C is for
+	// the program: each one is interrupted, its binding abandoned, and the line
+	// the user was typing meanwhile stays.
+	const bool for_lua = std::holds_alternative<leshper::signal_event>(incoming)
+	                     && std::get<leshper::signal_event>(incoming).signal_number == SIGINT
+	                     && interrupt_lua_runs();
 	if (const auto* signal = std::get_if<leshper::signal_event>(&incoming);
-	    signal != nullptr && signal->signal_number == SIGINT && !_options.interrupt_action.empty()
+	    !for_lua && signal != nullptr && signal->signal_number == SIGINT
+	    && !_options.interrupt_action.empty()
 	    && (_shell_knowledge == nullptr || _shell_knowledge->interrupt_pending())) {
 		leshper::editing_context& context = context_of(_state);
 		leshper::action_result what =
@@ -1506,6 +1545,10 @@ void event_loop::handle(const leshper::event& incoming, turn_result& result) {
 	// are carried out in the order they were produced.
 	carry_out(interrupted);
 	carry_out(produced);
+	// A LUA BINDING YIELDED IN `lesh.run` (#259): its first half is committed,
+	// and its program starts now, against the generation it left.
+	if (_lua_requested)
+		start_lua_runs();
 	(void)result;
 }
 

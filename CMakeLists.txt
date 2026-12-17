@@ -550,6 +550,7 @@ add_library(lesh_ui STATIC
 	src/ui/history/vacuum.cpp
 	src/ui/history/vacuum.h
 	src/ui/loop.cpp
+	src/ui/lua_host.cpp
 	src/ui/loop.h
 	src/ui/prompt/abi.h
 	src/ui/prompt/prompt.cpp

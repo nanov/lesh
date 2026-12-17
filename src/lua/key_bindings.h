@@ -97,6 +97,9 @@ public:
 	// The host finished the request: `outcome` is moved into the slot, which is
 	// now ready, and the host dispatches `lua_resume` once for it.
 	void complete(std::uint32_t slot, run_outcome& outcome);
+	// The host cancelled the request (Ctrl-C): the binding is dropped without
+	// being resumed, its thread replaced, the slot idle again.
+	void abandon(std::uint32_t slot);
 	// The outcome storage for `slot`, for a host that fills it in place.
 	[[nodiscard]] run_outcome& outcome_of(std::uint32_t slot);
 	[[nodiscard]] std::size_t waiting() const noexcept { return _waiting; }

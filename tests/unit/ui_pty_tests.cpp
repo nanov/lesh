@@ -4943,3 +4943,149 @@ TEST(UiPty, DyingOnTheAssertPathPopsTheKittyFlags) {
 	const std::string& wire = shell.seen();
 	EXPECT_LT(wire.rfind(kKittyPush), wire.rfind(kKittyPop)) << "saw: " << wire;
 }
+
+// ---------------------------------------------------------------------------
+// #259: Lua key bindings over the real binary, in both execution modes. The
+// binding's coroutine, its suspension in `lesh.run`, the keys typed while the
+// program runs, Ctrl-C and a `tty = true` child are all on the loop's path,
+// which only a pty reaches.
+// ---------------------------------------------------------------------------
+
+TEST(UiPtyExecution, ALuaBoundKeyEditsTheLineInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua",
+		                  "lesh.keymap.set('emacs', 'ctrl+g', function(buf)\n"
+		                  "  buf:insert('echo from-lua-$((40 + 2))')\n"
+		                  "end)\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\x07");
+		ASSERT_TRUE(shell.wait_for_uncoloured("from-lua-$((40 + 2))"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("from-lua-42")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, LeshRunInABindingDoesNotBlockTypingInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua",
+		                  "lesh.keymap.set('emacs', 'ctrl+g', function(buf)\n"
+		                  "  local r = lesh.run{ 'sh', '-c', 'sleep 0.3; echo hi' }\n"
+		                  "  buf:insert(' ran-' .. r.stdout:sub(1, -2))\n"
+		                  "end)\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("echo a");
+		ASSERT_TRUE(shell.wait_for_uncoloured("echo a")) << mode_name(execution);
+		const auto pressed = std::chrono::steady_clock::now();
+		shell.type("\x07");
+		shell.type("bc");
+		// THE KEYS TYPED DURING THE RUN ARE ON SCREEN BEFORE IT ENDS. Raw
+		// bytes: the repaint moves the cursor over the coloured command word.
+		ASSERT_TRUE(shell.wait_for("bc")) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_LT(std::chrono::steady_clock::now() - pressed, std::chrono::milliseconds{250})
+			<< mode_name(execution) << ": typing waited for the program";
+		// And the result is applied afterwards, at the cursor the typing left.
+		ASSERT_TRUE(shell.wait_for("ran-hi")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("abc ran-hi")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, ControlCCancelsALeshRunAndKillsTheChildInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		const std::string pidfile = home.path() + "/run.pid";
+		home.write_config("init.lua",
+		                  "lesh.keymap.set('emacs', 'ctrl+g', function(buf)\n"
+		                  "  lesh.run{ 'sh', '-c', 'echo $$ > " + pidfile + "; exec sleep 5' }\n"
+		                  "  buf:insert('resumed')\n"
+		                  "end)\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("echo x");
+		ASSERT_TRUE(shell.wait_for_uncoloured("echo x")) << mode_name(execution);
+		shell.type("\x07");
+		pid_t child = 0;
+		for (int i = 0; i < 200 && child <= 0; ++i) {
+			std::ifstream in{pidfile};
+			in >> child;
+			if (child <= 0)
+				std::this_thread::sleep_for(std::chrono::milliseconds{10});
+		}
+		ASSERT_GT(child, 0) << mode_name(execution) << ": the program never started";
+		shell.type("\x03");
+		bool gone = false;
+		for (int i = 0; i < 200 && !gone; ++i) {
+			gone = ::kill(child, 0) != 0 && errno == ESRCH;
+			if (!gone)
+				std::this_thread::sleep_for(std::chrono::milliseconds{10});
+		}
+		EXPECT_TRUE(gone) << mode_name(execution) << ": the child outlived Ctrl-C";
+		// The line stays, the binding does not resume, and the next command is
+		// not abandoned by the interrupt the program took.
+		shell.type("y\r");
+		EXPECT_TRUE(shell.wait_for("xy")) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of("resumed"), 0u) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("echo status=$?\r");
+		EXPECT_TRUE(shell.wait_for("status=0")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, ATtyRunGetsTheTerminalAndTheEditorComesBackInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua",
+		                  "lesh.keymap.set('emacs', 'ctrl+g', function(buf)\n"
+		                  "  local r = lesh.run({ 'sh', '-c', 'printf \"name? \" >&2; read x; printf %s \"$x\"' },\n"
+		                  "                     { tty = true })\n"
+		                  "  buf:insert('echo tty-' .. r.stdout)\n"
+		                  "end)\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\x07");
+		ASSERT_TRUE(shell.wait_for("name? ")) << mode_name(execution) << ": saw: " << shell.seen();
+		// A newline, not Enter: the terminal is back in the mode lesh found it
+		// in, and the harness's pty does not map CR.
+		shell.type("bob\n");
+		ASSERT_TRUE(shell.wait_for("tty-bob"))
+			<< mode_name(execution) << ": the editor did not come back; saw: " << shell.seen();
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("tty-bob", 2)) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, BufChangedSaysWhetherTheLineMovedDuringTheRunInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua",
+		                  "lesh.keymap.set('emacs', 'ctrl+g', function(buf)\n"
+		                  "  buf:insert('[')\n"
+		                  "  lesh.run{ 'sleep', '0.3' }\n"
+		                  "  buf:insert(buf:changed() and 'C]' or 'S]')\n"
+		                  "end)\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("echo ");
+		shell.type("\x07");
+		shell.type("z");
+		ASSERT_TRUE(shell.wait_for("C]")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\r");
+		ASSERT_TRUE(shell.wait_for("[zC]")) << mode_name(execution) << ": saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+		shell.type("echo ");
+		shell.type("\x07");
+		ASSERT_TRUE(shell.wait_for("S]")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("[S]")) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of("[C]"), 0u) << mode_name(execution);
+	}
+}

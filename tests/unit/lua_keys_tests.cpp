@@ -33,9 +33,6 @@ size_t cursor_of(const state& s) { return s.cursor.byte_offset(); }
 void press(state& s, char32_t codepoint, key_modifiers modifiers = {}) {
 	(void)step(s, key_event::of(codepoint, modifiers));
 }
-void press(state& s, named_key key, key_modifiers modifiers = {}) {
-	(void)step(s, key_event::of(key, modifiers));
-}
 void type(state& s, std::string_view text) {
 	for (const char byte : text)
 		press(s, static_cast<char32_t>(static_cast<unsigned char>(byte)));

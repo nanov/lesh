@@ -436,8 +436,6 @@ std::int32_t key_bindings::drive(slot& s, lesh_editor* editor, int nargs) {
 		report(*s.action, message != nullptr ? message : "(error object is not a string)");
 	}
 	luaL_unref(_L, LUA_REGISTRYINDEX, s.thread_ref);
-	s.thread = nullptr;
-	s.thread_ref = LUA_NOREF;
 	s.thread = lua_newthread(_L);
 	s.thread_ref = luaL_ref(_L, LUA_REGISTRYINDEX);
 	s.at = slot::phase::idle;
@@ -507,6 +505,19 @@ bool key_bindings::take_request(std::uint32_t& index, const run_spec*& spec,
 }
 
 run_outcome& key_bindings::outcome_of(std::uint32_t index) { return _slots[index]->outcome; }
+
+void key_bindings::abandon(std::uint32_t index) {
+	slot& s = *_slots[index];
+	// A suspended coroutine cannot be unwound from here, and a fresh one is
+	// cheaper than reasoning about one that is half-way through a call.
+	luaL_unref(_L, LUA_REGISTRYINDEX, s.thread_ref);
+	s.thread = lua_newthread(_L);
+	s.thread_ref = luaL_ref(_L, LUA_REGISTRYINDEX);
+	s.outcome.clear();
+	s.at = slot::phase::idle;
+	if (_waiting > 0)
+		--_waiting;
+}
 
 void key_bindings::complete(std::uint32_t index, run_outcome& outcome) {
 	slot& s = *_slots[index];

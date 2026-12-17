@@ -1470,6 +1470,11 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	// init.lua costs one `stat` and creates no `lua_State`.
 	if (lua != nullptr) {
 		_lua.emplace(_state, _executor, *lua);
+		// THE EDITOR'S REGISTRY AND THE LOOP AS THE HOST (#259), before init.lua
+		// runs: `lesh.keymap` and `lesh.action` write into the same registry a
+		// key dispatches through, and a binding's `lesh.run` suspends to the loop.
+		_lua->attach_editor(&context_of(_loop.editor()).actions(), &_loop.lua_host());
+		_loop.attach_lua(&*_lua);
 		if (_lua->run_init())
 			refresh_prompt();
 	}
