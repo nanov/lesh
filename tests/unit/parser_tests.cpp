@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <optional>
@@ -1764,6 +1765,29 @@ TEST_F(ParserTest, ACopiedFunctionBodyMayBeAsDeepAsTheTreeIs) {
 	// Every node but the program and the definition itself came across.
 	EXPECT_EQ(copy->tree().node_count(), t.node_count() - 2);
 	copy->release();
+}
+
+TEST_F(ParserTest, AnAliasHeavyCompoundCommandParsesInLinearTime) {
+	// #272: 80,000 `a x` lines in a brace group took 14 s in release, dash 0.17.
+	// Each substitution registers a text region, and every token read back from
+	// one walked the list of them from the start.
+	fake_aliases aliases;
+	aliases.define("a", "true");
+	std::string src = "{\n";
+	for (int i = 0; i < 80000; ++i)
+		src += "a x\n";
+	src += "}\n";
+	const auto start = std::chrono::steady_clock::now();
+	const tree t = parse(pool, src, &aliases);
+	const auto took = std::chrono::steady_clock::now() - start;
+	EXPECT_FALSE(t.has_errors());
+	EXPECT_EQ(t.region_count(), 80000u);
+	EXPECT_EQ(first_command_name(t), "true") << "the alias was substituted";
+	// The last region still reads back, and names the word that invoked it.
+	const uint32_t last = static_cast<uint32_t>(src.size()) + 4u * 79999u;
+	EXPECT_EQ(t.text_at(last, 4), "true");
+	EXPECT_EQ(t.invocation_of(last).depth, 1u);
+	EXPECT_LT(took, std::chrono::seconds(5)) << "quadratic again";
 }
 
 TEST_F(ParserTest, ALongFlatInputIsNotDeep) {

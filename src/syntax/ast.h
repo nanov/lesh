@@ -347,6 +347,9 @@ public:
 		std::string_view text;
 		std::string_view name;
 		uint32_t invoked_at = 0;
+		// The virtual offset of the region's first byte. Ascending across the
+		// array, which is what lets region_of search rather than walk.
+		uint32_t base = 0;
 	};
 
 	tree(buffer_pool& pool, std::string_view source) noexcept
@@ -414,7 +417,7 @@ public:
 	uint32_t add_text_region(std::string_view text, std::string_view name,
 	                         uint32_t invoked_at) noexcept {
 		const uint32_t base = _region_end;
-		_regions.push({text, name, invoked_at});
+		_regions.push({text, name, invoked_at, base});
 		_region_end += static_cast<uint32_t>(text.size());
 		return base;
 	}
@@ -564,15 +567,35 @@ public:
 	[[nodiscard]] std::string_view text_at(uint32_t offset, uint32_t length) const noexcept {
 		if (offset < _source.size())
 			return _source.substr(offset, std::min<size_t>(length, _source.size() - offset));
-		uint32_t base = static_cast<uint32_t>(_source.size());
-		for (const text_region& region : _regions) {
-			const uint32_t end = base + static_cast<uint32_t>(region.text.size());
-			if (offset < end)
-				return region.text.substr(offset - base,
-				                          std::min<size_t>(length, end - offset));
-			base = end;
+		const text_region* region = region_of(offset);
+		if (region == nullptr)
+			return {};
+		const uint32_t end = region->base + static_cast<uint32_t>(region->text.size());
+		return region->text.substr(offset - region->base,
+		                           std::min<size_t>(length, end - offset));
+	}
+
+	// The registered region a virtual offset above the input falls in, or nullptr.
+	//
+	// A BINARY SEARCH, because there is one region per alias substitution and a
+	// script that leans on aliases registers tens of thousands: every token from
+	// an alias body is read back through here, so the linear walk this replaced
+	// made 80,000 `a x` lines in a brace group take 14 seconds where dash takes
+	// 0.17 (#272). An empty region holds no offset and is passed over.
+	[[nodiscard]] const text_region* region_of(uint32_t offset) const noexcept {
+		size_t lo = 0;
+		size_t hi = _regions.size();
+		while (lo < hi) {
+			const size_t mid = lo + (hi - lo) / 2;
+			const text_region& r = _regions[mid];
+			if (r.base + r.text.size() <= offset)
+				lo = mid + 1;
+			else
+				hi = mid;
 		}
-		return {};
+		if (lo == _regions.size() || offset < _regions[lo].base)
+			return nullptr;
+		return &_regions[lo];
 	}
 
 	// Walks a virtual offset out to the text the user typed. See invocation_site.
@@ -588,16 +611,7 @@ public:
 	[[nodiscard]] invocation_site invocation_of(uint32_t offset) const noexcept {
 		invocation_site site;
 		while (offset >= _source.size() && site.depth < kMaxAliasChain) {
-			uint32_t base = static_cast<uint32_t>(_source.size());
-			const text_region* found = nullptr;
-			for (const text_region& region : _regions) {
-				const uint32_t end = base + static_cast<uint32_t>(region.text.size());
-				if (offset < end) {
-					found = &region;
-					break;
-				}
-				base = end;
-			}
+			const text_region* found = region_of(offset);
 			// Above every region: nothing named this offset, so there is no invocation
 			// site to fall back to and the last real position is the best answer.
 			if (found == nullptr)
