@@ -1334,13 +1334,12 @@ per-render memo), receives `{ status, arg }`, and may not fork or wait:
 an erroring module renders empty.
 
 **Style value** _[lesh]_:
-One integer naming a style (#260): an interned id for a foreground colour, a
-background colour and attribute bits. `lesh.styles` (`S`) holds the sixteen
+One integer naming a style (#260): since #284 the parts packed, `attrs +
+fg * 2^7 + bg * 2^32`, with 0 for none. `lesh.styles` (`S`) holds the sixteen
 named colours, `S.fg(n)`, `S.hex(rgb)`, `S.bg(style)` and the attributes;
-`S(...)` merges its arguments (a later colour wins, attributes OR) and interns
-the result. An id rather than packed bits because the parts need 57 bits and a
-Lua number holds 53. A style string (`"cyan.bold"`) is parsed once into the
-same id.
+`S(...)` merges its arguments by arithmetic (a later colour wins, attributes
+OR). A truecolour background does not fit in 53 bits, so that style alone is an
+interned id. A style string (`"cyan.bold"`) is parsed once and kept.
 
 **Typed prompt** _[lesh]_:
 A prompt built from values (#260): `lesh.prompt(...)` takes segments as
@@ -1356,10 +1355,11 @@ records on **the scratch stack**, released by the `set` that reads them.
 **Scratch stack** _[lesh]_:
 One Lua array the builder APIs share (#284; the typed prompt is the first),
 made once and never replaced. A builder writes records to it and returns an
-integer handle carrying the record's position and a generation. The consumer
-resets the top to where its own records began (LIFO) and moves the generation
-on, so a handle used after its records were released raises instead of naming
-other records. A build belongs to one coroutine. ADR-0013 holds the contract.
+integer handle carrying the record's position and a generation. A set
+releases everything its coroutine built, passed to it or not, and moves the
+generation on, so a handle used after its records were released raises instead
+of naming other records. While records are unconsumed the build belongs to one
+coroutine. ADR-0013 holds the contract.
 
 **`char` module** _[lesh]_:
 The built-in prompt module for the prompt character (#260): its normal text, or

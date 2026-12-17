@@ -354,19 +354,22 @@ in Lua does not reach the parent.
 | `fg` | `S.fg(n) -> style`, palette entry 0-255 | config | raises outside 0-255 | available |
 | `hex` | `S.hex(0xRRGGBB) -> style` | config | raises outside 0-0xFFFFFF | available |
 | `bg` | `S.bg(style) -> style`, that style's foreground as a background | config | raises for a non-style | available |
-| combine | `S(...) -> style` | config; no allocation once the style exists | raises for an argument that is not a style or a style string | available |
+| combine | `S(...) -> style` | config; arithmetic, no allocation | raises for an argument that is not a style or a style string | available |
 
-A style is an integer: an interned id, because its parts (two colours and
-seven attributes) need more bits than a Lua number holds exactly. In `S(...)` a
-later colour wins and attributes OR. Wherever a style is taken, a style string
-(`"cyan.bold"`, `"#89dceb"`, `"1+blue"`) works too and is parsed once.
+A style is a number: the attributes, the foreground and the background packed
+into one integer, with `S.none` 0. In `S(...)` a later colour wins and
+attributes OR, by arithmetic on the parts. A truecolour background does not
+fit; a style with one is an interned id instead and works the same way.
+Wherever a style is taken, a style string (`"cyan.bold"`, `"#89dceb"`,
+`"1+blue"`) works too and is parsed once. A number outside every style's range
+raises where it is passed.
 
 ## `lesh.prompt`
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
 | compose | `lesh.prompt(seg, ...) -> prompt` | config; no allocation once warm | raises for an argument that is not a segment or a string, for a value used after the `set` that consumed it, and for a build continued from another coroutine | available |
-| `set` | `lesh.prompt.set(main[, continuation]) -> true` or `nil, err` | config, one crossing | raises for a bad segment (unknown module, refused type) or template, and nothing applies; `nil, err` with no line editor | available |
+| `set` | `lesh.prompt.set(main[, continuation]) -> true` or `nil, err`; each a template string or a prompt value | config, one crossing | raises for a bad segment (unknown module, refused type) or template, and nothing applies; `nil, err` with no line editor | available |
 | `module` | `lesh.prompt.module(name, fn(ctx) -> string) -> constructor` | config to register; `fn` is prompt | raises for a bad name or a non-function. An error inside `fn` is reported once and the module renders empty. | available |
 | `path`, `git`, `status`, `duration`, `jobs`, `time`, `mode` | `P.path([style][, opts]) -> segment` | config | an unknown module raises at `set` | available |
 | `env` | `P.env(name[, style][, opts])` | config | raises for a bad name | available |
@@ -376,28 +379,49 @@ later colour wins and attributes OR. Wherever a style is taken, a style string
 | `group` | `P.group(seg, ...)`: shown only when a module inside it renders | config | as compose; raises with no segments | available |
 | `space` | `P.space`, one blank (the string `" "`) | none | none | available |
 
-A segment or prompt value is a number, not a table. A module with no options
-(`P.path(s)`, `P.git(s)`, a Lua module's constructor) and a plain string never
-expire, so `local branch = P.git(s)` works in any number of sets. Every other
-value (`P.literal`, `P.char`, `P.env`, a module given options, `P.group`, `P(...)`)
-is valid until the `set` that consumes it. Using it after that raises `prompt
-value used after P.set; build it again`. A value built earlier and not passed
-to that `set` stays valid. ADR-0013 has the rules.
-
-`opts` is `{ type = string, prefix = string, postfix = string }`: the template
-language's slots (`P.path(nil, { type = "short" })` is `{path::short}`). A string
-passed to `set` instead of a prompt value is a template in the `prompt`
-builtin's language, compiled once. A surface left out of `set` keeps what it
-had; `main` and `continuation` apply together or not at all.
+`set` takes each surface in either of two forms, and they set the same prompt.
+A **template** is a string in the `prompt` builtin's language, compiled once.
+**Typed values** are built from the constructors above. The same prompt both
+ways:
 
 ```lua
 local P, S = lesh.prompt, lesh.styles
+-- a template
+P.set("{path:cyan.bold}( {literal:magenta.bold::\u{e0a0}} {git:magenta.bold}) {char:blue.bold:» #} ",
+      "{literal:red::\\\\} ")
+-- typed values
 P.set(
   P(P.path(S(S.cyan, S.bold)),
     P.group(" ", P.literal("\u{e0a0}", S(S.magenta, S.bold)), " ", P.git(S(S.magenta, S.bold))),
     " ", P.char("»", "#", S(S.blue, S.bold)), " "),
   P(P.literal("\\", S.red), " "))
 ```
+
+| | Template | Typed values |
+|---|---|---|
+| Render | the same program, the same cost | the same program, the same cost |
+| One set, in-process (JIT off) | about 0.6 µs | about 3.1 µs |
+| One set, at shell start | about 1.1 µs | about 3.6 µs |
+| Lua allocations per set | none | none once warm |
+| lesh's allocations per set | 11: the scan and the stored program | 6: the stored program |
+| A mistake is reported | at `set` | at the constructor's line, or at `set` for an unknown module or a refused type |
+
+Figures for this prompt on the release binary (`lesh_bench prompt`,
+`tools/lua_vs_rc_bench.py --prompt`). A surface left out of `set` keeps what it
+had; `main` and `continuation` apply together or not at all.
+
+A typed value is a number, not a table. A module with no options (`P.path(s)`,
+`P.git(s)`, a Lua module's constructor) and a plain string never expire, so
+`local branch = P.git(s)` works in any number of sets. Every other value
+(`P.literal`, `P.char`, `P.env`, a module given options, `P.group`, `P(...)`)
+lasts until the next `set` in the coroutine that built it, which releases it
+whether it was passed to that `set` or not. Using it after that raises `prompt
+value used after P.set; build it again`. A value under construction belongs to
+its coroutine: building in another one raises until that coroutine's next
+`set`. ADR-0013 has the rules.
+
+`opts` is `{ type = string, prefix = string, postfix = string }`: the template
+language's slots (`P.path(nil, { type = "short" })` is `{path::short}`).
 
 A Lua module's `ctx` is `{ status, arg }`: `$?`, and the module's type slot. It
 is the same table on every call. The module runs at most once per render (the
