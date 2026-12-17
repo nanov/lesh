@@ -270,7 +270,142 @@ struct synthetic_path {
 
 } // namespace
 
-int main() {
+void bench_prompt(bool jit) {
+	// A PROMPT RENDER, WITH AND WITHOUT A LUA MODULE (#260). `render_full` on a
+	// warm engine: the same typed prompt, once with the built-in `path` and once
+	// with a Lua module returning a constant beside it. The difference is a Lua
+	// module's per-prompt cost - the trampoline, the context refresh, the pcall
+	// and the write - once per render, the memo keeping it at one call.
+	std::printf("\nprompt render (render_full, warm)\n");
+	{
+		buffer_pool pool{BUFFER_POOL_SIZE};
+		runtime::shell_state state;
+		runtime::tree_walking_executor exec{pool, state};
+		char scratch[] = "/tmp/lesh-bench-XXXXXX";
+		const std::string dir = ::mkdtemp(scratch) != nullptr ? scratch : "/tmp";
+		lua::runtime lua{state, exec, lua::locations{dir + "/config", dir + "/cache"}};
+		leshper::state s;
+		ui::prompt::engine engine;
+		leshnici::install_prompt_modules(engine);  // `git`, as the shell has it
+		static constexpr lua::prompt_abi kVerbs{
+			&lesh_prompt_module_register, &lesh_prompt_write, &lesh_prompt_arg,
+			&lesh_prompt_last_status, &lesh_prompt_set_surfaces,
+		};
+		leshper::context_of(s).actions().host_prompt = &engine;
+		lua.attach_editor(&leshper::context_of(s).actions(), nullptr);
+		lua.attach_prompt(&kVerbs);
+		(void)lua.run_string("lesh.prompt.module('tag', function(ctx) return 'tag' end)", "bench");
+		// THE JIT, FOR THE BENCH ONLY (#284): switched on the way a script
+		// would, and every trace started or abandoned counted, so a row can say
+		// whether its loop was compiled at all.
+		if (jit) {
+			std::printf("(LuaJIT's compiler ON for every row below)\n");
+			(void)lua.run_string(
+				"jit.on()\n"
+				// lj_traceerr.h's first seventeen, in order; jit.vmdef is not
+				// reachable through lesh's `require`.
+				"local NAMES = { [0] = 'error or hook while recording', 'trace too short',\n"
+				"  'trace too long', 'trace too deep', 'too many snapshots', 'blacklisted',\n"
+				"  'retry recording', 'NYI: bytecode', 'leaving loop in root trace',\n"
+				"  'inner loop in root trace', 'loop unroll limit reached', 'bad argument type',\n"
+				"  'JIT disabled for function', 'call unroll limit reached',\n"
+				"  'down-recursion, restarting', 'NYI: FastFunc variant', 'NYI: return to lower frame' }\n"
+				"TRACES, ABORTS, WHY = 0, 0, {}\n"
+				"jit.attach(function(what, tr, func, pc, otr, oex)\n"
+				"  if what == 'stop' then TRACES = TRACES + 1\n"
+				"  elseif what == 'abort' then\n"
+				"    ABORTS = ABORTS + 1\n"
+				"    local why = NAMES[otr] or ('error ' .. tostring(otr))\n"
+				"    WHY[why] = (WHY[why] or 0) + 1\n"
+				"  end\n"
+				"end, 'trace')",
+				"bench");
+		}
+		ui::prompt::state facts;
+		facts.pwd = "/home/u/src";
+		facts.home = "/home/u";
+		const struct { const char* name; const char* code; } prompts[] = {
+			{"path, char", "local P = lesh.prompt\n"
+			               "P.set(P(P.path('cyan.bold'), ' ', P.char('>', '#', 'blue'), ' '))"},
+			{"path, char and a Lua module", "local P = lesh.prompt\n"
+			               "P.set(P(P.path('cyan.bold'), ' ', P.tag('magenta'), ' ',\n"
+			               "        P.char('>', '#', 'blue'), ' '))"},
+			// The README's prompt (#284), compiled from its template and from
+			// typed values: the engine's program should be the same, and so
+			// should the render.
+			{"README prompt, template", "lesh.prompt.set("
+			               "'{path:cyan.bold}( {literal:magenta.bold::\\u{e0a0}} {git:magenta.bold})"
+			               " {char:blue.bold:\xc2\xbb #} ', '{literal:red::\\\\\\\\} ')"},
+			{"README prompt, typed", "local P, S = lesh.prompt, lesh.styles\n"
+			               "P.set(P(P.path(S(S.cyan, S.bold)),\n"
+			               "        P.group(' ', P.literal('\\u{e0a0}', S(S.magenta, S.bold)), ' ',\n"
+			               "                P.git(S(S.magenta, S.bold))),\n"
+			               "        ' ', P.char('\xc2\xbb', '#', S(S.blue, S.bold)), ' '),\n"
+			               "      P(P.literal('\\\\', S.red), ' '))"},
+		};
+		std::string previous;
+		for (const auto& p : prompts) {
+			if (!lua.run_string(p.code, "bench"))
+				std::printf("  %s: %s\n", p.name, lua.last_error().c_str());
+			double best = 1e18;
+			for (int round = 0; round < 7; ++round)
+				best = std::min(best, time_ns(200000, [&] { engine.render_full(facts); }));
+			std::printf("  %-40s %12.1f ns\n", p.name, best);
+			const std::string out{engine.output(ui::prompt::surface_id::left)};
+			if (std::string_view{p.name} == "README prompt, typed" && out != previous)
+				std::printf("  (the typed render differs from the template's)\n");
+			previous = out;
+		}
+
+		// SETTING IT (#284): the same two forms set 1,000 times in one chunk,
+		// per set - the template compiled by the engine, and the typed values
+		// composed in Lua and laid out in the one crossing.
+		std::printf("\nprompt set, the README's prompt (per set, in one chunk of 1,000)\n");
+		const struct { const char* name; const char* code; } sets[] = {
+			{"template from Lua (P.set of two strings)",
+			 "local P = lesh.prompt\n"
+			 "for i = 1, 1000 do P.set('{path:cyan.bold}( {literal:magenta.bold::\\u{e0a0}}"
+			 " {git:magenta.bold}) {char:blue.bold:\xc2\xbb #} ', '{literal:red::\\\\\\\\} ') end"},
+			{"typed (compose and P.set)",
+			 "local P, S = lesh.prompt, lesh.styles\n"
+			 "for i = 1, 1000 do P.set(P(P.path(S(S.cyan, S.bold)),\n"
+			 "        P.group(' ', P.literal('\\u{e0a0}', S(S.magenta, S.bold)), ' ',\n"
+			 "                P.git(S(S.magenta, S.bold))),\n"
+			 "        ' ', P.char('\xc2\xbb', '#', S(S.blue, S.bold)), ' '),\n"
+			 "      P(P.literal('\\\\', S.red), ' ')) end"},
+			// The style share of the typed row: its five styles alone.
+			{"its styles alone (four S(a, b), S.red)",
+			 "local S = lesh.styles\n"
+			 "for i = 1, 1000 do local a, b, c, d, e = S(S.cyan, S.bold), S(S.magenta, S.bold),\n"
+			 "  S(S.magenta, S.bold), S(S.blue, S.bold), S.red end"},
+		};
+		for (const auto& p : sets) {
+			if (jit)
+				(void)lua.run_string("jit.flush(); TRACES, ABORTS, WHY = 0, 0, {}", "bench");
+			if (!lua.run_string(p.code, "bench"))
+				std::printf("  %s: %s\n", p.name, lua.last_error().c_str());
+			double best = 1e18;
+			for (int round = 0; round < 7; ++round)
+				best = std::min(best, time_ns(1, [&] { (void)lua.run_string(p.code, "bench"); }) / 1000.0);
+			std::printf("  %-40s %12.1f ns\n", p.name, best);
+			if (jit)
+				(void)lua.run_string(
+					"io.write(string.format('    %d traces compiled, %d aborted', TRACES, ABORTS))\n"
+					"for why, n in pairs(WHY) do io.write(string.format('; %dx %s', n, why)) end\n"
+					"io.write('\\n') io.flush()",
+					"bench");
+		}
+		::rmdir(dir.c_str());
+	}
+}
+
+int main(int argc, char** argv) {
+	// `lesh_bench prompt` runs the prompt section alone; `prompt jit` with the
+	// JIT switched on for the Lua it runs (ADR-0006 ships it off).
+	if (argc > 1 && std::string_view{argv[1]} == "prompt") {
+		bench_prompt(argc > 2 && std::string_view{argv[2]} == "jit");
+		return 0;
+	}
 	constexpr size_t kIterations = 20000;
 
 	std::printf("lesh compass - allocation counts are the signal, timings are indicative\n");
@@ -886,92 +1021,7 @@ int main() {
 		::rmdir(dir.c_str());
 	}
 
-	// A PROMPT RENDER, WITH AND WITHOUT A LUA MODULE (#260). `render_full` on a
-	// warm engine: the same typed prompt, once with the built-in `path` and once
-	// with a Lua module returning a constant beside it. The difference is a Lua
-	// module's per-prompt cost - the trampoline, the context refresh, the pcall
-	// and the write - once per render, the memo keeping it at one call.
-	std::printf("\nprompt render (render_full, warm)\n");
-	{
-		buffer_pool pool{BUFFER_POOL_SIZE};
-		runtime::shell_state state;
-		runtime::tree_walking_executor exec{pool, state};
-		char scratch[] = "/tmp/lesh-bench-XXXXXX";
-		const std::string dir = ::mkdtemp(scratch) != nullptr ? scratch : "/tmp";
-		lua::runtime lua{state, exec, lua::locations{dir + "/config", dir + "/cache"}};
-		leshper::state s;
-		ui::prompt::engine engine;
-		leshnici::install_prompt_modules(engine);  // `git`, as the shell has it
-		static constexpr lua::prompt_abi kVerbs{
-			&lesh_prompt_module_register, &lesh_prompt_write, &lesh_prompt_arg,
-			&lesh_prompt_last_status, &lesh_prompt_set_surfaces,
-		};
-		leshper::context_of(s).actions().host_prompt = &engine;
-		lua.attach_editor(&leshper::context_of(s).actions(), nullptr);
-		lua.attach_prompt(&kVerbs);
-		(void)lua.run_string("lesh.prompt.module('tag', function(ctx) return 'tag' end)", "bench");
-		ui::prompt::state facts;
-		facts.pwd = "/home/u/src";
-		facts.home = "/home/u";
-		const struct { const char* name; const char* code; } prompts[] = {
-			{"path, char", "local P = lesh.prompt\n"
-			               "P.set(P(P.path('cyan.bold'), ' ', P.char('>', '#', 'blue'), ' '))"},
-			{"path, char and a Lua module", "local P = lesh.prompt\n"
-			               "P.set(P(P.path('cyan.bold'), ' ', P.tag('magenta'), ' ',\n"
-			               "        P.char('>', '#', 'blue'), ' '))"},
-			// The README's prompt (#284), compiled from its template and from
-			// typed values: the engine's program should be the same, and so
-			// should the render.
-			{"README prompt, template", "lesh.prompt.set("
-			               "'{path:cyan.bold}( {literal:magenta.bold::\\u{e0a0}} {git:magenta.bold})"
-			               " {char:blue.bold:\xc2\xbb #} ', '{literal:red::\\\\\\\\} ')"},
-			{"README prompt, typed", "local P, S = lesh.prompt, lesh.styles\n"
-			               "P.set(P(P.path(S(S.cyan, S.bold)),\n"
-			               "        P.group(' ', P.literal('\\u{e0a0}', S(S.magenta, S.bold)), ' ',\n"
-			               "                P.git(S(S.magenta, S.bold))),\n"
-			               "        ' ', P.char('\xc2\xbb', '#', S(S.blue, S.bold)), ' '),\n"
-			               "      P(P.literal('\\\\', S.red), ' '))"},
-		};
-		std::string previous;
-		for (const auto& p : prompts) {
-			if (!lua.run_string(p.code, "bench"))
-				std::printf("  %s: %s\n", p.name, lua.last_error().c_str());
-			double best = 1e18;
-			for (int round = 0; round < 7; ++round)
-				best = std::min(best, time_ns(200000, [&] { engine.render_full(facts); }));
-			std::printf("  %-40s %12.1f ns\n", p.name, best);
-			const std::string out{engine.output(ui::prompt::surface_id::left)};
-			if (std::string_view{p.name} == "README prompt, typed" && out != previous)
-				std::printf("  (the typed render differs from the template's)\n");
-			previous = out;
-		}
-
-		// SETTING IT (#284): the same two forms set 1,000 times in one chunk,
-		// per set - the template compiled by the engine, and the typed values
-		// composed in Lua and laid out in the one crossing.
-		std::printf("\nprompt set, the README's prompt (per set, in one chunk of 1,000)\n");
-		const struct { const char* name; const char* code; } sets[] = {
-			{"template from Lua (P.set of two strings)",
-			 "local P = lesh.prompt\n"
-			 "for i = 1, 1000 do P.set('{path:cyan.bold}( {literal:magenta.bold::\\u{e0a0}}"
-			 " {git:magenta.bold}) {char:blue.bold:\xc2\xbb #} ', '{literal:red::\\\\\\\\} ') end"},
-			{"typed (compose and P.set)",
-			 "local P, S = lesh.prompt, lesh.styles\n"
-			 "for i = 1, 1000 do P.set(P(P.path(S(S.cyan, S.bold)),\n"
-			 "        P.group(' ', P.literal('\\u{e0a0}', S(S.magenta, S.bold)), ' ',\n"
-			 "                P.git(S(S.magenta, S.bold))),\n"
-			 "        ' ', P.char('\xc2\xbb', '#', S(S.blue, S.bold)), ' '),\n"
-			 "      P(P.literal('\\\\', S.red), ' ')) end"},
-		};
-		for (const auto& p : sets) {
-			double best = 1e18;
-			for (int round = 0; round < 7; ++round)
-				best = std::min(best, time_ns(1, [&] { (void)lua.run_string(p.code, "bench"); }) / 1000.0);
-			std::printf("  %-40s %12.1f ns\n", p.name, best);
-		}
-		::rmdir(dir.c_str());
-	}
-
+	bench_prompt(false);
 	std::printf("\n");
 	return 0;
 }

@@ -2127,4 +2127,53 @@ TEST_F(AllocationTest, ComposingATypedPromptCostsNothingWarm) {
 	(void)e.run("collectgarbage('restart')");
 }
 
+TEST_F(AllocationTest, SettingThePromptFromEitherFormCostsOnlyTheEngine) {
+	// What the docs quote (#284): with an engine attached, a set compiles a
+	// program the engine stores, whichever form it came from; the template's
+	// scanner allocates on top of that (measured: 6 a set typed, 11 from the
+	// template). Neither form costs the Lua heap anything - the template's
+	// strings are constants.
+	lua_prompted e;
+	leshnici::install_prompt_modules(e.engine);  // `git`
+	ASSERT_TRUE(e.run("local P, S = lesh.prompt, lesh.styles\n"
+	                  "function typed()\n"
+	                  "  P.set(P(P.path(S(S.cyan, S.bold)),\n"
+	                  "          P.group(' ', P.literal('\\u{e0a0}', S(S.magenta, S.bold)), ' ',\n"
+	                  "                  P.git(S(S.magenta, S.bold))),\n"
+	                  "          ' ', P.char('\xc2\xbb', '#', S(S.blue, S.bold)), ' '),\n"
+	                  "        P(P.literal('\\\\', S.red), ' '))\n"
+	                  "end\n"
+	                  "function templ()\n"
+	                  "  P.set('{path:cyan.bold}( {literal:magenta.bold::\\u{e0a0}} {git:magenta.bold})"
+	                  " {char:blue.bold:\xc2\xbb #} ', '{literal:red::\\\\\\\\} ')\n"
+	                  "end\n"
+	                  "function nothin() end\n"
+	                  "function many(f) for i = 1, 100 do f() end end\n"
+	                  "many(typed); many(templ); many(nothin)\n"
+	                  "collectgarbage('stop')"))
+		<< e.lua.last_error();
+	const auto measure = [&](const char* chunk, std::uint64_t& lua_made) {
+		const std::uint64_t before = lua::key_bindings::lua_allocations();
+		const size_t counted = mallocs_during([&] { ASSERT_TRUE(e.run(chunk)) << e.lua.last_error(); });
+		lua_made = lua::key_bindings::lua_allocations() - before;
+		return counted;
+	};
+	std::uint64_t lua_typed = 0;
+	std::uint64_t lua_templ = 0;
+	std::uint64_t lua_none = 0;
+	const size_t typed = measure("many(typed)", lua_typed);
+	const size_t templ = measure("many(templ)", lua_templ);
+	const size_t none = measure("many(nothin)", lua_none);
+	std::printf("one set with an engine, beyond an empty loop: typed %.1f mallocs (%.1f Lua), "
+	            "template %.1f mallocs (%.1f Lua)\n",
+	            static_cast<double>(typed - none) / 100.0,
+	            static_cast<double>(lua_typed - lua_none) / 100.0,
+	            static_cast<double>(templ - none) / 100.0,
+	            static_cast<double>(lua_templ - lua_none) / 100.0);
+	EXPECT_EQ(lua_typed, lua_none) << "composing reached the Lua heap";
+	EXPECT_EQ(lua_templ, lua_none) << "a template set reached the Lua heap";
+	EXPECT_LE(typed, templ) << "a typed set allocated more than the template's scan";
+	(void)e.run("collectgarbage('restart')");
+}
+
 #endif

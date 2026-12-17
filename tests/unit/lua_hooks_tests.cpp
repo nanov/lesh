@@ -408,16 +408,61 @@ TEST_F(LuaPrompt, LeavesNeverExpire) {
 	EXPECT_EQ(render(), "w w");
 }
 
-TEST_F(LuaPrompt, ASetReleasesOnlyItsOwnRecords) {
-	// LIFO: `kept` was built first, below the records the first set reads, so
-	// that set leaves it standing and a later set can still use it.
-	ASSERT_TRUE(run("local P = lesh.prompt\n"
-	                "local kept = P('kept', P.literal('!'))\n"
-	                "P.set(P('a'), P('b'))\n"
-	                "assert(lesh.prompt.set(kept))"))
+TEST_F(LuaPrompt, ASetReleasesTheValuesItsCoroutineNeverSet) {
+	// `kept` was built first and never set: the set below it reclaims it with
+	// its own records, so using it afterwards raises rather than rendering
+	// something else.
+	EXPECT_FALSE(run("local P = lesh.prompt\n"
+	                 "local kept = P('kept', P.literal('!'))\n"
+	                 "P.set(P('a'), P('b'))\n"
+	                 "P.set(kept)"));
+	EXPECT_NE(lua.last_error().find("t:4: lesh.prompt.set: prompt value used after P.set"), std::string::npos)
 		<< lua.last_error();
-	EXPECT_EQ(render(), "kept!");
+	EXPECT_EQ(render(), "a");
 	EXPECT_EQ(continuation(), "b");
+}
+
+TEST_F(LuaPrompt, ALeftoverValueDoesNotPinTheStackToItsCoroutine) {
+	// A value built in the main chunk and never set holds the stack for the
+	// main chunk only until its next set, a template one included.
+	ASSERT_TRUE(run("local P = lesh.prompt\n"
+	                "local leftover = P.literal('never set')\n"
+	                "local ok, err = coroutine.resume(coroutine.create(function() return P('y') end))\n"
+	                "assert(not ok and err:find('being built in another coroutine'), err)\n"
+	                "P.set('{literal:::main}')\n"
+	                "assert(coroutine.resume(coroutine.create(function() P.set(P('co')) end)))"))
+		<< lua.last_error();
+	EXPECT_EQ(render(), "co");
+	// The same from inside a coroutine: its leftover is gone with its set.
+	ASSERT_TRUE(run("local P = lesh.prompt\n"
+	                "assert(coroutine.resume(coroutine.create(function()\n"
+	                "  local leftover = P.literal('x')\n"
+	                "  P.set(P('inner'))\n"
+	                "end)))\n"
+	                "P.set(P('outer'))"))
+		<< lua.last_error();
+	EXPECT_EQ(render(), "outer");
+}
+
+TEST_F(LuaPrompt, StylesArePackedNumbersAndATruecolourBackgroundRenders) {
+	ASSERT_TRUE(run("local S = lesh.styles\n"
+	                "assert(S.none == 0 and S() == 0)\n"
+	                "assert(S.bold == 1 and S(S.bold, S.italic) == 5)\n"
+	                "assert(S(S.red, S.bold) == S.red + S.bold)\n"
+	                "assert(S.bg(S.hex(0x123456)) >= 2^41)\n"
+	                "assert(S.bg(S.hex(0x123456)) == S.bg(S.hex(0x123456)))"))
+		<< lua.last_error();
+	EXPECT_FALSE(run("\nlesh.prompt.path(300 * 2^32)"));
+	EXPECT_NE(lua.last_error().find("t:2: lesh.prompt.path: not a style"), std::string::npos) << lua.last_error();
+	EXPECT_FALSE(run("\nlesh.styles(lesh.styles.red, 3.5)"));
+	EXPECT_NE(lua.last_error().find("t:2: lesh.styles"), std::string::npos) << lua.last_error();
+	ASSERT_TRUE(run("lesh.prompt.set('{literal:1+#123456.bold::x}{literal:#abcdef+2::y}')")) << lua.last_error();
+	const std::string templated = render();
+	ASSERT_TRUE(run("local P, S = lesh.prompt, lesh.styles\n"
+	                "P.set(P(P.literal('x', S(S.fg(1), S.bold, S.bg(S.hex(0x123456)))),\n"
+	                "        P.literal('y', S(S.hex(0xabcdef), S.bg(S.fg(2))))))"))
+		<< lua.last_error();
+	EXPECT_EQ(render(), templated);
 }
 
 TEST_F(LuaPrompt, ABuildBelongsToOneCoroutine) {

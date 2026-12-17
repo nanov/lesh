@@ -80,17 +80,33 @@ PROMPT_LUA = ("P.set(P(P.path(S(S.cyan, S.bold)), P.group(' ', P.literal('\\u{e0
               "P.char('»', '#', S(S.blue, S.bold)), ' '), P(P.literal('\\\\', S.red), ' '))")
 
 
+PROMPT_CASES = ["none", "rc", "lua-template", "lua", "lua-template-jit", "lua-jit"]
+
+
 def generate_prompt(root, sets):
-    """Three homes under `root` that set the same prompt `sets` times."""
+    """Homes under `root` that set the same prompt `sets` times: `rc` with the
+    `prompt` builtin; `lua-template` with `P.set` of the two template strings;
+    `lua` with typed values; and the two Lua ones again with `jit.on()` first
+    (ADR-0006 ships the compiler off; this is the bench's switch)."""
     rc = []
     for _ in range(sets):
         rc.append(f"prompt '{PROMPT_MAIN}'")
         rc.append(f"prompt -c '{PROMPT_CONTINUATION}'")
     write(f"{root}/rc/home/.leshrc", "\n".join(rc) + "\n")
-    lua = ["local P, S = lesh.prompt, lesh.styles"] + [PROMPT_LUA] * sets
-    write(f"{root}/lua/home/.config/lesh/init.lua", "\n".join(lua) + "\n")
+    head = ["local P, S = lesh.prompt, lesh.styles"]
+    # In a Lua string the continuation's two backslashes are four.
+    template = ("P.set('" + PROMPT_MAIN + "', '"
+                + PROMPT_CONTINUATION.replace("\\", "\\\\") + "')")
+    homes = {
+        "lua": head + [PROMPT_LUA] * sets,
+        "lua-template": head + [template] * sets,
+        "lua-jit": ["jit.on()"] + head + [PROMPT_LUA] * sets,
+        "lua-template-jit": ["jit.on()"] + head + [template] * sets,
+    }
+    for case, lines in homes.items():
+        write(f"{root}/{case}/home/.config/lesh/init.lua", "\n".join(lines) + "\n")
     os.makedirs(f"{root}/none/home", exist_ok=True)
-    return len(rc), len(lua)
+    return len(rc), len(homes["lua"])
 
 
 def prompt_of(lesh, root, case):
@@ -111,10 +127,12 @@ def prompt_of(lesh, root, case):
 
 
 def check_prompt(lesh, root):
-    rc, lua = prompt_of(lesh, root, "rc"), prompt_of(lesh, root, "lua")
-    if rc != lua:
-        print(f"  rc  draws {rc!r}\n  lua draws {lua!r}", file=sys.stderr)
-        raise SystemExit("rc and init.lua draw different prompts")
+    rc = prompt_of(lesh, root, "rc")
+    for case in PROMPT_CASES[2:]:
+        lua = prompt_of(lesh, root, case)
+        if rc != lua:
+            print(f"  rc  draws {rc!r}\n  {case} draws {lua!r}", file=sys.stderr)
+            raise SystemExit(f"rc and {case} draw different prompts")
     if "\ue0a0".encode() not in rc:
         raise SystemExit(f"the prompt drawn is not the one set: {rc!r}")
 
@@ -213,8 +231,8 @@ def quantile(xs, p):
     return xs[int(p * (len(xs) - 1))]
 
 
-def measure(lesh, root, runs):
-    cases = ["none", "rc", "lua"]
+def measure(lesh, root, runs, cases=("none", "rc", "lua")):
+    cases = list(cases)
     for case in cases:  # warm: the bytecode cache, the page cache
         start_once(lesh, root, case)
         start_once(lesh, root, case)
@@ -253,15 +271,15 @@ def main():
             shutil.rmtree(root, ignore_errors=True)
             rc_lines, lua_lines = generate_prompt(root, args.prompt)
             check_prompt(lesh, root)
-            samples = measure(lesh, root, args.runs)
+            samples = measure(lesh, root, args.runs, PROMPT_CASES)
             none = statistics.median(samples["none"])
             print(f"\n{args.prompt} prompt sets (.leshrc {rc_lines} lines, init.lua {lua_lines}), "
                   f"{args.runs} interleaved starts each; prompts checked identical")
-            print(f"{'case':6} {'median ms':>10} {'p10':>8} {'p90':>8} {'vs none':>9} {'ns/set':>9}")
-            for case in ["none", "rc", "lua"]:
+            print(f"{'case':16} {'median ms':>10} {'p10':>8} {'p90':>8} {'vs none':>9} {'ns/set':>9}")
+            for case in PROMPT_CASES:
                 xs = samples[case]
                 m = statistics.median(xs)
-                print(f"{case:6} {m:10.2f} {quantile(xs, .1):8.2f} {quantile(xs, .9):8.2f} "
+                print(f"{case:16} {m:10.2f} {quantile(xs, .1):8.2f} {quantile(xs, .9):8.2f} "
                       f"{m - none:+9.2f} {(m - none) * 1e6 / args.prompt:9.0f}")
             return
         for lines in args.lines:

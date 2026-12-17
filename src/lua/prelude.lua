@@ -831,50 +831,103 @@ local function builtin(name, fn)
 	end
 end
 
--- --- lesh.styles (#260) -------------------------------------------------------------
+-- --- lesh.styles (#260, #284) -------------------------------------------------------
 --
--- A STYLE IS ONE INTEGER, AN INTERNED ID. Its parts - a foreground and a
--- background colour (`LESH_COLOR_*`: default, a 256-palette index, or 24-bit
--- truecolour, 25 bits each) and seven attribute bits - need 57 bits, past the
--- 53 a Lua number holds exactly, so the integer names a row of three numbers
--- here rather than packing them. `S(...)` merges its arguments' rows (a later
--- colour wins, attributes OR) and interns the result: a lookup through three
--- nested tables, no allocation once that style exists. Strings are sugar,
--- parsed once by the style grammar.
+-- A STYLE IS ONE PACKED NUMBER (#284):
+--
+--   attrs + fg * 2^7 + bg * 2^32
+--
+-- seven attribute bits, a 25-bit foreground CODE and a 9-bit background code.
+-- A code is dense, so every number in range is a style and checking one is a
+-- few comparisons: 0 is the default colour, 1-256 palette entries 0-255, and
+-- (foreground only) 257 + rgb a truecolour. 41 bits, exact in a Lua number, and
+-- 0 is "none". Only a TRUECOLOUR BACKGROUND does not fit; that style alone is
+-- an interned id, 2^41 + a row of the `wide_*` arrays, which hold `LESH_COLOR_*`
+-- values (default 0, palette 0x100 + n, truecolour 0x1000000 + rgb).
+--
+-- `S(...)` is arithmetic on the parts in place - attrs (v % 2^7), the
+-- foreground part, the background part - with no table read: a later colour
+-- wins and attributes OR. Named styles resolve on first touch from the constant
+-- map below; a string is parsed once and kept.
 
+local floor = math.floor
 local COLOR_INDEXED, COLOR_RGB = 0x100, 0x1000000
-local style_fg, style_bg, style_attrs = {}, {}, {}
-local style_index = {}
-local style_count = 0
+local ATTR_SPAN, BG_UNIT = 0x80, 0x100000000                       -- 2^7, 2^32
+local FG_LIMIT = (COLOR_RGB + 257) * ATTR_SPAN                     -- past the last code
+local BG_LIMIT = 257 * BG_UNIT
+local WIDE, STYLE_LIMIT = 0x20000000000, 0x40000000000           -- 2^41, 2^42
+local wide_fg, wide_bg, wide_attrs, wide_index = {}, {}, {}, {}
+local wide_count = 0
 local style_of_spec = {}
 
-local function intern_style(fg, bg, attrs)
-	local by_bg = style_index[fg]
-	if by_bg == nil then
-		by_bg = {}
-		style_index[fg] = by_bg
+-- `LESH_COLOR_*` <-> code.
+local function color_code(c)
+	if c >= COLOR_RGB then
+		return c - COLOR_RGB + 257
 	end
-	local by_attrs = by_bg[bg]
-	if by_attrs == nil then
-		by_attrs = {}
-		by_bg[bg] = by_attrs
+	if c >= COLOR_INDEXED then
+		return c - COLOR_INDEXED + 1
 	end
-	local id = by_attrs[attrs]
+	return 0
+end
+local function code_color(code)
+	if code > 256 then
+		return COLOR_RGB + code - 257
+	end
+	if code > 0 then
+		return COLOR_INDEXED + code - 1
+	end
+	return 0
+end
+
+-- A style's three parts as `LESH_COLOR_*` values. `v` is known to be a style.
+local function style_parts(v)
+	if v >= WIDE then
+		local row = v - WIDE
+		return wide_fg[row], wide_bg[row], wide_attrs[row]
+	end
+	local low = v % BG_UNIT
+	local attrs = low % ATTR_SPAN
+	return code_color((low - attrs) / ATTR_SPAN), code_color((v - low) / BG_UNIT), attrs
+end
+
+local function pack_style(fg, bg, attrs)
+	if bg < COLOR_RGB then
+		return attrs + color_code(fg) * ATTR_SPAN + color_code(bg) * BG_UNIT
+	end
+	local by_low = wide_index[bg]
+	if by_low == nil then
+		by_low = {}
+		wide_index[bg] = by_low
+	end
+	local low = attrs + color_code(fg) * ATTR_SPAN
+	local id = by_low[low]
 	if id == nil then
-		style_count = style_count + 1
-		id = style_count
-		style_fg[id], style_bg[id], style_attrs[id] = fg, bg, attrs
-		by_attrs[attrs] = id
+		id = WIDE + wide_count
+		wide_fg[wide_count], wide_bg[wide_count], wide_attrs[wide_count] = fg, bg, attrs
+		wide_count = wide_count + 1
+		by_low[low] = id
 	end
 	return id
 end
 
--- A style argument to its id: an id, or a spec string parsed once. Nil and
--- why when it is neither.
+-- Whether a number is a style.
+local function is_style(v)
+	if v < 0 or v % 1 ~= 0 then
+		return false
+	end
+	if v < BG_LIMIT then
+		return v % BG_UNIT < FG_LIMIT
+	end
+	return v >= WIDE and v < STYLE_LIMIT and wide_fg[v - WIDE] ~= nil
+end
+
+-- A style argument as a style: a number that is one, or a spec string parsed
+-- once. Nil and why when it is neither.
 local function style_id(value)
 	local t = type(value)
 	if t == "number" then
-		if style_fg[value] == nil then
+		if not is_style(value) then
 			return nil, "not a style: " .. tostring(value)
 		end
 		return value
@@ -886,7 +939,7 @@ local function style_id(value)
 			if fg == nil then
 				return nil, "not a style: '" .. value .. "'"
 			end
-			id = intern_style(fg, bg, attrs)
+			id = pack_style(fg, bg, attrs)
 			style_of_spec[value] = id
 		end
 		return id
@@ -895,6 +948,9 @@ local function style_id(value)
 end
 
 local function check_style(value, who, level)
+	if type(value) == "number" and is_style(value) then
+		return value
+	end
 	local id, why = style_id(value)
 	if id == nil then
 		error(who .. ": " .. why, level + 1)
@@ -902,27 +958,20 @@ local function check_style(value, who, level)
 	return id
 end
 
-local NONE = intern_style(0, 0, 0)
-local style_names = {}
-local styles_base = {}
-local function name_style(name, fg, bg, attrs)
-	styles_base[name] = intern_style(fg, bg, attrs)
-	style_names[#style_names + 1] = name
-end
-local color_words = { "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white" }
-for i, word in ipairs(color_words) do
-	name_style(word, COLOR_INDEXED + i - 1, 0, 0)
-	name_style("bright_" .. word, COLOR_INDEXED + i + 7, 0, 0)
-end
+local NONE = 0
+-- The named styles, packed: palette entry n as a foreground is (n + 1) * 2^7.
+local style_codes = {
+	black = 0x80, red = 0x100, green = 0x180, yellow = 0x200,
+	blue = 0x280, magenta = 0x300, cyan = 0x380, white = 0x400,
+	bright_black = 0x480, bright_red = 0x500, bright_green = 0x580, bright_yellow = 0x600,
+	bright_blue = 0x680, bright_magenta = 0x700, bright_cyan = 0x780, bright_white = 0x800,
+	bold = 0x01, dim = 0x02, italic = 0x04, underline = 0x08, undercurl = 0x10,
+	strikethrough = 0x20, reverse = 0x40, none = 0,
+}
 local attribute_words = {
 	bold = 0x01, dim = 0x02, italic = 0x04, underline = 0x08, undercurl = 0x10,
 	strikethrough = 0x20, reverse = 0x40,
 }
-for word, bit_value in next, attribute_words do
-	name_style(word, 0, 0, bit_value)
-end
-styles_base.none = NONE
-style_names[#style_names + 1] = "none"
 
 local styles_methods = {
 	-- The 256-colour palette's entry `n`, as a foreground.
@@ -930,51 +979,70 @@ local styles_methods = {
 		if type(n) ~= "number" or n < 0 or n > 255 or n % 1 ~= 0 then
 			error("lesh.styles.fg: an index 0-255, not " .. tostring(n), 2)
 		end
-		return intern_style(COLOR_INDEXED + n, 0, 0)
+		return (n + 1) * ATTR_SPAN
 	end,
 	-- A truecolour foreground, `0xRRGGBB`.
 	hex = function(rgb)
 		if type(rgb) ~= "number" or rgb < 0 or rgb > 0xFFFFFF or rgb % 1 ~= 0 then
 			error("lesh.styles.hex: a colour 0x000000-0xFFFFFF, not " .. tostring(rgb), 2)
 		end
-		return intern_style(COLOR_RGB + rgb, 0, 0)
+		return (rgb + 257) * ATTR_SPAN
 	end,
 	-- The colour of `style` (its foreground) as a background.
 	bg = function(value)
-		local id = check_style(value, "lesh.styles.bg", 2)
-		return intern_style(0, style_fg[id], 0)
+		local fg = style_parts(check_style(value, "lesh.styles.bg", 2))
+		return pack_style(0, fg, 0)
 	end,
 }
 
 local styles = setmetatable({}, {
 	__index = function(t, name)
-		local v = styles_base[name] or styles_methods[name]
+		local v = style_codes[name] or styles_methods[name]
 		if v == nil then
 			local file, line = caller(1)
-			unknown(file, line, "style", tostring(name), style_names)
+			unknown(file, line, "style", tostring(name), sorted_keys(style_codes))
 			return nil
 		end
-		-- Kept on the table, so a second `S.cyan` is a plain lookup (#284).
+		-- Kept on the table, so a second `S.cyan` is a plain lookup.
 		rawset(t, name, v)
 		return v
 	end,
 	__call = function(_, ...)
-		local fg, bg, attrs = 0, 0, 0
-		for i = 1, select("#", ...) do
-			local id = check_style((select(i, ...)), "lesh.styles", 2)
-			if style_fg[id] ~= 0 then
-				fg = style_fg[id]
+		local n = select("#", ...)
+		if n == 2 then
+			local a, b = ...
+			if type(a) == "number" and type(b) == "number" and a >= 0 and b >= 0
+					and a < BG_LIMIT and b < BG_LIMIT and a % 1 == 0 and b % 1 == 0 then
+				local la, lb = a % BG_UNIT, b % BG_UNIT
+				if la < FG_LIMIT and lb < FG_LIMIT then
+					local aa, ab = la % ATTR_SPAN, lb % ATTR_SPAN
+					local fg, bg = lb - ab, b - lb
+					if fg == 0 then
+						fg = la - aa
+					end
+					if bg == 0 then
+						bg = a - la
+					end
+					return bor(aa, ab) + fg + bg
+				end
 			end
-			if style_bg[id] ~= 0 then
-				bg = style_bg[id]
-			end
-			attrs = bor(attrs, style_attrs[id])
 		end
-		return intern_style(fg, bg, attrs)
+		local fg, bg, attrs = 0, 0, 0
+		for i = 1, n do
+			local f, b, a = style_parts(check_style((select(i, ...)), "lesh.styles", 2))
+			if f ~= 0 then
+				fg = f
+			end
+			if b ~= 0 then
+				bg = b
+			end
+			attrs = bor(attrs, a)
+		end
+		return pack_style(fg, bg, attrs)
 	end,
 })
 
--- A style id back to the grammar's spelling, for the theme's variables.
+-- A style back to the grammar's spelling, for the theme's variables.
 local attribute_order = { "bold", "dim", "italic", "underline", "undercurl", "strikethrough", "reverse" }
 local function color_spec(c)
 	if c >= COLOR_RGB then
@@ -984,12 +1052,12 @@ local function color_spec(c)
 end
 local function style_spec(id)
 	local parts = {}
-	local fg, bg = style_fg[id], style_bg[id]
+	local fg, bg, attrs = style_parts(id)
 	if fg ~= 0 or bg ~= 0 then
 		parts[1] = (fg ~= 0 and color_spec(fg) or "") .. (bg ~= 0 and ("+" .. color_spec(bg)) or "")
 	end
 	for _, word in ipairs(attribute_order) do
-		if band(style_attrs[id], attribute_words[word]) ~= 0 then
+		if band(attrs, attribute_words[word]) ~= 0 then
 			parts[#parts + 1] = word
 		end
 	end
@@ -998,7 +1066,7 @@ end
 
 -- lesh.theme.set takes the same values.
 style_to_spec = function(id)
-	if style_fg[id] == nil then
+	if not is_style(id) then
 		return nil
 	end
 	return style_spec(id)
@@ -1011,13 +1079,14 @@ end
 -- crossing; nothing before it calls C or allocates once warm.
 --
 -- LEAVES ARE NUMBERS. `P.path(style)`, `P.git(style)`, any module by name and a
--- Lua module's constructor answer LEAF + module code * 2^24 + style id, worked
+-- Lua module's constructor answer LEAF + module code * 2^42 + the packed style
+-- (2^52, ten bits of code, 42 of style: the top of a Lua number's 53), worked
 -- out here; a plain string (and `P.text(s)`, and `P.space`) is itself, a
 -- literal. A leaf never touches the stack and never expires.
 --
 -- AGGREGATES ARE RECORDS ON THE SCRATCH STACK. `P.literal`, `P.char`, `P.env`,
 -- a module given options, `P.group(...)` and `P(...)` write one record to
--- `stack` and answer a HANDLE: HANDLE + generation * 2^24 + the record's
+-- `stack` and answer a HANDLE: 2^51 + generation * 2^24 + the record's
 -- position. A record is `kind, generation` then its fields: LITERAL style,
 -- text; CHAR style, normal, root; MODULE code, style, type, prefix, postfix
 -- (absent fields `false`, seven slots in all); GROUP and PROMPT n and n
@@ -1026,15 +1095,16 @@ end
 --
 -- THE SCRATCH STACK'S CONTRACT (ADR-0013). One array, made once, shared by
 -- every builder API and never replaced; it grows only past its high-water
--- mark. (1) LIFO: a consumer resets the top to where ITS OWN records began,
--- never to 0, and bumps the generation. (2) A handle whose records were
--- released raises "prompt value used after P.set; build it again" at the
--- user's line, never renders something else. (3) One owner coroutine: a build
--- opened in one coroutine and continued from another raises.
+-- mark. (1) A set releases everything its coroutine built, passed to it or
+-- not, and bumps the generation; a set from another coroutine releases
+-- nothing. (2) A handle whose records were released raises "prompt value used
+-- after P.set; build it again" at the user's line, never renders something
+-- else. (3) One owner coroutine, only while records are unconsumed: building
+-- from another coroutine raises until the owner's next set.
 
-local floor, running = math.floor, coroutine.running
-local FIELD, TAG = 0x1000000, 0x1000000000000  -- 2^24, 2^48
-local LEAF, HANDLE = TAG, 2 * TAG
+local running = coroutine.running
+local FIELD, CODE = 0x1000000, 0x40000000000            -- 2^24, 2^42
+local LEAF, HANDLE = 0x10000000000000, 0x8000000000000  -- 2^52, 2^51
 local LITERAL, CHAR, MODULE, GROUP, PROMPT = -1, -2, -3, -4, -5
 local STALE = "prompt value used after P.set; build it again"
 
@@ -1044,6 +1114,9 @@ local function module_code(name)
 	local code = module_codes[name]
 	if code == nil then
 		code = #module_names + 1
+		if code > 1023 then
+			error("lesh.prompt: more than 1023 prompt modules", 3)
+		end
 		module_names[code] = name
 		module_codes[name] = code
 	end
@@ -1051,6 +1124,9 @@ local function module_code(name)
 end
 
 local stack, top, generation, owner = nil, 0, 0, nil
+-- Bytes the char records' `normal root` slots need, for `set` to size its
+-- buffer without a counting pass.
+local char_bytes = 0
 
 local function new_stack()
 	local ok, new = pcall(require, "table.new")
@@ -1073,9 +1149,9 @@ local function open_stack()
 	owner = running()
 end
 
-local function other_coroutine(who)
-	-- other_coroutine (1), pusher (2), constructor (3), user (4)
-	error(who .. ": a prompt value is being built in another coroutine", 4)
+-- `level` counts from the caller: 2 from a constructor, 3 from a pusher.
+local function other_coroutine(who, level)
+	error(who .. ": a prompt value is being built in another coroutine", level + 1)
 end
 
 -- The position of a live handle's record, or nil once it was released.
@@ -1094,7 +1170,7 @@ end
 -- Why child `i` is refused; the cold half of push_list's check.
 local function bad_child(who, i, c)
 	-- bad_child (1), push_list (2), constructor (3), user (4)
-	if type(c) == "number" and floor(c / TAG) == 2 then
+	if type(c) == "number" and c >= HANDLE and c < LEAF then
 		if record_of(c) == nil then
 			error(who .. ": " .. STALE, 4)
 		end
@@ -1115,7 +1191,7 @@ local function push_list(kind, who, ...)
 	if top == 0 then
 		open_stack()
 	elseif running() ~= owner then
-		other_coroutine(who)
+		other_coroutine(who, 3)
 	end
 	local n = select("#", ...)
 	local base = top + 1
@@ -1131,11 +1207,10 @@ local function push_list(kind, who, ...)
 			if type(c) ~= "number" then
 				bad_child(who, i, c)
 			end
-			local tag = floor(c / TAG)
-			if tag ~= 1 then
+			if c < LEAF then
 				local at = c % FIELD
 				local k = s[at]
-				if tag ~= 2 or at < 1 or at > top or s[at + 1] ~= floor(c / FIELD) % FIELD
+				if c < HANDLE or at < 1 or at > top or s[at + 1] ~= floor(c / FIELD) % FIELD
 						or type(k) ~= "number" or k >= 0 or k == PROMPT then
 					bad_child(who, i, c)
 				end
@@ -1152,7 +1227,7 @@ local function push_record(who, kind, a, b, c, d, e)
 	if top == 0 then
 		open_stack()
 	elseif running() ~= owner then
-		other_coroutine(who)
+		other_coroutine(who, 3)
 	end
 	local s = stack
 	local base = top + 1
@@ -1198,7 +1273,7 @@ local function module_constructor(name)
 	return function(style, opts)
 		local id = style == nil and NONE or check_style(style, who, 2)
 		if opts == nil then
-			return LEAF + code * FIELD + id
+			return LEAF + code * CODE + id
 		end
 		local slot, prefix, postfix = read_options(opts, who)
 		local h = push_record(who, MODULE, code, id, slot, prefix, postfix)
@@ -1225,19 +1300,43 @@ local prompt_constructors = {
 		check_text(text, "lesh.prompt.text")
 		return text
 	end,
+	-- The two hot records write their slots here rather than through
+	-- push_record: one call fewer each. The checks' cold halves are calls.
 	literal = function(text, style)
-		check_text(text, "lesh.prompt.literal")
+		if type(text) ~= "string" or text == "" then
+			check_text(text, "lesh.prompt.literal")
+		end
 		local id = style == nil and NONE or check_style(style, "lesh.prompt.literal", 2)
-		local h = push_record("lesh.prompt.literal", LITERAL, id, text)
-		return h
+		if top == 0 then
+			open_stack()
+		elseif running() ~= owner then
+			other_coroutine("lesh.prompt.literal", 2)
+		end
+		local s, base = stack, top + 1
+		s[base], s[base + 1], s[base + 2], s[base + 3] = LITERAL, generation, id, text
+		top = base + 6
+		return HANDLE + generation * FIELD + base
 	end,
 	-- The prompt character: `normal` for a user, `root` for uid 0.
 	char = function(normal, root, style)
-		check_char_text(normal)
-		check_char_text(root)
+		if normal ~= nil and (type(normal) ~= "string" or find(normal, " ", 1, true)) then
+			check_char_text(normal)
+		end
+		if root ~= nil and (type(root) ~= "string" or find(root, " ", 1, true)) then
+			check_char_text(root)
+		end
 		local id = style == nil and NONE or check_style(style, "lesh.prompt.char", 2)
-		local h = push_record("lesh.prompt.char", CHAR, id, normal, root)
-		return h
+		if top == 0 then
+			open_stack()
+		elseif running() ~= owner then
+			other_coroutine("lesh.prompt.char", 2)
+		end
+		local s, base = stack, top + 1
+		s[base], s[base + 1], s[base + 2] = CHAR, generation, id
+		s[base + 3], s[base + 4] = normal or false, root or false
+		char_bytes = char_bytes + (normal and #normal or 0) + 1 + (root and #root or 0)
+		top = base + 6
+		return HANDLE + generation * FIELD + base
 	end,
 	env = function(name, style, opts)
 		if type(name) ~= "string" or not is_name(name) then
@@ -1268,8 +1367,7 @@ local function check_surface(v)
 	end
 	local what = type(v)
 	if what == "number" then
-		local tag = floor(v / TAG)
-		if tag == 2 then
+		if v >= HANDLE and v < LEAF then
 			local base = record_of(v)
 			if base == nil then
 				error("lesh.prompt.set: " .. STALE, 3)
@@ -1281,7 +1379,7 @@ local function check_surface(v)
 				return
 			end
 			what = "a segment"
-		elseif tag == 1 then
+		elseif v >= LEAF then
 			what = "a segment"
 		end
 	end
@@ -1295,14 +1393,18 @@ local prompt_methods = {
 	space = " ",
 	-- `set(main[, continuation])`: prompt values or template strings; nil
 	-- leaves that surface as it is. Both apply, or neither. The one C call of
-	-- a typed prompt; it releases the records it consumed.
+	-- a typed prompt. It releases the records it consumed AND every value its
+	-- coroutine built below them and never set: nothing else can be mid-build
+	-- there (arguments are evaluated before the call), so a leftover value
+	-- cannot pin the stack to its coroutine. Used again, a released value
+	-- raises; it never renders as something else.
 	set = function(main, continuation)
 		check_surface(main)
 		check_surface(continuation)
-		local low, surface, why = api.prompt_set(stack or false, module_names, style_fg, style_bg,
-			style_attrs, main, continuation)
-		if low > 0 then
-			top = low - 1
+		local surface, why = api.prompt_set(stack or false, module_names, wide_fg, wide_bg,
+			wide_attrs, main, continuation, top, char_bytes)
+		if top > 0 and running() == owner then
+			top, char_bytes, owner = 0, 0, nil
 			generation = (generation + 1) % FIELD
 		end
 		if surface == false then
