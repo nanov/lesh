@@ -77,6 +77,18 @@ namespace {
 }
 [[nodiscard]] inline int64_t wrap_neg(int64_t a) noexcept { return wrap_sub(0, a); }
 
+// `**` by squaring, wrapping as `*` does: bash and zsh both answer 2**63 with
+// INT64_MIN. A negative exponent is the caller's error to raise.
+[[nodiscard]] inline int64_t wrap_pow(int64_t base, int64_t exponent) noexcept {
+	int64_t result = 1;
+	for (; exponent > 0; exponent >>= 1) {
+		if ((exponent & 1) != 0)
+			result = wrap_mul(result, base);
+		base = wrap_mul(base, base);
+	}
+	return result;
+}
+
 // `/` and `%` overflow in exactly one case, INT64_MIN / -1, whose true quotient is
 // one past INT64_MAX. Dividing by -1 IS negation, so the wrapped negation is the
 // answer for every operand and not just that one; `a % -1` is 0 for every a. A
@@ -229,13 +241,16 @@ private:
 			return false;
 		if ((op == "&" || op == "|") && peek(1) == op[0])
 			return false;
+		// `*` must not swallow the first half of `**`.
+		if (op == "*" && peek(1) == '*')
+			return false;
 		_at += op.size();
 		return true;
 	}
 
 	// Longest-match assignment operators, tried before the plain `=`.
 	static constexpr std::string_view kCompound[] = {
-		"<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "^=", "|=",
+		"<<=", ">>=", "**=", "+=", "-=", "*=", "/=", "%=", "&=", "^=", "|=",
 	};
 
 	int64_t parse_comma() noexcept {
@@ -278,10 +293,7 @@ private:
 					// not store would be a lie the caller cannot see through. An
 					// assignment that never happened cannot be refused, so a skipped one
 					// does not ask.
-					if (_live && !_vars.set(name, result)) {
-						_refused = true;
-						fail("readonly variable");
-					}
+					store(name, result);
 					return result;
 				}
 			}
@@ -289,10 +301,7 @@ private:
 			    (after + 1 >= _text.size() || _text[after + 1] != '=')) {
 				_at = after + 1;
 				const int64_t rhs = parse_assignment();
-				if (_live && !_vars.set(name, rhs)) {
-					_refused = true;
-					fail("readonly variable");
-				}
+				store(name, rhs);
 				return rhs;
 			}
 		}
@@ -300,7 +309,32 @@ private:
 		return parse_conditional();
 	}
 
+	// One write, gated twice. Not when the operand was skipped (#56), and not
+	// when the value failed to compute: `x=5; $((x/=0))` stored the 0 the failed
+	// division answered, where bash and zsh leave x at 5 (#273). An assignment
+	// that completed before a LATER failure stays - `y=3, 1/0` keeps y at 3 in
+	// both.
+	void store(std::string_view name, int64_t value) noexcept {
+		if (!_live || _failed)
+			return;
+		if (!_vars.set(name, value)) {
+			_refused = true;
+			fail("readonly variable");
+		}
+	}
+
+	// `**`'s one evaluation error, gated like division by zero.
+	int64_t power(int64_t base, int64_t exponent) noexcept {
+		if (exponent < 0) {
+			if (_live)
+				fail("exponent less than 0");
+			return 0;
+		}
+		return wrap_pow(base, exponent);
+	}
+
 	int64_t apply_compound(std::string_view op, int64_t a, int64_t b) noexcept {
+		if (op == "**=") return power(a, b);
 		if (op == "+=") return wrap_add(a, b);
 		if (op == "-=") return wrap_sub(a, b);
 		if (op == "*=") return wrap_mul(a, b);
@@ -418,12 +452,12 @@ private:
 		}
 	}
 	int64_t parse_multiplicative() noexcept {
-		int64_t value = parse_unary();
+		int64_t value = parse_power();
 		for (;;) {
 			if (consume("*")) {
-				value = wrap_mul(value, parse_unary());
+				value = wrap_mul(value, parse_power());
 			} else if (consume("/")) {
-				const int64_t divisor = parse_unary();
+				const int64_t divisor = parse_power();
 				if (divisor == 0) {
 					if (divide_by_zero())
 						return 0;
@@ -434,7 +468,7 @@ private:
 					value = wrap_div(value, divisor);
 				}
 			} else if (consume("%")) {
-				const int64_t divisor = parse_unary();
+				const int64_t divisor = parse_power();
 				if (divisor == 0) {
 					if (divide_by_zero())
 						return 0;
@@ -447,11 +481,48 @@ private:
 			}
 		}
 	}
+	// `**`, bash's and zsh's: right associative, tighter than `*` and looser than
+	// the unary operators - `-3**2` is 9 in both.
+	int64_t parse_power() noexcept {
+		const int64_t base = parse_unary();
+		if (!consume("**"))
+			return base;
+		return power(base, parse_power());
+	}
+
+	// The name at `at` after blanks, or an empty view.
+	[[nodiscard]] std::string_view name_at(size_t at) const noexcept {
+		while (at < _text.size() && (_text[at] == ' ' || _text[at] == '\t' || _text[at] == '\n'))
+			++at;
+		if (at >= _text.size() ||
+		    !lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(_text[at])))
+			return {};
+		size_t end = at;
+		while (end < _text.size() &&
+		       lesh::string_utils::is_valid_var_name_non_first_char(
+		           static_cast<unsigned char>(_text[end])))
+			++end;
+		return _text.substr(at, end - at);
+	}
+
 	int64_t parse_unary() noexcept {
 		const nesting level{*this};
 		if (level.too_deep)
 			return 0;
 		skip_blanks();
+		// `++name` and `--name` (#273, zsh and bash). Before anything but a name
+		// they are two unary operators, as bash and dash read `--5`.
+		if ((peek() == '+' || peek() == '-') && peek(1) == peek()) {
+			const std::string_view name = name_at(_at + 2);
+			if (!name.empty()) {
+				const bool up = peek() == '+';
+				_at = static_cast<size_t>(name.data() - _text.data()) + name.size();
+				const int64_t value = up ? wrap_add(read_variable(name), 1)
+				                         : wrap_sub(read_variable(name), 1);
+				store(name, value);
+				return value;
+			}
+		}
 		if (consume("!")) return parse_unary() == 0 ? 1 : 0;
 		if (consume("~")) return ~parse_unary();
 		if (consume("-")) return wrap_neg(parse_unary());
@@ -485,7 +556,20 @@ private:
 			// Variables are read WITHOUT `$` inside arithmetic, and an unset or
 			// non-numeric one is 0 rather than an error - which is what lets
 			// `i=$((i+1))` work without initialising i.
-			return read_variable(_text.substr(start, _at - start));
+			const std::string_view name = _text.substr(start, _at - start);
+			const int64_t value = read_variable(name);
+			// `name++` and `name--` answer the old value (#273). Blanks may come
+			// between, as in bash and zsh.
+			const size_t save = _at;
+			skip_blanks();
+			if ((peek() == '+' || peek() == '-') && peek(1) == peek()) {
+				const bool up = peek() == '+';
+				_at += 2;
+				store(name, up ? wrap_add(value, 1) : wrap_sub(value, 1));
+				return value;
+			}
+			_at = save;
+			return value;
 		}
 
 		fail("unexpected character");
