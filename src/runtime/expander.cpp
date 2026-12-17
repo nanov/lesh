@@ -2594,19 +2594,12 @@ struct brace_mark {
 
 // A decimal endpoint: an optional `-`, then digits. A `+` is not one, as in zsh.
 bool brace_integer(std::string_view text, int64_t& out) noexcept {
-	size_t i = 0;
-	const bool negative = !text.empty() && text[0] == '-';
-	if (negative)
-		++i;
-	if (i >= text.size() || text.size() - i > 18)
+	if (!text.empty() && text[0] == '+')
 		return false;
-	int64_t v = 0;
-	for (; i < text.size(); ++i) {
-		if (text[i] < '0' || text[i] > '9')
-			return false;
-		v = v * 10 + (text[i] - '0');
-	}
-	out = negative ? -v : v;
+	const numeric_result r = parse_integer(text, numeric_site::brace_range_endpoint);
+	if (r.status != numeric_parse::ok)
+		return false;
+	out = r.value;
 	return true;
 }
 
