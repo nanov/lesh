@@ -1,0 +1,267 @@
+# Configuring lesh with Lua
+
+lesh embeds LuaJIT 2.1. An interactive shell runs your `init.lua` before your
+shell rc, and the `lesh` table in it reaches the shell's options, variables,
+environment and, as the planned tickets land, its aliases, keymaps, hooks and
+prompt.
+
+This page covers where files go, what runs when, how errors are reported and
+what each kind of call costs. Every function, with its signature and status, is
+in [reference.md](reference.md). The decisions behind both pages are in
+[ADR-0013](../adr/0013-lua-api-guide.md), and the runtime itself in
+[ADR-0012](../adr/0012-init-lua-and-the-luajit-runtime.md).
+
+**Status.** Today `lesh.cmd`, `lesh.var`, `lesh.env`, `lesh.opt` and
+`lesh.version` exist. Everything else on these pages is planned, and the
+reference names the ticket for each.
+
+## Where files live
+
+| Path | What |
+|---|---|
+| `$XDG_CONFIG_HOME/lesh/init.lua` | Your config. `~/.config/lesh/init.lua` when `XDG_CONFIG_HOME` is unset or not absolute. |
+| `<config>/lua/` | Your modules. `require("git")` loads `<config>/lua/git.lua`, then `<config>/lua/git/init.lua`. Nothing else is searched: not the current directory, not C modules. |
+| `$XDG_CACHE_HOME/lesh/luac/` | The bytecode cache, `~/.cache/lesh/luac/` by default. Safe to delete at any time. |
+
+`<config>` is the directory holding init.lua. An `$XDG_*_HOME` counts only when
+it is an absolute path.
+
+The cache stores each chunk compiled, with its line numbers, and checks it
+against the LuaJIT build and the source's size and modification time. A changed
+file is recompiled on the next start. If the cache directory cannot be written,
+files load from source and nothing is printed.
+
+## Load order
+
+1. `init.lua`, if it exists.
+2. The shell rc: `$ENV` if set, otherwise `~/.leshrc`.
+
+Interactive shells only. `lesh -c`, scripts and piped input read neither.
+
+When both files exist, both run, init.lua first, so a line left in `.leshrc`
+wins over init.lua. A shell without an init.lua never starts Lua and pays one
+`stat` for the check.
+
+Both run before the first prompt, after lesh has taken the terminal. Keymaps,
+actions and the prompt are already set up when they run, so either file can
+change them.
+
+## Errors
+
+lesh sorts failures by their cause.
+
+**Your mistake raises an error.** A value of the wrong type, a name lesh cannot
+accept, a function used where it is not allowed. The error carries the file and
+line of your call, and lesh prints one line:
+
+```
+lesh: init.lua:14: lesh.opt: pipefail: value must be a boolean, not string
+```
+
+The rest of that file does not run. The shell starts anyway, with whatever ran
+before the error applied. Wrap a section in `pcall` if you want the rest of the
+file to run past it.
+
+**The environment's failure returns `nil, err`.** A job that could not start or
+timed out, a file that is missing, a limit reached. Your code decides what to
+do:
+
+```lua
+local job, err = lesh.job({ "git", "fetch" }, { timeout_ms = 5000 })
+if not job then print("fetch: " .. err) end
+```
+
+**An unknown option or setting name warns, and loading continues** (from #276).
+The statement is skipped and the rest of the file runs, so one init.lua works on
+an older lesh that lacks a newer option:
+
+```
+lesh: init.lua:9: unknown option 'noclober' (did you mean 'noclobber'?)
+```
+
+Until #276 lands, an unknown option name raises like a type error. A wrong type
+always raises.
+
+**A hook that errors is reported once.** Later errors from the same handler are
+counted, not printed, and the handler stays subscribed. A failing handler never
+stops the shell or the other handlers.
+
+## What things cost
+
+Four rules shape the API, and they exist to keep startup and typing fast.
+
+**Config is data.** A setter writes into the same native table the
+corresponding builtin writes: `lesh.opt` into the table `set -o` uses,
+`lesh.alias` into the alias table. Once init.lua returns, the shell runs
+as if a builtin had made those changes. No Lua runs while you type, unless
+you bind a Lua function to a key.
+
+**One crossing per table.** Each call from Lua into the shell's native code is
+a crossing, and with the JIT off a crossing is the expensive part. The table
+form of a setter is one crossing for the whole table:
+
+```lua
+lesh.opt.noclobber = true                         -- one crossing
+lesh.opt{ noclobber = true, pipefail = true }     -- also one crossing
+```
+
+Prefer the table form when you set several values. Prefer `lesh.alias{}` to
+`lesh.cmd("alias ...")`: `lesh.cmd` runs its text through the shell parser,
+which is most of what a large Lua config spends today.
+
+**Nothing subscribed costs nothing.** The shell checks a flag before it builds
+an event for `precmd`, `preexec`, `chpwd` or `exit`, and enters Lua only when a
+handler exists. `lesh.*` submodules are built the first time you touch them. A
+plugin can wait for its first key, command or event before it loads at all
+(`lesh.lazy`).
+
+**Never block the loop.** One thread runs the editor and the shell. A Lua call
+that waits freezes the terminal, so there is no blocking `wait` or `sleep`.
+Work that waits runs in a coroutine, which yields back to the loop and is
+resumed when its job or timer has news.
+
+### Cost classes
+
+Every function in the reference has one of these classes.
+
+| Class | When it runs | What it may do |
+|---|---|---|
+| **config-time** | While init.lua and the modules it requires load, or during a reload. | Allocate freely. Each table form is one crossing. It all counts against startup. |
+| **per-command** | Once per command line you run: hooks, Lua builtins, `lesh.cmd`, starting a job. | Allocate. Must not block. |
+| **per-prompt** | Once per prompt render or prompt tick. | No fork, no blocking I/O. The result is cached for that render. |
+| **per-keystroke** | Once per key or buffer change: a Lua function bound to a key, buffer views, reactors, completion providers, timer and job callbacks. | lesh allocates nothing on its side of the call. Arguments are borrowed views. Keep your own code short. |
+
+**Borrowed views.** A per-keystroke callback receives the buffer as a view, not
+a string. Reading through it allocates nothing:
+
+```lua
+lesh.action{
+  name = "sudo_toggle",
+  desc = "Add or remove sudo at the start of the line",
+  run = function(buf)
+    if buf:has_prefix("sudo ") then   -- no allocation
+      buf:replace(1, 5, "")
+    else
+      buf:replace(1, 0, "sudo ")      -- an empty range inserts
+    end
+  end,
+}
+```
+
+`buf:text()` and `buf:sub(i, j)` copy into a Lua string when you need one. A
+view is valid only until your function returns. Keep the string, not the view.
+
+### Timers
+
+`lesh.timer(ms, fn)` repeats. A timer that missed ticks, because a command was
+running or the loop was busy, fires once when it can, with the number it missed
+in its event table. It does not catch up. At most 256 timers can be live at
+once. Past that `lesh.timer` returns `nil, err`. The cap exists to catch a
+plugin that starts a timer per prompt and never stops it.
+
+### The JIT
+
+The JIT is off. LuaJIT's interpreter is fast enough for config and short
+callbacks, and compiling code that runs once costs more than it saves. A module
+doing real work in a loop may call `jit.on()`. Code compiled that way cannot be
+interrupted with Ctrl-C.
+
+## Two layers
+
+`lesh.*` is the layer to use. `lesh.api.*` sits under it and binds the C ABI
+one function per verb (`lesh_buffer_read` is `lesh.api.buffer_read`), with the
+ABI's 0-based byte offsets and status codes. `lesh.api` is for plugin authors
+who need a verb before `lesh.*` wraps it. It changes only by growing. `lesh.*`
+uses Lua's 1-based indices and tables, and its shape is versioned by
+`lesh.version.api`.
+
+## A worked init.lua
+
+The lines marked with a ticket number do not work yet. The first block runs
+today.
+
+```lua
+-- ~/.config/lesh/init.lua
+
+-- Works today ------------------------------------------------------------
+lesh.opt.noclobber = true
+lesh.opt.pipefail = true
+lesh.env.EDITOR = "nvim"            -- export EDITOR=nvim
+lesh.var.LESH_COLOR_SUGGESTION = "#6c7086"
+if lesh.version.api >= 2 then
+  -- a feature added after api 1
+end
+lesh.cmd("bind '<C-u>' kill_line")
+
+-- #276: table forms and aliases -----------------------------------------
+lesh.opt{ noclobber = true, pipefail = true }
+lesh.env{ EDITOR = "nvim", PAGER = "less -R" }
+lesh.alias{
+  ll = "ls -l",
+  gs = "git status --short",
+}
+
+-- #259: actions and keys -------------------------------------------------
+lesh.action{
+  name = "insert_date",
+  desc = "Insert today's date at the cursor",
+  run = function(buf) buf:insert(os.date("%Y-%m-%d")) end,
+}
+lesh.keymap.set("emacs", {
+  ["<C-x>d"] = "insert_date",
+  ["<M-g>"] = function(buf) buf:set("git status") end,
+})
+lesh.theme.set("command.unknown", "red.bold")
+
+-- #260: hooks and builtins ------------------------------------------------
+local timing = lesh.on("precmd", function(ev)
+  if ev.duration_ms > 5000 then
+    io.stderr:write(("took %.1fs\n"):format(ev.duration_ms / 1000))
+  end
+end)
+-- timing:off() unsubscribes.
+
+lesh.builtin("mkcd", function(argv)
+  if not argv[2] then return 2 end
+  lesh.var._mkcd = argv[2]          -- pass data as a variable, never by quoting
+  return lesh.cmd('mkdir -p -- "$_mkcd" && cd -- "$_mkcd"')
+end)
+
+-- #261: async --------------------------------------------------------------
+lesh.on("chpwd", function(ev)
+  lesh.job({ "git", "-C", ev.new, "fetch", "--quiet" }, {
+    timeout_ms = 10000,
+    on_exit = function(res)
+      lesh.var.FETCH_STATUS = res.status   -- a prompt module can show it
+    end,
+  })
+end)
+
+-- No ticket yet: load a plugin on first use ----------------------------
+lesh.lazy{ module = "fzf_widgets", keys = { "<C-t>" }, commands = { "fcd" } }
+
+-- Modules in <config>/lua/
+require("prompt")
+```
+
+Check a config without applying it (planned, no ticket yet):
+
+```
+$ leshper lua check
+init.lua: 4 options, 2 env, 2 aliases, 1 action, 2 keys, 2 hooks, 1 builtin, 1 lesh.cmd (not run)
+init.lua:9: unknown option 'noclober' (did you mean 'noclobber'?)
+```
+
+## Reloading
+
+A reload (planned, no ticket yet) runs init.lua again and applies its result
+only if the whole file finishes. If it raises, the shell keeps the config it had.
+On the first start there is nothing to keep, so whatever ran before an error
+stays applied.
+
+## Finding what set what
+
+Every binding, action, hook and timer remembers the file and line that created
+it (#276 records it). `lesh.keymap.list()`, `lesh.action.list()` and
+`lesh.hooks.list()` return it with each entry; those three are planned, with no
+ticket yet.

@@ -1196,6 +1196,38 @@ A `lesh.<name>` submodule built the first time a script reads it, through the
 export flag alone. `lesh.env` is the environment: it reads only exported
 names, and writing one is `export NAME=value`. Nil unsets either.
 
+**Cost class** _[lesh]_:
+How often lesh calls a Lua function, or how often it is meant to be called, and
+so what it may spend (ADR-0013). Four: **config-time** (while init.lua loads),
+**per-command** (once per accepted line), **per-prompt** (once per render) and
+**per-keystroke** (once per key or buffer change, with nothing allocated on
+lesh's side and the buffer passed as a borrowed view). Every function in
+`docs/lua/reference.md` names one.
+
+**Crossing** _[lesh]_:
+One transition from Lua into lesh's native code: an FFI call or a
+`lua_CFunction`. With the JIT off, crossings are the cost a config pays, so every
+setter's table form (`lesh.opt{...}`) is one crossing for the whole table.
+_Avoid_: "call" when the question is how many times Lua reached the shell; a Lua
+function calling another Lua function is not a crossing.
+
+**`lesh.api` / `lesh.*`** _[lesh]_:
+The two layers of the Lua surface (ADR-0013), Neovim's `vim.api` and `vim.*`.
+`lesh.api` binds the C ABI one function per verb, `lesh_` dropped, through the
+FFI function table, with the ABI's 0-based offsets; it only grows. `lesh.*` is
+the ergonomic layer written in Lua on top of it: tables, 1-based indices, table
+forms, warnings and provenance, versioned by `lesh.version.api`.
+_Avoid_: "the binding" for `lesh.*` alone; the **binding** is both layers.
+
+**Lua action** _[lesh]_:
+An **action** registered from Lua with `lesh.action{ name, desc, run }`. It
+shares one namespace with the built-in actions, so keymaps, `bind` and a future
+command palette name either the same way, and registering a built-in's name
+replaces it with `.name` left pointing at the original. `run` receives a
+borrowed view of the buffer and its edits commit as one undo step.
+_Avoid_: "Lua callback" for one; a callback is anything Lua hands lesh to call,
+and an action is the named, bindable kind.
+
 **The floor** _[lesh]_:
 The POSIX language lesh conforms to. Contrasted with **the curated layer**, the
 zsh-inspired features admitted on top by explicit decision.
