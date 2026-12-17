@@ -244,6 +244,27 @@ the table. Ctrl+Shift+letter needs the kitty keyboard protocol (#278); without
 it the terminal sends the same byte for both, so such a binding warns at bind
 time on a terminal that did not report support.
 
+### No blocking primitives
+
+(Owner, 2026-12-17.) Lua's standard library can freeze the line: `os.execute`
+and `io.popen` wait for a child, and a key binding or hook that calls them stops
+key reading and repainting until it returns. lesh's own waits (`lesh.run`,
+`job:wait`) yield the coroutine instead, so the loop stays live. Rather than
+warn after the fact, lesh's Lua state does not offer the blocking forms:
+
+| Standard Lua | In lesh | Reason |
+|---|---|---|
+| `os.execute` | raises: use `lesh.run{...}` | blocks; runs through `/bin/sh` |
+| `io.popen` | raises: use `lesh.run{...}` | blocks |
+| `os.exit` | raises: use `lesh.cmd("exit")` | would end the shell without saving history or restoring the terminal |
+| `io.read`, reading `io.stdin` | raises | stdin is the terminal the editor owns |
+| `io.open`, `io.lines(path)` | kept | reading the user's own files is ordinary and quick |
+
+A removed function keeps its name and raises a message naming the replacement,
+rather than leaving `nil` behind. This is not a security sandbox: `lesh.run` and
+`lesh.cmd` run anything. The only way left to block the line is a long pure-Lua
+loop; the per-binding duration warning and Ctrl-C cover it.
+
 ### Ideas adopted from Rex
 
 - **`lesh.action{ name, desc, run }`** registers a first-class action through
@@ -303,9 +324,11 @@ time on a terminal that did not report support.
   interpreter's generic C-call path: 7-8 times slower than a `lua_CFunction` for
   a small verb and 3.6 times for a 100-entry batch (the table under "Two
   layers"). It would win only with the JIT on.
-- **Sandboxing `io.popen` and `os.execute`** (Rex does). A shell runs arbitrary
-  commands by design, and init.lua is the user's own file. A sandbox would block
-  nothing the user cannot already type at the prompt.
+- **Sandboxing `io.popen` and `os.execute` for security** (Rex's reason). A
+  shell runs arbitrary commands by design, and init.lua is the user's own file.
+  A sandbox would block nothing the user cannot already type at the prompt.
+  These functions ARE removed, but for a different reason; see "No blocking
+  primitives" above.
 - **Blocking `wait` and `sleep` on the loop** (Rex has them). A blocked loop is
   a frozen terminal: no keys, no repaint, no Ctrl-C. Waits exist only inside a
   coroutine, where they yield.
