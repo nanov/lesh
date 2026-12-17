@@ -335,7 +335,12 @@ std::string_view shell_state::ifs() const {
 	return _ifs_default;
 }
 
-bool shell_state::names_current_directory(std::string_view path) {
+namespace {
+
+// The TEXT half of names_current_directory: absolute, and no `.` or `..`
+// component. Separate because the removed-directory fallback below needs it
+// alone - there is nothing left to stat.
+bool is_canonical_absolute(std::string_view path) {
 	// Absolute first, because everything after it is meaningless otherwise: `PWD=foo`
 	// is a plain assignment any script may make, and a relative value stat'ed below
 	// would be resolved against the very directory the question is about.
@@ -362,6 +367,14 @@ bool shell_state::names_current_directory(std::string_view path) {
 			break;
 		at = slash + 1;
 	}
+	return true;
+}
+
+} // namespace
+
+bool shell_state::names_current_directory(std::string_view path) {
+	if (!is_canonical_absolute(path))
+		return false;
 
 	// And it must NAME this directory. Device and inode rather than text: a logical
 	// pathname legitimately differs from getcwd's physical answer wherever a symlink
@@ -387,9 +400,19 @@ std::string shell_state::physical_working_directory() {
 }
 
 std::string shell_state::logical_working_directory() const {
-	if (std::string_view pwd; lookup("PWD", pwd) && names_current_directory(pwd))
+	std::string_view pwd;
+	const bool has_pwd = lookup("PWD", pwd);
+	if (has_pwd && names_current_directory(pwd))
 		return std::string{pwd};
-	return physical_working_directory();
+	std::string here = physical_working_directory();
+	// getcwd cannot answer once the directory is REMOVED under the shell, and
+	// PWD cannot be stat()ed either - but it is still the last place the shell
+	// knowingly went. Answering "" there made `cd ..` join `..` onto nothing and
+	// land in `/` (#273 B-9). bash, dash and zsh all keep the text: `pwd` prints
+	// it and `cd ..` lands in the surviving parent, or fails when that is gone too.
+	if (here.empty() && has_pwd && is_canonical_absolute(pwd))
+		return std::string{pwd};
+	return here;
 }
 
 int64_t shell_state::get(std::string_view name) const {

@@ -189,7 +189,15 @@ builtin_result builtin_pwd(shell_state& state, char** argv) {
 // and 'non-existing file in operand component (-L)' fail dash for. `offender` is
 // the prefix that failed so the diagnostic can name it, with errno as the stat
 // left it.
-bool canonicalize_logical(std::string_view path, std::string& out, std::string& offender) {
+//
+// `trusted` is the length of the PWD the operand was joined onto, or 0. A prefix
+// inside it is the shell's own last-known directory, not a claim the operand
+// made, and it is not stat()ed: a directory removed under the shell would fail
+// the check and `cd ..` from it would be refused, where bash, dash and zsh all go
+// to the surviving parent (#273 B-9). The chdir still decides whether the result
+// exists.
+bool canonicalize_logical(std::string_view path, std::string& out, std::string& offender,
+                          size_t trusted = 0) {
 	std::vector<std::string_view> parts;
 	// The check is only meaningful for an ABSOLUTE path, which is all cd hands over:
 	// curpath has PWD prepended before it gets here. A relative path would be
@@ -203,12 +211,18 @@ bool canonicalize_logical(std::string_view path, std::string& out, std::string& 
 			at, slash == std::string_view::npos ? std::string_view::npos : slash - at);
 		if (part == "..") {
 			if (!parts.empty()) {
+				std::string prefix;
 				if (absolute) {
-					std::string prefix;
 					for (const auto& kept : parts) {
 						prefix += '/';
 						prefix.append(kept);
 					}
+				}
+				// The shell's own PWD is not checked: see the note above the function.
+				const bool own = prefix.size() <= trusted &&
+					path.compare(0, prefix.size(), prefix) == 0 &&
+					(prefix.size() == path.size() || path[prefix.size()] == '/');
+				if (absolute && !own) {
 					struct stat info{};
 					if (::stat(prefix.c_str(), &info) != 0) {
 						offender = std::move(prefix);
@@ -361,7 +375,17 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 	// would make every relative operand resolve against a directory the shell is not
 	// in. `pwd` falls back by the same rule, so the two cannot disagree.
 	const std::string previous_pwd = state.logical_working_directory();
+	if (previous_pwd.empty() && (curpath.empty() || curpath[0] != '/')) {
+		// No directory to extend a relative operand onto: getcwd failed (the
+		// directory was removed) and PWD offers no absolute name. Joining onto ""
+		// would resolve against `/` - the one answer that must never come out of
+		// `cd ..` (#273 B-9). dash refuses here too.
+		report("cd: %s: %s", operand.c_str(), std::strerror(errno ? errno : ENOENT));
+		return {2};
+	}
+	size_t trusted = 0;
 	if (curpath.empty() || curpath[0] != '/') {
+		trusted = previous_pwd.size();
 		std::string joined = previous_pwd;
 		joined += '/';
 		joined += curpath;
@@ -392,7 +416,7 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 		}
 	} else {
 		std::string offender;
-		if (!canonicalize_logical(curpath, next_pwd, offender)) {
+		if (!canonicalize_logical(curpath, next_pwd, offender, trusted)) {
 			report("cd: %s: %s", offender.c_str(), std::strerror(errno));
 			return {2};
 		}
