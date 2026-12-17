@@ -109,6 +109,7 @@ enum class numeric_site : uint8_t {
 	follow_pid,                   // `tail -f --pid=123`                 tail.cpp
 	follow_unchanged_stats,       // `tail --max-unchanged-stats=5`      tail.cpp
 	substring_operand,            // `${x:3:5}`                     expander.cpp
+	function_nest_limit,          // `FUNCNEST=500`               shell_state.cpp
 	count_,                       // must stay last
 };
 
@@ -206,6 +207,11 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// limit and takes the clamp without refusing, because arithmetic does not
 	// refuse an overlong literal either.
 	{numeric_site::substring_operand,          -INT64_MAX,     INT64_MAX,      true,  numeric_blanks::whitespace},
+	// zsh's FUNCNEST (#269): a depth compared against an `int` counter, signed
+	// because a negative value means "no limit" in zsh, and clamped rather than
+	// refused - `FUNCNEST=99999999999` asks for more than any stack holds either
+	// way.
+	{numeric_site::function_nest_limit,        kNumericIntMin, kNumericIntMax, true,  numeric_blanks::none},
 };
 
 // The registry guard, in #35's shape. The first catches a site added to the enum

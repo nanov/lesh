@@ -69,6 +69,10 @@ shell_state::shell_state() {
 		_vars.emplace(std::string(entry.substr(0, eq)),
 		              variable{std::string(entry.substr(eq + 1)), true});
 	}
+	// An inherited FUNCNEST counts, as it does in zsh; the copy above bypasses the
+	// hook in set().
+	if (std::string_view inherited; lookup("FUNCNEST", inherited))
+		note_function_nest(&inherited);
 
 	// PPID is a variable POSIX requires the shell to set at startup, not a special
 	// parameter - it is assignable and it is NOT exported, which is what dash does
@@ -482,6 +486,8 @@ bool shell_state::set(std::string_view name, std::string_view value) {
 		// parse as a side effect of failing.
 		if (name == "OPTIND")
 			_getopts_offset = 0;
+		if (name == "FUNCNEST")
+			note_function_nest(&value);
 		it->second.value = value;
 		it->second.exported = it->second.exported || exported;
 		it->second.assigned = true;
@@ -489,6 +495,8 @@ bool shell_state::set(std::string_view name, std::string_view value) {
 	}
 	if (name == "OPTIND")
 		_getopts_offset = 0;
+	if (name == "FUNCNEST")
+		note_function_nest(&value);
 	_vars.emplace(std::string(name), variable{std::string(value), exported, false, true});
 	return true;
 }
@@ -568,12 +576,29 @@ bool shell_state::unset(std::string_view name) {
 			return false;
 		if (name == "OPTIND")
 			_getopts_offset = 0;  // same restart as an assignment; see set()
+		if (name == "FUNCNEST")
+			note_function_nest(nullptr);
 		_vars.erase(it);
 		return true;
 	}
 	if (name == "OPTIND")
 		_getopts_offset = 0;
 	return true;
+}
+
+// FUNCNEST's hook (#269), called from every write and unset of the variable so
+// that a function call reads an int rather than the variable table. nullptr is
+// an unset FUNCNEST.
+void shell_state::note_function_nest(const std::string_view* value) noexcept {
+	_function_nest_limit = kDefaultFunctionNest;
+	if (value == nullptr)
+		return;
+	const numeric_result n = parse_integer(*value, numeric_site::function_nest_limit);
+	if (n.status == numeric_parse::not_a_number)
+		return;
+	// zsh: "setting a negative value turns off the check".
+	_function_nest_limit = n.value < 0 ? INT_MAX
+	                                   : static_cast<int>(n.value);
 }
 
 bool shell_state::set_optind(size_t index, size_t offset) {

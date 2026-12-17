@@ -251,3 +251,38 @@ TEST_F(TestBuiltinTest, TheOperandKeepsDashsBlankAndSignTolerances) {
 	EXPECT_EQ(run("test '+1' -eq 1"), 0);
 	EXPECT_EQ(fails("test '1 2' -eq 1"), 2);
 }
+
+// #271 B-4. The expression grammar recursed once per `!` and once per `(`, so a
+// long enough run of either took the shell down with SIGSEGV: 300,000 `!`
+// arguments did. A run of `!` needs no stack at all - it is a parity - and a run of
+// `(` is refused with a diagnostic once it is deeper than any script nests.
+TEST_F(TestBuiltinTest, ALongRunOfNegationsIsAParityNotARecursion) {
+	std::string script{"test"};
+	for (int i = 0; i < 300'000; ++i)
+		script += " !";
+	EXPECT_EQ(run(script + " x"), 0) << "an even number of `!`";
+	EXPECT_EQ(run(script + " ! x"), 1) << "an odd number of `!`";
+	EXPECT_EQ(run(script + " ''"), 1);
+	EXPECT_EQ(run(script + " x -a ! ''"), 0) << "the run binds tighter than -a";
+}
+
+TEST_F(TestBuiltinTest, ParenthesesNestedTooDeeplyAreAnErrorNotACrash) {
+	std::string open;
+	std::string close;
+	for (int i = 0; i < 300'000; ++i) {
+		open += " '('";
+		close += " ')'";
+	}
+	EXPECT_EQ(fails("test" + open + " x" + close), 2);
+	EXPECT_EQ(fails("[" + open + " x" + close + " ]"), 2);
+
+	// What a script writes still works, a long way short of the limit.
+	std::string some_open;
+	std::string some_close;
+	for (int i = 0; i < 200; ++i) {
+		some_open += " '('";
+		some_close += " ')'";
+	}
+	EXPECT_EQ(run("test" + some_open + " x" + some_close), 0);
+	EXPECT_EQ(run("test" + some_open + " ''" + some_close), 1);
+}

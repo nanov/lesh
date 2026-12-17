@@ -396,6 +396,25 @@ public:
 	// getoptsreset), for the same reason.
 	[[nodiscard]] size_t getopts_offset() const noexcept { return _getopts_offset; }
 
+	// --- function nesting (#269) ------------------------------------------------
+	//
+	// How deep shell functions may call one another: zsh's FUNCNEST, read once
+	// whenever the variable is assigned or unset rather than on every call, so a
+	// call pays an integer compare for it and nothing else. Unset, empty or not a
+	// number is the default; negative is no limit at all, as in zsh.
+	//
+	// THE DEFAULT IS zsh's 500, measured rather than borrowed. Per level of
+	// `f() { if ...; then f; fi; }`, release / debug: 1,536 / 12,896 bytes, and
+	// 3,552 / 28,480 for a call nested in a loop, a group, a `for` and a `case`;
+	// `eval f` costs 3,072 / 22,304. The smallest stack a function runs on is
+	// the 8 MB main stack of `lesh -c` (the execution fiber is 8 MB in release
+	// and 16 under ASan), and 500 levels of the heavy shape is 1.8 MB of it in
+	// release. 1,000 would put `eval "eval \"eval f\""` (6,144 bytes a level) at
+	// 6 MB, too close to the guard page to call safe, so the default stays at
+	// zsh's.
+	static constexpr int kDefaultFunctionNest = 500;
+	[[nodiscard]] int function_nest_limit() const noexcept { return _function_nest_limit; }
+
 	// getopts' own write of OPTIND. The one path that does NOT clear the offset,
 	// since getopts is reporting the position it just reached rather than asking to
 	// start over. dash spells this `setvarsafe("OPTIND", s, VNOFUNC)`.
@@ -908,6 +927,9 @@ private:
 	int _last_status = 0;
 	std::optional<int> _trap_entry_status;
 	size_t _getopts_offset = 0;
+	// FUNCNEST, as a number. See function_nest_limit.
+	int _function_nest_limit = kDefaultFunctionNest;
+	void note_function_nest(const std::string_view* value) noexcept;
 	options _options;
 	bool _interactive = false;
 	// Non-owning; see set_tty_fd. -1 in every non-interactive shell and in every

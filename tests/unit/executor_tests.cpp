@@ -17,6 +17,7 @@
 #include <string_view>
 #include <tuple>
 
+#include <climits>
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/resource.h>
@@ -1394,6 +1395,56 @@ TEST_F(ExecutorTest, AFunctionOUTLIVESTheExecutorThatDefinedIt) {
 	EXPECT_EQ(capture("f"), "hi\n");
 }
 
+// #269: zsh's FUNCNEST. A function that recurses without end took the shell down
+// with SIGSEGV at the guard page; zsh 5.9 says `f: maximum nested function level
+// reached; increase FUNCNEST?` and a non-interactive zsh exits 1.
+TEST_F(ExecutorTest, FunctionNestingStopsAtFuncnestWithZshsDiagnostic) {
+	const std::string err = scratch.file("funcnest_err.txt");
+	EXPECT_EQ(run("FUNCNEST=5; n=0; f() { n=$((n+1)); f; echo never; }; f 2>" + err +
+	              "; echo after"),
+	          1)
+		<< "a non-interactive shell exits, as zsh's does";
+	std::string_view n;
+	ASSERT_TRUE(state.lookup("n", n));
+	EXPECT_EQ(n, "5") << "FUNCNEST levels run, and the next call is refused";
+	std::ifstream in{err};
+	const std::string said{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+	EXPECT_NE(said.find("f: maximum nested function level reached; increase FUNCNEST?"),
+	          std::string::npos)
+		<< said;
+}
+
+TEST_F(ExecutorTest, FunctionNestingDefaultsToZshs500) {
+	EXPECT_EQ(state.function_nest_limit(), 500);
+	EXPECT_EQ(run("n=0; f() { n=$((n+1)); f; }; f 2>/dev/null"), 1);
+	std::string_view n;
+	ASSERT_TRUE(state.lookup("n", n));
+	EXPECT_EQ(n, "500");
+}
+
+TEST_F(ExecutorTest, FuncnestIsReadWhenItIsAssignedOrUnset) {
+	EXPECT_EQ(run("FUNCNEST=7"), 0);
+	EXPECT_EQ(state.function_nest_limit(), 7);
+	EXPECT_EQ(run("FUNCNEST=-1"), 0);
+	EXPECT_EQ(state.function_nest_limit(), INT_MAX) << "negative is no limit, as in zsh";
+	EXPECT_EQ(run("FUNCNEST=lots"), 0);
+	EXPECT_EQ(state.function_nest_limit(), 500) << "not a number is the default";
+	EXPECT_EQ(run("FUNCNEST=9; unset FUNCNEST"), 0);
+	EXPECT_EQ(state.function_nest_limit(), 500);
+	EXPECT_EQ(run("FUNCNEST=2 true"), 0);
+	EXPECT_EQ(state.function_nest_limit(), 500) << "a prefix assignment ends with its command";
+}
+
+TEST_F(ExecutorTest, FunctionNestingCountsAcrossSubshells) {
+	// The depth is the process's and a subshell inherits it, so recursion through
+	// `$( )` stops at the limit rather than forking until fork fails. zsh prints
+	// `[[[]]]` for this at FUNCNEST=3. Kept two forks deep: an ASan fork is costly
+	// for the kernel, see CLAUDE.md.
+	EXPECT_EQ(capture("FUNCNEST=3; f() { x=$(f 2>/dev/null); echo \"[$x]\"; }; f"), "[[[]]]\n");
+	EXPECT_EQ(capture("FUNCNEST=3; f() { (f 2>/dev/null); echo \"lvl $?\"; }; f"),
+	          "lvl 1\nlvl 0\nlvl 0\n");
+}
+
 TEST_F(ExecutorTest, ARedefinitionReplacesTheBody) {
 	// POSIX requires it, and it is what makes reloading an rc file work. Split
 	// across two runs as well as within one, because the second spelling is the one
@@ -2163,6 +2214,23 @@ TEST_F(ExecutorTest, PatternSubstitutionOfAnUnsetParameterUnderSetU) {
 
 // Trims on $@ and $* (#244), end to end: per parameter, except "${*#..}", which
 // trims the joined value as zsh does; and `set -u` with no parameters is no error.
+TEST_F(ExecutorTest, AnAssignmentInsideTheOperatorWordLeavesTheValueAsItWas) {
+	// #271 B-5. The expander looked the value up as a VIEW into the variable's
+	// storage and then expanded the pattern, and an assignment in the pattern
+	// rewrote that storage under the view: `${x#$((x=1111111111111111111))}` on
+	// `abc` printed `111`. bash and dash take the value first: `abc`.
+	EXPECT_EQ(capture("x=abc; echo \"${x#$((x=1111111111111111111))}\" $x"),
+	          "abc 1111111111111111111\n");
+	EXPECT_EQ(capture("x=abcdefghijklmnopqrstuvwxyzabcdefghijklmnop; "
+	                  "echo \"${x%$((x=1111111111111111111))}\""),
+	          "abcdefghijklmnopqrstuvwxyzabcdefghijklmnop\n");
+	// And ${x/pat/rep} the same, through either of its two words.
+	EXPECT_EQ(capture("y=abcdefghijklmnopqrstuvwxyzabcdefghijklmnop; "
+	                  "echo \"${y/abc/$((y=1111111111111111111))}\""),
+	          "1111111111111111111defghijklmnopqrstuvwxyzabcdefghijklmnop\n");
+	EXPECT_EQ(capture("y=abc; echo \"${y/$((y=1111111111111111111))/z}\""), "abc\n");
+}
+
 TEST_F(ExecutorTest, TrimsOnThePositionalParametersActPerParameter) {
 	EXPECT_EQ(capture("set -- ab cb; printf '<%s>' \"${@#?}\"; echo"), "<b><b>\n");
 	EXPECT_EQ(capture("set -- 'a b' 'c d'; printf '<%s>' ${@#?}; echo"), "<b><d>\n");

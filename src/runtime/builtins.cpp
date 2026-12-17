@@ -638,6 +638,13 @@ bool test_two(char** args, test_failure& fail) {
 	return false;
 }
 
+// How deep `(` may nest in a `test` expression (#271 B-4). Each level is four
+// frames - expression, and, negation, primary - measured at 176 bytes in release
+// and 2,656 under ASan, so 1,024 levels is 0.2 MB and 2.7 MB against the 8 MB
+// main stack of `lesh -c`, the smallest this runs on. No script nests a `test`
+// expression a tenth as deep.
+constexpr int kMaxTestNesting = 1024;
+
 // The expression grammar, for more than four arguments and for the counts POSIX
 // leaves unspecified. Only reached after the count rules have had their say.
 //
@@ -651,6 +658,8 @@ struct test_parser {
 	size_t count = 0;
 	size_t at = 0;
 	test_failure fail;
+	// Open parentheses. See kMaxTestNesting.
+	int depth = 0;
 
 	[[nodiscard]] std::string_view peek() const {
 		return at < count ? std::string_view{args[at]} : std::string_view{};
@@ -679,12 +688,15 @@ struct test_parser {
 		return value;
 	}
 
+	// A run of `!` is a PARITY, counted rather than recursed on (#271 B-4): one
+	// frame per `!` let 300,000 of them overflow the stack.
 	bool parse_negation() {
-		if (peek() == "!") {
+		bool negate = false;
+		while (peek() == "!") {
 			++at;
-			return !parse_negation();
+			negate = !negate;
 		}
-		return parse_primary();
+		return parse_primary() != negate;
 	}
 
 	bool parse_primary() {
@@ -693,8 +705,17 @@ struct test_parser {
 			return false;
 		}
 		if (peek() == "(") {
+			// A parenthesis IS a recursion, through the whole grammar - four frames
+			// a level. Bounded so that a run of them is a diagnostic rather than
+			// SIGSEGV (#271 B-4); see kMaxTestNesting.
+			if (depth >= kMaxTestNesting) {
+				fail = {"expression nested too deeply", {}};
+				return false;
+			}
 			++at;
+			++depth;
 			const bool value = parse_expression();
+			--depth;
 			if (!fail.message && peek() != ")") {
 				fail = {"closing paren expected", {}};
 				return false;
@@ -1825,7 +1846,12 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	if (argv[first] == nullptr)
 		return {assign("REPLY", line.text) ? status : 2};
 
-	const std::string_view ifs = state.ifs();
+	// A COPY, because IFS may be one of the targets (#271 B-1): `read IFS x y`
+	// assigns IFS from the first field and goes on splitting with this value, and
+	// a view of the old one dangled the moment that assignment reallocated it - a
+	// heap-use-after-free. bash and dash split the whole line on the IFS `read`
+	// started with. Three bytes by default, so the small-string buffer holds it.
+	const std::string ifs{state.ifs()};
 	const std::vector<line_field> fields = split_line(line, ifs);
 	const size_t names = argc_of(argv) - first;
 

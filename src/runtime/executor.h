@@ -734,9 +734,10 @@ private:
 	// not, which is dash's answer for all three.
 	int _loop_depth = 0;
 
-	// Guards runaway recursion. A shell function that calls itself unconditionally
-	// would otherwise exhaust the stack rather than reporting anything.
-	static constexpr int kMaxFunctionDepth = 256;
+	// Guards runaway recursion: shell functions running in this process, compared
+	// against FUNCNEST (shell_state::function_nest_limit). A function that calls
+	// itself unconditionally would otherwise exhaust the stack rather than
+	// reporting anything.
 	int _function_depth = 0;
 	// Background jobs, so `wait` can reap them and they do not become zombies.
 	std::vector<pid_t> _background;
