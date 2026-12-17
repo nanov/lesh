@@ -135,6 +135,11 @@ enum class parse_error : uint16_t {
 	// carried by the word - a construct with a piece missing is still that
 	// construct, which is what the line editor wants to highlight (#49).
 	missing_terminator,
+	// The input nests compound commands deeper than kMaxParseDepth. Not
+	// incomplete - closing every construct would leave it just as deep - and
+	// carried by an ERROR node standing where the next level would have begun
+	// (#271 B-2).
+	nested_too_deeply,
 };
 
 // What a compound command with a piece missing is CALLED in a diagnostic. The
@@ -179,6 +184,10 @@ enum class parse_error : uint16_t {
 		case node_kind::for_loop:    return "for loop with no variable name or an empty body";
 		case node_kind::subshell:    return "empty subshell";
 		case node_kind::brace_group: return "empty brace group";
+		// `case; echo x` and `case a in ) ...` (#272): the subject and a pattern
+		// are the two operands a case clause cannot do without.
+		case node_kind::case_clause: return "case command with no word";
+		case node_kind::case_item:   return "case item with no pattern";
 		default:                     return nullptr;
 	}
 }
@@ -284,6 +293,23 @@ struct sub_parse {
 // depth costs no parser frames. It exists because the parser is on the keystroke
 // path and each level re-reads the text of every level inside it.
 inline constexpr uint32_t kMaxSubParseDepth = 256;
+
+// How deeply compound commands may nest before the parse refuses with "nested
+// too deeply" (#271 B-2). The parser is recursive descent, so a level is stack:
+// a `(` is six frames, and 10,000 of them killed `lesh -n` with SIGSEGV.
+//
+// SIZED FROM THE SMALLEST STACK A PARSE RUNS ON, which is a reactor fiber's: the
+// highlighter parses the buffer on every keystroke on fiber::default_stack_size(),
+// 512 KB in release and 1 MB under ASan, so a paste deeper than that killed the
+// session. Measured per level (2026-12): ~1.1 KB in release and ~5.2 KB under
+// ASan for a subshell, ~6.2 KB under ASan for `case`, the dearest production.
+// ASan makes the frames five times fatter and the stack only twice as big, so
+// the sanitized build is the one that binds: 100 levels of `case` peak at 615 KB
+// of that 1 MB including the fiber's own frames, and ParserStack asserts a
+// quarter of it stays free. 128 would leave a quarter of that quarter.
+//
+// A counter compare per command, and nothing else: see depth_guard.
+inline constexpr uint32_t kMaxParseDepth = 100;
 
 // How many alias bodies a chain may cross. The parser's own substitution ceiling,
 // so the chain below can never be truncated - `alias a=b; alias b=c; ...` stops
@@ -687,6 +713,8 @@ public:
 		if (n.error == parse_error::missing_operand)
 			if (const char* phrase = missing_operand_phrase(n.kind))
 				return phrase;
+		if (n.error == parse_error::nested_too_deeply)
+			return "nested too deeply";
 		for (uint32_t i = n.first_token; i <= n.last_token && i < _tokens.size(); ++i)
 			if (const char* phrase = error_phrase(_tokens[i].error))
 				return phrase;

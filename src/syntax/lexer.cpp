@@ -4,6 +4,8 @@
 
 #include "substrate/char_utils.h"
 
+#include <cstring>
+
 namespace lesh::syntax {
 
 namespace {
@@ -238,6 +240,104 @@ bool here_doc_delimiter_matches(std::string_view raw, std::string_view line) noe
 		++l;
 	}
 	return l == line.size();
+}
+
+bool here_doc_delimiter_is_quoted(std::string_view raw) noexcept {
+	for (size_t i = 0; i < raw.size(); ++i) {
+		if (raw[i] == '\\') {
+			if (i + 1 < raw.size() && raw[i + 1] == '\n') {
+				++i;
+				continue;  // a continuation, not an escape
+			}
+			return true;
+		}
+		if (raw[i] == '\'' || raw[i] == '"')
+			return true;
+	}
+	return false;
+}
+
+namespace {
+
+// Whether a physical line of an EXPANDING body ends in a line continuation: an
+// odd run of backslashes before its newline. `a\\` ends in an escaped backslash
+// and joins nothing.
+bool ends_in_continuation(std::string_view line) noexcept {
+	size_t run = 0;
+	while (run < line.size() && line[line.size() - 1 - run] == '\\')
+		++run;
+	return (run & 1u) != 0;
+}
+
+} // namespace
+
+here_doc_extent find_here_doc_end(std::string_view source, uint32_t from,
+                                  std::string_view delimiter, bool strip_tabs,
+                                  bool joins_lines) noexcept {
+	here_doc_extent out;
+	out.body_end = from;
+	uint32_t at = from;
+	// A continued line is assembled here, without allocating - the lexer owns no
+	// memory. Quote removal only ever SHRINKS a delimiter, so a logical line
+	// longer than the raw word cannot match it and is never assembled at all.
+	char joined[256];
+	while (at <= source.size()) {
+		size_t nl = source.find('\n', at);
+		std::string_view line = source.substr(
+			at, nl == std::string_view::npos ? std::string_view::npos : nl - at);
+		// <<- strips leading tabs from the body AND from the delimiter line - from
+		// the line's FIRST physical line, which is where the tabs lead.
+		if (strip_tabs)
+			while (!line.empty() && line.front() == '\t')
+				line.remove_prefix(1);
+		// THE LOGICAL LINE, not the physical one (#272 B-16). In a body that is
+		// expanded a backslash-newline is removed before anything else reads the
+		// line, so `a\` followed by `E` is the one line `aE` - and dash, bash and
+		// zsh all print it rather than ending the body at the `E`. Joined only when
+		// it happens, because a body line almost never ends in a backslash.
+		std::string_view compared = line;
+		bool can_match = true;
+		if (joins_lines && nl != std::string_view::npos && ends_in_continuation(line)) {
+			size_t length = 0;
+			auto take = [&](std::string_view piece) {
+				if (!can_match || length + piece.size() > delimiter.size() ||
+				    length + piece.size() > sizeof joined) {
+					can_match = false;
+					return;
+				}
+				std::memcpy(joined + length, piece.data(), piece.size());
+				length += piece.size();
+			};
+			take(line.substr(0, line.size() - 1));
+			while (nl != std::string_view::npos) {
+				const size_t next = nl + 1;
+				nl = source.find('\n', next);
+				const std::string_view piece = source.substr(
+					next, nl == std::string_view::npos ? std::string_view::npos : nl - next);
+				if (nl != std::string_view::npos && ends_in_continuation(piece)) {
+					take(piece.substr(0, piece.size() - 1));
+					continue;
+				}
+				take(piece);
+				break;
+			}
+			compared = std::string_view{joined, length};
+		}
+		if (can_match && here_doc_delimiter_matches(delimiter, compared)) {
+			out.terminated = true;
+			out.resume = nl == std::string_view::npos ? static_cast<uint32_t>(source.size())
+			                                          : static_cast<uint32_t>(nl + 1);
+			return out;
+		}
+		if (nl == std::string_view::npos) {
+			out.body_end = static_cast<uint32_t>(source.size());
+			break;
+		}
+		out.body_end = static_cast<uint32_t>(nl + 1);
+		at = out.body_end;
+	}
+	out.resume = out.body_end;
+	return out;
 }
 
 ansi_c_step decode_ansi_c_escape(std::string_view body, size_t at) noexcept {
@@ -647,27 +747,11 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 			for (int i = first; i < pending_count; ++i) {
 				const std::string_view raw =
 					_source.substr(pending[i].offset, pending[i].length);
-				while (p < _source.size()) {
-					const size_t nl = _source.find('\n', p);
-					std::string_view line = _source.substr(
-						p, nl == std::string_view::npos ? std::string_view::npos : nl - p);
-					// `<<-` strips leading tabs from the delimiter line as well as from
-					// the body, so the line is compared with them gone.
-					if (pending[i].strip_tabs)
-						while (!line.empty() && line.front() == '\t')
-							line.remove_prefix(1);
-					if (here_doc_delimiter_matches(raw, line)) {
-						p = nl == std::string_view::npos
-							? static_cast<uint32_t>(_source.size())
-							: static_cast<uint32_t>(nl + 1);
-						break;
-					}
-					if (nl == std::string_view::npos) {
-						p = static_cast<uint32_t>(_source.size());
-						break;
-					}
-					p = static_cast<uint32_t>(nl + 1);
-				}
+				// The parser's own reading of the body, so the two agree on where it
+				// ends - including across a line continuation (#272 B-16).
+				p = find_here_doc_end(_source, p, raw, pending[i].strip_tabs,
+				                      !here_doc_delimiter_is_quoted(raw))
+				        .resume;
 			}
 			pending_count = first;
 			continue;

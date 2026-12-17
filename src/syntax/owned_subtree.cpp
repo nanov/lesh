@@ -71,13 +71,38 @@ public:
 
 	// Post-order, as the parser itself adds nodes: a node's children are complete
 	// and committed as one contiguous run before the node is.
-	node_index copy(node_index at) {
-		const node& n = _from[at];
-		const size_t mark = _scratch.size();
-		for (uint32_t i = 0; i < n.children_count; ++i) {
-			const node_index child = copy(_from.child_of(n, i));
-			_scratch.push_back(child);
+	//
+	// AN EXPLICIT STACK rather than recursion (#271 B-2): the parse bounds how
+	// deeply compound commands NEST, but not how deep the tree is - `a && b && c`
+	// is a left-deep chain the parser builds in a loop, so 100,000 of them is a
+	// tree 100,000 nodes deep, and a copy that recursed on it ran off the stack.
+	node_index copy(node_index root) {
+		struct frame {
+			node_index at;
+			uint32_t next_child;
+			size_t mark;  // where this node's copied children begin in _scratch
+		};
+		std::vector<frame> stack{{root, 0, _scratch.size()}};
+		for (;;) {
+			frame& top = stack.back();
+			const node& n = _from[top.at];
+			if (top.next_child < n.children_count) {
+				const node_index child = _from.child_of(n, top.next_child++);
+				stack.push_back({child, 0, _scratch.size()});
+				continue;
+			}
+			const node_index made = emit(top.at, top.mark);
+			stack.pop_back();
+			if (stack.empty())
+				return made;
+			_scratch.push_back(made);
 		}
+	}
+
+private:
+	// Adds one node whose children are already copied, as _scratch[mark..].
+	node_index emit(node_index at, size_t mark) {
+		const node& n = _from[at];
 		node out = n;
 		out.first_token = n.first_token - _token_base;
 		out.last_token = n.last_token - _token_base;
@@ -108,7 +133,6 @@ public:
 		return _into.add_node(out);
 	}
 
-private:
 	const tree& _from;
 	tree& _into;
 	uint32_t _token_base;

@@ -200,6 +200,28 @@ private:
 [[nodiscard]] bool here_doc_delimiter_matches(std::string_view raw,
                                               std::string_view line) noexcept;
 
+// True when a here-document delimiter carries quoting that suppresses expansion
+// in the body. A line continuation is not quoting, which flag_literal cannot say.
+[[nodiscard]] bool here_doc_delimiter_is_quoted(std::string_view raw) noexcept;
+
+// Where a here-document body that starts at `from` ends.
+struct here_doc_extent {
+	uint32_t body_end = 0;     // one past the body's last byte
+	uint32_t resume = 0;       // one past the delimiter line, or the end of input
+	bool terminated = false;   // a delimiter line was found
+};
+
+// Finds the body's end ONE LOGICAL LINE AT A TIME, for the reason
+// here_doc_delimiter_matches lives here: the parser collecting a body and the
+// scan stepping over one inside `$(...)` must agree on where it ends, so there
+// is one answer. `joins_lines` is true for an EXPANDING body (an unquoted
+// delimiter), where a backslash-newline joins two physical lines before the
+// delimiter is compared (#272 B-16); a quoted delimiter makes the body literal
+// and nothing joins.
+[[nodiscard]] here_doc_extent find_here_doc_end(std::string_view source, uint32_t from,
+                                                std::string_view delimiter, bool strip_tabs,
+                                                bool joins_lines) noexcept;
+
 // WHERE A COMMAND SUBSTITUTION'S INTERIOR IS, as real offsets into `source`.
 //
 // A `seg_command_sub` token spans the WHOLE construct - `$(ls -l)` including its
