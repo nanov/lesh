@@ -194,6 +194,45 @@ constexpr const char* kDirectoryPickerCommand = "zi";
 	return static_cast<std::uint64_t>(std::time(nullptr));
 }
 
+// `fc`'s door onto the session's history (#274), and `leshper import atuin`'s
+// still: the import is handed on to the console `src/main.cpp` installed
+// before the session started, which this one stands in front of for the
+// session's life and puts back when it ends.
+class history_console_impl final : public runtime::history_console {
+public:
+	history_console_impl(runtime::history_console* importer, const history_source& history,
+	                     history_recorder* recorder) noexcept
+		: _importer(importer), _history(&history), _recorder(recorder) {}
+
+	import_result import_atuin(const std::string& path) override {
+		if (_importer == nullptr) {
+			import_result none;
+			none.error = "no history";
+			return none;
+		}
+		return _importer->import_atuin(path);
+	}
+
+	// The walk Up reads, so `fc`'s numbering is the order a user sees. The `fc`
+	// line itself is pending while it runs, and pending items are not walked.
+	void for_each_event_newest_first(
+		const std::function<bool(std::string_view)>& fn) const override {
+		_history->for_each_newest_first(fn);
+	}
+
+	void replace_current(std::string_view command) override {
+		if (_recorder != nullptr)
+			(void)_recorder->replace_pending(command);
+	}
+
+	[[nodiscard]] runtime::history_console* importer() const noexcept { return _importer; }
+
+private:
+	runtime::history_console* _importer;
+	const history_source* _history;
+	history_recorder* _recorder;
+};
+
 // `z`'s and `leshper import zoxide`'s door onto the session's directory store:
 // the fourth console, verb for verb over `history::directory_store`. Every call
 // arrives inside a builtin, so the shell's variables (`$HOME`, `$_ZO_DATA_DIR`,
@@ -581,6 +620,7 @@ private:
 	std::optional<prompt_console_impl> _prompt_console;
 	// `z`'s door (#251); empty when the bundle has no directory store.
 	std::optional<directory_console_impl> _directory_console;
+	std::optional<history_console_impl> _history_console;
 	// The logical `$PWD` the last command boundary saw - zoxide's
 	// `__zoxide_oldpwd`. Seeded by the first boundary, which scores nothing: the
 	// directory a shell starts in is not a visit, as it is not to zoxide's hook.
@@ -740,6 +780,13 @@ session::session(runtime::shell_state& state, buffer_pool& pool,
 	// route (#157) - see the class above.
 	_state.set_prompt_console(&*_prompt_console);
 
+	// And the history's (#274), which `fc` reads and `leshper import atuin`
+	// still reaches through, handed on to whatever was installed before.
+	if (providers.history != nullptr) {
+		_history_console.emplace(_state.history(), *providers.history, providers.recorder);
+		_state.set_history_console(&*_history_console);
+	}
+
 	// And the visited directories' (#251), which `z` reaches and nothing else.
 	if (providers.directories != nullptr) {
 		_directory_console.emplace(*providers.directories, _state);
@@ -841,6 +888,9 @@ session::~session() {
 	// And the editor's, before the loop that owns it goes.
 	_state.set_editor_console(nullptr);
 	_state.set_directory_console(nullptr);
+	// The history's goes back to the one it stood in front of.
+	if (_history_console.has_value())
+		_state.set_history_console(_history_console->importer());
 	// And the host (#208), by the same rule and with the same sentence - except
 	// that here "nothing" is an object rather than a null, because a command
 	// boundary happens in every shell and "nobody is waiting for it" is a

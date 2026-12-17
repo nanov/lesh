@@ -713,6 +713,17 @@ add_status store::add(std::string_view cmd, std::string_view cwd, bool pending) 
 	return add_status::added;
 }
 
+bool store::replace_pending(std::string_view cmd) {
+	if (_new_items.empty() || !_new_items.back()->pending ||
+	    cmd.find_first_not_of(" \t\n\v\f\r") == std::string_view::npos)
+		return false;
+	// Copy-on-write, for `resolve_pending`'s reason below.
+	auto replaced = std::make_shared<item>(*_new_items.back());
+	replaced->cmd.assign(cmd);
+	_new_items.back() = std::move(replaced);
+	return true;
+}
+
 void store::resolve_pending(std::int32_t exit_code) {
 	// The pending item is always the back: `add` puts it there and nothing adds
 	// behind it. Nothing pending is not an error - a cancelled line never

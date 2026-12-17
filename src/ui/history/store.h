@@ -270,6 +270,13 @@ public:
 	// nothing.
 	void resolve_pending(std::int32_t exit_code);
 
+	// `fc -s` and `fc -e` (#274): the pending item's text becomes the command
+	// line `fc` ran in its place, before `resolve_pending` writes it - so the
+	// history holds what ran, as in bash and zsh, and never the `fc`. Its mode
+	// stays the one `add` chose for the `fc` line. False, and nothing changed,
+	// when nothing is pending or `cmd` is blank.
+	bool replace_pending(std::string_view cmd);
+
 	// Flushes every unwritten resolved item to the log. Called on interactive
 	// exit.
 	//

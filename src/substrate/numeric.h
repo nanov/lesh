@@ -110,6 +110,9 @@ enum class numeric_site : uint8_t {
 	follow_unchanged_stats,       // `tail --max-unchanged-stats=5`      tail.cpp
 	substring_operand,            // `${x:3:5}`                     expander.cpp
 	function_nest_limit,          // `FUNCNEST=500`               shell_state.cpp
+	umask_octal,                  // `umask 022`            builtins_utility.cpp
+	ulimit_value,                 // `ulimit -n 64`         builtins_utility.cpp
+	fc_event,                     // `fc -l -5 12`          builtins_utility.cpp
 	count_,                       // must stay last
 };
 
@@ -220,6 +223,15 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// refused - `FUNCNEST=99999999999` asks for more than any stack holds either
 	// way.
 	{numeric_site::function_nest_limit,        kNumericIntMin, kNumericIntMax, true,  numeric_blanks::none},
+	// A file mode creation mask is twelve bits; the caller scans BASE 8 with
+	// this limit, so `umask 99999` is out of range rather than wrapped (#274).
+	{numeric_site::umask_octal,                0,              07777,          false, numeric_blanks::none},
+	// A limit in the resource's unit, multiplied by its block size afterwards -
+	// the multiplication's overflow is the caller's, the digits' is this row's.
+	{numeric_site::ulimit_value,               0,              INT64_MAX,      false, numeric_blanks::none},
+	// An event number: negative counts back from the newest. Out of range is
+	// CLAMPED into the history by the caller, as bash clamps `fc -l 99`.
+	{numeric_site::fc_event,                   -INT64_MAX,     INT64_MAX,      true,  numeric_blanks::none},
 };
 
 // The registry guard, in #35's shape. The first catches a site added to the enum

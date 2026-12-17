@@ -1,0 +1,362 @@
+// umask, ulimit, type, hash and fc (#274, #254), through the real binary.
+//
+// THROUGH THE BINARY, NOT IN PROCESS, because two of the five change the
+// PROCESS: `umask` would leave the test runner creating files with the mask a
+// case set, and `ulimit -n 20` with neither -H nor -S lowers the HARD limit,
+// which nothing short of root can raise again. A `lesh -c` per case costs one
+// fork and keeps every case's damage inside a process that exits.
+//
+// Every expectation was measured against bash 5.3 on the same machine. Where
+// lesh follows dash, zsh or POSIX instead, the case says so and names what bash
+// prints.
+
+#include "temp_path.h"
+
+#include <gtest/gtest.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace {
+
+struct outcome {
+	std::string out;
+	std::string err;
+	int status = -1;
+};
+
+class Utility : public ::testing::Test {
+protected:
+	lesh::testing::temp_path scratch;
+
+	// `lesh -c SCRIPT` in the scratch directory, standard output and standard
+	// error kept apart. The script travels in the environment, so nothing has to
+	// be quoted for the `sh` popen starts.
+	outcome run(const std::string& script) const {
+		const std::string err_path = scratch.file(".stderr");
+		::setenv("LESH_UTILITY_SCRIPT", script.c_str(), 1);
+		const std::string command = "cd '" + scratch.dir() + "' && '" LESH_BINARY
+		                            "' -c \"$LESH_UTILITY_SCRIPT\" 2>'" + err_path + "'";
+		outcome result;
+		std::FILE* pipe = ::popen(command.c_str(), "r");
+		if (pipe == nullptr)
+			return result;
+		char chunk[4096];
+		std::size_t got = 0;
+		while ((got = std::fread(chunk, 1, sizeof(chunk), pipe)) > 0)
+			result.out.append(chunk, got);
+		const int raw = ::pclose(pipe);
+		result.status = WIFEXITED(raw) ? WEXITSTATUS(raw) : 128 + WTERMSIG(raw);
+		std::ifstream in{err_path};
+		std::ostringstream text;
+		text << in.rdbuf();
+		result.err = text.str();
+		::unsetenv("LESH_UTILITY_SCRIPT");
+		return result;
+	}
+
+	// A one-line executable script at `dir/name` that prints `word`.
+	void tool(const std::string& dir, const std::string& name, const std::string& word) const {
+		::mkdir(dir.c_str(), 0755);
+		const std::string path = dir + "/" + name;
+		std::ofstream{path} << "#!/bin/sh\necho " << word << "\n";
+		::chmod(path.c_str(), 0755);
+	}
+};
+
+using UtilityUmask = Utility;
+using UtilityUlimit = Utility;
+using UtilityType = Utility;
+using UtilityHash = Utility;
+using UtilityFc = Utility;
+
+// --- umask ----------------------------------------------------------------
+
+// The defect #274 was opened for: on macOS `umask` ran `/usr/bin/umask` in a
+// child, so the shell's mask never changed and this printed 0022.
+TEST_F(UtilityUmask, AnOctalMaskIsTheShellsOwn) {
+	const outcome r = run("umask 077; umask");
+	EXPECT_EQ(r.out, "0077\n");
+	EXPECT_EQ(r.status, 0);
+}
+
+TEST_F(UtilityUmask, TheMaskReachesTheFilesTheShellCreates) {
+	const outcome r = run("umask 077; : > made; ls -ln made | cut -c1-10");
+	EXPECT_EQ(r.out, "-rw-------\n");
+}
+
+TEST_F(UtilityUmask, DashSWritesThePermissionsTheMaskLeaves) {
+	EXPECT_EQ(run("umask 022; umask -S").out, "u=rwx,g=rx,o=rx\n");
+	EXPECT_EQ(run("umask 077; umask -S").out, "u=rwx,g=,o=\n");
+}
+
+TEST_F(UtilityUmask, SymbolicModesAreAppliedToTheCurrentMask) {
+	const outcome r = run("umask 022; umask u=rwx,g=rx,o=; umask; umask g+w; umask; "
+	                      "umask o-x,a+r; umask; umask a=; umask; "
+	                      "umask 022; umask g=u; umask; umask 0777; umask +x; umask");
+	EXPECT_EQ(r.out, "0027\n0007\n0003\n0777\n0002\n0666\n");
+	EXPECT_EQ(r.status, 0);
+}
+
+TEST_F(UtilityUmask, DashPWritesACommandThatRestoresTheMask) {
+	EXPECT_EQ(run("umask 0; umask -p; umask -S -p").out,
+	          "umask 0000\numask -S u=rwx,g=rwx,o=rwx\n");
+}
+
+// dash, zsh and POSIX: `-S` describes the no-operand form's output, so setting
+// with it prints nothing. bash prints `u=rwx,g=rx,o=rx` here.
+TEST_F(UtilityUmask, SettingUnderDashSIsSilent) {
+	EXPECT_EQ(run("umask -S 022; umask").out, "0022\n");
+}
+
+TEST_F(UtilityUmask, ABadModeFailsWithStatusOneAndLeavesTheMask) {
+	const outcome r = run("umask 022; umask 999; echo $?; umask u=q; echo $?; umask");
+	EXPECT_EQ(r.out, "1\n1\n0022\n");
+	EXPECT_NE(r.err.find("umask: 999: octal number out of range"), std::string::npos) << r.err;
+	EXPECT_NE(r.err.find("umask: `q': invalid symbolic mode character"), std::string::npos)
+		<< r.err;
+}
+
+TEST_F(UtilityUmask, AnUnknownOptionIsAUsageError) {
+	const outcome r = run("umask -x; echo $?");
+	EXPECT_EQ(r.out, "2\n");
+	EXPECT_FALSE(r.err.empty());
+}
+
+// --- ulimit ---------------------------------------------------------------
+
+// The other half of #274's report: `ulimit -n 20; ulimit -n` printed the
+// untouched limit, because the child that set it had exited.
+TEST_F(UtilityUlimit, ALimitSetIsTheShellsAndItsChildrens) {
+	const outcome r = run("ulimit -n 64; ulimit -n; sh -c 'ulimit -n'");
+	EXPECT_EQ(r.out, "64\n64\n");
+	EXPECT_EQ(r.status, 0);
+}
+
+TEST_F(UtilityUlimit, NoResourceMeansTheFileSize) {
+	const outcome r = run("[ \"$(ulimit)\" = \"$(ulimit -f)\" ] && echo same");
+	EXPECT_EQ(r.out, "same\n");
+}
+
+TEST_F(UtilityUlimit, SoftAndHardAreReadAndSetApart) {
+	const outcome r = run("ulimit -Sn 50; ulimit -Hn 60; ulimit -Sn; ulimit -Hn; ulimit -n");
+	EXPECT_EQ(r.out, "50\n60\n50\n");
+}
+
+// Neither -H nor -S sets both, as bash, zsh and dash do: the hard limit came
+// down with the soft one, so raising the soft one past it must fail.
+TEST_F(UtilityUlimit, SettingWithNeitherFlagSetsBoth) {
+	const outcome r = run("ulimit -n 40; ulimit -Hn; ulimit -Sn 50; echo $?");
+	EXPECT_EQ(r.out, "40\n1\n");
+	EXPECT_NE(r.err.find("ulimit: open files: cannot modify limit"), std::string::npos) << r.err;
+}
+
+// POSIX's 512-byte blocks, dash's and zsh's. bash counts 1024 outside posix
+// mode, so under bash both writes below would succeed.
+TEST_F(UtilityUlimit, FileSizeBlocksAre512Bytes) {
+	const outcome r = run("ulimit -f 4; ulimit -f; head -c 2048 /dev/zero > a; echo $?; "
+	                      "trap '' XFSZ; head -c 4096 /dev/zero > b 2>/dev/null; echo $?");
+	EXPECT_EQ(r.out.substr(0, 4), "4\n0\n") << r.out;
+	EXPECT_NE(r.out.substr(4), "0\n") << "a 4096-byte write fit under `ulimit -f 4`";
+}
+
+TEST_F(UtilityUlimit, DashAListsEveryResourceInBashsFormat) {
+	const outcome r = run("ulimit -a");
+	EXPECT_NE(r.out.find("core file size              (blocks, -c) "), std::string::npos) << r.out;
+	EXPECT_NE(r.out.find("open files                          (-n) "), std::string::npos) << r.out;
+	EXPECT_NE(r.out.find("stack size                  (kbytes, -s) "), std::string::npos) << r.out;
+	EXPECT_NE(r.out.find("cpu time                   (seconds, -t) "), std::string::npos) << r.out;
+	EXPECT_NE(r.out.find("pipe size                (512 bytes, -p) "), std::string::npos) << r.out;
+#ifdef __linux__
+	EXPECT_NE(r.out.find("pending signals                     (-i) "), std::string::npos) << r.out;
+	EXPECT_NE(r.out.find("file locks                          (-x) "), std::string::npos) << r.out;
+#endif
+}
+
+TEST_F(UtilityUlimit, SeveralResourcesAreLabelledInTheOrderAsked) {
+	const outcome r = run("ulimit -Sc 0; ulimit -n -c");
+	EXPECT_EQ(r.out.rfind("open files                          (-n) ", 0), 0u) << r.out;
+	EXPECT_NE(r.out.find("\ncore file size              (blocks, -c) 0\n"), std::string::npos)
+		<< r.out;
+}
+
+TEST_F(UtilityUlimit, TheWordsHardSoftAndUnlimited) {
+	const outcome r = run("ulimit -Sn 30; ulimit -Hn 70; ulimit -Sn hard; ulimit -Sn; "
+	                      "ulimit -St unlimited; ulimit -St");
+	EXPECT_EQ(r.out, "70\nunlimited\n");
+}
+
+TEST_F(UtilityUlimit, ABadNumberIsStatusOneAndABadOptionIsTwo) {
+	const outcome r = run("ulimit -n abc; echo $?; ulimit -Q; echo $?; ulimit -p 3; echo $?");
+	EXPECT_EQ(r.out, "1\n2\n1\n");
+	EXPECT_NE(r.err.find("ulimit: abc: invalid number"), std::string::npos) << r.err;
+	EXPECT_NE(r.err.find("ulimit: pipe size: cannot modify limit"), std::string::npos) << r.err;
+}
+
+// --- type -----------------------------------------------------------------
+
+// `f(){ :; }; type f` said "not found" (#274): `type` was `/usr/bin/type` in a
+// child, which knows none of this shell's aliases or functions.
+TEST_F(UtilityType, EachKindInBashsWording) {
+	const outcome r = run("alias ll='ls -l'; f() { :; }; type ll f if export cat");
+	std::string cat;
+	EXPECT_EQ(r.status, 0);
+	EXPECT_EQ(r.out.substr(0, r.out.find("cat is ")),
+	          "ll is aliased to `ls -l'\n"
+	          // bash goes on to print the body; lesh has no function printer.
+	          "f is a function\n"
+	          "if is a shell keyword\n"
+	          // bash's wording for a special builtin too; dash says "special".
+	          "export is a shell builtin\n");
+	EXPECT_NE(r.out.find("cat is /"), std::string::npos) << r.out;
+}
+
+TEST_F(UtilityType, DashTWritesOneWordPerName) {
+	const outcome r = run("alias ll=ls; f() { :; }; type -t ll if f echo cat nosuch; echo $?");
+	EXPECT_EQ(r.out, "alias\nkeyword\nfunction\nbuiltin\nfile\n1\n");
+	EXPECT_TRUE(r.err.empty()) << "-t is silent about a name it cannot find: " << r.err;
+}
+
+TEST_F(UtilityType, ANameNotFoundIsReportedInOrderAndFailsTheCommand) {
+	const outcome r = run("type nosuch echo 2>&1; echo $?");
+	EXPECT_NE(r.out.find("type: nosuch: not found\necho is a shell builtin\n1\n"),
+	          std::string::npos)
+		<< r.out;
+}
+
+TEST_F(UtilityType, DashPWritesOnlyFilesAndDashCapitalPSearchesAnyway) {
+	const outcome r = run("type -p echo if; echo $?; type -P echo | grep -c /echo");
+	EXPECT_EQ(r.out, "0\n1\n");
+}
+
+TEST_F(UtilityType, DashAWritesEveryAnswer) {
+	const outcome r = run("type -a echo");
+	EXPECT_EQ(r.out.rfind("echo is a shell builtin\necho is /", 0), 0u) << r.out;
+	EXPECT_EQ(run("type -at echo").out.rfind("builtin\nfile\n", 0), 0u);
+}
+
+TEST_F(UtilityType, DashFSkipsFunctions) {
+	const outcome r = run("f() { :; }; type -f f; echo $?");
+	EXPECT_EQ(r.out, "1\n");
+}
+
+TEST_F(UtilityType, AHashedCommandSaysSo) {
+	const outcome r = run("cat </dev/null; type cat; type -t cat");
+	EXPECT_EQ(r.out.rfind("cat is hashed (/", 0), 0u) << r.out;
+	EXPECT_NE(r.out.find(")\nfile\n"), std::string::npos) << r.out;
+}
+
+TEST_F(UtilityType, APathIsAnsweredAsGiven) {
+	const outcome r = run("type /bin/sh ./missing; echo $?");
+	EXPECT_EQ(r.out, "/bin/sh is /bin/sh\n1\n");
+	EXPECT_NE(r.err.find("type: ./missing: not found"), std::string::npos) << r.err;
+}
+
+// --- hash -----------------------------------------------------------------
+
+TEST_F(UtilityHash, AFreshShellHasAnEmptyTable) {
+	const outcome r = run("hash; echo $?");
+	EXPECT_EQ(r.out, "hash: hash table empty\n0\n");
+}
+
+// `hash -r` was command-not-found (#254).
+TEST_F(UtilityHash, DashRIsABuiltin) {
+	const outcome r = run("hash -r; echo $?");
+	EXPECT_EQ(r.out, "0\n");
+	EXPECT_TRUE(r.err.empty()) << r.err;
+}
+
+TEST_F(UtilityHash, RunningACommandRemembersItAndCountsItsHits) {
+	const outcome r = run("p=$(command -v cat); cat </dev/null; cat </dev/null; "
+	                      "[ \"$(hash -t cat)\" = \"$p\" ] && echo same; hash | sed 1q; "
+	                      "hash | sed -n 2p | cut -f1");
+	EXPECT_EQ(r.out, "same\nhits\tcommand\n   2\n");
+}
+
+TEST_F(UtilityHash, NamingACommandRemembersItWithoutAHit) {
+	const outcome r = run("hash cat; hash | sed -n 2p | cut -f1; hash nosuch; echo $?");
+	EXPECT_EQ(r.out, "   0\n1\n");
+	EXPECT_NE(r.err.find("hash: nosuch: not found"), std::string::npos) << r.err;
+}
+
+TEST_F(UtilityHash, BuiltinsFunctionsAndPathsAreNotRememberedAndNotErrors) {
+	const outcome r = run("f() { :; }; hash echo f /bin/sh; echo $?; hash");
+	EXPECT_EQ(r.out, "0\nhash: hash table empty\n");
+}
+
+TEST_F(UtilityHash, DashRAndDashDForget) {
+	const outcome r = run("cat </dev/null; sed q </dev/null; hash -d cat; hash -t cat; echo $?; "
+	                      "hash -r; hash; hash -d sed; echo $?");
+	EXPECT_EQ(r.out, "1\nhash: hash table empty\n1\n");
+}
+
+TEST_F(UtilityHash, DashPAssignsAPathThatTheSearchThenUses) {
+	const outcome r = run("hash -p \"$(command -v cat)\" mycat; echo through | mycat; "
+	                      "hash -l | grep -c 'hash -p /.* mycat'");
+	EXPECT_EQ(r.out, "through\n1\n");
+}
+
+TEST_F(UtilityHash, ChangingPathEmptiesTheTable) {
+	const outcome r = run("cat </dev/null; PATH=\"/nonexistent:$PATH\"; hash");
+	EXPECT_EQ(r.out, "hash: hash table empty\n");
+}
+
+TEST_F(UtilityHash, APrefixPathAssignmentIsNotAnsweredFromTheTable) {
+	const outcome r = run("cat </dev/null; PATH=/nonexistent cat </dev/null; echo $?");
+	EXPECT_EQ(r.out, "127\n");
+}
+
+// The table is a hint: a remembered file that has gone falls back to the
+// search, which finds where it went (bash's `checkhash`, always on).
+TEST_F(UtilityHash, ARememberedFileThatMovedIsFoundWhereItWent) {
+	tool(scratch.file("a"), "tool", "found");
+	::mkdir(scratch.file("b").c_str(), 0755);
+	const outcome r = run("PATH=\"$PWD/a:$PWD/b:$PATH\"; tool; mv a/tool b/tool; tool; "
+	                      "hash -t tool");
+	EXPECT_EQ(r.out, "found\nfound\n" + scratch.file("a") + "/tool\n");
+}
+
+// Every hashing shell's answer: a command installed EARLIER in PATH is not seen
+// until `hash -r`.
+TEST_F(UtilityHash, ShadowingIsSeenAfterDashR) {
+	tool(scratch.file("late"), "tool", "late");
+	::mkdir(scratch.file("early").c_str(), 0755);
+	const outcome r = run("PATH=\"$PWD/early:$PWD/late:$PATH\"; tool; "
+	                      "printf '#!/bin/sh\\necho early\\n' > early/tool; chmod +x early/tool; "
+	                      "tool; hash -r; tool");
+	EXPECT_EQ(r.out, "late\nlate\nearly\n");
+}
+
+TEST_F(UtilityHash, ARelativePathElementIsNeverRemembered) {
+	tool(scratch.file("bin"), "tool", "relative");
+	const outcome r = run("PATH=\"bin:$PATH\"; tool; hash");
+	EXPECT_EQ(r.out, "relative\nhash: hash table empty\n");
+}
+
+// --- fc, non-interactive --------------------------------------------------
+
+// No history outside an interactive shell, and bash's answers to that.
+TEST_F(UtilityFc, WithNoHistoryListingAndEditingDoNothing) {
+	const outcome r = run("fc -l; echo $?; fc -e true; echo $?; fc; echo $?");
+	EXPECT_EQ(r.out, "0\n0\n0\n");
+	EXPECT_TRUE(r.err.empty()) << r.err;
+}
+
+TEST_F(UtilityFc, WithNoHistoryDashSFindsNoCommand) {
+	const outcome r = run("fc -s; echo $?; fc -s a=b; echo $?");
+	EXPECT_EQ(r.out, "1\n1\n");
+	EXPECT_NE(r.err.find("fc: no command found"), std::string::npos) << r.err;
+}
+
+TEST_F(UtilityFc, AnUnknownOptionIsAUsageError) {
+	const outcome r = run("fc -x; echo $?");
+	EXPECT_EQ(r.out, "2\n");
+}
+
+} // namespace
