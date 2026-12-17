@@ -829,6 +829,17 @@ TEST_F(ExpanderTest, CommandSubstitutionStripsTrailingNewlines) {
 	EXPECT_EQ(expand("echo $(x)", &runner), (std::vector<std::string>{"echo", "out"}));
 }
 
+TEST_F(ExpanderTest, CommandSubstitutionDropsNulBytes) {
+	// #273 B-17: `x=$(printf 'a\0b')` kept the NUL, so ${#x} was 3 and every C
+	// string the value later became stopped at `a`. bash and dash drop it: `ab`.
+	FakeRunner runner;
+	runner.reply = std::string("a\0b\0\n", 5);
+	EXPECT_EQ(expand("echo $(x)", &runner), (std::vector<std::string>{"echo", "ab"}));
+	EXPECT_EQ(expand("echo \"$(x)\"", &runner), (std::vector<std::string>{"echo", "ab"}));
+	runner.reply = std::string("\0\0", 2);
+	EXPECT_EQ(expand("echo \"$(x)\"", &runner), (std::vector<std::string>{"echo", ""}));
+}
+
 TEST_F(ExpanderTest, CommandSubstitutionWithoutARunnerIsRefusedNotExecuted) {
 	// Completion's mode. Expanding `$(...)` merely to offer a suggestion would run
 	// arbitrary commands as a side effect of typing. With no runner supplied there

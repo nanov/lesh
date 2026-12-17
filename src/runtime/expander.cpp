@@ -1859,6 +1859,19 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 
 					case substitution_result::ok: {
 						std::string_view result{captured.data(), captured.size()};
+						// A NUL cannot live in a value that becomes a C string, and keeping
+						// it truncated `$(printf 'a\0b')` to `a` downstream. bash and dash
+						// drop the byte and keep the rest (#273 B-17), before the newline
+						// strip, so `a\n\0` loses its newline too. Compacted in place: the
+						// capture is this frame's own.
+						if (std::memchr(result.data(), '\0', result.size()) != nullptr) {
+							char* const bytes = captured.data();
+							size_t kept = 0;
+							for (size_t at = 0; at < result.size(); ++at)
+								if (bytes[at] != '\0')
+									bytes[kept++] = bytes[at];
+							result = std::string_view{bytes, kept};
+						}
 						// POSIX: trailing newlines are removed from the result.
 						while (!result.empty() && result.back() == '\n')
 							result.remove_suffix(1);
