@@ -406,6 +406,21 @@ TEST_F(ExpanderTest, AHereDocumentBodyKeepsItsQuotes) {
 	EXPECT_EQ(value("\\$ \\\\ \\\" \\z", value_context::here_document_body), "$ \\ \\\" \\z");
 }
 
+TEST_F(ExpanderTest, QuotesInsideABraceArgumentInAHereDocumentAreQuotes) {
+	// #273: the body's "`\"` is a byte" rule reached INTO `${u-"d"}`, which printed
+	// `"d"`. bash and dash read a brace argument there as they would inside double
+	// quotes: `d`, `'d'` kept, `\"q\"` as `"q"`.
+	params.vars["v"] = "val";
+	const auto body = value_context::here_document_body;
+	EXPECT_EQ(value("${u-\"d\"}", body), "d");
+	EXPECT_EQ(value("${u-'d'}", body), "'d'");
+	EXPECT_EQ(value("${u-\"$v\"}", body), "val");
+	EXPECT_EQ(value("${v+\"x y\"}", body), "x y");
+	EXPECT_EQ(value("${u:-\"a\\$b\"}", body), "a$b");
+	EXPECT_EQ(value("${u-\\\"q\\\"}", body), "\"q\"");
+	EXPECT_EQ(value("\"${u-d}\"", body), "\"d\"") << "the body's own quotes are still bytes";
+}
+
 TEST_F(ExpanderTest, AnUnquotedDollarAtInAValueJoinsRatherThanLosingEveryFieldButTheLast) {
 	// `x=$@` assigned `c` for `set a b c`: the branch produced a field list into an
 	// array the value path discards. dash joins on IFS, and so does `x="$@"`.

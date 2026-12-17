@@ -670,8 +670,13 @@ std::string_view expander::unescape_backquotes(std::string_view code,
 // The same context, marked as the interior of a `${...}`. Named rather than
 // written out at each of the four argument sites, because forgetting it at one of
 // them is a difference nobody would see until a `}` came out with a backslash.
+//
+// A here-document body's rule that `"` is a byte stops at the brace: inside
+// `${u-"d"}` bash and dash read the quotes as they would in `"${u-"d"}"` (#273).
 expander::expand_context expander::brace_ctx(expand_context ctx) noexcept {
 	ctx.in_braces = true;
+	if (ctx.mode == lex_mode::here_doc_body)
+		ctx.mode = lex_mode::double_quote_interior;
 	return ctx;
 }
 
@@ -1558,9 +1563,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					// 'backslashes/quotes in substitution of expansion' cases.
 					case param_op::use_default:
 						if (absent) {
-							expand_context arg = ctx;
+							expand_context arg = brace_ctx(ctx);
 							arg.substituted = true;
-							arg.in_braces = true;
 							const expansion_status inner = expand_text(p.argument, arg, out);
 							if (inner != expansion_status::ok)
 								status = inner;
@@ -1622,9 +1626,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 
 					case param_op::use_alternate:
 						if (!absent) {
-							expand_context arg = ctx;
+							expand_context arg = brace_ctx(ctx);
 							arg.substituted = true;
-							arg.in_braces = true;
 							const expansion_status inner = expand_text(p.argument, arg, out);
 							if (inner != expansion_status::ok)
 								status = inner;
