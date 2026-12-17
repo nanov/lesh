@@ -608,6 +608,22 @@ scratch — and the normalization itself allocates nothing in the steady state
 (#168 Phase B): its sweep buffers are held, not built, and a copy of them starts
 empty so a copied **state** compares and costs the same as the original.
 
+**Overlay** _[lesh]_:
+A framed box of up to eight rows, emitted by a reactor through
+`lesh_emit_overlay` and drawn under (or, with no room there, above) a buffer
+position. It is a **decoration** on the emitting reactor's layer, one per
+request, and one on screen at a time: the most recently registered reactor
+with a non-empty overlay wins. Unlike a span it does NOT survive edits - it is
+shown only while the buffer generation and the cursor are the ones it was
+computed for, so any edit or cursor move its reactor does not answer hides it.
+Esc (`dismiss_overlay`, `lesh_overlay_dismiss`) hides it until the buffer
+changes. It never takes a key: Enter and Tab do what they would without it,
+and the host takes it off the screen before an accepted line runs. The
+`overlay` theme slot is its default pen; `lesh_logo` (`src/ui/reactors.cpp`)
+is the sample producer.
+_Avoid_: popup, tooltip, a second pager - the pager takes input, the overlay
+never does.
+
 **Host** _[lesh]_:
 Whatever drives the editor — `src/ui/` in the shell, a fake in a test. It owns
 the loop, the terminal, the timers, the reactor fibers and the shell handoff; it owns
