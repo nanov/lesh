@@ -2008,6 +2008,35 @@ TEST(UiPtyExecution, EveryForkLaneRunsFromTheInteractiveShellInBothModes) {
 	}
 }
 
+TEST(UiPtyExecution, APipeWithNothingAfterItAsksForMoreInBothModes) {
+	// #272 B-7: `echo a |` and Enter ran `echo a` and came back with a fresh
+	// prompt. bash, zsh and dash all answer it with PS2, because the pipeline is
+	// not finished - and the line the user then types is its right-hand side.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{"PS1='lesh-test>'\nPS2='more>'\n"};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type("echo pipe-$((1 + 1)) |\r");
+		ASSERT_TRUE(shell.wait_for("more>"))
+			<< mode_name(execution) << ": no continuation; saw: " << shell.seen();
+		shell.type("tr i I\r");
+		EXPECT_TRUE(shell.wait_for("pIpe-2"))
+			<< mode_name(execution) << ": the two lines are one pipeline; saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for(kPrompt, 2))
+			<< mode_name(execution) << ": no prompt after it; saw: " << shell.seen();
+
+		// And `&&` the same way.
+		shell.type("true &&\r");
+		ASSERT_TRUE(shell.wait_for("more>", 2))
+			<< mode_name(execution) << ": no continuation after &&; saw: " << shell.seen();
+		shell.type("echo and-$((1 + 1))\r");
+		EXPECT_TRUE(shell.wait_for("and-2"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 TEST(UiPtyExecution, ControlCAtThePromptYields130InBothModes) {
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};
