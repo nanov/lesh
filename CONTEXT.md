@@ -1181,7 +1181,7 @@ _Avoid_: "the rc" for init.lua; the rc is the shell file.
 **Bytecode cache** _[lesh]_:
 `${XDG_CACHE_HOME:-~/.cache}/lesh/luac/`: one entry per chunk, a header (LuaJIT
 build id, source size, source mtime in seconds and nanoseconds, source path)
-followed by stripped bytecode. A hit skips the parser, and any mismatch is a
+followed by bytecode with its line info. A hit skips the parser, and any mismatch is a
 miss. Written by temp file and rename. A cache directory that cannot be written
 means the chunk runs uncached, silently. `require`'s entries are keyed by
 module name and record what the name resolved to.

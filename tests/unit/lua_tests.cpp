@@ -115,16 +115,26 @@ TEST_F(LuaRuntime, ARuntimeErrorIsReportedAndTheStateLivesOn) {
 	EXPECT_EQ(var("after"), "2");
 }
 
-TEST_F(LuaRuntime, ARuntimeErrorFromCachedBytecodeStillNamesTheFile) {
-	// The cache stores STRIPPED bytecode (#258), which carries no line numbers,
-	// so the second start's message cannot say line 2. It still says which
-	// file, and it is still one line (ADR-0012 records the trade).
+TEST_F(LuaRuntime, ARuntimeErrorFromCachedBytecodeKeepsItsLineNumber) {
+	// The cache keeps debug info (#258 decision 2), so the second start - a hit -
+	// reports the same line as the first, which parsed. A module's too.
+	write(module("m.lua"), "local t = {}\n\nreturn t.missing.field\n");
 	write(init(), "local x = 1\nerror('boom')\n");
 	std::string error;
 	EXPECT_FALSE(run_init(&error));
 	EXPECT_EQ(error, "init.lua:2: boom");
+	const uint64_t parses = cache::stats().parses;
 	EXPECT_FALSE(run_init(&error));
-	EXPECT_EQ(error, "init.lua: boom");
+	EXPECT_EQ(cache::stats().parses, parses) << "the second start was not a hit";
+	EXPECT_EQ(error, "init.lua:2: boom");
+
+	write(init(), "require('m')\n");
+	EXPECT_FALSE(run_init(&error));
+	EXPECT_EQ(error.rfind("lua/m.lua:3:", 0), 0u) << error;
+	const uint64_t warm = cache::stats().parses;
+	EXPECT_FALSE(run_init(&error));
+	EXPECT_EQ(cache::stats().parses, warm);
+	EXPECT_EQ(error.rfind("lua/m.lua:3:", 0), 0u) << error;
 }
 
 TEST_F(LuaRuntime, ANonStringErrorStillReportsSomething) {

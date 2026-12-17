@@ -2,12 +2,13 @@
 
 // The bytecode cache (#258, ADR-0006, ADR-0012): Neovim's `vim.loader` model.
 //
-// A chunk's source is parsed once; its STRIPPED bytecode is written to
+// A chunk's source is parsed once; its bytecode, WITH its debug info (line
+// numbers for error messages), is written to
 // `<cache>/<encoded key>` behind a header, and every later load whose header
 // still matches skips the parser entirely. The header is:
 //
 //   lesh-luac 1\n
-//   <LuaJIT build id>\n          version + GC64 + strip; bytecode from another
+//   <LuaJIT build id>\n          version + GC64 + debug info; bytecode from another
 //                                build is unloadable, so it is a miss
 //   <size> <mtime sec> <mtime nsec>\n   of the source, as `fstat` saw it when
 //                                       it was read

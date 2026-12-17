@@ -69,8 +69,9 @@ anyway.
 
 **Bytecode cache.** `${XDG_CACHE_HOME:-~/.cache}/lesh/luac/<percent-encoded key>`,
 which is Neovim's `vim.loader` model. Each entry is a text header and then
-**stripped** bytecode. The header holds a format line, the LuaJIT build id
-(`LUAJIT_VERSION`, GC64 or not, stripped), the source's size and mtime
+bytecode **with its debug info** (`lua_dump`, not stripped), as Neovim keeps it.
+The header holds a format line, the LuaJIT build id
+(`LUAJIT_VERSION`, GC64 or not, debug info kept), the source's size and mtime
 (seconds and nanoseconds, from the `fstat` of the bytes that were parsed), and
 the source path. Any mismatch is a miss: one parse and one rewrite. Writes go to
 a `mkstemp` file in the same directory followed by `rename`. If the cache
@@ -105,14 +106,13 @@ the caller's line.
 - **ADR-0006's ".leshrc stays shell" becomes ".leshrc stays, init.lua joins".**
   Nothing about the shell rc changes, and a user who never writes init.lua never
   pays for Lua.
-- **A cached chunk has no line numbers.** Stripped bytecode carries no line
-  info, so a *runtime* error raised from a cached init.lua or module reads
-  `lesh: init.lua: msg` (LuaJIT's `init.lua:0:` is rewritten, because line 0
-  would be a lie). A syntax error always has its line, because it is never
-  cached, and the first run after any edit parses, so it has line numbers too.
-  Keeping debug info would cost a somewhat larger entry and almost no load
-  time. That is a one-constant change (`kStrip` in `src/lua/cache.cpp`) if
-  line numbers in cached errors turn out to matter more than the strip.
+- **Cached bytecode keeps its line numbers** (#258 decision 2, which reversed
+  the ticket's first call, "stripped"). Stripped bytecode has no line info, so
+  a runtime error from a cached init.lua would have read `init.lua:0: msg` on
+  every start after the first. Keeping it costs a larger entry and no
+  measurable start time (see #258 for the numbers). The switch is `kStrip` in
+  `src/lua/cache.cpp`, and the build id carries it, so flipping it
+  invalidates every entry.
 - **No content hash.** As in Neovim, a source rewritten within the same
   nanosecond at the same size would be served stale. Neovim has shipped that
   rule without complaint.

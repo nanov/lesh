@@ -12,9 +12,8 @@
 //
 // EVERY ENTRY IS A PROTECTED CALL. An error - a syntax error, a runtime error,
 // an error raised by a binding - prints ONE line, `lesh: <file>:<line>: <msg>`,
-// to stderr and returns; it never ends the shell. (A chunk loaded from the
-// cache is stripped bytecode, so a RUNTIME error raised in it has no line
-// number to give; ADR-0012 records that trade.)
+// to stderr and returns; it never ends the shell. A chunk loaded from the
+// cache keeps its line info, so a cached start reports the same line.
 //
 // ON THE HOST STACK. init.lua runs where the rc runs, from `session::run`
 // before the loop starts, and `lesh.cmd` re-enters the session's executor

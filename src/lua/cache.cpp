@@ -23,9 +23,10 @@ namespace lesh::lua::cache {
 
 namespace {
 
-// Stripped, as #258 decided: no line info, no local names. See ADR-0012 for
-// what that costs a runtime error's message.
-constexpr bool kStrip = true;
+// NOT stripped (#258, decision 2): the line info stays, so a runtime error
+// raised from a cached chunk still says `init.lua:N:`. Stripping would save
+// a few kilobytes per entry and nothing measurable at load; ADR-0012.
+constexpr bool kStrip = false;
 
 struct stamp {
 	uint64_t size = 0;

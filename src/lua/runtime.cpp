@@ -49,6 +49,20 @@ int search_module(lua_State* L) {
 	return 1;
 }
 
+// Whether `message` starts `<name>:<digits>:`, the shape LuaJIT gives a
+// positioned error. The name runs to the first colon and holds no space.
+bool has_position(std::string_view message) {
+	const size_t colon = message.find(':');
+	if (colon == 0 || colon == std::string_view::npos
+	    || message.substr(0, colon).find(' ') != std::string_view::npos)
+		return false;
+	size_t at = colon + 1;
+	const size_t digits_from = at;
+	while (at < message.size() && message[at] >= '0' && message[at] <= '9')
+		++at;
+	return at > digits_from && at < message.size() && message[at] == ':';
+}
+
 std::string message_of(lua_State* L) {
 	if (const char* s = lua_tostring(L, -1); s != nullptr)
 		return s;
@@ -121,14 +135,11 @@ bool runtime::call_loaded(int load_status, std::string_view chunkname) {
 	}
 	_last_error = message_of(L);
 	lua_pop(L, 1);
-	// A runtime error raised from stripped bytecode has no line to give, and
-	// LuaJIT says `file:0:` for it; a line 0 is a lie, so it goes. One raised
-	// with no position at all gets the file name, rather than a bare message.
-	if (const size_t zero = _last_error.find(":0: ");
-	    zero != std::string::npos && _last_error.find(' ') > zero)
-		_last_error.erase(zero, 2);
-	const std::string prefix = std::string{chunkname} + ":";
-	if (_last_error.compare(0, prefix.size(), prefix) != 0)
+	// An error raised with no position at all (`error(msg, 0)`, a non-string
+	// error object) gets the file name, rather than a bare message.
+	// A message that already starts with a `file:line:` position - this chunk's
+	// or a module's it called - is left alone.
+	if (!has_position(_last_error))
 		_last_error = std::string{chunkname} + ": " + _last_error;
 	if (_report) {
 		std::fprintf(stderr, "lesh: %s\n", _last_error.c_str());
