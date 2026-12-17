@@ -513,7 +513,7 @@ branch — and those are the host's to know, so `ui::prompt::engine` lives besid
 the session that owns them. leshper takes the rendered BYTES and a pen
 (`loop_options::prompt` and `.continuation`) and nothing more. A surface (`left`,
 `continuation`) is a list of placements, each a literal, a style or a **module**;
-modules are singletons with free placement, and the seven built-in ones are pure
+modules are singletons with free placement, and the eight built-in ones are pure
 functions of the facts struct while `git` is **leshnici**'s. Configuration is the
 `prompt` builtin's template language, or the `lesh_prompt_*` verbs across
 `ui/prompt/abi.h`, which resolve the engine through an opaque slot on the
@@ -1298,6 +1298,64 @@ the result through the internal `lua_resume` action. Each run is timed, and one
 that holds the line past `LESH_KEY_BLOCK_WARN_MS` warns once.
 _Avoid_: "async binding"; the binding is ordinary code that may suspend once
 per `lesh.run`.
+
+**Hook** _[lesh]_:
+A function the session calls at a shell event (#260): `preexec` before an
+accepted line runs, `precmd` before each prompt (the first one too), `chpwd`
+when a line moved the working directory, `exit` before the shell tears down. A
+Lua hook is a `lesh_hook_add` subscription made by `lesh.on`; a **hook
+function** is a shell function of the same name (`precmd() { ...; }`), zsh's
+form, which runs first. With nothing subscribed and no function defined, an
+event site costs one flag check. A Lua hook owns one event table, refreshed in
+place for each call; its first error is printed and later ones are counted.
+_Avoid_: "callback" for a hook; a hook is the subscription, not the function.
+
+**Command lane** _[lesh]_:
+Where commands run: the execution fiber in the default mode, the host's own
+stack with `LESH_EXECUTION=inline`. Hooks and **Lua builtins** run on it, so
+waiting there (`lesh.run`, a hook function's command) holds the line the way a
+command does and nothing else.
+_Avoid_: "background" for it; the lane is the foreground.
+
+**Lua builtin** _[lesh]_:
+A builtin whose body is a Lua function, registered with `lesh.builtin` (#260)
+through `lesh_builtin_register`. It is a row in the extension table that
+**leshnici**'s builtins sit in, ahead of a shipped row of the same name, so it
+is visible only where those are (`set -o leshnici`, on in interactive shells).
+One C trampoline serves every one, dispatching on `argv[0]`. A core builtin's
+name is refused. Its output is written to the builtin's file descriptors and
+flushed before it returns, so it works in pipelines and `$( )`.
+
+**Prompt module (Lua)** _[lesh]_:
+A prompt **module** whose render is a Lua function, registered with
+`lesh.prompt.module` (#260). It is called at most once per render (the
+per-render memo), receives `{ status, arg }`, and may not fork or wait:
+`lesh.run` and `lesh.cmd` raise inside one. Its first error is printed, and
+an erroring module renders empty.
+
+**Style value** _[lesh]_:
+One integer naming a style (#260): an interned id for a foreground colour, a
+background colour and attribute bits. `lesh.styles` (`S`) holds the sixteen
+named colours, `S.fg(n)`, `S.hex(rgb)`, `S.bg(style)` and the attributes;
+`S(...)` merges its arguments (a later colour wins, attributes OR) and interns
+the result. An id rather than packed bits because the parts need 57 bits and a
+Lua number holds 53. A style string (`"cyan.bold"`) is parsed once into the
+same id.
+
+**Typed prompt** _[lesh]_:
+A prompt built from values (#260): `lesh.prompt(...)` takes segments as
+varargs (`P.path(style)`, `P.char(normal, root, style)`, `P.group(...)`, a Lua
+module's constructor, a string as plain text) and returns one value;
+`lesh.prompt.set(main[, continuation])` hands both to the engine in one crossing
+(`lesh_prompt_set_surfaces`), which compiles them through the same builder a
+template reaches, without writing or parsing a template string. A string passed
+to `set` is a template, compiled once.
+
+**`char` module** _[lesh]_:
+The built-in prompt module for the prompt character (#260): its normal text, or
+its root text when the effective uid is 0. The engine reads `geteuid()` once,
+when it is built. In a template the type slot holds both texts,
+`{char:blue.bold:» #}`.
 
 **The floor** _[lesh]_:
 The POSIX language lesh conforms to. Contrasted with **the curated layer**, the

@@ -36,8 +36,8 @@ digits and underscores.
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `lesh.cmd` | `lesh.cmd(source) -> status` | command | raises on a non-string `source`. A failing command is not an error: its status is returned and set as `$?`. Counts against the 500-deep nesting limit `eval` and `.` share. | available |
-| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259) |
+| `lesh.cmd` | `lesh.cmd(source) -> status` | command | raises on a non-string `source`, and inside a prompt module. A failing command is not an error: its status is returned and set as `$?`. Counts against the 500-deep nesting limit `eval` and `.` share. | available |
+| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260) |
 | `lesh.run` | `lesh.run(argv[, opts]) -> result` or `nil, err` | config waits; from a key binding it suspends the binding and the line stays live | raises for a non-list `argv`, an empty one, a non-string element, or an option of the wrong type; an unknown option warns with did-you-mean. `nil, err` only when the program could not start. A non-zero exit is a result with `ok = false`. | available |
 | `lesh.lazy` | `lesh.lazy{ module = name, keys = {...}, commands = {...}, events = {...} }` | config | raises on a bad spec, or when called after config time (config-only) | no ticket |
 | `lesh.reload` | `lesh.reload() -> true` or `nil, err` | config | `nil, err` when the new config failed; the previous config stays in force. Raises when called while a config is loading. | no ticket |
@@ -289,7 +289,7 @@ cannot split a character.
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `set` | `lesh.theme.set(slot, style)` | config | raises for a style the style grammar rejects (it accepts `"cyan.bold"`, `"#89dceb"`, `"#fff+#333"`) | available |
+| `set` | `lesh.theme.set(slot, style)` | config | raises for a style the style grammar rejects (it accepts `"cyan.bold"`, `"#89dceb"`, `"#fff+#333"`) or a number that is not a `lesh.styles` value | available; style values since #260 |
 | table form | `lesh.theme.set{ [slot] = style, ... }` | config, one crossing | raises before anything applies | available |
 
 Slots are the theme's names: `command.unknown`, `keyword`, `string.double`,
@@ -302,8 +302,8 @@ does the same without the style check.
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `on` | `lesh.on(event, fn) -> handle` | config to subscribe; `fn` runs at the event's class | raises for an unknown event name or a non-function | #260 |
-| `:off` | `handle:off()` | config | none; a second `off` is a no-op | #260 |
+| `on` | `lesh.on(event, fn) -> handle` | config to subscribe; `fn` runs at the event's class | raises for an unknown event name (with did-you-mean) or a non-function | available |
+| `:off` | `handle:off()` | config | none; a second `off` is a no-op | available |
 | `list` | `lesh.hooks.list() -> { { event, file, line, errors }, ... }` | config | none | no ticket |
 
 | Event | When | Class | Event table |
@@ -313,29 +313,88 @@ does the same without the style check.
 | `chpwd` | after the working directory changes | command | `{ old, new }` |
 | `exit` | before the shell tears down | command | `{ status }` |
 
-The event-table fields are this guide's proposal; #260 confirms them. The same
-events exist as shell functions (`precmd() { ...; }`) from #260. A handler that
-errors is reported once; later errors are counted in `lesh.hooks.list()`.
+Each handler gets one event table, made when it subscribes and refreshed in
+place for every call, so keep a field's value rather than the table. Handlers
+run in the order they subscribed, on the command lane: the execution fiber by
+default, the host's stack with `LESH_EXECUTION=inline`. `lesh.run` in a handler
+waits there, as a command would. `precmd` also runs before the first prompt,
+with status 0 and no time; `chpwd` fires once per line that moved the directory,
+not for the one the shell starts in.
+
+The same events, except `exit`, exist as shell functions: `preexec` (with the
+line as `$1`), `precmd` and `chpwd`, zsh's names. A defined function runs before
+the Lua handlers, and `$?` is restored after it. For `exit`, use `trap ... EXIT`.
+
+A handler that errors is reported once; later errors are counted, and it stays
+subscribed. `lesh.hooks.list()` will show the counts.
 
 ## `lesh.builtin`
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `builtin` | `lesh.builtin(name, fn(argv) -> status)` | config to register; `fn` is command | raises for a name that collides with a core builtin or a non-function | #260 |
+| `builtin` | `lesh.builtin(name, fn(argv) -> status)` | config to register; `fn` is command | raises for a name that collides with a core builtin, a name that cannot be a command word, or a non-function | available |
 
-Interactive shells only. `argv[1]` is the builtin's name. Output goes through
-the builtin's file descriptors, so it works in pipelines and `$( )`. In a
+Interactive shells only: a Lua builtin sits in the table leshnici's builtins
+use, which `set -o leshnici` turns on (on by default in an interactive shell).
+Registering a name leshnici ships replaces that one. Registering a name twice
+replaces the function. `argv[1]` is the builtin's name. The status is the
+number returned; `nil` or `true` is 0 and `false` is 1. An error is printed
+each time, with status 1. Output from `print` and `io.write` goes through the
+builtin's file descriptors and is flushed before it returns, so it works in
+redirections, pipelines and `$( )`. In a
 pipeline stage or `$( )` the builtin runs in a forked child, and what it changes
 in Lua does not reach the parent.
+
+## `lesh.styles` — style values
+
+| Name | Signature | Cost | Errors | Status |
+|---|---|---|---|---|
+| named colours | `S.black` … `S.white`, `S.bright_black` … `S.bright_white` | config | an unknown name warns with did-you-mean and is nil | available |
+| attributes | `S.bold`, `S.dim`, `S.italic`, `S.underline`, `S.undercurl`, `S.strikethrough`, `S.reverse`; `S.none` | config | as above | available |
+| `fg` | `S.fg(n) -> style`, palette entry 0-255 | config | raises outside 0-255 | available |
+| `hex` | `S.hex(0xRRGGBB) -> style` | config | raises outside 0-0xFFFFFF | available |
+| `bg` | `S.bg(style) -> style`, that style's foreground as a background | config | raises for a non-style | available |
+| combine | `S(...) -> style` | config; no allocation once the style exists | raises for an argument that is not a style or a style string | available |
+
+A style is an integer: an interned id, because its parts (two colours and
+seven attributes) need more bits than a Lua number holds exactly. In `S(...)` a
+later colour wins and attributes OR. Wherever a style is taken, a style string
+(`"cyan.bold"`, `"#89dceb"`, `"1+blue"`) works too and is parsed once.
 
 ## `lesh.prompt`
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `module` | `lesh.prompt.module(name, fn(ctx) -> string)` | config to register; `fn` is prompt | raises for a bad name. An error inside `fn` is reported once and the module renders empty. | #260 |
+| compose | `lesh.prompt(seg, ...) -> prompt` | config; one table | raises for an argument that is not a segment or a string | available |
+| `set` | `lesh.prompt.set(main[, continuation]) -> true` or `nil, err` | config, one crossing | raises for a bad segment (unknown module, refused type) or template, and nothing applies; `nil, err` with no line editor | available |
+| `module` | `lesh.prompt.module(name, fn(ctx) -> string) -> constructor` | config to register; `fn` is prompt | raises for a bad name or a non-function. An error inside `fn` is reported once and the module renders empty. | available |
+| `path`, `git`, `status`, `duration`, `jobs`, `time`, `mode` | `P.path([style][, opts]) -> segment` | config | an unknown module raises at `set` | available |
+| `env` | `P.env(name[, style][, opts])` | config | raises for a bad name | available |
+| `char` | `P.char([normal][, root][, style])`; `»` and `#` by default | config | raises for a text with a blank | available |
+| `literal` | `P.literal(text[, style])` | config | raises for empty text | available |
+| `text` | `P.text(text)`, or a bare string inside `P(...)` | config | raises for empty text | available |
+| `group` | `P.group(seg, ...)`: shown only when a module inside it renders | config | as compose | available |
 
-The module's result is cached for the render, like the git module's. It cannot
-wait: no fork, no blocking I/O. Use a job and a variable for slow data.
+`opts` is `{ type = string, prefix = string, postfix = string }`: the template
+language's slots (`P.path(nil, { type = "short" })` is `{path::short}`). A string
+passed to `set` instead of a prompt value is a template in the `prompt`
+builtin's language, compiled once. A surface left out of `set` keeps what it
+had; `main` and `continuation` apply together or not at all.
+
+```lua
+local P, S = lesh.prompt, lesh.styles
+P.set(
+  P(P.path(S(S.cyan, S.bold)),
+    P.group(" ", P.literal("\u{e0a0}", S(S.magenta, S.bold)), " ", P.git(S(S.magenta, S.bold))),
+    " ", P.char("»", "#", S(S.blue, S.bold)), " "),
+  P(P.literal("\\", S.red), " "))
+```
+
+A Lua module's `ctx` is `{ status, arg }`: `$?`, and the module's type slot. It
+is the same table on every call. The module runs at most once per render (the
+render's memo) and must not wait: `lesh.run` and `lesh.cmd` raise inside it.
+Returning `nil` or `""` hides it, as an empty module in a group hides the group.
+Use a job and a variable for slow data.
 
 ## Async: `lesh.timer`, `lesh.job`, `lesh.sleep`
 
