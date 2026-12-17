@@ -330,6 +330,19 @@ struct resolution {
 // character, and Ctrl-A already IS one - U+0001 - which is below the floor.
 [[nodiscard]] bool is_self_inserting(const key_event& key) noexcept;
 
+// The key as a LEGACY terminal would have reported it (#278): Alt kept, because
+// the ESC prefix spells it, and every modifier the legacy encoding had no room
+// for dropped. Ctrl-Shift-G (U+0007 with `shift`) is Ctrl-G; Ctrl-I (U+0009
+// with `ctrl`) is Tab; Shift-Enter is Enter; Ctrl-1 is `1`. A named key is
+// itself - its CSI form already carried modifiers.
+//
+// Under the kitty keyboard protocol the decoder hands the editor a chord the
+// legacy encoding would have folded; when nothing is bound to the chord itself,
+// `handle_key` resolves this instead, so every binding written against legacy
+// bytes keeps working and a binding for the chord - #259's - wins when there is
+// one. For every key a legacy terminal can produce this is the identity.
+[[nodiscard]] key_event legacy_spelling(const key_event& key) noexcept;
+
 // F-40: the indicator the topmost keymap declaring one asks for, empty when
 // none does. VISUAL shows while pushed; the pager, declaring none, hides
 // nothing.

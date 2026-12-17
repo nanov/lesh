@@ -157,8 +157,8 @@ struct csi_parameters {
 	unsigned second = 0;
 	bool has_first = false;
 	// A `<`, `=`, `>` or `?` marker: a private-mode string or a device report.
-	// #97 forbids startup queries, so nothing here ever asked for one, and an
-	// unsolicited report is consumed and dropped rather than typed into the line.
+	// A report is consumed and dropped rather than typed into the line; the two
+	// answers to #278's keyboard query are also noted (`note_report`).
 	bool private_use = false;
 };
 
@@ -307,6 +307,207 @@ constexpr std::optional<named_key> key_for_tilde(unsigned parameter) noexcept {
 	default:
 		return std::nullopt;
 	}
+}
+
+// ---------------------------------------------------------------------------
+// The kitty keyboard protocol (#278), above the floor and only when pushed.
+// ---------------------------------------------------------------------------
+
+// `CSI code[:shifted[:base]] [; modifiers[:event] [; text]] u`, reduced to the
+// fields read. Fixed-size: a key has at most three sub-parameters in each of the
+// two fields that matter, and the third field - the text, which only flag 16
+// asks for and the host never pushes - is not read at all.
+struct kitty_key {
+	char32_t code = 0;
+	char32_t shifted = 0;   // zero: not reported
+	char32_t base = 0;      // zero: not reported
+	unsigned modifiers = 0; // the bit-set, already one less than the wire's
+	unsigned event = 1;     // 1 press, 2 repeat, 3 release
+};
+
+// The kitty modifier bits. Shift, Alt and Ctrl are key_modifiers' three; Super,
+// Hyper and Meta have no field there, and a key carrying one is dropped rather
+// than typed as though it were plain; Caps Lock and Num Lock (64, 128) are
+// state, not modifiers, and are ignored.
+constexpr unsigned kitty_shift = 1;
+constexpr unsigned kitty_alt = 2;
+constexpr unsigned kitty_ctrl = 4;
+constexpr unsigned kitty_unrepresentable = 8 | 16 | 32;
+constexpr unsigned kitty_release = 3;
+
+kitty_key parse_kitty_key(std::string_view text) noexcept {
+	uint64_t values[2][3] = {};
+	const uint64_t limit = static_cast<uint64_t>(policy_for(numeric_site::csi_parameter).high);
+	size_t field = 0;
+	size_t sub = 0;
+	for (size_t i = 0; i < text.size() && field < 2;) {
+		const char raw = text[i];
+		if (raw == ';') {
+			++field;
+			sub = 0;
+			++i;
+		} else if (raw == ':') {
+			++sub;
+			++i;
+		} else if (raw >= '0' && raw <= '9') {
+			const digit_run run = scan_digits(text.substr(i), 10, limit);
+			if (sub < 3)
+				values[field][sub] = run.value;
+			i += run.consumed;
+		} else {
+			++i;
+		}
+	}
+	// Past U+10FFFF is not a codepoint; zero is what `kitty_key_event` drops.
+	const auto scalar = [](uint64_t value) noexcept {
+		return value > 0x10FFFF ? char32_t{0} : static_cast<char32_t>(value);
+	};
+	const auto small = [](uint64_t value) noexcept {
+		return static_cast<unsigned>(std::min<uint64_t>(value, 0xFFFF));
+	};
+	return kitty_key{
+	    .code = scalar(values[0][0]),
+	    .shifted = scalar(values[0][1]),
+	    .base = scalar(values[0][2]),
+	    .modifiers = values[1][0] > 1 ? small(values[1][0] - 1) : 0,
+	    .event = values[1][1] == 0 ? 1 : small(values[1][1]),
+	};
+}
+
+// The legacy control spelling of a Ctrl chord: what xterm sends for it with
+// modifyOtherKeys off, which is what every binding in the default tables was
+// written against. Ctrl-A is U+0001; Ctrl-Space and Ctrl-2 are NUL; Ctrl-3..7
+// are ESC..U+001F and Ctrl-8 is DEL, the VT220's digit row.
+constexpr std::optional<char32_t> control_spelling(char32_t key) noexcept {
+	if (key >= U'a' && key <= U'z')
+		return key - 0x60;
+	switch (key) {
+	case U' ':
+	case U'@':
+	case U'2':
+		return char32_t{0x00};
+	case U'[':
+	case U'\\':
+	case U']':
+	case U'^':
+	case U'_':
+		return key & 0x1F;
+	case U'3':
+	case U'4':
+	case U'5':
+	case U'6':
+	case U'7':
+		return 0x1B + (key - U'3');
+	case U'/':
+		return char32_t{0x1F};
+	case U'8':
+	case U'?':
+		return char32_t{0x7F};
+	default:
+		return std::nullopt;
+	}
+}
+
+// The control codes a KEY also sends on its own: Tab, Enter, Escape, Backspace.
+// A Ctrl chord that lands on one of them keeps its `ctrl`, so Ctrl-I is not Tab
+// and Ctrl-M is not Enter - the distinction the protocol exists for - and the
+// keymap's `legacy_spelling` folds it back to the key when nothing is bound to
+// the chord.
+constexpr bool is_key_control(char32_t code) noexcept {
+	return code == 0x09 || code == 0x0D || code == 0x1B || code == 0x7F;
+}
+
+// The keypad's private-use codes. Flag 1 reports every non-text keypad key in
+// this range; the navigation ones become the named keys the floor already has,
+// the text ones the characters they type, and the rest (KP_BEGIN) nothing.
+constexpr char32_t kitty_keypad_first = 57399; // KP_0
+constexpr char32_t kitty_keypad_digits_last = 57408; // KP_9
+constexpr char32_t kitty_keypad_text_last = 57416; // KP_SEPARATOR
+constexpr char32_t kitty_keypad_last = 57426;  // KP_DELETE
+
+constexpr std::optional<named_key> kitty_keypad_named(char32_t code) noexcept {
+	switch (code) {
+	case 57417:
+		return named_key::left;
+	case 57418:
+		return named_key::right;
+	case 57419:
+		return named_key::up;
+	case 57420:
+		return named_key::down;
+	case 57421:
+		return named_key::page_up;
+	case 57422:
+		return named_key::page_down;
+	case 57423:
+		return named_key::home;
+	case 57424:
+		return named_key::end;
+	case 57425:
+		return named_key::insert;
+	case 57426:
+		return named_key::delete_forward;
+	default:
+		return std::nullopt;
+	}
+}
+
+// KP_0..KP_9, then DECIMAL, DIVIDE, MULTIPLY, SUBTRACT, ADD, ENTER, EQUAL and
+// SEPARATOR: what each types.
+constexpr char32_t kitty_keypad_text(char32_t code) noexcept {
+	if (code <= kitty_keypad_digits_last)
+		return U'0' + (code - kitty_keypad_first);
+	constexpr char32_t rest[] = {U'.', U'/', U'*', U'-', U'+', 0x0D, U'=', U','};
+	return rest[code - kitty_keypad_digits_last - 1];
+}
+
+// One `CSI ... u` key in the codes the editor already speaks, or nothing.
+std::optional<key_event> kitty_key_event(const kitty_key& key) noexcept {
+	// A release is not a key press, and Super, Hyper and Meta have nowhere to go.
+	if (key.event == kitty_release || (key.modifiers & kitty_unrepresentable) != 0)
+		return std::nullopt;
+	bool shift = (key.modifiers & kitty_shift) != 0;
+	const bool alt = (key.modifiers & kitty_alt) != 0;
+	const bool ctrl = (key.modifiers & kitty_ctrl) != 0;
+
+	char32_t code = key.code;
+	if (code >= kitty_keypad_first && code <= kitty_keypad_last) {
+		if (code > kitty_keypad_text_last) {
+			const std::optional<named_key> named = kitty_keypad_named(code);
+			return key_event::of(*named, {.shift = shift, .alt = alt, .ctrl = ctrl});
+		}
+		code = kitty_keypad_text(code);
+	}
+	// Anything else in the private-use area - F13 and up, media keys, lone
+	// modifier keys, KP_BEGIN - the floor has no name for. Nor a surrogate or a
+	// zero.
+	if (code == 0 || (code >= 0xD800 && code <= 0xDFFF) || (code >= 0xE000 && code <= 0xF8FF))
+		return std::nullopt;
+
+	// Escape, Enter, Tab and Backspace are their own codes with whatever
+	// modifiers came with them. Unmodified, that is exactly the legacy byte.
+	if (is_key_control(code))
+		return key_event::of(code, {.shift = shift, .alt = alt, .ctrl = ctrl});
+
+	if (ctrl) {
+		// The base-layout key when the reported one is not ASCII: Ctrl-С on a
+		// Russian layout is Ctrl-C, which is what a legacy terminal sends.
+		const char32_t ascii = code < 0x80 || key.base == 0 ? code : key.base;
+		if (const std::optional<char32_t> control = control_spelling(ascii))
+			return key_event::of(*control, {.shift = shift, .alt = alt,
+			                                .ctrl = is_key_control(*control)});
+	}
+	// Shift is already in the shifted key when flag 4 reported one, and a letter
+	// with no report shifts itself. Either way Alt-Shift-. is `>` with `alt`, as
+	// `ESC >` decodes, and not `.` with two modifiers.
+	if (shift && key.shifted != 0) {
+		code = key.shifted;
+		shift = false;
+	} else if (shift && code >= U'a' && code <= U'z') {
+		code -= 0x20;
+		shift = false;
+	}
+	return key_event::of(code, {.shift = shift, .alt = alt, .ctrl = ctrl});
 }
 
 } // namespace
@@ -460,8 +661,20 @@ size_t input_decoder::consume_csi(std::string_view rest, std::vector<event>& out
 
 	const size_t consumed = at + 1;
 	const csi_parameters parameters = parse_parameters(rest.substr(2, parameters_end - 2));
-	if (parameters.private_use)
+	if (parameters.private_use) {
+		note_report(rest, final_byte);
 		return consumed;
+	}
+
+	if (final_byte == 'u') {
+		// The kitty keyboard protocol (#278). A legacy terminal never sends this
+		// form for a key, so it reaching here at all means the host pushed the
+		// protocol - and nothing below can disturb a legacy sequence.
+		if (const std::optional<key_event> key =
+		        kitty_key_event(parse_kitty_key(rest.substr(2, parameters_end - 2))))
+			out.push_back(*key);
+		return consumed;
+	}
 
 	if (final_byte == '~') {
 		if (parameters.first == paste_start_parameter) {
@@ -486,9 +699,20 @@ size_t input_decoder::consume_csi(std::string_view rest, std::vector<event>& out
 		return consumed;
 	}
 
-	// Above the floor - a mouse report, a kitty-protocol key, a status reply.
+	// Above the floor - a mouse report, a status reply.
 	// Consumed, so it cannot be mistaken for typing; never guessed at.
 	return consumed;
+}
+
+void input_decoder::note_report(std::string_view rest, unsigned char final_byte) noexcept {
+	// `?` straight after the `[`: the DEC private form both answers use. DA2's
+	// `CSI > ... c` is a different question, and nobody asked it.
+	if (byte_at(rest, 2) != '?')
+		return;
+	if (final_byte == 'u')
+		_reports |= terminal_report::keyboard_flags;
+	else if (final_byte == 'c')
+		_reports |= terminal_report::primary_attributes;
 }
 
 size_t input_decoder::consume_ss3(std::string_view rest, std::vector<event>& out) {

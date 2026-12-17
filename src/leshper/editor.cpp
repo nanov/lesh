@@ -293,8 +293,20 @@ void handle_key(state& current, const key_event& key,
 	std::string candidate = current.keymaps.pending;
 	encode_key(key, candidate);
 
-	const resolution what = resolve_keys(context.keymaps(), current.keymaps, candidate,
-	                                     is_self_inserting(key));
+	resolution what = resolve_keys(context.keymaps(), current.keymaps, candidate,
+	                               is_self_inserting(key));
+	// A CHORD NOTHING IS BOUND TO FALLS BACK TO ITS LEGACY SPELLING (#278): the
+	// kitty protocol tells Ctrl-I from Tab, and a table written against legacy
+	// bytes binds only Tab. Only on unbound, so a binding for the chord itself
+	// wins, and only when the spelling differs - never, for a legacy terminal.
+	if (what.what == resolution::kind::unbound) {
+		if (const key_event legacy = legacy_spelling(key); !(legacy == key)) {
+			candidate = current.keymaps.pending;
+			encode_key(legacy, candidate);
+			what = resolve_keys(context.keymaps(), current.keymaps, candidate,
+			                    is_self_inserting(legacy));
+		}
+	}
 	if (what.what == resolution::kind::hold) {
 		current.keymaps.pending = std::move(candidate);
 		// The deadline is the LOOP's instant plus the configured timeout, never a

@@ -1,4 +1,5 @@
 #include "leshper/abi.h"
+#include "leshper/decode.h"
 #include "leshper/editor.h"
 #include "ui/directory_cache.h"
 #include "ui/loop.h"
@@ -657,6 +658,36 @@ TEST_F(AllocationTest, ATypedCharacterCostsTheEditorNoHeap) {
 	// And the accept that follows is warm too: it records the clear into the
 	// same arena before resetting it.
 	EXPECT_EQ(mallocs_during([&] { accept(); }), 0u) << "the accept reached the heap";
+}
+
+TEST_F(AllocationTest, DecodingKittyKeysAndTerminalReportsCostsNoHeap) {
+	// #278: the `CSI ... u` grammar is parsed into fixed-size fields and the
+	// query's answers are one bit each, so a warm decoder - its held-prefix
+	// string and the caller's event vector both at capacity - allocates nothing
+	// for a kitty key, a release, a keypad key, a non-Latin Ctrl chord, a legacy
+	// key between them, or the two reports.
+	using namespace lesh::leshper;
+	input_decoder decoder;
+	std::vector<event> out;
+	out.reserve(64);
+	constexpr std::string_view keys = "\x1B[97;5u\x1B[103:71;6:1u\x1B[27u\x1B[46:62;4u"
+	                                  "\x1B[57414u\x1B[1089::99;5u\x1B[97;5:3u"
+	                                  "x\x1B[1;5D\x1B[?1u\x1B[?62;22c";
+	const auto round = [&] {
+		decoder.feed(keys, {}, out);
+		out.clear();
+		(void)decoder.take_reports();
+	};
+	round();
+	decoder.feed(keys, {}, out);
+	ASSERT_EQ(out.size(), 8u) << "the decode below would be measuring something else";
+	out.clear();
+
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			round();
+	});
+	EXPECT_EQ(counted, 0u) << "decoding kitty keys reached the heap";
 }
 
 // --- The fan-out (#202, where the submit path was) -------------------------
