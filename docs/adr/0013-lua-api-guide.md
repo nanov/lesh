@@ -339,6 +339,12 @@ loop; the per-binding duration warning and Ctrl-C cover it.
 - **Blocking `wait` and `sleep` on the loop** (Rex has them). A blocked loop is
   a frozen terminal: no keys, no repaint, no Ctrl-C. Waits exist only inside a
   coroutine, where they yield.
+- **Stopping the garbage collector while init.lua loads.** It would save the
+  collector's work during startup, but init.lua is arbitrary code: a loop that
+  builds strings, a plugin that parses a large file or a config that never
+  returns would keep every piece of garbage alive until loading ends, so the
+  shell's memory would depend on what the user wrote. The collector runs
+  normally at every stage (owner, 2026-12-17).
 - **`lesh.exec` as the name for running a program** (Rex's `rex.exec`, Go's
   `os/exec`, Node's `exec`). In a shell, `exec` already means replacing the
   shell (`exec zsh`) or redirecting its own descriptors (`exec 2>log`), so
