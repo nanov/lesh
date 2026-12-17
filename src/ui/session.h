@@ -41,6 +41,7 @@
 // (see `shell_prompt_source`), job-control UI, `vared` (#102), and the
 // autosuggestion accept keys (#140, undecided - so nothing is bound to them).
 
+#include "lua/locations.h"
 #include "ui/completion.h"
 #include "ui/history_search.h"
 
@@ -308,11 +309,17 @@ struct provider_bundle {
 // name a module: `main.cpp` passes `&leshnici::install_prompt_modules`, and null
 // - what every unit test passes - means the bare seven-module engine, on which
 // `{git}` is an unknown module refused at `set`.
+//
+// `lua` is where init.lua, its modules and the bytecode cache live (#258,
+// ADR-0012). Null - what every unit test passes - means no Lua at all; given,
+// init.lua runs before `rc_path` when it exists, and costs one `stat` when it
+// does not.
 using prompt_extension_installer = void (*)(ui::prompt::engine&);
 
 [[nodiscard]] int run_interactive_shell(runtime::shell_state& state, buffer_pool& pool,
                                         const provider_bundle& providers, int in, int out,
                                         std::string_view rc_path = {},
-                                        prompt_extension_installer install_extensions = nullptr);
+                                        prompt_extension_installer install_extensions = nullptr,
+                                        const lua::locations* lua = nullptr);
 
 } // namespace lesh::ui

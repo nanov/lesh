@@ -3,6 +3,7 @@
 #include "leshper/abi.h"
 #include "leshper/keymap.h"
 #include "leshper/registry.h"
+#include "lua/runtime.h"
 #include "ui/completion.h"
 #include "ui/consoles.h"
 #include "ui/directory_cache.h"
@@ -489,7 +490,7 @@ public:
 	session(const session&) = delete;
 	session& operator=(const session&) = delete;
 
-	[[nodiscard]] int run(std::string_view rc_path);
+	[[nodiscard]] int run(std::string_view rc_path, const lua::locations* lua);
 
 	// --- shell_side (A-5), called by the loop, on this thread ----------------
 
@@ -547,6 +548,11 @@ private:
 	runtime::shell_state& _state;
 	const provider_bundle& _providers;
 	runtime::tree_walking_executor _executor;
+	// THE PROCESS'S ONE `lua_State`, owner and all (#258, ADR-0012). Empty unless
+	// `run` was given Lua locations; built there, before init.lua, and AFTER the
+	// executor in this list so it is destroyed first - `lua_close` while the
+	// executor its `lesh.cmd` re-enters still exists (ADR-0007).
+	std::optional<lua::runtime> _lua;
 	// ADR-0009's tripwire (#151), DECLARED BEFORE THE ADAPTER AND THE LOOP
 	// because both borrow it: the loop raises it around the `execute` and
 	// `port_call` calls it makes below, and the adapter asserts it is down on
@@ -1425,7 +1431,7 @@ void session::source_rc(std::string_view path) {
 	refresh_prompt();
 }
 
-int session::run(std::string_view rc_path) {
+int session::run(std::string_view rc_path, const lua::locations* lua) {
 	// #98 decision 5: SIGSEGV, SIGBUS, SIGILL, SIGFPE and SIGABRT restore the
 	// terminal and re-raise. From THE UI LAYER and not from the loop, because
 	// process-wide dispositions belong to whoever owns the process - and only
@@ -1452,6 +1458,16 @@ int session::run(std::string_view rc_path) {
 	// foreground job, ignore SIGTSTP as well, lead a process group of our own.
 	// Ctrl-Z in a builtin-only stretch of the rc used to stop the shell itself.
 	_loop.start_job_control();
+	// INIT.LUA, THEN THE RC (#258, ADR-0012): both run when both exist, Lua
+	// first, so a `.leshrc` that is being migrated keeps the last word. Same
+	// place and same stack as the rc - the host's, before the loop - and the
+	// same terms: an error is one line and the shell comes up regardless. No
+	// init.lua costs one `stat` and creates no `lua_State`.
+	if (lua != nullptr) {
+		_lua.emplace(_state, _executor, *lua);
+		if (_lua->run_init())
+			refresh_prompt();
+	}
 	source_rc(rc_path);
 
 	// AFTER THE RC AND BEFORE THE LOOP, and both halves matter (#142). `install`
@@ -1499,7 +1515,8 @@ int session::run(std::string_view rc_path) {
 int run_interactive_shell(runtime::shell_state& state, buffer_pool& pool,
                           const provider_bundle& given, int in, int out,
                           std::string_view rc_path,
-                          prompt_extension_installer install_extensions) {
+                          prompt_extension_installer install_extensions,
+                          const lua::locations* lua) {
 	LESH_ASSERT(given.syntax != nullptr);
 	LESH_ASSERT(given.prompt != nullptr);
 
@@ -1555,7 +1572,7 @@ int run_interactive_shell(runtime::shell_state& state, buffer_pool& pool,
 	LESH_ASSERT(providers.history != nullptr);
 
 	session interactive{state, pool, providers, in, out, install_extensions};
-	return interactive.run(rc_path);
+	return interactive.run(rc_path, lua);
 }
 
 } // namespace lesh::ui

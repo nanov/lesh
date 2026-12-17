@@ -1,0 +1,88 @@
+#pragma once
+
+// The extension runtime (#258, ADR-0012): ONE `lua_State` per interactive
+// process, created on first use.
+//
+// LAZY, AND THAT IS THE COST MODEL. Constructing this object allocates nothing
+// and touches no file. `run_init` stats init.lua and returns if there is none,
+// so a shell without one pays one `stat` and never creates a state. When a
+// state is created it is `luaL_openlibs`, the JIT switched off (ADR-0006), the
+// `require` searcher pointed at the config directory through the bytecode cache,
+// and a `lesh` global whose submodules are built on first touch.
+//
+// EVERY ENTRY IS A PROTECTED CALL. An error - a syntax error, a runtime error,
+// an error raised by a binding - prints ONE line, `lesh: <file>:<line>: <msg>`,
+// to stderr and returns; it never ends the shell. (A chunk loaded from the
+// cache is stripped bytecode, so a RUNTIME error raised in it has no line
+// number to give; ADR-0012 records that trade.)
+//
+// ON THE HOST STACK. init.lua runs where the rc runs, from `session::run`
+// before the loop starts, and `lesh.cmd` re-enters the session's executor
+// from there - so nothing here parks a fiber, and ADR-0011's
+// one-lua_thread-per-fiber rule has nothing to apply to yet.
+//
+// ADR-0007: the destructor is `lua_close`, which frees every Lua object.
+
+#include "lua/locations.h"
+
+#include <string>
+#include <string_view>
+
+struct lua_State;
+
+namespace lesh::runtime {
+class shell_state;
+class tree_walking_executor;
+} // namespace lesh::runtime
+
+namespace lesh::lua {
+
+class runtime {
+public:
+	runtime(lesh::runtime::shell_state& state, lesh::runtime::tree_walking_executor& executor,
+	        locations where) noexcept;
+	~runtime();
+
+	runtime(const runtime&) = delete;
+	runtime& operator=(const runtime&) = delete;
+
+	// Runs `<config>/init.lua` if it exists, through the cache. True when it ran
+	// (successfully or not), false when there was none - the caller's cue that
+	// nothing changed.
+	bool run_init();
+
+	// Runs a file through the cache, under `chunkname`. False on any error,
+	// which has been reported and is kept in `last_error`.
+	bool run_file(const std::string& path, std::string_view chunkname);
+
+	// Runs source text, never cached. For tests and, later, for `lua -e`-shaped
+	// entries.
+	bool run_string(std::string_view code, std::string_view chunkname);
+
+	// Whether a `lua_State` exists - the laziness, observable.
+	[[nodiscard]] bool started() const noexcept { return _L != nullptr; }
+
+	// The last error's text, without the `lesh: ` prefix; empty after a success.
+	[[nodiscard]] const std::string& last_error() const noexcept { return _last_error; }
+
+	// Whether errors are written to stderr as well. On by default; the unit
+	// tests turn it off and read `last_error`.
+	void set_reporting(bool on) noexcept { _report = on; }
+
+	[[nodiscard]] const locations& where() const noexcept { return _where; }
+	[[nodiscard]] lesh::runtime::shell_state& shell() noexcept { return _state; }
+	[[nodiscard]] lesh::runtime::tree_walking_executor& executor() noexcept { return _executor; }
+
+private:
+	lua_State* state();
+	bool call_loaded(int load_status, std::string_view chunkname);
+
+	lesh::runtime::shell_state& _state;
+	lesh::runtime::tree_walking_executor& _executor;
+	locations _where;
+	lua_State* _L = nullptr;
+	std::string _last_error;
+	bool _report = true;
+};
+
+} // namespace lesh::lua
