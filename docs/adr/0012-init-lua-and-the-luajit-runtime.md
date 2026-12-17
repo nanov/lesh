@@ -2,6 +2,7 @@
 
 **Status:** Accepted
 **Date:** 2026-12-17
+**Amended by:** [ADR-0013](0013-lua-api-guide.md) (the Lua API guide: an unknown option name warns and loading continues)
 
 Implements [ADR-0006](0006-luajit-as-the-extension-runtime.md) for the first
 time, and amends one of its consequences. Recorded by #258, the first ticket of
@@ -99,7 +100,8 @@ on first touch and stores it, so the second touch is a plain table read.
 
 Refused writes (a readonly variable, an unknown option, a value of the wrong
 type, an invalid name) raise Lua errors, which the protected call reports with
-the caller's line.
+the caller's line. (Amended by ADR-0013, from #276: an unknown option name warns in one line,
+the statement is skipped and loading continues. The other three still raise.)
 
 ## Consequences
 

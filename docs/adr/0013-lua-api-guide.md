@@ -1,0 +1,242 @@
+# ADR-0013: The Lua API guide
+
+**Status:** Accepted
+**Date:** 2026-12-17
+
+Builds on [ADR-0006](0006-luajit-as-the-extension-runtime.md) (LuaJIT, `jit.off`,
+lazy environment) and [ADR-0012](0012-init-lua-and-the-luajit-runtime.md)
+(init.lua, the runtime, the first five bindings), and amends ADR-0012's rule for
+unknown option names. Part of the LuaJIT epic #263. The user-facing text is
+[`docs/lua/README.md`](../lua/README.md) and the per-function contract is
+[`docs/lua/reference.md`](../lua/reference.md). Tickets that implement it: #276
+(native primitives and table forms), #259 (keymaps, actions, theme), #260 (hooks,
+builtins, prompt modules), #261 (reactors, async, completion) and #262 (settings).
+
+## Context
+
+#258 shipped a Lua runtime with five bindings and no rules for the ones after
+them. Four tickets were queued with their own API sketches, and nothing said how
+the sketches fit together, what each call may cost, or what happens when a call
+fails.
+
+**The benchmark that started this.** #276 measured the same 1,802-line setup two
+ways: init.lua, cached, added 0.77 ms to an interactive start, and `.leshrc` added
+1.42 ms. Most of the Lua cost was `lesh.cmd("alias ...")`, which sends every line
+through the shell parser to reach a table the binding could write directly.
+Config written as shell code inside Lua pays for both languages.
+
+**The ABI already has a shape.** `src/leshper/abi.h` and `src/ui/prompt/abi.h`
+are flat C: opaque handles, one `int32_t` status space, copy-in and copy-out,
+lists as a pointer and a count, additive growth only. #259 decided that Lua
+reaches them as a table of function pointers cast through the FFI, not `ffi.C`,
+because the release binary exports 26 of the ~95 `lesh_*` symbols (facts doc
+§1.1). Neovim splits its Lua surface the same way: `vim.api.nvim_*` is the thin,
+stable binding and `vim.*` is the convenient layer written over it.
+
+**Rex.** Rex is a terminal multiplexer whose Lua API was reviewed for this
+guide. Several of its ideas are adopted below: first-class actions, events
+named and delivered as one table, jobs that take an argv, a dry-run of the
+config, reload that keeps the last good config, and provenance on every
+registration. Rex has no way to unsubscribe a handler, sandboxes `io.popen` and
+`os.execute`, and offers blocking `wait` and `sleep`. lesh does not copy those
+three.
+
+**The owner's decisions of 2026-12-17**, recorded here and not reopened:
+
+1. Errors split by cause. A programmer mistake raises a Lua error with file:line.
+   An environment failure returns `nil, err`.
+2. An unknown option or setting name warns in one line and loading continues. A
+   wrong type still raises.
+3. Config is primitives plus table forms. There is no `setup()`.
+4. This guide lands before #259.
+
+## Decision
+
+### Config is data
+
+A setter writes into the shell's own native table: the option table `set -o`
+reads, the alias table `alias` reads, the variable table, the keymap registry
+`bind` edits. There is no Lua-side config store and nothing re-reads Lua later.
+After init.lua returns, the shell runs exactly as it would had the same state
+come from builtins, and **no Lua runs per keystroke unless the user bound a Lua
+function to a key.** This is spec §8's "no config store", kept.
+
+### One crossing per table
+
+A **crossing** is one transition from Lua into lesh's native code. Every setter
+has a single form (`lesh.opt.noclobber = true`) and a table form
+(`lesh.opt{ noclobber = true, pipefail = true }`), and the table form is one
+crossing, whatever its size. Types are checked in Lua before the crossing, so a
+wrong type raises with nothing applied. Unknown names are reported per entry by
+the crossing and the known ones apply.
+
+The reason is the interpreter. With `jit.off()`, LuaJIT runs FFI calls through
+the interpreter's generic call path, which is slower per call than a JIT-compiled
+call and is the reason a 1,800-line config must not make 1,800 of them. #276
+measures the cost with a counter test.
+
+### Two layers
+
+- **`lesh.api.*`** is a 1:1 binding over the C ABI through the FFI function
+  table. Each function is named after the verb with the `lesh_` prefix dropped
+  (`lesh_buffer_read` is `lesh.api.buffer_read`), takes the verb's arguments in
+  the verb's order, and uses its units: 0-based byte offsets. It is stable for as
+  long as the verb is, which by the ABI's additive rule is for ever.
+  `LESH_ERR_INVAL` raises; any other negative status returns `nil` and the
+  status's name (`"notfound"`, `"refused"`, `"superseded"`, `"recursion"`).
+  `LESH_ERR_TOOSMALL` never reaches Lua: the binding grows its scratch buffer and
+  retries.
+- **`lesh.*`** is the ergonomic layer, written in Lua on top of `lesh.api`. It
+  takes tables, uses Lua's 1-based indices, adds the table forms, the warnings
+  and the provenance, and may change shape between API levels
+  (`lesh.version.api`).
+
+A capability that has no ABI verb gets one, added under the ABI's additive rule,
+before it gets a `lesh.*` function. Nothing in `lesh.*` reaches C++ by another
+door. The five bindings #258 shipped are `lua_CFunction`s over `shell_state` and
+predate this rule. They keep working, and #276 moves them onto `lesh.api` once
+the shell-state verbs exist.
+
+### Cost classes
+
+Every function documents one of four **cost classes**: when lesh calls it or
+when it is meant to be called, and what it may therefore spend.
+
+| Class | Runs | Rule |
+|---|---|---|
+| config-time | while init.lua and its modules load, or during a reload | May allocate. One crossing per table. Counts against startup. |
+| per-command | once per accepted line: hooks, Lua builtins, `lesh.cmd`, job starts | May allocate. Must not block the loop. |
+| per-prompt | once per prompt render or prompt tick | No fork and no blocking I/O. Its result is cached for the render. |
+| per-keystroke | once per key or buffer change: Lua-bound keys, buffer views, reactors, completion providers, timer and job callbacks | lesh's side of the call allocates nothing on the warm path. Arguments are borrowed views. |
+
+The allocation-free rule binds lesh's side: the crossing, the arguments and the
+event table. What the user's own function allocates is the user's.
+
+**Borrowed views.** A per-keystroke callback receives a view of the buffer, not
+a string. The binding owns one scratch buffer, fills it with
+`lesh_buffer_read` (the ABI still lends no pointer), and hands Lua a view over
+it that is valid only until the callback returns. `buf:len()`,
+`buf:cursor()`, `buf:byte(i)` and `buf:has_prefix(s)` read it without
+allocating. `buf:text()` and `buf:sub(i, j)` copy into a Lua string, and the
+reference says so on each. A view used after its callback returned raises.
+
+### Nothing subscribed costs nothing
+
+Each event site tests one flag, set while at least one handler is subscribed,
+before it builds an event table or enters Lua. `lesh.*` namespaces stay lazy, as
+#258 built them. A plugin may load lazily: `lesh.lazy{}` names a module and the
+keys, commands or events that trigger its `require` (lazy.nvim's idea). Until a
+trigger fires, the module costs a table entry.
+
+### Async is coroutines on the shell's fibers
+
+A job or timer callback runs as a Lua coroutine. Inside one, `job:wait()` and
+`lesh.sleep(ms)` yield the coroutine back to the loop; outside one they raise,
+because there is no blocking wait. The loop resumes the coroutine when its job
+or timer has news, on the host stack. A Lua reactor runs on its own fiber with
+its own `lua_newthread`, per the facts doc §4.2 and ADR-0011, and never shares
+that thread with another fiber.
+
+**Timers coalesce.** A repeating timer that missed ticks, because a command was
+running (ADR-0011 takes the timer topic out of the poll set while one runs) or
+because the loop was busy, fires once on its next chance, with the missed count
+in its event table. It does not replay the backlog.
+
+**At most 256 live timers.** `lesh.timer` past the cap returns
+`nil, "timer limit (256) reached"` and creates nothing. Rex chose 1024 for a
+multiplexer, where many panes may each own timers. A shell has one buffer and
+one prompt, and its real uses are a handful: a prompt clock, a status poll, a
+job watcher. The cap exists to catch the leak, a timer started per prompt and
+never stopped, and at 256 that leak shows within a few hundred prompts instead
+of growing quietly. It also bounds a worst-case tick to 256 protected calls on
+the host stack, inside one slice of the per-keystroke budget. #261 measures that
+tick in release.
+
+**The JIT stays off by default** (ADR-0006). A script may call `jit.on()`; code
+that does loses the Ctrl-C deadline check, because compiled traces skip hooks
+(#261).
+
+### Errors split by cause
+
+- **A programmer mistake raises a Lua error** carrying the caller's file:line: a
+  wrong type, a bad name (not snake_case where the ABI requires it), a borrowed
+  view used after its callback, a wait outside a coroutine, a config-only
+  function (`lesh.lazy`) called after config time. The protected call reports
+  it as one `lesh: file:line: msg` line (ADR-0012).
+- **An environment failure returns `nil, err`**: a job that could not start or
+  timed out, a missing file, the timer cap, a `lesh.api` verb answering
+  `notfound` or `refused`. The caller decides.
+- **An unknown option or setting name warns and the load continues.** One line,
+  `init.lua:N: unknown option 'x' (did you mean 'y'?)`, after the `lesh: `
+  prefix every Lua diagnostic carries, with the parenthesis left out when no
+  name is close. The statement is skipped and the rest of the file runs, so one
+  init.lua works across lesh versions. Reading an unknown option warns the same
+  way and returns nil.
+- **A handler error is reported once per handler.** Later errors from the same
+  handler are counted, not printed, and the handler stays subscribed. A handler
+  never stops the shell or the other handlers for its event.
+
+### Ideas adopted from Rex
+
+- **`lesh.action{ name, desc, run }`** registers a first-class action through
+  `lesh_action_register`. Keymaps, `bind` and a future command palette all name
+  it the same way. Built-in and Lua actions share one namespace, so a Lua action
+  named like a built-in replaces it, and the built-in's unshadowable `.name`
+  original stays reachable (ADR-0008).
+- **`lesh.on(event, fn)` returns a handle** with `:off()`.
+- **Event names follow zsh** where zsh has one: `precmd`, `preexec`, `chpwd`,
+  `exit`. Each handler receives one event table.
+- **`lesh.job(argv, opts)`** takes an argv list, never a shell string, plus
+  `timeout_ms` and `max_output`. Its callbacks run on a coroutine.
+- **`leshper lua check`** runs init.lua in a scratch state where setters record
+  instead of applying and `lesh.cmd` is counted but not run, then prints counts
+  and warnings.
+- **Reload keeps the last good config.** A reload stages every write and commits
+  only when the file finishes; if it raises, every table stays as it was before
+  the reload began. At startup there is no earlier config, so what ran before an
+  error stays applied (ADR-0012's rule).
+- **Provenance.** Every binding, action, hook and timer records the file:line
+  that created it. `lesh.keymap.list()`, `lesh.action.list()` and
+  `lesh.hooks.list()` return it.
+
+## Consequences
+
+- **ADR-0012's error rule changes for one case.** It said an unknown option
+  raises. From #276 it warns and the load continues. A wrong type, a readonly
+  variable and an invalid name still raise. ADR-0012 carries an "Amended by"
+  line.
+- **The ABI grows.** `lesh.alias`, `lesh.opt`, `lesh.var` and `lesh.env` on the
+  `lesh.api` layer need shell-state verbs that take a list (pointer and count)
+  and report a status per entry, and none exist today: `shell_state` is C++.
+  #259 already planned additive verbs for keymaps and the theme.
+- **Every `lesh.*` function carries a cost class and an error behaviour** in
+  `docs/lua/reference.md`, and a ticket that adds one adds its row.
+- **`lesh.version.api` is bumped** by #276, the first change to the table's
+  shape, so an init.lua can test for a binding before using it.
+- **The guide gets ahead of the code on purpose.** The reference marks each row
+  `available` or with the ticket that ships it. A row is not documented as
+  available until it is.
+- **The shell language keeps every door it has.** `bind`, `prompt`, `set -o` and
+  `alias` stay, and #260 gives shell functions the same hooks. Lua is an
+  additional way in (ADR-0006).
+
+## Rejected
+
+- **A monolithic `setup{}` table.** It would build one large Lua table, validate
+  it all at once, and make partial configs and per-plugin files awkward. Table
+  forms per namespace give the same single crossing without a schema for the
+  whole shell (owner decision 3).
+- **Raising on unknown names.** One init.lua shared between a newer and an
+  older lesh would stop at the first option the older one lacks.
+- **`ffi.C` as the ABI's door.** It depends on the dynamic symbol table, which
+  ThinLTO and static linking empty (facts doc §1.1; #259).
+- **Sandboxing `io.popen` and `os.execute`** (Rex does). A shell runs arbitrary
+  commands by design, and init.lua is the user's own file. A sandbox would block
+  nothing the user cannot already type at the prompt.
+- **Blocking `wait` and `sleep` on the loop** (Rex has them). A blocked loop is
+  a frozen terminal: no keys, no repaint, no Ctrl-C. Waits exist only inside a
+  coroutine, where they yield.
+- **Unlimited timers.** A leaked repeating timer would grow without a signal.
+- **Lua on the keystroke path by default.** Highlight, autosuggest and keymaps
+  stay native and are configured as data. Lua runs per key only for what the
+  user bound to Lua.
