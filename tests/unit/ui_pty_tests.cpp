@@ -4807,3 +4807,139 @@ TEST(UiPtyExecution, BindMinusRUnbindsAKeyTheNextKeystrokeSeesInBothModes) {
 		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
 	}
 }
+
+// ===========================================================================
+// THE KITTY KEYBOARD PROTOCOL (#278)
+// ===========================================================================
+//
+// The harness is the terminal, so it answers the query the way kitty does -
+// `CSI ? flags u`, then the DA1 the shell sent as the sentinel - or the way a
+// legacy terminal does, DA1 alone. The bytes are spelled out here rather than
+// taken from tty.h, for this file's usual reason: the shell does not get to
+// agree with itself.
+
+namespace {
+
+constexpr std::string_view kKittyQuery = "\x1b[?u\x1b[c";
+constexpr std::string_view kKittyPush = "\x1b[>5u";
+constexpr std::string_view kKittyPop = "\x1b[<u";
+constexpr std::string_view kPasteOff = "\x1b[?2004l";
+constexpr std::string_view kKittyAnswers = "\x1b[?0u\x1b[?62;22c";
+constexpr std::string_view kLegacyAnswer = "\x1b[?62;22c";
+
+// A session on a terminal that speaks the protocol, at its first prompt with the
+// flags pushed.
+[[nodiscard]] bool reach_a_kitty_prompt(shell_on_a_pty& shell) {
+	if (!shell.wait_for(kKittyQuery) || !shell.wait_for(kPrompt))
+		return false;
+	shell.type(kKittyAnswers);
+	return shell.wait_for(kKittyPush);
+}
+
+} // namespace
+
+TEST(UiPtyExecution, TheKittyFlagsArePoppedForACommandAndPushedAfterItInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(reach_a_kitty_prompt(shell)) << mode_name(execution) << ": " << shell.seen();
+
+		shell.type("echo kitty$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("kitty2")) << mode_name(execution) << ": " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kKittyPush, 2)) << mode_name(execution) << ": " << shell.seen();
+
+		// THE ORDER: pushed at the prompt, popped before the paste toggle and
+		// before the command wrote a byte, pushed again only after it finished.
+		const std::string wire = shell.seen();
+		const std::size_t pushed = wire.find(kKittyPush);
+		const std::size_t popped = wire.find(kKittyPop, pushed);
+		const std::size_t paste_off = wire.find(kPasteOff, pushed);
+		const std::size_t output = wire.find("kitty2");
+		const std::size_t again = wire.find(kKittyPush, pushed + 1);
+		ASSERT_NE(popped, std::string::npos) << mode_name(execution) << ": never popped";
+		EXPECT_LT(pushed, popped) << mode_name(execution);
+		EXPECT_LT(popped, paste_off) << mode_name(execution);
+		EXPECT_LT(popped, output) << mode_name(execution) << ": the command ran under the flags";
+		EXPECT_LT(output, again) << mode_name(execution);
+		EXPECT_EQ(shell.count_of(kKittyQuery), 1u) << mode_name(execution) << ": asked twice";
+		EXPECT_EQ(shell.count_of(kKittyPop), 1u) << mode_name(execution);
+
+		// And on the way out, the last push has its pop.
+		shell.type("exit\r");
+		ASSERT_TRUE(shell.reap().has_value()) << mode_name(execution);
+		const std::string& last = shell.seen();
+		EXPECT_LT(last.rfind(kKittyPush), last.rfind(kKittyPop))
+			<< mode_name(execution) << ": exit left the flags pushed";
+	}
+}
+
+TEST(UiPtyExecution, AKittyKeyReachesItsBindingInBothModes) {
+	// `CSI 97;5u` is Ctrl-A under the protocol, and Ctrl-A is bound to
+	// beginning_of_line: the `e` lands at the front and the line runs as `echo`.
+	// The Enter is `CSI 13u`, the form a terminal MAY send for it.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(reach_a_kitty_prompt(shell)) << mode_name(execution) << ": " << shell.seen();
+
+		shell.type("cho bound$((1 + 1))");
+		ASSERT_TRUE(shell.wait_for_uncoloured("cho bound$((1 + 1))")) << mode_name(execution);
+		shell.type("\x1b[97;5u");
+		shell.type("e\x1b[13u");
+		EXPECT_TRUE(shell.wait_for("bound2")) << mode_name(execution) << ": " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+	}
+}
+
+TEST(UiPty, KittyControlCIsStillAnInterruptAtThePrompt) {
+	// Under the protocol Ctrl-C arrives as `CSI 99;5u` and the driver raises
+	// nothing; the shell must still cancel the line with status 130.
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(reach_a_kitty_prompt(shell)) << shell.seen();
+
+	shell.type("echo never-run");
+	ASSERT_TRUE(shell.wait_for("never-run"));
+	shell.type("\x1b[99;5u");
+	ASSERT_TRUE(shell.wait_for("^C")) << "no cancel indicator; saw: " << shell.seen();
+	shell.type("echo status=$?\r");
+	EXPECT_TRUE(shell.wait_for("status=130")) << "saw: " << shell.seen();
+}
+
+TEST(UiPty, ALegacyTerminalIsAskedOnceAndNeverPushed) {
+	// DA1 with no flags answer before it: the protocol is never turned on, and
+	// so never off either.
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kKittyQuery));
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type(kLegacyAnswer);
+	shell.type("echo legacy$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("legacy2")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+	shell.type("exit\r");
+	ASSERT_TRUE(shell.reap().has_value());
+	EXPECT_EQ(shell.count_of(kKittyQuery), 1u);
+	EXPECT_EQ(shell.count_of(kKittyPush), 0u) << shell.seen();
+	EXPECT_EQ(shell.count_of(kKittyPop), 0u) << shell.seen();
+}
+
+TEST(UiPty, DyingOnTheAssertPathPopsTheKittyFlags) {
+	// #98 decision 5's restore, with the protocol pushed: the async-signal-safe
+	// path writes the pop too, or the user's terminal keeps sending CSI u to
+	// whatever shell is under this one.
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(reach_a_kitty_prompt(shell)) << shell.seen();
+
+	ASSERT_EQ(::kill(shell.child(), SIGABRT), 0);
+	ASSERT_TRUE(shell.reap().has_value()) << "the child outlived SIGABRT";
+	const std::string& wire = shell.seen();
+	EXPECT_LT(wire.rfind(kKittyPush), wire.rfind(kKittyPop)) << "saw: " << wire;
+}

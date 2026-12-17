@@ -684,8 +684,10 @@ loop_options options_for(const provider_bundle& providers, bool manage_terminal)
 		providers.prompt->continuation(options.continuation);
 	}
 	// #97 decision 2, "assume first": the trivial environment reads and nothing
-	// else. Never terminfo, and no startup query - a DA1 round trip needs a
-	// timeout and that is a latency tax on everyone.
+	// else. Never terminfo, and no startup query that is WAITED for - a DA1
+	// round trip with a timeout is a latency tax on everyone. The one query
+	// there is, #278's keyboard protocol, is asked at the first prompt and its
+	// answer taken whenever it arrives (`event_loop::enter_read`).
 	options.capabilities = leshper::terminal_capabilities::from_env(
 		std::getenv("TERM"), std::getenv("COLORTERM"), std::getenv("NO_COLOR"));
 	options.manage_terminal = manage_terminal;

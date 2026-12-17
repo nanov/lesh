@@ -1087,6 +1087,188 @@ TEST(LeshperDecodeEscape, AnAbortedSequenceReleasesTheByteThatAbortedIt) {
 }
 
 // ---------------------------------------------------------------------------
+// The kitty keyboard protocol (#278): `CSI ... u` into the legacy codes.
+// ---------------------------------------------------------------------------
+
+TEST(LeshperDecodeKitty, ControlLettersAreTheirControlCodesAsBefore) {
+	// Ctrl-A, Ctrl-W, Ctrl-C: exactly what the legacy bytes 0x01, 0x17, 0x03
+	// decode to, with no modifier, so every binding sees the same key.
+	driver kitty;
+	kitty.feed("\x1B[97;5u\x1B[119;5u\x1B[99;5u");
+	driver legacy;
+	legacy.feed("\x01\x17\x03");
+	EXPECT_EQ(kitty.seen(), legacy.seen());
+	EXPECT_EQ(kitty.seen(), (lines{"U+0001", "U+0017", "U+0003"}));
+}
+
+TEST(LeshperDecodeKitty, EscapeAndTheFourKeysAreTheirLegacyCodes) {
+	// Flag 1 reports Escape as `CSI 27u` always; Enter, Tab and Backspace stay
+	// legacy bytes unmodified, and a terminal MAY still send the CSI form.
+	driver kitty;
+	kitty.feed("\x1B[27u\x1B[13u\x1B[9u\x1B[127u");
+	driver legacy;
+	legacy.feed("\r\t\x7F");
+	const lines decoded = kitty.seen();
+	EXPECT_EQ(decoded, (lines{"U+001B", "U+000D", "U+0009", "U+007F"}));
+	EXPECT_EQ(lines(decoded.begin() + 1, decoded.end()), legacy.seen());
+	// And no ESC prefix is held for the timeout: `CSI 27u` is unambiguous.
+	EXPECT_FALSE(kitty.decoder.holding());
+	EXPECT_FALSE(kitty.decoder.deadline().has_value());
+}
+
+TEST(LeshperDecodeKitty, ChordsTheLegacyEncodingFoldedStayDistinct) {
+	// The point of the protocol: Ctrl-I is not Tab, Ctrl-M is not Enter,
+	// Ctrl-[ is not Escape, and Ctrl-Shift-G is not Ctrl-G.
+	driver d;
+	d.feed("\x1B[105;5u\x1B[109;5u\x1B[91;5u\x1B[103;6u\x1B[13;2u\x1B[127;5u");
+	EXPECT_EQ(d.seen(), (lines{"C-U+0009", "C-U+000D", "C-U+001B", "S-U+0007", "S-U+000D",
+	                           "C-U+007F"}));
+}
+
+TEST(LeshperDecodeKitty, AltIsTheEscapePrefixSpelling) {
+	// Alt-a, Alt-Shift-a, Ctrl-Alt-a, and Alt-Shift-. with flag 4's shifted key:
+	// each the event `ESC <byte>` decodes to.
+	driver kitty;
+	kitty.feed("\x1B[97;3u\x1B[97:65;4u\x1B[97;7u\x1B[46:62;4u");
+	driver legacy;
+	legacy.feed("\x1B" "a" "\x1B" "A" "\x1B\x01" "\x1B>");
+	EXPECT_EQ(kitty.seen(), legacy.seen());
+	EXPECT_EQ(kitty.seen(), (lines{"M-U+0061", "M-U+0041", "M-U+0001", "M-U+003E"}));
+}
+
+TEST(LeshperDecodeKitty, TheEventTypeKeepsPressAndRepeatAndDropsRelease) {
+	driver d;
+	d.feed("\x1B[97;5:1u\x1B[97;5:2u\x1B[97;5:3u\x1B[27;1:3u");
+	EXPECT_EQ(d.seen(), (lines{"U+0001", "U+0001"}));
+}
+
+TEST(LeshperDecodeKitty, TheTextFieldIsIgnored) {
+	// `CSI 97;2;65u` is shift+a with its text; the key decodes, the text adds
+	// nothing.
+	driver d;
+	d.feed("\x1B[97;2;65u\x1B[97;3;97u");
+	EXPECT_EQ(d.seen(), (lines{"U+0041", "M-U+0061"}));
+}
+
+TEST(LeshperDecodeKitty, ANonLatinLayoutUsesTheBaseKeyForControl) {
+	// Ctrl-С on a Russian layout: key U+0441, base-layout key `c`.
+	driver d;
+	d.feed("\x1B[1089::99;5u");
+	EXPECT_EQ(d.seen(), (lines{"U+0003"}));
+}
+
+TEST(LeshperDecodeKitty, ControlPunctuationAndTheDigitRowFollowXterm) {
+	driver d;
+	d.feed("\x1B[32;5u\x1B[50;5u\x1B[92;5u\x1B[93;5u\x1B[47;5u\x1B[55;5u");
+	EXPECT_EQ(d.seen(), (lines{"U+0000", "U+0000", "U+001C", "U+001D", "U+001F", "U+001F"}));
+	// A chord with no control spelling keeps its ctrl.
+	driver plain;
+	plain.feed("\x1B[49;5u");
+	EXPECT_EQ(plain.seen(), (lines{"C-U+0031"}));
+}
+
+TEST(LeshperDecodeKitty, KeypadKeysBecomeWhatTheyType) {
+	driver d;
+	d.feed("\x1B[57399u\x1B[57408u\x1B[57413u\x1B[57414u\x1B[57417;5u\x1B[57426u");
+	EXPECT_EQ(d.seen(), (lines{"U+0030", "U+0039", "U+002B", "U+000D", "C-left", "delete"}));
+}
+
+TEST(LeshperDecodeKitty, KeysTheFloorCannotNameAreConsumedNeverTyped) {
+	// F13 (57376), Left Shift (57441), KP_BEGIN (57427), a Super chord, a
+	// surrogate, zero, and a codepoint past U+10FFFF. The `x` proves resync.
+	driver d;
+	d.feed("\x1B[57376u\x1B[57441;2u\x1B[57427u\x1B[97;9u\x1B[55296u\x1B[0u"
+	       "\x1B[99999999999u" "x");
+	EXPECT_EQ(d.seen(), (lines{"U+0078"}));
+}
+
+TEST(LeshperDecodeKitty, FunctionalKeysKeepTheirLegacyCsiForms) {
+	// Flag 1 sends arrows and F-keys in the forms the floor already reads; F3
+	// is `CSI 13~` because `CSI R` would collide with a cursor report.
+	driver d;
+	d.feed("\x1B[1;5D\x1B[13~\x1B[3;2~\x1B[H");
+	EXPECT_EQ(d.seen(), (lines{"C-left", "f3", "S-delete", "home"}));
+}
+
+TEST(LeshperDecodeKitty, AKeySplitAtEveryPointDecodesTheSameWay) {
+	static constexpr std::string_view sequence = "\x1B[103:71;6:1u";
+	for (size_t at = 1; at < sequence.size(); ++at) {
+		driver d;
+		d.feed(sequence.substr(0, at));
+		EXPECT_TRUE(d.events.empty()) << "split after " << at;
+		d.feed(sequence.substr(at));
+		EXPECT_EQ(d.seen(), (lines{"S-U+0007"})) << "split after " << at;
+	}
+}
+
+TEST(LeshperDecodeKitty, TheQueryAnswersAreNotedAndNeverTyped) {
+	driver d;
+	EXPECT_EQ(d.decoder.take_reports(), 0u);
+	d.feed("\x1B[?1u" "a" "\x1B[?62;22c");
+	EXPECT_EQ(d.seen(), (lines{"U+0061"}));
+	EXPECT_EQ(d.decoder.take_reports(),
+	          terminal_report::keyboard_flags | terminal_report::primary_attributes);
+	EXPECT_EQ(d.decoder.take_reports(), 0u) << "taking them clears them";
+
+	// DA1 alone is a terminal that does not speak the protocol; DA2 and a
+	// non-`?` private reply are not answers to anything asked.
+	driver legacy;
+	legacy.feed("\x1B[?64;1;2c\x1B[>1;10;0c\x1B[>1u");
+	EXPECT_EQ(legacy.decoder.take_reports(), terminal_report::primary_attributes);
+	EXPECT_TRUE(legacy.events.empty());
+
+	// Split across reads, the report survives; a `reset` does not forget it.
+	driver split;
+	split.feed("\x1B[?");
+	split.feed("5u");
+	split.decoder.reset();
+	EXPECT_EQ(split.decoder.take_reports(), terminal_report::keyboard_flags);
+}
+
+TEST(LeshperKeymap, ALegacySpellingDropsWhatLegacyBytesCouldNotCarry) {
+	EXPECT_EQ(legacy_spelling(key_event::of(0x07, {.shift = true})), key_event::of(0x07));
+	EXPECT_EQ(legacy_spelling(key_event::of(0x09, {.ctrl = true})), key_event::of(0x09));
+	EXPECT_EQ(legacy_spelling(key_event::of(0x0D, {.shift = true, .alt = true})),
+	          key_event::of(0x0D, {.alt = true}));
+	EXPECT_EQ(legacy_spelling(key_event::of(U'1', {.ctrl = true})), key_event::of(U'1'));
+	// Identity for everything a legacy terminal sends.
+	EXPECT_EQ(legacy_spelling(key_event::of(U'a', {.alt = true})), key_event::of(U'a', {.alt = true}));
+	EXPECT_EQ(legacy_spelling(key_event::of(named_key::left, {.ctrl = true})),
+	          key_event::of(named_key::left, {.ctrl = true}));
+}
+
+TEST(LeshperKeymap, AnUnboundKittyChordReachesItsLegacyBinding) {
+	// Ctrl-Shift-A under the protocol is U+0001 with shift; nothing binds that,
+	// so it runs what Ctrl-A runs.
+	state s;
+	apply_edit(s, position{}, position{}, "echo hi");
+	s.cursor = s.buffer.end_position();
+	(void)step(s, key_event::of(0x01, {.shift = true}));
+	EXPECT_EQ(s.cursor, position{}) << "Ctrl-Shift-A moved to the start, as Ctrl-A does";
+
+	// Alt survives the fold, because legacy bytes spell it: M-C-a is not C-a.
+	state alt;
+	apply_edit(alt, position{}, position{}, "echo hi");
+	alt.cursor = alt.buffer.end_position();
+	(void)step(alt, key_event::of(0x01, {.alt = true}));
+	EXPECT_EQ(alt.cursor, alt.buffer.end_position()) << "M-C-a is unbound and stays so";
+}
+
+TEST(LeshperKeymap, ABindingForTheChordItselfWinsOverTheFallback) {
+	// #259's case: something IS bound to Ctrl-Shift-A, so the fold never runs.
+	state s;
+	apply_edit(s, position{}, position{}, "echo hi");
+	s.cursor = s.buffer.end_position();
+	keymap* emacs = context_of(s).keymaps().find("emacs");
+	ASSERT_NE(emacs, nullptr);
+	std::string chord;
+	encode_key(key_event::of(0x01, {.shift = true}), chord);
+	emacs->bind(chord, "backward_char");
+	(void)step(s, key_event::of(0x01, {.shift = true}));
+	EXPECT_EQ(s.cursor, position::from_byte_offset(6)) << "the chord's own binding ran, not Ctrl-A's";
+}
+
+// ---------------------------------------------------------------------------
 // Bracketed paste (F-6).
 // ---------------------------------------------------------------------------
 

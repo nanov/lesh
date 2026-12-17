@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace lesh::leshper {
@@ -26,6 +27,20 @@ using input_instant = std::chrono::steady_clock::time_point;
 // because F-5 says configurable - a serial line or a laggy ssh session wants
 // more - and the constructor takes it.
 inline constexpr std::chrono::milliseconds default_escape_timeout{25};
+
+// What the terminal said back to the host's query (#278), as bits of
+// `input_decoder::take_reports`.
+//
+//   keyboard_flags      `CSI ? <flags> u`: the kitty keyboard protocol's answer
+//                       to `CSI ? u`. Its presence is the support; the flags it
+//                       names are whatever was pushed, and are not read.
+//   primary_attributes  `CSI ? ... c`: the DA1 answer, which every terminal
+//                       gives. Sent after the kitty query, so it arriving with
+//                       no `keyboard_flags` before it is the terminal saying no.
+namespace terminal_report {
+inline constexpr unsigned keyboard_flags = 1u << 0;
+inline constexpr unsigned primary_attributes = 1u << 1;
+} // namespace terminal_report
 
 // Bytes in, events out (F-5, F-6).
 //
@@ -64,12 +79,27 @@ inline constexpr std::chrono::milliseconds default_escape_timeout{25};
 // deadline() answers nullopt when nothing is being held back, which is the
 // ordinary case and means the loop may block indefinitely.
 //
-// WHAT IT KNOWS about terminals is the #97 floor and nothing else: the ANSI
-// CSI/SS3 repertoire, hardcoded, assumed present. Never terminfo - linking
-// ncurses violates ADR-0005 - and never a startup query, because a DA1
-// round-trip is a latency tax on every session. An unrecognised sequence is
-// consumed and dropped rather than guessed at, so a terminal that speaks more
-// than the floor cannot inject garbage into the buffer.
+// WHAT IT KNOWS about terminals is the #97 floor, plus one thing above it: the
+// ANSI CSI/SS3 repertoire, hardcoded, assumed present, and since #278 the kitty
+// keyboard protocol's `CSI ... u` keys. Never terminfo - linking ncurses
+// violates ADR-0005. An unrecognised sequence is consumed and dropped rather
+// than guessed at, so a terminal that speaks more than the floor cannot inject
+// garbage into the buffer.
+//
+// THE KITTY KEYS (#278) decode into the SAME codes a legacy terminal's bytes
+// do: `CSI 97;5u` is Ctrl-A, and Ctrl-A is U+0001 as it always was; `CSI 27u`
+// is U+001B; Alt-a is `a` with `alt`. A modifier survives into the event only
+// where the legacy spelling had no room for it - Ctrl-Shift-G is U+0007 with
+// `shift`, Ctrl-I is U+0009 with `ctrl` so it is not Tab - and the keymap's
+// `legacy_spelling` folds those back when nothing is bound to them, which is
+// what keeps every existing binding working byte for byte.
+//
+// TERMINAL REPORTS (#278). The host asks one question at the first prompt -
+// `CSI ? u` followed by a DA1 `CSI c` as the sentinel - and the answers come
+// back down the input stream like keys. They are consumed here like any other
+// private-mode report, and the two the host asked for are also NOTED, for the
+// loop to collect with `take_reports`. No event: a report is not input, and
+// nothing downstream of the decoder should have to know it exists.
 //
 // ALLOCATION (ADR-0007): two std::strings, both members, both freed by the
 // destructor. The paste buffer is moved out into the event rather than copied,
@@ -111,6 +141,10 @@ public:
 	// True while any input is held back undelivered.
 	[[nodiscard]] bool holding() const noexcept { return !_held.empty() || _pasting; }
 
+	// The reports seen since the last call, as `terminal_report` bits, and
+	// cleared by it. Zero is the ordinary answer and costs one load.
+	[[nodiscard]] unsigned take_reports() noexcept { return std::exchange(_reports, 0u); }
+
 	// Drops everything held. For the loop's use when the terminal is handed to a
 	// child and taken back (#98), where the bytes in flight belonged to the child.
 	void reset() noexcept;
@@ -126,6 +160,7 @@ private:
 	size_t consume_csi(std::string_view rest, std::vector<event>& out);
 	size_t consume_ss3(std::string_view rest, std::vector<event>& out);
 	size_t consume_paste(std::string_view rest, std::vector<event>& out);
+	void note_report(std::string_view rest, unsigned char final_byte) noexcept;
 
 	std::chrono::milliseconds _escape_timeout;
 	std::optional<input_instant> _deadline;
@@ -138,6 +173,10 @@ private:
 	// moved out when the closing marker arrives.
 	std::string _paste;
 	bool _pasting = false;
+
+	// `terminal_report` bits not yet collected. Not cleared by `reset`: a report
+	// is a fact about the terminal, not input that belonged to a child.
+	unsigned _reports = 0;
 };
 
 // Replaces malformed UTF-8 with U+FFFD, taking ownership (N-4).

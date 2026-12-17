@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstring>
 #include <fcntl.h>
@@ -185,6 +187,13 @@ constexpr short kReadable = POLLIN | POLLHUP | POLLERR;
 // own self-pipe, which is a shell with nothing left to wait on; what the sleep
 // buys is a `waitpid` sweep that ends the command rather than a spun core.
 constexpr int kBlindWaitMs = 20;
+
+// How long after the kitty query a command accepted in the meantime waits for
+// its answer (#278, `settle_keyboard_query`). A local terminal answers in well
+// under a millisecond; 50 ms covers a loaded machine and a nearby ssh hop, and
+// it is paid at most once per session, by a line accepted inside it. Past it the
+// answer is still taken whenever it arrives at a prompt.
+constexpr std::chrono::milliseconds kKeyboardQueryBound{50};
 
 // The instant `interval_ms` after `from`, SATURATED at the clock's end.
 //
@@ -767,7 +776,16 @@ void event_loop::end_job_control() {
 void event_loop::enter_read() {
 	if (_options.manage_terminal) {
 		take_terminal();
+		// THE KITTY QUERY (#278), at the first prompt and never again - written
+		// by this `enter_raw` - and NOT WAITED FOR: the answer comes back as
+		// input and `drain_tty` hands it to the terminal, which pushes the flags
+		// the moment it hears yes. A terminal that never answers costs this one
+		// write and nothing else. The bound is only for a command accepted before
+		// the answer is in - see `settle_keyboard_query`.
+		const bool asking = _terminal.request_keyboard_query();
 		_terminal.enter_raw();
+		if (asking)
+			_keyboard_query_deadline = clock::now() + kKeyboardQueryBound;
 	}
 
 	// #98 decision 6: the winsize is re-queried at EVERY read start, which is
@@ -1182,12 +1200,85 @@ void event_loop::drain_tty(leshper::input_instant now, turn_result& result) {
 		break;
 	}
 
-	if (!_read_buffer.empty())
+	if (!_read_buffer.empty()) {
+		const std::size_t from = _events.size();
 		_decoder.feed(_read_buffer, now, _events);
+		// Zero on every keystroke but the query's answers: one load.
+		if (const unsigned reports = _decoder.take_reports(); reports != 0)
+			note_terminal_reports(reports);
+		if (_terminal.keyboard_pushed())
+			interrupt_from_keys(_events, from);
+	}
 
 	if (hangup) {
 		_events.push_back(leshper::signal_event{SIGHUP});
 		_exiting = true;
+	}
+}
+
+void event_loop::note_terminal_reports(unsigned reports) noexcept {
+	if ((reports & leshper::terminal_report::keyboard_flags) != 0)
+		_terminal.keyboard_flags_reported();
+	if ((reports & leshper::terminal_report::primary_attributes) != 0)
+		_terminal.primary_attributes_reported();
+}
+
+void event_loop::interrupt_from_keys(std::vector<leshper::event>& events,
+                                     std::size_t from) noexcept {
+	// UNDER THE PROTOCOL CTRL-C IS A KEY, `CSI 99;5u`, and the line discipline
+	// never sees a VINTR byte to turn into SIGINT. Everything the shell does on
+	// Ctrl-C at the prompt - `cancel-line`, the INT trap the zsh way, a picker's
+	// interrupt - hangs off the SIGNAL (#98), so the key is turned back into
+	// one: dropped from the events, as the driver drops the byte, and raised, so
+	// it arrives through the hub exactly as the driver's would. Alt-Ctrl-C is not
+	// it; Ctrl-Shift-C is, as a legacy terminal sends 0x03 for both.
+	const auto interrupt = [](const leshper::event& one) noexcept {
+		const auto* key = std::get_if<leshper::key_event>(&one);
+		return key != nullptr && !key->named && key->codepoint == 0x03 && !key->modifiers.alt;
+	};
+	const auto first = std::find_if(events.begin() + static_cast<std::ptrdiff_t>(from),
+	                                 events.end(), interrupt);
+	if (first == events.end())
+		return;
+	events.erase(std::remove_if(first, events.end(), interrupt), events.end());
+	(void)::raise(SIGINT);
+}
+
+void event_loop::settle_keyboard_query() {
+	// A LINE ACCEPTED BEFORE THE ANSWER CAME BACK - type-ahead at startup, a
+	// slow link - would hand the command a terminal with `CSI ? 1 u` and a DA1
+	// report still on their way to it. So the answer is waited for here, and
+	// only here, and only for what is left of `kKeyboardQueryBound` since the
+	// query went out: a line accepted after that pays nothing, and so does every
+	// line once the answer is in. What else arrives while waiting was typed at
+	// the prompt's terminal and is kept, as type-ahead for the next prompt.
+	if (!_terminal.keyboard_query_outstanding() || _fds.input < 0)
+		return;
+	while (_terminal.keyboard_query_outstanding()) {
+		const auto now = clock::now();
+		if (now >= _keyboard_query_deadline)
+			return;
+		const auto left = std::chrono::ceil<std::chrono::milliseconds>(
+			_keyboard_query_deadline - now);
+		struct pollfd one{};
+		one.fd = _fds.input;
+		one.events = POLLIN;
+		const int ready = ::poll(&one, 1, static_cast<int>(left.count()));
+		if (ready < 0 && errno == EINTR)
+			continue;
+		if (ready != 1 || (one.revents & POLLIN) == 0)
+			return;
+		char chunk[256];
+		const ssize_t n = ::read(_fds.input, chunk, sizeof(chunk));
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return;
+		const std::size_t from = _typeahead.size();
+		_decoder.feed(std::string_view{chunk, static_cast<std::size_t>(n)}, now, _typeahead);
+		note_terminal_reports(_decoder.take_reports());
+		if (_terminal.keyboard_pushed())
+			interrupt_from_keys(_typeahead, from);
 	}
 }
 
@@ -2088,8 +2179,10 @@ void event_loop::quiesce() {
 		// group bit is written FROM the phase and never independently.
 		_phase = phase::executing;
 		_sched.park_group(group_index(fiber_group::emitters));
-		if (_options.manage_terminal)
+		if (_options.manage_terminal) {
+			settle_keyboard_query();
 			_terminal.leave_raw();
+		}
 		_decoder.reset();
 	}
 	// IDEMPOTENT: a second call finds the bit up and does nothing. Nothing nests -

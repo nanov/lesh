@@ -1008,6 +1008,25 @@ modal input is a stack of keymaps, never a second dispatch system.
 _Avoid_: binding a key to another key sequence; a binding names an action,
 so vim's map-vs-noremap distinction has nothing to distinguish here.
 
+**Keyboard protocol** _[lesh]_:
+The kitty keyboard protocol, a terminal mode like bracketed paste (#278). At
+the first prompt the host writes `CSI ? u` with a DA1 `CSI c` behind it and does
+not wait. A `CSI ? flags u` answer means the terminal supports it, and a DA1
+answer with nothing before it means it does not. The answer is
+`event_loop::keyboard_protocol()`: `kitty`, `legacy`, or `unknown` for a
+terminal that never answered. On a `kitty` terminal, `enter_raw` pushes flags
+1|4 (`CSI > 5 u`) and `leave_raw` and the exit restore pop them, so the flags are
+on only while the editor reads and every command gets legacy keys. The decoder
+turns `CSI ... u` into the codes legacy bytes already decode to. A modifier stays
+on the key only where the legacy encoding lost it: Ctrl-Shift-G is U+0007 with
+`shift`, and Ctrl-I is U+0009 with `ctrl`, which is not Tab. When nothing is bound
+to such a chord, the keymap falls back to its **legacy spelling**, so existing
+bindings keep working. Under the protocol Ctrl-C is a key, not a signal, so the
+loop raises SIGINT for it. A line accepted before the answer arrives waits for it
+for at most 50 ms after the query; no other line waits.
+_Avoid_: "CSI u mode" for the whole protocol; CSI u is the key encoding,
+and the mode is the pushed flags.
+
 **Bind** _[lesh]_:
 The builtin that edits keymaps from shell code: `bind KEYS ACTION`, `bind -m
 KEYMAP`, `bind -N`, `bind -l` (#117), `bind -a` and `bind -r` (#256), and `bind -x KEYS FUNCTION` (#186), which

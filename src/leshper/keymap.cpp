@@ -994,6 +994,12 @@ bool is_self_inserting(const key_event& key) noexcept {
 	return key.codepoint >= 0x20 && key.codepoint != delete_character;
 }
 
+key_event legacy_spelling(const key_event& key) noexcept {
+	if (key.named)
+		return key;
+	return key_event::of(key.codepoint, key_modifiers{.alt = key.modifiers.alt});
+}
+
 namespace {
 
 // What one walk of the stack found. Shared by the two resolutions below, which

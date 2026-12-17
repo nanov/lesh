@@ -1001,10 +1001,27 @@ public:
 	[[nodiscard]] bool exiting() const noexcept { return _exiting; }
 	[[nodiscard]] std::int32_t exit_status() const noexcept { return _exit_status; }
 
+	// What the terminal said about the kitty keyboard protocol (#278): `kitty`
+	// once it answered the first prompt's query, `legacy` once it answered DA1
+	// without, `unknown` before either - or forever, on a terminal that answers
+	// nothing, and on a loop that does not manage one. #259's bind-time warning
+	// reads this: a binding only the protocol can deliver is worth a warning when
+	// the answer is not `kitty`.
+	[[nodiscard]] terminal::keyboard_protocol keyboard_protocol() const noexcept {
+		return _terminal.keyboard();
+	}
+
 private:
 	using clock = std::chrono::steady_clock;
 
 	void drain_tty(leshper::input_instant now, turn_result& result);
+	// #278's three. The decoder's reports handed to the terminal; a command about
+	// to be handed a terminal whose answer is still in flight waits for it, for
+	// what is left of the bound; and Ctrl-C, which the protocol delivers as a key
+	// where the driver used to make it a signal, made a signal again.
+	void note_terminal_reports(unsigned reports) noexcept;
+	void settle_keyboard_query();
+	void interrupt_from_keys(std::vector<leshper::event>& events, std::size_t from) noexcept;
 	void drain_signal_topic(turn_result& result);
 	void drain_watch_topic(std::size_t slot, int polled_fd, turn_result& result);
 	void fire_timers(leshper::input_instant now, turn_result& result);
@@ -1181,6 +1198,8 @@ private:
 	leshper::state _state;
 	terminal _terminal;
 	leshper::input_decoder _decoder;
+	// When the keyboard query's answer stops being worth waiting for (#278).
+	clock::time_point _keyboard_query_deadline{};
 	leshper::cluster_pool _pool;
 	leshper::blitter _blitter;
 	leshper::layout _previous;
