@@ -1,0 +1,406 @@
+#include "lua/callbacks.h"
+
+#include "runtime/abi.h"
+
+extern "C" {
+#include "lauxlib.h"
+#include "lua.h"
+}
+
+#include <cstdio>
+
+// See callbacks.h. Nothing here raises: these are called by the shell, from C,
+// and every Lua call is protected.
+
+namespace lesh::lua {
+
+struct callbacks::hook_record {
+	callbacks* owner = nullptr;
+	int fn_ref = LUA_NOREF;
+	int event_ref = LUA_NOREF;
+	std::uint32_t event = 0;
+	std::uint64_t id = 0;
+	std::string file;
+	std::uint32_t line = 0;
+	std::uint64_t errors = 0;
+	bool reported = false;
+	bool live = false;
+};
+
+struct callbacks::builtin_record {
+	std::string name;
+	std::string file;
+	std::uint32_t line = 0;
+};
+
+struct callbacks::module_record {
+	callbacks* owner = nullptr;
+	int fn_ref = LUA_NOREF;
+	int ctx_ref = LUA_NOREF;
+	std::string name;
+	std::string file;
+	std::uint32_t line = 0;
+	std::uint64_t errors = 0;
+	bool reported = false;
+};
+
+callbacks::callbacks(lua_State* L, lesh_shell* shell) noexcept : _L(L), _shell(shell) {
+	_lane = lua_newthread(L);
+	_lane_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	lua_newtable(L);
+	_builtins_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	lua_newtable(L);
+	_argv_tables_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+}
+
+callbacks::~callbacks() {
+	// THE SHELL OUTLIVES THIS OBJECT, and keeps calling what is registered on
+	// it: every subscription and every row goes, so nothing calls a record that
+	// is about to be freed. The Lua references go with the state.
+	for (const std::unique_ptr<hook_record>& each : _hooks)
+		if (each->live)
+			(void)lesh_hook_remove(_shell, each->id);
+	for (const std::unique_ptr<builtin_record>& each : _builtins)
+		(void)lesh_builtin_unregister(_shell, each->name.data(), each->name.size());
+}
+
+void callbacks::report(std::string_view message) {
+	++_reports;
+	std::fprintf(stderr, "lesh: %.*s\n", static_cast<int>(message.size()), message.data());
+	std::fflush(stderr);
+}
+
+void callbacks::report_once(bool& reported, std::uint64_t& errors, lua_State* L) {
+	++errors;
+	if (reported)
+		return;
+	reported = true;
+	const char* const message = lua_tostring(L, -1);
+	report(message != nullptr ? message : "(error object is not a string)");
+}
+
+// --- hooks ---------------------------------------------------------------------
+
+namespace {
+
+// The fields an event's table carries, set once at subscription so a refresh
+// only overwrites: a table that never grows never reallocates.
+void seed_event_table(lua_State* L, std::uint32_t event) {
+	switch (event) {
+	case LESH_HOOK_PREEXEC:
+		lua_createtable(L, 0, 1);
+		lua_pushliteral(L, "");
+		lua_setfield(L, -2, "line");
+		break;
+	case LESH_HOOK_PRECMD:
+		lua_createtable(L, 0, 2);
+		lua_pushinteger(L, 0);
+		lua_setfield(L, -2, "status");
+		lua_pushinteger(L, 0);
+		lua_setfield(L, -2, "duration_ms");
+		break;
+	case LESH_HOOK_CHPWD:
+		lua_createtable(L, 0, 2);
+		lua_pushliteral(L, "");
+		lua_setfield(L, -2, "old");
+		lua_pushliteral(L, "");
+		lua_setfield(L, -2, "new");
+		break;
+	default:
+		lua_createtable(L, 0, 1);
+		lua_pushinteger(L, 0);
+		lua_setfield(L, -2, "status");
+		break;
+	}
+}
+
+void refresh_event_table(lua_State* L, const lesh_hook_event& ev) {
+	switch (ev.event) {
+	case LESH_HOOK_PREEXEC:
+		lua_pushlstring(L, ev.line != nullptr ? ev.line : "", ev.line_len);
+		lua_setfield(L, -2, "line");
+		break;
+	case LESH_HOOK_PRECMD:
+		lua_pushinteger(L, ev.status);
+		lua_setfield(L, -2, "status");
+		lua_pushnumber(L, static_cast<lua_Number>(ev.duration_ms));
+		lua_setfield(L, -2, "duration_ms");
+		break;
+	case LESH_HOOK_CHPWD:
+		lua_pushlstring(L, ev.old_dir != nullptr ? ev.old_dir : "", ev.old_dir_len);
+		lua_setfield(L, -2, "old");
+		lua_pushlstring(L, ev.new_dir != nullptr ? ev.new_dir : "", ev.new_dir_len);
+		lua_setfield(L, -2, "new");
+		break;
+	default:
+		lua_pushinteger(L, ev.status);
+		lua_setfield(L, -2, "status");
+		break;
+	}
+}
+
+} // namespace
+
+std::int32_t callbacks::add_hook(lua_State* L, std::uint32_t event, int fn_index,
+                                 std::string_view file, std::uint32_t line,
+                                 std::uint64_t& id_out) {
+	hook_record& record = *_hooks.emplace_back(std::make_unique<hook_record>());
+	record.owner = this;
+	record.event = event;
+	record.file.assign(file);
+	record.line = line;
+	const std::int32_t rc = lesh_hook_add(_shell, event, &on_event, &record, &id_out);
+	if (rc != LESH_OK) {
+		_hooks.pop_back();
+		return rc;
+	}
+	record.id = id_out;
+	record.live = true;
+	lua_pushvalue(L, fn_index);
+	record.fn_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	seed_event_table(L, event);
+	record.event_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	return LESH_OK;
+}
+
+std::int32_t callbacks::remove_hook(std::uint64_t id) {
+	for (const std::unique_ptr<hook_record>& each : _hooks) {
+		hook_record& record = *each;
+		if (!record.live || record.id != id)
+			continue;
+		record.live = false;
+		(void)lesh_hook_remove(_shell, id);
+		luaL_unref(_L, LUA_REGISTRYINDEX, record.fn_ref);
+		luaL_unref(_L, LUA_REGISTRYINDEX, record.event_ref);
+		record.fn_ref = record.event_ref = LUA_NOREF;
+		return LESH_OK;
+	}
+	return LESH_ERR_NOTFOUND;
+}
+
+void callbacks::on_event(lesh_shell*, const lesh_hook_event* event, void* record_) {
+	auto& record = *static_cast<hook_record*>(record_);
+	if (!record.live || event == nullptr)
+		return;
+	callbacks& self = *record.owner;
+	lua_State* const L = self._lane;
+	const int base = lua_gettop(L);
+	lua_rawgeti(L, LUA_REGISTRYINDEX, record.fn_ref);
+	lua_rawgeti(L, LUA_REGISTRYINDEX, record.event_ref);
+	refresh_event_table(L, *event);
+	if (lua_pcall(L, 1, 0, 0) != 0)
+		self.report_once(record.reported, record.errors, L);
+	lua_settop(L, base);
+}
+
+std::uint64_t callbacks::hook_errors(std::uint64_t id) const noexcept {
+	for (const std::unique_ptr<hook_record>& each : _hooks)
+		if (each->id == id)
+			return each->errors;
+	return 0;
+}
+
+// --- builtins ------------------------------------------------------------------
+
+std::int32_t callbacks::add_builtin(lua_State* L, std::string_view name, int fn_index,
+                                    std::string_view file, std::uint32_t line) {
+	const std::int32_t rc = lesh_builtin_register(_shell, name.data(), name.size(), &on_builtin, this);
+	if (rc != LESH_OK)
+		return rc;
+	lua_rawgeti(L, LUA_REGISTRYINDEX, _builtins_ref);
+	lua_pushlstring(L, name.data(), name.size());
+	lua_pushvalue(L, fn_index);
+	lua_rawset(L, -3);
+	lua_pop(L, 1);
+	builtin_record* found = nullptr;
+	for (const std::unique_ptr<builtin_record>& each : _builtins)
+		if (each->name == name)
+			found = each.get();
+	if (found == nullptr) {
+		found = _builtins.emplace_back(std::make_unique<builtin_record>()).get();
+		found->name.assign(name);
+	}
+	found->file.assign(file);
+	found->line = line;
+	return LESH_OK;
+}
+
+void callbacks::push_argv(char** argv) {
+	// One table per nesting depth - a builtin run by `lesh.cmd` inside another
+	// gets its own - made on that depth's first use and refreshed after.
+	lua_State* const L = _lane;
+	const std::uint32_t depth = _builtin_depth;
+	lua_rawgeti(L, LUA_REGISTRYINDEX, _argv_tables_ref);
+	lua_rawgeti(L, -1, static_cast<int>(depth) + 1);
+	if (lua_isnil(L, -1)) {
+		lua_pop(L, 1);
+		lua_createtable(L, 4, 0);
+		lua_pushvalue(L, -1);
+		lua_rawseti(L, -3, static_cast<int>(depth) + 1);
+	}
+	lua_remove(L, -2);
+	if (_argv_lengths.size() <= depth)
+		_argv_lengths.resize(depth + 1, 0);
+	std::uint32_t n = 0;
+	for (; argv[n] != nullptr; ++n) {
+		lua_pushstring(L, argv[n]);
+		lua_rawseti(L, -2, static_cast<int>(n) + 1);
+	}
+	for (std::uint32_t i = n; i < _argv_lengths[depth]; ++i) {
+		lua_pushnil(L);
+		lua_rawseti(L, -2, static_cast<int>(i) + 1);
+	}
+	_argv_lengths[depth] = n;
+}
+
+std::int32_t callbacks::on_builtin(lesh_shell*, char** argv, void* self_) {
+	callbacks& self = *static_cast<callbacks*>(self_);
+	lua_State* const L = self._lane;
+	if (argv == nullptr || argv[0] == nullptr)
+		return 2;
+	const int base = lua_gettop(L);
+	// THE ONE TRAMPOLINE, dispatching on the name it was called by.
+	lua_rawgeti(L, LUA_REGISTRYINDEX, self._builtins_ref);
+	lua_getfield(L, -1, argv[0]);
+	lua_remove(L, -2);
+	if (!lua_isfunction(L, -1)) {
+		lua_settop(L, base);
+		return 127;
+	}
+	self.push_argv(argv);
+	++self._builtin_depth;
+	const int rc = lua_pcall(L, 1, 1, 0);
+	--self._builtin_depth;
+	std::int32_t status = 0;
+	if (rc != 0) {
+		const char* const message = lua_tostring(L, -1);
+		self.report(message != nullptr ? message : "(error object is not a string)");
+		status = 1;
+	} else {
+		switch (lua_type(L, -1)) {
+		case LUA_TNUMBER:
+			status = static_cast<std::int32_t>(lua_tointeger(L, -1));
+			break;
+		case LUA_TNIL:
+			break;
+		case LUA_TBOOLEAN:
+			status = lua_toboolean(L, -1) != 0 ? 0 : 1;
+			break;
+		default: {
+			char message[160];
+			std::snprintf(message, sizeof message, "%s: a builtin returns a status number, not a %s",
+			              argv[0], luaL_typename(L, -1));
+			self.report(message);
+			status = 1;
+		}
+		}
+	}
+	lua_settop(L, base);
+	// `print` and `io.write` are stdio's, buffered: drained here, while fd 1 and
+	// 2 are still the builtin's - a redirection's file, a pipeline's pipe, a
+	// `$( )`'s capture - and before the executor puts them back or a child exits.
+	std::fflush(stdout);
+	std::fflush(stderr);
+	return status;
+}
+
+// --- prompt modules --------------------------------------------------------------
+
+std::int32_t callbacks::add_module(lua_State* L, std::string_view name, int fn_index,
+                                   std::string_view file, std::uint32_t line) {
+	if (_prompt == nullptr || _registry == nullptr)
+		return LESH_ERR_NOTFOUND;
+	module_record* record = nullptr;
+	for (const std::unique_ptr<module_record>& each : _modules)
+		if (each->name == name)
+			record = each.get();
+	const bool fresh = record == nullptr;
+	if (fresh) {
+		record = _modules.emplace_back(std::make_unique<module_record>()).get();
+		record->owner = this;
+		record->name.assign(name);
+	}
+	// THE ENGINE REFILLS A NAME IN PLACE, so a re-registration keeps this record
+	// as its userdata and only the function changes.
+	const std::int32_t rc = _prompt->module_register(_registry, record->name.c_str(), &on_render, record);
+	if (rc != LESH_OK) {
+		if (fresh)
+			_modules.pop_back();
+		return rc;
+	}
+	if (record->fn_ref != LUA_NOREF)
+		luaL_unref(L, LUA_REGISTRYINDEX, record->fn_ref);
+	lua_pushvalue(L, fn_index);
+	record->fn_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	if (record->ctx_ref == LUA_NOREF) {
+		lua_createtable(L, 0, 2);
+		lua_pushinteger(L, 0);
+		lua_setfield(L, -2, "status");
+		lua_pushliteral(L, "");
+		lua_setfield(L, -2, "arg");
+		record->ctx_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	}
+	record->file.assign(file);
+	record->line = line;
+	record->reported = false;
+	return LESH_OK;
+}
+
+std::int32_t callbacks::on_render(lesh_prompt_context* context, void* record_) {
+	auto& record = *static_cast<module_record*>(record_);
+	callbacks& self = *record.owner;
+	const prompt_abi& verbs = *self._prompt;
+	lua_State* const L = self._lane;
+	const int base = lua_gettop(L);
+	lua_rawgeti(L, LUA_REGISTRYINDEX, record.fn_ref);
+	lua_rawgeti(L, LUA_REGISTRYINDEX, record.ctx_ref);
+	std::int32_t status = 0;
+	(void)verbs.last_status(context, &status);
+	lua_pushinteger(L, status);
+	lua_setfield(L, -2, "status");
+	// The placement's argument, through a scratch whose size is kept.
+	if (self._arg_scratch.size() < 64)
+		self._arg_scratch.resize(64);
+	std::size_t length = 0;
+	if (verbs.arg(context, self._arg_scratch.data(), self._arg_scratch.size(), &length)
+	    == LESH_ERR_TOOSMALL) {
+		self._arg_scratch.resize(length);
+		(void)verbs.arg(context, self._arg_scratch.data(), self._arg_scratch.size(), &length);
+	}
+	if (length != 0)
+		lua_pushlstring(L, self._arg_scratch.data(), length);
+	else
+		lua_pushnil(L);
+	lua_setfield(L, -2, "arg");
+
+	self._in_module = true;
+	const int rc = lua_pcall(L, 1, 1, 0);
+	self._in_module = false;
+	std::int32_t answer = LESH_PROMPT_OMITTED;
+	if (rc != 0) {
+		self.report_once(record.reported, record.errors, L);
+	} else if (lua_type(L, -1) == LUA_TSTRING) {
+		size_t n = 0;
+		const char* const text = lua_tolstring(L, -1, &n);
+		if (n != 0) {
+			(void)verbs.write(context, text, n);
+			answer = LESH_PROMPT_READY;
+		}
+	} else if (!lua_isnil(L, -1) && !(lua_isboolean(L, -1) && lua_toboolean(L, -1) == 0)) {
+		lua_pushfstring(L, "prompt module %s (%s:%d) returned a %s, not a string",
+		                record.name.c_str(), record.file.c_str(), static_cast<int>(record.line),
+		                luaL_typename(L, -1));
+		self.report_once(record.reported, record.errors, L);
+	}
+	lua_settop(L, base);
+	return answer;
+}
+
+std::uint64_t callbacks::module_errors(std::string_view name) const noexcept {
+	for (const std::unique_ptr<module_record>& each : _modules)
+		if (each->name == name)
+			return each->errors;
+	return 0;
+}
+
+} // namespace lesh::lua

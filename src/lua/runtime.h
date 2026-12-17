@@ -39,7 +39,9 @@ class tree_walking_executor;
 namespace lesh::lua {
 
 class binding_host;
+class callbacks;
 class key_bindings;
+struct prompt_abi;
 
 class runtime {
 public:
@@ -80,8 +82,15 @@ public:
 	// object or be detached first.
 	void attach_editor(lesh_registry* registry, binding_host* host) noexcept;
 
+	// The prompt verbs `lesh.prompt` calls (#260), from the host that links
+	// them; null - every unit test that does not ask - means no prompt engine.
+	// Attached before or after the state exists; must outlive this object.
+	void attach_prompt(const prompt_abi* verbs) noexcept;
+
 	// The bindings: null until the state exists.
 	[[nodiscard]] key_bindings* bindings() noexcept { return _bindings.get(); }
+	// Hooks, builtins and prompt modules (#260): null until the state exists.
+	[[nodiscard]] callbacks* shell_callbacks() noexcept { return _callbacks.get(); }
 
 	// The state, created on first use (null if it cannot be).
 	[[nodiscard]] lua_State* lua() { return state(); }
@@ -100,7 +109,9 @@ private:
 	lua_State* _L = nullptr;
 	lesh_registry* _registry = nullptr;
 	binding_host* _host = nullptr;
+	const prompt_abi* _prompt = nullptr;
 	std::unique_ptr<key_bindings> _bindings;
+	std::unique_ptr<callbacks> _callbacks;
 	std::string _last_error;
 	bool _report = true;
 };

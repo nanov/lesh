@@ -1,0 +1,132 @@
+#pragma once
+
+// Hooks, Lua builtins and prompt modules (#260, ADR-0013): the Lua functions
+// the SHELL calls - at an event site, from the command search, from a prompt
+// render - as opposed to the ones a key calls (key_bindings.h).
+//
+// THROUGH THE ABI, LIKE EVERYTHING ELSE. A hook is a `lesh_hook_add`
+// subscription, a builtin a `lesh_builtin_register` row, a module a
+// `lesh_prompt_module_register` module; each carries a record of this class's
+// as its userdata, and the record holds the Lua function's registry reference
+// and its provenance (file:line). The shell decides when to call; this class
+// only turns the call into a Lua one.
+//
+// ONE LUA THREAD, THE COMMAND LANE'S. Every call here runs on `_lane`, a thread
+// made once from the main state: a hook and a builtin run where commands run -
+// the execution fiber in fiber mode, the host's stack inline, before the loop
+// and after it - and a module runs where the prompt renders, which is the same
+// lane. A call nested inside another (a builtin run by `lesh.cmd` inside a
+// hook) stacks on the same thread above it, as any Lua call does; nothing here
+// clears the thread's stack, only what it pushed.
+//
+// WARM, NOTHING IS ALLOCATED ON LESH'S SIDE. Each hook owns one event table,
+// made at subscription with every field it will carry and refreshed in place
+// before each call; each module owns one context table the same way; a
+// builtin's argv table is one per nesting depth, reused. What the Lua function
+// itself allocates is the user's.
+//
+// ERRORS. A hook's or a module's error is printed once, as `lesh: <message>`,
+// then counted; the hook stays subscribed and the module renders empty. A
+// builtin's error is printed every time - the user ran it - and its status is 1.
+
+#include "ui/prompt/abi.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+struct lua_State;
+typedef struct lesh_shell lesh_shell;
+typedef struct lesh_hook_event lesh_hook_event;
+
+namespace lesh::lua {
+
+// The prompt verbs this binding calls, handed in by the host that links them
+// (`lesh_lua` sits below `lesh_ui`, which defines them). Null until a host with
+// a prompt engine attaches one; every prompt function then answers "notfound".
+struct prompt_abi {
+	decltype(&lesh_prompt_module_register) module_register;
+	decltype(&lesh_prompt_write) write;
+	decltype(&lesh_prompt_arg) arg;
+	decltype(&lesh_prompt_last_status) last_status;
+	decltype(&lesh_prompt_set_surfaces) set_surfaces;
+};
+
+class callbacks {
+public:
+	callbacks(lua_State* L, lesh_shell* shell) noexcept;
+	~callbacks();
+
+	callbacks(const callbacks&) = delete;
+	callbacks& operator=(const callbacks&) = delete;
+
+	void set_prompt(const prompt_abi* verbs, lesh_registry* registry) noexcept {
+		_prompt = verbs;
+		_registry = registry;
+	}
+	[[nodiscard]] const prompt_abi* prompt() const noexcept { return _prompt; }
+	[[nodiscard]] lesh_registry* registry() const noexcept { return _registry; }
+
+	// `lesh.api.hook_add(event, fn, file, line)`: subscribes the function at
+	// `fn_index`. LESH_OK with `id_out` set, or the verb's status.
+	std::int32_t add_hook(lua_State* L, std::uint32_t event, int fn_index, std::string_view file,
+	                      std::uint32_t line, std::uint64_t& id_out);
+	// `lesh.api.hook_remove(id)`. LESH_ERR_NOTFOUND when it is not subscribed.
+	std::int32_t remove_hook(std::uint64_t id);
+
+	// `lesh.api.builtin_register(name, fn, file, line)`.
+	std::int32_t add_builtin(lua_State* L, std::string_view name, int fn_index,
+	                         std::string_view file, std::uint32_t line);
+
+	// `lesh.api.prompt_module_register(name, fn, file, line)`.
+	std::int32_t add_module(lua_State* L, std::string_view name, int fn_index,
+	                        std::string_view file, std::uint32_t line);
+
+	// Whether a prompt module is running: `lesh.run` and `lesh.cmd` raise inside
+	// one, because a module must not fork or wait (ADR-0013's per-prompt class).
+	[[nodiscard]] bool in_module() const noexcept { return _in_module; }
+
+	// For tests: how many times hook `id` failed, and how many lines were
+	// printed for failures of any kind.
+	[[nodiscard]] std::uint64_t hook_errors(std::uint64_t id) const noexcept;
+	[[nodiscard]] std::uint64_t module_errors(std::string_view name) const noexcept;
+	[[nodiscard]] std::size_t reports() const noexcept { return _reports; }
+
+	struct hook_record;
+	struct builtin_record;
+	struct module_record;
+
+private:
+	static void on_event(lesh_shell* shell, const lesh_hook_event* event, void* record);
+	static std::int32_t on_builtin(lesh_shell* shell, char** argv, void* self);
+	static std::int32_t on_render(lesh_prompt_context* context, void* record);
+
+	void report(std::string_view message);
+	void report_once(bool& reported, std::uint64_t& errors, lua_State* L);
+	void push_argv(char** argv);
+
+	lua_State* _L;
+	lua_State* _lane = nullptr;
+	int _lane_ref = -2;  // LUA_NOREF
+	// name -> function, for the builtin trampoline's dispatch on argv[0], and
+	// the argv tables by nesting depth.
+	int _builtins_ref = -2;
+	int _argv_tables_ref = -2;
+	std::vector<std::uint32_t> _argv_lengths;
+	std::uint32_t _builtin_depth = 0;
+	lesh_shell* _shell;
+	const prompt_abi* _prompt = nullptr;
+	lesh_registry* _registry = nullptr;
+	std::vector<std::unique_ptr<hook_record>> _hooks;
+	std::vector<std::unique_ptr<builtin_record>> _builtins;
+	std::vector<std::unique_ptr<module_record>> _modules;
+	// A module's placement argument, copied out; capacity kept so a warm read
+	// is free.
+	std::string _arg_scratch;
+	std::size_t _reports = 0;
+	bool _in_module = false;
+};
+
+} // namespace lesh::lua

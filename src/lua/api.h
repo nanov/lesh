@@ -16,12 +16,14 @@ typedef struct lesh_shell lesh_shell;
 
 namespace lesh::lua {
 
+class callbacks;
 class key_bindings;
 struct run_outcome;
 
 // Pushes a new `lesh.api` table whose functions act on `shell` and, for the
 // editor's verbs (#259), on `bindings`' registry.
-void push_api(lua_State* L, lesh_shell* shell, key_bindings& bindings);
+// The hook, builtin and prompt verbs (#260) act through `shell_callbacks`.
+void push_api(lua_State* L, lesh_shell* shell, key_bindings& bindings, callbacks& shell_callbacks);
 
 // `lesh.run`'s answer: the result table, or `nil, err` when the program never
 // started. Answers how many values it pushed.

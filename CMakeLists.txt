@@ -477,6 +477,8 @@ add_library(lesh_lua STATIC
 	src/lua/bindings.cpp
 	src/lua/bindings.h
 	src/lua/cache.cpp
+	src/lua/callbacks.cpp
+	src/lua/callbacks.h
 	src/lua/cache.h
 	src/lua/key_bindings.cpp
 	src/lua/key_bindings.h
@@ -556,6 +558,7 @@ add_library(lesh_ui STATIC
 	src/ui/prompt/prompt.cpp
 	src/ui/prompt/prompt.h
 	src/ui/prompt/module.h
+	src/ui/prompt/module_char.h
 	src/ui/prompt/module_duration.h
 	src/ui/prompt/module_env.h
 	src/ui/prompt/module_jobs.h
@@ -683,6 +686,7 @@ add_executable(lesh_tests
 	tests/unit/leshper_replay_tests.cpp
 	tests/unit/log_tests.cpp
 	tests/unit/lua_tests.cpp
+	tests/unit/lua_hooks_tests.cpp
 	tests/unit/lua_keys_tests.cpp
 	tests/unit/leshper_decoration_tests.cpp
 	tests/unit/leshper_layout_tests.cpp

@@ -3,7 +3,9 @@
 #include "leshper/abi.h"
 #include "leshper/keymap.h"
 #include "leshper/registry.h"
+#include "lua/callbacks.h"
 #include "lua/runtime.h"
+#include "ui/prompt/abi.h"
 #include "ui/completion.h"
 #include "ui/consoles.h"
 #include "ui/directory_cache.h"
@@ -134,6 +136,13 @@ namespace {
 // gives real bodies - the operand grammar the builtin hands over is the language,
 // and the parse happens on this side of the boundary because only this side has
 // the registry to resolve a module name against.
+
+// The prompt verbs `lesh.prompt` calls (#260): `lesh_lua` sits below this
+// library and cannot link them, so the session hands them over.
+constexpr lua::prompt_abi kLuaPromptVerbs{
+	&lesh_prompt_module_register, &lesh_prompt_write, &lesh_prompt_arg, &lesh_prompt_last_status,
+	&lesh_prompt_set_surfaces,
+};
 
 class prompt_console_impl final : public runtime::prompt_console {
 public:
@@ -516,6 +525,13 @@ private:
 	// Scores a visit when the logical `$PWD` is not the one the last boundary
 	// saw (#251).
 	void note_working_directory();
+	// THE ZSH HOOK FUNCTIONS (#260): runs the shell function `name`, with `arg`
+	// as `$1` when given, if it is defined - a flag check when it is not - and
+	// puts `$?` back as it found it.
+	void run_hook_function(runtime::shell_state::hook_function which, std::string_view name,
+	                       const std::string_view* arg);
+	// `precmd`: the function, then the Lua subscribers, before a prompt.
+	void before_prompt(int status, std::uint64_t duration_ms);
 
 	// The composer's door to `shell_state`, for the `env` module. A trampoline
 	// because `prompt::state` carries a C function pointer and a context - it is
@@ -632,6 +648,10 @@ private:
 	// directory a shell starts in is not a visit, as it is not to zoxide's hook.
 	std::string _visited_pwd;
 	bool _visited_seeded = false;
+	// The `chpwd` event's `old`, copied before `_visited_pwd` moves on (#260).
+	std::string _previous_pwd;
+	// A hook function's call line, built here so a warm one reuses the storage.
+	std::string _hook_call;
 
 	bool _cancelled = false;
 	// Scratch for the accept action, and scratch for the prompt. Members so
@@ -1111,22 +1131,79 @@ void session::note_working_directory() {
 	// and one compare when nothing moved; `visit`'s own cost when something did.
 	// zsh's `chpwd` variant would also score the directories a single line
 	// passed THROUGH (`cd a; cd b`) - the boundary sees where it ended.
-	if (_providers.directories == nullptr)
-		return;
+	//
+	// AND `chpwd` (#260), at the same boundary: the directory is tracked whether
+	// or not a store exists, and the event fires - a flag check when nobody
+	// listens - when it moved. Like the visit, the first boundary only seeds: the
+	// directory a shell starts in is not a change.
 	std::string_view pwd;
 	if (!_state.lookup(std::string_view{"PWD"}, pwd) || pwd.empty())
 		return;
 	if (_visited_seeded && pwd == _visited_pwd)
 		return;
 	const bool first = !_visited_seeded;
+	const bool hooked = _state.hooked(LESH_HOOK_CHPWD)
+	                    || _state.has_hook_function(runtime::shell_state::hook_function::chpwd);
+	if (hooked && !first)
+		_previous_pwd.swap(_visited_pwd);
 	_visited_pwd.assign(pwd);
 	_visited_seeded = true;
 	if (first)
+		return;
+	if (hooked) {
+		// The function first, then the subscribers, as zsh runs `chpwd` before
+		// `chpwd_functions`. A copy of the new directory: the function may move.
+		run_hook_function(runtime::shell_state::hook_function::chpwd, "chpwd", nullptr);
+		if (_state.hooked(LESH_HOOK_CHPWD)) {
+			lesh_hook_event ev{};
+			ev.event = LESH_HOOK_CHPWD;
+			ev.old_dir = _previous_pwd.data();
+			ev.old_dir_len = _previous_pwd.size();
+			ev.new_dir = _visited_pwd.data();
+			ev.new_dir_len = _visited_pwd.size();
+			_state.run_hooks(ev);
+		}
+	}
+	if (_providers.directories == nullptr)
 		return;
 	std::string_view home;
 	if (!_state.lookup(std::string_view{"HOME"}, home))
 		home = {};
 	_providers.directories->visit(_visited_pwd, unix_seconds(), home);
+}
+
+void session::run_hook_function(runtime::shell_state::hook_function which, std::string_view name,
+                                const std::string_view* arg) {
+	if (!_state.has_hook_function(which))
+		return;
+	// BY NAME, QUOTED, through the executor's door - `run_function`'s way - with
+	// the argument single-quoted, so nothing in the line is expanded twice.
+	_hook_call.assign(name);
+	if (arg != nullptr) {
+		_hook_call += " '";
+		for (const char c : *arg) {
+			if (c == '\'')
+				_hook_call += "'\\''";
+			else
+				_hook_call += c;
+		}
+		_hook_call += '\'';
+	}
+	const int status_before = _state.last_status();
+	(void)_executor.run_input(_hook_call, false);
+	_state.set_last_status(status_before);
+}
+
+void session::before_prompt(int status, std::uint64_t duration_ms) {
+	run_hook_function(runtime::shell_state::hook_function::precmd, "precmd", nullptr);
+	if (!_state.hooked(LESH_HOOK_PRECMD))
+		return;
+	lesh_hook_event ev{};
+	ev.event = LESH_HOOK_PRECMD;
+	ev.status = status;
+	ev.duration_ms = duration_ms;
+	_state.run_hooks(ev);
+	_state.set_last_status(status);
 }
 
 void session::reconcile_prompt_timer() {
@@ -1211,6 +1288,17 @@ std::int32_t session::execute(std::string_view line) {
 		// what a user means by "how long did that take", and it is measured here
 		// because this call is the only side that knows when the command began and
 		// when it ended - the loop is inside it for the whole of it.
+		// `preexec` (#260): the function with the line as `$1`, then the Lua
+		// subscribers - each a flag check when there is none.
+		run_hook_function(runtime::shell_state::hook_function::preexec, "preexec", &line);
+		if (_state.hooked(LESH_HOOK_PREEXEC)) {
+			lesh_hook_event ev{};
+			ev.event = LESH_HOOK_PREEXEC;
+			ev.line = line.data();
+			ev.line_len = line.size();
+			_state.run_hooks(ev);
+		}
+
 		const auto began = std::chrono::steady_clock::now();
 		const int status = _executor.run_input(line);
 		const auto elapsed = std::chrono::steady_clock::now() - began;
@@ -1228,6 +1316,14 @@ std::int32_t session::execute(std::string_view line) {
 	// the deadlock it used to avoid: this call is a frame inside
 	// `event_loop::accept_current_line`, which reads the flag the statement after
 	// it returns.
+	// THE HOOKS (#260), on the command lane - here, inside `execute` - where
+	// waiting is allowed: `chpwd` if the line moved, then `precmd`, so a prompt
+	// variable either sets is in the render below. zsh's order.
+	if (!_executor.exit_requested()) {
+		note_working_directory();
+		before_prompt(_state.last_status(), _last_duration_ms);
+	}
+
 	if (_executor.exit_requested())
 		_loop.request_stop();
 
@@ -1474,6 +1570,8 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 		// runs: `lesh.keymap` and `lesh.action` write into the same registry a
 		// key dispatches through, and a binding's `lesh.run` suspends to the loop.
 		_lua->attach_editor(&context_of(_loop.editor()).actions(), &_loop.lua_host());
+		// And the prompt verbs `lesh.prompt` reaches the engine through (#260).
+		_lua->attach_prompt(&kLuaPromptVerbs);
 		_loop.attach_lua(&*_lua);
 		if (_lua->run_init())
 			refresh_prompt();
@@ -1490,6 +1588,16 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	if (!_signals.install())
 		LESH_LOG(log::level::warn, log::category::loop,
 		         "some signal dispositions could not be installed");
+
+	// `precmd` BEFORE THE FIRST PROMPT TOO (#260), as zsh runs it: a prompt a
+	// hook builds has to be there from the start. Nothing has run, so the event
+	// says status 0 and no time. Only when a hook exists does the prompt render
+	// again.
+	if (_state.hooked(LESH_HOOK_PRECMD)
+	    || _state.has_hook_function(runtime::shell_state::hook_function::precmd)) {
+		before_prompt(_state.last_status(), 0);
+		refresh_prompt();
+	}
 
 	// AND THE READ, ON THIS THREAD (#201). This was `_loop.start(); _actor.run();
 	// _loop.stop();` - a thread spawned for the editor and this one turned into
@@ -1511,6 +1619,18 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	// wants to complain would read.
 	if (_providers.recorder != nullptr)
 		(void)_providers.recorder->save();
+
+	// `exit` (#260): the subscribers, once, with the status the shell is about
+	// to leave with, before the EXIT trap and before anything is torn down. The
+	// loop has returned, so this is the host's stack and waiting is allowed.
+	if (_state.hooked(LESH_HOOK_EXIT)) {
+		lesh_hook_event ev{};
+		ev.event = LESH_HOOK_EXIT;
+		ev.status = _state.last_status();
+		const int status_before = _state.last_status();
+		_state.run_hooks(ev);
+		_state.set_last_status(status_before);
+	}
 
 	// The EXIT trap, deferred all session, runs exactly once and here.
 	const int status = _executor.finish(_state.last_status());

@@ -1,8 +1,10 @@
 #include "lua/runtime.h"
 
 #include "lua/bindings.h"
+#include "lua/callbacks.h"
 #include "lua/key_bindings.h"
 #include "lua/cache.h"
+#include "runtime/abi.h"
 #include "runtime/executor.h"
 #include "runtime/shell_state.h"
 
@@ -146,6 +148,8 @@ runtime::runtime(lesh::runtime::shell_state& state,
 	: _state(state), _executor(executor), _where(std::move(where)) {}
 
 runtime::~runtime() {
+	// Its subscriptions and builtin rows go first: the shell outlives this.
+	_callbacks.reset();
 	if (_L != nullptr)
 		lua_close(_L);
 	_bindings.reset();
@@ -158,6 +162,14 @@ void runtime::attach_editor(lesh_registry* registry, binding_host* host) noexcep
 		_bindings->set_registry(registry);
 		_bindings->set_host(host);
 	}
+	if (_callbacks != nullptr)
+		_callbacks->set_prompt(_prompt, registry);
+}
+
+void runtime::attach_prompt(const prompt_abi* verbs) noexcept {
+	_prompt = verbs;
+	if (_callbacks != nullptr)
+		_callbacks->set_prompt(verbs, _registry);
 }
 
 lua_State* runtime::state() {
@@ -204,6 +216,8 @@ lua_State* runtime::state() {
 
 	_bindings = std::make_unique<key_bindings>(L, _state, _registry);
 	_bindings->set_host(_host);
+	_callbacks = std::make_unique<callbacks>(L, lesh::runtime::abi_handle(_state));
+	_callbacks->set_prompt(_prompt, _registry);
 	install_lesh_global(L, *this);
 	_L = L;
 	return _L;

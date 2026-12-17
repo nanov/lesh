@@ -691,13 +691,25 @@ local function color_variable(slot)
 	return "LESH_COLOR_" .. upper((gsub(slot, "[^a-z0-9]", "_")))
 end
 
+-- A `lesh.styles` value as the grammar's spelling (#260); set below.
+local style_to_spec
+
 local function check_styles(map)
 	for slot, style in next, map do
+		if type(style) == "number" then
+			local spec = style_to_spec(style)
+			if spec == nil then
+				error("lesh.theme.set: " .. tostring(slot) .. ": not a style: " .. style, 3)
+			end
+			map[slot] = spec
+			style = spec
+		end
 		if type(slot) ~= "string" or slot == "" then
 			error("lesh.theme.set: a slot must be a non-empty string, not " .. type(slot), 3)
 		end
 		if type(style) ~= "string" then
-			error("lesh.theme.set: " .. slot .. ": a style must be a string, not " .. type(style), 3)
+			error("lesh.theme.set: " .. slot .. ": a style must be a lesh.styles value or a string, not "
+				.. type(style), 3)
 		end
 	end
 	local bad = api.style_check(map)
@@ -769,8 +781,405 @@ local function run(argv, opts)
 	return result, err
 end
 
+-- --- lesh.on (#260) --------------------------------------------------------------
+--
+-- A subscription is `lesh_hook_add` with a record carrying the function, its
+-- event table and its file:line (callbacks.cpp). The handle unsubscribes.
+
+local hook_names
+
+local handle_meta = {
+	__index = {
+		off = function(self)
+			if self.id ~= nil then
+				api.hook_remove(self.id)
+				self.id = nil
+			end
+		end,
+	},
+}
+
+local function on(event, fn)
+	if type(event) ~= "string" then
+		error("lesh.on: event must be a string, not " .. type(event), 2)
+	end
+	if type(fn) ~= "function" then
+		error("lesh.on: " .. event .. ": handler must be a function, not " .. type(fn), 2)
+	end
+	local id_of_event = api.hook_event_id(event)
+	if id_of_event == nil then
+		hook_names = hook_names or names_from(api.hook_event_name)
+		error("lesh.on: unknown event '" .. event .. "'" .. hint(closest(event, hook_names)), 2)
+	end
+	local file, line = caller(1)
+	local id = api.hook_add(id_of_event, fn, file, line)
+	return setmetatable({ id = id, event = event }, handle_meta)
+end
+
+-- --- lesh.builtin (#260) ------------------------------------------------------------
+
+local function builtin(name, fn)
+	if type(name) ~= "string" or not is_alias_name(name) or find(name, "/", 1, true) then
+		error("lesh.builtin: " .. tostring(name) .. ": not a command name", 2)
+	end
+	if type(fn) ~= "function" then
+		error("lesh.builtin: " .. name .. ": body must be a function, not " .. type(fn), 2)
+	end
+	local file, line = caller(1)
+	if api.builtin_register(name, fn, file, line) == nil then
+		error("lesh.builtin: " .. name .. ": is a shell builtin and cannot be replaced", 2)
+	end
+end
+
+-- --- lesh.styles (#260) -------------------------------------------------------------
+--
+-- A STYLE IS ONE INTEGER, AN INTERNED ID. Its parts - a foreground and a
+-- background colour (`LESH_COLOR_*`: default, a 256-palette index, or 24-bit
+-- truecolour, 25 bits each) and seven attribute bits - need 57 bits, past the
+-- 53 a Lua number holds exactly, so the integer names a row of three numbers
+-- here rather than packing them. `S(...)` merges its arguments' rows (a later
+-- colour wins, attributes OR) and interns the result: a lookup through three
+-- nested tables, no allocation once that style exists. Strings are sugar,
+-- parsed once by the style grammar.
+
+local COLOR_INDEXED, COLOR_RGB = 0x100, 0x1000000
+local style_fg, style_bg, style_attrs = {}, {}, {}
+local style_index = {}
+local style_count = 0
+local style_of_spec = {}
+
+local function intern_style(fg, bg, attrs)
+	local by_bg = style_index[fg]
+	if by_bg == nil then
+		by_bg = {}
+		style_index[fg] = by_bg
+	end
+	local by_attrs = by_bg[bg]
+	if by_attrs == nil then
+		by_attrs = {}
+		by_bg[bg] = by_attrs
+	end
+	local id = by_attrs[attrs]
+	if id == nil then
+		style_count = style_count + 1
+		id = style_count
+		style_fg[id], style_bg[id], style_attrs[id] = fg, bg, attrs
+		by_attrs[attrs] = id
+	end
+	return id
+end
+
+-- A style argument to its id: an id, or a spec string parsed once. Nil and
+-- why when it is neither.
+local function style_id(value)
+	local t = type(value)
+	if t == "number" then
+		if style_fg[value] == nil then
+			return nil, "not a style: " .. tostring(value)
+		end
+		return value
+	end
+	if t == "string" then
+		local id = style_of_spec[value]
+		if id == nil then
+			local fg, bg, attrs = api.style_parse(value)
+			if fg == nil then
+				return nil, "not a style: '" .. value .. "'"
+			end
+			id = intern_style(fg, bg, attrs)
+			style_of_spec[value] = id
+		end
+		return id
+	end
+	return nil, "a style must be a lesh.styles value or a string, not " .. t
+end
+
+local function check_style(value, who, level)
+	local id, why = style_id(value)
+	if id == nil then
+		error(who .. ": " .. why, level + 1)
+	end
+	return id
+end
+
+local NONE = intern_style(0, 0, 0)
+local style_names = {}
+local styles_base = {}
+local function name_style(name, fg, bg, attrs)
+	styles_base[name] = intern_style(fg, bg, attrs)
+	style_names[#style_names + 1] = name
+end
+local color_words = { "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white" }
+for i, word in ipairs(color_words) do
+	name_style(word, COLOR_INDEXED + i - 1, 0, 0)
+	name_style("bright_" .. word, COLOR_INDEXED + i + 7, 0, 0)
+end
+local attribute_words = {
+	bold = 0x01, dim = 0x02, italic = 0x04, underline = 0x08, undercurl = 0x10,
+	strikethrough = 0x20, reverse = 0x40,
+}
+for word, bit_value in next, attribute_words do
+	name_style(word, 0, 0, bit_value)
+end
+styles_base.none = NONE
+style_names[#style_names + 1] = "none"
+
+local styles_methods = {
+	-- The 256-colour palette's entry `n`, as a foreground.
+	fg = function(n)
+		if type(n) ~= "number" or n < 0 or n > 255 or n % 1 ~= 0 then
+			error("lesh.styles.fg: an index 0-255, not " .. tostring(n), 2)
+		end
+		return intern_style(COLOR_INDEXED + n, 0, 0)
+	end,
+	-- A truecolour foreground, `0xRRGGBB`.
+	hex = function(rgb)
+		if type(rgb) ~= "number" or rgb < 0 or rgb > 0xFFFFFF or rgb % 1 ~= 0 then
+			error("lesh.styles.hex: a colour 0x000000-0xFFFFFF, not " .. tostring(rgb), 2)
+		end
+		return intern_style(COLOR_RGB + rgb, 0, 0)
+	end,
+	-- The colour of `style` (its foreground) as a background.
+	bg = function(value)
+		local id = check_style(value, "lesh.styles.bg", 2)
+		return intern_style(0, style_fg[id], 0)
+	end,
+}
+
+local styles = setmetatable({}, {
+	__index = function(_, name)
+		local v = styles_base[name] or styles_methods[name]
+		if v == nil then
+			local file, line = caller(1)
+			unknown(file, line, "style", tostring(name), style_names)
+		end
+		return v
+	end,
+	__call = function(_, ...)
+		local fg, bg, attrs = 0, 0, 0
+		for i = 1, select("#", ...) do
+			local id = check_style((select(i, ...)), "lesh.styles", 2)
+			if style_fg[id] ~= 0 then
+				fg = style_fg[id]
+			end
+			if style_bg[id] ~= 0 then
+				bg = style_bg[id]
+			end
+			attrs = bor(attrs, style_attrs[id])
+		end
+		return intern_style(fg, bg, attrs)
+	end,
+})
+
+-- A style id back to the grammar's spelling, for the theme's variables.
+local attribute_order = { "bold", "dim", "italic", "underline", "undercurl", "strikethrough", "reverse" }
+local function color_spec(c)
+	if c >= COLOR_RGB then
+		return string.format("#%06x", c - COLOR_RGB)
+	end
+	return tostring(c - COLOR_INDEXED)
+end
+local function style_spec(id)
+	local parts = {}
+	local fg, bg = style_fg[id], style_bg[id]
+	if fg ~= 0 or bg ~= 0 then
+		parts[1] = (fg ~= 0 and color_spec(fg) or "") .. (bg ~= 0 and ("+" .. color_spec(bg)) or "")
+	end
+	for _, word in ipairs(attribute_order) do
+		if band(style_attrs[id], attribute_words[word]) ~= 0 then
+			parts[#parts + 1] = word
+		end
+	end
+	return table.concat(parts, ".")
+end
+
+-- lesh.theme.set takes the same values.
+style_to_spec = function(id)
+	if style_fg[id] == nil then
+		return nil
+	end
+	return style_spec(id)
+end
+
+-- --- lesh.prompt (#260) -------------------------------------------------------------
+--
+-- A PROMPT IS A TYPED VALUE. Each constructor returns one segment table - a
+-- module's name, its pen as three numbers, its slots - and `P(...)` one list of
+-- them: one table per segment, one per prompt, nothing else. `P.set` hands the
+-- lists to the engine in ONE crossing, which builds them through the same
+-- builder a template reaches: no string is written and re-parsed. A string
+-- argument to `P.set` is the `prompt` builtin's template language; a string
+-- inside `P(...)` or `P.group(...)` is plain text.
+
+local SEGMENT, PROMPT = {}, {}
+local segment_options = { type = "string", prefix = "string", postfix = "string" }
+local segment_option_names = sorted_keys(segment_options)
+
+-- ONE TABLE, SIZED ONCE: every field a segment can carry is named in the
+-- constructor, so the table is made with room for all of them and an option
+-- set after never grows it. Two blocks (the table and its hash part).
+local function segment(module, style, who, level, type_slot, prefix)
+	local id = style == nil and NONE or check_style(style, who, level + 1)
+	return setmetatable({
+		module = module, fg = style_fg[id], bg = style_bg[id], attrs = style_attrs[id],
+		type = type_slot, prefix = prefix, postfix = nil,
+	}, SEGMENT)
+end
+
+local function text_segment(text)
+	return segment("literal", nil, nil, 0, nil, text)
+end
+
+local function apply_options(seg, opts, who)
+	if opts == nil then
+		return seg
+	end
+	if type(opts) ~= "table" then
+		error(who .. ": options must be a table, not " .. type(opts), 3)
+	end
+	for k, v in next, opts do
+		local want = segment_options[k]
+		if want == nil then
+			local file, line = caller(2)
+			unknown(file, line, who .. " option", tostring(k), segment_option_names)
+		elseif type(v) ~= want then
+			error(who .. ": option " .. k .. " must be a " .. want .. ", not " .. type(v), 3)
+		else
+			seg[k] = v
+		end
+	end
+	return seg
+end
+
+-- Segments from varargs, as one list made at its final size: a segment as it
+-- is, a string as text.
+local function segments_of(who, ...)
+	local list = { ... }
+	for i = 1, select("#", ...) do
+		local s = list[i]
+		if type(s) == "string" then
+			list[i] = text_segment(s)
+		elseif getmetatable(s) ~= SEGMENT then
+			error(who .. ": argument " .. i .. " is not a segment (a " .. type(s) .. ")", 3)
+		end
+	end
+	return list
+end
+
+local function check_char_text(t)
+	if t ~= nil and (type(t) ~= "string" or find(t, " ", 1, true)) then
+		error("lesh.prompt.char: texts are strings without blanks", 3)
+	end
+end
+
+local function check_text(text, who)
+	if type(text) ~= "string" or text == "" then
+		error(who .. ": text must be a non-empty string, not " .. type(text), 3)
+	end
+end
+
+local prompt_constructors = {
+	text = function(text)
+		check_text(text, "lesh.prompt.text")
+		return text_segment(text)
+	end,
+	literal = function(text, style)
+		check_text(text, "lesh.prompt.literal")
+		return segment("literal", style, "lesh.prompt.literal", 2, nil, text)
+	end,
+	-- The prompt character: `normal` for a user, `root` for uid 0.
+	char = function(normal, root, style)
+		check_char_text(normal)
+		check_char_text(root)
+		local slot = root == nil and (normal or "") or ((normal or "") .. " " .. root)
+		return segment("char", style, "lesh.prompt.char", 2, slot)
+	end,
+	env = function(name, style, opts)
+		if type(name) ~= "string" or not is_name(name) then
+			error("lesh.prompt.env: a variable name, not " .. tostring(name), 2)
+		end
+		local seg = apply_options(segment("env", style, "lesh.prompt.env", 2, name), opts,
+			"lesh.prompt.env")
+		seg.type = name
+		return seg
+	end,
+	group = function(...)
+		return setmetatable(segments_of("lesh.prompt.group", ...), SEGMENT)
+	end,
+}
+
+local prompt_methods = {
+	MAIN = 0,
+	CONTINUATION = 1,
+	-- `set(main[, continuation])`: prompt values or template strings; nil
+	-- leaves that surface as it is. Both apply, or neither.
+	set = function(main, continuation)
+		for _, v in ipairs{ main or false, continuation or false } do
+			if v ~= false and type(v) ~= "string" and getmetatable(v) ~= PROMPT then
+				error("lesh.prompt.set: expected lesh.prompt(...) or a template string, not "
+					.. type(v), 2)
+			end
+		end
+		local surface, why = api.prompt_set(main, continuation)
+		if surface == false then
+			return nil, "no prompt engine (no line editor)"
+		end
+		if surface ~= nil then
+			error("lesh.prompt.set: " .. (surface == 0 and "main" or "continuation") .. ": " .. why, 2)
+		end
+		return true
+	end,
+	-- `module(name, fn(ctx) -> string)`: registers a Lua module, and answers
+	-- its segment constructor.
+	module = function(name, fn)
+		if type(name) ~= "string" or find(name, "^[a-z][a-z0-9_]*$") == nil then
+			error("lesh.prompt.module: name must be snake_case, not " .. tostring(name), 2)
+		end
+		if type(fn) ~= "function" then
+			error("lesh.prompt.module: " .. name .. ": must be a function, not " .. type(fn), 2)
+		end
+		local file, line = caller(1)
+		local ok, why = api.prompt_module_register(name, fn, file, line)
+		if ok == nil then
+			warn(file, line, "lesh.prompt.module: " .. name .. ": " .. tostring(why) .. " (no prompt engine)")
+		end
+		return prompt_constructors[name] or nil
+	end,
+}
+
+local prompt = setmetatable({}, {
+	-- `P.path(style, opts)`, `P.git(...)`, any module by name: one constructor
+	-- each, made on first touch. The engine checks the name at `set`.
+	__index = function(t, name)
+		local v = prompt_methods[name] or prompt_constructors[name]
+		if v == nil then
+			if type(name) ~= "string" or find(name, "^[a-z][a-z0-9_]*$") == nil then
+				return nil
+			end
+			local who = "lesh.prompt." .. name
+			v = function(style, opts)
+				return apply_options(segment(name, style, who, 2), opts, who)
+			end
+			prompt_constructors[name] = v
+		end
+		rawset(t, name, v)
+		return v
+	end,
+	__call = function(_, ...)
+		return setmetatable(segments_of("lesh.prompt", ...), PROMPT)
+	end,
+})
+
+-- `lesh.prompt.module` answers the module's constructor: made here, so the
+-- table above holds it before `module` returns.
+local register_module = prompt_methods.module
+prompt_methods.module = function(name, fn)
+	register_module(name, fn)
+	return prompt[name]
+end
+
 return {
 	api = api, opt = opt, var = var, env = env, alias = alias,
 	keys = keys, actions = actions, keymaps = keymaps, keymap = keymap, action = action,
-	theme = theme, run = run,
+	theme = theme, run = run, on = on, builtin = builtin, styles = styles, prompt = prompt,
 }
