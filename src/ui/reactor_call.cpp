@@ -52,6 +52,14 @@ void run_reactor_here(std::string_view reactor, lesh_reactor_fn fn, void* userda
 	into.spans.clear();
 	into.texts.clear();
 	into.proposals.clear();
+	// `clear` and not a fresh value, so the string keeps the capacity it cycles
+	// through the layer with (#270); the rest is reset for the same reason the
+	// vectors are: a reactor that emits nothing this time has no overlay.
+	into.overlay.text.clear();
+	into.overlay.anchor = 0;
+	into.overlay.style_id = 0;
+	into.overlay.generation = 0;
+	into.overlay.cursor = 0;
 
 	leshper::request_token token;
 	// Moved, not copied: the snapshot has no second reader. It goes BACK at the
@@ -80,6 +88,7 @@ void run_reactor_here(std::string_view reactor, lesh_reactor_fn fn, void* userda
 	token.spans = &into.spans;
 	token.texts = &into.texts;
 	token.proposals = &into.proposals;
+	token.overlay = &into.overlay;
 	// Any non-zero value satisfies the ABI's only requirement of a live token,
 	// and since #211 §1.3 it is the whole requirement: the thread key this used to
 	// stamp beside it was a second copy of registry.cpp's, kept so that the two

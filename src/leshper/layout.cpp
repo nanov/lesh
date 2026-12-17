@@ -382,24 +382,100 @@ private:
 	style _run_pen;
 };
 
-// Where the overlay goes (#232), or nowhere.
+// THE OVERLAY'S BOX (#232, #270). Rows of text wear a border - rounded
+// corners, a horizontal rule top and bottom, one space of padding inside - so
+// what a producer hands over as N rows claims N + 2 rows of screen:
 //
-// THE BOX IS THREE ROWS. One line of text wears a border - rounded corners,
-// a horizontal rule top and bottom, one space of padding inside - so what a
-// producer hands over as one line claims three rows of screen:
-//
-//     ╭─────────────╮
-//     │ is the best │
-//     ╰─────────────╯
+//     ╭──────────────╮
+//     │ first row    │
+//     │ second, wide │
+//     ╰──────────────╯
 //
 // and every count in the placement rule below is counted in BOX rows, never
-// text rows. `overlay_box_rows` is the one constant both this function and
-// the painter read, so the two cannot disagree about the box's height.
-constexpr std::uint16_t overlay_box_rows = 3;
+// text rows. `overlay_shape` is measured once and read by both the placement
+// and the painter, so the two cannot disagree about the box's size.
 
 // The box is four columns wider than its text: two border columns and two
-// padding columns. One constant for the same one-truth reason.
+// padding columns.
 constexpr std::uint16_t overlay_box_extra_columns = 4;
+
+// What a box's text measures, after the caps: how many rows it has (at most
+// `overlay_max_rows`) and how wide its text area is (the widest row, but never
+// more than the terminal leaves once the border and padding are paid for).
+// Zero rows is no box.
+struct overlay_shape {
+	std::uint16_t rows = 0;
+	std::uint16_t text_width = 0;
+
+	[[nodiscard]] std::uint16_t box_rows() const noexcept {
+		return static_cast<std::uint16_t>(rows + 2);
+	}
+	[[nodiscard]] std::uint16_t box_columns() const noexcept {
+		return static_cast<std::uint16_t>(text_width + overlay_box_extra_columns);
+	}
+};
+
+// Walks the rows of an overlay's text: `\n`-separated, one trailing `\n` adding
+// no row, and no more than `overlay_max_rows`. String views over the borrowed
+// text, so the walk allocates nothing - it runs twice per repaint with a box up,
+// once to measure and once to paint.
+class overlay_rows {
+public:
+	explicit overlay_rows(std::string_view text) noexcept : _text(text) {}
+
+	// The next row into `row`, or false when there are no more to draw.
+	bool next(std::string_view& row) noexcept {
+		if (_at >= _text.size() || _taken >= overlay_max_rows)
+			return false;
+		std::size_t end = _text.find('\n', _at);
+		if (end == std::string_view::npos)
+			end = _text.size();
+		row = _text.substr(_at, end - _at);
+		_at = end + 1;
+		++_taken;
+		return true;
+	}
+
+private:
+	std::string_view _text;
+	std::size_t _at = 0;
+	std::uint16_t _taken = 0;
+};
+
+overlay_shape measure_overlay(std::string_view text, std::uint16_t columns,
+                              const grapheme::width_policy& width) {
+	overlay_shape out;
+	// A terminal with no room for one column of text inside the frame has no
+	// room for a box at all.
+	if (columns <= overlay_box_extra_columns)
+		return out;
+	const int room = static_cast<int>(columns) - overlay_box_extra_columns;
+	int widest = 0;
+	overlay_rows rows{text};
+	for (std::string_view row; rows.next(row);) {
+		widest = std::max(widest, grapheme::display_width(row, width));
+		++out.rows;
+	}
+	out.text_width = static_cast<std::uint16_t>(std::min(widest, room));
+	return out;
+}
+
+// The bytes of `row` that fit in `columns`, ending on a cluster boundary: the
+// prefix a cut row keeps before its ellipsis.
+std::size_t fitting_prefix(std::string_view row, int columns,
+                           const grapheme::width_policy& width) {
+	int used = 0;
+	std::size_t at = 0;
+	while (at < row.size()) {
+		const std::size_t next = grapheme::next_boundary(row, at);
+		const int one = grapheme::display_width(row.substr(at, next - at), width);
+		if (used + one > columns)
+			break;
+		used += one;
+		at = next;
+	}
+	return at;
+}
 
 // THE PLACEMENT RULE, and it is layout.h's origin constraint applied: the
 // surface's origin is wherever the terminal's cursor happened to be, and every
@@ -415,22 +491,21 @@ constexpr std::uint16_t overlay_box_extra_columns = 4;
 //   The grown rows are created by the blitter with `\n` (#231's fixed path),
 //   which on the screen's last row scrolls frame and cursor together - so a
 //   box opening at the bottom of the screen pushes the conversation up
-//   instead of painting over the input line.
+//   instead of painting over the input line. That scroll moves the frame
+//   DOWN the screen's own rows; it never puts the box above the prompt.
 //
-//   ABOVE IS OURS ONLY WHEN THREE ROWS OF OURS ARE ALREADY THERE - the
-//   anchor's screen row is at least `overlay_box_rows`, so the whole box
-//   lands on rows the surface already owns. An overlay must NEVER paint
-//   above screen row zero; that is someone else's output - which is exactly
-//   why above-placement cannot grow: there is nothing of ours to grow into.
+//   ABOVE IS OURS ONLY WHEN THE WHOLE BOX'S ROWS OF OURS ARE ALREADY THERE -
+//   the anchor's screen row is at least the box's height, so every row lands
+//   on rows the surface already owns. An overlay must NEVER paint above screen
+//   row zero; that is someone else's output - which is exactly why
+//   above-placement cannot grow: there is nothing of ours to grow into.
 //
 //   PREFER BELOW, always: it can create the rows it needs, and it is where
 //   every shell's completion UI has taught the eye to look. Above is the
-//   fallback for an anchor too close to the screen's bottom, and only when
-//   we own three rows up there. When neither fits - and on a terminal
-//   shorter than four rows NOTHING ever fits below a one-row line, which is
-//   the honest reading of a screen with no room for furniture - the answer
-//   is NOTHING: an overlay is an enhancement, never an obligation (#232),
-//   and a picture with no room for one is still a correct picture.
+//   fallback for an anchor too close to the screen's bottom, and only when we
+//   own enough rows up there. When neither fits the answer is NOTHING: an
+//   overlay is an enhancement, never an obligation (#232), and a picture with
+//   no room for one is still a correct picture.
 struct overlay_placement {
 	bool shown = false;
 	std::uint16_t grow = 0;   // rows below `visible_rows` that are NEW (0..box)
@@ -441,41 +516,35 @@ struct overlay_placement {
 // `anchor` is the walker's answer for the anchor offset, `top` and
 // `visible_rows` the edit view's window. `terminal_rows` bounds the growth:
 // a surface may not outgrow the screen.
-overlay_placement place_overlay(const layout_input& in, const geometry& anchor,
-                                std::uint16_t top, std::uint16_t visible_rows,
-                                std::uint16_t terminal_rows) {
+overlay_placement place_overlay(const layout_input& in, const overlay_shape& box,
+                                const geometry& anchor, std::uint16_t top,
+                                std::uint16_t visible_rows, std::uint16_t terminal_rows) {
 	overlay_placement out;
-	// An anchor the window scrolled away has no cell to anchor to. The demo's
-	// anchor rides near the cursor, which the window always contains, but the
-	// rule is written for any producer.
+	// An anchor the window scrolled away has no cell to anchor to.
 	if (anchor.cursor_row < top)
 		return out;
 	const std::uint16_t a_row = static_cast<std::uint16_t>(anchor.cursor_row - top);
 	if (a_row >= visible_rows)
 		return out;
 
+	const std::uint16_t height = box.box_rows();
 	// One past the box's bottom row when it opens below the anchor.
-	const std::uint16_t below_end =
-		static_cast<std::uint16_t>(a_row + 1 + overlay_box_rows);
-	if (below_end <= terminal_rows) {
+	const int below_end = a_row + 1 + height;
+	if (below_end <= static_cast<int>(terminal_rows)) {
 		out.row = static_cast<std::uint16_t>(a_row + 1);
 		out.grow = below_end > visible_rows
 		               ? static_cast<std::uint16_t>(below_end - visible_rows)
 		               : 0;
-	} else if (a_row >= overlay_box_rows) {
-		out.row = static_cast<std::uint16_t>(a_row - overlay_box_rows);
+	} else if (a_row >= height) {
+		out.row = static_cast<std::uint16_t>(a_row - height);
 	} else {
 		return out;                  // neither fits: nothing, by design
 	}
 
-	// The column: the anchor's, clamped so the box never runs past the right
-	// edge (shift left) and never starts before column zero. A box wider than
-	// the whole terminal starts at zero and `surface::write` clips the rest -
-	// clipping is write's own contract, not a rule invented here. The width
-	// clamped with is the BOX's - text, padding and borders - because the
-	// border is part of what must not run off the edge.
-	const int width = grapheme::display_width(in.overlay.text, in.width)
-	                + overlay_box_extra_columns;
+	// The column: the anchor's, shifted left so the box never runs past the
+	// right edge. `measure_overlay` already capped the box at the terminal's
+	// width, so the shift never needs to go below column zero.
+	const int width = box.box_columns();
 	int start = static_cast<int>(anchor.cursor_column);
 	if (start + width > static_cast<int>(in.columns))
 		start = static_cast<int>(in.columns) - width;
@@ -542,7 +611,7 @@ layout lay_out(cluster_pool& pool, const layout_input& in) {
 	const std::uint16_t shown = std::min(content.content_rows, edit_rows);
 
 	// THE OVERLAY (#232), decided HERE because a below-placement may GROW the
-	// surface by up to the box's three rows and `resize` clears - the height
+	// surface by up to the whole box (rows + 2) and `resize` clears - the height
 	// must be known before anything is painted.
 	//
 	// WHY THE ANCHOR'S CELL COMES FROM A THIRD WALK rather than from
@@ -560,13 +629,16 @@ layout lay_out(cluster_pool& pool, const layout_input& in) {
 	// is forbidden to cause. An overlay is an enhancement, never an
 	// obligation, so it is the one suppressed.
 	overlay_placement widget;
-	if (!in.overlay.text.empty() && pager_rows == 0) {
+	overlay_shape box;
+	if (!in.overlay.text.empty() && pager_rows == 0)
+		box = measure_overlay(in.overlay.text, in.columns, in.width);
+	if (box.rows > 0) {
 		layout_input probe = in;
 		probe.cursor = position::from_byte_offset(in.overlay.anchor);
 		const geometry anchor =
 			walker{probe, [](std::uint16_t, std::uint16_t, std::string_view, const style&) {},
 			       [](std::uint16_t, bool) {}}.run();
-		widget = place_overlay(in, anchor, made.first_visible_row, shown, in.rows);
+		widget = place_overlay(in, box, anchor, made.first_visible_row, shown, in.rows);
 	}
 
 	made.screen.resize(in.columns, static_cast<std::uint16_t>(shown + pager_rows
@@ -636,44 +708,75 @@ layout lay_out(cluster_pool& pool, const layout_input& in) {
 	// clipping a clamped-to-zero box that is still too wide - which is
 	// `write`'s own clip contract applied a column early.
 	if (widget.shown) {
-		LESH_ASSERT(static_cast<std::uint16_t>(widget.row + overlay_box_rows)
-		            <= screen.rows());
-		style frame_pen = in.overlay.pen;
+		const std::uint16_t height = box.box_rows();
+		LESH_ASSERT(static_cast<std::uint16_t>(widget.row + height) <= screen.rows());
+		// The text's pen is the producer's id resolved over the pen the input
+		// carries, the way a span's id is resolved over the text pen.
+		const style text_pen = in.theme == nullptr
+		                           ? in.overlay.pen
+		                           : in.theme->over(in.overlay.style_id, in.overlay.pen);
+		style frame_pen = text_pen;
 		frame_pen.attrs |= attribute::dim;
-		const std::uint16_t inner = static_cast<std::uint16_t>(
-			grapheme::display_width(in.overlay.text, in.width) + 2);
 		const std::uint16_t left = widget.column;
-		const std::uint16_t right = static_cast<std::uint16_t>(left + 1 + inner);
+		const std::uint16_t right =
+			static_cast<std::uint16_t>(left + 1 + box.text_width + 2);
 		const auto put = [&](std::uint16_t row, std::uint16_t column,
 		                     std::string_view glyph, const style& pen) {
 			if (column >= screen.columns())
 				return column;
 			return screen.write(pool, row, column, glyph, pen, in.width);
 		};
-		const auto rule = [&](std::uint16_t row, std::string_view head,
-		                      std::string_view tail) {
-			std::uint16_t column = put(row, left, head, frame_pen);
-			// Until the rule stops advancing, too: under a width policy that
-			// makes `─` two columns, the last one may not fit before the edge,
-			// and `write` then answers the column it was given.
-			while (column < right && column < screen.columns()) {
-				const std::uint16_t next = put(row, column, "─", frame_pen);
+		// Repeats `glyph` from `column` up to (not including) `until`. Until the
+		// glyph stops advancing, too: under a width policy that makes `─` two
+		// columns the last one may not fit before the edge, and `write` then
+		// answers the column it was given.
+		const auto fill = [&](std::uint16_t row, std::uint16_t column, std::uint16_t until,
+		                      std::string_view glyph, const style& pen) {
+			while (column < until && column < screen.columns()) {
+				const std::uint16_t next = put(row, column, glyph, pen);
 				if (next == column)
 					break;
 				column = next;
 			}
+			return column;
+		};
+		const auto rule = [&](std::uint16_t row, std::string_view head,
+		                      std::string_view tail) {
+			const std::uint16_t column = put(row, left, head, frame_pen);
+			fill(row, column, right, "─", frame_pen);
 			put(row, right, tail, frame_pen);
 		};
+
+		// A ROW TOO WIDE IS CUT AND SAYS SO: the clusters that fit before an
+		// ellipsis, then the ellipsis, so the right border stays on screen and
+		// the reader can see the row did not end there. A text area narrower
+		// than the ellipsis itself keeps what fits and nothing else.
+		constexpr std::string_view ellipsis = "…";
+		const int ellipsis_width = grapheme::display_width(ellipsis, in.width);
+
 		rule(widget.row, "╭", "╮");
-		const std::uint16_t middle = static_cast<std::uint16_t>(widget.row + 1);
-		std::uint16_t column = put(middle, left, "│", frame_pen);
-		column = put(middle, column, " ", in.overlay.pen);
-		if (column < screen.columns())
-			column = screen.write(pool, middle, column, in.overlay.text, in.overlay.pen,
-			                      in.width);
-		put(middle, column, " ", in.overlay.pen);
-		put(middle, right, "│", frame_pen);
-		rule(static_cast<std::uint16_t>(widget.row + 2), "╰", "╯");
+		overlay_rows rows{in.overlay.text};
+		std::uint16_t row = static_cast<std::uint16_t>(widget.row + 1);
+		for (std::string_view text; rows.next(text); ++row) {
+			std::uint16_t column = put(row, left, "│", frame_pen);
+			column = put(row, column, " ", text_pen);
+			if (grapheme::display_width(text, in.width) > box.text_width) {
+				const bool marked = box.text_width >= ellipsis_width;
+				const int keep = marked ? box.text_width - ellipsis_width : box.text_width;
+				text = text.substr(0, fitting_prefix(text, keep, in.width));
+				if (column < screen.columns())
+					column = screen.write(pool, row, column, text, text_pen, in.width);
+				if (marked)
+					column = put(row, column, ellipsis, text_pen);
+			} else if (column < screen.columns()) {
+				column = screen.write(pool, row, column, text, text_pen, in.width);
+			}
+			// The padding: a short row is filled out to the box's width in the
+			// text's own pen, so a themed background is one solid block.
+			fill(row, column, right, " ", text_pen);
+			put(row, right, "│", frame_pen);
+		}
+		rule(static_cast<std::uint16_t>(widget.row + height - 1), "╰", "╯");
 
 		// A wide cluster half-covered at either edge would leave a row
 		// malformed: a base whose continuation column now holds box text, or a
@@ -681,17 +784,17 @@ layout lay_out(cluster_pool& pool, const layout_input& in) {
 		// row the box touches, keeping its pen, so each one is still a
 		// well-formed grid for the differ and the blitter.
 		const std::uint16_t past = static_cast<std::uint16_t>(right + 1);
-		for (std::uint16_t row = widget.row;
-		     row < static_cast<std::uint16_t>(widget.row + overlay_box_rows); ++row) {
+		for (std::uint16_t touched = widget.row;
+		     touched < static_cast<std::uint16_t>(widget.row + height); ++touched) {
 			if (left > 0) {
-				cell& before = screen.at(row, static_cast<std::uint16_t>(left - 1));
+				cell& before = screen.at(touched, static_cast<std::uint16_t>(left - 1));
 				if (before.width > 1) {
 					before.glyph = grapheme_ref::blank();
 					before.width = 1;
 				}
 			}
 			if (past < screen.columns()) {
-				cell& after = screen.at(row, past);
+				cell& after = screen.at(touched, past);
 				if (after.glyph.is_continuation()) {
 					after.glyph = grapheme_ref::blank();
 					after.width = 1;

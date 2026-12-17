@@ -66,6 +66,35 @@ struct virtual_text {
 	friend bool operator==(const virtual_text&, const virtual_text&) noexcept = default;
 };
 
+// A box of text floating near a buffer offset (#270, `lesh_emit_overlay`).
+//
+// ONE PER LAYER, NOT A LIST: a reactor's batch carries at most one, and the
+// screen shows at most one (`decorations::overlay`). `text` empty is "this
+// reactor has no overlay", which is the default and what a batch that never
+// emitted one carries.
+//
+// THE PAIR IT WAS COMPUTED AGAINST TRAVELS WITH IT. A span outlives the
+// generation that produced it until its reactor answers again, because a
+// slightly stale colour is better than a flash of uncoloured text. A box is
+// the other way round: one left on screen after the word under it changed is
+// wrong, not slightly stale. So the overlay keeps the generation value and the
+// cursor offset of its request, and the state shows it only while both still
+// hold (`state.h`'s `visible_overlay`). Plain integers rather than
+// `generation`, because that type is declared in state.h, above this file.
+// The most rows of text one box shows: abi.h's LESH_OVERLAY_MAX_ROWS, spelled
+// without including abi.h and checked against it in registry.h.
+inline constexpr std::uint16_t overlay_max_rows = 8;
+
+struct overlay_decoration {
+	std::size_t anchor = 0;
+	std::string text;
+	std::uint32_t style_id = 0;
+	std::uint64_t generation = 0;
+	std::size_t cursor = 0;
+
+	friend bool operator==(const overlay_decoration&, const overlay_decoration&) noexcept = default;
+};
+
 // Everything the reactors have said, applied (A-7, spec §6.1).
 //
 // NAMESPACED BY REACTOR, because ADR-0008 makes the emitting reactor the
@@ -100,6 +129,10 @@ public:
 		std::string reactor;
 		std::vector<decoration_span> spans;
 		std::vector<virtual_text> texts;
+		overlay_decoration overlay;
+		// The reactor's registration order (#270), which decides whose overlay
+		// is shown when two layers hold one. Larger is later, and later wins.
+		std::uint64_t priority = 0;
 
 		friend bool operator==(const layer&, const layer&) noexcept = default;
 	};
@@ -114,6 +147,18 @@ public:
 	// happens, the drop rule having been decided before we were called.
 	void apply(std::string_view reactor, std::vector<decoration_span>& spans,
 	           std::vector<virtual_text>& texts);
+
+	// The same, with the layer's overlay and the reactor's priority (#270).
+	// The overlay is SWAPPED like the vectors, for the same pooling reason: its
+	// string keeps cycling between the layer and the batch with its capacity.
+	//
+	// ANSWERS WHETHER ANYTHING ON SCREEN COULD HAVE CHANGED, which is false only
+	// when the layer was empty and stays empty - the common answer of a reactor
+	// that has nothing to say about most lines. That case also skips the span
+	// sweep, because sweeping the same spans again produces the same lists.
+	bool apply(std::string_view reactor, std::vector<decoration_span>& spans,
+	           std::vector<virtual_text>& texts, overlay_decoration& overlay,
+	           std::uint64_t priority);
 
 	// Drops one reactor's layer, and answers whether there was one. #133's
 	// dismissal, from the state's side: the WHOLE layer goes, because the drawn
@@ -137,6 +182,24 @@ public:
 		return _painted;
 	}
 	[[nodiscard]] const std::vector<virtual_text>& texts() const noexcept { return _texts; }
+
+	// The one overlay that may be shown, or null: among the layers holding one,
+	// the highest priority, and the later layer on a tie. Whether it is CURRENT
+	// is the state's question (`visible_overlay`), because this class does not
+	// know the generation or the cursor.
+	[[nodiscard]] const overlay_decoration* overlay() const noexcept {
+		return _overlay_layer < _layers.size() ? &_layers[_overlay_layer].overlay : nullptr;
+	}
+
+	// Escape (#270): no overlay is shown while the editor is at `generation`.
+	// Kept across `clear`, and harmless there: a new line is a new generation.
+	void dismiss_overlay(std::uint64_t generation) noexcept {
+		_dismissed_generation = generation;
+		_dismissed = true;
+	}
+	[[nodiscard]] bool overlay_dismissed_at(std::uint64_t generation) const noexcept {
+		return _dismissed && _dismissed_generation == generation;
+	}
 
 	// The record is the value; the two normalized lists are a function of it, so
 	// comparing them as well would be comparing the same thing twice.
@@ -197,8 +260,13 @@ private:
 	};
 
 	void rebuild();
+	void pick_overlay() noexcept;
 
 	std::vector<layer> _layers;
+	// Index of the layer whose overlay wins, or past the end for none.
+	std::size_t _overlay_layer = static_cast<std::size_t>(-1);
+	std::uint64_t _dismissed_generation = 0;
+	bool _dismissed = false;
 	std::vector<decoration_span> _painted;
 	std::vector<virtual_text> _texts;
 	rebuild_scratch _scratch;

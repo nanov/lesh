@@ -120,6 +120,10 @@ struct lesh_registry {
 		lesh_reactor_fn fn = nullptr;
 		void* userdata = nullptr;
 		std::uint32_t event_mask = 0;
+		// Registration order (#270): the n-th registration is `n`, and a
+		// re-registration is a new one. Whose overlay wins is decided by it -
+		// see `lesh_emit_overlay`.
+		std::uint64_t priority = 0;
 	};
 
 	// std::less<> so a std::string_view looks up without building a std::string:
@@ -134,6 +138,10 @@ struct lesh_registry {
 	// tree needs to know when its copy went stale. An integer compare is the
 	// whole protocol; the registry does not know or care who is watching.
 	std::uint64_t reactors_generation = 0;
+
+	// How many reactor registrations there have been, ever: the source of
+	// `reactor_entry::priority`.
+	std::uint64_t reactor_registrations = 0;
 
 	// THE TIMER TABLE IS THE HOST'S NOW (#168). What was here was a declaration -
 	// `{id, interval_ms, action}` - which the driver walked on every turn to diff
@@ -278,6 +286,8 @@ struct lesh_editor {
 	// loop outcomes have, for the same reason: the action goes on running.
 	std::uint32_t dismissed_kind = 0;
 	bool dismiss_requested = false;
+	// `lesh_overlay_dismiss` (#270), the same requested-not-performed shape.
+	bool overlay_dismiss_requested = false;
 
 	// What `lesh_complete` found, this call (#139, #168 Phase B).
 	//
@@ -400,6 +410,7 @@ struct lesh_request {
 	std::vector<lesh::leshper::decoration_span>* spans = nullptr;
 	std::vector<lesh::leshper::virtual_text>* texts = nullptr;
 	std::vector<lesh::leshper::proposal>* proposals = nullptr;
+	lesh::leshper::overlay_decoration* overlay = nullptr;  // #270
 
 	std::uint64_t call_token = 0;
 
@@ -460,6 +471,8 @@ static_assert(LESH_STYLE_NONE == 0u,
               "decoration.h defaults style_id to 0 and means LESH_STYLE_NONE");
 static_assert(LESH_PROPOSAL_AUTOSUGGESTION == 0u,
               "proposal.h defaults kind to 0 and means LESH_PROPOSAL_AUTOSUGGESTION");
+static_assert(LESH_OVERLAY_MAX_ROWS == overlay_max_rows,
+              "decoration.h spells the overlay row cap without abi.h");
 
 // One reactor's answer to one event.
 //
@@ -474,6 +487,12 @@ struct reactor_batch {
 	std::vector<decoration_span> spans;
 	std::vector<virtual_text> texts;
 	std::vector<proposal> proposals;
+	// The batch's overlay (#270): empty text is none. One, not a list - see
+	// `lesh_emit_overlay`.
+	overlay_decoration overlay;
+	// The emitting reactor's registration order, stamped by whoever minted the
+	// token, so the applier can rank overlays without reaching the registry.
+	std::uint64_t priority = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -514,6 +533,12 @@ std::uint32_t intern_timer_action(registry& reg, std::string_view name);
 // it was built for. What comes back in the batch is the previous layer's
 // storage, which is what the pool wants and what `release` clears.
 bool apply_batch(state& target, reactor_batch& batch);
+
+// The same, also answering in `changed` whether the application could have
+// changed what is on screen (#270). False only for an empty batch landing on
+// an empty layer, which is what most reactors answer about most lines - a
+// host may skip the repaint for it.
+bool apply_batch(state& target, reactor_batch& batch, bool& changed);
 
 // A stand-in for the event loop, sufficient to exercise every rule the ABI
 // makes and honest about being a stand-in.

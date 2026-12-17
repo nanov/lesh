@@ -237,36 +237,35 @@ struct layout_input {
 	// never stale and never dangling.
 	const file_palette::palette* file_colors = nullptr;
 
-	// THE OVERLAY (#232): one line of text in a floating BORDERED BOX anchored
-	// near a buffer offset, painted OVER the composed cells - the editor's
-	// first widget that is not a full-width band. The border - rounded
-	// corners, one space of padding - makes the box THREE rows tall and four
-	// columns wider than its text; the placement rule in layout.cpp counts in
-	// box rows, never text rows. Empty text - the default - is today's
-	// picture exactly, which is what keeps every caller and every test that
-	// predates the field byte-identical.
+	// THE OVERLAY (#232, #270): rows of text in a floating BORDERED BOX
+	// anchored near a buffer offset, painted OVER the composed cells - the
+	// editor's one widget that is not a full-width band. A reactor emits it
+	// (`lesh_emit_overlay`); `input_for` hands the state's visible one down.
+	// Empty text - the default - is the picture with no box, byte for byte.
 	//
-	// WHY THIS EXACT SHAPE - borrowed text, one style, one buffer offset,
-	// nothing owned: `layout_input` is inputs-only (see the struct's head) and
+	// THE BOX: rounded corners, one space of padding each side, so it is
+	// `rows + 2` tall and `widest row + 4` wide. Rows are separated by `\n`;
+	// one trailing `\n` adds no row, and rows past `overlay_max_rows` are not
+	// drawn. A row wider than the terminal allows is cut and ends in an
+	// ellipsis, so the right border is always on screen. The placement rule in
+	// layout.cpp counts the real box height.
+	//
+	// WHY THIS SHAPE - borrowed text, one style, one buffer offset, nothing
+	// owned: `layout_input` is inputs-only (see the struct's head) and
 	// `lay_out` runs per repaint, so an owned string here would be an
-	// allocation per keystroke. The producer - host-side today, a reactor
-	// later - owns the bytes for the duration of the call, exactly as `marks`
-	// and `pager` are borrowed under ADR-0007. And the anchor is a BUFFER
-	// OFFSET, not a column, because a column is a layout OUTPUT: only the walk
-	// knows where an offset lands once the prompt's width, soft wrap, wide
-	// clusters and the phantom column have had their say, and a producer that
-	// supplied a column would have to be a second layout engine to supply it
-	// correctly.
-	//
-	// WHY ONE LINE ONLY (v1): the row an overlay may claim is decided by what
-	// the surface already owns - below the anchor, or a row of ours above it
-	// (layout.cpp's placement rule) - and a multi-row box would need multi-row
-	// ownership arithmetic and a wrap policy of its own, with no producer yet
-	// to say what either should be. `text` is painted as a single run; a
-	// U+000A in it is a control the surface drops, not a second row.
+	// allocation per keystroke. The state's decorations own the bytes for the
+	// duration of the call, exactly as `marks` and `pager` are borrowed under
+	// ADR-0007. And the anchor is a BUFFER OFFSET, not a column, because a
+	// column is a layout OUTPUT: only the walk knows where an offset lands once
+	// the prompt's width, soft wrap, wide clusters and the phantom column have
+	// had their say.
 	struct overlay_input {
 		std::string_view text;   // empty - the default - is no overlay
 		std::size_t anchor = 0;  // buffer byte offset the box is anchored near
+		// The interned id the producer emitted, resolved through `theme` over
+		// `pen` exactly as a span's id is resolved over the text pen. Zero,
+		// or an id the theme does not know, is `pen` as given.
+		std::uint32_t style_id = 0;
 		// The TEXT's pen. The border's is derived - the same colours with
 		// `dim` added (layout.cpp says why) - so a producer makes one styling
 		// decision and the frame matches it by construction.
@@ -293,6 +292,13 @@ struct layout_input {
 	in.pager = &s.pager;
 	in.columns = s.columns;
 	in.rows = s.rows;
+	// The overlay the state says is current (#270), or none. Borrowed from
+	// the decorations like `marks` itself.
+	if (const overlay_decoration* const shown = visible_overlay(s); shown != nullptr) {
+		in.overlay.text = shown->text;
+		in.overlay.anchor = shown->anchor;
+		in.overlay.style_id = shown->style_id;
+	}
 	// AN OPEN PICKER IS EDITED ON THE EDIT LINE (#251): the prompt stays, and
 	// what follows it is the QUERY with the query's cursor - so the terminal
 	// cursor never leaves the edit line, and the frame arithmetic a resize does
@@ -304,6 +310,7 @@ struct layout_input {
 		in.cursor = position::from_byte_offset(s.picker.cursor);
 		in.marks = nullptr;
 		in.pager = nullptr;
+		in.overlay = {};
 	}
 	return in;
 }

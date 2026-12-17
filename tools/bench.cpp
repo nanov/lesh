@@ -732,6 +732,68 @@ int main() {
 		}
 	}
 
+	// ONE KEYSTROKE THROUGH THE HOST WITH THE SHIPPED REACTOR SET (#270). The
+	// highlighter, the autosuggester and `lesh_logo`, each on its own fiber, the
+	// way a session registers them - so what a built-in reactor adds to every
+	// keystroke is in this number and not beside it. The knowledge answers every
+	// name from a table, so no `$PATH` walk is in it either: what is left is the
+	// editor, the three computes, three applies and one repaint.
+	//
+	// A keystroke is timed from the byte being written to the loop being idle
+	// again - every lane parked, the batch applied, the frame painted. Lines of
+	// thirty-two characters, cleared with Ctrl-U between, so the line never grows
+	// past what a person types.
+	{
+		struct table_knowledge final : public ui::shell_knowledge {
+			[[nodiscard]] ui::command_kind classify(std::string_view) const override {
+				return ui::command_kind::builtin;
+			}
+			[[nodiscard]] bool path(std::string_view&) const override { return false; }
+		};
+		const table_knowledge knowledge;
+		ui::editor_host host{&knowledge};
+		driven_loop driver;
+		leshper::registry reg;
+		ui::owned_highlighter hl;
+		const ui::vector_history_source history = novel_history(500);
+		ui::owned_autosuggester sugg{&history};
+		idle_shell shell;
+		ui::event_loop loop{driver.fds(), driver.options};
+		loop.attach_registry(reg);
+		std::ignore = ui::register_reactors(reg, hl.get());
+		std::ignore = ui::register_autosuggester(reg, sugg.get());
+		std::ignore = ui::register_lesh_logo(reg);
+		loop.attach_shell(shell, &host);
+		loop.enter_read();
+
+		const auto settle = [&] {
+			do {
+				benchmark_sink += loop.turn(0).events;
+			} while (loop.scheduler().runnable());
+		};
+		constexpr std::string_view kLine = "echo one two | grep -n three >o";
+		constexpr std::size_t kRounds = 60;
+		std::vector<double> costs;
+		costs.reserve(kRounds * (kLine.size() + 1));
+		for (std::size_t round = 0; round < kRounds; ++round) {
+			for (std::size_t i = 0; i <= kLine.size(); ++i) {
+				const std::string_view key = i < kLine.size() ? kLine.substr(i, 1) : "\x15";
+				const auto started = steady_clock::now();
+				driver.type(key);
+				settle();
+				costs.push_back(static_cast<double>(
+					duration_cast<nanoseconds>(steady_clock::now() - started).count()));
+			}
+		}
+		std::sort(costs.begin(), costs.end());
+		const auto at = [&costs](double p) {
+			return costs[static_cast<std::size_t>(static_cast<double>(costs.size() - 1) * p)];
+		};
+		std::printf("\nkeystroke through the host, shipped reactor set (#270)\n");
+		std::printf("  %-44s p50 %.2f us  p95 %.2f us  (%zu keys)\n", "type to idle",
+		            at(0.5) / 1000.0, at(0.95) / 1000.0, costs.size());
+	}
+
 	// Command-boundary cost. THE OTHER HALF OF THE COOPERATIVE DESIGN'S PRICE
 	// (#199, step 1a of #145): the runtime calls
 	// `cooperation::on_command_boundary()` once per command at the same place it

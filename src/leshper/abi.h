@@ -484,6 +484,54 @@ int32_t lesh_emit_virtual_text_styled(lesh_request* request, size_t at,
 
 int32_t lesh_propose(lesh_request* request, uint32_t kind, const char* bytes, size_t length);
 
+/* --- Overlays (#270): a box of text floating near a buffer offset --------- */
+
+/* The most rows of text one overlay box shows. Rows past it are not drawn. */
+#define LESH_OVERLAY_MAX_ROWS 8u
+
+/* An overlay: up to LESH_OVERLAY_MAX_ROWS rows of text in a bordered box drawn
+ * near `anchor_byte`, OVER the screen rather than in the buffer. A description
+ * of the word under the cursor, a signature, a logo. It is the same family as
+ * spans and virtual text and follows their rules, with three of its own.
+ *
+ * WHAT IS PASSED. `text` is `length` bytes, rows separated by `\n`; one trailing
+ * `\n` does not make an empty last row. Copied at the call site, like every
+ * emit. `anchor_byte` clamps into the snapshot, and the box's left edge starts
+ * at the column that offset lands on. `style_id` is an interned semantic id
+ * for the TEXT; the border is the same pen dimmed, so a producer makes one
+ * styling decision. A built-in interns `overlay`, which the theme owns
+ * (`LESH_COLOR_OVERLAY`); LESH_STYLE_NONE is the terminal's default pen.
+ * `length` zero is LESH_OK and is no overlay, which is also what a request
+ * that never calls this says. A null `text` with a non-zero length is
+ * LESH_ERR_INVAL.
+ *
+ * ONE PER REQUEST: a second call in the same compute replaces the first.
+ *
+ * ASYNC AND GENERATION-BOUND, exactly like a span. The overlay rides the batch
+ * of the request that emitted it, so a batch the editor has moved past is
+ * dropped whole and its overlay never paints (N-4). It is also shown ONLY while
+ * the buffer generation AND the cursor are still the ones the request was
+ * computed against: an edit or a cursor move that the reactor does not answer
+ * again takes the box off the screen without anyone clearing it.
+ *
+ * ONE ON SCREEN. Each reactor's latest batch holds at most one overlay; when
+ * more than one reactor holds one, the reactor REGISTERED MOST RECENTLY wins.
+ * It is the decorations' "later wins" rule with registration order as "later",
+ * which is what lets a binding override a built-in's box by registering a
+ * reactor of its own. Boxes are never merged.
+ *
+ * PLACEMENT is the editor's, and the box never scrolls the terminal to make
+ * room for itself above the prompt: below the anchor's row when the whole box
+ * (rows + 2 border rows) fits on the screen, else above it in rows the edit
+ * line already owns, else not at all. A row wider than the terminal is cut
+ * with an ellipsis. An open completion menu or picker suppresses it.
+ *
+ * IT NEVER TAKES INPUT. No key is consumed for it; Enter and Tab mean what they
+ * meant. Escape dismisses it (`lesh_overlay_dismiss`, below) until the buffer
+ * changes. */
+int32_t lesh_emit_overlay(lesh_request* request, size_t anchor_byte,
+                          const char* text, size_t length, uint32_t style_id);
+
 /* ------------------------------------------------------------------------- */
 /* Styles                                                                     */
 /*                                                                            */
@@ -588,6 +636,17 @@ int32_t lesh_proposal_read(lesh_editor* editor, uint32_t kind, size_t index,
  * the drawn half is the virtual text. The reactor is free to propose again on
  * the next event - dismissal is about what is showing, not a mute. */
 int32_t lesh_proposal_dismiss(lesh_editor* editor, uint32_t kind);
+
+/* Dismisses the overlay on screen (#270), the action half of
+ * `lesh_emit_overlay`. Requested, never performed, like the dismissal above:
+ * the loop honours it once the action's writes are committed.
+ *
+ * Dismissed overlays stay off the screen until the buffer changes - a cursor
+ * move or a reactor answering again at the same generation does not bring one
+ * back - so "dismiss" means "not for this text". LESH_OK when nothing was
+ * showing, because Escape pressed with no box up is not an error. Bound to
+ * Escape in the emacs keymap and called by vi's Escape actions. */
+int32_t lesh_overlay_dismiss(lesh_editor* editor);
 
 /* ------------------------------------------------------------------------- */
 /* Completion, from the ACTION side (#139, F-28/F-30, 6.9)                    */

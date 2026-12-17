@@ -367,6 +367,15 @@ int32_t dismiss_autosuggestion(lesh_editor* editor, const lesh_invocation*, void
 	return lesh_proposal_dismiss(editor, LESH_PROPOSAL_AUTOSUGGESTION);
 }
 
+// Escape over an overlay box (#270). Bound to `<Esc>` in the emacs keymap: a bare
+// Escape there had no binding, so the key costs nothing it used to do. vi's
+// Escape actions call the same verb themselves (vi.cpp), because in vi Escape
+// already means something and the dismissal rides along with it rather than
+// replacing it. Never consumes Enter or Tab: no other key is touched.
+int32_t dismiss_overlay(lesh_editor* editor, const lesh_invocation*, void*) {
+	return lesh_overlay_dismiss(editor);
+}
+
 // --- Accepting by FALLTHROUGH (#140 decision 2, #147) -----------------------
 //
 // THE ACCEPTING ACTION IS THE BOUND ACTION AND THE MOTIONS STAY PURE. The
@@ -730,6 +739,7 @@ constexpr builtin builtins[] = {
 	// here and to none through a wrapper either - see the note above the action.
 	{"accept_autosuggestion_char", accept_autosuggestion_char},
 	{"dismiss_autosuggestion", dismiss_autosuggestion},
+	{"dismiss_overlay", dismiss_overlay},
 	// #140's table, five thin names over one implementation, and #149's sixth
 	// beside them with no key. Which accept each composes is in the userdata
 	// beside it, not in the name - the fallback is what tells them apart to a

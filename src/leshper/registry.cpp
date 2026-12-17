@@ -670,8 +670,8 @@ int32_t lesh_reactor_register(lesh_registry* registry, const char* name,
 	if (!lesh::is_snake_case(given))
 		return LESH_ERR_INVAL;
 
-	registry->reactors[std::string{given}] =
-		lesh_registry::reactor_entry{fn, userdata, event_mask};
+	registry->reactors[std::string{given}] = lesh_registry::reactor_entry{
+		fn, userdata, event_mask, ++registry->reactor_registrations};
 	++registry->reactors_generation;
 	return LESH_OK;
 }
@@ -1389,6 +1389,27 @@ int32_t lesh_emit_virtual_text_styled(lesh_request* request, size_t at, const ch
 	return LESH_OK;
 }
 
+int32_t lesh_emit_overlay(lesh_request* request, size_t anchor_byte, const char* text,
+                          size_t length, uint32_t style_id) {
+	LESH_REQUEST_HANDLE(request);
+	if (request->overlay == nullptr)
+		return LESH_ERR_INVAL;
+	if (text == nullptr && length != 0)
+		return LESH_ERR_INVAL;
+	// ONE PER REQUEST, the last call winning: `assign` over what an earlier
+	// call wrote, which also reuses the capacity the batch's string came with -
+	// the string the previous keystroke's overlay grew.
+	lesh::leshper::overlay_decoration& into = *request->overlay;
+	into.anchor = clamp_into(request->buffer, anchor_byte);
+	into.text.assign(text == nullptr ? "" : text, length);
+	into.style_id = style_id;
+	// What the request was computed against, so the state can tell a current
+	// box from one the buffer or the cursor has moved past (`visible_overlay`).
+	into.generation = request->computed_against.value();
+	into.cursor = request->cursor;
+	return LESH_OK;
+}
+
 int32_t lesh_propose(lesh_request* request, uint32_t kind, const char* bytes, size_t length) {
 	LESH_REQUEST_HANDLE(request);
 	if (request->proposals == nullptr)
@@ -1584,6 +1605,12 @@ int32_t lesh_proposal_dismiss(lesh_editor* editor, uint32_t kind) {
 	// changes its mind leaves the screen as it found it.
 	editor->dismissed_kind = kind;
 	editor->dismiss_requested = true;
+	return LESH_OK;
+}
+
+int32_t lesh_overlay_dismiss(lesh_editor* editor) {
+	LESH_EDITOR_HANDLE(editor);
+	editor->overlay_dismiss_requested = true;
 	return LESH_OK;
 }
 
@@ -2098,6 +2125,7 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	// here: it is `target.proposals`, and `target` is set above (#144).
 	_handle.dismissed_kind = 0;
 	_handle.dismiss_requested = false;
+	_handle.overlay_dismiss_requested = false;
 	// Cleared per call and not per Tab: an action that did not ask for a
 	// completion must not read the last one's candidates back (#139). It is a
 	// view since #168 Phase B, so clearing it costs nothing and the CAPACITY that
@@ -2218,6 +2246,15 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	    && target.proposals.dismiss(_handle.dismissed_kind, target.marks))
 		result.produced.push_back(render_request{});
 
+	// Escape over an overlay (#270), after the commit for the same reason: the
+	// generation it is dismissed at is the one the action's writes produced.
+	// Only a box that is SHOWING is dismissed, so Escape on a bare line marks
+	// nothing and repaints nothing.
+	if (_handle.overlay_dismiss_requested && visible_overlay(target) != nullptr) {
+		target.marks.dismiss_overlay(target.gen.value());
+		result.produced.push_back(render_request{});
+	}
+
 	result.outcome = static_cast<loop_outcome>(_handle.outcome);
 	result.exit_status = _handle.exit_status;
 	// EMITTED, NOT LATCHED (#168). The outcome an action requested leaves as an
@@ -2307,6 +2344,8 @@ std::vector<reactor_batch> loop_harness::react(const state& target, std::uint32_
 		token.spans = &batch.spans;
 		token.texts = &batch.texts;
 		token.proposals = &batch.proposals;
+		token.overlay = &batch.overlay;
+		batch.priority = entry.priority;
 		token.call_token = ++_registry->calls;
 
 		batch.status = entry.fn(&token, entry.userdata);
@@ -2334,6 +2373,12 @@ std::string_view timer_action_name(const registry& reg, std::uint32_t handle) no
 }
 
 bool apply_batch(state& target, reactor_batch& batch) {
+	bool changed = false;
+	return apply_batch(target, batch, changed);
+}
+
+bool apply_batch(state& target, reactor_batch& batch, bool& changed) {
+	changed = false;
 	// N-4, and the only place it is decided. There is no other applier and no
 	// other way in, so a stale batch is not rejected here so much as it has
 	// nowhere else to go.
@@ -2343,8 +2388,13 @@ bool apply_batch(state& target, reactor_batch& batch) {
 	// batch from a reactor replaces that reactor's decorations and that reactor's
 	// offers, and touches nobody else's. Both stores swap rather than copy, so
 	// the batch goes back to the pool carrying the storage the layer had.
-	target.marks.apply(batch.reactor, batch.spans, batch.texts);
+	const bool marked = target.marks.apply(batch.reactor, batch.spans, batch.texts,
+	                                       batch.overlay, batch.priority);
+	// Swapped as well, so what comes back is what the layer held: non-empty on
+	// either side is an offer that appeared or went.
+	const bool offered = !batch.proposals.empty();
 	target.proposals.apply(batch.reactor, batch.proposals);
+	changed = marked || offered || !batch.proposals.empty();
 	return true;
 }
 
