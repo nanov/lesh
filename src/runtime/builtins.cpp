@@ -6,6 +6,7 @@
 #include "substrate/char_utils.h"
 #include "substrate/numeric.h"
 
+#include <cctype>
 #include <cerrno>
 #include <cstdint>
 #include <csignal>
@@ -1175,7 +1176,36 @@ constexpr auto kSet = args::spec<set_scan>(
 		.plus_sigil()
 		.help("set the option NAME names; with no NAME, list the options"));
 
+// Bare `set`: every assigned variable, sorted, one `NAME=VALUE` a line in a form
+// the shell reads back (#273 B-13). The quoting is bash's and zsh's - bare when
+// no byte needs it, single quotes otherwise - where dash quotes every value.
+void print_variables(const shell_state& state) {
+	const auto plain = [](unsigned char c) {
+		return std::isalnum(c) || c == '_' || c == '/' || c == '.' || c == ',' ||
+		       c == ':' || c == '@' || c == '%' || c == '+' || c == '-' || c == '=';
+	};
+	for (const auto& row : state.variables()) {
+		if (!row.assigned)
+			continue;
+		std::fwrite(row.name.data(), 1, row.name.size(), stdout);
+		std::fputc('=', stdout);
+		bool bare = !row.value.empty();
+		for (const char c : row.value)
+			bare = bare && plain(static_cast<unsigned char>(c));
+		if (bare)
+			std::fwrite(row.value.data(), 1, row.value.size(), stdout);
+		else
+			print_single_quoted(row.value);
+		std::fputc('\n', stdout);
+	}
+}
+
 builtin_result builtin_set(shell_state& state, char** argv) {
+	if (argv[1] == nullptr) {
+		print_variables(state);
+		return {0};
+	}
+
 	// The scan IS the option state, seeded from it. A word that is refused half way
 	// therefore leaves the letters it had already applied applied - `set -x -Z`
 	// turns on xtrace and then reports - which is what the loop this replaces did,
@@ -1240,6 +1270,14 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 	// than unconditional. A bare `set --` DOES clear them, which is why the
 	// separator is a fact the driver hands back rather than one re-read from argv.
 	size_t i = static_cast<size_t>(cur + 1 - argv);
+	// A lone `-` is not an operand: bash and dash end the options there and turn
+	// -x and -v off, POSIX's obsolescent spelling of `set +xv --` (#273 B-13).
+	// Alone it keeps the positional parameters, as `set --` does not.
+	if (!separator && argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] == '\0') {
+		state.opts().trace = false;
+		state.opts().verbose = false;
+		++i;
+	}
 	if (argv[i] != nullptr || separator) {
 		std::vector<std::string> positional;
 		for (; argv[i] != nullptr; ++i)
