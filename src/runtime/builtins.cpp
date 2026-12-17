@@ -3145,6 +3145,7 @@ constexpr entry kBuiltins[] = {
 	{"help", builtin_help},
 	{"hash", utility::hash}, {"type", utility::type},
 	{"ulimit", utility::ulimit}, {"umask", utility::umask},
+	{"printf", builtin_printf},
 };
 
 constexpr bool has_handler(std::string_view name) {

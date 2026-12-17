@@ -2322,4 +2322,59 @@ TEST_F(AllocationTest, AssigningAnElementInPlaceCostsNoHeap) {
 	EXPECT_EQ(state.array_length("f"), 64u);
 }
 
+// --- #299: printf ---------------------------------------------------------------
+//
+// THE BASELINE IS `echo`: a builtin writing to standard output through stdio,
+// which is the path printf shares. Whatever a warm `echo x` costs a run, a warm
+// `printf '%s\n' x` may cost too and nothing more. Standard output goes to
+// /dev/null for the window so the bytes do not land in the test log.
+
+namespace {
+
+// Mallocs for one warm run of `source`, after two runs to warm it.
+size_t warm_run_mallocs(runtime::shell_state& state, buffer_pool& pool, const char* source) {
+	runtime::tree_walking_executor executor{pool, state};
+	const syntax::tree t = syntax::parse(pool, source);
+	std::fflush(stdout);
+	const int saved = ::dup(STDOUT_FILENO);
+	const int null = ::open("/dev/null", O_WRONLY);
+	::dup2(null, STDOUT_FILENO);
+	(void)executor.run(t);
+	(void)executor.run(t);
+	std::fflush(stdout);
+	int status = -1;
+	const size_t counted = mallocs_during([&] {
+		status = executor.run(t);
+		std::fflush(stdout);
+	});
+	::dup2(saved, STDOUT_FILENO);
+	::close(saved);
+	::close(null);
+	EXPECT_EQ(status, 0) << source;
+	return counted;
+}
+
+} // namespace
+
+TEST_F(AllocationTest, AWarmPrintfCostsNoMoreThanAWarmEcho) {
+	runtime::shell_state state;
+	const size_t echo = warm_run_mallocs(state, pool, "echo x");
+	const size_t printed = warm_run_mallocs(state, pool, "printf '%s\\n' x");
+	EXPECT_LE(printed, echo) << "printf reached the heap where echo does not";
+	const size_t formatted = warm_run_mallocs(state, pool, "printf '%5d|%-3s|%b\\n' 42 ab 'c\\td'");
+	EXPECT_LE(formatted, echo) << "a warm conversion reached the heap";
+}
+
+TEST_F(AllocationTest, PrintfMinusVCostsOnlyWhatTheVariableStores) {
+	// The value is past any inline buffer, so storing it costs one allocation the
+	// first time; a warm re-assignment of the same length reuses the storage, so
+	// what printf itself adds on top has to be nothing.
+	runtime::shell_state state;
+	const size_t warm = warm_run_mallocs(state, pool, "printf -v v '%s-%040d' value 7");
+	EXPECT_EQ(warm, 0u) << "printf -v reached the heap beyond the variable's own storage";
+	std::string_view value;
+	ASSERT_TRUE(state.lookup("v", value));
+	EXPECT_EQ(value.size(), 46u);
+}
+
 #endif

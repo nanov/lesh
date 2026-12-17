@@ -166,7 +166,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-constexpr std::array<builtin_descriptor, 38> kBuiltinRegistry = {{
+constexpr std::array<builtin_descriptor, 39> kBuiltinRegistry = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -245,6 +245,10 @@ constexpr std::array<builtin_descriptor, 38> kBuiltinRegistry = {{
 	// described by its synopsis because its verbs are operands, not options.
 	{"leshper", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "leshper accept-line|reset-prompt|import atuin|zoxide [path]"},
+	// `printf` (#299) is a utility on PATH that every shell builds in so a call
+	// costs no fork; reported by pathname for `echo`'s reason.
+	{"printf", builtin_kind::regular, builtin_home::table, builtin_report::pathname,
+	 "printf [-v var] format [argument...]"},
 	{"pwd", builtin_kind::regular, builtin_home::table, builtin_report::pathname},
 	// `prompt` is `bind` one console over (#157): the rc surface for the prompt
 	// engine, where `bind` is the rc surface for the keymap registry. Reported by
@@ -618,6 +622,9 @@ builtin_result ulimit(shell_state& state, char** argv);
 builtin_result type(shell_state& state, char** argv);
 builtin_result hash(shell_state& state, char** argv);
 } // namespace utility
+
+// `printf` (#299), defined in builtin_printf.cpp.
+builtin_result builtin_printf(shell_state& state, char** argv);
 
 // `fc` (#274), whose `-s` and `-e` forms RUN a command line: `run(self,
 // text)` is the executor's `eval`, and its status is `fc`'s.

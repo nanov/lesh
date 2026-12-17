@@ -193,6 +193,39 @@ TEST(NumericParse, ASubstringOperandSaturatesAsAnArithmeticLiteralDoes) {
 	EXPECT_EQ(parsed(" -2 ", numeric_site::substring_operand).value, -2);
 }
 
+TEST(NumericParse, PrintfReadsAPrefixAsStrtoimaxWithBaseZeroDoes) {
+	// #299: dash's printf prints what it could read and says where it stopped,
+	// so the scan reports how far it got. Each answer is strtoimax(base 0)'s.
+	constexpr auto site = numeric_site::printf_argument;
+	struct row {
+		std::string_view text;
+		size_t consumed;
+		bool negative;
+		uint64_t magnitude;
+	};
+	constexpr row rows[] = {
+		{"12", 2, false, 12},       {"12abc", 2, false, 12},  {" \t\n12", 5, false, 12},
+		{"12 ", 2, false, 12},      {"-0x10", 5, true, 16},   {"+010", 4, false, 8},
+		{"08", 1, false, 0},        {"0x", 1, false, 0},      {"0xg", 1, false, 0},
+		{"0", 1, false, 0},         {"", 0, false, 0},        {"-", 0, false, 0},
+		{"  ", 0, false, 0},        {"abc", 0, false, 0},     {"\v\f\r7", 4, false, 7},
+	};
+	for (const row& r : rows) {
+		const lesh::c_integer n = lesh::scan_c_integer(r.text, site);
+		EXPECT_EQ(n.consumed, r.consumed) << "\"" << r.text << "\"";
+		if (n.consumed == 0)
+			continue;
+		EXPECT_EQ(n.negative, r.negative) << "\"" << r.text << "\"";
+		EXPECT_EQ(n.magnitude, r.magnitude) << "\"" << r.text << "\"";
+		EXPECT_FALSE(n.overflowed);
+	}
+	// The magnitude is read against UINT64_MAX, %u's range; %d's is the caller's.
+	EXPECT_FALSE(lesh::scan_c_integer("18446744073709551615", site).overflowed);
+	EXPECT_EQ(lesh::scan_c_integer("18446744073709551615", site).magnitude, UINT64_MAX);
+	EXPECT_TRUE(lesh::scan_c_integer("18446744073709551616", site).overflowed);
+	EXPECT_EQ(lesh::scan_c_integer("99999999999999999999x", site).consumed, 20u);
+}
+
 TEST(NumericParse, EverySiteHasExactlyOneRowAndItIsItsOwn) {
 	// The runtime half of the registry guard the header static_asserts. A row
 	// silently shifted by one would hand a site another's range, and every one of
