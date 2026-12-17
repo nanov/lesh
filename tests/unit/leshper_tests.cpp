@@ -3041,6 +3041,255 @@ TEST(LeshperAbiReactors, EmittedPositionsClampIntoTheSnapshot) {
 	EXPECT_EQ(batches[0].spans[1].end, 3u);
 }
 
+// ---------------------------------------------------------------------------
+// Overlays (#270): a decoration like any other, one on screen at a time.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Emits the C string it was registered with as an overlay anchored at 0.
+int32_t overlay_saying(lesh_request* request, void* userdata) {
+	const char* const text = static_cast<const char*>(userdata);
+	return lesh_emit_overlay(request, 0, text, std::strlen(text), LESH_STYLE_NONE);
+}
+
+// The same, only while the whole buffer is `lesh` - the shape of `lesh_logo`.
+int32_t overlay_on_lesh(lesh_request* request, void* userdata) {
+	if (token_buffer(request) != "lesh")
+		return LESH_OK;
+	return overlay_saying(request, userdata);
+}
+
+std::string_view shown_text(const state& s) {
+	const overlay_decoration* const shown = visible_overlay(s);
+	return shown == nullptr ? std::string_view{} : std::string_view{shown->text};
+}
+
+bool asks_for_repaint(const effects& produced) {
+	for (const effect& one : produced) {
+		if (std::holds_alternative<render_request>(one))
+			return true;
+	}
+	return false;
+}
+
+void react_and_apply(loop_harness& loop, state& s, std::uint32_t kinds) {
+	for (reactor_batch& one : loop.react(s, kinds))
+		(void)apply_batch(s, one);
+}
+
+} // namespace
+
+TEST(LeshperAbiOverlay, AnOverlayIsCopiedClampedAndStampedWithItsRequest) {
+	registry reg;
+	static uint32_t style = LESH_STYLE_NONE;
+	ASSERT_EQ(lesh_style_intern(&reg, "overlay", &style), LESH_OK);
+	ASSERT_EQ(lesh_reactor_register(&reg, "boxed", LESH_EVENT_BUFFER_CHANGED,
+	          [](lesh_request* request, void*) -> int32_t {
+		          std::string text = "hi\nthere";
+		          const int32_t status =
+			          lesh_emit_overlay(request, 9000, text.data(), text.size(), style);
+		          text.assign("XXXXXXXX");  // the emit copied: this changes nothing
+		          return status;
+	          }, nullptr), LESH_OK);
+
+	state s;
+	apply_edit(s, position{}, position{}, "lesh");
+	loop_harness loop(reg);
+	const std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	ASSERT_EQ(batches.size(), 1u);
+	EXPECT_EQ(batches[0].status, LESH_OK);
+	EXPECT_EQ(batches[0].overlay.text, "hi\nthere");
+	EXPECT_EQ(batches[0].overlay.anchor, 4u) << "the anchor clamps into the snapshot";
+	EXPECT_EQ(batches[0].overlay.style_id, style);
+	EXPECT_EQ(batches[0].overlay.generation, s.gen.value());
+	EXPECT_EQ(batches[0].overlay.cursor, s.cursor.byte_offset());
+}
+
+TEST(LeshperAbiOverlay, OnePerRequestTheLastEmitWinsAndEmptyIsNone) {
+	registry reg;
+	static int32_t null_text = LESH_OK;
+	static int32_t empty = LESH_ERR_INVAL;
+	ASSERT_EQ(lesh_reactor_register(&reg, "twice", LESH_EVENT_BUFFER_CHANGED,
+	          [](lesh_request* request, void*) -> int32_t {
+		          null_text = lesh_emit_overlay(request, 0, nullptr, 3, LESH_STYLE_NONE);
+		          empty = lesh_emit_overlay(request, 0, nullptr, 0, LESH_STYLE_NONE);
+		          (void)lesh_emit_overlay(request, 0, "first", 5, LESH_STYLE_NONE);
+		          return lesh_emit_overlay(request, 0, "second", 6, LESH_STYLE_NONE);
+	          }, nullptr), LESH_OK);
+
+	state s;
+	loop_harness loop(reg);
+	const std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	ASSERT_EQ(batches.size(), 1u);
+	EXPECT_EQ(null_text, LESH_ERR_INVAL);
+	EXPECT_EQ(empty, LESH_OK);
+	EXPECT_EQ(batches[0].overlay.text, "second");
+}
+
+TEST(LeshperAbiOverlay, AStaleGenerationsOverlayNeverPaints) {
+	// SUPERSESSION, the property the verb exists to have. The reactor computes
+	// a box for `lesh`; the user types before it lands; the batch is dropped by
+	// the one applier, so the box for a line the user has left is never shown.
+	abi_fixture fixture;
+	static const char box[] = "logo";
+	ASSERT_EQ(lesh_reactor_register(&fixture.actions, "logo", LESH_EVENT_BUFFER_CHANGED,
+	                                overlay_on_lesh, const_cast<char*>(box)), LESH_OK);
+	state s;
+	fixture.type_all(s, "lesh");
+
+	std::vector<reactor_batch> batches = fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	ASSERT_EQ(batches.size(), 1u);
+	ASSERT_EQ(batches[0].overlay.text, "logo");
+
+	fixture.type_all(s, "x");
+	EXPECT_FALSE(apply_batch(s, batches[0]));
+	EXPECT_EQ(visible_overlay(s), nullptr);
+
+	// Back to `lesh` is a NEW generation: the old batch still never applies,
+	// and the reactor's fresh answer is the one that paints.
+	fixture.run(s, "delete_backward_char");
+	ASSERT_EQ(s.buffer.text(), "lesh");
+	batches = fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	ASSERT_EQ(batches.size(), 1u);
+	EXPECT_TRUE(apply_batch(s, batches[0]));
+	EXPECT_EQ(shown_text(s), "logo");
+}
+
+TEST(LeshperAbiOverlay, ABoxComputedForAnotherCursorIsNotShown) {
+	// The cursor half of the rule. A cursor move bumps no generation, so a batch
+	// computed before it still APPLIES - and its box is still not shown, because
+	// it was computed for a cursor the editor has left.
+	abi_fixture fixture;
+	static const char box[] = "logo";
+	ASSERT_EQ(lesh_reactor_register(&fixture.actions, "logo", LESH_EVENT_BUFFER_CHANGED,
+	                                overlay_on_lesh, const_cast<char*>(box)), LESH_OK);
+	state s;
+	fixture.type_all(s, "lesh");
+	std::vector<reactor_batch> batches = fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	fixture.run(s, "backward_char");
+	EXPECT_TRUE(apply_batch(s, batches[0]));
+	EXPECT_EQ(visible_overlay(s), nullptr);
+}
+
+TEST(LeshperAbiOverlay, TheReactorRegisteredLastWinsWhateverOrderTheBatchesLandIn) {
+	registry reg;
+	static const char first[] = "first";
+	static const char second[] = "second";
+	ASSERT_EQ(lesh_reactor_register(&reg, "early", LESH_EVENT_BUFFER_CHANGED, overlay_saying,
+	                                const_cast<char*>(first)), LESH_OK);
+	ASSERT_EQ(lesh_reactor_register(&reg, "late", LESH_EVENT_BUFFER_CHANGED, overlay_saying,
+	                                const_cast<char*>(second)), LESH_OK);
+
+	state s;
+	apply_edit(s, position{}, position{}, "lesh");
+	loop_harness loop(reg);
+	std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	ASSERT_EQ(batches.size(), 2u);
+	// Landed in the OTHER order from registration - as two fibers may finish -
+	// and the late registration still wins: priority, not arrival.
+	for (auto it = batches.rbegin(); it != batches.rend(); ++it)
+		ASSERT_TRUE(apply_batch(s, *it));
+	EXPECT_EQ(shown_text(s), "second");
+	// And in registration order, from a fresh computation (an applied batch
+	// went home carrying the layer's old storage, so it cannot be applied twice).
+	batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	for (reactor_batch& one : batches)
+		ASSERT_TRUE(apply_batch(s, one));
+	EXPECT_EQ(shown_text(s), "second");
+
+	// Registration replaces, and a re-registration is a NEW registration: the
+	// early reactor registered again now outranks the late one.
+	ASSERT_EQ(lesh_reactor_register(&reg, "early", LESH_EVENT_BUFFER_CHANGED, overlay_saying,
+	                                const_cast<char*>(first)), LESH_OK);
+	react_and_apply(loop, s, LESH_EVENT_BUFFER_CHANGED);
+	EXPECT_EQ(shown_text(s), "first");
+}
+
+TEST(LeshperAbiOverlay, AWinnerThatStopsAnsweringUncoversTheNextOne) {
+	// One on screen, never merged: while both hold a box only the higher one
+	// shows, and when it stops emitting, the lower one's box is what is left.
+	abi_fixture fixture;
+	static const char low[] = "low";
+	static const char high[] = "high";
+	ASSERT_EQ(lesh_reactor_register(&fixture.actions, "low", LESH_EVENT_BUFFER_CHANGED,
+	                                overlay_saying, const_cast<char*>(low)), LESH_OK);
+	ASSERT_EQ(lesh_reactor_register(&fixture.actions, "high", LESH_EVENT_BUFFER_CHANGED,
+	                                overlay_on_lesh, const_cast<char*>(high)), LESH_OK);
+	state s;
+	fixture.type_all(s, "lesh");
+	react_and_apply(fixture.loop, s, LESH_EVENT_BUFFER_CHANGED);
+	EXPECT_EQ(shown_text(s), "high");
+
+	fixture.type_all(s, "!");
+	react_and_apply(fixture.loop, s, LESH_EVENT_BUFFER_CHANGED);
+	EXPECT_EQ(shown_text(s), "low");
+}
+
+TEST(LeshperAbiOverlay, EscapeDismissesForThisGenerationAndAsksForARepaint) {
+	abi_fixture fixture;
+	static const char box[] = "logo";
+	ASSERT_EQ(lesh_reactor_register(&fixture.actions, "logo",
+	                                LESH_EVENT_BUFFER_CHANGED | LESH_EVENT_CURSOR_MOVED,
+	                                overlay_on_lesh, const_cast<char*>(box)), LESH_OK);
+	state s;
+	fixture.type_all(s, "lesh");
+	react_and_apply(fixture.loop, s, LESH_EVENT_BUFFER_CHANGED);
+	ASSERT_EQ(shown_text(s), "logo");
+
+	// `dismiss_overlay` is what emacs binds to Escape.
+	const action_result dismissed = fixture.run(s, "dismiss_overlay");
+	EXPECT_EQ(dismissed.status, LESH_OK);
+	EXPECT_EQ(visible_overlay(s), nullptr);
+	EXPECT_TRUE(asks_for_repaint(dismissed.produced)) << "the box must leave the screen";
+	EXPECT_FALSE(dismissed.buffer_changed);
+
+	// The reactor answering a cursor move at the same generation does not
+	// bring it back: dismissed means "not for this text".
+	fixture.run(s, "backward_char");
+	fixture.run(s, "forward_char");
+	react_and_apply(fixture.loop, s, LESH_EVENT_CURSOR_MOVED);
+	EXPECT_EQ(visible_overlay(s), nullptr);
+
+	// Escape with nothing showing changes nothing and asks for nothing.
+	const action_result idle = fixture.run(s, "dismiss_overlay");
+	EXPECT_EQ(idle.status, LESH_OK);
+	EXPECT_FALSE(asks_for_repaint(idle.produced));
+
+	// The text changing and coming back is a new generation, and it shows.
+	fixture.type_all(s, "x");
+	fixture.run(s, "delete_backward_char");
+	react_and_apply(fixture.loop, s, LESH_EVENT_BUFFER_CHANGED);
+	EXPECT_EQ(shown_text(s), "logo");
+}
+
+TEST(LeshperAbiOverlay, AnEmptyAnswerOnAnEmptyLayerChangesNothingOnScreen) {
+	// The applier's `changed`, which is what lets the host skip the repaint
+	// for the logo's answer on every line but one.
+	state s;
+	reactor_batch quiet;
+	quiet.reactor = "quiet";
+	quiet.computed_against = s.gen;
+	bool changed = true;
+	EXPECT_TRUE(apply_batch(s, quiet, changed));
+	EXPECT_FALSE(changed);
+
+	reactor_batch boxed;
+	boxed.reactor = "quiet";
+	boxed.computed_against = s.gen;
+	boxed.overlay.text = "hi";
+	EXPECT_TRUE(apply_batch(s, boxed, changed));
+	EXPECT_TRUE(changed);
+
+	// And the box going away is a change too.
+	reactor_batch gone;
+	gone.reactor = "quiet";
+	gone.computed_against = s.gen;
+	EXPECT_TRUE(apply_batch(s, gone, changed));
+	EXPECT_TRUE(changed);
+	EXPECT_EQ(s.marks.overlay(), nullptr);
+}
+
 // ===========================================================================
 // `bind -x`, from the editor's side (#186)
 // ===========================================================================

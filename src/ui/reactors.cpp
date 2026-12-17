@@ -72,6 +72,12 @@
 #include <cstring>
 #include <string_view>
 
+// The version the logo's last line names (#270), as #258's `lesh.version`
+// spells it: the build's when it defines one, `dev` otherwise.
+#ifndef LESH_VERSION
+#define LESH_VERSION "dev"
+#endif
+
 namespace {
 
 using lesh::buffer_pool;
@@ -855,6 +861,67 @@ std::size_t register_autosuggester(lesh_registry& reg, autosuggester& self) {
 	// ghost stays visible off the end. See the banner above.
 	return lesh_reactor_register(&reg, "autosuggester", LESH_EVENT_BUFFER_CHANGED,
 	                             autosuggest, &self) == LESH_OK
+	       ? 1u : 0u;
+}
+
+// ===========================================================================
+// `lesh_logo` (#270): the overlay API's sample producer
+// ===========================================================================
+//
+// THE REFERENCE EXAMPLE FOR `lesh_emit_overlay`, and nothing more. When the
+// WHOLE buffer is exactly `lesh` it answers with a small logo and the version;
+// on any other line it answers nothing, and "nothing" is what takes the box
+// away - the batch carries no overlay, so the layer's goes. It holds no state,
+// so the one thing it needs from registration time (the interned `overlay` id)
+// travels in the userdata pointer itself, and there is nothing to own or free.
+//
+// ASCII ONLY, on purpose: a box-drawing or block glyph is East Asian Ambiguous,
+// and under a CJK width policy it would be two columns where the box measured
+// one. Plain ASCII is one column on every terminal.
+//
+// SUBSCRIBED TO THE CURSOR TOO. The editor shows an overlay only while the
+// cursor is where its request saw it (`visible_overlay`), so a reactor that
+// wants its box to survive a cursor move answers the move; one that wants the
+// box gone on a move does not subscribe to it.
+
+namespace {
+
+constexpr std::string_view kLogoTrigger = "lesh";
+
+constexpr std::string_view kLogo =
+	" _           _\n"
+	"| | ___  ___| |__\n"
+	"| |/ _ \\/ __| '_ \\\n"
+	"| |  __/\\__ \\ | | |\n"
+	"|_|\\___||___/_| |_|\n"
+	"lesh " LESH_VERSION;
+
+int32_t lesh_logo(lesh_request* request, void* userdata) {
+	std::size_t length = 0;
+	if (lesh_request_buffer_length(request, &length) != LESH_OK
+	    || length != kLogoTrigger.size())
+		return LESH_OK;
+	char bytes[kLogoTrigger.size()];
+	std::size_t got = 0;
+	if (lesh_request_buffer(request, bytes, sizeof bytes, &got) != LESH_OK
+	    || std::string_view{bytes, got} != kLogoTrigger)
+		return LESH_OK;
+	const auto style = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(userdata));
+	return lesh_emit_overlay(request, 0, kLogo.data(), kLogo.size(), style);
+}
+
+} // namespace
+
+std::string_view lesh_logo_text() noexcept { return kLogo; }
+
+std::size_t register_lesh_logo(lesh_registry& reg) {
+	std::uint32_t style = LESH_STYLE_NONE;
+	if (lesh_style_intern(&reg, "overlay", &style) != LESH_OK)
+		style = LESH_STYLE_NONE;
+	void* const userdata = reinterpret_cast<void*>(static_cast<std::uintptr_t>(style));
+	return lesh_reactor_register(&reg, "lesh_logo",
+	                             LESH_EVENT_BUFFER_CHANGED | LESH_EVENT_CURSOR_MOVED,
+	                             lesh_logo, userdata) == LESH_OK
 	       ? 1u : 0u;
 }
 

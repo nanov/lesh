@@ -780,4 +780,19 @@ private:
 	selection _selected;
 };
 
+// The overlay the screen should show now, or null (#270).
+//
+// THE LIFETIME RULE, in one place: the winning overlay is shown only while the
+// buffer generation AND the cursor are the ones its request was computed
+// against, and not after Escape dismissed it at this generation. So an edit or
+// a cursor move takes the box away on the very next paint, without waiting for
+// the reactor - and a reactor that answers the move again puts it back.
+[[nodiscard]] inline const overlay_decoration* visible_overlay(const state& s) noexcept {
+	const overlay_decoration* const shown = s.marks.overlay();
+	if (shown == nullptr || shown->generation != s.gen.value()
+	    || shown->cursor != s.cursor.byte_offset() || s.marks.overlay_dismissed_at(s.gen.value()))
+		return nullptr;
+	return shown;
+}
+
 } // namespace lesh::leshper

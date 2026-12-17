@@ -1847,34 +1847,6 @@ TEST(UiPty, ACompletedDirectoryAndFileWearTheShellsLsColors) {
 		<< "an extensionless file matched an entry it should not; saw: " << shell.seen();
 }
 
-TEST(UiPty, TheDemoOverlayAppearsUnderMitkoAndLeavesWithIt) {
-	// #232's demo, end to end: when the word under the cursor is exactly
-	// `mitko` the host fills `layout_input::overlay` and one floating row
-	// appears below the line; one more keystroke makes the word `mitkox` and
-	// the overlay is gone.
-	//
-	// GONE, asserted on an append-only wire, is a COUNT: the repaint that
-	// removes the overlay shrinks the frame by a row, `can_diff` says no, and
-	// the whole frame is repainted - so `mitkox` reaching the wire proves a
-	// full paint happened, and a full paint that still carried the overlay
-	// would have written its text a second time.
-	const scratch_home home{kRc};
-	shell_on_a_pty shell{home};
-	ASSERT_TRUE(shell.alive());
-	ASSERT_TRUE(shell.wait_for(kPrompt));
-
-	shell.type("mitko");
-	ASSERT_TRUE(shell.wait_for_uncoloured("is the best"))
-		<< "the overlay never reached the wire; saw: " << shell.seen();
-
-	const std::size_t painted = shell.count_of_uncoloured("is the best");
-	shell.type("x");
-	ASSERT_TRUE(shell.wait_for_uncoloured("mitkox"))
-		<< "the repaint after the keystroke never arrived; saw: " << shell.seen();
-	EXPECT_EQ(shell.count_of_uncoloured("is the best"), painted)
-		<< "the overlay was repainted after the word stopped matching; saw: " << shell.seen();
-}
-
 // #189: growing the window after shrinking it. The wire is the only thing this
 // harness has, so what these two assert is the pair of shapes the defect made -
 // a second whole prompt (the frame appended rather than replaced, #185) and a
@@ -3338,62 +3310,126 @@ TEST(UiPtyCompletion, AMenuOpeningOnTheScreensLastRowScrollsInsteadOfClimbing) {
 		<< replayed_screen{shell.seen(), 40, 6}.dump();
 }
 
+// The lesh logo's bottom row and its box's top-left corner (#270): the two
+// needles a replayed screen is asked about. The logo row has no run of two
+// spaces, so the blitter never skips across it with a cursor move.
+constexpr std::string_view kLogoRow = "|_|\\___||___/_| |_|";
+
 TEST(UiPty, TheOverlayOpeningOnTheScreensLastRowScrollsAndTheInputLineSurvives) {
-	// THE OWNER'S #232 COMPLAINT, pinned at #231's geometry: the overlay was
-	// the growth path's SECOND grower, and at the bottom of the screen it
-	// "hides the whole line" - ESC[B clamped, the box painted over the input
-	// row. With #231's fix the box's three rows are brought into existence
-	// with `\n` each - a deliberate three-row scroll, frame and cursor
-	// together - so the input line rides up and the box opens under it.
+	// THE OWNER'S #232 COMPLAINT, pinned at #231's geometry and with #270's
+	// real box: at the bottom of the screen the box used to "hide the whole
+	// line" - ESC[B clamped, the box painted over the input row. With #231's
+	// fix the box's rows are brought into existence with `\n` each - a
+	// deliberate scroll of the whole box height, frame and cursor together -
+	// so the input line rides up and the box opens under it.
 	const scratch_home home{kRc};
-	shell_on_a_pty shell{home, "xterm-256color", nullptr, 40, 6};
+	shell_on_a_pty shell{home, "xterm-256color", nullptr, 40, 10};
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
 
-	// Seven lines on a six-row screen: wherever the prompt was, it is on the
+	// Nine lines on a ten-row screen: wherever the prompt was, it is on the
 	// last row afterwards.
-	shell.type("printf 'f%s\\n' 1 2 3 4 5 6 7\r");
-	ASSERT_TRUE(shell.wait_for_uncoloured("f7")) << "saw: " << shell.seen();
+	shell.type("printf 'f%s\\n' 1 2 3 4 5 6 7 8 9\r");
+	ASSERT_TRUE(shell.wait_for_uncoloured("f9")) << "saw: " << shell.seen();
 	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
-
-	// The PRECONDITION, asserted rather than assumed: the input line is on the
-	// screen's last row, or this test is not testing the reported bug.
-	ASSERT_TRUE(screen_reaches(shell, 40, 6, [](const replayed_screen& screen) {
-		return screen.row_holding("lesh-test>") == 5;
+	ASSERT_TRUE(screen_reaches(shell, 40, 10, [](const replayed_screen& screen) {
+		return screen.row_holding("lesh-test>") == 9;
 	})) << "the prompt never reached the last row; screen: "
-	    << replayed_screen{shell.seen(), 40, 6}.dump();
+	    << replayed_screen{shell.seen(), 40, 10}.dump();
 
-	// The demo word. The box needs three rows below a line on the last row, so
-	// the paint must scroll exactly three - everything up together.
-	shell.type("mitko");
+	// The logo is six rows of text, so its box is eight: the paint scrolls
+	// exactly eight - everything up together.
+	shell.type("lesh");
 	const auto box_below_the_line = [](const replayed_screen& screen) {
-		return screen.row_holding("lesh-test>mitko") == 2
-		    && screen.row_holding("╭") == 3
-		    && screen.row_holding("is the best") == 4
-		    && screen.row_holding("╰") == 5
-		    && screen.cursor_row() == 2 && screen.cursor_column() == 15;
+		return screen.row_holding("lesh-test>lesh") == 1
+		    && screen.row_holding("╭") == 2
+		    && screen.row_holding(kLogoRow) == 7
+		    && screen.row_holding("╰") == 9
+		    && screen.cursor_row() == 1 && screen.cursor_column() == 14;
 	};
-	EXPECT_TRUE(screen_reaches(shell, 40, 6, box_below_the_line))
+	EXPECT_TRUE(screen_reaches(shell, 40, 10, box_below_the_line))
 		<< "the input line did not survive the box opening on the last row; screen: "
-		<< replayed_screen{shell.seen(), 40, 6}.dump();
-	// The scroll was exactly three rows: the filler above moved up with the
-	// frame, nothing above the prompt was painted over.
-	EXPECT_EQ((replayed_screen{shell.seen(), 40, 6}.row_holding("f7")), 1)
-		<< "screen: " << replayed_screen{shell.seen(), 40, 6}.dump();
+		<< replayed_screen{shell.seen(), 40, 10}.dump();
+	EXPECT_EQ((replayed_screen{shell.seen(), 40, 10}.row_holding("f9")), 0)
+		<< "screen: " << replayed_screen{shell.seen(), 40, 10}.dump();
 
-	// THE FOLLOWING REPAINT TARGETS THE RIGHT ROW: one more keystroke makes
-	// the word `mitkox`, the overlay leaves, and the shrink repaints against
-	// the scrolled frame - the edit lands on the input line and the box rows
-	// are erased below it.
+	// THE FOLLOWING REPAINT TARGETS THE RIGHT ROW: one more keystroke, the box
+	// leaves, and the shrink repaints against the scrolled frame - the edit
+	// lands on the input line and the box rows are erased below it.
 	shell.type("x");
 	const auto box_gone_in_place = [](const replayed_screen& screen) {
-		return screen.row(2).find("lesh-test>mitkox") != std::string::npos
-		    && screen.row_holding("is the best") == -1
-		    && screen.cursor_row() == 2 && screen.cursor_column() == 16;
+		return screen.row(1).find("lesh-test>leshx") != std::string::npos
+		    && screen.row_holding(kLogoRow) == -1 && screen.row_holding("╭") == -1
+		    && screen.cursor_row() == 1 && screen.cursor_column() == 15;
 	};
-	EXPECT_TRUE(screen_reaches(shell, 40, 6, box_gone_in_place))
+	EXPECT_TRUE(screen_reaches(shell, 40, 10, box_gone_in_place))
 		<< "the repaint after the scroll missed its row; screen: "
-		<< replayed_screen{shell.seen(), 40, 6}.dump();
+		<< replayed_screen{shell.seen(), 40, 10}.dump();
+}
+
+// THE SAMPLE PRODUCER ON THE REAL BINARY, IN BOTH EXECUTION MODES (#270). The
+// rc defines `lesh` as a function so Enter over the box has something to run
+// whose output says it ran.
+constexpr std::string_view kLogoRc =
+	"PS1='lesh-test>'\nlesh() { echo ran-$((1 + 1)); }\n";
+
+TEST(UiPtyExecution, TheLeshLogoShowsLeavesIsDismissedAndNeverEatsEnterInBothModes) {
+	constexpr const char* kModes[] = {nullptr, "inline"};
+	for (const char* execution : kModes) {
+		const char* const mode = execution == nullptr ? "on_a_fiber" : execution;
+		const scratch_home home{kLogoRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution, 80, 24};
+		ASSERT_TRUE(shell.alive()) << mode;
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode << "; saw: " << shell.seen();
+
+		const auto logo_is = [&](bool shown, std::string_view line) {
+			return screen_reaches(shell, 80, 24, [&](const replayed_screen& screen) {
+				const int typed = screen.row_holding(std::string{"lesh-test>"}.append(line));
+				if (typed < 0 || screen.row(static_cast<std::uint16_t>(typed))
+				                     != std::string{"lesh-test>"}.append(line))
+					return false;
+				return (screen.row_holding(kLogoRow) >= 0) == shown;
+			});
+		};
+
+		// Typing `lesh` shows the logo.
+		shell.type("lesh");
+		EXPECT_TRUE(logo_is(true, "lesh"))
+			<< mode << ": the logo never showed; screen: "
+			<< replayed_screen{shell.seen(), 80, 24}.dump();
+
+		// One more character clears it.
+		shell.type("x");
+		EXPECT_TRUE(logo_is(false, "leshx"))
+			<< mode << ": the logo outlived the word; screen: "
+			<< replayed_screen{shell.seen(), 80, 24}.dump();
+
+		// Backspace is a new generation of `lesh`, and the box is back.
+		shell.type("\x7f");
+		EXPECT_TRUE(logo_is(true, "lesh"))
+			<< mode << ": the logo did not come back; screen: "
+			<< replayed_screen{shell.seen(), 80, 24}.dump();
+
+		// Escape dismisses it and leaves the line alone.
+		shell.type("\x1b");
+		EXPECT_TRUE(logo_is(false, "lesh"))
+			<< mode << ": Escape did not dismiss the logo; screen: "
+			<< replayed_screen{shell.seen(), 80, 24}.dump();
+
+		// Back again, and Enter over the box still runs the line.
+		shell.type("x\x7f");
+		EXPECT_TRUE(logo_is(true, "lesh"))
+			<< mode << ": the logo did not come back; screen: "
+			<< replayed_screen{shell.seen(), 80, 24}.dump();
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for("ran-2"))
+			<< mode << ": Enter over the box did not run the line; saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for(kPrompt, 2)) << mode << "; saw: " << shell.seen();
+		EXPECT_TRUE(screen_reaches(shell, 80, 24, [](const replayed_screen& screen) {
+			return screen.row_holding("ran-2") >= 0 && screen.row_holding(kLogoRow) == -1;
+		})) << mode << ": the box outlived its line; screen: "
+		    << replayed_screen{shell.seen(), 80, 24}.dump();
+	}
 }
 
 // ===========================================================================

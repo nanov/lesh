@@ -908,6 +908,8 @@ std::int32_t vi_open_above(lesh_editor* editor, const lesh_invocation*, void*) {
 
 std::int32_t vi_command_mode(lesh_editor* editor, const lesh_invocation*, void*) {
 	const std::int32_t status = lesh_mode_set(editor, "vi_command");
+	// Escape also dismisses an overlay box (#270), whichever mode it is pressed in.
+	lesh_overlay_dismiss(editor);
 	// vi's Escape steps back onto the last character typed, because command mode
 	// has no position past the end of a line.
 	const std::size_t at = cursor_now(editor);
@@ -920,6 +922,7 @@ std::int32_t vi_command_mode(lesh_editor* editor, const lesh_invocation*, void*)
 // Escape in command mode: a half-typed command is thrown away. Nothing else -
 // there is no mode to leave.
 std::int32_t vi_normal_reset(lesh_editor* editor, const lesh_invocation*, void*) {
+	lesh_overlay_dismiss(editor);
 	lesh_numeric_argument_clear(editor);
 	abort_operator(editor);
 	return LESH_OK;

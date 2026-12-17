@@ -926,6 +926,12 @@ public:
 	// Lays out and blits. `previous` is kept here, and a full repaint is what
 	// happens when the sizes disagree or the screen's contents are unknown.
 	void render();
+
+	// Takes an overlay box off the screen before the line under it ends (#270),
+	// with one repaint. A box is about the line being edited: left in the frame
+	// it would go into the scrollback above the command's output, and the
+	// output's first row would land on the box's top rule.
+	void retire_overlay();
 	// Forgets `previous`, so the next render repaints everything.
 	void invalidate() noexcept { _have_previous = false; }
 
@@ -1039,7 +1045,10 @@ private:
 	// when the cheap staleness check in `notify_reactors` says the copy is out of
 	// date; the steady state never reaches it.
 	void refresh_dispatch_table();
-	void take_batch(leshper::reactor_batch& answer);
+	// Applies one batch under the drop rule. Answers whether it was applied AND
+	// could have changed the picture (#270): an empty batch on an empty layer is
+	// neither repainted nor announced.
+	bool take_batch(leshper::reactor_batch& answer);
 
 	// --- The reactor fibers (#202) -------------------------------------------
 

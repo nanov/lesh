@@ -306,6 +306,8 @@ TEST(LeshperKeymapRegistry, TheEmacsDefaultsAreTheHardcodedTableMovedIn) {
 		{"<End>", "accept_suggestion_or_end_of_line"},
 		{"<A-f>", "accept_suggestion_or_forward_word"},
 		{"<A-Right>", "accept_suggestion_or_forward_word"},
+		// #270: a bare Escape dismisses an overlay box.
+		{"<Esc>", "dismiss_overlay"},
 	};
 	for (const auto& [written, action] : expected) {
 		const std::string* bound = emacs->action_for(keys(written));

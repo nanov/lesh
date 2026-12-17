@@ -243,8 +243,13 @@ TEST(LeshperDecorationTheme, ThePensNameThePaletteAndNothingHereResolvesThem) {
 	// nowhere in this process - not here, not by the theme, not until the
 	// terminal itself paints the slot - because resolving it to RGB would be
 	// substituting our guess for the user's own configured palette.
+	//
+	// The terminal's own default is the other answer that resolves nothing, and
+	// #270's `overlay` takes it: a box's text reads as ordinary output.
 	for (const theme_entry& one : default_theme) {
-		EXPECT_EQ(one.pen.fg.kind, color_kind::indexed) << one.name;
+		EXPECT_NE(one.pen.fg.kind, color_kind::truecolor) << one.name;
+		if (one.name != "overlay")
+			EXPECT_EQ(one.pen.fg.kind, color_kind::indexed) << one.name;
 		EXPECT_EQ(one.pen.bg.kind, color_kind::terminal_default)
 			<< one.name << ": the default theme sets no backgrounds";
 	}

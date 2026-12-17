@@ -679,6 +679,10 @@ void keymap_registry::install_defaults() {
 	// vi insert mode leaves `ctrl-r` unbound (both checked over a pty), and vi
 	// command mode's `<C-r>` is `redo` in all three.
 	bind_notation(*emacs_map, "<C-r>", "history_search");
+	// #270: Escape dismisses an overlay box. A bare Escape had no emacs binding;
+	// Alt-x arrives from the decoder as a modified key, not as Escape then x, so
+	// the meta prefix is untouched.
+	bind_notation(*emacs_map, "<Esc>", "dismiss_overlay");
 
 	// --- vi_insert ---------------------------------------------------------
 	//

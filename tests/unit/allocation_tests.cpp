@@ -3,6 +3,7 @@
 #include "ui/directory_cache.h"
 #include "ui/loop.h"
 #include "ui/reactor_call.h"
+#include "ui/reactors.h"
 #include "leshper/event.h"
 #include "leshper/keymap.h"
 #include "leshper/host.h"
@@ -1161,6 +1162,82 @@ TEST_F(AllocationTest, PaintingDecorationsAddsNothingToWhatALayoutAlreadyCosts) 
 
 	EXPECT_GT(bare, 0u) << "a zero here would mean the hook, not the layout, is broken";
 	EXPECT_EQ(painted, bare) << "painting the decorations reached the heap";
+}
+
+TEST_F(AllocationTest, AWarmOverlayRoundCostsNoHeap) {
+	// #270's keystroke, end to end on the editor's side: the real `lesh_logo`
+	// reactor computes its box into the loop's retained batch, the one applier
+	// swaps it into the layer, and the visible overlay is asked for. The emit
+	// ASSIGNS into a string that already has the capacity - the layer's old one,
+	// rotated back by the swap - so the steady state reaches the heap not at all.
+	using namespace lesh::leshper;
+	log::shutdown();
+
+	registry reg;
+	ASSERT_EQ(ui::register_lesh_logo(reg), 1u);
+	const auto entry = reg.reactors.find(std::string_view{"lesh_logo"});
+	ASSERT_NE(entry, reg.reactors.end());
+
+	state s;
+	apply_edit(s, position{}, position{}, "lesh");
+
+	ui::request_snapshot snapshot;
+	reactor_batch batch;
+	const std::atomic<bool> superseded{false};
+	const auto round = [&] {
+		ui::take_snapshot(snapshot, s, LESH_EVENT_BUFFER_CHANGED);
+		ui::run_reactor_here("lesh_logo", entry->second.fn, entry->second.userdata, snapshot,
+		                     superseded, batch);
+		batch.priority = entry->second.priority;
+		(void)apply_batch(s, batch);
+		return visible_overlay(s) != nullptr;
+	};
+
+	for (int i = 0; i < 4; ++i)
+		ASSERT_TRUE(round()) << "the logo is not on screen; nothing is measured";
+
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			(void)round();
+	});
+	EXPECT_EQ(counted, 0u) << "a warm overlay round reached the heap";
+}
+
+TEST_F(AllocationTest, PaintingAnOverlayAddsNothingToWhatALayoutAlreadyCosts) {
+	// The box's half of the repaint pin. Measuring, clipping and painting a
+	// multi-row box walks string views over the borrowed text and interns its
+	// glyphs into the pool once; so the same picture with the logo's box on it
+	// costs exactly what the bare one costs. A difference would mean the box
+	// grew a container per repaint.
+	leshper::cluster_pool pool;
+
+	leshper::layout_input plain;
+	plain.columns = 40;
+	plain.rows = 12;
+	plain.prompt = "$ ";
+	plain.buffer = "lesh";
+	plain.cursor = leshper::position::from_byte_offset(4);
+	leshper::layout_input boxed = plain;
+	boxed.overlay.text = ui::lesh_logo_text();
+
+	for (int i = 0; i < 4; ++i) {
+		(void)lay_out(pool, plain);
+		(void)lay_out(pool, boxed);
+	}
+	ASSERT_GT(lay_out(pool, boxed).screen.rows(), lay_out(pool, plain).screen.rows())
+		<< "the box was not drawn; nothing is measured";
+
+	const auto cost = [&](const leshper::layout_input& in) {
+		return mallocs_during([&] {
+			for (int i = 0; i < 20; ++i)
+				(void)lay_out(pool, in);
+		});
+	};
+	const size_t bare = cost(plain);
+	const size_t painted = cost(boxed);
+
+	EXPECT_GT(bare, 0u) << "a zero here would mean the hook, not the layout, is broken";
+	EXPECT_EQ(painted, bare) << "painting the overlay reached the heap";
 }
 
 // §6.10's steady-state cost for the prompt composer (#157), as the number it is

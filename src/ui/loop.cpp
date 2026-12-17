@@ -321,6 +321,9 @@ struct reactor_lane {
 	std::string name;
 	lesh_reactor_fn fn = nullptr;
 	void* userdata = nullptr;
+	// The reactor's registration order, which ranks its overlay (#270).
+	// Refreshed from the registry with `fn` and stamped on every batch.
+	std::uint64_t priority = 0;
 	fiber::fiber* self = nullptr;
 
 	// WHAT THE HOST WRITES and WHAT THE FIBER READS. Swapped at every `recv`, so
@@ -1284,18 +1287,19 @@ void event_loop::fire_timers(leshper::input_instant now, turn_result& result) {
 	}
 }
 
-void event_loop::take_batch(leshper::reactor_batch& answer) {
+bool event_loop::take_batch(leshper::reactor_batch& answer) {
 	// THE DROP RULE lives in `apply_batch` (N-4, ADR-0008), which is the one
 	// applier both this and the harness path go through (#144). A batch computed
 	// against a generation the editor has moved past is not rejected so much as
 	// it has nowhere to go: nothing else applies batches.
-	if (!apply_batch(_state, answer)) {
+	bool changed = false;
+	if (!apply_batch(_state, answer, changed)) {
 		++_dropped;
 		LESH_LOG(log::level::debug, log::category::reactor,
 		         "dropped %s: gen=%llu editor=%llu", answer.reactor.c_str(),
 		         static_cast<unsigned long long>(answer.computed_against.value()),
 		         static_cast<unsigned long long>(_state.gen.value()));
-		return;
+		return false;
 	}
 
 	// AND IT HAS LANDED (#141, #144). Both halves of the batch went into the
@@ -1312,7 +1316,13 @@ void event_loop::take_batch(leshper::reactor_batch& answer) {
 	// fixed: the harness the loop dispatches through was not the harness that
 	// held them, so the shell painted a suggestion no action could read.
 	++_applied;
+	// NOTHING TO SHOW IS NO REPAINT (#270). A reactor with nothing to say about
+	// this line, whose layer was already empty, changed no cell - the logo's
+	// answer on every line but one. Its batch still counts as applied.
+	if (!changed)
+		return false;
 	_needs_render = true;
+	return true;
 }
 
 void event_loop::drain_watch_topic(std::size_t slot, int polled_fd, turn_result& result) {
@@ -1451,6 +1461,7 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				// prompt. `$?` = 130 and the user's INT trap are the SHELL's, and
 				// `finish_cancelled_line` is how they are asked for - the loop still
 				// does not own exit statuses, it owns the handoff.
+				retire_overlay();
 				if (_options.manage_terminal || _fds.output >= 0)
 					write_all(_fds.output, "^C\r\n");
 				apply_edit(_state, leshper::position{}, _state.buffer.end_position(), "");
@@ -1557,6 +1568,7 @@ void event_loop::refresh_dispatch_table() {
 		reactor_lane& lane = lane_for(name);
 		lane.fn = entry.fn;
 		lane.userdata = entry.userdata;
+		lane.priority = entry.priority;
 		_dispatch_table.push_back(reactor_dispatch{
 			std::string_view{name}, entry.fn, entry.userdata, entry.event_mask,
 			name == _options.host_stamped_reactor, &lane});
@@ -1666,6 +1678,7 @@ void event_loop::reactor_body(fiber::scheduler& on, void* userdata) {
 		run_reactor_here(lane.name, lane.fn, lane.userdata, lane.computing,
 		                 lane.superseded, lane.batch,
 		                 reactor_cooperation{&event_loop::reactor_yield, &lane});
+		lane.batch.priority = lane.priority;
 		lane.owner->apply_reactor_batch(lane);
 	}
 }
@@ -1718,7 +1731,8 @@ void event_loop::apply_reactor_batch(reactor_lane& lane) {
 	         "reactor %s gen=%llu status=%d spans=%zu", lane.name.c_str(),
 	         static_cast<unsigned long long>(lane.batch.computed_against.value()),
 	         static_cast<int>(lane.batch.status), lane.batch.spans.size());
-	take_batch(lane.batch);
+	if (!take_batch(lane.batch))
+		return;
 	// AND THE EDITOR HEARS ABOUT THE ARRIVAL: `step` carries the same drop rule,
 	// emits the redraw, and the replay file records it (#109's `event`). Pushed
 	// from inside a slice, which `turn` runs BETWEEN its two event walks - so this
@@ -1793,38 +1807,6 @@ std::size_t event_loop::reactor_superseded_sends(std::string_view reactor) const
 // Rendering
 // ---------------------------------------------------------------------------
 
-namespace {
-
-// THE DEMO'S PRODUCER (#232), and a stand-in ON PURPOSE. A real producer is a
-// reactor that computes a description asynchronously and hands it down the way
-// the highlighter hands spans; none exists yet, and the ticket's whole point
-// is to judge the MECHANISM - `layout_input::overlay` and its placement rule -
-// before designing one. So the trigger is hard-coded and this function is the
-// single thing a real producer replaces: when the word under the cursor is
-// exactly `mitko` it answers `is the best` and sets `anchor` to the word's
-// first byte; anything else answers empty, which is layout's "no overlay"
-// exactly. A "word" here is the run of non-blank bytes around the cursor -
-// the demo needs no more, and a real producer brings its own tokenizer.
-// String views in, a literal out, no allocation: this runs on every repaint.
-[[nodiscard]] std::string_view demo_overlay_text(std::string_view buffer, std::size_t cursor,
-                                                 std::size_t& anchor) {
-	const auto is_blank = [](char byte) {
-		return byte == ' ' || byte == '\t' || byte == '\n';
-	};
-	std::size_t begin = std::min(cursor, buffer.size());
-	while (begin > 0 && !is_blank(buffer[begin - 1]))
-		--begin;
-	std::size_t end = std::min(cursor, buffer.size());
-	while (end < buffer.size() && !is_blank(buffer[end]))
-		++end;
-	if (buffer.substr(begin, end - begin) != "mitko")
-		return {};
-	anchor = begin;
-	return "is the best";
-}
-
-} // namespace
-
 void event_loop::render() {
 	if (_state.columns == 0 || _state.rows == 0) {
 		// "There is no honest picture of a screen whose size is unknown"
@@ -1892,26 +1874,6 @@ void event_loop::render() {
 		};
 		in.file_colors = &file_palette::resolve(shell_var("LS_COLORS"), shell_var("LSCOLORS"),
 		                                        shell_var("TERM"), shell_var("COLORTERM"));
-	}
-
-	// THE DEMO OVERLAY (#232), filled the way #229's palette is: the host
-	// computes a thing per paint and hands it down borrowed. The trigger is
-	// `demo_overlay_text` above - hard-coded, and the one thing a real
-	// producer replaces. THE PEN IS THE TERMINAL'S DEFAULT, on purpose: the
-	// box's dim border (layout derives it from this pen) now does the
-	// delimiting that reverse video did when the overlay was one bare row,
-	// and reverse was retired WITH the bare row - the pager's selection bar
-	// wears reverse, and a box wearing it too would read as something
-	// selected, which an unsolicited annotation is not. Default text inside
-	// a dim frame is readable on every terminal, needs no theme and no
-	// ticket.
-	std::size_t overlay_anchor = 0;
-	const std::string_view overlay_text =
-		demo_overlay_text(in.buffer, in.cursor.byte_offset(), overlay_anchor);
-	if (!overlay_text.empty()) {
-		in.overlay.text = overlay_text;
-		in.overlay.anchor = overlay_anchor;
-		in.overlay.pen = leshper::style{};
 	}
 
 	leshper::layout desired = lay_out(_pool, in);
@@ -2190,6 +2152,15 @@ void event_loop::assert_quiesced() const noexcept {
 // Accept, and the port
 // ---------------------------------------------------------------------------
 
+void event_loop::retire_overlay() {
+	// Only a box that is ON SCREEN costs a repaint: the common accept has none,
+	// and the check is a pointer and two integer compares.
+	if (!_have_previous || _fds.output < 0 || leshper::visible_overlay(_state) == nullptr)
+		return;
+	_state.marks.dismiss_overlay(_state.gen.value());
+	render();
+}
+
 std::optional<std::int32_t> event_loop::accept_current_line() {
 	_accepted.assign(_state.buffer.text());
 
@@ -2200,6 +2171,7 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	// not the output under whatever the function drew.
 	if (!_have_previous && _fds.output >= 0)
 		render();
+	retire_overlay();
 
 	// The cursor is left wherever the layout put it; the command's output has to
 	// start on a fresh row below the edit line (F-39 scrolls output above the

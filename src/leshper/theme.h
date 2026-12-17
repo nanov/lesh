@@ -121,6 +121,12 @@ inline constexpr theme_entry default_theme[] = {
 	// user has not accepted must not read as text they typed. Slot 8 is the
 	// same choice zsh-autosuggestions (`fg=8`) and fish (`brblack`) made.
 	{"suggestion", style{color::of_index(8)}},
+
+	// #270's overlay box: the TEXT's pen, and the terminal's default, so the
+	// box reads like ordinary output. The border is this pen dimmed, derived in
+	// layout.cpp rather than given a row of its own, so recolouring the box
+	// (`LESH_COLOR_OVERLAY`) recolours its frame to match.
+	{"overlay", style{}},
 };
 
 // The default pen for a semantic name, or null when this table has no opinion.

@@ -753,6 +753,9 @@ session::session(runtime::shell_state& state, buffer_pool& pool,
 	// constructor's; what is added here is everything that needs a shell.
 	register_reactors(context.actions(), _highlighter.get());
 	register_autosuggester(context.actions(), _autosuggester.get());
+	// #270's sample overlay producer, registered LAST of the built-ins: a binding
+	// registered after it outranks its box (`lesh_emit_overlay`).
+	register_lesh_logo(context.actions());
 	register_line_actions();
 	bind_line_keys();
 	// THE HOST, LENT TO THE REGISTRY (#135, #139, re-seated by #168 Phase B).

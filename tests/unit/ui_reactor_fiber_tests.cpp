@@ -6,6 +6,7 @@
 #include "leshper/state.h"
 #include "ui/loop.h"
 #include "ui/reactor_call.h"
+#include "ui/reactors.h"
 #include "ui/shell_side.h"
 
 #include "ui_fakes.h"
@@ -737,4 +738,126 @@ TEST(UiReactorFiber, ABatchComputedAgainstAnOlderGenerationIsStillDropped) {
 	EXPECT_EQ(d.loop.dropped_batches(), 1u) << "the generation rule dropped it";
 	EXPECT_EQ(d.loop.applied_batches(), 0u);
 	EXPECT_TRUE(d.loop.editor().marks.layers().empty());
+}
+
+// ===========================================================================
+// Overlays on the fiber path (#270)
+// ===========================================================================
+
+namespace {
+
+// Walks `units` yielding polls and then boxes the request's whole buffer as an
+// overlay. It IGNORES what the poll answers, on purpose: a reactor that never
+// gives up is the case where only the loop stands between a stale box and the
+// screen.
+struct boxer {
+	std::string prefix;
+	std::size_t units = 1;
+	std::size_t finished = 0;
+};
+
+std::int32_t box_the_buffer(lesh_request* request, void* userdata) {
+	auto& self = *static_cast<boxer*>(userdata);
+	for (std::size_t unit = 0; unit < self.units; ++unit) {
+		std::int32_t ignored = 0;
+		(void)lesh_request_superseded(request, &ignored);
+	}
+	const std::string text = self.prefix + buffer_of(request);
+	++self.finished;
+	return lesh_emit_overlay(request, 0, text.data(), text.size(), LESH_STYLE_NONE);
+}
+
+// The wire with its escape sequences taken out, so a box row whose border and
+// text wear different pens reads as the characters it shows.
+std::string without_escapes(std::string_view wire) {
+	std::string out;
+	for (std::size_t i = 0; i < wire.size(); ++i) {
+		if (wire[i] != '\x1b') {
+			out.push_back(wire[i]);
+			continue;
+		}
+		if (i + 1 < wire.size() && wire[i + 1] == '[') {
+			i += 2;
+			while (i < wire.size() && !(wire[i] >= '@' && wire[i] <= '~'))
+				++i;
+		}
+	}
+	return out;
+}
+
+std::string shown_on(const event_loop& loop) {
+	const overlay_decoration* const shown = visible_overlay(loop.editor());
+	return shown == nullptr ? std::string{} : shown->text;
+}
+
+} // namespace
+
+TEST(UiReactorFiber, AnOverlayComputedForALineTheUserLeftNeverPaints) {
+	// SUPERSESSION through the real loop: the box for `a` is computed in full -
+	// the reactor ignores its poll - while the user types `b`, and it must
+	// never be what the editor shows nor what reaches the terminal.
+	boxer box{"", 8};
+	driven d;
+	ASSERT_EQ(lesh_reactor_register(&d.reg, "boxer", LESH_EVENT_BUFFER_CHANGED,
+	                                &box_the_buffer, &box), LESH_OK);
+	d.start();
+
+	d.tty.type("a");
+	d.loop.turn(0);
+	ASSERT_EQ(box.finished, 0u) << "an eight-unit walk cannot have finished in one slice";
+	d.tty.type("b");
+
+	std::string wire;
+	const bool landed = d.turn_until([&] {
+		EXPECT_NE(shown_on(d.loop), "a") << "the stale box was shown";
+		wire += d.tty.painted();
+		return shown_on(d.loop) == "ab";
+	});
+	ASSERT_TRUE(landed) << "the box for the line as it is never arrived";
+	EXPECT_GE(box.finished, 2u);
+	d.loop.turn(0);
+	wire = without_escapes(wire + d.tty.painted());
+	EXPECT_EQ(wire.find("│ a │"), std::string::npos) << "the stale box reached the wire: " << wire;
+	EXPECT_NE(wire.find("│ ab │"), std::string::npos) << "the current box never painted: " << wire;
+}
+
+TEST(UiReactorFiber, TheLaterRegistrationsOverlayWinsWhicheverFiberFinishesFirst) {
+	// PRIORITY through the real loop. The early registration walks longer, so
+	// its batch lands LAST - and the late registration's box is still the one
+	// on screen, because priority is registration order and not arrival.
+	boxer early{"early:", 12};
+	boxer late{"late:", 1};
+	driven d;
+	ASSERT_EQ(lesh_reactor_register(&d.reg, "early_box", LESH_EVENT_BUFFER_CHANGED,
+	                                &box_the_buffer, &early), LESH_OK);
+	ASSERT_EQ(lesh_reactor_register(&d.reg, "late_box", LESH_EVENT_BUFFER_CHANGED,
+	                                &box_the_buffer, &late), LESH_OK);
+	d.start();
+
+	d.tty.type("q");
+	ASSERT_TRUE(d.turn_until([&] { return early.finished == 1u && late.finished == 1u; }));
+	EXPECT_EQ(shown_on(d.loop), "late:q");
+}
+
+TEST(UiReactorFiber, TheLeshLogoShowsOverTheRealLoopAndOneMoreKeyTakesItAway) {
+	// The sample producer, registered the way the session registers it, on its
+	// own fiber: the whole buffer `lesh` shows its box, and the next keystroke
+	// takes it off the screen on that keystroke's own paint - before the
+	// reactor has even answered - because the box is bound to the generation.
+	driven d;
+	ASSERT_EQ(register_lesh_logo(d.reg), 1u);
+	d.start();
+
+	d.tty.type("lesh");
+	ASSERT_TRUE(d.turn_until([&] { return shown_on(d.loop) == lesh_logo_text(); }))
+		<< "the logo never showed; buffer=" << buffer_of(d.loop);
+	d.loop.turn(0);
+	const std::string wire = d.tty.painted();
+	EXPECT_NE(wire.find("|_|\\___||___/_| |_|"), std::string::npos) << wire;
+
+	d.tty.type("x");
+	ASSERT_TRUE(d.turn_until([&] { return buffer_of(d.loop) == "leshx"; }));
+	EXPECT_EQ(visible_overlay(d.loop.editor()), nullptr);
+	ASSERT_TRUE(d.turn_until([&] { return !d.loop.scheduler().runnable(); }));
+	EXPECT_EQ(visible_overlay(d.loop.editor()), nullptr) << "the reactor's answer brought it back";
 }

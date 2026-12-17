@@ -1,4 +1,5 @@
 #include "leshper/blit.h"
+#include "leshper/editor.h"
 #include "leshper/layout.h"
 #include "leshper/sgr.h"
 #include "leshper/state.h"
@@ -1044,16 +1045,19 @@ TEST(LeshperLayout, TheWidthInvariantSurvivesEveryEscapeForm) {
 	}
 }
 
+
 // ---------------------------------------------------------------------------
-// The overlay (#232): one line of text in a three-row bordered box, anchored
-// to a buffer offset, painted OVER the composed cells. Every test compares
-// against the same layout WITHOUT the overlay, because the two hard rules are
-// subtractions: the cursor must not move, and the line's own text must not
-// reflow. The box for `is the best` (text width 11, inner width 13):
+// The overlay (#232, #270): rows of text in a bordered box `rows + 2` tall and
+// `widest row + 4` wide, anchored to a buffer offset and painted OVER the
+// composed cells. Every test compares against the same layout WITHOUT the
+// overlay, because the two hard rules are subtractions: the cursor must not
+// move, and the line's own text must not reflow. Two rows of `one` and
+// `three` (text width 5, inner width 7):
 //
-//     ╭─────────────╮
-//     │ is the best │
-//     ╰─────────────╯
+//     ╭───────╮
+//     │ one   │
+//     │ three │
+//     ╰───────╯
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -1061,96 +1065,153 @@ namespace {
 layout_input with_overlay(layout_input in, std::string_view text, std::size_t anchor) {
 	in.overlay.text = text;
 	in.overlay.anchor = anchor;
-	// The default pen, as the demo host passes it: the assertions below then
-	// see the border's `dim` as pure derivation, not as something smuggled in.
+	// The default pen, as a producer emitting LESH_STYLE_NONE gets: the
+	// assertions below then see the border's `dim` as pure derivation.
 	in.overlay.pen = style{};
 	return in;
 }
 
-} // namespace
-
-TEST(LeshperLayoutOverlay, BelowInTheOrdinaryCaseGrowsTheSurfaceByThreeRows) {
-	cluster_pool pool;
-	layout_input in = sized(20, 6);
+layout_input lesh_line(uint16_t columns, uint16_t rows) {
+	layout_input in = sized(columns, rows);
 	in.prompt = "$ ";
-	in.buffer = "mitko";
-	in.cursor = at(5);
+	in.buffer = "lesh";
+	in.cursor = at(4);
+	return in;
+}
 
-	const layout plain = lay_out(pool, in);
-	const layout made = lay_out(pool, with_overlay(in, "is the best", 0));
-
-	// Three new rows below - the whole box - exactly as the pager's rows grow
-	// downward; the edit line itself is byte-identical.
-	ASSERT_EQ(made.screen.rows(), 4);
-	EXPECT_EQ(glyphs_of(pool, made.screen, 0), padded("$ mitko", 20));
-	// Anchored at the word's own column: offset 0 lands after the two-column
-	// prompt.
-	EXPECT_EQ(glyphs_of(pool, made.screen, 1), padded("  ╭─────────────╮", 20));
-	EXPECT_EQ(glyphs_of(pool, made.screen, 2), padded("  │ is the best │", 20));
-	EXPECT_EQ(glyphs_of(pool, made.screen, 3), padded("  ╰─────────────╯", 20));
-	// The border is the text's pen dimmed; the text is the pen as given.
-	EXPECT_EQ(made.screen.at(1, 2).pen.attrs, attribute::dim);
-	EXPECT_EQ(made.screen.at(2, 2).pen.attrs, attribute::dim);
-	EXPECT_EQ(made.screen.at(2, 4).pen.attrs, attribute::none);
-	EXPECT_EQ(made.screen.at(1, 0), blank_cell) << "the grown rows start blank";
-
-	// THE cursor rule: drawn or not, the cursor is the same cell.
+void expect_cursor_unmoved(const layout& made, const layout& plain) {
 	EXPECT_EQ(made.cursor_row, plain.cursor_row);
 	EXPECT_EQ(made.cursor_column, plain.cursor_column);
 	EXPECT_TRUE(made.screen.cursor() == plain.screen.cursor());
+}
+
+} // namespace
+
+TEST(LeshperLayoutOverlay, ABoxIsItsRowsPlusTwoTallAndItsWidestRowPlusFourWide) {
+	cluster_pool pool;
+	const layout_input in = lesh_line(20, 8);
+
+	const layout plain = lay_out(pool, in);
+	const layout made = lay_out(pool, with_overlay(in, "one\nthree", 0));
+
+	// Below the line, and the surface grows by exactly the box: two rows of
+	// text and the two rules.
+	ASSERT_EQ(made.screen.rows(), 5);
+	EXPECT_EQ(glyphs_of(pool, made.screen, 0), padded("$ lesh", 20));
+	// Anchored at the word's own column: offset 0 lands after the prompt.
+	EXPECT_EQ(glyphs_of(pool, made.screen, 1), padded("  ╭───────╮", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 2), padded("  │ one   │", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 3), padded("  │ three │", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 4), padded("  ╰───────╯", 20));
+
+	// The border is the text's pen dimmed; the text AND the padding of a
+	// short row are the pen as given, so a themed background is one block.
+	EXPECT_EQ(made.screen.at(1, 2).pen.attrs, attribute::dim);
+	EXPECT_EQ(made.screen.at(2, 2).pen.attrs, attribute::dim);
+	EXPECT_EQ(made.screen.at(2, 4).pen.attrs, attribute::none);
+	EXPECT_EQ(made.screen.at(2, 8).pen.attrs, attribute::none) << "padding after `one`";
+	EXPECT_EQ(made.screen.at(2, 10).pen.attrs, attribute::dim) << "the right border";
+	EXPECT_EQ(made.screen.at(1, 0), blank_cell) << "the grown rows start blank";
+
+	expect_cursor_unmoved(made, plain);
+}
+
+TEST(LeshperLayoutOverlay, ATrailingNewlineAddsNoRowAndRowsPastTheCapAreNotDrawn) {
+	cluster_pool pool;
+	const layout_input in = lesh_line(20, 16);
+
+	const layout one_row = lay_out(pool, with_overlay(in, "hi\n", 0));
+	ASSERT_EQ(one_row.screen.rows(), 4) << "`hi\\n` is one row, not two";
+	EXPECT_EQ(glyphs_of(pool, one_row.screen, 2), padded("  │ hi │", 20));
+
+	// Ten rows offered, `overlay_max_rows` (eight) drawn: a box of ten.
+	const layout capped = lay_out(pool, with_overlay(in, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9", 0));
+	ASSERT_EQ(capped.screen.rows(), 1 + overlay_max_rows + 2);
+	EXPECT_EQ(glyphs_of(pool, capped.screen, 2), padded("  │ 0 │", 20));
+	EXPECT_EQ(glyphs_of(pool, capped.screen, 9), padded("  │ 7 │", 20));
+	EXPECT_EQ(glyphs_of(pool, capped.screen, 10), padded("  ╰───╯", 20));
 }
 
 TEST(LeshperLayoutOverlay, BelowPaintsOverAnExistingRowAndGrowsOnlyTheMissingOnes) {
 	cluster_pool pool;
 	layout_input in = sized(20, 6);
 	in.prompt = "$ ";
-	in.buffer = "mitko\nsecondsecondsecond";
-	in.cursor = at(24);
+	in.buffer = "lesh\nsecondsecondsecond";
+	in.cursor = at(23);
 
 	const layout plain = lay_out(pool, in);
 	ASSERT_EQ(plain.screen.rows(), 2);
 	ASSERT_EQ(glyphs_of(pool, plain.screen, 1), padded("secondsecondsecond", 20));
 
-	const layout made = lay_out(pool, with_overlay(in, "is the best", 0));
+	const layout made = lay_out(pool, with_overlay(in, "hi", 0));
 	// The row below the anchor already exists: the box's top rule paints over
 	// its composed cells - the untouched cells keep the second line's own
 	// text, an overlay and not a reflow - and only the two rows the screen
 	// does not show yet are grown.
 	ASSERT_EQ(made.screen.rows(), 4);
-	EXPECT_EQ(glyphs_of(pool, made.screen, 0), padded("$ mitko", 20));
-	EXPECT_EQ(glyphs_of(pool, made.screen, 1), padded("se╭─────────────╮d", 20));
-	EXPECT_EQ(glyphs_of(pool, made.screen, 2), padded("  │ is the best │", 20));
-	EXPECT_EQ(glyphs_of(pool, made.screen, 3), padded("  ╰─────────────╯", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 0), padded("$ lesh", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 1), padded("se╭────╮condsecond", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 2), padded("  │ hi │", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 3), padded("  ╰────╯", 20));
 
-	EXPECT_EQ(made.cursor_row, plain.cursor_row);
-	EXPECT_EQ(made.cursor_column, plain.cursor_column);
-	EXPECT_TRUE(made.screen.cursor() == plain.screen.cursor());
+	expect_cursor_unmoved(made, plain);
 }
 
-TEST(LeshperLayoutOverlay, AboveWhenThereIsNoRoomBelowAndThreeRowsOfOursAreThere) {
+TEST(LeshperLayoutOverlay, AboveWhenThereIsNoRoomBelowAndTheWholeBoxIsOurs) {
 	cluster_pool pool;
-	// Four terminal rows, all used: below the anchor the box would outgrow the
-	// screen, and the anchor's row is the fourth - the multi-line buffer means
-	// the three rows above are OURS, which is the licence for above-placement.
-	layout_input in = sized(20, 4);
+	// Five terminal rows, all used: below the anchor the box would outgrow the
+	// screen, and the anchor's row is the fifth - the multi-line buffer means
+	// the four rows above are OURS, exactly the height of a two-row box.
+	layout_input in = sized(20, 5);
 	in.prompt = "$ ";
-	in.buffer = "a\nb\nc\nmitko";
-	in.cursor = at(11);
+	in.buffer = "a\nb\nc\nd\nlesh";
+	in.cursor = at(12);
 
 	const layout plain = lay_out(pool, in);
-	ASSERT_EQ(plain.screen.rows(), 4);
-	ASSERT_EQ(glyphs_of(pool, plain.screen, 0), padded("$ a", 20));
+	ASSERT_EQ(plain.screen.rows(), 5);
 
-	const layout made = lay_out(pool, with_overlay(in, "is the best", 6));
-	ASSERT_EQ(made.screen.rows(), 4);
-	EXPECT_EQ(glyphs_of(pool, made.screen, 0), padded("╭─────────────╮", 20));
-	EXPECT_EQ(glyphs_of(pool, made.screen, 1), padded("│ is the best │", 20));
-	EXPECT_EQ(glyphs_of(pool, made.screen, 2), padded("╰─────────────╯", 20));
-	EXPECT_EQ(glyphs_of(pool, made.screen, 3), padded("mitko", 20));
+	const layout made = lay_out(pool, with_overlay(in, "one\nthree", 8));
+	ASSERT_EQ(made.screen.rows(), 5) << "above never grows the surface";
+	EXPECT_EQ(glyphs_of(pool, made.screen, 0), padded("╭───────╮", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 1), padded("│ one   │", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 2), padded("│ three │", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 3), padded("╰───────╯", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 4), padded("lesh", 20));
 
-	EXPECT_EQ(made.cursor_row, plain.cursor_row);
-	EXPECT_EQ(made.cursor_column, plain.cursor_column);
-	EXPECT_TRUE(made.screen.cursor() == plain.screen.cursor());
+	expect_cursor_unmoved(made, plain);
+}
+
+TEST(LeshperLayoutOverlay, AboveCountsTheRealHeightNotThreeRows) {
+	cluster_pool pool;
+	// The same five-row screen, but a THREE-row box is five tall and only
+	// four rows above the anchor are ours. The single-row box of #232 would
+	// have fitted there; this one does not, and the answer is nothing rather
+	// than a box painted over the scrollback above the prompt.
+	layout_input in = sized(20, 5);
+	in.prompt = "$ ";
+	in.buffer = "a\nb\nc\nd\nlesh";
+	in.cursor = at(12);
+
+	const layout plain = lay_out(pool, in);
+	EXPECT_TRUE(lay_out(pool, with_overlay(in, "one\ntwo\nthree", 8)) == plain);
+	EXPECT_FALSE(lay_out(pool, with_overlay(in, "one", 8)) == plain)
+		<< "a one-row box fits above in the same geometry";
+}
+
+TEST(LeshperLayoutOverlay, BelowCountsTheRealHeightAgainstTheScreen) {
+	cluster_pool pool;
+	// One row of content on a six-row screen: five rows below it. A box of
+	// three text rows (five tall) fits exactly; four text rows (six tall) does
+	// not, there is nothing above, and the picture stays the plain one.
+	const layout_input in = lesh_line(20, 6);
+	const layout plain = lay_out(pool, in);
+
+	const layout fits = lay_out(pool, with_overlay(in, "a\nb\nc", 0));
+	ASSERT_EQ(fits.screen.rows(), 6);
+	EXPECT_EQ(glyphs_of(pool, fits.screen, 5), padded("  ╰───╯", 20));
+	expect_cursor_unmoved(fits, plain);
+
+	EXPECT_TRUE(lay_out(pool, with_overlay(in, "a\nb\nc\nd", 0)) == plain);
 }
 
 TEST(LeshperLayoutOverlay, NothingWhenNeitherSideFits) {
@@ -1158,34 +1219,21 @@ TEST(LeshperLayoutOverlay, NothingWhenNeitherSideFits) {
 	// A one-row terminal, one row of content: below would outgrow the screen
 	// and above would be scrollback. An overlay is an enhancement, never an
 	// obligation, so the picture is exactly the overlay-free one.
-	layout_input in = sized(20, 1);
-	in.prompt = "$ ";
-	in.buffer = "mitko";
-	in.cursor = at(5);
+	const layout_input in = lesh_line(20, 1);
+	EXPECT_TRUE(lay_out(pool, with_overlay(in, "hi", 0)) == lay_out(pool, in));
 
-	const layout plain = lay_out(pool, in);
-	const layout made = lay_out(pool, with_overlay(in, "is the best", 0));
-	EXPECT_TRUE(made == plain);
-
-	// And a terminal too short for the BOX at all - three rows, one of them
-	// ours: two would fit below, not three, and there is nothing above. The
-	// bare row of the first cut would have fit; the box does not, and the
-	// answer stays nothing rather than a border with no room to be one.
-	layout_input three = sized(20, 3);
-	three.prompt = "$ ";
-	three.buffer = "mitko";
-	three.cursor = at(5);
-	const layout short_plain = lay_out(pool, three);
-	const layout short_made = lay_out(pool, with_overlay(three, "is the best", 0));
-	EXPECT_TRUE(short_made == short_plain);
+	// And a terminal too short for the box at all - three rows, one of them
+	// ours: two would fit below, not three, and there is nothing above.
+	const layout_input three = lesh_line(20, 3);
+	EXPECT_TRUE(lay_out(pool, with_overlay(three, "hi", 0)) == lay_out(pool, three));
 }
 
 TEST(LeshperLayoutOverlay, TheRightEdgeShiftsTheBoxLeftRatherThanClipping) {
 	cluster_pool pool;
 	layout_input in = sized(20, 6);
 	in.prompt = "1234567890";
-	in.buffer = "mitko";
-	in.cursor = at(5);
+	in.buffer = "lesh";
+	in.cursor = at(4);
 
 	const layout plain = lay_out(pool, in);
 	ASSERT_EQ(plain.screen.rows(), 1);
@@ -1193,58 +1241,96 @@ TEST(LeshperLayoutOverlay, TheRightEdgeShiftsTheBoxLeftRatherThanClipping) {
 	// The anchor's column is 10 and the box is fifteen wide - borders and
 	// padding included in the clamp: it starts at column 5 so it ends exactly
 	// at the right edge.
-	const layout made = lay_out(pool, with_overlay(in, "is the best", 0));
+	const layout made = lay_out(pool, with_overlay(in, "eleven cols", 0));
 	ASSERT_EQ(made.screen.rows(), 4);
 	EXPECT_EQ(glyphs_of(pool, made.screen, 1), padded("     ╭─────────────╮", 20));
-	EXPECT_EQ(glyphs_of(pool, made.screen, 2), padded("     │ is the best │", 20));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 2), padded("     │ eleven cols │", 20));
 	EXPECT_EQ(glyphs_of(pool, made.screen, 3), padded("     ╰─────────────╯", 20));
 
-	EXPECT_EQ(made.cursor_row, plain.cursor_row);
-	EXPECT_EQ(made.cursor_column, plain.cursor_column);
-	EXPECT_TRUE(made.screen.cursor() == plain.screen.cursor());
+	expect_cursor_unmoved(made, plain);
 }
 
-TEST(LeshperLayoutOverlay, ABoxWiderThanTheTerminalStartsAtZeroAndClips) {
+TEST(LeshperLayoutOverlay, ARowWiderThanTheTerminalIsCutWithAnEllipsis) {
 	cluster_pool pool;
-	layout_input in = sized(8, 6);
-	in.prompt = "$ ";
-	in.buffer = "mitko";
-	in.cursor = at(5);
-
+	// Eight columns leave four for text once the border and padding are paid:
+	// three of the row and the ellipsis. The right border stays on screen.
+	const layout_input in = lesh_line(8, 6);
 	const layout plain = lay_out(pool, in);
-	const layout made = lay_out(pool, with_overlay(in, "is the best", 0));
+	const layout made = lay_out(pool, with_overlay(in, "too wide a row", 0));
 	ASSERT_EQ(made.screen.rows(), 4);
-	// Clamped to column zero - never before it - and the rest clips at the
-	// edge, which is `write`'s own contract: the right border is simply not
-	// painted, exactly as the tail of any clipped run is not.
-	EXPECT_EQ(glyphs_of(pool, made.screen, 1), "╭───────");
-	EXPECT_EQ(glyphs_of(pool, made.screen, 2), "│ is the");
-	EXPECT_EQ(glyphs_of(pool, made.screen, 3), "╰───────");
+	EXPECT_EQ(glyphs_of(pool, made.screen, 1), "╭──────╮");
+	EXPECT_EQ(glyphs_of(pool, made.screen, 2), "│ too… │");
+	EXPECT_EQ(glyphs_of(pool, made.screen, 3), "╰──────╯");
+	expect_cursor_unmoved(made, plain);
 
-	EXPECT_EQ(made.cursor_row, plain.cursor_row);
-	EXPECT_EQ(made.cursor_column, plain.cursor_column);
-	EXPECT_TRUE(made.screen.cursor() == plain.screen.cursor());
+	// Rows are cut one by one: a short row is padded, a long one cut.
+	const layout_input ten = lesh_line(10, 6);
+	const layout mixed = lay_out(pool, with_overlay(ten, "short\nmuch longer row", 0));
+	ASSERT_EQ(mixed.screen.rows(), 5);
+	EXPECT_EQ(glyphs_of(pool, mixed.screen, 2), "│ short  │");
+	EXPECT_EQ(glyphs_of(pool, mixed.screen, 3), "│ much … │");
+}
+
+TEST(LeshperLayoutOverlay, AWideClusterIsNeverHalvedByTheCut) {
+	cluster_pool pool;
+	// Four text columns, and a row of two-column clusters: two of them would
+	// fill it, but the ellipsis needs one, so ONE cluster and the ellipsis -
+	// three columns - and a column of padding. Never half a cluster.
+	std::string wide;
+	for (int i = 0; i < 4; ++i)
+		wide.append(CJK_MIDDLE);
+	const layout_input in = lesh_line(8, 6);
+	const layout made = lay_out(pool, with_overlay(in, wide, 0));
+	ASSERT_EQ(made.screen.rows(), 4);
+	EXPECT_EQ(glyphs_of(pool, made.screen, 2),
+	          std::string("│ ").append(CJK_MIDDLE).append("…  │"));
+}
+
+TEST(LeshperLayoutOverlay, ATerminalWithNoRoomInsideTheFrameShowsNoBox) {
+	cluster_pool pool;
+	// Four columns are the border and the padding and nothing else.
+	const layout_input in = lesh_line(4, 6);
+	EXPECT_TRUE(lay_out(pool, with_overlay(in, "hi", 0)) == lay_out(pool, in));
 }
 
 TEST(LeshperLayoutOverlay, AClippedBoxUnderWideAmbiguousGlyphsTerminates) {
 	cluster_pool pool;
 	// The box-drawing characters are East Asian Ambiguous, so a CJK width
 	// policy makes every one of them two columns. On an odd-width terminal a
-	// clipped rule then ends one column short of the edge with a glyph that
-	// does not fit: `write` paints nothing and answers the column it was given,
-	// and the rule's loop must stop there rather than ask again forever.
-	layout_input in = sized(9, 6);
+	// rule then ends one column short of the edge with a glyph that does not
+	// fit: `write` paints nothing and answers the column it was given, and the
+	// rule's loop must stop there rather than ask again forever.
+	layout_input in = lesh_line(9, 6);
 	in.width.ambiguous = 2;
-	in.prompt = "$ ";
-	in.buffer = "mitko";
-	in.cursor = at(5);
 
 	const layout plain = lay_out(pool, in);
-	const layout made = lay_out(pool, with_overlay(in, "is the best", 0));
+	const layout made = lay_out(pool, with_overlay(in, "too wide a row", 0));
 	ASSERT_EQ(made.screen.rows(), 4);
 	EXPECT_EQ(glyphs_of(pool, made.screen, 1), "╭─── ");
 	EXPECT_EQ(made.cursor_row, plain.cursor_row);
 	EXPECT_EQ(made.cursor_column, plain.cursor_column);
+}
+
+TEST(LeshperLayoutOverlay, TheTextPenIsTheThemesPenForTheEmittedId) {
+	cluster_pool pool;
+	style_table table;
+	const style red{color::of_index(1)};
+	table.bind(3, red);
+
+	layout_input in = with_overlay(lesh_line(20, 6), "hi", 0);
+	in.theme = &table;
+	in.overlay.style_id = 3;
+	const layout made = lay_out(pool, in);
+	ASSERT_EQ(made.screen.rows(), 4);
+	// Text and padding wear the theme's pen; the border the same, dimmed.
+	EXPECT_EQ(made.screen.at(2, 4).pen, red);
+	style dimmed = red;
+	dimmed.attrs |= attribute::dim;
+	EXPECT_EQ(made.screen.at(1, 2).pen, dimmed);
+
+	// An id the theme does not know is the pen the input carries.
+	in.overlay.style_id = 99;
+	EXPECT_EQ(lay_out(pool, in).screen.at(2, 4).pen, style{});
 }
 
 TEST(LeshperLayoutOverlay, ThePagerWinsWhenBothWouldShow) {
@@ -1254,16 +1340,13 @@ TEST(LeshperLayoutOverlay, ThePagerWinsWhenBothWouldShow) {
 	pager.candidates.push_back({"aa", pager_kind::word});
 	pager.candidates.push_back({"bb", pager_kind::word});
 
-	layout_input in = sized(20, 6);
-	in.prompt = "$ ";
-	in.buffer = "mitko";
-	in.cursor = at(5);
+	layout_input in = lesh_line(20, 6);
 	in.pager = &pager;
 
 	// The menu the user is navigating is untouched: with the pager showing,
 	// the overlay is suppressed outright and the layouts are equal.
 	const layout plain = lay_out(pool, in);
-	const layout made = lay_out(pool, with_overlay(in, "is the best", 0));
+	const layout made = lay_out(pool, with_overlay(in, "hi", 0));
 	EXPECT_TRUE(made == plain);
 	EXPECT_GT(plain.pager_rows, 0) << "the pager was actually showing";
 }
@@ -1279,16 +1362,12 @@ TEST(LeshperLayoutOverlay, AnAnchorTheWindowScrolledAwayDrawsNothing) {
 	// anchor's row - is scrolled out, so there is no cell to anchor to.
 	const layout plain = lay_out(pool, in);
 	ASSERT_GT(plain.first_visible_row, 0);
-	const layout made = lay_out(pool, with_overlay(in, "is the best", 0));
-	EXPECT_TRUE(made == plain);
+	EXPECT_TRUE(lay_out(pool, with_overlay(in, "hi", 0)) == plain);
 }
 
 TEST(LeshperLayoutOverlay, EmptyOverlayTextIsTodaysPictureExactly) {
 	cluster_pool pool;
-	layout_input in = sized(20, 6);
-	in.prompt = "$ ";
-	in.buffer = "mitko";
-	in.cursor = at(5);
+	const layout_input in = lesh_line(20, 6);
 
 	// A pen and an anchor with no text is NO overlay - the default every
 	// caller that predates the field gets, byte for byte.
@@ -1296,4 +1375,68 @@ TEST(LeshperLayoutOverlay, EmptyOverlayTextIsTodaysPictureExactly) {
 	decorated.overlay.anchor = 3;
 	decorated.overlay.pen = style{color::of_index(1), color::of_default(), attribute::bold};
 	EXPECT_TRUE(lay_out(pool, decorated) == lay_out(pool, in));
+}
+
+// --- From the state: `input_for` and `visible_overlay` (#270) ---------------
+
+namespace {
+
+// A state holding `lesh` with the cursor at the end and one applied overlay,
+// computed against the state's own generation and cursor.
+state with_applied_overlay(std::string_view text, std::uint64_t priority = 1) {
+	state s;
+	apply_edit(s, position{}, position{}, "lesh");
+	std::vector<decoration_span> spans;
+	std::vector<virtual_text> texts;
+	overlay_decoration box{0, std::string{text}, 0, s.gen.value(), s.cursor.byte_offset()};
+	s.marks.apply("logo", spans, texts, box, priority);
+	return s;
+}
+
+} // namespace
+
+TEST(LeshperLayoutOverlay, InputForHandsDownTheOverlayTheStateSaysIsCurrent) {
+	const state s = with_applied_overlay("hi");
+	const layout_input in = input_for(s, "$ ");
+	EXPECT_EQ(in.overlay.text, "hi");
+	EXPECT_EQ(in.overlay.anchor, 0u);
+}
+
+TEST(LeshperLayoutOverlay, ACursorMoveTheReactorDidNotAnswerHidesTheBox) {
+	state s = with_applied_overlay("hi");
+	s.cursor = position::from_byte_offset(2);
+	EXPECT_EQ(visible_overlay(s), nullptr);
+	EXPECT_TRUE(input_for(s, "$ ").overlay.text.empty());
+	// Back where it was computed, and it is current again.
+	s.cursor = position::from_byte_offset(4);
+	EXPECT_NE(visible_overlay(s), nullptr);
+}
+
+TEST(LeshperLayoutOverlay, AnEditTheReactorDidNotAnswerHidesTheBox) {
+	state s = with_applied_overlay("hi");
+	apply_edit(s, s.cursor, s.cursor, "x");
+	EXPECT_EQ(visible_overlay(s), nullptr);
+}
+
+TEST(LeshperLayoutOverlay, ADismissalLastsForTheGenerationItWasMadeAt) {
+	state s = with_applied_overlay("hi");
+	s.marks.dismiss_overlay(s.gen.value());
+	EXPECT_EQ(visible_overlay(s), nullptr);
+	// A reactor answering again at the same generation does not bring it back.
+	std::vector<decoration_span> spans;
+	std::vector<virtual_text> texts;
+	overlay_decoration again{0, "hi", 0, s.gen.value(), s.cursor.byte_offset()};
+	s.marks.apply("logo", spans, texts, again, 1);
+	EXPECT_EQ(visible_overlay(s), nullptr);
+	// An edit and an answer at the new generation does.
+	apply_edit(s, s.cursor, s.cursor, "!");
+	overlay_decoration fresh{0, "hi", 0, s.gen.value(), s.cursor.byte_offset()};
+	s.marks.apply("logo", spans, texts, fresh, 1);
+	EXPECT_NE(visible_overlay(s), nullptr);
+}
+
+TEST(LeshperLayoutOverlay, AnOpenPickerHidesTheBox) {
+	state s = with_applied_overlay("hi");
+	s.picker.active = true;
+	EXPECT_TRUE(input_for(s, "$ ").overlay.text.empty());
 }

@@ -26,11 +26,61 @@ void decorations::apply(std::string_view reactor, std::vector<decoration_span>& 
 	rebuild();
 }
 
+bool decorations::apply(std::string_view reactor, std::vector<decoration_span>& spans,
+                        std::vector<virtual_text>& texts, overlay_decoration& overlay,
+                        std::uint64_t priority) {
+	layer* held = nullptr;
+	for (layer& one : _layers) {
+		if (one.reactor == reactor) {
+			held = &one;
+			break;
+		}
+	}
+	if (held == nullptr) {
+		_layers.emplace_back();
+		held = &_layers.back();
+		held->reactor.assign(reactor);
+	}
+	const bool painted_before = !held->spans.empty() || !held->texts.empty();
+	const bool painted_now = !spans.empty() || !texts.empty();
+	const bool boxed = !held->overlay.text.empty() || !overlay.text.empty();
+	held->spans.swap(spans);
+	held->texts.swap(texts);
+	// `std::swap` on the struct is three moves, and a moved string hands its
+	// buffer over: the layer's old text goes back to the batch with its
+	// capacity, which is the same rotation the vectors make.
+	std::swap(held->overlay, overlay);
+	held->priority = priority;
+	// AN EMPTY LAYER STAYING EMPTY IS NO SWEEP. Every reactor answers every
+	// event it is subscribed to, and most answers about most lines are "nothing"
+	// - the logo's is, on every line but one. Re-normalizing the same spans for
+	// each of those would put a full sweep per reactor on every keystroke.
+	if (painted_before || painted_now)
+		rebuild();
+	pick_overlay();
+	return painted_before || painted_now || boxed;
+}
+
+void decorations::pick_overlay() noexcept {
+	// A walk over the layers, which are one per reactor - three in the shipped
+	// set. `>=` so that on equal priority the later layer wins, the same way a
+	// later span wins over an earlier one.
+	_overlay_layer = static_cast<std::size_t>(-1);
+	for (std::size_t i = 0; i < _layers.size(); ++i) {
+		if (_layers[i].overlay.text.empty())
+			continue;
+		if (_overlay_layer >= _layers.size()
+		    || _layers[i].priority >= _layers[_overlay_layer].priority)
+			_overlay_layer = i;
+	}
+}
+
 bool decorations::forget(std::string_view reactor) {
 	for (auto it = _layers.begin(); it != _layers.end(); ++it) {
 		if (it->reactor == reactor) {
 			_layers.erase(it);
 			rebuild();
+			pick_overlay();
 			return true;
 		}
 	}
@@ -50,6 +100,7 @@ void decorations::clear() noexcept {
 	_layers.clear();
 	_painted.clear();
 	_texts.clear();
+	_overlay_layer = static_cast<std::size_t>(-1);
 }
 
 // The normalization, and it is a sweep rather than a sort.
