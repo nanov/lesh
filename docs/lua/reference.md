@@ -98,19 +98,58 @@ zsh or fish names where they exist. Unknown setting names warn, as options do.
 | autosuggest, highlight on or off | names chosen by #262 | config | raises for a non-boolean; warns for an unknown name | #262 |
 | vi or emacs editing | `lesh.opt.vi`, `lesh.opt.emacs` (`set -o vi` switches the keymap) | config | as `lesh.opt` | #262 |
 
+## `lesh.keys` and `lesh.actions` — key codes and action ids
+
+A key is **one integer**: the codepoint or named-key id in the low bits and the
+modifier flags above it. `lesh.keys` holds only the base keys (letters, digits,
+punctuation, `enter`, `tab`, `escape`, `backspace`, arrows, `home`, `end`,
+`pageup`, `pagedown`, `f1`..`f24`) and four modifiers (`ctrl`, `alt`, `shift`,
+`super`). It stores no combinations: they are computed.
+
+| Name | Signature | Cost | Errors | Status |
+|---|---|---|---|---|
+| compose | `K(m1, ..., key) -> integer` (`lesh.keys` is callable) | config, no allocation | raises if an argument is not a key code | #259 |
+| base keys | `K.g`, `K.enter`, `K.f5`, ... `-> integer` | config, no allocation | an unknown name warns with did-you-mean and returns nil | #259 |
+| capitals | `K.G == K(K.shift, K.g)` | config, no allocation | as above | #259 |
+| key classes | `K.any_digit`, `K.any_letter`, composable: `K(K.alt, K.any_digit)` | config | as above | #259 |
+| action ids | `lesh.actions.kill_line -> integer` | config, no allocation | an unknown name warns with did-you-mean and returns nil | #259 |
+
+```lua
+local K, A = lesh.keys, lesh.actions
+lesh.keymap.set("emacs", K(K.ctrl, K.g), A.kill_line)
+lesh.keymap.set("emacs", A.edit_in_editor, K(K.ctrl, K.x), K(K.ctrl, K.e))
+```
+
+- `K(...)` ORs its arguments, so modifier order does not matter and repeating a
+  modifier is harmless. `K.ctrl + K.g` also works, since keys are numbers; each
+  modifier carries a guard bit, so adding the same modifier twice is caught at
+  bind time instead of silently becoming another modifier.
+- An uppercase letter is shift plus the letter; input is normalised the same
+  way, so there is one code per key.
+- Strings (`"ctrl+g"`) are accepted as sugar and parsed once, at config time,
+  into the same integer.
+- **Ctrl+Shift+letter** is distinguishable only when the terminal reports full
+  key events (the kitty keyboard protocol, #278); in the legacy encoding Ctrl+g
+  and Ctrl+Shift+g are the same byte. Binding one on a terminal that did not
+  report support warns at bind time.
+
 ## `lesh.keymap`
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `set` | `lesh.keymap.set(keymap, keys, action)` where `action` is an action name or a function | config | raises for an unknown keymap, unparsable keys, or a bad action type. An action name that is not registered yet is allowed (looked up at dispatch). | #259 |
-| `set`, table form | `lesh.keymap.set(keymap, { [keys] = action, ... })` | config, one crossing | raises before anything applies | #259 |
-| `del` | `lesh.keymap.del(keymap, keys)` | config | raises for an unknown keymap | #259 |
+| `set` | `lesh.keymap.set(keymap, key, action)` | config; zero on lesh's side per keypress | raises for an unknown keymap or a bad argument type; an unknown action name warns | #259 |
+| `set`, sequence | `lesh.keymap.set(keymap, action, k1, k2, ...)` (varargs, no table) | config | as above | #259 |
+| table form | `lesh.keymap{ emacs = { [key] = action, [key2] = false, ... } }` | config, one crossing for every map and entry | type errors raise before anything applies; bad keys or actions warn per entry and the rest bind | #259 |
+| `del` | `lesh.keymap.set(keymap, key, false)` | config | as `set` | #259 |
 | `new` | `lesh.keymap.new(name, copy_of)` | config | raises for a bad name or an unknown `copy_of` | #259 |
-| `list` | `lesh.keymap.list(keymap) -> { { keys, action, file, line }, ... }` | config | raises for an unknown keymap | no ticket (provenance is recorded by #276) |
+| `list` | `lesh.keymap.list(keymap) -> { { key, action, file, line }, ... }` | config | raises for an unknown keymap | #277 |
 
-Keys use the same notation as `bind`: `'<C-x>d'`, `'<M-g>'`, `'<S-Right>'`. The
-registry is the one `bind` edits, so `bind -l` shows Lua's keys too. A function
-bound directly becomes an action named `lua_<n>`.
+`action` is an action id (`lesh.actions.x`), an action name, or a Lua function.
+The keymap stores only key codes and action ids, never strings: a keypress is an
+integer lookup in a flat table, and a key bound to a named action runs no Lua and
+allocates nothing. A function is registered once as an action; only its key
+enters Lua, with a borrowed buffer view. The registry is the one `bind` edits, so
+`bind -l` shows Lua's keys too.
 
 ## `lesh.action`
 

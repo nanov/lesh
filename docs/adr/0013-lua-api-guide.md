@@ -194,6 +194,23 @@ that does loses the Ctrl-C deadline check, because compiled traces skip hooks
   handler are counted, not printed, and the handler stays subscribed. A handler
   never stops the shell or the other handlers for its event.
 
+### Keys are integers, composed, never stored as combinations
+
+(Owner, 2026-12-17.) A key is one integer: the codepoint or named-key id in the
+low bits, modifier flags above. `lesh.keys` exposes the base keys and four
+modifiers; `K(K.ctrl, K.g)` composes by bitwise OR, with no allocation. No table
+of combinations exists, and the keymap stores key codes and action ids only, so
+a keypress is an integer lookup that allocates nothing and runs no Lua for a
+named action. Sequences are varargs rather than tables, key classes
+(`K.any_digit`) match by mask after the exact lookup, and an uppercase letter is
+shift plus the letter. Strings remain as sugar parsed once at config time.
+
+Rex and kitty write keys as strings (`"ctrl+shift+g"`); Hammerspoon and
+AwesomeWM pass a modifier list and a key. `K(...)` is the second shape without
+the table. Ctrl+Shift+letter needs the kitty keyboard protocol (#278); without
+it the terminal sends the same byte for both, so such a binding warns at bind
+time on a terminal that did not report support.
+
 ### Ideas adopted from Rex
 
 - **`lesh.action{ name, desc, run }`** registers a first-class action through
