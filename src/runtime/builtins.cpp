@@ -1638,7 +1638,9 @@ builtin_result builtin_kill(shell_state&, char** argv) {
 		}
 		if (o.list)
 			list = true;
-		if (!o.signal.empty())
+		// NULL data is "no -s"; an empty view is `-s ''`, which names no signal
+		// and is refused below rather than taken for SIGTERM (#273 B-14).
+		if (o.signal.data() != nullptr)
 			signal_operand = o.signal.data();  // a view into argv, nul-terminated
 		cur += step.consumed;
 		if (step.done)

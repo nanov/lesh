@@ -496,6 +496,13 @@ TEST_F(BuiltinRegistryTest, KillWithNoSignalAfterDashSSaysSo) {
 	EXPECT_EQ(run("kill -s 2>/dev/null"), 2);
 }
 
+TEST_F(BuiltinRegistryTest, KillRefusesAnEmptySignalName) {
+	// #273 B-14: `kill -s ''` was read as no `-s` at all and sent SIGTERM. bash,
+	// dash and zsh all refuse it. The pid names no process, so the old answer was
+	// ESRCH's 1 and the right one is the usage error's 2 - nothing is signalled.
+	EXPECT_EQ(run("kill -s '' 2147483646 2>/dev/null"), 2);
+}
+
 TEST_F(BuiltinRegistryTest, KillRefusesAnOperandThatIsNotAProcessId) {
 	EXPECT_EQ(run("kill -s URG notanumber 2>/dev/null"), 2);
 	EXPECT_EQ(run("kill -s URG 12abc 2>/dev/null"), 2);
