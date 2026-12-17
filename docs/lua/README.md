@@ -12,9 +12,11 @@ in [reference.md](reference.md). The decisions behind both pages are in
 [ADR-0012](../adr/0012-init-lua-and-the-luajit-runtime.md).
 
 **Status.** Today `lesh.cmd`, `lesh.var`, `lesh.env`, `lesh.opt`,
-`lesh.alias`, their table forms, `lesh.api`'s shell-state functions and
-`lesh.version` exist. Everything else on these pages is planned, and the
-reference names the ticket for each.
+`lesh.alias`, their table forms, `lesh.api`'s shell-state and keymap
+functions, `lesh.version`, and since #259 `lesh.keys`, `lesh.actions`,
+`lesh.keymaps`, `lesh.keymap`, `lesh.action`, the buffer view, `lesh.theme` and
+`lesh.run` exist. Everything else on these pages is planned, and the reference
+names the ticket for each.
 
 ## Where files live
 
@@ -119,9 +121,23 @@ plugin can wait for its first key, command or event before it loads at all
 (`lesh.lazy`).
 
 **Never block the loop.** One thread runs the editor and the shell. A Lua call
-that waits freezes the terminal, so there is no blocking `wait` or `sleep`.
-Work that waits runs in a coroutine, which yields back to the loop and is
-resumed when its job or timer has news.
+that waits freezes the terminal, so there is no blocking `wait` or `sleep`, and
+`os.execute`, `io.popen`, `os.exit` and reading stdin raise with what to use
+instead. Work that waits runs in a coroutine, which yields back to the loop and
+is resumed when its program, job or timer has news. A Lua-bound key that holds
+the line past 100 ms prints one warning naming it
+(`LESH_KEY_BLOCK_WARN_MS`, 0 turns it off).
+
+Running something from Lua:
+
+| To run | and wait for the result | and get a handle back |
+|---|---|---|
+| a program | `lesh.run(argv, opts)` | `lesh.job(argv, opts)` (planned, #261) |
+| shell code | `lesh.cmd(source)` | `lesh.cmd.start(source)` (planned, #261) |
+
+`lesh.run` called from a key binding suspends the binding, not the editor: you
+keep typing while the program runs, and the binding resumes with the result.
+`lesh.cmd` runs shell code in the shell itself and waits, from a binding too.
 
 ### Cost classes
 

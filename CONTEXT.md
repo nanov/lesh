@@ -1281,6 +1281,24 @@ borrowed view of the buffer and its edits commit as one undo step.
 _Avoid_: "Lua callback" for one; a callback is anything Lua hands lesh to call,
 and an action is the named, bindable kind.
 
+**Key code** _[lesh]_:
+One integer naming a key with its modifiers (#259): the base key in the low
+bits, `shift`, `alt`, `ctrl` and `super` as flags above, each with a guard bit
+that catches a modifier added twice. `lesh.keys` (`K`) holds the base keys and
+modifiers and `K(...)` ORs them; strings like `"ctrl+g"` are parsed into the same
+integer at config time. A **key class** (`any_digit`, `any_letter`) is a code
+that matches a set of keys, as the last key of a sequence only, and only after
+an exact binding missed.
+_Avoid_: "keybinding string" for the key itself; a string is sugar for a code.
+
+**Lua-bound key** _[lesh]_:
+A key bound to a Lua function. It runs as a coroutine on the host; `lesh.run`
+inside it suspends it while the editor keeps reading keys, and it resumes with
+the result through the internal `lua_resume` action. Each run is timed, and one
+that holds the line past `LESH_KEY_BLOCK_WARN_MS` warns once.
+_Avoid_: "async binding"; the binding is ordinary code that may suspend once
+per `lesh.run`.
+
 **The floor** _[lesh]_:
 The POSIX language lesh conforms to. Contrasted with **the curated layer**, the
 zsh-inspired features admitted on top by explicit decision.
