@@ -722,11 +722,18 @@ protected:
 // `write_failure` is the status the utility's external exits with when a write
 // fails - here, when SIGPIPE is ignored and its reader is gone (#233): 1 for
 // coreutils' cat, head and tail, 2 for ls.
+//
+// A ROW REGISTERED THROUGH THE ABI (#260, `lesh_builtin_register`) has no `fn`:
+// it carries the C function and its userdata instead, and the seam calls that.
+// Lua's builtins are such rows, all with the same trampoline, which tells them
+// apart by `argv[0]`.
 struct extension_builtin {
 	std::string_view name;
 	builtin_result (*fn)(shell_state&, char**);
 	void (*usage)(const args::sink& out) = nullptr;
 	int write_failure = 1;
+	lesh_builtin_fn abi_fn = nullptr;
+	void* userdata = nullptr;
 };
 
 // A LESHNICI BUILTIN'S OUTPUT FOUND ITS READER GONE (#233). Each one ends the

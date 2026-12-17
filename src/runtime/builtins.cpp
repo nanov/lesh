@@ -3360,9 +3360,67 @@ bool shell_state::set_extension_builtins(std::span<const extension_builtin> tabl
 	}
 	if (collided)
 		return false;
-	_extension_builtins = table.data();
-	_extension_builtin_count = table.size();
+	_shipped_builtins = table;
+	if (_registered_builtins.empty()) {
+		_extension_builtins = table.data();
+		_extension_builtin_count = table.size();
+	} else {
+		merge_extension_builtins();
+	}
 	return true;
+}
+
+// THE MERGE (#260). Registered rows first, so the lookup's first match is the
+// user's; then every shipped row no registered one shadows. Config time only:
+// rebuilt on a registration, never on a lookup.
+void shell_state::merge_extension_builtins() {
+	_merged_builtins.clear();
+	_merged_builtins.reserve(_registered_builtins.size() + _shipped_builtins.size());
+	for (const extension_builtin& one : _registered_builtins)
+		_merged_builtins.push_back(one);
+	for (const extension_builtin& one : _shipped_builtins) {
+		bool shadowed = false;
+		for (const extension_builtin& mine : _registered_builtins)
+			shadowed = shadowed || mine.name == one.name;
+		if (!shadowed)
+			_merged_builtins.push_back(one);
+	}
+	_extension_builtins = _merged_builtins.data();
+	_extension_builtin_count = _merged_builtins.size();
+}
+
+std::int32_t shell_state::add_extension_builtin(std::string_view name, lesh_builtin_fn fn,
+                                                void* userdata) {
+	for (const builtin_descriptor& core : kBuiltinRegistry)
+		if (core.name == name)
+			return LESH_ERR_REFUSED;
+	for (extension_builtin& mine : _registered_builtins)
+		if (mine.name == name) {
+			mine.abi_fn = fn;
+			mine.userdata = userdata;
+			merge_extension_builtins();
+			return LESH_OK;
+		}
+	_registered_names.push_back(std::make_unique<std::string>(name));
+	extension_builtin row{};
+	row.name = *_registered_names.back();
+	row.abi_fn = fn;
+	row.userdata = userdata;
+	_registered_builtins.push_back(row);
+	merge_extension_builtins();
+	return LESH_OK;
+}
+
+bool shell_state::remove_extension_builtin(std::string_view name) {
+	for (std::size_t i = 0; i < _registered_builtins.size(); ++i) {
+		if (_registered_builtins[i].name != name)
+			continue;
+		_registered_builtins.erase(_registered_builtins.begin() + static_cast<std::ptrdiff_t>(i));
+		_registered_names.erase(_registered_names.begin() + static_cast<std::ptrdiff_t>(i));
+		merge_extension_builtins();
+		return true;
+	}
+	return false;
 }
 
 std::span<const extension_builtin> shell_state::extension_builtins() const noexcept {
@@ -3470,7 +3528,9 @@ void discard_unwritten_output() noexcept {
 	g_pipe_caught = 0;
 	g_pipe_owned = 1;
 
-	builtin_result out = one.fn(state, argv);
+	builtin_result out = one.abi_fn != nullptr
+		? builtin_result{one.abi_fn(abi_handle(state), argv, one.userdata)}
+		: one.fn(state, argv);
 
 	bool broke = g_noted;
 	const char* words = g_noted_words;

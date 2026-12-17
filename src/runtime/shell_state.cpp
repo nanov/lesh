@@ -276,6 +276,7 @@ bool shell_state::lookup_alias(std::string_view name, std::string_view& value) c
 
 void shell_state::define_function(std::string_view name, const syntax::tree& t,
                                   syntax::node_index body) {
+	_hook_functions |= hook_bit(name);
 	function_definition fresh{syntax::owned_subtree::copy(t, body, lines_over(t.source()))};
 	if (const auto it = _functions.find(name); it != _functions.end()) {
 		drop_function(it->second);
@@ -295,7 +296,74 @@ void shell_state::unset_function(std::string_view name) {
 	if (const auto it = _functions.find(name); it != _functions.end()) {
 		drop_function(it->second);
 		_functions.erase(it);
+		_hook_functions &= static_cast<std::uint8_t>(~hook_bit(name));
 	}
+}
+
+// The zsh hook function a name is, as its bit; zero for every other name.
+std::uint8_t shell_state::hook_bit(std::string_view name) noexcept {
+	if (name == "preexec")
+		return static_cast<std::uint8_t>(hook_function::preexec);
+	if (name == "precmd")
+		return static_cast<std::uint8_t>(hook_function::precmd);
+	if (name == "chpwd")
+		return static_cast<std::uint8_t>(hook_function::chpwd);
+	return 0;
+}
+
+// --- hooks (#260) -------------------------------------------------------------
+
+std::int32_t shell_state::add_hook(std::uint32_t event, lesh_hook_fn fn, void* userdata,
+                                   std::uint64_t& id_out) {
+	if (event >= kHookEvents)
+		return LESH_ERR_NOTFOUND;
+	if (fn == nullptr)
+		return LESH_ERR_INVAL;
+	id_out = _next_hook_id++;
+	_hooks.push_back(hook_row{event, fn, userdata, id_out});
+	++_hook_counts[event];
+	return LESH_OK;
+}
+
+bool shell_state::remove_hook(std::uint64_t id) noexcept {
+	for (hook_row& row : _hooks) {
+		if (row.id != id || row.fn == nullptr)
+			continue;
+		row.fn = nullptr;
+		--_hook_counts[row.event];
+		_hooks_removed = true;
+		// NOT ERASED MID-DISPATCH: `run_hooks` walks by index, and a subscriber
+		// that unsubscribes itself must not shift the row after it into its place.
+		if (_hook_depth == 0)
+			compact_hooks();
+		return true;
+	}
+	return false;
+}
+
+void shell_state::compact_hooks() noexcept {
+	std::size_t kept = 0;
+	for (const hook_row& row : _hooks)
+		if (row.fn != nullptr)
+			_hooks[kept++] = row;
+	_hooks.resize(kept);
+	_hooks_removed = false;
+}
+
+void shell_state::run_hooks(const lesh_hook_event& event) {
+	if (!hooked(event.event))
+		return;
+	++_hook_depth;
+	// BY INDEX AND UP TO THE SIZE AT THE START: one added now runs from the next
+	// event, and a push that reallocates cannot invalidate a reference held here.
+	const std::size_t count = _hooks.size();
+	for (std::size_t i = 0; i < count; ++i) {
+		const hook_row row = _hooks[i];
+		if (row.fn != nullptr && row.event == event.event)
+			row.fn(abi_handle(*this), &event, row.userdata);
+	}
+	if (--_hook_depth == 0 && _hooks_removed)
+		compact_hooks();
 }
 
 void shell_state::drop_function(function_definition& old) noexcept {

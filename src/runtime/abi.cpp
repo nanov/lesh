@@ -3,6 +3,7 @@
 #include "runtime/shell_state.h"
 
 #include <cstring>
+#include <iterator>
 #include <string_view>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -106,6 +107,28 @@ int32_t set_variables(lesh_shell* shell, const char* const* names, const size_t*
 		failed += result != LESH_OK ? 1 : 0;
 	}
 	return failed;
+}
+
+// The hook events' names, in `LESH_HOOK_*` order (#260).
+constexpr std::string_view kHookNames[] = {"preexec", "precmd", "chpwd", "exit"};
+static_assert(std::size(kHookNames) == shell_state::kHookEvents);
+
+// A word that can be typed as a command name and found by the command search:
+// not empty, no `/` (which would make it a path), and nothing the parser would
+// split or quote (#260).
+bool is_command_word(std::string_view name) noexcept {
+	if (name.empty())
+		return false;
+	for (const char c : name)
+		switch (c) {
+		case '/': case '=': case ' ': case '\t': case '\n': case '\'': case '"': case '$':
+		case '`': case '\\': case '|': case '&': case ';': case '<': case '>': case '(':
+		case ')': case '\0':
+			return false;
+		default:
+			break;
+		}
+	return true;
 }
 
 } // namespace
@@ -234,6 +257,66 @@ int32_t lesh_alias_set(lesh_shell* shell, const char* const* names, const size_t
 		failed += result != LESH_OK ? 1 : 0;
 	}
 	return failed;
+}
+
+// --- hooks (#260) ---------------------------------------------------------------
+
+int32_t lesh_hook_add(lesh_shell* shell, uint32_t event, lesh_hook_fn fn, void* userdata,
+                      uint64_t* id_out) {
+	++g_crossings;
+	if (shell == nullptr || fn == nullptr || id_out == nullptr)
+		return LESH_ERR_INVAL;
+	return state_of(shell).add_hook(event, fn, userdata, *id_out);
+}
+
+int32_t lesh_hook_remove(lesh_shell* shell, uint64_t id) {
+	++g_crossings;
+	if (shell == nullptr)
+		return LESH_ERR_INVAL;
+	return state_of(shell).remove_hook(id) ? LESH_OK : LESH_ERR_NOTFOUND;
+}
+
+int32_t lesh_hook_event_id(const char* name, size_t name_len, uint32_t* event_out) {
+	++g_crossings;
+	if ((name == nullptr && name_len != 0) || event_out == nullptr)
+		return LESH_ERR_INVAL;
+	const std::string_view wanted = view(name, name_len);
+	for (uint32_t i = 0; i < shell_state::kHookEvents; ++i)
+		if (kHookNames[i] == wanted) {
+			*event_out = i;
+			return LESH_OK;
+		}
+	return LESH_ERR_NOTFOUND;
+}
+
+int32_t lesh_hook_event_name(size_t index, char* out, size_t capacity, size_t* length_out) {
+	++g_crossings;
+	if ((out == nullptr && capacity != 0) || length_out == nullptr)
+		return LESH_ERR_INVAL;
+	if (index >= shell_state::kHookEvents)
+		return LESH_ERR_NOTFOUND;
+	return copy_out(kHookNames[index], out, capacity, length_out);
+}
+
+// --- builtins (#260) ------------------------------------------------------------
+
+int32_t lesh_builtin_register(lesh_shell* shell, const char* name, size_t name_len,
+                              lesh_builtin_fn fn, void* userdata) {
+	++g_crossings;
+	if (shell == nullptr || fn == nullptr || (name == nullptr && name_len != 0))
+		return LESH_ERR_INVAL;
+	const std::string_view word = view(name, name_len);
+	if (!is_command_word(word))
+		return LESH_ERR_INVAL;
+	return state_of(shell).add_extension_builtin(word, fn, userdata);
+}
+
+int32_t lesh_builtin_unregister(lesh_shell* shell, const char* name, size_t name_len) {
+	++g_crossings;
+	if (shell == nullptr || (name == nullptr && name_len != 0))
+		return LESH_ERR_INVAL;
+	return state_of(shell).remove_extension_builtin(view(name, name_len)) ? LESH_OK
+	                                                                      : LESH_ERR_NOTFOUND;
 }
 
 int32_t lesh_report(lesh_shell* shell, const char* text, size_t text_len) {
