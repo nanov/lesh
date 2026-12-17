@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 #include <algorithm>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 // `__fpurge` lives here on glibc and musl; the BSDs and macOS spell it `fpurge`
@@ -2175,8 +2176,26 @@ builtin_result builtin_getopts(shell_state& state, char** argv) {
 }
 
 builtin_result builtin_times(shell_state&, char**) {
-	// POSIX requires the format; the values come from the process itself.
-	std::printf("0m0.000s 0m0.000s\n0m0.000s 0m0.000s\n");
+	// The shell's own user and system time, then its waited-for children's, in
+	// POSIX's `%dm%fs` shape with bash's three decimals (#273: this printed
+	// zeros, a stub that succeeds). getrusage rather than times(3), whose clock
+	// ticks are coarser than the microseconds rusage carries.
+	const auto print = [](const timeval& t) {
+		const long long ms = static_cast<long long>(t.tv_sec) * 1000 + t.tv_usec / 1000;
+		std::printf("%lldm%lld.%03llds", ms / 60000, (ms / 1000) % 60, ms % 1000);
+	};
+	struct rusage self{};
+	struct rusage children{};
+	::getrusage(RUSAGE_SELF, &self);
+	::getrusage(RUSAGE_CHILDREN, &children);
+	print(self.ru_utime);
+	std::fputc(' ', stdout);
+	print(self.ru_stime);
+	std::fputc('\n', stdout);
+	print(children.ru_utime);
+	std::fputc(' ', stdout);
+	print(children.ru_stime);
+	std::fputc('\n', stdout);
 	return {0};
 }
 
