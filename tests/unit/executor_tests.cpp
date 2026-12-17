@@ -18,7 +18,11 @@
 #include <tuple>
 
 #include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace lesh::runtime;
@@ -569,6 +573,47 @@ TEST_F(ExecutorTest, ARedirectionToAnFdTheSystemCannotHaveFails) {
 	const std::string path = scratch.file("unreachable_fd.txt");
 	EXPECT_EQ(run("{ :; } 2147483647>" + path), 2);
 	EXPECT_EQ(run("{ :; } 2147483647<<END\nbody\nEND\n"), 2);
+}
+
+TEST_F(ExecutorTest, AForkThatFailsIsReportedAndFailsTheConstruct) {
+	// Run in a child whose process limit is already spent, so every fork the
+	// snippet attempts fails with EAGAIN: each process the user owns counts
+	// against RLIMIT_NPROC, and 0 is below any count. Root is exempt from the
+	// limit and would fork anyway.
+	if (::geteuid() == 0)
+		GTEST_SKIP() << "root ignores RLIMIT_NPROC; no fork would fail";
+	const std::string errors = scratch.file("fork_errors.txt");
+	const auto run_without_fork = [&](const std::string& script) {
+		std::remove(errors.c_str());
+		const pid_t child = ::fork();
+		if (child == 0) {
+			const int err = ::open(errors.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+			const rlimit none{0, 0};
+			if (err == -1 || ::dup2(err, STDERR_FILENO) == -1 ||
+			    ::setrlimit(RLIMIT_NPROC, &none) != 0)
+				::_exit(100);
+			::_exit(run(script));
+		}
+		int status = 0;
+		if (child == -1 || ::waitpid(child, &status, 0) != child || !WIFEXITED(status))
+			return -1;
+		return WEXITSTATUS(status);
+	};
+	const auto diagnostic = [&] {
+		std::ifstream in{errors};
+		return std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+	};
+
+	// A body larger than the pipe buffer is fed by a forked writer. Without one
+	// the body never arrives, and `read` saw end of input - status 1, as if it
+	// had been handed an empty document - where the redirection has failed.
+	const std::string body(4096, 'a');
+	EXPECT_EQ(run_without_fork("read x <<END\n" + body + "\nEND\n"), 2);
+	EXPECT_NE(diagnostic().find("fork"), std::string::npos) << diagnostic();
+
+	// A subshell that cannot be created already failed at 1, but said nothing.
+	EXPECT_EQ(run_without_fork("( : )"), 1);
+	EXPECT_NE(diagnostic().find("fork"), std::string::npos) << diagnostic();
 }
 
 TEST_F(ExecutorTest, ARedirectionFailureOnASpecialBuiltinExitsANonInteractiveShell) {

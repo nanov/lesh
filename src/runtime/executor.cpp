@@ -609,6 +609,14 @@ bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
 	} else {
 		std::fflush(nullptr);
 		const pid_t writer = fork();
+		if (writer == -1) {
+			// No writer means no body: the command would read an empty document
+			// and carry on as if it had been given one.
+			report("fork: %s", std::strerror(errno));
+			close(pipe_fds[0]);
+			close(pipe_fds[1]);
+			return false;
+		}
 		if (writer == 0) {
 			place_in_group(0, 0);
 			close(pipe_fds[0]);
@@ -1975,8 +1983,10 @@ int tree_walking_executor::run_subshell(const tree& t, node_index n) {
 	// that for free: the child mutates its own copy of shell state.
 	std::fflush(nullptr);
 	const pid_t pid = fork();
-	if (pid == -1)
+	if (pid == -1) {
+		report("fork: %s", std::strerror(errno));
 		return 1;
+	}
 	if (pid == 0) {
 		place_in_group(0, 0);
 		// POSIX: a subshell resets traps to default, except those set to ignore.
