@@ -4,7 +4,9 @@
 
 #include "substrate/char_utils.h"
 
+#include <array>
 #include <cstring>
+#include <string_view>
 
 namespace lesh::syntax {
 
@@ -13,17 +15,33 @@ namespace {
 constexpr bool is_blank(char c) noexcept { return c == ' ' || c == '\t'; }
 constexpr bool is_digit(char c) noexcept { return c >= '0' && c <= '9'; }
 
-// Bytes whose presence in a word means expansion or quote removal has work to do.
-// Their absence is what flag_literal records.
-constexpr bool needs_expansion(char c) noexcept {
-	switch (c) {
-		case '$': case '`': case '\\': case '\'': case '"':
-		case '~': case '*': case '?': case '[':
-			return true;
-		default:
-			return false;
-	}
-}
+// What a word byte tells the flags, read with ONE table load per byte (#283).
+// A `byte_expands` byte means expansion or quote removal has work to do, and
+// their absence is what flag_literal records; a `{` may open a brace expansion
+// and sets flag_brace. Tested as a second question beside the first, the brace
+// cost every byte of every word another compare.
+//
+// `byte_special` marks every byte lex_word's loop has a branch for - a quote, a
+// backslash, a `$`, a backquote, a word terminator - so a byte without it is
+// taken in one test.
+enum : uint8_t {
+	byte_plain = 0,
+	byte_expands = 1 << 0,
+	byte_brace = 1 << 1,
+	byte_special = 1 << 2,
+};
+constexpr std::array<uint8_t, 256> kWordByte = [] {
+	std::array<uint8_t, 256> t{};
+	for (const char c : std::string_view("$`\\'\"~*?["))
+		t[static_cast<unsigned char>(c)] = byte_expands;
+	t[static_cast<unsigned char>('{')] = byte_brace;
+	for (const char c : std::string_view("'\"\\$`"))
+		t[static_cast<unsigned char>(c)] |= byte_special;
+	for (int c = 0; c < 256; ++c)
+		if (is_word_terminator(static_cast<char>(c)))
+			t[static_cast<size_t>(c)] |= byte_special;
+	return t;
+}();
 
 } // namespace
 
@@ -917,7 +935,7 @@ token lexer::lex_operator() noexcept {
 token lexer::lex_word(lex_mode mode) noexcept {
 	const uint32_t start = _position;
 	bool literal = true;
-	bool brace = false;
+	uint8_t bytes = byte_plain;  // kWordByte of every byte the loop below took plainly
 
 	// In a here-document delimiter, quoting still delimits (it decides whether the
 	// body is expanded) but nothing else is special.
@@ -927,7 +945,10 @@ token lexer::lex_word(lex_mode mode) noexcept {
 	t.kind = token_kind::word;
 	t.offset = start;
 
-	auto finish = [&](token_error error = token_error::none, uint32_t error_at = 0) {
+	// Inlined at every return: out of line it takes the address of `literal` and
+	// `bytes`, and the loop then keeps both in memory.
+	auto finish = [&](token_error error = token_error::none,
+	                  uint32_t error_at = 0) __attribute__((always_inline)) {
 		t.length = _position - start;
 		// A scan inside this word gave up for depth: whatever it looked like from
 		// here, it is not unterminated and more input will not close it.
@@ -937,15 +958,21 @@ token lexer::lex_word(lex_mode mode) noexcept {
 		}
 		t.error = error;
 		t.error_offset = (error != token_error::none) ? error_at : 0;
-		if (literal)
+		if (literal && (bytes & byte_expands) == 0)
 			t.flags |= flag_literal;
-		if (brace)
+		if ((bytes & byte_brace) != 0)
 			t.flags |= flag_brace;
 		return t;
 	};
 
 	while (!at_end()) {
 		const char c = peek();
+		if (const uint8_t k = kWordByte[static_cast<unsigned char>(c)];
+		    (k & byte_special) == 0) [[likely]] {
+			bytes |= k;
+			++_position;
+			continue;
+		}
 
 		if (c == '\'') {
 			literal = false;
@@ -1118,9 +1145,7 @@ token lexer::lex_word(lex_mode mode) noexcept {
 		if (operators_terminate && is_word_terminator(c))
 			break;
 
-		if (needs_expansion(c))
-			literal = false;
-		brace |= c == '{';
+		bytes |= kWordByte[static_cast<unsigned char>(c)];
 		++_position;
 	}
 

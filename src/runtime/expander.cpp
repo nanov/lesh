@@ -130,9 +130,14 @@ std::string_view parameter_body(std::string_view segment) noexcept {
 	return segment.substr(at);
 }
 
+} // namespace
+
 // How a ${...} form modifies the value. POSIX's set, with the colon variants
 // distinguishing "unset" from "unset or empty" - a real difference: `${x:-d}`
 // substitutes for an empty x while `${x-d}` does not.
+//
+// Outside the anonymous namespace only because the header declares it, opaque,
+// for expand_array_parameter's signature.
 enum class param_op {
 	none,
 	length,        // ${#x}
@@ -151,6 +156,8 @@ enum class param_op {
 	// substituted all of x and `${x/a/b}` nothing, both at status zero.
 	invalid,
 };
+
+namespace {
 
 struct parsed_parameter {
 	std::string_view name;
@@ -304,6 +311,20 @@ void parse_replacement(std::string_view rest, bool whole, parsed_parameter& out)
 		out.replacement = rest.substr(slash + 1);
 }
 
+// `${#f[2]}`, `${#f[1,2]}`: the length of a selection (#283), when `rest` -
+// the body after its `#` - is a name and subscripts and nothing else. Out of
+// line so parse_parameter keeps its one inlined name scan.
+[[gnu::noinline]] bool length_of_selection(std::string_view rest, parsed_parameter& out) noexcept {
+	const size_t n = parameter_name_length(rest);
+	if (n == 0 || n >= rest.size() || rest[n] != '[' || !is_assignable_name(rest.substr(0, n)) ||
+	    subscript_run(rest, n, false) != rest.size())
+		return false;
+	out.op = param_op::length;
+	out.name = rest.substr(0, n);
+	out.subscripts = rest.substr(n);
+	return true;
+}
+
 parsed_parameter parse_parameter(std::string_view body) noexcept {
 	parsed_parameter out;
 	if (body.empty()) {
@@ -337,19 +358,8 @@ parsed_parameter parse_parameter(std::string_view body) noexcept {
 		out.name = body.substr(1);
 		return out;
 	}
-	if (body[0] == '#' && body.size() > 1) [[unlikely]] {
-		// `${#f[2]}`, `${#f[1,2]}`: the length of a selection (#283). The name
-		// and its subscripts are the whole rest of the body, or this is not it.
-		const std::string_view rest = body.substr(1);
-		const size_t n = parameter_name_length(rest);
-		if (n > 0 && n < rest.size() && rest[n] == '[' && is_assignable_name(rest.substr(0, n)) &&
-		    subscript_run(rest, n, false) == rest.size()) {
-			out.op = param_op::length;
-			out.name = rest.substr(0, n);
-			out.subscripts = rest.substr(n);
-			return out;
-		}
-	}
+	if (body[0] == '#' && body.size() > 1 && length_of_selection(body.substr(1), out)) [[unlikely]]
+		return out;
 
 	// The operator starts right after the NAME, read by the name's own grammar.
 	// `#` is itself a parameter name and every operator character can follow it:
@@ -792,7 +802,7 @@ bool expander::finish_field(arena_array<std::string_view>& out, bool even_if_emp
 // Resolves a parameter name, including the special ones. `$?`, `$#`, `$$` and
 // `$1` are not variables and are not in the variable table.
 bool expander::lookup_parameter(std::string_view name, std::string_view& out,
-                                array_view& elements, bool& is_array) noexcept {
+                                bool& is_array) noexcept {
 	if (name.empty())
 		return false;
 
@@ -865,16 +875,12 @@ bool expander::lookup_parameter(std::string_view name, std::string_view& out,
 		return _params.positional_at(static_cast<size_t>(parsed.value), out);
 	}
 	// A variable, which may hold an Array (#283). One virtual call either way,
-	// as `lookup` was.
+	// as `lookup` was; an Array's elements are read again by the caller's slow
+	// path, so a scalar carries nothing of them.
 	parameter_value v;
 	if (!_params.lookup_value(name, v))
 		return false;
-	if (v.is_array) [[unlikely]] {
-		elements = v.elements;
-		is_array = true;
-		out = {};
-		return true;
-	}
+	is_array = v.is_array;
 	out = v.scalar;
 	return true;
 }
@@ -994,12 +1000,15 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 		}
 	}
 
-	std::string_view value;
-	array_view elements;
-	bool is_array = false;
+	// `name` is a variable name, never a special parameter, so the port answers
+	// directly.
 	out = selection{};
-	if (!lookup_parameter(name, value, elements, is_array))
+	parameter_value v;
+	if (!_params.lookup_value(name, v))
 		return expansion_status::ok;  // unset, and every subscript of it too
+	std::string_view value = v.scalar;
+	const array_view elements = v.elements;
+	const bool is_array = v.is_array;
 
 	// A 1-based position from a subscript, negatives counted back from `n`.
 	const auto from_end = [](int64_t i, int64_t n) { return i < 0 ? n + 1 + i : i; };
@@ -1087,6 +1096,150 @@ expansion_status expander::evaluate_subscript(std::string_view interior, int64_t
 	if (s != expansion_status::ok)
 		_fatal_error = true;
 	return s;
+}
+
+// What an unbraced `$name` takes from the text after it (#283): a `[...]`
+// group, or for `$#` a name to count. By value, so no caller's local is given
+// an address: the lambda this replaced captured expand_text's lexer by
+// reference, and every segment of every word paid for it.
+expander::unbraced_tail expander::take_unbraced_tail(std::string_view text, size_t end,
+                                                     std::string_view name,
+                                                     bool double_quoted) const noexcept {
+	unbraced_tail out;
+	if (text[end] == '[') {
+		const uint32_t close =
+			syntax::subscript_end(text, static_cast<uint32_t>(end), double_quoted);
+		if (close > end && is_assignable_name(name) && (_zsh || names_an_array(name)))
+			out.resume = close;
+		return out;
+	}
+	if (!lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(text[end])))
+		return out;
+	size_t e = end + 1;
+	while (e < text.size() &&
+	       lesh::string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(text[e])))
+		++e;
+	const std::string_view counted = text.substr(end, e - end);
+	if (_zsh || names_an_array(counted)) {
+		out.counted = counted;
+		out.resume = static_cast<uint32_t>(e);
+	}
+	return out;
+}
+
+// An Array, or a parameter with subscripts (#283): everything such a `$`
+// expansion does that a scalar's does not. `handled` says the segment is done;
+// otherwise what is left - an unset, absent or one-element result - goes on
+// down the scalar path as `found`, `value` and the name messages use.
+expander::array_step expander::expand_array_parameter(
+	std::string_view name, param_op op, bool colon, std::string_view argument,
+	std::string_view subscripts, std::string_view text, size_t end, std::string_view body,
+	expand_context ctx, arena_array<std::string_view>& out) noexcept {
+	array_step step;
+	step.name = name;
+	step.op = op;
+	// An unbraced `$f[...]` or `$#f`: one group binds, as in zsh. Without
+	// `set -o zsh` only on an Array, so a POSIX script's `$x[1]` and `$#x` keep
+	// their POSIX meaning.
+	bool subscripts_quoted = false;
+	if (subscripts.empty() && end < text.size() && op == param_op::none && body.size() >= 2 &&
+	    body[1] != '{') {
+		const unbraced_tail tail = take_unbraced_tail(text, end, name, ctx.double_quoted);
+		if (tail.resume != 0) {
+			step.resume = tail.resume;
+			if (tail.counted.empty()) {
+				subscripts = text.substr(end, tail.resume - end);
+				subscripts_quoted = ctx.double_quoted;
+			} else {
+				name = step.name = tail.counted;
+				op = step.op = param_op::length;
+			}
+		}
+	}
+	if (subscripts.empty()) {
+		// No subscript after all: a scalar, or a special parameter, goes back
+		// to the caller as it found it; an Array is read whole below.
+		bool is_array = false;
+		step.found = lookup_parameter(name, step.value, is_array);
+		if (!is_array)
+			return step;
+		step.found = false;
+		step.value = {};
+	}
+	selection sel;
+	const expansion_status selected = select_subscripts(name, subscripts, subscripts_quoted, sel);
+	if (selected != expansion_status::ok) {
+		step.status = selected;
+		step.handled = true;
+		return step;
+	}
+	// Every message from here names the selection as written, `f[5]: parameter
+	// not set`, and `${f[9]=x}` is refused as a name that cannot be assigned.
+	// Contiguous unless a line continuation was taken out of the body.
+	if (!subscripts.empty() && subscripts.data() == name.data() + name.size())
+		step.name = std::string_view(name.data(), name.size() + subscripts.size());
+
+	if (!sel.is_array) {
+		step.found = sel.found;
+		step.value = sel.scalar;
+		// An element under `set -o zsh`, substituted unquoted: one field, or
+		// none - never split. Substituted means no operator, or `-`, `=` or `?`
+		// on an element that is there.
+		if (sel.from_array && sel.found && _zsh && ctx.split) {
+			const bool present = !(colon && sel.scalar.empty());
+			if (op == param_op::none ||
+			    (present && (op == param_op::use_default || op == param_op::assign_default ||
+			                 op == param_op::error_if_unset))) {
+				if (!sel.scalar.empty())
+					append_quoted(sel.scalar, ctx);
+				step.handled = true;
+			}
+		}
+		return step;
+	}
+
+	step.handled = true;
+	if (op == param_op::none) {
+		step.no_content = !emit_elements(sel.elements, sel.first, sel.last, sel.as_fields, ctx, out);
+		return step;
+	}
+	if (op == param_op::length) {
+		char digits[24];
+		const int written = std::snprintf(digits, sizeof(digits), "%u", sel.last - sel.first);
+		append(std::string_view(digits, written > 0 ? static_cast<size_t>(written) : 0));
+		return step;
+	}
+	if (op != param_op::use_default && op != param_op::assign_default &&
+	    op != param_op::error_if_unset && op != param_op::use_alternate) {
+		// The pattern operators, the substring and the replacement are not
+		// built for a whole Array: a refusal, never a guessed value.
+		report("%.*s: bad substitution", static_cast<int>(body.size()), body.data());
+		step.status = expansion_status::expansion_error;
+		_fatal_error = true;
+		return step;
+	}
+	// What the colon forms make of an Array: absent when its elements join to
+	// nothing, which is zsh's reading - `()` and `("")` are both "empty" to
+	// `${f:-d}`, `("" "")` is not. Absent goes on as an unset scalar would.
+	if (colon) {
+		const std::string_view sep = _params.ifs();
+		bool absent = true;
+		for (uint32_t i = sel.first; i < sel.last && absent; ++i)
+			absent = sel.elements[i].empty() && (i == sel.first || sep.empty());
+		if (absent) {
+			step.handled = false;
+			return step;
+		}
+	}
+	if (op == param_op::use_alternate) {
+		expand_context arg = brace_ctx(ctx);
+		arg.substituted = true;
+		step.status = expand_text(argument, arg, out);
+		return step;
+	}
+	// A set Array under `-`, `=` or `?`: the Array itself.
+	step.no_content = !emit_elements(sel.elements, sel.first, sel.last, sel.as_fields, ctx, out);
+	return step;
 }
 
 // `set -u` met an unset parameter. Returns true when that is an error, so the
@@ -1786,110 +1939,42 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					break;
 				}
 
-				// An unbraced `$f[...]` or `$#f` (#283). The lexer ended the
-				// parameter at the name, so what follows is in `text`: one group
-				// binds, as in zsh. Without `set -o zsh` only on an Array, so a
-				// POSIX script's `$x[1]` and `$#x` keep their POSIX meaning.
+				// A plain `$x` or `${x...}` takes the lookup and nothing else (#283).
+				// Everything an Array or a subscript adds is out of line, and leaves
+				// the code below a scalar's result: kept here, the elements, bounds
+				// and lexer seeks it needs stay live across the switch and cost every
+				// scalar expansion in spills.
 				//
-				// What it costs a plain `$x` is the one test of the byte after it.
-				std::string_view subscripts = p.subscripts;
-				bool subscripts_quoted = false;
-				if (const size_t end = seg.offset + seg.length;
-				    end < text.size() && (text[end] == '[' || p.name == "#")) [[unlikely]] {
-					const auto take = [&]() __attribute__((noinline)) {
-						if (p.op != param_op::none || body.size() < 2 || body[1] == '{')
-							return;
-						if (text[end] == '[') {
-							const uint32_t close = syntax::subscript_end(
-								text, static_cast<uint32_t>(end), ctx.double_quoted);
-							if (close > end && is_assignable_name(p.name) &&
-							    (_zsh || names_an_array(p.name))) {
-								subscripts = text.substr(end, close - end);
-								subscripts_quoted = ctx.double_quoted;
-								lx.seek(close);
-							}
-							return;
-						}
-						if (!lesh::string_utils::is_valid_var_name_first_char(
-						        static_cast<unsigned char>(text[end])))
-							return;
-						size_t e = end + 1;
-						while (e < text.size() &&
-						       lesh::string_utils::is_valid_var_name_non_first_char(
-								   static_cast<unsigned char>(text[e])))
-							++e;
-						const std::string_view counted = text.substr(end, e - end);
-						if (_zsh || names_an_array(counted)) {
-							p.name = counted;
-							p.op = param_op::length;
-							lx.seek(static_cast<uint32_t>(e));
-						}
-					};
-					take();
-				}
-
+				// The slow path is also where an unbraced `$f[...]` or `$#f` is
+				// recognised: the lexer ended the parameter at the name, so what
+				// follows is in `text`. What that costs a plain `$x` is the test of
+				// the one byte after it.
 				std::string_view value;
-				array_view elements;
-				bool is_array = false;
 				bool found = false;
-				uint32_t first = 0;
-				uint32_t last = 0;
-				bool as_fields = false;
-				bool from_array = false;
-				if (subscripts.empty()) [[likely]] {
-					found = lookup_parameter(p.name, value, elements, is_array);
-					last = elements.count;
-				} else {
-					selection sel;
-					const expansion_status selected =
-						select_subscripts(p.name, subscripts, subscripts_quoted, sel);
-					if (selected != expansion_status::ok) {
-						status = selected;
-						break;
-					}
-					found = sel.found;
-					value = sel.scalar;
-					elements = sel.elements;
-					is_array = sel.is_array;
-					first = sel.first;
-					last = sel.last;
-					as_fields = sel.as_fields;
-					from_array = sel.from_array;
-					// Every message from here names the selection as written,
-					// `f[5]: parameter not set`, and `${f[9]=x}` is refused as a
-					// name that cannot be assigned. Contiguous unless a line
-					// continuation was taken out of the body.
-					if (subscripts.data() == p.name.data() + p.name.size())
-						p.name = std::string_view(p.name.data(), p.name.size() + subscripts.size());
+				const size_t end = seg.offset + seg.length;
+				bool slow = !p.subscripts.empty() ||
+				            (end < text.size() && (text[end] == '[' || p.name == "#"));
+				if (!slow) [[likely]] {
+					bool is_array = false;
+					found = lookup_parameter(p.name, value, is_array);
+					slow = is_array;
 				}
-				// What the colon forms make of an Array: absent when its elements
-				// join to nothing, which is zsh's reading - `()` and `("")` are
-				// both "empty" to `${f:-d}`, `("" "")` is not.
-				bool array_absent = false;
-				if (is_array) [[unlikely]] {
-					if (p.op == param_op::none) {
-						if (!emit_elements(elements, first, last, as_fields, ctx, out))
+				if (slow) [[unlikely]] {
+					const array_step step = expand_array_parameter(
+						p.name, p.op, p.colon, p.argument, p.subscripts, text, end, body, ctx, out);
+					if (step.resume != 0)
+						lx.seek(step.resume);
+					if (step.handled) {
+						if (step.status != expansion_status::ok)
+							status = step.status;
+						if (step.no_content)
 							segment_is_content = false;
 						break;
 					}
-					if (p.op != param_op::length && p.op != param_op::use_default &&
-					    p.op != param_op::assign_default && p.op != param_op::error_if_unset &&
-					    p.op != param_op::use_alternate) {
-						// The pattern operators, the substring and the replacement
-						// are not built for a whole Array: a refusal, never a
-						// guessed value.
-						report("%.*s: bad substitution", static_cast<int>(body.size()),
-						       body.data());
-						status = expansion_status::expansion_error;
-						_fatal_error = true;
-						break;
-					}
-					if (p.colon) {
-						const std::string_view sep = _params.ifs();
-						array_absent = true;
-						for (uint32_t i = first; i < last && array_absent; ++i)
-							array_absent = elements[i].empty() && (i == first || sep.empty());
-					}
+					found = step.found;
+					value = step.value;
+					p.name = step.name;
+					p.op = step.op;
 				}
 
 				if (p.op == param_op::length) {
@@ -1898,8 +1983,6 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					size_t n = 0;
 					if (p.name == "@" || p.name == "*") {
 						n = _params.positional_count();
-					} else if (is_array) {
-						n = last - first;  // an Array's length is its count (#283)
 					} else if (found) {
 						n = grapheme::characters(value);
 					} else if (report_unset(p.name)) {
@@ -1918,7 +2001,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				// The colon variants treat an EMPTY value as unset. Without the
 				// colon only a genuinely unset parameter qualifies - a real
 				// difference that `${x:-d}` versus `${x-d}` turns on.
-				const bool absent = is_array ? array_absent : (!found || (p.colon && value.empty()));
+				const bool absent = !found || (p.colon && value.empty());
 
 				switch (p.op) {
 					// The argument of `-` and `+` is expanded IN PLACE, in the context
@@ -2141,22 +2224,12 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 
 					case param_op::none:
 					substitute_value:
-						if (is_array) {
-							// A set Array under `-`, `=` or `?`: the Array itself.
-							if (!emit_elements(elements, first, last, as_fields, ctx, out))
-								segment_is_content = false;
-							break;
-						}
 						if (!found && report_unset(p.name)) {
 							status = expansion_status::parameter_unset;
 							break;
 						}
 						if (found) {
-							if (from_array && _zsh && ctx.split) [[unlikely]] {
-								// An element under `set -o zsh`: one field, or none.
-								if (!value.empty())
-									append_quoted(value, ctx);
-							} else if (ctx.split) {
+							if (ctx.split) {
 								if (has_pattern_characters(value))
 									_field_globbable = true;
 								append_split(value, out);
