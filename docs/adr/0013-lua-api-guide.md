@@ -104,13 +104,31 @@ when it is meant to be called, and what it may therefore spend.
 
 | Class | Runs | Rule |
 |---|---|---|
-| config-time | while init.lua and its modules load, or during a reload | May allocate. One crossing per table. Counts against startup. |
-| per-command | once per accepted line: hooks, Lua builtins, `lesh.cmd`, job starts | May allocate. Must not block the loop. |
-| per-prompt | once per prompt render or prompt tick | No fork and no blocking I/O. Its result is cached for the render. |
+| config-time | while init.lua and its modules load, or during a reload | lesh's side allocates only what it stores: at most one allocation per stored value, none for the crossing. One crossing per table. Counts against startup. |
+| per-command | once per accepted line: hooks, Lua builtins, `lesh.cmd`, job starts | lesh's side allocates nothing in the warm state beyond what the command itself stores. Must not block the loop. |
+| per-prompt | once per prompt render or prompt tick | lesh's side allocates nothing in the warm state. No fork and no blocking I/O. Its result is cached for the render. |
 | per-keystroke | once per key or buffer change: Lua-bound keys, buffer views, reactors, completion providers, timer and job callbacks | lesh's side of the call allocates nothing on the warm path. Arguments are borrowed views. |
 
-The allocation-free rule binds lesh's side: the crossing, the arguments and the
+**Allocations are minimised in every class, not only per keystroke** (owner,
+2026-12-17). The rules bind lesh's side: the crossing, the arguments and the
 event table. What the user's own function allocates is the user's.
+
+- **Strings cross as borrowed `(pointer, length)` views** of the Lua string. lesh
+  copies a string once, into the place that keeps it, and never into a
+  temporary first.
+- **A batch is sized once.** A table form passes its entry count, so the target
+  table reserves for all entries in one step instead of growing per entry.
+- **No per-call scratch on the heap.** Decoding a batch uses a fixed scratch
+  buffer owned by the binding, or the arena, reset after the crossing; no
+  `std::vector` or `std::string` is built per call.
+- **Event tables are reused.** Each hook owns one event table, refreshed in place
+  before every call. Its fields are valid during the call; a handler that keeps a
+  value copies the field, as with borrowed views. Building a fresh table per
+  call would allocate on every command and every prompt.
+- **Enforced by tests.** Each class has an `AllocationTest` case on lesh's side: a
+  table form of N entries performs at most N allocations (one per stored
+  value) and zero for the crossing itself; a warm hook dispatch, prompt module
+  call and key callback perform zero.
 
 **Borrowed views.** A per-keystroke callback receives a view of the buffer, not
 a string. The binding owns one scratch buffer, fills it with

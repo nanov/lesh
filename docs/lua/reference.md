@@ -10,9 +10,10 @@ is planned and that ticket ships it: [#276], [#259], [#260], [#261], [#262].
 signatures can change until their ticket lands. Only `available` rows describe
 working code.
 
-**Cost classes.** `config` runs while init.lua loads; `command` once per command
-line; `prompt` once per prompt render; `key` once per key or buffer change, with
-nothing allocated on lesh's side. See [Cost classes](README.md#cost-classes).
+**Cost classes.** `config` runs while init.lua loads, and lesh allocates only
+what it stores (at most one allocation per stored value); `command` once per
+command line; `prompt` once per prompt render; `key` once per key or buffer
+change. `command`, `prompt` and `key` allocate nothing on lesh's side once warm. See [Cost classes](README.md#cost-classes).
 
 **Errors.** `raises` means a programmer mistake raises a Lua error carrying your
 file:line. `nil, err` means an environment failure is returned. `warns` means an

@@ -126,10 +126,16 @@ Every function in the reference has one of these classes.
 
 | Class | When it runs | What it may do |
 |---|---|---|
-| **config-time** | While init.lua and the modules it requires load, or during a reload. | Allocate freely. Each table form is one crossing. It all counts against startup. |
-| **per-command** | Once per command line you run: hooks, Lua builtins, `lesh.cmd`, starting a job. | Allocate. Must not block. |
-| **per-prompt** | Once per prompt render or prompt tick. | No fork, no blocking I/O. The result is cached for that render. |
+| **config-time** | While init.lua and the modules it requires load, or during a reload. | lesh copies only what it stores: one allocation per stored value at most, none for the call itself. Each table form is one crossing. It all counts against startup. |
+| **per-command** | Once per command line you run: hooks, Lua builtins, `lesh.cmd`, starting a job. | lesh allocates nothing on its side once warm, beyond what the command stores. Must not block. |
+| **per-prompt** | Once per prompt render or prompt tick. | lesh allocates nothing on its side once warm. No fork, no blocking I/O. The result is cached for that render. |
 | **per-keystroke** | Once per key or buffer change: a Lua function bound to a key, buffer views, reactors, completion providers, timer and job callbacks. | lesh allocates nothing on its side of the call. Arguments are borrowed views. Keep your own code short. |
+
+lesh keeps allocations to a minimum in every class: strings cross as views of
+your Lua strings and are copied once, into the place that keeps them; a table
+form reserves room for all its entries at once; and each hook reuses one event
+table, so copy a field if you want to keep it after the handler returns. The
+rules and the tests that enforce them are in ADR-0013.
 
 **Borrowed views.** A per-keystroke callback receives the buffer as a view, not
 a string. Reading through it allocates nothing:

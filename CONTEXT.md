@@ -1214,10 +1214,11 @@ names, and writing one is `export NAME=value`. Nil unsets either.
 
 **Cost class** _[lesh]_:
 How often lesh calls a Lua function, or how often it is meant to be called, and
-so what it may spend (ADR-0013). Four: **config-time** (while init.lua loads),
-**per-command** (once per accepted line), **per-prompt** (once per render) and
-**per-keystroke** (once per key or buffer change, with nothing allocated on
-lesh's side and the buffer passed as a borrowed view). Every function in
+so what it may spend (ADR-0013). Four: **config-time** (while init.lua loads;
+lesh's side allocates only what it stores, one allocation per stored value at
+most), **per-command** (once per accepted line), **per-prompt** (once per render)
+and **per-keystroke** (once per key or buffer change, with the buffer passed as a
+borrowed view). The last three allocate nothing on lesh's side once warm. Every function in
 `docs/lua/reference.md` names one.
 
 **Crossing** _[lesh]_:
