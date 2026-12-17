@@ -850,6 +850,15 @@ int tree_walking_executor::finish(int status) {
 	return status;
 }
 
+// ABANDONS THE LINE an interactive shell is running, the way SIGINT does (#52)
+// - out of every loop, function, `eval` and `.` back to run_input - but leaving
+// `status` as `$?` rather than 130. One unwind rather than two: every construct
+// that lets an interrupt out already lets this out.
+void tree_walking_executor::abandon_line(int status) {
+	_flow = control_flow::interrupted;
+	_abandoned_with = status;
+}
+
 void tree_walking_executor::interrupt_at_prompt() {
 	// BEFORE the traps, so a trap body reads the 130 the cancel produced - and
 	// after them too, because `run_pending_traps` restores `$?` around a body it
@@ -859,6 +868,7 @@ void tree_walking_executor::interrupt_at_prompt() {
 	run_pending_traps();
 	if (_flow == control_flow::interrupted)
 		_flow = control_flow::normal;
+	_abandoned_with.reset();
 	_state.set_last_status(128 + SIGINT);
 	// A CANCELLED LINE IS A BOUNDARY TOO (#199): no command ran, but the shell is
 	// between commands and about to read again, which is the whole of what the
@@ -952,9 +962,13 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		// returned the `:`'s 0, and the list above it set `$?` from that after
 		// `run_pending_traps` had set 130. The cancel the loop used to replay at the
 		// next prompt papered over it by setting 130 a second time.
+		//
+		// Unless the line was ABANDONED rather than interrupted, which unwinds the
+		// same way and leaves its own status: see abandon_line.
 		if (_flow == control_flow::interrupted) {
 			_flow = control_flow::normal;
-			status = 128 + SIGINT;
+			status = _abandoned_with.value_or(128 + SIGINT);
+			_abandoned_with.reset();
 			_state.set_last_status(status);
 		}
 		// `_input_ended` is a `return` outside any function or dot script, which
@@ -1189,6 +1203,8 @@ void tree_walking_executor::run_pending_traps() {
 
 	int signo = 0;
 	int interrupted_by = 0;
+	// Signals whose OWN trap body is running further up this stack. See below.
+	std::bitset<kMaxSignal> deferred;
 	while (_state.signals().take_pending(signo)) {
 		// ISSUE #52. SIGINT with no trap, in an interactive shell. Recorded and acted
 		// on AFTER the loop rather than here, so a trap on some other pending signal
@@ -1203,6 +1219,17 @@ void tree_walking_executor::run_pending_traps() {
 		const std::string command{_state.signals().trap_command(signo)};
 		if (command.empty())
 			continue;
+		// A TRAP DOES NOT INTERRUPT ITSELF. A signal that arrives while its own trap
+		// body runs waits until that body is done, and then the body runs again -
+		// from the loop it was taken in, not from inside itself. Running it at the
+		// body's next command boundary nested one body per delivery, so `trap 'kill
+		// -USR1 $$' USR1; kill -USR1 $$` recursed until SIGSEGV; zsh and bash run it
+		// in sequence instead (bash: `n=5` from a trap that re-raises until n is 5),
+		// which is what a blocked signal does in C. Left pending for the caller.
+		if (_trap_running[static_cast<size_t>(signo)]) {
+			deferred.set(static_cast<size_t>(signo));
+			continue;
+		}
 		// The status around a trap is preserved: a trap must not clobber `$?` for
 		// the command that follows it.
 		const int saved = _state.last_status();
@@ -1210,7 +1237,9 @@ void tree_walking_executor::run_pending_traps() {
 		// `return` with no operand report from inside it. See shell_state.
 		const std::optional<int> outer = _state.trap_entry_status();
 		_state.set_trap_entry_status(saved);
+		_trap_running.set(static_cast<size_t>(signo));
 		const int in_trap = run_source(command);
+		_trap_running.reset(static_cast<size_t>(signo));
 		_state.set_trap_entry_status(outer);
 		// An `exit` in the trap BODY decides the shell's status, and lesh threw that
 		// status away: `trap '(exit 2); exit 3' INT; kill -INT $$` exited 0, the
@@ -1222,6 +1251,12 @@ void tree_walking_executor::run_pending_traps() {
 		else
 			_state.set_last_status(saved);
 	}
+	// Put back AFTER the loop: noted inside it, take_pending would hand the same
+	// signal straight back and this would spin.
+	if (deferred.any())
+		for (int s = 1; s < kMaxSignal; ++s)
+			if (deferred.test(static_cast<size_t>(s)))
+				_state.signals().note_pending(s);
 	if (interrupted_by == 0)
 		return;
 
@@ -1675,6 +1710,17 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 // `. ./config` able to set variables the caller then reads.
 int tree_walking_executor::run_source(std::string_view source, bool echo_as_read,
                                       std::string_view file) {
+	// BOUNDED, like function calls (#271 follow-up): `e='eval "$e"'; eval "$e"` and
+	// a file that sources itself recursed here until SIGSEGV. zsh stops both near
+	// 1,000 levels with these words, fails that one `eval` or `.` with status 1 and
+	// carries on; FUNCNEST does not count them, and neither does this count
+	// functions. See kMaxSourceDepth for the number.
+	if (_source_depth >= kMaxSourceDepth) {
+		report("job table full or recursion limit exceeded");
+		return 1;
+	}
+	++_source_depth;
+	struct leave { int& d; ~leave() { --d; } } const leave_depth{_source_depth};
 	// A nested pool, holding ONE command's tree at a time: POSIX says `eval` and
 	// `.` READ their argument as shell input, and a shell reads one command at a
 	// time, so `eval 'alias e=echo<newline>e hi'` prints hi in dash. Each tree
@@ -1881,13 +1927,17 @@ bool tree_walking_executor::try_run_function(const tree&, arena_array<char*>& ar
 	// too instead of forking until fork fails - which is what zsh does.
 	//
 	// A non-interactive shell EXITS, as zsh's does: returning 1 and carrying on
-	// let `f() { f; f; }` make 2^500 calls. An interactive one fails the call and
-	// goes on to the next command.
+	// let `f() { f; f; }` make 2^500 calls. An interactive one ABANDONS THE LINE
+	// and is back at the prompt with `$?` at 1 - measured on zsh 5.9 over a pty:
+	// `f() { f; f; }; f; echo same-line` prints the message and nothing else, and
+	// `echo $?` then prints 1.
 	if (_function_depth >= _state.function_nest_limit()) {
 		report("%s: maximum nested function level reached; increase FUNCNEST?", argv[0]);
 		status = 1;
 		if (!_state.interactive())
 			_exit_requested = true;
+		else
+			abandon_line(status);
 		return true;
 	}
 

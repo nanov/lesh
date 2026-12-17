@@ -2099,6 +2099,35 @@ TEST(UiPtyExecution, TheDirectoryCacheFollowsCdPathAndChmodInBothModes) {
 	}
 }
 
+TEST(UiPtyExecution, RunawayRecursionAbandonsTheLineAtFuncnestInBothModes) {
+	// zsh 5.9 over a pty: `f() { f; f; }; f; echo same-line` prints `f: maximum
+	// nested function level reached; increase FUNCNEST?`, runs nothing else on the
+	// line, and `$?` is then 1 - not 130, which is an interrupt's. Failing only the
+	// innermost call let the doubling recursion make 2^500 calls, so the prompt
+	// never came back.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		shell.type("f() { f; f; }; f; echo $((1 + 1))-same-line\r");
+		ASSERT_TRUE(shell.wait_for("f: maximum nested function level reached; increase FUNCNEST?"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2))
+			<< mode_name(execution) << ": no prompt after the limit; saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of("2-same-line"), 0u)
+			<< mode_name(execution) << ": the line was not abandoned; saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of("increase FUNCNEST?"), 1u)
+			<< mode_name(execution) << ": saw: " << shell.seen();
+
+		shell.type("echo status=$?-$((2 + 3))\r");
+		EXPECT_TRUE(shell.wait_for("status=1-5"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
+	}
+}
+
 TEST(UiPtyExecution, ControlCMidCommandAbandonsTheLineInBothModes) {
 	// The during-a-command path in both modes. On a fiber the SIGINT lands while
 	// the host is blocked in a `poll` over the signal topic and the execution
