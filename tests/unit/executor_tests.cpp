@@ -1979,6 +1979,20 @@ TEST_F(ExecutorTest, ShiftRefusesBothWaysWithTheSAMEStatus) {
 	EXPECT_EQ(capture("set -- a b c; shift 2; echo \"[$#][$1]\""), "[1][c]\n");
 }
 
+// #273: every `shift` moved every remaining parameter, so draining N of them one
+// at a time was O(N^2) - 80,000 took 2.07 s in release, bash 0.14 s. A shift
+// moves an offset now, and the vector is compacted only when more than half of
+// it is dead.
+TEST_F(ExecutorTest, ShiftingParametersOneAtATimeIsLinear) {
+	state.set_positional(std::vector<std::string>(60'000, "p"));
+	EXPECT_EQ(capture("n=0; while [ $# -gt 0 ]; do shift; n=$((n+1)); done; echo $n"),
+	          "60000\n");
+	EXPECT_EQ(capture("set -- a b c d e; shift; shift 2; echo \"$# $1 $*\"; "
+	                  "f() { shift; echo \"$# $1\"; }; f x y z; echo \"$# $1 $@\"; "
+	                  "set -- q; echo \"$# $1\""),
+	          "2 d d e\n2 y\n2 d d e\n1 q\n");
+}
+
 TEST_F(ExecutorTest, ShiftSilentlyShiftedNothingForABadOperand) {
 	// The failure mode, asserted directly: atoi's 0 asked to shift ZERO parameters,
 	// which succeeds, so the script carried on with its arguments untouched and no
@@ -2444,4 +2458,29 @@ TEST_F(ExecutorTest, AHereDocumentContinuationLineKeepsItsTabsUnderDashLessThan)
 	EXPECT_EQ(capture("{ cat <<-E\n\ta\\\n\tE\n\tE\n}"), "a\tE\n");
 	EXPECT_EQ(capture("{ cat <<-E\n\tb\\\\\n\tc\n\tE\n}"), "b\\\nc\n");
 	EXPECT_EQ(capture("{ cat <<-'E'\n\tq\\\n\tr\n\tE\n}"), "q\\\nr\n");
+}
+
+// #273 B-10: a metacharacter from a QUOTED expansion is data even when a live one
+// beside it makes the word a pattern. `"$1"*` always was; "$@", "$*", their trim,
+// slice and substitution forms, `"${u=...}"` and a tilde's home were appended
+// unescaped, so `set -- "*x"; echo "$@"*` matched every file ending in x-anything.
+// bash and dash both select only the file literally named `*x1`.
+TEST_F(ExecutorTest, QuotedPositionalMetacharactersStayLiteralBesideALiveGlob) {
+	const lesh::testing::temp_path tmp;
+	for (const char* name : {"*x1", "ax1", "bx1"})
+		std::ofstream{tmp.file(name)} << "";
+	const std::string d = tmp.dir();
+	const std::string only = d + "/*x1\n";
+	for (const char* form : {"\"$@\"", "\"$*\"", "\"${@#qqq}\"", "\"${*%qqq}\"", "\"${@:1}\"",
+	                         "\"${*:1}\"", "\"${@/qqq/z}\"", "\"${*/qqq/z}\"", "\"$1\""}) {
+		EXPECT_EQ(capture("set -- '" + d + "/*x'; echo " + form + "*"), only) << form;
+	}
+	EXPECT_EQ(capture("unset u; echo \"${u=" + d + "/*x}\"*"), only) << "${u=...}";
+	EXPECT_EQ(capture("HOME='" + d + "/*1'; echo ~"), d + "/*1\n") << "a tilde's home";
+	EXPECT_EQ(capture("HOME='h*d'; case hxd in ~) echo match;; *) echo literal;; esac"),
+	          "literal\n");
+	// The lower item: unquoted, `${u=...}`'s value is a value like any other and
+	// globs - bash and dash both expand it.
+	EXPECT_EQ(capture("unset u; echo ${u=" + d + "/*1}"),
+	          d + "/*x1 " + d + "/ax1 " + d + "/bx1\n");
 }

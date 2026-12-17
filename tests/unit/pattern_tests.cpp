@@ -277,6 +277,51 @@ TEST(Pattern, NoMatchIsDistinctFromAnEmptyMatch) {
 // walk in glob.cpp that turns matches into pathnames is what asserted a file
 // existed without being permitted to check. See issue #69.
 
+// #273: `.*` returned `.` and `..`. bash 5.2 (globskipdots, on by default) and zsh
+// never let a pattern match either; dash does. zsh parity, and `rm -rf .*` no
+// longer reaches the parent.
+TEST(Pattern, AGlobNeverMatchesDotOrDotDot) {
+	lesh::testing::temp_path scratch;
+	{
+		std::ofstream touch(scratch.file(".hidden"));
+		ASSERT_TRUE(touch.good());
+	}
+	lesh::buffer_pool pool{1024 * 32};
+	lesh::arena_blocks blocks{pool};
+	for (const char* pattern : {".*", ".?", ".[.]*", "[.]*"}) {
+		lesh::arena_array<std::string_view> out{pool, 8};
+		EXPECT_TRUE(expand_pathnames(blocks, scratch.file(pattern), out));
+		std::vector<std::string> got(out.begin(), out.end());
+		const std::string want = std::string(pattern) == ".*" ? scratch.file(".hidden")
+		                                                      : scratch.file(pattern);
+		EXPECT_EQ(got, (std::vector<std::string>{want})) << pattern;
+	}
+}
+
+// #273: a run of slashes in the word came back as one. bash, dash and zsh keep
+// the word's own separators: `d//*` is `d//e`.
+TEST(Pattern, AGlobKeepsTheWordsOwnSlashes) {
+	lesh::testing::temp_path scratch;
+	ASSERT_EQ(::mkdir(scratch.file("d").c_str(), 0755), 0);
+	ASSERT_EQ(::mkdir(scratch.file("d/e").c_str(), 0755), 0);
+	{
+		std::ofstream touch(scratch.file("d/e/f"));
+		ASSERT_TRUE(touch.good());
+	}
+	lesh::buffer_pool pool{1024 * 32};
+	lesh::arena_blocks blocks{pool};
+	const std::pair<const char*, const char*> cases[] = {
+		{"d//*", "d//e"}, {"d//e//*", "d//e//f"}, {"d/e//f*", "d/e//f"},
+		{"d//*//", "d//e//"}, {"d///*/f", "d///e/f"},
+	};
+	for (const auto& [pattern, want] : cases) {
+		lesh::arena_array<std::string_view> out{pool, 8};
+		EXPECT_TRUE(expand_pathnames(blocks, scratch.file(pattern), out));
+		ASSERT_EQ(out.size(), 1u) << pattern;
+		EXPECT_EQ(out[0], scratch.file(want)) << pattern;
+	}
+}
+
 TEST(Pattern, ALiteralComponentPastAnUnsearchableDirectoryIsNotConfirmed) {
 	// Root bypasses directory search permission entirely, so this would pass for
 	// the wrong reason - the walk would never even attempt the check this test
@@ -743,6 +788,65 @@ TEST(PatternSearch, AnchoredAtAPosition) {
 	EXPECT_EQ(at("*l", "hello", 0), 4u);
 	EXPECT_EQ(at("??", "hello", 4), no_match) << "past the end";
 	EXPECT_EQ(at("", "hello", 5), 0u);
+}
+
+// #273 B-19: `${x//a*b/c}` was cubic on a value with no match - every start
+// position tried every length longest first, and each try was a match of its
+// own. 2,000 a's took 0.9 s in release and 10,000 over a minute; bash answers
+// in milliseconds. The search is one pass per start now, and a start whose
+// star-free head matched but whose tail found nothing ends the whole search.
+TEST(PatternSearch, ANonMatchingStarPatternOnALongValueIsLinear) {
+	const std::string many(20'000, 'a');
+	EXPECT_EQ(search("a*b", many).start, no_match);
+	EXPECT_EQ(search("*b", many).start, no_match);
+	EXPECT_EQ(search("a?*[bc]", many).start, no_match);
+	EXPECT_EQ(search("a*b*c", many + "b").start, no_match);
+	EXPECT_EQ(search("a*", many).length, many.size());
+	EXPECT_EQ(search("a*b", many + "b").length, many.size() + 1);
+	EXPECT_EQ(at("a*b", many, 0), no_match);
+}
+
+// The one-pass search against the definition, on every boundary of every text
+// over an alphabet that has a multi-byte character, a bracket and a star in it.
+TEST(PatternSearch, TheOnePassSearchAgreesWithMatchingEverySubstring) {
+	const std::vector<std::string> patterns = {
+		"a*b", "*", "*a", "a*", "a**b", "?*?", "a*b*a", "[ab]*c", "*[!a]",
+		"\\**", "*\\*", "a*[", "[*", "\xC3\xA9*a", "*?\xC3\xA9", "b*?*b", "a?*",
+	};
+	const std::vector<std::string> pieces = {"a", "b", "c", "\xC3\xA9", "*", "["};
+	std::vector<std::string> texts = {""};
+	std::vector<std::string> level = {""};
+	for (int len = 1; len <= 4; ++len) {
+		std::vector<std::string> next;
+		for (const auto& t : level)
+			for (const auto& p : pieces)
+				next.push_back(t + p);
+		texts.insert(texts.end(), next.begin(), next.end());
+		level = std::move(next);
+	}
+	const auto boundaries = [](const std::string& t) {
+		std::vector<size_t> b;
+		for (size_t i = 0; i <= t.size(); ++i)
+			if (i == t.size() || (static_cast<unsigned char>(t[i]) & 0xC0) != 0x80)
+				b.push_back(i);
+		return b;
+	};
+	for (const auto& pat : patterns) {
+		for (const auto& t : texts) {
+			const auto b = boundaries(t);
+			match_span want;
+			for (size_t i = 0; i < b.size() && want.start == no_match; ++i)
+				for (size_t j = b.size(); j-- > i;)
+					if (pattern_match(pat, std::string_view(t).substr(b[i], b[j] - b[i]))) {
+						want = {b[i], b[j] - b[i]};
+						break;
+					}
+			const match_span got = search(pat, t);
+			EXPECT_EQ(got.start, want.start) << pat << " in " << t;
+			if (want.start != no_match)
+				EXPECT_EQ(got.length, want.length) << pat << " in " << t;
+		}
+	}
 }
 
 TEST(PatternSearch, TheLongestSuffixStartsEarliest) {

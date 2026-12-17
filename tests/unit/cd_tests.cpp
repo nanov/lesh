@@ -312,6 +312,49 @@ TEST_F(CdTest, PwdRejectsAnIllegalOptionAndIgnoresOperands) {
 	EXPECT_EQ(capture("pwd extra"), root + "\n");
 }
 
+// #273 B-9: a `cd ..` from a directory removed under the shell landed in `/`.
+// getcwd fails there and PWD no longer stat()s, so the stale-PWD fallback
+// answered "" - `..` was joined onto nothing and canonicalized to the root, where
+// a following `rm -rf ./*` would run. bash, dash and zsh all extend `..` onto the
+// stored PWD text and land in the surviving parent.
+TEST_F(CdTest, DotDotFromARemovedDirectoryLandsInItsParent) {
+	std::filesystem::create_directories(root + "/gone/a/b");
+	ASSERT_EQ(run("cd gone/a/b"), 0);
+	std::filesystem::remove(root + "/gone/a/b");
+	EXPECT_EQ(run("cd .."), 0);
+	EXPECT_EQ(value_of("PWD"), root + "/gone/a");
+	EXPECT_EQ(std::filesystem::current_path(), root + "/gone/a");
+}
+
+TEST_F(CdTest, PwdInARemovedDirectoryPrintsTheStoredPwd) {
+	// All three reference shells answer `pwd` from PWD here; getcwd cannot.
+	std::filesystem::create_directories(root + "/gone/a");
+	ASSERT_EQ(run("cd gone/a"), 0);
+	std::filesystem::remove(root + "/gone/a");
+	EXPECT_EQ(capture("pwd"), root + "/gone/a\n");
+}
+
+TEST_F(CdTest, DotDotFailsRatherThanLandInTheRootWhenTheParentIsGoneToo) {
+	// dash's answer: the prefix a `..` cancels must still be a directory. Never `/`.
+	std::filesystem::create_directories(root + "/gone/a/b");
+	ASSERT_EQ(run("cd gone/a/b"), 0);
+	std::filesystem::remove_all(root + "/gone");
+	EXPECT_NE(run("cd .. 2>/dev/null"), 0);
+	EXPECT_EQ(value_of("PWD"), root + "/gone/a/b");
+	std::error_code ec;
+	EXPECT_NE(std::filesystem::current_path(ec), std::filesystem::path{"/"});
+}
+
+TEST_F(CdTest, DotDotFailsRatherThanLandInTheRootWithNoPwdToExtend) {
+	std::filesystem::create_directories(root + "/gone/a");
+	ASSERT_EQ(run("cd gone/a"), 0);
+	ASSERT_EQ(run("unset PWD"), 0);
+	std::filesystem::remove(root + "/gone/a");
+	EXPECT_NE(run("cd .. 2>/dev/null"), 0);
+	std::error_code ec;
+	EXPECT_NE(std::filesystem::current_path(ec), std::filesystem::path{"/"});
+}
+
 // --- what a shell BELIEVES about where it is when it starts (#51) ------------
 
 namespace {

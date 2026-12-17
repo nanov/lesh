@@ -9,6 +9,10 @@
 #include <gtest/gtest.h>
 
 #include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -216,6 +220,41 @@ TEST_F(TestBuiltinTest, FreshnessComparisonsAgainstAMissingFile) {
 	EXPECT_EQ(run("test " + missing + " -ef " + present), 1);
 	EXPECT_EQ(run("test " + present + " -ef " + present), 0);
 	std::remove(present.c_str());
+}
+
+// #273: -nt and -ot compared whole seconds, so two files written in the same
+// second were neither newer nor older. bash, zsh and dash compare nanoseconds.
+TEST_F(TestBuiltinTest, FreshnessComparesBelowTheSecond) {
+	const lesh::testing::temp_path scratch;
+	const std::string older = scratch.file("older");
+	const std::string newer = scratch.file("newer");
+	std::ofstream{older} << "x";
+	std::ofstream{newer} << "x";
+	const timespec at_older[2] = {{1'700'000'000, 100'000'000}, {1'700'000'000, 100'000'000}};
+	const timespec at_newer[2] = {{1'700'000'000, 900'000'000}, {1'700'000'000, 900'000'000}};
+	ASSERT_EQ(::utimensat(AT_FDCWD, older.c_str(), at_older, 0), 0);
+	ASSERT_EQ(::utimensat(AT_FDCWD, newer.c_str(), at_newer, 0), 0);
+	EXPECT_EQ(run("test " + newer + " -nt " + older), 0);
+	EXPECT_EQ(run("test " + older + " -ot " + newer), 0);
+	EXPECT_EQ(run("test " + older + " -nt " + newer), 1);
+	EXPECT_EQ(run("test " + older + " -nt " + older), 1);
+}
+
+// #273: `test -t N` cast N to an int, so 4294967296 + fd asked about fd. A number
+// no descriptor can have is not a terminal.
+TEST_F(TestBuiltinTest, ATerminalFdPastTheIntRangeIsNotTruncated) {
+	const int master = ::posix_openpt(O_RDWR | O_NOCTTY);
+	ASSERT_GE(master, 0);
+	ASSERT_EQ(::grantpt(master), 0);
+	ASSERT_EQ(::unlockpt(master), 0);
+	const int slave = ::open(::ptsname(master), O_RDWR | O_NOCTTY);
+	ASSERT_GE(slave, 0);
+	const std::string fd = std::to_string(slave);
+	EXPECT_EQ(run("test -t " + fd), 0) << "the control";
+	EXPECT_EQ(run("test -t " + std::to_string(4294967296LL + slave)), 1);
+	EXPECT_EQ(run("test -t -" + std::to_string(4294967296LL - slave)), 1);
+	::close(slave);
+	::close(master);
 }
 
 // --- the `test` operand, read through the one numeric parser (issue #63) -----

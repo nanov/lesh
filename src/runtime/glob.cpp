@@ -25,7 +25,8 @@ std::string_view intern(arena_blocks& blocks, std::string_view text) {
 	return {block, text.size()};
 }
 
-// Expands one path component against a directory, appending full paths.
+// Expands one path component against a directory, appending full paths. `dir`
+// is empty or ends in the word's own separator run, which is kept as written.
 void expand_component(const std::string& dir, std::string_view component,
                       bool is_last, std::vector<std::string>& results) {
 	DIR* handle = opendir(dir.empty() ? "." : dir.c_str());
@@ -36,8 +37,13 @@ void expand_component(const std::string& dir, std::string_view component,
 	const prepared_pattern pattern = prepare_pattern(component);
 	while (const dirent* entry = readdir(handle)) {
 		const std::string_view name{entry->d_name};
-		// A leading period must be matched explicitly. `.` and `..` are never
-		// returned by a wildcard either, which the same rule covers.
+		// A leading period must be matched explicitly - and even then `.` and
+		// `..` are never returned: `.*` and `.?` would otherwise name the
+		// directory itself and its parent, which is how `rm -rf .*` reaches up a
+		// level. bash 5.2's default (globskipdots) and zsh's; dash returns both
+		// (#273).
+		if (name == "." || name == "..")
+			continue;
 		if (!pattern_match(pattern, name, /*period_is_special=*/true))
 			continue;
 		if (!is_last && entry->d_type != DT_DIR && entry->d_type != DT_LNK && entry->d_type != DT_UNKNOWN)
@@ -48,13 +54,8 @@ void expand_component(const std::string& dir, std::string_view component,
 
 	// POSIX requires the results collated.
 	std::sort(matches.begin(), matches.end());
-	for (const auto& m : matches) {
-		std::string full = dir;
-		if (!full.empty() && full.back() != '/')
-			full += '/';
-		full += m;
-		results.push_back(std::move(full));
-	}
+	for (const auto& m : matches)
+		results.push_back(dir + m);
 }
 
 } // namespace
@@ -74,69 +75,75 @@ bool expand_pathnames(arena_blocks& blocks, std::string_view pattern,
 	if (!is_pattern(pattern))
 		return false;
 
-	const bool absolute = !pattern.empty() && pattern[0] == '/';
+	// Every path in `current` is empty or ends in the separator run that
+	// followed its last component IN THE WORD: `d//*` expands to `d//e`, as in
+	// bash, dash and zsh, where joining with one `/` gave `d/e` (#273).
+	const auto run_end = [&](size_t from) {
+		while (from < pattern.size() && pattern[from] == '/')
+			++from;
+		return from;
+	};
 	std::vector<std::string> current;
-	current.emplace_back(absolute ? "/" : "");
+	size_t at = run_end(0);
+	current.emplace_back(pattern.substr(0, at));
 
-	size_t at = absolute ? 1 : 0;
-	while (at <= pattern.size()) {
+	while (at < pattern.size()) {
 		const size_t slash = pattern.find('/', at);
 		const std::string_view component = pattern.substr(
 			at, slash == std::string_view::npos ? std::string_view::npos : slash - at);
 		const bool is_last = slash == std::string_view::npos;
+		const size_t next_at = is_last ? pattern.size() : run_end(slash);
+		const std::string_view separators =
+			is_last ? std::string_view{} : pattern.substr(slash, next_at - slash);
 
-		if (!component.empty()) {
-			std::vector<std::string> next;
-			for (const auto& dir : current) {
-				// The same question again, per component: `[a/b]` holds a `[`
-				// and a `]`, but a bracket expression cannot span a `/`, so
-				// neither component is a pattern and neither is scanned.
-				if (is_pattern(component)) {
-					expand_component(dir, component, is_last, next);
-				} else {
-					// A literal component: extend without a directory scan - a
-					// non-last one gets its existence check for free, because the
-					// NEXT component's opendir() on a path that isn't there fails
-					// and drops this branch. The last component has no next step
-					// to catch it, so it is confirmed here with lstat (not stat:
-					// a dangling symlink still names a real directory entry and
-					// must still expand).
-					//
-					// A failed lstat must not be read as "does not exist". ENOENT
-					// means that; EACCES means an ancestor directory could not be
-					// searched, so existence could not be checked AT ALL. POSIX
-					// leaves an unconfirmable pattern unexpanded rather than
-					// asserting a file exists that lesh was never permitted to
-					// look for, so both failures are handled the same way here:
-					// this candidate is dropped, and - if nothing else in
-					// `current` survives - the word falls through to the
-					// unmatched-pattern case below.
-					std::string full = dir;
-					if (!full.empty() && full.back() != '/')
-						full += '/';
-					// Quote removal, on this component alone. A literal component is
-					// extended by NAME, and the name is the one the matcher would
-					// have read had the component been scanned for: `a\*b/*` looks
-					// inside the directory called `a*b` (#210). Written in place -
-					// unescaping only ever shortens, so the reserved room is exact.
-					const size_t base = full.size();
-					full.resize(base + component.size());
-					full.resize(base + remove_pattern_escapes(component,
-					                                          full.data() + base));
-					if (is_last) {
-						struct stat st;
-						if (::lstat(full.c_str(), &st) != 0)
-							continue;
-					}
-					next.push_back(std::move(full));
+		std::vector<std::string> next;
+		for (const auto& dir : current) {
+			// The same question again, per component: `[a/b]` holds a `[`
+			// and a `]`, but a bracket expression cannot span a `/`, so
+			// neither component is a pattern and neither is scanned.
+			if (is_pattern(component)) {
+				expand_component(dir, component, is_last, next);
+			} else {
+				// A literal component: extend without a directory scan - a
+				// non-last one gets its existence check for free, because the
+				// NEXT component's opendir() on a path that isn't there fails
+				// and drops this branch. The last component has no next step
+				// to catch it, so it is confirmed here with lstat (not stat:
+				// a dangling symlink still names a real directory entry and
+				// must still expand).
+				//
+				// A failed lstat must not be read as "does not exist". ENOENT
+				// means that; EACCES means an ancestor directory could not be
+				// searched, so existence could not be checked AT ALL. POSIX
+				// leaves an unconfirmable pattern unexpanded rather than
+				// asserting a file exists that lesh was never permitted to
+				// look for, so both failures are handled the same way here:
+				// this candidate is dropped, and - if nothing else in
+				// `current` survives - the word falls through to the
+				// unmatched-pattern case below.
+				std::string full = dir;
+				// Quote removal, on this component alone. A literal component is
+				// extended by NAME, and the name is the one the matcher would
+				// have read had the component been scanned for: `a\*b/*` looks
+				// inside the directory called `a*b` (#210). Written in place -
+				// unescaping only ever shortens, so the reserved room is exact.
+				const size_t base = full.size();
+				full.resize(base + component.size());
+				full.resize(base + remove_pattern_escapes(component,
+				                                          full.data() + base));
+				if (is_last) {
+					struct stat st;
+					if (::lstat(full.c_str(), &st) != 0)
+						continue;
 				}
+				next.push_back(std::move(full));
 			}
-			current = std::move(next);
 		}
+		for (auto& path : next)
+			path += separators;
+		current = std::move(next);
 
-		if (is_last)
-			break;
-		at = slash + 1;
+		at = next_at;
 	}
 
 	// A trailing slash is part of the word: `*/` selects directories and keeps the

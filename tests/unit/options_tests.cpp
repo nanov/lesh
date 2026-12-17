@@ -172,6 +172,31 @@ TEST_F(OptionsTest, SetPlusOPrintsCommandsThatRestoreTheSettings) {
 	EXPECT_FALSE(state.opts().no_glob) << "the saved listing must turn -f back off";
 }
 
+// #273 B-13: bare `set` printed nothing. POSIX: every variable, sorted, in a
+// form that can be re-input. The quoting is bash's and zsh's - bare where no
+// character needs it, single quotes otherwise; dash quotes every value.
+TEST_F(OptionsTest, BareSetListsTheVariablesReinputtably) {
+	const std::string listed =
+		capture("unset x y z e; x=1; y='a b'; z=\"it's\"; e=; set");
+	EXPECT_NE(listed.find("\nx=1\n"), std::string::npos) << listed;
+	EXPECT_NE(listed.find("\ny='a b'\n"), std::string::npos) << listed;
+	EXPECT_NE(listed.find("\nz='it'\\''s'\n"), std::string::npos) << listed;
+	EXPECT_NE(listed.find("\ne=''\n"), std::string::npos) << listed;
+	EXPECT_LT(listed.find("\ne=''\n"), listed.find("\nx=1\n")) << "sorted by name";
+	// The round trip is what "re-input" means.
+	EXPECT_EQ(capture("x=1; y='a b'; z=\"it's\"; s=$(set); unset x y z; eval \"$s\"; "
+	                  "printf '[%s]' \"$x\" \"$y\" \"$z\""),
+	          "[1][a b][it's]");
+}
+
+TEST_F(OptionsTest, ALoneHyphenEndsTheOptionsAndTurnsOffXtraceAndVerbose) {
+	// bash and dash: `-` is not an operand. It ends the options and clears -x
+	// and -v, and the words after it are the positional parameters.
+	EXPECT_EQ(capture("set - a b; echo \"$# $1\""), "2 a\n");
+	EXPECT_EQ(capture("set -xv; set - a 2>/dev/null; echo \"$-\" $#"), " 1\n");
+	EXPECT_EQ(capture("set -- p q; set -; echo $#"), "2\n") << "alone, it keeps them";
+}
+
 TEST_F(OptionsTest, EveryLetterInTheOptionTableIsARowOfSetsSpec) {
 	// THE GUARD ON THE ONE THING kSet DUPLICATES. `set`'s rows name the option
 	// fields directly, so the letters live in builtins.cpp while the `-o` names and

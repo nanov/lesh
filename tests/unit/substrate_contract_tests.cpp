@@ -155,8 +155,30 @@ TEST(NumericParse, BlanksAreToleratedOnlyWhereTheSiteSaysSo) {
 	EXPECT_EQ(parsed(" 1 ", numeric_site::kill_pid_operand).value, 1);
 	EXPECT_EQ(parsed("\n1\n", numeric_site::kill_pid_operand).status,
 	          numeric_parse::not_a_number);
-	EXPECT_EQ(parsed(" 1 ", numeric_site::variable_as_number).status,
+	EXPECT_EQ(parsed(" 1 ", numeric_site::exit_status).status,
 	          numeric_parse::not_a_number);
+}
+
+TEST(NumericParse, AVariableReadAsANumberTakesBlanksAndCBases) {
+	// #273 B-8: `n=$(wc -l < f); echo $((n+1))` printed 1 on macOS, where wc pads
+	// its count. bash, dash and zsh read a variable's value as strtoimax(base 0)
+	// would: surrounding whitespace, a sign, then 0x hex, leading-0 octal or decimal.
+	EXPECT_EQ(parsed(" 5 ", numeric_site::variable_as_number).value, 5);
+	EXPECT_EQ(parsed("\t7\n", numeric_site::variable_as_number).value, 7);
+	EXPECT_EQ(parsed("       4", numeric_site::variable_as_number).value, 4);
+	EXPECT_EQ(parsed("0x10", numeric_site::variable_as_number).value, 16);
+	EXPECT_EQ(parsed("0X1f", numeric_site::variable_as_number).value, 31);
+	EXPECT_EQ(parsed("010", numeric_site::variable_as_number).value, 8);
+	EXPECT_EQ(parsed("-0x10", numeric_site::variable_as_number).value, -16);
+	EXPECT_EQ(parsed(" -010 ", numeric_site::variable_as_number).value, -8);
+	EXPECT_EQ(parsed("+4", numeric_site::variable_as_number).value, 4);
+	EXPECT_EQ(parsed("0", numeric_site::variable_as_number).value, 0);
+	// What is still not a number stays zero, lesh's policy for the site.
+	EXPECT_EQ(parsed("0x", numeric_site::variable_as_number).status, numeric_parse::not_a_number);
+	EXPECT_EQ(parsed("5 6", numeric_site::variable_as_number).status, numeric_parse::not_a_number);
+	EXPECT_EQ(parsed("0x 1", numeric_site::variable_as_number).status, numeric_parse::not_a_number);
+	// And the C bases belong to this site alone: `exit 0x10` is still refused.
+	EXPECT_EQ(parsed("010", numeric_site::exit_status).value, 10);
 }
 
 TEST(NumericParse, ASubstringOperandSaturatesAsAnArithmeticLiteralDoes) {

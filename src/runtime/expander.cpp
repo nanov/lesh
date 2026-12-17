@@ -670,8 +670,13 @@ std::string_view expander::unescape_backquotes(std::string_view code,
 // The same context, marked as the interior of a `${...}`. Named rather than
 // written out at each of the four argument sites, because forgetting it at one of
 // them is a difference nobody would see until a `}` came out with a backslash.
+//
+// A here-document body's rule that `"` is a byte stops at the brace: inside
+// `${u-"d"}` bash and dash read the quotes as they would in `"${u-"d"}"` (#273).
 expander::expand_context expander::brace_ctx(expand_context ctx) noexcept {
 	ctx.in_braces = true;
+	if (ctx.mode == lex_mode::here_doc_body)
+		ctx.mode = lex_mode::double_quote_interior;
 	return ctx;
 }
 
@@ -792,7 +797,9 @@ bool expander::lookup_parameter(std::string_view name, std::string_view& out) no
 		out = std::string_view(block, joined.size());
 		return true;
 	}
-	if (name[0] >= '1' && name[0] <= '9') {
+	// From `0`, because a leading zero is still a decimal index: `${01}` is `$1`,
+	// `${010}` the tenth and `${00}` `$0` in bash, dash and zsh (#273).
+	if (name[0] >= '0' && name[0] <= '9') {
 		// AN INDEX PAST THE END IS AN UNSET PARAMETER, so this site CLAMPS - and the
 		// clamp is not a compromise here, it is the right answer arrived at cheaply.
 		// INT64_MAX is past every $# there can be, so a value too large to represent
@@ -809,6 +816,10 @@ bool expander::lookup_parameter(std::string_view name, std::string_view& out) no
 			parse_integer(name, numeric_site::positional_parameter_index);
 		if (parsed.status == numeric_parse::not_a_number)
 			return _params.lookup(name, out);
+		if (parsed.value == 0) {
+			out = _params.script_name_value();
+			return true;
+		}
 		return _params.positional_at(static_cast<size_t>(parsed.value), out);
 	}
 	return _params.lookup(name, out);
@@ -1063,7 +1074,9 @@ void expander::each_argument(expand_context ctx, arena_array<std::string_view>& 
 		_saw_empty_at = true;
 		return;
 	}
-	const auto into_field = [this](std::string_view piece) { append(piece); };
+	// A value, so quoted it is DATA: `"${@#q}"*` must not let the parameter's own
+	// `*` wildcard beside the live one (#273 B-10).
+	const auto into_field = [this, ctx](std::string_view piece) { append_value(piece, ctx); };
 	const auto into_split = [&](std::string_view piece) {
 		if (has_pattern_characters(piece))
 			_field_globbable = true;
@@ -1081,7 +1094,7 @@ void expander::each_argument(expand_context ctx, arena_array<std::string_view>& 
 			each(arg, into_field);
 		} else if (!ctx.split) {
 			if (i > 1 && joiner != '\0')
-				append(std::string_view(&joiner, 1));
+				append_value(std::string_view(&joiner, 1), ctx);
 			each(arg, into_field);
 		} else {
 			if (i > 1)
@@ -1471,7 +1484,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 								continue;
 							if (i > first)
 								finish_field(out);   // one field each
-							append(arg);
+							append_value(arg, ctx);   // data: see each_argument
 						}
 					} else if (!ctx.split) {
 						// One value: `"$*"`, and also `x=$@` and `x="$@"`, which dash
@@ -1485,8 +1498,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							if (!argument(i, arg))
 								continue;
 							if (i > first && joiner != '\0')
-								append(std::string_view(&joiner, 1));
-							append(arg);
+								append_value(std::string_view(&joiner, 1), ctx);
+							append_value(arg, ctx);
 						}
 						_field_started = true;
 					} else {
@@ -1550,9 +1563,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					// 'backslashes/quotes in substitution of expansion' cases.
 					case param_op::use_default:
 						if (absent) {
-							expand_context arg = ctx;
+							expand_context arg = brace_ctx(ctx);
 							arg.substituted = true;
-							arg.in_braces = true;
 							const expansion_status inner = expand_text(p.argument, arg, out);
 							if (inner != expansion_status::ok)
 								status = inner;
@@ -1599,16 +1611,23 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							// cannot do is stop the command, so the flag is set here.
 							if (_assign != nullptr && !_assign->assign_parameter(p.name, d))
 								_fatal_error = true;
-							if (ctx.split) append_split(d, out); else append(d);
+							// The value like any other: glob-eligible unquoted, data quoted
+							// (#273) - `"${u=*x}"*` matched every file, `${u=*1}` none.
+							if (ctx.split) {
+								if (has_pattern_characters(d))
+									_field_globbable = true;
+								append_split(d, out);
+							} else {
+								append_value(d, ctx);
+							}
 							break;
 						}
 						goto substitute_value;
 
 					case param_op::use_alternate:
 						if (!absent) {
-							expand_context arg = ctx;
+							expand_context arg = brace_ctx(ctx);
 							arg.substituted = true;
-							arg.in_braces = true;
 							const expansion_status inner = expand_text(p.argument, arg, out);
 							if (inner != expansion_status::ok)
 								status = inner;
@@ -1780,13 +1799,17 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				// tilde expansion before field splitting, but the RESULT is not split
 				// (tilde-p.tst's 'result of tilde expansion is not subject to field
 				// splitting'), and a `*` in a home directory is not a pattern either.
+				//
+				// QUOTED, so a `*` in $HOME is data even in a case pattern or beside a
+				// live glob: bash and dash do not match `hxd` against `~` with
+				// HOME='h*d' (#273 B-10).
 				if (body == "~") {
-					append(_params.home_directory());
+					append_quoted(_params.home_directory(), ctx);
 					break;
 				}
 				std::string_view home;
 				if (_params.home_directory_of(body.substr(1), home))
-					append(home);
+					append_quoted(home, ctx);
 				else
 					// No such user. dash leaves the word alone at status zero rather
 					// than reporting anything, and POSIX leaves it unspecified.
@@ -1845,6 +1868,19 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 
 					case substitution_result::ok: {
 						std::string_view result{captured.data(), captured.size()};
+						// A NUL cannot live in a value that becomes a C string, and keeping
+						// it truncated `$(printf 'a\0b')` to `a` downstream. bash and dash
+						// drop the byte and keep the rest (#273 B-17), before the newline
+						// strip, so `a\n\0` loses its newline too. Compacted in place: the
+						// capture is this frame's own.
+						if (std::memchr(result.data(), '\0', result.size()) != nullptr) {
+							char* const bytes = captured.data();
+							size_t kept = 0;
+							for (size_t at = 0; at < result.size(); ++at)
+								if (bytes[at] != '\0')
+									bytes[kept++] = bytes[at];
+							result = std::string_view{bytes, kept};
+						}
 						// POSIX: trailing newlines are removed from the result.
 						while (!result.empty() && result.back() == '\n')
 							result.remove_suffix(1);

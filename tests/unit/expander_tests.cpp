@@ -406,6 +406,21 @@ TEST_F(ExpanderTest, AHereDocumentBodyKeepsItsQuotes) {
 	EXPECT_EQ(value("\\$ \\\\ \\\" \\z", value_context::here_document_body), "$ \\ \\\" \\z");
 }
 
+TEST_F(ExpanderTest, QuotesInsideABraceArgumentInAHereDocumentAreQuotes) {
+	// #273: the body's "`\"` is a byte" rule reached INTO `${u-"d"}`, which printed
+	// `"d"`. bash and dash read a brace argument there as they would inside double
+	// quotes: `d`, `'d'` kept, `\"q\"` as `"q"`.
+	params.vars["v"] = "val";
+	const auto body = value_context::here_document_body;
+	EXPECT_EQ(value("${u-\"d\"}", body), "d");
+	EXPECT_EQ(value("${u-'d'}", body), "'d'");
+	EXPECT_EQ(value("${u-\"$v\"}", body), "val");
+	EXPECT_EQ(value("${v+\"x y\"}", body), "x y");
+	EXPECT_EQ(value("${u:-\"a\\$b\"}", body), "a$b");
+	EXPECT_EQ(value("${u-\\\"q\\\"}", body), "\"q\"");
+	EXPECT_EQ(value("\"${u-d}\"", body), "\"d\"") << "the body's own quotes are still bytes";
+}
+
 TEST_F(ExpanderTest, AnUnquotedDollarAtInAValueJoinsRatherThanLosingEveryFieldButTheLast) {
 	// `x=$@` assigned `c` for `set a b c`: the branch produced a field list into an
 	// array the value path discards. dash joins on IFS, and so does `x="$@"`.
@@ -829,6 +844,17 @@ TEST_F(ExpanderTest, CommandSubstitutionStripsTrailingNewlines) {
 	EXPECT_EQ(expand("echo $(x)", &runner), (std::vector<std::string>{"echo", "out"}));
 }
 
+TEST_F(ExpanderTest, CommandSubstitutionDropsNulBytes) {
+	// #273 B-17: `x=$(printf 'a\0b')` kept the NUL, so ${#x} was 3 and every C
+	// string the value later became stopped at `a`. bash and dash drop it: `ab`.
+	FakeRunner runner;
+	runner.reply = std::string("a\0b\0\n", 5);
+	EXPECT_EQ(expand("echo $(x)", &runner), (std::vector<std::string>{"echo", "ab"}));
+	EXPECT_EQ(expand("echo \"$(x)\"", &runner), (std::vector<std::string>{"echo", "ab"}));
+	runner.reply = std::string("\0\0", 2);
+	EXPECT_EQ(expand("echo \"$(x)\"", &runner), (std::vector<std::string>{"echo", ""}));
+}
+
 TEST_F(ExpanderTest, CommandSubstitutionWithoutARunnerIsRefusedNotExecuted) {
 	// Completion's mode. Expanding `$(...)` merely to offer a suggestion would run
 	// arbitrary commands as a side effect of typing. With no runner supplied there
@@ -1175,6 +1201,16 @@ TEST_F(ExpanderTest, APositionalIndexTooLargeToBeOneIsUnsetRatherThanWrapped) {
 	// And an index that IS one still resolves.
 	EXPECT_EQ(expand("echo [${2}]"), (std::vector<std::string>{"echo", "[b]"}));
 	EXPECT_EQ(expand("echo [${4}]"), (std::vector<std::string>{"echo", "[]"}));
+}
+
+TEST_F(ExpanderTest, APositionalIndexWithLeadingZerosIsDecimal) {
+	// #273: `${01}` was empty. bash, dash and zsh read the digits as a decimal
+	// index - `${010}` is the tenth, not the eighth - and `${00}` is `$0`.
+	params.args = {"a", "b", "c", "d", "e", "f", "g", "h", "i", "j"};
+	EXPECT_EQ(expand("echo [${01}] [${002}] [${010}]"),
+	          (std::vector<std::string>{"echo", "[a]", "[b]", "[j]"}));
+	EXPECT_EQ(expand("echo [${00}]"),
+	          (std::vector<std::string>{"echo", "[lesh]"}));
 }
 
 // --- $'...' : the decoding, which is the EXPANDER's job (#75) ---------------

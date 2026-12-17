@@ -13,6 +13,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -490,10 +491,34 @@ TEST_F(BuiltinRegistryTest, KillWithNoPidOperandIsAUsageError) {
 	EXPECT_EQ(run("kill -s URG -- 2>/dev/null"), 2);
 }
 
+// #273: `times` was a stub that printed zeros - a stub that succeeds. It reports
+// the shell's and its children's user and system time now, in bash's spelling
+// (`0m0.056s`); dash prints six decimals and zsh two, all three POSIX's
+// `%dm%fs` shape.
+TEST_F(BuiltinRegistryTest, TimesReportsTheTimeActuallyUsed) {
+	// Burn some CPU of the shell's own, which is this process.
+	volatile uint64_t sink = 0;
+	for (uint64_t i = 0; i < 200'000'000 && sink != 1; ++i)
+		sink = sink + i * 7;
+	const std::string out = capture("times");
+	const auto field = std::string("[0-9]+m[0-9]+\\.[0-9]{3}s");
+	EXPECT_TRUE(std::regex_match(out, std::regex(field + " " + field + "\n" + field + " " +
+	                                             field + "\n")))
+		<< out;
+	EXPECT_NE(out.substr(0, out.find(' ')), "0m0.000s") << "the shell's own user time";
+}
+
 TEST_F(BuiltinRegistryTest, KillWithNoSignalAfterDashSSaysSo) {
 	// The old reading fell through to the `-NAME` form and reported `s: bad
 	// signal`, a diagnostic about a letter the user did not type.
 	EXPECT_EQ(run("kill -s 2>/dev/null"), 2);
+}
+
+TEST_F(BuiltinRegistryTest, KillRefusesAnEmptySignalName) {
+	// #273 B-14: `kill -s ''` was read as no `-s` at all and sent SIGTERM. bash,
+	// dash and zsh all refuse it. The pid names no process, so the old answer was
+	// ESRCH's 1 and the right one is the usage error's 2 - nothing is signalled.
+	EXPECT_EQ(run("kill -s '' 2147483646 2>/dev/null"), 2);
 }
 
 TEST_F(BuiltinRegistryTest, KillRefusesAnOperandThatIsNotAProcessId) {
