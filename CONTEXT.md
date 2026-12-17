@@ -1349,7 +1349,17 @@ module's constructor, a string as plain text) and returns one value;
 `lesh.prompt.set(main[, continuation])` hands both to the engine in one crossing
 (`lesh_prompt_set_surfaces`), which compiles them through the same builder a
 template reaches, without writing or parsing a template string. A string passed
-to `set` is a template, compiled once.
+to `set` is a template, compiled once. No value is a table (#284): a leaf
+(`P.path(s)`) is a number and an aggregate (`P.group`, `P(...)`) is a handle to
+records on **the scratch stack**, released by the `set` that reads them.
+
+**Scratch stack** _[lesh]_:
+One Lua array the builder APIs share (#284; the typed prompt is the first),
+made once and never replaced. A builder writes records to it and returns an
+integer handle carrying the record's position and a generation. The consumer
+resets the top to where its own records began (LIFO) and moves the generation
+on, so a handle used after its records were released raises instead of naming
+other records. A build belongs to one coroutine. ADR-0013 holds the contract.
 
 **`char` module** _[lesh]_:
 The built-in prompt module for the prompt character (#260): its normal text, or

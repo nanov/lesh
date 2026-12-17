@@ -365,7 +365,7 @@ later colour wins and attributes OR. Wherever a style is taken, a style string
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| compose | `lesh.prompt(seg, ...) -> prompt` | config; one table | raises for an argument that is not a segment or a string | available |
+| compose | `lesh.prompt(seg, ...) -> prompt` | config; no allocation once warm | raises for an argument that is not a segment or a string, for a value used after the `set` that consumed it, and for a build continued from another coroutine | available |
 | `set` | `lesh.prompt.set(main[, continuation]) -> true` or `nil, err` | config, one crossing | raises for a bad segment (unknown module, refused type) or template, and nothing applies; `nil, err` with no line editor | available |
 | `module` | `lesh.prompt.module(name, fn(ctx) -> string) -> constructor` | config to register; `fn` is prompt | raises for a bad name or a non-function. An error inside `fn` is reported once and the module renders empty. | available |
 | `path`, `git`, `status`, `duration`, `jobs`, `time`, `mode` | `P.path([style][, opts]) -> segment` | config | an unknown module raises at `set` | available |
@@ -373,7 +373,16 @@ later colour wins and attributes OR. Wherever a style is taken, a style string
 | `char` | `P.char([normal][, root][, style])`; `»` and `#` by default | config | raises for a text with a blank | available |
 | `literal` | `P.literal(text[, style])` | config | raises for empty text | available |
 | `text` | `P.text(text)`, or a bare string inside `P(...)` | config | raises for empty text | available |
-| `group` | `P.group(seg, ...)`: shown only when a module inside it renders | config | as compose | available |
+| `group` | `P.group(seg, ...)`: shown only when a module inside it renders | config | as compose; raises with no segments | available |
+| `space` | `P.space`, one blank (the string `" "`) | none | none | available |
+
+A segment or prompt value is a number, not a table. A module with no options
+(`P.path(s)`, `P.git(s)`, a Lua module's constructor) and a plain string never
+expire, so `local branch = P.git(s)` works in any number of sets. Every other
+value (`P.literal`, `P.char`, `P.env`, a module given options, `P.group`, `P(...)`)
+is valid until the `set` that consumes it. Using it after that raises `prompt
+value used after P.set; build it again`. A value built earlier and not passed
+to that `set` stays valid. ADR-0013 has the rules.
 
 `opts` is `{ type = string, prefix = string, postfix = string }`: the template
 language's slots (`P.path(nil, { type = "short" })` is `{path::short}`). A string
