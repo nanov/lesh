@@ -440,6 +440,11 @@ TEST_F(ArithmeticTest, NestingTooDeepFailsInsteadOfOverflowingTheStack) {
 	for (int i = 0; i < 100'000; ++i)
 		ternary += "0?1:";
 	deep(ternary + "1");
+	// `**` is right associative, so it recurses on its right operand too (#273).
+	std::string power;
+	for (int i = 0; i < 200'000; ++i)
+		power += "1**";
+	deep(power + "1");
 }
 
 TEST_F(ArithmeticTest, OrdinaryNestingIsWellInsideTheLimit) {

@@ -487,6 +487,11 @@ private:
 		const int64_t base = parse_unary();
 		if (!consume("**"))
 			return base;
+		// Right associative, so this recurses on its right operand: bounded like
+		// every other recursive production.
+		const nesting level{*this};
+		if (level.too_deep)
+			return 0;
 		return power(base, parse_power());
 	}
 
