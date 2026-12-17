@@ -482,12 +482,12 @@ private:
 	// the shape the ABI hands a module, and the C++ side uses the same one rather
 	// than a second.
 	//
-	// SHELL THREAD ONLY. `fill_prompt_facts` installs it and the tick path takes
+	// SHELL SIDE ONLY. `fill_prompt_facts` installs it and the tick path takes
 	// it away again; see `prompt_tick`.
 	static bool prompt_variable(const void* ctx, std::string_view name,
 	                            std::string_view& out);
 
-	// The three line-reading actions, ON THE LOOP THREAD.
+	// The three line-reading actions, RUN INSIDE THE LOOP'S DISPATCH.
 	//
 	// REGISTERED IN THE UI LAYER rather than in builtin_actions.cpp, and the
 	// reason is their userdata: each needs the session - the syntax layer for
@@ -931,7 +931,7 @@ bool session::prompt_variable(const void* ctx, std::string_view name, std::strin
 }
 
 void session::fill_prompt_facts() {
-	// ON THE SHELL THREAD, every one of them. This is the only place `shell_state`
+	// ON THE SHELL SIDE, every one of them. This is the only place `shell_state`
 	// is read for the prompt, and it runs inside ADR-0009's window - see
 	// `refresh_prompt`. The composer never reaches across the boundary itself
 	// (§6.10: "shell facts reach modules through the provider seam"); it is handed

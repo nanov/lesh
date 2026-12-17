@@ -24,6 +24,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <poll.h>
 #include <sstream>
@@ -1142,6 +1143,32 @@ TEST(UiLoopTimers, TheTimeoutIsTheMinimumDeadlineAndMinusOneWhenNothingWaits) {
 	const int timeout = loop.poll_timeout_ms();
 	EXPECT_GT(timeout, 0);
 	EXPECT_LE(timeout, 1001);
+}
+
+// AN INTERVAL PAST WHAT THE CLOCK CAN HOLD IS "NOT SOON", never "now" (the
+// ui review). `lesh_timer_start` takes any non-zero `uint64_t`; converted straight
+// into `milliseconds` - signed - `UINT64_MAX` read as -1 and the timer came due
+// on every turn, with a zero poll timeout: a spun core. A month's interval
+// overflowed the `int` the timeout is returned in. Both clamp instead.
+TEST(UiLoopTimers, AnIntervalPastTheClocksRangeNeitherFiresNowNorOverflowsTheTimeout) {
+	fake_tty tty;
+	event_loop loop{tty.fds(), pipe_options()};
+	registry& reg = context_of(loop.editor()).actions();
+	ASSERT_EQ(lesh_action_register(&reg, "tick", &counting_action, nullptr), LESH_OK);
+	loop.attach_registry(reg);
+	loop.enter_read();
+
+	for (const std::uint64_t interval :
+	     {std::numeric_limits<std::uint64_t>::max(), std::uint64_t{1} << 63,
+	      std::uint64_t{30} * 24 * 60 * 60 * 1000}) {
+		std::uint64_t id = 0;
+		ASSERT_EQ(lesh_timer_start(&reg, interval, "tick", &id), LESH_OK);
+		loop.turn(0);
+		EXPECT_EQ(loop.timer_dispatches(), 0u) << interval;
+		EXPECT_GT(loop.poll_timeout_ms(), 1000) << interval;
+		ASSERT_EQ(lesh_timer_stop(&reg, id), LESH_OK);
+		loop.turn(0);
+	}
 }
 
 TEST(UiLoopTimers, ZeroIntervalAndABadNameAreRefused) {

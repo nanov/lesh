@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <sys/stat.h>
 
 namespace {
@@ -217,6 +218,15 @@ TEST(UiPromptModules, PathOmitsWithoutAPwd) {
 // the two questions a constant expression cannot ask - what a variant does to a
 // path with no home in it, and what the module says to a spelling it does not
 // know.
+// AN INITIAL IS A CHARACTER, NOT A BYTE. The first byte of `Документы` is half
+// of `Д`, and a prompt that printed it alone handed the terminal invalid UTF-8.
+TEST(UiPromptModules, PathInitialsKeepAWholeMultibyteCharacter) {
+	prompt::state facts = quiet();
+	facts.pwd = "/home/u/\xD0\x94\xD0\xBE\xD0\xBA/\xE6\x96\x87\xE6\x9B\xB8/x";
+	EXPECT_EQ(run_module(prompt::kModulePath, "i", facts).bytes,
+	          "~/\xD0\x94/\xE6\x96\x87/x");
+}
+
 TEST(UiPromptModules, PathHasFiveVariantsAndRefusesAnySixth) {
 	prompt::state facts = quiet();
 	facts.pwd = "/home/u/private/github/lesh";
@@ -462,6 +472,35 @@ TEST(UiPromptEngine, RegistrationReplacesAndValidatesTheName) {
 // separately. This is the property the typed-module split exists for: the type
 // slot is interpreted where a user can be told about it, and the render path
 // never looks at a string again.
+// A WAKE TOO FAR TO COUNT TO IS "NOT SOON". `lesh_prompt_wake_in` takes any
+// `uint64_t`; added to the tick it wrapped below now, which the timer reads as
+// past due and re-arms at its 10 ms floor - a prompt redrawn a hundred times a
+// second for a module that asked never to be woken - and a wake past a tenth of
+// the range wrapped the tick-to-millisecond multiply the same way.
+std::int32_t sleepy_module(lesh_prompt_context* context, void* userdata) {
+	lesh_prompt_wake_in(context, *static_cast<const std::uint64_t*>(userdata));
+	lesh_prompt_write(context, "z", 1);
+	return LESH_PROMPT_READY;
+}
+
+TEST(UiPromptEngine, AWakeTooFarToCountToNeverArmsAFastTimer) {
+	for (const std::uint64_t ticks : {std::numeric_limits<std::uint64_t>::max(),
+	                                  std::numeric_limits<std::uint64_t>::max() / 10 + 1}) {
+		engine which;
+		std::uint64_t asked = ticks;
+		ASSERT_EQ(which.register_abi_module("sleepy", &sleepy_module, nullptr, &asked), LESH_OK);
+		which.clear(surface_id::left);
+		which.clear(surface_id::continuation);
+		ASSERT_TRUE(which.add_module(surface_id::left, "sleepy", ""));
+
+		prompt::state facts = quiet();
+		facts.tick = 1000;
+		which.render_full(facts);
+		EXPECT_GT(prompt::timer_interval_ms(which.next_wake(), facts.tick), 1000u * 1000u)
+			<< ticks;
+	}
+}
+
 TEST(UiPromptEngine, AModulesTypeSlotIsParsedOnceAndNotPerRender) {
 	engine which;
 	test_module probe{"probe", "p"};

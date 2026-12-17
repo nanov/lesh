@@ -290,9 +290,9 @@ public:
 	// what a foreground command expects to find. fish's `term_donate`, and the
 	// only cooked-mode call in leshper.
 	//
-	// `tcsetattr` retried on EINTR and on EIO, which is what a terminal gives
-	// after SIGHUP; fish redirects at that point and so does the caller here, by
-	// treating false as "the terminal is gone".
+	// `tcsetattr` retried on EINTR. Any other failure - EIO is what a terminal
+	// gives after SIGHUP - answers false; fish redirects at that point and so does
+	// the caller here, by treating false as "the terminal is gone".
 	bool leave_raw() noexcept;
 
 	// `tcsetpgrp(fd, getpgrp())` through `set_foreground_pgrp`. The read-entry
@@ -341,9 +341,9 @@ private:
 // never started an interactive read.
 void restore_terminal_for_exit() noexcept;
 
-// Forgets the armed terminal. The loop calls it when it gives the terminal up
-// for good, so a later `_exit` does not write escape bytes to a descriptor that
-// now means something else.
+// Forgets the armed terminal, so a later exit does not write escape bytes to a
+// descriptor that now means something else. Only the tests call it today: the
+// shell keeps the restore armed until the process ends.
 void disarm_exit_restore() noexcept;
 
 // The fatal-signal half of #98 decision 5: SIGSEGV, SIGBUS, SIGILL, SIGFPE and

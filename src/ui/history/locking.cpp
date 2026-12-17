@@ -203,10 +203,6 @@ void set_data_directory_remote(bool remote) noexcept {
 	g_data_dir_remote.store(remote, std::memory_order_relaxed);
 }
 
-bool data_directory_remote() noexcept {
-	return g_data_dir_remote.load(std::memory_order_relaxed);
-}
-
 // ---------------------------------------------------------------------------
 // The test seam
 // ---------------------------------------------------------------------------
