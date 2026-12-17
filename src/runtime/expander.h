@@ -252,6 +252,9 @@ enum class expansion_status {
 	expansion_error,
 };
 
+// The operator of a `${...}` form; defined beside the parser in expander.cpp.
+enum class param_op;
+
 class expander {
 public:
 	// `vars` is optional and separate from `params`, because arithmetic ASSIGNS
@@ -519,10 +522,28 @@ private:
 	static constexpr int kMaxExpansionDepth = 256;
 	int _depth = 0;
 
-	// `elements` and `is_array` are set when the name holds an Array (#283);
-	// `out` is then empty.
-	bool lookup_parameter(std::string_view name, std::string_view& out,
-	                      array_view& elements, bool& is_array) noexcept;
+	// `is_array` is set when the name holds an Array (#283); `out` is then
+	// empty, and the caller reads the elements on its out-of-line path.
+	[[gnu::always_inline]] bool lookup_parameter(std::string_view name, std::string_view& out,
+	                                             bool& is_array) noexcept;
+	// What an Array or a subscripted parameter leaves for the scalar path:
+	// see expand_array_parameter.
+	struct array_step {
+		std::string_view value;
+		std::string_view name;
+		expansion_status status = expansion_status::ok;
+		uint32_t resume = 0;  // where lexing goes on after an unbraced subscript, or 0
+		param_op op;
+		bool handled = false;
+		bool no_content = false;
+		bool found = false;
+	};
+	// `end` is where the parameter's segment ends in `text`, which an unbraced
+	// `$f[...]` or `$#f` reads past.
+	[[nodiscard, gnu::noinline]] array_step expand_array_parameter(
+		std::string_view name, param_op op, bool colon, std::string_view argument,
+		std::string_view subscripts, std::string_view text, size_t end, std::string_view body,
+		expand_context ctx, arena_array<std::string_view>& out) noexcept;
 	// Elements [first, last) of an Array, laid out as the context asks (#283):
 	// `as_fields` is the `[@]` reading, a field each inside double quotes, and
 	// otherwise they are joined by IFS's first character wherever one value is
@@ -551,6 +572,16 @@ private:
 		parameter_value v;
 		return _params.lookup_value(name, v) && v.is_array;
 	}
+	// What an unbraced `$name` takes from the text after it: `resume` is where
+	// lexing goes on, zero when it takes nothing; `counted` is the name `$#name`
+	// counts, empty when what it took is a subscript, `text[end, resume)`.
+	struct unbraced_tail {
+		std::string_view counted;
+		uint32_t resume = 0;
+	};
+	[[nodiscard, gnu::noinline]] unbraced_tail take_unbraced_tail(std::string_view text, size_t end,
+	                                                              std::string_view name,
+	                                                              bool double_quoted) const noexcept;
 	// One word's expansion after brace expansion has made it: the split, the
 	// glob and the field list (#283 factored it out of expand_word).
 	[[nodiscard]] expansion_status expand_one(std::string_view text, expand_context ctx,
