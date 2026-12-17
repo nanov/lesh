@@ -17,6 +17,7 @@
 #include <string_view>
 #include <tuple>
 
+#include <climits>
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/resource.h>
@@ -1392,6 +1393,56 @@ TEST_F(ExecutorTest, AFunctionOUTLIVESTheExecutorThatDefinedIt) {
 	// the NEXT - which found nothing at all while the table was the executor's.
 	EXPECT_EQ(run("f() { echo hi; }"), 0);
 	EXPECT_EQ(capture("f"), "hi\n");
+}
+
+// #269: zsh's FUNCNEST. A function that recurses without end took the shell down
+// with SIGSEGV at the guard page; zsh 5.9 says `f: maximum nested function level
+// reached; increase FUNCNEST?` and a non-interactive zsh exits 1.
+TEST_F(ExecutorTest, FunctionNestingStopsAtFuncnestWithZshsDiagnostic) {
+	const std::string err = scratch.file("funcnest_err.txt");
+	EXPECT_EQ(run("FUNCNEST=5; n=0; f() { n=$((n+1)); f; echo never; }; f 2>" + err +
+	              "; echo after"),
+	          1)
+		<< "a non-interactive shell exits, as zsh's does";
+	std::string_view n;
+	ASSERT_TRUE(state.lookup("n", n));
+	EXPECT_EQ(n, "5") << "FUNCNEST levels run, and the next call is refused";
+	std::ifstream in{err};
+	const std::string said{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+	EXPECT_NE(said.find("f: maximum nested function level reached; increase FUNCNEST?"),
+	          std::string::npos)
+		<< said;
+}
+
+TEST_F(ExecutorTest, FunctionNestingDefaultsToZshs500) {
+	EXPECT_EQ(state.function_nest_limit(), 500);
+	EXPECT_EQ(run("n=0; f() { n=$((n+1)); f; }; f 2>/dev/null"), 1);
+	std::string_view n;
+	ASSERT_TRUE(state.lookup("n", n));
+	EXPECT_EQ(n, "500");
+}
+
+TEST_F(ExecutorTest, FuncnestIsReadWhenItIsAssignedOrUnset) {
+	EXPECT_EQ(run("FUNCNEST=7"), 0);
+	EXPECT_EQ(state.function_nest_limit(), 7);
+	EXPECT_EQ(run("FUNCNEST=-1"), 0);
+	EXPECT_EQ(state.function_nest_limit(), INT_MAX) << "negative is no limit, as in zsh";
+	EXPECT_EQ(run("FUNCNEST=lots"), 0);
+	EXPECT_EQ(state.function_nest_limit(), 500) << "not a number is the default";
+	EXPECT_EQ(run("FUNCNEST=9; unset FUNCNEST"), 0);
+	EXPECT_EQ(state.function_nest_limit(), 500);
+	EXPECT_EQ(run("FUNCNEST=2 true"), 0);
+	EXPECT_EQ(state.function_nest_limit(), 500) << "a prefix assignment ends with its command";
+}
+
+TEST_F(ExecutorTest, FunctionNestingCountsAcrossSubshells) {
+	// The depth is the process's and a subshell inherits it, so recursion through
+	// `$( )` stops at the limit rather than forking until fork fails. zsh prints
+	// `[[[]]]` for this at FUNCNEST=3. Kept two forks deep: an ASan fork is costly
+	// for the kernel, see CLAUDE.md.
+	EXPECT_EQ(capture("FUNCNEST=3; f() { x=$(f 2>/dev/null); echo \"[$x]\"; }; f"), "[[[]]]\n");
+	EXPECT_EQ(capture("FUNCNEST=3; f() { (f 2>/dev/null); echo \"lvl $?\"; }; f"),
+	          "lvl 1\nlvl 0\nlvl 0\n");
 }
 
 TEST_F(ExecutorTest, ARedefinitionReplacesTheBody) {

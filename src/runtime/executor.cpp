@@ -1876,9 +1876,18 @@ bool tree_walking_executor::try_run_function(const tree&, arena_array<char*>& ar
 	const shell_state::function_definition target = *found;
 	const shell_state::command_origin caller = _state.command_origin_now();
 
-	if (_function_depth >= kMaxFunctionDepth) {
-		report("%s: recursion too deep", argv[0]);
+	// zsh's FUNCNEST (#269), and zsh's words. The depth is this PROCESS's, and a
+	// subshell is a fork that inherits it, so `f() { x=$(f); }` stops at the limit
+	// too instead of forking until fork fails - which is what zsh does.
+	//
+	// A non-interactive shell EXITS, as zsh's does: returning 1 and carrying on
+	// let `f() { f; f; }` make 2^500 calls. An interactive one fails the call and
+	// goes on to the next command.
+	if (_function_depth >= _state.function_nest_limit()) {
+		report("%s: maximum nested function level reached; increase FUNCNEST?", argv[0]);
 		status = 1;
+		if (!_state.interactive())
+			_exit_requested = true;
 		return true;
 	}
 
