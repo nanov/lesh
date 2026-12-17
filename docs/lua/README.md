@@ -11,7 +11,8 @@ in [reference.md](reference.md). The decisions behind both pages are in
 [ADR-0013](../adr/0013-lua-api-guide.md), and the runtime itself in
 [ADR-0012](../adr/0012-init-lua-and-the-luajit-runtime.md).
 
-**Status.** Today `lesh.cmd`, `lesh.var`, `lesh.env`, `lesh.opt` and
+**Status.** Today `lesh.cmd`, `lesh.var`, `lesh.env`, `lesh.opt`,
+`lesh.alias`, their table forms, `lesh.api`'s shell-state functions and
 `lesh.version` exist. Everything else on these pages is planned, and the
 reference names the ticket for each.
 
@@ -71,7 +72,7 @@ local job, err = lesh.job({ "git", "fetch" }, { timeout_ms = 5000 })
 if not job then print("fetch: " .. err) end
 ```
 
-**An unknown option or setting name warns, and loading continues** (from #276).
+**An unknown option or setting name warns, and loading continues.**
 The statement is skipped and the rest of the file runs, so one init.lua works on
 an older lesh that lacks a newer option:
 
@@ -79,8 +80,8 @@ an older lesh that lacks a newer option:
 lesh: init.lua:9: unknown option 'noclober' (did you mean 'noclobber'?)
 ```
 
-Until #276 lands, an unknown option name raises like a type error. A wrong type
-always raises.
+A wrong type always raises, and in a table form it raises before any entry
+applies.
 
 **A hook that errors is reported once.** Later errors from the same handler are
 counted, not printed, and the handler stays subscribed. A failing handler never
@@ -106,8 +107,10 @@ lesh.opt{ noclobber = true, pipefail = true }     -- also one crossing
 ```
 
 Prefer the table form when you set several values. Prefer `lesh.alias{}` to
-`lesh.cmd("alias ...")`: `lesh.cmd` runs its text through the shell parser,
-which is most of what a large Lua config spends today.
+`lesh.cmd("alias ...")`: `lesh.cmd` runs its text through the shell parser.
+With table forms, a 1,800-line config adds about 0.55 ms to an interactive
+start, against 1.55 ms for the same settings in `.leshrc`
+(`tools/lua_vs_rc_bench.py`, #276).
 
 **Nothing subscribed costs nothing.** The shell checks a flag before it builds
 an event for `precmd`, `preexec`, `chpwd` or `exit`, and enters Lua only when a
@@ -199,7 +202,7 @@ if lesh.version.api >= 2 then
 end
 lesh.cmd("bind '<C-u>' kill_line")
 
--- #276: table forms and aliases -----------------------------------------
+-- table forms and aliases (#276) -----------------------------------------
 lesh.opt{ noclobber = true, pipefail = true }
 lesh.env{ EDITOR = "nvim", PAGER = "less -R" }
 lesh.alias{

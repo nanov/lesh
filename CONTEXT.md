@@ -1210,7 +1210,22 @@ A `lesh.<name>` submodule built the first time a script reads it, through the
 **`lesh.var` / `lesh.env`** _[lesh]_:
 `lesh.var` is every shell variable; writing one is `NAME=value` and leaves its
 export flag alone. `lesh.env` is the environment: it reads only exported
-names, and writing one is `export NAME=value`. Nil unsets either.
+names, and writing one is `export NAME=value`. Nil or `false` unsets either.
+Each has a table form, `lesh.var{ NAME = value, ... }`, that is one
+**crossing** (#276), as do `lesh.opt{}` and `lesh.alias{}`, which writes the
+alias table without the parser.
+
+**Shell-state verb** _[lesh]_:
+A C ABI verb over the shell's own tables (`src/runtime/abi.h`, #276):
+`lesh_option_*`, `lesh_var_*`, `lesh_env_*`, `lesh_alias_*`, `lesh_report`. The
+setters are batches: parallel arrays of names and values, a count, and one
+status per entry, so a table form is one call. Strings cross as borrowed
+(pointer, length) views and are copied once, into the entry that keeps them.
+
+**Origin** _[lesh]_:
+The file:line of the Lua statement that last wrote a variable, alias or option
+(#276), kept on the entry for introspection (#277). The file name is interned
+once per shell. A shell write leaves an origin alone.
 
 **Cost class** _[lesh]_:
 How often lesh calls a Lua function, or how often it is meant to be called, and
@@ -1222,16 +1237,18 @@ borrowed view). The last three allocate nothing on lesh's side once warm. Every 
 `docs/lua/reference.md` names one.
 
 **Crossing** _[lesh]_:
-One transition from Lua into lesh's native code: an FFI call or a
-`lua_CFunction`. With the JIT off, crossings are the cost a config pays, so every
+One transition from Lua into lesh's native code, a `lua_CFunction` call; each
+one reaches exactly one verb, and `lesh::runtime::abi_crossings()` counts them.
+With the JIT off, crossings are the cost a config pays, so every
 setter's table form (`lesh.opt{...}`) is one crossing for the whole table.
 _Avoid_: "call" when the question is how many times Lua reached the shell; a Lua
 function calling another Lua function is not a crossing.
 
 **`lesh.api` / `lesh.*`** _[lesh]_:
 The two layers of the Lua surface (ADR-0013), Neovim's `vim.api` and `vim.*`.
-`lesh.api` binds the C ABI one function per verb, `lesh_` dropped, through the
-FFI function table, with the ABI's 0-based offsets; it only grows. `lesh.*` is
+`lesh.api` binds the C ABI one function per verb, `lesh_` dropped, as thin
+`lua_CFunction`s (measured faster than FFI calls with the JIT off, #276), with
+the ABI's 0-based offsets; it only grows. `lesh.*` is
 the ergonomic layer written in Lua on top of it: tables, 1-based indices, table
 forms, warnings and provenance, versioned by `lesh.version.api`.
 _Avoid_: "the binding" for `lesh.*` alone; the **binding** is both layers.

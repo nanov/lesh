@@ -30,7 +30,8 @@ are flat C: opaque handles, one `int32_t` status space, copy-in and copy-out,
 lists as a pointer and a count, additive growth only. #259 decided that Lua
 reaches them as a table of function pointers cast through the FFI, not `ffi.C`,
 because the release binary exports 26 of the ~95 `lesh_*` symbols (facts doc
-§1.1). Neovim splits its Lua surface the same way: `vim.api.nvim_*` is the thin,
+§1.1). (#276 measured that table against `lua_CFunction`s and chose the
+latter; see "Two layers".) Neovim splits its Lua surface the same way: `vim.api.nvim_*` is the thin,
 stable binding and `vim.*` is the convenient layer written over it.
 
 **Rex.** Rex is a terminal multiplexer whose Lua API was reviewed for this
@@ -70,15 +71,17 @@ crossing, whatever its size. Types are checked in Lua before the crossing, so a
 wrong type raises with nothing applied. Unknown names are reported per entry by
 the crossing and the known ones apply.
 
-The reason is the interpreter. With `jit.off()`, LuaJIT runs FFI calls through
-the interpreter's generic call path, which is slower per call than a JIT-compiled
-call and is the reason a 1,800-line config must not make 1,800 of them. #276
-measures the cost with a counter test.
+The reason is the interpreter. With `jit.off()`, every call from Lua into C
+goes through the interpreter's call path and the work around it (argument
+checks, the metamethod that reached it), which is the reason a 1,800-line config
+must not make 1,800 of them. #276 asserts it with a counter test: every
+shell-state verb increments `lesh::runtime::abi_crossings()`, and each table form
+moves it by exactly one.
 
 ### Two layers
 
-- **`lesh.api.*`** is a 1:1 binding over the C ABI through the FFI function
-  table. Each function is named after the verb with the `lesh_` prefix dropped
+- **`lesh.api.*`** is a 1:1 binding over the C ABI, one thin `lua_CFunction` per
+  verb (amended by #276, see below). Each function is named after the verb with the `lesh_` prefix dropped
   (`lesh_buffer_read` is `lesh.api.buffer_read`), takes the verb's arguments in
   the verb's order, and uses its units: 0-based byte offsets. It is stable for as
   long as the verb is, which by the ABI's additive rule is for ever.
@@ -93,9 +96,39 @@ measures the cost with a counter test.
 
 A capability that has no ABI verb gets one, added under the ABI's additive rule,
 before it gets a `lesh.*` function. Nothing in `lesh.*` reaches C++ by another
-door. The five bindings #258 shipped are `lua_CFunction`s over `shell_state` and
-predate this rule. They keep working, and #276 moves them onto `lesh.api` once
-the shell-state verbs exist.
+door. The five bindings #258 shipped were `lua_CFunction`s over `shell_state`
+and predated this rule. #276 moved `lesh.var`, `lesh.env` and `lesh.opt` onto
+`lesh.api` over the shell-state verbs (`src/runtime/abi.h`). `lesh.cmd` stays a
+`lua_CFunction` of its own: it runs shell code through the executor, which no
+shell-state verb reaches.
+
+**The mechanism is `lua_CFunction`, measured (#276, amending the FFI function
+table #259 had planned).** We ship with the JIT off (ADR-0006), and with the JIT
+off LuaJIT runs an FFI call through the interpreter's generic C-call path. #276
+measured both mechanisms on the release build, in a state set up as the shell
+sets it up (`luaL_openlibs`, `jit.off`), arm64 macOS, calling the same verb
+either way:
+
+| Call | FFI, `ffi.cast` function table | `lua_CFunction` |
+|---|---|---|
+| `option_get`, JIT off | 75-88 ns | 10 ns |
+| 100-entry `alias_set`, JIT off | 10.5 µs | 2.9 µs |
+| `option_get`, JIT on | 1.6 ns | 9 ns |
+| 100-entry `alias_set`, JIT on | 2.0 µs | 2.9 µs |
+
+Neither allocated on the Lua heap per call. The FFI wins only with the JIT
+on, which lesh does not ship, so `lesh.api` is `lua_CFunction`s. Strings still
+cross as borrowed `(pointer, length)` views: `lua_tolstring` returns the Lua
+string's own bytes, and the verb copies each one once, into its final storage.
+The two-layer rule is unchanged; only the mechanism moved. A `lua_CFunction`
+also needs no symbol export, so the `ffi.C` problem (facts doc §1.1) does not
+arise.
+
+**`lesh.*` is bytecode in the binary.** `src/lua/prelude.lua` is compiled at
+build time by a host tool linked against the same `libluajit.a`, and loaded on
+the first touch of `lesh.opt`, `lesh.var`, `lesh.env`, `lesh.alias` or
+`lesh.api`. Parsing the source on every start cost ~0.14 ms; loading the
+bytecode is below the start-time noise.
 
 ### Cost classes
 
@@ -248,6 +281,11 @@ that does loses the Ctrl-C deadline check, because compiled traces skip hooks
   older lesh would stop at the first option the older one lacks.
 - **`ffi.C` as the ABI's door.** It depends on the dynamic symbol table, which
   ThinLTO and static linking empty (facts doc §1.1; #259).
+- **FFI calls through a function-pointer table as `lesh.api`'s mechanism**
+  (#276). It avoids `ffi.C`, but with the JIT off each call takes the
+  interpreter's generic C-call path: 7-8 times slower than a `lua_CFunction` for
+  a small verb and 3.6 times for a 100-entry batch (the table under "Two
+  layers"). It would win only with the JIT on.
 - **Sandboxing `io.popen` and `os.execute`** (Rex does). A shell runs arbitrary
   commands by design, and init.lua is the user's own file. A sandbox would block
   nothing the user cannot already type at the prompt.
