@@ -23,6 +23,7 @@
 #include "leshper/keymap.h"
 #include "leshper/event.h"
 #include "leshper/state.h"
+#include "lua/callbacks.h"
 #include "lua/locations.h"
 #include "lua/runtime.h"
 #include "runtime/executor.h"
@@ -32,6 +33,8 @@
 #include "syntax/lexer.h"
 #include "syntax/parser.h"
 #include "ui/editor_host.h"
+#include "ui/prompt/abi.h"
+#include "ui/prompt/prompt.h"
 #include "ui/history_search.h"
 #include "ui/loop.h"
 #include "ui/reactors.h"
@@ -878,6 +881,49 @@ int main() {
 					(void)leshper::step(s, leshper::key_event::of(k.key));
 				}));
 			std::printf("  %-40s %12.1f ns\n", k.name, best);
+		}
+		::rmdir(dir.c_str());
+	}
+
+	// A PROMPT RENDER, WITH AND WITHOUT A LUA MODULE (#260). `render_full` on a
+	// warm engine: the same typed prompt, once with the built-in `path` and once
+	// with a Lua module returning a constant beside it. The difference is a Lua
+	// module's per-prompt cost - the trampoline, the context refresh, the pcall
+	// and the write - once per render, the memo keeping it at one call.
+	std::printf("\nprompt render (render_full, warm)\n");
+	{
+		buffer_pool pool{BUFFER_POOL_SIZE};
+		runtime::shell_state state;
+		runtime::tree_walking_executor exec{pool, state};
+		char scratch[] = "/tmp/lesh-bench-XXXXXX";
+		const std::string dir = ::mkdtemp(scratch) != nullptr ? scratch : "/tmp";
+		lua::runtime lua{state, exec, lua::locations{dir + "/config", dir + "/cache"}};
+		leshper::state s;
+		ui::prompt::engine engine;
+		static constexpr lua::prompt_abi kVerbs{
+			&lesh_prompt_module_register, &lesh_prompt_write, &lesh_prompt_arg,
+			&lesh_prompt_last_status, &lesh_prompt_set_surfaces,
+		};
+		leshper::context_of(s).actions().host_prompt = &engine;
+		lua.attach_editor(&leshper::context_of(s).actions(), nullptr);
+		lua.attach_prompt(&kVerbs);
+		(void)lua.run_string("lesh.prompt.module('tag', function(ctx) return 'tag' end)", "bench");
+		ui::prompt::state facts;
+		facts.pwd = "/home/u/src";
+		facts.home = "/home/u";
+		const struct { const char* name; const char* code; } prompts[] = {
+			{"path, char", "local P = lesh.prompt\n"
+			               "P.set(P(P.path('cyan.bold'), ' ', P.char('>', '#', 'blue'), ' '))"},
+			{"path, char and a Lua module", "local P = lesh.prompt\n"
+			               "P.set(P(P.path('cyan.bold'), ' ', P.tag('magenta'), ' ',\n"
+			               "        P.char('>', '#', 'blue'), ' '))"},
+		};
+		for (const auto& p : prompts) {
+			(void)lua.run_string(p.code, "bench");
+			double best = 1e18;
+			for (int round = 0; round < 7; ++round)
+				best = std::min(best, time_ns(200000, [&] { engine.render_full(facts); }));
+			std::printf("  %-40s %12.1f ns\n", p.name, best);
 		}
 		::rmdir(dir.c_str());
 	}

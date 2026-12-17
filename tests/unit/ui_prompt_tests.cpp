@@ -431,7 +431,7 @@ TEST(UiPromptEngine, RegistersTheBuiltInsAndListsThemSorted) {
 
 	std::vector<std::string> names;
 	which.module_names(names);
-	const std::vector<std::string> expected{"duration", "env",    "jobs", "mode",
+	const std::vector<std::string> expected{"char", "duration", "env",    "jobs", "mode",
 	                                        "path",     "status", "time"};
 	EXPECT_EQ(names, expected);
 

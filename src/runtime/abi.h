@@ -37,7 +37,9 @@
  * `capacity` is 0.
  *
  * THREADING: the loop thread, and never re-entrantly from inside a shell
- * command a verb is running - none of these runs one. */
+ * command a verb is running - none of these runs one. The hook and builtin
+ * verbs (#260) register callbacks that the shell CALLS: a hook at its event
+ * site, a builtin from the command search. Registering is config time. */
 
 #include "substrate/abi_status.h"
 
@@ -114,6 +116,80 @@ int32_t lesh_alias_get(lesh_shell* shell, const char* name, size_t name_len, cha
 int32_t lesh_alias_set(lesh_shell* shell, const char* const* names, const size_t* name_lens,
                        const char* const* values, const size_t* value_lens, size_t count,
                        const lesh_origin* origin, int32_t* status);
+
+/* --- hooks (#260) --------------------------------------------------------- */
+
+/* The events, zsh's names. Numbered for the verbs; `lesh_hook_event_id` and
+ * `lesh_hook_event_name` translate. New events arrive as new numbers. */
+#define LESH_HOOK_PREEXEC 0u /* an accepted line is about to run */
+#define LESH_HOOK_PRECMD 1u  /* before a prompt, after the line ran */
+#define LESH_HOOK_CHPWD 2u   /* the working directory changed */
+#define LESH_HOOK_EXIT 3u    /* the shell is about to tear down */
+
+/* One event, BORROWED: every pointer is valid during the call only. Only the
+ * fields the event names are set; the rest are zero.
+ *   preexec  `line`, `line_len`: the line as accepted
+ *   precmd   `status`: `$?`; `duration_ms`: how long the line ran
+ *   chpwd    `old_dir`, `new_dir`: the logical `$PWD` before and after
+ *   exit     `status`: what the shell is about to exit with
+ * Frozen at birth, as every struct on this boundary: a new field is a new
+ * verb's struct, never an appended one. */
+typedef struct lesh_hook_event {
+	uint32_t event;
+	int32_t status;
+	uint64_t duration_ms;
+	const char* line;
+	size_t line_len;
+	const char* old_dir;
+	size_t old_dir_len;
+	const char* new_dir;
+	size_t new_dir_len;
+} lesh_hook_event;
+
+/* A subscriber. It runs on the command lane - the execution fiber, or the
+ * host's stack before and after the loop - where waiting is allowed. */
+typedef void (*lesh_hook_fn)(lesh_shell* shell, const lesh_hook_event* event, void* userdata);
+
+/* Subscribes `fn` to `event`; `*id_out` is the handle `lesh_hook_remove`
+ * takes. Subscribers run in the order they subscribed. LESH_ERR_NOTFOUND for
+ * an event this shell does not have; LESH_ERR_INVAL for a null `fn` or
+ * `id_out`. A subscriber may subscribe or remove others, and itself, while it
+ * runs: a removed one is not called again, an added one from the next event. */
+int32_t lesh_hook_add(lesh_shell* shell, uint32_t event, lesh_hook_fn fn, void* userdata,
+                      uint64_t* id_out);
+
+/* Unsubscribes. LESH_ERR_NOTFOUND for an id that is not subscribed (twice is
+ * not an error the caller must avoid; it is told). */
+int32_t lesh_hook_remove(lesh_shell* shell, uint64_t id);
+
+/* `name` to its event number; LESH_ERR_NOTFOUND for an unknown name. */
+int32_t lesh_hook_event_id(const char* name, size_t name_len, uint32_t* event_out);
+
+/* The `index`th event's name (0-based); LESH_ERR_NOTFOUND past the last. For
+ * did-you-mean. */
+int32_t lesh_hook_event_name(size_t index, char* out, size_t capacity, size_t* length_out);
+
+/* --- builtins (#260) ------------------------------------------------------ */
+
+/* A builtin's body. `argv` is NULL-terminated and `argv[0]` is the name it was
+ * called by, so one function may serve several names. It writes to file
+ * descriptors 1 and 2 (or stdio's stdout and stderr, which the shell flushes
+ * after it), so its output follows every redirection, pipeline and `$( )`.
+ * The return value is the exit status. */
+typedef int32_t (*lesh_builtin_fn)(lesh_shell* shell, char** argv, void* userdata);
+
+/* Adds a builtin to the extension table `set -o leshnici` makes visible,
+ * BESIDE the shipped ones: a name the shipped set already has is replaced, and
+ * so is one this verb registered before. LESH_ERR_REFUSED for a core builtin's
+ * name (`cd`, `set`, ...), which nothing replaces; LESH_ERR_INVAL for a null
+ * `fn` or a name that cannot be a command word (empty, or holding `/`, `=`, a
+ * blank, a quote, `$`, a backquote, a backslash or one of `|&;<>()`). */
+int32_t lesh_builtin_register(lesh_shell* shell, const char* name, size_t name_len,
+                              lesh_builtin_fn fn, void* userdata);
+
+/* Removes a builtin this verb registered; a shipped one it replaced comes
+ * back. LESH_ERR_NOTFOUND when the name was not registered here. */
+int32_t lesh_builtin_unregister(lesh_shell* shell, const char* name, size_t name_len);
 
 /* --- diagnostics ---------------------------------------------------------- */
 

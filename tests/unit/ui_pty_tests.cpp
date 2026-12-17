@@ -5089,3 +5089,109 @@ TEST(UiPtyExecution, BufChangedSaysWhetherTheLineMovedDuringTheRunInBothModes) {
 		EXPECT_EQ(shell.count_of("[C]"), 0u) << mode_name(execution);
 	}
 }
+
+// --- #260: hooks, Lua builtins and a typed prompt, over a pty ---------------------
+//
+// Each event fires from the session, on the command lane - the execution fiber
+// by default, the host's stack inline - so each is proven once per mode.
+
+constexpr const char* kHookInit =
+	"lesh.var.PS1 = 'lesh-test>'\n"
+	"local function say(s) io.write(s, '\\n'); io.flush() end\n"
+	"lesh.on('preexec', function(e) say('PRE[' .. e.line .. ']') end)\n"
+	"lesh.on('precmd', function(e) say('POST[' .. e.status .. ']') end)\n"
+	"lesh.on('chpwd', function(e) say('CD[' .. e.old .. '>' .. e.new .. ']') end)\n"
+	"lesh.on('exit', function(e) say('BYE[' .. e.status .. ']') end)\n"
+	"lesh.on('precmd', function() lesh.var.RAN = lesh.run{'printf', 'r%s', 'un'}.stdout end)\n";
+
+TEST(UiPtyExecution, EveryLuaHookFiresFromTheSessionInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{""};
+		home.write_config("init.lua", kHookInit);
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		// precmd before the first prompt, as zsh runs it.
+		EXPECT_TRUE(shell.wait_for("POST[0]")) << mode_name(execution) << ": saw: " << shell.seen();
+
+		shell.type("(exit 3)\r");
+		EXPECT_TRUE(shell.wait_for("PRE[(exit 3)]")) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("POST[3]")) << mode_name(execution) << ": saw: " << shell.seen();
+
+		shell.type("cd / && cd /tmp\r");
+		EXPECT_TRUE(shell.wait_for(">/tmp]")) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of("CD["), 1u) << mode_name(execution) << ": one change per line";
+
+		// lesh.run in a hook blocks the lane and answers.
+		shell.type("echo \"got-$RAN\"\r");
+		EXPECT_TRUE(shell.wait_for("got-run")) << mode_name(execution) << ": saw: " << shell.seen();
+
+		shell.type("exit 5\r");
+		EXPECT_TRUE(shell.wait_for("BYE[5]")) << mode_name(execution) << ": saw: " << shell.seen();
+		const std::optional<int> status = shell.reap();
+		ASSERT_TRUE(status.has_value()) << mode_name(execution);
+		EXPECT_TRUE(WIFEXITED(*status) && WEXITSTATUS(*status) == 5) << mode_name(execution);
+	}
+}
+
+TEST(UiPtyExecution, ZshStyleHookFunctionsRunInBothModes) {
+	const std::string rc = std::string{kRc}
+	                       + "precmd() { echo \"FNPOST-$?\"; }\n"
+	                         "preexec() { echo \"FNPRE-$1\"; }\n"
+	                         "chpwd() { echo \"FNCD-$PWD\"; }\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+
+		shell.type("cd /; (exit 4)\r");
+		EXPECT_TRUE(shell.wait_for("FNPRE-cd /; (exit 4)"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("FNCD-/")) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("FNPOST-4")) << mode_name(execution) << ": saw: " << shell.seen();
+		// The hook functions leave `$?` as the line left it.
+		shell.type("echo \"status-$?\"\r");
+		EXPECT_TRUE(shell.wait_for("status-4")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, ALuaBuiltinRunsInAPipelineAndASubstitutionInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{""};
+		home.write_config("init.lua",
+		                  "lesh.var.PS1 = 'lesh-test>'\n"
+		                  "lesh.builtin('shout', function(argv)\n"
+		                  "  io.write(string.upper(argv[2] or ''), '\\n')\n"
+		                  "  return 0\n"
+		                  "end)\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+
+		shell.type("shout piped | tr I i\r");
+		EXPECT_TRUE(shell.wait_for("PiPED")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("echo \"x$(shout sub)x\"\r");
+		EXPECT_TRUE(shell.wait_for("xSUBx")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("shout plain\r");
+		EXPECT_TRUE(shell.wait_for("PLAIN")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+TEST(UiPtyExecution, ATypedLuaPromptIsThePromptInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{""};
+		home.write_config("init.lua",
+		                  "local P, S = lesh.prompt, lesh.styles\n"
+		                  "local tag = P.module('tag', function(ctx) return 'tag' .. ctx.status end)\n"
+		                  "P.set(P('typed', P.group('<', tag(S(S.cyan, S.bold)), '>'),\n"
+		                  "        P.char('%', '#'), ' '))\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for_uncoloured("typed<tag0>%"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("(exit 2)\r");
+		EXPECT_TRUE(shell.wait_for_uncoloured("typed<tag2>%"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+	}
+}

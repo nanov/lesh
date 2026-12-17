@@ -433,7 +433,9 @@ TEST_F(LuaTheme, ABadStyleRaisesAndSetsNothing) {
 	EXPECT_FALSE(run("lesh.theme.set{ suggestion = 'red', ['command.unknown'] = 'not-a-colour' }"));
 	EXPECT_NE(lua.last_error().find("not a style"), std::string::npos) << lua.last_error();
 	EXPECT_EQ(var("LESH_COLOR_SUGGESTION"), "<unset>");
-	EXPECT_FALSE(run("lesh.theme.set('suggestion', 3)"));
+	// A number is a `lesh.styles` value (#260); one that names no style raises.
+	EXPECT_FALSE(run("lesh.theme.set('suggestion', 99999)"));
+	EXPECT_FALSE(run("lesh.theme.set('suggestion', true)"));
 }
 
 // --- no blocking primitives -----------------------------------------------------

@@ -15,7 +15,8 @@ in [reference.md](reference.md). The decisions behind both pages are in
 `lesh.alias`, their table forms, `lesh.api`'s shell-state and keymap
 functions, `lesh.version`, and since #259 `lesh.keys`, `lesh.actions`,
 `lesh.keymaps`, `lesh.keymap`, `lesh.action`, the buffer view, `lesh.theme` and
-`lesh.run` exist. Everything else on these pages is planned, and the reference
+`lesh.run`, and since #260 `lesh.on`, `lesh.builtin`, `lesh.styles` and
+`lesh.prompt` exist. Everything else on these pages is planned, and the reference
 names the ticket for each.
 
 ## Where files live
@@ -202,8 +203,7 @@ uses Lua's 1-based indices and tables, and its shape is versioned by
 
 ## A worked init.lua
 
-The lines marked with a ticket number do not work yet. The first block runs
-today.
+The blocks marked #261 and later do not work yet. The others run today.
 
 ```lua
 -- ~/.config/lesh/init.lua
@@ -238,7 +238,7 @@ lesh.keymap.set("emacs", {
 })
 lesh.theme.set("command.unknown", "red.bold")
 
--- #260: hooks and builtins ------------------------------------------------
+-- #260: hooks, builtins and the prompt ------------------------------------
 local timing = lesh.on("precmd", function(ev)
   if ev.duration_ms > 5000 then
     io.stderr:write(("took %.1fs\n"):format(ev.duration_ms / 1000))
@@ -251,6 +251,13 @@ lesh.builtin("mkcd", function(argv)
   lesh.var._mkcd = argv[2]          -- pass data as a variable, never by quoting
   return lesh.cmd('mkdir -p -- "$_mkcd" && cd -- "$_mkcd"')
 end)
+
+local P, S = lesh.prompt, lesh.styles
+P.set(
+  P(P.path(S(S.cyan, S.bold)),
+    P.group(" ", P.literal("\u{e0a0}", S(S.magenta, S.bold)), " ", P.git(S(S.magenta, S.bold))),
+    " ", P.char("»", "#", S(S.blue, S.bold)), " "),
+  P(P.literal("\\", S.red), " "))
 
 -- #261: async --------------------------------------------------------------
 lesh.on("chpwd", function(ev)

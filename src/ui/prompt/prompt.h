@@ -71,7 +71,7 @@
 //
 // WHERE THE MODULES ARE (#163). Not here. `prompt/module.h` is the vocabulary a
 // module is written in, `prompt/module_<name>.h` is one module each, and
-// `prompt/modules.h` is the table of the seven built-ins; this file includes
+// `prompt/modules.h` is the table of the eight built-ins; this file includes
 // that table and nothing includes this file back. The eighth module the ticket
 // shipped, `git`, is not a built-in at all - it is `src/leshnici/`'s, installed
 // on an engine by the wiring site, because it reads a filesystem and everything
@@ -1142,6 +1142,14 @@ public:
 	// whose only prompt verb was a typo still has `$PS1`.
 	bool set_template(surface_id which, std::string_view text, std::string& error_out);
 
+	// SEVERAL SURFACES, ONE SWAP (#260, `lesh_prompt_set_surfaces`): every spec -
+	// a template, or a tree of typed segments built through the same builder -
+	// is compiled first, and only when all of them compiled is any surface
+	// touched. Answers the ABI's status; on a refusal `failed_out` is the index
+	// of the first spec refused and `error_out` its sentence, nothing changed.
+	std::int32_t set_surfaces(std::span<const lesh_prompt_surface_spec> specs,
+	                          std::size_t& failed_out, std::string& error_out);
+
 	// The source string the surface was last set from, or empty.
 	//
 	// EMPTY IS AN HONEST ANSWER, NOT A MISSING ONE. `use_default` remembers the
@@ -1179,6 +1187,11 @@ public:
 	// The new-prompt cause: every item runs, every slot is rewritten, and the
 	// per-render (module, params) memo starts empty.
 	void render_full(const state& facts);
+
+	// Whether `char` renders its root text (#260). The engine's constructor
+	// reads `geteuid()` once; this overrides it, for tests that must not be
+	// root to see the root path.
+	void set_privileged(bool root) noexcept { _privileged = root; }
 
 	// The tick cause: only the items whose deadline has come are re-invoked, every
 	// other slot is spliced unchanged, and the answer is whether the surface bytes
@@ -1258,6 +1271,10 @@ private:
 	// calling `builder`'s four hooks exactly as `scan_template` does from scanned
 	// bytes - "one builder, two front doors". A `struct builder` member is what
 	// lets this reach the private type; defined in prompt.cpp beside `builder`.
+	// The typed door (#260): the same builder, a typed pen, and a sentence for a
+	// refusal. LESH_OK, LESH_ERR_INVAL (structure) or 1 with `error_out` set.
+	static std::int32_t build_segments(builder& build, const lesh_prompt_segment* items,
+	                                   std::size_t count, std::string& error_out);
 	static placements_error build_placements(builder& build, const lesh_prompt_placement* items,
 	                                         std::size_t count);
 
@@ -1308,6 +1325,7 @@ private:
 
 	std::vector<memo_entry> _memo;
 	std::size_t _memo_used = 0;
+	bool _privileged = false;
 
 	sink _top;
 

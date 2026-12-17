@@ -1,6 +1,7 @@
 #include "lua/api.h"
 
 #include "leshper/abi.h"
+#include "lua/callbacks.h"
 #include "lua/key_bindings.h"
 #include "lua/run.h"
 #include "runtime/abi.h"
@@ -632,9 +633,16 @@ void read_spec(lua_State* L, run_spec& spec) {
 	lua_pop(L, 1);
 }
 
+// Upvalue 4: the hooks, builtins and prompt modules (#260).
+callbacks& callbacks_of(lua_State* L) {
+	return *static_cast<callbacks*>(lua_touserdata(L, lua_upvalueindex(4)));
+}
+
 int api_run(lua_State* L) {
 	if (lua_type(L, 1) != LUA_TTABLE)
 		luaL_error(L, "lesh.api.run: argv must be a list, not %s", luaL_typename(L, 1));
+	if (callbacks_of(L).in_module())
+		luaL_error(L, "lesh.run is not available in a prompt module: it must not fork or wait");
 	key_bindings& kb = bindings_of(L);
 	run_spec* spec = nullptr;
 	if (kb.suspend(L, spec)) {
@@ -655,7 +663,253 @@ int api_run(lua_State* L) {
 	return pushed;
 }
 
+// --- hooks, builtins and prompt modules (#260) ----------------------------------
+
+// Arguments `at` and `at + 1`: the provenance's file and line, or "" and 0.
+std::string_view file_at(lua_State* L, int at, uint32_t& line) {
+	line = static_cast<uint32_t>(lua_tointeger(L, at + 1));
+	size_t n = 0;
+	const char* const file = lua_type(L, at) == LUA_TSTRING ? lua_tolstring(L, at, &n) : "";
+	return {file, n};
+}
+
+// `hook_event_id(name) -> event` or `nil, "notfound"`.
+int api_hook_event_id(lua_State* L) {
+	size_t n = 0;
+	const char* const name = check_name(L, "hook_event_id", n);
+	uint32_t event = 0;
+	return push_id(L, lesh_hook_event_id(name, n, &event), event, "hook_event_id");
+}
+
+int32_t hook_name_verb(lesh_registry*, size_t index, char* out, size_t capacity, size_t* length) {
+	return lesh_hook_event_name(index, out, capacity, length);
+}
+
+int api_hook_event_name(lua_State* L) {
+	return nth_name(L, "hook_event_name", &hook_name_verb, false);
+}
+
+// `hook_add(event, fn, file, line) -> id`.
+int api_hook_add(lua_State* L) {
+	if (lua_type(L, 1) != LUA_TNUMBER)
+		luaL_error(L, "lesh.api.hook_add: event must be a number, not %s", luaL_typename(L, 1));
+	luaL_checktype(L, 2, LUA_TFUNCTION);
+	const auto event = static_cast<uint32_t>(lua_tointeger(L, 1));
+	uint32_t line = 0;
+	const std::string_view file = file_at(L, 3, line);
+	uint64_t id = 0;
+	const int32_t rc = callbacks_of(L).add_hook(L, event, 2, file, line, id);
+	if (rc == LESH_ERR_INVAL)
+		luaL_error(L, "lesh.api.hook_add: invalid argument");
+	if (rc != LESH_OK)
+		return push_failure(L, rc);
+	lua_pushnumber(L, static_cast<lua_Number>(id));
+	return 1;
+}
+
+// `hook_remove(id) -> true` or `nil, "notfound"`.
+int api_hook_remove(lua_State* L) {
+	if (lua_type(L, 1) != LUA_TNUMBER)
+		luaL_error(L, "lesh.api.hook_remove: id must be a number, not %s", luaL_typename(L, 1));
+	const int32_t rc = callbacks_of(L).remove_hook(static_cast<uint64_t>(lua_tonumber(L, 1)));
+	if (rc != LESH_OK)
+		return push_failure(L, rc);
+	lua_pushboolean(L, 1);
+	return 1;
+}
+
+// `builtin_register(name, fn, file, line) -> true` or `nil, "refused"` for a
+// core builtin's name. A name that cannot be a command word raises.
+int api_builtin_register(lua_State* L) {
+	size_t n = 0;
+	const char* const name = check_name(L, "builtin_register", n);
+	luaL_checktype(L, 2, LUA_TFUNCTION);
+	uint32_t line = 0;
+	const std::string_view file = file_at(L, 3, line);
+	const int32_t rc = callbacks_of(L).add_builtin(L, std::string_view{name, n}, 2, file, line);
+	if (rc == LESH_ERR_INVAL)
+		luaL_error(L, "lesh.api.builtin_register: %s: not a command name", name);
+	if (rc != LESH_OK)
+		return push_failure(L, rc);
+	lua_pushboolean(L, 1);
+	return 1;
+}
+
+// `prompt_module_register(name, fn, file, line) -> true`, or `nil, "notfound"`
+// with no prompt engine. A name that is not snake_case raises.
+int api_prompt_module_register(lua_State* L) {
+	size_t n = 0;
+	const char* const name = check_name(L, "prompt_module_register", n);
+	luaL_checktype(L, 2, LUA_TFUNCTION);
+	uint32_t line = 0;
+	const std::string_view file = file_at(L, 3, line);
+	const int32_t rc = callbacks_of(L).add_module(L, std::string_view{name, n}, 2, file, line);
+	if (rc == LESH_ERR_INVAL)
+		luaL_error(L, "lesh.api.prompt_module_register: %s: not a snake_case name", name);
+	if (rc != LESH_OK)
+		return push_failure(L, rc);
+	lua_pushboolean(L, 1);
+	return 1;
+}
+
+// `style_parse(spec) -> fg, bg, attrs` or `nil, "inval"`.
+int api_style_parse(lua_State* L) {
+	size_t n = 0;
+	const char* const spec = check_name(L, "style_parse", n);
+	uint32_t fg = 0;
+	uint32_t bg = 0;
+	uint32_t attrs = 0;
+	if (lesh_style_parse(spec, n, &fg, &bg, &attrs) != LESH_OK)
+		return push_failure(L, LESH_ERR_INVAL);
+	lua_pushnumber(L, fg);
+	lua_pushnumber(L, bg);
+	lua_pushnumber(L, attrs);
+	return 3;
+}
+
+// --- prompt_set: typed segment trees, laid out for one crossing ----------------
+//
+// A prompt value is a list of segment tables, as the prelude builds them:
+// `{ module = name, fg, bg, attrs, type, prefix, postfix }`, or a group with
+// no `module` and its children in its list part. They are laid out into one
+// array of `lesh_prompt_segment`, each group's children a contiguous block,
+// held in a Lua userdata for the length of the call. Every string is a
+// borrowed view of the Lua string the table holds.
+
+size_t count_segments(lua_State* L, int list) {
+	const auto n = static_cast<size_t>(lua_objlen(L, list));
+	size_t total = n;
+	for (size_t i = 1; i <= n; ++i) {
+		lua_rawgeti(L, list, static_cast<int>(i));
+		if (lua_type(L, -1) != LUA_TTABLE)
+			luaL_error(L, "lesh.api.prompt_set: segment %d is a %s, not a table", static_cast<int>(i),
+			           luaL_typename(L, -1));
+		lua_getfield(L, -1, "module");
+		const bool group = lua_isnil(L, -1);
+		lua_pop(L, 1);
+		if (group)
+			total += count_segments(L, lua_gettop(L));
+		lua_pop(L, 1);
+	}
+	return total;
+}
+
+const char* counted_field(lua_State* L, int table, const char* name, size_t& length) {
+	lua_getfield(L, table, name);
+	const char* text = nullptr;
+	length = 0;
+	if (lua_type(L, -1) == LUA_TSTRING)
+		text = lua_tolstring(L, -1, &length);
+	lua_pop(L, 1);  // the table keeps the string alive
+	return text;
+}
+
+uint32_t number_field(lua_State* L, int table, const char* name) {
+	lua_getfield(L, table, name);
+	const auto value = static_cast<uint32_t>(lua_tonumber(L, -1));
+	lua_pop(L, 1);
+	return value;
+}
+
+void lay_out(lua_State* L, int list, lesh_prompt_segment* base, lesh_prompt_segment* out, size_t n,
+             size_t& next) {
+	for (size_t i = 0; i < n; ++i) {
+		lua_rawgeti(L, list, static_cast<int>(i + 1));
+		const int item = lua_gettop(L);
+		lesh_prompt_segment& seg = out[i];
+		seg = lesh_prompt_segment{};
+		size_t unused = 0;
+		seg.module = counted_field(L, item, "module", unused);
+		if (seg.module == nullptr) {
+			const auto m = static_cast<size_t>(lua_objlen(L, item));
+			seg.children = base + next;
+			seg.child_count = m;
+			const size_t at = next;
+			next += m;
+			lay_out(L, item, base, base + at, m, next);
+		} else {
+			seg.pen.fg = number_field(L, item, "fg");
+			seg.pen.bg = number_field(L, item, "bg");
+			seg.pen.attrs = number_field(L, item, "attrs");
+			seg.type = counted_field(L, item, "type", seg.type_len);
+			seg.prefix = counted_field(L, item, "prefix", seg.prefix_len);
+			seg.postfix = counted_field(L, item, "postfix", seg.postfix_len);
+		}
+		lua_pop(L, 1);
+	}
+}
+
+// `prompt_set(main, continuation)`: each nil (left as it is), a template
+// string, or a list of segments. One call of `lesh_prompt_set_surfaces`, so
+// both apply or neither does. Answers nothing when both applied; the refused
+// surface's number and the sentence when one was refused; `false, "notfound"`
+// with no prompt engine.
+int api_prompt_set(lua_State* L) {
+	lua_settop(L, 2);
+	size_t total = 0;
+	for (int arg = 1; arg <= 2; ++arg) {
+		const int t = lua_type(L, arg);
+		if (t == LUA_TTABLE)
+			total += count_segments(L, arg);
+		else if (t != LUA_TNIL && t != LUA_TSTRING)
+			luaL_error(L, "lesh.api.prompt_set: argument %d is a %s", arg, luaL_typename(L, arg));
+	}
+	auto* const block =
+		static_cast<lesh_prompt_segment*>(lua_newuserdata(L, (total == 0 ? 1 : total) * sizeof(lesh_prompt_segment)));
+	lesh_prompt_surface_spec specs[2] = {};
+	size_t count = 0;
+	size_t next = 0;
+	for (int arg = 1; arg <= 2; ++arg) {
+		const int t = lua_type(L, arg);
+		if (t == LUA_TNIL)
+			continue;
+		lesh_prompt_surface_spec& spec = specs[count++];
+		spec.surface = static_cast<uint32_t>(arg - 1);
+		if (t == LUA_TSTRING) {
+			spec.text = lua_tolstring(L, arg, &spec.text_len);
+			continue;
+		}
+		const auto n = static_cast<size_t>(lua_objlen(L, arg));
+		spec.segments = block + next;
+		spec.segment_count = n;
+		const size_t at = next;
+		next += n;
+		lay_out(L, arg, block, block + at, n, next);
+	}
+	callbacks& cb = callbacks_of(L);
+	if (cb.prompt() == nullptr || cb.registry() == nullptr) {
+		lua_pushboolean(L, 0);
+		lua_pushliteral(L, "notfound");
+		return 2;
+	}
+	size_t capacity = 0;
+	char* out = out_buffer(L, 0, capacity);
+	size_t failed = 0;
+	size_t length = 0;
+	int32_t rc = cb.prompt()->set_surfaces(cb.registry(), specs, count, &failed, out, capacity, &length);
+	if (rc == LESH_ERR_TOOSMALL) {
+		// Nothing applied: ask again with room for the sentence.
+		out = out_buffer(L, length, capacity);
+		rc = cb.prompt()->set_surfaces(cb.registry(), specs, count, &failed, out, capacity, &length);
+	}
+	if (rc == LESH_OK)
+		return 0;
+	if (rc != 1)
+		luaL_error(L, "lesh.api.prompt_set: a malformed segment (neither a module nor children)");
+	lua_pushinteger(L, specs[failed].surface);
+	lua_pushlstring(L, out, length);
+	return 2;
+}
+
 constexpr luaL_Reg kVerbs[] = {
+	{"hook_event_id", api_hook_event_id},
+	{"hook_event_name", api_hook_event_name},
+	{"hook_add", api_hook_add},
+	{"hook_remove", api_hook_remove},
+	{"builtin_register", api_builtin_register},
+	{"prompt_module_register", api_prompt_module_register},
+	{"prompt_set", api_prompt_set},
+	{"style_parse", api_style_parse},
 	{"key_lookup", api_key_lookup},
 	{"key_name", api_key_name},
 	{"action_id", api_action_id},
@@ -677,7 +931,7 @@ constexpr luaL_Reg kVerbs[] = {
 
 } // namespace
 
-void push_api(lua_State* L, lesh_shell* shell, key_bindings& bindings) {
+void push_api(lua_State* L, lesh_shell* shell, key_bindings& bindings, callbacks& shell_callbacks) {
 	lua_createtable(L, 0, static_cast<int>(sizeof kVerbs / sizeof kVerbs[0]));
 	const int api = lua_gettop(L);
 	// The binding's own table, shared by every verb as upvalue 2.
@@ -689,7 +943,8 @@ void push_api(lua_State* L, lesh_shell* shell, key_bindings& bindings) {
 		lua_pushlightuserdata(L, shell);
 		lua_pushvalue(L, own);
 		lua_pushlightuserdata(L, &bindings);
-		lua_pushcclosure(L, verb.func, 3);
+		lua_pushlightuserdata(L, &shell_callbacks);
+		lua_pushcclosure(L, verb.func, 4);
 		lua_setfield(L, api, verb.name);
 	}
 	lua_pop(L, 1);

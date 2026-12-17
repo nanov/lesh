@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/abi.h"
 #include "runtime/command_hash.h"
 #include "runtime/cooperation.h"
 #include "runtime/expander.h"
@@ -11,6 +12,8 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -938,6 +941,40 @@ public:
 	[[nodiscard]] bool set_extension_builtins(std::span<const extension_builtin> table);
 	[[nodiscard]] std::span<const extension_builtin> extension_builtins() const noexcept;
 
+	// A ROW ADDED ONE AT A TIME (#260), `lesh_builtin_register`'s body: MERGED
+	// with the shipped table rather than replacing it. The registered row wins
+	// over a shipped one of the same name - it is the user's - and
+	// `remove_extension_builtin` puts the shipped one back. The table above is
+	// then a merged view this state owns: the registered rows first, the
+	// shipped ones they do not shadow after. LESH_OK, LESH_ERR_REFUSED for a
+	// core name; the name is copied.
+	[[nodiscard]] std::int32_t add_extension_builtin(std::string_view name, lesh_builtin_fn fn,
+	                                                 void* userdata);
+	[[nodiscard]] bool remove_extension_builtin(std::string_view name);
+
+	// --- hooks (#260) ---------------------------------------------------------
+	//
+	// `lesh_hook_add`'s subscribers, per event. `hooked(event)` is the whole cost
+	// of an event site nobody subscribed to: one load and a compare, before any
+	// event is built. `run_hooks` calls each subscriber in order; one may add or
+	// remove subscribers while it runs (see `lesh_hook_remove`).
+	[[nodiscard]] bool hooked(std::uint32_t event) const noexcept {
+		return event < kHookEvents && _hook_counts[event] != 0;
+	}
+	[[nodiscard]] std::int32_t add_hook(std::uint32_t event, lesh_hook_fn fn, void* userdata,
+	                                    std::uint64_t& id_out);
+	[[nodiscard]] bool remove_hook(std::uint64_t id) noexcept;
+	void run_hooks(const lesh_hook_event& event);
+	static constexpr std::uint32_t kHookEvents = 4;
+
+	// THE ZSH HOOK FUNCTIONS (#260): whether `preexec`, `precmd` or `chpwd` is
+	// defined, kept as a bit each by `define_function` and `unset_function`, so
+	// the event site asks a flag rather than the function table.
+	enum class hook_function : std::uint8_t { preexec = 1, precmd = 2, chpwd = 4 };
+	[[nodiscard]] bool has_hook_function(hook_function which) const noexcept {
+		return (_hook_functions & static_cast<std::uint8_t>(which)) != 0;
+	}
+
 	// Whether the extension table is CONSULTED. `set -o leshnici`, default on iff
 	// the shell is interactive (src/main.cpp), so the conformance corpus - which
 	// is non-interactive throughout - never sees a name that is not POSIX's.
@@ -1061,6 +1098,30 @@ private:
 	// `std::span` member so that `extension_builtin` may stay incomplete here.
 	const extension_builtin* _extension_builtins = nullptr;
 	std::size_t _extension_builtin_count = 0;
+	// THE MERGED TABLE (#260), once a row was registered one at a time:
+	// `_extension_builtins` then points into `_merged_builtins`. The shipped
+	// span is kept to rebuild from; a registered row's name lives in
+	// `_registered_names`, whose strings do not move.
+	void merge_extension_builtins();
+	void compact_hooks() noexcept;
+	[[nodiscard]] static std::uint8_t hook_bit(std::string_view name) noexcept;
+	std::span<const extension_builtin> _shipped_builtins;
+	std::vector<extension_builtin> _registered_builtins;
+	std::vector<std::unique_ptr<std::string>> _registered_names;
+	std::vector<extension_builtin> _merged_builtins;
+
+	struct hook_row {
+		std::uint32_t event;
+		lesh_hook_fn fn;  // null once removed
+		void* userdata;
+		std::uint64_t id;
+	};
+	std::vector<hook_row> _hooks;
+	std::array<std::uint32_t, kHookEvents> _hook_counts{};
+	std::uint64_t _next_hook_id = 1;
+	std::uint32_t _hook_depth = 0;
+	bool _hooks_removed = false;
+	std::uint8_t _hook_functions = 0;
 	// Backing store for option_flags(). Rebuilt on demand and mutable because
 	// parameter_source::option_flags() is const, for the same reason
 	// environment_block() owns its strings: the returned view must outlive the call.

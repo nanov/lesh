@@ -1,0 +1,400 @@
+#include "leshper/keymap.h"
+#include "leshper/registry.h"
+#include "leshper/state.h"
+#include "lua/callbacks.h"
+#include "lua/locations.h"
+#include "lua/runtime.h"
+#include "runtime/abi.h"
+#include "runtime/executor.h"
+#include "runtime/shell_state.h"
+#include "ui/prompt/abi.h"
+#include "ui/prompt/prompt.h"
+
+#include "temp_path.h"
+
+#include <gtest/gtest.h>
+
+#include <string>
+#include <string_view>
+
+// #260: hooks, Lua builtins, prompt modules and typed prompts - in process,
+// against a real shell state, executor and prompt engine. When the session
+// fires each event, and that it does so in both execution modes, is UiPty's.
+
+namespace {
+
+namespace prompt = lesh::ui::prompt;
+
+constexpr lesh::lua::prompt_abi kVerbs{
+	&lesh_prompt_module_register, &lesh_prompt_write, &lesh_prompt_arg, &lesh_prompt_last_status,
+	&lesh_prompt_set_surfaces,
+};
+
+prompt::state facts_at(std::string_view pwd) {
+	prompt::state facts;
+	facts.pwd = pwd;
+	facts.home = "/home/u";
+	return facts;
+}
+
+class lua_hooks : public ::testing::Test {
+protected:
+	lesh::testing::temp_path dir;
+	lesh::buffer_pool pool{1024 * 64};
+	lesh::runtime::shell_state shell;
+	lesh::runtime::tree_walking_executor executor{pool, shell};
+	lesh::lua::runtime lua{shell, executor,
+	                       lesh::lua::locations{dir.file("config/lesh"), dir.file("cache/luac")}};
+	lesh::leshper::state s;
+	prompt::engine engine;
+
+	void SetUp() override {
+		lua.set_reporting(false);
+		lesh::leshper::context_of(s).actions().host_prompt = &engine;
+		lua.attach_editor(&lesh::leshper::context_of(s).actions(), nullptr);
+		lua.attach_prompt(&kVerbs);
+	}
+
+	bool run(std::string_view code) { return lua.run_string(code, "t"); }
+
+	template <typename F>
+	std::string stderr_during(F&& f) {
+		::testing::internal::CaptureStderr();
+		f();
+		return ::testing::internal::GetCapturedStderr();
+	}
+
+	[[nodiscard]] std::string var(std::string_view name) const {
+		std::string_view value;
+		return shell.lookup(name, value) ? std::string{value} : std::string{"<unset>"};
+	}
+
+	void fire_preexec(std::string_view line) {
+		lesh_hook_event ev{};
+		ev.event = LESH_HOOK_PREEXEC;
+		ev.line = line.data();
+		ev.line_len = line.size();
+		shell.run_hooks(ev);
+	}
+
+	std::string render(std::string_view pwd = "/home/u/src") {
+		engine.render_full(facts_at(pwd));
+		return std::string{engine.output(prompt::surface_id::left)};
+	}
+	std::string continuation() {
+		return std::string{engine.output(prompt::surface_id::continuation)};
+	}
+};
+
+// --- hooks -------------------------------------------------------------------------
+
+using LuaHooks = lua_hooks;
+
+TEST_F(LuaHooks, NothingSubscribedIsAFlagCheck) {
+	for (uint32_t e = 0; e < lesh::runtime::shell_state::kHookEvents; ++e)
+		EXPECT_FALSE(shell.hooked(e));
+	ASSERT_TRUE(run("lesh.on('preexec', function() end)")) << lua.last_error();
+	EXPECT_TRUE(shell.hooked(LESH_HOOK_PREEXEC));
+	EXPECT_FALSE(shell.hooked(LESH_HOOK_PRECMD));
+}
+
+TEST_F(LuaHooks, EachEventCarriesItsFields) {
+	ASSERT_TRUE(run("lesh.on('preexec', function(e) lesh.var.PRE = e.line end)\n"
+	                "lesh.on('precmd', function(e) lesh.var.POST = e.status .. '/' .. e.duration_ms end)\n"
+	                "lesh.on('chpwd', function(e) lesh.var.CD = e.old .. '>' .. e.new end)\n"
+	                "lesh.on('exit', function(e) lesh.var.BYE = tostring(e.status) end)"))
+		<< lua.last_error();
+	fire_preexec("echo hi");
+	lesh_hook_event post{};
+	post.event = LESH_HOOK_PRECMD;
+	post.status = 3;
+	post.duration_ms = 42;
+	shell.run_hooks(post);
+	lesh_hook_event cd{};
+	cd.event = LESH_HOOK_CHPWD;
+	cd.old_dir = "/a";
+	cd.old_dir_len = 2;
+	cd.new_dir = "/b";
+	cd.new_dir_len = 2;
+	shell.run_hooks(cd);
+	lesh_hook_event bye{};
+	bye.event = LESH_HOOK_EXIT;
+	bye.status = 7;
+	shell.run_hooks(bye);
+	EXPECT_EQ(var("PRE"), "echo hi");
+	EXPECT_EQ(var("POST"), "3/42");
+	EXPECT_EQ(var("CD"), "/a>/b");
+	EXPECT_EQ(var("BYE"), "7");
+}
+
+TEST_F(LuaHooks, TheEventTableIsTheSameTableEveryTime) {
+	ASSERT_TRUE(run("seen = {}\n"
+	                "lesh.on('preexec', function(e) seen[#seen + 1] = e end)"))
+		<< lua.last_error();
+	fire_preexec("one");
+	fire_preexec("two");
+	EXPECT_TRUE(run("assert(#seen == 2 and seen[1] == seen[2] and seen[2].line == 'two')"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaHooks, OffUnsubscribesAndASecondOffIsANoOp) {
+	ASSERT_TRUE(run("n = 0\n"
+	                "h = lesh.on('preexec', function() n = n + 1 end)"))
+		<< lua.last_error();
+	fire_preexec("x");
+	ASSERT_TRUE(run("h:off(); h:off()")) << lua.last_error();
+	fire_preexec("y");
+	EXPECT_FALSE(shell.hooked(LESH_HOOK_PREEXEC));
+	EXPECT_TRUE(run("assert(n == 1)")) << lua.last_error();
+}
+
+TEST_F(LuaHooks, AHandlerTurningItselfOffMidDispatchLetsTheOthersRun) {
+	ASSERT_TRUE(run("order = ''\n"
+	                "local h\n"
+	                "h = lesh.on('preexec', function() order = order .. 'a'; h:off() end)\n"
+	                "lesh.on('preexec', function() order = order .. 'b' end)"))
+		<< lua.last_error();
+	fire_preexec("x");
+	fire_preexec("y");
+	EXPECT_TRUE(run("assert(order == 'abb', order)")) << lua.last_error();
+}
+
+TEST_F(LuaHooks, AnErrorIsReportedOnceThenCountedAndTheHandlerStays) {
+	ASSERT_TRUE(run("n = 0\n"
+	                "lesh.on('preexec', function() n = n + 1; error('boom') end)"))
+		<< lua.last_error();
+	const std::string first = stderr_during([&] { fire_preexec("x"); });
+	const std::string second = stderr_during([&] { fire_preexec("y"); });
+	EXPECT_NE(first.find("boom"), std::string::npos) << first;
+	EXPECT_EQ(second, "");
+	EXPECT_TRUE(shell.hooked(LESH_HOOK_PREEXEC));
+	EXPECT_TRUE(run("assert(n == 2)")) << lua.last_error();
+}
+
+TEST_F(LuaHooks, AnUnknownEventRaisesWithTheNearestName) {
+	EXPECT_FALSE(run("lesh.on('precdm', function() end)"));
+	EXPECT_NE(lua.last_error().find("did you mean 'precmd'"), std::string::npos) << lua.last_error();
+	EXPECT_FALSE(run("lesh.on('precmd', 1)"));
+	EXPECT_NE(lua.last_error().find("must be a function"), std::string::npos) << lua.last_error();
+}
+
+TEST_F(LuaHooks, ZshStyleFunctionsAreFlaggedByDefinition) {
+	using hf = lesh::runtime::shell_state::hook_function;
+	EXPECT_FALSE(shell.has_hook_function(hf::precmd));
+	(void)executor.run_input("precmd() { :; }; preexec() { :; }");
+	EXPECT_TRUE(shell.has_hook_function(hf::precmd));
+	EXPECT_TRUE(shell.has_hook_function(hf::preexec));
+	EXPECT_FALSE(shell.has_hook_function(hf::chpwd));
+	(void)executor.run_input("unset -f precmd");
+	EXPECT_FALSE(shell.has_hook_function(hf::precmd));
+}
+
+// --- builtins ----------------------------------------------------------------------
+
+using LuaBuiltins = lua_hooks;
+
+TEST_F(LuaBuiltins, RunsWithArgvAndAnswersItsStatus) {
+	ASSERT_TRUE(run("lesh.builtin('greet', function(argv)\n"
+	                "  lesh.var.GOT = table.concat(argv, ',')\n"
+	                "  return #argv\n"
+	                "end)"))
+		<< lua.last_error();
+	(void)executor.run_input("set -o leshnici");
+	EXPECT_EQ(executor.run_input("greet a b"), 3);
+	EXPECT_EQ(var("GOT"), "greet,a,b");
+	// The argv table is reused: a shorter call sees no stale tail.
+	EXPECT_EQ(executor.run_input("greet"), 1);
+	EXPECT_EQ(var("GOT"), "greet");
+}
+
+TEST_F(LuaBuiltins, StatusConventions) {
+	ASSERT_TRUE(run("lesh.builtin('yes_', function() return true end)\n"
+	                "lesh.builtin('no_', function() return false end)\n"
+	                "lesh.builtin('nil_', function() end)\n"
+	                "lesh.builtin('bad_', function() error('nope') end)"))
+		<< lua.last_error();
+	(void)executor.run_input("set -o leshnici");
+	EXPECT_EQ(executor.run_input("yes_"), 0);
+	EXPECT_EQ(executor.run_input("no_"), 1);
+	EXPECT_EQ(executor.run_input("nil_"), 0);
+	int status = -1;
+	const std::string err = stderr_during([&] { status = executor.run_input("bad_"); });
+	EXPECT_EQ(status, 1);
+	EXPECT_NE(err.find("nope"), std::string::npos) << err;
+}
+
+TEST_F(LuaBuiltins, OutputGoesThroughTheBuiltinsDescriptors) {
+	ASSERT_TRUE(run("lesh.builtin('hello', function(argv) io.write('hi ', argv[2] or '', '\\n') end)"))
+		<< lua.last_error();
+	(void)executor.run_input("set -o leshnici");
+	(void)executor.run_input("A=$(hello there)");
+	EXPECT_EQ(var("A"), "hi there");
+	(void)executor.run_input("B=$(hello piped | tr a-z A-Z)");
+	EXPECT_EQ(var("B"), "HI PIPED");
+	const std::string out = dir.file("out");
+	(void)executor.run_input("hello file > '" + out + "'; C=$(cat '" + out + "')");
+	EXPECT_EQ(var("C"), "hi file");
+}
+
+TEST_F(LuaBuiltins, OffUnlessLeshniciIsOn) {
+	ASSERT_TRUE(run("lesh.builtin('greet', function() return 0 end)")) << lua.last_error();
+	(void)executor.run_input("set +o leshnici");
+	int status = -1;
+	(void)stderr_during([&] { status = executor.run_input("greet"); });
+	EXPECT_EQ(status, 127);
+}
+
+TEST_F(LuaBuiltins, ACoreBuiltinsNameRaises) {
+	EXPECT_FALSE(run("lesh.builtin('cd', function() end)"));
+	EXPECT_NE(lua.last_error().find("cannot be replaced"), std::string::npos) << lua.last_error();
+	EXPECT_FALSE(run("lesh.builtin('a/b', function() end)"));
+	EXPECT_NE(lua.last_error().find("not a command name"), std::string::npos) << lua.last_error();
+}
+
+// --- prompt modules ---------------------------------------------------------------
+
+using LuaPrompt = lua_hooks;
+
+TEST_F(LuaPrompt, AModuleRendersItsStringAndIsCachedPerRender) {
+	ASSERT_TRUE(run("calls = 0\n"
+	                "local P = lesh.prompt\n"
+	                "local m = P.module('weather', function(ctx) calls = calls + 1; return 'sun' end)\n"
+	                "P.set(P(m(), P.text(' '), m()))"))
+		<< lua.last_error();
+	EXPECT_EQ(render(), "sun sun");
+	EXPECT_TRUE(run("assert(calls == 1, calls)")) << lua.last_error();
+	(void)render();
+	EXPECT_TRUE(run("assert(calls == 2, calls)")) << lua.last_error();
+}
+
+TEST_F(LuaPrompt, AModuleSeesTheStatusAndItsType) {
+	ASSERT_TRUE(run("local P = lesh.prompt\n"
+	                "local m = P.module('echo_ctx', function(ctx) return ctx.status .. ':' .. ctx.arg end)\n"
+	                "P.set(P(m(nil, { type = 'x' })))"))
+		<< lua.last_error();
+	prompt::state facts = facts_at("/");
+	facts.status = 4;
+	engine.render_full(facts);
+	EXPECT_EQ(engine.output(prompt::surface_id::left), "4:x");
+}
+
+TEST_F(LuaPrompt, AnErrorIsReportedOnceAndRendersEmpty) {
+	ASSERT_TRUE(run("local P = lesh.prompt\n"
+	                "P.set(P(P.text('['), P.module('broken', function() error('bad') end)(), P.text(']')))"))
+		<< lua.last_error();
+	std::string out;
+	const std::string first = stderr_during([&] { out = render(); });
+	EXPECT_EQ(out, "[]");
+	EXPECT_NE(first.find("bad"), std::string::npos) << first;
+	EXPECT_EQ(stderr_during([&] { out = render(); }), "");
+	EXPECT_EQ(lua.shell_callbacks()->module_errors("broken"), 2u);
+}
+
+TEST_F(LuaPrompt, RunAndCmdRaiseInsideAModule) {
+	ASSERT_TRUE(run("local P = lesh.prompt\n"
+	                "P.set(P(P.module('forky', function() lesh.run{'true'}; return 'no' end)(),\n"
+	                "        P.module('cmdy', function() lesh.cmd('true'); return 'no' end)()))"))
+		<< lua.last_error();
+	std::string out;
+	const std::string err = stderr_during([&] { out = render(); });
+	EXPECT_EQ(out, "");
+	EXPECT_NE(err.find("lesh.run is not available in a prompt module"), std::string::npos) << err;
+	EXPECT_NE(err.find("lesh.cmd is not available in a prompt module"), std::string::npos) << err;
+}
+
+// --- typed prompts ------------------------------------------------------------------
+
+TEST_F(LuaPrompt, StylesComposeByOrAndIntern) {
+	EXPECT_TRUE(run("local S = lesh.styles\n"
+	                "assert(S(S.cyan, S.bold) == S(S.bold, S.cyan))\n"
+	                "assert(S(S.cyan, S.bold) == S('cyan.bold'))\n"
+	                "assert(S(S.red, S.cyan) == S.cyan)\n"
+	                "assert(S.hex(0x89dceb) == S('#89dceb'))\n"
+	                "assert(S(S.fg(1), S.bg(S.blue)) == S('1+blue'))\n"
+	                "assert(S() == S.none)"))
+		<< lua.last_error();
+	EXPECT_FALSE(run("lesh.styles.hex(-1)"));
+	EXPECT_FALSE(run("lesh.styles('not a style')"));
+}
+
+TEST_F(LuaPrompt, ATypedPromptRendersAsItsTemplateDoes) {
+	ASSERT_TRUE(run("local P, S = lesh.prompt, lesh.styles\n"
+	                "P.set(P(P.path(S(S.cyan, S.bold)), ' ', P.char('>', '#', S.blue), ' '),\n"
+	                "      P(P.literal('\\\\', S.red), ' '))"))
+		<< lua.last_error();
+	const std::string typed = render();
+	const std::string typed_cont = continuation();
+
+	ASSERT_TRUE(run("lesh.prompt.set('{path:cyan.bold} {char:blue:> #} ', '{literal:red::\\\\\\\\} ')"))
+		<< lua.last_error();
+	EXPECT_EQ(render(), typed);
+	EXPECT_EQ(continuation(), typed_cont);
+	EXPECT_NE(typed.find("~/src"), std::string::npos) << typed;
+	EXPECT_NE(typed.find(">"), std::string::npos) << typed;
+}
+
+TEST_F(LuaPrompt, AGroupHidesWhenItsChildrenDo) {
+	ASSERT_TRUE(run("local P = lesh.prompt\n"
+	                "P.set(P('a', P.group(' (', P.env('NOPE_UNSET'), ')'), 'b'))"))
+		<< lua.last_error();
+	EXPECT_EQ(render(), "ab");
+}
+
+TEST_F(LuaPrompt, ABadSegmentRaisesAndNothingApplies) {
+	ASSERT_TRUE(run("lesh.prompt.set(lesh.prompt('before'), lesh.prompt('cont'))")) << lua.last_error();
+	EXPECT_FALSE(run("local P = lesh.prompt\n"
+	                 "P.set(P('x'), P(P.gti()))"));
+	EXPECT_NE(lua.last_error().find("continuation: unknown module 'gti'"), std::string::npos)
+		<< lua.last_error();
+	EXPECT_NE(lua.last_error().find("t:2"), std::string::npos) << lua.last_error();
+	EXPECT_EQ(render(), "before");
+	EXPECT_EQ(continuation(), "cont");
+}
+
+TEST_F(LuaPrompt, AnOmittedContinuationIsLeftAlone) {
+	ASSERT_TRUE(run("lesh.prompt.set(lesh.prompt('a'), lesh.prompt('b'))\n"
+	                "lesh.prompt.set(lesh.prompt('c'))"))
+		<< lua.last_error();
+	EXPECT_EQ(render(), "c");
+	EXPECT_EQ(continuation(), "b");
+}
+
+TEST_F(LuaPrompt, ThemeSetTakesStyleValues) {
+	ASSERT_TRUE(run("local S = lesh.styles\n"
+	                "lesh.theme.set('command', S(S.cyan, S.bold))\n"
+	                "lesh.theme.set{ error = S(S.hex(0xff0000), S.bg(S.fg(8))) }"))
+		<< lua.last_error();
+	EXPECT_EQ(var("LESH_COLOR_COMMAND"), "6.bold");
+	EXPECT_EQ(var("LESH_COLOR_ERROR"), "#ff0000+8");
+}
+
+// --- the char module ------------------------------------------------------------------
+
+TEST(UiPromptChar, RendersTheNormalTextUnlessPrivileged) {
+	prompt::engine which;
+	std::string error;
+	ASSERT_TRUE(which.set_template(prompt::surface_id::left, "{char::> #}", error)) << error;
+	which.set_privileged(false);
+	which.render_full(facts_at("/"));
+	EXPECT_EQ(which.output(prompt::surface_id::left), ">");
+	which.set_privileged(true);
+	which.render_full(facts_at("/"));
+	EXPECT_EQ(which.output(prompt::surface_id::left), "#");
+}
+
+TEST(UiPromptChar, DefaultsAndRefusals) {
+	prompt::engine which;
+	which.set_privileged(false);
+	std::string error;
+	ASSERT_TRUE(which.set_template(prompt::surface_id::left, "{char}", error)) << error;
+	which.render_full(facts_at("/"));
+	EXPECT_EQ(which.output(prompt::surface_id::left), "\xC2\xBB");
+	which.set_privileged(true);
+	ASSERT_TRUE(which.set_template(prompt::surface_id::left, "{char::$}", error)) << error;
+	which.render_full(facts_at("/"));
+	EXPECT_EQ(which.output(prompt::surface_id::left), "#");
+	EXPECT_FALSE(which.set_template(prompt::surface_id::left, "{char::a b c}", error));
+	EXPECT_FALSE(which.set_template(prompt::surface_id::left, "{char::a }", error));
+}
+
+} // namespace

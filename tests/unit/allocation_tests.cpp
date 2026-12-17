@@ -10,11 +10,13 @@
 #include "leshper/host.h"
 #include "leshper/registry.h"
 #include "leshnici/leshnici.h"
+#include "lua/callbacks.h"
 #include "lua/key_bindings.h"
 #include "lua/locations.h"
 #include "lua/run.h"
 #include "lua/runtime.h"
 #include "runtime/executor.h"
+#include "ui/prompt/abi.h"
 #include "ui/prompt/prompt.h"
 #include "ui/history/directories.h"
 #include "ui/history/store.h"
@@ -1954,6 +1956,169 @@ TEST_F(AllocationTest, TheKeyBatchCostsLeshAtMostOneMallocPerStoredBinding) {
 	EXPECT_LE(lesh_side(storing, lua_made), kBindings + baseline)
 		<< "more than one allocation per stored binding (" << lesh_side(storing, lua_made) << " for "
 		<< kBindings << ")";
+}
+
+
+// --- #260: hooks, Lua builtins, prompt modules and typed prompts ---------------
+
+namespace {
+
+constexpr lua::prompt_abi kPromptVerbs{
+	&lesh_prompt_module_register, &lesh_prompt_write, &lesh_prompt_arg, &lesh_prompt_last_status,
+	&lesh_prompt_set_surfaces,
+};
+
+struct lua_prompted : lua_editor {
+	ui::prompt::engine engine;
+	lua_prompted() {
+		leshper::context_of(s).actions().host_prompt = &engine;
+		lua.attach_editor(&leshper::context_of(s).actions(), nullptr);
+		lua.attach_prompt(&kPromptVerbs);
+	}
+};
+
+ui::prompt::state prompt_facts() {
+	ui::prompt::state facts;
+	facts.pwd = "/home/u/src";
+	facts.home = "/home/u";
+	return facts;
+}
+
+} // namespace
+
+TEST_F(AllocationTest, AWarmHookDispatchCostsLeshNoHeap) {
+	// The flag, the row walk, the trampoline, the event table refreshed in place.
+	lua_editor e;
+	ASSERT_TRUE(e.run("n = 0\n"
+	                  "lesh.on('precmd', function(ev) n = n + ev.status end)\n"
+	                  "lesh.on('preexec', function(ev) local l = ev.line end)"))
+		<< e.lua.last_error();
+	lesh_hook_event post{};
+	post.event = LESH_HOOK_PRECMD;
+	post.status = 1;
+	post.duration_ms = 5;
+	lesh_hook_event pre{};
+	pre.event = LESH_HOOK_PREEXEC;
+	pre.line = "echo hello";
+	pre.line_len = 10;
+	for (int i = 0; i < 8; ++i) {
+		e.shell.run_hooks(pre);
+		e.shell.run_hooks(post);
+	}
+	const std::uint64_t lua_before = lua::key_bindings::lua_allocations();
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i) {
+			e.shell.run_hooks(pre);
+			e.shell.run_hooks(post);
+		}
+	});
+	const std::uint64_t lua_made = lua::key_bindings::lua_allocations() - lua_before;
+	EXPECT_EQ(lesh_side(counted, lua_made), 0u) << "lesh's side of a hook dispatch reached the heap ("
+	                                  << counted << " in all, " << lua_made << " Lua's)";
+}
+
+TEST_F(AllocationTest, AWarmLuaBuiltinDispatchCostsLeshNoHeap) {
+	// From the extension row down: the trampoline, the name lookup, the argv
+	// table reused, the pcall and the status. The executor's own cost of a
+	// command line is its own channel's.
+	lua_editor e;
+	ASSERT_TRUE(e.run("lesh.builtin('count_args', function(argv) return #argv end)")) << e.lua.last_error();
+	const runtime::extension_builtin* row = nullptr;
+	for (const runtime::extension_builtin& one : e.shell.extension_builtins())
+		if (one.name == "count_args")
+			row = &one;
+	ASSERT_NE(row, nullptr);
+	ASSERT_NE(row->abi_fn, nullptr);
+	char name[] = "count_args";
+	char a[] = "a";
+	char b[] = "b";
+	char* argv[] = {name, a, b, nullptr};
+	lesh_shell* const handle = runtime::abi_handle(e.shell);
+	for (int i = 0; i < 8; ++i)
+		ASSERT_EQ(row->abi_fn(handle, argv, row->userdata), 3);
+	const std::uint64_t lua_before = lua::key_bindings::lua_allocations();
+	int sum = 0;
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			sum += row->abi_fn(handle, argv, row->userdata);
+	});
+	const std::uint64_t lua_made = lua::key_bindings::lua_allocations() - lua_before;
+	EXPECT_EQ(sum, 300);
+	EXPECT_EQ(lesh_side(counted, lua_made), 0u) << "lesh's side of a Lua builtin reached the heap ("
+	                                  << counted << " in all, " << lua_made << " Lua's)";
+}
+
+TEST_F(AllocationTest, ATypedPromptWithALuaModuleRendersWithNoHeap) {
+	// `P.set` built the engine's program through the builder; a render of it -
+	// path, char, a group, and a Lua module returning a constant - is the
+	// engine's warm path plus the module trampoline's.
+	lua_prompted e;
+	ASSERT_TRUE(e.run("local P, S = lesh.prompt, lesh.styles\n"
+	                  "local tag = P.module('tag', function(ctx) return 'ok' end)\n"
+	                  "P.set(P(P.path(S(S.cyan, S.bold)), P.group(' (', tag(S.magenta), ')'), ' ',\n"
+	                  "        P.char('>', '#', S(S.blue, S.bold)), ' '),\n"
+	                  "      P(P.literal('\\\\', S.red), ' '))"))
+		<< e.lua.last_error();
+	const ui::prompt::state facts = prompt_facts();
+	for (int i = 0; i < 8; ++i)
+		e.engine.render_full(facts);
+	ASSERT_NE(e.engine.output(ui::prompt::surface_id::left).find("ok"), std::string_view::npos);
+	const std::uint64_t lua_before = lua::key_bindings::lua_allocations();
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			e.engine.render_full(facts);
+	});
+	const std::uint64_t lua_made = lua::key_bindings::lua_allocations() - lua_before;
+	EXPECT_EQ(lesh_side(counted, lua_made), 0u) << "lesh's side of a typed prompt render reached the heap ("
+	                                  << counted << " in all, " << lua_made << " Lua's)";
+}
+
+TEST_F(AllocationTest, TheCharModuleRendersWithNoHeap) {
+	ui::prompt::engine which;
+	std::string error;
+	ASSERT_TRUE(which.set_template(ui::prompt::surface_id::left, "{char:blue.bold:> #} ", error)) << error;
+	const ui::prompt::state facts = prompt_facts();
+	for (int round = 0; round < 2; ++round) {
+		which.set_privileged(round == 1);
+		which.render_full(facts);
+		const size_t counted = mallocs_during([&] {
+			for (int i = 0; i < 100; ++i)
+				which.render_full(facts);
+		});
+		EXPECT_EQ(counted, 0u) << "char reached the heap (root: " << round << ")";
+	}
+}
+
+
+TEST_F(AllocationTest, ComposingATypedPromptAllocatesOnlyTheValue) {
+	// "As cheap as keys" (#260): composing allocates the value itself and
+	// nothing else - each segment one Lua table, each `P(...)` or group one
+	// more. A style is an interned number and costs
+	// nothing once it exists. The count is per compose, the chunk's own compile
+	// cancelled by a same-shaped chunk calling a function that builds nothing.
+	lua_editor e;
+	ASSERT_TRUE(e.run("local P, S = lesh.prompt, lesh.styles\n"
+	                  "function compose()\n"
+	                  "  return P(P.path(S(S.cyan, S.bold)), P.group(P.text(' '), P.literal('x', S(S.magenta, S.bold)),\n"
+	                  "           P.text(' ')), P.text(' '), P.char('>', '#', S(S.blue, S.bold)), P.text(' '))\n"
+	                  "end\n"
+	                  "function nothing() end\n"
+	                  "function many(f) for i = 1, 100 do f() end end\n"
+	                  "many(compose); many(nothing)\n"
+	                  "collectgarbage('stop')"))
+		<< e.lua.last_error();
+	std::uint64_t before = lua::key_bindings::lua_allocations();
+	ASSERT_TRUE(e.run("many(compose)")) << e.lua.last_error();
+	const std::uint64_t with = lua::key_bindings::lua_allocations() - before;
+	before = lua::key_bindings::lua_allocations();
+	ASSERT_TRUE(e.run("many(nothing)")) << e.lua.last_error();
+	const std::uint64_t without = lua::key_bindings::lua_allocations() - before;
+	const double per = static_cast<double>(with - without) / 100.0;
+	std::printf("composing a typed prompt of 7 segments, 1 group and 1 list: %.1f Lua allocations\n", per);
+	// Seven segment tables, the group's and the prompt's, two blocks
+	// each: a table's header and its one part. Measured: 18.
+	EXPECT_LE(per, 2.0 * 9.0);
+	(void)e.run("collectgarbage('restart')");
 }
 
 #endif

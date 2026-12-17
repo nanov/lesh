@@ -244,6 +244,41 @@ the table. Ctrl+Shift+letter needs the kitty keyboard protocol (#278); without
 it the terminal sends the same byte for both, so such a binding warns at bind
 time on a terminal that did not report support.
 
+### Prompts are typed values
+
+(Owner, 2026-12-17, #260.) A prompt is set from values, the way a key is, not
+from a format string. Styles first: a **style value** is one integer from
+`lesh.styles` (`S`). `S.cyan`, `S.bold`, `S.fg(n)`, `S.hex(0x89dceb)` and
+`S.bg(style)` are styles, and `S(...)` merges its arguments (a later colour
+wins, attributes OR), as `K(...)` does for keys. Unlike a key code, a style
+cannot be the bits themselves: two colours (each the default, a 256-palette
+index or 24-bit truecolour, so 25 bits) and seven attribute bits need 57 bits,
+and a Lua number holds 53 exactly. So the integer is an interned id for a row of
+three numbers kept in the prelude. Merging is a lookup through three nested
+tables, and allocates nothing once that style exists. A style string
+(`"cyan.bold"`) is sugar, parsed once by the style grammar into the same id, and
+`lesh.theme.set` takes either.
+
+Segments are values too. `P.path(style)`, `P.git(style)`, `P.char(normal,
+root, style)`, `P.literal(text, style)`, `P.text(text)`, `P.group(...)`, any
+other module by name, and a Lua module's constructor (what
+`P.module(name, fn)` answers) each return one table. A module with options takes
+them as a table after the style (`type`, `prefix`, `postfix`). `lesh.prompt(...)`
+takes segments as varargs and returns one prompt value; a string among them is
+plain text. Composing allocates the value and nothing else: two blocks per
+segment and per list (a table and its one part), so 18 for the seven segments,
+one group and one list of the worked example.
+
+`lesh.prompt.set(main[, continuation])` is one crossing. It lays both values
+out into one array of `lesh_prompt_segment` and calls
+`lesh_prompt_set_surfaces`, which feeds the engine's builder directly, the same
+builder a template's scanner feeds. No template string is written and re-parsed.
+A bad segment (an unknown module, a type slot the module refuses) raises with
+your file:line, and neither surface changes. An omitted continuation is left as
+it is. A string passed to `set` is the `prompt` builtin's template language,
+compiled once, so `P.set("{path:cyan.bold} ")` still works. A render of a typed
+prompt allocates nothing on lesh's side, with a Lua module in it or not.
+
 ### No blocking primitives
 
 (Owner, 2026-12-17.) Lua's standard library can freeze the line: `os.execute`

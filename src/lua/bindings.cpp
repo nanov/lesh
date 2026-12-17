@@ -1,6 +1,7 @@
 #include "lua/bindings.h"
 
 #include "lua/api.h"
+#include "lua/callbacks.h"
 #include "lua/key_bindings.h"
 #include "lua/prelude.h"
 #include "lua/runtime.h"
@@ -27,7 +28,8 @@ namespace {
 // Bumped when the `lesh` table's shape changes, so an init.lua can test for a
 // binding before it uses one. 2: lesh.api, lesh.alias and the table forms (#276).
 // 3: keys, actions, keymaps, the theme and lesh.run (#259).
-constexpr int kApiLevel = 3;
+// 4: lesh.on, lesh.builtin, lesh.prompt and lesh.styles (#260).
+constexpr int kApiLevel = 4;
 
 runtime& owner(lua_State* L) {
 	return *static_cast<runtime*>(lua_touserdata(L, lua_upvalueindex(1)));
@@ -48,6 +50,8 @@ std::string_view check_string(lua_State* L, int index) {
 int cmd(lua_State* L) {
 	const std::string_view source = check_string(L, 1);
 	runtime& self = owner(L);
+	if (self.shell_callbacks() != nullptr && self.shell_callbacks()->in_module())
+		luaL_error(L, "lesh.cmd is not available in a prompt module: it must not fork or wait");
 	const int status = self.executor().run_eval(source);
 	self.shell().set_last_status(status);
 	lua_pushinteger(L, status);
@@ -68,7 +72,7 @@ void push_prelude(lua_State* L, runtime& self) {
 	lua_pop(L, 1);
 	if (luaL_loadbuffer(L, kPrelude.data(), kPrelude.size(), "=lesh") != 0)
 		lua_error(L);
-	push_api(L, lesh::runtime::abi_handle(self.shell()), *self.bindings());
+	push_api(L, lesh::runtime::abi_handle(self.shell()), *self.bindings(), *self.shell_callbacks());
 	lua_getfield(L, LUA_REGISTRYINDEX, "lesh.getinfo");
 	lua_call(L, 2, 1);
 	lua_pushvalue(L, -1);
@@ -87,7 +91,8 @@ int lesh_index(lua_State* L) {
 		lua_pushcclosure(L, cmd, 1);
 	} else if (key == "api" || key == "opt" || key == "var" || key == "env" || key == "alias"
 	           || key == "keys" || key == "actions" || key == "keymaps" || key == "keymap"
-	           || key == "action" || key == "theme" || key == "run") {
+	           || key == "action" || key == "theme" || key == "run" || key == "on"
+	           || key == "builtin" || key == "prompt" || key == "styles") {
 		push_prelude(L, self);
 		lua_pushvalue(L, 2);
 		lua_rawget(L, -2);
