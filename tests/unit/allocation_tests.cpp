@@ -1783,6 +1783,14 @@ TEST_F(AllocationTest, ReSettingANameToAValueThatFitsReusesItsStorage) {
 
 namespace {
 
+// Lesh's share of `counted`. Where the Lua heap is the system allocator (the
+// macOS debug LuaJIT) its allocations are in `counted` and come off; where it
+// is LuaJIT's own (Linux), none of them reached malloc and `counted` is all
+// lesh's. Fewer mallocs than Lua allocations can only mean the second.
+size_t lesh_side(size_t counted, std::uint64_t lua_made) {
+	return counted >= lua_made ? counted - static_cast<size_t>(lua_made) : counted;
+}
+
 struct lua_editor {
 	lesh::testing::temp_path dir;
 	buffer_pool pool{BUFFER_POOL_SIZE};
@@ -1846,7 +1854,7 @@ TEST_F(AllocationTest, ALuaBoundKeyCostsLeshNoHeap) {
 			e.press_ctrl_g();
 	});
 	const std::uint64_t lua_made = lua::key_bindings::lua_allocations() - lua_before;
-	EXPECT_EQ(counted - lua_made, 0u) << "lesh's side of a Lua-bound key reached the heap ("
+	EXPECT_EQ(lesh_side(counted, lua_made), 0u) << "lesh's side of a Lua-bound key reached the heap ("
 	                                  << counted << " in all, " << lua_made << " Lua's)";
 }
 
@@ -1885,7 +1893,7 @@ TEST_F(AllocationTest, SuspendingAndResumingABindingCostsLeshNoHeap) {
 			round();
 	});
 	const std::uint64_t lua_made = lua::key_bindings::lua_allocations() - lua_before;
-	EXPECT_EQ(counted - lua_made, 0u) << "lesh's side of a suspend and resume reached the heap ("
+	EXPECT_EQ(lesh_side(counted, lua_made), 0u) << "lesh's side of a suspend and resume reached the heap ("
 	                                  << counted << " in all, " << lua_made << " Lua's)";
 }
 
@@ -1934,7 +1942,7 @@ TEST_F(AllocationTest, TheKeyBatchCostsLeshAtMostOneMallocPerStoredBinding) {
 	std::uint64_t lua_before = lua::key_bindings::lua_allocations();
 	const size_t rebinding = mallocs_during([&] { (void)e.run("lesh.api.keymap_bind(flat)"); });
 	std::uint64_t lua_made = lua::key_bindings::lua_allocations() - lua_before;
-	EXPECT_LE(rebinding - lua_made, baseline) << "the warm crossing reached the heap";
+	EXPECT_LE(lesh_side(rebinding, lua_made), baseline) << "the warm crossing reached the heap";
 
 	// New bindings: a fresh keymap copied from nothing, the same forty keys.
 	ASSERT_TRUE(e.run("local id = lesh.keymap.new('fresh')\n"
@@ -1943,8 +1951,8 @@ TEST_F(AllocationTest, TheKeyBatchCostsLeshAtMostOneMallocPerStoredBinding) {
 	lua_before = lua::key_bindings::lua_allocations();
 	const size_t storing = mallocs_during([&] { (void)e.run("lesh.api.keymap_bind(flat)"); });
 	lua_made = lua::key_bindings::lua_allocations() - lua_before;
-	EXPECT_LE(storing - lua_made, kBindings + baseline)
-		<< "more than one allocation per stored binding (" << storing - lua_made << " for "
+	EXPECT_LE(lesh_side(storing, lua_made), kBindings + baseline)
+		<< "more than one allocation per stored binding (" << lesh_side(storing, lua_made) << " for "
 		<< kBindings << ")";
 }
 
