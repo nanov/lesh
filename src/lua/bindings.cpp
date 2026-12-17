@@ -1,6 +1,7 @@
 #include "lua/bindings.h"
 
 #include "lua/api.h"
+#include "lua/key_bindings.h"
 #include "lua/prelude.h"
 #include "lua/runtime.h"
 #include "runtime/abi.h"
@@ -25,7 +26,8 @@ namespace {
 
 // Bumped when the `lesh` table's shape changes, so an init.lua can test for a
 // binding before it uses one. 2: lesh.api, lesh.alias and the table forms (#276).
-constexpr int kApiLevel = 2;
+// 3: keys, actions, keymaps, the theme and lesh.run (#259).
+constexpr int kApiLevel = 3;
 
 runtime& owner(lua_State* L) {
 	return *static_cast<runtime*>(lua_touserdata(L, lua_upvalueindex(1)));
@@ -66,7 +68,7 @@ void push_prelude(lua_State* L, runtime& self) {
 	lua_pop(L, 1);
 	if (luaL_loadbuffer(L, kPrelude.data(), kPrelude.size(), "=lesh") != 0)
 		lua_error(L);
-	push_api(L, lesh::runtime::abi_handle(self.shell()));
+	push_api(L, lesh::runtime::abi_handle(self.shell()), *self.bindings());
 	lua_getfield(L, LUA_REGISTRYINDEX, "lesh.getinfo");
 	lua_call(L, 2, 1);
 	lua_pushvalue(L, -1);
@@ -83,7 +85,9 @@ int lesh_index(lua_State* L) {
 	if (key == "cmd") {
 		lua_pushlightuserdata(L, &self);
 		lua_pushcclosure(L, cmd, 1);
-	} else if (key == "api" || key == "opt" || key == "var" || key == "env" || key == "alias") {
+	} else if (key == "api" || key == "opt" || key == "var" || key == "env" || key == "alias"
+	           || key == "keys" || key == "actions" || key == "keymaps" || key == "keymap"
+	           || key == "action" || key == "theme" || key == "run") {
 		push_prelude(L, self);
 		lua_pushvalue(L, 2);
 		lua_rawget(L, -2);

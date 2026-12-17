@@ -1,0 +1,153 @@
+#pragma once
+
+// `lesh.run` (#259): ONE PROGRAM from an argv list - no shell between - with
+// its output captured. The shape is Rex's `rex.exec`: a result table of
+// `code`, `signal`, `stdout`, `stderr`, `timed_out`, `truncated` and `ok`, or
+// `nil, err` only when the program could not start.
+//
+// WHO WAITS. From a key binding's coroutine the host waits: the binding yields,
+// the loop polls this child's descriptors beside the terminal's and keeps
+// reading keys and painting, and the binding resumes with the result
+// (`key_bindings`, `ui::event_loop`). Anywhere else - init.lua, config time -
+// `run_blocking` waits here, which is what config time may do.
+//
+// `child_run` IS BOTH: the descriptors to poll, what to do when one is ready,
+// the deadline, and the reap. The blocking path is a `poll` loop over it; the
+// loop's is its own poll set.
+//
+// posix_spawn, never fork (the rule `git_head.cpp` states for the prompt): the
+// host is mid-edit with the terminal in raw mode, and nothing runs between the
+// spawn and the exec.
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <sys/types.h>
+#include <utility>
+#include <vector>
+
+namespace lesh::runtime {
+class shell_state;
+}
+
+namespace lesh::lua {
+
+// The default output cap: 16 MiB per stream. Enough for any `git log` a
+// binding would read, and a bound on a program that prints forever.
+inline constexpr std::size_t kDefaultMaxBytes = std::size_t{16} * 1024 * 1024;
+
+// After a timeout's SIGTERM, how long before SIGKILL.
+inline constexpr std::chrono::milliseconds kKillGrace{2000};
+
+struct run_spec {
+	std::vector<std::string> argv;
+	std::optional<std::string> cwd;
+	// Applied in order over the starting environment; nullopt removes.
+	std::vector<std::pair<std::string, std::optional<std::string>>> env;
+	bool clear_env = false;
+	std::optional<std::string> stdin_data;
+	bool capture_stdout = true;
+	bool capture_stderr = true;
+	// Seconds; zero or less is no timeout.
+	double timeout = 0;
+	std::size_t max_bytes = kDefaultMaxBytes;
+	bool tty = false;
+
+	void clear() {
+		argv.clear();
+		cwd.reset();
+		env.clear();
+		clear_env = false;
+		stdin_data.reset();
+		capture_stdout = capture_stderr = true;
+		timeout = 0;
+		max_bytes = kDefaultMaxBytes;
+		tty = false;
+	}
+};
+
+struct run_outcome {
+	// False when the program could not start; `error` says why.
+	bool started = false;
+	std::string error;
+	int code = -1;
+	int signal = 0;
+	std::string out;
+	std::string err;
+	bool timed_out = false;
+	bool truncated = false;
+	// Set when the wait was cancelled (Ctrl-C at the prompt).
+	bool interrupted = false;
+
+	void clear() {
+		started = false;
+		error.clear();
+		code = -1;
+		signal = 0;
+		out.clear();
+		err.clear();
+		timed_out = truncated = interrupted = false;
+	}
+};
+
+class child_run {
+public:
+	using clock = std::chrono::steady_clock;
+
+	child_run() = default;
+	~child_run();
+	child_run(const child_run&) = delete;
+	child_run& operator=(const child_run&) = delete;
+
+	// Spawns `spec` against `shell`'s exported environment and `$PATH`. False,
+	// with `into.error` set, when it could not start. `into` is where output
+	// lands, read straight into the strings the result hands back.
+	bool start(const run_spec& spec, ::lesh::runtime::shell_state& shell, run_outcome& into);
+
+	// Up to three descriptors to poll for reading or writing: stdout, stderr
+	// and stdin's pipe. -1 for none.
+	[[nodiscard]] int out_fd() const noexcept { return _out; }
+	[[nodiscard]] int err_fd() const noexcept { return _err; }
+	[[nodiscard]] int in_fd() const noexcept { return _in; }
+
+	// One step: read what is readable, write what fits, enforce the deadline,
+	// reap. Never blocks. True once the run is over and `into` is final.
+	bool service(run_outcome& into);
+
+	// The next instant `service` must run even if nothing is readable, or nullopt.
+	[[nodiscard]] std::optional<clock::time_point> deadline() const noexcept;
+
+	// Ctrl-C: SIGINT to the child's process group, SIGKILL after the grace.
+	void interrupt(run_outcome& into);
+
+	[[nodiscard]] bool active() const noexcept { return _pid > 0; }
+	[[nodiscard]] pid_t pid() const noexcept { return _pid; }
+
+private:
+	void close_all() noexcept;
+	void signal_group(int signo) noexcept;
+	bool read_into(int& fd, std::string& into, run_outcome& outcome);
+
+	pid_t _pid = -1;
+	bool _own_group = false;
+	int _out = -1, _err = -1, _in = -1;
+	std::string_view _stdin_left;
+	std::string _stdin_owned;
+	std::size_t _max_bytes = kDefaultMaxBytes;
+	std::optional<clock::time_point> _term_at;
+	std::optional<clock::time_point> _kill_at;
+	bool _reaped = false;
+	int _status = 0;
+};
+
+// Runs `spec` to completion on this stack. For config time and every caller
+// that may wait.
+void run_blocking(const run_spec& spec, ::lesh::runtime::shell_state& shell, run_outcome& into);
+
+// "SIGTERM" for 15; "SIG" plus the number for one this table lacks.
+[[nodiscard]] std::string signal_name(int signo);
+
+} // namespace lesh::lua

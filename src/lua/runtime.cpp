@@ -1,6 +1,7 @@
 #include "lua/runtime.h"
 
 #include "lua/bindings.h"
+#include "lua/key_bindings.h"
 #include "lua/cache.h"
 #include "runtime/executor.h"
 #include "runtime/shell_state.h"
@@ -63,6 +64,75 @@ bool has_position(std::string_view message) {
 	return at > digits_from && at < message.size() && message[at] == ':';
 }
 
+// --- no blocking primitives (ADR-0013) ---------------------------------------
+//
+// A function that waits for a child or for the terminal would freeze the line
+// from a key binding or a hook, so lesh's Lua state does not offer one. Each
+// keeps its name and raises, naming what to use instead - a library that
+// probes `os.execute` finds a function, never nil. Upvalue 1 is the message.
+int raise_message(lua_State* L, const char* message) {
+	lua_Debug ar;
+	// The caller's position, as `luaL_error` would give a C function's error.
+	if (lua_getstack(L, 1, &ar) != 0 && lua_getinfo(L, "Sl", &ar) != 0 && ar.currentline > 0)
+		lua_pushfstring(L, "%s:%d: %s", ar.short_src, ar.currentline, message);
+	else
+		lua_pushstring(L, message);
+	return lua_error(L);
+}
+
+int blocked(lua_State* L) { return raise_message(L, lua_tostring(L, lua_upvalueindex(1))); }
+
+// `io.lines(path)` is kept; `io.lines()` reads stdin and is not. Upvalue 1 is
+// the original, upvalue 2 the message.
+int lines_of_a_file(lua_State* L) {
+	if (lua_isnoneornil(L, 1))
+		return raise_message(L, lua_tostring(L, lua_upvalueindex(2)));
+	lua_pushvalue(L, lua_upvalueindex(1));
+	lua_insert(L, 1);
+	lua_call(L, lua_gettop(L) - 1, LUA_MULTRET);
+	return lua_gettop(L);
+}
+
+int answer_upvalue(lua_State* L) {
+	lua_pushvalue(L, lua_upvalueindex(1));
+	return 1;
+}
+
+void block(lua_State* L, const char* table, const char* name, const char* message) {
+	lua_getglobal(L, table);
+	lua_pushstring(L, message);
+	lua_pushcclosure(L, blocked, 1);
+	lua_setfield(L, -2, name);
+	lua_pop(L, 1);
+}
+
+void remove_blocking_primitives(lua_State* L) {
+	block(L, "os", "execute", "os.execute is not available in lesh; use lesh.run{...}");
+	block(L, "io", "popen", "io.popen is not available in lesh; use lesh.run{...}");
+	block(L, "os", "exit", "os.exit is not available in lesh; use lesh.cmd('exit')");
+	constexpr const char* kStdin =
+		"reading stdin is not available in lesh: it is the terminal the editor owns";
+	block(L, "io", "read", kStdin);
+	lua_getglobal(L, "io");
+	lua_getfield(L, -1, "lines");
+	lua_pushstring(L, kStdin);
+	lua_pushcclosure(L, lines_of_a_file, 2);
+	lua_setfield(L, -2, "lines");
+	// `io.stdin` becomes a stand-in whose every method raises.
+	lua_newtable(L);
+	lua_newtable(L);
+	lua_pushstring(L, kStdin);
+	lua_pushcclosure(L, blocked, 1);
+	lua_pushvalue(L, -1);
+	lua_setfield(L, -3, "__call");
+	// __index answers the raising function for any method name.
+	lua_pushcclosure(L, answer_upvalue, 1);
+	lua_setfield(L, -2, "__index");
+	lua_setmetatable(L, -2);
+	lua_setfield(L, -2, "stdin");
+	lua_pop(L, 1);
+}
+
 std::string message_of(lua_State* L) {
 	if (const char* s = lua_tostring(L, -1); s != nullptr)
 		return s;
@@ -78,6 +148,16 @@ runtime::runtime(lesh::runtime::shell_state& state,
 runtime::~runtime() {
 	if (_L != nullptr)
 		lua_close(_L);
+	_bindings.reset();
+}
+
+void runtime::attach_editor(lesh_registry* registry, binding_host* host) noexcept {
+	_registry = registry;
+	_host = host;
+	if (_bindings != nullptr) {
+		_bindings->set_registry(registry);
+		_bindings->set_host(host);
+	}
 }
 
 lua_State* runtime::state() {
@@ -92,7 +172,10 @@ lua_State* runtime::state() {
 			std::fprintf(stderr, "lesh: %s\n", _last_error.c_str());
 		return nullptr;
 	}
+	// Counted, so the allocation tests can tell the Lua heap from lesh's side.
+	key_bindings::count_lua_allocations(L);
 	luaL_openlibs(L);
+	remove_blocking_primitives(L);
 	// ADR-0006: the interpreter, not the compiler. A script opts back in with
 	// `jit.on()`.
 	(void)luaJIT_setmode(L, 0, LUAJIT_MODE_ENGINE | LUAJIT_MODE_OFF);
@@ -119,6 +202,8 @@ lua_State* runtime::state() {
 	lua_rawseti(L, -2, 2);
 	lua_pop(L, 2);
 
+	_bindings = std::make_unique<key_bindings>(L, _state, _registry);
+	_bindings->set_host(_host);
 	install_lesh_global(L, *this);
 	_L = L;
 	return _L;

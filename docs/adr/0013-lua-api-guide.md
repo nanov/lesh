@@ -277,6 +277,13 @@ loop; the per-binding duration warning and Ctrl-C cover it.
   `exit`. Each handler receives one event table.
 - **`lesh.job(argv, opts)`** takes an argv list, never a shell string, plus
   `timeout_ms` and `max_output`. Its callbacks run on a coroutine.
+- **`lesh.run(argv, opts)` is Rex's `rex.exec`** (#259): the same options
+  (`cwd`, `env` with `false` to remove, `clear_env`, `stdin`, `stdout`/`stderr`
+  `= false`, `timeout` in seconds with SIGTERM then SIGKILL, `max_bytes`, `tty`)
+  and the same result (`code`, `signal`, `stdout`, `stderr`, `timed_out`,
+  `truncated`, `ok`), `nil, err` only when the program could not start. What
+  lesh adds is where it waits: from a key binding it suspends the binding and
+  the loop keeps reading keys, rather than blocking the loop as Rex's does.
 - **`leshper lua check`** runs init.lua in a scratch state where setters record
   instead of applying and `lesh.cmd` is counted but not run, then prints counts
   and warnings.

@@ -558,6 +558,11 @@ void signal_state::note_pending(int signo) {
 		g_pending[signo] = 1;
 }
 
+void signal_state::discard_pending(int signo) {
+	if (signo > 0 && signo < kMaxSignal)
+		g_pending[signo] = 0;
+}
+
 bool signal_state::take_pending(int& signo) {
 	for (int i = 1; i < kMaxSignal; ++i) {
 		if (g_pending[i] != 0) {

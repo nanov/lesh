@@ -93,6 +93,12 @@ public:
 	// indistinguishable from a real arrival by the time run_pending_traps sees it.
 	void note_pending(int signo);
 
+	// Drops `signo`'s pending flag without acting on it (#259). One caller: a
+	// Ctrl-C the line editor answered itself - by interrupting the program a
+	// Lua key binding waits on - and that therefore owes the shell no cancel,
+	// no 130 and no trap. Left set, it would abandon the next command.
+	void discard_pending(int signo);
+
 	// A subshell resets traps to default EXCEPT those set to ignore, which stay
 	// ignored. That asymmetry is easy to miss and is exactly what several
 	// conformance cases test.

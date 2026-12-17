@@ -19,7 +19,12 @@
 #include "fiber/scheduler.h"
 #include "leshper/abi.h"
 #include "leshper/registry.h"
+#include "leshper/editor.h"
+#include "leshper/keymap.h"
+#include "leshper/event.h"
 #include "leshper/state.h"
+#include "lua/locations.h"
+#include "lua/runtime.h"
 #include "runtime/executor.h"
 #include "runtime/expander.h"
 #include "runtime/shell_state.h"
@@ -838,6 +843,43 @@ int main() {
 			std::printf("  %-40s %12.0f ns (%.0f ns per iteration)\n", loop.name, ns,
 			            ns / static_cast<double>(kLoopIterations));
 		}
+	}
+
+	// A KEYSTROKE'S DISPATCH, NAMED AND LUA-BOUND (#259). `step` for one key on
+	// a warm state, the cursor put back by assignment: Ctrl-B is the default
+	// table's `backward_char`, Ctrl-G a Lua function given the buffer view that
+	// reads its length. The difference is what a Lua binding costs per press -
+	// the trampoline, a pooled coroutine's resume and the timing wrapper.
+	// Measured 2026-12-17, Apple Silicon, release: named 131 ns on main before
+	// #259 and 131-135 ns after; Lua-bound 180-185 ns.
+	std::printf("\nkeystroke dispatch (step, warm)\n");
+	{
+		buffer_pool pool{BUFFER_POOL_SIZE};
+		runtime::shell_state state;
+		runtime::tree_walking_executor exec{pool, state};
+		char scratch[] = "/tmp/lesh-bench-XXXXXX";
+		const std::string dir = ::mkdtemp(scratch) != nullptr ? scratch : "/tmp";
+		lua::runtime lua{state, exec, lua::locations{dir + "/config", dir + "/cache"}};
+		leshper::state s;
+		lua.attach_editor(&leshper::context_of(s).actions(), nullptr);
+		(void)lua.run_string("lesh.keymap.set('emacs', 'ctrl+g', function(buf) local n = buf:len() end)",
+		                     "bench");
+		leshper::apply_edit(s, leshper::position{}, leshper::position{}, "echo hello world");
+		constexpr size_t kPresses = 200000;
+		const struct { const char* name; char32_t key; } keys[] = {
+			{"named action (Ctrl-B)", 0x02},
+			{"Lua-bound function (Ctrl-G)", 0x07},
+		};
+		for (const auto& k : keys) {
+			double best = 1e18;
+			for (int round = 0; round < 7; ++round)
+				best = std::min(best, time_ns(kPresses, [&] {
+					s.cursor = s.buffer.end_position();
+					(void)leshper::step(s, leshper::key_event::of(k.key));
+				}));
+			std::printf("  %-40s %12.1f ns\n", k.name, best);
+		}
+		::rmdir(dir.c_str());
 	}
 
 	std::printf("\n");

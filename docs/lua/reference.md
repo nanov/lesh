@@ -37,13 +37,78 @@ digits and underscores.
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
 | `lesh.cmd` | `lesh.cmd(source) -> status` | command | raises on a non-string `source`. A failing command is not an error: its status is returned and set as `$?`. Counts against the 500-deep nesting limit `eval` and `.` share. | available |
-| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276) |
+| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259) |
+| `lesh.run` | `lesh.run(argv[, opts]) -> result` or `nil, err` | config waits; from a key binding it suspends the binding and the line stays live | raises for a non-list `argv`, an empty one, a non-string element, or an option of the wrong type; an unknown option warns with did-you-mean. `nil, err` only when the program could not start. A non-zero exit is a result with `ok = false`. | available |
 | `lesh.lazy` | `lesh.lazy{ module = name, keys = {...}, commands = {...}, events = {...} }` | config | raises on a bad spec, or when called after config time (config-only) | no ticket |
 | `lesh.reload` | `lesh.reload() -> true` or `nil, err` | config | `nil, err` when the new config failed; the previous config stays in force. Raises when called while a config is loading. | no ticket |
 
 `lesh.cmd` runs its text through the shell parser. To set many aliases or
 options, the table forms below cost one crossing; `lesh.cmd` costs a parse per
 call.
+
+`lesh.cmd` waits for what it runs, from a key binding too. A slow one there
+holds the line and trips the duration warning below; run a program with
+`lesh.run` instead, which does not hold it.
+
+## `lesh.run` — run a program
+
+Its shape is Rex's `rex.exec`. `argv` is a list and is never a shell string: to
+run shell code, pass `{ "sh", "-c", code }`. The program is found on the
+shell's `$PATH` (or `opts.env.PATH`) and gets the shell's exported environment.
+
+| Option | Type | Meaning |
+|---|---|---|
+| `cwd` | string | The child's working directory. |
+| `env` | table | Variables to set; `NAME = false` removes one. |
+| `clear_env` | boolean | Start from an empty environment; `env` still applies. |
+| `stdin` | string | Written to the child's stdin, which is then closed. Without it stdin is `/dev/null`. |
+| `stdout`, `stderr` | boolean | `false` discards that stream. |
+| `timeout` | number, seconds | SIGTERM to the child's process group when it expires, SIGKILL 2 seconds later. |
+| `max_bytes` | number | Bytes kept per stream, 16 MiB by default. Past it the rest is read and dropped and `truncated` is set. |
+| `tty` | boolean | Give the child the terminal. See below. |
+
+The result:
+
+| Field | Meaning |
+|---|---|
+| `code` | The exit status; `-1` when a signal ended it. |
+| `signal` | The signal's name (`"SIGTERM"`) when one ended it, else nil. |
+| `stdout`, `stderr` | What it wrote, `""` when nothing. |
+| `timed_out` | The timeout expired. |
+| `truncated` | A stream passed `max_bytes`. |
+| `ok` | `code == 0` and not `timed_out`. |
+
+Each run gets a process group of its own, so a timeout or a Ctrl-C takes
+anything it started with it.
+
+**From a key binding** `lesh.run` suspends the binding. The editor keeps reading
+keys and painting while the program runs, and when it ends the binding resumes
+with the result and a fresh buffer view; `buf:changed()` says whether the line
+moved meanwhile. Ctrl-C while a program runs interrupts its process group and
+abandons the binding; the line stays as it was typed. At config time, or
+anywhere else that is not a binding, it waits.
+
+**`tty = true`** is for an interactive program: `$EDITOR`, `fzf`. The frame is
+erased and the terminal handed over as for a `bind -x` function. The child's
+stdin and stderr are the terminal; stdout is captured into `result.stdout`
+unless `stdout = false` gives it the terminal too. The child stays in the
+shell's process group, which owns the terminal, so `timeout` and Ctrl-C reach it
+the terminal's way. The editor waits for it and repaints after.
+
+## No blocking primitives
+
+Anything that waits for a child or reads the terminal would freeze the line
+from a key binding, so lesh's Lua state does not offer it. Each name stays a
+function that raises with its replacement, so a library that probes for it
+finds a function and not nil:
+
+| Name | Raises with |
+|---|---|
+| `os.execute`, `io.popen` | use `lesh.run{...}` |
+| `os.exit` | use `lesh.cmd('exit')` |
+| `io.read`, `io.lines()`, `io.stdin:read()` | reading stdin is not available: it is the terminal the editor owns |
+
+`io.open` and `io.lines(path)` are unchanged.
 
 ## `lesh.opt` — `set -o` options
 
@@ -112,17 +177,20 @@ zsh or fish names where they exist. Unknown setting names warn, as options do.
 
 A key is **one integer**: the codepoint or named-key id in the low bits and the
 modifier flags above it. `lesh.keys` holds only the base keys (letters, digits,
-punctuation, `enter`, `tab`, `escape`, `backspace`, arrows, `home`, `end`,
-`pageup`, `pagedown`, `f1`..`f24`) and four modifiers (`ctrl`, `alt`, `shift`,
-`super`). It stores no combinations: they are computed.
+punctuation, `enter`, `tab`, `escape`, `backspace`, `space`, `delete`,
+`insert`, arrows, `home`, `end`, `pageup`, `pagedown`, `f1`..`f12`) and four
+modifiers (`ctrl`, `alt`, `shift`, `super`). It stores no combinations: they are
+computed. The decoder delivers no `super` and no `f13` and up, so a key with
+`super` does not bind.
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| compose | `K(m1, ..., key) -> integer` (`lesh.keys` is callable) | config, no allocation | raises if an argument is not a key code | #259 |
-| base keys | `K.g`, `K.enter`, `K.f5`, ... `-> integer` | config, no allocation | an unknown name warns with did-you-mean and returns nil | #259 |
-| capitals | `K.G == K(K.shift, K.g)` | config, no allocation | as above | #259 |
-| key classes | `K.any_digit`, `K.any_letter`, composable: `K(K.alt, K.any_digit)` | config | as above | #259 |
-| action ids | `lesh.actions.kill_line -> integer` | config, no allocation | an unknown name warns with did-you-mean and returns nil | #259 |
+| compose | `K(m1, ..., key) -> integer` (`lesh.keys` is callable) | config, no allocation | raises if an argument is not a number | available |
+| base keys | `K.g`, `K.enter`, `K.f5`, ... `-> integer` | config, no allocation | an unknown name warns with did-you-mean and returns nil | available |
+| capitals | `K.G == K(K.shift, K.g)` | config, no allocation | as above | available |
+| key classes | `K.any_digit`, `K.any_letter`, composable: `K(K.alt, K.any_digit)`; the last key of a sequence only | config | as above | available |
+| action ids | `lesh.actions.kill_line -> integer` | config, no allocation | an unknown name warns with did-you-mean and returns nil | available |
+| keymap ids | `lesh.keymaps.emacs -> integer` | config, no allocation | as above | available |
 
 ```lua
 local K, A = lesh.keys, lesh.actions
@@ -136,8 +204,11 @@ lesh.keymap.set("emacs", A.edit_in_editor, K(K.ctrl, K.x), K(K.ctrl, K.e))
   bind time instead of silently becoming another modifier.
 - An uppercase letter is shift plus the letter; input is normalised the same
   way, so there is one code per key.
-- Strings (`"ctrl+g"`) are accepted as sugar and parsed once, at config time,
-  into the same integer.
+- Strings (`"ctrl+g"`, `"ctrl+x ctrl+e"` for a sequence) are accepted as sugar
+  and parsed once, at config time, into the same integers.
+- A class matches only after an exact binding for the key missed, so
+  `ctrl+x 5` bound exactly wins over `ctrl+x any_digit`. The binding learns the
+  key pressed from `inv.key`.
 - **Ctrl+Shift+letter** is distinguishable only when the terminal reports full
   key events (the kitty keyboard protocol, #278); in the legacy encoding Ctrl+g
   and Ctrl+Shift+g are the same byte. Binding one on a terminal that did not
@@ -147,49 +218,69 @@ lesh.keymap.set("emacs", A.edit_in_editor, K(K.ctrl, K.x), K(K.ctrl, K.e))
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `set` | `lesh.keymap.set(keymap, key, action)` | config; zero on lesh's side per keypress | raises for an unknown keymap or a bad argument type; an unknown action name warns | #259 |
-| `set`, sequence | `lesh.keymap.set(keymap, action, k1, k2, ...)` (varargs, no table) | config | as above | #259 |
-| table form | `lesh.keymap{ emacs = { [key] = action, [key2] = false, ... } }` | config, one crossing for every map and entry | type errors raise before anything applies; bad keys or actions warn per entry and the rest bind | #259 |
-| `del` | `lesh.keymap.set(keymap, key, false)` | config | as `set` | #259 |
-| `new` | `lesh.keymap.new(name, copy_of)` | config | raises for a bad name or an unknown `copy_of` | #259 |
+| `set` | `lesh.keymap.set(keymap, key, action)` | config; zero on lesh's side per keypress | raises for a bad argument type or a modifier given twice; an unknown keymap, key or action name warns with did-you-mean and skips the binding | available |
+| `set`, sequence | `lesh.keymap.set(keymap, action, k1, k2, ...)` (varargs, no table) | config | as above | available |
+| table form | `lesh.keymap{ [lesh.keymaps.emacs] = { [key] = action, [key2] = false, ... } }` | config, one crossing for every map and entry | type errors raise before anything applies; bad keys or actions warn per entry and the rest bind | available |
+| `del` | `lesh.keymap.set(keymap, key, false)` | config | as `set` | available |
+| `new` | `lesh.keymap.new(name, copy_of) -> id` | config | raises for a bad name or an unknown `copy_of` | available |
 | `list` | `lesh.keymap.list(keymap) -> { { key, action, file, line }, ... }` | config | raises for an unknown keymap | #277 |
 
 `action` is an action id (`lesh.actions.x`), an action name, or a Lua function.
-The keymap stores only key codes and action ids, never strings: a keypress is an
-integer lookup in a flat table, and a key bound to a named action runs no Lua and
-allocates nothing. A function is registered once as an action; only its key
-enters Lua, with a borrowed buffer view. The registry is the one `bind` edits, so
-`bind -l` shows Lua's keys too.
+A keymap is an id or a name. What crosses into the editor is integers only: key
+codes, keymap ids and action ids. The row it writes is the one `bind` writes, so
+a key bound to a named action runs no Lua and allocates nothing, and `bind -l`
+shows Lua's keys too. A function is registered once as an action; only its key
+enters Lua, with a borrowed buffer view.
+
+A Lua-bound key runs as a coroutine. Its edits before a `lesh.run` are
+committed as one undo step when it suspends, and its edits after are another.
+An error in it is reported once per action.
+
+**The duration warning.** Every run of a Lua-bound key is timed. One that holds
+the line longer than `LESH_KEY_BLOCK_WARN_MS` milliseconds (default 100, `0`
+turns it off) prints one line, once per action per session:
+
+```
+lesh: lua_key_1 (init.lua:12) blocked the line for 212 ms; use lesh.run (it doesn't block)
+```
+
+The time a binding spends suspended in `lesh.run` does not count.
 
 ## `lesh.action`
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| register | `lesh.action{ name = string, desc = string, run = function(buf, inv) }` | config to register; `run` is key | raises for a bad name (not snake_case, or dot-prefixed) or a missing `run` | #259 |
+| register | `lesh.action{ name = string, desc = string, run = function(buf, inv) } -> id` | config to register; `run` is key | raises for a bad name (not snake_case, or dot-prefixed), a missing `run` or a non-string `desc` | available |
 | `list` | `lesh.action.list() -> { { name, desc, file, line }, ... }` | config | none | no ticket |
 
 Built-in and Lua actions share one namespace. Registering a name that exists
 replaces it; the first definition stays reachable as `.name`, so a wrapper can
-call what it replaced. `run` returns nothing or an integer status. Its edits are
-staged and committed when it returns, as one undo step.
+call what it replaced. `run` returns nothing; its edits are staged and committed
+when it returns, as one undo step. `inv` is `{ key, count }`: the last key
+pressed as a key code (nil when no key ran it) and the numeric argument (nil
+when none was given).
 
 ## The buffer view (`buf`)
 
-What `run` and Lua-bound keys receive. Valid only until the callback returns;
-using it later raises.
+What `run` and Lua-bound keys receive. Valid only until the callback returns or
+suspends; using it later raises.
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `len` | `buf:len() -> integer` | key, no allocation | raises after expiry | #259 |
-| `cursor` | `buf:cursor() -> integer` (1-based) | key, no allocation | as above | #259 |
-| `byte` | `buf:byte(i) -> integer` or `nil` | key, no allocation | as above | #259 |
-| `has_prefix` | `buf:has_prefix(s) -> boolean` | key, no allocation | as above | #259 |
-| `text` | `buf:text() -> string` | key, **copies the whole buffer** into a Lua string | as above | #259 |
-| `sub` | `buf:sub(i, j) -> string` | key, **copies bytes `i..j`** | as above | #259 |
-| `insert` | `buf:insert(s)` at the cursor | key, staged | raises for a non-string | #259 |
-| `replace` | `buf:replace(i, j, s)` | key, staged | as above | #259 |
-| `set` | `buf:set(s)` | key, staged | as above | #259 |
-| `set_cursor` | `buf:set_cursor(i)` | key, staged | raises for a non-integer | #259 |
+| `len` | `buf:len() -> integer` | key, no allocation | raises after expiry | available |
+| `cursor` | `buf:cursor() -> integer` (1-based) | key, no allocation | as above | available |
+| `byte` | `buf:byte(i) -> integer` or `nil` | key, no allocation | as above | available |
+| `has_prefix` | `buf:has_prefix(s) -> boolean` | key, no allocation | as above | available |
+| `text` | `buf:text() -> string` | key, **copies the whole buffer** into a Lua string | as above | available |
+| `sub` | `buf:sub(i, j) -> string` | key, **copies bytes `i..j`** | as above | available |
+| `insert` | `buf:insert(s)` at the cursor | key, staged | raises for a non-string | available |
+| `replace` | `buf:replace(i, j, s)` | key, staged | as above | available |
+| `set` | `buf:set(s)` | key, staged | as above | available |
+| `set_cursor` | `buf:set_cursor(i)` | key, staged | raises for a non-integer | available |
+| `changed` | `buf:changed() -> boolean` | key, no allocation | raises after expiry | available |
+
+`buf:changed()` is true when the binding resumed after a `lesh.run` and the line
+was edited while it waited; it is false before any suspension.
 
 Positions clamp into range and snap to grapheme cluster boundaries, so a write
 cannot split a character.
@@ -198,12 +289,14 @@ cannot split a character.
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `set` | `lesh.theme.set(slot, style)` | config | raises for a style the style grammar rejects (`"cyan.bold"`, `"#89dceb"`, `"#fff+#333"`) | #259 |
-| table form | `lesh.theme.set{ [slot] = style, ... }` | config, one crossing | raises before anything applies | #259 |
+| `set` | `lesh.theme.set(slot, style)` | config | raises for a style the style grammar rejects (it accepts `"cyan.bold"`, `"#89dceb"`, `"#fff+#333"`) | available |
+| table form | `lesh.theme.set{ [slot] = style, ... }` | config, one crossing | raises before anything applies | available |
 
 Slots are the theme's names: `command.unknown`, `keyword`, `string.double`,
-`suggestion`, and any name a plugin interns. Today the same effect is
-`lesh.var.LESH_COLOR_COMMAND_UNKNOWN = "red.bold"`, which works now.
+`suggestion`, and any name a plugin interns. A slot's style is the variable
+`LESH_COLOR_<SLOT>` (`command.unknown` is `LESH_COLOR_COMMAND_UNKNOWN`), which
+`lesh.theme.set` writes, so `lesh.var.LESH_COLOR_COMMAND_UNKNOWN = "red.bold"`
+does the same without the style check.
 
 ## `lesh.on` — events
 
@@ -286,7 +379,7 @@ A reactor receives a request view like `buf` (read-only) and returns early when
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `lesh.api.<verb>` | the verb in `src/leshper/abi.h`, `src/ui/prompt/abi.h` or `src/runtime/abi.h`, `lesh_` dropped, arguments in the verb's order | the class of its caller | `LESH_ERR_INVAL` raises. Other negatives return `nil, name` (`"notfound"`, `"refused"`, `"superseded"`, `"recursion"`). `LESH_ERR_TOOSMALL` is retried inside and never returned. | available for the shell-state verbs below (#276); the editor and prompt verbs with #259 |
+| `lesh.api.<verb>` | the verb in `src/leshper/abi.h`, `src/ui/prompt/abi.h` or `src/runtime/abi.h`, `lesh_` dropped, arguments in the verb's order | the class of its caller | `LESH_ERR_INVAL` raises. Other negatives return `nil, name` (`"notfound"`, `"refused"`, `"superseded"`, `"recursion"`). `LESH_ERR_TOOSMALL` is retried inside and never returned. | available for the shell-state verbs (#276) and the keymap verbs (#259) below; the buffer and prompt verbs: no ticket |
 | `option_get` | `lesh.api.option_get(name) -> boolean` or `nil, "notfound"` | config | raises for a non-string name | available |
 | `option_name` | `lesh.api.option_name(index) -> string` or `nil, "notfound"`, 0-based, in `set -o` order | config | raises for a negative or non-number index | available |
 | `option_set` | `lesh.api.option_set({ NAME = boolean, ... }, file, line) -> failed[, failures]` | config, one crossing | raises for a wrong type before the crossing | available |
@@ -294,6 +387,15 @@ A reactor receives a request view like `buf` (read-only) and returns early when
 | `var_set`, `env_set` | `lesh.api.var_set({ NAME = string \| number \| false, ... }, file, line) -> failed[, failures]` | config, one crossing | raises for a wrong type before the crossing; per entry `"inval"` (bad name) or `"refused"` (readonly) | available |
 | `alias_set` | `lesh.api.alias_set({ NAME = string \| false, ... }, file, line) -> failed[, failures]` | config, one crossing | raises for a wrong type before the crossing; per entry `"inval"` (empty or `=`) or `"notfound"` (removing what is not there) | available |
 | `report` | `lesh.api.report(text)` writes `lesh: text` to stderr | config | raises for a non-string | available |
+| `key_lookup`, `key_name` | `lesh.api.key_lookup(name) -> code`; `lesh.api.key_name(index) -> string`, 0-based | config | raises for a wrong type; `nil, "notfound"` past the end or for an unknown name | available |
+| `action_id`, `keymap_id` | `lesh.api.action_id(name) -> id` | config | as above; `nil, "notfound"` with no line editor | available |
+| `action_name`, `keymap_name` | `lesh.api.action_name(index) -> string`, 0-based | config | as above | available |
+| `keymap_create` | `lesh.api.keymap_create(name, copy_of_id_or_0) -> id` | config | `nil, "notfound"` for an unknown `copy_of` | available |
+| `keymap_bind` | `lesh.api.keymap_bind({ map, action, n, key1, ..., keyn, ... }) -> failed[, failures]`, action 0 unbinds | config, one crossing | raises for a malformed list before the crossing; per entry `"inval"` (a key that cannot be bound) or `"notfound"` | available |
+| `action_register` | `lesh.api.action_register(name, fn, file, line, label) -> id` | config | raises for a bad name | available |
+| `style_check` | `lesh.api.style_check({ [slot] = style, ... }) -> nil` or the first bad slot | config | raises for a non-table | available |
+| `keyboard_protocol` | `lesh.api.keyboard_protocol() -> "kitty"` or `"legacy"` | config | none | available |
+| `run` | `lesh.api.run(argv, opts)`, what `lesh.run` calls after checking | as `lesh.run` | none of its own | available |
 
 Offsets are 0-based bytes, as in the ABI. Out-parameters become return values:
 `lesh.api.buffer_length(editor)` returns the length. A batch verb's per-entry

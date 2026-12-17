@@ -1,6 +1,13 @@
 #include "lua/api.h"
 
+#include "leshper/abi.h"
+#include "lua/key_bindings.h"
+#include "lua/run.h"
 #include "runtime/abi.h"
+
+#include <optional>
+#include <string>
+#include <string_view>
 
 extern "C" {
 #include "lauxlib.h"
@@ -29,6 +36,7 @@ enum class kind { boolean, string, value };
 constexpr int kBatch = 1;
 constexpr int kOut = 2;
 constexpr int kAnchors = 3;
+constexpr int kKeyBatch = 4;
 
 lesh_shell* shell_of(lua_State* L) {
 	return static_cast<lesh_shell*>(lua_touserdata(L, lua_upvalueindex(1)));
@@ -315,7 +323,351 @@ int api_report(lua_State* L) {
 	return 0;
 }
 
+// --- the editor's verbs (#259) ---------------------------------------------------
+//
+// Upvalue 3 of every function is the `key_bindings`, which carries the editor's
+// registry: null in a runtime with no editor attached, where these answer
+// `nil, "notfound"` rather than pretending a binding landed somewhere.
+
+key_bindings& bindings_of(lua_State* L) {
+	return *static_cast<key_bindings*>(lua_touserdata(L, lua_upvalueindex(3)));
+}
+
+lesh_registry* registry_of(lua_State* L) { return bindings_of(L).registry(); }
+
+int push_id(lua_State* L, int32_t rc, uint32_t id, const char* who) {
+	if (rc == LESH_OK) {
+		lua_pushinteger(L, static_cast<lua_Integer>(id));
+		return 1;
+	}
+	if (rc == LESH_ERR_INVAL)
+		luaL_error(L, "lesh.api.%s: invalid argument", who);
+	return push_failure(L, rc);
+}
+
+int api_key_lookup(lua_State* L) {
+	size_t n = 0;
+	const char* const name = check_name(L, "key_lookup", n);
+	uint32_t code = 0;
+	return push_id(L, lesh_key_lookup(name, n, &code), code, "key_lookup");
+}
+
+using name_at = int32_t (*)(lesh_registry*, size_t, char*, size_t, size_t*);
+
+int nth_name(lua_State* L, const char* who, name_at verb, bool needs_registry) {
+	if (lua_type(L, 1) != LUA_TNUMBER || lua_tonumber(L, 1) < 0)
+		luaL_error(L, "lesh.api.%s: index must be a non-negative number", who);
+	lesh_registry* const reg = registry_of(L);
+	if (needs_registry && reg == nullptr)
+		return push_failure(L, LESH_ERR_NOTFOUND);
+	const auto index = static_cast<size_t>(lua_tointeger(L, 1));
+	size_t capacity = 0;
+	char* out = out_buffer(L, 0, capacity);
+	size_t length = 0;
+	int32_t rc = verb(reg, index, out, capacity, &length);
+	if (rc == LESH_ERR_TOOSMALL) {
+		out = out_buffer(L, length, capacity);
+		rc = verb(reg, index, out, capacity, &length);
+	}
+	if (rc != LESH_OK)
+		return push_failure(L, rc);
+	lua_pushlstring(L, out, length);
+	return 1;
+}
+
+int32_t key_name_verb(lesh_registry*, size_t index, char* out, size_t capacity, size_t* length) {
+	return lesh_key_name(index, out, capacity, length);
+}
+
+int api_key_name(lua_State* L) { return nth_name(L, "key_name", &key_name_verb, false); }
+int api_action_name(lua_State* L) { return nth_name(L, "action_name", &lesh_action_name, true); }
+int api_keymap_name(lua_State* L) { return nth_name(L, "keymap_name", &lesh_keymap_name, true); }
+
+using id_of = int32_t (*)(lesh_registry*, const char*, size_t, uint32_t*);
+
+int id_lookup(lua_State* L, const char* who, id_of verb) {
+	size_t n = 0;
+	const char* const name = check_name(L, who, n);
+	lesh_registry* const reg = registry_of(L);
+	if (reg == nullptr)
+		return push_failure(L, LESH_ERR_NOTFOUND);
+	uint32_t id = 0;
+	return push_id(L, verb(reg, name, n, &id), id, who);
+}
+
+int api_action_id(lua_State* L) { return id_lookup(L, "action_id", &lesh_action_id); }
+int api_keymap_id(lua_State* L) { return id_lookup(L, "keymap_id", &lesh_keymap_id); }
+
+int api_keymap_create(lua_State* L) {
+	size_t n = 0;
+	const char* const name = check_name(L, "keymap_create", n);
+	const auto copy_of = static_cast<uint32_t>(luaL_optinteger(L, 2, 0));
+	lesh_registry* const reg = registry_of(L);
+	if (reg == nullptr)
+		return push_failure(L, LESH_ERR_NOTFOUND);
+	uint32_t id = 0;
+	return push_id(L, lesh_keymap_create(reg, name, n, copy_of, &id), id, "keymap_create");
+}
+
+// The key batch's scratch, one userdata grown only past its size: a header of
+// two capacities, then per entry a count, a keymap, an action and a status,
+// then the codes.
+struct key_batch {
+	size_t* counts;
+	uint32_t* keymaps;
+	uint32_t* actions;
+	int32_t* status;
+	uint32_t* keys;
+};
+
+key_batch key_room(lua_State* L, size_t entries, size_t codes) {
+	lua_rawgeti(L, lua_upvalueindex(2), kKeyBatch);
+	void* block = lua_touserdata(L, -1);
+	lua_pop(L, 1);
+	size_t cap_entries = block == nullptr ? 0 : static_cast<size_t*>(block)[0];
+	size_t cap_codes = block == nullptr ? 0 : static_cast<size_t*>(block)[1];
+	if (block == nullptr || cap_entries < entries || cap_codes < codes) {
+		cap_entries = entries < 64 ? 64 : entries;
+		cap_codes = codes < 128 ? 128 : codes;
+		const size_t bytes =
+			kHeader + cap_entries * (sizeof(size_t) + 2 * sizeof(uint32_t) + sizeof(int32_t))
+			+ cap_codes * sizeof(uint32_t);
+		block = lua_newuserdata(L, bytes);
+		static_cast<size_t*>(block)[0] = cap_entries;
+		static_cast<size_t*>(block)[1] = cap_codes;
+		lua_rawseti(L, lua_upvalueindex(2), kKeyBatch);
+	}
+	unsigned char* at = static_cast<unsigned char*>(block) + kHeader;
+	key_batch b{};
+	b.counts = reinterpret_cast<size_t*>(at);
+	at += cap_entries * sizeof(size_t);
+	b.keymaps = reinterpret_cast<uint32_t*>(at);
+	at += cap_entries * sizeof(uint32_t);
+	b.actions = reinterpret_cast<uint32_t*>(at);
+	at += cap_entries * sizeof(uint32_t);
+	b.status = reinterpret_cast<int32_t*>(at);
+	at += cap_entries * sizeof(int32_t);
+	b.keys = reinterpret_cast<uint32_t*>(at);
+	return b;
+}
+
+// `keymap_bind(flat)`: one list of `keymap, action, n, key1..keyn` per entry,
+// integers only, action 0 unbinding. Answers `failed`, and when it is not zero
+// a table from each failing entry's number (1-based) to its status name.
+int api_keymap_bind(lua_State* L) {
+	if (lua_type(L, 1) != LUA_TTABLE)
+		luaL_error(L, "lesh.api.keymap_bind: expected a table, not %s", luaL_typename(L, 1));
+	const auto total = static_cast<size_t>(lua_objlen(L, 1));
+	// Pass one: the shape, so a malformed list raises before anything crosses.
+	size_t entries = 0;
+	size_t codes = 0;
+	for (size_t at = 1; at <= total;) {
+		for (size_t k = 0; k < 3; ++k) {
+			lua_rawgeti(L, 1, static_cast<int>(at + k));
+			const bool number = lua_type(L, -1) == LUA_TNUMBER;
+			lua_pop(L, 1);
+			if (!number)
+				luaL_error(L, "lesh.api.keymap_bind: entry %d: integers expected",
+				           static_cast<int>(entries + 1));
+		}
+		lua_rawgeti(L, 1, static_cast<int>(at + 2));
+		const auto n = static_cast<size_t>(lua_tointeger(L, -1));
+		lua_pop(L, 1);
+		if (at + 2 + n > total)
+			luaL_error(L, "lesh.api.keymap_bind: entry %d: short of keys", static_cast<int>(entries + 1));
+		codes += n;
+		at += 3 + n;
+		++entries;
+	}
+	lesh_registry* const reg = registry_of(L);
+	if (reg == nullptr)
+		return push_failure(L, LESH_ERR_NOTFOUND);
+	const key_batch b = key_room(L, entries, codes);
+	size_t at = 1;
+	size_t code_at = 0;
+	for (size_t i = 0; i < entries; ++i) {
+		lua_rawgeti(L, 1, static_cast<int>(at));
+		lua_rawgeti(L, 1, static_cast<int>(at + 1));
+		lua_rawgeti(L, 1, static_cast<int>(at + 2));
+		b.keymaps[i] = static_cast<uint32_t>(lua_tointeger(L, -3));
+		b.actions[i] = static_cast<uint32_t>(lua_tointeger(L, -2));
+		b.counts[i] = static_cast<size_t>(lua_tointeger(L, -1));
+		lua_pop(L, 3);
+		for (size_t k = 0; k < b.counts[i]; ++k) {
+			lua_rawgeti(L, 1, static_cast<int>(at + 3 + k));
+			b.keys[code_at++] = static_cast<uint32_t>(lua_tonumber(L, -1));
+			lua_pop(L, 1);
+		}
+		at += 3 + b.counts[i];
+	}
+	const int32_t failed =
+		lesh_keymap_bind(reg, b.keymaps, b.keys, b.counts, b.actions, entries, b.status);
+	if (failed == LESH_ERR_INVAL)
+		luaL_error(L, "lesh.api.keymap_bind: invalid argument");
+	lua_pushinteger(L, failed);
+	if (failed == 0)
+		return 1;
+	lua_newtable(L);
+	for (size_t i = 0; i < entries; ++i)
+		if (b.status[i] != LESH_OK) {
+			lua_pushstring(L, status_name(b.status[i]));
+			lua_rawseti(L, -2, static_cast<int>(i + 1));
+		}
+	return 2;
+}
+
+// `style_check(map)`: nil when every value is a style the theme's grammar
+// accepts, else the first key (in `next` order) whose value is not.
+int api_style_check(lua_State* L) {
+	if (lua_type(L, 1) != LUA_TTABLE)
+		luaL_error(L, "lesh.api.style_check: expected a table, not %s", luaL_typename(L, 1));
+	lua_pushnil(L);
+	while (lua_next(L, 1) != 0) {
+		size_t n = 0;
+		const char* const spec = lua_type(L, -1) == LUA_TSTRING ? lua_tolstring(L, -1, &n) : nullptr;
+		lua_pop(L, 1);
+		if (spec == nullptr || lesh_style_check(spec, n) != LESH_OK)
+			return 1;   // the key, left on the stack by lua_next
+	}
+	lua_pushnil(L);
+	return 1;
+}
+
+// `action_register(name, fn, file, line, label)` -> id. A bad name raises: it
+// is the caller's mistake.
+int api_action_register(lua_State* L) {
+	size_t n = 0;
+	const char* const name = check_name(L, "action_register", n);
+	luaL_checktype(L, 2, LUA_TFUNCTION);
+	size_t file_len = 0;
+	const char* const file = lua_type(L, 3) == LUA_TSTRING ? lua_tolstring(L, 3, &file_len) : "";
+	const auto line = static_cast<uint32_t>(lua_tointeger(L, 4));
+	size_t label_len = 0;
+	const char* const label = lua_type(L, 5) == LUA_TSTRING ? lua_tolstring(L, 5, &label_len) : "";
+	key_bindings& kb = bindings_of(L);
+	const int32_t rc = kb.register_action(L, std::string_view{name, n}, 2,
+	                                      std::string_view{file, file_len}, line,
+	                                      std::string_view{label, label_len});
+	if (rc == LESH_ERR_INVAL || rc == LESH_ERR_REFUSED)
+		luaL_error(L, "lesh.api.action_register: %s: %s", name,
+		           rc == LESH_ERR_REFUSED ? "a dot name is an original and cannot be registered"
+		                                  : "not a snake_case name");
+	if (rc != LESH_OK)
+		return push_failure(L, rc);
+	uint32_t id = 0;
+	return push_id(L, lesh_action_id(kb.registry(), name, n, &id), id, "action_register");
+}
+
+int api_keyboard_protocol(lua_State* L) {
+	binding_host* const host = bindings_of(L).host();
+	if (host != nullptr && host->kitty_keyboard())
+		lua_pushliteral(L, "kitty");
+	else
+		lua_pushliteral(L, "legacy");
+	return 1;
+}
+
+// `run(argv, opts)`'s reading half. The prelude checked every type; this reads
+// and skips what it does not expect.
+void read_spec(lua_State* L, run_spec& spec) {
+	const auto n = static_cast<int>(lua_objlen(L, 1));
+	for (int i = 1; i <= n; ++i) {
+		lua_rawgeti(L, 1, i);
+		size_t len = 0;
+		const char* s = lua_tolstring(L, -1, &len);
+		spec.argv.emplace_back(s == nullptr ? "" : s, s == nullptr ? 0 : len);
+		lua_pop(L, 1);
+	}
+	if (lua_type(L, 2) != LUA_TTABLE)
+		return;
+	const auto text = [&](const char* field, std::optional<std::string>& into) {
+		lua_getfield(L, 2, field);
+		if (lua_type(L, -1) == LUA_TSTRING) {
+			size_t len = 0;
+			const char* s = lua_tolstring(L, -1, &len);
+			into.emplace(s, len);
+		}
+		lua_pop(L, 1);
+	};
+	const auto flag = [&](const char* field, bool& into) {
+		lua_getfield(L, 2, field);
+		if (lua_type(L, -1) == LUA_TBOOLEAN)
+			into = lua_toboolean(L, -1) != 0;
+		lua_pop(L, 1);
+	};
+	text("cwd", spec.cwd);
+	text("stdin", spec.stdin_data);
+	flag("clear_env", spec.clear_env);
+	flag("stdout", spec.capture_stdout);
+	flag("stderr", spec.capture_stderr);
+	flag("tty", spec.tty);
+	lua_getfield(L, 2, "timeout");
+	if (lua_type(L, -1) == LUA_TNUMBER)
+		spec.timeout = lua_tonumber(L, -1);
+	lua_pop(L, 1);
+	lua_getfield(L, 2, "max_bytes");
+	if (lua_type(L, -1) == LUA_TNUMBER && lua_tonumber(L, -1) >= 0)
+		spec.max_bytes = static_cast<size_t>(lua_tonumber(L, -1));
+	lua_pop(L, 1);
+	lua_getfield(L, 2, "env");
+	if (lua_type(L, -1) == LUA_TTABLE) {
+		lua_pushnil(L);
+		while (lua_next(L, -2) != 0) {
+			if (lua_type(L, -2) == LUA_TSTRING) {
+				size_t kl = 0;
+				const char* k = lua_tolstring(L, -2, &kl);
+				std::optional<std::string> value;
+				if (lua_type(L, -1) == LUA_TSTRING || lua_type(L, -1) == LUA_TNUMBER) {
+					lua_pushvalue(L, -1);
+					size_t vl = 0;
+					const char* v = lua_tolstring(L, -1, &vl);
+					value.emplace(v, vl);
+					lua_pop(L, 1);
+				}
+				spec.env.emplace_back(std::string{k, kl}, std::move(value));
+			}
+			lua_pop(L, 1);
+		}
+	}
+	lua_pop(L, 1);
+}
+
+int api_run(lua_State* L) {
+	if (lua_type(L, 1) != LUA_TTABLE)
+		luaL_error(L, "lesh.api.run: argv must be a list, not %s", luaL_typename(L, 1));
+	key_bindings& kb = bindings_of(L);
+	run_spec* spec = nullptr;
+	if (kb.suspend(L, spec)) {
+		read_spec(L, *spec);
+		// THE BINDING'S COROUTINE YIELDS HERE, straight out of this C function -
+		// no C frame between it and the `lua_resume` that started it - and the
+		// host's `lua_resume` hands the answer back as this call's results.
+		return lua_yield(L, 0);
+	}
+	int pushed = 0;
+	{
+		run_spec blocking;
+		read_spec(L, blocking);
+		run_outcome outcome;
+		run_blocking(blocking, kb.shell(), outcome);
+		pushed = push_run_answer(L, outcome);
+	}
+	return pushed;
+}
+
 constexpr luaL_Reg kVerbs[] = {
+	{"key_lookup", api_key_lookup},
+	{"key_name", api_key_name},
+	{"action_id", api_action_id},
+	{"action_name", api_action_name},
+	{"action_register", api_action_register},
+	{"keymap_id", api_keymap_id},
+	{"keymap_name", api_keymap_name},
+	{"keymap_create", api_keymap_create},
+	{"keymap_bind", api_keymap_bind},
+	{"style_check", api_style_check},
+	{"keyboard_protocol", api_keyboard_protocol},
+	{"run", api_run},
 	{"option_get", api_option_get}, {"option_set", api_option_set},
 	{"option_name", api_option_name}, {"var_get", api_var_get},
 	{"var_set", api_var_set},         {"env_get", api_env_get},
@@ -325,18 +677,19 @@ constexpr luaL_Reg kVerbs[] = {
 
 } // namespace
 
-void push_api(lua_State* L, lesh_shell* shell) {
+void push_api(lua_State* L, lesh_shell* shell, key_bindings& bindings) {
 	lua_createtable(L, 0, static_cast<int>(sizeof kVerbs / sizeof kVerbs[0]));
 	const int api = lua_gettop(L);
 	// The binding's own table, shared by every verb as upvalue 2.
-	lua_createtable(L, 3, 0);
+	lua_createtable(L, 4, 0);
 	lua_newtable(L);
 	lua_rawseti(L, -2, kAnchors);
 	const int own = lua_gettop(L);
 	for (const luaL_Reg& verb : kVerbs) {
 		lua_pushlightuserdata(L, shell);
 		lua_pushvalue(L, own);
-		lua_pushcclosure(L, verb.func, 2);
+		lua_pushlightuserdata(L, &bindings);
+		lua_pushcclosure(L, verb.func, 3);
 		lua_setfield(L, api, verb.name);
 	}
 	lua_pop(L, 1);

@@ -93,6 +93,9 @@
 #include "leshper/surface.h"
 #include "fiber/scheduler.h"
 #include "fiber/slot.h"
+#include "lua/key_bindings.h"
+#include "lua/run.h"
+#include "lua/runtime.h"
 #include "runtime/cooperation.h"
 #include "ui/consoles.h"
 #include "ui/reactor_call.h"
@@ -1011,8 +1014,54 @@ public:
 		return _terminal.keyboard();
 	}
 
+	// --- Lua key bindings (#259) ---------------------------------------------
+	//
+	// A binding that calls `lesh.run` yields, and the loop runs the program
+	// while it goes on reading keys and painting: the child's pipes join the
+	// poll set, its deadline joins the timeout, and when it is over the binding
+	// is resumed through the `lua_resume` action, dispatched as a timer
+	// expiry is - an event `step` runs against a live editor. `tty = true` is
+	// the other path: the frame is erased, the terminal handed over as a bound
+	// function's is, and the loop waits for the child before it comes back.
+	//
+	// Ctrl-C while any run is pending cancels the runs - SIGINT to each child's
+	// process group, the binding abandoned - and not the line.
+	//
+	// `lua` is the session's runtime; null (the default) is no Lua at all.
+	void attach_lua(lua::runtime* lua) noexcept { _lua = lua; }
+	[[nodiscard]] lua::binding_host& lua_host() noexcept { return _lua_host; }
+	// Programs running for suspended bindings right now.
+	[[nodiscard]] std::size_t lua_runs() const noexcept;
+
+	static constexpr std::size_t kMaxLuaRuns = 4;
+
 private:
 	using clock = std::chrono::steady_clock;
+
+	class lua_binding_host final : public lua::binding_host {
+	public:
+		explicit lua_binding_host(event_loop& on) noexcept : _loop(&on) {}
+		[[nodiscard]] bool kitty_keyboard() const noexcept override {
+			return _loop->_terminal.keyboard() == terminal::keyboard_protocol::kitty;
+		}
+		void binding_suspended() noexcept override { _loop->_lua_requested = true; }
+
+	private:
+		event_loop* _loop;
+	};
+	struct lua_run {
+		lua::child_run child;
+		std::uint32_t slot = 0;
+		bool busy = false;
+		// Ctrl-C reached it: the binding is abandoned once the child is reaped.
+		bool cancelled = false;
+	};
+	[[nodiscard]] lua::key_bindings* lua_bindings() const noexcept;
+	void start_lua_runs();
+	void run_lua_on_tty(std::uint32_t slot, const lua::run_spec& spec);
+	void service_lua_runs();
+	void owe_lua_resumes();
+	bool interrupt_lua_runs();
 
 	void drain_tty(leshper::input_instant now, turn_result& result);
 	// #278's three. The decoder's reports handed to the terminal; a command about
@@ -1375,8 +1424,10 @@ private:
 	// the fixed topics plus whatever descriptors `_awaits` names, so the array is
 	// sized for both and `turn` fills as many of its slots as this turn needs.
 	// The `watch` topic is one topic and up to `kMaxWatches` descriptors.
+	// And three per Lua run (#259): stdout, stderr and the stdin pipe.
 	std::array<struct pollfd, static_cast<std::size_t>(topic::count_) + (kMaxWatches - 1) +
-	                              kMaxAwaits * runtime::cooperation::kMaxWakeDescriptors>
+	                              kMaxAwaits * runtime::cooperation::kMaxWakeDescriptors
+	                              + kMaxLuaRuns * 3>
 		_poll{};
 
 	// One armed timer, WHOLE (#168), and the host owns it: an `arm_timer` effect
@@ -1501,6 +1552,18 @@ private:
 	std::int32_t _exit_status = 0;
 	bool _needs_render = false;
 	bool _stopping = false;
+
+	// #259. See `attach_lua`.
+	lua::runtime* _lua = nullptr;
+	lua_binding_host _lua_host{*this};
+	std::array<lua_run, kMaxLuaRuns> _lua_runs{};
+	std::size_t _lua_busy = 0;
+	// A binding suspended during this event's dispatch.
+	bool _lua_requested = false;
+	// Runs that are over and whose bindings wait for a `lua_resume` the loop has
+	// not dispatched yet - held while a command or a pick has the terminal.
+	std::size_t _lua_resumes_owed = 0;
+	std::uint32_t _lua_resume_action = 0;
 };
 
 // THE RUNTIME'S HOST, AND THE WHOLE OF WHAT THE EXECUTOR LEARNS.

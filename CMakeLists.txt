@@ -142,8 +142,8 @@ enable_testing()
 # Current graph:
 #
 #   lesh_options ──► lesh_substrate ──► lesh_syntax ──► lesh_runtime ──► lesh_lua ─┐
-#                            │                                          ▼          ▼
-#                            └───────────► lesh_leshper ──────────► lesh_ui ─────────────────► lesh
+#                            │                                          ▲ ▼        ▼
+#                            └───────────► lesh_leshper ────────────────┴► lesh_ui ───────────► lesh
 #                                                                      │                       ▲
 #                                                                      └─► lesh_leshnici ──────┘
 #
@@ -151,6 +151,7 @@ enable_testing()
 # (extension builtins, #165); it is still named only by `src/main.cpp`.
 #
 # `lesh_leshper` is the EDITOR and `lesh_ui` is the HOST that drives it (#168).
+# `lesh_lua` links it too (#259), for the editor's ABI: keymaps, actions, keys.
 #
 # `lesh_fiber` (#198) hangs off `lesh_substrate` BESIDE `lesh_leshper`, and since
 # #202 `lesh_ui` links it: `event_loop` owns the scheduler and every reactor is a
@@ -317,6 +318,7 @@ add_library(lesh_leshper STATIC
 	src/leshper/event.h
 	src/leshper/keymap.cpp
 	src/leshper/keymap.h
+	src/leshper/key_codes.cpp
 	src/leshper/kill_store.cpp
 	src/leshper/kill_store.h
 	src/leshper/vi.cpp
@@ -476,14 +478,20 @@ add_library(lesh_lua STATIC
 	src/lua/bindings.h
 	src/lua/cache.cpp
 	src/lua/cache.h
+	src/lua/key_bindings.cpp
+	src/lua/key_bindings.h
 	src/lua/locations.cpp
 	src/lua/locations.h
 	src/lua/prelude.h
 	src/lua/prelude.lua
 	"${CMAKE_CURRENT_BINARY_DIR}/generated/lua/prelude.cpp"
+	src/lua/run.cpp
+	src/lua/run.h
 	src/lua/runtime.cpp
 	src/lua/runtime.h)
-target_link_libraries(lesh_lua PUBLIC lesh_runtime PRIVATE lesh_luajit)
+# `lesh_leshper` because `lesh.keymap`, `lesh.action` and the keys bound to Lua
+# (#259) speak the editor's flat ABI - `leshper/abi.h` and nothing above it.
+target_link_libraries(lesh_lua PUBLIC lesh_runtime lesh_leshper PRIVATE lesh_luajit)
 
 
 # ui: THE HOST. The session that runs an interactive shell, the loop that drives
@@ -542,6 +550,7 @@ add_library(lesh_ui STATIC
 	src/ui/history/vacuum.cpp
 	src/ui/history/vacuum.h
 	src/ui/loop.cpp
+	src/ui/lua_host.cpp
 	src/ui/loop.h
 	src/ui/prompt/abi.h
 	src/ui/prompt/prompt.cpp
@@ -674,6 +683,7 @@ add_executable(lesh_tests
 	tests/unit/leshper_replay_tests.cpp
 	tests/unit/log_tests.cpp
 	tests/unit/lua_tests.cpp
+	tests/unit/lua_keys_tests.cpp
 	tests/unit/leshper_decoration_tests.cpp
 	tests/unit/leshper_layout_tests.cpp
 	tests/unit/leshper_pager_tests.cpp

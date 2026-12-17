@@ -10,6 +10,11 @@
 #include "leshper/host.h"
 #include "leshper/registry.h"
 #include "leshnici/leshnici.h"
+#include "lua/key_bindings.h"
+#include "lua/locations.h"
+#include "lua/run.h"
+#include "lua/runtime.h"
+#include "runtime/executor.h"
 #include "ui/prompt/prompt.h"
 #include "ui/history/directories.h"
 #include "ui/history/store.h"
@@ -1767,4 +1772,188 @@ TEST_F(AllocationTest, ReSettingANameToAValueThatFitsReusesItsStorage) {
 	EXPECT_EQ(value, again_vars.value_text[5]);
 	EXPECT_TRUE(state.is_exported("V5"));
 }
+
+// --- #259: Lua key bindings ---------------------------------------------------
+//
+// "LESH'S SIDE" is every malloc in the window minus the ones the Lua heap made:
+// the runtime counts its own allocator (`key_bindings::lua_allocations`), and
+// the debug LuaJIT is built with the system allocator, so both halves land in
+// the same hook. A binding's own Lua - a table it builds, a string it concatenates
+// - is the user's cost and not this channel's.
+
+namespace {
+
+// Lesh's share of `counted`. Where the Lua heap is the system allocator (the
+// macOS debug LuaJIT) its allocations are in `counted` and come off; where it
+// is LuaJIT's own (Linux), none of them reached malloc and `counted` is all
+// lesh's. Fewer mallocs than Lua allocations can only mean the second.
+size_t lesh_side(size_t counted, std::uint64_t lua_made) {
+	return counted >= lua_made ? counted - static_cast<size_t>(lua_made) : counted;
+}
+
+struct lua_editor {
+	lesh::testing::temp_path dir;
+	buffer_pool pool{BUFFER_POOL_SIZE};
+	runtime::shell_state shell;
+	runtime::tree_walking_executor executor{pool, shell};
+	lua::runtime lua{shell, executor, lua::locations{dir.file("config"), dir.file("cache")}};
+	leshper::state s;
+
+	lua_editor() {
+		lua.set_reporting(false);
+		lua.attach_editor(&leshper::context_of(s).actions(), nullptr);
+	}
+	bool run(std::string_view code) { return lua.run_string(code, "t"); }
+	void press_ctrl_g() {
+		s.cursor = s.buffer.end_position();
+		(void)leshper::step(s, leshper::key_event::of(char32_t{0x07}));
+	}
+};
+
+// A host that records, so a binding's `lesh.run` suspends.
+struct quiet_host final : lua::binding_host {
+	[[nodiscard]] bool kitty_keyboard() const noexcept override { return false; }
+	void binding_suspended() noexcept override {}
+};
+
+} // namespace
+
+TEST_F(AllocationTest, ANamedActionBoundFromLuaCostsAKeystrokeNoHeap) {
+	// The key is bound through `lesh.keymap`, and what it reaches is the same
+	// table row `bind` writes: a name, dispatched as every named action is. Lua
+	// is not on the path at all.
+	lua_editor e;
+	ASSERT_TRUE(e.run("lesh.keymap.set('emacs', 'ctrl+g', lesh.actions.backward_char)"))
+		<< e.lua.last_error();
+	leshper::apply_edit(e.s, leshper::position{}, leshper::position{}, "echo hello world");
+	for (int i = 0; i < 8; ++i)
+		e.press_ctrl_g();
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			e.press_ctrl_g();
+	});
+	EXPECT_EQ(counted, 0u) << "a Lua-bound named action reached the heap";
+}
+
+TEST_F(AllocationTest, ALuaBoundKeyCostsLeshNoHeap) {
+	// The trampoline, the pooled coroutine, the view, the invocation table and
+	// the timing wrapper: none allocate once a slot is warm. The function reads
+	// through every allocation-free view method.
+	lua_editor e;
+	ASSERT_TRUE(e.run("lesh.keymap.set('emacs', 'ctrl+g', function(buf, inv)\n"
+	                  "  local n = buf:len() + buf:cursor() + (buf:byte(1) or 0)\n"
+	                  "  local p = buf:has_prefix('echo')\n"
+	                  "end)"))
+		<< e.lua.last_error();
+	leshper::apply_edit(e.s, leshper::position{}, leshper::position{}, "echo hello world");
+	for (int i = 0; i < 8; ++i)
+		e.press_ctrl_g();
+	const std::uint64_t lua_before = lua::key_bindings::lua_allocations();
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			e.press_ctrl_g();
+	});
+	const std::uint64_t lua_made = lua::key_bindings::lua_allocations() - lua_before;
+	EXPECT_EQ(lesh_side(counted, lua_made), 0u) << "lesh's side of a Lua-bound key reached the heap ("
+	                                  << counted << " in all, " << lua_made << " Lua's)";
+}
+
+TEST_F(AllocationTest, SuspendingAndResumingABindingCostsLeshNoHeap) {
+	// `lesh.run` from a binding: the yield, the request the host takes, the
+	// outcome it fills and the `lua_resume` that hands it back. The program is
+	// not run - the host plays its part with a canned outcome - because a spawn
+	// is the program's cost and not the suspension's. Building the result table
+	// is Lua's, and subtracted.
+	lua_editor e;
+	quiet_host host;
+	e.lua.attach_editor(&leshper::context_of(e.s).actions(), &host);
+	ASSERT_TRUE(e.run("lesh.keymap.set('emacs', 'ctrl+g', function(buf)\n"
+	                  "  local r = lesh.run{ 'true' }\n"
+	                  "  local ok = r.ok\n"
+	                  "end)"))
+		<< e.lua.last_error();
+	leshper::registry& actions = leshper::context_of(e.s).actions();
+	const auto round = [&] {
+		e.press_ctrl_g();
+		std::uint32_t slot = 0;
+		const lua::run_spec* spec = nullptr;
+		(void)e.lua.bindings()->take_request(slot, spec, e.s.gen.value());
+		lua::run_outcome& outcome = e.lua.bindings()->outcome_of(slot);
+		outcome.started = true;
+		outcome.code = 0;
+		e.lua.bindings()->complete(slot, outcome);
+		(void)leshper::context_of(e.s).loop().invoke(e.s, lua::kResumeAction, {});
+	};
+	(void)actions;
+	for (int i = 0; i < 8; ++i)
+		round();
+	const std::uint64_t lua_before = lua::key_bindings::lua_allocations();
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			round();
+	});
+	const std::uint64_t lua_made = lua::key_bindings::lua_allocations() - lua_before;
+	EXPECT_EQ(lesh_side(counted, lua_made), 0u) << "lesh's side of a suspend and resume reached the heap ("
+	                                  << counted << " in all, " << lua_made << " Lua's)";
+}
+
+TEST_F(AllocationTest, ComposingAKeyWithKCostsNoHeapAtAll) {
+	// `K(...)` is `bit.bor` over its arguments: numbers in, a number out. Not
+	// lesh's side only - the whole of it, Lua included.
+	lua_editor e;
+	ASSERT_TRUE(e.run("K = lesh.keys\n"
+	                  "function compose()\n"
+	                  "  local k\n"
+	                  "  for i = 1, 100 do k = K(K.ctrl, K.alt, K.g) end\n"
+	                  "  return k\n"
+	                  "end\n"
+	                  "compose()"))
+		<< e.lua.last_error();
+	const size_t counted = mallocs_during([&] { (void)e.run("compose()"); });
+	// `run_string` loads a chunk, which is Lua's and not the composition's: the
+	// same call with an empty body is the baseline.
+	ASSERT_TRUE(e.run("function compose() end")) << e.lua.last_error();
+	const size_t baseline = mallocs_during([&] { (void)e.run("compose()"); });
+	EXPECT_EQ(counted, baseline) << "K(...) allocated (" << counted << " against " << baseline << ")";
+}
+
+TEST_F(AllocationTest, TheKeyBatchCostsLeshAtMostOneMallocPerStoredBinding) {
+	// One crossing for the whole batch: the scratch it decodes into is warm, so
+	// the crossing itself is free, and what remains is the keymap storing each
+	// binding - its entry, at most one allocation each.
+	lua_editor e;
+	ASSERT_TRUE(e.run("local K, M = lesh.keys, lesh.keymaps\n"
+	                  "flat = {}\n"
+	                  "for d = 0, 9 do\n"
+	                  "  for _, m in ipairs{ K.ctrl, K.alt } do\n"
+	                  "    for _, x in ipairs{ K.x, K.y } do\n"
+	                  "      local f = flat\n"
+	                  "      f[#f+1] = M.emacs; f[#f+1] = lesh.actions.backward_char; f[#f+1] = 2\n"
+	                  "      f[#f+1] = K(m, x); f[#f+1] = K(K.alt, 48 + d)\n"
+	                  "    end\n"
+	                  "  end\n"
+	                  "end\n"
+	                  "assert(lesh.api.keymap_bind(flat) == 0)"))
+		<< e.lua.last_error();
+	constexpr size_t kBindings = 40;
+	// Warm, rebinding the same keys: the crossing alone.
+	ASSERT_TRUE(e.run("assert(lesh.api.keymap_bind(flat) == 0)")) << e.lua.last_error();
+	const size_t baseline = mallocs_during([&] { (void)e.run("local x = 0"); });
+	std::uint64_t lua_before = lua::key_bindings::lua_allocations();
+	const size_t rebinding = mallocs_during([&] { (void)e.run("lesh.api.keymap_bind(flat)"); });
+	std::uint64_t lua_made = lua::key_bindings::lua_allocations() - lua_before;
+	EXPECT_LE(lesh_side(rebinding, lua_made), baseline) << "the warm crossing reached the heap";
+
+	// New bindings: a fresh keymap copied from nothing, the same forty keys.
+	ASSERT_TRUE(e.run("local id = lesh.keymap.new('fresh')\n"
+	                  "for i = 1, #flat, 5 do flat[i] = id end"))
+		<< e.lua.last_error();
+	lua_before = lua::key_bindings::lua_allocations();
+	const size_t storing = mallocs_during([&] { (void)e.run("lesh.api.keymap_bind(flat)"); });
+	lua_made = lua::key_bindings::lua_allocations() - lua_before;
+	EXPECT_LE(lesh_side(storing, lua_made), kBindings + baseline)
+		<< "more than one allocation per stored binding (" << lesh_side(storing, lua_made) << " for "
+		<< kBindings << ")";
+}
+
 #endif

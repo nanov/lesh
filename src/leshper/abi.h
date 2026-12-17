@@ -111,13 +111,20 @@ typedef struct lesh_request lesh_request;
  * action's own: a wrapper registered over `accept_line` and delegating to
  * `.accept_line` sees the name the user's key was bound to. `keys` is a byte
  * sequence, not a string - it is what the terminal sent - and is NULL with
- * length zero when the invocation did not come from a key. */
+ * length zero when the invocation did not come from a key.
+ *
+ * `key` (#259) is the LAST key of the sequence that dispatched it, as a key
+ * code (see "Key codes" below): what `lesh_key_lookup` and the modifier bits
+ * spell, so Ctrl-G from a legacy terminal (U+0007) is ctrl plus `g`, and
+ * Alt-7 - which `keys` cannot show, being no text - is alt plus `7`. Which
+ * digit an `any_digit` binding was pressed with. 0 when no key did. */
 typedef struct lesh_invocation {
 	const char* action_name;
 	const char* keys;
 	size_t keys_length;
 	int64_t numeric_argument;
 	int32_t has_numeric_argument;
+	uint32_t key;
 } lesh_invocation;
 
 /* An action.
@@ -1081,6 +1088,91 @@ int32_t lesh_pager_show(lesh_editor* editor);
  * old filter push types nothing rather than half-working. */
 int32_t lesh_pager_filter_push(lesh_editor* editor, const char* bytes, size_t length);
 int32_t lesh_pager_filter_pop(lesh_editor* editor);
+
+/* ------------------------------------------------------------------------- */
+/* Key codes, keymap ids and action ids (#259, ADR-0013 "Keys are integers")  */
+/*                                                                            */
+/* A KEY IS ONE INTEGER: a codepoint, a named key or a key class in the low    */
+/* 21 bits, and four modifiers above it. Each modifier owns TWO bits, its flag */
+/* and a guard above the flag: OR-ing a modifier twice is harmless, and ADDING */
+/* it twice carries into the guard, which every verb below refuses as          */
+/* LESH_ERR_INVAL rather than reading as another modifier. 29 bits in all, so  */
+/* a Lua number holds one exactly and `bit.bor` composes them.                 */
+/*                                                                            */
+/* An uppercase ASCII letter is SHIFT plus the lowercase letter: there is one  */
+/* code per key. Ctrl plus a letter is the letter with LESH_KEY_CTRL, never    */
+/* the C0 control - the verbs fold it into what the decoder produces.          */
+/*                                                                            */
+/* KEYMAPS AND ACTIONS HAVE IDS TOO: small integers minted by name, stable for */
+/* the registry's life, never 0. A binding names both by id, so a crossing     */
+/* carries integers only and no name is parsed or looked up at a keypress.     */
+/* ------------------------------------------------------------------------- */
+
+#define LESH_KEY_VALUE_MASK 0x1FFFFFu
+#define LESH_KEY_NAMED_BASE 0x110000u /* + the decoder's named-key index */
+#define LESH_KEY_CLASS_BASE 0x1F0000u /* + a class below */
+#define LESH_KEY_ANY_DIGIT (LESH_KEY_CLASS_BASE + 1u)
+#define LESH_KEY_ANY_LETTER (LESH_KEY_CLASS_BASE + 2u)
+#define LESH_KEY_SHIFT (1u << 21)
+#define LESH_KEY_ALT (1u << 23)
+#define LESH_KEY_CTRL (1u << 25)
+#define LESH_KEY_SUPER (1u << 27)
+#define LESH_KEY_GUARDS ((1u << 22) | (1u << 24) | (1u << 26) | (1u << 28))
+
+/* The code for one key NAME: a base key (`g`, `enter`, `f5`, `pageup`), a
+ * modifier (`ctrl`, `alt`, `shift`, `super`), a class (`any_digit`,
+ * `any_letter`), or any single UTF-8 character (`/`, `G` - which is shift plus
+ * `g`). LESH_ERR_NOTFOUND for anything else. Pure: no handle. */
+int32_t lesh_key_lookup(const char* name, size_t name_len, uint32_t* out);
+
+/* The `index`th name `lesh_key_lookup` knows beyond single characters,
+ * 0-based; LESH_ERR_NOTFOUND past the last. For a binding's did-you-mean and
+ * for generating its constants. */
+int32_t lesh_key_name(size_t index, char* out, size_t capacity, size_t* length_out);
+
+
+/* An action's id. LESH_ERR_NOTFOUND when no action of that name is
+ * registered. */
+int32_t lesh_action_id(lesh_registry* registry, const char* name, size_t name_len,
+                       uint32_t* out);
+
+/* The `index`th registered action name in name order, `.name` originals
+ * included; LESH_ERR_NOTFOUND past the last. */
+int32_t lesh_action_name(lesh_registry* registry, size_t index, char* out, size_t capacity,
+                         size_t* length_out);
+
+/* A keymap's id. LESH_ERR_NOTFOUND when there is none of that name. */
+int32_t lesh_keymap_id(lesh_registry* registry, const char* name, size_t name_len,
+                       uint32_t* out);
+
+/* The `index`th keymap name in name order; LESH_ERR_NOTFOUND past the last. */
+int32_t lesh_keymap_name(lesh_registry* registry, size_t index, char* out, size_t capacity,
+                         size_t* length_out);
+
+/* Creates (or replaces) keymap `name`, empty or as a copy of `copy_of` (an id;
+ * 0 for none), and answers its id. LESH_ERR_INVAL for an empty name,
+ * LESH_ERR_NOTFOUND for a `copy_of` that is not a keymap. */
+int32_t lesh_keymap_create(lesh_registry* registry, const char* name, size_t name_len,
+                           uint32_t copy_of, uint32_t* out);
+
+/* Binds a batch: entry `i` binds the next `key_counts[i]` codes of `keys` in
+ * keymap `keymaps[i]` to action `actions[i]`, or unbinds them when the action
+ * is 0. The same table `bind` edits, so a key bound here costs at a keypress
+ * exactly what a default binding costs.
+ *
+ * Per entry: LESH_OK; LESH_ERR_NOTFOUND for an unknown keymap or action id;
+ * LESH_ERR_INVAL for a bad key - a guard bit set, a value that is no key, a
+ * class anywhere but last or with ctrl or shift, `super` (which the decoder
+ * cannot report yet), or no keys at all. Answers how many entries did not
+ * apply, or LESH_ERR_INVAL for a malformed call. Reserves room for the whole
+ * batch in one step: at most one allocation per stored binding. */
+int32_t lesh_keymap_bind(lesh_registry* registry, const uint32_t* keymaps, const uint32_t* keys,
+                         const size_t* key_counts, const uint32_t* actions, size_t count,
+                         int32_t* status);
+
+/* LESH_OK when `spec` is a style the theme's grammar accepts (`cyan.bold`,
+ * `#89dceb`, `#fff+#333`, the empty spec), LESH_ERR_INVAL when not. Pure. */
+int32_t lesh_style_check(const char* spec, size_t spec_len);
 
 /* ------------------------------------------------------------------------- */
 /* The prompt: `ui/prompt/abi.h` (#170)                                       */
