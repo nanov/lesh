@@ -81,7 +81,7 @@ constexpr auto kHead = args::spec<head_opts>(
 // the count's letter decides - and the unused one costs an empty vector and an
 // empty string.
 struct elide_ring {
-	std::vector<std::string> lines; // sized to N on first use
+	std::vector<std::string> lines; // grows to at most N, one slot per line held
 	std::string partial;            // the line still being read across blocks
 	std::string bytes;              // grows to at most N
 	std::size_t next = 0;           // where the NEXT completed line goes
@@ -136,8 +136,17 @@ struct elide_ring {
 		}
 		if (!write_all(buffer, static_cast<std::size_t>(cursor - buffer)))
 			return write_failed("head");
-		if (remaining == 0)
+		if (remaining == 0) {
+			// THE OVER-READ GOES BACK where it can. A line count only learns where
+			// line N ends by reading past it, so unlike `head_bytes` it cannot ask
+			// for just what it wants; a descriptor that seeks is handed the rest of
+			// the block back, which is POSIX's rule for a utility that stops before
+			// end of file and what keeps `{ head -n 1; cat; } < file` whole. A pipe
+			// refuses the seek, and there the bytes are gone as they are for GNU's.
+			if (cursor != end)
+				(void)::lseek(fd, -static_cast<off_t>(end - cursor), SEEK_CUR);
 			return true;
+		}
 	}
 }
 
@@ -308,6 +317,13 @@ struct elide_ring {
 		const std::string& out = ring.lines[ring.next];
 		if (!write_all(out.data(), out.size()))
 			return write_failed("head");
+	} else if (ring.lines.size() == ring.next) {
+		// STILL FILLING, and a slot is made only for a line that arrived: `head -n
+		// -99999999999` of a three-line pipe holds three strings, not N empty ones
+		// reserved up front - the byte ring's rule, and the reason it has one.
+		// While filling `next` is `held`, and a slot an earlier operand made is
+		// reused rather than made again.
+		ring.lines.emplace_back();
 	}
 	// `assign` on a slot that already has capacity copies bytes and allocates
 	// nothing, which is what makes the steady state allocation-free.
@@ -326,8 +342,6 @@ struct elide_ring {
 [[nodiscard]] bool elide_lines_pipe(int fd, const char* name, long long count, char delimiter,
                                     elide_ring& ring) {
 	const std::size_t n = static_cast<std::size_t>(count);
-	if (ring.lines.size() < n)
-		ring.lines.resize(n);
 
 	char* const buffer = io_buffer();
 	for (;;) {

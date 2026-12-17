@@ -2250,6 +2250,19 @@ TEST_F(LeshniciUtilitiesTest, HeadMinusCLeavesTheRestOfASharedDescriptorAlone) {
 	EXPECT_EQ(capture("{ head -c 3; cat; } < " + data_file("five")), "1\n2\n3\n4\n5\n");
 }
 
+TEST_F(LeshniciUtilitiesTest, HeadMinusNLeavesASeekableDescriptorJustPastTheLastLine) {
+	// The line count cannot ask `read` for only what it wants - it does not know
+	// where line N ends until it has read past it - so on a descriptor that can
+	// seek it gives the over-read back. POSIX asks this of every utility that stops
+	// before end of file, and BSD's and GNU's `head` both do it.
+	write_file("five", "1\n2\n3\n4\n5\n");
+	EXPECT_EQ(capture("{ head -n 2; cat; } < " + data_file("five")), "1\n2\n3\n4\n5\n");
+	EXPECT_EQ(capture("{ head -n 2 >/dev/null; head -n 1; } < " + data_file("five")), "3\n");
+	write_file("nul", std::string{"a\0b\0c\0", 6});
+	EXPECT_EQ(capture("{ head -z -n 1 >/dev/null; cat; } < " + data_file("nul")),
+	          std::string("b\0c\0", 4));
+}
+
 TEST_F(LeshniciUtilitiesTest, TheLastOfMinusCAndMinusNSaysWhichUnitTheCountIsIn) {
 	// One field, two letters, and the second store wins - `cd`'s -L/-P property
 	// carried up to a count. GNU's head answers these two the same way; BSD's
@@ -2399,6 +2412,20 @@ TEST_F(LeshniciUtilitiesTest, TailOverAPipeUsesTheRingAndAgreesWithTheFile) {
 	EXPECT_EQ(capture("cat " + data_file("six") + " | tail -n 2"), "5\n6\n");
 	EXPECT_EQ(capture("cat " + data_file("six") + " | tail -n 99"), six);
 	EXPECT_EQ(capture("cat " + data_file("six") + " | tail -n 0"), "");
+}
+
+TEST_F(LeshniciUtilitiesTest, TheLineRingsGrowIntoAHugeCountRatherThanReservingIt) {
+	// `tail -n N` and `head -n -N` over a pipe hold up to N lines, and N is the
+	// user's: a count past what the stream holds must cost what the stream holds,
+	// not N empty strings up front - the byte rings' rule, carried to the lines.
+	// Reserving it asked the allocator for terabytes and died.
+	write_file("three", "1\n2\n3\n");
+	const std::string path = data_file("three");
+	EXPECT_EQ(capture("cat " + path + " | tail -n 99999999999"), "1\n2\n3\n");
+	EXPECT_EQ(capture("cat " + path + " | head -n -99999999999"), "");
+	// And a ring that does fill still wraps, from a count smaller than the stream.
+	EXPECT_EQ(capture("cat " + path + " | tail -n 2"), "2\n3\n");
+	EXPECT_EQ(capture("cat " + path + " | head -n -2"), "1\n");
 }
 
 TEST_F(LeshniciUtilitiesTest, TailKeepsALastLineWithNoNewline) {
@@ -2987,6 +3014,42 @@ TEST_F(LeshniciUtilitiesTest, LsPlusFormatSharesOneLineAndSplitsOnTheNewline) {
 	// framing spaces still there, and no fallback number - gls's own bytes.
 	const std::string empty = capture("ls -l --time-style=+ " + data_file("old"));
 	EXPECT_NE(empty.find(" 0  " + data_file("old") + "\n"), std::string::npos) << empty;
+}
+
+TEST_F(LeshniciUtilitiesTest, LsPlusFormatTakesNstrftimesFlagsOnN) {
+	// gnulib's `%N` takes the `_`, `-` and `0` padding flags (and `^`, `#`, which
+	// change nothing for digits) before its width, and a width of none or zero is
+	// nine. The digits are trimmed of trailing zeros and padded back to the width
+	// with the flag's pad - so `-` is the trimmed digits alone. Every expected
+	// value here is gls 9.12's, for a time whose nanoseconds are 500000000.
+	write_file("half", "");
+	struct timeval half[2];
+	half[0].tv_sec = kOldEpoch;
+	half[0].tv_usec = 500000;
+	half[1] = half[0];
+	ASSERT_EQ(::utimes(data_file("half").c_str(), half), 0);
+	const auto cell = [&](const std::string& format) {
+		const std::string line =
+			capture("ls -g --time-style='+[" + format + "]' " + data_file("half"));
+		const std::size_t open = line.find('[');
+		const std::size_t close = line.find(']', open);
+		return open == std::string::npos || close == std::string::npos
+			? line
+			: line.substr(open + 1, close - open - 1);
+	};
+	EXPECT_EQ(cell("%N"), "500000000");
+	EXPECT_EQ(cell("%0N"), "500000000");
+	EXPECT_EQ(cell("%00N"), "500000000");
+	EXPECT_EQ(cell("%-N"), "5");
+	EXPECT_EQ(cell("%_N"), "5        ");
+	EXPECT_EQ(cell("%_3N"), "5  ");
+	EXPECT_EQ(cell("%-3N"), "5");
+	EXPECT_EQ(cell("%03N"), "500");
+	EXPECT_EQ(cell("%3N"), "500");
+	EXPECT_EQ(cell("%12N"), "500000000000");
+	EXPECT_EQ(cell("%_12N"), "5           ");
+	EXPECT_EQ(cell("%^N"), "500000000");
+	EXPECT_EQ(cell("%#N"), "500000000");
 }
 
 TEST_F(LeshniciUtilitiesTest, LsTimeStyleTheVariableSpeaksOnlyWhenNoFlagDid) {

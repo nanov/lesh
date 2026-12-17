@@ -9,7 +9,6 @@
 namespace lesh {
 
 #define BUFFER_POOL_SIZE (1024*32)
-#define VERBOSE_POOL_DATA
 
 // Allocation counters, compiled in outside Release.
 //
@@ -32,16 +31,11 @@ struct allocation_counters {
 	void reset() noexcept { *this = {}; }
 };
 
-// ONE INSTANCE PER THREAD (#90). lesh has threads now - the host's workers, each
-// with an arena of its own (#126) - and the alternative to thread_local was an
-// atomic, which would cost more than the counter measures.
-//
-// Per-thread is also the only shape that keeps the gate meaning what
-// tests/unit/allocation_tests.cpp asserts it means: those tests count the
-// COMMAND PATH's allocations on the thread running them, and a worker parsing a
-// snapshot at the same instant would otherwise land in the same number. A
-// worker's own counts are still there, on the worker's own thread, for anyone
-// who wants to assert about a worker.
+// ONE INSTANCE PER THREAD (#90). Made per-thread when the host had worker
+// threads (#126); #202 replaced them with fibers on the one thread, so today
+// there is one instance in practice, and thread_local still costs nothing an
+// atomic would. tests/unit/allocation_tests.cpp counts the COMMAND PATH's
+// allocations on the thread running them.
 //
 // Compiled out of Release along with the macros below, so the cost is a
 // debug-build one.
@@ -111,9 +105,6 @@ class buffer_pool {
 
 		bool reallocate(char* at, size_t new_size, char*& result) {
 			if (at+new_size > _end) {
-#ifdef VERBOSE_POOL_DATA
-				lifetime_pool_bytes_allocated += new_size;
-#endif
 				LESH_COUNT_HEAP_ALLOC(new_size);
 				result = static_cast<char *>(malloc(sizeof(char) * new_size));
 				memcpy(result, at, _current - at);
@@ -123,9 +114,6 @@ class buffer_pool {
 			LESH_COUNT_POOL_ALLOC(new_size);
 			_current = at + new_size;
 			result = at;
-#ifdef VERBOSE_POOL_DATA
-				lifetime_pool_bytes_allocated += _current - at;
-#endif
 			return true;
 		}
 		// Bump-allocates `size` bytes aligned to `alignment`.
@@ -141,9 +129,6 @@ class buffer_pool {
 			if (misalign != 0)
 				_current += alignment - misalign;
 			if (_current+size > _end) {
-#ifdef VERBOSE_POOL_DATA
-				lifetime_pool_bytes_allocated += size;
-#endif
 				// malloc, not new char[]: returning false means "this came from the
 				// heap, the caller owns it", and such a caller releases it with free()
 				// or grows it with realloc(). Allocating with new[] here made both of
@@ -153,9 +138,6 @@ class buffer_pool {
 				result = static_cast<char *>(malloc(sizeof(char) * size));
 				return false;
 			}
-#ifdef VERBOSE_POOL_DATA
-			lifetime_pool_bytes_used += size;
-#endif
 			LESH_COUNT_POOL_ALLOC(size);
 			result = _current;
 			_current += size;
@@ -167,16 +149,9 @@ class buffer_pool {
 
 		char* at() const { return _current; }
 
-#ifdef VERBOSE_POOL_DATA
-	  size_t lifetime_pool_bytes_used;
-		size_t lifetime_pool_bytes_allocated;
-		[[nodiscard]] size_t bytes_used() const {
-			return reinterpret_cast<size_t>(_current) - reinterpret_cast<size_t>(_data);
-		}
 		[[nodiscard]] size_t pool_size() const {
 			return reinterpret_cast<size_t>(_end) - reinterpret_cast<size_t>(_data);
 		}
-#endif
 	private:
 		char* _data;
 		char* _current;

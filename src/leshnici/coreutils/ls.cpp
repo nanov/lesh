@@ -134,8 +134,7 @@
 // So the default is now coreutils' 1024, `POSIXLY_CORRECT=1 ls -s` is the 512
 // POSIX asks for, and `-k` means what POSIX says it means everywhere the
 // environment or `POSIXLY_CORRECT` would have said otherwise. The BSD flavour
-// this file will grow (#181's ticket 7/7) is where a 512 default belongs, if it
-// belongs anywhere.
+// (#225) kept the same chain rather than taking a 512 default.
 //
 // THE SHAPE, top to bottom: the options and the one table that reads them; a
 // `fileinfo` and the arena its name lives in; the stat rule; the sort; the five
@@ -157,7 +156,7 @@
 //     `gobble_file`'s rule and most of the reason this beats the fork.
 //   - THE COLUMN SOLVER ALLOCATES NOTHING PER ATTEMPT. coreutils tries every
 //     column count from the widest down and keeps a running line length for
-//     each; the two vectors that hold those live on the lister and are resized,
+//     each; the vectors that hold those live on the lister and are resized,
 //     not reallocated, per directory.
 //
 // THE LONG FORMAT IS AN ORDERED COLUMN LIST, and that is #183's constraint
@@ -1517,6 +1516,12 @@ inline constexpr std::size_t kTimeBufferSize = 1024;
 // measured against gls; `%%N` stays a literal because the rewrite copies `%%`
 // as the pair it is.
 //
+// AND nstrftime's FLAGS come before the width, as there: `_` pads with spaces,
+// `-` does not pad, `0` (the default) pads with zeros, and `^` and `#` change
+// nothing a digit has. Unpadded, `%N` drops its trailing zeros - `%-N` of half
+// a second is `5` - and the pad then fills back to the width, which is why
+// `%_3N` is `5  `. A width of zero is no width: nine.
+//
 // Returns the stamp's length, or -1 when it cannot be rendered - a format that
 // outgrew the buffer, or strftime answering 0. An EMPTY format is length 0 and
 // SUCCESS, which `--time-style=+` needs: gls prints an empty cell there, not a
@@ -1533,21 +1538,43 @@ inline constexpr std::size_t kTimeBufferSize = 1024;
 			expanded[at++] = format[i++];
 			continue;
 		}
-		// `%`, maybe digits, `N` is ours; `%%` is copied as the pair so a later
-		// pass cannot see the second `%` as a prefix; anything else is strftime's.
-		// The width digits go through `scan_digits` - substrate/numeric.h is the
-		// tree's ONE reader of digits, guard-tested - clamped at the buffer, past
-		// which the stamp could not fit anyway.
-		const digit_run run = scan_digits(format.substr(i + 1), 10, kTimeBufferSize);
-		const std::size_t j = i + 1 + run.consumed;
-		if (j < format.size() && format[j] == 'N' && !(run.consumed > 0 && run.value == 0)) {
-			const std::size_t width = run.consumed == 0 ? 9 : static_cast<std::size_t>(run.value);
+		// `%`, maybe flags, maybe digits, `N` is ours; `%%` is copied as the pair
+		// so a later pass cannot see the second `%` as a prefix; anything else is
+		// strftime's. The width digits go through `scan_digits` -
+		// substrate/numeric.h is the tree's ONE reader of digits, guard-tested -
+		// clamped at the buffer, past which the stamp could not fit anyway.
+		std::size_t flags_end = i + 1;
+		char pad = '0';
+		for (; flags_end < format.size(); ++flags_end) {
+			const char flag = format[flags_end];
+			if (flag == '_')
+				pad = ' ';
+			else if (flag == '-')
+				pad = '\0';
+			else if (flag == '0')
+				pad = '0';
+			else if (flag != '^' && flag != '#')
+				break;
+		}
+		const digit_run run = scan_digits(format.substr(flags_end), 10, kTimeBufferSize);
+		const std::size_t j = flags_end + run.consumed;
+		if (j < format.size() && format[j] == 'N') {
+			const std::size_t width = run.value == 0 ? 9 : static_cast<std::size_t>(run.value);
 			if (run.overflowed || at + width >= sizeof expanded)
 				return -1;
 			char digits[10];
 			std::snprintf(digits, sizeof digits, "%09ld", nsec < 0 ? 0L : nsec);
-			for (std::size_t d = 0; d < width; ++d)
-				expanded[at++] = d < 9 ? digits[d] : '0';
+			// nstrftime's digit count: the width up to nine, less the trailing
+			// zeros when the pad is not zeros - zero padding puts them back.
+			std::size_t shown = width < 9 ? width : 9;
+			if (pad != '0')
+				while (shown > 1 && digits[shown - 1] == '0')
+					--shown;
+			for (std::size_t d = 0; d < shown; ++d)
+				expanded[at++] = digits[d];
+			if (pad != '\0')
+				for (std::size_t d = shown; d < width; ++d)
+					expanded[at++] = pad;
 			i = j + 1;
 			continue;
 		}
@@ -1887,7 +1914,7 @@ private:
 	std::deque<pending_directory> _pending;
 	std::vector<std::pair<dev_t, ino_t>> _active;  // the `-R` chain, for cycles
 
-	// The column solver's two arrays, sized to `max_cols` and reused.
+	// The column solver's arrays, sized from `max_cols` and reused.
 	std::vector<std::size_t> _column_widths;  // max_cols x max_cols, row-major
 	std::vector<std::size_t> _line_lengths;
 	std::vector<bool> _fits;

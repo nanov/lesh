@@ -565,7 +565,8 @@ void set_cloexec(int fd) noexcept {
 // the ones held to "raw libc only between fork and exec"; posix_spawn is that
 // discipline implemented once, by libc, with none of it in our hands. This is
 // also the only reason it is legal at all on the loop thread: the prompt draws
-// with workers running, and a bare `fork()` there would need #91's parking.
+// with the reactor fibers mid-flight, and a bare `fork()` there would first have
+// to quiesce the loop (#91, #202).
 //
 // THE CHILD IS ITS OWN PROCESS GROUP. Two things fall out of that and both are
 // wanted: the user's Ctrl-C at a prompt does not reach it, and the SIGKILL on

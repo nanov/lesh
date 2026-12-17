@@ -80,7 +80,7 @@ enum class category : uint8_t {
 	reactor,    // subscriptions and the results they deliver
 	provider,   // request lifecycle: issued, superseded, killed, completed
 	spawn,      // children: pid, argv summary, exit
-	worker,     // the pool: park, wake, arena reset
+	worker,     // the fiber scheduler: park, wake, a fiber finishing (#202)
 	render,     // frames, at trace only
 	history,    // store operations, NEVER their contents
 	exec,       // the shell's own execution path

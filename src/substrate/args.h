@@ -940,9 +940,9 @@ struct step {
 //
 // POSIX BUILTINS NEVER DECLARE ONE - XBD 12.2 has no long options, and a `cd
 // --logical` that worked here and nowhere else would be a divergence nobody
-// asked for. The matcher exists for the ported commands #148 anticipates, and
-// a spec that names no long option cannot reach this: `--anything` is then an
-// unknown option, exactly as it is today.
+// asked for. The matcher exists for the ported commands - leshnici's `ls`,
+// `head` and `tail` - and a spec that names no long option cannot reach this:
+// `--anything` is then an unknown option.
 //
 // An unrecognised long name has no letter to report AND no row to name, so the
 // error carries neither and the shared reporter drops both from its wording. A
