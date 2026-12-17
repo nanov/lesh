@@ -1063,7 +1063,9 @@ void expander::each_argument(expand_context ctx, arena_array<std::string_view>& 
 		_saw_empty_at = true;
 		return;
 	}
-	const auto into_field = [this](std::string_view piece) { append(piece); };
+	// A value, so quoted it is DATA: `"${@#q}"*` must not let the parameter's own
+	// `*` wildcard beside the live one (#273 B-10).
+	const auto into_field = [this, ctx](std::string_view piece) { append_value(piece, ctx); };
 	const auto into_split = [&](std::string_view piece) {
 		if (has_pattern_characters(piece))
 			_field_globbable = true;
@@ -1081,7 +1083,7 @@ void expander::each_argument(expand_context ctx, arena_array<std::string_view>& 
 			each(arg, into_field);
 		} else if (!ctx.split) {
 			if (i > 1 && joiner != '\0')
-				append(std::string_view(&joiner, 1));
+				append_value(std::string_view(&joiner, 1), ctx);
 			each(arg, into_field);
 		} else {
 			if (i > 1)
@@ -1471,7 +1473,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 								continue;
 							if (i > first)
 								finish_field(out);   // one field each
-							append(arg);
+							append_value(arg, ctx);   // data: see each_argument
 						}
 					} else if (!ctx.split) {
 						// One value: `"$*"`, and also `x=$@` and `x="$@"`, which dash
@@ -1485,8 +1487,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							if (!argument(i, arg))
 								continue;
 							if (i > first && joiner != '\0')
-								append(std::string_view(&joiner, 1));
-							append(arg);
+								append_value(std::string_view(&joiner, 1), ctx);
+							append_value(arg, ctx);
 						}
 						_field_started = true;
 					} else {
@@ -1599,7 +1601,15 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							// cannot do is stop the command, so the flag is set here.
 							if (_assign != nullptr && !_assign->assign_parameter(p.name, d))
 								_fatal_error = true;
-							if (ctx.split) append_split(d, out); else append(d);
+							// The value like any other: glob-eligible unquoted, data quoted
+							// (#273) - `"${u=*x}"*` matched every file, `${u=*1}` none.
+							if (ctx.split) {
+								if (has_pattern_characters(d))
+									_field_globbable = true;
+								append_split(d, out);
+							} else {
+								append_value(d, ctx);
+							}
 							break;
 						}
 						goto substitute_value;
@@ -1780,13 +1790,17 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				// tilde expansion before field splitting, but the RESULT is not split
 				// (tilde-p.tst's 'result of tilde expansion is not subject to field
 				// splitting'), and a `*` in a home directory is not a pattern either.
+				//
+				// QUOTED, so a `*` in $HOME is data even in a case pattern or beside a
+				// live glob: bash and dash do not match `hxd` against `~` with
+				// HOME='h*d' (#273 B-10).
 				if (body == "~") {
-					append(_params.home_directory());
+					append_quoted(_params.home_directory(), ctx);
 					break;
 				}
 				std::string_view home;
 				if (_params.home_directory_of(body.substr(1), home))
-					append(home);
+					append_quoted(home, ctx);
 				else
 					// No such user. dash leaves the word alone at status zero rather
 					// than reporting anything, and POSIX leaves it unspecified.

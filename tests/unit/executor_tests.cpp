@@ -2381,3 +2381,28 @@ TEST_F(ExecutorTest, ABraceInsideAParameterExpansionIsAnOrdinaryByte) {
 	EXPECT_EQ(capture("x=; echo ${x:-{a}b}"), "{ab}\n");
 	EXPECT_EQ(capture("x=; echo \"${x:-{a}b}\""), "{ab}\n");
 }
+
+// #273 B-10: a metacharacter from a QUOTED expansion is data even when a live one
+// beside it makes the word a pattern. `"$1"*` always was; "$@", "$*", their trim,
+// slice and substitution forms, `"${u=...}"` and a tilde's home were appended
+// unescaped, so `set -- "*x"; echo "$@"*` matched every file ending in x-anything.
+// bash and dash both select only the file literally named `*x1`.
+TEST_F(ExecutorTest, QuotedPositionalMetacharactersStayLiteralBesideALiveGlob) {
+	const lesh::testing::temp_path tmp;
+	for (const char* name : {"*x1", "ax1", "bx1"})
+		std::ofstream{tmp.file(name)} << "";
+	const std::string d = tmp.dir();
+	const std::string only = d + "/*x1\n";
+	for (const char* form : {"\"$@\"", "\"$*\"", "\"${@#qqq}\"", "\"${*%qqq}\"", "\"${@:1}\"",
+	                         "\"${*:1}\"", "\"${@/qqq/z}\"", "\"${*/qqq/z}\"", "\"$1\""}) {
+		EXPECT_EQ(capture("set -- '" + d + "/*x'; echo " + form + "*"), only) << form;
+	}
+	EXPECT_EQ(capture("unset u; echo \"${u=" + d + "/*x}\"*"), only) << "${u=...}";
+	EXPECT_EQ(capture("HOME='" + d + "/*1'; echo ~"), d + "/*1\n") << "a tilde's home";
+	EXPECT_EQ(capture("HOME='h*d'; case hxd in ~) echo match;; *) echo literal;; esac"),
+	          "literal\n");
+	// The lower item: unquoted, `${u=...}`'s value is a value like any other and
+	// globs - bash and dash both expand it.
+	EXPECT_EQ(capture("unset u; echo ${u=" + d + "/*1}"),
+	          d + "/*x1 " + d + "/ax1 " + d + "/bx1\n");
+}
