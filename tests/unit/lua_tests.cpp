@@ -483,7 +483,7 @@ TEST_F(LuaBindings, OptRaisesForANonBooleanAndAppliesNothing) {
 TEST_F(LuaBindings, VersionNamesLeshLuaJitAndTheApiLevel) {
 	EXPECT_TRUE(run("assert(type(lesh.version.lesh) == 'string')\n"
 	                "assert(lesh.version.luajit:match('^LuaJIT 2%.1%.'))\n"
-	                "assert(lesh.version.api == 4)"))
+	                "assert(lesh.version.api == 5)"))
 		<< lua.last_error();
 }
 

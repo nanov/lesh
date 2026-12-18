@@ -2381,6 +2381,54 @@ TEST_F(AllocationTest, SettingThePromptFromEitherFormCostsOnlyTheEngine) {
 	(void)e.run("collectgarbage('restart')");
 }
 
+// --- #261: timers, lesh.sleep and lesh.async --------------------------------------
+
+TEST_F(AllocationTest, AWarmTimerTickCostsLeshNoHeap) {
+	// The timer's action, the pooled task slot, the event table refreshed in
+	// place: what one tick of the timer topic runs.
+	lua_editor e;
+	ASSERT_TRUE(e.run("n = 0\n"
+	                  "lesh.timer(1000, function(ev) n = n + ev.missed + 1 end)"))
+		<< e.lua.last_error();
+	auto& loop = leshper::context_of(e.s).loop();
+	for (int i = 0; i < 8; ++i)
+		(void)loop.invoke(e.s, "lua_timer_0", {});
+	const std::uint64_t lua_before = lua::key_bindings::lua_allocations();
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			(void)loop.invoke(e.s, "lua_timer_0", {});
+	});
+	const std::uint64_t lua_made = lua::key_bindings::lua_allocations() - lua_before;
+	EXPECT_EQ(lesh_side(counted, lua_made), 0u) << "lesh's side of a timer tick reached the heap ("
+	                                  << counted << " in all, " << lua_made << " Lua's)";
+}
+
+TEST_F(AllocationTest, ASleepAndItsWakeCostLeshNoHeap) {
+	// A timer callback that sleeps: the yield, `next_due`, `wake` and the
+	// `lua_resume` that brings it back.
+	lua_editor e;
+	ASSERT_TRUE(e.run("lesh.timer(1000, function() lesh.sleep(0) end)")) << e.lua.last_error();
+	auto& loop = leshper::context_of(e.s).loop();
+	const auto round = [&] {
+		(void)loop.invoke(e.s, "lua_timer_0", {});
+		(void)e.lua.bindings()->next_due();
+		const std::size_t woken = e.lua.bindings()->wake(std::chrono::steady_clock::now());
+		for (std::size_t i = 0; i < woken; ++i)
+			(void)loop.invoke(e.s, lua::kResumeAction, {});
+	};
+	for (int i = 0; i < 8; ++i)
+		round();
+	const std::uint64_t lua_before = lua::key_bindings::lua_allocations();
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			round();
+	});
+	const std::uint64_t lua_made = lua::key_bindings::lua_allocations() - lua_before;
+	EXPECT_EQ(lesh_side(counted, lua_made), 0u) << "lesh's side of a sleep reached the heap ("
+	                                  << counted << " in all, " << lua_made << " Lua's)";
+}
+
+
 // --- #283: arrays -------------------------------------------------------------
 //
 // A scalar pays nothing for arrays existing - the `static_assert` beside

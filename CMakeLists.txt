@@ -492,7 +492,9 @@ add_library(lesh_lua STATIC
 	src/lua/run.cpp
 	src/lua/run.h
 	src/lua/runtime.cpp
-	src/lua/runtime.h)
+	src/lua/runtime.h
+	src/lua/timers.cpp
+	src/lua/timers.h)
 # `lesh_leshper` because `lesh.keymap`, `lesh.action` and the keys bound to Lua
 # (#259) speak the editor's flat ABI - `leshper/abi.h` and nothing above it.
 target_link_libraries(lesh_lua PUBLIC lesh_runtime lesh_leshper PRIVATE lesh_luajit)
@@ -691,6 +693,7 @@ add_executable(lesh_tests
 	tests/unit/lua_tests.cpp
 	tests/unit/lua_hooks_tests.cpp
 	tests/unit/lua_keys_tests.cpp
+	tests/unit/lua_async_tests.cpp
 	tests/unit/leshper_decoration_tests.cpp
 	tests/unit/leshper_layout_tests.cpp
 	tests/unit/leshper_pager_tests.cpp

@@ -3,6 +3,7 @@
 #include "lua/bindings.h"
 #include "lua/callbacks.h"
 #include "lua/key_bindings.h"
+#include "lua/timers.h"
 #include "lua/cache.h"
 #include "runtime/abi.h"
 #include "runtime/executor.h"
@@ -148,7 +149,9 @@ runtime::runtime(lesh::runtime::shell_state& state,
 	: _state(state), _executor(executor), _where(std::move(where)) {}
 
 runtime::~runtime() {
-	// Its subscriptions and builtin rows go first: the shell outlives this.
+	// Its subscriptions, builtin rows and armed timers go first: the shell and
+	// the editor outlive this.
+	_timers.reset();
 	_callbacks.reset();
 	if (_L != nullptr)
 		lua_close(_L);
@@ -218,6 +221,7 @@ lua_State* runtime::state() {
 	_bindings->set_host(_host);
 	_callbacks = std::make_unique<callbacks>(L, lesh::runtime::abi_handle(_state));
 	_callbacks->set_prompt(_prompt, _registry);
+	_timers = std::make_unique<timers>(L, *_bindings);
 	install_lesh_global(L, *this);
 	_L = L;
 	return _L;

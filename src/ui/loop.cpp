@@ -866,6 +866,11 @@ int event_loop::poll_timeout_ms() const noexcept {
 	// And a resume owed at the prompt is work for this turn.
 	if (_lua_resumes_owed != 0 && _phase == phase::editing && !_picking)
 		return 0;
+	// A LUA TASK ASLEEP (#261) wakes at the prompt only, like a timer.
+	if (_phase == phase::editing && !_picking)
+		if (const lua::key_bindings* const tasks = lua_bindings(); tasks != nullptr)
+			if (const auto due = tasks->next_due(); due.has_value() && (!soonest || *due < *soonest))
+				soonest = due;
 	for (std::size_t i = 0; i < _await_count; ++i) {
 		const clock::time_point due = _awaits[i]->due;
 		if (due != clock::time_point::max() && (!soonest.has_value() || due < *soonest))
@@ -1086,6 +1091,11 @@ turn_result event_loop::turn(int timeout_ms) {
 	// THE LUA RUNS (#259), every phase; their resumes only at the prompt.
 	if (_lua_busy != 0)
 		service_lua_runs();
+	// THE TASKS WHOSE WAIT IS OVER (#261), at the prompt only: a resume is an
+	// action, and no timer, sleep or job callback runs while a command does.
+	if (_phase == phase::editing && !_picking)
+		if (lua::key_bindings* const tasks = lua_bindings(); tasks != nullptr && tasks->dormant() != 0)
+			_lua_resumes_owed += tasks->wake(now);
 	owe_lua_resumes();
 	// AND NO TIMERS WHILE A COMMAND RUNS. A timer expiring here would dispatch an
 	// action into an editor that has no terminal; the arming survives, and the

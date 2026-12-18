@@ -18,12 +18,16 @@ namespace lesh::lua {
 
 class callbacks;
 class key_bindings;
+class timers;
 struct run_outcome;
 
 // Pushes a new `lesh.api` table whose functions act on `shell` and, for the
 // editor's verbs (#259), on `bindings`' registry.
 // The hook, builtin and prompt verbs (#260) act through `shell_callbacks`.
-void push_api(lua_State* L, lesh_shell* shell, key_bindings& bindings, callbacks& shell_callbacks);
+// The timers, `lesh.sleep` and `lesh.async` (#261) act through `shell_timers`
+// and `bindings`' tasks.
+void push_api(lua_State* L, lesh_shell* shell, key_bindings& bindings, callbacks& shell_callbacks,
+              timers& shell_timers);
 
 // `lesh.run`'s answer: the result table, or `nil, err` when the program never
 // started. Answers how many values it pushed.

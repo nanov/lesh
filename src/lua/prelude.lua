@@ -816,6 +816,38 @@ local function on(event, fn)
 	return setmetatable({ id = id, event = event }, handle_meta)
 end
 
+-- --- lesh.timer, lesh.sleep and lesh.async (#261) ---------------------------------
+--
+-- A timer is `lesh_timer_start` with an action of its own (timers.cpp); its
+-- callback runs as a task. `lesh.sleep` and `lesh.async` are `lesh.api`'s own
+-- functions, handed out as they are, so a raise names the caller's line.
+
+local timer_meta = {
+	__index = {
+		stop = function(self)
+			if self.id ~= nil then
+				api.timer_stop(self.id)
+				self.id = nil
+			end
+		end,
+	},
+}
+
+local function timer(ms, fn)
+	if type(ms) ~= "number" or ms < 1 then
+		error("lesh.timer: ms must be a number of at least 1, not " .. tostring(ms), 2)
+	end
+	if type(fn) ~= "function" then
+		error("lesh.timer: callback must be a function, not " .. type(fn), 2)
+	end
+	local file, line = caller(1)
+	local id, err = api.timer_start(ms, fn, file, line)
+	if id == nil then
+		return nil, err
+	end
+	return setmetatable({ id = id }, timer_meta)
+end
+
 -- --- lesh.builtin (#260) ------------------------------------------------------------
 
 local function builtin(name, fn)
@@ -1466,4 +1498,5 @@ return {
 	api = api, opt = opt, var = var, env = env, alias = alias,
 	keys = keys, actions = actions, keymaps = keymaps, keymap = keymap, action = action,
 	theme = theme, run = run, on = on, builtin = builtin, styles = styles, prompt = prompt,
+	timer = timer, sleep = api.sleep, async = api.async,
 }

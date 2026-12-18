@@ -41,6 +41,7 @@ namespace lesh::lua {
 class binding_host;
 class callbacks;
 class key_bindings;
+class timers;
 struct prompt_abi;
 
 class runtime {
@@ -91,6 +92,8 @@ public:
 	[[nodiscard]] key_bindings* bindings() noexcept { return _bindings.get(); }
 	// Hooks, builtins and prompt modules (#260): null until the state exists.
 	[[nodiscard]] callbacks* shell_callbacks() noexcept { return _callbacks.get(); }
+	// `lesh.timer` (#261): null until the state exists.
+	[[nodiscard]] timers* shell_timers() noexcept { return _timers.get(); }
 
 	// The state, created on first use (null if it cannot be).
 	[[nodiscard]] lua_State* lua() { return state(); }
@@ -112,6 +115,7 @@ private:
 	const prompt_abi* _prompt = nullptr;
 	std::unique_ptr<key_bindings> _bindings;
 	std::unique_ptr<callbacks> _callbacks;
+	std::unique_ptr<timers> _timers;
 	std::string _last_error;
 	bool _report = true;
 };
