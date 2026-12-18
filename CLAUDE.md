@@ -163,7 +163,9 @@ the two no-fork `$( )` lanes: a body of one external command spawned straight
 onto the capture pipe (`capture_without_fork`), and a body of one pure builtin
 (echo, printf, print, pwd, true, false, test, `[`, `:`) run in the shell into
 an `output_sink`. `cmd &` keeps its fork on purpose: posix_spawn cannot set the
-SIGINT/SIGQUIT ignore POSIX requires. Read once at startup. If a
+SIGINT/SIGQUIT ignore POSIX requires. It does NOT turn off #306's exec in
+place - the last command of a `&` or `( )` child replacing that child - on
+purpose, so `$!` is the command's pid in both lanes. Read once at startup. If a
 command's signals, fds or status differ between a script and the prompt, set it
 and compare. `ExecutorSpawnEquivalence` runs every case in both lanes.
 
