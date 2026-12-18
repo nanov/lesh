@@ -1,3 +1,5 @@
 * text=auto
 # Vendored LuaJIT (#258) is kept byte for byte: upstream ships CRLF .bat files.
 third_party/luajit/** -text
+# Vendored zsh Test/*.ztst (#295) are kept byte for byte: some carry raw control bytes.
+third_party/zsh-tests/** -text
