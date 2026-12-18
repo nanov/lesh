@@ -141,7 +141,18 @@ keys and painting while the program runs, and when it ends the binding resumes
 with the result and a fresh buffer view; `buf:changed()` says whether the line
 moved meanwhile. Ctrl-C while a program runs interrupts its process group and
 abandons the binding; the line stays as it was typed. At config time, or
-anywhere else that is not a binding, it waits.
+anywhere else that is not a binding, it waits. Ctrl-C during that wait sends
+SIGINT to the program's process group, and `lesh.run` returns its result as it
+does after a timeout: it does not raise. A program killed by the Ctrl-C has
+`signal = "SIGINT"`, and the shell then treats the Ctrl-C as it would for a
+foreground command: the rest of the line is abandoned and an INT trap runs. A
+program that catches SIGINT and exits returns its own code, and the shell
+carries on.
+
+A timeout ends the run even when the program has exited and something it
+started still holds its output open from outside its process group (`setsid`,
+a daemon). That process is not killed; the pipes are closed at the SIGKILL
+deadline and the result is returned.
 
 **`tty = true`** is for an interactive program: `$EDITOR`, `fzf`. The frame is
 erased and the terminal handed over as for a `bind -x` function. The child's
@@ -573,7 +584,7 @@ lesh wait raises.
 | `sleep` | `lesh.sleep(ms)` | yields the task | raises outside a task and in a prompt module | available |
 | `async` | `lesh.async(fn)` runs `fn` as a task, at once, until its first wait | key | raises for a non-function; an error in `fn` is reported once per call site | available |
 | `job` | `lesh.job(argv[, opts]) -> job` or `nil, err` | command to start; callbacks are key | raises for a non-list `argv`, an empty one, a non-string element, an option of the wrong type, `tty`, and in a prompt module or a reactor; an unknown option warns. `nil, err` when the program cannot start, and `nil, "job limit (64) reached"` past 64 live jobs. | available |
-| `:wait` | `job:wait([seconds]) -> result` or `nil, "timeout"` | yields the task | raises outside a task. A timeout does not kill the job. A job already over answers its result at once. | available |
+| `:wait` | `job:wait([seconds]) -> result` or `nil, "timeout"` | yields the task | raises outside a task, and in the job's own `stdout` or `stderr` callback. A timeout does not kill the job. A job already over answers its result at once. | available |
 | `:write` | `job:write(data) -> true` or `nil, "closed"` | key | raises for a non-string, or when the job was started without `stdin = true` | available |
 | `:close_stdin` | `job:close_stdin()` | key | none | available |
 | `:kill` | `job:kill([signal]) -> true` or `nil, "not running"` | key | raises for an unknown signal name. `signal` is a name (`"INT"`, `"SIGINT"`) or a number; the default is `TERM`. It signals the job's process group. | available |
@@ -601,7 +612,10 @@ seconds then `SIGTERM` and `SIGKILL` two seconds later, `max_bytes`) except
 The result has `lesh.run`'s shape: `code`, `signal`, `stdout`, `stderr`,
 `timed_out`, `truncated`, `ok`. A job's callbacks run one at a time, in order:
 while one waits, the job's later output stays buffered (up to `max_bytes`)
-behind it.
+behind it. With `lines = true`, each stream passes at most 256 lines per loop
+turn, so a large backlog is delivered over several turns and the editor still
+reads keys between them. A `stdout` or `stderr` callback that calls `wait` on
+its own job raises: the job is not over until that callback returns.
 
 **Who owns a job.** Without `detach`, the code that started it: a job started
 by a task is stopped when that task ends, and one started by a hook or a Lua

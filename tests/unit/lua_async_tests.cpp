@@ -406,6 +406,70 @@ TEST_F(LuaJob, ACallbackThatWaitsHoldsTheRestBehindIt) {
 	EXPECT_TRUE(run("assert(table.concat(seen) == '1<>2<>', table.concat(seen))")) << lua.last_error();
 }
 
+TEST_F(LuaJob, ALargeLineBacklogIsDeliveredInBoundedTurns) {
+	// #314: 400k lines read while nobody dispatched - a foreground command was
+	// running - then handed to the callback at the prompt. Each turn delivers
+	// at most `kLinesPerTurn` of them, so a key typed meanwhile waits for one
+	// turn, not the whole backlog; and the whole backlog is linear, not one
+	// memmove of the rest per line.
+	constexpr int kLines = 400000;
+	ASSERT_TRUE(run("n, last = 0, nil\n"
+	                "h = lesh.job({ 'seq', '" + std::to_string(kLines) + "' }, { lines = true,\n"
+	                "  stdout = function(l) n = n + 1; last = l end })"))
+		<< lua.last_error();
+	lesh::lua::jobs& jobs = *lua.shell_jobs();
+	const auto read_until = clock_type::now() + std::chrono::seconds{10};
+	while (jobs.active() != 0 && clock_type::now() < read_until)
+		jobs.service();
+	ASSERT_EQ(jobs.active(), 0u) << "seq never finished";
+	std::size_t turns = 0;
+	clock_type::duration slowest{};
+	const auto started = clock_type::now();
+	while (jobs.owed() && turns < 1000000) {
+		const auto at = clock_type::now();
+		jobs.dispatch();
+		slowest = std::max(slowest, clock_type::now() - at);
+		++turns;
+	}
+	const auto took = clock_type::now() - started;
+	const auto ms = [](clock_type::duration d) {
+		return std::chrono::duration<double, std::milli>(d).count();
+	};
+	std::printf("%d-line backlog: %zu turns, %.1f ms in all, slowest turn %.2f ms\n", kLines, turns,
+	            ms(took), ms(slowest));
+	EXPECT_TRUE(run("assert(n == " + std::to_string(kLines) + " and last == '" + std::to_string(kLines)
+	                + "', n .. ' ' .. tostring(last))"))
+		<< lua.last_error();
+	EXPECT_GE(turns, kLines / lesh::lua::jobs::kLinesPerTurn) << "a turn delivered past the cap";
+	// Generous for the sanitized build: before the fix this was one turn of
+	// 8.6 s on release.
+	EXPECT_LT(slowest, std::chrono::milliseconds{100}) << "one turn took " << ms(slowest) << " ms";
+	EXPECT_LT(took, std::chrono::seconds{4}) << "the backlog took " << ms(took) << " ms";
+}
+
+TEST_F(LuaJob, ACallbackWaitingForItsOwnJobRaises) {
+	// #314: the job is not over until its callbacks return, so the wait could
+	// never end. It raises - a report - and the job goes on to its `on_exit`.
+	ASSERT_TRUE(run("res, h = nil, nil\n"
+	                "h = lesh.job({ 'sh', '-c', 'echo one; echo two' }, { lines = true,\n"
+	                "  stdout = function(l) h:wait() end,\n"
+	                "  on_exit = function(r) res = r end })"))
+		<< lua.last_error();
+	const std::string reported =
+		stderr_during([&] { EXPECT_TRUE(pump_until("res ~= nil")) << lua.last_error(); });
+	EXPECT_NE(reported.find("cannot wait for that job"), std::string::npos) << reported;
+	EXPECT_TRUE(run("assert(res.ok)")) << lua.last_error();
+	// With a timeout too: it could only ever answer "timeout".
+	ASSERT_TRUE(run("res, h = nil, nil\n"
+	                "h = lesh.job({ 'sh', '-c', 'echo one' }, {\n"
+	                "  stdout = function(l) h:wait(5) end,\n"
+	                "  on_exit = function(r) res = r end })"))
+		<< lua.last_error();
+	const std::string again =
+		stderr_during([&] { EXPECT_TRUE(pump_until("res ~= nil")) << lua.last_error(); });
+	EXPECT_NE(again.find("cannot wait for that job"), std::string::npos) << again;
+}
+
 TEST_F(LuaJob, ProgrammerMistakesRaiseAndACommandThatIsNotThereAnswersNil) {
 	EXPECT_FALSE(run("lesh.job('ls')"));
 	EXPECT_NE(lua.last_error().find("t:1:"), std::string::npos) << lua.last_error();

@@ -5188,6 +5188,52 @@ TEST(UiPtyExecution, ControlCCancelsALeshRunAndKillsTheChildInBothModes) {
 	}
 }
 
+// #314: a BLOCKING `lesh.run` - here a Lua builtin's, as in a hook or at
+// config time - has its child in a group of its own, so the terminal's SIGINT
+// reaches only the shell. The run sees it pending and interrupts the child; it
+// answers the result, and the Ctrl-C the child died of abandons the rest of the
+// line as a foreground command's does.
+TEST(UiPtyExecution, ControlCInterruptsABlockingLeshRunInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		const std::string pidfile = home.path() + "/run.pid";
+		home.write_config("init.lua",
+		                  "lesh.builtin('slowrun', function(argv)\n"
+		                  "  local r = lesh.run{ 'sh', '-c', 'echo $$ > " + pidfile + "; exec sleep 30' }\n"
+		                  "  lesh.var.RUNSIG = tostring(r.signal)\n"
+		                  "  return r.ok and 0 or 130\n"
+		                  "end)\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("slowrun; echo not-$((1 + 1))-abandoned\r");
+		pid_t child = 0;
+		for (int i = 0; i < 300 && child <= 0; ++i) {
+			std::ifstream in{pidfile};
+			in >> child;
+			if (child <= 0)
+				std::this_thread::sleep_for(std::chrono::milliseconds{10});
+		}
+		ASSERT_GT(child, 0) << mode_name(execution) << ": the program never started";
+		const auto pressed = std::chrono::steady_clock::now();
+		shell.type("\x03");
+		bool gone = false;
+		for (int i = 0; i < 300 && !gone; ++i) {
+			gone = ::kill(child, 0) != 0 && errno == ESRCH;
+			if (!gone)
+				std::this_thread::sleep_for(std::chrono::milliseconds{10});
+		}
+		EXPECT_TRUE(gone) << mode_name(execution) << ": the child outlived Ctrl-C";
+		if (!gone)
+			(void)::kill(child, SIGKILL);
+		EXPECT_LT(std::chrono::steady_clock::now() - pressed, std::chrono::seconds{2})
+			<< mode_name(execution);
+		shell.type("echo \"sig=$RUNSIG\"\r");
+		EXPECT_TRUE(shell.wait_for("sig=SIGINT")) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of("not-2-abandoned"), 0u) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 TEST(UiPtyExecution, ATtyRunGetsTheTerminalAndTheEditorComesBackInBothModes) {
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};

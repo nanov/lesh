@@ -7,6 +7,7 @@ extern "C" {
 #include "lua.h"
 }
 
+#include <algorithm>
 #include <csignal>
 #include <cstring>
 #include <string_view>
@@ -124,6 +125,9 @@ int jobs::start(lua_State* L) {
 	job.over = job.settled = false;
 	job.writable = _spec.stdin_open;
 	job.lines = false;
+	job.out_at = job.err_at = stream_cursor{};
+	job.max_bytes = _spec.max_bytes;
+	job.callback = nullptr;
 	job.owner = detach ? 0 : (_tasks.task_of(L) != 0 ? _tasks.task_of(L) : _scope);
 	++_in_use;
 	++_active;
@@ -206,16 +210,23 @@ bool jobs::owed() const noexcept {
 	if (_in_use == 0)
 		return false;
 	// Precisely, because the loop's poll does not sleep while this is true.
-	const auto deliverable = [](const job_record& job, const std::string& buffer, int fn) {
-		if (fn == LUA_NOREF || buffer.empty())
+	// A half line is searched once: `scan` remembers how far there is none.
+	const auto deliverable = [](const job_record& job, const std::string& buffer,
+	                            const stream_cursor& at, int fn) {
+		if (fn == LUA_NOREF || at.at >= buffer.size())
 			return false;
-		return !job.lines || job.over || buffer.find('\n') != std::string::npos;
+		if (!job.lines || job.over)
+			return true;
+		if (buffer.find('\n', std::max(at.at, at.scan)) != std::string::npos)
+			return true;
+		at.scan = buffer.size();
+		return false;
 	};
 	for (const job_record& job : _records) {
 		if (!job.in_use || job.origin.live != 0)
 			continue;
-		if (job.settled || deliverable(job, job.outcome.out, job.out_fn)
-		    || deliverable(job, job.outcome.err, job.err_fn))
+		if (job.settled || deliverable(job, job.outcome.out, job.out_at, job.out_fn)
+		    || deliverable(job, job.outcome.err, job.err_at, job.err_fn))
 			return true;
 		if (job.over)
 			return true;
@@ -223,33 +234,59 @@ bool jobs::owed() const noexcept {
 	return false;
 }
 
-bool jobs::deliver(job_record& job, std::string& buffer, int fn) {
+// True when nothing in `buffer` is owed to `fn` this turn: all of it went, or
+// what is left is half a line with more to come.
+bool jobs::deliver(job_record& job, stream_cursor& at, std::string& buffer, int fn) {
 	if (fn == LUA_NOREF)
 		return true;
-	while (!buffer.empty()) {
-		std::size_t take = buffer.size();
+	bool done = true;
+	std::size_t budget = kLinesPerTurn;
+	// FROM AN OFFSET (#314): erasing each line as it went moved the rest of the
+	// buffer once a line, which made a backlog quadratic.
+	while (at.at < buffer.size()) {
+		std::size_t take = buffer.size() - at.at;
 		std::size_t consumed = take;
 		if (job.lines) {
-			const std::size_t nl = buffer.find('\n');
+			if (budget == 0) {
+				done = false;   // the rest is the next turn's
+				break;
+			}
+			--budget;
+			const std::size_t nl = buffer.find('\n', std::max(at.at, at.scan));
 			if (nl == std::string::npos) {
+				at.scan = buffer.size();
 				// Half a line: wait for the rest, unless there is no rest.
 				if (!job.over)
-					return true;
+					break;
 			} else {
-				take = nl;
-				consumed = nl + 1;
+				take = nl - at.at;
+				consumed = take + 1;
 			}
 		}
 		std::uint32_t slot = 0;
 		lua_State* const co = _tasks.begin(job.origin, fn, slot);
-		lua_pushlstring(co, buffer.data(), take);
-		// In place: the buffer keeps its capacity for the next read.
-		buffer.erase(0, consumed);
+		lua_pushlstring(co, buffer.data() + at.at, take);
+		at.at += consumed;
+		job.callback = co;
 		_tasks.launch(slot, nullptr, 1);
-		if (job.origin.live != 0)
-			return false;   // the callback waits; the rest waits behind it
+		if (job.origin.live != 0) {
+			done = false;   // the callback waits; the rest waits behind it
+			break;
+		}
 	}
-	return true;
+	// COMPACTED, NOT ERASED PER LINE. In place, so the buffer keeps its
+	// capacity for the next read: cleared when all of it went, else moved down
+	// once the delivered part is half of it - linear over a backlog - or once
+	// the buffer is half the cap, whose count includes the delivered part.
+	if (at.at == buffer.size()) {
+		buffer.clear();
+		at = stream_cursor{};
+	} else if (at.at != 0 && (at.at >= buffer.size() - at.at || buffer.size() >= job.max_bytes / 2)) {
+		buffer.erase(0, at.at);
+		at.scan = at.scan > at.at ? at.scan - at.at : 0;
+		at.at = 0;
+	}
+	return done;
 }
 
 void jobs::dispatch() {
@@ -263,9 +300,13 @@ void jobs::dispatch() {
 			release(job);
 			continue;
 		}
-		if (!deliver(job, job.outcome.out, job.out_fn) || !deliver(job, job.outcome.err, job.err_fn))
+		// Both streams every turn, so a stdout that always has lines does not
+		// hold stderr's back; neither while a callback waits.
+		const bool out_done = deliver(job, job.out_at, job.outcome.out, job.out_fn);
+		if (job.origin.live != 0)
 			continue;
-		if (!job.over)
+		const bool err_done = deliver(job, job.err_at, job.outcome.err, job.err_fn);
+		if (!out_done || !err_done || !job.over)
 			continue;
 		// THE RESULT, LEFT ON THE HANDLE: what `wait` answers, now or later.
 		lua_rawgeti(_L, LUA_REGISTRYINDEX, job.handle_ref);
@@ -354,6 +395,10 @@ int handle_wait(lua_State* L) {
 		lua_getfield(L, -1, "result");
 		return 1;
 	}
+	// ITS OWN OUTPUT CALLBACK (#314): the job is not over until every callback
+	// has returned, and this one would not return until the job was over.
+	if (h.record->origin.live != 0 && h.record->callback == L)
+		luaL_error(L, "job:wait: a job's stdout or stderr callback cannot wait for that job");
 	(void)tasks.join(L, *h.record, 1, seconds);
 	return lua_yield(L, 0);
 }

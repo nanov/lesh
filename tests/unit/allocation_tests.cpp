@@ -2575,6 +2575,34 @@ TEST_F(AllocationTest, AWarmJobCallbackDispatchCostsLeshNoHeap) {
 	                                  << counted << " in all, " << lua_made << " Lua's)";
 }
 
+TEST_F(AllocationTest, DeliveringALineBacklogCostsLeshNoHeap) {
+	// #314: a backlog read while nobody dispatched, then handed over a line at
+	// a time across turns. Delivery reads from an offset and compacts in place,
+	// so once the task slot is warm no turn allocates on lesh's side.
+	lua_editor e;
+	ASSERT_TRUE(e.run("n = 0\n"
+	                  "h = lesh.job({ 'seq', '20000' }, { lines = true,\n"
+	                  "  stdout = function(l) n = n + 1 end })"))
+		<< e.lua.last_error();
+	lua::jobs& jobs = *e.lua.shell_jobs();
+	while (jobs.active() != 0)
+		jobs.service();
+	for (int i = 0; i < 4; ++i)
+		jobs.dispatch();
+	std::size_t turns = 0;
+	const std::uint64_t lua_before = lua::key_bindings::lua_allocations();
+	const size_t counted = mallocs_during([&] {
+		while (jobs.owed() && turns < 100000) {
+			jobs.dispatch();
+			++turns;
+		}
+	});
+	const std::uint64_t lua_made = lua::key_bindings::lua_allocations() - lua_before;
+	EXPECT_GT(turns, 10u) << "the backlog went in too few turns to measure";
+	EXPECT_EQ(lesh_side(counted, lua_made), 0u) << "lesh's side of a line backlog reached the heap ("
+	                                  << counted << " in all, " << lua_made << " Lua's)";
+}
+
 TEST_F(AllocationTest, ASleepAndItsWakeCostLeshNoHeap) {
 	// A timer callback that sleeps: the yield, `next_due`, `wake` and the
 	// `lua_resume` that brings it back.
