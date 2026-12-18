@@ -399,11 +399,47 @@ void bench_prompt(bool jit) {
 	}
 }
 
+void bench_repaint() {
+	// A WARM REPAINT, ON ITS OWN (#293). `render` with nothing changed since the
+	// last one: lay out, diff against the previous frame, write the (empty)
+	// difference. The keystroke row above has one of these in it; this is the
+	// repaint without the reactors around it. Three shapes: one short line, a
+	// buffer that soft-wraps over several rows, and a three-line buffer.
+	std::printf("\nrepaint (render, warm, nothing changed)\n");
+	{
+		const struct { const char* name; std::string text; } shapes[] = {
+			{"one line", "echo one two | grep -n three >o"},
+			{"soft-wrapped, 4 rows", std::string(300, 'x')},
+			{"three lines", "for f in *\ndo echo \"$f\"\ndone"},
+		};
+		for (const auto& shape : shapes) {
+			driven_loop driver;
+			ui::event_loop loop{driver.fds(), driver.options};
+			loop.enter_read();
+			leshper::state& s = loop.editor();
+			s.columns = 80;
+			s.rows = 24;
+			leshper::apply_edit(s, leshper::position{}, leshper::position{}, shape.text);
+			for (int i = 0; i < 8; ++i)
+				loop.render();
+			double best = 1e18;
+			for (int round = 0; round < 7; ++round)
+				best = std::min(best, time_ns(20000, [&] { loop.render(); }));
+			std::printf("  %-40s %12.1f ns\n", shape.name, best);
+		}
+	}
+}
+
 int main(int argc, char** argv) {
 	// `lesh_bench prompt` runs the prompt section alone; `prompt jit` with the
 	// JIT switched on for the Lua it runs (ADR-0006 ships it off).
 	if (argc > 1 && std::string_view{argv[1]} == "prompt") {
 		bench_prompt(argc > 2 && std::string_view{argv[2]} == "jit");
+		return 0;
+	}
+	// `lesh_bench repaint` runs the repaint section alone (#293).
+	if (argc > 1 && std::string_view{argv[1]} == "repaint") {
+		bench_repaint();
 		return 0;
 	}
 	constexpr size_t kIterations = 20000;
@@ -978,6 +1014,8 @@ int main(int argc, char** argv) {
 		std::printf("  %-44s p50 %.2f us  p95 %.2f us  (%zu keys)\n", "type to idle",
 		            at(0.5) / 1000.0, at(0.95) / 1000.0, costs.size());
 	}
+
+	bench_repaint();
 
 	// Command-boundary cost. THE OTHER HALF OF THE COOPERATIVE DESIGN'S PRICE
 	// (#199, step 1a of #145): the runtime calls
