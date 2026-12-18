@@ -39,6 +39,7 @@
 #include "ui/prompt/prompt.h"
 #include "ui/history_search.h"
 #include "ui/loop.h"
+#include "ui/reactor_call.h"
 #include "ui/reactors.h"
 #include "ui/shell_side.h"
 
@@ -47,6 +48,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -560,6 +562,44 @@ void bench_lua_mode(bool engine) {
 		}
 		std::printf("  %-44s %12.1f ns\n", "job callback dispatch (one chunk, warm)", best);
 		(void)lua.run_string("JOB:kill('KILL')", "job");
+	}
+
+	// A WARM LUA REACTOR COMPUTE (#309): the registered function run against a
+	// snapshot on this stack, as the allocation gate drives it - no fiber, so
+	// `req:superseded()` answers without yielding. The empty body is the
+	// dispatch; the others add one emit or ten polls to it.
+	{
+		if (!lua.run_string("lesh.reactor{ name = 'bench_empty', events = { 'buffer_changed' },\n"
+		                    "  run = function(req) end }\n"
+		                    "lesh.reactor{ name = 'bench_name', events = { 'buffer_changed' },\n"
+		                    "  run = function(req) req:span(1, 4, 'comment') end }\n"
+		                    "lesh.reactor{ name = 'bench_polls', events = { 'buffer_changed' },\n"
+		                    "  run = function(req) for i = 1, 10 do req:superseded() end end }",
+		                    "reactors"))
+			std::printf("  reactors: %s\n", lua.last_error().c_str());
+		leshper::registry& reg = leshper::context_of(s).actions();
+		ui::request_snapshot snapshot;
+		leshper::reactor_batch batch;
+		const std::atomic<bool> superseded{false};
+		const struct { const char* reactor; const char* name; } rows[] = {
+			{"bench_empty", "reactor compute (empty run, warm)"},
+			{"bench_name", "reactor compute (one span, style name)"},
+			{"bench_polls", "reactor compute (ten req:superseded())"},
+		};
+		for (const auto& row : rows) {
+			const auto found = reg.reactors.find(row.reactor);
+			if (found == reg.reactors.end())
+				continue;
+			const auto once = [&] {
+				ui::take_snapshot(snapshot, s, LESH_EVENT_BUFFER_CHANGED);
+				ui::run_reactor_here(row.reactor, found->second.fn, found->second.userdata, snapshot,
+				                     superseded, batch);
+			};
+			double best = 1e18;
+			for (int round = 0; round < 7; ++round)
+				best = std::min(best, time_ns(200000, once));
+			std::printf("  %-44s %12.1f ns\n", row.name, best);
+		}
 	}
 
 	// FUZZY SCORE: 5000 candidates scored against one pattern, interpreted and

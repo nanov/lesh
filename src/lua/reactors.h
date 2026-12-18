@@ -29,6 +29,7 @@
 
 struct lua_State;
 typedef struct lesh_request lesh_request;
+typedef struct lesh_registry lesh_registry;
 
 namespace lesh::lua {
 
@@ -51,9 +52,16 @@ public:
 	// Whether `L` is a reactor's thread: where forking and waiting raise.
 	[[nodiscard]] bool owns(const lua_State* L) const noexcept;
 
+	// The style argument at `at` as an interned id: nil is LESH_STYLE_NONE, a
+	// name is interned on its first use and read from a cache after that.
+	std::uint32_t style(lua_State* L, int at);
+
 private:
 	key_bindings& _tasks;
 	std::vector<std::unique_ptr<record>> _records;
+	// Name -> interned id: a table in the Lua registry, for `_styles_for`.
+	int _styles_ref = -2;  // LUA_NOREF
+	lesh_registry* _styles_for = nullptr;
 };
 
 } // namespace lesh::lua

@@ -168,6 +168,73 @@ TEST_F(LuaReactor, MistakesRaiseAndNoEditorAnswersNil) {
 		<< lua.last_error();
 }
 
+// THE RUNAWAY GUARD (#309). A reactor that loops without polling is stopped
+// once its slice passes the budget, the error is reported once, and the loop
+// goes on: the next keystroke is read and the same reactor runs normally on it.
+TEST_F(LuaReactor, ARunawayReactorIsStoppedReportedOnceAndTheLoopCarriesOn) {
+	ASSERT_TRUE(run("calls = 0\n"
+	                "lesh.reactor{ name = 'spin', events = { 'buffer_changed' },\n"
+	                "  run = function(req)\n"
+	                "    calls = calls + 1\n"
+	                "    if req:sub(-1) == 'x' then\n"
+	                "      -- a pcall inside run does not keep it alive\n"
+	                "      while true do pcall(function() while true do end end) end\n"
+	                "    end\n"
+	                "    req:virtual_text(1, '<' .. req:text() .. '>')\n"
+	                "  end }"))
+		<< lua.last_error();
+	start();
+	const auto shows = [&](std::string_view text) {
+		const auto* l = layer("spin");
+		return l != nullptr && !l->texts.empty() && l->texts.front().bytes == text;
+	};
+	::testing::internal::CaptureStderr();
+	tty.type("x");
+	ASSERT_TRUE(turn_until([&] { return run("assert(calls >= 1)"); })) << lua.last_error();
+	tty.type("y");
+	const bool answered = turn_until([&] { return shows("<xy>"); });
+	tty.type("x");
+	(void)turn_until([&] { return run("assert(calls >= 3)"); });
+	tty.type("y");
+	const bool again = turn_until([&] { return shows("<xyxy>"); });
+	const std::string err = ::testing::internal::GetCapturedStderr();
+	EXPECT_TRUE(answered) << "the keystroke after a stopped run was not answered";
+	EXPECT_TRUE(again);
+	EXPECT_TRUE(run("assert(calls == 4, calls)")) << lua.last_error();
+	EXPECT_NE(err.find("reactor spin: "), std::string::npos) << err;
+	EXPECT_NE(err.find("without calling req:superseded()"), std::string::npos) << err;
+	EXPECT_EQ(err.find("reactor spin: "), err.rfind("reactor spin: ")) << "reported twice: " << err;
+	// The hook stays installed, and outside a reactor's slice it stops nothing:
+	// the host's own Lua may run past the budget.
+	EXPECT_TRUE(run("local t = os.clock() while os.clock() - t < 0.05 do end")) << lua.last_error();
+}
+
+// `req:superseded()` is the yield, and it starts the budget again: a reactor
+// that polls between short pieces of work may run for far longer than the
+// budget in all.
+TEST_F(LuaReactor, AReactorThatPollsIsNeverStopped) {
+	ASSERT_TRUE(run("pieces = nil\n"
+	                "lesh.reactor{ name = 'polite', events = { 'buffer_changed' },\n"
+	                "  run = function(req)\n"
+	                "    local start, n = os.clock(), 0\n"
+	                "    while os.clock() - start < 0.06 do\n"
+	                "      local t = os.clock()\n"
+	                "      while os.clock() - t < 0.0005 do end\n"
+	                "      n = n + 1\n"
+	                "      if req:superseded() then return end\n"
+	                "    end\n"
+	                "    pieces = n\n"
+	                "  end }"))
+		<< lua.last_error();
+	start();
+	::testing::internal::CaptureStderr();
+	tty.type("a");
+	const bool finished = turn_until([&] { return run("assert(pieces ~= nil)"); }, 5000);
+	const std::string err = ::testing::internal::GetCapturedStderr();
+	EXPECT_TRUE(finished) << lua.last_error();
+	EXPECT_EQ(err.find("reactor polite: "), std::string::npos) << err;
+}
+
 // The same for a fiber park: a `lesh.jit` reactor whose hot loop polls. The
 // poll is a lua_CFunction, so it runs in the interpreter and the fiber parks
 // there, never inside a trace.

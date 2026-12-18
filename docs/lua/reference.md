@@ -500,6 +500,15 @@ used later, it raises. `lesh.run`, `lesh.job` and `lesh.cmd` raise in a
 reactor, and `lesh.sleep` raises because a reactor is not a task. An error is
 reported once per reactor.
 
+A reactor whose Lua runs 25 ms without calling `req:superseded()` is stopped:
+`run` raises "ran 25 ms without calling req:superseded(), and was stopped",
+which is reported like any other error, and the editor goes on. Each
+`req:superseded()` call starts the 25 ms again, so a long walk that polls is
+never stopped. A `pcall` inside `run` cannot keep it running. The check is a
+count hook, so it covers interpreted code only: a loop compiled by `lesh.jit`
+is not stopped until it calls a function that is not compiled. While a hook set
+with `debug.sethook` is in place, the check is off.
+
 | `req` method | Answers or does |
 |---|---|
 | `req:len()`, `req:cursor()`, `req:text()`, `req:sub(i[, j])` | The buffer snapshot, as `buf` reads it. |
@@ -507,7 +516,7 @@ reported once per reactor.
 | `req:generation()`, `req:event()` | The snapshot's generation; the event's name. |
 | `req:superseded()` | `true` once a newer request replaced this one. Each call also lets the loop run, so call it inside long loops and return when it says `true`. |
 | `req:command_kind(name)` | `"external"`, `"builtin"`, `"function"`, `"alias"` or `nil`, by the shell's lookup. |
-| `req:span(i, j, style)` | Highlights bytes `i..j` with a style name. |
+| `req:span(i, j, style)` | Highlights bytes `i..j` with a style name (a theme slot such as `"comment"`). Each name is looked up once and cached, so a repeated emit allocates nothing. |
 | `req:virtual_text(i, text[, style])` | Shows `text` before byte `i`, outside the buffer. |
 | `req:overlay(i, text[, style])` | A box anchored at byte `i`. |
 
