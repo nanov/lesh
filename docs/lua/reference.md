@@ -198,18 +198,45 @@ Every write from `lesh.opt`, `lesh.var`, `lesh.env` and `lesh.alias` records the
 file:line of the statement that made it, on the option, variable or alias it
 wrote. #277 lists them.
 
-## Settings that are not options yet
+## The history's settings
 
-#262 makes these real settings reachable from both the shell and Lua, under
-zsh or fish names where they exist. Unknown setting names warn, as options do.
-Autosuggest, highlight and the vi/emacs switch shipped as options (see
-[The editor's settings](#the-editors-settings)); the history variables below
-are still open.
+The history is configured by shell variables, so `lesh.var` (or `lesh.env`) is
+its Lua door. They are not options because they hold values, not on/off. lesh
+presets none of them; unset means lesh's own defaults.
 
-| Name | Signature | Cost | Errors | Status |
-|---|---|---|---|---|
-| history size | `lesh.var.HISTSIZE`, `lesh.var.SAVEHIST` | config | raises for a non-number | #262 |
-| history file | `lesh.var.HISTFILE` | config | as `lesh.var`; #262 decides how a path that cannot be opened is reported | #262 |
+| Variable | Meaning | Errors | Status |
+|---|---|---|---|
+| `LESH_HISTDIR` | The directory that holds the history (`history.data`, `history.new.log`) and the visited directories (`directories.log`). Unset, empty or relative: `$XDG_DATA_HOME/lesh`, or `~/.local/share/lesh`. | A directory that cannot be made prints one line and the session keeps its history in memory. | available |
+| `SAVEHIST` | Records the history keeps on disk: the cap a rewrite of `history.data` evicts down to. `0` keeps every later command off the disk entirely, the log included; the session still remembers them. Unset: 262,144. | Not a count raises (`lesh.var`) or is refused (`SAVEHIST=abc`). | available |
+| `HISTSIZE` | Accepted and ignored. lesh has no in-memory list for it to size: Up, Ctrl-R and the autosuggestion read the files and this session's commands directly. | As `SAVEHIST`. | available |
+| `HISTFILE` | Never read. | none | available |
+
+**When they are read.** The history opens after init.lua and the rc have run,
+as zsh reads its history after its startup files, so either can set these.
+History is therefore empty while the startup files run: `fc -l` in an rc lists
+nothing, as in zsh. A later change applies at the end of the command that made
+it. A new `LESH_HISTDIR` retargets the session from then on: what it already
+wrote stays where it went, and the next command goes to the new directory, as
+zsh does with a changed `HISTFILE`.
+
+**Counts are checked.** `SAVEHIST` and `HISTSIZE` take decimal digits only.
+`SAVEHIST=abc`, `SAVEHIST=-3` and `SAVEHIST=` are refused like a write to a
+readonly variable: status 2 and the message
+`SAVEHIST: 'abc' is not a non-negative integer`, and the old value stays. From
+Lua, `lesh.var.SAVEHIST = 'abc'` raises with the same words before anything
+applies. zsh coerces such a value silently (`abc` reads back as 0, which saves
+nothing); lesh refuses because a cap that quietly became 0 would delete history.
+`tests/spec_zsh/history_variables.spec` records the divergence.
+
+**Departures from zsh.** zsh presets `HISTSIZE=30` and `SAVEHIST=0`, and an
+unset `SAVEHIST` saves nothing; lesh presets neither, and unset means its
+defaults. `HISTFILE` names one file in zsh's format, and lesh keeps a directory
+of files in its own format. A `HISTFILE` copied from a zshrc must not point lesh
+at a zsh history, so lesh ignores it and reads `LESH_HISTDIR`.
+
+```lua
+lesh.var{ LESH_HISTDIR = os.getenv("HOME") .. "/.lesh/history", SAVEHIST = 50000 }
+```
 
 ## `lesh.keys` and `lesh.actions` — key codes and action ids
 
