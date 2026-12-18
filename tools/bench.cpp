@@ -663,7 +663,70 @@ void bench_lua() {
 	lua::set_jit_engine(false);
 }
 
+// THE CONFIG RELOAD (#277): `lesh_bench reload [config dir]` loads init.lua
+// from the directory (`~/.config/lesh` by default) as a session does, then
+// times `runtime::reload` against the same state, the bytecode cache warm. The
+// cache is a temporary directory: the user's is never written. Release
+// numbers only.
+void bench_reload(const std::string& config) {
+	char scratch[] = "/tmp/lesh-bench-XXXXXX";
+	const std::string cache = ::mkdtemp(scratch) != nullptr ? std::string{scratch} + "/luac" : "";
+	static constexpr lua::prompt_abi kVerbs{
+		&lesh_prompt_module_register, &lesh_prompt_write,  &lesh_prompt_arg,
+		&lesh_prompt_last_status,     &lesh_prompt_set_surfaces, &lesh_prompt_save_surface,
+		&lesh_prompt_save_module,     &lesh_prompt_restore, &lesh_prompt_discard,
+	};
+	const auto fresh = [&](auto&& body) {
+		buffer_pool pool{BUFFER_POOL_SIZE};
+		runtime::shell_state state;
+		state.set_interactive(true);
+		runtime::tree_walking_executor exec{pool, state};
+		leshper::state s;
+		ui::prompt::engine engine;
+		leshnici::install_prompt_modules(engine);
+		leshper::context_of(s).actions().host_prompt = &engine;
+		lua::runtime lua{state, exec, lua::locations{config, cache}};
+		lua.attach_editor(&leshper::context_of(s).actions(), nullptr);
+		lua.attach_prompt(&kVerbs);
+		body(lua);
+	};
+	std::printf("config reload: %s/init.lua\n", config.c_str());
+	double first = 0;
+	fresh([&](lua::runtime& lua) {
+		first = time_ns(1, [&] { (void)lua.run_init(); }) / 1000.0;
+		if (!lua.last_error().empty())
+			std::printf("  init: %s\n", lua.last_error().c_str());
+	});
+	std::printf("  %-44s %12.1f us\n", "startup load, cold cache (parse)", first);
+	double startup = 1e18;
+	for (int round = 0; round < 50; ++round)
+		fresh([&](lua::runtime& lua) {
+			startup = std::min(startup, time_ns(1, [&] { (void)lua.run_init(); }) / 1000.0);
+		});
+	std::printf("  %-44s %12.1f us\n", "startup load, warm cache (min of 50)", startup);
+	fresh([&](lua::runtime& lua) {
+		(void)lua.run_init();
+		std::vector<double> runs;
+		std::string error;
+		for (int round = 0; round < 500; ++round) {
+			runs.push_back(time_ns(1, [&] {
+				if (lua.reload(error, false) == 2)
+					std::printf("  reload: %s\n", error.c_str());
+			}) / 1000.0);
+		}
+		std::sort(runs.begin(), runs.end());
+		std::printf("  %-44s %12.1f us\n", "reload, min of 500", runs.front());
+		std::printf("  %-44s %12.1f us\n", "reload, median of 500", runs[runs.size() / 2]);
+		std::printf("  %-44s %12.1f us\n", "reload, p99 of 500", runs[runs.size() * 99 / 100]);
+	});
+}
+
 int main(int argc, char** argv) {
+	// `lesh_bench reload [dir]` times a config reload (#277).
+	if (argc > 1 && std::string_view{argv[1]} == "reload") {
+		bench_reload(argc > 2 ? std::string{argv[2]} : lua::locations::from_environment().config);
+		return 0;
+	}
 	// `lesh_bench prompt` runs the prompt section alone; `prompt jit` with the
 	// JIT switched on for the Lua it runs (ADR-0006 ships it off).
 	if (argc > 1 && std::string_view{argv[1]} == "prompt") {

@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <unistd.h>
+#include <variant>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -813,6 +814,33 @@ std::string_view engine::template_text(surface_id which) const {
 	return at(which).text;
 }
 
+// RELOAD'S UNDO (#277). Config time only, so the copies are fine.
+engine::saved_surface engine::save(surface_id which) const {
+	const surface& from = at(which);
+	return saved_surface{which, from.program, from.arena, from.text, _configured};
+}
+
+engine::saved_module engine::save_module(std::string_view name) const {
+	const auto found = _modules.find(name);
+	return saved_module{std::string{name}, found == _modules.end() ? nullptr : found->second};
+}
+
+void engine::restore(saved_surface&& saved) {
+	surface& target = at(saved.which);
+	adopt(target, std::move(saved.program), std::move(saved.arena));
+	target.text = std::move(saved.text);
+	_configured = saved.configured;
+}
+
+void engine::restore(const saved_module& saved) {
+	// The module OBJECT stays where it is (`register_module`'s rule): only the
+	// name's entry moves back.
+	if (saved.which == nullptr)
+		_modules.erase(saved.name);
+	else
+		_modules[saved.name] = saved.which;
+}
+
 // THE ARRAY VERB'S FRONT DOOR onto `set_template`'s builder (#157, owner's
 // ruling: "one builder, two front doors"). Where `scan_template` walks bytes
 // and calls `build.resolve`/`on_placement`/`on_open_group`/`on_close_group` as
@@ -1060,6 +1088,11 @@ std::uint64_t engine::next_wake() const {
 
 } // namespace lesh::ui::prompt
 
+// `lesh_prompt_save_*`'s opaque value (#277's reload).
+struct lesh_prompt_saved {
+	std::variant<engine::saved_surface, engine::saved_module> value;
+};
+
 // ---------------------------------------------------------------------------
 // The C ABI
 // ---------------------------------------------------------------------------
@@ -1258,6 +1291,49 @@ std::int32_t lesh_prompt_set_surfaces(lesh_registry* registry,
 	const std::int32_t copied = copy_out(message, error_out, error_capacity, error_length_out);
 	return copied == LESH_OK ? 1 : copied;
 }
+
+std::int32_t lesh_prompt_save_surface(lesh_registry* registry, std::uint32_t surface,
+                                      lesh_prompt_saved** out) {
+	if (registry == nullptr || out == nullptr)
+		return LESH_ERR_INVAL;
+	engine* which = engine_of(registry);
+	if (which == nullptr)
+		return LESH_ERR_NOTFOUND;
+	surface_id target = surface_id::left;
+	if (!surface_of(surface, target))
+		return LESH_ERR_INVAL;
+	*out = new lesh_prompt_saved{which->save(target)};
+	return LESH_OK;
+}
+
+std::int32_t lesh_prompt_save_module(lesh_registry* registry, const char* name,
+                                     lesh_prompt_saved** out) {
+	if (registry == nullptr || name == nullptr || out == nullptr)
+		return LESH_ERR_INVAL;
+	engine* which = engine_of(registry);
+	if (which == nullptr)
+		return LESH_ERR_NOTFOUND;
+	*out = new lesh_prompt_saved{which->save_module(std::string_view{name})};
+	return LESH_OK;
+}
+
+std::int32_t lesh_prompt_restore(lesh_registry* registry, lesh_prompt_saved* saved) {
+	if (registry == nullptr || saved == nullptr)
+		return LESH_ERR_INVAL;
+	engine* which = engine_of(registry);
+	if (which == nullptr) {
+		delete saved;
+		return LESH_ERR_NOTFOUND;
+	}
+	if (auto* const one = std::get_if<engine::saved_surface>(&saved->value); one != nullptr)
+		which->restore(std::move(*one));
+	else
+		which->restore(std::get<engine::saved_module>(saved->value));
+	delete saved;
+	return LESH_OK;
+}
+
+void lesh_prompt_discard(lesh_prompt_saved* saved) { delete saved; }
 
 std::int32_t lesh_prompt_text(lesh_registry* registry, std::uint32_t surface, char* out,
                               std::size_t capacity, std::size_t* length_out) {

@@ -492,6 +492,8 @@ add_library(lesh_lua STATIC
 	src/lua/lazy.h
 	src/lua/reactors.cpp
 	src/lua/reactors.h
+	src/lua/reload.cpp
+	src/lua/reload.h
 	src/lua/locations.cpp
 	src/lua/locations.h
 	src/lua/prelude.h
@@ -704,6 +706,7 @@ add_executable(lesh_tests
 	tests/unit/lua_hooks_tests.cpp
 	tests/unit/lua_keys_tests.cpp
 	tests/unit/lua_lazy_tests.cpp
+	tests/unit/lua_reload_tests.cpp
 	tests/unit/lua_async_tests.cpp
 	tests/unit/lua_reactor_tests.cpp
 	tests/unit/leshper_decoration_tests.cpp

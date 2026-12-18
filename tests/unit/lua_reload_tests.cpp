@@ -1,0 +1,448 @@
+#include "leshper/abi.h"
+#include "leshper/keymap.h"
+#include "leshper/registry.h"
+#include "leshper/state.h"
+#include "lua/callbacks.h"
+#include "lua/lazy.h"
+#include "lua/locations.h"
+#include "lua/runtime.h"
+#include "lua/timers.h"
+#include "runtime/abi.h"
+#include "runtime/executor.h"
+#include "runtime/shell_state.h"
+#include "ui/lua_check.h"
+#include "ui/prompt/abi.h"
+#include "ui/prompt/prompt.h"
+
+#include "temp_path.h"
+
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
+
+// #277: config reload - `lesh.reload()` and `leshper lua reload`. The new file
+// runs in the same Lua state, every write journalled; it commits only when the
+// file runs to its end (reload.h). In process, against a real shell state,
+// executor, editor registry and prompt engine.
+
+namespace {
+
+using namespace lesh::leshper;
+
+constexpr lesh::lua::prompt_abi kVerbs{
+	&lesh_prompt_module_register, &lesh_prompt_write, &lesh_prompt_arg, &lesh_prompt_last_status,
+	&lesh_prompt_set_surfaces, &lesh_prompt_save_surface, &lesh_prompt_save_module, &lesh_prompt_restore,
+	&lesh_prompt_discard,
+};
+
+class lua_reload : public ::testing::Test {
+protected:
+	lesh::testing::temp_path dir;
+	lesh::buffer_pool pool{1024 * 64};
+	lesh::runtime::shell_state shell;
+	lesh::runtime::tree_walking_executor executor{pool, shell};
+	lesh::lua::runtime lua{shell, executor,
+	                       lesh::lua::locations{dir.file("config/lesh"), dir.file("cache/luac")}};
+	state s;
+	lesh::ui::prompt::engine engine;
+
+	void SetUp() override {
+		lua.set_reporting(false);
+		shell.opts().leshnici = true;
+		context_of(s).actions().host_prompt = &engine;
+		lua.attach_editor(&context_of(s).actions(), nullptr);
+		lua.attach_prompt(&kVerbs);
+	}
+
+	lesh_registry& registry() { return context_of(s).actions(); }
+
+	// Writes init.lua. Each version a test writes differs in length from the
+	// last, so the bytecode cache cannot mistake one for the other.
+	void init(std::string_view code) {
+		std::filesystem::create_directories(dir.file("config/lesh"));
+		std::ofstream{dir.file("config/lesh/init.lua")} << code;
+	}
+
+	void start(std::string_view code) {
+		init(code);
+		ASSERT_TRUE(lua.run_init());
+		ASSERT_TRUE(lua.last_error().empty()) << lua.last_error();
+	}
+
+	std::string error;
+	int reload(std::string_view code) {
+		init(code);
+		return lua.reload(error, false);
+	}
+
+	bool run(std::string_view code) { return lua.run_string(code, "t"); }
+
+	[[nodiscard]] std::string var(std::string_view name) const {
+		std::string_view value;
+		return shell.lookup(name, value) ? std::string{value} : std::string{"<unset>"};
+	}
+	[[nodiscard]] std::string alias(std::string_view name) const {
+		std::string_view value;
+		return shell.lookup_alias(name, value) ? std::string{value} : std::string{"<none>"};
+	}
+	[[nodiscard]] bool exported(std::string_view name) {
+		char out[256];
+		size_t length = 0;
+		return lesh_env_get(lesh::runtime::abi_handle(shell), name.data(), name.size(), out, sizeof out,
+		                    &length)
+		       == LESH_OK;
+	}
+	[[nodiscard]] std::string key(std::string_view map, std::uint32_t code) {
+		std::uint32_t id = 0;
+		if (lesh_keymap_id(&registry(), map.data(), map.size(), &id) != LESH_OK)
+			return "<no keymap>";
+		char out[128];
+		size_t length = 0;
+		if (lesh_keymap_lookup(&registry(), id, &code, 1, out, sizeof out, &length) != LESH_OK)
+			return "<unbound>";
+		return std::string{out, length};
+	}
+	[[nodiscard]] bool action_exists(std::string_view name) {
+		std::uint32_t id = 0;
+		return lesh_action_id(&registry(), name.data(), name.size(), &id) == LESH_OK;
+	}
+	[[nodiscard]] bool keymap_exists(std::string_view name) {
+		std::uint32_t id = 0;
+		return lesh_keymap_id(&registry(), name.data(), name.size(), &id) == LESH_OK;
+	}
+	void fire_precmd() {
+		lesh_hook_event ev{};
+		ev.event = LESH_HOOK_PRECMD;
+		shell.run_hooks(ev);
+	}
+	// A Lua expression's value, as a string.
+	std::string eval(std::string_view expression) {
+		const std::string code = "lesh.var.EVAL_RESULT = tostring(" + std::string{expression} + ")";
+		if (!run(code))
+			return "<error: " + lua.last_error() + ">";
+		return var("EVAL_RESULT");
+	}
+	[[nodiscard]] std::size_t lua_key_actions() {
+		std::size_t n = 0;
+		char out[128];
+		size_t length = 0;
+		for (size_t i = 0; lesh_action_name(&registry(), i, out, sizeof out, &length) == LESH_OK; ++i)
+			if (std::string_view{out, length}.starts_with("lua_key_"))
+				++n;
+		return n;
+	}
+};
+
+constexpr std::uint32_t kCtrlG = 0x07;
+
+// --- what a successful reload does -------------------------------------------------------
+
+using LuaReload = lua_reload;
+
+TEST_F(LuaReload, ASuccessfulReloadAppliesTheNewWritesAndDroppedSettingsStay) {
+	start("lesh.opt.noclobber = true\n"
+	      "lesh.alias{ ll = 'ls -l' }\n"
+	      "lesh.var.FOO = '1'\n");
+	EXPECT_EQ(reload("lesh.alias{ gs = 'git status' }\n"
+	                 "lesh.var.FOO = '2'\n"),
+	          0)
+		<< error;
+	EXPECT_EQ(var("FOO"), "2");
+	EXPECT_EQ(alias("gs"), "git status");
+	// OVERLAY: what the new file no longer sets stays until a restart.
+	EXPECT_EQ(alias("ll"), "ls -l");
+	EXPECT_TRUE(shell.opts().no_clobber);
+	EXPECT_EQ(lua.config_generation(), 2u);
+}
+
+TEST_F(LuaReload, AWarningIsStatusOneAndStillCommits) {
+	start("lesh.var.FOO = '1'");
+	EXPECT_EQ(reload("lesh.opt.noclober = true\nlesh.var.FOO = 'two'"), 1);
+	EXPECT_EQ(var("FOO"), "two");
+}
+
+TEST_F(LuaReload, TheSameStateRequireIsCached) {
+	std::filesystem::create_directories(dir.file("config/lesh/lua"));
+	std::ofstream{dir.file("config/lesh/lua/mod.lua")} << "lesh.var.MOD = 'one'";
+	start("require('mod')");
+	EXPECT_EQ(var("MOD"), "one");
+	std::ofstream{dir.file("config/lesh/lua/mod.lua")} << "lesh.var.MOD = 'second'";
+	ASSERT_EQ(reload("require('mod') "), 0) << error;
+	EXPECT_EQ(var("MOD"), "one") << "package.loaded keeps the first load";
+	ASSERT_EQ(reload("package.loaded.mod = nil\nrequire('mod')"), 0) << error;
+	EXPECT_EQ(var("MOD"), "second");
+}
+
+// --- a reload that raises -------------------------------------------------------------
+
+TEST_F(LuaReload, ARaiseReportsFileAndLineAndKeepsTheShellTables) {
+	(void)executor.run_input("export EXPORTED=before");
+	start("lesh.opt.noclobber = true\n"
+	      "lesh.var.FOO = 'old'\n"
+	      "lesh.env.PLAIN_ENV = 'old'\n"
+	      "lesh.alias{ ll = 'ls -l' }\n"
+	      "lesh.theme.set{ suggestion = '240' }\n");
+	(void)executor.run_input("UNEXPORTED=plain");
+	EXPECT_EQ(reload("lesh.opt.noclobber = false\n"
+	                 "lesh.opt.pipefail = true\n"
+	                 "lesh.var.FOO = 'new'\n"
+	                 "lesh.var.FRESH = 'x'\n"
+	                 "lesh.env{ PLAIN_ENV = 'new', UNEXPORTED = 'now', EXPORTED = 'after' }\n"
+	                 "lesh.alias{ ll = 'ls -la', gs = 'git status' }\n"
+	                 "lesh.theme.set{ suggestion = '245' }\n"
+	                 "error('boom')\n"),
+	          2);
+	EXPECT_EQ(error, "init.lua:8: boom");
+	EXPECT_TRUE(shell.opts().no_clobber);
+	EXPECT_FALSE(shell.opts().pipefail);
+	EXPECT_EQ(var("FOO"), "old");
+	EXPECT_EQ(var("FRESH"), "<unset>");
+	EXPECT_EQ(var("PLAIN_ENV"), "old");
+	EXPECT_TRUE(exported("PLAIN_ENV"));
+	EXPECT_EQ(var("UNEXPORTED"), "plain");
+	EXPECT_FALSE(exported("UNEXPORTED")) << "the export the reload made is undone";
+	EXPECT_EQ(var("EXPORTED"), "before");
+	EXPECT_TRUE(exported("EXPORTED"));
+	EXPECT_EQ(alias("ll"), "ls -l");
+	EXPECT_EQ(alias("gs"), "<none>");
+	EXPECT_EQ(var("LESH_COLOR_SUGGESTION"), "240");
+	EXPECT_EQ(lua.config_generation(), 1u);
+}
+
+TEST_F(LuaReload, ARaiseKeepsKeymapsAndActions) {
+	start("lesh.keymap.set('emacs', 'ctrl+g', 'end_of_line')\n"
+	      "lesh.action{ name = 'greet', desc = 'hi', run = function() end }\n"
+	      "lesh.keymap.new('mine', 'emacs')\n"
+	      "lesh.keymap.set('mine', 'ctrl+g', 'greet')\n");
+	const auto greet_before = registry().actions.at("greet");
+	const std::string ctrl_t = key("emacs", 0x14);
+	EXPECT_EQ(reload("lesh.action{ name = 'greet', desc = 'changed', run = function() end }\n"
+	                 "lesh.action{ name = 'fresh_one', run = function() end }\n"
+	                 "lesh.keymap.set('emacs', 'ctrl+g', 'fresh_one')\n"
+	                 "lesh.keymap.new('mine')\n"
+	                 "lesh.keymap.new('brand_new')\n"
+	                 "lesh.keymap.set('emacs', 'ctrl+t', function() end)\n"
+	                 "error('late')\n"),
+	          2);
+	EXPECT_EQ(error, "init.lua:7: late");
+	EXPECT_EQ(key("emacs", kCtrlG), "end_of_line");
+	EXPECT_EQ(key("emacs", 0x14), ctrl_t) << "ctrl+t is what it was again";
+	EXPECT_EQ(key("mine", kCtrlG), "greet") << "the emptied keymap is put back";
+	EXPECT_EQ(key("mine", 0x01), "beginning_of_line") << "with its copied bindings";
+	EXPECT_FALSE(keymap_exists("brand_new"));
+	EXPECT_FALSE(keymap_exists(".reload.1"));
+	EXPECT_FALSE(action_exists("fresh_one"));
+	EXPECT_FALSE(action_exists(".fresh_one"));
+	EXPECT_EQ(lua_key_actions(), 0u);
+	EXPECT_EQ(registry().actions.at("greet").userdata, greet_before.userdata);
+	EXPECT_EQ(eval("(function() for _, a in ipairs(lesh.action.list()) do"
+	               " if a.name == 'greet' then return a.desc .. '@' .. a.line end end end)()"),
+	          "hi@2")
+		<< "the description and the origin are the old ones";
+}
+
+TEST_F(LuaReload, ARaiseKeepsHooksBuiltinsAndThePrompt) {
+	start("COUNT = 0\n"
+	      "lesh.on('precmd', function() COUNT = COUNT + 1 end)\n"
+	      "lesh.builtin('hi', function() OUT = 'old' end)\n"
+	      "lesh.prompt.module('mod', function() return 'm' end)\n"
+	      "lesh.prompt.set('{path} > ')\n");
+	EXPECT_EQ(reload("lesh.on('precmd', function() COUNT = COUNT + 100 end)\n"
+	                 "lesh.on('chpwd', function() end)\n"
+	                 "lesh.builtin('hi', function() OUT = 'new' end)\n"
+	                 "lesh.builtin('fresh', function() end)\n"
+	                 "lesh.prompt.module('mod', function() return 'changed' end)\n"
+	                 "lesh.prompt.module('other', function() return 'o' end)\n"
+	                 "lesh.prompt.set(lesh.prompt(lesh.prompt.other(), ' $ '))\n"
+	                 "error('late')\n"),
+	          2);
+	fire_precmd();
+	EXPECT_EQ(eval("COUNT"), "1") << "one handler, the old one";
+	EXPECT_EQ(eval("#lesh.hooks.list()"), "1");
+	(void)executor.run_input("hi");
+	EXPECT_EQ(eval("OUT"), "old");
+	EXPECT_NE(executor.run_input("fresh 2>/dev/null"), 0) << "the new builtin is gone";
+	EXPECT_EQ(engine.template_text(lesh::ui::prompt::surface_id::left), "{path} > ");
+	EXPECT_TRUE(engine.module_exists("mod"));
+	EXPECT_FALSE(engine.module_exists("other"));
+}
+
+TEST_F(LuaReload, ARaiseKeepsAHookTheFileTookOff) {
+	start("COUNT = 0\nH = lesh.on('precmd', function() COUNT = COUNT + 1 end)");
+	EXPECT_EQ(reload("H:off()\nerror('no')"), 2);
+	fire_precmd();
+	EXPECT_EQ(eval("COUNT"), "1") << "parked, then put back";
+	EXPECT_EQ(reload("H:off() "), 0) << error;
+	fire_precmd();
+	EXPECT_EQ(eval("COUNT"), "1") << "a commit removes it";
+}
+
+TEST_F(LuaReload, ARaiseKeepsReactorsAndLazySpecs) {
+	start("lesh.reactor{ name = 'mine', events = { 'buffer_changed' }, run = function() end }\n"
+	      "lesh.lazy{ module = 'later', commands = { 'later_cmd' } }\n");
+	const auto before = registry().reactors.at("mine");
+	EXPECT_EQ(reload("lesh.reactor{ name = 'mine', events = { 'cursor_moved' }, run = function() end }\n"
+	                 "lesh.reactor{ name = 'other', events = { 'buffer_changed' }, run = function() end }\n"
+	                 "lesh.lazy{ module = 'elsewhere', keys = { 'ctrl+g' }, commands = { 'elsewhere' } }\n"
+	                 "error('late')\n"),
+	          2);
+	EXPECT_EQ(registry().reactors.at("mine").event_mask, before.event_mask);
+	EXPECT_EQ(registry().reactors.at("mine").userdata, before.userdata);
+	EXPECT_EQ(registry().reactors.count("other"), 0u);
+	EXPECT_EQ(lua.lazy_modules()->specs(), 1u);
+	EXPECT_NE(key("emacs", kCtrlG).rfind("lazy_key_", 0), 0u) << key("emacs", kCtrlG);
+	EXPECT_NE(executor.run_input("elsewhere 2>/dev/null"), 0);
+}
+
+// --- matching across loads -----------------------------------------------------------
+
+TEST_F(LuaReload, AHookFromTheSameLineReplacesTheOldOne) {
+	const std::string config = "COUNT = 0\nlesh.on('precmd', function() COUNT = COUNT + 1 end)\n";
+	start(config);
+	ASSERT_EQ(reload(config + " "), 0) << error;
+	ASSERT_EQ(reload(config + "  "), 0) << error;
+	fire_precmd();
+	EXPECT_EQ(eval("COUNT"), "1");
+	EXPECT_EQ(eval("#lesh.hooks.list()"), "1");
+}
+
+TEST_F(LuaReload, HooksFromOneLineInALoopAllStay) {
+	const std::string config =
+		"COUNT = 0\nfor i = 1, 3 do lesh.on('precmd', function() COUNT = COUNT + 1 end) end\n";
+	start(config);
+	ASSERT_EQ(reload(config + " "), 0) << error;
+	fire_precmd();
+	EXPECT_EQ(eval("COUNT"), "3");
+}
+
+TEST_F(LuaReload, AReactorIsReplacedByName) {
+	start("lesh.reactor{ name = 'mine', events = { 'buffer_changed' }, run = function() end }");
+	const std::size_t reactors = registry().reactors.size();
+	ASSERT_EQ(reload("lesh.reactor{ name = 'mine', events = { 'cursor_moved' }, run = function() end }"), 0)
+		<< error;
+	EXPECT_EQ(registry().reactors.size(), reactors);
+	EXPECT_EQ(registry().reactors.at("mine").event_mask, static_cast<std::uint32_t>(LESH_EVENT_CURSOR_MOVED));
+}
+
+TEST_F(LuaReload, AFunctionBoundToAKeyKeepsOneAction) {
+	const std::string config = "lesh.keymap.set('emacs', 'ctrl+g', function() end)\n";
+	start(config);
+	ASSERT_EQ(reload(config + " "), 0) << error;
+	ASSERT_EQ(reload(config + "  "), 0) << error;
+	EXPECT_EQ(lua_key_actions(), 1u);
+	EXPECT_EQ(key("emacs", kCtrlG).rfind("lua_key_", 0), 0u);
+}
+
+TEST_F(LuaReload, ALazySpecForAModuleAlreadyDeclaredIsKept) {
+	const std::string config = "lesh.lazy{ module = 'later', commands = { 'later_cmd' } }\n";
+	start(config);
+	ASSERT_EQ(reload(config + " "), 0) << error;
+	EXPECT_EQ(lua.lazy_modules()->specs(), 1u);
+}
+
+// --- timers -----------------------------------------------------------------------
+
+TEST_F(LuaReload, TheOldLoadsTimersStayWhenAReloadFails) {
+	start("T = lesh.timer(1000, function() end)");
+	ASSERT_EQ(lua.shell_timers()->live(), 1u);
+	EXPECT_EQ(reload("lesh.timer(500, function() end)\nerror('no')"), 2);
+	EXPECT_EQ(lua.shell_timers()->live(), 1u);
+	EXPECT_EQ(registry().armed_timers.size(), 1u);
+	EXPECT_EQ(eval("lesh.api.timer_stop(T.id) and 'live'"), "live") << "the old one, still armed";
+	EXPECT_EQ(lua.shell_timers()->live(), 0u);
+}
+
+TEST_F(LuaReload, TheOldLoadsTimersStopWhenAReloadCommits) {
+	start("T = lesh.timer(1000, function() end)");
+	// Not the config load's: a timer started outside it is left alone.
+	ASSERT_TRUE(run("KEPT = lesh.timer(1000, function() end)"));
+	ASSERT_EQ(lua.shell_timers()->live(), 2u);
+	EXPECT_EQ(reload("U = lesh.timer(500, function() end)"), 0) << error;
+	EXPECT_EQ(lua.shell_timers()->live(), 2u) << "the old load's timer stopped, the new one runs";
+	EXPECT_EQ(registry().armed_timers.size(), 2u);
+	EXPECT_EQ(eval("lesh.api.timer_stop(U.id) and 'live'"), "live");
+	EXPECT_EQ(eval("lesh.api.timer_stop(KEPT.id) and 'live'"), "live");
+	EXPECT_EQ(lua.shell_timers()->live(), 0u);
+	// And the next reload stops the timers this one started.
+	EXPECT_EQ(reload("V = lesh.timer(500, function() end) "), 0) << error;
+	EXPECT_EQ(lua.shell_timers()->live(), 1u);
+}
+
+TEST_F(LuaReload, ATimerStoppedByAFailedReloadIsArmedAgain) {
+	start("T = lesh.timer(1000, function() end)");
+	EXPECT_EQ(reload("T:stop()\nerror('no')"), 2);
+	EXPECT_EQ(lua.shell_timers()->live(), 1u);
+	EXPECT_EQ(registry().armed_timers.size(), 1u);
+}
+
+// --- lesh.cmd, the one exception ------------------------------------------------------
+
+TEST_F(LuaReload, LeshCmdRunsLiveAndIsNotRolledBack) {
+	start("lesh.var.LUA_SIDE = 'old'");
+	EXPECT_EQ(reload("lesh.var.LUA_SIDE = 'new'\n"
+	                 "lesh.cmd('CMD_SIDE=set; alias cc=\"echo c\"')\n"
+	                 "assert(lesh.var.LUA_SIDE == 'new', 'a reload sees its own writes')\n"
+	                 "error('late')"),
+	          2);
+	EXPECT_EQ(var("LUA_SIDE"), "old");
+	EXPECT_EQ(var("CMD_SIDE"), "set");
+	EXPECT_EQ(alias("cc"), "echo c");
+}
+
+// --- lesh.reload and leshper lua reload ----------------------------------------------------
+
+TEST_F(LuaReload, LeshReloadAnswersTrueOrNilAndTheError) {
+	start("lesh.var.N = '1'\n"
+	      "lesh.builtin('rl', function() OK, ERR = lesh.reload() end)\n");
+	init("lesh.var.N = '22'\nlesh.builtin('rl', function() OK, ERR = lesh.reload() end)\n");
+	(void)executor.run_input("rl");
+	EXPECT_EQ(eval("OK"), "true");
+	EXPECT_EQ(var("N"), "22");
+	init("lesh.var.N = '333'\nerror('boom')\n");
+	(void)executor.run_input("rl");
+	EXPECT_EQ(eval("OK"), "nil");
+	EXPECT_EQ(eval("ERR"), "init.lua:2: boom");
+	EXPECT_EQ(var("N"), "22");
+}
+
+TEST_F(LuaReload, LeshReloadRaisesWhileAConfigLoads) {
+	init("lesh.reload()");
+	ASSERT_TRUE(lua.run_init());
+	EXPECT_NE(lua.last_error().find("init.lua:1: lesh.reload: not while a config is loading"),
+	          std::string::npos)
+		<< lua.last_error();
+}
+
+TEST_F(LuaReload, AMissingFileIsNotReloaded) {
+	EXPECT_EQ(lua.reload(error, false), 2);
+	EXPECT_NE(error.find("no such file"), std::string::npos) << error;
+}
+
+TEST_F(LuaReload, TheBuiltinsExitStatuses) {
+	lesh::ui::lua_reload_console console{shell, lua};
+	start("lesh.var.N = '1'");
+	init("lesh.var.N = '2'");
+	EXPECT_EQ(executor.run_input("leshper lua reload"), 0);
+	EXPECT_EQ(var("N"), "2");
+	init("lesh.opt.noclober = true");
+	EXPECT_EQ(executor.run_input("leshper lua reload 2>/dev/null"), 1);
+	init("lesh.var.N = '3'\nerror('boom')");
+	::testing::internal::CaptureStderr();
+	EXPECT_EQ(executor.run_input("leshper lua reload"), 2);
+	EXPECT_NE(::testing::internal::GetCapturedStderr().find("lesh: init.lua:2: boom"), std::string::npos);
+	EXPECT_EQ(var("N"), "2");
+	EXPECT_EQ(executor.run_input("leshper lua reload extra 2>/dev/null"), 2);
+	// From inside a config load: refused.
+	init("lesh.cmd('leshper lua reload 2>/dev/null; RELOAD_STATUS=$?')");
+	EXPECT_EQ(executor.run_input("leshper lua reload"), 0);
+	EXPECT_EQ(var("RELOAD_STATUS"), "2");
+}
+
+TEST_F(LuaReload, TheBuiltinWithNoSessionConfigIsTwo) {
+	EXPECT_EQ(executor.run_input("leshper lua reload 2>/dev/null"), 2);
+}
+
+} // namespace

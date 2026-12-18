@@ -4,6 +4,7 @@
 #include "lua/callbacks.h"
 #include "lua/check.h"
 #include "lua/key_bindings.h"
+#include "lua/reload.h"
 #include "lua/runtime.h"
 #include "runtime/abi.h"
 #include "runtime/executor.h"
@@ -52,6 +53,8 @@ struct lazy::spec {
 	std::string file;
 	std::uint32_t line = 0;
 	std::uint64_t origin = 0;
+	// The config load that registered it (#277), 0 outside one.
+	std::uint32_t load = 0;
 	phase at = phase::waiting;
 	std::vector<std::unique_ptr<key_trigger>> keys;
 	std::vector<std::unique_ptr<command_trigger>> commands;
@@ -162,10 +165,31 @@ int lazy::add(lua_State* L) {
 	lesh_shell* const shell = shell_handle(_owner);
 	lesh_registry* const registry = _tasks.registry();
 
+	// A RELOAD (#277) KEEPS THE SPEC IT FINDS. A module an earlier load
+	// declared is required once, as `require` caches it: loaded, a new
+	// placeholder would only shadow what it bound; waiting, the first spec's
+	// placeholders already wait for it. Either way the reload leaves it be.
+	journal* const j = _tasks.reload_journal();
+	if (j != nullptr)
+		for (const std::unique_ptr<spec>& older : _specs)
+			if (older->load != j->generation()
+			    && std::string_view{older->module} == std::string_view{module, module_len})
+				return 0;
+
 	auto made = std::make_unique<spec>();
 	spec& s = *made;
 	s.self = this;
+	s.load = j != nullptr ? j->generation() : _tasks.config_load();
 	s.module.assign(module, module_len);
+	// Its undo runs LAST, after every placeholder it made has been taken back.
+	if (j != nullptr)
+		j->undo([this, gone = &s] {
+			for (auto it = _specs.begin(); it != _specs.end(); ++it)
+				if (it->get() == gone) {
+					_specs.erase(it);
+					return;
+				}
+		});
 	if (lua_type(L, 5) == LUA_TSTRING) {
 		size_t n = 0;
 		const char* const file = lua_tolstring(L, 5, &n);
@@ -185,6 +209,8 @@ int lazy::add(lua_State* L) {
 		auto c = std::make_unique<command_trigger>();
 		c->owner = &s;
 		c->name.assign(name, n);
+		if (j != nullptr)
+			remember_builtin(*j, shell, c->name);
 		const int32_t rc = lesh_builtin_register(shell, c->name.data(), c->name.size(), &on_command,
 		                                         c.get());
 		if (rc != LESH_OK) {
@@ -219,6 +245,10 @@ int lazy::add(lua_State* L) {
 			continue;
 		k->placeholder = "lazy_key_" + std::to_string(++_next_action);
 		k->previous = bound_to(registry, map, k->codes);
+		if (j != nullptr) {
+			remember_action(*j, registry, k->placeholder);
+			remember_key(*j, registry, map, k->codes.data(), k->codes.size());
+		}
 		if (lesh_action_register(registry, k->placeholder.c_str(), &on_key, k.get()) != LESH_OK)
 			continue;
 		k->bound = bind_codes(registry, map, k->codes, k->placeholder, s.origin);
@@ -236,6 +266,12 @@ int lazy::add(lua_State* L) {
 		e->owner = &s;
 		if (lesh_hook_add(shell, event, &on_event, e.get(), &e->id) == LESH_OK) {
 			e->subscribed = true;
+			if (j != nullptr)
+				j->undo([shell, at = e.get()] {
+					if (at->subscribed)
+						(void)lesh_hook_remove(shell, at->id);
+					at->subscribed = false;
+				});
 			s.events.push_back(std::move(e));
 		}
 	}
@@ -260,11 +296,16 @@ void lazy::load(spec& s) {
 	}
 	lua_State* const L = _lane;
 	const int base = lua_gettop(L);
-	// A LAZY LOAD IS CONFIG TIME: the module may call what init.lua may.
+	// A LAZY LOAD IS CONFIG TIME: the module may call what init.lua may. It is
+	// not init.lua's load, though, so its timers are not that load's (#277):
+	// a reload does not run the module again to start them again.
 	_tasks.enter_config();
+	const std::uint32_t outer_load = _tasks.config_load();
+	_tasks.set_config_load(0);
 	lua_getglobal(L, "require");
 	lua_pushlstring(L, s.module.data(), s.module.size());
 	const bool ok = lua_pcall(L, 1, 0, 0) == 0;
+	_tasks.set_config_load(outer_load);
 	_tasks.leave_config();
 	if (!ok) {
 		const char* const message = lua_tostring(L, -1);

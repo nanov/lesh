@@ -2310,7 +2310,8 @@ namespace {
 
 constexpr lua::prompt_abi kPromptVerbs{
 	&lesh_prompt_module_register, &lesh_prompt_write, &lesh_prompt_arg, &lesh_prompt_last_status,
-	&lesh_prompt_set_surfaces,
+	&lesh_prompt_set_surfaces, &lesh_prompt_save_surface, &lesh_prompt_save_module, &lesh_prompt_restore,
+	&lesh_prompt_discard,
 };
 
 struct lua_prompted : lua_editor {

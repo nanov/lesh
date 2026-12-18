@@ -28,4 +28,11 @@ class runtime;
 // Installs the `lesh` global on a fresh state. `owner` must outlive the state.
 void install_lesh_global(lua_State* L, runtime& owner);
 
+// A RELOAD'S UNDO FOR THE PRELUDE'S OWN TABLES (#277, prelude.lua's
+// `remember`). `begin` gives `lesh.api` a fresh `reload_undo` list, now or when
+// the prelude first loads during the reload; `end` writes the list back,
+// newest first, when `rollback`, and drops it either way.
+void prelude_undo_begin(lua_State* L);
+void prelude_undo_end(lua_State* L, bool rollback);
+
 } // namespace lesh::lua

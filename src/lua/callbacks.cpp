@@ -1,6 +1,8 @@
 #include "lua/callbacks.h"
 
 #include "lua/jobs.h"
+#include "lua/key_bindings.h"
+#include "lua/reload.h"
 #include "runtime/abi.h"
 
 extern "C" {
@@ -161,15 +163,51 @@ std::int32_t callbacks::add_hook(lua_State* L, std::uint32_t event, int fn_index
 	record.fn_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 	seed_event_table(L, event);
 	record.event_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	if (journal* const j = reload_journal(); j != nullptr)
+		j->undo([this, id = record.id] { (void)remove_hook(id); });
 	return LESH_OK;
 }
 
+journal* callbacks::reload_journal() const noexcept {
+	return _tasks != nullptr ? _tasks->reload_journal() : nullptr;
+}
+
+void callbacks::replace_by_origin() {
+	const std::size_t mark = _reload_mark < _hooks.size() ? _reload_mark : _hooks.size();
+	for (std::size_t i = mark; i < _hooks.size(); ++i) {
+		const hook_record& made = *_hooks[i];
+		if (!made.live || made.file.empty())
+			continue;
+		for (std::size_t old = 0; old < mark; ++old) {
+			const hook_record& was = *_hooks[old];
+			if (was.live && was.event == made.event && was.line == made.line && was.file == made.file)
+				(void)remove_hook(was.id);
+		}
+	}
+	_reload_mark = 0;
+}
+
 std::int32_t callbacks::remove_hook(std::uint64_t id) {
-	for (const std::unique_ptr<hook_record>& each : _hooks) {
-		hook_record& record = *each;
+	journal* const j = reload_journal();
+	for (std::size_t at = 0; at < _hooks.size(); ++at) {
+		hook_record& record = *_hooks[at];
 		if (!record.live || record.id != id)
 			continue;
 		record.live = false;
+		// PARKED, NOT REMOVED (#277): a hook from before a reload, taken off
+		// by the file being reloaded. It stays subscribed and is skipped, so a
+		// rollback puts it back as it was, id and all.
+		if (j != nullptr && at < _reload_mark) {
+			hook_record* const parked = &record;
+			j->undo([parked] { parked->live = true; });
+			j->done([this, parked] {
+				(void)lesh_hook_remove(_shell, parked->id);
+				luaL_unref(_L, LUA_REGISTRYINDEX, parked->fn_ref);
+				luaL_unref(_L, LUA_REGISTRYINDEX, parked->event_ref);
+				parked->fn_ref = parked->event_ref = LUA_NOREF;
+			});
+			return LESH_OK;
+		}
 		(void)lesh_hook_remove(_shell, id);
 		luaL_unref(_L, LUA_REGISTRYINDEX, record.fn_ref);
 		luaL_unref(_L, LUA_REGISTRYINDEX, record.event_ref);
@@ -254,11 +292,21 @@ std::uint64_t callbacks::hook_errors(std::uint64_t id) const noexcept {
 
 std::int32_t callbacks::add_builtin(lua_State* L, std::string_view name, int fn_index,
                                     std::string_view file, std::uint32_t line) {
+	journal* const j = reload_journal();
+	if (j != nullptr)
+		remember_builtin(*j, _shell, name);
 	const std::int32_t rc = lesh_builtin_register(_shell, name.data(), name.size(), &on_builtin, this);
 	if (rc != LESH_OK)
 		return rc;
 	lua_rawgeti(L, LUA_REGISTRYINDEX, _builtins_ref);
 	lua_pushlstring(L, name.data(), name.size());
+	// A RELOAD (#277) keeps the function the name dispatched to, to put back.
+	int old_ref = LUA_NOREF;
+	if (j != nullptr) {
+		lua_pushvalue(L, -1);
+		lua_rawget(L, -3);
+		old_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	}
 	lua_pushvalue(L, fn_index);
 	lua_rawset(L, -3);
 	lua_pop(L, 1);
@@ -266,9 +314,32 @@ std::int32_t callbacks::add_builtin(lua_State* L, std::string_view name, int fn_
 	for (const std::unique_ptr<builtin_record>& each : _builtins)
 		if (each->name == name)
 			found = each.get();
-	if (found == nullptr) {
+	const bool fresh = found == nullptr;
+	if (fresh) {
 		found = _builtins.emplace_back(std::make_unique<builtin_record>()).get();
 		found->name.assign(name);
+	}
+	if (j != nullptr) {
+		j->undo([this, record = found, fresh, old_ref, file = found->file, line = found->line] {
+			lua_State* const S = _L;
+			lua_rawgeti(S, LUA_REGISTRYINDEX, _builtins_ref);
+			lua_pushlstring(S, record->name.data(), record->name.size());
+			lua_rawgeti(S, LUA_REGISTRYINDEX, old_ref);   // nil for LUA_REFNIL
+			lua_rawset(S, -3);
+			lua_pop(S, 1);
+			luaL_unref(S, LUA_REGISTRYINDEX, old_ref);
+			if (fresh) {
+				for (auto it = _builtins.begin(); it != _builtins.end(); ++it)
+					if (it->get() == record) {
+						_builtins.erase(it);
+						break;
+					}
+				return;
+			}
+			record->file = file;
+			record->line = line;
+		});
+		j->done([this, old_ref] { luaL_unref(_L, LUA_REGISTRYINDEX, old_ref); });
 	}
 	found->file.assign(file);
 	found->line = line;
@@ -373,16 +444,40 @@ std::int32_t callbacks::add_module(lua_State* L, std::string_view name, int fn_i
 		record->owner = this;
 		record->name.assign(name);
 	}
+	// A RELOAD (#277) keeps what the name resolved to and the function this
+	// record called, to put back.
+	journal* const j = reload_journal();
+	lesh_prompt_saved* saved = nullptr;
+	if (j != nullptr && _prompt->save_module != nullptr)
+		(void)_prompt->save_module(_registry, record->name.c_str(), &saved);
 	// THE ENGINE REFILLS A NAME IN PLACE, so a re-registration keeps this record
 	// as its userdata and only the function changes.
 	const std::int32_t rc = _prompt->module_register(_registry, record->name.c_str(), &on_render, record);
 	if (rc != LESH_OK) {
+		if (saved != nullptr)
+			_prompt->discard(saved);
 		if (fresh)
 			_modules.pop_back();
 		return rc;
 	}
-	if (record->fn_ref != LUA_NOREF)
+	if (j != nullptr) {
+		j->undo([this, record, saved, old_ref = record->fn_ref, file = record->file,
+		         line = record->line] {
+			if (saved != nullptr)
+				(void)_prompt->restore(_registry, saved);
+			luaL_unref(_L, LUA_REGISTRYINDEX, record->fn_ref);
+			record->fn_ref = old_ref;
+			record->file = file;
+			record->line = line;
+		});
+		j->done([this, saved, old_ref = record->fn_ref] {
+			if (saved != nullptr)
+				_prompt->discard(saved);
+			luaL_unref(_L, LUA_REGISTRYINDEX, old_ref);
+		});
+	} else if (record->fn_ref != LUA_NOREF) {
 		luaL_unref(L, LUA_REGISTRYINDEX, record->fn_ref);
+	}
 	lua_pushvalue(L, fn_index);
 	record->fn_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 	if (record->ctx_ref == LUA_NOREF) {

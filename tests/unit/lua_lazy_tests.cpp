@@ -35,7 +35,8 @@ using namespace lesh::leshper;
 
 constexpr lesh::lua::prompt_abi kVerbs{
 	&lesh_prompt_module_register, &lesh_prompt_write, &lesh_prompt_arg, &lesh_prompt_last_status,
-	&lesh_prompt_set_surfaces,
+	&lesh_prompt_set_surfaces, &lesh_prompt_save_surface, &lesh_prompt_save_module, &lesh_prompt_restore,
+	&lesh_prompt_discard,
 };
 
 void press(state& s, char32_t codepoint) { (void)step(s, key_event::of(codepoint, {})); }

@@ -1,6 +1,7 @@
 #include "lua/timers.h"
 
 #include "leshper/abi.h"
+#include "lua/reload.h"
 
 extern "C" {
 #include "lauxlib.h"
@@ -25,6 +26,8 @@ struct timers::record : task_origin {
 	int event_ref = LUA_NOREF;
 	key_bindings::clock::time_point last{};
 	std::uint64_t pending_missed = 0;
+	// The config load that started it outside a task (#277), or 0.
+	std::uint32_t load = 0;
 };
 
 timers::timers(lua_State* L, key_bindings& tasks) noexcept : _L(L), _tasks(tasks) {}
@@ -79,6 +82,11 @@ std::uint32_t timers::start(lua_State* L, std::uint64_t interval_ms, int fn_inde
 	r.last = key_bindings::clock::now();
 	lua_pushvalue(L, fn_index);
 	r.fn_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	// THE LOAD THAT OWNS IT (#277): the config file's run, when this is it and
+	// not a task it started.
+	r.load = _tasks.in_task(L) ? 0 : _tasks.config_load();
+	if (journal* const j = _tasks.reload_journal(); j != nullptr)
+		j->undo([this, id = r.index + 1] { (void)stop(id); });
 	if (r.event_ref == LUA_NOREF) {
 		lua_createtable(L, 0, 1);
 		lua_pushinteger(L, 0);
@@ -96,12 +104,50 @@ bool timers::stop(std::uint32_t id) {
 	r.armed = false;
 	if (lesh_registry* const registry = _tasks.registry(); registry != nullptr && r.timer_id != 0)
 		(void)lesh_timer_stop(registry, r.timer_id);
+	--_live;
+	// A RELOAD THAT STOPS AN OLDER TIMER (#277) keeps its function, so a
+	// rollback can arm it again as it was; a commit lets the function go.
+	if (journal* const j = _tasks.reload_journal(); j != nullptr && r.load != j->generation()) {
+		j->undo([this, at = &r, fn_ref = r.fn_ref, interval = r.interval_ms, load = r.load,
+		         file = r.file, line = r.line] {
+			lesh_registry* const registry = _tasks.registry();
+			// The slot is free: whatever the reload started in it is stopped
+			// by now, its undo being newer than this one.
+			if (at->armed || registry == nullptr
+			    || lesh_timer_start(registry, interval, at->action.c_str(), &at->timer_id) != LESH_OK) {
+				luaL_unref(_L, LUA_REGISTRYINDEX, fn_ref);
+				return;
+			}
+			if (at->fn_ref != LUA_NOREF)
+				luaL_unref(_L, LUA_REGISTRYINDEX, at->fn_ref);
+			at->armed = true;
+			at->fn_ref = fn_ref;
+			at->interval_ms = interval;
+			at->load = load;
+			at->file = file;
+			at->line = line;
+			at->label = "timer";
+			at->pending_missed = 0;
+			at->last = key_bindings::clock::now();
+			++_live;
+		});
+		j->done([this, fn_ref = r.fn_ref] { luaL_unref(_L, LUA_REGISTRYINDEX, fn_ref); });
+		r.fn_ref = LUA_NOREF;
+		return true;
+	}
 	// A callback of this timer that is waiting keeps its own reference to the
 	// function on its thread; the registry's goes now.
 	luaL_unref(_L, LUA_REGISTRYINDEX, r.fn_ref);
 	r.fn_ref = LUA_NOREF;
-	--_live;
 	return true;
+}
+
+std::size_t timers::stop_config_timers(std::uint32_t keep) {
+	std::size_t stopped = 0;
+	for (const std::unique_ptr<record>& r : _records)
+		if (r != nullptr && r->armed && r->load != 0 && r->load != keep && stop(r->index + 1))
+			++stopped;
+	return stopped;
 }
 
 std::int32_t timers::fire(lesh_editor* editor, const lesh_invocation* how, void* record_) {

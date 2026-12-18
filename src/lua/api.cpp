@@ -9,6 +9,7 @@
 #include "lua/timers.h"
 #include "lua/jobs.h"
 #include "lua/reactors.h"
+#include "lua/reload.h"
 #include "lua/runtime.h"
 #include "runtime/abi.h"
 #include "runtime/shell_state.h"
@@ -57,6 +58,11 @@ lesh_shell* shell_of(lua_State* L) {
 // Upvalue 3 is the key bindings, which carry them.
 check_counts* check_of(lua_State* L) {
 	return static_cast<key_bindings*>(lua_touserdata(L, lua_upvalueindex(3)))->check();
+}
+
+// A reload's journal (#277, reload.h), or null outside `lesh.reload`.
+journal* journal_of(lua_State* L) {
+	return static_cast<key_bindings*>(lua_touserdata(L, lua_upvalueindex(3)))->reload_journal();
 }
 
 const char* status_name(int32_t rc) {
@@ -222,6 +228,94 @@ const lesh_origin* origin_of(lua_State* L, lesh_origin& out) {
 
 using text_setter = int32_t (*)(lesh_shell*, const char* const*, const size_t*, const char* const*,
                                 const size_t*, size_t, const lesh_origin*, int32_t*);
+using text_getter = int32_t (*)(lesh_shell*, const char*, size_t, char*, size_t, size_t*);
+
+// --- a reload's undo for the shell's tables (#277, reload.h) -------------------
+//
+// Each records, before a batch crosses, what every name in it holds now, and
+// the undo writes that back through the same verbs. Called only while a reload
+// runs, and returns before the batch can raise.
+
+bool read_text(text_getter verb, lesh_shell* shell, const char* name, size_t name_len,
+               std::string& out) {
+	size_t length = 0;
+	char small[256];
+	int32_t rc = verb(shell, name, name_len, small, sizeof small, &length);
+	if (rc == LESH_OK) {
+		out.assign(small, length);
+		return true;
+	}
+	if (rc != LESH_ERR_TOOSMALL)
+		return false;
+	out.resize(length);
+	rc = verb(shell, name, name_len, out.data(), out.size(), &length);
+	return rc == LESH_OK;
+}
+
+void remember_options(journal& j, lesh_shell* shell, const batch& b, size_t n) {
+	struct was {
+		std::string name;
+		int32_t on;
+	};
+	std::vector<was> saved;
+	saved.reserve(n);
+	for (size_t i = 0; i < n; ++i) {
+		int32_t on = 0;
+		if (lesh_option_get(shell, b.names[i], b.name_lens[i], &on) == LESH_OK)
+			saved.push_back(was{std::string{b.names[i], b.name_lens[i]}, on});
+	}
+	j.undo([shell, saved = std::move(saved)] {
+		for (const was& one : saved) {
+			const char* name = one.name.data();
+			const size_t length = one.name.size();
+			int32_t status = LESH_OK;
+			(void)lesh_option_set(shell, &name, &length, &one.on, 1, nullptr, &status);
+		}
+	});
+}
+
+void remember_texts(journal& j, lesh_shell* shell, const batch& b, size_t n, text_setter verb) {
+	struct was {
+		std::string name;
+		std::string value;
+		bool had = false;
+		bool exported = false;
+	};
+	const bool aliases = verb == &lesh_alias_set;
+	const bool env = verb == &lesh_env_set;
+	std::vector<was> saved(n);
+	for (size_t i = 0; i < n; ++i) {
+		was& one = saved[i];
+		one.name.assign(b.names[i], b.name_lens[i]);
+		one.had = read_text(aliases ? &lesh_alias_get : &lesh_var_get, shell, b.names[i],
+		                    b.name_lens[i], one.value);
+		std::string ignored;
+		one.exported = !aliases && one.had
+		               && read_text(&lesh_env_get, shell, b.names[i], b.name_lens[i], ignored);
+	}
+	j.undo([shell, saved = std::move(saved), aliases, env] {
+		for (const was& one : saved) {
+			const char* name = one.name.data();
+			const size_t name_len = one.name.size();
+			const char* value = one.had ? one.value.data() : nullptr;
+			const size_t value_len = one.value.size();
+			const char* none = nullptr;
+			int32_t status = LESH_OK;
+			if (aliases) {
+				(void)lesh_alias_set(shell, &name, &name_len, &value, &value_len, 1, nullptr, &status);
+			} else if (!one.had || !env) {
+				(void)lesh_var_set(shell, &name, &name_len, &value, &value_len, 1, nullptr, &status);
+			} else if (one.exported) {
+				(void)lesh_env_set(shell, &name, &name_len, &value, &value_len, 1, nullptr, &status);
+			} else {
+				// It was a plain variable that `env` exported: unset drops the
+				// export, and the value comes back unexported.
+				(void)lesh_var_set(shell, &name, &name_len, &none, &value_len, 1, nullptr, &status);
+				(void)lesh_var_set(shell, &name, &name_len, &value, &value_len, 1, nullptr, &status);
+			}
+		}
+	});
+}
 
 int text_batch(lua_State* L, const char* who, kind k, text_setter verb) {
 	lua_settop(L, 3);
@@ -230,6 +324,8 @@ int text_batch(lua_State* L, const char* who, kind k, text_setter verb) {
 	lua_rawgeti(L, lua_upvalueindex(2), kAnchors);
 	const int anchors = lua_gettop(L);
 	const int anchored = fill(L, b, k, anchors);
+	if (journal* const j = journal_of(L); j != nullptr)
+		remember_texts(*j, shell_of(L), b, n, verb);
 	lesh_origin where{};
 	const int32_t failed = verb(shell_of(L), b.names, b.name_lens, b.values, b.value_lens, n,
 	                            origin_of(L, where), b.status);
@@ -318,6 +414,8 @@ int api_option_set(lua_State* L) {
 	const size_t n = check_map(L, "option_set", kind::boolean);
 	const batch b = room(L, n);
 	(void)fill(L, b, kind::boolean, 0);
+	if (journal* const j = journal_of(L); j != nullptr)
+		remember_options(*j, shell_of(L), b, n);
 	lesh_origin where{};
 	const int32_t failed = lesh_option_set(shell_of(L), b.names, b.name_lens, b.enables, n,
 	                                       origin_of(L, where), b.status);
@@ -358,6 +456,8 @@ int api_report(lua_State* L) {
 		counts->warnings.emplace_back(text, length);
 		return 0;
 	}
+	if (journal* const j = journal_of(L); j != nullptr)
+		++j->warnings;
 	(void)lesh_report(shell_of(L), text, length);
 	return 0;
 }
@@ -447,6 +547,8 @@ int api_keymap_create(lua_State* L) {
 	uint32_t id = 0;
 	if (check_counts* const counts = check_of(L); counts != nullptr)
 		++counts->keymaps;
+	if (journal* const j = journal_of(L); j != nullptr)
+		remember_keymap(*j, reg, std::string_view{name, n});
 	return push_id(L, lesh_keymap_create(reg, name, n, copy_of, &id), id, "keymap_create");
 }
 
@@ -551,6 +653,9 @@ int api_keymap_bind(lua_State* L) {
 			std::string_view{file, file_len}, static_cast<uint32_t>(lua_tointeger(L, 3)));
 		origin = (std::uint64_t{where.file} << 32) | where.line;
 	}
+	if (journal* const j = journal_of(L); j != nullptr)
+		for (size_t i = 0, from = 0; i < entries; from += b.counts[i], ++i)
+			remember_key(*j, reg, b.keymaps[i], b.keys + from, b.counts[i]);
 	const int32_t failed = lesh_keymap_bind_from(reg, b.keymaps, b.keys, b.counts, b.actions,
 	                                             entries, origin, b.status);
 	if (failed == LESH_ERR_INVAL)
@@ -679,6 +784,23 @@ int api_style_check(lua_State* L) {
 
 // `action_register(name, fn, file, line, label)` -> id. A bad name raises: it
 // is the caller's mistake.
+// `action_reuse(file, line, label) -> name` or nil (#277): during a reload,
+// the `lua_key_<n>` the same statement's function had, which this reload has
+// not registered again.
+int api_action_reuse(lua_State* L) {
+	size_t file_len = 0;
+	const char* const file = luaL_checklstring(L, 1, &file_len);
+	const auto line = static_cast<uint32_t>(luaL_checkinteger(L, 2));
+	size_t label_len = 0;
+	const char* const label = lua_type(L, 3) == LUA_TSTRING ? lua_tolstring(L, 3, &label_len) : "";
+	const std::string_view name = bindings_of(L).prior_function_action(
+		std::string_view{file, file_len}, line, std::string_view{label, label_len});
+	if (name.empty())
+		return 0;
+	lua_pushlstring(L, name.data(), name.size());
+	return 1;
+}
+
 int api_action_register(lua_State* L) {
 	size_t n = 0;
 	const char* const name = check_name(L, "action_register", n);
@@ -1258,6 +1380,21 @@ void lay_out(lua_State* L, int base, lesh_prompt_segment* out, layout_cursor& c)
 	}
 }
 
+// A reload's undo for the surfaces a set is about to replace (#277).
+void remember_surfaces(journal& j, callbacks& cb, const lesh_prompt_surface_spec* specs,
+                       size_t count) {
+	const prompt_abi& verbs = *cb.prompt();
+	if (verbs.save_surface == nullptr)
+		return;
+	for (size_t i = 0; i < count; ++i) {
+		lesh_prompt_saved* saved = nullptr;
+		if (verbs.save_surface(cb.registry(), specs[i].surface, &saved) != LESH_OK)
+			continue;
+		j.undo([&verbs, registry = cb.registry(), saved] { (void)verbs.restore(registry, saved); });
+		j.done([&verbs, saved] { verbs.discard(saved); });
+	}
+}
+
 int api_prompt_set(lua_State* L) {
 	lua_settop(L, kCharBytes);
 	const bool have_stack = lua_type(L, kStack) == LUA_TTABLE;
@@ -1307,6 +1444,8 @@ int api_prompt_set(lua_State* L) {
 		c.next += n;
 		lay_out(L, root, at, c);
 	}
+	if (journal* const j = journal_of(L); j != nullptr)
+		remember_surfaces(*j, cb, specs, count);
 	size_t capacity = 0;
 	char* out = out_buffer(L, 0, capacity);
 	size_t failed = 0;
@@ -1362,6 +1501,7 @@ constexpr luaL_Reg kVerbs[] = {
 	{"action_id", api_action_id},
 	{"action_name", api_action_name},
 	{"action_register", api_action_register},
+	{"action_reuse", api_action_reuse},
 	{"keymap_id", api_keymap_id},
 	{"keymap_name", api_keymap_name},
 	{"keymap_create", api_keymap_create},

@@ -1182,6 +1182,26 @@ public:
 	// request to be handed `$PS1` again.
 	[[nodiscard]] bool configured() const noexcept { return _configured; }
 
+	// --- Saving and restoring (#277's reload, `lesh_prompt_save_*`) ---
+
+	// One surface's compiled program and template, and the configured flag; or
+	// what one module name resolves to. Copies, restored by `restore`.
+	struct saved_surface {
+		surface_id which = surface_id::left;
+		std::vector<step> program;
+		std::string arena;
+		std::string text;
+		bool configured = false;
+	};
+	struct saved_module {
+		std::string name;
+		const module* which = nullptr;   // null: the name was not registered
+	};
+	[[nodiscard]] saved_surface save(surface_id which) const;
+	[[nodiscard]] saved_module save_module(std::string_view name) const;
+	void restore(saved_surface&& saved);
+	void restore(const saved_module& saved);
+
 	// --- Rendering ---
 
 	// The new-prompt cause: every item runs, every slot is rewritten, and the

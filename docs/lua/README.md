@@ -318,10 +318,17 @@ init.lua:9: unknown option 'noclober' (did you mean 'noclobber'?)
 
 ## Reloading
 
-A reload (planned, #277) runs init.lua again and applies its result
-only if the whole file finishes. If it raises, the shell keeps the config it had.
-On the first start there is nothing to keep, so whatever ran before an error
-stays applied.
+`leshper lua reload`, or `lesh.reload()` from Lua, runs init.lua again and
+applies its result only if the whole file finishes. If it raises, the shell
+keeps the config it had and the error names the file and line. On the first
+start there is nothing to keep, so whatever ran before an error stays applied.
+
+A reload runs in the same Lua state and adds to what is there: a setting the
+new file no longer makes stays until you restart, and a module you `require`d
+is not run again unless you clear `package.loaded` for it first. `lesh.cmd` is
+the exception to the rollback: it runs as the file runs, and what it did stays.
+The reference lists what a reload matches across loads, so that hooks and
+timers are not doubled.
 
 ## Finding what set what
 
