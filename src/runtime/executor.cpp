@@ -1540,6 +1540,8 @@ int tree_walking_executor::run_compound_list(const tree& t, node_index n) {
 int tree_walking_executor::run_if(const tree& t, node_index n) {
 	const node& self = t[n];
 	const uint32_t pairs = self.aux;
+	// The last thing a forked child runs (#307): so is the branch it takes.
+	const bool last = is_claimed(t, n);
 
 	for (uint32_t i = 0; i < pairs; ++i) {
 		// POSIX: a condition's status is TESTED, so `set -e` must not fire anywhere
@@ -1552,13 +1554,19 @@ int tree_walking_executor::run_if(const tree& t, node_index n) {
 		}
 		if (_flow != control_flow::normal || _exit_requested)
 			return cond;
-		if (cond == 0)
+		if (cond == 0) {
+			if (last)
+				claim_last_command(t, t.child_of(self, i * 2 + 1));
 			return run_node(t, t.child_of(self, i * 2 + 1));
+		}
 	}
 
 	// Whatever follows the (condition, body) pairs is the else branch.
-	if (self.children_count > pairs * 2)
+	if (self.children_count > pairs * 2) {
+		if (last)
+			claim_last_command(t, t.child_of(self, pairs * 2));
 		return run_node(t, t.child_of(self, pairs * 2));
+	}
 	// POSIX: an if with no matching branch has status zero, not the condition's.
 	return 0;
 }
@@ -1731,6 +1739,8 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 	if (expansion_failed(ex))
 		return kExpansionError;
 	const std::string_view text = subject.empty() ? std::string_view{} : subject[0];
+	// The last thing a forked child runs (#307): so is the last body it runs.
+	const bool last = is_claimed(t, n);
 
 	for (uint32_t i = 1; i < self.children_count; ++i) {
 		const node& item = t[t.child_of(self, i)];
@@ -1771,11 +1781,13 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 		for (uint32_t cur = i;; ++cur) {
 			const node& cur_item = t[t.child_of(self, cur)];
 			const uint32_t cur_patterns = cur_item.aux & 0x7FFFFFFFu;
-			const int status = cur_item.children_count > cur_patterns
-				? run_node(t, t.child_of(cur_item, cur_patterns))
-				: 0;
 			const bool falls_through = (cur_item.aux & 0x80000000u) != 0;
-			if (!falls_through || cur + 1 >= self.children_count)
+			const bool final_body = !falls_through || cur + 1 >= self.children_count;
+			const bool has_body = cur_item.children_count > cur_patterns;
+			if (last && final_body && has_body)
+				claim_last_command(t, t.child_of(cur_item, cur_patterns));
+			const int status = has_body ? run_node(t, t.child_of(cur_item, cur_patterns)) : 0;
+			if (final_body)
 				return status;
 		}
 	}
@@ -2074,10 +2086,15 @@ bool tree_walking_executor::try_run_function(const tree&, arena_array<char*>& ar
 //
 // Found here by walking the body's tail - the last command of a list, the right
 // operand of `&&`/`||`, the body of a brace group, and a nested `( )` - and
-// nothing else: a loop runs its body again, `!` and a pipeline have work after
-// it, and an `if` or a `case` is left for a case of its own. The answer is a
-// NODE, so a function body, an `eval` or a trap action, which are other trees
-// or other nodes, can never match it.
+// nothing else: a loop runs its body again, and `!` and a pipeline have work
+// after it. The answer is a NODE, so a function body, an `eval` or a trap
+// action, which are other trees or other nodes, can never match it.
+//
+// An `if` or a `case` is claimed WHOLE (#307): which branch is last is known
+// only once its condition or pattern has run, so run_if and run_case claim the
+// tail of the branch they take when they are the claimed node themselves. dash
+// passes EV_EXIT down both the same way; a function call does not (dash's
+// evalfun drops it), so `( f )` still forks.
 //
 // A brace group's redirections are applied in this process before its body
 // runs, so a command exec'd from inside it inherits them exactly as a command
@@ -2086,7 +2103,8 @@ void tree_walking_executor::claim_last_command(const tree& t, node_index body) n
 	node_index n = body;
 	while (n != syntax::no_node) {
 		const node& self = t[n];
-		if (self.kind == node_kind::simple_command || self.kind == node_kind::subshell)
+		if (self.kind == node_kind::simple_command || self.kind == node_kind::subshell ||
+		    self.kind == node_kind::if_clause || self.kind == node_kind::case_clause)
 			break;
 		if (self.children_count == 0)
 			n = syntax::no_node;
@@ -2108,14 +2126,33 @@ void tree_walking_executor::claim_last_command(const tree& t, node_index body) n
 // run - EXIT after the command, any other one when its signal arrives - so the
 // command forks as before. dash's `have_traps()` is the same test.
 bool tree_walking_executor::may_replace_child(const tree& t, node_index n) const {
-	return _last_tree == &t && _last_node == n && !_state.signals().any_handler();
+	return is_claimed(t, n) && !_state.signals().any_handler();
 }
+
+namespace {
+// POSIX: an asynchronous command's stdin is /dev/null unless redirected, so a
+// background job cannot steal the terminal's input. Called in the child, before
+// the command's own redirections, which may still replace it.
+void stdin_from_dev_null() noexcept {
+	const int devnull = open("/dev/null", O_RDONLY);
+	if (devnull != -1) {
+		dup2(devnull, STDIN_FILENO);
+		close(devnull);
+	}
+}
+} // namespace
 
 // Runs a list in the background. POSIX: the shell does NOT wait, and the status
 // is zero regardless of what the command eventually does.
 int tree_walking_executor::run_async(const tree& t, node_index n) {
 	if (t[n].children_count == 0)
 		return 0;
+	// `a | b &` forks its stages from HERE (#307), as dash does: a subshell
+	// between the shell and the pipeline would be `$!`, and `kill $!` would
+	// reach neither stage. Anything else - `a | b && c &`, `! a | b &` - is a
+	// list with work after the pipeline, and runs in a subshell of its own.
+	if (t[t.child_of(t[n], 0)].kind == node_kind::pipeline)
+		return run_pipeline(t, t.child_of(t[n], 0), /*background=*/true);
 
 	std::fflush(nullptr);
 	const pid_t pid = fork();
@@ -2133,13 +2170,7 @@ int tree_walking_executor::run_async(const tree& t, node_index n) {
 		// a background job that replaces itself.
 		if (!_state.opts().monitor)
 			_state.signals().ignore_interrupts_for_async();
-		// POSIX: an asynchronous command's stdin is /dev/null unless redirected,
-		// so a background job cannot steal the terminal's input.
-		const int devnull = open("/dev/null", O_RDONLY);
-		if (devnull != -1) {
-			dup2(devnull, STDIN_FILENO);
-			close(devnull);
-		}
+		stdin_from_dev_null();
 		_exit_trap_ran = false;
 		claim_last_command(t, t.child_of(t[n], 0));
 		int status = run_node(t, t.child_of(t[n], 0));
@@ -3793,6 +3824,7 @@ int tree_walking_executor::run_wait(char* const* argv) {
 			(void)reap(pid, 0, &wait_status);
 		}
 		_background.clear();
+		_background_pipelines.clear();
 		return 0;
 	}
 	// With operands the status is the LAST operand's, and a child killed by a
@@ -3817,6 +3849,15 @@ int tree_walking_executor::run_wait(char* const* argv) {
 			continue;
 		}
 		const pid_t target = static_cast<pid_t>(parsed.value);
+		if (const auto job = std::ranges::find_if(_background_pipelines,
+		                                          [target](const background_pipeline& p) {
+			                                          return std::ranges::find(p.pids, target) != p.pids.end();
+		                                          });
+		    job != _background_pipelines.end()) {
+			status = wait_background_pipeline(*job);
+			_background_pipelines.erase(job);
+			continue;
+		}
 		int wait_status = 0;
 		// No WUNTRACED, for the reason given at the no-operand form above.
 		if (reap(target, 0, &wait_status) > 0) {
@@ -3830,6 +3871,25 @@ int tree_walking_executor::run_wait(char* const* argv) {
 		std::erase(_background, target);
 	}
 	return status;
+}
+
+// `wait` on any stage of `a | b &` waits for EVERY stage (#307), as dash waits
+// for the job, so none is left a zombie. The status is composed as a foreground
+// pipeline's is: the last stage's, or under `pipefail` the rightmost failure.
+int tree_walking_executor::wait_background_pipeline(const background_pipeline& job) {
+	int last_status = 127;
+	int rightmost_failure = 0;
+	for (size_t i = 0; i < job.pids.size(); ++i) {
+		int wait_status = 0;
+		const bool reaped = reap(job.pids[i], 0, &wait_status) > 0;
+		std::erase(_background, job.pids[i]);
+		const int status = reaped ? status_from_wait(wait_status) : 127;
+		if (status != 0)
+			rightmost_failure = status;
+		if (i + 1 == job.pids.size())
+			last_status = status;
+	}
+	return job.pipefail ? rightmost_failure : last_status;
 }
 
 int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
@@ -4342,7 +4402,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 	               cmd.standard_path);
 }
 
-int tree_walking_executor::run_pipeline(const tree& t, node_index n) {
+int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool background) {
 	const node& self = t[n];
 	LESH_ASSERT(self.children_count >= 2);
 
@@ -4396,7 +4456,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n) {
 			// `tcsetpgrp` from a background group is legal only while the inherited
 			// SIGTTOU ignore stands. Reading the SAVED fd rather than fd 0 is what
 			// makes the position safe either way: fd 0 is about to become a pipe.
-			if (group == 0)
+			if (group == 0 && !background)
 				take_terminal_in_child(_state.tty_fd());
 			// A stage is a SUBSHELL ENVIRONMENT, and this is the one place per stage
 			// that is already inside it - after the fork, before anything in the
@@ -4428,7 +4488,19 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n) {
 			// SIGTTOU on its own reclaim. Now a compound stage never execs, never
 			// reaches the reset, and keeps the ignore that makes that reclaim legal -
 			// the same reasoning as the foreground `( )` in run_subshell.
-			_state.enter_subshell(subshell_role::foreground_job);
+			//
+			// A BACKGROUND PIPELINE'S STAGES (#307) are what run_async's child is
+			// for a single command: detached, with SIGINT and SIGQUIT ignored when
+			// there is no job control, and the FIRST stage reading /dev/null. dash
+			// gives each stage of `a | b &` the same three, stage by stage.
+			_state.enter_subshell(background ? subshell_role::detached
+			                                 : subshell_role::foreground_job);
+			if (background) {
+				if (!_state.opts().monitor)
+					_state.signals().ignore_interrupts_for_async();
+				if (i == 0)
+					stdin_from_dev_null();
+			}
 			// The stage gets its OWN EXIT trap, and the flag must be cleared for it -
 			// the same reason run_subshell clears it, for a stage forked from inside
 			// the parent's EXIT trap.
@@ -4484,6 +4556,24 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n) {
 			close(pipe_fds[1]);
 			input_fd = pipe_fds[0];
 		}
+	}
+
+	// `a | b &` (#307): every stage is the shell's own child and nothing waits
+	// here. `$!` is the LAST stage, as in dash, and `wait $!` reaps the whole
+	// pipeline - see run_wait. `pipefail` is read now, at launch, which is when
+	// bash reads it for a background job.
+	if (background) {
+		if (pids.size() == 0)
+			return 1;
+		background_pipeline job;
+		job.pipefail = _state.opts().pipefail;
+		for (size_t i = 0; i < pids.size(); ++i) {
+			_background.push_back(pids[i]);
+			job.pids.push_back(pids[i]);
+		}
+		_background_pipelines.push_back(std::move(job));
+		std::ignore = _state.set("!", std::to_string(pids[pids.size() - 1]));
+		return 0;
 	}
 
 	// Every member must be waited on or it becomes a zombie. POSIX defines the
