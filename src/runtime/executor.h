@@ -164,6 +164,8 @@ public:
 
 	// How many commands started with `posix_spawn` rather than a fork (#290).
 	[[nodiscard]] uint64_t spawned_without_fork() const noexcept { return _spawned_without_fork; }
+	// How many `$( )` bodies ran as a builtin in this process (#291).
+	[[nodiscard]] uint64_t captured_in_process() const noexcept { return _captured_in_process; }
 
 private:
 	// Where a spawned process sends its output and takes its input, and which
@@ -763,6 +765,9 @@ private:
 	                                    syntax::node_index command, arena_array<char>& out);
 	// Reads a capture pipe to its end, into `out`.
 	void drain_capture(int fd, arena_array<char>& out);
+	// The builtins a `$( )` may run in this process, and the run itself.
+	[[nodiscard]] bool builtin_fits_capture(char* const* argv) const;
+	void capture_in_process(char** argv, arena_array<char>& out);
 
 	// Adapts this executor to the expander's port. A member rather than a global,
 	// so nesting works: `$(a $(b) c)` needs the inner capture to reach the same
@@ -788,6 +793,10 @@ private:
 	// How many commands this executor started on the spawn lane (#290). For the
 	// tests that pin which lane a shape takes.
 	uint64_t _spawned_without_fork = 0;
+	// See captured_in_process.
+	uint64_t _captured_in_process = 0;
+	// The output of a builtin run by capture_in_process, kept for its capacity.
+	std::string _capture_text;
 	// Set by `exit`, so the program loop stops rather than running the next command.
 	bool _exit_requested = false;
 	// See defer_exit_trap. False everywhere but an interactive session.

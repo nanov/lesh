@@ -4515,11 +4515,21 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, arena_array<
 	    argv.empty() || argv[0] == nullptr)
 		return false;
 	const char* name = argv[0];
-	// A function, and every builtin - `command`, `cd` and `exec` among them.
-	// An alias was substituted by the parse, from the same table the subshell
-	// would have read.
-	if (_state.has_function(name) || classify_builtin(_state, name) != builtin_kind::none)
+	// A function. An alias was substituted by the parse, from the same table
+	// the subshell would have read.
+	if (_state.has_function(name))
 		return false;
+	// A builtin from the short list that reads the shell and writes nothing to
+	// it, with no prefix and no redirection, runs right here; every other one -
+	// `command`, `cd`, `exec` among them - is the subshell's.
+	if (classify_builtin(_state, name) != builtin_kind::none) {
+		if (redirected || !assignments.empty() || !builtin_fits_capture(argv.data()))
+			return false;
+		const origin_guard origin{_state};
+		_state.set_command_origin(inner, inner.span_of(self).offset);
+		capture_in_process(argv.data(), out);
+		return true;
+	}
 	// A readonly prefix is an assignment error, which the subshell reports.
 	for (const auto& a : assignments) {
 		const size_t eq = a.find('=');
@@ -4534,6 +4544,53 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, arena_array<
 	const origin_guard origin{_state};
 	_state.set_command_origin(inner, inner.span_of(self).offset);
 	return capture_by_spawn(argv, assignments, blocks, inner, command, out);
+}
+
+// The builtins a `$( )` may run in the shell itself (#291): each reads the
+// shell's state and changes none of it, and writes its output through
+// output_sink. What the subshell would have seen differently is refused per
+// operand: `printf -v` assigns, and `test -t 1` and a test of `/dev/stdout`
+// ask about fd 1, which in the subshell was the pipe. A relative name under
+// /dev or /proc could reach the same files, so there `test` forks too.
+bool tree_walking_executor::builtin_fits_capture(char* const* argv) const {
+	const std::string_view name{argv[0]};
+	if (name == "echo" || name == "print" || name == "pwd" || name == "true" ||
+	    name == "false" || name == ":")
+		return true;
+	if (name == "printf")
+		return argv[1] == nullptr || argv[1][0] != '-';
+	if (name != "test" && name != "[")
+		return false;
+	std::string_view pwd;
+	if (_state.lookup("PWD", pwd) && (pwd.starts_with("/dev") || pwd.starts_with("/proc")))
+		return false;
+	for (size_t i = 1; argv[i] != nullptr; ++i) {
+		const std::string_view operand{argv[i]};
+		if (operand == "-t" || operand.find("/dev/") != std::string_view::npos ||
+		    operand.find("/proc/") != std::string_view::npos)
+			return false;
+	}
+	return true;
+}
+
+// THE SUBSHELL, SKIPPED ENTIRELY (#291). The builtin writes into a string this
+// executor keeps, so a warm substitution allocates nothing for its output, and
+// its status and diagnostics are the ones the subshell would have exited with
+// and written: the same function runs, and stderr is the same fd.
+void tree_walking_executor::capture_in_process(char** argv, arena_array<char>& out) {
+	++_captured_in_process;
+	_capture_text.clear();
+	_state.set_captured_output(&_capture_text);
+	builtin_result result{};
+	if (!try_run_builtin(_state, argv, result, false)) {
+		report("%s: not implemented", argv[0]);
+		result.status = 127;
+	}
+	_state.set_captured_output(nullptr);
+	for (const char c : _capture_text)
+		out.push(c);
+	_state.set_last_status(result.status);
+	++_substitutions;
 }
 
 // THE SUBSHELL'S FORK, SKIPPED (#291). The command is spawned by the shell with
