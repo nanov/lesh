@@ -334,6 +334,11 @@ bool child_run::service(run_outcome& into) {
 	if (_kill_at.has_value() && now >= *_kill_at) {
 		_kill_at.reset();
 		signal_group(SIGKILL);
+		// PAST THE KILL WITH THE CHILD ALREADY REAPED (#314): what holds the
+		// pipes left the group - `setsid`, a daemon - and nothing here can
+		// signal it. The deadline still ends the run; its descriptors go.
+		if (_reaped)
+			close_all();
 	}
 
 	if (!_reaped) {
@@ -351,7 +356,9 @@ bool child_run::service(run_outcome& into) {
 		}
 	}
 	// Over when the child is reaped and its output is all in. A grandchild that
-	// kept a pipe open past the child is killed with the group above.
+	// kept a pipe open past the child is killed with the group above; one that
+	// left the group keeps the run going until its pipes close, or until the
+	// kill deadline closes them above.
 	if (!_reaped || _out >= 0 || _err >= 0) {
 		if (_reaped) {
 			(void)read_into(_out, into.out, into);
@@ -388,7 +395,10 @@ void child_run::interrupt(run_outcome& into) {
 
 void child_run::terminate() {
 	_term_at.reset();
-	if (signal(SIGTERM) && !_kill_at.has_value())
+	signal_group(SIGTERM);
+	// Armed even when the child is already reaped: the kill deadline is also
+	// what ends a run whose pipes outlived it (#314).
+	if (_pid > 0 && !_kill_at.has_value())
 		_kill_at = clock::now() + kKillGrace;
 }
 
@@ -420,7 +430,18 @@ void run_blocking(const run_spec& spec, ::lesh::runtime::shell_state& shell, run
 	child_run child;
 	if (!child.start(spec, shell, into))
 		return;
+	// CTRL-C (#314). The child has a group of its own, so the terminal's
+	// SIGINT reaches only the shell, whose handler notes it; the run is
+	// interrupted from here, as the loop interrupts a binding's. A tty child
+	// shares the shell's group and got the Ctrl-C itself.
+	::lesh::runtime::signal_state& signals = shell.signals();
+	bool interrupted = false;
 	while (!child.service(into)) {
+		if (!spec.tty && !interrupted && signals.pending(SIGINT)) {
+			interrupted = true;
+			child.interrupt(into);
+			continue;
+		}
 		struct pollfd fds[3];
 		nfds_t n = 0;
 		for (const int fd : {child.out_fd(), child.err_fd()})
@@ -435,6 +456,12 @@ void run_blocking(const run_spec& spec, ::lesh::runtime::shell_state& shell, run
 		}
 		(void)::poll(fds, n, timeout);
 	}
+	// What the shell still owes the Ctrl-C is what it owes a foreground
+	// command's: a child that died of it leaves it pending, so a script's loop
+	// or the rest of the line is abandoned and an INT trap runs; one that
+	// caught it and exited answered it.
+	if (interrupted && into.signal != SIGINT)
+		signals.discard_pending(SIGINT);
 }
 
 } // namespace lesh::lua

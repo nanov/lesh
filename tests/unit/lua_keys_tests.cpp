@@ -14,6 +14,9 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <csignal>
+#include <fstream>
 #include <string>
 #include <string_view>
 
@@ -509,6 +512,28 @@ TEST_F(LuaRun, ATimeoutTerminatesTheProgram) {
 	                "assert(r.timed_out and not r.ok, 'not timed out')\n"
 	                "assert(r.code == -1 and r.signal == 'SIGTERM', tostring(r.signal))"))
 		<< lua.last_error();
+}
+
+TEST_F(LuaRun, ATimeoutEndsARunWhoseGrandchildLeftTheGroupHoldingThePipe) {
+	// #314: the child exits at once and is reaped; what it started moved to a
+	// session of its own, out of reach of the group kill, and holds stdout. The
+	// timeout still ends the run, at its kill deadline.
+	const std::string pidfile = dir.file("grandchild.pid");
+	const std::string script =
+		"if command -v setsid >/dev/null; then setsid sh -c 'echo $$ > " + pidfile
+		+ "; exec sleep 30' & else perl -MPOSIX -e 'POSIX::setsid() or die; open(F, \">" + pidfile
+		+ "\"); print F $$; close F; exec \"sleep\", 30' & fi";
+	const auto started = std::chrono::steady_clock::now();
+	EXPECT_TRUE(run("local r = lesh.run({ 'sh', '-c', [[" + script + "]] }, { timeout = 0.1 })\n"
+	                "assert(r.timed_out and not r.ok, 'not timed out')\n"
+	                "assert(r.code == 0, r.code)"))
+		<< lua.last_error();
+	EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds{10});
+	pid_t grandchild = 0;
+	std::ifstream{pidfile} >> grandchild;
+	EXPECT_GT(grandchild, 0) << "the grandchild never started";
+	if (grandchild > 0)
+		(void)::kill(grandchild, SIGKILL);
 }
 
 TEST_F(LuaRun, MaxBytesTruncates) {

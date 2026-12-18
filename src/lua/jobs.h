@@ -13,7 +13,9 @@
 // (`service`); the callbacks run only at the prompt (`dispatch`), as tasks
 // (key_bindings.h), so a callback may `lesh.sleep`, `lesh.run` or wait for
 // another job. A job's callbacks run one at a time and in order: while one is
-// waiting, the job's output stays buffered (up to `max_bytes`) behind it.
+// waiting, the job's output stays buffered (up to `max_bytes`) behind it. With
+// `lines = true` a stream hands over at most `kLinesPerTurn` lines a turn, so a
+// backlog drains over turns that the editor answers keys between (#314).
 //
 // THE HANDLE is a userdata naming a record and its generation, so a handle
 // kept after the record was reused finds the job over, not somebody else's.
@@ -50,9 +52,23 @@ struct lua_State;
 
 namespace lesh::lua {
 
+// Where a callback stream's delivery stands in its buffer (#314): the bytes
+// before `at` went to the callback and wait to be compacted away; no newline
+// lies before `scan`, so a half line is not searched again every turn.
+struct stream_cursor {
+	std::size_t at = 0;
+	mutable std::size_t scan = 0;
+};
+
 struct job_record {
 	child_run child;
 	run_outcome outcome;
+	stream_cursor out_at;
+	stream_cursor err_at;
+	std::size_t max_bytes = 0;
+	// The thread the job's running output callback is on, for `wait`'s
+	// self-check; meaningful only while `origin.live` is not zero.
+	const lua_State* callback = nullptr;
 	task_origin origin;
 	int out_fn = -2;    // LUA_NOREF
 	int err_fn = -2;
@@ -71,6 +87,14 @@ struct job_record {
 class jobs {
 public:
 	static constexpr std::size_t kMaxJobs = 64;
+	// With `lines = true`, the most lines one stream hands its callback in a
+	// turn (#314). A turn at the prompt is what a typed key waits behind, and
+	// each line is a task. Measured on release, a line whose callback counts it
+	// costs about 80 ns, so 256 are 20 us; a callback a hundred times heavier
+	// still keeps the turn near 2 ms, and one at 50 us a line inside a 60 Hz
+	// frame. Smaller buys nothing a key can feel: a 400k-line backlog already
+	// drains in about 1,600 turns.
+	static constexpr std::size_t kLinesPerTurn = 256;
 
 	jobs(lua_State* L, ::lesh::runtime::shell_state& shell, key_bindings& tasks) noexcept;
 	~jobs();
@@ -119,7 +143,7 @@ public:
 
 private:
 	void release(job_record& job);
-	bool deliver(job_record& job, std::string& buffer, int fn);
+	bool deliver(job_record& job, stream_cursor& at, std::string& buffer, int fn);
 
 	lua_State* _L;
 	::lesh::runtime::shell_state& _shell;
