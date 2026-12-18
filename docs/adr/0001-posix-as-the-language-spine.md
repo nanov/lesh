@@ -139,6 +139,13 @@ assertion that settles it, which is the source to write them up from.
   in `tests/spec/printf.spec`; these two are asserted against zsh in
   `tests/spec_zsh/printf.spec`, with `\E` and a clustered `-vNAME` as divergences
   from zsh too.
+- **`print` is a builtin in every mode** (issue #294). It is zsh's, and every
+  zsh test corpus writes its output with it. dash has no `print`, so `print`
+  in a POSIX script is a command not found, and no POSIX script can depend on
+  that. The reference is `zsh -f`, in `tests/spec_zsh/print.spec`: -r, -l, -n,
+  -N, `--` and the escapes are zsh's byte for byte. zsh's other options are
+  refused with status 2, not implemented in part, and an unknown option is
+  status 2 as in every lesh builtin, where zsh answers 1.
 - **An array assignment makes an array** (issue #283). `a=(x y)` is a syntax
   error in dash and an Array in lesh. No POSIX script can contain the syntax,
   so no POSIX script changes meaning.

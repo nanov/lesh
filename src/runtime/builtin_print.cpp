@@ -1,0 +1,234 @@
+// `print` (#294), zsh's, built in.
+//
+// Every zsh test corpus - zsh's own Test/*.ztst and zshrs's parity snippets -
+// writes its output with `print`, so without it none of them can be imported.
+// The scope is the part those corpora lean on: -r, -l, -n, -N, `--`, and the
+// escapes zsh decodes without -r. THE REFERENCE IS `zsh -f`, measured against
+// zsh 5.9 on macOS, and tests/spec_zsh/print.spec holds the cases.
+//
+// THE OPTIONS ARE ZSH'S GRAMMAR, NOT POSIX'S, so this does not use `lesh::args`,
+// for `echo`'s reason: the table cannot say what zsh says.
+//
+//   - A lone `-` ENDS the options and is consumed, as `--` is: `print - -n`
+//     prints `-n`. POSIX makes a lone `-` an operand.
+//   - A word whose second character is a DIGIT is an operand: `print -1n a`
+//     prints `-1n a`. A digit later in a cluster is a bad option (`-n1`).
+//   - A `-` inside a cluster is skipped: `print -n- a` is `print -n a`.
+//   - A word starting with `+` is an operand: `print +n` prints `+n`.
+//
+// THE REST OF ZSH'S LETTERS ARE REFUSED, NOT HALF-DONE. -P, -z, -s, -u, -f, -a,
+// -c, -C, -o, -O, -i, -m, -R, -b, -D, -v, -x, -X, -S and -p are real options in
+// zsh: each says it is not supported here, status 2, and nothing is printed. A
+// letter zsh does not know either is `Illegal option`, status 2 as every lesh
+// builtin's is, where zsh says `bad option` with status 1.
+//
+// ESCAPES WITHOUT -r, beyond the set runtime/escape.h shares with printf:
+//
+//   - An UNKNOWN escape drops its backslash: `\q` is `q`. A trailing backslash
+//     is a backslash.
+//   - `\NNN` is one to three octal digits, the leading `0` counted among them:
+//     `\0101` is `\010` then `1`. printf's %b reads `\0` as a prefix; print
+//     does not.
+//   - `\xH` and `\xHH` - and `\x` with no digit is a NUL.
+//   - `\uNNNN` and `\UNNNNNNNN`, encoded as UTF-8 whatever the locale, with no
+//     digit a NUL. zsh encodes past U+10FFFF and encodes surrogates too, in the
+//     original six-byte UTF-8, and so does this.
+//   - `\c` ends ALL output: the rest of this argument, every argument after it,
+//     and the final newline. The separator before it has already been written.
+//   - `\M` and `\C` (each optionally followed by `-`) modify the next byte: meta
+//     sets its high bit, control masks it to 0x9f - `\C-?` is DEL. `\u` and `\U`
+//     clear a pending modifier; an argument that ends first drops it.
+
+#include "runtime/builtins.h"
+
+#include "runtime/diagnostic.h"
+#include "runtime/escape.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string_view>
+
+namespace lesh::runtime {
+
+namespace {
+
+constexpr int kUsage = 2;
+
+// zsh's options this builtin knows and refuses.
+constexpr std::string_view kNotSupported = "PzsufacCoOimRbDvxXSp";
+
+struct print_opts {
+	bool raw = false;          // -r: no escapes
+	bool lines = false;        // -l: one argument per line
+	bool no_newline = false;   // -n: no terminator
+	bool nul = false;          // -N: NUL-separated and NUL-terminated
+};
+
+int hex_digit(char c) noexcept {
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+// Up to `most` hex digits from `text`, advanced past them. None is zero.
+uint32_t read_hex(const char*& text, int most) noexcept {
+	uint32_t value = 0;
+	for (int d = 0; d < most; ++d) {
+		const int digit = hex_digit(*text);
+		if (digit < 0)
+			break;
+		value = (value << 4) | static_cast<uint32_t>(digit);
+		++text;
+	}
+	return value;
+}
+
+// zsh's `ucs4tomb`: UTF-8 as RFC 2279 wrote it, up to six bytes and 31 bits,
+// so every value `\U` can spell has an encoding.
+void put_utf8(uint32_t code) {
+	char out[6];
+	int length = 1;
+	if (code < 0x80) {
+		out[0] = static_cast<char>(code);
+	} else {
+		static constexpr uint32_t kLimit[] = {0x800, 0x10000, 0x200000, 0x4000000};
+		static constexpr unsigned char kLead[] = {0xc0, 0xe0, 0xf0, 0xf8, 0xfc};
+		length = 2;
+		while (length - 2 < 4 && code >= kLimit[length - 2])
+			++length;
+		for (int i = length - 1; i > 0; --i) {
+			out[i] = static_cast<char>(0x80 | (code & 0x3f));
+			code >>= 6;
+		}
+		out[0] = static_cast<char>(kLead[length - 2] | code);
+	}
+	std::fwrite(out, 1, static_cast<size_t>(length), stdout);
+}
+
+// One argument, escapes decoded, straight to standard output - no buffer, so a
+// warm `print` costs what a warm `echo` does. False when it met `\c`.
+bool put_decoded(const char* text) {
+	// zsh's getkeystring: `meta` is 2 when `\C` came first, so the high bit is
+	// set BEFORE the control mask and `\C-\M-?` is 0x9f where `\M-\C-?` is 0xff.
+	int meta = 0;
+	bool control = false;
+	const auto put = [&](int value) {
+		auto byte = static_cast<unsigned char>(value);
+		if (meta == 2)
+			byte |= 0x80;
+		if (control)
+			byte = byte == '?' ? 0x7f : static_cast<unsigned char>(byte & 0x9f);
+		if (meta == 1)
+			byte |= 0x80;
+		meta = 0;
+		control = false;
+		std::fputc(byte, stdout);
+	};
+	for (;;) {
+		if (meta == 0 && !control) {
+			const size_t run = std::strcspn(text, "\\");
+			std::fwrite(text, 1, run, stdout);
+			text += run;
+		}
+		const char ch = *text;
+		if (ch == '\0')
+			return true;
+		++text;
+		if (ch != '\\') {
+			put(ch);
+			continue;
+		}
+		switch (*text) {
+			case 'c':
+				return false;
+			case 'M':
+				if (*++text == '-')
+					++text;
+				meta = control ? 2 : 1;
+				continue;
+			case 'C':
+				if (*++text == '-')
+					++text;
+				control = true;
+				continue;
+			case 'x':
+				++text;
+				put(static_cast<int>(read_hex(text, 2)));
+				continue;
+			case 'u':
+			case 'U': {
+				const int most = *text == 'u' ? 4 : 8;
+				++text;
+				meta = 0;
+				control = false;
+				put_utf8(read_hex(text, most));
+				continue;
+			}
+			default: {
+				int value = 0;
+				const char* after = escape::read(text, value);
+				// Unknown: zsh drops the backslash and prints the character. A
+				// trailing backslash has no character, and prints itself.
+				if (after == text && *text != '\0')
+					value = static_cast<unsigned char>(*after++);
+				text = after;
+				put(value);
+				continue;
+			}
+		}
+	}
+}
+
+} // namespace
+
+builtin_result builtin_print(shell_state&, char** argv) {
+	print_opts o;
+	char** operand = argv + 1;
+	for (; *operand != nullptr; ++operand) {
+		const char* word = *operand;
+		if (word[0] != '-')
+			break;
+		if (word[1] == '\0' || (word[1] == '-' && word[2] == '\0')) {
+			++operand;   // `-` and `--` end the options and are consumed
+			break;
+		}
+		if (word[1] >= '0' && word[1] <= '9')
+			break;
+		for (const char* letter = word + 1; *letter != '\0'; ++letter) {
+			switch (*letter) {
+				case '-': break;
+				case 'r': o.raw = true; break;
+				case 'l': o.lines = true; break;
+				case 'n': o.no_newline = true; break;
+				case 'N': o.nul = true; break;
+				default:
+					if (kNotSupported.find(*letter) != std::string_view::npos) {
+						report("print: -%c: option not supported", *letter);
+						return {kUsage};
+					}
+					return {report_option_error(
+						"print", args::error{args::error_kind::unknown_option, *letter})};
+			}
+		}
+	}
+
+	const char separator = o.lines ? '\n' : o.nul ? '\0' : ' ';
+	for (char** a = operand; *a != nullptr; ++a) {
+		if (a != operand)
+			std::fputc(separator, stdout);
+		if (o.raw)
+			std::fputs(*a, stdout);
+		else if (!put_decoded(*a))
+			return {0};   // `\c`: nothing more, not even the terminator
+	}
+	if (!o.no_newline)
+		std::fputc(o.nul ? '\0' : '\n', stdout);
+	return {0};
+}
+
+} // namespace lesh::runtime

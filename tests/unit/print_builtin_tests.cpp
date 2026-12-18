@@ -1,0 +1,128 @@
+#include "runtime/builtins.h"
+
+#include "runtime/executor.h"
+#include "runtime/shell_state.h"
+#include "syntax/parser.h"
+
+#include "temp_path.h"
+
+#include <gtest/gtest.h>
+
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <string_view>
+
+using namespace lesh::runtime;
+using namespace lesh::syntax;
+
+// `print` (#294). The reference is `zsh -f`, and tests/spec_zsh/print.spec is
+// where most of that is asserted; these are the bytes a differential run shows
+// least plainly - NULs, high bytes, and what a refusal leaves behind.
+
+namespace {
+
+class PrintTest : public ::testing::Test {
+protected:
+	lesh::buffer_pool pool{1024 * 64};
+	shell_state state;
+	lesh::testing::temp_path scratch;
+
+	int run(std::string_view src) {
+		const std::string source{src};
+		tree_walking_executor ex{pool, state};
+		return ex.run(parse(pool, source));
+	}
+
+	// Standard output of `src`, through a file so NUL bytes survive.
+	std::string capture(std::string_view src, int* status = nullptr) {
+		const std::string path = scratch.file("print_capture.out");
+		std::remove(path.c_str());
+		std::string wrapped{"{ "};
+		wrapped.append(src);
+		wrapped += "; } > ";
+		wrapped += path;
+		wrapped += " 2>/dev/null";
+		const int got = run(wrapped);
+		if (status != nullptr)
+			*status = got;
+		std::ifstream in{path, std::ios::binary};
+		std::ostringstream text;
+		text << in.rdbuf();
+		return text.str();
+	}
+};
+
+} // namespace
+
+TEST_F(PrintTest, IsARegularBuiltinReportedByName) {
+	EXPECT_EQ(classify_builtin("print"), builtin_kind::regular);
+	EXPECT_EQ(capture("command -v print"), "print\n");
+}
+
+TEST_F(PrintTest, TheFourOptions) {
+	EXPECT_EQ(capture("print a b"), "a b\n");
+	EXPECT_EQ(capture("print -l a b"), "a\nb\n");
+	EXPECT_EQ(capture("print -n a b"), "a b");
+	EXPECT_EQ(capture("print -N a b"), std::string("a\0b\0", 4));
+	EXPECT_EQ(capture("print -lN a b"), std::string("a\nb\0", 4));
+	EXPECT_EQ(capture("print -nN a b"), std::string("a\0b", 3));
+	EXPECT_EQ(capture("print -r 'a\\tb'"), "a\\tb\n");
+	EXPECT_EQ(capture("print -N"), std::string(1, '\0'));
+	EXPECT_EQ(capture("print"), "\n");
+}
+
+TEST_F(PrintTest, TheOptionsEndWhereZshEndsThem) {
+	EXPECT_EQ(capture("print -- -n"), "-n\n");
+	EXPECT_EQ(capture("print - -n"), "-n\n");
+	EXPECT_EQ(capture("print -n -- -"), "-");
+	EXPECT_EQ(capture("print -1n a"), "-1n a\n");
+	EXPECT_EQ(capture("print +n a"), "+n a\n");
+	EXPECT_EQ(capture("print a -n"), "a -n\n");
+	EXPECT_EQ(capture("print -n- a"), "a");
+}
+
+TEST_F(PrintTest, EscapesDecodeToBytes) {
+	EXPECT_EQ(capture("print 'a\\0b'"), std::string("a\0b\n", 4));
+	EXPECT_EQ(capture("print '\\0101|\\101|\\777'"), "\b1|A|\xff\n");
+	EXPECT_EQ(capture("print '\\x41\\x4g|\\x|'"), std::string("A\x04g|\0|\n", 7));
+	EXPECT_EQ(capture("print '\\e\\E\\q\\-'"), "\x1b\x1bq-\n");
+	EXPECT_EQ(capture("print 'a\\'"), "a\\\n");
+}
+
+TEST_F(PrintTest, UnicodeEscapesAreUtf8AsZshWritesIt) {
+	EXPECT_EQ(capture("print '\\u00e9|\\U0001F600|\\u41'"), "\xc3\xa9|\xf0\x9f\x98\x80|A\n");
+	EXPECT_EQ(capture("print '\\ud800|\\U110000'"), "\xed\xa0\x80|\xf4\x90\x80\x80\n");
+	EXPECT_EQ(capture("print '\\UFFFFFFFF'"), "\xff\xbf\xbf\xbf\xbf\xbf\n");
+	EXPECT_EQ(capture("print '\\uZ'"), std::string("\0Z\n", 3));
+}
+
+TEST_F(PrintTest, MetaAndControlModifyTheNextByte) {
+	EXPECT_EQ(capture("print '\\M-a|\\C-a|\\C-?|\\M-\\C-?|\\C-\\M-?|\\M\\x41'"),
+	          "\xe1|\x01|\x7f|\xff|\x9f|\xc1\n");
+	EXPECT_EQ(capture("print '\\M\\u00e9a|x\\M'"), "\xc3\xa9" "a|x\n");
+}
+
+TEST_F(PrintTest, BackslashCEndsEverythingAfterTheSeparator) {
+	int status = -1;
+	EXPECT_EQ(capture("print a 'b\\cc' d", &status), "a b");
+	EXPECT_EQ(status, 0);
+	EXPECT_EQ(capture("print -l a '\\c' b"), "a\n");
+	EXPECT_EQ(capture("print -r 'a\\c'"), "a\\c\n");
+}
+
+TEST_F(PrintTest, RefusedOptionsPrintNothingAndFailWithTwo) {
+	int status = -1;
+	for (const char* letter : {"P", "z", "s", "u", "f", "a", "c", "C", "o", "O", "i", "m", "R",
+	                           "b", "D", "v", "x", "X", "S", "p"}) {
+		EXPECT_EQ(capture(std::string("print -l") + letter + " a", &status), "") << letter;
+		EXPECT_EQ(status, 2) << letter;
+	}
+	EXPECT_EQ(capture("print -Q a", &status), "");
+	EXPECT_EQ(status, 2);
+	EXPECT_EQ(capture("print -n1 a", &status), "");
+	EXPECT_EQ(status, 2);
+	EXPECT_EQ(capture("print -Q; echo after"), "after\n")
+		<< "print is a regular builtin: its failure does not exit the shell";
+}

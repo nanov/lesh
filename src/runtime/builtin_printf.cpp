@@ -39,6 +39,7 @@
 #include "runtime/builtins.h"
 
 #include "runtime/diagnostic.h"
+#include "runtime/escape.h"
 #include "runtime/shell_state.h"
 #include "substrate/args.h"
 #include "substrate/char_utils.h"
@@ -245,40 +246,7 @@ const char* take_string(operands& ops) {
 	return text != nullptr ? text : "";
 }
 
-constexpr bool is_octal(char c) noexcept { return c >= '0' && c <= '7'; }
-
-// ONE ESCAPE, read from just past its backslash: dash's `conv_escape`, plus `\e`
-// and `\E`. Returns where reading stopped. An unknown escape is a backslash, and
-// what follows it is NOT consumed - so `\q` prints both characters.
-const char* read_escape(const char* at, int& value) noexcept {
-	switch (*at) {
-		case '\\': value = '\\'; break;
-		case 'a': value = '\a'; break;
-		case 'b': value = '\b'; break;
-		case 'e':
-		case 'E': value = 033; break;
-		case 'f': value = '\f'; break;
-		case 'n': value = '\n'; break;
-		case 'r': value = '\r'; break;
-		case 't': value = '\t'; break;
-		case 'v': value = '\v'; break;
-		default: {
-			if (!is_octal(*at)) {
-				value = '\\';
-				return at;
-			}
-			// One to three octal digits. Shifted rather than multiplied, as dash
-			// does: at most nine bits, so nothing here can overflow.
-			value = 0;
-			int digits = 3;
-			do
-				value = (value << 3) | (*at++ - '0');
-			while (is_octal(*at) && --digits != 0);
-			return at;
-		}
-	}
-	return at + 1;
-}
+using escape::is_octal;
 
 // %b's argument, its escapes expanded into `out`: dash's `conv_escape_str`.
 // True when it met `\c`, which ends the whole command's output.
@@ -301,8 +269,8 @@ bool expand_b(const char* text, std::string& out) {
 			++text;
 		int value = 0;
 		// A trailing backslash: `c` was the terminator and `text` is past it, so
-		// stepping back lands on the NUL and read_escape answers a backslash.
-		text = read_escape(text - 1, value);
+		// stepping back lands on the NUL and escape::read answers a backslash.
+		text = escape::read(text - 1, value);
 		out.push_back(static_cast<char>(value));
 	}
 }
@@ -361,7 +329,7 @@ pass run_format(const char* format, operands& ops, sink& out) {
 		const char ch = *f++;
 		if (ch == '\\') {
 			int value = 0;
-			f = read_escape(f, value);
+			f = escape::read(f, value);
 			out.put(static_cast<char>(value));
 			continue;
 		}
