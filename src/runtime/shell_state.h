@@ -328,9 +328,42 @@ public:
 	};
 	[[nodiscard]] std::vector<variable_row> variables() const;
 
-	// Builds the envp array for a child process. The returned pointers are owned
-	// by this object and stay valid until the next call.
+	// --- the exported environment (#288) ------------------------------------
+	//
+	// THE ENVP A CHILD IS HANDED, CACHED. Built in the parent, before the fork,
+	// and rebuilt only when the export generation has moved since the last build:
+	// a warm external command with an unchanged environment builds nothing. A
+	// rebuild is one contiguous byte buffer and one pointer vector, both reused,
+	// so it costs at most two allocations and none when the old ones fit.
+	//
+	// Every write that can change what a child sees bumps the generation:
+	// assigning an exported name (to a different value), exporting a set name,
+	// unsetting an exported one, an Array write over an exported scalar, and a
+	// creating write under `set -a`. Marking readonly, writing an unexported
+	// name and rehashing the table do not.
+	//
+	// The block is owned here and stays valid until the next call that rebuilds
+	// it. A fork copies it, so a child inherits a block that is still current
+	// and its own writes rebuild its own copy, never the parent's.
 	[[nodiscard]] char** environment_block();
+	// The block with an assignment PREFIX laid over it - `x=1 cmd` - without
+	// writing a variable: `prefix` holds expanded `name=value` entries. A name
+	// the shell would refuse to assign (readonly, or one of the line editor's)
+	// is skipped, and a repeated name takes its last value. Built into a second
+	// pair of reused buffers, valid until the next call; an empty prefix is the
+	// cached block itself.
+	[[nodiscard]] char** environment_block(std::span<const std::string_view> prefix);
+	// The value the prefix gives `name`, by the overlay's rules. False when it
+	// gives none.
+	[[nodiscard]] bool prefix_value(std::span<const std::string_view> prefix, std::string_view name,
+	                                std::string_view& out) const;
+	// Moves whenever the exported environment may have changed.
+	[[nodiscard]] uint64_t environment_generation() const noexcept { return _export_gen; }
+	// Moves on every variable write, exported or not: what a plan made from the
+	// table before a fork compares to learn the child has written since.
+	[[nodiscard]] uint64_t variable_generation() const noexcept { return _variable_gen; }
+	// How many times the block has been built, for the tests that pin the cache.
+	[[nodiscard]] uint64_t environment_rebuilds() const noexcept { return _env_rebuilds; }
 
 	// --- special and positional parameters ------------------------------------
 
@@ -1248,10 +1281,34 @@ private:
 	// environment_block() owns its strings: the returned view must outlive the call.
 	mutable std::string _option_flags;
 
-	// Backing store for environment_block(). Rebuilt on demand; owned here so the
-	// strings outlive the char* array handed to execve.
-	std::vector<std::string> _env_strings;
+	// THE ENVIRONMENT CACHE (#288). `_env_bytes` holds every `name=value\0`
+	// back to back and `_env_pointers` points into it, null-terminated; both are
+	// reused, so a rebuild that fits allocates nothing. Current while
+	// `_env_built == _export_gen`. The overlay pair is environment_block(prefix)'s.
+	std::vector<char> _env_bytes;
 	std::vector<char*> _env_pointers;
+	std::vector<char> _overlay_bytes;
+	std::vector<char*> _overlay_pointers;
+	uint64_t _export_gen = 1;
+	uint64_t _env_built = 0;
+	uint64_t _variable_gen = 0;
+	uint64_t _env_rebuilds = 0;
+	// The one bump, so a write that changes the environment cannot move one
+	// generation and forget the other.
+	void note_write(bool environment_changed) noexcept {
+		++_variable_gen;
+		if (environment_changed)
+			++_export_gen;
+	}
+	// Whether a variable is in the environment block: exported, assigned, and
+	// not an Array (#283).
+	[[nodiscard]] static bool in_environment(const variable& v) noexcept {
+		return v.exported && v.assigned && v.array_slot == 0;
+	}
+	// Whether set() would accept a write to `name` - neither readonly nor one of
+	// the line editor's names.
+	[[nodiscard]] bool accepts_write(std::string_view name) const;
+	void mark_assigned_exported(std::string_view name);
 };
 
 } // namespace lesh::runtime
