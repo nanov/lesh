@@ -264,6 +264,94 @@ TEST(GraphemeWidth, AmbiguousIsSurfacedAsAClassNotSilentlyResolved) {
 }
 
 // ---------------------------------------------------------------------------
+// The ASCII fast path (#305)
+//
+// next_boundary, cluster_width and string_width answer a printable ASCII byte
+// on its own without the state machine or the tables. The property: over every
+// ASCII byte, followed by every ASCII byte, a combining mark, a ZWJ, each
+// variation selector and the end of input, the shortcut and the general path
+// give the same answer under every width policy.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::vector<width_policy> every_policy_knob() {
+	std::vector<width_policy> policies(5);
+	policies[1].ambiguous = 2;
+	policies[2].emoji_presentation = 1;
+	policies[3].zwj_sequence_is_one_image = false;
+	policies[4].ambiguous = 2;
+	policies[4].emoji_presentation = 1;
+	policies[4].zwj_sequence_is_one_image = false;
+	return policies;
+}
+
+// The general string_width: every cluster through the general path.
+int general_string_width(std::string_view text, const width_policy& policy) {
+	int total = 0;
+	for (std::size_t i = 0; i < text.size();) {
+		const std::size_t next = detail::next_boundary_general(text, i);
+		total += detail::cluster_width_general(text.substr(i, next - i), policy);
+		i = next;
+	}
+	return total;
+}
+
+} // namespace
+
+TEST(GraphemeAsciiFastPath, AgreesWithTheGeneralPathAfterEveryAsciiByte) {
+	std::vector<std::string> followers;
+	for (int b = 0; b < 0x80; ++b)
+		followers.emplace_back(1, static_cast<char>(b));
+	followers.push_back(encode({0x0301}));   // combining acute: joins a base
+	followers.push_back(encode({0x200D}));   // ZWJ
+	followers.push_back(encode({0xFE0E}));   // VS15
+	followers.push_back(encode({0xFE0F}));   // VS16: `#` VS16 is a keycap
+	followers.emplace_back();                // end of input
+
+	const std::vector<width_policy> policies = every_policy_knob();
+	for (int lead = 0; lead < 0x80; ++lead) {
+		for (const std::string& follower : followers) {
+			const std::string text = std::string(1, static_cast<char>(lead)) + follower;
+			SCOPED_TRACE(::testing::Message() << "lead 0x" << std::hex << lead
+			                                  << ", follower of " << std::dec
+			                                  << follower.size() << " bytes, first 0x"
+			                                  << std::hex
+			                                  << (follower.empty() ? -1
+			                                      : static_cast<unsigned char>(follower[0])));
+			const std::size_t boundary = next_boundary(text, 0);
+			EXPECT_EQ(boundary, detail::next_boundary_general(text, 0));
+			for (const width_policy& policy : policies) {
+				EXPECT_EQ(cluster_width(text, policy),
+				          detail::cluster_width_general(text, policy));
+				EXPECT_EQ(string_width(text, policy), general_string_width(text, policy));
+			}
+			if (is_lone_printable_ascii(text, 0)) {
+				EXPECT_EQ(boundary, 1u);
+				for (const width_policy& policy : policies)
+					EXPECT_EQ(detail::cluster_width_general(text, policy), 1);
+			}
+		}
+	}
+}
+
+TEST(GraphemeAsciiFastPath, ControlsTabAndDelStayZeroColumnsUnderEveryPolicy) {
+	// Not printable, so not the shortcut's: the general path answers them, and
+	// its answer is zero whatever the policy says.
+	for (const width_policy& policy : every_policy_knob()) {
+		for (int b = 0; b < 0x20; ++b) {
+			const std::string one(1, static_cast<char>(b));
+			EXPECT_FALSE(is_lone_printable_ascii(one, 0));
+			EXPECT_EQ(cluster_width(one, policy), 0) << "byte 0x" << std::hex << b;
+		}
+		EXPECT_FALSE(is_lone_printable_ascii("\x7f", 0));
+		EXPECT_EQ(cluster_width("\x7f", policy), 0);
+		EXPECT_EQ(cluster_width("\tx", policy), 0);
+		EXPECT_EQ(string_width("a\tb\x7f" "c", policy), 3);
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Malformed UTF-8 (N-4)
 //
 // The line editor's buffer is bytes the user typed or pasted, which is to say
