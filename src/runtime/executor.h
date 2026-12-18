@@ -289,6 +289,11 @@ private:
 	int run_case(const syntax::tree& t, syntax::node_index n);
 	int run_subshell(const syntax::tree& t, syntax::node_index n);
 	int run_async(const syntax::tree& t, syntax::node_index n);
+	// Marks the command `body` ends in as the last thing this forked child
+	// runs, so it may replace the child rather than fork from it (#306).
+	void claim_last_command(const syntax::tree& t, syntax::node_index body) noexcept;
+	// True when `n` is that command and nothing still needs the shell alive.
+	[[nodiscard]] bool may_replace_child(const syntax::tree& t, syntax::node_index n) const;
 	int run_function_definition(const syntax::tree& t, syntax::node_index n);
 	// Returns false when the name is not a function, so the caller execs instead.
 	bool try_run_function(const syntax::tree& t, arena_array<char*>& argv, int& status);
@@ -830,6 +835,13 @@ private:
 	// the common command pays nothing to ask whether it does.
 	bool _saw_extended_assignment = false;
 	bool _exit_trap_ran = false;
+	// THE LAST COMMAND OF A FORKED CHILD (#306): the node that `( )`, `&` or a
+	// compound pipeline stage will run last, with nothing after it, in the tree
+	// it belongs to. Set in the child, read where a simple command would fork or
+	// a `( )` would, and null in the shell that reads commands. See
+	// claim_last_command.
+	const syntax::tree* _last_tree = nullptr;
+	syntax::node_index _last_node = syntax::no_node;
 	// Set by break, continue and return; consumed by the enclosing loop or
 	// function. _flow_level implements `break 2`.
 	control_flow _flow = control_flow::normal;

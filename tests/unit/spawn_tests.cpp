@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -311,6 +312,72 @@ TEST_F(ExecutorSpawnEquivalence, BackgroundJobsIgnoreSigint) {
 	              "/bin/sh -c 'kill -INT $$; echo survived'; echo $?\n")
 	              .out,
 	          "survived\n0\n130\n");
+}
+
+// THE LAST COMMAND OF A CHILD BECOMES THE CHILD (#306). `cmd &` and `( cmd )`
+// forked a subshell that forked `cmd` again, so `$!` named the subshell and a
+// `kill $!` left the command running. Now the command replaces the child, as
+// in dash: its pid is `$!`, and its parent is the shell.
+TEST_F(ExecutorSpawnEquivalence, TheLastCommandOfAChildIsTheChild) {
+	EXPECT_EQ(run(R"sh(same() { [ -s "$1" ] && [ "$(cat "$1")" = "$2" ] && echo same || echo differs; }
+/bin/sh -c 'echo $$ >p' & wait $!; same p $!
+true && /bin/sh -c 'echo $$ >p' & wait $!; same p $!
+{ :; /bin/sh -c 'echo $$ >p'; } & wait $!; same p $!
+( /bin/sh -c 'echo $$ >p' ) & wait $!; same p $!
+/bin/sh -c 'echo $PPID >p' & wait $!; same p $$
+( /bin/sh -c 'echo $PPID >p' ); same p $$
+( :; /bin/sh -c 'echo $PPID >p' ); same p $$
+( ( /bin/sh -c 'echo $PPID >p' ) ); same p $$
+( /bin/sh -c 'echo $PPID' ) | /bin/cat >p; same p $$
+{ :; /bin/sh -c 'echo $PPID'; } | /bin/cat >p; same p $$
+( /bin/sh -c 'echo $PPID >p' ) >/dev/null; same p $$
+( /bin/sh -c 'echo $PPID >p'; : ); same p $$
+)sh")
+	              .out,
+	          "same\nsame\nsame\nsame\nsame\nsame\nsame\nsame\nsame\nsame\nsame\ndiffers\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, KillingTheLastCommandReleasesItsPipe) {
+	// Before #306 the subshell died and `sleep` held the pipe for all 20 s. The
+	// command writes `p` once it runs, so the kill cannot beat the exec.
+	const auto start = std::chrono::steady_clock::now();
+	EXPECT_EQ(run("{ /bin/sh -c 'echo $$ >p; exec /bin/sleep 20' &\n"
+	              "  while [ ! -s p ]; do :; done; kill $!; } | /bin/cat; echo released\n"
+	              "/bin/sleep 20 & kill $!; wait $!; echo $?\n")
+	              .out,
+	          "released\n143\n");
+	EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds{15});
+}
+
+TEST_F(ExecutorSpawnEquivalence, AReplacedChildKeepsItsStatusAndSignals) {
+	EXPECT_EQ(run("( /bin/sh -c 'exit 7' ); echo $?\n"
+	              "( /bin/sh -c 'kill -TERM $$' ); echo $?\n"
+	              "( ( /bin/sh -c 'kill -KILL $$' ) ); echo $?\n"
+	              "/bin/sh -c 'exit 5' & wait $!; echo $?\n"
+	              "( no_such_command_306 ) 2>/dev/null; echo $?\n"
+	              "x=1; ( x=2; /bin/sh -c 'exit 3' ); echo \"$x $?\"\n")
+	              .out,
+	          "7\n143\n137\n5\n127\n1 3\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, ATrapKeepsTheChildAShell) {
+	// dash: a trap is the shell's to run, so the command forks and the EXIT
+	// trap runs after it, whatever ended it.
+	EXPECT_EQ(run(R"sh(( trap 'echo exit-trap' EXIT; /bin/sh -c 'echo $PPID >p' ); [ "$(cat p)" = "$$" ] && echo same || echo differs
+( trap 'echo exit-trap' EXIT; /bin/sh -c 'kill -TERM $$' ); echo $?
+( trap 'echo usr1' USR1; /bin/sh -c 'kill -USR1 $PPID' ); echo $?
+( trap '' INT; /bin/sh -c 'echo $PPID >p' ); [ "$(cat p)" = "$$" ] && echo same || echo differs
+( ( trap 'echo inner' EXIT; /usr/bin/true ) ); echo $?
+)sh")
+	              .out,
+	          "exit-trap\ndiffers\nexit-trap\n143\nusr1\n0\nsame\ninner\n0\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, AReplacedBackgroundJobStillIgnoresSigint) {
+	EXPECT_EQ(run("( /bin/sh -c 'kill -INT $$; kill -QUIT $$; echo survived' ) & wait $!; echo $?\n"
+	              "{ :; /bin/sh -c 'kill -INT $$; echo survived'; } & wait $!; echo $?\n")
+	              .out,
+	          "survived\n0\nsurvived\n0\n");
 }
 
 // A SHELL WITHOUT JOB CONTROL CREATES NO PROCESS GROUPS (#304). Every child a

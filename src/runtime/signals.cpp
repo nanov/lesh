@@ -556,6 +556,13 @@ std::string_view signal_state::trap_command(int signo) const {
 	return _entries[signo].command;
 }
 
+bool signal_state::any_handler() const {
+	for (const entry& e : _entries)
+		if (e.how == disposition::handler)
+			return true;
+	return false;
+}
+
 bool signal_state::any_pending() const {
 	for (int i = 1; i < kMaxSignal; ++i)
 		if (g_pending[i] != 0)

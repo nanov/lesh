@@ -2067,6 +2067,50 @@ bool tree_walking_executor::try_run_function(const tree&, arena_array<char*>& ar
 	return true;
 }
 
+// THE LAST COMMAND A FORKED CHILD RUNS MAY BECOME THE CHILD (#306). `cmd &` and
+// `( cmd )` used to fork a subshell that forked `cmd` again, so `$!` named the
+// subshell: `kill $!` killed it and left the command holding its pipes. dash,
+// bash and zsh exec the last command in place, and so does this.
+//
+// Found here by walking the body's tail - the last command of a list, the right
+// operand of `&&`/`||`, the body of a brace group, and a nested `( )` - and
+// nothing else: a loop runs its body again, `!` and a pipeline have work after
+// it, and an `if` or a `case` is left for a case of its own. The answer is a
+// NODE, so a function body, an `eval` or a trap action, which are other trees
+// or other nodes, can never match it.
+//
+// A brace group's redirections are applied in this process before its body
+// runs, so a command exec'd from inside it inherits them exactly as a command
+// forked from inside it did - and nothing is left to restore.
+void tree_walking_executor::claim_last_command(const tree& t, node_index body) noexcept {
+	node_index n = body;
+	while (n != syntax::no_node) {
+		const node& self = t[n];
+		if (self.kind == node_kind::simple_command || self.kind == node_kind::subshell)
+			break;
+		if (self.children_count == 0)
+			n = syntax::no_node;
+		else if (self.kind == node_kind::compound_list)
+			n = t.child_of(self, self.children_count - 1);
+		else if (self.kind == node_kind::and_or)
+			n = t.child_of(self, 1);
+		else if (self.kind == node_kind::brace_group)
+			n = t.child_of(self, 0);
+		else
+			n = syntax::no_node;
+	}
+	_last_tree = n == syntax::no_node ? nullptr : &t;
+	_last_node = n;
+}
+
+// Checked when the command is reached, not when it was claimed: `( trap 'echo
+// x' EXIT; cmd )` sets its trap on the way there, and a trap is the shell's to
+// run - EXIT after the command, any other one when its signal arrives - so the
+// command forks as before. dash's `have_traps()` is the same test.
+bool tree_walking_executor::may_replace_child(const tree& t, node_index n) const {
+	return _last_tree == &t && _last_node == n && !_state.signals().any_handler();
+}
+
 // Runs a list in the background. POSIX: the shell does NOT wait, and the status
 // is zero regardless of what the command eventually does.
 int tree_walking_executor::run_async(const tree& t, node_index n) {
@@ -2097,6 +2141,7 @@ int tree_walking_executor::run_async(const tree& t, node_index n) {
 			close(devnull);
 		}
 		_exit_trap_ran = false;
+		claim_last_command(t, t.child_of(t[n], 0));
 		int status = run_node(t, t.child_of(t[n], 0));
 		int from_trap = 0;
 		if (run_exit_trap(from_trap))
@@ -2115,6 +2160,21 @@ int tree_walking_executor::run_async(const tree& t, node_index n) {
 }
 
 int tree_walking_executor::run_subshell(const tree& t, node_index n) {
+	// THE LAST THING A CHILD RUNS NEEDS NO CHILD OF ITS OWN (#306): `( ( cmd ) )`,
+	// `( cmd ) &` and `( cmd ) | x` run the body in the process that already is
+	// a subshell, since nothing after it could see what the body changes. Its
+	// last command is claimed in turn, so `cmd` replaces that process. The traps
+	// reset as a fork's would - none of them is a handler, or this would not be
+	// reached - and the terminal and the group are already what this child has.
+	if (may_replace_child(t, n)) {
+		_state.enter_subshell(subshell_role::foreground_job);
+		if (t[n].children_count == 0)
+			return 0;
+		claim_last_command(t, t.child_of(t[n], 0));
+		const int status = run_node(t, t.child_of(t[n], 0));
+		_status_tested = false;
+		return status;
+	}
 	// A separate execution environment whose changes do not escape. Forking gives
 	// that for free: the child mutates its own copy of shell state.
 	std::fflush(nullptr);
@@ -2131,8 +2191,9 @@ int tree_walking_executor::run_subshell(const tree& t, node_index n) {
 		// fork site in the file that claims it: this is a job the shell is waiting
 		// on with nothing between them, so the saved tty fd survives here where
 		// `&`, `$( )` and a pipeline stage all clear it. What survives is the fd and
-		// not a handoff - the command inside a subshell forks AGAIN, so only a live
-		// fd at that inner fork can make `(nvim .)` the terminal's foreground group.
+		// not a handoff - a command inside a subshell that is not its last forks
+		// AGAIN, so only a live fd at that inner fork can make `(nvim .; :)` the
+		// terminal's foreground group (the last one execs in place since #306).
 		// See shell_state::enter_subshell for why a pipeline stage is different.
 		_state.enter_subshell(subshell_role::foreground_job);
 		// And then the subshell takes the terminal for its OWN group, so that work
@@ -2157,9 +2218,11 @@ int tree_walking_executor::run_subshell(const tree& t, node_index n) {
 		// flag and would skip its own. `trap '(trap "echo x" EXIT)' EXIT` is exactly
 		// that shape.
 		_exit_trap_ran = false;
-		int status = t[n].children_count > 0
-		             ? run_node(t, t.child_of(t[n], 0))
-		             : 0;
+		int status = 0;
+		if (t[n].children_count > 0) {
+			claim_last_command(t, t.child_of(t[n], 0));
+			status = run_node(t, t.child_of(t[n], 0));
+		}
 		int from_trap = 0;
 		if (run_exit_trap(from_trap))
 			status = from_trap;
@@ -4097,6 +4160,15 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	if (!cmd.standard_path && std::strchr(argv[0], '/') == nullptr &&
 	    !assigns_path(expanded))
 		(void)_state.commands().remember(argv[0], _state.search_path(), true);
+	// The last command of a `( )`, a `&` or a compound pipeline stage REPLACES
+	// that child instead of forking from it (#306), in both spawn lanes: it is
+	// what makes `$!` the command's own pid. Its redirections are applied by
+	// become_command, here, as the forked child applied them.
+	if (may_replace_child(t, n)) {
+		std::fflush(nullptr);
+		become_command(argv, plan_exec(argv[0], &expanded, cmd.standard_path), &expanded, &t, n,
+		               cmd.standard_path);
+	}
 	const spawned child = spawn(argv, {.foreground = true}, &expanded, &t, n,
 	                            cmd.standard_path);
 	if (child.pid == -1)
@@ -4375,6 +4447,10 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n) {
 			// `... | while read l; do ...; done` are both ordinary shell. Only a
 			// simple command has words to expand and a name to dispatch on, which is
 			// all run_pipeline_stage adds over run_node.
+			// A compound stage's own last command may become the stage, as a
+			// simple stage does (#306): `( cmd ) | x` and `{ a; cmd; } | x`.
+			if (t[stage].kind != node_kind::simple_command)
+				claim_last_command(t, stage);
 			int status = t[stage].kind == node_kind::simple_command
 			                 ? run_pipeline_stage(t, stage)
 			                 : run_node(t, stage);

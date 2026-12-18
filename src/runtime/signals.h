@@ -59,6 +59,10 @@ public:
 	void reset(int signo);
 
 	[[nodiscard]] disposition disposition_of(int signo) const;
+	// Whether any trap, EXIT included, has a command to run: the one thing that
+	// keeps a subshell alive past its last command (#306). An ignore does not,
+	// since SIG_IGN crosses exec.
+	[[nodiscard]] bool any_handler() const;
 	// The recorded command. Non-empty even after a subshell reset the disposition to
 	// default, because `trap` must still REPORT what it inherited - see
 	// reset_for_subshell.

@@ -808,9 +808,9 @@ public:
 		// the line editor by omission.
 		//
 		// A FOREGROUND `( )` IS THE ONE EXCEPTION, and what it needs is the FD
-		// rather than the handoff. A subshell does not exec: the command inside it
-		// forks AGAIN, into a group of its own, and only a live fd at that inner
-		// fork can make `(nvim .)` the terminal's foreground group. So the subshell
+		// rather than the handoff. A subshell execs only its LAST command (#306): any
+		// other command inside it forks AGAIN, and only a live fd at that inner
+		// fork can make `(nvim .; :)` the terminal's foreground group. So the subshell
 		// keeps the fd and its own foreground children take the terminal the way any
 		// foreground command does, giving it back to the subshell's group after each
 		// - the subshell is a shell, and it manages the terminal for the jobs it
