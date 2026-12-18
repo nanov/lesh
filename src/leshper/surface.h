@@ -178,6 +178,20 @@ private:
 	static constexpr std::uint32_t blank_id = 1u + static_cast<std::uint32_t>(' ');
 };
 
+// True when the byte at `at` is printable ASCII (U+0020-U+007E) and a whole
+// cluster on its own: the next byte is ASCII too, or there is none. Such a
+// cluster is one column under every `width_policy`, is no line break and no
+// control, and interns to `grapheme_ref::of_ascii` - so the layout walk and
+// `surface::write` answer it without the segmenter or the width tables (#301).
+// A non-ASCII byte after it may be a combining mark that joins it, which is
+// why that case takes the general path.
+[[nodiscard]] constexpr bool is_lone_printable_ascii(std::string_view text,
+                                                     std::size_t at) noexcept {
+	const auto byte = static_cast<unsigned char>(text[at]);
+	return byte >= 0x20 && byte < 0x7F
+	       && (at + 1 == text.size() || static_cast<unsigned char>(text[at + 1]) < 0x80);
+}
+
 // Where cluster bytes live, once each (ADR-0007: owned here, freed here).
 //
 // ONE pool backs every surface that will be diffed against another, and that

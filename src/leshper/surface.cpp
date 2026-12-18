@@ -126,6 +126,22 @@ std::uint16_t surface::write(cluster_pool& pool, std::uint16_t row, std::uint16_
 	std::uint16_t base_column = 0;
 
 	for (std::size_t i = 0; i < text.size();) {
+		// Printable ASCII on its own (#301): one column, its seeded id, and
+		// none of the questions below to ask.
+		if (is_lone_printable_ascii(text, i)) {
+			if (col >= _columns)
+				break;  // clipped at the right edge, as below
+			cell& target = at(row, col);
+			target.glyph = grapheme_ref::of_ascii(text[i]);
+			target.pen = pen;
+			target.width = 1;
+			base_column = col;
+			have_base = true;
+			++col;
+			++i;
+			continue;
+		}
+
 		const std::size_t end = grapheme::next_boundary(text, i);
 		const std::string_view cluster = text.substr(i, end - i);
 		i = end;
