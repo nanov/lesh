@@ -71,7 +71,7 @@ timed out, a file that is missing, a limit reached. Your code decides what to
 do:
 
 ```lua
-local job, err = lesh.job({ "git", "fetch" }, { timeout_ms = 5000 })
+local job, err = lesh.job({ "git", "fetch" }, { timeout = 5 })
 if not job then print("fetch: " .. err) end
 ```
 
@@ -101,7 +101,7 @@ as if a builtin had made those changes. No Lua runs while you type, unless
 you bind a Lua function to a key.
 
 **One crossing per table.** Each call from Lua into the shell's native code is
-a crossing, and with the JIT off a crossing is the expensive part. The table
+a crossing, and in interpreted code a crossing is the expensive part. The table
 form of a setter is one crossing for the whole table:
 
 ```lua
@@ -133,8 +133,8 @@ Running something from Lua:
 
 | To run | and wait for the result | and get a handle back |
 |---|---|---|
-| a program | `lesh.run(argv, opts)` | `lesh.job(argv, opts)` (planned, #261) |
-| shell code | `lesh.cmd(source)` | `lesh.cmd.start(source)` (planned, #261) |
+| a program | `lesh.run(argv, opts)` | `lesh.job(argv, opts)` |
+| shell code | `lesh.cmd(source)` | `lesh.cmd.start(source)` (planned, #280) |
 
 `lesh.run` called from a key binding suspends the binding, not the editor: you
 keep typing while the program runs, and the binding resumes with the result.
@@ -187,10 +187,12 @@ plugin that starts a timer per prompt and never stops it.
 
 ### The JIT
 
-The JIT is off. LuaJIT's interpreter is fast enough for config and short
-callbacks, and compiling code that runs once costs more than it saves. A module
-doing real work in a loop may call `jit.on()`. Code compiled that way cannot be
-interrupted with Ctrl-C.
+Everything you load is interpreted. LuaJIT's interpreter is fast enough for
+config and short callbacks, and compiling code that runs once costs more than it
+saves. A function doing real work in a loop, such as scoring thousands of
+completion candidates, can opt in with `lesh.jit(fn)`; the fuzzy scorer in
+ADR-0013 runs 17 times faster that way. A compiled loop cannot be interrupted
+with Ctrl-C.
 
 ## Two layers
 
@@ -265,9 +267,10 @@ P.set(
 -- #261: async --------------------------------------------------------------
 lesh.on("chpwd", function(ev)
   lesh.job({ "git", "-C", ev.new, "fetch", "--quiet" }, {
-    timeout_ms = 10000,
+    detach = true,      -- outlive the hook; without it the fetch stops when the hook returns
+    timeout = 10,
     on_exit = function(res)
-      lesh.var.FETCH_STATUS = res.status   -- a prompt module can show it
+      lesh.var.FETCH_STATUS = res.code   -- a prompt module can show it
     end,
   })
 end)

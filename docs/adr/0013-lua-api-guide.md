@@ -103,7 +103,8 @@ and predated this rule. #276 moved `lesh.var`, `lesh.env` and `lesh.opt` onto
 shell-state verb reaches.
 
 **The mechanism is `lua_CFunction`, measured (#276, amending the FFI function
-table #259 had planned).** We ship with the JIT off (ADR-0006), and with the JIT
+table #259 had planned).** We ship with the JIT off (ADR-0006; since #261, every
+chunk lesh loads interpreted), and with the JIT
 off LuaJIT runs an FFI call through the interpreter's generic C-call path. #276
 measured both mechanisms on the release build, in a state set up as the shell
 sets it up (`luaL_openlibs`, `jit.off`), arm64 macOS, calling the same verb
@@ -181,17 +182,24 @@ trigger fires, the module costs a table entry.
 
 ### Async is coroutines on the shell's fibers
 
-A job or timer callback runs as a Lua coroutine. Inside one, `job:wait()` and
+A key binding, a timer or job callback, and a function given to `lesh.async`
+each run as a Lua coroutine, a *task*, on the machinery #259 built for key
+bindings; #261 added no second one. Inside a task, `lesh.run`, `job:wait()` and
 `lesh.sleep(ms)` yield the coroutine back to the loop; outside one they raise,
-because there is no blocking wait. The loop resumes the coroutine when its job
-or timer has news, on the host stack. A Lua reactor runs on its own fiber with
-its own `lua_newthread`, per the facts doc §4.2 and ADR-0011, and never shares
-that thread with another fiber.
+because there is no blocking wait. The loop resumes the task when its job,
+timer or sleep has news, on the host stack and only at the prompt: no task
+resumes while a command runs. A Lua reactor runs on its own fiber with its own
+`lua_newthread`, per the facts doc §4.2 and ADR-0011, and never shares that
+thread with another fiber. It enters its function with `lua_pcall` on the
+fiber's stack, and `req:superseded()`, a fiber yield since #202, parks the fiber
+inside that pcall while the host runs Lua on other threads (the Tarantool
+model).
 
 **Timers coalesce.** A repeating timer that missed ticks, because a command was
-running (ADR-0011 takes the timer topic out of the poll set while one runs) or
-because the loop was busy, fires once on its next chance, with the missed count
-in its event table. It does not replay the backlog.
+running (ADR-0011 takes the timer topic out of the poll set while one runs),
+because the loop was busy, or because its previous call is still waiting, fires
+once on its next chance, with the missed count in its event table. It does not
+replay the backlog.
 
 **At most 256 live timers.** `lesh.timer` past the cap returns
 `nil, "timer limit (256) reached"` and creates nothing. Rex chose 1024 for a
@@ -200,12 +208,62 @@ one prompt, and its real uses are a handful: a prompt clock, a status poll, a
 job watcher. The cap exists to catch the leak, a timer started per prompt and
 never stopped, and at 256 that leak shows within a few hundred prompts instead
 of growing quietly. It also bounds a worst-case tick to 256 protected calls on
-the host stack, inside one slice of the per-keystroke budget. #261 measures that
-tick in release.
+the host stack. #261 measured that tick in release: 23.5 µs, 92 ns a timer,
+for 256 callbacks that each increment a counter.
 
-**The JIT stays off by default** (ADR-0006). A script may call `jit.on()`; code
-that does loses the Ctrl-C deadline check, because compiled traces skip hooks
-(#261).
+**At most 64 live jobs.** Each job is up to three descriptors in the loop's
+fixed poll set. Past the cap `lesh.job` returns `nil, "job limit (64) reached"`.
+
+**A job belongs to the code that started it** (Rex's rule), unless started with
+`detach = true`. A job a task started is stopped when the task ends, and one a
+hook or a Lua builtin started when that call returns. "Ends" for init.lua: a job
+started at config time, outside any task, hook or builtin, belongs to the
+session, as a detached job does, and is killed and reaped when the shell exits
+(ADR-0007). Stopping is `SIGTERM` to the job's process group and `SIGKILL` two
+seconds later, and `on_exit` still runs. A job's pipes are read in every phase;
+its callbacks run at the prompt, one at a time per job, so a callback that waits
+holds that job's later output behind it. The handle names a record and a
+generation, and the result is left on the handle, so a handle kept after its
+record was reused still answers; `lesh.cmd.start` (#280) can hand out the same
+handle. A warm job-callback dispatch measured 317-333 ns in release.
+
+**The JIT engine is on; every chunk lesh loads is interpreted** (#261,
+refining ADR-0006). lesh's loader marks each chunk `jit.off(chunk, true)` as it
+loads it: the prelude, init.lua, every required module, `run_string`, and what
+a script loads itself with `load`, `loadstring`, `loadfile` or `dofile`.
+Config load stays interpreted, as #284 measured it must. `lesh.jit(fn)` opts
+`fn` and the functions nested in it into the compiler.
+
+The acceptance rule was that the engine on with everything marked must cost
+nothing against the global off, or the global off stays and `lesh.jit` goes.
+Measured in release on Apple Silicon with `lesh_bench lua`, four runs of each:
+
+| Row | Global off | Engine on, everything marked |
+|---|---|---|
+| startup (state, prelude, a small init) | 165-176 µs | 164-177 µs |
+| hook dispatch (`precmd`, one handler) | 30.5-31.3 ns | 30.6-31.2 ns |
+| key callback (Ctrl-G, Lua-bound) | 185-191 ns | 181-196 ns |
+
+The ranges overlap on every row, so the engine stays on. What it buys: a fuzzy
+scorer over 5,000 candidates took 5.05 ms interpreted and 0.30 ms under
+`lesh.jit`, 17 times faster.
+
+**A compiled function may wait.** #261 asked whether `lesh.jit` must refuse a
+function that yields or parks a fiber, or whether the waits must raise inside a
+trace. Neither is needed. Every wait (`lesh.sleep`, `job:wait`, `lesh.run`,
+`req:superseded()`) is a `lua_CFunction`, and LuaJIT's recorder never puts a
+call to one in a trace: the loop leaves its trace by a side exit and the call
+runs in the interpreter. Two tests prove it, a `lesh.jit` task sleeping inside
+a compiled loop and a `lesh.jit` reactor polling inside one. **Ctrl-C does not
+interrupt a compiled loop**, because compiled code skips the count hook the
+deadline check runs in.
+
+**`lesh.complete.provider` is not built.** It opens the #94 provider door for
+Lua, and the C side of that door does not exist yet: `lesh_complete` reads one
+completer that the host wires up. Whether a provider replaces or adds to the
+built-in sources, whether it is keyed by name or by command, what its request
+carries and how it returns candidates are open, and belong to the ticket that
+builds it.
 
 ### Errors split by cause
 
