@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <spawn.h>
 
 namespace lesh::runtime {
 
@@ -171,22 +172,31 @@ std::string absolute_pathname(const shell_state& state, std::string_view path) {
 	return base;
 }
 
-// Searches PATH and execs. Never returns on success.
+// Searches PATH and runs what it finds.
 //
 // execve takes a path, not a command name, and macOS has no execvpe - so either
 // the environment goes through `environ` and we use execvp, or the search is
 // explicit. Explicit, because the child's environment is built from shell state,
 // and assigning to environ to smuggle it into execvp is the hidden coupling this
 // design avoids.
+//
+// ONE SEARCH, TWO WAYS TO RUN WHAT IT FINDS (#290). `attempt(file, argv)` is
+// either `execve`, which returns only on failure, or `posix_spawn`, which
+// returns either way; it answers true when `file` now runs and false with errno
+// saying why not. The order of the candidates, which errno means "keep looking"
+// and which is the answer, and the ENOEXEC retry all live in this one template,
+// so the spawn lane cannot drift from the fork lane on any of them.
+//
 // POSIX 2.9.1.1: when execve rejects a file with ENOEXEC - no shebang, no magic
 // number - the shell runs it as a SHELL SCRIPT rather than reporting a format
 // error. `self` is this shell's own executable, resolved at startup, because
 // argv[0] is not a usable path when the shell was itself found on PATH.
 //
-// Returns only if the re-exec fails too.
-void exec_as_script(std::string_view self, const char* file, char** argv, char** env) {
+// Answers false, errno set, when the shell could not be run either.
+template <class Attempt>
+bool run_as_script(Attempt& attempt, std::string_view self, const char* file, char** argv) {
 	if (self.empty())
-		return;
+		return false;
 	// argv becomes: <self> <file> <the original arguments after argv[0]>.
 	std::vector<char*> rewritten;
 	std::string self_owned{self};
@@ -196,32 +206,35 @@ void exec_as_script(std::string_view self, const char* file, char** argv, char**
 	for (size_t i = 1; argv[i] != nullptr; ++i)
 		rewritten.push_back(argv[i]);
 	rewritten.push_back(nullptr);
-	execve(self_owned.c_str(), rewritten.data(), env);
+	return attempt(self_owned.c_str(), rewritten.data());
 }
 
-// Searches PATH and execs, returning only on failure - and then the errno that
-// says why, rather than acting on it.
+// Answers 0 when something now runs, and otherwise the errno that says why
+// nothing does, rather than acting on it.
 //
 // Split out of exec_or_die because the `exec` builtin must be able to SURVIVE a
 // failure: POSIX lets an interactive shell report and carry on, and a process
 // that has already _exit()ed cannot. A forked child still wants exec_or_die.
 //
 // `remembered` is the command hash table's pathname for argv[0] (#254), tried
-// FIRST and alone - one `execve` where the search below makes one per `$PATH`
+// FIRST and alone - one attempt where the search below makes one per `$PATH`
 // directory up to the match. Any failure falls through to the full search, so
 // a remembered pathname whose file has gone costs one ENOENT and is never the
 // answer by itself.
-int search_and_exec(char** argv, char** env, std::string_view path_value,
-                    std::string_view self_path, const char* remembered = nullptr) {
+template <class Attempt>
+int search_and_run(Attempt& attempt, char** argv, std::string_view path_value,
+                   std::string_view self_path, const char* remembered = nullptr) {
 	if (std::strchr(argv[0], '/') != nullptr) {
-		execve(argv[0], argv, env);
-		if (errno == ENOEXEC)
-			exec_as_script(self_path, argv[0], argv, env);
+		if (attempt(argv[0], argv))
+			return 0;
+		if (errno == ENOEXEC && run_as_script(attempt, self_path, argv[0], argv))
+			return 0;
 	} else {
 		if (remembered != nullptr) {
-			execve(remembered, argv, env);
-			if (errno == ENOEXEC)
-				exec_as_script(self_path, remembered, argv, env);
+			if (attempt(remembered, argv))
+				return 0;
+			if (errno == ENOEXEC && run_as_script(attempt, self_path, remembered, argv))
+				return 0;
 		}
 		std::string candidate;
 		size_t at = 0;
@@ -233,12 +246,12 @@ int search_and_exec(char** argv, char** env, std::string_view path_value,
 			candidate.assign(dir.empty() ? std::string_view{"."} : dir);
 			candidate += '/';
 			candidate += argv[0];
-			execve(candidate.c_str(), argv, env);
-			if (errno == ENOEXEC) {
-				// Found it, and it is a script without a shebang. This is the one
-				// "failure" that is not a failure.
-				exec_as_script(self_path, candidate.c_str(), argv, env);
-			}
+			if (attempt(candidate.c_str(), argv))
+				return 0;
+			// Found it, and it is a script without a shebang. This is the one
+			// "failure" that is not a failure.
+			if (errno == ENOEXEC && run_as_script(attempt, self_path, candidate.c_str(), argv))
+				return 0;
 			// Only ENOENT means "keep looking"; anything else is the real answer.
 			if (errno != ENOENT)
 				last_errno = errno;
@@ -251,21 +264,39 @@ int search_and_exec(char** argv, char** env, std::string_view path_value,
 	return errno;
 }
 
+// The fork lane's search: execve, which never comes back from a success.
+int search_and_exec(char** argv, char** env, std::string_view path_value,
+                    std::string_view self_path, const char* remembered = nullptr) {
+	auto exec = [env](const char* file, char** args) {
+		execve(file, args, env);
+		return false;
+	};
+	return search_and_run(exec, argv, path_value, self_path, remembered);
+}
+
+// How a command that could not be run is reported - by the forked child whose
+// exec failed, or by the shell whose `posix_spawn` did (#290). One function so
+// the two lanes give the same words and the same status.
+//
+// `not found`, dash's wording, rather than strerror's `No such file or
+// directory`. The search looked in every directory on $PATH; naming the errno
+// of the last attempt describes one of them and reads as a complaint about a
+// file the user never mentioned. Every other failure - a permission, a
+// directory, an unreadable format - IS about the one file that was found, so
+// there strerror is exactly right.
+//
+// POSIX: 127 when the command was not found, 126 when it was found but could
+// not be executed.
+int report_exec_failure(const char* name, int failure) {
+	report("%s: %s", name, failure == ENOENT ? "not found" : std::strerror(failure));
+	return failure == ENOENT ? 127 : 126;
+}
+
 [[noreturn]] void exec_or_die(char** argv, char** env, std::string_view path_value,
                               std::string_view self_path, const char* remembered) {
 	const int failure = search_and_exec(argv, env, path_value, self_path, remembered);
-	// `not found`, dash's wording, rather than strerror's `No such file or
-	// directory`. The search looked in every directory on $PATH; naming the errno
-	// of the last attempt describes one of them and reads as a complaint about a
-	// file the user never mentioned. Every other failure - a permission, a
-	// directory, an unreadable format - IS about the one file that was found, so
-	// there strerror is exactly right.
-	report("%s: %s", argv[0],
-	       failure == ENOENT ? "not found" : std::strerror(failure));
-	// POSIX: 127 when the command was not found, 126 when it was found but could
-	// not be executed. _exit, not exit: never flush buffers inherited from the
-	// parent.
-	_exit(failure == ENOENT ? 127 : 126);
+	// _exit, not exit: never flush buffers inherited from the parent.
+	_exit(report_exec_failure(argv[0], failure));
 }
 
 // The status a command reports when one of its redirections failed.
@@ -2238,10 +2269,11 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	return true;
 }
 
-pid_t tree_walking_executor::spawn(arena_array<char*>& argv, const spawn_context& ctx,
-                                   const arena_array<std::string_view>* assignments,
-                                   const tree* t, node_index command,
-                                   bool standard_path) {
+tree_walking_executor::spawned
+tree_walking_executor::spawn(arena_array<char*>& argv, const spawn_context& ctx,
+                             const arena_array<std::string_view>* assignments,
+                             const tree* t, node_index command,
+                             bool standard_path) {
 	// Built-ins run in this process, so their output sits in our stdout buffer.
 	// Flush before forking or the child inherits a copy and prints it again.
 	std::fflush(nullptr);
@@ -2251,10 +2283,13 @@ pid_t tree_walking_executor::spawn(arena_array<char*>& argv, const spawn_context
 	// cached block, and the child only reads what was decided here.
 	const exec_plan plan = plan_exec(argv[0], assignments, standard_path);
 
+	if (t != nullptr && spawn_lane_fits(ctx, *t, command))
+		return spawn_without_fork(argv, ctx, plan, *t, command);
+
 	const pid_t pid = fork();
 	if (pid == -1) {
 		report("fork: %s", std::strerror(errno));
-		return -1;
+		return {};
 	}
 
 	if (pid == 0) {
@@ -2290,7 +2325,144 @@ pid_t tree_walking_executor::spawn(arena_array<char*>& argv, const spawn_context
 	}
 
 	place_in_group(pid, ctx.group == 0 ? pid : ctx.group);
-	return pid;
+	return {.pid = pid};
+}
+
+bool tree_walking_executor::spawn_lane_fits(const spawn_context& ctx, const tree& t,
+                                            node_index command) const {
+	if (!_state.spawns_without_fork())
+		return false;
+	// A TERMINAL. The handoff is a `tcsetpgrp` the child makes from inside its
+	// new group, and the stop-signal reset is owed exactly when there is a tty
+	// to have ignored them for; `posix_spawn` can do neither. Every interactive
+	// foreground command stays on the fork lane, and so does everything inside
+	// a foreground `( )`, which keeps the fd. A background job and a `$( )`
+	// dropped it at `enter_subshell`.
+	if (_state.tty_fd() >= 0)
+		return false;
+	// Fds moved before the redirections are applied. No caller asks for this
+	// today - `run_simple_command` takes the defaults - but the order between
+	// the two is the child's, and the shell cannot reproduce it around a spawn.
+	if (ctx.input_fd != STDIN_FILENO || ctx.output_fd != STDOUT_FILENO)
+		return false;
+
+	// THE REDIRECTIONS RUN IN THIS PROCESS, around the spawn, by the same code
+	// that runs them around a builtin. That is what makes an error the same
+	// error - the child used to report a missing file and exit 2, and here the
+	// same `apply_redirection` reports it and the shell answers 2 - where a
+	// `posix_spawn_file_actions_addopen` failure comes back as a bare errno
+	// that cannot say which redirection it was. So what is refused here is
+	// whatever must not happen in the SHELL'S process, or that #290 keeps on
+	// the fork lane until a case of its own shows it is the same.
+	const node& self = t[command];
+	for (uint32_t i = 0; i < self.children_count; ++i) {
+		const node& r = t[t.child_of(self, i)];
+		// A here-document's body is written by a process or a pipe of its own.
+		if (r.kind == node_kind::here_doc)
+			return false;
+		if (r.kind != node_kind::redirect)
+			continue;
+		// AN OPERAND THAT EXPANDS ANYTHING. Expanding in the child kept its
+		// effects there: `cmd >${x=f}` assigned x in a process that went away,
+		// `>$(...)` set `$?` there, and `set -u` on an unset name failed the
+		// child, not the script. Text with neither `$` nor a backquote expands
+		// to itself, its quoting removed and a leading tilde resolved, and has
+		// no effect to keep anywhere.
+		const std::string_view target = t.text_of_token(t.token_at(r.last_token));
+		if (target.find_first_of("$`") != std::string_view::npos)
+			return false;
+		const token_kind op = t.token_at(r.last_token - 1).kind;
+		switch (op) {
+			case token_kind::less:
+			case token_kind::dgreat:
+			case token_kind::clobber:
+				break;
+			case token_kind::great:
+				// noclobber's O_EXCL-then-stat dance stays where it has always run.
+				if (_state.opts().no_clobber)
+					return false;
+				break;
+			case token_kind::great_and:
+			case token_kind::less_and: {
+				// An fd duplicated onto itself.
+				const int fd = r.aux == 0xFFFFFFFFu ? default_fd_for(op)
+				                                    : static_cast<int>(r.aux);
+				char digits[12];
+				const int n = std::snprintf(digits, sizeof digits, "%d", fd);
+				if (target == std::string_view{digits, static_cast<size_t>(n)})
+					return false;
+				break;
+			}
+			// `<>` and anything this list does not name.
+			default:
+				return false;
+		}
+	}
+	return true;
+}
+
+tree_walking_executor::spawned
+tree_walking_executor::spawn_without_fork(arena_array<char*>& argv, const spawn_context& ctx,
+                                          const exec_plan& plan, const tree& t,
+                                          node_index command) {
+	++_spawned_without_fork;
+	// Applied here and put back below, exactly as for a builtin. The saved
+	// copies are F_DUPFD_CLOEXEC, so the command sees the redirected fds and
+	// none of the shell's spares - which is what the forked child, holding no
+	// spares at all, saw.
+	arena_array<saved_fd> saved{_pool, 4};
+	if (!apply_redirections(t, command, &saved)) {
+		restore_fds(saved);
+		return {.pid = 0, .status = kRedirectionError};
+	}
+
+	// WHAT `become_command` DOES TO THE CHILD'S SIGNALS, AS ATTRIBUTES.
+	//   - SIGDEF: the dispositions it sets to SIG_DFL - see command_defaults.
+	//     Everything else crosses exec as it would after a fork: an ignore
+	//     stays (a `&` job's SIGINT and SIGQUIT, an ignore inherited on entry,
+	//     a `trap ''`) and a handler becomes the default.
+	//   - SIGMASK: the shell's own mask, which is what a forked child inherits
+	//     and execs with, since nothing on the way to exec touches it.
+	//   - SETPGROUP: the group `place_in_group` would have made, and none inside
+	//     a `$( )`. The parent's half of that race is not needed: the group is
+	//     set before the spawn returns.
+	posix_spawnattr_t attr;
+	::posix_spawnattr_init(&attr);
+	short flags = POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK;
+	sigset_t defaults;
+	_state.signals().command_defaults(defaults);
+	::posix_spawnattr_setsigdefault(&attr, &defaults);
+	sigset_t mask;
+	(void)::sigprocmask(SIG_BLOCK, nullptr, &mask);
+	::posix_spawnattr_setsigmask(&attr, &mask);
+	if (_state.forms_process_groups()) {
+		::posix_spawnattr_setpgroup(&attr, ctx.group);
+		flags |= POSIX_SPAWN_SETPGROUP;
+	}
+	::posix_spawnattr_setflags(&attr, flags);
+
+	// The fork lane's search with `posix_spawn` as the attempt. Its exec failure
+	// comes back as the return value - there is no child to report it - and the
+	// search reads it from errno, as it reads execve's.
+	pid_t pid = 0;
+	auto start = [&](const char* file, char** args) {
+		const int rc = ::posix_spawn(&pid, file, nullptr, &attr, args, plan.envp);
+		if (rc == 0)
+			return true;
+		errno = rc;
+		return false;
+	};
+	const int failure =
+		search_and_run(start, argv.data(), plan.path, _state.own_path(), plan.remembered);
+	::posix_spawnattr_destroy(&attr);
+
+	// Reported with the redirections still in place, as the child reported it:
+	// `nosuch 2>/dev/null` says nothing in either lane.
+	spawned result{.pid = pid};
+	if (failure != 0)
+		result = {.pid = 0, .status = report_exec_failure(argv[0], failure)};
+	restore_fds(saved);
+	return result;
 }
 
 void tree_walking_executor::take_terminal_in_child(int tty_fd) noexcept {
@@ -3786,10 +3958,17 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	if (!cmd.standard_path && std::strchr(argv[0], '/') == nullptr &&
 	    !assigns_path(expanded))
 		(void)_state.commands().remember(argv[0], _state.search_path(), true);
-	const pid_t pid = spawn(argv, {.foreground = true}, &expanded, &t, n,
-	                        cmd.standard_path);
-	if (pid == -1)
+	const spawned child = spawn(argv, {.foreground = true}, &expanded, &t, n,
+	                            cmd.standard_path);
+	if (child.pid == -1)
 		return 1;
+	// The spawn lane's command that never ran: not found, not executable, or a
+	// redirection that failed. Reported already, with the status the fork
+	// lane's child would have exited with - and there is no terminal to take
+	// back, since the spawn lane is never taken with one.
+	if (child.pid == 0)
+		return child.status;
+	const pid_t pid = child.pid;
 
 	int wait_status = 0;
 	// WUNTRACED, AND WITHOUT IT THIS WAIT NEVER RETURNS (#161). #159 handed the

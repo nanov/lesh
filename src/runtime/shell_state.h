@@ -921,6 +921,14 @@ public:
 	void stop_forming_process_groups() noexcept { _forms_process_groups = false; }
 	[[nodiscard]] bool forms_process_groups() const noexcept { return _forms_process_groups; }
 
+	// Whether an external command that needs no terminal handoff may start with
+	// `posix_spawn` instead of fork and exec (#290). True unless the process was
+	// started with `LESH_SPAWN=fork`, which sends every command down the fork
+	// lane: the bisect switch, as `LESH_EXECUTION=inline` is for the fiber.
+	// Read once, in the constructor; a forked child inherits the answer.
+	void set_spawns_without_fork(bool v) noexcept { _spawns_without_fork = v; }
+	[[nodiscard]] bool spawns_without_fork() const noexcept { return _spawns_without_fork; }
+
 	// The keymap registry `bind` reaches, or null when there is no line editor
 	// (#118, #134). NON-OWNING and per-shell: the interactive wiring site owns
 	// the editing context and lends this view of it for the life of the session,
@@ -1229,6 +1237,8 @@ private:
 	int _tty_fd = -1;
 	// See stop_forming_process_groups. False only inside a command substitution.
 	bool _forms_process_groups = true;
+	// See spawns_without_fork.
+	bool _spawns_without_fork = true;
 	// Non-owning; see set_binding_console. Null in every non-interactive shell,
 	// which is what makes `bind` say "no line editor" rather than pretend.
 	binding_console* _binding_console = nullptr;

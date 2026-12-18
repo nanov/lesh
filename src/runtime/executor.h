@@ -162,6 +162,9 @@ public:
 	// return to.
 	void interrupt_at_prompt();
 
+	// How many commands started with `posix_spawn` rather than a fork (#290).
+	[[nodiscard]] uint64_t spawned_without_fork() const noexcept { return _spawned_without_fork; }
+
 private:
 	// Where a spawned process sends its output and takes its input, and which
 	// process group it joins.
@@ -494,12 +497,36 @@ private:
 	                                 arena_array<std::string_view>& expanded,
 	                                 arena_blocks& blocks);
 
-	// forks, execs, and returns the child's pid. Never returns in the child.
-	[[nodiscard]] pid_t spawn(arena_array<char*>& argv, const spawn_context& ctx,
-	                          const arena_array<std::string_view>* assignments = nullptr,
-	                          const syntax::tree* t = nullptr,
-	                          syntax::node_index command = 0,
-	                          bool standard_path = false);
+	// What `spawn` started. `pid` is the child to reap; -1 when no process
+	// could be made, already reported; and 0 when the command FAILED BEFORE IT
+	// RAN, in the spawn lane, where `status` is what the fork lane's child would
+	// have exited with - 127, 126, or a redirection's 2 - and the diagnostic is
+	// already written.
+	struct spawned {
+		pid_t pid = -1;
+		int status = 0;
+	};
+
+	// Starts an external command and returns its pid. Never returns in a forked
+	// child.
+	//
+	// TWO LANES (#290). The FORK lane forks, applies the redirections in the
+	// child and execs. The SPAWN lane is `posix_spawn` with the redirections
+	// applied in the shell around it, as a builtin's are - taken only where the
+	// two are provably the same process at exec; see `spawn_lane_fits`.
+	[[nodiscard]] spawned spawn(arena_array<char*>& argv, const spawn_context& ctx,
+	                            const arena_array<std::string_view>* assignments = nullptr,
+	                            const syntax::tree* t = nullptr,
+	                            syntax::node_index command = 0,
+	                            bool standard_path = false);
+
+	// Whether a command may take the spawn lane: `posix_spawn` with the
+	// redirections applied in this process gives the process the fork lane's
+	// child would have given at exec, bit for bit. See the definition for the
+	// cases that answer no, each of them a thing a forked child does that the
+	// spawn attributes cannot, or a thing this process must not do itself.
+	[[nodiscard]] bool spawn_lane_fits(const spawn_context& ctx, const syntax::tree& t,
+	                                   syntax::node_index command) const;
 
 	// THE CHILD'S OWN HANDOFF, and the one place in the runtime that is allowed to
 	// touch the terminal from a process that is not the shell (#158 decisions 1
@@ -680,6 +707,13 @@ private:
 	                                  const arena_array<std::string_view>* assignments,
 	                                  bool standard_path);
 
+	// The spawn lane: `posix_spawn` of the planned command, with the shell's
+	// redirections around it and the exec failures reported here, as the
+	// child's would have been.
+	[[nodiscard]] spawned spawn_without_fork(arena_array<char*>& argv, const spawn_context& ctx,
+	                                         const exec_plan& plan, const syntax::tree& t,
+	                                         syntax::node_index command);
+
 	// Applies a command's redirections and BECOMES it, with the environment and
 	// search `plan` already decided.
 	//
@@ -730,6 +764,9 @@ private:
 	// is ever read: it tells a command with no command name whether it performed a
 	// substitution whose status it must adopt (POSIX 2.9.1).
 	uint64_t _substitutions = 0;
+	// How many commands this executor started on the spawn lane (#290). For the
+	// tests that pin which lane a shape takes.
+	uint64_t _spawned_without_fork = 0;
 	// Set by `exit`, so the program loop stops rather than running the next command.
 	bool _exit_requested = false;
 	// See defer_exit_trap. False everywhere but an interactive session.

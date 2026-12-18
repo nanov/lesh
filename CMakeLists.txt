@@ -706,6 +706,7 @@ add_executable(lesh_tests
 	tests/unit/ui_reactor_fiber_tests.cpp
 	tests/unit/args_tests.cpp
 	tests/unit/executor_tests.cpp
+	tests/unit/spawn_tests.cpp
 	tests/unit/environment_tests.cpp
 	tests/unit/file_palette_tests.cpp
 	tests/unit/file_watch_tests.cpp
