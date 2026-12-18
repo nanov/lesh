@@ -2329,6 +2329,130 @@ tree_walking_executor::spawn(arena_array<char*>& argv, const spawn_context& ctx,
 	return {.pid = pid};
 }
 
+namespace {
+
+// A run of `[N]` groups after a parameter, each N a literal decimal. Anything
+// else between the brackets is arithmetic in zsh's reading (#283), and
+// arithmetic can assign: `$f[i++]`. Capped well under the sixteen groups
+// select_subscripts refuses as a fatal error.
+bool literal_subscripts(std::string_view text, size_t& i) noexcept {
+	for (int groups = 0; i < text.size() && text[i] == '['; ++groups) {
+		if (groups == 4)
+			return false;
+		const size_t start = ++i;
+		while (i < text.size() && i - start < 9 && text[i] >= '0' && text[i] <= '9')
+			++i;
+		if (i == start || i == text.size() || text[i] != ']')
+			return false;
+		++i;
+	}
+	return true;
+}
+
+// Whether expanding `text` in this process, rather than in a process forked
+// for it, changes nothing but the words it yields: it cannot assign, fail or
+// run anything (#291, #303). The one test for a `$( )` body's words and
+// assignments and for a redirection operand on the spawn lane.
+//
+// Text with neither `$` nor a backquote expands to itself, its quoting removed,
+// a leading tilde resolved and a pattern matched against the same directory
+// either way. Admitted besides: a read of a name, a positional or a special
+// parameter, `${#name}`, and the operators that only choose between values or
+// trim one - `:-`, `-`, `:+`, `+`, `#`, `##`, `%` and `%%`. Their word or
+// pattern is checked by this same scan, since every `$` in the text is. Refused:
+// `${x=v}` and `${x:=v}` assign; `${x?}` and `${x:?}` fail the shell that
+// expands them, which here is the parent and not a process that goes away; a
+// command substitution, a backquote and arithmetic run things; a subscript
+// that is not a literal integer is arithmetic (#283); every other operator is
+// unknown here; and every `$` under `set -u`, where an unset name is a
+// failure. `LINENO` is the one name whose value depends on which tree the
+// shell is in.
+//
+// Only the character after `${name` decides an operator, so the scan needs no
+// idea where a word ends. Conservative by construction: a `$` inside single
+// quotes or after a backslash is judged as if it expanded, which can only send
+// a command to the fork it would have taken anyway.
+bool expands_without_effects(std::string_view text, bool nounset) noexcept {
+	const auto is_valid_var_name_first_char = string_utils::is_valid_var_name_first_char;
+	const auto is_valid_var_name_non_first_char = string_utils::is_valid_var_name_non_first_char;
+	const auto at = [&](size_t k) { return static_cast<unsigned char>(text[k]); };
+	const auto take_name = [&](size_t& k) {
+		const size_t start = k;
+		while (k < text.size() && is_valid_var_name_non_first_char(at(k)))
+			++k;
+		return text.substr(start, k - start);
+	};
+	size_t i = 0;
+	while (i < text.size()) {
+		const char c = text[i++];
+		if (c == '`')
+			return false;
+		if (c != '$')
+			continue;
+		if (nounset || i == text.size())
+			return false;
+		const bool braced = text[i] == '{';
+		if (braced && ++i == text.size())
+			return false;
+		// `${#name}`: a length, and nothing may follow the name. `${#}` and
+		// `${#-...}` are the special parameter.
+		const bool length = braced && text[i] == '#' && i + 1 < text.size() &&
+		                    (is_valid_var_name_first_char(at(i + 1)) ||
+		                     (text[i + 1] >= '0' && text[i + 1] <= '9'));
+		if (length)
+			++i;
+		std::string_view name;
+		if (is_valid_var_name_first_char(at(i))) {
+			name = take_name(i);
+		} else if (text[i] >= '0' && text[i] <= '9') {
+			++i;
+			while (braced && i < text.size() && text[i] >= '0' && text[i] <= '9')
+				++i;
+		} else if (std::string_view{"?#@*!$-"}.find(text[i]) != std::string_view::npos) {
+			// zsh's unbraced `$#name` counts the name.
+			if (text[i++] == '#' && !braced && i < text.size() &&
+			    is_valid_var_name_first_char(at(i)))
+				name = take_name(i);
+		} else {
+			return false;
+		}
+		if (name == "LINENO" || !literal_subscripts(text, i))
+			return false;
+		if (!braced)
+			continue;
+		if (i == text.size())
+			return false;
+		if (text[i] == '}') {
+			++i;
+			continue;
+		}
+		if (length)
+			return false;
+		switch (text[i]) {
+			case ':':
+				if (i + 1 == text.size() || (text[i + 1] != '-' && text[i + 1] != '+'))
+					return false;
+				i += 2;
+				break;
+			case '-':
+			case '+':
+				++i;
+				break;
+			case '#':
+			case '%':
+				++i;
+				if (i < text.size() && text[i] == text[i - 1])
+					++i;
+				break;
+			default:
+				return false;
+		}
+	}
+	return true;
+}
+
+} // namespace
+
 bool tree_walking_executor::spawn_lane_fits(const spawn_context& ctx, const tree& t,
                                             node_index command) const {
 	if (!_state.spawns_without_fork())
@@ -2366,14 +2490,15 @@ bool tree_walking_executor::redirections_fit_spawn(const tree& t, node_index com
 			return false;
 		if (r.kind != node_kind::redirect)
 			continue;
-		// AN OPERAND THAT EXPANDS ANYTHING. Expanding in the child kept its
-		// effects there: `cmd >${x=f}` assigned x in a process that went away,
-		// `>$(...)` set `$?` there, and `set -u` on an unset name failed the
-		// child, not the script. Text with neither `$` nor a backquote expands
-		// to itself, its quoting removed and a leading tilde resolved, and has
-		// no effect to keep anywhere.
+		// AN OPERAND WITH AN EFFECT. Expanding in the child kept its effects
+		// there: `cmd >${x=f}` assigned x in a process that went away, `>$(...)`
+		// set `$?` there, and `set -u` on an unset name failed the child, not the
+		// script. `> "$out"` and `< ${f:-in}` have none (#303). The operand is
+		// one field either way - apply_redirection neither splits nor globs it -
+		// so an unquoted `$out` holding a space or a `*` names the file it names
+		// in both lanes, and an empty one fails the open in both.
 		const std::string_view target = t.text_of_token(t.token_at(r.last_token));
-		if (target.find_first_of("$`") != std::string_view::npos)
+		if (!expands_without_effects(target, _state.opts().error_on_unset))
 			return false;
 		const token_kind op = t.token_at(r.last_token - 1).kind;
 		switch (op) {
@@ -4382,66 +4507,6 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n) {
 	note_interrupt_after_handoff(pipefail ? rightmost_failure_wait : last_wait);
 	return pipefail ? rightmost_failure : last_status;
 }
-
-namespace {
-
-// Whether expanding `text` in the shell, rather than in the subshell a `$( )`
-// forks, changes nothing but the words it yields (#291).
-//
-// Text with neither `$` nor a backquote expands to itself, its quoting removed,
-// a leading tilde resolved and a pattern matched against the same directory
-// either way. Of the parameter expansions only the plain READ is admitted -
-// `$name`, `${name}`, a positional and a special parameter - because every
-// operator form can do something the subshell would have kept to itself:
-// `${x=v}` assigns, and `${x?}` fails the shell that expands it, which here is
-// the parent and not a subshell that goes away. A command substitution and
-// arithmetic are refused outright, and so is every `$` under `set -u`, where an
-// unset name is a failure. `LINENO` is the one name whose value depends on
-// which tree the shell is in.
-//
-// Conservative by construction: a `$` inside single quotes or after a
-// backslash is judged as if it expanded, which can only send a body to the
-// fork it would have taken anyway.
-bool expands_without_effects(std::string_view text, bool nounset) noexcept {
-	size_t i = 0;
-	while (i < text.size()) {
-		const char c = text[i++];
-		if (c == '`')
-			return false;
-		if (c != '$')
-			continue;
-		if (nounset || i == text.size())
-			return false;
-		const bool braced = text[i] == '{';
-		if (braced && ++i == text.size())
-			return false;
-		const auto first = static_cast<unsigned char>(text[i]);
-		if (string_utils::is_valid_var_name_first_char(first)) {
-			const size_t start = i;
-			while (i < text.size() && string_utils::is_valid_var_name_non_first_char(
-			                              static_cast<unsigned char>(text[i])))
-				++i;
-			if (text.substr(start, i - start) == "LINENO")
-				return false;
-		} else if (first >= '0' && first <= '9') {
-			++i;
-			while (braced && i < text.size() && text[i] >= '0' && text[i] <= '9')
-				++i;
-		} else if (std::string_view{"?#@*!$-"}.find(text[i]) != std::string_view::npos) {
-			++i;
-		} else {
-			return false;
-		}
-		if (braced) {
-			if (i == text.size() || text[i] != '}')
-				return false;
-			++i;
-		}
-	}
-	return true;
-}
-
-} // namespace
 
 // Reads a capture pipe to EOF. Before any wait: waiting first would deadlock the
 // moment the output exceeds the pipe buffer, the child blocked writing and the

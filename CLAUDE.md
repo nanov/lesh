@@ -151,8 +151,13 @@ report ever appears under a command, this variable is the first bisect.
 **`LESH_SPAWN=fork` puts every external command back on fork+exec** (#290).
 Unset, a simple command with no terminal to hand over starts with `posix_spawn`:
 a script, `lesh -c`, and the commands inside a `&` job or a `$( )`. A here-doc,
-an operand with `$` or a backquote, noclobber, `<>` and a self-dup keep the
-fork, and so do pipeline stages and every interactive foreground command.
+an operand whose expansion could assign, fail or run something, noclobber,
+`<>` and a self-dup keep the fork, and so do pipeline stages and every
+interactive foreground command. `expands_without_effects` is that test, for a
+redirection operand and for a `$( )` body's words alike (#303): reads and the
+`:-` `-` `:+` `+` `#` `##` `%` `%%` operators pass; `=`, `?`, `$( )`, a
+backquote, `$(( ))`, a non-literal subscript, `LINENO` and anything under
+`set -u` do not.
 `spawn_lane_fits` in `executor.cpp` is the list. Since #291 it also turns off
 the two no-fork `$( )` lanes: a body of one external command spawned straight
 onto the capture pipe (`capture_without_fork`), and a body of one pure builtin
