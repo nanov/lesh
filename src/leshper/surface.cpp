@@ -127,8 +127,10 @@ std::uint16_t surface::write(cluster_pool& pool, std::uint16_t row, std::uint16_
 
 	for (std::size_t i = 0; i < text.size();) {
 		// Printable ASCII on its own (#301): one column, its seeded id, and
-		// none of the questions below to ask.
-		if (is_lone_printable_ascii(text, i)) {
+		// none of the questions below to ask. The predicate is the
+		// substrate's (#305), so it is the one next_boundary and cluster_width
+		// short-circuit on.
+		if (grapheme::is_lone_printable_ascii(text, i)) {
 			if (col >= _columns)
 				break;  // clipped at the right edge, as below
 			cell& target = at(row, col);

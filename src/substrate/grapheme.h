@@ -362,6 +362,51 @@ private:
 // the decoder treats every stray byte as its own unit.
 // ---------------------------------------------------------------------------
 
+// True when the byte at `at` is printable ASCII (U+0020-U+007E) and a whole
+// cluster on its own: the next byte is ASCII too, or there is none. Such a
+// cluster is one column under every `width_policy` - no ASCII codepoint is
+// East_Asian_Width A, W or F, or Extended_Pictographic - and it is no line
+// break and no control. A non-ASCII byte after it may be a combining mark, a
+// ZWJ or a variation selector that joins it (U+0023 U+FE0F is a two-column
+// keycap), which is why that case takes the general path. Controls, tab and DEL
+// are not printable and take it too; their answer there is zero columns under
+// every policy. The one definition of the fast path: next_boundary,
+// cluster_width and string_width ask it, and so do leshper's layout walk and
+// `surface::write` (#301, #305).
+[[nodiscard]] constexpr bool is_lone_printable_ascii(std::string_view text,
+                                                     std::size_t at) noexcept {
+	const auto byte = static_cast<unsigned char>(text[at]);
+	return byte >= 0x20 && byte < 0x7F
+	       && (at + 1 == text.size() || static_cast<unsigned char>(text[at + 1]) < 0x80);
+}
+
+namespace detail {
+
+// next_boundary without its ASCII shortcut: the state machine from any
+// position. Out of line so the shortcut in front of it stays small enough to
+// inline into every caller's loop (#305); the property test compares the two.
+[[gnu::noinline]] constexpr std::size_t next_boundary_general(std::string_view text,
+                                                              std::size_t pos) {
+	if (pos >= text.size())
+		return text.size();
+
+	breaker state;
+	std::size_t i = pos;
+	decoded d = decode(text, i);
+	state.boundary_before(d.cp);          // GB1, consumed to prime the state
+	i += d.length;
+
+	while (i < text.size()) {
+		d = decode(text, i);
+		if (state.boundary_before(d.cp))
+			return i;
+		i += d.length;
+	}
+	return text.size();
+}
+
+} // namespace detail
+
 // Index of the first boundary after `pos`, or text.size(). O(cluster).
 constexpr std::size_t next_boundary(std::string_view text, std::size_t pos) {
 	if (pos >= text.size())
@@ -378,19 +423,7 @@ constexpr std::size_t next_boundary(std::string_view text, std::size_t pos) {
 		return text[pos] == '\r' && pos + 1 < text.size() && text[pos + 1] == '\n'
 			? pos + 2 : pos + 1;
 
-	breaker state;
-	std::size_t i = pos;
-	decoded d = decode(text, i);
-	state.boundary_before(d.cp);          // GB1, consumed to prime the state
-	i += d.length;
-
-	while (i < text.size()) {
-		d = decode(text, i);
-		if (state.boundary_before(d.cp))
-			return i;
-		i += d.length;
-	}
-	return text.size();
+	return detail::next_boundary_general(text, pos);
 }
 
 namespace detail {
@@ -530,10 +563,13 @@ constexpr width_class codepoint_width_class(char32_t cp) {
 	}
 }
 
-// Columns for one grapheme cluster. Given more than one cluster it measures the
-// first, which keeps a caller that mis-segmented from silently getting a sum.
-constexpr int cluster_width(std::string_view cluster,
-                            const width_policy& policy = default_width_policy) {
+namespace detail {
+
+// cluster_width without its printable-ASCII shortcut. Out of line for the same
+// reason as next_boundary_general, and compared with the shortcut by the same
+// property test.
+[[gnu::noinline]] constexpr int cluster_width_general(std::string_view cluster,
+                                                      const width_policy& policy) {
 	constexpr char32_t VS15 = 0xFE0E;   // text presentation
 	constexpr char32_t VS16 = 0xFE0F;   // emoji presentation
 
@@ -593,12 +629,28 @@ constexpr int cluster_width(std::string_view cluster,
 	return policy.resolve(codepoint_width_class(base));
 }
 
+} // namespace detail
+
+// Columns for one grapheme cluster. Given more than one cluster it measures the
+// first, which keeps a caller that mis-segmented from silently getting a sum.
+constexpr int cluster_width(std::string_view cluster,
+                            const width_policy& policy = default_width_policy) {
+	if (!cluster.empty() && is_lone_printable_ascii(cluster, 0))
+		return 1;
+	return detail::cluster_width_general(cluster, policy);
+}
+
 // Columns for a run of text, cluster by cluster. Two trie lookups per codepoint,
 // one pass, no allocation.
 constexpr int string_width(std::string_view text,
                            const width_policy& policy = default_width_policy) {
 	int total = 0;
 	for (std::size_t i = 0; i < text.size();) {
+		if (is_lone_printable_ascii(text, i)) {
+			++total;
+			++i;
+			continue;
+		}
 		const std::size_t next = next_boundary(text, i);
 		total += cluster_width(text.substr(i, next - i), policy);
 		i = next;

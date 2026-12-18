@@ -155,12 +155,12 @@ private:
 				at_offset(i, cursor_at);
 
 			// Printable ASCII on its own is one byte, one column and no line
-			// break, answered without the segmenter (#301); everything else
-			// asks it.
+			// break, answered without the segmenter (#301, by the substrate's
+			// predicate since #305); everything else asks it.
 			std::size_t end = i + 1;
 			bool ends_the_line = false;
 			int width = 1;
-			if (!is_lone_printable_ascii(text, i)) {
+			if (!grapheme::is_lone_printable_ascii(text, i)) {
 				end = grapheme::next_boundary(text, i);
 				const std::string_view cluster = text.substr(i, end - i);
 				ends_the_line = is_line_break(cluster);
