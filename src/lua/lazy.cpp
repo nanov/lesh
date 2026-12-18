@@ -322,19 +322,58 @@ void lazy::load(spec& s) {
 	if (s.at != spec::phase::waiting)
 		return;
 	s.at = spec::phase::loading;
-	// The events go first, whichever trigger fired: a module loads once.
 	lesh_shell* const shell = shell_handle(_owner);
-	for (const std::unique_ptr<event_trigger>& e : s.events)
-		if (e->subscribed) {
-			(void)lesh_hook_remove(shell, e->id);
-			e->subscribed = false;
-		}
+	lesh_registry* const registry = _tasks.registry();
 	if (_lane == nullptr) {
 		_lane = lua_newthread(_L);
 		_lane_ref = luaL_ref(_L, LUA_REGISTRYINDEX);
 	}
 	lua_State* const L = _lane;
 	const int base = lua_gettop(L);
+	// A LOAD INSIDE A RELOAD (#315, #312) - a trigger `lesh.cmd` fired - is the
+	// reload's to keep or undo: the module's writes are journalled as any
+	// config's, and a rollback puts the spec back to waiting with every
+	// placeholder armed again, and `package.loaded` without the module, so
+	// its next trigger loads it for real. This undo is older than everything
+	// the load writes, so it runs last.
+	journal* const j = _tasks.reload_journal();
+	if (j != nullptr) {
+		lua_getfield(L, LUA_REGISTRYINDEX, "_LOADED");
+		lua_getfield(L, -1, s.module.c_str());
+		const bool was_loaded = !lua_isnil(L, -1);
+		lua_settop(L, base);
+		j->undo([this, at = &s, was_loaded] {
+			at->at = spec::phase::waiting;
+			for (const std::unique_ptr<key_trigger>& k : at->keys) {
+				k->bound = true;
+				k->restored = false;
+			}
+			for (const std::unique_ptr<command_trigger>& c : at->commands)
+				c->registered = true;
+			if (was_loaded || _lane == nullptr)
+				return;
+			lua_getfield(_lane, LUA_REGISTRYINDEX, "_LOADED");
+			lua_pushnil(_lane);
+			lua_setfield(_lane, -2, at->module.c_str());
+			lua_pop(_lane, 1);
+		});
+	}
+	// The events go first, whichever trigger fired: a module loads once. In
+	// a reload, only once it commits; until then a waiting spec is all a
+	// subscription checks, and a rollback keeps them.
+	for (const std::unique_ptr<event_trigger>& e : s.events) {
+		if (!e->subscribed)
+			continue;
+		const auto unsubscribe = [shell, at = e.get()] {
+			if (at->subscribed)
+				(void)lesh_hook_remove(shell, at->id);
+			at->subscribed = false;
+		};
+		if (j != nullptr)
+			j->done(unsubscribe);
+		else
+			unsubscribe();
+	}
 	// A LAZY LOAD IS CONFIG TIME: the module may call what init.lua may. It is
 	// not init.lua's load, though, so its timers are not that load's (#277):
 	// a reload does not run the module again to start them again.
@@ -361,6 +400,16 @@ void lazy::load(spec& s) {
 	}
 	lua_settop(L, base);
 	s.at = ok ? spec::phase::loaded : spec::phase::failed;
+	// What `settle` is about to write, journalled first: the placeholders
+	// it unbinds and unregisters come back on a rollback.
+	if (j != nullptr) {
+		for (const std::unique_ptr<key_trigger>& k : s.keys)
+			if (k->bound)
+				remember_key(*j, registry, k->map, k->codes.data(), k->codes.size());
+		for (const std::unique_ptr<command_trigger>& c : s.commands)
+			if (c->registered)
+				remember_builtin(*j, shell, c->name);
+	}
 	settle(s);
 }
 

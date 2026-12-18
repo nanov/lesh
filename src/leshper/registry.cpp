@@ -704,6 +704,25 @@ int32_t lesh_reactor_register(lesh_registry* registry, const char* name,
 	return LESH_OK;
 }
 
+int32_t lesh_reactor_priority(lesh_registry* registry, const char* name, uint64_t* out) {
+	if (registry == nullptr || name == nullptr || out == nullptr)
+		return LESH_ERR_INVAL;
+	const auto found = registry->reactors.find(std::string_view{name});
+	if (found == registry->reactors.end())
+		return LESH_ERR_NOTFOUND;
+	*out = found->second.priority;
+	return LESH_OK;
+}
+
+int32_t lesh_reactor_restore(lesh_registry* registry, const char* name, uint32_t event_mask,
+                             lesh_reactor_fn fn, void* userdata, uint64_t priority) {
+	const int32_t rc = lesh_reactor_register(registry, name, event_mask, fn, userdata);
+	if (rc != LESH_OK || priority == 0 || priority > registry->reactor_registrations)
+		return rc;
+	registry->reactors.find(std::string_view{name})->second.priority = priority;
+	return LESH_OK;
+}
+
 int32_t lesh_reactor_unregister(lesh_registry* registry, const char* name) {
 	if (registry == nullptr || name == nullptr)
 		return LESH_ERR_INVAL;

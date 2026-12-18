@@ -89,9 +89,12 @@ public:
 	// removed, so a rollback can put it back with its id. `replace_by_origin`,
 	// on a commit, removes each hook from before the mark that has a newer
 	// one of the same event and file:line - the same line run again.
-	void begin_reload() noexcept { _reload_mark = _hooks.size(); }
+	void begin_reload() noexcept { _reload_mark = _next_seq; }
 	void replace_by_origin();
-	void replace_by_origin_cancel() noexcept { _reload_mark = 0; }
+	void replace_by_origin_cancel() {
+		_reload_mark = 0;
+		compact_hooks();
+	}
 
 	// `lesh.prompt.set`'s layout block and the char slots' text (#284): reused
 	// by every set, grown only past their high-water marks.
@@ -112,7 +115,7 @@ public:
 	// delivered to the live hooks for it that subscribed after `mark` - the
 	// ones a module subscribed while the event that loaded it was being
 	// dispatched, which the shell calls only from the next event.
-	[[nodiscard]] std::size_t hook_mark() const noexcept { return _hooks.size(); }
+	[[nodiscard]] std::size_t hook_mark() const noexcept { return _next_seq; }
 	void deliver_since(std::size_t mark, const lesh_hook_event& event);
 	// Whether a Lua builtin of that name is registered.
 	[[nodiscard]] bool has_builtin(std::string_view name) const noexcept;
@@ -134,6 +137,8 @@ public:
 	[[nodiscard]] std::uint64_t hook_errors(std::uint64_t id) const noexcept;
 	[[nodiscard]] std::uint64_t module_errors(std::string_view name) const noexcept;
 	[[nodiscard]] std::size_t reports() const noexcept { return _reports; }
+	// The hook records kept, live or not yet compacted away (#315).
+	[[nodiscard]] std::size_t hook_records() const noexcept { return _hooks.size(); }
 
 	struct hook_record;
 	struct builtin_record;
@@ -146,6 +151,7 @@ private:
 
 	void report(std::string_view message);
 	[[nodiscard]] journal* reload_journal() const noexcept;
+	void compact_hooks();
 	void report_once(bool& reported, std::uint64_t& errors, lua_State* L);
 	void push_argv(char** argv);
 
@@ -162,6 +168,10 @@ private:
 	jobs* _jobs = nullptr;
 	key_bindings* _tasks = nullptr;
 	std::size_t _reload_mark = 0;
+	// The next hook record's `seq`, and how deep handlers are running: no
+	// record is erased while one is (#315).
+	std::size_t _next_seq = 0;
+	std::uint32_t _dispatching = 0;
 	const prompt_abi* _prompt = nullptr;
 	lesh_registry* _registry = nullptr;
 	std::vector<std::unique_ptr<hook_record>> _hooks;

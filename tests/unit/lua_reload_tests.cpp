@@ -3,6 +3,7 @@
 #include "leshper/registry.h"
 #include "leshper/state.h"
 #include "lua/callbacks.h"
+#include "lua/key_bindings.h"
 #include "lua/lazy.h"
 #include "lua/locations.h"
 #include "lua/runtime.h"
@@ -18,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -124,6 +126,23 @@ protected:
 		if (!run(code))
 			return "<error: " + lua.last_error() + ">";
 		return var("EVAL_RESULT");
+	}
+	// What the loop does at the prompt: wake the waits that are over, then
+	// one resume per woken task.
+	std::size_t settle() {
+		const std::size_t woken = lua.bindings()->wake(std::chrono::steady_clock::now());
+		for (std::size_t i = 0; i < woken; ++i)
+			(void)context_of(s).loop().invoke(s, lesh::lua::kResumeAction, {});
+		return woken;
+	}
+	// The Lua registry's entries: every reference lesh holds.
+	[[nodiscard]] std::string registry_entries() {
+		return eval("(function() local n = 0 for _ in pairs(debug.getregistry()) do n = n + 1 end"
+		            " return n end)()");
+	}
+	void module(std::string_view name, std::string_view code) {
+		std::filesystem::create_directories(dir.file("config/lesh/lua"));
+		std::ofstream{dir.file("config/lesh/lua/" + std::string{name} + ".lua")} << code;
 	}
 	[[nodiscard]] std::size_t lua_key_actions() {
 		std::size_t n = 0;
@@ -443,6 +462,215 @@ TEST_F(LuaReload, TheBuiltinsExitStatuses) {
 
 TEST_F(LuaReload, TheBuiltinWithNoSessionConfigIsTwo) {
 	EXPECT_EQ(executor.run_input("leshper lua reload 2>/dev/null"), 2);
+}
+
+// --- #315: timers across reloads -----------------------------------------------------
+
+TEST_F(LuaReload, ARequiredModulesTimerSurvivesAReload) {
+	module("clock", "CLOCK = lesh.timer(1000, function() end)");
+	start("require('clock')");
+	ASSERT_EQ(lua.shell_timers()->live(), 1u);
+	ASSERT_EQ(reload("require('clock') "), 0) << error;
+	EXPECT_EQ(lua.shell_timers()->live(), 1u) << "require is cached: nothing would start it again";
+	EXPECT_EQ(eval("lesh.api.timer_stop(CLOCK.id) and 'live'"), "live");
+}
+
+TEST_F(LuaReload, AModuleRunAgainReplacesItsTimerRatherThanDoublingIt) {
+	module("clock", "CLOCK = lesh.timer(1000, function() end)");
+	start("require('clock')");
+	ASSERT_EQ(reload("package.loaded.clock = nil\nrequire('clock')"), 0) << error;
+	EXPECT_EQ(lua.shell_timers()->live(), 1u);
+	// And a timer a module's function starts each time init.lua calls it.
+	module("ticker", "return { start = function() return lesh.timer(1000, function() end) end }");
+	ASSERT_EQ(reload("require('ticker').start()"), 0) << error;
+	ASSERT_EQ(reload("require('ticker').start() "), 0) << error;
+	EXPECT_EQ(lua.shell_timers()->live(), 2u) << "clock's, and one ticker";
+}
+
+TEST_F(LuaReload, AnInitTimerWhoseLineMovedIsStillReplaced) {
+	start("T = lesh.timer(1000, function() end)");
+	ASSERT_EQ(reload("-- a comment above it now\nT = lesh.timer(1000, function() end)"), 0) << error;
+	EXPECT_EQ(lua.shell_timers()->live(), 1u);
+	ASSERT_EQ(reload("-- and no timer at all"), 0) << error;
+	EXPECT_EQ(lua.shell_timers()->live(), 0u) << "init.lua ran again and started none";
+}
+
+TEST_F(LuaReload, AStaleTimerIdStopsNothing) {
+	start("T = lesh.timer(1000, function() end)");
+	ASSERT_EQ(reload("U = lesh.timer(500, function() end)"), 0) << error;
+	// U took the next slot while T still ran; V takes T's, freed by the commit.
+	ASSERT_EQ(reload("V = lesh.timer(500, function() end) "), 0) << error;
+	ASSERT_EQ(lua.shell_timers()->live(), 1u);
+	EXPECT_NE(eval("T.id"), eval("V.id")) << "the slot is reused, the id is not";
+	EXPECT_EQ(eval("lesh.api.timer_stop(T.id) and 'stopped'"), "nil");
+	EXPECT_TRUE(run("T:stop(); T:stop()")) << lua.last_error();
+	EXPECT_EQ(lua.shell_timers()->live(), 1u) << "V is still armed";
+	EXPECT_TRUE(run("V:stop(); V:stop()")) << lua.last_error();
+	EXPECT_EQ(lua.shell_timers()->live(), 0u);
+}
+
+TEST_F(LuaReload, ATimerStoppedByAFailedReloadKeepsItsId) {
+	start("T = lesh.timer(1000, function() end)");
+	EXPECT_EQ(reload("T:stop()\nlesh.timer(10, function() end)\nerror('no')"), 2);
+	EXPECT_EQ(lua.shell_timers()->live(), 1u);
+	EXPECT_EQ(eval("lesh.api.timer_stop(T.id) and 'live'"), "live");
+}
+
+// --- #315: tasks -------------------------------------------------------------------
+
+TEST_F(LuaReload, ATaskThatRaisesMidPromptBuildDoesNotPinTheScratchStack) {
+	start("lesh.prompt.set('{path} > ')");
+	::testing::internal::CaptureStderr();
+	ASSERT_TRUE(run("lesh.async(function() local x = lesh.prompt.literal('x'); error('mid build') end)"))
+		<< lua.last_error();
+	(void)::testing::internal::GetCapturedStderr();
+	EXPECT_EQ(reload("lesh.prompt.set(lesh.prompt(lesh.prompt.literal('y'), ' $ '))"), 0) << error;
+}
+
+TEST_F(LuaReload, AWaitThatCannotYieldLeavesTheTaskRunning) {
+	ASSERT_TRUE(run("lesh.async(function()\n"
+	                "  local ok = pcall(table.sort, { 3, 1, 2 }, function(a, b)\n"
+	                "    lesh.sleep(0); return a < b end)\n"
+	                "  SORT_OK = tostring(ok)\n"
+	                "  lesh.sleep(0)\n"
+	                "  AFTER = 'slept'\n"
+	                "end)"))
+		<< lua.last_error();
+	EXPECT_EQ(eval("SORT_OK"), "false");
+	EXPECT_EQ(settle(), 1u);
+	EXPECT_EQ(eval("AFTER"), "slept");
+}
+
+// --- #315: bounded growth -------------------------------------------------------------
+
+TEST_F(LuaReload, NReloadsKeepOneRecordPerActionAndLetTheOldFunctionsGo) {
+	const std::string config = "WEAK = WEAK or setmetatable({}, { __mode = 'k' })\n"
+	                           "local f = function() end\n"
+	                           "WEAK[f] = true\n"
+	                           "lesh.action{ name = 'greet', run = f }\n"
+	                           "local g = function() end\n"
+	                           "WEAK[g] = true\n"
+	                           "lesh.keymap.set('emacs', 'ctrl+g', g)\n"
+	                           "lesh.on('precmd', function() end)\n";
+	start(config);
+	std::string entries;
+	for (int i = 1; i < 30; ++i) {
+		ASSERT_EQ(reload(config + std::string(static_cast<std::size_t>(i), ' ')), 0) << error;
+		// What a reload makes once is made by the first few.
+		if (i == 3)
+			entries = registry_entries();
+	}
+	EXPECT_EQ(eval("(function() collectgarbage('collect'); collectgarbage('collect')\n"
+	               " local n = 0 for _ in pairs(WEAK) do n = n + 1 end return n end)()"),
+	          "4")
+		<< "the last load's two functions, and the first load's two, which the "
+		   "registry's `.greet` and `.lua_key_1` originals run";
+	// Per name: the original, the registered one, and one retired for the
+	// next reload to reuse.
+	EXPECT_LE(lua.bindings()->action_records(), 6u);
+	EXPECT_EQ(lua_key_actions(), 1u);
+	EXPECT_LE(lua.shell_callbacks()->hook_records(), 2u);
+	EXPECT_EQ(registry_entries(), entries);
+}
+
+TEST_F(LuaReload, NFailedReloadsLeaveNoRecordsBehind) {
+	start("lesh.action{ name = 'greet', run = function() end }");
+	std::string entries;
+	for (int i = 0; i < 20; ++i) {
+		ASSERT_EQ(reload("lesh.action{ name = 'greet', run = function() end }\n"
+		                 "lesh.action{ name = 'fresh_one', run = function() end }\n"
+		                 "lesh.on('precmd', function() end)\n"
+		                 "error('no')" + std::string(static_cast<std::size_t>(i), ' ')),
+		          2);
+		if (i == 2)
+			entries = registry_entries();
+	}
+	EXPECT_LE(lua.bindings()->action_records(), 3u) << "greet's, and two retired ones reused";
+	EXPECT_EQ(lua.shell_callbacks()->hook_records(), 0u);
+	EXPECT_EQ(registry_entries(), entries);
+}
+
+TEST_F(LuaReload, NOneShotHooksKeepTheHookTableBounded) {
+	start("COUNT = 0");
+	for (int i = 0; i < 200; ++i) {
+		ASSERT_TRUE(run("local h; h = lesh.on('precmd', function() COUNT = COUNT + 1; h:off() end)"))
+			<< lua.last_error();
+		fire_precmd();
+	}
+	EXPECT_EQ(eval("COUNT"), "200");
+	EXPECT_EQ(eval("#lesh.hooks.list()"), "0");
+	EXPECT_LE(lua.shell_callbacks()->hook_records(), 1u);
+}
+
+TEST_F(LuaReload, AHookThatTakesItselfOffAndAddsAnotherStaysBounded) {
+	// Every add happens inside a dispatch: the table is compacted when the
+	// dispatch is over, not only on an add outside one.
+	start("COUNT = 0\n"
+	      "local function again() local h; h = lesh.on('precmd', function()\n"
+	      "  COUNT = COUNT + 1; h:off(); again() end) end\n"
+	      "again()\n");
+	for (int i = 0; i < 200; ++i)
+		fire_precmd();
+	EXPECT_EQ(eval("COUNT"), "200");
+	EXPECT_LE(lua.shell_callbacks()->hook_records(), 2u);
+}
+
+// --- #315 / #312: a lazy load inside a reload that fails ---------------------------------
+
+TEST_F(LuaReload, ALazyLoadInAFailedReloadIsRolledBackToWaiting) {
+	module("later", "LATER_LOADS = (LATER_LOADS or 0) + 1\n"
+	                "lesh.var.LATER = 'yes'\n"
+	                "lesh.builtin('later_cmd', function() LATER_RAN = (LATER_RAN or 0) + 1 end)\n");
+	const std::string config = "lesh.lazy{ module = 'later', commands = { 'later_cmd', 'later_too' },"
+	                           " keys = { 'ctrl+g' }, events = { 'precmd' } }\n";
+	start(config);
+	ASSERT_EQ(lua.lazy_modules()->loaded(), 0u);
+	EXPECT_EQ(reload(config + "lesh.cmd('later_cmd')\nerror('late')"), 2);
+	EXPECT_EQ(var("LATER"), "<unset>") << "the module's writes are undone";
+	EXPECT_EQ(lua.lazy_modules()->loaded(), 0u) << "and so is its load";
+	EXPECT_EQ(eval("package.loaded.later"), "nil");
+	EXPECT_EQ(key("emacs", kCtrlG).rfind("lazy_key_", 0), 0u) << key("emacs", kCtrlG);
+	// Every trigger waits again: a command loads it, for real this time.
+	EXPECT_EQ(executor.run_input("later_too 2>/dev/null; later_cmd"), 0);
+	EXPECT_EQ(var("LATER"), "yes");
+	EXPECT_EQ(eval("LATER_LOADS"), "2");
+	EXPECT_EQ(lua.lazy_modules()->loaded(), 1u);
+}
+
+TEST_F(LuaReload, ALazyEventTriggerWaitsAgainAfterAFailedReload) {
+	module("later", "lesh.var.LATER = 'yes'");
+	const std::string config =
+		"lesh.lazy{ module = 'later', commands = { 'later_cmd' }, events = { 'precmd' } }\n";
+	start(config);
+	EXPECT_EQ(reload(config + "lesh.cmd('later_cmd 2>/dev/null')\nerror('late')"), 2);
+	EXPECT_EQ(var("LATER"), "<unset>");
+	fire_precmd();
+	EXPECT_EQ(var("LATER"), "yes") << "the event subscription is back";
+}
+
+// --- #312: what a rollback puts back -----------------------------------------------------
+
+TEST_F(LuaReload, ARolledBackArrayComesBackAsAnArray) {
+	ASSERT_EQ(executor.run_input("arr=(a 'b c' d)"), 0);
+	start("lesh.var.N = '1'");
+	EXPECT_EQ(reload("lesh.var.arr = 'scalar'\nlesh.env{ arr = 'exported' }\nerror('no')"), 2);
+	EXPECT_TRUE(shell.is_array("arr"));
+	EXPECT_EQ(shell.array_length("arr"), 3u);
+	EXPECT_EQ(executor.run_input("[ \"${arr[2]}\" = 'b c' ]"), 0);
+	EXPECT_FALSE(exported("arr"));
+}
+
+TEST_F(LuaReload, ARolledBackReactorKeepsItsPriority) {
+	start("lesh.reactor{ name = 'mine', events = { 'buffer_changed' }, run = function() end }\n"
+	      "lesh.reactor{ name = 'other', events = { 'buffer_changed' }, run = function() end }\n");
+	const auto mine = registry().reactors.at("mine").priority;
+	const auto other = registry().reactors.at("other").priority;
+	ASSERT_LT(mine, other);
+	EXPECT_EQ(reload("lesh.reactor{ name = 'mine', events = { 'cursor_moved' }, run = function() end }\n"
+	                 "error('late')\n"),
+	          2);
+	EXPECT_EQ(registry().reactors.at("mine").priority, mine);
+	EXPECT_EQ(registry().reactors.at("other").priority, other);
 }
 
 } // namespace

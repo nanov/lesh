@@ -26,10 +26,11 @@
 // the new one does not; that stays until a restart, as when Neovim re-sources
 // its init.lua. Three kinds are matched across loads so a reload does not
 // double them (the orchestrator's rules, #277): a hook is replaced by one from
-// the same file:line and event; a reactor or an action by its name; and the
-// timers the previous load started outside any task are stopped, since the new
-// file starts the ones it wants. Jobs are left alone (#261: a config-time job
-// belongs to the session).
+// the same file:line and event; a reactor or an action by its name; and a
+// timer the previous load started outside any task is stopped when the new
+// load started one from the same file - init.lua's always, since it ran again
+// (#315, timers.h). Jobs are left alone (#261: a config-time job belongs to
+// the session).
 //
 // Config time only. Undo and done steps are called from C and never raise.
 

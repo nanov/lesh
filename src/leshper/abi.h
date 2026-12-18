@@ -399,6 +399,17 @@ int32_t lesh_reactor_unregister(lesh_registry* registry, const char* name);
 int32_t lesh_reactor_lookup(lesh_registry* registry, const char* name, lesh_reactor_fn* fn_out,
                             void** userdata_out, uint32_t* event_mask_out);
 
+/* A reactor's registration order (#312), which decides whose overlay wins: the
+ * n-th registration is n. LESH_ERR_NOTFOUND when no reactor has the name. */
+int32_t lesh_reactor_priority(lesh_registry* registry, const char* name, uint64_t* out);
+
+/* Registers as lesh_reactor_register does, but at `priority` - one that
+ * lesh_reactor_priority read - rather than as the newest: a reload's rollback
+ * putting a reactor back where it was (#312). A `priority` of 0, or one no
+ * registration has had yet, registers as the newest. */
+int32_t lesh_reactor_restore(lesh_registry* registry, const char* name, uint32_t event_mask,
+                             lesh_reactor_fn fn, void* userdata, uint64_t priority);
+
 /* --- The request token ---------------------------------------------------- */
 
 int32_t lesh_request_buffer_length(const lesh_request* request, size_t* out);

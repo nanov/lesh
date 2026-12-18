@@ -49,8 +49,11 @@ public:
 	timers& operator=(const timers&) = delete;
 
 	// `lesh.api.timer_start(ms, fn, file, line)`: arms a timer for the function
-	// at `fn_index`. The timer's id (its record's index plus one) or 0 with
-	// `why` set: no line editor, or the cap.
+	// at `fn_index`. The timer's id or 0 with `why` set: no line editor, or the
+	// cap. An id is the record's index in its low 8 bits and the record's
+	// generation above them, as a job handle names its record and generation
+	// (#315): once the timer is stopped, its id names nothing, whatever the
+	// record arms next.
 	std::uint32_t start(lua_State* L, std::uint64_t interval_ms, int fn_index,
 	                    std::string_view file, std::uint32_t line, const char*& why);
 	// `handle:stop()`. False when it is not live - stopping twice is a no-op.
@@ -59,14 +62,21 @@ public:
 	[[nodiscard]] std::size_t live() const noexcept { return _live; }
 
 	// A SUCCESSFUL RELOAD (#277) stops the timers an earlier config load
-	// started outside any task - the new file starts the ones it wants - and
-	// leaves the rest: a timer a task, a hook or a key started, and the ones
-	// the load tagged `keep` started. Answers how many it stopped.
-	std::size_t stop_config_timers(std::uint32_t keep);
+	// started outside any task that the new load started again - and leaves
+	// the rest: a timer a task, a hook or a key started, and the ones the load
+	// tagged `keep` started. "Started again" is matched by the file the timer
+	// was started from (#315): every timer from `chunk`, init.lua's own, which
+	// the reload ran again; a timer from any other file only when the new load
+	// started one from that file too. A module `require` caches runs once, so
+	// its timers stay. Answers how many it stopped.
+	std::size_t stop_config_timers(std::uint32_t keep, std::string_view chunk);
 
 	struct record;
 
 private:
+	static std::uint32_t id_of(const record& r) noexcept;
+	// The armed record `id` names, or null: stopped, or a stale generation.
+	[[nodiscard]] record* live_record(std::uint32_t id) const noexcept;
 	static std::int32_t fire(lesh_editor* editor, const lesh_invocation* how, void* record);
 
 	lua_State* _L;

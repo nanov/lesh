@@ -159,7 +159,7 @@ public:
 	// the `lua_key_<n>` a function bound at `file:line` for `label` was given
 	// that this reload has not registered again: the name the same statement's
 	// new function reuses. Empty when there is none.
-	void begin_reload() noexcept { _reload_action_mark = _actions.size(); }
+	void begin_reload() noexcept { ++_reload_serial; }
 	[[nodiscard]] std::string_view prior_function_action(std::string_view file, std::uint32_t line,
 	                                                     std::string_view label) const;
 
@@ -239,6 +239,8 @@ public:
 
 	// How many times a warning was printed, for tests.
 	[[nodiscard]] std::size_t warnings() const noexcept { return _warnings; }
+	// The Lua action records kept (#315), for tests.
+	[[nodiscard]] std::size_t action_records() const noexcept { return _actions.size(); }
 
 	// The process-wide count of Lua allocations, for the allocation tests:
 	// every allocation the Lua heap made, so "lesh's side" is the rest.
@@ -251,6 +253,10 @@ private:
 	static std::int32_t run_action(lesh_editor* editor, const lesh_invocation* how, void* record);
 	static std::int32_t resume_action(lesh_editor* editor, const lesh_invocation* how, void* self);
 
+	static void raise_unless_yieldable(lua_State* L);
+	// The record `name` is registered to, when it is one of this object's.
+	[[nodiscard]] action_record* registered_record(const std::string& name) const;
+	void retire(action_record& record);
 	slot& idle_slot();
 	std::int32_t drive(slot& s, lesh_editor* editor, int nargs);
 	void push_view(slot& s);
@@ -280,7 +286,7 @@ private:
 	std::uint32_t _config_depth = 0;
 	check_counts* _check = nullptr;
 	journal* _journal = nullptr;
-	std::size_t _reload_action_mark = 0;
+	std::uint32_t _reload_serial = 0;
 	std::uint32_t _config_load = 0;
 };
 
