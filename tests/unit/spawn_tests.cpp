@@ -140,6 +140,47 @@ TEST_F(ExecutorSpawnLane, AnExpandingOperandForksAndKeepsItsEffectsThere) {
 	EXPECT_EQ(spawned("/usr/bin/true >" + scratch.dir() + "/`echo h`"), 0u);
 }
 
+// #303: an operand whose expansion cannot assign, fail or run anything is
+// expanded by the shell, around the spawn, as it is around a builtin.
+TEST_F(ExecutorSpawnLane, AnOperandWithoutEffectsSpawns) {
+	const std::string d = scratch.dir();
+	EXPECT_EQ(spawned("out='" + d + "/a b'; /bin/echo q >\"$out\"; /bin/cat <$out >/dev/null"), 2u);
+	EXPECT_EQ(spawned("o=" + d + "/o; /usr/bin/true >${o} 2>${o}e <${o:-x} >>${u-$o}"), 1u);
+	EXPECT_EQ(spawned("/usr/bin/true >${u:+x}" + d + "/p 3>" + d + "/${#HOME}"), 1u);
+	EXPECT_EQ(spawned("o=" + d + "/q.txt; /usr/bin/true >${o%.*} 3>${o%%.txt}r "
+	                  "4>${o%/*}/s${o##*/} 5>/${o#/}x 6>${u:-${o}}"),
+	          1u);
+	EXPECT_EQ(spawned("/usr/bin/true >" + d + "/$1$#$?"), 1u);
+	// Unset: an empty pathname, refused by the open the shell makes.
+	EXPECT_EQ(spawned("/usr/bin/true 2>/dev/null >$no_such_var"), 1u);
+	EXPECT_EQ(last_status, 2);
+}
+
+TEST_F(ExecutorSpawnLane, AnOperandWithAnEffectStillForks) {
+	const std::string d = scratch.dir();
+	EXPECT_EQ(spawned("/usr/bin/true 2>/dev/null >" + d + "/${x:=f}"), 0u);
+	EXPECT_EQ(value_of("x"), "<unset>");
+	EXPECT_EQ(spawned("/usr/bin/true 2>/dev/null >" + d + "/${x?}"), 0u);
+	EXPECT_EQ(spawned("/usr/bin/true 2>/dev/null >" + d + "/${x:?}"), 0u);
+	EXPECT_EQ(spawned("/usr/bin/true 2>/dev/null >" + d + "/${u:-$(echo g)}"), 0u);
+	EXPECT_EQ(spawned("/usr/bin/true 2>/dev/null >" + d + "/$((1))"), 0u);
+	EXPECT_EQ(spawned("/usr/bin/true 2>/dev/null >" + d + "/$LINENO"), 0u);
+	EXPECT_EQ(spawned("/usr/bin/true 2>/dev/null >" + d + "/${HOME/x/y}"), 0u);
+	EXPECT_EQ(spawned("/usr/bin/true 2>/dev/null >" + d + "/${HOME:1}"), 0u);
+	EXPECT_EQ(spawned("/usr/bin/true 2>/dev/null >" + d + "/${#HOME:-x}"), 0u);
+	EXPECT_EQ(spawned("set -u; /usr/bin/true 2>/dev/null >" + d + "/$HOME; set +u"), 0u);
+}
+
+TEST_F(ExecutorSpawnLane, OnlyALiteralSubscriptSpawns) {
+	// A subscript is arithmetic under `set -o zsh` (#283), and arithmetic assigns.
+	const std::string d = scratch.dir();
+	EXPECT_EQ(spawned("set -o zsh; f=(a b); i=1; /usr/bin/true >" + d + "/$f[i++]"), 0u);
+	EXPECT_EQ(value_of("i"), "1");
+	EXPECT_EQ(spawned("/usr/bin/true >" + d + "/${f[i]}"), 0u);
+	EXPECT_EQ(spawned("/usr/bin/true >" + d + "/$f[1,2]"), 0u);
+	EXPECT_EQ(spawned("/usr/bin/true >" + d + "/$f[1] 3>" + d + "/${f[2]}"), 1u);
+}
+
 TEST_F(ExecutorSpawnLane, NoclobberReadWriteAndSelfDupFork) {
 	EXPECT_EQ(spawned("set -C; /usr/bin/true >" + scratch.file("c")), 0u);
 	EXPECT_EQ(spawned("set +C; /usr/bin/true <>" + scratch.file("rw")), 0u);
@@ -393,7 +434,6 @@ TEST_F(ExecutorSpawnLane, ACaptureTheSubshellCouldBeToldApartFromForks) {
 	EXPECT_EQ(spawned("x=$(/bin/echo $(/usr/bin/true))"), 0u);
 	EXPECT_EQ(spawned("x=$(/bin/echo `/usr/bin/true`)"), 0u);
 	EXPECT_EQ(spawned("x=$(/bin/echo $((1+1)))"), 0u);
-	EXPECT_EQ(spawned("x=$(/bin/echo ${#HOME})"), 0u);
 	EXPECT_EQ(spawned("x=$(/bin/echo $LINENO)"), 0u);
 	EXPECT_EQ(spawned("set -u; x=$(/bin/echo $HOME); set +u"), 0u);
 	// A function, a here-document, `set -x`, an unsuitable redirection, a
@@ -406,6 +446,37 @@ TEST_F(ExecutorSpawnLane, ACaptureTheSubshellCouldBeToldApartFromForks) {
 	EXPECT_EQ(spawned("x=$(z=1)"), 0u);
 	state.set_spawns_without_fork(false);
 	EXPECT_EQ(spawned("x=$(/usr/bin/true)"), 0u);
+}
+
+// #303: the operators that only choose or trim a value, in a body's words.
+TEST_F(ExecutorSpawnLane, ACaptureWithValueOperatorsTakesItsLane) {
+	EXPECT_EQ(spawned("y=; x=$(/bin/echo ${y:-a} ${y-b} ${u+c} ${y:+d} ${#HOME} ${HOME#/} "
+	                  "${HOME##*/} ${HOME%/*} ${HOME%%/*} ${u:-${HOME}})"),
+	          1u);
+	EXPECT_EQ(captured("x=$(echo ${u:-z} \"${u-w}\" ${#u})"), 1u);
+	EXPECT_EQ(value_of("x"), "z w 0");
+	EXPECT_EQ(spawned("x=$(z=${u:-1} /usr/bin/true)"), 1u);
+	// Assigning, failing and running stay the subshell's.
+	EXPECT_EQ(captured("x=$(echo ${v:=1})"), 0u);
+	EXPECT_EQ(value_of("v"), "<unset>");
+	EXPECT_EQ(spawned("x=$(/bin/echo ${v?} 2>/dev/null)"), 0u);
+	EXPECT_EQ(spawned("x=$(/bin/echo ${v:?} 2>/dev/null)"), 0u);
+	EXPECT_EQ(captured("x=$(echo ${v:-$(echo n)})"), 0u);
+	EXPECT_EQ(captured("x=$(echo ${v:-`echo n`})"), 0u);
+	EXPECT_EQ(captured("x=$(echo ${v:-$((1))})"), 0u);
+	EXPECT_EQ(captured("set -u; x=$(echo ${v:-1}); set +u"), 0u);
+}
+
+TEST_F(ExecutorSpawnLane, ACaptureSubscriptIsALiteralOrForks) {
+	// `$f[i++]` was taken as a plain read by #291 and assigned i in the shell.
+	EXPECT_EQ(captured("set -o zsh; f=(a b c); i=1; x=$(echo $f[i++])"), 0u);
+	EXPECT_EQ(value_of("x"), "a");
+	EXPECT_EQ(value_of("i"), "1");
+	EXPECT_EQ(captured("x=$(echo ${f[i++]})"), 0u);
+	EXPECT_EQ(captured("x=$(echo $#f[i++])"), 0u);
+	EXPECT_EQ(value_of("i"), "1");
+	EXPECT_EQ(captured("x=$(echo $f[2] ${f[3]} $#f)"), 1u);
+	EXPECT_EQ(value_of("x"), "b c 3");
 }
 
 TEST_F(ExecutorSpawnLane, ACapturedCommandIsNotRememberedInTheHashTable) {
@@ -523,4 +594,62 @@ y=w; x=$(echo "h $y" $#); echo "[$x]"
 	          "script.sh:1:1: pwd: Illegal option -Z\n[] 2\nd\nd\n"
 	          "script.sh:1:1: test: 1: unexpected operator\n2\n"
 	          "script.sh:1:1: [: missing ]\n2\n1\n[h w 0]\n");
+}
+
+// --- #303: expansions that cannot assign, fail or run anything ---
+
+TEST_F(ExecutorSpawnEquivalence, OperandsWithValueOperators) {
+	// Unset and empty under each operator, patterns with `*`, a nested default,
+	// an unquoted operand holding a space and one holding a `*` - one field,
+	// never globbed - and an unset or empty operand, which no open can take.
+	EXPECT_EQ(run(R"(d=d$$; mkdir $d; cd $d
+e=; o=out.txt; s='a b'; g='*.txt'
+/bin/echo 1 >"$o"; /bin/echo 2 >>$o; /bin/cat <${o}
+/bin/echo >${u:-u1}; /bin/echo >${e:-e1}; /bin/echo >${u-u2}; /bin/echo >${e-e2}x
+/bin/echo >${u:+u3}p; /bin/echo >${e:+e3}q; /bin/echo >${u+u4}r; /bin/echo >${e+e4}s
+/bin/echo >${o%.*}.a; /bin/echo >${o%%t*}b; /bin/echo >z${o#*t}c; /bin/echo >${o##*t}d
+/bin/echo >${u:-${e:-${o}}}n
+/bin/echo >$s; /bin/echo >$g; /bin/echo >${#o}
+printf '[%s]' *; echo
+/bin/echo >$unset_303; echo $?
+/bin/echo >"$e"; echo $?
+)")
+	              .out,
+	          "1\n2\n"
+	          "[*.txt][7][a b][d][e1][e4s][oub][out.a][out.txt][out.txtn][p][q][r][u1][u2][x]"
+	          "[z.txtc]\n"
+	          "script.sh:10:1: : No such file or directory\n2\n"
+	          "script.sh:11:1: : No such file or directory\n2\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, OperandsWithEffectsKeepTheirLane) {
+	EXPECT_EQ(run("/bin/echo a >${x:=f1}; echo \"[$x]\"; /bin/cat f1\n"
+	              "/bin/echo b >${y?unset}; echo $?\n")
+	              .out,
+	          "[]\na\nscript.sh:2:1: y: unset\n2\n");
+	EXPECT_EQ(run("set -u; /bin/echo a >${o:-f}; echo $?; /bin/echo b >$o; echo $?\n").out,
+	          "0\nscript.sh:1:40: o: parameter not set\n2\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, CaptureWithValueOperators) {
+	EXPECT_EQ(run(R"(e=; o=out.txt
+x=$(/bin/echo ${u:-a} ${e:-b} ${u-c} "${e-d}" ${u:+f} ${e:+g} ${o+h}); echo "[$x]"
+x=$(printf %s "${u:-z}"); echo "[$x]"
+x=$(echo ${o%.*} ${o%%t*} ${o#*t} ${o##*t} ${#o} ${u:-${e:-${o}}}); echo "[$x]"
+x=$(/bin/echo "${o%*}" ${o#"*"}); echo "[$x]"
+x=$(echo ${v:=1}); echo "[$x] [$v]"
+)")
+	              .out,
+	          "[a b c  h]\n[z]\n[out ou .txt 7 out.txt]\n[out.txt out.txt]\n[1] []\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, ZshSubscripts) {
+	EXPECT_EQ(run(R"(f=(a b c); i=1
+x=$(echo $f[i++]); echo "[$x] $i"
+x=$(/bin/echo $f[2] ${f[3]}); echo "[$x] $i"
+/bin/echo w >$f[1]; /bin/cat a
+)",
+	              "", "-o zsh")
+	              .out,
+	          "[a] 1\n[b c] 1\nw\n");
 }
