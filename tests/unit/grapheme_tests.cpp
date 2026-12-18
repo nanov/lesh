@@ -291,7 +291,7 @@ int general_string_width(std::string_view text, const width_policy& policy) {
 	int total = 0;
 	for (std::size_t i = 0; i < text.size();) {
 		const std::size_t next = detail::next_boundary_general(text, i);
-		total += detail::cluster_width_general(text.substr(i, next - i), policy);
+		total += cluster_width_general(text.substr(i, next - i), policy);
 		i = next;
 	}
 	return total;
@@ -323,13 +323,13 @@ TEST(GraphemeAsciiFastPath, AgreesWithTheGeneralPathAfterEveryAsciiByte) {
 			EXPECT_EQ(boundary, detail::next_boundary_general(text, 0));
 			for (const width_policy& policy : policies) {
 				EXPECT_EQ(cluster_width(text, policy),
-				          detail::cluster_width_general(text, policy));
+				          cluster_width_general(text, policy));
 				EXPECT_EQ(string_width(text, policy), general_string_width(text, policy));
 			}
 			if (is_lone_printable_ascii(text, 0)) {
 				EXPECT_EQ(boundary, 1u);
 				for (const width_policy& policy : policies)
-					EXPECT_EQ(detail::cluster_width_general(text, policy), 1);
+					EXPECT_EQ(cluster_width_general(text, policy), 1);
 			}
 		}
 	}

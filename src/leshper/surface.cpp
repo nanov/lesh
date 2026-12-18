@@ -128,8 +128,9 @@ std::uint16_t surface::write(cluster_pool& pool, std::uint16_t row, std::uint16_
 	for (std::size_t i = 0; i < text.size();) {
 		// Printable ASCII on its own (#301): one column, its seeded id, and
 		// none of the questions below to ask. The predicate is the
-		// substrate's (#305), so it is the one next_boundary and cluster_width
-		// short-circuit on.
+		// substrate's (#305), the one cluster_width short-circuits on - which
+		// is why the width below comes from its general half rather than ask
+		// it a second time.
 		if (grapheme::is_lone_printable_ascii(text, i)) {
 			if (col >= _columns)
 				break;  // clipped at the right edge, as below
@@ -151,7 +152,7 @@ std::uint16_t surface::write(cluster_pool& pool, std::uint16_t row, std::uint16_
 		if (is_control_cluster(cluster))
 			continue;
 
-		const int width = grapheme::cluster_width(cluster, policy);
+		const int width = grapheme::cluster_width_general(cluster, policy);
 		if (width <= 0) {
 			if (have_base) {
 				cell& base = at(row, base_column);

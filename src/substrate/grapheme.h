@@ -383,8 +383,9 @@ private:
 namespace detail {
 
 // next_boundary without its ASCII shortcut: the state machine from any
-// position. Out of line so the shortcut in front of it stays small enough to
-// inline into every caller's loop (#305); the property test compares the two.
+// position, correct for every input. Out of line so the shortcut in front of it
+// stays small enough to inline into every caller's loop (#305); the property
+// test compares the two.
 [[gnu::noinline]] constexpr std::size_t next_boundary_general(std::string_view text,
                                                               std::size_t pos) {
 	if (pos >= text.size())
@@ -563,11 +564,14 @@ constexpr width_class codepoint_width_class(char32_t cp) {
 	}
 }
 
-namespace detail {
-
-// cluster_width without its printable-ASCII shortcut. Out of line for the same
-// reason as next_boundary_general, and compared with the shortcut by the same
-// property test.
+// cluster_width without its printable-ASCII shortcut, correct for every input.
+// Out of line for the same reason as detail::next_boundary_general, and
+// compared with the shortcut by the same property test.
+//
+// Public for a caller that has ALREADY asked is_lone_printable_ascii and been
+// told no - leshper's layout walk and `surface::write`. Calling cluster_width
+// there inlines a second copy of a test that cannot pass into the caller's hot
+// loop, and that cost the repaint 4-6% when it was measured (#305).
 [[gnu::noinline]] constexpr int cluster_width_general(std::string_view cluster,
                                                       const width_policy& policy) {
 	constexpr char32_t VS15 = 0xFE0E;   // text presentation
@@ -629,15 +633,13 @@ namespace detail {
 	return policy.resolve(codepoint_width_class(base));
 }
 
-} // namespace detail
-
 // Columns for one grapheme cluster. Given more than one cluster it measures the
 // first, which keeps a caller that mis-segmented from silently getting a sum.
 constexpr int cluster_width(std::string_view cluster,
                             const width_policy& policy = default_width_policy) {
 	if (!cluster.empty() && is_lone_printable_ascii(cluster, 0))
 		return 1;
-	return detail::cluster_width_general(cluster, policy);
+	return cluster_width_general(cluster, policy);
 }
 
 // Columns for a run of text, cluster by cluster. Two trie lookups per codepoint,
