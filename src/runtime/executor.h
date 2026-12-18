@@ -493,6 +493,12 @@ private:
 	[[nodiscard]] bool apply_extended_assignment(const syntax::tree& t, syntax::node_index n,
 	                                             arena_blocks& blocks,
 	                                             arena_array<std::string_view>& traced);
+	// An array operand of a declaration builtin (#285), expanded into a
+	// shell_state::declaration_operand and its name pushed to `fields`.
+	[[nodiscard]] bool expand_declaration_operand(
+		const syntax::tree& t, syntax::node_index n, expander& ex,
+		arena_array<std::string_view>& fields,
+		std::vector<shell_state::declaration_operand>& operands);
 	// A command with no command name: its assignments, scalar and extended, in
 	// the order they were written. 0, or the status the command ends with.
 	[[nodiscard]] int apply_assignments_in_order(const syntax::tree& t, syntax::node_index n,

@@ -90,7 +90,18 @@ enum extended_assignment_flags : uint32_t {
 	extended_append = 1u << 0,     // `+=`
 	extended_list = 1u << 1,       // `=( ... )`: the children are the list's words
 	extended_subscript = 1u << 2,  // the head names an element: `f[i]=`
+	// An OPERAND of `typeset`, `local`, `declare` or `integer` (#285): `local
+	// f=(a b)`, `typeset f[2]=x`. Read after the command name, as zsh reads
+	// them, and handed to the builtin rather than assigned before it runs.
+	extended_operand = 1u << 3,
 };
+
+// Whether a command word, as written, names a declaration builtin whose
+// operands may be array assignments (#285). zsh parses these four as reserved
+// words; lesh reads the literal name, so `v=local; $v f=(a)` is a syntax error.
+[[nodiscard]] constexpr bool declares_arrays(std::string_view word) noexcept {
+	return word == "typeset" || word == "local" || word == "declare" || word == "integer";
+}
 
 // What the GRAMMAR makes of a word, which decides how the expander treats it.
 //

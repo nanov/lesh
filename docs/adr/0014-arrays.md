@@ -89,9 +89,9 @@ space.
   A script that wants zsh's reading turns the option on.
 - The whole-array pattern, substring and replacement operators (`${f#a}`,
   `${f:1:2}`), parameter flags (`${(@)f}`), `${f[9]=x}`, `f[i]+=(...)`, Maps,
-  `local`/`typeset`, KSH_ARRAYS, and array elements inside `$(( ))` are not built.
-  Each one is refused, never answered with a guess. `local` and `typeset` are a
-  separate ticket.
+  KSH_ARRAYS, and array elements inside `$(( ))` are not built. Each one is
+  refused, never answered with a guess. `local` and `typeset`, with array
+  operands, came with #285 (ADR-0015).
 - Outside braces a subscript cannot hold a blank or an operator byte, because the
   word ends there: `$d[ i ]` and `$d[(1+1)]` need `${d[ i ]}`.
 - Two differential suites test the zsh side: `spec_zsh` (option off, against
