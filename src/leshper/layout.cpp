@@ -155,16 +155,20 @@ private:
 				at_offset(i, cursor_at);
 
 			// Printable ASCII on its own is one byte, one column and no line
-			// break, answered without the segmenter (#301); everything else
-			// asks it.
+			// break, answered without the segmenter (#301, by the substrate's
+			// predicate since #305); everything else asks the segmenter. Width
+			// comes from cluster_width's general half: its shortcut is the
+			// predicate just ruled out, and inlining it again here cost the
+			// repaint 4-6%. next_boundary keeps its own, which still answers a
+			// line break or a control without the state machine.
 			std::size_t end = i + 1;
 			bool ends_the_line = false;
 			int width = 1;
-			if (!is_lone_printable_ascii(text, i)) {
+			if (!grapheme::is_lone_printable_ascii(text, i)) {
 				end = grapheme::next_boundary(text, i);
 				const std::string_view cluster = text.substr(i, end - i);
 				ends_the_line = is_line_break(cluster);
-				width = ends_the_line ? 0 : grapheme::cluster_width(cluster, _in.width);
+				width = ends_the_line ? 0 : grapheme::cluster_width_general(cluster, _in.width);
 			}
 
 			// Room first, THEN the cursor: a cluster that wraps takes the
