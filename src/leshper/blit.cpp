@@ -484,6 +484,13 @@ void blitter::emit(const surface* previous, const cursor_placement* from,
 			first = 0;
 			last = columns - 1;
 		} else {
+			// A row that did not change - every row of a warm repaint - is one
+			// compare of its bytes (#301). `cell` has unique object
+			// representations, so equal bytes are equal cells.
+			if (std::memcmp(&previous->at(row, 0), &desired.at(row, 0),
+			                sizeof(cell) * columns)
+			    == 0)
+				continue;
 			for (std::uint16_t column = 0; column < columns; ++column) {
 				if (previous->at(row, column) == desired.at(row, column))
 					continue;
