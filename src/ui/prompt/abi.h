@@ -428,7 +428,13 @@ typedef struct lesh_prompt_surface_spec {
  * under `lesh_prompt_set`'s convention. LESH_ERR_INVAL for a malformed call or
  * a structural error (a segment with neither module nor children, or both).
  * `failed_out` and `error_length_out` may not be NULL; `count == 0` sets
- * nothing. */
+ * nothing.
+ *
+ * NOT FROM INSIDE A RENDER (#313): called by a module while the engine renders,
+ * this and every other verb that replaces a surface - `lesh_prompt_set`,
+ * `_set_placements`, `_clear`, `_use_default`, `_restore` - answers
+ * LESH_ERR_REFUSED and changes nothing, since the render is reading the program
+ * it would free. */
 int32_t lesh_prompt_set_surfaces(lesh_registry* registry, const lesh_prompt_surface_spec* specs,
                                  size_t count, size_t* failed_out, char* error_out,
                                  size_t error_capacity, size_t* error_length_out);

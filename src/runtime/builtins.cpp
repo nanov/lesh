@@ -3635,8 +3635,16 @@ void discard_unwritten_output() noexcept {
 // is not this guard's to answer: it is the default action, delivered late, and
 // the shell dies of it here. Pending before the window began, under a user's
 // trap, it is left for the trap.
+//
+// `one` IS NOT READ AFTER THE CALL (#313). It is a row of the merged table, and
+// a registered builtin may unregister itself or register another while it runs
+// - a `lesh.lazy` placeholder does exactly that once its module loads - which
+// rebuilds the table and frees the row and its name. What the failure path
+// needs is copied first; the name it reports is `argv[0]`, the word the row was
+// found by, which the caller owns for the whole call.
 [[nodiscard]] builtin_result run_extension(shell_state& state, const extension_builtin& one,
                                            char** argv) {
+	const int write_failure = one.write_failure;
 	const bool trap_pending = g_pending[SIGPIPE] != 0;
 	g_noted = false;
 	g_noted_words = nullptr;
@@ -3668,10 +3676,9 @@ void discard_unwritten_output() noexcept {
 		g_pending[SIGPIPE] = 0;  // a user handler's flag, set by this write
 	discard_unwritten_output();
 	if (state.signals().ignore_reaches_command(SIGPIPE)) {
-		out.status = one.write_failure;
+		out.status = write_failure;
 		if (words != nullptr)
-			report("%.*s: %s: %s", static_cast<int>(one.name.size()), one.name.data(), words,
-			       std::strerror(EPIPE));
+			report("%s: %s: %s", argv[0], words, std::strerror(EPIPE));
 	} else {
 		out.status = 128 + SIGPIPE;
 	}

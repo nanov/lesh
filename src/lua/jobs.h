@@ -127,6 +127,13 @@ public:
 	void leave_scope(std::uint64_t previous) noexcept;
 	// Stops every job `owner` started that was not detached.
 	void end_scope(std::uint64_t owner) noexcept;
+	// Makes `to` the current scope and answers the one it replaces; stops
+	// nothing. A lazy module's load runs under 0, config time's (#313).
+	std::uint64_t swap_scope(std::uint64_t to) noexcept {
+		const std::uint64_t previous = _scope;
+		_scope = to;
+		return previous;
+	}
 
 	// --- for `key_bindings` ------------------------------------------------------
 

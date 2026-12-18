@@ -1213,6 +1213,12 @@ public:
 	// root to see the root path.
 	void set_privileged(bool root) noexcept { _privileged = root; }
 
+	// Whether a render is under way (#313). A module runs inside one, while the
+	// render holds a view of the surface's program; a verb that would replace
+	// that program - every `lesh_prompt_set*`, `clear`, `use_default`,
+	// `restore` - answers LESH_ERR_REFUSED instead of freeing it.
+	[[nodiscard]] bool rendering() const noexcept { return _rendering; }
+
 	// The tick cause: only the items whose deadline has come are re-invoked, every
 	// other slot is spliced unchanged, and the answer is whether the surface bytes
 	// actually moved. False means no terminal write is owed - which is the point
@@ -1346,6 +1352,7 @@ private:
 	std::vector<memo_entry> _memo;
 	std::size_t _memo_used = 0;
 	bool _privileged = false;
+	bool _rendering = false;
 
 	sink _top;
 
