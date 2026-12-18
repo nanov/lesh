@@ -325,6 +325,66 @@ TEST_F(AllocationTest, EvenLoggingOnFormatsWithoutTheHeap) {
 	log::shutdown();
 }
 
+// --- The exported environment (#288) ---------------------------------------
+//
+// The envp an external command is handed is cached in the parent. Before #288
+// every launch built it in the child - about two mallocs per exported variable
+// per command. What the launch path asks for is `environment_block()`, with an
+// empty prefix for a command that has none; warm and unchanged, it is free.
+
+namespace {
+
+void export_many(runtime::shell_state& state, int count) {
+	for (int i = 0; i < count; ++i)
+		ASSERT_TRUE(state.set_exported("ALLOC_ENV_" + std::to_string(i),
+		                               "a value long enough to be on the heap " +
+		                                   std::to_string(i)));
+}
+
+} // namespace
+
+TEST_F(AllocationTest, AWarmUnchangedEnvironmentBuildsNothing) {
+	runtime::shell_state state;
+	export_many(state, 64);
+	(void)state.environment_block();  // warm: the first launch builds it
+	const uint64_t built = state.environment_rebuilds();
+	char** seen = nullptr;
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 1000; ++i)
+			seen = state.environment_block(std::span<const std::string_view>{});
+	});
+	EXPECT_EQ(counted, 0u) << "a warm launch's environment reached the heap";
+	EXPECT_EQ(state.environment_rebuilds(), built);
+	EXPECT_EQ(seen, state.environment_block());
+}
+
+TEST_F(AllocationTest, OneExportedAssignmentIsOneRebuildOfAtMostTwoAllocations) {
+	runtime::shell_state state;
+	export_many(state, 64);
+	(void)state.environment_block();
+	const uint64_t built = state.environment_rebuilds();
+	// Outside the window: the variable's own storage is the table's cost.
+	ASSERT_TRUE(state.set_exported("ALLOC_ENV_NEW", "one more exported value, on the heap"));
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			(void)state.environment_block();
+	});
+	EXPECT_LE(counted, 2u) << "a rebuild is one byte buffer and one pointer vector";
+	EXPECT_EQ(state.environment_rebuilds(), built + 1);
+}
+
+TEST_F(AllocationTest, AWarmPrefixOverlayAllocatesNothing) {
+	runtime::shell_state state;
+	export_many(state, 64);
+	const std::string_view prefix[] = {"ALLOC_ENV_3=overridden", "ALLOC_PREFIX=1"};
+	(void)state.environment_block(prefix);  // warm: the overlay's buffers grow once
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			(void)state.environment_block(prefix);
+	});
+	EXPECT_EQ(counted, 0u) << "a warm `x=1 cmd` overlay reached the heap";
+}
+
 // --- The event loop (#129) -------------------------------------------------
 //
 // HERE RATHER THAN IN ui_loop_tests.cpp, and the reason is the instrument:

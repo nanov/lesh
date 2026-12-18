@@ -132,6 +132,15 @@ public:
 	// stack of a function that goes on to `_exit` never runs anyway.
 	void exec_reached() noexcept { _checking = false; }
 
+	// Asserts now and stops checking: the end of a stretch that must not
+	// allocate, short of the exec - the executor's child releases it before the
+	// redirections, whose operands are expanded there and may allocate (#288).
+	void release() noexcept {
+		if (_checking)
+			LESH_ASSERT(allocations_since_entry() == 0);
+		_checking = false;
+	}
+
 	// The count so far, for the test that proves the guard sees an allocation
 	// rather than only for the assertion that proves it does not happen.
 	[[nodiscard]] std::size_t allocations_since_entry() const noexcept {

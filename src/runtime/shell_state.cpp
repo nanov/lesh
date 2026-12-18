@@ -638,8 +638,19 @@ bool shell_state::set_exported(std::string_view name, std::string_view value, or
                                size_t still_to_come) {
 	if (!set_variable(name, value, &where, still_to_come))
 		return false;
-	_vars.find(name)->second.exported = true;
+	mark_assigned_exported(name);
 	return true;
+}
+
+// The export half of both set_exported forms, after set_variable accepted the
+// value. No entry is the line editor's name, which set_variable handed to the
+// console and which has no flag to carry.
+void shell_state::mark_assigned_exported(std::string_view name) {
+	const auto it = _vars.find(name);
+	if (it == _vars.end() || it->second.exported)
+		return;
+	it->second.exported = true;
+	note_write(true);
 }
 
 bool shell_state::set_variable(std::string_view name, std::string_view value, const origin* where,
@@ -694,6 +705,9 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 			_commands.clear();
 		if (name == "FUNCNEST")
 			note_function_nest(&value);
+		// The environment moves unless the name was already in it with this
+		// very value: `PATH="$PATH"` and a `cd .` rebuild nothing (#288).
+		const bool unchanged = in_environment(it->second) && it->second.value == value;
 		// A scalar write over an Array makes the name a scalar again (#283).
 		if (it->second.array_slot != 0)
 			release_array(it->second);
@@ -704,6 +718,7 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 		it->second.assigned = true;
 		if (where != nullptr)
 			it->second.where = *where;
+		note_write(it->second.exported && !unchanged);
 		return true;
 	}
 	if (name == "OPTIND")
@@ -719,20 +734,26 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 	                                  std::forward_as_tuple(value, exported));
 	if (where != nullptr)
 		placed.first->second.where = *where;
+	note_write(exported);
 	return true;
 }
 
 bool shell_state::set_exported(std::string_view name, std::string_view value) {
 	if (!set(name, value))
 		return false;
-	_vars.find(name)->second.exported = true;
+	mark_assigned_exported(name);
 	return true;
 }
 
 void shell_state::mark_exported(std::string_view name) {
 	const auto it = _vars.find(name);
 	if (it != _vars.end()) {
+		if (it->second.exported)
+			return;
 		it->second.exported = true;
+		// Only a value enters the environment; a bare mark on an unset name or an
+		// Array changes nothing a child sees.
+		note_write(in_environment(it->second));
 		return;
 	}
 	// Exported and UNSET, which is the whole of POSIX's "the export attribute is
@@ -805,6 +826,7 @@ bool shell_state::unset(std::string_view name) {
 			_getopts_offset = 0;  // same restart as an assignment; see set()
 		if (name == "FUNCNEST")
 			note_function_nest(nullptr);
+		note_write(in_environment(it->second));
 		if (it->second.array_slot != 0)
 			release_array(it->second);
 		_vars.erase(it);
@@ -986,9 +1008,15 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 	if (name == "FUNCNEST")
 		note_function_nest(nullptr);
 	if (it != _vars.end()) {
+		// An Array is never in the environment, so an exported scalar about to
+		// become one leaves it (#288). Bumped here, before the write, because
+		// every Array writer passes through; one that is then refused costs a
+		// spare rebuild and nothing else.
+		note_write(in_environment(it->second));
 		it->second.exported = it->second.exported || _options.all_export;
 		return &it->second;
 	}
+	note_write(false);
 	const auto placed = _vars.emplace(std::piecewise_construct, std::forward_as_tuple(name),
 	                                  std::forward_as_tuple(std::string_view{},
 	                                                        _options.all_export));
@@ -1318,23 +1346,128 @@ void shell_state::restore_value(saved_value&& saved) {
 }
 
 char** shell_state::environment_block() {
-	_env_strings.clear();
-	_env_pointers.clear();
+	if (_env_built == _export_gen)
+		return _env_pointers.data();
+	// Sized first, so the bytes are placed once and no pointer is taken into a
+	// buffer that could still move.
+	size_t bytes = 0;
+	size_t count = 0;
 	for (const auto& [name, var] : _vars) {
 		// An Array is never exported: zsh accepts `export f` on one and puts
 		// nothing in the environment, and so does this (#283).
-		if (!var.exported || !var.assigned || var.array_slot != 0)
+		if (!in_environment(var))
 			continue;
-		_env_strings.emplace_back(name + "=" + var.value);
+		bytes += name.size() + 1 + var.value.size() + 1;
+		++count;
 	}
-	// Pointers are taken only after every string is in place: _env_strings can
-	// reallocate while it is being filled, which would dangle every pointer taken
-	// during the loop. This is the same class of bug as the arena_array leak.
-	_env_pointers.reserve(_env_strings.size() + 1);
-	for (auto& s : _env_strings)
-		_env_pointers.push_back(s.data());
+	_env_bytes.resize(bytes);
+	_env_pointers.clear();
+	_env_pointers.reserve(count + 1);
+	char* at = _env_bytes.data();
+	for (const auto& [name, var] : _vars) {
+		if (!in_environment(var))
+			continue;
+		_env_pointers.push_back(at);
+		std::memcpy(at, name.data(), name.size());
+		at += name.size();
+		*at++ = '=';
+		std::memcpy(at, var.value.data(), var.value.size());
+		at += var.value.size();
+		*at++ = '\0';
+	}
 	_env_pointers.push_back(nullptr);
+	_env_built = _export_gen;
+	++_env_rebuilds;
 	return _env_pointers.data();
+}
+
+namespace {
+
+// The name of a `name=value` prefix entry, or empty for an entry with no `=`.
+std::string_view prefix_name(std::string_view entry) noexcept {
+	const size_t eq = entry.find('=');
+	return eq == std::string_view::npos ? std::string_view{} : entry.substr(0, eq);
+}
+
+} // namespace
+
+bool shell_state::accepts_write(std::string_view name) const {
+	if (_editor_console != nullptr) {
+		editor_console::variable which{};
+		if (editor_console::variable_named(name, which))
+			return false;
+	}
+	return !is_readonly(name);
+}
+
+bool shell_state::prefix_value(std::span<const std::string_view> prefix, std::string_view name,
+                               std::string_view& out) const {
+	// Last first: a repeated name takes its last value, as applying them in
+	// order did.
+	for (size_t i = prefix.size(); i-- > 0;) {
+		if (prefix_name(prefix[i]) != name || name.empty())
+			continue;
+		if (!accepts_write(name))
+			return false;
+		out = prefix[i].substr(name.size() + 1);
+		return true;
+	}
+	return false;
+}
+
+char** shell_state::environment_block(std::span<const std::string_view> prefix) {
+	char** const base = environment_block();
+	if (prefix.empty())
+		return base;
+	// Which entries count: a name the shell would assign, at its last
+	// occurrence. Applying them in the child used to answer both questions -
+	// set() refused the first and the later write overwrote the earlier.
+	const auto counts = [&](size_t i) {
+		const std::string_view name = prefix_name(prefix[i]);
+		if (name.empty() || !accepts_write(name))
+			return false;
+		for (size_t j = i + 1; j < prefix.size(); ++j)
+			if (prefix_name(prefix[j]) == name)
+				return false;
+		return true;
+	};
+	const auto overridden = [&](const char* entry) {
+		for (size_t i = 0; i < prefix.size(); ++i) {
+			const std::string_view name = prefix_name(prefix[i]);
+			if (!name.empty() && std::strncmp(entry, name.data(), name.size()) == 0 &&
+			    entry[name.size()] == '=' && counts(i))
+				return true;
+		}
+		return false;
+	};
+	size_t bytes = 0;
+	size_t added = 0;
+	for (size_t i = 0; i < prefix.size(); ++i) {
+		if (counts(i)) {
+			bytes += prefix[i].size() + 1;
+			++added;
+		}
+	}
+	size_t inherited = 0;
+	for (char** e = base; *e != nullptr; ++e)
+		++inherited;
+	_overlay_bytes.resize(bytes);
+	_overlay_pointers.clear();
+	_overlay_pointers.reserve(inherited + added + 1);
+	for (char** e = base; *e != nullptr; ++e)
+		if (!overridden(*e))
+			_overlay_pointers.push_back(*e);
+	char* at = _overlay_bytes.data();
+	for (size_t i = 0; i < prefix.size(); ++i) {
+		if (!counts(i))
+			continue;
+		_overlay_pointers.push_back(at);
+		std::memcpy(at, prefix[i].data(), prefix[i].size());
+		at += prefix[i].size();
+		*at++ = '\0';
+	}
+	_overlay_pointers.push_back(nullptr);
+	return _overlay_pointers.data();
 }
 
 } // namespace lesh::runtime

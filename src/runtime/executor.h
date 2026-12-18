@@ -659,19 +659,40 @@ private:
 	// reason the conformance corpus cannot see any of this.
 	void note_interrupt_after_handoff(int wait_status);
 
-	// Applies a command's redirections and its assignment prefix and BECOMES it.
+	// EVERYTHING AN EXEC READS FROM THE SHELL, decided before the fork (#288):
+	// the envp with the assignment prefix laid over it, the search path, and the
+	// command hash table's pathname. Nothing here is built in the child, which
+	// is also the shape a spawn with no fork at all needs (#290).
+	struct exec_plan {
+		char** envp = nullptr;
+		std::string_view path;
+		const char* remembered = nullptr;
+		// The state's variable generation the plan was read at, so a child whose
+		// redirection operand assigned (`cmd >${x=f}`) knows to read it again.
+		uint64_t written = 0;
+	};
+	// `assignments` are expanded `name=value` entries, as expand_prefix leaves
+	// them; they are laid over the environment, not written to the table.
+	// `standard_path` is what `command -p` asks for: the search uses the path
+	// POSIX guarantees finds the standard utilities rather than $PATH, so
+	// `PATH= command -p cat` still runs cat.
+	[[nodiscard]] exec_plan plan_exec(const char* name,
+	                                  const arena_array<std::string_view>* assignments,
+	                                  bool standard_path);
+
+	// Applies a command's redirections and BECOMES it, with the environment and
+	// search `plan` already decided.
 	//
 	// Split out of `spawn`, which is now this with a fork in front of it, so a
 	// pipeline stage - already running in the process forked for it - can exec
 	// without forking a second time.
 	//
-	// `assignments` are ALREADY EXPANDED - see expand_prefix. There is no expander
-	// here on purpose: the one that used to be built here had no command runner, so
-	// a command substitution in a prefix value expanded to nothing.
-	// `standard_path` is what `command -p` asks for: the search uses the path POSIX
-	// guarantees finds the standard utilities rather than $PATH, so
-	// `PATH= command -p cat` still runs cat.
-	[[noreturn]] void become_command(arena_array<char*>& argv,
+	// `assignments` are ALREADY EXPANDED - see expand_prefix - and are read only
+	// to make the plan again when a redirection operand wrote a variable. There is
+	// no expander here on purpose: the one that used to be built here had no
+	// command runner, so a command substitution in a prefix value expanded to
+	// nothing.
+	[[noreturn]] void become_command(arena_array<char*>& argv, exec_plan plan,
 	                                 const arena_array<std::string_view>* assignments,
 	                                 const syntax::tree* t, syntax::node_index command,
 	                                 bool standard_path_wanted = false);

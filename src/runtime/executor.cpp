@@ -7,6 +7,7 @@
 #include "runtime/pattern.h"
 #include "runtime/signals.h"
 #include "substrate/assert.h"
+#include "substrate/fork_guard.h"
 #include "syntax/parser.h"
 
 #include <cerrno>
@@ -2245,6 +2246,11 @@ pid_t tree_walking_executor::spawn(arena_array<char*>& argv, const spawn_context
 	// Flush before forking or the child inherits a copy and prints it again.
 	std::fflush(nullptr);
 
+	// The environment, the search path and the remembered pathname, in THIS
+	// process (#288): a warm command with an unchanged environment reuses the
+	// cached block, and the child only reads what was decided here.
+	const exec_plan plan = plan_exec(argv[0], assignments, standard_path);
+
 	const pid_t pid = fork();
 	if (pid == -1) {
 		report("fork: %s", std::strerror(errno));
@@ -2252,30 +2258,35 @@ pid_t tree_walking_executor::spawn(arena_array<char*>& argv, const spawn_context
 	}
 
 	if (pid == 0) {
-		// setpgid in the child AND in the parent below: whichever runs first wins,
-		// and neither ordering can leave a child outside a group. This is the
-		// documented way to avoid the race.
-		place_in_group(0, ctx.group);
+		{
+			// Nothing from the fork to the redirections allocates (fork_guard.h).
+			const fork_child_guard guard;
+			// setpgid in the child AND in the parent below: whichever runs first
+			// wins, and neither ordering can leave a child outside a group. This is
+			// the documented way to avoid the race.
+			place_in_group(0, ctx.group);
 
-		// FIRST THING AFTER THE GROUP EXISTS, and before the dup2s below (#158
-		// decision 1). The group has to be settled - the child hands the terminal to
-		// the group it is in - and the fd has to still be the terminal, which is why
-		// this reads the saved tty rather than fd 0: the dup2s underneath may be
-		// about to make fd 0 a pipe. See take_terminal_in_child for why the handoff
-		// comes before the signal reset it also does.
-		if (ctx.foreground)
-			take_terminal_in_child(_state.tty_fd());
+			// FIRST THING AFTER THE GROUP EXISTS, and before the dup2s below (#158
+			// decision 1). The group has to be settled - the child hands the
+			// terminal to the group it is in - and the fd has to still be the
+			// terminal, which is why this reads the saved tty rather than fd 0: the
+			// dup2s underneath may be about to make fd 0 a pipe. See
+			// take_terminal_in_child for why the handoff comes before the signal
+			// reset it also does.
+			if (ctx.foreground)
+				take_terminal_in_child(_state.tty_fd());
 
-		if (ctx.input_fd != STDIN_FILENO) {
-			dup2(ctx.input_fd, STDIN_FILENO);
-			close(ctx.input_fd);
+			if (ctx.input_fd != STDIN_FILENO) {
+				dup2(ctx.input_fd, STDIN_FILENO);
+				close(ctx.input_fd);
+			}
+			if (ctx.output_fd != STDOUT_FILENO) {
+				dup2(ctx.output_fd, STDOUT_FILENO);
+				close(ctx.output_fd);
+			}
 		}
-		if (ctx.output_fd != STDOUT_FILENO) {
-			dup2(ctx.output_fd, STDOUT_FILENO);
-			close(ctx.output_fd);
-		}
 
-		become_command(argv, assignments, t, command, standard_path);
+		become_command(argv, plan, assignments, t, command, standard_path);
 	}
 
 	place_in_group(pid, ctx.group == 0 ? pid : ctx.group);
@@ -2442,10 +2453,43 @@ static bool default_pipe_for_command(const signal_state& signals, struct sigacti
 	return ::sigaction(SIGPIPE, &dfl, &was) == 0;
 }
 
-void tree_walking_executor::become_command(arena_array<char*>& argv,
+tree_walking_executor::exec_plan
+tree_walking_executor::plan_exec(const char* name,
+                                 const arena_array<std::string_view>* assignments,
+                                 bool standard_path_wanted) {
+	exec_plan plan;
+	plan.written = _state.variable_generation();
+	const std::span<const std::string_view> prefix =
+		assignments != nullptr
+			? std::span<const std::string_view>{assignments->data(), assignments->size()}
+			: std::span<const std::string_view>{};
+	// `x=1 cmd` exports x to cmd only, laid over the block rather than written to
+	// the table, so the shell's own state is untouched by construction - and the
+	// cache with it: a prefix costs an overlay, never a rebuild.
+	plan.envp = _state.environment_block(prefix);
+	if (standard_path_wanted) {
+		plan.path = standard_path();
+		return plan;
+	}
+	// A prefix that assigns PATH searches its value, and misses the table, which
+	// was filled under another (#254).
+	if (_state.prefix_value(prefix, "PATH", plan.path))
+		return plan;
+	if (!_state.lookup("PATH", plan.path))
+		plan.path = "/usr/bin:/bin";
+	if (const std::string* remembered = _state.commands().find(name, plan.path))
+		plan.remembered = remembered->c_str();
+	return plan;
+}
+
+void tree_walking_executor::become_command(arena_array<char*>& argv, exec_plan plan,
                                            const arena_array<std::string_view>* assignments,
                                            const tree* t, node_index command,
                                            bool standard_path_wanted) {
+	// Nothing in the signal resets allocates (fork_guard.h). The redirections
+	// below may - an operand is expanded here, in the child - so the guard is
+	// released short of them.
+	fork_child_guard guard;
 	// The interactive defaults are this SHELL's, and SIG_IGN is the one disposition
 	// that survives execve - so an interactive shell that ignores SIGTERM would hand
 	// every command it runs a disposition it cannot be killed by, and a lesh child
@@ -2484,6 +2528,7 @@ void tree_walking_executor::become_command(arena_array<char*>& argv,
 	// host's own ignore does not. Per process that execs, for the same reason.
 	struct sigaction pipe_was{};
 	(void)default_pipe_for_command(_state.signals(), pipe_was);
+	guard.release();
 
 	// Redirections are applied AFTER the pipeline's fds, so an explicit
 	// `> file` on a pipeline stage overrides the pipe - which is what POSIX
@@ -2491,37 +2536,13 @@ void tree_walking_executor::become_command(arena_array<char*>& argv,
 	if (t != nullptr && !apply_redirections(*t, command, nullptr))
 		_exit(kRedirectionError);
 
-	// `x=1 cmd` exports x to cmd only. Applying it in the CHILD is what keeps it
-	// out of the shell - the parent's state is untouched by construction rather
-	// than by remembering to undo it.
-	//
-	// The VALUES were expanded by the caller, before the fork. Expanding them here
-	// meant building an expander with no command runner, and a command substitution
-	// in a prefix value therefore had nothing to run it: `x=$(echo z) sh -c 'echo
-	// $x'` exported x empty (#31). POSIX 2.9.1 performs every expansion before the
-	// command runs, so the shell that read the command is the one that owes them.
-	if (assignments != nullptr) {
-		for (const auto& a : *assignments) {
-			const size_t eq = a.find('=');
-			// A readonly name was refused before the fork - see run_simple_command -
-			// so the refusal cannot happen here, and a child could not exit the
-			// shell over it anyway.
-			if (eq != std::string_view::npos)
-				std::ignore = _state.set_exported(a.substr(0, eq), a.substr(eq + 1));
-		}
-	}
-
-	// `command -p` searches the path POSIX guarantees finds the standard utilities
-	// instead of $PATH, which is what makes `PATH= command -p cat` run cat.
-	std::string_view path_value = standard_path();
-	if (!standard_path_wanted && !_state.lookup("PATH", path_value))
-		path_value = "/usr/bin:/bin";
-	// The table this child inherited (#254). Keyed by the `$PATH` value, so a
-	// prefix `PATH=... cmd` applied just above - or `command -p` - simply misses.
-	const std::string* remembered =
-		standard_path_wanted ? nullptr : _state.commands().find(argv[0], path_value);
-	exec_or_die(argv.data(), _state.environment_block(), path_value,
-	            _state.own_path(), remembered != nullptr ? remembered->c_str() : nullptr);
+	// A redirection operand can WRITE a variable - `cmd >${x=f}` with x exported
+	// - and the command sees the write, as it did when the prefix and the
+	// environment were both applied here. The plan was read before it, so it is
+	// read again; the rare case pays, in this child, what every command used to.
+	if (_state.variable_generation() != plan.written)
+		plan = plan_exec(argv[0], assignments, standard_path_wanted);
+	exec_or_die(argv.data(), plan.envp, plan.path, _state.own_path(), plan.remembered);
 }
 
 // Expands the value of a NAME=value assignment, returning the whole thing with
@@ -3927,7 +3948,8 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 	arena_array<std::string_view> expanded{_pool, 4};
 	if (!expand_prefix(assignments, expanded, blocks))
 		return kExpansionError;
-	become_command(argv, &expanded, &t, stage, cmd.standard_path);
+	become_command(argv, plan_exec(argv[0], &expanded, cmd.standard_path), &expanded, &t, stage,
+	               cmd.standard_path);
 }
 
 int tree_walking_executor::run_pipeline(const tree& t, node_index n) {
