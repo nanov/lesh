@@ -128,15 +128,28 @@ std::string_view pager_file_sequence(const file_palette::palette& colors, pager_
 surface render_pager(cluster_pool& pool, const pager_state& pager, const pager_grid& grid,
                      const pager_pens& pens, const file_palette::palette* colors,
                      const grapheme::width_policy& policy) {
-	if (grid.empty() || grid.columns == 0)
-		return surface{};
+	surface page;
+	render_pager(page, pool, pager, grid, pens, colors, policy);
+	return page;
+}
+
+void render_pager(surface& page, cluster_pool& pool, const pager_state& pager,
+                  const pager_grid& grid, const pager_pens& pens,
+                  const file_palette::palette* colors, const grapheme::width_policy& policy) {
+	// Everything a fresh surface would be, so what is drawn below cannot depend
+	// on what `page` held before - only the cells' capacity carries over.
+	page.cursor() = cursor_placement{};
+	if (grid.empty() || grid.columns == 0) {
+		page.resize(0, 0);
+		return;
+	}
 
 	// As wide as the columns it drew, minus the gutter the last one does not
 	// need. Never wider than the terminal: `measure_pager` capped the entry at
 	// the width and fitted at least one column, so this cannot exceed it.
 	const std::uint16_t width =
 		static_cast<std::uint16_t>(grid.columns * grid.column_width - gutter);
-	surface page{width, grid.visible_rows};
+	page.resize(width, grid.visible_rows);
 	// The picture is exactly as wide as the columns it drew, never as wide as
 	// the terminal: A-6 says this surface is the pager's own, and a caller that
 	// wants it centred or padded does that when it composites. layout.cpp
@@ -211,7 +224,6 @@ surface render_pager(cluster_pool& pool, const pager_state& pager, const pager_g
 			}
 		}
 	}
-	return page;
 }
 
 // ---------------------------------------------------------------------------
@@ -378,11 +390,22 @@ std::uint16_t picker_visible_rows(std::uint16_t rows) noexcept {
 surface render_picker(cluster_pool& pool, const picker_state& picker, std::uint16_t columns,
                       std::uint16_t max_rows, const picker_pens& pens,
                       const grapheme::width_policy& policy) {
-	if (!picker.active || columns == 0 || max_rows == 0)
-		return surface{};
+	surface page;
+	render_picker(page, pool, picker, columns, max_rows, pens, policy);
+	return page;
+}
+
+void render_picker(surface& page, cluster_pool& pool, const picker_state& picker,
+                   std::uint16_t columns, std::uint16_t max_rows, const picker_pens& pens,
+                   const grapheme::width_policy& policy) {
+	page.cursor() = cursor_placement{};
+	if (!picker.active || columns == 0 || max_rows == 0) {
+		page.resize(0, 0);
+		return;
+	}
 	const std::size_t shown_rows =
 		std::min<std::size_t>(picker.row_count, static_cast<std::size_t>(max_rows - 1));
-	surface page{columns, static_cast<std::uint16_t>(1 + shown_rows)};
+	page.resize(columns, static_cast<std::uint16_t>(1 + shown_rows));
 
 	// THE HEADER: the host's word for the filter, then where the selection is in
 	// the list. Formatted into a stack buffer - this is every keystroke's repaint.
@@ -443,7 +466,6 @@ surface render_picker(cluster_pool& pool, const picker_state& picker, std::uint1
 		if (from < text.size())
 			paint_slice(pool, page, row, x, text.substr(from), pen, row_newline, policy);
 	}
-	return page;
 }
 
 } // namespace lesh::leshper

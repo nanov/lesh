@@ -1251,7 +1251,15 @@ private:
 	clock::time_point _keyboard_query_deadline{};
 	leshper::cluster_pool _pool;
 	leshper::blitter _blitter;
+	// THE DOUBLE BUFFER (#293). `render` lays out into `_next`, diffs it
+	// against `_previous`, then swaps the two - so each frame is drawn into the
+	// cells of the frame before last, and a warm repaint reaches no heap.
+	// `_next` holds nothing anybody reads between repaints: `lay_out` overwrites
+	// every field of it before it is diffed. `_reflowed` is the same reuse for
+	// the re-layout `frame_top_above_cursor` asks for on a resize.
 	leshper::layout _previous;
+	leshper::layout _next;
+	leshper::layout _reflowed;
 	bool _have_previous = false;
 
 	// THE PREVIOUS FRAME'S INPUT, kept beside the previous frame itself (#185).

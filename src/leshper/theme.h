@@ -197,7 +197,8 @@ public:
 	// INCREMENTAL, because the render path calls it: after the first turn it is
 	// a size comparison, and a binding that interns a new name mid-session
 	// costs exactly the new names. That is what keeps the repaint pin in
-	// allocation_tests.cpp - a constant per repaint - true with a theme in it.
+	// allocation_tests.cpp - zero per warm repaint since #293 - true with a
+	// theme in it.
 	void sync(const std::vector<std::string>& names) {
 		for (std::size_t id = _synced; id < names.size(); ++id) {
 			const theme_entry* found = find_default_style(names[id]);

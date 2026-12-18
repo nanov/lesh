@@ -349,6 +349,13 @@ struct layout {
 	// every reader that predates it correct.
 	std::uint16_t pager_rows = 0;
 
+	// The pager's or the picker's own picture (A-6, decision 6), as it was
+	// rendered before being copied into the bottom `pager_rows` of `screen`.
+	// Empty when neither shows. It is here so that a reused layout (#293)
+	// reuses these cells too; it is a function of the input like every other
+	// field, so it takes part in `operator==` without changing what equal means.
+	surface page;
+
 	// Rows of `screen` the edit line has: everything the pager did not take.
 	[[nodiscard]] std::uint16_t edit_rows() const noexcept {
 		return static_cast<std::uint16_t>(screen.rows() - pager_rows);
@@ -363,6 +370,14 @@ struct layout {
 // The function. Interns into `pool` - the one pool both surfaces of a diff
 // share (#112) - and touches nothing else.
 [[nodiscard]] layout lay_out(cluster_pool& pool, const layout_input& in);
+
+// The same function, writing into a layout the caller keeps (#293). Every
+// field of `reuse` is overwritten: afterwards it equals `lay_out(pool, in)`
+// whatever it held before, so this is still layout-as-value - nothing it held
+// is read, only its surfaces' capacity is kept. A caller that lays out into the
+// same object every repaint (the loop double-buffers two of them) reaches the
+// heap only when a frame is larger than any before it.
+void lay_out(cluster_pool& pool, const layout_input& in, layout& reuse);
 
 // F-38, and it is deliberately this thin: a resize is the same content laid out
 // at the new size, and there is nothing to reflow because there was nothing

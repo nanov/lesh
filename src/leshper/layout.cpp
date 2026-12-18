@@ -570,29 +570,48 @@ std::uint16_t first_visible_row(const geometry& content, std::uint16_t rows) {
 
 layout lay_out(cluster_pool& pool, const layout_input& in) {
 	layout made;
+	lay_out(pool, in, made);
+	return made;
+}
+
+void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
+	// BACK TO A FRESH LAYOUT'S VALUE FIRST, keeping only capacity (#293). Every
+	// field is reset here, before anything reads it, so nothing the caller's
+	// object held can reach the picture: both surfaces shrink to nothing (their
+	// vectors keep their storage) and their cursors go back to a new surface's.
+	made.content_rows = 0;
+	made.first_visible_row = 0;
+	made.cursor_row = 0;
+	made.cursor_column = 0;
+	made.pager_rows = 0;
+	made.screen.resize(0, 0);
+	made.screen.cursor() = cursor_placement{};
+	made.page.resize(0, 0);
+	made.page.cursor() = cursor_placement{};
+
 	// A size nobody has reported is not a size. An empty layout diffs to
 	// nothing and paints nothing, which is the honest answer before the loop's
 	// first winsize query.
 	if (in.columns == 0 || in.rows == 0)
-		return made;
+		return;
 
 	// THE PAGER FIRST, and that ordering is the decision (#138, layout.h note 6).
 	// Its rows come off the terminal's height BEFORE the edit view is windowed,
 	// so a long list narrows the window the buffer scrolls in rather than
 	// pushing the edit line off the screen. It renders into a surface of its own
 	// (A-6); this file only copies it.
-	surface page;
+	surface& page = made.page;
 	if (in.picker != nullptr && in.picker->active) {
 		// The picker's own budget is the pager's: half the screen, never the
 		// last row, so the edit line - which is the query - stays on screen.
-		page = render_picker(pool, *in.picker, in.columns, pager_row_budget(in.rows),
-		                     in.picker_pen, in.width);
+		render_picker(page, pool, *in.picker, in.columns, pager_row_budget(in.rows),
+		              in.picker_pen, in.width);
 	} else if (in.pager != nullptr && in.pager->showing()) {
 		const pager_grid grid =
 			measure_pager(*in.pager, in.columns, pager_row_budget(in.rows), in.width);
 		if (!grid.empty())
-			page = render_pager(pool, *in.pager, grid, in.pager_pen, in.file_colors,
-			                    in.width);
+			render_pager(page, pool, *in.pager, grid, in.pager_pen, in.file_colors,
+			             in.width);
 	}
 	const std::uint16_t pager_rows = page.rows();
 	// `pager_row_budget` never takes the last row, so this is at least one.
@@ -809,7 +828,6 @@ layout lay_out(cluster_pool& pool, const layout_input& in) {
 	screen.cursor().row = static_cast<std::uint16_t>(made.cursor_row - top);
 	screen.cursor().column = made.cursor_column;
 	screen.cursor().visible = true;
-	return made;
 }
 
 layout reflow(cluster_pool& pool, layout_input in, const resize_event& to) {

@@ -1957,7 +1957,7 @@ void event_loop::render() {
 	// last repaint. Here rather than at `attach_registry` because a binding may
 	// intern a name at any time, and incremental so that it is a size comparison
 	// on every repaint after the first - which is what keeps the repaint pin in
-	// allocation_tests.cpp a constant with highlighting in it.
+	// allocation_tests.cpp at zero with highlighting in it.
 	if (_registry != nullptr) {
 		_theme.sync(_registry->styles);
 		// And the user's own opinion over it (#216), read live from the shell.
@@ -2010,7 +2010,11 @@ void event_loop::render() {
 		                                        shell_var("TERM"), shell_var("COLORTERM"));
 	}
 
-	leshper::layout desired = lay_out(_pool, in);
+	// INTO THE SPARE BUFFER (#293): `_next` is the frame before last, whose
+	// cells `lay_out` resets and reuses. The swap below makes this frame the
+	// previous one. A repaint the size of the last two allocates nothing.
+	lay_out(_pool, in, _next);
+	const leshper::layout& desired = _next;
 
 	_out.clear();
 	if (_have_previous && can_diff(_previous, desired)) {
@@ -2051,12 +2055,13 @@ void event_loop::render() {
 		}
 	}
 
-	_previous = std::move(desired);
+	// A swap of two layouts trades their vectors' storage, and allocates nothing.
+	std::swap(_previous, _next);
 	_have_previous = true;
 	// The input beside the picture, so the next repaint can ask where the
 	// terminal has since moved this frame's top row to (#185). `assign` into
-	// strings that already have the capacity, which is what keeps the per-render
-	// cost the constant `ALoopRepaintCostsAConstantThatDoesNotGrow` pins.
+	// strings that already have the capacity, which is what keeps the repaint
+	// at the zero `AWarmLoopRepaintAllocatesNothing` pins.
 	_previous_input.prompt.assign(in.prompt);
 	_previous_input.continuation.assign(in.continuation);
 	_previous_input.buffer.assign(in.buffer);
@@ -2200,8 +2205,8 @@ event_loop::replaced_frame event_loop::frame_top_above_cursor() {
 	// `\n` where ESC[B would have done, an identical one-row move anywhere above
 	// the screen's bottom; a row reported existing that is not there is the ESC[B
 	// clamp this ticket is about. Under-report, never over-report.
-	const leshper::layout reflowed = lay_out(_pool, was);
-	return {reflowed.screen.cursor(), reflowed.screen.rows()};
+	lay_out(_pool, was, _reflowed);
+	return {_reflowed.screen.cursor(), _reflowed.screen.rows()};
 }
 
 // ---------------------------------------------------------------------------

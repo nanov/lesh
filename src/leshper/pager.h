@@ -21,7 +21,7 @@
 //   rule below is testable by calling it.
 //
 //   THE PICTURE is here too, and it is A-6's "own internal surface, unexposed":
-//   `render_pager` mints a `surface` of its own and layout COPIES it below the
+//   `render_pager` paints a `surface` of its own and layout COPIES it below the
 //   edit line. Not painted straight into the screen, and the difference is the
 //   whole of A-6 - the pager's coordinates are the pager's, so a test asserts a
 //   grid that has no prompt in it, and the day the §8 surface API exists this
@@ -215,6 +215,15 @@ struct pager_pens {
 	const pager_pens& pens = {}, const file_palette::palette* colors = nullptr,
 	const grapheme::width_policy& policy = grapheme::default_width_policy);
 
+// The same picture into a surface the caller keeps (#293): `into` is resized
+// and cleared, so its cells are reused and a warm repaint of an open menu
+// reaches no heap. What it ends up holding is exactly what the overload above
+// returns - its cursor included - whatever it held before.
+void render_pager(surface& into, cluster_pool& pool, const pager_state& pager,
+                  const pager_grid& grid, const pager_pens& pens = {},
+                  const file_palette::palette* colors = nullptr,
+                  const grapheme::width_policy& policy = grapheme::default_width_policy);
+
 // ---------------------------------------------------------------------------
 // The operations a key performs. Pure, over the state; the ABI doors in
 // registry.cpp are one call each into here.
@@ -310,5 +319,10 @@ struct picker_pens {
 	cluster_pool& pool, const picker_state& picker, std::uint16_t columns,
 	std::uint16_t max_rows, const picker_pens& pens = {},
 	const grapheme::width_policy& policy = grapheme::default_width_policy);
+
+// Into a surface the caller keeps, as `render_pager`'s second overload (#293).
+void render_picker(surface& into, cluster_pool& pool, const picker_state& picker,
+                   std::uint16_t columns, std::uint16_t max_rows, const picker_pens& pens = {},
+                   const grapheme::width_policy& policy = grapheme::default_width_policy);
 
 } // namespace lesh::leshper
