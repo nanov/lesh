@@ -1349,6 +1349,7 @@ private:
 		const uint32_t first = _index;
 		const uint32_t mark = mark_scratch();
 		bool seen_command_name = false;
+		bool declaring = false;
 
 		while (!ends_command(peek().kind)) {
 			// A reserved word is only a keyword in COMMAND position. `echo done`
@@ -1407,11 +1408,31 @@ private:
 						kind = node_kind::assignment;
 					} else {
 						seen_command_name = true;
+						declaring = declares_arrays(text_of_token(at));
 						// The flip IS the classification: this word names the
 						// command (#103). The expander treats it exactly as
 						// ordinary; the role is for the readers that resolve it -
 						// highlighter, completer.
 						role = word_role::command_name;
+					}
+				} else if (declaring) [[unlikely]] {
+					// `local f=(a b)` and `typeset f[2]=x` (#285): an operand of a
+					// declaration builtin that only zsh's grammar can spell. A
+					// plain `name=value` stays a word, which the declaration scan
+					// already expands as an assignment.
+					const assignment_head head = classify_head(text_of_token(at));
+					if (head.list_capable && (head.flags & extended_append) == 0 &&
+					    peek().kind == token_kind::lparen &&
+					    (peek().flags & flag_preceded_by_blank) == 0) {
+						_scratch.push(parse_array_list(at, head.flags | extended_operand));
+						continue;
+					}
+					if ((head.flags & extended_subscript) != 0 &&
+					    (head.flags & extended_append) == 0) {
+						_scratch.push(word_node(at, node_kind::extended_assignment,
+						                        static_cast<word_role>(head.flags |
+						                                               extended_operand)));
+						continue;
 					}
 				}
 				_scratch.push(word_node(at, kind, role));

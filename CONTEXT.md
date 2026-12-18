@@ -51,6 +51,20 @@ variable rather than to a separate list, so a name can be readonly while **unset
 `readonly x` then `x=1` fails, and `${x-unset}` still says unset.
 _Avoid_: constant, immutable, frozen.
 
+**Local variable** _[curated]_:
+A binding made by `local`, or by `typeset` without `-g`, inside a function. It
+hides the binding the caller could see until the function returns, and every
+function called meanwhile sees and writes it: dynamic scope, as in zsh. At the
+top level there is nothing to hide and both make a global (#285, ADR-0015).
+_Avoid_: scoped variable, private variable (zsh's `private` is a different thing).
+
+**Attribute** _[curated]_:
+A `typeset` letter that changes what a variable reads as: `-i` integer, `-l`/`-u`
+case, `-L`/`-R`/`-Z` justification, `-U` unique elements. The value is stored as
+readers see it and the text as assigned is kept for `typeset -p`. Export and
+readonly are flags, not attributes, though `typeset -x` and `-r` set them.
+_Avoid_: type, property.
+
 **Subscript** _[curated]_:
 What sits between the brackets in `$var[key]` — the selector into a map or an array.
 On an Array it is arithmetic and 1-based, a negative one counts from the end, and

@@ -251,6 +251,99 @@ public:
 	// Puts it back. A refusal - the command made the name readonly - is the
 	// correct outcome and nobody is told: a readonly variable stays readonly.
 	void restore_value(saved_value&& saved);
+	// `x+=v` on a scalar or an unset name: text appended, or - on a `typeset
+	// -i` integer - the value added, as zsh does. One table lookup for the
+	// common case. False when refused, worded as `set`'s refusals are.
+	[[nodiscard]] bool append_scalar(std::string_view name, std::string_view value);
+
+	// --- function scope and attributes (#285) ----------------------------------
+	//
+	// DYNAMIC SCOPE, zsh's. The table always holds the INNERMOST binding of every
+	// name, so a read is the one hash lookup it always was and nothing on the
+	// lookup or assignment path knows scopes exist. `local x` inside a function
+	// moves the binding it hides - value, flags, attributes and Array slot, no
+	// byte copied - onto an undo list, and leaving the function puts every
+	// hidden binding of that call back. The undo list is per call, so a return
+	// costs what that call declared and never a scan of the table.
+	//
+	// Restoring re-runs the hooks a write runs (PATH, OPTIND, FUNCNEST, the
+	// history settings), so `local PATH=...` cannot leave the command hash
+	// pointing into the function's PATH after it returns. IFS needs no hook:
+	// every reader asks the table.
+	//
+	// The level of a binding - which call made it, 0 for a global - is not
+	// stored on the variable: it is where on the undo list the name was hidden,
+	// which only the declaration builtins and their listings ever ask.
+	void enter_function_scope() { _scope_marks.push_back(static_cast<uint32_t>(_shadowed.size())); }
+	void leave_function_scope() noexcept;
+	// How many function calls deep the shell is, zsh's `locallevel`.
+	[[nodiscard]] uint32_t scope_level() const noexcept {
+		return static_cast<uint32_t>(_scope_marks.size());
+	}
+	// The level that made `name`'s current binding: the call whose `local` hid
+	// the one before it, or 0 for a global.
+	[[nodiscard]] uint32_t binding_level(std::string_view name) const noexcept;
+	// A NEW BINDING for `name` in the running call, the old one hidden. Set and
+	// empty, unexported, without attributes - what zsh's `local x` makes, even
+	// over a readonly global. When `name` is already local to this call, the
+	// binding is left as it is and false comes back; true when one was made.
+	// At level 0 there is no call to scope it to and nothing is hidden.
+	bool make_local(std::string_view name);
+
+	// zsh's `typeset` attributes. Bits in a byte the variable had as padding,
+	// so a variable without one pays one byte test on a write and nothing on a
+	// read: a value is STORED as readers see it (case-converted, justified,
+	// evaluated) and the text as assigned is kept beside it, for `typeset -p`
+	// and for an attribute that is later taken away.
+	enum attribute : uint8_t {
+		attr_integer = 1u << 0,  // -i: every assignment is evaluated arithmetically
+		attr_lower = 1u << 1,    // -l
+		attr_upper = 1u << 2,    // -u
+		attr_left = 1u << 3,     // -L: left-justified to the width
+		attr_right = 1u << 4,    // -R: right-justified to the width
+		attr_zero = 1u << 5,     // -Z: right-justified, zero-filled
+		attr_unique = 1u << 6,   // -U: an Array keeps the first of equal elements
+	};
+	// The attributes that change how a scalar's value reads.
+	static constexpr uint8_t kValueAttributes =
+		attr_integer | attr_lower | attr_upper | attr_left | attr_right | attr_zero;
+	[[nodiscard]] uint8_t attributes(std::string_view name) const noexcept;
+	// The width -L, -R or -Z justify to; 0 when none was given.
+	[[nodiscard]] uint32_t attribute_width(std::string_view name) const noexcept;
+	// Turns `on` on and `off` off, and re-derives the value from the text as
+	// assigned. `width` replaces the justification width when non-zero. An
+	// Array takes only -U. False when the name is readonly.
+	[[nodiscard]] bool change_attributes(std::string_view name, uint8_t on, uint8_t off,
+	                                     uint32_t width);
+	// The value as ASSIGNED, before the attributes made it what readers see:
+	// what `typeset -p` prints. The plain value when there are none.
+	[[nodiscard]] bool assigned_text(std::string_view name, std::string_view& out) const;
+	// Whether `name` is local to some running call.
+	[[nodiscard]] bool is_local(std::string_view name) const noexcept {
+		return binding_level(name) != 0;
+	}
+
+	// AN ARRAY OPERAND of a declaration builtin (#285): `local f=(a b)`,
+	// `typeset f[2]=x`, `typeset f[2,3]=(y)`. The executor expands it while it
+	// builds argv - argv[index] holds the bare name - and the builtin assigns
+	// it in its turn among the other operands, which is what lets `local
+	// f=() f[2]=x` make the local first. Owned here rather than viewed, so no
+	// arena's lifetime is in question; only a command that has one pays.
+	struct declaration_operand {
+		size_t index = 0;
+		// argv[index] itself, the string and not its text: how a builtin tells
+		// its own command's operands from any other's.
+		const char* text = nullptr;
+		bool subscripted = false;
+		bool range = false;      // `[a,b]`
+		bool list = false;       // `=( ... )`
+		int64_t first = 0;
+		int64_t last = 0;
+		std::vector<std::string> values;  // the list's fields, or the one value
+	};
+	[[nodiscard]] std::vector<declaration_operand>& declaration_operands() noexcept {
+		return _declaration_operands;
+	}
 
 	// --- the working directory, logical and physical --------------------------
 	//
@@ -307,6 +400,8 @@ public:
 	// set() would refuse it.
 
 	void mark_exported(std::string_view name);
+	// `typeset +x` (#285): the flag taken away, the value kept.
+	void unmark_exported(std::string_view name);
 	void mark_readonly(std::string_view name);
 	[[nodiscard]] bool is_readonly(std::string_view name) const;
 
@@ -1171,6 +1266,9 @@ private:
 		// the environment block leaves it out - otherwise `export x` would send an
 		// empty x to every child, which dash does not (#71).
 		bool assigned = true;
+		// `typeset` attributes (#285), in the byte of padding after the flags.
+		// With any of kValueAttributes set, `_attribute_extras` has an entry.
+		uint8_t attrs = 0;
 		origin where{};
 		// Which `_arrays` entry holds this name's elements, plus one; zero is a
 		// scalar (#283). In the padding after `where`: see the assert below.
@@ -1185,7 +1283,45 @@ private:
 		origin where;
 	};
 	static_assert(sizeof(variable) == sizeof(variable_without_arrays),
-	              "an array slot must not grow the scalar variable");
+	              "an array slot and the attributes must not grow the scalar variable");
+
+	// What a variable with value attributes keeps beside it (#285): the text as
+	// assigned, and the justification width. Keyed by name, and touched only
+	// when the variable's attribute byte says there is something here.
+	struct attribute_extra {
+		std::string raw;
+		uint32_t width = 0;
+	};
+	std::unordered_map<std::string, attribute_extra, lesh::transparent_string_hash,
+	                   std::equal_to<>> _attribute_extras;
+	// The value readers see, from the text as assigned. False with the
+	// refusal worded when an integer's expression does not evaluate.
+	// An integer's text is evaluated only when `evaluate_integer` says so; its
+	// attribute still decides how -Z pads.
+	[[nodiscard]] bool derive_value(uint8_t attrs, uint32_t width, std::string_view raw,
+	                                std::string& out, bool evaluate_integer);
+	// The write a variable with value attributes takes instead of the plain one.
+	[[nodiscard]] bool set_with_attributes(variable& v, std::string_view name,
+	                                       std::string_view value);
+	// Drops a variable's attributes and what they keep.
+	void clear_attributes(variable& v, std::string_view name) noexcept;
+	// -U: equal elements after the first are dropped.
+	void make_unique(variable& v);
+
+	// THE UNDO LIST (#285). One record per binding a `local` hid, in the order
+	// they were hidden; `_scope_marks[k]` is where call k+1's records start.
+	struct shadowed {
+		std::string name;
+		bool existed = false;     // false: the name had no binding to hide
+		bool had_extra = false;
+		variable saved;           // owns the hidden binding's Array slot, if any
+		attribute_extra extra;
+	};
+	std::vector<shadowed> _shadowed;
+	std::vector<uint32_t> _scope_marks;
+	std::vector<declaration_operand> _declaration_operands;
+	// The hooks a write to `name` runs, for a binding put back. nullptr: unset.
+	void rerun_write_hooks(std::string_view name, const std::string_view* value) noexcept;
 
 	// An Array's elements (#283), packed: every element's bytes concatenated in
 	// `bytes`, and `ends[i]` one past element i's last byte, so `ends.size()` is

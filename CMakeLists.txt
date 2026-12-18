@@ -234,6 +234,7 @@ add_library(lesh_runtime STATIC
 	src/runtime/arithmetic.h
 	src/runtime/builtin_print.cpp
 	src/runtime/builtin_printf.cpp
+	src/runtime/builtin_typeset.cpp
 	src/runtime/builtins.cpp
 	src/runtime/builtins.h
 	src/runtime/builtins_utility.cpp
@@ -687,6 +688,7 @@ add_executable(lesh_tests
 	tests/unit/working_directory_tests.cpp
 	tests/unit/allocation_tests.cpp
 	tests/unit/array_tests.cpp
+	tests/unit/typeset_tests.cpp
 	tests/unit/arithmetic_tests.cpp
 	tests/unit/builtin_registry_tests.cpp
 	tests/unit/cd_tests.cpp

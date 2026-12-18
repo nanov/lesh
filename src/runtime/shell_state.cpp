@@ -752,6 +752,13 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 		if (refuse_history_value(name, value))
 			return false;
 		note_history_setting(name, &value);
+		// `typeset -i`, `-u`, `-L` and the rest (#285): one byte test here is
+		// all a variable without them pays.
+		if ((it->second.attrs & kValueAttributes) != 0) [[unlikely]] {
+			if (where != nullptr)
+				it->second.where = *where;
+			return set_with_attributes(it->second, name, value);
+		}
 		// The environment moves unless the name was already in it with this
 		// very value: `PATH="$PATH"` and a `cd .` rebuild nothing (#288).
 		const bool unchanged = in_environment(it->second) && it->second.value == value;
@@ -814,6 +821,14 @@ void shell_state::mark_exported(std::string_view name) {
 	// a child sees NOTHING rather than `x=`. Measured: `dash -c 'export A; env'`
 	// prints no A line, and `sh -c 'echo ${A-unset}'` under it says unset (#71).
 	_vars.emplace(std::string(name), variable{std::string{}, true, false, false});
+}
+
+void shell_state::unmark_exported(std::string_view name) {
+	const auto it = _vars.find(name);
+	if (it == _vars.end() || !it->second.exported)
+		return;
+	note_write(in_environment(it->second));
+	it->second.exported = false;
 }
 
 void shell_state::mark_readonly(std::string_view name) {
@@ -880,6 +895,8 @@ bool shell_state::unset(std::string_view name) {
 		note_write(in_environment(it->second));
 		if (it->second.array_slot != 0)
 			release_array(it->second);
+		if (it->second.attrs != 0)
+			clear_attributes(it->second, name);
 		_vars.erase(it);
 		return true;
 	}
@@ -1095,6 +1112,13 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 		// spare rebuild and nothing else.
 		note_write(in_environment(it->second));
 		it->second.exported = it->second.exported || _options.all_export;
+		// An Array carries -U and no value attribute (#285): zsh's `typeset
+		// -R10 a=(x y)` justifies nothing.
+		if ((it->second.attrs & kValueAttributes) != 0) [[unlikely]] {
+			const uint8_t keep = it->second.attrs & attr_unique;
+			clear_attributes(it->second, name);
+			it->second.attrs = keep;
+		}
 		return &it->second;
 	}
 	note_write(false);
@@ -1163,8 +1187,11 @@ bool shell_state::set_array(std::string_view name, std::span<const std::string_v
 	variable* v = array_target(name, created);
 	if (v == nullptr)
 		return false;
-	if (fill_array(*v, elements, false))
+	if (fill_array(*v, elements, false)) {
+		if ((v->attrs & attr_unique) != 0) [[unlikely]]
+			make_unique(*v);
 		return true;
+	}
 	if (created)
 		_vars.erase(_vars.find(name));
 	return false;
@@ -1175,8 +1202,11 @@ bool shell_state::append_array(std::string_view name, std::span<const std::strin
 	variable* v = array_target(name, created);
 	if (v == nullptr)
 		return false;
-	if (fill_array(*v, elements, true))
+	if (fill_array(*v, elements, true)) {
+		if ((v->attrs & attr_unique) != 0) [[unlikely]]
+			make_unique(*v);
 		return true;
+	}
 	if (created)
 		_vars.erase(_vars.find(name));
 	return false;
@@ -1312,6 +1342,8 @@ bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
 		release_array(*v);
 		_vars.erase(_vars.find(name));
 	}
+	if (ok && (v->attrs & attr_unique) != 0) [[unlikely]]
+		make_unique(*v);
 	return ok;
 }
 
@@ -1549,6 +1581,403 @@ char** shell_state::environment_block(std::span<const std::string_view> prefix) 
 	}
 	_overlay_pointers.push_back(nullptr);
 	return _overlay_pointers.data();
+}
+
+// --- function scope and attributes (#285) -------------------------------------
+
+namespace {
+
+bool is_blank(char c) noexcept { return c == ' ' || c == '\t'; }
+
+// Characters, not bytes: a UTF-8 continuation byte starts none.
+size_t characters(std::string_view text) noexcept {
+	size_t n = 0;
+	for (const char c : text)
+		n += (static_cast<unsigned char>(c) & 0xc0) != 0x80;
+	return n;
+}
+
+// The byte offset at which character `index` starts; `text.size()` past the end.
+size_t character_offset(std::string_view text, size_t index) noexcept {
+	size_t at = 0;
+	for (; at < text.size(); ++at) {
+		if ((static_cast<unsigned char>(text[at]) & 0xc0) == 0x80)
+			continue;
+		if (index == 0)
+			return at;
+		--index;
+	}
+	return at;
+}
+
+// zsh's -L: leading blanks dropped (and zeros, with -Z), then cut or padded
+// with blanks on the right to `width` characters.
+void justify_left(std::string& value, uint32_t width, bool drop_zeros) {
+	size_t from = 0;
+	while (from < value.size() && (is_blank(value[from]) || (drop_zeros && value[from] == '0')))
+		++from;
+	value.erase(0, from);
+	const size_t n = characters(value);
+	if (n > width)
+		value.resize(character_offset(value, width));
+	else
+		value.append(width - n, ' ');
+}
+
+// zsh's -R and -Z (params.c, getstrvalue): padded on the left to `width`, or
+// cut to its last `width` characters. -Z pads with zeros when, past any
+// leading blanks (and an integer's minus sign), a digit comes next - and pads
+// AFTER those blanks and that sign, so ` 43` is ` 000000043` and an integer's
+// `-42` is `-000000042`.
+void justify_right(std::string& value, uint32_t width, bool zeros, bool numeric) {
+	const size_t n = characters(value);
+	if (n >= width) {
+		value.erase(0, character_offset(value, n - width));
+		return;
+	}
+	size_t prefix = 0;
+	bool zero = false;
+	if (zeros) {
+		size_t t = 0;
+		while (t < value.size() && is_blank(value[t]))
+			++t;
+		if (numeric && t < value.size() && value[t] == '-')
+			++t;
+		prefix = t;
+		zero = t < value.size() && (numeric || (value[t] >= '0' && value[t] <= '9'));
+	}
+	value.insert(prefix, width - n, zero ? '0' : ' ');
+}
+
+} // namespace
+
+bool shell_state::derive_value(uint8_t attrs, uint32_t width, std::string_view raw,
+                               std::string& out, bool evaluate_integer) {
+	out.assign(raw);
+	if (evaluate_integer && (attrs & attr_integer) != 0) {
+		// Blank is zero, as `$((  ))` is.
+		size_t first = 0;
+		while (first < raw.size() && (is_blank(raw[first]) || raw[first] == '\n'))
+			++first;
+		int64_t number = 0;
+		if (first < raw.size()) {
+			const arithmetic_result r = evaluate(raw, *this);
+			if (!r.ok) {
+				t_refusal_text.assign(r.error != nullptr ? r.error : "bad math expression");
+				t_refusal = t_refusal_text.c_str();
+				return false;
+			}
+			number = r.value;
+		}
+		out = std::to_string(number);
+	}
+	if ((attrs & (attr_lower | attr_upper)) != 0) {
+		const bool upper = (attrs & attr_upper) != 0;
+		for (char& c : out) {
+			if (upper && c >= 'a' && c <= 'z')
+				c = static_cast<char>(c - 'a' + 'A');
+			else if (!upper && c >= 'A' && c <= 'Z')
+				c = static_cast<char>(c - 'A' + 'a');
+		}
+	}
+	if (width != 0) {
+		if ((attrs & attr_left) != 0)
+			justify_left(out, width, (attrs & attr_zero) != 0);
+		else if ((attrs & (attr_right | attr_zero)) != 0)
+			justify_right(out, width, (attrs & attr_zero) != 0, (attrs & attr_integer) != 0);
+	}
+	return true;
+}
+
+bool shell_state::set_with_attributes(variable& v, std::string_view name, std::string_view value) {
+	auto found = _attribute_extras.find(name);
+	if (found == _attribute_extras.end())
+		found = _attribute_extras.emplace(std::string(name), attribute_extra{}).first;
+	attribute_extra& extra = found->second;
+	std::string number;
+	if ((v.attrs & attr_integer) != 0) {
+		if (!derive_value(attr_integer, 0, value, number, true))
+			return false;
+		value = number;
+	}
+	// The text as assigned is kept; an integer keeps the number it came to, so
+	// `typeset -p` prints `i=3` for `i=1+2`, as zsh does.
+	std::string raw{value};
+	// zsh: a -L, -R or -Z with no width takes the first value's.
+	if (extra.width == 0 && (v.attrs & (attr_left | attr_right | attr_zero)) != 0)
+		extra.width = static_cast<uint32_t>(characters(raw));
+	std::string shown;
+	if (!derive_value(v.attrs, extra.width, raw, shown, false))
+		return false;
+	extra.raw = std::move(raw);
+	const bool unchanged = in_environment(v) && v.value == shown;
+	if (v.array_slot != 0)
+		release_array(v);
+	v.value = std::move(shown);
+	v.exported = v.exported || _options.all_export;
+	v.assigned = true;
+	note_write(v.exported && !unchanged);
+	return true;
+}
+
+void shell_state::clear_attributes(variable& v, std::string_view name) noexcept {
+	if ((v.attrs & kValueAttributes) != 0) {
+		const auto it = _attribute_extras.find(name);
+		if (it != _attribute_extras.end())
+			_attribute_extras.erase(it);
+	}
+	v.attrs = 0;
+}
+
+void shell_state::make_unique(variable& v) {
+	array_storage& a = storage_of(v);
+	const array_view view{a.bytes.data(), a.ends.data(), static_cast<uint32_t>(a.ends.size())};
+	std::vector<std::string_view> kept;
+	kept.reserve(view.count);
+	for (uint32_t i = 0; i < view.count; ++i) {
+		const std::string_view e = view[i];
+		if (std::find(kept.begin(), kept.end(), e) == kept.end())
+			kept.push_back(e);
+	}
+	if (kept.size() == view.count)
+		return;
+	array_storage fresh;
+	for (const std::string_view e : kept) {
+		fresh.bytes.insert(fresh.bytes.end(), e.begin(), e.end());
+		fresh.ends.push_back(static_cast<uint32_t>(fresh.bytes.size()));
+	}
+	a = std::move(fresh);
+}
+
+uint8_t shell_state::attributes(std::string_view name) const noexcept {
+	const auto it = _vars.find(name);
+	return it == _vars.end() ? 0 : it->second.attrs;
+}
+
+uint32_t shell_state::attribute_width(std::string_view name) const noexcept {
+	const auto it = _attribute_extras.find(name);
+	return it == _attribute_extras.end() ? 0 : it->second.width;
+}
+
+bool shell_state::assigned_text(std::string_view name, std::string_view& out) const {
+	const auto it = _vars.find(name);
+	if (it == _vars.end() || !it->second.assigned || it->second.array_slot != 0)
+		return false;
+	if ((it->second.attrs & kValueAttributes) != 0) {
+		const auto extra = _attribute_extras.find(name);
+		if (extra != _attribute_extras.end()) {
+			out = extra->second.raw;
+			return true;
+		}
+	}
+	out = it->second.value;
+	return true;
+}
+
+bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t off,
+                                    uint32_t width) {
+	t_refusal = nullptr;
+	const auto it = _vars.find(name);
+	if (it == _vars.end())
+		return true;
+	variable& v = it->second;
+	if (v.readonly && (on != 0 || off != 0))
+		return false;
+	if (v.array_slot != 0) {
+		// An Array takes -U and nothing else.
+		const uint8_t was = v.attrs;
+		v.attrs = static_cast<uint8_t>((v.attrs | (on & attr_unique)) & ~(off & attr_unique));
+		if ((v.attrs & attr_unique) != 0 && (was & attr_unique) == 0)
+			make_unique(v);
+		return true;
+	}
+	const auto now = static_cast<uint8_t>((v.attrs | on) & ~off);
+	if ((now & kValueAttributes) == 0) {
+		// The last value attribute gone: the value is the text as assigned again.
+		if ((v.attrs & kValueAttributes) != 0) {
+			const auto extra = _attribute_extras.find(name);
+			if (extra != _attribute_extras.end()) {
+				if (v.assigned)
+					v.value = std::move(extra->second.raw);
+				_attribute_extras.erase(extra);
+			}
+			note_write(in_environment(v));
+		}
+		v.attrs = now;
+		return true;
+	}
+	std::string raw;
+	if ((v.attrs & kValueAttributes) != 0) {
+		const auto extra = _attribute_extras.find(name);
+		if (extra != _attribute_extras.end())
+			raw = extra->second.raw;
+	} else {
+		raw = v.value;
+	}
+	const uint8_t was = v.attrs;
+	attribute_extra& extra = _attribute_extras[std::string(name)];
+	const uint32_t was_width = extra.width;
+	if (width != 0)
+		extra.width = width;
+	v.attrs = now;
+	if (!v.assigned) {
+		extra.raw = std::move(raw);
+		return true;
+	}
+	// Re-derived as if assigned again, which also evaluates an integer.
+	if (!set_with_attributes(v, name, raw)) {
+		v.attrs = was;
+		if ((was & kValueAttributes) == 0) {
+			_attribute_extras.erase(std::string(name));
+		} else {
+			extra.raw = std::move(raw);
+			extra.width = was_width;
+		}
+		return false;
+	}
+	return true;
+}
+
+bool shell_state::append_scalar(std::string_view name, std::string_view value) {
+	if (_editor_console == nullptr) {
+		const auto it = _vars.find(name);
+		if (it != _vars.end() && it->second.assigned && it->second.array_slot == 0 &&
+		    (it->second.attrs & kValueAttributes) != 0) [[unlikely]] {
+			const auto extra = _attribute_extras.find(name);
+			std::string joined = extra != _attribute_extras.end() ? extra->second.raw
+			                                                      : it->second.value;
+			// zsh: `+=` on an integer adds.
+			if ((it->second.attrs & attr_integer) != 0) {
+				joined.insert(0, "(");
+				joined.append(")+(");
+				joined.append(value);
+				joined.push_back(')');
+			} else {
+				joined.append(value);
+			}
+			return set(name, joined);
+		}
+	}
+	std::string_view previous;
+	if (lookup(name, previous)) {
+		// A copy, because the write replaces the bytes `previous` views.
+		std::string joined{previous};
+		joined.append(value);
+		return set(name, joined);
+	}
+	return set(name, value);
+}
+
+void shell_state::rerun_write_hooks(std::string_view name, const std::string_view* value) noexcept {
+	if (name == "OPTIND")
+		_getopts_offset = 0;
+	else if (name == "PATH")
+		_commands.clear();
+	else if (name == "FUNCNEST")
+		note_function_nest(value);
+	else
+		note_history_setting(name, value);
+}
+
+bool shell_state::make_local(std::string_view name) {
+	const auto it = _vars.find(name);
+	const auto fresh = [&] {
+		_vars.emplace(std::piecewise_construct, std::forward_as_tuple(name),
+		              std::forward_as_tuple(std::string_view{}, false));
+		note_write(false);
+		const std::string_view empty;
+		rerun_write_hooks(name, &empty);
+	};
+	if (_scope_marks.empty()) {
+		if (it != _vars.end())
+			return false;
+		fresh();
+		return true;
+	}
+	for (size_t i = _scope_marks.back(); i < _shadowed.size(); ++i) {
+		if (_shadowed[i].name != name)
+			continue;
+		// Local to this call already. Unset since, it is set and empty again.
+		if (it != _vars.end())
+			return false;
+		fresh();
+		return true;
+	}
+	shadowed record;
+	record.name.assign(name);
+	if (it == _vars.end()) {
+		_shadowed.push_back(std::move(record));
+		fresh();
+		return true;
+	}
+	record.existed = true;
+	const bool was_in_environment = in_environment(it->second);
+	if ((it->second.attrs & kValueAttributes) != 0) {
+		const auto extra = _attribute_extras.find(name);
+		if (extra != _attribute_extras.end()) {
+			record.extra = std::move(extra->second);
+			record.had_extra = true;
+			_attribute_extras.erase(extra);
+		}
+	}
+	// The hidden binding MOVES: its string and its Array slot go with it, and
+	// nothing is copied.
+	record.saved = std::move(it->second);
+	it->second = variable{std::string_view{}, false};
+	_shadowed.push_back(std::move(record));
+	note_write(was_in_environment);
+	const std::string_view empty;
+	rerun_write_hooks(name, &empty);
+	return true;
+}
+
+void shell_state::leave_function_scope() noexcept {
+	const uint32_t mark = _scope_marks.back();
+	_scope_marks.pop_back();
+	while (_shadowed.size() > mark) {
+		shadowed& record = _shadowed.back();
+		bool environment_changed = false;
+		auto it = _vars.find(record.name);
+		if (it != _vars.end()) {
+			environment_changed = in_environment(it->second);
+			if (it->second.array_slot != 0)
+				release_array(it->second);
+			if (it->second.attrs != 0)
+				clear_attributes(it->second, record.name);
+			if (!record.existed) {
+				_vars.erase(it);
+				it = _vars.end();
+			}
+		}
+		const std::string* restored = nullptr;
+		if (record.existed) {
+			if (it == _vars.end())
+				it = _vars.emplace(record.name, variable{}).first;
+			it->second = std::move(record.saved);
+			if (record.had_extra)
+				_attribute_extras.insert_or_assign(record.name, std::move(record.extra));
+			environment_changed = environment_changed || in_environment(it->second);
+			if (it->second.assigned && it->second.array_slot == 0)
+				restored = &it->second.value;
+		}
+		std::string_view value;
+		if (restored != nullptr)
+			value = *restored;
+		rerun_write_hooks(record.name, restored != nullptr ? &value : nullptr);
+		note_write(environment_changed);
+		_shadowed.pop_back();
+	}
+}
+
+uint32_t shell_state::binding_level(std::string_view name) const noexcept {
+	for (size_t r = _shadowed.size(); r-- > 0;) {
+		if (_shadowed[r].name != name)
+			continue;
+		return static_cast<uint32_t>(
+			std::upper_bound(_scope_marks.begin(), _scope_marks.end(), static_cast<uint32_t>(r)) -
+			_scope_marks.begin());
+	}
+	return 0;
 }
 
 } // namespace lesh::runtime

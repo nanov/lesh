@@ -166,7 +166,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-constexpr std::array<builtin_descriptor, 40> kBuiltinRegistry = {{
+constexpr std::array<builtin_descriptor, 46> kBuiltinRegistry = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -275,6 +275,22 @@ constexpr std::array<builtin_descriptor, 40> kBuiltinRegistry = {{
 	{"umask", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "umask [-p] [-S] [mode]"},
 	{"unalias", builtin_kind::regular, builtin_home::table},
+	// zsh's declaration builtins and option switches (#285), reported by name
+	// for `print`'s reason: each exists to change the shell it runs in, and no
+	// sh script can have meant anything else by these names. Regular, as in
+	// zsh: a bad operand reports and the script carries on.
+	{"declare", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "declare [-aiglLmpRrUuxZ] [+gilLmRrUuxZ] [name[=value]...]"},
+	{"integer", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "integer [-glLmpRrUuxZ] [name[=value]...]"},
+	{"local", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "local [-ailLmpRrUuxZ] [name[=value]...]"},
+	{"setopt", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "setopt [option...]"},
+	{"typeset", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "typeset [-aiglLmpRrUuxZ] [+gilLmRrUuxZ] [name[=value]...]"},
+	{"unsetopt", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "unsetopt [option...]"},
 	{"wait", builtin_kind::regular, builtin_home::executor, builtin_report::name,
 	 "wait [pid...]"},
 }};
@@ -633,6 +649,12 @@ builtin_result builtin_printf(shell_state& state, char** argv);
 
 // `print` (#294), zsh's, defined in builtin_print.cpp.
 builtin_result builtin_print(shell_state& state, char** argv);
+
+// `typeset`, `declare`, `local`, `integer`, `setopt` and `unsetopt` (#285),
+// defined in builtin_typeset.cpp.
+builtin_result builtin_typeset(shell_state& state, char** argv);
+builtin_result builtin_setopt(shell_state& state, char** argv);
+builtin_result builtin_unsetopt(shell_state& state, char** argv);
 
 // `fc` (#274), whose `-s` and `-e` forms RUN a command line: `run(self,
 // text)` is the executor's `eval`, and its status is `fc`'s.

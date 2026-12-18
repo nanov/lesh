@@ -2052,7 +2052,11 @@ bool tree_walking_executor::try_run_function(const tree&, arena_array<char*>& ar
 	// would think it was outermost.
 	const int caller_loops = _loop_depth;
 	_loop_depth = 0;
+	// A call is a SCOPE for `local` (#285): whatever the body hid is put back
+	// when it returns, by however the body ended.
+	_state.enter_function_scope();
 	status = run_node(*target.tree, target.body);
+	_state.leave_function_scope();
 	_loop_depth = caller_loops;
 	--_function_depth;
 
@@ -2289,6 +2293,34 @@ int tree_walking_executor::run_subshell(const tree& t, node_index n) {
 	return foreground_status(pid, wait_status);
 }
 
+namespace {
+
+// The array operands a command published (#285), dropped when the command is
+// over - run, refused, or handed to a subshell - so none outlives it. Only the
+// ones whose name is a string of THIS argv: a command run in-process while
+// another's operands wait (a `$(echo)` in a redirection) leaves those alone.
+class operand_scope {
+public:
+	operand_scope(shell_state& state, const arena_array<char*>& argv) noexcept
+		: _state(state), _argv(argv) {}
+	operand_scope(const operand_scope&) = delete;
+	operand_scope& operator=(const operand_scope&) = delete;
+	~operand_scope() {
+		auto& operands = _state.declaration_operands();
+		if (operands.empty()) [[likely]]
+			return;
+		std::erase_if(operands, [&](const shell_state::declaration_operand& op) {
+			return op.index < _argv.size() && _argv[op.index] == op.text;
+		});
+	}
+
+private:
+	shell_state& _state;
+	const arena_array<char*>& _argv;
+};
+
+} // namespace
+
 bool tree_walking_executor::build_argv(const tree& t, node_index n,
                                        arena_array<char*>& argv,
                                        arena_blocks& blocks,
@@ -2307,6 +2339,8 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	// fields arrive with them. See declaration_scan (#55).
 	declaration_scan declaration;
 	_saw_extended_assignment = false;
+	// Published to the state once argv holds their names - see below.
+	std::vector<shell_state::declaration_operand> operands;
 
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		const node_index child = t.child_of(self, i);
@@ -2315,8 +2349,14 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 				assignments->push(t.text_of(t[child]));
 			continue;
 		}
-		// Applied by the caller, in order with the scalar ones (#283).
 		if (t[child].kind == node_kind::extended_assignment) {
+			// `local f=(a b)` (#285): expanded now, assigned by the builtin.
+			if ((t[child].aux & syntax::extended_operand) != 0) [[unlikely]] {
+				if (!expand_declaration_operand(t, child, ex, fields, operands))
+					return false;
+				continue;
+			}
+			// Applied by the caller, in order with the scalar ones (#283).
 			_saw_extended_assignment = true;
 			continue;
 		}
@@ -2361,6 +2401,15 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 		argv.push(buf);
 	}
 	argv.push(nullptr);
+	// Each operand is told by the very string argv holds its name in, so a
+	// builtin can only ever take its own command's - and the command's
+	// operand_scope drops them when it is over, whether it ran or not.
+	if (!operands.empty()) [[unlikely]] {
+		for (auto& op : operands) {
+			op.text = argv[op.index];
+			_state.declaration_operands().push_back(std::move(op));
+		}
+	}
 	return true;
 }
 
@@ -3053,6 +3102,44 @@ std::string_view extended_name(std::string_view head) noexcept {
 
 } // namespace
 
+// An array operand of `typeset` and its kin (#285), expanded as the same
+// assignment before a command would be - the list's words as arguments, a
+// subscript evaluated, a value as an assignment's - into a record the builtin
+// assigns from in its turn. argv gets the bare name in its place.
+bool tree_walking_executor::expand_declaration_operand(
+	const tree& t, node_index n, expander& ex, arena_array<std::string_view>& fields,
+	std::vector<shell_state::declaration_operand>& operands) {
+	const node& self = t[n];
+	const std::string_view head = t.text_of_token(t.token_at(self.first_token));
+	const std::string_view name = extended_name(head);
+	shell_state::declaration_operand operand;
+	operand.index = fields.size();
+	operand.list = (self.aux & syntax::extended_list) != 0;
+	size_t eq = name.size();
+	if (eq < head.size() && head[eq] == '[') {
+		const uint32_t close = syntax::subscript_end(head, static_cast<uint32_t>(eq), false);
+		const std::string_view subscript = head.substr(eq + 1, close - eq - 2);
+		eq = close;
+		operand.subscripted = true;
+		if (ex.evaluate_subscript(subscript, operand.first, operand.last, operand.range) !=
+		    expansion_status::ok)
+			return true;  // reported, and caught with the other expansion failures
+	}
+	if (operand.list) {
+		arena_array<std::string_view> elements{_pool, 8};
+		for (uint32_t i = 0; i < self.children_count; ++i)
+			(void)ex.expand_word(t, t.child_of(self, i), elements);
+		operand.values.reserve(elements.size());
+		for (const std::string_view e : elements)
+			operand.values.emplace_back(e);
+	} else {
+		operand.values.emplace_back(ex.expand_value(head.substr(eq + 1), value_context::assignment));
+	}
+	fields.push(name);
+	operands.push_back(std::move(operand));
+	return true;
+}
+
 bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index n,
                                                       arena_blocks& blocks,
                                                       arena_array<std::string_view>& traced) {
@@ -3119,15 +3206,7 @@ bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index 
 		const std::string_view one[] = {value};
 		ok = _state.append_array(name, one);
 	} else {
-		std::string_view previous;
-		if (_state.lookup(name, previous)) {
-			// A copy, because the write replaces the bytes `previous` views.
-			std::string joined{previous};
-			joined.append(value);
-			ok = _state.set(name, joined);
-		} else {
-			ok = _state.set(name, value);
-		}
+		ok = _state.append_scalar(name, value);
 	}
 	if (!ok) {
 		shell_state::report_readonly({}, name);
@@ -3247,7 +3326,8 @@ int tree_walking_executor::refuse_extended_prefix(const tree& t, node_index n) {
 	const node& self = t[n];
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		const node_index child = t.child_of(self, i);
-		if (t[child].kind != node_kind::extended_assignment)
+		if (t[child].kind != node_kind::extended_assignment ||
+		    (t[child].aux & syntax::extended_operand) != 0)
 			continue;
 		const std::string_view name =
 			extended_name(t.text_of_token(t.token_at(t[child].first_token)));
@@ -3914,6 +3994,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// command is over and none of them after (#226).
 	arena_blocks blocks{_pool};
 	arena_array<char*> argv{_pool, 8};
+	const operand_scope operands_of_this_command{_state, argv};
 	arena_array<std::string_view> assignments{_pool, 4};
 	_expansion_error = false;
 	const bool has_command = build_argv(t, n, argv, blocks, &assignments);
@@ -4293,6 +4374,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 	// words argv points at, and outlives them (#226).
 	arena_blocks blocks{_pool};
 	arena_array<char*> argv{_pool, 8};
+	const operand_scope operands_of_this_command{_state, argv};
 	arena_array<std::string_view> assignments{_pool, 4};
 	_expansion_error = false;
 	const bool has_command = build_argv(t, stage, argv, blocks, &assignments);
@@ -4737,6 +4819,7 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, arena_array<
 
 	arena_blocks blocks{_pool};
 	arena_array<char*> argv{_pool, 8};
+	const operand_scope operands_of_this_command{_state, argv};
 	arena_array<std::string_view> assignments{_pool, 4};
 	_expansion_error = false;
 	// Nothing above can fail to expand, so this has nothing to report and no

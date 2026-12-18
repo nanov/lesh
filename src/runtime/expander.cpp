@@ -2405,7 +2405,9 @@ void declaration_scan::note_expanded_word(std::string_view field) noexcept {
 	// does not unname it: `export B A=$a` assigns `x y` in dash.
 	if (_state != state::searching)
 		return;
-	if (field == "export" || field == "readonly") {
+	// zsh's and bash's declaration builtins are declaration utilities too (#285):
+	// `local x=$y` assigns `$y` whole.
+	if (field == "export" || field == "readonly" || syntax::declares_arrays(field)) {
 		_state = state::declaring;
 		return;
 	}
