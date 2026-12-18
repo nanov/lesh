@@ -37,7 +37,7 @@ digits and underscores.
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
 | `lesh.cmd` | `lesh.cmd(source) -> status` | command | raises on a non-string `source`, and inside a prompt module. A failing command is not an error: its status is returned and set as `$?`. Counts against the 500-deep nesting limit `eval` and `.` share. | available |
-| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260, `5` since #261) |
+| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260, `5` since #261, `6` since #262) |
 | `lesh.run` | `lesh.run(argv[, opts]) -> result` or `nil, err` | config waits; from a key binding it suspends the binding and the line stays live | raises for a non-list `argv`, an empty one, a non-string element, or an option of the wrong type; an unknown option warns with did-you-mean. `nil, err` only when the program could not start. A non-zero exit is a result with `ok = false`. | available |
 | `lesh.lazy` | `lesh.lazy{ module = name, keys = {...}, commands = {...}, events = {...} }` | config | raises on a bad spec, or when called after config time (config-only) | no ticket |
 | `lesh.reload` | `lesh.reload() -> true` or `nil, err` | config | `nil, err` when the new config failed; the previous config stays in force. Raises when called while a config is loading. | no ticket |
@@ -126,6 +126,43 @@ The warning is one line, with a guess only when a name is close:
 lesh: init.lua:9: unknown option 'noclober' (did you mean 'noclobber'?)
 ```
 
+### The editor's settings
+
+Four options configure the line editor. They are rows of the same table, so
+`set -o vi` and `lesh.opt.vi = true` write the same field, and each door reads
+what the other wrote. An interactive session applies them at every command
+boundary: after init.lua, after the rc, and after each command line. A change
+made from a key binding applies once the next command finishes.
+
+| Option | Default | Effect |
+|---|---|---|
+| `vi` | off | Edit in vi: each line starts in `vi_insert`, and Escape goes to `vi_command`. Turning it on turns `emacs` off. |
+| `emacs` | on in an interactive shell, off in a script | Edit in emacs. Turning it on turns `vi` off. With both off the editor stays on emacs, as zsh's does. |
+| `autosuggest` | on | Fish's history suggestion. Off unregisters the `autosuggester` reactor. |
+| `highlight` | on | Syntax highlighting. Off unregisters the `highlighter` reactor. |
+
+`vi` and `emacs` are the bash and zsh names, and they behave as they do there:
+turning one on turns the other off, and turning one off leaves the other as it
+was. zsh and bash have no option for autosuggest or highlight (both come from
+plugins there), and fish has only `fish_autosuggestion_enabled`, a variable for
+the first. So these two use lesh's own option style: one lowercase word, like
+`pipefail` and `leshnici`. They default on even in a script, so `set -o` there
+shows what an interactive shell would do.
+
+Turning `autosuggest` or `highlight` off unregisters its reactor
+(`lesh_reactor_unregister`). A keystroke then notifies nothing for it and runs
+none of its code, and its decorations leave the line. Turning it on registers
+the reactor again. The keystroke path never checks the setting; it only sees
+which reactors are registered.
+
+```lua
+lesh.opt{ vi = true, autosuggest = false }   -- one crossing
+```
+
+```sh
+set -o vi +o autosuggest                     # the same two writes
+```
+
 ## `lesh.var` — shell variables
 
 | Name | Signature | Cost | Errors | Status |
@@ -165,13 +202,14 @@ wrote. #277 lists them.
 
 #262 makes these real settings reachable from both the shell and Lua, under
 zsh or fish names where they exist. Unknown setting names warn, as options do.
+Autosuggest, highlight and the vi/emacs switch shipped as options (see
+[The editor's settings](#the-editors-settings)); the history variables below
+are still open.
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
 | history size | `lesh.var.HISTSIZE`, `lesh.var.SAVEHIST` | config | raises for a non-number | #262 |
 | history file | `lesh.var.HISTFILE` | config | as `lesh.var`; #262 decides how a path that cannot be opened is reported | #262 |
-| autosuggest, highlight on or off | names chosen by #262 | config | raises for a non-boolean; warns for an unknown name | #262 |
-| vi or emacs editing | `lesh.opt.vi`, `lesh.opt.emacs` (`set -o vi` switches the keymap) | config | as `lesh.opt` | #262 |
 
 ## `lesh.keys` and `lesh.actions` — key codes and action ids
 

@@ -37,6 +37,9 @@ Interactive works too, on lesh's own line editor. `lesh -i` gets syntax
 highlighting driven by the real lexer, autosuggestions from history, path
 completion, rebindable keys (`bind`), and a prompt built from a template
 (`prompt`, with `{path}`, `{git}`, `{status}`, `{time}` and the rest).
+`set -o vi` and `set -o emacs` pick the keymap, and `set +o autosuggest` and
+`set +o highlight` turn those features off. init.lua reaches the same settings
+as `lesh.opt.vi`, `lesh.opt.autosuggest` and so on.
 
 A key can also run a shell function mid-edit (`bind -x`). Inside it, `$BUFFER`,
 `$LBUFFER`, `$RBUFFER` and `$CURSOR` read and write the line, and `leshper
