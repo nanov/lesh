@@ -280,7 +280,9 @@ private:
 	void echo_if_verbose(std::string_view unit, bool enabled);
 	int run_node(const syntax::tree& t, syntax::node_index n);
 	int run_simple_command(const syntax::tree& t, syntax::node_index n);
-	int run_pipeline(const syntax::tree& t, syntax::node_index n);
+	// `background` is `a | b &` (#307): the stages are forked from this shell as
+	// a background job and not waited for. See run_async.
+	int run_pipeline(const syntax::tree& t, syntax::node_index n, bool background = false);
 	int run_and_or(const syntax::tree& t, syntax::node_index n);
 	int run_compound_list(const syntax::tree& t, syntax::node_index n);
 	int run_if(const syntax::tree& t, syntax::node_index n);
@@ -294,6 +296,11 @@ private:
 	void claim_last_command(const syntax::tree& t, syntax::node_index body) noexcept;
 	// True when `n` is that command and nothing still needs the shell alive.
 	[[nodiscard]] bool may_replace_child(const syntax::tree& t, syntax::node_index n) const;
+	// True when `n` is that claimed node, whatever the traps say: an `if` or a
+	// `case` passes the claim on to the branch it takes (#307).
+	[[nodiscard]] bool is_claimed(const syntax::tree& t, syntax::node_index n) const noexcept {
+		return _last_tree == &t && _last_node == n;
+	}
 	int run_function_definition(const syntax::tree& t, syntax::node_index n);
 	// Returns false when the name is not a function, so the caller execs instead.
 	bool try_run_function(const syntax::tree& t, arena_array<char*>& argv, int& status);
@@ -323,6 +330,8 @@ private:
 		int& status);
 	// `wait`, which needs the executor's record of background jobs.
 	int run_wait(char* const* argv);
+	struct background_pipeline;
+	int wait_background_pipeline(const background_pipeline& job);
 	int run_negation(const syntax::tree& t, syntax::node_index n);
 
 	// Builds an expander wired to this executor AND to this shell's options.
@@ -887,6 +896,14 @@ private:
 	static constexpr int kMaxSourceDepth = 500;
 	// Background jobs, so `wait` can reap them and they do not become zombies.
 	std::vector<pid_t> _background;
+	// `a | b &` (#307): the stages of each background pipeline, in order, so
+	// `wait` on any of them waits for all of them and answers the pipeline's
+	// status, as dash's job does. Each pid is in `_background` as well.
+	struct background_pipeline {
+		std::vector<pid_t> pids;
+		bool pipefail = false;
+	};
+	std::vector<background_pipeline> _background_pipelines;
 
 	// A runaway `while true` would otherwise take the machine down - which is
 	// precisely how a hung test cost this project a pegged core once already.

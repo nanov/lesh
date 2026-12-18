@@ -380,6 +380,67 @@ TEST_F(ExecutorSpawnEquivalence, AReplacedBackgroundJobStillIgnoresSigint) {
 	          "survived\n0\nsurvived\n0\n");
 }
 
+// THE BRANCH AN `if` OR A `case` TAKES IS LAST TOO (#307), as in dash. A
+// condition, a branch with work after it and a function call still fork; so
+// does a trap set inside the branch, which is checked where the command is.
+TEST_F(ExecutorSpawnEquivalence, TheLastBranchOfAChildIsTheChild) {
+	EXPECT_EQ(run(R"sh(same() { [ -s "$1" ] && [ "$(cat "$1")" = "$2" ] && echo same || echo differs; }
+( if true; then /bin/sh -c 'echo $PPID >p'; fi ); same p $$
+( if false; then :; else /bin/sh -c 'echo $PPID >p'; fi ); same p $$
+( if false; then :; elif true; then :; /bin/sh -c 'echo $PPID >p'; fi ); same p $$
+( case a in a) /bin/sh -c 'echo $PPID >p';; esac ); same p $$
+( case a in b) :;; *) :; /bin/sh -c 'echo $PPID >p';; esac ); same p $$
+( case a in a) : ;& b) /bin/sh -c 'echo $PPID >p';; esac ); same p $$
+if true; then /bin/sh -c 'echo $$ >p'; fi & wait $!; same p $!
+/bin/sh -c 'echo $PPID' | if true; then /bin/cat; fi >p; same p $$
+( if /bin/sh -c 'echo $PPID >p'; then :; fi ); same p $$
+( if true; then /bin/sh -c 'echo $PPID >p'; fi; : ); same p $$
+( case a in a) /bin/sh -c 'echo $PPID >p' ;& b) :;; esac ); same p $$
+( if true; then trap 'echo trap' EXIT; /bin/sh -c 'echo $PPID >p'; fi ); same p $$
+f() { /bin/sh -c 'echo $PPID >p'; }; ( f ); same p $$
+( if true; then /bin/sh -c 'exit 7'; fi ); echo $?
+( case x in x) /bin/sh -c 'kill -TERM $$';; esac ); echo $?
+( if false; then :; fi ); echo $?
+)sh")
+	              .out,
+	          "same\nsame\nsame\nsame\nsame\nsame\nsame\nsame\n"
+	          "differs\ndiffers\ndiffers\ntrap\ndiffers\ndiffers\n7\n143\n0\n");
+}
+
+// `a | b &` FORKS ITS STAGES FROM THE SHELL (#307), as dash does: `$!` is the
+// last stage, `kill $!` reaches it, `wait $!` waits for every stage and answers
+// the pipeline's status, and no subshell sits between them.
+TEST_F(ExecutorSpawnEquivalence, ABackgroundPipelineIsItsStages) {
+	EXPECT_EQ(run(R"sh(same() { [ -s "$1" ] && [ "$(cat "$1")" = "$2" ] && echo same || echo differs; }
+/bin/sleep 0 | /bin/sh -c 'echo $$ >p' & wait $!; same p $!
+/bin/sh -c 'echo $PPID >p' | /bin/cat & wait; same p $$
+: | /bin/sh -c 'echo $PPID >p' & wait; same p $$
+/bin/sh -c 'exit 3' | /bin/sh -c 'exit 4' & wait $!; echo $?
+/bin/sh -c 'exit 3' | /usr/bin/true & wait $!; echo $?
+set -o pipefail; /bin/sh -c 'exit 3' | /usr/bin/true & set +o pipefail; wait $!; echo $?
+/bin/sh -c 'exit 3' | /usr/bin/true & set -o pipefail; wait $!; echo $?; set +o pipefail
+/bin/sh -c 'kill -INT $$; echo s1' | /bin/sh -c 'kill -QUIT $$; cat; echo s2' & wait $!; echo $?
+/bin/sh -c 'sleep 1; echo first' | /bin/cat & wait $!; echo $?
+/usr/bin/yes | /bin/sh -c 'echo $$ >p; exec /bin/sleep 20' & while [ ! -s p ] || [ "$(cat p)" != $! ]; do :; done; kill $!; wait $!; echo $?
+)sh")
+	              .out,
+	          "same\nsame\nsame\n4\n0\n3\n0\ns1\ns2\n0\nfirst\n0\n143\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, ABackgroundPipelineReadsDevNullAndLeavesNoZombie) {
+	// Only the FIRST stage reads /dev/null; the rest read the pipe. `wait` with
+	// no operand reaps every stage, and `wait $!` after it finds no child.
+	EXPECT_EQ(run("echo data >in; exec <in\n"
+	              "/bin/cat | /bin/cat & wait; echo [\n"
+	              "echo piped | /bin/cat & wait\n"
+	              "/usr/bin/true | /usr/bin/true & /usr/bin/true | /usr/bin/true & wait; echo $?\n"
+	              "/bin/ps -A -o ppid=,stat= | /usr/bin/awk -v me=$$ '$1 == me && $2 ~ /Z/' | "
+	              "/usr/bin/wc -l | /usr/bin/tr -d ' '\n"
+	              "wait $!; echo $?\n")
+	              .out,
+	          "[\npiped\n0\n0\n127\n");
+}
+
 // A SHELL WITHOUT JOB CONTROL CREATES NO PROCESS GROUPS (#304). Every child a
 // script runs - a foreground command, both ends of a pipeline, the command in a
 // `( )`, an `&` job and an `&` subshell - is in the script's own group, as in
