@@ -426,8 +426,9 @@ into one integer, with `S.none` 0. In `S(...)` a later colour wins and
 attributes OR, by arithmetic on the parts. A truecolour background does not
 fit; a style with one is an interned id instead and works the same way.
 Wherever a style is taken, a style string (`"cyan.bold"`, `"#89dceb"`,
-`"1+blue"`) works too and is parsed once. A number outside every style's range
-raises where it is passed.
+`"1+blue"`) works too and is parsed once, except in a reactor's emit, where a
+string is a theme slot name (see `req:span`). A number outside every style's
+range raises where it is passed.
 
 ## `lesh.prompt`
 

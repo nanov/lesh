@@ -1478,14 +1478,29 @@ namespace {
 class themed_line {
 public:
 	explicit themed_line(std::string_view style_name, bool truecolor = false) {
+		registry& reg = make(truecolor);
+		const std::string name{style_name};
+		[&] { ASSERT_EQ(lesh_style_intern(&reg, name.c_str(), &_id), LESH_OK); }();
+		start(reg);
+	}
+
+	// The span in a LITERAL pen (#310) rather than a semantic name.
+	themed_line(std::uint32_t fg, std::uint32_t bg, std::uint32_t attrs) {
+		registry& reg = make(false);
+		[&] { ASSERT_EQ(lesh_style_intern_pen(&reg, fg, bg, attrs, &_id), LESH_OK); }();
+		start(reg);
+	}
+
+private:
+	registry& make(bool truecolor) {
 		loop_options options = pipe_options();
 		if (truecolor)
 			options.capabilities.colors = color_depth::truecolor;
 		_loop = std::make_unique<event_loop>(_tty.fds(), options);
+		return context_of(_loop->editor()).actions();
+	}
 
-		registry& reg = context_of(_loop->editor()).actions();
-		const std::string name{style_name};
-		[&] { ASSERT_EQ(lesh_style_intern(&reg, name.c_str(), &_id), LESH_OK); }();
+	void start(registry& reg) {
 		_loop->attach_registry(reg);
 		// The fourth argument is the whole of #216's seam on this side.
 		_loop->attach_shell(_shell, nullptr, nullptr, &knowledge);
@@ -1501,6 +1516,7 @@ public:
 		s.gen.bump();
 	}
 
+public:
 	// One FULL repaint's bytes. Invalidated first on purpose: a theme change moves
 	// no text, so the update the differ would emit is the pen and nothing else -
 	// correct, and a needlessly indirect thing to assert on. What comes back here
@@ -1566,6 +1582,22 @@ TEST(UiLoopTheme, TheNameIsDerivedFromTheInternedIdAndNothingIsCurated) {
 	plugin.knowledge.set_variable("LESH_COLOR_RAINBOW_SPARKLE", "yellow");
 	EXPECT_NE(plugin.repaint().find(slot(3)), std::string::npos)
 		<< "a plugin's own style id was not themeable";
+}
+
+TEST(UiLoopTheme, ALiteralPenSurvivesEveryOverride) {
+	// #310: a literal pen has no name, so no `LESH_COLOR_*` variable names it -
+	// not even `LESH_COLOR_`, which is what its empty name would derive to - and
+	// the variables that do exist recolour only their own ids.
+	themed_line line{LESH_COLOR_INDEXED | 6, LESH_COLOR_DEFAULT, LESH_ATTR_BOLD};
+	const std::string before = line.repaint();
+	ASSERT_NE(before.find(slot(6)), std::string::npos) << "the literal pen did not reach the wire: " << before;
+
+	line.knowledge.set_variable("LESH_COLOR_", "red");
+	line.knowledge.set_variable("LESH_COLOR_KEYWORD", "red");
+	const std::string after = line.repaint();
+	EXPECT_NE(after.find(slot(6)), std::string::npos) << "a theme recoloured a literal pen: " << after;
+	EXPECT_EQ(after.find(slot(1)), std::string::npos) << after;
+	EXPECT_EQ(line.parses(), 0u) << "a literal pen's row read a variable";
 }
 
 TEST(UiLoopTheme, UnsettingRestoresTheDefaultPen) {

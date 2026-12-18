@@ -926,6 +926,10 @@ local reactor_event_names = sorted_keys(reactor_events)
 local reactor_fields = { name = true, events = true, run = true }
 local reactor_field_names = sorted_keys(reactor_fields)
 
+-- A packed style's three parts, or nil when the number is not a style: how a
+-- reactor's C side reads `req:span(i, j, S.cyan)` (#310). Set with lesh.styles.
+local reactor_style_parts
+
 local function reactor(spec)
 	if type(spec) ~= "table" then
 		error("lesh.reactor: expects a table { name, events, run }, not " .. type(spec), 2)
@@ -958,7 +962,7 @@ local function reactor(spec)
 			unknown(file, line, "lesh.reactor field", k, reactor_field_names)
 		end
 	end
-	return api.reactor_register(name, mask, run, file, line)
+	return api.reactor_register(name, mask, run, file, line, reactor_style_parts)
 end
 
 -- --- lesh.builtin (#260) ------------------------------------------------------------
@@ -1090,6 +1094,12 @@ local function style_id(value)
 		return id
 	end
 	return nil, "a style must be a lesh.styles value or a string, not " .. t
+end
+
+reactor_style_parts = function(v)
+	if is_style(v) then
+		return style_parts(v)
+	end
 end
 
 local function check_style(value, who, level)

@@ -713,11 +713,57 @@ int32_t lesh_style_intern(lesh_registry* registry, const char* name, uint32_t* o
 	return LESH_OK;
 }
 
+// A `LESH_COLOR_*` value as a colour, or false for a value outside the three
+// ranges: the encoding is canonical, so one pen has one spelling and interning
+// it twice finds the first.
+static bool decode_pen_color(uint32_t value, lesh::leshper::color& out) noexcept {
+	using lesh::leshper::color;
+	if (value == LESH_COLOR_DEFAULT) {
+		out = color::of_default();
+		return true;
+	}
+	if ((value & ~0xFFu) == LESH_COLOR_INDEXED) {
+		out = color::of_index(static_cast<std::uint8_t>(value));
+		return true;
+	}
+	if ((value & ~0xFFFFFFu) == LESH_COLOR_RGB) {
+		out = color::of_rgb(static_cast<std::uint8_t>(value >> 16), static_cast<std::uint8_t>(value >> 8),
+		                    static_cast<std::uint8_t>(value));
+		return true;
+	}
+	return false;
+}
+
+int32_t lesh_style_intern_pen(lesh_registry* registry, uint32_t fg, uint32_t bg, uint32_t attrs,
+                              uint32_t* out) {
+	using lesh::leshper::literal_pen;
+	if (registry == nullptr || out == nullptr || attrs > 0x7Fu)
+		return LESH_ERR_INVAL;
+	lesh::leshper::style pen;
+	if (!decode_pen_color(fg, pen.fg) || !decode_pen_color(bg, pen.bg))
+		return LESH_ERR_INVAL;
+	pen.attrs = static_cast<lesh::leshper::attribute>(attrs);
+	for (const literal_pen& one : registry->literal_pens) {
+		if (one.pen == pen) {
+			*out = one.id;
+			return LESH_OK;
+		}
+	}
+	if (registry->literal_pens.size() >= lesh::leshper::kMaxLiteralPens)
+		return LESH_ERR_REFUSED;
+	const auto id = static_cast<std::uint32_t>(registry->styles.size());
+	registry->styles.emplace_back();
+	registry->literal_pens.push_back(literal_pen{id, pen});
+	*out = id;
+	return LESH_OK;
+}
+
 int32_t lesh_style_name(lesh_registry* registry, uint32_t style_id, char* out,
                         size_t capacity, size_t* length_out) {
 	if (registry == nullptr)
 		return LESH_ERR_INVAL;
-	if (style_id == LESH_STYLE_NONE || style_id >= registry->styles.size())
+	if (style_id == LESH_STYLE_NONE || style_id >= registry->styles.size()
+	    || registry->styles[style_id].empty())
 		return LESH_ERR_NOTFOUND;
 	return copy_out(registry->styles[style_id], out, capacity, length_out);
 }

@@ -2215,6 +2215,55 @@ TEST_F(AllocationTest, AWarmLuaReactorEmitCostsNoHeapAtAll) {
 	EXPECT_EQ(lua_made, 0u) << "a warm Lua reactor emit allocated on the Lua heap";
 }
 
+TEST_F(AllocationTest, AWarmLuaReactorEmitWithAStylesValueCostsNoHeapAtAll) {
+	// #310: the same round with `lesh.styles` numbers. The first round decodes
+	// each through the prelude and interns its literal pen; every later one is a
+	// number-keyed `rawget` in #309's cache. `S(S.cyan, S.bold)` is computed in
+	// `run` on purpose: two numbers combine by arithmetic, with no table read.
+	lua_editor e;
+	ASSERT_TRUE(e.run("local S = lesh.styles\n"
+	                  "local on_grey = S(S.red, S.bg(S.hex(0x303030)))\n"
+	                  "lesh.reactor{ name = 'warm_pen', events = { 'buffer_changed' },\n"
+	                  "  run = function(req)\n"
+	                  "    req:span(1, 4, S(S.cyan, S.bold))\n"
+	                  "    req:virtual_text(5, '~', S.dim)\n"
+	                  "    req:overlay(1, 'box', on_grey)\n"
+	                  "    if req:superseded() then return end\n"
+	                  "    req:span(6, 10, S.hex(0x89dceb))\n"
+	                  "  end }"))
+		<< e.lua.last_error();
+	log::shutdown();
+	leshper::apply_edit(e.s, leshper::position{}, leshper::position{},
+	                    "git log --oneline --graph --decorate --all | head -40");
+	leshper::registry& reg = leshper::context_of(e.s).actions();
+	const auto found = reg.reactors.find("warm_pen");
+	ASSERT_NE(found, reg.reactors.end());
+
+	ui::request_snapshot snapshot;
+	leshper::reactor_batch batch;
+	const std::atomic<bool> superseded{false};
+	const auto round = [&] {
+		ui::take_snapshot(snapshot, e.s, LESH_EVENT_BUFFER_CHANGED);
+		snapshot.host = nullptr;
+		ui::run_reactor_here("warm_pen", found->second.fn, found->second.userdata, snapshot, superseded,
+		                     batch);
+	};
+	for (int i = 0; i < 4; ++i)
+		round();
+	ASSERT_EQ(batch.spans.size(), 2u) << "the reactor emitted nothing to keep";
+	ASSERT_EQ(reg.literal_pens.size(), 4u);
+
+	const std::uint64_t lua_before = lua::key_bindings::lua_allocations();
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			round();
+	});
+	const std::uint64_t lua_made = lua::key_bindings::lua_allocations() - lua_before;
+	EXPECT_EQ(counted, 0u) << "a warm literal-pen emit reached the heap (" << lua_made << " Lua's)";
+	EXPECT_EQ(lua_made, 0u) << "a warm literal-pen emit allocated on the Lua heap";
+	EXPECT_EQ(reg.literal_pens.size(), 4u) << "a warm emit interned again";
+}
+
 TEST_F(AllocationTest, TheKeyBatchCostsLeshAtMostOneMallocPerStoredBinding) {
 	// One crossing for the whole batch: the scratch it decodes into is warm, so
 	// the crossing itself is free, and what remains is the keymap storing each

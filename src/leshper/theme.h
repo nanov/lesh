@@ -54,6 +54,8 @@
 
 #include "leshper/surface.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -138,6 +140,23 @@ inline constexpr theme_entry default_theme[] = {
 	return nullptr;
 }
 
+// A LITERAL PEN (#310): an id the registry minted for a colour rather than a
+// name, through `lesh_style_intern_pen`. Its row in the registry's name vector
+// is empty, which no name can be, and its pen is kept here. The registry
+// appends them in id order, so a vector of them is sorted by id.
+//
+// NO THEME RECOLOURS ONE. The theme maps semantic names to pens; a literal pen
+// has no name to map, and a plugin that asked for cyan asked for cyan.
+struct literal_pen {
+	std::uint32_t id = 0;
+	style pen;
+};
+
+// The most literal pens one registry interns. A configuration has tens of
+// them - one per distinct `lesh.styles` value its reactors emit - and the
+// table is searched linearly on intern, which only a cache miss reaches.
+inline constexpr std::size_t kMaxLiteralPens = 256;
+
 // The interned id, resolved.
 //
 // A VECTOR INDEXED BY ID and not a map, because the id IS an index: the registry
@@ -199,10 +218,19 @@ public:
 	// costs exactly the new names. That is what keeps the repaint pin in
 	// allocation_tests.cpp - zero per warm repaint since #293 - true with a
 	// theme in it.
-	void sync(const std::vector<std::string>& names) {
+	//
+	// A LITERAL PEN IS BOUND TO ITSELF (#310): an id with an empty name is one
+	// of `literals`, which the registry keeps sorted by id, and its row is the
+	// pen it was interned with.
+	void sync(const std::vector<std::string>& names, const std::vector<literal_pen>& literals = {}) {
 		for (std::size_t id = _synced; id < names.size(); ++id) {
-			const theme_entry* found = find_default_style(names[id]);
 			grow(static_cast<std::uint32_t>(id));
+			if (id != 0 && names[id].empty()) {
+				const literal_pen* const found = find_literal(literals, static_cast<std::uint32_t>(id));
+				_pens[id] = entry{found == nullptr ? style{} : found->pen, found != nullptr};
+				continue;
+			}
+			const theme_entry* found = find_default_style(names[id]);
 			_pens[id] = entry{found == nullptr ? style{} : found->pen, found != nullptr};
 		}
 		_synced = names.size();
@@ -216,6 +244,13 @@ public:
 	[[nodiscard]] std::size_t size() const noexcept { return _pens.size(); }
 
 private:
+	[[nodiscard]] static const literal_pen* find_literal(const std::vector<literal_pen>& literals,
+	                                                    std::uint32_t id) noexcept {
+		const auto at = std::lower_bound(literals.begin(), literals.end(), id,
+		                                 [](const literal_pen& one, std::uint32_t want) { return one.id < want; });
+		return at != literals.end() && at->id == id ? &*at : nullptr;
+	}
+
 	struct entry {
 		style pen;
 		bool known = false;

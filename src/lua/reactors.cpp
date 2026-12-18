@@ -1,6 +1,7 @@
 #include "lua/reactors.h"
 
 #include "leshper/abi.h"
+#include "leshper/theme.h"
 #include "lua/key_bindings.h"
 
 extern "C" {
@@ -367,12 +368,20 @@ reactors::~reactors() = default;
 // equal string is one `rawget`, which allocates nothing and walks no name list.
 // The table is per registry: attached to another, the ids it holds mean
 // nothing, and it is started again.
+//
+// A `lesh.styles` NUMBER IS A LITERAL PEN (#310), cached in the same table: a
+// number key never equals a string one. The first emit decodes it through the
+// prelude's `reactor_style_parts` - the truecolour background rows live there -
+// and interns the pen with `lesh_style_intern_pen`.
 std::uint32_t reactors::style(lua_State* L, int at) {
 	const int type = lua_type(L, at);
 	if (type == LUA_TNONE || type == LUA_TNIL)
 		return LESH_STYLE_NONE;
-	if (type != LUA_TSTRING)
-		luaL_error(L, "bad argument #%d: a style name expected, got %s", at - 1, luaL_typename(L, at));
+	if (type == LUA_TNUMBER && lua_tonumber(L, at) == 0)
+		return LESH_STYLE_NONE;  // `S.none`
+	if (type != LUA_TSTRING && type != LUA_TNUMBER)
+		luaL_error(L, "bad argument #%d: a style name or lesh.styles value expected, got %s", at - 1,
+		           luaL_typename(L, at));
 	lesh_registry* const registry = _tasks.registry();
 	if (registry == nullptr)
 		return LESH_STYLE_NONE;
@@ -392,7 +401,9 @@ std::uint32_t reactors::style(lua_State* L, int at) {
 	}
 	lua_pop(L, 1);
 	std::uint32_t id = LESH_STYLE_NONE;
-	if (lesh_style_intern(registry, lua_tostring(L, at), &id) != LESH_OK) {
+	if (type == LUA_TNUMBER) {
+		id = literal(L, at, registry);
+	} else if (lesh_style_intern(registry, lua_tostring(L, at), &id) != LESH_OK) {
 		lua_pop(L, 1);
 		return LESH_STYLE_NONE;
 	}
@@ -400,6 +411,31 @@ std::uint32_t reactors::style(lua_State* L, int at) {
 	lua_pushinteger(L, static_cast<lua_Integer>(id));
 	lua_rawset(L, -3);
 	lua_pop(L, 1);
+	return id;
+}
+
+// A cache miss on a number: decoded, checked and interned. Raises for a number
+// that is not a style and for a pen past the registry's cap; neither is cached,
+// so the next emit raises again.
+std::uint32_t reactors::literal(lua_State* L, int at, lesh_registry* registry) {
+	if (_parts_ref < 0)
+		luaL_error(L, "bad argument #%d: lesh.styles is not loaded", at - 1);
+	lua_rawgeti(L, LUA_REGISTRYINDEX, _parts_ref);
+	lua_pushvalue(L, at);
+	lua_call(L, 1, 3);
+	if (lua_type(L, -3) != LUA_TNUMBER)
+		luaL_error(L, "bad argument #%d: not a style: %s", at - 1, lua_tostring(L, at));
+	const auto fg = static_cast<std::uint32_t>(lua_tonumber(L, -3));
+	const auto bg = static_cast<std::uint32_t>(lua_tonumber(L, -2));
+	const auto attrs = static_cast<std::uint32_t>(lua_tonumber(L, -1));
+	lua_pop(L, 3);
+	std::uint32_t id = LESH_STYLE_NONE;
+	const std::int32_t rc = lesh_style_intern_pen(registry, fg, bg, attrs, &id);
+	if (rc == LESH_ERR_REFUSED)
+		luaL_error(L, "bad argument #%d: more than %d distinct lesh.styles values emitted", at - 1,
+		           static_cast<int>(leshper::kMaxLiteralPens));
+	if (rc != LESH_OK)
+		luaL_error(L, "bad argument #%d: not a style: %s", at - 1, lua_tostring(L, at));
 	return id;
 }
 
@@ -466,6 +502,10 @@ int reactors::add(lua_State* L) {
 	if (lua_type(L, 4) == LUA_TSTRING)
 		found->file = lua_tostring(L, 4);
 	found->line = static_cast<std::uint32_t>(lua_tointeger(L, 5));
+	if (_parts_ref < 0 && lua_type(L, 6) == LUA_TFUNCTION) {
+		lua_pushvalue(L, 6);
+		_parts_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	}
 	const std::int32_t rc = lesh_reactor_register(_tasks.registry(), found->name.c_str(), mask, &compute, found);
 	if (rc != LESH_OK) {
 		lua_pushnil(L);
