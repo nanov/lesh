@@ -4781,7 +4781,7 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 		// `x=$(head -1)` reads a typed line and `$(atuin search -i)` and
 		// `$(... | fzf)` can run a TUI - zsh's and bash's behaviour, measured with
 		// `ps -o pgid,tpgid` from inside each shape. There is no setpgid here and
-		// none below it: see shell_state::stop_forming_process_groups.
+		// none below it: see shell_state::set_forms_process_groups.
 		//
 		// STILL DETACHED, which is a separate fact: `enter_subshell` below clears
 		// the tty fd, so nothing in here hands the terminal anywhere or resets the
@@ -4790,7 +4790,7 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 		// SIGTSTP all the way through exec, which is what zsh and bash do too:
 		// Ctrl-Z in `x=$(sleep 3)` stops nothing in either, and the substitution
 		// finishes its three seconds.
-		_state.stop_forming_process_groups();
+		_state.set_forms_process_groups(false);
 		close(pipe_fds[0]);
 		dup2(pipe_fds[1], STDOUT_FILENO);
 		close(pipe_fds[1]);

@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -310,6 +311,107 @@ TEST_F(ExecutorSpawnEquivalence, BackgroundJobsIgnoreSigint) {
 	              "/bin/sh -c 'kill -INT $$; echo survived'; echo $?\n")
 	              .out,
 	          "survived\n0\n130\n");
+}
+
+// A SHELL WITHOUT JOB CONTROL CREATES NO PROCESS GROUPS (#304). Every child a
+// script runs - a foreground command, both ends of a pipeline, the command in a
+// `( )`, an `&` job and an `&` subshell - is in the script's own group, as in
+// dash. A group of its own put the command a script waits on out of reach of a
+// terminal Ctrl-C and of a `killpg` of the script.
+//
+// `-n "$me"` FIRST: a `ps` that printed nothing would otherwise make every
+// comparison an empty string against an empty string.
+constexpr const char* kGroupProbeScript = R"sh(me=$(ps -o pgid= -p $$)
+probe='ps -o pgid= -p $$'
+/bin/sh -c "$probe" >fg
+/bin/sh -c "$probe" | /bin/cat >stage1
+/bin/echo | /bin/sh -c "$probe" >stage2
+(/bin/sh -c "$probe" >sub; :)
+/bin/sh -c "$probe" >bg & wait $!
+(/bin/sh -c "$probe" >bgsub; :) & wait $!
+for f in fg stage1 stage2 sub bg bgsub; do
+  [ -n "$me" ] && [ "$(cat $f)" = "$me" ] && echo "$f same" || echo "$f differs"
+done
+)sh";
+constexpr const char* kGroupProbeExpected =
+	"fg same\nstage1 same\nstage2 same\nsub same\nbg same\nbgsub same\n";
+
+TEST_F(ExecutorSpawnEquivalence, AScriptsChildrenStayInItsProcessGroup) {
+	EXPECT_EQ(run(kGroupProbeScript).out, kGroupProbeExpected);
+}
+
+TEST_F(ExecutorSpawnEquivalence, ACommandStringsChildrenStayInItsProcessGroup) {
+	// The same script as `-c`: `$0` is `script.sh` and nothing else changes.
+	EXPECT_EQ(run(kGroupProbeScript, "", "-c \"$(cat script.sh)\"").out, kGroupProbeExpected);
+}
+
+TEST_F(ExecutorSpawnEquivalence, AKillpgOfAScriptReachesItsChildren) {
+	// What tools/conformance.py's per-case group kill, a CI timeout and a
+	// terminal's SIGINT all rely on: one signal to the script's group ends the
+	// command it waits on and its `&` jobs, not just the shell.
+	const std::string path = scratch.file("script.sh");
+	std::ofstream{path} << "/bin/sleep 30 & echo $! >bg\n"
+	                       "/bin/sh -c 'echo $$ >fg; exec /bin/sleep 30'\n"
+	                       "echo not-reached\n";
+	for (const bool fork_lane : {false, true}) {
+		const std::string bg_file = scratch.file("bg");
+		const std::string fg_file = scratch.file("fg");
+		std::remove(bg_file.c_str());
+		std::remove(fg_file.c_str());
+		const pid_t shell = ::fork();
+		ASSERT_NE(shell, -1);
+		if (shell == 0) {
+			(void)::setpgid(0, 0);
+			if (::chdir(scratch.dir().c_str()) != 0)
+				::_exit(120);
+			if (fork_lane)
+				::setenv("LESH_SPAWN", "fork", 1);
+			else
+				::unsetenv("LESH_SPAWN");
+			::execl(LESH_BINARY, "lesh", "script.sh", static_cast<char*>(nullptr));
+			::_exit(121);
+		}
+		(void)::setpgid(shell, shell);
+
+		auto read_pid = [](const std::string& file) {
+			pid_t pid = 0;
+			std::ifstream{file} >> pid;
+			return pid;
+		};
+		pid_t bg = 0;
+		pid_t fg = 0;
+		for (int i = 0; i < 500 && (bg <= 0 || fg <= 0); ++i) {
+			::usleep(10'000);
+			bg = read_pid(bg_file);
+			fg = read_pid(fg_file);
+		}
+		EXPECT_GT(bg, 0) << "fork lane: " << fork_lane;
+		EXPECT_GT(fg, 0) << "fork lane: " << fork_lane;
+
+		EXPECT_EQ(::killpg(shell, SIGTERM), 0);
+		int status = 0;
+		EXPECT_EQ(::waitpid(shell, &status, 0), shell);
+
+		// Reparented and reaped once the shell is gone, so ESRCH is the answer
+		// for a child the signal reached. Polled: the reaping is not ours.
+		auto gone = [](pid_t pid) {
+			for (int i = 0; i < 500; ++i) {
+				if (::kill(pid, 0) == -1 && errno == ESRCH)
+					return true;
+				::usleep(10'000);
+			}
+			return false;
+		};
+		for (const pid_t child : {bg, fg}) {
+			if (child <= 0)
+				continue;
+			const bool reached = gone(child);
+			EXPECT_TRUE(reached) << "fork lane: " << fork_lane
+			                     << ": a killpg of the script missed " << child;
+			if (!reached)
+				(void)::kill(child, SIGKILL);
+		}
+	}
 }
 
 TEST_F(ExecutorSpawnEquivalence, SigpipeFollowsTheShellsRule) {

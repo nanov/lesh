@@ -631,9 +631,10 @@ private:
 	}
 
 	// EVERY `setpgid` a fork site makes, child side and parent side alike (#237).
-	// A no-op inside a command substitution, whose children stay in the group it
-	// inherited - see shell_state::stop_forming_process_groups. One function so
-	// that a fork site added later cannot form a group inside `$( )` by omission.
+	// A no-op without job control - every script - and inside a command
+	// substitution, whose children stay in the group they inherited (#304) - see
+	// shell_state::set_forms_process_groups. One function so that a fork site
+	// added later cannot form a group by omission.
 	void place_in_group(pid_t pid, pid_t group) noexcept {
 		if (_state.forms_process_groups())
 			(void)setpgid(pid, group);
