@@ -154,15 +154,22 @@ private:
 			if (marks == annotate::yes)
 				at_offset(i, cursor_at);
 
-			const std::size_t end = grapheme::next_boundary(text, i);
-			const std::string_view cluster = text.substr(i, end - i);
-			const bool ends_the_line = is_line_break(cluster);
+			// Printable ASCII on its own is one byte, one column and no line
+			// break, answered without the segmenter (#301); everything else
+			// asks it.
+			std::size_t end = i + 1;
+			bool ends_the_line = false;
+			int width = 1;
+			if (!is_lone_printable_ascii(text, i)) {
+				end = grapheme::next_boundary(text, i);
+				const std::string_view cluster = text.substr(i, end - i);
+				ends_the_line = is_line_break(cluster);
+				width = ends_the_line ? 0 : grapheme::cluster_width(cluster, _in.width);
+			}
 
 			// Room first, THEN the cursor: a cluster that wraps takes the
 			// cursor with it, and recording before the wrap would leave the
 			// cursor a row above the character it is on.
-			const int width =
-				ends_the_line ? 0 : grapheme::cluster_width(cluster, _in.width);
 			if (!ends_the_line)
 				reserve(width);
 
