@@ -676,6 +676,17 @@ int32_t lesh_reactor_register(lesh_registry* registry, const char* name,
 	return LESH_OK;
 }
 
+int32_t lesh_reactor_unregister(lesh_registry* registry, const char* name) {
+	if (registry == nullptr || name == nullptr)
+		return LESH_ERR_INVAL;
+	const auto found = registry->reactors.find(std::string_view{name});
+	if (found == registry->reactors.end())
+		return LESH_ERR_NOTFOUND;
+	registry->reactors.erase(found);
+	++registry->reactors_generation;
+	return LESH_OK;
+}
+
 int32_t lesh_reactor_exists(lesh_registry* registry, const char* name, int32_t* out) {
 	if (registry == nullptr || name == nullptr || out == nullptr)
 		return LESH_ERR_INVAL;

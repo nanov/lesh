@@ -765,6 +765,44 @@ TEST(UiLoopShell, TheShellStateReactorRunsInPlaceAndLandsWithinTheTurn) {
 	EXPECT_EQ(loop.editor().marks.layers().front().reactor, "highlighter");
 }
 
+TEST(UiLoopShell, AnUnregisteredReactorIsNotCalledAndItsLayerLeaves) {
+	// #262: `set +o highlight` unregisters the highlighter, and nothing
+	// subscribed costs nothing - the next keystroke runs no compute, and the
+	// layer it painted goes rather than waiting for the line to end. Registered
+	// again, it runs on the lane it already had.
+	fake_tty tty;
+	registry reg;
+	fake_shell shell;
+	ASSERT_EQ(lesh_reactor_register(&reg, "highlighter", LESH_EVENT_BUFFER_CHANGED,
+	                                &counting_reactor, nullptr),
+	          LESH_OK);
+
+	event_loop loop{tty.fds(), pipe_options()};
+	loop.attach_registry(reg);
+	loop.attach_shell(shell);
+	loop.enter_read();
+
+	tty.type("x");
+	loop.turn(50);
+	ASSERT_EQ(loop.editor().marks.layers().size(), 1u);
+	const std::size_t applied = loop.applied_batches();
+
+	ASSERT_EQ(lesh_reactor_unregister(&reg, "highlighter"), LESH_OK);
+	tty.type("y");
+	loop.turn(50);
+	EXPECT_EQ(loop.applied_batches(), applied) << "an unregistered reactor still ran";
+	EXPECT_TRUE(loop.editor().marks.layers().empty()) << "its layer stayed on the line";
+
+	ASSERT_EQ(lesh_reactor_register(&reg, "highlighter", LESH_EVENT_BUFFER_CHANGED,
+	                                &counting_reactor, nullptr),
+	          LESH_OK);
+	tty.type("z");
+	loop.turn(50);
+	EXPECT_EQ(loop.applied_batches(), applied + 1);
+	EXPECT_EQ(loop.editor().marks.layers().size(), 1u);
+	EXPECT_EQ(buffer_of(loop), "xyz");
+}
+
 TEST(UiLoopShell, EveryKeystrokesHighlightIsFinishedBeforeTheNextOneIsRead) {
 	// WHAT REPLACED LATEST-WINS. ADR-0009 gave the `highlight` slot depth one and
 	// said "a newer highlight overwrites a pending one, which is the

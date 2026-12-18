@@ -1957,6 +1957,49 @@ TEST_F(AllocationTest, TheCrossingItselfAllocatesNothing) {
 	EXPECT_EQ(counted, 0u);
 }
 
+// #262: the editor's settings are option rows, so writing them stores a bool
+// and nothing else - a `lesh.opt{ vi = true, autosuggest = false, ... }` warm
+// costs the heap nothing, the exclusion between vi and emacs included.
+TEST_F(AllocationTest, WritingTheEditorSettingsAllocatesNothing) {
+	runtime::shell_state state;
+	const char* const names[] = {"vi", "emacs", "autosuggest", "highlight", "vi"};
+	const size_t lens[] = {2, 5, 11, 9, 2};
+	const int32_t enable[] = {1, 1, 0, 0, 1};
+	int32_t status[5] = {};
+	ASSERT_EQ(lesh_option_set(runtime::abi_handle(state), names, lens, enable, 5, &kInitLua,
+	                          status),
+	          0);
+	int32_t failed = -1;
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 50; ++i)
+			failed = lesh_option_set(runtime::abi_handle(state), names, lens, enable, 5,
+			                         &kInitLua, status);
+	});
+	EXPECT_EQ(failed, 0);
+	EXPECT_TRUE(state.opts().vi);
+	EXPECT_FALSE(state.opts().emacs);
+	EXPECT_FALSE(state.opts().autosuggest);
+	EXPECT_EQ(counted, 0u);
+}
+
+// #262: with `set -o vi` every fresh line starts in vi_insert
+// (`event_loop::start_line_mode`), so the reset runs once per command. The mode
+// name fits a short string and the base layer keeps its storage: no heap.
+TEST_F(AllocationTest, AFreshViLinesModeResetCostsNoHeap) {
+	using namespace lesh::leshper;
+	state s;
+	s.keymaps.set_mode(keymap_registry::vi_command);
+	s.keymaps.set_mode(keymap_registry::vi_insert);
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i) {
+			s.keymaps.set_mode(keymap_registry::vi_command);
+			s.keymaps.set_mode(keymap_registry::vi_insert);
+		}
+	});
+	EXPECT_EQ(s.keymaps.mode(), keymap_registry::vi_insert);
+	EXPECT_EQ(counted, 0u);
+}
+
 TEST_F(AllocationTest, ReSettingANameToAValueThatFitsReusesItsStorage) {
 	// Values past any inline buffer, so the storage reused is a heap one; the
 	// second values are shorter, so each fits where the first one was.

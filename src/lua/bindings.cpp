@@ -30,7 +30,8 @@ namespace {
 // 3: keys, actions, keymaps, the theme and lesh.run (#259).
 // 4: lesh.on, lesh.builtin, lesh.prompt and lesh.styles (#260).
 // 5: lesh.timer, lesh.sleep, lesh.async, lesh.job and lesh.reactor (#261).
-constexpr int kApiLevel = 5;
+// 6: lesh.opt.vi, .emacs, .autosuggest and .highlight as real settings (#262).
+constexpr int kApiLevel = 6;
 
 runtime& owner(lua_State* L) {
 	return *static_cast<runtime*>(lua_touserdata(L, lua_upvalueindex(1)));

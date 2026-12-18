@@ -134,6 +134,8 @@ invocation parse_invocation(int argc, char** argv) {
 				inv.leshnici = enable;
 			if (scan.name == "zsh")
 				inv.zsh = enable;
+			if (scan.name == "vi" || scan.name == "emacs")
+				inv.editing_mode_named = true;
 			if (!shell_state::apply_option_name(scan, scan.name, enable)) {
 				inv.error = "invalid option name";
 				inv.error_operand = scan.name.data();

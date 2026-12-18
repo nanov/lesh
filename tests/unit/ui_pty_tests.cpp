@@ -5345,3 +5345,96 @@ TEST(UiPtyExecution, ATypedLuaPromptIsThePromptInBothModes) {
 			<< mode_name(execution) << ": saw: " << shell.seen();
 	}
 }
+
+// --- The editor's settings (#262) -------------------------------------------
+//
+// `set -o vi`, `emacs`, `autosuggest` and `highlight` are rows of the option
+// table; the session brings the editor in line at every command boundary. These
+// drive both doors on a real terminal: the rc's `set` and init.lua's `lesh.opt`.
+
+// The suggestion's default colour (`theme.h`): palette slot 8.
+constexpr std::string_view kSuggestion = "38;5;8";
+
+TEST(UiPty, SetOViSwitchesTheKeymapAndSetOEmacsSwitchesItBack) {
+	const scratch_home home{std::string{kRc} + "set -o vi\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+
+	// Escape to command mode, `0` to the start, `x` deletes the X: only vi
+	// turns this line into one that prints 42.
+	shell.type("Xecho $((6*7))");
+	std::this_thread::sleep_for(std::chrono::milliseconds{150});
+	shell.type("\x1b");
+	std::this_thread::sleep_for(std::chrono::milliseconds{300});
+	shell.type("0x\r");
+	ASSERT_TRUE(shell.wait_for("42")) << "vi did not edit the line; saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
+
+	// Accepted from command mode, and the next line still starts in insert.
+	shell.type("echo $((6*8))\r");
+	ASSERT_TRUE(shell.wait_for("48")) << "the fresh line was not in insert; saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << "saw: " << shell.seen();
+
+	// Back to emacs: Ctrl-A goes to the start of the line.
+	shell.type("set -o emacs\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << "saw: " << shell.seen();
+	shell.type("cho $((6*9))\x01" "e\r");
+	EXPECT_TRUE(shell.wait_for("54")) << "emacs did not come back; saw: " << shell.seen();
+}
+
+TEST(UiPty, LeshOptViFromInitLuaSelectsVi) {
+	const scratch_home home{std::string{kRc}};
+	home.write_config("init.lua", "lesh.opt.vi = true\n");
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("Xecho $((6*7))");
+	std::this_thread::sleep_for(std::chrono::milliseconds{150});
+	shell.type("\x1b");
+	std::this_thread::sleep_for(std::chrono::milliseconds{300});
+	shell.type("0x\r");
+	EXPECT_TRUE(shell.wait_for("42")) << "lesh.opt.vi did not select vi; saw: " << shell.seen();
+}
+
+TEST(UiPty, HighlightOffPaintsNothingAndOnPaintsAgain) {
+	const scratch_home home{std::string{kRc} + "set +o highlight\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+
+	shell.type("exit");
+	EXPECT_FALSE(shell.wait_for(kRunnable, 1, std::chrono::milliseconds{600}))
+		<< "painted with highlight off; saw: " << shell.seen();
+	shell.type("\x03");
+	ASSERT_TRUE(shell.wait_for("^C"));
+
+	shell.type("set -o highlight\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << "saw: " << shell.seen();
+	shell.type("bind");
+	EXPECT_TRUE(shell.wait_for(kRunnable)) << "highlight did not come back; saw: " << shell.seen();
+}
+
+TEST(UiPty, AutosuggestOffFromInitLuaShowsNoGhostAndOnShowsItAgain) {
+	const scratch_home home{std::string{kRc}};
+	home.write_config("init.lua", "lesh.opt.autosuggest = false\n");
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+
+	shell.type("echo $((6*7))\r");
+	ASSERT_TRUE(shell.wait_for("42")) << "saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
+	const std::size_t ghosts = shell.count_of(kSuggestion);
+	shell.type("echo $((6*");
+	EXPECT_FALSE(shell.wait_for(kSuggestion, ghosts + 1, std::chrono::milliseconds{600}))
+		<< "a suggestion showed with autosuggest off; saw: " << shell.seen();
+	shell.type("\x03");
+	ASSERT_TRUE(shell.wait_for("^C"));
+
+	shell.type("set -o autosuggest\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << "saw: " << shell.seen();
+	shell.type("echo $((6*");
+	EXPECT_TRUE(shell.wait_for(kSuggestion, ghosts + 1))
+		<< "autosuggest did not come back; saw: " << shell.seen();
+}

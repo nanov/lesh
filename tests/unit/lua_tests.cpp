@@ -508,7 +508,7 @@ TEST_F(LuaBindings, OptRaisesForANonBooleanAndAppliesNothing) {
 TEST_F(LuaBindings, VersionNamesLeshLuaJitAndTheApiLevel) {
 	EXPECT_TRUE(run("assert(type(lesh.version.lesh) == 'string')\n"
 	                "assert(lesh.version.luajit:match('^LuaJIT 2%.1%.'))\n"
-	                "assert(lesh.version.api == 5)"))
+	                "assert(lesh.version.api == 6)"))
 		<< lua.last_error();
 }
 
@@ -540,6 +540,48 @@ TEST_F(LuaConfig, AnUnknownOptionWarnsWithTheNearestNameAndLoadingContinues) {
 	EXPECT_EQ(err, "lesh: t:1: unknown option 'noclober' (did you mean 'noclobber'?)\n");
 	EXPECT_TRUE(state.opts().pipefail) << "the statement after the warning did not run";
 	EXPECT_FALSE(state.opts().no_clobber);
+}
+
+// #262: the editor's settings are `set -o` rows, so each is one storage with two
+// doors. A write through either is what the other reads back.
+TEST_F(LuaConfig, TheEditorSettingsAreOneStorageWithTwoDoors) {
+	EXPECT_TRUE(run("lesh.opt{ autosuggest = false, highlight = false, vi = true }"))
+		<< lua.last_error();
+	EXPECT_FALSE(state.opts().autosuggest);
+	EXPECT_FALSE(state.opts().highlight);
+	EXPECT_TRUE(state.opts().vi);
+	EXPECT_FALSE(state.opts().emacs);
+
+	EXPECT_TRUE(run("assert(lesh.cmd('set -o emacs -o autosuggest') == 0)\n"
+	                "assert(lesh.opt.emacs == true)\n"
+	                "assert(lesh.opt.vi == false, 'emacs turns vi off')\n"
+	                "assert(lesh.opt.autosuggest == true)\n"
+	                "assert(lesh.opt.highlight == false)"))
+		<< lua.last_error();
+
+	// The single form, and the exclusion through it.
+	EXPECT_TRUE(run("lesh.opt.vi = true; lesh.opt.highlight = true")) << lua.last_error();
+	EXPECT_TRUE(state.opts().vi);
+	EXPECT_FALSE(state.opts().emacs);
+	EXPECT_TRUE(state.opts().highlight);
+}
+
+TEST_F(LuaConfig, AMisspeltEditorSettingWarnsWithTheNearestName) {
+	bool ok = false;
+	const std::string err = stderr_of("lesh.opt.autosugest = false\n"
+	                                  "lesh.opt{ higlight = false }\n",
+	                                  &ok);
+	EXPECT_TRUE(ok) << lua.last_error();
+	EXPECT_EQ(err, "lesh: t:1: unknown option 'autosugest' (did you mean 'autosuggest'?)\n"
+	               "lesh: t:2: unknown option 'higlight' (did you mean 'highlight'?)\n");
+	EXPECT_TRUE(state.opts().autosuggest);
+	EXPECT_TRUE(state.opts().highlight);
+}
+
+TEST_F(LuaConfig, AnEditorSettingRaisesForANonBoolean) {
+	EXPECT_FALSE(run("lesh.opt.autosuggest = 'no'"));
+	EXPECT_EQ(lua.last_error(), "t:1: lesh.opt: autosuggest: value must be a boolean, not string");
+	EXPECT_TRUE(state.opts().autosuggest);
 }
 
 TEST_F(LuaConfig, AnUnknownOptionWithNothingCloseWarnsWithoutAGuess) {

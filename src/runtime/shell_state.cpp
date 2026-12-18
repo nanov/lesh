@@ -212,6 +212,20 @@ std::string_view shell_state::origin_file(origin where) const noexcept {
 	return _origin_files[where.file - 1];
 }
 
+// `vi` and `emacs` select ONE keymap, so turning either on turns the other off,
+// as in bash and zsh. Turning one off leaves the other alone (zsh: `set +o
+// emacs` leaves both off). Every writer of a row goes through here.
+static void write_option(shell_state::options& o, bool shell_state::options::*field,
+                         bool enable) noexcept {
+	o.*field = enable;
+	if (!enable)
+		return;
+	if (field == &shell_state::options::vi)
+		o.emacs = false;
+	else if (field == &shell_state::options::emacs)
+		o.vi = false;
+}
+
 shell_state::origin shell_state::variable_origin(std::string_view name) const {
 	const auto it = _vars.find(name);
 	return it == _vars.end() ? origin{} : it->second.where;
@@ -234,7 +248,7 @@ bool shell_state::set_option(std::string_view name, bool enable, origin where) {
 	const auto& table = option_table();
 	for (size_t i = 0; i < table.size(); ++i) {
 		if (!table[i].name.empty() && table[i].name == name) {
-			_options.*(table[i].field) = enable;
+			write_option(_options, table[i].field, enable);
 			_option_origins[i] = where;
 			return true;
 		}
@@ -892,6 +906,11 @@ shell_state::option_table() noexcept {
 		{'u', "nounset",   &options::error_on_unset},
 		{'v', "verbose",   &options::verbose},
 		{'x', "xtrace",    &options::trace},
+		// lesh's own editor switches (#262), alphabetically among the
+		// letterless names for the reason `leshnici` gives below.
+		{'\0', "autosuggest", &options::autosuggest},
+		{'\0', "emacs",     &options::emacs},
+		{'\0', "highlight", &options::highlight},
 		{'\0', "ignoreeof", &options::ignore_eof},
 		// `leshnici` is lesh's own and has no letter (#165). It sits with the
 		// letterless names, alphabetically among them, because that is the order
@@ -912,7 +931,7 @@ shell_state::option_table() noexcept {
 bool shell_state::apply_option_letter(options& o, char letter, bool enable) {
 	for (const auto& row : option_table()) {
 		if (row.letter != '\0' && row.letter == letter) {
-			o.*row.field = enable;
+			write_option(o, row.field, enable);
 			return true;
 		}
 	}
@@ -922,7 +941,7 @@ bool shell_state::apply_option_letter(options& o, char letter, bool enable) {
 bool shell_state::apply_option_name(options& o, std::string_view name, bool enable) {
 	for (const auto& row : option_table()) {
 		if (!row.name.empty() && row.name == name) {
-			o.*row.field = enable;
+			write_option(o, row.field, enable);
 			return true;
 		}
 	}

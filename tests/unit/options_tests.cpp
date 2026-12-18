@@ -156,6 +156,62 @@ TEST_F(OptionsTest, LeshniciIsListedAndTogglesLikeTheOthers) {
 	EXPECT_EQ(capture("set -o leshnici; echo $-").find('l'), std::string::npos);
 }
 
+// #262: the editing-mode pair. bash's and zsh's rule: each selects ONE keymap,
+// so turning one on turns the other off; turning one off leaves the other as it
+// was. Through every writer of the table, because the exclusion lives in the
+// one place they all share.
+TEST_F(OptionsTest, ViAndEmacsExcludeEachOther) {
+	EXPECT_FALSE(state.opts().vi);
+	EXPECT_FALSE(state.opts().emacs) << "a script starts with neither, as zsh -f and bash -c do";
+	EXPECT_EQ(run("set -o emacs; set -o vi"), 0);
+	EXPECT_TRUE(state.opts().vi);
+	EXPECT_FALSE(state.opts().emacs);
+	EXPECT_EQ(run("set -o emacs"), 0);
+	EXPECT_TRUE(state.opts().emacs);
+	EXPECT_FALSE(state.opts().vi);
+	EXPECT_EQ(run("set +o vi"), 0);
+	EXPECT_TRUE(state.opts().emacs) << "turning the other one off changes nothing";
+	EXPECT_EQ(run("set +o emacs"), 0);
+	EXPECT_FALSE(state.opts().emacs);
+	EXPECT_FALSE(state.opts().vi);
+
+	// The Lua door's writer (`set_option`) and the command line's
+	// (`apply_option_name`) are the same rows.
+	EXPECT_TRUE(state.set_option("vi", true, {}));
+	EXPECT_TRUE(state.set_option("emacs", true, {}));
+	EXPECT_FALSE(state.opts().vi);
+	shell_state::options o;
+	EXPECT_TRUE(shell_state::apply_option_name(o, "emacs", true));
+	EXPECT_TRUE(shell_state::apply_option_name(o, "vi", true));
+	EXPECT_FALSE(o.emacs);
+}
+
+TEST_F(OptionsTest, TheRestorableListingPutsTheEditingModeBack) {
+	const std::string saved = capture("set -o vi; set +o");
+	EXPECT_NE(saved.find("set +o emacs\n"), std::string::npos) << saved;
+	EXPECT_NE(saved.find("set -o vi\n"), std::string::npos) << saved;
+	EXPECT_EQ(run("set -o emacs"), 0);
+	EXPECT_EQ(run(saved), 0);
+	EXPECT_TRUE(state.opts().vi);
+	EXPECT_FALSE(state.opts().emacs);
+}
+
+// #262: lesh's own editor switches. On by default everywhere, so `set -o` in a
+// script says what an interactive shell would do, and they toggle like any row.
+TEST_F(OptionsTest, AutosuggestAndHighlightAreListedOnAndToggle) {
+	const std::string listing = capture("set -o");
+	EXPECT_NE(listing.find("autosuggest     on\n"), std::string::npos) << listing;
+	EXPECT_NE(listing.find("highlight       on\n"), std::string::npos) << listing;
+	EXPECT_EQ(run("set +o autosuggest +o highlight"), 0);
+	EXPECT_FALSE(state.opts().autosuggest);
+	EXPECT_FALSE(state.opts().highlight);
+	const std::string saved = capture("set +o");
+	EXPECT_NE(saved.find("set +o autosuggest\n"), std::string::npos) << saved;
+	EXPECT_NE(saved.find("set +o highlight\n"), std::string::npos) << saved;
+	EXPECT_EQ(run("set -o autosuggest"), 0);
+	EXPECT_TRUE(state.opts().autosuggest);
+}
+
 TEST_F(OptionsTest, SetPlusOPrintsCommandsThatRestoreTheSettings) {
 	// POSIX requires the `+o` form to be RE-INPUTTABLE, and set-p.tst's round trip
 	// is the only test of it: save with `set +o`, change everything, read it back,

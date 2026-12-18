@@ -279,6 +279,10 @@ int main(int argc, char **argv) {
 	// `-o zsh` (#283), by the same rule and for the same reason: zsh's readings
 	// at the prompt, sh's in every script the corpus runs.
 	state.opts().zsh = inv.zsh.value_or(interactive);
+	// `-o emacs` (#262): an interactive shell edits in emacs unless the command
+	// line chose, as in bash and zsh; a script has neither on, as theirs do.
+	if (interactive && !inv.editing_mode_named)
+		state.opts().emacs = true;
 	// `leshper import` (#251), in both modes for the same reason: what it writes
 	// is lesh's history file, and a script may write it as well as a prompt.
 	// The data directory is the one an interactive session's store opens.

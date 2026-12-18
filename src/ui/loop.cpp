@@ -1644,6 +1644,7 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				// history WALK with it (#253).
 				_state.undo.reset();
 				_state.walk.end();
+				start_line_mode();
 				// And an open Ctrl-R picker (#251): Ctrl-C is SIGINT, never a key
 				// the picker's map could see, so it ends the line under it.
 				leshper::end_picker(_state);
@@ -1728,6 +1729,23 @@ void event_loop::refresh_dispatch_table() {
 	if (_registry == nullptr) {
 		_dispatch_valid = false;
 		return;
+	}
+	// AN UNREGISTERED REACTOR (#262) keeps its lane - a fiber cannot be
+	// cancelled - but loses its function, so a compute already in flight is
+	// dropped at apply, and its layer and offers leave the screen now rather
+	// than at the line's end. Registered again, the loop below gives the same
+	// lane its function back.
+	for (const std::unique_ptr<reactor_lane>& each : _lanes) {
+		if (each->fn == nullptr || _registry->reactors.contains(std::string_view{each->name}))
+			continue;
+		each->fn = nullptr;
+		each->userdata = nullptr;
+		each->superseded.store(true, std::memory_order_relaxed);
+		const bool painted = _state.marks.forget(each->name);
+		std::vector<leshper::proposal> none;
+		_state.proposals.apply(each->name, none);
+		if (painted)
+			_needs_render = true;
 	}
 	for (const auto& [name, entry] : _registry->reactors) {
 		// ADR-0011: the highlighter reads the alias, function and builtin tables,
@@ -1849,6 +1867,9 @@ void event_loop::reactor_body(fiber::scheduler& on, void* userdata) {
 		LESH_ASSERT(lane.computing.event_kind == kinds
 		            && "the slot's notification and the snapshot it arrived with disagree");
 		(void)kinds;
+		// Unregistered while the notification waited (#262): nothing to run.
+		if (lane.fn == nullptr)
+			continue;
 		++lane.computes;
 		run_reactor_here(lane.name, lane.fn, lane.userdata, lane.computing,
 		                 lane.superseded, lane.batch,
@@ -1894,7 +1915,7 @@ void event_loop::apply_reactor_batch(reactor_lane& lane) {
 	// The second is `apply_batch`'s generation rule (N-4, ADR-0008), inside
 	// `take_batch`, and it stays exactly where it was: it is the one applier both
 	// this path and `loop_harness`' go through.
-	if (lane.superseded.load(std::memory_order_relaxed)
+	if (lane.fn == nullptr || lane.superseded.load(std::memory_order_relaxed)
 	    || lane.batch.status == LESH_ERR_SUPERSEDED) {
 		++lane.abandoned;
 		LESH_LOG(log::level::debug, log::category::reactor,
@@ -2419,12 +2440,18 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	// And so is the history walk (#253): the next Up starts from the newest
 	// entry with an empty draft, whatever this line recalled.
 	_state.walk.end();
+	start_line_mode();
 	// A picker accept closed its picker before the line was accepted; this is
 	// for an accept that came some other way while one was open (#251).
 	leshper::end_picker(_state);
 	_needs_render = true;
 	render();
 	return status;
+}
+
+void event_loop::start_line_mode() {
+	if (!_options.line_mode.empty() && _state.keymaps.mode() != _options.line_mode)
+		_state.keymaps.set_mode(_options.line_mode);
 }
 
 void event_loop::finish_cancelled_line() {

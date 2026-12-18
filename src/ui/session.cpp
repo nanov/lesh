@@ -532,6 +532,11 @@ private:
 	                       const std::string_view* arg);
 	// `precmd`: the function, then the Lua subscribers, before a prompt.
 	void before_prompt(int status, std::uint64_t duration_ms);
+	// THE EDITOR'S SETTINGS (#262), brought in line with `set -o` at a command
+	// boundary: the highlighter and the autosuggester registered or unregistered
+	// as `highlight` and `autosuggest` say, and the mode `vi` or `emacs` selects.
+	// Steady state is three bool compares and a mode compare; nothing allocates.
+	void apply_editor_settings();
 
 	// The composer's door to `shell_state`, for the `env` module. A trampoline
 	// because `prompt::state` carries a C function pointer and a context - it is
@@ -690,6 +695,11 @@ private:
 	// would never get to do its job.
 	std::uint64_t _prompt_timer_id = 0;
 	std::uint64_t _prompt_timer_interval = 0;
+	// What `apply_editor_settings` last applied: whether each built-in reactor is
+	// registered, and whether the editor is in vi (#262).
+	bool _highlighting = false;
+	bool _suggesting = false;
+	bool _vi = false;
 
 };
 
@@ -779,8 +789,10 @@ session::session(runtime::shell_state& state, buffer_pool& pool,
 	leshper::editing_context& context = context_of(_loop.editor());
 	// The ten built-in actions and the three default keymaps are the context's
 	// constructor's; what is added here is everything that needs a shell.
-	register_reactors(context.actions(), _highlighter.get());
-	register_autosuggester(context.actions(), _autosuggester.get());
+	// The highlighter and the autosuggester, unless `set +o highlight` or `set +o
+	// autosuggest` came first (#262). Registered here rather than at the first
+	// boundary so the order - and the logo's rank above them - is the one it was.
+	apply_editor_settings();
 	// #270's sample overlay producer, registered LAST of the built-ins: a binding
 	// registered after it outranks its box (`lesh_emit_overlay`).
 	register_lesh_logo(context.actions());
@@ -1064,6 +1076,9 @@ void session::refresh_prompt() {
 	// so this is where an entry's kept kind goes stale: a `chmod +x` the command
 	// just ran is seen by the next highlight and the next Tab.
 	_directories.command_boundary();
+	// AND THE EDITOR'S SETTINGS (#262): `set -o vi`, `set +o highlight` or
+	// `lesh.opt.autosuggest = false`, from whichever door, take effect here.
+	apply_editor_settings();
 	// AND THE VISIT (#251), at the same boundary for the same reason: a `cd`,
 	// a `z`, a sourced script that moved, a bound function that moved - every
 	// way the shell's directory changes ends here.
@@ -1123,6 +1138,36 @@ void session::refresh_prompt() {
 	}
 
 	reconcile_prompt_timer();
+}
+
+void session::apply_editor_settings() {
+	const runtime::shell_state::options& want = _state.opts();
+	leshper::editing_context& context = context_of(_loop.editor());
+	if (want.highlight != _highlighting) {
+		_highlighting = want.highlight;
+		if (_highlighting)
+			register_reactors(context.actions(), _highlighter.get());
+		else
+			(void)lesh_reactor_unregister(&context.actions(), "highlighter");
+	}
+	if (want.autosuggest != _suggesting) {
+		_suggesting = want.autosuggest;
+		if (_suggesting)
+			register_autosuggester(context.actions(), _autosuggester.get());
+		else
+			(void)lesh_reactor_unregister(&context.actions(), "autosuggester");
+	}
+	// THE MODE, set on the switch only, so a mode a binding chose survives a
+	// command. vi also starts every fresh line in insert (`line_mode`), as zsh's
+	// `bindkey -v` does, so a line accepted from command mode does not leave the
+	// next one there.
+	if (want.vi != _vi) {
+		_vi = want.vi;
+		_loop.editor().keymaps.set_mode(_vi ? leshper::keymap_registry::vi_insert
+		                                    : leshper::keymap_registry::emacs);
+		_loop.options().line_mode = _vi ? leshper::keymap_registry::vi_insert
+		                                : std::string_view{};
+	}
 }
 
 void session::note_working_directory() {

@@ -52,6 +52,9 @@ struct invocation {
 	std::optional<bool> leshnici;
 	// `-o zsh` / `+o zsh` (#283), the same tri-state for the same reason.
 	std::optional<bool> zsh;
+	// Whether `-o vi`, `-o emacs` or either's `+o` was named (#262): if not, an
+	// interactive shell starts in emacs, as bash and zsh do.
+	bool editing_mode_named = false;
 	shell_state::options options{};
 	// Non-null when the invocation cannot be honoured. The caller reports it and
 	// exits; a shell that cannot parse its own command line must not guess.

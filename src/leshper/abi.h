@@ -372,6 +372,13 @@ int32_t lesh_reactor_register(lesh_registry* registry,
 
 int32_t lesh_reactor_exists(lesh_registry* registry, const char* name, int32_t* out);
 
+/* Removes a reactor (#262): it receives no further events, a compute in flight
+ * is dropped, and its decorations and proposals go with it at the host's next
+ * notification. What a setting that turns autosuggest or highlight off calls, so
+ * that nothing subscribed costs nothing. LESH_ERR_NOTFOUND when no reactor has
+ * the name, having changed nothing. */
+int32_t lesh_reactor_unregister(lesh_registry* registry, const char* name);
+
 /* --- The request token ---------------------------------------------------- */
 
 int32_t lesh_request_buffer_length(const lesh_request* request, size_t* out);

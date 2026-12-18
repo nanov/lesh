@@ -593,7 +593,7 @@ public:
 	// from reading a single byte of the yash signal suite, which invokes the testee
 	// as `sh +i +m`:
 	//   -b notify, -m monitor  job control, out of scope per ADR-0001
-	//   -o vi, -o ignoreeof    the line editor's business (Phase 4)
+	//   -o ignoreeof           the line editor's business (Phase 4)
 	//   -h hashondef           lesh always hashes (runtime/command_hash.h, #254)
 	//   -o nolog               history, which needs the line editor too
 	// Each is listed by `set -o` and reported by `$-` all the same: a shell that
@@ -614,7 +614,20 @@ public:
 		bool ignore_eof = false;      // -o ignoreeof, inert
 		bool no_log = false;          // -o nolog, inert
 		bool pipefail = false;        // -o pipefail
-		bool vi = false;              // -o vi, inert
+		// THE EDITOR'S SETTINGS (#262), read by the interactive session at every
+		// command boundary and by nothing else: a script records them and they
+		// change nothing it can see. `vi` and `emacs` are bash's and zsh's pair
+		// and exclude each other (`apply_option_name`); with both off the
+		// editor stays on emacs, as zsh's does. `emacs` defaults ON in an
+		// interactive shell, beside leshnici. `autosuggest` and `highlight` are
+		// lesh's own (no zsh or bash option exists; fish has only a variable for
+		// the first), ON by default everywhere, so a script's `set -o` says what
+		// an interactive shell would do; OFF, the session unregisters the
+		// reactor, and nothing subscribed costs nothing.
+		bool vi = false;              // -o vi
+		bool emacs = false;           // -o emacs
+		bool autosuggest = true;      // -o autosuggest
+		bool highlight = true;        // -o highlight
 		// -o leshnici (#165). NOT a POSIX option and deliberately named for the
 		// layer it gates rather than for what it does: it turns leshnici's
 		// extension builtins on. Default ON in an interactive shell and OFF in
@@ -642,7 +655,7 @@ public:
 		std::string_view name;  // empty when POSIX gives it no `-o` spelling
 		bool options::*field;
 	};
-	static constexpr size_t kOptionCount = 17;
+	static constexpr size_t kOptionCount = 20;
 	[[nodiscard]] static const std::array<option_descriptor, kOptionCount>&
 		option_table() noexcept;
 
