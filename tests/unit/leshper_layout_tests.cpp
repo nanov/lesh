@@ -1571,3 +1571,67 @@ TEST(LeshperLayoutReuse, DoubleBufferedFramesBlitTheBytesFreshOnesDo) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// #301: the bytes a soft-wrapped frame blits, pinned.
+//
+// The layout walk and `surface::write` answer printable ASCII without the
+// segmenter, and the differ skips an unchanged row with one compare. None of
+// that may move a byte. These are the bytes the general path produced before
+// either shortcut existed: a buffer that soft-wraps, repainted warm, edited in
+// place, then wrapped across combining marks after ASCII, wide clusters, a
+// control and a prompt with an SGR in it - the edges where ASCII stops being
+// a cluster on its own.
+// ---------------------------------------------------------------------------
+
+TEST(LeshperLayoutBytes, ASoftWrappedFrameBlitsTheBytesItAlwaysDid) {
+	cluster_pool pool;
+	const blitter blit{pool};
+
+	// The input borrows its text; these outlive it.
+	const std::string prompt = std::string{RED} + "lesh" + std::string{RESET} + "> ";
+	const std::string wide = std::string{"wide "} + std::string{CJK_MIDDLE} + "x"
+	                       + std::string{CJK_SUN} + "\tand ascii to the edge of 20 columns";
+
+	std::vector<layout_input> frames;
+	const auto frame = [&](std::string_view prompt, std::string_view buffer, std::size_t cursor) {
+		layout_input in = sized(20, 6);
+		in.prompt = prompt;
+		in.buffer = buffer;
+		in.cursor = at(cursor);
+		frames.push_back(in);
+	};
+	const std::string_view wraps = "a line long enough to wrap twice at twenty";
+	frame("$ ", wraps, wraps.size());
+	frame("$ ", wraps, wraps.size());  // warm: nothing changed
+	frame("$ ", "a line long enough to wrap, twice at twenty", 26);
+	frame("$ ", "a line long enough to wrap, twice at twenty", 3);
+	const std::string_view marks = "cafe\xCC\x81 au lait, cre\xCC\x80me, the\xCC\x81 et caf";
+	frame("$ ", marks, marks.size());
+	frame(prompt, wide, 7);
+
+	std::string bytes;
+	layout previous;
+	bool have_previous = false;
+	for (const layout_input& in : frames) {
+		layout next = lay_out(pool, in);
+		bytes += have_previous && can_diff(previous, next)
+		             ? blit.update(previous.screen, next.screen)
+		             : blit.paint(next.screen);
+		bytes.push_back('|');
+		previous = std::move(next);
+		have_previous = true;
+	}
+
+	// One `|` after each frame. The soft rows go out through the right edge
+	// (#189), the warm repaint is empty, and the edit is one positioned run.
+	EXPECT_EQ(bytes,
+	          "$ a line long enough to wrap twice at twenty\x1B[K|"
+	          "|"
+	          "\r\x1B[1A\x1B[8C, twice at twenty\r\x1B[1A\x1B[8C|"
+	          "\r\x1B[1A\x1B[5C|"
+	          "$ cafe\xCC\x81 au lait, cre\xCC\x80me, the\xCC\x81 et caf\x1B[K|"
+	          "\x1B[1;38;5;1mlesh\x1B[0m> wide \xE4\xB8\xAD"
+	          "x\xE6\x97\xA5"
+	          "and ascii to the edge of 20 columns\x1B[K\r\x1B[2A\x1B[11C|");
+}
