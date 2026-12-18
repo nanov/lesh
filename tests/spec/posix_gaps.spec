@@ -355,6 +355,15 @@ mkdir -p a/in b/in c; : > a/in/f; : > b/in/g; echo */in/*
 --- pathname matches are collated byte-wise within a directory
 : > B; : > a; : > a-; : > ab; : > _x; : > 9; echo *
 
+--- pathnames are collated over the whole path, not directory by directory
+mkdir a a-; : > a/f; : > a-/f; echo */f
+
+--- a pattern in every component is collated over the whole path
+mkdir -p a/x a-/y b; : > a/x/1; : > a-/y/2; : > a/x2; : > b/3; echo */*; echo */*/*
+
+--- a single component is still collated byte-wise
+: > B; : > a; : > a-; : > a.b; echo *
+
 --- a trailing slash in a pattern selects directories and links to them
 mkdir d1 d2; : > f; ln -s d1 l1; ln -s f l2; ln -s nowhere l3; echo */
 
