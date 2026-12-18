@@ -8,6 +8,7 @@ extern "C" {
 #include "lua.h"
 }
 
+#include <chrono>
 #include <cstdio>
 #include <string_view>
 
@@ -19,6 +20,19 @@ namespace lesh::lua {
 namespace {
 
 constexpr const char* kRequestMeta = "lesh.reactor_request";
+
+// THE RUNAWAY GUARD'S BUDGET (#309): how long a reactor's Lua may run between
+// two yields. A C reactor's slice is bounded by nothing but its own poll, and
+// the scheduler's watchdog calls a slice past 50 ms a bug (fiber/scheduler.h,
+// #198) - and aborts on it in the fiber tests. Half of that leaves the guard
+// room to fire, unwind and report before the watchdog ever measures the
+// slice, under ASan as well.
+constexpr std::chrono::milliseconds kSliceBudget{25};
+
+// Instructions between two clock reads. Interpreted LuaJIT runs one in about
+// a nanosecond, so the deadline is read every ten microseconds or so, and the
+// read is a fraction of a percent of the work between reads.
+constexpr int kHookCount = 10000;
 
 } // namespace
 
@@ -37,6 +51,11 @@ struct reactors::record {
 	std::string scratch;
 	bool filled = false;
 	bool reported = false;
+	// The running slice's deadline, whether it has been read off the clock
+	// yet, and whether it has passed.
+	std::chrono::steady_clock::time_point deadline{};
+	bool timed = false;
+	bool expired = false;
 };
 
 namespace {
@@ -74,19 +93,78 @@ lua_Integer check_index(lua_State* L, int at) {
 // clamps above.
 size_t offset_of(lua_Integer i) { return i < 1 ? 0 : static_cast<size_t>(i - 1); }
 
-std::uint32_t style_at(lua_State* L, int at, key_bindings& tasks) {
-	if (lua_isnoneornil(L, at))
-		return LESH_STYLE_NONE;
-	if (lua_type(L, at) != LUA_TSTRING)
-		luaL_error(L, "bad argument #%d: a style name expected, got %s", at - 1, luaL_typename(L, at));
-	std::uint32_t id = LESH_STYLE_NONE;
-	if (tasks.registry() == nullptr || lesh_style_intern(tasks.registry(), lua_tostring(L, at), &id) != LESH_OK)
-		return LESH_STYLE_NONE;
-	return id;
+reactors& owner_of(lua_State* L) {
+	return *static_cast<reactors*>(lua_touserdata(L, lua_upvalueindex(1)));
 }
 
-key_bindings& tasks_of(lua_State* L) {
-	return *static_cast<key_bindings*>(lua_touserdata(L, lua_upvalueindex(1)));
+// --- The runaway guard (#309) ------------------------------------------------
+//
+// A COUNT HOOK THAT STAYS, AND A POINTER THAT SAYS WHOSE SLICE IS RUNNING.
+// LuaJIT keeps one hook per state, not per thread, so it cannot sit on the
+// reactor's thread alone. Setting it as each slice starts and clearing it as
+// each ends was measured (release, `lesh_bench lua`): 18 -> 55 ns for an empty
+// `run`, and 33 ns more for every `req:superseded()`, because each change
+// rewrites LuaJIT's dispatch table. So the first reactor run installs it and it
+// is never taken off. A slice boundary is two stores: `g_running` names the
+// record whose Lua is running now - one thread runs every slice, so that is
+// one pointer - and is null outside a slice, where the hook returns at once.
+//
+// WHAT THE STAYING HOOK COSTS THE REST: the interpreter's per-instruction hook
+// dispatch, measured at 1-2% on 5000 interpreted fuzzy scores (5.07 against
+// 5.15 ms), near the noise, and a call every `kHookCount` instructions that
+// loads a null pointer. Compiled traces do not check it at all.
+//
+// THE CLOCK IS READ LAZILY: the first hook call of a slice starts its budget,
+// so a run that finishes inside `kHookCount` instructions - most of them - never
+// reads it. The budget starts at most that many instructions late.
+//
+// A HOOK THE USER SET (`debug.sethook`) IS LEFT ALONE: the guard is off while
+// it is there, and comes back on the next run after it is cleared.
+//
+// Compiled code (`lesh.jit`) does not reach the hook; a compiled loop runs
+// until it calls something that is not compiled.
+
+reactors::record* g_running = nullptr;
+
+void guard_hook(lua_State* L, lua_Debug*) {
+	reactors::record* const r = g_running;
+	if (r == nullptr)
+		return;
+	if (!r->expired) {
+		const auto now = std::chrono::steady_clock::now();
+		if (!r->timed) {
+			r->deadline = now + kSliceBudget;
+			r->timed = true;
+			return;
+		}
+		if (now < r->deadline)
+			return;
+		// From here every instruction raises, so a `pcall` inside `run` that
+		// catches the error cannot carry on looping. `disarm` puts the count
+		// back; the mask is unchanged, so neither call rewrites the dispatch.
+		r->expired = true;
+		lua_sethook(L, &guard_hook, LUA_MASKCOUNT, 1);
+	}
+	// No `luaL_error`: a hook adds no frame for `luaL_where` to name.
+	lua_pushfstring(L, "ran %d ms without calling req:superseded(), and was stopped",
+	                static_cast<int>(kSliceBudget.count()));
+	lua_error(L);
+}
+
+void arm(reactors::record& r) {
+	if (lua_gethook(r.thread) == nullptr)
+		lua_sethook(r.thread, &guard_hook, LUA_MASKCOUNT, kHookCount);
+	r.timed = false;
+	r.expired = false;
+	g_running = &r;
+}
+
+void disarm(reactors::record& r) {
+	g_running = nullptr;
+	if (r.expired) {
+		r.expired = false;
+		lua_sethook(r.thread, &guard_hook, LUA_MASKCOUNT, kHookCount);
+	}
 }
 
 int req_len(lua_State* L) {
@@ -174,10 +252,15 @@ int req_event(lua_State* L) {
 
 // THE POLL IS THE YIELD (#202): this call may park the reactor's fiber, with
 // this thread inside its pcall, and come back turns later.
+//
+// AND IT IS WHERE THE GUARD'S BUDGET STARTS AGAIN: the slice ends for the park,
+// so the host's Lua runs outside it, and a new one starts on the way back.
 int req_superseded(lua_State* L) {
 	auto& r = live(L);
 	std::int32_t out = 0;
+	disarm(r);
 	(void)lesh_request_superseded(r.request, &out);
+	arm(r);
 	lua_pushboolean(L, out != 0);
 	return 1;
 }
@@ -212,7 +295,7 @@ int req_span(lua_State* L) {
 	auto& r = live(L);
 	const lua_Integer i = check_index(L, 2);
 	const lua_Integer j = check_index(L, 3);
-	const std::uint32_t style = style_at(L, 4, tasks_of(L));
+	const std::uint32_t style = owner_of(L).style(L, 4);
 	if (j >= i)
 		(void)lesh_emit_span(r.request, offset_of(i), static_cast<size_t>(j), style);
 	return 0;
@@ -231,7 +314,7 @@ int req_virtual_text(lua_State* L) {
 	auto& r = live(L);
 	const lua_Integer i = check_index(L, 2);
 	const std::string_view text = check_text(L, 3);
-	const std::uint32_t style = style_at(L, 4, tasks_of(L));
+	const std::uint32_t style = owner_of(L).style(L, 4);
 	(void)lesh_emit_virtual_text_styled(r.request, offset_of(i), text.data(), text.size(), style);
 	return 0;
 }
@@ -241,7 +324,7 @@ int req_overlay(lua_State* L) {
 	auto& r = live(L);
 	const lua_Integer i = check_index(L, 2);
 	const std::string_view text = check_text(L, 3);
-	const std::uint32_t style = style_at(L, 4, tasks_of(L));
+	const std::uint32_t style = owner_of(L).style(L, 4);
 	(void)lesh_emit_overlay(r.request, offset_of(i), text.data(), text.size(), style);
 	return 0;
 }
@@ -253,7 +336,9 @@ std::int32_t compute(lesh_request* request, void* userdata) {
 	r.filled = false;
 	lua_rawgeti(T, LUA_REGISTRYINDEX, r.fn_ref);
 	lua_rawgeti(T, LUA_REGISTRYINDEX, r.view_ref);
+	arm(r);
 	const int rc = lua_pcall(T, 1, 0, 0);
+	disarm(r);
 	r.request = nullptr;
 	if (rc != 0) {
 		if (!r.reported) {
@@ -276,6 +361,47 @@ reactors::reactors(key_bindings& tasks) noexcept : _tasks(tasks) {}
 // when the loop is torn down leaves its thread mid-pcall; the thread is never
 // entered again, and `lua_close` frees it without walking its C frames.
 reactors::~reactors() = default;
+
+// A NAME IS RESOLVED ONCE (#309). The first emit with a name interns it and
+// keeps the id in a table keyed by the Lua string; every later emit with an
+// equal string is one `rawget`, which allocates nothing and walks no name list.
+// The table is per registry: attached to another, the ids it holds mean
+// nothing, and it is started again.
+std::uint32_t reactors::style(lua_State* L, int at) {
+	const int type = lua_type(L, at);
+	if (type == LUA_TNONE || type == LUA_TNIL)
+		return LESH_STYLE_NONE;
+	if (type != LUA_TSTRING)
+		luaL_error(L, "bad argument #%d: a style name expected, got %s", at - 1, luaL_typename(L, at));
+	lesh_registry* const registry = _tasks.registry();
+	if (registry == nullptr)
+		return LESH_STYLE_NONE;
+	if (_styles_for != registry) {
+		luaL_unref(L, LUA_REGISTRYINDEX, _styles_ref);
+		lua_newtable(L);
+		_styles_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+		_styles_for = registry;
+	}
+	lua_rawgeti(L, LUA_REGISTRYINDEX, _styles_ref);
+	lua_pushvalue(L, at);
+	lua_rawget(L, -2);
+	if (lua_type(L, -1) == LUA_TNUMBER) {
+		const auto id = static_cast<std::uint32_t>(lua_tointeger(L, -1));
+		lua_pop(L, 2);
+		return id;
+	}
+	lua_pop(L, 1);
+	std::uint32_t id = LESH_STYLE_NONE;
+	if (lesh_style_intern(registry, lua_tostring(L, at), &id) != LESH_OK) {
+		lua_pop(L, 1);
+		return LESH_STYLE_NONE;
+	}
+	lua_pushvalue(L, at);
+	lua_pushinteger(L, static_cast<lua_Integer>(id));
+	lua_rawset(L, -3);
+	lua_pop(L, 1);
+	return id;
+}
 
 bool reactors::owns(const lua_State* L) const noexcept {
 	for (const std::unique_ptr<record>& each : _records)
@@ -323,7 +449,7 @@ int reactors::add(lua_State* L) {
 			};
 			lua_createtable(L, 0, static_cast<int>(sizeof kMethods / sizeof kMethods[0]));
 			for (const luaL_Reg& m : kMethods) {
-				lua_pushlightuserdata(L, &_tasks);
+				lua_pushlightuserdata(L, this);
 				lua_pushcclosure(L, m.func, 1);
 				lua_setfield(L, -2, m.name);
 			}

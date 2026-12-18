@@ -2125,6 +2125,53 @@ TEST_F(AllocationTest, ComposingAKeyWithKCostsNoHeapAtAll) {
 	EXPECT_EQ(counted, baseline) << "K(...) allocated (" << counted << " against " << baseline << ")";
 }
 
+TEST_F(AllocationTest, AWarmLuaReactorEmitCostsNoHeapAtAll) {
+	// #309: a Lua reactor's compute, run against a snapshot as the shell-state
+	// round above is - the pcall, the runaway guard armed and cleared around it
+	// and around the poll, and one emit of each kind with a style NAME, which is
+	// interned on the first round and read from the cache after. Not lesh's side
+	// only: the reactor builds nothing, so the whole count is zero, Lua included.
+	lua_editor e;
+	ASSERT_TRUE(e.run("lesh.reactor{ name = 'warm', events = { 'buffer_changed' },\n"
+	                  "  run = function(req)\n"
+	                  "    req:span(1, 4, 'comment')\n"
+	                  "    req:virtual_text(5, '~', 'suggestion')\n"
+	                  "    req:overlay(1, 'box', 'overlay')\n"
+	                  "    if req:superseded() then return end\n"
+	                  "    req:span(6, 10, 'keyword')\n"
+	                  "  end }"))
+		<< e.lua.last_error();
+	log::shutdown();
+	leshper::apply_edit(e.s, leshper::position{}, leshper::position{},
+	                    "git log --oneline --graph --decorate --all | head -40");
+	leshper::registry& reg = leshper::context_of(e.s).actions();
+	const auto found = reg.reactors.find("warm");
+	ASSERT_NE(found, reg.reactors.end());
+
+	ui::request_snapshot snapshot;
+	leshper::reactor_batch batch;
+	const std::atomic<bool> superseded{false};
+	const auto round = [&] {
+		ui::take_snapshot(snapshot, e.s, LESH_EVENT_BUFFER_CHANGED);
+		snapshot.host = nullptr;
+		ui::run_reactor_here("warm", found->second.fn, found->second.userdata, snapshot, superseded,
+		                     batch);
+	};
+	for (int i = 0; i < 4; ++i)
+		round();
+	ASSERT_EQ(batch.spans.size(), 2u) << "the reactor emitted nothing to keep";
+	ASSERT_EQ(batch.texts.size(), 1u);
+
+	const std::uint64_t lua_before = lua::key_bindings::lua_allocations();
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			round();
+	});
+	const std::uint64_t lua_made = lua::key_bindings::lua_allocations() - lua_before;
+	EXPECT_EQ(counted, 0u) << "a warm Lua reactor emit reached the heap (" << lua_made << " Lua's)";
+	EXPECT_EQ(lua_made, 0u) << "a warm Lua reactor emit allocated on the Lua heap";
+}
+
 TEST_F(AllocationTest, TheKeyBatchCostsLeshAtMostOneMallocPerStoredBinding) {
 	// One crossing for the whole batch: the scratch it decodes into is warm, so
 	// the crossing itself is free, and what remains is the keymap storing each
