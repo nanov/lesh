@@ -92,6 +92,55 @@ TEST_F(LuaReactor, RunsOnTheLoopAndEmits) {
 	EXPECT_EQ(l->texts.front().at, 3u);
 }
 
+// #310: a `lesh.styles` value is a literal pen. Cyan and bold reach the
+// terminal as bold and palette entry 6, a truecolour background through the
+// truecolour row of `lesh.styles`, and a number that is not a style raises.
+TEST_F(LuaReactor, AStylesValueEmitsItsLiteralPen) {
+	ASSERT_TRUE(run("local S = lesh.styles\n"
+	                "lesh.reactor{ name = 'pen', events = { 'buffer_changed' },\n"
+	                "  run = function(req)\n"
+	                "    req:span(1, 2, S(S.cyan, S.bold))\n"
+	                "    req:span(3, 3, S(S.red, S.bg(S.hex(0x303030))))\n"
+	                "    req:virtual_text(4, 'none', S.none)\n"
+	                "  end }"))
+		<< lua.last_error();
+	start();
+	std::string wire;
+	const auto painted = [&](std::string_view what) {
+		wire += tty.painted();
+		return wire.find(what) != std::string::npos;
+	};
+	tty.type("hey");
+	ASSERT_TRUE(turn_until([&] { return painted("none"); })) << lua.last_error() << wire;
+	const auto* l = layer("pen");
+	ASSERT_NE(l, nullptr);
+	ASSERT_EQ(l->spans.size(), 2u);
+	EXPECT_EQ(l->texts.front().style_id, LESH_STYLE_NONE);
+	const std::uint32_t cyan_bold = l->spans.front().style_id;
+	EXPECT_EQ(reg.literal_pens.size(), 2u);
+	EXPECT_NE(wire.find("\x1b[1;38;5;6mhe"), std::string::npos) << wire;
+	// The truecolour background, as a 256-colour terminal is sent it.
+	EXPECT_NE(wire.find("38;5;1;48;5;236my"), std::string::npos) << wire;
+
+	// The same number on the next keystroke is the same id, from the cache.
+	wire.clear();
+	tty.type("!");
+	ASSERT_TRUE(turn_until([&] { return painted("!"); }));
+	EXPECT_EQ(layer("pen")->spans.front().style_id, cyan_bold);
+	EXPECT_EQ(reg.literal_pens.size(), 2u);
+
+	ASSERT_TRUE(run("lesh.reactor{ name = 'pen', events = { 'buffer_changed' },\n"
+	                "  run = function(req) req:span(1, 2, 3.5) end }"))
+		<< lua.last_error();
+	::testing::internal::CaptureStderr();
+	tty.type("?");
+	(void)turn_until([&] { return painted("?"); });
+	for (int i = 0; i < 5; ++i)
+		loop->turn(5);
+	const std::string err = ::testing::internal::GetCapturedStderr();
+	EXPECT_NE(err.find("not a style: 3.5"), std::string::npos) << err;
+}
+
 TEST_F(LuaReactor, ASupersededPollParksTheFiberInsideThePcallWhileTheHostRunsLua) {
 	// Every `req:superseded()` is a fiber yield (#202). The reactor polls ten
 	// times, so its pcall is parked across turns; between them the host stack

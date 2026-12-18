@@ -45,23 +45,30 @@ public:
 	reactors(const reactors&) = delete;
 	reactors& operator=(const reactors&) = delete;
 
-	// `lesh.api.reactor_register(name, mask, fn, file, line)`: pushes true, or
+	// `lesh.api.reactor_register(name, mask, fn, file, line, parts)`: pushes
+	// true, or
 	// `nil, err` with no line editor.
 	int add(lua_State* L);
 
 	// Whether `L` is a reactor's thread: where forking and waiting raise.
 	[[nodiscard]] bool owns(const lua_State* L) const noexcept;
 
-	// The style argument at `at` as an interned id: nil is LESH_STYLE_NONE, a
-	// name is interned on its first use and read from a cache after that.
+	// The style argument at `at` as an interned id: nil and `S.none` are
+	// LESH_STYLE_NONE; a name, or a `lesh.styles` number as a literal pen
+	// (#310), is interned on its first use and read from a cache after that.
 	std::uint32_t style(lua_State* L, int at);
 
 private:
+	std::uint32_t literal(lua_State* L, int at, lesh_registry* registry);
+
 	key_bindings& _tasks;
 	std::vector<std::unique_ptr<record>> _records;
-	// Name -> interned id: a table in the Lua registry, for `_styles_for`.
+	// Name or packed style -> interned id: a table in the Lua registry, for
+	// `_styles_for`.
 	int _styles_ref = -2;  // LUA_NOREF
 	lesh_registry* _styles_for = nullptr;
+	// The prelude's `reactor_style_parts`: a packed style to `fg, bg, attrs`.
+	int _parts_ref = -2;  // LUA_NOREF
 };
 
 } // namespace lesh::lua

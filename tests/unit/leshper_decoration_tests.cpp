@@ -330,6 +330,81 @@ TEST(LeshperDecorationTheme, UnbindTakesTheRowBackToUnknownAndABindRetakesIt) {
 	EXPECT_EQ(table.over(9999, RED), RED);
 }
 
+// ---------------------------------------------------------------------------
+// Literal pens (#310)
+// ---------------------------------------------------------------------------
+
+TEST(LeshperDecorationTheme, ALiteralPenInternsOnceAndSharesTheIdSpace) {
+	registry reg;
+	std::uint32_t keyword = 0;
+	ASSERT_EQ(lesh_style_intern(&reg, "keyword", &keyword), LESH_OK);
+
+	std::uint32_t cyan_bold = 0;
+	ASSERT_EQ(lesh_style_intern_pen(&reg, LESH_COLOR_INDEXED | 6, LESH_COLOR_DEFAULT, LESH_ATTR_BOLD,
+	                                &cyan_bold),
+	          LESH_OK);
+	EXPECT_NE(cyan_bold, LESH_STYLE_NONE);
+	EXPECT_NE(cyan_bold, keyword);
+
+	std::uint32_t again = 0;
+	ASSERT_EQ(lesh_style_intern_pen(&reg, LESH_COLOR_INDEXED | 6, LESH_COLOR_DEFAULT, LESH_ATTR_BOLD,
+	                                &again),
+	          LESH_OK);
+	EXPECT_EQ(again, cyan_bold) << "the same pen was interned twice";
+	EXPECT_EQ(reg.literal_pens.size(), 1u);
+
+	std::uint32_t on_rgb = 0;
+	ASSERT_EQ(lesh_style_intern_pen(&reg, LESH_COLOR_INDEXED | 6, LESH_COLOR_RGB | 0x303030, 0, &on_rgb),
+	          LESH_OK);
+	EXPECT_NE(on_rgb, cyan_bold);
+
+	// No name: a literal pen is not a semantic id.
+	char name[16];
+	size_t length = 0;
+	EXPECT_EQ(lesh_style_name(&reg, cyan_bold, name, sizeof name, &length), LESH_ERR_NOTFOUND);
+
+	// The table binds it to itself, and the name beside it to its default row.
+	style_table table;
+	table.sync(reg.styles, reg.literal_pens);
+	ASSERT_TRUE(table.knows(cyan_bold));
+	style want{color::of_index(6)};
+	want.attrs = attribute::bold;
+	EXPECT_EQ(table.over(cyan_bold, BLUE), want);
+	const style truecolor_bg{color::of_index(6), color::of_rgb(0x30, 0x30, 0x30)};
+	EXPECT_EQ(table.over(on_rgb, BLUE), truecolor_bg);
+	EXPECT_TRUE(table.knows(keyword));
+}
+
+TEST(LeshperDecorationTheme, ALiteralPenOutsideTheEncodingIsRefused) {
+	registry reg;
+	std::uint32_t id = 0;
+	EXPECT_EQ(lesh_style_intern_pen(&reg, 0x200, 0, 0, &id), LESH_ERR_INVAL) << "palette entry 256";
+	EXPECT_EQ(lesh_style_intern_pen(&reg, 0, 0x2000000, 0, &id), LESH_ERR_INVAL);
+	EXPECT_EQ(lesh_style_intern_pen(&reg, 7, 0, 0, &id), LESH_ERR_INVAL) << "no range bit";
+	EXPECT_EQ(lesh_style_intern_pen(&reg, 0, 0, 0x80, &id), LESH_ERR_INVAL) << "an attribute past reverse";
+	EXPECT_EQ(lesh_style_intern_pen(nullptr, 0, 0, 0, &id), LESH_ERR_INVAL);
+	EXPECT_EQ(lesh_style_intern_pen(&reg, 0, 0, 0, nullptr), LESH_ERR_INVAL);
+	EXPECT_EQ(reg.styles.size(), 1u) << "a refused pen took an id";
+}
+
+TEST(LeshperDecorationTheme, TheLiteralPenTableIsBounded) {
+	registry reg;
+	std::uint32_t id = 0;
+	for (std::uint32_t i = 0; i < kMaxLiteralPens; ++i)
+		ASSERT_EQ(lesh_style_intern_pen(&reg, LESH_COLOR_RGB | i, 0, 0, &id), LESH_OK) << i;
+	const std::size_t ids = reg.styles.size();
+
+	EXPECT_EQ(lesh_style_intern_pen(&reg, LESH_COLOR_RGB | 0xFFFFFF, 0, 0, &id), LESH_ERR_REFUSED);
+	EXPECT_EQ(reg.styles.size(), ids) << "the table grew past its cap";
+	EXPECT_EQ(reg.literal_pens.size(), kMaxLiteralPens);
+
+	// A pen already in the table still answers, and names are not capped.
+	std::uint32_t first = 0;
+	EXPECT_EQ(lesh_style_intern_pen(&reg, LESH_COLOR_RGB | 0, 0, 0, &first), LESH_OK);
+	EXPECT_EQ(first, 1u);
+	EXPECT_EQ(lesh_style_intern(&reg, "keyword", &id), LESH_OK);
+}
+
 // ===========================================================================
 // The paint (layout.cpp)
 // ===========================================================================

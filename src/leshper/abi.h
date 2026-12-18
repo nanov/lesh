@@ -536,8 +536,21 @@ int32_t lesh_emit_overlay(lesh_request* request, size_t anchor_byte,
 
 int32_t lesh_style_intern(lesh_registry* registry, const char* name, uint32_t* out);
 
+/* A LITERAL PEN, interned (#310): the id for `fg` and `bg` as LESH_COLOR_*
+ * values (below) and `attrs` as LESH_ATTR_* bits. This is the fixed-attribute
+ * id the note above promises. It shares the id space with the names and goes
+ * wherever a semantic id goes, but no theme recolours it: a `LESH_COLOR_*`
+ * variable names a semantic id, and a literal pen has no name.
+ *
+ * The same pen interned twice is the same id. A registry holds at most 256
+ * distinct literal pens; past that this is LESH_ERR_REFUSED and nothing grows.
+ * LESH_ERR_INVAL for a colour outside the three LESH_COLOR_* ranges or an
+ * attribute bit outside LESH_ATTR_*. */
+int32_t lesh_style_intern_pen(lesh_registry* registry, uint32_t fg, uint32_t bg, uint32_t attrs,
+                              uint32_t* out);
+
 /* The name an id was interned under, copied out. LESH_ERR_NOTFOUND for an id
- * nobody interned. */
+ * nobody interned, and for a literal pen, which has no name. */
 int32_t lesh_style_name(lesh_registry* registry, uint32_t style_id,
                         char* out, size_t capacity, size_t* length_out);
 

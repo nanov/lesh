@@ -573,6 +573,12 @@ void bench_lua_mode(bool engine) {
 		                    "  run = function(req) end }\n"
 		                    "lesh.reactor{ name = 'bench_name', events = { 'buffer_changed' },\n"
 		                    "  run = function(req) req:span(1, 4, 'comment') end }\n"
+		                    "local S = lesh.styles\n"
+		                    "lesh.reactor{ name = 'bench_pen', events = { 'buffer_changed' },\n"
+		                    "  run = function(req) req:span(1, 4, S(S.cyan, S.bold)) end }\n"
+		                    "local CB = S(S.cyan, S.bold)\n"
+		                    "lesh.reactor{ name = 'bench_pen_kept', events = { 'buffer_changed' },\n"
+		                    "  run = function(req) req:span(1, 4, CB) end }\n"
 		                    "lesh.reactor{ name = 'bench_polls', events = { 'buffer_changed' },\n"
 		                    "  run = function(req) for i = 1, 10 do req:superseded() end end }",
 		                    "reactors"))
@@ -584,6 +590,8 @@ void bench_lua_mode(bool engine) {
 		const struct { const char* reactor; const char* name; } rows[] = {
 			{"bench_empty", "reactor compute (empty run, warm)"},
 			{"bench_name", "reactor compute (one span, style name)"},
+			{"bench_pen", "reactor compute (one span, lesh.styles value)"},
+			{"bench_pen_kept", "reactor compute (one span, a kept styles value)"},
 			{"bench_polls", "reactor compute (ten req:superseded())"},
 		};
 		for (const auto& row : rows) {

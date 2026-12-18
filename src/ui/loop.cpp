@@ -2021,7 +2021,7 @@ void event_loop::render() {
 	// on every repaint after the first - which is what keeps the repaint pin in
 	// allocation_tests.cpp at zero with highlighting in it.
 	if (_registry != nullptr) {
-		_theme.sync(_registry->styles);
+		_theme.sync(_registry->styles, _registry->literal_pens);
 		// And the user's own opinion over it (#216), read live from the shell.
 		// AFTER the sync and not instead of it: `sync` decides what an id looks
 		// like by default and this decides whether the user disagreed, which is an
@@ -2175,6 +2175,13 @@ void event_loop::apply_theme_overrides(const std::vector<std::string>& names) {
 	while (_theme_overrides.size() < names.size()) {
 		const std::size_t id = _theme_overrides.size();
 		theme_override row;
+		// A LITERAL PEN (#310) has an empty name and no variable: no theme
+		// recolours it, so its row is skipped below and costs no lookup.
+		row.literal = id != 0 && names[id].empty();
+		if (row.literal) {
+			_theme_overrides.push_back(std::move(row));
+			continue;
+		}
 		derive_color_variable(names[id], row.name);
 		const leshper::theme_entry* const found = leshper::find_default_style(names[id]);
 		row.has_base = found != nullptr;
@@ -2192,6 +2199,8 @@ void event_loop::apply_theme_overrides(const std::vector<std::string>& names) {
 	// from.
 	for (std::size_t id = 1; id < _theme_overrides.size(); ++id) {
 		theme_override& row = _theme_overrides[id];
+		if (row.literal)
+			continue;
 		const auto restore_default = [&] {
 			if (row.has_base)
 				_theme.bind(static_cast<std::uint32_t>(id), row.base);

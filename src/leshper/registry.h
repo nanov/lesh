@@ -33,6 +33,7 @@
 #include "leshper/event.h"
 #include "leshper/host.h"
 #include "leshper/state.h"
+#include "leshper/theme.h"
 
 #include <atomic>
 #include <cstddef>
@@ -197,7 +198,12 @@ struct lesh_registry {
 	lesh::leshper::effects pending;
 
 	// Interned style names. Index 0 is LESH_STYLE_NONE and is never a name.
+	// An empty name past index 0 is a literal pen (#310), kept below.
 	std::vector<std::string> styles{std::string{}};
+
+	// The pens `lesh_style_intern_pen` minted ids for, in id order, at most
+	// `kMaxLiteralPens` of them (theme.h).
+	std::vector<lesh::leshper::literal_pen> literal_pens;
 
 	// Bumped per action call so a stashed handle can be told from a live one.
 	std::uint64_t calls = 0;

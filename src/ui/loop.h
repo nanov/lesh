@@ -1343,6 +1343,8 @@ private:
 		bool has_base = false;
 		std::string last;
 		bool present = false;
+		// A literal pen's row (#310): no name, never overridden.
+		bool literal = false;
 	};
 	std::vector<theme_override> _theme_overrides;
 	// See `theme_specs_parsed`: the instrument for the once-per-change rule.
