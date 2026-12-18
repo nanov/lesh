@@ -119,8 +119,16 @@ bool child_run::start(const run_spec& spec, ::lesh::runtime::shell_state& shell,
 	}
 
 	// The environment: the shell's exported variables (or none), then `env`.
+	//
+	// WITH NO OVERLAY, the shell's cached block itself (#288, #290): nothing
+	// is copied, and it stays valid until the next variable write, which
+	// nothing between here and the spawn makes. An overlay is still copied
+	// rather than laid over with `environment_block(prefix)`, because the two
+	// do not mean the same thing: `env = { X = false }` UNSETS X, and the
+	// prefix overlay skips a readonly name where this one replaces it.
+	const bool own_block = spec.clear_env || !spec.env.empty();
 	std::vector<std::string> env;
-	if (!spec.clear_env)
+	if (own_block && !spec.clear_env)
 		for (char** at = shell.environment_block(); at != nullptr && *at != nullptr; ++at)
 			env.emplace_back(*at);
 	for (const auto& [name, value] : spec.env) {
@@ -140,10 +148,13 @@ bool child_run::start(const run_spec& spec, ::lesh::runtime::shell_state& shell,
 	}
 
 	std::vector<char*> envp;
-	envp.reserve(env.size() + 1);
-	for (std::string& e : env)
-		envp.push_back(e.data());
-	envp.push_back(nullptr);
+	if (own_block) {
+		envp.reserve(env.size() + 1);
+		for (std::string& e : env)
+			envp.push_back(e.data());
+		envp.push_back(nullptr);
+	}
+	char** const environment = own_block ? envp.data() : shell.environment_block();
 	std::vector<char*> argv;
 	argv.reserve(spec.argv.size() + 1);
 	for (const std::string& a : spec.argv)
@@ -217,7 +228,7 @@ bool child_run::start(const run_spec& spec, ::lesh::runtime::shell_state& shell,
 	::posix_spawnattr_setflags(&attr, flags);
 
 	pid_t pid = -1;
-	const int rc = ::posix_spawn(&pid, program.c_str(), &actions, &attr, argv.data(), envp.data());
+	const int rc = ::posix_spawn(&pid, program.c_str(), &actions, &attr, argv.data(), environment);
 	::posix_spawn_file_actions_destroy(&actions);
 	::posix_spawnattr_destroy(&attr);
 	close_fd(out_pipe[1]);

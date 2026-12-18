@@ -1,0 +1,296 @@
+// The spawn lane (#290): an external command that needs no terminal handoff
+// starts with `posix_spawn`, and must be indistinguishable from fork and exec.
+//
+// Two kinds of test. `ExecutorSpawnLane` runs in this process and pins WHICH
+// lane a shape takes, by the executor's own count. `ExecutorSpawnEquivalence`
+// runs the real binary twice per script - once as it is, once under
+// `LESH_SPAWN=fork` - and asserts the same output, the same diagnostics and
+// the same status, plus the value both must have.
+
+#include "runtime/executor.h"
+
+#include "runtime/shell_state.h"
+#include "syntax/parser.h"
+
+#include "interactive_signal_guard.h"
+#include "temp_path.h"
+
+#include <gtest/gtest.h>
+
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+using namespace lesh::runtime;
+using namespace lesh::syntax;
+
+namespace {
+
+class ExecutorSpawnLane : public ::testing::Test {
+protected:
+	lesh::buffer_pool pool{1024 * 64};
+	shell_state state;
+	lesh::testing::temp_path scratch;
+
+	// Runs `src` and answers how many commands took the spawn lane.
+	uint64_t spawned(std::string_view src) {
+		const std::string source{src};
+		tree_walking_executor ex{pool, state};
+		const auto parsed = parse(pool, source);
+		last_status = ex.run(parsed);
+		return ex.spawned_without_fork();
+	}
+
+	int last_status = 0;
+};
+
+// The lowest fd free in this process: equal before and after a command whose
+// redirections were applied in the shell means they were all put back.
+int lowest_free_fd() {
+	const int fd = ::open("/dev/null", O_RDONLY);
+	::close(fd);
+	return fd;
+}
+
+} // namespace
+
+TEST_F(ExecutorSpawnLane, PlainExternalSpawns) {
+	EXPECT_EQ(spawned("/usr/bin/true"), 1u);
+	EXPECT_EQ(last_status, 0);
+	EXPECT_EQ(spawned("/usr/bin/false"), 1u);
+	EXPECT_EQ(last_status, 1);
+}
+
+TEST_F(ExecutorSpawnLane, ForcedForkNeverSpawns) {
+	state.set_spawns_without_fork(false);
+	EXPECT_EQ(spawned("/usr/bin/true; /usr/bin/false"), 0u);
+	EXPECT_EQ(last_status, 1);
+}
+
+TEST_F(ExecutorSpawnLane, ATerminalKeepsTheForkLane) {
+	// Any fd stands in for the terminal: the lane only asks whether there is one.
+	const int fd = ::open("/dev/null", O_RDWR);
+	state.set_tty_fd(fd);
+	EXPECT_EQ(spawned("/usr/bin/true"), 0u);
+	EXPECT_EQ(last_status, 0);
+	state.set_tty_fd(-1);
+	::close(fd);
+}
+
+TEST_F(ExecutorSpawnLane, PlainRedirectionsSpawnAndArePutBack) {
+	const int before = lowest_free_fd();
+	const std::string out = scratch.file("out");
+	EXPECT_EQ(spawned("/bin/echo hi >" + out + " 3>" + scratch.file("three") +
+	                  "; /bin/cat <" + out + " >>" + scratch.file("copy") +
+	                  "; /bin/echo x 2>&1 >|" + out),
+	          3u);
+	EXPECT_EQ(lowest_free_fd(), before);
+	const auto read = [](const std::string& path) {
+		std::ifstream in{path};
+		return std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+	};
+	EXPECT_EQ(read(out), "x\n");
+	EXPECT_EQ(read(scratch.file("copy")), "hi\n");
+}
+
+TEST_F(ExecutorSpawnLane, AFailedRedirectionReportsTwoWithoutAProcess) {
+	const int before = lowest_free_fd();
+	EXPECT_EQ(spawned("/usr/bin/true 2>/dev/null </no/such/file"), 1u);
+	EXPECT_EQ(last_status, 2);
+	EXPECT_EQ(lowest_free_fd(), before);
+}
+
+TEST_F(ExecutorSpawnLane, ExecFailuresAreReportedByTheShell) {
+	EXPECT_EQ(spawned("no_such_command_290 2>/dev/null"), 1u);
+	EXPECT_EQ(last_status, 127);
+	EXPECT_EQ(spawned(scratch.dir() + " 2>/dev/null"), 1u);
+	EXPECT_EQ(last_status, 126);
+}
+
+TEST_F(ExecutorSpawnLane, AHereDocumentForks) {
+	EXPECT_EQ(spawned("/bin/cat >/dev/null <<EOF\nx\nEOF\n"), 0u);
+}
+
+TEST_F(ExecutorSpawnLane, AnExpandingOperandForksAndKeepsItsEffectsThere) {
+	EXPECT_EQ(spawned("/usr/bin/true >" + scratch.dir() + "/${x=f}"), 0u);
+	std::string_view x;
+	EXPECT_FALSE(state.lookup("x", x));
+	EXPECT_EQ(spawned("/usr/bin/true >" + scratch.dir() + "/$(echo g)"), 0u);
+	EXPECT_EQ(spawned("/usr/bin/true >" + scratch.dir() + "/`echo h`"), 0u);
+}
+
+TEST_F(ExecutorSpawnLane, NoclobberReadWriteAndSelfDupFork) {
+	EXPECT_EQ(spawned("set -C; /usr/bin/true >" + scratch.file("c")), 0u);
+	EXPECT_EQ(spawned("set +C; /usr/bin/true <>" + scratch.file("rw")), 0u);
+	EXPECT_EQ(spawned("/usr/bin/true >&1"), 0u);
+	EXPECT_EQ(spawned("/usr/bin/true 0<&0"), 0u);
+	EXPECT_EQ(spawned("/usr/bin/true 2>&1"), 1u);
+}
+
+TEST_F(ExecutorSpawnLane, PipelineStagesFork) {
+	// A stage expands its words in its own process (#50) and execs in place.
+	EXPECT_EQ(spawned("/usr/bin/true | /usr/bin/true"), 0u);
+}
+
+namespace {
+
+struct outcome {
+	std::string out;
+	int status = -1;
+	bool operator==(const outcome&) const = default;
+};
+
+class ExecutorSpawnEquivalence : public ::testing::Test {
+protected:
+	lesh::testing::temp_path scratch;
+
+	// The binary inherits THIS process's dispositions through `popen`, and a
+	// test elsewhere in the suite may leave one ignored - which a non-
+	// interactive `sh` cannot undo. Defaulted for the test, put back after.
+	lesh::testing::saved_disposition _int{SIGINT}, _quit{SIGQUIT}, _term{SIGTERM},
+		_pipe{SIGPIPE}, _usr1{SIGUSR1};
+	void SetUp() override {
+		for (const int signo : {SIGINT, SIGQUIT, SIGTERM, SIGPIPE, SIGUSR1})
+			(void)std::signal(signo, SIG_DFL);
+	}
+
+	// `lesh SCRIPT` in the scratch directory, stdout and stderr together, in
+	// the given lane. `prelude` runs in the `sh` that starts lesh - an ignore
+	// set there is one lesh inherits on entry.
+	outcome run_in(const std::string& script, bool fork_lane, const std::string& options,
+	               const std::string& prelude = "") const {
+		const std::string path = scratch.file("script.sh");
+		std::ofstream{path} << script;
+		const std::string command = prelude + " cd '" + scratch.dir() + "' && " +
+		                            (fork_lane ? "LESH_SPAWN=fork " : "") + "'" LESH_BINARY
+		                            "' " + options + " script.sh 2>&1 </dev/null";
+		outcome result;
+		std::FILE* pipe = ::popen(command.c_str(), "r");
+		if (pipe == nullptr)
+			return result;
+		char chunk[4096];
+		std::size_t got = 0;
+		while ((got = std::fread(chunk, 1, sizeof(chunk), pipe)) > 0)
+			result.out.append(chunk, got);
+		const int raw = ::pclose(pipe);
+		result.status = WIFEXITED(raw) ? WEXITSTATUS(raw) : 128 + WTERMSIG(raw);
+		return result;
+	}
+
+	// Both lanes, asserted equal, and the spawn lane's answer returned.
+	outcome run(const std::string& script, const std::string& prelude = "",
+	            const std::string& options = "") const {
+		const outcome forked = run_in(script, true, options, prelude);
+		const outcome spawned = run_in(script, false, options, prelude);
+		EXPECT_EQ(forked.out, spawned.out) << script;
+		EXPECT_EQ(forked.status, spawned.status) << script;
+		return spawned;
+	}
+};
+
+} // namespace
+
+TEST_F(ExecutorSpawnEquivalence, Status) {
+	EXPECT_EQ(run("/usr/bin/false; echo $?; /bin/sh -c 'exit 7'; echo $?\n").out, "1\n7\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, KilledBySignal) {
+	EXPECT_EQ(run("/bin/sh -c 'kill -TERM $$'; echo $?\n/bin/sh -c 'kill -KILL $$'; echo $?\n").out,
+	          "143\n137\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, ScriptWithoutShebangRunsAsShellScript) {
+	const std::string path = scratch.file("plain");
+	std::ofstream{path} << "echo plain \"$@\"\n";
+	::chmod(path.c_str(), 0755);
+	EXPECT_EQ(run("./plain a b; echo $?\nPATH=.:$PATH plain c; echo $?\n").out,
+	          "plain a b\n0\nplain c\n0\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, NotFoundNotExecutableAndADirectory) {
+	std::ofstream{scratch.file("noexec")} << "x\n";
+	::mkdir(scratch.file("adir").c_str(), 0755);
+	EXPECT_EQ(run("no_such_command_290; echo $?\n./noexec; echo $?\n./adir; echo $?\n").out,
+	          "script.sh:1:1: no_such_command_290: not found\n127\n"
+	          "script.sh:2:1: ./noexec: Permission denied\n126\n"
+	          "script.sh:3:1: ./adir: Permission denied\n126\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, Redirections) {
+	EXPECT_EQ(run("/bin/echo one >f; /bin/echo two >>f; /bin/cat <f\n"
+	              "/bin/echo err >&2 2>&1\n"
+	              "/bin/sh -c 'echo three >&3' 3>g; /bin/cat g\n"
+	              "/bin/echo gone >&-; echo $?\n"
+	              "/bin/cat </no/such; echo $?\n"
+	              "no_such_command_290 2>/dev/null; echo $?\n")
+	              .out,
+	          "one\ntwo\nerr\nthree\necho: fflush: Bad file descriptor\n1\n"
+	          "script.sh:5:1: /no/such: No such file or directory\n2\n127\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, FallbackShapesStillAgree) {
+	EXPECT_EQ(run("/usr/bin/true >${x=f}; echo \"[$x]\"\n"
+	              "set -C; /bin/echo a >f; /bin/echo b >f; echo $?; set +C\n"
+	              "/bin/cat <<EOF\nhere\nEOF\n")
+	              .out,
+	          "[]\nscript.sh:2:9: f: File exists\nscript.sh:2:25: f: File exists\n2\nhere\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, PrefixAssignments) {
+	EXPECT_EQ(run("x=1 /bin/sh -c 'echo $x'; echo \"[$x]\"\n"
+	              "PATH=/no/where /bin/sh -c 'echo $PATH'\n")
+	              .out,
+	          "1\n[]\n/no/where\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, BackgroundJobsIgnoreSigint) {
+	EXPECT_EQ(run("/bin/sh -c 'kill -INT $$; kill -QUIT $$; echo survived' & wait $!; echo $?\n"
+	              "/bin/sh -c 'kill -INT $$; echo survived'; echo $?\n")
+	              .out,
+	          "survived\n0\n130\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, SigpipeFollowsTheShellsRule) {
+	EXPECT_EQ(run("/bin/sh -c 'kill -PIPE $$; echo survived'; echo $?\n"
+	              "trap '' PIPE; /bin/sh -c 'kill -PIPE $$; echo survived'; echo $?\n")
+	              .out,
+	          "141\nsurvived\n0\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, AnIgnoreInheritedOnEntryReachesTheCommand) {
+	EXPECT_EQ(run("/bin/sh -c 'kill -USR1 $$; kill -TERM $$; echo survived'; echo $?\n",
+	              "trap '' USR1 TERM;")
+	              .out,
+	          "survived\n0\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, CommandSubstitution) {
+	EXPECT_EQ(run("echo \"[$(/bin/echo sub)]\"\nx=$(/bin/sh -c 'exit 3'); echo $?\n"
+	              "echo \"[$(no_such_command_290 2>&1)]\"\n")
+	              .out,
+	          "[sub]\n3\n[script.sh:1:1: no_such_command_290: not found]\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, Pipelines) {
+	EXPECT_EQ(run("/bin/echo abc | /usr/bin/tr a x | /bin/cat; echo $?\n").out, "xbc\n0\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, InteractiveDefaultsDoNotReachTheCommand) {
+	// `-i` with no terminal: the interactive defaults are on, and the lane is
+	// still the spawn lane, so the command must get INT, QUIT and TERM back at
+	// their defaults exactly as `become_command` gives them.
+	EXPECT_EQ(run("/bin/sh -c 'kill -TERM $$'; echo $?\n/bin/sh -c 'kill -QUIT $$'; echo $?\n"
+	              "/bin/sh -c 'kill -INT $$'; echo $?\n"
+	              "trap '' TERM; /bin/sh -c 'kill -TERM $$; echo survived'; echo $?\n",
+	              "", "-i")
+	              .out,
+	          "143\n131\n130\nsurvived\n0\n");
+}

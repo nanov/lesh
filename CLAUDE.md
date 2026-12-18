@@ -148,6 +148,15 @@ run every case twice, and `UiPty`'s harness takes the value as its third
 constructor argument. Unset is the fiber. If a hang or a fork-related sanitizer
 report ever appears under a command, this variable is the first bisect.
 
+**`LESH_SPAWN=fork` puts every external command back on fork+exec** (#290).
+Unset, a simple command with no terminal to hand over starts with `posix_spawn`:
+a script, `lesh -c`, and the commands inside a `&` job or a `$( )`. A here-doc,
+an operand with `$` or a backquote, noclobber, `<>` and a self-dup keep the
+fork, and so do pipeline stages and every interactive foreground command.
+`spawn_lane_fits` in `executor.cpp` is the list. Read once at startup. If a
+command's signals, fds or status differ between a script and the prompt, set it
+and compare. `ExecutorSpawnEquivalence` runs every case in both lanes.
+
 **Per-file scores reproduce exactly; totals do not across environments.** Measure
 before and after in the same environment and quote the delta, never a remembered
 baseline. Four tickets on this map have opened with a headline number that was

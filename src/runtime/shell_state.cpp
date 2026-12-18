@@ -59,6 +59,8 @@ thread_local const char* t_refusal = nullptr;
 shell_state::shell_state() {
 	_pid = static_cast<int>(getpid());
 	_own_path = resolve_own_path();
+	if (const char* lane = std::getenv("LESH_SPAWN"); lane != nullptr && std::string_view{lane} == "fork")
+		_spawns_without_fork = false;
 	// Seed from the process environment. Copying rather than borrowing is the
 	// ADR-0007 decision: these strings are owned here and released in the
 	// destructor, so the leak gate expects zero rather than "zero except envp".

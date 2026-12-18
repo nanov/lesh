@@ -184,6 +184,19 @@ public:
 	// two cannot drift.
 	[[nodiscard]] bool ignore_reaches_command(int signo) const;
 
+	// The signals a forked child sets to SIG_DFL on its way to execve, as a set
+	// that `posix_spawnattr_setsigdefault` can take (#290). Two of
+	// `become_command`'s resets live here: the interactive defaults that
+	// `drop_interactive_defaults` takes off SIGINT, SIGQUIT and SIGTERM, and
+	// SIGPIPE by `ignore_reaches_command`. The third, the stop signals, is
+	// owed only with a terminal, and a spawn without a fork never has one.
+	//
+	// A caught signal may be in the set or not: exec resets a handler to the
+	// default either way. What the set must never hold is an ignore that a
+	// command inherits, and what it must always hold is an ignore that it
+	// does not.
+	void command_defaults(sigset_t& out) const;
+
 	// Name to number, accepting `INT`, `SIGINT`, `2`, and `EXIT`. Returns -1 when
 	// the name is not recognised - and "not recognised" is a real answer, not a
 	// gap: the conformance suite probes `trap : RTMAX RTMIN` and SKIPS its

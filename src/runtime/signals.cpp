@@ -487,6 +487,20 @@ bool signal_state::ignore_reaches_command(int signo) const {
 	return _entries[signo].how == disposition::ignore || _entries[signo].inherited_ignore_stands;
 }
 
+void signal_state::command_defaults(sigset_t& out) const {
+	sigemptyset(&out);
+	// `drop_interactive_defaults` reinstalls each of the three whose inherited
+	// ignore does not stand, at its own disposition: an ignore stays, a handler
+	// is reset by exec, and the default action is SIG_DFL. That is "not an
+	// ignore that reaches the command", which is the one predicate here.
+	if (_interactive_defaults)
+		for (const int signo : {SIGINT, SIGQUIT, SIGTERM})
+			if (!ignore_reaches_command(signo))
+				sigaddset(&out, signo);
+	if (!ignore_reaches_command(SIGPIPE))
+		sigaddset(&out, SIGPIPE);
+}
+
 bool signal_state::cannot_be_trapped(int signo) const {
 	if (signo <= 0 || signo >= kMaxSignal)
 		return false;  // EXIT is a condition, not an inherited disposition
