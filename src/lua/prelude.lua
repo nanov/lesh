@@ -1602,4 +1602,5 @@ return {
 	keys = keys, actions = actions, keymaps = keymaps, keymap = keymap, action = action,
 	theme = theme, run = run, on = on, builtin = builtin, styles = styles, prompt = prompt,
 	timer = timer, sleep = api.sleep, async = api.async, job = job, reactor = reactor,
+	jit = api.jit,
 }

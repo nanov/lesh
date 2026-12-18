@@ -26,6 +26,22 @@ namespace lesh::lua {
 
 namespace {
 
+// On since #261: measured to cost nothing against the global off while every
+// chunk is marked (ADR-0013), and it is what lets `lesh.jit` mean anything.
+bool g_jit_engine = true;
+
+} // namespace
+
+void set_jit_engine(bool on) noexcept { g_jit_engine = on; }
+bool jit_engine() noexcept { return g_jit_engine; }
+
+void interpret_only(lua_State* L) noexcept {
+	if (g_jit_engine)
+		(void)luaJIT_setmode(L, -1, LUAJIT_MODE_ALLFUNC | LUAJIT_MODE_OFF);
+}
+
+namespace {
+
 // `require`'s searcher, in place of the stock `package.path` one: the same two
 // patterns, through the bytecode cache. Upvalue 1 is the runtime.
 int search_module(lua_State* L) {
@@ -52,6 +68,7 @@ int search_module(lua_State* L) {
 	}
 	if (status != 0)
 		return lua_error(L);
+	interpret_only(L);
 	return 1;
 }
 
@@ -138,6 +155,45 @@ void remove_blocking_primitives(lua_State* L) {
 	lua_pop(L, 1);
 }
 
+// `load`, `loadstring`, `loadfile` and `dofile`: the stock ones, then the
+// chunk they made marked interpreted, so code a script loads for itself is not
+// compiled behind its back either. Upvalue 1 is the stock function.
+int marked_loader(lua_State* L) {
+	const int n = lua_gettop(L);
+	lua_pushvalue(L, lua_upvalueindex(1));
+	lua_insert(L, 1);
+	lua_call(L, n, LUA_MULTRET);
+	if (lua_gettop(L) >= 1 && lua_isfunction(L, 1) && !lua_iscfunction(L, 1)) {
+		lua_pushvalue(L, 1);
+		interpret_only(L);
+		lua_pop(L, 1);
+	}
+	return lua_gettop(L);
+}
+
+int marked_dofile(lua_State* L) {
+	const char* const name = luaL_optstring(L, 1, nullptr);
+	if (luaL_loadfile(L, name) != 0)
+		return lua_error(L);
+	interpret_only(L);
+	lua_call(L, 0, LUA_MULTRET);
+	return lua_gettop(L) - 1;
+}
+
+void mark_stock_loaders(lua_State* L) {
+	for (const char* name : {"load", "loadstring", "loadfile"}) {
+		lua_getglobal(L, name);
+		if (!lua_isfunction(L, -1)) {
+			lua_pop(L, 1);
+			continue;
+		}
+		lua_pushcclosure(L, marked_loader, 1);
+		lua_setglobal(L, name);
+	}
+	lua_pushcfunction(L, marked_dofile);
+	lua_setglobal(L, "dofile");
+}
+
 std::string message_of(lua_State* L) {
 	if (const char* s = lua_tostring(L, -1); s != nullptr)
 		return s;
@@ -200,9 +256,13 @@ lua_State* runtime::state() {
 	key_bindings::count_lua_allocations(L);
 	luaL_openlibs(L);
 	remove_blocking_primitives(L);
-	// ADR-0006: the interpreter, not the compiler. A script opts back in with
-	// `jit.on()`.
-	(void)luaJIT_setmode(L, 0, LUAJIT_MODE_ENGINE | LUAJIT_MODE_OFF);
+	// ADR-0006 AS #261 REFINED IT: the engine runs, and every chunk lesh loads
+	// is marked interpreted as it is loaded (`interpret_only`), so nothing is
+	// compiled unless `lesh.jit(fn)` opts it in. `set_jit_engine(false)` is
+	// ADR-0006's global off.
+	if (g_jit_engine)
+		mark_stock_loaders(L);
+	(void)luaJIT_setmode(L, 0, LUAJIT_MODE_ENGINE | (g_jit_engine ? LUAJIT_MODE_ON : LUAJIT_MODE_OFF));
 
 	// The cache's door to stripping, taken before user code can replace it.
 	lua_getglobal(L, "string");
@@ -244,6 +304,7 @@ lua_State* runtime::state() {
 bool runtime::call_loaded(int load_status, std::string_view chunkname) {
 	lua_State* const L = _L;
 	if (load_status == 0) {
+		interpret_only(L);
 		load_status = lua_pcall(L, 0, 0, 0);
 		if (load_status == 0) {
 			_last_error.clear();

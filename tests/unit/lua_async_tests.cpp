@@ -262,6 +262,33 @@ TEST_F(LuaAsync, NotAvailableInAPromptModule) {
 	EXPECT_NE(lua.last_error().find("function expected"), std::string::npos) << lua.last_error();
 }
 
+// #261's JIT question, answered by the machine: a `lesh.jit` function whose hot
+// loop is compiled still waits, because every wait is a lua_CFunction and the
+// recorder never puts a call to one in a trace - the loop leaves its trace
+// through a side exit and the call runs in the interpreter, where yielding is
+// what a coroutine does. So `lesh.jit` refuses nothing and the waits need no
+// check of their own.
+TEST_F(LuaAsync, AJitFunctionWaitsFromTheInterpreterNotFromATrace) {
+	ASSERT_TRUE(run("TRACES, done = 0, nil\n"
+	                "H = function(what) if what == 'stop' then TRACES = TRACES + 1 end end\n"
+	                "jit.attach(H, 'trace')\n"
+	                "lesh.async(lesh.jit(function()\n"
+	                "  local s = 0\n"
+	                "  for i = 1, 3000 do\n"
+	                "    s = s + i\n"
+	                "    if i % 1000 == 0 then lesh.sleep(1) end\n"
+	                "  end\n"
+	                "  done = s\n"
+	                "end))"))
+		<< lua.last_error();
+	for (int i = 0; i < 3; ++i)
+		EXPECT_EQ(settle(clock_type::now() + std::chrono::seconds{1}), 1u) << i;
+	EXPECT_TRUE(run("jit.attach(H)\n"
+	                "assert(done == 4501500, tostring(done))\n"
+	                "assert(TRACES > 0, 'the loop never compiled')"))
+		<< lua.last_error();
+}
+
 // --- lesh.job ---------------------------------------------------------------------
 
 using LuaJob = lua_async;

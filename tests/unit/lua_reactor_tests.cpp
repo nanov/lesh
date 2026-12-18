@@ -168,4 +168,30 @@ TEST_F(LuaReactor, MistakesRaiseAndNoEditorAnswersNil) {
 		<< lua.last_error();
 }
 
+// The same for a fiber park: a `lesh.jit` reactor whose hot loop polls. The
+// poll is a lua_CFunction, so it runs in the interpreter and the fiber parks
+// there, never inside a trace.
+TEST_F(LuaReactor, AJitReactorParksFromTheInterpreterNotFromATrace) {
+	ASSERT_TRUE(run("TRACES, sum = 0, nil\n"
+	                "H = function(what) if what == 'stop' then TRACES = TRACES + 1 end end\n"
+	                "jit.attach(H, 'trace')\n"
+	                "lesh.reactor{ name = 'hot', events = { 'buffer_changed' },\n"
+	                "  run = lesh.jit(function(req)\n"
+	                "    local s = 0\n"
+	                "    for i = 1, 3000 do\n"
+	                "      s = s + i\n"
+	                "      if i % 1000 == 0 and req:superseded() then return end\n"
+	                "    end\n"
+	                "    sum = s\n"
+	                "    req:virtual_text(1, tostring(s))\n"
+	                "  end) }"))
+		<< lua.last_error();
+	start();
+	tty.type("a");
+	ASSERT_TRUE(turn_until([&] { return run("assert(sum ~= nil)"); })) << lua.last_error();
+	EXPECT_TRUE(run("jit.attach(H)\n"
+	                "assert(sum == 4501500 and TRACES > 0, tostring(TRACES))"))
+		<< lua.last_error();
+}
+
 } // namespace

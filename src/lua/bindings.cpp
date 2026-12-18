@@ -75,6 +75,7 @@ void push_prelude(lua_State* L, runtime& self) {
 	lua_pop(L, 1);
 	if (luaL_loadbuffer(L, kPrelude.data(), kPrelude.size(), "=lesh") != 0)
 		lua_error(L);
+	interpret_only(L);
 	push_api(L, lesh::runtime::abi_handle(self.shell()), *self.bindings(), *self.shell_callbacks(),
 	         *self.shell_timers(), *self.shell_jobs());
 	lua_getfield(L, LUA_REGISTRYINDEX, "lesh.getinfo");
@@ -97,7 +98,7 @@ int lesh_index(lua_State* L) {
 	           || key == "keys" || key == "actions" || key == "keymaps" || key == "keymap"
 	           || key == "action" || key == "theme" || key == "run" || key == "on"
 	           || key == "builtin" || key == "prompt" || key == "styles" || key == "timer"
-	           || key == "sleep" || key == "async" || key == "job" || key == "reactor") {
+	           || key == "sleep" || key == "async" || key == "job" || key == "reactor" || key == "jit") {
 		push_prelude(L, self);
 		lua_pushvalue(L, 2);
 		lua_rawget(L, -2);

@@ -145,10 +145,35 @@ TEST_F(LuaRuntime, ANonStringErrorStillReportsSomething) {
 	EXPECT_EQ(lua.last_error(), "t: (error object is a table value)");
 }
 
-TEST_F(LuaRuntime, TheJitIsOffByDefault) {
+TEST_F(LuaRuntime, TheEngineIsOnAndEveryChunkLeshLoadsIsInterpreted) {
+	// #261: the engine runs, nothing compiles unless `lesh.jit` opts it in. A
+	// trace that STOPS is a compiled one; a hot loop in a marked chunk - the
+	// one `run_string` loaded, a `load`ed one, a `require`d module - starts
+	// none, while the same loop behind `lesh.jit` does.
+	write(module("hot.lua"), "return function() local s = 0 for i = 1, 100000 do s = s + i end return s end\n");
 	lesh::lua::runtime lua{state, executor, where()};
 	lua.set_reporting(false);
-	EXPECT_TRUE(lua.run_string("assert(jit.status() == false)", "t")) << lua.last_error();
+	EXPECT_TRUE(lua.run_string(
+		"assert(jit.status() == true)\n"
+		"TRACES = 0\n"
+		"jit.attach(function(what) if what == 'stop' then TRACES = TRACES + 1 end end, 'trace')\n"
+		"local function hot() local s = 0 for i = 1, 100000 do s = s + i end return s end\n"
+		"hot()\n"
+		"load('local s = 0 for i = 1, 100000 do s = s + i end')()\n"
+		"require('hot')()\n"
+		"assert(TRACES == 0, 'a marked chunk compiled: ' .. TRACES)\n"
+		"lesh.jit(hot)()\n"
+		"assert(TRACES > 0, 'lesh.jit compiled nothing')",
+		"t"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaRuntime, LeshJitIsTheIdentityAndRefusesACFunction) {
+	lesh::lua::runtime lua{state, executor, where()};
+	lua.set_reporting(false);
+	EXPECT_TRUE(lua.run_string("local f = function() end\nassert(lesh.jit(f) == f)", "t")) << lua.last_error();
+	EXPECT_FALSE(lua.run_string("lesh.jit(print)", "t"));
+	EXPECT_NE(lua.last_error().find("not a C function"), std::string::npos) << lua.last_error();
 }
 
 TEST_F(LuaRuntime, RequireFindsAModuleFileAndAPackageDirectory) {

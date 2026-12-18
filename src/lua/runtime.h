@@ -46,6 +46,17 @@ class jobs;
 class reactors;
 struct prompt_abi;
 
+// THE JIT ENGINE (#261, ADR-0013). Off: ADR-0006's global off, every function
+// interpreted. On: the engine runs, but every chunk lesh loads - the prelude,
+// init.lua, a `require`d module, `run_string` - is marked `jit.off(chunk,
+// true)` as it is loaded, so nothing compiles unless `lesh.jit(fn)` opts it in.
+// Read when a state is made; a switch for the benchmark and the tests.
+void set_jit_engine(bool on) noexcept;
+[[nodiscard]] bool jit_engine() noexcept;
+// Marks the function on top of `L`, and every function nested in it,
+// interpreted - when the engine is on; nothing otherwise.
+void interpret_only(lua_State* L) noexcept;
+
 class runtime {
 public:
 	runtime(lesh::runtime::shell_state& state, lesh::runtime::tree_walking_executor& executor,

@@ -7,6 +7,7 @@
 #include "lua/timers.h"
 #include "lua/jobs.h"
 #include "lua/reactors.h"
+#include "lua/runtime.h"
 #include "runtime/abi.h"
 
 #include <optional>
@@ -16,6 +17,7 @@
 extern "C" {
 #include "lauxlib.h"
 #include "lua.h"
+#include "luajit.h"
 }
 
 #include <cstddef>
@@ -759,6 +761,19 @@ int api_job(lua_State* L) {
 	return static_cast<jobs*>(lua_touserdata(L, lua_upvalueindex(6)))->start(L);
 }
 
+// `jit(fn) -> fn` (#261): opts `fn`, and every function nested in it, into the
+// compiler. With the engine off (the default build) it is the identity: there
+// is nothing to opt into.
+int api_jit(lua_State* L) {
+	luaL_checktype(L, 1, LUA_TFUNCTION);
+	lua_settop(L, 1);
+	if (lua_iscfunction(L, 1))
+		luaL_error(L, "lesh.jit: expects a Lua function, not a C function");
+	if (jit_engine())
+		(void)luaJIT_setmode(L, 1, LUAJIT_MODE_ALLFUNC | LUAJIT_MODE_ON);
+	return 1;
+}
+
 // `reactor_register(name, mask, fn, file, line) -> true` or `nil, err` (#261).
 int api_reactor_register(lua_State* L) {
 	if (bindings_of(L).lua_reactors() == nullptr) {
@@ -1162,6 +1177,7 @@ constexpr luaL_Reg kVerbs[] = {
 	{"async", api_async},
 	{"job", api_job},
 	{"reactor_register", api_reactor_register},
+	{"jit", api_jit},
 	{"option_get", api_option_get}, {"option_set", api_option_set},
 	{"option_name", api_option_name}, {"var_get", api_var_get},
 	{"var_set", api_var_set},         {"env_get", api_env_get},

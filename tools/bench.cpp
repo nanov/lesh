@@ -25,6 +25,7 @@
 #include "leshper/event.h"
 #include "leshper/state.h"
 #include "lua/callbacks.h"
+#include "lua/jobs.h"
 #include "lua/locations.h"
 #include "lua/runtime.h"
 #include "runtime/executor.h"
@@ -436,11 +437,194 @@ void bench_repaint() {
 	}
 }
 
+// THE LUA ASYNC AND JIT ROWS (#261). `lesh_bench lua` runs every row twice:
+// once with ADR-0006's global off, once with the engine on and every chunk
+// lesh loads marked interpreted. The acceptance rule is that the second costs
+// nothing against the first on startup, a hook dispatch and a key callback.
+void bench_lua_mode(bool engine) {
+	lua::set_jit_engine(engine);
+	std::printf("\n-- JIT engine %s%s --\n", engine ? "ON" : "OFF",
+	            engine ? ", every loaded chunk marked interpreted" : " (global off)");
+	char scratch[] = "/tmp/lesh-bench-XXXXXX";
+	const std::string dir = ::mkdtemp(scratch) != nullptr ? scratch : "/tmp";
+	static constexpr const char* kConfig =
+		"lesh.alias{ ll = 'ls -l', la = 'ls -la', gs = 'git status' }\n"
+		"lesh.var{ EDITOR = 'vi' }\n"
+		"local P = lesh.prompt\n"
+		"P.set(P(P.path('cyan.bold'), ' ', P.char('>', '#', 'blue'), ' '))\n"
+		"lesh.keymap.set('emacs', 'ctrl+g', function(buf) local n = buf:len() end)\n"
+		"lesh.on('precmd', function(ev) local s = ev.status end)\n"
+		"local t = {}\n"
+		"for i = 1, 200 do t[i] = ('item%d'):format(i) end\n";
+
+	// STARTUP: a fresh runtime, its prelude and a small init.lua, as a session
+	// pays it once.
+	{
+		double best = 1e18;
+		for (int round = 0; round < 7; ++round)
+			best = std::min(best, time_ns(50, [&] {
+				buffer_pool pool{BUFFER_POOL_SIZE};
+				runtime::shell_state state;
+				runtime::tree_walking_executor exec{pool, state};
+				lua::runtime lua{state, exec, lua::locations{dir + "/config", dir + "/cache"}};
+				leshper::state s;
+				lua.set_reporting(false);
+				lua.attach_editor(&leshper::context_of(s).actions(), nullptr);
+				if (!lua.run_string(kConfig, "init"))
+					std::printf("  startup: %s\n", lua.last_error().c_str());
+			}));
+		std::printf("  %-44s %12.1f us\n", "startup (state, prelude, init)", best / 1000.0);
+	}
+
+	buffer_pool pool{BUFFER_POOL_SIZE};
+	runtime::shell_state state;
+	runtime::tree_walking_executor exec{pool, state};
+	lua::runtime lua{state, exec, lua::locations{dir + "/config", dir + "/cache"}};
+	leshper::state s;
+	lua.set_reporting(false);
+	lua.attach_editor(&leshper::context_of(s).actions(), nullptr);
+	if (!lua.run_string(kConfig, "init"))
+		std::printf("  init: %s\n", lua.last_error().c_str());
+
+	// A HOOK DISPATCH: `precmd` to one Lua handler.
+	{
+		lesh_hook_event post{};
+		post.event = LESH_HOOK_PRECMD;
+		post.status = 1;
+		double best = 1e18;
+		for (int round = 0; round < 7; ++round)
+			best = std::min(best, time_ns(200000, [&] { state.run_hooks(post); }));
+		std::printf("  %-44s %12.1f ns\n", "hook dispatch (precmd, one handler)", best);
+	}
+
+	// A KEY CALLBACK: Ctrl-G, a Lua function reading the view.
+	{
+		leshper::apply_edit(s, leshper::position{}, leshper::position{}, "echo hello world");
+		double best = 1e18;
+		for (int round = 0; round < 7; ++round)
+			best = std::min(best, time_ns(200000, [&] {
+				s.cursor = s.buffer.end_position();
+				(void)leshper::step(s, leshper::key_event::of(char32_t{0x07}));
+			}));
+		std::printf("  %-44s %12.1f ns\n", "key callback (Ctrl-G, Lua-bound)", best);
+	}
+
+	// THE WORST TIMER TICK: all 256 timers due at once, each a protected call
+	// of a callback that does a little work.
+	{
+		if (!lua.run_string("ticks = 0\n"
+		                    "for i = 1, 256 do assert(lesh.timer(1000000, function(ev) ticks = ticks + 1 end)) end",
+		                    "timers"))
+			std::printf("  timers: %s\n", lua.last_error().c_str());
+		std::vector<std::string> names;
+		for (int i = 0; i < 256; ++i)
+			names.push_back("lua_timer_" + std::to_string(i));
+		auto& loop = leshper::context_of(s).loop();
+		double best = 1e18;
+		for (int round = 0; round < 7; ++round)
+			best = std::min(best, time_ns(200, [&] {
+				for (const std::string& name : names)
+					(void)loop.invoke(s, name, {});
+			}));
+		std::printf("  %-44s %12.1f us (%.0f ns a timer)\n", "worst timer tick (256 callbacks)",
+		            best / 1000.0, best / 256.0);
+	}
+
+	// A WARM JOB-CALLBACK DISPATCH: `yes` keeps the pipe full; the read is not
+	// timed, the dispatch of the chunk to its stdout callback is.
+	{
+		if (!lua.run_string("n = 0\n"
+		                    "JOB = lesh.job({ 'yes' }, { max_bytes = 4096, stdout = function(c) n = n + #c end })",
+		                    "job"))
+			std::printf("  job: %s\n", lua.last_error().c_str());
+		lua::jobs& jobs = *lua.shell_jobs();
+		const auto fill = [&] {
+			for (;;) {
+				jobs.service();
+				for (const lua::job_record& r : jobs.records())
+					if (r.in_use && !r.outcome.out.empty())
+						return;
+			}
+		};
+		double best = 1e18;
+		for (int round = 0; round < 7; ++round) {
+			std::int64_t total = 0;
+			constexpr int kChunks = 2000;
+			for (int i = 0; i < kChunks; ++i) {
+				fill();
+				const auto start = steady_clock::now();
+				jobs.dispatch();
+				total += duration_cast<nanoseconds>(steady_clock::now() - start).count();
+			}
+			best = std::min(best, static_cast<double>(total) / kChunks);
+		}
+		std::printf("  %-44s %12.1f ns\n", "job callback dispatch (one chunk, warm)", best);
+		(void)lua.run_string("JOB:kill('KILL')", "job");
+	}
+
+	// FUZZY SCORE: 5000 candidates scored against one pattern, interpreted and
+	// opted in with `lesh.jit`. Two chunks, because marking is per prototype.
+	{
+		static constexpr const char* kScorer =
+			"local function make()\n"
+			"  local byte = string.byte\n"
+			"  local function score(pat, s)\n"
+			"    local pi, plen, sc, run = 1, #pat, 0, 0\n"
+			"    for i = 1, #s do\n"
+			"      if pi <= plen and byte(s, i) == byte(pat, pi) then\n"
+			"        pi = pi + 1; run = run + 1; sc = sc + run * 2\n"
+			"      else run = 0 end\n"
+			"    end\n"
+			"    if pi <= plen then return 0 end\n"
+			"    return sc - #s\n"
+			"  end\n"
+			"  return function(pat, list)\n"
+			"    local best, total = 0, 0\n"
+			"    for i = 1, #list do\n"
+			"      local v = score(pat, list[i])\n"
+			"      total = total + v\n"
+			"      if v > best then best = v end\n"
+			"    end\n"
+			"    return best, total\n"
+			"  end\n"
+			"end\n";
+		(void)lua.run_string("CANDIDATES = {}\n"
+		                     "for i = 1, 5000 do CANDIDATES[i] = ('src/module_%d/file_%d_handler.lua'):format(i % 97, i) end",
+		                     "fuzzy");
+		if (!lua.run_string(std::string{kScorer} + "RANK_I = make()", "fuzzy_i"))
+			std::printf("  fuzzy: %s\n", lua.last_error().c_str());
+		if (!lua.run_string(std::string{kScorer} + "RANK_J = lesh.jit(make)()", "fuzzy_j"))
+			std::printf("  fuzzy: %s\n", lua.last_error().c_str());
+		const struct { const char* call; const char* name; } rows[] = {
+			{"local b, t = RANK_I('mdhndl', CANDIDATES)", "fuzzy score, 5000 candidates, interpreted"},
+			{"local b, t = RANK_J('mdhndl', CANDIDATES)", "fuzzy score, 5000 candidates, lesh.jit"},
+		};
+		for (const auto& row : rows) {
+			double best = 1e18;
+			for (int round = 0; round < 7; ++round)
+				best = std::min(best, time_ns(20, [&] { (void)lua.run_string(row.call, "fuzzy"); }));
+			std::printf("  %-44s %12.1f us\n", row.name, best / 1000.0);
+		}
+	}
+	::rmdir(dir.c_str());
+}
+
+void bench_lua() {
+	bench_lua_mode(false);
+	bench_lua_mode(true);
+	lua::set_jit_engine(false);
+}
+
 int main(int argc, char** argv) {
 	// `lesh_bench prompt` runs the prompt section alone; `prompt jit` with the
 	// JIT switched on for the Lua it runs (ADR-0006 ships it off).
 	if (argc > 1 && std::string_view{argv[1]} == "prompt") {
 		bench_prompt(argc > 2 && std::string_view{argv[2]} == "jit");
+		return 0;
+	}
+	// `lesh_bench lua` runs the Lua async and JIT rows alone (#261).
+	if (argc > 1 && std::string_view{argv[1]} == "lua") {
+		bench_lua();
 		return 0;
 	}
 	// `lesh_bench repaint` runs the repaint section alone (#293).
