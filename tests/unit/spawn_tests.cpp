@@ -294,3 +294,49 @@ TEST_F(ExecutorSpawnEquivalence, InteractiveDefaultsDoNotReachTheCommand) {
 	              .out,
 	          "143\n131\n130\nsurvived\n0\n");
 }
+
+// #302: a command sees the three standard descriptors, the ones the user
+// opened, and nothing of the shell's. The lister is `/bin/sh -c`, which opens
+// nothing of its own, testing every fd below 256 with `[ -e /dev/fd/N ]` - a
+// stat, not an open, so it never counts itself. It runs as a plain command, in
+// `$( )`, as a first and a middle pipeline stage, in a subshell and in the
+// background, then once more after `exec 3>f`, whose 3 must reach it.
+//
+// The expectation is the lister run straight from `popen`'s `sh`: whatever this
+// test process holds without close-on-exec reaches lesh as well, and is not
+// lesh's leak. The one #302 found was the script's own stream, which `main`
+// held open as fd 3 for the whole run.
+TEST_F(ExecutorSpawnEquivalence, ACommandInheritsOnlyTheStandardAndTheUsersDescriptors) {
+	const std::string lister =
+		"n=0; while [ $n -lt 256 ]; do [ -e /dev/fd/$n ] && printf \"%s \" $n; n=$((n+1)); done; echo";
+	std::string baseline;
+	{
+		const std::string command = "/bin/sh -c '" + lister + "' 2>&1 </dev/null";
+		std::FILE* pipe = ::popen(command.c_str(), "r");
+		ASSERT_NE(pipe, nullptr);
+		char chunk[4096];
+		std::size_t got = 0;
+		while ((got = std::fread(chunk, 1, sizeof(chunk), pipe)) > 0)
+			baseline.append(chunk, got);
+		(void)::pclose(pipe);
+	}
+	ASSERT_EQ(baseline.rfind("0 1 2 ", 0), 0u) << baseline;
+	// The same set with the user's 3 in its sorted place.
+	const std::string with_three =
+		baseline.rfind("0 1 2 3 ", 0) == 0 ? baseline : "0 1 2 3 " + baseline.substr(6);
+
+	const std::string script = "l='" + lister + "'\n"
+	                           "/bin/sh -c \"$l\"\n"
+	                           "echo \"$(/bin/sh -c \"$l\")\"\n"
+	                           "/bin/sh -c \"$l\" | /bin/cat\n"
+	                           ": | /bin/sh -c \"$l\" | /bin/cat\n"
+	                           "(/bin/sh -c \"$l\")\n"
+	                           "/bin/sh -c \"$l\" & wait\n"
+	                           "exec 3>f\n"
+	                           "/bin/sh -c \"$l\"\n";
+	std::string expected;
+	for (int k = 0; k < 6; ++k)
+		expected += baseline;
+	expected += with_three;
+	EXPECT_EQ(run(script).out, expected);
+}

@@ -1524,6 +1524,9 @@ void session::source_rc(std::string_view path) {
 		source += line;
 		source += '\n';
 	}
+	// Closed before the rc runs, or every command it starts inherits the
+	// stream's descriptor - which is not close-on-exec (#302).
+	file.close();
 	// ON THIS EXECUTOR, so a function or a trap the rc defines belongs to the
 	// session rather than to a throwaway - and so the deferred EXIT trap stays
 	// deferred rather than firing at the end of the config file.
