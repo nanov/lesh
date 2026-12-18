@@ -3,6 +3,7 @@
 #include "leshper/abi.h"
 #include "lua/callbacks.h"
 #include "lua/check.h"
+#include "lua/jobs.h"
 #include "lua/key_bindings.h"
 #include "lua/reload.h"
 #include "lua/runtime.h"
@@ -38,6 +39,10 @@ struct lazy::command_trigger {
 	spec* owner = nullptr;
 	std::string name;
 	bool registered = false;  // the placeholder builtin is in the table
+	// The registered row the placeholder replaced (#313): a Lua builtin, or
+	// another spec's placeholder for the same name. Null fn when there was none.
+	lesh_builtin_fn previous_fn = nullptr;
+	void* previous_userdata = nullptr;
 };
 
 struct lazy::event_trigger {
@@ -120,6 +125,33 @@ void append_word(std::string& line, std::string_view word) {
 	line.push_back('\'');
 }
 
+// Whether `name`'s registered row is still the one `trigger` placed (#313). A
+// module that registered the name since, or a later spec's placeholder, owns it
+// now, and taking the row would take theirs.
+bool still_ours(lesh_shell* shell, const std::string& name, const void* trigger) {
+	lesh_builtin_fn fn = nullptr;
+	void* userdata = nullptr;
+	return lesh_builtin_lookup(shell, name.data(), name.size(), &fn, &userdata) == LESH_OK
+	       && userdata == trigger;
+}
+
+// `keys` as the prelude lays it out, `{ map, n, code1..coden, ... }`, checked
+// whole before anything is made (#313): a count that is not a whole number
+// the list holds walked the list backwards, or not at all, forever.
+bool keys_well_formed(lua_State* L, int index) {
+	const auto total = static_cast<lua_Number>(lua_objlen(L, index));
+	for (lua_Number at = 1; at + 1 <= total;) {
+		lua_rawgeti(L, index, static_cast<int>(at + 1));
+		const lua_Number n = lua_tonumber(L, -1);
+		const bool number = lua_type(L, -1) == LUA_TNUMBER;
+		lua_pop(L, 1);
+		if (!number || !(n >= 0 && at + 1 + n <= total) || n != static_cast<lua_Number>(static_cast<int>(n)))
+			return false;
+		at += 2 + n;
+	}
+	return true;
+}
+
 void report(runtime& owner, key_bindings& tasks, std::string_view text) {
 	if (check_counts* const counts = tasks.check(); counts != nullptr) {
 		counts->warnings.emplace_back(text);
@@ -141,7 +173,7 @@ lazy::~lazy() {
 	lesh_shell* const shell = shell_handle(_owner);
 	for (const std::unique_ptr<spec>& s : _specs) {
 		for (const std::unique_ptr<command_trigger>& c : s->commands)
-			if (c->registered && !_callbacks.has_builtin(c->name))
+			if (c->registered && still_ours(shell, c->name, c.get()))
 				(void)lesh_builtin_unregister(shell, c->name.data(), c->name.size());
 		for (const std::unique_ptr<event_trigger>& e : s->events)
 			if (e->subscribed)
@@ -162,6 +194,8 @@ int lazy::add(lua_State* L) {
 	// prelude.
 	size_t module_len = 0;
 	const char* const module = luaL_checklstring(L, 1, &module_len);
+	if (!keys_well_formed(L, 2))
+		luaL_error(L, "lesh.api.lazy_register: keys: a malformed key list");
 	lesh_shell* const shell = shell_handle(_owner);
 	lesh_registry* const registry = _tasks.registry();
 
@@ -211,11 +245,14 @@ int lazy::add(lua_State* L) {
 		c->name.assign(name, n);
 		if (j != nullptr)
 			remember_builtin(*j, shell, c->name);
+		if (lesh_builtin_lookup(shell, c->name.data(), c->name.size(), &c->previous_fn,
+		                        &c->previous_userdata) != LESH_OK)
+			c->previous_fn = nullptr;
 		const int32_t rc = lesh_builtin_register(shell, c->name.data(), c->name.size(), &on_command,
 		                                         c.get());
 		if (rc != LESH_OK) {
-			for (const std::unique_ptr<command_trigger>& done : s.commands)
-				(void)lesh_builtin_unregister(shell, done->name.data(), done->name.size());
+			for (auto done = s.commands.rbegin(); done != s.commands.rend(); ++done)
+				put_back(shell, **done);
 			return 1;   // the name, still on the stack
 		}
 		lua_pop(L, 1);
@@ -254,6 +291,8 @@ int lazy::add(lua_State* L) {
 		k->bound = bind_codes(registry, map, k->codes, k->placeholder, s.origin);
 		if (k->bound)
 			s.keys.push_back(std::move(k));
+		else  // #313: the action must not outlive the trigger it points at
+			(void)lesh_action_unregister(registry, k->placeholder.c_str());
 	}
 
 	// EVENTS.
@@ -302,9 +341,16 @@ void lazy::load(spec& s) {
 	_tasks.enter_config();
 	const std::uint32_t outer_load = _tasks.config_load();
 	_tasks.set_config_load(0);
+	// Nor is it the call that triggered it (#313): a job the module starts at
+	// load is config time's, not the hook's or builtin's that happened to
+	// need the module first, and must not stop when that call returns.
+	jobs* const shell_jobs = _owner.shell_jobs();
+	const std::uint64_t outer_scope = shell_jobs != nullptr ? shell_jobs->swap_scope(0) : 0;
 	lua_getglobal(L, "require");
 	lua_pushlstring(L, s.module.data(), s.module.size());
 	const bool ok = lua_pcall(L, 1, 0, 0) == 0;
+	if (shell_jobs != nullptr)
+		(void)shell_jobs->swap_scope(outer_scope);
 	_tasks.set_config_load(outer_load);
 	_tasks.leave_config();
 	if (!ok) {
@@ -339,9 +385,26 @@ void lazy::settle(spec& s) {
 		// A module that registered the name as a builtin replaced this row;
 		// otherwise the placeholder goes, and the name means whatever else it
 		// means - a function the module defined, an alias, a program.
-		if (!_callbacks.has_builtin(c->name))
-			(void)lesh_builtin_unregister(shell, c->name.data(), c->name.size());
+		put_back(shell, *c);
 	}
+}
+
+// The row is OURS ONLY WHILE IT HOLDS OUR TRIGGER (#313): asking whether a Lua
+// builtin of the name exists said yes for one the placeholder had replaced, so
+// the placeholder stayed and ran itself to the eval limit. What the
+// placeholder replaced comes back - a Lua builtin, or another spec's
+// placeholder that is still waiting - and otherwise the row goes.
+void lazy::put_back(lesh_shell* shell, command_trigger& c) {
+	if (!still_ours(shell, c.name, &c))
+		return;
+	bool restore = c.previous_fn != nullptr;
+	if (restore && c.previous_fn == &on_command)
+		restore = static_cast<command_trigger*>(c.previous_userdata)->registered;
+	if (restore)
+		(void)lesh_builtin_register(shell, c.name.data(), c.name.size(), c.previous_fn,
+		                            c.previous_userdata);
+	else
+		(void)lesh_builtin_unregister(shell, c.name.data(), c.name.size());
 }
 
 void lazy::load_all() {

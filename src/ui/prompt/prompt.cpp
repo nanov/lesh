@@ -1011,7 +1011,21 @@ void engine::render_surface(surface& target, const state& facts) {
 	rebuild(target);
 }
 
+// Marks a render for `rendering()`; restores rather than clears, so a nested
+// render cannot unmark the outer one.
+namespace {
+struct rendering_mark {
+	bool& flag;
+	bool was;
+	explicit rendering_mark(bool& f) noexcept : flag(f), was(f) { flag = true; }
+	~rendering_mark() { flag = was; }
+	rendering_mark(const rendering_mark&) = delete;
+	rendering_mark& operator=(const rendering_mark&) = delete;
+};
+} // namespace
+
 void engine::render_full(const state& given) {
+	const rendering_mark mark{_rendering};
 	// THE ONE FACT THE ENGINE SUPPLIES ITSELF (#260): read once, at construction.
 	state facts = given;
 	facts.privileged = _privileged;
@@ -1021,6 +1035,7 @@ void engine::render_full(const state& given) {
 }
 
 bool engine::render_tick(const state& given) {
+	const rendering_mark mark{_rendering};
 	state facts = given;
 	facts.privileged = _privileged;
 	_memo_used = 0;
@@ -1191,6 +1206,8 @@ std::int32_t lesh_prompt_clear(lesh_registry* registry, std::uint32_t surface) {
 	engine* which = engine_of(registry);
 	if (which == nullptr)
 		return LESH_ERR_NOTFOUND;
+	if (which->rendering())
+		return LESH_ERR_REFUSED;  // #313: a module may not replace what renders it
 	surface_id target = surface_id::left;
 	if (!surface_of(surface, target))
 		return LESH_ERR_INVAL;
@@ -1204,6 +1221,8 @@ std::int32_t lesh_prompt_use_default(lesh_registry* registry, std::uint32_t surf
 	engine* which = engine_of(registry);
 	if (which == nullptr)
 		return LESH_ERR_NOTFOUND;
+	if (which->rendering())
+		return LESH_ERR_REFUSED;  // #313: a module may not replace what renders it
 	surface_id target = surface_id::left;
 	if (!surface_of(surface, target))
 		return LESH_ERR_INVAL;
@@ -1218,6 +1237,8 @@ std::int32_t lesh_prompt_set_placements(lesh_registry* registry, std::uint32_t s
 	engine* which = engine_of(registry);
 	if (which == nullptr)
 		return LESH_ERR_NOTFOUND;
+	if (which->rendering())
+		return LESH_ERR_REFUSED;  // #313: a module may not replace what renders it
 	surface_id target = surface_id::left;
 	if (!surface_of(surface, target))
 		return LESH_ERR_INVAL;
@@ -1242,6 +1263,8 @@ std::int32_t lesh_prompt_set(lesh_registry* registry, std::uint32_t surface, con
 	engine* which = engine_of(registry);
 	if (which == nullptr)
 		return LESH_ERR_NOTFOUND;
+	if (which->rendering())
+		return LESH_ERR_REFUSED;  // #313: a module may not replace what renders it
 	surface_id target = surface_id::left;
 	if (!surface_of(surface, target))
 		return LESH_ERR_INVAL;
@@ -1279,6 +1302,8 @@ std::int32_t lesh_prompt_set_surfaces(lesh_registry* registry,
 	if (which == nullptr)
 		return LESH_ERR_NOTFOUND;
 	*error_length_out = 0;
+	if (which->rendering())
+		return LESH_ERR_REFUSED;  // #313: a module may not replace what renders it
 	if (count == 0)
 		return LESH_OK;
 	if (specs == nullptr)
@@ -1324,6 +1349,10 @@ std::int32_t lesh_prompt_restore(lesh_registry* registry, lesh_prompt_saved* sav
 	if (which == nullptr) {
 		delete saved;
 		return LESH_ERR_NOTFOUND;
+	}
+	if (which->rendering()) {
+		delete saved;  // consumed on every answer, as on NOTFOUND
+		return LESH_ERR_REFUSED;
 	}
 	if (auto* const one = std::get_if<engine::saved_surface>(&saved->value); one != nullptr)
 		which->restore(std::move(*one));

@@ -613,11 +613,18 @@ int api_keymap_bind(lua_State* L) {
 				luaL_error(L, "lesh.api.keymap_bind: entry %d: integers expected",
 				           static_cast<int>(entries + 1));
 		}
+		// A COUNT IS A WHOLE NUMBER THE LIST HOLDS (#313): a negative one cast to
+		// size_t wrapped `at + 2 + n` past this check and pass two wrote keys
+		// beyond the block sized from `codes`.
 		lua_rawgeti(L, 1, static_cast<int>(at + 2));
-		const auto n = static_cast<size_t>(lua_tointeger(L, -1));
+		const lua_Number count = lua_tonumber(L, -1);
 		lua_pop(L, 1);
-		if (at + 2 + n > total)
+		if (!(count >= 0 && count <= static_cast<lua_Number>(total - (at + 2))))
 			luaL_error(L, "lesh.api.keymap_bind: entry %d: short of keys", static_cast<int>(entries + 1));
+		const auto n = static_cast<size_t>(count);
+		if (static_cast<lua_Number>(n) != count)
+			luaL_error(L, "lesh.api.keymap_bind: entry %d: integers expected",
+			           static_cast<int>(entries + 1));
 		codes += n;
 		at += 3 + n;
 		++entries;
@@ -1270,48 +1277,89 @@ uint32_t code_color(uint64_t code) {
 
 // A packed style's pen: attrs + fg code * 2^7 + bg code * 2^32, or 2^41 + a
 // row of the wide (truecolour background) arrays, which hold colours as they are.
+// A table's number as a 32-bit field; 0 for what does not fit, which a cast
+// would make undefined.
+uint32_t u32_at(lua_State* L, int table, int i) {
+	const lua_Number v = number_at(L, table, i);
+	return v >= 0 && v <= 4294967295.0 ? static_cast<uint32_t>(v) : 0;
+}
+
 lesh_prompt_pen pen_of(lua_State* L, uint64_t style) {
 	constexpr uint64_t kWide = uint64_t{1} << 41;
 	if (style >= kWide) {
-		const auto row = static_cast<int>(style - kWide);
-		return {static_cast<uint32_t>(number_at(L, kFg, row)), static_cast<uint32_t>(number_at(L, kBg, row)),
-		        static_cast<uint32_t>(number_at(L, kAttrs, row))};
+		const uint64_t row = style - kWide;
+		const int at = row <= 0x7FFFFFFF ? static_cast<int>(row) : 0;
+		return {u32_at(L, kFg, at), u32_at(L, kBg, at), u32_at(L, kAttrs, at)};
 	}
 	return {code_color((style >> 7) & 0x1FFFFFF), code_color(style >> 32), static_cast<uint32_t>(style & 0x7F)};
 }
 
 lesh_prompt_pen pen_at(lua_State* L, int i) {
 	const lua_Number v = number_at(L, kStack, i);
-	return pen_of(L, v < 0 ? 0 : static_cast<uint64_t>(v));
+	return pen_of(L, v >= 0 && v < 9007199254740992.0 ? static_cast<uint64_t>(v) : 0);
 }
 
+// `top` and `char_bytes` are the caller's word for how much the walk needs, and
+// `lesh.api` is reachable from any config (#313): every claim the records make
+// is checked against the two buffers as they were sized, not trusted.
 struct layout_cursor {
 	lesh_prompt_segment* block;
 	size_t next;
+	size_t slots;   // the block's length
 	char* text;
 	size_t used;
+	size_t bytes;   // the text's length
+	int depth;
 };
+
+// Deeper than any prompt a person writes, and shallow enough that a record
+// naming itself as its own group ends here rather than on the C stack.
+constexpr int kMaxDepth = 64;
 
 [[noreturn]] void malformed(lua_State* L) {
 	luaL_error(L, "lesh.api.prompt_set: a malformed prompt record");
 	__builtin_unreachable();
 }
 
+// A record's count: a whole number no larger than what is left of the block.
+size_t count_at(lua_State* L, int i, const layout_cursor& c) {
+	const lua_Number v = number_at(L, kStack, i);
+	if (!(v >= 0 && v <= static_cast<lua_Number>(c.slots - c.next)))
+		malformed(L);
+	const auto n = static_cast<size_t>(v);
+	if (static_cast<lua_Number>(n) != v)
+		malformed(L);
+	return n;
+}
+
+// A record's type tag, 0 (none of them) for any other value.
+int record_type(lua_State* L, int at) {
+	const lua_Number v = number_at(L, kStack, at);
+	return v >= kPrompt && v <= kLiteral ? static_cast<int>(v) : 0;
+}
+
+// A Lua number as a table index, 0 (never a key) when it is not one.
+int index_of(lua_Number v) {
+	return v >= 1 && v <= 0x7FFFFFFF ? static_cast<int>(v) : 0;
+}
+
 void module_of(lua_State* L, lua_Number code, lesh_prompt_segment& seg) {
 	size_t unused = 0;
-	seg.module = string_at(L, kNames, static_cast<int>(code), unused);
+	seg.module = string_at(L, kNames, index_of(code), unused);
 	if (seg.module == nullptr)
 		malformed(L);
 }
 
-// Pass two: list record `base`'s children at `out`, each group's children a
-// contiguous block from `c.block + c.next`.
-void lay_out(lua_State* L, int base, lesh_prompt_segment* out, layout_cursor& c) {
-	const auto n = static_cast<int>(number_at(L, kStack, base + 2));
-	for (int i = 0; i < n; ++i) {
+// Pass two: list record `base`'s `n` children at `out` - `n` already claimed
+// from the block - each group's children a contiguous block from
+// `c.block + c.next`.
+void lay_out(lua_State* L, int base, lesh_prompt_segment* out, size_t n, layout_cursor& c) {
+	if (++c.depth > kMaxDepth)
+		malformed(L);
+	for (size_t i = 0; i < n; ++i) {
 		lesh_prompt_segment& seg = out[i];
 		seg = lesh_prompt_segment{};
-		lua_rawgeti(L, kStack, base + 3 + i);
+		lua_rawgeti(L, kStack, base + 3 + static_cast<int>(i));
 		const int type = lua_type(L, -1);
 		if (type == LUA_TSTRING) {
 			seg.module = "literal";
@@ -1329,14 +1377,14 @@ void lay_out(lua_State* L, int base, lesh_prompt_segment* out, layout_cursor& c)
 			continue;
 		}
 		const int at = p.low;
-		switch (static_cast<int>(number_at(L, kStack, at))) {
+		switch (record_type(L, at)) {
 			case kGroup: {
-				const auto m = static_cast<size_t>(number_at(L, kStack, at + 2));
+				const size_t m = count_at(L, at + 2, c);
 				lesh_prompt_segment* const children = c.block + c.next;
 				seg.children = children;
 				seg.child_count = m;
 				c.next += m;
-				lay_out(L, at, children, c);
+				lay_out(L, at, children, m, c);
 				break;
 			}
 			case kLiteral:
@@ -1357,6 +1405,8 @@ void lay_out(lua_State* L, int base, lesh_prompt_segment* out, layout_cursor& c)
 					break;
 				}
 				// `normal root`: both texts in the type slot (module_char.h).
+				if (normal_len + 1 + root_len > c.bytes - c.used)
+					malformed(L);
 				char* const slot_text = c.text + c.used;
 				if (normal_len != 0)
 					std::memcpy(slot_text, normal, normal_len);
@@ -1378,6 +1428,7 @@ void lay_out(lua_State* L, int base, lesh_prompt_segment* out, layout_cursor& c)
 				malformed(L);
 		}
 	}
+	--c.depth;
 }
 
 // A reload's undo for the surfaces a set is about to replace (#277).
@@ -1396,6 +1447,10 @@ void remember_surfaces(journal& j, callbacks& cb, const lesh_prompt_surface_spec
 }
 
 int api_prompt_set(lua_State* L) {
+	// A MODULE RUNS INSIDE A RENDER (#313), which holds a view of the program
+	// this would replace and free.
+	if (callbacks_of(L).in_module())
+		luaL_error(L, "lesh.prompt.set is not available in a prompt module: it would replace the prompt being rendered");
 	lua_settop(L, kCharBytes);
 	const bool have_stack = lua_type(L, kStack) == LUA_TTABLE;
 	int roots[2] = {0, 0};
@@ -1404,7 +1459,7 @@ int api_prompt_set(lua_State* L) {
 		if (type == LUA_TNIL || type == LUA_TSTRING)
 			continue;
 		const packed p = type == LUA_TNUMBER ? unpack(lua_tonumber(L, arg)) : packed{};
-		if (!have_stack || p.tag != 2 || static_cast<int>(number_at(L, kStack, p.low)) != kPrompt)
+		if (!have_stack || p.tag != 2 || record_type(L, p.low) != kPrompt)
 			luaL_error(L, "lesh.api.prompt_set: argument %d is not a prompt", arg);
 		roots[arg - kMain] = p.low;
 	}
@@ -1415,15 +1470,19 @@ int api_prompt_set(lua_State* L) {
 		lua_pushboolean(L, 0);
 		return 1;
 	}
-	const auto slots = static_cast<size_t>(lua_tonumber(L, kTop));
-	const auto char_bytes = static_cast<size_t>(lua_tonumber(L, kCharBytes));
+	// The prelude's running totals; anything else is not a size.
+	const lua_Number top = lua_tonumber(L, kTop);
+	const lua_Number made = lua_tonumber(L, kCharBytes);
+	constexpr lua_Number kMost = 1 << 24;
+	const auto slots = top >= 0 && top <= kMost ? static_cast<size_t>(top) : size_t{0};
+	const auto char_bytes = made >= 0 && made <= kMost ? static_cast<size_t>(made) : size_t{0};
 	std::vector<lesh_prompt_segment>& block = cb.prompt_layout();
 	if (block.size() < slots + 1)
 		block.resize(slots + 1);
 	std::string& text = cb.prompt_text();
 	if (text.size() < char_bytes)
 		text.resize(char_bytes);
-	layout_cursor c{block.data(), 0, text.data(), 0};
+	layout_cursor c{block.data(), 0, block.size(), text.data(), 0, text.size(), 0};
 	lesh_prompt_surface_spec specs[2] = {};
 	size_t count = 0;
 	for (int arg = kMain; arg <= kMain + 1; ++arg) {
@@ -1437,12 +1496,12 @@ int api_prompt_set(lua_State* L) {
 			continue;
 		}
 		const int root = roots[arg - kMain];
-		const auto n = static_cast<size_t>(number_at(L, kStack, root + 2));
+		const size_t n = count_at(L, root + 2, c);
 		lesh_prompt_segment* const at = c.block + c.next;
 		spec.segments = at;
 		spec.segment_count = n;
 		c.next += n;
-		lay_out(L, root, at, c);
+		lay_out(L, root, at, n, c);
 	}
 	if (journal* const j = journal_of(L); j != nullptr)
 		remember_surfaces(*j, cb, specs, count);

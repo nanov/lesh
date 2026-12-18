@@ -497,7 +497,7 @@ range raises where it is passed.
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
 | compose | `lesh.prompt(seg, ...) -> prompt` | config; no allocation once warm | raises for an argument that is not a segment or a string, for a value used after the `set` that consumed it, and for a build continued from another coroutine | available |
-| `set` | `lesh.prompt.set(main[, continuation]) -> true` or `nil, err`; each a template string or a prompt value | config, one crossing | raises for a bad segment (unknown module, refused type) or template, and nothing applies; `nil, err` with no line editor | available |
+| `set` | `lesh.prompt.set(main[, continuation]) -> true` or `nil, err`; each a template string or a prompt value | config, one crossing | raises for a bad segment (unknown module, refused type) or template, and nothing applies; raises inside a prompt module, which runs within the render the set would replace; `nil, err` with no line editor | available |
 | `module` | `lesh.prompt.module(name, fn(ctx) -> string) -> constructor` | config to register; `fn` is prompt | raises for a bad name or a non-function. An error inside `fn` is reported once and the module renders empty. | available |
 | `path`, `git`, `status`, `duration`, `jobs`, `time`, `mode` | `P.path([style][, opts]) -> segment` | config | an unknown module raises at `set` | available |
 | `env` | `P.env(name[, style][, opts])` | config | raises for a bad name | available |

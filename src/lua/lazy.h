@@ -89,6 +89,7 @@ private:
 
 	void load(spec& s);
 	void settle(spec& s);
+	static void put_back(lesh_shell* shell, command_trigger& c);
 
 	lua_State* _L;
 	lua_State* _lane = nullptr;
