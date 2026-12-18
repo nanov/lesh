@@ -153,7 +153,12 @@ Unset, a simple command with no terminal to hand over starts with `posix_spawn`:
 a script, `lesh -c`, and the commands inside a `&` job or a `$( )`. A here-doc,
 an operand with `$` or a backquote, noclobber, `<>` and a self-dup keep the
 fork, and so do pipeline stages and every interactive foreground command.
-`spawn_lane_fits` in `executor.cpp` is the list. Read once at startup. If a
+`spawn_lane_fits` in `executor.cpp` is the list. Since #291 it also turns off
+the two no-fork `$( )` lanes: a body of one external command spawned straight
+onto the capture pipe (`capture_without_fork`), and a body of one pure builtin
+(echo, printf, print, pwd, true, false, test, `[`, `:`) run in the shell into
+an `output_sink`. `cmd &` keeps its fork on purpose: posix_spawn cannot set the
+SIGINT/SIGQUIT ignore POSIX requires. Read once at startup. If a
 command's signals, fds or status differ between a script and the prompt, set it
 and compare. `ExecutorSpawnEquivalence` runs every case in both lanes.
 

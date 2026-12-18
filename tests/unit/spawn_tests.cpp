@@ -46,10 +46,23 @@ protected:
 		tree_walking_executor ex{pool, state};
 		const auto parsed = parse(pool, source);
 		last_status = ex.run(parsed);
+		in_process = ex.captured_in_process();
 		return ex.spawned_without_fork();
 	}
 
+	// Runs `src` and answers how many `$( )` bodies ran as a builtin here (#291).
+	uint64_t captured(std::string_view src) {
+		(void)spawned(src);
+		return in_process;
+	}
+
+	std::string_view value_of(std::string_view name) const {
+		std::string_view v;
+		return state.lookup(name, v) ? v : std::string_view{"<unset>"};
+	}
+
 	int last_status = 0;
+	uint64_t in_process = 0;
 };
 
 // The lowest fd free in this process: equal before and after a command whose
@@ -339,4 +352,175 @@ TEST_F(ExecutorSpawnEquivalence, ACommandInheritsOnlyTheStandardAndTheUsersDescr
 		expected += baseline;
 	expected += with_three;
 	EXPECT_EQ(run(script).out, expected);
+}
+
+// --- #291: a `$( )` of one simple external command spawns it, no subshell ---
+
+TEST_F(ExecutorSpawnLane, ACaptureOfOneExternalCommandSpawnsIt) {
+	// Counted HERE only when the shell spawned it: the forked subshell's own
+	// spawns happen in a copy of the executor this test cannot see.
+	EXPECT_EQ(spawned("x=$(/usr/bin/true)"), 1u);
+	EXPECT_EQ(last_status, 0);
+	EXPECT_EQ(spawned("x=$(/bin/sh -c 'exit 3')"), 1u);
+	EXPECT_EQ(last_status, 3);
+	EXPECT_EQ(spawned("y=a; x=$(/bin/echo \"$y\" ${y} $1 $? 2>&1 </dev/null)"), 1u);
+	std::string_view x;
+	ASSERT_TRUE(state.lookup("x", x));
+	EXPECT_EQ(x, "a a 0");
+	EXPECT_EQ(spawned("x=$(LC_ALL=C /usr/bin/true)"), 1u);
+}
+
+TEST_F(ExecutorSpawnLane, ACaptureThatFailsBeforeRunningReportsTheSubshellsStatus) {
+	const int before = lowest_free_fd();
+	EXPECT_EQ(spawned("x=$(no_such_command_291 2>/dev/null)"), 1u);
+	EXPECT_EQ(last_status, 127);
+	EXPECT_EQ(spawned("x=$(/usr/bin/true 2>/dev/null </no/such/file)"), 1u);
+	EXPECT_EQ(last_status, 2);
+	EXPECT_EQ(lowest_free_fd(), before);
+}
+
+TEST_F(ExecutorSpawnLane, ACaptureTheSubshellCouldBeToldApartFromForks) {
+	// Two commands, a pipeline, a negation, a compound command, an async list.
+	EXPECT_EQ(spawned("x=$(/usr/bin/true; /usr/bin/true)"), 0u);
+	EXPECT_EQ(spawned("x=$(/usr/bin/true | /usr/bin/true)"), 0u);
+	EXPECT_EQ(spawned("x=$(! /usr/bin/true)"), 0u);
+	EXPECT_EQ(spawned("x=$({ /usr/bin/true; })"), 0u);
+	EXPECT_EQ(spawned("x=$(/usr/bin/true &)"), 0u);
+	// Expansions with an effect, or with a value that is the subshell's own.
+	EXPECT_EQ(spawned("x=$(/bin/echo ${y=1})"), 0u);
+	std::string_view y;
+	EXPECT_FALSE(state.lookup("y", y));
+	EXPECT_EQ(spawned("x=$(/bin/echo $(/usr/bin/true))"), 0u);
+	EXPECT_EQ(spawned("x=$(/bin/echo `/usr/bin/true`)"), 0u);
+	EXPECT_EQ(spawned("x=$(/bin/echo $((1+1)))"), 0u);
+	EXPECT_EQ(spawned("x=$(/bin/echo ${#HOME})"), 0u);
+	EXPECT_EQ(spawned("x=$(/bin/echo $LINENO)"), 0u);
+	EXPECT_EQ(spawned("set -u; x=$(/bin/echo $HOME); set +u"), 0u);
+	// A function, a here-document, `set -x`, an unsuitable redirection, a
+	// readonly prefix, and a body that names no command.
+	EXPECT_EQ(spawned("f() { /usr/bin/true; }; x=$(f)"), 0u);
+	EXPECT_EQ(spawned("x=$(/bin/cat <<EOF\nh\nEOF\n)"), 0u);
+	EXPECT_EQ(spawned("set -x; x=$(/usr/bin/true) 2>/dev/null; set +x"), 0u);
+	EXPECT_EQ(spawned("x=$(/usr/bin/true >&1)"), 0u);
+	EXPECT_EQ(spawned("readonly r=1; x=$(r=2 /usr/bin/true 2>/dev/null)"), 0u);
+	EXPECT_EQ(spawned("x=$(z=1)"), 0u);
+	state.set_spawns_without_fork(false);
+	EXPECT_EQ(spawned("x=$(/usr/bin/true)"), 0u);
+}
+
+TEST_F(ExecutorSpawnLane, ACapturedCommandIsNotRememberedInTheHashTable) {
+	EXPECT_EQ(spawned("hash -r; x=$(ls /)"), 1u);
+	EXPECT_TRUE(state.commands().empty(state.search_path()));
+}
+
+TEST_F(ExecutorSpawnEquivalence, CaptureOfOneCommand) {
+	EXPECT_EQ(run("x=$(/usr/bin/printf 'a\\n\\n\\n'); echo \"[$x] $?\"\n"
+	              "x=$(no_such_command_291); echo \"[$x] $?\"\n"
+	              "x=$(/bin/sh -c 'kill -TERM $$'); echo $?\n"
+	              "x=$(/bin/echo hi >&2); echo \"[$x]\"\n"
+	              "x=$(/bin/cat </no/such); echo \"[$x] $?\"\n"
+	              "x=$(/bin/echo a 2>&1 1>&2); echo \"[$x]\"\n"
+	              "x=$(/bin/echo f >f); echo \"[$x] $(/bin/cat f)\"\n"
+	              "readonly R=1; x=$(R=2 /bin/echo r); echo \"[$x] $?\"\n")
+	              .out,
+	          "[a] 0\nscript.sh:1:1: no_such_command_291: not found\n[] 127\n143\nhi\n[]\n"
+	          "script.sh:1:1: /no/such: No such file or directory\n[] 2\n[a]\n[] f\n"
+	          "script.sh:1:1: R: is read only\n[] 2\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, CaptureLargerThanThePipeAndClosedEarly) {
+	EXPECT_EQ(run("x=$(/usr/bin/head -c 300000 /dev/zero | /usr/bin/tr '\\0' a); echo ${#x}\n"
+	              "x=$(/usr/bin/head -c 300000 /dev/random); echo $?\n"
+	              "x=$(/bin/sh -c 'echo a; exec 1>&-; echo late >&2'); echo \"[$x] $?\"\n")
+	              .out,
+	          "300000\n0\nlate\n[a] 0\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, CaptureSignalsFollowTheSubshellsTraps) {
+	// A handler is the subshell's to reset and exec's to drop; an ignore stays.
+	EXPECT_EQ(run("trap 'echo T' TERM; x=$(/bin/sh -c 'kill -TERM $$; echo s'); echo \"[$x] $?\"\n"
+	              "trap '' TERM; x=$(/bin/sh -c 'kill -TERM $$; echo s'); echo \"[$x] $?\"\n"
+	              "x=$(/bin/sh -c 'kill -PIPE $$; echo s'); echo \"[$x] $?\"\n"
+	              "trap '' PIPE; x=$(/bin/sh -c 'kill -PIPE $$; echo s'); echo \"[$x] $?\"\n")
+	              .out,
+	          "[] 143\n[s] 0\n[] 141\n[s] 0\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, CaptureInAnInteractiveShell) {
+	EXPECT_EQ(run("x=$(/bin/sh -c 'kill -INT $$'); echo $?\n"
+	              "x=$(/bin/sh -c 'kill -QUIT $$'); echo $?\n"
+	              "x=$(/bin/echo in); echo \"[$x]\"\n",
+	              "", "-i")
+	              .out,
+	          "130\n131\n[in]\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, CaptureReadsTheShellsStdin) {
+	std::ofstream{scratch.file("input")} << "line1\n";
+	EXPECT_EQ(run("x=$(/bin/cat <input); echo \"[$x]\"\nexec <input; x=$(/bin/cat); echo \"[$x]\"\n").out,
+	          "[line1]\n[line1]\n");
+}
+
+// --- #291: a `$( )` of one state-pure builtin runs it in this process ---
+
+TEST_F(ExecutorSpawnLane, ACaptureOfAPureBuiltinRunsInProcess) {
+	EXPECT_EQ(captured("x=$(echo a b)"), 1u);
+	EXPECT_EQ(value_of("x"), "a b");
+	EXPECT_EQ(captured(R"(x=$(printf '%s-%s' y "$x"))"), 1u);
+	EXPECT_EQ(value_of("x"), "y-a b");
+	EXPECT_EQ(captured(R"(x=$(print -r 'a\tb'))"), 1u);
+	EXPECT_EQ(value_of("x"), R"(a\tb)");
+	EXPECT_EQ(captured("x=$(pwd)"), 1u);
+	EXPECT_EQ(value_of("x"), state.logical_working_directory());
+	EXPECT_EQ(captured("x=$(false)"), 1u);
+	EXPECT_EQ(last_status, 1);
+	EXPECT_EQ(captured("x=$([ a = a ]); y=$(test 1 -gt 2); z=$(:)"), 3u);
+	EXPECT_EQ(last_status, 0);
+	EXPECT_EQ(captured("x=$(printf %d nan 2>/dev/null)"), 0u);  // redirected: forks
+	EXPECT_EQ(captured("x=$(printf %d nan)"), 1u);
+	EXPECT_EQ(value_of("x"), "0");
+	EXPECT_EQ(last_status, 1);
+}
+
+TEST_F(ExecutorSpawnLane, ACaptureOfAnyOtherBuiltinForks) {
+	EXPECT_EQ(captured("x=$(cd /)"), 0u);
+	EXPECT_EQ(captured("x=$(printf -v v hi)"), 0u);
+	EXPECT_EQ(value_of("v"), "<unset>");
+	EXPECT_EQ(captured("x=$(test -t 1)"), 0u);
+	EXPECT_EQ(captured("x=$([ -p /dev/stdout ])"), 0u);
+	EXPECT_EQ(captured("x=$(echo a >/dev/null)"), 0u);
+	EXPECT_EQ(captured("x=$(v=1 echo a)"), 0u);
+	EXPECT_EQ(captured("x=$(echo ${v=1})"), 0u);
+	EXPECT_EQ(value_of("v"), "<unset>");
+	EXPECT_EQ(captured("echo() { :; }; x=$(echo a); unset -f echo"), 0u);
+	EXPECT_EQ(captured("x=$(command echo a)"), 0u);
+	EXPECT_EQ(captured("x=$(echo a; echo b)"), 0u);
+	state.set_spawns_without_fork(false);
+	EXPECT_EQ(captured("x=$(echo a)"), 0u);
+}
+
+TEST_F(ExecutorSpawnEquivalence, CaptureOfAPureBuiltin) {
+	EXPECT_EQ(run(R"(x=$(echo a b); echo "[$x] $?"
+x=$(printf '%s-%d\n' a 1 b 2); echo "[$x] $?"
+x=$(printf %d xx); echo "[$x] $?"
+x=$(printf %ld 1); echo "[$x] $?"
+x=$(printf '%b' 'a\cb'); echo "[$x]"
+x=$(print 'a\tb' 'é'); echo "[$x]"
+x=$(print -s a); echo "[$x] $?"
+x=$(pwd -Z); echo "[$x] $?"
+mkdir -p d; cd d; x=$(pwd); echo "${x##*/}"; cd ..
+x=$(cd d; pwd); echo "${x##*/}"
+x=$(test 1 -gt); echo $?
+x=$([ a ); echo $?
+x=$(test -t 1); echo $?
+y=w; x=$(echo "h $y" $#); echo "[$x]"
+)")
+	              .out,
+	          "[a b] 0\n[a-1\nb-2] 0\n"
+	          "script.sh:1:1: printf: xx: expected numeric value\n[0] 1\n"
+	          "script.sh:1:1: printf: %l: invalid directive\n[] 2\n[a]\n[a\tb é]\n"
+	          "script.sh:1:1: print: -s: option not supported\n[] 2\n"
+	          "script.sh:1:1: pwd: Illegal option -Z\n[] 2\nd\nd\n"
+	          "script.sh:1:1: test: 1: unexpected operator\n2\n"
+	          "script.sh:1:1: [: missing ]\n2\n1\n[h w 0]\n");
 }

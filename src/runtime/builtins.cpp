@@ -4,6 +4,7 @@
 
 #include "runtime/diagnostic.h"
 #include "runtime/option_word.h"
+#include "runtime/output_sink.h"
 #include "substrate/args.h"
 #include "substrate/char_utils.h"
 #include "substrate/numeric.h"
@@ -56,7 +57,7 @@ bool is_name(std::string_view text);
 builtin_result builtin_true(shell_state&, char**) { return {0}; }
 builtin_result builtin_false(shell_state&, char**) { return {1}; }
 
-builtin_result builtin_echo(shell_state&, char** argv) {
+builtin_result builtin_echo(shell_state& state, char** argv) {
 	// POSIX leaves -n implementation-defined and XSI specifies backslash escapes;
 	// the widely-portable behaviour, and what dash does, is to honour -n and
 	// interpret escapes. Matching dash matters because dash is the differential
@@ -82,13 +83,14 @@ builtin_result builtin_echo(shell_state&, char** argv) {
 		newline = false;
 		first = 2;
 	}
+	output_sink out{state.captured_output()};
 	for (size_t i = first; argv[i] != nullptr; ++i) {
 		if (i > first)
-			std::fputc(' ', stdout);
-		std::fputs(argv[i], stdout);
+			out.put(' ');
+		out.put(argv[i]);
 	}
 	if (newline)
-		std::fputc('\n', stdout);
+		out.put('\n');
 	return {0};
 }
 
@@ -172,7 +174,9 @@ builtin_result builtin_pwd(shell_state& state, char** argv) {
 		report("pwd: %s", std::strerror(errno));
 		return {1};
 	}
-	std::printf("%s\n", here.c_str());
+	output_sink out{state.captured_output()};
+	out.put(here);
+	out.put('\n');
 	return {0};
 }
 

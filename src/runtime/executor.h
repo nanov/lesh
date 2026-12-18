@@ -164,6 +164,8 @@ public:
 
 	// How many commands started with `posix_spawn` rather than a fork (#290).
 	[[nodiscard]] uint64_t spawned_without_fork() const noexcept { return _spawned_without_fork; }
+	// How many `$( )` bodies ran as a builtin in this process (#291).
+	[[nodiscard]] uint64_t captured_in_process() const noexcept { return _captured_in_process; }
 
 private:
 	// Where a spawned process sends its output and takes its input, and which
@@ -198,6 +200,10 @@ private:
 		// must be the one that cannot steal the tty from the editor: a background
 		// job, a command substitution and a helper child all leave it alone.
 		bool foreground = false;
+		// Whether the child stays in the SHELL's process group rather than
+		// joining `group`: a `$( )`'s command spawned by the shell itself (#291),
+		// which the forked substitution kept in the group it inherited (#237).
+		bool in_shells_group = false;
 	};
 
 	// A variable's value before an assignment prefix overwrote it, so the command
@@ -527,6 +533,10 @@ private:
 	// spawn attributes cannot, or a thing this process must not do itself.
 	[[nodiscard]] bool spawn_lane_fits(const spawn_context& ctx, const syntax::tree& t,
 	                                   syntax::node_index command) const;
+	// The half of `spawn_lane_fits` about the command's own redirections: each
+	// one is a thing this process may do around a spawn and put back after.
+	[[nodiscard]] bool redirections_fit_spawn(const syntax::tree& t,
+	                                          syntax::node_index command) const;
 
 	// THE CHILD'S OWN HANDOFF, and the one place in the runtime that is allowed to
 	// touch the terminal from a process that is not the shell (#158 decisions 1
@@ -743,6 +753,22 @@ private:
 	[[nodiscard]] substitution_result capture(std::string_view code,
 	                                          arena_array<char>& out);
 
+	// A `$( )` body run WITHOUT the subshell's fork (#291), when the subshell
+	// could not have been told apart: one simple command whose expansions leave
+	// nothing behind. True when it ran here, `$?` and the substitution count
+	// set; false, having done nothing observable, when the body forks.
+	[[nodiscard]] bool capture_without_fork(const syntax::tree& inner, arena_array<char>& out);
+	// The external command's half: spawned with the capture pipe as its fd 1.
+	[[nodiscard]] bool capture_by_spawn(arena_array<char*>& argv,
+	                                    const arena_array<std::string_view>& assignments,
+	                                    arena_blocks& blocks, const syntax::tree& inner,
+	                                    syntax::node_index command, arena_array<char>& out);
+	// Reads a capture pipe to its end, into `out`.
+	void drain_capture(int fd, arena_array<char>& out);
+	// The builtins a `$( )` may run in this process, and the run itself.
+	[[nodiscard]] bool builtin_fits_capture(char* const* argv) const;
+	void capture_in_process(char** argv, arena_array<char>& out);
+
 	// Adapts this executor to the expander's port. A member rather than a global,
 	// so nesting works: `$(a $(b) c)` needs the inner capture to reach the same
 	// executor as the outer one.
@@ -767,6 +793,10 @@ private:
 	// How many commands this executor started on the spawn lane (#290). For the
 	// tests that pin which lane a shape takes.
 	uint64_t _spawned_without_fork = 0;
+	// See captured_in_process.
+	uint64_t _captured_in_process = 0;
+	// The output of a builtin run by capture_in_process, kept for its capacity.
+	std::string _capture_text;
 	// Set by `exit`, so the program loop stops rather than running the next command.
 	bool _exit_requested = false;
 	// See defer_exit_trap. False everywhere but an interactive session.

@@ -43,6 +43,7 @@
 
 #include "runtime/diagnostic.h"
 #include "runtime/escape.h"
+#include "runtime/output_sink.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -90,7 +91,7 @@ uint32_t read_hex(const char*& text, int most) noexcept {
 
 // zsh's `ucs4tomb`: UTF-8 as RFC 2279 wrote it, up to six bytes and 31 bits,
 // so every value `\U` can spell has an encoding.
-void put_utf8(uint32_t code) {
+void put_utf8(output_sink& sink, uint32_t code) {
 	char out[6];
 	int length = 1;
 	if (code < 0x80) {
@@ -107,12 +108,12 @@ void put_utf8(uint32_t code) {
 		}
 		out[0] = static_cast<char>(kLead[length - 2] | code);
 	}
-	std::fwrite(out, 1, static_cast<size_t>(length), stdout);
+	sink.put(std::string_view{out, static_cast<size_t>(length)});
 }
 
 // One argument, escapes decoded, straight to standard output - no buffer, so a
 // warm `print` costs what a warm `echo` does. False when it met `\c`.
-bool put_decoded(const char* text) {
+bool put_decoded(output_sink& sink, const char* text) {
 	// zsh's getkeystring: `meta` is 2 when `\C` came first, so the high bit is
 	// set BEFORE the control mask and `\C-\M-?` is 0x9f where `\M-\C-?` is 0xff.
 	int meta = 0;
@@ -127,12 +128,12 @@ bool put_decoded(const char* text) {
 			byte |= 0x80;
 		meta = 0;
 		control = false;
-		std::fputc(byte, stdout);
+		sink.put(static_cast<char>(byte));
 	};
 	for (;;) {
 		if (meta == 0 && !control) {
 			const size_t run = std::strcspn(text, "\\");
-			std::fwrite(text, 1, run, stdout);
+			sink.put(std::string_view{text, run});
 			text += run;
 		}
 		const char ch = *text;
@@ -166,7 +167,7 @@ bool put_decoded(const char* text) {
 				++text;
 				meta = 0;
 				control = false;
-				put_utf8(read_hex(text, most));
+				put_utf8(sink, read_hex(text, most));
 				continue;
 			}
 			default: {
@@ -186,7 +187,7 @@ bool put_decoded(const char* text) {
 
 } // namespace
 
-builtin_result builtin_print(shell_state&, char** argv) {
+builtin_result builtin_print(shell_state& state, char** argv) {
 	print_opts o;
 	char** operand = argv + 1;
 	for (; *operand != nullptr; ++operand) {
@@ -217,17 +218,18 @@ builtin_result builtin_print(shell_state&, char** argv) {
 		}
 	}
 
+	output_sink out{state.captured_output()};
 	const char separator = o.lines ? '\n' : o.nul ? '\0' : ' ';
 	for (char** a = operand; *a != nullptr; ++a) {
 		if (a != operand)
-			std::fputc(separator, stdout);
+			out.put(separator);
 		if (o.raw)
-			std::fputs(*a, stdout);
-		else if (!put_decoded(*a))
+			out.put(*a);
+		else if (!put_decoded(out, *a))
 			return {0};   // `\c`: nothing more, not even the terminator
 	}
 	if (!o.no_newline)
-		std::fputc(o.nul ? '\0' : '\n', stdout);
+		out.put(o.nul ? '\0' : '\n');
 	return {0};
 }
 

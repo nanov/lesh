@@ -7,6 +7,7 @@
 #include "runtime/pattern.h"
 #include "runtime/signals.h"
 #include "substrate/assert.h"
+#include "substrate/char_utils.h"
 #include "substrate/fork_guard.h"
 #include "syntax/parser.h"
 
@@ -2345,7 +2346,10 @@ bool tree_walking_executor::spawn_lane_fits(const spawn_context& ctx, const tree
 	// the two is the child's, and the shell cannot reproduce it around a spawn.
 	if (ctx.input_fd != STDIN_FILENO || ctx.output_fd != STDOUT_FILENO)
 		return false;
+	return redirections_fit_spawn(t, command);
+}
 
+bool tree_walking_executor::redirections_fit_spawn(const tree& t, node_index command) const {
 	// THE REDIRECTIONS RUN IN THIS PROCESS, around the spawn, by the same code
 	// that runs them around a builtin. That is what makes an error the same
 	// error - the child used to report a missing file and exit 2, and here the
@@ -2411,6 +2415,16 @@ tree_walking_executor::spawn_without_fork(arena_array<char*>& argv, const spawn_
 	// none of the shell's spares - which is what the forked child, holding no
 	// spares at all, saw.
 	arena_array<saved_fd> saved{_pool, 4};
+	// A `$( )`'s capture pipe goes onto fd 1 FIRST, and the command's own
+	// redirections after it, which is the order the forked substitution had: its
+	// `dup2` onto fd 1 came before the command was even read, so `2>&1` names
+	// the pipe and `>file` replaces it (#291).
+	if (ctx.output_fd != STDOUT_FILENO) {
+		if (!save_fd(STDOUT_FILENO, &saved) || ::dup2(ctx.output_fd, STDOUT_FILENO) == -1) {
+			restore_fds(saved);
+			return {.pid = 0, .status = 1};
+		}
+	}
 	if (!apply_redirections(t, command, &saved)) {
 		restore_fds(saved);
 		return {.pid = 0, .status = kRedirectionError};
@@ -2435,7 +2449,7 @@ tree_walking_executor::spawn_without_fork(arena_array<char*>& argv, const spawn_
 	sigset_t mask;
 	(void)::sigprocmask(SIG_BLOCK, nullptr, &mask);
 	::posix_spawnattr_setsigmask(&attr, &mask);
-	if (_state.forms_process_groups()) {
+	if (_state.forms_process_groups() && !ctx.in_shells_group) {
 		::posix_spawnattr_setpgroup(&attr, ctx.group);
 		flags |= POSIX_SPAWN_SETPGROUP;
 	}
@@ -4369,6 +4383,263 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n) {
 	return pipefail ? rightmost_failure : last_status;
 }
 
+namespace {
+
+// Whether expanding `text` in the shell, rather than in the subshell a `$( )`
+// forks, changes nothing but the words it yields (#291).
+//
+// Text with neither `$` nor a backquote expands to itself, its quoting removed,
+// a leading tilde resolved and a pattern matched against the same directory
+// either way. Of the parameter expansions only the plain READ is admitted -
+// `$name`, `${name}`, a positional and a special parameter - because every
+// operator form can do something the subshell would have kept to itself:
+// `${x=v}` assigns, and `${x?}` fails the shell that expands it, which here is
+// the parent and not a subshell that goes away. A command substitution and
+// arithmetic are refused outright, and so is every `$` under `set -u`, where an
+// unset name is a failure. `LINENO` is the one name whose value depends on
+// which tree the shell is in.
+//
+// Conservative by construction: a `$` inside single quotes or after a
+// backslash is judged as if it expanded, which can only send a body to the
+// fork it would have taken anyway.
+bool expands_without_effects(std::string_view text, bool nounset) noexcept {
+	size_t i = 0;
+	while (i < text.size()) {
+		const char c = text[i++];
+		if (c == '`')
+			return false;
+		if (c != '$')
+			continue;
+		if (nounset || i == text.size())
+			return false;
+		const bool braced = text[i] == '{';
+		if (braced && ++i == text.size())
+			return false;
+		const auto first = static_cast<unsigned char>(text[i]);
+		if (string_utils::is_valid_var_name_first_char(first)) {
+			const size_t start = i;
+			while (i < text.size() && string_utils::is_valid_var_name_non_first_char(
+			                              static_cast<unsigned char>(text[i])))
+				++i;
+			if (text.substr(start, i - start) == "LINENO")
+				return false;
+		} else if (first >= '0' && first <= '9') {
+			++i;
+			while (braced && i < text.size() && text[i] >= '0' && text[i] <= '9')
+				++i;
+		} else if (std::string_view{"?#@*!$-"}.find(text[i]) != std::string_view::npos) {
+			++i;
+		} else {
+			return false;
+		}
+		if (braced) {
+			if (i == text.size() || text[i] != '}')
+				return false;
+			++i;
+		}
+	}
+	return true;
+}
+
+} // namespace
+
+// Reads a capture pipe to EOF. Before any wait: waiting first would deadlock the
+// moment the output exceeds the pipe buffer, the child blocked writing and the
+// shell blocked waiting.
+//
+// EINTR IS NOT THE END (#237). The child shares the shell's group, so a Ctrl-C
+// reaches the shell too, and the interactive host catches SIGINT without
+// SA_RESTART - a read that stopped on it would cut the output short of a child
+// that caught the interrupt and went on writing.
+void tree_walking_executor::drain_capture(int fd, arena_array<char>& out) {
+	char buffer[4096];
+	for (;;) {
+		const ssize_t got = read(fd, buffer, sizeof(buffer));
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got <= 0)
+			break;
+		for (ssize_t i = 0; i < got; ++i)
+			out.push(buffer[i]);
+	}
+}
+
+bool tree_walking_executor::capture_without_fork(const tree& inner, arena_array<char>& out) {
+	// LESH_SPAWN=fork is the bisect switch for every lane that skips a fork.
+	if (!_state.spawns_without_fork())
+		return false;
+	// ONE SIMPLE COMMAND and nothing else: a program of one child, which the
+	// parser leaves unwrapped when it is neither a pipeline nor an and-or list.
+	// `! cmd`, `cmd &`, a compound command and a second command all fork.
+	const node_index root = inner.root();
+	if (root == syntax::no_node || inner[root].children_count != 1)
+		return false;
+	const node_index command = inner.child_of(inner[root], 0);
+	const node& self = inner[command];
+	if (self.kind != node_kind::simple_command || self.children_count == 0)
+		return false;
+	// `set -x` traces through PS4, which may expand anything, and `set -n` runs
+	// nothing; both stay the subshell's to do.
+	if (_state.opts().trace || (_state.opts().no_exec && !_state.interactive()))
+		return false;
+
+	// Every word and assignment must expand to the same thing here and leave
+	// nothing behind. A here-document and an extended assignment are refused by
+	// kind; a redirection's operand by redirections_fit_spawn below.
+	const bool nounset = _state.opts().error_on_unset;
+	bool redirected = false;
+	for (uint32_t i = 0; i < self.children_count; ++i) {
+		const node& child = inner[inner.child_of(self, i)];
+		switch (child.kind) {
+			case node_kind::word:
+			case node_kind::assignment:
+				if (!expands_without_effects(inner.text_of(child), nounset))
+					return false;
+				break;
+			case node_kind::redirect:
+				redirected = true;
+				break;
+			default:
+				return false;
+		}
+	}
+
+	arena_blocks blocks{_pool};
+	arena_array<char*> argv{_pool, 8};
+	arena_array<std::string_view> assignments{_pool, 4};
+	_expansion_error = false;
+	// Nothing above can fail to expand, so this has nothing to report and no
+	// reason to stop the shell. A body that expands to no command name is the
+	// subshell's: `$(x=1)` assigns there.
+	if (!build_argv(inner, command, argv, blocks, &assignments) || _expansion_error ||
+	    argv.empty() || argv[0] == nullptr)
+		return false;
+	const char* name = argv[0];
+	// A function. An alias was substituted by the parse, from the same table
+	// the subshell would have read.
+	if (_state.has_function(name))
+		return false;
+	// A builtin from the short list that reads the shell and writes nothing to
+	// it, with no prefix and no redirection, runs right here; every other one -
+	// `command`, `cd`, `exec` among them - is the subshell's.
+	if (classify_builtin(_state, name) != builtin_kind::none) {
+		if (redirected || !assignments.empty() || !builtin_fits_capture(argv.data()))
+			return false;
+		const origin_guard origin{_state};
+		_state.set_command_origin(inner, inner.span_of(self).offset);
+		capture_in_process(argv.data(), out);
+		return true;
+	}
+	// A readonly prefix is an assignment error, which the subshell reports.
+	for (const auto& a : assignments) {
+		const size_t eq = a.find('=');
+		if (eq == std::string_view::npos || _state.is_readonly(a.substr(0, eq)))
+			return false;
+	}
+	if (redirected && !redirections_fit_spawn(inner, command))
+		return false;
+
+	// Diagnostics are positioned where the subshell's were: in the body, which
+	// it parsed again and ran from its own first line.
+	const origin_guard origin{_state};
+	_state.set_command_origin(inner, inner.span_of(self).offset);
+	return capture_by_spawn(argv, assignments, blocks, inner, command, out);
+}
+
+// The builtins a `$( )` may run in the shell itself (#291): each reads the
+// shell's state and changes none of it, and writes its output through
+// output_sink. What the subshell would have seen differently is refused per
+// operand: `printf -v` assigns, and `test -t 1` and a test of `/dev/stdout`
+// ask about fd 1, which in the subshell was the pipe. A relative name under
+// /dev or /proc could reach the same files, so there `test` forks too.
+bool tree_walking_executor::builtin_fits_capture(char* const* argv) const {
+	const std::string_view name{argv[0]};
+	if (name == "echo" || name == "print" || name == "pwd" || name == "true" ||
+	    name == "false" || name == ":")
+		return true;
+	if (name == "printf")
+		return argv[1] == nullptr || argv[1][0] != '-';
+	if (name != "test" && name != "[")
+		return false;
+	std::string_view pwd;
+	if (_state.lookup("PWD", pwd) && (pwd.starts_with("/dev") || pwd.starts_with("/proc")))
+		return false;
+	for (size_t i = 1; argv[i] != nullptr; ++i) {
+		const std::string_view operand{argv[i]};
+		if (operand == "-t" || operand.find("/dev/") != std::string_view::npos ||
+		    operand.find("/proc/") != std::string_view::npos)
+			return false;
+	}
+	return true;
+}
+
+// THE SUBSHELL, SKIPPED ENTIRELY (#291). The builtin writes into a string this
+// executor keeps, so a warm substitution allocates nothing for its output, and
+// its status and diagnostics are the ones the subshell would have exited with
+// and written: the same function runs, and stderr is the same fd.
+void tree_walking_executor::capture_in_process(char** argv, arena_array<char>& out) {
+	++_captured_in_process;
+	_capture_text.clear();
+	_state.set_captured_output(&_capture_text);
+	builtin_result result{};
+	if (!try_run_builtin(_state, argv, result, false)) {
+		report("%s: not implemented", argv[0]);
+		result.status = 127;
+	}
+	_state.set_captured_output(nullptr);
+	for (const char c : _capture_text)
+		out.push(c);
+	_state.set_last_status(result.status);
+	++_substitutions;
+}
+
+// THE SUBSHELL'S FORK, SKIPPED (#291). The command is spawned by the shell with
+// the capture pipe on its fd 1, exactly as `spawn_without_fork` spawns any
+// command, and nothing of the subshell is left to make: its signal resets are
+// the spawn's attributes (see command_defaults - the handlers a subshell resets
+// are reset by exec anyway, and the ignores it keeps are kept), its process
+// group is the shell's own (#237), and its stdin and stderr are the shell's.
+bool tree_walking_executor::capture_by_spawn(arena_array<char*>& argv,
+                                             const arena_array<std::string_view>& assignments,
+                                             arena_blocks& blocks, const tree& inner,
+                                             node_index command, arena_array<char>& out) {
+	arena_array<std::string_view> expanded{_pool, 4};
+	if (!expand_prefix(assignments, expanded, blocks))
+		return false;
+	int pipe_fds[2];
+	if (pipe(pipe_fds) == -1)
+		return false;
+	// Neither end reaches the command but as its fd 1, which is what the forked
+	// substitution's two closes made sure of.
+	(void)fcntl(pipe_fds[0], F_SETFD, FD_CLOEXEC);
+	(void)fcntl(pipe_fds[1], F_SETFD, FD_CLOEXEC);
+	std::fflush(nullptr);
+	// NOT REMEMBERED in the command hash table: the subshell remembered into its
+	// own copy, and `hash` here must not list a name only a `$( )` ran. The plan
+	// still execs a pathname this shell had remembered, as that copy would have.
+	const exec_plan plan = plan_exec(argv[0], &expanded, false);
+	const spawned child = spawn_without_fork(
+		argv, {.output_fd = pipe_fds[1], .in_shells_group = true}, plan, inner, command);
+	close(pipe_fds[1]);
+	// Drained even when nothing ran: `$(nosuch 2>&1)` put its diagnostic here.
+	drain_capture(pipe_fds[0], out);
+	close(pipe_fds[0]);
+
+	// 127, 126 or a redirection's 2 when nothing ran, reported already.
+	int status = child.status;
+	if (child.pid > 0) {
+		// No WUNTRACED, for the reason the forked substitution gives. The
+		// subshell's own wait had it, but a stopped command still holds the pipe
+		// open, so the drain above never returned to see that stop in either lane.
+		int wait_status = 0;
+		(void)reap(child.pid, 0, &wait_status);
+		status = status_from_wait(wait_status);
+	}
+	_state.set_last_status(status);
+	++_substitutions;
+	return true;
+}
+
 substitution_result tree_walking_executor::capture(std::string_view code,
                                                   arena_array<char>& out) {
 	// PARSED ON THIS SIDE OF THE FORK, and that is the whole of #57.
@@ -4414,6 +4685,11 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	// after the reap below for why the shell has the SIGINT at all.
 	if (interrupted_at_the_keyboard())
 		return substitution_result::interrupted;
+
+	// One simple command needs no subshell around it (#291).
+	if (capture_without_fork(inner, out))
+		return interrupted_at_the_keyboard() ? substitution_result::interrupted
+		                                     : substitution_result::ok;
 
 	int pipe_fds[2];
 	if (pipe(pipe_fds) == -1) {
@@ -4484,24 +4760,7 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	}
 
 	close(pipe_fds[1]);
-
-	// Drain before waiting. Waiting first would deadlock the moment the output
-	// exceeds the pipe buffer: the child blocks writing, we block waiting.
-	//
-	// EINTR IS NOT THE END (#237). The child shares the shell's group, so a
-	// Ctrl-C reaches the shell too, and the interactive host catches SIGINT
-	// without SA_RESTART - a read that stopped on it would cut the output short
-	// of a child that caught the interrupt and went on writing.
-	char buffer[4096];
-	for (;;) {
-		const ssize_t got = read(pipe_fds[0], buffer, sizeof(buffer));
-		if (got < 0 && errno == EINTR)
-			continue;
-		if (got <= 0)
-			break;
-		for (ssize_t i = 0; i < got; ++i)
-			out.push(buffer[i]);
-	}
+	drain_capture(pipe_fds[0], out);
 	close(pipe_fds[0]);
 
 	int wait_status = 0;

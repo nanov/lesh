@@ -929,6 +929,13 @@ public:
 	void set_spawns_without_fork(bool v) noexcept { _spawns_without_fork = v; }
 	[[nodiscard]] bool spawns_without_fork() const noexcept { return _spawns_without_fork; }
 
+	// Where a builtin's standard output goes while a `$( )` runs it in this
+	// process (#291), or null for stdout. Read through output_sink by the
+	// builtins that may run that way; set and cleared by the executor around
+	// exactly one of them.
+	void set_captured_output(std::string* into) noexcept { _captured_output = into; }
+	[[nodiscard]] std::string* captured_output() const noexcept { return _captured_output; }
+
 	// The keymap registry `bind` reaches, or null when there is no line editor
 	// (#118, #134). NON-OWNING and per-shell: the interactive wiring site owns
 	// the editing context and lends this view of it for the life of the session,
@@ -1239,6 +1246,8 @@ private:
 	bool _forms_process_groups = true;
 	// See spawns_without_fork.
 	bool _spawns_without_fork = true;
+	// See captured_output.
+	std::string* _captured_output = nullptr;
 	// Non-owning; see set_binding_console. Null in every non-interactive shell,
 	// which is what makes `bind` say "no line editor" rather than pretend.
 	binding_console* _binding_console = nullptr;
