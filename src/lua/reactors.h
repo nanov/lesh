@@ -1,0 +1,59 @@
+#pragma once
+
+// `lesh.reactor{ name, events, run = function(req) }` (#261): a Lua function
+// behind `lesh_reactor_register`, run where every reactor runs - on that
+// reactor's own fiber (#202), against a request token it did not mint.
+//
+// ONE LUA THREAD PER REACTOR, made by `lua_newthread` at registration and kept,
+// because the reactor has one fiber and a fiber runs one compute at a time. The
+// compute enters `run` with `lua_pcall` on that thread, ON THE FIBER'S STACK, so
+// `req:superseded()` - which is `lesh_request_superseded`, and so a fiber yield
+// (#202) - parks the fiber in the middle of the protected call. That is the
+// Tarantool model: a Lua thread may sit parked under a pcall while the host
+// stack runs other Lua on other threads, because nothing of one thread's C
+// frames is on another's stack. An error unwinds to that pcall, on the same
+// fiber stack, and is reported once per reactor.
+//
+// WHAT A REACTOR MAY NOT DO is anything that forks or waits: `lesh.run`,
+// `lesh.job`, `lesh.cmd` raise in one (they would block the loop from a
+// fiber), and `lesh.sleep` raises because a reactor is not a task. It reads the
+// request and emits; the loop drops a superseded batch whatever it emitted.
+//
+// THE REQUEST VIEW is one userdata per reactor, made at registration and live
+// only during a compute: kept and used after `run` returned, it raises.
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+struct lua_State;
+typedef struct lesh_request lesh_request;
+
+namespace lesh::lua {
+
+class key_bindings;
+
+class reactors {
+public:
+	struct record;
+
+	explicit reactors(key_bindings& tasks) noexcept;
+	~reactors();
+
+	reactors(const reactors&) = delete;
+	reactors& operator=(const reactors&) = delete;
+
+	// `lesh.api.reactor_register(name, mask, fn, file, line)`: pushes true, or
+	// `nil, err` with no line editor.
+	int add(lua_State* L);
+
+	// Whether `L` is a reactor's thread: where forking and waiting raise.
+	[[nodiscard]] bool owns(const lua_State* L) const noexcept;
+
+private:
+	key_bindings& _tasks;
+	std::vector<std::unique_ptr<record>> _records;
+};
+
+} // namespace lesh::lua

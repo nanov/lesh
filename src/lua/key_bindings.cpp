@@ -2,6 +2,7 @@
 
 #include "lua/api.h"
 #include "lua/jobs.h"
+#include "lua/reactors.h"
 
 #include "leshper/abi.h"
 #include "runtime/shell_state.h"
@@ -565,6 +566,10 @@ void key_bindings::async(lua_State* L, int fn_index) {
 	// The thread holds the function now; the registry need not.
 	luaL_unref(L, LUA_REGISTRYINDEX, fn_ref);
 	launch(index, nullptr, 0);
+}
+
+bool key_bindings::in_reactor(const lua_State* L) const noexcept {
+	return _reactors != nullptr && _reactors->owns(L);
 }
 
 bool key_bindings::join(lua_State* L, const job_record& job, int handle_index, double seconds) {

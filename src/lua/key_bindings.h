@@ -67,6 +67,7 @@ namespace lesh::lua {
 
 class jobs;
 struct job_record;
+class reactors;
 
 // The name of the shell variable the duration warning reads.
 // #262 names the settings; this is the one it should adopt or alias.
@@ -168,6 +169,10 @@ public:
 	// builtin's call, for the jobs it starts.
 	std::uint64_t new_scope() noexcept { return ++_next_serial; }
 	void set_jobs(jobs* owner) noexcept { _jobs = owner; }
+	// `lesh.reactor` (#261), and whether `L` is a reactor's thread.
+	void set_reactors(reactors* owner) noexcept { _reactors = owner; }
+	[[nodiscard]] reactors* lua_reactors() const noexcept { return _reactors; }
+	[[nodiscard]] bool in_reactor(const lua_State* L) const noexcept;
 	// The serial of the task `L` is running, or 0 when `L` is not one.
 	[[nodiscard]] std::uint64_t task_of(lua_State* L) const noexcept;
 	// Whether `L` is a running task: what a wait asks before it yields.
@@ -226,6 +231,7 @@ private:
 	// `lesh.async`'s origins, one per call site, found by file and line.
 	std::vector<std::unique_ptr<task_origin>> _async_origins;
 	jobs* _jobs = nullptr;
+	reactors* _reactors = nullptr;
 	std::uint64_t _next_serial = 0;
 	std::size_t _dormant = 0;
 	std::size_t _waiting = 0;

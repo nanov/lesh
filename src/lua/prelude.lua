@@ -906,6 +906,51 @@ local function job(argv, opts)
 	return h, err
 end
 
+-- --- lesh.reactor (#261) ------------------------------------------------------------
+--
+-- A Lua function behind `lesh_reactor_register`, on the reactor's own fiber
+-- and Lua thread (reactors.cpp). The event names are the ABI's mask bits.
+
+local reactor_events = { buffer_changed = 1, cursor_moved = 2, selection_changed = 4 }
+local reactor_event_names = sorted_keys(reactor_events)
+local reactor_fields = { name = true, events = true, run = true }
+local reactor_field_names = sorted_keys(reactor_fields)
+
+local function reactor(spec)
+	if type(spec) ~= "table" then
+		error("lesh.reactor: expects a table { name, events, run }, not " .. type(spec), 2)
+	end
+	local name, events, run = spec.name, spec.events, spec.run
+	if type(name) ~= "string" or find(name, "^[a-z][a-z0-9_]*$") == nil then
+		error("lesh.reactor: name must be snake_case, not " .. tostring(name), 2)
+	end
+	if type(run) ~= "function" then
+		error("lesh.reactor: " .. name .. ": run must be a function, not " .. type(run), 2)
+	end
+	if type(events) ~= "table" or #events == 0 then
+		error("lesh.reactor: " .. name .. ": events must be a non-empty list of event names", 2)
+	end
+	local mask, seen = 0, {}
+	for i = 1, #events do
+		local bit = reactor_events[events[i]]
+		if bit == nil then
+			local near = closest(tostring(events[i]), reactor_event_names)
+			error("lesh.reactor: " .. name .. ": unknown event '" .. tostring(events[i]) .. "'"
+				.. hint(near), 2)
+		end
+		if not seen[bit] then
+			seen[bit], mask = true, mask + bit
+		end
+	end
+	local file, line = caller(1)
+	for k in next, spec do
+		if not reactor_fields[k] then
+			unknown(file, line, "lesh.reactor field", k, reactor_field_names)
+		end
+	end
+	return api.reactor_register(name, mask, run, file, line)
+end
+
 -- --- lesh.builtin (#260) ------------------------------------------------------------
 
 local function builtin(name, fn)
@@ -1556,5 +1601,5 @@ return {
 	api = api, opt = opt, var = var, env = env, alias = alias,
 	keys = keys, actions = actions, keymaps = keymaps, keymap = keymap, action = action,
 	theme = theme, run = run, on = on, builtin = builtin, styles = styles, prompt = prompt,
-	timer = timer, sleep = api.sleep, async = api.async, job = job,
+	timer = timer, sleep = api.sleep, async = api.async, job = job, reactor = reactor,
 }

@@ -6,6 +6,7 @@
 #include "lua/run.h"
 #include "lua/timers.h"
 #include "lua/jobs.h"
+#include "lua/reactors.h"
 #include "runtime/abi.h"
 
 #include <optional>
@@ -652,6 +653,8 @@ int api_run(lua_State* L) {
 	if (callbacks_of(L).in_module())
 		luaL_error(L, "lesh.run is not available in a prompt module: it must not fork or wait");
 	key_bindings& kb = bindings_of(L);
+	if (kb.in_reactor(L))
+		luaL_error(L, "lesh.run is not available in a reactor: it must not fork or wait");
 	run_spec* spec = nullptr;
 	if (kb.suspend(L, spec)) {
 		read_run_spec(L, *spec);
@@ -751,7 +754,19 @@ int api_job(lua_State* L) {
 		luaL_error(L, "lesh.api.job: argv must be a list, not %s", luaL_typename(L, 1));
 	if (callbacks_of(L).in_module())
 		luaL_error(L, "lesh.job is not available in a prompt module: it must not fork");
+	if (bindings_of(L).in_reactor(L))
+		luaL_error(L, "lesh.job is not available in a reactor: it must not fork");
 	return static_cast<jobs*>(lua_touserdata(L, lua_upvalueindex(6)))->start(L);
+}
+
+// `reactor_register(name, mask, fn, file, line) -> true` or `nil, err` (#261).
+int api_reactor_register(lua_State* L) {
+	if (bindings_of(L).lua_reactors() == nullptr) {
+		lua_pushnil(L);
+		lua_pushliteral(L, "no line editor");
+		return 2;
+	}
+	return bindings_of(L).lua_reactors()->add(L);
 }
 
 // --- hooks, builtins and prompt modules (#260) ----------------------------------
@@ -1146,6 +1161,7 @@ constexpr luaL_Reg kVerbs[] = {
 	{"sleep", api_sleep},
 	{"async", api_async},
 	{"job", api_job},
+	{"reactor_register", api_reactor_register},
 	{"option_get", api_option_get}, {"option_set", api_option_set},
 	{"option_name", api_option_name}, {"var_get", api_var_get},
 	{"var_set", api_var_set},         {"env_get", api_env_get},

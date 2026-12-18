@@ -43,6 +43,7 @@ class callbacks;
 class key_bindings;
 class timers;
 class jobs;
+class reactors;
 struct prompt_abi;
 
 class runtime {
@@ -120,6 +121,7 @@ private:
 	std::unique_ptr<callbacks> _callbacks;
 	std::unique_ptr<timers> _timers;
 	std::unique_ptr<jobs> _jobs;
+	std::unique_ptr<reactors> _reactors;
 	std::string _last_error;
 	bool _report = true;
 };
