@@ -294,3 +294,110 @@ TEST_F(ExecutorSpawnEquivalence, InteractiveDefaultsDoNotReachTheCommand) {
 	              .out,
 	          "143\n131\n130\nsurvived\n0\n");
 }
+
+// --- #291: a `$( )` of one simple external command spawns it, no subshell ---
+
+TEST_F(ExecutorSpawnLane, ACaptureOfOneExternalCommandSpawnsIt) {
+	// Counted HERE only when the shell spawned it: the forked subshell's own
+	// spawns happen in a copy of the executor this test cannot see.
+	EXPECT_EQ(spawned("x=$(/usr/bin/true)"), 1u);
+	EXPECT_EQ(last_status, 0);
+	EXPECT_EQ(spawned("x=$(/bin/sh -c 'exit 3')"), 1u);
+	EXPECT_EQ(last_status, 3);
+	EXPECT_EQ(spawned("y=a; x=$(/bin/echo \"$y\" ${y} $1 $? 2>&1 </dev/null)"), 1u);
+	std::string_view x;
+	ASSERT_TRUE(state.lookup("x", x));
+	EXPECT_EQ(x, "a a 0");
+	EXPECT_EQ(spawned("x=$(LC_ALL=C /usr/bin/true)"), 1u);
+}
+
+TEST_F(ExecutorSpawnLane, ACaptureThatFailsBeforeRunningReportsTheSubshellsStatus) {
+	const int before = lowest_free_fd();
+	EXPECT_EQ(spawned("x=$(no_such_command_291 2>/dev/null)"), 1u);
+	EXPECT_EQ(last_status, 127);
+	EXPECT_EQ(spawned("x=$(/usr/bin/true 2>/dev/null </no/such/file)"), 1u);
+	EXPECT_EQ(last_status, 2);
+	EXPECT_EQ(lowest_free_fd(), before);
+}
+
+TEST_F(ExecutorSpawnLane, ACaptureTheSubshellCouldBeToldApartFromForks) {
+	// Two commands, a pipeline, a negation, a compound command, an async list.
+	EXPECT_EQ(spawned("x=$(/usr/bin/true; /usr/bin/true)"), 0u);
+	EXPECT_EQ(spawned("x=$(/usr/bin/true | /usr/bin/true)"), 0u);
+	EXPECT_EQ(spawned("x=$(! /usr/bin/true)"), 0u);
+	EXPECT_EQ(spawned("x=$({ /usr/bin/true; })"), 0u);
+	EXPECT_EQ(spawned("x=$(/usr/bin/true &)"), 0u);
+	// Expansions with an effect, or with a value that is the subshell's own.
+	EXPECT_EQ(spawned("x=$(/bin/echo ${y=1})"), 0u);
+	std::string_view y;
+	EXPECT_FALSE(state.lookup("y", y));
+	EXPECT_EQ(spawned("x=$(/bin/echo $(/usr/bin/true))"), 0u);
+	EXPECT_EQ(spawned("x=$(/bin/echo `/usr/bin/true`)"), 0u);
+	EXPECT_EQ(spawned("x=$(/bin/echo $((1+1)))"), 0u);
+	EXPECT_EQ(spawned("x=$(/bin/echo ${#HOME})"), 0u);
+	EXPECT_EQ(spawned("x=$(/bin/echo $LINENO)"), 0u);
+	EXPECT_EQ(spawned("set -u; x=$(/bin/echo $HOME); set +u"), 0u);
+	// A function, a here-document, `set -x`, an unsuitable redirection, a
+	// readonly prefix, and a body that names no command.
+	EXPECT_EQ(spawned("f() { /usr/bin/true; }; x=$(f)"), 0u);
+	EXPECT_EQ(spawned("x=$(/bin/cat <<EOF\nh\nEOF\n)"), 0u);
+	EXPECT_EQ(spawned("set -x; x=$(/usr/bin/true) 2>/dev/null; set +x"), 0u);
+	EXPECT_EQ(spawned("x=$(/usr/bin/true >&1)"), 0u);
+	EXPECT_EQ(spawned("readonly r=1; x=$(r=2 /usr/bin/true 2>/dev/null)"), 0u);
+	EXPECT_EQ(spawned("x=$(z=1)"), 0u);
+	state.set_spawns_without_fork(false);
+	EXPECT_EQ(spawned("x=$(/usr/bin/true)"), 0u);
+}
+
+TEST_F(ExecutorSpawnLane, ACapturedCommandIsNotRememberedInTheHashTable) {
+	EXPECT_EQ(spawned("hash -r; x=$(ls /)"), 1u);
+	EXPECT_TRUE(state.commands().empty(state.search_path()));
+}
+
+TEST_F(ExecutorSpawnEquivalence, CaptureOfOneCommand) {
+	EXPECT_EQ(run("x=$(/usr/bin/printf 'a\\n\\n\\n'); echo \"[$x] $?\"\n"
+	              "x=$(no_such_command_291); echo \"[$x] $?\"\n"
+	              "x=$(/bin/sh -c 'kill -TERM $$'); echo $?\n"
+	              "x=$(/bin/echo hi >&2); echo \"[$x]\"\n"
+	              "x=$(/bin/cat </no/such); echo \"[$x] $?\"\n"
+	              "x=$(/bin/echo a 2>&1 1>&2); echo \"[$x]\"\n"
+	              "x=$(/bin/echo f >f); echo \"[$x] $(/bin/cat f)\"\n"
+	              "readonly R=1; x=$(R=2 /bin/echo r); echo \"[$x] $?\"\n")
+	              .out,
+	          "[a] 0\nscript.sh:1:1: no_such_command_291: not found\n[] 127\n143\nhi\n[]\n"
+	          "script.sh:1:1: /no/such: No such file or directory\n[] 2\n[a]\n[] f\n"
+	          "script.sh:1:1: R: is read only\n[] 2\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, CaptureLargerThanThePipeAndClosedEarly) {
+	EXPECT_EQ(run("x=$(/usr/bin/head -c 300000 /dev/zero | /usr/bin/tr '\\0' a); echo ${#x}\n"
+	              "x=$(/usr/bin/head -c 300000 /dev/random); echo $?\n"
+	              "x=$(/bin/sh -c 'echo a; exec 1>&-; echo late >&2'); echo \"[$x] $?\"\n")
+	              .out,
+	          "300000\n0\nlate\n[a] 0\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, CaptureSignalsFollowTheSubshellsTraps) {
+	// A handler is the subshell's to reset and exec's to drop; an ignore stays.
+	EXPECT_EQ(run("trap 'echo T' TERM; x=$(/bin/sh -c 'kill -TERM $$; echo s'); echo \"[$x] $?\"\n"
+	              "trap '' TERM; x=$(/bin/sh -c 'kill -TERM $$; echo s'); echo \"[$x] $?\"\n"
+	              "x=$(/bin/sh -c 'kill -PIPE $$; echo s'); echo \"[$x] $?\"\n"
+	              "trap '' PIPE; x=$(/bin/sh -c 'kill -PIPE $$; echo s'); echo \"[$x] $?\"\n")
+	              .out,
+	          "[] 143\n[s] 0\n[] 141\n[s] 0\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, CaptureInAnInteractiveShell) {
+	EXPECT_EQ(run("x=$(/bin/sh -c 'kill -INT $$'); echo $?\n"
+	              "x=$(/bin/sh -c 'kill -QUIT $$'); echo $?\n"
+	              "x=$(/bin/echo in); echo \"[$x]\"\n",
+	              "", "-i")
+	              .out,
+	          "130\n131\n[in]\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, CaptureReadsTheShellsStdin) {
+	std::ofstream{scratch.file("input")} << "line1\n";
+	EXPECT_EQ(run("x=$(/bin/cat <input); echo \"[$x]\"\nexec <input; x=$(/bin/cat); echo \"[$x]\"\n").out,
+	          "[line1]\n[line1]\n");
+}

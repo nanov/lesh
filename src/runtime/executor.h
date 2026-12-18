@@ -198,6 +198,10 @@ private:
 		// must be the one that cannot steal the tty from the editor: a background
 		// job, a command substitution and a helper child all leave it alone.
 		bool foreground = false;
+		// Whether the child stays in the SHELL's process group rather than
+		// joining `group`: a `$( )`'s command spawned by the shell itself (#291),
+		// which the forked substitution kept in the group it inherited (#237).
+		bool in_shells_group = false;
 	};
 
 	// A variable's value before an assignment prefix overwrote it, so the command
@@ -527,6 +531,10 @@ private:
 	// spawn attributes cannot, or a thing this process must not do itself.
 	[[nodiscard]] bool spawn_lane_fits(const spawn_context& ctx, const syntax::tree& t,
 	                                   syntax::node_index command) const;
+	// The half of `spawn_lane_fits` about the command's own redirections: each
+	// one is a thing this process may do around a spawn and put back after.
+	[[nodiscard]] bool redirections_fit_spawn(const syntax::tree& t,
+	                                          syntax::node_index command) const;
 
 	// THE CHILD'S OWN HANDOFF, and the one place in the runtime that is allowed to
 	// touch the terminal from a process that is not the shell (#158 decisions 1
@@ -742,6 +750,19 @@ private:
 	// bool could not say.
 	[[nodiscard]] substitution_result capture(std::string_view code,
 	                                          arena_array<char>& out);
+
+	// A `$( )` body run WITHOUT the subshell's fork (#291), when the subshell
+	// could not have been told apart: one simple command whose expansions leave
+	// nothing behind. True when it ran here, `$?` and the substitution count
+	// set; false, having done nothing observable, when the body forks.
+	[[nodiscard]] bool capture_without_fork(const syntax::tree& inner, arena_array<char>& out);
+	// The external command's half: spawned with the capture pipe as its fd 1.
+	[[nodiscard]] bool capture_by_spawn(arena_array<char*>& argv,
+	                                    const arena_array<std::string_view>& assignments,
+	                                    arena_blocks& blocks, const syntax::tree& inner,
+	                                    syntax::node_index command, arena_array<char>& out);
+	// Reads a capture pipe to its end, into `out`.
+	void drain_capture(int fd, arena_array<char>& out);
 
 	// Adapts this executor to the expander's port. A member rather than a global,
 	// so nesting works: `$(a $(b) c)` needs the inner capture to reach the same
