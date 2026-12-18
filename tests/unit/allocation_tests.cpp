@@ -24,6 +24,7 @@
 #include "leshper/state.h"
 #include "runtime/abi.h"
 #include "runtime/expander.h"
+#include "runtime/glob.h"
 #include "runtime/shell_state.h"
 #include "substrate/log.h"
 #include "syntax/parser.h"
@@ -33,6 +34,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <dirent.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -2446,6 +2448,86 @@ TEST_F(AllocationTest, PrintfMinusVCostsOnlyWhatTheVariableStores) {
 	std::string_view value;
 	ASSERT_TRUE(state.lookup("v", value));
 	EXPECT_EQ(value.size(), 46u);
+}
+
+// --- #292: pathname expansion builds its results in the arena ------------------
+//
+// THE BASELINE IS LIBC'S OWN DIRECTORY STREAM. opendir allocates its DIR and its
+// read buffer, and nothing lesh does can avoid that; everything else a glob
+// spends - the matches, their `dir + name` pathnames, the lists between
+// components - has to come out of the arena. So a warm glob costs what a bare
+// opendir/readdir/closedir over the same directories costs, and that does not
+// grow with the number of entries: the same for ten as for a thousand.
+
+namespace {
+
+// Mallocs for one warm expansion of `pattern`, in a pool big enough to hold it,
+// and the arena's own heap fallbacks during it - which must be none.
+std::pair<size_t, size_t> warm_glob_mallocs(const std::string& pattern, size_t& matched) {
+	buffer_pool big{1 << 20};
+	char* const mark = big.at();
+	const auto once = [&] {
+		arena_blocks blocks{big};
+		arena_array<std::string_view> out{big, 0};
+		std::ignore = runtime::expand_pathnames(blocks, pattern, out);
+		matched = out.size();
+	};
+	once();
+	big.reset(mark);
+	metrics::allocations().reset();
+	const size_t counted = mallocs_during(once);
+	return {counted, metrics::allocations().heap_allocations};
+}
+
+// Mallocs for reading `dirs` with nothing but libc's directory stream.
+size_t bare_directory_reads(const std::vector<std::string>& dirs) {
+	size_t entries = 0;
+	const auto read_all = [&] {
+		for (const std::string& dir : dirs) {
+			DIR* handle = ::opendir(dir.c_str());
+			if (handle == nullptr)
+				continue;
+			while (::readdir(handle) != nullptr)
+				++entries;
+			::closedir(handle);
+		}
+	};
+	read_all();
+	return mallocs_during(read_all);
+}
+
+} // namespace
+
+TEST_F(AllocationTest, AWarmGlobCostsWhatOpendirCostsWhateverTheDirectoryHolds) {
+	size_t costs[2][2] = {};
+	size_t index = 0;
+	for (const int n : {10, 1000}) {
+		const lesh::testing::temp_path scratch;
+		const std::string sub = scratch.file("sub");
+		std::filesystem::create_directories(sub);
+		for (int i = 0; i < n; ++i)
+			std::ofstream{sub + "/file-" + std::to_string(i)};
+
+		// One wildcard component under literal ones, then two wildcard
+		// components - the second passes through the walk's own lists.
+		size_t matched = 0;
+		const auto [flat, flat_heap] = warm_glob_mallocs(sub + "/f*", matched);
+		EXPECT_EQ(matched, static_cast<size_t>(n));
+		EXPECT_EQ(flat_heap, 0u) << "a glob over " << n << " entries overflowed the arena";
+		const auto [deep, deep_heap] = warm_glob_mallocs(scratch.dir() + "/s*/f*", matched);
+		EXPECT_EQ(matched, static_cast<size_t>(n));
+		EXPECT_EQ(deep_heap, 0u) << "a glob over " << n << " entries overflowed the arena";
+
+		EXPECT_LE(flat, bare_directory_reads({sub}))
+			<< "a glob over " << n << " entries reached the heap beyond opendir's own";
+		EXPECT_LE(deep, bare_directory_reads({scratch.dir(), sub}))
+			<< "a two-component glob over " << n << " entries reached the heap beyond opendir's own";
+		costs[index][0] = flat;
+		costs[index][1] = deep;
+		++index;
+	}
+	EXPECT_EQ(costs[0][0], costs[1][0]) << "a glob's heap cost grew with the directory";
+	EXPECT_EQ(costs[0][1], costs[1][1]) << "a two-component glob's heap cost grew with the directory";
 }
 
 #endif
