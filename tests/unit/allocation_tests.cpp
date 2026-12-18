@@ -2365,6 +2365,17 @@ TEST_F(AllocationTest, AWarmPrintfCostsNoMoreThanAWarmEcho) {
 	EXPECT_LE(formatted, echo) << "a warm conversion reached the heap";
 }
 
+// #294: `print` decodes its escapes straight to standard output, so a warm one
+// costs what a warm `echo` does - escapes, -l and -N included.
+TEST_F(AllocationTest, AWarmPrintCostsNoMoreThanAWarmEcho) {
+	runtime::shell_state state;
+	const size_t echo = warm_run_mallocs(state, pool, "echo x");
+	const size_t printed = warm_run_mallocs(state, pool, "print x");
+	EXPECT_LE(printed, echo) << "print reached the heap where echo does not";
+	const size_t decoded = warm_run_mallocs(state, pool, "print -lN 'a\\tb\\x41\\u00e9' c");
+	EXPECT_LE(decoded, echo) << "a warm escape reached the heap";
+}
+
 TEST_F(AllocationTest, PrintfMinusVCostsOnlyWhatTheVariableStores) {
 	// The value is past any inline buffer, so storing it costs one allocation the
 	// first time; a warm re-assignment of the same length reuses the storage, so
