@@ -981,6 +981,13 @@ constexpr auto kDeclaration = args::spec<declaration_opts>(
 
 builtin_result run_declaration(shell_state& state, char** argv, bool make_readonly) {
 	const std::string_view keyword{argv[0]};
+	// zsh's `readonly` is `typeset -r` (owner, 2026-12-18): local in a function,
+	// listed as `typeset -r`, and no failure of it exits a script.
+	if (make_readonly && state.opts().zsh) {
+		builtin_result r = builtin_typeset(state, argv);
+		r.failure = failure_kind::operational;
+		return r;
+	}
 	// `--` ends the options: readonly-p.tst's 'separator preceding operand' is
 	// `readonly -- a=foo`, which without it assigned to a name of `--`. The table
 	// answers that once, for every utility, rather than once per loop.
@@ -1017,6 +1024,9 @@ builtin_result run_declaration(shell_state& state, char** argv, bool make_readon
 				// shell - the dispatch applies that, not this. readonly-p.tst and
 				// export-p.tst each have a case that requires exactly it.
 				shell_state::report_readonly(keyword, name);
+				// zsh: status 1, and the script carries on.
+				if (state.opts().zsh)
+					return {1, control_flow::normal, 1, failure_kind::operational};
 				return {2};
 			}
 		} else if (!make_readonly) {
@@ -1145,6 +1155,9 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 			status = 2;
 		}
 	}
+	// zsh: a readonly operand is status 1, and the script carries on.
+	if (status != 0 && state.opts().zsh)
+		return {1, control_flow::normal, 1, failure_kind::operational};
 	return {status};
 }
 

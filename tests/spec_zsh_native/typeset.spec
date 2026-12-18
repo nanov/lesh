@@ -141,3 +141,48 @@ touch zz1; setopt NO_GLOB; echo zz*; unsetopt no_glob; echo zz*; unsetopt GLOB; 
 
 --- an unknown option fails
 setopt nosuchoption 2>/dev/null; echo $?
+
+# zsh's options lesh does not implement are recorded and inert (#285
+# follow-up): accepted, remembered and listed by `setopt`, read by nothing.
+--- setopt records a zsh option lesh does not implement
+setopt cbases typesetsilent POSIX_BUILTINS nonomatch; setopt | grep -e cbases -e typesetsilent -e posixbuiltins -e nomatch; unsetopt cbases; setopt | grep -c cbases
+
+--- a recorded option turns off like any other
+unsetopt kshoptionprint; echo $?; setopt no_kshoptionprint; echo $?; setopt | grep -c kshoptionprint
+
+# --- readonly (#285 follow-up) ------------------------------------------------
+#
+# Inside an `eval`, because zsh abandons the rest of a script after a refused
+# assignment and lesh, by the owner's decision, carries on: the eval is where
+# the two agree, on the words, the place and the status.
+
+--- a readonly assignment is zsh's diagnostic and status 1
+readonly r=1; eval 'r=2' 2>&1; echo $? $r
+
+--- every way of assigning a readonly is refused alike
+readonly r=1; for c in 'r=2' 'r=2 true' 'export r=2' 'readonly r=2' 'typeset r=2' 'typeset -g r=2' 'unset r' 'r+=x' 'r=(a b)' 'for r in a; do :; done'; do eval "$c" 2>&1; echo $?; done; echo $r
+
+--- the line is counted in the eval
+readonly r=1; eval 'echo a
+r=2' 2>&1
+
+--- a function's lines are counted from its definition
+readonly r=1; f() {
+  :
+  r=2
+}; eval f 2>&1; echo $?
+
+--- a dot script names itself
+printf 'echo in\nr=2\n' > ro.dot; readonly r=1; eval '. ./ro.dot' 2>&1; echo done
+
+--- readonly in a function is local
+g=1; f() { readonly g=2 l=3; echo $g $l; }; f; echo $g ${l-unset}; g=4; echo $g
+
+--- readonly -p prints typeset -r
+readonly foo=bar novalue; a=(x y); readonly a; readonly -p; f() { readonly l=1; readonly -p; }; f
+
+--- readonly lists the readonly names only
+x=1; readonly foo=bar; readonly | grep -e '^x=' -e '^foo='
+
+--- typeset reports in zsh's place
+f() { typeset -p nosuch; }; eval f 2>&1; echo $?

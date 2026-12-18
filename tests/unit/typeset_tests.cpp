@@ -361,3 +361,68 @@ TEST_F(ExecutorTypeset, AFunctionNamedLocalGetsTheNamesAndNoStaleOperands) {
 TEST_F(ExecutorTypeset, OnlyTheDeclarationBuiltinsTakeAList) {
 	EXPECT_EQ(run("echo f=(a b) 2>/dev/null"), 2);
 }
+
+// --- under `set -o zsh`: readonly, and the options lesh records (#285 follow-up)
+
+TEST_F(ExecutorTypeset, ZshReadonlyAssignmentIsStatusOneAndCarriesOn) {
+	state.opts().zsh = true;
+	EXPECT_EQ(capture("readonly r=1; r=2 2>/dev/null; echo $? $r; r=3 true 2>/dev/null; echo $?; "
+	                  "export r=4 2>/dev/null; echo $?; unset r 2>/dev/null; echo $?; "
+	                  "for r in a; do echo body; done 2>/dev/null; echo $? $r"),
+	          "1 1\n1\n1\n1\n1 1\n");
+}
+
+TEST_F(ExecutorTypeset, ZshReadonlyAssignmentIsWordedAsZshWordsIt) {
+	state.opts().zsh = true;
+	EXPECT_EQ(capture("readonly r=1; eval 'echo; r=2'; typeset r=3; "
+	                  "f() {\n  :\n  r=4\n}; f",
+	                  "2"),
+	          "(eval):1: read-only variable: r\n"
+	          "lesh:1: read-only variable: r\n"
+	          "f:2: read-only variable: r\n");
+}
+
+TEST_F(ExecutorTypeset, PosixReadonlyAssignmentStillExitsWithDashsWords) {
+	ASSERT_FALSE(state.opts().zsh);
+	EXPECT_EQ(capture("readonly r=1; r=2; echo not reached"), "");
+	EXPECT_NE(capture("readonly r=1; r=2", "2").find("r: is read only"), std::string::npos);
+	EXPECT_EQ(run("readonly q=1; q=2; echo not reached"), 2);
+}
+
+TEST_F(ExecutorTypeset, ZshReadonlyInAFunctionIsLocal) {
+	state.opts().zsh = true;
+	EXPECT_EQ(capture("g=1; f() { readonly g=2 l=3; echo $g $l; }; f; echo $g ${l-unset}; g=4; "
+	                  "echo $g"),
+	          "2 3\n1 unset\n4\n");
+}
+
+TEST_F(ExecutorTypeset, ZshReadonlyListsAsTypesetDashR) {
+	state.opts().zsh = true;
+	EXPECT_EQ(capture("x=1; readonly foo=bar novalue; a=(x y); readonly a; readonly -p; readonly"),
+	          "typeset -ar a=( x y )\ntypeset -r foo=bar\ntypeset -r novalue=''\n"
+	          "a=( x y )\nfoo=bar\nnovalue=''\n");
+	EXPECT_EQ(capture("readonly g=1; f() { readonly l=1; readonly -p; }; f"),
+	          "typeset -g -ar a=( x y )\ntypeset -g -r foo=bar\ntypeset -g -r g=1\n"
+	          "typeset -r l=1\ntypeset -g -r novalue=''\n");
+}
+
+TEST_F(ExecutorTypeset, PosixReadonlyIsGlobalAndListsAsReadonly) {
+	EXPECT_EQ(capture("f() { readonly l=1; }; f; echo $l; readonly -p"), "1\nreadonly l='1'\n");
+}
+
+TEST_F(ExecutorTypeset, SetoptRecordsTheZshOptionsLeshDoesNotImplement) {
+	EXPECT_EQ(run("setopt cbases TYPESET_SILENT posix_builtins nonomatch"), 0);
+	EXPECT_EQ(capture("setopt"),
+	          "autosuggest\ncbases\nhighlight\nnonomatch\nposixbuiltins\ntypesetsilent\n");
+	// Not shown by `set -o`, which lists the options lesh implements.
+	EXPECT_EQ(capture("set -o").find("cbases"), std::string::npos);
+	EXPECT_EQ(run("unsetopt cbases; setopt nomatch notypesetsilent"), 0);
+	EXPECT_EQ(capture("setopt"), "autosuggest\nhighlight\nposixbuiltins\n");
+	// An option lesh implements keeps its real behaviour.
+	EXPECT_EQ(run("setopt noglob"), 0);
+	EXPECT_TRUE(state.opts().no_glob);
+	EXPECT_EQ(capture("setopt"), "autosuggest\nnoglob\nhighlight\nposixbuiltins\n");
+	// A name zsh does not have is still refused, and `set -o` has no recorded one.
+	EXPECT_EQ(run("setopt nosuchoption 2>/dev/null"), 1);
+	EXPECT_NE(run("set -o cbases 2>/dev/null"), 0);
+}

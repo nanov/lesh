@@ -76,8 +76,45 @@ reads no `base#n`). Each reports and returns 2.
   being local in a function, no splitting of unquoted scalars under `set -o
   zsh`, parameter flags (`(P)`, `(t)`, `(k)`), Maps, floats, tied parameters
   and anonymous functions.
-- `readonly` and `export` stay POSIX's: global, and `readonly -p` in POSIX's
-  form. zsh makes `readonly` a local `typeset -r` in a function.
-- zsh options lesh has no model for (`typesetsilent`, `cbases`,
-  `posixbuiltins`) are unknown to `setopt`, not accepted and ignored.
+- `export` stays POSIX's. `readonly` does too, except under `set -o zsh`; see
+  the follow-up below.
 - `typeset -m` lists matches sorted by name; zsh lists them in its hash order.
+
+## Follow-up: the owner's three decisions (2026-12-18)
+
+All three apply under `set -o zsh` only. Without it, a refused readonly
+assignment still prints dash's `r: is read only` and exits a script, and
+`readonly` is still global and listed as `readonly r='1'`.
+
+**A readonly assignment is zsh's message, status 1, and the script carries
+on.** Every refusal reports through `report_readonly`, which under `set -o zsh`
+prints `<where>: read-only variable: r` whichever builtin refused. `<where>` is
+zsh's `scriptname` and line: `(eval):3:` in an eval, `f:2:` in a function (the
+line counted from the definition, and left out when it is 0), the dot script's
+path in a dot script, `$0` otherwise. The executor keeps that frame beside the
+command origin and puts the caller's back when a call, an eval or a dot script
+ends. `assignment_error` returns 1 instead of exiting when the refusal was a
+readonly one; `export`, `unset` and `readonly` return 1 and are not fatal.
+`zsh -f` itself abandons the rest of the script; carrying on is the owner's
+choice, and the spec cases test inside an `eval`, where the two shells agree.
+`typeset`'s own diagnostics take the same prefix with the builtin named,
+`(eval):local:1: a[2]: can't create local array elements`.
+
+**`readonly` is `typeset -r`.** In a function it makes a local. With no operand
+it lists the readonly names as `name=value`, and `readonly -p` prints
+`typeset -r foo=bar`, `typeset -g -r` for a global seen from a function, and
+`export -r` for an exported scalar.
+
+**zsh options lesh does not implement are recorded and inert.** `setopt`
+holds a table of the 185 names zsh 5.9's `set -o` lists, with each one's
+default. A name lesh's own option table answers to keeps its real behaviour;
+any other is accepted, kept as one bit (set when it is away from zsh's
+default) and listed by `setopt` with no operand as zsh lists it, `cbases` or
+`nonomatch`. Nothing reads them: they are no-ops until each is implemented.
+`set -o` does not show them and `set -o cbases` is still an error. zsh's
+alternative spellings (`dotglob`, `braceexpand`) are not in the table, and
+neither are the refusals zsh gives for `setopt interactive` and the other
+state options.
+
+B02typeset goes from 21/79 to 28/79 and D04parameter from 16/226 to 21/226.
+The 1e6-assignment loop retires 0.1% more instructions in the same cycles.

@@ -56,6 +56,9 @@ thread_local const char* t_refusal = nullptr;
 // A refusal that names the value (#262), worded into storage that outlives the
 // call so `report_readonly` can print it.
 thread_local std::string t_refusal_text;
+// Whether the last report_readonly was for a readonly variable, for the
+// executor's assignment error to ask (take_readonly_report).
+thread_local bool t_readonly_reported = false;
 
 // A count: decimal digits and nothing else. False for empty, a sign, or more
 // than fits.
@@ -854,7 +857,15 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 	// along from the refusal rather than through sixteen call sites that would
 	// each have to learn a second reason.
 	const char* const why = t_refusal != nullptr ? t_refusal : "is read only";
+	t_readonly_reported = t_refusal == nullptr;
 	t_refusal = nullptr;
+	// zsh's words in zsh's place (#285 follow-up): `(eval):3: read-only
+	// variable: r`, whichever builtin refused, and for a plain assignment too.
+	if (t_readonly_reported && g_diagnostic_state != nullptr &&
+	    g_diagnostic_state->opts().zsh) {
+		report_zsh({}, "read-only variable: %.*s", static_cast<int>(name.size()), name.data());
+		return;
+	}
 	if (who.empty()) {
 		report("%.*s: %s", static_cast<int>(name.size()), name.data(), why);
 		return;
@@ -862,6 +873,12 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 	report("%.*s: %.*s: %s",
 	       static_cast<int>(who.size()), who.data(),
 	       static_cast<int>(name.size()), name.data(), why);
+}
+
+bool shell_state::take_readonly_report() noexcept {
+	const bool reported = t_readonly_reported;
+	t_readonly_reported = false;
+	return reported;
 }
 
 std::vector<shell_state::variable_row> shell_state::variables() const {

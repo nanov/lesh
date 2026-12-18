@@ -409,7 +409,15 @@ public:
 	// empty for a plain assignment; dash prints `export: a: is read only` for the
 	// first and `a: is read only` for the second, and one function means the six
 	// call sites cannot word it six ways.
+	//
+	// Under `set -o zsh` the wording is zsh's, `(eval):3: read-only variable: r`,
+	// for every `who`: zsh names no builtin in it (#285 follow-up).
 	static void report_readonly(std::string_view who, std::string_view name);
+	// Whether the last report_readonly was a readonly refusal, cleared by asking.
+	// The executor's assignment error asks it: under `set -o zsh` a readonly
+	// refusal is status 1 and the script carries on, any other refusal keeps
+	// POSIX's fate.
+	[[nodiscard]] static bool take_readonly_report() noexcept;
 
 	// Every variable, sorted by name, for the listing forms of `export` and
 	// `readonly`. Sorted because the map is unordered and POSIX leaves the order
@@ -603,6 +611,19 @@ public:
 	// it. Empty means `$0`, which is what an `eval` and a trap body want - neither
 	// is a file.
 	void set_origin_file(std::string_view file) noexcept { _origin_file = file; }
+
+	// WHAT ZSH CALLS THE PLACE A DIAGNOSTIC COMES FROM, its `scriptname`: a
+	// function's name inside a call, `(eval)` inside an `eval`, and the file
+	// (origin_file) otherwise. `line_base` is subtracted from the line, because
+	// zsh counts a function's lines from its definition. Only a diagnostic
+	// worded as zsh's reads it (write_zsh_prefix); the executor sets it around
+	// a call, an `eval` and a dot script and puts the caller's back.
+	struct zsh_frame {
+		std::string_view name; // empty: origin_file()
+		uint32_t line_base = 0;
+	};
+	[[nodiscard]] zsh_frame zsh_frame_now() const noexcept { return _zsh_frame; }
+	void set_zsh_frame(zsh_frame frame) noexcept { _zsh_frame = frame; }
 	[[nodiscard]] std::string_view origin_file() const noexcept {
 		return _origin_file.empty() ? std::string_view{_script_name} : _origin_file;
 	}
@@ -790,6 +811,23 @@ public:
 	[[nodiscard]] bool set_option(std::string_view name, bool enable, origin where);
 	[[nodiscard]] options& opts() noexcept { return _options; }
 	[[nodiscard]] const options& opts() const noexcept { return _options; }
+
+	// zsh's options lesh does not implement, RECORDED AND INERT (#285
+	// follow-up, owner 2026-12-18): `setopt cbases` is accepted and remembered,
+	// `setopt` lists it, and nothing reads it. `set -o` does not show them. One
+	// bit per row of setopt's table of zsh 5.9's names (builtin_typeset.cpp),
+	// set when the option is NOT at zsh's default, so a new shell is all zeros.
+	static constexpr size_t kRecordedOptionWords = 3;
+	[[nodiscard]] bool recorded_option_flipped(size_t row) const noexcept {
+		return (_recorded_options[row / 64] >> (row % 64) & 1U) != 0;
+	}
+	void set_recorded_option_flipped(size_t row, bool flipped) noexcept {
+		const uint64_t bit = uint64_t{1} << (row % 64);
+		if (flipped)
+			_recorded_options[row / 64] |= bit;
+		else
+			_recorded_options[row / 64] &= ~bit;
+	}
 
 	// --- aliases --------------------------------------------------------------
 	//
@@ -1529,6 +1567,11 @@ private:
 	// the line editor's names.
 	[[nodiscard]] bool accepts_write(std::string_view name) const;
 	void mark_assigned_exported(std::string_view name);
+
+	// Last, so the hot members above keep their offsets. See zsh_frame and
+	// recorded_option_flipped.
+	zsh_frame _zsh_frame;
+	std::array<uint64_t, kRecordedOptionWords> _recorded_options{};
 };
 
 } // namespace lesh::runtime
