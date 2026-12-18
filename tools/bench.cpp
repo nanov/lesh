@@ -411,6 +411,12 @@ void bench_repaint() {
 			{"one line", "echo one two | grep -n three >o"},
 			{"soft-wrapped, 4 rows", std::string(300, 'x')},
 			{"three lines", "for f in *\ndo echo \"$f\"\ndone"},
+			// The fair comparison for the soft wrap (#301): its 300 characters
+			// on four hard lines, and a quarter of them on one.
+			{"four hard lines, 300 chars", std::string(75, 'x') + '\n' + std::string(75, 'x')
+			                                    + '\n' + std::string(75, 'x') + '\n'
+			                                    + std::string(75, 'x')},
+			{"one line, 75 chars", std::string(75, 'x')},
 		};
 		for (const auto& shape : shapes) {
 			driven_loop driver;
