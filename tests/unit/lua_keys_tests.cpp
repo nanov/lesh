@@ -517,14 +517,19 @@ TEST_F(LuaRun, ATimeoutTerminatesTheProgram) {
 TEST_F(LuaRun, ATimeoutEndsARunWhoseGrandchildLeftTheGroupHoldingThePipe) {
 	// #314: the child exits at once and is reaped; what it started moved to a
 	// session of its own, out of reach of the group kill, and holds stdout. The
-	// timeout still ends the run, at its kill deadline.
+	// timeout still ends the run, at its kill deadline. The timeout is a second
+	// so the child's wait for the grandchild's setsid fits inside it under load.
 	const std::string pidfile = dir.file("grandchild.pid");
 	const std::string script =
 		"if command -v setsid >/dev/null; then setsid sh -c 'echo $$ > " + pidfile
 		+ "; exec sleep 30' & else perl -MPOSIX -e 'POSIX::setsid() or die; open(F, \">" + pidfile
-		+ "\"); print F $$; close F; exec \"sleep\", 30' & fi";
+		+ "\"); print F $$; close F; exec \"sleep\", 30' & fi; "
+		// Exit only once the grandchild has its own session: before that it is
+		// still in the group the reap-time kill reaches, and on a loaded machine
+		// perl takes long enough to start that the kill got it first.
+		"while [ ! -s " + pidfile + " ]; do sleep 0.01; done";
 	const auto started = std::chrono::steady_clock::now();
-	EXPECT_TRUE(run("local r = lesh.run({ 'sh', '-c', [[" + script + "]] }, { timeout = 0.1 })\n"
+	EXPECT_TRUE(run("local r = lesh.run({ 'sh', '-c', [[" + script + "]] }, { timeout = 1 })\n"
 	                "assert(r.timed_out and not r.ok, 'not timed out')\n"
 	                "assert(r.code == 0, r.code)"))
 		<< lua.last_error();
