@@ -57,6 +57,24 @@ private:
 	shell_state::command_origin _saved;
 };
 
+// What zsh calls the running code for a diagnostic (shell_state::zsh_frame),
+// set for a call, an `eval` or a dot script and the caller's put back however
+// it ends.
+class zsh_frame_guard {
+public:
+	zsh_frame_guard(shell_state& state, shell_state::zsh_frame frame) noexcept
+		: _state(state), _saved(state.zsh_frame_now()) {
+		state.set_zsh_frame(frame);
+	}
+	~zsh_frame_guard() { _state.set_zsh_frame(_saved); }
+	zsh_frame_guard(const zsh_frame_guard&) = delete;
+	zsh_frame_guard& operator=(const zsh_frame_guard&) = delete;
+
+private:
+	shell_state& _state;
+	shell_state::zsh_frame _saved;
+};
+
 // Tells the state a nested source's text is going away, on every way out of the
 // frame that owns it. See shell_state::forget_source (#234).
 class source_forgetter {
@@ -1797,6 +1815,11 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 // Parses and runs source in THIS environment. `eval` and `.` both need it, and
 // both must see the shell's own state rather than a copy - which is what makes
 // `. ./config` able to set variables the caller then reads.
+int tree_walking_executor::run_eval_builtin(std::string_view source) {
+	const zsh_frame_guard frame{_state, {"(eval)", 0}};
+	return run_source(source);
+}
+
 int tree_walking_executor::run_source(std::string_view source, bool echo_as_read,
                                       std::string_view file) {
 	// BOUNDED, like function calls (#271 follow-up): `e='eval "$e"'; eval "$e"` and
@@ -1958,7 +1981,11 @@ bool tree_walking_executor::run_dot_script(std::string_view operand, int& status
 	// names $0 and then appends the path, which says the same thing at more length.
 	// Handed to run_source rather than set here, so that the guard putting the
 	// caller's position back puts its file back with it - see origin_guard.
-	status = run_source(source, /*echo_as_read=*/true, path);
+	{
+		// zsh names the file too, even from inside a function.
+		const zsh_frame_guard frame{_state, {}};
+		status = run_source(source, /*echo_as_read=*/true, path);
+	}
 	// A dot script is a RETURN BOUNDARY. POSIX XCU `return`: it returns from the
 	// function OR the dot script that invoked it, whichever is innermost - so the
 	// unwind stops at this one call and whatever invoked it carries on. dash and
@@ -2055,7 +2082,11 @@ bool tree_walking_executor::try_run_function(const tree&, arena_array<char*>& ar
 	// A call is a SCOPE for `local` (#285): whatever the body hid is put back
 	// when it returns, by however the body ended.
 	_state.enter_function_scope();
-	status = run_node(*target.tree, target.body);
+	{
+		// zsh names the function and counts lines from its definition.
+		const zsh_frame_guard frame{_state, {argv[0], target.tree->first_line()}};
+		status = run_node(*target.tree, target.body);
+	}
 	_state.leave_function_scope();
 	_loop_depth = caller_loops;
 	--_function_depth;
@@ -3356,7 +3387,12 @@ bool tree_walking_executor::expand_prefix(const arena_array<std::string_view>& a
 // when it is not interactive, and reports and carries on when it is. One function
 // because every assignment site - a bare `x=1`, a command prefix, a `for` variable,
 // `exec`'s prefix, a function call's prefix - must not decide it separately.
-int tree_walking_executor::assignment_error() {
+//
+// EXCEPT A READONLY ONE UNDER `set -o zsh` (#285 follow-up, owner 2026-12-18):
+// status 1, and the shell carries on, interactive or not.
+[[gnu::cold]] int tree_walking_executor::assignment_error() {
+	if (shell_state::take_readonly_report() && _state.opts().zsh)
+		return 1;
 	if (!_state.interactive())
 		_exit_requested = true;
 	return kExpansionError;
@@ -3831,7 +3867,7 @@ bool tree_walking_executor::try_run_executor_builtin(
 				joined += ' ';
 			joined += argv[i];
 		}
-		status = run_source(joined);
+		status = run_eval_builtin(joined);
 	} else if (name == ".") {
 		const size_t operand = first_operand(argv.data());
 		if (argv[operand] == nullptr) {

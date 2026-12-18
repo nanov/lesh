@@ -315,6 +315,9 @@ private:
 	// line that carried them.
 	int run_source(std::string_view source, bool echo_as_read = false,
 	               std::string_view file = {});
+	// `eval`'s operand: run_source under zsh's `(eval)` name for a diagnostic.
+	// Out of line so the builtin dispatch that calls it carries no guard.
+	[[gnu::noinline]] int run_eval_builtin(std::string_view source);
 	// `exec`. Returns only when there is no command to become, or the exec failed;
 	// on success this process IS the command. See the definition for why it is not
 	// a builtins.cpp builtin.

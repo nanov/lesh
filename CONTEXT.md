@@ -56,7 +56,15 @@ A binding made by `local`, or by `typeset` without `-g`, inside a function. It
 hides the binding the caller could see until the function returns, and every
 function called meanwhile sees and writes it: dynamic scope, as in zsh. At the
 top level there is nothing to hide and both make a global (#285, ADR-0015).
+Under `set -o zsh`, `readonly` in a function makes one too, as `local -r`.
 _Avoid_: scoped variable, private variable (zsh's `private` is a different thing).
+
+**Recorded option** _[curated]_:
+A zsh option name lesh does not implement. `setopt` accepts it, remembers it and
+lists it; `set -o` does not show it, and nothing in the shell reads it, so it is
+a no-op until implemented. A name lesh does implement is never recorded
+(ADR-0015).
+_Avoid_: fake option, stub option.
 
 **Attribute** _[curated]_:
 A `typeset` letter that changes what a variable reads as: `-i` integer, `-l`/`-u`

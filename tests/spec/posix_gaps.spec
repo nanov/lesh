@@ -822,6 +822,11 @@ b=B; readonly -- a=A b c=C; echo $a $b $c; readonly
 --- assigning to a readonly variable exits a non-interactive shell
 readonly a=1; echo $a; a=2; echo not reached
 
+# dash's words, whatever the prefix: `set -o zsh` words it as zsh does (#285
+# follow-up), and this is the case that says the default did not move.
+--- a refused readonly assignment says so in dash's words, and exits
+(readonly r=1; r=2; echo not reached) 2>&1 | sed 's/.*\(r: is read only\)$/\1/'
+
 --- unset refuses a readonly variable, and unset is a special builtin
 readonly a=1; unset a; echo not reached
 

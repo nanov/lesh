@@ -136,6 +136,45 @@ inline void vreport(const char* fmt, std::va_list args) {
 // The message, positioned. `fmt` carries NO TRAILING NEWLINE: the alias chain
 // goes after it and the newline after that.
 //
+// ZSH'S PREFIX, for the diagnostics `set -o zsh` words as zsh does (#285
+// follow-up). zsh 5.9's zwarning: its `scriptname`, then the command when there
+// is one, then the line - `ro.zsh:3:`, `(eval):local:1:`, `f:2:`,
+// `fn:typeset:` - and no line when it is 0, which it is for a function
+// called on the line it was defined on. An interactive shell outside any
+// function prints `$0:` and no line, as zsh does with SHINSTDIN. No column,
+// and no alias chain: zsh has neither.
+inline void write_zsh_prefix(std::FILE* out, std::string_view cmd) {
+	const shell_state* state = g_diagnostic_state;
+	if (state == nullptr) {
+		std::fputs("lesh: ", out);
+		return;
+	}
+	const bool positioned = !state->interactive() || state->scope_level() > 0;
+	const shell_state::zsh_frame frame = state->zsh_frame_now();
+	const std::string_view name = frame.name.empty() ? state->origin_file() : frame.name;
+	if (positioned || cmd.empty())
+		std::fprintf(out, "%.*s:", static_cast<int>(name.size()), name.data());
+	if (!cmd.empty())
+		std::fprintf(out, "%.*s:", static_cast<int>(cmd.size()), cmd.data());
+	const uint32_t line = state->where().line;
+	if (positioned && line > frame.line_base)
+		std::fprintf(out, "%u: ", line - frame.line_base);
+	else
+		std::fputc(' ', out);
+}
+
+// A diagnostic worded as zsh words it: `report`'s twin for `set -o zsh`.
+// `cmd` is the builtin zsh names, or empty for none.
+__attribute__((format(printf, 2, 3)))
+inline void report_zsh(std::string_view cmd, const char* fmt, ...) {
+	write_zsh_prefix(stderr, cmd);
+	std::va_list args;
+	va_start(args, fmt);
+	std::vfprintf(stderr, fmt, args);
+	va_end(args);
+	std::fputc('\n', stderr);
+}
+
 // The format attribute is not decoration. Every diagnostic in the shell was moved
 // here mechanically from a `std::fprintf(stderr, "lesh: ...")`, and it is what
 // makes the compiler re-check all of them rather than the reader.

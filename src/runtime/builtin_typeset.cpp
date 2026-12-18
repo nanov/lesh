@@ -30,7 +30,11 @@
 #include "runtime/shell_state.h"
 #include "substrate/numeric.h"
 
+#include <algorithm>
+#include <array>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -52,6 +56,26 @@ bool is_name(std::string_view text) noexcept {
 }
 
 using attr = shell_state::attribute;
+
+// One of these builtins' diagnostics: `who: message` positioned as every
+// diagnostic is, or under `set -o zsh` as zsh positions a builtin's,
+// `(eval):local:1: message` (#285 follow-up).
+__attribute__((format(printf, 3, 4)))
+void complain(const shell_state& state, std::string_view who, const char* fmt, ...) {
+	std::va_list args;
+	va_start(args, fmt);
+	if (state.opts().zsh) {
+		write_zsh_prefix(stderr, who);
+		std::vfprintf(stderr, fmt, args);
+	} else {
+		write_diagnostic_prefix(stderr);
+		std::fprintf(stderr, "%.*s: ", static_cast<int>(who.size()), who.data());
+		std::vfprintf(stderr, fmt, args);
+		write_alias_chain(stderr);
+	}
+	va_end(args);
+	std::fputc('\n', stderr);
+}
 
 struct typeset_opts {
 	uint8_t on = 0;
@@ -109,7 +133,8 @@ uint32_t letter_number(const char*& letter, char**& word) {
 
 // Parses the option words. Returns the first operand, or nullptr having
 // reported, with `status` set.
-char** parse_options(std::string_view who, char** argv, typeset_opts& o, int& status) {
+char** parse_options(const shell_state& state, std::string_view who, char** argv,
+                     typeset_opts& o, int& status) {
 	char** word = argv + 1;
 	for (; *word != nullptr; ++word) {
 		const char* w = *word;
@@ -138,8 +163,8 @@ char** parse_options(std::string_view who, char** argv, typeset_opts& o, int& st
 					flip(attr::attr_integer);
 					const uint32_t base = minus ? letter_number(letter, word) : 0;
 					if (base != 0 && base != 10) {
-						report("%.*s: -i %u: an integer base other than 10 is not supported",
-						       static_cast<int>(who.size()), who.data(), base);
+						complain(state, who, "-i %u: an integer base other than 10 is not supported",
+						         base);
 						status = 2;
 						return nullptr;
 					}
@@ -187,7 +212,7 @@ char** parse_options(std::string_view who, char** argv, typeset_opts& o, int& st
 					break;
 				case 'g':
 					if (who == "local") {
-						report("local: -g: bad option");
+						complain(state, who, "-g: bad option");
 						status = 2;
 						return nullptr;
 					}
@@ -203,8 +228,8 @@ char** parse_options(std::string_view who, char** argv, typeset_opts& o, int& st
 					o.match_names = !minus;
 					break;
 				case 'A': case 'E': case 'F': case 'T': case 'h': case 'H': case 't': case 'f':
-					report("%.*s: %c%c: option not supported", static_cast<int>(who.size()),
-					       who.data(), minus ? '-' : '+', *letter);
+					complain(state, who, "%c%c: option not supported", minus ? '-' : '+',
+					         *letter);
 					status = 2;
 					return nullptr;
 				default:
@@ -451,9 +476,17 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	if (who == "integer")
 		o.on |= attr::attr_integer;
 	int status = 0;
-	char** first = parse_options(who, argv, o, status);
+	char** first = parse_options(state, who, argv, o, status);
 	if (first == nullptr)
 		return {status};
+	// zsh's `readonly` is `typeset -r` (#285 follow-up; run_declaration sends it
+	// here under `set -o zsh`), and its listings list only the readonly names,
+	// `name=value` bare and `typeset -r ...` with -p. The -r is taken AFTER the
+	// listing tests below, which ask whether anything else would change.
+	const bool readonly_builtin = who == "readonly";
+	const auto listed = [&](const shell_state::variable_row& row) {
+		return !readonly_builtin || row.readonly;
+	};
 
 	output_sink out{state.captured_output()};
 	const bool any_operand = *first != nullptr;
@@ -462,19 +495,19 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	if (o.match || o.match_names || (!any_operand && !o.changes())) {
 		const listing how = o.print         ? listing::declaration
 		                    : o.match_names ? listing::names
-		                    : any_operand   ? listing::value
-		                                    : listing::full;
+		                    : any_operand || readonly_builtin ? listing::value
+		                                                      : listing::full;
 		const auto rows = state.variables();
 		if (!any_operand) {
 			for (const auto& row : rows)
-				if (row.assigned || o.print)
+				if ((row.assigned || o.print) && listed(row))
 					put_listing(out, state, describe(state, row), how, o.print_style);
 			return {0};
 		}
 		for (char** p = first; *p != nullptr; ++p) {
 			const std::string_view pattern{*p};
 			for (const auto& row : rows) {
-				if (!row.assigned || !pattern_match(pattern, row.name))
+				if (!row.assigned || !listed(row) || !pattern_match(pattern, row.name))
 					continue;
 				if (o.changes()) {
 					if (!state.change_attributes(row.name, o.on, o.off, o.width))
@@ -490,7 +523,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		const auto rows = state.variables();
 		if (!any_operand) {
 			for (const auto& row : rows)
-				put_declaration(out, state, describe(state, row), o.print_style);
+				if (listed(row))
+					put_declaration(out, state, describe(state, row), o.print_style);
 			return {0};
 		}
 		for (char** p = first; *p != nullptr; ++p) {
@@ -504,11 +538,15 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			// An unset local is still declared, and lists as nothing.
 			if (state.is_local(name))
 				continue;
-			report("%.*s: no such variable: %.*s", static_cast<int>(who.size()), who.data(),
-			       static_cast<int>(name.size()), name.data());
+			complain(state, who, "no such variable: %.*s", static_cast<int>(name.size()),
+			         name.data());
 			status = 1;
 		}
 		return {status};
+	}
+	if (readonly_builtin) {
+		o.readonly_on = true;
+		o.readonly_off = false;
 	}
 
 	// THE DECLARATIONS, one operand at a time and in order.
@@ -529,8 +567,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			}
 		}
 		if (!is_name(name)) {
-			report("%.*s: %.*s: bad variable name", static_cast<int>(who.size()), who.data(),
-			       static_cast<int>(arg.size()), arg.data());
+			complain(state, who, "%.*s: bad variable name", static_cast<int>(arg.size()),
+			         arg.data());
 			status = 1;
 			continue;
 		}
@@ -539,9 +577,16 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			// zsh: an element can only be written to a binding this call
 			// already has, never made local by its own assignment.
 			if (make_local && !state.is_local(name)) {
-				report("%.*s: %.*s: can't create local array elements",
-				       static_cast<int>(who.size()), who.data(),
-				       static_cast<int>(name.size()), name.data());
+				// Named with its subscript, as zsh names it: `a[2]`, `a[1,3]`.
+				std::string element{name};
+				element += '[';
+				element += std::to_string(op->first);
+				if (op->range) {
+					element += ',';
+					element += std::to_string(op->last);
+				}
+				element += ']';
+				complain(state, who, "%s: can't create local array elements", element.c_str());
 				status = 1;
 				continue;
 			}
@@ -646,21 +691,145 @@ std::string option_spelling(std::string_view word) {
 	return name;
 }
 
-// One zsh option word, on or off. lesh's table spells some options negated
-// (`noglob`, `noclobber`, `noexec`), so zsh's `glob` is `noglob` turned the
-// other way, and a `no` prefix in front of a name lesh spells plainly turns
-// it off.
+// EVERY OPTION ZSH 5.9 HAS, as `zsh -f -c 'set -o'` lists them, sorted, and
+// whether each is on by default (the ones that listing spells `noNAME`). A
+// name lesh's own table implements is reached there first and keeps its real
+// behaviour; every other one is RECORDED AND INERT (owner, 2026-12-18):
+// `setopt` accepts it, remembers it and lists it, `set -o` does not show it,
+// and nothing in the shell reads it yet. zsh's alternative spellings
+// (`dotglob`, `braceexpand`, ...) are not here; `set -o` does not list them.
+struct zsh_option {
+	std::string_view name;
+	bool on_by_default;
+};
+
+constexpr std::array<zsh_option, 185> kZshOptions = {{
+	{"aliases", true}, {"aliasfuncdef", false}, {"allexport", false}, {"alwayslastprompt", true},
+	{"alwaystoend", false}, {"appendcreate", false}, {"appendhistory", true}, {"autocd", false},
+	{"autocontinue", false}, {"autolist", true}, {"automenu", true}, {"autonamedirs", false},
+	{"autoparamkeys", true}, {"autoparamslash", true}, {"autopushd", false}, {"autoremoveslash", true},
+	{"autoresume", false}, {"badpattern", true}, {"banghist", true}, {"bareglobqual", true},
+	{"bashautolist", false}, {"bashrematch", false}, {"beep", true}, {"bgnice", true},
+	{"braceccl", false}, {"bsdecho", false}, {"caseglob", true}, {"casematch", true},
+	{"casepaths", false}, {"cbases", false}, {"cdablevars", false}, {"cdsilent", false},
+	{"chasedots", false}, {"chaselinks", false}, {"checkjobs", true}, {"checkrunningjobs", true},
+	{"clobber", true}, {"clobberempty", false}, {"combiningchars", false}, {"completealiases", false},
+	{"completeinword", false}, {"continueonerror", false}, {"correct", false}, {"correctall", false},
+	{"cprecedences", false}, {"cshjunkiehistory", false}, {"cshjunkieloops", false},
+	{"cshjunkiequotes", false}, {"cshnullcmd", false}, {"cshnullglob", false},
+	{"debugbeforecmd", true}, {"dvorak", false}, {"emacs", false}, {"equals", true},
+	{"errexit", false}, {"errreturn", false}, {"evallineno", true}, {"exec", true},
+	{"extendedglob", false}, {"extendedhistory", false}, {"flowcontrol", true}, {"forcefloat", false},
+	{"functionargzero", true}, {"glob", true}, {"globalexport", true}, {"globalrcs", true},
+	{"globassign", false}, {"globcomplete", false}, {"globdots", false}, {"globstarshort", false},
+	{"globsubst", false}, {"hashcmds", true}, {"hashdirs", true}, {"hashexecutablesonly", false},
+	{"hashlistall", true}, {"histallowclobber", false}, {"histbeep", true},
+	{"histexpiredupsfirst", false}, {"histfcntllock", false}, {"histfindnodups", false},
+	{"histignorealldups", false}, {"histignoredups", false}, {"histignorespace", false},
+	{"histlexwords", false}, {"histnofunctions", false}, {"histnostore", false},
+	{"histreduceblanks", false}, {"histsavebycopy", true}, {"histsavenodups", false},
+	{"histsubstpattern", false}, {"histverify", false}, {"hup", true}, {"ignorebraces", false},
+	{"ignoreclosebraces", false}, {"ignoreeof", false}, {"incappendhistory", false},
+	{"incappendhistorytime", false}, {"interactive", false}, {"interactivecomments", false},
+	{"ksharrays", false}, {"kshautoload", false}, {"kshglob", false}, {"kshoptionprint", false},
+	{"kshtypeset", false}, {"kshzerosubscript", false}, {"listambiguous", true}, {"listbeep", true},
+	{"listpacked", false}, {"listrowsfirst", false}, {"listtypes", true}, {"localloops", false},
+	{"localoptions", false}, {"localpatterns", false}, {"localtraps", false}, {"login", false},
+	{"longlistjobs", false}, {"magicequalsubst", false}, {"mailwarning", false}, {"markdirs", false},
+	{"menucomplete", false}, {"monitor", false}, {"multibyte", true}, {"multifuncdef", true},
+	{"multios", true}, {"nomatch", true}, {"notify", true}, {"nullglob", false},
+	{"numericglobsort", false}, {"octalzeroes", false}, {"overstrike", false}, {"pathdirs", false},
+	{"pathscript", false}, {"pipefail", false}, {"posixaliases", false}, {"posixargzero", false},
+	{"posixbuiltins", false}, {"posixcd", false}, {"posixidentifiers", false}, {"posixjobs", false},
+	{"posixstrings", false}, {"posixtraps", false}, {"printeightbit", false},
+	{"printexitvalue", false}, {"privileged", false}, {"promptbang", false}, {"promptcr", true},
+	{"promptpercent", true}, {"promptsp", true}, {"promptsubst", false}, {"pushdignoredups", false},
+	{"pushdminus", false}, {"pushdsilent", false}, {"pushdtohome", false}, {"rcexpandparam", false},
+	{"rcquotes", false}, {"rcs", true}, {"recexact", false}, {"rematchpcre", false},
+	{"restricted", false}, {"rmstarsilent", false}, {"rmstarwait", false}, {"sharehistory", false},
+	{"shfileexpansion", false}, {"shglob", false}, {"shinstdin", false}, {"shnullcmd", false},
+	{"shoptionletters", false}, {"shortloops", true}, {"shortrepeat", false}, {"shwordsplit", false},
+	{"singlecommand", false}, {"singlelinezle", false}, {"sourcetrace", false},
+	{"sunkeyboardhack", false}, {"transientrprompt", false}, {"trapsasync", false},
+	{"typesetsilent", false}, {"typesettounset", false}, {"unset", true}, {"verbose", false},
+	{"vi", false}, {"warncreateglobal", false}, {"warnnestedvar", false}, {"xtrace", false},
+	{"zle", false},
+}};
+static_assert(kZshOptions.size() <= shell_state::kRecordedOptionWords * 64);
+// zsh_option_row searches it.
+static_assert(std::is_sorted(kZshOptions.begin(), kZshOptions.end(),
+                             [](const zsh_option& a, const zsh_option& b) { return a.name < b.name; }));
+
+// The row of kZshOptions spelled `name`, or -1.
+int zsh_option_row(std::string_view name) noexcept {
+	const auto* it = std::lower_bound(
+		kZshOptions.begin(), kZshOptions.end(), name,
+		[](const zsh_option& row, std::string_view n) { return row.name < n; });
+	if (it == kZshOptions.end() || it->name != name)
+		return -1;
+	return static_cast<int>(it - kZshOptions.begin());
+}
+
+// One zsh option word, on or off, through lesh's own table. That table spells
+// some options negated (`noglob`, `noclobber`, `noexec`), so zsh's `glob` is
+// `noglob` turned the other way, and a `no` prefix in front of a name lesh
+// spells plainly turns it off.
+bool apply_lesh_option(shell_state::options& opts, std::string_view name, bool enable) {
+	if (shell_state::apply_option_name(opts, name, enable))
+		return true;
+	if (shell_state::apply_option_name(opts, "no" + std::string{name}, !enable))
+		return true;
+	return name.size() > 2 && name.starts_with("no") &&
+	       shell_state::apply_option_name(opts, name.substr(2), !enable);
+}
+
+// One zsh option word: lesh's own option when it has one, a recorded one
+// otherwise, the name before the name without its `no`, as zsh looks them up.
 bool apply_zsh_option(shell_state& state, std::string_view word, bool enable) {
 	const std::string name = option_spelling(word);
 	if (name.empty())
 		return false;
-	auto& opts = state.opts();
-	if (shell_state::apply_option_name(opts, name, enable))
+	if (apply_lesh_option(state.opts(), name, enable))
 		return true;
-	if (shell_state::apply_option_name(opts, "no" + name, !enable))
-		return true;
-	return name.size() > 2 && name.starts_with("no") &&
-	       shell_state::apply_option_name(opts, std::string_view{name}.substr(2), !enable);
+	int row = zsh_option_row(name);
+	if (row < 0 && name.size() > 2 && name.starts_with("no")) {
+		row = zsh_option_row(std::string_view{name}.substr(2));
+		enable = !enable;
+	}
+	if (row < 0)
+		return false;
+	const auto index = static_cast<size_t>(row);
+	state.set_recorded_option_flipped(index, enable != kZshOptions[index].on_by_default);
+	return true;
+}
+
+// `setopt` with no operand. zsh lists the options that differ from its
+// defaults, sorted by name, a default-on one as `noNAME`; the recorded ones
+// are listed exactly so. lesh's own table has its own defaults, so its
+// options are listed when they are on, in its spelling, sorted among them by
+// the zsh name they answer to (`noglob` sorts as `glob`).
+void list_set_options(const shell_state& state, output_sink& out) {
+	std::vector<std::pair<std::string_view, std::string>> lines;
+	for (const auto& row : shell_state::option_table()) {
+		if (row.name.empty() || !(state.opts().*row.field))
+			continue;
+		std::string_view key = row.name;
+		if (key.starts_with("no") && zsh_option_row(key.substr(2)) >= 0)
+			key.remove_prefix(2);
+		lines.emplace_back(key, std::string{row.name});
+	}
+	for (size_t i = 0; i < kZshOptions.size(); ++i) {
+		if (!state.recorded_option_flipped(i))
+			continue;
+		const zsh_option& o = kZshOptions[i];
+		lines.emplace_back(o.name, o.on_by_default ? "no" + std::string{o.name}
+		                                           : std::string{o.name});
+	}
+	std::sort(lines.begin(), lines.end());
+	for (const auto& [key, text] : lines) {
+		out.put(text);
+		out.put('\n');
+	}
 }
 
 builtin_result run_setopt(shell_state& state, char** argv, bool enable) {
@@ -669,23 +838,16 @@ builtin_result run_setopt(shell_state& state, char** argv, bool enable) {
 	if (*word != nullptr && std::strcmp(*word, "--") == 0)
 		++word;
 	if (*word == nullptr) {
-		// zsh lists the options that differ from its defaults; lesh's table
-		// has its own defaults, so this lists the options that are on.
 		if (!enable)
 			return {0};
 		output_sink out{state.captured_output()};
-		for (const auto& row : shell_state::option_table()) {
-			if (row.name.empty() || !(state.opts().*row.field))
-				continue;
-			out.put(row.name);
-			out.put('\n');
-		}
+		list_set_options(state, out);
 		return {0};
 	}
 	int status = 0;
 	for (; *word != nullptr; ++word) {
 		if (!apply_zsh_option(state, *word, enable)) {
-			report("%.*s: no such option: %s", static_cast<int>(who.size()), who.data(), *word);
+			complain(state, who, "no such option: %s", *word);
 			status = 1;
 		}
 	}
