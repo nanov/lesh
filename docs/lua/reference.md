@@ -5,7 +5,7 @@ its status. The rules behind the columns are in [README.md](README.md) and
 [ADR-0013](../adr/0013-lua-api-guide.md).
 
 **Status.** `available` means it exists in lesh today. A ticket number means it
-is planned and that ticket ships it: [#276], [#259], [#260], [#261], [#262].
+is planned and that ticket ships it: [#276], [#259], [#260], [#261], [#262], [#277].
 `no ticket` means the guide calls for it and no ticket covers it yet. Planned
 signatures can change until their ticket lands. Only `available` rows describe
 working code.
@@ -31,16 +31,38 @@ digits and underscores.
 [#260]: https://github.com/nanov/lesh/issues/260
 [#261]: https://github.com/nanov/lesh/issues/261
 [#262]: https://github.com/nanov/lesh/issues/262
+[#277]: https://github.com/nanov/lesh/issues/277
 
 ## `lesh` (root)
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
 | `lesh.cmd` | `lesh.cmd(source) -> status` | command | raises on a non-string `source`, and inside a prompt module. A failing command is not an error: its status is returned and set as `$?`. Counts against the 500-deep nesting limit `eval` and `.` share. | available |
-| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260, `5` since #261, `6` since #262) |
+| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260, `5` since #261, `6` since #262, `7` since #277) |
 | `lesh.run` | `lesh.run(argv[, opts]) -> result` or `nil, err` | config waits; from a key binding it suspends the binding and the line stays live | raises for a non-list `argv`, an empty one, a non-string element, or an option of the wrong type; an unknown option warns with did-you-mean. `nil, err` only when the program could not start. A non-zero exit is a result with `ok = false`. | available |
-| `lesh.lazy` | `lesh.lazy{ module = name, keys = {...}, commands = {...}, events = {...} }` | config | raises on a bad spec, or when called after config time (config-only) | no ticket |
-| `lesh.reload` | `lesh.reload() -> true` or `nil, err` | config | `nil, err` when the new config failed; the previous config stays in force. Raises when called while a config is loading. | no ticket |
+| `lesh.lazy` | `lesh.lazy{ module = name, keys = {...}, commands = {...}, events = {...} }` | config; each trigger costs what one binding, builtin or hook of its kind costs until it fires | raises on a bad spec (no trigger, a bad key, an unknown event with did-you-mean, a core builtin's name as a command), or when called after config time; an unknown field warns | available |
+| `lesh.reload` | `lesh.reload() -> true` or `nil, err` | config | `nil, err` when the new config failed; the previous config stays in force. Raises when called while a config is loading. | #277, not built: its staging rules are open questions on the ticket |
+
+**`lesh.lazy`** waits for the module's first trigger, then `require`s it as
+config code, so `lesh.lazy` and the other config-time calls work inside it.
+`keys` entries are a key (`"ctrl+t"`, a key code) bound in `emacs`, or
+`{ keymap, key }`. `commands` are command names and `events` are `lesh.on`
+event names. Each trigger gets a placeholder until it fires: an action named
+`lazy_key_<n>` bound to the key, a builtin of the command's name (visible under
+`set -o leshnici`, as every Lua builtin is), or a hook. The trigger that loads
+the module is not lost:
+
+- A key runs again after the load, in the same dispatch: whatever the module
+  bound to it, with the same numeric argument and as the same undo step. If the
+  module did not bind it, the key's binding from before `lesh.lazy` comes back
+  and runs, and lesh prints one warning.
+- A command runs again with its arguments once the placeholder is gone, and
+  finds whatever the module made of the name: a `lesh.builtin`, a shell
+  function, or a program on `$PATH`.
+- An event is delivered to the handlers the module subscribed while it loaded.
+
+One load settles every trigger of the spec, whichever fired. A module that
+raises is reported once, and its keys and commands fall back the same way.
 
 `lesh.cmd` runs its text through the shell parser. To set many aliases or
 options, the table forms below cost one crossing; `lesh.cmd` costs a parse per
@@ -288,7 +310,11 @@ lesh.keymap.set("emacs", A.edit_in_editor, K(K.ctrl, K.x), K(K.ctrl, K.e))
 | table form | `lesh.keymap{ [lesh.keymaps.emacs] = { [key] = action, [key2] = false, ... } }` | config, one crossing for every map and entry | type errors raise before anything applies; bad keys or actions warn per entry and the rest bind | available |
 | `del` | `lesh.keymap.set(keymap, key, false)` | config | as `set` | available |
 | `new` | `lesh.keymap.new(name, copy_of) -> id` | config | raises for a bad name or an unknown `copy_of` | available |
-| `list` | `lesh.keymap.list(keymap) -> { { key, action, file, line }, ... }` | config | raises for an unknown keymap | #277 |
+| `list` | `lesh.keymap.list(keymap) -> { { key, action, file, line }, ... }` | config | raises for an unknown keymap | available |
+
+`list` gives every binding in the map, `key` in `bind`'s notation (`<C-g>`).
+`file` and `line` are where `lesh.keymap` bound it; a shipped binding or one
+`bind` made has neither. Rebinding a key from shell code keeps the origin it had.
 
 `action` is an action id (`lesh.actions.x`), an action name, or a Lua function.
 A keymap is an id or a name. What crosses into the editor is integers only: key
@@ -316,11 +342,13 @@ The time a binding spends suspended in `lesh.run` does not count.
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
 | register | `lesh.action{ name = string, desc = string, run = function(buf, inv) } -> id` | config to register; `run` is key | raises for a bad name (not snake_case, or dot-prefixed), a missing `run` or a non-string `desc` | available |
-| `list` | `lesh.action.list() -> { { name, desc, file, line }, ... }` | config | none | no ticket |
+| `list` | `lesh.action.list() -> { { name, desc, file, line }, ... }` | config | none | available |
 
 Built-in and Lua actions share one namespace. Registering a name that exists
 replaces it; the first definition stays reachable as `.name`, so a wrapper can
-call what it replaced. `run` returns nothing; its edits are staged and committed
+call what it replaced. `list` leaves out the `.name` originals and lesh's own
+plumbing (`lua_resume`, the timers' and lazy keys' actions); `desc`, `file` and
+`line` are set for a Lua action and absent for a built-in one. `run` returns nothing; its edits are staged and committed
 when it returns, as one undo step. `inv` is `{ key, count }`: the last key
 pressed as a key code (nil when no key ran it) and the numeric argument (nil
 when none was given).
@@ -369,7 +397,7 @@ does the same without the style check.
 |---|---|---|---|---|
 | `on` | `lesh.on(event, fn) -> handle` | config to subscribe; `fn` runs at the event's class | raises for an unknown event name (with did-you-mean) or a non-function | available |
 | `:off` | `handle:off()` | config | none; a second `off` is a no-op | available |
-| `list` | `lesh.hooks.list() -> { { event, file, line, errors }, ... }` | config | none | no ticket |
+| `list` | `lesh.hooks.list() -> { { event, file, line, errors }, ... }` | config | none | available |
 
 | Event | When | Class | Event table |
 |---|---|---|---|
@@ -391,7 +419,8 @@ line as `$1`), `precmd` and `chpwd`, zsh's names. A defined function runs before
 the Lua handlers, and `$?` is restored after it. For `exit`, use `trap ... EXIT`.
 
 A handler that errors is reported once; later errors are counted, and it stays
-subscribed. `lesh.hooks.list()` will show the counts.
+subscribed. `lesh.hooks.list()` shows the subscribed handlers in order, each
+with its count.
 
 ## `lesh.builtin`
 
@@ -619,7 +648,7 @@ loops.
 | `action_id`, `keymap_id` | `lesh.api.action_id(name) -> id` | config | as above; `nil, "notfound"` with no line editor | available |
 | `action_name`, `keymap_name` | `lesh.api.action_name(index) -> string`, 0-based | config | as above | available |
 | `keymap_create` | `lesh.api.keymap_create(name, copy_of_id_or_0) -> id` | config | `nil, "notfound"` for an unknown `copy_of` | available |
-| `keymap_bind` | `lesh.api.keymap_bind({ map, action, n, key1, ..., keyn, ... }) -> failed[, failures]`, action 0 unbinds | config, one crossing | raises for a malformed list before the crossing; per entry `"inval"` (a key that cannot be bound) or `"notfound"` | available |
+| `keymap_bind` | `lesh.api.keymap_bind({ map, action, n, key1, ..., keyn, ... }, file, line) -> failed[, failures]`, action 0 unbinds | config, one crossing | raises for a malformed list before the crossing; per entry `"inval"` (a key that cannot be bound) or `"notfound"` | available |
 | `action_register` | `lesh.api.action_register(name, fn, file, line, label) -> id` | config | raises for a bad name | available |
 | `style_check` | `lesh.api.style_check({ [slot] = style, ... }) -> nil` or the first bad slot | config | raises for a non-table | available |
 | `keyboard_protocol` | `lesh.api.keyboard_protocol() -> "kitty"` or `"legacy"` | config | none | available |
@@ -627,6 +656,11 @@ loops.
 | `timer_start`, `timer_stop` | `lesh.api.timer_start(ms, fn, file, line) -> id` or `nil, err`; `lesh.api.timer_stop(id)`, what `lesh.timer` and `:stop` call | as `lesh.timer` | none of their own | available |
 | `sleep`, `async`, `jit` | `lesh.sleep`, `lesh.async` and `lesh.jit` themselves | as those | as those | available |
 | `job` | `lesh.api.job(argv, opts, file, line) -> job` or `nil, err`, what `lesh.job` calls after checking | as `lesh.job` | none of its own | available |
+| `keymap_list` | `lesh.api.keymap_list(map_id) -> { { key, action, file, line }, ... }` or `nil, "notfound"` | config | raises for a non-number | available |
+| `action_origin` | `lesh.api.action_origin(name) -> file, line`, nothing for an action Lua did not register | config | raises for a non-string | available |
+| `hook_list` | `lesh.api.hook_list()`, what `lesh.hooks.list` returns | config | none | available |
+| `lazy_register` | `lesh.api.lazy_register(module, flat_keys, commands, event_ids, file, line) -> nil` or the refused command name, what `lesh.lazy` calls after checking | config | raises for a non-table list | available |
+| `config_time` | `lesh.api.config_time() -> boolean`, whether a config is loading | config | none | available |
 | `reactor_register` | `lesh.api.reactor_register(name, mask, fn, file, line) -> true` or `nil, err`, `mask` a bitwise or of `LESH_EVENT_*` | config | none of its own | available |
 
 Offsets are 0-based bytes, as in the ABI. Out-parameters become return values:
@@ -645,4 +679,22 @@ into the entry that keeps it. Interpreted, as every chunk lesh loads is, this me
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `leshper lua check` | `leshper lua check [file]` | runs once | Prints counts and warnings, applies nothing, runs no `lesh.cmd`. Exit 0 when clean, 1 with warnings, 2 on an error. | no ticket |
+| `leshper lua check` | `leshper lua check [file]` | runs once | Prints counts and warnings, applies nothing, runs no `lesh.cmd`. Exit 0 when clean, 1 with warnings, 2 on an error. | available |
+
+`leshper lua check` runs init.lua (or `file`) for real, against a scratch shell,
+editor and prompt engine built the way a new interactive shell builds them, and
+throws them away after. The live shell is not touched. Every setter runs its
+usual checks, so the warnings are the ones startup would print. What would
+reach outside the process is counted and not done: `lesh.cmd` returns 0,
+`lesh.run` returns a successful result with no output, `lesh.job` returns
+`nil, "not started (leshper lua check)"`, and a timer gets a handle that never
+fires. No bytecode cache is written. Modules named by `lesh.lazy` are loaded
+after a clean run, so their mistakes show too. Output is one line of non-zero
+counts, then one line per warning, then the error:
+
+```
+$ leshper lua check
+init.lua: 2 theme slots, 9 aliases, 1 key, 1 prompt
+```
+
+It works in a script too (`lesh -c 'leshper lua check'`).
