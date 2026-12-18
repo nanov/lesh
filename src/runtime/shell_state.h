@@ -901,24 +901,33 @@ public:
 	void set_tty_fd(int fd) noexcept { _tty_fd = fd; }
 	[[nodiscard]] int tty_fd() const noexcept { return _tty_fd; }
 
-	// Whether a child this shell forks gets a process group of its own (#237).
+	// Whether a child this shell forks gets a process group of its own (#237,
+	// #304).
 	//
-	// TRUE EVERYWHERE BUT INSIDE A COMMAND SUBSTITUTION. A `$( )` child stays in
-	// the group of the shell that forked it - which at a prompt is the terminal's
-	// foreground group - and so does everything it runs, pipelines and
-	// subshells included. Measured on this machine over a pty, `ps -o pgid,tpgid`
-	// from inside `$(cmd)`, `$(cmd | cat)` and `$( (cmd) )`: zsh and bash both
-	// report the interactive shell's own pgid for every one, and that is what
-	// lets `$(atuin search -i)` and `$(... | fzf)` read the terminal. A group of
-	// its own made the child a background job: `x=$(head -1)` at the prompt
-	// failed with EIO, and atuin's stock widget hung on a stopped `stty`.
+	// ONLY UNDER JOB CONTROL, and lesh's job control is the interactive session's:
+	// the host turns this on where it takes the terminal (`start_job_control`)
+	// and off where it gives it back. POSIX: a shell without job control - every
+	// script, `-c` and `-i` on a pipe, and `set -m` is inert (ADR-0001) - creates
+	// no process groups, so each child it runs, foreground or `&`, a pipeline
+	// stage or a `( )`, stays in the shell's own group. That is what dash, bash
+	// and zsh do, and it is what makes a terminal Ctrl-C reach the command a
+	// script is waiting on and a `killpg` of a script reach its children.
 	//
-	// SET ONCE, in the substitution's child, and inherited by fork from there:
-	// nothing inside a substitution can form a group again, which is the whole
-	// of what zsh does. It does not touch `_tty_fd`: the child is still detached
-	// and hands the terminal to nobody - it simply never left the group that has
-	// it.
-	void stop_forming_process_groups() noexcept { _forms_process_groups = false; }
+	// AND NEVER INSIDE A COMMAND SUBSTITUTION, even under job control. A `$( )`
+	// child stays in the group of the shell that forked it - which at a prompt is
+	// the terminal's foreground group - and so does everything it runs,
+	// pipelines and subshells included. Measured on this machine over a pty,
+	// `ps -o pgid,tpgid` from inside `$(cmd)`, `$(cmd | cat)` and `$( (cmd) )`:
+	// zsh and bash both report the interactive shell's own pgid for every one,
+	// and that is what lets `$(atuin search -i)` and `$(... | fzf)` read the
+	// terminal. A group of its own made the child a background job: `x=$(head
+	// -1)` at the prompt failed with EIO, and atuin's stock widget hung on a
+	// stopped `stty`. Turned off once, in the substitution's child, and
+	// inherited by fork from there: nothing inside a substitution can form a
+	// group again, which is the whole of what zsh does. It does not touch
+	// `_tty_fd`: the child is still detached and hands the terminal to nobody -
+	// it simply never left the group that has it.
+	void set_forms_process_groups(bool v) noexcept { _forms_process_groups = v; }
 	[[nodiscard]] bool forms_process_groups() const noexcept { return _forms_process_groups; }
 
 	// Whether an external command that needs no terminal handoff may start with
@@ -1242,8 +1251,9 @@ private:
 	// Non-owning; see set_tty_fd. -1 in every non-interactive shell and in every
 	// detached subshell, which is what makes the terminal handoff opt-in.
 	int _tty_fd = -1;
-	// See stop_forming_process_groups. False only inside a command substitution.
-	bool _forms_process_groups = true;
+	// See set_forms_process_groups. True only under the interactive session's job
+	// control, and never inside a command substitution.
+	bool _forms_process_groups = false;
 	// See spawns_without_fork.
 	bool _spawns_without_fork = true;
 	// See captured_output.

@@ -2814,6 +2814,91 @@ constexpr const char* kParentShell = "/bin/sh";
 
 } // namespace
 
+TEST(UiPty, ControlCEndsAScriptAndTheCommandItIsWaitingOn) {
+	// #304. `lesh script.sh` started from an interactive shell is that shell's
+	// foreground job, and with no job control of its own every command the
+	// script runs stays in that one group - so the terminal's SIGINT reaches the
+	// `sleep` as well as the script. In a group of its own the sleep was out of
+	// the driver's reach: the script died and left it running. dash is run the
+	// same way on the same pty, and the two must report the same status.
+	const scratch_home home{kRc};
+	const std::string script = home.path() + "/script.sh";
+	std::ofstream{script} << "echo started\n"
+	                         "/bin/sh -c 'echo $$ >\"$HOME/sleep.pid\"; exec /bin/sleep 30'\n"
+	                         "echo after-sleep\n";
+	shell_on_a_pty shell{home, "xterm-256color", nullptr, 120, 24, kParentShell};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for("parent$ "));
+
+	std::vector<std::string> runners{"\"$LESH\""};
+	if (::access("/bin/dash", X_OK) == 0)
+		runners.emplace_back("/bin/dash");
+	const std::string pid_file = home.path() + "/sleep.pid";
+	for (std::size_t at = 0; at < runners.size(); ++at) {
+		const std::string tag = std::to_string(at);
+		std::remove(pid_file.c_str());
+		shell.type(runners[at] + " ~/script.sh; echo status" + tag + "=$((0 + $?))\r");
+		ASSERT_TRUE(shell.wait_for("started", at + 1)) << runners[at] << ": " << shell.seen();
+		// The sleep is running once its pid is written; the Ctrl-C must land then.
+		pid_t sleep_pid = 0;
+		for (int i = 0; i < 500 && sleep_pid <= 0; ++i) {
+			std::this_thread::sleep_for(std::chrono::milliseconds{10});
+			std::ifstream{pid_file} >> sleep_pid;
+		}
+		ASSERT_GT(sleep_pid, 0) << runners[at] << ": " << shell.seen();
+		std::this_thread::sleep_for(std::chrono::milliseconds{100});
+		shell.type("\x03");
+		EXPECT_TRUE(shell.wait_for("status" + tag + "=130"))
+			<< runners[at] << ": " << shell.seen();
+		bool gone = false;
+		for (int i = 0; i < 500 && !gone; ++i) {
+			gone = ::kill(sleep_pid, 0) == -1 && errno == ESRCH;
+			if (!gone)
+				std::this_thread::sleep_for(std::chrono::milliseconds{10});
+		}
+		EXPECT_TRUE(gone) << runners[at] << ": Ctrl-C left the script's sleep running";
+		if (!gone)
+			(void)::kill(sleep_pid, SIGKILL);
+	}
+	EXPECT_EQ(shell.count_of("after-sleep"), 0u) << shell.seen();
+}
+
+TEST(UiPtyExecution, AnInteractiveShellsJobsEachLeadAGroupInBothModes) {
+	// JOB CONTROL FORMS THE GROUPS, AND ONLY JOB CONTROL (#304). A script keeps
+	// every child in its own group; the interactive session turns forming on, so
+	// a foreground command, a pipeline stage, the command inside a `( )` and an
+	// `&` job each run in a group that is not the shell's. The terminal probes
+	// above cannot tell this apart: a child left in the shell's group would be
+	// the foreground group too.
+	//
+	// `$$` is expanded by lesh, so `$0` is the interactive shell's pid - its
+	// pgid, since it leads its own group - and `$$` inside the single quotes is
+	// the pid of the `sh` that is the job.
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+
+		auto probe = [](std::string_view tag) {
+			return std::string{R"(sh -c 'g=$(ps -o pgid= -p $$); [ -n "$g" ] && )"
+			                   R"([ "$g" != "$0" ] && echo )"} +
+			       std::string{tag} + R"($((1 + 1))=own || echo )" + std::string{tag} +
+			       R"($((1 + 1))=shared' $$)";
+		};
+		shell.type(probe("fg") + "\r");
+		EXPECT_TRUE(shell.wait_for("fg2=own")) << mode_name(execution) << ": " << shell.seen();
+		shell.type("sleep 1 | " + probe("pipe") + "\r");
+		EXPECT_TRUE(shell.wait_for("pipe2=own")) << mode_name(execution) << ": " << shell.seen();
+		shell.type("(" + probe("sub") + ")\r");
+		EXPECT_TRUE(shell.wait_for("sub2=own")) << mode_name(execution) << ": " << shell.seen();
+		shell.type(probe("bg") + " &\r");
+		EXPECT_TRUE(shell.wait_for("bg2=own")) << mode_name(execution) << ": " << shell.seen();
+		EXPECT_EQ(shell.count_of("2=shared"), 0u) << mode_name(execution) << ": " << shell.seen();
+	}
+}
+
+
 TEST(UiPtyExecution, ControlZWhileTheRcRunsDoesNotStopTheShellInBothModes) {
 	// zsh and bash ignore SIGTSTP before they read a startup file. lesh ignored
 	// it only when the signal hub installed, after the rc, so a Ctrl-Z in a

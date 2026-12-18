@@ -1561,6 +1561,10 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	// AND THE WHOLE OF JOB CONTROL'S STARTUP SINCE #243: wait to be the
 	// foreground job, ignore SIGTSTP as well, lead a process group of our own.
 	// Ctrl-Z in a builtin-only stretch of the rc used to stop the shell itself.
+	//
+	// JOB CONTROL IS ON FROM HERE, so a child forms a process group of its own
+	// (#304): the runtime's default is a script's, where it never does.
+	_state.set_forms_process_groups(true);
 	_loop.start_job_control();
 	// INIT.LUA, THEN THE RC (#258, ADR-0012): both run when both exist, Lua
 	// first, so a `.leshrc` that is being migrated keeps the last word. Same
@@ -1640,6 +1644,7 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	// And the terminal back to the group that had it before us (#243), after
 	// the trap - whose commands are still this session's foreground jobs.
 	_loop.end_job_control();
+	_state.set_forms_process_groups(false);
 	return status;
 }
 
