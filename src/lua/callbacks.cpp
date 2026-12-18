@@ -179,6 +179,50 @@ std::int32_t callbacks::remove_hook(std::uint64_t id) {
 	return LESH_ERR_NOTFOUND;
 }
 
+void callbacks::push_hook_list(lua_State* L) const {
+	lua_newtable(L);
+	int n = 0;
+	for (const std::unique_ptr<hook_record>& each : _hooks) {
+		const hook_record& record = *each;
+		if (!record.live)
+			continue;
+		lua_createtable(L, 0, 4);
+		char name[32];
+		size_t length = 0;
+		if (lesh_hook_event_name(record.event, name, sizeof name, &length) == LESH_OK) {
+			lua_pushlstring(L, name, length);
+			lua_setfield(L, -2, "event");
+		}
+		if (!record.file.empty()) {
+			lua_pushlstring(L, record.file.data(), record.file.size());
+			lua_setfield(L, -2, "file");
+			lua_pushinteger(L, record.line);
+			lua_setfield(L, -2, "line");
+		}
+		lua_pushnumber(L, static_cast<lua_Number>(record.errors));
+		lua_setfield(L, -2, "errors");
+		lua_rawseti(L, -2, ++n);
+	}
+}
+
+void callbacks::deliver_since(std::size_t mark, const lesh_hook_event& event) {
+	// By index and up to the size now: a handler subscribing another while it
+	// runs adds one this delivery does not reach, as the shell's dispatch does.
+	const std::size_t count = _hooks.size();
+	for (std::size_t i = mark; i < count; ++i) {
+		hook_record* const record = _hooks[i].get();
+		if (record->live && record->event == event.event)
+			on_event(_shell, &event, record);
+	}
+}
+
+bool callbacks::has_builtin(std::string_view name) const noexcept {
+	for (const std::unique_ptr<builtin_record>& each : _builtins)
+		if (each->name == name)
+			return true;
+	return false;
+}
+
 void callbacks::on_event(lesh_shell*, const lesh_hook_event* event, void* record_) {
 	auto& record = *static_cast<hook_record*>(record_);
 	if (!record.live || event == nullptr)

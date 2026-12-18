@@ -1,0 +1,360 @@
+#include "lua/lazy.h"
+
+#include "leshper/abi.h"
+#include "lua/callbacks.h"
+#include "lua/check.h"
+#include "lua/key_bindings.h"
+#include "lua/runtime.h"
+#include "runtime/abi.h"
+#include "runtime/executor.h"
+#include "runtime/shell_state.h"
+
+extern "C" {
+#include "lauxlib.h"
+#include "lua.h"
+}
+
+#include <cstdio>
+#include <string_view>
+
+// See lazy.h. Nothing here raises into Lua except `add`, which does so only
+// before it has made anything.
+
+namespace lesh::lua {
+
+struct lazy::key_trigger {
+	spec* owner = nullptr;
+	std::uint32_t map = 0;
+	std::vector<std::uint32_t> codes;
+	std::string label;        // the key as the config wrote it, for a warning
+	std::string placeholder;  // `lazy_key_<n>`
+	std::string previous;     // what the key ran before; empty when unbound
+	bool bound = false;       // the placeholder is in the keymap
+	bool restored = false;    // the module did not bind it; `previous` is back
+};
+
+struct lazy::command_trigger {
+	spec* owner = nullptr;
+	std::string name;
+	bool registered = false;  // the placeholder builtin is in the table
+};
+
+struct lazy::event_trigger {
+	spec* owner = nullptr;
+	std::uint64_t id = 0;
+	bool subscribed = false;
+};
+
+struct lazy::spec {
+	enum class phase : std::uint8_t { waiting, loading, loaded, failed };
+	lazy* self = nullptr;
+	std::string module;
+	std::string file;
+	std::uint32_t line = 0;
+	std::uint64_t origin = 0;
+	phase at = phase::waiting;
+	std::vector<std::unique_ptr<key_trigger>> keys;
+	std::vector<std::unique_ptr<command_trigger>> commands;
+	std::vector<std::unique_ptr<event_trigger>> events;
+};
+
+namespace {
+
+lesh_shell* shell_handle(runtime& owner) { return ::lesh::runtime::abi_handle(owner.shell()); }
+
+// The action bound to `codes` in `map`, or empty. Config-time and trigger-time
+// only, never per key that is not a lazy one.
+std::string bound_to(lesh_registry* registry, std::uint32_t map,
+                     const std::vector<std::uint32_t>& codes) {
+	char buffer[128];
+	size_t length = 0;
+	const int32_t rc = lesh_keymap_lookup(registry, map, codes.data(), codes.size(), buffer,
+	                                      sizeof buffer, &length);
+	if (rc == LESH_OK)
+		return std::string{buffer, length};
+	if (rc != LESH_ERR_TOOSMALL)
+		return {};
+	std::string name(length, '\0');
+	(void)lesh_keymap_lookup(registry, map, codes.data(), codes.size(), name.data(), name.size(),
+	                         &length);
+	return name;
+}
+
+// Binds `codes` in `map` to `action` (empty unbinds).
+bool bind_codes(lesh_registry* registry, std::uint32_t map, const std::vector<std::uint32_t>& codes,
+          std::string_view action, std::uint64_t origin) {
+	std::uint32_t id = 0;
+	if (!action.empty() && lesh_action_id(registry, action.data(), action.size(), &id) != LESH_OK)
+		return false;
+	const size_t count = codes.size();
+	int32_t status = LESH_OK;
+	return lesh_keymap_bind_from(registry, &map, codes.data(), &count, &id, 1, origin, &status) == 0
+	       && status == LESH_OK;
+}
+
+// A word as the shell would read it back: bare when it holds nothing the
+// shell treats specially, else single-quoted.
+void append_word(std::string& line, std::string_view word) {
+	bool plain = !word.empty();
+	for (const char c : word)
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+		      || c == '-' || c == '.' || c == '/' || c == ',' || c == ':' || c == '+' || c == '@'
+		      || c == '%'))
+			plain = false;
+	if (!line.empty())
+		line.push_back(' ');
+	if (plain) {
+		line.append(word);
+		return;
+	}
+	line.push_back('\'');
+	for (const char c : word) {
+		if (c == '\'')
+			line.append("'\\''");
+		else
+			line.push_back(c);
+	}
+	line.push_back('\'');
+}
+
+void report(runtime& owner, key_bindings& tasks, std::string_view text) {
+	if (check_counts* const counts = tasks.check(); counts != nullptr) {
+		counts->warnings.emplace_back(text);
+		return;
+	}
+	(void)lesh_report(shell_handle(owner), text.data(), text.size());
+}
+
+} // namespace
+
+lazy::lazy(lua_State* L, runtime& owner, key_bindings& tasks, callbacks& shell_callbacks) noexcept
+	: _L(L), _owner(owner), _tasks(tasks), _callbacks(shell_callbacks) {}
+
+lazy::~lazy() {
+	// THE SHELL OUTLIVES THIS OBJECT: every row and subscription still the
+	// placeholder's goes, so nothing calls a trigger that is about to be freed.
+	// A placeholder action stays registered, as every Lua action does; the
+	// session tears the editor down before it dispatches again.
+	lesh_shell* const shell = shell_handle(_owner);
+	for (const std::unique_ptr<spec>& s : _specs) {
+		for (const std::unique_ptr<command_trigger>& c : s->commands)
+			if (c->registered && !_callbacks.has_builtin(c->name))
+				(void)lesh_builtin_unregister(shell, c->name.data(), c->name.size());
+		for (const std::unique_ptr<event_trigger>& e : s->events)
+			if (e->subscribed)
+				(void)lesh_hook_remove(shell, e->id);
+	}
+}
+
+std::size_t lazy::loaded() const noexcept {
+	std::size_t n = 0;
+	for (const std::unique_ptr<spec>& s : _specs)
+		if (s->at == spec::phase::loaded || s->at == spec::phase::failed)
+			++n;
+	return n;
+}
+
+int lazy::add(lua_State* L) {
+	// (module, keys, commands, events, file, line), every type checked by the
+	// prelude.
+	size_t module_len = 0;
+	const char* const module = luaL_checklstring(L, 1, &module_len);
+	lesh_shell* const shell = shell_handle(_owner);
+	lesh_registry* const registry = _tasks.registry();
+
+	auto made = std::make_unique<spec>();
+	spec& s = *made;
+	s.self = this;
+	s.module.assign(module, module_len);
+	if (lua_type(L, 5) == LUA_TSTRING) {
+		size_t n = 0;
+		const char* const file = lua_tolstring(L, 5, &n);
+		s.file.assign(file, n);
+	}
+	s.line = static_cast<std::uint32_t>(lua_tointeger(L, 6));
+	const auto where = _owner.shell().make_origin(s.file, s.line);
+	s.origin = (std::uint64_t{where.file} << 32) | where.line;
+
+	// COMMANDS FIRST: the one refusal that raises, and nothing is registered
+	// when it does.
+	const auto commands = static_cast<int>(lua_objlen(L, 3));
+	for (int i = 1; i <= commands; ++i) {
+		lua_rawgeti(L, 3, i);
+		size_t n = 0;
+		const char* const name = lua_tolstring(L, -1, &n);
+		auto c = std::make_unique<command_trigger>();
+		c->owner = &s;
+		c->name.assign(name, n);
+		const int32_t rc = lesh_builtin_register(shell, c->name.data(), c->name.size(), &on_command,
+		                                         c.get());
+		if (rc != LESH_OK) {
+			for (const std::unique_ptr<command_trigger>& done : s.commands)
+				(void)lesh_builtin_unregister(shell, done->name.data(), done->name.size());
+			return 1;   // the name, still on the stack
+		}
+		lua_pop(L, 1);
+		c->registered = true;
+		s.commands.push_back(std::move(c));
+	}
+
+	// KEYS: `{ map, n, code1..coden, ... }`, each bound to a placeholder of its
+	// own, which remembers what the key ran before.
+	const auto total = static_cast<int>(lua_objlen(L, 2));
+	for (int at = 1; at + 1 <= total;) {
+		lua_rawgeti(L, 2, at);
+		lua_rawgeti(L, 2, at + 1);
+		const auto map = static_cast<std::uint32_t>(lua_tointeger(L, -2));
+		const auto n = static_cast<int>(lua_tointeger(L, -1));
+		lua_pop(L, 2);
+		auto k = std::make_unique<key_trigger>();
+		k->owner = &s;
+		k->map = map;
+		for (int j = 0; j < n; ++j) {
+			lua_rawgeti(L, 2, at + 2 + j);
+			k->codes.push_back(static_cast<std::uint32_t>(lua_tonumber(L, -1)));
+			lua_pop(L, 1);
+		}
+		at += 2 + n;
+		if (registry == nullptr)
+			continue;
+		k->placeholder = "lazy_key_" + std::to_string(++_next_action);
+		k->previous = bound_to(registry, map, k->codes);
+		if (lesh_action_register(registry, k->placeholder.c_str(), &on_key, k.get()) != LESH_OK)
+			continue;
+		k->bound = bind_codes(registry, map, k->codes, k->placeholder, s.origin);
+		if (k->bound)
+			s.keys.push_back(std::move(k));
+	}
+
+	// EVENTS.
+	const auto events = static_cast<int>(lua_objlen(L, 4));
+	for (int i = 1; i <= events; ++i) {
+		lua_rawgeti(L, 4, i);
+		const auto event = static_cast<std::uint32_t>(lua_tointeger(L, -1));
+		lua_pop(L, 1);
+		auto e = std::make_unique<event_trigger>();
+		e->owner = &s;
+		if (lesh_hook_add(shell, event, &on_event, e.get(), &e->id) == LESH_OK) {
+			e->subscribed = true;
+			s.events.push_back(std::move(e));
+		}
+	}
+	_specs.push_back(std::move(made));
+	return 0;
+}
+
+void lazy::load(spec& s) {
+	if (s.at != spec::phase::waiting)
+		return;
+	s.at = spec::phase::loading;
+	// The events go first, whichever trigger fired: a module loads once.
+	lesh_shell* const shell = shell_handle(_owner);
+	for (const std::unique_ptr<event_trigger>& e : s.events)
+		if (e->subscribed) {
+			(void)lesh_hook_remove(shell, e->id);
+			e->subscribed = false;
+		}
+	if (_lane == nullptr) {
+		_lane = lua_newthread(_L);
+		_lane_ref = luaL_ref(_L, LUA_REGISTRYINDEX);
+	}
+	lua_State* const L = _lane;
+	const int base = lua_gettop(L);
+	// A LAZY LOAD IS CONFIG TIME: the module may call what init.lua may.
+	_tasks.enter_config();
+	lua_getglobal(L, "require");
+	lua_pushlstring(L, s.module.data(), s.module.size());
+	const bool ok = lua_pcall(L, 1, 0, 0) == 0;
+	_tasks.leave_config();
+	if (!ok) {
+		const char* const message = lua_tostring(L, -1);
+		std::string text = "lazy module '" + s.module + "': ";
+		text += message != nullptr ? message : "(error object is not a string)";
+		report(_owner, _tasks, text);
+	}
+	lua_settop(L, base);
+	s.at = ok ? spec::phase::loaded : spec::phase::failed;
+	settle(s);
+}
+
+void lazy::settle(spec& s) {
+	lesh_registry* const registry = _tasks.registry();
+	for (const std::unique_ptr<key_trigger>& k : s.keys) {
+		if (!k->bound || registry == nullptr)
+			continue;
+		k->bound = false;
+		// STILL THE PLACEHOLDER: the module did not bind it, so what it ran
+		// before comes back.
+		if (bound_to(registry, k->map, k->codes) == k->placeholder) {
+			(void)bind_codes(registry, k->map, k->codes, k->previous, 0);
+			k->restored = true;
+		}
+	}
+	lesh_shell* const shell = shell_handle(_owner);
+	for (const std::unique_ptr<command_trigger>& c : s.commands) {
+		if (!c->registered)
+			continue;
+		c->registered = false;
+		// A module that registered the name as a builtin replaced this row;
+		// otherwise the placeholder goes, and the name means whatever else it
+		// means - a function the module defined, an alias, a program.
+		if (!_callbacks.has_builtin(c->name))
+			(void)lesh_builtin_unregister(shell, c->name.data(), c->name.size());
+	}
+}
+
+void lazy::load_all() {
+	for (std::size_t i = 0; i < _specs.size(); ++i)
+		load(*_specs[i]);
+}
+
+std::int32_t lazy::on_key(lesh_editor* editor, const lesh_invocation* how, void* trigger) {
+	auto& k = *static_cast<key_trigger*>(trigger);
+	spec& s = *k.owner;
+	lazy& self = *s.self;
+	lesh_registry* const registry = self._tasks.registry();
+	self.load(s);
+	if (registry == nullptr)
+		return LESH_OK;
+	// THE KEY RUNS: what the module bound it to, or what it ran before.
+	const std::string target = bound_to(registry, k.map, k.codes);
+	if (target.empty() || target == k.placeholder)
+		return LESH_OK;
+	if (k.restored && s.at == spec::phase::loaded) {
+		const std::string text = "lazy module '" + s.module + "' (" + s.file + ":"
+		                         + std::to_string(s.line) + ") did not bind the key it waited for";
+		report(self._owner, self._tasks, text);
+	}
+	return lesh_action_invoke(editor, target.c_str(), how);
+}
+
+std::int32_t lazy::on_command(lesh_shell*, char** argv, void* trigger) {
+	auto& c = *static_cast<command_trigger*>(trigger);
+	spec& s = *c.owner;
+	lazy& self = *s.self;
+	self.load(s);
+	// A command that fired while its own module was loading - the module ran
+	// it at load time - has nothing to hand on to yet.
+	if (s.at == spec::phase::loading)
+		return 127;
+	// Run again by its argv, the placeholder gone: the command search finds
+	// what the module made of the name.
+	std::string line;
+	for (char** at = argv; at != nullptr && *at != nullptr; ++at)
+		append_word(line, *at);
+	return self._owner.executor().run_eval(line);
+}
+
+void lazy::on_event(lesh_shell*, const lesh_hook_event* event, void* trigger) {
+	auto& e = *static_cast<event_trigger*>(trigger);
+	spec& s = *e.owner;
+	lazy& self = *s.self;
+	if (event == nullptr || s.at != spec::phase::waiting)
+		return;
+	const std::size_t mark = self._callbacks.hook_mark();
+	self.load(s);
+	// THE EVENT THAT LOADED IT reaches the handlers the module subscribed.
+	self._callbacks.deliver_since(mark, *event);
+}
+
+} // namespace lesh::lua

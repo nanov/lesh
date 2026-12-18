@@ -1,0 +1,52 @@
+#pragma once
+
+// `leshper lua check` (#277): the console that dry-runs a Lua config.
+//
+// A CHECK IS A REAL RUN AGAINST A SCRATCH WORLD. Each call builds what a new
+// interactive shell would hand init.lua - a shell state seeded from the
+// environment with the live shell's options and extension builtins, an editor
+// registry with the default keymaps and built-in actions, a prompt engine with
+// the shipped modules - and a Lua state over them with `check_counts` attached
+// (lua/check.h). Every setter runs and is checked as it would be at startup,
+// into tables that are freed when the call returns; what reaches outside the
+// process (`lesh.cmd`, `lesh.run`, `lesh.job`, a timer) is counted and stubbed.
+// The live shell, its editor and its Lua state are never touched.
+//
+// `lesh.lazy` modules are loaded at the end of a clean run, so their errors
+// show now rather than on their first key.
+
+#include "lua/locations.h"
+#include "runtime/builtins.h"
+
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace lesh::runtime {
+class shell_state;
+}
+namespace lesh::ui::prompt {
+class engine;
+}
+
+namespace lesh::ui {
+
+class lua_check_console final : public runtime::lua_console {
+public:
+	using prompt_installer = void (*)(prompt::engine&);
+
+	// `live` lends its options and extension builtins to each scratch shell;
+	// `install` is the shipped prompt modules' installer, or null.
+	lua_check_console(const runtime::shell_state& live, lua::locations where,
+	                  prompt_installer install) noexcept
+		: _live(live), _where(std::move(where)), _install(install) {}
+
+	int check(std::string_view file, std::string& out) override;
+
+private:
+	const runtime::shell_state& _live;
+	lua::locations _where;
+	prompt_installer _install;
+};
+
+} // namespace lesh::ui

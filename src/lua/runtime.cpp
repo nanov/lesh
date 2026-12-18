@@ -6,6 +6,7 @@
 #include "lua/timers.h"
 #include "lua/jobs.h"
 #include "lua/reactors.h"
+#include "lua/lazy.h"
 #include "lua/cache.h"
 #include "runtime/abi.h"
 #include "runtime/executor.h"
@@ -208,7 +209,9 @@ runtime::runtime(lesh::runtime::shell_state& state,
 
 runtime::~runtime() {
 	// Its subscriptions, builtin rows and armed timers go first: the shell and
-	// the editor outlive this.
+	// the editor outlive this. The lazy placeholders before the callbacks,
+	// which they ask whether a module took a command's name over.
+	_lazy.reset();
 	_timers.reset();
 	_callbacks.reset();
 	// The children: killed and reaped, before the state their callbacks lived in.
@@ -232,6 +235,12 @@ void runtime::attach_editor(lesh_registry* registry, binding_host* host) noexcep
 	}
 	if (_callbacks != nullptr)
 		_callbacks->set_prompt(_prompt, registry);
+}
+
+void runtime::set_check(check_counts* counts) noexcept {
+	_check = counts;
+	if (_bindings != nullptr)
+		_bindings->set_check(counts);
 }
 
 void runtime::attach_prompt(const prompt_abi* verbs) noexcept {
@@ -296,6 +305,8 @@ lua_State* runtime::state() {
 	_reactors = std::make_unique<reactors>(*_bindings);
 	_bindings->set_reactors(_reactors.get());
 	_callbacks->set_jobs(_jobs.get());
+	_bindings->set_check(_check);
+	_lazy = std::make_unique<lazy>(L, *this, *_bindings, *_callbacks);
 	install_lesh_global(L, *this);
 	_L = L;
 	return _L;
@@ -305,7 +316,11 @@ bool runtime::call_loaded(int load_status, std::string_view chunkname) {
 	lua_State* const L = _L;
 	if (load_status == 0) {
 		interpret_only(L);
+		// CONFIG TIME (#277) for as long as the chunk runs: what `lesh.lazy`
+		// asks before it agrees to anything.
+		_bindings->enter_config();
 		load_status = lua_pcall(L, 0, 0, 0);
+		_bindings->leave_config();
 		if (load_status == 0) {
 			_last_error.clear();
 			return true;

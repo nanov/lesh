@@ -514,22 +514,25 @@ bool encoded_keys_are_text(std::string_view encoded) noexcept {
 // keymap
 // ---------------------------------------------------------------------------
 
-void keymap::bind(std::string_view keys, std::string_view action) {
+void keymap::bind(std::string_view keys, std::string_view action, std::uint64_t origin) {
 	if (keys.empty())
 		return;
 	const auto at = std::lower_bound(_entries.begin(), _entries.end(), keys, by_keys{});
 	if (at != _entries.end() && std::string_view{at->keys} == keys) {
-		if (action.empty())
+		if (action.empty()) {
 			_entries.erase(at);
-		else
+		} else {
 			at->action.assign(action);
+			if (origin != 0)
+				at->origin = origin;
+		}
 		return;
 	}
 	if (action.empty())
 		return;
 	if (keys.size() >= encoded_key_size && keys[keys.size() - encoded_key_size] == kind_class)
 		has_classes = true;
-	_entries.insert(at, entry{std::string(keys), std::string(action)});
+	_entries.insert(at, entry{std::string(keys), std::string(action), origin});
 }
 
 bool keymap::unbind(std::string_view keys) {

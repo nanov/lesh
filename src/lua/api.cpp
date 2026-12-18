@@ -2,13 +2,16 @@
 
 #include "leshper/abi.h"
 #include "lua/callbacks.h"
+#include "lua/check.h"
 #include "lua/key_bindings.h"
+#include "lua/lazy.h"
 #include "lua/run.h"
 #include "lua/timers.h"
 #include "lua/jobs.h"
 #include "lua/reactors.h"
 #include "lua/runtime.h"
 #include "runtime/abi.h"
+#include "runtime/shell_state.h"
 
 #include <optional>
 #include <string>
@@ -48,6 +51,12 @@ constexpr int kKeyBatch = 4;
 
 lesh_shell* shell_of(lua_State* L) {
 	return static_cast<lesh_shell*>(lua_touserdata(L, lua_upvalueindex(1)));
+}
+
+// A dry run's counts (#277, check.h), or null outside `leshper lua check`.
+// Upvalue 3 is the key bindings, which carry them.
+check_counts* check_of(lua_State* L) {
+	return static_cast<key_bindings*>(lua_touserdata(L, lua_upvalueindex(3)))->check();
 }
 
 const char* status_name(int32_t rc) {
@@ -224,6 +233,21 @@ int text_batch(lua_State* L, const char* who, kind k, text_setter verb) {
 	lesh_origin where{};
 	const int32_t failed = verb(shell_of(L), b.names, b.name_lens, b.values, b.value_lens, n,
 	                            origin_of(L, where), b.status);
+	if (check_counts* const counts = check_of(L); counts != nullptr) {
+		for (size_t i = 0; i < n; ++i) {
+			const std::string_view name{b.names[i], b.name_lens[i]};
+			if (b.status[i] != LESH_OK)
+				continue;
+			if (verb == &lesh_alias_set)
+				++counts->aliases;
+			else if (verb == &lesh_env_set)
+				++counts->env;
+			else if (name.starts_with("LESH_COLOR_"))
+				++counts->theme;
+			else
+				++counts->variables;
+		}
+	}
 	return settle(L, who, b, failed, anchors, anchored);
 }
 
@@ -297,6 +321,9 @@ int api_option_set(lua_State* L) {
 	lesh_origin where{};
 	const int32_t failed = lesh_option_set(shell_of(L), b.names, b.name_lens, b.enables, n,
 	                                       origin_of(L, where), b.status);
+	if (check_counts* const counts = check_of(L); counts != nullptr)
+		for (size_t i = 0; i < n; ++i)
+			counts->options += b.status[i] == LESH_OK ? 1 : 0;
 	return settle(L, "option_set", b, failed, 0, 0);
 }
 
@@ -327,6 +354,10 @@ int api_report(lua_State* L) {
 		luaL_error(L, "lesh.api.report: text must be a string, not %s", luaL_typename(L, 1));
 	size_t length = 0;
 	const char* const text = lua_tolstring(L, 1, &length);
+	if (check_counts* const counts = check_of(L); counts != nullptr) {
+		counts->warnings.emplace_back(text, length);
+		return 0;
+	}
 	(void)lesh_report(shell_of(L), text, length);
 	return 0;
 }
@@ -414,6 +445,8 @@ int api_keymap_create(lua_State* L) {
 	if (reg == nullptr)
 		return push_failure(L, LESH_ERR_NOTFOUND);
 	uint32_t id = 0;
+	if (check_counts* const counts = check_of(L); counts != nullptr)
+		++counts->keymaps;
 	return push_id(L, lesh_keymap_create(reg, name, n, copy_of, &id), id, "keymap_create");
 }
 
@@ -508,10 +541,22 @@ int api_keymap_bind(lua_State* L) {
 		}
 		at += 3 + b.counts[i];
 	}
-	const int32_t failed =
-		lesh_keymap_bind(reg, b.keymaps, b.keys, b.counts, b.actions, entries, b.status);
+	// Arguments 2 and 3, the statement's file and line, travel with every entry
+	// (#277): the shell interns the file, as it does for a variable's origin.
+	std::uint64_t origin = 0;
+	if (lua_type(L, 2) == LUA_TSTRING) {
+		size_t file_len = 0;
+		const char* const file = lua_tolstring(L, 2, &file_len);
+		const auto where = bindings_of(L).shell().make_origin(
+			std::string_view{file, file_len}, static_cast<uint32_t>(lua_tointeger(L, 3)));
+		origin = (std::uint64_t{where.file} << 32) | where.line;
+	}
+	const int32_t failed = lesh_keymap_bind_from(reg, b.keymaps, b.keys, b.counts, b.actions,
+	                                             entries, origin, b.status);
 	if (failed == LESH_ERR_INVAL)
 		luaL_error(L, "lesh.api.keymap_bind: invalid argument");
+	if (check_counts* const counts = check_of(L); counts != nullptr)
+		counts->keys += entries - static_cast<size_t>(failed);
 	lua_pushinteger(L, failed);
 	if (failed == 0)
 		return 1;
@@ -521,6 +566,97 @@ int api_keymap_bind(lua_State* L) {
 			lua_pushstring(L, status_name(b.status[i]));
 			lua_rawseti(L, -2, static_cast<int>(i + 1));
 		}
+	return 2;
+}
+
+// Pushes an origin tag's file and line onto `t` as `file` and `line`, or
+// nothing for a tag of 0.
+void set_origin_fields(lua_State* L, int t, ::lesh::runtime::shell_state& shell, std::uint64_t tag) {
+	const ::lesh::runtime::binding_origin where{static_cast<uint32_t>(tag >> 32),
+	                                            static_cast<uint32_t>(tag & 0xFFFFFFFFu)};
+	const std::string_view file = shell.origin_file(where);
+	if (file.empty())
+		return;
+	lua_pushlstring(L, file.data(), file.size());
+	lua_setfield(L, t, "file");
+	lua_pushinteger(L, where.line);
+	lua_setfield(L, t, "line");
+}
+
+bool keymap_known(lua_State* L, lesh_registry* reg, uint32_t map) {
+	for (size_t i = 0;; ++i) {
+		size_t capacity = 0;
+		char* out = out_buffer(L, 0, capacity);
+		size_t length = 0;
+		int32_t rc = lesh_keymap_name(reg, i, out, capacity, &length);
+		if (rc == LESH_ERR_TOOSMALL) {
+			out = out_buffer(L, length, capacity);
+			rc = lesh_keymap_name(reg, i, out, capacity, &length);
+		}
+		if (rc != LESH_OK)
+			return false;
+		uint32_t id = 0;
+		if (lesh_keymap_id(reg, out, length, &id) == LESH_OK && id == map)
+			return true;
+	}
+}
+
+// `keymap_list(map) -> { { key, action, file, line }, ... }` in table order
+// (#277), or `nil, "notfound"` for an unknown keymap or no editor. `key` is
+// the binding in `bind`'s notation; `file` and `line` only on a binding a Lua
+// statement made.
+int api_keymap_list(lua_State* L) {
+	if (lua_type(L, 1) != LUA_TNUMBER)
+		luaL_error(L, "lesh.api.keymap_list: keymap must be an id, not %s", luaL_typename(L, 1));
+	lesh_registry* const reg = registry_of(L);
+	if (reg == nullptr)
+		return push_failure(L, LESH_ERR_NOTFOUND);
+	const auto map = static_cast<uint32_t>(lua_tointeger(L, 1));
+	lua_newtable(L);
+	const int list = lua_gettop(L);
+	size_t index = 0;
+	for (;; ++index) {
+		size_t capacity = 0;
+		char* out = out_buffer(L, 0, capacity);
+		size_t keys_len = 0;
+		size_t action_len = 0;
+		std::uint64_t origin = 0;
+		// The two strings share the one out buffer: keys first, the action after.
+		int32_t rc = lesh_keymap_entry(reg, map, index, out, capacity, &keys_len, nullptr, 0,
+		                               &action_len, &origin);
+		if (rc == LESH_ERR_NOTFOUND)
+			break;
+		if (keys_len + action_len > capacity)
+			out = out_buffer(L, keys_len + action_len, capacity);
+		rc = lesh_keymap_entry(reg, map, index, out, keys_len, &keys_len, out + keys_len,
+		                       capacity - keys_len, &action_len, &origin);
+		if (rc != LESH_OK)
+			return push_failure(L, rc);
+		lua_createtable(L, 0, 4);
+		lua_pushlstring(L, out, keys_len);
+		lua_setfield(L, -2, "key");
+		lua_pushlstring(L, out + keys_len, action_len);
+		lua_setfield(L, -2, "action");
+		set_origin_fields(L, lua_gettop(L), bindings_of(L).shell(), origin);
+		lua_rawseti(L, list, static_cast<int>(index + 1));
+	}
+	// An empty keymap and an unknown one both end at index 0: ask which, by
+	// walking the names for one whose id this is.
+	if (index == 0 && !keymap_known(L, reg, map))
+		return push_failure(L, LESH_ERR_NOTFOUND);
+	return 1;
+}
+
+// `action_origin(name) -> file, line`, for a Lua action, or nothing (#277).
+int api_action_origin(lua_State* L) {
+	size_t n = 0;
+	const char* const name = check_name(L, "action_origin", n);
+	std::string_view file;
+	uint32_t line = 0;
+	if (!bindings_of(L).action_origin(std::string_view{name, n}, file, line) || file.empty())
+		return 0;
+	lua_pushlstring(L, file.data(), file.size());
+	lua_pushinteger(L, line);
 	return 2;
 }
 
@@ -562,6 +698,10 @@ int api_action_register(lua_State* L) {
 		                                  : "not a snake_case name");
 	if (rc != LESH_OK)
 		return push_failure(L, rc);
+	// A function bound to a key is an action too; the count is of `lesh.action`.
+	if (check_counts* const counts = check_of(L);
+	    counts != nullptr && !std::string_view{name, n}.starts_with("lua_key_"))
+		++counts->actions;
 	uint32_t id = 0;
 	return push_id(L, lesh_action_id(kb.registry(), name, n, &id), id, "action_register");
 }
@@ -657,6 +797,15 @@ int api_run(lua_State* L) {
 	key_bindings& kb = bindings_of(L);
 	if (kb.in_reactor(L))
 		luaL_error(L, "lesh.run is not available in a reactor: it must not fork or wait");
+	// A CHECK RUNS NO PROGRAM (#277): the answer is a run that succeeded with
+	// no output, so the config goes on as it would.
+	if (check_counts* const counts = kb.check(); counts != nullptr) {
+		++counts->programs;
+		run_outcome nothing;
+		nothing.started = true;
+		nothing.code = 0;
+		return push_run_answer(L, nothing);
+	}
 	run_spec* spec = nullptr;
 	if (kb.suspend(L, spec)) {
 		read_run_spec(L, *spec);
@@ -704,6 +853,8 @@ int api_timer_start(lua_State* L) {
 	const char* const file = lua_type(L, 3) == LUA_TSTRING ? lua_tolstring(L, 3, &n) : "";
 	line = static_cast<uint32_t>(lua_tointeger(L, 4));
 	const char* why = nullptr;
+	if (check_counts* const counts = check_of(L); counts != nullptr)
+		++counts->timers;
 	const uint32_t id = timers_of(L).start(L, static_cast<uint64_t>(lua_tonumber(L, 1)), 2,
 	                                       std::string_view{file, n}, line, why);
 	if (id == 0) {
@@ -758,6 +909,14 @@ int api_job(lua_State* L) {
 		luaL_error(L, "lesh.job is not available in a prompt module: it must not fork");
 	if (bindings_of(L).in_reactor(L))
 		luaL_error(L, "lesh.job is not available in a reactor: it must not fork");
+	// A CHECK STARTS NO PROGRAM (#277): the environment-failure answer, which a
+	// config already has to handle.
+	if (check_counts* const counts = check_of(L); counts != nullptr) {
+		++counts->jobs;
+		lua_pushnil(L);
+		lua_pushliteral(L, "not started (leshper lua check)");
+		return 2;
+	}
 	return static_cast<jobs*>(lua_touserdata(L, lua_upvalueindex(6)))->start(L);
 }
 
@@ -781,6 +940,8 @@ int api_reactor_register(lua_State* L) {
 		lua_pushliteral(L, "no line editor");
 		return 2;
 	}
+	if (check_counts* const counts = check_of(L); counts != nullptr)
+		++counts->reactors;
 	return bindings_of(L).lua_reactors()->add(L);
 }
 
@@ -819,6 +980,8 @@ int api_hook_add(lua_State* L) {
 	uint32_t line = 0;
 	const std::string_view file = file_at(L, 3, line);
 	uint64_t id = 0;
+	if (check_counts* const counts = check_of(L); counts != nullptr)
+		++counts->hooks;
 	const int32_t rc = callbacks_of(L).add_hook(L, event, 2, file, line, id);
 	if (rc == LESH_ERR_INVAL)
 		luaL_error(L, "lesh.api.hook_add: invalid argument");
@@ -839,6 +1002,13 @@ int api_hook_remove(lua_State* L) {
 	return 1;
 }
 
+// `hook_list() -> { { event, file, line, errors }, ... }`: the subscribed Lua
+// hooks in subscription order (#277).
+int api_hook_list(lua_State* L) {
+	callbacks_of(L).push_hook_list(L);
+	return 1;
+}
+
 // `builtin_register(name, fn, file, line) -> true` or `nil, "refused"` for a
 // core builtin's name. A name that cannot be a command word raises.
 int api_builtin_register(lua_State* L) {
@@ -847,6 +1017,8 @@ int api_builtin_register(lua_State* L) {
 	luaL_checktype(L, 2, LUA_TFUNCTION);
 	uint32_t line = 0;
 	const std::string_view file = file_at(L, 3, line);
+	if (check_counts* const counts = check_of(L); counts != nullptr)
+		++counts->builtins;
 	const int32_t rc = callbacks_of(L).add_builtin(L, std::string_view{name, n}, 2, file, line);
 	if (rc == LESH_ERR_INVAL)
 		luaL_error(L, "lesh.api.builtin_register: %s: not a command name", name);
@@ -864,6 +1036,8 @@ int api_prompt_module_register(lua_State* L) {
 	luaL_checktype(L, 2, LUA_TFUNCTION);
 	uint32_t line = 0;
 	const std::string_view file = file_at(L, 3, line);
+	if (check_counts* const counts = check_of(L); counts != nullptr)
+		++counts->modules;
 	const int32_t rc = callbacks_of(L).add_module(L, std::string_view{name, n}, 2, file, line);
 	if (rc == LESH_ERR_INVAL)
 		luaL_error(L, "lesh.api.prompt_module_register: %s: not a snake_case name", name);
@@ -1098,6 +1272,8 @@ int api_prompt_set(lua_State* L) {
 		roots[arg - kMain] = p.low;
 	}
 	callbacks& cb = callbacks_of(L);
+	if (check_counts* const counts = check_of(L); counts != nullptr)
+		++counts->prompts;
 	if (cb.prompt() == nullptr || cb.registry() == nullptr) {
 		lua_pushboolean(L, 0);
 		return 1;
@@ -1150,7 +1326,29 @@ int api_prompt_set(lua_State* L) {
 	return 2;
 }
 
+// --- lesh.lazy (#277) ------------------------------------------------------------
+
+// `config_time() -> boolean`: whether a config is loading - what `lesh.lazy`,
+// config-only, asks.
+int api_config_time(lua_State* L) {
+	lua_pushboolean(L, bindings_of(L).in_config() ? 1 : 0);
+	return 1;
+}
+
+// `lazy_register(module, keys, commands, events, file, line)`: nothing, or the
+// command name that is a core builtin's, with nothing registered. Upvalue 7.
+int api_lazy_register(lua_State* L) {
+	luaL_checktype(L, 2, LUA_TTABLE);
+	luaL_checktype(L, 3, LUA_TTABLE);
+	luaL_checktype(L, 4, LUA_TTABLE);
+	if (check_counts* const counts = check_of(L); counts != nullptr)
+		++counts->lazy;
+	return static_cast<lazy*>(lua_touserdata(L, lua_upvalueindex(7)))->add(L);
+}
+
 constexpr luaL_Reg kVerbs[] = {
+	{"config_time", api_config_time},
+	{"lazy_register", api_lazy_register},
 	{"hook_event_id", api_hook_event_id},
 	{"hook_event_name", api_hook_event_name},
 	{"hook_add", api_hook_add},
@@ -1168,6 +1366,9 @@ constexpr luaL_Reg kVerbs[] = {
 	{"keymap_name", api_keymap_name},
 	{"keymap_create", api_keymap_create},
 	{"keymap_bind", api_keymap_bind},
+	{"keymap_list", api_keymap_list},
+	{"action_origin", api_action_origin},
+	{"hook_list", api_hook_list},
 	{"style_check", api_style_check},
 	{"keyboard_protocol", api_keyboard_protocol},
 	{"run", api_run},
@@ -1188,7 +1389,7 @@ constexpr luaL_Reg kVerbs[] = {
 } // namespace
 
 void push_api(lua_State* L, lesh_shell* shell, key_bindings& bindings, callbacks& shell_callbacks,
-              timers& shell_timers, jobs& shell_jobs) {
+              timers& shell_timers, jobs& shell_jobs, lazy& lazy_modules) {
 	lua_createtable(L, 0, static_cast<int>(sizeof kVerbs / sizeof kVerbs[0]));
 	const int api = lua_gettop(L);
 	// The binding's own table, shared by every verb as upvalue 2.
@@ -1203,7 +1404,8 @@ void push_api(lua_State* L, lesh_shell* shell, key_bindings& bindings, callbacks
 		lua_pushlightuserdata(L, &shell_callbacks);
 		lua_pushlightuserdata(L, &shell_timers);
 		lua_pushlightuserdata(L, &shell_jobs);
-		lua_pushcclosure(L, verb.func, 6);
+		lua_pushlightuserdata(L, &lazy_modules);
+		lua_pushcclosure(L, verb.func, 7);
 		lua_setfield(L, api, verb.name);
 	}
 	lua_pop(L, 1);

@@ -54,14 +54,18 @@ std::uint32_t timers::start(lua_State* L, std::uint64_t interval_ms, int fn_inde
 		_records[at]->action = "lua_timer_" + std::to_string(at);
 	}
 	record& r = *_records[at];
-	if (!r.registered) {
+	// A CHECK ARMS NOTHING (#277): the handle is real, so `:stop` works, and the
+	// registry never hears of it.
+	const bool dry = _tasks.check() != nullptr;
+	if (!r.registered && !dry) {
 		if (lesh_action_register(registry, r.action.c_str(), &fire, &r) != LESH_OK) {
 			why = "cannot register the timer's action";
 			return 0;
 		}
 		r.registered = true;
 	}
-	if (lesh_timer_start(registry, interval_ms, r.action.c_str(), &r.timer_id) != LESH_OK) {
+	r.timer_id = 0;
+	if (!dry && lesh_timer_start(registry, interval_ms, r.action.c_str(), &r.timer_id) != LESH_OK) {
 		why = "cannot arm the timer";
 		return 0;
 	}
@@ -90,7 +94,7 @@ bool timers::stop(std::uint32_t id) {
 		return false;
 	record& r = *_records[id - 1];
 	r.armed = false;
-	if (lesh_registry* const registry = _tasks.registry(); registry != nullptr)
+	if (lesh_registry* const registry = _tasks.registry(); registry != nullptr && r.timer_id != 0)
 		(void)lesh_timer_stop(registry, r.timer_id);
 	// A callback of this timer that is waiting keeps its own reference to the
 	// function on its thread; the registry's goes now.

@@ -1162,6 +1162,34 @@ int32_t lesh_keymap_name(lesh_registry* registry, size_t index, char* out, size_
 int32_t lesh_keymap_create(lesh_registry* registry, const char* name, size_t name_len,
                            uint32_t copy_of, uint32_t* out);
 
+/* `lesh_keymap_bind` with an ORIGIN (#277): the binder's own tag for where the
+ * batch came from, stored on every entry it binds and handed back by
+ * `lesh_keymap_entry`. Opaque to the editor; 0 is "none", and a binding made
+ * with 0 (every `bind`, every default) leaves a replaced entry's tag as it was.
+ * Otherwise exactly `lesh_keymap_bind`, which is this with 0. */
+int32_t lesh_keymap_bind_from(lesh_registry* registry, const uint32_t* keymaps,
+                              const uint32_t* keys, const size_t* key_counts,
+                              const uint32_t* actions, size_t count, uint64_t origin,
+                              int32_t* status);
+
+/* The `index`th binding of keymap `keymap` (an id), in table order (#277): its
+ * keys in `bind`'s notation (`<C-x><C-e>`) and its action's name, copied out
+ * under `lesh_buffer_get`'s convention - both lengths are always set, and
+ * LESH_ERR_TOOSMALL when either did not fit - and its origin tag. NOTFOUND past
+ * the last binding or for an unknown keymap. A walk, for config-time listing. */
+int32_t lesh_keymap_entry(lesh_registry* registry, uint32_t keymap, size_t index,
+                          char* keys_out, size_t keys_capacity, size_t* keys_length_out,
+                          char* action_out, size_t action_capacity, size_t* action_length_out,
+                          uint64_t* origin_out);
+
+/* What `n` key codes are bound to in keymap `keymap` (#277): the action's name,
+ * copied out as above. NOTFOUND when nothing is bound to exactly that sequence
+ * or the keymap is unknown; LESH_ERR_INVAL for codes `lesh_keymap_bind` would
+ * refuse. */
+int32_t lesh_keymap_lookup(lesh_registry* registry, uint32_t keymap, const uint32_t* keys,
+                           size_t n, char* action_out, size_t action_capacity,
+                           size_t* action_length_out);
+
 /* Binds a batch: entry `i` binds the next `key_counts[i]` codes of `keys` in
  * keymap `keymaps[i]` to action `actions[i]`, or unbinds them when the action
  * is 0. The same table `bind` edits, so a key bound here costs at a keypress

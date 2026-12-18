@@ -482,10 +482,14 @@ add_library(lesh_lua STATIC
 	src/lua/callbacks.cpp
 	src/lua/callbacks.h
 	src/lua/cache.h
+	src/lua/check.cpp
+	src/lua/check.h
 	src/lua/jobs.cpp
 	src/lua/jobs.h
 	src/lua/key_bindings.cpp
 	src/lua/key_bindings.h
+	src/lua/lazy.cpp
+	src/lua/lazy.h
 	src/lua/reactors.cpp
 	src/lua/reactors.h
 	src/lua/locations.cpp
@@ -560,6 +564,8 @@ add_library(lesh_ui STATIC
 	src/ui/history/vacuum.cpp
 	src/ui/history/vacuum.h
 	src/ui/loop.cpp
+	src/ui/lua_check.cpp
+	src/ui/lua_check.h
 	src/ui/lua_host.cpp
 	src/ui/loop.h
 	src/ui/prompt/abi.h
@@ -697,6 +703,7 @@ add_executable(lesh_tests
 	tests/unit/lua_tests.cpp
 	tests/unit/lua_hooks_tests.cpp
 	tests/unit/lua_keys_tests.cpp
+	tests/unit/lua_lazy_tests.cpp
 	tests/unit/lua_async_tests.cpp
 	tests/unit/lua_reactor_tests.cpp
 	tests/unit/leshper_decoration_tests.cpp
