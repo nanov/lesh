@@ -346,6 +346,42 @@ set -- a b c; shift; echo "$1 $2"; echo $#
 --- set -f disables pathname expansion
 set -f; echo /usr/bin/tru*
 
+--- a pattern in every component walks each level
+mkdir -p a/x b/y c; : > a/x/1; : > b/y/2; : > c/3; echo */*/*
+
+--- a literal component between pattern components is extended by name
+mkdir -p a/in b/in c; : > a/in/f; : > b/in/g; echo */in/*
+
+--- pathname matches are collated byte-wise within a directory
+: > B; : > a; : > a-; : > ab; : > _x; : > 9; echo *
+
+--- a trailing slash in a pattern selects directories and links to them
+mkdir d1 d2; : > f; ln -s d1 l1; ln -s f l2; ln -s nowhere l3; echo */
+
+--- a dangling symlink matches a pattern as a last component
+ln -s nowhere dang; echo da*
+
+--- a dangling symlink matches as a literal last component
+mkdir p; ln -s nowhere p/dang; echo p*/dang
+
+--- a literal last component that does not exist drops its candidate
+mkdir p q; : > p/f; echo [pq]/f
+
+--- a leading period in a filename is matched only explicitly
+: > .h; : > v; echo *; echo .h* ?h
+
+--- an unreadable directory matches nothing beneath it
+mkdir -p u/in; : > u/in/f; chmod 0 u; echo u/*/f; echo u/*; chmod 755 u
+
+--- a doubled separator in a pattern is kept as written
+mkdir d; : > d/e; echo d//*; echo ./d/*
+
+--- an escaped metacharacter in a pattern names a literal directory
+mkdir 'a*b'; : > 'a*b/x'; echo a\*b/*
+
+--- a pattern under an absolute directory keeps the absolute prefix
+mkdir s; : > s/t; echo "$PWD"/s/* | sed "s|^$PWD|P|"
+
 --- a function receives positional parameters
 f() { echo "$1-$2"; }; f a b
 

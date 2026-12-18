@@ -28,10 +28,12 @@ namespace lesh::runtime {
 // nothing matched, quote removal having run after the walk either way. The two
 // differ only where a metacharacter arrived quoted, so a word with no quoting in
 // it is its own pattern - which is what the overload below says.
-// `blocks` is the CONSUMER's, not the walk's. A matched pathname is copied into
-// arena storage so the view in `out` outlives this call, and past the arena's
-// boundary that copy is a `malloc` block - so it is owned by whatever owns `out`,
-// which is the only scope that knows how long the fields are read for (#226).
+// `blocks` is the CONSUMER's, not the walk's. A matched pathname is built straight
+// into arena storage during the directory read, so the view in `out` outlives
+// this call (#292), and past the arena's boundary that storage is a `malloc` block
+// - so it is owned by whatever owns `out`, which is the only scope that knows how
+// long the fields are read for (#226). The walk's own scratch - the pathnames of
+// the directories it passes through - lands in the same arena and lives as long.
 [[nodiscard]] bool expand_pathnames(arena_blocks& blocks, std::string_view pattern,
                                     std::string_view quote_removed,
                                     arena_array<std::string_view>& out);

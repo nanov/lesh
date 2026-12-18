@@ -85,6 +85,11 @@ public:
 		return raw;
 	}
 
+	// The arena this owner takes from, for scratch that lives as long as the
+	// caller's scope and needs no ledger of its own: an `arena_array` frees its
+	// own heap fallback, so it can be built on this pool directly (#292).
+	[[nodiscard]] buffer_pool& pool() const noexcept { return _pool; }
+
 private:
 	buffer_pool& _pool;
 	// The blocks that came from the arena's heap fallback, in the order taken.
