@@ -1,0 +1,134 @@
+#pragma once
+
+// `lesh.job(argv, opts) -> h | nil, err` (#261): a program that runs while the
+// line stays live, with a handle. The shape is Rex's `rex.exec.start`, as
+// `lesh.run` is `rex.exec`: the same options and the same result, plus
+// `stdin = true` (kept open for `h:write`), `stdout`/`stderr` as a function
+// called per chunk, `lines = true` for whole lines, `on_exit(result)` and
+// `detach`.
+//
+// THE PROCESS IS A `child_run`, exactly `lesh.run`'s, held in a record here
+// instead of in a loop slot, so a job outlives the call that started it. The
+// loop polls a live job's pipes in every phase and reads what is there
+// (`service`); the callbacks run only at the prompt (`dispatch`), as tasks
+// (key_bindings.h), so a callback may `lesh.sleep`, `lesh.run` or wait for
+// another job. A job's callbacks run one at a time and in order: while one is
+// waiting, the job's output stays buffered (up to `max_bytes`) behind it.
+//
+// THE HANDLE is a userdata naming a record and its generation, so a handle
+// kept after the record was reused finds the job over, not somebody else's.
+// It is the only thing Lua holds; `lesh.cmd.start` (#280) will hand out the
+// same handle over a record started another way.
+//
+// WHO OWNS A JOB. The code that started it, unless `detach = true` (Rex's
+// rule): a job started by a task (a key binding, a timer or job callback,
+// `lesh.async`) is stopped when that task ends, one started by a hook or a Lua
+// builtin when that call returns. A job started at config time - init.lua and
+// its modules, outside any of those - belongs to the session, as a detached one
+// does. "Stopped" is SIGTERM to the job's process group and SIGKILL two seconds
+// later; its `on_exit` still runs. Whatever is left when the shell exits is
+// killed and reaped (ADR-0007).
+//
+// AT MOST `kMaxJobs` LIVE, because each is up to three descriptors in the
+// loop's fixed poll set; past it `start` answers "job limit (64) reached".
+//
+// WARM, A CALLBACK'S DISPATCH ALLOCATES NOTHING ON LESH'S SIDE: output is read
+// into the record's buffer, which keeps its capacity, and the task slot is
+// pooled. The chunk handed to Lua is a Lua string, which is Lua's.
+
+#include "lua/key_bindings.h"
+#include "lua/run.h"
+
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+
+struct lua_State;
+
+namespace lesh::lua {
+
+struct job_record {
+	child_run child;
+	run_outcome outcome;
+	task_origin origin;
+	int out_fn = -2;    // LUA_NOREF
+	int err_fn = -2;
+	int exit_fn = -2;
+	// The handle, held while the job lives so the result can be left on it.
+	int handle_ref = -2;
+	std::uint64_t owner = 0;    // a task's or a call's scope; 0 is the session
+	std::uint32_t generation = 0;
+	bool in_use = false;
+	bool lines = false;
+	bool over = false;          // reaped, and every byte read
+	bool settled = false;       // the result is on the handle; `on_exit` started
+	bool writable = false;      // started with `stdin = true`
+};
+
+class jobs {
+public:
+	static constexpr std::size_t kMaxJobs = 64;
+
+	jobs(lua_State* L, ::lesh::runtime::shell_state& shell, key_bindings& tasks) noexcept;
+	~jobs();
+
+	jobs(const jobs&) = delete;
+	jobs& operator=(const jobs&) = delete;
+
+	// `lesh.api.job(argv, opts, file, line)`: pushes the handle, or `nil, err`.
+	int start(lua_State* L);
+
+	// --- the loop's side -----------------------------------------------------
+
+	// Jobs whose child is not yet over.
+	[[nodiscard]] std::size_t active() const noexcept { return _active; }
+	[[nodiscard]] std::span<const job_record> records() const noexcept { return _records; }
+	[[nodiscard]] std::optional<key_bindings::clock::time_point> deadline() const noexcept;
+	// Reads, writes, deadlines and reaps, in every phase. Never runs Lua.
+	void service();
+	// The callbacks owed, at the prompt: output, then `on_exit`, then the
+	// record is released and anything waiting in `h:wait` may wake.
+	void dispatch();
+	// Whether `dispatch` has anything to do.
+	[[nodiscard]] bool owed() const noexcept;
+
+	// --- ownership -----------------------------------------------------------
+
+	// A hook or a builtin call is a scope: enter answers the scope that was
+	// current, leave puts it back and stops the jobs the call started.
+	std::uint64_t enter_scope() noexcept;
+	void leave_scope(std::uint64_t previous) noexcept;
+	// Stops every job `owner` started that was not detached.
+	void end_scope(std::uint64_t owner) noexcept;
+
+	// --- for `key_bindings` ------------------------------------------------------
+
+	// Whether the job a `wait` joined (record and generation) is over and
+	// released, so its result is on the handle.
+	[[nodiscard]] bool finished(const job_record& job, std::uint32_t generation) const noexcept {
+		return !job.in_use || job.generation != generation || job.settled;
+	}
+	[[nodiscard]] key_bindings& tasks() noexcept { return _tasks; }
+
+	// Pushes a `wait`'s answer from the handle at `handle_ref` onto `co`: the
+	// result, or `nil, "timeout"`.
+	static int push_wait_answer(lua_State* co, int handle_ref, bool timed_out);
+
+private:
+	void release(job_record& job);
+	bool deliver(job_record& job, std::string& buffer, int fn);
+
+	lua_State* _L;
+	::lesh::runtime::shell_state& _shell;
+	key_bindings& _tasks;
+	std::array<job_record, kMaxJobs> _records;
+	std::size_t _active = 0;
+	std::size_t _in_use = 0;
+	std::uint64_t _scope = 0;
+	run_spec _spec;   // reused by every start
+};
+
+} // namespace lesh::lua

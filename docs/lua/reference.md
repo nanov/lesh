@@ -37,7 +37,7 @@ digits and underscores.
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
 | `lesh.cmd` | `lesh.cmd(source) -> status` | command | raises on a non-string `source`, and inside a prompt module. A failing command is not an error: its status is returned and set as `$?`. Counts against the 500-deep nesting limit `eval` and `.` share. | available |
-| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260) |
+| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260, `5` since #261) |
 | `lesh.run` | `lesh.run(argv[, opts]) -> result` or `nil, err` | config waits; from a key binding it suspends the binding and the line stays live | raises for a non-list `argv`, an empty one, a non-string element, or an option of the wrong type; an unknown option warns with did-you-mean. `nil, err` only when the program could not start. A non-zero exit is a result with `ok = false`. | available |
 | `lesh.lazy` | `lesh.lazy{ module = name, keys = {...}, commands = {...}, events = {...} }` | config | raises on a bad spec, or when called after config time (config-only) | no ticket |
 | `lesh.reload` | `lesh.reload() -> true` or `nil, err` | config | `nil, err` when the new config failed; the previous config stays in force. Raises when called while a config is loading. | no ticket |
@@ -429,43 +429,105 @@ render's memo) and must not wait: `lesh.run` and `lesh.cmd` raise inside it.
 Returning `nil` or `""` hides it, as an empty module in a group hides the group.
 Use a job and a variable for slow data.
 
-## Async: `lesh.timer`, `lesh.job`, `lesh.sleep`
+## Async: `lesh.timer`, `lesh.job`, `lesh.sleep`, `lesh.async`
+
+A **task** is a Lua coroutine the loop drives: a Lua key binding, a timer
+callback, a job callback, or a function passed to `lesh.async`. Only a task can
+wait (`lesh.run`, `lesh.sleep`, `job:wait`). A wait yields that task alone and
+the line stays live. Tasks resume at the prompt, never while a command runs
+(ADR-0011). A coroutine you create yourself is not a task: yielding it out of a
+lesh wait raises.
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `timer` | `lesh.timer(ms, fn(ev)) -> handle` or `nil, err` | config or command to start; `fn` is key | raises for a non-positive `ms`; `nil, "timer limit (256) reached"` at the cap | #261 |
-| `:stop` | `handle:stop()` | key | none; stopping twice is a no-op | #261 |
-| `job` | `lesh.job(argv, opts) -> job` or `nil, err` | command to start; callbacks are key | raises for a non-list `argv` or a bad option; `nil, err` when the process cannot start | #261 |
-| `:wait` | `job:wait() -> result` or `nil, err` | yields the coroutine | raises outside a coroutine; `nil, "timeout"` past `timeout_ms` | #261 |
-| `:kill` | `job:kill(signal?)` | key | none | #261 |
-| `sleep` | `lesh.sleep(ms)` | yields the coroutine | raises outside a coroutine | #261 |
-| `async` | `lesh.async(fn)` runs `fn` as a coroutine | key | errors in `fn` are reported once | #261 |
+| `timer` | `lesh.timer(ms, fn(ev)) -> handle` or `nil, err` | config or command to start; `fn` is key | raises for `ms < 1` or a non-function; `nil, "timer limit (256) reached"` at the cap; `nil, "no line editor"` without one | available |
+| `:stop` | `handle:stop()` | key | none; stopping twice is a no-op | available |
+| `sleep` | `lesh.sleep(ms)` | yields the task | raises outside a task and in a prompt module | available |
+| `async` | `lesh.async(fn)` runs `fn` as a task, at once, until its first wait | key | raises for a non-function; an error in `fn` is reported once per call site | available |
+| `job` | `lesh.job(argv[, opts]) -> job` or `nil, err` | command to start; callbacks are key | raises for a non-list `argv`, an empty one, a non-string element, an option of the wrong type, `tty`, and in a prompt module or a reactor; an unknown option warns. `nil, err` when the program cannot start, and `nil, "job limit (64) reached"` past 64 live jobs. | available |
+| `:wait` | `job:wait([seconds]) -> result` or `nil, "timeout"` | yields the task | raises outside a task. A timeout does not kill the job. A job already over answers its result at once. | available |
+| `:write` | `job:write(data) -> true` or `nil, "closed"` | key | raises for a non-string, or when the job was started without `stdin = true` | available |
+| `:close_stdin` | `job:close_stdin()` | key | none | available |
+| `:kill` | `job:kill([signal]) -> true` or `nil, "not running"` | key | raises for an unknown signal name. `signal` is a name (`"INT"`, `"SIGINT"`) or a number; the default is `TERM`. It signals the job's process group. | available |
+| `:running` | `job:running() -> boolean` | key | none | available |
+| `.pid` | `job.pid` | key | none | available |
 
-`lesh.job` options:
+A timer repeats every `ms` until stopped. Its event table is `{ missed }`, the
+ticks it skipped because a command was running, the loop was busy, or its
+previous call was still waiting. It fires once on its next chance and does not
+replay the backlog. The table is the same table on every call.
+
+`lesh.job` takes `lesh.run`'s options (`cwd`, `env` with `false` removing a
+name, `clear_env`, `stdin` as a string, `stdout`/`stderr = false`, `timeout` in
+seconds then `SIGTERM` and `SIGKILL` two seconds later, `max_bytes`) except
+`tty`, plus:
 
 | Option | Meaning |
 |---|---|
-| `timeout_ms` | Kill the job after this long. The result's `err` is `"timeout"`. |
-| `max_output` | Bytes of output kept. Past it, output is dropped and the result says `truncated = true`. |
-| `on_line` | `fn(line)`, per output line, on a coroutine. |
-| `on_exit` | `fn(result)`, on a coroutine. `result` is `{ status, stdout, stderr, truncated, err }`. |
-| `cwd`, `env` | The working directory and extra environment for the child. |
+| `stdin = true` | Keep the job's stdin open for `job:write`, until `job:close_stdin()`. |
+| `stdout`, `stderr` | A function: called with each chunk as it arrives, as a task. That stream is then not kept in the result. |
+| `lines = true` | The callbacks get whole lines, without the newline; a last line with no newline comes at exit. |
+| `on_exit` | `fn(result)`, as a task, after every output callback. |
+| `detach = true` | The job outlives the code that started it. |
+
+The result has `lesh.run`'s shape: `code`, `signal`, `stdout`, `stderr`,
+`timed_out`, `truncated`, `ok`. A job's callbacks run one at a time, in order:
+while one waits, the job's later output stays buffered (up to `max_bytes`)
+behind it.
+
+**Who owns a job.** Without `detach`, the code that started it: a job started
+by a task is stopped when that task ends, and one started by a hook or a Lua
+builtin when that call returns. A job started at config time (init.lua and the
+modules it requires, outside any of those) belongs to the session, as a
+detached one does. Stopping is `SIGTERM` to the process group and `SIGKILL` two
+seconds later; `on_exit` still runs. Every job left when the shell exits is
+killed and reaped.
 
 `argv` is a list: `{ "git", "status" }`. It is never a shell string. To run
 shell code, pass `{ "sh", "-c", code }` and accept what that means.
-
-A timer's event table is `{ missed }`: the ticks it skipped while it could not
-fire. Timers do not fire while a command runs.
 
 ## `lesh.reactor` and `lesh.complete`
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `reactor` | `lesh.reactor{ name, events = { "buffer_changed", ... }, run = function(req) }` | config to register; `run` is key, on the reactor's own fiber | raises for a bad name or event | #261 |
-| `complete.provider` | `lesh.complete.provider(name, fn(req))` | config to register; `fn` is key | raises for a bad name | #261 |
+| `reactor` | `lesh.reactor{ name, events = { "buffer_changed", ... }, run = function(req) } -> true` or `nil, err` | config to register; `run` is key, on the reactor's own fiber | raises for a bad name, an unknown or empty event list, or a non-function `run`; an unknown field warns; `nil, "no line editor"` without one | available |
+| `complete.provider` | `lesh.complete.provider(name, fn(req))` | config to register; `fn` is key | raises for a bad name | no ticket: the C door it opens for Lua is not designed yet |
 
-A reactor receives a request view like `buf` (read-only) and returns early when
-`req:superseded()` is true. It runs on its own fiber with its own Lua thread.
+The events are `buffer_changed`, `cursor_moved` and `selection_changed`.
+Registering a name again replaces the reactor. Each reactor runs on its own
+fiber with its own Lua thread. `req` is live only while `run` runs; kept and
+used later, it raises. `lesh.run`, `lesh.job` and `lesh.cmd` raise in a
+reactor, and `lesh.sleep` raises because a reactor is not a task. An error is
+reported once per reactor.
+
+| `req` method | Answers or does |
+|---|---|
+| `req:len()`, `req:cursor()`, `req:text()`, `req:sub(i[, j])` | The buffer snapshot, as `buf` reads it. |
+| `req:selection()` | `i, j` of the active selection, or `nil`. |
+| `req:generation()`, `req:event()` | The snapshot's generation; the event's name. |
+| `req:superseded()` | `true` once a newer request replaced this one. Each call also lets the loop run, so call it inside long loops and return when it says `true`. |
+| `req:command_kind(name)` | `"external"`, `"builtin"`, `"function"`, `"alias"` or `nil`, by the shell's lookup. |
+| `req:span(i, j, style)` | Highlights bytes `i..j` with a style name. |
+| `req:virtual_text(i, text[, style])` | Shows `text` before byte `i`, outside the buffer. |
+| `req:overlay(i, text[, style])` | A box anchored at byte `i`. |
+
+## `lesh.jit` — compile one function
+
+| Name | Signature | Cost | Errors | Status |
+|---|---|---|---|---|
+| `jit` | `lesh.jit(fn) -> fn` | config | raises for a non-function or a C function | available |
+
+LuaJIT's compiler runs, but every chunk lesh loads is marked interpreted: the
+prelude, init.lua, required modules, and chunks made by `load`, `loadstring`,
+`loadfile` and `dofile`. `lesh.jit(fn)` opts `fn` and the functions defined
+inside it into the compiler, and returns `fn`. A helper it calls that was
+defined outside stays interpreted, and a loop calling it does not compile: put
+the helpers inside, or pass each one to `lesh.jit`.
+
+A compiled function may still wait or yield: every wait is a call into C, which
+always runs in the interpreter. **Ctrl-C does not interrupt a compiled loop**,
+because compiled code skips the hook that checks for it. Compile only bounded
+loops.
 
 ## `lesh.api` — the C ABI, one function per verb
 
@@ -488,6 +550,10 @@ A reactor receives a request view like `buf` (read-only) and returns early when
 | `style_check` | `lesh.api.style_check({ [slot] = style, ... }) -> nil` or the first bad slot | config | raises for a non-table | available |
 | `keyboard_protocol` | `lesh.api.keyboard_protocol() -> "kitty"` or `"legacy"` | config | none | available |
 | `run` | `lesh.api.run(argv, opts)`, what `lesh.run` calls after checking | as `lesh.run` | none of its own | available |
+| `timer_start`, `timer_stop` | `lesh.api.timer_start(ms, fn, file, line) -> id` or `nil, err`; `lesh.api.timer_stop(id)`, what `lesh.timer` and `:stop` call | as `lesh.timer` | none of their own | available |
+| `sleep`, `async`, `jit` | `lesh.sleep`, `lesh.async` and `lesh.jit` themselves | as those | as those | available |
+| `job` | `lesh.api.job(argv, opts, file, line) -> job` or `nil, err`, what `lesh.job` calls after checking | as `lesh.job` | none of its own | available |
+| `reactor_register` | `lesh.api.reactor_register(name, mask, fn, file, line) -> true` or `nil, err`, `mask` a bitwise or of `LESH_EVENT_*` | config | none of its own | available |
 
 Offsets are 0-based bytes, as in the ABI. Out-parameters become return values:
 `lesh.api.buffer_length(editor)` returns the length. A batch verb's per-entry
@@ -498,7 +564,7 @@ grows only by new verbs and never changes an existing one.
 
 Each function is a `lua_CFunction` that calls its verb once. Strings reach the
 verb as views of the Lua strings' own bytes, and the shell copies each one once,
-into the entry that keeps it. With the JIT off, as lesh ships, this measured
+into the entry that keeps it. Interpreted, as every chunk lesh loads is, this measured
 7-8 times faster than an FFI call for a small verb (ADR-0013, "Two layers").
 
 ## Commands

@@ -11,6 +11,7 @@
 #include "leshper/registry.h"
 #include "leshnici/leshnici.h"
 #include "lua/callbacks.h"
+#include "lua/jobs.h"
 #include "lua/key_bindings.h"
 #include "lua/locations.h"
 #include "lua/run.h"
@@ -2380,6 +2381,85 @@ TEST_F(AllocationTest, SettingThePromptFromEitherFormCostsOnlyTheEngine) {
 	EXPECT_LE(typed, templ) << "a typed set allocated more than the template's scan";
 	(void)e.run("collectgarbage('restart')");
 }
+
+// --- #261: timers, lesh.sleep and lesh.async --------------------------------------
+
+TEST_F(AllocationTest, AWarmTimerTickCostsLeshNoHeap) {
+	// The timer's action, the pooled task slot, the event table refreshed in
+	// place: what one tick of the timer topic runs.
+	lua_editor e;
+	ASSERT_TRUE(e.run("n = 0\n"
+	                  "lesh.timer(1000, function(ev) n = n + ev.missed + 1 end)"))
+		<< e.lua.last_error();
+	auto& loop = leshper::context_of(e.s).loop();
+	for (int i = 0; i < 8; ++i)
+		(void)loop.invoke(e.s, "lua_timer_0", {});
+	const std::uint64_t lua_before = lua::key_bindings::lua_allocations();
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			(void)loop.invoke(e.s, "lua_timer_0", {});
+	});
+	const std::uint64_t lua_made = lua::key_bindings::lua_allocations() - lua_before;
+	EXPECT_EQ(lesh_side(counted, lua_made), 0u) << "lesh's side of a timer tick reached the heap ("
+	                                  << counted << " in all, " << lua_made << " Lua's)";
+}
+
+TEST_F(AllocationTest, AWarmJobCallbackDispatchCostsLeshNoHeap) {
+	// `yes` keeps the pipe full: each round reads what is there into the job's
+	// buffer (capped at 64 KiB, so its capacity settles) and hands it to the
+	// stdout callback as one chunk, on a pooled task. The chunk's Lua string is
+	// Lua's.
+	lua_editor e;
+	ASSERT_TRUE(e.run("n = 0\n"
+	                  "h = lesh.job({ 'yes' }, { max_bytes = 65536,\n"
+	                  "  stdout = function(chunk) n = n + #chunk end })"))
+		<< e.lua.last_error();
+	lua::jobs& jobs = *e.lua.shell_jobs();
+	const auto round = [&] {
+		for (;;) {
+			jobs.service();
+			if (!jobs.records()[0].outcome.out.empty())
+				break;
+		}
+		jobs.dispatch();
+	};
+	for (int i = 0; i < 16; ++i)
+		round();
+	const std::uint64_t lua_before = lua::key_bindings::lua_allocations();
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 50; ++i)
+			round();
+	});
+	const std::uint64_t lua_made = lua::key_bindings::lua_allocations() - lua_before;
+	EXPECT_EQ(lesh_side(counted, lua_made), 0u) << "lesh's side of a job callback reached the heap ("
+	                                  << counted << " in all, " << lua_made << " Lua's)";
+}
+
+TEST_F(AllocationTest, ASleepAndItsWakeCostLeshNoHeap) {
+	// A timer callback that sleeps: the yield, `next_due`, `wake` and the
+	// `lua_resume` that brings it back.
+	lua_editor e;
+	ASSERT_TRUE(e.run("lesh.timer(1000, function() lesh.sleep(0) end)")) << e.lua.last_error();
+	auto& loop = leshper::context_of(e.s).loop();
+	const auto round = [&] {
+		(void)loop.invoke(e.s, "lua_timer_0", {});
+		(void)e.lua.bindings()->next_due();
+		const std::size_t woken = e.lua.bindings()->wake(std::chrono::steady_clock::now());
+		for (std::size_t i = 0; i < woken; ++i)
+			(void)loop.invoke(e.s, lua::kResumeAction, {});
+	};
+	for (int i = 0; i < 8; ++i)
+		round();
+	const std::uint64_t lua_before = lua::key_bindings::lua_allocations();
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			round();
+	});
+	const std::uint64_t lua_made = lua::key_bindings::lua_allocations() - lua_before;
+	EXPECT_EQ(lesh_side(counted, lua_made), 0u) << "lesh's side of a sleep reached the heap ("
+	                                  << counted << " in all, " << lua_made << " Lua's)";
+}
+
 
 // --- #283: arrays -------------------------------------------------------------
 //

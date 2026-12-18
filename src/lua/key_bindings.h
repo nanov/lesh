@@ -24,6 +24,23 @@
 // held the line past `$LESH_KEY_BLOCK_WARN_MS` (default 100, 0 = off) prints one
 // line, once per action per session. A suspended binding is not blocking, so a
 // yield ends the slice.
+//
+// AND EVERY OTHER LUA COROUTINE TOO (#261). A key binding is one kind of TASK:
+// a slot's thread resumed with a function and its arguments. A timer's
+// callback, a job's callback and `lesh.async`'s body are the others, started
+// by `begin` and `launch` with no editor behind them. A task may wait in three
+// ways, and each yields the coroutine out of a C function, never a fiber:
+//
+//   `job:wait`     until a job is over, or until its own timeout (`joining`);
+//   `lesh.run`     the host runs the program (`requested`, `waiting`);
+//   `lesh.sleep`   until an instant (`sleeping`);
+//
+// The host learns of the second and third by asking: `next_due` bounds its
+// poll and `wake` moves every task whose wait is over to `ready`. Every resume
+// is the same `lua_resume` action, so a waiting key binding comes back with a
+// live editor and a timer comes back the same way. A task that ends - it
+// returned, raised or was abandoned - stops the jobs it started unless they
+// were detached (`jobs::end_scope`).
 
 #include "lua/run.h"
 
@@ -32,6 +49,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,6 +64,10 @@ class shell_state;
 }
 
 namespace lesh::lua {
+
+class jobs;
+struct job_record;
+class reactors;
 
 // The name of the shell variable the duration warning reads.
 // #262 names the settings; this is the one it should adopt or alias.
@@ -67,8 +89,24 @@ public:
 	virtual void binding_suspended() noexcept = 0;
 };
 
+// WHERE A TASK CAME FROM: what a report and the duration warning name, and how
+// many of its tasks are alive. An action, a timer, a call site of `lesh.async`
+// or a job each own one; the task holds a pointer to it.
+struct task_origin {
+	std::string label;
+	std::string file;
+	std::uint32_t line = 0;
+	bool warned_slow = false;
+	bool reported_error = false;
+	// Tasks started from here that have not ended - a timer does not start a
+	// second one over a first that is still waiting.
+	std::uint32_t live = 0;
+};
+
 class key_bindings {
 public:
+	using clock = std::chrono::steady_clock;
+
 	key_bindings(lua_State* L, ::lesh::runtime::shell_state& shell, lesh_registry* registry) noexcept;
 	~key_bindings();
 
@@ -78,7 +116,13 @@ public:
 	void set_host(binding_host* host) noexcept { _host = host; }
 	[[nodiscard]] binding_host* host() const noexcept { return _host; }
 	[[nodiscard]] lesh_registry* registry() const noexcept { return _registry; }
-	void set_registry(lesh_registry* registry) noexcept { _registry = registry; }
+	void set_registry(lesh_registry* registry) noexcept {
+		if (registry != _registry)
+			_resume_registered = false;
+		_registry = registry;
+	}
+	// The `lua_resume` action, registered once per registry. False with none.
+	bool ensure_resume();
 	[[nodiscard]] ::lesh::runtime::shell_state& shell() noexcept { return _shell; }
 
 	// `lesh.api.action_register(name, fn, desc, file, line, label)`: the
@@ -114,6 +158,46 @@ public:
 	struct slot;
 	struct view;
 
+	// `lesh.sleep(ms)`: when `L` is a running task, it sleeps until `ms` from
+	// now and the caller yields. False outside a task, and the caller raises.
+	bool sleep(lua_State* L, double ms);
+	// `job:wait([seconds])` (#261): the task waits for `job` - whose handle is
+	// at `handle_index` - to be over, or for `seconds` when not negative. False
+	// outside a task.
+	bool join(lua_State* L, const job_record& job, int handle_index, double seconds);
+	// A fresh scope, from the same counter as task serials: a hook's or a
+	// builtin's call, for the jobs it starts.
+	std::uint64_t new_scope() noexcept { return ++_next_serial; }
+	void set_jobs(jobs* owner) noexcept { _jobs = owner; }
+	// `lesh.reactor` (#261), and whether `L` is a reactor's thread.
+	void set_reactors(reactors* owner) noexcept { _reactors = owner; }
+	[[nodiscard]] reactors* lua_reactors() const noexcept { return _reactors; }
+	[[nodiscard]] bool in_reactor(const lua_State* L) const noexcept;
+	// The serial of the task `L` is running, or 0 when `L` is not one.
+	[[nodiscard]] std::uint64_t task_of(lua_State* L) const noexcept;
+	// Whether `L` is a running task: what a wait asks before it yields.
+	[[nodiscard]] bool in_task(lua_State* L) const noexcept { return task_of(L) != 0; }
+
+	// --- starting a task (#261) ----------------------------------------------
+
+	// An idle slot, its thread cleared and `fn_ref`'s function pushed on it;
+	// push the arguments on the answer and `launch`. Nothing allocates warm.
+	lua_State* begin(task_origin& origin, int fn_ref, std::uint32_t& slot);
+	// Runs it to its end or its first wait. `editor` may be null.
+	void launch(std::uint32_t slot, lesh_editor* editor, int nargs);
+	// `lesh.async(fn)`: the function at `fn_index` as a task, started now.
+	void async(lua_State* L, int fn_index);
+
+	// --- the host's side of the waits (#261) ---------------------------------
+
+	// The soonest instant a sleeping or joining task must be looked at again.
+	[[nodiscard]] std::optional<clock::time_point> next_due() const noexcept;
+	// Every task whose wait is over moves to `ready`; answers how many did,
+	// each owing one `lua_resume`.
+	std::size_t wake(clock::time_point now);
+	// Tasks waiting in `lesh.sleep` or `job:wait`.
+	[[nodiscard]] std::size_t dormant() const noexcept { return _dormant; }
+
 	// How many times a warning was printed, for tests.
 	[[nodiscard]] std::size_t warnings() const noexcept { return _warnings; }
 
@@ -131,8 +215,12 @@ private:
 	slot& idle_slot();
 	std::int32_t drive(slot& s, lesh_editor* editor, int nargs);
 	void push_view(slot& s);
-	void report(action_record& action, std::string_view message);
-	void time_slice(action_record& action, std::chrono::steady_clock::duration took);
+	// The task in `s` is over: its origin's count, its jobs, its thread.
+	void end_task(slot& s, bool replace_thread);
+	slot* running_slot(lua_State* L) const noexcept;
+	void make_ready(slot& s);
+	void report(task_origin& origin, std::string_view message);
+	void time_slice(task_origin& origin, std::chrono::steady_clock::duration took);
 
 	lua_State* _L;
 	::lesh::runtime::shell_state& _shell;
@@ -140,6 +228,12 @@ private:
 	binding_host* _host = nullptr;
 	std::vector<std::unique_ptr<action_record>> _actions;
 	std::vector<std::unique_ptr<slot>> _slots;
+	// `lesh.async`'s origins, one per call site, found by file and line.
+	std::vector<std::unique_ptr<task_origin>> _async_origins;
+	jobs* _jobs = nullptr;
+	reactors* _reactors = nullptr;
+	std::uint64_t _next_serial = 0;
+	std::size_t _dormant = 0;
 	std::size_t _waiting = 0;
 	std::size_t _warnings = 0;
 	std::uint64_t _resume_order = 0;

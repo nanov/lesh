@@ -5107,6 +5107,46 @@ TEST(UiPtyExecution, LeshRunInABindingDoesNotBlockTypingInBothModes) {
 	}
 }
 
+// #261: a timer and a sleeping `lesh.async` task, driven by the real loop: the
+// timer ticks at the prompt and NOT while a command runs (ADR-0011), and the
+// task wakes on its own.
+TEST(UiPtyExecution, ATimerTicksAtThePromptButNotDuringACommandInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua",
+		                  "TICKS = 0\n"
+		                  "lesh.timer(20, function(ev) TICKS = TICKS + 1; lesh.var.TICKS = TICKS end)\n"
+		                  "lesh.async(function() lesh.sleep(50); lesh.var.SLEPT = 'yes' end)\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		std::this_thread::sleep_for(std::chrono::milliseconds{200});
+		shell.type("echo \"slept=$SLEPT ticked=$((TICKS > 2))\"\r");
+		EXPECT_TRUE(shell.wait_for("slept=yes ticked=1"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("a=$TICKS; sleep 0.3; echo \"during=$((TICKS - a))\"\r");
+		EXPECT_TRUE(shell.wait_for("during=0")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
+// #261: a job started by init.lua, driven by the real loop: its output is read
+// while a command runs, and its callback runs only once the prompt is back.
+TEST(UiPtyExecution, AJobsCallbackRunsAtThePromptNotDuringACommandInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua",
+		                  "lesh.job({ 'sh', '-c', 'sleep 0.3; echo late' }, { lines = true,\n"
+		                  "  stdout = function(l) lesh.var.LATE = l end })\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("sleep 0.6; echo \"during=[$LATE]\"\r");
+		EXPECT_TRUE(shell.wait_for("during=[]")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("echo \"after=[$LATE]\"\r");
+		EXPECT_TRUE(shell.wait_for("after=[late]")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 TEST(UiPtyExecution, ControlCCancelsALeshRunAndKillsTheChildInBothModes) {
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};

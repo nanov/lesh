@@ -1,6 +1,8 @@
 #include "lua/key_bindings.h"
 
 #include "lua/api.h"
+#include "lua/jobs.h"
+#include "lua/reactors.h"
 
 #include "leshper/abi.h"
 #include "runtime/shell_state.h"
@@ -37,26 +39,37 @@ void* counting_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
 
 // --- the records ---------------------------------------------------------------
 
-struct key_bindings::action_record {
+struct key_bindings::action_record : task_origin {
 	key_bindings* owner = nullptr;
 	int fn_ref = LUA_NOREF;
 	std::string name;
-	std::string label;
-	std::string file;
-	std::uint32_t line = 0;
-	bool warned_slow = false;
-	bool reported_error = false;
 };
 
 struct key_bindings::slot {
-	enum class phase : std::uint8_t { idle, running, requested, waiting, ready };
+	enum class phase : std::uint8_t { idle, running, requested, waiting, ready, sleeping, joining };
+	// What a `ready` slot is resumed with: `lesh.run`'s answer, nothing, or a
+	// job's (`job:wait`).
+	enum class answer : std::uint8_t { run, none, job };
 	phase at = phase::idle;
+	answer owed = answer::run;
 	std::uint32_t index = 0;
 	lua_State* thread = nullptr;
 	int thread_ref = LUA_NOREF;
 	int view_ref = LUA_NOREF;
 	int inv_ref = LUA_NOREF;
-	action_record* action = nullptr;
+	task_origin* origin = nullptr;
+	// Which task this is, for the jobs it starts (#261); a slot's next task
+	// gets the next serial.
+	std::uint64_t serial = 0;
+	// When a sleeping task wakes, or a joining one gives up.
+	key_bindings::clock::time_point due{};
+	// `job:wait`: the job, the generation it was at, a reference to its handle
+	// (where the result is left), whether `due` applies, and how it ended.
+	const job_record* joined = nullptr;
+	std::uint32_t joined_generation = 0;
+	int handle_ref = LUA_NOREF;
+	bool has_due = false;
+	bool timed_out = false;
 	lesh_editor* editor = nullptr;
 	// The buffer, copied out once per slice on the first read that needs bytes,
 	// and kept: its capacity is what makes a warm read free.
@@ -309,12 +322,8 @@ std::int32_t key_bindings::register_action(lua_State* L, std::string_view name, 
                                            std::string_view label) {
 	if (_registry == nullptr)
 		return LESH_ERR_NOTFOUND;
-	if (!_resume_registered) {
-		const std::string resume{kResumeAction};
-		if (lesh_action_register(_registry, resume.c_str(), &resume_action, this) != LESH_OK)
-			return LESH_ERR_INVAL;
-		_resume_registered = true;
-	}
+	if (!ensure_resume())
+		return LESH_ERR_INVAL;
 	action_record& record = *_actions.emplace_back(std::make_unique<action_record>());
 	record.owner = this;
 	record.name.assign(name);
@@ -329,6 +338,18 @@ std::int32_t key_bindings::register_action(lua_State* L, std::string_view name, 
 	lua_pushvalue(L, fn_index);
 	record.fn_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 	return LESH_OK;
+}
+
+bool key_bindings::ensure_resume() {
+	if (_resume_registered)
+		return true;
+	if (_registry == nullptr)
+		return false;
+	const std::string resume{kResumeAction};
+	if (lesh_action_register(_registry, resume.c_str(), &resume_action, this) != LESH_OK)
+		return false;
+	_resume_registered = true;
+	return true;
 }
 
 key_bindings::slot& key_bindings::idle_slot() {
@@ -371,13 +392,10 @@ std::int32_t key_bindings::run_action(lesh_editor* editor, const lesh_invocation
                                       void* record) {
 	auto& action = *static_cast<action_record*>(record);
 	key_bindings& self = *action.owner;
-	slot& s = self.idle_slot();
+	std::uint32_t index = 0;
+	lua_State* const co = self.begin(action, action.fn_ref, index);
+	slot& s = *self._slots[index];
 	self.push_view(s);
-	s.action = &action;
-	s.suspended = false;
-	lua_State* const co = s.thread;
-	lua_settop(co, 0);
-	lua_rawgeti(co, LUA_REGISTRYINDEX, action.fn_ref);
 	lua_rawgeti(co, LUA_REGISTRYINDEX, s.view_ref);
 	lua_rawgeti(co, LUA_REGISTRYINDEX, s.inv_ref);
 	push_key(co, how);
@@ -401,7 +419,14 @@ std::int32_t key_bindings::resume_action(lesh_editor* editor, const lesh_invocat
 	if (next == nullptr)
 		return LESH_OK;
 	slot& s = *next;
-	const int answers = push_run_answer(s.thread, s.outcome);
+	int answers = 0;
+	if (s.owed == slot::answer::run)
+		answers = push_run_answer(s.thread, s.outcome);
+	else if (s.owed == slot::answer::job) {
+		answers = jobs::push_wait_answer(s.thread, s.handle_ref, s.timed_out);
+		luaL_unref(self._L, LUA_REGISTRYINDEX, s.handle_ref);
+		s.handle_ref = LUA_NOREF;
+	}
 	return self.drive(s, editor, answers);
 }
 
@@ -411,7 +436,7 @@ std::int32_t key_bindings::drive(slot& s, lesh_editor* editor, int nargs) {
 	s.at = slot::phase::running;
 	const auto started = std::chrono::steady_clock::now();
 	const int status = lua_resume(s.thread, nargs);
-	time_slice(*s.action, std::chrono::steady_clock::now() - started);
+	time_slice(*s.origin, std::chrono::steady_clock::now() - started);
 	s.editor = nullptr;
 
 	if (status == LUA_YIELD && s.at == slot::phase::requested) {
@@ -422,28 +447,193 @@ std::int32_t key_bindings::drive(slot& s, lesh_editor* editor, int nargs) {
 			_host->binding_suspended();
 		return LESH_OK;
 	}
+	if (status == LUA_YIELD && (s.at == slot::phase::sleeping || s.at == slot::phase::joining)) {
+		lua_settop(s.thread, 0);
+		++_dormant;
+		return LESH_OK;
+	}
 	if (status == 0) {
 		lua_settop(s.thread, 0);
-		s.at = slot::phase::idle;
+		end_task(s, false);
 		return LESH_OK;
 	}
 	// AN ERROR, OR A YIELD NOTHING WILL RESUME. Either way the thread is done
 	// for: a dead coroutine cannot be resumed, so the slot gets a new one.
 	if (status == LUA_YIELD)
-		report(*s.action, "a key binding yielded outside lesh.run; it was abandoned");
+		report(*s.origin, "a coroutine yielded outside a lesh wait (lesh.run, lesh.sleep, "
+		                  "job:wait); it was abandoned");
 	else {
 		const char* message = lua_tostring(s.thread, -1);
-		report(*s.action, message != nullptr ? message : "(error object is not a string)");
+		report(*s.origin, message != nullptr ? message : "(error object is not a string)");
 	}
-	luaL_unref(_L, LUA_REGISTRYINDEX, s.thread_ref);
-	s.thread = lua_newthread(_L);
-	s.thread_ref = luaL_ref(_L, LUA_REGISTRYINDEX);
-	s.at = slot::phase::idle;
+	end_task(s, true);
 	return LESH_OK;
 }
 
-void key_bindings::report(action_record& action, std::string_view message) {
-	// ONCE PER ACTION (ADR-0013 "errors"): a key pressed again repeats nothing.
+void key_bindings::end_task(slot& s, bool replace_thread) {
+	if (replace_thread) {
+		luaL_unref(_L, LUA_REGISTRYINDEX, s.thread_ref);
+		s.thread = lua_newthread(_L);
+		s.thread_ref = luaL_ref(_L, LUA_REGISTRYINDEX);
+	}
+	if (s.origin != nullptr && s.origin->live > 0)
+		--s.origin->live;
+	s.origin = nullptr;
+	s.at = slot::phase::idle;
+	// REX'S RULE (#261): what the task started goes with it, unless detached.
+	if (_jobs != nullptr)
+		_jobs->end_scope(s.serial);
+}
+
+// --- tasks (#261) --------------------------------------------------------------
+
+lua_State* key_bindings::begin(task_origin& origin, int fn_ref, std::uint32_t& index) {
+	(void)ensure_resume();
+	slot& s = idle_slot();
+	if (s.thread == nullptr) {
+		s.thread = lua_newthread(_L);
+		s.thread_ref = luaL_ref(_L, LUA_REGISTRYINDEX);
+	}
+	// RUNNING FROM HERE, so a nested `begin` before `launch` takes another slot.
+	s.at = slot::phase::running;
+	s.owed = slot::answer::run;
+	s.origin = &origin;
+	s.serial = ++_next_serial;
+	s.suspended = false;
+	++origin.live;
+	index = s.index;
+	lua_State* const co = s.thread;
+	lua_settop(co, 0);
+	lua_rawgeti(co, LUA_REGISTRYINDEX, fn_ref);
+	return co;
+}
+
+void key_bindings::launch(std::uint32_t index, lesh_editor* editor, int nargs) {
+	(void)drive(*_slots[index], editor, nargs);
+}
+
+key_bindings::slot* key_bindings::running_slot(lua_State* L) const noexcept {
+	for (const std::unique_ptr<slot>& each : _slots)
+		if (each->thread == L && each->at == slot::phase::running)
+			return each.get();
+	return nullptr;
+}
+
+std::uint64_t key_bindings::task_of(lua_State* L) const noexcept {
+	const slot* const s = running_slot(L);
+	return s != nullptr ? s->serial : 0;
+}
+
+bool key_bindings::sleep(lua_State* L, double ms) {
+	slot* const s = running_slot(L);
+	if (s == nullptr)
+		return false;
+	s->at = slot::phase::sleeping;
+	s->owed = slot::answer::none;
+	s->due = clock::now()
+	         + std::chrono::duration_cast<clock::duration>(
+	             std::chrono::duration<double, std::milli>(ms > 0 ? ms : 0));
+	return true;
+}
+
+void key_bindings::async(lua_State* L, int fn_index) {
+	// THE CALLER'S LINE, read here rather than in Lua: `debug.getinfo` would
+	// build a table per call, and a binding may start one per key. Level 1 is
+	// the user's code: `lesh.async` is this C function, handed out as it is.
+	lua_Debug ar;
+	const char* file = "?";
+	int line = 0;
+	if (lua_getstack(L, 1, &ar) != 0 && lua_getinfo(L, "Sl", &ar) != 0) {
+		file = ar.short_src;
+		line = ar.currentline;
+	}
+	task_origin* origin = nullptr;
+	for (const std::unique_ptr<task_origin>& each : _async_origins)
+		if (each->line == static_cast<std::uint32_t>(line) && each->file == file) {
+			origin = each.get();
+			break;
+		}
+	if (origin == nullptr) {
+		origin = _async_origins.emplace_back(std::make_unique<task_origin>()).get();
+		origin->file = file;
+		origin->line = static_cast<std::uint32_t>(line);
+		origin->label = "lesh.async";
+	}
+	lua_pushvalue(L, fn_index);
+	const int fn_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	std::uint32_t index = 0;
+	(void)begin(*origin, fn_ref, index);
+	// The thread holds the function now; the registry need not.
+	luaL_unref(L, LUA_REGISTRYINDEX, fn_ref);
+	launch(index, nullptr, 0);
+}
+
+bool key_bindings::in_reactor(const lua_State* L) const noexcept {
+	return _reactors != nullptr && _reactors->owns(L);
+}
+
+bool key_bindings::join(lua_State* L, const job_record& job, int handle_index, double seconds) {
+	slot* const s = running_slot(L);
+	if (s == nullptr)
+		return false;
+	s->at = slot::phase::joining;
+	s->owed = slot::answer::job;
+	s->joined = &job;
+	s->joined_generation = job.generation;
+	s->timed_out = false;
+	s->has_due = seconds >= 0;
+	if (s->has_due)
+		s->due = clock::now()
+		         + std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(seconds));
+	lua_pushvalue(L, handle_index);
+	s->handle_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	return true;
+}
+
+std::optional<key_bindings::clock::time_point> key_bindings::next_due() const noexcept {
+	if (_dormant == 0)
+		return std::nullopt;
+	std::optional<clock::time_point> soonest;
+	for (const std::unique_ptr<slot>& each : _slots) {
+		const bool timed = each->at == slot::phase::sleeping
+		                   || (each->at == slot::phase::joining && each->has_due);
+		if (timed && (!soonest || each->due < *soonest))
+			soonest = each->due;
+	}
+	return soonest;
+}
+
+void key_bindings::make_ready(slot& s) {
+	s.at = slot::phase::ready;
+	s.order = ++_resume_order;
+}
+
+std::size_t key_bindings::wake(clock::time_point now) {
+	if (_dormant == 0)
+		return 0;
+	std::size_t woken = 0;
+	for (const std::unique_ptr<slot>& each : _slots) {
+		slot& s = *each;
+		bool over = false;
+		if (s.at == slot::phase::sleeping)
+			over = s.due <= now;
+		else if (s.at == slot::phase::joining) {
+			if (_jobs != nullptr && _jobs->finished(*s.joined, s.joined_generation))
+				over = true;
+			else if (s.has_due && s.due <= now)
+				over = s.timed_out = true;
+		}
+		if (!over)
+			continue;
+		make_ready(s);
+		--_dormant;
+		++woken;
+	}
+	return woken;
+}
+
+void key_bindings::report(task_origin& action, std::string_view message) {
+	// ONCE PER ORIGIN (ADR-0013 "errors"): a key pressed again repeats nothing.
 	if (action.reported_error)
 		return;
 	action.reported_error = true;
@@ -451,7 +641,7 @@ void key_bindings::report(action_record& action, std::string_view message) {
 	std::fflush(stderr);
 }
 
-void key_bindings::time_slice(action_record& action, std::chrono::steady_clock::duration took) {
+void key_bindings::time_slice(task_origin& action, std::chrono::steady_clock::duration took) {
 	// UNDER A MILLISECOND - every ordinary binding - this is the whole cost:
 	// a subtraction and a compare. The threshold is read only past it.
 	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(took).count();
@@ -477,14 +667,14 @@ void key_bindings::time_slice(action_record& action, std::chrono::steady_clock::
 bool key_bindings::suspend(lua_State* L, run_spec*& spec) {
 	if (_host == nullptr)
 		return false;
-	for (const std::unique_ptr<slot>& each : _slots)
-		if (each->thread == L && each->at == slot::phase::running) {
-			each->at = slot::phase::requested;
-			each->spec.clear();
-			spec = &each->spec;
-			return true;
-		}
-	return false;
+	slot* const each = running_slot(L);
+	if (each == nullptr)
+		return false;
+	each->at = slot::phase::requested;
+	each->owed = slot::answer::run;
+	each->spec.clear();
+	spec = &each->spec;
+	return true;
 }
 
 bool key_bindings::take_request(std::uint32_t& index, const run_spec*& spec,
@@ -510,11 +700,8 @@ void key_bindings::abandon(std::uint32_t index) {
 	slot& s = *_slots[index];
 	// A suspended coroutine cannot be unwound from here, and a fresh one is
 	// cheaper than reasoning about one that is half-way through a call.
-	luaL_unref(_L, LUA_REGISTRYINDEX, s.thread_ref);
-	s.thread = lua_newthread(_L);
-	s.thread_ref = luaL_ref(_L, LUA_REGISTRYINDEX);
 	s.outcome.clear();
-	s.at = slot::phase::idle;
+	end_task(s, true);
 	if (_waiting > 0)
 		--_waiting;
 }
@@ -523,7 +710,7 @@ void key_bindings::complete(std::uint32_t index, run_outcome& outcome) {
 	slot& s = *_slots[index];
 	if (&outcome != &s.outcome)
 		std::swap(s.outcome, outcome);
-	s.at = slot::phase::ready;
+	make_ready(s);
 	if (_waiting > 0)
 		--_waiting;
 }

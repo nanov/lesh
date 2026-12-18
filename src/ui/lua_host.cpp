@@ -20,6 +20,10 @@ lua::key_bindings* event_loop::lua_bindings() const noexcept {
 
 std::size_t event_loop::lua_runs() const noexcept { return _lua_busy; }
 
+lua::jobs* event_loop::lua_jobs() const noexcept {
+	return _lua != nullptr ? _lua->shell_jobs() : nullptr;
+}
+
 void event_loop::start_lua_runs() {
 	_lua_requested = false;
 	lua::key_bindings* const bindings = lua_bindings();

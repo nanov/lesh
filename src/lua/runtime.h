@@ -41,7 +41,21 @@ namespace lesh::lua {
 class binding_host;
 class callbacks;
 class key_bindings;
+class timers;
+class jobs;
+class reactors;
 struct prompt_abi;
+
+// THE JIT ENGINE (#261, ADR-0013). Off: ADR-0006's global off, every function
+// interpreted. On: the engine runs, but every chunk lesh loads - the prelude,
+// init.lua, a `require`d module, `run_string` - is marked `jit.off(chunk,
+// true)` as it is loaded, so nothing compiles unless `lesh.jit(fn)` opts it in.
+// Read when a state is made; a switch for the benchmark and the tests.
+void set_jit_engine(bool on) noexcept;
+[[nodiscard]] bool jit_engine() noexcept;
+// Marks the function on top of `L`, and every function nested in it,
+// interpreted - when the engine is on; nothing otherwise.
+void interpret_only(lua_State* L) noexcept;
 
 class runtime {
 public:
@@ -91,6 +105,10 @@ public:
 	[[nodiscard]] key_bindings* bindings() noexcept { return _bindings.get(); }
 	// Hooks, builtins and prompt modules (#260): null until the state exists.
 	[[nodiscard]] callbacks* shell_callbacks() noexcept { return _callbacks.get(); }
+	// `lesh.timer` (#261): null until the state exists.
+	[[nodiscard]] timers* shell_timers() noexcept { return _timers.get(); }
+	// `lesh.job` (#261): null until the state exists.
+	[[nodiscard]] jobs* shell_jobs() noexcept { return _jobs.get(); }
 
 	// The state, created on first use (null if it cannot be).
 	[[nodiscard]] lua_State* lua() { return state(); }
@@ -112,6 +130,9 @@ private:
 	const prompt_abi* _prompt = nullptr;
 	std::unique_ptr<key_bindings> _bindings;
 	std::unique_ptr<callbacks> _callbacks;
+	std::unique_ptr<timers> _timers;
+	std::unique_ptr<jobs> _jobs;
+	std::unique_ptr<reactors> _reactors;
 	std::string _last_error;
 	bool _report = true;
 };

@@ -4,6 +4,10 @@
 #include "lua/callbacks.h"
 #include "lua/key_bindings.h"
 #include "lua/run.h"
+#include "lua/timers.h"
+#include "lua/jobs.h"
+#include "lua/reactors.h"
+#include "lua/runtime.h"
 #include "runtime/abi.h"
 
 #include <optional>
@@ -13,6 +17,7 @@
 extern "C" {
 #include "lauxlib.h"
 #include "lua.h"
+#include "luajit.h"
 }
 
 #include <cstddef>
@@ -570,9 +575,11 @@ int api_keyboard_protocol(lua_State* L) {
 	return 1;
 }
 
+} // namespace
+
 // `run(argv, opts)`'s reading half. The prelude checked every type; this reads
 // and skips what it does not expect.
-void read_spec(lua_State* L, run_spec& spec) {
+void read_run_spec(lua_State* L, run_spec& spec) {
 	const auto n = static_cast<int>(lua_objlen(L, 1));
 	for (int i = 1; i <= n; ++i) {
 		lua_rawgeti(L, 1, i);
@@ -635,6 +642,8 @@ void read_spec(lua_State* L, run_spec& spec) {
 	lua_pop(L, 1);
 }
 
+namespace {
+
 // Upvalue 4: the hooks, builtins and prompt modules (#260).
 callbacks& callbacks_of(lua_State* L) {
 	return *static_cast<callbacks*>(lua_touserdata(L, lua_upvalueindex(4)));
@@ -646,9 +655,11 @@ int api_run(lua_State* L) {
 	if (callbacks_of(L).in_module())
 		luaL_error(L, "lesh.run is not available in a prompt module: it must not fork or wait");
 	key_bindings& kb = bindings_of(L);
+	if (kb.in_reactor(L))
+		luaL_error(L, "lesh.run is not available in a reactor: it must not fork or wait");
 	run_spec* spec = nullptr;
 	if (kb.suspend(L, spec)) {
-		read_spec(L, *spec);
+		read_run_spec(L, *spec);
 		// THE BINDING'S COROUTINE YIELDS HERE, straight out of this C function -
 		// no C frame between it and the `lua_resume` that started it - and the
 		// host's `lua_resume` hands the answer back as this call's results.
@@ -657,12 +668,120 @@ int api_run(lua_State* L) {
 	int pushed = 0;
 	{
 		run_spec blocking;
-		read_spec(L, blocking);
+		read_run_spec(L, blocking);
 		run_outcome outcome;
 		run_blocking(blocking, kb.shell(), outcome);
 		pushed = push_run_answer(L, outcome);
 	}
 	return pushed;
+}
+
+// --- timers, lesh.sleep and lesh.async (#261) ----------------------------------
+
+// Upvalue 5: the timers.
+timers& timers_of(lua_State* L) {
+	return *static_cast<timers*>(lua_touserdata(L, lua_upvalueindex(5)));
+}
+
+// A raise naming the line that called this C function - which, for
+// `lesh.sleep` and `lesh.async`, is the user's: the prelude hands them out as
+// they are.
+[[noreturn]] void raise_at_caller(lua_State* L, const char* message) {
+	luaL_where(L, 1);
+	lua_pushstring(L, message);
+	lua_concat(L, 2);
+	lua_error(L);
+	__builtin_unreachable();
+}
+
+// `timer_start(ms, fn, file, line) -> id` or `nil, err`.
+int api_timer_start(lua_State* L) {
+	if (lua_type(L, 1) != LUA_TNUMBER || lua_tonumber(L, 1) < 1)
+		luaL_error(L, "lesh.api.timer_start: ms must be a number of at least 1");
+	luaL_checktype(L, 2, LUA_TFUNCTION);
+	uint32_t line = 0;
+	size_t n = 0;
+	const char* const file = lua_type(L, 3) == LUA_TSTRING ? lua_tolstring(L, 3, &n) : "";
+	line = static_cast<uint32_t>(lua_tointeger(L, 4));
+	const char* why = nullptr;
+	const uint32_t id = timers_of(L).start(L, static_cast<uint64_t>(lua_tonumber(L, 1)), 2,
+	                                       std::string_view{file, n}, line, why);
+	if (id == 0) {
+		lua_pushnil(L);
+		lua_pushstring(L, why);
+		return 2;
+	}
+	lua_pushinteger(L, id);
+	return 1;
+}
+
+// `timer_stop(id) -> true` or `nil, "notfound"`.
+int api_timer_stop(lua_State* L) {
+	if (lua_type(L, 1) != LUA_TNUMBER)
+		luaL_error(L, "lesh.api.timer_stop: id must be a number, not %s", luaL_typename(L, 1));
+	if (!timers_of(L).stop(static_cast<uint32_t>(lua_tointeger(L, 1))))
+		return push_failure(L, LESH_ERR_NOTFOUND);
+	lua_pushboolean(L, 1);
+	return 1;
+}
+
+constexpr const char* kOnlyInATask =
+	"only inside lesh.async, a key binding, or a timer or job callback";
+
+// `sleep(ms)`: yields the running task until `ms` from now. Raises outside one.
+int api_sleep(lua_State* L) {
+	if (lua_type(L, 1) != LUA_TNUMBER || lua_tonumber(L, 1) < 0)
+		luaL_error(L, "lesh.sleep: ms must be a non-negative number, not %s", luaL_typename(L, 1));
+	if (callbacks_of(L).in_module())
+		raise_at_caller(L, "lesh.sleep is not available in a prompt module");
+	if (!bindings_of(L).sleep(L, lua_tonumber(L, 1))) {
+		lua_pushfstring(L, "lesh.sleep is %s", kOnlyInATask);
+		raise_at_caller(L, lua_tostring(L, -1));
+	}
+	return lua_yield(L, 0);
+}
+
+// `async(fn)`: `fn` as a task, run now to its end or its first wait.
+int api_async(lua_State* L) {
+	luaL_checktype(L, 1, LUA_TFUNCTION);
+	if (callbacks_of(L).in_module())
+		raise_at_caller(L, "lesh.async is not available in a prompt module");
+	bindings_of(L).async(L, 1);
+	return 0;
+}
+
+// `job(argv, opts, file, line) -> handle` or `nil, err` (#261). Upvalue 6.
+int api_job(lua_State* L) {
+	if (lua_type(L, 1) != LUA_TTABLE)
+		luaL_error(L, "lesh.api.job: argv must be a list, not %s", luaL_typename(L, 1));
+	if (callbacks_of(L).in_module())
+		luaL_error(L, "lesh.job is not available in a prompt module: it must not fork");
+	if (bindings_of(L).in_reactor(L))
+		luaL_error(L, "lesh.job is not available in a reactor: it must not fork");
+	return static_cast<jobs*>(lua_touserdata(L, lua_upvalueindex(6)))->start(L);
+}
+
+// `jit(fn) -> fn` (#261): opts `fn`, and every function nested in it, into the
+// compiler. With the engine off (the default build) it is the identity: there
+// is nothing to opt into.
+int api_jit(lua_State* L) {
+	luaL_checktype(L, 1, LUA_TFUNCTION);
+	lua_settop(L, 1);
+	if (lua_iscfunction(L, 1))
+		luaL_error(L, "lesh.jit: expects a Lua function, not a C function");
+	if (jit_engine())
+		(void)luaJIT_setmode(L, 1, LUAJIT_MODE_ALLFUNC | LUAJIT_MODE_ON);
+	return 1;
+}
+
+// `reactor_register(name, mask, fn, file, line) -> true` or `nil, err` (#261).
+int api_reactor_register(lua_State* L) {
+	if (bindings_of(L).lua_reactors() == nullptr) {
+		lua_pushnil(L);
+		lua_pushliteral(L, "no line editor");
+		return 2;
+	}
+	return bindings_of(L).lua_reactors()->add(L);
 }
 
 // --- hooks, builtins and prompt modules (#260) ----------------------------------
@@ -1052,6 +1171,13 @@ constexpr luaL_Reg kVerbs[] = {
 	{"style_check", api_style_check},
 	{"keyboard_protocol", api_keyboard_protocol},
 	{"run", api_run},
+	{"timer_start", api_timer_start},
+	{"timer_stop", api_timer_stop},
+	{"sleep", api_sleep},
+	{"async", api_async},
+	{"job", api_job},
+	{"reactor_register", api_reactor_register},
+	{"jit", api_jit},
 	{"option_get", api_option_get}, {"option_set", api_option_set},
 	{"option_name", api_option_name}, {"var_get", api_var_get},
 	{"var_set", api_var_set},         {"env_get", api_env_get},
@@ -1061,7 +1187,8 @@ constexpr luaL_Reg kVerbs[] = {
 
 } // namespace
 
-void push_api(lua_State* L, lesh_shell* shell, key_bindings& bindings, callbacks& shell_callbacks) {
+void push_api(lua_State* L, lesh_shell* shell, key_bindings& bindings, callbacks& shell_callbacks,
+              timers& shell_timers, jobs& shell_jobs) {
 	lua_createtable(L, 0, static_cast<int>(sizeof kVerbs / sizeof kVerbs[0]));
 	const int api = lua_gettop(L);
 	// The binding's own table, shared by every verb as upvalue 2.
@@ -1074,7 +1201,9 @@ void push_api(lua_State* L, lesh_shell* shell, key_bindings& bindings, callbacks
 		lua_pushvalue(L, own);
 		lua_pushlightuserdata(L, &bindings);
 		lua_pushlightuserdata(L, &shell_callbacks);
-		lua_pushcclosure(L, verb.func, 4);
+		lua_pushlightuserdata(L, &shell_timers);
+		lua_pushlightuserdata(L, &shell_jobs);
+		lua_pushcclosure(L, verb.func, 6);
 		lua_setfield(L, api, verb.name);
 	}
 	lua_pop(L, 1);

@@ -93,6 +93,7 @@
 #include "leshper/surface.h"
 #include "fiber/scheduler.h"
 #include "fiber/slot.h"
+#include "lua/jobs.h"
 #include "lua/key_bindings.h"
 #include "lua/run.h"
 #include "lua/runtime.h"
@@ -1057,6 +1058,7 @@ private:
 		bool cancelled = false;
 	};
 	[[nodiscard]] lua::key_bindings* lua_bindings() const noexcept;
+	[[nodiscard]] lua::jobs* lua_jobs() const noexcept;
 	void start_lua_runs();
 	void run_lua_on_tty(std::uint32_t slot, const lua::run_spec& spec);
 	void service_lua_runs();
@@ -1435,7 +1437,7 @@ private:
 	// And three per Lua run (#259): stdout, stderr and the stdin pipe.
 	std::array<struct pollfd, static_cast<std::size_t>(topic::count_) + (kMaxWatches - 1) +
 	                              kMaxAwaits * runtime::cooperation::kMaxWakeDescriptors
-	                              + kMaxLuaRuns * 3>
+	                              + kMaxLuaRuns * 3 + lua::jobs::kMaxJobs * 3>
 		_poll{};
 
 	// One armed timer, WHOLE (#168), and the host owns it: an `arm_timer` effect

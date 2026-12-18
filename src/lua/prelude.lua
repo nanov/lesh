@@ -816,6 +816,141 @@ local function on(event, fn)
 	return setmetatable({ id = id, event = event }, handle_meta)
 end
 
+-- --- lesh.timer, lesh.sleep and lesh.async (#261) ---------------------------------
+--
+-- A timer is `lesh_timer_start` with an action of its own (timers.cpp); its
+-- callback runs as a task. `lesh.sleep` and `lesh.async` are `lesh.api`'s own
+-- functions, handed out as they are, so a raise names the caller's line.
+
+local timer_meta = {
+	__index = {
+		stop = function(self)
+			if self.id ~= nil then
+				api.timer_stop(self.id)
+				self.id = nil
+			end
+		end,
+	},
+}
+
+local function timer(ms, fn)
+	if type(ms) ~= "number" or ms < 1 then
+		error("lesh.timer: ms must be a number of at least 1, not " .. tostring(ms), 2)
+	end
+	if type(fn) ~= "function" then
+		error("lesh.timer: callback must be a function, not " .. type(fn), 2)
+	end
+	local file, line = caller(1)
+	local id, err = api.timer_start(ms, fn, file, line)
+	if id == nil then
+		return nil, err
+	end
+	return setmetatable({ id = id }, timer_meta)
+end
+
+-- --- lesh.job (#261) ----------------------------------------------------------------
+--
+-- Rex's `rex.exec.start`: `lesh.run`'s options and result, with a handle back
+-- (jobs.cpp). What a value may be, per option; a list is "one of these".
+
+local job_options = {
+	cwd = { "string" }, env = { "table" }, clear_env = { "boolean" },
+	stdin = { "string", "boolean" }, stdout = { "boolean", "function" },
+	stderr = { "boolean", "function" }, timeout = { "number" }, max_bytes = { "number" },
+	lines = { "boolean" }, on_exit = { "function" }, detach = { "boolean" },
+}
+local job_option_names = sorted_keys(job_options)
+job_option_names[#job_option_names + 1] = "tty"
+
+local function job(argv, opts)
+	if type(argv) ~= "table" then
+		error("lesh.job: argv must be a list of strings, not " .. type(argv), 2)
+	end
+	if #argv == 0 then
+		error("lesh.job: argv is empty", 2)
+	end
+	for i = 1, #argv do
+		if type(argv[i]) ~= "string" then
+			error("lesh.job: argv[" .. i .. "] must be a string, not " .. type(argv[i]), 2)
+		end
+	end
+	local file, line = caller(1)
+	if opts ~= nil then
+		if type(opts) ~= "table" then
+			error("lesh.job: options must be a table, not " .. type(opts), 2)
+		end
+		for k, v in next, opts do
+			local want = job_options[k]
+			if k == "tty" then
+				error("lesh.job: tty is not available for a job: the line editor has the terminal", 2)
+			elseif want == nil then
+				unknown(file, line, "lesh.job option", k, job_option_names)
+			elseif type(v) ~= want[1] and type(v) ~= want[2] then
+				error("lesh.job: option " .. k .. " must be a " .. table.concat(want, " or ")
+					.. ", not " .. type(v), 2)
+			end
+		end
+		if opts.stdin == false then
+			error("lesh.job: option stdin must be a string or true, not false", 2)
+		end
+		if opts.env ~= nil then
+			for k, v in next, opts.env do
+				local t = type(v)
+				if type(k) ~= "string" or (t ~= "string" and t ~= "number" and v ~= false) then
+					error("lesh.job: env entries must be name = string | number | false", 2)
+				end
+			end
+		end
+	end
+	local h, err = api.job(argv, opts, file, line)
+	return h, err
+end
+
+-- --- lesh.reactor (#261) ------------------------------------------------------------
+--
+-- A Lua function behind `lesh_reactor_register`, on the reactor's own fiber
+-- and Lua thread (reactors.cpp). The event names are the ABI's mask bits.
+
+local reactor_events = { buffer_changed = 1, cursor_moved = 2, selection_changed = 4 }
+local reactor_event_names = sorted_keys(reactor_events)
+local reactor_fields = { name = true, events = true, run = true }
+local reactor_field_names = sorted_keys(reactor_fields)
+
+local function reactor(spec)
+	if type(spec) ~= "table" then
+		error("lesh.reactor: expects a table { name, events, run }, not " .. type(spec), 2)
+	end
+	local name, events, run = spec.name, spec.events, spec.run
+	if type(name) ~= "string" or find(name, "^[a-z][a-z0-9_]*$") == nil then
+		error("lesh.reactor: name must be snake_case, not " .. tostring(name), 2)
+	end
+	if type(run) ~= "function" then
+		error("lesh.reactor: " .. name .. ": run must be a function, not " .. type(run), 2)
+	end
+	if type(events) ~= "table" or #events == 0 then
+		error("lesh.reactor: " .. name .. ": events must be a non-empty list of event names", 2)
+	end
+	local mask, seen = 0, {}
+	for i = 1, #events do
+		local bit = reactor_events[events[i]]
+		if bit == nil then
+			local near = closest(tostring(events[i]), reactor_event_names)
+			error("lesh.reactor: " .. name .. ": unknown event '" .. tostring(events[i]) .. "'"
+				.. hint(near), 2)
+		end
+		if not seen[bit] then
+			seen[bit], mask = true, mask + bit
+		end
+	end
+	local file, line = caller(1)
+	for k in next, spec do
+		if not reactor_fields[k] then
+			unknown(file, line, "lesh.reactor field", k, reactor_field_names)
+		end
+	end
+	return api.reactor_register(name, mask, run, file, line)
+end
+
 -- --- lesh.builtin (#260) ------------------------------------------------------------
 
 local function builtin(name, fn)
@@ -1466,4 +1601,6 @@ return {
 	api = api, opt = opt, var = var, env = env, alias = alias,
 	keys = keys, actions = actions, keymaps = keymaps, keymap = keymap, action = action,
 	theme = theme, run = run, on = on, builtin = builtin, styles = styles, prompt = prompt,
+	timer = timer, sleep = api.sleep, async = api.async, job = job, reactor = reactor,
+	jit = api.jit,
 }
