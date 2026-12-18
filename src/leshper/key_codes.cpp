@@ -305,6 +305,58 @@ int32_t lesh_keymap_create(lesh_registry* registry, const char* name, size_t nam
 int32_t lesh_keymap_bind(lesh_registry* registry, const uint32_t* keymaps, const uint32_t* keys,
                          const size_t* key_counts, const uint32_t* actions, size_t count,
                          int32_t* status) {
+	return lesh_keymap_bind_from(registry, keymaps, keys, key_counts, actions, count, 0, status);
+}
+
+int32_t lesh_keymap_entry(lesh_registry* registry, uint32_t keymap, size_t index, char* keys_out,
+                          size_t keys_capacity, size_t* keys_length_out, char* action_out,
+                          size_t action_capacity, size_t* action_length_out, uint64_t* origin_out) {
+	if (registry == nullptr || keys_length_out == nullptr || action_length_out == nullptr
+	    || origin_out == nullptr)
+		return LESH_ERR_INVAL;
+	const std::string* map_name = name_of(registry->keymap_ids, keymap);
+	const lesh::leshper::keymap* map = map_name == nullptr || registry->keymaps == nullptr
+	                                       ? nullptr
+	                                       : registry->keymaps->find(*map_name);
+	if (map == nullptr || index >= map->entries().size())
+		return LESH_ERR_NOTFOUND;
+	const lesh::leshper::keymap::entry& one = map->entries()[index];
+	*origin_out = one.origin;
+	const int32_t keys_rc =
+		copy_name(lesh::leshper::render_key_notation(one.keys), keys_out, keys_capacity, keys_length_out);
+	const int32_t action_rc = copy_name(one.action, action_out, action_capacity, action_length_out);
+	if (keys_rc == LESH_ERR_INVAL || action_rc == LESH_ERR_INVAL)
+		return LESH_ERR_INVAL;
+	return keys_rc != LESH_OK ? keys_rc : action_rc;
+}
+
+int32_t lesh_keymap_lookup(lesh_registry* registry, uint32_t keymap, const uint32_t* keys, size_t n,
+                           char* action_out, size_t action_capacity, size_t* action_length_out) {
+	if (registry == nullptr || action_length_out == nullptr || (keys == nullptr && n != 0))
+		return LESH_ERR_INVAL;
+	const std::string* map_name = name_of(registry->keymap_ids, keymap);
+	const lesh::leshper::keymap* map = map_name == nullptr || registry->keymaps == nullptr
+	                                       ? nullptr
+	                                       : registry->keymaps->find(*map_name);
+	if (map == nullptr)
+		return LESH_ERR_NOTFOUND;
+	std::string& encoded = registry->key_scratch;
+	encoded.clear();
+	for (std::size_t j = 0; j < n; ++j)
+		if (!encode_code(keys[j], j + 1 == n, encoded))
+			return LESH_ERR_INVAL;
+	if (n == 0)
+		return LESH_ERR_INVAL;
+	const std::string* action = map->action_for(encoded);
+	if (action == nullptr)
+		return LESH_ERR_NOTFOUND;
+	return copy_name(*action, action_out, action_capacity, action_length_out);
+}
+
+int32_t lesh_keymap_bind_from(lesh_registry* registry, const uint32_t* keymaps,
+                              const uint32_t* keys, const size_t* key_counts,
+                              const uint32_t* actions, size_t count, uint64_t origin,
+                              int32_t* status) {
 	if (registry == nullptr)
 		return LESH_ERR_INVAL;
 	if (count == 0)
@@ -350,7 +402,8 @@ int32_t lesh_keymap_bind(lesh_registry* registry, const uint32_t* keymaps, const
 			map->reserve(count - i);
 			reserved = map;
 		}
-		map->bind(encoded, action == nullptr ? std::string_view{} : std::string_view{*action});
+		map->bind(encoded, action == nullptr ? std::string_view{} : std::string_view{*action},
+		          origin);
 		status[i] = LESH_OK;
 	}
 	return failed;

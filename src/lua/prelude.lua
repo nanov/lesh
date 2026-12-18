@@ -575,7 +575,7 @@ local function bind_flat(flat, labels, file, line)
 	if #flat == 0 then
 		return
 	end
-	local failed, failures = api.keymap_bind(flat)
+	local failed, failures = api.keymap_bind(flat, file, line)
 	if failed == nil then
 		warn(file, line, "no line editor to bind keys in")
 		return
@@ -631,6 +631,18 @@ local keymap = setmetatable({
 		rawset(keymaps, name, id)
 		return id
 	end,
+
+	-- list(map): every binding in the keymap, in table order, with the
+	-- file:line of the Lua statement that bound it (#277).
+	list = function(map)
+		check_map(map, "lesh.keymap.list")
+		local id = type(map) == "number" and map or (rawget(keymaps, map) or api.keymap_id(map))
+		local list = id ~= nil and api.keymap_list(id) or nil
+		if list == nil then
+			error("lesh.keymap.list: unknown keymap '" .. tostring(map) .. "'", 2)
+		end
+		return list
+	end,
 }, {
 	-- lesh.keymap{ [map] = { [key] = action, ... }, ... }: one crossing.
 	__call = function(_, spec)
@@ -665,7 +677,27 @@ local keymap = setmetatable({
 
 local action_descriptions = {}
 
-local action = setmetatable({}, {
+-- Plumbing, not something to bind: the resume every suspended binding comes
+-- back through, the action each Lua timer fires, and a lazy key's placeholder.
+local function internal_action(name)
+	return name == "lua_resume" or find(name, "^lua_timer_%d+$") ~= nil
+		or find(name, "^lazy_key_%d+$") ~= nil
+end
+
+local action = setmetatable({
+	-- list(): every registered action but the `.name` originals and lesh's
+	-- plumbing, by name, with the description and file:line of a Lua one (#277).
+	list = function()
+		local list = {}
+		for _, name in next, names_from(api.action_name) do
+			if byte(name, 1) ~= 46 and not internal_action(name) then
+				local file, line = api.action_origin(name)
+				list[#list + 1] = { name = name, desc = action_descriptions[name], file = file, line = line }
+			end
+		end
+		return list
+	end,
+}, {
 	__call = function(_, spec)
 		if type(spec) ~= "table" then
 			error("lesh.action: expected a table, not " .. type(spec), 2)
@@ -807,6 +839,14 @@ local handle_meta = {
 			end
 		end,
 	},
+}
+
+-- lesh.hooks.list(): the subscribed handlers, { event, file, line, errors }
+-- each, in the order they subscribed (#277).
+local hooks = {
+	list = function()
+		return api.hook_list()
+	end,
 }
 
 local function on(event, fn)
@@ -977,6 +1017,94 @@ local function builtin(name, fn)
 	local file, line = caller(1)
 	if api.builtin_register(name, fn, file, line) == nil then
 		error("lesh.builtin: " .. name .. ": is a shell builtin and cannot be replaced", 2)
+	end
+end
+
+-- --- lesh.lazy (#277) -----------------------------------------------------------------
+--
+-- A module `require`d on its first key, command or event (lazy.cpp). Config-only:
+-- the placeholders it leaves are part of the config being loaded.
+
+local lazy_fields = { module = true, keys = true, commands = true, events = true }
+local lazy_field_names = sorted_keys(lazy_fields)
+
+local function lazy(spec)
+	if not api.config_time() then
+		error("lesh.lazy: only while a config loads (init.lua or a module it requires)", 2)
+	end
+	if type(spec) ~= "table" then
+		error("lesh.lazy: expects a table { module, keys, commands, events }, not " .. type(spec), 2)
+	end
+	local module = spec.module
+	if type(module) ~= "string" or module == "" then
+		error("lesh.lazy: module must be a non-empty string, not " .. tostring(module), 2)
+	end
+	local key_list, commands, events = spec.keys or {}, spec.commands or {}, spec.events or {}
+	for field, list in next, { keys = key_list, commands = commands, events = events } do
+		if type(list) ~= "table" then
+			error("lesh.lazy: " .. module .. ": " .. field .. " must be a list, not " .. type(list), 2)
+		end
+	end
+	if #key_list + #commands + #events == 0 then
+		error("lesh.lazy: " .. module .. ": needs at least one key, command or event", 2)
+	end
+	-- Every type first, so a mistake raises with nothing registered.
+	for i = 1, #key_list do
+		local k = key_list[i]
+		if type(k) == "table" then
+			check_map(k[1], "lesh.lazy")
+			check_key(k[2], "lesh.lazy")
+		else
+			check_key(k, "lesh.lazy")
+		end
+	end
+	for i = 1, #commands do
+		local name = commands[i]
+		if type(name) ~= "string" or not is_alias_name(name) or find(name, "/", 1, true) then
+			error("lesh.lazy: " .. module .. ": " .. tostring(name) .. ": not a command name", 2)
+		end
+	end
+	local event_ids = {}
+	for i = 1, #events do
+		local e = events[i]
+		local id = type(e) == "string" and api.hook_event_id(e) or nil
+		if id == nil then
+			hook_names = hook_names or names_from(api.hook_event_name)
+			error("lesh.lazy: " .. module .. ": unknown event '" .. tostring(e) .. "'"
+				.. hint(closest(tostring(e), hook_names)), 2)
+		end
+		event_ids[i] = id
+	end
+	local file, line = caller(1)
+	for k in next, spec do
+		if not lazy_fields[k] then
+			unknown(file, line, "lesh.lazy field", tostring(k), lazy_field_names)
+		end
+	end
+	-- A bare key waits in `emacs`; `{ map, key }` names the keymap.
+	local flat = {}
+	for i = 1, #key_list do
+		local k = key_list[i]
+		local map, key = "emacs", k
+		if type(k) == "table" then
+			map, key = k[1], k[2]
+		end
+		local map_id = resolve_map(map, file, line)
+		local codes = {}
+		local n, why = codes_of(key, codes)
+		if n == nil then
+			warn(file, line, "lesh.lazy: " .. module .. ": " .. tostring(key) .. ": " .. why)
+		elseif map_id ~= nil then
+			flat[#flat + 1] = map_id
+			flat[#flat + 1] = #codes
+			for j = 1, #codes do
+				flat[#flat + 1] = codes[j]
+			end
+		end
+	end
+	local refused = api.lazy_register(module, flat, commands, event_ids, file, line)
+	if refused ~= nil then
+		error("lesh.lazy: " .. module .. ": " .. refused .. ": is a shell builtin and cannot be replaced", 2)
 	end
 end
 
@@ -1620,7 +1748,7 @@ end
 return {
 	api = api, opt = opt, var = var, env = env, alias = alias,
 	keys = keys, actions = actions, keymaps = keymaps, keymap = keymap, action = action,
-	theme = theme, run = run, on = on, builtin = builtin, styles = styles, prompt = prompt,
-	timer = timer, sleep = api.sleep, async = api.async, job = job, reactor = reactor,
+	theme = theme, run = run, on = on, hooks = hooks, builtin = builtin, styles = styles, prompt = prompt,
+	timer = timer, sleep = api.sleep, async = api.async, job = job, reactor = reactor, lazy = lazy,
 	jit = api.jit,
 }

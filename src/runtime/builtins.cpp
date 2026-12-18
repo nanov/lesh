@@ -2703,6 +2703,34 @@ builtin_result leshper_import(shell_state& state, char** operands) {
 	return {2};
 }
 
+// `leshper lua check [FILE]` (#277). Not an editor verb either: a check builds
+// its own scratch world and applies nothing, so it runs in a script too. The
+// report goes to standard output; the status is the check's.
+builtin_result leshper_lua(shell_state& state, char** operands) {
+	if (operands[0] == nullptr) {
+		report("leshper: lua: missing verb (check)");
+		return {2};
+	}
+	if (std::string_view{operands[0]} != "check") {
+		report("leshper: lua: %s: no such verb", operands[0]);
+		return {2};
+	}
+	if (operands[1] != nullptr && operands[2] != nullptr) {
+		report("leshper: lua check: too many operands");
+		return {2};
+	}
+	lua_console* const lua = state.lua();
+	if (lua == nullptr) {
+		report("leshper: lua check: no Lua in this shell");
+		return operational_failure();
+	}
+	std::string out;
+	const int status =
+		lua->check(operands[1] != nullptr ? std::string_view{operands[1]} : std::string_view{}, out);
+	std::fwrite(out.data(), 1, out.size(), stdout);
+	return {status};
+}
+
 // No options beyond `--`: a zero-row spec, `help`'s shape, so `leshper -x` is
 // the usage error every other builtin gives for an option it does not know.
 struct leshper_opts {};
@@ -2717,11 +2745,13 @@ builtin_result builtin_leshper(shell_state& state, char** argv) {
 	// THE COMMAND LINE FIRST, `bind`'s order: a wrong command line is wrong in
 	// every shell, editing or not.
 	if (at[0] == nullptr) {
-		report("leshper: missing verb (accept-line, reset-prompt or import)");
+		report("leshper: missing verb (accept-line, reset-prompt, import or lua)");
 		return {2};
 	}
 	if (std::string_view{at[0]} == "import")
 		return leshper_import(state, at + 1);
+	if (std::string_view{at[0]} == "lua")
+		return leshper_lua(state, at + 1);
 	if (at[1] != nullptr) {
 		report("leshper: too many operands");
 		return {2};
@@ -3333,6 +3363,7 @@ void history_console::replace_current(std::string_view) {}
 
 // And the visited directories' (#251).
 directory_console::~directory_console() = default;
+lua_console::~lua_console() = default;
 
 bool editor_console::variable_named(std::string_view name, variable& out) noexcept {
 	// By length first: this runs on every variable read and write of an

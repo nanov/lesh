@@ -178,7 +178,10 @@ Each event site tests one flag, set while at least one handler is subscribed,
 before it builds an event table or enters Lua. `lesh.*` namespaces stay lazy, as
 #258 built them. A plugin may load lazily: `lesh.lazy{}` names a module and the
 keys, commands or events that trigger its `require` (lazy.nvim's idea). Until a
-trigger fires, the module costs a table entry.
+trigger fires, each trigger costs a placeholder of the shell's own kind: an
+action bound to the key, a builtin, a hook. The trigger that loads the module
+then runs against what the module set up, so the first key press is not lost
+(#277).
 
 ### Async is coroutines on the shell's fibers
 
@@ -425,13 +428,16 @@ loop; the per-binding duration warning and Ctrl-C cover it.
   `truncated`, `ok`), `nil, err` only when the program could not start. What
   lesh adds is where it waits: from a key binding it suspends the binding and
   the loop keeps reading keys, rather than blocking the loop as Rex's does.
-- **`leshper lua check`** runs init.lua in a scratch state where setters record
-  instead of applying and `lesh.cmd` is counted but not run, then prints counts
-  and warnings.
+- **`leshper lua check`** runs init.lua against a scratch shell, editor and
+  prompt engine, so every setter applies and is checked there and the live shell
+  is untouched. What reaches outside the process is counted and stubbed:
+  `lesh.cmd`, `lesh.run`, `lesh.job` and timers (#277).
 - **Reload keeps the last good config.** A reload stages every write and commits
   only when the file finishes; if it raises, every table stays as it was before
   the reload began. At startup there is no earlier config, so what ran before an
-  error stays applied (ADR-0012's rule).
+  error stays applied (ADR-0012's rule). Not built yet: what staging means for
+  options and aliases the new config no longer sets, for `lesh.cmd` during a
+  reload, and for actions the registry cannot unregister is open on #277.
 - **Provenance.** Every binding, action, hook and timer records the file:line
   that created it. `lesh.keymap.list()`, `lesh.action.list()` and
   `lesh.hooks.list()` return it.

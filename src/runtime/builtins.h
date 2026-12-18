@@ -244,7 +244,7 @@ constexpr std::array<builtin_descriptor, 40> kBuiltinRegistry = {{
 	// key is bound to with `bind -x`. Reported by name for `bind`'s reason, and
 	// described by its synopsis because its verbs are operands, not options.
 	{"leshper", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "leshper accept-line|reset-prompt|import atuin|zoxide [path]"},
+	 "leshper accept-line|reset-prompt|import atuin|zoxide [path]|lua check [file]"},
 	// `print` (#294) is zsh's, and every zsh test corpus writes with it. Reported
 	// by name: there is no `/usr/bin/print` it could stand in for. A new name, so
 	// no sh script can have meant anything else by it.
@@ -696,6 +696,26 @@ public:
 
 protected:
 	directory_console() = default;
+};
+
+// `leshper lua check` (#277): the Lua config, dry-run. Implemented in src/ui,
+// which can build the scratch shell, editor and prompt engine a check runs
+// against; the runtime cannot name any of them.
+class lua_console {
+public:
+	virtual ~lua_console();
+
+	lua_console(const lua_console&) = delete;
+	lua_console& operator=(const lua_console&) = delete;
+
+	// Runs `file` - init.lua when empty - against a scratch world and appends
+	// the report to `out`: one line of counts, then a line per warning, then
+	// the error. 0 clean, 1 with warnings, 2 on an error (the error included:
+	// no init.lua, an unreadable file).
+	virtual int check(std::string_view file, std::string& out) = 0;
+
+protected:
+	lua_console() = default;
 };
 
 // ---------------------------------------------------------------------------

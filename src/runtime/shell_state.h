@@ -58,6 +58,8 @@ class editor_console;
 class history_console;
 // #251's: see runtime/builtins.h.
 class directory_console;
+// #277's: `leshper lua check`, see runtime/builtins.h.
+class lua_console;
 // And the third thing installed on those terms (#165): one row of the extension
 // builtin table leshnici hands the runtime at startup. Declared in
 // runtime/builtins.h, where `builtin_result` is, and only NAMED here - the span
@@ -1032,6 +1034,11 @@ public:
 		_directory_console = console;
 	}
 	[[nodiscard]] directory_console* directories() const noexcept { return _directory_console; }
+	// The Lua config's door (#277), or null when nothing installed one.
+	// Installed in BOTH modes, the history console's way: a check reads files
+	// and applies nothing, so `lesh -c 'leshper lua check'` is a fine place for it.
+	void set_lua_console(lua_console* console) noexcept { _lua_console = console; }
+	[[nodiscard]] lua_console* lua() const noexcept { return _lua_console; }
 
 	// --- the command hash table (#254) -----------------------------------------
 	//
@@ -1315,6 +1322,8 @@ private:
 	history_console* _history_console = nullptr;
 	// Non-owning; see set_directory_console. Null in every non-interactive shell.
 	directory_console* _directory_console = nullptr;
+	// Non-owning; see set_lua_console.
+	lua_console* _lua_console = nullptr;
 	command_hash _commands;
 	// Non-owning; see set_cooperation. NEVER NULL - the static no-op is what a
 	// shell nobody hosts cooperates with, so the runtime has no null check for it.

@@ -68,6 +68,7 @@ namespace lesh::lua {
 class jobs;
 struct job_record;
 class reactors;
+struct check_counts;
 
 // The name of the shell variable the duration warning reads.
 // #262 names the settings; this is the one it should adopt or alias.
@@ -130,6 +131,22 @@ public:
 	// status.
 	std::int32_t register_action(lua_State* L, std::string_view name, int fn_index,
 	                             std::string_view file, std::uint32_t line, std::string_view label);
+
+	// Where the Lua action registered as `name` most recently came from
+	// (#277). False when no Lua action has that name.
+	bool action_origin(std::string_view name, std::string_view& file, std::uint32_t& line) const;
+
+	// CONFIG TIME (#277): while init.lua, a file the runtime runs, or a module
+	// `lesh.lazy` loads is running. What `lesh.lazy` asks: it is config-only.
+	void enter_config() noexcept { ++_config_depth; }
+	void leave_config() noexcept { --_config_depth; }
+	[[nodiscard]] bool in_config() const noexcept { return _config_depth != 0; }
+
+	// A dry run's counts (#277, check.h): non-null while `leshper lua check`
+	// runs a config, which is when the verbs count and the ones that reach
+	// outside the process are stubbed.
+	void set_check(check_counts* counts) noexcept { _check = counts; }
+	[[nodiscard]] check_counts* check() const noexcept { return _check; }
 
 	// --- the host's side of a suspension -----------------------------------
 
@@ -238,6 +255,8 @@ private:
 	std::size_t _warnings = 0;
 	std::uint64_t _resume_order = 0;
 	bool _resume_registered = false;
+	std::uint32_t _config_depth = 0;
+	check_counts* _check = nullptr;
 };
 
 } // namespace lesh::lua

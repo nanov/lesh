@@ -43,6 +43,7 @@ x .d88"               z`    ^%    .uef^"
 #include "substrate/log.h"
 #include "syntax/parser.h"
 #include "ui/history/import.h"
+#include "ui/lua_check.h"
 #include "ui/session.h"
 
 namespace {
@@ -288,6 +289,11 @@ int main(int argc, char **argv) {
 	// The data directory is the one an interactive session's store opens.
 	lesh::ui::history::import_console importer{state};
 	state.set_history_console(&importer);
+	// `leshper lua check` (#277), in both modes by the same argument: it reads
+	// files and applies nothing.
+	lesh::ui::lua_check_console lua_checker{state, lesh::lua::locations::from_environment(),
+	                                        &lesh::leshnici::install_prompt_modules};
+	state.set_lua_console(&lua_checker);
 	// $0. With -c the operand after the command string is the command name, not
 	// the first positional parameter - which is why first_argument is past it.
 	// parse_invocation falls back to argv[0] when no operand names $0, so this

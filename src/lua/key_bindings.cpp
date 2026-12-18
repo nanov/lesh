@@ -340,6 +340,17 @@ std::int32_t key_bindings::register_action(lua_State* L, std::string_view name, 
 	return LESH_OK;
 }
 
+bool key_bindings::action_origin(std::string_view name, std::string_view& file,
+                                 std::uint32_t& line) const {
+	for (auto it = _actions.rbegin(); it != _actions.rend(); ++it)
+		if ((*it)->name == name) {
+			file = (*it)->file;
+			line = (*it)->line;
+			return true;
+		}
+	return false;
+}
+
 bool key_bindings::ensure_resume() {
 	if (_resume_registered)
 		return true;

@@ -275,8 +275,8 @@ lesh.on("chpwd", function(ev)
   })
 end)
 
--- No ticket yet: load a plugin on first use ----------------------------
-lesh.lazy{ module = "fzf_widgets", keys = { "<C-t>" }, commands = { "fcd" } }
+-- Load a plugin on its first key or command ----------------------------
+lesh.lazy{ module = "fzf_widgets", keys = { "ctrl+t" }, commands = { "fcd" } }
 
 -- Modules in <config>/lua/
 require("prompt")
@@ -307,17 +307,18 @@ at your line rather than at `set`; a template is checked by `set`. A typed
 value other than a module with no options or a plain string is valid until the
 next `set` in its coroutine (see `lesh.prompt` in the reference).
 
-Check a config without applying it (planned, no ticket yet):
+Check a config without applying it. Nothing reaches the running shell, and
+`lesh.cmd`, `lesh.run`, jobs and timers are counted, not run:
 
 ```
 $ leshper lua check
-init.lua: 4 options, 2 env, 2 aliases, 1 action, 2 keys, 2 hooks, 1 builtin, 1 lesh.cmd (not run)
+init.lua: 4 options, 2 env, 2 aliases, 2 keys, 1 action, 2 hooks, 1 builtin, 1 lesh.cmd (not run)
 init.lua:9: unknown option 'noclober' (did you mean 'noclobber'?)
 ```
 
 ## Reloading
 
-A reload (planned, no ticket yet) runs init.lua again and applies its result
+A reload (planned, #277) runs init.lua again and applies its result
 only if the whole file finishes. If it raises, the shell keeps the config it had.
 On the first start there is nothing to keep, so whatever ran before an error
 stays applied.
@@ -326,5 +327,4 @@ stays applied.
 
 Every binding, action, hook and timer remembers the file and line that created
 it (#276 records it). `lesh.keymap.list()`, `lesh.action.list()` and
-`lesh.hooks.list()` return it with each entry; those three are planned, with no
-ticket yet.
+`lesh.hooks.list()` return it with each entry.

@@ -2,6 +2,7 @@
 
 #include "lua/api.h"
 #include "lua/callbacks.h"
+#include "lua/check.h"
 #include "lua/key_bindings.h"
 #include "lua/prelude.h"
 #include "lua/runtime.h"
@@ -31,7 +32,8 @@ namespace {
 // 4: lesh.on, lesh.builtin, lesh.prompt and lesh.styles (#260).
 // 5: lesh.timer, lesh.sleep, lesh.async, lesh.job and lesh.reactor (#261).
 // 6: lesh.opt.vi, .emacs, .autosuggest and .highlight as real settings (#262).
-constexpr int kApiLevel = 6;
+// 7: lesh.keymap.list, lesh.action.list, lesh.hooks.list and lesh.lazy (#277).
+constexpr int kApiLevel = 7;
 
 runtime& owner(lua_State* L) {
 	return *static_cast<runtime*>(lua_touserdata(L, lua_upvalueindex(1)));
@@ -56,6 +58,13 @@ int cmd(lua_State* L) {
 		luaL_error(L, "lesh.cmd is not available in a prompt module: it must not fork or wait");
 	if (self.bindings() != nullptr && self.bindings()->in_reactor(L))
 		luaL_error(L, "lesh.cmd is not available in a reactor: it must not fork or wait");
+	// A CHECK RUNS NO SHELL CODE (ADR-0013): counted, and answered 0.
+	if (check_counts* const counts = self.bindings() != nullptr ? self.bindings()->check() : nullptr;
+	    counts != nullptr) {
+		++counts->commands;
+		lua_pushinteger(L, 0);
+		return 1;
+	}
 	const int status = self.executor().run_eval(source);
 	self.shell().set_last_status(status);
 	lua_pushinteger(L, status);
@@ -78,7 +87,7 @@ void push_prelude(lua_State* L, runtime& self) {
 		lua_error(L);
 	interpret_only(L);
 	push_api(L, lesh::runtime::abi_handle(self.shell()), *self.bindings(), *self.shell_callbacks(),
-	         *self.shell_timers(), *self.shell_jobs());
+	         *self.shell_timers(), *self.shell_jobs(), *self.lazy_modules());
 	lua_getfield(L, LUA_REGISTRYINDEX, "lesh.getinfo");
 	lua_call(L, 2, 1);
 	lua_pushvalue(L, -1);
@@ -99,7 +108,8 @@ int lesh_index(lua_State* L) {
 	           || key == "keys" || key == "actions" || key == "keymaps" || key == "keymap"
 	           || key == "action" || key == "theme" || key == "run" || key == "on"
 	           || key == "builtin" || key == "prompt" || key == "styles" || key == "timer"
-	           || key == "sleep" || key == "async" || key == "job" || key == "reactor" || key == "jit") {
+	           || key == "sleep" || key == "async" || key == "job" || key == "reactor" || key == "jit"
+	           || key == "hooks" || key == "lazy") {
 		push_prelude(L, self);
 		lua_pushvalue(L, 2);
 		lua_rawget(L, -2);

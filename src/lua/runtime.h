@@ -44,7 +44,9 @@ class key_bindings;
 class timers;
 class jobs;
 class reactors;
+class lazy;
 struct prompt_abi;
+struct check_counts;
 
 // THE JIT ENGINE (#261, ADR-0013). Off: ADR-0006's global off, every function
 // interpreted. On: the engine runs, but every chunk lesh loads - the prelude,
@@ -109,6 +111,13 @@ public:
 	[[nodiscard]] timers* shell_timers() noexcept { return _timers.get(); }
 	// `lesh.job` (#261): null until the state exists.
 	[[nodiscard]] jobs* shell_jobs() noexcept { return _jobs.get(); }
+	// `lesh.lazy` (#277): null until the state exists.
+	[[nodiscard]] lazy* lazy_modules() noexcept { return _lazy.get(); }
+
+	// A DRY RUN (#277, check.h): with counts attached, the verbs count what a
+	// config does and the ones that reach outside the process are stubbed.
+	// Attached before or after the state exists; must outlive the runs.
+	void set_check(check_counts* counts) noexcept;
 
 	// The state, created on first use (null if it cannot be).
 	[[nodiscard]] lua_State* lua() { return state(); }
@@ -133,6 +142,8 @@ private:
 	std::unique_ptr<timers> _timers;
 	std::unique_ptr<jobs> _jobs;
 	std::unique_ptr<reactors> _reactors;
+	std::unique_ptr<lazy> _lazy;
+	check_counts* _check = nullptr;
 	std::string _last_error;
 	bool _report = true;
 };

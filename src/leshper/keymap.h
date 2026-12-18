@@ -144,6 +144,9 @@ public:
 	struct entry {
 		std::string keys;    // encoded, never notation
 		std::string action;
+		// Where the binding came from (#277): the binder's own tag, opaque here,
+		// 0 for none. What `lesh_keymap_entry` hands back.
+		std::uint64_t origin = 0;
 
 		friend bool operator==(const entry&, const entry&) noexcept = default;
 	};
@@ -151,7 +154,11 @@ public:
 	// Binds, replacing any existing binding of the same sequence - so re-sourcing
 	// an rc file is idempotent, the same rule #101 gives action registration.
 	// An empty action name UNBINDS, which is how `bind '<C-w>' ''` removes one.
-	void bind(std::string_view keys, std::string_view action);
+	//
+	// `origin` 0 - every `bind`, every default - leaves a replaced entry's origin
+	// as it was, the rule shell_state's tables keep (#276): an origin reads "the
+	// Lua statement that last wrote this".
+	void bind(std::string_view keys, std::string_view action, std::uint64_t origin = 0);
 
 	bool unbind(std::string_view keys);
 

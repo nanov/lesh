@@ -84,6 +84,18 @@ public:
 	                      std::uint32_t line, std::uint64_t& id_out);
 	// `lesh.api.hook_remove(id)`. LESH_ERR_NOTFOUND when it is not subscribed.
 	std::int32_t remove_hook(std::uint64_t id);
+	// `lesh.api.hook_list()` (#277): pushes `{ { event, file, line, errors }, ...
+	// }`, the subscribed hooks in subscription order.
+	void push_hook_list(lua_State* L) const;
+
+	// For `lesh.lazy` (#277): a mark in the subscription order, and `event`
+	// delivered to the live hooks for it that subscribed after `mark` - the
+	// ones a module subscribed while the event that loaded it was being
+	// dispatched, which the shell calls only from the next event.
+	[[nodiscard]] std::size_t hook_mark() const noexcept { return _hooks.size(); }
+	void deliver_since(std::size_t mark, const lesh_hook_event& event);
+	// Whether a Lua builtin of that name is registered.
+	[[nodiscard]] bool has_builtin(std::string_view name) const noexcept;
 
 	// `lesh.api.builtin_register(name, fn, file, line)`.
 	std::int32_t add_builtin(lua_State* L, std::string_view name, int fn_index,
