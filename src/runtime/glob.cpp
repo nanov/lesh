@@ -44,7 +44,6 @@ void expand_component(arena_blocks& blocks, std::string_view dir,
 	if (handle == nullptr)
 		return;
 
-	const size_t first = results.size();
 	const prepared_pattern pattern = prepare_pattern(component);
 	while (const dirent* entry = readdir(handle)) {
 		const std::string_view name{entry->d_name};
@@ -69,15 +68,6 @@ void expand_component(arena_blocks& blocks, std::string_view dir,
 	}
 	closedir(handle);
 
-	// POSIX requires the results collated: by NAME, byte-wise. Every path here
-	// shares `dir` and `separators`, but the separators must stay out of the
-	// comparison: `a/` sorts after `a-/` although `a` sorts before `a-`.
-	const size_t affix = dir.size() + separators.size();
-	std::sort(results.begin() + first, results.end(),
-	          [&](std::string_view a, std::string_view b) {
-		          return a.substr(dir.size(), a.size() - affix) <
-		                 b.substr(dir.size(), b.size() - affix);
-	          });
 }
 
 } // namespace
@@ -209,6 +199,12 @@ bool expand_pathnames(arena_blocks& blocks, std::string_view pattern,
 		}
 		out.truncate(kept);
 	}
+
+	// POSIX requires the matches collated over the WHOLE pathname, byte-wise: a
+	// per-directory sort is not enough, because the separator takes part. `a/f`
+	// sorts after `a-/f` although `a` sorts before `a-`. Sorted in place, so no
+	// allocation.
+	std::sort(out.begin() + base, out.end());
 
 	if (out.size() == base) {
 		// Nothing matched: POSIX says the word expands to ITSELF, unchanged - and
