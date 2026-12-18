@@ -49,6 +49,9 @@ struct run_spec {
 	std::vector<std::pair<std::string, std::optional<std::string>>> env;
 	bool clear_env = false;
 	std::optional<std::string> stdin_data;
+	// `lesh.job`'s `stdin = true` (#261): the pipe stays open for `write`
+	// until `close_stdin`.
+	bool stdin_open = false;
 	bool capture_stdout = true;
 	bool capture_stderr = true;
 	// Seconds; zero or less is no timeout.
@@ -62,6 +65,7 @@ struct run_spec {
 		env.clear();
 		clear_env = false;
 		stdin_data.reset();
+		stdin_open = false;
 		capture_stdout = capture_stderr = true;
 		timeout = 0;
 		max_bytes = kDefaultMaxBytes;
@@ -122,6 +126,20 @@ public:
 
 	// Ctrl-C: SIGINT to the child's process group, SIGKILL after the grace.
 	void interrupt(run_outcome& into);
+	// A job whose owner ended (#261): SIGTERM to the group, SIGKILL after the
+	// grace.
+	void terminate();
+	// `job:kill(sig)`: `signo` to the group. False once the child is reaped.
+	bool signal(int signo) noexcept;
+
+	// A kept-open stdin (#261): bytes queued for the next `service`, and the
+	// close once they are written. `write` is false when stdin is closed.
+	bool write(std::string_view bytes);
+	void close_stdin();
+	// Whether the stdin pipe has bytes waiting: the only time it is polled.
+	[[nodiscard]] bool stdin_pending() const noexcept {
+		return _in >= 0 && _stdin_at < _stdin_buf.size();
+	}
 
 	[[nodiscard]] bool active() const noexcept { return _pid > 0; }
 	[[nodiscard]] pid_t pid() const noexcept { return _pid; }
@@ -134,8 +152,9 @@ private:
 	pid_t _pid = -1;
 	bool _own_group = false;
 	int _out = -1, _err = -1, _in = -1;
-	std::string_view _stdin_left;
-	std::string _stdin_owned;
+	std::string _stdin_buf;
+	std::size_t _stdin_at = 0;
+	bool _stdin_keep_open = false;
 	std::size_t _max_bytes = kDefaultMaxBytes;
 	std::optional<clock::time_point> _term_at;
 	std::optional<clock::time_point> _kill_at;

@@ -482,6 +482,8 @@ add_library(lesh_lua STATIC
 	src/lua/callbacks.cpp
 	src/lua/callbacks.h
 	src/lua/cache.h
+	src/lua/jobs.cpp
+	src/lua/jobs.h
 	src/lua/key_bindings.cpp
 	src/lua/key_bindings.h
 	src/lua/locations.cpp

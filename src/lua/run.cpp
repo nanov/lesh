@@ -178,7 +178,7 @@ bool child_run::start(const run_spec& spec, ::lesh::runtime::shell_state& shell,
 		return fail("cannot make a pipe");
 	if (spec.capture_stderr && !spec.tty && !make_pipe(err_pipe))
 		return fail("cannot make a pipe");
-	if (spec.stdin_data.has_value() && !make_pipe(in_pipe))
+	if ((spec.stdin_data.has_value() || spec.stdin_open) && !make_pipe(in_pipe))
 		return fail("cannot make a pipe");
 
 	posix_spawn_file_actions_t actions;
@@ -250,10 +250,13 @@ bool child_run::start(const run_spec& spec, ::lesh::runtime::shell_state& shell,
 	for (const int fd : {_out, _err, _in})
 		if (fd >= 0)
 			set_cloexec_nonblock(fd);
+	_stdin_buf.clear();
+	_stdin_at = 0;
+	_stdin_keep_open = spec.stdin_open;
 	if (_in >= 0) {
-		_stdin_owned = *spec.stdin_data;
-		_stdin_left = _stdin_owned;
-		if (_stdin_left.empty())
+		if (spec.stdin_data.has_value())
+			_stdin_buf = *spec.stdin_data;
+		if (_stdin_buf.empty() && !_stdin_keep_open)
 			close_fd(_in);
 	}
 	if (spec.timeout > 0)
@@ -301,10 +304,10 @@ bool child_run::service(run_outcome& into) {
 		return true;
 	(void)read_into(_out, into.out, into);
 	(void)read_into(_err, into.err, into);
-	while (_in >= 0 && !_stdin_left.empty()) {
-		const ssize_t n = ::write(_in, _stdin_left.data(), _stdin_left.size());
+	while (stdin_pending()) {
+		const ssize_t n = ::write(_in, _stdin_buf.data() + _stdin_at, _stdin_buf.size() - _stdin_at);
 		if (n > 0) {
-			_stdin_left.remove_prefix(static_cast<std::size_t>(n));
+			_stdin_at += static_cast<std::size_t>(n);
 			continue;
 		}
 		if (n < 0 && errno == EINTR)
@@ -313,8 +316,13 @@ bool child_run::service(run_outcome& into) {
 			break;
 		close_fd(_in);   // EPIPE: the child stopped reading
 	}
-	if (_in >= 0 && _stdin_left.empty())
-		close_fd(_in);
+	if (_in >= 0 && !stdin_pending()) {
+		// Drained: the buffer keeps its capacity for the next `write`.
+		_stdin_buf.clear();
+		_stdin_at = 0;
+		if (!_stdin_keep_open)
+			close_fd(_in);
+	}
 
 	const auto now = clock::now();
 	if (_term_at.has_value() && now >= *_term_at) {
@@ -376,6 +384,36 @@ void child_run::interrupt(run_outcome& into) {
 	_term_at.reset();
 	signal_group(SIGINT);
 	_kill_at = clock::now() + kKillGrace;
+}
+
+void child_run::terminate() {
+	_term_at.reset();
+	if (signal(SIGTERM) && !_kill_at.has_value())
+		_kill_at = clock::now() + kKillGrace;
+}
+
+bool child_run::signal(int signo) noexcept {
+	if (_pid <= 0 || _reaped)
+		return false;
+	signal_group(signo);
+	return true;
+}
+
+bool child_run::write(std::string_view bytes) {
+	if (_in < 0 || !_stdin_keep_open)
+		return false;
+	if (_stdin_at == _stdin_buf.size()) {
+		_stdin_buf.clear();
+		_stdin_at = 0;
+	}
+	_stdin_buf.append(bytes);
+	return true;
+}
+
+void child_run::close_stdin() {
+	_stdin_keep_open = false;
+	if (_in >= 0 && !stdin_pending())
+		close_fd(_in);
 }
 
 void run_blocking(const run_spec& spec, ::lesh::runtime::shell_state& shell, run_outcome& into) {

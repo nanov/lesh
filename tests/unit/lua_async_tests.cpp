@@ -3,6 +3,7 @@
 #include "leshper/keymap.h"
 #include "leshper/registry.h"
 #include "leshper/state.h"
+#include "lua/jobs.h"
 #include "lua/key_bindings.h"
 #include "lua/locations.h"
 #include "lua/runtime.h"
@@ -62,6 +63,26 @@ protected:
 		for (std::size_t i = 0; i < woken; ++i)
 			(void)context_of(s).loop().invoke(s, lesh::lua::kResumeAction, {});
 		return woken;
+	}
+
+	// The loop's turns, by hand, until `done` says so or two seconds pass: the
+	// jobs read and reaped, their callbacks run, the waits that are over woken.
+	template <typename F>
+	bool pump(F&& done) {
+		const auto until = clock_type::now() + std::chrono::seconds{2};
+		while (clock_type::now() < until) {
+			lua.shell_jobs()->service();
+			lua.shell_jobs()->dispatch();
+			(void)settle();
+			if (done())
+				return true;
+			std::this_thread::sleep_for(std::chrono::milliseconds{2});
+		}
+		return false;
+	}
+	bool pump_until(std::string_view lua_condition) {
+		const std::string code = "return " + std::string{lua_condition};
+		return pump([&] { return run("assert(" + std::string{lua_condition} + ")"); });
 	}
 
 	template <typename F>
@@ -239,6 +260,148 @@ TEST_F(LuaAsync, NotAvailableInAPromptModule) {
 	// callbacks' flag, which `lesh.run` and `lesh.cmd` already share (#260).
 	EXPECT_FALSE(run("lesh.async('not a function')"));
 	EXPECT_NE(lua.last_error().find("function expected"), std::string::npos) << lua.last_error();
+}
+
+// --- lesh.job ---------------------------------------------------------------------
+
+using LuaJob = lua_async;
+
+TEST_F(LuaJob, OnExitGetsLeshRunsResultAndTheHandleSaysSo) {
+	ASSERT_TRUE(run("res = nil\n"
+	                "h = assert(lesh.job({ 'sh', '-c', 'echo out; echo err >&2; exit 3' }, {\n"
+	                "  on_exit = function(r) res = r end }))\n"
+	                "assert(type(h.pid) == 'number' and h.pid > 0)\n"
+	                "assert(h:running())"))
+		<< lua.last_error();
+	ASSERT_TRUE(pump_until("res ~= nil")) << lua.last_error();
+	EXPECT_TRUE(run("assert(res.code == 3 and res.ok == false, res.code)\n"
+	                "assert(res.stdout == 'out\\n' and res.stderr == 'err\\n')\n"
+	                "assert(not h:running())"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaJob, AChunkCallbackSeesTheOutputAndLinesSplitsIt) {
+	ASSERT_TRUE(run("got, lines, done = '', {}, false\n"
+	                "lesh.job({ 'sh', '-c', 'printf \"a\\nb\\nc\"' }, {\n"
+	                "  stdout = function(chunk) got = got .. chunk end })\n"
+	                "lesh.job({ 'sh', '-c', 'printf \"one\\ntwo\\nthree\"' }, { lines = true,\n"
+	                "  stdout = function(line) lines[#lines + 1] = line end,\n"
+	                "  on_exit = function(r) done = r.stdout == '' end })"))
+		<< lua.last_error();
+	ASSERT_TRUE(pump_until("done and got == 'a\\nb\\nc'")) << lua.last_error();
+	EXPECT_TRUE(run("assert(#lines == 3 and lines[1] == 'one' and lines[3] == 'three',\n"
+	                "  table.concat(lines, ','))"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaJob, WaitYieldsTheTaskAndAnswersTheResult) {
+	ASSERT_TRUE(run("out = nil\n"
+	                "lesh.async(function()\n"
+	                "  local h = lesh.job({ 'sh', '-c', 'echo waited' })\n"
+	                "  out = h:wait().stdout\n"
+	                "end)\n"
+	                "assert(out == nil)"))
+		<< lua.last_error();
+	EXPECT_TRUE(pump_until("out == 'waited\\n'")) << lua.last_error();
+}
+
+TEST_F(LuaJob, AWaitTimeoutAnswersNilAndLeavesTheJobRunning) {
+	ASSERT_TRUE(run("why, still = nil, nil\n"
+	                "lesh.async(function()\n"
+	                "  local h = lesh.job({ 'sleep', '5' }, { detach = true })\n"
+	                "  local r, err = h:wait(0.02)\n"
+	                "  why, still = err, h:running()\n"
+	                "  h:kill()\n"
+	                "end)"))
+		<< lua.last_error();
+	EXPECT_TRUE(pump_until("why == 'timeout' and still == true")) << lua.last_error();
+}
+
+TEST_F(LuaJob, WaitOutsideATaskRaises) {
+	EXPECT_FALSE(run("local h = lesh.job({ 'true' })\nh:wait()"));
+	EXPECT_NE(lua.last_error().find("only inside lesh.async"), std::string::npos) << lua.last_error();
+}
+
+TEST_F(LuaJob, StdinTrueKeepsThePipeOpenForWrite) {
+	ASSERT_TRUE(run("res = nil\n"
+	                "h = lesh.job({ 'cat' }, { stdin = true, on_exit = function(r) res = r end })\n"
+	                "assert(h:write('hello '))\n"
+	                "assert(h:write('world'))\n"
+	                "h:close_stdin()"))
+		<< lua.last_error();
+	ASSERT_TRUE(pump_until("res ~= nil")) << lua.last_error();
+	EXPECT_TRUE(run("assert(res.stdout == 'hello world', res.stdout)")) << lua.last_error();
+	EXPECT_FALSE(run("lesh.job({ 'true' }):write('x')"));
+	EXPECT_NE(lua.last_error().find("stdin = true"), std::string::npos) << lua.last_error();
+}
+
+TEST_F(LuaJob, KillTakesANameOrANumber) {
+	ASSERT_TRUE(run("res = nil\n"
+	                "h = lesh.job({ 'sleep', '5' }, { on_exit = function(r) res = r end })\n"
+	                "assert(h:kill('INT'))"))
+		<< lua.last_error();
+	ASSERT_TRUE(pump_until("res ~= nil")) << lua.last_error();
+	EXPECT_TRUE(run("assert(res.signal == 'SIGINT', tostring(res.signal))\n"
+	                "local ok, err = h:kill()\n"
+	                "assert(ok == nil and err == 'not running')"))
+		<< lua.last_error();
+	EXPECT_FALSE(run("lesh.job({ 'true' }):kill('NOPE')"));
+	EXPECT_NE(lua.last_error().find("unknown signal"), std::string::npos) << lua.last_error();
+}
+
+TEST_F(LuaJob, AJobATaskStartedStopsWhenTheTaskEndsUnlessDetached) {
+	ASSERT_TRUE(run("owned, free = nil, nil\n"
+	                "lesh.async(function()\n"
+	                "  lesh.job({ 'sleep', '5' }, { on_exit = function(r) owned = r end })\n"
+	                "  lesh.job({ 'sleep', '0.05' }, { detach = true, on_exit = function(r) free = r end })\n"
+	                "end)"))
+		<< lua.last_error();
+	ASSERT_TRUE(pump_until("owned ~= nil and free ~= nil")) << lua.last_error();
+	EXPECT_TRUE(run("assert(owned.signal == 'SIGTERM', tostring(owned.signal))\n"
+	                "assert(free.ok)"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaJob, AJobStartedAtConfigTimeBelongsToTheSession) {
+	ASSERT_TRUE(run("res = nil\n"
+	                "lesh.job({ 'sleep', '0.05' }, { on_exit = function(r) res = r end })"))
+		<< lua.last_error();
+	ASSERT_TRUE(pump_until("res ~= nil")) << lua.last_error();
+	EXPECT_TRUE(run("assert(res.ok)")) << lua.last_error();
+}
+
+TEST_F(LuaJob, ACallbackThatWaitsHoldsTheRestBehindIt) {
+	ASSERT_TRUE(run("seen = {}\n"
+	                "lesh.job({ 'sh', '-c', 'printf \"1\\n2\\n\"' }, { lines = true, detach = true,\n"
+	                "  stdout = function(l) seen[#seen + 1] = l .. '<'; lesh.sleep(5); seen[#seen + 1] = '>' end })"))
+		<< lua.last_error();
+	ASSERT_TRUE(pump_until("#seen == 4")) << lua.last_error();
+	EXPECT_TRUE(run("assert(table.concat(seen) == '1<>2<>', table.concat(seen))")) << lua.last_error();
+}
+
+TEST_F(LuaJob, ProgrammerMistakesRaiseAndACommandThatIsNotThereAnswersNil) {
+	EXPECT_FALSE(run("lesh.job('ls')"));
+	EXPECT_NE(lua.last_error().find("t:1:"), std::string::npos) << lua.last_error();
+	EXPECT_FALSE(run("lesh.job({ 'ls' }, { tty = true })"));
+	EXPECT_NE(lua.last_error().find("tty is not available"), std::string::npos) << lua.last_error();
+	EXPECT_FALSE(run("lesh.job({ 'ls' }, { on_exit = 'x' })"));
+	EXPECT_TRUE(run("local h, err = lesh.job({ 'no-such-command-261' })\n"
+	                "assert(h == nil and err:find('not found'), err)"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaJob, AHandleKeptAfterTheJobIsGoneStillAnswers) {
+	ASSERT_TRUE(run("old = lesh.job({ 'sh', '-c', 'echo first' }, { on_exit = function() end })"))
+		<< lua.last_error();
+	ASSERT_TRUE(pump_until("not old:running()")) << lua.last_error();
+	// Its record is reused by the next job.
+	ASSERT_TRUE(run("new = lesh.job({ 'sleep', '0.05' })")) << lua.last_error();
+	ASSERT_TRUE(run("got = nil\n"
+	                "lesh.async(function() got = old:wait().stdout end)"))
+		<< lua.last_error();
+	EXPECT_TRUE(run("assert(got == 'first\\n', got)\n"
+	                "assert(new:running() and not old:running())"))
+		<< lua.last_error();
 }
 
 } // namespace

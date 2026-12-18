@@ -29,7 +29,7 @@ namespace {
 // binding before it uses one. 2: lesh.api, lesh.alias and the table forms (#276).
 // 3: keys, actions, keymaps, the theme and lesh.run (#259).
 // 4: lesh.on, lesh.builtin, lesh.prompt and lesh.styles (#260).
-// 5: lesh.timer, lesh.sleep, lesh.async (#261).
+// 5: lesh.timer, lesh.sleep, lesh.async and lesh.job (#261).
 constexpr int kApiLevel = 5;
 
 runtime& owner(lua_State* L) {
@@ -74,7 +74,7 @@ void push_prelude(lua_State* L, runtime& self) {
 	if (luaL_loadbuffer(L, kPrelude.data(), kPrelude.size(), "=lesh") != 0)
 		lua_error(L);
 	push_api(L, lesh::runtime::abi_handle(self.shell()), *self.bindings(), *self.shell_callbacks(),
-	         *self.shell_timers());
+	         *self.shell_timers(), *self.shell_jobs());
 	lua_getfield(L, LUA_REGISTRYINDEX, "lesh.getinfo");
 	lua_call(L, 2, 1);
 	lua_pushvalue(L, -1);
@@ -95,7 +95,7 @@ int lesh_index(lua_State* L) {
 	           || key == "keys" || key == "actions" || key == "keymaps" || key == "keymap"
 	           || key == "action" || key == "theme" || key == "run" || key == "on"
 	           || key == "builtin" || key == "prompt" || key == "styles" || key == "timer"
-	           || key == "sleep" || key == "async") {
+	           || key == "sleep" || key == "async" || key == "job") {
 		push_prelude(L, self);
 		lua_pushvalue(L, 2);
 		lua_rawget(L, -2);

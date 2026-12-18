@@ -43,6 +43,8 @@ typedef struct lesh_hook_event lesh_hook_event;
 
 namespace lesh::lua {
 
+class jobs;
+
 // The prompt verbs this binding calls, handed in by the host that links them
 // (`lesh_lua` sits below `lesh_ui`, which defines them). Null until a host with
 // a prompt engine attaches one; every prompt function then answers "notfound".
@@ -68,6 +70,8 @@ public:
 	}
 	[[nodiscard]] const prompt_abi* prompt() const noexcept { return _prompt; }
 	[[nodiscard]] lesh_registry* registry() const noexcept { return _registry; }
+	// The jobs a hook or a builtin starts are scoped to its call (#261).
+	void set_jobs(jobs* owner) noexcept { _jobs = owner; }
 
 	// `lesh.prompt.set`'s layout block and the char slots' text (#284): reused
 	// by every set, grown only past their high-water marks.
@@ -122,6 +126,7 @@ private:
 	std::vector<std::uint32_t> _argv_lengths;
 	std::uint32_t _builtin_depth = 0;
 	lesh_shell* _shell;
+	jobs* _jobs = nullptr;
 	const prompt_abi* _prompt = nullptr;
 	lesh_registry* _registry = nullptr;
 	std::vector<std::unique_ptr<hook_record>> _hooks;

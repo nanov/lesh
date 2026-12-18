@@ -42,6 +42,7 @@ class binding_host;
 class callbacks;
 class key_bindings;
 class timers;
+class jobs;
 struct prompt_abi;
 
 class runtime {
@@ -94,6 +95,8 @@ public:
 	[[nodiscard]] callbacks* shell_callbacks() noexcept { return _callbacks.get(); }
 	// `lesh.timer` (#261): null until the state exists.
 	[[nodiscard]] timers* shell_timers() noexcept { return _timers.get(); }
+	// `lesh.job` (#261): null until the state exists.
+	[[nodiscard]] jobs* shell_jobs() noexcept { return _jobs.get(); }
 
 	// The state, created on first use (null if it cannot be).
 	[[nodiscard]] lua_State* lua() { return state(); }
@@ -116,6 +119,7 @@ private:
 	std::unique_ptr<key_bindings> _bindings;
 	std::unique_ptr<callbacks> _callbacks;
 	std::unique_ptr<timers> _timers;
+	std::unique_ptr<jobs> _jobs;
 	std::string _last_error;
 	bool _report = true;
 };

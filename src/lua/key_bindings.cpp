@@ -1,6 +1,7 @@
 #include "lua/key_bindings.h"
 
 #include "lua/api.h"
+#include "lua/jobs.h"
 
 #include "leshper/abi.h"
 #include "runtime/shell_state.h"
@@ -44,9 +45,10 @@ struct key_bindings::action_record : task_origin {
 };
 
 struct key_bindings::slot {
-	enum class phase : std::uint8_t { idle, running, requested, waiting, ready, sleeping };
-	// What a `ready` slot is resumed with: `lesh.run`'s answer, or nothing.
-	enum class answer : std::uint8_t { run, none };
+	enum class phase : std::uint8_t { idle, running, requested, waiting, ready, sleeping, joining };
+	// What a `ready` slot is resumed with: `lesh.run`'s answer, nothing, or a
+	// job's (`job:wait`).
+	enum class answer : std::uint8_t { run, none, job };
 	phase at = phase::idle;
 	answer owed = answer::run;
 	std::uint32_t index = 0;
@@ -58,8 +60,15 @@ struct key_bindings::slot {
 	// Which task this is, for the jobs it starts (#261); a slot's next task
 	// gets the next serial.
 	std::uint64_t serial = 0;
-	// When a sleeping task wakes.
+	// When a sleeping task wakes, or a joining one gives up.
 	key_bindings::clock::time_point due{};
+	// `job:wait`: the job, the generation it was at, a reference to its handle
+	// (where the result is left), whether `due` applies, and how it ended.
+	const job_record* joined = nullptr;
+	std::uint32_t joined_generation = 0;
+	int handle_ref = LUA_NOREF;
+	bool has_due = false;
+	bool timed_out = false;
 	lesh_editor* editor = nullptr;
 	// The buffer, copied out once per slice on the first read that needs bytes,
 	// and kept: its capacity is what makes a warm read free.
@@ -409,7 +418,14 @@ std::int32_t key_bindings::resume_action(lesh_editor* editor, const lesh_invocat
 	if (next == nullptr)
 		return LESH_OK;
 	slot& s = *next;
-	const int answers = s.owed == slot::answer::run ? push_run_answer(s.thread, s.outcome) : 0;
+	int answers = 0;
+	if (s.owed == slot::answer::run)
+		answers = push_run_answer(s.thread, s.outcome);
+	else if (s.owed == slot::answer::job) {
+		answers = jobs::push_wait_answer(s.thread, s.handle_ref, s.timed_out);
+		luaL_unref(self._L, LUA_REGISTRYINDEX, s.handle_ref);
+		s.handle_ref = LUA_NOREF;
+	}
 	return self.drive(s, editor, answers);
 }
 
@@ -430,7 +446,7 @@ std::int32_t key_bindings::drive(slot& s, lesh_editor* editor, int nargs) {
 			_host->binding_suspended();
 		return LESH_OK;
 	}
-	if (status == LUA_YIELD && s.at == slot::phase::sleeping) {
+	if (status == LUA_YIELD && (s.at == slot::phase::sleeping || s.at == slot::phase::joining)) {
 		lua_settop(s.thread, 0);
 		++_dormant;
 		return LESH_OK;
@@ -463,6 +479,9 @@ void key_bindings::end_task(slot& s, bool replace_thread) {
 		--s.origin->live;
 	s.origin = nullptr;
 	s.at = slot::phase::idle;
+	// REX'S RULE (#261): what the task started goes with it, unless detached.
+	if (_jobs != nullptr)
+		_jobs->end_scope(s.serial);
 }
 
 // --- tasks (#261) --------------------------------------------------------------
@@ -548,13 +567,34 @@ void key_bindings::async(lua_State* L, int fn_index) {
 	launch(index, nullptr, 0);
 }
 
+bool key_bindings::join(lua_State* L, const job_record& job, int handle_index, double seconds) {
+	slot* const s = running_slot(L);
+	if (s == nullptr)
+		return false;
+	s->at = slot::phase::joining;
+	s->owed = slot::answer::job;
+	s->joined = &job;
+	s->joined_generation = job.generation;
+	s->timed_out = false;
+	s->has_due = seconds >= 0;
+	if (s->has_due)
+		s->due = clock::now()
+		         + std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(seconds));
+	lua_pushvalue(L, handle_index);
+	s->handle_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	return true;
+}
+
 std::optional<key_bindings::clock::time_point> key_bindings::next_due() const noexcept {
 	if (_dormant == 0)
 		return std::nullopt;
 	std::optional<clock::time_point> soonest;
-	for (const std::unique_ptr<slot>& each : _slots)
-		if (each->at == slot::phase::sleeping && (!soonest || each->due < *soonest))
+	for (const std::unique_ptr<slot>& each : _slots) {
+		const bool timed = each->at == slot::phase::sleeping
+		                   || (each->at == slot::phase::joining && each->has_due);
+		if (timed && (!soonest || each->due < *soonest))
 			soonest = each->due;
+	}
 	return soonest;
 }
 
@@ -567,12 +607,23 @@ std::size_t key_bindings::wake(clock::time_point now) {
 	if (_dormant == 0)
 		return 0;
 	std::size_t woken = 0;
-	for (const std::unique_ptr<slot>& each : _slots)
-		if (each->at == slot::phase::sleeping && each->due <= now) {
-			make_ready(*each);
-			--_dormant;
-			++woken;
+	for (const std::unique_ptr<slot>& each : _slots) {
+		slot& s = *each;
+		bool over = false;
+		if (s.at == slot::phase::sleeping)
+			over = s.due <= now;
+		else if (s.at == slot::phase::joining) {
+			if (_jobs != nullptr && _jobs->finished(*s.joined, s.joined_generation))
+				over = true;
+			else if (s.has_due && s.due <= now)
+				over = s.timed_out = true;
 		}
+		if (!over)
+			continue;
+		make_ready(s);
+		--_dormant;
+		++woken;
+	}
 	return woken;
 }
 

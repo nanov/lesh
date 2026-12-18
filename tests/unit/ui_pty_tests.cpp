@@ -5129,6 +5129,24 @@ TEST(UiPtyExecution, ATimerTicksAtThePromptButNotDuringACommandInBothModes) {
 	}
 }
 
+// #261: a job started by init.lua, driven by the real loop: its output is read
+// while a command runs, and its callback runs only once the prompt is back.
+TEST(UiPtyExecution, AJobsCallbackRunsAtThePromptNotDuringACommandInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua",
+		                  "lesh.job({ 'sh', '-c', 'sleep 0.3; echo late' }, { lines = true,\n"
+		                  "  stdout = function(l) lesh.var.LATE = l end })\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("sleep 0.6; echo \"during=[$LATE]\"\r");
+		EXPECT_TRUE(shell.wait_for("during=[]")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("echo \"after=[$LATE]\"\r");
+		EXPECT_TRUE(shell.wait_for("after=[late]")) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 TEST(UiPtyExecution, ControlCCancelsALeshRunAndKillsTheChildInBothModes) {
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};

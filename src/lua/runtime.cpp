@@ -4,6 +4,7 @@
 #include "lua/callbacks.h"
 #include "lua/key_bindings.h"
 #include "lua/timers.h"
+#include "lua/jobs.h"
 #include "lua/cache.h"
 #include "runtime/abi.h"
 #include "runtime/executor.h"
@@ -153,6 +154,10 @@ runtime::~runtime() {
 	// the editor outlive this.
 	_timers.reset();
 	_callbacks.reset();
+	// The children: killed and reaped, before the state their callbacks lived in.
+	if (_bindings != nullptr)
+		_bindings->set_jobs(nullptr);
+	_jobs.reset();
 	if (_L != nullptr)
 		lua_close(_L);
 	_bindings.reset();
@@ -222,6 +227,9 @@ lua_State* runtime::state() {
 	_callbacks = std::make_unique<callbacks>(L, lesh::runtime::abi_handle(_state));
 	_callbacks->set_prompt(_prompt, _registry);
 	_timers = std::make_unique<timers>(L, *_bindings);
+	_jobs = std::make_unique<jobs>(L, _state, *_bindings);
+	_bindings->set_jobs(_jobs.get());
+	_callbacks->set_jobs(_jobs.get());
 	install_lesh_global(L, *this);
 	_L = L;
 	return _L;

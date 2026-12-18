@@ -28,16 +28,19 @@
 // AND EVERY OTHER LUA COROUTINE TOO (#261). A key binding is one kind of TASK:
 // a slot's thread resumed with a function and its arguments. A timer's
 // callback, a job's callback and `lesh.async`'s body are the others, started
-// by `begin` and `launch` with no editor behind them. A task may wait in two
+// by `begin` and `launch` with no editor behind them. A task may wait in three
 // ways, and each yields the coroutine out of a C function, never a fiber:
 //
+//   `job:wait`     until a job is over, or until its own timeout (`joining`);
 //   `lesh.run`     the host runs the program (`requested`, `waiting`);
 //   `lesh.sleep`   until an instant (`sleeping`);
 //
-// The host learns of the second by asking: `next_due` bounds its
+// The host learns of the second and third by asking: `next_due` bounds its
 // poll and `wake` moves every task whose wait is over to `ready`. Every resume
 // is the same `lua_resume` action, so a waiting key binding comes back with a
-// live editor and a timer comes back the same way.
+// live editor and a timer comes back the same way. A task that ends - it
+// returned, raised or was abandoned - stops the jobs it started unless they
+// were detached (`jobs::end_scope`).
 
 #include "lua/run.h"
 
@@ -61,6 +64,9 @@ class shell_state;
 }
 
 namespace lesh::lua {
+
+class jobs;
+struct job_record;
 
 // The name of the shell variable the duration warning reads.
 // #262 names the settings; this is the one it should adopt or alias.
@@ -154,6 +160,14 @@ public:
 	// `lesh.sleep(ms)`: when `L` is a running task, it sleeps until `ms` from
 	// now and the caller yields. False outside a task, and the caller raises.
 	bool sleep(lua_State* L, double ms);
+	// `job:wait([seconds])` (#261): the task waits for `job` - whose handle is
+	// at `handle_index` - to be over, or for `seconds` when not negative. False
+	// outside a task.
+	bool join(lua_State* L, const job_record& job, int handle_index, double seconds);
+	// A fresh scope, from the same counter as task serials: a hook's or a
+	// builtin's call, for the jobs it starts.
+	std::uint64_t new_scope() noexcept { return ++_next_serial; }
+	void set_jobs(jobs* owner) noexcept { _jobs = owner; }
 	// The serial of the task `L` is running, or 0 when `L` is not one.
 	[[nodiscard]] std::uint64_t task_of(lua_State* L) const noexcept;
 	// Whether `L` is a running task: what a wait asks before it yields.
@@ -171,12 +185,12 @@ public:
 
 	// --- the host's side of the waits (#261) ---------------------------------
 
-	// The soonest instant a sleeping task must be looked at again.
+	// The soonest instant a sleeping or joining task must be looked at again.
 	[[nodiscard]] std::optional<clock::time_point> next_due() const noexcept;
 	// Every task whose wait is over moves to `ready`; answers how many did,
 	// each owing one `lua_resume`.
 	std::size_t wake(clock::time_point now);
-	// Tasks waiting in `lesh.sleep`.
+	// Tasks waiting in `lesh.sleep` or `job:wait`.
 	[[nodiscard]] std::size_t dormant() const noexcept { return _dormant; }
 
 	// How many times a warning was printed, for tests.
@@ -211,6 +225,7 @@ private:
 	std::vector<std::unique_ptr<slot>> _slots;
 	// `lesh.async`'s origins, one per call site, found by file and line.
 	std::vector<std::unique_ptr<task_origin>> _async_origins;
+	jobs* _jobs = nullptr;
 	std::uint64_t _next_serial = 0;
 	std::size_t _dormant = 0;
 	std::size_t _waiting = 0;

@@ -5,6 +5,7 @@
 #include "lua/key_bindings.h"
 #include "lua/run.h"
 #include "lua/timers.h"
+#include "lua/jobs.h"
 #include "runtime/abi.h"
 
 #include <optional>
@@ -571,9 +572,11 @@ int api_keyboard_protocol(lua_State* L) {
 	return 1;
 }
 
+} // namespace
+
 // `run(argv, opts)`'s reading half. The prelude checked every type; this reads
 // and skips what it does not expect.
-void read_spec(lua_State* L, run_spec& spec) {
+void read_run_spec(lua_State* L, run_spec& spec) {
 	const auto n = static_cast<int>(lua_objlen(L, 1));
 	for (int i = 1; i <= n; ++i) {
 		lua_rawgeti(L, 1, i);
@@ -636,6 +639,8 @@ void read_spec(lua_State* L, run_spec& spec) {
 	lua_pop(L, 1);
 }
 
+namespace {
+
 // Upvalue 4: the hooks, builtins and prompt modules (#260).
 callbacks& callbacks_of(lua_State* L) {
 	return *static_cast<callbacks*>(lua_touserdata(L, lua_upvalueindex(4)));
@@ -649,7 +654,7 @@ int api_run(lua_State* L) {
 	key_bindings& kb = bindings_of(L);
 	run_spec* spec = nullptr;
 	if (kb.suspend(L, spec)) {
-		read_spec(L, *spec);
+		read_run_spec(L, *spec);
 		// THE BINDING'S COROUTINE YIELDS HERE, straight out of this C function -
 		// no C frame between it and the `lua_resume` that started it - and the
 		// host's `lua_resume` hands the answer back as this call's results.
@@ -658,7 +663,7 @@ int api_run(lua_State* L) {
 	int pushed = 0;
 	{
 		run_spec blocking;
-		read_spec(L, blocking);
+		read_run_spec(L, blocking);
 		run_outcome outcome;
 		run_blocking(blocking, kb.shell(), outcome);
 		pushed = push_run_answer(L, outcome);
@@ -738,6 +743,15 @@ int api_async(lua_State* L) {
 		raise_at_caller(L, "lesh.async is not available in a prompt module");
 	bindings_of(L).async(L, 1);
 	return 0;
+}
+
+// `job(argv, opts, file, line) -> handle` or `nil, err` (#261). Upvalue 6.
+int api_job(lua_State* L) {
+	if (lua_type(L, 1) != LUA_TTABLE)
+		luaL_error(L, "lesh.api.job: argv must be a list, not %s", luaL_typename(L, 1));
+	if (callbacks_of(L).in_module())
+		luaL_error(L, "lesh.job is not available in a prompt module: it must not fork");
+	return static_cast<jobs*>(lua_touserdata(L, lua_upvalueindex(6)))->start(L);
 }
 
 // --- hooks, builtins and prompt modules (#260) ----------------------------------
@@ -1131,6 +1145,7 @@ constexpr luaL_Reg kVerbs[] = {
 	{"timer_stop", api_timer_stop},
 	{"sleep", api_sleep},
 	{"async", api_async},
+	{"job", api_job},
 	{"option_get", api_option_get}, {"option_set", api_option_set},
 	{"option_name", api_option_name}, {"var_get", api_var_get},
 	{"var_set", api_var_set},         {"env_get", api_env_get},
@@ -1141,7 +1156,7 @@ constexpr luaL_Reg kVerbs[] = {
 } // namespace
 
 void push_api(lua_State* L, lesh_shell* shell, key_bindings& bindings, callbacks& shell_callbacks,
-              timers& shell_timers) {
+              timers& shell_timers, jobs& shell_jobs) {
 	lua_createtable(L, 0, static_cast<int>(sizeof kVerbs / sizeof kVerbs[0]));
 	const int api = lua_gettop(L);
 	// The binding's own table, shared by every verb as upvalue 2.
@@ -1155,7 +1170,8 @@ void push_api(lua_State* L, lesh_shell* shell, key_bindings& bindings, callbacks
 		lua_pushlightuserdata(L, &bindings);
 		lua_pushlightuserdata(L, &shell_callbacks);
 		lua_pushlightuserdata(L, &shell_timers);
-		lua_pushcclosure(L, verb.func, 5);
+		lua_pushlightuserdata(L, &shell_jobs);
+		lua_pushcclosure(L, verb.func, 6);
 		lua_setfield(L, api, verb.name);
 	}
 	lua_pop(L, 1);

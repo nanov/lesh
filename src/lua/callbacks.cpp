@@ -1,5 +1,6 @@
 #include "lua/callbacks.h"
 
+#include "lua/jobs.h"
 #include "runtime/abi.h"
 
 extern "C" {
@@ -188,8 +189,13 @@ void callbacks::on_event(lesh_shell*, const lesh_hook_event* event, void* record
 	lua_rawgeti(L, LUA_REGISTRYINDEX, record.fn_ref);
 	lua_rawgeti(L, LUA_REGISTRYINDEX, record.event_ref);
 	refresh_event_table(L, *event);
+	// A SCOPE FOR THE JOBS THE HANDLER STARTS (#261): they stop when it returns,
+	// unless detached.
+	const std::uint64_t outer = self._jobs != nullptr ? self._jobs->enter_scope() : 0;
 	if (lua_pcall(L, 1, 0, 0) != 0)
 		self.report_once(record.reported, record.errors, L);
+	if (self._jobs != nullptr)
+		self._jobs->leave_scope(outer);
 	lua_settop(L, base);
 }
 
@@ -269,7 +275,10 @@ std::int32_t callbacks::on_builtin(lesh_shell*, char** argv, void* self_) {
 	}
 	self.push_argv(argv);
 	++self._builtin_depth;
+	const std::uint64_t outer = self._jobs != nullptr ? self._jobs->enter_scope() : 0;
 	const int rc = lua_pcall(L, 1, 1, 0);
+	if (self._jobs != nullptr)
+		self._jobs->leave_scope(outer);
 	--self._builtin_depth;
 	std::int32_t status = 0;
 	if (rc != 0) {

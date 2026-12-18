@@ -866,11 +866,19 @@ int event_loop::poll_timeout_ms() const noexcept {
 	// And a resume owed at the prompt is work for this turn.
 	if (_lua_resumes_owed != 0 && _phase == phase::editing && !_picking)
 		return 0;
-	// A LUA TASK ASLEEP (#261) wakes at the prompt only, like a timer.
-	if (_phase == phase::editing && !_picking)
+	// A LUA TASK ASLEEP (#261) wakes at the prompt only, like a timer; a job's
+	// callback owed is work for this turn there.
+	if (_phase == phase::editing && !_picking) {
 		if (const lua::key_bindings* const tasks = lua_bindings(); tasks != nullptr)
 			if (const auto due = tasks->next_due(); due.has_value() && (!soonest || *due < *soonest))
 				soonest = due;
+		if (const lua::jobs* const jobs = lua_jobs(); jobs != nullptr && jobs->owed())
+			return 0;
+	}
+	// A JOB'S DEADLINE (#261), in every phase, as a run's is.
+	if (const lua::jobs* const jobs = lua_jobs(); jobs != nullptr && jobs->active() != 0)
+		if (const auto due = jobs->deadline(); due.has_value() && (!soonest || *due < *soonest))
+			soonest = due;
 	for (std::size_t i = 0; i < _await_count; ++i) {
 		const clock::time_point due = _awaits[i]->due;
 		if (due != clock::time_point::max() && (!soonest.has_value() || due < *soonest))
@@ -1000,6 +1008,18 @@ turn_result event_loop::turn(int timeout_ms) {
 			if (each.child.in_fd() >= 0)
 				_poll[static_cast<std::size_t>(poll_on(each.child.in_fd()))].events = POLLOUT;
 		}
+	// AND THE JOBS' (#261), the same way, in every phase.
+	if (const lua::jobs* const jobs = lua_jobs(); jobs != nullptr && jobs->active() != 0)
+		for (const lua::job_record& each : jobs->records()) {
+			if (!each.in_use || each.over)
+				continue;
+			if (each.child.out_fd() >= 0)
+				(void)poll_on(each.child.out_fd());
+			if (each.child.err_fd() >= 0)
+				(void)poll_on(each.child.err_fd());
+			if (each.child.stdin_pending())
+				_poll[static_cast<std::size_t>(poll_on(each.child.in_fd()))].events = POLLOUT;
+		}
 	// AND A POLL THAT HAS ALREADY FAILED KEEPS ONLY THE SIGNAL TOPIC (#211 §4.1).
 	// One of the descriptors in the set has gone and the kernel does not say which;
 	// the self-pipe is this process's own, and the SIGCHLD byte on it is the one
@@ -1091,11 +1111,22 @@ turn_result event_loop::turn(int timeout_ms) {
 	// THE LUA RUNS (#259), every phase; their resumes only at the prompt.
 	if (_lua_busy != 0)
 		service_lua_runs();
-	// THE TASKS WHOSE WAIT IS OVER (#261), at the prompt only: a resume is an
-	// action, and no timer, sleep or job callback runs while a command does.
-	if (_phase == phase::editing && !_picking)
+	// THE JOBS (#261): read and reaped in every phase, their callbacks run at
+	// the prompt only - then the tasks whose wait is over, at the prompt only
+	// too: a resume is an action, and no timer, sleep or job callback runs while
+	// a command does.
+	lua::jobs* const jobs = lua_jobs();
+	if (jobs != nullptr && jobs->active() != 0)
+		jobs->service();
+	if (_phase == phase::editing && !_picking) {
+		if (jobs != nullptr && jobs->owed()) {
+			jobs->dispatch();
+			if (_lua_requested)
+				start_lua_runs();
+		}
 		if (lua::key_bindings* const tasks = lua_bindings(); tasks != nullptr && tasks->dormant() != 0)
 			_lua_resumes_owed += tasks->wake(now);
+	}
 	owe_lua_resumes();
 	// AND NO TIMERS WHILE A COMMAND RUNS. A timer expiring here would dispatch an
 	// action into an editor that has no terminal; the arming survives, and the
