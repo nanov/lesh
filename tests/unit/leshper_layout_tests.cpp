@@ -1440,3 +1440,134 @@ TEST(LeshperLayoutOverlay, AnOpenPickerHidesTheBox) {
 	s.picker.active = true;
 	EXPECT_TRUE(input_for(s, "$ ").overlay.text.empty());
 }
+
+// ---------------------------------------------------------------------------
+// #293: laying out INTO a layout the caller keeps.
+//
+// The loop double-buffers its frames, so every repaint lays out into an object
+// that last held the frame before last - a different size, a pager that has
+// since closed, an overlay that is gone. #123's layout-as-value must survive
+// that: whatever the reused object held, the result equals a fresh `lay_out`,
+// and the bytes the blitter derives from it are the bytes it always derived.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A sequence that moves through every shape the layout has, and back, so each
+// one is laid out over a reused object that held a different one.
+std::vector<layout_input> frames_of_every_shape(const pager_state& pager,
+                                                const picker_state& picker) {
+	std::vector<layout_input> out;
+	out.push_back(lesh_line(20, 6));
+	layout_input wrapped = sized(20, 6);
+	wrapped.prompt = "$ ";
+	wrapped.buffer = "a line long enough to wrap twice at twenty";
+	wrapped.cursor = at(wrapped.buffer.size());
+	out.push_back(wrapped);
+	layout_input multi = sized(20, 6);
+	multi.prompt = "$ ";
+	multi.continuation = "> ";
+	multi.buffer = "for f in *\ndo\n  echo \"$f\"\ndone";
+	multi.cursor = at(3);
+	out.push_back(multi);
+	layout_input scrolled = sized(20, 6);
+	scrolled.buffer = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj";
+	scrolled.cursor = at(0);
+	out.push_back(scrolled);
+	layout_input menu = lesh_line(20, 8);
+	menu.pager = &pager;
+	out.push_back(menu);
+	layout_input picking = lesh_line(20, 8);
+	picking.picker = &picker;
+	out.push_back(picking);
+	out.push_back(with_overlay(lesh_line(20, 8), "one\ntwo", 2));
+	out.push_back(sized(0, 0));
+	out.push_back(lesh_line(40, 3));
+	layout_input narrow = lesh_line(6, 6);
+	narrow.buffer = "lesh lesh lesh";
+	narrow.cursor = at(14);
+	out.push_back(narrow);
+	out.push_back(lesh_line(20, 6));
+	return out;
+}
+
+pager_state five_candidates() {
+	pager_state pager;
+	pager.open = true;
+	for (const char* name : {"alpha", "beta", "gamma", "delta", "epsilon"})
+		pager.candidates.push_back({name, pager_kind::word});
+	pager.selected = 2;
+	return pager;
+}
+
+picker_state two_history_rows() {
+	picker_state picker;
+	picker.active = true;
+	picker.label = "history";
+	picker.rows = {{"git status", 0, 0}, {"git log", 0, 0}};
+	picker.row_count = 2;
+	picker.total = 2;
+	return picker;
+}
+
+} // namespace
+
+TEST(LeshperLayoutReuse, ALayoutIntoAReusedObjectEqualsAFreshOne) {
+	cluster_pool pool;
+	const pager_state pager = five_candidates();
+	const picker_state picker = two_history_rows();
+	const std::vector<layout_input> frames = frames_of_every_shape(pager, picker);
+
+	layout reused;
+	// Twice round, so every frame is laid over another at least once.
+	for (int round = 0; round < 2; ++round) {
+		for (std::size_t i = 0; i < frames.size(); ++i) {
+			SCOPED_TRACE(testing::Message() << "round " << round << ", frame " << i);
+			lay_out(pool, frames[i], reused);
+			const layout fresh = lay_out(pool, frames[i]);
+			EXPECT_TRUE(reused == fresh);
+			// The row flags too: `operator==` leaves them out, and the blitter
+			// reads them, so a stale one would change bytes with equal layouts.
+			EXPECT_EQ(hard_rows_of(reused.screen), hard_rows_of(fresh.screen));
+		}
+	}
+}
+
+TEST(LeshperLayoutReuse, DoubleBufferedFramesBlitTheBytesFreshOnesDo) {
+	// The loop's own sequence, both ways: a fresh layout per frame moved into
+	// `previous`, against two reused layouts swapped. Every update - and every
+	// full paint where the sizes differ - must be byte-identical.
+	cluster_pool pool;
+	const pager_state pager = five_candidates();
+	const picker_state picker = two_history_rows();
+	const std::vector<layout_input> frames = frames_of_every_shape(pager, picker);
+
+	const blitter blit{pool};
+	layout fresh_previous;
+	layout previous;
+	layout next;
+	bool have_previous = false;
+	for (int round = 0; round < 2; ++round) {
+		for (std::size_t i = 0; i < frames.size(); ++i) {
+			SCOPED_TRACE(testing::Message() << "round " << round << ", frame " << i);
+			layout fresh = lay_out(pool, frames[i]);
+			lay_out(pool, frames[i], next);
+
+			std::string expected;
+			std::string got;
+			if (have_previous && can_diff(fresh_previous, fresh)) {
+				ASSERT_TRUE(can_diff(previous, next));
+				blit.update_into(fresh_previous.screen, fresh.screen, expected);
+				blit.update_into(previous.screen, next.screen, got);
+			} else {
+				blit.paint_into(fresh.screen, expected);
+				blit.paint_into(next.screen, got);
+			}
+			EXPECT_EQ(got, expected);
+
+			fresh_previous = std::move(fresh);
+			std::swap(previous, next);
+			have_previous = true;
+		}
+	}
+}

@@ -774,13 +774,13 @@ TEST_F(AllocationTest, TwoReactorFibersAddNothingToWhatAKeystrokeAlreadyCost) {
 	// honest way to say that is to run the SAME keystroke through two loops that
 	// differ in one thing - whether any reactor is registered - and compare.
 	//
-	// WHY NOT AN ABSOLUTE ZERO: a keystroke through the real loop costs TWO mallocs
-	// per key TODAY, in `input_decoder::feed`, and it cost them before this ticket
-	// too - `drain_tty`, `decode.cpp` and `tty.cpp` are byte-identical on this
-	// branch. Asserting zero here would fail for a reason that has nothing to do
-	// with fibers and would hide the number that does. The isolated compute is
-	// pinned at zero separately by `AWarmShellReactorRoundCostsNoHeap`, and the
-	// editor's own half by `AKeystrokeStepCostsNoHeap`; this is the
+	// WHY A DELTA AND NOT ONLY A ZERO: when this landed a keystroke through the
+	// real loop cost TWO mallocs per key that had nothing to do with fibers. They
+	// were blamed on `input_decoder::feed`; they were the repaint's fresh
+	// `surface` - its cells and its row flags - and #293's double buffer took
+	// them to zero, which the absolute pin at the bottom now says. The isolated
+	// compute is pinned at zero separately by `AWarmShellReactorRoundCostsNoHeap`,
+	// and the editor's own half by `AKeystrokeStepCostsNoHeap`; this is the
 	// channel between them, and its contribution is what this measures.
 	//
 	// EACH HALF OF THAT ZERO WAS SEPARATELY WORTH A MALLOC PER KEYSTROKE, and each
@@ -858,11 +858,11 @@ TEST_F(AllocationTest, TwoReactorFibersAddNothingToWhatAKeystrokeAlreadyCost) {
 	EXPECT_EQ(with, without)
 		<< "two reactor fibers added " << (with - without)
 		<< " allocations to a keystroke that already cost " << without;
-	// AND THE ABSOLUTE NUMBER IS PINNED TOO, so that the pre-existing cost cannot
-	// grow behind the delta: two mallocs per key, in the decoder, unchanged by this
-	// ticket. A change here is a finding either way and belongs in whatever moves
-	// it, not in a number nobody re-derives.
-	EXPECT_EQ(without, 200u) << "a keystroke's own allocation count moved";
+	// AND THE ABSOLUTE NUMBER IS PINNED TOO, so that a cost cannot grow behind the
+	// delta: zero since #293 (two per key before it, the repaint's surface). A
+	// change here is a finding either way and belongs in whatever moves it, not
+	// in a number nobody re-derives.
+	EXPECT_EQ(without, 0u) << "a keystroke's own allocation count moved";
 }
 
 // --- The reactor channel and the completion channel (#168 Phase B) ---------
@@ -1054,34 +1054,190 @@ TEST_F(AllocationTest, ACompletionRoundTripCostsLeshperNoHeap) {
 	EXPECT_EQ(counted, 0u) << "a completion round trip reached the heap on leshper's side";
 }
 
-TEST_F(AllocationTest, ALoopRepaintCostsAConstantThatDoesNotGrow) {
-	// The repaint path is not zero, and claiming it were would be a lie:
-	// `lay_out` mints a fresh `surface` on every call, which is #123's
-	// layout-as-value - two calls with equal inputs produce equal layouts
-	// precisely because nothing is carried between them.
+TEST_F(AllocationTest, AWarmLoopRepaintAllocatesNothing) {
+	// #293. The loop double-buffers its layout: it lays out into the frame
+	// before last, diffs against the last, and swaps - so a repaint of a frame
+	// no larger than the last two reaches no heap. Before #293 this was a
+	// constant per repaint, the fresh `surface` every `lay_out` minted.
 	//
-	// What IS assertable, and what a regression would break, is that the cost is
-	// CONSTANT PER REPAINT. Everything the loop contributes is reused: the
-	// cluster pool is warm, the previous layout is held in the loop, the blitter
-	// writes into a member string. So three times the repaints must be three
-	// times the allocations and not one more; a term that grew with the count
-	// would be state accumulating on the render path.
+	// Layout-as-value (#123) still holds: `lay_out` resets every field of the
+	// layout it is handed before it reads anything, so the frame is a function
+	// of the input alone. `LeshperLayoutReuse` asserts that half.
 	loop_over_a_pipe driven;
 	for (int i = 0; i < 4; ++i)
 		driven.loop().render();
 	driven.drain_output();
 
-	const auto repaints = [&](int times) {
-		return mallocs_during([&] {
-			for (int i = 0; i < times; ++i)
-				driven.loop().render();
-		});
-	};
-	const size_t fifty = repaints(50);
-	const size_t hundred_and_fifty = repaints(150);
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 150; ++i)
+			driven.loop().render();
+	});
+	EXPECT_EQ(counted, 0u) << "a warm repaint reached the heap";
+}
 
-	EXPECT_GT(fifty, 0u) << "a zero here would mean the hook, not the loop, is broken";
-	EXPECT_EQ(hundred_and_fifty, fifty * 3) << "the per-repaint cost is a constant";
+namespace {
+
+// Renders `times` frames, calling `change` before each, and answers how many
+// mallocs the RENDERS made - the change itself is outside the window, since an
+// edit's undo entry is the editor's cost and not the repaint's. The output is
+// drained between frames so the pipe never fills.
+template <typename Change>
+size_t render_mallocs(const loop_over_a_pipe& driven, int times, Change&& change) {
+	size_t total = 0;
+	for (int i = 0; i < times; ++i) {
+		change(i);
+		total += mallocs_during([&] { driven.loop().render(); });
+		driven.drain_output();
+	}
+	return total;
+}
+
+// Puts `text` in the editor's buffer with the cursor at its end.
+void set_buffer(leshper::state& s, std::string_view text) {
+	leshper::apply_edit(s, leshper::position{}, s.buffer.end_position(), text);
+	s.cursor = s.buffer.end_position();
+}
+
+} // namespace
+
+TEST_F(AllocationTest, ARepaintThatChangesTheFrameAllocatesNothingOnceWarm) {
+	// The empty diff above is the cheap case. These are frames that DIFFER
+	// from the one before - a key typed, a cursor moved, a selection moved -
+	// in each shape the layout has: one line, a soft-wrapped line, a
+	// multi-line buffer, an open completion menu and an autosuggestion. Every
+	// one of them is a keystroke's repaint, and every one is zero once both
+	// buffers have held a frame that size.
+	struct shape {
+		const char* name;
+		std::function<void(leshper::state&)> set;
+		std::function<void(leshper::state&, int)> change;
+	};
+	const auto type_and_erase = [](leshper::state& s, int i) {
+		if (i % 2 == 0) {
+			leshper::apply_edit(s, s.buffer.end_position(), s.buffer.end_position(), "x");
+		} else {
+			const leshper::position end = s.buffer.end_position();
+			leshper::apply_edit(s, leshper::position::from_byte_offset(end.byte_offset() - 1),
+			                    end, "");
+		}
+		s.cursor = s.buffer.end_position();
+	};
+	const auto move_cursor = [](leshper::state& s, int i) {
+		s.cursor = i % 2 == 0 ? s.buffer.begin_position() : s.buffer.end_position();
+	};
+	std::vector<shape> shapes{
+		{"one line", [](leshper::state& s) { set_buffer(s, "echo one two | grep three"); },
+		 type_and_erase},
+		{"soft-wrapped",
+		 [](leshper::state& s) { set_buffer(s, std::string(300, 'w')); }, type_and_erase},
+		{"multi-line",
+		 [](leshper::state& s) { set_buffer(s, "for f in *\ndo\n  echo \"$f\"\ndone"); },
+		 move_cursor},
+		{"completion menu",
+		 [](leshper::state& s) {
+			 set_buffer(s, "ls ");
+			 s.pager.open = true;
+			 for (const char* name : {"alpha", "beta", "gamma", "delta", "epsilon", "zeta",
+			                          "eta", "theta", "iota", "kappa", "lambda", "mu"})
+				 s.pager.candidates.push_back({name, leshper::pager_kind::file});
+		 },
+		 [](leshper::state& s, int i) {
+			 s.pager.selected = static_cast<std::size_t>(i) % s.pager.candidates.size();
+		 }},
+		{"autosuggestion",
+		 [](leshper::state& s) {
+			 set_buffer(s, "git com");
+			 std::vector<leshper::decoration_span> spans{leshper::decoration_span{0, 3, 1}};
+			 std::vector<leshper::virtual_text> texts{
+				 leshper::virtual_text{7, "mit -m \"a message\"", 1}};
+			 s.marks.apply("autosuggester", spans, texts);
+		 },
+		 move_cursor},
+	};
+
+	for (const shape& one : shapes) {
+		SCOPED_TRACE(one.name);
+		loop_over_a_pipe driven;
+		leshper::state& s = driven.loop().editor();
+		s.columns = 80;
+		s.rows = 24;
+		one.set(s);
+		s.gen.bump();
+		const auto change = [&](int i) {
+			one.change(s, i);
+			s.gen.bump();
+		};
+		// Warm: both buffers take a frame of each of the two pictures, the
+		// blitter's output string its capacity, the pool every cluster.
+		(void)render_mallocs(driven, 8, change);
+
+		EXPECT_EQ(render_mallocs(driven, 100, change), 0u)
+			<< "a keystroke's repaint reached the heap";
+	}
+}
+
+TEST_F(AllocationTest, AResizeAllocatesOnlyForASizeLargerThanAnySeen) {
+	// A resize repaints from the frame's top rather than diffing, and asks
+	// `lay_out` once more for where that top now is (`frame_top_above_cursor`,
+	// into a third reused layout). Growing past every frame so far is the one
+	// time the buffers must grow; going back and forth between sizes already
+	// seen costs nothing at all.
+	loop_over_a_pipe driven;
+	leshper::state& s = driven.loop().editor();
+	set_buffer(s, "printf '%s\\n' one two three four five six seven eight nine ten");
+	s.gen.bump();
+	const auto resize_to = [&](std::uint16_t columns, std::uint16_t rows) {
+		s.columns = columns;
+		s.rows = rows;
+	};
+	resize_to(40, 10);
+	(void)render_mallocs(driven, 4, [](int) {});
+
+	// Larger than anything so far: the buffers grow, and the first repaint at
+	// the new size is where they do it.
+	EXPECT_GT(render_mallocs(driven, 1, [&](int) { resize_to(200, 60); }), 0u)
+		<< "a zero here would mean nothing grew, so the resizes below prove nothing";
+	(void)render_mallocs(driven, 4, [](int) {});
+
+	// Back and forth between seen sizes, a resize every frame.
+	EXPECT_EQ(render_mallocs(driven, 40,
+	                         [&](int i) {
+		                         if (i % 2 == 0)
+			                         resize_to(40, 10);
+		                         else
+			                         resize_to(200, 60);
+	                         }),
+	          0u)
+		<< "a resize to a size already seen reached the heap";
+}
+
+TEST_F(AllocationTest, ALineThatOutgrowsTheBuffersAllocatesThenIsWarmAgain) {
+	// A line that grows past the rows both buffers have held needs bigger
+	// cells once - per buffer, so on two repaints - and is then as free as
+	// before.
+	loop_over_a_pipe driven;
+	leshper::state& s = driven.loop().editor();
+	s.columns = 40;
+	s.rows = 24;
+	set_buffer(s, "short");
+	s.gen.bump();
+	(void)render_mallocs(driven, 4, [](int) {});
+
+	const size_t growing = render_mallocs(driven, 1, [&](int) {
+		set_buffer(s, std::string(200, 'g'));  // five rows where there was one
+		s.gen.bump();
+	});
+	EXPECT_GT(growing, 0u) << "the frame grew past both buffers and nothing was allocated";
+
+	(void)render_mallocs(driven, 2, [](int) {});
+	EXPECT_EQ(render_mallocs(driven, 50,
+	                         [&](int i) {
+		                         s.cursor = i % 2 == 0 ? s.buffer.begin_position()
+		                                               : s.buffer.end_position();
+		                         s.gen.bump();
+	                         }),
+	          0u)
+		<< "the grown line stayed expensive";
 }
 
 namespace {
@@ -1192,36 +1348,22 @@ TEST_F(AllocationTest, AThemeOverrideHeldConstantCostsTheRepaintNothing) {
 		for (int i = 0; i < 100; ++i)
 			driven.loop().render();
 	});
-	// The loop's own repaint is not zero (see the pin above), so what can be
-	// asserted here is a DIFFERENCE: the same hundred repaints with no knowledge
-	// attached, subtracted. The overlay's contribution must be exactly none.
-	driven.loop().attach_shell(shell, nullptr, nullptr, nullptr);
-	driven.drain_output();
-	for (int i = 0; i < 4; ++i)
-		driven.loop().render();
-	driven.drain_output();
-	const size_t without = mallocs_during([&] {
-		for (int i = 0; i < 100; ++i)
-			driven.loop().render();
-	});
-
-	EXPECT_GT(without, 0u) << "a zero here would mean the hook, not the loop, is broken";
-	EXPECT_EQ(counted, without)
-		<< "reading the theme's variables allocated on the repaint path";
+	// The loop's own repaint is zero (#293, the pin above), so the overlay's
+	// contribution is the whole count, and it must be none.
+	EXPECT_EQ(counted, 0u) << "reading the theme's variables allocated on the repaint path";
 }
 
 TEST_F(AllocationTest, PaintingDecorationsAddsNothingToWhatALayoutAlreadyCosts) {
 	// #141's half of the repaint pin above, and the reason `decoration.h`
 	// normalizes at application time rather than in the walk.
 	//
-	// `lay_out` is not zero and never was - it mints a fresh surface, which is
-	// layout-as-value. What must be true is that HIGHLIGHTING IS FREE ON TOP OF
-	// IT: the spans arrive sorted and disjoint, so the walk resolves a pen with a
-	// cursor that only moves forward and needs no scratch structure, and the
-	// virtual text is painted straight out of the storage the batch already
-	// carries. So the same picture with a dozen spans and a suggestion in it must
-	// cost EXACTLY what the bare one costs. A difference would mean the walk grew
-	// a container.
+	// Into a reused layout (#293) a warm `lay_out` is zero, and HIGHLIGHTING
+	// KEEPS IT ZERO: the spans arrive sorted and disjoint, so the walk resolves
+	// a pen with a cursor that only moves forward and needs no scratch
+	// structure, and the virtual text is painted straight out of the storage
+	// the batch already carries. So the same picture with a dozen spans and a
+	// suggestion in it costs nothing either. A count would mean the walk grew a
+	// container.
 	leshper::cluster_pool pool;
 
 	std::vector<leshper::decoration_span> spans;
@@ -1245,22 +1387,23 @@ TEST_F(AllocationTest, PaintingDecorationsAddsNothingToWhatALayoutAlreadyCosts) 
 	decorated.marks = &marks;
 	decorated.theme = &table;
 
+	leshper::layout reused;
 	for (int i = 0; i < 4; ++i) {
-		(void)lay_out(pool, plain);
-		(void)lay_out(pool, decorated);
+		lay_out(pool, plain, reused);
+		lay_out(pool, decorated, reused);
 	}
 
 	const auto cost = [&](const leshper::layout_input& in) {
 		return mallocs_during([&] {
 			for (int i = 0; i < 20; ++i)
-				(void)lay_out(pool, in);
+				lay_out(pool, in, reused);
 		});
 	};
-	const size_t bare = cost(plain);
-	const size_t painted = cost(decorated);
-
-	EXPECT_GT(bare, 0u) << "a zero here would mean the hook, not the layout, is broken";
-	EXPECT_EQ(painted, bare) << "painting the decorations reached the heap";
+	// The control: a layout minted fresh does allocate, so a zero below is the
+	// reuse and not a broken hook.
+	EXPECT_GT(mallocs_during([&] { (void)lay_out(pool, plain); }), 0u);
+	EXPECT_EQ(cost(plain), 0u) << "a warm layout into a reused one reached the heap";
+	EXPECT_EQ(cost(decorated), 0u) << "painting the decorations reached the heap";
 }
 
 TEST_F(AllocationTest, AWarmOverlayRoundCostsNoHeap) {
@@ -1306,8 +1449,8 @@ TEST_F(AllocationTest, PaintingAnOverlayAddsNothingToWhatALayoutAlreadyCosts) {
 	// The box's half of the repaint pin. Measuring, clipping and painting a
 	// multi-row box walks string views over the borrowed text and interns its
 	// glyphs into the pool once; so the same picture with the logo's box on it
-	// costs exactly what the bare one costs. A difference would mean the box
-	// grew a container per repaint.
+	// costs what the bare one costs into a reused layout (#293), which is
+	// nothing. A count would mean the box grew a container per repaint.
 	leshper::cluster_pool pool;
 
 	leshper::layout_input plain;
@@ -1319,9 +1462,10 @@ TEST_F(AllocationTest, PaintingAnOverlayAddsNothingToWhatALayoutAlreadyCosts) {
 	leshper::layout_input boxed = plain;
 	boxed.overlay.text = ui::lesh_logo_text();
 
+	leshper::layout reused;
 	for (int i = 0; i < 4; ++i) {
-		(void)lay_out(pool, plain);
-		(void)lay_out(pool, boxed);
+		lay_out(pool, plain, reused);
+		lay_out(pool, boxed, reused);
 	}
 	ASSERT_GT(lay_out(pool, boxed).screen.rows(), lay_out(pool, plain).screen.rows())
 		<< "the box was not drawn; nothing is measured";
@@ -1329,14 +1473,13 @@ TEST_F(AllocationTest, PaintingAnOverlayAddsNothingToWhatALayoutAlreadyCosts) {
 	const auto cost = [&](const leshper::layout_input& in) {
 		return mallocs_during([&] {
 			for (int i = 0; i < 20; ++i)
-				(void)lay_out(pool, in);
+				lay_out(pool, in, reused);
 		});
 	};
-	const size_t bare = cost(plain);
-	const size_t painted = cost(boxed);
-
-	EXPECT_GT(bare, 0u) << "a zero here would mean the hook, not the layout, is broken";
-	EXPECT_EQ(painted, bare) << "painting the overlay reached the heap";
+	EXPECT_GT(mallocs_during([&] { (void)lay_out(pool, plain); }), 0u)
+		<< "a zero here would mean the hook, not the layout, is broken";
+	EXPECT_EQ(cost(plain), 0u) << "a warm layout into a reused one reached the heap";
+	EXPECT_EQ(cost(boxed), 0u) << "painting the overlay reached the heap";
 }
 
 // §6.10's steady-state cost for the prompt composer (#157), as the number it is
