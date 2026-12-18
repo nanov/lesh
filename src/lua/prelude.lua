@@ -160,6 +160,10 @@ local opt = setmetatable({}, {
 
 -- --- lesh.var and lesh.env -------------------------------------------------------
 
+-- The variables the shell refuses anything but a count for (#262), checked here
+-- so a bad value raises before the crossing, with the shell's own wording.
+local counts = { SAVEHIST = true, HISTSIZE = true }
+
 local function variables(which, get, set)
 	local function check(name, value)
 		if type(name) ~= "string" or not is_name(name) then
@@ -169,6 +173,12 @@ local function variables(which, get, set)
 		if t ~= "string" and t ~= "number" and value ~= false then
 			error(which .. ": " .. name .. ": value must be a string, a number, false or nil, not "
 				.. t, 3)
+		end
+		if counts[name] and value ~= false then
+			local text = t == "number" and string.format("%.14g", value) or value
+			if not text:match("^%d+$") then
+				error(which .. ": " .. name .. ": '" .. text .. "' is not a non-negative integer", 3)
+			end
 		end
 	end
 	-- A readonly variable raises AFTER the crossing, the rest applied: the first

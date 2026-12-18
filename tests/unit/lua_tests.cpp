@@ -584,6 +584,31 @@ TEST_F(LuaConfig, AnEditorSettingRaisesForANonBoolean) {
 	EXPECT_TRUE(state.opts().autosuggest);
 }
 
+// #262: the history variables stay variables, so `lesh.var` is their Lua
+// door. A value that is not a count raises before the crossing, worded as the
+// shell's refusal, and nothing in the table form applies.
+TEST_F(LuaConfig, TheHistoryCountsAreVariablesThatTakeOnlyCounts) {
+	EXPECT_TRUE(run("lesh.var{ SAVEHIST = 500, HISTSIZE = '20', LESH_HISTDIR = '/tmp/h' }"))
+		<< lua.last_error();
+	EXPECT_EQ(state.save_history(), 500u);
+	EXPECT_EQ(var("HISTSIZE"), "20");
+	EXPECT_EQ(var("LESH_HISTDIR"), "/tmp/h");
+
+	EXPECT_FALSE(run("lesh.var.SAVEHIST = 'abc'"));
+	EXPECT_EQ(lua.last_error(), "t:1: lesh.var: SAVEHIST: 'abc' is not a non-negative integer");
+	EXPECT_FALSE(run("lesh.var{ x = 'applied?', HISTSIZE = -3 }"));
+	EXPECT_EQ(lua.last_error(), "t:1: lesh.var: HISTSIZE: '-3' is not a non-negative integer");
+	EXPECT_EQ(var("x"), "<unset>") << "the table form applied an entry before raising";
+	EXPECT_EQ(state.save_history(), 500u);
+
+	EXPECT_TRUE(run("lesh.var.SAVEHIST = false")) << lua.last_error();
+	EXPECT_FALSE(state.save_history_set());
+	// The shell's door reads what Lua wrote, and the other way round.
+	EXPECT_TRUE(run("assert(lesh.cmd('SAVEHIST=0') == 0)\nassert(lesh.var.SAVEHIST == '0')"))
+		<< lua.last_error();
+	EXPECT_TRUE(state.save_history_set());
+}
+
 TEST_F(LuaConfig, AnUnknownOptionWithNothingCloseWarnsWithoutAGuess) {
 	EXPECT_EQ(stderr_of("lesh.opt.zzzzzzzz = true"), "lesh: t:1: unknown option 'zzzzzzzz'\n");
 }

@@ -53,6 +53,30 @@ std::string resolve_own_path() {
 // Thread-local because diagnostics are per thread; static storage because the
 // reporter is static.
 thread_local const char* t_refusal = nullptr;
+// A refusal that names the value (#262), worded into storage that outlives the
+// call so `report_readonly` can print it.
+thread_local std::string t_refusal_text;
+
+// A count: decimal digits and nothing else. False for empty, a sign, or more
+// than fits.
+bool parse_count(std::string_view text, std::uint64_t& out) noexcept {
+	if (text.empty())
+		return false;
+	std::uint64_t value = 0;
+	const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+	if (ec != std::errc{} || end != text.data() + text.size())
+		return false;
+	out = value;
+	return true;
+}
+
+bool is_count_variable(std::string_view name) noexcept {
+	return name == "SAVEHIST" || name == "HISTSIZE";
+}
+
+bool is_history_setting(std::string_view name) noexcept {
+	return name == "SAVEHIST" || name == "LESH_HISTDIR";
+}
 
 } // namespace
 
@@ -76,6 +100,10 @@ shell_state::shell_state() {
 	// hook in set().
 	if (std::string_view inherited; lookup("FUNCNEST", inherited))
 		note_function_nest(&inherited);
+	// An inherited SAVEHIST that is a count counts; one that is not is left as
+	// a string and ignored, since there is no assignment here to refuse.
+	if (std::string_view inherited; lookup("SAVEHIST", inherited))
+		note_history_setting("SAVEHIST", &inherited);
 
 	// PPID is a variable POSIX requires the shell to set at startup, not a special
 	// parameter - it is assignable and it is NOT exported, which is what dash does
@@ -721,6 +749,9 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 			_commands.clear();
 		if (name == "FUNCNEST")
 			note_function_nest(&value);
+		if (refuse_history_value(name, value))
+			return false;
+		note_history_setting(name, &value);
 		// The environment moves unless the name was already in it with this
 		// very value: `PATH="$PATH"` and a `cd .` rebuild nothing (#288).
 		const bool unchanged = in_environment(it->second) && it->second.value == value;
@@ -743,6 +774,9 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 		_commands.clear();
 	if (name == "FUNCNEST")
 		note_function_nest(&value);
+	if (refuse_history_value(name, value))
+		return false;
+	note_history_setting(name, &value);
 	// Key and value built in the node, each copied once from the caller's bytes.
 	if (still_to_come > 1)
 		reserve_more(_vars, still_to_come);
@@ -842,6 +876,7 @@ bool shell_state::unset(std::string_view name) {
 			_getopts_offset = 0;  // same restart as an assignment; see set()
 		if (name == "FUNCNEST")
 			note_function_nest(nullptr);
+		note_history_setting(name, nullptr);
 		note_write(in_environment(it->second));
 		if (it->second.array_slot != 0)
 			release_array(it->second);
@@ -866,6 +901,31 @@ void shell_state::note_function_nest(const std::string_view* value) noexcept {
 	// zsh: "setting a negative value turns off the check".
 	_function_nest_limit = n.value < 0 ? INT_MAX
 	                                   : static_cast<int>(n.value);
+}
+
+bool shell_state::refuse_history_value(std::string_view name, std::string_view value) {
+	if (!is_count_variable(name))
+		return false;
+	std::uint64_t ignored = 0;
+	if (parse_count(value, ignored))
+		return false;
+	t_refusal_text.assign("'");
+	t_refusal_text.append(value);
+	t_refusal_text.append("' is not a non-negative integer");
+	t_refusal = t_refusal_text.c_str();
+	return true;
+}
+
+void shell_state::note_history_setting(std::string_view name,
+                                       const std::string_view* value) noexcept {
+	if (!is_history_setting(name))
+		return;
+	++_history_settings_generation;
+	if (name != "SAVEHIST")
+		return;
+	std::uint64_t count = 0;
+	_save_history_set = value != nullptr && parse_count(*value, count);
+	_save_history = _save_history_set ? count : 0;
 }
 
 bool shell_state::set_optind(size_t index, size_t offset) {

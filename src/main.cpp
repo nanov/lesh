@@ -286,7 +286,7 @@ int main(int argc, char **argv) {
 	// `leshper import` (#251), in both modes for the same reason: what it writes
 	// is lesh's history file, and a script may write it as well as a prompt.
 	// The data directory is the one an interactive session's store opens.
-	lesh::ui::history::import_console importer{lesh::ui::history::store::default_data_directory()};
+	lesh::ui::history::import_console importer{state};
 	state.set_history_console(&importer);
 	// $0. With -c the operand after the command string is the command name, not
 	// the first positional parameter - which is why first_argument is past it.

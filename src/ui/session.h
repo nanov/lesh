@@ -253,6 +253,15 @@ struct provider_bundle {
 	// change at a command boundary. Null - every test that does not ask for one
 	// - scores nothing, and `z` with words then has no store to ask.
 	history::directory_store* directories = nullptr;
+
+	// THE STORES THE SESSION OPENS ITSELF (#262), or null. Built unopened by
+	// `run_interactive_shell` when the caller injected no history, and opened
+	// by the session AFTER init.lua and the rc - zsh reads its history after
+	// its startup files - in `$LESH_HISTDIR` or the default data directory,
+	// re-targeted at a command boundary when `$LESH_HISTDIR` changes, and
+	// capped by `$SAVEHIST`. A caller that injects its own is left alone.
+	history::store* own_history = nullptr;
+	history::directory_store* own_directories = nullptr;
 };
 
 // ---------------------------------------------------------------------------

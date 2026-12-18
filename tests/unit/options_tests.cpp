@@ -54,6 +54,11 @@ protected:
 		return text.str();
 	}
 
+	[[nodiscard]] std::string var(std::string_view name) const {
+		std::string_view value;
+		return state.lookup(name, value) ? std::string{value} : std::string{"<unset>"};
+	}
+
 	std::string capture_stderr(std::string_view src) {
 		const std::string path = scratch.file("options_stderr.txt");
 		std::remove(path.c_str());
@@ -210,6 +215,43 @@ TEST_F(OptionsTest, AutosuggestAndHighlightAreListedOnAndToggle) {
 	EXPECT_NE(saved.find("set +o highlight\n"), std::string::npos) << saved;
 	EXPECT_EQ(run("set -o autosuggest"), 0);
 	EXPECT_TRUE(state.opts().autosuggest);
+}
+
+// #262: SAVEHIST and HISTSIZE take counts, and anything else is refused the
+// way a readonly write is - status 2, the variable named, the old value kept -
+// where zsh would coerce it silently. SAVEHIST is decoded into a field the
+// session reads; every write or unset of it or LESH_HISTDIR moves a generation.
+TEST_F(OptionsTest, TheHistoryCountsRefuseAnythingButACount) {
+	EXPECT_FALSE(state.save_history_set()) << "nothing is preset";
+	EXPECT_EQ(run("SAVEHIST=1000 HISTSIZE=10"), 0);
+	EXPECT_TRUE(state.save_history_set());
+	EXPECT_EQ(state.save_history(), 1000u);
+
+	for (const char* bad : {"SAVEHIST=abc", "SAVEHIST=-3", "SAVEHIST=", "SAVEHIST=+4",
+	                        "SAVEHIST=99999999999999999999999", "HISTSIZE=x",
+	                        "export SAVEHIST=1x"}) {
+		const std::string err = capture_stderr(bad);
+		EXPECT_NE(err.find("is not a non-negative integer"), std::string::npos) << bad << ": " << err;
+	}
+	EXPECT_NE(capture_stderr("SAVEHIST=abc").find("SAVEHIST: 'abc' is not a non-negative integer"),
+	          std::string::npos);
+	EXPECT_EQ(var("SAVEHIST"), "1000");
+	EXPECT_EQ(var("HISTSIZE"), "10");
+	EXPECT_EQ(state.save_history(), 1000u);
+
+	const std::uint64_t before = state.history_settings_generation();
+	EXPECT_EQ(run("unset SAVEHIST"), 0);
+	EXPECT_FALSE(state.save_history_set());
+	EXPECT_GT(state.history_settings_generation(), before);
+	const std::uint64_t unset = state.history_settings_generation();
+	EXPECT_EQ(run("LESH_HISTDIR=/tmp/h"), 0);
+	EXPECT_GT(state.history_settings_generation(), unset);
+	const std::uint64_t moved = state.history_settings_generation();
+	EXPECT_EQ(run("HISTSIZE=4 x=1"), 0);
+	EXPECT_EQ(state.history_settings_generation(), moved) << "HISTSIZE is ignored";
+	EXPECT_EQ(run("SAVEHIST=0"), 0);
+	EXPECT_TRUE(state.save_history_set());
+	EXPECT_EQ(state.save_history(), 0u);
 }
 
 TEST_F(OptionsTest, SetPlusOPrintsCommandsThatRestoreTheSettings) {

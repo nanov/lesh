@@ -537,6 +537,14 @@ private:
 	// as `highlight` and `autosuggest` say, and the mode `vi` or `emacs` selects.
 	// Steady state is three bool compares and a mode compare; nothing allocates.
 	void apply_editor_settings();
+	// THE HISTORY'S SETTINGS (#262): `$SAVEHIST` as the store's save limit, and
+	// `$LESH_HISTDIR` as where it lives, opening or re-targeting both stores.
+	// Nothing until the startup files have run; after that, one integer
+	// compare when neither variable was written.
+	void apply_history_settings();
+	// The history's directory watch, attached to the loop for the recorder's
+	// current descriptor (re-attached after each open).
+	void attach_history_watch();
 
 	// The composer's door to `shell_state`, for the `env` module. A trampoline
 	// because `prompt::state` carries a C function pointer and a context - it is
@@ -697,6 +705,12 @@ private:
 	std::uint64_t _prompt_timer_interval = 0;
 	// What `apply_editor_settings` last applied: whether each built-in reactor is
 	// registered, and whether the editor is in vi (#262).
+	// Whether the startup files have run, so the history may open; the
+	// settings generation last applied; and the directory the stores have open
+	// (empty: none).
+	bool _history_ready = false;
+	std::uint64_t _history_applied = 0;
+	std::string _history_dir;
 	bool _highlighting = false;
 	bool _suggesting = false;
 	bool _vi = false;
@@ -880,14 +894,10 @@ session::session(runtime::shell_state& state, buffer_pool& pool,
 	// and the recorder is this one's key. A topic that is full refuses, and the
 	// history then does what it does without a watch - re-checks on its next
 	// action - so the answer is not checked here.
-	if (_providers.recorder != nullptr) {
-		(void)_loop.attach_watch(
-			_providers.recorder->watch_fd(),
-			[](void* userdata) {
-				static_cast<history_recorder*>(userdata)->drain_watch();
-			},
-			_providers.recorder);
-	}
+	//
+	// AGAIN AFTER EVERY OPEN (#262): the session's own store opens after the
+	// startup files and may re-target, and each open is a new descriptor.
+	attach_history_watch();
 	// #135's door arrives WITH THE SHELL (#151, #201). It is not an attachment of
 	// its own, because it is not something the loop knows - it is the shell's own
 	// tables, handed over with the shell so that a token minted for the
@@ -1079,6 +1089,7 @@ void session::refresh_prompt() {
 	// AND THE EDITOR'S SETTINGS (#262): `set -o vi`, `set +o highlight` or
 	// `lesh.opt.autosuggest = false`, from whichever door, take effect here.
 	apply_editor_settings();
+	apply_history_settings();
 	// AND THE VISIT (#251), at the same boundary for the same reason: a `cd`,
 	// a `z`, a sourced script that moved, a bound function that moved - every
 	// way the shell's directory changes ends here.
@@ -1168,6 +1179,53 @@ void session::apply_editor_settings() {
 		_loop.options().line_mode = _vi ? leshper::keymap_registry::vi_insert
 		                                : std::string_view{};
 	}
+}
+
+void session::attach_history_watch() {
+	if (_providers.recorder == nullptr)
+		return;
+	(void)_loop.attach_watch(
+		_providers.recorder->watch_fd(),
+		[](void* userdata) {
+			static_cast<history_recorder*>(userdata)->drain_watch();
+		},
+		_providers.recorder);
+}
+
+void session::apply_history_settings() {
+	if (!_history_ready || _providers.own_history == nullptr)
+		return;
+	const std::uint64_t generation = _state.history_settings_generation();
+	if (generation == _history_applied && !_history_dir.empty())
+		return;
+	_history_applied = generation;
+	history::store& own = *_providers.own_history;
+	if (_state.save_history_set())
+		own.set_save_limit(static_cast<std::size_t>(
+			std::min<std::uint64_t>(_state.save_history(), SIZE_MAX)));
+	else
+		own.reset_save_limit();
+
+	std::string_view chosen;
+	(void)_state.lookup(std::string_view{"LESH_HISTDIR"}, chosen);
+	const std::optional<std::string> dir = history::store::data_directory(chosen);
+	if (!dir || *dir == _history_dir)
+		return;
+	// RE-TARGETED FROM HERE ON, as zsh's HISTFILE is: what this session
+	// already wrote stays where it went, and the next command goes to the new
+	// directory's log. The visited directories move with it - one data
+	// directory holds both.
+	_history_dir = *dir;
+	const history::open_report opened = own.open(_history_dir);
+	attach_history_watch();
+	// A directory the user NAMED that cannot be made is worth one line; the
+	// session goes on remembering its own commands. The default directory stays
+	// silent, as it was (#101).
+	if (opened.directory_unusable && !chosen.empty() && chosen.front() == '/')
+		std::fprintf(stderr, "lesh: LESH_HISTDIR: %s: cannot be used; history stays in memory\n",
+		             _history_dir.c_str());
+	if (_providers.own_directories != nullptr)
+		(void)_providers.own_directories->open(_history_dir);
 }
 
 void session::note_working_directory() {
@@ -1629,6 +1687,12 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 			refresh_prompt();
 	}
 	source_rc(rc_path);
+	// THE HISTORY OPENS NOW (#262), after init.lua and the rc, as zsh reads its
+	// history after its startup files: a `$LESH_HISTDIR` or `$SAVEHIST` either
+	// set is the one it opens with. Still before the first read, so the one
+	// warning `open` can print does not land on a live edit line (#98).
+	_history_ready = true;
+	apply_history_settings();
 
 	// AFTER THE RC AND BEFORE THE LOOP, and both halves matter (#142). `install`
 	// IS the first take - the same disposition rules `reassert` applies, applied
@@ -1713,13 +1777,11 @@ int run_interactive_shell(runtime::shell_state& state, buffer_pool& pool,
 	// freed before this function returns (ADR-0007).
 	//
 	// #101's decision is unchanged and is still made by NOT BUILDING ONE: only
-	// the interactive path reaches this function. No `$XDG_DATA_HOME` and no
-	// `$HOME` means no directory and no store, which reads back as an empty
-	// history rather than as an error.
+	// the interactive path reaches this function.
 	//
-	// OPENED BEFORE THE SESSION TAKES THE TERMINAL, which is what makes the one
-	// warning `open` can print legal (#98 forbids a diagnostic over a live edit
-	// line). Every way `open` can go wrong is a field of the report and a session
+	// OPENED BY THE SESSION after its startup files and before its first read
+	// (#262), which keeps the one warning `open` can print off a live edit line
+	// (#98). Every way `open` can go wrong is a field of the report and a session
 	// that runs with less - a history file somebody else wrote costs Tier 1 and
 	// is never touched; a directory that cannot be created costs the disk entirely
 	// and the session still remembers its own commands.
@@ -1730,27 +1792,27 @@ int run_interactive_shell(runtime::shell_state& state, buffer_pool& pool,
 	std::optional<history::store> own_history;
 	// AND THE VISITED DIRECTORIES (#251), on the same terms and in the same data
 	// directory: built only when the caller left the history to this function
-	// (so a test that injects a history never writes `directories.log` either),
-	// and only when there is a directory to keep it in.
+	// (so a test that injects a history never writes `directories.log` either).
+	//
+	// BUILT HERE, OPENED BY THE SESSION (#262). Both are memory-only until the
+	// session has run init.lua and the rc, which may name `$LESH_HISTDIR` or
+	// `$SAVEHIST`; then it opens them where those say, or in the default data
+	// directory. No `$LESH_HISTDIR`, `$XDG_DATA_HOME` or `$HOME` leaves them
+	// memory-only, which reads back as an empty history rather than an error.
 	std::optional<history::directory_store> own_directories;
-	const vector_history_source empty_history;
 	provider_bundle providers = given;
 	if (providers.history == nullptr && providers.recorder == nullptr) {
-		if (const std::optional<std::string> dir = history::store::default_data_directory()) {
-			own_history.emplace();
-			(void)own_history->open(*dir);
-			if (providers.directories == nullptr) {
-				own_directories.emplace();
-				(void)own_directories->open(*dir);
-				providers.directories = &*own_directories;
-			}
+		own_history.emplace();
+		providers.own_history = &*own_history;
+		if (providers.directories == nullptr) {
+			own_directories.emplace();
+			providers.directories = &*own_directories;
+			providers.own_directories = &*own_directories;
 		}
 		// ONE OBJECT, TWO VERBS: the read side is the `history_source` it already
 		// is, and the write side is the same pointer under the other name.
-		providers.history = own_history.has_value()
-			? static_cast<const history_source*>(&*own_history)
-			: static_cast<const history_source*>(&empty_history);
-		providers.recorder = own_history.has_value() ? &*own_history : nullptr;
+		providers.history = &*own_history;
+		providers.recorder = &*own_history;
 	}
 	LESH_ASSERT(providers.history != nullptr);
 

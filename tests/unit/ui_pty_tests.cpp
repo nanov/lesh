@@ -5438,3 +5438,74 @@ TEST(UiPty, AutosuggestOffFromInitLuaShowsNoGhostAndOnShowsItAgain) {
 	EXPECT_TRUE(shell.wait_for(kSuggestion, ghosts + 1))
 		<< "autosuggest did not come back; saw: " << shell.seen();
 }
+
+// --- The history's settings (#262) -------------------------------------------
+//
+// The store opens after init.lua and the rc, so either can say where it lives
+// (`$LESH_HISTDIR`) and how much reaches the disk (`$SAVEHIST`).
+
+namespace {
+
+// Every command a fresh store over `dir` reads back, newest first.
+std::vector<std::string> history_in(const std::string& dir) {
+	lesh::ui::history::store storage;
+	std::vector<std::string> entries;
+	if (storage.open(dir).directory_unusable)
+		return entries;
+	storage.for_each_newest_first([&](std::string_view entry) {
+		entries.emplace_back(entry);
+		return true;
+	});
+	return entries;
+}
+
+} // namespace
+
+TEST(UiPty, LeshHistDirFromTheRcIsWhereTheHistoryGoesAndAChangeRetargetsIt) {
+	const lesh::testing::temp_path elsewhere;
+	const std::string first = elsewhere.file("first");
+	const std::string second = elsewhere.file("second");
+	const scratch_home home{std::string{kRc} + "LESH_HISTDIR=" + first + "\n"};
+	{
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt));
+		shell.type("echo $((20+1))\r");
+		ASSERT_TRUE(shell.wait_for("21"));
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+		shell.type("LESH_HISTDIR=" + second + "\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3));
+		shell.type("echo $((20+2))\r");
+		ASSERT_TRUE(shell.wait_for("22"));
+		ASSERT_TRUE(shell.wait_for(kPrompt, 4));
+		shell.type("\x04");
+		EXPECT_TRUE(shell.reap().has_value()) << "Ctrl-D did not end the session";
+	}
+	const std::vector<std::string> in_first = history_in(first);
+	const std::vector<std::string> in_second = history_in(second);
+	EXPECT_NE(std::find(in_first.begin(), in_first.end(), "echo $((20+1))"), in_first.end());
+	EXPECT_EQ(std::find(in_first.begin(), in_first.end(), "echo $((20+2))"), in_first.end())
+		<< "a command after the change went to the old directory";
+	EXPECT_NE(std::find(in_second.begin(), in_second.end(), "echo $((20+2))"), in_second.end());
+	EXPECT_TRUE(history_in(home.history_dir()).empty()) << "the default directory was written";
+}
+
+TEST(UiPty, SaveHistZeroFromInitLuaKeepsTheHistoryOffTheDiskButInTheSession) {
+	const scratch_home home{std::string{kRc}};
+	home.write_config("init.lua", "lesh.var.SAVEHIST = 0\n");
+	{
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt));
+		shell.type("echo $((30+1))\r");
+		ASSERT_TRUE(shell.wait_for("31"));
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+		// Up recalls it: remembered for the session.
+		shell.type("\x1b[A\r");
+		ASSERT_TRUE(shell.wait_for("31", 2)) << "saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3));
+		shell.type("\x04");
+		EXPECT_TRUE(shell.reap().has_value()) << "Ctrl-D did not end the session";
+	}
+	EXPECT_TRUE(history_in(home.history_dir()).empty()) << "SAVEHIST=0 still wrote the disk";
+}
