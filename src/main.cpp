@@ -307,6 +307,10 @@ int main(int argc, char **argv) {
 			return 127;
 		}
 		const std::string source = read_all(script);
+		// Closed before the first command runs: the stream's descriptor is not
+		// close-on-exec, so held open it reached every command the script ran
+		// as an fd 3 the user never opened (#302).
+		script.close();
 		return run_shell(source, pool, state);
 	}
 	// `-i` with input that is not a terminal is an ordinary POSIX invocation:

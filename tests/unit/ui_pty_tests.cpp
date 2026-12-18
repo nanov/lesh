@@ -622,6 +622,31 @@ TEST(UiPty, APromptAppearsAndACommandRuns) {
 	EXPECT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
 }
 
+// #302: a command the rc runs inherits what a command typed at the prompt does,
+// and no more. The rc's stream used to stay open while it ran, so everything it
+// started got the `.leshrc` as an extra descriptor. Compared against the typed
+// line rather than against `0 1 2`: whatever this test process hands the child
+// without close-on-exec reaches both alike.
+TEST(UiPty, AnRcCommandInheritsWhatATypedCommandDoes) {
+	const scratch_home home{
+		std::string{kRc} +
+		"l='n=0; while [ $n -lt 256 ]; do [ -e /dev/fd/$n ] && printf \"%s \" $n; n=$((n+1)); done; echo'\n"
+		"/bin/sh -c \"$l\" >~/rc.fds\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
+	shell.type("/bin/sh -c \"$l\" >~/line.fds; echo fds-$((300 + 2))\r");
+	ASSERT_TRUE(shell.wait_for("fds-302")) << "saw: " << shell.seen();
+
+	const auto slurp = [&](const char* name) {
+		std::ifstream in{home.path() + "/" + name};
+		return std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+	};
+	const std::string line = slurp("line.fds");
+	ASSERT_EQ(line.rfind("0 1 2 ", 0), 0u) << line;
+	EXPECT_EQ(slurp("rc.fds"), line);
+}
+
 TEST(UiPty, AShellThatSetsNoPS1PaintsTheNativePrompt) {
 	// #157'S FLIP, END TO END, AND FROM THE FIRST PAINT. The owner's ruling is
 	// that §6.10's supersession has arrived: a user who never set `$PS1` expressed
