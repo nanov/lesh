@@ -69,6 +69,7 @@ class jobs;
 struct job_record;
 class reactors;
 struct check_counts;
+class journal;
 
 // The name of the shell variable the duration warning reads.
 // #262 names the settings; this is the one it should adopt or alias.
@@ -116,6 +117,8 @@ public:
 
 	void set_host(binding_host* host) noexcept { _host = host; }
 	[[nodiscard]] binding_host* host() const noexcept { return _host; }
+	// The main state, which outlives every thread a reference was taken on.
+	[[nodiscard]] lua_State* main_state() const noexcept { return _L; }
 	[[nodiscard]] lesh_registry* registry() const noexcept { return _registry; }
 	void set_registry(lesh_registry* registry) noexcept {
 		if (registry != _registry)
@@ -147,6 +150,25 @@ public:
 	// outside the process are stubbed.
 	void set_check(check_counts* counts) noexcept { _check = counts; }
 	[[nodiscard]] check_counts* check() const noexcept { return _check; }
+
+	// A RELOAD'S JOURNAL (#277, reload.h): non-null while `lesh.reload` runs a
+	// config, which is when every setter records how to undo its write first.
+	void set_journal(journal* j) noexcept { _journal = j; }
+	[[nodiscard]] journal* reload_journal() const noexcept { return _journal; }
+	// The actions registered before the reload began (#277), and, among them,
+	// the `lua_key_<n>` a function bound at `file:line` for `label` was given
+	// that this reload has not registered again: the name the same statement's
+	// new function reuses. Empty when there is none.
+	void begin_reload() noexcept { _reload_action_mark = _actions.size(); }
+	[[nodiscard]] std::string_view prior_function_action(std::string_view file, std::uint32_t line,
+	                                                     std::string_view label) const;
+
+	// WHICH CONFIG LOAD IS RUNNING (#277): the generation of init.lua's run -
+	// the startup one or a reload's - while its file runs, 0 otherwise (a lazy
+	// module's load included). A timer started outside a task while it is set
+	// belongs to that load, and the next successful reload stops it.
+	void set_config_load(std::uint32_t generation) noexcept { _config_load = generation; }
+	[[nodiscard]] std::uint32_t config_load() const noexcept { return _config_load; }
 
 	// --- the host's side of a suspension -----------------------------------
 
@@ -257,6 +279,9 @@ private:
 	bool _resume_registered = false;
 	std::uint32_t _config_depth = 0;
 	check_counts* _check = nullptr;
+	journal* _journal = nullptr;
+	std::size_t _reload_action_mark = 0;
+	std::uint32_t _config_load = 0;
 };
 
 } // namespace lesh::lua

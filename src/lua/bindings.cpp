@@ -33,7 +33,8 @@ namespace {
 // 5: lesh.timer, lesh.sleep, lesh.async, lesh.job and lesh.reactor (#261).
 // 6: lesh.opt.vi, .emacs, .autosuggest and .highlight as real settings (#262).
 // 7: lesh.keymap.list, lesh.action.list, lesh.hooks.list and lesh.lazy (#277).
-constexpr int kApiLevel = 7;
+// 8: lesh.reload (#277).
+constexpr int kApiLevel = 8;
 
 runtime& owner(lua_State* L) {
 	return *static_cast<runtime*>(lua_touserdata(L, lua_upvalueindex(1)));
@@ -71,6 +72,46 @@ int cmd(lua_State* L) {
 	return 1;
 }
 
+// --- lesh.reload (#277) -----------------------------------------------------
+//
+// Not a `lesh.api` verb either, for `lesh.cmd`'s reason: it runs a file, which
+// no shell-state verb does.
+
+// Raises `message` at the Lua caller's file:line.
+int raise_at_caller(lua_State* L, const char* message) {
+	lua_Debug ar;
+	if (lua_getstack(L, 1, &ar) != 0 && lua_getinfo(L, "Sl", &ar) != 0 && ar.currentline > 0)
+		lua_pushfstring(L, "%s:%d: %s", ar.short_src, ar.currentline, message);
+	else
+		lua_pushstring(L, message);
+	return lua_error(L);
+}
+
+int reload(lua_State* L) {
+	runtime& self = owner(L);
+	if (self.shell_callbacks() != nullptr && self.shell_callbacks()->in_module())
+		return raise_at_caller(L, "lesh.reload is not available in a prompt module");
+	if (self.bindings() != nullptr && self.bindings()->in_reactor(L))
+		return raise_at_caller(L, "lesh.reload is not available in a reactor");
+	if (self.bindings() != nullptr && self.bindings()->in_config())
+		return raise_at_caller(L, "lesh.reload: not while a config is loading");
+	int status = 0;
+	{
+		// Scoped, so the string is gone before anything here can raise.
+		std::string error;
+		status = self.reload(error, false);
+		if (status == 2)
+			lua_pushlstring(L, error.data(), error.size());
+	}
+	if (status == 2) {
+		lua_pushnil(L);
+		lua_insert(L, -2);
+		return 2;
+	}
+	lua_pushboolean(L, 1);
+	return 1;
+}
+
 // --- lesh.api and the prelude (#276) -----------------------------------------
 
 // Pushes the prelude's module table, loading it on the first call: `lesh.api`
@@ -92,6 +133,9 @@ void push_prelude(lua_State* L, runtime& self) {
 	lua_call(L, 2, 1);
 	lua_pushvalue(L, -1);
 	lua_setfield(L, LUA_REGISTRYINDEX, "lesh.prelude");
+	// Loaded in the middle of a reload: its tables are the reload's too.
+	if (self.bindings()->reload_journal() != nullptr)
+		prelude_undo_begin(L);
 }
 
 // --- the lazy root ----------------------------------------------------------
@@ -104,6 +148,9 @@ int lesh_index(lua_State* L) {
 	if (key == "cmd") {
 		lua_pushlightuserdata(L, &self);
 		lua_pushcclosure(L, cmd, 1);
+	} else if (key == "reload") {
+		lua_pushlightuserdata(L, &self);
+		lua_pushcclosure(L, reload, 1);
 	} else if (key == "api" || key == "opt" || key == "var" || key == "env" || key == "alias"
 	           || key == "keys" || key == "actions" || key == "keymaps" || key == "keymap"
 	           || key == "action" || key == "theme" || key == "run" || key == "on"
@@ -133,6 +180,61 @@ int lesh_index(lua_State* L) {
 }
 
 } // namespace
+
+namespace {
+
+// Pushes `lesh.api`, or nothing and false when the prelude is not loaded.
+bool push_loaded_api(lua_State* L) {
+	lua_getfield(L, LUA_REGISTRYINDEX, "lesh.prelude");
+	if (!lua_istable(L, -1)) {
+		lua_pop(L, 1);
+		return false;
+	}
+	lua_getfield(L, -1, "api");
+	lua_remove(L, -2);
+	if (!lua_istable(L, -1)) {
+		lua_pop(L, 1);
+		return false;
+	}
+	return true;
+}
+
+} // namespace
+
+void prelude_undo_begin(lua_State* L) {
+	if (!push_loaded_api(L))
+		return;
+	lua_newtable(L);
+	lua_setfield(L, -2, "reload_undo");
+	lua_pop(L, 1);
+}
+
+void prelude_undo_end(lua_State* L, bool rollback) {
+	if (L == nullptr || !push_loaded_api(L))
+		return;
+	const int api = lua_gettop(L);
+	lua_getfield(L, api, "reload_undo");
+	const int undo = lua_gettop(L);
+	if (rollback && lua_istable(L, undo)) {
+		lua_getfield(L, undo, "n");
+		const auto n = static_cast<int>(lua_tointeger(L, -1));
+		lua_pop(L, 1);
+		for (int at = n - 2; at >= 1; at -= 3) {
+			lua_rawgeti(L, undo, at);       // the table
+			lua_rawgeti(L, undo, at + 1);   // the key
+			lua_rawgeti(L, undo, at + 2);   // the value, or the list for nil
+			if (lua_rawequal(L, -1, undo) != 0) {
+				lua_pop(L, 1);
+				lua_pushnil(L);
+			}
+			lua_rawset(L, -3);
+			lua_pop(L, 1);
+		}
+	}
+	lua_pushnil(L);
+	lua_setfield(L, api, "reload_undo");
+	lua_settop(L, api - 1);
+}
 
 void install_lesh_global(lua_State* L, runtime& owner_) {
 	// What the prelude needs from the standard library, taken before user code

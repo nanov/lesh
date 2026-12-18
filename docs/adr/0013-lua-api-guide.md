@@ -432,12 +432,47 @@ loop; the per-binding duration warning and Ctrl-C cover it.
   prompt engine, so every setter applies and is checked there and the live shell
   is untouched. What reaches outside the process is counted and stubbed:
   `lesh.cmd`, `lesh.run`, `lesh.job` and timers (#277).
-- **Reload keeps the last good config.** A reload stages every write and commits
-  only when the file finishes; if it raises, every table stays as it was before
-  the reload began. At startup there is no earlier config, so what ran before an
-  error stays applied (ADR-0012's rule). Not built yet: what staging means for
-  options and aliases the new config no longer sets, for `lesh.cmd` during a
-  reload, and for actions the registry cannot unregister is open on #277.
+- **Reload keeps the last good config** (#277). `lesh.reload()` and
+  `leshper lua reload` run init.lua again and commit only when the file
+  finishes; if it raises, every table stays as it was before the reload began,
+  and the error carries file:line. At startup there is no earlier config, so
+  what ran before an error stays applied (ADR-0012's rule). The owner's
+  decisions of 2026-12-18:
+  1. **Overlay, as Neovim re-sourcing its config.** A commit applies the new
+     file's writes on top. What the old config set and the new one does not
+     stays until a restart. No journal of startup writes is kept.
+  2. **The same Lua state.** `require` returns cached modules; an edited module
+     takes effect when the config clears `package.loaded` for it, as in Neovim.
+  3. **`lesh.cmd` runs live**, as at startup, and its effects are not rolled
+     back. It is the one exception (`lesh.run` and `lesh.job`, which reach
+     outside the process, are not undone either).
+  4. **Staged, committed whole.** Every write the file makes is staged and
+     kept only if the file runs to its end.
+
+  Staging is an undo journal (`src/lua/reload.h`). The file runs live, so it
+  reads its own writes and `lesh.cmd` sees what it has built, as at startup.
+  Each setter first records how to put back what it replaces, keyed by the name
+  it writes: an option's value, a variable's value and export flag, a key's
+  action and origin, the registration an action, builtin, reactor or prompt
+  module name held, a prompt surface's compiled program, a keymap's contents.
+  A commit drops the journal; a rollback replays it newest first. Keying by
+  name rather than copying whole tables is what leaves `lesh.cmd`'s own
+  changes alone. The ABI grew the verbs a binder needs to put a registration
+  back: `lesh_action_lookup`, `lesh_action_unregister`, `lesh_reactor_lookup`,
+  `lesh_keymap_lookup_from`, `lesh_keymap_delete`, `lesh_builtin_lookup`, and
+  the prompt's `lesh_prompt_save_surface`, `lesh_prompt_save_module`,
+  `lesh_prompt_restore` and `lesh_prompt_discard`. A reload allocates its
+  journal on top of what a config-time write costs.
+
+  Under overlay, re-running a file would double what it subscribes, Neovim's
+  duplicate-autocmd problem. So a few kinds are matched across loads
+  (orchestrator, #277): a hook is replaced by one with the same event and
+  file:line; actions, reactors and key bindings replace by name or key, and a
+  function bound to a key reuses the `lua_key_<n>` its statement had; the
+  timers the previous load started outside any task are stopped on a commit
+  and kept on a rollback. A `lesh.lazy` spec for a module an earlier load
+  declared is skipped, because `require` would not run the module again. Jobs
+  are left alone (#261).
 - **Provenance.** Every binding, action, hook and timer records the file:line
   that created it. `lesh.keymap.list()`, `lesh.action.list()` and
   `lesh.hooks.list()` return it.

@@ -2703,14 +2703,33 @@ builtin_result leshper_import(shell_state& state, char** operands) {
 	return {2};
 }
 
+// `leshper lua reload` (#277): the session's config, run again in its own Lua
+// state. Interactive only - a script has no session config - and quiet on
+// success; a warning or the error went to stderr as the file ran.
+builtin_result leshper_lua_reload(shell_state& state, char** operands) {
+	if (operands[1] != nullptr) {
+		report("leshper: lua reload: too many operands");
+		return {2};
+	}
+	lua_console* const lua = state.lua();
+	const int status = lua == nullptr ? -1 : lua->reload();
+	if (status < 0) {
+		report("leshper: lua reload: no config loaded in this shell");
+		return {2};
+	}
+	return {status};
+}
+
 // `leshper lua check [FILE]` (#277). Not an editor verb either: a check builds
 // its own scratch world and applies nothing, so it runs in a script too. The
 // report goes to standard output; the status is the check's.
 builtin_result leshper_lua(shell_state& state, char** operands) {
 	if (operands[0] == nullptr) {
-		report("leshper: lua: missing verb (check)");
+		report("leshper: lua: missing verb (check or reload)");
 		return {2};
 	}
+	if (std::string_view{operands[0]} == "reload")
+		return leshper_lua_reload(state, operands);
 	if (std::string_view{operands[0]} != "check") {
 		report("leshper: lua: %s: no such verb", operands[0]);
 		return {2};
@@ -3510,6 +3529,13 @@ bool shell_state::remove_extension_builtin(std::string_view name) {
 		return true;
 	}
 	return false;
+}
+
+const extension_builtin* shell_state::registered_builtin(std::string_view name) const noexcept {
+	for (const extension_builtin& mine : _registered_builtins)
+		if (mine.name == name)
+			return &mine;
+	return nullptr;
 }
 
 std::span<const extension_builtin> shell_state::extension_builtins() const noexcept {

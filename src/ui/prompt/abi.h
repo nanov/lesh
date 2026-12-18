@@ -444,6 +444,33 @@ int32_t lesh_prompt_set_surfaces(lesh_registry* registry, const lesh_prompt_surf
 int32_t lesh_prompt_text(lesh_registry* registry, uint32_t surface,
                          char* out, size_t capacity, size_t* length_out);
 
+/* ---- Saving and restoring (#277's reload) ---- */
+
+/* WHAT A BINDER CHANGED, KEPT SO IT CAN BE PUT BACK. A config reload that fails
+ * halfway restores every surface and module registration it touched, and a
+ * typed surface has no template `lesh_prompt_text` could hand back - so the
+ * engine keeps the compiled surface itself, opaquely. Each saved value is one
+ * surface or one module name, as it was when saved. */
+typedef struct lesh_prompt_saved lesh_prompt_saved;
+
+/* Saves `surface` as it is now - its program, its template text and whether
+ * the engine counts as configured. `*out` is the binder's until it hands it to
+ * `lesh_prompt_restore` or `lesh_prompt_discard`. */
+int32_t lesh_prompt_save_surface(lesh_registry* registry, uint32_t surface,
+                                 lesh_prompt_saved** out);
+
+/* Saves what module `name` resolves to now, or that nothing does. */
+int32_t lesh_prompt_save_module(lesh_registry* registry, const char* name,
+                                lesh_prompt_saved** out);
+
+/* Puts the saved surface or registration back, and frees `saved`. A module
+ * registered under the name since is unregistered, or the saved one put back;
+ * its object stays alive, as every module registration's does. */
+int32_t lesh_prompt_restore(lesh_registry* registry, lesh_prompt_saved* saved);
+
+/* Frees `saved` without restoring it. NULL is a no-op. */
+void lesh_prompt_discard(lesh_prompt_saved* saved);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

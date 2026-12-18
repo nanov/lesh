@@ -244,7 +244,7 @@ constexpr std::array<builtin_descriptor, 40> kBuiltinRegistry = {{
 	// key is bound to with `bind -x`. Reported by name for `bind`'s reason, and
 	// described by its synopsis because its verbs are operands, not options.
 	{"leshper", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "leshper accept-line|reset-prompt|import atuin|zoxide [path]|lua check [file]"},
+	 "leshper accept-line|reset-prompt|import atuin|zoxide [path]|lua check [file]|lua reload"},
 	// `print` (#294) is zsh's, and every zsh test corpus writes with it. Reported
 	// by name: there is no `/usr/bin/print` it could stand in for. A new name, so
 	// no sh script can have meant anything else by it.
@@ -713,6 +713,12 @@ public:
 	// the error. 0 clean, 1 with warnings, 2 on an error (the error included:
 	// no init.lua, an unreadable file).
 	virtual int check(std::string_view file, std::string& out) = 0;
+
+	// `leshper lua reload` (#277): runs init.lua again in the session's own Lua
+	// state, committing only if it runs to its end. 0 reloaded, 1 reloaded with
+	// warnings, 2 not reloaded; the error, if any, is already on stderr.
+	// -1 when this shell has no session config to reload - a script, `-c`.
+	virtual int reload() { return -1; }
 
 protected:
 	lua_console() = default;

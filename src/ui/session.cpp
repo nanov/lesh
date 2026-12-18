@@ -13,6 +13,7 @@
 #include "ui/history/directories.h"
 #include "ui/history/store.h"
 #include "ui/loop.h"
+#include "ui/lua_check.h"
 #include "ui/prompt/prompt.h"
 #include "ui/reactors.h"
 #include "ui/shell_side.h"
@@ -141,7 +142,8 @@ namespace {
 // library and cannot link them, so the session hands them over.
 constexpr lua::prompt_abi kLuaPromptVerbs{
 	&lesh_prompt_module_register, &lesh_prompt_write, &lesh_prompt_arg, &lesh_prompt_last_status,
-	&lesh_prompt_set_surfaces,
+	&lesh_prompt_set_surfaces, &lesh_prompt_save_surface, &lesh_prompt_save_module, &lesh_prompt_restore,
+	&lesh_prompt_discard,
 };
 
 class prompt_console_impl final : public runtime::prompt_console {
@@ -582,6 +584,10 @@ private:
 	// executor in this list so it is destroyed first - `lua_close` while the
 	// executor its `lesh.cmd` re-enters still exists (ADR-0007).
 	std::optional<lua::runtime> _lua;
+	// `leshper lua reload` (#277): the console that reaches `_lua`, installed
+	// with it and declared after it, so it is gone - and the console it
+	// replaced is back - before `_lua` is.
+	std::optional<lua_reload_console> _lua_console;
 	// ADR-0009's tripwire (#151), DECLARED BEFORE THE ADAPTER AND THE LOOP
 	// because both borrow it: the loop raises it around the `execute` and
 	// `port_call` calls it makes below, and the adapter asserts it is down on
@@ -1683,6 +1689,7 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 		// And the prompt verbs `lesh.prompt` reaches the engine through (#260).
 		_lua->attach_prompt(&kLuaPromptVerbs);
 		_loop.attach_lua(&*_lua);
+		_lua_console.emplace(_state, *_lua);
 		if (_lua->run_init())
 			refresh_prompt();
 	}

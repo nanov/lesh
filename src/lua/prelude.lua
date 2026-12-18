@@ -22,6 +22,26 @@ local find, byte, sort, min = string.find, string.byte, table.sort, math.min
 
 -- --- lesh.* helpers ------------------------------------------------------------
 
+-- A RELOAD'S UNDO FOR THIS FILE'S OWN TABLES (#277). While `lesh.reload` runs,
+-- the runtime sets `api.reload_undo` to a list, and each write below to a
+-- table that mirrors a native one (an action's description, a function's
+-- action id, a keymap's id) records the value it replaces there first; a
+-- rollback writes them back, newest first. `nil` is recorded as the list
+-- itself.
+local rawget = rawget
+local function remember(t, k)
+	local undo = rawget(api, "reload_undo")
+	if undo then
+		local n = undo.n or 0
+		local v = rawget(t, k)
+		if v == nil then
+			v = undo
+		end
+		undo[n + 1], undo[n + 2], undo[n + 3] = t, k, v
+		undo.n = n + 3
+	end
+end
+
 -- The file and line of the function `level` frames above the one calling this.
 local function caller(level)
 	local info = getinfo(level + 2, "Sl")
@@ -505,13 +525,21 @@ local function resolve_action(a, label, file, line)
 	end
 	local id = function_actions[a]
 	if id == nil then
-		next_function = next_function + 1
+		-- A RELOAD REUSES THE NAME (#277) the same statement's function got from
+		-- the load before, so the key keeps one action rather than a new
+		-- `lua_key_<n>` per reload.
+		local name = rawget(api, "reload_undo") and file and api.action_reuse(file, line, label) or nil
+		if name == nil then
+			next_function = next_function + 1
+			name = "lua_key_" .. next_function
+		end
 		local why
-		id, why = api.action_register("lua_key_" .. next_function, a, file, line, label)
+		id, why = api.action_register(name, a, file, line, label)
 		if id == nil then
 			warn(file, line, "cannot bind a function: " .. tostring(why) .. " (no line editor)")
 			return nil
 		end
+		remember(function_actions, a)
 		function_actions[a] = id
 	end
 	return id
@@ -628,6 +656,7 @@ local keymap = setmetatable({
 		if id == nil then
 			error("lesh.keymap.new: " .. name .. ": " .. tostring(why), 2)
 		end
+		remember(keymaps, name)
 		rawset(keymaps, name, id)
 		return id
 	end,
@@ -718,7 +747,9 @@ local action = setmetatable({
 			warn(file, line, "lesh.action: " .. name .. ": " .. tostring(why) .. " (no line editor)")
 			return nil
 		end
+		remember(action_descriptions, name)
 		action_descriptions[name] = desc
+		remember(actions, name)
 		rawset(actions, name, id)
 		return id
 	end,
@@ -835,6 +866,7 @@ local handle_meta = {
 		off = function(self)
 			if self.id ~= nil then
 				api.hook_remove(self.id)
+				remember(self, "id")
 				self.id = nil
 			end
 		end,
@@ -877,6 +909,7 @@ local timer_meta = {
 		stop = function(self)
 			if self.id ~= nil then
 				api.timer_stop(self.id)
+				remember(self, "id")
 				self.id = nil
 			end
 		end,

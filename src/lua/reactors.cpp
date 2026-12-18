@@ -2,6 +2,7 @@
 
 #include "leshper/abi.h"
 #include "leshper/theme.h"
+#include "lua/reload.h"
 #include "lua/key_bindings.h"
 
 extern "C" {
@@ -460,6 +461,11 @@ int reactors::add(lua_State* L) {
 	for (const std::unique_ptr<record>& each : _records)
 		if (each->name == std::string_view{name, n})
 			found = each.get();
+	// A RELOAD (#277): the name replaces, as always, and the undo puts back
+	// what the registry had under it and the function this record called.
+	journal* const j = _tasks.reload_journal();
+	if (j != nullptr)
+		remember_reactor(*j, _tasks.registry(), std::string_view{name, n});
 	if (found == nullptr) {
 		found = _records.emplace_back(std::make_unique<record>()).get();
 		found->owner = this;
@@ -493,8 +499,18 @@ int reactors::add(lua_State* L) {
 		}
 		lua_setmetatable(L, -2);
 		found->view_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-	} else {
+	} else if (j == nullptr) {
 		luaL_unref(L, LUA_REGISTRYINDEX, found->fn_ref);
+	}
+	if (j != nullptr) {
+		lua_State* const main = _tasks.main_state();
+		j->undo([main, at = found, old_ref = found->fn_ref, file = found->file, line = found->line] {
+			luaL_unref(main, LUA_REGISTRYINDEX, at->fn_ref);
+			at->fn_ref = old_ref;
+			at->file = file;
+			at->line = line;
+		});
+		j->done([main, old_ref = found->fn_ref] { luaL_unref(main, LUA_REGISTRYINDEX, old_ref); });
 	}
 	lua_pushvalue(L, 3);
 	found->fn_ref = luaL_ref(L, LUA_REGISTRYINDEX);

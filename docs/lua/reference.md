@@ -38,10 +38,10 @@ digits and underscores.
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
 | `lesh.cmd` | `lesh.cmd(source) -> status` | command | raises on a non-string `source`, and inside a prompt module. A failing command is not an error: its status is returned and set as `$?`. Counts against the 500-deep nesting limit `eval` and `.` share. | available |
-| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260, `5` since #261, `6` since #262, `7` since #277) |
+| `lesh.version` | `{ lesh = string, luajit = string, api = integer }` | config | none | available (`api = 2` since #276, `3` since #259, `4` since #260, `5` since #261, `6` since #262, `7` and `8` since #277) |
 | `lesh.run` | `lesh.run(argv[, opts]) -> result` or `nil, err` | config waits; from a key binding it suspends the binding and the line stays live | raises for a non-list `argv`, an empty one, a non-string element, or an option of the wrong type; an unknown option warns with did-you-mean. `nil, err` only when the program could not start. A non-zero exit is a result with `ok = false`. | available |
 | `lesh.lazy` | `lesh.lazy{ module = name, keys = {...}, commands = {...}, events = {...} }` | config; each trigger costs what one binding, builtin or hook of its kind costs until it fires | raises on a bad spec (no trigger, a bad key, an unknown event with did-you-mean, a core builtin's name as a command), or when called after config time; an unknown field warns | available |
-| `lesh.reload` | `lesh.reload() -> true` or `nil, err` | config | `nil, err` when the new config failed; the previous config stays in force. Raises when called while a config is loading. | #277, not built: its staging rules are open questions on the ticket |
+| `lesh.reload` | `lesh.reload() -> true` or `nil, err` | config | `nil, err` (`"init.lua:12: msg"`) when the file raised or is missing; every table is then as it was before the reload. Raises while a config is loading, in a prompt module and in a reactor. | available |
 
 **`lesh.lazy`** waits for the module's first trigger, then `require`s it as
 config code, so `lesh.lazy` and the other config-time calls work inside it.
@@ -63,6 +63,39 @@ the module is not lost:
 
 One load settles every trigger of the spec, whichever fired. A module that
 raises is reported once, and its keys and commands fall back the same way.
+
+**`lesh.reload`** runs init.lua again in the same Lua state, as Neovim
+re-sources its config. Every write the file makes through `lesh.*` is
+journalled first, and the reload commits only if the file runs to its end. If
+it raises, each write is undone and every table is as it was: options,
+variables and the environment (export flags included), aliases, the theme,
+keymaps and bindings, actions, hooks, builtins, prompt modules and surfaces,
+reactors, timers and `lesh.lazy` specs.
+
+- **It overlays.** A commit applies the new file's writes on top of what is
+  there. Something the old config set and the new one does not stays until a
+  restart.
+- **`require` is cached.** A module the config already required is not run
+  again, so an edit to it takes effect only if the config clears it first:
+  `package.loaded["mine"] = nil` before `require("mine")`. Globals and module
+  state also carry over.
+- **What is matched across loads**, so that a reload does not double it: a
+  hook from the same event and file:line replaces the old one (hooks one line
+  subscribes in a loop are all kept); a reactor, an action or a key binding
+  replaces by its name or key; a function bound to a key keeps its
+  `lua_key_<n>` action; and the timers the previous load started outside any
+  task are stopped, since the new file starts the ones it wants. A failed
+  reload leaves those timers running. A `lesh.lazy` spec for a module an
+  earlier load already declared is skipped: the first spec stands until a
+  restart.
+- **What is not rolled back.** `lesh.cmd` runs live, as at startup, and its
+  effects stay when a later line raises: a variable it set, an alias it
+  defined, a directory it changed to. `lesh.run` and `lesh.job` reach outside
+  the process and are not undone either; jobs started at config time belong to
+  the session (#261).
+- **When it applies.** From `leshper lua reload` the settings that take effect
+  at a command boundary (`vi`, `highlight`, `autosuggest`) apply when the
+  command ends. From a key binding they apply at the next command.
 
 `lesh.cmd` runs its text through the shell parser. To set many aliases or
 options, the table forms below cost one crossing; `lesh.cmd` costs a parse per
@@ -681,6 +714,7 @@ into the entry that keeps it. Interpreted, as every chunk lesh loads is, this me
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
 | `leshper lua check` | `leshper lua check [file]` | runs once | Prints counts and warnings, applies nothing, runs no `lesh.cmd`. Exit 0 when clean, 1 with warnings, 2 on an error. | available |
+| `leshper lua reload` | `leshper lua reload` | runs once | `lesh.reload()` from the shell. Prints nothing on success; warnings and the error go to stderr as at startup. Exit 0 reloaded, 1 reloaded with warnings, 2 not reloaded: the file raised (nothing it wrote stays), there is no init.lua, a config is loading, or the shell has no session config (a script, `lesh -c`). | available |
 
 `leshper lua check` runs init.lua (or `file`) for real, against a scratch shell,
 editor and prompt engine built the way a new interactive shell builds them, and

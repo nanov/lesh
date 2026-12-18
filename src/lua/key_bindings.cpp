@@ -5,6 +5,7 @@
 #include "lua/reactors.h"
 
 #include "leshper/abi.h"
+#include "lua/reload.h"
 #include "runtime/shell_state.h"
 
 extern "C" {
@@ -330,6 +331,11 @@ std::int32_t key_bindings::register_action(lua_State* L, std::string_view name, 
 	record.label.assign(label.empty() ? name : label);
 	record.file.assign(file);
 	record.line = line;
+	// A RELOAD (#277) puts back what the name ran before, and retires this
+	// record: kept, since a key may be mid-dispatch through it, but nameless,
+	// so `action_origin` finds the one that is registered again.
+	if (_journal != nullptr)
+		remember_action(*_journal, _registry, record.name);
 	const std::int32_t rc = lesh_action_register(_registry, record.name.c_str(), &run_action, &record);
 	if (rc != LESH_OK) {
 		_actions.pop_back();
@@ -337,6 +343,12 @@ std::int32_t key_bindings::register_action(lua_State* L, std::string_view name, 
 	}
 	lua_pushvalue(L, fn_index);
 	record.fn_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	if (_journal != nullptr)
+		_journal->undo([this, at = &record] {
+			at->name.clear();
+			luaL_unref(_L, LUA_REGISTRYINDEX, at->fn_ref);
+			at->fn_ref = LUA_NOREF;
+		});
 	return LESH_OK;
 }
 
@@ -349,6 +361,23 @@ bool key_bindings::action_origin(std::string_view name, std::string_view& file,
 			return true;
 		}
 	return false;
+}
+
+std::string_view key_bindings::prior_function_action(std::string_view file, std::uint32_t line,
+                                                     std::string_view label) const {
+	const std::size_t mark = _reload_action_mark < _actions.size() ? _reload_action_mark : _actions.size();
+	for (std::size_t i = mark; i-- > 0;) {
+		const action_record& was = *_actions[i];
+		if (!was.name.starts_with("lua_key_") || was.line != line || was.file != file
+		    || was.label != label)
+			continue;
+		bool taken = false;
+		for (std::size_t k = mark; k < _actions.size() && !taken; ++k)
+			taken = _actions[k]->name == was.name;
+		if (!taken)
+			return was.name;
+	}
+	return {};
 }
 
 bool key_bindings::ensure_resume() {

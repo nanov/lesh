@@ -24,6 +24,7 @@
 
 #include "lua/locations.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -76,6 +77,19 @@ public:
 	// Runs a file through the cache, under `chunkname`. False on any error,
 	// which has been reported and is kept in `last_error`.
 	bool run_file(const std::string& path, std::string_view chunkname);
+
+	// RELOAD (#277, reload.h): runs `<config>/init.lua` again in this state,
+	// journalling every write, and commits only when the file runs to its end.
+	// 0 reloaded, 1 reloaded and the file warned, 2 not reloaded - the file
+	// raised (every table is as it was), there is none, or a config is loading
+	// now - with `error` saying why (`init.lua:12: ...` for a raise). `report`
+	// prints that error as the startup load would; `lesh.reload` returns it
+	// instead.
+	int reload(std::string& error, bool report);
+
+	// The config load that last ran to completion: 1 after init.lua at
+	// startup, one more per successful reload, 0 before any.
+	[[nodiscard]] std::uint32_t config_generation() const noexcept { return _generation; }
 
 	// Runs source text, never cached. For tests and, later, for `lua -e`-shaped
 	// entries.
@@ -144,6 +158,7 @@ private:
 	std::unique_ptr<reactors> _reactors;
 	std::unique_ptr<lazy> _lazy;
 	check_counts* _check = nullptr;
+	std::uint32_t _generation = 0;
 	std::string _last_error;
 	bool _report = true;
 };

@@ -25,6 +25,9 @@
 namespace lesh::runtime {
 class shell_state;
 }
+namespace lesh::lua {
+class runtime;
+}
 namespace lesh::ui::prompt {
 class engine;
 }
@@ -47,6 +50,24 @@ private:
 	const runtime::shell_state& _live;
 	lua::locations _where;
 	prompt_installer _install;
+};
+
+// `leshper lua reload` (#277): an interactive session's console. It hands a
+// check to the console it replaces and a reload to the session's own Lua
+// runtime, and puts that console back when it goes - which the session makes
+// happen before the runtime goes.
+class lua_reload_console final : public runtime::lua_console {
+public:
+	lua_reload_console(runtime::shell_state& state, lua::runtime& live) noexcept;
+	~lua_reload_console() override;
+
+	int check(std::string_view file, std::string& out) override;
+	int reload() override;
+
+private:
+	runtime::shell_state& _state;
+	runtime::lua_console* _inner;
+	lua::runtime& _live;
 };
 
 } // namespace lesh::ui

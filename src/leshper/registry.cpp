@@ -632,6 +632,34 @@ int32_t lesh_action_exists(lesh_registry* registry, const char* name, int32_t* o
 	return LESH_OK;
 }
 
+int32_t lesh_action_lookup(lesh_registry* registry, const char* name, lesh_action_fn* fn_out,
+                           void** userdata_out) {
+	if (registry == nullptr || name == nullptr || fn_out == nullptr || userdata_out == nullptr)
+		return LESH_ERR_INVAL;
+	const auto found = registry->actions.find(std::string_view{name});
+	if (found == registry->actions.end())
+		return LESH_ERR_NOTFOUND;
+	*fn_out = found->second.fn;
+	*userdata_out = found->second.userdata;
+	return LESH_OK;
+}
+
+int32_t lesh_action_unregister(lesh_registry* registry, const char* name) {
+	if (registry == nullptr || name == nullptr)
+		return LESH_ERR_INVAL;
+	const std::string_view given{name};
+	if (!given.empty() && given[0] == '.')
+		return LESH_ERR_REFUSED;
+	const auto found = registry->actions.find(given);
+	if (found == registry->actions.end())
+		return LESH_ERR_NOTFOUND;
+	registry->actions.erase(found);
+	if (const auto original = registry->actions.find("." + std::string{given});
+	    original != registry->actions.end())
+		registry->actions.erase(original);
+	return LESH_OK;
+}
+
 int32_t lesh_action_invoke(lesh_editor* editor, const char* name,
                            const lesh_invocation* invocation) {
 	LESH_EDITOR_HANDLE(editor);
@@ -684,6 +712,20 @@ int32_t lesh_reactor_unregister(lesh_registry* registry, const char* name) {
 		return LESH_ERR_NOTFOUND;
 	registry->reactors.erase(found);
 	++registry->reactors_generation;
+	return LESH_OK;
+}
+
+int32_t lesh_reactor_lookup(lesh_registry* registry, const char* name, lesh_reactor_fn* fn_out,
+                            void** userdata_out, uint32_t* event_mask_out) {
+	if (registry == nullptr || name == nullptr || fn_out == nullptr || userdata_out == nullptr
+	    || event_mask_out == nullptr)
+		return LESH_ERR_INVAL;
+	const auto found = registry->reactors.find(std::string_view{name});
+	if (found == registry->reactors.end())
+		return LESH_ERR_NOTFOUND;
+	*fn_out = found->second.fn;
+	*userdata_out = found->second.userdata;
+	*event_mask_out = found->second.event_mask;
 	return LESH_OK;
 }
 

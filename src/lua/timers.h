@@ -58,6 +58,12 @@ public:
 
 	[[nodiscard]] std::size_t live() const noexcept { return _live; }
 
+	// A SUCCESSFUL RELOAD (#277) stops the timers an earlier config load
+	// started outside any task - the new file starts the ones it wants - and
+	// leaves the rest: a timer a task, a hook or a key started, and the ones
+	// the load tagged `keep` started. Answers how many it stopped.
+	std::size_t stop_config_timers(std::uint32_t keep);
+
 	struct record;
 
 private:

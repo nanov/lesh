@@ -162,6 +162,20 @@ int32_t lesh_action_register(lesh_registry* registry,
 /* True (1) when an action of that name is registered. */
 int32_t lesh_action_exists(lesh_registry* registry, const char* name, int32_t* out);
 
+/* What `name` is registered to (#277's reload): its function and userdata,
+ * copied out. LESH_ERR_NOTFOUND when nothing is. For a binder that replaces a
+ * registration and may have to put it back - `lesh_action_register` with the
+ * two values restores it exactly, its `.name` original untouched. */
+int32_t lesh_action_lookup(lesh_registry* registry, const char* name, lesh_action_fn* fn_out,
+                           void** userdata_out);
+
+/* Removes `name` AND the `.name` original its first registration minted
+ * (#277's reload): the undo of a registration that was the name's first, and
+ * nothing else should call it, since the original is otherwise for ever. A
+ * key still bound to the name dispatches to nothing. LESH_ERR_NOTFOUND when
+ * nothing is registered; LESH_ERR_REFUSED for a dot name. */
+int32_t lesh_action_unregister(lesh_registry* registry, const char* name);
+
 /* Invokes another action from inside one (F-15).
  *
  * The invoked action shares the caller's staging area and its undo group, which
@@ -378,6 +392,12 @@ int32_t lesh_reactor_exists(lesh_registry* registry, const char* name, int32_t* 
  * that nothing subscribed costs nothing. LESH_ERR_NOTFOUND when no reactor has
  * the name, having changed nothing. */
 int32_t lesh_reactor_unregister(lesh_registry* registry, const char* name);
+
+/* What reactor `name` is registered to (#277's reload): function, userdata and
+ * event mask, copied out. LESH_ERR_NOTFOUND when none is. Registering the three
+ * again restores it, as the newest registration. */
+int32_t lesh_reactor_lookup(lesh_registry* registry, const char* name, lesh_reactor_fn* fn_out,
+                            void** userdata_out, uint32_t* event_mask_out);
 
 /* --- The request token ---------------------------------------------------- */
 
@@ -1202,6 +1222,18 @@ int32_t lesh_keymap_entry(lesh_registry* registry, uint32_t keymap, size_t index
 int32_t lesh_keymap_lookup(lesh_registry* registry, uint32_t keymap, const uint32_t* keys,
                            size_t n, char* action_out, size_t action_capacity,
                            size_t* action_length_out);
+
+/* `lesh_keymap_lookup` with the binding's origin tag as well (#277's reload),
+ * which `lesh_keymap_bind_from` takes back. */
+int32_t lesh_keymap_lookup_from(lesh_registry* registry, uint32_t keymap, const uint32_t* keys,
+                                size_t n, char* action_out, size_t action_capacity,
+                                size_t* action_length_out, uint64_t* origin_out);
+
+/* Deletes keymap `keymap` (an id) and every binding in it (#277's reload: the
+ * undo of a `lesh_keymap_create`). Its id stays interned and answers NOTFOUND
+ * until a keymap of that name exists again. LESH_ERR_NOTFOUND for no such
+ * keymap. */
+int32_t lesh_keymap_delete(lesh_registry* registry, uint32_t keymap);
 
 /* Binds a batch: entry `i` binds the next `key_counts[i]` codes of `keys` in
  * keymap `keymaps[i]` to action `actions[i]`, or unbinds them when the action

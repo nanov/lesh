@@ -1118,6 +1118,9 @@ public:
 	[[nodiscard]] std::int32_t add_extension_builtin(std::string_view name, lesh_builtin_fn fn,
 	                                                 void* userdata);
 	[[nodiscard]] bool remove_extension_builtin(std::string_view name);
+	// The row `add_extension_builtin` registered under `name`, or null - a
+	// shipped row is not one (#277's reload, `lesh_builtin_lookup`).
+	[[nodiscard]] const extension_builtin* registered_builtin(std::string_view name) const noexcept;
 
 	// --- hooks (#260) ---------------------------------------------------------
 	//

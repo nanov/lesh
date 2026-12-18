@@ -193,6 +193,13 @@ int32_t lesh_builtin_register(lesh_shell* shell, const char* name, size_t name_l
  * back. LESH_ERR_NOTFOUND when the name was not registered here. */
 int32_t lesh_builtin_unregister(lesh_shell* shell, const char* name, size_t name_len);
 
+/* What `lesh_builtin_register` registered under `name` (#277's reload): its
+ * function and userdata, copied out, so a binder that replaced the row can put
+ * it back. LESH_ERR_NOTFOUND when this verb registered nothing of that name - a
+ * shipped builtin is not a registration. */
+int32_t lesh_builtin_lookup(lesh_shell* shell, const char* name, size_t name_len,
+                            lesh_builtin_fn* fn_out, void** userdata_out);
+
 /* --- diagnostics ---------------------------------------------------------- */
 
 /* Writes `lesh: <text>\n` to standard error, as one write. For a binding's

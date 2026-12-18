@@ -8,6 +8,7 @@
 #include "lua/reactors.h"
 #include "lua/lazy.h"
 #include "lua/cache.h"
+#include "lua/reload.h"
 #include "runtime/abi.h"
 #include "runtime/executor.h"
 #include "runtime/shell_state.h"
@@ -305,6 +306,7 @@ lua_State* runtime::state() {
 	_reactors = std::make_unique<reactors>(*_bindings);
 	_bindings->set_reactors(_reactors.get());
 	_callbacks->set_jobs(_jobs.get());
+	_callbacks->set_tasks(_bindings.get());
 	_bindings->set_check(_check);
 	_lazy = std::make_unique<lazy>(L, *this, *_bindings, *_callbacks);
 	install_lesh_global(L, *this);
@@ -346,8 +348,63 @@ bool runtime::run_init() {
 	struct stat st{};
 	if (file.empty() || ::stat(file.c_str(), &st) != 0)
 		return false;
+	if (state() == nullptr)
+		return true;
+	// THE FIRST LOAD (#277): what its timers belong to. ADR-0012's rule for
+	// an error stands here - what ran before it stays applied.
+	_generation = 1;
+	_bindings->set_config_load(_generation);
 	(void)run_file(file, "init.lua");
+	_bindings->set_config_load(0);
 	return true;
+}
+
+int runtime::reload(std::string& error, bool report) {
+	error.clear();
+	const auto refuse = [&](std::string why) {
+		error = std::move(why);
+		if (report) {
+			std::fprintf(stderr, "lesh: reload: %s\n", error.c_str());
+			std::fflush(stderr);
+		}
+		return 2;
+	};
+	if (_bindings != nullptr && _bindings->in_config())
+		return refuse("not while a config is loading");
+	const std::string file = _where.init_file();
+	struct stat st{};
+	if (file.empty() || ::stat(file.c_str(), &st) != 0)
+		return refuse((file.empty() ? std::string{"init.lua"} : file) + ": no such file");
+	if (state() == nullptr)
+		return refuse(_last_error);
+	journal j{_generation + 1};
+	_callbacks->begin_reload();
+	_bindings->begin_reload();
+	_bindings->set_journal(&j);
+	_bindings->set_config_load(j.generation());
+	prelude_undo_begin(_L);
+	const bool reporting = _report;
+	_report = report;
+	const bool ok = run_file(file, "init.lua");
+	_report = reporting;
+	_bindings->set_config_load(0);
+	// Detached BEFORE either half runs, so what a commit removes and what a
+	// rollback restores is not journalled again.
+	_bindings->set_journal(nullptr);
+	prelude_undo_end(_L, !ok);
+	if (!ok) {
+		j.rollback();
+		_callbacks->replace_by_origin_cancel();
+		error = _last_error;
+		return 2;
+	}
+	j.commit();
+	// THE OVERLAY'S MATCHING (reload.h): hooks by file:line, the old load's
+	// timers. Reactors and actions replaced themselves by name as they went.
+	_callbacks->replace_by_origin();
+	(void)_timers->stop_config_timers(j.generation());
+	_generation = j.generation();
+	return j.warnings != 0 ? 1 : 0;
 }
 
 bool runtime::run_file(const std::string& path, std::string_view chunkname) {

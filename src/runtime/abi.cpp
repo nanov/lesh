@@ -1,5 +1,6 @@
 #include "runtime/abi.h"
 
+#include "runtime/builtins.h"
 #include "runtime/shell_state.h"
 
 #include <cstring>
@@ -339,6 +340,20 @@ int32_t lesh_builtin_unregister(lesh_shell* shell, const char* name, size_t name
 		return LESH_ERR_INVAL;
 	return state_of(shell).remove_extension_builtin(view(name, name_len)) ? LESH_OK
 	                                                                      : LESH_ERR_NOTFOUND;
+}
+
+int32_t lesh_builtin_lookup(lesh_shell* shell, const char* name, size_t name_len,
+                            lesh_builtin_fn* fn_out, void** userdata_out) {
+	++g_crossings;
+	if (shell == nullptr || (name == nullptr && name_len != 0) || fn_out == nullptr
+	    || userdata_out == nullptr)
+		return LESH_ERR_INVAL;
+	const extension_builtin* const row = state_of(shell).registered_builtin(view(name, name_len));
+	if (row == nullptr)
+		return LESH_ERR_NOTFOUND;
+	*fn_out = row->abi_fn;
+	*userdata_out = row->userdata;
+	return LESH_OK;
 }
 
 int32_t lesh_report(lesh_shell* shell, const char* text, size_t text_len) {

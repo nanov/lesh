@@ -23,7 +23,8 @@ namespace {
 // session.cpp's, for the same reason: `lesh_lua` cannot link them.
 constexpr lua::prompt_abi kPromptVerbs{
 	&lesh_prompt_module_register, &lesh_prompt_write, &lesh_prompt_arg, &lesh_prompt_last_status,
-	&lesh_prompt_set_surfaces,
+	&lesh_prompt_set_surfaces, &lesh_prompt_save_surface, &lesh_prompt_save_module, &lesh_prompt_restore,
+	&lesh_prompt_discard,
 };
 
 // The actions an interactive session registers on top of the editor's own
@@ -87,6 +88,29 @@ int lua_check_console::check(std::string_view file, std::string& out) {
 		return 2;
 	}
 	return counts.warnings.empty() ? 0 : 1;
+}
+
+lua_reload_console::lua_reload_console(runtime::shell_state& state, lua::runtime& live) noexcept
+	: _state(state), _inner(state.lua()), _live(live) {
+	_state.set_lua_console(this);
+}
+
+lua_reload_console::~lua_reload_console() {
+	if (_state.lua() == this)
+		_state.set_lua_console(_inner);
+}
+
+int lua_reload_console::check(std::string_view file, std::string& out) {
+	if (_inner == nullptr) {
+		out += "no check in this shell\n";
+		return 2;
+	}
+	return _inner->check(file, out);
+}
+
+int lua_reload_console::reload() {
+	std::string error;
+	return _live.reload(error, true);
 }
 
 } // namespace lesh::ui

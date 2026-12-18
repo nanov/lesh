@@ -44,6 +44,8 @@ typedef struct lesh_hook_event lesh_hook_event;
 namespace lesh::lua {
 
 class jobs;
+class key_bindings;
+class journal;
 
 // The prompt verbs this binding calls, handed in by the host that links them
 // (`lesh_lua` sits below `lesh_ui`, which defines them). Null until a host with
@@ -54,6 +56,12 @@ struct prompt_abi {
 	decltype(&lesh_prompt_arg) arg;
 	decltype(&lesh_prompt_last_status) last_status;
 	decltype(&lesh_prompt_set_surfaces) set_surfaces;
+	// A reload's undo (#277). Null in a host that does not reload - every
+	// unit test that does not ask - and then a reload cannot put a prompt back.
+	decltype(&lesh_prompt_save_surface) save_surface = nullptr;
+	decltype(&lesh_prompt_save_module) save_module = nullptr;
+	decltype(&lesh_prompt_restore) restore = nullptr;
+	decltype(&lesh_prompt_discard) discard = nullptr;
 };
 
 class callbacks {
@@ -72,6 +80,18 @@ public:
 	[[nodiscard]] lesh_registry* registry() const noexcept { return _registry; }
 	// The jobs a hook or a builtin starts are scoped to its call (#261).
 	void set_jobs(jobs* owner) noexcept { _jobs = owner; }
+	// Where a reload's journal is found (#277): every add and remove here
+	// records its undo while one is attached.
+	void set_tasks(key_bindings* tasks) noexcept { _tasks = tasks; }
+
+	// A RELOAD (#277, reload.h). `begin_reload` marks the hooks that predate
+	// it: one of them removed while the reload runs is parked rather than
+	// removed, so a rollback can put it back with its id. `replace_by_origin`,
+	// on a commit, removes each hook from before the mark that has a newer
+	// one of the same event and file:line - the same line run again.
+	void begin_reload() noexcept { _reload_mark = _hooks.size(); }
+	void replace_by_origin();
+	void replace_by_origin_cancel() noexcept { _reload_mark = 0; }
 
 	// `lesh.prompt.set`'s layout block and the char slots' text (#284): reused
 	// by every set, grown only past their high-water marks.
@@ -125,6 +145,7 @@ private:
 	static std::int32_t on_render(lesh_prompt_context* context, void* record);
 
 	void report(std::string_view message);
+	[[nodiscard]] journal* reload_journal() const noexcept;
 	void report_once(bool& reported, std::uint64_t& errors, lua_State* L);
 	void push_argv(char** argv);
 
@@ -139,6 +160,8 @@ private:
 	std::uint32_t _builtin_depth = 0;
 	lesh_shell* _shell;
 	jobs* _jobs = nullptr;
+	key_bindings* _tasks = nullptr;
+	std::size_t _reload_mark = 0;
 	const prompt_abi* _prompt = nullptr;
 	lesh_registry* _registry = nullptr;
 	std::vector<std::unique_ptr<hook_record>> _hooks;
