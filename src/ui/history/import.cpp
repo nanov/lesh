@@ -177,6 +177,11 @@ bool import_atuin(store& target, const std::string& atuin_db, import_report& rep
 
 runtime::history_console::import_result import_console::import_atuin(const std::string& path) {
 	import_result out;
+	if (_state != nullptr) {
+		std::string_view chosen;
+		(void)_state->lookup(std::string_view{"LESH_HISTDIR"}, chosen);
+		_directory = store::data_directory(chosen);
+	}
 	if (!_directory) {
 		out.error = "no history directory (neither $XDG_DATA_HOME nor $HOME)";
 		return out;

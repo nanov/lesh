@@ -2437,6 +2437,28 @@ TEST(LeshperAbiRegistry, ReactorRegistrationTakesAMaskAndRejectsBitsItDoesNotKno
 	EXPECT_EQ(exists, 0);
 }
 
+// #262: `set +o highlight` and `set +o autosuggest` unregister, so a reactor
+// can leave the table, and a host caching it learns from the generation.
+TEST(LeshperAbiRegistry, AReactorCanBeUnregisteredAndRegisteredAgain) {
+	registry reg;
+	ASSERT_EQ(lesh_reactor_register(&reg, "todo_marker", LESH_EVENT_BUFFER_CHANGED,
+	                                nothing_reactor, nullptr), LESH_OK);
+	const std::uint64_t before = reg.reactors_generation;
+	EXPECT_EQ(lesh_reactor_unregister(&reg, "todo_marker"), LESH_OK);
+	EXPECT_GT(reg.reactors_generation, before) << "a caching host would keep dispatching to it";
+	int32_t exists = 1;
+	EXPECT_EQ(lesh_reactor_exists(&reg, "todo_marker", &exists), LESH_OK);
+	EXPECT_EQ(exists, 0);
+	const std::uint64_t after = reg.reactors_generation;
+	EXPECT_EQ(lesh_reactor_unregister(&reg, "todo_marker"), LESH_ERR_NOTFOUND);
+	EXPECT_EQ(reg.reactors_generation, after) << "a refused unregister changed the table";
+	EXPECT_EQ(lesh_reactor_unregister(&reg, nullptr), LESH_ERR_INVAL);
+	EXPECT_EQ(lesh_reactor_register(&reg, "todo_marker", LESH_EVENT_BUFFER_CHANGED,
+	                                nothing_reactor, nullptr), LESH_OK);
+	EXPECT_EQ(lesh_reactor_exists(&reg, "todo_marker", &exists), LESH_OK);
+	EXPECT_EQ(exists, 1);
+}
+
 // ---------------------------------------------------------------------------
 // The built-ins, through the ABI and by no other route.
 // ---------------------------------------------------------------------------

@@ -54,6 +54,11 @@ protected:
 		return text.str();
 	}
 
+	[[nodiscard]] std::string var(std::string_view name) const {
+		std::string_view value;
+		return state.lookup(name, value) ? std::string{value} : std::string{"<unset>"};
+	}
+
 	std::string capture_stderr(std::string_view src) {
 		const std::string path = scratch.file("options_stderr.txt");
 		std::remove(path.c_str());
@@ -154,6 +159,99 @@ TEST_F(OptionsTest, LeshniciIsListedAndTogglesLikeTheOthers) {
 	EXPECT_NE(capture("set +o").find("set +o leshnici\n"), std::string::npos);
 	// POSIX gives it no letter and neither does lesh, so `$-` must not grow one.
 	EXPECT_EQ(capture("set -o leshnici; echo $-").find('l'), std::string::npos);
+}
+
+// #262: the editing-mode pair. bash's and zsh's rule: each selects ONE keymap,
+// so turning one on turns the other off; turning one off leaves the other as it
+// was. Through every writer of the table, because the exclusion lives in the
+// one place they all share.
+TEST_F(OptionsTest, ViAndEmacsExcludeEachOther) {
+	EXPECT_FALSE(state.opts().vi);
+	EXPECT_FALSE(state.opts().emacs) << "a script starts with neither, as zsh -f and bash -c do";
+	EXPECT_EQ(run("set -o emacs; set -o vi"), 0);
+	EXPECT_TRUE(state.opts().vi);
+	EXPECT_FALSE(state.opts().emacs);
+	EXPECT_EQ(run("set -o emacs"), 0);
+	EXPECT_TRUE(state.opts().emacs);
+	EXPECT_FALSE(state.opts().vi);
+	EXPECT_EQ(run("set +o vi"), 0);
+	EXPECT_TRUE(state.opts().emacs) << "turning the other one off changes nothing";
+	EXPECT_EQ(run("set +o emacs"), 0);
+	EXPECT_FALSE(state.opts().emacs);
+	EXPECT_FALSE(state.opts().vi);
+
+	// The Lua door's writer (`set_option`) and the command line's
+	// (`apply_option_name`) are the same rows.
+	EXPECT_TRUE(state.set_option("vi", true, {}));
+	EXPECT_TRUE(state.set_option("emacs", true, {}));
+	EXPECT_FALSE(state.opts().vi);
+	shell_state::options o;
+	EXPECT_TRUE(shell_state::apply_option_name(o, "emacs", true));
+	EXPECT_TRUE(shell_state::apply_option_name(o, "vi", true));
+	EXPECT_FALSE(o.emacs);
+}
+
+TEST_F(OptionsTest, TheRestorableListingPutsTheEditingModeBack) {
+	const std::string saved = capture("set -o vi; set +o");
+	EXPECT_NE(saved.find("set +o emacs\n"), std::string::npos) << saved;
+	EXPECT_NE(saved.find("set -o vi\n"), std::string::npos) << saved;
+	EXPECT_EQ(run("set -o emacs"), 0);
+	EXPECT_EQ(run(saved), 0);
+	EXPECT_TRUE(state.opts().vi);
+	EXPECT_FALSE(state.opts().emacs);
+}
+
+// #262: lesh's own editor switches. On by default everywhere, so `set -o` in a
+// script says what an interactive shell would do, and they toggle like any row.
+TEST_F(OptionsTest, AutosuggestAndHighlightAreListedOnAndToggle) {
+	const std::string listing = capture("set -o");
+	EXPECT_NE(listing.find("autosuggest     on\n"), std::string::npos) << listing;
+	EXPECT_NE(listing.find("highlight       on\n"), std::string::npos) << listing;
+	EXPECT_EQ(run("set +o autosuggest +o highlight"), 0);
+	EXPECT_FALSE(state.opts().autosuggest);
+	EXPECT_FALSE(state.opts().highlight);
+	const std::string saved = capture("set +o");
+	EXPECT_NE(saved.find("set +o autosuggest\n"), std::string::npos) << saved;
+	EXPECT_NE(saved.find("set +o highlight\n"), std::string::npos) << saved;
+	EXPECT_EQ(run("set -o autosuggest"), 0);
+	EXPECT_TRUE(state.opts().autosuggest);
+}
+
+// #262: SAVEHIST and HISTSIZE take counts, and anything else is refused the
+// way a readonly write is - status 2, the variable named, the old value kept -
+// where zsh would coerce it silently. SAVEHIST is decoded into a field the
+// session reads; every write or unset of it or LESH_HISTDIR moves a generation.
+TEST_F(OptionsTest, TheHistoryCountsRefuseAnythingButACount) {
+	EXPECT_FALSE(state.save_history_set()) << "nothing is preset";
+	EXPECT_EQ(run("SAVEHIST=1000 HISTSIZE=10"), 0);
+	EXPECT_TRUE(state.save_history_set());
+	EXPECT_EQ(state.save_history(), 1000u);
+
+	for (const char* bad : {"SAVEHIST=abc", "SAVEHIST=-3", "SAVEHIST=", "SAVEHIST=+4",
+	                        "SAVEHIST=99999999999999999999999", "HISTSIZE=x",
+	                        "export SAVEHIST=1x"}) {
+		const std::string err = capture_stderr(bad);
+		EXPECT_NE(err.find("is not a non-negative integer"), std::string::npos) << bad << ": " << err;
+	}
+	EXPECT_NE(capture_stderr("SAVEHIST=abc").find("SAVEHIST: 'abc' is not a non-negative integer"),
+	          std::string::npos);
+	EXPECT_EQ(var("SAVEHIST"), "1000");
+	EXPECT_EQ(var("HISTSIZE"), "10");
+	EXPECT_EQ(state.save_history(), 1000u);
+
+	const std::uint64_t before = state.history_settings_generation();
+	EXPECT_EQ(run("unset SAVEHIST"), 0);
+	EXPECT_FALSE(state.save_history_set());
+	EXPECT_GT(state.history_settings_generation(), before);
+	const std::uint64_t unset = state.history_settings_generation();
+	EXPECT_EQ(run("LESH_HISTDIR=/tmp/h"), 0);
+	EXPECT_GT(state.history_settings_generation(), unset);
+	const std::uint64_t moved = state.history_settings_generation();
+	EXPECT_EQ(run("HISTSIZE=4 x=1"), 0);
+	EXPECT_EQ(state.history_settings_generation(), moved) << "HISTSIZE is ignored";
+	EXPECT_EQ(run("SAVEHIST=0"), 0);
+	EXPECT_TRUE(state.save_history_set());
+	EXPECT_EQ(state.save_history(), 0u);
 }
 
 TEST_F(OptionsTest, SetPlusOPrintsCommandsThatRestoreTheSettings) {

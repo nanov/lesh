@@ -470,6 +470,11 @@ struct loop_options {
 	// that touches the accept path runs both.
 	execution_mode execution = execution_mode::on_a_fiber;
 
+	// THE MODE EVERY FRESH LINE STARTS IN (#262), or empty to leave the mode as
+	// the last line left it. `set -o vi` makes it `vi_insert`, as zsh starts each
+	// line in viins; a view of a constant, so setting it allocates nothing.
+	std::string_view line_mode;
+
 	// The paste rule (#128's trap 4, fish's `read_normal_chars`): keep reading
 	// while a zero-timeout poll says the fd is still readable, so a paste is one
 	// edit and one repaint while a typed character paints now. The cap keeps a
@@ -1113,6 +1118,8 @@ private:
 	// when the cheap staleness check in `notify_reactors` says the copy is out of
 	// date; the steady state never reaches it.
 	void refresh_dispatch_table();
+	// A fresh line's mode, `loop_options::line_mode` (#262).
+	void start_line_mode();
 	// Applies one batch under the drop rule. Answers whether it was applied AND
 	// could have changed the picture (#270): an empty batch on an empty layer is
 	// neither repainted nor announced.

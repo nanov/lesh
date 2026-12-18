@@ -70,11 +70,16 @@ public:
 	// makes every import the "no history" error.
 	explicit import_console(std::optional<std::string> data_directory)
 		: _directory(std::move(data_directory)) {}
+	// The shell's own (#262): the directory is decided at each import, from
+	// `$LESH_HISTDIR` or the default, so it is the one the session's store
+	// opens in.
+	explicit import_console(const runtime::shell_state& state) : _state(&state) {}
 
 	import_result import_atuin(const std::string& path) override;
 
 private:
 	std::optional<std::string> _directory;
+	const runtime::shell_state* _state = nullptr;
 };
 
 } // namespace lesh::ui::history

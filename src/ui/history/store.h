@@ -92,10 +92,8 @@ namespace lesh::ui::history {
 enum class persist_mode : std::uint8_t {
 	// The ordinary one: this item reaches the log at `resolve_pending`.
 	disk,
-	// Remembered for this session and never written. NOTHING SELECTS THIS YET -
-	// it is the mode a future `history --memory-only`, or an `HISTCONTROL`-shaped
-	// option, sets - and it is here rather than added later because the write
-	// path has to be written once against all three or it will be written twice.
+	// Remembered for this session and never written. `SAVEHIST=0` selects it
+	// (#262); a future `HISTCONTROL`-shaped option may too.
 	memory,
 	// LEADING SPACE (fish's rule, unconditionally): retrievable until the next
 	// add, never written. The privacy rule is a rule and not a preference in
@@ -235,6 +233,12 @@ public:
 	// than resolved against the cwd: a history file that moves with `cd` is not
 	// a history file.
 	[[nodiscard]] static std::optional<std::string> default_data_directory();
+	// `$LESH_HISTDIR` when it is absolute (#262), else the default above. A
+	// relative value is ignored for `$XDG_DATA_HOME`'s reason. `$HISTFILE` is
+	// never read: it names one file in zsh's format, and lesh keeps a directory
+	// of its own files, so a HISTFILE copied from a zshrc must not point lesh
+	// at a zsh history.
+	[[nodiscard]] static std::optional<std::string> data_directory(std::string_view lesh_histdir);
 
 	// Creates `directory` (0700, parents 0755), maps `history.data`, reads
 	// `history.new.log` into memory and opens it for append.
@@ -400,13 +404,24 @@ public:
 	// every shipping call; the hook is copied into each `vacuum_request`.
 	void set_vacuum_hook(std::function<void(vacuum_step)> hook);
 
-	// TEST-ONLY (#196). The `vacuum_request::cap` this history's rewrites carry,
-	// which `vacuum.h` already documents as a knob that exists so a test can
-	// reach the edge: honestly filling `k_history_save_max` is a 256 Ki-record,
-	// ~25 MB rewrite - a benchmark, not a unit test - and the eviction path is
-	// the one part of the merge that only runs there. Defaults to the ADR's
-	// constant and no shipping call passes anything.
+	// The `vacuum_request::cap` this history's rewrites carry. #196 added it so
+	// a test can reach the edge: honestly filling `k_history_save_max` is a
+	// 256 Ki-record, ~25 MB rewrite - a benchmark, not a unit test - and the
+	// eviction path is the one part of the merge that only runs there. Defaults
+	// to the ADR's constant.
 	void set_vacuum_cap(std::size_t cap) noexcept { _vacuum_cap = cap; }
+
+	// `SAVEHIST` (#262), which is zsh's "lines saved in the history file": the
+	// vacuum's cap, and at ZERO NOTHING REACHES THE DISK - every later command
+	// is recorded `memory` (remembered this session, never appended), so the
+	// log stops growing as well as the blob. `reset_save_limit` is SAVEHIST
+	// unset: lesh's default, `k_history_save_max`, rather than zsh's 0.
+	void set_save_limit(std::size_t cap) noexcept {
+		_vacuum_cap = cap;
+		_memory_only = cap == 0;
+	}
+	void reset_save_limit() noexcept { set_save_limit(k_history_save_max); }
+	[[nodiscard]] bool memory_only() const noexcept { return _memory_only; }
 
 	// --- The read seam (#125's `history_source`) -----------------------------
 
@@ -649,6 +664,8 @@ private:
 	// Test-only, and `k_history_save_max` in every shipping build - see
 	// `set_vacuum_cap`.
 	std::size_t _vacuum_cap = k_history_save_max;
+	// `SAVEHIST=0` (#262): `add` records `memory` instead of `disk`.
+	bool _memory_only = false;
 
 	// --- The one thing a walk and a mutation share ---------------------------
 

@@ -246,6 +246,18 @@ TEST(UiHistoryPlacement, XdgWinsAndHomeIsTheFallback) {
 	}
 }
 
+// #262: `$LESH_HISTDIR` names the directory when it is absolute; relative or
+// empty falls back to the default, for the XDG reason below. `$HISTFILE` is
+// never consulted: it names one zsh-format file, not a directory of lesh's.
+TEST(UiHistoryPlacement, LeshHistDirWinsWhenAbsolute) {
+	const scoped_env xdg{"XDG_DATA_HOME", nullptr};
+	const scoped_env home{"HOME", "/home/somebody"};
+	const scoped_env histfile{"HISTFILE", "/home/somebody/.zsh_history"};
+	EXPECT_EQ(store::data_directory("/elsewhere/hist"), "/elsewhere/hist");
+	EXPECT_EQ(store::data_directory("relative/hist"), "/home/somebody/.local/share/lesh");
+	EXPECT_EQ(store::data_directory(""), "/home/somebody/.local/share/lesh");
+}
+
 TEST(UiHistoryPlacement, ARelativeXdgIsIgnoredRatherThanResolved) {
 	// The basedir spec says a relative `$XDG_DATA_HOME` must be ignored, and the
 	// shell reason is sharper than the spec's: a history file resolved against
@@ -399,6 +411,33 @@ TEST(UiHistoryRecording, ALeadingSpaceNeverReachesTheLog) {
 	          (std::vector<std::string>{"echo before", "echo after"}));
 	// And nothing failed to write: an ephemeral item is not an unwritten one.
 	EXPECT_EQ(storage.unwritable_items(), 0u);
+}
+
+// #262: `SAVEHIST=0` is zsh's "save nothing", and in a two-tier history that
+// means the log too - every command after it is remembered and never written.
+// Unset (`reset_save_limit`) is lesh's default again, and the disk comes back.
+TEST(UiHistoryRecording, SaveHistZeroKeepsEveryCommandOffTheDisk) {
+	const lesh::testing::temp_path scratch;
+	store storage;
+	ASSERT_FALSE(open_quietly(storage, scratch.dir()).directory_unusable);
+
+	run_command(storage, "echo before");
+	storage.set_save_limit(0);
+	EXPECT_TRUE(storage.memory_only());
+	run_command(storage, "echo private");
+	EXPECT_TRUE(storage.save());
+	EXPECT_EQ(log_commands(scratch.file("history.new.log")),
+	          (std::vector<std::string>{"echo before"}));
+	// Still this session's history, and not an unwritten item.
+	EXPECT_EQ(walk(storage), (std::vector<std::string>{"echo private", "echo before"}));
+	EXPECT_EQ(storage.unwritable_items(), 0u);
+
+	storage.reset_save_limit();
+	EXPECT_FALSE(storage.memory_only());
+	run_command(storage, "echo after");
+	EXPECT_TRUE(storage.save());
+	EXPECT_EQ(log_commands(scratch.file("history.new.log")),
+	          (std::vector<std::string>{"echo before", "echo after"}));
 }
 
 TEST(UiHistoryRecording, ATabIndentedCommandIsOrdinaryHistory) {

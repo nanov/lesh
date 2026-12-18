@@ -185,7 +185,8 @@ struct vacuum_request {
 
 	// --- The two knobs, which exist so the tests can reach the edges ---------
 	//
-	// Both default to the ADR's constants and no shipping call passes either.
+	// Both default to the ADR's constants. `cap` is also `$SAVEHIST` since #262
+	// (`store::set_save_limit`); no shipping call passes `max_tries`.
 	// They are parameters rather than `#define`s because the behaviour at the
 	// cap and the behaviour after the last retry are the two things this file
 	// most needs tested, and reaching them at the real values costs a 256 Ki

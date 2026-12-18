@@ -331,6 +331,12 @@ std::optional<std::string> store::default_data_directory() {
 	return std::nullopt;
 }
 
+std::optional<std::string> store::data_directory(std::string_view lesh_histdir) {
+	if (!lesh_histdir.empty() && lesh_histdir.front() == '/')
+		return std::string{lesh_histdir};
+	return default_data_directory();
+}
+
 open_report store::open(const std::string& directory) {
 	open_report out;
 
@@ -670,8 +676,10 @@ add_status store::add(std::string_view cmd, std::string_view cwd, bool pending) 
 	// fish's rule, unconditionally, and it is a LITERAL SPACE - not any
 	// whitespace. A tab-indented command line is history; the space is the
 	// gesture users have been taught means "do not remember this".
-	const persist_mode mode =
-		cmd.front() == ' ' ? persist_mode::ephemeral : persist_mode::disk;
+	// `SAVEHIST=0` (#262) picks `memory` for the rest: remembered, never written.
+	const persist_mode mode = cmd.front() == ' ' ? persist_mode::ephemeral
+	                          : _memory_only     ? persist_mode::memory
+	                                             : persist_mode::disk;
 
 	// ADJACENT DUPLICATE (fish `history_item_t::merge`): same text, same persist
 	// mode, so the item already at the back takes the newer timestamp instead of

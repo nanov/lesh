@@ -1026,7 +1026,7 @@ set -o pipefail; exit 1 | exit 2 | exit 0; echo "b $?"; exit 3 | exit 0 | exit 0
 b 2
 c 3
 
---- set -o lists only the options the shell has [divergence: dash also lists interactive, stdin, emacs and debug, which POSIX does not name and lesh does not have; lesh lists leshnici and zsh (#283), which no other shell has]
+--- set -o lists only the options the shell has [divergence: dash also lists interactive, stdin, emacs and debug, which POSIX does not name and lesh does not have; lesh lists leshnici and zsh (#283), and autosuggest, emacs, highlight and vi (#262), which POSIX does not name]
 set -o
 === expect
 Current option settings
@@ -1040,6 +1040,9 @@ noexec          off
 nounset         off
 verbose         off
 xtrace          off
+autosuggest     on
+emacs           off
+highlight       on
 ignoreeof       off
 leshnici        off
 nolog           off

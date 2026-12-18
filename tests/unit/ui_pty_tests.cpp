@@ -5345,3 +5345,167 @@ TEST(UiPtyExecution, ATypedLuaPromptIsThePromptInBothModes) {
 			<< mode_name(execution) << ": saw: " << shell.seen();
 	}
 }
+
+// --- The editor's settings (#262) -------------------------------------------
+//
+// `set -o vi`, `emacs`, `autosuggest` and `highlight` are rows of the option
+// table; the session brings the editor in line at every command boundary. These
+// drive both doors on a real terminal: the rc's `set` and init.lua's `lesh.opt`.
+
+// The suggestion's default colour (`theme.h`): palette slot 8.
+constexpr std::string_view kSuggestion = "38;5;8";
+
+TEST(UiPty, SetOViSwitchesTheKeymapAndSetOEmacsSwitchesItBack) {
+	const scratch_home home{std::string{kRc} + "set -o vi\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+
+	// Escape to command mode, `0` to the start, `x` deletes the X: only vi
+	// turns this line into one that prints 42.
+	shell.type("Xecho $((6*7))");
+	std::this_thread::sleep_for(std::chrono::milliseconds{150});
+	shell.type("\x1b");
+	std::this_thread::sleep_for(std::chrono::milliseconds{300});
+	shell.type("0x\r");
+	ASSERT_TRUE(shell.wait_for("42")) << "vi did not edit the line; saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
+
+	// Accepted from command mode, and the next line still starts in insert.
+	shell.type("echo $((6*8))\r");
+	ASSERT_TRUE(shell.wait_for("48")) << "the fresh line was not in insert; saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << "saw: " << shell.seen();
+
+	// Back to emacs: Ctrl-A goes to the start of the line.
+	shell.type("set -o emacs\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << "saw: " << shell.seen();
+	shell.type("cho $((6*9))\x01" "e\r");
+	EXPECT_TRUE(shell.wait_for("54")) << "emacs did not come back; saw: " << shell.seen();
+}
+
+TEST(UiPty, LeshOptViFromInitLuaSelectsVi) {
+	const scratch_home home{std::string{kRc}};
+	home.write_config("init.lua", "lesh.opt.vi = true\n");
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("Xecho $((6*7))");
+	std::this_thread::sleep_for(std::chrono::milliseconds{150});
+	shell.type("\x1b");
+	std::this_thread::sleep_for(std::chrono::milliseconds{300});
+	shell.type("0x\r");
+	EXPECT_TRUE(shell.wait_for("42")) << "lesh.opt.vi did not select vi; saw: " << shell.seen();
+}
+
+TEST(UiPty, HighlightOffPaintsNothingAndOnPaintsAgain) {
+	const scratch_home home{std::string{kRc} + "set +o highlight\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+
+	shell.type("exit");
+	EXPECT_FALSE(shell.wait_for(kRunnable, 1, std::chrono::milliseconds{600}))
+		<< "painted with highlight off; saw: " << shell.seen();
+	shell.type("\x03");
+	ASSERT_TRUE(shell.wait_for("^C"));
+
+	shell.type("set -o highlight\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << "saw: " << shell.seen();
+	shell.type("bind");
+	EXPECT_TRUE(shell.wait_for(kRunnable)) << "highlight did not come back; saw: " << shell.seen();
+}
+
+TEST(UiPty, AutosuggestOffFromInitLuaShowsNoGhostAndOnShowsItAgain) {
+	const scratch_home home{std::string{kRc}};
+	home.write_config("init.lua", "lesh.opt.autosuggest = false\n");
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+
+	shell.type("echo $((6*7))\r");
+	ASSERT_TRUE(shell.wait_for("42")) << "saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
+	const std::size_t ghosts = shell.count_of(kSuggestion);
+	shell.type("echo $((6*");
+	EXPECT_FALSE(shell.wait_for(kSuggestion, ghosts + 1, std::chrono::milliseconds{600}))
+		<< "a suggestion showed with autosuggest off; saw: " << shell.seen();
+	shell.type("\x03");
+	ASSERT_TRUE(shell.wait_for("^C"));
+
+	shell.type("set -o autosuggest\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << "saw: " << shell.seen();
+	shell.type("echo $((6*");
+	EXPECT_TRUE(shell.wait_for(kSuggestion, ghosts + 1))
+		<< "autosuggest did not come back; saw: " << shell.seen();
+}
+
+// --- The history's settings (#262) -------------------------------------------
+//
+// The store opens after init.lua and the rc, so either can say where it lives
+// (`$LESH_HISTDIR`) and how much reaches the disk (`$SAVEHIST`).
+
+namespace {
+
+// Every command a fresh store over `dir` reads back, newest first.
+std::vector<std::string> history_in(const std::string& dir) {
+	lesh::ui::history::store storage;
+	std::vector<std::string> entries;
+	if (storage.open(dir).directory_unusable)
+		return entries;
+	storage.for_each_newest_first([&](std::string_view entry) {
+		entries.emplace_back(entry);
+		return true;
+	});
+	return entries;
+}
+
+} // namespace
+
+TEST(UiPty, LeshHistDirFromTheRcIsWhereTheHistoryGoesAndAChangeRetargetsIt) {
+	const lesh::testing::temp_path elsewhere;
+	const std::string first = elsewhere.file("first");
+	const std::string second = elsewhere.file("second");
+	const scratch_home home{std::string{kRc} + "LESH_HISTDIR=" + first + "\n"};
+	{
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt));
+		shell.type("echo $((20+1))\r");
+		ASSERT_TRUE(shell.wait_for("21"));
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+		shell.type("LESH_HISTDIR=" + second + "\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3));
+		shell.type("echo $((20+2))\r");
+		ASSERT_TRUE(shell.wait_for("22"));
+		ASSERT_TRUE(shell.wait_for(kPrompt, 4));
+		shell.type("\x04");
+		EXPECT_TRUE(shell.reap().has_value()) << "Ctrl-D did not end the session";
+	}
+	const std::vector<std::string> in_first = history_in(first);
+	const std::vector<std::string> in_second = history_in(second);
+	EXPECT_NE(std::find(in_first.begin(), in_first.end(), "echo $((20+1))"), in_first.end());
+	EXPECT_EQ(std::find(in_first.begin(), in_first.end(), "echo $((20+2))"), in_first.end())
+		<< "a command after the change went to the old directory";
+	EXPECT_NE(std::find(in_second.begin(), in_second.end(), "echo $((20+2))"), in_second.end());
+	EXPECT_TRUE(history_in(home.history_dir()).empty()) << "the default directory was written";
+}
+
+TEST(UiPty, SaveHistZeroFromInitLuaKeepsTheHistoryOffTheDiskButInTheSession) {
+	const scratch_home home{std::string{kRc}};
+	home.write_config("init.lua", "lesh.var.SAVEHIST = 0\n");
+	{
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kPrompt));
+		shell.type("echo $((30+1))\r");
+		ASSERT_TRUE(shell.wait_for("31"));
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+		// Up recalls it: remembered for the session.
+		shell.type("\x1b[A\r");
+		ASSERT_TRUE(shell.wait_for("31", 2)) << "saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 3));
+		shell.type("\x04");
+		EXPECT_TRUE(shell.reap().has_value()) << "Ctrl-D did not end the session";
+	}
+	EXPECT_TRUE(history_in(home.history_dir()).empty()) << "SAVEHIST=0 still wrote the disk";
+}

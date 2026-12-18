@@ -573,6 +573,27 @@ public:
 	static constexpr int kDefaultFunctionNest = 500;
 	[[nodiscard]] int function_nest_limit() const noexcept { return _function_nest_limit; }
 
+	// --- the history settings (#262) ---------------------------------------------
+	//
+	// `SAVEHIST` and `HISTSIZE` are COUNTS, and an assignment that is not one is
+	// REFUSED - `SAVEHIST=abc` and `SAVEHIST=-3` report the variable and the
+	// value, set nothing and keep the old value, as a readonly write does. zsh
+	// coerces both silently (`abc` reads back as 0 or 1); lesh refuses on
+	// purpose, because a history cap that quietly became 0 deletes history.
+	// HISTSIZE is validated and otherwise ignored: lesh has no in-memory list
+	// for it to size.
+	//
+	// SAVEHIST's value is kept here, decoded at the write, so the session's
+	// command boundary reads a field and not the variable table. Unset means
+	// lesh's default (no value here), not zsh's 0.
+	[[nodiscard]] bool save_history_set() const noexcept { return _save_history_set; }
+	[[nodiscard]] std::uint64_t save_history() const noexcept { return _save_history; }
+	// Bumped by every write or unset of SAVEHIST or LESH_HISTDIR, so the session
+	// tells "nothing changed" with one integer compare.
+	[[nodiscard]] std::uint64_t history_settings_generation() const noexcept {
+		return _history_settings_generation;
+	}
+
 	// getopts' own write of OPTIND. The one path that does NOT clear the offset,
 	// since getopts is reporting the position it just reached rather than asking to
 	// start over. dash spells this `setvarsafe("OPTIND", s, VNOFUNC)`.
@@ -593,7 +614,7 @@ public:
 	// from reading a single byte of the yash signal suite, which invokes the testee
 	// as `sh +i +m`:
 	//   -b notify, -m monitor  job control, out of scope per ADR-0001
-	//   -o vi, -o ignoreeof    the line editor's business (Phase 4)
+	//   -o ignoreeof           the line editor's business (Phase 4)
 	//   -h hashondef           lesh always hashes (runtime/command_hash.h, #254)
 	//   -o nolog               history, which needs the line editor too
 	// Each is listed by `set -o` and reported by `$-` all the same: a shell that
@@ -614,7 +635,20 @@ public:
 		bool ignore_eof = false;      // -o ignoreeof, inert
 		bool no_log = false;          // -o nolog, inert
 		bool pipefail = false;        // -o pipefail
-		bool vi = false;              // -o vi, inert
+		// THE EDITOR'S SETTINGS (#262), read by the interactive session at every
+		// command boundary and by nothing else: a script records them and they
+		// change nothing it can see. `vi` and `emacs` are bash's and zsh's pair
+		// and exclude each other (`apply_option_name`); with both off the
+		// editor stays on emacs, as zsh's does. `emacs` defaults ON in an
+		// interactive shell, beside leshnici. `autosuggest` and `highlight` are
+		// lesh's own (no zsh or bash option exists; fish has only a variable for
+		// the first), ON by default everywhere, so a script's `set -o` says what
+		// an interactive shell would do; OFF, the session unregisters the
+		// reactor, and nothing subscribed costs nothing.
+		bool vi = false;              // -o vi
+		bool emacs = false;           // -o emacs
+		bool autosuggest = true;      // -o autosuggest
+		bool highlight = true;        // -o highlight
 		// -o leshnici (#165). NOT a POSIX option and deliberately named for the
 		// layer it gates rather than for what it does: it turns leshnici's
 		// extension builtins on. Default ON in an interactive shell and OFF in
@@ -642,7 +676,7 @@ public:
 		std::string_view name;  // empty when POSIX gives it no `-o` spelling
 		bool options::*field;
 	};
-	static constexpr size_t kOptionCount = 17;
+	static constexpr size_t kOptionCount = 20;
 	[[nodiscard]] static const std::array<option_descriptor, kOptionCount>&
 		option_table() noexcept;
 
@@ -1246,6 +1280,15 @@ private:
 	// FUNCNEST, as a number. See function_nest_limit.
 	int _function_nest_limit = kDefaultFunctionNest;
 	void note_function_nest(const std::string_view* value) noexcept;
+	bool _save_history_set = false;
+	std::uint64_t _save_history = 0;
+	std::uint64_t _history_settings_generation = 0;
+	// The history variables' hooks (#262). `refuse_history_value` answers
+	// whether `value` may be assigned to `name`, wording the refusal when not;
+	// `note_history_setting` records an accepted write (nullptr: an unset).
+	[[nodiscard]] static bool refuse_history_value(std::string_view name,
+	                                               std::string_view value);
+	void note_history_setting(std::string_view name, const std::string_view* value) noexcept;
 	options _options;
 	bool _interactive = false;
 	// Non-owning; see set_tty_fd. -1 in every non-interactive shell and in every
