@@ -28,7 +28,30 @@ struct timers::record : task_origin {
 	std::uint64_t pending_missed = 0;
 	// The config load that started it outside a task (#277), or 0.
 	std::uint32_t load = 0;
+	// The id's high bits (#315), new at every start, so a handle whose timer
+	// was stopped never names the next one armed in this record. `issued` is
+	// the last one handed out: a rollback re-arming an older timer under its
+	// old generation does not hand a rolled-back one's id out again.
+	std::uint32_t generation = 0;
+	std::uint32_t issued = 0;
 };
+
+namespace {
+
+constexpr std::uint32_t kIndexBits = 8;
+static_assert(timers::kMaxTimers == std::size_t{1} << kIndexBits);
+constexpr std::uint32_t kGenerations = 1u << (32 - kIndexBits);
+
+} // namespace
+
+std::uint32_t timers::id_of(const record& r) noexcept { return (r.generation << kIndexBits) | r.index; }
+
+timers::record* timers::live_record(std::uint32_t id) const noexcept {
+	record* const r = _records[id & (kMaxTimers - 1)].get();
+	if (r == nullptr || !r->armed || r->generation != id >> kIndexBits)
+		return nullptr;
+	return r;
+}
 
 timers::timers(lua_State* L, key_bindings& tasks) noexcept : _L(L), _tasks(tasks) {}
 
@@ -73,6 +96,9 @@ std::uint32_t timers::start(lua_State* L, std::uint64_t interval_ms, int fn_inde
 		return 0;
 	}
 	r.armed = true;
+	// Never 0, so no id is 0.
+	r.issued = r.issued + 1 < kGenerations ? r.issued + 1 : 1;
+	r.generation = r.issued;
 	r.interval_ms = interval_ms;
 	r.file.assign(file);
 	r.line = line;
@@ -86,7 +112,7 @@ std::uint32_t timers::start(lua_State* L, std::uint64_t interval_ms, int fn_inde
 	// not a task it started.
 	r.load = _tasks.in_task(L) ? 0 : _tasks.config_load();
 	if (journal* const j = _tasks.reload_journal(); j != nullptr)
-		j->undo([this, id = r.index + 1] { (void)stop(id); });
+		j->undo([this, id = id_of(r)] { (void)stop(id); });
 	if (r.event_ref == LUA_NOREF) {
 		lua_createtable(L, 0, 1);
 		lua_pushinteger(L, 0);
@@ -94,13 +120,14 @@ std::uint32_t timers::start(lua_State* L, std::uint64_t interval_ms, int fn_inde
 		r.event_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 	}
 	++_live;
-	return r.index + 1;
+	return id_of(r);
 }
 
 bool timers::stop(std::uint32_t id) {
-	if (id == 0 || id > kMaxTimers || _records[id - 1] == nullptr || !_records[id - 1]->armed)
+	record* const found = live_record(id);
+	if (found == nullptr)
 		return false;
-	record& r = *_records[id - 1];
+	record& r = *found;
 	r.armed = false;
 	if (lesh_registry* const registry = _tasks.registry(); registry != nullptr && r.timer_id != 0)
 		(void)lesh_timer_stop(registry, r.timer_id);
@@ -109,7 +136,7 @@ bool timers::stop(std::uint32_t id) {
 	// rollback can arm it again as it was; a commit lets the function go.
 	if (journal* const j = _tasks.reload_journal(); j != nullptr && r.load != j->generation()) {
 		j->undo([this, at = &r, fn_ref = r.fn_ref, interval = r.interval_ms, load = r.load,
-		         file = r.file, line = r.line] {
+		         generation = r.generation, file = r.file, line = r.line] {
 			lesh_registry* const registry = _tasks.registry();
 			// The slot is free: whatever the reload started in it is stopped
 			// by now, its undo being newer than this one.
@@ -121,6 +148,8 @@ bool timers::stop(std::uint32_t id) {
 			if (at->fn_ref != LUA_NOREF)
 				luaL_unref(_L, LUA_REGISTRYINDEX, at->fn_ref);
 			at->armed = true;
+			// The same id: the handle the rollback gives back names it again.
+			at->generation = generation;
 			at->fn_ref = fn_ref;
 			at->interval_ms = interval;
 			at->load = load;
@@ -142,10 +171,22 @@ bool timers::stop(std::uint32_t id) {
 	return true;
 }
 
-std::size_t timers::stop_config_timers(std::uint32_t keep) {
+std::size_t timers::stop_config_timers(std::uint32_t keep, std::string_view chunk) {
+	// BY THE FILE THAT STARTED IT (#315): init.lua's own, since the reload ran
+	// it again; any other file's only when the new load started a timer from
+	// that file too - it ran again, or init.lua called into it again.
+	const auto restarted = [&](const record& old) {
+		if (old.file == chunk)
+			return true;
+		for (const std::unique_ptr<record>& r : _records)
+			if (r != nullptr && r->armed && r->load == keep && r->file == old.file)
+				return true;
+		return false;
+	};
 	std::size_t stopped = 0;
 	for (const std::unique_ptr<record>& r : _records)
-		if (r != nullptr && r->armed && r->load != 0 && r->load != keep && stop(r->index + 1))
+		if (r != nullptr && r->armed && r->load != 0 && r->load != keep && restarted(*r)
+		    && stop(id_of(*r)))
 			++stopped;
 	return stopped;
 }

@@ -26,6 +26,9 @@ struct callbacks::hook_record {
 	std::string file;
 	std::uint32_t line = 0;
 	std::uint64_t errors = 0;
+	// Its place in the subscription order (#315): what the marks compare, as
+	// an index would if records were never erased.
+	std::size_t seq = 0;
 	bool reported = false;
 	bool live = false;
 };
@@ -147,8 +150,10 @@ void refresh_event_table(lua_State* L, const lesh_hook_event& ev) {
 std::int32_t callbacks::add_hook(lua_State* L, std::uint32_t event, int fn_index,
                                  std::string_view file, std::uint32_t line,
                                  std::uint64_t& id_out) {
+	compact_hooks();
 	hook_record& record = *_hooks.emplace_back(std::make_unique<hook_record>());
 	record.owner = this;
+	record.seq = _next_seq++;
 	record.event = event;
 	record.file.assign(file);
 	record.line = line;
@@ -172,19 +177,34 @@ journal* callbacks::reload_journal() const noexcept {
 	return _tasks != nullptr ? _tasks->reload_journal() : nullptr;
 }
 
+void callbacks::compact_hooks() {
+	// REMOVED RECORDS ARE ERASED (#315), so a one-shot hook per prompt does not
+	// grow the table. Not while a handler runs - `on_event` and `deliver_since`
+	// hold a record or walk by index - and not while a reload's journal may
+	// still put a parked one back. The shell never calls a removed record again.
+	if (_dispatching != 0 || reload_journal() != nullptr)
+		return;
+	std::erase_if(_hooks, [](const std::unique_ptr<hook_record>& r) {
+		return !r->live && r->fn_ref == LUA_NOREF;
+	});
+}
+
 void callbacks::replace_by_origin() {
-	const std::size_t mark = _reload_mark < _hooks.size() ? _reload_mark : _hooks.size();
-	for (std::size_t i = mark; i < _hooks.size(); ++i) {
+	const std::size_t mark = _reload_mark;
+	const std::size_t count = _hooks.size();
+	for (std::size_t i = 0; i < count; ++i) {
 		const hook_record& made = *_hooks[i];
-		if (!made.live || made.file.empty())
+		if (made.seq < mark || !made.live || made.file.empty())
 			continue;
-		for (std::size_t old = 0; old < mark; ++old) {
+		for (std::size_t old = 0; old < count; ++old) {
 			const hook_record& was = *_hooks[old];
-			if (was.live && was.event == made.event && was.line == made.line && was.file == made.file)
+			if (was.seq < mark && was.live && was.event == made.event && was.line == made.line
+			    && was.file == made.file)
 				(void)remove_hook(was.id);
 		}
 	}
 	_reload_mark = 0;
+	compact_hooks();
 }
 
 std::int32_t callbacks::remove_hook(std::uint64_t id) {
@@ -197,7 +217,7 @@ std::int32_t callbacks::remove_hook(std::uint64_t id) {
 		// PARKED, NOT REMOVED (#277): a hook from before a reload, taken off
 		// by the file being reloaded. It stays subscribed and is skipped, so a
 		// rollback puts it back as it was, id and all.
-		if (j != nullptr && at < _reload_mark) {
+		if (j != nullptr && record.seq < _reload_mark) {
 			hook_record* const parked = &record;
 			j->undo([parked] { parked->live = true; });
 			j->done([this, parked] {
@@ -247,11 +267,14 @@ void callbacks::deliver_since(std::size_t mark, const lesh_hook_event& event) {
 	// By index and up to the size now: a handler subscribing another while it
 	// runs adds one this delivery does not reach, as the shell's dispatch does.
 	const std::size_t count = _hooks.size();
-	for (std::size_t i = mark; i < count; ++i) {
+	++_dispatching;
+	for (std::size_t i = 0; i < count; ++i) {
 		hook_record* const record = _hooks[i].get();
-		if (record->live && record->event == event.event)
+		if (record->seq >= mark && record->live && record->event == event.event)
 			on_event(_shell, &event, record);
 	}
+	--_dispatching;
+	compact_hooks();
 }
 
 bool callbacks::has_builtin(std::string_view name) const noexcept {
@@ -274,11 +297,15 @@ void callbacks::on_event(lesh_shell*, const lesh_hook_event* event, void* record
 	// A SCOPE FOR THE JOBS THE HANDLER STARTS (#261): they stop when it returns,
 	// unless detached.
 	const std::uint64_t outer = self._jobs != nullptr ? self._jobs->enter_scope() : 0;
+	++self._dispatching;
 	if (lua_pcall(L, 1, 0, 0) != 0)
 		self.report_once(record.reported, record.errors, L);
+	--self._dispatching;
 	if (self._jobs != nullptr)
 		self._jobs->leave_scope(outer);
 	lua_settop(L, base);
+	// `record` is not touched past here: it may be erased now.
+	self.compact_hooks();
 }
 
 std::uint64_t callbacks::hook_errors(std::uint64_t id) const noexcept {

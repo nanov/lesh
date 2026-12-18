@@ -274,12 +274,16 @@ void remember_options(journal& j, lesh_shell* shell, const batch& b, size_t n) {
 	});
 }
 
-void remember_texts(journal& j, lesh_shell* shell, const batch& b, size_t n, text_setter verb) {
+void remember_texts(journal& j, lesh_shell* shell, ::lesh::runtime::shell_state& state, const batch& b,
+                    size_t n, text_setter verb) {
 	struct was {
 		std::string name;
 		std::string value;
 		bool had = false;
 		bool exported = false;
+		// An Array (#283, #312): the verbs read it as its joined text, so it
+		// is put aside whole and put back as an Array.
+		std::optional<::lesh::runtime::shell_state::saved_value> array;
 	};
 	const bool aliases = verb == &lesh_alias_set;
 	const bool env = verb == &lesh_env_set;
@@ -287,13 +291,17 @@ void remember_texts(journal& j, lesh_shell* shell, const batch& b, size_t n, tex
 	for (size_t i = 0; i < n; ++i) {
 		was& one = saved[i];
 		one.name.assign(b.names[i], b.name_lens[i]);
+		if (!aliases && state.is_array(one.name)) {
+			one.array = state.save_value(one.name);
+			continue;
+		}
 		one.had = read_text(aliases ? &lesh_alias_get : &lesh_var_get, shell, b.names[i],
 		                    b.name_lens[i], one.value);
 		std::string ignored;
 		one.exported = !aliases && one.had
 		               && read_text(&lesh_env_get, shell, b.names[i], b.name_lens[i], ignored);
 	}
-	j.undo([shell, saved = std::move(saved), aliases, env] {
+	j.undo([shell, &state, saved = std::move(saved), aliases, env] {
 		for (const was& one : saved) {
 			const char* name = one.name.data();
 			const size_t name_len = one.name.size();
@@ -301,7 +309,11 @@ void remember_texts(journal& j, lesh_shell* shell, const batch& b, size_t n, tex
 			const size_t value_len = one.value.size();
 			const char* none = nullptr;
 			int32_t status = LESH_OK;
-			if (aliases) {
+			if (one.array) {
+				// Unset first: it drops an export `env` added.
+				(void)lesh_var_set(shell, &name, &name_len, &none, &value_len, 1, nullptr, &status);
+				state.restore_value(::lesh::runtime::shell_state::saved_value{*one.array});
+			} else if (aliases) {
 				(void)lesh_alias_set(shell, &name, &name_len, &value, &value_len, 1, nullptr, &status);
 			} else if (!one.had || !env) {
 				(void)lesh_var_set(shell, &name, &name_len, &value, &value_len, 1, nullptr, &status);
@@ -325,7 +337,9 @@ int text_batch(lua_State* L, const char* who, kind k, text_setter verb) {
 	const int anchors = lua_gettop(L);
 	const int anchored = fill(L, b, k, anchors);
 	if (journal* const j = journal_of(L); j != nullptr)
-		remember_texts(*j, shell_of(L), b, n, verb);
+		remember_texts(*j, shell_of(L),
+		               static_cast<key_bindings*>(lua_touserdata(L, lua_upvalueindex(3)))->shell(), b,
+		               n, verb);
 	lesh_origin where{};
 	const int32_t failed = verb(shell_of(L), b.names, b.name_lens, b.values, b.value_lens, n,
 	                            origin_of(L, where), b.status);

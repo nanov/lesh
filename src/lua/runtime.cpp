@@ -400,9 +400,10 @@ int runtime::reload(std::string& error, bool report) {
 	}
 	j.commit();
 	// THE OVERLAY'S MATCHING (reload.h): hooks by file:line, the old load's
-	// timers. Reactors and actions replaced themselves by name as they went.
+	// timers by file. Reactors and actions replaced themselves by name as they
+	// went.
 	_callbacks->replace_by_origin();
-	(void)_timers->stop_config_timers(j.generation());
+	(void)_timers->stop_config_timers(j.generation(), "init.lua");
 	_generation = j.generation();
 	return j.warnings != 0 ? 1 : 0;
 }

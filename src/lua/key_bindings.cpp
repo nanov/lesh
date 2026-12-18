@@ -44,6 +44,11 @@ struct key_bindings::action_record : task_origin {
 	key_bindings* owner = nullptr;
 	int fn_ref = LUA_NOREF;
 	std::string name;
+	// No name and no function: free for the next registration once no task
+	// it started is alive (#315).
+	bool retired = false;
+	// The reload that registered it, or 0 (#277's `prior_function_action`).
+	std::uint32_t registered_in = 0;
 };
 
 struct key_bindings::slot {
@@ -325,12 +330,31 @@ std::int32_t key_bindings::register_action(lua_State* L, std::string_view name, 
 		return LESH_ERR_NOTFOUND;
 	if (!ensure_resume())
 		return LESH_ERR_INVAL;
-	action_record& record = *_actions.emplace_back(std::make_unique<action_record>());
+	const std::string key{name};
+	// WHAT THE NAME RAN BEFORE, when it was one of these records (#315): it is
+	// retired once this registration holds - its function let go, the record
+	// kept for the next registration to reuse - so re-registering a name, as
+	// every reload does, grows nothing. Not the record the registry's `.name`
+	// original runs: that one is reachable for as long as the registry is.
+	action_record* replaced = registered_record(key);
+	if (replaced != nullptr && registered_record("." + key) == replaced)
+		replaced = nullptr;
+	action_record* recycled = nullptr;
+	for (const std::unique_ptr<action_record>& each : _actions)
+		if (each->retired && each->live == 0) {
+			recycled = each.get();
+			break;
+		}
+	action_record& record = recycled != nullptr ? *recycled
+	                                            : *_actions.emplace_back(std::make_unique<action_record>());
 	record.owner = this;
-	record.name.assign(name);
+	record.retired = false;
+	record.name = key;
 	record.label.assign(label.empty() ? name : label);
 	record.file.assign(file);
 	record.line = line;
+	record.warned_slow = record.reported_error = false;
+	record.registered_in = _reload_serial;
 	// A RELOAD (#277) puts back what the name ran before, and retires this
 	// record: kept, since a key may be mid-dispatch through it, but nameless,
 	// so `action_origin` finds the one that is registered again.
@@ -338,42 +362,61 @@ std::int32_t key_bindings::register_action(lua_State* L, std::string_view name, 
 		remember_action(*_journal, _registry, record.name);
 	const std::int32_t rc = lesh_action_register(_registry, record.name.c_str(), &run_action, &record);
 	if (rc != LESH_OK) {
-		_actions.pop_back();
+		retire(record);
+		if (recycled == nullptr)
+			_actions.pop_back();
 		return rc;
 	}
 	lua_pushvalue(L, fn_index);
 	record.fn_ref = luaL_ref(L, LUA_REGISTRYINDEX);
-	if (_journal != nullptr)
-		_journal->undo([this, at = &record] {
-			at->name.clear();
-			luaL_unref(_L, LUA_REGISTRYINDEX, at->fn_ref);
-			at->fn_ref = LUA_NOREF;
-		});
+	if (_journal != nullptr) {
+		_journal->undo([this, at = &record] { retire(*at); });
+		if (replaced != nullptr)
+			_journal->done([this, replaced] { retire(*replaced); });
+	} else if (replaced != nullptr) {
+		retire(*replaced);
+	}
 	return LESH_OK;
+}
+
+void key_bindings::retire(action_record& record) {
+	record.name.clear();
+	luaL_unref(_L, LUA_REGISTRYINDEX, record.fn_ref);
+	record.fn_ref = LUA_NOREF;
+	record.retired = true;
+}
+
+key_bindings::action_record* key_bindings::registered_record(const std::string& name) const {
+	lesh_action_fn fn = nullptr;
+	void* userdata = nullptr;
+	if (_registry == nullptr || lesh_action_lookup(_registry, name.c_str(), &fn, &userdata) != LESH_OK
+	    || fn != &run_action)
+		return nullptr;
+	auto* const record = static_cast<action_record*>(userdata);
+	return record->owner == this ? record : nullptr;
 }
 
 bool key_bindings::action_origin(std::string_view name, std::string_view& file,
                                  std::uint32_t& line) const {
-	for (auto it = _actions.rbegin(); it != _actions.rend(); ++it)
-		if ((*it)->name == name) {
-			file = (*it)->file;
-			line = (*it)->line;
-			return true;
-		}
-	return false;
+	const action_record* const record = registered_record(std::string{name});
+	if (record == nullptr)
+		return false;
+	file = record->file;
+	line = record->line;
+	return true;
 }
 
 std::string_view key_bindings::prior_function_action(std::string_view file, std::uint32_t line,
                                                      std::string_view label) const {
-	const std::size_t mark = _reload_action_mark < _actions.size() ? _reload_action_mark : _actions.size();
-	for (std::size_t i = mark; i-- > 0;) {
+	// Registered by an earlier load: not stamped with this reload's serial.
+	for (std::size_t i = _actions.size(); i-- > 0;) {
 		const action_record& was = *_actions[i];
-		if (!was.name.starts_with("lua_key_") || was.line != line || was.file != file
-		    || was.label != label)
+		if (was.registered_in == _reload_serial || !was.name.starts_with("lua_key_")
+		    || was.line != line || was.file != file || was.label != label)
 			continue;
 		bool taken = false;
-		for (std::size_t k = mark; k < _actions.size() && !taken; ++k)
-			taken = _actions[k]->name == was.name;
+		for (std::size_t k = 0; k < _actions.size() && !taken; ++k)
+			taken = _actions[k]->registered_in == _reload_serial && _actions[k]->name == was.name;
 		if (!taken)
 			return was.name;
 	}
@@ -564,10 +607,21 @@ std::uint64_t key_bindings::task_of(lua_State* L) const noexcept {
 	return s != nullptr ? s->serial : 0;
 }
 
+// A WAIT THAT CANNOT YIELD changes nothing (#315). Under a C function that
+// calls back into Lua - `table.sort`'s comparator, `string.gsub`'s replacement -
+// the caller's `lua_yield` would raise, and a `pcall` around it would leave the
+// slot marked as waiting while the task runs on. So the raise comes first, with
+// the slot untouched. Nothing with a destructor is live here.
+void key_bindings::raise_unless_yieldable(lua_State* L) {
+	if (lua_isyieldable(L) == 0)
+		luaL_error(L, "attempt to yield across C-call boundary");
+}
+
 bool key_bindings::sleep(lua_State* L, double ms) {
 	slot* const s = running_slot(L);
 	if (s == nullptr)
 		return false;
+	raise_unless_yieldable(L);
 	s->at = slot::phase::sleeping;
 	s->owed = slot::answer::none;
 	s->due = clock::now()
@@ -616,6 +670,7 @@ bool key_bindings::join(lua_State* L, const job_record& job, int handle_index, d
 	slot* const s = running_slot(L);
 	if (s == nullptr)
 		return false;
+	raise_unless_yieldable(L);
 	s->at = slot::phase::joining;
 	s->owed = slot::answer::job;
 	s->joined = &job;
@@ -710,6 +765,7 @@ bool key_bindings::suspend(lua_State* L, run_spec*& spec) {
 	slot* const each = running_slot(L);
 	if (each == nullptr)
 		return false;
+	raise_unless_yieldable(L);
 	each->at = slot::phase::requested;
 	each->owed = slot::answer::run;
 	each->spec.clear();

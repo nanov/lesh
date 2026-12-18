@@ -503,8 +503,9 @@ local function resolve_map(m, file, line)
 end
 
 -- A Lua function bound to a key is registered ONCE as an action; binding it
--- again reuses the id.
-local function_actions = {}
+-- again reuses the id. Weak keys (#315): a function no action holds any more -
+-- the one a reload replaced - is not kept alive by this table.
+local function_actions = setmetatable({}, { __mode = "k" })
 local next_function = 0
 
 local function resolve_action(a, label, file, line)
@@ -1466,7 +1467,19 @@ local function open_stack()
 end
 
 -- `level` counts from the caller: 2 from a constructor, 3 from a pusher.
+-- Returns only when the stack was released to this coroutine.
+local costatus = coroutine.status
 local function other_coroutine(who, level)
+	-- A DEAD OWNER HOLDS NOTHING (#315): a task that raised mid-build, whose
+	-- thread was replaced, or one that ended without a set. Its values can
+	-- never be set, so they are released as a set would, and the stack is
+	-- this coroutine's. The main thread (nil here) never dies.
+	if owner ~= nil and costatus(owner) == "dead" then
+		top, char_bytes = 0, 0
+		generation = (generation + 1) % FIELD
+		owner = running()
+		return
+	end
 	error(who .. ": a prompt value is being built in another coroutine", level + 1)
 end
 

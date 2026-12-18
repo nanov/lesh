@@ -468,11 +468,19 @@ loop; the per-binding duration warning and Ctrl-C cover it.
   duplicate-autocmd problem. So a few kinds are matched across loads
   (orchestrator, #277): a hook is replaced by one with the same event and
   file:line; actions, reactors and key bindings replace by name or key, and a
-  function bound to a key reuses the `lua_key_<n>` its statement had; the
-  timers the previous load started outside any task are stopped on a commit
-  and kept on a rollback. A `lesh.lazy` spec for a module an earlier load
-  declared is skipped, because `require` would not run the module again. Jobs
-  are left alone (#261).
+  function bound to a key reuses the `lua_key_<n>` its statement had; a
+  timer the previous load started outside any task is stopped on a commit
+  when the new load started one from the same file, and kept on a rollback.
+  init.lua always counts as started again, so its timers go even when its
+  lines moved; a module `require` cached did not run again, so its timers
+  stay (#315). A `lesh.lazy` spec for a module an earlier load declared is
+  skipped, because `require` would not run the module again. A lazy module
+  that a trigger loads during a reload that then fails is rolled back with
+  it: the spec waits again, every placeholder is armed again, and
+  `package.loaded` forgets the module (#312). A rollback puts an Array back
+  as an Array and a reactor back at its old registration priority, through
+  `lesh_reactor_priority` and `lesh_reactor_restore` (#312). Jobs are left
+  alone (#261).
 - **Provenance.** Every binding, action, hook and timer records the file:line
   that created it. `lesh.keymap.list()`, `lesh.action.list()` and
   `lesh.hooks.list()` return it.
