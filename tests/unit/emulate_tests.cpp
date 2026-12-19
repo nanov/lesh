@@ -50,19 +50,22 @@ TEST(EmulationTable, TheMasksAreZshs) {
 }
 
 // The two lesh columns (#329): lesh is zsh on every row, bash is sh but for
-// three rows, and lesh's own rows carry all six columns.
+// four rows (#347 added ignoreclosebraces), and lesh's own rows carry all six columns.
 TEST(EmulationTable, TheLeshColumnsAreDerived) {
 	for (size_t row = 0; row < zsh_opt::kRowCount; ++row) {
 		const zsh_option& o = zsh_opt::at(row);
 		EXPECT_EQ(o.on_in(emulation::lesh), o.on_in(emulation::zsh)) << o.name;
 		if (row < zsh_opt::kTable.size() && o.name != "banghist" && o.name != "bashrematch" &&
-		    o.name != "ignorebraces")
+		    o.name != "ignorebraces" && o.name != "ignoreclosebraces")
 			EXPECT_EQ(o.on_in(emulation::bash), o.on_in(emulation::sh)) << o.name;
 	}
 	EXPECT_TRUE(zsh_opt::kTable[row_of("bashrematch")].on_in(emulation::bash));
 	EXPECT_TRUE(zsh_opt::kTable[row_of("banghist")].on_in(emulation::bash));
 	EXPECT_TRUE(zsh_opt::kTable[row_of("ignorebraces")].on_in(emulation::sh));
 	EXPECT_FALSE(zsh_opt::kTable[row_of("ignorebraces")].on_in(emulation::bash));
+	// bash reads a sole `}` as a word, so its column turns the other half on (#347).
+	EXPECT_TRUE(zsh_opt::kTable[row_of("ignoreclosebraces")].on_in(emulation::bash));
+	EXPECT_FALSE(zsh_opt::kTable[row_of("ignoreclosebraces")].on_in(emulation::lesh));
 	EXPECT_EQ(zsh_opt::kRowCount, zsh_opt::kTable.size() + 6);
 	EXPECT_GE(zsh_opt::row("errorabort"), static_cast<int>(zsh_opt::kTable.size()));
 }

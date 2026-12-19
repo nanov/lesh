@@ -39,6 +39,16 @@ public:
 	                                               std::string_view&) const {
 		return false;
 	}
+	// The OPTIONS the grammar reads (#347), through the same port because this
+	// is the shell's only channel into a parse. Asked once per parse; a parse
+	// without a source (completion, the highlighter) reads neither.
+	enum grammar_option : uint8_t {
+		// zsh's rule that a sole unquoted `}` closes the brace group around it
+		// wherever it stands, so `{ echo x }` needs no `;`: neither ignorebraces
+		// nor ignoreclosebraces set.
+		close_brace_ends_command = 1u << 0,
+	};
+	[[nodiscard]] virtual uint8_t grammar_options() const noexcept { return 0; }
 };
 
 // Which stack the parse runs on, and so how deep it may nest (#271 B-2).

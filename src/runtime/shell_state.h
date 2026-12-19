@@ -977,6 +977,12 @@ public:
 	}
 	[[nodiscard]] bool lookup_alias(std::string_view name, std::string_view& value) const override;
 	[[nodiscard]] bool has_global_aliases() const noexcept override { return _global_aliases != 0; }
+	[[nodiscard]] uint8_t grammar_options() const noexcept override {
+		uint8_t g = 0;
+		if (!_options.on(zsh_opt::opt::ignorebraces) && !_options.on(zsh_opt::opt::ignoreclosebraces))
+			g |= close_brace_ends_command;
+		return g;
+	}
 	[[nodiscard]] bool lookup_global_alias(std::string_view name,
 	                                       std::string_view& value) const override;
 	[[nodiscard]] bool has_aliases() const noexcept { return !_aliases.empty(); }

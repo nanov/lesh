@@ -100,6 +100,10 @@ enum class reserved {
 	// `[[` (#320). Reserved in EVERY mode, as in bash and zsh (owner,
 	// 2026-12-19); `]]` is not a reserved word, only what closes one.
 	kw_dlbracket,
+	// `function name { ... }` (#347), ksh's and zsh's and bash's. POSIX lists
+	// `function` among the words that MAY be reserved, so reserving it is
+	// within the floor; dash does not, and runs a command called `function`.
+	kw_function,
 };
 
 reserved reserved_of(std::string_view text) noexcept {
@@ -120,6 +124,7 @@ reserved reserved_of(std::string_view text) noexcept {
 	if (text == "}") return reserved::kw_rbrace;
 	if (text == "!") return reserved::kw_bang;
 if (text == "[[") return reserved::kw_dlbracket;
+	if (text == "function") return reserved::kw_function;
 	return reserved::none;
 }
 
@@ -164,6 +169,8 @@ public:
 		  _max_depth(context == parse_context::reactor ? kMaxReactorParseDepth
 		                                               : kMaxParseDepth) {
 		_global_aliases = aliases != nullptr && aliases->has_global_aliases();
+		const uint8_t grammar = aliases != nullptr ? aliases->grammar_options() : 0;
+		_close_braces = (grammar & alias_source::close_brace_ends_command) != 0;
 		fill();
 	}
 
@@ -1355,6 +1362,40 @@ private:
 		return _tree.add_node(n);
 	}
 
+	// `function name [()] body` (#347). The same function_definition node as
+	// `name() body`, its first token the keyword; an optional `()` after the
+	// name, then newlines, then any compound command. zsh's several names
+	// (`function a b { }`) are not taken: the node holds one.
+	node_index parse_function_keyword() noexcept {
+		const uint32_t first = _index;
+		const uint32_t mark = mark_scratch();
+		_plain_word_position = true;
+		accept_keyword();  // `function`
+		_plain_word_position = false;
+		parse_error defect = parse_error::none;
+		uint32_t name_token = _index;
+		if (peek().kind == token_kind::word && peek_reserved() == reserved::none)
+			name_token = advance();
+		else
+			record_missing(defect, parse_error::missing_operand);
+		if (peek().kind == token_kind::lparen) {
+			advance();
+			require(token_kind::rparen, defect);
+		}
+		skip_newlines();
+		if (defect == parse_error::none)
+			_scratch.push(parse_command_or_compound());
+
+		node n;
+		n.kind = node_kind::function_definition;
+		n.error = defect;
+		n.first_token = first;
+		n.last_token = _index > first ? _index - 1 : first;
+		n.aux = name_token;
+		commit_children(n, mark);
+		return _tree.add_node(n);
+	}
+
 	// POSIX permits redirections AFTER a compound command: `if ...; fi > file`
 	// redirects the whole construct. They are attached to the compound node so the
 	// executor applies them around it.
@@ -1423,6 +1464,7 @@ private:
 			case reserved::kw_case:   return attach_trailing_redirects(parse_case());
 			case reserved::kw_lbrace: return attach_trailing_redirects(parse_brace_group());
 			case reserved::kw_dlbracket: return attach_trailing_redirects(parse_conditional());
+			case reserved::kw_function: return parse_function_keyword();
 			default:                  return parse_command(required);
 		}
 	}
@@ -1727,6 +1769,13 @@ private:
 				_scratch.push(parse_redirect());
 				continue;
 			}
+
+			// zsh's sole `}` (#347): after the first word it closes the command, and
+			// the brace group's `}` test then takes it, as `echo x; }` would.
+			if (_close_braces && _scratch.size() > mark && t.kind == token_kind::word &&
+			    (t.flags & syntax::flag_literal) != 0 && t.length == 1 &&
+			    text_of_token(_index) == "}") [[unlikely]]
+				break;
 
 			if (t.kind == token_kind::word) {
 				// POSIX substitutes an alias for the COMMAND WORD, which is the first
@@ -2299,6 +2348,9 @@ private:
 	// The table had a global alias when this parse began (#347): only then is
 	// every word drawn looked up as one. See substitute_global.
 	bool _global_aliases = false;
+	// A sole `}` ends the simple command it stands in (#347). See
+	// alias_source::close_brace_ends_command.
+	bool _close_braces = false;
 	// The word about to be drawn stands where the grammar accepts NO reserved word,
 	// so the alias table applies to it even if it spells one. POSIX 2.4 recognises a
 	// reserved word only where one can appear, and the `for` NAME is the position
