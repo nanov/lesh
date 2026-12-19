@@ -551,6 +551,11 @@ private:
 	// Nothing until the startup files have run; after that, one integer
 	// compare when neither variable was written.
 	void apply_history_settings();
+	// Opens both stores in `_history_dir`, now.
+	void open_history();
+	// The owed first open (#356), if it is still owed: for whatever needs the
+	// history before the idle work has run.
+	void ensure_history_open();
 	// The history's directory watch, attached to the loop for the recorder's
 	// current descriptor (re-attached after each open).
 	void attach_history_watch();
@@ -584,7 +589,8 @@ private:
 	static std::int32_t prompt_tick(lesh_editor* editor, const lesh_invocation* how, void* self);
 
 	// THE IDLE WORK (#356), one step per call, on the loop's idle fiber after a
-	// prompt is on the screen: the `$PATH` warm the command boundary owed. True
+	// prompt is on the screen: the history's first open, then the `$PATH` warm
+	// the command boundary owed. True
 	// when nothing is left. Reads `$PATH` through `_knowledge`, because it runs
 	// at the prompt and not inside `execute`.
 	static bool idle_step(void* self);
@@ -730,6 +736,11 @@ private:
 	bool _history_ready = false;
 	std::uint64_t _history_applied = 0;
 	std::string _history_dir;
+	// The first open, owed to the idle work (#356); whether any open has run;
+	// whether `_history_dir` is one the user named, for the one warning.
+	bool _history_open_owed = false;
+	bool _history_opened = false;
+	bool _history_dir_named = false;
 	bool _highlighting = false;
 	bool _suggesting = false;
 	bool _vi = false;
@@ -1090,6 +1101,11 @@ void session::fill_prompt_facts() {
 
 bool session::idle_step(void* self) {
 	session& me = *static_cast<session*>(self);
+	// The history first, and alone in its step: see `apply_history_settings`.
+	if (me._history_open_owed) {
+		me.open_history();
+		return false;
+	}
 	std::string_view path;
 	if (!me._knowledge.path(path)) {
 		me._directories.cancel_warm();
@@ -1247,16 +1263,48 @@ void session::apply_history_settings() {
 	// directory's log. The visited directories move with it - one data
 	// directory holds both.
 	_history_dir = *dir;
+	_history_dir_named = !chosen.empty() && chosen.front() == '/';
+	// THE FIRST OPEN WAITS FOR THE PROMPT (#356): mapping the blob, reading the
+	// log, creating the directory and its watch are ~0.1-0.2 ms the first prompt
+	// does not need. It is the idle work's FIRST step, and that step runs in the
+	// first turn's leading slice - before the loop has read a single key - so
+	// nothing at the prompt can ask the history before it is open. A re-target
+	// later in the session opens here, inside the command that asked for it.
+	if (!_history_opened) {
+		_history_open_owed = true;
+		_loop.owe_idle_work();
+		return;
+	}
+	open_history();
+}
+
+void session::open_history() {
+	_history_open_owed = false;
+	_history_opened = true;
+	history::store& own = *_providers.own_history;
+	const std::size_t warned = own.warnings();
 	const history::open_report opened = own.open(_history_dir);
 	attach_history_watch();
 	// A directory the user NAMED that cannot be made is worth one line; the
 	// session goes on remembering its own commands. The default directory stays
 	// silent, as it was (#101).
-	if (opened.directory_unusable && !chosen.empty() && chosen.front() == '/')
+	bool wrote = own.warnings() != warned;
+	if (opened.directory_unusable && _history_dir_named) {
 		std::fprintf(stderr, "lesh: LESH_HISTDIR: %s: cannot be used; history stays in memory\n",
 		             _history_dir.c_str());
+		wrote = true;
+	}
 	if (_providers.own_directories != nullptr)
 		(void)_providers.own_directories->open(_history_dir);
+	// AND A LINE WRITTEN WHILE THE PROMPT IS UP is drawn under, not over (#98):
+	// the frame is painted again below it.
+	if (wrote && _loop.idle_fiber() != nullptr)
+		_loop.repaint_all();
+}
+
+void session::ensure_history_open() {
+	if (_history_open_owed)
+		open_history();
 }
 
 void session::note_working_directory() {
@@ -1383,6 +1431,9 @@ std::int32_t session::execute(std::string_view line) {
 	// it is for.
 	if (std::exchange(_cancelled, false))
 		_executor.interrupt_at_prompt();
+	// The idle work has opened the history by now (#356); this is the floor
+	// under that, one flag, for a caller that drives `execute` without turns.
+	ensure_history_open();
 
 	// UP/DOWN'S HELD SNAPSHOT GOES WITH THE LINE (#253): accepted or
 	// cancelled, the next Up is a new walk over the history this command is
@@ -1719,10 +1770,11 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 			refresh_prompt();
 	}
 	source_rc(rc_path);
-	// THE HISTORY OPENS NOW (#262), after init.lua and the rc, as zsh reads its
-	// history after its startup files: a `$LESH_HISTDIR` or `$SAVEHIST` either
-	// set is the one it opens with. Still before the first read, so the one
-	// warning `open` can print does not land on a live edit line (#98).
+	// THE HISTORY IS SETTLED NOW (#262), after init.lua and the rc, as zsh reads
+	// its history after its startup files: a `$LESH_HISTDIR` or `$SAVEHIST`
+	// either set is the one it opens with. The open itself is the idle work's
+	// first step since #356, which runs before the loop reads its first key; a
+	// warning it prints is drawn under by a full repaint.
 	_history_ready = true;
 	apply_history_settings();
 
@@ -1743,6 +1795,8 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 	// again.
 	if (_state.hooked(LESH_HOOK_PRECMD)
 	    || _state.has_hook_function(runtime::shell_state::hook_function::precmd)) {
+		// A hook may ask the history (`fc -l`), and it runs before the loop.
+		ensure_history_open();
 		before_prompt(_state.last_status(), 0);
 		refresh_prompt();
 	}

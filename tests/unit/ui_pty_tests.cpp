@@ -804,6 +804,28 @@ TEST(UiPty, ALeadingSpaceKeepsACommandOutOfTheHistoryFile) {
 	EXPECT_EQ(entries, (std::vector<std::string>{"echo ordinary"}));
 }
 
+TEST(UiPty, UpTypedBeforeThePromptFindsTheHistoryTheIdleOpenReads) {
+	// #356: the history's first open is idle work after the first prompt. Its
+	// step runs before the loop reads a key, so an Up typed before the shell has
+	// even started - read in the loop's first turn - already walks the history
+	// a previous session left.
+	const scratch_home home{kRc};
+	{
+		lesh::ui::history::store storage;
+		storage.set_automatic_vacuum(false);
+		ASSERT_FALSE(storage.open(home.history_dir()).directory_unusable);
+		(void)storage.add("echo from-before-$((3+4))", "/", false);
+		ASSERT_TRUE(storage.save());
+	}
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	shell.type("\x1b[A\r");
+	EXPECT_TRUE(shell.wait_for("from-before-7")) << shell.uncoloured();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+	shell.type("\x04");
+	EXPECT_TRUE(shell.reap().has_value()) << "Ctrl-D did not end the session";
+}
+
 // `fc` over the session's history (#274), end to end: the listing numbers the
 // walk Up reads, `-s` substitutes and re-runs, `-e` runs an editor and then
 // what it left, and the history keeps the commands that RAN rather than the
