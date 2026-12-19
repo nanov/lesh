@@ -389,8 +389,8 @@ private:
 		// the lexer already computed it.
 		if ((t.flags & syntax::flag_literal) != 0)
 			return reserved_of(text_of_token(_index));
-		// `[[` is never flag_literal - `[` is a pattern byte - so it is read by
-		// its text; any quoting at all makes the text something else.
+		// `[[` is flag_literal since #326 and takes the line above. Read by its
+		// text here as well, which any quoting at all makes something else.
 		if (text_of_token(_index) == "[[")
 			return reserved::kw_dlbracket;
 		// With ONE exception: a line continuation quotes nothing, so

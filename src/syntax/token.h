@@ -129,8 +129,9 @@ enum class token_error : uint8_t {
 // Hints the lexer can supply for free, because it already looked at every byte.
 enum token_flags : uint8_t {
 	flag_none = 0,
-	// The word contains none of $ ` ~ \ ' " * ? [ - so expansion and quote removal
-	// are provably no-ops and the expander can hand the bytes through untouched.
+	// The word contains none of $ ` ~ \ ' " * ? and no `[` a `]` could close - so
+	// expansion and quote removal are provably no-ops and the expander can hand
+	// the bytes through untouched. `[` and `[[` are literal (#326).
 	// Recording it here costs nothing and saves the expander a second scan of
 	// every literal word, which is most of them.
 	flag_literal = 1 << 0,
