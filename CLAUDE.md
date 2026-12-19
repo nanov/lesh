@@ -62,6 +62,15 @@ covers it; the command is `cmake --preset release && cmake --build --preset
 release -j8 && ./build/release/lesh_tests` (about 90 s). `lesh --version`
 prints the build type only.
 
+**A merge's release step also runs `python3 tools/dynamic_surface.py`** (#357)
+after building release. The release lesh links only libSystem; the script
+reads `otool -L` and `dyld_info -imports` and fails on a new dylib, on any
+library's import count going up, or on a weak-def import, against
+`tools/dynamic_surface.baseline`. The baseline only moves down: when a change
+drops imports, run it with `--update` and commit the new file. It is also a
+ctest test (`dynamic_surface`), registered in Release configurations on macOS
+only, so `ctest --preset debug` never lists it.
+
 **There is ONE shell.** `LESH_FRONTEND` and `spec_run.py --frontend` are gone with
 `src/legacy/` (#28); nothing reads the variable, and the corpus runs on one axis.
 A command remembered from an older session that still sets it is harmless, and its
