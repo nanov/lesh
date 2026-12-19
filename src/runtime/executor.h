@@ -98,7 +98,7 @@ public:
 
 class tree_walking_executor final : public executor {
 public:
-	tree_walking_executor(buffer_pool& pool, shell_state& state) noexcept
+	tree_walking_executor(tl::buffer_pool& pool, shell_state& state) noexcept
 		: _pool(pool), _state(state), _runner(*this) {}
 
 	[[nodiscard]] int run(const syntax::tree& t) override;
@@ -236,7 +236,7 @@ private:
 	// Strips every `command` prefix off the front of argv, leaving the command to
 	// run. argv is left ALONE when the prefix asked to DESCRIBE a name, because
 	// then there is nothing to run and describe_command reads the operand itself.
-	command_prefix take_command_prefix(arena_array<char*>& argv);
+	command_prefix take_command_prefix(tl::arena_array<char*>& argv);
 
 	// `command -v` and `command -V`. See the definition for why it is here and not
 	// in builtins.cpp.
@@ -302,16 +302,16 @@ private:
 	// for false and anything else for an error that ends the evaluation.
 	int run_conditional(const syntax::tree& t, syntax::node_index n);
 	int condition(const syntax::tree& t, syntax::node_index n, expander& ex,
-	              arena_array<std::string_view>& scratch);
+	              tl::arena_array<std::string_view>& scratch);
 	int condition_unary(const syntax::tree& t, const syntax::node& self, expander& ex,
-	                    arena_array<std::string_view>& scratch);
+	                    tl::arena_array<std::string_view>& scratch);
 	int condition_binary(const syntax::tree& t, const syntax::node& self, expander& ex,
-	                     arena_array<std::string_view>& scratch);
+	                     tl::arena_array<std::string_view>& scratch);
 	int condition_regex(std::string_view subject, std::string_view pattern);
 	int condition_files(syntax::cond_op op, std::string_view left, std::string_view right);
 	int condition_integer(std::string_view text, int64_t& out);
 	bool condition_operand(const syntax::tree& t, syntax::node_index word, expander& ex,
-	                       arena_array<std::string_view>& scratch, std::string_view& out);
+	                       tl::arena_array<std::string_view>& scratch, std::string_view& out);
 	int run_subshell(const syntax::tree& t, syntax::node_index n);
 	int run_async(const syntax::tree& t, syntax::node_index n);
 	// Marks the command `body` ends in as the last thing this forked child
@@ -328,7 +328,7 @@ private:
 	// Returns false when the name is not a function, so the caller execs instead.
 	// `known` is the caller's lookup of argv[0] when nothing has run since that
 	// could have changed the table (#326); nullptr looks it up here.
-	bool try_run_function(const syntax::tree& t, arena_array<char*>& argv, int& status,
+	bool try_run_function(const syntax::tree& t, tl::arena_array<char*>& argv, int& status,
 	                      const shell_state::function_definition* known = nullptr);
 	bool consume_loop_flow(bool& should_break);
 	// Parses and runs source in this environment. Used by `eval`, `.` and a trap
@@ -352,14 +352,14 @@ private:
 	// on success this process IS the command. See the definition for why it is not
 	// a builtins.cpp builtin.
 	int run_exec(const syntax::tree& t, syntax::node_index n,
-	             arena_array<char*>& argv,
-	             const arena_array<std::string_view>& assignments, bool demoted);
+	             tl::arena_array<char*>& argv,
+	             const tl::arena_array<std::string_view>& assignments, bool demoted);
 	// The builtins the executor owns - `command`, `exec`, `wait`, `eval` and `.`.
 	// False when the name is none of them. See the definition, and
 	// builtin_home::executor in runtime/builtins.h.
 	[[nodiscard]] bool try_run_executor_builtin(
-		const syntax::tree& t, syntax::node_index n, arena_array<char*>& argv,
-		const arena_array<std::string_view>& assignments, const command_prefix& cmd,
+		const syntax::tree& t, syntax::node_index n, tl::arena_array<char*>& argv,
+		const tl::arena_array<std::string_view>& assignments, const command_prefix& cmd,
 		const builtin_lookup& builtin, int& status);
 	// `wait`, which needs the executor's record of background jobs.
 	int run_wait(char* const* argv);
@@ -405,7 +405,7 @@ private:
 	// time to print it would run a command substitution in the value twice.
 	// The joined copy goes into `blocks` - the CALLER's owner, because only the
 	// caller knows how long the returned view is read (#226).
-	std::string_view expand_assignment(std::string_view text, arena_blocks& blocks);
+	std::string_view expand_assignment(std::string_view text, tl::arena_blocks& blocks);
 	// `NAME=value` read as its two halves, the value expanded (#326). `valid` is
 	// false for text with no `=`. Both views live as long as `blocks` and the
 	// text do: a plain value - `x=1` - IS the text, and expands without an
@@ -416,10 +416,10 @@ private:
 		bool valid = false;
 	};
 	[[nodiscard]] assignment_parts expand_assignment_parts(std::string_view text,
-	                                                       arena_blocks& blocks);
+	                                                       tl::arena_blocks& blocks);
 	// `NAME=value` from the two halves, in `blocks`.
 	[[nodiscard]] static std::string_view join_assignment(const assignment_parts& parts,
-	                                                      arena_blocks& blocks);
+	                                                      tl::arena_blocks& blocks);
 	// False when the name is READONLY, having reported it. See the definition.
 	[[nodiscard]] bool apply_assignment_parts(const assignment_parts& parts);
 	// POSIX 2.8.1's variable assignment error: arranges for a non-interactive
@@ -442,7 +442,7 @@ private:
 		return true;
 	}
 	// One `set -x` trace line: the expanded PS4, then the command as it will run.
-	void trace_command(const arena_array<std::string_view>& prefix,
+	void trace_command(const tl::arena_array<std::string_view>& prefix,
 	                   char* const* argv);
 
 	// True when a failing command must exit the shell rather than merely end a list.
@@ -497,18 +497,18 @@ private:
 	// Records what fd `n` holds before a redirection displaces it. Returns false
 	// only when the copy could not be made for a reason other than "it was not
 	// open", which is recorded rather than treated as an error.
-	bool save_fd(int fd, arena_array<saved_fd>* restore);
+	bool save_fd(int fd, tl::arena_array<saved_fd>* restore);
 	bool apply_redirection(const syntax::tree& t, syntax::node_index n,
-	                       arena_array<saved_fd>* restore);
+	                       tl::arena_array<saved_fd>* restore);
 	// A token's text with its line continuations removed, the rewritten copy - when
 	// one is needed at all - taken from `blocks`. See the definition.
 	[[nodiscard]] std::string_view joined_text(std::string_view text,
-	                                           arena_blocks& blocks);
+	                                           tl::arena_blocks& blocks);
 	bool apply_here_doc(const syntax::tree& t, syntax::node_index n,
-	                    arena_array<saved_fd>* restore);
+	                    tl::arena_array<saved_fd>* restore);
 	bool apply_redirections(const syntax::tree& t, syntax::node_index command,
-	                        arena_array<saved_fd>* restore);
-	void restore_fds(arena_array<saved_fd>& saved);
+	                        tl::arena_array<saved_fd>* restore);
+	void restore_fds(tl::arena_array<saved_fd>& saved);
 	// True when a builtin's output could not be written, having reported it and
 	// thrown away whatever stdio still holds.
 	bool drop_unwritable_output(const char* name);
@@ -527,8 +527,8 @@ private:
 	// Returns false when the command expanded to nothing at all, which is not an
 	// error - `$empty` as an entire command is a no-op.
 	bool build_argv(const syntax::tree& t, syntax::node_index n,
-	                arena_array<char*>& argv, arena_blocks& blocks,
-	                arena_array<std::string_view>* assignments = nullptr);
+	                tl::arena_array<char*>& argv, tl::arena_blocks& blocks,
+	                tl::arena_array<std::string_view>* assignments = nullptr);
 	[[nodiscard]] bool apply_assignment(std::string_view text);
 
 	// Applies an assignment PREFIX, remembering what to put back.
@@ -547,7 +547,7 @@ private:
 	// One function because four call sites apply a prefix - a function call, a
 	// builtin in the table, one of the executor's own, and `exec` - and two of them
 	// simply forgot to. `x=1 eval 'echo $x'` printed a blank line for that reason.
-	[[nodiscard]] bool apply_prefix(const arena_array<std::string_view>& assignments,
+	[[nodiscard]] bool apply_prefix(const tl::arena_array<std::string_view>& assignments,
 	                                bool persist, std::vector<saved_variable>& restore);
 	// Puts back what apply_prefix displaced.
 	void restore_prefix(std::vector<saved_variable>& restore);
@@ -555,26 +555,26 @@ private:
 	// and applied, its trace text pushed to `traced`. False when it was refused,
 	// having reported why; an expansion error sets _expansion_error instead.
 	[[nodiscard]] bool apply_extended_assignment(const syntax::tree& t, syntax::node_index n,
-	                                             arena_blocks& blocks,
-	                                             arena_array<std::string_view>& traced);
+	                                             tl::arena_blocks& blocks,
+	                                             tl::arena_array<std::string_view>& traced);
 	// An array operand of a declaration builtin (#285), expanded into a
 	// shell_state::declaration_operand and its name pushed to `fields`.
 	[[nodiscard]] bool expand_declaration_operand(
 		const syntax::tree& t, syntax::node_index n, expander& ex,
-		arena_array<std::string_view>& fields,
+		tl::arena_array<std::string_view>& fields,
 		std::vector<shell_state::declaration_operand>& operands);
 	// A command with no command name: its assignments, scalar and extended, in
 	// the order they were written. 0, or the status the command ends with.
 	[[nodiscard]] int apply_assignments_in_order(const syntax::tree& t, syntax::node_index n,
-	                                             arena_blocks& blocks,
-	                                             arena_array<std::string_view>& traced);
+	                                             tl::arena_blocks& blocks,
+	                                             tl::arena_array<std::string_view>& traced);
 	// D6 of #283: an extended assignment may not prefix a command. Reports the
 	// first and returns the status, or returns 0 when there is none.
 	[[nodiscard]] bool apply_element_assignment(const syntax::tree& t, syntax::node_index n,
 	                                            std::string_view head, std::string_view name,
 	                                            std::string_view subscript, size_t eq,
-	                                            expander& ex, arena_blocks& blocks,
-	                                            arena_array<std::string_view>& traced);
+	                                            expander& ex, tl::arena_blocks& blocks,
+	                                            tl::arena_array<std::string_view>& traced);
 	[[nodiscard]] int refuse_extended_prefix(const syntax::tree& t, syntax::node_index n);
 	// Expands the values of an assignment prefix, leaving the names alone, so the
 	// child of a fork is handed text it only has to split and set.
@@ -583,9 +583,9 @@ private:
 	// child was a bug rather than an optimisation: the child built its expander with
 	// no command runner, so a substitution in a prefix value had nothing to run it
 	// and `x=$(echo z) sh -c 'echo $x'` exported x empty (#31).
-	[[nodiscard]] bool expand_prefix(const arena_array<std::string_view>& assignments,
-	                                 arena_array<std::string_view>& expanded,
-	                                 arena_blocks& blocks);
+	[[nodiscard]] bool expand_prefix(const tl::arena_array<std::string_view>& assignments,
+	                                 tl::arena_array<std::string_view>& expanded,
+	                                 tl::arena_blocks& blocks);
 
 	// What `spawn` started. `pid` is the child to reap; -1 when no process
 	// could be made, already reported; and 0 when the command FAILED BEFORE IT
@@ -604,8 +604,8 @@ private:
 	// child and execs. The SPAWN lane is `posix_spawn` with the redirections
 	// applied in the shell around it, as a builtin's are - taken only where the
 	// two are provably the same process at exec; see `spawn_lane_fits`.
-	[[nodiscard]] spawned spawn(arena_array<char*>& argv, const spawn_context& ctx,
-	                            const arena_array<std::string_view>* assignments = nullptr,
+	[[nodiscard]] spawned spawn(tl::arena_array<char*>& argv, const spawn_context& ctx,
+	                            const tl::arena_array<std::string_view>* assignments = nullptr,
 	                            const syntax::tree* t = nullptr,
 	                            syntax::node_index command = 0,
 	                            bool standard_path = false);
@@ -799,13 +799,13 @@ private:
 	// POSIX guarantees finds the standard utilities rather than $PATH, so
 	// `PATH= command -p cat` still runs cat.
 	[[nodiscard]] exec_plan plan_exec(const char* name,
-	                                  const arena_array<std::string_view>* assignments,
+	                                  const tl::arena_array<std::string_view>* assignments,
 	                                  bool standard_path);
 
 	// The spawn lane: `posix_spawn` of the planned command, with the shell's
 	// redirections around it and the exec failures reported here, as the
 	// child's would have been.
-	[[nodiscard]] spawned spawn_without_fork(arena_array<char*>& argv, const spawn_context& ctx,
+	[[nodiscard]] spawned spawn_without_fork(tl::arena_array<char*>& argv, const spawn_context& ctx,
 	                                         const exec_plan& plan, const syntax::tree& t,
 	                                         syntax::node_index command);
 
@@ -821,8 +821,8 @@ private:
 	// no expander here on purpose: the one that used to be built here had no
 	// command runner, so a command substitution in a prefix value expanded to
 	// nothing.
-	[[noreturn]] void become_command(arena_array<char*>& argv, exec_plan plan,
-	                                 const arena_array<std::string_view>* assignments,
+	[[noreturn]] void become_command(tl::arena_array<char*>& argv, exec_plan plan,
+	                                 const tl::arena_array<std::string_view>* assignments,
 	                                 const syntax::tree* t, syntax::node_index command,
 	                                 bool standard_path_wanted = false);
 
@@ -836,28 +836,28 @@ private:
 	// Three answers rather than two: see substitution_result, and #57 for what the
 	// bool could not say.
 	[[nodiscard]] substitution_result capture(std::string_view code,
-	                                          arena_array<char>& out);
+	                                          tl::arena_array<char>& out);
 
 	// A `$( )` body run WITHOUT the subshell's fork (#291), when the subshell
 	// could not have been told apart: one simple command whose expansions leave
 	// nothing behind. True when it ran here, `$?` and the substitution count
 	// set; false, having done nothing observable, when the body forks.
-	[[nodiscard]] bool capture_without_fork(const syntax::tree& inner, arena_array<char>& out);
+	[[nodiscard]] bool capture_without_fork(const syntax::tree& inner, tl::arena_array<char>& out);
 	// The external command's half: spawned with the capture pipe as its fd 1.
-	[[nodiscard]] bool capture_by_spawn(arena_array<char*>& argv,
-	                                    const arena_array<std::string_view>& assignments,
-	                                    arena_blocks& blocks, const syntax::tree& inner,
-	                                    syntax::node_index command, arena_array<char>& out);
+	[[nodiscard]] bool capture_by_spawn(tl::arena_array<char*>& argv,
+	                                    const tl::arena_array<std::string_view>& assignments,
+	                                    tl::arena_blocks& blocks, const syntax::tree& inner,
+	                                    syntax::node_index command, tl::arena_array<char>& out);
 	// Reads a capture pipe to its end, into `out`.
-	void drain_capture(int fd, arena_array<char>& out);
+	void drain_capture(int fd, tl::arena_array<char>& out);
 	// The builtins a `$( )` may run in this process, and the run itself.
 	[[nodiscard]] bool builtin_fits_capture(char* const* argv) const;
-	void capture_in_process(char** argv, arena_array<char>& out);
+	void capture_in_process(char** argv, tl::arena_array<char>& out);
 	// `$(<file)` (#296): the file named by the lone `<` redirection at
 	// `redirect`, read into `out`, or onto fd 1 when `out` is null - the forked
 	// child's half. Returns the substitution's status, having reported any error.
 	int read_capture_file(const syntax::tree& inner, syntax::node_index redirect,
-	                      arena_array<char>* out);
+	                      tl::arena_array<char>* out);
 
 	// Adapts this executor to the expander's port. A member rather than a global,
 	// so nesting works: `$(a $(b) c)` needs the inner capture to reach the same
@@ -866,14 +866,14 @@ private:
 	public:
 		explicit runner_adapter(tree_walking_executor& owner) noexcept : _owner(owner) {}
 		substitution_result run_and_capture(std::string_view code,
-		                                    arena_array<char>& out) override {
+		                                    tl::arena_array<char>& out) override {
 			return _owner.capture(code, out);
 		}
 	private:
 		tree_walking_executor& _owner;
 	};
 
-	buffer_pool& _pool;
+	tl::buffer_pool& _pool;
 	shell_state& _state;
 	runner_adapter _runner;
 	// How many command substitutions this executor has completed. Only the DELTA

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "substrate/arena_array.h"
+#include "leshtl/arena_array.h"
 #include "syntax/token.h"
 
 #include <algorithm>
@@ -482,7 +482,7 @@ public:
 		uint32_t base = 0;
 	};
 
-	tree(buffer_pool& pool, std::string_view source) noexcept
+	tree(tl::buffer_pool& pool, std::string_view source) noexcept
 		: _source(source), _nodes(pool, 32), _children(pool, 64), _tokens(pool, 32),
 		  _here_docs(pool, 4), _comments(pool, 4), _sub_parses(pool, 4), _regions(pool, 4),
 		  _region_end(static_cast<uint32_t>(source.size())) {}
@@ -499,7 +499,7 @@ public:
 		uint32_t here_docs = 0;
 		uint32_t regions = 0;
 	};
-	tree(buffer_pool& pool, std::string_view source, const capacities& exact) noexcept
+	tree(tl::buffer_pool& pool, std::string_view source, const capacities& exact) noexcept
 		: _source(source), _nodes(pool, exact.nodes), _children(pool, exact.children),
 		  _tokens(pool, exact.tokens), _here_docs(pool, exact.here_docs), _comments(pool, 0),
 		  _sub_parses(pool, 0), _regions(pool, exact.regions),
@@ -881,13 +881,13 @@ public:
 
 private:
 	std::string_view _source;
-	arena_array<node> _nodes;
-	arena_array<uint32_t> _children;
-	arena_array<token> _tokens;
-	arena_array<here_doc_body> _here_docs;
-	arena_array<span> _comments;
-	arena_array<sub_parse> _sub_parses;
-	arena_array<text_region> _regions;
+	tl::arena_array<node> _nodes;
+	tl::arena_array<uint32_t> _children;
+	tl::arena_array<token> _tokens;
+	tl::arena_array<here_doc_body> _here_docs;
+	tl::arena_array<span> _comments;
+	tl::arena_array<sub_parse> _sub_parses;
+	tl::arena_array<text_region> _regions;
 	uint32_t _region_end = 0;
 	uint32_t _first_line = 1;
 	node_index _root = no_node;

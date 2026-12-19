@@ -1,7 +1,7 @@
 #include "leshper/abi.h"
 #include "leshper/registry.h"
 #include "leshper/state.h"
-#include "substrate/arena.h"
+#include "leshtl/arena.h"
 #include "ui/editor_host.h"
 #include "ui/reactors.h"
 #include "leshper/theme.h"
@@ -500,7 +500,7 @@ TEST(UiHighlight, TheComputePathTakesNothingFromTheHeap) {
 	ASSERT_EQ(warm.size(), 1u);
 	EXPECT_FALSE(warm[0].spans.empty());
 
-	auto& counters = lesh::metrics::allocations();
+	auto& counters = lesh::tl::metrics::allocations();
 	const std::size_t heap_before = counters.heap_allocations;
 	const std::vector<reactor_batch> again =
 		fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);

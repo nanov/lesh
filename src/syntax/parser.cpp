@@ -161,7 +161,7 @@ public:
 	// offset into the input the user actually wrote - which is what keeps $LINENO
 	// and a line editor's highlighting honest when input is read one command at a
 	// time.
-	parser_impl(buffer_pool& pool, std::string_view source,
+	parser_impl(tl::buffer_pool& pool, std::string_view source,
 	            const alias_source* aliases, uint32_t from = 0,
 	            parse_context context = parse_context::execution) noexcept
 		: _lexer(source, from), _tree(pool, source), _scratch(pool, 64),
@@ -2344,7 +2344,7 @@ private:
 
 	lexer _lexer;
 	tree _tree;
-	arena_array<node_index> _scratch;
+	tl::arena_array<node_index> _scratch;
 	std::vector<pending_here_doc> _pending_here_docs;
 	std::vector<alias_frame> _alias_stack;
 	const alias_source* _aliases = nullptr;
@@ -2394,7 +2394,7 @@ private:
 
 } // namespace
 
-tree parse(buffer_pool& pool, std::string_view source,
+tree parse(tl::buffer_pool& pool, std::string_view source,
            const alias_source* aliases, parse_context context) noexcept {
 	parser_impl p{pool, source, aliases, 0, context};
 	p.parse_program();
@@ -2402,7 +2402,7 @@ tree parse(buffer_pool& pool, std::string_view source,
 	return p.take();
 }
 
-tree parse_next_command(buffer_pool& pool, std::string_view source, size_t& position,
+tree parse_next_command(tl::buffer_pool& pool, std::string_view source, size_t& position,
                         const alias_source* aliases) noexcept {
 	parser_impl p{pool, source, aliases, static_cast<uint32_t>(position)};
 	p.parse_complete_command();

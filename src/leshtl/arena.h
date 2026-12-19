@@ -6,7 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace lesh {
+namespace lesh::tl {
 
 #define BUFFER_POOL_SIZE (1024*32)
 
@@ -49,13 +49,13 @@ inline allocation_counters& allocations() noexcept {
 #ifdef LESH_ENABLE_ASSERTS
 #define LESH_COUNT_POOL_ALLOC(bytes)                                           \
 	do {                                                                       \
-		lesh::metrics::allocations().pool_allocations++;                       \
-		lesh::metrics::allocations().bytes_from_pool += (bytes);               \
+		lesh::tl::metrics::allocations().pool_allocations++;                   \
+		lesh::tl::metrics::allocations().bytes_from_pool += (bytes);           \
 	} while (0)
 #define LESH_COUNT_HEAP_ALLOC(bytes)                                           \
 	do {                                                                       \
-		lesh::metrics::allocations().heap_allocations++;                       \
-		lesh::metrics::allocations().bytes_from_heap += (bytes);               \
+		lesh::tl::metrics::allocations().heap_allocations++;                   \
+		lesh::tl::metrics::allocations().bytes_from_heap += (bytes);           \
 	} while (0)
 #else
 #define LESH_COUNT_POOL_ALLOC(bytes) ((void)0)
@@ -83,7 +83,7 @@ inline allocation_counters& allocations() noexcept {
 // still climb, with the growth merely reachable instead of leaked. Only the
 // consumer knows how long the bytes are needed for.
 //
-// SO THE CONSUMER SAYS SO, IN ONE PLACE: `arena_blocks` (substrate/arena_blocks.h)
+// SO THE CONSUMER SAYS SO, IN ONE PLACE: `arena_blocks` (leshtl/arena_blocks.h)
 // is the owner every caller in the runtime goes through, and `arena_array` is the
 // same rule written out for a growing array. Reaching for `allocate` directly is
 // correct only where the false branch is handled on the spot.
@@ -198,4 +198,4 @@ private:
 #endif
 };
 
-} // namespace lesh
+} // namespace lesh::tl

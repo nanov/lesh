@@ -29,7 +29,7 @@ namespace {
 // EFFECT on OPTIND, OPTARG and the operand variable rather than a status.
 class GetoptsTest : public ::testing::Test {
 protected:
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	// One state for the whole test, because getopts' state PERSISTS between calls -
 	// that is the entire builtin. A test that runs more than one snippet therefore
 	// says `OPTIND=1` to start a fresh parse, exactly as a script would.

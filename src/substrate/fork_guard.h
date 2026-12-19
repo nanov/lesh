@@ -21,7 +21,7 @@
 // the owner asked for it enforced, so:
 //
 //   `fork_child_guard` asserts ZERO allocations from fork to exec, using the
-//   thread_local counters #90 already put in substrate/arena.h. Debug only -
+//   thread_local counters #90 already put in leshtl/arena.h. Debug only -
 //   `LESH_ENABLE_ASSERTS` is what arms the counters in the first place, so in
 //   Release this class is an empty object with no members and no cost.
 //
@@ -36,9 +36,9 @@
 // forks, and those lanes never enter the editor - while the quiesce-boundary
 // assertion is the host's (`src/ui/loop.cpp`). Both sides need the same
 // guard, and the substrate is the one layer below both. It depends on POSIX and
-// on substrate/arena.h, and on nothing above itself.
+// on leshtl/arena.h, and on nothing above itself.
 
-#include "substrate/arena.h"
+#include "leshtl/arena.h"
 #include "substrate/assert.h"
 
 #include <atomic>
@@ -117,7 +117,7 @@ class fork_child_guard {
 public:
 	fork_child_guard() noexcept {
 #ifdef LESH_ENABLE_ASSERTS
-		const auto& counters = metrics::allocations();
+		const auto& counters = tl::metrics::allocations();
 		_pool_at_entry = counters.pool_allocations;
 		_heap_at_entry = counters.heap_allocations;
 #endif
@@ -145,7 +145,7 @@ public:
 	// rather than only for the assertion that proves it does not happen.
 	[[nodiscard]] std::size_t allocations_since_entry() const noexcept {
 #ifdef LESH_ENABLE_ASSERTS
-		const auto& counters = metrics::allocations();
+		const auto& counters = tl::metrics::allocations();
 		return (counters.pool_allocations - _pool_at_entry)
 		     + (counters.heap_allocations - _heap_at_entry);
 #else

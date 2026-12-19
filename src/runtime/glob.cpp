@@ -18,14 +18,14 @@ namespace {
 // written once, where it will be read: no std::string per entry, no second
 // vector holding `dir + name`, and no third copy into the arena at the end
 // (#292).
-using path_list = arena_array<std::string_view>;
+using path_list = tl::arena_array<std::string_view>;
 
 // Copies `text` into the arena, NUL-terminated, so the view outlives this call.
 //
 // Into the CALLER's block owner, not the arena directly: a matched pathname is
 // pushed into `out` and read long after this returns, and past the arena's
 // boundary the copy is a `malloc` block somebody has to free (#226).
-std::string_view intern(arena_blocks& blocks, std::string_view text) {
+std::string_view intern(tl::arena_blocks& blocks, std::string_view text) {
 	char* block = blocks.take(text.size() + 1, 1);
 	if (!text.empty())
 		std::memcpy(block, text.data(), text.size());
@@ -37,7 +37,7 @@ std::string_view intern(arena_blocks& blocks, std::string_view text) {
 // `dir`, the entry's name, then `separators`, the run that followed this
 // component in the word. `dir` is empty or ends in the word's own separator run,
 // which is kept as written.
-void expand_component(arena_blocks& blocks, std::string_view dir,
+void expand_component(tl::arena_blocks& blocks, std::string_view dir,
                       std::string_view component, std::string_view separators,
                       bool is_last, path_list& results) {
 	DIR* handle = opendir(dir.empty() ? "." : dir.data());
@@ -72,9 +72,9 @@ void expand_component(arena_blocks& blocks, std::string_view dir,
 
 } // namespace
 
-bool expand_pathnames(arena_blocks& blocks, std::string_view pattern,
+bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
                       std::string_view quote_removed,
-                      arena_array<std::string_view>& out) {
+                      tl::arena_array<std::string_view>& out) {
 	// POSIX 2.13.1's bracket rule is applied HERE rather than at the expander's
 	// segment gate, because it is a question about the whole word: an unterminated
 	// `[` is an ordinary character, and this is the first place the assembled word

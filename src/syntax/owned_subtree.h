@@ -1,6 +1,6 @@
 #pragma once
 
-#include "substrate/arena.h"
+#include "leshtl/arena.h"
 #include "syntax/ast.h"
 #include "syntax/source_map.h"
 
@@ -87,7 +87,7 @@ private:
 	// Declared in this order so they are destroyed in the reverse: the tree's
 	// arrays live in the arena, and its views point into the text.
 	std::string _text;
-	buffer_pool _arena;
+	tl::buffer_pool _arena;
 	syntax::tree _tree;
 	node_index _root = no_node;
 	uint32_t _refs = 1;

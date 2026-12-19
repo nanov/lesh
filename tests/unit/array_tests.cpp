@@ -208,7 +208,7 @@ namespace {
 
 class ExecutorArray : public ::testing::Test {
 protected:
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	shell_state state;
 	lesh::testing::temp_path scratch;
 
@@ -311,7 +311,7 @@ namespace {
 
 class ParserArray : public ::testing::Test {
 protected:
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	node_index first_command(const tree& t) const { return t.child_of(t[t.root()], 0); }
 };
 
@@ -380,7 +380,7 @@ namespace {
 
 class ExpanderArray : public ::testing::Test {
 protected:
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	shell_state state;
 
 	bool unset_is_error = false;
@@ -398,7 +398,7 @@ protected:
 		const tree t = parse(pool, src);
 		const node_index cmd = t.child_of(t[t.root()], 0);
 		expander ex{pool, state, nullptr, true, &state, &state, unset_is_error, options};
-		lesh::arena_array<std::string_view> fields{pool, 8};
+		lesh::tl::arena_array<std::string_view> fields{pool, 8};
 		for (uint32_t i = 0; i < t[cmd].children_count; ++i)
 			std::ignore = ex.expand_word(t, t.child_of(t[cmd], i), fields);
 		fatal = ex.fatal_error();

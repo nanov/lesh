@@ -22,7 +22,7 @@ namespace {
 
 class ParserTest : public ::testing::Test {
 protected:
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	tree parse_it(std::string_view src) { return parse(pool, src); }
 };
 
@@ -1723,7 +1723,7 @@ __attribute__((no_sanitize("address"))) std::size_t count_painted(const unsigned
 
 void parse_and_measure(lesh::fiber::scheduler&, void* userdata) {
 	auto& probe = *static_cast<stack_probe*>(userdata);
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	const tree t = parse(pool, *probe.input, nullptr, probe.context);
 	probe.too_deep = t.too_deep();
 	probe.has_errors = t.has_errors();

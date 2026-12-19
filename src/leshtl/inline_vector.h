@@ -38,7 +38,7 @@
 #include <utility>
 #include <vector>
 
-namespace lesh {
+namespace lesh::tl {
 
 template <typename T, std::size_t N>
 class inline_vector {
@@ -145,4 +145,4 @@ private:
 	bool _spilled = false;
 };
 
-} // namespace lesh
+} // namespace lesh::tl

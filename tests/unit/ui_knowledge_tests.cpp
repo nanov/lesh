@@ -4,7 +4,7 @@
 #include "ui/shell_knowledge.h"
 #include "leshper/state.h"
 #include "runtime/shell_state.h"
-#include "substrate/arena.h"
+#include "leshtl/arena.h"
 #include "syntax/parser.h"
 #include "ui/loop.h"
 #include "ui/shell_side.h"
@@ -159,7 +159,7 @@ TEST(UiKnowledge, TheAdapterReadsTheRealAliasTable) {
 
 TEST(UiKnowledge, TheAdapterReadsTheRealFunctionTable) {
 	adapter_fixture fixture;
-	lesh::buffer_pool pool{BUFFER_POOL_SIZE};
+	lesh::tl::buffer_pool pool{BUFFER_POOL_SIZE};
 	const lesh::syntax::tree body = lesh::syntax::parse(pool, "true");
 	EXPECT_EQ(fixture.knowledge.classify("deploy"), command_kind::unknown);
 	fixture.shell.define_function("deploy", body, 0);

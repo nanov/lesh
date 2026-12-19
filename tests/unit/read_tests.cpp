@@ -31,7 +31,7 @@ namespace {
 // 0, and only one of the three used to work.
 class ReadTest : public ::testing::Test {
 protected:
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	shell_state state;
 	int _original_stdin = -1;
 

@@ -4,7 +4,7 @@
 #include "ui/reactors.h"
 #include "ui/shell_knowledge.h"
 #include "leshper/state.h"
-#include "substrate/arena.h"
+#include "leshtl/arena.h"
 #include "syntax/parser.h"
 
 #include "temp_path.h"

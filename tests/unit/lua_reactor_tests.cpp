@@ -26,7 +26,7 @@ using lesh::leshper::registry;
 class LuaReactor : public ::testing::Test {
 protected:
 	lesh::testing::temp_path dir;
-	buffer_pool pool{1024 * 64};
+	tl::buffer_pool pool{1024 * 64};
 	runtime::shell_state shell;
 	runtime::tree_walking_executor executor{pool, shell};
 	lua::runtime lua{shell, executor, lua::locations{dir.file("config/lesh"), dir.file("cache/luac")}};

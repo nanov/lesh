@@ -60,8 +60,8 @@
 // noun.
 #include "ui/history_search.h"
 
-#include "substrate/arena.h"
-#include "substrate/arena_blocks.h"
+#include "leshtl/arena.h"
+#include "leshtl/arena_blocks.h"
 #include "syntax/ast.h"
 #include "syntax/lexer.h"
 #include "syntax/parser.h"
@@ -80,7 +80,7 @@
 
 namespace {
 
-using lesh::buffer_pool;
+using lesh::tl::buffer_pool;
 using namespace lesh::syntax;
 
 // Sized for the ~120 KB a 4 KiB parse costs (#95's measurement) with room for a
@@ -150,7 +150,7 @@ using lesh::ui::highlighter;
 // `arena_blocks`, which owns a RUN of them; the computes below now use the
 // promoted type, so there is one owner everywhere. Still from the arena in the
 // ordinary case, which is what "zero heap on the compute path" means.
-using lesh::arena_blocks;
+using lesh::tl::arena_blocks;
 
 // --- The painter ------------------------------------------------------------
 //

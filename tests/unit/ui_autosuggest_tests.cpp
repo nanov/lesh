@@ -6,7 +6,7 @@
 #include "leshper/registry.h"
 #include "leshper/state.h"
 #include "leshper/surface.h"
-#include "substrate/arena.h"
+#include "leshtl/arena.h"
 #include "substrate/measure.h"
 
 #include "ui_fakes.h"
@@ -316,7 +316,7 @@ TEST(UiAutosuggest, TheComputePathTakesNothingFromTheHeap) {
 	std::vector<reactor_batch> warm = fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(warm.size(), 1u);
 
-	auto& counters = lesh::metrics::allocations();
+	auto& counters = lesh::tl::metrics::allocations();
 	const std::size_t heap_before = counters.heap_allocations;
 	const std::vector<reactor_batch> again =
 		fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
@@ -383,7 +383,7 @@ TEST(UiAutosuggest, TheComputePathTakesNothingFromTheHeapOverTheRealStore) {
 	std::vector<reactor_batch> warm = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(warm.size(), 1u);
 
-	auto& counters = lesh::metrics::allocations();
+	auto& counters = lesh::tl::metrics::allocations();
 	const std::size_t heap_before = counters.heap_allocations;
 	const std::size_t growths_before = lesh::ui::history::store::scratch_growths();
 	const std::vector<reactor_batch> again = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
@@ -967,7 +967,7 @@ TEST(UiAutosuggest, TheFallthroughPathTakesNothingFromTheHeap) {
 	          LESH_OK);
 	s.cursor = lesh::leshper::position::from_byte_offset(1);
 
-	auto& counters = lesh::metrics::allocations();
+	auto& counters = lesh::tl::metrics::allocations();
 	const std::size_t heap_before = counters.heap_allocations;
 	EXPECT_EQ(fixture.loop.invoke(s, "accept_suggestion_or_forward_char", invocation{}).status,
 	          LESH_OK);

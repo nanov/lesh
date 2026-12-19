@@ -552,7 +552,7 @@ void expander::append(std::string_view bytes) noexcept {
 // why the two cases below differ.
 template <bool Literal>
 void expander::append_split(std::string_view bytes,
-                            arena_array<std::string_view>& out) noexcept {
+                            tl::arena_array<std::string_view>& out) noexcept {
 	const std::string_view ifs = _params.ifs();
 	for (const char c : bytes) {
 		if (!is_ifs(c, ifs)) {
@@ -598,7 +598,7 @@ void expander::append_split(std::string_view bytes,
 // globsubst a metacharacter in it is DATA to a glob the rest of the word may
 // still be: `q='*'; echo f$q*` matches names that begin `f*`.
 void expander::append_unquoted(std::string_view value, expand_context ctx, bool split,
-                               arena_array<std::string_view>& out) noexcept {
+                               tl::arena_array<std::string_view>& out) noexcept {
 	if (_options.on(zsh_opt::opt::globsubst)) {
 		if (has_pattern_characters(value))
 			_field_globbable = true;
@@ -801,7 +801,7 @@ void expander::escape_in_pattern() noexcept {
 // Closes the field under construction. Returns whether a field was actually
 // emitted, which is what append_split needs to know whether a separator run still
 // owes one.
-bool expander::finish_field(arena_array<std::string_view>& out, bool even_if_empty) noexcept {
+bool expander::finish_field(tl::arena_array<std::string_view>& out, bool even_if_empty) noexcept {
 	// A separator run is over the moment a field boundary is taken, so the next
 	// byte starts a fresh one. Cleared here rather than at every call site because
 	// "$@" takes boundaries too.
@@ -877,7 +877,7 @@ bool expander::lookup_parameter(std::string_view name, std::string_view& out,
 		// dash rather than `unset`, and only the colon forms treat it as absent.
 		// Reported unset, `${@=x}` took the assignment path and reported a bad
 		// variable name where dash substitutes nothing at status zero.
-		arena_array<char> joined{_pool, 32};
+		tl::arena_array<char> joined{_pool, 32};
 		const std::string_view sep = _params.ifs();
 		const size_t count = _params.positional_count();
 		for (size_t i = 1; i <= count; ++i) {
@@ -932,7 +932,7 @@ bool expander::lookup_parameter(std::string_view name, std::string_view& out,
 }
 
 bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last, bool as_fields,
-                             expand_context ctx, arena_array<std::string_view>& out) noexcept {
+                             expand_context ctx, tl::arena_array<std::string_view>& out) noexcept {
 	if (ctx.double_quoted && ctx.fields && as_fields) {
 		// "$f[@]": "$@"'s layout. No elements is no field at all, not even the
 		// one the quotes would start - the enclosing seg_double_quoted reads this.
@@ -1191,7 +1191,7 @@ expander::unbraced_tail expander::take_unbraced_tail(std::string_view text, size
 expander::array_step expander::expand_array_parameter(
 	std::string_view name, param_op op, bool colon, std::string_view argument,
 	std::string_view subscripts, std::string_view text, size_t end, std::string_view body,
-	expand_context ctx, arena_array<std::string_view>& out) noexcept {
+	expand_context ctx, tl::arena_array<std::string_view>& out) noexcept {
 	array_step step;
 	step.name = name;
 	step.op = op;
@@ -1571,7 +1571,7 @@ bool expander::slice_arguments(const substring_bounds& b, size_t& first,
 // unquoted, and glob-eligible unquoted as any value is (#213, #245). "${@...}"
 // with no parameters is no field at all, as "$@" is.
 template <class Each>
-void expander::each_argument(expand_context ctx, arena_array<std::string_view>& out,
+void expander::each_argument(expand_context ctx, tl::arena_array<std::string_view>& out,
                              bool& nothing, Each&& each) noexcept {
 	const size_t count = _params.positional_count();
 	if (ctx.double_quoted && ctx.fields && count == 0) {
@@ -1616,7 +1616,7 @@ void expander::each_argument(expand_context ctx, arena_array<std::string_view>& 
 // of the word, so "${@#$u}" with no parameters is still zero fields.
 [[gnu::noinline]] expansion_status expander::expand_trim_arguments(
 	bool prefix, bool longest, std::string_view pattern, expand_context ctx,
-	arena_array<std::string_view>& out, bool& nothing) noexcept {
+	tl::arena_array<std::string_view>& out, bool& nothing) noexcept {
 	const bool outer_empty_at = _saw_empty_at;
 	const bool outer_other = _saw_other_content;
 	const std::string_view pat = expand_to_value(
@@ -1652,7 +1652,7 @@ void expander::each_argument(expand_context ctx, arena_array<std::string_view>& 
 [[gnu::noinline]] expansion_status expander::expand_replacement(
 	std::string_view name, bool found, std::string_view value, std::string_view pattern,
 	std::string_view replacement,
-	replace_kind kind, expand_context ctx, arena_array<std::string_view>& out,
+	replace_kind kind, expand_context ctx, tl::arena_array<std::string_view>& out,
 	bool& nothing) noexcept {
 	// What the two expansions see is theirs, not this word's: content in them must
 	// not stop `"${@/a/b}"` with no parameters from being zero fields.
@@ -1740,7 +1740,7 @@ std::string_view expander::pin_value(std::string_view value,
 }
 
 expansion_status expander::expand_text(std::string_view text, expand_context ctx,
-                                       arena_array<std::string_view>& out) noexcept {
+                                       tl::arena_array<std::string_view>& out) noexcept {
 	// BOUNDED. Every nesting level in the input is a frame on this stack: a
 	// parameter default and arithmetic's inner text both come back here through
 	// expand_to_value. 2000 levels of the WELL-FORMED `${x-${x-...}}`
@@ -2362,7 +2362,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					status = expansion_status::command_substitution_unavailable;
 					break;
 				}
-				arena_array<char> captured{_pool, 256};
+				tl::arena_array<char> captured{_pool, 256};
 				// The backquoted form escapes; `$(...)` does not, which is the whole
 				// reason POSIX prefers it.
 				// The interior is SHELL INPUT, and its own parse removes the line
@@ -2560,19 +2560,19 @@ std::string_view expander::expand_to_value(std::string_view text,
 	// resolve its own inner text, so the caller's accumulator must survive.
 	// Nulling _current on exit unconditionally clobbered it - UBSan caught the
 	// null dereference on the very first `$((1 + 2))`.
-	arena_array<char>* const outer_current = _current;
+	tl::arena_array<char>* const outer_current = _current;
 	const bool outer_started = _field_started;
 	const bool outer_globbable = _field_globbable;
 	// A VALUE is not pathname-expanded, so it needs no pattern form - and the
 	// enclosing word's must be put aside rather than written into: the fields this
 	// produces go to `discard`, so a pattern form pushed here would leave
 	// _pattern_fields one entry ahead of the `out` it is indexed against.
-	arena_array<char>* const outer_pattern = _pattern;
-	arena_array<std::string_view>* const outer_pattern_fields = _pattern_fields;
+	tl::arena_array<char>* const outer_pattern = _pattern;
+	tl::arena_array<std::string_view>* const outer_pattern_fields = _pattern_fields;
 	const bool outer_escaped = _field_escaped;
 
-	arena_array<char> accumulator{_pool, 64};
-	arena_array<std::string_view> discard{_pool, 4};
+	tl::arena_array<char> accumulator{_pool, 64};
+	tl::arena_array<std::string_view> discard{_pool, 4};
 	_current = &accumulator;
 	_field_started = false;
 	_field_globbable = false;
@@ -2603,7 +2603,7 @@ std::string_view expander::expand_to_value(std::string_view text,
 }
 
 expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index word,
-                                       arena_array<std::string_view>& out) noexcept {
+                                       tl::arena_array<std::string_view>& out) noexcept {
 	const syntax::node& n = t[word];
 	const std::string_view text = t.text_of(n);
 	const token& tok = t.token_at(n.first_token);
@@ -2736,7 +2736,7 @@ std::string_view bare_variable_name(std::string_view text, bool& quoted) noexcep
 } // namespace
 
 bool expander::expand_bare_variable(std::string_view text, bool one_value,
-                                    arena_array<std::string_view>& out) noexcept {
+                                    tl::arena_array<std::string_view>& out) noexcept {
 	bool quoted = false;
 	const std::string_view name = bare_variable_name(text, quoted);
 	if (name.empty())
@@ -2770,8 +2770,8 @@ bool expander::expand_bare_variable(std::string_view text, bool one_value,
 }
 
 expansion_status expander::expand_one(std::string_view text, expand_context ctx, bool one_value,
-                                      arena_array<std::string_view>& out) noexcept {
-	arena_array<char> accumulator{_pool, 64};
+                                      tl::arena_array<std::string_view>& out) noexcept {
+	tl::arena_array<char> accumulator{_pool, 64};
 	_current = &accumulator;
 	_field_started = false;
 	// The escaped form of each field, for the walk to read. Built only where it
@@ -2780,8 +2780,8 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 	// only answer anyone wants. Both start EMPTY and take arena bytes only once
 	// a quoted metacharacter makes a field's pattern differ from it (#326).
 	const bool build_pattern = _glob_enabled && !one_value;
-	arena_array<char> pattern_accumulator{_pool, 0};
-	arena_array<std::string_view> pattern_fields{_pool, 0};
+	tl::arena_array<char> pattern_accumulator{_pool, 0};
+	tl::arena_array<std::string_view> pattern_fields{_pool, 0};
 	if (build_pattern) {
 		_pattern = &pattern_accumulator;
 		_pattern_fields = &pattern_fields;
@@ -2813,7 +2813,7 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 		// makes that an invariant rather than a hope.
 		const bool own_patterns = pattern_fields.empty();
 		LESH_ASSERT(own_patterns || pattern_fields.size() == out.size() - before_fields);
-		arena_array<std::string_view> globbed{_pool, out.size() - before_fields + 4};
+		tl::arena_array<std::string_view> globbed{_pool, out.size() - before_fields + 4};
 		bool any = false;
 		for (size_t i = before_fields; i < out.size(); ++i) {
 			// The walk reads the escaped form and falls back to the field: `a\*b*`
@@ -2891,7 +2891,7 @@ bool single_letter(std::string_view text) noexcept {
 
 expansion_status expander::brace_word(std::string_view prefix, std::string_view middle,
                                       std::string_view suffix, expand_context ctx,
-                                      arena_array<std::string_view>& out,
+                                      tl::arena_array<std::string_view>& out,
                                       uint32_t depth) noexcept {
 	if (++_brace_words > kMaxBraceWords) {
 		if (_brace_words == kMaxBraceWords + 1)
@@ -2914,7 +2914,7 @@ expansion_status expander::brace_word(std::string_view prefix, std::string_view 
 }
 
 expansion_status expander::expand_braces(std::string_view text, expand_context ctx,
-                                         arena_array<std::string_view>& out,
+                                         tl::arena_array<std::string_view>& out,
                                          uint32_t depth) noexcept {
 	if (depth >= kMaxBraceDepth) {
 		report("brace expansion nested too deeply");
@@ -2924,7 +2924,7 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 
 	// The structural bytes, read off the word's unquoted literal runs: a quoted
 	// run or an expansion is a segment of its own and holds none.
-	arena_array<brace_mark> marks{_pool, 16};
+	tl::arena_array<brace_mark> marks{_pool, 16};
 	{
 		lexer lx{text};
 		for (;;) {

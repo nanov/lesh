@@ -281,7 +281,7 @@ void bench_prompt(bool jit) {
 	// and the write - once per render, the memo keeping it at one call.
 	std::printf("\nprompt render (render_full, warm)\n");
 	{
-		buffer_pool pool{BUFFER_POOL_SIZE};
+		tl::buffer_pool pool{BUFFER_POOL_SIZE};
 		runtime::shell_state state;
 		runtime::tree_walking_executor exec{pool, state};
 		char scratch[] = "/tmp/lesh-bench-XXXXXX";
@@ -465,7 +465,7 @@ void bench_lua_mode(bool engine) {
 		double best = 1e18;
 		for (int round = 0; round < 7; ++round)
 			best = std::min(best, time_ns(50, [&] {
-				buffer_pool pool{BUFFER_POOL_SIZE};
+				tl::buffer_pool pool{BUFFER_POOL_SIZE};
 				runtime::shell_state state;
 				runtime::tree_walking_executor exec{pool, state};
 				lua::runtime lua{state, exec, lua::locations{dir + "/config", dir + "/cache"}};
@@ -478,7 +478,7 @@ void bench_lua_mode(bool engine) {
 		std::printf("  %-44s %12.1f us\n", "startup (state, prelude, init)", best / 1000.0);
 	}
 
-	buffer_pool pool{BUFFER_POOL_SIZE};
+	tl::buffer_pool pool{BUFFER_POOL_SIZE};
 	runtime::shell_state state;
 	runtime::tree_walking_executor exec{pool, state};
 	lua::runtime lua{state, exec, lua::locations{dir + "/config", dir + "/cache"}};
@@ -677,7 +677,7 @@ void bench_reload(const std::string& config) {
 		&lesh_prompt_save_module,     &lesh_prompt_restore, &lesh_prompt_discard,
 	};
 	const auto fresh = [&](auto&& body) {
-		buffer_pool pool{BUFFER_POOL_SIZE};
+		tl::buffer_pool pool{BUFFER_POOL_SIZE};
 		runtime::shell_state state;
 		state.set_interactive(true);
 		runtime::tree_walking_executor exec{pool, state};
@@ -754,16 +754,16 @@ int main(int argc, char** argv) {
 
 	report_header("front end: lex + parse");
 	for (const auto& c : kCases) {
-		buffer_pool pool{BUFFER_POOL_SIZE};
-		metrics::allocations().reset();
+		tl::buffer_pool pool{BUFFER_POOL_SIZE};
+		tl::metrics::allocations().reset();
 		{
 			const syntax::tree t = syntax::parse(pool, c.source);
 			(void)t.node_count();
 		}
-		const auto counts = metrics::allocations();
+		const auto counts = tl::metrics::allocations();
 
 		const double ns = time_ns(kIterations, [&] {
-			buffer_pool inner{BUFFER_POOL_SIZE};
+			tl::buffer_pool inner{BUFFER_POOL_SIZE};
 			const syntax::tree t = syntax::parse(inner, c.source);
 			(void)t.node_count();
 		});
@@ -778,27 +778,27 @@ int main(int argc, char** argv) {
 		runtime::shell_state state;
 		std::ignore = state.set("HOME", "/home/tester");
 		for (const auto& c : kCases) {
-			buffer_pool pool{BUFFER_POOL_SIZE};
+			tl::buffer_pool pool{BUFFER_POOL_SIZE};
 			const syntax::tree t = syntax::parse(pool, c.source);
 			if (t[t.root()].children_count == 0)
 				continue;
 
-			metrics::allocations().reset();
+			tl::metrics::allocations().reset();
 			{
 				runtime::expander ex{pool, state};
-				arena_array<std::string_view> fields{pool, 8};
+				tl::arena_array<std::string_view> fields{pool, 8};
 				const syntax::node_index cmd = t.child_of(t[t.root()], 0);
 				if (t[cmd].kind == syntax::node_kind::simple_command)
 					for (uint32_t i = 0; i < t[cmd].children_count; ++i)
 						ex.expand_word(t, t.child_of(t[cmd], i), fields);
 			}
-			const auto counts = metrics::allocations();
+			const auto counts = tl::metrics::allocations();
 
 			const double ns = time_ns(kIterations, [&] {
-				buffer_pool inner{BUFFER_POOL_SIZE};
+				tl::buffer_pool inner{BUFFER_POOL_SIZE};
 				const syntax::tree u = syntax::parse(inner, c.source);
 				runtime::expander ex{inner, state};
-				arena_array<std::string_view> fields{inner, 8};
+				tl::arena_array<std::string_view> fields{inner, 8};
 				const syntax::node_index cmd = u.child_of(u[u.root()], 0);
 				if (u[cmd].kind == syntax::node_kind::simple_command)
 					for (uint32_t i = 0; i < u[cmd].children_count; ++i)
@@ -826,22 +826,22 @@ int main(int argc, char** argv) {
 			{"range {1..100}",     "echo {1..100}"},
 		};
 		for (const auto& c : array_cases) {
-			buffer_pool pool{BUFFER_POOL_SIZE};
+			tl::buffer_pool pool{BUFFER_POOL_SIZE};
 			const syntax::tree t = syntax::parse(pool, c.source);
-			metrics::allocations().reset();
+			tl::metrics::allocations().reset();
 			{
 				runtime::expander ex{pool, state, nullptr, true, &state, &state};
-				arena_array<std::string_view> fields{pool, 8};
+				tl::arena_array<std::string_view> fields{pool, 8};
 				const syntax::node_index cmd = t.child_of(t[t.root()], 0);
 				for (uint32_t k = 0; k < t[cmd].children_count; ++k)
 					ex.expand_word(t, t.child_of(t[cmd], k), fields);
 			}
-			const auto counts = metrics::allocations();
+			const auto counts = tl::metrics::allocations();
 			const double ns = time_ns(kIterations, [&] {
-				buffer_pool inner{BUFFER_POOL_SIZE};
+				tl::buffer_pool inner{BUFFER_POOL_SIZE};
 				const syntax::tree u = syntax::parse(inner, c.source);
 				runtime::expander ex{inner, state, nullptr, true, &state, &state};
-				arena_array<std::string_view> fields{inner, 8};
+				tl::arena_array<std::string_view> fields{inner, 8};
 				const syntax::node_index cmd = u.child_of(u[u.root()], 0);
 				for (uint32_t k = 0; k < u[cmd].children_count; ++k)
 					ex.expand_word(u, u.child_of(u[cmd], k), fields);
@@ -1354,7 +1354,7 @@ int main(int argc, char** argv) {
 			{"test ... condition", "i=0; while test $i -lt 100000; do i=$((i+1)); done"},
 		};
 		for (const auto& loop : loops) {
-			buffer_pool pool{BUFFER_POOL_SIZE};
+			tl::buffer_pool pool{BUFFER_POOL_SIZE};
 			runtime::shell_state state;
 			runtime::tree_walking_executor exec{pool, state};
 			const double ns =
@@ -1373,7 +1373,7 @@ int main(int argc, char** argv) {
 	// #259 and 131-135 ns after; Lua-bound 180-185 ns.
 	std::printf("\nkeystroke dispatch (step, warm)\n");
 	{
-		buffer_pool pool{BUFFER_POOL_SIZE};
+		tl::buffer_pool pool{BUFFER_POOL_SIZE};
 		runtime::shell_state state;
 		runtime::tree_walking_executor exec{pool, state};
 		char scratch[] = "/tmp/lesh-bench-XXXXXX";

@@ -141,7 +141,7 @@ enable_testing()
 #
 # Current graph:
 #
-#   lesh_options ──► lesh_substrate ──► lesh_syntax ──► lesh_runtime ──► lesh_lua ─┐
+#   lesh_leshtl ───► lesh_substrate ──► lesh_syntax ──► lesh_runtime ──► lesh_lua ─┐
 #                            │                                          ▲ ▼        ▼
 #                            └───────────► lesh_leshper ────────────────┴► lesh_ui ───────────► lesh
 #                                                                      │                       ▲
@@ -164,7 +164,8 @@ enable_testing()
 # text, arenas, grapheme widths and logging.
 #
 # One directory, one namespace, one target: `src/X/Y` is `lesh::X::Y`, with
-# `substrate/` the one flat exception. `lesh_ui` is the ONE library that links
+# `substrate/` the one flat exception and `leshtl/` the one short one (`lesh::tl`).
+# `lesh_leshtl` links `lesh_options`. `lesh_ui` is the ONE library that links
 # both `lesh_runtime` and `lesh_leshper`; `lesh_leshnici` is the layer above it
 # and is named only by `src/main.cpp`. See CONTEXT.md's "Layering".
 #
@@ -174,8 +175,20 @@ enable_testing()
 # linked any of them, so nothing here inherits a dependency by accident.
 # ---------------------------------------------------------------------------
 
-# substrate: arena, containers, assertions, character classification, the logger.
-# Depends on nothing.
+# leshtl: lesh's own template library (#350, ADR-0019) - the arena, the arena
+# containers and `inline_vector`, namespace `lesh::tl`, and the one allocation
+# entry point. Header-only, so INTERFACE. Below the substrate: `fork_guard.h`
+# counts the arena's allocations. The one header it takes from the substrate is
+# `substrate/assert.h`, a macro with no object code.
+add_library(lesh_leshtl INTERFACE
+	src/leshtl/arena.h
+	src/leshtl/arena_array.h
+	src/leshtl/arena_blocks.h
+	src/leshtl/inline_vector.h)
+target_link_libraries(lesh_leshtl INTERFACE lesh_options)
+
+# substrate: assertions, character classification, unicode, the logger and the
+# other OS-facing pieces. Depends on leshtl.
 #
 # STATIC rather than INTERFACE since #120: the logger owns two descriptors and a
 # gate word, and one translation unit has to own them or every linked target
@@ -188,8 +201,6 @@ enable_testing()
 # and cache their own.
 add_library(lesh_substrate STATIC
 	src/substrate/abi_status.h
-	src/substrate/arena.h
-	src/substrate/arena_blocks.h
 	src/substrate/args.cpp
 	src/substrate/args.h
 	src/substrate/assert.h
@@ -202,13 +213,12 @@ add_library(lesh_substrate STATIC
 	src/substrate/file_watch.h
 	src/substrate/fork_guard.h
 	src/substrate/grapheme.h
-	src/substrate/inline_vector.h
 	src/substrate/log.cpp
 	src/substrate/log.h
 	src/substrate/measure.h
 	src/substrate/traits.h
 	src/substrate/unicode_tables.h)
-target_link_libraries(lesh_substrate PUBLIC lesh_options)
+target_link_libraries(lesh_substrate PUBLIC lesh_leshtl)
 
 # syntax: lexer, tokens, and (later) the parser. The replacement front end.
 # Depends only on the substrate - never on legacy, never on the executor. That is
@@ -852,6 +862,7 @@ endif()
 # include is removed, and then breaks a file nobody touched.
 file(GLOB_RECURSE LESH_PUBLIC_HEADERS
 	RELATIVE ${PROJECT_SOURCE_DIR}/src
+	${PROJECT_SOURCE_DIR}/src/leshtl/*.h
 	${PROJECT_SOURCE_DIR}/src/substrate/*.h
 	${PROJECT_SOURCE_DIR}/src/syntax/*.h
 	${PROJECT_SOURCE_DIR}/src/fiber/*.h

@@ -75,12 +75,12 @@ namespace {
 
 class AllocationTest : public ::testing::Test {
 protected:
-	buffer_pool pool{BUFFER_POOL_SIZE};
+	tl::buffer_pool pool{BUFFER_POOL_SIZE};
 
-	void SetUp() override { metrics::allocations().reset(); }
+	void SetUp() override { tl::metrics::allocations().reset(); }
 
-	static size_t heap() { return metrics::allocations().heap_allocations; }
-	static size_t pooled() { return metrics::allocations().pool_allocations; }
+	static size_t heap() { return tl::metrics::allocations().heap_allocations; }
+	static size_t pooled() { return tl::metrics::allocations().pool_allocations; }
 };
 
 } // namespace
@@ -96,8 +96,8 @@ TEST_F(AllocationTest, ParsingNeverFallsBackToTheHeap) {
 	                        // (#104) - into the same arena, out of the same pool.
 	                        "echo $(ls -l foo | grep bar)",
 	                        "echo $(echo $(date)) \"$(uname -a)\""}) {
-		metrics::allocations().reset();
-		buffer_pool fresh{BUFFER_POOL_SIZE};
+		tl::metrics::allocations().reset();
+		tl::buffer_pool fresh{BUFFER_POOL_SIZE};
 		const syntax::tree t = syntax::parse(fresh, src);
 		EXPECT_EQ(heap(), 0u) << "parsing \"" << src << "\" fell back to malloc";
 		EXPECT_GT(t.node_count(), 0u);
@@ -109,11 +109,11 @@ TEST_F(AllocationTest, ParseCostIsFlatInInputComplexity) {
 	// parsed. If this grows, growth is no longer amortised and the arena is being
 	// used as a general allocator.
 	auto allocations_for = [](const char* src) {
-		metrics::allocations().reset();
-		buffer_pool fresh{BUFFER_POOL_SIZE};
+		tl::metrics::allocations().reset();
+		tl::buffer_pool fresh{BUFFER_POOL_SIZE};
 		const syntax::tree t = syntax::parse(fresh, src);
 		(void)t.node_count();
-		return metrics::allocations().pool_allocations;
+		return tl::metrics::allocations().pool_allocations;
 	};
 
 	const size_t simple = allocations_for("echo");
@@ -127,15 +127,15 @@ TEST_F(AllocationTest, LiteralWordsExpandWithoutAllocatingAtAll) {
 	// characters is handed back as a view into the source. Most words in most
 	// command lines are literal, so this is the common case, and paying an
 	// allocation for it would defeat the constraint outright.
-	buffer_pool fresh{BUFFER_POOL_SIZE};
+	tl::buffer_pool fresh{BUFFER_POOL_SIZE};
 	const syntax::tree t = syntax::parse(fresh, "echo hello world");
 	const syntax::node_index cmd = t.child_of(t[t.root()], 0);
 
 	runtime::shell_state state;
 	runtime::expander ex{fresh, state};
-	arena_array<std::string_view> fields{fresh, 8};
+	tl::arena_array<std::string_view> fields{fresh, 8};
 
-	metrics::allocations().reset();
+	tl::metrics::allocations().reset();
 	for (uint32_t i = 0; i < t[cmd].children_count; ++i)
 		ex.expand_word(t, t.child_of(t[cmd], i), fields);
 
@@ -150,13 +150,13 @@ TEST_F(AllocationTest, ExpansionNeverFallsBackToTheHeap) {
 	std::ignore = state.set("VAR", "value");
 	for (const char* src : {"echo $VAR", "echo pre$VAR-post", "echo \"a $VAR b\"",
 	                        "echo '$VAR'", "echo $VAR$VAR"}) {
-		buffer_pool fresh{BUFFER_POOL_SIZE};
+		tl::buffer_pool fresh{BUFFER_POOL_SIZE};
 		const syntax::tree t = syntax::parse(fresh, src);
 		const syntax::node_index cmd = t.child_of(t[t.root()], 0);
 
-		metrics::allocations().reset();
+		tl::metrics::allocations().reset();
 		runtime::expander ex{fresh, state};
-		arena_array<std::string_view> fields{fresh, 8};
+		tl::arena_array<std::string_view> fields{fresh, 8};
 		for (uint32_t i = 0; i < t[cmd].children_count; ++i)
 			ex.expand_word(t, t.child_of(t[cmd], i), fields);
 
@@ -167,7 +167,7 @@ TEST_F(AllocationTest, ExpansionNeverFallsBackToTheHeap) {
 TEST_F(AllocationTest, LexingAllocatesNothingWhatsoever) {
 	// The lexer owns no memory at all - that is what makes it safe to run on every
 	// keystroke over a buffer the editor owns.
-	metrics::allocations().reset();
+	tl::metrics::allocations().reset();
 	syntax::lexer lx{"echo \"hello $USER\" | grep x > out"};
 	while (lx.next().kind != syntax::token_kind::end) {}
 	EXPECT_EQ(pooled(), 0u);
@@ -2044,7 +2044,7 @@ size_t lesh_side(size_t counted, std::uint64_t lua_made) {
 
 struct lua_editor {
 	lesh::testing::temp_path dir;
-	buffer_pool pool{BUFFER_POOL_SIZE};
+	tl::buffer_pool pool{BUFFER_POOL_SIZE};
 	runtime::shell_state shell;
 	runtime::tree_walking_executor executor{pool, shell};
 	lua::runtime lua{shell, executor, lua::locations{dir.file("config"), dir.file("cache")}};
@@ -2707,7 +2707,7 @@ TEST_F(AllocationTest, AnArrayAssignmentCommandIsArenaOnly) {
 	runtime::tree_walking_executor executor{pool, state};
 	const syntax::tree t = syntax::parse(pool, "f=(a b c)");
 	ASSERT_EQ(executor.run(t), 0);
-	metrics::allocations().reset();
+	tl::metrics::allocations().reset();
 	int status = -1;
 	const size_t counted = mallocs_during([&] { status = executor.run(t); });
 	EXPECT_EQ(status, 0);
@@ -2729,13 +2729,13 @@ TEST_F(AllocationTest, ExpandingAnArrayNeverFallsBackToTheHeap) {
 		const uint32_t lesh = zo::preset_flags(runtime::emulation::lesh);
 		const uint32_t split = zo::flag(zo::opt::shwordsplit) | zo::flag(zo::opt::globsubst);
 		for (const uint32_t flags : {lesh, lesh | split}) {
-			buffer_pool fresh{BUFFER_POOL_SIZE};
+			tl::buffer_pool fresh{BUFFER_POOL_SIZE};
 			const syntax::tree t = syntax::parse(fresh, src);
 			const syntax::node_index cmd = t.child_of(t[t.root()], 0);
-			metrics::allocations().reset();
+			tl::metrics::allocations().reset();
 			runtime::expander ex{fresh, state, nullptr, true, &state, &state, false,
 			                     zo::option_flags{flags}};
-			arena_array<std::string_view> fields{fresh, 8};
+			tl::arena_array<std::string_view> fields{fresh, 8};
 			const size_t counted = mallocs_during([&] {
 				for (uint32_t i = 0; i < t[cmd].children_count; ++i)
 					std::ignore = ex.expand_word(t, t.child_of(t[cmd], i), fields);
@@ -2751,12 +2751,12 @@ TEST_F(AllocationTest, BraceExpansionStaysInTheArena) {
 	// `{`; one with a group leaves the fast path and must not leave the arena.
 	runtime::shell_state state;
 	for (const char* src : {"echo {a,b}", "echo pre{1..20}post", "echo {a,b}{1..3}"}) {
-		buffer_pool fresh{BUFFER_POOL_SIZE};
+		tl::buffer_pool fresh{BUFFER_POOL_SIZE};
 		const syntax::tree t = syntax::parse(fresh, src);
 		const syntax::node_index cmd = t.child_of(t[t.root()], 0);
-		metrics::allocations().reset();
+		tl::metrics::allocations().reset();
 		runtime::expander ex{fresh, state, nullptr, true, &state, &state};
-		arena_array<std::string_view> fields{fresh, 8};
+		tl::arena_array<std::string_view> fields{fresh, 8};
 		const size_t counted = mallocs_during([&] {
 			for (uint32_t i = 0; i < t[cmd].children_count; ++i)
 				std::ignore = ex.expand_word(t, t.child_of(t[cmd], i), fields);
@@ -2792,7 +2792,7 @@ TEST_F(AllocationTest, AssigningAnElementInPlaceCostsNoHeap) {
 namespace {
 
 // Mallocs for one warm run of `source`, after two runs to warm it.
-size_t warm_run_mallocs(runtime::shell_state& state, buffer_pool& pool, const char* source) {
+size_t warm_run_mallocs(runtime::shell_state& state, tl::buffer_pool& pool, const char* source) {
 	runtime::tree_walking_executor executor{pool, state};
 	const syntax::tree t = syntax::parse(pool, source);
 	std::fflush(stdout);
@@ -2887,19 +2887,19 @@ namespace {
 // Mallocs for one warm expansion of `pattern`, in a pool big enough to hold it,
 // and the arena's own heap fallbacks during it - which must be none.
 std::pair<size_t, size_t> warm_glob_mallocs(const std::string& pattern, size_t& matched) {
-	buffer_pool big{1 << 20};
+	tl::buffer_pool big{1 << 20};
 	char* const mark = big.at();
 	const auto once = [&] {
-		arena_blocks blocks{big};
-		arena_array<std::string_view> out{big, 0};
+		tl::arena_blocks blocks{big};
+		tl::arena_array<std::string_view> out{big, 0};
 		std::ignore = runtime::expand_pathnames(blocks, pattern, out);
 		matched = out.size();
 	};
 	once();
 	big.reset(mark);
-	metrics::allocations().reset();
+	tl::metrics::allocations().reset();
 	const size_t counted = mallocs_during(once);
-	return {counted, metrics::allocations().heap_allocations};
+	return {counted, tl::metrics::allocations().heap_allocations};
 }
 
 // Mallocs for reading `dirs` with nothing but libc's directory stream.
@@ -2970,7 +2970,7 @@ struct warm_loop_cost {
 };
 
 // What 10,000 turns of `body` cost once 20 turns have warmed the shell.
-warm_loop_cost warm_loop(buffer_pool& pool, const char* body) {
+warm_loop_cost warm_loop(tl::buffer_pool& pool, const char* body) {
 	runtime::shell_state state;
 	runtime::tree_walking_executor executor{pool, state};
 	const syntax::tree define =
@@ -2983,11 +2983,11 @@ warm_loop_cost warm_loop(buffer_pool& pool, const char* body) {
 	const syntax::tree warm = syntax::parse(pool, warm_text);
 	const syntax::tree loop = syntax::parse(pool, loop_text);
 	EXPECT_EQ(executor.run(warm), 0) << body;
-	metrics::allocations().reset();
+	tl::metrics::allocations().reset();
 	int status = -1;
 	warm_loop_cost cost;
 	cost.mallocs = mallocs_during([&] { status = executor.run(loop); });
-	cost.heap_fallbacks = metrics::allocations().heap_allocations;
+	cost.heap_fallbacks = tl::metrics::allocations().heap_allocations;
 	EXPECT_EQ(status, 0) << body;
 	std::string_view i;
 	EXPECT_TRUE(state.lookup("i", i));
@@ -3025,7 +3025,7 @@ TEST_F(AllocationTest, AScriptOfManyCommandsStaysInTheArena) {
 	std::string script;
 	for (int i = 0; i < 2000; ++i)
 		script += "x=" + std::to_string(i) + "; : \"$x\" a b c\n";
-	metrics::allocations().reset();
+	tl::metrics::allocations().reset();
 	EXPECT_EQ(executor.run_input(script, false), 0);
 	EXPECT_EQ(heap(), 0u) << "a long script's commands overflowed the arena";
 }

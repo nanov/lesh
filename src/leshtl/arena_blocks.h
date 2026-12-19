@@ -1,12 +1,12 @@
 #pragma once
 
-#include "substrate/arena.h"
-#include "substrate/arena_array.h"
+#include "leshtl/arena.h"
+#include "leshtl/arena_array.h"
 
 #include <cstddef>
 #include <cstdlib>
 
-namespace lesh {
+namespace lesh::tl {
 
 // THE HEAP FALLBACKS ONE SCOPE HAS TAKEN OUT OF AN ARENA, AND THE DESTRUCTOR
 // THAT GIVES THEM BACK.
@@ -102,4 +102,4 @@ private:
 	arena_array<char*> _owned;
 };
 
-} // namespace lesh
+} // namespace lesh::tl

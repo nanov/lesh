@@ -24,7 +24,7 @@
 #include "runtime/executor.h"
 #include "runtime/history_store.h"
 #include "runtime/shell_state.h"
-#include "substrate/arena.h"
+#include "leshtl/arena.h"
 #include "substrate/assert.h"
 #include "substrate/log.h"
 #include "syntax/parser.h"
@@ -69,7 +69,7 @@ bool shell_syntax_layer::line_is_complete(std::string_view line) const {
 	// `alias l='while true; do'` accepts rather than continuing - a line the
 	// executor will then report as incomplete, which is what a shell that
 	// misjudged does anyway.
-	static thread_local buffer_pool scratch{BUFFER_POOL_SIZE};
+	static thread_local tl::buffer_pool scratch{BUFFER_POOL_SIZE};
 	static thread_local char* const base = scratch.at();
 	scratch.reset(base);
 
@@ -493,7 +493,7 @@ void fill_wall_clock(prompt_facts& into) noexcept {
 // the leak gate expect zero.
 class session final : public shell_side {
 public:
-	session(runtime::shell_state& state, buffer_pool& pool, const provider_bundle& providers,
+	session(runtime::shell_state& state, tl::buffer_pool& pool, const provider_bundle& providers,
 	        int in, int out, prompt_extension_installer install_extensions);
 
 	~session() override;
@@ -758,7 +758,7 @@ loop_options options_for(const provider_bundle& providers, bool manage_terminal)
 	return options;
 }
 
-session::session(runtime::shell_state& state, buffer_pool& pool,
+session::session(runtime::shell_state& state, tl::buffer_pool& pool,
                  const provider_bundle& providers, int in, int out,
                  prompt_extension_installer install_extensions)
 	: _state(state),
@@ -1766,7 +1766,7 @@ int session::run(std::string_view rc_path, const lua::locations* lua) {
 
 } // namespace
 
-int run_interactive_shell(runtime::shell_state& state, buffer_pool& pool,
+int run_interactive_shell(runtime::shell_state& state, tl::buffer_pool& pool,
                           const provider_bundle& given, int in, int out,
                           std::string_view rc_path,
                           prompt_extension_installer install_extensions,

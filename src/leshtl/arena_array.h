@@ -1,6 +1,6 @@
 #pragma once
 
-#include "substrate/arena.h"
+#include "leshtl/arena.h"
 #include "substrate/assert.h"
 
 #include <cstddef>
@@ -8,7 +8,7 @@
 #include <cstring>
 #include <type_traits>
 
-namespace lesh {
+namespace lesh::tl {
 
 // Append-only array backed by an arena.
 //
@@ -132,4 +132,4 @@ private:
 #endif
 };
 
-} // namespace lesh
+} // namespace lesh::tl

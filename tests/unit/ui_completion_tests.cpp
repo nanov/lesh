@@ -6,7 +6,7 @@
 #include "ui/shell_knowledge.h"
 #include "leshper/state.h"
 #include "runtime/shell_state.h"
-#include "substrate/arena.h"
+#include "leshtl/arena.h"
 #include "ui/shell_state_knowledge.h"
 
 #include <gtest/gtest.h>
@@ -635,7 +635,7 @@ TEST(UiCompleteKnowledge, TheThreeTablesEnumerateThroughTheAdapter) {
 }
 
 TEST(UiCompleteKnowledge, FunctionsEnumerateSortedAndByNameOnly) {
-	lesh::buffer_pool pool{1 << 16};
+	lesh::tl::buffer_pool pool{1 << 16};
 	lesh::runtime::shell_state state;
 	const lesh::syntax::tree parsed =
 		lesh::syntax::parse(pool, "zeta() { :; }\nalpha() { :; }\n", nullptr);

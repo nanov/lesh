@@ -2079,7 +2079,7 @@ TEST(UiLoopForkGuard, TheGuardCountsAllocationsBetweenForkAndExec) {
 #ifdef LESH_ENABLE_ASSERTS
 	// One arena allocation is visible to the guard, which is what makes the
 	// assertion in its destructor mean something rather than always passing.
-	lesh::buffer_pool arena{256};
+	lesh::tl::buffer_pool arena{256};
 	char* scratch_bytes = nullptr;
 	(void)arena.allocate(16, scratch_bytes);
 	EXPECT_GT(guard.allocations_since_entry(), 0u);

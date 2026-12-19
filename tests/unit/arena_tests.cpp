@@ -1,4 +1,4 @@
-#include "substrate/arena.h"
+#include "leshtl/arena.h"
 
 #include <gtest/gtest.h>
 
@@ -28,7 +28,7 @@ void release_if_heap(bool from_pool, char* p) {
 } // namespace
 
 TEST(Arena, AllocatesFromItsOwnStorageWhileItFits) {
-	lesh::buffer_pool pool{256};
+	lesh::tl::buffer_pool pool{256};
 	char* a = nullptr;
 	ASSERT_TRUE(pool.allocate(16, a));
 	ASSERT_NE(a, nullptr);
@@ -36,7 +36,7 @@ TEST(Arena, AllocatesFromItsOwnStorageWhileItFits) {
 }
 
 TEST(Arena, SuccessiveAllocationsDoNotOverlap) {
-	lesh::buffer_pool pool{256};
+	lesh::tl::buffer_pool pool{256};
 	char *a = nullptr, *b = nullptr;
 	ASSERT_TRUE(pool.allocate(32, a));
 	ASSERT_TRUE(pool.allocate(32, b));
@@ -51,7 +51,7 @@ TEST(Arena, SuccessiveAllocationsDoNotOverlap) {
 }
 
 TEST(Arena, ContentsSurviveLaterAllocations) {
-	lesh::buffer_pool pool{1024};
+	lesh::tl::buffer_pool pool{1024};
 	char* first = nullptr;
 	ASSERT_TRUE(pool.allocate(8, first));
 	std::memcpy(first, "abcdefg", 8);
@@ -63,7 +63,7 @@ TEST(Arena, ContentsSurviveLaterAllocations) {
 }
 
 TEST(Arena, OverflowFallsBackToTheHeapAndSaysSo) {
-	lesh::buffer_pool pool{64};
+	lesh::tl::buffer_pool pool{64};
 	char* big = nullptr;
 	const bool from_pool = pool.allocate(4096, big);
 	EXPECT_FALSE(from_pool) << "a request larger than the pool cannot come from it";
@@ -78,7 +78,7 @@ TEST(Arena, OverflowMemoryIsFreeCompatible) {
 	// This is the regression test for eb32f5a. Allocating with new char[] and
 	// releasing with free() is undefined; ASan catches it. Only fires on the
 	// overflow path, which is why it went unnoticed for so long.
-	lesh::buffer_pool pool{16};
+	lesh::tl::buffer_pool pool{16};
 	for (int i = 0; i < 8; ++i) {
 		char* p = nullptr;
 		const bool from_pool = pool.allocate(1024, p);
@@ -89,7 +89,7 @@ TEST(Arena, OverflowMemoryIsFreeCompatible) {
 }
 
 TEST(Arena, ResetRewindsToAMark) {
-	lesh::buffer_pool pool{256};
+	lesh::tl::buffer_pool pool{256};
 	char* mark = pool.at();
 	char* a = nullptr;
 	ASSERT_TRUE(pool.allocate(64, a));
@@ -105,7 +105,7 @@ TEST(Arena, ResetRewindsToAMark) {
 TEST(Arena, ResetToAnInnerMarkUnwindsOnlyThatFar) {
 	// Nested parse states rely on this: each records where it started and rewinds
 	// to exactly there, so an inner state cannot free an outer state's memory.
-	lesh::buffer_pool pool{512};
+	lesh::tl::buffer_pool pool{512};
 	char* outer_mark = pool.at();
 	char* outer = nullptr;
 	ASSERT_TRUE(pool.allocate(32, outer));
@@ -122,7 +122,7 @@ TEST(Arena, ResetToAnInnerMarkUnwindsOnlyThatFar) {
 }
 
 TEST(Arena, ReallocateGrowsInPlaceWhenItFits) {
-	lesh::buffer_pool pool{1024};
+	lesh::tl::buffer_pool pool{1024};
 	char* p = nullptr;
 	ASSERT_TRUE(pool.allocate(16, p));
 	std::memcpy(p, "hello", 6);
@@ -134,7 +134,7 @@ TEST(Arena, ReallocateGrowsInPlaceWhenItFits) {
 }
 
 TEST(Arena, ReallocateBeyondCapacityCopiesToTheHeap) {
-	lesh::buffer_pool pool{64};
+	lesh::tl::buffer_pool pool{64};
 	char* p = nullptr;
 	ASSERT_TRUE(pool.allocate(16, p));
 	std::memcpy(p, "hello", 6);
@@ -152,7 +152,7 @@ TEST(Arena, InPlaceGrowthIsWhatDistinguishesItFromStdPmr) {
 	// replaced by std::pmr::monotonic_buffer_resource (issue #16): pmr offers
 	// release() - free everything - but no rewind-to-a-mark, and libc++ allocates
 	// downward, which makes growing the last allocation in place impossible.
-	lesh::buffer_pool pool{4096};
+	lesh::tl::buffer_pool pool{4096};
 	char* p = nullptr;
 	ASSERT_TRUE(pool.allocate(8, p));
 	char* grown = nullptr;
@@ -161,7 +161,7 @@ TEST(Arena, InPlaceGrowthIsWhatDistinguishesItFromStdPmr) {
 }
 
 TEST(Arena, ManyAllocationsUpToCapacity) {
-	lesh::buffer_pool pool{1024};
+	lesh::tl::buffer_pool pool{1024};
 	std::vector<char*> ptrs;
 	int from_pool_count = 0;
 	for (int i = 0; i < 200; ++i) {
@@ -178,11 +178,11 @@ TEST(Arena, ManyAllocationsUpToCapacity) {
 
 // --- arena_array -------------------------------------------------------------
 
-#include "substrate/arena_array.h"
+#include "leshtl/arena_array.h"
 
 TEST(ArenaArray, AppendAndIndexRoundTrip) {
-	lesh::buffer_pool pool{4096};
-	lesh::arena_array<int> a{pool, 4};
+	lesh::tl::buffer_pool pool{4096};
+	lesh::tl::arena_array<int> a{pool, 4};
 	for (int i = 0; i < 50; ++i)
 		EXPECT_EQ(a.push(i), static_cast<uint32_t>(i));
 	ASSERT_EQ(a.size(), 50u);
@@ -191,8 +191,8 @@ TEST(ArenaArray, AppendAndIndexRoundTrip) {
 }
 
 TEST(ArenaArray, TruncateUnwindsWithoutLosingWhatRemains) {
-	lesh::buffer_pool pool{4096};
-	lesh::arena_array<int> a{pool, 4};
+	lesh::tl::buffer_pool pool{4096};
+	lesh::tl::arena_array<int> a{pool, 4};
 	for (int i = 0; i < 10; ++i)
 		a.push(i);
 	a.truncate(3);
@@ -210,9 +210,9 @@ TEST(ArenaArray, ReleasesBlocksTakenFromTheArenaHeapFallback) {
 	// leaked 13 KB across 17 blocks, and LeakSanitizer is what caught it.
 	//
 	// The pool here is deliberately far too small, so every growth overflows.
-	lesh::buffer_pool pool{8};
+	lesh::tl::buffer_pool pool{8};
 	for (int round = 0; round < 20; ++round) {
-		lesh::arena_array<int> a{pool, 2};
+		lesh::tl::arena_array<int> a{pool, 2};
 		for (int i = 0; i < 100; ++i)
 			a.push(i);
 		EXPECT_EQ(a[99], 99);
@@ -223,12 +223,12 @@ TEST(ArenaArray, ReleasesBlocksTakenFromTheArenaHeapFallback) {
 TEST(ArenaArray, MoveLeavesTheSourceHarmless) {
 	// A defaulted move would leave both objects holding the same pointer and both
 	// destructors would free it.
-	lesh::buffer_pool pool{8};
-	lesh::arena_array<int> a{pool, 2};
+	lesh::tl::buffer_pool pool{8};
+	lesh::tl::arena_array<int> a{pool, 2};
 	for (int i = 0; i < 40; ++i)
 		a.push(i);
 
-	lesh::arena_array<int> b{std::move(a)};
+	lesh::tl::arena_array<int> b{std::move(a)};
 	EXPECT_EQ(b.size(), 40u);
 	EXPECT_EQ(b[39], 39);
 	EXPECT_EQ(a.size(), 0u);
@@ -240,7 +240,7 @@ TEST(Arena, ReturnsSuitablyAlignedMemory) {
 	// byte buffers and undefined for anything with an alignment requirement.
 	// UBSan caught a 4-byte-aligned type landing on an odd address; the arena
 	// tests missed it because they only ever allocated chars.
-	lesh::buffer_pool pool{4096};
+	lesh::tl::buffer_pool pool{4096};
 	char* pad = nullptr;
 	ASSERT_TRUE(pool.allocate(1, pad, 1));  // deliberately misalign the cursor
 
@@ -259,12 +259,12 @@ TEST(Arena, ReturnsSuitablyAlignedMemory) {
 // would sit above the mark the scope rewinds to. Growing one made inside the
 // scope is fine, and so is growing the outer one once the scope has closed.
 TEST(ArenaArray, GrowingInsideTheRewindScopeItPredatesIsAllowedOnlyAfter) {
-	lesh::buffer_pool pool{4096};
-	lesh::arena_array<int> outer{pool, 2};
+	lesh::tl::buffer_pool pool{4096};
+	lesh::tl::arena_array<int> outer{pool, 2};
 	outer.push(1);
 	{
-		const lesh::rewind_scope scope{pool};
-		lesh::arena_array<int> inner{pool, 1};
+		const lesh::tl::rewind_scope scope{pool};
+		lesh::tl::arena_array<int> inner{pool, 1};
 		for (int i = 0; i < 64; ++i)
 			inner.push(i);
 		EXPECT_EQ(inner.size(), 64u);
@@ -277,10 +277,10 @@ TEST(ArenaArray, GrowingInsideTheRewindScopeItPredatesIsAllowedOnlyAfter) {
 #ifdef LESH_ENABLE_ASSERTS
 namespace {
 void grow_an_array_inside_a_scope_it_predates() {
-	lesh::buffer_pool pool{4096};
-	lesh::arena_array<int> outer{pool, 1};
+	lesh::tl::buffer_pool pool{4096};
+	lesh::tl::arena_array<int> outer{pool, 1};
 	outer.push(1);
-	const lesh::rewind_scope scope{pool};
+	const lesh::tl::rewind_scope scope{pool};
 	outer.push(2);
 }
 } // namespace
