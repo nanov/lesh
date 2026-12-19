@@ -32,6 +32,10 @@
 #include <filesystem>
 #include <fstream>
 #include <locale.h>
+#include <cstring>
+#if defined(__APPLE__)
+#include <xlocale.h>  // `strcoll_l`, which <string.h> declares only through it
+#endif
 #include <span>
 #include <sstream>
 #include <string>
@@ -1575,6 +1579,68 @@ TEST_F(LeshniciUtilitiesTest, LsMinusRReversesTheCollatedOrderAndSoDoesTheTieBre
 	EXPECT_EQ(capture("ls -1tr " + data), backwards);
 	// `-S` ties on size the same way: every fixture file is empty.
 	EXPECT_EQ(capture("ls -1S " + data), forwards);
+}
+
+// THE ORDER IS `std::sort` OVER `strcoll_l`, EXACTLY - ties included. The name
+// tie-break no longer calls `strcoll_l` on Darwin: it decodes every name once and
+// calls `wcscoll_l` on the wide forms, which is what `strcoll_l` does inside after
+// decoding both strings itself on every call. This case is the proof that the
+// shortcut changed nothing. The expected listing is built here the old way: the
+// directory's own order (`ls -f`, which is `readdir`'s) handed to `std::sort`
+// with `strcoll_l` on the locale `collate::locale()` builds.
+//
+// THE FIXTURE CARRIES TIES ON PURPOSE. Darwin's collation tables leave whole
+// scripts unweighted - under `en_US.UTF-8` every CJK and Cyrillic name compares
+// EQUAL to every other - so their order in the listing is whatever `std::sort`
+// made of `readdir`'s order, and only a comparator that answers every pair the
+// way `strcoll_l` does reproduces it. Punctuation, digits, case pairs, NFD and
+// precomposed accents cover the weighted half.
+TEST_F(LeshniciUtilitiesTest, LsOrderIsStdSortOverStrcollInEveryInstalledLocale) {
+	static constexpr const char* kNames[] = {
+		"a-b", "ab-", "-ab", "a b", "a_b", "a.b", "a~b", "AB-x", "x1", "x-1", "x 1",
+		"x10", "x2", "Zeta", "zeta-", "_under", "~tilde", "#hash", "(paren)",
+		"é1", "e\xcc\x81" "2", "ä3", "Å4", "ø5", "ß6", "ss7", "č8", "ﬁ9", "Ω10",
+		"日本", "本日", "日", "ж", "Жук", "ア", "ｱ", "😀", "Ａ", ".hidden", "..double",
+	};
+	for (const char* name : kNames)
+		write_file(name, "");
+
+	const char* const locales[] = {"C",           "POSIX",       "C.UTF-8",
+	                               "en_US.UTF-8", "sv_SE.UTF-8", "cs_CZ.UTF-8",
+	                               "ru_RU.UTF-8", "ja_JP.UTF-8", "en_US.ISO8859-1"};
+	int checked = 0;
+	for (const char* name : locales) {
+		if (!locale_exists(name))
+			continue;
+		const scoped_locale held{name};
+		std::vector<std::string> in_directory_order;
+		std::istringstream unsorted{capture("ls -f " + data)};
+		for (std::string line; std::getline(unsorted, line);)
+			in_directory_order.push_back(line);
+		ASSERT_EQ(in_directory_order.size(), std::size(kNames) + 2) << name;  // `.` `..`
+
+		const ::locale_t collation =
+			::newlocale(LC_COLLATE_MASK | LC_CTYPE_MASK, name, static_cast<::locale_t>(nullptr));
+		ASSERT_NE(collation, nullptr) << name;
+		// `-r` swaps the comparator's arguments, so it is the same claim from the
+		// other side - and with ties it is NOT the forward list read backwards.
+		const auto sorted = [&](bool reverse) {
+			std::vector<std::string> names = in_directory_order;
+			std::sort(names.begin(), names.end(), [&](const std::string& a, const std::string& b) {
+				return (reverse ? ::strcoll_l(b.c_str(), a.c_str(), collation)
+				                : ::strcoll_l(a.c_str(), b.c_str(), collation)) < 0;
+			});
+			std::string listing;
+			for (const std::string& one : names)
+				listing += one + "\n";
+			return listing;
+		};
+		EXPECT_EQ(capture("ls -1a " + data), sorted(false)) << name;
+		EXPECT_EQ(capture("ls -1ar " + data), sorted(true)) << name;
+		::freelocale(collation);
+		++checked;
+	}
+	EXPECT_GE(checked, 1) << "the C locale always exists";
 }
 
 TEST_F(LeshniciUtilitiesTest, ALocaleTheSystemDoesNotHaveFallsBackToByteOrder) {
