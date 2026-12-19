@@ -47,15 +47,16 @@
 #include "leshper/abi.h"
 #include "leshtl/function_ref.h"
 #include "syntax/token.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
+#include <iterator>
 #include <memory>
+#include <type_traits>
 #include <span>
-#include <string>
 #include <string_view>
-#include <vector>
 
 namespace lesh::ui {
 
@@ -160,16 +161,25 @@ public:
 class vector_history_source final : public history_source {
 public:
 	vector_history_source() = default;
-	explicit vector_history_source(std::vector<std::string> entries) noexcept
+	explicit vector_history_source(tl::vector<tl::small_string> entries) noexcept
 		: _entries(std::move(entries)) {}
+	// From any range of strings, oldest first: what a test or a bench builds
+	// its history from.
+	template <typename Range>
+		requires(!std::is_same_v<std::remove_cvref_t<Range>, tl::vector<tl::small_string>>
+		         && requires(const Range& r) { std::string_view{*std::begin(r)}; })
+	explicit vector_history_source(const Range& entries) {
+		for (const auto& one : entries)
+			_entries.emplace_back(std::string_view{one});
+	}
 
 	void for_each_newest_first(tl::function_ref<bool(std::string_view)> fn) const override;
 
-	void append(std::string entry) { _entries.push_back(std::move(entry)); }
+	void append(tl::small_string entry) { _entries.push_back(std::move(entry)); }
 	[[nodiscard]] std::size_t size() const noexcept { return _entries.size(); }
 
 private:
-	std::vector<std::string> _entries;
+	tl::vector<tl::small_string> _entries;
 };
 
 // The searcher.
@@ -256,10 +266,10 @@ public:
 	};
 
 	// Answers false to end the walk.
-	using match_sink = std::function<bool(const match&)>;
+	using match_sink = tl::function_ref<bool(const match&)>;
 	// Answers true when the work has been superseded and should be abandoned.
 	// May be empty, which means "never cancelled".
-	using cancel_poll = std::function<bool()>;
+	using cancel_poll = tl::function_ref<bool()>;
 
 	// HOW MANY ENTRIES THE WALK EXAMINES BETWEEN CANCELLATION POLLS (#206).
 	//
@@ -312,7 +322,7 @@ public:
 	// mode agreeing on it is what makes the search UI's transition from "no
 	// query" to "one character typed" continuous.
 	outcome run(std::string_view query, const history_source& source,
-	            const match_sink& on_match, const cancel_poll& cancelled = {});
+	            match_sink on_match, cancel_poll cancelled = {});
 
 	// Does `entry` match `query`, and where? The single-entry half of `run`,
 	// exposed because it is the whole of the mode semantics and a test that
@@ -343,15 +353,15 @@ private:
 	// ordinary tokens rather than as a body. For a search that is the right
 	// trade: the user is looking for text they typed, and the text they typed
 	// is what command mode shows them.
-	static void lex_into(std::string_view text, std::vector<syntax::token>& out);
+	static void lex_into(std::string_view text, tl::vector<syntax::token>& out);
 
 	options _options{};
 	// Token mode only. Offsets into the query and the entry respectively; both
 	// are reused across calls, which is the whole reason this is a type and not
 	// a free function.
-	std::vector<syntax::token> _query_tokens;
-	std::vector<syntax::token> _entry_tokens;
-	std::vector<range> _ranges;
+	tl::vector<syntax::token> _query_tokens;
+	tl::vector<syntax::token> _entry_tokens;
+	tl::vector<range> _ranges;
 };
 
 // ---------------------------------------------------------------------------

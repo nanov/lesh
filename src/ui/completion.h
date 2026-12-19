@@ -57,12 +57,12 @@
 
 #include "ui/shell_knowledge.h"
 #include "leshper/state.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <string_view>
-#include <vector>
 
 namespace lesh::ui {
 
@@ -107,7 +107,7 @@ struct completion_result {
 	std::size_t replace_to = 0;
 
 	// Sorted by text, de-duplicated by text.
-	std::vector<candidate> candidates;
+	tl::vector<candidate> candidates;
 
 	void clear() noexcept {
 		replace_from = 0;
@@ -146,7 +146,7 @@ public:
 	directory_reader& operator=(const directory_reader&) = delete;
 
 	struct entry {
-		std::string name;
+		tl::small_string name;
 		bool directory = false;
 		bool executable = false;
 		bool symlink = false;
@@ -156,7 +156,7 @@ public:
 	// directory cannot be read, which a completer answers with no candidates
 	// rather than with a diagnostic: half a path that does not exist yet is what
 	// someone typing looks like.
-	virtual bool read(std::string_view path, std::vector<entry>& into) const = 0;
+	virtual bool read(std::string_view path, tl::vector<entry>& into) const = 0;
 };
 
 // The real one: `opendir`/`readdir`, `stat` only where `d_type` cannot answer.
@@ -214,16 +214,16 @@ private:
 	// One domain, one call into the shell's tables, filtered by prefix.
 	// `scratch` is the caller's, reused across the domains of one Tab.
 	void gather_names(name_domain which, leshper::pager_kind kind, std::string_view typed,
-	                  std::vector<candidate>& out, std::vector<std::string>& scratch) const;
+	                  tl::vector<candidate>& out, tl::vector<tl::small_string>& scratch) const;
 	// The three tables plus the `$PATH` walk.
-	void gather_commands(std::string_view typed, std::vector<candidate>& out,
-	                     std::vector<std::string>& scratch) const;
+	void gather_commands(std::string_view typed, tl::vector<candidate>& out,
+	                     tl::vector<tl::small_string>& scratch) const;
 	void gather_paths(std::string_view directory, std::string_view typed,
-	                  std::vector<candidate>& out) const;
+	                  tl::vector<candidate>& out) const;
 
-	void gather_cached_commands(std::string_view typed, std::vector<candidate>& out) const;
+	void gather_cached_commands(std::string_view typed, tl::vector<candidate>& out) const;
 	void gather_cached_paths(std::string_view where, std::string_view typed,
-	                         std::vector<candidate>& out) const;
+	                         tl::vector<candidate>& out) const;
 
 	const shell_knowledge* _knowledge;
 	const directory_reader* _directories;
@@ -268,11 +268,10 @@ struct token_under_cursor {
 [[nodiscard]] bool needs_quoting(std::string_view text) noexcept;
 
 // `text` with every such byte backslash-escaped, appended to `into`.
-void quote_into(std::string_view text, std::string& into);
 void quote_into(std::string_view text, tl::small_string& into);
 
 // The reverse, for matching what the user typed against real names: backslash
 // escapes removed, quotes taken literally-as-delimiters. Appended to `into`.
-void unquote_into(std::string_view text, std::string& into);
+void unquote_into(std::string_view text, tl::small_string& into);
 
 } // namespace lesh::ui

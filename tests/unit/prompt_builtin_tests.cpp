@@ -3,6 +3,7 @@
 #include "runtime/shell_state.h"
 
 #include "temp_path.h"
+#include "leshtl_print.h"
 
 #include <gtest/gtest.h>
 
@@ -66,9 +67,11 @@ public:
 	// tests unable to say which surface was asked.
 	mutable std::vector<std::string> calls;
 
-	void module_names(std::vector<std::string>& into) const override {
+	void module_names(lesh::tl::vector<lesh::tl::small_string>& into) const override {
 		_note("names()");
-		into = modules;
+		into.clear();
+		for (const std::string& one : modules)
+			into.emplace_back(one);
 	}
 
 	outcome clear(surface which) override {
@@ -84,11 +87,11 @@ public:
 	}
 
 	outcome set(surface which, std::string_view template_text,
-	            std::string& error_out) override {
+	            lesh::tl::small_string& error_out) override {
 		_note(std::string{"set("}.append(name_of(which)).append(",")
 		          .append(template_text).append(")"));
 		if (set_answer != outcome::ok) {
-			error_out = set_error;
+			error_out.assign(set_error);
 			// ATOMIC ON REFUSAL, which is the promise the header records and the
 			// thing a real console owes its caller. The fake keeps it so that a test
 			// asserting "the prompt is unchanged" is asserting something the builtin
@@ -99,9 +102,9 @@ public:
 		return outcome::ok;
 	}
 
-	void text(surface which, std::string& out) const override {
+	void text(surface which, lesh::tl::small_string& out) const override {
 		_note(std::string{"text("}.append(name_of(which)).append(")"));
-		out = _text[which == surface::continuation];
+		out.assign(_text[which == surface::continuation]);
 	}
 
 	// Seeds a surface without recording a call, for the tests whose subject is

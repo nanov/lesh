@@ -50,7 +50,7 @@ public:
 		out = value;
 		return true;
 	}
-	void enumerate(name_domain which, std::vector<std::string>& into) const override {
+	void enumerate(name_domain which, lesh::tl::vector<lesh::tl::small_string>& into) const override {
 		std::string_view value;
 		if (which != name_domain::path_directory || !path(value))
 			return;

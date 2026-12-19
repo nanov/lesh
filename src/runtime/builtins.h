@@ -8,11 +8,11 @@
 #include <cstddef>
 #include <cstdint>
 #include "leshtl/function_ref.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 #include <span>
-#include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 namespace lesh::runtime {
 
@@ -404,12 +404,12 @@ public:
 	};
 
 	// `bind -l`: every keymap's name, sorted.
-	virtual void keymap_names(std::vector<std::string>& into) const = 0;
+	virtual void keymap_names(tl::vector<tl::small_string>& into) const = 0;
 
 	// `bind -a` (#256): every registered action's name, sorted. Raw registry
 	// names: an action `bind_function` made is in here under its own name, and
 	// `function_of` is how the builtin shows it as the function's.
-	virtual void action_names(std::vector<std::string>& into) const = 0;
+	virtual void action_names(tl::vector<tl::small_string>& into) const = 0;
 
 	// `bind -N name [from]`: creates, optionally as a copy. `from` empty means an
 	// empty keymap.
@@ -422,11 +422,11 @@ public:
 
 	// `bind [-m map] keys`: what those keys run, empty when nothing.
 	virtual outcome lookup_key(std::string_view keymap, std::string_view notation,
-	                           std::string& action_out) const = 0;
+	                           tl::small_string& action_out) const = 0;
 
 	// `bind [-m map]`: every binding, as notation and action, in table order.
 	virtual outcome list_bindings(std::string_view keymap,
-	                              std::vector<std::pair<std::string, std::string>>& into) const = 0;
+	                              tl::vector<std::pair<tl::small_string, tl::small_string>>& into) const = 0;
 
 	// `bind -x [-m map] keys function` (#186): binds `keys` to run the shell
 	// function `function` with the terminal. The function is NOT looked up here:
@@ -442,7 +442,7 @@ public:
 	// what lets the listing print `-x KEYS FUNCTION`, the operands that rebuild
 	// the binding, rather than the editor's internal name for it.
 	[[nodiscard]] virtual bool function_of(std::string_view action,
-	                                       std::string& function_out) const = 0;
+	                                       tl::small_string& function_out) const = 0;
 
 protected:
 	binding_console() = default;
@@ -522,7 +522,7 @@ public:
 
 	// Every registered module's name, sorted. The listing verb, `bind -l`'s
 	// opposite number.
-	virtual void module_names(std::vector<std::string>& into) const = 0;
+	virtual void module_names(tl::vector<tl::small_string>& into) const = 0;
 
 	// Empties a surface. A prompt configured from nothing starts here.
 	virtual outcome clear(surface which) = 0;
@@ -550,7 +550,7 @@ public:
 	// say which byte of `{git:*:branch` was the mistake. A runtime-side wording
 	// would be a second, worse description of a failure it cannot see.
 	virtual outcome set(surface which, std::string_view template_text,
-	                    std::string& error_out) = 0;
+	                    tl::small_string& error_out) = 0;
 
 	// The SOURCE STRING the surface was last set from - the template text itself,
 	// not a rendering of it and not a walk of the elements it produced.
@@ -567,7 +567,7 @@ public:
 	// prints the prompt on screen rather than an empty line. Empty is reserved for
 	// a surface assembled placement by placement, which has no template string at
 	// all; that prints as an empty line rather than as an error.
-	virtual void text(surface which, std::string& out) const = 0;
+	virtual void text(surface which, tl::small_string& out) const = 0;
 
 protected:
 	prompt_console() = default;
@@ -676,11 +676,11 @@ public:
 	struct import_result {
 		std::size_t imported = 0;
 		std::size_t skipped = 0;
-		std::string error;   // empty on success
+		tl::small_string error;   // empty on success
 	};
 
 	// atuin's `history.db` at `path` into lesh's history. Never writes `path`.
-	virtual import_result import_atuin(const std::string& path) = 0;
+	virtual import_result import_atuin(std::string_view path) = 0;
 
 	// `fc` (#274): this shell's history, NEWEST FIRST, the line running now
 	// excluded - so the first entry is `fc`'s "previous command". `fn` answers
@@ -771,12 +771,12 @@ public:
 	// The best-ranked EXISTING directory matching every word (zoxide's rules),
 	// other than `exclude` - the current directory - into `out`.
 	virtual outcome best(std::span<const std::string_view> words, std::string_view exclude,
-	                     std::string& out) = 0;
+	                     tl::small_string& out) = 0;
 
 	// Every existing match, best first, one `zoxide query -ls` line each (the
 	// score to one decimal, right-aligned in six columns and clamped to
 	// 0..9999, a space, the path), appended to `out`.
-	virtual void list(std::span<const std::string_view> words, std::string& out) = 0;
+	virtual void list(std::span<const std::string_view> words, tl::small_string& out) = 0;
 
 	// `zi`'s three ends (#251).
 	enum class pick_outcome : std::uint8_t {
@@ -789,12 +789,12 @@ public:
 	// Opens the interactive list of the visited directories, best first, with
 	// `words` as its initial query, and waits for the user. The terminal is the
 	// host's for the length of the call.
-	virtual pick_outcome pick(std::span<const std::string_view> words, std::string& out) = 0;
+	virtual pick_outcome pick(std::span<const std::string_view> words, tl::small_string& out) = 0;
 
 	// `leshper import zoxide [PATH]`: reads zoxide's database - `PATH`, or
 	// where zoxide keeps it when `PATH` is empty - and merges it. True with the
 	// one-line summary in `line`, false with the reason in `line`.
-	virtual bool import_zoxide(std::string_view path, std::string& line) = 0;
+	virtual bool import_zoxide(std::string_view path, tl::small_string& line) = 0;
 
 protected:
 	directory_console() = default;
@@ -814,7 +814,7 @@ public:
 	// the report to `out`: one line of counts, then a line per warning, then
 	// the error. 0 clean, 1 with warnings, 2 on an error (the error included:
 	// no init.lua, an unreadable file).
-	virtual int check(std::string_view file, std::string& out) = 0;
+	virtual int check(std::string_view file, tl::small_string& out) = 0;
 
 	// `leshper lua reload` (#277): runs init.lua again in the session's own Lua
 	// state, committing only if it runs to its end. 0 reloaded, 1 reloaded with

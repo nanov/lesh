@@ -1,8 +1,9 @@
 #include "ui/history_search.h"
 
 #include "syntax/lexer.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
-#include <string>
 
 namespace lesh::ui {
 
@@ -37,7 +38,7 @@ public:
 	}
 
 private:
-	std::vector<std::string> _entries;
+	tl::vector<tl::small_string> _entries;
 	std::size_t _at = 0;
 };
 
@@ -54,7 +55,7 @@ void vector_history_source::for_each_newest_first(
 			return;
 }
 
-void history_search::lex_into(std::string_view text, std::vector<syntax::token>& out) {
+void history_search::lex_into(std::string_view text, tl::vector<syntax::token>& out) {
 	out.clear();
 	syntax::lexer lex{text};
 
@@ -209,8 +210,8 @@ bool history_search::matches(std::string_view query, std::string_view entry) {
 
 history_search::outcome history_search::run(std::string_view query,
                                             const history_source& source,
-                                            const match_sink& on_match,
-                                            const cancel_poll& cancelled) {
+                                            match_sink on_match,
+                                            cancel_poll cancelled) {
 	outcome result;
 
 	// Once for the whole walk. The query does not change under us - a keystroke
@@ -264,7 +265,7 @@ std::int32_t history_search_compute(lesh_request* request, void* userdata) {
 	if (lesh_request_buffer_length(request, &length) != LESH_OK)
 		return LESH_ERR_INVAL;
 
-	std::string snapshot(length, '\0');
+	tl::small_string snapshot(length, '\0');
 	std::size_t copied = 0;
 	if (length != 0
 	    && lesh_request_buffer(request, snapshot.data(), snapshot.size(), &copied) != LESH_OK)

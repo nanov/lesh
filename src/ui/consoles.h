@@ -14,14 +14,14 @@
 
 #include "leshper/abi.h"
 #include "runtime/builtins.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
-#include <string>
+#include <memory>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 namespace lesh::leshper {
 class editing_context;
@@ -44,27 +44,27 @@ public:
 	explicit leshper_binding_console(leshper::editing_context& context) noexcept
 		: _context(&context) {}
 
-	void keymap_names(std::vector<std::string>& into) const override;
-	void action_names(std::vector<std::string>& into) const override;
+	void keymap_names(tl::vector<tl::small_string>& into) const override;
+	void action_names(tl::vector<tl::small_string>& into) const override;
 	outcome create_keymap(std::string_view name, std::string_view from) override;
 	outcome bind_key(std::string_view name, std::string_view notation,
 	                 std::string_view action) override;
 	outcome lookup_key(std::string_view name, std::string_view notation,
-	                   std::string& action_out) const override;
+	                   tl::small_string& action_out) const override;
 	outcome list_bindings(
 		std::string_view name,
-		std::vector<std::pair<std::string, std::string>>& into) const override;
+		tl::vector<std::pair<tl::small_string, tl::small_string>>& into) const override;
 	outcome bind_function(std::string_view name, std::string_view notation,
 	                      std::string_view function) override;
 	[[nodiscard]] bool function_of(std::string_view action,
-	                               std::string& function_out) const override;
+	                               tl::small_string& function_out) const override;
 
 private:
-	// One per function ever bound, and the action's userdata: a deque so the
-	// address the registry holds never moves.
+	// One per function ever bound, and the action's userdata: each its own block
+	// so the address the registry holds never moves.
 	struct bound_function {
-		std::string function;
-		std::string action;
+		tl::small_string function;
+		tl::small_string action;
 	};
 
 	[[nodiscard]] const bound_function* record_for_action(std::string_view action) const;
@@ -75,7 +75,7 @@ private:
 	                              void* record);
 
 	leshper::editing_context* _context;
-	std::deque<bound_function> _functions;
+	tl::vector<std::unique_ptr<bound_function>> _functions;
 };
 
 // The line being edited, as `$BUFFER`, `$LBUFFER`, `$RBUFFER` and `$CURSOR`
@@ -111,7 +111,7 @@ public:
 	void begin(std::string_view text, std::size_t cursor);
 	// The function returned. True when it wrote anything, with the result in
 	// `text_out` and `cursor_out` (a byte offset); either way the window closes.
-	[[nodiscard]] bool end(std::string& text_out, std::size_t& cursor_out);
+	[[nodiscard]] bool end(tl::small_string& text_out, std::size_t& cursor_out);
 
 	[[nodiscard]] bool editing() const noexcept override { return _editing; }
 	bool read(variable which, std::string_view& out) override;
@@ -121,15 +121,15 @@ public:
 	// The actions `leshper` queued during the last function, in order, moved
 	// into `out` (#186 step 2). Kept past `end` so the caller can take them
 	// after the window closes; `begin` clears what nobody took.
-	void take_actions(std::vector<std::string>& out);
+	void take_actions(tl::vector<tl::small_string>& out);
 
 private:
 	void set_cursor_bytes(std::size_t at) noexcept;
 
-	std::string _text;
-	std::string _scratch;   // a write's new text, built before it replaces `_text`
-	std::string _digits;    // CURSOR's value, as text
-	std::vector<std::string> _actions;   // queued by `leshper`, by registry name
+	tl::small_string _text;
+	tl::small_string _scratch;   // a write's new text, built before it replaces `_text`
+	tl::small_string _digits;    // CURSOR's value, as text
+	tl::vector<tl::small_string> _actions;   // queued by `leshper`, by registry name
 	std::size_t _cursor = 0;
 	bool _editing = false;
 	bool _written = false;

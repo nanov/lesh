@@ -8,6 +8,7 @@
 #include "leshtl/name_table.h"
 #include "leshtl/ordered_name_table.h"
 #include "leshtl/small_string.h"
+#include "leshtl/constexpr_string.h"
 #include "leshtl/stable_bytes.h"
 #include "leshtl/string.h"
 #include "leshtl/vector.h"
@@ -777,6 +778,60 @@ TEST(LeshtlOrderedNameTable, ListsInNameOrderWhateverTheInsertOrder) {
 	EXPECT_EQ(at, model.size());
 }
 
+// --- Stage 6c's additions ----------------------------------------------------
+
+TEST(LeshtlVector, SizedRangeAndReverseFormsAgreeWithStdVector) {
+	const lesh::tl::vector<int> zeros(3);
+	EXPECT_EQ((std::vector<int>(zeros.begin(), zeros.end())), (std::vector<int>{0, 0, 0}));
+	const lesh::tl::vector<int> sevens(2, 7);
+	EXPECT_EQ((std::vector<int>(sevens.begin(), sevens.end())), (std::vector<int>{7, 7}));
+	const std::vector<std::string> source{"a", "bb", "ccc"};
+	lesh::tl::vector<std::string> copied(source.begin(), source.end());
+	ASSERT_EQ(copied.size(), 3u);
+	EXPECT_EQ(copied[2], "ccc");
+	copied.assign(source.begin() + 1, source.end());
+	EXPECT_EQ((std::vector<std::string>(copied.begin(), copied.end())),
+	          (std::vector<std::string>{"bb", "ccc"}));
+	lesh::tl::vector<int> v{1, 2, 3};
+	const int more[] = {8, 9};
+	v.insert(v.begin() + 1, std::begin(more), std::end(more));
+	EXPECT_EQ((std::vector<int>(v.begin(), v.end())), (std::vector<int>{1, 8, 9, 2, 3}));
+	v.insert(v.end(), std::begin(more), std::end(more));
+	v.insert(v.begin(), std::begin(more), std::begin(more));   // empty: nothing moves
+	EXPECT_EQ((std::vector<int>(v.begin(), v.end())), (std::vector<int>{1, 8, 9, 2, 3, 8, 9}));
+	EXPECT_EQ((std::vector<int>(v.rbegin(), v.rend())), (std::vector<int>{9, 8, 3, 2, 9, 8, 1}));
+}
+
+// The prompt's compile-time scanner runs on it, so the type is proved where it
+// is used: inside a constant expression, growing past its first block.
+constexpr bool constexpr_string_grows_in_a_constant_expression() {
+	lesh::tl::constexpr_string text;
+	for (int i = 0; i < 40; ++i)
+		text.push_back(static_cast<char>('a' + i % 26));
+	text.append(text.view().substr(0, 3));   // its own bytes, across growth
+	lesh::tl::constexpr_string copy{text};
+	copy.clear();
+	copy.append("xyz");
+	return text.size() == 43 && text.view().substr(40) == "abc" && copy == "xyz";
+}
+static_assert(constexpr_string_grows_in_a_constant_expression());
+
+TEST(LeshtlConstexprString, AtRunTimeItKeepsItsBlockAcrossClear) {
+	lesh::tl::constexpr_string text;
+	text.reserve(100);
+	const char* const block = text.data();
+	text.append(std::string(80, 'q'));
+	text.clear();
+	text.append("again");
+	EXPECT_EQ(text.data(), block);
+	EXPECT_EQ(text.view(), "again");
+	text.append(text.view());   // a source inside the string, no growth
+	EXPECT_EQ(text.view(), "againagain");
+	lesh::tl::constexpr_string moved{std::move(text)};
+	EXPECT_EQ(moved.data(), block);
+	EXPECT_TRUE(text.empty());   // NOLINT(bugprone-use-after-move): defined empty
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -835,74 +890,21 @@ constexpr std::string_view kMigrated[] = {
 	"src/lua/bindings.h",
 	"src/lua/prelude.h",
 	"src/lua/timers.h",
-	"src/runtime/abi.cpp",
-	"src/runtime/abi.h",
-	"src/runtime/arithmetic.cpp",
-	"src/runtime/arithmetic.h",
-	"src/runtime/builtin_print.cpp",
-	// Clean on 2026-12-19, #350 stage 4.
-	"src/runtime/command_hash.cpp",
-	"src/runtime/command_hash.h",
-	"src/runtime/cooperation.cpp",
-	"src/runtime/cooperation.h",
-	"src/runtime/diagnostic.h",
-	"src/runtime/escape.h",
-	"src/runtime/expander.cpp",
-	"src/runtime/expander.h",
-	"src/runtime/glob.cpp",
-	"src/runtime/glob.h",
-	"src/runtime/invocation.cpp",
-	"src/runtime/option_word.h",
-	"src/runtime/pattern.cpp",
-	"src/runtime/pattern.h",
-	"src/runtime/zsh_options.h",
-	// Clean on 2026-12-19, #350 stage 5: the history store and the files under it.
-	"src/ui/history/blob.cpp",
-	"src/ui/history/blob.h",
-	"src/ui/history/locking.cpp",
-	"src/ui/history/locking.h",
-	"src/ui/history/log.cpp",
-	"src/ui/history/log.h",
-	"src/ui/history/store.cpp",
-	"src/ui/history/store.h",
-	"src/ui/history/vacuum.h",
-	"src/ui/lua_host.cpp",
-	"src/ui/prompt/abi.h",
-	"src/ui/prompt/module_char.h",
-	"src/ui/prompt/module_duration.h",
-	"src/ui/prompt/module_env.h",
-	"src/ui/prompt/module_jobs.h",
-	"src/ui/prompt/module_mode.h",
-	"src/ui/prompt/module_path.h",
-	"src/ui/prompt/module_status.h",
-	"src/ui/prompt/module_time.h",
-	"src/ui/prompt/modules.h",
-	"src/ui/reactor_call.cpp",
-	// #350 stage 6b: the snapshot's buffer is leshper's string, moved into a
-	// request token and back.
-	"src/ui/reactor_call.h",
-	"src/ui/reactors.cpp",
-	"src/ui/reactors.h",
-	"src/ui/shell_side.h",
-	"src/ui/tty.cpp",
-	"src/ui/tty.h",
-	// Clean on 2026-12-19, #350 stage 6a: the lower layers.
-	"src/runtime/builtin_printf.cpp",
-	"src/runtime/builtin_typeset.cpp",
-	"src/runtime/executor.cpp",
-	"src/runtime/executor.h",
-	"src/runtime/output_sink.h",
-	"src/runtime/shell_state.cpp",
-	"src/runtime/shell_state.h",
-	"src/runtime/signals.cpp",
-	"src/runtime/signals.h",
+	// Whole directories since #350 stage 6c: the UI host (its history, prompt
+	// and console implementations) and the runtime, builtins.{h,cpp}' console
+	// interfaces included. The one generated file under src/ui/ is exempt below.
+	"src/runtime/",
+	"src/ui/",
+	// Clean on 2026-12-19, #350 stage 6a.
 	"src/main.cpp",
-	"src/runtime/builtins_utility.cpp",
-	"src/runtime/conditional.cpp",
-	"src/runtime/history_store.cpp",
-	"src/runtime/history_store.h",
-	"src/runtime/invocation.h",
-	"src/runtime/regex_cache.h",
+};
+
+// Generated code under a migrated directory: `flatc`'s output for
+// history.fbs, which UiHistoryBlobSchema.GeneratedHeaderIsCurrent diffs against
+// a fresh `flatc` run, so it is not edited by hand. Its `std::vector` is in the
+// `...Direct` builders, which nothing in src/ calls.
+constexpr std::string_view kGenerated[] = {
+	"src/ui/history/history_generated.h",
 };
 
 // The one file that may call the C library's allocator by name.
@@ -1021,6 +1023,9 @@ std::string_view raw_allocator_call(std::string_view code) {
 }
 
 bool migrated(std::string_view relative) {
+	for (const std::string_view path : kGenerated)
+		if (relative == path)
+			return false;
 	for (const std::string_view path : kMigrated) {
 		if (path.ends_with('/') ? relative.starts_with(path) : relative == path)
 			return true;

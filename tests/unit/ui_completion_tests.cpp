@@ -8,6 +8,7 @@
 #include "runtime/shell_state.h"
 #include "leshtl/arena.h"
 #include "ui/shell_state_knowledge.h"
+#include "leshtl_print.h"
 
 #include <gtest/gtest.h>
 
@@ -78,12 +79,13 @@ public:
 
 	[[nodiscard]] bool path(std::string_view&) const override { return false; }
 
-	void enumerate(name_domain which, std::vector<std::string>& into) const override {
+	void enumerate(name_domain which, lesh::tl::vector<lesh::tl::small_string>& into) const override {
 		asked.push_back(which);
 		const auto found = _tables.find(static_cast<int>(which));
 		if (found == _tables.end())
 			return;   // a shell with an empty table is not a shell with none
-		into.insert(into.end(), found->second.begin(), found->second.end());
+		for (const std::string& one : found->second)
+			into.emplace_back(one);
 	}
 
 	mutable std::vector<name_domain> asked;
@@ -97,24 +99,24 @@ class fake_directories final : public directory_reader {
 public:
 	void file(std::string where, std::string name, bool executable = false) {
 		entry one;
-		one.name = std::move(name);
+		one.name.assign(name);
 		one.executable = executable;
 		_tree[std::move(where)].push_back(std::move(one));
 	}
 	void directory(std::string where, std::string name) {
 		entry one;
-		one.name = std::move(name);
+		one.name.assign(name);
 		one.directory = true;
 		_tree[std::move(where)].push_back(std::move(one));
 	}
 	void symlink(std::string where, std::string name) {
 		entry one;
-		one.name = std::move(name);
+		one.name.assign(name);
 		one.symlink = true;
 		_tree[std::move(where)].push_back(std::move(one));
 	}
 
-	bool read(std::string_view path, std::vector<entry>& into) const override {
+	bool read(std::string_view path, lesh::tl::vector<entry>& into) const override {
 		visited.emplace_back(path);
 		const auto found = _tree.find(std::string{path});
 		if (found == _tree.end())
@@ -363,7 +365,7 @@ TEST(UiCompleteQuoting, OnlyBytesTheShellRereadsDifferentlyNeedIt) {
 }
 
 TEST(UiCompleteQuoting, QuotingIsABackslashPerSpecialByte) {
-	std::string into;
+	lesh::tl::small_string into;
 	quote_into("my file.txt", into);
 	EXPECT_EQ(into, "my\\ file.txt");
 	into.clear();
@@ -373,7 +375,7 @@ TEST(UiCompleteQuoting, QuotingIsABackslashPerSpecialByte) {
 
 TEST(UiCompleteQuoting, UnquotingUndoesBackslashesAndBothQuoteForms) {
 	const auto unquoted = [](std::string_view text) {
-		std::string out;
+		lesh::tl::small_string out;
 		unquote_into(text, out);
 		return out;
 	};
@@ -624,14 +626,14 @@ TEST(UiCompleteKnowledge, TheThreeTablesEnumerateThroughTheAdapter) {
 	state.set_alias("ll", "ls -l");
 	const shell_state_knowledge knowledge{state};
 
-	std::vector<std::string> builtins;
+	lesh::tl::vector<lesh::tl::small_string> builtins;
 	knowledge.enumerate(name_domain::builtin, builtins);
 	EXPECT_NE(std::find(builtins.begin(), builtins.end(), "cd"), builtins.end());
 	EXPECT_NE(std::find(builtins.begin(), builtins.end(), "export"), builtins.end());
 
-	std::vector<std::string> aliases;
+	lesh::tl::vector<lesh::tl::small_string> aliases;
 	knowledge.enumerate(name_domain::alias, aliases);
-	EXPECT_EQ(aliases, (std::vector<std::string>{"ll"}));
+	EXPECT_EQ(lesh::tl::as_std(aliases), (std::vector<std::string>{"ll"}));
 }
 
 TEST(UiCompleteKnowledge, FunctionsEnumerateSortedAndByNameOnly) {
@@ -645,9 +647,9 @@ TEST(UiCompleteKnowledge, FunctionsEnumerateSortedAndByNameOnly) {
 	state.define_function("alpha", parsed, parsed.root());
 
 	const shell_state_knowledge knowledge{state};
-	std::vector<std::string> functions;
+	lesh::tl::vector<lesh::tl::small_string> functions;
 	knowledge.enumerate(name_domain::function, functions);
-	EXPECT_EQ(functions, (std::vector<std::string>{"alpha", "zeta"}));
+	EXPECT_EQ(lesh::tl::as_std(functions), (std::vector<std::string>{"alpha", "zeta"}));
 }
 
 TEST(UiCompleteKnowledge, VariablesEnumerateByNameAndIncludeMarkedOnes) {
@@ -656,43 +658,43 @@ TEST(UiCompleteKnowledge, VariablesEnumerateByNameAndIncludeMarkedOnes) {
 	state.mark_exported("ZZ_MARKED");
 	const shell_state_knowledge knowledge{state};
 
-	std::vector<std::string> names;
+	lesh::tl::vector<lesh::tl::small_string> names;
 	knowledge.enumerate(name_domain::variable, names);
 	EXPECT_NE(std::find(names.begin(), names.end(), "ZZ_ASSIGNED"), names.end());
 	EXPECT_NE(std::find(names.begin(), names.end(), "ZZ_MARKED"), names.end());
 	// Names only: no value ever crosses.
-	for (const std::string& one : names)
-		EXPECT_EQ(one.find('='), std::string::npos);
+	for (const auto& one : names)
+		EXPECT_EQ(one.view().find('='), std::string_view::npos);
 }
 
 TEST(UiCompleteKnowledge, ThePathIsSplitByTheShellAndTheWalkIsNot) {
 	lesh::runtime::shell_state state;
 	EXPECT_TRUE(state.set("PATH", "/bin::/usr/bin"));
 	const shell_state_knowledge knowledge{state};
-	std::vector<std::string> directories;
+	lesh::tl::vector<lesh::tl::small_string> directories;
 	knowledge.enumerate(name_domain::path_directory, directories);
 	// POSIX 2.6: an empty element means the current directory, applied once,
 	// here.
-	EXPECT_EQ(directories, (std::vector<std::string>{"/bin", ".", "/usr/bin"}));
+	EXPECT_EQ(lesh::tl::as_std(directories), (std::vector<std::string>{"/bin", ".", "/usr/bin"}));
 }
 
 TEST(UiCompleteKnowledge, AnUnsetPathIsNoDirectoriesAndAnEmptyOneIsDot) {
 	lesh::runtime::shell_state state;
 	EXPECT_TRUE(state.unset("PATH"));
 	const shell_state_knowledge unset{state};
-	std::vector<std::string> none;
+	lesh::tl::vector<lesh::tl::small_string> none;
 	unset.enumerate(name_domain::path_directory, none);
 	EXPECT_TRUE(none.empty());
 
 	EXPECT_TRUE(state.set("PATH", ""));
-	std::vector<std::string> empty;
+	lesh::tl::vector<lesh::tl::small_string> empty;
 	unset.enumerate(name_domain::path_directory, empty);
-	EXPECT_EQ(empty, (std::vector<std::string>{"."}));
+	EXPECT_EQ(lesh::tl::as_std(empty), (std::vector<std::string>{"."}));
 }
 
 TEST(UiCompleteKnowledge, TheDefaultKnowledgeEnumeratesNothing) {
 	const environment_knowledge nothing;
-	std::vector<std::string> names;
+	lesh::tl::vector<lesh::tl::small_string> names;
 	nothing.enumerate(name_domain::builtin, names);
 	nothing.enumerate(name_domain::variable, names);
 	EXPECT_TRUE(names.empty());
@@ -704,7 +706,7 @@ TEST(UiCompleteKnowledge, TheDefaultKnowledgeEnumeratesNothing) {
 
 TEST(UiCompleteReader, ARealDirectoryIsReadWithItsKinds) {
 	const std::filesystem::path root = repository_root();
-	std::vector<directory_reader::entry> entries;
+	lesh::tl::vector<directory_reader::entry> entries;
 	ASSERT_TRUE(posix_directory_reader().read(root.string(), entries));
 
 	const auto find = [&](std::string_view name) -> const directory_reader::entry* {
@@ -725,7 +727,7 @@ TEST(UiCompleteReader, ARealDirectoryIsReadWithItsKinds) {
 }
 
 TEST(UiCompleteReader, ADirectoryThatIsNotThereIsFalseAndNotACrash) {
-	std::vector<directory_reader::entry> entries;
+	lesh::tl::vector<directory_reader::entry> entries;
 	EXPECT_FALSE(posix_directory_reader().read("/no/such/place/at/all", entries));
 	EXPECT_TRUE(entries.empty());
 }

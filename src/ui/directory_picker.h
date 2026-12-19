@@ -30,12 +30,12 @@
 
 #include "leshper/event.h"
 #include "leshper/state.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <string_view>
-#include <vector>
 
 namespace lesh::ui {
 
@@ -71,7 +71,7 @@ public:
 
 	// The accepted directory, once: true and the path into `out`, or false when
 	// nothing was accepted since the last take.
-	bool take_choice(std::string& out);
+	bool take_choice(tl::small_string& out);
 
 	// --- Instruments -------------------------------------------------------
 	[[nodiscard]] std::size_t entries() const noexcept { return _entries.size(); }
@@ -88,25 +88,25 @@ private:
 	void rematch();
 
 	bool _open = false;
-	std::string _paths;
-	std::string _folded;
-	std::vector<entry> _entries;
+	tl::small_string _paths;
+	tl::small_string _folded;
+	tl::vector<entry> _entries;
 
 	// The query the matches are for, and its words, folded. `_words` is never
 	// shrunk: `_word_count` of them are in use, so a query with no more words
 	// than one already seen reuses their strings.
-	std::string _query;
+	tl::small_string _query;
 	bool _matched = false;
-	std::vector<std::string> _words;
+	tl::vector<tl::small_string> _words;
 	std::size_t _word_count = 0;
-	std::vector<std::uint32_t> _matches;
+	tl::vector<std::uint32_t> _matches;
 
-	std::vector<std::size_t> _starts;
-	std::vector<leshper::picker_span> _spans;
-	std::vector<leshper::picker_row_view> _rows;
-	std::vector<std::size_t> _row_spans;
+	tl::vector<std::size_t> _starts;
+	tl::vector<leshper::picker_span> _spans;
+	tl::vector<leshper::picker_row_view> _rows;
+	tl::vector<std::size_t> _row_spans;
 
-	std::string _choice;
+	tl::small_string _choice;
 	bool _chosen = false;
 
 	std::size_t _checked = 0;

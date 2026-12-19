@@ -14,6 +14,7 @@
 #include "leshper/abi.h"
 
 #include "temp_path.h"
+#include "leshtl_print.h"
 
 #include <gtest/gtest.h>
 
@@ -117,7 +118,7 @@ TEST_F(UiDirectoryPicker, AnAcceptLeavesTheChoiceToBeTakenOnce) {
 	picker.open(store, now());
 	lesh::leshper::picker_rows rows{};
 	picker.answer("", 0, 10, rows);
-	std::string chosen;
+	lesh::tl::small_string chosen;
 	EXPECT_FALSE(picker.take_choice(chosen));
 	picker.accept(99);
 	EXPECT_FALSE(picker.take_choice(chosen)) << "out of range records nothing";
@@ -152,7 +153,7 @@ TEST_F(UiDirectoryPicker, TheHostAnswersTheDirectorySourceOnlyWithAStore) {
 	closing.accepted = true;
 	closing.first = 2;
 	EXPECT_TRUE(host.carry_out(closing, rows));
-	std::string chosen;
+	lesh::tl::small_string chosen;
 	ASSERT_TRUE(host.take_directory_choice(chosen));
 	EXPECT_EQ(chosen, foo_bar);
 

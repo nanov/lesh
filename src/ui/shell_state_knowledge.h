@@ -25,12 +25,12 @@
 #include "runtime/builtins.h"
 #include "runtime/shell_state.h"
 #include "substrate/assert.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <csignal>
 #include <cstddef>
-#include <string>
 #include <string_view>
-#include <vector>
 
 namespace lesh::ui {
 
@@ -129,7 +129,7 @@ public:
 	// decides its marker. Builtins come from the same `kBuiltinRegistry`
 	// `classify_builtin` reads, so the completer cannot offer a builtin the
 	// classifier would then call unknown. Nothing here touches the filesystem.
-	void enumerate(name_domain which, std::vector<std::string>& into) const override {
+	void enumerate(name_domain which, tl::vector<tl::small_string>& into) const override {
 		assert_readable();
 		switch (which) {
 			case name_domain::builtin:
@@ -189,7 +189,7 @@ private:
 	// directories at all, which is not the same as an empty one - an empty
 	// `PATH` has exactly one element and that element is `.`, which is why the
 	// distinction survives this far rather than being flattened at `lookup`.
-	void split_path(std::vector<std::string>& into) const {
+	void split_path(tl::vector<tl::small_string>& into) const {
 		std::string_view value;
 		if (!path(value))
 			return;

@@ -4,6 +4,7 @@
 #include "ui/history/log.h"
 
 #include "temp_path.h"
+#include "leshtl_print.h"
 
 #include <gtest/gtest.h>
 
@@ -34,10 +35,10 @@ constexpr std::uint64_t kNow = 1'800'000'000;
 constexpr std::uint64_t kHour = 3600;
 constexpr std::uint64_t kDay = 24 * kHour;
 
-[[nodiscard]] std::vector<std::string> folded(std::initializer_list<std::string_view> words) {
-	std::vector<std::string> out;
+[[nodiscard]] lesh::tl::vector<lesh::tl::small_string> folded(std::initializer_list<std::string_view> words) {
+	lesh::tl::vector<lesh::tl::small_string> out;
 	for (const std::string_view w : words) {
-		std::string one;
+		lesh::tl::small_string one;
 		fold_case(w, one);
 		out.push_back(one);
 	}
@@ -60,7 +61,7 @@ constexpr std::uint64_t kDay = 24 * kHour;
 	return out;
 }
 
-void import_one(directory_store& store, std::string path, double rank, std::uint64_t when) {
+void import_one(directory_store& store, lesh::tl::small_string path, double rank, std::uint64_t when) {
 	const std::vector<imported_directory> rows{{std::move(path), rank, when}};
 	(void)store.import(rows);
 }
@@ -116,8 +117,8 @@ TEST(UiDirectoryKeywords, MatchesZoxidesOwnTable) {
 		{{"/foo/", "/bar"}, "/foo/baz/bar", true},
 	};
 	for (const row& one : table) {
-		const std::vector<std::string> words = folded(one.words);
-		std::string path;
+		const lesh::tl::vector<lesh::tl::small_string> words = folded(one.words);
+		lesh::tl::small_string path;
 		fold_case(one.path, path);
 		EXPECT_EQ(matches_keywords(path, words), one.match) << one.path;
 	}
@@ -202,7 +203,7 @@ TEST_F(UiDirectoryStore, AQueryIsBestFirstAndAMatchMustExist) {
 	// Missing, but accessed within the TTL: skipped, KEPT.
 	EXPECT_TRUE(store.entry(gone).has_value());
 
-	std::string out;
+	lesh::tl::small_string out;
 	directory_query question;
 	std::vector<std::string_view> words{"OFT"};
 	question.words = words;
@@ -384,10 +385,11 @@ TEST_F(UiDirectoryStore, AnAppendInsideTheCompactionsWindowIsNotLost) {
 	(void)a.open(dir);
 	(void)b.open(dir);
 	int round = 0;
-	a.set_compaction_hook([&] {
+	const auto race = [&] {
 		b.refresh();
 		b.visit("/w/raced/" + std::to_string(round), kNow);
-	});
+	};
+	a.set_compaction_hook(race);   // borrowed: `race` outlives every compaction
 	for (round = 0; round < 50; ++round) {
 		a.visit("/w/mine", kNow);
 		a.compact_now();
@@ -471,14 +473,14 @@ TEST(UiZoxideImport, ParsesTheTextDatabase) {
 	// zoxide 0.11.0's `db.txt`, as `Database::serialize` writes it
 	// (`{epoch:010}\t{rank:010.2}\t{path}`), with the reader's tolerances: a
 	// BOM, CRLF, blank lines, and a path with spaces in it.
-	const std::string text =
+	const lesh::tl::small_string text =
 		"\xEF\xBB\xBF" "1797443498\t0000002.00\t/w/foo bar\r\n"
 		"\n"
 		"1797443000\t0000001.50\t/w/baz\n"
 		"not a line\n"
 		"17974\tnan\t/w/nan\n"
 		"1797443000\t0012345.25\t/w/last";
-	std::vector<imported_directory> rows;
+	lesh::tl::vector<imported_directory> rows;
 	std::size_t bad = 0;
 	parse_zoxide_text(text, rows, bad);
 	ASSERT_EQ(rows.size(), 3u);
@@ -509,7 +511,7 @@ TEST(UiZoxideImport, ParsesTheBincodeDatabase) {
 	u(2, 8);
 	dir("/w/one", 3.5, 100);
 	dir("/w/two", 1.0, 200);
-	std::vector<imported_directory> rows;
+	lesh::tl::vector<imported_directory> rows;
 	ASSERT_TRUE(parse_zoxide_binary(bytes, rows));
 	ASSERT_EQ(rows.size(), 2u);
 	EXPECT_EQ(rows[0].path, "/w/one");
@@ -528,10 +530,10 @@ TEST(UiZoxideImport, ParsesTheBincodeDatabase) {
 
 TEST(UiZoxideImport, LooksWhereZoxideKeepsItsDatabase) {
 	// `_ZO_DATA_DIR` replaces every default.
-	EXPECT_EQ(zoxide_database_candidates("/z", "/x", "/h"),
+	EXPECT_EQ(lesh::tl::as_std(zoxide_database_candidates("/z", "/x", "/h")),
 	          (std::vector<std::string>{"/z/db.txt", "/z/db.zo"}));
 	// A relative `XDG_DATA_HOME` is ignored, as zoxide's `is_absolute` filter does.
-	const std::vector<std::string> from_home = zoxide_database_candidates("", "rel", "/h");
+	const std::vector<std::string> from_home = lesh::tl::as_std(zoxide_database_candidates("", "rel", "/h"));
 	ASSERT_GE(from_home.size(), 2u);
 	EXPECT_EQ(from_home[0], "/h/.local/share/zoxide/db.txt");
 	EXPECT_EQ(from_home[1], "/h/.local/share/zoxide/db.zo");

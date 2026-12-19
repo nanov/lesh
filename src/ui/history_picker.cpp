@@ -1,4 +1,5 @@
 #include "ui/history_picker.h"
+#include "leshtl/vector.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -202,7 +203,7 @@ bool history_picker::entry_matches(std::uint32_t index, std::size_t from_word, s
 // folded bytes: a hit names its entry by offset, the entry is checked whole,
 // and the scan resumes past it. An entry with no hit is never looked at.
 void history_picker::scan_range(std::uint32_t from, std::uint32_t to,
-                                std::vector<std::uint32_t>& into) {
+                                tl::vector<std::uint32_t>& into) {
 	if (from >= to)
 		return;
 	++_scans;
@@ -242,7 +243,7 @@ void history_picker::scan_range(std::uint32_t from, std::uint32_t to,
 }
 
 void history_picker::narrow(const level& from, std::size_t from_word,
-                            std::vector<std::uint32_t>& into) {
+                            tl::vector<std::uint32_t>& into) {
 	const std::size_t count = level_size(from);
 	for (std::size_t at = 0; at < count; ++at) {
 		const std::uint32_t index = level_at(from, at);
@@ -295,7 +296,7 @@ const history_picker::level& history_picker::level_for(std::string_view query) {
 // Every occurrence of every word in `one`, as sorted disjoint spans of its
 // ORIGINAL bytes - the folded copy has the same length, so an offset into one is
 // an offset into the other.
-void history_picker::spans_of(const entry& one, std::vector<leshper::picker_span>& into) const {
+void history_picker::spans_of(const entry& one, tl::vector<leshper::picker_span>& into) const {
 	const std::size_t start = into.size();
 	const std::string_view folded{_arena.data() + one.lowered, one.length};
 	const std::string_view raw{one.text, one.length};

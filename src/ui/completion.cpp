@@ -3,16 +3,16 @@
 #include "ui/directory_cache.h"
 #include "syntax/lexer.h"
 #include "syntax/token.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <dirent.h>
-#include <string>
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <vector>
 
 // LOOK AT THE INCLUDES, the way `ui/reactors.cpp` asks you to.
 //
@@ -98,10 +98,10 @@ constexpr std::string_view kAlwaysSpecial = " \t\n\v\f\r\"'\\$`&|;<>()*?[]{}!";
 
 class posix_reader final : public directory_reader {
 public:
-	bool read(std::string_view path, std::vector<entry>& into) const override {
+	bool read(std::string_view path, tl::vector<entry>& into) const override {
 		// `opendir` needs a NUL-terminated name and the caller has a view, so one
 		// copy happens here. At Tab frequency, against a readdir.
-		std::string where{path.empty() ? std::string_view{"."} : path};
+		tl::small_string where{path.empty() ? std::string_view{"."} : path};
 		DIR* dir = ::opendir(where.c_str());
 		if (dir == nullptr)
 			return false;
@@ -135,7 +135,7 @@ private:
 	// answer DT_UNKNOWN for everything, and a symlink has to be followed to know
 	// whether Tab should append `/` - so a link is always stat'ed, which is what
 	// `ls -F` does to decide between `@` and `/`.
-	static void classify(const std::string& full, const dirent& found, entry& one) {
+	static void classify(const tl::small_string& full, const dirent& found, entry& one) {
 #ifdef DT_UNKNOWN
 		one.symlink = found.d_type == DT_LNK;
 		if (found.d_type == DT_DIR) {
@@ -162,7 +162,7 @@ private:
 // real name and the fact that it is about to become buffer bytes. `text` is
 // therefore what the pager shows AND what it inserts, which is pager.h's own
 // one-spelling rule honoured rather than worked around.
-void add_candidate(std::string_view name, leshper::pager_kind kind, std::vector<candidate>& into) {
+void add_candidate(std::string_view name, leshper::pager_kind kind, tl::vector<candidate>& into) {
 	candidate one;
 	one.kind = kind;
 	if (needs_quoting(name))
@@ -179,7 +179,7 @@ void add_candidate(std::string_view name, leshper::pager_kind kind, std::vector<
 // is the first in sort order, which is stable only because the kind is part of
 // the comparison's tie-break - so the answer does not depend on the order the
 // sources were asked in.
-void tidy(std::vector<candidate>& candidates) {
+void tidy(tl::vector<candidate>& candidates) {
 	std::sort(candidates.begin(), candidates.end(),
 	          [](const candidate& a, const candidate& b) {
 		          if (a.text != b.text)
@@ -208,15 +208,15 @@ void tidy(std::vector<candidate>& candidates) {
 // `~user` IS NOT EXPANDED in v1: it needs `getpwnam`, which is a database lookup
 // with its own failure modes, and no candidate is offered rather than a wrong
 // directory being walked.
-[[nodiscard]] std::string expand_tilde_for_listing(std::string_view directory) {
+[[nodiscard]] tl::small_string expand_tilde_for_listing(std::string_view directory) {
 	if (directory.empty() || directory.front() != '~')
-		return std::string{directory};
+		return tl::small_string{directory};
 	if (directory.size() > 1 && directory[1] != '/')
-		return std::string{};  // `~user/` - unsupported, and no directory to walk
+		return tl::small_string{};  // `~user/` - unsupported, and no directory to walk
 	const char* home = std::getenv("HOME");
 	if (home == nullptr || home[0] == '\0')
-		return std::string{};
-	std::string where{home};
+		return tl::small_string{};
+	tl::small_string where{home};
 	if (!where.empty() && where.back() == '/')
 		where.pop_back();
 	where.append(directory.substr(1));
@@ -253,12 +253,10 @@ void quote_onto(std::string_view text, Into& into) {
 
 } // namespace
 
-void quote_into(std::string_view text, std::string& into) { quote_onto(text, into); }
-
 // A candidate's own text is leshper's string (#350 stage 6b).
 void quote_into(std::string_view text, tl::small_string& into) { quote_onto(text, into); }
 
-void unquote_into(std::string_view text, std::string& into) {
+void unquote_into(std::string_view text, tl::small_string& into) {
 	// WHAT THE USER TYPED, READ BACK AS A NAME. Only what a half-typed word can
 	// contain: backslash escapes and the two quote forms, taken as delimiters. No
 	// expansion of any kind - see the file header. An UNTERMINATED quote runs to
@@ -451,14 +449,14 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	// What the user typed, read back as a name. The candidates are compared
 	// against THIS and the insertion is quoted back from it, which is how
 	// `my\ fi<Tab>` finds `my file.txt`.
-	std::string typed;
+	tl::small_string typed;
 	unquote_into(query.buffer.substr(found.from, cursor - found.from), typed);
 
 	// The per-Tab scratch. A member would make `complete` non-const and shared
 	// across a nested read; a local is one allocation per Tab, which is what an
 	// edit-scale event is allowed (the keystroke pins in allocation_tests.cpp are
 	// about idle turns and self-insert, not this).
-	std::vector<std::string> names;
+	tl::vector<tl::small_string> names;
 
 	switch (found.source) {
 		case completion_source::command:
@@ -481,22 +479,22 @@ void shell_completer::complete(const completion_query& query, completion_result&
 }
 
 void shell_completer::gather_names(name_domain which, leshper::pager_kind kind,
-                                   std::string_view typed, std::vector<candidate>& out,
-                                   std::vector<std::string>& scratch) const {
+                                   std::string_view typed, tl::vector<candidate>& out,
+                                   tl::vector<tl::small_string>& scratch) const {
 	if (_knowledge == nullptr)
 		return;
 	scratch.clear();
 	// DIRECTLY, ON THIS THREAD (#151). See completion.h: the loop reads shell state
 	// while nothing executes, and inside an action nothing can.
 	_knowledge->enumerate(which, scratch);
-	for (const std::string& name : scratch) {
+	for (const tl::small_string& name : scratch) {
 		if (name.size() >= typed.size() && std::string_view{name}.substr(0, typed.size()) == typed)
 			add_candidate(name, kind, out);
 	}
 }
 
-void shell_completer::gather_commands(std::string_view typed, std::vector<candidate>& out,
-                                      std::vector<std::string>& scratch) const {
+void shell_completer::gather_commands(std::string_view typed, tl::vector<candidate>& out,
+                                      tl::vector<tl::small_string>& scratch) const {
 	// A BUILTIN, A FUNCTION AND AN ALIAS ARE ALL `word`, and that is #138's
 	// vocabulary rather than an omission: `ls -F` has a marker for a file and
 	// none for a shell's own tables, and #137 fixed the marker as the only v1
@@ -527,9 +525,9 @@ void shell_completer::gather_commands(std::string_view typed, std::vector<candid
 	}
 	scratch.clear();
 	_knowledge->enumerate(name_domain::path_directory, scratch);
-	std::vector<directory_reader::entry> entries;
-	std::vector<std::string> walked;
-	for (const std::string& where : scratch) {
+	tl::vector<directory_reader::entry> entries;
+	tl::vector<tl::small_string> walked;
+	for (const tl::small_string& where : scratch) {
 		if (std::find(walked.begin(), walked.end(), where) != walked.end())
 			continue;
 		walked.push_back(where);
@@ -548,10 +546,10 @@ void shell_completer::gather_commands(std::string_view typed, std::vector<candid
 }
 
 void shell_completer::gather_paths(std::string_view directory, std::string_view typed,
-                                   std::vector<candidate>& out) const {
-	std::string unquoted_directory;
+                                   tl::vector<candidate>& out) const {
+	tl::small_string unquoted_directory;
 	unquote_into(directory, unquoted_directory);
-	const std::string where = expand_tilde_for_listing(unquoted_directory);
+	const tl::small_string where = expand_tilde_for_listing(unquoted_directory);
 	if (where.empty() && !unquoted_directory.empty())
 		return;  // `~user/`, or a `$HOME` that is not set: nothing to walk
 	if (_cache != nullptr) {
@@ -559,7 +557,7 @@ void shell_completer::gather_paths(std::string_view directory, std::string_view 
 		return;
 	}
 
-	std::vector<directory_reader::entry> entries;
+	tl::vector<directory_reader::entry> entries;
 	if (!_directories->read(where, entries))
 		return;
 	// A DOTFILE IS OFFERED ONLY WHEN ASKED FOR, which is every shell's rule and
@@ -592,7 +590,7 @@ void shell_completer::gather_paths(std::string_view directory, std::string_view 
 // is `stat`ed only when its name has already matched - and then remembered.
 
 void shell_completer::gather_cached_commands(std::string_view typed,
-                                             std::vector<candidate>& out) const {
+                                             tl::vector<candidate>& out) const {
 	// The value, not the split: the cache compares it with the one its watch was
 	// built for, and that compare is how an assignment to `PATH` re-targets it.
 	std::string_view path;
@@ -616,7 +614,7 @@ void shell_completer::gather_cached_commands(std::string_view typed,
 }
 
 void shell_completer::gather_cached_paths(std::string_view where, std::string_view typed,
-                                          std::vector<candidate>& out) const {
+                                          tl::vector<candidate>& out) const {
 	const directory_listing* listing = _cache->listing(where);
 	if (listing == nullptr)
 		return;

@@ -8,9 +8,9 @@
 #include <charconv>
 #include <ctime>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 
+#include "leshtl/hash.h"
 #include "leshtl/string.h"
 #include "leshtl/vector.h"
 
@@ -155,13 +155,16 @@ public:
 			return;
 
 		const std::string_view key = as_text(one.cmd);
-		const auto [at, fresh] = _index.try_emplace(key, _entries.size());
-		if (fresh) {
+		std::uint32_t& slot = slot_for(key);
+		if (slot == 0) {
 			_entries.push_back(entry{one, ++_seq, imported});
+			slot = static_cast<std::uint32_t>(_entries.size());
+			if (_entries.size() * 2 > _slots.size())
+				rehash();
 			return;
 		}
 
-		entry& stored = _entries[at->second];
+		entry& stored = _entries[slot - 1];
 		// PROMOTED WHETHER OR NOT IT WINS THE TIMESTAMP. "Most recently seen"
 		// is what the cap evicts on, and a command line that turns up again in
 		// a newer source is one the user is still using, whatever clock skew
@@ -229,10 +232,39 @@ private:
 		bool imported = false;
 	};
 
-	// Keyed on the FIRST insertion's bytes, which stay alive as long as every
-	// other buffer this walks; a later record with equal bytes replaces the
-	// value and leaves the key where it is.
-	std::unordered_map<std::string_view, std::size_t> _index;
+	// THE INDEX: open addressing over the entries, each slot an entry's index
+	// plus one (zero is empty), linear probing at no more than half load. The
+	// key is the entry's own command bytes - equal to the first insertion's,
+	// whichever record now holds them - so nothing is copied (#350 stage 6c; a
+	// `std::unordered_map` of views before). Valid until `finish` reorders the
+	// entries, after which nothing adds.
+	[[nodiscard]] std::uint32_t& slot_for(std::string_view key) {
+		if (_slots.empty())
+			_slots.assign(1024, 0u);
+		const std::size_t mask = _slots.size() - 1;
+		for (std::size_t at = static_cast<std::size_t>(tl::hash_bytes(key)) & mask;;
+		     at = (at + 1) & mask) {
+			std::uint32_t& slot = _slots[at];
+			if (slot == 0 || as_text(_entries[slot - 1].what.cmd) == key)
+				return slot;
+		}
+	}
+	void rehash() {
+		tl::vector<std::uint32_t> old;
+		old.swap(_slots);
+		_slots.assign(old.size() * 2, 0u);
+		const std::size_t mask = _slots.size() - 1;
+		for (const std::uint32_t one : old) {
+			if (one == 0)
+				continue;
+			std::size_t at = static_cast<std::size_t>(tl::hash_bytes(as_text(_entries[one - 1].what.cmd))) & mask;
+			while (_slots[at] != 0)
+				at = (at + 1) & mask;
+			_slots[at] = one;
+		}
+	}
+
+	tl::vector<std::uint32_t> _slots;
 	tl::vector<entry> _entries;
 	std::uint64_t _seq = 0;
 };

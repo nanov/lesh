@@ -95,7 +95,7 @@ runtime::builtin_result builtin_z(runtime::shell_state& state, char** argv) {
 		return failed();
 	}
 	if (list) {
-		std::string out;
+		tl::small_string out;
 		directories->list(words, out);
 		std::fwrite(out.data(), 1, out.size(), stdout);
 		return {0};
@@ -104,7 +104,7 @@ runtime::builtin_result builtin_z(runtime::shell_state& state, char** argv) {
 	std::string_view here;
 	if (!state.lookup("PWD", here))
 		here = {};
-	std::string target;
+	tl::small_string target;
 	switch (directories->best(words, here, target)) {
 	case runtime::directory_console::outcome::found:
 		return change_to(state, std::move(target));
@@ -137,7 +137,7 @@ runtime::builtin_result builtin_zi(runtime::shell_state& state, char** argv) {
 		runtime::report("zi: no directory store in this shell");
 		return failed();
 	}
-	std::string target;
+	tl::small_string target;
 	switch (directories->pick(words, target)) {
 	case runtime::directory_console::pick_outcome::picked:
 		return change_to(state, std::move(target));

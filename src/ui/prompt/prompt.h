@@ -82,18 +82,20 @@
 #include "leshper/surface.h"
 #include "ui/prompt/abi.h"
 #include "ui/prompt/modules.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
+#include "leshtl/name_table.h"
+#include "leshtl/ordered_name_table.h"
+#include "leshtl/constexpr_string.h"
 
 #include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <span>
-#include <string>
 #include <string_view>
 #include <type_traits>
-#include <vector>
 
 namespace lesh::ui::prompt {
 
@@ -535,7 +537,8 @@ struct template_slice {
 // `\q` as a backslash and a `q` - makes a mistyped `\n` a prompt that silently
 // says `\n` forever, and this parser's whole posture is that a mistake is told to
 // its author at the moment it is written.
-constexpr void unescape_into(const template_slice& piece, std::string& out) {
+template <class Out>
+constexpr void unescape_into(const template_slice& piece, Out& out) {
 	if (!piece.escaped) {
 		// The common case, and the reason the flag exists: no inspection, no loop.
 		out.append(piece.raw);
@@ -600,9 +603,9 @@ template <class Builder>
 
 	// Reused across placements. Declared out here so a template with twenty
 	// placements does not allocate twenty times over at set time.
-	std::string type_bytes;
-	std::string prefix_bytes;
-	std::string postfix_bytes;
+	tl::constexpr_string type_bytes;
+	tl::constexpr_string prefix_bytes;
+	tl::constexpr_string postfix_bytes;
 
 	while (i < text.size()) {
 		// --- a literal run, by structural jumps rather than byte by byte ---
@@ -1066,9 +1069,9 @@ public:
 
 	[[nodiscard]] bool module_exists(std::string_view name) const;
 
-	// Sorted, because the table is a `std::map` and a caller listing modules wants
+	// Sorted, because the table keeps name order and a caller listing modules wants
 	// an order that does not depend on registration history.
-	void module_names(std::vector<std::string>& out) const;
+	void module_names(tl::vector<tl::small_string>& out) const;
 
 	// --- Configuration ---
 
@@ -1140,7 +1143,7 @@ public:
 	//
 	// A FAILED SET CONFIGURED NOTHING: `configured()` does not move, so a shell
 	// whose only prompt verb was a typo still has `$PS1`.
-	bool set_template(surface_id which, std::string_view text, std::string& error_out);
+	bool set_template(surface_id which, std::string_view text, tl::small_string& error_out);
 
 	// SEVERAL SURFACES, ONE SWAP (#260, `lesh_prompt_set_surfaces`): every spec -
 	// a template, or a tree of typed segments built through the same builder -
@@ -1148,7 +1151,7 @@ public:
 	// touched. Answers the ABI's status; on a refusal `failed_out` is the index
 	// of the first spec refused and `error_out` its sentence, nothing changed.
 	std::int32_t set_surfaces(std::span<const lesh_prompt_surface_spec> specs,
-	                          std::size_t& failed_out, std::string& error_out);
+	                          std::size_t& failed_out, tl::small_string& error_out);
 
 	// The source string the surface was last set from, or empty.
 	//
@@ -1195,13 +1198,13 @@ public:
 	// what one module name resolves to. Copies, restored by `restore`.
 	struct saved_surface {
 		surface_id which = surface_id::left;
-		std::vector<step> program;
-		std::string arena;
-		std::string text;
+		tl::vector<step> program;
+		tl::small_string arena;
+		tl::small_string text;
 		bool configured = false;
 	};
 	struct saved_module {
-		std::string name;
+		tl::small_string name;
 		const module* which = nullptr;   // null: the name was not registered
 	};
 	[[nodiscard]] saved_surface save(surface_id which) const;
@@ -1248,7 +1251,7 @@ private:
 	// item asked to be woken at, zero for no deadline - because a relative request
 	// is only meaningful at the instant it was made.
 	struct slot {
-		std::string bytes;
+		tl::small_string bytes;
 		element_status status = element_status::omitted;
 		std::uint64_t wake_at = 0;
 	};
@@ -1261,27 +1264,27 @@ private:
 	// storage, and `view()` is what turns the pair into something the composer can
 	// walk.
 	struct surface {
-		std::vector<step> program;
-		std::string arena;
+		tl::vector<step> program;
+		tl::small_string arena;
 
 		// One per step, kept warm across renders. The capacity is what makes a warm
 		// render allocate nothing.
-		std::vector<step_scratch> scratch;
+		tl::vector<step_scratch> scratch;
 
 		// One per TOP-LEVEL item. `slots` may be LONGER than `tops`: entries past
 		// the end are stale and never read, and keeping them is what stops a
 		// reconfiguration from giving back the strings' capacity.
-		std::vector<slot> slots;
-		std::vector<std::size_t> tops;   // step index of each top-level item
+		tl::vector<slot> slots;
+		tl::vector<std::size_t> tops;   // step index of each top-level item
 
-		std::string bytes;
+		tl::small_string bytes;
 
 		// The group the verb stream has open, as a step index.
 		std::size_t open = kNoGroup;
 
 		// What `template_text` answers: the source `set_template` was handed, or
 		// the shipped default's own spelling, or empty. See `template_text`.
-		std::string text;
+		tl::small_string text;
 
 		[[nodiscard]] program_view view() const noexcept {
 			return program_view{std::span<const step>{program}, arena.data()};
@@ -1307,7 +1310,7 @@ private:
 	// The typed door (#260): the same builder, a typed pen, and a sentence for a
 	// refusal. LESH_OK, LESH_ERR_INVAL (structure) or 1 with `error_out` set.
 	static std::int32_t build_segments(builder& build, const lesh_prompt_segment* items,
-	                                   std::size_t count, std::string& error_out);
+	                                   std::size_t count, tl::small_string& error_out);
 	static placements_error build_placements(builder& build, const lesh_prompt_placement* items,
 	                                         std::size_t count);
 
@@ -1327,7 +1330,7 @@ private:
 	struct memo_entry {
 		const module* which = nullptr;
 		params_blob params{};
-		std::string bytes;
+		tl::small_string bytes;
 		element_status status = element_status::omitted;
 		std::uint64_t wake = 0;
 	};
@@ -1343,7 +1346,7 @@ private:
 		element_status operator()(const placement& one, const state& facts, sink& into);
 	};
 
-	void adopt(surface& target, std::vector<step>&& program, std::string&& arena);
+	void adopt(surface& target, tl::vector<step>&& program, tl::small_string&& arena);
 	void refit(surface& target);
 	[[nodiscard]] bytes intern(surface& target, std::string_view text);
 	[[nodiscard]] step& append_step(surface& target);
@@ -1352,11 +1355,13 @@ private:
 	void render_surface(surface& target, const state& facts);
 	void rebuild(surface& target);
 
-	std::map<std::string, const module*, std::less<>> _modules;
-	std::map<std::string, std::unique_ptr<abi_module>, std::less<>> _abi_modules;
+	// Hashed, listed in name order (`module_names`).
+	tl::ordered_name_table<const module*> _modules;
+	// A slot never moves, and neither does the object it owns (#252).
+	tl::name_table<std::unique_ptr<abi_module>> _abi_modules;
 	std::array<surface, static_cast<std::size_t>(surface_id::count_)> _surfaces;
 
-	std::vector<memo_entry> _memo;
+	tl::vector<memo_entry> _memo;
 	std::size_t _memo_used = 0;
 	bool _privileged = false;
 	bool _rendering = false;
@@ -1666,7 +1671,7 @@ static_assert(wake_of(compile<"{time::24h}">(), clock_at(9, 5, 3)) == 56 * 100 +
 //     these are what say so - each style emitted from reset semantics and read
 //     back into the style it was.
 constexpr bool round_trips(const style& pen) {
-	std::string bytes;
+	tl::constexpr_string bytes;
 	emit_sgr(pen, bytes);
 	return apply_sgr(std::string_view{bytes}, style{}) == pen;
 }
@@ -1686,7 +1691,7 @@ static_assert(round_trips(style{.fg = color::of_index(6),
 // The exact bytes, so that a reader and a writer that agreed with each other
 // while both being wrong would still be caught.
 constexpr bool emits(const style& pen, std::string_view expected) {
-	std::string bytes;
+	tl::constexpr_string bytes;
 	emit_sgr(pen, bytes);
 	return bytes == expected;
 }
@@ -1828,7 +1833,7 @@ static_assert(validate_template("{env::a\\qb}").error == template_error::bad_esc
 // The unescape, which is the other half of the escape rule: the flag is what says
 // whether the loop runs at all, and the bytes are the same either way.
 constexpr bool unescapes(std::string_view raw, bool escaped, std::string_view expected) {
-	std::string out;
+	tl::constexpr_string out;
 	unescape_into(template_slice{raw, 0, escaped}, out);
 	return out == expected;
 }

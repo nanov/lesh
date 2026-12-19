@@ -71,12 +71,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <string>
 #include <string_view>
 #include <sys/types.h>
-#include <vector>
 
 #include "substrate/file_watch.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 namespace lesh::ui {
 
@@ -124,9 +124,9 @@ private:
 	void clear() noexcept;
 	void release() noexcept;
 
-	std::string _path;  // as opened, with a trailing slash; for `stat`ing an entry
-	std::string _names;
-	std::vector<row> _rows;
+	tl::small_string _path;  // as opened, with a trailing slash; for `stat`ing an entry
+	tl::small_string _names;
+	tl::vector<row> _rows;
 	const std::uint32_t* _epoch = nullptr;
 	bool _loaded = false;
 };
@@ -217,14 +217,14 @@ private:
 	};
 
 	struct path_element {
-		std::string directory;
+		tl::small_string directory;
 		element_state state = element_state::unestablished;
 		std::uint32_t absent_epoch = 0;
 		directory_listing listing;
 	};
 
 	struct listing_slot {
-		std::string directory;
+		tl::small_string directory;
 		bool relative = false;
 		// Too big to keep, or unreadable: read every time, never re-added.
 		bool uncached = false;
@@ -247,15 +247,15 @@ private:
 	bool _watch_allowed = true;
 
 	file_watch _path_watch;
-	std::string _path_value;
+	tl::small_string _path_value;
 	bool _path_known = false;
-	std::vector<std::unique_ptr<path_element>> _path;
+	tl::vector<std::unique_ptr<path_element>> _path;
 	// A warm is owed (#356), and the element it reads next.
 	bool _warm_owed = false;
 	std::size_t _warm_next = 0;
 
 	file_watch _listing_watch;
-	std::vector<std::unique_ptr<listing_slot>> _listings;
+	tl::vector<std::unique_ptr<listing_slot>> _listings;
 	dev_t _cwd_device = 0;
 	ino_t _cwd_inode = 0;
 	bool _cwd_known = false;

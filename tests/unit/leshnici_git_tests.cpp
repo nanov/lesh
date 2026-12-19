@@ -21,6 +21,7 @@
 #include "leshnici/prompt/modules.h"
 #include "ui/prompt/prompt.h"
 #include "temp_path.h"
+#include "leshtl_print.h"
 
 #include <gtest/gtest.h>
 
@@ -103,7 +104,7 @@ rendered run_module(const prompt::module& which, std::string_view type,
 
 // A template set on the left surface and rendered.
 std::string set_and_render(engine& which, std::string_view text, const prompt::state& facts) {
-	std::string error;
+	lesh::tl::small_string error;
 	EXPECT_TRUE(which.set_template(surface_id::left, text, error)) << text << ": " << error;
 	which.render_full(facts);
 	return std::string{which.output(surface_id::left)};

@@ -11,6 +11,7 @@
 #include "ui/prompt/prompt.h"
 
 #include "temp_path.h"
+#include "leshtl_print.h"
 
 #include <gtest/gtest.h>
 
@@ -509,7 +510,7 @@ TEST_F(LuaPrompt, ThemeSetTakesStyleValues) {
 
 TEST(UiPromptChar, RendersTheNormalTextUnlessPrivileged) {
 	prompt::engine which;
-	std::string error;
+	lesh::tl::small_string error;
 	ASSERT_TRUE(which.set_template(prompt::surface_id::left, "{char::> #}", error)) << error;
 	which.set_privileged(false);
 	which.render_full(facts_at("/"));
@@ -522,7 +523,7 @@ TEST(UiPromptChar, RendersTheNormalTextUnlessPrivileged) {
 TEST(UiPromptChar, DefaultsAndRefusals) {
 	prompt::engine which;
 	which.set_privileged(false);
-	std::string error;
+	lesh::tl::small_string error;
 	ASSERT_TRUE(which.set_template(prompt::surface_id::left, "{char}", error)) << error;
 	which.render_full(facts_at("/"));
 	EXPECT_EQ(which.output(prompt::surface_id::left), "\xC2\xBB");

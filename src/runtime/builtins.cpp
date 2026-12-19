@@ -21,10 +21,8 @@
 #include <cstring>
 #include <limits>
 #include <span>
-#include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 #include <algorithm>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -2733,12 +2731,13 @@ constexpr auto kBind = args::spec<bind_opts>(
 // binding `bind -x` made prints as `-x KEYS FUNCTION` rather than as the action
 // the editor holds for it, which is a name nobody typed (#186).
 void print_binding(const binding_console& console, std::string_view keys,
-                   const std::string& action, std::string& function) {
+                   std::string_view action, tl::small_string& function) {
 	if (console.function_of(action, function))
 		std::printf("-x %.*s %s\n", static_cast<int>(keys.size()), keys.data(),
 		            function.c_str());
 	else
-		std::printf("%.*s %s\n", static_cast<int>(keys.size()), keys.data(), action.c_str());
+		std::printf("%.*s %.*s\n", static_cast<int>(keys.size()), keys.data(),
+		            static_cast<int>(action.size()), action.data());
 }
 
 builtin_result builtin_bind(shell_state& state, char** argv) {
@@ -2824,15 +2823,15 @@ builtin_result builtin_bind(shell_state& state, char** argv) {
 		// user typed, and the one `bind`'s listing prints. Two keys bound to one
 		// function share one action, so it appears once. Sorted again, because
 		// the function's name need not sort where `function_...` does.
-		std::vector<std::string> names;
+		tl::vector<tl::small_string> names;
 		console->action_names(names);
-		std::string function;
-		for (std::string& one : names)
+		tl::small_string function;
+		for (tl::small_string& one : names)
 			if (console->function_of(one, function))
 				one = function;
 		std::sort(names.begin(), names.end());
 		names.erase(std::unique(names.begin(), names.end()), names.end());
-		for (const std::string& one : names)
+		for (const tl::small_string& one : names)
 			std::printf("%s\n", one.c_str());
 		return {0};
 	}
@@ -2855,9 +2854,9 @@ builtin_result builtin_bind(shell_state& state, char** argv) {
 	}
 
 	if (list_keymaps) {
-		std::vector<std::string> names;
+		tl::vector<tl::small_string> names;
 		console->keymap_names(names);
-		for (const std::string& one : names)
+		for (const tl::small_string& one : names)
 			std::printf("%s\n", one.c_str());
 		return {0};
 	}
@@ -2879,11 +2878,11 @@ builtin_result builtin_bind(shell_state& state, char** argv) {
 	// lists every alias - and in the same re-inputtable shape, so that
 	// `bind -m emacs > f` and reading `f` back rebuilds the table.
 	if (argv[at] == nullptr) {
-		std::vector<std::pair<std::string, std::string>> bindings;
+		tl::vector<std::pair<tl::small_string, tl::small_string>> bindings;
 		const binding_console::outcome what = console->list_bindings(keymap, bindings);
 		if (what != binding_console::outcome::ok)
 			return {report_bind_outcome(what, keymap)};
-		std::string function;
+		tl::small_string function;
 		for (const auto& [keys, action] : bindings)
 			print_binding(*console, keys, action, function);
 		return {0};
@@ -2893,14 +2892,14 @@ builtin_result builtin_bind(shell_state& state, char** argv) {
 	if (argv[at + 1] == nullptr) {
 		// One operand: a query. Prints nothing for an unbound sequence and
 		// answers 1, so `bind '<C-w>' > /dev/null` is a test.
-		std::string action;
+		tl::small_string action;
 		const binding_console::outcome what = console->lookup_key(keymap, keys, action);
 		if (what != binding_console::outcome::ok)
 			return {report_bind_outcome(what, what == binding_console::outcome::no_such_keymap
 			                                      ? keymap : keys)};
 		if (action.empty())
 			return {1};
-		std::string function;
+		tl::small_string function;
 		print_binding(*console, keys, action, function);
 		return {0};
 	}
@@ -2961,7 +2960,7 @@ builtin_result import_zoxide(shell_state& state, const char* path) {
 		report("leshper: import zoxide: no directory store in this shell");
 		return operational_failure();
 	}
-	std::string line;
+	tl::small_string line;
 	if (!directories->import_zoxide(path != nullptr ? std::string_view{path} : std::string_view{},
 	                                line)) {
 		report("leshper: import zoxide: %s", line.c_str());
@@ -2978,7 +2977,7 @@ builtin_result import_zoxide(shell_state& state, const char* path) {
 // does, read from the shell's variables so `ATUIN_DB_PATH=... leshper import
 // atuin` means what it says.
 builtin_result import_atuin(shell_state& state, const char* operand) {
-	std::string path;
+	tl::small_string path;
 	if (operand != nullptr) {
 		path = operand;
 	} else {
@@ -3078,7 +3077,7 @@ builtin_result leshper_lua(shell_state& state, char** operands) {
 		report("leshper: lua check: no Lua in this shell");
 		return operational_failure();
 	}
-	std::string out;
+	tl::small_string out;
 	const int status =
 		lua->check(operands[1] != nullptr ? std::string_view{operands[1]} : std::string_view{}, out);
 	std::fwrite(out.data(), 1, out.size(), stdout);
@@ -3261,9 +3260,9 @@ builtin_result builtin_prompt(shell_state& state, char** argv) {
 	if (opts.list_modules) {
 		// The console sorts; this only writes. Sorting here as well would be a
 		// second ordering to disagree with the ABI's.
-		std::vector<std::string> names;
+		tl::vector<tl::small_string> names;
 		console->module_names(names);
-		for (const std::string& one : names)
+		for (const tl::small_string& one : names)
 			std::printf("%s\n", one.c_str());
 		return {0};
 	}
@@ -3292,7 +3291,7 @@ builtin_result builtin_prompt(shell_state& state, char** argv) {
 		// already promises one seam over. An unconfigured surface answers empty and
 		// prints an empty line rather than nothing at all, so the output has one
 		// line per invocation whatever the state.
-		std::string text;
+		tl::small_string text;
 		console->text(which, text);
 		std::printf("%.*s\n", static_cast<int>(text.size()), text.data());
 		return {0};
@@ -3301,7 +3300,7 @@ builtin_result builtin_prompt(shell_state& state, char** argv) {
 	// The template is parsed ONCE, here, and the swap is the console's to make
 	// atomic: a refusal leaves the prompt that was already standing. So there is
 	// nothing to undo on this side of the failure - only something to report.
-	std::string error;
+	tl::small_string error;
 	const prompt_console::outcome what = console->set(which, argv[at], error);
 	return {report_prompt_outcome(what, error)};
 }

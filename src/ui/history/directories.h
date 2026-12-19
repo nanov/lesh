@@ -45,15 +45,15 @@
 // can mutate it (any of them, `query` included: it may drop a gone directory).
 
 #include "substrate/file_watch.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
+#include "leshtl/function_ref.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <span>
-#include <string>
 #include <string_view>
-#include <vector>
 
 namespace lesh::ui::history {
 
@@ -79,17 +79,17 @@ inline constexpr std::uint8_t k_directory_log_version = 1;
 // (its last occurrence, with no `/` after it), and each earlier word must
 // occur, in order, before the one after it. No words match everything.
 [[nodiscard]] bool matches_keywords(std::string_view folded_path,
-                                    std::span<const std::string> folded_words) noexcept;
+                                    std::span<const tl::small_string> folded_words) noexcept;
 // The same rule, and where each word matched: `starts[i]` is word i's offset in
 // the path when it answers true and `starts` holds a slot per word (`zi`'s
 // highlighting, #251). Shorter `starts` records nothing.
 [[nodiscard]] bool matches_keywords(std::string_view folded_path,
-                                    std::span<const std::string> folded_words,
+                                    std::span<const tl::small_string> folded_words,
                                     std::span<std::size_t> starts) noexcept;
 
 // ASCII case folding, which is what `matches_keywords` expects on both sides.
 // zoxide folds Unicode too; lesh folds ASCII only (#251's recorded deviation).
-void fold_case(std::string_view in, std::string& out);
+void fold_case(std::string_view in, tl::small_string& out);
 
 // What `open` found. Every field is a degradation the store runs through.
 struct directory_open_report {
@@ -126,7 +126,7 @@ enum class jump_outcome : std::uint8_t {
 
 // One directory as `leshper import zoxide` reads it.
 struct imported_directory {
-	std::string path;
+	tl::small_string path;
 	double rank = 0;
 	std::uint64_t last_accessed = 0;
 };
@@ -162,7 +162,7 @@ public:
 
 	// Creates `directory` (0700), reads `directories.log` into the table and
 	// opens it for appending; arms the watch.
-	directory_open_report open(const std::string& directory);
+	directory_open_report open(const tl::small_string& directory);
 
 	// One visit of `path` at `now`. A path that is not absolute or holds a
 	// newline is ignored; `excluded` (the home directory - zoxide's default
@@ -173,12 +173,12 @@ public:
 	// false. The ranked API `z` and `zi` consume. Ties go to the more recent
 	// access. Takes a sibling's writes first.
 	void query(const directory_query& question,
-	           const std::function<bool(std::string_view path, double score)>& fn);
+	           tl::function_ref<bool(std::string_view path, double score)> fn);
 
 	// `z`'s question: the best match other than `exclude` (the current
 	// directory), copied into `out`.
 	jump_outcome best(const directory_query& question, std::string_view exclude,
-	                  std::string& out);
+	                  tl::small_string& out);
 
 	// Merges `rows` by MAX of rank and of last access, and writes only the rows
 	// that changed something. Idempotent.
@@ -197,8 +197,9 @@ public:
 
 	// Test-only: called inside a compaction, after the new log is renamed in
 	// and before this store has opened it - the window a sibling's append can
-	// land in. Null in every shipping run.
-	void set_compaction_hook(std::function<void()> hook) { _compaction_hook = std::move(hook); }
+	// land in. Null in every shipping run. BORROWED, as the history store's
+	// vacuum hook is: the caller keeps the callable alive until it sets null.
+	void set_compaction_hook(tl::function_ref<void()> hook) noexcept { _compaction_hook = hook; }
 
 	// --- Instruments -------------------------------------------------------
 	[[nodiscard]] std::size_t size() const noexcept { return _entries.size(); }
@@ -215,9 +216,9 @@ public:
 
 private:
 	struct entry_t {
-		std::string path;
+		tl::small_string path;
 		// `path`, ASCII-folded once, for the keyword match.
-		std::string folded;
+		tl::small_string folded;
 		double rank = 0;
 		std::uint64_t last_accessed = 0;
 		std::uint64_t hash = 0;
@@ -258,13 +259,13 @@ private:
 	[[nodiscard]] bool still_the_log() const noexcept;
 	void compact_locked();
 
-	std::vector<entry_t> _entries;
+	tl::vector<entry_t> _entries;
 	// Open addressing: `index + 1`, zero empty. Size a power of two.
-	std::vector<std::uint32_t> _slots;
+	tl::vector<std::uint32_t> _slots;
 	double _total = 0;
 
-	std::string _directory;
-	std::string _log_path;
+	tl::small_string _directory;
+	tl::small_string _log_path;
 	int _fd = -1;
 	std::size_t _offset = 0;
 	// Frames folded since the log was last compacted (or opened).
@@ -272,19 +273,19 @@ private:
 	file_watch _watch;
 
 	// Reused buffers: the steady path allocates nothing.
-	std::vector<std::byte> _payload;
-	std::vector<std::byte> _framed;
-	std::vector<std::byte> _read;
-	std::vector<std::string> _words;
-	std::vector<candidate> _candidates;
-	std::vector<std::string> _drops;
+	tl::vector<std::byte> _payload;
+	tl::vector<std::byte> _framed;
+	tl::vector<std::byte> _read;
+	tl::vector<tl::small_string> _words;
+	tl::vector<candidate> _candidates;
+	tl::vector<tl::small_string> _drops;
 
 	// Whole frames this build skipped - another version's, or a kind it does
 	// not read - verbatim and in file order, for `compact_locked` to carry
 	// into the new log. Empty unless a newer lesh shares the file.
-	std::vector<std::byte> _foreign;
+	tl::vector<std::byte> _foreign;
 	std::size_t _foreign_frames = 0;
-	std::function<void()> _compaction_hook;
+	tl::function_ref<void()> _compaction_hook;
 
 	std::size_t _compactions = 0;
 	std::size_t _rereads = 0;
@@ -296,7 +297,7 @@ private:
 // zoxide 0.11's `db.txt`: one `<epoch> <rank> <path>` line per directory,
 // whitespace-separated, a UTF-8 BOM and blank lines tolerated. A line that does
 // not parse is counted in `bad` and skipped (zoxide refuses the whole file).
-void parse_zoxide_text(std::string_view text, std::vector<imported_directory>& out,
+void parse_zoxide_text(std::string_view text, tl::vector<imported_directory>& out,
                        std::size_t& bad);
 
 // zoxide 0.9-0.10's `db.zo`: bincode with fixed-width integers - a u32
@@ -304,14 +305,14 @@ void parse_zoxide_text(std::string_view text, std::vector<imported_directory>& o
 // and a u64 last access, all little-endian. False for another version or a
 // truncated file.
 [[nodiscard]] bool parse_zoxide_binary(std::span<const std::byte> bytes,
-                                       std::vector<imported_directory>& out);
+                                       tl::vector<imported_directory>& out);
 
 // Where `leshper import zoxide` looks when it is given no path, in order:
 // `$_ZO_DATA_DIR`, then `$XDG_DATA_HOME/zoxide` (absolute only), then
 // `~/.local/share/zoxide` (zoxide 0.11 uses it on macOS too), then on macOS
 // `~/Library/Application Support/zoxide` (where 0.9-0.10 kept `db.zo`). Each
 // directory is tried for `db.txt`, then `db.zo`.
-[[nodiscard]] std::vector<std::string> zoxide_database_candidates(std::string_view zo_data_dir,
+[[nodiscard]] tl::vector<tl::small_string> zoxide_database_candidates(std::string_view zo_data_dir,
                                                                   std::string_view xdg_data_home,
                                                                   std::string_view home);
 

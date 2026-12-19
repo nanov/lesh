@@ -104,6 +104,8 @@
 #include "ui/shell_side.h"
 #include "ui/tty.h"
 #include "substrate/grapheme.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <array>
 #include <atomic>
@@ -115,9 +117,7 @@
 #include <optional>
 #include <poll.h>
 #include <span>
-#include <string>
 #include <string_view>
-#include <vector>
 
 namespace lesh::ui {
 
@@ -316,7 +316,7 @@ public:
 	// Consumes the wakeup byte and moves the pending signal numbers into `out`.
 	// SIGWINCH is NOT among them - it is the counter, and a queue of resizes
 	// would be a queue of stale sizes.
-	std::size_t drain(std::vector<int>& out) noexcept;
+	std::size_t drain(tl::vector<int>& out) noexcept;
 
 private:
 	// The body `install` and `reassert` share: ask the kernel, then catch,
@@ -401,8 +401,8 @@ enum class execution_mode : std::uint8_t {
 struct loop_options {
 	// The left prompt (F-40). A provider (#94) supplies it later; until then the
 	// caller does, which is the same seam.
-	std::string prompt = "$ ";
-	std::string continuation;
+	tl::small_string prompt = "$ ";
+	tl::small_string continuation;
 
 	std::chrono::milliseconds escape_timeout = leshper::default_escape_timeout;
 	leshper::terminal_capabilities capabilities = leshper::terminal_capabilities::floor();
@@ -416,7 +416,7 @@ struct loop_options {
 	// token. A name rather than an ABI flag, because #93's registration tuple is
 	// fixed and adding a bit to it for one built-in would be the side door the
 	// whole registry design exists to prevent.
-	std::string host_stamped_reactor = "highlighter";
+	tl::small_string host_stamped_reactor = "highlighter";
 
 	// WHAT THE SCHEDULER'S WATCHDOG DOES when ANY slice runs 50 ms without
 	// yielding (#198) - it is the scheduler's, not a reactor's. `log` for a shell,
@@ -431,7 +431,7 @@ struct loop_options {
 	// so the driver turns it into a signal before any decoder could see it.
 	// Empty means the loop does nothing with SIGINT but note it, which is what
 	// the editor-only tests want.
-	std::string interrupt_action = "cancel_line";
+	tl::small_string interrupt_action = "cancel_line";
 
 	// Whether the loop owns the terminal's modes and foreground group. False in
 	// the tests that drive it over a plain pipe, where there is nothing to own.
@@ -1114,7 +1114,7 @@ private:
 	// where the driver used to make it a signal, made a signal again.
 	void note_terminal_reports(unsigned reports) noexcept;
 	void settle_keyboard_query();
-	void interrupt_from_keys(std::vector<leshper::event>& events, std::size_t from) noexcept;
+	void interrupt_from_keys(tl::vector<leshper::event>& events, std::size_t from) noexcept;
 	void drain_signal_topic(turn_result& result);
 	void drain_watch_topic(std::size_t slot, int polled_fd, turn_result& result);
 	void fire_timers(leshper::input_instant now, turn_result& result);
@@ -1285,7 +1285,7 @@ private:
 	void erase_frame();
 	// The outer walk's events after the one being handled, moved onto the end
 	// of `into` and gone from the walk. Nothing when no outer walk is running.
-	void take_walk_tail(std::vector<leshper::event>& into);
+	void take_walk_tail(tl::vector<leshper::event>& into);
 
 	// The user's `LESH_COLOR_*` over the default theme, re-read every repaint
 	// (#216). `names` is the registry's own style vector, whose index IS the id -
@@ -1332,9 +1332,9 @@ private:
 	// stops N-2's per-render allocation pin from growing a term: the repaint
 	// path is not per-keystroke, but this retention is.
 	struct retained_input {
-		std::string prompt;
-		std::string continuation;
-		std::string buffer;
+		tl::small_string prompt;
+		tl::small_string continuation;
+		tl::small_string buffer;
 		leshper::position cursor;
 		grapheme::width_policy width{};
 		leshper::style prompt_pen{};
@@ -1382,15 +1382,15 @@ private:
 	// parse and then nothing - and it stays silent, which is fish's behaviour and
 	// the only one available on a path with no place to put a diagnostic.
 	struct theme_override {
-		std::string name;
+		tl::small_string name;
 		leshper::style base{};
 		bool has_base = false;
-		std::string last;
+		tl::small_string last;
 		bool present = false;
 		// A literal pen's row (#310): no name, never overridden.
 		bool literal = false;
 	};
-	std::vector<theme_override> _theme_overrides;
+	tl::vector<theme_override> _theme_overrides;
 	// See `theme_specs_parsed`: the instrument for the once-per-change rule.
 	std::size_t _theme_parses = 0;
 
@@ -1419,8 +1419,8 @@ private:
 	std::optional<signal_hub> _own_signals;
 
 	// --- Reused storage. Every one of these is why a warm turn allocates. ---
-	std::string _read_buffer;
-	std::vector<leshper::event> _events;
+	tl::small_string _read_buffer;
+	tl::vector<leshper::event> _events;
 	// THE BATCH BEING WALKED, swapped out of `_events` (#162). `handle` pushes
 	// onto `_events` while the walk holds a reference into it - a shell message
 	// drained inside a blocked wait was the original, and the in-place shell
@@ -1429,8 +1429,8 @@ private:
 	// push lands in an empty `_events` and is walked by the next pass instead. A
 	// member, so the capacity survives the turn and the steady state allocates
 	// nothing.
-	std::vector<leshper::event> _carried_events;
-	std::vector<int> _signal_numbers;
+	tl::vector<leshper::event> _carried_events;
+	tl::vector<int> _signal_numbers;
 	// THE SIGNAL NUMBERS THAT ARRIVED WHILE A COMMAND WAS RUNNING, replayed on the
 	// first turn after it. The byte is consumed during the command - it is what
 	// ends the foreground wait - so the numbers are held here and the next ordinary
@@ -1439,7 +1439,7 @@ private:
 	// there would call `execute` from inside `execute`. DEDUPLICATED, because the
 	// hub's own `_pending` is a level and not a count, so this is bounded by
 	// `kMaxTrackedSignal` however long the command runs.
-	std::vector<int> _deferred_signals;
+	tl::vector<int> _deferred_signals;
 	// The foreground group `start_job_control` took the terminal from, for
 	// `end_job_control` to give it back to; 0 when it took nothing (#243).
 	pid_t _original_group = 0;
@@ -1449,10 +1449,10 @@ private:
 	// has no `poll` of its own to be interrupted.
 	std::uint64_t _signals_drained = 0;
 	tl::small_string _out;
-	std::string _accepted;
+	tl::small_string _accepted;
 	// `bind -x` (#186): the console and what a function left in it.
 	buffer_console _editor_console;
-	std::string _function_text;
+	tl::small_string _function_text;
 	leshper::effects _carried;         // what the registry queued, taken per turn
 
 	// THE REACTOR TABLE, FLATTENED. `registry::reactors` is a red-black tree keyed
@@ -1478,10 +1478,10 @@ private:
 		// this stays valid across every rebuild of the table above.
 		reactor_lane* lane = nullptr;
 	};
-	std::vector<reactor_dispatch> _dispatch_table;
+	tl::vector<reactor_dispatch> _dispatch_table;
 	const leshper::registry* _dispatch_built_from = nullptr;
 	std::uint64_t _dispatch_generation = 0;
-	std::string _dispatch_host_stamped_reactor;
+	tl::small_string _dispatch_host_stamped_reactor;
 	bool _dispatch_valid = false;
 	// THE TOPICS AND THE INTERESTS SHARE ONE ARRAY (#209). A turn's poll set is
 	// the fixed topics plus whatever descriptors `_awaits` names, so the array is
@@ -1508,7 +1508,7 @@ private:
 		std::uint32_t action = 0;
 		clock::time_point due{};
 	};
-	std::vector<timer_due> _timers;
+	tl::vector<timer_due> _timers;
 
 	// The `watch` topic (#195; a list since #247). A slot whose `fd` is -1 is
 	// free, and all of them free means the topic does not exist this session -
@@ -1538,7 +1538,7 @@ private:
 	// the outer walk - the line that ran `zi` was accepted from it - so the
 	// inner walk takes `_nested_events` and never the vector the outer one holds.
 	std::size_t _walk_depth = 0;
-	std::vector<leshper::event> _nested_events;
+	tl::vector<leshper::event> _nested_events;
 	// Where the OUTER walk is in `_carried_events`: the index of the event it is
 	// handling. Read only while `_walk_depth` is up, by the two things that take
 	// the outer walk's remaining events away from it - a pick and a bound
@@ -1552,7 +1552,7 @@ private:
 	// closing key (they are the prompt's, after `zi` returns). The first turn
 	// that reads the terminal - at a prompt, or a pick's - walks them before
 	// anything it reads, and a turn during an ordinary command leaves them be.
-	std::vector<leshper::event> _typeahead;
+	tl::vector<leshper::event> _typeahead;
 	// A registry drain in progress; a nested turn leaves the queue to it.
 	bool _carrying_registry = false;
 	std::size_t _applied = 0;
@@ -1568,7 +1568,7 @@ private:
 	// One per reactor, keyed by name, APPEND-ONLY. Behind a `unique_ptr` because a
 	// lane's address is what the fiber's userdata and the slot's parked-receiver
 	// pointer both hold, and a vector that grew would move it.
-	std::vector<std::unique_ptr<reactor_lane>> _lanes;
+	tl::vector<std::unique_ptr<reactor_lane>> _lanes;
 	// Where the session is. Two writers, named on `quiesce` and
 	// `resume_after_execution`.
 	phase _phase = phase::editing;
@@ -1595,7 +1595,7 @@ private:
 	// A REQUEST AND NOT A BARE LINE since #186: the same fiber runs a `bind -x`
 	// function, and `function` is which verb of the shell side it calls.
 	struct execution_request {
-		std::string text;
+		tl::small_string text;
 		bool function = false;
 	};
 	fiber::slot<execution_request> _exec_inbox{_sched};

@@ -44,8 +44,8 @@
 #include "lua/locations.h"
 #include "ui/completion.h"
 #include "ui/history_search.h"
+#include "leshtl/small_string.h"
 
-#include <string>
 #include <string_view>
 
 namespace lesh::tl {
@@ -136,8 +136,8 @@ public:
 	prompt_source& operator=(const prompt_source&) = delete;
 
 	// F-40's left prompt, and the continuation an incomplete line gets.
-	virtual void left(std::string& into) const = 0;
-	virtual void continuation(std::string& into) const = 0;
+	virtual void left(tl::small_string& into) const = 0;
+	virtual void continuation(tl::small_string& into) const = 0;
 };
 
 // The POSIX defaults `shell_state`'s constructor sets. NAMED, because since
@@ -172,8 +172,8 @@ public:
 	explicit shell_prompt_source(const runtime::shell_state& state) noexcept
 		: _state(&state) {}
 
-	void left(std::string& into) const override;
-	void continuation(std::string& into) const override;
+	void left(tl::small_string& into) const override;
+	void continuation(tl::small_string& into) const override;
 
 private:
 	const runtime::shell_state* _state;
@@ -182,15 +182,15 @@ private:
 // A fixed pair, for `vared` and for the tests.
 class fixed_prompt_source final : public prompt_source {
 public:
-	fixed_prompt_source(std::string left_prompt, std::string continuation_prompt) noexcept
+	fixed_prompt_source(tl::small_string left_prompt, tl::small_string continuation_prompt) noexcept
 		: _left(std::move(left_prompt)), _continuation(std::move(continuation_prompt)) {}
 
-	void left(std::string& into) const override { into.assign(_left); }
-	void continuation(std::string& into) const override { into.assign(_continuation); }
+	void left(tl::small_string& into) const override { into.assign(_left); }
+	void continuation(tl::small_string& into) const override { into.assign(_continuation); }
 
 private:
-	std::string _left;
-	std::string _continuation;
+	tl::small_string _left;
+	tl::small_string _continuation;
 };
 
 // #113's store, adapted onto #125's shape.

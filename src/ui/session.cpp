@@ -24,10 +24,14 @@
 #include "runtime/executor.h"
 #include "runtime/history_store.h"
 #include "runtime/shell_state.h"
+#include "substrate/read_file.h"
+#include "leshtl/decimal.h"
 #include "leshtl/arena.h"
 #include "substrate/assert.h"
 #include "substrate/log.h"
 #include "syntax/parser.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <sys/stat.h>
 
@@ -37,16 +41,13 @@
 #include <cstdio>
 #include <iterator>
 #include <span>
-#include <fstream>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <optional>
-#include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 namespace lesh::ui {
 
@@ -83,12 +84,12 @@ bool shell_syntax_layer::line_is_complete(std::string_view line) const {
 	return !parsed.incomplete();
 }
 
-void shell_prompt_source::left(std::string& into) const {
+void shell_prompt_source::left(tl::small_string& into) const {
 	std::string_view value;
 	into.assign(_state->lookup(std::string_view{"PS1"}, value) ? value : kPosixPrompt);
 }
 
-void shell_prompt_source::continuation(std::string& into) const {
+void shell_prompt_source::continuation(tl::small_string& into) const {
 	std::string_view value;
 	into.assign(_state->lookup(std::string_view{"PS2"}, value) ? value : kPosixContinuation);
 }
@@ -150,7 +151,7 @@ class prompt_console_impl final : public runtime::prompt_console {
 public:
 	explicit prompt_console_impl(ui::prompt::engine& engine) noexcept : _engine(&engine) {}
 
-	void module_names(std::vector<std::string>& into) const override {
+	void module_names(tl::vector<tl::small_string>& into) const override {
 		_engine->module_names(into);
 	}
 
@@ -168,7 +169,7 @@ public:
 	// promises is the engine's to keep and it keeps it: a refusal leaves the
 	// surface exactly as it was, and what comes back here is only the sentence to
 	// print.
-	outcome set(surface which, std::string_view template_text, std::string& error_out) override {
+	outcome set(surface which, std::string_view template_text, tl::small_string& error_out) override {
 		return _engine->set_template(surface_of(which), template_text, error_out)
 			? outcome::ok
 			: outcome::bad_template;
@@ -176,7 +177,7 @@ public:
 
 	// The remembered SOURCE, not a walk of the elements: see the declaration in
 	// builtins.h for why that door stays closed.
-	void text(surface which, std::string& out) const override {
+	void text(surface which, tl::small_string& out) const override {
 		out.assign(_engine->template_text(surface_of(which)));
 	}
 
@@ -216,7 +217,7 @@ public:
 	                     history_recorder* recorder) noexcept
 		: _importer(importer), _history(&history), _recorder(recorder) {}
 
-	import_result import_atuin(const std::string& path) override {
+	import_result import_atuin(std::string_view path) override {
 		if (_importer == nullptr) {
 			import_result none;
 			none.error = "no history";
@@ -255,7 +256,7 @@ public:
 		: _store(&store), _state(&state) {}
 
 	outcome best(std::span<const std::string_view> words, std::string_view exclude,
-	             std::string& out) override {
+	             tl::small_string& out) override {
 		history::directory_query question;
 		question.words = words;
 		question.now = unix_seconds();
@@ -270,7 +271,7 @@ public:
 		return outcome::no_match;
 	}
 
-	void list(std::span<const std::string_view> words, std::string& out) override {
+	void list(std::span<const std::string_view> words, tl::small_string& out) override {
 		history::directory_query question;
 		question.words = words;
 		question.now = unix_seconds();
@@ -286,40 +287,44 @@ public:
 		});
 	}
 
-	bool import_zoxide(std::string_view path, std::string& line) override {
-		std::vector<std::string> candidates;
+	bool import_zoxide(std::string_view path, tl::small_string& line) override {
+		tl::vector<tl::small_string> candidates;
 		if (!path.empty()) {
 			// A directory is zoxide's data directory; anything else is the file.
 			struct ::stat st{};
-			const std::string given{path};
-			if (::stat(given.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
-				candidates = {given + "/db.txt", given + "/db.zo"};
-			else
-				candidates = {given};
+			const tl::small_string given{path};
+			if (::stat(given.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+				candidates.push_back(given + "/db.txt");
+				candidates.push_back(given + "/db.zo");
+			} else {
+				candidates.push_back(given);
+			}
 		} else {
 			candidates = history::zoxide_database_candidates(variable("_ZO_DATA_DIR"),
 			                                                 variable("XDG_DATA_HOME"),
 			                                                 variable("HOME"));
 		}
 
-		std::string file;
-		std::string bytes;
-		for (const std::string& candidate : candidates) {
-			std::ifstream in{candidate, std::ios::binary};
-			if (!in)
+		tl::small_string file;
+		tl::small_string bytes;
+		for (const tl::small_string& candidate : candidates) {
+			bytes.clear();
+			if (!read_file(candidate, bytes))
 				continue;
-			bytes.assign(std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{});
 			file = candidate;
 			break;
 		}
 		if (file.empty()) {
-			line = candidates.empty() ? "no zoxide database found"
-			                          : "no zoxide database found (looked for " + candidates.front()
-			                                + (candidates.size() > 1 ? " and others)" : ")");
+			line = "no zoxide database found";
+			if (!candidates.empty()) {
+				line += " (looked for ";
+				line += candidates.front();
+				line += candidates.size() > 1 ? " and others)" : ")";
+			}
 			return false;
 		}
 
-		std::vector<history::imported_directory> rows;
+		tl::vector<history::imported_directory> rows;
 		std::size_t unreadable = 0;
 		if (file.ends_with(".zo")) {
 			if (!history::parse_zoxide_binary(
@@ -332,10 +337,19 @@ public:
 		}
 
 		const history::directory_import_report report = _store->import(rows, variable("HOME"));
-		line = "zoxide: " + std::to_string(report.read + unreadable) + " directories from " + file
-		       + ": " + std::to_string(report.added) + " new, " + std::to_string(report.raised)
-		       + " raised, " + std::to_string(report.unchanged) + " unchanged, "
-		       + std::to_string(report.skipped + unreadable) + " skipped";
+		line = "zoxide: ";
+		line += tl::decimal{report.read + unreadable};
+		line += " directories from ";
+		line += file;
+		line += ": ";
+		line += tl::decimal{report.added};
+		line += " new, ";
+		line += tl::decimal{report.raised};
+		line += " raised, ";
+		line += tl::decimal{report.unchanged};
+		line += " unchanged, ";
+		line += tl::decimal{report.skipped + unreadable};
+		line += " skipped";
 		return true;
 	}
 
@@ -343,7 +357,7 @@ public:
 	// the list is the editor's picker over LESH_PICKER_DIRECTORIES, which
 	// `editor_host` answers from this same store, opened by the loop as a
 	// nested read; the choice comes back through the host, never the buffer.
-	pick_outcome pick(std::span<const std::string_view> words, std::string& out) override {
+	pick_outcome pick(std::span<const std::string_view> words, tl::small_string& out) override {
 		if (_loop == nullptr || _host == nullptr)
 			return pick_outcome::no_terminal;
 		// zoxide's `--exit-0`: words that match nothing end `zi` with "no match
@@ -351,7 +365,7 @@ public:
 		history::directory_query question;
 		question.words = words;
 		question.now = unix_seconds();
-		std::string first;
+		tl::small_string first;
 		if (_store->best(question, {}, first) == history::jump_outcome::no_match)
 			return pick_outcome::no_match;
 
@@ -361,7 +375,7 @@ public:
 				_query.push_back(' ');
 			_query.append(word);
 		}
-		std::string stale;
+		tl::small_string stale;
 		(void)_host->take_directory_choice(stale);
 		switch (_loop->pick(LESH_PICKER_DIRECTORIES, _query, "> ")) {
 		case event_loop::pick_end::unavailable:
@@ -393,7 +407,7 @@ private:
 	runtime::shell_state* _state;
 	event_loop* _loop = nullptr;
 	editor_host* _host = nullptr;
-	std::string _query;
+	tl::small_string _query;
 };
 
 // ---------------------------------------------------------------------------
@@ -407,8 +421,8 @@ private:
 // they live. It is the session's own member, filled at the boundary, inside the
 // window where the shell owns its state, and read from a turn between prompts.
 struct prompt_facts {
-	std::string pwd;
-	std::string home;
+	tl::small_string pwd;
+	tl::small_string home;
 
 	int status = 0;
 	std::size_t jobs = 0;
@@ -684,12 +698,12 @@ private:
 	// The logical `$PWD` the last command boundary saw - zoxide's
 	// `__zoxide_oldpwd`. Seeded by the first boundary, which scores nothing: the
 	// directory a shell starts in is not a visit, as it is not to zoxide's hook.
-	std::string _visited_pwd;
+	tl::small_string _visited_pwd;
 	bool _visited_seeded = false;
 	// The `chpwd` event's `old`, copied before `_visited_pwd` moves on (#260).
-	std::string _previous_pwd;
+	tl::small_string _previous_pwd;
 	// A hook function's call line, built here so a warm one reuses the storage.
-	std::string _hook_call;
+	tl::small_string _hook_call;
 
 	bool _cancelled = false;
 	// Scratch for the accept action, and scratch for the prompt. Members so
@@ -698,9 +712,9 @@ private:
 	// TWO PROMPT SCRATCHES AND NOT ONE, since #157: the precedence rule compares
 	// the stub's two surfaces against the POSIX defaults in the same breath, so
 	// both sets of bytes have to be in hand at once.
-	std::string _accept_scratch;
-	std::string _prompt_left_scratch;
-	std::string _prompt_continuation_scratch;
+	tl::small_string _accept_scratch;
+	tl::small_string _prompt_left_scratch;
+	tl::small_string _prompt_continuation_scratch;
 
 	// Whether the engine is the surface the loop is showing - the precedence rule's
 	// answer, cached rather than re-asked. `refresh_prompt` is the only writer and
@@ -735,7 +749,7 @@ private:
 	// (empty: none).
 	bool _history_ready = false;
 	std::uint64_t _history_applied = 0;
-	std::string _history_dir;
+	tl::small_string _history_dir;
 	// The first open, owed to the idle work (#356); whether any open has run;
 	// whether `_history_dir` is one the user named, for the one warning.
 	bool _history_open_owed = false;
@@ -1012,7 +1026,7 @@ void session::bind_line_keys() {
 	const auto bind = [&](std::string_view map_name, const char* notation,
 	                      std::string_view action) {
 		leshper::keymap* map = maps.find(map_name);
-		std::string encoded;
+		tl::small_string encoded;
 		if (map == nullptr || !leshper::parse_key_notation(notation, encoded)) {
 			LESH_ASSERT(false && "a default binding does not parse");
 			return;
@@ -1071,7 +1085,7 @@ void session::fill_prompt_facts() {
 	// `refresh_prompt`. The composer never reaches across the boundary itself
 	// (§6.10: "shell facts reach modules through the provider seam"); it is handed
 	// a snapshot that has already been taken.
-	_prompt_facts.pwd = _state.logical_working_directory();
+	_prompt_facts.pwd = _state.logical_working_directory().view();
 
 	std::string_view home;
 	_prompt_facts.home.assign(_state.lookup(std::string_view{"HOME"}, home)
@@ -1256,13 +1270,13 @@ void session::apply_history_settings() {
 	std::string_view chosen;
 	(void)_state.lookup(std::string_view{"LESH_HISTDIR"}, chosen);
 	const std::optional<tl::string> dir = history::store::data_directory(chosen);
-	if (!dir || *dir == _history_dir)
+	if (!dir || dir->view() == _history_dir.view())
 		return;
 	// RE-TARGETED FROM HERE ON, as zsh's HISTFILE is: what this session
 	// already wrote stays where it went, and the next command goes to the new
 	// directory's log. The visited directories move with it - one data
 	// directory holds both.
-	_history_dir = *dir;
+	_history_dir = dir->view();
 	_history_dir_named = !chosen.empty() && chosen.front() == '/';
 	// THE FIRST OPEN WAITS FOR THE PROMPT (#356): mapping the blob, reading the
 	// log, creating the directory and its watch are ~0.1-0.2 ms the first prompt
@@ -1565,7 +1579,7 @@ std::int32_t session::run_function(std::string_view name) {
 		// BY NAME, QUOTED, through the executor's own door: a quoted word still
 		// finds a function and never an alias, and the name may hold any byte a
 		// function name may.
-		std::string call{"'"};
+		tl::small_string call{"'"};
 		for (const char c : name) {
 			if (c == '\'')
 				call += "'\\''";
@@ -1701,17 +1715,14 @@ void session::source_rc(std::string_view path) {
 	// silence - a shell that complained about the config file you never wrote
 	// would be wrong on every fresh machine. There is no watchdog: a hanging rc is
 	// the user's own code, and Ctrl-C answers it.
-	std::ifstream file{std::string{path}};
-	if (!file)
+	tl::small_string source;
+	if (!read_file(path, source))
 		return;
-	std::string source;
-	for (std::string line; std::getline(file, line);) {
-		source += line;
-		source += '\n';
-	}
-	// Closed before the rc runs, or every command it starts inherits the
-	// stream's descriptor - which is not close-on-exec (#302).
-	file.close();
+	// The bytes as the line-by-line read gave them: a last line without its
+	// newline gets one. The descriptor is `O_CLOEXEC` and `read_file` closed it
+	// before returning, so nothing the rc starts can inherit it (#302).
+	if (!source.empty() && source.back() != '\n')
+		source.push_back('\n');
 	// ON THIS EXECUTOR, so a function or a trap the rc defines belongs to the
 	// session rather than to a throwaway - and so the deferred EXIT trap stays
 	// deferred rather than firing at the end of the config file.

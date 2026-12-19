@@ -1,6 +1,7 @@
 #include "ui/directory_picker.h"
 
 #include "ui/history/directories.h"
+#include "leshtl/small_string.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -68,7 +69,7 @@ void directory_picker::parse(std::string_view query) {
 			break;
 		if (_word_count == _words.size())
 			_words.emplace_back();
-		std::string& word = _words[_word_count++];
+		tl::small_string& word = _words[_word_count++];
 		word.clear();
 		for (std::size_t i = start; i < at; ++i)
 			word.push_back(fold(query[i]));
@@ -77,7 +78,7 @@ void directory_picker::parse(std::string_view query) {
 
 void directory_picker::rematch() {
 	_matches.clear();
-	const std::span<const std::string> words{_words.data(), _word_count};
+	const std::span<const tl::small_string> words{_words.data(), _word_count};
 	for (std::size_t index = 0; index < _entries.size(); ++index) {
 		const entry& one = _entries[index];
 		if (history::matches_keywords(std::string_view{_folded.data() + one.offset, one.length},
@@ -103,7 +104,7 @@ void directory_picker::answer(std::string_view query, std::size_t first, std::si
 	_rows.clear();
 	_spans.clear();
 	_row_spans.clear();
-	const std::span<const std::string> words{_words.data(), _word_count};
+	const std::span<const tl::small_string> words{_words.data(), _word_count};
 	for (std::size_t at = first; at < _matches.size() && at < first + count; ++at) {
 		const entry& one = _entries[_matches[at]];
 		_row_spans.push_back(_spans.size());
@@ -144,7 +145,7 @@ void directory_picker::accept(std::size_t index) {
 	_chosen = true;
 }
 
-bool directory_picker::take_choice(std::string& out) {
+bool directory_picker::take_choice(tl::small_string& out) {
 	if (!_chosen)
 		return false;
 	_chosen = false;
