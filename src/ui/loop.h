@@ -517,6 +517,9 @@ enum class fiber_group : std::uint8_t {
 	// execution fiber is the thing that may run". It holds exactly one fiber, and
 	// only in `execution_mode::on_a_fiber`.
 	execution = 2,
+	// IDLE WORK (#356): the one fiber that runs `set_idle_work`'s step after a
+	// frame is on the screen. Parked with the emitters while a command runs.
+	idle = 3,
 };
 
 [[nodiscard]] inline constexpr std::uint8_t group_index(fiber_group which) noexcept {
@@ -944,6 +947,40 @@ public:
 	// Forgets `previous`, so the next render repaints everything.
 	void invalidate() noexcept { _have_previous = false; }
 
+	// --- Idle work (#356) ----------------------------------------------------
+	//
+	// WORK THAT MAY WAIT FOR THE PROMPT, and the prompt must not wait for it: the
+	// `$PATH` warm and the history open. One job per loop, run as a STEP
+	// FUNCTION on a fiber of its own (`fiber_group::idle`) that yields after
+	// every step, so a key typed meanwhile waits for one step and not for the
+	// whole job. `step` answers true when nothing is left.
+	//
+	// OWED, THEN WOKEN BY A FRAME. `owe_idle_work` only marks it; the fiber is
+	// woken at the end of the next `render` at the prompt, which is what puts the
+	// work AFTER the prompt's bytes and never before them. The first `turn`
+	// after that frame gives it its first slice before it polls the terminal.
+	// While a command runs the group is parked with the emitters, so a step never
+	// lands inside a command, and an owe made at the command boundary waits for
+	// the frame that follows it.
+	//
+	// The fiber is spawned at the first frame that finds work owed, so a loop
+	// that never owes any (most tests) reserves no stack.
+	using idle_step_fn = bool (*)(void* userdata);
+	void set_idle_work(idle_step_fn step, void* userdata) noexcept {
+		_idle_step = step;
+		_idle_userdata = userdata;
+	}
+	void owe_idle_work() noexcept { _idle_owed = true; }
+	[[nodiscard]] bool idle_work_owed() const noexcept { return _idle_owed; }
+	// The idle fiber, or null before the first frame that found work owed.
+	[[nodiscard]] const fiber::fiber* idle_fiber() const noexcept { return _idle; }
+	// A full repaint on this turn: for idle work that had to write to the
+	// terminal (a warning), so the frame is drawn again below it.
+	void repaint_all() noexcept {
+		_have_previous = false;
+		_needs_render = true;
+	}
+
 	// --- What the loop learned -----------------------------------------------
 
 	// What each reactor last said, applied under the generation drop rule, is
@@ -1113,7 +1150,8 @@ private:
 	// that the three places that need it cannot disagree.
 	static constexpr std::uint8_t sliced_lanes =
 		static_cast<std::uint8_t>(group_mask(fiber_group::emitters)
-		                          | group_mask(fiber_group::execution));
+		                          | group_mask(fiber_group::execution)
+		                          | group_mask(fiber_group::idle));
 	// Rebuilds `_dispatch_table` from the registry's reactor map. Called only
 	// when the cheap staleness check in `notify_reactors` says the copy is out of
 	// date; the steady state never reaches it.
@@ -1166,6 +1204,12 @@ private:
 	// A static member for the reason `reactor_body` is one: `fiber::entry_fn` is a
 	// plain function pointer and a `void*`.
 	static void execution_body(fiber::scheduler& on, void* userdata);
+	// THE IDLE FIBER'S BODY (#356): park until a frame wakes it, then step the
+	// owed work, yielding after each step, until it says it is done.
+	static void idle_body(fiber::scheduler& on, void* userdata);
+	// After a frame at the prompt: wakes (or spawns) the idle fiber when work is
+	// owed.
+	void start_idle_work();
 	// ONE OUTSTANDING WAIT, ON THE WAITING FIBER'S OWN STACK - AND ONE TABLE FOR
 	// EVERY KIND OF WAIT (#208, #209; made one by #211 §1.1). The entry is a local
 	// in `await_child`'s or `await_readable`'s frame and the table holds its
@@ -1534,6 +1578,11 @@ private:
 	// never accepts a line - which is most of `ui_loop_tests.cpp` - reserves no
 	// stack at all.
 	fiber::fiber* _execution = nullptr;
+	// THE IDLE FIBER (#356) and its one job. Null until a frame finds work owed.
+	fiber::fiber* _idle = nullptr;
+	idle_step_fn _idle_step = nullptr;
+	void* _idle_userdata = nullptr;
+	bool _idle_owed = false;
 	// The two channels, and they are the only ones. `inbox` carries THE LINE
 	// ITSELF and not a view of `_accepted` (#211 §2.3): a view into a member that
 	// the next accept reassigns is safe only while `accept_current_line` cannot

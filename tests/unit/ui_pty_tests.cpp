@@ -1768,6 +1768,39 @@ TEST(UiPty, TheShellsOwnPathDecidesWhetherAnExternalIsKnown) {
 		<< "nothing on this line can be runnable any more; saw: " << shell.seen();
 }
 
+TEST(UiPty, AKeyTypedBeforeThePathWarmFinishesIsHighlightedRight) {
+	// #356: the `$PATH` warm runs after the prompt is drawn, as idle work. The
+	// keys here are written before the shell has even started, so they are
+	// decoded with the warm still owed - forty directories of it, read one per
+	// turn - and the highlighter must answer from a cold cache: `grep` (last on
+	// the PATH) runnable, a name on no PATH unknown.
+	const std::string rc{kRc};
+	const scratch_home home{""};
+	std::string path;
+	for (int i = 0; i < 40; ++i) {
+		const std::string one = home.path() + "/bin" + std::to_string(i);
+		std::filesystem::create_directories(one);
+		for (int j = 0; j < 50; ++j)
+			std::ofstream{one + "/tool" + std::to_string(j)} << "#!/bin/sh\n";
+		path += one + ":";
+	}
+	{
+		std::ofstream rc_file{home.path() + "/.leshrc"};
+		rc_file << rc << "PATH='" << path << "'\"$PATH\"\n";
+	}
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	shell.type("grep");
+	ASSERT_TRUE(shell.wait_for(kRunnable))
+		<< "`grep` typed before the warm was not runnable; saw: " << shell.seen();
+	shell.type("\x03");
+	ASSERT_TRUE(shell.wait_for("^C"));
+	const std::size_t unknown = shell.count_of(kUnknown);
+	shell.type("zzznotacommand");
+	EXPECT_TRUE(shell.wait_for(kUnknown, unknown + 1))
+		<< "a name on no PATH was not unknown; saw: " << shell.seen();
+}
+
 TEST(UiPty, AnExtensionBuiltinIsRunnableInAnInteractiveShellWithNoPath) {
 	// THE OTHER HALF OF THE CASE ABOVE, and #165's default asserted where it is
 	// actually decided: `src/main.cpp` turns `leshnici` on iff the shell is

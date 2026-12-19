@@ -576,6 +576,12 @@ private:
 	// three above are here: it needs the session.
 	static std::int32_t prompt_tick(lesh_editor* editor, const lesh_invocation* how, void* self);
 
+	// THE IDLE WORK (#356), one step per call, on the loop's idle fiber after a
+	// prompt is on the screen: the `$PATH` warm the command boundary owed. True
+	// when nothing is left. Reads `$PATH` through `_knowledge`, because it runs
+	// at the prompt and not inside `execute`.
+	static bool idle_step(void* self);
+
 	runtime::shell_state& _state;
 	const provider_bundle& _providers;
 	runtime::tree_walking_executor _executor;
@@ -877,6 +883,8 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 	// variables. One object either way - `_host` reads through `_knowledge` too -
 	// which is what stops a reactor and the repaint from ever seeing two shells.
 	_loop.attach_shell(*this, &_host, &_executing, &_knowledge);
+	// What the session leaves for after the prompt (#356): `idle_step`.
+	_loop.set_idle_work(&session::idle_step, this);
 	// AND THE OTHER DIRECTION (#208): what the RUNTIME may ask of the host. One
 	// pointer, never null, reset to the static no-op in every forked child by
 	// `enter_subshell` - so a `( )`, a `$( )` and a non-exec pipeline stage each
@@ -1073,6 +1081,16 @@ void session::fill_prompt_facts() {
 	_prompt_facts.getvar_ctx = &_state;
 }
 
+bool session::idle_step(void* self) {
+	session& me = *static_cast<session*>(self);
+	std::string_view path;
+	if (!me._knowledge.path(path)) {
+		me._directories.cancel_warm();
+		return true;
+	}
+	return me._directories.warm_step(path);
+}
+
 void session::refresh_prompt() {
 	// WRITTEN FROM THE SHELL SIDE, and safe because of WHEN. This runs inside
 	// `execute`, which since #201 is a call the loop made - so the loop is inside
@@ -1100,11 +1118,11 @@ void session::refresh_prompt() {
 	// a `z`, a sourced script that moved, a bound function that moved - every
 	// way the shell's directory changes ends here.
 	note_working_directory();
-	// And the cold `$PATH` read, here rather than on the next keystroke. The
-	// STATE's variable and not `_knowledge`'s: this runs inside `execute`, where
-	// the adapter's ADR-0011 tripwire is raised.
-	if (std::string_view path; _state.lookup(std::string_view{"PATH"}, path))
-		_directories.warm_path(path);
+	// And the cold `$PATH` read: OWED here, PAID after the prompt is on the
+	// screen (#356), as idle work - `idle_step`. It used to be read here, and
+	// every prompt waited ~1.8 ms for 27 directories nobody had asked about yet.
+	_directories.owe_warm();
+	_loop.owe_idle_work();
 	fill_prompt_facts();
 	_prompt_engine.render_full(_prompt_facts.view());
 
