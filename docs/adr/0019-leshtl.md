@@ -300,7 +300,8 @@ Each table keeps the contract it had, and each contract has a test:
   parser now copies each region's text, and each name not already in the
   source, into a block the tree owns as it hands the tree over
   (`tree::own_region_text`). A parse that substituted no alias copies nothing
-  (`ExecutorTest.ALoopKeepsTheAliasBodiesItWasParsedWith`).
+  (`ExecutorTest.ALoopKeepsTheAliasBodiesItWasParsedWith`). #359 replaced the
+  copy; see "Alias bodies: retire and sweep" below.
 - **A remembered pathname stays put** while other names are remembered, and
   goes with `hash -r`, `hash -d` of its name, a reassignment that does not fit
   its block, or a `$PATH` change (`HashTable`). No caller holds one across a
@@ -345,6 +346,86 @@ some 60 instructions for each line that substitutes an alias. The 0.2% on
 plain lines is the tree's extra block member, constructed, moved and destroyed
 once per parse. `hash -r` is mostly `access` calls, so the table moves it
 less than it moves the hits.
+
+## Alias bodies: retire and sweep (#359)
+
+zsh, bash (`expand_aliases`) and dash agree on what a tree runs: the alias
+bodies it was parsed with. `alias a='echo one'`, then `for i in 1 2; do a;
+alias a='echo two'; done; a` prints `one one two` in all three, and the same
+loop with `unalias a` prints `one one` and then a not-found error. Stage 4 got
+that answer by copying every substituted body into the tree. This stage gets
+it without the copy: the table never rewrites or frees a body a tree may view.
+
+- **A body is its own block.** `alias_entry` holds an `alias_text`: a header
+  that chains it onto the retired list or a free list, so retiring one
+  allocates nothing, then the bytes. A body of up to 48 bytes is a block of a
+  64-block slab (two classes, 16 and 48 bytes), so 64 rc-file aliases still
+  cost one chunk and not an allocation apiece, as the `std::string`'s inline
+  bytes made them before (`AllocationTest.AWarmAliasTableForm...`). A longer
+  body is a `tl::alloc` block of its own. Under ASan a free slab block's
+  bytes are poisoned, so a tree that read a swept body is still a report:
+  with the `lent` test removed, `ALoopKeepsTheAliasBodiesItWasParsedWith`
+  fails with use-after-poison.
+- **A lookup marks the body lent.** `lookup_alias`, `lookup_global_alias` and
+  `aliases()` set the entry's `lent` flag. A redefinition, `unalias` or
+  `unalias -a` moves a lent body to the retired list untouched. A body nobody
+  looked up since it was written is rewritten in place when the new value
+  fits (a batch re-set still allocates nothing, #276), or freed.
+- **The sweep runs when the last hold goes.** `shell_state::alias_hold` is a
+  count. Every tree parsed against the table lives inside one: the read loops
+  of `run_input` and `run_source` take one per command, the `$( )` check
+  parse and `autoload`'s check parse take one each, and `run(tree)` takes one
+  for the caller's tree. When the count returns to zero, no tree that could
+  view a retired body is left, and the list is freed. In a script or at the
+  prompt that is between two top-level commands. A count rather than a
+  per-level scheme because holds on the execution fiber and on the host's
+  stack can interleave, and only "none at all" is safe for both.
+- **What outlives a hold copies once, when stored.** A function body is an
+  `owned_subtree`, which already held its alias text (#234), so
+  `f() { a; }`, a redefinition of `a` and a call still run the old body.
+
+The inventory behind the choice, each holder of a parsed tree that can
+outlive a top-level command:
+
+| holder | parsed with aliases? | own copy? |
+|---|---|---|
+| function bodies (`define_function`) | yes | yes, `owned_subtree` copies region text |
+| traps | stored as text, parsed when run by `run_source` | not needed |
+| `eval`, `.`, `fc -s`, Lua's `lesh.cmd` | `run_source`, one hold per command | not needed |
+| `$( )` bodies | check parse under a hold; the child re-parses | not needed |
+| `autoload` | check parse under a hold, then `run_source` | not needed |
+| highlighter, autosuggest, completion (reactor fibers) | no: they pass no alias table | not needed |
+| the session's own parse (`session.cpp`) | no alias table | not needed |
+| UI knowledge (`classify`, alias names) | reads the table, keeps nothing | not needed |
+| C ABI `lesh_alias_get` | copies out | not needed |
+| a job's command text, a trap's text | `std::string`s of their own | not needed |
+
+Every parse runs on the shell's one thread; reactors share it as fibers and
+never parse with the table. With functions the only long-lived holder, and
+already copying, the per-body use count the issue held in reserve was not
+needed.
+
+A loop that redefines an alias it uses retires one body, the one its tree was
+handed; each later redefinition is of a body no parse saw. A loop that
+re-parses the alias every pass (`eval a`) retires one body per pass until the
+command ends. Both lists are empty after the command
+(`ExecutorTest.ALoopRedefiningAnAliasRetiresOnlyTheBodyItWasParsedWith`,
+`ExecutorTest.TheRetiredListIsEmptyAfterTheCommandThatFilledIt`).
+
+Release, system allocator, instructions retired, median of 5 (`lesh -c true`:
+of 25), base fdcc941, both binaries in one directory:
+
+| case | before | after | change |
+|---|---:|---:|---:|
+| 100 aliases, then 100k lines that each use one | 642.8 M | 632.2 M | -1.6% |
+| 100k lines of `:` | 409.0 M | 405.2 M | -0.9% |
+| `lesh -c true` | 23.90 M | 23.91 M | flat |
+
+The alias case loses the copy and the tree's block member; the `:` case loses
+the member. Stage 4 measured the table alone at -0.8% against fdcc941's parent
+and the merged stage at +0.6%, so the alias case is now below the table-only
+number. Two interleaved runs of `-c true` gave medians of 23.90 M and 23.93 M
+before, 23.96 M and 23.91 M after, with equal minimums.
 
 ## Exported symbols (#356)
 
