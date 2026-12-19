@@ -11,9 +11,11 @@
 // `lesh.cmd` and `lesh.run` are counted and not run, a timer is counted and not
 // armed, and `lesh.job` is counted and answers `nil, "not started (check)"`.
 
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
+
 #include <cstddef>
 #include <string>
-#include <vector>
 
 namespace lesh::lua {
 
@@ -37,11 +39,15 @@ struct check_counts {
 	std::size_t commands = 0;   // `lesh.cmd`, not run
 	std::size_t programs = 0;   // `lesh.run`, not run
 	// Every warning, as `lesh.api.report` was handed it (no `lesh: ` prefix).
-	std::vector<std::string> warnings;
+	// STILL `std::string` elements (#350 stage 6c-2): `ui/lua_check.cpp` walks
+	// them as `const std::string&`, which any other element type turns into a
+	// temporary per warning (-Wrange-loop-construct, an error in release), and
+	// `src/ui` is stage 6c-1's. When that loop changes, they are small_strings.
+	tl::vector<std::string> warnings;
 
 	// "4 options, 2 env, 1 lesh.cmd (not run)": the non-zero counts, in this
 	// struct's order, or "nothing" when every count is zero.
-	[[nodiscard]] std::string summary() const;
+	[[nodiscard]] tl::small_string summary() const;
 };
 
 } // namespace lesh::lua

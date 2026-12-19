@@ -1,11 +1,11 @@
 #pragma once
 
 #include "leshnici/coreutils/flavor.h"
+#include "leshtl/small_string.h"
 #include "substrate/grapheme.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <string_view>
 
 // `ls`'s quoting styles (#222, #181's ticket 4/7): gnulib quotearg's
@@ -208,7 +208,7 @@ struct shell_scan {
 // backslash of their own, which is where `-b`'s `a\ b` and `-F -Q`'s `"x\=y"`
 // come from.
 inline void write_c_family(std::string_view name, char quote, std::string_view force,
-                           std::string& out) {
+                           tl::small_string& out) {
 	const auto octal = [&out](unsigned char b) {
 		out.push_back('\\');
 		out.push_back(static_cast<char>('0' + (b >> 6)));
@@ -267,7 +267,7 @@ inline void write_c_family(std::string_view name, char quote, std::string_view f
 // group that CONSECUTIVE escapes share: `é` as two undecodable bytes is one
 // `$'\303\251'`, not two groups, measured.
 inline void write_shell_always(std::string_view name, bool escapes, std::string_view force,
-                               std::string& out) {
+                               tl::small_string& out) {
 	const shell_scan seen = scan_for_shell(name, escapes, force);
 	if (seen.has_single_quote && seen.all_double_quote_compat) {
 		write_c_family(name, '"', force, out);
@@ -348,7 +348,7 @@ inline void write_shell_always(std::string_view name, bool escapes, std::string_
 // specified characters" - while the always styles carry it through to the
 // C-form restart, exactly as quotearg forwards it.
 [[nodiscard]] inline bool quote_name(std::string_view name, quote_style style,
-                                     std::string_view force, std::string& out) {
+                                     std::string_view force, tl::small_string& out) {
 	using quote_detail::write_c_family;
 	using quote_detail::write_shell_always;
 	switch (style) {

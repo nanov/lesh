@@ -30,12 +30,12 @@
 // builtin's error is printed every time - the user ran it - and its status is 1.
 
 #include "ui/prompt/abi.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <cstdint>
 #include <memory>
-#include <string>
 #include <string_view>
-#include <vector>
 
 struct lua_State;
 typedef struct lesh_shell lesh_shell;
@@ -98,8 +98,8 @@ public:
 
 	// `lesh.prompt.set`'s layout block and the char slots' text (#284): reused
 	// by every set, grown only past their high-water marks.
-	[[nodiscard]] std::vector<lesh_prompt_segment>& prompt_layout() noexcept { return _layout; }
-	[[nodiscard]] std::string& prompt_text() noexcept { return _layout_text; }
+	[[nodiscard]] tl::vector<lesh_prompt_segment>& prompt_layout() noexcept { return _layout; }
+	[[nodiscard]] tl::small_string& prompt_text() noexcept { return _layout_text; }
 
 	// `lesh.api.hook_add(event, fn, file, line)`: subscribes the function at
 	// `fn_index`. LESH_OK with `id_out` set, or the verb's status.
@@ -162,7 +162,7 @@ private:
 	// the argv tables by nesting depth.
 	int _builtins_ref = -2;
 	int _argv_tables_ref = -2;
-	std::vector<std::uint32_t> _argv_lengths;
+	tl::vector<std::uint32_t> _argv_lengths;
 	std::uint32_t _builtin_depth = 0;
 	lesh_shell* _shell;
 	jobs* _jobs = nullptr;
@@ -174,14 +174,14 @@ private:
 	std::uint32_t _dispatching = 0;
 	const prompt_abi* _prompt = nullptr;
 	lesh_registry* _registry = nullptr;
-	std::vector<std::unique_ptr<hook_record>> _hooks;
-	std::vector<std::unique_ptr<builtin_record>> _builtins;
-	std::vector<std::unique_ptr<module_record>> _modules;
+	tl::vector<std::unique_ptr<hook_record>> _hooks;
+	tl::vector<std::unique_ptr<builtin_record>> _builtins;
+	tl::vector<std::unique_ptr<module_record>> _modules;
 	// A module's placement argument, copied out; capacity kept so a warm read
 	// is free.
-	std::string _arg_scratch;
-	std::vector<lesh_prompt_segment> _layout;
-	std::string _layout_text;
+	tl::small_string _arg_scratch;
+	tl::vector<lesh_prompt_segment> _layout;
+	tl::small_string _layout_text;
 	std::size_t _reports = 0;
 	bool _in_module = false;
 };

@@ -1,9 +1,11 @@
 #include "lua/reload.h"
+#include "leshtl/decimal.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include "leshper/abi.h"
 #include "runtime/abi.h"
 
-#include <string>
 #include <utility>
 
 // See reload.h.
@@ -12,25 +14,25 @@ namespace lesh::lua {
 
 void journal::commit() {
 	_undo.clear();
-	std::vector<std::function<void()>> steps = std::move(_done);
+	tl::vector<tl::function<void()>> steps = std::move(_done);
 	_done.clear();
-	for (const std::function<void()>& step : steps)
+	for (tl::function<void()>& step : steps)
 		step();
 }
 
 void journal::rollback() {
 	_done.clear();
-	std::vector<std::function<void()>> steps = std::move(_undo);
+	tl::vector<tl::function<void()>> steps = std::move(_undo);
 	_undo.clear();
-	for (auto it = steps.rbegin(); it != steps.rend(); ++it)
-		(*it)();
+	for (std::size_t at = steps.size(); at-- != 0;)
+		steps[at]();
 }
 
 namespace {
 
 // A copy-out read through a verb of `lesh_keymap_lookup`'s convention.
 template <typename Read>
-bool read_name(Read read, std::string& out) {
+bool read_name(Read read, tl::small_string& out) {
 	char buffer[128];
 	size_t length = 0;
 	const int32_t rc = read(buffer, sizeof buffer, &length);
@@ -50,8 +52,9 @@ void remember_key(journal& j, lesh_registry* registry, std::uint32_t map,
                   const std::uint32_t* codes, std::size_t n) {
 	if (registry == nullptr || n == 0)
 		return;
-	std::vector<std::uint32_t> keys(codes, codes + n);
-	std::string action;
+	tl::vector<std::uint32_t> keys;
+	keys.append(codes, n);
+	tl::small_string action;
 	std::uint64_t origin = 0;
 	const bool had = read_name(
 		[&](char* out, size_t capacity, size_t* length) {
@@ -73,7 +76,7 @@ void remember_key(journal& j, lesh_registry* registry, std::uint32_t map,
 void remember_action(journal& j, lesh_registry* registry, std::string_view name) {
 	if (registry == nullptr)
 		return;
-	std::string key{name};
+	tl::small_string key{name};
 	lesh_action_fn fn = nullptr;
 	void* userdata = nullptr;
 	const bool had = lesh_action_lookup(registry, key.c_str(), &fn, &userdata) == LESH_OK;
@@ -91,7 +94,7 @@ void remember_keymap(journal& j, lesh_registry* registry, std::string_view name)
 	std::uint32_t id = 0;
 	if (lesh_keymap_id(registry, name.data(), name.size(), &id) != LESH_OK) {
 		// A new keymap: the undo deletes it.
-		std::string key{name};
+		tl::small_string key{name};
 		j.undo([registry, key = std::move(key)] {
 			std::uint32_t made = 0;
 			if (lesh_keymap_id(registry, key.data(), key.size(), &made) == LESH_OK)
@@ -102,11 +105,12 @@ void remember_keymap(journal& j, lesh_registry* registry, std::string_view name)
 	// An existing one is about to be emptied or replaced: a copy goes aside,
 	// under a name no binder can spell (a dot, as the action originals).
 	static std::uint64_t serial = 0;
-	const std::string aside = ".reload." + std::to_string(++serial);
+	tl::small_string aside{".reload."};
+	aside += tl::decimal{++serial};
 	std::uint32_t saved = 0;
 	if (lesh_keymap_create(registry, aside.data(), aside.size(), id, &saved) != LESH_OK)
 		return;
-	std::string key{name};
+	tl::small_string key{name};
 	j.undo([registry, key, saved] {
 		std::uint32_t back = 0;
 		(void)lesh_keymap_create(registry, key.data(), key.size(), saved, &back);
@@ -116,7 +120,7 @@ void remember_keymap(journal& j, lesh_registry* registry, std::string_view name)
 }
 
 void remember_builtin(journal& j, lesh_shell* shell, std::string_view name) {
-	std::string key{name};
+	tl::small_string key{name};
 	lesh_builtin_fn fn = nullptr;
 	void* userdata = nullptr;
 	const bool had = lesh_builtin_lookup(shell, key.data(), key.size(), &fn, &userdata) == LESH_OK;
@@ -131,7 +135,7 @@ void remember_builtin(journal& j, lesh_shell* shell, std::string_view name) {
 void remember_reactor(journal& j, lesh_registry* registry, std::string_view name) {
 	if (registry == nullptr)
 		return;
-	std::string key{name};
+	tl::small_string key{name};
 	lesh_reactor_fn fn = nullptr;
 	void* userdata = nullptr;
 	std::uint32_t mask = 0;

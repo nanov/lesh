@@ -1,4 +1,7 @@
 #include "lua/run.h"
+#include "leshtl/decimal.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include "runtime/shell_state.h"
 
@@ -35,14 +38,14 @@ void close_fd(int& fd) noexcept {
 	fd = -1;
 }
 
-bool executable(const std::string& path) noexcept {
+bool executable(const tl::small_string& path) noexcept {
 	struct stat st{};
 	return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && ::access(path.c_str(), X_OK) == 0;
 }
 
 // `name` through `path`, the shell's rule: a name with a slash is a path.
-bool resolve(const std::string& name, std::string_view path, std::string& out) {
-	if (name.find('/') != std::string::npos) {
+bool resolve(const tl::small_string& name, std::string_view path, tl::small_string& out) {
+	if (name.find('/') != tl::small_string::npos) {
 		out = name;
 		return true;
 	}
@@ -64,7 +67,7 @@ bool resolve(const std::string& name, std::string_view path, std::string& out) {
 
 } // namespace
 
-std::string signal_name(int signo) {
+tl::small_string signal_name(int signo) {
 	switch (signo) {
 		case SIGHUP: return "SIGHUP";
 		case SIGINT: return "SIGINT";
@@ -80,7 +83,7 @@ std::string signal_name(int signo) {
 		case SIGUSR1: return "SIGUSR1";
 		case SIGUSR2: return "SIGUSR2";
 		case SIGBUS: return "SIGBUS";
-		default: return "SIG" + std::to_string(signo);
+		default: return tl::small_string{"SIG"} + tl::decimal{signo}.view();
 	}
 }
 
@@ -127,37 +130,37 @@ bool child_run::start(const run_spec& spec, ::lesh::runtime::shell_state& shell,
 	// do not mean the same thing: `env = { X = false }` UNSETS X, and the
 	// prefix overlay skips a readonly name where this one replaces it.
 	const bool own_block = spec.clear_env || !spec.env.empty();
-	std::vector<std::string> env;
+	tl::vector<tl::small_string> env;
 	if (own_block && !spec.clear_env)
 		for (char** at = shell.environment_block(); at != nullptr && *at != nullptr; ++at)
 			env.emplace_back(*at);
 	for (const auto& [name, value] : spec.env) {
-		const std::string prefix = name + "=";
-		std::erase_if(env, [&](const std::string& e) { return e.starts_with(prefix); });
+		const tl::small_string prefix = name + "=";
+		tl::erase_if(env, [&](const tl::small_string& e) { return e.starts_with(prefix); });
 		if (value.has_value())
 			env.push_back(prefix + *value);
 	}
 	std::string_view path = shell.search_path();
-	for (const std::string& e : env)
+	for (const tl::small_string& e : env)
 		if (e.starts_with("PATH="))
 			path = std::string_view{e}.substr(5);
-	std::string program;
+	tl::small_string program;
 	if (!resolve(spec.argv[0], path, program)) {
 		into.error = spec.argv[0] + ": command not found";
 		return false;
 	}
 
-	std::vector<char*> envp;
+	tl::vector<char*> envp;
 	if (own_block) {
 		envp.reserve(env.size() + 1);
-		for (std::string& e : env)
+		for (tl::small_string& e : env)
 			envp.push_back(e.data());
 		envp.push_back(nullptr);
 	}
 	char** const environment = own_block ? envp.data() : shell.environment_block();
-	std::vector<char*> argv;
+	tl::vector<char*> argv;
 	argv.reserve(spec.argv.size() + 1);
-	for (const std::string& a : spec.argv)
+	for (const tl::small_string& a : spec.argv)
 		argv.push_back(const_cast<char*>(a.c_str()));
 	argv.push_back(nullptr);
 
@@ -267,7 +270,7 @@ bool child_run::start(const run_spec& spec, ::lesh::runtime::shell_state& shell,
 	return true;
 }
 
-bool child_run::read_into(int& fd, std::string& into, run_outcome& outcome) {
+bool child_run::read_into(int& fd, tl::small_string& into, run_outcome& outcome) {
 	if (fd < 0)
 		return false;
 	for (;;) {

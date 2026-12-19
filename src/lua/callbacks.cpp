@@ -1,4 +1,5 @@
 #include "lua/callbacks.h"
+#include "leshtl/small_string.h"
 
 #include "lua/jobs.h"
 #include "lua/key_bindings.h"
@@ -23,7 +24,7 @@ struct callbacks::hook_record {
 	int event_ref = LUA_NOREF;
 	std::uint32_t event = 0;
 	std::uint64_t id = 0;
-	std::string file;
+	tl::small_string file;
 	std::uint32_t line = 0;
 	std::uint64_t errors = 0;
 	// Its place in the subscription order (#315): what the marks compare, as
@@ -34,8 +35,8 @@ struct callbacks::hook_record {
 };
 
 struct callbacks::builtin_record {
-	std::string name;
-	std::string file;
+	tl::small_string name;
+	tl::small_string file;
 	std::uint32_t line = 0;
 };
 
@@ -43,8 +44,8 @@ struct callbacks::module_record {
 	callbacks* owner = nullptr;
 	int fn_ref = LUA_NOREF;
 	int ctx_ref = LUA_NOREF;
-	std::string name;
-	std::string file;
+	tl::small_string name;
+	tl::small_string file;
 	std::uint32_t line = 0;
 	std::uint64_t errors = 0;
 	bool reported = false;
@@ -184,7 +185,7 @@ void callbacks::compact_hooks() {
 	// still put a parked one back. The shell never calls a removed record again.
 	if (_dispatching != 0 || reload_journal() != nullptr)
 		return;
-	std::erase_if(_hooks, [](const std::unique_ptr<hook_record>& r) {
+	tl::erase_if(_hooks, [](const std::unique_ptr<hook_record>& r) {
 		return !r->live && r->fn_ref == LUA_NOREF;
 	});
 }
@@ -388,7 +389,7 @@ void callbacks::push_argv(char** argv) {
 	}
 	lua_remove(L, -2);
 	if (_argv_lengths.size() <= depth)
-		_argv_lengths.resize(depth + 1, 0);
+		_argv_lengths.resize(depth + 1);  // value-initialised: zeros
 	std::uint32_t n = 0;
 	for (; argv[n] != nullptr; ++n) {
 		lua_pushstring(L, argv[n]);

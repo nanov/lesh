@@ -6,6 +6,10 @@
 #include "runtime/cooperation.h"
 #include "runtime/diagnostic.h"
 #include "runtime/shell_state.h"
+#include "leshtl/nul_terminated.h"
+#include "leshtl/small_string.h"
+#include "leshtl/string.h"
+#include "leshtl/vector.h"
 #include "substrate/args.h"
 #include "substrate/file_watch.h"
 #include "substrate/numeric.h"
@@ -24,12 +28,10 @@
 #include <limits>
 #include <poll.h>
 #include <span>
-#include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <vector>
 
 namespace lesh::leshnici::coreutils {
 
@@ -220,9 +222,10 @@ constexpr auto kTail = args::spec<tail_opts>(
 	if (count <= 0)
 		return true;
 	const std::size_t n = static_cast<std::size_t>(count);
-	std::vector<std::string> ring;  // one slot per line held, at most n
+	// A line of up to 23 bytes lives in its slot with no block at all.
+	tl::vector<tl::small_string> ring;  // one slot per line held, at most n
 	std::size_t next = 0;    // once the ring is full, the oldest slot and the next one written
-	std::string partial;     // the line still being read across block boundaries
+	tl::small_string partial;  // the line still being read across block boundaries
 	const auto keep = [&](const char* data, std::size_t size) {
 		if (ring.size() < n) {
 			ring.emplace_back(data, size);
@@ -267,7 +270,7 @@ constexpr auto kTail = args::spec<tail_opts>(
 
 	// A ring that never filled is in order from slot zero, where `next` still is.
 	for (std::size_t i = 0; i < ring.size(); ++i) {
-		const std::string& line = ring[(next + i) % ring.size()];
+		const tl::small_string& line = ring[(next + i) % ring.size()];
 		if (!write_all(line.data(), line.size()))
 			return write_failed("tail");
 	}
@@ -306,7 +309,7 @@ constexpr auto kTail = args::spec<tail_opts>(
 	const std::size_t n = static_cast<unsigned long long>(count) > kWidestIndex
 		? static_cast<std::size_t>(-1)
 		: static_cast<std::size_t>(count);
-	std::string ring;
+	tl::string ring;
 	std::size_t oldest = 0;  // where the ring's first byte is, once it is full
 	bool full = false;
 
@@ -322,7 +325,7 @@ constexpr auto kTail = args::spec<tail_opts>(
 		const char* from = buffer;
 		std::size_t left = static_cast<std::size_t>(got);
 		if (left >= n) {
-			ring.assign(from + (left - n), n);
+			ring.assign(std::string_view{from + (left - n), n});
 			oldest = 0;
 			full = true;
 			continue;
@@ -519,8 +522,8 @@ struct follow_plan {
 // coreutils' `quoteaf` (always quoted) and `quotef` (quoted when it must be),
 // over the same quoting `ls` wears. The C locale's quotes, because this shell
 // never calls `setlocale` - the divergence quoting.h already records.
-[[nodiscard]] std::string quoted(const char* name, bool always) {
-	std::string out;
+[[nodiscard]] tl::small_string quoted(const char* name, bool always) {
+	tl::small_string out;
 	if (!quote_name(name, always ? quote_style::shell_escape_always : quote_style::shell_escape,
 	                {}, out))
 		out = name;
@@ -666,27 +669,27 @@ struct follow_watch {
 	bool off = false;      // given up for the rest of the follow: polling
 	// The (descriptor, inode) of every followed file when the watch was built;
 	// a look that changes either rebuilds it.
-	std::vector<std::pair<int, ino_t>> built_from;
+	tl::vector<std::pair<int, ino_t>> built_from;
 	// --follow=name: a name event or the periodic re-check has asked for the
 	// names to be re-opened, and a look has not yet found every file quiet.
 	bool names_pending = false;
 	std::chrono::steady_clock::time_point next_recheck{};
 };
 
-[[nodiscard]] std::vector<std::pair<int, ino_t>> watched_set(const std::vector<followed>& files) {
-	std::vector<std::pair<int, ino_t>> set;
+[[nodiscard]] tl::vector<std::pair<int, ino_t>> watched_set(const tl::vector<followed>& files) {
+	tl::vector<std::pair<int, ino_t>> set;
 	set.reserve(files.size());
 	for (const followed& f : files)
 		set.emplace_back(f.ignore ? -1 : f.fd, f.ino);
 	return set;
 }
 
-[[nodiscard]] std::string parent_of(const char* name) {
+[[nodiscard]] tl::small_string parent_of(const char* name) {
 	const std::string_view path{name};
 	const std::size_t slash = path.find_last_of('/');
 	if (slash == std::string_view::npos)
 		return ".";
-	return slash == 0 ? std::string{"/"} : std::string{path.substr(0, slash)};
+	return slash == 0 ? tl::small_string{"/"} : tl::small_string{path.substr(0, slash)};
 }
 
 // Ends the watch for the rest of the follow. `errnum` is why, or 0 for a
@@ -708,7 +711,7 @@ void give_up_watching(follow_watch& w, [[maybe_unused]] int errnum) {
 
 // Builds the watch over `files` as they are now, or gives up on it. Answers
 // whether the waits may be on it.
-bool watch_files(follow_watch& w, const std::vector<followed>& files, const follow_plan& plan) {
+bool watch_files(follow_watch& w, const tl::vector<followed>& files, const follow_plan& plan) {
 	if (!plan.watch || w.off)
 		return false;
 	for (const followed& f : files) {
@@ -728,7 +731,7 @@ bool watch_files(follow_watch& w, const std::vector<followed>& files, const foll
 		give_up_watching(w, w.watch.error());
 		return false;
 	}
-	std::vector<std::string> directories;
+	tl::vector<tl::small_string> directories;
 	for (const followed& f : files) {
 		if (f.ignore)
 			continue;
@@ -738,7 +741,7 @@ bool watch_files(follow_watch& w, const std::vector<followed>& files, const foll
 		}
 		if (plan.mode != follow_mode::name)
 			continue;
-		std::string parent = parent_of(f.name);
+		tl::small_string parent = parent_of(f.name);
 		if (std::find(directories.begin(), directories.end(), parent) != directories.end())
 			continue;
 		if (!w.watch.add_directory(parent.c_str())) {
@@ -857,7 +860,7 @@ void recheck(followed& f, const follow_plan& plan) {
 	}
 }
 
-[[nodiscard]] bool any_live(const std::vector<followed>& files, const follow_plan& plan) noexcept {
+[[nodiscard]] bool any_live(const tl::vector<followed>& files, const follow_plan& plan) noexcept {
 	// A name being retried may come back at any look, so it never runs out.
 	if (plan.retry && plan.mode == follow_mode::name)
 		return true;
@@ -870,7 +873,7 @@ void recheck(followed& f, const follow_plan& plan) {
 // The loop. `status` is what the initial pass earned, and is the answer when the
 // writer is gone (`--pid`); coreutils' "no files remaining" is a failure of its
 // own, and an interrupt is 130.
-[[nodiscard]] int follow_files(runtime::shell_state& state, std::vector<followed>& files,
+[[nodiscard]] int follow_files(runtime::shell_state& state, tl::vector<followed>& files,
                                const follow_plan& plan, int status, bool& wrote_a_block) {
 	std::size_t last = files.size() - 1;  // the file whose bytes were written last
 	bool writer_dead = false;
@@ -1020,10 +1023,10 @@ void recheck(followed& f, const follow_plan& plan) {
 // The option values `args` keeps as words, read the way tail.c reads them. Each
 // answers false having reported, and the builtin then exits 1.
 [[nodiscard]] bool read_interval(std::string_view text, int& ms) {
-	const std::string word{text};
+	const tl::nul_terminated word{text};
 	char* end = nullptr;
-	const double seconds = word.empty() ? -1 : std::strtod(word.c_str(), &end);
-	if (word.empty() || end == nullptr || *end != '\0' || !(seconds >= 0)) {
+	const double seconds = text.empty() ? -1 : std::strtod(word.c_str(), &end);
+	if (text.empty() || end == nullptr || *end != '\0' || !(seconds >= 0)) {
 		runtime::report("tail: invalid number of seconds: %s", quoted(word.c_str(), true).c_str());
 		return false;
 	}
@@ -1050,7 +1053,8 @@ void recheck(followed& f, const follow_plan& plan) {
 	}
 
 	static const char kStdinWord[] = "-";
-	std::vector<followed> files(static_cast<std::size_t>(count == 0 ? 1 : count));
+	tl::vector<followed> files;
+	files.resize(static_cast<std::size_t>(count == 0 ? 1 : count));
 	for (std::size_t i = 0; i < files.size(); ++i)
 		files[i].name = count == 0 ? kStdinWord : operands[i];
 
@@ -1173,7 +1177,7 @@ runtime::builtin_result builtin_tail(runtime::shell_state& state, char** argv) {
 		const numeric_result pid = parse_integer(opts.pid, numeric_site::follow_pid);
 		if (pid.status != numeric_parse::ok) {
 			runtime::report("tail: invalid PID: %s",
-			                quoted(std::string{opts.pid}.c_str(), true).c_str());
+			                quoted(tl::nul_terminated{opts.pid}.c_str(), true).c_str());
 			return {1};
 		}
 		plan.pid = static_cast<pid_t>(pid.value);
@@ -1183,7 +1187,7 @@ runtime::builtin_result builtin_tail(runtime::shell_state& state, char** argv) {
 			parse_integer(opts.unchanged, numeric_site::follow_unchanged_stats);
 		if (stats.status != numeric_parse::ok) {
 			runtime::report("tail: invalid maximum number of unchanged stats between opens: %s",
-			                quoted(std::string{opts.unchanged}.c_str(), true).c_str());
+			                quoted(tl::nul_terminated{opts.unchanged}.c_str(), true).c_str());
 			return {1};
 		}
 		plan.max_unchanged = static_cast<unsigned long long>(stats.value);

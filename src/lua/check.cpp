@@ -1,10 +1,12 @@
 #include "lua/check.h"
+#include "leshtl/decimal.h"
+#include "leshtl/small_string.h"
 
 #include <string_view>
 
 namespace lesh::lua {
 
-std::string check_counts::summary() const {
+tl::small_string check_counts::summary() const {
 	struct row {
 		std::size_t count;
 		std::string_view one;
@@ -30,17 +32,17 @@ std::string check_counts::summary() const {
 		{commands, "lesh.cmd (not run)", "lesh.cmd (not run)"},
 		{programs, "lesh.run (not run)", "lesh.run (not run)"},
 	};
-	std::string out;
+	tl::small_string out;
 	for (const row& r : rows) {
 		if (r.count == 0)
 			continue;
 		if (!out.empty())
 			out += ", ";
-		out += std::to_string(r.count);
+		out += tl::decimal{r.count};
 		out += ' ';
 		out += r.count == 1 ? r.one : r.many;
 	}
-	return out.empty() ? std::string{"nothing"} : out;
+	return out.empty() ? tl::small_string{"nothing"} : out;
 }
 
 } // namespace lesh::lua

@@ -10,6 +10,8 @@
 // `$HOME` default. No `$HOME` and no absolute XDG value means no directory, and
 // an empty string is how that reads back - no init.lua, no cache.
 
+#include "leshtl/small_string.h"
+
 #include <string>
 
 namespace lesh::lua {
@@ -17,18 +19,22 @@ namespace lesh::lua {
 struct locations {
 	// `${XDG_CONFIG_HOME:-~/.config}/lesh`. init.lua is `config/init.lua`, and
 	// `require` searches `config/lua/?.lua` and `config/lua/?/init.lua`.
-	std::string config;
+	tl::small_string config;
 	// `${XDG_CACHE_HOME:-~/.cache}/lesh/luac`. Created on the first write; an
 	// empty string, or a directory that cannot be written, runs uncached.
-	std::string cache;
+	tl::small_string cache;
 
 	[[nodiscard]] static locations from_environment();
 
+	// STILL `std::string` (#350 stage 6c-2): `ui/lua_check.cpp` picks between
+	// this and a `std::string` in a conditional expression, which a
+	// `tl::small_string` would make ambiguous, and `src/ui` is stage 6c-1's.
+	// When that line changes, these return `tl::small_string`.
 	[[nodiscard]] std::string init_file() const {
-		return config.empty() ? std::string{} : config + "/init.lua";
+		return config.empty() ? std::string{} : std::string{config.view()} + "/init.lua";
 	}
 	[[nodiscard]] std::string module_root() const {
-		return config.empty() ? std::string{} : config + "/lua";
+		return config.empty() ? std::string{} : std::string{config.view()} + "/lua";
 	}
 };
 

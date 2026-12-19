@@ -43,16 +43,15 @@
 // were detached (`jobs::end_scope`).
 
 #include "lua/run.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <optional>
-#include <string>
 #include <string_view>
-#include <vector>
 
 struct lua_State;
 typedef struct lesh_editor lesh_editor;
@@ -95,8 +94,8 @@ public:
 // many of its tasks are alive. An action, a timer, a call site of `lesh.async`
 // or a job each own one; the task holds a pointer to it.
 struct task_origin {
-	std::string label;
-	std::string file;
+	tl::small_string label;
+	tl::small_string file;
 	std::uint32_t line = 0;
 	bool warned_slow = false;
 	bool reported_error = false;
@@ -255,7 +254,7 @@ private:
 
 	static void raise_unless_yieldable(lua_State* L);
 	// The record `name` is registered to, when it is one of this object's.
-	[[nodiscard]] action_record* registered_record(const std::string& name) const;
+	[[nodiscard]] action_record* registered_record(std::string_view name) const;
 	void retire(action_record& record);
 	slot& idle_slot();
 	std::int32_t drive(slot& s, lesh_editor* editor, int nargs);
@@ -271,10 +270,10 @@ private:
 	::lesh::runtime::shell_state& _shell;
 	lesh_registry* _registry;
 	binding_host* _host = nullptr;
-	std::vector<std::unique_ptr<action_record>> _actions;
-	std::vector<std::unique_ptr<slot>> _slots;
+	tl::vector<std::unique_ptr<action_record>> _actions;
+	tl::vector<std::unique_ptr<slot>> _slots;
 	// `lesh.async`'s origins, one per call site, found by file and line.
-	std::vector<std::unique_ptr<task_origin>> _async_origins;
+	tl::vector<std::unique_ptr<task_origin>> _async_origins;
 	jobs* _jobs = nullptr;
 	reactors* _reactors = nullptr;
 	std::uint64_t _next_serial = 0;

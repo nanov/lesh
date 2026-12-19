@@ -1,4 +1,5 @@
 #include "lua/jobs.h"
+#include "leshtl/small_string.h"
 
 #include "lua/api.h"
 
@@ -211,13 +212,13 @@ bool jobs::owed() const noexcept {
 		return false;
 	// Precisely, because the loop's poll does not sleep while this is true.
 	// A half line is searched once: `scan` remembers how far there is none.
-	const auto deliverable = [](const job_record& job, const std::string& buffer,
+	const auto deliverable = [](const job_record& job, const tl::small_string& buffer,
 	                            const stream_cursor& at, int fn) {
 		if (fn == LUA_NOREF || at.at >= buffer.size())
 			return false;
 		if (!job.lines || job.over)
 			return true;
-		if (buffer.find('\n', std::max(at.at, at.scan)) != std::string::npos)
+		if (buffer.find('\n', std::max(at.at, at.scan)) != tl::small_string::npos)
 			return true;
 		at.scan = buffer.size();
 		return false;
@@ -236,7 +237,7 @@ bool jobs::owed() const noexcept {
 
 // True when nothing in `buffer` is owed to `fn` this turn: all of it went, or
 // what is left is half a line with more to come.
-bool jobs::deliver(job_record& job, stream_cursor& at, std::string& buffer, int fn) {
+bool jobs::deliver(job_record& job, stream_cursor& at, tl::small_string& buffer, int fn) {
 	if (fn == LUA_NOREF)
 		return true;
 	bool done = true;
@@ -253,7 +254,7 @@ bool jobs::deliver(job_record& job, stream_cursor& at, std::string& buffer, int 
 			}
 			--budget;
 			const std::size_t nl = buffer.find('\n', std::max(at.at, at.scan));
-			if (nl == std::string::npos) {
+			if (nl == tl::small_string::npos) {
 				at.scan = buffer.size();
 				// Half a line: wait for the rest, unless there is no rest.
 				if (!job.over)
