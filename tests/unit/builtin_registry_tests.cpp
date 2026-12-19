@@ -834,3 +834,56 @@ TEST(NumericParserGuard, NoSiteReadsANumberWithoutTheOneParser) {
 			return joined;
 		}();
 }
+
+namespace {
+
+// has_write_hook is one switch over name lengths (#327), and its comment says
+// every name a hook list gains must be added to it or that hook stops running.
+// This pins the switch to the lists (#326): over every hooked name, every
+// one-byte edit of one, and the shell's other well-known variables, the switch
+// answers exactly what the lists and the three names run_assignment_hooks tests
+// by hand answer.
+bool hooked_by_a_list(std::string_view name) {
+	editor_console::variable which{};
+	return editor_console::variable_named(name, which) ||
+	       write_hooks::is_count_variable(name) || write_hooks::is_history_setting(name) ||
+	       name == "OPTIND" || name == "PATH" || name == "FUNCNEST";
+}
+
+TEST(WriteHooks, ThePrecheckAcceptsExactlyTheNamesTheHookListsHold) {
+	const std::vector<std::string> hooked{"BUFFER",   "LBUFFER",  "RBUFFER",      "CURSOR",
+	                                      "SAVEHIST", "HISTSIZE", "LESH_HISTDIR", "OPTIND",
+	                                      "PATH",     "FUNCNEST"};
+	std::vector<std::string> candidates = hooked;
+	for (const std::string_view other :
+	     {"IFS", "HOME", "PWD", "OLDPWD", "PS1", "PS2", "PS4", "LINENO", "RANDOM", "SECONDS",
+	      "HISTFILE", "CDPATH", "ENV", "MAIL", "OPTARG", "REPLY", "TERM", "LANG", "LC_ALL",
+	      "SHLVL", "_", "x", "i", "path", "buffer", "Cursor", ""})
+		candidates.emplace_back(other);
+	constexpr std::string_view kBytes = "ABCDEFGHIJKLMNOPQRSTUVWXYZ_abc0";
+	for (const std::string& name : hooked) {
+		for (size_t at = 0; at <= name.size(); ++at) {
+			if (at < name.size()) {
+				std::string dropped = name;
+				dropped.erase(at, 1);
+				candidates.push_back(dropped);
+			}
+			for (const char c : kBytes) {
+				std::string inserted = name;
+				inserted.insert(at, 1, c);
+				candidates.push_back(inserted);
+				if (at < name.size()) {
+					std::string replaced = name;
+					replaced[at] = c;
+					candidates.push_back(replaced);
+				}
+			}
+		}
+	}
+	for (const std::string& name : hooked)
+		EXPECT_TRUE(hooked_by_a_list(name)) << name << " is in no hook list any more";
+	for (const std::string& name : candidates)
+		EXPECT_EQ(write_hooks::has_write_hook(name), hooked_by_a_list(name)) << "'" << name << "'";
+}
+
+} // namespace
