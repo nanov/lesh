@@ -36,7 +36,9 @@ Debug builds add `LUAJIT_USE_SYSMALLOC` (so ASan sees the Lua heap),
 SYSMALLOC. ASan's heap there starts near `0xfc00'0000'0000`, above the 47 bits
 GC64 can address, so a malloc'd Lua heap makes `luaL_newstate` return NULL.
 LuaJIT's own allocator maps low memory itself, which leaves ASan blind to the
-Lua heap on that one platform.
+Lua heap on that one platform. (Since #350's allocator decision, ADR-0019,
+lesh creates its state with its own `lua_Alloc` over malloc in every build,
+so Debug no longer sets SYSMALLOC; aarch64 Linux still keeps lj_alloc.)
 
 **Layering.** A new target, `lesh_lua` (`src/lua/`), links `lesh_runtime` and,
 privately, LuaJIT. `lesh_ui` links it. No header under `src/lua/` includes a Lua
