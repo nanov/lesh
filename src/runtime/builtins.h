@@ -215,7 +215,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-constexpr std::array<builtin_descriptor, 47> kBuiltinRegistry = {{
+constexpr std::array<builtin_descriptor, 50> kBuiltinRegistry = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -259,6 +259,14 @@ constexpr std::array<builtin_descriptor, 47> kBuiltinRegistry = {{
 	// and its whole purpose is to change the shell it runs in.
 	{"bind", builtin_kind::regular, builtin_home::table},
 	{"cd", builtin_kind::regular, builtin_home::table},
+	// zsh's directory stack (#347), reported by name for `cd`'s reason: each
+	// exists to move the shell it runs in.
+	{"dirs", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "dirs [-clpv] [dir...]"},
+	{"popd", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "popd [+N|-N]"},
+	{"pushd", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "pushd [dir|+N|-N]"},
 	// `command` is the executor's: the RUNNING form has to bypass function lookup
 	// on its way to a command the executor alone knows how to run, and the
 	// DESCRIBING form needs the reserved words the parser holds.

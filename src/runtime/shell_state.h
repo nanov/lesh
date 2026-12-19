@@ -398,6 +398,11 @@ public:
 	// behind - must not be believed by either.
 	[[nodiscard]] std::string logical_working_directory() const;
 
+	// zsh's directory stack (#347): the entries BELOW the top, which is always
+	// the working directory itself, nearest first. `pushd`, `popd` and `dirs`
+	// are its only writers and readers; a cold path, so a vector of strings.
+	[[nodiscard]] std::vector<std::string>& directory_stack() noexcept { return _dir_stack; }
+
 	// --- marking a name: export and readonly ----------------------------------
 	//
 	// ONE RULE, because POSIX asks both builtins the same question and answers it
@@ -1553,6 +1558,7 @@ private:
 	std::unordered_map<std::string, alias_entry, lesh::transparent_string_hash, std::equal_to<>> _aliases;
 	// Interned origin file names (#276); an origin's `file` is an index + 1.
 	std::vector<std::string> _origin_files;
+	std::vector<std::string> _dir_stack;
 	std::array<origin, kOptionCount> _option_origins{};
 	std::unordered_map<std::string, function_definition, lesh::transparent_string_hash,
 	                   std::equal_to<>> _functions;

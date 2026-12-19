@@ -11,6 +11,7 @@
 #include "substrate/numeric.h"
 
 #include <cctype>
+#include <charconv>
 #include <cerrno>
 #include <cstdint>
 #include <csignal>
@@ -872,6 +873,210 @@ builtin_result run_test(std::string_view invoked_as, char** args, size_t count,
 		return {2};
 	}
 	return {value ? 0 : 1};
+}
+
+// --- the directory stack: `pushd`, `popd`, `dirs` (#347) ----------------------
+//
+// zsh's, which bash shares in the parts used here. The stack's top is the
+// working directory and is never stored: state.directory_stack() holds the
+// entries below it. Each move goes through `cd`, so CDPATH, -L's logical
+// resolution and PWD/OLDPWD are cd's own, and a failed cd leaves the stack as
+// it was. Silent in a script, as zsh is; an interactive shell prints the stack
+// after a move unless pushdsilent is set, which lesh records but does not read,
+// so the interactive listing is always printed.
+//
+// B13whence's %prep runs `pushd whence.tmp/cwd` and `popd`. Cold builtins, so
+// std::string and std::vector are the plain tools.
+namespace {
+
+// `cd -- dir`, through the builtin itself.
+// cd's own diagnostic stands; the status is zsh's 1 rather than cd's 2.
+builtin_result change_directory(shell_state& state, const std::string& dir) {
+	std::string cd = "cd", dashes = "--", target = dir;
+	char* argv[] = {cd.data(), dashes.data(), target.data(), nullptr};
+	return {builtin_cd(state, argv).status != 0 ? 1 : 0};
+}
+
+// One stack entry as `dirs` writes it: under $HOME as `~/...` unless `full`.
+void put_directory(output_sink& out, std::string_view dir, const shell_state& state, bool full) {
+	const std::string_view home = state.home_directory();
+	if (!full && home.size() > 1 && dir.starts_with(home) &&
+	    (dir.size() == home.size() || dir[home.size()] == '/')) {
+		out.put('~');
+		out.put(dir.substr(home.size()));
+		return;
+	}
+	out.put(dir);
+}
+
+// `+N` counts from the top (0 is the working directory), `-N` from the bottom.
+// The index into the WHOLE stack, top included, or -1 when `arg` is not one or
+// is out of range; `is_index` says whether it was spelled as one at all.
+long stack_index(std::string_view arg, size_t whole, bool& is_index) {
+	is_index = arg.size() >= 2 && (arg[0] == '+' || arg[0] == '-') &&
+	           arg.find_first_not_of("0123456789", 1) == std::string_view::npos;
+	if (!is_index)
+		return -1;
+	const numeric_result parsed = parse_integer(arg.substr(1), numeric_site::dir_stack_index);
+	if (parsed.status != numeric_parse::ok || static_cast<uint64_t>(parsed.value) >= whole)
+		return -1;
+	const auto n = static_cast<size_t>(parsed.value);
+	return arg[0] == '+' ? static_cast<long>(n) : static_cast<long>(whole - 1 - n);
+}
+
+void print_stack(shell_state& state, bool full) {
+	output_sink out{state.captured_output()};
+	put_directory(out, state.logical_working_directory(), state, full);
+	for (const std::string& dir : state.directory_stack()) {
+		out.put(' ');
+		put_directory(out, dir, state, full);
+	}
+	out.put('\n');
+}
+
+} // namespace
+
+builtin_result builtin_dirs(shell_state& state, char** argv) {
+	bool full = false, lines = false, numbered = false;
+	size_t i = 1;
+	for (; argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] != '\0'; ++i) {
+		if (std::strcmp(argv[i], "--") == 0) {
+			++i;
+			break;
+		}
+		for (const char* c = argv[i] + 1; *c != '\0'; ++c) {
+			switch (*c) {
+				case 'c': state.directory_stack().clear(); return {0};
+				case 'l': full = true; break;
+				case 'p': lines = true; break;
+				case 'v': lines = numbered = true; break;
+				default:
+					report("dirs: bad option: -%c", *c);
+					return {1};
+			}
+		}
+	}
+	// `dirs dir...` REPLACES the stack below the top with the operands.
+	if (argv[i] != nullptr) {
+		auto& stack = state.directory_stack();
+		stack.clear();
+		for (; argv[i] != nullptr; ++i)
+			stack.emplace_back(argv[i]);
+		return {0};
+	}
+	if (!lines) {
+		print_stack(state, full);
+		return {0};
+	}
+	output_sink out{state.captured_output()};
+	const std::string top = state.logical_working_directory();
+	size_t n = 0;
+	auto line = [&](std::string_view dir) {
+		if (numbered) {
+			char digits[24];
+			const char* end = std::to_chars(digits, digits + sizeof digits, n).ptr;
+			out.put(std::string_view{digits, static_cast<size_t>(end - digits)});
+			out.put('\t');
+		}
+		put_directory(out, dir, state, full);
+		out.put('\n');
+		++n;
+	};
+	line(top);
+	for (const std::string& dir : state.directory_stack())
+		line(dir);
+	return {0};
+}
+
+builtin_result builtin_pushd(shell_state& state, char** argv) {
+	size_t i = 1;
+	if (argv[i] != nullptr && std::strcmp(argv[i], "--") == 0)
+		++i;
+	auto& stack = state.directory_stack();
+	const std::string here = state.logical_working_directory();
+	if (argv[i] != nullptr && argv[i + 1] != nullptr) {
+		report("pushd: too many arguments");
+		return {1};
+	}
+	std::string target;
+	long rotate = -1;
+	if (argv[i] == nullptr) {
+		// No operand: swap the top two.
+		if (stack.empty()) {
+			report("pushd: no other directory");
+			return {1};
+		}
+		target = stack.front();
+		stack.erase(stack.begin());
+	} else if (bool is_index = false; (rotate = stack_index(argv[i], stack.size() + 1, is_index)) >= 0 ||
+	                                  is_index) {
+		if (rotate < 0) {
+			report("pushd: %s: no such entry in dir stack", argv[i]);
+			return {1};
+		}
+		if (rotate == 0)
+			return {0};
+		// `+N`: rotate so entry N is on top; the ones above it go to the bottom.
+		std::vector<std::string> whole;
+		whole.reserve(stack.size() + 1);
+		whole.push_back(here);
+		whole.insert(whole.end(), stack.begin(), stack.end());
+		std::rotate(whole.begin(), whole.begin() + rotate, whole.end());
+		target = whole.front();
+		const builtin_result moved = change_directory(state, target);
+		if (moved.status != 0)
+			return moved;
+		stack.assign(whole.begin() + 1, whole.end());
+		if (state.interactive())
+			print_stack(state, false);
+		return {0};
+	} else {
+		target = argv[i];
+	}
+	const builtin_result moved = change_directory(state, target);
+	if (moved.status != 0) {
+		if (argv[i] == nullptr)
+			stack.insert(stack.begin(), target);
+		return moved;
+	}
+	stack.insert(stack.begin(), here);
+	if (state.interactive())
+		print_stack(state, false);
+	return {0};
+}
+
+builtin_result builtin_popd(shell_state& state, char** argv) {
+	size_t i = 1;
+	if (argv[i] != nullptr && std::strcmp(argv[i], "--") == 0)
+		++i;
+	auto& stack = state.directory_stack();
+	if (stack.empty()) {
+		report("popd: directory stack empty");
+		return {1};
+	}
+	if (argv[i] != nullptr) {
+		bool is_index = false;
+		const long at = stack_index(argv[i], stack.size() + 1, is_index);
+		if (!is_index || at < 0) {
+			report("popd: %s: no such entry in dir stack", argv[i]);
+			return {1};
+		}
+		if (at > 0) {
+			// Removing an entry below the top does not move.
+			stack.erase(stack.begin() + (at - 1));
+			if (state.interactive())
+				print_stack(state, false);
+			return {0};
+		}
+	}
+	const std::string target = stack.front();
+	const builtin_result moved = change_directory(state, target);
+	if (moved.status != 0)
+		return moved;
+	stack.erase(stack.begin());
+	if (state.interactive())
+		print_stack(state, false);
+	return {0};
 }
 
 builtin_result builtin_test(shell_state& state, char** argv) {
@@ -3250,6 +3455,7 @@ builtin_result builtin_help(shell_state& state, char** argv);
 constexpr entry kBuiltins[] = {
 	{"true", builtin_true},   {"false", builtin_false}, {"echo", builtin_echo},
 	{"pwd", builtin_pwd, kPwd.view()},     {"cd", builtin_cd, kCd.view()},
+	{"pushd", builtin_pushd}, {"popd", builtin_popd}, {"dirs", builtin_dirs},
 	{":", builtin_colon},
 	{"exit", builtin_exit},   {"export", builtin_export, kDeclaration.view()},
 	{"unset", builtin_unset, kUnset.view()},

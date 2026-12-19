@@ -116,6 +116,7 @@ enum class numeric_site : uint8_t {
 	fc_event,                     // `fc -l -5 12`          builtins_utility.cpp
 	brace_range_endpoint,         // `{1..10..3}`                   expander.cpp
 	printf_argument,              // `printf %d 0x1f`        builtin_printf.cpp
+	dir_stack_index,              // `popd +2`                      builtins.cpp
 	count_,                       // must stay last
 };
 
@@ -245,6 +246,9 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// scan_c_integer below; the range is %d's, and %u's wider one is the
 	// caller's, because an unsigned 64-bit limit has no row to live in.
 	{numeric_site::printf_argument,            INT64_MIN,      INT64_MAX,      true,  numeric_blanks::c_space, true},
+	// `pushd +N` and `popd -N` (#347): the sign is the caller's, it says which
+	// end N counts from. Past the stack is the caller's refusal.
+	{numeric_site::dir_stack_index,            0,              INT64_MAX,      false, numeric_blanks::none},
 };
 
 // The registry guard, in #35's shape. The first catches a site added to the enum
