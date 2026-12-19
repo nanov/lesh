@@ -184,8 +184,10 @@ add_library(lesh_leshtl INTERFACE
 	src/leshtl/arena.h
 	src/leshtl/arena_array.h
 	src/leshtl/arena_blocks.h
+	src/leshtl/hash.h
 	src/leshtl/heap.h
-	src/leshtl/inline_vector.h)
+	src/leshtl/inline_vector.h
+	src/leshtl/name_table.h)
 target_link_libraries(lesh_leshtl INTERFACE lesh_options)
 
 # ---------------------------------------------------------------------------
@@ -932,6 +934,13 @@ target_compile_definitions(lesh_tests PRIVATE
 # them with the sqlite3 CLI and committed, so the tests need no sqlite3.
 target_compile_definitions(lesh_tests PRIVATE
 	LESH_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/tests/fixtures")
+# The variable table's index against ankerl::unordered_dense (#350 stage 2).
+# ankerl is a test-time comparator under tests/third_party/, SYSTEM so its
+# warnings are not ours; nothing in src/ sees it. Release numbers only.
+add_executable(lesh_name_table_bench tests/bench/name_table_bench.cpp)
+target_link_libraries(lesh_name_table_bench PRIVATE lesh_leshtl)
+target_include_directories(lesh_name_table_bench SYSTEM PRIVATE
+	"${PROJECT_SOURCE_DIR}/tests/third_party")
 # The pty test drives the REAL binary rather than a session forked out of the
 # test process (#134). It has to: `loop.cpp` captures the process's pid at static
 # initialization to tell a forked child from the shell, so a session forked out

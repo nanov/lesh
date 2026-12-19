@@ -1,5 +1,7 @@
 #include "leshtl/heap.h"
+#include "leshtl/hash.h"
 #include "leshtl/inline_vector.h"
+#include "leshtl/name_table.h"
 
 #include <gtest/gtest.h>
 
@@ -113,6 +115,182 @@ TEST(LeshtlInlineVector, SwapExchangesInlineAndSpilled) {
 	EXPECT_EQ(b.size(), 1u);
 	EXPECT_EQ(b[0], long_text(0));
 	EXPECT_EQ(a[5], long_text(5));
+}
+
+// --- name_table (#350 stage 2) ----------------------------------------------
+
+using lesh::tl::name_table;
+
+std::string name_number(int i) { return "name_" + std::to_string(i); }
+
+TEST(LeshtlHash, EqualBytesHashEqualAndEveryLengthIsRead) {
+	const std::string a = "PATH";
+	const std::string b = "PATH";
+	EXPECT_EQ(lesh::tl::hash_bytes(a), lesh::tl::hash_bytes(b));
+	// One byte changed at every position of every length up to 40: the hash
+	// must see it, across the 1-3, 4-7, 8-16 and looped branches.
+	for (size_t n = 1; n <= 40; ++n) {
+		std::string key(n, 'k');
+		const uint64_t base = lesh::tl::hash_bytes(key);
+		for (size_t at = 0; at < n; ++at) {
+			std::string changed = key;
+			changed[at] = 'K';
+			EXPECT_NE(lesh::tl::hash_bytes(changed), base) << "length " << n << " byte " << at;
+		}
+	}
+	EXPECT_NE(lesh::tl::hash_bytes(""), lesh::tl::hash_bytes(std::string_view{"\0", 1}));
+}
+
+TEST(LeshtlNameTable, FindsWhatItHoldsAndNothingElse) {
+	name_table<std::string> t;
+	EXPECT_EQ(t.find("x"), nullptr);
+	const auto [x, built] = t.try_emplace("x", "1");
+	EXPECT_TRUE(built);
+	EXPECT_EQ(*x, "1");
+	const auto [again, built_again] = t.try_emplace("x", "2");
+	EXPECT_FALSE(built_again);
+	EXPECT_EQ(again, x);
+	EXPECT_EQ(*t.find("x"), "1");
+	EXPECT_EQ(t.find("y"), nullptr);
+	EXPECT_EQ(t.find(""), nullptr);
+	t[""] = "empty name";
+	EXPECT_EQ(*t.find(""), "empty name");
+	EXPECT_EQ(name_table<std::string>::name_of(x), "x");
+	EXPECT_EQ(t.size(), 2u);
+}
+
+// THE CONTRACT shell_state depends on: an entry's address, and the bytes of a
+// value it owns, survive inserts, rehashes and erases of OTHER names.
+TEST(LeshtlNameTable, AddressesSurviveGrowthAndOtherErases) {
+	name_table<std::string> t;
+	std::string* const first = t.try_emplace("IFS", long_text(1)).first;
+	const char* const bytes = first->data();
+	std::vector<std::string*> others;
+	for (int i = 0; i < 5000; ++i)
+		others.push_back(t.try_emplace(name_number(i), long_text(i)).first);
+	for (int i = 0; i < 5000; i += 2)
+		t.erase(others[i]);
+	for (int i = 5000; i < 7000; ++i)
+		t.try_emplace(name_number(i), long_text(i));
+	EXPECT_EQ(t.find("IFS"), first);
+	EXPECT_EQ(first->data(), bytes);
+	for (int i = 1; i < 5000; i += 2)
+		EXPECT_EQ(t.find(name_number(i)), others[i]);
+	EXPECT_EQ(t.size(), 1u + 2500u + 2000u);
+}
+
+// A freed slot is the next one taken, with its name storage: `local x` in a
+// loop reuses one slot.
+TEST(LeshtlNameTable, AnErasedSlotIsTheNextOneTaken) {
+	name_table<int> t;
+	for (int i = 0; i < 100; ++i)
+		t.try_emplace(name_number(i), i);
+	const std::string long_name(60, 'L');
+	int* const was = t.try_emplace(long_name, 1).first;
+	const char* const name_bytes = name_table<int>::name_of(was).data();
+	for (int round = 0; round < 10; ++round) {
+		t.erase(long_name);
+		EXPECT_EQ(t.find(long_name), nullptr);
+		int* const back = t.try_emplace(long_name, round).first;
+		EXPECT_EQ(back, was);
+		EXPECT_EQ(name_table<int>::name_of(back).data(), name_bytes);
+		EXPECT_EQ(*back, round);
+	}
+	// A shorter name in that slot still reads right.
+	t.erase(was);
+	int* const shorter = t.try_emplace("s", 7).first;
+	EXPECT_EQ(shorter, was);
+	EXPECT_EQ(name_table<int>::name_of(shorter), "s");
+}
+
+// Against a std::map, through a long random sequence of inserts and erases:
+// backward-shift deletion must never strand an entry behind a gap.
+TEST(LeshtlNameTable, AgreesWithAMapThroughRandomInsertsAndErases) {
+	name_table<int> t;
+	std::map<std::string, int> model;
+	uint64_t state = 0x9E3779B97F4A7C15ull;
+	const auto next = [&state] {
+		state ^= state << 13;
+		state ^= state >> 7;
+		state ^= state << 17;
+		return state;
+	};
+	for (int step = 0; step < 200000; ++step) {
+		const std::string name = name_number(static_cast<int>(next() % 3000));
+		if (next() % 3 == 0) {
+			EXPECT_EQ(t.erase(name), model.erase(name) == 1);
+		} else {
+			const int value = static_cast<int>(next() % 1000);
+			t.insert_or_assign(name, value);
+			model[name] = value;
+		}
+	}
+	ASSERT_EQ(t.size(), model.size());
+	for (const auto& [name, value] : model) {
+		const int* found = t.find(name);
+		ASSERT_NE(found, nullptr) << name;
+		EXPECT_EQ(*found, value);
+	}
+	size_t visited = 0;
+	t.for_each([&](std::string_view name, int value) {
+		++visited;
+		const auto it = model.find(std::string(name));
+		ASSERT_NE(it, model.end());
+		EXPECT_EQ(it->second, value);
+	});
+	EXPECT_EQ(visited, model.size());
+}
+
+TEST(LeshtlNameTable, IteratesInInsertionOrderWithReuseInPlace) {
+	name_table<int> t;
+	t.try_emplace("c", 1);
+	t.try_emplace("a", 2);
+	t.try_emplace("b", 3);
+	t.erase("a");
+	t.try_emplace("z", 4);
+	std::string order;
+	t.for_each([&](std::string_view name, int) { order.append(name); });
+	EXPECT_EQ(order, "czb");
+}
+
+// With inline chunks, the first ones are in the object and the rest on the
+// heap; an address taken in the inline part survives the spill, and long names
+// from the pool read back after it grows past a block.
+TEST(LeshtlNameTable, InlineChunksSpillWithoutMovingAnything) {
+	using inline_table = name_table<std::string, 1>;
+	inline_table t;
+	std::string* const first = t.try_emplace("first", long_text(0)).first;
+	const char* const bytes = first->data();
+	std::vector<std::string> names;
+	for (int i = 0; i < 400; ++i)
+		names.push_back(std::string(30 + i % 50, static_cast<char>('a' + i % 26)) +
+		                std::to_string(i));
+	std::vector<std::string*> at;
+	for (const std::string& n : names)
+		at.push_back(t.try_emplace(n, n).first);
+	EXPECT_EQ(t.find("first"), first);
+	EXPECT_EQ(first->data(), bytes);
+	for (size_t i = 0; i < names.size(); ++i) {
+		ASSERT_EQ(t.find(names[i]), at[i]) << names[i];
+		EXPECT_EQ(inline_table::name_of(at[i]), names[i]);
+		EXPECT_EQ(*at[i], names[i]);
+	}
+	for (size_t i = 0; i < names.size(); i += 3)
+		t.erase(at[i]);
+	for (size_t i = 1; i < names.size(); i += 3)
+		EXPECT_EQ(t.find(names[i]), at[i]);
+}
+
+TEST(LeshtlNameTable, ClearDestroysEveryValueAndTheTableRefills) {
+	name_table<std::string> t;
+	for (int i = 0; i < 300; ++i)
+		t.try_emplace(name_number(i), long_text(i));
+	t.clear();
+	EXPECT_EQ(t.size(), 0u);
+	EXPECT_EQ(t.find(name_number(3)), nullptr);
+	for (int i = 0; i < 300; ++i)
+		t.try_emplace(name_number(i), long_text(i + 1));
+	EXPECT_EQ(*t.find(name_number(7)), long_text(8));
 }
 
 } // namespace
