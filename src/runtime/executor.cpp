@@ -1,4 +1,5 @@
 #include "runtime/executor.h"
+#include "substrate/unwind_canary.h"
 
 #include "substrate/numeric.h"
 
@@ -48,7 +49,7 @@ namespace {
 //
 // RAII rather than a restore at the end of run_source, because that function
 // returns from inside its loop for every unwind an `eval` can take.
-class origin_guard {
+class origin_guard : private unwind_canary::guard {
 public:
 	explicit origin_guard(shell_state& state) noexcept
 		: _state(state), _saved(state.command_origin_now()) {}
@@ -64,7 +65,7 @@ private:
 // What zsh calls the running code for a diagnostic (shell_state::zsh_frame),
 // set for a call, an `eval` or a dot script and the caller's put back however
 // it ends.
-class zsh_frame_guard {
+class zsh_frame_guard : private unwind_canary::guard {
 public:
 	zsh_frame_guard(shell_state& state, shell_state::zsh_frame frame) noexcept
 		: _state(state), _saved(state.zsh_frame_now()) {
@@ -81,7 +82,7 @@ private:
 
 // Tells the state a nested source's text is going away, on every way out of the
 // frame that owns it. See shell_state::forget_source (#234).
-class source_forgetter {
+class source_forgetter : private unwind_canary::guard {
 public:
 	source_forgetter(shell_state& state, std::string_view source) noexcept
 		: _state(state), _source(source) {}
@@ -2245,7 +2246,7 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 		return 1;
 	}
 	++_source_depth;
-	struct leave { int& d; ~leave() { --d; } } const leave_depth{_source_depth};
+	struct leave : unwind_canary::guard { int& d; ~leave() { --d; } } const leave_depth{{}, _source_depth};
 	// A nested pool, holding ONE command's tree at a time: POSIX says `eval` and
 	// `.` READ their argument as shell input, and a shell reads one command at a
 	// time, so `eval 'alias e=echo<newline>e hi'` prints hi in dash. Each tree
@@ -2765,7 +2766,7 @@ namespace {
 // over - run, refused, or handed to a subshell - so none outlives it. Only the
 // ones whose name is a string of THIS argv: a command run in-process while
 // another's operands wait (a `$(echo)` in a redirection) leaves those alone.
-class operand_scope {
+class operand_scope : private unwind_canary::guard {
 public:
 	operand_scope(shell_state& state, const tl::arena_array<char*>& argv) noexcept
 		: _state(state), _argv(argv) {}

@@ -134,7 +134,7 @@ public:
 	// function at `fn_index` becomes action `name`. LESH_OK or the registry's
 	// status.
 	std::int32_t register_action(lua_State* L, std::string_view name, int fn_index,
-	                             std::string_view file, std::uint32_t line, std::string_view label);
+	                             std::string_view file, std::uint32_t line, std::string_view label) noexcept;
 
 	// Where the Lua action registered as `name` most recently came from
 	// (#277). False when no Lua action has that name.
@@ -194,6 +194,11 @@ public:
 	// stores the spec and answers true - the caller then yields. Else false, and
 	// the caller runs it blocking.
 	bool suspend(lua_State* L, run_spec*& spec);
+	// `lesh.api.run` with no host to suspend to (#361): reads the spec at
+	// arguments 1 and 2 and runs it to its end, into a buffer this keeps. Phase
+	// 2 of the binding: never raises, and nothing it makes outlives it but the
+	// answer, which the binding pushes from here.
+	const run_outcome& run_now(lua_State* L) noexcept;
 	// The view method table's implementations reach the slot through this.
 	struct slot;
 	struct view;
@@ -226,7 +231,7 @@ public:
 	// Runs it to its end or its first wait. `editor` may be null.
 	void launch(std::uint32_t slot, lesh_editor* editor, int nargs);
 	// `lesh.async(fn)`: the function at `fn_index` as a task, started now.
-	void async(lua_State* L, int fn_index);
+	void async(lua_State* L, int fn_index) noexcept;
 
 	// --- the host's side of the waits (#261) ---------------------------------
 
@@ -284,6 +289,9 @@ private:
 	std::size_t _warnings = 0;
 	std::uint64_t _resume_order = 0;
 	bool _resume_registered = false;
+	// `run_now`'s spec and answer, reused.
+	run_spec _blocking_spec;
+	run_outcome _blocking_outcome;
 	std::uint32_t _config_depth = 0;
 	check_counts* _check = nullptr;
 	journal* _journal = nullptr;

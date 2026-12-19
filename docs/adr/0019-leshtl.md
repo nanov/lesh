@@ -774,11 +774,126 @@ the first one, and LuaJIT panics with "unprotected error"
 (`LuaRuntime.LeshJitIsTheIdentityAndRefusesACFunction` did). `lesh_options`
 therefore passes `-funwind-tables`. Those frames get no landing pads, so a C++
 local in a frame that a Lua error crosses is not destroyed. Code that can raise
-must hold nothing that needs destroying when it does, as `search_module` in
-`src/lua/runtime.cpp` already scoped its strings. The `Lua*` suites run clean
+must hold nothing that needs destroying when it does: the section below gives
+the rule, from #361. The `Lua*` suites run clean
 under LeakSanitizer. Errors from the C++ API through `pcall`, `require`, the
 FFI (`ffi.cdef`, `ffi.C.getpid`, `ffi.new`) and a `lesh.jit` loop were also
 checked by hand on the system and the default release builds.
+
+### Lua errors and C++ frames (#361)
+
+`LuaUnwind.AnErrorSkipsTheDestructorsOfTheCFrameItCrosses` shows it: a
+`lua_CFunction` that holds an object with a counting destructor and calls
+`luaL_error` is popped by `lua_pcall`, or by Lua's own `pcall`, with the count
+still at zero. A binding that raises leaks whatever it holds on the heap. A
+scope guard it crosses (`alias_hold`, `loop_scope`, the prompt's
+`rendering_mark`) is never undone, so the shell state stays wrong after the
+error is gone.
+
+The audit covered every `lua_CFunction` in src/lua, the C++ they call, and the
+entries the shell, the editor and the prompt engine make into Lua (hooks,
+builtins, prompt modules, key bindings, timers, lazy triggers, reactors).
+src/ui and src/leshnici call no Lua API of their own. The bindings already
+raised before they built anything. The defects were raises nobody wrote:
+`lua_getfield`, `lua_setfield` and `lua_getglobal` run `__index` and
+`__newindex`, which are Lua code, on tables the user can reach.
+
+| Where | What was alive, or what it crossed | Fix |
+|---|---|---|
+| `lesh.api.run` (`read_run_spec`) | the blocking run's `run_spec` and `run_outcome`: argv, options and output on the heap | options read raw; the blocking run is phase 2, `key_bindings::run_now`, into a buffer the bindings keep |
+| `lesh.api.job` (`jobs::start`) | a child already started; its record then had no handle, and `dispatch` raised outside any pcall when it settled | options read raw; split into `jobs::start` (phase 2, a status) and `push_handle` (phase 3) |
+| hook dispatch (`callbacks::on_event`) | the event table refreshed outside the pcall, from the shell's dispatch, on the callbacks' thread | written raw |
+| prompt modules (`callbacks::on_render`) | the context's `status` and `arg`, written inside a render (`rendering_mark`) | written raw |
+| Lua builtins (`callbacks::on_builtin`) | the builtin table, read inside a command | read raw |
+| key bindings (`key_bindings::run_action`) | the invocation's `key` and `count`, from the editor's dispatch | written raw |
+| timers (`timers::fire`) | the event's `missed` | written raw |
+| lazy loads (`lazy::load`) | `require` via `lua_getglobal` and `package.loaded[module]`, both outside the pcall and inside a command or a hook: the executor's guards, `alias_hold` among them | `require` looked up inside the pcall (a strict-globals error is reported as the load's); `package.loaded` read and written raw |
+| `lesh.reload` and `leshper lua reload` (`prelude_undo_begin`, `prelude_undo_end`) | `lesh.api.reload_undo` written with `runtime::reload`'s `journal` on the stack; the journal stayed attached to the key bindings after its frame was gone | read and written raw |
+| job results (`jobs::dispatch`, `push_wait_answer`, `job:wait`) | the handle's environment table, reachable through `debug.getfenv` | read and written raw |
+| `push_result`, `register_action` | a `tl::small_string` across a store that can raise | scoped to end before it |
+| `lesh.reload` (`reload`), `require`'s searcher (`search_module`) | a `tl::small_string` scoped inside the binding, pushed from inside its scope | phase 2 in `runtime::reload_for_lua` and `runtime::find_module`, which keep the text; phase 3 pushes it from there |
+| `lesh.api.lazy_register`, `lesh.api.reactor_register` | `luaL_check*` inside `lazy::add` and `reactors::add` | the checks moved to the binding; both helpers return a status and push nothing |
+
+Raw reads skip an option a metatable would have supplied. That is what the
+prelude already checked: it validates options with `next`, which sees raw
+fields only.
+
+**The rule for new bindings: three phases.** The bindings take the C ABI's
+shape (`src/runtime/abi.h`, the prompt ABI in `src/ui/prompt/abi.h`): a verb
+does its C++ work inside, returns a status and never raises. A
+`lua_CFunction` is three phases around one such call:
+
+1. **Read and check.** Every `luaL_check*`, `luaL_opt*`, type test and
+   refusal (`luaL_error`) runs here, while no C++ object with a destructor
+   exists. Arguments are plain values and `lua_tolstring` views.
+2. **Call something that cannot raise.** A C ABI verb where one fits, called
+   directly (these are internal calls: the binary exports nothing, #356), or a
+   `noexcept` C++ helper with the verb's contract: it returns a status, never
+   reaches the Lua error path, and every C++ object it makes lives and dies
+   inside it. Its first statement is `const no_raise phase_two;`
+   (`lua/protected.h`). Where it reads a Lua table it reads raw.
+3. **Answer.** Push the results, or raise from the status, with nothing alive
+   in the frame. Text the answer needs comes from a buffer the helper's owner
+   keeps (`runtime::reload_error`, `key_bindings::run_now`'s outcome), not from
+   a local.
+
+Calls that can raise are `lua_error`, `luaL_error`, every `luaL_check*` and
+`luaL_opt*`, `lua_call`, every API call that can run a metamethod
+(`lua_getfield`, `lua_setfield`, `lua_gettable`, `lua_settable`,
+`lua_getglobal`, `lua_setglobal`, `lua_concat`, `lua_equal`, `lua_lessthan`),
+and the reactor guard's count hook, which can fire in any Lua code a C
+function calls. Phase 2 uses none of them. It reads and writes a table the user
+can reach with `raw_get_field`, `raw_set_field`, `lua_rawget` or `lua_rawset`:
+every table handed to a handler (an event, a context, an invocation), every
+options table, `lesh.api`, `package.loaded` and the globals.
+
+A C++ entry into Lua (the shell, the editor or the prompt engine calling a
+handler) follows the same rule around its pcall. Anything outside the pcall is
+phase 2: a raise there has no catch frame of its own, and it unwinds to
+whatever pcall is further up the C stack, across every shell frame in between,
+or ends the process. Every `lua_pcall` and `lua_resume` goes through
+`protected_call` and `protected_resume` (`lua/protected.h`).
+
+A pcall and a raise after the cleanup is for the case that cannot be split.
+There is one: `lazy::load` runs `require` under its pcall, because looking the
+global up is Lua's to do (a strict-globals `__index` is the user's), and its
+error is then reported as the load's.
+
+Memory errors are outside the rule. LuaJIT raises them from any call that
+allocates, phase 2's `luaL_ref` and phase 3's pushes among them, and lesh
+treats running out of memory as fatal (`tl::out_of_memory`).
+
+**What the bindings are now.** Thin wrappers over existing C ABI verbs:
+`option_get`, `option_set`, `option_name`, `var_get`, `var_set`, `env_get`,
+`env_set`, `alias_get`, `alias_set`, `report` (the `lesh_*` shell verbs);
+`key_lookup`, `key_name`, `action_id`, `action_name`, `keymap_id`,
+`keymap_name`, `keymap_create`, `keymap_bind`, `keymap_list`, `style_check`,
+`style_parse`, `hook_event_id`, `hook_event_name` (the editor's); `prompt_set`
+(the prompt ABI's `set_surfaces`); the buffer view's methods (`lesh_buffer_*`,
+`lesh_cursor_*`) and the reactor request's (`lesh_request_*`, `lesh_emit_*`).
+Phase 2 in an internal `noexcept` helper, no verb fitting: `run`
+(`key_bindings::run_now`), `job` (`jobs::start`), `lazy_register`
+(`lazy::add`), `reactor_register` (`reactors::add`), `hook_add`,
+`builtin_register` and `prompt_module_register` (`callbacks::add_hook`,
+`add_builtin`, `add_module`), `timer_start` (`timers::start`),
+`action_register` (`key_bindings::register_action`), `async`
+(`key_bindings::async`), `lesh.reload` (`runtime::reload_for_lua`), `require`'s
+searcher (`runtime::find_module`), and `lesh.cmd`, whose phase 2 is the
+executor's `run_eval` under a `no_raise`.
+
+**The mechanical check.** Every state-restoring scope guard in src/ derives
+from `unwind_canary::guard` (`substrate/unwind_canary.h`), and so does
+`no_raise`. The base counts the guards alive on the current stack. Each fiber
+keeps its own count, and `scheduler::run_one_slice` switches to it for the
+slice. `protected_call` and `protected_resume` check that the count after the
+call equals the count before it. A raise that skipped a guard, or came out of a
+phase 2, leaves the count higher, and the process aborts at that pcall with a
+message naming #361 (`LuaUnwind.APhaseTwoThatRaisesAborts`). The check is live
+wherever `LESH_ASSERT` is (Debug and RelWithDebInfo). In Release the base is
+empty and the check compiles to nothing. A new scope guard that restores state
+derives from the base, and a new phase-2 helper names a `no_raise`. Heap leaks
+are LeakSanitizer's to find: every `LuaUnwind*` case runs clean under
+`ctest --preset debug`.
 
 **Thread-safe statics.** src/ starts no thread (ADR-0011). Eleven
 translation units had a function-local static with a dynamic initialiser:

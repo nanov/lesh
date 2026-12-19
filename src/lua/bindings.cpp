@@ -6,6 +6,7 @@
 #include "lua/check.h"
 #include "lua/key_bindings.h"
 #include "lua/prelude.h"
+#include "lua/protected.h"
 #include "lua/runtime.h"
 #include "runtime/abi.h"
 #include "runtime/executor.h"
@@ -67,8 +68,14 @@ int cmd(lua_State* L) {
 		lua_pushinteger(L, 0);
 		return 1;
 	}
-	const int status = self.executor().run_eval(source);
-	self.shell().set_last_status(status);
+	// Phase 2 is the shell itself: every entry it makes back into Lua is
+	// protected, so nothing raises out of it (#361).
+	int status = 0;
+	{
+		const no_raise phase_two;
+		status = self.executor().run_eval(source);
+		self.shell().set_last_status(status);
+	}
 	lua_pushinteger(L, status);
 	return 1;
 }
@@ -96,17 +103,12 @@ int reload(lua_State* L) {
 		return raise_at_caller(L, "lesh.reload is not available in a reactor");
 	if (self.bindings() != nullptr && self.bindings()->in_config())
 		return raise_at_caller(L, "lesh.reload: not while a config is loading");
-	int status = 0;
-	{
-		// Scoped, so the string is gone before anything here can raise.
-		tl::small_string error;
-		status = self.reload(error, false);
-		if (status == 2)
-			lua_pushlstring(L, error.data(), error.size());
-	}
-	if (status == 2) {
+	// Phase 2, and phase 3 from the runtime's buffer: nothing in this frame
+	// has a destructor.
+	if (self.reload_for_lua() == 2) {
+		const tl::small_string& error = self.reload_error();
 		lua_pushnil(L);
-		lua_insert(L, -2);
+		lua_pushlstring(L, error.data(), error.size());
 		return 2;
 	}
 	lua_pushboolean(L, 1);
@@ -185,13 +187,16 @@ int lesh_index(lua_State* L) {
 namespace {
 
 // Pushes `lesh.api`, or nothing and false when the prelude is not loaded.
+// Raw, as everything that touches it below is (#361): `lesh.api` is a table
+// the user can give a metatable, and `runtime::reload` calls these with its
+// journal on the stack.
 bool push_loaded_api(lua_State* L) {
 	lua_getfield(L, LUA_REGISTRYINDEX, "lesh.prelude");
 	if (!lua_istable(L, -1)) {
 		lua_pop(L, 1);
 		return false;
 	}
-	lua_getfield(L, -1, "api");
+	raw_get_field(L, -1, "api");
 	lua_remove(L, -2);
 	if (!lua_istable(L, -1)) {
 		lua_pop(L, 1);
@@ -206,7 +211,7 @@ void prelude_undo_begin(lua_State* L) {
 	if (!push_loaded_api(L))
 		return;
 	lua_newtable(L);
-	lua_setfield(L, -2, "reload_undo");
+	raw_set_field(L, -2, "reload_undo");
 	lua_pop(L, 1);
 }
 
@@ -214,10 +219,10 @@ void prelude_undo_end(lua_State* L, bool rollback) {
 	if (L == nullptr || !push_loaded_api(L))
 		return;
 	const int api = lua_gettop(L);
-	lua_getfield(L, api, "reload_undo");
+	raw_get_field(L, api, "reload_undo");
 	const int undo = lua_gettop(L);
 	if (rollback && lua_istable(L, undo)) {
-		lua_getfield(L, undo, "n");
+		raw_get_field(L, undo, "n");
 		const auto n = static_cast<int>(lua_tointeger(L, -1));
 		lua_pop(L, 1);
 		for (int at = n - 2; at >= 1; at -= 3) {
@@ -233,7 +238,7 @@ void prelude_undo_end(lua_State* L, bool rollback) {
 		}
 	}
 	lua_pushnil(L);
-	lua_setfield(L, api, "reload_undo");
+	raw_set_field(L, api, "reload_undo");
 	lua_settop(L, api - 1);
 }
 

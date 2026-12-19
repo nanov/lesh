@@ -1,4 +1,5 @@
 #include "lua/reactors.h"
+#include "lua/protected.h"
 #include "leshtl/clock.h"
 #include "leshtl/small_string.h"
 
@@ -17,7 +18,7 @@ extern "C" {
 #include <string_view>
 
 // See reactors.h. Every `luaL_error` here is raised with no C++ object that has
-// a destructor live in the raising frame, as bindings.cpp does.
+// a destructor live in the raising frame, and `add` raises nothing (#361).
 
 namespace lesh::lua {
 
@@ -341,7 +342,7 @@ std::int32_t compute(lesh_request* request, void* userdata) {
 	lua_rawgeti(T, LUA_REGISTRYINDEX, r.fn_ref);
 	lua_rawgeti(T, LUA_REGISTRYINDEX, r.view_ref);
 	arm(r);
-	const int rc = lua_pcall(T, 1, 0, 0);
+	const int rc = protected_call(T, 1, 0);
 	disarm(r);
 	r.request = nullptr;
 	if (rc != 0) {
@@ -449,29 +450,23 @@ bool reactors::owns(const lua_State* L) const noexcept {
 	return false;
 }
 
-int reactors::add(lua_State* L) {
-	size_t n = 0;
-	const char* const name = luaL_checklstring(L, 1, &n);
-	const auto mask = static_cast<std::uint32_t>(luaL_checkinteger(L, 2));
-	luaL_checktype(L, 3, LUA_TFUNCTION);
-	if (_tasks.registry() == nullptr) {
-		lua_pushnil(L);
-		lua_pushliteral(L, "no line editor");
-		return 2;
-	}
+std::int32_t reactors::add(lua_State* L, std::string_view name, std::uint32_t mask) noexcept {
+	const no_raise phase_two;
+	if (_tasks.registry() == nullptr)
+		return LESH_ERR_NOTFOUND;
 	record* found = nullptr;
 	for (const tl::unique<record>& each : _records)
-		if (each->name == std::string_view{name, n})
+		if (each->name == name)
 			found = each.get();
 	// A RELOAD (#277): the name replaces, as always, and the undo puts back
 	// what the registry had under it and the function this record called.
 	journal* const j = _tasks.reload_journal();
 	if (j != nullptr)
-		remember_reactor(*j, _tasks.registry(), std::string_view{name, n});
+		remember_reactor(*j, _tasks.registry(), name);
 	if (found == nullptr) {
 		found = _records.emplace_back(tl::make_unique<record>()).get();
 		found->owner = this;
-		found->name.assign(name, n);
+		found->name.assign(name);
 		found->thread = lua_newthread(L);
 		found->thread_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 		auto* const v = static_cast<request_view*>(lua_newuserdata(L, sizeof(request_view)));
@@ -525,13 +520,7 @@ int reactors::add(lua_State* L) {
 		_parts_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 	}
 	const std::int32_t rc = lesh_reactor_register(_tasks.registry(), found->name.c_str(), mask, &compute, found);
-	if (rc != LESH_OK) {
-		lua_pushnil(L);
-		lua_pushliteral(L, "cannot register the reactor");
-		return 2;
-	}
-	lua_pushboolean(L, 1);
-	return 1;
+	return rc == LESH_OK ? LESH_OK : LESH_ERR_REFUSED;
 }
 
 } // namespace lesh::lua

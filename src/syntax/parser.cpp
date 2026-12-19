@@ -1,4 +1,5 @@
 #include "syntax/parser.h"
+#include "substrate/unwind_canary.h"
 
 #include "substrate/numeric.h"
 
@@ -1474,7 +1475,7 @@ private:
 	// Counts one level of recursion for as long as it lives. Entering past the
 	// limit is still counted, so the destructor is unconditional; the caller asks
 	// too_deep() and does not descend.
-	class depth_guard {
+	class depth_guard : private unwind_canary::guard {
 	public:
 		explicit depth_guard(parser_impl& p) noexcept : _p(p) { ++_p._depth; }
 		~depth_guard() { --_p._depth; }

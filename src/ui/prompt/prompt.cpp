@@ -21,6 +21,7 @@
 // Lua binding reuses these verbs unchanged.
 
 #include "ui/prompt/prompt.h"
+#include "substrate/unwind_canary.h"
 
 #include "leshper/registry.h"
 #include "substrate/assert.h"
@@ -1018,7 +1019,7 @@ void engine::render_surface(surface& target, const state& facts) {
 // Marks a render for `rendering()`; restores rather than clears, so a nested
 // render cannot unmark the outer one.
 namespace {
-struct rendering_mark {
+struct rendering_mark : private unwind_canary::guard {
 	bool& flag;
 	bool was;
 	explicit rendering_mark(bool& f) noexcept : flag(f), was(f) { flag = true; }

@@ -104,7 +104,7 @@ public:
 	// `lesh.api.hook_add(event, fn, file, line)`: subscribes the function at
 	// `fn_index`. LESH_OK with `id_out` set, or the verb's status.
 	std::int32_t add_hook(lua_State* L, std::uint32_t event, int fn_index, std::string_view file,
-	                      std::uint32_t line, std::uint64_t& id_out);
+	                      std::uint32_t line, std::uint64_t& id_out) noexcept;
 	// `lesh.api.hook_remove(id)`. LESH_ERR_NOTFOUND when it is not subscribed.
 	std::int32_t remove_hook(std::uint64_t id);
 	// `lesh.api.hook_list()` (#277): pushes `{ { event, file, line, errors }, ...
@@ -122,11 +122,11 @@ public:
 
 	// `lesh.api.builtin_register(name, fn, file, line)`.
 	std::int32_t add_builtin(lua_State* L, std::string_view name, int fn_index,
-	                         std::string_view file, std::uint32_t line);
+	                         std::string_view file, std::uint32_t line) noexcept;
 
 	// `lesh.api.prompt_module_register(name, fn, file, line)`.
 	std::int32_t add_module(lua_State* L, std::string_view name, int fn_index,
-	                        std::string_view file, std::uint32_t line);
+	                        std::string_view file, std::uint32_t line) noexcept;
 
 	// Whether a prompt module is running: `lesh.run` and `lesh.cmd` raise inside
 	// one, because a module must not fork or wait (ADR-0013's per-prompt class).

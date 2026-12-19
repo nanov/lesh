@@ -1,4 +1,5 @@
 #include "lua/timers.h"
+#include "lua/protected.h"
 #include "leshtl/decimal.h"
 #include "leshtl/small_string.h"
 
@@ -61,7 +62,8 @@ timers::timers(lua_State* L, key_bindings& tasks) noexcept : _L(L), _tasks(tasks
 timers::~timers() = default;
 
 std::uint32_t timers::start(lua_State* L, std::uint64_t interval_ms, int fn_index,
-                            std::string_view file, std::uint32_t line, const char*& why) {
+                            std::string_view file, std::uint32_t line, const char*& why) noexcept {
+	const no_raise phase_two;
 	lesh_registry* const registry = _tasks.registry();
 	if (registry == nullptr) {
 		why = "no line editor";
@@ -215,7 +217,7 @@ std::int32_t timers::fire(lesh_editor* editor, const lesh_invocation* how, void*
 	lua_State* const co = self._tasks.begin(r, r.fn_ref, slot);
 	lua_rawgeti(co, LUA_REGISTRYINDEX, r.event_ref);
 	lua_pushnumber(co, static_cast<lua_Number>(r.pending_missed));
-	lua_setfield(co, -2, "missed");
+	raw_set_field(co, -2, "missed");
 	r.pending_missed = 0;
 	self._tasks.launch(slot, editor, 1);
 	return LESH_OK;

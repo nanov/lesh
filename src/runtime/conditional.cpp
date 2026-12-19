@@ -7,6 +7,7 @@
 // beyond the pool blocks one expander takes.
 
 #include "runtime/executor.h"
+#include "substrate/unwind_canary.h"
 
 #include "runtime/arithmetic.h"
 #include "runtime/builtins.h"
@@ -44,7 +45,7 @@ namespace {
 
 // regcomp and regexec under the user's LC_CTYPE, and only they: the shell runs in
 // the C locale (substrate/collate.h says why), and `.` must still match `é`.
-class locale_scope {
+class locale_scope : private unwind_canary::guard {
 public:
 	explicit locale_scope(::locale_t locale) noexcept
 		: _previous(locale != nullptr ? ::uselocale(locale) : nullptr) {}

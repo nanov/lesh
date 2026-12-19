@@ -196,6 +196,11 @@ private:
 	fiber_state _state = fiber_state::ready;
 	std::uint8_t _group = 0;
 	std::size_t _slices = 0;
+	// The scope guards alive on this fiber's stack (substrate/unwind_canary.h,
+	// #361): the count is the stack's, not the thread's. Read only where
+	// LESH_ASSERT is live, and kept in Release so the layout does not depend on
+	// the build type.
+	std::uint32_t _guards = 0;
 
 	// THE READY LIST, THREADED THROUGH THE FIBERS THEMSELVES (#211 §3.1). A fiber
 	// is linked exactly while it is `ready` or `running`, and ARRIVAL ORDER IS

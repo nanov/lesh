@@ -31,6 +31,7 @@
 #include "fiber/scheduler.h"
 #include "fiber/slot.h"
 #include "fiber/stack.h"
+#include "substrate/unwind_canary.h"
 
 #include <gtest/gtest.h>
 
@@ -276,6 +277,41 @@ TEST(FiberSwitch, AFiberWokenDuringATickWaitsForTheNextTick) {
 	EXPECT_TRUE(sleeper.ready());
 	EXPECT_EQ(drain(sched, 3), 1u) << "one slice, and it parks again";
 }
+
+#ifdef LESH_ENABLE_ASSERTS
+
+namespace {
+
+// Takes a scope guard, yields with it held, and reports the count its own
+// stack sees on either side of the yield.
+void holds_a_guard_across_a_yield(scheduler& on, void* userdata) {
+	auto* const seen = static_cast<std::uint32_t*>(userdata);
+	const lesh::unwind_canary::guard held;
+	seen[0] = lesh::unwind_canary::live();
+	on.yield();
+	seen[1] = lesh::unwind_canary::live();
+}
+
+} // namespace
+
+// #361: the unwind canary counts the scope guards on the stack that is
+// running. A fiber that yields with one held leaves the host's count as it was,
+// so a pcall on the host stack around the slice sees no guard come or go.
+TEST(FiberSwitch, EachStackCountsItsOwnScopeGuards) {
+	scheduler sched;
+	std::uint32_t seen[2] = {0, 0};
+	const std::uint32_t host = lesh::unwind_canary::live();
+	(void)sched.spawn(&holds_a_guard_across_a_yield, seen, "guard-holder");
+	EXPECT_TRUE(sched.tick());
+	EXPECT_EQ(seen[0], 1u);
+	EXPECT_EQ(lesh::unwind_canary::live(), host) << "the fiber's guard is not the host's";
+	const lesh::unwind_canary::guard mine;
+	EXPECT_EQ(lesh::unwind_canary::live(), host + 1);
+	EXPECT_FALSE(sched.tick());
+	EXPECT_EQ(seen[1], 1u) << "the host's guard is not the fiber's";
+}
+
+#endif
 
 // ---------------------------------------------------------------------------
 // Stacks and the guard page

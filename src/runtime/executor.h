@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/builtins.h"
+#include "substrate/unwind_canary.h"
 #include "leshtl/heap.h"
 #include "runtime/expander.h"
 #include "runtime/regex_cache.h"
@@ -458,7 +459,7 @@ private:
 	// Suppresses `set -e` for the duration of a scope. RAII rather than
 	// increment/decrement by hand, so an early return cannot leave the count
 	// raised - which would silently disable errexit for the rest of the run.
-	class errexit_suppression {
+	class errexit_suppression : private unwind_canary::guard {
 	public:
 		explicit errexit_suppression(tree_walking_executor& owner) noexcept
 			: _owner(owner) { ++_owner._errexit_suppressed; }
@@ -473,7 +474,7 @@ private:
 	// condition counts as inside it. RAII for the same reason errexit_suppression
 	// is - run_loop returns from six places, and a depth left raised would make
 	// every later `break` at the top level unwind instead of doing nothing.
-	class loop_scope {
+	class loop_scope : private unwind_canary::guard {
 	public:
 		explicit loop_scope(tree_walking_executor& owner) noexcept
 			: _owner(owner) { ++_owner._loop_depth; }

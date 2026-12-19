@@ -39,6 +39,7 @@
 #include "leshtl/vector.h"
 
 #include <cstdint>
+#include <string_view>
 #include "leshtl/heap.h"
 
 struct lua_State;
@@ -63,10 +64,15 @@ public:
 
 	// `lesh.api.lazy_register(module, keys, commands, events, file, line)`:
 	// `keys` the flat list `{ map, n, code1..coden, ... }`, `commands` names,
-	// `events` event numbers - all checked by the prelude. Pushes nothing on
-	// success, or the first command that is a core builtin's name, in which case
-	// nothing was registered.
-	int add(lua_State* L);
+	// `events` event numbers - all checked by the prelude, and `module` and the
+	// key list by the binding (`keys_well_formed`). Phase 2 of the binding
+	// (#361): raises nothing. 0, or the 1-based place in `commands` of the first
+	// name that is a core builtin's, in which case nothing was registered.
+	int add(lua_State* L, std::string_view module) noexcept;
+
+	// Whether the list at `index` is `{ map, n, code1..coden, ... }` with every
+	// count a whole number the list holds (#313).
+	static bool keys_well_formed(lua_State* L, int index) noexcept;
 
 	// Loads every module still waiting, as each would load on its trigger.
 	// `leshper lua check` calls it so a module's errors show before its first
