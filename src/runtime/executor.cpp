@@ -429,7 +429,16 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	// dash has.
 	expander ex = make_expander();
 	arena_array<std::string_view> fields{_pool, 2};
-	{
+	// zsh's `: >glob.tmp/{a,b}` (#347, D02glob's %prep): a target with a brace
+	// group, on an output operator, is brace-expanded into one target per word.
+	const bool braced = (t.token_at(self.last_token).flags & syntax::flag_brace) != 0 &&
+	                    self.children_count == 1 &&
+	                    (op_token.kind == token_kind::great || op_token.kind == token_kind::dgreat ||
+	                     op_token.kind == token_kind::clobber) &&
+	                    !_state.opts().on(zsh_opt::opt::ignorebraces);
+	if (braced) [[unlikely]] {
+		(void)ex.expand_word(t, t.child_of(self, 0), fields);
+	} else {
 		// Reparse the target as a standalone word so the expander sees it whole.
 		const std::string_view expanded =
 			ex.expand_value(target_text, value_context::redirection_operand);
@@ -439,7 +448,31 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	// for `dash -u -c '> $x'` rather than creating a file called the empty string.
 	if (expansion_failed(ex))
 		return false;
-	const std::string_view target = fields.empty() ? std::string_view{} : fields[0];
+	if (fields.size() > 1) [[unlikely]] {
+		// Several targets. Under multios each is opened, as zsh opens each; the
+		// output then goes to the LAST, as for `>a >b` - lesh has no tee yet.
+		// Without it they are bash's ambiguous redirect.
+		if (!_state.opts().on(zsh_opt::opt::multios)) {
+			report("%.*s: ambiguous redirect", static_cast<int>(target_text.size()),
+			       target_text.data());
+			return false;
+		}
+		const int flags = O_WRONLY | O_CREAT |
+		                  (op_token.kind == token_kind::dgreat ? O_APPEND : O_TRUNC);
+		arena_blocks names{_pool};
+		for (size_t i = 0; i + 1 < fields.size(); ++i) {
+			char* each = names.take(fields[i].size() + 1, 1);
+			std::memcpy(each, fields[i].data(), fields[i].size());
+			each[fields[i].size()] = '\0';
+			const int opened = open(each, flags, 0666);
+			if (opened == -1) {
+				report("%s: %s", each, std::strerror(errno));
+				return false;
+			}
+			close(opened);
+		}
+	}
+	const std::string_view target = fields.empty() ? std::string_view{} : fields[fields.size() - 1];
 
 	// NUL-terminate for open(2). Owned to the end of this function, which is as
 	// long as `path` is read: every open(2) and every error message below takes it

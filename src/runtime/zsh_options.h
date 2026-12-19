@@ -240,6 +240,10 @@ enum class opt : uint8_t {
 	ignorebraces,         // no brace expansion
 	ignoreclosebraces,    // a sole `}` is an ordinary word (#347)
 	shglob,               // no `<N-M>` numeric ranges in `[[ == ]]` (#347)
+	// A redirection target that brace-expands to several words opens each
+	// (#347). PARTIAL: the output goes to the last, as for `>a >b` - there is
+	// no tee yet. Off, several words are an ambiguous redirect, as in bash.
+	multios,
 	localoptions,
 	localtraps,
 	localpatterns,
@@ -253,7 +257,7 @@ enum class opt : uint8_t {
 };
 inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> kOptNames = {
 	"shwordsplit", "globsubst", "ksharrays", "posixidentifiers", "posixbuiltins",
-	"bashrematch", "casematch", "ignorebraces", "ignoreclosebraces", "shglob", "localoptions", "localtraps",
+	"bashrematch", "casematch", "ignorebraces", "ignoreclosebraces", "shglob", "multios", "localoptions", "localtraps",
 	"localpatterns", "lastpipe", "rematchquoteliteral", "newerthanmissing",
 	"rematcherrorstatus", "errorabort", "zshdiagnostics",
 };
