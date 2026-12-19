@@ -443,7 +443,7 @@ private:
 	static char* allocate(size_type capacity) {
 		char* const block = static_cast<char*>(tl::alloc(capacity + 1));
 		if (block == nullptr)
-			throw std::bad_alloc{};
+			tl::out_of_memory();
 		return block;
 	}
 

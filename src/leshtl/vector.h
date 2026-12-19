@@ -315,7 +315,7 @@ private:
 		              "the block is only aligned to max_align_t");
 		T* const fresh = static_cast<T*>(tl::alloc(wanted * sizeof(T)));
 		if (fresh == nullptr)
-			throw std::bad_alloc{};
+			tl::out_of_memory();
 		if constexpr (std::is_trivially_copyable_v<T>) {
 			if (_size != 0)
 				std::memcpy(static_cast<void*>(fresh), _data, _size * sizeof(T));

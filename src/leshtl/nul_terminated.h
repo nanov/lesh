@@ -24,7 +24,7 @@ public:
 		if (text.size() >= sizeof(_inline)) {
 			_heap = static_cast<char*>(tl::alloc(text.size() + 1));
 			if (_heap == nullptr)
-				throw std::bad_alloc{};
+				tl::out_of_memory();
 			into = _heap;
 		}
 		if (!text.empty())

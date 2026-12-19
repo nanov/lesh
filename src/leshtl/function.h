@@ -10,7 +10,7 @@
 //
 // A callable of up to 48 bytes, suitably aligned and nothrow-movable, lives in
 // the object; a larger one takes a `tl::alloc` block. Allocation failure is
-// fatal (`std::abort`), as lesh builds without exceptions. Calling an empty
+// fatal (`tl::out_of_memory`), as lesh builds without exceptions. Calling an empty
 // one is undefined, as calling through a null function pointer is.
 //
 // Two pointers of bookkeeping: the call trampoline and one `manage` function
@@ -61,9 +61,7 @@ public:
 				held->~T();
 			};
 		} else {
-			void* const block = tl::alloc(sizeof(T));
-			if (block == nullptr)
-				std::abort();
+			void* const block = tl::alloc_or_die(sizeof(T));
 			::new (block) T(std::forward<F>(callable));
 			*reinterpret_cast<void**>(_storage) = block;
 			_call = [](function& self, Args... args) -> R {

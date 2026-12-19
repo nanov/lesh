@@ -194,7 +194,7 @@ private:
 			return;
 		T* const fresh = static_cast<T*>(tl::alloc(wanted * sizeof(T)));
 		if (fresh == nullptr)
-			throw std::bad_alloc{};
+			tl::out_of_memory();
 		for (size_type at = 0; at < _spill_size; ++at) {
 			::new (static_cast<void*>(fresh + at)) T(std::move(_spill[at]));
 			_spill[at].~T();

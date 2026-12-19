@@ -359,7 +359,7 @@ private:
 	[[nodiscard]] static void* take_block(std::size_t bytes) {
 		void* const block = tl::alloc(bytes);
 		if (block == nullptr)
-			throw std::bad_alloc{};
+			tl::out_of_memory();
 		return block;
 	}
 

@@ -88,7 +88,7 @@ private:
 			capacity = needed;
 		void* const raw = tl::alloc(sizeof(block) + capacity);
 		if (raw == nullptr)
-			throw std::bad_alloc{};
+			tl::out_of_memory();
 		_head = ::new (raw) block{_head, capacity, 0};
 	}
 

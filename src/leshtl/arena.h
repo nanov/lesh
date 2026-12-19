@@ -97,13 +97,13 @@ inline allocation_counters& allocations() noexcept {
 // free it.
 class buffer_pool {
 	public:
-		explicit buffer_pool(size_t size = 1024) : _data(new char[size]) {
+		explicit buffer_pool(size_t size = 1024) : _data(static_cast<char*>(tl::alloc_or_die(size))) {
 			_end = _data + size;
 			_current = _data;
 		}
 
 		~buffer_pool() {
-			delete[] _data;
+			tl::free(_data);
 		}
 
 		bool reallocate(char* at, size_t new_size, char*& result) {
