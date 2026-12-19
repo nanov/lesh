@@ -255,6 +255,7 @@ int main(int argc, char **argv) {
 	lesh::buffer_pool pool{BUFFER_POOL_SIZE};
 	lesh::runtime::shell_state state;
 	state.set_interactive(interactive);
+	state.set_reads_commands_from_stdin(!command_string && !script_path);
 	state.opts() = inv.options;
 	// THE SHIPPED EXTENSION BUILTINS (#165), installed once and before either mode
 	// runs a byte. `lesh_leshnici` is linked by this executable and by nothing

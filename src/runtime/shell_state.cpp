@@ -845,6 +845,11 @@ void shell_state::mark_readonly(std::string_view name) {
 	_vars.emplace(std::string(name), variable{std::string{}, false, true, false});
 }
 
+void shell_state::unmark_readonly(std::string_view name) {
+	if (const auto it = _vars.find(name); it != _vars.end())
+		it->second.readonly = false;
+}
+
 bool shell_state::is_readonly(std::string_view name) const {
 	const auto it = _vars.find(name);
 	return it != _vars.end() && it->second.readonly;

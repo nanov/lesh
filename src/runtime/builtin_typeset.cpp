@@ -637,10 +637,16 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				continue;
 			}
 		}
+		// zsh 5.9 without POSIX_BUILTINS takes the attribute away, silently,
+		// status 0, and the name is writable again (#285, verified on `zsh -f`).
+		// Without `set -o zsh` it is still bash's refusal.
 		if (o.readonly_off && state.is_readonly(name)) {
-			shell_state::report_readonly(who, name);
-			status = 1;
-			continue;
+			if (!state.opts().zsh) {
+				shell_state::report_readonly(who, name);
+				status = 1;
+				continue;
+			}
+			state.unmark_readonly(name);
 		}
 		if ((o.on != 0 || o.off != 0) && !state.change_attributes(name, o.on, o.off, o.width)) {
 			shell_state::report_readonly(who, name);
@@ -697,7 +703,7 @@ std::string option_spelling(std::string_view word) {
 // behaviour; every other one is RECORDED AND INERT (owner, 2026-12-18):
 // `setopt` accepts it, remembers it and lists it, `set -o` does not show it,
 // and nothing in the shell reads it yet. zsh's alternative spellings
-// (`dotglob`, `braceexpand`, ...) are not here; `set -o` does not list them.
+// (`dotglob`, `braceexpand`, ...) are kZshOptionAliases, below.
 struct zsh_option {
 	std::string_view name;
 	bool on_by_default;
@@ -783,24 +789,140 @@ bool apply_lesh_option(shell_state::options& opts, std::string_view name, bool e
 	       shell_state::apply_option_name(opts, name.substr(2), !enable);
 }
 
-// One zsh option word: lesh's own option when it has one, a recorded one
-// otherwise, the name before the name without its `no`, as zsh looks them up.
-bool apply_zsh_option(shell_state& state, std::string_view word, bool enable) {
-	const std::string name = option_spelling(word);
-	if (name.empty())
+// ZSH'S ALTERNATIVE NAMES, as zshoptions(1)'s OPTION ALIASES lists them for
+// 5.9: each is another name for the option it names, `negated` when it is
+// that option's `no` form (`braceexpand` is `noignorebraces`). zsh never
+// prints one, and neither does lesh: they resolve before anything else asks.
+struct zsh_option_alias {
+	std::string_view name;
+	std::string_view option;
+	bool negated;
+};
+
+constexpr std::array<zsh_option_alias, 12> kZshOptionAliases = {{
+	{"braceexpand", "ignorebraces", true}, {"dotglob", "globdots", false},
+	{"hashall", "hashcmds", false},        {"histappend", "appendhistory", false},
+	{"histexpand", "banghist", false},     {"log", "histnofunctions", true},
+	{"mailwarn", "mailwarning", false},    {"onecmd", "singlecommand", false},
+	{"physical", "chaselinks", false},     {"promptvars", "promptsubst", false},
+	{"stdin", "shinstdin", false},         {"trackall", "hashcmds", false},
+}};
+
+const zsh_option_alias* find_option_alias(std::string_view name) noexcept {
+	for (const auto& a : kZshOptionAliases)
+		if (a.name == name)
+			return &a;
+	return nullptr;
+}
+
+// An alias, or `no` and an alias, rewritten to the option it names, as zsh's
+// optlookup finds them: the whole word first, then the word without its `no`.
+// Anything else is left as it is.
+void resolve_option_alias(std::string& name, bool& enable) {
+	const zsh_option_alias* alias = find_option_alias(name);
+	bool inverted = false;
+	if (alias == nullptr && name.size() > 2 && name.starts_with("no") &&
+	    zsh_option_row(name) < 0) {
+		alias = find_option_alias(std::string_view{name}.substr(2));
+		inverted = alias != nullptr;
+	}
+	if (alias == nullptr)
+		return;
+	name.assign(alias->option);
+	enable = (enable != inverted) != alias->negated;
+}
+
+// THE OPTIONS THAT STATE A FACT ABOUT THE SHELL (#285, owner 2026-12-19). zsh
+// refuses to change them, `can't change option: X`, status 1, and so does
+// lesh; a listing shows what is TRUE of lesh, never a recorded bit: whether
+// it is interactive, reads its commands from standard input, runs the line
+// editor, does job control. singlecommand (`zsh -t`) is never true, as lesh
+// has no `-t`.
+enum class state_option { none, interactive, shinstdin, singlecommand, zle, monitor };
+
+state_option state_option_named(std::string_view name) noexcept {
+	if (name == "interactive")
+		return state_option::interactive;
+	if (name == "shinstdin")
+		return state_option::shinstdin;
+	if (name == "singlecommand")
+		return state_option::singlecommand;
+	if (name == "zle")
+		return state_option::zle;
+	if (name == "monitor")
+		return state_option::monitor;
+	return state_option::none;
+}
+
+bool state_option_on(const shell_state& state, state_option which) noexcept {
+	switch (which) {
+	case state_option::interactive:
+		return state.interactive();
+	case state_option::shinstdin:
+		return state.reads_commands_from_stdin();
+	case state_option::singlecommand:
+	case state_option::none:
 		return false;
+	// The editor runs where the session took a terminal, and job control is
+	// the session's too.
+	case state_option::zle:
+		return state.interactive() && state.tty_fd() >= 0;
+	case state_option::monitor:
+		return state.forms_process_groups();
+	}
+	return false;
+}
+
+// zsh 5.9's dosetopt, measured: interactive, shinstdin and singlecommand
+// cannot change at all; zle and monitor cannot be turned ON without a
+// terminal or job control, and turning them off is accepted; `exec` cannot be
+// turned off in an interactive shell. Setting one to what it already is is
+// fine. A script cannot really turn lesh's editor or job control off, so an
+// accepted change to either changes nothing, and the listing says so.
+bool refuses_change(const shell_state& state, std::string_view name, bool enable) noexcept {
+	if (name == "exec")
+		return !enable && state.interactive();
+	const state_option which = state_option_named(name);
+	if (which == state_option::none)
+		return false;
+	const bool on = state_option_on(state, which);
+	if (which == state_option::zle || which == state_option::monitor)
+		return enable && !on;
+	return enable != on;
+}
+
+enum class option_change { applied, unknown, refused };
+
+// One zsh option word: an alias resolved and a state option judged first,
+// then lesh's own option when it has one and a recorded one otherwise, the
+// name before the name without its `no`, as zsh looks them up.
+option_change apply_zsh_option(shell_state& state, std::string_view word, bool enable) {
+	std::string name = option_spelling(word);
+	if (name.empty())
+		return option_change::unknown;
+	resolve_option_alias(name, enable);
+	std::string_view plain = name;
+	bool plain_enable = enable;
+	if (zsh_option_row(plain) < 0 && plain.size() > 2 && plain.starts_with("no")) {
+		plain.remove_prefix(2);
+		plain_enable = !plain_enable;
+	}
+	if (refuses_change(state, plain, plain_enable))
+		return option_change::refused;
+	if (state_option_named(plain) != state_option::none)
+		return option_change::applied;
 	if (apply_lesh_option(state.opts(), name, enable))
-		return true;
+		return option_change::applied;
 	int row = zsh_option_row(name);
 	if (row < 0 && name.size() > 2 && name.starts_with("no")) {
 		row = zsh_option_row(std::string_view{name}.substr(2));
 		enable = !enable;
 	}
 	if (row < 0)
-		return false;
+		return option_change::unknown;
 	const auto index = static_cast<size_t>(row);
 	state.set_recorded_option_flipped(index, enable != kZshOptions[index].on_by_default);
-	return true;
+	return option_change::applied;
 }
 
 // `setopt` with no operand. zsh lists the options that differ from its
@@ -811,7 +933,8 @@ bool apply_zsh_option(shell_state& state, std::string_view word, bool enable) {
 void list_set_options(const shell_state& state, output_sink& out) {
 	std::vector<std::pair<std::string_view, std::string>> lines;
 	for (const auto& row : shell_state::option_table()) {
-		if (row.name.empty() || !(state.opts().*row.field))
+		// `monitor` is a state option, listed below from the state.
+		if (row.name.empty() || !(state.opts().*row.field) || row.name == "monitor")
 			continue;
 		std::string_view key = row.name;
 		if (key.starts_with("no") && zsh_option_row(key.substr(2)) >= 0)
@@ -819,9 +942,17 @@ void list_set_options(const shell_state& state, output_sink& out) {
 		lines.emplace_back(key, std::string{row.name});
 	}
 	for (size_t i = 0; i < kZshOptions.size(); ++i) {
+		const zsh_option& o = kZshOptions[i];
+		// A state option is listed when it is TRUE of this shell. All five are
+		// off in zsh's table, so the plain name is all a listing ever shows.
+		if (const state_option which = state_option_named(o.name);
+		    which != state_option::none) {
+			if (state_option_on(state, which))
+				lines.emplace_back(o.name, std::string{o.name});
+			continue;
+		}
 		if (!state.recorded_option_flipped(i))
 			continue;
-		const zsh_option& o = kZshOptions[i];
 		lines.emplace_back(o.name, o.on_by_default ? "no" + std::string{o.name}
 		                                           : std::string{o.name});
 	}
@@ -846,9 +977,17 @@ builtin_result run_setopt(shell_state& state, char** argv, bool enable) {
 	}
 	int status = 0;
 	for (; *word != nullptr; ++word) {
-		if (!apply_zsh_option(state, *word, enable)) {
+		switch (apply_zsh_option(state, *word, enable)) {
+		case option_change::applied:
+			break;
+		case option_change::unknown:
 			complain(state, who, "no such option: %s", *word);
 			status = 1;
+			break;
+		case option_change::refused:
+			complain(state, who, "can't change option: %s", *word);
+			status = 1;
+			break;
 		}
 	}
 	return {status};

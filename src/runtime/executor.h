@@ -380,6 +380,22 @@ private:
 	// POSIX 2.8.1's variable assignment error: arranges for a non-interactive
 	// shell to exit and returns the status to report.
 	int assignment_error();
+	// ZSH'S ERROR ABORT (#285, owner 2026-12-19), its `errflag`: under `set -o
+	// zsh` a refused readonly write abandons everything up to the nearest
+	// `eval` (which returns 1), dot script (126) or subshell (exits 1), and at
+	// the top a script exits 1 and a prompt abandons the line. It rides
+	// `_exit_requested`, the unwind every construct already stops for, and
+	// `_aborting` says that this one is to be contained. Returns 1.
+	int abort_to_eval();
+	// Where an `eval`, a dot script or a prompt line contains that abort:
+	// true when one reached it, having cleared it.
+	[[nodiscard]] bool contain_abort() noexcept {
+		if (!_aborting)
+			return false;
+		_aborting = false;
+		_exit_requested = false;
+		return true;
+	}
 	// One `set -x` trace line: the expanded PS4, then the command as it will run.
 	void trace_command(const arena_array<std::string_view>& prefix,
 	                   char* const* argv);
@@ -823,6 +839,9 @@ private:
 	std::string _capture_text;
 	// Set by `exit`, so the program loop stops rather than running the next command.
 	bool _exit_requested = false;
+	// Set with `_exit_requested` by abort_to_eval: the unwind is zsh's error
+	// abort, which an `eval` or a dot script stops, not an `exit`.
+	bool _aborting = false;
 	// See defer_exit_trap. False everywhere but an interactive session.
 	bool _defer_exit_trap = false;
 	// Set by a `return` that reached the top level - outside any function and any

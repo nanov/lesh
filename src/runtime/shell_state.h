@@ -403,6 +403,8 @@ public:
 	// `typeset +x` (#285): the flag taken away, the value kept.
 	void unmark_exported(std::string_view name);
 	void mark_readonly(std::string_view name);
+	// zsh's `typeset +r` (#285): the name is writable again.
+	void unmark_readonly(std::string_view name);
 	[[nodiscard]] bool is_readonly(std::string_view name) const;
 
 	// The one wording for a refused write. `who` is the builtin that refused, or
@@ -414,8 +416,8 @@ public:
 	// for every `who`: zsh names no builtin in it (#285 follow-up).
 	static void report_readonly(std::string_view who, std::string_view name);
 	// Whether the last report_readonly was a readonly refusal, cleared by asking.
-	// The executor's assignment error asks it: under `set -o zsh` a readonly
-	// refusal is status 1 and the script carries on, any other refusal keeps
+	// The executor's assignment error and try_run_builtin ask it: under `set -o
+	// zsh` a readonly refusal is zsh's error abort, any other refusal keeps
 	// POSIX's fate.
 	[[nodiscard]] static bool take_readonly_report() noexcept;
 
@@ -623,6 +625,11 @@ public:
 		uint32_t line_base = 0;
 	};
 	[[nodiscard]] zsh_frame zsh_frame_now() const noexcept { return _zsh_frame; }
+
+	// Whether this shell reads its commands from standard input: neither `-c`
+	// nor a script operand. zsh's SHIN_STDIN, which `setopt` lists from here.
+	[[nodiscard]] bool reads_commands_from_stdin() const noexcept { return _reads_stdin; }
+	void set_reads_commands_from_stdin(bool v) noexcept { _reads_stdin = v; }
 	void set_zsh_frame(zsh_frame frame) noexcept { _zsh_frame = frame; }
 	[[nodiscard]] std::string_view origin_file() const noexcept {
 		return _origin_file.empty() ? std::string_view{_script_name} : _origin_file;
@@ -1571,6 +1578,7 @@ private:
 	// Last, so the hot members above keep their offsets. See zsh_frame and
 	// recorded_option_flipped.
 	zsh_frame _zsh_frame;
+	bool _reads_stdin = false;
 	std::array<uint64_t, kRecordedOptionWords> _recorded_options{};
 };
 
