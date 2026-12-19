@@ -215,7 +215,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-constexpr std::array<builtin_descriptor, 50> kBuiltinRegistry = {{
+constexpr std::array<builtin_descriptor, 51> kBuiltinRegistry = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -341,6 +341,10 @@ constexpr std::array<builtin_descriptor, 50> kBuiltinRegistry = {{
 	 builtin_output::declares},
 	// `emulate` (#286) is the executor's for `fc`'s reason: `-c` runs a
 	// command line. Its option work is `run_emulate` in builtin_typeset.cpp.
+	// `autoload` (#347) is the executor's for `eval`'s reason: loading a
+	// function is parsing and running its file.
+	{"autoload", builtin_kind::regular, builtin_home::executor, builtin_report::name,
+	 "autoload [-UzktTdw] [+X] name..."},
 	{"emulate", builtin_kind::regular, builtin_home::executor, builtin_report::name,
 	 "emulate [-lLR] [{zsh|sh|ksh|csh} [-o|+o option]... [-c arg]]"},
 	{"integer", builtin_kind::regular, builtin_home::table, builtin_report::name,
@@ -926,6 +930,7 @@ enum class executor_builtin : std::uint8_t {
 	wait,
 	fc,
 	emulate,
+	autoload,
 };
 
 // THE COMMAND SEARCH'S ONE LOOKUP (#326). Everything the dispatch asks of a

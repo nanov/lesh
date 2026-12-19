@@ -1874,6 +1874,179 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 	return 0;  // POSIX: no matching pattern is status zero
 }
 
+// --- `autoload` (#347) ---------------------------------------------------------
+//
+// zsh's, as far as a script needs it: `autoload [-Uz] name...` marks each name
+// as a function whose definition is read from the first directory of $fpath
+// holding a file of that name, on the first call. Z01is-at-least's %prep is
+// `autoload -Uz is-at-least`.
+//
+// THE MARK IS A STUB FUNCTION, so the command search is untouched: a call finds
+// `name` in the function table like any other, and the stub's body loads the
+// real definition over itself with `autoload +X` and calls it with the same
+// arguments. A function that redefines itself while running is ordinary shell
+// (the table counts references to a body), so nothing new is needed for that.
+// A name that is already a function is left as it is, as zsh does.
+//
+// Loading is zsh's rule without KSH_AUTOLOAD: the file's text is the
+// function's BODY - unless the file is nothing but a definition of `name`,
+// which is then run to define it. An absolute operand names the file itself
+// and the function is its last component.
+//
+// $fpath is read as an Array when set and FPATH's colon list otherwise: lesh
+// does not yet tie the two as zsh does, and FPATH is what the environment
+// carries. -U (no alias expansion) and -z/-k (the style) are accepted and not
+// read; -X, which only means something inside the function being loaded, is
+// refused.
+namespace {
+
+[[nodiscard]] bool plain_function_name(std::string_view name) {
+	if (name.empty())
+		return false;
+	for (const char c : name) {
+		const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+		if (!alnum && c != '_' && c != '-' && c != '.' && c != ':' && c != '+' && c != '@')
+			return false;
+	}
+	return true;
+}
+
+// Whether `t` is a single definition of the function `name` and nothing else.
+[[nodiscard]] bool defines_only(const tree& t, std::string_view name) {
+	if (t.has_errors())
+		return false;
+	node_index at = t.root();
+	for (;;) {
+		const node& n = t[at];
+		if (n.kind == node_kind::function_definition)
+			return t.text_of_token(t.token_at(n.aux)) == name;
+		if ((n.kind != node_kind::program && n.kind != node_kind::compound_list &&
+		     n.kind != node_kind::pipeline) ||
+		    n.children_count != 1)
+			return false;
+		at = t.child_of(n, 0);
+	}
+}
+
+} // namespace
+
+int tree_walking_executor::load_function(std::string_view name, const std::string& file) {
+	std::string text;
+	{
+		const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			return -1;
+		char chunk[4096];
+		for (;;) {
+			const ssize_t got = ::read(fd, chunk, sizeof chunk);
+			if (got < 0 && errno == EINTR)
+				continue;
+			if (got <= 0)
+				break;
+			text.append(chunk, static_cast<size_t>(got));
+		}
+		::close(fd);
+	}
+	{
+		buffer_pool pool{BUFFER_POOL_SIZE};
+		const tree t = syntax::parse(pool, text, &_state);
+		if (defines_only(t, name))
+			return run_source(text, false, file);
+	}
+	std::string wrapped;
+	wrapped.reserve(text.size() + name.size() + 8);
+	wrapped.append(name);
+	wrapped.append("() {\n");
+	wrapped.append(text);
+	wrapped.append("\n}");
+	return run_source(wrapped, false, file);
+}
+
+int tree_walking_executor::run_autoload(char** argv) {
+	bool load_now = false;
+	size_t i = 1;
+	for (; argv[i] != nullptr && (argv[i][0] == '-' || argv[i][0] == '+') && argv[i][1] != '\0';
+	     ++i) {
+		if (std::strcmp(argv[i], "--") == 0) {
+			++i;
+			break;
+		}
+		const bool plus = argv[i][0] == '+';
+		for (const char* c = argv[i] + 1; *c != '\0'; ++c) {
+			if (*c == 'X' && plus) {
+				load_now = true;
+			} else if (std::strchr("UzktTdw", *c) == nullptr) {
+				report("autoload: bad option: %c%c", argv[i][0], *c);
+				return 1;
+			}
+		}
+	}
+	int status = 0;
+	for (; argv[i] != nullptr; ++i) {
+		const std::string_view operand{argv[i]};
+		const size_t slash = operand.rfind('/');
+		const std::string_view name =
+			slash == std::string_view::npos ? operand : operand.substr(slash + 1);
+		if (!plain_function_name(name)) {
+			report("autoload: %s: bad function name", argv[i]);
+			status = 1;
+			continue;
+		}
+		if (!load_now) {
+			if (_state.has_function(name))
+				continue;
+			std::string stub;
+			stub.append(name);
+			stub.append("() { autoload +X ");
+			stub.append(operand[0] == '/' ? operand : name);
+			stub.append(" && ");
+			stub.append(name);
+			stub.append(" \"$@\"; }");
+			if (run_source(stub) != 0)
+				status = 1;
+			continue;
+		}
+		// The candidate files: the operand itself when absolute, or `dir/name`
+		// for each directory of $fpath, first match wins.
+		std::vector<std::string> dirs;
+		if (operand[0] == '/') {
+			dirs.emplace_back(operand.substr(0, slash == 0 ? 1 : slash));
+		} else if (parameter_value fpath; _state.lookup_value("fpath", fpath) && fpath.is_array) {
+			for (uint32_t k = 0; k < fpath.elements.count; ++k)
+				dirs.emplace_back(fpath.elements[k]);
+		} else if (std::string_view list; _state.lookup("FPATH", list)) {
+			size_t at = 0;
+			while (at <= list.size()) {
+				const size_t colon = list.find(':', at);
+				dirs.emplace_back(list.substr(at, colon == std::string_view::npos ? list.npos
+				                                                                  : colon - at));
+				if (colon == std::string_view::npos)
+					break;
+				at = colon + 1;
+			}
+		}
+		int loaded = -1;
+		for (const std::string& dir : dirs) {
+			std::string file = dir.empty() ? std::string{"."} : dir;
+			file += '/';
+			file.append(name);
+			struct stat info{};
+			if (::stat(file.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
+				continue;
+			loaded = load_function(name, file);
+			break;
+		}
+		if (loaded < 0) {
+			report("autoload: %.*s: function definition file not found",
+			       static_cast<int>(name.size()), name.data());
+			status = 1;
+		} else if (loaded != 0) {
+			status = loaded;
+		}
+	}
+	return status;
+}
+
 // Parses and runs source in THIS environment. `eval` and `.` both need it, and
 // both must see the shell's own state rather than a copy - which is what makes
 // `. ./config` able to set variables the caller then reads.
@@ -4064,6 +4237,8 @@ bool tree_walking_executor::try_run_executor_builtin(
 				return static_cast<tree_walking_executor*>(self)->run_eval_builtin(source);
 			},
 			this);
+	} else if (which == executor_builtin::autoload) {
+		status = run_autoload(argv.data());
 	} else if (which == executor_builtin::fc) {
 		// `fc -s` and `fc -e` run what they found as `eval` runs its operands.
 		status = run_fc(

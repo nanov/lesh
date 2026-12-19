@@ -337,6 +337,10 @@ private:
 	// `eval`'s operand: run_source under zsh's `(eval)` name for a diagnostic.
 	// Out of line so the builtin dispatch that calls it carries no guard.
 	[[gnu::noinline]] int run_eval_builtin(std::string_view source);
+	// `autoload` (#347).
+	int run_autoload(char** argv);
+	// `autoload +X`: `name`'s definition read from `file` and installed.
+	int load_function(std::string_view name, const std::string& file);
 	// `exec`. Returns only when there is no command to become, or the exec failed;
 	// on success this process IS the command. See the definition for why it is not
 	// a builtins.cpp builtin.
