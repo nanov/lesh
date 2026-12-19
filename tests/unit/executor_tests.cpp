@@ -647,6 +647,56 @@ TEST_F(ExecutorTest, ClosingStdoutMakesABuiltinThatWritesFail) {
 		<< "the shell's own fd 1 was not put back";
 }
 
+// ISSUE #324. A builtin the registry calls silent, run with no redirection of its
+// own, is no longer flushed around, and neither is a function call or a brace
+// group without one. What that leans on: every builtin that writes is flushed
+// after itself, so stdout's buffer is empty whenever a silent one runs, and its
+// diagnostic - on unbuffered stderr - still lands after the output before it.
+// Each case sends both streams to ONE file, which is where an order inversion
+// would show.
+TEST_F(ExecutorTest, ASilentBuiltinsDiagnosticKeepsItsPlaceAmongWrittenOutput) {
+	const std::string path = scratch.file("silent_order.txt");
+	const auto file = [&] {
+		std::ifstream in{path};
+		return std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+	};
+	const auto order = [&](std::string_view text) {
+		const size_t a = text.find("a\n"), b = text.find("b\n"), c = text.find("c\n");
+		const size_t bracket = text.find("missing ]"), number = text.find("test:");
+		return a < bracket && bracket < b && b < number && number < c &&
+		       c != std::string_view::npos;
+	};
+
+	// The group carries the redirection; the commands inside carry none.
+	run("{ echo a; [ 1; printf 'b\\n'; test 1 -eq x; echo c; } >" + path + " 2>&1");
+	EXPECT_TRUE(order(file())) << file();
+
+	// A function call with no redirection, inside one that has it.
+	run("f() { echo a; [ 1; echo b; test 1 -eq x; echo c; }; { f; } >" + path + " 2>&1");
+	EXPECT_TRUE(order(file())) << file();
+
+	// The call itself redirected, and a nested group without one.
+	run("g() { echo a; { [ 1; }; echo b; { test 1 -eq x; }; echo c; }; g >" + path + " 2>&1");
+	EXPECT_TRUE(order(file())) << file();
+	std::remove(path.c_str());
+}
+
+TEST_F(ExecutorTest, ASilentBuiltinWithARedirectionStillTakesTheFullPath) {
+	// `: >file` must still create the file, and a silent builtin on a closed
+	// stdout is not an error: it wrote nothing to fail.
+	const std::string path = scratch.file("silent_redirect.txt");
+	std::remove(path.c_str());
+	EXPECT_EQ(run(": >" + path), 0);
+	EXPECT_TRUE(std::ifstream{path}.good());
+	std::remove(path.c_str());
+	EXPECT_EQ(run(": >&-"), 0);
+	EXPECT_EQ(run("true >&-; false >&-"), 1);
+	// A write failure is still this builtin's own, never one a silent builtin in
+	// between could have inherited or swallowed.
+	EXPECT_EQ(run("echo x >&-; :; echo y >&-"), 1);
+	EXPECT_EQ(run("echo x >&-; :"), 0);
+}
+
 TEST_F(ExecutorTest, ACommandThatIsOnlyRedirectionsStillPerformsThem) {
 	// POSIX 2.9.1: no command name does not mean no redirections. lesh dropped
 	// them entirely, so `>file` never created the file and `<missing` never failed.

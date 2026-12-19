@@ -294,6 +294,25 @@ int search_and_exec(char** argv, char** env, std::string_view path_value,
 	return search_and_run(exec, argv, path_value, self_path, remembered);
 }
 
+// THE TWO STREAMS A COMMAND RUN IN THIS PROCESS CAN WRITE, flushed before its
+// redirections are applied and again before they are put back (#324).
+//
+// Not `fflush(NULL)`. On macOS that walks every FILE the process has, taking
+// each one's lock, ~1k instructions a call - four calls an iteration of a loop
+// that does nothing. And it reached no stream these call sites need: a builtin
+// writes through stdout and stderr only - there is no `print -u`, and the FILEs
+// the shell opens itself (`.`'s script, the file `fc` edited) are read-only. stdout
+// first, then stderr, which is the order `fflush(NULL)` walked them in.
+//
+// THE FORK SITES KEEP `fflush(NULL)`, deliberately. A FILE the shell never
+// names - a file Lua opened with `io.open` - is copied into a child with its
+// unwritten bytes, and the child's own `fflush(NULL)` before `_exit` writes them
+// a second time unless the parent emptied them first.
+void flush_command_streams() {
+	std::fflush(stdout);
+	std::fflush(stderr);
+}
+
 // How a command that could not be run is reported - by the forked child whose
 // exec failed, or by the shell whose `posix_spawn` did (#290). One function so
 // the two lanes give the same words and the same status.
@@ -1458,8 +1477,14 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 			// A brace group may carry redirections when it was produced by
 			// attach_trailing_redirects for `if ...; fi > file`. Applying them here
 			// covers both the written `{ ...; } > file` and the synthesised case.
+			//
+			// WITHOUT ONE THERE IS NOTHING TO FLUSH FOR (#324): the flushes keep
+			// bytes on the fd they were written for, and no fd changes here. Every
+			// command inside flushes what it wrote itself.
+			if (!has_redirections(t, n))
+				return run_node(t, t.child_of(t[n], 0));
 			arena_array<saved_fd> saved{_pool, 4};
-			std::fflush(nullptr);
+			flush_command_streams();
 			if (!apply_redirections(t, n, &saved)) {
 				restore_fds(saved);
 				// POSIX: a redirection error on a COMPOUND command does not exit a
@@ -1471,7 +1496,7 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 			// the redirection. Calling run_compound_list directly iterated a for
 			// loop's WORDS as if they were commands.
 			const int status = run_node(t, t.child_of(t[n], 0));
-			std::fflush(nullptr);
+			flush_command_streams();
 			restore_fds(saved);
 			return status;
 		}
@@ -3534,7 +3559,7 @@ int tree_walking_executor::run_exec(const tree& t, node_index n,
 	// Flush BEFORE redirecting. A builtin writes through stdio, so bytes queued
 	// earlier still sit in the FILE* buffer and would otherwise land in the file
 	// `exec` has just opened - the same trap the builtin path documents.
-	std::fflush(nullptr);
+	flush_command_streams();
 	// nullptr for `restore`: exec's redirections OUTLIVE the command, whether or
 	// not a command follows. That is the whole difference from every other
 	// builtin, all of which save and put their fds back.
@@ -3905,7 +3930,7 @@ bool tree_walking_executor::try_run_executor_builtin(
 	// restored after all.
 	const bool special = classify_builtin(_state, name) == builtin_kind::special;
 	arena_array<saved_fd> saved{_pool, 4};
-	std::fflush(nullptr);
+	flush_command_streams();
 	const bool ok = apply_redirections(t, n, &saved);
 	std::vector<saved_variable> restore_vars;
 	bool refused = false;
@@ -3985,7 +4010,7 @@ bool tree_walking_executor::try_run_executor_builtin(
 	} else {
 		status = run_wait(argv.data());
 	}
-	std::fflush(nullptr);
+	flush_command_streams();
 	restore_fds(saved);
 	restore_prefix(restore_vars);
 	if (refused)
@@ -4198,7 +4223,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			shell_state::report_readonly({}, a.substr(0, eq));
 		// Before restore_fds, or the message sits in the FILE* buffer and is flushed
 		// after the fds are back - onto the terminal, which is the leak this fixes.
-		std::fflush(nullptr);
+		flush_command_streams();
 		restore_fds(saved);
 		// zsh applies an EXTERNAL command's prefix in the child it forked, so
 		// the refusal fails that command, status 1, and nothing is abandoned:
@@ -4255,7 +4280,12 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	    _state.has_function(argv[0])) {
 		arena_array<saved_fd> saved{_pool, 4};
 		int status = 0;
-		std::fflush(nullptr);
+		// Flushed only around a call that moves an fd (#324): the body's own
+		// commands flush what they write, so without a redirection the bytes are
+		// already where they belong.
+		const bool redirected = has_redirections(t, n);
+		if (redirected)
+			flush_command_streams();
 		const bool ok = apply_redirections(t, n, &saved);
 		// POSIX: an assignment prefixing a FUNCTION call affects the current
 		// environment for the duration of the call, and whether it persists
@@ -4275,7 +4305,8 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		if (ok && !refused)
 			ran = try_run_function(t, argv, status);
 		restore_prefix(restore_vars);
-		std::fflush(nullptr);
+		if (redirected)
+			flush_command_streams();
 		restore_fds(saved);
 		if (!ok)
 			return kRedirectionError;
@@ -4308,10 +4339,19 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// the second, the builtin's own output is flushed after the fds are put
 		// back and appears on the terminal instead of in the file. The redirection
 		// was correct all along; the buffering was not.
-		std::fflush(nullptr);
-		// Cleared so the check after the call reports THIS builtin's write failure
-		// and not one inherited from something earlier.
-		std::clearerr(stdout);
+		//
+		// NONE OF IT for a builtin the registry calls silent, run with no
+		// redirection (#324): no fd moves, and it puts nothing in stdout's buffer
+		// for the flush to place or the error check to find. `:`, `[`, `return`
+		// and `break` are most of a tight loop's commands, and this was ~18% of it.
+		const bool stdio = builtin_output_of(argv[0]) == builtin_output::writes ||
+		                   has_redirections(t, n);
+		if (stdio) {
+			flush_command_streams();
+			// Cleared so the check after the call reports THIS builtin's write
+			// failure and not one inherited from something earlier.
+			std::clearerr(stdout);
+		}
 		const bool ok = apply_redirections(t, n, &saved);
 		builtin_result result{};
 		// POSIX: assignments preceding a SPECIAL builtin persist afterwards; before a
@@ -4359,9 +4399,11 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			    classify_builtin(_state, argv[0]) == builtin_kind::special)
 				_exit_requested = true;
 		}
-		std::fflush(nullptr);
-		if (ok && drop_unwritable_output(argv[0]))
-			result.status = 1;
+		if (stdio) {
+			flush_command_streams();
+			if (ok && drop_unwritable_output(argv[0]))
+				result.status = 1;
+		}
 		restore_fds(saved);
 		restore_prefix(restore_vars);
 		if (refused)

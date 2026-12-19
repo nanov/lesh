@@ -3718,6 +3718,11 @@ builtin_report builtin_report_of(std::string_view name) noexcept {
 	return core != nullptr ? core->report : builtin_report::name;
 }
 
+builtin_output builtin_output_of(std::string_view name) noexcept {
+	const builtin_descriptor* core = find_core(name);
+	return core != nullptr ? core->output : builtin_output::writes;
+}
+
 namespace {
 
 // What one leshnici invocation noted - see note_broken_pipe. Plain statics: a
