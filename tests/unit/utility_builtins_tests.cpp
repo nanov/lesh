@@ -10,6 +10,7 @@
 // lesh follows dash, zsh or POSIX instead, the case says so and names what bash
 // prints.
 
+#include "runtime/command_hash.h"
 #include "temp_path.h"
 
 #include <gtest/gtest.h>
@@ -343,6 +344,46 @@ TEST_F(UtilityHash, ARelativePathElementIsNeverRemembered) {
 	tool(scratch.file("bin"), "tool", "relative");
 	const outcome r = run("PATH=\"bin:$PATH\"; tool; hash");
 	EXPECT_EQ(r.out, "relative\nhash: hash table empty\n");
+}
+
+// The table keeps the order names were remembered in (#350 stage 4); the
+// listing sorts, as it did when the table was a node map in hash order.
+TEST_F(UtilityHash, TheListingIsSortedByName) {
+	const outcome r = run("hash -p /x/zz zz; hash -p /x/aa aa; hash -p /x/mm mm; hash -l; hash");
+	EXPECT_EQ(r.out, "hash -p /x/aa aa\nhash -p /x/mm mm\nhash -p /x/zz zz\n"
+	                 "hits\tcommand\n   0\t/x/aa\n   0\t/x/mm\n   0\t/x/zz\n");
+}
+
+// `hash -r NAME`: the table is emptied, every pathname with it, and the same
+// call then searches for NAME and remembers it afresh.
+TEST_F(UtilityHash, DashRWithANameEmptiesThenRemembersIt) {
+	const outcome r = run("p=$(command -v sed); cat </dev/null; hash -r sed; "
+	                      "hash | sed 1d | cut -f2 | { read -r one; [ \"$one\" = \"$p\" ] && echo sed; }; "
+	                      "hash -t cat; echo $?");
+	EXPECT_EQ(r.out, "sed\n1\n");
+}
+
+// What the executor and the forked child read: the pathname `find` returns
+// stays where it is while other names are remembered, and goes with `hash -r`.
+TEST(HashTable, ARememberedPathnameStaysPutWhileTheTableGrows) {
+	lesh::runtime::command_hash table;
+	table.assign("first", "/somewhere/first", "/p");
+	const char* const before = table.find("first", "/p");
+	ASSERT_NE(before, nullptr);
+	for (int i = 0; i < 500; ++i) {
+		const std::string name = "n" + std::to_string(i);
+		table.assign(name, "/somewhere/" + name, "/p");
+	}
+	EXPECT_EQ(table.find("first", "/p"), before);
+	EXPECT_STREQ(before, "/somewhere/first");
+	EXPECT_STREQ(table.find("n499", "/p"), "/somewhere/n499");
+	table.assign("first", "/x", "/p");
+	EXPECT_EQ(table.find("first", "/p"), before) << "a shorter reassignment reuses the block";
+	EXPECT_STREQ(before, "/x");
+	table.clear();
+	EXPECT_EQ(table.find("first", "/p"), nullptr);
+	EXPECT_TRUE(table.empty("/p"));
+	EXPECT_EQ(table.find("n0", "/other"), nullptr) << "another $PATH misses";
 }
 
 // --- fc, non-interactive --------------------------------------------------

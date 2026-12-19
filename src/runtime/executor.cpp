@@ -3373,8 +3373,7 @@ tree_walking_executor::plan_exec(const char* name,
 		return plan;
 	if (!_state.lookup("PATH", plan.path))
 		plan.path = "/usr/bin:/bin";
-	if (const std::string* remembered = _state.commands().find(name, plan.path))
-		plan.remembered = remembered->c_str();
+	plan.remembered = _state.commands().find(name, plan.path);
 	return plan;
 }
 
@@ -4982,8 +4981,10 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 	// written `command f` where f is only a function is an external command that
 	// will not be found - which is what dash reports for it.
 	const builtin_lookup builtin = find_builtin(_state, argv[0]);
-	const bool in_process = (!cmd.present && _state.has_function(argv[0])) ||
-	                        builtin.kind != builtin_kind::none;
+	// Looked up ONCE and carried to the call, as run_simple_command does.
+	const shell_state::function_definition* const function =
+		cmd.present ? nullptr : _state.lookup_function(argv[0]);
+	const bool in_process = function != nullptr || builtin.kind != builtin_kind::none;
 	if (in_process) {
 		// The executor's own builtins are dispatched here rather than through
 		// try_run_builtin, which has no entry for any of them: `exec echo foo | cat`
@@ -5015,7 +5016,10 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 		std::vector<saved_variable> restore_vars;
 		if (!apply_prefix(assignments, /*persist=*/true, restore_vars))
 			return assignment_error();
-		if (cmd.present || !try_run_function(t, argv, status)) {
+		// Still good when nothing ran since the lookup: a redirection or a prefix
+		// can run a `$( )` that redefines the function, as in run_simple_command.
+		const bool nothing_ran = !has_redirections(t, stage) && assignments.empty();
+		if (cmd.present || !try_run_function(t, argv, status, nothing_ran ? function : nullptr)) {
 			builtin_result r{};
 			// The discard is safe HERE and nowhere by default, so the invariant is
 			// written down rather than left to be re-derived: this branch is reached

@@ -31,17 +31,23 @@
 // through one is right only until the next `cd`; the child searches as it
 // always did. bash remembers them and gets `cd` wrong.
 //
-// ADR-0007: standard containers only.
+// AN ENTRY STAYS WHERE IT IS (#350 stage 4). The table is a tl::name_table, so
+// the pathname `find` or `remember` hands back is good until that NAME is
+// forgotten or reassigned, or the table is emptied - `hash -r`, or a `$PATH`
+// change noticed by the next call that takes `path_value`. Remembering other
+// names, however many, moves nothing. No caller holds one across a command:
+// the executor reads it into the exec plan and execs before anything else
+// runs, and the builtins print it at once.
 
-#include "substrate/traits.h"
+#include "leshtl/heap.h"
+#include "leshtl/name_table.h"
 
+#include <climits>
 #include <cstdint>
-#include <functional>
-#include <string>
+#include <cstring>
+#include <new>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
-#include <vector>
 
 namespace lesh::runtime {
 
@@ -51,25 +57,78 @@ namespace lesh::runtime {
 [[nodiscard]] bool is_executable_file(const char* path) noexcept;
 
 // Every executable `$PATH` match for `name`, in search order, as `dir/name`
-// (an empty element is `.`). `fn` answers false to stop.
-void for_each_on_path(std::string_view name, std::string_view path_value,
-                      const std::function<bool(const std::string&)>& fn);
-
-// The first one, or false.
-[[nodiscard]] bool find_on_path(std::string_view name, std::string_view path_value,
-                                std::string& out);
+// (an empty element is `.`), NUL-terminated. `fn(const char*)` answers false to
+// stop. A candidate longer than PATH_MAX is skipped: `access` and `execve`
+// would refuse it with ENAMETOOLONG.
+template <typename Fn>
+void for_each_on_path(std::string_view name, std::string_view path_value, Fn&& fn) {
+	char candidate[PATH_MAX];
+	std::size_t at = 0;
+	while (at <= path_value.size()) {
+		const std::size_t colon = path_value.find(':', at);
+		std::string_view dir = path_value.substr(
+			at, colon == std::string_view::npos ? std::string_view::npos : colon - at);
+		if (dir.empty())
+			dir = ".";
+		if (dir.size() + 1 + name.size() < sizeof candidate) {
+			std::memcpy(candidate, dir.data(), dir.size());
+			candidate[dir.size()] = '/';
+			std::memcpy(candidate + dir.size() + 1, name.data(), name.size());
+			candidate[dir.size() + 1 + name.size()] = '\0';
+			if (is_executable_file(candidate) && !fn(static_cast<const char*>(candidate)))
+				return;
+		}
+		if (colon == std::string_view::npos)
+			return;
+		at = colon + 1;
+	}
+}
 
 class command_hash {
 public:
+	// Bytes the table owns, NUL-terminated: a remembered pathname, and the
+	// `$PATH` the table was filled under. An assignment reuses the block when
+	// the new text fits.
+	class owned_text {
+	public:
+		owned_text() noexcept = default;
+		owned_text(const owned_text&) = delete;
+		owned_text& operator=(const owned_text&) = delete;
+		~owned_text() { tl::free(_data); }
+
+		void assign(std::string_view text) {
+			if (text.size() + 1 > _capacity) {
+				char* const fresh = static_cast<char*>(tl::alloc(text.size() + 1));
+				if (fresh == nullptr)
+					throw std::bad_alloc{};
+				tl::free(_data);
+				_data = fresh;
+				_capacity = static_cast<std::uint32_t>(text.size() + 1);
+			}
+			if (!text.empty())
+				std::memcpy(_data, text.data(), text.size());
+			_data[text.size()] = '\0';
+			_size = static_cast<std::uint32_t>(text.size());
+		}
+
+		[[nodiscard]] const char* c_str() const noexcept { return _data == nullptr ? "" : _data; }
+		[[nodiscard]] std::string_view view() const noexcept { return {c_str(), _size}; }
+
+	private:
+		char* _data = nullptr;
+		std::uint32_t _size = 0;
+		std::uint32_t _capacity = 0;
+	};
+
 	struct entry {
-		std::string path;
+		owned_text path;
 		std::uint32_t hits = 0;
 	};
 
 	// The pathname remembered for `name` under `path_value`, or null. Const and
 	// allocation-free: the forked child asks this one.
-	[[nodiscard]] const std::string* find(std::string_view name,
-	                                      std::string_view path_value) const noexcept;
+	[[nodiscard]] const char* find(std::string_view name,
+	                               std::string_view path_value) const noexcept;
 
 	// Looks `name` up, searching `$PATH` on a miss and remembering what it
 	// finds. `hit` counts a use, which is what `hash`'s listing reports; `hash
@@ -83,25 +142,27 @@ public:
 	// `hash -d NAME`. False when it was not there.
 	bool forget(std::string_view name, std::string_view path_value);
 
-	// `hash -r`.
+	// `hash -r`. Every entry's pathname is freed with it.
 	void clear() noexcept { _entries.clear(); }
 
-	// Every entry, sorted by name, for the listings. Rebinds first, so a stale
-	// table lists as empty.
-	void sorted(std::string_view path_value,
-	            std::vector<std::pair<std::string_view, const entry*>>& out);
+	// `visit(name, entry)` for every entry, in the order they were remembered:
+	// a listing sorts. Rebinds first, so a stale table visits nothing.
+	template <typename Visit>
+	void for_each(std::string_view path_value, Visit&& visit) {
+		rebind(path_value);
+		_entries.for_each(std::forward<Visit>(visit));
+	}
 
 	[[nodiscard]] bool empty(std::string_view path_value) const noexcept {
-		return _entries.empty() || path_value != _path;
+		return _entries.empty() || path_value != _path.view();
 	}
 
 private:
 	// Empties the table when `path_value` is not the `$PATH` it was filled under.
 	void rebind(std::string_view path_value);
 
-	std::string _path;
-	std::unordered_map<std::string, entry, lesh::transparent_string_hash, std::equal_to<>>
-		_entries;
+	owned_text _path;
+	tl::name_table<entry> _entries;
 };
 
 } // namespace lesh::runtime

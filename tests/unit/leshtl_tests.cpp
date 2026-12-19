@@ -494,6 +494,9 @@ constexpr std::string_view kMigrated[] = {
 	"src/runtime/arithmetic.cpp",
 	"src/runtime/arithmetic.h",
 	"src/runtime/builtin_print.cpp",
+	// Clean on 2026-12-19, #350 stage 4.
+	"src/runtime/command_hash.cpp",
+	"src/runtime/command_hash.h",
 	"src/runtime/cooperation.cpp",
 	"src/runtime/cooperation.h",
 	"src/runtime/diagnostic.h",
