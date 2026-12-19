@@ -277,6 +277,21 @@ TEST_F(Emulate, DashLIsLocalToTheFunction) {
 	EXPECT_TRUE(on(state, "shwordsplit"));
 }
 
+TEST_F(Emulate, AnySwitchIntoBashSetsBanghistAndBashrematch) {
+	state.install_emulation({emulation::sh, true});
+	EXPECT_FALSE(on(state, "banghist"));
+	EXPECT_FALSE(on(state, "bashrematch"));
+	state.install_emulation({emulation::bash, false});  // plain, not -R (#346)
+	EXPECT_TRUE(on(state, "banghist"));
+	EXPECT_TRUE(on(state, "bashrematch"));
+	state.install_emulation({emulation::sh, false});  // zsh's rule: left alone
+	EXPECT_TRUE(on(state, "banghist"));
+	EXPECT_TRUE(on(state, "bashrematch"));
+	EXPECT_EQ(capture("emulate -R sh; emulate bash -c '[[ ab =~ (a)b ]]; echo \"${BASH_REMATCH[@]}\"'; "
+	                  "[[ -o bashrematch ]]; echo $?"),
+	          "ab a\n1\n");
+}
+
 TEST_F(Emulate, DashCPutsEverythingBack) {
 	EXPECT_EQ(capture("emulate -R sh -o cbases -c 'emulate; set -o noglob'; emulate"), "sh\nlesh\n");
 	EXPECT_FALSE(state.opts().no_glob);

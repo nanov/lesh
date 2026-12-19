@@ -2132,12 +2132,17 @@ void shell_state::set_zsh_option(size_t row, bool on) noexcept {
 // zsh's installemulation: every row the emulation covers takes its value in
 // that emulation, the OPT_EMULATE rows for `emulate X`, every settable one for
 // `emulate -R X`. lesh's own rows (zsh_opt::kLeshTable) are rows like any
-// other, and so are its two presets.
+// other, and so are its two presets. Switching INTO lesh's bash preset also
+// writes `banghist` and `bashrematch` though neither is OPT_EMULATE (#346):
+// the preset is lesh's, not zsh's bash = sh.
 void shell_state::install_emulation(emulation_mode mode) {
 	note_option_write();
+	static const auto banghist = static_cast<size_t>(zsh_opt::row("banghist"));
+	static const auto bashrematch = static_cast<size_t>(zsh_opt::row("bashrematch"));
 	for (size_t row = 0; row < zsh_opt::kRowCount; ++row) {
 		const zsh_option& o = zsh_opt::at(row);
-		if (o.emulated(mode.fully))
+		const bool bash_pair = mode.shell == emulation::bash && (row == banghist || row == bashrematch);
+		if (bash_pair || o.emulated(mode.fully))
 			set_zsh_option(row, o.on_in(mode.shell));
 	}
 	_emulation = mode;
