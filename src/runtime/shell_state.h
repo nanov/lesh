@@ -981,6 +981,8 @@ public:
 		uint8_t g = 0;
 		if (!_options.on(zsh_opt::opt::ignorebraces) && !_options.on(zsh_opt::opt::ignoreclosebraces))
 			g |= close_brace_ends_command;
+		if (!_options.on(zsh_opt::opt::shglob))
+			g |= groups_in_words;
 		return g;
 	}
 	[[nodiscard]] bool lookup_global_alias(std::string_view name,

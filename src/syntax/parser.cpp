@@ -171,6 +171,8 @@ public:
 		_global_aliases = aliases != nullptr && aliases->has_global_aliases();
 		const uint8_t grammar = aliases != nullptr ? aliases->grammar_options() : 0;
 		_close_braces = (grammar & alias_source::close_brace_ends_command) != 0;
+		_word_groups = (grammar & alias_source::groups_in_words) != 0;
+		_lexer.allow_word_groups(_word_groups);
 		fill();
 	}
 
@@ -235,8 +237,8 @@ public:
 			// every offset the lexer reports is still its true position in the text
 			// the user typed. That is the whole reason the lexer takes (source,
 			// position) and owns neither (#9).
-			_lexer = lexer(_tree.source().substr(0, entry.interior.end()),
-			               entry.interior.offset);
+			_lexer = word_lexer(_tree.source().substr(0, entry.interior.end()));
+			_lexer.seek(entry.interior.offset);
 			_index = 0;
 			fill();
 			const uint32_t node_begin = static_cast<uint32_t>(_tree.node_count());
@@ -1617,6 +1619,7 @@ private:
 	// input's lexer was told (#347).
 	[[nodiscard]] lexer word_lexer(std::string_view text) const noexcept {
 		lexer l{text};
+		l.allow_word_groups(_word_groups);
 		return l;
 	}
 
@@ -2033,7 +2036,7 @@ private:
 			const bool trailing_blank =
 				!value.empty() && (value.back() == ' ' || value.back() == '\t');
 			_alias_stack.push_back(
-				{lexer{value}, value,
+				{word_lexer(value), value,
 				 _tree.add_text_region(value, spelled, invoked_at), trailing_blank});
 			_alias_depth = _alias_stack.size();
 			fill();
@@ -2351,6 +2354,9 @@ private:
 	// A sole `}` ends the simple command it stands in (#347). See
 	// alias_source::close_brace_ends_command.
 	bool _close_braces = false;
+	// `(` inside a word opens a group of it (#347). Every lexer the parse makes
+	// - the input's and each alias body's - is told.
+	bool _word_groups = false;
 	// The word about to be drawn stands where the grammar accepts NO reserved word,
 	// so the alias table applies to it even if it spells one. POSIX 2.4 recognises a
 	// reserved word only where one can appear, and the `for` NAME is the position

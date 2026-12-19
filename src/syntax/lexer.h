@@ -123,6 +123,16 @@ public:
 	// restartable at ANY offset (#9) is what makes this a one-liner rather than a
 	// second input path.
 	constexpr void seek(uint32_t position) noexcept { _position = position; }
+
+	// zsh's parenthesised group INSIDE a command word (#347): `*(N)`,
+	// `*~(.)#`, `a(b|c)`. With it on, a `(` met after a word has begun takes
+	// the group to its matching `)` into the word, unless the word is an
+	// assignment's head (`x=(a b)` is an array) or the group is empty (`f()`
+	// is a definition). A group holding a blank, a quote or an operator is not
+	// taken, so those still lex as before. Off, `(` always ends the word, as
+	// POSIX and shglob have it. The parser turns it on from the shell's
+	// grammar options; this lexer only delimits - nothing matches a group yet.
+	constexpr void allow_word_groups(bool on) noexcept { _word_groups = on; }
 	[[nodiscard]] constexpr std::string_view source() const noexcept { return _source; }
 
 	// The bytes a token spans. Borrowed from the source, never copied.
@@ -133,6 +143,7 @@ public:
 private:
 	std::string_view _source;
 	uint32_t _position = 0;
+	bool _word_groups = false;
 	bool _incomplete = false;
 	// The last scan gave up for DEPTH rather than running out of input. Set by
 	// the const scan, read by whoever finishes the token, cleared by next(): the

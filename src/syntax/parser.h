@@ -47,6 +47,9 @@ public:
 		// wherever it stands, so `{ echo x }` needs no `;`: neither ignorebraces
 		// nor ignoreclosebraces set.
 		close_brace_ends_command = 1u << 0,
+		// zsh's parenthesised group INSIDE a word, `*(N)` and `*~(.)#`: not
+		// shglob. See lexer::allow_word_groups.
+		groups_in_words = 1u << 1,
 	};
 	[[nodiscard]] virtual uint8_t grammar_options() const noexcept { return 0; }
 };

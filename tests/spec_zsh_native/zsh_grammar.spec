@@ -47,3 +47,11 @@ echo "}" \} '}'
 
 --- after != too
 part=7; [[ $part != <-> ]] || echo number
+
+# --- a group inside a word ----------------------------------------------------------
+
+--- a word with a group parses
+r() { print glob.tmp/**/*~(.)# ; }; echo parsed
+
+--- an array assignment and a definition are not groups
+a=(x y); echo $a[2]; a+=(z); echo $#a; f(){ echo def; }; f

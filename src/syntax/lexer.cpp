@@ -1218,6 +1218,28 @@ token lexer::lex_word(lex_mode mode) noexcept {
 			continue;
 		}
 
+		// zsh's group inside a word (#347); see allow_word_groups.
+		if (c == '(' && _word_groups && mode == lex_mode::command && _position > start &&
+		    _source[_position - 1] != '=') [[unlikely]] {
+			int depth = 1;
+			uint32_t p = _position + 1;
+			for (; p < _source.size() && depth > 0; ++p) {
+				const char g = _source[p];
+				if (g == '(')
+					++depth;
+				else if (g == ')')
+					--depth;
+				else if (g == ' ' || g == '\t' || g == '\n' || g == ';' || g == '&' || g == '<' ||
+				         g == '>' || g == '\'' || g == '"' || g == '`' || g == '\\' || g == '$')
+					break;
+			}
+			if (depth == 0 && p > _position + 2) {
+				literal = false;
+				_position = p;
+				continue;
+			}
+		}
+
 		if (operators_terminate && is_word_terminator(c))
 			break;
 
