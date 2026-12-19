@@ -267,14 +267,17 @@ struct token_under_cursor {
 // on `if [ -f x ]; then gre` is that there is no tree yet.
 [[nodiscard]] token_under_cursor classify_token(std::string_view buffer, std::size_t cursor);
 
-// True when `text` contains a byte the shell would not read back literally.
+// True when `text` contains a byte the shell would not read back literally, or
+// a control byte.
 [[nodiscard]] bool needs_quoting(std::string_view text) noexcept;
 
-// `text` with every such byte backslash-escaped, appended to `into`.
+// `text` with every such byte backslash-escaped and every run of control bytes
+// in `$'...'` (zsh's spelling, #267), appended to `into`.
 void quote_into(std::string_view text, tl::small_string& into);
 
 // The reverse, for matching what the user typed against real names: backslash
-// escapes removed, quotes taken literally-as-delimiters. Appended to `into`.
+// escapes removed, quotes taken literally-as-delimiters, `$'...'` escapes
+// decoded. Appended to `into`.
 void unquote_into(std::string_view text, tl::small_string& into);
 
 } // namespace lesh::ui

@@ -195,26 +195,36 @@ void tidy(tl::vector<candidate>& candidates) {
 
 // `~` and `~/...`, EXPANDED FOR THE LISTING ONLY (spec 6.9).
 //
-// `$HOME` FROM THE ENVIRONMENT, and it is not the door `$VAR` was refused. The
-// difference is what is being asked: expanding `$VAR` means running the
-// expander, which is arbitrary shell evaluation on the keystroke path and the
-// thing #11 made structurally impossible here; reading `$HOME` is one lookup
-// that every shell does for `~` at parse time. The cost of using the process
-// environment rather than the shell's variable is that `HOME=/tmp` typed on the
-// line and not yet run is not honoured - which is the same answer the completer
-// gives for every other unexecuted assignment on the line, and is the honest one
-// for a completer that does not expand.
+// `$HOME` IS THE SHELL'S VARIABLE (#267), and reading it is not the door `$VAR`
+// was refused. The difference is what is being asked: expanding `$VAR` means
+// running the expander, which is arbitrary shell evaluation on the keystroke
+// path and the thing #11 made structurally impossible here; reading `$HOME` is
+// one lookup that every shell does for `~`. It is the variable and not `environ`
+// because the two part company: `export HOME=/x` in the session changes the
+// variable and not the process environment (#218), and the prompt and `cd`
+// already follow the variable. `HOME=/tmp` typed on the line and not yet run is
+// still not honoured - the same answer the completer gives for every other
+// unexecuted assignment on the line.
+//
+// The process environment is the fallback only when the knowledge has no answer:
+// no shell attached, or a knowledge that reads no variables. A shell with HOME
+// unset lands there too, which walks the login home rather than nothing.
 //
 // `~user` IS NOT EXPANDED in v1: it needs `getpwnam`, which is a database lookup
 // with its own failure modes, and no candidate is offered rather than a wrong
 // directory being walked.
-[[nodiscard]] tl::small_string expand_tilde_for_listing(std::string_view directory) {
+[[nodiscard]] tl::small_string expand_tilde_for_listing(const shell_knowledge* knowledge,
+                                                        std::string_view directory) {
 	if (directory.empty() || directory.front() != '~')
 		return tl::small_string{directory};
 	if (directory.size() > 1 && directory[1] != '/')
 		return tl::small_string{};  // `~user/` - unsupported, and no directory to walk
-	const char* home = std::getenv("HOME");
-	if (home == nullptr || home[0] == '\0')
+	std::string_view home;
+	if (knowledge == nullptr || !knowledge->variable(std::string_view{"HOME"}, home)) {
+		const char* from_environment = std::getenv("HOME");
+		home = from_environment == nullptr ? std::string_view{} : std::string_view{from_environment};
+	}
+	if (home.empty())
 		return tl::small_string{};
 	tl::small_string where{home};
 	if (!where.empty() && where.back() == '/')
@@ -229,20 +239,69 @@ void tidy(tl::vector<candidate>& candidates) {
 // Quoting
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// A byte no backslash can carry: C0 controls and DEL. A backslash before a
+// newline is a line continuation, so `a<NL>b` quoted that way reads back as
+// `ab` (#267); the rest would reach the buffer raw and draw as nothing.
+[[nodiscard]] constexpr bool is_control(char c) noexcept {
+	const auto byte = static_cast<unsigned char>(c);
+	return byte < 0x20 || byte == 0x7f;
+}
+
+} // namespace
+
 bool needs_quoting(std::string_view text) noexcept {
 	if (text.empty())
 		return false;
 	if (text.front() == '~' || text.front() == '#')
 		return true;
-	return text.find_first_of(kAlwaysSpecial) != std::string_view::npos;
+	if (text.find_first_of(kAlwaysSpecial) != std::string_view::npos)
+		return true;
+	return std::any_of(text.begin(), text.end(), is_control);
 }
 
 namespace {
 
+// One control byte as a `$'...'` escape: the named C escapes, octal for the rest.
+template <typename Into>
+void escape_control(char c, Into& into) {
+	into.push_back('\\');
+	switch (c) {
+		case '\a': into.push_back('a'); return;
+		case '\b': into.push_back('b'); return;
+		case '\f': into.push_back('f'); return;
+		case '\n': into.push_back('n'); return;
+		case '\r': into.push_back('r'); return;
+		case '\t': into.push_back('t'); return;
+		case '\v': into.push_back('v'); return;
+		default: break;
+	}
+	const auto byte = static_cast<unsigned char>(c);
+	into.push_back(static_cast<char>('0' + ((byte >> 6) & 7)));
+	into.push_back(static_cast<char>('0' + ((byte >> 3) & 7)));
+	into.push_back(static_cast<char>('0' + (byte & 7)));
+}
+
+// BACKSLASHES, AND `$'...'` AROUND A RUN OF CONTROL BYTES (#267). zsh's spelling,
+// measured over a pty: a file `xa<NL>b` completes as `xa$'\n'b`, and `yc<TAB>d e`
+// as `yc$'\t'd\ e` - the quote covers the control bytes and nothing else, so the
+// rest of the name reads the way it always did. bash puts a raw newline inside
+// single quotes instead, which inserts a line break into the edit line; fish's
+// `\n` is fish syntax and means `n` to a POSIX shell.
 template <typename Into>
 void quote_onto(std::string_view text, Into& into) {
 	for (std::size_t at = 0; at < text.size(); ++at) {
 		const char c = text[at];
+		if (is_control(c)) {
+			into.push_back('$');
+			into.push_back('\'');
+			for (; at < text.size() && is_control(text[at]); ++at)
+				escape_control(text[at], into);
+			into.push_back('\'');
+			--at;
+			continue;
+		}
 		const bool special = kAlwaysSpecial.find(c) != std::string_view::npos
 		                     || (at == 0 && (c == '~' || c == '#'));
 		if (special)
@@ -267,10 +326,32 @@ void unquote_into(std::string_view text, tl::small_string& into) {
 	// difference shows only on `"a\b"`, where the shell keeps the backslash and
 	// this drops it - a candidate then fails to match a file literally named
 	// `a\b`, which is a missing completion and never a wrong insertion.
-	enum class inside : std::uint8_t { plain, single_quoted, double_quoted };
+	//
+	// `$'...'` is read back too (#267): it is what `quote_into` writes for a
+	// control byte, and a second Tab on `xa$'\n'` must match `xa<NL>b`.
+	enum class inside : std::uint8_t { plain, single_quoted, double_quoted, dollar_single };
 	inside where = inside::plain;
 	for (std::size_t at = 0; at < text.size(); ++at) {
 		const char c = text[at];
+		if (where == inside::dollar_single) {
+			if (c == '\'') {
+				where = inside::plain;
+			} else if (c == '\\' && at + 1 < text.size()) {
+				// The lexer's own decoder: one escape table, the shell's.
+				const syntax::ansi_c_step step = syntax::decode_ansi_c_escape(text, at);
+				for (std::uint8_t i = 0; i < step.count; ++i)
+					into.push_back(static_cast<char>(step.bytes[i]));
+				at += step.consumed - 1;
+			} else {
+				into.push_back(c);
+			}
+			continue;
+		}
+		if (where == inside::plain && c == '$' && at + 1 < text.size() && text[at + 1] == '\'') {
+			where = inside::dollar_single;
+			++at;
+			continue;
+		}
 		if (where == inside::single_quoted) {
 			if (c == '\'')
 				where = inside::plain;
@@ -374,8 +455,19 @@ token_under_cursor classify_token(std::string_view buffer, std::size_t cursor) {
 
 	// `$name` and `${name`, and ONLY those two: the tail after the last `$` has
 	// to be a name for this to be a variable completion, which rules out `$(`,
-	// `${#`, `$?` and everything else that is not a plain parameter.
-	if (const std::size_t dollar = typed.rfind('$'); dollar != std::string_view::npos) {
+	// `${#`, `$?` and everything else that is not a plain parameter. A `$'` is a
+	// quote and not an expansion - it is what `quote_into` writes for a control
+	// byte (#267) - so it is stepped over.
+	std::size_t dollar = typed.size();
+	while ((dollar = typed.rfind('$', dollar == 0 ? 0 : dollar - 1)) != std::string_view::npos) {
+		if (dollar + 1 >= typed.size() || typed[dollar + 1] != '\'')
+			break;
+		if (dollar == 0) {
+			dollar = std::string_view::npos;
+			break;
+		}
+	}
+	if (dollar != std::string_view::npos) {
 		std::size_t name_at = dollar + 1;
 		if (name_at < typed.size() && typed[name_at] == '{')
 			++name_at;
@@ -549,7 +641,7 @@ void shell_completer::gather_paths(std::string_view directory, std::string_view 
                                    tl::vector<candidate>& out) const {
 	tl::small_string unquoted_directory;
 	unquote_into(directory, unquoted_directory);
-	const tl::small_string where = expand_tilde_for_listing(unquoted_directory);
+	const tl::small_string where = expand_tilde_for_listing(_knowledge, unquoted_directory);
 	if (where.empty() && !unquoted_directory.empty())
 		return;  // `~user/`, or a `$HOME` that is not set: nothing to walk
 	if (_cache != nullptr) {

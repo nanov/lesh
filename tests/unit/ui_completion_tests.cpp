@@ -373,6 +373,58 @@ TEST(UiCompleteQuoting, QuotingIsABackslashPerSpecialByte) {
 	EXPECT_EQ(into, "\\~x");
 }
 
+// #267: a backslash before a newline is a line continuation, so `a\<NL>b` reads
+// back as `ab`. zsh's spelling, measured over a pty: `$'...'` around the run of
+// control bytes and nothing else.
+TEST(UiCompleteQuoting, AControlByteIsQuotedDollarSingleAndTheRestKeepsBackslashes) {
+	EXPECT_TRUE(needs_quoting("a\x01" "b"));
+	EXPECT_TRUE(needs_quoting("a\x7f"));
+	const auto quoted = [](std::string_view text) {
+		lesh::tl::small_string out;
+		quote_into(text, out);
+		return out;
+	};
+	EXPECT_EQ(quoted("xa\nb"), "xa$'\\n'b");
+	EXPECT_EQ(quoted("yc\td e"), "yc$'\\t'd\\ e");
+	EXPECT_EQ(quoted("a\r\n"), "a$'\\r\\n'");          // one quote for the run
+	EXPECT_EQ(quoted("\x1b[0m"), "$'\\033'\\[0m");
+	EXPECT_EQ(quoted("del\x7f"), "del$'\\177'");
+	EXPECT_EQ(quoted("\nx"), "$'\\n'x");
+}
+
+TEST(UiCompleteQuoting, DollarSingleQuotingReadsBackToTheName) {
+	const auto round_trip = [](std::string_view name) {
+		lesh::tl::small_string quoted;
+		quote_into(name, quoted);
+		lesh::tl::small_string out;
+		unquote_into(quoted, out);
+		return out;
+	};
+	for (std::string_view name : {std::string_view{"xa\nb"}, std::string_view{"yc\td e"},
+	                              std::string_view{"\x1b[0m\x7f"}, std::string_view{"\a\b\f\v\x01"}})
+		EXPECT_EQ(round_trip(name), name);
+
+	const auto unquoted = [](std::string_view text) {
+		lesh::tl::small_string out;
+		unquote_into(text, out);
+		return out;
+	};
+	EXPECT_EQ(unquoted("xa$'\\n"), "xa\n");          // unterminated: still typing
+	EXPECT_EQ(unquoted("$'\\x41\\e\\''"), "A\x1b'");
+}
+
+// End to end: the inserted text, run by the shell, names the file.
+TEST(UiCompletePaths, ANameWithANewlineIsInsertedSoTheShellReadsItBack) {
+	complete_fixture fixture;
+	fixture.directories.file("", "xa\nb");
+	const completion_result result = fixture.run("cat x");
+	ASSERT_EQ(result.candidates.size(), 1u);
+	EXPECT_EQ(result.candidates[0].text, "xa$'\\n'b");
+	// A second Tab on what the first inserted still finds the file.
+	const completion_result again = fixture.run("cat xa$'\\n'");
+	EXPECT_EQ(complete_fixture::texts(again), (std::vector<std::string>{"xa$'\\n'b"}));
+}
+
 TEST(UiCompleteQuoting, UnquotingUndoesBackslashesAndBothQuoteForms) {
 	const auto unquoted = [](std::string_view text) {
 		lesh::tl::small_string out;
@@ -569,6 +621,21 @@ TEST(UiCompletePaths, ATildeIsExpandedForTheWalkAndKeptInTheBuffer) {
 	EXPECT_EQ(fixture.directories.visited, (std::vector<std::string>{std::string{home} + "/"}));
 	// The replacement range starts past the `~/`, so the tilde is never rewritten.
 	EXPECT_EQ(result.replace_from, 6u);
+	EXPECT_EQ(complete_fixture::texts(result), (std::vector<std::string>{"Documents"}));
+}
+
+// #267: the SHELL's `HOME`, not `environ` - `export HOME=...` in a session
+// changes the variable and not the process environment (#218).
+TEST(UiCompletePaths, ATildeReadsTheShellsHomeAndNotTheEnvironment) {
+	lesh::runtime::shell_state state;
+	ASSERT_TRUE(state.set("HOME", "/session/home"));
+	const shell_state_knowledge knowledge{state};
+	fake_directories directories;
+	directories.file("/session/home/", "Documents");
+	const shell_completer completer{&knowledge, directories};
+	completion_result result;
+	completer.complete(completion_query{"cat ~/Doc", 9}, result);
+	EXPECT_EQ(directories.visited, (std::vector<std::string>{"/session/home/"}));
 	EXPECT_EQ(complete_fixture::texts(result), (std::vector<std::string>{"Documents"}));
 }
 
