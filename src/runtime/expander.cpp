@@ -14,6 +14,7 @@
 #include "syntax/lexer.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <tuple>
@@ -1314,6 +1315,17 @@ bool plain_integer(std::string_view text, int64_t& out) noexcept {
 	return true;
 }
 
+// Whether arithmetic text holds anything its double-quoted expansion would
+// change. `~` is not on the list, unlike is_plain_text's: inside double quotes
+// it is literal, and in arithmetic it is an operator.
+bool has_arithmetic_expansions(std::string_view text) noexcept {
+	for (const char c : text) {
+		if (c == '$' || c == '`' || c == '\\' || c == '\'' || c == '"')
+			return true;
+	}
+	return false;
+}
+
 } // namespace
 
 expansion_status expander::evaluate_arithmetic(std::string_view text, int64_t& value,
@@ -1321,11 +1333,17 @@ expansion_status expander::evaluate_arithmetic(std::string_view text, int64_t& v
 	// The text is expanded first: `$((x + $y))` is legal, and the evaluator sees
 	// only arithmetic. Double-quoted rules, because the evaluator wants the bytes
 	// the user wrote rather than a shell-quoted version of them.
-	const std::string_view resolved = expand_to_value(
-		text, expand_context{.split = false,
-		                     .fields = false,
-		                     .double_quoted = true,
-		                     .mode = lex_mode::word_interior});
+	//
+	// Text with nothing double-quoted rules would act on - no `$`, backquote,
+	// quote or backslash - expands to itself, so it goes to the evaluator as it
+	// is rather than through a second lex (#325). That is nearly every `$(( ))`:
+	// its names are read as variables by the evaluator, not here.
+	const std::string_view resolved = has_arithmetic_expansions(text)
+		? expand_to_value(text, expand_context{.split = false,
+		                                       .fields = false,
+		                                       .double_quoted = true,
+		                                       .mode = lex_mode::word_interior})
+		: text;
 
 	// A substring operand that EXPANDED to nothing is zero in zsh and bash alike:
 	// `${x:1:$unset}` is empty. `$(( ))` is not an operand, and keeps its refusal.
@@ -2367,13 +2385,12 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					break;
 				}
 				char digits[24];
-				const int n = std::snprintf(digits, sizeof(digits), "%lld",
-				                            static_cast<long long>(value));
+				const char* const end = std::to_chars(digits, digits + sizeof digits, value).ptr;
 				// Split like any other expansion result. Digits look unsplittable
 				// until IFS holds one: fsplit-p.tst's 'field splitting applies to
 				// results of expansions' sets `IFS=' 0'` and requires `$((708))` to
 				// become two fields.
-				const std::string_view text{digits, n > 0 ? static_cast<size_t>(n) : 0};
+				const std::string_view text{digits, static_cast<size_t>(end - digits)};
 				if (ctx.split) append_split(text, out); else append_value(text, ctx);
 			} break;
 

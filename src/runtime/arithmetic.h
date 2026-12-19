@@ -29,6 +29,13 @@ public:
 	// Whether the variable exists at all. get() cannot say - it answers 0 for
 	// "unset" and for "set to 0" alike - and `set -u` has to tell them apart.
 	[[nodiscard]] virtual bool defined(std::string_view name) const = 0;
+	// get() and defined() in one: the value, with `is_set` saying whether the
+	// variable exists. The evaluator asks this once per read; a table that can
+	// answer both from one lookup overrides it (#325).
+	[[nodiscard]] virtual int64_t read_number(std::string_view name, bool& is_set) const {
+		is_set = defined(name);
+		return get(name);
+	}
 };
 
 struct arithmetic_result {

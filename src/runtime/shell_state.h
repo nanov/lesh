@@ -126,7 +126,11 @@ public:
 
 	// --- arithmetic_variables -------------------------------------------------
 
-	[[nodiscard]] int64_t get(std::string_view name) const override;
+	[[nodiscard]] int64_t get(std::string_view name) const override {
+		bool ignored = false;
+		return read_number(name, ignored);
+	}
+	[[nodiscard]] int64_t read_number(std::string_view name, bool& is_set) const override;
 	bool set(std::string_view name, int64_t value) override;
 	[[nodiscard]] bool defined(std::string_view name) const override {
 		std::string_view ignored;

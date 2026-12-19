@@ -624,9 +624,10 @@ std::string shell_state::logical_working_directory() const {
 	return here;
 }
 
-int64_t shell_state::get(std::string_view name) const {
+int64_t shell_state::read_number(std::string_view name, bool& is_set) const {
 	std::string_view text;
-	if (!lookup(name, text))
+	is_set = lookup(name, text);
+	if (!is_set)
 		return 0;  // unset is zero, not an error
 	// THE SECOND PLACE A LITERAL IS BUILT, and it had the same undefined behaviour
 	// arithmetic.cpp's parse_number did (#59): `value * 10 + digit` in an int64_t
@@ -656,7 +657,9 @@ int64_t shell_state::get(std::string_view name) const {
 bool shell_state::set(std::string_view name, int64_t value) {
 	// Arithmetic's port, so the diagnostic is the unprefixed one: dash reports
 	// `x: is read only` for `$((x=1))` exactly as it does for `x=1`.
-	if (!set(name, std::to_string(value))) {
+	char digits[24];
+	const char* const end = std::to_chars(digits, digits + sizeof digits, value).ptr;
+	if (!set(name, std::string_view{digits, static_cast<size_t>(end - digits)})) {
 		report_readonly({}, name);
 		return false;
 	}

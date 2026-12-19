@@ -101,8 +101,125 @@ namespace {
 	return b == -1 ? 0 : a % b;
 }
 
-// Recursive-descent with precedence climbing. The grammar is C's, which POSIX
-// requires, so the levels below are C's precedence table read bottom-up.
+// The binary operators below the ternary, by C's precedence, which POSIX
+// requires. Higher binds tighter. `**` is not here: it sits between the unary
+// operators and `*` and is right associative, so parse_power owns it.
+enum class binary_op : uint8_t {
+	none, logical_or, logical_and, bit_or, bit_xor, bit_and, eq, ne,
+	lt, le, gt, ge, shl, shr, add, sub, mul, div, mod,
+};
+
+struct binary_token {
+	binary_op op;
+	uint8_t precedence;  // 0 for none
+	uint8_t length;
+};
+
+// What the byte at `p` begins as an infix operator, switching on that byte.
+// Each answer is the one the recursive descent this replaced gave, operator by
+// operator: `|=`, `^=`, `&=`, `*=` and `<<=` read as their FIRST operator - an
+// assignment is only one at the start of an assignment, so `1|=2` is `|`
+// followed by a malformed operand - and `**` is not infix at all here.
+[[nodiscard]] inline binary_token classify_binary(const char* p, const char* end) noexcept {
+	if (p == end)
+		return {binary_op::none, 0, 0};
+	const char next = p + 1 < end ? p[1] : '\0';
+	switch (*p) {
+		case '|':
+			return next == '|' ? binary_token{binary_op::logical_or, 1, 2}
+			                   : binary_token{binary_op::bit_or, 3, 1};
+		case '&':
+			return next == '&' ? binary_token{binary_op::logical_and, 2, 2}
+			                   : binary_token{binary_op::bit_and, 5, 1};
+		case '^': return {binary_op::bit_xor, 4, 1};
+		case '=':
+			return next == '=' ? binary_token{binary_op::eq, 6, 2}
+			                   : binary_token{binary_op::none, 0, 0};
+		case '!':
+			return next == '=' ? binary_token{binary_op::ne, 6, 2}
+			                   : binary_token{binary_op::none, 0, 0};
+		case '<':
+			if (next == '<') return {binary_op::shl, 8, 2};
+			if (next == '=') return {binary_op::le, 7, 2};
+			return {binary_op::lt, 7, 1};
+		case '>':
+			if (next == '>') return {binary_op::shr, 8, 2};
+			if (next == '=') return {binary_op::ge, 7, 2};
+			return {binary_op::gt, 7, 1};
+		case '+': return {binary_op::add, 9, 1};
+		case '-': return {binary_op::sub, 9, 1};
+		case '*':
+			return next == '*' ? binary_token{binary_op::none, 0, 0}
+			                   : binary_token{binary_op::mul, 10, 1};
+		case '/': return {binary_op::div, 10, 1};
+		case '%': return {binary_op::mod, 10, 1};
+		default: return {binary_op::none, 0, 0};
+	}
+}
+
+// The assignment operators, `=` and the eleven compound forms, by the bytes
+// after a name - blanks between allowed, as in bash and zsh, though a newline
+// there is not one (it never was). `kind` is the binary operator a compound one
+// applies, or `none` for the plain `=`; `length` 0 is no assignment.
+struct assignment_token {
+	binary_op kind;
+	bool power;
+	uint8_t length;
+};
+
+[[nodiscard]] inline assignment_token classify_assignment(const char* p,
+                                                          const char* end) noexcept {
+	const auto at = [&](size_t i) { return p + i < end ? p[i] : '\0'; };
+	const char c = at(0);
+	const char next = at(1);
+	switch (c) {
+		case '=':
+			return next == '=' ? assignment_token{binary_op::none, false, 0}
+			                   : assignment_token{binary_op::none, false, 1};
+		case '<':
+			return next == '<' && at(2) == '='
+				? assignment_token{binary_op::shl, false, 3}
+				: assignment_token{binary_op::none, false, 0};
+		case '>':
+			return next == '>' && at(2) == '='
+				? assignment_token{binary_op::shr, false, 3}
+				: assignment_token{binary_op::none, false, 0};
+		case '*':
+			if (next == '*' && at(2) == '=') return {binary_op::none, true, 3};
+			return next == '=' ? assignment_token{binary_op::mul, false, 2}
+			                   : assignment_token{binary_op::none, false, 0};
+		default: break;
+	}
+	if (next != '=')
+		return {binary_op::none, false, 0};
+	switch (c) {
+		case '+': return {binary_op::add, false, 2};
+		case '-': return {binary_op::sub, false, 2};
+		case '/': return {binary_op::div, false, 2};
+		case '%': return {binary_op::mod, false, 2};
+		case '&': return {binary_op::bit_and, false, 2};
+		case '^': return {binary_op::bit_xor, false, 2};
+		case '|': return {binary_op::bit_or, false, 2};
+		default: return {binary_op::none, false, 0};
+	}
+}
+
+[[nodiscard]] inline bool is_blank_byte(char c) noexcept {
+	return c == ' ' || c == '\t' || c == '\n';
+}
+[[nodiscard]] inline bool is_name_first(char c) noexcept {
+	return lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(c));
+}
+[[nodiscard]] inline bool is_name_rest(char c) noexcept {
+	return lesh::string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c));
+}
+
+// One pass over the text: each operator is classified by switching on its first
+// byte, and the binary operators are parsed by PRECEDENCE CLIMBING - one loop
+// that reads an operator and recurses only for a tighter one - in place of the
+// thirteen recursive levels this replaced, each of which compared every one of
+// its operators against the text before handing the operand down (#325). The
+// grammar is C's, which POSIX requires.
 //
 // SHORT-CIRCUITING IS A PARSE WITH ITS EFFECTS OFF, not a subtree left unvisited
 // (issue #56). This evaluator computes AS IT PARSES - there is no tree standing
@@ -125,22 +242,22 @@ namespace {
 class evaluator {
 public:
 	evaluator(std::string_view text, arithmetic_variables& vars) noexcept
-		: _text(text), _vars(vars) {}
+		: _p(text.data()), _end(text.data() + text.size()), _vars(vars) {}
 
 	arithmetic_result run() noexcept {
 		const int64_t value = parse_comma();
 		skip_blanks();
 		if (_failed)
 			return {0, false, _error, {}, _refused};
-		if (_at < _text.size())
+		if (_p != _end)
 			return {0, false, "unexpected character", {}, false};
 		return {value, true, nullptr, _unset_name, false};
 	}
 
 private:
-	std::string_view _text;
+	const char* _p;
+	const char* _end;
 	arithmetic_variables& _vars;
-	size_t _at = 0;
 	bool _failed = false;
 	bool _refused = false;
 	// False while parsing an operand a short-circuit skipped. See the note above
@@ -160,9 +277,13 @@ private:
 		// the same 0 for the simpler reason that it never applies nounset there.
 		if (!_live)
 			return 0;
-		if (_unset_name.empty() && !_vars.defined(name))
+		// One lookup answers both questions: whether the name is set, for `set -u`,
+		// and what it holds.
+		bool is_set = true;
+		const int64_t value = _vars.read_number(name, is_set);
+		if (!is_set && _unset_name.empty())
 			_unset_name = name;
-		return _vars.get(name);
+		return value;
 	}
 
 	void fail(const char* why) noexcept {
@@ -183,23 +304,21 @@ private:
 		return true;
 	}
 
-	// BOUNDED RECURSION (#271 B-3). The evaluator is recursive descent, so nesting
-	// in the expression is nesting on the C++ stack, and four productions recurse
-	// on their own input: a parenthesis, a unary operator, the right of an
-	// assignment and the false branch of `?:`. The lexer's 256-paren limit sees only
-	// what is WRITTEN between `$((` and `))`; `$(( $p 1 $q ))` hands the evaluator
-	// whatever the variables hold, and 10,000 parentheses that way, or a
-	// 200,000-long `-` chain, took the shell down with SIGSEGV.
+	// BOUNDED RECURSION (#271 B-3). The evaluator recurses on nesting in the
+	// expression, so nesting there is nesting on the C++ stack, and four
+	// productions recurse on their own input: a parenthesis, a unary operator, the
+	// right of an assignment and the false branch of `?:` - with `**`'s right
+	// operand a fifth. The lexer's 256-paren limit sees only what is WRITTEN between
+	// `$((` and `))`; `$(( $p 1 $q ))` hands the evaluator whatever the variables
+	// hold, and 10,000 parentheses that way, or a 200,000-long `-` chain, took the
+	// shell down with SIGSEGV.
 	//
-	// Each of the four takes one level, and a parenthesis takes two - its
-	// assignment and its unary - so 1,024 levels is 512 parentheses. Measured per
-	// level, release / debug: a parenthesis 495 / 3,358 bytes (half of the fifteen
-	// precedence frames from the comma down to the primary), an assignment 128 /
-	// 1,408, `?:` 96 / 549, a unary 48 / 480. The worst case is 0.5 MB in release
-	// and 3.4 MB under ASan, against the smallest stack this runs on: the 8 MB main
-	// stack of `lesh -c` (the execution fiber is 8 MB, 16 under ASan) - which is
-	// also holding whatever function calls led here. bash refuses at 1,024
-	// recursion levels too.
+	// Each takes one level, and a parenthesis takes two - its assignment and its
+	// unary - so 1,024 levels is 512 parentheses, the same count the recursive
+	// descent this replaced kept, level for level. The precedence climb between
+	// them recurses once per TIGHTER operator, so at most ten frames deep whatever
+	// the input, and needs no level of its own. bash refuses at 1,024 recursion
+	// levels too.
 	static constexpr int kMaxNesting = 1024;
 
 	// One level of a recursive production, refused past kMaxNesting. A counter and
@@ -219,43 +338,33 @@ private:
 	};
 
 	void skip_blanks() noexcept {
-		while (_at < _text.size() && (_text[_at] == ' ' || _text[_at] == '\t' ||
-		                              _text[_at] == '\n'))
-			++_at;
+		while (_p != _end && is_blank_byte(*_p))
+			++_p;
 	}
 
 	[[nodiscard]] char peek(size_t ahead = 0) const noexcept {
-		return _at + ahead < _text.size() ? _text[_at + ahead] : '\0';
+		return _p + ahead < _end ? _p[ahead] : '\0';
 	}
 
-	bool consume(std::string_view op) noexcept {
+	// True and past it when the next byte, after blanks, is `c`.
+	bool take(char c) noexcept {
 		skip_blanks();
-		if (_text.compare(_at, op.size(), op) != 0)
+		if (_p == _end || *_p != c)
 			return false;
-		// `<` must not swallow the `<` of `<<`, and `=` must not swallow `==`.
-		// Checking the longer operators first is not enough on its own, because
-		// `<` would still match inside `<=`.
-		if (op == "=" && peek(1) == '=')
-			return false;
-		if ((op == "<" || op == ">") && (peek(1) == '=' || peek(1) == op[0]))
-			return false;
-		if ((op == "&" || op == "|") && peek(1) == op[0])
-			return false;
-		// `*` must not swallow the first half of `**`.
-		if (op == "*" && peek(1) == '*')
-			return false;
-		_at += op.size();
+		++_p;
 		return true;
 	}
 
-	// Longest-match assignment operators, tried before the plain `=`.
-	static constexpr std::string_view kCompound[] = {
-		"<<=", ">>=", "**=", "+=", "-=", "*=", "/=", "%=", "&=", "^=", "|=",
-	};
+	[[nodiscard]] const char* name_end(const char* at) const noexcept {
+		while (at != _end && is_name_rest(*at))
+			++at;
+		return at;
+	}
 
 	int64_t parse_comma() noexcept {
 		int64_t value = parse_assignment();
-		while (consume(",")) value = parse_assignment();
+		while (take(','))
+			value = parse_assignment();
 		return value;
 	}
 
@@ -263,50 +372,48 @@ private:
 		const nesting level{*this};
 		if (level.too_deep)
 			return 0;
-		// An assignment needs a NAME on the left, so look ahead rather than
-		// parsing a full expression and trying to undo it.
-		const size_t save = _at;
 		skip_blanks();
-		const size_t name_start = _at;
-		if (_at < _text.size() &&
-		    lesh::string_utils::is_valid_var_name_first_char(
-		        static_cast<unsigned char>(_text[_at]))) {
-			size_t scan = _at;
-			while (scan < _text.size() &&
-			       lesh::string_utils::is_valid_var_name_non_first_char(
-			           static_cast<unsigned char>(_text[scan])))
-				++scan;
-			const std::string_view name = _text.substr(name_start, scan - name_start);
+		if (_p == _end || !is_name_first(*_p))
+			return parse_conditional();
 
-			size_t after = scan;
-			while (after < _text.size() && (_text[after] == ' ' || _text[after] == '\t'))
-				++after;
-
-			for (const auto& op : kCompound) {
-				if (_text.compare(after, op.size(), op) == 0) {
-					_at = after + op.size();
-					const int64_t rhs = parse_assignment();
-					const int64_t lhs = read_variable(name);
-					const int64_t result = apply_compound(op, lhs, rhs);
-					// A readonly variable refuses the write. Failing the whole expression
-					// is the only honest answer: `$((x+=1))` that reports a value it did
-					// not store would be a lie the caller cannot see through. An
-					// assignment that never happened cannot be refused, so a skipped one
-					// does not ask.
-					store(name, result);
-					return result;
-				}
-			}
-			if (after < _text.size() && _text[after] == '=' &&
-			    (after + 1 >= _text.size() || _text[after + 1] != '=')) {
-				_at = after + 1;
-				const int64_t rhs = parse_assignment();
+		// An assignment needs a NAME on the left, so the name is read first and the
+		// operator after it decides. A name that is not assigned to is the operand
+		// it would have been anyway, read once rather than re-lexed.
+		const char* const start = _p;
+		const char* const stop = name_end(start + 1);
+		const std::string_view name{start, static_cast<size_t>(stop - start)};
+		const char* after = stop;
+		while (after != _end && (*after == ' ' || *after == '\t'))
+			++after;
+		const assignment_token op = classify_assignment(after, _end);
+		if (op.length != 0) {
+			_p = after + op.length;
+			const int64_t rhs = parse_assignment();
+			if (op.kind == binary_op::none && !op.power) {
 				store(name, rhs);
 				return rhs;
 			}
+			const int64_t lhs = read_variable(name);
+			const int64_t result = op.power ? power(lhs, rhs) : apply_compound(op.kind, lhs, rhs);
+			// A readonly variable refuses the write. Failing the whole expression is
+			// the only honest answer: `$((x+=1))` that reports a value it did not
+			// store would be a lie the caller cannot see through. An assignment that
+			// never happened cannot be refused, so a skipped one does not ask.
+			store(name, result);
+			return result;
 		}
-		_at = save;
-		return parse_conditional();
+
+		_p = stop;
+		int64_t value = 0;
+		{
+			// The unary level the operand would have been parsed under.
+			const nesting unary{*this};
+			if (unary.too_deep)
+				return 0;
+			value = name_operand(name);
+		}
+		value = power_tail(value);
+		return conditional_tail(climb(value, 1));
 	}
 
 	// One write, gated twice. Not when the operand was skipped (#56), and not
@@ -333,24 +440,33 @@ private:
 		return wrap_pow(base, exponent);
 	}
 
-	int64_t apply_compound(std::string_view op, int64_t a, int64_t b) noexcept {
-		if (op == "**=") return power(a, b);
-		if (op == "+=") return wrap_add(a, b);
-		if (op == "-=") return wrap_sub(a, b);
-		if (op == "*=") return wrap_mul(a, b);
-		if (op == "/=") { if (b == 0) { divide_by_zero(); return 0; } return wrap_div(a, b); }
-		if (op == "%=") { if (b == 0) { divide_by_zero(); return 0; } return wrap_mod(a, b); }
-		if (op == "<<=") return static_cast<int64_t>(static_cast<uint64_t>(a) << (b & 63));
-		if (op == ">>=") return a >> (b & 63);
-		if (op == "&=") return a & b;
-		if (op == "^=") return a ^ b;
-		if (op == "|=") return a | b;
-		return b;
+	// A compound assignment's operator, applied. Division by zero answers 0 and
+	// fails, which store() then declines to write.
+	int64_t apply_compound(binary_op op, int64_t a, int64_t b) noexcept {
+		switch (op) {
+			case binary_op::add: return wrap_add(a, b);
+			case binary_op::sub: return wrap_sub(a, b);
+			case binary_op::mul: return wrap_mul(a, b);
+			case binary_op::div:
+				if (b == 0) { divide_by_zero(); return 0; }
+				return wrap_div(a, b);
+			case binary_op::mod:
+				if (b == 0) { divide_by_zero(); return 0; }
+				return wrap_mod(a, b);
+			case binary_op::shl: return static_cast<int64_t>(static_cast<uint64_t>(a) << (b & 63));
+			case binary_op::shr: return a >> (b & 63);
+			case binary_op::bit_and: return a & b;
+			case binary_op::bit_xor: return a ^ b;
+			case binary_op::bit_or: return a | b;
+			default: return b;
+		}
 	}
 
-	int64_t parse_conditional() noexcept {
-		const int64_t condition = parse_logical_or();
-		if (!consume("?"))
+	int64_t parse_conditional() noexcept { return conditional_tail(parse_binary(1)); }
+
+	// `?:` after its condition.
+	int64_t conditional_tail(int64_t condition) noexcept {
+		if (!take('?'))
 			return condition;
 		// Exactly one branch runs. Both are parsed, because a malformed branch is a
 		// malformed expression whichever way the condition went.
@@ -359,7 +475,7 @@ private:
 			_live = false;
 		const int64_t when_true = parse_assignment();
 		_live = live;
-		if (!consume(":")) {
+		if (!take(':')) {
 			fail("expected ':'");
 			return 0;
 		}
@@ -373,120 +489,92 @@ private:
 		return condition != 0 ? when_true : when_false;
 	}
 
-	int64_t parse_logical_or() noexcept {
-		int64_t value = parse_logical_and();
-		while (consume("||")) {
-			// A true left operand settles the answer, so the right one is skipped -
-			// `$((1 || (x=1)))` must not assign.
-			const bool live = _live;
-			if (value != 0)
-				_live = false;
-			const int64_t rhs = parse_logical_and();
-			_live = live;
-			value = (value != 0 || rhs != 0) ? 1 : 0;
-		}
-		return value;
+	int64_t parse_binary(uint8_t min_precedence) noexcept {
+		return climb(parse_power(), min_precedence);
 	}
-	int64_t parse_logical_and() noexcept {
-		int64_t value = parse_bit_or();
-		while (consume("&&")) {
-			// Mirror of `||`: a false left operand settles the answer.
-			const bool live = _live;
-			if (value == 0)
-				_live = false;
-			const int64_t rhs = parse_bit_or();
-			_live = live;
-			value = (value != 0 && rhs != 0) ? 1 : 0;
-		}
-		return value;
-	}
-	int64_t parse_bit_or() noexcept {
-		int64_t value = parse_bit_xor();
-		while (consume("|")) value |= parse_bit_xor();
-		return value;
-	}
-	int64_t parse_bit_xor() noexcept {
-		int64_t value = parse_bit_and();
-		while (consume("^")) value ^= parse_bit_and();
-		return value;
-	}
-	int64_t parse_bit_and() noexcept {
-		int64_t value = parse_equality();
-		while (consume("&")) value &= parse_equality();
-		return value;
-	}
-	int64_t parse_equality() noexcept {
-		int64_t value = parse_relational();
+
+	// Precedence climbing from a parsed left operand: every operator at least as
+	// tight as `min_precedence` is applied here, its right operand parsed one level
+	// tighter, which is what makes each of them left associative.
+	int64_t climb(int64_t value, uint8_t min_precedence) noexcept {
 		for (;;) {
-			if (consume("==")) value = value == parse_relational() ? 1 : 0;
-			else if (consume("!=")) value = value != parse_relational() ? 1 : 0;
-			else return value;
-		}
-	}
-	int64_t parse_relational() noexcept {
-		int64_t value = parse_shift();
-		for (;;) {
-			if (consume("<=")) value = value <= parse_shift() ? 1 : 0;
-			else if (consume(">=")) value = value >= parse_shift() ? 1 : 0;
-			else if (consume("<")) value = value < parse_shift() ? 1 : 0;
-			else if (consume(">")) value = value > parse_shift() ? 1 : 0;
-			else return value;
-		}
-	}
-	int64_t parse_shift() noexcept {
-		int64_t value = parse_additive();
-		for (;;) {
-			if (consume("<<"))
-				value = static_cast<int64_t>(static_cast<uint64_t>(value) << (parse_additive() & 63));
-			else if (consume(">>"))
-				value >>= (parse_additive() & 63);
-			else return value;
-		}
-	}
-	int64_t parse_additive() noexcept {
-		int64_t value = parse_multiplicative();
-		for (;;) {
-			if (consume("+")) value = wrap_add(value, parse_multiplicative());
-			else if (consume("-")) value = wrap_sub(value, parse_multiplicative());
-			else return value;
-		}
-	}
-	int64_t parse_multiplicative() noexcept {
-		int64_t value = parse_power();
-		for (;;) {
-			if (consume("*")) {
-				value = wrap_mul(value, parse_power());
-			} else if (consume("/")) {
-				const int64_t divisor = parse_power();
-				if (divisor == 0) {
-					if (divide_by_zero())
-						return 0;
-					// Returning would abandon the rest of a skipped operand mid-text, and
-					// what was left of it would fail the expression that skipped it.
-					value = 0;
-				} else {
-					value = wrap_div(value, divisor);
-				}
-			} else if (consume("%")) {
-				const int64_t divisor = parse_power();
-				if (divisor == 0) {
-					if (divide_by_zero())
-						return 0;
-					value = 0;
-				} else {
-					value = wrap_mod(value, divisor);
-				}
-			} else {
+			skip_blanks();
+			const binary_token t = classify_binary(_p, _end);
+			if (t.precedence < min_precedence || t.op == binary_op::none)
 				return value;
+			_p += t.length;
+			const auto tighter = static_cast<uint8_t>(t.precedence + 1);
+			switch (t.op) {
+				case binary_op::logical_or: {
+					// A true left operand settles the answer, so the right one is
+					// skipped - `$((1 || (x=1)))` must not assign.
+					const bool live = _live;
+					if (value != 0)
+						_live = false;
+					const int64_t rhs = parse_binary(tighter);
+					_live = live;
+					value = (value != 0 || rhs != 0) ? 1 : 0;
+				} break;
+				case binary_op::logical_and: {
+					// Mirror of `||`: a false left operand settles the answer.
+					const bool live = _live;
+					if (value == 0)
+						_live = false;
+					const int64_t rhs = parse_binary(tighter);
+					_live = live;
+					value = (value != 0 && rhs != 0) ? 1 : 0;
+				} break;
+				case binary_op::div:
+				case binary_op::mod: {
+					const int64_t divisor = parse_binary(tighter);
+					if (divisor == 0) {
+						if (divide_by_zero())
+							return 0;
+						// Returning would abandon the rest of a skipped operand mid-text,
+						// and what was left of it would fail the expression that skipped it.
+						value = 0;
+					} else {
+						value = t.op == binary_op::div ? wrap_div(value, divisor)
+						                               : wrap_mod(value, divisor);
+					}
+				} break;
+				default: {
+					const int64_t rhs = parse_binary(tighter);
+					value = apply_binary(t.op, value, rhs);
+				} break;
 			}
 		}
 	}
+
+	[[nodiscard]] static int64_t apply_binary(binary_op op, int64_t a, int64_t b) noexcept {
+		switch (op) {
+			case binary_op::bit_or: return a | b;
+			case binary_op::bit_xor: return a ^ b;
+			case binary_op::bit_and: return a & b;
+			case binary_op::eq: return a == b ? 1 : 0;
+			case binary_op::ne: return a != b ? 1 : 0;
+			case binary_op::lt: return a < b ? 1 : 0;
+			case binary_op::le: return a <= b ? 1 : 0;
+			case binary_op::gt: return a > b ? 1 : 0;
+			case binary_op::ge: return a >= b ? 1 : 0;
+			case binary_op::shl: return static_cast<int64_t>(static_cast<uint64_t>(a) << (b & 63));
+			case binary_op::shr: return a >> (b & 63);
+			case binary_op::add: return wrap_add(a, b);
+			case binary_op::sub: return wrap_sub(a, b);
+			case binary_op::mul: return wrap_mul(a, b);
+			default: return b;
+		}
+	}
+
 	// `**`, bash's and zsh's: right associative, tighter than `*` and looser than
 	// the unary operators - `-3**2` is 9 in both.
-	int64_t parse_power() noexcept {
-		const int64_t base = parse_unary();
-		if (!consume("**"))
+	int64_t parse_power() noexcept { return power_tail(parse_unary()); }
+
+	int64_t power_tail(int64_t base) noexcept {
+		skip_blanks();
+		if (peek() != '*' || peek(1) != '*')
 			return base;
+		_p += 2;
 		// Right associative, so this recurses on its right operand: bounded like
 		// every other recursive production.
 		const nesting level{*this};
@@ -495,90 +583,75 @@ private:
 		return power(base, parse_power());
 	}
 
-	// The name at `at` after blanks, or an empty view.
-	[[nodiscard]] std::string_view name_at(size_t at) const noexcept {
-		while (at < _text.size() && (_text[at] == ' ' || _text[at] == '\t' || _text[at] == '\n'))
-			++at;
-		if (at >= _text.size() ||
-		    !lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(_text[at])))
-			return {};
-		size_t end = at;
-		while (end < _text.size() &&
-		       lesh::string_utils::is_valid_var_name_non_first_char(
-		           static_cast<unsigned char>(_text[end])))
-			++end;
-		return _text.substr(at, end - at);
-	}
-
 	int64_t parse_unary() noexcept {
 		const nesting level{*this};
 		if (level.too_deep)
 			return 0;
 		skip_blanks();
-		// `++name` and `--name` (#273, zsh and bash). Before anything but a name
-		// they are two unary operators, as bash and dash read `--5`.
-		if ((peek() == '+' || peek() == '-') && peek(1) == peek()) {
-			const std::string_view name = name_at(_at + 2);
-			if (!name.empty()) {
-				const bool up = peek() == '+';
-				_at = static_cast<size_t>(name.data() - _text.data()) + name.size();
-				const int64_t value = up ? wrap_add(read_variable(name), 1)
-				                         : wrap_sub(read_variable(name), 1);
-				store(name, value);
-				return value;
-			}
-		}
-		if (consume("!")) return parse_unary() == 0 ? 1 : 0;
-		if (consume("~")) return ~parse_unary();
-		if (consume("-")) return wrap_neg(parse_unary());
-		if (consume("+")) return parse_unary();
-		return parse_primary();
-	}
-
-	int64_t parse_primary() noexcept {
-		skip_blanks();
-		if (_at >= _text.size()) {
+		if (_p == _end) {
 			fail("unexpected end of expression");
 			return 0;
 		}
-		if (consume("(")) {
-			const int64_t value = parse_comma();
-			if (!consume(")"))
-				fail("expected ')'");
-			return value;
-		}
-
-		const char c = peek();
-		if (c >= '0' && c <= '9')
-			return parse_number();
-
-		if (lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(c))) {
-			const size_t start = _at;
-			while (_at < _text.size() &&
-			       lesh::string_utils::is_valid_var_name_non_first_char(
-			           static_cast<unsigned char>(_text[_at])))
-				++_at;
-			// Variables are read WITHOUT `$` inside arithmetic, and an unset or
-			// non-numeric one is 0 rather than an error - which is what lets
-			// `i=$((i+1))` work without initialising i.
-			const std::string_view name = _text.substr(start, _at - start);
-			const int64_t value = read_variable(name);
-			// `name++` and `name--` answer the old value (#273). Blanks may come
-			// between, as in bash and zsh.
-			const size_t save = _at;
-			skip_blanks();
-			if ((peek() == '+' || peek() == '-') && peek(1) == peek()) {
-				const bool up = peek() == '+';
-				_at += 2;
-				store(name, up ? wrap_add(value, 1) : wrap_sub(value, 1));
+		const char c = *_p;
+		switch (c) {
+			case '+':
+			case '-': {
+				// `++name` and `--name` (#273, zsh and bash). Before anything but a
+				// name they are two unary operators, as bash and dash read `--5`.
+				if (peek(1) == c) {
+					const char* at = _p + 2;
+					while (at != _end && is_blank_byte(*at))
+						++at;
+					if (at != _end && is_name_first(*at)) {
+						const char* const stop = name_end(at + 1);
+						const std::string_view name{at, static_cast<size_t>(stop - at)};
+						_p = stop;
+						const int64_t value = c == '+' ? wrap_add(read_variable(name), 1)
+						                               : wrap_sub(read_variable(name), 1);
+						store(name, value);
+						return value;
+					}
+				}
+				++_p;
+				return c == '-' ? wrap_neg(parse_unary()) : parse_unary();
+			}
+			case '!': ++_p; return parse_unary() == 0 ? 1 : 0;
+			case '~': ++_p; return ~parse_unary();
+			case '(': {
+				++_p;
+				const int64_t value = parse_comma();
+				if (!take(')'))
+					fail("expected ')'");
 				return value;
 			}
-			_at = save;
-			return value;
+			default: break;
 		}
-
+		if (c >= '0' && c <= '9')
+			return parse_number();
+		if (is_name_first(c)) {
+			const char* const stop = name_end(_p + 1);
+			const std::string_view name{_p, static_cast<size_t>(stop - _p)};
+			_p = stop;
+			return name_operand(name);
+		}
 		fail("unexpected character");
 		return 0;
+	}
+
+	// A name read as an operand, `_p` just past it. Variables are read WITHOUT `$`
+	// inside arithmetic, and an unset or non-numeric one is 0 rather than an
+	// error - which is what lets `i=$((i+1))` work without initialising i.
+	int64_t name_operand(std::string_view name) noexcept {
+		const int64_t value = read_variable(name);
+		// `name++` and `name--` answer the old value (#273). Blanks may come
+		// between, as in bash and zsh.
+		skip_blanks();
+		const char c = peek();
+		if ((c == '+' || c == '-') && peek(1) == c) {
+			_p += 2;
+			store(name, c == '+' ? wrap_add(value, 1) : wrap_sub(value, 1));
+		}
+		return value;
 	}
 
 	int64_t parse_number() noexcept {
@@ -586,10 +659,10 @@ private:
 		uint64_t base = 10;
 		if (peek() == '0' && (peek(1) == 'x' || peek(1) == 'X')) {
 			base = 16;
-			_at += 2;
+			_p += 2;
 		} else if (peek() == '0' && peek(1) >= '0' && peek(1) <= '7') {
 			base = 8;
-			++_at;
+			++_p;
 		}
 
 		// A literal too large to represent SATURATES at INT64_MAX, which is dash's
@@ -606,8 +679,9 @@ private:
 		// clamped magnitude, and what that means is decided here.
 		const uint64_t limit =
 			static_cast<uint64_t>(policy_for(numeric_site::arithmetic_literal).high);
-		const digit_run run = scan_digits(_text.substr(_at), base, limit);
-		_at += run.consumed;
+		const digit_run run =
+			scan_digits(std::string_view{_p, static_cast<size_t>(_end - _p)}, base, limit);
+		_p += run.consumed;
 		// "0x" with nothing after it names no number. A bare "0" is a valid decimal
 		// zero and the octal branch above has already eaten its leading digit, so
 		// only the hex prefix can leave the scan with nothing to read.
