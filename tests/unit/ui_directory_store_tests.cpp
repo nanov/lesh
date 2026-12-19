@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdint>
@@ -415,8 +416,8 @@ TEST_F(UiDirectoryStore, CompactionsRacingAppendsLoseNoVisit) {
 	constexpr int k_visits = 300;
 	std::thread compactor{[&] {
 		// A pause between compactions: back to back, they starve the
-		// appender past `commit`'s four tries, which is its documented give-up
-		// (a sibling compacts once per thousands of visits), not this race.
+		// appender past `commit`'s four tries, which is the give-up the next
+		// case covers (#265), not this race.
 		for (int i = 0; i < 60; ++i) {
 			a.compact_now();
 			std::this_thread::sleep_for(std::chrono::milliseconds{2});
@@ -432,6 +433,48 @@ TEST_F(UiDirectoryStore, CompactionsRacingAppendsLoseNoVisit) {
 	for (int i = 0; i < k_visits; ++i)
 		ASSERT_TRUE(a.entry("/w/visit/" + std::to_string(i)).has_value()) << i;
 	EXPECT_EQ(a.size(), b.size());
+}
+
+TEST_F(UiDirectoryStore, BackToBackCompactionsDelayAVisitButNeverDropIt) {
+	// #265: compactions with no pause starve `commit` past its four tries. The
+	// visit it gave up on used to be folded in memory only and wiped by the next
+	// reopen; now it stays pending and goes out with the next commit or refresh.
+	const lesh::testing::temp_path scratch;
+	const std::string dir = scratch.file("lesh");
+	directory_store a;
+	directory_store b;
+	(void)a.open(dir);
+	(void)b.open(dir);
+	constexpr int k_visits = 300;
+	std::atomic<bool> stop{false};
+	std::thread compactor{[&] {
+		while (!stop.load(std::memory_order_relaxed))
+			a.compact_now();
+	}};
+	std::size_t gave_up = 0;
+	for (int i = 0; i < k_visits; ++i) {
+		b.refresh();
+		b.visit("/w/visit/" + std::to_string(i), kNow);
+		if (b.pending_bytes() != 0)
+			++gave_up;
+	}
+	stop.store(true, std::memory_order_relaxed);
+	compactor.join();
+	b.refresh();
+	EXPECT_EQ(b.pending_bytes(), 0u);
+	a.refresh();
+	for (int i = 0; i < k_visits; ++i) {
+		ASSERT_TRUE(a.entry("/w/visit/" + std::to_string(i)).has_value()) << i;
+		ASSERT_TRUE(b.entry("/w/visit/" + std::to_string(i)).has_value()) << i;
+		// Written once: one visit is rank 1, not 2.
+		EXPECT_EQ(a.entry("/w/visit/" + std::to_string(i))->first, 1.0) << i;
+	}
+	EXPECT_EQ(a.size(), b.size());
+	// A store reading the log fresh holds every visit too.
+	directory_store fresh;
+	(void)fresh.open(dir);
+	EXPECT_EQ(fresh.size(), static_cast<std::size_t>(k_visits));
+	RecordProperty("give_ups", static_cast<int>(gave_up));
 }
 
 TEST_F(UiDirectoryStore, ATornTailIsLeftForTheNextReadAndDamageIsSkipped) {
