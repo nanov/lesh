@@ -107,9 +107,10 @@ file_id_t file_id_of_fd(int fd) noexcept {
 	return id_from(info);
 }
 
-file_id_t file_id_of_path(const std::string& path) noexcept {
+file_id_t file_id_of_path(std::string_view path) noexcept {
+	const c_path terminated{path};
 	struct ::stat info {};
-	if (::stat(path.c_str(), &info) != 0)
+	if (!terminated.fits() || ::stat(terminated.c_str(), &info) != 0)
 		return k_invalid_file_id;
 	return id_from(info);
 }
@@ -165,13 +166,14 @@ remoteness classify_filesystem(const char* type_name, std::uint64_t type_magic) 
 #endif
 }
 
-remoteness remoteness_of(const std::string& path) noexcept {
+remoteness remoteness_of(std::string_view path) noexcept {
 	if (const int forced = g_remoteness_override.load(std::memory_order_relaxed);
 	    forced >= 0)
 		return static_cast<remoteness>(forced);
 
+	const c_path terminated{path};
 	struct ::statfs info {};
-	if (::statfs(path.c_str(), &info) != 0)
+	if (!terminated.fits() || ::statfs(terminated.c_str(), &info) != 0)
 		return remoteness::unknown;
 #if defined(__linux__)
 	return classify_filesystem(nullptr, static_cast<std::uint64_t>(info.f_type));
@@ -180,7 +182,7 @@ remoteness remoteness_of(const std::string& path) noexcept {
 #endif
 }
 
-bool is_remote(const std::string& path) noexcept {
+bool is_remote(std::string_view path) noexcept {
 	return remoteness_of(path) == remoteness::remote;
 }
 

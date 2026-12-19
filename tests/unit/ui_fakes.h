@@ -203,8 +203,7 @@ public:
 	superseding_source(leshper::loop_harness& loop, std::vector<std::string> entries)
 		: _loop(&loop), _entries(std::move(entries)) {}
 
-	void for_each_newest_first(
-		const std::function<bool(std::string_view)>& fn) const override {
+	void for_each_newest_first(lesh::tl::function_ref<bool(std::string_view)> fn) const override {
 		std::size_t seen = 0;
 		for (auto it = _entries.rbegin(); it != _entries.rend(); ++it) {
 			if (++seen == 2)

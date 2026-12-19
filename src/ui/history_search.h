@@ -45,6 +45,7 @@
 // need to cross, it is a new emit function, not a reshaping of this one.
 
 #include "leshper/abi.h"
+#include "leshtl/function_ref.h"
 #include "syntax/token.h"
 
 #include <cstddef>
@@ -127,8 +128,11 @@ public:
 	// Calls `fn(entry)` once per stored entry, NEWEST FIRST, until `fn` answers
 	// false or the entries run out. `entry` is the original text, newlines and
 	// all (F-34), borrowed for the duration of the call.
-	virtual void for_each_newest_first(
-		const std::function<bool(std::string_view)>& fn) const = 0;
+	//
+	// A `tl::function_ref` (#350 stage 5): the callback is borrowed for the
+	// call, which is all a walk ever did with it, and an entry costs one
+	// indirect call where a `std::function` cost one through its own dispatch.
+	virtual void for_each_newest_first(tl::function_ref<bool(std::string_view)> fn) const = 0;
 
 	// A held walk over this history as it is NOW (#253).
 	//
@@ -159,8 +163,7 @@ public:
 	explicit vector_history_source(std::vector<std::string> entries) noexcept
 		: _entries(std::move(entries)) {}
 
-	void for_each_newest_first(
-		const std::function<bool(std::string_view)>& fn) const override;
+	void for_each_newest_first(tl::function_ref<bool(std::string_view)> fn) const override;
 
 	void append(std::string entry) { _entries.push_back(std::move(entry)); }
 	[[nodiscard]] std::size_t size() const noexcept { return _entries.size(); }

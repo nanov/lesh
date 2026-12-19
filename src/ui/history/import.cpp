@@ -180,7 +180,10 @@ runtime::history_console::import_result import_console::import_atuin(const std::
 	if (_state != nullptr) {
 		std::string_view chosen;
 		(void)_state->lookup(std::string_view{"LESH_HISTDIR"}, chosen);
-		_directory = store::data_directory(chosen);
+		if (const std::optional<tl::string> dir = store::data_directory(chosen))
+			_directory = std::string{dir->view()};
+		else
+			_directory.reset();
 	}
 	if (!_directory) {
 		out.error = "no history directory (neither $XDG_DATA_HOME nor $HOME)";

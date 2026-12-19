@@ -206,8 +206,7 @@ public:
 	explicit history_store_source(const runtime::history_store& store) noexcept
 		: _store(&store) {}
 
-	void for_each_newest_first(
-		const std::function<bool(std::string_view)>& fn) const override;
+	void for_each_newest_first(tl::function_ref<bool(std::string_view)> fn) const override;
 
 private:
 	const runtime::history_store* _store;

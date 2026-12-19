@@ -7,7 +7,8 @@
 #include <cstring>
 #include <new>
 #include <utility>
-#include <vector>
+
+#include "leshtl/vector.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -112,7 +113,7 @@ struct blob_writer::impl {
 	::flatbuffers::FlatBufferBuilder builder;
 	// One offset per record, in the order they will appear. A member so the
 	// vacuum's rewrite does not allocate it fresh every time.
-	std::vector<::flatbuffers::Offset<fb::Record>> offsets;
+	tl::vector<::flatbuffers::Offset<fb::Record>> offsets;
 };
 
 blob_writer::blob_writer() : _impl(std::make_unique<impl>()) {}
@@ -147,7 +148,7 @@ std::span<const std::byte> blob_writer::build(std::span<const record> newest_fir
 		                                   one.exit_code, one.session_id));
 	}
 
-	const auto vector = builder.CreateVector(offsets);
+	const auto vector = builder.CreateVector(offsets.data(), offsets.size());
 	// `Finish` with the identifier, not the plain one: the four bytes are what
 	// makes this file recognisably ours, and a blob written without them would
 	// come back from `mapped_blob::open` as somebody else's.
@@ -217,12 +218,13 @@ std::span<const std::byte> record_writer::bytes() const noexcept {
 // ---------------------------------------------------------------------------
 
 struct record_reader::impl {
-	// EIGHT-ALIGNED BY CONSTRUCTION. `std::allocator<std::byte>` goes through
-	// plain `operator new`, whose result is aligned for every type with
-	// fundamental alignment - sixteen bytes on both platforms we build for, and
-	// never less than the eight `uint64` needs. `resize` inside the existing
-	// capacity keeps the same allocation, so the guarantee survives reuse.
-	std::vector<std::byte> aligned;
+	// EIGHT-ALIGNED BY CONSTRUCTION. `tl::vector` takes its block from
+	// `tl::alloc`, whose result is aligned for every type with fundamental
+	// alignment - sixteen bytes on both platforms we build for, under either
+	// allocator, and never less than the eight `uint64` needs. `resize` inside
+	// the existing capacity keeps the same allocation, so the guarantee survives
+	// reuse.
+	tl::vector<std::byte> aligned;
 };
 
 record_reader::record_reader() : _impl(std::make_unique<impl>()) {}
@@ -294,7 +296,7 @@ bool record_reader::read(std::span<const std::byte> payload, record& out) {
 // ---------------------------------------------------------------------------
 
 blob_status read_records(std::span<const std::byte> bytes,
-                         const std::function<void(const record&)>& sink) {
+                         tl::function_ref<void(const record&)> sink) {
 	// AN EMPTY IMAGE IS AN EMPTY HISTORY, the same answer `mapped_blob::open`
 	// gives a zero-byte file: `O_CREAT` in the vacuum's step 1 makes exactly
 	// that on a first run, and calling it damage would make a first vacuum
@@ -392,13 +394,13 @@ void mapped_blob::close() noexcept {
 	_count = 0;
 }
 
-blob_status mapped_blob::open(const std::string& path) { return open_impl(path, false); }
+blob_status mapped_blob::open(std::string_view path) { return open_impl(path, false); }
 
-blob_status mapped_blob::open_copied(const std::string& path) {
+blob_status mapped_blob::open_copied(std::string_view path) {
 	return open_impl(path, true);
 }
 
-blob_status mapped_blob::open_impl(const std::string& path, bool copy) {
+blob_status mapped_blob::open_impl(std::string_view path, bool copy) {
 	// Whatever happens next, the old mapping goes: a caller that re-opens after
 	// a vacuum must not be left holding the pre-vacuum file because the new one
 	// failed to verify.
@@ -413,7 +415,8 @@ blob_status mapped_blob::open_impl(const std::string& path, bool copy) {
 	// place the object takes it over. Every failure below is then a plain
 	// `return`, and the descriptor and the shared lock go back in the right
 	// order without any of them saying so.
-	fd_guard owned{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+	const c_path terminated{path};
+	fd_guard owned{::open(terminated.c_str(), O_RDONLY | O_CLOEXEC)};
 	if (owned.get() < 0) {
 		_error = errno;
 		return blob_status::io_error;
