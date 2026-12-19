@@ -3123,62 +3123,101 @@ void tree_walking_executor::become_command(arena_array<char*>& argv, exec_plan p
 // Expands the value of a NAME=value assignment, returning the whole thing with
 // the value expanded and the name untouched.
 //
-// The value is expanded, not stored raw: `x="a b"` assigns `a b` without the
-// quotes, and `x=$y` assigns y's value. Storing the source text meant a later
-// `echo $x` printed the quotes.
-std::string_view tree_walking_executor::expand_assignment(std::string_view text,
-                                                          arena_blocks& blocks) {
+namespace {
+
+// True when an assignment's value is its own expansion (#326): none of the bytes
+// expansion or quote removal acts on in one - no `$`, backquote, backslash,
+// quote or tilde. No field splitting, pathname or brace expansion happens in an
+// assignment, so a `*` or a `{` is a byte like any other there. `x=1` is the most
+// common command in a script, and it no longer builds an expander.
+bool is_plain_assignment_value(std::string_view value) noexcept {
+	for (const char c : value)
+		if (c == '$' || c == '`' || c == '\\' || c == '\'' || c == '"' || c == '~')
+			return false;
+	return true;
+}
+
+} // namespace
+
+tree_walking_executor::assignment_parts
+tree_walking_executor::expand_assignment_parts(std::string_view text, arena_blocks& blocks) {
 	const size_t eq = text.find('=');
 	if (eq == std::string_view::npos)
-		return text;
-	expander ex = make_expander();
-	const std::string_view value =
-		ex.expand_value(text.substr(eq + 1), value_context::assignment);
-	(void)expansion_failed(ex);
+		return {};
+	assignment_parts parts;
+	parts.valid = true;
+	const std::string_view raw_value = text.substr(eq + 1);
+	if (is_plain_assignment_value(raw_value)) {
+		parts.value = raw_value;
+	} else {
+		expander ex = make_expander();
+		parts.value = ex.expand_value(raw_value, value_context::assignment);
+		(void)expansion_failed(ex);
+		// The CALLER's owner: the value is applied, and traced under `set -x`,
+		// after `ex` has gone (#226).
+		ex.hand_blocks_to(blocks);
+	}
 	// The NAME's line continuations are removed too, and here rather than in the
 	// expander: the expander is handed the value alone. `fo\<newline>o=bar` assigns
 	// to `foo`, and copying the name verbatim created a variable whose name held a
 	// backslash and a newline (quote-p.tst's 'line continuation in assignment').
 	const std::string_view raw_name = text.substr(0, eq);
-	// The CALLER's owner: the returned view is what `set -x` traces and what the
-	// assignment is applied from, both after `ex` above has gone (#226).
-	char* joined = blocks.take(raw_name.size() + 1 + value.size(), 1);
+	if (raw_name.find('\\') == std::string_view::npos) {
+		parts.name = raw_name;
+		return parts;
+	}
+	char* name = blocks.take(raw_name.size(), 1);
 	size_t written = 0;
 	for (size_t i = 0; i < raw_name.size(); ++i) {
 		if (raw_name[i] == '\\' && i + 1 < raw_name.size() && raw_name[i + 1] == '\n') {
 			++i;
 			continue;
 		}
-		joined[written++] = raw_name[i];
+		name[written++] = raw_name[i];
 	}
-	const std::string_view name{joined, written};
-	joined[name.size()] = '=';
-	std::memcpy(joined + name.size() + 1, value.data(), value.size());
-	return {joined, name.size() + 1 + value.size()};
+	parts.name = {name, written};
+	return parts;
+}
+
+std::string_view tree_walking_executor::join_assignment(const assignment_parts& parts,
+                                                        arena_blocks& blocks) {
+	char* joined = blocks.take(parts.name.size() + 1 + parts.value.size(), 1);
+	std::memcpy(joined, parts.name.data(), parts.name.size());
+	joined[parts.name.size()] = '=';
+	if (!parts.value.empty())
+		std::memcpy(joined + parts.name.size() + 1, parts.value.data(), parts.value.size());
+	return {joined, parts.name.size() + 1 + parts.value.size()};
+}
+
+// The value is expanded, not stored raw: `x="a b"` assigns `a b` without the
+// quotes, and `x=$y` assigns y's value. Storing the source text meant a later
+// `echo $x` printed the quotes.
+std::string_view tree_walking_executor::expand_assignment(std::string_view text,
+                                                          arena_blocks& blocks) {
+	const assignment_parts parts = expand_assignment_parts(text, blocks);
+	return parts.valid ? join_assignment(parts, blocks) : text;
 }
 
 // False when the assignment was REFUSED because the name is readonly, having
 // reported it. POSIX 2.8.1 calls that a variable assignment error and makes it
 // fatal to a non-interactive shell, which is why the result travels rather than
 // being dropped here: `readonly a=1; a=2; echo not reached` must print nothing.
-bool tree_walking_executor::apply_expanded_assignment(std::string_view expanded) {
-	const size_t eq = expanded.find('=');
-	if (eq == std::string_view::npos)
+//
+// Handed the name and the value apart (#326): joining them to `NAME=value` only
+// to find the `=` again was a copy and a scan per assignment.
+bool tree_walking_executor::apply_assignment_parts(const assignment_parts& parts) {
+	if (!parts.valid || _state.set(parts.name, parts.value))
 		return true;
-	const std::string_view name = expanded.substr(0, eq);
-	if (_state.set(name, expanded.substr(eq + 1)))
-		return true;
-	shell_state::report_readonly({}, name);
+	shell_state::report_readonly({}, parts.name);
 	return false;
 }
 
 // Splits NAME=value, expands the value, and applies it.
 bool tree_walking_executor::apply_assignment(std::string_view text) {
-	// The expanded text is read once, by the call it is an argument to, and
-	// shell_state copies the value it is handed (ADR-0007) - so this statement is
-	// the whole of its life and the owner is a local.
+	// shell_state copies the value it is handed (ADR-0007) - so this statement
+	// is the whole of the expanded value's life and the owner is a local.
 	arena_blocks blocks{_pool};
-	return apply_expanded_assignment(expand_assignment(text, blocks));
+	return apply_assignment_parts(expand_assignment_parts(text, blocks));
 }
 
 bool tree_walking_executor::apply_prefix(const arena_array<std::string_view>& assignments,
@@ -3422,15 +3461,17 @@ int tree_walking_executor::apply_assignments_in_order(const tree& t, node_index 
 		const node_index child = t.child_of(self, i);
 		const node_kind kind = t[child].kind;
 		if (kind == node_kind::assignment) {
-			const std::string_view expanded = expand_assignment(t.text_of(t[child]), blocks);
+			const assignment_parts parts = expand_assignment_parts(t.text_of(t[child]), blocks);
 			// Checked BEFORE the assignment lands: dash leaves x unset after
 			// `sh -u -c 'x=${y}'` rather than assigning the empty string it never
 			// managed to expand.
 			if (_expansion_error)
 				return kExpansionError;
-			if (!apply_expanded_assignment(expanded))
+			if (!apply_assignment_parts(parts))
 				return assignment_error();
-			traced.push(expanded);
+			// Joined only for `set -x`, the one reader of `traced` (#326).
+			if (_state.opts().trace)
+				traced.push(join_assignment(parts, blocks));
 		} else if (kind == node_kind::extended_assignment) {
 			if (!apply_extended_assignment(t, child, blocks, traced))
 				return assignment_error();
