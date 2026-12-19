@@ -125,15 +125,9 @@ public:
 
 	template <typename... Args>
 	reference emplace_back(Args&&... args) {
-		if (_size == _capacity) {
-			// The argument may live in this array (`v.push_back(v[0])`): build
-			// the element first, then grow, then move it in.
-			T made(std::forward<Args>(args)...);
-			grow(_size + 1);
-			::new (static_cast<void*>(_data + _size)) T(std::move(made));
-		} else {
-			::new (static_cast<void*>(_data + _size)) T(std::forward<Args>(args)...);
-		}
+		if (_size == _capacity) [[unlikely]]
+			return emplace_back_grown(std::forward<Args>(args)...);
+		::new (static_cast<void*>(_data + _size)) T(std::forward<Args>(args)...);
 		return _data[_size++];
 	}
 
@@ -286,6 +280,24 @@ public:
 	}
 
 private:
+	// emplace_back when the array is full. The argument may live in this array
+	// (`v.push_back(v[0])`): build the element first, then grow, then move it in.
+	//
+	// OUT OF LINE ON PURPOSE (#350 stage 6d). Inlined, the temporary `made` sits
+	// in the CALLER's frame on every path. An element with a char array in it
+	// (a `small_string`) then gives the caller a stack protector under
+	// -fstack-protector-strong, Apple clang's default: a canary stored on entry
+	// and checked on exit of every call, grow or not. That is what made
+	// `apply_prefix` 20 instructions dearer per call once `tl::out_of_memory`
+	// stopped this path from throwing and it became small enough to inline.
+	template <typename... Args>
+	[[gnu::noinline]] reference emplace_back_grown(Args&&... args) {
+		T made(std::forward<Args>(args)...);
+		grow(_size + 1);
+		::new (static_cast<void*>(_data + _size)) T(std::move(made));
+		return _data[_size++];
+	}
+
 	// Brings [middle, _size) down in front of [index, middle): what an `insert`
 	// appended lands at `index`, and what was there follows it.
 	void rotate_tail(size_type index, size_type middle) {
