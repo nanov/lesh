@@ -1,7 +1,8 @@
-# zsh arrays (#283) with `set -o zsh` ON - lesh's interactive default - against
-# `zsh -f`: zsh's own defaults. The option is what makes an unquoted element
-# exactly one field and drops an empty one; everything else about an Array is
-# the same in both modes and lives in tests/spec_zsh.
+# zsh arrays (#283) in the lesh preset - what a plain lesh starts in (#329) -
+# against `zsh -f`: zsh's own defaults. shwordsplit and globsubst off is what
+# makes an unquoted element exactly one field and drops an empty one;
+# everything else about an Array is the same either way and lives in
+# tests/spec_zsh.
 
 --- an unquoted array is exactly one field per element
 n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }

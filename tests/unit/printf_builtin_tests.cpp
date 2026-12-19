@@ -140,6 +140,7 @@ TEST_F(PrintfTest, MinusVLeavesTheVariableAloneWhenADirectiveIsRefused) {
 }
 
 TEST_F(PrintfTest, MinusVOnAReadonlyVariableIsRefused) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#329, D11)
 	ASSERT_EQ(run("readonly x=1"), 0);
 	EXPECT_EQ(run("printf -v x hi 2>/dev/null"), 2);
 	EXPECT_EQ(value("x"), "1");

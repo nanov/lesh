@@ -73,6 +73,12 @@ reads as zsh does; with it off (every script, by default) it reads as bash does:
   lesh's `test`, an existing file is newer than a missing one.
 - A regex that will not compile returns 1 under zsh and 2 under bash.
 
+*Superseded by ADR-0018 (#329):* each of the four is its own option -
+`globsubst`, `rematchquoteliteral`, `newerthanmissing` (which also governs
+`test` and `[`) and `rematcherrorstatus` - and BASH_REMATCH follows
+`bashrematch` alone. The lesh preset reads all four as zsh does, scripts
+included; the bash preset reads them as bash does.
+
 **`=~`.** The pattern is compiled with `REG_EXTENDED`, plus `REG_ICASE` when
 `casematch` is off. Compiling and matching both run under the user's LC_CTYPE
 through `uselocale`, scoped to those two calls; the shell itself stays in the C

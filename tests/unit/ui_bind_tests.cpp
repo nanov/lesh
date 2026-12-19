@@ -569,7 +569,7 @@ TEST_F(UiEditorVariables, OutsideABoundFunctionTheyAreUnsetAndWritesAreRefused) 
 
 	// And a real readonly refusal afterwards is still worded as one.
 	const std::string ro = run_for_stderr("readonly k=1; k=2", status);
-	EXPECT_NE(ro.find("k: is read only"), std::string::npos) << ro;
+	EXPECT_NE(ro.find("read-only variable: k"), std::string::npos) << ro;  // zsh's words (#329)
 }
 
 TEST_F(UiEditorVariables, AWriteInASubshellDiesWithIt) {

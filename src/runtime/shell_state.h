@@ -422,7 +422,7 @@ public:
 	// first and `a: is read only` for the second, and one function means the six
 	// call sites cannot word it six ways.
 	//
-	// Under `set -o zsh` the wording is zsh's, `(eval):3: read-only variable: r`,
+	// Under zshdiagnostics the wording is zsh's, `(eval):3: read-only variable: r`,
 	// for every `who`: zsh names no builtin in it (#285 follow-up).
 	static void report_readonly(std::string_view who, std::string_view name);
 	// Whether the last report_readonly was a readonly refusal, cleared by asking.
@@ -757,7 +757,7 @@ public:
 	// worse than admitting the effect is missing.
 	struct options {
 		bool all_export = false;      // -a
-		bool notify = false;          // -b, inert
+		bool notify = true;           // -b, inert; on in the lesh preset, as in zsh
 		bool no_clobber = false;      // -C
 		bool exit_on_error = false;   // -e
 		bool no_glob = false;         // -f
@@ -792,12 +792,21 @@ public:
 		// command search and nothing else, and a script that wants `ls` in-process
 		// says `set -o leshnici` at its top.
 		bool leshnici = false;        // -o leshnici
-		// -o zsh (#283): zsh's readings where they conflict with sh's. Defaulted
-		// as leshnici is - ON interactively, OFF in a script and `-c` - so the
-		// corpus sees sh. ON, an unquoted Array element is exactly one field and an
-		// empty one is dropped; OFF, elements split and glob as `$@`'s do (zsh's
-		// `emulate sh`). Array SYNTAX works either way.
-		bool zsh = false;             // -o zsh
+		// THE OPTIONS LESH READS WHERE THE PRESETS DIFFER (#329): one bit per
+		// zsh_opt::opt, so a read is one AND - the `[[` and the expander read
+		// it on every word. Starts at the lesh preset, which is zsh's; `emulate`
+		// and the command line move it. `set -o zsh` is no longer an option
+		// but `emulate zsh` (ADR-0018).
+		uint32_t flags = zsh_opt::preset_flags(emulation::lesh);
+		[[nodiscard]] bool on(zsh_opt::opt o) const noexcept {
+			return (flags & zsh_opt::flag(o)) != 0;
+		}
+		void set(zsh_opt::opt o, bool value) noexcept {
+			if (value)
+				flags |= zsh_opt::flag(o);
+			else
+				flags &= ~zsh_opt::flag(o);
+		}
 	};
 
 	// One row per POSIX shell option: the letter, the `-o` spelling, and where the
@@ -811,7 +820,7 @@ public:
 		std::string_view name;  // empty when POSIX gives it no `-o` spelling
 		bool options::*field;
 	};
-	static constexpr size_t kOptionCount = 20;
+	static constexpr size_t kOptionCount = 19;
 	[[nodiscard]] static const std::array<option_descriptor, kOptionCount>&
 		option_table() noexcept;
 
@@ -861,21 +870,25 @@ public:
 	// carries a mask of the emulations it is on in (runtime/zsh_options.h);
 	// installing an emulation writes each row it covers through the same path
 	// `setopt` does, so a row lesh implements reaches lesh's real option.
-	// lesh's own `zsh` option goes with it, as an OPT_EMULATE row would: on
-	// for zsh and csh, off for sh and ksh.
+	// lesh's two presets, bash and lesh, are emulations the same way (#329):
+	// what the shell does is decided by the options alone, never by asking
+	// which emulation is in force. A new state is in the lesh preset.
 	struct emulation_mode {
-		emulation shell = emulation::zsh;
+		emulation shell = emulation::lesh;
 		bool fully = false;
 		friend bool operator==(emulation_mode, emulation_mode) = default;
 	};
 	[[nodiscard]] emulation_mode current_emulation() const noexcept { return _emulation; }
 	void install_emulation(emulation_mode mode);
-	// A zsh option by its row in zsh_opt::kTable, lesh's own where lesh has
-	// one (`clobber` is `noclobber` turned the other way) and the recorded bit
-	// otherwise. A state option (zsh_opt::X) is the caller's to judge.
+	// An option by its row (zsh_opt::at): lesh's own field where lesh has one
+	// (`clobber` is `noclobber` turned the other way), its bit of
+	// `options::flags` where lesh reads it, and the recorded bit otherwise.
+	// A table lookup and a load; a hot path reads `opts().on(...)` instead.
+	// A state option (zsh_opt::X) is the caller's to judge.
 	[[nodiscard]] bool zsh_option_on(size_t row) const noexcept;
 	void set_zsh_option(size_t row, bool on) noexcept;
-	// Whether the row is lesh's own option rather than a recorded one.
+	// Whether the row is one of lesh's own `set -o` fields rather than a
+	// flag or a recorded bit.
 	[[nodiscard]] static bool zsh_option_is_lesh(size_t row) noexcept;
 
 	// Everything an option write can change, for `emulate -c`, which runs its

@@ -197,6 +197,7 @@ TEST_F(TestBuiltinTest, BracketRequiresItsClosingBracket) {
 }
 
 TEST_F(TestBuiltinTest, FreshnessComparisonsAgainstAMissingFile) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#329, D11)
 	// A file that does not exist has no modification time: an existing file is
 	// NEWER than it, and it is OLDER than every existing file. test-p.tst asserts
 	// both (`XXXXX -ot newer` true, `newer -nt XXXXX` true) and bash answers the
@@ -219,6 +220,10 @@ TEST_F(TestBuiltinTest, FreshnessComparisonsAgainstAMissingFile) {
 	EXPECT_EQ(run("test " + missing + " -ot " + missing), 1);
 	EXPECT_EQ(run("test " + missing + " -ef " + present), 1);
 	EXPECT_EQ(run("test " + present + " -ef " + present), 0);
+	// The lesh preset is zsh's answer, newerthanmissing off (#329, D7).
+	state.install_emulation({emulation::lesh, true});
+	EXPECT_EQ(run("test " + missing + " -ot " + present), 1);
+	EXPECT_EQ(run("[ " + present + " -nt " + missing + " ]"), 1);
 	std::remove(present.c_str());
 }
 

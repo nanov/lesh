@@ -367,7 +367,8 @@ private:
 	// whether a pattern globs; no caller chooses whether `set -u` applies.
 	[[nodiscard]] expander make_expander(bool glob_enabled) noexcept {
 		return expander{_pool, _state, &_runner, glob_enabled, &_state,
-		                &_state, _state.opts().error_on_unset, _state.opts().zsh};
+		                &_state, _state.opts().error_on_unset,
+		                zsh_opt::option_flags{_state.opts().flags}};
 	}
 	[[nodiscard]] expander make_expander() noexcept {
 		return make_expander(!_state.opts().no_glob);

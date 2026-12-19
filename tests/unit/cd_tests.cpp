@@ -249,6 +249,7 @@ TEST_F(CdTest, DashEIsAcceptedWithPhysical) {
 }
 
 TEST_F(CdTest, ReadonlyPwdFailsAfterTheDirectoryHasChanged) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#329, D11)
 	// POSIX XBD 8.1 allows three answers here; this is dash's - the chdir is not
 	// undone, and cd reports that PWD no longer describes where the shell is.
 	EXPECT_EQ(run("readonly PWD; cd real 2>/dev/null"), 2);
@@ -281,6 +282,7 @@ TEST_F(CdTest, TheLastOfPwdsLAndPWins) {
 }
 
 TEST_F(CdTest, PwdFallsBackToTheRealDirectoryWhenPwdHasGoneStale) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#329, D11)
 	// `readonly PWD` then a cd is the one state that produces a stale PWD without
 	// the script having written a wrong one: the directory changed and the variable
 	// could not follow. POSIX `pwd -L` falls back when PWD does not name the current
@@ -292,6 +294,7 @@ TEST_F(CdTest, PwdFallsBackToTheRealDirectoryWhenPwdHasGoneStale) {
 }
 
 TEST_F(CdTest, AStalePwdDoesNotSteerALaterRelativeCd) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#329, D11)
 	// The other half of the same fallback, and the reason it is one rule rather than
 	// two: `cd` extends a relative operand onto the logical directory, so believing
 	// a stale PWD would resolve `inner` against a directory the shell has left.

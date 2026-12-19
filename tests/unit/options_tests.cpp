@@ -30,6 +30,10 @@ protected:
 	shell_state state;
 	lesh::testing::temp_path scratch;
 
+	// POSIX's `set` and `$-`, so the sh preset (#329, D11): the lesh preset
+	// has zsh's `notify` on, which `$-` reports as `b`.
+	void SetUp() override { state.install_emulation({emulation::sh, true}); }
+
 	int run(std::string_view src) {
 		const tree t = parse(pool, src);
 		tree_walking_executor ex{pool, state};
@@ -117,7 +121,7 @@ TEST_F(OptionsTest, DollarDashReportsTheLettersThatAreOn) {
 	// `$-` was not a parameter at all: the lexer produced it and the expander had
 	// no case for it, so it expanded to nothing and every `$-` case in option-p.tst
 	// and set-p.tst failed on a shell that had recorded the options correctly.
-	state.mutable_opts() = {};
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(capture("set -aef; echo \"[$-]\""), "[aef]\n");
 }
 

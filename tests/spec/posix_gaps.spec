@@ -822,14 +822,14 @@ b=B; readonly -- a=A b c=C; echo $a $b $c; readonly
 --- assigning to a readonly variable exits a non-interactive shell
 readonly a=1; echo $a; a=2; echo not reached
 
-# dash's words, whatever the prefix: `set -o zsh` words it as zsh does (#285
-# follow-up), and this is the case that says the default did not move.
+# dash's words, whatever the prefix: zshdiagnostics words it as zsh does (#285,
+# #329), and this is the case that says the sh preset did not move.
 --- a refused readonly assignment says so in dash's words, and exits
 (readonly r=1; r=2; echo not reached) 2>&1 | sed 's/.*\(r: is read only\)$/\1/'
 
-# `set -o zsh` makes a refused readonly write zsh's error abort, which an
+# errorabort makes a refused readonly write zsh's error abort, which an
 # `eval` contains and which spares a script when the prefix belongs to an
-# external command (#285). Without it nothing moved: dash exits for both.
+# external command (#285). The sh preset has it off, and dash exits for both.
 --- an eval does not contain a readonly assignment error
 readonly r=1; eval 'r=2' 2>/dev/null; echo not reached
 
@@ -1043,7 +1043,7 @@ set -o pipefail; exit 1 | exit 2 | exit 0; echo "b $?"; exit 3 | exit 0 | exit 0
 b 2
 c 3
 
---- set -o lists only the options the shell has [divergence: dash also lists interactive, stdin, emacs and debug, which POSIX does not name and lesh does not have; lesh lists leshnici and zsh (#283), and autosuggest, emacs, highlight and vi (#262), which POSIX does not name]
+--- set -o lists only the options the shell has [divergence: dash also lists interactive, stdin, emacs and debug, which POSIX does not name and lesh does not have; lesh lists leshnici (#165), and autosuggest, emacs, highlight and vi (#262), which POSIX does not name; `zsh` is a preset since #329, not an option]
 set -o
 === expect
 Current option settings
@@ -1065,7 +1065,6 @@ leshnici        off
 nolog           off
 pipefail        off
 vi              off
-zsh             off
 
 --- an incomplete test expression is an error rather than a crash [divergence: dash SEGFAULTS on `test x -a` and reports 139; POSIX leaves the two-argument case unspecified, and 2 with a diagnostic is the only answer that is not a crash]
 test x -a 2>/dev/null; echo $?

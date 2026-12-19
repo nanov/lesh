@@ -1,9 +1,12 @@
-# The conditional expression `[[ ... ]]` (#320) in lesh's script mode - `set -o
-# zsh` OFF - against bash, where bash and lesh agree. lesh follows zsh where the
-# two shells differ and `set -o zsh` is on (tests/spec_zsh_native/conditional.spec);
-# with it off, the three places they differ read as bash reads them: an
-# unquoted expansion in a pattern is a pattern, a quoted byte of a regex is
-# literal, and an existing file is newer than a missing one. ADR-0017.
+# The conditional expression `[[ ... ]]` (#320) in lesh's bash preset -
+# `--emulate bash` (#329) - against bash, where bash and lesh agree. lesh
+# follows zsh where the two shells differ in the lesh preset
+# (tests/spec_zsh_native/conditional.spec); in the bash preset the places
+# they differ read as bash reads them, each an option: an unquoted expansion
+# in a pattern is a pattern (globsubst), a quoted byte of a regex is literal
+# (rematchquoteliteral), an existing file is newer than a missing one
+# (newerthanmissing), and a bad regex is status 2 (rematcherrorstatus).
+# ADR-0017, ADR-0018.
 #
 # Needs bash 4 or later (CMakeLists.txt checks): macOS's /bin/bash 3.2 has no
 # `[[ -v` and exits on an `||`-tested `[[` under errexit. No case reads

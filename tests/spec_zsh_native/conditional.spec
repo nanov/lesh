@@ -1,5 +1,5 @@
-# The conditional expression `[[ ... ]]` (#320), with `set -o zsh` ON, against
-# `zsh -f`. docs/adr/0017-conditional-expression.md records the lexing and the
+# The conditional expression `[[ ... ]]` (#320), in the lesh preset (#329),
+# against `zsh -f`. docs/adr/0017-conditional-expression.md records the lexing and the
 # readings. tests/spec_bash/conditional.spec holds the half bash agrees with.
 #
 # A malformed `[[` is not here: zsh -c exits 1 for a parse error and lesh 2,

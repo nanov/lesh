@@ -27,11 +27,17 @@ namespace {
 // a plain assignment, a prefix, a `for` variable, `read`, `getopts`, `${x=v}` and
 // `$((x=1))` - because one central check that some writer bypasses is the same bug
 // in a different place.
+//
+// POSIX's readonly, so the sh preset (#329, D11): the lesh preset's zsh
+// readings - the error abort, `readonly` as `typeset -r` - are asserted in
+// typeset_tests.cpp.
 class ReadonlyTest : public ::testing::Test {
 protected:
 	lesh::buffer_pool pool{1024 * 64};
 	shell_state state;
 	lesh::testing::temp_path scratch;
+
+	void SetUp() override { state.install_emulation({emulation::sh, true}); }
 
 	int run(std::string_view src) {
 		const tree t = parse(pool, src);

@@ -281,9 +281,10 @@ TEST_F(Conditional, TheRightSideIsAPatternAndItsQuotedPartsAreLiteral) {
 }
 
 TEST_F(Conditional, AnExpansionInAPatternIsAPatternUnlessZshSaysOtherwise) {
+	state.install_emulation({emulation::bash, true});
 	EXPECT_EQ(run("p='a*'; [[ abc == $p ]]"), 0);  // bash, and zsh with globsubst
 	EXPECT_EQ(run("p='a*'; [[ abc == \"$p\" ]]"), 1);
-	state.mutable_opts().zsh = true;
+	state.install_emulation({emulation::lesh, true});
 	EXPECT_EQ(run("p='a*'; [[ abc == $p ]]"), 1);  // zsh without globsubst
 	EXPECT_EQ(run("p='a*'; setopt globsubst; [[ abc == $p ]]"), 0);
 }
@@ -307,6 +308,22 @@ TEST_F(Conditional, FilesAreTested) {
 	EXPECT_EQ(run("[[ -e " + file + ".none ]]"), 1);
 	EXPECT_EQ(run("[[ " + file + " -ef " + file + " ]]"), 0);
 	EXPECT_EQ(run("[[ -L " + file + " ]]"), 1);
+}
+
+// newerthanmissing (#329, D7): one option for `[[`, `test` and `[`.
+TEST_F(Conditional, NewerThanMissingDecidesAMissingOperand) {
+	const std::string file = scratch.file("f");
+	std::ofstream{file} << "x";
+	const std::string missing = file + ".none";
+	for (const char* form : {"[[ %s -nt %s ]]", "test %s -nt %s", "[ %s -nt %s ]"}) {
+		char line[1024];
+		std::snprintf(line, sizeof line, form, file.c_str(), missing.c_str());
+		EXPECT_EQ(run(line), 1) << form;  // zsh, the lesh preset
+		EXPECT_EQ(run(std::string{"setopt newerthanmissing; "} + line), 0) << form;
+		EXPECT_EQ(run(std::string{"emulate lesh; "} + line), 1) << form;
+		EXPECT_EQ(run(std::string{"emulate sh; "} + line), 0) << form;
+		state.install_emulation({emulation::lesh, true});
+	}
 }
 
 TEST_F(Conditional, AnUnknownConditionIsStatusTwo) {
@@ -346,18 +363,25 @@ TEST_F(Conditional, ARegexFillsZshsMatchVariables) {
 	EXPECT_EQ(var("BASH_REMATCH"), "<unset>");
 }
 
-TEST_F(Conditional, ARegexFillsBashRematchUnderShEmulation) {
-	EXPECT_EQ(capture("emulate sh; [[ abc =~ b(c) ]]; echo \"${BASH_REMATCH[@]}\" ${MATCH-unset}"),
+TEST_F(Conditional, ARegexFillsBashRematchUnderBashRematch) {
+	// -R: bashrematch is not OPT_EMULATE in zsh, so plain `emulate bash` leaves it.
+	EXPECT_EQ(capture("emulate -R bash; [[ abc =~ b(c) ]]; echo \"${BASH_REMATCH[@]}\" ${MATCH-unset}"),
 	          "bc c unset\n");
+	// zsh's sh emulation does not turn it on, and neither does lesh's (#329).
+	EXPECT_EQ(capture("emulate -R sh; unset BASH_REMATCH; [[ abc =~ b(c) ]]; "
+	                  "echo ${BASH_REMATCH-unset} $MATCH"),
+	          "unset bc\n");
 	EXPECT_EQ(capture("setopt bashrematch; [[ abc =~ b(c) ]]; echo \"${BASH_REMATCH[@]}\""),
 	          "bc c\n");
 }
 
-TEST_F(Conditional, RegexQuotingIsZshsUnderZshAndBashsOtherwise) {
+TEST_F(Conditional, RegexQuotingIsZshsUnlessRematchQuoteLiteral) {
+	state.install_emulation({emulation::bash, true});
 	EXPECT_EQ(run("[[ abc =~ \"b.\" ]]"), 1);  // bash: a quoted `.` is a dot
 	EXPECT_EQ(run("[[ a.c =~ a\".\"c ]]"), 0);
-	state.mutable_opts().zsh = true;
+	state.install_emulation({emulation::lesh, true});
 	EXPECT_EQ(run("[[ abc =~ \"b.\" ]]"), 0);  // zsh: the quotes are only removed
+	EXPECT_EQ(run("setopt rematchquoteliteral; [[ abc =~ \"b.\" ]]"), 1);
 }
 
 TEST_F(Conditional, CaseMatchOffMakesARegexCaseBlind) {
@@ -367,9 +391,8 @@ TEST_F(Conditional, CaseMatchOffMakesARegexCaseBlind) {
 
 TEST_F(Conditional, ABadRegexIsReported) {
 	EXPECT_NE(capture("re='('; [[ x =~ $re ]]", "2").find("failed to compile regex: "), std::string::npos);
-	EXPECT_EQ(run("re='('; [[ x =~ $re ]]"), 2);
-	state.mutable_opts().zsh = true;
-	EXPECT_EQ(run("re='('; [[ x =~ $re ]]"), 1);
+	EXPECT_EQ(run("re='('; [[ x =~ $re ]]"), 1);  // zsh, the lesh preset
+	EXPECT_EQ(run("setopt rematcherrorstatus; re='('; [[ x =~ $re ]]"), 2);  // bash
 }
 
 TEST_F(Conditional, ErrexitSeesAFalseConditional) {

@@ -202,12 +202,12 @@ enum class word_role : uint32_t {
 	// globbed - the case subject's treatment.
 	cond_operand = 5,
 	// The right side of `==`, `=` and `!=`: a case pattern's treatment, except
-	// that under `set -o zsh` without `globsubst` an expansion's value is text,
-	// as in zsh (ADR-0017).
+	// that without `globsubst` an expansion's value is text, as in zsh
+	// (ADR-0017).
 	cond_pattern = 6,
-	// The right side of `=~`: one value for regcomp. Under `set -o zsh` quotes
-	// are only removed, as in zsh; otherwise a quoted byte is a literal one, as
-	// in bash.
+	// The right side of `=~`: one value for regcomp. Without
+	// `rematchquoteliteral` quotes are only removed, as in zsh; with it a
+	// quoted byte is a literal one, as in bash (ADR-0018).
 	cond_regex = 7,
 };
 

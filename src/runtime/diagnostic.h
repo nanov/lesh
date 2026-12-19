@@ -136,7 +136,7 @@ inline void vreport(const char* fmt, std::va_list args) {
 // The message, positioned. `fmt` carries NO TRAILING NEWLINE: the alias chain
 // goes after it and the newline after that.
 //
-// ZSH'S PREFIX, for the diagnostics `set -o zsh` words as zsh does (#285
+// ZSH'S PREFIX, for the diagnostics zshdiagnostics words as zsh does (#285
 // follow-up). zsh 5.9's zwarning: its `scriptname`, then the command when there
 // is one, then the line - `ro.zsh:3:`, `(eval):local:1:`, `f:2:`,
 // `fn:typeset:` - and no line when it is 0, which it is for a function
@@ -163,7 +163,7 @@ inline void write_zsh_prefix(std::FILE* out, std::string_view cmd) {
 		std::fputc(' ', out);
 }
 
-// A diagnostic worded as zsh words it: `report`'s twin for `set -o zsh`.
+// A diagnostic worded as zsh words it: `report`'s twin under zshdiagnostics (#329).
 // `cmd` is the builtin zsh names, or empty for none.
 __attribute__((format(printf, 2, 3)))
 inline void report_zsh(std::string_view cmd, const char* fmt, ...) {

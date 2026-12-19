@@ -889,10 +889,10 @@ void shell_state::report_readonly(std::string_view who, std::string_view name) {
 	const char* const why = t_refusal != nullptr ? t_refusal : "is read only";
 	t_readonly_reported = t_refusal == nullptr;
 	t_refusal = nullptr;
-	// zsh's words in zsh's place (#285 follow-up): `(eval):3: read-only
+	// zsh's words under zshdiagnostics (#285, #329): `(eval):3: read-only
 	// variable: r`, whichever builtin refused, and for a plain assignment too.
 	if (t_readonly_reported && g_diagnostic_state != nullptr &&
-	    g_diagnostic_state->opts().zsh) {
+	    g_diagnostic_state->opts().on(zsh_opt::opt::zshdiagnostics)) {
 		report_zsh({}, "read-only variable: %.*s", static_cast<int>(name.size()), name.data());
 		return;
 	}
@@ -1040,40 +1040,47 @@ bool shell_state::is_exported(std::string_view name) const {
 // `h` is the one lettered option POSIX gives no `-o` name; dash rejects the letter
 // outright and fails both hashondef cases in option-p.tst, so accepting and
 // reporting it is a deliberate divergence in lesh's favour.
+namespace {
+using options = shell_state::options;
+// At namespace scope rather than inside option_table() so the zsh rows' homes
+// (below, "LOCAL_OPTIONS ...") are built from it at compile time.
+constexpr std::array<shell_state::option_descriptor, shell_state::kOptionCount> kOptionTable = {{
+	{'a', "allexport", &options::all_export},
+	{'b', "notify",    &options::notify},
+	{'C', "noclobber", &options::no_clobber},
+	{'e', "errexit",   &options::exit_on_error},
+	{'f', "noglob",    &options::no_glob},
+	{'h', "",          &options::hash_all},
+	{'m', "monitor",   &options::monitor},
+	{'n', "noexec",    &options::no_exec},
+	{'u', "nounset",   &options::error_on_unset},
+	{'v', "verbose",   &options::verbose},
+	{'x', "xtrace",    &options::trace},
+	// lesh's own editor switches (#262), alphabetically among the
+	// letterless names for the reason `leshnici` gives below.
+	{'\0', "autosuggest", &options::autosuggest},
+	{'\0', "emacs",     &options::emacs},
+	{'\0', "highlight", &options::highlight},
+	{'\0', "ignoreeof", &options::ignore_eof},
+	// `leshnici` is lesh's own and has no letter (#165). It sits with the
+	// letterless names, alphabetically among them, because that is the order
+	// this half of the table already keeps and set-p.tst's round trip only
+	// needs it STABLE. A name POSIX does not have is listed by `set -o` all
+	// the same: a shell that accepts an option must say what it holds, which
+	// is the rule the four inert POSIX ones above are here under.
+	{'\0', "leshnici",  &options::leshnici},
+	{'\0', "nolog",     &options::no_log},
+	{'\0', "pipefail",  &options::pipefail},
+	{'\0', "vi",        &options::vi},
+	// `zsh` was a row here (#283) until #329 made `set -o zsh` mean
+	// `emulate zsh`: an alias for a preset is not a value `set +o` could
+	// list and restore.
+}};
+} // namespace
+
 const std::array<shell_state::option_descriptor, shell_state::kOptionCount>&
 shell_state::option_table() noexcept {
-	static constexpr std::array<option_descriptor, kOptionCount> table = {{
-		{'a', "allexport", &options::all_export},
-		{'b', "notify",    &options::notify},
-		{'C', "noclobber", &options::no_clobber},
-		{'e', "errexit",   &options::exit_on_error},
-		{'f', "noglob",    &options::no_glob},
-		{'h', "",          &options::hash_all},
-		{'m', "monitor",   &options::monitor},
-		{'n', "noexec",    &options::no_exec},
-		{'u', "nounset",   &options::error_on_unset},
-		{'v', "verbose",   &options::verbose},
-		{'x', "xtrace",    &options::trace},
-		// lesh's own editor switches (#262), alphabetically among the
-		// letterless names for the reason `leshnici` gives below.
-		{'\0', "autosuggest", &options::autosuggest},
-		{'\0', "emacs",     &options::emacs},
-		{'\0', "highlight", &options::highlight},
-		{'\0', "ignoreeof", &options::ignore_eof},
-		// `leshnici` is lesh's own and has no letter (#165). It sits with the
-		// letterless names, alphabetically among them, because that is the order
-		// this half of the table already keeps and set-p.tst's round trip only
-		// needs it STABLE. A name POSIX does not have is listed by `set -o` all
-		// the same: a shell that accepts an option must say what it holds, which
-		// is the rule the four inert POSIX ones above are here under.
-		{'\0', "leshnici",  &options::leshnici},
-		{'\0', "nolog",     &options::no_log},
-		{'\0', "pipefail",  &options::pipefail},
-		{'\0', "vi",        &options::vi},
-		// lesh's own, as leshnici is (#283): zsh's readings where sh's conflict.
-		{'\0', "zsh",       &options::zsh},
-	}};
-	return table;
+	return kOptionTable;
 }
 
 bool shell_state::apply_option_letter(options& o, char letter, bool enable) {
@@ -2058,68 +2065,81 @@ uint32_t shell_state::binding_level(std::string_view name) const noexcept {
 
 namespace {
 
-// Where each zsh option row lives in lesh's own table, when it does: the row
-// by its name, or by `no` and its name turned the other way (`clobber` is
-// `noclobber`). Built once from the two tables, so neither repeats the other.
-struct lesh_home {
+// Where each option row lives (#329): one of lesh's own `set -o` fields, by
+// the row's name or by `no` and its name turned the other way (`clobber` is
+// `noclobber`); else a bit of `options::flags` when lesh reads the row; else
+// a recorded bit. Built at compile time from the tables, so neither repeats
+// the other and no lookup pays for a guard.
+struct option_home {
 	bool shell_state::options::*field = nullptr;
 	bool inverted = false;
+	int8_t flag = -1;
 };
 
-const std::array<lesh_home, zsh_opt::kTable.size()>& lesh_homes() {
-	static const auto homes = [] {
-		std::array<lesh_home, zsh_opt::kTable.size()> out{};
-		for (size_t i = 0; i < zsh_opt::kTable.size(); ++i) {
-			const std::string_view name = zsh_opt::kTable[i].name;
-			for (const auto& row : shell_state::option_table()) {
-				if (row.name.empty())
-					continue;
-				if (row.name == name)
-					out[i] = {row.field, false};
-				else if (row.name.size() == name.size() + 2 && row.name.starts_with("no") &&
-				         row.name.substr(2) == name)
-					out[i] = {row.field, true};
-			}
+constexpr std::array<option_home, zsh_opt::kRowCount> kHomes = [] {
+	std::array<option_home, zsh_opt::kRowCount> out{};
+	for (size_t i = 0; i < zsh_opt::kRowCount; ++i) {
+		const std::string_view name = zsh_opt::at(i).name;
+		for (const auto& row : kOptionTable) {
+			if (row.name.empty())
+				continue;
+			if (row.name == name)
+				out[i] = {row.field, false, -1};
+			else if (row.name.size() == name.size() + 2 && row.name.starts_with("no") &&
+			         row.name.substr(2) == name)
+				out[i] = {row.field, true, -1};
 		}
-		return out;
-	}();
-	return homes;
-}
+		for (size_t f = 0; f < zsh_opt::kOptNames.size(); ++f)
+			if (zsh_opt::kOptNames[f] == name)
+				out[i].flag = static_cast<int8_t>(f);
+	}
+	return out;
+}();
+static_assert(std::none_of(kHomes.begin(), kHomes.end(), [](const option_home& h) {
+	return h.field != nullptr && h.flag >= 0;
+}));
 
 } // namespace
 
 bool shell_state::zsh_option_is_lesh(size_t row) noexcept {
-	return lesh_homes()[row].field != nullptr;
+	return kHomes[row].field != nullptr;
 }
 
 bool shell_state::zsh_option_on(size_t row) const noexcept {
-	const lesh_home& home = lesh_homes()[row];
+	const option_home& home = kHomes[row];
 	if (home.field != nullptr)
 		return (_options.*home.field) != home.inverted;
-	return recorded_option_flipped(row) != zsh_opt::kTable[row].on_by_default();
+	if (home.flag >= 0)
+		return (_options.flags >> home.flag & 1U) != 0;
+	return recorded_option_flipped(row) != zsh_opt::at(row).on_by_default();
 }
 
 void shell_state::set_zsh_option(size_t row, bool on) noexcept {
-	const lesh_home& home = lesh_homes()[row];
+	const option_home& home = kHomes[row];
 	if (home.field != nullptr) {
 		note_option_write();
 		write_option(_options, home.field, on != home.inverted);
 		return;
 	}
-	set_recorded_option_flipped(row, on != zsh_opt::kTable[row].on_by_default());
+	if (home.flag >= 0) {
+		note_option_write();
+		_options.set(static_cast<zsh_opt::opt>(home.flag), on);
+		return;
+	}
+	set_recorded_option_flipped(row, on != zsh_opt::at(row).on_by_default());
 }
 
 // zsh's installemulation: every row the emulation covers takes its value in
 // that emulation, the OPT_EMULATE rows for `emulate X`, every settable one for
-// `emulate -R X`. lesh's `zsh` option goes with the emulation.
+// `emulate -R X`. lesh's own rows (zsh_opt::kLeshTable) are rows like any
+// other, and so are its two presets.
 void shell_state::install_emulation(emulation_mode mode) {
 	note_option_write();
-	for (size_t row = 0; row < zsh_opt::kTable.size(); ++row) {
-		const zsh_option& o = zsh_opt::kTable[row];
+	for (size_t row = 0; row < zsh_opt::kRowCount; ++row) {
+		const zsh_option& o = zsh_opt::at(row);
 		if (o.emulated(mode.fully))
 			set_zsh_option(row, o.on_in(mode.shell));
 	}
-	_options.zsh = mode.shell == emulation::zsh || mode.shell == emulation::csh;
 	_emulation = mode;
 }
 
@@ -2159,7 +2179,7 @@ void shell_state::put_option_state(const option_state& saved) noexcept {
 void shell_state::restore_call(uint32_t level, bool restore_options) noexcept {
 	if (_options_saved_through == level) {
 		option_snapshot& top = _option_snapshots.back();
-		if (restore_options || zsh_option_on(static_cast<size_t>(zsh_opt::kLocalOptions)))
+		if (restore_options || _options.on(zsh_opt::opt::localoptions))
 			put_option_state(top.state);
 		// Still the entry state of every shallower call it covers.
 		if (top.highest == top.lowest)
@@ -2189,7 +2209,7 @@ void shell_state::restore_call(uint32_t level, bool restore_options) noexcept {
 
 void shell_state::note_trap_change(int signo) {
 	const auto level = static_cast<uint32_t>(_scope_marks.size());
-	if (level == 0 || !zsh_option_on(static_cast<size_t>(zsh_opt::kLocalTraps)))
+	if (level == 0 || !_options.on(zsh_opt::opt::localtraps))
 		return;
 	for (size_t i = _saved_traps.size(); i-- > 0 && _saved_traps[i].level == level;)
 		if (_saved_traps[i].signo == signo)

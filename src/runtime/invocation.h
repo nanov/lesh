@@ -2,7 +2,10 @@
 
 #include "runtime/shell_state.h"
 
+#include <cstdint>
 #include <optional>
+#include <utility>
+#include <vector>
 
 namespace lesh::runtime {
 
@@ -50,11 +53,22 @@ struct invocation {
 	// `-o` word would make this look like it had been named. The `-o` branch
 	// records it directly instead.
 	std::optional<bool> leshnici;
-	// `-o zsh` / `+o zsh` (#283), the same tri-state for the same reason.
+	// `-o zsh` / `+o zsh`: not an option since #329 but the presets, `emulate
+	// zsh` and `emulate sh`, applied over the starting preset and before the
+	// options the command line names.
 	std::optional<bool> zsh;
 	// `--emulate NAME` (#286), zsh's: the shell to emulate, read as `emulate`
 	// reads a name. Only as the very first argument, as in zsh.
 	std::optional<emulation> emulate;
+	// WHICH OF `options` THE COMMAND LINE WROTE, one bit per row of
+	// shell_state::option_table() (#329). main() installs the preset first and
+	// then only these, so `lesh --emulate csh` keeps csh's nounset and a
+	// plain `lesh` keeps the lesh preset's notify.
+	uint32_t options_named = 0;
+	// `-o NAME` for a name only the zsh option table knows (#319 item 8:
+	// `lesh -o shwordsplit`), as rows of zsh_opt::at and the value asked
+	// for, in command-line order. Applied after `options_named`.
+	std::vector<std::pair<uint16_t, bool>> zsh_options;
 	// Whether `-o vi`, `-o emacs` or either's `+o` was named (#262): if not, an
 	// interactive shell starts in emacs, as bash and zsh do.
 	bool editing_mode_named = false;

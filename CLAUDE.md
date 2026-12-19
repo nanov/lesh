@@ -55,6 +55,17 @@ release-binary measurement (an RSS curve, a bench number) keeps that one check.
 A command remembered from an older session that still sets it is harmless, and its
 output is the shell you wanted either way.
 
+**A plain lesh is the lesh preset, which is zsh - scripts and `-c` too** (#329,
+ADR-0018). `set -o zsh` is no longer an option but `emulate zsh`, and `set +o zsh`
+is `emulate sh`. Each corpus picks its preset: spec_dash runs lesh as `--emulate
+sh` (braces off, POSIX readonly), spec_bash as `--emulate bash`, spec_zsh as
+`-o shwordsplit -o globsubst +o nomatch` on both shells, spec_zsh_native plain.
+Conformance gets the sh preset from argv[0], since the yash suite runs the testee
+as `sh`. Probing a POSIX question by hand, run `lesh --emulate sh -c ...`; a bare
+`lesh -c` answers zsh's way. A unit test asserting POSIX's answer installs sh
+(`state.install_emulation({emulation::sh, true})`); a default `shell_state` is
+the lesh preset.
+
 **Never probe deep recursion or fork chains on the DEBUG binary - it panicked
 this machine twice (2026-12-17).** On macOS every process forked from the
 ASan build costs the kernel ~150k-330k `VM.map.entries` (release: ~70; bash

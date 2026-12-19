@@ -889,26 +889,34 @@ if(DASH_EXECUTABLE AND Python3_Interpreter_FOUND)
 	# ONE axis, because there is one shell. The corpus ran twice - once per front
 	# end - for as long as both were live (#8); #28 deleted legacy, and with it the
 	# axis that measured a quarantine against dash.
+	#
+	# Under the sh preset (#329, D11): a plain lesh is the lesh preset, which is
+	# zsh's, and dash is the POSIX reference, so lesh runs as `--emulate sh`.
 	add_test(NAME spec_dash
 		COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/spec_run.py
 			--shell $<TARGET_FILE:lesh>
+			--shell-arg=--emulate --shell-arg=sh
 			--ref ${DASH_EXECUTABLE}
 			${PROJECT_SOURCE_DIR}/tests/spec)
 else()
 	message(STATUS "spec_dash test skipped: need dash and python3")
 endif()
 # THE ZSH AXIS (#283): the curated zsh layer, against the shell it curates. Two
-# corpora because lesh has two readings of it, selected by `set -o zsh`:
-#   spec_zsh         OFF - lesh's script default - against zsh in its sh-like
-#                    mode: unquoted expansions split and glob, and a pattern
-#                    that matches nothing stays itself.
-#   spec_zsh_native  ON - the interactive default - against zsh's own defaults.
-# `-f` in both, or `zsh -c` sources the user's .zshenv.
+# corpora because the layer has two readings (#329, D11):
+#   spec_zsh         both shells with `-o shwordsplit -o globsubst +o nomatch`
+#                    (#319 item 8: lesh's command line takes zsh's names):
+#                    unquoted expansions split and glob, and a pattern that
+#                    matches nothing stays itself. Not a preset - sh would
+#                    also turn on ksharrays.
+#   spec_zsh_native  a plain lesh, the lesh preset, against zsh's defaults.
+# `-f` for zsh in both, or `zsh -c` sources the user's .zshenv.
 find_program(ZSH_EXECUTABLE zsh)
 if(ZSH_EXECUTABLE AND Python3_Interpreter_FOUND)
 	add_test(NAME spec_zsh
 		COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/spec_run.py
 			--shell $<TARGET_FILE:lesh>
+			--shell-arg=-o --shell-arg=shwordsplit --shell-arg=-o --shell-arg=globsubst
+			--shell-arg=+o --shell-arg=nomatch
 			--ref ${ZSH_EXECUTABLE}
 			--ref-arg=-f --ref-arg=-o --ref-arg=shwordsplit --ref-arg=-o --ref-arg=globsubst
 			--ref-arg=+o --ref-arg=nomatch
@@ -916,15 +924,14 @@ if(ZSH_EXECUTABLE AND Python3_Interpreter_FOUND)
 	add_test(NAME spec_zsh_native
 		COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/spec_run.py
 			--shell $<TARGET_FILE:lesh>
-			--shell-arg=-o --shell-arg=zsh
 			--ref ${ZSH_EXECUTABLE}
 			--ref-arg=-f
 			${PROJECT_SOURCE_DIR}/tests/spec_zsh_native)
 else()
 	message(STATUS "spec_zsh tests skipped: need zsh and python3")
 endif()
-# THE BASH AXIS (#320): where bash and lesh's script mode agree, `[[` first of
-# all. bash 4 or later: macOS's /bin/bash is 3.2, which has no `[[ -v` and
+# THE BASH AXIS (#320): where bash and lesh's bash preset agree, `[[` first of
+# all; lesh runs as `--emulate bash` (#329, D11). bash 4 or later: macOS's /bin/bash is 3.2, which has no `[[ -v` and
 # exits on an `||`-tested `[[` under errexit.
 find_program(BASH_EXECUTABLE NAMES bash HINTS /opt/homebrew/bin /usr/local/bin NO_DEFAULT_PATH)
 if(NOT BASH_EXECUTABLE)
@@ -938,6 +945,7 @@ if(BASH_EXECUTABLE AND LESH_BASH_MAJOR GREATER_EQUAL 4 AND Python3_Interpreter_F
 	add_test(NAME spec_bash
 		COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/spec_run.py
 			--shell $<TARGET_FILE:lesh>
+			--shell-arg=--emulate --shell-arg=bash
 			--ref ${BASH_EXECUTABLE}
 			${PROJECT_SOURCE_DIR}/tests/spec_bash)
 else()

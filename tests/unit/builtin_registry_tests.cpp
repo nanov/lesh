@@ -388,6 +388,7 @@ TEST_F(BuiltinRegistryTest, ABadConditionDoesNotStopTrapReadingTheRest) {
 }
 
 TEST_F(BuiltinRegistryTest, CommandDemotesTheFatalityAsWellAsTheAssignment) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#329, D11)
 	// POSIX XCU `command`: when the name is a special builtin, "the special
 	// properties in XCU 2.14 shall not occur" - and 2.14 names exactly two, the
 	// abort and the persisting assignment. lesh demoted the assignment and the
@@ -407,6 +408,7 @@ TEST_F(BuiltinRegistryTest, CommandDemotesTheFatalityAsWellAsTheAssignment) {
 }
 
 TEST_F(BuiltinRegistryTest, TheErrorClassesPosixMakesFatalStillAre) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#329, D11)
 	// One row of 2.8.1's table per line, each reached through a different special
 	// builtin. Every one of these agreed with dash before #66 and has to still.
 	EXPECT_EQ(capture("set -Z 2>/dev/null; echo notreached"), "");

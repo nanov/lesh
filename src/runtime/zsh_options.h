@@ -13,9 +13,14 @@
 // emulation, and `emulate -l X` gives the OPT_EMULATE set. The names are
 // `zsh -f -c 'set -o'`'s, sorted. A name lesh's own option table answers to
 // (`errexit`, `clobber` through `noclobber`, ...) is reached there and keeps
-// its real behaviour; every other one is a RECORDED option, one bit in
+// its real behaviour; a row lesh READS is one bit of `options::flags` (enum
+// `opt` below, #329); every other one is a RECORDED option, one bit in
 // shell_state (ADR-0015). zsh's alternative spellings (`dotglob`, ...) are
 // not rows: setopt resolves them first.
+//
+// lesh adds two presets to zsh's four, bash and lesh, and six options of its
+// own (kLeshTable): every behavioural difference between the presets is an
+// option, and a preset only sets options (ADR-0018).
 //
 // Header-only for runtime/diagnostic.h's reason, and because both
 // shell_state.cpp (emulation, LOCAL_OPTIONS) and builtin_typeset.cpp (setopt,
@@ -25,19 +30,25 @@
 #include <array>
 #include <cstdint>
 #include <string_view>
+#include <utility>
 
 namespace lesh::runtime {
 
-// The four shells zsh emulates, in the order of the mask bits below.
-enum class emulation : uint8_t { zsh, sh, ksh, csh };
+// The presets (#329): zsh's four emulations, then lesh's two, in the order of
+// the mask bits below. `lesh` is what a plain lesh starts in - prompt, script
+// and `-c` alike - and equals zsh on every row until the owner wants a
+// difference; `bash` is sh with bash's own answers where bash has them.
+enum class emulation : uint8_t { zsh, sh, ksh, csh, bash, lesh };
 
 namespace zsh_opt {
 inline constexpr uint8_t Z = 1u << 0;  // on under `emulate zsh`
 inline constexpr uint8_t S = 1u << 1;  // on under `emulate sh`
 inline constexpr uint8_t K = 1u << 2;  // on under `emulate ksh`
 inline constexpr uint8_t C = 1u << 3;  // on under `emulate csh`
-inline constexpr uint8_t E = 1u << 4;  // OPT_EMULATE: `emulate` without -R resets it
-inline constexpr uint8_t X = 1u << 5;  // OPT_SPECIAL: no emulation touches it
+inline constexpr uint8_t B = 1u << 4;  // on under `emulate bash` (lesh's preset)
+inline constexpr uint8_t L = 1u << 5;  // on under `emulate lesh` (lesh's preset)
+inline constexpr uint8_t E = 1u << 6;  // OPT_EMULATE: `emulate` without -R resets it
+inline constexpr uint8_t X = 1u << 7;  // OPT_SPECIAL: no emulation touches it
 
 [[nodiscard]] constexpr uint8_t bit(emulation e) noexcept {
 	return static_cast<uint8_t>(1u << static_cast<unsigned>(e));
@@ -60,7 +71,9 @@ struct zsh_option {
 };
 
 namespace zsh_opt {
-inline constexpr std::array<zsh_option, 185> kTable = {{
+// zsh's own columns, Z S K C plus E and X, as `zsh -f` reports them. kTable
+// below is these rows with lesh's two columns added.
+inline constexpr std::array<zsh_option, 185> kZshRows = {{
 	{"aliases", Z|S|K|C|E}, {"aliasfuncdef", S|K|E}, {"allexport", E},
 	{"alwayslastprompt", Z|S|K|C}, {"alwaystoend", 0}, {"appendcreate", S|K|E},
 	{"appendhistory", Z|S|K|C}, {"autocd", E}, {"autocontinue", 0}, {"autolist", Z|S|K|C},
@@ -115,45 +128,179 @@ inline constexpr std::array<zsh_option, 185> kTable = {{
 	{"typesettounset", S|K|E}, {"unset", Z|S|K|E}, {"verbose", 0}, {"vi", 0},
 	{"warncreateglobal", E}, {"warnnestedvar", E}, {"xtrace", 0}, {"zle", X},
 }};
+
+// THE TWO LESH COLUMNS, derived rather than written out so each is one rule a
+// reader can check against docs/adr/0018-emulation-presets.md:
+//   lesh = zsh on every row (decision D13); the static_assert below keeps it
+//          so until a row is meant to differ.
+//   bash = sh, except that bash expands braces, takes `!` history at a prompt
+//          and fills BASH_REMATCH, where zsh's sh emulation does none of the
+//          three (D1): ignorebraces off, banghist and bashrematch on.
+[[nodiscard]] constexpr uint8_t with_lesh_columns(const zsh_option& o) noexcept {
+	uint8_t m = o.mask;
+	if ((m & Z) != 0)
+		m |= L;
+	bool bash = (m & S) != 0;
+	if (o.name == "banghist" || o.name == "bashrematch")
+		bash = true;
+	else if (o.name == "ignorebraces")
+		bash = false;
+	if (bash)
+		m |= B;
+	return m;
+}
+
+inline constexpr std::array<zsh_option, 185> kTable = [] {
+	std::array<zsh_option, 185> out{};
+	for (size_t i = 0; i < kZshRows.size(); ++i)
+		out[i] = {kZshRows[i].name, with_lesh_columns(kZshRows[i])};
+	return out;
+}();
 static_assert(std::is_sorted(kTable.begin(), kTable.end(),
                              [](const zsh_option& a, const zsh_option& b) { return a.name < b.name; }));
+static_assert(std::all_of(kTable.begin(), kTable.end(), [](const zsh_option& o) {
+	return o.on_in(emulation::lesh) == o.on_in(emulation::zsh);
+}));
+
+// LESH'S OWN OPTIONS (#329): a behaviour where the shells differ and zsh has
+// no option to name it. Same shape and same columns as kTable, so `setopt`,
+// `emulate`, `[[ -o ]]` and the listing read them as they read zsh's; kept
+// apart so kTable stays "zsh 5.9's 185". Each is on under `emulate X` without
+// -R, as the behaviour-defining zsh rows are. Sorted.
+//   errorabort           a refused readonly write is zsh's error abort: status
+//                        1, contained by the nearest `eval`, `.` or subshell;
+//                        an external command's prefix fails that command only
+//   lastpipe             a pipeline's last stage runs in the shell (inert: #331)
+//   newerthanmissing     `-nt`/`-ot`: an existing file is newer than a missing
+//                        one, in `[[` and in `test` alike (D7)
+//   rematcherrorstatus   a `=~` regex that does not compile is status 2, not 1
+//   rematchquoteliteral  a quoted byte in a `=~` operand matches itself
+//   zshdiagnostics       diagnostics in zsh's form, `(eval):1: ...`
+inline constexpr std::array<zsh_option, 6> kLeshTable = {{
+	{"errorabort", Z|K|C|B|L|E}, {"lastpipe", Z|K|C|L|E},
+	{"newerthanmissing", S|K|B|E}, {"rematcherrorstatus", B|E},
+	{"rematchquoteliteral", B|E}, {"zshdiagnostics", Z|K|C|L|E},
+}};
+static_assert(std::is_sorted(kLeshTable.begin(), kLeshTable.end(),
+                             [](const zsh_option& a, const zsh_option& b) { return a.name < b.name; }));
+static_assert(std::all_of(kLeshTable.begin(), kLeshTable.end(), [](const zsh_option& o) {
+	return o.on_in(emulation::lesh) == o.on_in(emulation::zsh);
+}));
+
+// ONE ROW SPACE over both tables: zsh's 185 first, lesh's after them.
+inline constexpr size_t kRowCount = kTable.size() + kLeshTable.size();
+
+[[nodiscard]] constexpr const zsh_option& at(size_t row) noexcept {
+	return row < kTable.size() ? kTable[row] : kLeshTable[row - kTable.size()];
+}
 
 // The row spelled `name` (already lower case, no underscores), or -1.
 [[nodiscard]] constexpr int row(std::string_view name) noexcept {
-	const auto* it = std::lower_bound(
-		kTable.begin(), kTable.end(), name,
-		[](const zsh_option& r, std::string_view n) { return r.name < n; });
-	if (it == kTable.end() || it->name != name)
-		return -1;
-	return static_cast<int>(it - kTable.begin());
+	const auto find = [name](const auto& table) {
+		const auto* it = std::lower_bound(
+			table.begin(), table.end(), name,
+			[](const zsh_option& r, std::string_view n) { return r.name < n; });
+		return it == table.end() || it->name != name ? -1 : static_cast<int>(it - table.begin());
+	};
+	if (const int r = find(kTable); r >= 0)
+		return r;
+	if (const int r = find(kLeshTable); r >= 0)
+		return static_cast<int>(kTable.size()) + r;
+	return -1;
 }
+static_assert(std::none_of(kLeshTable.begin(), kLeshTable.end(), [](const zsh_option& o) {
+	return std::binary_search(kTable.begin(), kTable.end(), o, [](const zsh_option& a,
+	                                                              const zsh_option& b) {
+		return a.name < b.name;
+	});
+}));
 
 inline constexpr int kLocalOptions = row("localoptions");
 inline constexpr int kLocalTraps = row("localtraps");
 inline constexpr int kLocalPatterns = row("localpatterns");
 static_assert(kLocalOptions >= 0 && kLocalTraps >= 0 && kLocalPatterns >= 0);
-// The rows `[[` reads (#320): `=~` is case-blind with casematch off and fills
-// BASH_REMATCH with bashrematch on; a `==` pattern under `set -o zsh` takes an
-// expansion's value as a pattern only with globsubst on.
-inline constexpr int kCaseMatch = row("casematch");
-inline constexpr int kBashRematch = row("bashrematch");
-inline constexpr int kGlobSubst = row("globsubst");
-static_assert(kCaseMatch >= 0 && kBashRematch >= 0 && kGlobSubst >= 0);
 
-// zsh's reading of a shell's name, for `emulate NAME` and for argv[0]: a
-// leading `r` (restricted) is skipped, then `c` is csh, `k` ksh, `s` or `b`
-// sh, and anything else zsh.
+// THE OPTIONS LESH READS (#329), one bit each in shell_state::options::flags,
+// so every read is one AND on a word the reader already holds. A row here is
+// homed in the word, never in a recorded bit; `options{}` starts at the lesh
+// preset's values. Order is the bit number, nothing more.
+enum class opt : uint8_t {
+	shwordsplit,          // an unquoted Array element splits (scalars: #329 ticket)
+	globsubst,            // an expansion's value is a pattern
+	ksharrays,            // `$f[1]` is `$f` then `[1]`
+	posixidentifiers,     // `$#f` is `$#` then `f`
+	posixbuiltins,        // `readonly` is the POSIX special builtin
+	bashrematch,          // `=~` fills BASH_REMATCH, not MATCH/match
+	casematch,            // `=~` is case-sensitive
+	ignorebraces,         // no brace expansion
+	localoptions,
+	localtraps,
+	localpatterns,
+	lastpipe,
+	rematchquoteliteral,
+	newerthanmissing,
+	rematcherrorstatus,
+	errorabort,
+	zshdiagnostics,
+	count_,
+};
+inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> kOptNames = {
+	"shwordsplit", "globsubst", "ksharrays", "posixidentifiers", "posixbuiltins",
+	"bashrematch", "casematch", "ignorebraces", "localoptions", "localtraps",
+	"localpatterns", "lastpipe", "rematchquoteliteral", "newerthanmissing",
+	"rematcherrorstatus", "errorabort", "zshdiagnostics",
+};
+static_assert(kOptNames.size() <= 32);
+static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),
+                          [](std::string_view n) { return row(n) >= 0; }));
+
+[[nodiscard]] constexpr uint32_t flag(opt o) noexcept {
+	return uint32_t{1} << static_cast<unsigned>(o);
+}
+
+// The word a preset gives the options lesh reads.
+[[nodiscard]] constexpr uint32_t preset_flags(emulation e) noexcept {
+	uint32_t out = 0;
+	for (size_t i = 0; i < kOptNames.size(); ++i)
+		if (at(static_cast<size_t>(row(kOptNames[i]))).on_in(e))
+			out |= uint32_t{1} << i;
+	return out;
+}
+
+// The word as a value a reader keeps beside it - the expander snapshots it
+// once per construction. Explicit, so a `bool` cannot pass for one.
+struct option_flags {
+	uint32_t bits = preset_flags(emulation::lesh);
+	constexpr option_flags() noexcept = default;
+	explicit constexpr option_flags(uint32_t b) noexcept : bits(b) {}
+	[[nodiscard]] constexpr bool on(opt o) const noexcept { return (bits & flag(o)) != 0; }
+};
+
+// A shell's name, for `emulate NAME`, `--emulate NAME` and argv[0] (D3): the
+// exact names first, `dash` as sh, a leading `r` (restricted) skipped and the
+// exact names again; then zsh's first-letter rule, `c` csh, `k` ksh, `s` sh,
+// with `b` bash where zsh says sh, and `z` zsh. Anything else is lesh.
 [[nodiscard]] constexpr emulation emulation_named(std::string_view name) noexcept {
-	if (!name.empty() && name[0] == 'r')
-		name.remove_prefix(1);
-	const char c = name.empty() ? '\0' : name[0];
-	if (c == 'c')
-		return emulation::csh;
-	if (c == 'k')
-		return emulation::ksh;
-	if (c == 's' || c == 'b')
-		return emulation::sh;
-	return emulation::zsh;
+	constexpr std::pair<std::string_view, emulation> kExact[] = {
+		{"lesh", emulation::lesh}, {"zsh", emulation::zsh}, {"bash", emulation::bash},
+		{"sh", emulation::sh},     {"ksh", emulation::ksh}, {"csh", emulation::csh},
+		{"dash", emulation::sh},
+	};
+	for (int pass = 0; pass < 2; ++pass) {
+		for (const auto& [n, e] : kExact)
+			if (n == name)
+				return e;
+		if (pass == 0 && !name.empty() && name[0] == 'r')
+			name.remove_prefix(1);
+	}
+	switch (name.empty() ? '\0' : name[0]) {
+	case 'c': return emulation::csh;
+	case 'k': return emulation::ksh;
+	case 's': return emulation::sh;
+	case 'b': return emulation::bash;
+	case 'z': return emulation::zsh;
+	default: return emulation::lesh;
+	}
 }
 
 [[nodiscard]] constexpr std::string_view emulation_name(emulation e) noexcept {
@@ -162,8 +309,10 @@ static_assert(kCaseMatch >= 0 && kBashRematch >= 0 && kGlobSubst >= 0);
 	case emulation::sh: return "sh";
 	case emulation::ksh: return "ksh";
 	case emulation::csh: return "csh";
+	case emulation::bash: return "bash";
+	case emulation::lesh: return "lesh";
 	}
-	return "zsh";
+	return "lesh";
 }
 } // namespace zsh_opt
 

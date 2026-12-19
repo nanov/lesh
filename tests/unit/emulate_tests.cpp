@@ -49,33 +49,104 @@ TEST(EmulationTable, TheMasksAreZshs) {
 	EXPECT_TRUE(zsh_opt::kTable[row_of("localoptions")].on_in(emulation::ksh));
 }
 
-TEST(EmulationTable, ANameIsReadAsZshReadsIt) {
+// The two lesh columns (#329): lesh is zsh on every row, bash is sh but for
+// three rows, and lesh's own rows carry all six columns.
+TEST(EmulationTable, TheLeshColumnsAreDerived) {
+	for (size_t row = 0; row < zsh_opt::kRowCount; ++row) {
+		const zsh_option& o = zsh_opt::at(row);
+		EXPECT_EQ(o.on_in(emulation::lesh), o.on_in(emulation::zsh)) << o.name;
+		if (row < zsh_opt::kTable.size() && o.name != "banghist" && o.name != "bashrematch" &&
+		    o.name != "ignorebraces")
+			EXPECT_EQ(o.on_in(emulation::bash), o.on_in(emulation::sh)) << o.name;
+	}
+	EXPECT_TRUE(zsh_opt::kTable[row_of("bashrematch")].on_in(emulation::bash));
+	EXPECT_TRUE(zsh_opt::kTable[row_of("banghist")].on_in(emulation::bash));
+	EXPECT_TRUE(zsh_opt::kTable[row_of("ignorebraces")].on_in(emulation::sh));
+	EXPECT_FALSE(zsh_opt::kTable[row_of("ignorebraces")].on_in(emulation::bash));
+	EXPECT_EQ(zsh_opt::kRowCount, zsh_opt::kTable.size() + 6);
+	EXPECT_GE(zsh_opt::row("errorabort"), static_cast<int>(zsh_opt::kTable.size()));
+}
+
+TEST(EmulationTable, EachPresetSetsTheOptionsLeshReads) {
+	using zsh_opt::opt;
+	const auto in = [](emulation e, opt o) {
+		return zsh_opt::option_flags{zsh_opt::preset_flags(e)}.on(o);
+	};
+	EXPECT_EQ(zsh_opt::preset_flags(emulation::lesh), zsh_opt::preset_flags(emulation::zsh));
+	for (const opt o : {opt::shwordsplit, opt::globsubst, opt::ksharrays, opt::posixidentifiers,
+	                    opt::posixbuiltins, opt::ignorebraces, opt::newerthanmissing}) {
+		EXPECT_TRUE(in(emulation::sh, o));
+		EXPECT_FALSE(in(emulation::lesh, o));
+	}
+	for (const opt o : {opt::errorabort, opt::zshdiagnostics, opt::lastpipe}) {
+		EXPECT_TRUE(in(emulation::lesh, o));
+		EXPECT_FALSE(in(emulation::sh, o));
+	}
+	for (const opt o : {opt::bashrematch, opt::rematchquoteliteral, opt::rematcherrorstatus,
+	                    opt::errorabort, opt::newerthanmissing, opt::shwordsplit}) {
+		EXPECT_TRUE(in(emulation::bash, o));
+	}
+	EXPECT_FALSE(in(emulation::bash, opt::ignorebraces));
+	EXPECT_FALSE(in(emulation::bash, opt::zshdiagnostics));
+	EXPECT_TRUE(in(emulation::lesh, opt::casematch));
+}
+
+TEST(EmulationTable, ANameIsReadAsD3Says) {
 	EXPECT_EQ(zsh_opt::emulation_named("sh"), emulation::sh);
-	EXPECT_EQ(zsh_opt::emulation_named("bash"), emulation::sh);
+	EXPECT_EQ(zsh_opt::emulation_named("dash"), emulation::sh);
+	EXPECT_EQ(zsh_opt::emulation_named("bash"), emulation::bash);
+	EXPECT_EQ(zsh_opt::emulation_named("rbash"), emulation::bash);
+	EXPECT_EQ(zsh_opt::emulation_named("bash5"), emulation::bash);
 	EXPECT_EQ(zsh_opt::emulation_named("rksh"), emulation::ksh);
 	EXPECT_EQ(zsh_opt::emulation_named("csh"), emulation::csh);
-	EXPECT_EQ(zsh_opt::emulation_named("lesh"), emulation::zsh);
-	EXPECT_EQ(zsh_opt::emulation_named(""), emulation::zsh);
-	EXPECT_EQ(zsh_opt::emulation_named("r"), emulation::zsh);
+	EXPECT_EQ(zsh_opt::emulation_named("zsh"), emulation::zsh);
+	EXPECT_EQ(zsh_opt::emulation_named("zsh-5.9"), emulation::zsh);
+	EXPECT_EQ(zsh_opt::emulation_named("lesh"), emulation::lesh);
+	EXPECT_EQ(zsh_opt::emulation_named("whatever"), emulation::lesh);
+	EXPECT_EQ(zsh_opt::emulation_named(""), emulation::lesh);
+	EXPECT_EQ(zsh_opt::emulation_named("r"), emulation::lesh);
 }
 
 // --- the state ------------------------------------------------------------------
 
+// D11: what a plain `lesh script` gets is what `emulate -R lesh` installs.
+TEST(ShellStateEmulation, ANewStateIsTheLeshPreset) {
+	const shell_state fresh;
+	shell_state installed;
+	installed.install_emulation({emulation::lesh, true});
+	EXPECT_EQ(fresh.current_emulation().shell, emulation::lesh);
+	EXPECT_EQ(fresh.opts().flags, installed.opts().flags);
+	for (size_t row = 0; row < zsh_opt::kRowCount; ++row)
+		EXPECT_EQ(fresh.zsh_option_on(row), installed.zsh_option_on(row)) << zsh_opt::at(row).name;
+}
+
 TEST(ShellStateEmulation, InstallingAnEmulationWritesEveryRowItCovers) {
 	shell_state state;
-	state.mutable_opts().zsh = true;
 	state.mutable_opts().exit_on_error = true;
 	state.install_emulation({emulation::sh, false});
 	EXPECT_TRUE(on(state, "shwordsplit"));
+	EXPECT_TRUE(state.opts().on(zsh_opt::opt::shwordsplit));  // homed in the word
+	EXPECT_FALSE(state.opts().on(zsh_opt::opt::errorabort));  // a lesh row, OPT_EMULATE
 	EXPECT_TRUE(on(state, "banghist"));  // not OPT_EMULATE: only -R resets it
 	EXPECT_FALSE(state.opts().exit_on_error);  // lesh's own errexit, reached by name
-	EXPECT_FALSE(state.opts().zsh);
 	EXPECT_EQ(state.current_emulation().shell, emulation::sh);
 	state.install_emulation({emulation::sh, true});
 	EXPECT_FALSE(on(state, "banghist"));
 	state.install_emulation({emulation::csh, false});
-	EXPECT_TRUE(state.opts().zsh);
+	EXPECT_FALSE(state.opts().on(zsh_opt::opt::shwordsplit));
 	EXPECT_TRUE(on(state, "cshnullglob"));
+	state.install_emulation({emulation::csh, true});
+	EXPECT_TRUE(state.opts().error_on_unset);  // csh's `nounset`
+}
+
+TEST(ShellStateEmulation, AFlagRowIsReadAndWrittenThroughTheWord) {
+	shell_state state;
+	const size_t row = row_of("globsubst");
+	EXPECT_FALSE(state.zsh_option_on(row));
+	state.set_zsh_option(row, true);
+	EXPECT_TRUE(state.opts().on(zsh_opt::opt::globsubst));
+	EXPECT_TRUE(state.zsh_option_on(row));
+	EXPECT_FALSE(state.recorded_option_flipped(row));
 }
 
 TEST(ShellStateEmulation, LocalOptionsPutsBackWhatTheCallWasEnteredWith) {
@@ -143,8 +214,6 @@ protected:
 	shell_state state;
 	lesh::testing::temp_path scratch;
 
-	void SetUp() override { state.mutable_opts().zsh = true; }
-
 	int run(std::string_view src) {
 		const tree t = parse(pool, src);
 		tree_walking_executor ex{pool, state};
@@ -171,19 +240,36 @@ protected:
 } // namespace
 
 TEST_F(Emulate, WithNoOperandItNamesTheEmulation) {
-	EXPECT_EQ(capture("emulate; emulate sh; emulate; emulate -R ksh; emulate; emulate bash; emulate"),
-	          "zsh\nsh\nksh\nsh\n");
+	EXPECT_EQ(capture("emulate; emulate sh; emulate; emulate -R ksh; emulate; emulate bash; emulate; "
+	                  "emulate zsh; emulate"),
+	          "lesh\nsh\nksh\nbash\nzsh\n");
 }
 
 TEST_F(Emulate, ItSwitchesLeshsZshReadings) {
 	EXPECT_EQ(capture("s=abc; echo $s[1]; emulate sh; echo $s[1]; emulate zsh; echo $s[1]"),
 	          "a\nabc[1]\na\n");
+	// Under ksharrays not even an Array is subscripted unbraced (D6). `$a` is
+	// still every element, split: 0-based ksharrays is its own ticket.
+	EXPECT_EQ(capture("a=(x y); emulate bash; echo $a[2] $#a; emulate lesh; echo $a[2] $#a"),
+	          "x y[2] 0a\ny 2\n");
+}
+
+// `set -o zsh` is `emulate zsh`, `set +o zsh` is `emulate sh` (#329), and
+// `set -o` lists no `zsh`.
+TEST_F(Emulate, SetDashOZshIsAnAlias) {
+	EXPECT_EQ(capture("set +o zsh; emulate; set -o zsh; emulate; set -o | grep -c zsh"),
+	          "sh\nzsh\n0\n");
+	EXPECT_FALSE(state.opts().on(zsh_opt::opt::shwordsplit));
+}
+
+TEST_F(Emulate, IgnoreBracesTurnsBraceExpansionOff) {
+	EXPECT_EQ(capture("echo {a,b}; setopt ignorebraces; echo {a,b}; emulate bash; echo {a,b}"),
+	          "a b\n{a,b}\na b\n");
 }
 
 TEST_F(Emulate, DashLIsLocalToTheFunction) {
 	EXPECT_EQ(run("f() { emulate -L sh; }; f"), 0);
-	EXPECT_EQ(state.current_emulation().shell, emulation::zsh);
-	EXPECT_TRUE(state.opts().zsh);
+	EXPECT_EQ(state.current_emulation().shell, emulation::lesh);
 	EXPECT_FALSE(on(state, "shwordsplit"));
 	EXPECT_FALSE(on(state, "localoptions"));
 	EXPECT_EQ(run("g() { emulate sh; }; g"), 0);
@@ -192,7 +278,7 @@ TEST_F(Emulate, DashLIsLocalToTheFunction) {
 }
 
 TEST_F(Emulate, DashCPutsEverythingBack) {
-	EXPECT_EQ(capture("emulate -R sh -o cbases -c 'emulate; set -o noglob'; emulate"), "sh\nzsh\n");
+	EXPECT_EQ(capture("emulate -R sh -o cbases -c 'emulate; set -o noglob'; emulate"), "sh\nlesh\n");
 	EXPECT_FALSE(state.opts().no_glob);
 	EXPECT_FALSE(on(state, "cbases"));
 	EXPECT_TRUE(on(state, "banghist"));
@@ -201,7 +287,7 @@ TEST_F(Emulate, DashCPutsEverythingBack) {
 
 TEST_F(Emulate, AFunctionDefinedUnderDashCIsSticky) {
 	EXPECT_EQ(capture("emulate -R sh -c 'f() { emulate; setopt | grep -c nobanghist; }'; f; emulate"),
-	          "sh\n0\nzsh\n");
+	          "sh\n0\nlesh\n");
 	// Not listed under sh, where off is the default; and back on afterwards.
 	EXPECT_TRUE(on(state, "banghist"));
 	EXPECT_NE(state.lookup_function("f")->sticky, 0u);
@@ -228,7 +314,7 @@ TEST_F(Emulate, LocalTrapsPutsBackATrapTheCallSet) {
 TEST_F(Emulate, ABadFlagChangesNothing) {
 	EXPECT_EQ(run("emulate sh -o nosuch -c 'exit 9' 2>/dev/null"), 1);
 	EXPECT_EQ(run("emulate sh -x 2>/dev/null"), 1);
-	EXPECT_EQ(state.current_emulation().shell, emulation::zsh);
+	EXPECT_EQ(state.current_emulation().shell, emulation::lesh);
 	EXPECT_EQ(capture("emulate zsh -o nosuch", "2"), "lesh:emulate:1: no such option: nosuch\n");
 }
 
@@ -237,7 +323,7 @@ TEST_F(Emulate, DashLListsWithoutChangingAnything) {
 	EXPECT_NE(listed.find("\nshwordsplit\n"), std::string::npos);
 	EXPECT_NE(listed.find("\nlocaloptions\n"), std::string::npos);
 	EXPECT_EQ(listed.find("banghist"), std::string::npos);
-	EXPECT_EQ(state.current_emulation().shell, emulation::zsh);
+	EXPECT_EQ(state.current_emulation().shell, emulation::lesh);
 	EXPECT_FALSE(on(state, "shwordsplit"));
 }
 
@@ -258,7 +344,7 @@ TEST(EmulateInvocation, DashDashEmulateNamesTheEmulation) {
 	const invocation inv = parse_words({"lesh", "--emulate", "bash", "-c", "emulate"});
 	ASSERT_EQ(inv.error, nullptr);
 	ASSERT_TRUE(inv.emulate.has_value());
-	EXPECT_EQ(*inv.emulate, emulation::sh);
+	EXPECT_EQ(*inv.emulate, emulation::bash);
 	EXPECT_STREQ(inv.command_string, "emulate");
 }
 
@@ -271,4 +357,37 @@ TEST(EmulateInvocation, DashDashEmulateMustComeFirstWithItsArgument) {
 	ASSERT_NE(bare.error, nullptr);
 	EXPECT_STREQ(bare.error, "--emulate: argument required");
 	EXPECT_EQ(bare.error_status, 1);
+}
+
+// #329: the command line says which options it WROTE, so main() can apply
+// them over the preset instead of overwriting the preset with defaults.
+TEST(EmulateInvocation, OnlyTheNamedOptionsAreMarked) {
+	const invocation inv = parse_words({"lesh", "-e", "+o", "notify", "-c", ":"});
+	ASSERT_EQ(inv.error, nullptr);
+	const auto& table = shell_state::option_table();
+	for (size_t i = 0; i < table.size(); ++i) {
+		const bool named = (inv.options_named >> i & 1U) != 0;
+		EXPECT_EQ(named, table[i].name == "errexit" || table[i].name == "notify") << table[i].name;
+	}
+	EXPECT_TRUE(inv.options.exit_on_error);
+	EXPECT_FALSE(inv.options.notify);
+}
+
+// #319 item 8: zsh's option names on the command line, as spec_zsh runs lesh.
+TEST(EmulateInvocation, DashOTakesZshOptionNames) {
+	const invocation inv =
+		parse_words({"lesh", "-o", "shwordsplit", "-o", "globsubst", "+o", "nomatch", "-c", ":"});
+	ASSERT_EQ(inv.error, nullptr);
+	ASSERT_EQ(inv.zsh_options.size(), 3u);
+	EXPECT_EQ(inv.zsh_options[0], std::make_pair(static_cast<uint16_t>(row_of("shwordsplit")), true));
+	EXPECT_EQ(inv.zsh_options[2], std::make_pair(static_cast<uint16_t>(row_of("nomatch")), false));
+	EXPECT_EQ(inv.options_named, 0u);
+	EXPECT_NE(parse_words({"lesh", "-o", "nosuchoption"}).error, nullptr);
+}
+
+TEST(EmulateInvocation, DashOZshNamesAPreset) {
+	const invocation on = parse_words({"lesh", "-o", "zsh", "-c", ":"});
+	ASSERT_EQ(on.error, nullptr);
+	EXPECT_EQ(on.zsh, std::optional<bool>{true});
+	EXPECT_EQ(parse_words({"lesh", "+o", "zsh", "-c", ":"}).zsh, std::optional<bool>{false});
 }
