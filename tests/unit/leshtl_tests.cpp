@@ -4,9 +4,12 @@
 #include "leshtl/hash.h"
 #include "leshtl/inline_vector.h"
 #include "leshtl/name_table.h"
+#include "leshtl/ordered_name_table.h"
+#include "leshtl/small_string.h"
 #include "leshtl/stable_bytes.h"
 #include "leshtl/string.h"
 #include "leshtl/vector.h"
+#include "leshtl/vector_edit.h"
 
 #include <gtest/gtest.h>
 
@@ -549,6 +552,117 @@ TEST(LeshtlStableBytes, AViewSurvivesEveryLaterKeep) {
 		ASSERT_EQ(later[static_cast<size_t>(i)], long_text(i));
 	EXPECT_EQ(big.size(), huge.size());
 	EXPECT_EQ(bytes.bytes_kept(), 17u + 5000u * 40u + huge.size());
+}
+
+// --- Stage 6b: small_string, vector_edit, ordered_name_table --------------
+
+TEST(LeshtlSmallString, StaysInlineUpToNAndSpillsPastIt) {
+	lesh::tl::small_string<8> text{"12345678"};
+	const char* const inline_bytes = text.data();
+	EXPECT_EQ(text.capacity(), 8u);
+	text.push_back('9');
+	EXPECT_NE(text.data(), inline_bytes) << "nine bytes did not leave the object";
+	EXPECT_EQ(text, "123456789");
+	EXPECT_EQ(text.c_str()[9], '\0');
+	const std::size_t grown = text.capacity();
+	text.clear();
+	EXPECT_EQ(text.capacity(), grown) << "clear gave the block back";
+	text.append("ab");
+	EXPECT_EQ(std::string_view{text.c_str()}, "ab");
+}
+
+TEST(LeshtlSmallString, EditsInPlaceAndAgreesWithStdString) {
+	lesh::tl::small_string<> mine{"echo hello world"};
+	std::string theirs{"echo hello world"};
+	const auto both = [&](auto edit) {
+		edit(mine);
+		edit(theirs);
+		ASSERT_EQ(mine.view(), std::string_view{theirs});
+		ASSERT_EQ(mine.c_str()[mine.size()], '\0');
+	};
+	both([](auto& t) { t.replace(5, 5, "there, a much longer word than before"); });
+	both([](auto& t) { t.insert(0, "sudo "); });
+	both([](auto& t) { t.erase(0, 5); });
+	both([](auto& t) { t.insert(t.size(), 3, '!'); });
+	both([](auto& t) { t.resize(4); });
+	both([](auto& t) { t.resize(10, '-'); });
+	both([](auto& t) { t.replace(0, t.size(), ""); });
+	EXPECT_EQ(mine.find("x"), std::string_view::npos);
+}
+
+TEST(LeshtlSmallString, ReplacingWithItsOwnBytesReadsThemFirst) {
+	lesh::tl::small_string<4> text{"abcdef"};
+	text.replace(0, 1, text.view());   // the source is the string being written
+	EXPECT_EQ(text, "abcdefbcdef");
+	text.insert(2, text.view().substr(0, 3));
+	EXPECT_EQ(text, "ababccdefbcdef");
+}
+
+TEST(LeshtlSmallString, CopyAndMoveCarryBothStates) {
+	lesh::tl::small_string<> small{"short"};
+	lesh::tl::small_string<> large{std::string(100, 'x')};
+	lesh::tl::small_string<> copy_small = small;
+	lesh::tl::small_string<> copy_large = large;
+	EXPECT_EQ(copy_small, small);
+	EXPECT_EQ(copy_large, large);
+	EXPECT_NE(copy_large.data(), large.data());
+	const char* const block = large.data();
+	lesh::tl::small_string<> moved = std::move(large);
+	EXPECT_EQ(moved.data(), block) << "a spilled move copied the bytes";
+	EXPECT_TRUE(large.empty());   // NOLINT(bugprone-use-after-move): defined empty
+	moved = std::move(small);
+	EXPECT_EQ(moved, "short");
+	EXPECT_EQ(std::string{moved} + "!", "short!");
+}
+
+TEST(LeshtlVectorEdit, InsertEraseAssignAndEraseIf) {
+	lesh::tl::vector<int> v;
+	for (int i = 0; i < 5; ++i)
+		v.push_back(i);
+	lesh::tl::insert_at(v, 2, 9);
+	lesh::tl::insert_at(v, v.size(), 7);
+	EXPECT_EQ((std::vector<int>(v.begin(), v.end())), (std::vector<int>{0, 1, 9, 2, 3, 4, 7}));
+	lesh::tl::erase_at(v, 1, 2);
+	EXPECT_EQ((std::vector<int>(v.begin(), v.end())), (std::vector<int>{0, 2, 3, 4, 7}));
+	lesh::tl::erase_if(v, [](int x) { return x % 2 == 0; });
+	EXPECT_EQ((std::vector<int>(v.begin(), v.end())), (std::vector<int>{3, 7}));
+	lesh::tl::assign(v, 40, 1);
+	const std::size_t grown = v.capacity();
+	lesh::tl::assign(v, 3, 2);
+	lesh::tl::assign(v, 40, 3);
+	EXPECT_EQ(v.capacity(), grown) << "a size already seen reallocated";
+	EXPECT_EQ(v.size(), 40u);
+	EXPECT_EQ(v[39], 3);
+}
+
+TEST(LeshtlOrderedNameTable, ListsInNameOrderWhateverTheInsertOrder) {
+	lesh::tl::ordered_name_table<int> table;
+	std::map<std::string, int, std::less<>> model;
+	const char* const names[] = {"yank", "accept", "undo", "kill_line", "beginning", "zz", "a"};
+	int value = 0;
+	for (const char* name : names) {
+		ASSERT_TRUE(table.try_emplace(name, value).second);
+		model.emplace(name, value);
+		++value;
+	}
+	EXPECT_FALSE(table.try_emplace("undo", 99).second);
+	const int* const kept = table.find("undo");
+	EXPECT_TRUE(table.erase("kill_line"));
+	EXPECT_FALSE(table.erase("kill_line"));
+	model.erase("kill_line");
+	table.insert_or_assign("zz", 50);
+	model["zz"] = 50;
+	EXPECT_EQ(table.find("undo"), kept) << "an erase moved another entry";
+	ASSERT_EQ(table.size(), model.size());
+	std::size_t at = 0;
+	for (const auto& [name, held] : table) {
+		const auto& [want_name, want_value] = *std::next(model.begin(), static_cast<long>(at));
+		EXPECT_EQ(name, want_name);
+		EXPECT_EQ(held, want_value);
+		EXPECT_EQ(table.at(at).first, want_name);
+		++at;
+	}
+	EXPECT_EQ(at, model.size());
 }
 
 } // namespace
