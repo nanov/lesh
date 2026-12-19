@@ -556,25 +556,29 @@ public:
 		return base;
 	}
 
-	// Every region's text and name copied into one block the tree owns, and the
-	// regions pointed at the copies. After this nothing in the tree views bytes
-	// outside its source. Nothing at all for a tree with no region, which is
-	// every parse that substituted no alias.
+	// Every region's text, and every name not already in the source, copied into
+	// one block the tree owns, and the regions pointed at the copies. After this
+	// nothing in the tree views bytes outside its source. Nothing at all for a
+	// tree with no region, which is every parse that substituted no alias.
 	void own_region_text() noexcept {
 		if (_regions.empty())
 			return;
 		size_t total = 0;
 		for (const text_region& r : _regions)
-			total += r.text.size() + r.name.size();
+			total += r.text.size() + (in_source(r.name) ? 0 : r.name.size());
 		char* at = _region_bytes.extend(total);
 		// The sources are still the alias table's, live until the parse returns.
+		// A name is the word as spelled: in the source for an alias the user
+		// typed, in an outer body for one a body named.
 		for (text_region& r : _regions) {
 			std::memcpy(at, r.text.data(), r.text.size());
 			r.text = {at, r.text.size()};
 			at += r.text.size();
-			std::memcpy(at, r.name.data(), r.name.size());
-			r.name = {at, r.name.size()};
-			at += r.name.size();
+			if (!in_source(r.name)) {
+				std::memcpy(at, r.name.data(), r.name.size());
+				r.name = {at, r.name.size()};
+				at += r.name.size();
+			}
 		}
 	}
 
@@ -906,6 +910,12 @@ public:
 	}
 
 private:
+	[[nodiscard]] bool in_source(std::string_view text) const noexcept {
+		const auto at = reinterpret_cast<std::uintptr_t>(text.data());
+		const auto first = reinterpret_cast<std::uintptr_t>(_source.data());
+		return at >= first && at + text.size() <= first + _source.size();
+	}
+
 	std::string_view _source;
 	tl::arena_array<node> _nodes;
 	tl::arena_array<uint32_t> _children;
