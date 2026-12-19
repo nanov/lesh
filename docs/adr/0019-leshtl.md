@@ -277,6 +277,75 @@ offsets array instead of 100k strings. A call with arguments costs about 630
 fewer instructions. A call with none costs about 18 more, because a push writes
 a frame and an offset where the vector code moved three pointers.
 
+## Stage 4: functions, aliases and the command hash
+
+Every remaining map in `src/runtime` keyed by a name is a `name_table` now:
+`_functions`, `_aliases` (regular and global alike; lesh has no suffix
+aliases), `_user_homes` (the `~user` cache) and the command hash's entries.
+None keeps inline chunks: a shell that defines no function or alias never
+allocates for them. `seen_commands`, the history walk's dedup set, hashes
+with `tl::hash_bytes` instead of FNV-1a.
+
+Each table keeps the contract it had, and each contract has a test:
+
+- **A function body may unset or redefine itself.** The call runs from its own
+  reference to the body (`try_run_function`), so an `unset -f`, a
+  redefinition or 200 new definitions during the call leave the body alive
+  (`ExecutorTest.AFunction*`). A pipeline stage now looks the function up once
+  and carries the result to the call, as `run_simple_command` already did.
+- **An alias may be redefined while a tree that substituted it runs.** This one
+  was broken. A tree's alias regions viewed the table's bytes, so `for i in 1
+  2; do a; alias a='...'; done` read a rewritten string on the second pass and
+  `unalias a` in the loop read a freed one (ASan: heap-use-after-free). The
+  parser now copies each region's text, and each name not already in the
+  source, into a block the tree owns as it hands the tree over
+  (`tree::own_region_text`). A parse that substituted no alias copies nothing
+  (`ExecutorTest.ALoopKeepsTheAliasBodiesItWasParsedWith`).
+- **A remembered pathname stays put** while other names are remembered, and
+  goes with `hash -r`, `hash -d` of its name, a reassignment that does not fit
+  its block, or a `$PATH` change (`HashTable`). No caller holds one across a
+  command. `hash -r NAME` empties the table and then remembers NAME
+  (`UtilityHash.DashRWithANameEmptiesThenRemembersIt`).
+
+`command_hash.h` and `command_hash.cpp` name no banned type and joined the
+guard's migrated list. A pathname and the remembered `$PATH` are bytes the
+table owns through `tl::alloc`. `for_each_on_path` is a template over a
+`PATH_MAX` buffer, where it was a `std::function` over a `std::string`. A
+candidate of `PATH_MAX` bytes or more is skipped, which is what `access`
+answered for it with ENAMETOOLONG.
+
+**Order.** `alias`, `typeset -f`, `functions` and the `hash` listing sort, as
+before, so their output is byte-identical. The tables themselves iterate in
+insertion order. `function_storage_bytes` sums over the table and does not
+care about order. No listing printed hash order before this stage, and none
+does now.
+
+**An empty table answers before it hashes.** The parser asks the alias table
+about every command word. Hashing the word first made a script of 100k `:`
+lines 1.9% slower than the node map; `name_table::find` now tests for an empty
+table first.
+
+Release, instructions retired, median of 5 (`lesh -c true`: of 25), base
+90c05e7, all binaries in one directory:
+
+| case | system: before | after | change | default: before | after | change |
+|---|---:|---:|---:|---:|---:|---:|
+| `lesh -c true` | 23.84 M | 23.79 M | -0.2% | 24.40 M | 24.37 M | -0.1% |
+| #322 `while` loop, 1M | 7.291 G | 7.263 G | -0.4% | 6.969 G | 6.942 G | -0.4% |
+| #322 function loop, 1M calls | 8.730 G | 8.691 G | -0.5% | 8.416 G | 8.376 G | -0.5% |
+| a script defining 1000 functions | 38.98 M | 38.46 M | -1.3% | 39.63 M | 39.37 M | -0.7% |
+| 100 aliases, then 100k lines that each use one | 579.9 M | 583.5 M | +0.6% | 583.1 M | 586.8 M | +0.6% |
+| 100k lines of `:` | 407.5 M | 408.4 M | +0.2% | 411.0 M | 411.8 M | +0.2% |
+| `hash` of 50 externals, 2000 times (hits) | 154.0 M | 150.8 M | -2.1% | 154.0 M | 150.9 M | -2.0% |
+| `hash -r` and the same 50 again, 2000 times | 20.17 G | 20.00 G | -0.8% | 20.17 G | 19.99 G | -0.9% |
+
+The alias case is two changes pulling against each other. The table alone
+took 0.8% off it; the copy that fixes the use-after-free costs about 1.4%,
+some 60 instructions for each line that substitutes an alias. The 0.2% on
+plain lines is the tree's extra block member, constructed, moved and destroyed
+once per parse. `hash -r` is mostly `access` calls, so the table moves it
+less than it moves the hits.
+
 ## Exported symbols (#356)
 
 The `lesh` executable exports no symbols. On macOS it links with
