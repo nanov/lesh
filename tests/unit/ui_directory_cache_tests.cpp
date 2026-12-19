@@ -232,6 +232,83 @@ TEST_F(UiDirectoryCache, WarmingAtTheBoundaryTakesTheColdReadOffTheKeystroke) {
 	EXPECT_EQ(cache.reads(), 4u);
 }
 
+TEST_F(UiDirectoryCache, WithAWarmOwedTheHighlighterStatsAndReadsNothing) {
+	// #356: the boundary owes the warm and the prompt goes up first. A keystroke
+	// in between is answered right, one `stat` per directory, and leaves every
+	// read to the warm.
+	const std::string a = dir("a");
+	const std::string b = dir("b");
+	make_executable(b + "/deep");
+	make_plain(a + "/plain");
+	const std::string path = a + ":" + _tmp.file("absent") + ":" + b;
+	cache.owe_warm();
+	EXPECT_TRUE(cache.path_has_command(path, "deep"));
+	EXPECT_FALSE(cache.path_has_command(path, "plain"));
+	EXPECT_FALSE(cache.path_has_command(path, "nothing"));
+	EXPECT_EQ(cache.reads(), 0u) << "a cold keystroke read a directory";
+	EXPECT_FALSE(cache.path_watching()) << "a cold keystroke established the watch";
+	EXPECT_TRUE(cache.warm_owed());
+}
+
+TEST_F(UiDirectoryCache, TheWarmReadsOneDirectoryPerStep) {
+	const std::string a = dir("a");
+	const std::string b = dir("b");
+	const std::string c = dir("c");
+	make_executable(c + "/late");
+	const std::string path = a + ":" + _tmp.file("absent") + ":" + b + ":" + c;
+	cache.owe_warm();
+	EXPECT_FALSE(cache.warm_step(path));
+	EXPECT_EQ(cache.reads(), 1u);
+	// A keystroke between two steps: `a` from memory, `c` by `stat`.
+	EXPECT_TRUE(cache.path_has_command(path, "late"));
+	EXPECT_EQ(cache.reads(), 1u);
+	// The absent element costs no step of its own.
+	EXPECT_FALSE(cache.warm_step(path));
+	EXPECT_EQ(cache.reads(), 2u);
+	// A file that arrives mid-warm is in the read that follows it.
+	make_executable(c + "/arrived");
+	EXPECT_TRUE(cache.warm_step(path));
+	EXPECT_EQ(cache.reads(), 3u);
+	EXPECT_FALSE(cache.warm_owed());
+	EXPECT_TRUE(cache.path_has_command(path, "arrived"));
+	EXPECT_TRUE(cache.path_has_command(path, "late"));
+	EXPECT_EQ(cache.reads(), 3u) << "the warm cache read again on a keystroke";
+	// Nothing owed: a step is free.
+	EXPECT_TRUE(cache.warm_step(path));
+	EXPECT_EQ(cache.reads(), 3u);
+}
+
+TEST_F(UiDirectoryCache, APathChangedMidWarmRestartsIt) {
+	const std::string a = dir("a");
+	const std::string b = dir("b");
+	const std::string c = dir("c");
+	make_executable(c + "/only_c");
+	cache.owe_warm();
+	EXPECT_FALSE(cache.warm_step(a + ":" + b));
+	EXPECT_EQ(cache.reads(), 1u);
+	// `PATH=c:b` ran meanwhile: the side is re-targeted and the warm walks it.
+	const std::string changed = c + ":" + b;
+	EXPECT_TRUE(cache.path_has_command(changed, "only_c"));
+	EXPECT_FALSE(cache.warm_step(changed));
+	EXPECT_TRUE(cache.warm_step(changed));
+	EXPECT_EQ(cache.reads(), 3u);
+	EXPECT_TRUE(cache.path_has_command(changed, "only_c"));
+	EXPECT_EQ(cache.reads(), 3u);
+}
+
+TEST_F(UiDirectoryCache, TabWithAWarmOwedReadsWhatItLists) {
+	// Completion needs whole listings, so a cold Tab reads them on demand, as it
+	// did before #356 - and the warm that follows finds them loaded.
+	const std::string bin = dir("bin");
+	make_executable(bin + "/tool");
+	cache.owe_warm();
+	ASSERT_EQ(cache.sync_path(bin), 1u);
+	EXPECT_EQ(names_of(cache.path_listing(0)), (std::vector<std::string>{"tool"}));
+	EXPECT_EQ(cache.reads(), 1u);
+	EXPECT_TRUE(cache.warm_step(bin));
+	EXPECT_EQ(cache.reads(), 1u);
+}
+
 TEST_F(UiDirectoryCache, ARelativePathElementIsNeverCached) {
 	const std::string here = dir("here");
 	const std::string there = dir("there");

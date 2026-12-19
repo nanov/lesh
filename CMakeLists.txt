@@ -812,6 +812,21 @@ add_subdirectory("tools")
 # libraries"), and said nothing the libraries had not already said.
 add_executable(lesh src/main.cpp)
 target_link_libraries(lesh PRIVATE lesh_leshnici)
+# NO EXPORTED SYMBOLS (#356, ADR-0019 "Exported symbols"). The list is empty on
+# purpose: nothing loads a native module into lesh, and every symbol exported by
+# accident (~110 from LuaJIT, 14 C++ inline variables that made the image
+# WEAK_DEFINES) cost dyld ~0.6 M instructions at every launch. On Linux an
+# executable exports nothing without `-rdynamic`; `--exclude-libs,ALL` keeps
+# the archives' symbols out of the dynamic table should anything ask for one.
+# The Linux half is UNTESTED here (the owner's machine is macOS).
+if(APPLE)
+	target_link_options(lesh PRIVATE
+		"LINKER:-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/src/lesh.exports")
+	set_property(TARGET lesh APPEND PROPERTY LINK_DEPENDS
+		"${CMAKE_CURRENT_SOURCE_DIR}/src/lesh.exports")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	target_link_options(lesh PRIVATE "LINKER:--exclude-libs,ALL")
+endif()
 # `lesh --version` says which build this is and which heaps it runs (#350).
 target_compile_definitions(lesh PRIVATE
 	LESH_BUILD_TYPE="${CMAKE_BUILD_TYPE}"

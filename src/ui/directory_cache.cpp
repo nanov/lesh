@@ -199,6 +199,7 @@ void directory_cache::retarget_path(std::string_view path) {
 	_path.clear();
 	_path_value.assign(path);
 	_path_known = true;
+	_warm_next = 0;
 	// POSIX 2.6's split, as `shell_state_knowledge::split_path` makes it: an empty
 	// element is the working directory. A repeated element is walked once.
 	for (std::size_t at = 0;;) {
@@ -299,34 +300,69 @@ const directory_listing* directory_cache::path_listing(std::size_t index) {
 	return nullptr;
 }
 
-void directory_cache::warm_path(std::string_view path) {
+bool directory_cache::warm_step(std::string_view path) {
+	if (!_warm_owed)
+		return true;
+	// Re-synced every step: between two steps a keystroke may have drained the
+	// watch, and an assignment may have re-targeted the side, which rewinds
+	// `_warm_next`.
 	const std::size_t count = sync_path(path);
-	for (std::size_t i = 0; i < count; ++i) {
-		path_element& one = *_path[i];
+	while (_warm_next < count) {
+		path_element& one = *_path[_warm_next++];
 		settle(one);
-		if (one.state == element_state::watched && !one.listing._loaded
-		    && !load(one.listing, one.directory))
+		if (one.state != element_state::watched || one.listing._loaded)
+			continue;
+		if (!load(one.listing, one.directory))
 			one.state = element_state::uncached;
+		if (_warm_next < count)
+			return false;
+	}
+	_warm_owed = false;
+	return true;
+}
+
+void directory_cache::warm_path(std::string_view path) {
+	owe_warm();
+	while (!warm_step(path)) {
 	}
 }
+
+namespace {
+
+// The uncached answer: one `stat` of `dir/name`, not a readdir of a directory
+// nothing will remember.
+[[nodiscard]] bool probe_command(std::string_view directory, std::string_view name) {
+	if (directory.size() + 1 + name.size() >= kPathBytes)
+		return false;
+	char full[kPathBytes];
+	std::memcpy(full, directory.data(), directory.size());
+	full[directory.size()] = '/';
+	std::memcpy(full + directory.size() + 1, name.data(), name.size());
+	full[directory.size() + 1 + name.size()] = '\0';
+	struct ::stat info {};
+	return ::stat(full, &info) == 0 && S_ISREG(info.st_mode) && ::access(full, X_OK) == 0;
+}
+
+} // namespace
 
 bool directory_cache::path_has_command(std::string_view path, std::string_view name) {
 	const std::size_t count = sync_path(path);
 	for (std::size_t i = 0; i < count; ++i) {
 		path_element& one = *_path[i];
+		// COLD, WITH A WARM OWED (#356): a directory the warm has not read yet is
+		// asked the uncached way, and is neither added to the watch nor read here.
+		// Both are the warm's, and the warm is already on its way. An element
+		// known absent since this epoch stays skipped.
+		if (_warm_owed && !(one.state == element_state::watched && one.listing._loaded)) {
+			if (one.state == element_state::absent && one.absent_epoch == _epoch)
+				continue;
+			if (probe_command(one.directory, name))
+				return true;
+			continue;
+		}
 		settle(one);
 		if (one.state == element_state::uncached) {
-			// Today's question, asked today's way: one `stat` of `dir/name`, not a
-			// readdir of a directory nothing will remember.
-			if (one.directory.size() + 1 + name.size() >= kPathBytes)
-				continue;
-			char full[kPathBytes];
-			std::memcpy(full, one.directory.data(), one.directory.size());
-			full[one.directory.size()] = '/';
-			std::memcpy(full + one.directory.size() + 1, name.data(), name.size());
-			full[one.directory.size() + 1 + name.size()] = '\0';
-			struct ::stat info {};
-			if (::stat(full, &info) == 0 && S_ISREG(info.st_mode) && ::access(full, X_OK) == 0)
+			if (probe_command(one.directory, name))
 				return true;
 			continue;
 		}

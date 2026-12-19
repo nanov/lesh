@@ -1024,6 +1024,14 @@ struct rendering_mark {
 };
 } // namespace
 
+bool engine::places(const module* which) const noexcept {
+	for (const surface& one : _surfaces)
+		for (const step& each : one.program)
+			if (!each.group && each.place.core == which)
+				return true;
+	return false;
+}
+
 void engine::render_full(const state& given) {
 	const rendering_mark mark{_rendering};
 	// THE ONE FACT THE ENGINE SUPPLIES ITSELF (#260): read once, at construction.

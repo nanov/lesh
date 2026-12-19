@@ -804,6 +804,28 @@ TEST(UiPty, ALeadingSpaceKeepsACommandOutOfTheHistoryFile) {
 	EXPECT_EQ(entries, (std::vector<std::string>{"echo ordinary"}));
 }
 
+TEST(UiPty, UpTypedBeforeThePromptFindsTheHistoryTheIdleOpenReads) {
+	// #356: the history's first open is idle work after the first prompt. Its
+	// step runs before the loop reads a key, so an Up typed before the shell has
+	// even started - read in the loop's first turn - already walks the history
+	// a previous session left.
+	const scratch_home home{kRc};
+	{
+		lesh::ui::history::store storage;
+		storage.set_automatic_vacuum(false);
+		ASSERT_FALSE(storage.open(home.history_dir()).directory_unusable);
+		(void)storage.add("echo from-before-$((3+4))", "/", false);
+		ASSERT_TRUE(storage.save());
+	}
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	shell.type("\x1b[A\r");
+	EXPECT_TRUE(shell.wait_for("from-before-7")) << shell.uncoloured();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+	shell.type("\x04");
+	EXPECT_TRUE(shell.reap().has_value()) << "Ctrl-D did not end the session";
+}
+
 // `fc` over the session's history (#274), end to end: the listing numbers the
 // walk Up reads, `-s` substitutes and re-runs, `-e` runs an editor and then
 // what it left, and the history keeps the commands that RAN rather than the
@@ -1766,6 +1788,39 @@ TEST(UiPty, TheShellsOwnPathDecidesWhetherAnExternalIsKnown) {
 		<< "`grep` did not go unknown under an empty PATH; saw: " << shell.seen();
 	EXPECT_EQ(shell.count_of(kRunnable), runnable)
 		<< "nothing on this line can be runnable any more; saw: " << shell.seen();
+}
+
+TEST(UiPty, AKeyTypedBeforeThePathWarmFinishesIsHighlightedRight) {
+	// #356: the `$PATH` warm runs after the prompt is drawn, as idle work. The
+	// keys here are written before the shell has even started, so they are
+	// decoded with the warm still owed - forty directories of it, read one per
+	// turn - and the highlighter must answer from a cold cache: `grep` (last on
+	// the PATH) runnable, a name on no PATH unknown.
+	const std::string rc{kRc};
+	const scratch_home home{""};
+	std::string path;
+	for (int i = 0; i < 40; ++i) {
+		const std::string one = home.path() + "/bin" + std::to_string(i);
+		std::filesystem::create_directories(one);
+		for (int j = 0; j < 50; ++j)
+			std::ofstream{one + "/tool" + std::to_string(j)} << "#!/bin/sh\n";
+		path += one + ":";
+	}
+	{
+		std::ofstream rc_file{home.path() + "/.leshrc"};
+		rc_file << rc << "PATH='" << path << "'\"$PATH\"\n";
+	}
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	shell.type("grep");
+	ASSERT_TRUE(shell.wait_for(kRunnable))
+		<< "`grep` typed before the warm was not runnable; saw: " << shell.seen();
+	shell.type("\x03");
+	ASSERT_TRUE(shell.wait_for("^C"));
+	const std::size_t unknown = shell.count_of(kUnknown);
+	shell.type("zzznotacommand");
+	EXPECT_TRUE(shell.wait_for(kUnknown, unknown + 1))
+		<< "a name on no PATH was not unknown; saw: " << shell.seen();
 }
 
 TEST(UiPty, AnExtensionBuiltinIsRunnableInAnInteractiveShellWithNoPath) {

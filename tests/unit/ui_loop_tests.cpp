@@ -3996,3 +3996,119 @@ TEST(UiLoopExecution, AwaitingTheTTYPUTSITBACKInThePollSetWithoutMakingItATopic)
 	loop.leave_read();
 	hub.uninstall();
 }
+
+// ===========================================================================
+// Idle work (#356): after the frame, one step per slice, never in a command
+// ===========================================================================
+
+namespace {
+
+// A job of `steps` steps that records the editor's buffer at each one.
+struct idle_job {
+	int steps = 3;
+	int ran = 0;
+	std::vector<std::string> buffers;
+	const event_loop* loop = nullptr;
+
+	static bool step(void* self) {
+		idle_job& job = *static_cast<idle_job*>(self);
+		++job.ran;
+		if (job.loop != nullptr)
+			job.buffers.emplace_back(job.loop->editor().buffer.text());
+		return job.ran >= job.steps;
+	}
+};
+
+} // namespace
+
+TEST(UiLoopIdle, NothingRunsUntilAFrameIsOut) {
+	fake_tty tty;
+	event_loop loop{tty.fds(), pipe_options()};
+	idle_job job;
+	loop.set_idle_work(&idle_job::step, &job);
+	loop.owe_idle_work();
+	loop.enter_read();
+	EXPECT_EQ(loop.idle_fiber(), nullptr) << "a fiber before there was a frame";
+
+	// A turn with no frame in it gives the work nothing.
+	(void)loop.turn(0);
+	EXPECT_EQ(job.ran, 0);
+	EXPECT_EQ(loop.idle_fiber(), nullptr);
+
+	// The prompt, painted as `run` paints it: the work is woken, not yet run.
+	loop.render();
+	EXPECT_EQ(job.ran, 0) << "idle work ran before the prompt was on the screen";
+	ASSERT_NE(loop.idle_fiber(), nullptr);
+
+	// And the next turn's slices are its first steps.
+	(void)loop.turn(0);
+	EXPECT_GE(job.ran, 1);
+	loop.leave_read();
+}
+
+TEST(UiLoopIdle, AKeyTypedMidWorkIsHandledBetweenTwoSteps) {
+	fake_tty tty;
+	event_loop loop{tty.fds(), pipe_options()};
+	idle_job job;
+	job.loop = &loop;
+	loop.set_idle_work(&idle_job::step, &job);
+	loop.owe_idle_work();
+	loop.enter_read();
+	job.steps = 5;
+	loop.render();  // the prompt
+	// One step in each of a turn's two slices, the leading and the trailing.
+	(void)loop.turn(0);
+	ASSERT_EQ(job.ran, 2);
+
+	// A key typed mid-job is read after the leading step and handled before the
+	// trailing one: it waited for one step, not for the rest of the job.
+	tty.type("g");
+	(void)loop.turn(0);
+	EXPECT_EQ(buffer_of(loop), "g");
+	EXPECT_EQ(job.ran, 4);
+
+	(void)loop.turn(0);
+	EXPECT_EQ(job.ran, 5);
+	EXPECT_FALSE(loop.idle_work_owed());
+	EXPECT_EQ(job.buffers, (std::vector<std::string>{"", "", "", "g", "g"}));
+
+	// Done: the fiber parks, the poll may block again, and nothing steps on.
+	EXPECT_TRUE(loop.idle_fiber()->parked());
+	EXPECT_EQ(loop.poll_timeout_ms(), -1) << "finished idle work still holds the poll open";
+	tty.type("h");
+	(void)loop.turn(30);
+	EXPECT_EQ(job.ran, 5);
+	loop.leave_read();
+}
+
+TEST(UiLoopIdle, WorkOwedInsideACommandWaitsForTheNextFrame) {
+	fake_tty tty;
+	fake_shell shell;
+	event_loop loop{tty.fds(), pipe_options()};
+	idle_job job;
+	job.steps = 1;
+	loop.set_idle_work(&idle_job::step, &job);
+	loop.attach_shell(shell);
+	int ran_during_command = -1;
+	shell.on_execute = [&] {
+		ran_during_command = job.ran;
+		loop.owe_idle_work();
+	};
+	loop.enter_read();
+	(void)loop.turn(0);
+	EXPECT_EQ(loop.idle_fiber(), nullptr) << "nothing was owed, nothing to spawn";
+
+	tty.type("true");
+	(void)loop.turn(0);
+	(void)loop.accept_current_line();
+	EXPECT_EQ(ran_during_command, 0);
+	EXPECT_EQ(job.ran, 0) << "a step ran before the prompt after the command";
+	EXPECT_TRUE(loop.idle_work_owed());
+
+	// The prompt comes back on the next frame, and the step after it.
+	for (int i = 0; i < 4 && job.ran == 0; ++i)
+		(void)loop.turn(0);
+	EXPECT_EQ(job.ran, 1);
+	EXPECT_FALSE(loop.idle_work_owed());
+	loop.leave_read();
+}

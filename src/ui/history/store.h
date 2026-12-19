@@ -244,9 +244,10 @@ public:
 	// `history.new.log` into memory and opens it for append.
 	//
 	// NEVER FAILS in the sense that matters: every way this can go wrong is a
-	// field of `open_report` and a session that runs with less. Call it once,
-	// before the editor takes the terminal - the one warning it can print goes
-	// to stderr, and #98 forbids that over a live edit line.
+	// field of `open_report` and a session that runs with less. The one warning
+	// it can print goes to stderr, and #98 forbids that over a live edit line:
+	// the session opens it as idle work after the first prompt (#356) and
+	// repaints the frame below a warning when `warnings()` moved.
 	open_report open(const std::string& directory);
 
 	// --- Recording (ADR-0010 §Recording), LOOP THREAD ONLY -------------------

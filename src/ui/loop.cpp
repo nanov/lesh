@@ -1825,6 +1825,43 @@ void event_loop::tick_fibers() {
 	(void)_sched.tick(sliced_lanes);
 }
 
+// ---------------------------------------------------------------------------
+// Idle work (#356)
+// ---------------------------------------------------------------------------
+
+void event_loop::idle_body(fiber::scheduler& on, void* userdata) {
+	event_loop& self = *static_cast<event_loop*>(userdata);
+	// FOR EVER, like a reactor. A step owns nothing across the yield - each one
+	// is a whole call into the session - so a loop destroyed with this fiber
+	// suspended loses nothing with its stack.
+	for (;;) {
+		while (self._idle_owed) {
+			if (self._idle_step == nullptr || self._idle_step(self._idle_userdata))
+				self._idle_owed = false;
+			else
+				on.yield();
+		}
+		on.park();
+	}
+}
+
+void event_loop::start_idle_work() {
+	if (!_idle_owed || _idle_step == nullptr || _phase != phase::editing || _picking)
+		return;
+	// The group went down with the emitters at `quiesce` and stays down through
+	// `resume_after_execution`: only a frame brings it back, so a step owed at
+	// the command boundary never runs before the prompt that follows it.
+	if (_sched.group_parked(group_index(fiber_group::idle)))
+		(void)_sched.resume_group(group_index(fiber_group::idle));
+	if (_idle == nullptr) {
+		_idle = &_sched.spawn(&event_loop::idle_body, this, "idle",
+		                      group_index(fiber_group::idle));
+		return;
+	}
+	if (_idle->parked())
+		_sched.wake(*_idle);
+}
+
 reactor_lane& event_loop::lane_for(std::string_view name) {
 	for (const std::unique_ptr<reactor_lane>& each : _lanes) {
 		if (each->name == name)
@@ -2007,6 +2044,8 @@ void event_loop::render() {
 	if (_state.columns == 0 || _state.rows == 0) {
 		// "There is no honest picture of a screen whose size is unknown"
 		// (layout.h). Not an error: the size arrives with the first read entry.
+		// Nor a reason to hold idle work back for ever.
+		start_idle_work();
 		return;
 	}
 
@@ -2132,6 +2171,8 @@ void event_loop::render() {
 	_previous_input.prompt_pen = in.prompt_pen;
 	_previous_input.text_pen = in.text_pen;
 	LESH_LOG_TRACE(log::category::render, "rendered %zu bytes", _out.size());
+	// THE FRAME IS OUT, so whatever was waiting for it may start (#356).
+	start_idle_work();
 }
 
 // The user's palette, over leshper's (#216; §6.10's grammar, #101's "the shell's
@@ -2298,6 +2339,9 @@ void event_loop::quiesce() {
 		// group bit is written FROM the phase and never independently.
 		_phase = phase::executing;
 		_sched.park_group(group_index(fiber_group::emitters));
+		// And the idle work with them (#356): it touches what the command may
+		// change, and it comes back with the next frame, not with the resume.
+		_sched.park_group(group_index(fiber_group::idle));
 		if (_options.manage_terminal) {
 			settle_keyboard_query();
 			_terminal.leave_raw();

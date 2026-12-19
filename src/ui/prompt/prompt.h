@@ -1182,6 +1182,13 @@ public:
 	// request to be handed `$PS1` again.
 	[[nodiscard]] bool configured() const noexcept { return _configured; }
 
+	// Whether `which` is placed on any surface - a question about the program,
+	// asked by a caller deciding whether a fact is worth computing. The session
+	// asks it for `time` (#356): the wall clock is a `localtime_r`, and the
+	// first one in a process loads the time zone (~0.23 ms), which a prompt
+	// that shows no clock has no reason to pay for.
+	[[nodiscard]] bool places(const module* which) const noexcept;
+
 	// --- Saving and restoring (#277's reload, `lesh_prompt_save_*`) ---
 
 	// One surface's compiled program and template, and the configured flag; or

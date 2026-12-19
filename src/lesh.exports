@@ -1,0 +1,13 @@
+# The `lesh` executable's exported symbols on macOS (#356): NONE, on purpose.
+# Passed to the linker as `-exported_symbols_list`; see ADR-0019, "Exported
+# symbols". An empty list is not a mistake to fix: it is what keeps dyld from
+# coalescing weak definitions at every launch and drops the ~110 `lua_*`
+# symbols the binary used to export by accident.
+#
+# IF NATIVE LUA C PLUGINS ARE EVER ALLOWED, list exactly these patterns here
+# and nothing else, and re-enable `package.cpath` in src/lua/runtime.cpp:
+#   _lua_*
+#   _luaL_*
+#   _luaJIT_*
+# A plugin is then built with `-undefined dynamic_lookup` and never links a
+# libluajit of its own.

@@ -296,6 +296,11 @@ typedef struct lesh_prompt_placement {
  * ever existing - `lesh_prompt_text` on a surface built this way answers "",
  * the same rule a `place`-built surface always followed.
  *
+ * (The binary exports no symbols since #356 - ADR-0019 "Exported symbols" -
+ * so `ffi.C.lesh_*` does not resolve in lesh itself; the FFI form below is for
+ * a host that exports this ABI, and lesh's own Lua reaches it through its
+ * bindings, never `ffi.C` - ADR-0013.)
+ *
  * A Lua binding (LuaJIT FFI) needs nothing this header does not already say:
  *
  *     ffi.cdef[[ ...the four typedefs/declarations above, verbatim... ]]

@@ -443,6 +443,23 @@ TEST(UiPromptEngine, RegistersTheBuiltInsAndListsThemSorted) {
 	EXPECT_FALSE(which.module_exists("weather"));
 }
 
+TEST(UiPromptEngine, PlacesSaysWhetherAModuleIsOnAnySurface) {
+	// #356: the session reads the wall clock only when `time` is placed, so the
+	// first prompt of a shell without a clock never loads the time zone.
+	engine which;
+	EXPECT_FALSE(which.places(&prompt::kModuleTime)) << "the default prompt shows no clock";
+	EXPECT_TRUE(which.places(&prompt::kModulePath));
+	std::string error;
+	ASSERT_TRUE(which.set_template(surface_id::continuation, "{status}[{time::24hs}]> ", error))
+		<< error;
+	EXPECT_TRUE(which.places(&prompt::kModuleTime));
+	ASSERT_TRUE(which.set_template(surface_id::continuation, "> ", error)) << error;
+	EXPECT_FALSE(which.places(&prompt::kModuleTime));
+	// Inside a group too.
+	ASSERT_TRUE(which.set_template(surface_id::left, "{path}( {time}) > ", error)) << error;
+	EXPECT_TRUE(which.places(&prompt::kModuleTime));
+}
+
 TEST(UiPromptEngine, RegistrationReplacesAndValidatesTheName) {
 	engine which;
 	test_module first{"probe", "first"};

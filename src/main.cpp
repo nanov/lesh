@@ -24,6 +24,7 @@ x .d88"               z`    ^%    .uef^"
 	*/
 
 
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
@@ -122,6 +123,31 @@ std::string read_all(std::istream& in) {
 	return out;
 }
 
+// The terminal `fd` is, as `ttyname` names it, or null when it is not one.
+//
+// NOT `ttyname` ITSELF (#356): on macOS it goes through `devname_r`, which scans
+// `/dev` (367 entries) and cost ~0.55 ms of every interactive start, for a name
+// that only the log's startup line prints. The descriptor already knows its
+// path: `F_GETPATH` on macOS, the `/proc/self/fd` link on Linux. `ttyname` stays
+// the answer anywhere else, and wherever those two do not give one.
+const char* terminal_name(int fd, char (&into)[PATH_MAX]) {
+	if (::isatty(fd) == 0)
+		return nullptr;
+#if defined(__APPLE__)
+	if (::fcntl(fd, F_GETPATH, into) != -1)
+		return into;
+#elif defined(__linux__)
+	char link[32];
+	std::snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+	const ssize_t length = ::readlink(link, into, sizeof into - 1);
+	if (length > 0) {
+		into[length] = '\0';
+		return into;
+	}
+#endif
+	return ::ttyname(fd);
+}
+
 // Everything an INTERACTIVE shell has and a non-interactive one does not.
 //
 // #101's ordering, and it is the whole shape of this function: the state exists
@@ -164,7 +190,8 @@ int run_interactive(lesh::runtime::shell_state& state, lesh::tl::buffer_pool& po
 	// the answer is deliberately not checked.
 	lesh::log::options logging;
 	logging.interactive = true;
-	logging.tty = ttyname(STDIN_FILENO);
+	char tty_name[PATH_MAX];
+	logging.tty = terminal_name(STDIN_FILENO, tty_name);
 	logging.floor = "ansi+256+paste";
 	(void)lesh::log::configure_from_environment(logging);
 

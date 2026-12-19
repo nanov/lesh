@@ -276,3 +276,35 @@ build and from 16.7 to 11.2 MB on the default one: one byte block and one
 offsets array instead of 100k strings. A call with arguments costs about 630
 fewer instructions. A call with none costs about 18 more, because a push writes
 a frame and an offset where the vector code moved three pointers.
+
+## Exported symbols (#356)
+
+The `lesh` executable exports no symbols. On macOS it links with
+`-exported_symbols_list src/lesh.exports`, and that file lists nothing.
+Before this, the binary exported 646 symbols by accident: about 120 from
+LuaJIT (`lua_*`, `luaL_*`, `luaopen_*`, `luaJIT_*`) and the rest lesh's own
+C++, including 14 inline variables that marked the image `WEAK_DEFINES`, so
+dyld coalesced weak definitions at every launch. `lesh -c true` went from
+24.88 M to 24.31 M instructions (min of 21). `nm -gU` now prints nothing,
+`__mh_execute_header` included, and the binary still launches.
+
+The list is empty because nothing loads native code into lesh. `package.cpath`
+is already `""` (`src/lua/runtime.cpp`), `lesh.api` is `lua_CFunction`s and
+needs no export (ADR-0013), and lesh's Lua never reaches its own C ABI through
+`ffi.C`. `require` of a Lua module, `ffi.C` on libSystem functions, `ffi.new`
+and JIT-compiled traces were checked on the relinked binary.
+
+The cost is that a user's `ffi.C.lesh_*` call no longer resolves. ADR-0013
+already rejected `ffi.C` as the ABI's door.
+
+If native Lua C plugins are allowed later (the owner's call, 2026-12-19: not
+for now), the list gains exactly three patterns, `_lua_*`, `_luaL_*` and
+`_luaJIT_*`, and `package.cpath` is re-enabled. A plugin is built with
+`-undefined dynamic_lookup` and never links a libluajit of its own, so there is
+one Lua VM in the process. Do not "fix" the empty list back to an export-all
+default.
+
+On Linux the target links with `-Wl,--exclude-libs,ALL`. An ELF executable
+exports nothing without `-rdynamic`; the flag keeps the static archives'
+symbols out of the dynamic table if anything ever adds one. It is untested: the
+owner's machine is macOS.

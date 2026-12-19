@@ -166,12 +166,31 @@ public:
 	[[nodiscard]] std::size_t sync_path(std::string_view path);
 	[[nodiscard]] const directory_listing* path_listing(std::size_t index);
 
-	// Reads every cacheable `$PATH` directory that is not loaded, now. The
-	// session calls it at the command boundary, so the cold read - ~1.4 ms over
-	// a 28-element PATH, against ~0.3 us warm - lands after the command that
-	// changed `PATH` or installed something, and not on the next keystroke. A
-	// change from another terminal while the prompt is idle is still read on the
-	// keystroke that needs it. Nothing to do costs one compare and one drain.
+	// THE WARM, IN STEPS (#356). The cold read - ~1.8 ms over a 27-element PATH,
+	// against ~0.3 us warm - used to run at the command boundary, before the
+	// prompt was drawn, so every prompt (the first one included) waited for it.
+	// Now the boundary only OWES it (`owe_warm`), and the session pays it as idle
+	// work on a fiber after the prompt is on the screen: `warm_step` reads at
+	// most one directory and answers whether the warm is finished, so a key
+	// typed meanwhile waits for one `readdir`, not for all of them.
+	//
+	// WHILE A WARM IS OWED THE CACHE IS COLD, AND COLD IS NOT WRONG. Tab asks
+	// for listings and gets them, read on demand as before. The highlighter asks
+	// about one name, and a directory the warm has not read yet answers it the
+	// uncached way, one `stat` of `dir/name`, without being added to the watch
+	// or read on the keystroke: the answer is the same, and the read stays the
+	// warm's.
+	void owe_warm() noexcept {
+		_warm_owed = true;
+		_warm_next = 0;
+	}
+	void cancel_warm() noexcept { _warm_owed = false; }
+	[[nodiscard]] bool warm_owed() const noexcept { return _warm_owed; }
+	// One step of the warm against `path`: settles elements until one directory
+	// has been read, or the end. True when nothing is left owed.
+	bool warm_step(std::string_view path);
+	// The whole warm, now: every cacheable `$PATH` directory that is not loaded
+	// is read. Nothing to do costs one compare and one drain.
 	void warm_path(std::string_view path);
 
 	// --- The listing side --------------------------------------------------
@@ -231,6 +250,9 @@ private:
 	std::string _path_value;
 	bool _path_known = false;
 	std::vector<std::unique_ptr<path_element>> _path;
+	// A warm is owed (#356), and the element it reads next.
+	bool _warm_owed = false;
+	std::size_t _warm_next = 0;
 
 	file_watch _listing_watch;
 	std::vector<std::unique_ptr<listing_slot>> _listings;
