@@ -346,6 +346,94 @@ plain lines is the tree's extra block member, constructed, moved and destroyed
 once per parse. `hash -r` is mostly `access` calls, so the table moves it
 less than it moves the hits.
 
+## Stage 5: the history store
+
+`src/ui/history/store` no longer uses `shared_ptr`. Until this stage every
+`add` and every `resolve_pending` built a new view: one `make_shared` for the
+item, one for the view, and a vector holding a pointer per session item,
+published through the atomic `shared_ptr` accessors. A command cost O(session)
+and at least three heap blocks, and those accessors were what imported
+libc++'s `__get_sp_mut` and `__sp_mut::lock`/`unlock`.
+
+The model that replaces it:
+
+- **Rows.** The session's own items are rows in an append-only `tl::vector`,
+  their bytes in `tl::stable_bytes`, whose blocks never move. A row carries
+  three generation stamps: `born`, `dead` (a merge replaced it, or it was an
+  ephemeral item and the next command removed it) and `archived` (a vacuum
+  moved it into Tier 1). A row a view can see is never edited. A pending row
+  has no `born` stamp and is outside every view, so `resolve_pending` and
+  `replace_pending` edit it in place.
+- **Views are values.** A view is a generation, the row count at that
+  generation, and pointers to the log tier and the blob tier it reads.
+  Publishing copies it; nothing is allocated.
+- **Tiers are pinned.** The rows read from the log and the mapped
+  `history.data` are heap objects with a pin count and a `retired` flag. A
+  walk or a held cursor pins its view's tiers. A reload, a vacuum or a re-`open`
+  retires the old tiers; the second of the last release and the retirement
+  frees one.
+- **Walks read rows by index.** The row array can grow while a fiber is
+  suspended in the middle of a walk, so the walker holds indices, not
+  pointers, and re-reads the row on every step.
+- **The dedup table belongs to the store.** One walk at a time borrows it; a
+  walk that starts while another holds it builds its own. It was
+  `thread_local`.
+- **The store outlives its walks.** `~store` asserts that no walk or cursor is
+  open.
+
+`store.h` states the lifetime contract and `UiHistorySnapshot*` tests it under
+ASan: a held cursor yields exactly its snapshot, and every view it already
+returned stays valid, through appends that move the row array, an adjacent
+merge, an ephemeral item's removal, a pending command's resolve, a vacuum that
+reloads both tiers, and a re-`open` in another directory (`$LESH_HISTDIR`
+changed). A search that records commands from inside its own callback matches
+the view it started with. `UiHistoryView`'s two tests that walked from a
+second thread now interleave on one, which is how lesh walks (ADR-0011).
+`AllocationTest.RecordingACommandOnAWarmStoreNeverReachesTheHeap` asserts that
+recording ten commands into a store of 200 makes no heap call.
+
+Three behaviours change, none of them ADR-0010's: the constructor no longer
+allocates, `set_vacuum_hook` borrows its callable (a `tl::function_ref`, so
+the caller keeps it alive), and `history_source` walks take a
+`tl::function_ref`.
+
+leshtl gained four types for this: `tl::vector`, `tl::string` (no small-string
+buffer), `tl::function_ref` and `tl::stable_bytes`. `blob`, `locking`, `log`,
+`store` and `vacuum.h` joined the guard's migrated list; the directory went from
+265 banned uses in 17 files to 127 in 8. `directories`, `sqlite_reader`,
+`import` and `vacuum.cpp`'s index map are left for stage 6.
+
+`dyld_info -imports build/release/lesh`: 53 libc++ imports before, 50 after
+(the three `__sp_mut` symbols); libc++abi stays at 25. `__shared_weak_count`
+stays, because `leshper/state.h` still holds a `shared_ptr<editing_context>`.
+
+Release, system allocator, `tools/history_share_bench` in µs (append in ms),
+median of 5, base fdcc941, all binaries in one directory. The machine's load
+average was about 10 during the run, so small differences are noise:
+
+| case | before | after | change |
+|---|---:|---:|---:|
+| append 10k, in memory (ms) | 318.8 | 1.6 | -99.5% |
+| append 10k, on disk (ms) | 561.4 | 208.7 | -63% |
+| 100k history: open | 802 | 875 | +9% |
+| 100k history: first full walk | 3667 | 3211 | -12% |
+| 100k history: peak RSS after load (MB) | 24.3 | 20.3 | -16% |
+| owner's history: open | 66.8 | 66.6 | 0% |
+| prefix search, miss over 100k | 1543 | 1227 | -20% |
+| prefix search, sibling hit deep in the blob | 1511 | 1213 | -20% |
+| Ctrl-R, first character | 422 | 420 | 0% |
+| Ctrl-R, open | 4095 | 4256 | +4% |
+| re-walk to depth 1000 | 9.0 | 6.4 | -29% |
+
+`lesh -c true` is 23.49 M instructions before and 23.37 M after (-0.5%, median
+of 25). The time from start to the first prompt byte under a pty measured 4.2
+to 6.0 ms for both binaries across runs, so no change can be seen at that load.
+The default (mimalloc) build moves the same way. One case got slower: ten
+fresh stores walked one after another in a single process take 2480 µs per
+first walk against 1511. The base reused one `thread_local` dedup table across
+stores; each store now grows its own once. A shell holds one store, so the
+first walk of a cold process (the row above) is the case that matters.
+
 ## Exported symbols (#356)
 
 The `lesh` executable exports no symbols. On macOS it links with

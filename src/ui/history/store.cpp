@@ -2,14 +2,16 @@
 
 #include "ui/history/locking.h"
 #include "leshtl/hash.h"
+#include "leshtl/heap.h"
+#include "substrate/assert.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <new>
 #include <optional>
 #include <utility>
 
@@ -116,8 +118,8 @@ std::uint64_t g_now_override = 0;
 // it 0700 on a machine that did not have one would be this shell deciding
 // something for every other program. `~/.local/share/lesh` is ours alone, holds
 // every command the user has typed, and is 0700 (ADR-0010 §Placement).
-[[nodiscard]] bool make_directories(const std::string& path, ::mode_t leaf_mode) noexcept {
-	if (path.empty())
+[[nodiscard]] bool make_directories(std::string_view path, ::mode_t leaf_mode) noexcept {
+	if (path.empty() || path.size() >= PATH_MAX)
 		return false;
 
 	// A trailing slash would otherwise make the LEAF a parent - the loop below
@@ -127,20 +129,27 @@ std::uint64_t g_now_override = 0;
 	while (trimmed.size() > 1 && trimmed.back() == '/')
 		trimmed.remove_suffix(1);
 
-	std::string built;
-	built.reserve(trimmed.size());
+	// One stack buffer, cut at each slash in turn: `mkdir` wants a C string
+	// and every prefix of the path is one, given a NUL where the slash was.
+	char built[PATH_MAX];
+	std::memcpy(built, trimmed.data(), trimmed.size());
+	built[trimmed.size()] = '\0';
 	std::size_t at = 0;
 	while (at < trimmed.size()) {
 		const std::size_t slash = trimmed.find('/', at);
 		const std::size_t end = slash == std::string_view::npos ? trimmed.size() : slash;
-		built.assign(trimmed, 0, end);
 		at = end + 1;
 		// A leading '/' makes the first component empty; so does a doubled
 		// slash. Neither is a directory to create.
-		if (built.empty() || built == "/")
+		const std::string_view prefix = trimmed.substr(0, end);
+		if (prefix.empty() || prefix == "/")
 			continue;
+		const char saved = built[end];
+		built[end] = '\0';
 		const bool leaf = end == trimmed.size();
-		if (::mkdir(built.c_str(), leaf ? leaf_mode : 0755) != 0 && errno != EEXIST)
+		const bool made = ::mkdir(built, leaf ? leaf_mode : 0755) == 0 || errno == EEXIST;
+		built[end] = saved;
+		if (!made)
 			return false;
 	}
 
@@ -148,7 +157,7 @@ std::uint64_t g_now_override = 0;
 	// use. A regular file called `lesh` where the data directory belongs is the
 	// case that would otherwise be discovered by `open` failing three times.
 	struct ::stat info {};
-	return ::stat(built.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
+	return ::stat(built, &info) == 0 && S_ISDIR(info.st_mode);
 }
 
 // ---------------------------------------------------------------------------
@@ -156,25 +165,55 @@ std::uint64_t g_now_override = 0;
 // ---------------------------------------------------------------------------
 
 // How many times a `seen_commands` had to grow, process-wide. See
-// `history::scratch_growths` for why this exists.
-std::atomic<std::size_t> g_scratch_growths{0};
+// `history::scratch_growths` for why this exists. Plain, not atomic: one
+// thread (ADR-0011).
+std::size_t g_scratch_growths = 0;
+
+// Blocks for the tiers, from the entry point (ADR-0019).
+template <typename T, typename... Args>
+[[nodiscard]] T* make(Args&&... args) {
+	void* const raw = tl::alloc(sizeof(T));
+	if (raw == nullptr)
+		throw std::bad_alloc{};
+	return ::new (raw) T(std::forward<Args>(args)...);
+}
+
+template <typename T>
+void destroy(T* object) noexcept {
+	if (object == nullptr)
+		return;
+	object->~T();
+	tl::free(object);
+}
+
+} // namespace
 
 // The command lines a walk has already yielded.
 //
 // GENERATION-STAMPED, WHICH IS THE WHOLE TRICK. Clearing a hash table between
 // walks would be a memset of the whole table on a path that runs per keystroke;
 // bumping an integer is not. A slot whose stamp is not the current generation
-// is empty, whatever it holds - including the dangling `string_view` a previous
-// walk left in it, which is never read because the stamp says the slot is free.
+// is empty, whatever it holds - including the dangling pointer a previous walk
+// left in it, which is never read because the stamp says the slot is free.
 //
 // OPEN ADDRESSING with linear probing and a power-of-two mask, kept at or below
 // half load. It grows on demand and never shrinks, which is what makes the
-// SECOND walk on a thread allocate nothing at all.
-class seen_commands {
+// SECOND walk allocate nothing at all.
+//
+// A SLOT IS 24 BYTES (#350 stage 5): a 32-bit generation, the low 32 bits of
+// `tl::hash_bytes`, and the command's pointer and length. A walk over a 100k
+// history grows this to 256 Ki slots, so the slot's size is the walk's RSS; it
+// was 32.
+class store::seen_commands {
 public:
-	// Starts a walk. O(1), and the reason this class exists.
+	// Starts a walk. O(1), and the reason this class exists - except once in
+	// four billion walks, when the 32-bit stamp wraps and every slot is cleared.
 	void begin() noexcept {
-		++_generation;
+		if (++_generation == 0) {
+			for (slot& one : _slots)
+				one.generation = 0;
+			_generation = 1;
+		}
 		_live = 0;
 	}
 
@@ -186,17 +225,17 @@ public:
 
 		// tl::hash_bytes, not the FNV-1a byte loop this was (#350 stage 4): a
 		// dedup key compared in full on a match, so what it has to be is cheap.
-		const std::uint64_t hash = tl::hash_bytes(cmd);
+		const auto hash = static_cast<std::uint32_t>(tl::hash_bytes(cmd));
 		const std::size_t mask = _slots.size() - 1;
 		std::size_t at = static_cast<std::size_t>(hash) & mask;
 		while (true) {
 			slot& one = _slots[at];
 			if (one.generation != _generation) {
-				one = slot{_generation, hash, cmd};
+				one = slot{_generation, hash, cmd.data(), cmd.size()};
 				++_live;
 				return true;
 			}
-			if (one.hash == hash && one.cmd == cmd)
+			if (one.hash == hash && std::string_view{one.data, one.size} == cmd)
 				return false;
 			at = (at + 1) & mask;
 		}
@@ -204,18 +243,20 @@ public:
 
 private:
 	struct slot {
-		std::uint64_t generation = 0;
-		std::uint64_t hash = 0;
-		std::string_view cmd;
+		std::uint32_t generation = 0;
+		std::uint32_t hash = 0;
+		const char* data = nullptr;
+		std::size_t size = 0;
 	};
 
 	void grow() {
 		// 256 slots is 128 entries before the first growth, which covers every
 		// walk the autosuggester makes (it stops at the first strict extension)
 		// and most of what a search does. A history in the tens of thousands
-		// pays a handful of doublings ONCE per thread and then never again.
+		// pays a handful of doublings ONCE per table and then never again.
 		const std::size_t wanted = _slots.empty() ? 256 : _slots.size() * 2;
-		std::vector<slot> fresh(wanted);
+		tl::vector<slot> fresh;
+		fresh.resize(wanted);
 		const std::size_t mask = wanted - 1;
 		for (const slot& one : _slots) {
 			if (one.generation != _generation)
@@ -226,116 +267,198 @@ private:
 			fresh[at] = one;
 		}
 		_slots.swap(fresh);
-		g_scratch_growths.fetch_add(1, std::memory_order_relaxed);
+		++g_scratch_growths;
 	}
 
-	std::vector<slot> _slots;
+	tl::vector<slot> _slots;
 	std::size_t _live = 0;
-	// Starts at 1 so that a default-constructed slot (generation 0) is free.
-	std::uint64_t _generation = 0;
+	// Starts at 1 on the first `begin`, so that a value-initialised slot
+	// (generation 0) is free.
+	std::uint32_t _generation = 0;
 };
 
-// One dedup table per thread, reused across walks.
-//
-// THREAD-LOCAL AND NOT A MEMBER, because two walks can be in flight at once - a
-// reactor fiber suspended mid-walk while another reactor's slice starts one of
-// its own - and a member would be shared scratch on a lock-free read path. Not a stack array either, because a fixed capacity would mean a long
-// history silently stops deduplicating - and "the newest wins" would become
-// "the newest usually wins", which is not a rule.
-//
-// LSan sees this as reachable from thread-local storage, which it scans as a
-// root, so ADR-0007's count-at-exit is unaffected.
-thread_local seen_commands t_seen;
-thread_local bool t_seen_in_use = false;
+namespace {
 
-// Borrows the table, or brings its own if a walk is already using it.
+// Borrows the store's table, or brings its own if a walk is already using it.
 //
 // AN OVERLAPPING WALK IS NOT A THING THAT HAPPENS TODAY - the searcher's sink
 // does not walk history, and the two reactors that do never hold a walk across
 // each other's slices - but the failure if one ever did would be silent and
-// would look like a dedup bug three layers away. Five lines here instead.
+// would look like a dedup bug three layers away. A few lines here instead.
+template <typename Table>
 class seen_scope {
 public:
-	seen_scope() {
-		if (!t_seen_in_use) {
-			t_seen_in_use = true;
-			_owns_thread_local = true;
-			_set = &t_seen;
+	seen_scope(Table*& shared, bool& in_use) : _in_use(in_use) {
+		if (!in_use) {
+			in_use = true;
+			_owns_shared = true;
+			if (shared == nullptr)
+				shared = make<Table>();
+			_set = shared;
 		} else {
-			_own.emplace();
-			_set = &*_own;
+			_own = make<Table>();
+			_set = _own;
 		}
 		_set->begin();
 	}
 
 	~seen_scope() {
-		if (_owns_thread_local)
-			t_seen_in_use = false;
+		if (_owns_shared)
+			_in_use = false;
+		destroy(_own);
 	}
 
 	seen_scope(const seen_scope&) = delete;
 	seen_scope& operator=(const seen_scope&) = delete;
 
-	[[nodiscard]] seen_commands& operator*() const noexcept { return *_set; }
+	[[nodiscard]] Table& operator*() const noexcept { return *_set; }
 
 private:
-	seen_commands* _set = nullptr;
-	std::optional<seen_commands> _own;
-	bool _owns_thread_local = false;
+	bool& _in_use;
+	Table* _set = nullptr;
+	Table* _own = nullptr;
+	bool _owns_shared = false;
 };
 
 } // namespace
 
 // ---------------------------------------------------------------------------
+// The tiers a view pins (#350 stage 5)
+// ---------------------------------------------------------------------------
+
+// OTHER sessions' log frames, in APPEND ORDER (oldest first; the walk runs it
+// backwards), this session's own frames left out because the own tiers hold
+// them. A tail read APPENDS to the current tier - a view counted the rows it
+// saw, so it never sees the new ones - and a re-read starts a new tier.
+struct store::log_tier {
+	struct row {
+		std::string_view cmd;
+		std::string_view cwd;
+		std::uint64_t when = 0;
+		std::uint64_t session_id = 0;
+		std::int32_t exit_code = 0;
+	};
+	tl::vector<row> rows;
+	tl::stable_bytes bytes;
+	std::size_t pins = 0;
+	bool retired = false;
+};
+
+// The mapping. A view outliving a reload keeps the pages it points into alive
+// by its pin.
+struct store::blob_tier {
+	mapped_blob blob;
+	std::size_t pins = 0;
+	bool retired = false;
+};
+
+namespace {
+
+// THE OWNERSHIP RULE, in three verbs. A view PINS each tier it names; the store
+// RETIRES a tier when it stops being current; a retired tier with no pin left
+// is freed, by whichever of the two happened last. Plain counts: one thread.
+template <typename Tier>
+void pin(Tier* tier) noexcept {
+	if (tier != nullptr)
+		++tier->pins;
+}
+
+template <typename Tier>
+void release(Tier* tier) noexcept {
+	if (tier != nullptr && --tier->pins == 0 && tier->retired)
+		destroy(tier);
+}
+
+template <typename Tier>
+void retire(Tier* tier) noexcept {
+	if (tier == nullptr)
+		return;
+	tier->retired = true;
+	if (tier->pins == 0)
+		destroy(tier);
+}
+
+} // namespace
+
+// A view and its pins, for exactly as long as a walk or a cursor reads it.
+class store::pinned_view {
+public:
+	pinned_view(const store& owner, const view& taken) noexcept : _owner(&owner), _view(taken) {
+		pin(_view.logged);
+		pin(_view.blob);
+		++_owner->_readers;
+	}
+
+	~pinned_view() {
+		release(_view.logged);
+		release(_view.blob);
+		--_owner->_readers;
+	}
+
+	pinned_view(const pinned_view&) = delete;
+	pinned_view& operator=(const pinned_view&) = delete;
+
+	[[nodiscard]] const view& get() const noexcept { return _view; }
+
+private:
+	const store* _owner;
+	view _view;
+};
+
+// ---------------------------------------------------------------------------
 // Construction
 // ---------------------------------------------------------------------------
 
-store::store() : _session_id(generate_uuidv7().low) {
-	// A VIEW BEFORE ANY CALLER CAN ASK FOR ONE. `for_each_newest_first` is
-	// callable the instant this object exists - a worker could be handed the
-	// source before `open` is called - so the empty view is published here
-	// rather than left null for the walk to check.
-	publish();
-}
+// NOTHING IS ALLOCATED HERE. The empty view - generation 0, no rows, no tiers -
+// is a value, so `for_each_newest_first` is callable the instant this object
+// exists without a heap block for it, and a shell that never records a command
+// never allocates for its history.
+store::store() : _session_id(generate_uuidv7().low) {}
 
 store::~store() {
-	// ADR-0007. The mapping goes with the last view holding it; this is the
-	// descriptor the appender writes through, which is ours alone.
+	// THE CONTRACT (store.h): a store outlives its walks and cursors. The tiers
+	// would survive a cursor that broke it, and the rows it reads would not.
+	LESH_ASSERT(_readers == 0);
+	release(_view.logged);
+	release(_view.blob);
+	retire(_logged);
+	retire(_blob);
+	destroy(_seen);
+	// ADR-0007. The mapping goes with its tier; this is the descriptor the
+	// appender writes through, which is ours alone.
 	if (_log_fd >= 0)
 		::close(_log_fd);
 	if (_log_read_fd >= 0)
 		::close(_log_read_fd);
 }
 
-std::size_t store::scratch_growths() noexcept {
-	return g_scratch_growths.load(std::memory_order_relaxed);
-}
+std::size_t store::scratch_growths() noexcept { return g_scratch_growths; }
 
 // ---------------------------------------------------------------------------
 // Opening
 // ---------------------------------------------------------------------------
 
-std::optional<std::string> store::default_data_directory() {
+std::optional<tl::string> store::default_data_directory() {
 	if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg != nullptr && xdg[0] == '/')
-		return std::string{xdg} + "/lesh";
+		return tl::concat(xdg, "/lesh");
 	if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0')
-		return std::string{home} + "/.local/share/lesh";
+		return tl::concat(home, "/.local/share/lesh");
 	return std::nullopt;
 }
 
-std::optional<std::string> store::data_directory(std::string_view lesh_histdir) {
+std::optional<tl::string> store::data_directory(std::string_view lesh_histdir) {
 	if (!lesh_histdir.empty() && lesh_histdir.front() == '/')
-		return std::string{lesh_histdir};
+		return tl::string{lesh_histdir};
 	return default_data_directory();
 }
 
-open_report store::open(const std::string& directory) {
+open_report store::open(std::string_view directory) {
 	open_report out;
 
-	// A SECOND `open` REPLACES THE FIRST, descriptor and all. Nothing calls it
-	// twice today; #195's reload will, and a leaked fd per reload is the kind
-	// of thing ADR-0007's count-at-exit would find long after the change that
-	// caused it.
+	// A SECOND `open` REPLACES THE FIRST, descriptor and all - `$LESH_HISTDIR`
+	// re-targeting does exactly this (#262). A leaked fd per re-target is the
+	// kind of thing ADR-0007's count-at-exit would find long after the change
+	// that caused it.
 	if (_log_fd >= 0) {
 		::close(_log_fd);
 		_log_fd = -1;
@@ -354,8 +477,8 @@ open_report store::open(const std::string& directory) {
 		return out;
 	}
 
-	_data_path = directory + "/history.data";
-	_log_path = directory + "/history.new.log";
+	_data_path = tl::concat(directory, "/history.data");
+	_log_path = tl::concat(directory, "/history.new.log");
 
 	// --- Remoteness, BEFORE anything opens or locks (#195) -------------------
 	//
@@ -384,7 +507,8 @@ open_report store::open(const std::string& directory) {
 	// After the log has been created, so that this session's own two files are
 	// already there and the first notification is somebody else's. A failure is
 	// a degradation `open_report` names and nothing more.
-	out.watching = _watch.open() && _watch.add_directory(directory.c_str());
+	const c_path watched{directory};
+	out.watching = _watch.open() && _watch.add_directory(watched.c_str());
 	if (!out.watching)
 		_watch.close();  // a watch with nothing in it would only be a descriptor to poll
 
@@ -415,12 +539,12 @@ blob_status store::map_tier1() {
 	// mapping.
 	_data_id = file_id_of_path(_data_path);
 
-	auto mapped = std::make_shared<mapped_blob>();
+	blob_tier* const mapped = make<blob_tier>();
 	// THE ONE BRANCH IN THE WHOLE SUBSYSTEM ON WHERE THE FILE LIVES (fish PR
 	// #5097). Everything downstream - the view, the merge walk, the searcher -
 	// reads `records()` and cannot tell which of these ran.
 	const blob_status status =
-		_remote ? mapped->open_copied(_data_path) : mapped->open(_data_path);
+		_remote ? mapped->blob.open_copied(_data_path) : mapped->blob.open(_data_path);
 
 	// BOTH POLICY FLAGS ARE RE-DERIVED HERE AND NOWHERE ELSE, and they are
 	// cleared before the switch rather than accumulated. `reload_tier1` runs
@@ -428,14 +552,18 @@ blob_status store::map_tier1() {
 	// file we used to have would have `may_rewrite_tier1()` answering about a
 	// file that no longer exists - which is exactly the case #194's rebuild
 	// policy turns on.
+	//
+	// THE OLD MAPPING IS RETIRED, NOT UNMAPPED: a view that still names it - a
+	// walk suspended in a fiber, a held Up - keeps it by its pin.
 	_tier1_untouchable = false;
 	_tier1_corrupt = false;
-	_blob.reset();
+	retire(_blob);
+	_blob = nullptr;
 	switch (status) {
 	case blob_status::ok:
-		// `const` from here on: a view hands this to workers, and nothing above
+		// Read-only from here on: a view hands this to walks, and nothing above
 		// this line will ever call a non-const member on it again.
-		_blob = std::move(mapped);
+		_blob = mapped;
 		break;
 	case blob_status::io_error:
 		// A missing file is a first run and not a problem (`blob.h` says so in
@@ -462,6 +590,8 @@ blob_status store::map_tier1() {
 		          "these commands only");
 		break;
 	}
+	if (_blob != mapped)
+		destroy(mapped);
 	return status;
 }
 
@@ -481,7 +611,10 @@ void store::reread_log() {
 	_log_watched = false;
 	_log_frames = 0;
 	_log_discarded_bytes = 0;
-	_logged = std::make_shared<const std::vector<std::shared_ptr<const item>>>();
+	// A NEW TIER, the old one retired: views that counted its rows keep them.
+	// The new one is made by the first frame `read_log_tail` keeps.
+	retire(_logged);
+	_logged = nullptr;
 	++_log_rereads;
 	if (_log_path.empty())
 		return;
@@ -506,7 +639,8 @@ bool store::read_log_tail() {
 	// THE TAIL AND NOTHING BEFORE IT. The log holds the frames since the last
 	// vacuum, and a sibling's append is one of them - reading the whole file per
 	// append would be the per-command I/O ADR-0010 exists to remove.
-	std::vector<std::byte> bytes(static_cast<std::size_t>(now.size) - _log_read_offset);
+	tl::vector<std::byte>& bytes = _log_scratch;
+	bytes.resize(static_cast<std::size_t>(now.size) - _log_read_offset);
 	std::size_t filled = 0;
 	while (filled < bytes.size()) {
 		const ::ssize_t got =
@@ -521,42 +655,36 @@ bool store::read_log_tail() {
 			break;
 		filled += static_cast<std::size_t>(got);
 	}
-	bytes.resize(filled);
+	bytes.truncate(filled);
 	_log_bytes_read += filled;
 
-	std::vector<std::shared_ptr<const item>> fresh;
-	const log_scan scan = for_each(bytes, [this, &fresh](const record& one) {
-		// OUR OWN FRAMES ARE ALREADY RANKED: the own tiers hold every item this
-		// session wrote, so a copy here would only be deduplicated away.
-		if (one.session_id == _session_id)
-			return;
-		fresh.push_back(std::make_shared<const item>(item{
-			.cmd = std::string{as_text(one.cmd)},
-			.cwd = std::string{as_text(one.cwd)},
-			.when = one.when,
-			.exit_code = one.exit_code,
-			.session_id = one.session_id,
-			// A frame on disk is a finished command by construction:
-			// `resolve_pending` is the only thing that writes one.
-			.mode = persist_mode::disk,
-			.pending = false,
-		}));
-	});
+	// APPENDED TO THE CURRENT TIER, copied into its own bytes: the scratch is
+	// reused by the next read. A view taken before this read counted fewer rows
+	// and never sees these.
+	bool grew = false;
+	const log_scan scan = for_each(
+		std::span<const std::byte>{bytes.data(), bytes.size()}, [this, &grew](const record& one) {
+			// OUR OWN FRAMES ARE ALREADY RANKED: the own tiers hold every item
+			// this session wrote, so a copy here would only be deduplicated away.
+			if (one.session_id == _session_id)
+				return;
+			if (_logged == nullptr)
+				_logged = make<log_tier>();
+			_logged->rows.push_back(log_tier::row{
+				.cmd = _logged->bytes.keep(as_text(one.cmd)),
+				.cwd = _logged->bytes.keep(as_text(one.cwd)),
+				.when = one.when,
+				.session_id = one.session_id,
+				.exit_code = one.exit_code,
+			});
+			grew = true;
+		});
 	// PAST WHOLE FRAMES ONLY. A torn tail is an append still landing (or one a
 	// crash cut short); it is re-read from its first byte next time.
 	_log_read_offset += filled - scan.tail_bytes;
 	_log_frames += scan.frames;
 	_log_discarded_bytes += scan.discarded_bytes - scan.tail_bytes;
-	if (fresh.empty())
-		return false;
-
-	auto grown = std::make_shared<std::vector<std::shared_ptr<const item>>>();
-	grown->reserve(_logged->size() + fresh.size());
-	grown->insert(grown->end(), _logged->begin(), _logged->end());
-	grown->insert(grown->end(), std::make_move_iterator(fresh.begin()),
-	              std::make_move_iterator(fresh.end()));
-	_logged = std::move(grown);
-	return true;
+	return grew;
 }
 
 bool store::refresh_log() {
@@ -635,17 +763,22 @@ void store::warn_once(const char* what, const char* consequence) {
 		return;
 	_warned = true;
 	++_warnings;
-	// STDERR, AND ONLY BEFORE THE EDITOR HAS THE TERMINAL. #98 forbids a
-	// diagnostic written over a live edit line; `open` is called from `main`
-	// before the session starts, which is what makes this one legal. Once,
-	// because the condition does not change for the life of the process and a
-	// shell that said it every prompt would be a shell nobody could use.
+	// STDERR, AND ONLY WHERE A LINE IS ALLOWED. #98 forbids a diagnostic
+	// written over a live edit line; the session opens the history as idle work
+	// after the first prompt (#356) and repaints the frame below a warning.
+	// Once, because the condition does not change for the life of the process
+	// and a shell that said it every prompt would be a shell nobody could use.
 	std::fprintf(stderr, "lesh: %s %s; %s\n", _data_path.c_str(), what, consequence);
 }
 
 // ---------------------------------------------------------------------------
 // Recording
 // ---------------------------------------------------------------------------
+
+std::uint32_t store::add_row(const own_row& row) {
+	_rows.push_back(row);
+	return static_cast<std::uint32_t>(_rows.size() - 1);
+}
 
 add_status store::add(std::string_view cmd, std::string_view cwd, bool pending) {
 	// fish #6032. A blank line is not history in any shell, and the rule lives
@@ -654,12 +787,16 @@ add_status store::add(std::string_view cmd, std::string_view cwd, bool pending) 
 	if (cmd.find_first_not_of(" \t\n\v\f\r") == std::string_view::npos)
 		return add_status::rejected;
 
+	const std::uint64_t next = next_generation();
+
 	// THE PREVIOUS EPHEMERAL ITEM, GONE. "Retrievable until the next add"
 	// (ADR-0010) is exactly this line: a leading-space command can be recalled
 	// with the up-arrow right after it runs, and stops existing the moment
 	// another command is entered. A REJECTED add is not an add, which is why
-	// this is below the check above.
-	while (!_new_items.empty() && _new_items.back()->mode == persist_mode::ephemeral) {
+	// this is below the check above. Gone from the NEXT view: its row is
+	// stamped, and a walk already holding the current view still has it.
+	while (!_new_items.empty() && _rows[_new_items.back()].mode == persist_mode::ephemeral) {
+		_rows[_new_items.back()].dead = next;
 		_new_items.pop_back();
 		if (_first_unwritten > _new_items.size())
 			_first_unwritten = _new_items.size();
@@ -677,17 +814,24 @@ add_status store::add(std::string_view cmd, std::string_view cwd, bool pending) 
 	// mode, so the item already at the back takes the newer timestamp instead of
 	// a second item being appended.
 	if (!_new_items.empty()) {
-		const item& back = *_new_items.back();
+		const own_row back = _rows[_new_items.back()];
 		if (back.cmd == cmd && back.mode == mode) {
-			auto merged = std::make_shared<item>(back);
-			merged->when = std::max(back.when, unix_now());
+			// A NEW ROW IN ITS PLACE, the old one stamped dead from the next
+			// view: a walk reading the current view keeps the old timestamp and
+			// directory. The command's bytes are shared - they are the same
+			// bytes, and nothing ever edits them.
+			own_row merged = back;
+			merged.when = std::max(back.when, unix_now());
 			// THE NEWER CWD, because the merged item is the newer run: it is
 			// about to be written again with the newer timestamp, and a record
 			// whose `when` and `cwd` came from different runs would be a record
 			// that never happened.
-			merged->cwd.assign(cwd);
-			merged->pending = pending;
-			_new_items.back() = std::move(merged);
+			merged.cwd = _own_bytes.keep(cwd);
+			merged.pending = pending;
+			merged.born = pending ? k_never : next;
+			merged.dead = k_never;
+			_rows[_new_items.back()].dead = next;
+			_new_items.back() = add_row(merged);
 			// AND THE CURSOR REWINDS TO IT (fish `history_impl_t::add`), so the
 			// newer timestamp actually reaches the log. Without this the merge
 			// would be invisible on disk and the "keep the max timestamp" rule
@@ -699,28 +843,25 @@ add_status store::add(std::string_view cmd, std::string_view cwd, bool pending) 
 		}
 	}
 
-	auto fresh = std::make_shared<item>(item{
-		.cmd = std::string{cmd},
-		.cwd = std::string{cwd},
-		.when = unix_now(),
-		.exit_code = 0,
-		.session_id = _session_id,
-		.mode = mode,
-		.pending = pending,
-	});
-	_new_items.push_back(std::move(fresh));
+	own_row fresh;
+	fresh.cmd = _own_bytes.keep(cmd);
+	fresh.cwd = _own_bytes.keep(cwd);
+	fresh.when = unix_now();
+	fresh.session_id = _session_id;
+	fresh.mode = mode;
+	fresh.pending = pending;
+	fresh.born = pending ? k_never : next;
+	_new_items.push_back(add_row(fresh));
 	publish();
 	return add_status::added;
 }
 
 bool store::replace_pending(std::string_view cmd) {
-	if (_new_items.empty() || !_new_items.back()->pending ||
+	if (_new_items.empty() || !_rows[_new_items.back()].pending ||
 	    cmd.find_first_not_of(" \t\n\v\f\r") == std::string_view::npos)
 		return false;
-	// Copy-on-write, for `resolve_pending`'s reason below.
-	auto replaced = std::make_shared<item>(*_new_items.back());
-	replaced->cmd.assign(cmd);
-	_new_items.back() = std::move(replaced);
+	// IN PLACE: a pending row is in no view, so nothing can be reading it.
+	_rows[_new_items.back()].cmd = _own_bytes.keep(cmd);
 	return true;
 }
 
@@ -728,22 +869,22 @@ void store::resolve_pending(std::int32_t exit_code) {
 	// The pending item is always the back: `add` puts it there and nothing adds
 	// behind it. Nothing pending is not an error - a cancelled line never
 	// reached `add`, and a second call has nothing left to do.
-	if (_new_items.empty() || !_new_items.back()->pending)
+	if (_new_items.empty() || !_rows[_new_items.back()].pending)
 		return;
 
-	// COPY-ON-WRITE. Views hold `shared_ptr<const item>`, so a walk that is in
-	// flight - suspended in a fiber, or a future I/O thread's - is reading the
-	// item as it was; the resolution replaces the pointer and only the NEXT view
-	// sees it.
-	auto resolved = std::make_shared<item>(*_new_items.back());
-	resolved->pending = false;
-	resolved->exit_code = exit_code;
-	_new_items.back() = std::move(resolved);
+	// IN PLACE, AND VISIBLE FROM THE NEXT VIEW ON. A pending row was in no
+	// view (`born == k_never`), so a walk in flight - suspended in a fiber -
+	// cannot be reading it; `born` makes the view `publish` builds below the
+	// first one that has it.
+	own_row& resolved = _rows[_new_items.back()];
+	resolved.pending = false;
+	resolved.exit_code = exit_code;
+	resolved.born = next_generation();
 
 	// THIS IS THE POINT THAT APPENDS THE FRAME (ADR-0010 §Recording). Before the
 	// wait there was no exit code to write, and after the process dies there is
 	// nobody to write it - so a command reaches the disk exactly once, here.
-	const bool appended = _new_items.back()->mode == persist_mode::disk;
+	const bool appended = resolved.mode == persist_mode::disk;
 	(void)flush();
 	publish();
 
@@ -802,7 +943,7 @@ bool store::flush() {
 	// The cursor's own item decides it: the loop below stops at the first
 	// pending one, so if the item AT the cursor is pending (or there is none),
 	// there is nothing behind it either.
-	if (_first_unwritten >= _new_items.size() || _new_items[_first_unwritten]->pending)
+	if (_first_unwritten >= _new_items.size() || _rows[_new_items[_first_unwritten]].pending)
 		return true;
 
 	// THE APPEND-PATH IDENTITY CHECK (ADR-0010: "If the fd's id differs from the
@@ -820,7 +961,7 @@ bool store::flush() {
 
 	bool complete = true;
 	while (_first_unwritten < _new_items.size()) {
-		const item& one = *_new_items[_first_unwritten];
+		const own_row& one = _rows[_new_items[_first_unwritten]];
 		// A pending item is not ours to write, and neither is anything behind
 		// it: the cursor stops here and picks up at the next `resolve_pending`.
 		if (one.pending)
@@ -887,10 +1028,6 @@ bool store::save() {
 // The vacuum (ADR-0010 §Vacuum)
 // ---------------------------------------------------------------------------
 
-void store::set_vacuum_hook(std::function<void(vacuum_step)> hook) {
-	_vacuum_hook = std::move(hook);
-}
-
 void store::maybe_vacuum() {
 	// No directory, no files, nothing to compact. A memory-only history - what
 	// `vared` and most of the suite get - never reaches the rest of this, and
@@ -927,26 +1064,27 @@ vacuum_result store::vacuum_now(std::span<const record> imported) {
 		return vacuum_result{.status = vacuum_status::refused};
 
 	// EVERY RESOLVED, WRITABLE ITEM - see `vacuum_request::session` for why the
-	// unwritten ones alone are not enough. The spans borrow `_new_items`, which
-	// nothing touches until `vacuum` returns.
-	std::vector<record> session;
+	// unwritten ones alone are not enough. The spans borrow the rows' bytes,
+	// which never move.
+	tl::vector<record> session;
 	session.reserve(_new_items.size());
-	for (const std::shared_ptr<const item>& one : _new_items) {
-		if (one->pending || one->mode != persist_mode::disk)
+	for (const std::uint32_t id : _new_items) {
+		const own_row& one = _rows[id];
+		if (one.pending || one.mode != persist_mode::disk)
 			continue;
 		session.push_back(record{
-			.cmd = as_bytes(one->cmd),
-			.when = one->when,
-			.cwd = as_bytes(one->cwd),
-			.exit_code = one->exit_code,
-			.session_id = one->session_id,
+			.cmd = as_bytes(one.cmd),
+			.when = one.when,
+			.cwd = as_bytes(one.cwd),
+			.exit_code = one.exit_code,
+			.session_id = one.session_id,
 		});
 	}
 
 	const vacuum_result done = vacuum(vacuum_request{
 		.data_path = _data_path,
 		.log_path = _log_path,
-		.session = session,
+		.session = std::span<const record>{session.data(), session.size()},
 		// Interleaved by its own timestamps, not fed as the newest source.
 		.imported = imported,
 		.policy = may_rewrite_tier1() ? tier1_policy::rewritable
@@ -1001,8 +1139,7 @@ vacuum_result store::vacuum_now(std::span<const record> imported) {
 	// THE CURSOR AND THE ITEMS (ADR-0010 as amended by #193): a successful
 	// vacuum clears `new_items` in the same `publish()` that maps the new blob,
 	// which is legal because `session_id` and not `new_items` tells own items
-	// from foreign ones. Without it `publish()` would be O(items this session)
-	// per command line for the whole life of the shell.
+	// from foreign ones.
 	//
 	// A FILTER AND NOT A TRUNCATION, though, because "written" is not the same
 	// as "in the blob": a `memory` item advanced the cursor without being
@@ -1012,33 +1149,26 @@ vacuum_result store::vacuum_now(std::span<const record> imported) {
 	//
 	// AND THE ITEMS THAT LEAVE GO TO THE OWN ARCHIVE (#248), not away: in the
 	// blob they would rank by recency among every session's, and the owner's
-	// order puts this session's first. The archive is newest first and only
-	// this rebuild touches it - O(session) every `k_vacuum_frequency` commands,
-	// never per publish.
-	std::deque<std::shared_ptr<const item>> keeping;
-	std::vector<std::shared_ptr<const item>> leaving;
+	// order puts this session's first. Leaving is a stamp on the row - the
+	// archive is the rows stamped, newest first - so this is O(new_items) every
+	// `k_vacuum_frequency` commands and never touches a row a view reads.
+	const std::uint64_t next = next_generation();
+	std::size_t kept = 0;
 	std::size_t cursor = 0;
 	for (std::size_t at = 0; at < _new_items.size(); ++at) {
-		const std::shared_ptr<const item>& one = _new_items[at];
+		const std::uint32_t id = _new_items[at];
+		own_row& one = _rows[id];
 		const bool below_cursor = at < _first_unwritten;
-		if (below_cursor && !one->pending && one->mode == persist_mode::disk) {
-			leaving.push_back(one);
+		if (below_cursor && !one.pending && one.mode == persist_mode::disk) {
+			one.archived = next;
 			continue;
 		}
-		keeping.push_back(one);
+		_new_items[kept++] = id;
 		if (below_cursor)
 			++cursor;
 	}
-	_new_items = std::move(keeping);
+	_new_items.truncate(kept);
 	_first_unwritten = cursor;
-	if (!leaving.empty()) {
-		auto archived = std::make_shared<std::vector<std::shared_ptr<const item>>>();
-		archived->reserve(leaving.size() + (_own_archive ? _own_archive->size() : 0));
-		archived->insert(archived->end(), leaving.rbegin(), leaving.rend());
-		if (_own_archive)
-			archived->insert(archived->end(), _own_archive->begin(), _own_archive->end());
-		_own_archive = std::move(archived);
-	}
 
 	// THE REMAP. #195 owns the flag - its directory watch is the other thing
 	// that sets it - and here the reload happens in the same call, because a
@@ -1066,26 +1196,19 @@ void store::publish() {
 	if (_reload_needed)
 		reload_tier1();
 
-	auto fresh = std::make_shared<view>();
-	fresh->own.reserve(_new_items.size());
-	// NEWEST FIRST, PENDING EXCLUDED. Both are the walk's contract, and doing
-	// them here means the walk itself is a straight loop with no predicate -
-	// which is what keeps the per-keystroke path as short as it is.
-	for (auto it = _new_items.rbegin(); it != _new_items.rend(); ++it) {
-		if (!(*it)->pending)
-			fresh->own.push_back(*it);
-	}
-	fresh->archive = _own_archive;
-	fresh->logged = _logged;
-	fresh->blob = _blob;
-	std::atomic_store(&_view, std::shared_ptr<const view>{std::move(fresh)});
-}
-
-// A TRAILING RETURN TYPE, because `view` is private: written the other way
-// round the return type is looked up at namespace scope, before the declarator
-// says which class this member belongs to.
-auto store::snapshot() const noexcept -> std::shared_ptr<const view> {
-	return std::atomic_load(&_view);
+	// O(1), and that is the point of stage 5: a generation, two sizes and two
+	// pins. Pending rows are left out by their `born` stamp, not by a copy.
+	view fresh;
+	fresh.generation = next_generation();
+	fresh.own_end = _rows.size();
+	fresh.logged = _logged;
+	fresh.logged_end = _logged != nullptr ? _logged->rows.size() : 0;
+	fresh.blob = _blob;
+	pin(fresh.logged);
+	pin(fresh.blob);
+	release(_view.logged);
+	release(_view.blob);
+	_view = fresh;
 }
 
 // ---------------------------------------------------------------------------
@@ -1098,21 +1221,26 @@ auto store::snapshot() const noexcept -> std::shared_ptr<const view> {
 // Up cannot disagree with the autosuggester about which entry is newer.
 //
 // A position is a tier and an index into it; a step is a switch and an index
-// bump on top of the hash the dedup was already paying, which is all the
-// callback walk's inlined loops cost too.
+// bump on top of the hash the dedup was already paying.
+//
+// THE OWN ROWS ARE READ THROUGH THE STORE, BY INDEX, every step: the array may
+// grow under a walk suspended in a fiber, and a row pointer kept across a step
+// would dangle. What a step hands out is views of bytes, which never move.
 struct store::walker {
 	enum class tier : std::uint8_t { own, archive, logged, blob, done };
 
+	const store& owner;
 	const view& over;
 	seen_commands& seen;
 	tier at = tier::own;
-	std::size_t index = 0;
+	std::size_t index = over.own_end;
 
 	// The next entry in the owner's order (#248), deduplicated on `cmd`; false
 	// once every tier is exhausted.
 	// ALWAYS INLINED into the callback walk, the autosuggester's hot path:
 	// inlined, the position stays in registers across the loop.
 	[[gnu::always_inline]] bool next(merged_entry& out) {
+		const std::uint64_t generation = over.generation;
 		while (true) {
 			switch (at) {
 			case tier::own:
@@ -1120,25 +1248,33 @@ struct store::walker {
 				//    "on equal `when`, own `session_id` wins" (ADR-0010 §Read
 				//    path) is not a comparison anywhere, it is this ordering. An
 				//    own item is seen before any copy of it, so the dedup keeps
-				//    the own one.
-				if (index < over.own.size()) {
-					if (yield(*over.own[index++], merged_entry::origin::session, out))
+				//    the own one. A row is in this tier when the view's
+				//    generation sees it and has not seen it archived.
+				while (index > 0) {
+					const own_row& one = owner._rows[--index];
+					if (one.born > generation || one.dead <= generation
+					    || one.archived <= generation)
+						continue;
+					if (yield(one, out))
 						return true;
-					continue;
 				}
-				advance(tier::archive);
+				at = tier::archive;
+				index = over.own_end;
 				continue;
 			case tier::archive:
 				// 1b. THIS SESSION'S ARCHIVE (#248): what our own vacuums moved
 				//     into the blob, newest first, and still ranked as ours.
 				//     Uniformly older than the tier above, so the own tiers
 				//     together are newest first.
-				if (over.archive && index < over.archive->size()) {
-					if (yield(*(*over.archive)[index++], merged_entry::origin::session, out))
+				while (index > 0) {
+					const own_row& one = owner._rows[--index];
+					if (one.archived > generation || one.dead <= generation)
+						continue;
+					if (yield(one, out))
 						return true;
-					continue;
 				}
-				advance(tier::logged);
+				at = tier::logged;
+				index = 0;
 				continue;
 			case tier::logged:
 				// 2. THE LOG, newest first: every other session's frames since
@@ -1146,13 +1282,22 @@ struct store::walker {
 				//    Stored in append order, walked backwards. Newer than
 				//    anything in the blob below it, so a concatenation and not a
 				//    merge sort is still the right shape.
-				if (over.logged && index < over.logged->size()) {
-					const item& one = *(*over.logged)[over.logged->size() - 1 - index++];
-					if (yield(one, merged_entry::origin::log, out))
-						return true;
-					continue;
+				while (index < over.logged_end) {
+					const log_tier::row& one = over.logged->rows[over.logged_end - 1 - index++];
+					if (!seen.insert(one.cmd))
+						continue;
+					out.what = record{
+						.cmd = as_bytes(one.cmd),
+						.when = one.when,
+						.cwd = as_bytes(one.cwd),
+						.exit_code = one.exit_code,
+						.session_id = one.session_id,
+					};
+					out.from = merged_entry::origin::log;
+					return true;
 				}
-				advance(tier::blob);
+				at = tier::blob;
+				index = 0;
 				continue;
 			case tier::blob:
 				// 3. THE MAPPING, which is already newest first because the
@@ -1162,8 +1307,8 @@ struct store::walker {
 				//    The tightest loop of the four, and the one a miss runs 100k
 				//    times: the index lives in a register until something is
 				//    yielded.
-				if (over.blob) {
-					const record_range records = over.blob->records();
+				if (over.blob != nullptr) {
+					const record_range records = over.blob->blob.records();
 					const std::size_t count = records.size();
 					std::size_t at_record = index;
 					while (at_record < count) {
@@ -1176,7 +1321,7 @@ struct store::walker {
 						return true;
 					}
 				}
-				advance(tier::done);
+				at = tier::done;
 				continue;
 			case tier::done:
 				return false;
@@ -1185,55 +1330,59 @@ struct store::walker {
 	}
 
 private:
-	void advance(tier to) noexcept {
-		at = to;
-		index = 0;
-	}
-
-	bool yield(const item& one, merged_entry::origin from, merged_entry& out) {
-		const std::string_view cmd{one.cmd};
-		if (!seen.insert(cmd))
+	bool yield(const own_row& one, merged_entry& out) {
+		if (!seen.insert(one.cmd))
 			return false;
 		out.what = record{
-			.cmd = as_bytes(cmd),
+			.cmd = as_bytes(one.cmd),
 			.when = one.when,
 			.cwd = as_bytes(one.cwd),
 			.exit_code = one.exit_code,
 			.session_id = one.session_id,
 		};
-		out.from = from;
+		out.from = merged_entry::origin::session;
 		return true;
 	}
 };
 
-void store::for_each_merged_newest_first(
-	const std::function<bool(const merged_entry&)>& fn) const {
-	// ONCE, AT THE TOP. Everything below reads a graph that nothing will modify
-	// - a mutation builds a new view and swaps the pointer, and this one keeps
-	// its mapping alive by refcount until the walk returns.
-	const std::shared_ptr<const view> taken = snapshot();
-	if (!taken)
-		return;
-
-	const seen_scope seen;
-	walker walk{*taken, *seen};
+void store::for_each_merged_newest_first(tl::function_ref<bool(const merged_entry&)> fn) const {
+	// ONCE, AT THE TOP, and pinned. Everything below reads a generation of the
+	// rows nothing will edit and two tiers the store will not free while this
+	// walk holds them - a mutation in a fiber between two entries builds a new
+	// view, and this one is untouched by it.
+	const pinned_view taken{*this, _view};
+	const seen_scope<seen_commands> seen{_seen, _seen_in_use};
+	walker walk{*this, taken.get(), *seen};
 	merged_entry yielding;
 	while (walk.next(yielding))
 		if (!fn(yielding))
 			return;
 }
 
+void store::for_each_newest_first(tl::function_ref<bool(std::string_view)> fn) const {
+	// The same walk with the text alone - and written out rather than wrapped
+	// around the one above, so an entry costs ONE indirect call (the searcher's
+	// sink) where it used to cost two nested `std::function` calls.
+	const pinned_view taken{*this, _view};
+	const seen_scope<seen_commands> seen{_seen, _seen_in_use};
+	walker walk{*this, taken.get(), *seen};
+	merged_entry yielding;
+	while (walk.next(yielding))
+		if (!fn(as_text(yielding.what.cmd)))
+			return;
+}
+
 // A walk that outlives the call that started it (#253): Up's.
 //
-// It owns everything the walk reads - the view by refcount, so a vacuum or a
+// It holds everything the walk reads - the view and its pins, so a vacuum or a
 // sibling's append that publishes a newer view leaves this one exactly as it
-// was, and its own dedup set, because the thread-local one is borrowed by
-// whichever walk is running NOW and this one runs a step at a time, across
-// slices in which the autosuggester runs walks of its own.
+// was, and its own dedup set, because the store's is borrowed by whichever
+// walk is running NOW and this one runs a step at a time, across slices in
+// which the autosuggester runs walks of its own.
 class store::held_cursor final : public history_cursor {
 public:
-	explicit held_cursor(std::shared_ptr<const view> taken)
-		: _taken(std::move(taken)), _walk{*_taken, _seen} {
+	held_cursor(const store& owner, const view& taken)
+		: _taken(owner, taken), _walk{owner, _taken.get(), _seen} {
 		_seen.begin();
 	}
 
@@ -1258,20 +1407,14 @@ public:
 
 private:
 	// Declared in the order they are built: the walker borrows both.
-	std::shared_ptr<const view> _taken;
+	pinned_view _taken;
 	seen_commands _seen;
 	walker _walk;
 	merged_entry _scratch;
 };
 
 std::unique_ptr<history_cursor> store::open_cursor() const {
-	return std::make_unique<held_cursor>(snapshot());
-}
-
-void store::for_each_newest_first(const std::function<bool(std::string_view)>& fn) const {
-	for_each_merged_newest_first([&fn](const merged_entry& one) {
-		return fn(as_text(one.what.cmd));
-	});
+	return std::make_unique<held_cursor>(*this, _view);
 }
 
 // ---------------------------------------------------------------------------

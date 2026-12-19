@@ -131,11 +131,12 @@ bytes. Same-`cmd` items: the newest wins; on equal `when`, own `session_id` wins
 **Threading (ADR-0011):** `add`/`resolve_pending`/vacuum/reload are the loop's;
 the walk runs inside a reactor's slice, on the same thread, and yields at every
 entry. `History` hands each compute an
-**immutable snapshot view** — `shared_ptr` to {frozen copy of resolved
-`new_items`, refcounted mmap handle}; mutation builds a new view and swaps the
-pointer. A walk never sees a mutation, a stale view keeps its old mapping alive,
+**immutable snapshot view** — since #350 stage 5 a value: {generation, own row
+count, pinned log tier, pinned mmap tier} over append-only own rows stamped
+born/dead/archived (ADR-0019 §Stage 5); mutation stamps rows and publishes a
+new value. A walk never sees a mutation, a stale view keeps its old mapping alive,
 and the compute path stays heap-free per `UiAutosuggest`'s zero-heap tests.
-`new_items` is bounded by the vacuum cadence, so the copy is small.
+`new_items` is bounded by the vacuum cadence.
 
 Amended by #196: the walk is a CONCATENATION of the three tiers (own → log →
 blob), each sorted within itself, not a three-way merge sort. `when` may

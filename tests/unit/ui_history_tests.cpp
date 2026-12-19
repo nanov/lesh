@@ -2,6 +2,8 @@
 
 #include "ui/history/blob.h"
 #include "ui/history/log.h"
+#include "ui/history/vacuum.h"
+#include "ui/history_search.h"
 
 #include "temp_path.h"
 
@@ -14,12 +16,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <future>
 #include <iterator>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 #include <fcntl.h>
@@ -44,10 +45,11 @@ using namespace lesh::ui::history;
 //   clock. It is: the ordering IS the tie-break, and the tests below assert on
 //   which TIER an entry came from rather than on how it compared.
 //
-//   THE SNAPSHOT DISCIPLINE (ADR-0009), which is the only part that can fail in
-//   a way a single-threaded test would never see. `AWalkSeesTheViewItStartedWith`
-//   is the one that matters: it stops a walk in the middle, mutates the history
-//   underneath it from another thread, and then lets it finish.
+//   THE SNAPSHOT DISCIPLINE (ADR-0011, #350 stage 5), which is the only part
+//   that can fail in a way a straight-line test would never see.
+//   `AWalkSeesTheViewItStartedWith` stops a walk in the middle, mutates the
+//   history underneath it the way a fiber's slice would, and then lets it
+//   finish; `UiHistorySnapshot*` holds a cursor across every kind of change.
 //
 // And one policy, which is not a rule about shells but a rule about DATA: a
 // `history.data` this build does not recognize is never touched. The test for
@@ -749,41 +751,35 @@ TEST(UiHistoryForeignFile, ABlobOursAndBrokenIsRebuildableButNotYetRebuilt) {
 // ===========================================================================
 
 TEST(UiHistoryView, AWalkSeesTheViewItStartedWithAndNothingAfterIt) {
-	// The whole reason the view exists. A worker walks; the loop thread records
-	// three commands underneath it; the walk finishes and has seen the history
-	// as it was when it started - not a mixture, not a torn container, and not
-	// a crash.
+	// The whole reason the view exists. A walk yields at every entry (#202), so
+	// the loop's recording can land between two of its steps: here the
+	// callback IS that interleaving - it records, merges, vacuums and adds a
+	// secret after the first entry - and the walk finishes having seen the
+	// history as it was when it started: not a mixture, not a torn container,
+	// and not a crash. ONE THREAD (ADR-0011, #350 stage 5): this was a second
+	// thread until the view stopped being atomic, and lesh walks on none.
+	const lesh::testing::temp_path scratch;
 	store storage;
+	ASSERT_TRUE(open_quietly(storage, scratch.dir()).log_writable);
 	run_command(storage, "one");
 	run_command(storage, "two");
 	run_command(storage, "three");
 
-	std::promise<void> walk_began;
-	std::promise<void> mutations_done;
-	std::future<void> began = walk_began.get_future();
-	std::future<void> mutated = mutations_done.get_future();
-
 	std::vector<std::string> seen;
-	std::thread walker([&] {
-		bool first = true;
-		static_cast<const lesh::ui::history_source&>(storage).for_each_newest_first(
-			[&](std::string_view entry) {
-				seen.emplace_back(entry);
-				if (first) {
-					first = false;
-					walk_began.set_value();
-					mutated.wait();
-				}
-				return true;
-			});
-	});
-
-	began.wait();
-	run_command(storage, "four");
-	run_command(storage, "five");
-	run_command(storage, " six");
-	mutations_done.set_value();
-	walker.join();
+	bool first = true;
+	static_cast<const lesh::ui::history_source&>(storage).for_each_newest_first(
+		[&](std::string_view entry) {
+			seen.emplace_back(entry);
+			if (first) {
+				first = false;
+				run_command(storage, "four");
+				run_command(storage, "five");
+				run_command(storage, "five");   // a merge: the row is replaced
+				EXPECT_EQ(storage.vacuum_now().status, vacuum_status::renamed);
+				run_command(storage, " six");
+			}
+			return true;
+		});
 
 	EXPECT_EQ(seen, (std::vector<std::string>{"three", "two", "one"}));
 	// And the next walk sees all of it, which is what makes the first one a
@@ -799,27 +795,31 @@ TEST(UiHistoryView, AWalkOnAFreshStoreIsEmptyRatherThanUndefined) {
 	EXPECT_TRUE(walk(storage).empty());
 }
 
-TEST(UiHistoryView, TwoThreadsWalkingAtOnceDoNotShareScratch) {
-	// The dedup table is thread-local, which is the only reason two workers can
-	// walk the same history at the same time. If they shared one, this would
-	// come back short.
+TEST(UiHistoryView, TwoWalksInFlightAtOnceDoNotShareScratch) {
+	// The dedup table is the store's, and a walk that starts while another is
+	// suspended - two reactors' fibers interleaving - brings a table of its own.
+	// If they shared one, the outer walk would come back short: every entry the
+	// inner walk saw would already be "seen".
 	store storage;
 	for (int i = 0; i < 200; ++i)
 		run_command(storage, "command " + std::to_string(i));
 
-	std::vector<std::vector<std::string>> results(4);
-	std::vector<std::thread> walkers;
-	walkers.reserve(results.size());
-	for (std::vector<std::string>& into : results)
-		walkers.emplace_back([&storage, &into] { into = walk(storage); });
-	for (std::thread& one : walkers)
-		one.join();
+	std::vector<std::string> outer;
+	std::vector<std::vector<std::string>> inner;
+	static_cast<const lesh::ui::history_source&>(storage).for_each_newest_first(
+		[&](std::string_view entry) {
+			outer.emplace_back(entry);
+			if (outer.size() % 50 == 1)
+				inner.push_back(walk(storage));
+			return true;
+		});
 
-	for (const std::vector<std::string>& one : results) {
-		ASSERT_EQ(one.size(), 200u);
-		EXPECT_EQ(one.front(), "command 199");
-		EXPECT_EQ(one.back(), "command 0");
-	}
+	ASSERT_EQ(outer.size(), 200u);
+	EXPECT_EQ(outer.front(), "command 199");
+	EXPECT_EQ(outer.back(), "command 0");
+	ASSERT_EQ(inner.size(), 4u);
+	for (const std::vector<std::string>& one : inner)
+		EXPECT_EQ(one, outer);
 }
 
 TEST(UiHistoryView, AWarmWalkGrowsNoScratch) {
@@ -838,4 +838,167 @@ TEST(UiHistoryView, AWarmWalkGrowsNoScratch) {
 	for (int i = 0; i < 20; ++i)
 		(void)walk(storage);
 	EXPECT_EQ(store::scratch_growths(), before);
+}
+
+// ===========================================================================
+// The lifetime contract (#350 stage 5): what a held walk keeps
+// ===========================================================================
+//
+// `store.h` states it: a walk or a cursor, once open, keeps yielding exactly
+// its snapshot through an append, a merge, an ephemeral item's removal, a
+// vacuum, a reload of Tier 1 and a re-`open` in another directory, and every
+// view it handed out stays valid until the cursor goes. Up holds a cursor for
+// minutes; the autosuggester's and the searcher's walks yield at every entry.
+// Each test below takes a view, changes the store in one of those ways, and
+// reads the view out to the end - under ASan in the gate, where a tier freed
+// or unmapped too early is a report rather than a coincidence.
+
+namespace {
+
+[[nodiscard]] std::vector<std::string> drain(lesh::ui::history_cursor& cursor) {
+	std::vector<std::string> out;
+	std::string_view entry;
+	while (cursor.next(entry))
+		out.emplace_back(entry);
+	return out;
+}
+
+// Another session's commands in `dir`: `blob` in `history.data`, newest first,
+// and `logged` as frames in the log, oldest first.
+void seed_other_session(const std::string& dir, const std::vector<std::string>& blob,
+                        const std::vector<std::string>& logged) {
+	std::vector<record> records;
+	for (std::size_t at = 0; at < blob.size(); ++at)
+		records.push_back(record{.cmd = as_bytes(blob[at]),
+		                         .when = 1'000 - at,
+		                         .cwd = as_bytes("/elsewhere"),
+		                         .session_id = 77});
+	write_blob(dir + "/history.data", records);
+	for (std::size_t at = 0; at < logged.size(); ++at)
+		append_frame(dir + "/history.new.log",
+		             record{.cmd = as_bytes(logged[at]), .when = 2'000 + at, .session_id = 88});
+}
+
+} // namespace
+
+TEST(UiHistorySnapshot, AHeldCursorKeepsItsViewThroughAppendsMergesAndAnEphemeral) {
+	store storage;
+	run_command(storage, "alpha", "/a");
+	run_command(storage, "beta", "/b");
+	run_command(storage, " a secret");
+
+	const std::unique_ptr<lesh::ui::history_cursor> cursor = storage.open_cursor();
+	lesh::ui::history_cursor::item newest;
+	ASSERT_TRUE(cursor->next_item(newest));
+	ASSERT_EQ(newest.text, " a secret");
+
+	// The secret leaves the NEXT view at this add; "beta" is merged into a
+	// fresh row with a new directory; and enough commands follow to move the
+	// row array and fill several byte blocks.
+	run_command(storage, "beta", "/b, again");
+	for (int i = 0; i < 3000; ++i)
+		run_command(storage, "a command long enough to fill blocks quickly " + std::to_string(i));
+
+	// The held walk is the history as it was, directories and all...
+	lesh::ui::history_cursor::item next;
+	ASSERT_TRUE(cursor->next_item(next));
+	EXPECT_EQ(next.text, "beta");
+	EXPECT_EQ(next.cwd, "/b") << "the merge edited a row the held view reads";
+	ASSERT_TRUE(cursor->next_item(next));
+	EXPECT_EQ(next.text, "alpha");
+	EXPECT_FALSE(cursor->next_item(next));
+	// ...and what it handed out first is still what it was.
+	EXPECT_EQ(newest.text, " a secret");
+
+	// A fresh walk is the store as it is now.
+	const std::vector<std::string> now = walk(storage);
+	ASSERT_EQ(now.size(), 3002u);
+	EXPECT_EQ(now.front(), "a command long enough to fill blocks quickly 2999");
+	EXPECT_EQ(std::count(now.begin(), now.end(), " a secret"), 0);
+}
+
+TEST(UiHistorySnapshot, APendingCommandResolvedUnderAHeldCursorStaysOutOfIt) {
+	// `resolve_pending` edits its row IN PLACE, which is only safe because no
+	// view has a pending row. This is the assertion that it does not.
+	store storage;
+	run_command(storage, "before");
+	ASSERT_EQ(storage.add("running", "/tmp"), add_status::added);
+	const std::unique_ptr<lesh::ui::history_cursor> cursor = storage.open_cursor();
+	ASSERT_TRUE(storage.replace_pending("what fc ran instead"));
+	storage.resolve_pending(3);
+	EXPECT_EQ(drain(*cursor), (std::vector<std::string>{"before"}));
+	EXPECT_EQ(walk(storage), (std::vector<std::string>{"what fc ran instead", "before"}));
+}
+
+TEST(UiHistorySnapshot, AHeldCursorKeepsTheMappingAndTheLogThroughAVacuumsReload) {
+	// Our own vacuum rewrites `history.data`, re-maps it and re-reads the log:
+	// both tiers the cursor reads are replaced. The cursor's pins keep the old
+	// mapping mapped and the old log rows alive; without them the next step
+	// reads unmapped pages.
+	const lesh::testing::temp_path scratch;
+	seed_other_session(scratch.dir(), {"blob one", "blob two"}, {"logged one"});
+	store storage;
+	ASSERT_TRUE(open_quietly(storage, scratch.dir()).tier1_mapped);
+	run_command(storage, "mine");
+
+	const std::unique_ptr<lesh::ui::history_cursor> cursor = storage.open_cursor();
+	std::string_view mine;
+	std::string_view logged;
+	ASSERT_TRUE(cursor->next(mine));
+	ASSERT_TRUE(cursor->next(logged));
+	ASSERT_EQ(logged, "logged one");
+
+	ASSERT_EQ(storage.vacuum_now().status, vacuum_status::renamed);
+	run_command(storage, "after the vacuum");
+
+	EXPECT_EQ(drain(*cursor), (std::vector<std::string>{"blob one", "blob two"}));
+	EXPECT_EQ(mine, "mine");
+	EXPECT_EQ(logged, "logged one");
+	EXPECT_EQ(walk(storage), (std::vector<std::string>{"after the vacuum", "mine", "logged one",
+	                                                   "blob one", "blob two"}));
+}
+
+TEST(UiHistorySnapshot, AHeldCursorKeepsTheOldDirectoryThroughARetarget) {
+	// `$LESH_HISTDIR` changed mid-session (#262): `open` again, elsewhere. The
+	// session's own items move with the store; the other directory's files are
+	// the new tiers; a cursor opened before reads the old directory's to the end.
+	const lesh::testing::temp_path first;
+	const lesh::testing::temp_path second;
+	seed_other_session(first.dir(), {"in the first"}, {"logged in the first"});
+	seed_other_session(second.dir(), {"in the second"}, {});
+	store storage;
+	ASSERT_TRUE(open_quietly(storage, first.dir()).tier1_mapped);
+	run_command(storage, "typed here");
+
+	const std::unique_ptr<lesh::ui::history_cursor> cursor = storage.open_cursor();
+	std::string_view entry;
+	ASSERT_TRUE(cursor->next(entry));
+	ASSERT_EQ(entry, "typed here");
+
+	ASSERT_TRUE(open_quietly(storage, second.dir()).tier1_mapped);
+	EXPECT_EQ(drain(*cursor),
+	          (std::vector<std::string>{"logged in the first", "in the first"}));
+	EXPECT_EQ(walk(storage), (std::vector<std::string>{"typed here", "in the second"}));
+}
+
+TEST(UiHistorySnapshot, ASearchSuspendedMidWalkMatchesTheViewItStarted) {
+	// The searcher's walk yields between entries, and Ctrl-R's and the
+	// autosuggester's both run on it. A command recorded in that gap is the
+	// next search's, never this one's.
+	store storage;
+	run_command(storage, "git status");
+	run_command(storage, "make");
+	run_command(storage, "git log");
+
+	lesh::ui::history_search searcher{{.search = lesh::ui::history_search::mode::prefix}};
+	std::vector<std::string> matched;
+	(void)searcher.run("git", storage, [&](const lesh::ui::history_search::match& one) {
+		matched.emplace_back(one.entry);
+		if (matched.size() == 1) {
+			run_command(storage, "git commit");
+			run_command(storage, "git status");   // moves an entry the walk has not reached
+		}
+		return true;
+	});
+	EXPECT_EQ(matched, (std::vector<std::string>{"git log", "git status"}));
 }

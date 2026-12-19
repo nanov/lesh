@@ -1135,10 +1135,11 @@ void crash_at(const std::string& dir, vacuum_step stop_at, std::uint64_t clock) 
 		(void)storage.open(dir);
 		(void)storage.add("the dying session's command", "/tmp", /*pending=*/false);
 		(void)storage.save();
-		storage.set_vacuum_hook([stop_at](vacuum_step step) {
+		const auto hook = [stop_at](vacuum_step step) {
 			if (step == stop_at)
 				::_exit(70);
-		});
+		};
+		storage.set_vacuum_hook(hook);   // borrowed: `hook` outlives the vacuum
 		(void)storage.vacuum_now();
 		::_exit(0);
 	}

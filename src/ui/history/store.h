@@ -11,34 +11,50 @@
 // at the boundary of a command.
 //
 // THAT IS THE WHOLE DESIGN PROBLEM, and ADR-0011 answers it with SNAPSHOT
-// VIEWS. A mutation never edits anything a reader can see: it builds a fresh
-// immutable `view` - the resolved items of this session and its own archive,
-// the other sessions' log frames (read live since #248), and a refcounted
-// handle on the mapping - and swaps a
-// `shared_ptr` to it. A walk takes the current view ONCE, at the top, and is
-// then reading a graph nothing will ever touch again. A view a walk is still
-// reading keeps its mapping alive by holding the handle, so the mapping cannot
-// be pulled out from under it even by a reload; the worst that can happen to a
-// walk is that it reports a history one command out of date, which is what a
-// snapshot IS. Under fibers that guarantee is doing MORE work than it looks:
-// a walk yields at every entry (#202), so a boundary's `resolve_pending` really
-// can land between two of its steps.
+// VIEWS. A mutation never edits anything a reader can see. A walk takes the
+// current `view` ONCE, at the top, and from then on reads exactly the history
+// that view describes, however many commands are recorded, vacuums run or
+// files re-mapped before it finishes; the worst that can happen to a walk is
+// that it reports a history one command out of date, which is what a snapshot
+// IS. Under fibers that guarantee is doing MORE work than it looks: a walk
+// yields at every entry (#202), so a boundary's `resolve_pending` really can
+// land between two of its steps.
 //
-// NO LOCK ANYWHERE IN HERE, and that is not bravado - it is the consequence of
-// the above. The only mutable state a walk and a mutation share is one
-// `shared_ptr`, read with `std::atomic_load` and written with
-// `std::atomic_store`. `new_items`, the write cursor, the appender and the
-// warning latch belong to the MUTATING side and are never read by a walk. The
-// atomics survive one thread on purpose: the history's append is ADR-0011's
-// first candidate for an I/O thread, and this is the seam it would arrive at.
+// HOW A VIEW IS KEPT WITHOUT SHARED OWNERSHIP (#350 stage 5). Until stage 5 a
+// view was a `shared_ptr` graph - one `shared_ptr` per session item, a
+// `make_shared` per publish, `std::atomic_load` per walk. ADR-0011 put lesh on
+// one thread, so none of that needs to be atomic or shared, and the view is now
+// a handful of numbers and three pointers, copied by value:
+//
+//   - THIS SESSION'S ITEMS are rows in one append-only array, their bytes in
+//     `stable_bytes` that never move. A row is never edited once a view can see
+//     it. Instead each row carries the GENERATION it became visible at, the one
+//     it stopped being visible at (an adjacent-duplicate merge, an ephemeral
+//     item's next add) and the one a vacuum archived it at; a view is a
+//     generation, and a walk reads every row as that generation saw it.
+//     Resolving and `fc`'s rewrite edit only a PENDING row, which no
+//     generation has seen yet.
+//   - THE OTHER SESSIONS' LOG FRAMES and THE MAPPING each live in a tier that
+//     is replaced, never edited, when the log is re-read or Tier 1 re-mapped.
+//     A view holds a PIN on each tier it reads - a plain count - and the store
+//     RETIRES a replaced tier rather than freeing it; the last pin frees it. A
+//     log tier grows by appends past what any older view counted.
+//   - Pins are taken once per walk or held cursor and once per published view,
+//     never per entry, and nothing on this path is atomic.
+//
+// THE LIFETIME CONTRACT, which the tests in `ui_history_tests.cpp`
+// (`UiHistorySnapshot*`) hold it to: a walk or a cursor, once open, keeps
+// yielding exactly its snapshot through an append, a merge, an ephemeral
+// item's removal, a vacuum, a sibling's frames, a reload of Tier 1 and a
+// re-`open` in another directory, and every `string_view` it has handed out
+// stays valid until the cursor is destroyed. A store outlives its walks and
+// cursors - the session's does, and a debug build asserts it.
 //
 // THE WALK ALLOCATES NOTHING once it is warm, because it is the autosuggest
-// path and `UiAutosuggest`'s zero-heap tests are the gate on it. Two things
-// could have allocated and neither does: the view is taken by refcount rather
-// than copied, and the per-walk dedup set is a generation-stamped open-address
-// table kept in thread-local storage, so the second walk reuses the first walk's
-// buckets and clears them by bumping an integer. `scratch_growths`
-// below is the instrument that says so out loud.
+// path and `UiAutosuggest`'s zero-heap tests are the gate on it. The per-walk
+// dedup set is a generation-stamped open-address table this store keeps, so the
+// second walk reuses the first walk's buckets and clears them by bumping an
+// integer. `scratch_growths` below is the instrument that says so out loud.
 //
 // STALENESS IS HERE NOW (#195, ADR-0010 §Locking and staleness), and it is
 // three facts and one flag. The APPEND takes an exclusive lock and checks, in
@@ -61,8 +77,8 @@
 // deletion set and a `history` builtin are phase 2 (ADR-0010 §Phase 2).
 //
 // ADR-0007: the mapping and the log descriptor are the two things that are not
-// self-freeing, and the destructor closes both. Everything else is a standard
-// container or a `shared_ptr`.
+// self-freeing, and the destructor closes both. Everything else is a leshtl
+// container or a tier the destructor retires.
 
 #include "ui/history/blob.h"
 #include "ui/history/locking.h"
@@ -71,16 +87,17 @@
 #include "ui/history_search.h"
 #include "substrate/file_watch.h"
 
+#include "leshtl/function_ref.h"
+#include "leshtl/stable_bytes.h"
+#include "leshtl/string.h"
+#include "leshtl/vector.h"
+
 #include <cstddef>
 #include <cstdint>
-#include <deque>
-#include <functional>
 #include <memory>
 #include <optional>
-#include <string>
 #include <span>
 #include <string_view>
-#include <vector>
 
 namespace lesh::ui::history {
 
@@ -100,26 +117,6 @@ enum class persist_mode : std::uint8_t {
 	// v1; the option to switch it off is phase 2, and the whole of what that
 	// option will do is choose this value or `disk` at `add`.
 	ephemeral,
-};
-
-// One entry as THIS SESSION holds it: the bytes are OWNED, which is the whole
-// difference from `record` (`blob.h`), whose bytes are borrowed from a mapping.
-// A session's own items outlive any one view of them, so they cannot borrow.
-struct item {
-	// The command line, raw - newlines, NULs, invalid UTF-8 and all (F-34).
-	std::string cmd;
-	// The LOGICAL `$PWD` at add time - the shell's variable, not `getcwd`, so a
-	// path reached through a symlink reads back the way the user typed it.
-	std::string cwd;
-	std::uint64_t when = 0;
-	// Filled by `resolve_pending`, which is the only thing that knows it.
-	std::int32_t exit_code = 0;
-	std::uint64_t session_id = 0;
-	persist_mode mode = persist_mode::disk;
-	// Added, running, not yet finished: EXCLUDED FROM READS until
-	// `resolve_pending`. A session that dies holding one loses it, by design -
-	// there is no sentinel write (ADR-0010 §Recording).
-	bool pending = false;
 };
 
 // How `add` ended.
@@ -232,13 +229,13 @@ public:
 	// A RELATIVE `$XDG_DATA_HOME` IS IGNORED, per the XDG basedir spec, rather
 	// than resolved against the cwd: a history file that moves with `cd` is not
 	// a history file.
-	[[nodiscard]] static std::optional<std::string> default_data_directory();
+	[[nodiscard]] static std::optional<tl::string> default_data_directory();
 	// `$LESH_HISTDIR` when it is absolute (#262), else the default above. A
 	// relative value is ignored for `$XDG_DATA_HOME`'s reason. `$HISTFILE` is
 	// never read: it names one file in zsh's format, and lesh keeps a directory
 	// of its own files, so a HISTFILE copied from a zshrc must not point lesh
 	// at a zsh history.
-	[[nodiscard]] static std::optional<std::string> data_directory(std::string_view lesh_histdir);
+	[[nodiscard]] static std::optional<tl::string> data_directory(std::string_view lesh_histdir);
 
 	// Creates `directory` (0700, parents 0755), maps `history.data`, reads
 	// `history.new.log` into memory and opens it for append.
@@ -248,7 +245,11 @@ public:
 	// it can print goes to stderr, and #98 forbids that over a live edit line:
 	// the session opens it as idle work after the first prompt (#356) and
 	// repaints the frame below a warning when `warnings()` moved.
-	open_report open(const std::string& directory);
+	//
+	// A SECOND `open` RE-TARGETS (#262's `$LESH_HISTDIR`): this session's items
+	// stay, the new directory's files replace the old ones', and a walk or cursor
+	// opened before it keeps reading the old files' tiers until it is done.
+	open_report open(std::string_view directory);
 
 	// --- Recording (ADR-0010 §Recording), LOOP THREAD ONLY -------------------
 
@@ -320,8 +321,8 @@ public:
 	// interpreter - which is inside neither. AND NOTHING IN THE WINDOW BETWEEN THEM
 	// CAN SEE THE PENDING ITEM: `publish` excludes pending items from every view it
 	// builds, so however many views this drain rebuilds, the command being recorded
-	// is not in any of them; `resolve_pending` replaces the item copy-on-write and
-	// publishes the one view that has it.
+	// is not in any of them; `resolve_pending` finishes the pending row in place -
+	// no view has it - and publishes the one view that has it.
 	//
 	// A SPURIOUS WAKE IS THE COMMON CASE and costs one `stat`: the watch is on
 	// the DIRECTORY (it has to be - a `rename` over a file never fires on that
@@ -402,8 +403,13 @@ public:
 	// (and after this class's own post-rename bookkeeping, `published`), so a
 	// test can `_exit` a forked child between any two of them and then assert
 	// on what a fresh `history` over the same directory can still see. Null in
-	// every shipping call; the hook is copied into each `vacuum_request`.
-	void set_vacuum_hook(std::function<void(vacuum_step)> hook);
+	// every shipping call; the hook is passed into each `vacuum_request`.
+	//
+	// BORROWED (#350 stage 5): the caller keeps the callable alive until it sets
+	// the hook back to `nullptr` or the store is destroyed.
+	void set_vacuum_hook(tl::function_ref<void(vacuum_step)> hook) noexcept {
+		_vacuum_hook = hook;
+	}
 
 	// The `vacuum_request::cap` this history's rewrites carry. #196 added it so
 	// a test can reach the edge: honestly filling `k_history_save_max` is a
@@ -434,21 +440,20 @@ public:
 	// session ever ran sits in the own tiers however recently a sibling ran it
 	// too. Safe from anywhere, at any time, including from a fiber suspended
 	// across a recording.
-	void for_each_newest_first(
-		const std::function<bool(std::string_view)>& fn) const override;
+	void for_each_newest_first(tl::function_ref<bool(std::string_view)> fn) const override;
 
 	// The same walk with the whole entry, for the callers that need more than
 	// the text: #194's vacuum, and the tests that have to see WHICH tier won a
 	// tie. The override above is this walk with everything but `cmd` dropped.
-	void for_each_merged_newest_first(
-		const std::function<bool(const merged_entry&)>& fn) const;
+	void for_each_merged_newest_first(tl::function_ref<bool(const merged_entry&)> fn) const;
 
 	// The same walk, HELD (#253): the view is taken now and kept by the cursor,
 	// which yields one entry per `next` in exactly the order above - the two
 	// share one stepping function, so the order cannot drift between Up and the
 	// autosuggester. Copies nothing: entries point into the held view's items
-	// and mapping. The dedup set is the cursor's own, not the thread-local one,
-	// because a cursor lives across reactor slices that run walks of their own.
+	// and mapping, and stay valid until the cursor is destroyed. The dedup set is
+	// the cursor's own, not the store's, because a cursor lives across reactor
+	// slices that run walks of their own.
 	[[nodiscard]] std::unique_ptr<history_cursor> open_cursor() const override;
 
 	// --- What the session and #194 ask -------------------------------------
@@ -493,49 +498,83 @@ public:
 	// Warnings printed to stderr. At most one, ever - the latch is the point.
 	[[nodiscard]] std::size_t warnings() const noexcept { return _warnings; }
 
-	// TIMES THE WALK'S THREAD-LOCAL DEDUP TABLE HAD TO GROW, process-wide.
+	// TIMES A WALK'S DEDUP TABLE HAD TO GROW, process-wide.
 	//
 	// A test instrument, and the honest one for this class: the arena counter
 	// `UiAutosuggest`'s zero-heap tests read sees only the arena's malloc
-	// fallback, so it would not notice a `std::vector` growing inside the walk.
-	// This would. It costs one relaxed increment on a path that runs at most
-	// log2(history size) times per process.
+	// fallback, so it would not notice a table growing inside the walk. This
+	// would. It costs one increment on a path that runs at most log2(history
+	// size) times per store.
 	[[nodiscard]] static std::size_t scratch_growths() noexcept;
 
 private:
-	// ONE IMMUTABLE SNAPSHOT (ADR-0011). Built by `publish` on the mutating side,
-	// read by any number of walks, never modified after the swap.
-	struct view {
-		// This session's RESOLVED items, newest first. Shared pointers and not
-		// copies: an item is immutable once it is in here (a mutation replaces
-		// the pointer), so a view costs one pointer per item to build rather
-		// than two string copies, and #194's trim of `new_items` will make even
-		// that vanish.
-		std::vector<std::shared_ptr<const item>> own;
-		// THIS SESSION'S ITEMS A VACUUM HAS MOVED INTO THE BLOB (#248), newest
-		// first. They used to leave memory at the vacuum (#193's trim) and then
-		// ranked in the blob by recency among everybody's; the owner's order
-		// puts them before every other session's, and this list is what keeps
-		// that ranking an ORDER of tiers rather than a scan of the blob for our
-		// `session_id`. Rebuilt at our own vacuum only, shared between views.
-		std::shared_ptr<const std::vector<std::shared_ptr<const item>>> archive;
-		// OTHER sessions' log frames, in APPEND ORDER (oldest first; the walk
-		// runs it backwards), this session's own frames left out because the
-		// tiers above hold them. Grows as siblings append (#248); shared between
-		// views, and a tail read copies pointers, never commands.
-		std::shared_ptr<const std::vector<std::shared_ptr<const item>>> logged;
-		// The mapping, refcounted: a view outliving a reload keeps the pages it
-		// points into alive. Null when there is no Tier 1.
-		std::shared_ptr<const mapped_blob> blob;
+	// --- What a snapshot is made of (#350 stage 5) ----------------------------
+
+	// The generation a row has not reached: not yet visible, not dead, not
+	// archived.
+	static constexpr std::uint64_t k_never = UINT64_MAX;
+
+	// One item THIS SESSION recorded. The bytes are `_own_bytes`'s, which never
+	// move and are never freed before the store, so a view a walk handed out
+	// stays good for as long as the walk's caller holds it.
+	//
+	// A row is NEVER EDITED ONCE A VIEW CAN SEE IT - `born` is the first
+	// generation that sees it, `dead` the first that no longer does (a merge or
+	// an ephemeral item's next add), `archived` the first that ranks it in the
+	// own archive (a vacuum moved it into the blob). A pending row has `born ==
+	// k_never`, which is why `resolve_pending` and `replace_pending` may edit it
+	// in place: no view has it.
+	struct own_row {
+		std::string_view cmd;
+		// The LOGICAL `$PWD` at add time - the shell's variable, not `getcwd`, so
+		// a path reached through a symlink reads back the way the user typed it.
+		std::string_view cwd;
+		std::uint64_t when = 0;
+		std::uint64_t session_id = 0;
+		std::uint64_t born = k_never;
+		std::uint64_t dead = k_never;
+		std::uint64_t archived = k_never;
+		// Filled by `resolve_pending`, which is the only thing that knows it.
+		std::int32_t exit_code = 0;
+		persist_mode mode = persist_mode::disk;
+		// Added, running, not yet finished: EXCLUDED FROM READS until
+		// `resolve_pending`. A session that dies holding one loses it, by design
+		// - there is no sentinel write (ADR-0010 §Recording).
+		bool pending = false;
 	};
 
-	// One step of the merge walk over one view (store.cpp), and the cursor that
-	// holds a view and a walker (#253). Declared here because both read `view`.
-	struct walker;
-	class held_cursor;
+	// The other sessions' log frames since the last re-read, and Tier 1's
+	// mapping: the two tiers that are REPLACED rather than edited (store.cpp).
+	struct log_tier;
+	struct blob_tier;
 
-	[[nodiscard]] std::shared_ptr<const view> snapshot() const noexcept;
-	// Freezes the current state into a new view and swaps it in. LOOP THREAD.
+	// ONE SNAPSHOT (ADR-0011), by value. Built by `publish` on the mutating
+	// side; a walk copies it and pins the two tiers.
+	struct view {
+		// Rows with `born <= generation < dead` are in it; of those, the ones
+		// with `archived <= generation` rank in the own archive.
+		std::uint64_t generation = 0;
+		// Rows at or past this index were added after the view; a walk starts
+		// below it.
+		std::size_t own_end = 0;
+		// Null when there were no other sessions' frames. Rows at or past
+		// `logged_end` arrived after the view.
+		log_tier* logged = nullptr;
+		std::size_t logged_end = 0;
+		// Null when there is no Tier 1.
+		blob_tier* blob = nullptr;
+	};
+
+	// One step of the merge walk over one view (store.cpp), the pin a walk
+	// holds, and the cursor that holds a view and a walker (#253). Declared here
+	// because all three read the private types above.
+	struct walker;
+	class pinned_view;
+	class held_cursor;
+	class seen_commands;
+
+	// Freezes the current state into a new view and makes it the current one.
+	// LOOP THREAD. O(1): a generation, two sizes and three pointers.
 	//
 	// CONSUMES `_reload_needed` FIRST (ADR-0010: "`reload_needed` -> next view
 	// build re-maps, re-verifies, re-caches the id"). Here rather than at the
@@ -543,15 +582,20 @@ private:
 	// the watch, the append-path id check, and whatever #196 adds - is served by
 	// one implementation and cannot forget.
 	void publish();
+	// The generation the next `publish` will create: what a mutation stamps
+	// `born`, `dead` and `archived` with.
+	[[nodiscard]] std::uint64_t next_generation() const noexcept { return _view.generation + 1; }
+	// Appends a row and returns its index.
+	std::uint32_t add_row(const own_row& row);
 	// Writes resolved, unwritten `disk` items to the log, advancing the cursor.
 	bool flush();
 	// Re-opens the log's READ descriptor (adding it to the watch) and reads it
-	// from byte zero into a fresh `_logged`: at `open`, after a vacuum (ours or
-	// a sibling's), and when the log changed inode.
+	// from byte zero into a fresh log tier: at `open`, after a vacuum (ours or a
+	// sibling's), and when the log changed inode.
 	void reread_log();
 	// Reads `[_log_read_offset, end)` and appends the other sessions' frames
-	// to `_logged`. True when the log tier changed. A torn tail is left for the
-	// next read: the offset only ever moves past whole frames.
+	// to the log tier. True when the log tier changed. A torn tail is left for
+	// the next read: the offset only ever moves past whole frames.
 	bool read_log_tail();
 	// What a drain does about the log: nothing (no allocation) when it has not
 	// grown, the tail when it has, a re-read when it shrank or was replaced.
@@ -586,19 +630,47 @@ private:
 	// notice a sibling's vacuum without a watch.
 	void note_tier1_identity();
 
-	// --- Loop-thread state; a walk never touches any of it -------------------
+	// --- This session's items --------------------------------------------------
 
-	// Newest at the BACK, which is where `add` merges and where the pending
-	// item sits. A deque and not a vector because #194's vacuum drops the
-	// written prefix from the front.
-	std::deque<std::shared_ptr<const item>> _new_items;
-	// The write cursor: everything below it has been offered to the log.
+	// Every row this session ever recorded, in the order it recorded them.
+	// APPEND-ONLY: a walk keeps an INDEX, never a pointer, because the array may
+	// grow under a walk suspended in a fiber.
+	tl::vector<own_row> _rows;
+	// The bytes those rows view.
+	tl::stable_bytes _own_bytes;
+	// THE MUTATING SIDE'S LIST, which ADR-0010 calls `new_items`: the indices of
+	// the rows that are still this session's live items, oldest first - newest
+	// at the BACK, which is where `add` merges and where the pending item sits.
+	// A merge, an ephemeral item's removal and a vacuum change this list and
+	// stamp the rows; no walk reads it.
+	tl::vector<std::uint32_t> _new_items;
+	// The write cursor: everything in `_new_items` below it has been offered to
+	// the log.
 	std::size_t _first_unwritten = 0;
-	std::shared_ptr<const std::vector<std::shared_ptr<const item>>> _logged;
-	std::shared_ptr<const std::vector<std::shared_ptr<const item>>> _own_archive;
-	// THE LOG'S READ SIDE (#248): a descriptor of our own, `O_RDONLY`, which is
-	// also what the macOS watch is registered on; the identity it had when it
-	// was opened; and how far into it every frame has been taken.
+
+	// --- The tiers a walk shares with the mutating side --------------------------
+
+	// The current log tier and mapping, each pinned by `_view` and by every
+	// walk and cursor that copied a view naming it. Replaced tiers are retired
+	// (store.cpp), not freed.
+	log_tier* _logged = nullptr;
+	blob_tier* _blob = nullptr;
+	// The current snapshot. Its tiers are pinned for as long as it is current.
+	view _view;
+	// The walks and cursors open on this store, for the destructor's assertion.
+	mutable std::size_t _readers = 0;
+	// The dedup table a callback walk borrows, and whether one is borrowing it
+	// now: two walks can be in flight at once - a reactor fiber suspended mid-
+	// walk while another reactor's slice starts one of its own - and the second
+	// brings a table of its own rather than share scratch.
+	mutable seen_commands* _seen = nullptr;
+	mutable bool _seen_in_use = false;
+
+	// --- The log's read side (#248) ----------------------------------------------
+
+	// A descriptor of our own, `O_RDONLY`, which is also what the macOS watch is
+	// registered on; the identity it had when it was opened; and how far into it
+	// every frame has been taken.
 	int _log_read_fd = -1;
 	file_id_t _log_read_id = k_invalid_file_id;
 	std::size_t _log_read_offset = 0;
@@ -608,11 +680,13 @@ private:
 	// The read counters, forwarded into the `open_report`.
 	std::size_t _log_frames = 0;
 	std::size_t _log_discarded_bytes = 0;
-	std::shared_ptr<const mapped_blob> _blob;
+	// The tail read's scratch, kept so a sibling's append costs no allocation
+	// once warm.
+	tl::vector<std::byte> _log_scratch;
 	log_appender _appender;
 
-	std::string _data_path;
-	std::string _log_path;
+	tl::string _data_path;
+	tl::string _log_path;
 	// `O_WRONLY|O_APPEND|O_CREAT|O_CLOEXEC`, held for the session. CLOEXEC
 	// because this is a shell and every command line forks: a child has no
 	// business inheriting a writable descriptor onto the user's history.
@@ -661,20 +735,12 @@ private:
 	std::size_t _vacuums = 0;
 	bool _automatic_vacuum = true;
 	// Test-only, and empty in every shipping build - see `set_vacuum_hook`.
-	std::function<void(vacuum_step)> _vacuum_hook;
+	tl::function_ref<void(vacuum_step)> _vacuum_hook;
 	// Test-only, and `k_history_save_max` in every shipping build - see
 	// `set_vacuum_cap`.
 	std::size_t _vacuum_cap = k_history_save_max;
 	// `SAVEHIST=0` (#262): `add` records `memory` instead of `disk`.
 	bool _memory_only = false;
-
-	// --- The one thing a walk and a mutation share ---------------------------
-
-	// `std::atomic_load`/`std::atomic_store`, not `std::atomic<shared_ptr>`:
-	// libc++ does not implement the C++20 specialization (it static_asserts on
-	// trivial copyability), and the free functions are ADR-0011's other named
-	// option. Never null after construction.
-	std::shared_ptr<const view> _view;
 };
 
 // ---------------------------------------------------------------------------

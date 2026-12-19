@@ -55,10 +55,11 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <span>
-#include <string>
+#include <string_view>
+
+#include "leshtl/function_ref.h"
 
 namespace lesh::ui::history {
 
@@ -344,7 +345,7 @@ enum class blob_status : std::uint8_t {
 // page-aligned and also qualifies. `sink` is called zero or more times, never
 // after this returns, and the spans it is handed point INTO `bytes`.
 [[nodiscard]] blob_status read_records(std::span<const std::byte> bytes,
-                                       const std::function<void(const record&)>& sink);
+                                       tl::function_ref<void(const record&)> sink);
 
 // `history.data`, open and mapped read-only.
 //
@@ -379,7 +380,7 @@ public:
 	// the ordinary state of a `history.data` that has been created and not yet
 	// vacuumed into, and reporting it as damage would make a first run look
 	// like a corruption.
-	blob_status open(const std::string& path);
+	blob_status open(std::string_view path);
 
 	// THE REMOTE-FILESYSTEM FALLBACK (#195, ADR-0010: "Never lock and never
 	// `mmap` when the data dir is remote ... read Tier 1 into a heap buffer
@@ -403,7 +404,7 @@ public:
 	//
 	// THE PRICE IS THE COPY, once per (re)map, of a file capped at 256 Ki
 	// records - and it is paid only where the alternative is a crash.
-	blob_status open_copied(const std::string& path);
+	blob_status open_copied(std::string_view path);
 
 	// Releases the mapping - or the buffer - and the descriptor. Idempotent.
 	void close() noexcept;
@@ -431,7 +432,7 @@ private:
 	// The whole of `open` and `open_copied`; `copy` chooses `read` over `mmap`
 	// and nothing else differs. One body, so the identifier check, the Verifier
 	// pass and the empty-file rule cannot drift apart between the two doors.
-	blob_status open_impl(const std::string& path, bool copy);
+	blob_status open_impl(std::string_view path, bool copy);
 
 	// Held open for the life of the mapping, not closed after `mmap`. ADR-0007
 	// scores leaks by the count at exit and not by descriptor lifetime, and

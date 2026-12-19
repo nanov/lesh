@@ -49,10 +49,12 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <span>
-#include <string>
-#include <vector>
+#include <string_view>
+
+#include "leshtl/function_ref.h"
+#include "leshtl/string.h"
+#include "leshtl/vector.h"
 
 namespace lesh::ui::history {
 
@@ -150,14 +152,16 @@ enum class tier1_policy : std::uint8_t {
 // are borrowed and must outlive the call, like everything else on this path.
 using session_records = std::span<const record>;
 
+// EVERYTHING IN A REQUEST IS BORROWED (#350 stage 5): the paths are views and
+// the hook a `function_ref`, so a request is built in the call that runs it.
 struct vacuum_request {
 	// `<data dir>/history.data`. The temp is created beside it - same
 	// directory, because `rename` across filesystems is `EXDEV` and a
 	// `$TMPDIR` on another volume is the ordinary case on macOS.
-	std::string data_path;
+	std::string_view data_path;
 	// `<data dir>/history.new.log`. Read whole, at step 2. NOT truncated here:
 	// that is `history`'s job and it happens only after a successful rename.
-	std::string log_path;
+	std::string_view log_path;
 	// This session's resolved, writable items - oldest first.
 	//
 	// ALL OF THEM AND NOT JUST THE UNWRITTEN ONES, which is a deliberate
@@ -195,8 +199,9 @@ struct vacuum_request {
 	std::size_t cap = k_history_save_max;
 	int max_tries = k_max_save_tries;
 
-	// Test-only. Null in every shipping call.
-	std::function<void(vacuum_step)> on_step;
+	// Test-only. Null in every shipping call. Borrowed, like the paths: the
+	// callable outlives the call (#350 stage 5).
+	tl::function_ref<void(vacuum_step)> on_step;
 };
 
 // ---------------------------------------------------------------------------
@@ -248,13 +253,13 @@ struct vacuum_result {
 	// This build skips them, so they never reach the blob; a caller that
 	// truncates the log must write these back, or an older lesh erases a newer
 	// one's commands. Empty unless a newer lesh shares the file.
-	std::vector<std::byte> foreign_frames;
+	tl::vector<std::byte> foreign_frames;
 	// The errno from the syscall that ended a `gave_up`; zero otherwise.
 	int error = 0;
 	// Set when a `corrupt` Tier 1 - ours, and rejected by the Verifier - was
 	// moved aside before being rebuilt. `corrupt_path` is where it went.
 	bool corrupt_moved_aside = false;
-	std::string corrupt_path;
+	tl::string corrupt_path;
 };
 
 // ---------------------------------------------------------------------------

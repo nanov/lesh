@@ -5,11 +5,14 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <ctime>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
-#include <vector>
+
+#include "leshtl/string.h"
+#include "leshtl/vector.h"
 
 #include <fcntl.h>
 #include <stdlib.h> // mkstemp
@@ -32,8 +35,8 @@ namespace {
 //
 // EIGHT-ALIGNED BY CONSTRUCTION, which `read_records` requires: the vector's
 // storage comes from plain `operator new`, aligned for every fundamental type.
-[[nodiscard]] std::vector<std::byte> read_all(int fd) {
-	std::vector<std::byte> out;
+[[nodiscard]] tl::vector<std::byte> read_all(int fd) {
+	tl::vector<std::byte> out;
 	if (fd < 0)
 		return out;
 
@@ -60,11 +63,12 @@ namespace {
 	return out;
 }
 
-[[nodiscard]] std::vector<std::byte> read_whole_path(const std::string& path) {
-	const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+[[nodiscard]] tl::vector<std::byte> read_whole_path(std::string_view path) {
+	const c_path terminated{path};
+	const int fd = ::open(terminated.c_str(), O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return {};
-	std::vector<std::byte> out = read_all(fd);
+	tl::vector<std::byte> out = read_all(fd);
 	::close(fd);
 	return out;
 }
@@ -176,7 +180,7 @@ public:
 
 	// The survivors, newest first, with the cap applied. `imported_kept` is how
 	// many of them carry an imported record.
-	[[nodiscard]] std::vector<record> finish(std::size_t cap, std::size_t& evicted,
+	[[nodiscard]] tl::vector<record> finish(std::size_t cap, std::size_t& evicted,
 	                                         std::size_t& imported_kept) {
 		evicted = 0;
 		imported_kept = 0;
@@ -208,7 +212,7 @@ public:
 			          return left.seq > right.seq;
 		          });
 
-		std::vector<record> out;
+		tl::vector<record> out;
 		out.reserve(_entries.size());
 		for (const entry& one : _entries) {
 			out.push_back(one.what);
@@ -229,7 +233,7 @@ private:
 	// other buffer this walks; a later record with equal bytes replaces the
 	// value and leaves the key where it is.
 	std::unordered_map<std::string_view, std::size_t> _index;
-	std::vector<entry> _entries;
+	tl::vector<entry> _entries;
 	std::uint64_t _seq = 0;
 };
 
@@ -246,7 +250,7 @@ private:
 // modification ADR-0010 forbids.
 class temp_file {
 public:
-	explicit temp_file(const std::string& beside) : _path(beside + ".XXXXXX") {
+	explicit temp_file(std::string_view beside) : _path(tl::concat(beside, ".XXXXXX")) {
 		_fd = ::mkstemp(_path.data());
 		if (_fd < 0) {
 			_error = errno;
@@ -282,7 +286,7 @@ public:
 
 	[[nodiscard]] bool valid() const noexcept { return _fd >= 0; }
 	[[nodiscard]] int fd() const noexcept { return _fd; }
-	[[nodiscard]] const std::string& path() const noexcept { return _path; }
+	[[nodiscard]] const tl::string& path() const noexcept { return _path; }
 	[[nodiscard]] int error() const noexcept { return _error; }
 
 	// Back to empty, for the next speculative build (ADR-0010 step 3).
@@ -295,7 +299,7 @@ public:
 	void released() noexcept { _path.clear(); }
 
 private:
-	std::string _path;
+	tl::string _path;
 	int _fd = -1;
 	int _error = 0;
 };
@@ -310,8 +314,8 @@ private:
 // lock, which is `flock`'s own rule; the explicit `unlock` says so out loud.
 class locked_target {
 public:
-	explicit locked_target(const std::string& path)
-		: _fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC)) {
+	explicit locked_target(std::string_view path)
+		: _fd(::open(c_path{path}.c_str(), O_RDONLY | O_CLOEXEC)) {
 		// A REFUSED LOCK IS NOT A REFUSED VACUUM: `locking.h` says why (a
 		// lockless filesystem answers `ENOTSUP` and fish proceeds anyway), and
 		// the `file_id` check is what actually keeps two vacuums from
@@ -337,9 +341,13 @@ private:
 };
 
 // `<data path>.corrupt-<unix seconds>`.
-[[nodiscard]] std::string aside_path(const std::string& data_path) {
-	return data_path + ".corrupt-"
-	       + std::to_string(static_cast<long long>(std::time(nullptr)));
+[[nodiscard]] tl::string aside_path(std::string_view data_path) {
+	char seconds[24];
+	const auto written =
+		std::to_chars(seconds, seconds + sizeof(seconds), static_cast<long long>(std::time(nullptr)));
+	tl::string out = tl::concat(data_path, ".corrupt-");
+	out.append(std::string_view{seconds, static_cast<std::size_t>(written.ptr - seconds)});
+	return out;
 }
 
 } // namespace
@@ -381,7 +389,7 @@ vacuum_result vacuum(const vacuum_request& request) {
 	// closes it on the other side: it truncates only if the log is still
 	// exactly this long, and otherwise leaves it alone and lets the next vacuum
 	// collapse the duplicates.
-	const std::vector<std::byte> log_bytes = read_whole_path(request.log_path);
+	const tl::vector<std::byte> log_bytes = read_whole_path(request.log_path);
 	out.log_bytes_merged = log_bytes.size();
 
 	bool done = false;
@@ -398,7 +406,7 @@ vacuum_result vacuum(const vacuum_request& request) {
 		// step 3 could not tell "nobody has written one yet" from "somebody
 		// deleted it while I worked".
 		const int target_before =
-			::open(request.data_path.c_str(), O_RDONLY | O_CREAT | O_CLOEXEC, 0600);
+			::open(c_path{request.data_path}.c_str(), O_RDONLY | O_CREAT | O_CLOEXEC, 0600);
 		const file_id_t before = file_id_of_fd(target_before);
 		fire(vacuum_step::target_opened);
 
@@ -409,7 +417,7 @@ vacuum_result vacuum(const vacuum_request& request) {
 		// don't trust our old file contents"). The stronger reason is the
 		// protocol: `before` is this descriptor's identity, so the bytes merged
 		// below have to be this descriptor's bytes or step 3 guards nothing.
-		const std::vector<std::byte> old_bytes = read_all(target_before);
+		const tl::vector<std::byte> old_bytes = read_all(target_before);
 		if (target_before >= 0)
 			::close(target_before);
 
@@ -417,10 +425,11 @@ vacuum_result vacuum(const vacuum_request& request) {
 		// it is collected and then walked backwards. Feeding it in file order
 		// would make the blob's most recent records its least recently seen,
 		// and the cap would then evict exactly the ones it exists to keep.
-		std::vector<record> old_records;
+		tl::vector<record> old_records;
 		merge_set merged;
 		const blob_status old_status = read_records(
-			old_bytes, [&old_records](const record& one) { old_records.push_back(one); });
+			std::span<const std::byte>{old_bytes.data(), old_bytes.size()},
+			[&old_records](const record& one) { old_records.push_back(one); });
 
 		// NOT OURS - and re-derived here rather than trusted from `open`,
 		// because the file may have BECOME somebody else's since. ADR-0010's
@@ -454,20 +463,21 @@ vacuum_result vacuum(const vacuum_request& request) {
 				merged.add(request.imported[next_import++], true);
 			merged.add(one);
 		};
-		for (auto at = old_records.rbegin(); at != old_records.rend(); ++at)
-			add_lesh(*at);
+		for (std::size_t at = old_records.size(); at-- > 0;)
+			add_lesh(old_records[at]);
 		out.foreign_frames.clear();
-		(void)for_each(log_bytes, add_lesh, &out.foreign_frames);
+		(void)for_each(std::span<const std::byte>{log_bytes.data(), log_bytes.size()}, add_lesh,
+		               &out.foreign_frames);
 		for (const record& one : request.session)
 			add_lesh(one);
 		while (next_import < request.imported.size())
 			merged.add(request.imported[next_import++], true);
 
-		const std::vector<record> keeping =
+		const tl::vector<record> keeping =
 			merged.finish(request.cap, out.evicted, out.imported_kept);
 
 		blob_writer writer;
-		if (const int failed = write_all(temp.fd(), writer.build(keeping)); failed != 0) {
+		if (const int failed = write_all(temp.fd(), writer.build(std::span<const record>{keeping.data(), keeping.size()})); failed != 0) {
 			out.error = failed;
 			break;
 		}
@@ -512,7 +522,7 @@ vacuum_result vacuum(const vacuum_request& request) {
 			// is unreadable either way - but it does cancel the rebuild, on
 			// the principle that we only overwrite what we could preserve.
 			out.corrupt_path = aside_path(request.data_path);
-			if (::rename(request.data_path.c_str(), out.corrupt_path.c_str()) != 0) {
+			if (::rename(c_path{request.data_path}.c_str(), out.corrupt_path.c_str()) != 0) {
 				out.error = errno;
 				out.corrupt_path.clear();
 				break;
@@ -539,7 +549,7 @@ vacuum_result vacuum(const vacuum_request& request) {
 		fire(vacuum_step::ownership_copied);
 
 		// --- Step 5: slide it into place -------------------------------------
-		if (::rename(temp.path().c_str(), request.data_path.c_str()) != 0) {
+		if (::rename(temp.path().c_str(), c_path{request.data_path}.c_str()) != 0) {
 			out.error = errno;
 			break;
 		}

@@ -1655,6 +1655,33 @@ TEST_F(AllocationTest, AnUpStepOnAHeldWalkNeverReachesTheHeap) {
 	EXPECT_EQ(std::string_view(answer.text, answer.length), "command number 299");
 }
 
+TEST_F(AllocationTest, RecordingACommandOnAWarmStoreNeverReachesTheHeap) {
+	// #350 stage 5. Until then every `add` and every `resolve_pending` built a
+	// new view - a `make_shared` of the item, another of the view, and a vector
+	// with a pointer per session item - so a command cost O(session) and three
+	// or more heap blocks. Now a view is a value and an item is a row: within
+	// the capacity the first 200 commands grew, ten more cost nothing at all.
+	ui::history::store storage;   // memory-only: nothing to open
+	for (int at = 0; at < 200; ++at) {
+		ASSERT_EQ(storage.add("command number " + std::to_string(at), "/tmp"),
+		          ui::history::add_status::added);
+		storage.resolve_pending(0);
+	}
+	std::vector<std::string> later;
+	for (int at = 0; at < 10; ++at)
+		later.push_back("late " + std::to_string(at));
+	later.push_back("late 9");   // an adjacent duplicate: the merge path too
+
+	const size_t recorded = mallocs_during([&] {
+		for (const std::string& one : later) {
+			(void)storage.add(one, "/tmp");
+			storage.resolve_pending(0);
+		}
+	});
+	EXPECT_EQ(recorded, 0u) << "recording a command on a warm store reached the heap";
+	EXPECT_EQ(storage.session_items(), 210u);
+}
+
 TEST_F(AllocationTest, ACtrlRKeystrokeOnAWarmPickerNeverReachesTheHeap) {
 	// #251's steady path. Opening the picker copies the history's folded bytes
 	// into an arena once per Ctrl-R - at the speed of a human pressing it. Every

@@ -176,14 +176,11 @@ append_status log_appender::append(int fd, const record& one) {
 	return append_status::ok;
 }
 
-void encode_frame(std::vector<std::byte>& out, std::span<const std::byte> payload,
-                  std::uint8_t version) {
-	std::array<std::byte, k_frame_header_bytes> header{};
-	write_u32_le(header.data(), static_cast<std::uint32_t>(payload.size()));
-	write_u32_le(header.data() + 4, crc32(payload));
+void encode_frame_header(std::byte (&header)[k_frame_header_bytes],
+                         std::span<const std::byte> payload, std::uint8_t version) noexcept {
+	write_u32_le(header, static_cast<std::uint32_t>(payload.size()));
+	write_u32_le(header + 4, crc32(payload));
 	header[8] = static_cast<std::byte>(version);
-	out.insert(out.end(), header.begin(), header.end());
-	out.insert(out.end(), payload.begin(), payload.end());
 }
 
 // ---------------------------------------------------------------------------
@@ -191,8 +188,8 @@ void encode_frame(std::vector<std::byte>& out, std::span<const std::byte> payloa
 // ---------------------------------------------------------------------------
 
 log_scan for_each(std::span<const std::byte> bytes,
-                  const std::function<void(const record&)>& sink,
-                  std::vector<std::byte>* foreign) {
+                  tl::function_ref<void(const record&)> sink,
+                  tl::vector<std::byte>* foreign) {
 	// One reader for the walk, not one per frame: it owns the aligned scratch
 	// every payload is verified in (`blob.h`), and a log with a thousand frames
 	// should grow that buffer once.

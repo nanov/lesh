@@ -42,10 +42,38 @@
 // (ADR-0011) and hold no state between calls; the latch is atomic. Nothing here
 // allocates.
 
+#include <climits>
 #include <cstdint>
-#include <string>
+#include <cstring>
+#include <string_view>
 
 namespace lesh::ui::history {
+
+// A PATH AS THE KERNEL WANTS IT: the bytes of a `string_view` copied onto the
+// stack with a NUL after them (#350 stage 5). The history's paths are views now
+// - of a `tl::string`, of a caller's `std::string` - and a view carries no NUL.
+// A path of `PATH_MAX` bytes or more is refused here, which is what the kernel
+// would have answered (ENAMETOOLONG); `c_str()` is then "" and every syscall on
+// it fails the way a missing file does.
+class c_path {
+public:
+	explicit c_path(std::string_view path) noexcept {
+		if (path.size() >= sizeof(_bytes))
+			return;
+		std::memcpy(_bytes, path.data(), path.size());
+		_bytes[path.size()] = '\0';
+		_fits = true;
+	}
+	c_path(const c_path&) = delete;
+	c_path& operator=(const c_path&) = delete;
+
+	[[nodiscard]] const char* c_str() const noexcept { return _bytes; }
+	[[nodiscard]] bool fits() const noexcept { return _fits; }
+
+private:
+	char _bytes[PATH_MAX] = {};
+	bool _fits = false;
+};
 
 // ---------------------------------------------------------------------------
 // File identity
@@ -80,7 +108,7 @@ inline constexpr file_id_t k_invalid_file_id{
 
 // `stat`, as an id. `k_invalid_file_id` when the path does not exist, which is
 // how the TOCTOU check below reads "somebody unlinked it out from under us".
-[[nodiscard]] file_id_t file_id_of_path(const std::string& path) noexcept;
+[[nodiscard]] file_id_t file_id_of_path(std::string_view path) noexcept;
 
 // The comparison, spelled out.
 //
@@ -129,11 +157,11 @@ enum class remoteness : std::uint8_t {
                                              std::uint64_t type_magic) noexcept;
 
 // `statfs(path)`, classified. `unknown` when the call failed.
-[[nodiscard]] remoteness remoteness_of(const std::string& path) noexcept;
+[[nodiscard]] remoteness remoteness_of(std::string_view path) noexcept;
 
 // `remoteness_of(path) == remoteness::remote`. The one-line question the data
 // directory is asked at `open`.
-[[nodiscard]] bool is_remote(const std::string& path) noexcept;
+[[nodiscard]] bool is_remote(std::string_view path) noexcept;
 
 // ---------------------------------------------------------------------------
 // The locks

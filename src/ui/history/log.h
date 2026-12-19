@@ -49,10 +49,12 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
+#include <cstring>
 #include <memory>
 #include <span>
-#include <vector>
+
+#include "leshtl/function_ref.h"
+#include "leshtl/vector.h"
 
 namespace lesh::ui::history {
 
@@ -168,11 +170,26 @@ struct log_scan {
 [[nodiscard]] bool frame_at(std::span<const std::byte> bytes, std::size_t offset,
                             std::size_t& length, std::uint8_t& version) noexcept;
 
+// The nine header bytes that frame `payload` as `version`.
+void encode_frame_header(std::byte (&header)[k_frame_header_bytes],
+                         std::span<const std::byte> payload, std::uint8_t version) noexcept;
+
 // Appends one frame - header, then `payload` - to `out`, for a writer that
 // batches several into one `write` (the directory store's import and its
-// compaction). `payload` must fit a `u32` length.
-void encode_frame(std::vector<std::byte>& out, std::span<const std::byte> payload,
-                  std::uint8_t version);
+// compaction, the vacuum's foreign frames). `payload` must fit a `u32` length
+// and must not point into `out`. A template over the buffer (#350 stage 5): a
+// `tl::vector<std::byte>` in the history, a `std::vector<std::byte>` in the
+// directory store until that file is migrated.
+template <typename Buffer>
+void encode_frame(Buffer& out, std::span<const std::byte> payload, std::uint8_t version) {
+	std::byte header[k_frame_header_bytes];
+	encode_frame_header(header, payload, version);
+	const std::size_t at = out.size();
+	out.resize(at + k_frame_header_bytes + payload.size());
+	std::memcpy(out.data() + at, header, k_frame_header_bytes);
+	if (!payload.empty())
+		std::memcpy(out.data() + at + k_frame_header_bytes, payload.data(), payload.size());
+}
 
 // What a sink says about one CRC-checked frame.
 enum class frame_verdict : std::uint8_t {
@@ -258,7 +275,7 @@ log_scan for_each_frame(std::span<const std::byte> bytes, Sink&& sink) {
 // ADR's to the byte; the generosity only shows up in the case the ADR does not
 // describe.
 log_scan for_each(std::span<const std::byte> bytes,
-                  const std::function<void(const record&)>& sink,
-                  std::vector<std::byte>* foreign = nullptr);
+                  tl::function_ref<void(const record&)> sink,
+                  tl::vector<std::byte>* foreign = nullptr);
 
 } // namespace lesh::ui::history

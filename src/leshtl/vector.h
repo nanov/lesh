@@ -1,0 +1,233 @@
+#pragma once
+
+// A GROWABLE ARRAY ON THE ENTRY POINT (#350 stage 5): what `std::vector` was
+// used for in src/, with its block from `tl::alloc`.
+//
+// Deliberately a subset. Append at the end, remove from the end, index,
+// iterate, reserve, resize and clear - the operations the history store and its
+// files use. No allocator parameter, no `insert` in the middle, no
+// `shrink_to_fit`: a caller that needs one of those has a different shape and
+// should say so.
+//
+// GROWTH RELOCATES. An element's address is stable only until the next call
+// that can grow the array (`push_back`, `emplace_back`, `reserve`, `resize`),
+// exactly as `std::vector`'s. A reader that must keep its place across growth
+// keeps an INDEX, which is what the history store's walks do. A type that needs
+// stable addresses wants `name_table`'s chunks or `stable_bytes`, not this.
+//
+// Copyable, because `std::vector` was and a value type that holds one should
+// not lose its copy for this; the copy is deep and exact-sized.
+
+#include "leshtl/heap.h"
+
+#include <cstddef>
+#include <cstring>
+#include <initializer_list>
+#include <new>
+#include <type_traits>
+#include <utility>
+
+namespace lesh::tl {
+
+template <typename T>
+class vector {
+	static_assert(alignof(T) <= alignof(std::max_align_t),
+	              "the block is only aligned to max_align_t");
+
+public:
+	using value_type = T;
+	using size_type = std::size_t;
+	using iterator = T*;
+	using const_iterator = const T*;
+	using reference = T&;
+	using const_reference = const T&;
+
+	vector() noexcept = default;
+
+	vector(std::initializer_list<T> items) {
+		reserve(items.size());
+		for (const T& one : items)
+			push_back(one);
+	}
+
+	vector(const vector& other) {
+		reserve(other._size);
+		for (size_type at = 0; at < other._size; ++at)
+			::new (static_cast<void*>(_data + at)) T(other._data[at]);
+		_size = other._size;
+	}
+
+	vector(vector&& other) noexcept
+		: _data(other._data), _size(other._size), _capacity(other._capacity) {
+		other._data = nullptr;
+		other._size = 0;
+		other._capacity = 0;
+	}
+
+	vector& operator=(const vector& other) {
+		if (this != &other) {
+			vector copy{other};
+			swap(copy);
+		}
+		return *this;
+	}
+
+	vector& operator=(vector&& other) noexcept {
+		if (this != &other) {
+			release();
+			_data = other._data;
+			_size = other._size;
+			_capacity = other._capacity;
+			other._data = nullptr;
+			other._size = 0;
+			other._capacity = 0;
+		}
+		return *this;
+	}
+
+	~vector() { release(); }
+
+	[[nodiscard]] size_type size() const noexcept { return _size; }
+	[[nodiscard]] size_type capacity() const noexcept { return _capacity; }
+	[[nodiscard]] bool empty() const noexcept { return _size == 0; }
+
+	[[nodiscard]] T* data() noexcept { return _data; }
+	[[nodiscard]] const T* data() const noexcept { return _data; }
+
+	[[nodiscard]] iterator begin() noexcept { return _data; }
+	[[nodiscard]] iterator end() noexcept { return _data + _size; }
+	[[nodiscard]] const_iterator begin() const noexcept { return _data; }
+	[[nodiscard]] const_iterator end() const noexcept { return _data + _size; }
+
+	[[nodiscard]] reference operator[](size_type at) noexcept { return _data[at]; }
+	[[nodiscard]] const_reference operator[](size_type at) const noexcept { return _data[at]; }
+	[[nodiscard]] reference front() noexcept { return _data[0]; }
+	[[nodiscard]] const_reference front() const noexcept { return _data[0]; }
+	[[nodiscard]] reference back() noexcept { return _data[_size - 1]; }
+	[[nodiscard]] const_reference back() const noexcept { return _data[_size - 1]; }
+
+	void push_back(const T& one) { emplace_back(one); }
+	void push_back(T&& one) { emplace_back(std::move(one)); }
+
+	template <typename... Args>
+	reference emplace_back(Args&&... args) {
+		if (_size == _capacity) {
+			// The argument may live in this array (`v.push_back(v[0])`): build
+			// the element first, then grow, then move it in.
+			T made(std::forward<Args>(args)...);
+			grow(_size + 1);
+			::new (static_cast<void*>(_data + _size)) T(std::move(made));
+		} else {
+			::new (static_cast<void*>(_data + _size)) T(std::forward<Args>(args)...);
+		}
+		return _data[_size++];
+	}
+
+	// Appends `count` elements copied from `first`. For trivially copyable
+	// elements this is one `memcpy`, which is what a byte buffer wants.
+	void append(const T* first, size_type count) {
+		if (count == 0)
+			return;
+		if (_size + count > _capacity) {
+			// `first` may point into this array; copy it out of harm's way.
+			if (first >= _data && first < _data + _size) {
+				vector copy;
+				copy.append(first, count);
+				append(copy.data(), copy.size());
+				return;
+			}
+			grow(_size + count);
+		}
+		if constexpr (std::is_trivially_copyable_v<T>) {
+			std::memcpy(static_cast<void*>(_data + _size), first, count * sizeof(T));
+		} else {
+			for (size_type at = 0; at < count; ++at)
+				::new (static_cast<void*>(_data + _size + at)) T(first[at]);
+		}
+		_size += count;
+	}
+
+	void pop_back() noexcept {
+		--_size;
+		_data[_size].~T();
+	}
+
+	void reserve(size_type wanted) {
+		if (wanted > _capacity)
+			relocate(wanted);
+	}
+
+	// Grows with value-initialised elements, or destroys the tail.
+	void resize(size_type wanted) {
+		if (wanted < _size) {
+			truncate(wanted);
+			return;
+		}
+		reserve(wanted);
+		for (size_type at = _size; at < wanted; ++at)
+			::new (static_cast<void*>(_data + at)) T();
+		_size = wanted;
+	}
+
+	// Destroys the elements from `wanted` on. The capacity stays.
+	void truncate(size_type wanted) noexcept {
+		while (_size > wanted)
+			pop_back();
+	}
+
+	void clear() noexcept { truncate(0); }
+
+	void swap(vector& other) noexcept {
+		std::swap(_data, other._data);
+		std::swap(_size, other._size);
+		std::swap(_capacity, other._capacity);
+	}
+
+	friend bool operator==(const vector& a, const vector& b) {
+		if (a._size != b._size)
+			return false;
+		for (size_type at = 0; at < a._size; ++at)
+			if (!(a._data[at] == b._data[at]))
+				return false;
+		return true;
+	}
+
+private:
+	void grow(size_type needed) {
+		size_type next = _capacity == 0 ? 8 : _capacity * 2;
+		if (next < needed)
+			next = needed;
+		relocate(next);
+	}
+
+	void relocate(size_type wanted) {
+		T* const fresh = static_cast<T*>(tl::alloc(wanted * sizeof(T)));
+		if (fresh == nullptr)
+			throw std::bad_alloc{};
+		if constexpr (std::is_trivially_copyable_v<T>) {
+			if (_size != 0)
+				std::memcpy(static_cast<void*>(fresh), _data, _size * sizeof(T));
+		} else {
+			for (size_type at = 0; at < _size; ++at) {
+				::new (static_cast<void*>(fresh + at)) T(std::move(_data[at]));
+				_data[at].~T();
+			}
+		}
+		tl::free(_data);
+		_data = fresh;
+		_capacity = wanted;
+	}
+
+	void release() noexcept {
+		clear();
+		tl::free(_data);
+		_data = nullptr;
+		_capacity = 0;
+	}
+
+	T* _data = nullptr;
+	size_type _size = 0;
+	size_type _capacity = 0;
+};
+
+} // namespace lesh::tl

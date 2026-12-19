@@ -48,9 +48,7 @@ std::unique_ptr<history_cursor> history_source::open_cursor() const {
 }
 
 void vector_history_source::for_each_newest_first(
-	const std::function<bool(std::string_view)>& fn) const {
-	if (!fn)
-		return;
+	tl::function_ref<bool(std::string_view)> fn) const {
 	for (auto it = _entries.rbegin(); it != _entries.rend(); ++it)
 		if (!fn(*it))
 			return;

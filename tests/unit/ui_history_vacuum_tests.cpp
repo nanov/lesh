@@ -710,12 +710,13 @@ TEST(UiHistoryVacuumRace, AnAppendThatLandsDuringTheRewriteIsNotTruncatedAway) {
 	run_command(storage, "ours");
 
 	bool appended = false;
-	storage.set_vacuum_hook([&](vacuum_step step) {
+	const auto hook = [&](vacuum_step step) {
 		if (step != vacuum_step::temp_built || appended)
 			return;
 		appended = true;
 		append_frame(log, record{.cmd = as_bytes("a sibling's command"), .when = 999});
-	});
+	};
+	storage.set_vacuum_hook(hook);   // borrowed: `hook` outlives the vacuum
 
 	ASSERT_EQ(storage.vacuum_now().status, vacuum_status::renamed);
 	storage.set_vacuum_hook(nullptr);
@@ -784,8 +785,9 @@ TEST(UiHistoryVacuumCorrupt, OursAndBrokenIsMovedAsideAndRebuilt) {
 	// AND NOTHING WAS DESTROYED: the broken bytes are still on disk, byte for
 	// byte, under a name that says what they are.
 	ASSERT_FALSE(done.corrupt_path.empty());
-	EXPECT_EQ(read_file(done.corrupt_path), broken);
-	EXPECT_EQ(done.corrupt_path.rfind(data + ".corrupt-", 0), 0u) << done.corrupt_path;
+	const std::string aside{done.corrupt_path.view()};
+	EXPECT_EQ(read_file(aside), broken);
+	EXPECT_EQ(aside.rfind(data + ".corrupt-", 0), 0u) << aside;
 }
 
 TEST(UiHistoryVacuumCorrupt, AnUnknownIdentifierIsNotMovedAsideAndNotRebuilt) {
@@ -826,10 +828,11 @@ TEST(UiHistoryVacuumCorrupt, AFileThatBecomesForeignMidRewriteIsStillRefused) {
 	ASSERT_TRUE(storage.may_rewrite_tier1());
 
 	const std::vector<std::byte> theirs = foreign_blob();
-	storage.set_vacuum_hook([&](vacuum_step step) {
+	const auto hook = [&](vacuum_step step) {
 		if (step == vacuum_step::target_opened)
 			write_file(data, theirs);
-	});
+	};
+	storage.set_vacuum_hook(hook);   // borrowed: `hook` outlives the vacuum
 	const vacuum_result done = storage.vacuum_now();
 	storage.set_vacuum_hook(nullptr);
 
@@ -885,10 +888,11 @@ void crash_at(const std::string& dir, vacuum_step stop_at) {
 		// The step under test has to be the first vacuum this child runs.
 		(void)storage.add("session", "/tmp", false);
 		(void)storage.save();
-		storage.set_vacuum_hook([stop_at](vacuum_step step) {
+		const auto hook = [stop_at](vacuum_step step) {
 			if (step == stop_at)
 				::_exit(70);
-		});
+		};
+		storage.set_vacuum_hook(hook);   // borrowed: `hook` outlives the vacuum
 		(void)storage.vacuum_now();
 		::_exit(0);
 	}

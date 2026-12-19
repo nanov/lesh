@@ -94,7 +94,7 @@ void shell_prompt_source::continuation(std::string& into) const {
 }
 
 void history_store_source::for_each_newest_first(
-	const std::function<bool(std::string_view)>& fn) const {
+	tl::function_ref<bool(std::string_view)> fn) const {
 	// The store's callback answers void, so "stop" is a flag rather than a
 	// return: the rest of the walk still happens and every entry after the stop
 	// is skipped without being shown. See the note on the class - the v1 store
@@ -1255,7 +1255,7 @@ void session::apply_history_settings() {
 
 	std::string_view chosen;
 	(void)_state.lookup(std::string_view{"LESH_HISTDIR"}, chosen);
-	const std::optional<std::string> dir = history::store::data_directory(chosen);
+	const std::optional<tl::string> dir = history::store::data_directory(chosen);
 	if (!dir || *dir == _history_dir)
 		return;
 	// RE-TARGETED FROM HERE ON, as zsh's HISTFILE is: what this session
