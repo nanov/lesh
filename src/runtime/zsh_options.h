@@ -239,6 +239,7 @@ enum class opt : uint8_t {
 	casematch,            // `=~` is case-sensitive
 	ignorebraces,         // no brace expansion
 	ignoreclosebraces,    // a sole `}` is an ordinary word (#347)
+	shglob,               // no `<N-M>` numeric ranges in `[[ == ]]` (#347)
 	localoptions,
 	localtraps,
 	localpatterns,
@@ -252,7 +253,7 @@ enum class opt : uint8_t {
 };
 inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> kOptNames = {
 	"shwordsplit", "globsubst", "ksharrays", "posixidentifiers", "posixbuiltins",
-	"bashrematch", "casematch", "ignorebraces", "ignoreclosebraces", "localoptions", "localtraps",
+	"bashrematch", "casematch", "ignorebraces", "ignoreclosebraces", "shglob", "localoptions", "localtraps",
 	"localpatterns", "lastpipe", "rematchquoteliteral", "newerthanmissing",
 	"rematcherrorstatus", "errorabort", "zshdiagnostics",
 };

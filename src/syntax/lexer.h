@@ -185,6 +185,10 @@ private:
 	// The end of a `((...))` arithmetic command at `at`, or 0 when the parens
 	// there are not one (#347). See token_kind::arith_command.
 	[[nodiscard]] uint32_t scan_arith_command(uint32_t at) const noexcept;
+	// The end of zsh's numeric range `<N-M>` at `at` (either number may be
+	// absent: `<->`), or 0 when there is none (#347). Read as part of a WORD in
+	// a conditional's operand, where `<` would otherwise be an operator.
+	[[nodiscard]] uint32_t scan_numeric_range(uint32_t at) const noexcept;
 
 	// A `$(` or `$((` at `at` (the `$`): where it ends, whether it closed, and
 	// which of the two it turned out to be (#272 B-12).

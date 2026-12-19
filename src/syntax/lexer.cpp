@@ -886,6 +886,20 @@ lexer::paren_extent lexer::scan_dollar_paren(uint32_t at) const noexcept {
 	return out;
 }
 
+uint32_t lexer::scan_numeric_range(uint32_t at) const noexcept {
+	if (char_at(at) != '<')
+		return 0;
+	uint32_t p = at + 1;
+	while (is_digit(char_at(p)))
+		++p;
+	if (char_at(p) != '-')
+		return 0;
+	++p;
+	while (is_digit(char_at(p)))
+		++p;
+	return char_at(p) == '>' ? p + 1 : 0;
+}
+
 uint32_t lexer::scan_arith_command(uint32_t at) const noexcept {
 	if (at > _arith_unclosed)
 		return 0;
@@ -1172,6 +1186,16 @@ token lexer::lex_word(lex_mode mode) noexcept {
 			}
 			++_position;
 			continue;
+		}
+
+		// zsh's `<N-M>` inside an operand's word (#347): `[[ $n == <-> ]]`. The
+		// lexer only keeps it whole; matching it is the pattern engine's.
+		if (c == '<' && (mode == lex_mode::conditional_operand || regex)) {
+			if (const uint32_t end = scan_numeric_range(_position); end != 0) {
+				literal = false;
+				_position = end;
+				continue;
+			}
 		}
 
 		// A conditional's word carries its parenthesised groups whole, blanks and
@@ -1630,7 +1654,8 @@ token lexer::next(lex_mode mode) noexcept {
 		is_word_terminator(c) &&
 		(mode == lex_mode::command || mode == lex_mode::conditional ||
 		 ((mode == lex_mode::conditional_operand || regex) && c != '(' &&
-		  !(regex && c == '|' && peek(1) != '|')));
+		  !(regex && c == '|' && peek(1) != '|') &&
+		  !(c == '<' && scan_numeric_range(_position) != 0)));
 	token t = operator_here ? lex_operator() : lex_word(mode);
 	if (skipped)
 		t.flags |= flag_preceded_by_blank;

@@ -117,6 +117,7 @@ enum class numeric_site : uint8_t {
 	brace_range_endpoint,         // `{1..10..3}`                   expander.cpp
 	printf_argument,              // `printf %d 0x1f`        builtin_printf.cpp
 	dir_stack_index,              // `popd +2`                      builtins.cpp
+	numeric_range_bound,          // `[[ 5 == <1-10> ]]`             pattern.cpp
 	count_,                       // must stay last
 };
 
@@ -249,6 +250,10 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// `pushd +N` and `popd -N` (#347): the sign is the caller's, it says which
 	// end N counts from. Past the stack is the caller's refusal.
 	{numeric_site::dir_stack_index,            0,              INT64_MAX,      false, numeric_blanks::none},
+	// A bound of zsh's `<N-M>` and the digits it is matched against (#347).
+	// Past the representation a run SATURATES, so an over-long number still
+	// compares above every bound a pattern can write.
+	{numeric_site::numeric_range_bound,        0,              INT64_MAX,      false, numeric_blanks::none},
 };
 
 // The registry guard, in #35's shape. The first catches a site added to the enum

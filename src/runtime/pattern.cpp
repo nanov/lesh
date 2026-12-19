@@ -1,5 +1,7 @@
 #include "runtime/pattern.h"
 
+#include "substrate/numeric.h"
+
 #include "substrate/grapheme.h"
 
 #include <cstddef>
@@ -522,6 +524,86 @@ bool pattern_match(const prepared_pattern& pattern, std::string_view text,
 	if (pattern.ascii && is_ascii(text))
 		return match_bytes(pattern.text, text, period_is_special);
 	return match_characters(pattern.text, text, text.size(), period_is_special);
+}
+
+namespace {
+
+// The first unescaped `<N-M>` outside a bracket expression: where it starts and
+// ends and its bounds. False when there is none.
+struct numeric_range {
+	size_t begin = 0;
+	size_t end = 0;
+	uint64_t low = 0;
+	uint64_t high = UINT64_MAX;
+};
+
+bool find_numeric_range(std::string_view pattern, numeric_range& out) noexcept {
+	for (size_t i = 0; i < pattern.size(); ++i) {
+		const char c = pattern[i];
+		if (c == '\\') {
+			++i;
+			continue;
+		}
+		if (c == '[') {
+			const size_t close = pattern.find(']', i + 2);
+			if (close != std::string_view::npos)
+				i = close;
+			continue;
+		}
+		if (c != '<')
+			continue;
+		const uint64_t limit = static_cast<uint64_t>(
+			lesh::policy_for(lesh::numeric_site::numeric_range_bound).high);
+		size_t p = i + 1;
+		const lesh::digit_run low = lesh::scan_digits(pattern.substr(p), 10, limit);
+		p += low.consumed;
+		if (p >= pattern.size() || pattern[p] != '-')
+			continue;
+		++p;
+		const lesh::digit_run high = lesh::scan_digits(pattern.substr(p), 10, limit);
+		p += high.consumed;
+		if (p >= pattern.size() || pattern[p] != '>')
+			continue;
+		out = {i, p + 1, low.value, high.consumed != 0 ? high.value : UINT64_MAX};
+		return true;
+	}
+	return false;
+}
+
+} // namespace
+
+bool numeric_range_in(std::string_view pattern) noexcept {
+	numeric_range r;
+	return find_numeric_range(pattern, r);
+}
+
+// Split at the first range: the text before the run of digits must match the
+// pattern before the range, the run must lie in it, and the rest must match the
+// rest - recursively, for a second range. Cold: tried at every split point.
+bool pattern_match_numeric(std::string_view pattern, std::string_view text) noexcept {
+	numeric_range r;
+	if (!find_numeric_range(pattern, r))
+		return pattern_match(pattern, text);
+	const std::string_view before = pattern.substr(0, r.begin);
+	const std::string_view after = pattern.substr(r.end);
+	for (size_t start = 0; start < text.size(); ++start) {
+		if (text[start] < '0' || text[start] > '9')
+			continue;
+		if (!pattern_match(before, text.substr(0, start)))
+			continue;
+		// Each prefix of the run is a candidate, shortest first: `<1-5>3` on
+		// `13` takes the `1`.
+		const uint64_t limit = static_cast<uint64_t>(
+			lesh::policy_for(lesh::numeric_site::numeric_range_bound).high);
+		const size_t run = lesh::scan_digits(text.substr(start), 10, limit).consumed;
+		for (size_t length = 1; length <= run; ++length) {
+			const uint64_t value = lesh::scan_digits(text.substr(start, length), 10, limit).value;
+			if (value >= r.low && value <= r.high &&
+			    pattern_match_numeric(after, text.substr(start + length)))
+				return true;
+		}
+	}
+	return false;
 }
 
 bool has_pattern_characters(std::string_view text) noexcept {

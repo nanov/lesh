@@ -29,3 +29,21 @@ fx() { { print inner } 2>>/dev/null }; fx
 
 --- a quoted } is a word
 echo "}" \} '}'
+
+# --- <N-M> in [[ ---------------------------------------------------------------------
+
+--- a numeric range matches a run of digits
+[[ 12 == <-> ]] && echo a; [[ x12 == <-> ]] || echo b; [[ '' == <-> ]] || echo c
+
+--- with bounds
+[[ 5 == <1-9> ]] && echo a; [[ 15 == <1-9> ]] || echo b; [[ 15 == <10-> ]] && echo c
+[[ 3 == <-3> ]] && echo d; [[ 4 == <-3> ]] || echo e
+
+--- with text around it
+[[ 12abc == <->* ]] && echo a; [[ a1b == a<0-1>b ]] && echo b; [[ v10.2 == v<->.<-> ]] && echo c
+
+--- a quoted range is text
+[[ 12 == "<->" ]] || echo quoted; [[ '<->' == "<->" ]] && echo same
+
+--- after != too
+part=7; [[ $part != <-> ]] || echo number
