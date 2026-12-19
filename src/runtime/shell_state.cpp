@@ -659,9 +659,10 @@ std::string shell_state::logical_working_directory() const {
 	return here;
 }
 
-int64_t shell_state::get(std::string_view name) const {
+int64_t shell_state::read_number(std::string_view name, bool& is_set) const {
 	std::string_view text;
-	if (!lookup(name, text))
+	is_set = lookup(name, text);
+	if (!is_set)
 		return 0;  // unset is zero, not an error
 	// THE SECOND PLACE A LITERAL IS BUILT, and it had the same undefined behaviour
 	// arithmetic.cpp's parse_number did (#59): `value * 10 + digit` in an int64_t

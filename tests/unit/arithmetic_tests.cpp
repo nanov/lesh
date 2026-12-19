@@ -456,3 +456,65 @@ TEST_F(ArithmeticTest, OrdinaryNestingIsWellInsideTheLimit) {
 		ternary += "0?1:";
 	EXPECT_EQ(eval(ternary + "7"), 7);
 }
+
+// #325 replaced the thirteen recursive levels with precedence climbing and gave
+// a name that is not assigned to a shortcut past the levels it would have
+// descended. Neither may move the limit: a parenthesis is still two levels, and
+// the boundary is the same whether the innermost operand is a number or a name.
+TEST_F(ArithmeticTest, TheNestingBoundaryIsExact) {
+	vars.values["x"] = 7;
+	for (const std::string inner : {"7", "x"}) {
+		EXPECT_EQ(eval(std::string(511, '(') + inner + std::string(511, ')')), 7) << inner;
+		const auto r = evaluate(std::string(512, '(') + inner + std::string(512, ')'), vars);
+		EXPECT_FALSE(r.ok) << inner;
+		EXPECT_STREQ(r.error, "nested too deeply") << inner;
+	}
+}
+
+// The readings an operator-at-a-time tokenizer could get wrong, each pinned to
+// what the recursive descent before #325 answered. `++` and `--` are one token
+// only before or after a NAME; elsewhere they are two operators. An assignment
+// operator is one only after a name at the start of an assignment.
+TEST_F(ArithmeticTest, OperatorsReadAsTheyAlwaysHave) {
+	EXPECT_EQ(eval("1 ++ 2"), 3);
+	EXPECT_EQ(eval("1---2"), -1);
+	EXPECT_EQ(eval("--5"), 5);
+	EXPECT_EQ(eval("+-+5"), -5);
+	EXPECT_EQ(eval("08"), 8) << "a leading zero before 8 is not octal";
+	EXPECT_EQ(eval("1 << 2 < 5"), 1);
+	EXPECT_EQ(eval("a = 7, a <<= 1, a"), 14);
+	EXPECT_EQ(eval("a **= 2"), 196);
+	for (const char* bad : {"1|=2", "1<<=2", "1 = 2", "a ++b", "1 ? 2 : b=3", "0778"}) {
+		const auto r = evaluate(bad, vars);
+		EXPECT_FALSE(r.ok) << bad;
+		EXPECT_STREQ(r.error, "unexpected character") << bad;
+	}
+	EXPECT_STREQ(evaluate("(1 = 2)", vars).error, "expected ')'");
+	EXPECT_STREQ(evaluate("1?2", vars).error, "expected ':'");
+}
+
+namespace {
+
+// Counts lookups, to hold the evaluator to one per read.
+class CountingVars final : public arithmetic_variables {
+public:
+	mutable int lookups = 0;
+	int64_t get(std::string_view) const override { ++lookups; return 4; }
+	bool set(std::string_view, int64_t) override { return true; }
+	bool defined(std::string_view) const override { ++lookups; return true; }
+	int64_t read_number(std::string_view, bool& is_set) const override {
+		++lookups;
+		is_set = true;
+		return 4;
+	}
+};
+
+} // namespace
+
+TEST(ArithmeticLookups, EachReadIsOneLookup) {
+	CountingVars counting;
+	const auto r = evaluate("i + i * 2", counting);
+	EXPECT_TRUE(r.ok);
+	EXPECT_EQ(r.value, 12);
+	EXPECT_EQ(counting.lookups, 2);
+}
