@@ -662,6 +662,9 @@ builtin_result builtin_print(shell_state& state, char** argv);
 // defined in builtin_typeset.cpp.
 builtin_result builtin_typeset(shell_state& state, char** argv);
 builtin_result builtin_setopt(shell_state& state, char** argv);
+// Whether the option `word` names is on, as `[[ -o word ]]` asks (#320).
+enum class option_query { off, on, unknown };
+[[nodiscard]] option_query query_option(const shell_state& state, std::string_view word);
 builtin_result builtin_unsetopt(shell_state& state, char** argv);
 
 // `fc` (#274), whose `-s` and `-e` forms RUN a command line: `run(self,

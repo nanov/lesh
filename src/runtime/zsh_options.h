@@ -132,6 +132,13 @@ inline constexpr int kLocalOptions = row("localoptions");
 inline constexpr int kLocalTraps = row("localtraps");
 inline constexpr int kLocalPatterns = row("localpatterns");
 static_assert(kLocalOptions >= 0 && kLocalTraps >= 0 && kLocalPatterns >= 0);
+// The rows `[[` reads (#320): `=~` is case-blind with casematch off and fills
+// BASH_REMATCH with bashrematch on; a `==` pattern under `set -o zsh` takes an
+// expansion's value as a pattern only with globsubst on.
+inline constexpr int kCaseMatch = row("casematch");
+inline constexpr int kBashRematch = row("bashrematch");
+inline constexpr int kGlobSubst = row("globsubst");
+static_assert(kCaseMatch >= 0 && kBashRematch >= 0 && kGlobSubst >= 0);
 
 // zsh's reading of a shell's name, for `emulate NAME` and for argv[0]: a
 // leading `r` (restricted) is skipped, then `c` is csh, `k` ksh, `s` or `b`

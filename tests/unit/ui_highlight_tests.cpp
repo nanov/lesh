@@ -357,6 +357,17 @@ TEST(UiHighlight, KeywordsArePaintedWherePositionMakesThemKeywords) {
 	EXPECT_FALSE(fixture.any_of_style("echo done", "keyword"));
 }
 
+TEST(UiHighlight, DoubleBracketsAreKeywordsOnlyAsTheConditional) {
+	// #320: the parser marks `[[`, `]]` and a `!` inside as it accepts them, so
+	// the painter needs nothing of its own.
+	highlight_fixture fixture;
+	const std::string_view line = "[[ ! -n $x && $y == a* ]]";
+	EXPECT_TRUE(fixture.has(line, "[[", "keyword"));
+	EXPECT_TRUE(fixture.has(line, "]]", "keyword"));
+	EXPECT_TRUE(fixture.has(line, "!", "keyword"));
+	EXPECT_FALSE(fixture.any_of_style("echo [[ a ]]", "keyword"));
+}
+
 TEST(UiHighlight, AMalformedLineGetsASquiggleAndAnIncompleteOneDoesNot) {
 	// C-2's tristate, which is the whole reason it is a tristate rather than a
 	// boolean. `echo "x` is incomplete AND defective; an editor answers that

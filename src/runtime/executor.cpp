@@ -1429,6 +1429,7 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 		case node_kind::until_loop:    return run_loop(t, n, /*until=*/true);
 		case node_kind::for_loop:      return run_for(t, n);
 		case node_kind::case_clause:   return run_case(t, n);
+		case node_kind::conditional:   return run_conditional(t, n);
 		case node_kind::brace_group: {
 			// A brace group may carry redirections when it was produced by
 			// attach_trailing_redirects for `if ...; fi > file`. Applying them here

@@ -824,6 +824,41 @@ bool refuses_change(const shell_state& state, std::string_view name, bool enable
 	return enable != on;
 }
 
+} // namespace
+
+// `[[ -o NAME ]]` (#320): the option as `setopt` would find it - an alias
+// resolved, a state option from the state, lesh's own option where lesh has
+// one and the recorded bit otherwise, `no` turning any of them around.
+option_query query_option(const shell_state& state, std::string_view word) {
+	std::string name = option_spelling(word);
+	if (name.empty())
+		return option_query::unknown;
+	bool want = true;  // false when the word asks about the option's `no` form
+	resolve_option_alias(name, want);
+	const auto answer = [](bool value, bool wanted) {
+		return value == wanted ? option_query::on : option_query::off;
+	};
+	// The word as lesh spells it first, so `noglob` is lesh's own option.
+	for (int pass = 0; pass < 2; ++pass) {
+		if (pass == 1) {
+			if (zsh_option_row(name) >= 0 || name.size() <= 2 || !name.starts_with("no"))
+				break;
+			name.erase(0, 2);
+			want = !want;
+		}
+		if (const state_option which = state_option_named(name); which != state_option::none)
+			return answer(state_option_on(state, which), want);
+		for (const auto& row : shell_state::option_table())
+			if (!row.name.empty() && row.name == name)
+				return answer(state.opts().*row.field, want);
+		if (const int row = zsh_option_row(name); row >= 0)
+			return answer(state.zsh_option_on(static_cast<size_t>(row)), want);
+	}
+	return option_query::unknown;
+}
+
+namespace {
+
 enum class option_change { applied, unknown, refused };
 
 // One zsh option word: an alias resolved and a state option judged first,

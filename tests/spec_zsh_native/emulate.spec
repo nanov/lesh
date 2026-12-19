@@ -1,5 +1,5 @@
-# `emulate` (#286), with `set -o zsh` ON, against `zsh -f`. lesh has no `[[`
-# yet, so an option is read off `setopt`'s listing, which zsh measures from
+# `emulate` (#286), with `set -o zsh` ON, against `zsh -f`. These cases predate
+# `[[` (#320), so an option is read off `setopt`'s listing, which zsh measures from
 # the defaults of the emulation in force: after `emulate sh`, an on `banghist`
 # is listed and an on `shwordsplit` is not. `opts` filters the listing to the
 # options these cases move, since the two shells list different things about

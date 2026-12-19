@@ -2818,6 +2818,31 @@ TEST_F(AllocationTest, AWarmPrintfCostsNoMoreThanAWarmEcho) {
 	EXPECT_LE(formatted, echo) << "a warm conversion reached the heap";
 }
 
+// #320: `[[ ... ]]`'s common tests - a string compare, `-n`/`-z`, `-f`/`-d`, an
+// integer compare and `==` against a literal or a simple pattern - reach no
+// malloc once warm: one expander's pool blocks, and nothing else.
+TEST_F(AllocationTest, AWarmConditionalReachesNoMalloc) {
+	runtime::shell_state state;
+	ASSERT_TRUE(state.set("s", "foobar"));
+	ASSERT_TRUE(state.set("i", "7"));
+	for (const char* src : {"[[ $s == foobar ]]", "[[ $s == foo* ]]", "[[ $s != b?r ]]",
+	                        "[[ -n $s && -z '' ]]", "[[ -f /etc/passwd && -d / ]]",
+	                        "[[ $i -lt 1000000 ]]", "[[ a < b || ! $s ]]"}) {
+		EXPECT_EQ(warm_run_mallocs(state, pool, src), 0u) << src;
+	}
+}
+
+// `=~` compiles once per shell and then only matches. A warm one measured two
+// mallocs (2026-12-19) with groups or without and in either emulation, so they
+// are the system regexec's own working memory, not the shell's: bounded, and
+// never a compile.
+TEST_F(AllocationTest, AWarmRegexDoesNotCompileAgain) {
+	runtime::shell_state state;
+	ASSERT_TRUE(state.set("s", "foobar"));
+	EXPECT_LE(warm_run_mallocs(state, pool, "[[ $s =~ ^f(o+) ]]"), 2u);
+	EXPECT_LE(warm_run_mallocs(state, pool, "[[ $s =~ ^fo ]]"), 2u);
+}
+
 // #294: `print` decodes its escapes straight to standard output, so a warm one
 // costs what a warm `echo` does - escapes, -l and -N included.
 TEST_F(AllocationTest, AWarmPrintCostsNoMoreThanAWarmEcho) {

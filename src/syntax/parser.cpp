@@ -97,6 +97,9 @@ enum class reserved {
 	none, kw_if, kw_then, kw_elif, kw_else, kw_fi,
 	kw_while, kw_until, kw_do, kw_done,
 	kw_for, kw_in, kw_case, kw_esac, kw_lbrace, kw_rbrace, kw_bang,
+	// `[[` (#320). Reserved in EVERY mode, as in bash and zsh (owner,
+	// 2026-12-19); `]]` is not a reserved word, only what closes one.
+	kw_dlbracket,
 };
 
 reserved reserved_of(std::string_view text) noexcept {
@@ -116,6 +119,7 @@ reserved reserved_of(std::string_view text) noexcept {
 	if (text == "{") return reserved::kw_lbrace;
 	if (text == "}") return reserved::kw_rbrace;
 	if (text == "!") return reserved::kw_bang;
+if (text == "[[") return reserved::kw_dlbracket;
 	return reserved::none;
 }
 
@@ -385,6 +389,10 @@ private:
 		// the lexer already computed it.
 		if ((t.flags & syntax::flag_literal) != 0)
 			return reserved_of(text_of_token(_index));
+		// `[[` is never flag_literal - `[` is a pattern byte - so it is read by
+		// its text; any quoting at all makes the text something else.
+		if (text_of_token(_index) == "[[")
+			return reserved::kw_dlbracket;
 		// With ONE exception: a line continuation quotes nothing, so
 		// `c\<newline>ase` is the reserved word `case`. flag_literal is cleared by
 		// any backslash, which made every one of these an ordinary word - so
@@ -889,6 +897,284 @@ private:
 		return _tree.add_node(n);
 	}
 
+	// --- `[[ ... ]]` (#320, ADR-0017) -----------------------------------------
+	//
+	//   conditional := `[[` or `]]`
+	//   or          := and ( `||` and )*
+	//   and         := not ( `&&` not )*
+	//   not         := `!` not | primary
+	//   primary     := `(` or `)` | -X word | word binop word | word
+	//
+	// Every token inside is lexed in lex_mode::conditional, and the operand after
+	// a binary operator in conditional_operand, which is the only lexing the
+	// construct needs of its own: `<` and `>` arrive as the redirection
+	// operators and `(`, `)`, `&&`, `||` as themselves, and the parser reads them
+	// as the conditional's grammar. Newlines between tokens are blanks.
+	//
+	// A malformed expression is ONE defect on the conditional node, the first
+	// one found, and the rest up to `]]` is stepped over - so the phrase is
+	// zsh's "condition expected" and nothing inside is ever run.
+
+	[[nodiscard]] bool at_cond_close() const noexcept {
+		return peek().kind == token_kind::word && text_of_token(_index) == "]]";
+	}
+
+	// Consumes the token the parser is looking at, lexing the next one in `mode`.
+	uint32_t advance_as(lex_mode mode) noexcept {
+		_lex_mode = mode;
+		const uint32_t consumed = advance();
+		_lex_mode = lex_mode::conditional;
+		return consumed;
+	}
+
+	void skip_cond_newlines() noexcept {
+		while (peek().kind == token_kind::newline)
+			advance_as(lex_mode::conditional);
+	}
+
+	// The operand position the grammar requires something in, and nothing is.
+	node_index cond_missing() noexcept {
+		record_missing(_cond_defect, parse_error::missing_operand);
+		return no_node;
+	}
+
+	static cond_op unary_op_of(std::string_view text) noexcept {
+		if (text.size() != 2 || text[0] != '-')
+			return cond_op::unknown;
+		switch (text[1]) {
+			case 'n': return cond_op::nonempty;
+			case 'z': return cond_op::empty;
+			case 'a': case 'e': return cond_op::exists;
+			case 'f': return cond_op::regular;
+			case 'd': return cond_op::directory;
+			case 'r': return cond_op::readable;
+			case 'w': return cond_op::writable;
+			case 'x': return cond_op::executable;
+			case 's': return cond_op::non_empty_file;
+			case 'h': case 'L': return cond_op::symlink;
+			case 'b': return cond_op::block;
+			case 'c': return cond_op::character;
+			case 'p': return cond_op::fifo;
+			case 'S': return cond_op::socket;
+			case 'g': return cond_op::setgid;
+			case 'u': return cond_op::setuid;
+			case 'k': return cond_op::sticky;
+			case 'O': return cond_op::owned;
+			case 'G': return cond_op::group_owned;
+			case 'N': return cond_op::modified;
+			case 't': return cond_op::terminal;
+			case 'o': return cond_op::option;
+			case 'v': return cond_op::variable;
+			default:  return cond_op::unknown;
+		}
+	}
+
+	// The binary operator the token at `i` spells, or unknown.
+	[[nodiscard]] cond_op binary_op_at(uint32_t i) const noexcept {
+		const token& t = _tree.token_at(i);
+		if (t.kind == token_kind::less)
+			return cond_op::str_lt;
+		if (t.kind == token_kind::great)
+			return cond_op::str_gt;
+		// The text decides alone: any quoting makes it a different text, and
+		// `=~` is never flag_literal, a `~` being a tilde byte.
+		if (t.kind != token_kind::word)
+			return cond_op::unknown;
+		const std::string_view text = text_of_token(i);
+		if (text == "==" || text == "=") return cond_op::str_eq;
+		if (text == "!=") return cond_op::str_ne;
+		if (text == "=~") return cond_op::regex;
+		if (text == "-eq") return cond_op::int_eq;
+		if (text == "-ne") return cond_op::int_ne;
+		if (text == "-lt") return cond_op::int_lt;
+		if (text == "-le") return cond_op::int_le;
+		if (text == "-gt") return cond_op::int_gt;
+		if (text == "-ge") return cond_op::int_ge;
+		if (text == "-nt") return cond_op::newer;
+		if (text == "-ot") return cond_op::older;
+		if (text == "-ef") return cond_op::same_file;
+		return cond_op::unknown;
+	}
+
+	[[nodiscard]] bool at_cond_word() const noexcept {
+		return peek().kind == token_kind::word && !at_cond_close();
+	}
+
+	node_index cond_node(node_kind kind, uint32_t first, cond_op op, uint32_t mark) noexcept {
+		node n;
+		n.kind = kind;
+		n.first_token = first;
+		n.last_token = _index > first ? _index - 1 : first;
+		n.aux = static_cast<uint32_t>(op);
+		commit_children(n, mark);
+		return _tree.add_node(n);
+	}
+
+	node_index parse_cond_primary() noexcept {
+		skip_cond_newlines();
+		if (peek().kind == token_kind::lparen) {
+			const depth_guard guard{*this};
+			if (guard.too_deep())
+				return too_deep_node();
+			advance_as(lex_mode::conditional);
+			const node_index inner = parse_cond_or();
+			if (inner == no_node)
+				return no_node;
+			skip_cond_newlines();
+			if (peek().kind != token_kind::rparen)
+				return cond_missing();
+			advance_as(lex_mode::conditional);
+			return inner;
+		}
+		if (!at_cond_word())
+			return cond_missing();
+
+		const uint32_t first = _index;
+		const uint32_t mark = mark_scratch();
+		const token& w1 = peek();
+		const std::string_view text1 = text_of_token(first);
+		const bool dash_word = (w1.flags & flag_literal) != 0 && text1.size() >= 2 &&
+		                       text1[0] == '-';
+		const uint32_t left = advance_as(lex_mode::conditional);
+
+		// `word op word`: the operator decides how the next word is lexed.
+		const cond_op binary = binary_op_at(_index);
+		if (binary != cond_op::unknown) {
+			_scratch.push(word_node(left, node_kind::word, word_role::cond_operand));
+			advance_as(binary == cond_op::regex ? lex_mode::conditional_regex
+			                                    : lex_mode::conditional_operand);
+			if (!at_cond_word()) {
+				_scratch.truncate(mark);
+				return cond_missing();
+			}
+			const word_role role = binary == cond_op::str_eq || binary == cond_op::str_ne
+				? word_role::cond_pattern
+				: binary == cond_op::regex ? word_role::cond_regex : word_role::cond_operand;
+			_scratch.push(word_node(advance_as(lex_mode::conditional), node_kind::word, role));
+			return cond_node(node_kind::cond_binary, first, binary, mark);
+		}
+		if (dash_word) {
+			// `-X word`. A `-X` zsh has no test for still parses, and fails when it
+			// runs; so does a two-byte one with nothing after it (`[[ -f ]]`).
+			if (at_cond_word()) {
+				_scratch.push(word_node(advance_as(lex_mode::conditional), node_kind::word,
+				                        word_role::cond_operand));
+				return cond_node(node_kind::cond_unary, first, unary_op_of(text1), mark);
+			}
+			if (text1.size() == 2)
+				return cond_node(node_kind::cond_unary, first, cond_op::unknown, mark);
+		}
+		// A lone operand is true when it is not empty; a second word with no
+		// operator between them is zsh's "condition expected".
+		if (at_cond_word())
+			return cond_missing();
+		_scratch.push(word_node(left, node_kind::word, word_role::cond_operand));
+		return cond_node(node_kind::cond_unary, first, cond_op::nonempty, mark);
+	}
+
+	node_index parse_cond_not() noexcept {
+		skip_cond_newlines();
+		if (peek().kind != token_kind::word || (peek().flags & flag_literal) == 0 ||
+		    text_of_token(_index) != "!")
+			return parse_cond_primary();
+		const depth_guard guard{*this};
+		if (guard.too_deep())
+			return too_deep_node();
+		const uint32_t first = _index;
+		_tree.mark_keyword(_index);
+		advance_as(lex_mode::conditional);
+		const node_index inner = parse_cond_not();
+		if (inner == no_node)
+			return no_node;
+		const uint32_t mark = mark_scratch();
+		_scratch.push(inner);
+		return cond_node(node_kind::cond_not, first, cond_op::unknown, mark);
+	}
+
+	// `&&` and `||` make ONE node holding every operand of the run, so a
+	// thousand-long `a && b && ...` is a loop to evaluate rather than a thousand
+	// frames of recursion.
+	node_index parse_cond_run(node_kind kind, token_kind joiner) noexcept {
+		const uint32_t mark = mark_scratch();
+		const node_index first =
+			kind == node_kind::cond_or ? parse_cond_run(node_kind::cond_and, token_kind::and_if)
+			                           : parse_cond_not();
+		if (first == no_node)
+			return no_node;
+		_scratch.push(first);
+		for (;;) {
+			skip_cond_newlines();
+			if (peek().kind != joiner)
+				break;
+			advance_as(lex_mode::conditional);
+			const node_index next =
+				kind == node_kind::cond_or ? parse_cond_run(node_kind::cond_and, token_kind::and_if)
+				                           : parse_cond_not();
+			if (next == no_node) {
+				_scratch.truncate(mark);
+				return no_node;
+			}
+			_scratch.push(next);
+		}
+		if (_scratch.size() - mark == 1) {
+			_scratch.truncate(mark);
+			return first;
+		}
+		node n;
+		n.kind = kind;
+		n.first_token = _tree[first].first_token;
+		n.last_token = _tree[_scratch[_scratch.size() - 1]].last_token;
+		commit_children(n, mark);
+		return _tree.add_node(n);
+	}
+
+	node_index parse_cond_or() noexcept {
+		return parse_cond_run(node_kind::cond_or, token_kind::or_if);
+	}
+
+	node_index parse_conditional() noexcept {
+		const uint32_t first = _index;
+		const uint32_t mark = mark_scratch();
+		const parse_error outer = std::exchange(_cond_defect, parse_error::none);
+		_tree.mark_keyword(_index);
+		advance_as(lex_mode::conditional);  // `[[`
+		skip_cond_newlines();
+
+		const node_index expr = at_cond_close() ? cond_missing() : parse_cond_or();
+		if (expr != no_node) {
+			_scratch.push(expr);
+			skip_cond_newlines();
+			// Something other than `]]` after a whole expression: `[[ a ) ]]`.
+			if (!at_cond_close() && peek().kind != token_kind::end)
+				cond_missing();
+		}
+		// Recovery: step over what is left of a malformed expression, up to its
+		// `]]` or to whatever ends a command, so none of it is read as commands.
+		while (_cond_defect != parse_error::none && !at_cond_close()) {
+			const token_kind k = peek().kind;
+			if (k == token_kind::end || k == token_kind::newline || k == token_kind::semi ||
+			    k == token_kind::amp || k == token_kind::pipe || k == token_kind::dsemi ||
+			    k == token_kind::semi_and)
+				break;
+			advance_as(lex_mode::conditional);
+		}
+		if (at_cond_close()) {
+			_tree.mark_keyword(_index);
+			advance_as(lex_mode::command);
+		} else {
+			record_missing(_cond_defect, parse_error::missing_terminator);
+		}
+		_lex_mode = lex_mode::command;
+
+		node n;
+		n.kind = node_kind::conditional;
+		n.error = std::exchange(_cond_defect, outer);
+		n.first_token = first;
+		n.last_token = _index > first ? _index - 1 : first;
+		commit_children(n, mark);
+		return _tree.add_node(n);
+	}
+
 	// Dispatches on what a command starts with. A reserved word here is a keyword;
 	// the same word after a command name is an argument, which is what makes
 	// `echo if` print `if`.
@@ -1100,6 +1386,7 @@ private:
 			case reserved::kw_for:    return attach_trailing_redirects(parse_for());
 			case reserved::kw_case:   return attach_trailing_redirects(parse_case());
 			case reserved::kw_lbrace: return attach_trailing_redirects(parse_brace_group());
+			case reserved::kw_dlbracket: return attach_trailing_redirects(parse_conditional());
 			default:                  return parse_command(required);
 		}
 	}
@@ -1161,7 +1448,7 @@ private:
 		// Draw from an alias body while one is active, popping when it runs out.
 		bool eligible = false;
 		while (!_alias_stack.empty()) {
-			token t = _alias_stack.back().lex.next(lex_mode::command);
+			token t = _alias_stack.back().lex.next(_lex_mode);
 			// Trivia from an alias body: recorded at its virtual offset - the same
 			// shift every real token from this frame gets - and drawn past (#103).
 			if (t.kind == token_kind::comment) {
@@ -1199,14 +1486,14 @@ private:
 		// one command at a time resumes here, so the lookahead token this fill is
 		// about to produce is read again rather than lost.
 		_input_cursor = _lexer.position();
-		token drawn = _lexer.next(lex_mode::command);
+		token drawn = _lexer.next(_lex_mode);
 		// A comment is trivia: recorded for the painter, excluded from the token
 		// array so no node's span moves (#103). The cursor advances past it, so a
 		// caller reading one command at a time does not record it twice.
 		while (drawn.kind == token_kind::comment) {
 			_tree.add_comment({drawn.offset, drawn.length});
 			_input_cursor = _lexer.position();
-			drawn = _lexer.next(lex_mode::command);
+			drawn = _lexer.next(_lex_mode);
 		}
 		_index = _tree.add_token(drawn);
 		if (_lexer.incomplete())
@@ -1941,6 +2228,11 @@ private:
 	// consumes `for` - and the reading is several frames below the parse function
 	// that knows which position it is filling.
 	bool _plain_word_position = false;
+	// How fill() lexes the next token: `command` everywhere but inside `[[`,
+	// where parse_conditional sets it before each advance (ADR-0017).
+	lex_mode _lex_mode = lex_mode::command;
+	// The first defect of the `[[` being parsed; see parse_conditional.
+	parse_error _cond_defect = parse_error::none;
 	size_t _alias_depth = 0;
 	static constexpr int kMaxAliasDepth = 16;
 	uint32_t _index = 0;

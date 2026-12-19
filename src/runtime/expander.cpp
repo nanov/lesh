@@ -591,6 +591,17 @@ void expander::append_split(std::string_view bytes,
 // quotes is how the quoting survives expansion: `\*` is the only channel there is
 // for telling the matcher that an asterisk is an asterisk.
 void expander::append_quoted(std::string_view bytes, expand_context ctx) noexcept {
+	// A quoted byte of a bash `=~` is matched as itself (#320): escaped for
+	// regcomp, which a one-value role reads straight out of the field.
+	if (ctx.regex) [[unlikely]] {
+		for (const char c : bytes) {
+			if (std::string_view{"\\.[]()*+?{}|^$"}.find(c) != std::string_view::npos)
+				_current->push('\\');
+			push_byte(c);
+		}
+		_field_started = true;
+		return;
+	}
 	if (!ctx.pattern) {
 		// An ordinary word has no escape channel in the FIELD - the field is what
 		// quote removal produced, and `echo "*"` prints one asterisk - so the escape
@@ -625,7 +636,7 @@ void expander::append_value(std::string_view bytes, expand_context ctx) noexcept
 	// Only a value that was inside double quotes is data. An unquoted one is a
 	// PATTERN, which is what makes `${w#${a}b}` and `${w#"${a}b"}` differ when a
 	// holds an asterisk - param-p.tst's 'parameter expansion in embedded pattern'.
-	if (ctx.double_quoted) {
+	if (ctx.double_quoted || ctx.literal_values) {
 		append_quoted(bytes, ctx);
 		return;
 	}
@@ -1729,7 +1740,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					// built - `echo "a*b"*` matches the file literally called `a*b` and
 					// nothing else (#210). The two channels are append_quoted's to
 					// choose between; this only has to route the byte to it.
-					if (ctx.double_quoted && (ctx.pattern || _pattern != nullptr))
+					if (ctx.double_quoted && (ctx.pattern || ctx.regex || _pattern != nullptr))
 						append_quoted(body.substr(i, 1), ctx);
 					else if (ctx.split && ctx.substituted)
 						append_split(body.substr(i, 1), out);
@@ -1820,6 +1831,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						                           .fields = ctx.fields,
 						                           .double_quoted = true,
 						                           .pattern = ctx.pattern,
+						                           .literal_values = ctx.literal_values,
+						                           .regex = ctx.regex,
 						                           .mode = lex_mode::double_quote_interior},
 						            out);
 					if (inner != expansion_status::ok)
@@ -2558,12 +2571,22 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 	// ordinary word - field splitting applies, `$cmd` carrying arguments works -
 	// so a role test that lumped every non-ordinary role into one-value would
 	// silently stop splitting command names the day the role was recorded (#103).
+	// `[[`'s three roles are one value each too (#320): its operands are a
+	// case subject's, the right side of `==` a case pattern's - except that
+	// under `set -o zsh` without globsubst an expansion's value is text, as
+	// zsh reads it - and the right side of `=~` is text whose QUOTED bytes are
+	// literal outside `set -o zsh`, as bash reads it (ADR-0017).
+	const bool cond_pattern = role == syntax::word_role::cond_pattern;
 	const bool one_value = role == syntax::word_role::pattern ||
 	                       role == syntax::word_role::case_subject ||
-	                       role == syntax::word_role::redirect_target;
+	                       role == syntax::word_role::redirect_target ||
+	                       role == syntax::word_role::cond_operand || cond_pattern ||
+	                       role == syntax::word_role::cond_regex;
 	const expand_context ctx = one_value
 		? expand_context{.split = false, .fields = false,
-		                 .pattern = role == syntax::word_role::pattern}
+		                 .pattern = role == syntax::word_role::pattern || cond_pattern,
+		                 .literal_values = cond_pattern && _zsh && !_glob_subst,
+		                 .regex = role == syntax::word_role::cond_regex && !_zsh}
 		: expand_context{};
 
 	// Brace expansion, on the words that are argument lists: a command's words,
