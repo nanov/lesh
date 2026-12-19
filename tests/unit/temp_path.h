@@ -25,7 +25,7 @@
 
 #include <cstdlib>
 #include <filesystem>
-#include <stdexcept>
+#include <cstdio>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -36,8 +36,11 @@ class temp_path {
 public:
 	temp_path() {
 		std::string pattern = ::testing::TempDir() + "lesh_test_XXXXXX";
-		if (::mkdtemp(pattern.data()) == nullptr)
-			throw std::runtime_error("temp_path: mkdtemp failed");
+		// Fatal, not thrown: the tests build without exceptions, as lesh does.
+		if (::mkdtemp(pattern.data()) == nullptr) {
+			std::fputs("temp_path: mkdtemp failed\n", stderr);
+			std::abort();
+		}
 		// canonical(), because ::testing::TempDir() is itself reached through a
 		// symlink on macOS (/var -> /private/var). A path built from the
 		// un-resolved form would not compare equal to one the kernel, or

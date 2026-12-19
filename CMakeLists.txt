@@ -55,6 +55,32 @@ target_compile_options(lesh_options INTERFACE
 	# unnamed field at its zero default). Naming every field defeats it, so this
 	# warning is off by policy rather than by omission.
 	-Wno-missing-designated-field-initializers
+	# No exceptions and no RTTI (#357, #350 stage 6d, ADR-0019): allocation
+	# failure is `tl::out_of_memory()`, nothing throws and nothing catches, and
+	# nothing asks a type its name. Without them the binary needs nothing from
+	# libc++abi. Vendored code keeps its own flags: LuaJIT and mimalloc are C.
+	-fno-exceptions
+	-fno-rtti
+	# BUT KEEP THE UNWIND TABLES. LuaJIT raises a Lua error with the system
+	# unwinder (external unwinding, arm64 macOS), and the frames it crosses on
+	# the way to the `pcall` include lesh's C++ API functions (`luaL_error` from
+	# a `lua_CFunction`). Without exceptions clang drops their unwind info, the
+	# unwinder stops at the first one and LuaJIT panics ("unprotected error").
+	# The tables cost __unwind_info bytes, no code. No landing pads come with
+	# them: a C++ local in such a frame is NOT destroyed when the error passes,
+	# so code that can raise must hold nothing to destroy (runtime.cpp's
+	# `search_module` scopes its strings before `lua_error` for this reason).
+	-funwind-tables
+	# Function-local statics initialise without a lock (`__cxa_guard_*`, also
+	# libc++abi's). lesh is one thread (ADR-0011): src/ starts none, and the
+	# tests that start threads drive the history and directory stores, which
+	# hold no such static. A static that a second thread could reach must be
+	# constant-initialised or a namespace-scope global.
+	-fno-threadsafe-statics
+	# Release's -Werror makes this an error; Debug held it as a warning, and two
+	# loops that copied each element slipped through a debug-only iteration
+	# (#350 stage 6c-1). The same rule in every configuration.
+	-Werror=range-loop-construct
 	# Release treats warnings as errors. The hygiene categories below are
 	# demoted to plain warnings for now: they are noisy in code that ADR-0002
 	# and the module-layout ticket are about to delete or move wholesale. They
@@ -81,6 +107,12 @@ target_compile_definitions(lesh_options INTERFACE
 # compile here instead of only under libstdc++.
 target_compile_definitions(lesh_options INTERFACE
 	$<$<CONFIG:Debug>:_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE>)
+# What a libc++ header does where it would have thrown (#350 stage 6d): see
+# src/leshtl/libcpp_config.h, force-included outside Debug because the macro
+# must precede every libc++ header and a function-like macro cannot go on the
+# command line.
+target_compile_options(lesh_options INTERFACE
+	$<$<NOT:$<CONFIG:Debug>>:SHELL:-include ${PROJECT_SOURCE_DIR}/src/leshtl/libcpp_config.h>)
 
 # ---------------------------------------------------------------------------
 # trace-level logging.
@@ -185,11 +217,13 @@ add_library(lesh_leshtl INTERFACE
 	src/leshtl/argument_stack.h
 	src/leshtl/arena_array.h
 	src/leshtl/arena_blocks.h
+	src/leshtl/clock.h
 	src/leshtl/decimal.h
 	src/leshtl/function_ref.h
 	src/leshtl/hash.h
 	src/leshtl/heap.h
 	src/leshtl/inline_vector.h
+	src/leshtl/libcpp_config.h
 	src/leshtl/name_table.h
 	src/leshtl/nul_terminated.h
 	src/leshtl/small_string.h
@@ -833,6 +867,13 @@ if(APPLE)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	target_link_options(lesh PRIVATE "LINKER:--exclude-libs,ALL")
 endif()
+# NO libc++ (#350 stage 6d, ADR-0019 "Stage 6d"). The binary imports nothing
+# from it: no STL symbol, no exception, no `steady_clock::now`, and the headers'
+# would-be throws abort in place (src/leshtl/libcpp_config.h). Debug keeps it,
+# for the hardening checks' message handler. libc++abi stays on the link line
+# (CMAKE_EXE_LINKER_FLAGS) for the three array/sized `operator new`/`delete`
+# symbols FlatBuffers' DefaultAllocator still names.
+target_link_options(lesh PRIVATE $<$<NOT:$<CONFIG:Debug>>:-nostdlib++;-Wno-unused-command-line-argument>)
 # `lesh --version` says which build this is and which heaps it runs (#350).
 target_compile_definitions(lesh PRIVATE
 	LESH_BUILD_TYPE="${CMAKE_BUILD_TYPE}"
