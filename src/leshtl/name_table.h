@@ -35,10 +35,8 @@
 // INLINE CAPACITY. `InlineChunks` chunks of slots, the index they need at half
 // load, and one block of the name pool live in the table object itself, the
 // way `inline_vector` keeps its first N. A table that stays within them never
-// calls tl::alloc. That is not only a malloc saved: shell_state's table is the
-// first thing a shell fills, and under the default build the first tl::alloc
-// of a process is mimalloc's initialisation, about 230k instructions that
-// `lesh -c true` otherwise never pays (#350 stage 2 measured it).
+// calls tl::alloc. shell_state's table is the first thing a shell fills, so an
+// environment of ordinary size costs `lesh -c true` no heap block for it.
 //
 // ITERATION is in slot order: insertion order, with a reused slot taking the
 // place of the one it reuses. Not sorted; a listing that has to be sorted sorts.

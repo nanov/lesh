@@ -1892,7 +1892,7 @@ private:
 	//
 	// TWO CHUNKS INLINE, 128 variables: an environment of a hundred-odd names
 	// and the shell's dozen seeds fit without a tl::alloc, so `lesh -c true`
-	// does not pay mimalloc's first-use initialisation to hold its variables.
+	// allocates nothing to hold its variables.
 	// About 15 KB, which shell_state - one per shell, on main's stack - holds.
 	//
 	// LAST, because those 15 KB would otherwise push every member declared

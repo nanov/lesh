@@ -65,7 +65,7 @@ target_compile_options(lesh_options INTERFACE
 	# No exceptions and no RTTI (#357, #350 stage 6d, ADR-0019): allocation
 	# failure is `tl::out_of_memory()`, nothing throws and nothing catches, and
 	# nothing asks a type its name. Without them the binary needs nothing from
-	# libc++abi. Vendored code keeps its own flags: LuaJIT and mimalloc are C.
+	# libc++abi. Vendored code keeps its own flags: LuaJIT is C.
 	-fno-exceptions
 	-fno-rtti
 	# BUT KEEP THE UNWIND TABLES. LuaJIT raises a Lua error with the system
@@ -239,115 +239,13 @@ add_library(lesh_leshtl INTERFACE
 	src/leshtl/vector.h)
 target_link_libraries(lesh_leshtl INTERFACE lesh_options)
 
-# ---------------------------------------------------------------------------
-# The allocators (#350, ADR-0019). Two build parameters, both printed below and
-# by `lesh --version`, so a bug report says which heap ran.
-#
-#   LESH_ALLOCATOR      mimalloc | system. What is behind lesh::tl::alloc
-#                       (src/leshtl/heap.h). Default mimalloc, every platform.
-#   LESH_LUA_ALLOCATOR  mimalloc | luajit. The release Lua state's heap.
-#                       Empty means the platform default: mimalloc on macOS
-#                       when LESH_ALLOCATOR is mimalloc, LuaJIT's own lj_alloc
-#                       everywhere else. GC64 needs every Lua object below
-#                       2^47, and macOS is the one platform where that has been
-#                       measured to hold for mimalloc's arenas (#333).
-#
-# DEBUG FORCES system AND luajit, whatever was asked for: the sanitized gate is
-# there to see every block, and ASan sees nothing inside mimalloc. Debug's
-# LuaJIT keeps SYSMALLOC, as before. So the gate never runs mimalloc, and the
-# release lesh_tests on the default build is the check that does (CLAUDE.md,
-# "Measuring").
-#
-# mimalloc is never a replacement for malloc. MI_OVERRIDE=OFF: libc, libc++,
-# `operator new` and every system library keep the system allocator, and lesh
-# reaches mimalloc only through its own entry points. See
-# third_party/mimalloc/README.lesh.md for how it is built.
-# ---------------------------------------------------------------------------
-set(LESH_ALLOCATOR "mimalloc" CACHE STRING "Behind lesh::tl::alloc: mimalloc or system")
-set_property(CACHE LESH_ALLOCATOR PROPERTY STRINGS mimalloc system)
-set(LESH_LUA_ALLOCATOR "" CACHE STRING
-	"The release Lua heap: mimalloc or luajit (empty: the platform default)")
-set_property(CACHE LESH_LUA_ALLOCATOR PROPERTY STRINGS "" mimalloc luajit)
-if(NOT LESH_ALLOCATOR MATCHES "^(mimalloc|system)$")
-	message(FATAL_ERROR "LESH_ALLOCATOR must be mimalloc or system, not '${LESH_ALLOCATOR}'")
-endif()
-if(NOT LESH_LUA_ALLOCATOR MATCHES "^(|mimalloc|luajit)$")
-	message(FATAL_ERROR "LESH_LUA_ALLOCATOR must be mimalloc, luajit or empty, not "
-	                    "'${LESH_LUA_ALLOCATOR}'")
-endif()
-if(LESH_LUA_ALLOCATOR STREQUAL "mimalloc" AND LESH_ALLOCATOR STREQUAL "system")
-	message(FATAL_ERROR "LESH_LUA_ALLOCATOR=mimalloc needs LESH_ALLOCATOR=mimalloc")
-endif()
-set(LESH_ALLOCATOR_USED "${LESH_ALLOCATOR}")
-set(LESH_LUA_ALLOCATOR_USED "${LESH_LUA_ALLOCATOR}")
-if(LESH_LUA_ALLOCATOR_USED STREQUAL "")
-	if(APPLE AND LESH_ALLOCATOR STREQUAL "mimalloc")
-		set(LESH_LUA_ALLOCATOR_USED "mimalloc")
-	else()
-		set(LESH_LUA_ALLOCATOR_USED "luajit")
-	endif()
-endif()
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-	set(LESH_ALLOCATOR_USED "system")
-	set(LESH_LUA_ALLOCATOR_USED "luajit")
-endif()
-
-if(LESH_ALLOCATOR_USED STREQUAL "mimalloc")
-	# Upstream's own CMake, as a separate project in the build tree: its
-	# CMAKE_SOURCE_DIR is then third_party/mimalloc, whose missing .git keeps
-	# upstream's `git describe` probe from making lesh's index a configure
-	# dependency. Release whatever lesh's type is; no LTO across the boundary,
-	# as #333 measured it.
-	include(ExternalProject)
-	# Nothing is installed (INSTALL_COMMAND is empty); this only quiets CMake.
-	if(POLICY CMP0225)
-		cmake_policy(SET CMP0225 NEW)
-	endif()
-	set(MIMALLOC_SOURCE_DIR "${PROJECT_SOURCE_DIR}/third_party/mimalloc")
-	set(MIMALLOC_BUILD_DIR "${CMAKE_BINARY_DIR}/mimalloc")
-	set(MIMALLOC_LIBRARY "${MIMALLOC_BUILD_DIR}/libmimalloc.a")
-	file(STRINGS "${MIMALLOC_SOURCE_DIR}/cmake/mimalloc-config-version.cmake" _mi_version
-		REGEX "set\\(mi_version_(major|minor|patch) [0-9]+\\)")
-	string(REGEX REPLACE "[^0-9;]" "" _mi_version "${_mi_version}")
-	string(REPLACE ";" "." MIMALLOC_VERSION "${_mi_version}")
-	ExternalProject_Add(lesh_mimalloc_build
-		SOURCE_DIR "${MIMALLOC_SOURCE_DIR}"
-		BINARY_DIR "${MIMALLOC_BUILD_DIR}"
-		CMAKE_ARGS
-			-DCMAKE_BUILD_TYPE=Release
-			-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-			-DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}
-			# No load-time constructor: the heap initialises on its first
-			# allocation, so a process that never allocates through it pays
-			# nothing (#333: `lesh -c true` +3.1% eager, +1.9% lazy).
-			-DCMAKE_C_FLAGS=-DMI_PRIM_HAS_PROCESS_ATTACH=1
-			-DMI_OVERRIDE=OFF
-			-DMI_BUILD_STATIC=ON
-			-DMI_BUILD_SHARED=OFF
-			-DMI_BUILD_OBJECT=OFF
-			-DMI_BUILD_TESTS=OFF
-		INSTALL_COMMAND ""
-		BUILD_BYPRODUCTS "${MIMALLOC_LIBRARY}")
-	add_library(lesh_mimalloc STATIC IMPORTED GLOBAL)
-	set_target_properties(lesh_mimalloc PROPERTIES IMPORTED_LOCATION "${MIMALLOC_LIBRARY}")
-	target_include_directories(lesh_mimalloc SYSTEM INTERFACE "${MIMALLOC_SOURCE_DIR}/include")
-	if(NOT APPLE)
-		target_link_libraries(lesh_mimalloc INTERFACE pthread)
-	endif()
-	add_dependencies(lesh_mimalloc lesh_mimalloc_build)
-	target_link_libraries(lesh_leshtl INTERFACE lesh_mimalloc)
-	target_compile_definitions(lesh_leshtl INTERFACE LESH_TL_MIMALLOC)
-	set(LESH_ALLOCATOR_DESCRIBED "mimalloc ${MIMALLOC_VERSION}")
-else()
-	set(LESH_ALLOCATOR_DESCRIBED "system")
-endif()
-if(LESH_LUA_ALLOCATOR_USED STREQUAL "mimalloc")
-	set(LESH_LUA_ALLOCATOR_DESCRIBED "mimalloc ${MIMALLOC_VERSION}")
-else()
-	set(LESH_LUA_ALLOCATOR_DESCRIBED "luajit")
-endif()
-message(STATUS "lesh allocator: ${LESH_ALLOCATOR_DESCRIBED}; "
-               "Lua allocator: ${LESH_LUA_ALLOCATOR_DESCRIBED}")
+# The heaps (#350, ADR-0019, "Allocator decision"). No build parameter: lesh's
+# own blocks come from the C library's malloc family behind lesh::tl::alloc
+# (src/leshtl/heap.h), and the Lua state's from the same malloc behind lesh's
+# lua_Alloc hook (src/lua/runtime.cpp) - on every platform but aarch64 Linux,
+# where LuaJIT keeps its own lj_alloc because malloc's blocks there can sit above
+# GC64's 2^47. Debug and release run the same heaps, so the sanitized gate sees
+# every block.
 
 # substrate: assertions, character classification, unicode, the logger and the
 # other OS-facing pieces. Depends on leshtl.
@@ -557,8 +455,11 @@ set_source_files_properties(src/fiber/minicoro.cpp PROPERTIES COMPILE_OPTIONS "-
 # NOT `lesh_options`, and that is the point: no sanitizer and no warning flag of
 # ours reaches LuaJIT's C. UBSan fires inside the VM by design (tagged pointers,
 # shifts of negatives) and our `-fno-sanitize-recover=undefined` would abort on
-# the first one. Debug instead gets LuaJIT's own checks - SYSMALLOC so the Lua
-# heap is malloc'd and the host's ASan sees it, APICHECK and ASSERT.
+# the first one. Debug instead gets LuaJIT's own checks, APICHECK and ASSERT.
+# The host's ASan still sees the Lua heap: lesh creates its state with its own
+# lua_Alloc over malloc (src/lua/runtime.cpp), so lj_alloc serves nothing there
+# (aarch64 Linux aside, where ASan's heap is above GC64's 2^47 and lj_alloc,
+# which maps below the line, stays the Lua heap).
 #
 # The JIT is compiled in; `src/lua/runtime.cpp` turns it off at state creation
 # (ADR-0006's default). `MACOSX_DEPLOYMENT_TARGET` is mandatory on Darwin, and is
@@ -573,15 +474,6 @@ file(GLOB_RECURSE LUAJIT_VENDORED CONFIGURE_DEPENDS
 set(LUAJIT_XCFLAGS "")
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
 	set(LUAJIT_XCFLAGS "-DLUA_USE_APICHECK -DLUA_USE_ASSERT")
-	# SYSMALLOC EXCEPT ON aarch64 LINUX. GC64 keeps every GC object below 2^47
-	# and refuses a state whose first block is not (`checkptrGC`, lj_state.c),
-	# and ASan's heap on aarch64 Linux starts near 0xfc00'0000'0000 - so there a
-	# malloc'd Lua heap means `luaL_newstate` returns NULL. LuaJIT's own
-	# allocator maps below 2^47 itself; ASan then cannot see into the Lua heap
-	# on that one platform, and APICHECK and ASSERT still run.
-	if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$"))
-		string(APPEND LUAJIT_XCFLAGS " -DLUAJIT_USE_SYSMALLOC")
-	endif()
 endif()
 set(LUAJIT_ENV "")
 if(APPLE)
@@ -685,11 +577,6 @@ add_library(lesh_lua STATIC
 # `lesh_leshper` because `lesh.keymap`, `lesh.action` and the keys bound to Lua
 # (#259) speak the editor's flat ABI - `leshper/abi.h` and nothing above it.
 target_link_libraries(lesh_lua PUBLIC lesh_runtime lesh_leshper PRIVATE lesh_luajit)
-# The release Lua heap on mimalloc (#350, ADR-0019): `src/lua/runtime.cpp` creates
-# the state with its own lua_Alloc. mimalloc itself arrives through lesh_leshtl.
-if(LESH_LUA_ALLOCATOR_USED STREQUAL "mimalloc")
-	target_compile_definitions(lesh_lua PRIVATE LESH_LUA_MIMALLOC)
-endif()
 
 
 # ui: THE HOST. The session that runs an interactive shell, the loop that drives
@@ -886,11 +773,8 @@ endif()
 # left for libc++abi either. The release binary links only libSystem.
 target_link_options(lesh PRIVATE $<$<NOT:$<CONFIG:Debug>>:-nostdlib++;-Wno-unused-command-line-argument>)
 target_sources(lesh PRIVATE $<$<NOT:$<CONFIG:Debug>>:src/flatbuffers_operators.cpp>)
-# `lesh --version` says which build this is and which heaps it runs (#350).
-target_compile_definitions(lesh PRIVATE
-	LESH_BUILD_TYPE="${CMAKE_BUILD_TYPE}"
-	LESH_BUILD_ALLOCATOR="${LESH_ALLOCATOR_DESCRIBED}"
-	LESH_BUILD_LUA_ALLOCATOR="${LESH_LUA_ALLOCATOR_DESCRIBED}")
+# `lesh --version` says which build this is.
+target_compile_definitions(lesh PRIVATE LESH_BUILD_TYPE="${CMAKE_BUILD_TYPE}")
 
 add_executable(lesh_tests
 	tests/base_tests.cpp

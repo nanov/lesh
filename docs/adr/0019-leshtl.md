@@ -62,7 +62,9 @@ back to: the arena's overflow blocks, the release paths of `arena_array` and
 `std::malloc` block to `tl::free`. Under the default build they are different
 heaps.
 
-**The allocator is a build parameter.**
+**The allocator is a build parameter.** (Superseded: mimalloc and both
+parameters were removed on 2026-12-20, see "Allocator decision" at the end.
+The rest of this section records stage 1 as it shipped.)
 
 | parameter | values | default |
 |---|---|---|
@@ -109,7 +111,8 @@ arithmetic, pattern, glob and lexer among them.
 
 **The merge gate grows by one run.** The sanitized gate never executes
 mimalloc or the Lua hook, so a merge also runs the release `lesh_tests` on the
-default build (CLAUDE.md, "Measuring").
+default build (CLAUDE.md, "Measuring"). The run outlived mimalloc for other
+reasons; see "Allocator decision".
 
 **Stages.** Each is measured on the release binary in instructions, on the
 #322 loops plus its own bench, and each is its own commit series with the gate
@@ -961,3 +964,84 @@ The `while` loop's extra 25 instructions per iteration come from the source
 changes, not the flags: the stage's sources built with the old flags
 (exceptions on) measured 6.921 G, and the flags then moved it by 0.1% either
 way. The cause is not pinned down.
+
+## Allocator decision
+
+The owner's rule (2026-12-19) was to settle mimalloc against the system
+allocator once the containers had moved, on `lesh -c true`: keep mimalloc
+only if it cost nothing there. Measured on 2026-12-20, same tree 5352f90, the
+default build against `-DLESH_ALLOCATOR=system -DLESH_LUA_ALLOCATOR=luajit`,
+interleaved, load about 20-30:
+
+| build | `lesh -c true` instructions (min of 31) | wall p10 of 500 |
+|---|---:|---:|
+| pre-leshtl (6868121) | 24.16 M | 3.169 ms |
+| mimalloc | 23.58 M | 3.173 ms |
+| system | 22.76 M | 3.054 ms |
+
+`-c true` never allocates through `tl::alloc`, so the 0.8 M instructions are
+the cost of linking mimalloc at all. The two builds were not the same, so
+mimalloc was dropped (owner, 2026-12-20).
+
+**What replaced it.**
+
+- `tl::alloc`, `realloc` and `free` are the C library's malloc family in
+  every build. The entry point stays, so the heap is still one seam.
+  `LESH_ALLOCATOR`, `LESH_TL_MIMALLOC`, `third_party/mimalloc/`, its
+  ExternalProject and the `MI_*` flags are gone.
+- **The Lua heap is the system malloc behind lesh's hook** (owner,
+  2026-12-20). `src/lua/runtime.cpp` creates the state with `lua_newstate`
+  and its own `lua_Alloc` over `tl::realloc`/`tl::free`, with the per-block
+  2^47 check kept. LuaJIT's lj_alloc keeps what it has mapped, which is the
+  memory the hook wins back (the table below and
+  `docs/research/startup-profile.md` §6). A new block above 2^47 is released
+  and reported as out of memory. A resized block above it is fatal
+  (`tl::out_of_memory`), because realloc has already released the old block
+  and there is nothing valid to return to Lua. Neither branch is expected to
+  run where the hook runs.
+- **One Lua heap in every build type.** Debug uses the hook too, so ASan sees
+  the same heap release runs, and Debug's `LUAJIT_USE_SYSMALLOC` is gone: no
+  state the shell creates goes through `luaL_newstate` any more (only the
+  build-time `lesh_embed_bytecode` does). The exception is a
+  platform, not a build: aarch64 Linux keeps `luaL_newstate` and lj_alloc,
+  because malloc's mmap'd blocks, and ASan's whole heap, sit above 2^47 there.
+  `LESH_LUA_ALLOCATOR` is gone.
+- `lesh --version` prints the build type only.
+- The hook adds no libSystem import: `realloc` and `free` were already
+  imported. `malloc_size`, which an in-place rule like mimalloc's would need,
+  is not used. `otool -L` still lists libSystem alone.
+
+**The release `lesh_tests` stays in the merge gate.** It was added because
+the sanitized gate never ran mimalloc. That reason is gone, but the release
+binary still differs from Debug where the gate cannot see: `-nostdlib++`,
+the FlatBuffers `operator new[]`/`delete` in `src/flatbuffers_operators.cpp`
+(release only), libc++'s verbose abort turned into `__builtin_abort`, and
+ThinLTO at O3.
+
+### Measured
+
+Release, three binaries in one directory, interleaved: the base 5352f90's
+default (mimalloc) build, its system build (`-DLESH_ALLOCATOR=system
+-DLESH_LUA_ALLOCATOR=luajit`), and this stage on top of 5352f90. Load 10-27.
+`/usr/bin/time -l` for instructions, maximum RSS and peak footprint (min of
+each); the bench's own timings from one run each.
+
+| case | mimalloc | system + lj_alloc | this stage |
+|---|---:|---:|---:|
+| `lesh -c true`, instructions (min of 21) | 23.559 M | 22.782 M | 22.692 M |
+| `lesh -c true`, wall p10 of 500 | 2.190 ms | 2.103 ms | 2.086 ms |
+| `lesh_bench reload`: max RSS / peak footprint | 4.41 / 2.77 MB | 14.71 / 13.24 MB | 4.83 / 3.33 MB |
+| `lesh_bench reload`: instructions | 321.7 M | 340.9 M | 360.0 M |
+| `lesh_bench reload`: reload min / median of 500 | 22.1 / 24.2 µs | 22.8 / 24.0 µs | 22.4 / 25.5 µs |
+| `lesh_bench lua`: max RSS / peak footprint | 5.26 / 3.92 MB | 155.2 / 153.6 MB | 5.83 / 4.42 MB |
+| `lesh_bench lua`: Lua startup row | 153.2 µs | 183.2 µs | 173.2 µs |
+| `lesh_bench lua`: wall (min of 5) | 4.97 s | 4.95 s | 4.95 s |
+| #322 `while` loop, 1M iterations, instructions | 6.9254 G | 6.9184 G | 6.9177 G |
+| binary size | 2,531,256 B | 2,355,256 B | 2,355,400 B |
+
+The Lua heap keeps the memory win of the startup profile: a reload peaks at
+4.8 MB against lj_alloc's 14.7 MB, `lesh_bench lua` at 5.8 MB against
+155 MB. What it gives up is instructions on allocation-heavy Lua: the reload
+bench runs 5.6% more than lj_alloc and 12% more than mimalloc, within the
+noise of its own timings. The shell side is the system build plus the hook's
+144 bytes.

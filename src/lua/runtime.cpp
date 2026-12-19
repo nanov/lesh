@@ -25,11 +25,11 @@ extern "C" {
 #include <cstdio>
 #include <sys/stat.h>
 
-#if defined(LESH_LUA_MIMALLOC)
-#include <algorithm>
+// THE LUA HEAP (#350, ADR-0019): system malloc behind lesh's own lua_Alloc,
+// except on aarch64 Linux, where LuaJIT keeps its lj_alloc (see below).
+#if !(defined(__linux__) && defined(__aarch64__))
+#define LESH_LUA_HOOK 1
 #include <cstdint>
-#include <cstring>
-#include <mimalloc.h>
 #endif
 
 namespace lesh::lua {
@@ -40,45 +40,43 @@ namespace {
 // chunk is marked (ADR-0013), and it is what lets `lesh.jit` mean anything.
 bool g_jit_engine = true;
 
-#if defined(LESH_LUA_MIMALLOC)
-// THE LUA HEAP ON MIMALLOC (#350, ADR-0019; measured in #333): the release state
-// allocates through mimalloc instead of LuaJIT's lj_alloc. macOS only by
-// default (CMakeLists.txt, LESH_LUA_ALLOCATOR).
+#if defined(LESH_LUA_HOOK)
+// THE LUA HEAP ON SYSTEM MALLOC (#350, ADR-0019), through `tl::realloc` and
+// `tl::free` like every other block lesh asks for. LuaJIT's own lj_alloc keeps
+// what it has mapped: `lesh_bench lua` peaks at 148 MB on it, 6.0 MB here, and
+// a reload at 13.7 MB against 4.2 MB (docs/research/startup-profile.md §6).
+// The win is a general allocator that returns freed blocks, not any one
+// allocator. Every build, Debug included, so the sanitizers see this heap.
 //
-// GC64 needs every GC object below 2^47, and LuaJIT checks only the state's
-// first block (`checkptrGC` on the GG_State, lj_state.c). So every block is
-// checked here: one that ends above the line is released and reported as out of
-// memory, which LuaJIT raises as a Lua error instead of truncating a pointer.
+// NOT ON aarch64 LINUX. GC64 needs every GC object below 2^47, and there
+// malloc's mmap'd blocks, and ASan's whole heap, sit above it. LuaJIT's
+// lj_alloc maps below the line itself, so that one platform keeps
+// `luaL_newstate`.
 //
-// NOT mi_realloc. A grown block that moved has already released the old one,
-// and a NULL return tells LuaJIT the old block is still good - so a move that
-// landed above the line would leave Lua holding freed memory. The fresh block
-// is checked before the old one is let go. The in-place rule is mi_realloc's
-// own: keep the block while the new size fits and uses at least half of it.
-constexpr std::uintptr_t kGc64Limit = std::uintptr_t{1} << 47;
+// LuaJIT checks only the state's first block (`checkptrGC` on the GG_State,
+// lj_state.c), so every block is checked here. A new block above the line is
+// released and reported as out of memory, which LuaJIT raises as a Lua error
+// instead of truncating a pointer. A resized block above the line is fatal:
+// realloc has already released the old one, so there is nothing left to hand
+// back to Lua. On every platform this hook runs on, the C library's heap lies
+// below 2^47, so neither branch is expected to run.
+constexpr std::uint64_t kGc64Limit = std::uint64_t{1} << 47;
 
-void* lua_mimalloc(void*, void* ptr, size_t osize, size_t nsize) noexcept {
+void* lua_system_alloc(void*, void* ptr, size_t, size_t nsize) noexcept {
 	if (nsize == 0) {
-		mi_free(ptr);
+		tl::free(ptr);
 		return nullptr;
 	}
-	if (ptr != nullptr) {
-		const size_t usable = mi_usable_size(ptr);
-		if (nsize <= usable && nsize >= usable / 2)
-			return ptr;
-	}
-	void* const fresh = mi_malloc(nsize);
-	if (fresh == nullptr)
+	void* const block = tl::realloc(ptr, nsize);
+	if (block == nullptr)
 		return nullptr;
-	if (reinterpret_cast<std::uintptr_t>(fresh) + nsize > kGc64Limit) [[unlikely]] {
-		mi_free(fresh);
+	if (static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block)) + nsize > kGc64Limit) [[unlikely]] {
+		if (ptr != nullptr)
+			tl::out_of_memory();
+		tl::free(block);
 		return nullptr;
 	}
-	if (ptr != nullptr) {
-		std::memcpy(fresh, ptr, std::min(osize, nsize));
-		mi_free(ptr);
-	}
-	return fresh;
+	return block;
 }
 
 // luaL_newstate's panic handler and finalizer-error reporter, rebuilt over the
@@ -98,7 +96,7 @@ int lua_error_finalizer(lua_State* L) {
 }
 
 lua_State* new_state() {
-	lua_State* const L = lua_newstate(&lua_mimalloc, nullptr);
+	lua_State* const L = lua_newstate(&lua_system_alloc, nullptr);
 	if (L != nullptr)
 		lua_atpanic(L, &lua_panic);
 	return L;
