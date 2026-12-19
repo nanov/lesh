@@ -720,3 +720,125 @@ they now test the fixed inline capacity of 23.
 `erase_if`, and `insert_at`/`erase_at` did what the `insert`/`erase` members
 do. The members stayed, the editor's call sites use them, and `assign` moved
 into `tl::vector` as a member. The header is gone.
+
+## Stage 6d: no exceptions, no RTTI, no libc++
+
+lesh's own code builds with `-fno-exceptions -fno-rtti
+-fno-threadsafe-statics` (`lesh_options`, so the tests too), and the release
+`lesh` binary links with `-nostdlib++`. Vendored code keeps its own flags:
+LuaJIT and mimalloc are C.
+
+**The rule for new code.** No `throw`, no `try`/`catch`, no `dynamic_cast`
+or `typeid`, and no `operator new` or `delete` in src/. In their place:
+
+- allocation failure is `tl::out_of_memory()`, which writes one line with
+  write(2) and aborts; `tl::alloc_or_die` is `tl::alloc` that cannot return
+  null;
+- one object on the heap is `tl::make<T>(args...)`, placement new over
+  `tl::alloc`, and `tl::destroy(p)`; `tl::unique<T>` owns one, as
+  `std::unique_ptr<T>` did. A private constructor takes
+  `::new (tl::alloc_or_die(sizeof(T))) T(...)` directly (`owned_subtree`,
+  `fiber`);
+- a polymorphic root names `LESH_TL_CLASS_HEAP` in its body. A virtual
+  destructor puts a deleting destructor in the vtable, and that one calls
+  `operator delete` whether or not anything ever deletes the object. The macro
+  gives the root class-scope `new` and `delete` over `tl::alloc` and
+  `tl::free`, and lookup finds them for every class derived from it. A class
+  with two such roots names it once more to settle which (`shell_state`).
+  These are class members, not a replacement of the global operators;
+- a consteval check that must fail the build calls a function declared and
+  never defined, as `args.h` already did;
+- the clock is `tl::steady_clock` (`leshtl/clock.h`). Its `time_point` is
+  `std::chrono::steady_clock::time_point`, and `now()` reads
+  `CLOCK_MONOTONIC_RAW`, the source Apple's libc++ reads, through the
+  `clock_gettime` lesh already imported. Tests still pass
+  `std::chrono::steady_clock::now()` into lesh, and
+  `LeshtlClock.AgreesWithTheLibraryClock` holds the two together;
+- `std::get` on a variant is `std::get_if`.
+
+A libc++ header that would have thrown (`string_view::substr` past the end,
+`optional::value()` on nothing) calls `std::__libcpp_verbose_abort` under
+`-fno-exceptions`, and that function is in libc++.dylib. Outside Debug,
+`src/leshtl/libcpp_config.h` is force-included and defines
+`_LIBCPP_VERBOSE_ABORT(...)` as `__builtin_abort()`, libc++'s documented
+customisation point. Nothing ever caught those exceptions, so the process ends
+as an uncaught `out_of_range` ended it, without the message. Debug keeps the
+library's handler, whose message names the hardening check that fired, and
+links libc++ for it. The 336 `substr` call sites stay as they are.
+
+**Lua errors still unwind through C++.** On macOS LuaJIT always raises with
+the system unwinder (`LUAJIT_UNWIND_EXTERNAL`), and the frames between a
+`luaL_error` and its `pcall` include lesh's `lua_CFunction`s. Under
+`-fno-exceptions` clang emits no unwind info for them, the unwinder stops at
+the first one, and LuaJIT panics with "unprotected error"
+(`LuaRuntime.LeshJitIsTheIdentityAndRefusesACFunction` did). `lesh_options`
+therefore passes `-funwind-tables`. Those frames get no landing pads, so a C++
+local in a frame that a Lua error crosses is not destroyed. Code that can raise
+must hold nothing that needs destroying when it does, as `search_module` in
+`src/lua/runtime.cpp` already scoped its strings. The `Lua*` suites run clean
+under LeakSanitizer. Errors from the C++ API through `pcall`, `require`, the
+FFI (`ffi.cdef`, `ffi.C.getpid`, `ffi.new`) and a `lesh.jit` loop were also
+checked by hand on the system and the default release builds.
+
+**Thread-safe statics.** src/ starts no thread (ADR-0011). Eleven
+translation units had a function-local static with a dynamic initialiser:
+`collate.cpp`, `file_palette.cpp`, `signals.cpp`, `builtins.cpp`,
+`builtin_printf.cpp`, `executor.cpp`, `fiber/stack.cpp`, `tty.cpp`,
+`loop.cpp`, `lua/cache.cpp` and `git_head.cpp` (`prompt_git_cache`). The tests
+that start threads drive the history and directory stores, which hold none.
+A static that a second thread could reach must be constant-initialised or a
+namespace-scope global.
+
+**What is left: FlatBuffers.** `third_party/flatbuffers` is unmodified. Its
+`DefaultAllocator` says `new uint8_t[]` and `delete[]`, and `vector_downward`
+says `delete allocator_`. A `FlatBufferBuilder` given an allocator of its own
+keeps those branches, because the null test is made at run time. So the binary
+still names `operator new[]`, `operator delete[]` and the sized
+`operator delete`, three weak-def imports, and `-lc++abi` stays on the link
+line for them. There are three ways out, and the choice is the owner's: patch
+the vendored header, write the history blob without the builder, or define
+those three operators in lesh, unexported. The third was tried on the side and
+not committed. The binary then links only libSystem, and `lesh -c true` drops
+another 0.14 M instructions (22.81 to 22.67 M, min of 21). The operators are
+not exported, so dyld patches nothing.
+
+`otool -L` on the release binary:
+
+```
+/usr/lib/libc++abi.dylib
+/usr/lib/libSystem.B.dylib
+```
+
+`dyld_info -imports` on the system-allocator release build:
+
+| | before (1a4871f) | after |
+|---|---:|---:|
+| libSystem | 230 | 229 (`_Unwind_Resume` gone, nothing added) |
+| libc++ | 4 | 0 |
+| libc++abi | 20 | 0 |
+| weak-def | 9 | 3 (`__Znam`, `__ZdaPv`, `__ZdlPvm`) |
+
+`nm -gU` still prints nothing.
+
+### Measured
+
+Release, system allocator, base 1a4871f against the stage, both binaries in
+one directory, interleaved in random order:
+
+| case | before | after | change |
+|---|---:|---:|---:|
+| `lesh -c true`, instructions (min of 21) | 23.197 M | 22.796 M | -1.7% |
+| `lesh -c true`, wall p10 of 400 | 2.065 ms | 2.052 ms | noise (load 6-12) |
+| first prompt on a pty, p10 of 60 | 5.32 ms | 5.31 ms | noise |
+| #322 `while` loop, 1M iterations, instructions | 6.9005 G | 6.9254 G | +0.36% |
+| #322 function loop, 1M calls, instructions | 8.3214 G | 8.3302 G | +0.11% |
+| binary size | 2,464,824 B | 2,355,416 B | -109 KB (-4.4%) |
+
+The binary loses its 25 KB `__gcc_except_tab`, 7.7 KB of `__text` and 5.5 KB
+of `__unwind_info`. `__eh_frame` stays the same size; it holds LuaJIT's
+interpreter frames.
+
+The `while` loop's extra 25 instructions per iteration come from the source
+changes, not the flags: the stage's sources built with the old flags
+(exceptions on) measured 6.921 G, and the flags then moved it by 0.1% either
+way. The cause is not pinned down.

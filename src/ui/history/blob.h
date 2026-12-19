@@ -55,7 +55,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include "leshtl/heap.h"
 #include <span>
 #include <string_view>
 
@@ -133,7 +133,7 @@ public:
 
 private:
 	struct impl;
-	std::unique_ptr<impl> _impl;
+	tl::unique<impl> _impl;
 };
 
 // ---------------------------------------------------------------------------
@@ -189,7 +189,7 @@ public:
 
 private:
 	struct impl;
-	std::unique_ptr<impl> _impl;
+	tl::unique<impl> _impl;
 };
 
 // ---------------------------------------------------------------------------
@@ -239,7 +239,7 @@ public:
 
 private:
 	struct impl;
-	std::unique_ptr<impl> _impl;
+	tl::unique<impl> _impl;
 };
 
 // ---------------------------------------------------------------------------

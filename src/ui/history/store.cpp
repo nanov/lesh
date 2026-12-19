@@ -169,23 +169,6 @@ std::uint64_t g_now_override = 0;
 // thread (ADR-0011).
 std::size_t g_scratch_growths = 0;
 
-// Blocks for the tiers, from the entry point (ADR-0019).
-template <typename T, typename... Args>
-[[nodiscard]] T* make(Args&&... args) {
-	void* const raw = tl::alloc(sizeof(T));
-	if (raw == nullptr)
-		throw std::bad_alloc{};
-	return ::new (raw) T(std::forward<Args>(args)...);
-}
-
-template <typename T>
-void destroy(T* object) noexcept {
-	if (object == nullptr)
-		return;
-	object->~T();
-	tl::free(object);
-}
-
 } // namespace
 
 // The command lines a walk has already yielded.
@@ -293,10 +276,10 @@ public:
 			in_use = true;
 			_owns_shared = true;
 			if (shared == nullptr)
-				shared = make<Table>();
+				shared = tl::make<Table>();
 			_set = shared;
 		} else {
-			_own = make<Table>();
+			_own = tl::make<Table>();
 			_set = _own;
 		}
 		_set->begin();
@@ -305,7 +288,7 @@ public:
 	~seen_scope() {
 		if (_owns_shared)
 			_in_use = false;
-		destroy(_own);
+		tl::destroy(_own);
 	}
 
 	seen_scope(const seen_scope&) = delete;
@@ -366,7 +349,7 @@ void pin(Tier* tier) noexcept {
 template <typename Tier>
 void release(Tier* tier) noexcept {
 	if (tier != nullptr && --tier->pins == 0 && tier->retired)
-		destroy(tier);
+		tl::destroy(tier);
 }
 
 template <typename Tier>
@@ -375,7 +358,7 @@ void retire(Tier* tier) noexcept {
 		return;
 	tier->retired = true;
 	if (tier->pins == 0)
-		destroy(tier);
+		tl::destroy(tier);
 }
 
 } // namespace
@@ -423,7 +406,7 @@ store::~store() {
 	release(_view.blob);
 	retire(_logged);
 	retire(_blob);
-	destroy(_seen);
+	tl::destroy(_seen);
 	// ADR-0007. The mapping goes with its tier; this is the descriptor the
 	// appender writes through, which is ours alone.
 	if (_log_fd >= 0)
@@ -539,7 +522,7 @@ blob_status store::map_tier1() {
 	// mapping.
 	_data_id = file_id_of_path(_data_path);
 
-	blob_tier* const mapped = make<blob_tier>();
+	blob_tier* const mapped = tl::make<blob_tier>();
 	// THE ONE BRANCH IN THE WHOLE SUBSYSTEM ON WHERE THE FILE LIVES (fish PR
 	// #5097). Everything downstream - the view, the merge walk, the searcher -
 	// reads `records()` and cannot tell which of these ran.
@@ -591,7 +574,7 @@ blob_status store::map_tier1() {
 		break;
 	}
 	if (_blob != mapped)
-		destroy(mapped);
+		tl::destroy(mapped);
 	return status;
 }
 
@@ -669,7 +652,7 @@ bool store::read_log_tail() {
 			if (one.session_id == _session_id)
 				return;
 			if (_logged == nullptr)
-				_logged = make<log_tier>();
+				_logged = tl::make<log_tier>();
 			_logged->rows.push_back(log_tier::row{
 				.cmd = _logged->bytes.keep(as_text(one.cmd)),
 				.cwd = _logged->bytes.keep(as_text(one.cwd)),
@@ -1413,8 +1396,8 @@ private:
 	merged_entry _scratch;
 };
 
-std::unique_ptr<history_cursor> store::open_cursor() const {
-	return std::make_unique<held_cursor>(*this, _view);
+tl::unique<history_cursor> store::open_cursor() const {
+	return tl::make_unique<held_cursor>(*this, _view);
 }
 
 // ---------------------------------------------------------------------------

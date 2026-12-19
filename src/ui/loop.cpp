@@ -1,4 +1,5 @@
 #include "ui/loop.h"
+#include "leshtl/clock.h"
 
 #include "fiber/slot.h"
 #include "fiber/stack.h"
@@ -207,7 +208,7 @@ constexpr std::chrono::milliseconds kKeyboardQueryBound{50};
 // "never", which is `max()`: `fire_timers` never finds it due.
 [[nodiscard]] std::chrono::steady_clock::time_point
 due_after(std::chrono::steady_clock::time_point from, std::uint64_t interval_ms) noexcept {
-	using clock = std::chrono::steady_clock;
+	using clock = tl::steady_clock;
 	const auto headroom =
 		std::chrono::duration_cast<std::chrono::milliseconds>(clock::time_point::max() - from)
 			.count();
@@ -1543,7 +1544,7 @@ void event_loop::handle(const leshper::event& incoming, turn_result& result) {
 	// the program: each one is interrupted, its binding abandoned, and the line
 	// the user was typing meanwhile stays.
 	const bool for_lua = std::holds_alternative<leshper::signal_event>(incoming)
-	                     && std::get<leshper::signal_event>(incoming).signal_number == SIGINT
+	                     && std::get_if<leshper::signal_event>(&incoming)->signal_number == SIGINT
 	                     && interrupt_lua_runs();
 	if (const auto* signal = std::get_if<leshper::signal_event>(&incoming);
 	    !for_lua && signal != nullptr && signal->signal_number == SIGINT
@@ -1617,7 +1618,7 @@ void event_loop::carry_out(const leshper::effects& produced) {
 			case effect_index<leshper::spawn_request>: {
 				// #92's lane 2. The implementation is the shell side's (#134 wires
 				// it); what the loop owes is not to silently drop it.
-				const auto& spawn = std::get<leshper::spawn_request>(one);
+				const auto& spawn = *std::get_if<leshper::spawn_request>(&one);
 				LESH_LOG(log::level::warn, log::category::spawn,
 				         "spawn_request with no spawner attached: %s",
 				         spawn.argv.empty() ? "" : spawn.argv.front().c_str());
@@ -1663,13 +1664,13 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				if (_picking)
 					break;
 				_exiting = true;
-				_exit_status = std::get<leshper::end_of_file>(one).status;
+				_exit_status = std::get_if<leshper::end_of_file>(&one)->status;
 				break;
 
 			case effect_index<leshper::run_shell_function>:
 				if (_picking)
 					break;
-				run_bound_function(std::get<leshper::run_shell_function>(one));
+				run_bound_function(*std::get_if<leshper::run_shell_function>(&one));
 				break;
 
 			case effect_index<leshper::recursive_edit_request>:
@@ -1684,7 +1685,7 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				// can produce - ids are minted once and never reused - so this is an
 				// append, and the due instant is put on at the moment the host hears
 				// about it.
-				const auto& arm = std::get<leshper::arm_timer>(one);
+				const auto& arm = *std::get_if<leshper::arm_timer>(&one);
 				_timers.push_back(
 					timer_due{arm.id, arm.interval_ms, arm.action,
 				              due_after(clock::now(), arm.interval_ms)});
@@ -1692,7 +1693,7 @@ void event_loop::carry_out(const leshper::effects& produced) {
 			}
 
 			case effect_index<leshper::disarm_timer>: {
-				const std::uint64_t id = std::get<leshper::disarm_timer>(one).id;
+				const std::uint64_t id = std::get_if<leshper::disarm_timer>(&one)->id;
 				_timers.erase(std::remove_if(_timers.begin(), _timers.end(),
 				                             [&](const timer_due& armed) {
 					                             return armed.id == id;
@@ -1738,7 +1739,7 @@ void event_loop::refresh_dispatch_table() {
 	// dropped at apply, and its layer and offers leave the screen now rather
 	// than at the line's end. Registered again, the loop below gives the same
 	// lane its function back.
-	for (const std::unique_ptr<reactor_lane>& each : _lanes) {
+	for (const tl::unique<reactor_lane>& each : _lanes) {
 		if (each->fn == nullptr || _registry->reactors.contains(std::string_view{each->name}))
 			continue;
 		each->fn = nullptr;
@@ -1866,11 +1867,11 @@ void event_loop::start_idle_work() {
 }
 
 reactor_lane& event_loop::lane_for(std::string_view name) {
-	for (const std::unique_ptr<reactor_lane>& each : _lanes) {
+	for (const tl::unique<reactor_lane>& each : _lanes) {
 		if (each->name == name)
 			return *each;
 	}
-	_lanes.push_back(std::make_unique<reactor_lane>(*this, _sched, name));
+	_lanes.push_back(tl::make_unique<reactor_lane>(*this, _sched, name));
 	reactor_lane& made = *_lanes.back();
 	// THE NAME IS THE LANE'S OWN COPY, because `spawn` requires a name that
 	// outlives the scheduler and the registry's key only outlives the table.
@@ -1978,7 +1979,7 @@ void event_loop::apply_reactor_batch(reactor_lane& lane) {
 }
 
 const reactor_lane* event_loop::lane_named(std::string_view reactor) const noexcept {
-	for (const std::unique_ptr<reactor_lane>& each : _lanes) {
+	for (const tl::unique<reactor_lane>& each : _lanes) {
 		if (each->name == reactor)
 			return each.get();
 	}
@@ -1992,7 +1993,7 @@ void event_loop::drain_emitters() {
 	// that a walk in progress abandons at its next poll rather than finishing.
 	if (_sched.group_parked(group_index(fiber_group::emitters)))
 		_sched.resume_group(group_index(fiber_group::emitters));
-	for (const std::unique_ptr<reactor_lane>& each : _lanes)
+	for (const tl::unique<reactor_lane>& each : _lanes)
 		each->superseded.store(true, std::memory_order_relaxed);
 	// BOUNDED, and the bound is a diagnostic rather than a policy: a reactor that
 	// ignores its cancellation poll cannot be made to stop, and spinning here
@@ -2337,7 +2338,7 @@ void event_loop::quiesce() {
 		// then the group's bit goes down, which makes every one of them unrunnable
 		// in one store (#200). The fibers stay alive and own nothing of the dead
 		// line, and the next line's first send is waiting for them at the resume.
-		for (const std::unique_ptr<reactor_lane>& each : _lanes)
+		for (const tl::unique<reactor_lane>& each : _lanes)
 			each->superseded.store(true, std::memory_order_relaxed);
 		// ONE OF THE TWO PHASE WRITES, and the derivation runs one way only: the
 		// group bit is written FROM the phase and never independently.
@@ -2988,7 +2989,7 @@ bool deadline_is_over(void* self, std::intptr_t& answer) noexcept {
 		}
 	}
 	if (waiting.due != std::chrono::steady_clock::time_point::max() &&
-	    std::chrono::steady_clock::now() >= waiting.due) {
+	    tl::steady_clock::now() >= waiting.due) {
 		answer = 1;
 		return true;
 	}

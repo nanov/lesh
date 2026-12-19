@@ -84,6 +84,7 @@
 // through the slot: a moved-from string has given its capacity away.
 
 #include "leshper/blit.h"
+#include "leshtl/clock.h"
 #include "leshper/decode.h"
 #include "leshper/editor.h"
 #include "leshper/layout.h"
@@ -113,7 +114,7 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include "leshtl/heap.h"
 #include <optional>
 #include <poll.h>
 #include <span>
@@ -1079,7 +1080,7 @@ public:
 	static constexpr std::size_t kMaxLuaRuns = 4;
 
 private:
-	using clock = std::chrono::steady_clock;
+	using clock = tl::steady_clock;
 
 	class lua_binding_host final : public lua::binding_host {
 	public:
@@ -1568,7 +1569,7 @@ private:
 	// One per reactor, keyed by name, APPEND-ONLY. Behind a `unique_ptr` because a
 	// lane's address is what the fiber's userdata and the slot's parked-receiver
 	// pointer both hold, and a vector that grew would move it.
-	tl::vector<std::unique_ptr<reactor_lane>> _lanes;
+	tl::vector<tl::unique<reactor_lane>> _lanes;
 	// Where the session is. Two writers, named on `quiesce` and
 	// `resume_after_execution`.
 	phase _phase = phase::editing;

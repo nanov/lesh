@@ -1,6 +1,7 @@
 #pragma once
 
 #include "leshtl/arena.h"
+#include "leshtl/heap.h"
 #include "syntax/ast.h"
 #include "syntax/lexer.h"
 
@@ -29,6 +30,7 @@ namespace lesh::syntax {
 class alias_source {
 public:
 	virtual ~alias_source() = default;
+	LESH_TL_CLASS_HEAP
 	[[nodiscard]] virtual bool lookup_alias(std::string_view name,
 	                                        std::string_view& value) const = 0;
 	// zsh's global aliases (#347), substituted for a word in any position. The

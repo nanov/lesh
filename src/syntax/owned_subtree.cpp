@@ -216,7 +216,10 @@ owned_subtree* owned_subtree::copy(const syntax::tree& from, node_index root, co
 	arena = place(arena, e.sizes.here_docs, sizeof(here_doc_body), alignof(here_doc_body));
 	arena = place(arena, e.sizes.regions, sizeof(tree::text_region), alignof(tree::text_region));
 
-	auto* self = new owned_subtree(std::move(text), end - start, arena, e.sizes);
+	// Placement over `tl::alloc`: the constructor is private, and lesh has no
+	// `operator new` (#350 stage 6d). `release` hands it back with `tl::destroy`.
+	auto* self = ::new (tl::alloc_or_die(sizeof(owned_subtree)))
+	    owned_subtree(std::move(text), end - start, arena, e.sizes);
 	syntax::tree& into = self->_tree;
 	const rebase bytes{old_size, end - start, start};
 

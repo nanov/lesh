@@ -42,6 +42,7 @@
 // autosuggestion accept keys (#140, undecided - so nothing is bound to them).
 
 #include "lua/locations.h"
+#include "leshtl/heap.h"
 #include "ui/completion.h"
 #include "ui/history_search.h"
 #include "leshtl/small_string.h"
@@ -93,6 +94,7 @@ class syntax_layer {
 public:
 	syntax_layer() = default;
 	virtual ~syntax_layer() = default;
+	LESH_TL_CLASS_HEAP
 
 	syntax_layer(const syntax_layer&) = delete;
 	syntax_layer& operator=(const syntax_layer&) = delete;
@@ -131,6 +133,7 @@ class prompt_source {
 public:
 	prompt_source() = default;
 	virtual ~prompt_source() = default;
+	LESH_TL_CLASS_HEAP
 
 	prompt_source(const prompt_source&) = delete;
 	prompt_source& operator=(const prompt_source&) = delete;

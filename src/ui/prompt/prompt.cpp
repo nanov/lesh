@@ -385,7 +385,7 @@ std::int32_t engine::register_abi_module(std::string_view name, lesh_prompt_modu
 	// answers the next configuration, not the placements already made.
 	auto [slot, fresh] = _abi_modules.try_emplace(name);
 	if (fresh)
-		*slot = std::make_unique<abi_module>();
+		*slot = tl::make_unique<abi_module>();
 	abi_module& target = **slot;
 	target.named.assign(name);
 	target.fn = fn;
@@ -1339,7 +1339,7 @@ std::int32_t lesh_prompt_save_surface(lesh_registry* registry, std::uint32_t sur
 	surface_id target = surface_id::left;
 	if (!surface_of(surface, target))
 		return LESH_ERR_INVAL;
-	*out = new lesh_prompt_saved{which->save(target)};
+	*out = tl::make<lesh_prompt_saved>(which->save(target));
 	return LESH_OK;
 }
 
@@ -1350,7 +1350,7 @@ std::int32_t lesh_prompt_save_module(lesh_registry* registry, const char* name,
 	engine* which = engine_of(registry);
 	if (which == nullptr)
 		return LESH_ERR_NOTFOUND;
-	*out = new lesh_prompt_saved{which->save_module(std::string_view{name})};
+	*out = tl::make<lesh_prompt_saved>(which->save_module(std::string_view{name}));
 	return LESH_OK;
 }
 
@@ -1359,22 +1359,22 @@ std::int32_t lesh_prompt_restore(lesh_registry* registry, lesh_prompt_saved* sav
 		return LESH_ERR_INVAL;
 	engine* which = engine_of(registry);
 	if (which == nullptr) {
-		delete saved;
+		tl::destroy(saved);
 		return LESH_ERR_NOTFOUND;
 	}
 	if (which->rendering()) {
-		delete saved;  // consumed on every answer, as on NOTFOUND
+		tl::destroy(saved);  // consumed on every answer, as on NOTFOUND
 		return LESH_ERR_REFUSED;
 	}
 	if (auto* const one = std::get_if<engine::saved_surface>(&saved->value); one != nullptr)
 		which->restore(std::move(*one));
 	else
-		which->restore(std::get<engine::saved_module>(saved->value));
-	delete saved;
+		which->restore(*std::get_if<engine::saved_module>(&saved->value));
+	tl::destroy(saved);
 	return LESH_OK;
 }
 
-void lesh_prompt_discard(lesh_prompt_saved* saved) { delete saved; }
+void lesh_prompt_discard(lesh_prompt_saved* saved) { tl::destroy(saved); }
 
 std::int32_t lesh_prompt_text(lesh_registry* registry, std::uint32_t surface, char* out,
                               std::size_t capacity, std::size_t* length_out) {

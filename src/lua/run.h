@@ -20,6 +20,7 @@
 // spawn and the exec.
 
 #include "leshtl/small_string.h"
+#include "leshtl/clock.h"
 #include "leshtl/vector.h"
 
 #include <chrono>
@@ -100,7 +101,7 @@ struct run_outcome {
 
 class child_run {
 public:
-	using clock = std::chrono::steady_clock;
+	using clock = tl::steady_clock;
 
 	child_run() = default;
 	~child_run();

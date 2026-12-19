@@ -36,7 +36,7 @@
 // most scripts make, never allocate at all.
 //
 // A frame holds fewer than 2^31 bytes and the stack fewer than 2^31 offsets;
-// past that a push throws std::bad_alloc, as an allocation failure does.
+// past that a push is `tl::out_of_memory()`, as an allocation failure is.
 //
 // ONE THREAD (ADR-0011). Nothing here is atomic.
 
@@ -217,7 +217,7 @@ private:
 	[[nodiscard]] std::size_t measure(std::size_t n, Source& source, const char* lo,
 	                                  const char* hi, bool* aliases) {
 		if (n >= UINT32_MAX / 2 - _offsets_size)
-			throw std::bad_alloc{};
+			tl::out_of_memory();
 		reserve_offsets(_offsets_size + n + 1);
 		std::uint32_t* const off = _offsets + _offsets_size;
 		std::size_t total = 0;
@@ -226,7 +226,7 @@ private:
 			off[i] = static_cast<std::uint32_t>(total);
 			total += arg.size() + 1;
 			if (total > UINT32_MAX / 2)
-				throw std::bad_alloc{};
+				tl::out_of_memory();
 			if (aliases != nullptr && arg.data() >= lo && arg.data() < hi)
 				*aliases = true;
 		}
@@ -266,7 +266,7 @@ private:
 	std::uint32_t next_block(std::size_t total) {
 		const std::uint32_t b = _block + 1;
 		if (b >= kMaxBlocks)
-			throw std::bad_alloc{};
+			tl::out_of_memory();
 		if (_blocks[b].data != nullptr && _blocks[b].capacity >= total)
 			return b;
 		tl::free(_blocks[b].data);
@@ -280,7 +280,7 @@ private:
 			capacity = UINT32_MAX;
 		char* const data = static_cast<char*>(tl::alloc(capacity));
 		if (data == nullptr)
-			throw std::bad_alloc{};
+			tl::out_of_memory();
 		_blocks[b] = {data, capacity};
 		return b;
 	}
@@ -320,13 +320,13 @@ private:
 		if (data == inline_data) {
 			T* const fresh = static_cast<T*>(tl::alloc(capacity * sizeof(T)));
 			if (fresh == nullptr)
-				throw std::bad_alloc{};
+				tl::out_of_memory();
 			std::memcpy(fresh, data, size * sizeof(T));
 			return fresh;
 		}
 		T* const fresh = static_cast<T*>(tl::realloc(data, capacity * sizeof(T)));
 		if (fresh == nullptr)
-			throw std::bad_alloc{};
+			tl::out_of_memory();
 		return fresh;
 	}
 

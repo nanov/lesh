@@ -1,4 +1,5 @@
 #include "leshnici/prompt/git_head.h"
+#include "leshtl/clock.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 #include "substrate/fork_guard.h"
@@ -68,7 +69,7 @@ public:
 	}
 
 private:
-	using clock = std::chrono::steady_clock;
+	using clock = tl::steady_clock;
 	clock::time_point _deadline;
 };
 

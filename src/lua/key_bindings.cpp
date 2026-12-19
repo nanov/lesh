@@ -1,4 +1,5 @@
 #include "lua/key_bindings.h"
+#include "leshtl/clock.h"
 #include "leshtl/nul_terminated.h"
 #include "leshtl/small_string.h"
 
@@ -342,13 +343,13 @@ std::int32_t key_bindings::register_action(lua_State* L, std::string_view name, 
 	if (replaced != nullptr && registered_record("." + key) == replaced)
 		replaced = nullptr;
 	action_record* recycled = nullptr;
-	for (const std::unique_ptr<action_record>& each : _actions)
+	for (const tl::unique<action_record>& each : _actions)
 		if (each->retired && each->live == 0) {
 			recycled = each.get();
 			break;
 		}
 	action_record& record = recycled != nullptr ? *recycled
-	                                            : *_actions.emplace_back(std::make_unique<action_record>());
+	                                            : *_actions.emplace_back(tl::make_unique<action_record>());
 	record.owner = this;
 	record.retired = false;
 	record.name = key;
@@ -441,10 +442,10 @@ bool key_bindings::ensure_resume() {
 }
 
 key_bindings::slot& key_bindings::idle_slot() {
-	for (const std::unique_ptr<slot>& each : _slots)
+	for (const tl::unique<slot>& each : _slots)
 		if (each->at == slot::phase::idle)
 			return *each;
-	auto made = std::make_unique<slot>();
+	auto made = tl::make_unique<slot>();
 	made->index = static_cast<std::uint32_t>(_slots.size());
 	slot& s = *made;
 	_slots.push_back(std::move(made));
@@ -501,7 +502,7 @@ std::int32_t key_bindings::resume_action(lesh_editor* editor, const lesh_invocat
 	(void)how;
 	key_bindings& self = *static_cast<key_bindings*>(self_);
 	slot* next = nullptr;
-	for (const std::unique_ptr<slot>& each : self._slots)
+	for (const tl::unique<slot>& each : self._slots)
 		if (each->at == slot::phase::ready && (next == nullptr || each->order < next->order))
 			next = each.get();
 	if (next == nullptr)
@@ -522,9 +523,9 @@ std::int32_t key_bindings::drive(slot& s, lesh_editor* editor, int nargs) {
 	s.editor = editor;
 	s.filled = false;
 	s.at = slot::phase::running;
-	const auto started = std::chrono::steady_clock::now();
+	const auto started = tl::steady_clock::now();
 	const int status = lua_resume(s.thread, nargs);
-	time_slice(*s.origin, std::chrono::steady_clock::now() - started);
+	time_slice(*s.origin, tl::steady_clock::now() - started);
 	s.editor = nullptr;
 
 	if (status == LUA_YIELD && s.at == slot::phase::requested) {
@@ -601,7 +602,7 @@ void key_bindings::launch(std::uint32_t index, lesh_editor* editor, int nargs) {
 }
 
 key_bindings::slot* key_bindings::running_slot(lua_State* L) const noexcept {
-	for (const std::unique_ptr<slot>& each : _slots)
+	for (const tl::unique<slot>& each : _slots)
 		if (each->thread == L && each->at == slot::phase::running)
 			return each.get();
 	return nullptr;
@@ -647,13 +648,13 @@ void key_bindings::async(lua_State* L, int fn_index) {
 		line = ar.currentline;
 	}
 	task_origin* origin = nullptr;
-	for (const std::unique_ptr<task_origin>& each : _async_origins)
+	for (const tl::unique<task_origin>& each : _async_origins)
 		if (each->line == static_cast<std::uint32_t>(line) && each->file == file) {
 			origin = each.get();
 			break;
 		}
 	if (origin == nullptr) {
-		origin = _async_origins.emplace_back(std::make_unique<task_origin>()).get();
+		origin = _async_origins.emplace_back(tl::make_unique<task_origin>()).get();
 		origin->file = file;
 		origin->line = static_cast<std::uint32_t>(line);
 		origin->label = "lesh.async";
@@ -694,7 +695,7 @@ std::optional<key_bindings::clock::time_point> key_bindings::next_due() const no
 	if (_dormant == 0)
 		return std::nullopt;
 	std::optional<clock::time_point> soonest;
-	for (const std::unique_ptr<slot>& each : _slots) {
+	for (const tl::unique<slot>& each : _slots) {
 		const bool timed = each->at == slot::phase::sleeping
 		                   || (each->at == slot::phase::joining && each->has_due);
 		if (timed && (!soonest || each->due < *soonest))
@@ -712,7 +713,7 @@ std::size_t key_bindings::wake(clock::time_point now) {
 	if (_dormant == 0)
 		return 0;
 	std::size_t woken = 0;
-	for (const std::unique_ptr<slot>& each : _slots) {
+	for (const tl::unique<slot>& each : _slots) {
 		slot& s = *each;
 		bool over = false;
 		if (s.at == slot::phase::sleeping)
@@ -781,7 +782,7 @@ bool key_bindings::suspend(lua_State* L, run_spec*& spec) {
 bool key_bindings::take_request(std::uint32_t& index, const run_spec*& spec,
                                 std::uint64_t generation) {
 	slot* oldest = nullptr;
-	for (const std::unique_ptr<slot>& each : _slots)
+	for (const tl::unique<slot>& each : _slots)
 		if (each->at == slot::phase::requested && (oldest == nullptr || each->order < oldest->order))
 			oldest = each.get();
 	if (oldest == nullptr)

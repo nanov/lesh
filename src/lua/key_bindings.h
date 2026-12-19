@@ -43,13 +43,14 @@
 // were detached (`jobs::end_scope`).
 
 #include "lua/run.h"
+#include "leshtl/clock.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include "leshtl/heap.h"
 #include <optional>
 #include <string_view>
 
@@ -83,6 +84,7 @@ inline constexpr std::string_view kResumeAction = "lua_resume";
 class binding_host {
 public:
 	virtual ~binding_host() = default;
+	LESH_TL_CLASS_HEAP
 	// Whether the terminal reported the kitty keyboard protocol.
 	[[nodiscard]] virtual bool kitty_keyboard() const noexcept = 0;
 	// A binding suspended: a request is waiting in `take_request`. Called from
@@ -106,7 +108,7 @@ struct task_origin {
 
 class key_bindings {
 public:
-	using clock = std::chrono::steady_clock;
+	using clock = tl::steady_clock;
 
 	key_bindings(lua_State* L, ::lesh::runtime::shell_state& shell, lesh_registry* registry) noexcept;
 	~key_bindings();
@@ -270,10 +272,10 @@ private:
 	::lesh::runtime::shell_state& _shell;
 	lesh_registry* _registry;
 	binding_host* _host = nullptr;
-	tl::vector<std::unique_ptr<action_record>> _actions;
-	tl::vector<std::unique_ptr<slot>> _slots;
+	tl::vector<tl::unique<action_record>> _actions;
+	tl::vector<tl::unique<slot>> _slots;
 	// `lesh.async`'s origins, one per call site, found by file and line.
-	tl::vector<std::unique_ptr<task_origin>> _async_origins;
+	tl::vector<tl::unique<task_origin>> _async_origins;
 	jobs* _jobs = nullptr;
 	reactors* _reactors = nullptr;
 	std::uint64_t _next_serial = 0;

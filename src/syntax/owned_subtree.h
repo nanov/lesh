@@ -76,7 +76,7 @@ public:
 	// Deletes this object when the last reference goes.
 	void release() noexcept {
 		if (--_refs == 0)
-			delete this;
+			tl::destroy(this);
 	}
 	[[nodiscard]] bool shared() const noexcept { return _refs > 1; }
 

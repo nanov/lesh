@@ -122,7 +122,7 @@ struct log_appender::impl {
 	int error = 0;
 };
 
-log_appender::log_appender() : _impl(std::make_unique<impl>()) {}
+log_appender::log_appender() : _impl(tl::make_unique<impl>()) {}
 log_appender::~log_appender() = default;
 log_appender::log_appender(log_appender&&) noexcept = default;
 log_appender& log_appender::operator=(log_appender&&) noexcept = default;

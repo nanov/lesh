@@ -1,4 +1,5 @@
 #include "leshtl/argument_stack.h"
+#include "leshtl/clock.h"
 #include "leshtl/decimal.h"
 #include "leshtl/nul_terminated.h"
 #include "leshtl/function.h"
@@ -17,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -49,6 +51,90 @@ TEST(LeshtlHeap, AllocReallocFreeRoundTrip) {
 	EXPECT_EQ(std::memcmp(grown, "0123456789abcdef", 16), 0);
 	lesh::tl::free(grown);
 	lesh::tl::free(nullptr);
+}
+
+// tl::make and tl::destroy, and the owner over them (#350 stage 6d): the
+// destructor runs once, and LSan sees the block if it is not handed back.
+struct counted {
+	explicit counted(int& live) : live(live) { ++live; }
+	~counted() { --live; }
+	int& live;
+	std::string text = long_text(1);
+};
+
+TEST(LeshtlHeap, MakeAndDestroyRunTheConstructorAndDestructorOnce) {
+	int live = 0;
+	counted* const one = lesh::tl::make<counted>(live);
+	EXPECT_EQ(live, 1);
+	EXPECT_EQ(one->text, long_text(1));
+	lesh::tl::destroy(one);
+	EXPECT_EQ(live, 0);
+	lesh::tl::destroy(static_cast<counted*>(nullptr));
+}
+
+TEST(LeshtlHeap, UniqueOwnsMovesAndResets) {
+	int live = 0;
+	{
+		lesh::tl::unique<counted> a = lesh::tl::make_unique<counted>(live);
+		EXPECT_TRUE(a);
+		lesh::tl::unique<counted> b = std::move(a);
+		EXPECT_FALSE(a);
+		EXPECT_EQ(a, nullptr);
+		EXPECT_EQ(live, 1);
+		b.reset(lesh::tl::make<counted>(live));
+		EXPECT_EQ(live, 1) << "the old object went when the new one came";
+		lesh::tl::unique<counted> c;
+		c = std::move(b);
+		EXPECT_EQ(live, 1);
+		counted* const raw = c.release();
+		EXPECT_FALSE(c);
+		lesh::tl::destroy(raw);
+		EXPECT_EQ(live, 0);
+		c = lesh::tl::make_unique<counted>(live);
+	}
+	EXPECT_EQ(live, 0) << "the owner destroyed what it held";
+}
+
+// A polymorphic root naming LESH_TL_CLASS_HEAP: a derived object is destroyed
+// through the root, and `new`/`delete` of it (as a test might write) go to the
+// same heap as tl::make/tl::destroy.
+struct heap_root {
+	virtual ~heap_root() = default;
+	LESH_TL_CLASS_HEAP
+	virtual int which() const = 0;
+};
+
+struct heap_leaf final : heap_root {
+	explicit heap_leaf(int& live) : live(live) { ++live; }
+	~heap_leaf() override { --live; }
+	int which() const override { return 7; }
+	int& live;
+	std::string text = long_text(2);
+};
+
+TEST(LeshtlHeap, AClassHeapRootIsDestroyedThroughTheRoot) {
+	int live = 0;
+	{
+		lesh::tl::unique<heap_root> owned{lesh::tl::make<heap_leaf>(live)};
+		EXPECT_EQ(owned->which(), 7);
+		EXPECT_EQ(live, 1);
+	}
+	EXPECT_EQ(live, 0);
+	heap_root* const plain = new heap_leaf(live);
+	EXPECT_EQ(live, 1);
+	delete plain;
+	EXPECT_EQ(live, 0);
+}
+
+// lesh's clock and libc++'s read the same source, so a deadline one side takes
+// is a deadline the other understands (the tests hand lesh std::chrono's).
+TEST(LeshtlClock, AgreesWithTheLibraryClock) {
+	const auto before = std::chrono::steady_clock::now();
+	const auto ours = lesh::tl::steady_clock::now();
+	const auto after = std::chrono::steady_clock::now();
+	EXPECT_LE(before, ours);
+	EXPECT_LE(ours, after);
+	EXPECT_LT(after - before, std::chrono::milliseconds{50});
 }
 
 // `lesh --version` names both heaps, so a bug report says which ran. Debug

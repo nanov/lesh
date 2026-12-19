@@ -170,7 +170,7 @@ leshper_binding_console::record_for_function(std::string_view function) {
 	}
 
 	bound_function& added =
-		*_functions.emplace_back(std::make_unique<bound_function>(bound_function{function, action}));
+		*_functions.emplace_back(tl::make_unique<bound_function>(bound_function{function, action}));
 	if (lesh_action_register(&_context->actions(), added.action.c_str(),
 	                         &leshper_binding_console::run_bound, &added)
 	    != LESH_OK) {

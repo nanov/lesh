@@ -1,4 +1,5 @@
 #include "lua/reactors.h"
+#include "leshtl/clock.h"
 #include "leshtl/small_string.h"
 
 #include "leshper/abi.h"
@@ -134,7 +135,7 @@ void guard_hook(lua_State* L, lua_Debug*) {
 	if (r == nullptr)
 		return;
 	if (!r->expired) {
-		const auto now = std::chrono::steady_clock::now();
+		const auto now = tl::steady_clock::now();
 		if (!r->timed) {
 			r->deadline = now + kSliceBudget;
 			r->timed = true;
@@ -442,7 +443,7 @@ std::uint32_t reactors::literal(lua_State* L, int at, lesh_registry* registry) {
 }
 
 bool reactors::owns(const lua_State* L) const noexcept {
-	for (const std::unique_ptr<record>& each : _records)
+	for (const tl::unique<record>& each : _records)
 		if (each->thread == L)
 			return true;
 	return false;
@@ -459,7 +460,7 @@ int reactors::add(lua_State* L) {
 		return 2;
 	}
 	record* found = nullptr;
-	for (const std::unique_ptr<record>& each : _records)
+	for (const tl::unique<record>& each : _records)
 		if (each->name == std::string_view{name, n})
 			found = each.get();
 	// A RELOAD (#277): the name replaces, as always, and the undo puts back
@@ -468,7 +469,7 @@ int reactors::add(lua_State* L) {
 	if (j != nullptr)
 		remember_reactor(*j, _tasks.registry(), std::string_view{name, n});
 	if (found == nullptr) {
-		found = _records.emplace_back(std::make_unique<record>()).get();
+		found = _records.emplace_back(tl::make_unique<record>()).get();
 		found->owner = this;
 		found->name.assign(name, n);
 		found->thread = lua_newthread(L);

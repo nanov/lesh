@@ -142,7 +142,7 @@ private:
 		}
 		char* const block = static_cast<char*>(tl::alloc(count));
 		if (block == nullptr)
-			std::abort();   // out of memory is fatal: lesh builds without exceptions
+			tl::out_of_memory();
 		return block;
 	}
 	static constexpr void release(char* block, size_type count) noexcept {

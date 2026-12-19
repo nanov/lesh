@@ -41,7 +41,7 @@
 #include "leshtl/vector.h"
 
 #include <cstdint>
-#include <memory>
+#include "leshtl/heap.h"
 #include <string_view>
 
 namespace lesh::ui {
@@ -130,7 +130,7 @@ private:
 	const history_source* _history = nullptr;
 	// The held walk and what it has yielded so far, index 0 = newest. The views
 	// point into the cursor's snapshot, so they die with it.
-	std::unique_ptr<history_cursor> _walk;
+	tl::unique<history_cursor> _walk;
 	tl::vector<std::string_view> _walked;
 
 	history_picker _picker;

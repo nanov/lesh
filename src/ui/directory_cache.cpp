@@ -214,7 +214,7 @@ void directory_cache::retarget_path(std::string_view path) {
 			return one->directory == element;
 		});
 		if (!seen) {
-			auto one = std::make_unique<path_element>();
+			auto one = tl::make_unique<path_element>();
 			one->directory.assign(element);
 			one->listing._epoch = &_epoch;
 			_path.push_back(std::move(one));
@@ -441,7 +441,7 @@ const directory_listing* directory_cache::listing(std::string_view directory) {
 		drop_listings();
 	if (!open_watch(_listing_watch))
 		return read_uncached(directory);
-	auto slot = std::make_unique<listing_slot>();
+	auto slot = tl::make_unique<listing_slot>();
 	slot->directory.assign(directory);
 	slot->relative = relative;
 	slot->listing._epoch = &_epoch;

@@ -64,9 +64,9 @@ struct lazy::spec {
 	// The config load that registered it (#277), 0 outside one.
 	std::uint32_t load = 0;
 	phase at = phase::waiting;
-	tl::vector<std::unique_ptr<key_trigger>> keys;
-	tl::vector<std::unique_ptr<command_trigger>> commands;
-	tl::vector<std::unique_ptr<event_trigger>> events;
+	tl::vector<tl::unique<key_trigger>> keys;
+	tl::vector<tl::unique<command_trigger>> commands;
+	tl::vector<tl::unique<event_trigger>> events;
 };
 
 namespace {
@@ -174,11 +174,11 @@ lazy::~lazy() {
 	// A placeholder action stays registered, as every Lua action does; the
 	// session tears the editor down before it dispatches again.
 	lesh_shell* const shell = shell_handle(_owner);
-	for (const std::unique_ptr<spec>& s : _specs) {
-		for (const std::unique_ptr<command_trigger>& c : s->commands)
+	for (const tl::unique<spec>& s : _specs) {
+		for (const tl::unique<command_trigger>& c : s->commands)
 			if (c->registered && still_ours(shell, c->name, c.get()))
 				(void)lesh_builtin_unregister(shell, c->name.data(), c->name.size());
-		for (const std::unique_ptr<event_trigger>& e : s->events)
+		for (const tl::unique<event_trigger>& e : s->events)
 			if (e->subscribed)
 				(void)lesh_hook_remove(shell, e->id);
 	}
@@ -186,7 +186,7 @@ lazy::~lazy() {
 
 std::size_t lazy::loaded() const noexcept {
 	std::size_t n = 0;
-	for (const std::unique_ptr<spec>& s : _specs)
+	for (const tl::unique<spec>& s : _specs)
 		if (s->at == spec::phase::loaded || s->at == spec::phase::failed)
 			++n;
 	return n;
@@ -208,12 +208,12 @@ int lazy::add(lua_State* L) {
 	// placeholders already wait for it. Either way the reload leaves it be.
 	journal* const j = _tasks.reload_journal();
 	if (j != nullptr)
-		for (const std::unique_ptr<spec>& older : _specs)
+		for (const tl::unique<spec>& older : _specs)
 			if (older->load != j->generation()
 			    && std::string_view{older->module} == std::string_view{module, module_len})
 				return 0;
 
-	auto made = std::make_unique<spec>();
+	auto made = tl::make_unique<spec>();
 	spec& s = *made;
 	s.self = this;
 	s.load = j != nullptr ? j->generation() : _tasks.config_load();
@@ -243,7 +243,7 @@ int lazy::add(lua_State* L) {
 		lua_rawgeti(L, 3, i);
 		size_t n = 0;
 		const char* const name = lua_tolstring(L, -1, &n);
-		auto c = std::make_unique<command_trigger>();
+		auto c = tl::make_unique<command_trigger>();
 		c->owner = &s;
 		c->name.assign(name, n);
 		if (j != nullptr)
@@ -272,7 +272,7 @@ int lazy::add(lua_State* L) {
 		const auto map = static_cast<std::uint32_t>(lua_tointeger(L, -2));
 		const auto n = static_cast<int>(lua_tointeger(L, -1));
 		lua_pop(L, 2);
-		auto k = std::make_unique<key_trigger>();
+		auto k = tl::make_unique<key_trigger>();
 		k->owner = &s;
 		k->map = map;
 		for (int j = 0; j < n; ++j) {
@@ -305,7 +305,7 @@ int lazy::add(lua_State* L) {
 		lua_rawgeti(L, 4, i);
 		const auto event = static_cast<std::uint32_t>(lua_tointeger(L, -1));
 		lua_pop(L, 1);
-		auto e = std::make_unique<event_trigger>();
+		auto e = tl::make_unique<event_trigger>();
 		e->owner = &s;
 		if (lesh_hook_add(shell, event, &on_event, e.get(), &e->id) == LESH_OK) {
 			e->subscribed = true;
@@ -348,11 +348,11 @@ void lazy::load(spec& s) {
 		lua_settop(L, base);
 		j->undo([this, at = &s, was_loaded] {
 			at->at = spec::phase::waiting;
-			for (const std::unique_ptr<key_trigger>& k : at->keys) {
+			for (const tl::unique<key_trigger>& k : at->keys) {
 				k->bound = true;
 				k->restored = false;
 			}
-			for (const std::unique_ptr<command_trigger>& c : at->commands)
+			for (const tl::unique<command_trigger>& c : at->commands)
 				c->registered = true;
 			if (was_loaded || _lane == nullptr)
 				return;
@@ -365,7 +365,7 @@ void lazy::load(spec& s) {
 	// The events go first, whichever trigger fired: a module loads once. In
 	// a reload, only once it commits; until then a waiting spec is all a
 	// subscription checks, and a rollback keeps them.
-	for (const std::unique_ptr<event_trigger>& e : s.events) {
+	for (const tl::unique<event_trigger>& e : s.events) {
 		if (!e->subscribed)
 			continue;
 		const auto unsubscribe = [shell, at = e.get()] {
@@ -407,10 +407,10 @@ void lazy::load(spec& s) {
 	// What `settle` is about to write, journalled first: the placeholders
 	// it unbinds and unregisters come back on a rollback.
 	if (j != nullptr) {
-		for (const std::unique_ptr<key_trigger>& k : s.keys)
+		for (const tl::unique<key_trigger>& k : s.keys)
 			if (k->bound)
 				remember_key(*j, registry, k->map, k->codes.data(), k->codes.size());
-		for (const std::unique_ptr<command_trigger>& c : s.commands)
+		for (const tl::unique<command_trigger>& c : s.commands)
 			if (c->registered)
 				remember_builtin(*j, shell, c->name);
 	}
@@ -419,7 +419,7 @@ void lazy::load(spec& s) {
 
 void lazy::settle(spec& s) {
 	lesh_registry* const registry = _tasks.registry();
-	for (const std::unique_ptr<key_trigger>& k : s.keys) {
+	for (const tl::unique<key_trigger>& k : s.keys) {
 		if (!k->bound || registry == nullptr)
 			continue;
 		k->bound = false;
@@ -431,7 +431,7 @@ void lazy::settle(spec& s) {
 		}
 	}
 	lesh_shell* const shell = shell_handle(_owner);
-	for (const std::unique_ptr<command_trigger>& c : s.commands) {
+	for (const tl::unique<command_trigger>& c : s.commands) {
 		if (!c->registered)
 			continue;
 		c->registered = false;

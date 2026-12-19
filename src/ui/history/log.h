@@ -50,7 +50,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <memory>
+#include "leshtl/heap.h"
 #include <span>
 
 #include "leshtl/function_ref.h"
@@ -133,7 +133,7 @@ public:
 
 private:
 	struct impl;
-	std::unique_ptr<impl> _impl;
+	tl::unique<impl> _impl;
 };
 
 // What a walk over a log found. Counters, for a caller that wants to say

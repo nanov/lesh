@@ -1,4 +1,5 @@
 #include "fiber/scheduler.h"
+#include "leshtl/clock.h"
 
 #include "minicoro.h"
 #include "substrate/assert.h"
@@ -220,7 +221,9 @@ fiber& scheduler::spawn(entry_fn fn, void* userdata, const char* name, std::uint
 	LESH_ASSERT(fn != nullptr);
 	LESH_ASSERT(group < group_count && "up to 8 groups: the park set is one byte");
 
-	auto born = std::unique_ptr<fiber>(new fiber(*this, fn, userdata, name, group));
+	// Placement over `tl::alloc`: the constructor is the scheduler's alone.
+	auto born = tl::unique<fiber>(
+	    ::new (tl::alloc_or_die(sizeof(fiber))) fiber(*this, fn, userdata, name, group));
 
 	// The per-spawn override, or the scheduler's default when it is 0. Rounded to
 	// a page and given its guard by `install_guarded_allocator` either way.
@@ -269,7 +272,7 @@ void scheduler::run_one_slice(fiber& f) {
 	++f._slices;
 
 #ifndef NDEBUG
-	const auto started = std::chrono::steady_clock::now();
+	const auto started = tl::steady_clock::now();
 #endif
 
 #if LESH_FIBER_ASAN
@@ -291,7 +294,7 @@ void scheduler::run_one_slice(fiber& f) {
 	// terminal that has stopped answering. Compiled out under NDEBUG entirely -
 	// no clock read, no branch, no member touched - because the cost rule that
 	// governs the logger governs this too.
-	const auto elapsed = std::chrono::steady_clock::now() - started;
+	const auto elapsed = tl::steady_clock::now() - started;
 	if (elapsed > _options.watchdog_budget) [[unlikely]] {
 		++_overruns;
 		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();

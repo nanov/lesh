@@ -382,19 +382,19 @@ lua_State* runtime::state() {
 	lua_rawseti(L, -2, 2);
 	lua_pop(L, 2);
 
-	_bindings = std::make_unique<key_bindings>(L, _state, _registry);
+	_bindings = tl::make_unique<key_bindings>(L, _state, _registry);
 	_bindings->set_host(_host);
-	_callbacks = std::make_unique<callbacks>(L, lesh::runtime::abi_handle(_state));
+	_callbacks = tl::make_unique<callbacks>(L, lesh::runtime::abi_handle(_state));
 	_callbacks->set_prompt(_prompt, _registry);
-	_timers = std::make_unique<timers>(L, *_bindings);
-	_jobs = std::make_unique<jobs>(L, _state, *_bindings);
+	_timers = tl::make_unique<timers>(L, *_bindings);
+	_jobs = tl::make_unique<jobs>(L, _state, *_bindings);
 	_bindings->set_jobs(_jobs.get());
-	_reactors = std::make_unique<reactors>(*_bindings);
+	_reactors = tl::make_unique<reactors>(*_bindings);
 	_bindings->set_reactors(_reactors.get());
 	_callbacks->set_jobs(_jobs.get());
 	_callbacks->set_tasks(_bindings.get());
 	_bindings->set_check(_check);
-	_lazy = std::make_unique<lazy>(L, *this, *_bindings, *_callbacks);
+	_lazy = tl::make_unique<lazy>(L, *this, *_bindings, *_callbacks);
 	install_lesh_global(L, *this);
 	_L = L;
 	return _L;

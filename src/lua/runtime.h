@@ -37,7 +37,7 @@
 #include "leshtl/small_string.h"
 
 #include <cstdint>
-#include <memory>
+#include "leshtl/heap.h"
 #include <string_view>
 
 struct lua_State;
@@ -162,12 +162,12 @@ private:
 	lesh_registry* _registry = nullptr;
 	binding_host* _host = nullptr;
 	const prompt_abi* _prompt = nullptr;
-	std::unique_ptr<key_bindings> _bindings;
-	std::unique_ptr<callbacks> _callbacks;
-	std::unique_ptr<timers> _timers;
-	std::unique_ptr<jobs> _jobs;
-	std::unique_ptr<reactors> _reactors;
-	std::unique_ptr<lazy> _lazy;
+	tl::unique<key_bindings> _bindings;
+	tl::unique<callbacks> _callbacks;
+	tl::unique<timers> _timers;
+	tl::unique<jobs> _jobs;
+	tl::unique<reactors> _reactors;
+	tl::unique<lazy> _lazy;
 	check_counts* _check = nullptr;
 	std::uint32_t _generation = 0;
 	tl::small_string _last_error;

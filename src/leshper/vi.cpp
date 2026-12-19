@@ -20,6 +20,7 @@
 
 #include "leshper/abi.h"
 #include "substrate/numeric.h"
+#include "leshtl/heap.h"
 #include "leshtl/small_string.h"
 
 #include <cstddef>
@@ -1094,9 +1095,9 @@ constexpr entry actions[] = {
 
 namespace lesh::leshper {
 
-vi_context* vi_context_create() { return new vi_context; }
+vi_context* vi_context_create() { return tl::make<vi_context>(); }
 
-void vi_context_destroy(vi_context* self) noexcept { delete self; }
+void vi_context_destroy(vi_context* self) noexcept { tl::destroy(self); }
 
 std::size_t register_vi_actions(::lesh_registry& reg, vi_context& self) {
 	std::size_t registered = 0;

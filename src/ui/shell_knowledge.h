@@ -41,6 +41,7 @@
 // (#168 Phase B).
 
 #include "leshtl/small_string.h"
+#include "leshtl/heap.h"
 #include "leshtl/vector.h"
 
 #include <cstdint>
@@ -172,6 +173,7 @@ class shell_knowledge {
 public:
 	shell_knowledge() = default;
 	virtual ~shell_knowledge() = default;
+	LESH_TL_CLASS_HEAP
 
 	shell_knowledge(const shell_knowledge&) = delete;
 	shell_knowledge& operator=(const shell_knowledge&) = delete;
