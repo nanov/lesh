@@ -27,12 +27,12 @@
 // is; the argument is written there.
 
 #include "leshper/decoration.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <string_view>
-#include <vector>
 
 namespace lesh::leshper {
 
@@ -48,7 +48,7 @@ namespace lesh::leshper {
 // static_asserts that 0 is still LESH_PROPOSAL_AUTOSUGGESTION.
 struct proposal {
 	std::uint32_t kind = 0;
-	std::string bytes;
+	tl::small_string bytes;
 
 	friend bool operator==(const proposal&, const proposal&) noexcept = default;
 };
@@ -74,8 +74,8 @@ class applied_proposals {
 public:
 	// One reactor's last word.
 	struct layer {
-		std::string reactor;
-		std::vector<proposal> items;
+		tl::small_string reactor;
+		tl::vector<proposal> items;
 
 		friend bool operator==(const layer&, const layer&) noexcept = default;
 	};
@@ -87,7 +87,7 @@ public:
 	// of it would hand the pool back a vector with no capacity, defeating the
 	// pooling on the very path it was built for. The layer's old items go back
 	// out in their place.
-	void apply(std::string_view reactor, std::vector<proposal>& items);
+	void apply(std::string_view reactor, tl::vector<proposal>& items);
 
 	// #133's dismissal, BOTH HALVES. Every layer carrying a proposal of `kind`
 	// goes, and each one takes its decoration layer with it - the drawn half of a
@@ -111,7 +111,7 @@ public:
 	[[nodiscard]] bool empty() const noexcept;
 
 	// The record: what each reactor last offered, in application order.
-	[[nodiscard]] const std::vector<layer>& layers() const noexcept { return _layers; }
+	[[nodiscard]] const tl::vector<layer>& layers() const noexcept { return _layers; }
 
 	// The `index`-th proposal of `kind` in emission order across the layers, or
 	// null. THE ONE WALK: `lesh_proposal_read` is this plus a copy-out, so the
@@ -122,7 +122,7 @@ public:
 		= default;
 
 private:
-	std::vector<layer> _layers;
+	tl::vector<layer> _layers;
 };
 
 } // namespace lesh::leshper

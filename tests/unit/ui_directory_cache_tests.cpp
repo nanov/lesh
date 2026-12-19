@@ -15,6 +15,8 @@
 #include "temp_path.h"
 #include "ui_fakes.h"
 
+#include "leshtl_print.h"
+
 #include <gtest/gtest.h>
 
 #include <cstdio>

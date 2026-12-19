@@ -1,9 +1,10 @@
 #pragma once
 
 #include "leshper/surface.h"
+#include "leshtl/small_string.h"
 
 #include <cstdint>
-#include <string>
+#include <type_traits>
 
 namespace lesh::leshper {
 
@@ -121,8 +122,9 @@ public:
 	// Empty when nothing changed, cursor included. Surfaces of different sizes
 	// fall back to a full repaint: what a resize does to CONTENT is F-38's, and
 	// diffing two grids of different shapes would be inventing half an answer.
-	[[nodiscard]] std::string update(const surface& previous, const surface& desired) const;
-	void update_into(const surface& previous, const surface& desired, std::string& out) const;
+	[[nodiscard]] tl::small_string update(const surface& previous, const surface& desired) const;
+	void update_into(const surface& previous, const surface& desired,
+	                 tl::small_string& out) const;
 
 	// Every row, unconditionally. The repaint half of F-37's "full repaint only
 	// on resize or explicit request".
@@ -131,8 +133,8 @@ public:
 	// cursor is already at the surface's origin, which is true of a prompt the
 	// shell has just started drawing and false of every later repaint. It emits
 	// no ESC[J, because there is nothing below it that is ours to erase.
-	[[nodiscard]] std::string paint(const surface& desired) const;
-	void paint_into(const surface& desired, std::string& out) const;
+	[[nodiscard]] tl::small_string paint(const surface& desired) const;
+	void paint_into(const surface& desired, tl::small_string& out) const;
 
 	// The repaint that REPLACES a frame instead of appending one (#185, F-38).
 	//
@@ -161,9 +163,42 @@ public:
 	// knows the frame on screen is at least as tall as `desired` - it passes
 	// `desired.rows()` and is byte-for-byte the old behaviour.
 	void paint_from(const cursor_placement& start, std::uint16_t frame_rows,
-	                const surface& desired, std::string& out) const;
+	                const surface& desired, tl::small_string& out) const;
 	void paint_from(const cursor_placement& start, const surface& desired,
-	                std::string& out) const;
+	                tl::small_string& out) const;
+
+	// The `_into` forms onto any other string with `append(const char*, size_t)`
+	// - a test's. Through a `tl::small_string` first, then appended, so these
+	// cost a copy the loop's own path does not.
+	template <typename Into>
+		requires(!std::is_same_v<Into, tl::small_string>)
+	void update_into(const surface& previous, const surface& desired, Into& out) const {
+		tl::small_string bytes;
+		update_into(previous, desired, bytes);
+		out.append(bytes.data(), bytes.size());
+	}
+	template <typename Into>
+		requires(!std::is_same_v<Into, tl::small_string>)
+	void paint_into(const surface& desired, Into& out) const {
+		tl::small_string bytes;
+		paint_into(desired, bytes);
+		out.append(bytes.data(), bytes.size());
+	}
+	template <typename Into>
+		requires(!std::is_same_v<Into, tl::small_string>)
+	void paint_from(const cursor_placement& start, std::uint16_t frame_rows,
+	                const surface& desired, Into& out) const {
+		tl::small_string bytes;
+		paint_from(start, frame_rows, desired, bytes);
+		out.append(bytes.data(), bytes.size());
+	}
+	template <typename Into>
+		requires(!std::is_same_v<Into, tl::small_string>)
+	void paint_from(const cursor_placement& start, const surface& desired, Into& out) const {
+		tl::small_string bytes;
+		paint_from(start, desired, bytes);
+		out.append(bytes.data(), bytes.size());
+	}
 
 private:
 	// The `_into` forms are the primitives and the returning forms wrap them:
@@ -177,7 +212,7 @@ private:
 	// is read only when `from` is non-null (#231): it is that frame's height,
 	// the emitter's bound on which rows ESC[B may be trusted to reach.
 	void emit(const surface* previous, const cursor_placement* from,
-	          std::uint16_t frame_rows, const surface& desired, std::string& out) const;
+	          std::uint16_t frame_rows, const surface& desired, tl::small_string& out) const;
 
 	const cluster_pool* _pool;
 	terminal_capabilities _caps;

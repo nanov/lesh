@@ -754,6 +754,59 @@ TEST_F(AllocationTest, ATypedCharacterCostsTheEditorNoHeap) {
 	EXPECT_EQ(mallocs_during([&] { accept(); }), 0u) << "the accept reached the heap";
 }
 
+TEST_F(AllocationTest, EditingALineOnAWarmEditorCostsNoHeap) {
+	// #350 stage 6b. `ATypedCharacterCostsTheEditorNoHeap` covers the insert;
+	// this covers the rest of what a hand does to a line: delete back a
+	// character and a word, kill to either end, yank it back, undo, move to the
+	// start. Each of those writes the buffer, the undo arena or the kill store,
+	// and all three are leshtl containers that keep their capacity, so after a
+	// few lines of the same shape the next one costs nothing.
+	using namespace lesh::leshper;
+	log::shutdown();
+
+	state s;
+	const std::string line = "git log --oneline --graph --decorate --all | head -40";
+	const key_modifiers ctrl{.ctrl = true};
+	const auto press = [&](char32_t c, key_modifiers with = {}) {
+		(void)step(s, key_event::of(c, with));
+	};
+	const auto edit_line = [&] {
+		for (const char c : line)
+			press(static_cast<char32_t>(c));
+		for (int i = 0; i < 3; ++i)
+			press(U'w', ctrl);                              // delete_backward_word
+		press(U'y', ctrl);                                  // yank
+		for (int i = 0; i < 5; ++i)
+			(void)step(s, key_event::of(named_key::backspace));
+		press(U'_', ctrl);                                  // undo
+		press(U'_', ctrl);
+		for (int i = 0; i < 4; ++i)
+			(void)step(s, key_event::of(named_key::left));
+		press(U'k', ctrl);                                  // kill_line
+		press(U'a', ctrl);                                  // beginning_of_line
+		press(U'y', ctrl);
+		press(U'u', ctrl);                                  // unix_line_discard
+		press(U'u', ctrl);
+	};
+	// What `accept_current_line` does to the editor.
+	const auto accept = [&] {
+		apply_edit(s, position{}, s.buffer.end_position(), "");
+		s.undo.reset();
+	};
+
+	std::string edited;
+	for (int i = 0; i < 4; ++i) {
+		edit_line();
+		edited = std::string{s.buffer.text()};
+		accept();
+	}
+	ASSERT_NE(edited, line) << "the edits below would be measuring nothing";
+
+	const size_t counted = mallocs_during([&] { edit_line(); });
+	EXPECT_EQ(counted, 0u) << "editing a line on a warm editor reached the heap";
+	EXPECT_EQ(std::string{s.buffer.text()}, edited) << "the measured round edited differently";
+}
+
 TEST_F(AllocationTest, DecodingKittyKeysAndTerminalReportsCostsNoHeap) {
 	// #278: the `CSI ... u` grammar is parsed into fixed-size fields and the
 	// query's answers are one bit each, so a warm decoder - its held-prefix
@@ -1173,8 +1226,8 @@ TEST_F(AllocationTest, ARepaintThatChangesTheFrameAllocatesNothingOnceWarm) {
 		{"autosuggestion",
 		 [](leshper::state& s) {
 			 set_buffer(s, "git com");
-			 std::vector<leshper::decoration_span> spans{leshper::decoration_span{0, 3, 1}};
-			 std::vector<leshper::virtual_text> texts{
+			 lesh::tl::vector<leshper::decoration_span> spans{leshper::decoration_span{0, 3, 1}};
+			 lesh::tl::vector<leshper::virtual_text> texts{
 				 leshper::virtual_text{7, "mit -m \"a message\"", 1}};
 			 s.marks.apply("autosuggester", spans, texts);
 		 },
@@ -1354,12 +1407,12 @@ TEST_F(AllocationTest, AThemeOverrideHeldConstantCostsTheRepaintNothing) {
 	s.buffer.replace(s.buffer.begin_position(), s.buffer.begin_position(),
 	                 std::string("one two three"));
 	s.cursor = s.buffer.end_position();
-	std::vector<leshper::decoration_span> spans{
+	lesh::tl::vector<leshper::decoration_span> spans{
 		leshper::decoration_span{0, 3, keyword},
 		leshper::decoration_span{4, 7, comment},
 		leshper::decoration_span{8, 13, untouched},
 	};
-	std::vector<leshper::virtual_text> texts;
+	lesh::tl::vector<leshper::virtual_text> texts;
 	s.marks.apply("test", spans, texts);
 	s.gen.bump();
 
@@ -1392,12 +1445,12 @@ TEST_F(AllocationTest, PaintingDecorationsAddsNothingToWhatALayoutAlreadyCosts) 
 	// container.
 	leshper::cluster_pool pool;
 
-	std::vector<leshper::decoration_span> spans;
+	lesh::tl::vector<leshper::decoration_span> spans;
 	for (std::size_t word = 0; word < 12; ++word)
 		spans.push_back(leshper::decoration_span{word * 3, word * 3 + 2, 1});
 	// One nested pair as well, so the normal form is doing real work.
 	spans.push_back(leshper::decoration_span{4, 20, 1});
-	std::vector<leshper::virtual_text> texts{leshper::virtual_text{38, " --colour", 1}};
+	lesh::tl::vector<leshper::virtual_text> texts{leshper::virtual_text{38, " --colour", 1}};
 	leshper::decorations marks;
 	marks.apply("highlighter", spans, texts);
 
@@ -1444,7 +1497,7 @@ TEST_F(AllocationTest, AWarmOverlayRoundCostsNoHeap) {
 	registry reg;
 	ASSERT_EQ(ui::register_lesh_logo(reg), 1u);
 	const auto entry = reg.reactors.find(std::string_view{"lesh_logo"});
-	ASSERT_NE(entry, reg.reactors.end());
+	ASSERT_NE(entry, nullptr);
 
 	state s;
 	apply_edit(s, position{}, position{}, "lesh");
@@ -1454,9 +1507,9 @@ TEST_F(AllocationTest, AWarmOverlayRoundCostsNoHeap) {
 	const std::atomic<bool> superseded{false};
 	const auto round = [&] {
 		ui::take_snapshot(snapshot, s, LESH_EVENT_BUFFER_CHANGED);
-		ui::run_reactor_here("lesh_logo", entry->second.fn, entry->second.userdata, snapshot,
+		ui::run_reactor_here("lesh_logo", entry->fn, entry->userdata, snapshot,
 		                     superseded, batch);
-		batch.priority = entry->second.priority;
+		batch.priority = entry->priority;
 		(void)apply_batch(s, batch);
 		return visible_overlay(s) != nullptr;
 	};
@@ -2247,7 +2300,7 @@ TEST_F(AllocationTest, AWarmLuaReactorEmitCostsNoHeapAtAll) {
 	                    "git log --oneline --graph --decorate --all | head -40");
 	leshper::registry& reg = leshper::context_of(e.s).actions();
 	const auto found = reg.reactors.find("warm");
-	ASSERT_NE(found, reg.reactors.end());
+	ASSERT_NE(found, nullptr);
 
 	ui::request_snapshot snapshot;
 	leshper::reactor_batch batch;
@@ -2255,7 +2308,7 @@ TEST_F(AllocationTest, AWarmLuaReactorEmitCostsNoHeapAtAll) {
 	const auto round = [&] {
 		ui::take_snapshot(snapshot, e.s, LESH_EVENT_BUFFER_CHANGED);
 		snapshot.host = nullptr;
-		ui::run_reactor_here("warm", found->second.fn, found->second.userdata, snapshot, superseded,
+		ui::run_reactor_here("warm", found->fn, found->userdata, snapshot, superseded,
 		                     batch);
 	};
 	for (int i = 0; i < 4; ++i)
@@ -2295,7 +2348,7 @@ TEST_F(AllocationTest, AWarmLuaReactorEmitWithAStylesValueCostsNoHeapAtAll) {
 	                    "git log --oneline --graph --decorate --all | head -40");
 	leshper::registry& reg = leshper::context_of(e.s).actions();
 	const auto found = reg.reactors.find("warm_pen");
-	ASSERT_NE(found, reg.reactors.end());
+	ASSERT_NE(found, nullptr);
 
 	ui::request_snapshot snapshot;
 	leshper::reactor_batch batch;
@@ -2303,7 +2356,7 @@ TEST_F(AllocationTest, AWarmLuaReactorEmitWithAStylesValueCostsNoHeapAtAll) {
 	const auto round = [&] {
 		ui::take_snapshot(snapshot, e.s, LESH_EVENT_BUFFER_CHANGED);
 		snapshot.host = nullptr;
-		ui::run_reactor_here("warm_pen", found->second.fn, found->second.userdata, snapshot, superseded,
+		ui::run_reactor_here("warm_pen", found->fn, found->userdata, snapshot, superseded,
 		                     batch);
 	};
 	for (int i = 0; i < 4; ++i)

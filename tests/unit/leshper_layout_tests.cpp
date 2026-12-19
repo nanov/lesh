@@ -1386,8 +1386,8 @@ namespace {
 state with_applied_overlay(std::string_view text, std::uint64_t priority = 1) {
 	state s;
 	apply_edit(s, position{}, position{}, "lesh");
-	std::vector<decoration_span> spans;
-	std::vector<virtual_text> texts;
+	lesh::tl::vector<decoration_span> spans;
+	lesh::tl::vector<virtual_text> texts;
 	overlay_decoration box{0, std::string{text}, 0, s.gen.value(), s.cursor.byte_offset()};
 	s.marks.apply("logo", spans, texts, box, priority);
 	return s;
@@ -1423,8 +1423,8 @@ TEST(LeshperLayoutOverlay, ADismissalLastsForTheGenerationItWasMadeAt) {
 	s.marks.dismiss_overlay(s.gen.value());
 	EXPECT_EQ(visible_overlay(s), nullptr);
 	// A reactor answering again at the same generation does not bring it back.
-	std::vector<decoration_span> spans;
-	std::vector<virtual_text> texts;
+	lesh::tl::vector<decoration_span> spans;
+	lesh::tl::vector<virtual_text> texts;
 	overlay_decoration again{0, "hi", 0, s.gen.value(), s.cursor.byte_offset()};
 	s.marks.apply("logo", spans, texts, again, 1);
 	EXPECT_EQ(visible_overlay(s), nullptr);

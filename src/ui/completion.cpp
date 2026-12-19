@@ -237,7 +237,10 @@ bool needs_quoting(std::string_view text) noexcept {
 	return text.find_first_of(kAlwaysSpecial) != std::string_view::npos;
 }
 
-void quote_into(std::string_view text, std::string& into) {
+namespace {
+
+template <typename Into>
+void quote_onto(std::string_view text, Into& into) {
 	for (std::size_t at = 0; at < text.size(); ++at) {
 		const char c = text[at];
 		const bool special = kAlwaysSpecial.find(c) != std::string_view::npos
@@ -247,6 +250,13 @@ void quote_into(std::string_view text, std::string& into) {
 		into.push_back(c);
 	}
 }
+
+} // namespace
+
+void quote_into(std::string_view text, std::string& into) { quote_onto(text, into); }
+
+// A candidate's own text is leshper's string (#350 stage 6b).
+void quote_into(std::string_view text, tl::small_string& into) { quote_onto(text, into); }
 
 void unquote_into(std::string_view text, std::string& into) {
 	// WHAT THE USER TYPED, READ BACK AS A NAME. Only what a half-typed word can

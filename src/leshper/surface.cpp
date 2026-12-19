@@ -1,6 +1,10 @@
 #include "leshper/surface.h"
 
 #include "substrate/assert.h"
+#include "leshtl/small_string.h"
+
+#include <algorithm>
+#include <array>
 
 namespace lesh::leshper {
 
@@ -35,9 +39,16 @@ cluster_pool::cluster_pool() {
 	// interning would hand out. A blank cell is then a constant rather than a
 	// lookup, and an ASCII glyph costs an index rather than a hash, which is
 	// what a shell prompt is made of.
+	static constexpr auto ascii = [] {
+		std::array<char, 128> bytes{};
+		for (unsigned byte = 0; byte < 128; ++byte)
+			bytes[byte] = static_cast<char>(byte);
+		return bytes;
+	}();
+	_clusters.reserve(129);
 	_clusters.emplace_back();  // id 0: the continuation marker, no bytes
 	for (unsigned byte = 0; byte < 128; ++byte)
-		_clusters.emplace_back(1, static_cast<char>(byte));
+		_clusters.emplace_back(&ascii[byte], 1);
 
 	// The seeded entries are reachable by arithmetic and deliberately absent
 	// from the map: `intern` answers every one of them without hashing.
@@ -51,14 +62,13 @@ grapheme_ref cluster_pool::intern(std::string_view cluster) {
 	if (cluster.size() == 1 && static_cast<unsigned char>(cluster[0]) < 0x80)
 		return grapheme_ref::of_ascii(cluster[0]);
 
-	if (const auto found = _by_bytes.find(cluster); found != _by_bytes.end())
-		return grapheme_ref::from_id(found->second);
-
 	const auto id = static_cast<std::uint32_t>(_clusters.size());
-	_clusters.emplace_back(cluster);
-	// Keyed on the stored copy, never on the caller's view: the caller's bytes
+	const auto [found, added] = _by_bytes.try_emplace(cluster, id);
+	if (!added)
+		return grapheme_ref::from_id(*found);
+	// The table's copy of the bytes, never the caller's view: the caller's bytes
 	// are usually a slice of a buffer that is about to be edited.
-	_by_bytes.emplace(std::string_view{_clusters.back()}, id);
+	_clusters.push_back(tl::name_table<std::uint32_t>::name_of(found));
 	return grapheme_ref::from_id(id);
 }
 
@@ -78,7 +88,20 @@ surface::surface(std::uint16_t columns, std::uint16_t rows) { resize(columns, ro
 void surface::resize(std::uint16_t columns, std::uint16_t rows) {
 	_columns = columns;
 	_rows = rows;
-	_cells.assign(static_cast<std::size_t>(columns) * rows, blank_cell);
+	// Every layout sizes its surface to zero and then to the frame, so this
+	// runs on thousands of cells per render. `blank_cell` is a value-initialised
+	// cell, so the cells `resize` adds are blank already and only the ones kept
+	// are overwritten: one write per cell, as `std::vector::assign` made.
+	static_assert(blank_cell == cell{});
+	const std::size_t count = static_cast<std::size_t>(columns) * rows;
+	if (count > _cells.capacity())
+		_cells.reserve(count > 2 * _cells.capacity() ? count : 2 * _cells.capacity());
+	if (count < _cells.size())
+		_cells.truncate(count);
+	std::fill(_cells.begin(), _cells.end(), blank_cell);
+	_cells.resize(count);
+	if (rows != 0 && _hard_rows.capacity() < hard_rows_reserved)
+		_hard_rows.reserve(hard_rows_reserved);
 	_hard_rows.assign(rows, true);
 }
 
@@ -156,7 +179,7 @@ std::uint16_t surface::write(cluster_pool& pool, std::uint16_t row, std::uint16_
 		if (width <= 0) {
 			if (have_base) {
 				cell& base = at(row, base_column);
-				std::string joined{pool.cluster_of(base.glyph)};
+				tl::small_string joined{pool.cluster_of(base.glyph)};
 				joined.append(cluster);
 				base.glyph = pool.intern(joined);
 			}

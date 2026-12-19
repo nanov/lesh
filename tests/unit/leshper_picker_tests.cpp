@@ -141,7 +141,7 @@ state attached(vector_host& door, std::string_view text = {}) {
 
 std::string selected_text(const state& s) {
 	const std::size_t row = s.picker.selected_row();
-	return row < s.picker.row_count ? s.picker.rows[row].text : std::string{"<none>"};
+	return row < s.picker.row_count ? std::string{s.picker.rows[row].text} : std::string{"<none>"};
 }
 
 std::string_view top_layer(const state& s) { return s.keymaps.layers.back(); }

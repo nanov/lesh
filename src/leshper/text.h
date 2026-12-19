@@ -1,7 +1,8 @@
 #pragma once
 
+#include "leshtl/small_string.h"
+
 #include <cstddef>
-#include <string>
 #include <string_view>
 
 namespace lesh::leshper {
@@ -51,16 +52,12 @@ private:
 // The text being edited (spec §1), and the only thing that knows how positions
 // map onto bytes.
 //
-// Storage is std::string, and that is a decision rather than a default. #100's
-// rule is "unused is thrown, used must answer our needs", with leshper's
-// containers decided from MEASURED requirements rather than preemptively: a
-// hand-rolled byte vector would be a replacement chosen before anything was
-// measured. std::string already gives N-2 what it asks for - amortized growth,
-// and a small-string optimisation that keeps a short command line off the heap
-// entirely. What this class buys is that the decision is revisitable in one
-// file: no caller sees a std::string, so replacing it is an edit here and
-// nowhere else. The measurement that would justify replacing it belongs with
-// the N-1 latency gate, which does not exist yet.
+// Storage is `tl::small_string` (#350 stage 6b), which is what std::string was
+// here and for the same two reasons: amortized growth, and room in the object
+// that keeps a short command line off the heap entirely. Its `replace` edits in
+// place and allocates only when a line outgrows every line before it, so typing
+// and deleting on a warm editor never reach the heap. No caller sees the type;
+// replacing it again is an edit here and nowhere else.
 //
 // UTF-8 bytes throughout. Nothing here validates them: malformed input degrades
 // gracefully (N-4) by being carried as bytes, and stepping over it is #88's.
@@ -86,7 +83,7 @@ public:
 		const size_t end = clamp(to.byte_offset());
 		if (end <= begin)
 			return {};
-		return std::string_view{_bytes}.substr(begin, end - begin);
+		return _bytes.substr(begin, end - begin);
 	}
 
 	// The next and previous positions, one UTF-8 SCALAR VALUE at a time, by
@@ -156,7 +153,7 @@ private:
 		return offset < _bytes.size() ? offset : _bytes.size();
 	}
 
-	std::string _bytes;
+	tl::small_string _bytes;
 };
 
 } // namespace lesh::leshper

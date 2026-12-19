@@ -417,7 +417,7 @@ TEST(UiHistorySearch, TheProviderEmitsMatchesAsProposalsNewestFirst) {
 
 	state s = buffer_of("git ", 4);
 	loop_harness loop(reg);
-	const std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	const lesh::tl::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 
 	ASSERT_EQ(batches.size(), 1u);
 	EXPECT_EQ(batches[0].status, LESH_OK);
@@ -441,7 +441,7 @@ TEST(UiHistorySearch, TheQueryIsTheSnapshotsTypedPrefix) {
 
 	loop_harness loop(reg);
 	state early = buffer_of("git commit --amend", 4);
-	std::vector<reactor_batch> batches = loop.react(early, LESH_EVENT_BUFFER_CHANGED);
+	lesh::tl::vector<reactor_batch> batches = loop.react(early, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(batches.size(), 1u);
 	EXPECT_EQ(batches[0].proposals.size(), 2u);
 
@@ -464,7 +464,7 @@ TEST(UiHistorySearch, TheProviderCarriesTheModeAndTheProposalKind) {
 
 	state s = buffer_of("git", 3);
 	loop_harness loop(reg);
-	const std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	const lesh::tl::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 
 	ASSERT_EQ(batches.size(), 1u);
 	ASSERT_EQ(batches[0].proposals.size(), 1u);
@@ -492,7 +492,7 @@ TEST(UiHistorySearch, ThePollNoticesMidWalkAndTheAnswerIsDroppedAnyway) {
 	                                history_search_compute, &provider), LESH_OK);
 
 	state s = buffer_of("git", 3);
-	const std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	const lesh::tl::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 
 	ASSERT_EQ(batches.size(), 1u);
 	// Streaming: the matches up to the poll were already emitted when the
@@ -515,7 +515,7 @@ TEST(UiHistorySearch, AStaleBatchIsNotApplied) {
 
 	state s = buffer_of("git", 3);
 	loop_harness loop(reg);
-	std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	lesh::tl::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(batches.size(), 1u);
 
 	// The user typed while the worker was walking the history.
@@ -542,7 +542,7 @@ TEST(UiHistorySearch, AProviderWiredUpWithoutASourceSaysSoRatherThanGuessing) {
 
 	state s = buffer_of("git", 3);
 	loop_harness loop(reg);
-	const std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	const lesh::tl::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(batches.size(), 1u);
 	EXPECT_EQ(batches[0].status, LESH_ERR_INVAL);
 	EXPECT_TRUE(batches[0].proposals.empty());
@@ -560,7 +560,7 @@ TEST(UiHistorySearch, ANullHistoryProducesNothingAndIsNotAnError) {
 
 	state s = buffer_of("anything", 8);
 	loop_harness loop(reg);
-	const std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	const lesh::tl::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(batches.size(), 1u);
 	EXPECT_EQ(batches[0].status, LESH_OK);
 	EXPECT_TRUE(batches[0].proposals.empty());
@@ -581,7 +581,7 @@ TEST(UiHistorySearch, AMultiLineMatchCrossesTheAbiUnflattened) {
 
 	state s = buffer_of("for", 3);
 	loop_harness loop(reg);
-	const std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	const lesh::tl::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(batches.size(), 1u);
 	ASSERT_EQ(batches[0].proposals.size(), 1u);
 	EXPECT_EQ(batches[0].proposals[0].bytes, loop_entry);

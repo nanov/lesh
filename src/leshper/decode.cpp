@@ -1,15 +1,15 @@
 #include "leshper/decode.h"
 
 #include "substrate/numeric.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstddef>
 #include <optional>
-#include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 namespace lesh::leshper {
 namespace {
@@ -133,12 +133,12 @@ scalar_scan scan_scalar(std::string_view rest) noexcept {
 }
 
 // Emits one key from the front of `rest`, or answers zero for "still arriving".
-size_t emit_text(std::string_view rest, key_modifiers modifiers, std::vector<event>& out) {
+size_t emit_text(std::string_view rest, key_modifiers modifiers, event_sink out) {
 	const scalar_scan scan = scan_scalar(rest);
 	if (scan.incomplete)
 		return 0;
 	const char32_t codepoint = scan.malformed ? replacement_character : scan.codepoint;
-	out.push_back(key_event::of(codepoint, modifiers));
+	out(key_event::of(codepoint, modifiers));
 	return scan.length;
 }
 
@@ -469,7 +469,7 @@ std::optional<key_event> kitty_key_event(const kitty_key& key) noexcept {
 
 } // namespace
 
-std::string well_formed(std::string text) {
+tl::small_string well_formed(tl::small_string text) {
 	// The overwhelmingly common answer is "it already is", and that path must not
 	// copy: a 100 KiB paste of ordinary text has an N-1 budget of 50 ms and no
 	// reason to spend any of it rebuilding itself byte by byte.
@@ -483,9 +483,9 @@ std::string well_formed(std::string text) {
 	if (at == text.size())
 		return text;
 
-	std::string clean;
+	tl::small_string clean;
 	clean.reserve(text.size());
-	clean.append(text, 0, at);
+	clean.append(text.substr(0, at));
 
 	std::string_view rest = std::string_view{text}.substr(at);
 	while (!rest.empty()) {
@@ -506,13 +506,13 @@ std::string well_formed(std::string text) {
 	return clean;
 }
 
-void input_decoder::feed(std::string_view bytes, input_instant now, std::vector<event>& out) {
+void input_decoder::feed_to(std::string_view bytes, input_instant now, event_sink out) {
 	_held.append(bytes);
 	drain(out);
 	arm(now);
 }
 
-void input_decoder::expire(input_instant now, std::vector<event>& out) {
+void input_decoder::expire_to(input_instant now, event_sink out) {
 	if (!_deadline || now < *_deadline)
 		return;
 	_deadline.reset();
@@ -525,7 +525,7 @@ void input_decoder::expire(input_instant now, std::vector<event>& out) {
 	// time - goes back through the ordinary path as literal input. That is what
 	// every editor with an escape timeout does, and the alternative (dropping the
 	// tail) loses keystrokes.
-	out.push_back(key_event::of(escape_codepoint));
+	out(key_event::of(escape_codepoint));
 	_held.erase(0, 1);
 	drain(out);
 	arm(now);
@@ -552,7 +552,7 @@ void input_decoder::arm(input_instant now) noexcept {
 		_deadline = now + _escape_timeout;
 }
 
-void input_decoder::drain(std::vector<event>& out) {
+void input_decoder::drain(event_sink out) {
 	size_t at = 0;
 	while (at < _held.size()) {
 		const std::string_view rest = std::string_view{_held}.substr(at);
@@ -564,7 +564,7 @@ void input_decoder::drain(std::vector<event>& out) {
 	_held.erase(0, at);
 }
 
-size_t input_decoder::consume_one(std::string_view rest, std::vector<event>& out) {
+size_t input_decoder::consume_one(std::string_view rest, event_sink out) {
 	if (byte_at(rest, 0) == static_cast<unsigned char>(escape_byte))
 		return consume_escape(rest, out);
 	// Everything else, control characters included, is text. C0 controls arrive
@@ -573,7 +573,7 @@ size_t input_decoder::consume_one(std::string_view rest, std::vector<event>& out
 	return emit_text(rest, key_modifiers{}, out);
 }
 
-size_t input_decoder::consume_escape(std::string_view rest, std::vector<event>& out) {
+size_t input_decoder::consume_escape(std::string_view rest, event_sink out) {
 	if (rest.size() < 2)
 		return 0; // F-5's ambiguity: the timeout decides, in expire()
 
@@ -586,7 +586,7 @@ size_t input_decoder::consume_escape(std::string_view rest, std::vector<event>& 
 		// ESC ESC. The first is a key press in its own right and the second
 		// begins whatever follows it; resolving that here rather than waiting is
 		// what lets Escape repeat when it is held down.
-		out.push_back(key_event::of(escape_codepoint));
+		out(key_event::of(escape_codepoint));
 		return 1;
 	}
 
@@ -597,7 +597,7 @@ size_t input_decoder::consume_escape(std::string_view rest, std::vector<event>& 
 	return taken == 0 ? 0 : taken + 1;
 }
 
-size_t input_decoder::consume_csi(std::string_view rest, std::vector<event>& out) {
+size_t input_decoder::consume_csi(std::string_view rest, event_sink out) {
 	size_t at = 2; // past the ESC and the '['
 	while (at < rest.size() && byte_at(rest, at) >= 0x30 && byte_at(rest, at) <= 0x3F)
 		++at;
@@ -629,7 +629,7 @@ size_t input_decoder::consume_csi(std::string_view rest, std::vector<event>& out
 		// protocol - and nothing below can disturb a legacy sequence.
 		if (const std::optional<key_event> key =
 		        kitty_key_event(parse_kitty_key(rest.substr(2, parameters_end - 2))))
-			out.push_back(*key);
+			out(*key);
 		return consumed;
 	}
 
@@ -642,7 +642,7 @@ size_t input_decoder::consume_csi(std::string_view rest, std::vector<event>& out
 		if (parameters.first == paste_end_parameter)
 			return consumed; // a close with no open: there is nothing to end
 		if (const std::optional<named_key> key = key_for_tilde(parameters.first))
-			out.push_back(key_event::of(*key, modifiers_from(parameters.second)));
+			out(key_event::of(*key, modifiers_from(parameters.second)));
 		return consumed;
 	}
 
@@ -652,7 +652,7 @@ size_t input_decoder::consume_csi(std::string_view rest, std::vector<event>& out
 		// first parameter that is neither absent nor 1 is a sequence the floor
 		// does not speak, and guessing at it would type garbage into the line.
 		if (!parameters.has_first || parameters.first == 1)
-			out.push_back(key_event::of(*key, modifiers_from(parameters.second)));
+			out(key_event::of(*key, modifiers_from(parameters.second)));
 		return consumed;
 	}
 
@@ -672,18 +672,18 @@ void input_decoder::note_report(std::string_view rest, unsigned char final_byte)
 		_reports |= terminal_report::primary_attributes;
 }
 
-size_t input_decoder::consume_ss3(std::string_view rest, std::vector<event>& out) {
+size_t input_decoder::consume_ss3(std::string_view rest, event_sink out) {
 	if (rest.size() < 3)
 		return 0;
 	const unsigned char final_byte = byte_at(rest, 2);
 	if (final_byte < 0x40 || final_byte > 0x7E)
 		return 2; // aborted, by the same rule CSI uses
 	if (const std::optional<named_key> key = key_for_final(final_byte))
-		out.push_back(key_event::of(*key));
+		out(key_event::of(*key));
 	return 3;
 }
 
-size_t input_decoder::consume_paste(std::string_view rest, std::vector<event>& out) {
+size_t input_decoder::consume_paste(std::string_view rest, event_sink out) {
 	const size_t marker = rest.find(paste_end_marker);
 	if (marker != std::string_view::npos) {
 		_paste.append(rest.substr(0, marker));
@@ -692,9 +692,9 @@ size_t input_decoder::consume_paste(std::string_view rest, std::vector<event>& o
 		// ONE event for the whole payload (F-6). Moved rather than copied, so a
 		// large paste is not held a second time and the buffer is not retained
 		// after delivery (ADR-0007).
-		std::string text = std::move(_paste);
+		tl::small_string text = std::move(_paste);
 		_paste.clear();
-		out.push_back(paste_event{well_formed(std::move(text))});
+		out(paste_event{well_formed(std::move(text))});
 		return marker + paste_end_marker.size();
 	}
 

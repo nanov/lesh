@@ -1,14 +1,14 @@
 #pragma once
 
 #include "leshper/event.h"
+#include "leshtl/small_string.h"
+#include "leshtl/function_ref.h"
 
 #include <chrono>
 #include <cstddef>
 #include <optional>
-#include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 namespace lesh::leshper {
 
@@ -149,6 +149,10 @@ inline constexpr unsigned primary_attributes = 1u << 1;
 // ALLOCATION (ADR-0007): two std::strings, both members, both freed by the
 // destructor. The paste buffer is moved out into the event rather than copied,
 // so a 100 KiB paste is not retained after it is delivered.
+// Where a decoded event goes (#350 stage 6b): a borrowed callable, so the
+// decoder fills whatever list its caller keeps without naming its type.
+using event_sink = tl::function_ref<void(event&&)>;
+
 class input_decoder {
 public:
 	explicit input_decoder(
@@ -162,7 +166,14 @@ public:
 	//
 	// `now` is when these bytes arrived, and is used for one thing: anchoring the
 	// deadline of an ESC prefix that is left held.
-	void feed(std::string_view bytes, input_instant now, std::vector<event>& out);
+	void feed_to(std::string_view bytes, input_instant now, event_sink out);
+
+	// The same, appending to any list with `push_back(event&&)`: the loop's, or
+	// a test's.
+	template <typename Out>
+	void feed(std::string_view bytes, input_instant now, Out& out) {
+		feed_to(bytes, now, [&out](event&& one) { out.push_back(std::move(one)); });
+	}
 
 	// Nothing more arrived by `now`. If an ESC prefix has been waiting past its
 	// deadline, this is where it resolves: the ESC was the Escape key, and what
@@ -171,7 +182,12 @@ public:
 	// Takes `now` and checks rather than trusting the caller, so an early wake -
 	// poll(2) returning on a signal, a replay stepping time coarsely - does not
 	// resolve a sequence that was still legitimately in flight.
-	void expire(input_instant now, std::vector<event>& out);
+	void expire_to(input_instant now, event_sink out);
+
+	template <typename Out>
+	void expire(input_instant now, Out& out) {
+		expire_to(now, [&out](event&& one) { out.push_back(std::move(one)); });
+	}
 
 	// When expire() must be called if no more bytes arrive; nullopt when nothing
 	// is waiting on time.
@@ -195,16 +211,16 @@ public:
 	void reset() noexcept;
 
 private:
-	void drain(std::vector<event>& out);
+	void drain(event_sink out);
 	void arm(input_instant now) noexcept;
 
 	// Each answers how many bytes of `rest` it consumed, and zero for "I need
 	// more" - which is the one signal the whole incremental design rests on.
-	size_t consume_one(std::string_view rest, std::vector<event>& out);
-	size_t consume_escape(std::string_view rest, std::vector<event>& out);
-	size_t consume_csi(std::string_view rest, std::vector<event>& out);
-	size_t consume_ss3(std::string_view rest, std::vector<event>& out);
-	size_t consume_paste(std::string_view rest, std::vector<event>& out);
+	size_t consume_one(std::string_view rest, event_sink out);
+	size_t consume_escape(std::string_view rest, event_sink out);
+	size_t consume_csi(std::string_view rest, event_sink out);
+	size_t consume_ss3(std::string_view rest, event_sink out);
+	size_t consume_paste(std::string_view rest, event_sink out);
 	void note_report(std::string_view rest, unsigned char final_byte) noexcept;
 
 	std::chrono::milliseconds _escape_timeout;
@@ -212,11 +228,11 @@ private:
 
 	// The prefix that did not complete an event. Short by construction: at most
 	// one partial UTF-8 scalar or one partial escape sequence.
-	std::string _held;
+	tl::small_string _held;
 
 	// The paste being accumulated (F-6). Grows to the size of the paste and is
 	// moved out when the closing marker arrives.
-	std::string _paste;
+	tl::small_string _paste;
 	bool _pasting = false;
 
 	// `terminal_report` bits not yet collected. Not cleared by `reset`: a report
@@ -244,6 +260,6 @@ private:
 // stray 0x80 does not degrade gracefully, it puts the cursor in the wrong
 // column and leaves it there. Two bytes on screen instead of one is a
 // degradation the user can see and undo, which is what N-4 asks for.
-[[nodiscard]] std::string well_formed(std::string text);
+[[nodiscard]] tl::small_string well_formed(tl::small_string text);
 
 } // namespace lesh::leshper

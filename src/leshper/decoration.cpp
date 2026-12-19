@@ -1,5 +1,7 @@
 #include "leshper/decoration.h"
 
+#include "leshtl/vector.h"
+
 #include <utility>
 
 namespace lesh::leshper {
@@ -9,8 +11,8 @@ namespace lesh::leshper {
 // struct had to leave this file's anonymous namespace for the header. Nothing
 // outside `rebuild` constructs one.
 
-void decorations::apply(std::string_view reactor, std::vector<decoration_span>& spans,
-                        std::vector<virtual_text>& texts) {
+void decorations::apply(std::string_view reactor, tl::vector<decoration_span>& spans,
+                        tl::vector<virtual_text>& texts) {
 	for (layer& held : _layers) {
 		if (held.reactor == reactor) {
 			held.spans.swap(spans);
@@ -26,8 +28,8 @@ void decorations::apply(std::string_view reactor, std::vector<decoration_span>& 
 	rebuild();
 }
 
-bool decorations::apply(std::string_view reactor, std::vector<decoration_span>& spans,
-                        std::vector<virtual_text>& texts, overlay_decoration& overlay,
+bool decorations::apply(std::string_view reactor, tl::vector<decoration_span>& spans,
+                        tl::vector<virtual_text>& texts, overlay_decoration& overlay,
                         std::uint64_t priority) {
 	layer* held = nullptr;
 	for (layer& one : _layers) {
@@ -76,9 +78,9 @@ void decorations::pick_overlay() noexcept {
 }
 
 bool decorations::forget(std::string_view reactor) {
-	for (auto it = _layers.begin(); it != _layers.end(); ++it) {
-		if (it->reactor == reactor) {
-			_layers.erase(it);
+	for (std::size_t at = 0; at < _layers.size(); ++at) {
+		if (_layers[at].reactor == reactor) {
+			_layers.erase(_layers.begin() + at);
 			rebuild();
 			pick_overlay();
 			return true;

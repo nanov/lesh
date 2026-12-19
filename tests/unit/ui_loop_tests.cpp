@@ -1510,8 +1510,8 @@ private:
 		s.buffer.replace(s.buffer.begin_position(), s.buffer.begin_position(),
 		                 std::string("word"));
 		s.cursor = s.buffer.end_position();
-		std::vector<decoration_span> spans{decoration_span{0, 4, _id}};
-		std::vector<virtual_text> texts;
+		lesh::tl::vector<decoration_span> spans{decoration_span{0, 4, _id}};
+		lesh::tl::vector<virtual_text> texts;
 		s.marks.apply("test", spans, texts);
 		s.gen.bump();
 	}
@@ -1739,8 +1739,8 @@ TEST(UiLoopTheme, ALoopWithNoKnowledgeAttachedPaintsTheDefaultsAndAsksNothing) {
 	s.buffer.replace(s.buffer.begin_position(), s.buffer.begin_position(),
 	                 std::string("word"));
 	s.cursor = s.buffer.end_position();
-	std::vector<decoration_span> spans{decoration_span{0, 4, id}};
-	std::vector<virtual_text> texts;
+	lesh::tl::vector<decoration_span> spans{decoration_span{0, 4, id}};
+	lesh::tl::vector<virtual_text> texts;
 	s.marks.apply("test", spans, texts);
 	s.gen.bump();
 

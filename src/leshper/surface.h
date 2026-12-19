@@ -1,15 +1,13 @@
 #pragma once
 
 #include "substrate/grapheme.h"
+#include "leshtl/name_table.h"
+#include "leshtl/vector.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
-#include <string>
 #include <string_view>
 #include <type_traits>
-#include <unordered_map>
-#include <vector>
 
 namespace lesh::leshper {
 
@@ -196,12 +194,10 @@ class cluster_pool {
 public:
 	cluster_pool();
 
-	// Copying would leave the map's keys pointing at the original's bytes.
-	// Moving is fine: a deque's elements do not move with the deque.
+	// Neither copied nor moved: a ref's bytes are a view into the table, and
+	// the table's names are where they are for the pool's lifetime.
 	cluster_pool(const cluster_pool&) = delete;
 	cluster_pool& operator=(const cluster_pool&) = delete;
-	cluster_pool(cluster_pool&&) = default;
-	cluster_pool& operator=(cluster_pool&&) = default;
 
 	// The id for `cluster`, interning it if this is the first sighting. Empty
 	// input is the continuation marker. ASCII single bytes never touch the map.
@@ -214,13 +210,13 @@ public:
 	[[nodiscard]] std::size_t size() const noexcept { return _clusters.size(); }
 
 private:
-	// A deque and not a vector, and that is load-bearing. The map below is
-	// keyed by a view of the stored bytes, and for a cluster short enough to
-	// live in a std::string's small-string buffer those bytes ARE the element -
-	// so a vector's reallocation would move them and leave every key in the map
-	// dangling. A deque never moves an element that is already in it.
-	std::deque<std::string> _clusters;
-	std::unordered_map<std::string_view, std::uint32_t> _by_bytes;
+	// Id to bytes. The seeded ids view a static table of the ASCII bytes; every
+	// other id views the name `_by_bytes` filed it under, which a `name_table`
+	// never moves (#350 stage 6b: this was a deque of strings beside an
+	// unordered_map keyed by views of them). So growing this vector moves views,
+	// never the bytes they point at.
+	tl::vector<std::string_view> _clusters;
+	tl::name_table<std::uint32_t> _by_bytes;
 };
 
 // ---------------------------------------------------------------------------
@@ -358,12 +354,16 @@ private:
 	std::uint16_t _columns = 0;
 	std::uint16_t _rows = 0;
 	cursor_placement _cursor;
-	std::vector<cell> _cells;
-	// One bit per row, and a `vector<bool>` for once on purpose: a terminal's
-	// height is tens of rows, so the whole thing is a word or two beside a
-	// `_cells` that is already thousands of cells. It is sized by `resize`,
-	// which is the only place either container allocates.
-	std::vector<bool> _hard_rows;
+	tl::vector<cell> _cells;
+	// One flag per row. A byte each since #350 stage 6b (it was a
+	// `std::vector<bool>`): a terminal's height is tens of rows, so the whole
+	// thing is a few dozen bytes beside a `_cells` that is already thousands of
+	// cells. It is sized by `resize`, which is the only place either container
+	// allocates, and it starts with room for `hard_rows_reserved` rows - what the
+	// bit vector's first word held - so a frame that moves between one row and
+	// a few does not reallocate.
+	static constexpr std::size_t hard_rows_reserved = 64;
+	tl::vector<bool> _hard_rows;
 };
 
 } // namespace lesh::leshper

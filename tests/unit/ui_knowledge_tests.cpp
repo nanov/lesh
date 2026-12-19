@@ -112,7 +112,7 @@ struct verb_fixture {
 		asked.ask = std::move(names);
 		lesh::leshper::state s;
 		s.gen.bump();
-		const std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+		const lesh::tl::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 		EXPECT_EQ(batches.size(), 1u);
 		return asked.kinds;
 	}

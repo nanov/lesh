@@ -1742,7 +1742,7 @@ void event_loop::refresh_dispatch_table() {
 		each->userdata = nullptr;
 		each->superseded.store(true, std::memory_order_relaxed);
 		const bool painted = _state.marks.forget(each->name);
-		std::vector<leshper::proposal> none;
+		tl::vector<leshper::proposal> none;
 		_state.proposals.apply(each->name, none);
 		if (painted)
 			_needs_render = true;
@@ -2205,7 +2205,8 @@ void event_loop::render() {
 // erased by the next frame, and a shell that printed a warning per repaint over
 // a typo in `~/.leshrc` would be unusable. The pen stays at its default and the
 // raw bytes are remembered so the cost is one parse, not one per frame.
-void event_loop::apply_theme_overrides(const std::vector<std::string>& names) {
+void event_loop::apply_theme_overrides(
+	const tl::vector<tl::small_string>& names) {
 	// The rows for whatever has been interned since last time, appended in id
 	// order so the vector's index IS the id - the same identity `style_table`
 	// relies on, and the reason neither side needs a map.
@@ -2589,10 +2590,14 @@ void event_loop::run_bound_function(const leshper::run_shell_function& request) 
 		_function_text.assign(_state.buffer.text());
 		cursor = _state.cursor.byte_offset();
 	}
-	if (written || !then.empty())
-		_events.push_back(leshper::set_buffer{request.computed_against,
-		                                      std::move(_function_text), cursor,
-		                                      std::move(then)});
+	if (written || !then.empty()) {
+		leshper::set_buffer answer{request.computed_against, _function_text, cursor};
+		_function_text.clear();
+		answer.then.reserve(then.size());
+		for (const std::string& name : then)
+			answer.then.emplace_back(name);
+		_events.push_back(std::move(answer));
+	}
 	// AND THE KEYS TYPED AFTER THE BOUND KEY COME AFTER ITS ANSWER (#251's
 	// review). They were decoded in the same read and are still in the outer
 	// walk, which would type them into the line the answer replaces - moving

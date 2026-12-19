@@ -269,6 +269,7 @@ struct token_under_cursor {
 
 // `text` with every such byte backslash-escaped, appended to `into`.
 void quote_into(std::string_view text, std::string& into);
+void quote_into(std::string_view text, tl::small_string& into);
 
 // The reverse, for matching what the user typed against real names: backslash
 // escapes removed, quotes taken literally-as-delimiters. Appended to `into`.

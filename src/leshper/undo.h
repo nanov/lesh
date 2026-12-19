@@ -1,12 +1,12 @@
 #pragma once
 
 #include "leshper/text.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 #include "substrate/assert.h"
 
 #include <cstddef>
-#include <string>
 #include <string_view>
-#include <vector>
 
 namespace lesh::leshper {
 
@@ -235,10 +235,10 @@ private:
 	};
 
 	[[nodiscard]] std::string_view removed_of(const record& r) const noexcept {
-		return std::string_view{_text}.substr(r.removed_at, r.removed_size);
+		return _text.substr(r.removed_at, r.removed_size);
 	}
 	[[nodiscard]] std::string_view inserted_of(const record& r) const noexcept {
-		return std::string_view{_text}.substr(r.inserted_at, r.inserted_size);
+		return _text.substr(r.inserted_at, r.inserted_size);
 	}
 
 	// One past the last record of `step`. The last committed step ends where an
@@ -295,9 +295,9 @@ private:
 		return true;
 	}
 
-	std::string _text;               // every record's removed and inserted bytes
-	std::vector<record> _records;    // every step's records, in step order
-	std::vector<size_t> _step_begin; // first record of each step
+	tl::small_string _text;        // every record's removed and inserted bytes
+	tl::vector<record> _records;     // every step's records, in step order
+	tl::vector<size_t> _step_begin;  // first record of each step
 	size_t _done = 0;                // steps [0, _done) undo; the rest redo
 	size_t _open_count = 0;          // records at the tail in an open group
 	int _group_depth = 0;

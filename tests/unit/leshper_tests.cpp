@@ -71,7 +71,7 @@ constexpr char32_t yank_key = 0x19;               // Ctrl-Y
 // empty kill (#99 answer 3's "killing nothing is still a write").
 std::string killed(const state& s) {
 	const auto* entry = s.kills.get(kill_store::unnamed);
-	return entry == nullptr ? std::string{"<nothing>"} : entry->text;
+	return entry == nullptr ? std::string{"<nothing>"} : std::string{entry->text};
 }
 
 } // namespace
@@ -352,7 +352,7 @@ TEST(LeshperEditor, EveryBuiltInActionHasAName) {
 	const keymap* emacs = context.keymaps().find(keymap_registry::emacs);
 	ASSERT_NE(emacs, nullptr);
 
-	const std::string* left = emacs->action_for(encode_key(key_event::of(named_key::left)));
+	const auto* left = emacs->action_for(encode_key(key_event::of(named_key::left)));
 	ASSERT_NE(left, nullptr);
 	EXPECT_EQ(*left, "backward_char");
 
@@ -3067,7 +3067,7 @@ TEST(LeshperAbiReactors, AReactorSeesTheSnapshotAndEmitsThroughTheToken) {
 	s.gen.bump();
 
 	loop_harness loop(reg);
-	const std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	const lesh::tl::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(batches.size(), 1u);
 	EXPECT_EQ(batches[0].reactor, "todo_marker");
 	EXPECT_EQ(batches[0].status, LESH_OK);
@@ -3115,7 +3115,7 @@ TEST(LeshperAbiReactors, AStaleBatchIsNotAppliedBecauseThereIsNowhereToApplyIt) 
 	s.gen.bump();
 
 	loop_harness loop(reg);
-	std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	lesh::tl::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(batches.size(), 1u);
 
 	// The user typed while the worker was thinking.
@@ -3147,7 +3147,7 @@ TEST(LeshperAbiReactors, TheSupersededPollIsCooperativeAndTheAnswerIsDroppedAnyw
 		          return polled_after != 0 ? LESH_ERR_SUPERSEDED : LESH_OK;
 	          }, &loop), LESH_OK);
 
-	const std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	const lesh::tl::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(batches.size(), 1u);
 	EXPECT_EQ(polled_before, 0);
 	EXPECT_EQ(polled_after, 1);
@@ -3236,7 +3236,7 @@ TEST(LeshperAbiReactors, EmittedPositionsClampIntoTheSnapshot) {
 	state s;
 	s.buffer.replace(s.buffer.begin_position(), s.buffer.begin_position(), "abcd");
 	loop_harness loop(reg);
-	const std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	const lesh::tl::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(batches.size(), 1u);
 	ASSERT_EQ(batches[0].spans.size(), 2u);
 	EXPECT_EQ(batches[0].spans[0].start, 4u);
@@ -3300,7 +3300,7 @@ TEST(LeshperAbiOverlay, AnOverlayIsCopiedClampedAndStampedWithItsRequest) {
 	state s;
 	apply_edit(s, position{}, position{}, "lesh");
 	loop_harness loop(reg);
-	const std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	const lesh::tl::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(batches.size(), 1u);
 	EXPECT_EQ(batches[0].status, LESH_OK);
 	EXPECT_EQ(batches[0].overlay.text, "hi\nthere");
@@ -3324,7 +3324,7 @@ TEST(LeshperAbiOverlay, OnePerRequestTheLastEmitWinsAndEmptyIsNone) {
 
 	state s;
 	loop_harness loop(reg);
-	const std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	const lesh::tl::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(batches.size(), 1u);
 	EXPECT_EQ(null_text, LESH_ERR_INVAL);
 	EXPECT_EQ(empty, LESH_OK);
@@ -3342,7 +3342,7 @@ TEST(LeshperAbiOverlay, AStaleGenerationsOverlayNeverPaints) {
 	state s;
 	fixture.type_all(s, "lesh");
 
-	std::vector<reactor_batch> batches = fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	lesh::tl::vector<reactor_batch> batches = fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(batches.size(), 1u);
 	ASSERT_EQ(batches[0].overlay.text, "logo");
 
@@ -3370,7 +3370,7 @@ TEST(LeshperAbiOverlay, ABoxComputedForAnotherCursorIsNotShown) {
 	                                overlay_on_lesh, const_cast<char*>(box)), LESH_OK);
 	state s;
 	fixture.type_all(s, "lesh");
-	std::vector<reactor_batch> batches = fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	lesh::tl::vector<reactor_batch> batches = fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	fixture.run(s, "backward_char");
 	EXPECT_TRUE(apply_batch(s, batches[0]));
 	EXPECT_EQ(visible_overlay(s), nullptr);
@@ -3388,12 +3388,12 @@ TEST(LeshperAbiOverlay, TheReactorRegisteredLastWinsWhateverOrderTheBatchesLandI
 	state s;
 	apply_edit(s, position{}, position{}, "lesh");
 	loop_harness loop(reg);
-	std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	lesh::tl::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(batches.size(), 2u);
 	// Landed in the OTHER order from registration - as two fibers may finish -
 	// and the late registration still wins: priority, not arrival.
-	for (auto it = batches.rbegin(); it != batches.rend(); ++it)
-		ASSERT_TRUE(apply_batch(s, *it));
+	for (std::size_t at = batches.size(); at-- > 0;)
+		ASSERT_TRUE(apply_batch(s, batches[at]));
 	EXPECT_EQ(shown_text(s), "second");
 	// And in registration order, from a fresh computation (an applied batch
 	// went home carrying the layer's old storage, so it cannot be applied twice).

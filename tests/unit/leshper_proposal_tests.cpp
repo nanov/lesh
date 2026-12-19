@@ -28,8 +28,8 @@ namespace {
 
 // --- The store --------------------------------------------------------------
 
-std::vector<proposal> offering(std::uint32_t kind, std::initializer_list<const char*> bytes) {
-	std::vector<proposal> made;
+lesh::tl::vector<proposal> offering(std::uint32_t kind, std::initializer_list<const char*> bytes) {
+	lesh::tl::vector<proposal> made;
 	for (const char* one : bytes)
 		made.push_back(proposal{kind, std::string(one)});
 	return made;
@@ -46,12 +46,12 @@ TEST(LeshperAppliedProposals, ANewerBatchReplacesTheSameReactorsAndKeepsItsPlace
 	// still two long and still in the order it was first applied, because an
 	// index the pager handed out must not shuffle when a source answers twice.
 	applied_proposals applied;
-	std::vector<proposal> first = offering(LESH_PROPOSAL_HISTORY_MATCH, {"git log"});
-	std::vector<proposal> second = offering(LESH_PROPOSAL_HISTORY_MATCH, {"grep -r"});
+	lesh::tl::vector<proposal> first = offering(LESH_PROPOSAL_HISTORY_MATCH, {"git log"});
+	lesh::tl::vector<proposal> second = offering(LESH_PROPOSAL_HISTORY_MATCH, {"grep -r"});
 	applied.apply("searcher", first);
 	applied.apply("other", second);
 
-	std::vector<proposal> again = offering(LESH_PROPOSAL_HISTORY_MATCH, {"git status"});
+	lesh::tl::vector<proposal> again = offering(LESH_PROPOSAL_HISTORY_MATCH, {"git status"});
 	applied.apply("searcher", again);
 
 	ASSERT_EQ(applied.layers().size(), 2u);
@@ -66,11 +66,11 @@ TEST(LeshperAppliedProposals, ApplyingSwapsSoThePooledBatchKeepsItsStorage) {
 	// to the caller is the layer's old vector, capacity and all, and what the
 	// pool clears is a vector that has one.
 	applied_proposals applied;
-	std::vector<proposal> first = offering(LESH_PROPOSAL_AUTOSUGGESTION, {"git log"});
+	lesh::tl::vector<proposal> first = offering(LESH_PROPOSAL_AUTOSUGGESTION, {"git log"});
 	applied.apply("offerer", first);
 	EXPECT_TRUE(first.empty()) << "the layer took what was handed in";
 
-	std::vector<proposal> second = offering(LESH_PROPOSAL_AUTOSUGGESTION, {"git status"});
+	lesh::tl::vector<proposal> second = offering(LESH_PROPOSAL_AUTOSUGGESTION, {"git status"});
 	applied.apply("offerer", second);
 	ASSERT_EQ(second.size(), 1u);
 	EXPECT_EQ(second[0].bytes, "git log") << "the previous layer's storage came back out";
@@ -81,11 +81,11 @@ TEST(LeshperAppliedProposals, AnEmptyBatchIsStillAnApplicationAndTakesTheOfferAw
 	// an empty batch did not replace, a suggestion would outlive the buffer it
 	// was about - the same wrong that the drop rule exists to prevent.
 	applied_proposals applied;
-	std::vector<proposal> first = offering(LESH_PROPOSAL_AUTOSUGGESTION, {"git status"});
+	lesh::tl::vector<proposal> first = offering(LESH_PROPOSAL_AUTOSUGGESTION, {"git status"});
 	applied.apply("offerer", first);
 	EXPECT_FALSE(applied.empty());
 
-	std::vector<proposal> nothing;
+	lesh::tl::vector<proposal> nothing;
 	applied.apply("offerer", nothing);
 	EXPECT_TRUE(applied.empty());
 	EXPECT_EQ(applied.layers().size(), 1u) << "the layer stays; it is simply empty";
@@ -94,10 +94,10 @@ TEST(LeshperAppliedProposals, AnEmptyBatchIsStillAnApplicationAndTakesTheOfferAw
 
 TEST(LeshperAppliedProposals, TheIndexWalksOneKindInEmissionOrderAcrossTheLayers) {
 	applied_proposals applied;
-	std::vector<proposal> completions =
+	lesh::tl::vector<proposal> completions =
 		offering(LESH_PROPOSAL_COMPLETION, {"lesh.cpp", "lesh.h"});
-	std::vector<proposal> matches = offering(LESH_PROPOSAL_HISTORY_MATCH, {"git log"});
-	std::vector<proposal> more = offering(LESH_PROPOSAL_COMPLETION, {"leshper.h"});
+	lesh::tl::vector<proposal> matches = offering(LESH_PROPOSAL_HISTORY_MATCH, {"git log"});
+	lesh::tl::vector<proposal> more = offering(LESH_PROPOSAL_COMPLETION, {"leshper.h"});
 	applied.apply("completer", completions);
 	applied.apply("searcher", matches);
 	applied.apply("other_completer", more);
@@ -118,15 +118,15 @@ TEST(LeshperAppliedProposals, DismissingDropsTheWholeBatchAndItsPaintedLayer) {
 	// nothing the user can see.
 	applied_proposals applied;
 	decorations marks;
-	std::vector<proposal> offers = offering(LESH_PROPOSAL_AUTOSUGGESTION, {"git status"});
-	std::vector<decoration_span> spans;
-	std::vector<virtual_text> texts{virtual_text{3, " status", 0}};
+	lesh::tl::vector<proposal> offers = offering(LESH_PROPOSAL_AUTOSUGGESTION, {"git status"});
+	lesh::tl::vector<decoration_span> spans;
+	lesh::tl::vector<virtual_text> texts{virtual_text{3, " status", 0}};
 	applied.apply("offerer", offers);
 	marks.apply("offerer", spans, texts);
 
-	std::vector<proposal> matches = offering(LESH_PROPOSAL_HISTORY_MATCH, {"git log"});
-	std::vector<decoration_span> other_spans{decoration_span{0, 3, 1}};
-	std::vector<virtual_text> no_texts;
+	lesh::tl::vector<proposal> matches = offering(LESH_PROPOSAL_HISTORY_MATCH, {"git log"});
+	lesh::tl::vector<decoration_span> other_spans{decoration_span{0, 3, 1}};
+	lesh::tl::vector<virtual_text> no_texts;
 	applied.apply("searcher", matches);
 	marks.apply("searcher", other_spans, no_texts);
 

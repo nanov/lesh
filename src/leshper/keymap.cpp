@@ -1,13 +1,15 @@
 #include "leshper/keymap.h"
 
 #include "substrate/assert.h"
+#include "leshtl/heap.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
-#include <string>
+#include <new>
 #include <string_view>
 #include <utility>
 
@@ -215,7 +217,7 @@ constexpr std::array<codepoint_spelling, 13> codepoint_spellings{{
 	return false;
 }
 
-void encode_utf8(char32_t codepoint, std::string& out) {
+void encode_utf8(char32_t codepoint, tl::small_string& out) {
 	if (codepoint < 0x80) {
 		out.push_back(static_cast<char>(codepoint));
 	} else if (codepoint < 0x800) {
@@ -234,7 +236,8 @@ void encode_utf8(char32_t codepoint, std::string& out) {
 }
 
 // One `<...>` group. `at` points past the `<` and lands past the `>`.
-[[nodiscard]] bool parse_angle_group(std::string_view text, std::size_t& at, std::string& into) {
+[[nodiscard]] bool parse_angle_group(std::string_view text, std::size_t& at,
+                                     tl::small_string& into) {
 	const std::size_t close = text.find('>', at);
 	if (close == std::string_view::npos || close == at)
 		return false;
@@ -328,7 +331,7 @@ struct by_keys {
 // Encoding.
 // ---------------------------------------------------------------------------
 
-void encode_key(const key_event& key, std::string& into) {
+void encode_key(const key_event& key, tl::small_string& into) {
 	const auto value = key.named ? static_cast<std::uint32_t>(key.key)
 	                             : static_cast<std::uint32_t>(key.codepoint);
 	into.push_back(key.named ? kind_named : kind_codepoint);
@@ -341,7 +344,8 @@ void encode_key(const key_event& key, std::string& into) {
 	into.push_back(static_cast<char>(value & 0xFF));
 }
 
-void encode_key_class(std::uint32_t which, const key_modifiers& modifiers, std::string& into) {
+void encode_key_class(std::uint32_t which, const key_modifiers& modifiers,
+                      tl::small_string& into) {
 	into.push_back(kind_class);
 	into.push_back(static_cast<char>(modifier_bits(modifiers)));
 	into.push_back(0);
@@ -360,8 +364,8 @@ std::uint32_t key_class_of(const key_event& key) noexcept {
 	return 0;
 }
 
-std::string encode_key(const key_event& key) {
-	std::string out;
+tl::small_string encode_key(const key_event& key) {
+	tl::small_string out;
 	encode_key(key, out);
 	return out;
 }
@@ -384,10 +388,10 @@ bool decode_key(std::string_view encoded, std::size_t& at, key_event& out) {
 	return true;
 }
 
-bool parse_key_notation(std::string_view text, std::string& into) {
+bool parse_key_notation(std::string_view text, tl::small_string& into) {
 	if (text.empty())
 		return false;
-	std::string built;
+	tl::small_string built;
 	std::size_t at = 0;
 	while (at < text.size()) {
 		if (text[at] == '<') {
@@ -413,8 +417,8 @@ bool parse_key_notation(std::string_view text, std::string& into) {
 	return true;
 }
 
-std::string render_key_notation(std::string_view encoded) {
-	std::string out;
+tl::small_string render_key_notation(std::string_view encoded) {
+	tl::small_string out;
 	std::size_t at = 0;
 	key_event key;
 	for (;;) {
@@ -431,11 +435,11 @@ std::string render_key_notation(std::string_view encoded) {
 		}
 		if (!decode_key(encoded, at, key))
 			break;
-		std::string body;
+		tl::small_string body;
 		if (key.named) {
 			for (const named_spelling& one : named_spellings) {
 				if (one.key == key.key) {
-					body = std::string(one.text);
+					body = tl::small_string(one.text);
 					break;
 				}
 			}
@@ -451,7 +455,7 @@ std::string render_key_notation(std::string_view encoded) {
 			bool named_it = false;
 			for (const codepoint_spelling& one : codepoint_spellings) {
 				if (one.codepoint == key.codepoint) {
-					body = std::string(one.text);
+					body = tl::small_string(one.text);
 					named_it = true;
 					break;
 				}
@@ -474,7 +478,7 @@ std::string render_key_notation(std::string_view encoded) {
 		if (body.empty())
 			body = "?";
 
-		std::string prefix;
+		tl::small_string prefix;
 		if (key.modifiers.ctrl)
 			prefix += "C-";
 		if (key.modifiers.alt)
@@ -489,7 +493,7 @@ std::string render_key_notation(std::string_view encoded) {
 	return out;
 }
 
-void encoded_keys_as_text(std::string_view encoded, std::string& into) {
+void encoded_keys_as_text(std::string_view encoded, tl::small_string& into) {
 	std::size_t at = 0;
 	key_event key;
 	while (decode_key(encoded, at, key)) {
@@ -532,7 +536,7 @@ void keymap::bind(std::string_view keys, std::string_view action, std::uint64_t 
 		return;
 	if (keys.size() >= encoded_key_size && keys[keys.size() - encoded_key_size] == kind_class)
 		has_classes = true;
-	_entries.insert(at, entry{std::string(keys), std::string(action), origin});
+	_entries.insert(at, entry{tl::small_string(keys), tl::small_string(action), origin});
 }
 
 bool keymap::unbind(std::string_view keys) {
@@ -543,7 +547,7 @@ bool keymap::unbind(std::string_view keys) {
 	return true;
 }
 
-const std::string* keymap::action_for(std::string_view keys) const noexcept {
+const tl::small_string* keymap::action_for(std::string_view keys) const noexcept {
 	const auto at = std::lower_bound(_entries.begin(), _entries.end(), keys, by_keys{});
 	if (at == _entries.end() || std::string_view{at->keys} != keys)
 		return nullptr;
@@ -572,44 +576,26 @@ keymap* keymap_registry::create(std::string_view name, std::string_view copy_fro
 			return nullptr;
 		// Copied by value, because a keymap is data (F-11): `bind -N vi_visual
 		// vi_command` produces a second table that then diverges freely.
-		const keymap copied = *source;
-		const auto placed = _maps.insert_or_assign(std::string(name), copied);
-		return &placed.first->second;
+		keymap copied = *source;
+		return &_maps.insert_or_assign(name, std::move(copied));
 	}
-	const auto placed = _maps.insert_or_assign(std::string(name), keymap{});
-	return &placed.first->second;
+	return &_maps.insert_or_assign(name, keymap{});
 }
 
 keymap* keymap_registry::find(std::string_view name) noexcept {
-	const auto at = _maps.find(name);
-	return at == _maps.end() ? nullptr : &at->second;
+	return _maps.find(name);
 }
 
 const keymap* keymap_registry::find(std::string_view name) const noexcept {
-	const auto at = _maps.find(name);
-	return at == _maps.end() ? nullptr : &at->second;
+	return _maps.find(name);
 }
 
 bool keymap_registry::erase(std::string_view name) {
-	const auto at = _maps.find(name);
-	if (at == _maps.end())
-		return false;
-	_maps.erase(at);
-	return true;
+	return _maps.erase(name);
 }
 
 std::string_view keymap_registry::name_at(std::size_t index) const noexcept {
-	for (const auto& [name, unused] : _maps)
-		if (index-- == 0)
-			return name;
-	return {};
-}
-
-void keymap_registry::names(std::vector<std::string>& into) const {
-	into.clear();
-	into.reserve(_maps.size());
-	for (const auto& [name, unused] : _maps)
-		into.push_back(name);   // std::map is already ordered
+	return index < _maps.size() ? _maps.at(index).first : std::string_view{};
 }
 
 namespace {
@@ -617,7 +603,7 @@ namespace {
 // A binding, written the way a user would write it, so the default tables read
 // as tables rather than as encoding calls.
 void bind_notation(keymap& into, std::string_view notation, std::string_view action) {
-	std::string keys;
+	tl::small_string keys;
 	const bool parsed = parse_key_notation(notation, keys);
 	LESH_ASSERT(parsed);   // a default table with a typo in it is a build defect
 	if (parsed)
@@ -689,8 +675,8 @@ void bind_vi_objects(keymap& into) {
 	bind_notation(into, "aW", "vi_object_a_blank_word");
 	static constexpr std::string_view delimiters[] = {"(", ")", "b", "[", "]",
 	                                                  "{", "}", "B", "\"", "'", "`"};
-	std::string inner;
-	std::string around;
+	tl::small_string inner;
+	tl::small_string around;
 	for (const std::string_view one : delimiters) {
 		inner.assign("i").append(one);
 		around.assign("a").append(one);
@@ -1042,9 +1028,33 @@ editing_context::editing_context() {
 	_keymaps.install_defaults();
 }
 
+editing_context& context_handle::make() {
+	release();
+	void* const block = tl::alloc(sizeof(editing_context));
+	if (block == nullptr)
+		throw std::bad_alloc{};
+	try {
+		_context = ::new (block) editing_context();
+	} catch (...) {
+		tl::free(block);
+		throw;
+	}
+	_owned = true;
+	return *_context;
+}
+
+void context_handle::release() noexcept {
+	if (_owned) {
+		_context->~editing_context();
+		tl::free(_context);
+	}
+	_context = nullptr;
+	_owned = false;
+}
+
 editing_context& context_of(state& current) {
 	if (!current.context)
-		current.context = std::make_shared<editing_context>();
+		return current.context.make();
 	return *current.context;
 }
 
@@ -1073,9 +1083,9 @@ namespace {
 // What one walk of the stack found. Shared by the two resolutions below, which
 // differ in exactly one thing: whether a longer binding may still arrive.
 struct found {
-	const std::string* exact = nullptr;
-	const std::string* by_class = nullptr;
-	const std::string* fallback = nullptr;
+	const tl::small_string* exact = nullptr;
+	const tl::small_string* by_class = nullptr;
+	const tl::small_string* fallback = nullptr;
 	bool prefix = false;
 	bool floored = true;
 };
@@ -1162,7 +1172,7 @@ resolution settle(const found& seen, std::string_view candidate, bool printable)
 	if (seen.fallback != nullptr)
 		return resolution{resolution::kind::dispatch, *seen.fallback};
 	if (seen.floored && printable)
-		return resolution{resolution::kind::dispatch, std::string("self_insert")};
+		return resolution{resolution::kind::dispatch, tl::small_string("self_insert")};
 	return resolution{};
 }
 

@@ -6,10 +6,11 @@
 #include "substrate/assert.h"
 #include "substrate/char_utils.h"
 #include "substrate/grapheme.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <algorithm>
 #include <cstring>
-#include <string>
 #include <string_view>
 #include <utility>
 
@@ -473,7 +474,7 @@ void stage_insertion(lesh_editor* editor, std::string_view with) {
 		std::swap(begin, end);
 	begin = snap_back(text, begin);
 	end = snap_forward(text, end);
-	editor->staged.replace(begin, end - begin, with.data(), with.size());
+	editor->staged.replace(begin, end - begin, with);
 	editor->buffer_written = true;
 	editor->staged_cursor = begin + with.size();
 	editor->cursor_written = true;
@@ -531,7 +532,9 @@ bool ask_picker(lesh_editor* editor, bool fresh) {
 		return false;
 
 	picker.filter = answer.filter;
-	picker.label.assign(answer.label == nullptr ? "" : answer.label, answer.label_length);
+	picker.label.assign(answer.label == nullptr
+	                        ? std::string_view{}
+	                        : std::string_view{answer.label, answer.label_length});
 	picker.total = answer.total;
 	if (picker.rows.size() < answer.row_count)
 		picker.rows.resize(answer.row_count);
@@ -539,7 +542,8 @@ bool ask_picker(lesh_editor* editor, bool fresh) {
 	for (std::size_t at = 0; at < answer.row_count; ++at) {
 		const lesh::leshper::picker_row_view& from = answer.rows[at];
 		lesh::leshper::picker_row& into = picker.rows[at];
-		into.text.assign(from.text == nullptr ? "" : from.text, from.length);
+		into.text.assign(from.text == nullptr ? std::string_view{}
+		                                      : std::string_view{from.text, from.length});
 		into.first_span = static_cast<std::uint32_t>(picker.spans.size());
 		into.span_count = static_cast<std::uint32_t>(from.span_count);
 		for (std::size_t s = 0; s < from.span_count; ++s)
@@ -613,22 +617,26 @@ int32_t lesh_action_register(lesh_registry* registry, const char* name,
 	if (!lesh::is_snake_case(given))
 		return LESH_ERR_INVAL;
 
-	const lesh_registry::action_entry entry{fn, userdata};
 	const auto found = registry->actions.find(given);
-	if (found == registry->actions.end()) {
+	if (found == nullptr) {
 		// First definition: it is also the unshadowable original, forever.
-		registry->actions.emplace(std::string{given}, entry);
-		registry->actions.emplace("." + std::string{given}, entry);
+		registry->actions.try_emplace(given, lesh_registry::action_entry{fn, userdata, given});
+		lesh::tl::small_string original{"."};
+		original.append(given);
+		registry->actions.try_emplace(original,
+		                              lesh_registry::action_entry{fn, userdata, original});
 		return LESH_OK;
 	}
-	found->second = entry;  // #101: re-sourcing an rc file replaces, idempotently
+	// #101: re-sourcing an rc file replaces, idempotently.
+	found->fn = fn;
+	found->userdata = userdata;
 	return LESH_OK;
 }
 
 int32_t lesh_action_exists(lesh_registry* registry, const char* name, int32_t* out) {
 	if (registry == nullptr || name == nullptr || out == nullptr)
 		return LESH_ERR_INVAL;
-	*out = registry->actions.find(std::string_view{name}) != registry->actions.end() ? 1 : 0;
+	*out = registry->actions.find(std::string_view{name}) != nullptr ? 1 : 0;
 	return LESH_OK;
 }
 
@@ -637,10 +645,10 @@ int32_t lesh_action_lookup(lesh_registry* registry, const char* name, lesh_actio
 	if (registry == nullptr || name == nullptr || fn_out == nullptr || userdata_out == nullptr)
 		return LESH_ERR_INVAL;
 	const auto found = registry->actions.find(std::string_view{name});
-	if (found == registry->actions.end())
+	if (found == nullptr)
 		return LESH_ERR_NOTFOUND;
-	*fn_out = found->second.fn;
-	*userdata_out = found->second.userdata;
+	*fn_out = found->fn;
+	*userdata_out = found->userdata;
 	return LESH_OK;
 }
 
@@ -651,12 +659,12 @@ int32_t lesh_action_unregister(lesh_registry* registry, const char* name) {
 	if (!given.empty() && given[0] == '.')
 		return LESH_ERR_REFUSED;
 	const auto found = registry->actions.find(given);
-	if (found == registry->actions.end())
+	if (found == nullptr)
 		return LESH_ERR_NOTFOUND;
-	registry->actions.erase(found);
-	if (const auto original = registry->actions.find("." + std::string{given});
-	    original != registry->actions.end())
-		registry->actions.erase(original);
+	registry->actions.erase(given);
+	lesh::tl::small_string original{"."};
+	original.append(given);
+	registry->actions.erase(original);
 	return LESH_OK;
 }
 
@@ -672,14 +680,14 @@ int32_t lesh_action_invoke(lesh_editor* editor, const char* name,
 		return LESH_ERR_RECURSION;
 
 	const auto found = editor->registry->actions.find(std::string_view{name});
-	if (found == editor->registry->actions.end())
+	if (found == nullptr)
 		return LESH_ERR_NOTFOUND;
 
 	// The SAME handle, so the callee stages into the caller's staging area: a
 	// wrapper delegating to `.accept_line` is one undo entry and one generation
 	// bump, not two.
 	++editor->depth;
-	const std::int32_t status = found->second.fn(editor, invocation, found->second.userdata);
+	const std::int32_t status = found->fn(editor, invocation, found->userdata);
 	--editor->depth;
 	return status;
 }
@@ -698,7 +706,7 @@ int32_t lesh_reactor_register(lesh_registry* registry, const char* name,
 	if (!lesh::is_snake_case(given))
 		return LESH_ERR_INVAL;
 
-	registry->reactors[std::string{given}] = lesh_registry::reactor_entry{
+	registry->reactors[given] = lesh_registry::reactor_entry{
 		fn, userdata, event_mask, ++registry->reactor_registrations};
 	++registry->reactors_generation;
 	return LESH_OK;
@@ -708,9 +716,9 @@ int32_t lesh_reactor_priority(lesh_registry* registry, const char* name, uint64_
 	if (registry == nullptr || name == nullptr || out == nullptr)
 		return LESH_ERR_INVAL;
 	const auto found = registry->reactors.find(std::string_view{name});
-	if (found == registry->reactors.end())
+	if (found == nullptr)
 		return LESH_ERR_NOTFOUND;
-	*out = found->second.priority;
+	*out = found->priority;
 	return LESH_OK;
 }
 
@@ -719,7 +727,7 @@ int32_t lesh_reactor_restore(lesh_registry* registry, const char* name, uint32_t
 	const int32_t rc = lesh_reactor_register(registry, name, event_mask, fn, userdata);
 	if (rc != LESH_OK || priority == 0 || priority > registry->reactor_registrations)
 		return rc;
-	registry->reactors.find(std::string_view{name})->second.priority = priority;
+	registry->reactors.find(std::string_view{name})->priority = priority;
 	return LESH_OK;
 }
 
@@ -727,9 +735,9 @@ int32_t lesh_reactor_unregister(lesh_registry* registry, const char* name) {
 	if (registry == nullptr || name == nullptr)
 		return LESH_ERR_INVAL;
 	const auto found = registry->reactors.find(std::string_view{name});
-	if (found == registry->reactors.end())
+	if (found == nullptr)
 		return LESH_ERR_NOTFOUND;
-	registry->reactors.erase(found);
+	registry->reactors.erase(std::string_view{name});
 	++registry->reactors_generation;
 	return LESH_OK;
 }
@@ -740,18 +748,18 @@ int32_t lesh_reactor_lookup(lesh_registry* registry, const char* name, lesh_reac
 	    || event_mask_out == nullptr)
 		return LESH_ERR_INVAL;
 	const auto found = registry->reactors.find(std::string_view{name});
-	if (found == registry->reactors.end())
+	if (found == nullptr)
 		return LESH_ERR_NOTFOUND;
-	*fn_out = found->second.fn;
-	*userdata_out = found->second.userdata;
-	*event_mask_out = found->second.event_mask;
+	*fn_out = found->fn;
+	*userdata_out = found->userdata;
+	*event_mask_out = found->event_mask;
 	return LESH_OK;
 }
 
 int32_t lesh_reactor_exists(lesh_registry* registry, const char* name, int32_t* out) {
 	if (registry == nullptr || name == nullptr || out == nullptr)
 		return LESH_ERR_INVAL;
-	*out = registry->reactors.find(std::string_view{name}) != registry->reactors.end() ? 1 : 0;
+	*out = registry->reactors.find(std::string_view{name}) != nullptr ? 1 : 0;
 	return LESH_OK;
 }
 
@@ -1486,7 +1494,8 @@ int32_t lesh_emit_virtual_text(lesh_request* request, size_t at, const char* byt
 	if (bytes == nullptr && length != 0)
 		return LESH_ERR_INVAL;
 	request->texts->push_back(
-		virtual_text{clamp_into(request->buffer, at), std::string(bytes == nullptr ? "" : bytes, length)});
+		virtual_text{clamp_into(request->buffer, at),
+		             lesh::tl::small_string(bytes == nullptr ? "" : bytes, length)});
 	return LESH_OK;
 }
 
@@ -1503,7 +1512,7 @@ int32_t lesh_emit_virtual_text_styled(lesh_request* request, size_t at, const ch
 	// already has.
 	request->texts->push_back(
 		virtual_text{clamp_into(request->buffer, at),
-	                 std::string(bytes == nullptr ? "" : bytes, length), style_id});
+	                 lesh::tl::small_string(bytes == nullptr ? "" : bytes, length), style_id});
 	return LESH_OK;
 }
 
@@ -1538,7 +1547,7 @@ int32_t lesh_propose(lesh_request* request, uint32_t kind, const char* bytes, si
 	    kind != LESH_PROPOSAL_HISTORY_MATCH)
 		return LESH_ERR_INVAL;
 	request->proposals->push_back(
-		proposal{kind, std::string(bytes == nullptr ? "" : bytes, length)});
+		proposal{kind, lesh::tl::small_string(bytes == nullptr ? "" : bytes, length)});
 	return LESH_OK;
 }
 
@@ -1814,7 +1823,7 @@ int32_t lesh_pager_accept(lesh_editor* editor) {
 	const pager_candidate* one = lesh::leshper::pager_selected(editor->target->pager);
 	if (one == nullptr)
 		return LESH_ERR_NOTFOUND;
-	std::string with;
+	lesh::tl::small_string with;
 	lesh::leshper::pager_insertion(*one, with);
 	stage_insertion(editor, with);
 	close_pager(editor);
@@ -1972,7 +1981,7 @@ int32_t lesh_picker_edit(lesh_editor* editor, uint32_t op, const char* bytes, si
 	if (!picker.active)
 		return LESH_ERR_NOTFOUND;
 
-	std::string& query = picker.query;
+	lesh::tl::small_string& query = picker.query;
 	const std::size_t at = snap_back(query, picker.cursor);
 	switch (op) {
 		case LESH_PICKER_INSERT:
@@ -2204,7 +2213,7 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	action_result result;
 
 	const auto found = _registry->actions.find(name);
-	if (found == _registry->actions.end()) {
+	if (found == nullptr) {
 		result.status = LESH_ERR_NOTFOUND;
 		return result;
 	}
@@ -2259,14 +2268,14 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	lesh_invocation crossing{};
 	// The registry's own key: already NUL-terminated, stable for the call, and
 	// not a copy that could disagree with the name dispatch actually matched.
-	crossing.action_name = found->first.c_str();
+	crossing.action_name = found->name.c_str();
 	crossing.keys = how.keys.empty() ? nullptr : how.keys.data();
 	crossing.keys_length = how.keys.size();
 	crossing.numeric_argument = how.numeric_argument;
 	crossing.has_numeric_argument = how.has_numeric_argument ? 1 : 0;
 	crossing.key = how.key;
 
-	result.status = found->second.fn(&_handle, &crossing, found->second.userdata);
+	result.status = found->fn(&_handle, &crossing, found->userdata);
 
 	// The action is done, so the handle is dead from here: an accessor called on
 	// it now fires the debug assertion, which is the half of "valid only for the
@@ -2430,8 +2439,8 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	return result;
 }
 
-std::vector<reactor_batch> loop_harness::react(const state& target, std::uint32_t kinds) {
-	std::vector<reactor_batch> batches;
+tl::vector<reactor_batch> loop_harness::react(const state& target, std::uint32_t kinds) {
+	lesh::tl::vector<reactor_batch> batches;
 	_superseded.store(false, std::memory_order_relaxed);
 
 	for (const auto& [name, entry] : _registry->reactors) {

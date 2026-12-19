@@ -2,13 +2,13 @@
 
 #include "leshper/state.h"
 #include "leshtl/inline_vector.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <type_traits>
 #include <variant>
-#include <vector>
 
 namespace lesh::leshper {
 
@@ -61,7 +61,7 @@ struct worker_request {
 // spawn request therefore carries what posix_spawn needs and nothing that would
 // require a shell to exist between fork and exec.
 struct spawn_request {
-	std::vector<std::string> argv;
+	tl::vector<tl::small_string> argv;
 	generation computed_against;
 
 	friend bool operator==(const spawn_request& a, const spawn_request& b) noexcept {
@@ -259,7 +259,7 @@ struct want_picker {
 // Raised AFTER the action's writes are committed, like the four outcomes above:
 // the function reads the buffer the user can see, edits and all.
 struct run_shell_function {
-	std::string name;
+	tl::small_string name;
 	generation computed_against;
 
 	friend bool operator==(const run_shell_function& a, const run_shell_function& b) noexcept {

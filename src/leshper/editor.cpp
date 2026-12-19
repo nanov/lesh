@@ -6,11 +6,11 @@
 #include "leshper/undo.h"
 #include "substrate/grapheme.h"
 #include "substrate/log.h"
+#include "leshtl/small_string.h"
 
 #include <chrono>
 #include <iterator>
 #include <optional>
-#include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -256,7 +256,7 @@ void run_binding(state& current, std::string_view name, std::string_view candida
 	                       || current.keymaps.has_pending_count
 	                       || current.keymaps.holding();
 	if (operator_pending && !still_asking) {
-		std::string verb;
+		tl::small_string verb;
 		verb.swap(current.keymaps.pending_operator);
 		current.keymaps.pop();   // the operator-pending layer the verb pushed
 		invoke_action(current, verb, {}, out);
@@ -291,7 +291,7 @@ void handle_key(state& current, const key_event& key,
 	// The candidate is what is held plus what was just pressed. Short by
 	// construction - six bytes a key - so the copy stays inside the string's
 	// small-buffer and the keystroke path allocates nothing for it.
-	std::string candidate = current.keymaps.pending;
+	tl::small_string candidate = current.keymaps.pending;
 	encode_key(key, candidate);
 
 	resolution what = resolve_keys(context.keymaps(), current.keymaps, candidate,
@@ -325,7 +325,7 @@ void handle_key(state& current, const key_event& key,
 
 void drain_pending(state& current, effects& out) {
 	while (!current.pending.empty()) {
-		std::string text;
+		tl::small_string text;
 		text.swap(current.pending.injected);
 		std::string_view rest{text};
 		while (!rest.empty()) {
@@ -440,7 +440,7 @@ effects keymap_expire(state& current, std::chrono::steady_clock::time_point now)
 		return out;
 
 	editing_context& context = context_of(current);
-	std::string held;
+	tl::small_string held;
 	held.swap(current.keymaps.pending);
 	current.keymaps.hold_deadline.reset();
 
@@ -590,7 +590,7 @@ effects step(state& current, const event& incoming,
 		// `accept_line` here is the action Enter runs, F-35 included: an
 		// incomplete line grows a newline rather than running.
 		if (apply_set_buffer(current, *written, out))
-			for (const std::string& name : written->then)
+			for (const tl::small_string& name : written->then)
 				invoke_action(current, name, {}, out);
 	} else if (const auto* pasted = std::get_if<paste_event>(&incoming)) {
 		// F-6, #111's decoder having already established the wholeness: the

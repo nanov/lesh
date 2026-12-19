@@ -1,13 +1,13 @@
 #pragma once
 
 #include "leshper/state.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <type_traits>
 #include <variant>
-#include <vector>
 
 namespace lesh::leshper {
 
@@ -155,7 +155,7 @@ struct job_notice {
 // rather than being spliced into the buffer behind the user's back (A-12 would
 // not survive the shortcut).
 struct injected_input {
-	std::string text;
+	tl::small_string text;
 };
 
 // A signal, delivered as an event rather than handled inside the editor (A-3,
@@ -191,7 +191,7 @@ struct signal_event {
 // is stripped - a pasted newline is a newline in the buffer, not Enter, because
 // the event is a mutation rather than a key.
 struct paste_event {
-	std::string text;
+	tl::small_string text;
 };
 
 // An armed timer came due (#168; #128 decision 3's `timer` topic).
@@ -241,9 +241,9 @@ struct timer_fired {
 // buffer it was given.
 struct set_buffer {
 	generation computed_against;
-	std::string text;
+	tl::small_string text;
 	std::size_t cursor = 0;
-	std::vector<std::string> then{};
+	tl::vector<tl::small_string> then{};
 };
 
 // The HOST's answer to `want_completion` (#168 Phase B).

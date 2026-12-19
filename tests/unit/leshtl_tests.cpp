@@ -1,12 +1,13 @@
 #include "leshtl/argument_stack.h"
 #include "leshtl/decimal.h"
 #include "leshtl/nul_terminated.h"
-#include "leshtl/small_string.h"
 #include "leshtl/function_ref.h"
 #include "leshtl/heap.h"
 #include "leshtl/hash.h"
 #include "leshtl/inline_vector.h"
 #include "leshtl/name_table.h"
+#include "leshtl/ordered_name_table.h"
+#include "leshtl/small_string.h"
 #include "leshtl/stable_bytes.h"
 #include "leshtl/string.h"
 #include "leshtl/vector.h"
@@ -607,9 +608,11 @@ TEST(LeshtlSmallString, OwnBytesAcrossGrowthAndCopiesAreValues) {
 	EXPECT_FALSE(copy.on_heap());
 	EXPECT_EQ(moved.back(), '!');
 	lesh::tl::small_string inline_moved{std::string_view{"tiny"}};
-	moved = std::move(inline_moved);
+	const char* const block = moved.data();
+	moved = std::move(inline_moved);   // an inline source is copied: the block stays
 	EXPECT_EQ(moved.view(), "tiny");
-	EXPECT_FALSE(moved.on_heap());
+	EXPECT_EQ(moved.data(), block);
+	EXPECT_TRUE(inline_moved.empty());   // NOLINT(bugprone-use-after-move): defined empty
 }
 
 TEST(LeshtlDecimal, EverySixtyFourBitIntegerAndItsSign) {
@@ -646,6 +649,132 @@ TEST(LeshtlVector, EraseInsertAndEraseIfKeepTheOrder) {
 	EXPECT_EQ(v[3], long_text(5));
 	v.erase(v.begin() + 1, v.end());
 	EXPECT_EQ(v.size(), 1u);
+}
+
+// --- Stage 6b's edits, on the one small_string -----------------------------
+
+TEST(LeshtlSmallString, IsThe24BytesOfAStdStringAndClearKeepsTheBlock) {
+	static_assert(sizeof(lesh::tl::small_string) == 24);
+	lesh::tl::small_string text{"12345678901234567890123"};   // 23: inline, full
+	const char* const inline_bytes = text.data();
+	EXPECT_EQ(text.capacity(), 23u);
+	EXPECT_FALSE(text.on_heap());
+	EXPECT_EQ(text.c_str()[23], '\0');
+	text.push_back('4');
+	EXPECT_NE(text.data(), inline_bytes) << "24 bytes did not leave the object";
+	EXPECT_EQ(text, "123456789012345678901234");
+	EXPECT_EQ(text.c_str()[24], '\0');
+	EXPECT_EQ(text.capacity(), 46u) << "growth did not double";
+	const std::size_t grown = text.capacity();
+	const char* const block = text.data();
+	text.clear();
+	EXPECT_EQ(text.capacity(), grown) << "clear gave the block back";
+	text.append("ab");
+	EXPECT_EQ(text.data(), block);
+	EXPECT_EQ(std::string_view{text.c_str()}, "ab");
+	text.pop_back();
+	EXPECT_EQ(text, "a");
+}
+
+TEST(LeshtlSmallString, EditsInPlaceAndAgreesWithStdString) {
+	lesh::tl::small_string mine{"echo hello world"};
+	std::string theirs{"echo hello world"};
+	const auto both = [&](auto edit) {
+		edit(mine);
+		edit(theirs);
+		ASSERT_EQ(mine.view(), std::string_view{theirs});
+		ASSERT_EQ(mine.c_str()[mine.size()], '\0');
+	};
+	both([](auto& t) { t.replace(5, 5, "there, a much longer word than before"); });
+	both([](auto& t) { t.insert(0, "sudo "); });
+	both([](auto& t) { t.erase(0, 5); });
+	both([](auto& t) { t.insert(t.size(), 3, '!'); });
+	both([](auto& t) { t.resize(4); });
+	both([](auto& t) { t.resize(10, '-'); });
+	both([](auto& t) { t.replace(0, t.size(), ""); });
+	EXPECT_EQ(mine.find("x"), std::string_view::npos);
+}
+
+TEST(LeshtlSmallString, ReplacingWithItsOwnBytesReadsThemFirst) {
+	// Inside the object, across growth out of it, and inside a block.
+	lesh::tl::small_string text{"abcdef"};
+	text.replace(0, 1, text.view());   // the source is the string being written
+	EXPECT_EQ(text, "abcdefbcdef");
+	text.insert(2, text.view().substr(0, 3));
+	EXPECT_EQ(text, "ababccdefbcdef");
+	text.insert(0, text.view());       // 28 bytes: out of the object mid-edit
+	EXPECT_TRUE(text.on_heap());
+	EXPECT_EQ(text, "ababccdefbcdefababccdefbcdef");
+	text.reserve(200);
+	text.replace(4, 2, text.view().substr(20));
+	EXPECT_EQ(text, "ababdefbcdefdefbcdefababccdefbcdef");
+}
+
+TEST(LeshtlSmallString, CopyAndMoveCarryBothStates) {
+	lesh::tl::small_string small{"short"};
+	lesh::tl::small_string large{std::string(100, 'x')};
+	lesh::tl::small_string copy_small = small;
+	lesh::tl::small_string copy_large = large;
+	EXPECT_EQ(copy_small, small);
+	EXPECT_EQ(copy_large, large);
+	EXPECT_NE(copy_large.data(), large.data());
+	const char* const block = large.data();
+	lesh::tl::small_string moved = std::move(large);
+	EXPECT_EQ(moved.data(), block) << "a spilled move copied the bytes";
+	EXPECT_TRUE(large.empty());   // NOLINT(bugprone-use-after-move): defined empty
+	moved = std::move(small);
+	EXPECT_EQ(moved, "short");
+	EXPECT_EQ(std::string{moved} + "!", "short!");
+}
+
+TEST(LeshtlVector, InsertEraseAssignAndEraseIfByPosition) {
+	lesh::tl::vector<int> v;
+	for (int i = 0; i < 5; ++i)
+		v.push_back(i);
+	v.insert(v.begin() + 2, 9);
+	v.insert(v.end(), 7);
+	EXPECT_EQ((std::vector<int>(v.begin(), v.end())), (std::vector<int>{0, 1, 9, 2, 3, 4, 7}));
+	v.erase(v.begin() + 1, v.begin() + 3);
+	EXPECT_EQ((std::vector<int>(v.begin(), v.end())), (std::vector<int>{0, 2, 3, 4, 7}));
+	lesh::tl::erase_if(v, [](int x) { return x % 2 == 0; });
+	EXPECT_EQ((std::vector<int>(v.begin(), v.end())), (std::vector<int>{3, 7}));
+	v.assign(40, 1);
+	const std::size_t grown = v.capacity();
+	v.assign(3, 2);
+	v.assign(40, 3);
+	EXPECT_EQ(v.capacity(), grown) << "a size already seen reallocated";
+	EXPECT_EQ(v.size(), 40u);
+	EXPECT_EQ(v[39], 3);
+}
+
+TEST(LeshtlOrderedNameTable, ListsInNameOrderWhateverTheInsertOrder) {
+	lesh::tl::ordered_name_table<int> table;
+	std::map<std::string, int, std::less<>> model;
+	const char* const names[] = {"yank", "accept", "undo", "kill_line", "beginning", "zz", "a"};
+	int value = 0;
+	for (const char* name : names) {
+		ASSERT_TRUE(table.try_emplace(name, value).second);
+		model.emplace(name, value);
+		++value;
+	}
+	EXPECT_FALSE(table.try_emplace("undo", 99).second);
+	const int* const kept = table.find("undo");
+	EXPECT_TRUE(table.erase("kill_line"));
+	EXPECT_FALSE(table.erase("kill_line"));
+	model.erase("kill_line");
+	table.insert_or_assign("zz", 50);
+	model["zz"] = 50;
+	EXPECT_EQ(table.find("undo"), kept) << "an erase moved another entry";
+	ASSERT_EQ(table.size(), model.size());
+	std::size_t at = 0;
+	for (const auto& [name, held] : table) {
+		const auto& [want_name, want_value] = *std::next(model.begin(), static_cast<long>(at));
+		EXPECT_EQ(name, want_name);
+		EXPECT_EQ(held, want_value);
+		EXPECT_EQ(table.at(at).first, want_name);
+		++at;
+	}
+	EXPECT_EQ(at, model.size());
 }
 
 } // namespace
@@ -701,15 +830,9 @@ constexpr std::string_view kMigrated[] = {
 	"src/leshnici/prompt/git.h",
 	"src/leshnici/prompt/modules.cpp",
 	"src/leshnici/prompt/modules.h",
-	"src/leshper/abi.h",
-	"src/leshper/builtin_actions.cpp",
-	"src/leshper/editor.h",
-	"src/leshper/host.h",
-	"src/leshper/layout.h",
-	"src/leshper/pager_actions.cpp",
-	"src/leshper/sgr.h",
-	"src/leshper/style_grammar.h",
-	"src/leshper/vi.h",
+	// The whole line editor since #350 stage 6b; its nine files that were already
+	// clean on 2026-12-19 were listed here one by one.
+	"src/leshper/",
 	"src/lua/api.h",
 	"src/lua/bindings.h",
 	"src/lua/prelude.h",
@@ -757,6 +880,9 @@ constexpr std::string_view kMigrated[] = {
 	"src/ui/prompt/module_time.h",
 	"src/ui/prompt/modules.h",
 	"src/ui/reactor_call.cpp",
+	// #350 stage 6b: the snapshot's buffer is leshper's string, moved into a
+	// request token and back.
+	"src/ui/reactor_call.h",
 	"src/ui/reactors.cpp",
 	"src/ui/reactors.h",
 	"src/ui/shell_side.h",

@@ -6,15 +6,14 @@
 #include "leshper/text.h"
 #include "leshper/undo.h"
 #include "substrate/assert.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <chrono>
 #include <cstdint>
-#include <memory>
 #include <optional>
-#include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 namespace lesh::leshper {
 
@@ -22,6 +21,76 @@ namespace lesh::leshper {
 // and reached from it. Defined in keymap.h; forward-declared here because a
 // state is copied and compared without ever needing to know what is in one.
 class editing_context;
+
+// How a state reaches its `editing_context`, and who frees it (#350 stage 6b).
+//
+// THE LIFETIME, AS BUILT. One state OWNS a context - the state `context_of`
+// first built it for, or whatever a state that owned one was moved into - and
+// destroys it with itself. Every COPY of a state BORROWS: it points at the same
+// context and frees nothing, so copying a state does not fork the user's
+// bindings (#118) and costs no allocation. A copy must therefore not outlive the
+// state that owns its context. Each place lesh copies a state - the replay
+// tests, and the loop's `zi` save and restore - keeps the copy inside the
+// owner's lifetime.
+//
+// Assignment between two handles of the SAME context keeps ownership where it
+// was, so `owner = copy` and `owner = std::move(copy)` (the loop's restore after
+// `zi`) never free the context the owner is about to use. Assigning a
+// different context releases the old one first, as a destructor would.
+//
+// This replaced a `std::shared_ptr`, the last one in src/, and with it the
+// atomic count no single-threaded editor needed (ADR-0011).
+class context_handle {
+public:
+	context_handle() noexcept = default;
+	context_handle(const context_handle& other) noexcept : _context(other._context) {}
+	context_handle(context_handle&& other) noexcept
+		: _context(other._context), _owned(other._owned) {
+		other._context = nullptr;
+		other._owned = false;
+	}
+	context_handle& operator=(const context_handle& other) noexcept {
+		if (_context != other._context) {
+			release();
+			_context = other._context;
+		}
+		return *this;
+	}
+	context_handle& operator=(context_handle&& other) noexcept {
+		if (this == &other)
+			return *this;
+		if (_context == other._context) {
+			_owned = _owned || other._owned;
+		} else {
+			release();
+			_context = other._context;
+			_owned = other._owned;
+		}
+		other._context = nullptr;
+		other._owned = false;
+		return *this;
+	}
+	~context_handle() { release(); }
+
+	[[nodiscard]] editing_context* get() const noexcept { return _context; }
+	[[nodiscard]] bool owns() const noexcept { return _owned; }
+	explicit operator bool() const noexcept { return _context != nullptr; }
+	editing_context& operator*() const noexcept { return *_context; }
+	editing_context* operator->() const noexcept { return _context; }
+
+	// A fresh default context that this handle owns (keymap.cpp).
+	editing_context& make();
+	// Destroys an owned context; forgets a borrowed one (keymap.cpp).
+	void release() noexcept;
+
+	friend bool operator==(const context_handle& a, const context_handle& b) noexcept {
+		return a._context == b._context;
+	}
+
+private:
+	editing_context* _context = nullptr;
+	bool _owned = false;
+};
 
 // The counter that makes a stale async result droppable (spec §1, N-4).
 //
@@ -129,11 +198,11 @@ struct keymap_stack {
 	// Base first. `layers.front()` is the mode; everything above it is a push.
 	// Default-constructed to emacs, which is what every state in leshper meant
 	// before there was anything else to mean.
-	std::vector<std::string> layers{std::string(default_mode)};
+	tl::vector<tl::small_string> layers{tl::small_string(default_mode)};
 
 	// The prefix being held while something longer might still arrive (F-5).
 	// Encoded key events, empty when nothing is held.
-	std::string pending;
+	tl::small_string pending;
 
 	// WHEN the hold resolves, and the whole of F-5's "take a deadline, do not own
 	// a clock" in one member. leshper never calls a clock: the loop, which read
@@ -149,7 +218,7 @@ struct keymap_stack {
 	// and pushes the operator-pending keymap; the next motion runs with extend
 	// semantics; dispatch pops, invokes this, and clears. Empty means none.
 	// Helix mode never sets it - its verbs read the always-present selection.
-	std::string pending_operator;
+	tl::small_string pending_operator;
 
 	// The COUNT a digit action has accumulated and dispatch has not yet handed
 	// to anything (#99: counts that multiply, `d2w` and `3dd`).
@@ -182,7 +251,8 @@ struct keymap_stack {
 	// the new mode with bindings that no longer mean anything. `i` from visual
 	// mode lands in insert mode, not in visual-over-insert.
 	void set_mode(std::string_view name) {
-		layers.assign(1, std::string(name));
+		layers.clear();
+		layers.emplace_back(name);
 		clear_hold();
 		pending_operator.clear();
 		clear_count();
@@ -257,8 +327,8 @@ struct keymap_stack {
 // when helix mode arrives - reads the same record.
 struct change_replay {
 	// --- The sequence being typed now ------------------------------------
-	std::string in_progress;
-	std::string started_in;
+	tl::small_string in_progress;
+	tl::small_string started_in;
 	bool in_progress_typable = true;
 	// The stack depth the sequence began at. What makes "is the machine still
 	// mid-command" answerable without dispatch knowing what a mode is: a layer
@@ -269,8 +339,8 @@ struct change_replay {
 
 	// --- The last completed change ---------------------------------------
 	bool present = false;
-	std::string keys;
-	std::string mode;
+	tl::small_string keys;
+	tl::small_string mode;
 	bool mode_changed = false;
 	bool typable = false;
 
@@ -360,7 +430,7 @@ struct pager_candidate {
 	// bare name: the completer hands `bin`, not `bin/`, and the kind says the
 	// rest. Two spellings of the same candidate would otherwise disagree the
 	// first time one of them was filtered.
-	std::string text;
+	tl::small_string text;
 	pager_kind kind = pager_kind::plain;
 
 	friend bool operator==(const pager_candidate&, const pager_candidate&) noexcept = default;
@@ -388,7 +458,7 @@ struct pager_candidate {
 // not see would be the newest one.
 struct pager_state {
 	// Everything the client offered, in the order it offered it.
-	std::vector<pager_candidate> candidates;
+	tl::vector<pager_candidate> candidates;
 
 	// Into `candidates`.
 	std::size_t selected = 0;
@@ -432,7 +502,7 @@ struct pager_state {
 // rest. That half is a later ticket: map #82 carries input decoding as fog,
 // unblocked by #97's terminal floor.
 struct pending_input {
-	std::string injected;
+	tl::small_string injected;
 
 	[[nodiscard]] bool empty() const noexcept { return injected.empty(); }
 
@@ -455,7 +525,7 @@ struct pending_input {
 struct history_walk {
 	bool active = false;
 	std::size_t index = 0;
-	std::string draft;
+	tl::small_string draft;
 	generation landed;
 
 	// A fresh line. Keeps the draft's capacity, so the next walk's first Up
@@ -498,7 +568,7 @@ struct picker_span {
 // One row of the window. Its spans are a run of `picker_state::spans`, so a
 // row is one string and two integers and the window's spans are one vector.
 struct picker_row {
-	std::string text;
+	tl::small_string text;
 	std::uint32_t first_span = 0;
 	std::uint32_t span_count = 0;
 
@@ -509,7 +579,7 @@ struct picker_state {
 	bool active = false;
 	std::uint32_t source = 0;
 	std::uint32_t filter = 0;
-	std::string query;
+	tl::small_string query;
 	// Byte offset into `query`, on a grapheme boundary.
 	std::size_t cursor = 0;
 
@@ -517,10 +587,10 @@ struct picker_state {
 	// count. Rows and spans are REUSED across answers - assigned into, never
 	// rebuilt - so a keystroke that refills the window allocates nothing once
 	// the window has held rows as long as these.
-	std::string label;
-	std::vector<picker_row> rows;
+	tl::small_string label;
+	tl::vector<picker_row> rows;
 	std::size_t row_count = 0;   // rows in use; `rows` may hold more, idle
-	std::vector<picker_span> spans;
+	tl::vector<picker_span> spans;
 	std::size_t first = 0;
 	std::size_t total = 0;
 
@@ -634,14 +704,13 @@ struct state {
 	// The environment dispatch runs through: the action registry (#110), the
 	// keymap registry (#118), and the loop-side dispatcher over both.
 	//
-	// SHARED, not owned by value, and not a global. A registry is what the user
+	// REACHED, not owned by value, and not a global. A registry is what the user
 	// has bound and registered - environment, not editor state - so copying a
-	// state must not fork it and N-3's equality must not compare it. Shared
-	// rather than borrowed so that ADR-0007's "everything has an owner that frees
-	// it" holds with no wiring: the last state referring to a context frees it.
-	// Null until the first dispatch, which builds the default environment; the
-	// real loop constructs one explicitly and hands it to the states it owns.
-	std::shared_ptr<editing_context> context;
+	// state must not fork it and N-3's equality must not compare it. The state
+	// that built it owns it and its copies borrow it; `context_handle` above has
+	// the lifetime rule. Null until the first dispatch, which builds the default
+	// environment.
+	context_handle context;
 
 	// --- The selection (spec §6.3) ------------------------------------------
 	//

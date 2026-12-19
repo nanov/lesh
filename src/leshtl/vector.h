@@ -177,6 +177,23 @@ public:
 
 	void clear() noexcept { truncate(0); }
 
+	// `count` copies of `value`, and nothing else. The capacity stays, and it
+	// grows the way `std::vector::assign` grows - to at least twice what it
+	// held - so a size that goes back and forth settles instead of reallocating.
+	void assign(size_type count, const T& value) {
+		if (count > _capacity) {
+			const size_type doubled = 2 * _capacity;
+			reserve(count > doubled ? count : doubled);
+		}
+		const size_type kept = count < _size ? count : _size;
+		for (size_type at = 0; at < kept; ++at)
+			_data[at] = value;
+		truncate(count);
+		for (size_type at = _size; at < count; ++at)
+			::new (static_cast<void*>(_data + at)) T(value);
+		_size = count;
+	}
+
 	// Removes [first, last), moving the tail down over it; returns where the
 	// tail now starts. O(tail): for the cold lists that need it (a registered
 	// builtin removed, a directory-stack entry popped from the middle).

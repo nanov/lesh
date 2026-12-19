@@ -78,7 +78,7 @@ struct suggest_fixture {
 
 	[[nodiscard]] reactor_batch suggest(const lesh::leshper::state& s,
 	                                    std::uint32_t kinds = LESH_EVENT_BUFFER_CHANGED) {
-		std::vector<reactor_batch> batches = loop.react(s, kinds);
+		lesh::tl::vector<reactor_batch> batches = loop.react(s, kinds);
 		EXPECT_EQ(batches.size(), 1u);
 		if (batches.empty())
 			return reactor_batch{};
@@ -291,7 +291,7 @@ TEST(UiAutosuggest, AReactorWithNoHistoryWiredInRefusesRatherThanLooksEmpty) {
 	ASSERT_EQ(register_autosuggester(reg, self.get()), 1u);
 
 	const lesh::leshper::state s = suggest_fixture::line("git");
-	std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	lesh::tl::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(batches.size(), 1u);
 	EXPECT_EQ(batches[0].status, LESH_ERR_INVAL);
 }
@@ -313,12 +313,12 @@ TEST(UiAutosuggest, TheComputePathTakesNothingFromTheHeap) {
 	lesh::leshper::state s = suggest_fixture::line(line);
 
 	// Warm once: the first walk is where a lazily-grown arena would grow.
-	std::vector<reactor_batch> warm = fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	lesh::tl::vector<reactor_batch> warm = fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(warm.size(), 1u);
 
 	auto& counters = lesh::tl::metrics::allocations();
 	const std::size_t heap_before = counters.heap_allocations;
-	const std::vector<reactor_batch> again =
+	const lesh::tl::vector<reactor_batch> again =
 		fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	EXPECT_EQ(counters.heap_allocations, heap_before);
 	EXPECT_EQ(again.size(), 1u);
@@ -341,7 +341,7 @@ TEST(UiAutosuggest, TheSuggestionComesOutOfTheRealStoreToo) {
 	ASSERT_EQ(register_autosuggester(reg, self.get()), 1u);
 
 	const lesh::leshper::state s = suggest_fixture::line("git s");
-	std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	lesh::tl::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(batches.size(), 1u);
 	ASSERT_EQ(batches[0].proposals.size(), 1u);
 	EXPECT_EQ(batches[0].proposals[0].bytes, "git status --short");
@@ -380,13 +380,13 @@ TEST(UiAutosuggest, TheComputePathTakesNothingFromTheHeapOverTheRealStore) {
 
 	// Warm once: the first walk is where a lazily-grown arena, or a dedup table
 	// that has never been used on this thread, would grow.
-	std::vector<reactor_batch> warm = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	lesh::tl::vector<reactor_batch> warm = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(warm.size(), 1u);
 
 	auto& counters = lesh::tl::metrics::allocations();
 	const std::size_t heap_before = counters.heap_allocations;
 	const std::size_t growths_before = lesh::ui::history::store::scratch_growths();
-	const std::vector<reactor_batch> again = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	const lesh::tl::vector<reactor_batch> again = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	EXPECT_EQ(counters.heap_allocations, heap_before);
 	EXPECT_EQ(lesh::ui::history::store::scratch_growths(), growths_before);
 	EXPECT_EQ(again.size(), 1u);
@@ -683,7 +683,7 @@ TEST(UiAutosuggest, AStaleBatchIsNeverAcceptable) {
 	// action to read a proposal about text the buffer no longer holds.
 	suggest_fixture fixture{{"git status"}};
 	lesh::leshper::state s = suggest_fixture::line("git");
-	std::vector<reactor_batch> batches = fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	lesh::tl::vector<reactor_batch> batches = fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(batches.size(), 1u);
 
 	// The user types on before the batch comes back.

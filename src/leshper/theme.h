@@ -53,13 +53,13 @@
 // interned.
 
 #include "leshper/surface.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <string_view>
-#include <vector>
 
 namespace lesh::leshper {
 
@@ -222,7 +222,8 @@ public:
 	// A LITERAL PEN IS BOUND TO ITSELF (#310): an id with an empty name is one
 	// of `literals`, which the registry keeps sorted by id, and its row is the
 	// pen it was interned with.
-	void sync(const std::vector<std::string>& names, const std::vector<literal_pen>& literals = {}) {
+	void sync(const tl::vector<tl::small_string>& names,
+	          const tl::vector<literal_pen>& literals = {}) {
 		for (std::size_t id = _synced; id < names.size(); ++id) {
 			grow(static_cast<std::uint32_t>(id));
 			if (id != 0 && names[id].empty()) {
@@ -244,7 +245,7 @@ public:
 	[[nodiscard]] std::size_t size() const noexcept { return _pens.size(); }
 
 private:
-	[[nodiscard]] static const literal_pen* find_literal(const std::vector<literal_pen>& literals,
+	[[nodiscard]] static const literal_pen* find_literal(const tl::vector<literal_pen>& literals,
 	                                                    std::uint32_t id) noexcept {
 		const auto at = std::lower_bound(literals.begin(), literals.end(), id,
 		                                 [](const literal_pen& one, std::uint32_t want) { return one.id < want; });
@@ -261,7 +262,7 @@ private:
 			_pens.resize(static_cast<std::size_t>(id) + 1);
 	}
 
-	std::vector<entry> _pens;
+	tl::vector<entry> _pens;
 	std::size_t _synced = 0;
 };
 

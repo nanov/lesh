@@ -30,8 +30,8 @@ namespace {
 // A decorations value with one layer in it, which is what a single reactor
 // produces. `apply` takes its vectors by reference and swaps, so they are named
 // locals rather than temporaries.
-decorations one_layer(std::string_view reactor, std::vector<decoration_span> spans,
-                      std::vector<virtual_text> texts = {}) {
+decorations one_layer(std::string_view reactor, lesh::tl::vector<decoration_span> spans,
+                      lesh::tl::vector<virtual_text> texts = {}) {
 	decorations made;
 	made.apply(reactor, spans, texts);
 	return made;
@@ -147,10 +147,10 @@ TEST(LeshperDecorationNormalize, ALaterLayerPaintsOverAnEarlierOne) {
 	// something to say about one byte, and the one applied later is the one that
 	// said it last.
 	decorations marks;
-	std::vector<decoration_span> first{span(0, 6, 1)};
-	std::vector<virtual_text> none;
+	lesh::tl::vector<decoration_span> first{span(0, 6, 1)};
+	lesh::tl::vector<virtual_text> none;
 	marks.apply("highlighter", first, none);
-	std::vector<decoration_span> second{span(2, 4, 2)};
+	lesh::tl::vector<decoration_span> second{span(2, 4, 2)};
 	marks.apply("linter", second, none);
 
 	ASSERT_EQ(marks.spans().size(), 3u);
@@ -159,13 +159,13 @@ TEST(LeshperDecorationNormalize, ALaterLayerPaintsOverAnEarlierOne) {
 
 TEST(LeshperDecorationNormalize, AReactorsNewBatchReplacesItsOwnAndNobodyElses) {
 	decorations marks;
-	std::vector<virtual_text> none;
-	std::vector<decoration_span> highlighter{span(0, 4, 1)};
+	lesh::tl::vector<virtual_text> none;
+	lesh::tl::vector<decoration_span> highlighter{span(0, 4, 1)};
 	marks.apply("highlighter", highlighter, none);
-	std::vector<decoration_span> suggester{span(8, 12, 2)};
+	lesh::tl::vector<decoration_span> suggester{span(8, 12, 2)};
 	marks.apply("suggester", suggester, none);
 
-	std::vector<decoration_span> again{span(0, 2, 2)};
+	lesh::tl::vector<decoration_span> again{span(0, 2, 2)};
 	marks.apply("highlighter", again, none);
 
 	ASSERT_EQ(marks.layers().size(), 2u);
@@ -183,12 +183,12 @@ TEST(LeshperDecorationNormalize, ApplyHandsTheCallersVectorsBackWithTheirCapacit
 	// defeating the pooling on the very path it was built for - so `apply` swaps
 	// and the caller gets the previous batch's storage back to refill.
 	decorations marks;
-	std::vector<decoration_span> spans{span(0, 4, 1)};
-	std::vector<virtual_text> texts{virtual_text{4, "abc", 1}};
+	lesh::tl::vector<decoration_span> spans{span(0, 4, 1)};
+	lesh::tl::vector<virtual_text> texts{virtual_text{4, "abc", 1}};
 	marks.apply("r", spans, texts);
 	EXPECT_TRUE(spans.empty());
 
-	std::vector<decoration_span> next{span(0, 2, 1)};
+	lesh::tl::vector<decoration_span> next{span(0, 2, 1)};
 	next.reserve(64);
 	marks.apply("r", next, texts);
 	// What came back is the FIRST batch's vector, contents and all.
@@ -198,9 +198,9 @@ TEST(LeshperDecorationNormalize, ApplyHandsTheCallersVectorsBackWithTheirCapacit
 
 TEST(LeshperDecorationNormalize, ForgetDropsOneLayerAndClearDropsThemAll) {
 	decorations marks;
-	std::vector<virtual_text> none;
-	std::vector<decoration_span> a{span(0, 4, 1)};
-	std::vector<decoration_span> b{span(4, 8, 2)};
+	lesh::tl::vector<virtual_text> none;
+	lesh::tl::vector<decoration_span> a{span(0, 4, 1)};
+	lesh::tl::vector<decoration_span> b{span(4, 8, 2)};
 	marks.apply("a", a, none);
 	marks.apply("b", b, none);
 
@@ -217,8 +217,8 @@ TEST(LeshperDecorationNormalize, ForgetDropsOneLayerAndClearDropsThemAll) {
 
 TEST(LeshperDecorationNormalize, VirtualTextsSortByOffsetAndTiesKeepEmissionOrder) {
 	decorations marks;
-	std::vector<decoration_span> none;
-	std::vector<virtual_text> texts{virtual_text{9, "late", 0}, virtual_text{2, "first", 0},
+	lesh::tl::vector<decoration_span> none;
+	lesh::tl::vector<virtual_text> texts{virtual_text{9, "late", 0}, virtual_text{2, "first", 0},
 	                                virtual_text{2, "second", 0}, virtual_text{2, "", 0}};
 	marks.apply("r", none, texts);
 
@@ -538,8 +538,8 @@ TEST(LeshperDecorationLayout, VirtualTextAtTheEndOfTheLineIsDrawnAndTheCursorIsN
 	// land, which is where the TYPED text ends.
 	cluster_pool pool;
 	decorations marks;
-	std::vector<decoration_span> none;
-	std::vector<virtual_text> texts{virtual_text{4, " hello", 2}};
+	lesh::tl::vector<decoration_span> none;
+	lesh::tl::vector<virtual_text> texts{virtual_text{4, " hello", 2}};
 	marks.apply("suggester", none, texts);
 	const style_table table = two_pens(RED, BLUE);
 
@@ -564,8 +564,8 @@ TEST(LeshperDecorationLayout, VirtualTextAtTheEndOfTheLineIsDrawnAndTheCursorIsN
 TEST(LeshperDecorationLayout, VirtualTextInTheMiddleOfTheLinePushesTheTextAfterItAlong) {
 	cluster_pool pool;
 	decorations marks;
-	std::vector<decoration_span> none;
-	std::vector<virtual_text> texts{virtual_text{2, "XY", 1}};
+	lesh::tl::vector<decoration_span> none;
+	lesh::tl::vector<virtual_text> texts{virtual_text{2, "XY", 1}};
 	marks.apply("r", none, texts);
 	const style_table table = two_pens(RED, BLUE);
 
@@ -592,8 +592,8 @@ TEST(LeshperDecorationLayout, TheCursorLandsBeforeVirtualTextAtItsOwnOffset) {
 	// rule from "the cursor goes wherever the walk had got to".
 	cluster_pool pool;
 	decorations marks;
-	std::vector<decoration_span> none;
-	std::vector<virtual_text> texts{virtual_text{2, "XY", 1}};
+	lesh::tl::vector<decoration_span> none;
+	lesh::tl::vector<virtual_text> texts{virtual_text{2, "XY", 1}};
 	marks.apply("r", none, texts);
 	const style_table table = two_pens(RED, BLUE);
 
@@ -611,9 +611,9 @@ TEST(LeshperDecorationLayout, TheCursorLandsBeforeVirtualTextAtItsOwnOffset) {
 TEST(LeshperDecorationLayout, VirtualTextWrapsAtTheEdgeAndSplitsNoCluster) {
 	cluster_pool pool;
 	decorations marks;
-	std::vector<decoration_span> none;
+	lesh::tl::vector<decoration_span> none;
 	// Two two-column clusters of virtual text, at a width that leaves one column.
-	std::vector<virtual_text> texts{
+	lesh::tl::vector<virtual_text> texts{
 		virtual_text{3, "\xE4\xB8\xAD\xE4\xB8\xAD", 2}};
 	marks.apply("r", none, texts);
 	const style_table table = two_pens(RED, BLUE);
@@ -640,8 +640,8 @@ TEST(LeshperDecorationLayout, VirtualTextAtTheEndOfAFullRowPutsTheCursorOnTheNex
 	// starts on the row it moved to.
 	cluster_pool pool;
 	decorations marks;
-	std::vector<decoration_span> none;
-	std::vector<virtual_text> texts{virtual_text{4, "zz", 2}};
+	lesh::tl::vector<decoration_span> none;
+	lesh::tl::vector<virtual_text> texts{virtual_text{4, "zz", 2}};
 	marks.apply("r", none, texts);
 	const style_table table = two_pens(RED, BLUE);
 
@@ -661,8 +661,8 @@ TEST(LeshperDecorationLayout, VirtualTextAtTheEndOfAFullRowPutsTheCursorOnTheNex
 TEST(LeshperDecorationLayout, AVirtualTextPastTheEndOfTheBufferIsNotDrawn) {
 	cluster_pool pool;
 	decorations marks;
-	std::vector<decoration_span> none;
-	std::vector<virtual_text> texts{virtual_text{40, "stale", 2}};
+	lesh::tl::vector<decoration_span> none;
+	lesh::tl::vector<virtual_text> texts{virtual_text{40, "stale", 2}};
 	marks.apply("r", none, texts);
 	const style_table table = two_pens(RED, BLUE);
 
@@ -684,8 +684,8 @@ TEST(LeshperDecorationLayout, VirtualBytesAreBufferBytesAndAnEscapeInThemPaintsN
 	// `%{ %}` folklore #114 exists to prevent.
 	cluster_pool pool;
 	decorations marks;
-	std::vector<decoration_span> none;
-	std::vector<virtual_text> texts{virtual_text{2, "\x1B[31mQ", 0}};
+	lesh::tl::vector<decoration_span> none;
+	lesh::tl::vector<virtual_text> texts{virtual_text{2, "\x1B[31mQ", 0}};
 	marks.apply("r", none, texts);
 
 	layout_input in = sized(10, 4);
@@ -718,8 +718,8 @@ TEST(LeshperDecorationReplay, TwoStatesDifferingOnlyInTheirDecorationsAreEqual) 
 	apply_edit(second, position{}, position{}, "echo hi");
 	ASSERT_TRUE(first == second);
 
-	std::vector<decoration_span> spans{span(0, 4, 1)};
-	std::vector<virtual_text> texts{virtual_text{7, " there", 2}};
+	lesh::tl::vector<decoration_span> spans{span(0, 4, 1)};
+	lesh::tl::vector<virtual_text> texts{virtual_text{7, " there", 2}};
 	first.marks.apply("highlighter", spans, texts);
 
 	EXPECT_TRUE(first == second) << "decorations are derived, not typed input";
@@ -733,8 +733,8 @@ TEST(LeshperDecorationReplay, ACopiedStateCarriesItsDecorationsWithIt) {
 	// undo boundary and by every test that snapshots one, and decorations that
 	// did not travel would be a picture that changed when nothing did.
 	state original;
-	std::vector<decoration_span> spans{span(0, 4, 1)};
-	std::vector<virtual_text> texts;
+	lesh::tl::vector<decoration_span> spans{span(0, 4, 1)};
+	lesh::tl::vector<virtual_text> texts;
 	original.marks.apply("h", spans, texts);
 
 	const state copied = original;

@@ -20,6 +20,8 @@
 #include "leshper/registry.h"
 #include "leshper/state.h"
 
+#include "leshtl_print.h"
+
 #include <gtest/gtest.h>
 
 #include <cstddef>
