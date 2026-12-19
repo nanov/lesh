@@ -202,7 +202,14 @@ public:
 			std::memcpy(fresh + _size, text.data(), text.size());
 			adopt(fresh, grown(wanted));
 		} else {
-			std::memmove(data() + _size, text.data(), text.size());
+			// No overlap is possible: a source inside this string ends at or
+			// before `_size`, where the copy starts. One byte - a cell's ASCII
+			// cluster, the blitter's commonest append - skips the call.
+			char* const at = data() + _size;
+			if (text.size() == 1)
+				*at = text.front();
+			else
+				std::memcpy(at, text.data(), text.size());
 		}
 		set_size(wanted);
 		return *this;

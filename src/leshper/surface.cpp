@@ -4,6 +4,7 @@
 #include "leshtl/small_string.h"
 #include "leshtl/vector_edit.h"
 
+#include <algorithm>
 #include <array>
 
 namespace lesh::leshper {
@@ -88,7 +89,18 @@ surface::surface(std::uint16_t columns, std::uint16_t rows) { resize(columns, ro
 void surface::resize(std::uint16_t columns, std::uint16_t rows) {
 	_columns = columns;
 	_rows = rows;
-	tl::assign(_cells, static_cast<std::size_t>(columns) * rows, blank_cell);
+	// Every layout sizes its surface to zero and then to the frame, so this
+	// runs on thousands of cells per render. `blank_cell` is a value-initialised
+	// cell, so the cells `resize` adds are blank already and only the ones kept
+	// are overwritten: one write per cell, as `std::vector::assign` made.
+	static_assert(blank_cell == cell{});
+	const std::size_t count = static_cast<std::size_t>(columns) * rows;
+	if (count > _cells.capacity())
+		_cells.reserve(count > 2 * _cells.capacity() ? count : 2 * _cells.capacity());
+	if (count < _cells.size())
+		_cells.truncate(count);
+	std::fill(_cells.begin(), _cells.end(), blank_cell);
+	_cells.resize(count);
 	if (rows != 0 && _hard_rows.capacity() < hard_rows_reserved)
 		_hard_rows.reserve(hard_rows_reserved);
 	tl::assign(_hard_rows, rows, true);

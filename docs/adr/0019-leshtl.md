@@ -546,3 +546,88 @@ On Linux the target links with `-Wl,--exclude-libs,ALL`. An ELF executable
 exports nothing without `-rdynamic`; the flag keeps the static archives'
 symbols out of the dynamic table if anything ever adds one. It is untested: the
 owner's machine is macOS.
+
+## Stage 6b: the line editor
+
+`src/leshper/` uses none of the banned STL, and the guard holds the directory
+whole. Before this stage it had 293 banned uses in 28 files; nine smaller files
+were already clean and listed one by one.
+
+The replacements:
+
+- **`tl::small_string<N>`** (`small_string.h`, N = 23 by default) for every
+  `std::string`. The editor makes and drops short strings on the keystroke path
+  (a keymap layer's name, a held key prefix, an action name), and libc++'s
+  22-byte small-string buffer is what kept them off the heap; `tl::string` has
+  none on purpose. A spilled block is kept across `clear`. `replace`, `insert`
+  and `erase` work in place, which is what `text_buffer` and the undo arena
+  need. It converts to and from `std::string_view` implicitly, so the editor's
+  aggregates keep their initialisers.
+- **`tl::vector`** for every `std::vector`, with `insert_at`, `erase_at`,
+  `assign` and `erase_if` as free functions in `vector_edit.h`. `tl::vector`
+  stays append-only. `assign` grows to at least twice the old capacity, as
+  `std::vector::assign` does in practice: `surface::resize` calls it every
+  frame, and with an exact reserve a terminal resized back and forth
+  reallocated on a size it had already held.
+- **`tl::ordered_name_table<T>`** for the three `std::map<std::string, T,
+  std::less<>>`s (actions, reactors, keymaps). It is a `name_table` plus a
+  vector of pointers sorted by name, so lookups stay hashed, addresses stay
+  stable, and `lesh_action_name(index)`, the keymap listing and the reactor run
+  order keep their name order. A `name_table` name is not NUL-terminated, and
+  `lesh_invocation::action_name` is a C string, so `action_entry` carries its
+  own copy of the name.
+
+**The last `shared_ptr` in src/.** `state::context` was a
+`std::shared_ptr<editing_context>`, so that copying a state (the replay
+tests, the loop's `zi` save and restore) shared the user's bindings instead of
+forking them (#118). It is a `context_handle` now, and `state.h` states the
+lifetime: the state that built the context owns it and frees it; every copy
+borrows it and frees nothing, so a copy must not outlive its owner; assignment
+between two handles of the same context leaves ownership where it was, so the
+`zi` restore (`_state = std::move(saved)`) never frees the context the owner is
+about to use. No copy lesh makes outlives its owner; the `Leshper*` and `Ui*`
+suites exercise every copy under ASan.
+
+The input decoder's private paths take a `tl::function_ref<void(event&&)>`
+sink; `feed` and `expire` stay templates over whatever list the caller keeps.
+`cluster_pool` keeps non-ASCII grapheme clusters in a `name_table` and hands out
+the table's own bytes as views, and ASCII clusters as views into a static
+array. `surface` reserves 64 hard-row flags on its first resize: the
+`std::vector<bool>` it replaces held that many bits in one word, so a frame
+growing from one row to a few never reallocated, and
+`AResizeAllocatesOnlyForASizeLargerThanAnySeen` caught the difference.
+
+`AllocationTest.EditingALineOnAWarmEditorCostsNoHeap` types a line into a warm
+editor and then deletes back a character and a word, kills to either end,
+yanks, undoes and moves to the start, and asserts no malloc. The insert alone
+was already `ATypedCharacterCostsTheEditorNoHeap`'s.
+
+Callers outside the editor changed where they named its containers:
+`src/ui/loop.{h,cpp}`, `src/ui/reactor_call.h` (now clean),
+`src/ui/completion.{h,cpp}` (a `quote_into` overload for the editor's
+string), `src/ui/consoles.cpp`, `tools/bench.cpp` and the tests.
+`tests/unit/leshtl_print.h` streams a `small_string` into a gtest message.
+
+`dyld_info -imports` on the system-allocator release build: 50 libc++ imports
+before, 44 after. The four `__shared_weak_count` symbols are gone, and so are
+`basic_string::erase` and `basic_string::insert(const_iterator, char)`.
+libc++abi stays at 25 and libSystem at 229.
+
+Release, system allocator, `lesh_bench editor` in ns per operation, median of
+7 interleaved runs of each binary (each run itself a median of 5), base e143781
+plus the bench commit. The load average was 10 to 12, so a few percent either
+way is noise:
+
+| case | before | after |
+|---|---:|---:|
+| keystroke (type `x`, backspace) | 209.1 | 215.1 |
+| edit + render, 60-byte line | 2454.5 | 2454.9 |
+| edit + render, 2000-byte line | 19044.1 | 19213.8 |
+| paste a 100 KB line, then clear | 4140.4 | 4100.8 |
+
+The first conversion made the 2000-byte redraw 4% slower, consistently.
+`surface::resize` runs twice per layout (to zero, then to the frame), and
+`tl::vector::resize` value-initialises each new cell before the fill writes it
+again, where `std::vector::assign` wrote it once. Since a value-initialised
+`cell` is `blank_cell`, `surface::resize` now fills only the cells it keeps and
+lets `resize` blank the rest.
