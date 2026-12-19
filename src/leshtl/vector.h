@@ -31,9 +31,9 @@ namespace lesh::tl {
 
 template <typename T>
 class vector {
-	static_assert(alignof(T) <= alignof(std::max_align_t),
-	              "the block is only aligned to max_align_t");
-
+	// T may be incomplete where the vector is declared, as std::vector allows
+	// (a member of a class that the element type's header only names); the
+	// alignment is checked where a block is taken.
 public:
 	using value_type = T;
 	using size_type = std::size_t;
@@ -177,6 +177,31 @@ public:
 
 	void clear() noexcept { truncate(0); }
 
+	// Removes [first, last), moving the tail down over it; returns where the
+	// tail now starts. O(tail): for the cold lists that need it (a registered
+	// builtin removed, a directory-stack entry popped from the middle).
+	iterator erase(const_iterator first, const_iterator last) {
+		T* const to = _data + (first - _data);
+		const size_type gone = static_cast<size_type>(last - first);
+		if (gone == 0)
+			return to;
+		T* const from = to + gone;
+		for (T* at = from; at != _data + _size; ++at)
+			*(at - gone) = std::move(*at);
+		truncate(_size - gone);
+		return to;
+	}
+	iterator erase(const_iterator at) { return erase(at, at + 1); }
+
+	// Inserts `one` before `at`, moving the tail up by one. O(tail), as `erase`.
+	iterator insert(const_iterator at, T one) {
+		const size_type index = static_cast<size_type>(at - _data);
+		emplace_back(std::move(one));
+		for (size_type i = _size - 1; i > index; --i)
+			std::swap(_data[i], _data[i - 1]);
+		return _data + index;
+	}
+
 	void swap(vector& other) noexcept {
 		std::swap(_data, other._data);
 		std::swap(_size, other._size);
@@ -201,6 +226,8 @@ private:
 	}
 
 	void relocate(size_type wanted) {
+		static_assert(alignof(T) <= alignof(std::max_align_t),
+		              "the block is only aligned to max_align_t");
 		T* const fresh = static_cast<T*>(tl::alloc(wanted * sizeof(T)));
 		if (fresh == nullptr)
 			throw std::bad_alloc{};
@@ -229,5 +256,27 @@ private:
 	size_type _size = 0;
 	size_type _capacity = 0;
 };
+
+// `std::erase_if` and `std::erase` for this vector: the kept elements moved down
+// in order, one pass. Answers how many went.
+template <typename T, typename Predicate>
+std::size_t erase_if(vector<T>& v, Predicate drop) {
+	std::size_t kept = 0;
+	for (std::size_t at = 0; at < v.size(); ++at) {
+		if (drop(v[at]))
+			continue;
+		if (kept != at)
+			v[kept] = std::move(v[at]);
+		++kept;
+	}
+	const std::size_t gone = v.size() - kept;
+	v.truncate(kept);
+	return gone;
+}
+
+template <typename T, typename U>
+std::size_t erase(vector<T>& v, const U& value) {
+	return erase_if(v, [&value](const T& one) { return one == value; });
+}
 
 } // namespace lesh::tl

@@ -117,6 +117,7 @@ public:
 		return *this;
 	}
 
+	string& append(const char* bytes, std::size_t count) { return append(std::string_view{bytes, count}); }
 	string& push_back(char one) { return append(std::string_view{&one, 1}); }
 	string& operator+=(std::string_view text) { return append(text); }
 	string& operator+=(char one) { return push_back(one); }
@@ -138,6 +139,26 @@ public:
 		if (_data != nullptr)
 			_data[0] = '\0';
 	}
+
+	// Cut to `wanted` bytes, or grown with NULs to it.
+	void resize(std::size_t wanted) {
+		if (wanted > _size) {
+			reserve(wanted);
+			std::memset(_data + _size, 0, wanted - _size);
+		}
+		_size = wanted;
+		if (_data != nullptr)
+			_data[_size] = '\0';
+	}
+
+	void pop_back() noexcept {
+		--_size;
+		_data[_size] = '\0';
+	}
+
+	[[nodiscard]] std::size_t capacity() const noexcept { return _capacity; }
+	[[nodiscard]] const char* begin() const noexcept { return data(); }
+	[[nodiscard]] const char* end() const noexcept { return data() + _size; }
 
 	friend bool operator==(const string& a, std::string_view b) noexcept { return a.view() == b; }
 	friend bool operator==(const string& a, const string& b) noexcept { return a.view() == b.view(); }
