@@ -248,10 +248,10 @@ TEST_F(Emulate, WithNoOperandItNamesTheEmulation) {
 TEST_F(Emulate, ItSwitchesLeshsZshReadings) {
 	EXPECT_EQ(capture("s=abc; echo $s[1]; emulate sh; echo $s[1]; emulate zsh; echo $s[1]"),
 	          "a\nabc[1]\na\n");
-	// Under ksharrays not even an Array is subscripted unbraced (D6). `$a` is
-	// still every element, split: 0-based ksharrays is its own ticket.
+	// Under ksharrays not even an Array is subscripted unbraced (D6), and
+	// `$a` is its first element (#345).
 	EXPECT_EQ(capture("a=(x y); emulate bash; echo $a[2] $#a; emulate lesh; echo $a[2] $#a"),
-	          "x y[2] 0a\ny 2\n");
+	          "x[2] 0a\ny 2\n");
 }
 
 // `set -o zsh` is `emulate zsh`, `set +o zsh` is `emulate sh` (#329), and

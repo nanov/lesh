@@ -1141,7 +1141,8 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 					report("unset: %s: %s", argv[i], r.error != nullptr ? r.error : "bad subscript");
 					return {2};
 				}
-				if (!state.clear_element(name, r.value)) {
+				if (!state.clear_element(name, zsh_opt::subscript_index(
+				                                   r.value, state.opts().on(zsh_opt::opt::ksharrays)))) {
 					shell_state::report_readonly("unset", name);
 					status = 2;
 				}

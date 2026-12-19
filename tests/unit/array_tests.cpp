@@ -473,13 +473,14 @@ TEST_F(ExpanderArray, SubscriptsChainLeftToRight) {
 }
 
 // ksharrays and posixidentifiers (#329, D6): no unbraced subscript or count
-// binds, not even to an Array - ADR-0014's Array-only fallback is gone.
+// binds, not even to an Array - ADR-0014's Array-only fallback is gone - and
+// `$f` is the first element (#345).
 TEST_F(ExpanderArray, UnderKshArraysNoUnbracedSubscriptBinds) {
 	ASSERT_TRUE(state.set("s", "xyz"));
 	set("f", {"a", "b"});
 	EXPECT_EQ(expand("echo $s[1] $#s $nosuch[1] $f[2] $#f",
 	                 zsh_opt::option_flags{zsh_opt::preset_flags(emulation::sh)}),
-	          (strings{"echo", "xyz[1]", "0s", "[1]", "a", "b[2]", "0f"}));
+	          (strings{"echo", "xyz[1]", "0s", "[1]", "a[2]", "0f"}));
 }
 
 TEST_F(ExpanderArray, WithTheOptionAnUnbracedSubscriptBindsToAnything) {
@@ -487,6 +488,39 @@ TEST_F(ExpanderArray, WithTheOptionAnUnbracedSubscriptBindsToAnything) {
 	EXPECT_EQ(expand("echo $s[1] $#s x$nosuch[1]x $#nosuch", true),
 	          (strings{"echo", "x", "3", "xx", "0"}));
 }
+
+// ksharrays in full (#345): subscripts count from 0, a negative one from the
+// end, and a name without one is its first element.
+TEST_F(ExpanderArray, UnderKshArraysSubscriptsCountFromZero) {
+	set("f", {"x", "yy", "z"});
+	ASSERT_TRUE(state.set("s", "abc"));
+	const zsh_opt::option_flags ksh{zsh_opt::flag(zsh_opt::opt::ksharrays)};
+	EXPECT_EQ(expand("echo ${f[0]} ${f[2]} x${f[3]}x ${f[-1]} ${f[0,1]} ${s[0]}", ksh),
+	          (strings{"echo", "x", "z", "xx", "z", "x", "yy", "a"}));
+	EXPECT_EQ(expand("echo $f ${f} ${#f} ${#f[1]} ${#f[@]} ${f[@]}", ksh),
+	          (strings{"echo", "x", "x", "1", "2", "3", "x", "yy", "z"}));
+	EXPECT_EQ(expand("echo ${f[1]} $f", zsh_opt::option_flags{0}),
+	          (strings{"echo", "x", "x", "yy", "z"}));
+}
+
+TEST(ShellStateArray, UnderKshArraysAScalarWriteIsElementZero) {
+	shell_state state;
+	const std::string_view ab[] = {"a", "b"};
+	ASSERT_TRUE(state.set_array("f", ab));
+	state.mutable_opts().set(zsh_opt::opt::ksharrays, true);
+	ASSERT_TRUE(state.set("f", "c"));
+	EXPECT_EQ(elements_of(state, "f"), (strings{"c", "b"}));
+	bool is_set = false;
+	EXPECT_EQ(state.read_number("f", is_set), 0);  // "c" is no number
+	ASSERT_TRUE(state.set("f", int64_t{7}));
+	EXPECT_EQ(state.read_number("f", is_set), 7);
+	EXPECT_TRUE(is_set);
+}
+
+static_assert(zsh_opt::subscript_index(0, true) == 1);
+static_assert(zsh_opt::subscript_index(-1, true) == -1);
+static_assert(zsh_opt::subscript_index(INT64_MAX, true) == INT64_MAX);
+static_assert(zsh_opt::subscript_index(0, false) == 0);
 
 TEST_F(ExpanderArray, OnlyOneUnbracedSubscriptBinds) {
 	set("f", {"abcd"});

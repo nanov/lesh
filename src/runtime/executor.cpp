@@ -3368,8 +3368,10 @@ bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index 
 		return true;
 	bool ok = false;
 	if (_state.is_array(name)) {
+		// Under ksharrays `f+=v` is `f[0]+=v`, as `$f` is `${f[0]}` (#345).
 		const std::string_view one[] = {value};
-		ok = _state.append_array(name, one);
+		ok = _state.opts().on(zsh_opt::opt::ksharrays) ? _state.append_element(name, 1, value)
+		                                               : _state.append_array(name, one);
 	} else {
 		ok = _state.append_scalar(name, value);
 	}
@@ -3420,6 +3422,9 @@ bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n
 	if (expansion_failed(ex))
 		return true;
 	const std::span<const std::string_view> with{values.data(), values.size()};
+	const bool ksh = _state.opts().on(zsh_opt::opt::ksharrays);  // 0-based (#345)
+	first = zsh_opt::subscript_index(first, ksh);
+	last = zsh_opt::subscript_index(last, ksh);
 	bool ok = false;
 	if (list || range)
 		ok = _state.splice(name, first, range ? last : first, with);

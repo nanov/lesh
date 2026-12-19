@@ -678,8 +678,15 @@ std::string shell_state::logical_working_directory() const {
 int64_t shell_state::read_number(std::string_view name, bool& is_set) const {
 	std::string_view text;
 	is_set = lookup(name, text);
-	if (!is_set)
-		return 0;  // unset is zero, not an error
+	if (!is_set) [[unlikely]] {
+		// Under ksharrays an Array reads as its first element here too (#345).
+		parameter_value v;
+		if (!_options.on(zsh_opt::opt::ksharrays) || !lookup_value(name, v) || !v.is_array ||
+		    v.elements.count == 0)
+			return 0;  // unset is zero, not an error
+		text = v.elements[0];
+		is_set = true;
+	}
 	// THE SECOND PLACE A LITERAL IS BUILT, and it had the same undefined behaviour
 	// arithmetic.cpp's parse_number did (#59): `value * 10 + digit` in an int64_t
 	// overflows on any value past INT64_MAX, and `-value` overflows again at the
@@ -813,9 +820,13 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 		// The environment moves unless the name was already in it with this
 		// very value: `PATH="$PATH"` and a `cd .` rebuild nothing (#288).
 		const bool unchanged = in_environment(it->second) && it->second.value == value;
-		// A scalar write over an Array makes the name a scalar again (#283).
-		if (it->second.array_slot != 0)
+		// A scalar write over an Array makes the name a scalar again (#283),
+		// except under ksharrays, where it is a write to `name[0]` (#345).
+		if (it->second.array_slot != 0) [[unlikely]] {
+			if (_options.on(zsh_opt::opt::ksharrays))
+				return set_element(name, 1, value);
 			release_array(it->second);
+		}
 		// Assigned into the string it has: a value that fits reuses its storage,
 		// so a re-set allocates nothing (#276).
 		it->second.value = value;

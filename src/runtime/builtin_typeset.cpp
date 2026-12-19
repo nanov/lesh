@@ -591,9 +591,12 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				continue;
 			}
 			std::vector<std::string_view> with(op->values.begin(), op->values.end());
-			const bool ok = op->list || op->range
-				? state.splice(name, op->first, op->range ? op->last : op->first, with)
-				: state.set_element(name, op->first, with[0]);
+			// Named above as written; written here 0-based under ksharrays (#345).
+			const bool ksh = state.opts().on(zsh_opt::opt::ksharrays);
+			const int64_t from = zsh_opt::subscript_index(op->first, ksh);
+			const int64_t to = zsh_opt::subscript_index(op->range ? op->last : op->first, ksh);
+			const bool ok = op->list || op->range ? state.splice(name, from, to, with)
+			                                      : state.set_element(name, from, with[0]);
 			if (!ok) {
 				shell_state::report_readonly(who, name);
 				status = 1;

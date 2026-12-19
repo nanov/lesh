@@ -227,7 +227,7 @@ static_assert(kLocalOptions >= 0 && kLocalTraps >= 0 && kLocalPatterns >= 0);
 enum class opt : uint8_t {
 	shwordsplit,          // an unquoted Array element splits (scalars: #329 ticket)
 	globsubst,            // an expansion's value is a pattern
-	ksharrays,            // `$f[1]` is `$f` then `[1]`
+	ksharrays,            // 0-based subscripts, `$f` is `${f[0]}`, `$f[1]` is `$f` then `[1]`
 	posixidentifiers,     // `$#f` is `$#` then `f`
 	posixbuiltins,        // `readonly` is the POSIX special builtin
 	bashrematch,          // `=~` fills BASH_REMATCH, not MATCH/match
@@ -256,6 +256,14 @@ static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),
 
 [[nodiscard]] constexpr uint32_t flag(opt o) noexcept {
 	return uint32_t{1} << static_cast<unsigned>(o);
+}
+
+// A subscript as written, as the 1-based index every array reader takes
+// (#345). Under ksharrays one counts from 0, as zsh's getarg does it: a
+// non-negative subscript moves up by one, a negative one still counts back
+// from the end. Both ends of a range move.
+[[nodiscard]] constexpr int64_t subscript_index(int64_t written, bool ksharrays) noexcept {
+	return ksharrays && written >= 0 && written != INT64_MAX ? written + 1 : written;
 }
 
 // The word a preset gives the options lesh reads.
