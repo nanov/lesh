@@ -754,6 +754,59 @@ TEST_F(AllocationTest, ATypedCharacterCostsTheEditorNoHeap) {
 	EXPECT_EQ(mallocs_during([&] { accept(); }), 0u) << "the accept reached the heap";
 }
 
+TEST_F(AllocationTest, EditingALineOnAWarmEditorCostsNoHeap) {
+	// #350 stage 6b. `ATypedCharacterCostsTheEditorNoHeap` covers the insert;
+	// this covers the rest of what a hand does to a line: delete back a
+	// character and a word, kill to either end, yank it back, undo, move to the
+	// start. Each of those writes the buffer, the undo arena or the kill store,
+	// and all three are leshtl containers that keep their capacity, so after a
+	// few lines of the same shape the next one costs nothing.
+	using namespace lesh::leshper;
+	log::shutdown();
+
+	state s;
+	const std::string line = "git log --oneline --graph --decorate --all | head -40";
+	const key_modifiers ctrl{.ctrl = true};
+	const auto press = [&](char32_t c, key_modifiers with = {}) {
+		(void)step(s, key_event::of(c, with));
+	};
+	const auto edit_line = [&] {
+		for (const char c : line)
+			press(static_cast<char32_t>(c));
+		for (int i = 0; i < 3; ++i)
+			press(U'w', ctrl);                              // delete_backward_word
+		press(U'y', ctrl);                                  // yank
+		for (int i = 0; i < 5; ++i)
+			(void)step(s, key_event::of(named_key::backspace));
+		press(U'_', ctrl);                                  // undo
+		press(U'_', ctrl);
+		for (int i = 0; i < 4; ++i)
+			(void)step(s, key_event::of(named_key::left));
+		press(U'k', ctrl);                                  // kill_line
+		press(U'a', ctrl);                                  // beginning_of_line
+		press(U'y', ctrl);
+		press(U'u', ctrl);                                  // unix_line_discard
+		press(U'u', ctrl);
+	};
+	// What `accept_current_line` does to the editor.
+	const auto accept = [&] {
+		apply_edit(s, position{}, s.buffer.end_position(), "");
+		s.undo.reset();
+	};
+
+	std::string edited;
+	for (int i = 0; i < 4; ++i) {
+		edit_line();
+		edited = std::string{s.buffer.text()};
+		accept();
+	}
+	ASSERT_NE(edited, line) << "the edits below would be measuring nothing";
+
+	const size_t counted = mallocs_during([&] { edit_line(); });
+	EXPECT_EQ(counted, 0u) << "editing a line on a warm editor reached the heap";
+	EXPECT_EQ(std::string{s.buffer.text()}, edited) << "the measured round edited differently";
+}
+
 TEST_F(AllocationTest, DecodingKittyKeysAndTerminalReportsCostsNoHeap) {
 	// #278: the `CSI ... u` grammar is parsed into fixed-size fields and the
 	// query's answers are one bit each, so a warm decoder - its held-prefix
