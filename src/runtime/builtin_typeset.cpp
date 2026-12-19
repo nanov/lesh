@@ -29,6 +29,7 @@
 #include "runtime/pattern.h"
 #include "runtime/shell_state.h"
 #include "substrate/numeric.h"
+#include "leshtl/decimal.h"
 
 #include <algorithm>
 #include <array>
@@ -36,10 +37,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 namespace lesh::runtime {
 
@@ -359,7 +358,7 @@ void put_declaration(output_sink& out, const shell_state& state, const described
 		}
 		out.put(c);
 		if (number != 0) {
-			out.put(std::to_string(number));
+			out.put(tl::decimal{number});
 			open = false;
 		}
 	};
@@ -398,7 +397,7 @@ void put_attribute_words(output_sink& out, const described& d) {
 	const auto sized = [&](std::string_view w) {
 		word(w);
 		if (d.width != 0)
-			word(std::to_string(d.width));
+			word(tl::decimal{d.width});
 	};
 	if ((d.attrs & attr::attr_integer) != 0)
 		word("integer");
@@ -451,12 +450,21 @@ void put_listing(output_sink& out, const shell_state& state, const described& d,
 	}
 }
 
-const shell_state::variable_row* find_row(const std::vector<shell_state::variable_row>& rows,
+const shell_state::variable_row* find_row(const tl::vector<shell_state::variable_row>& rows,
                                           std::string_view name) {
 	for (const auto& row : rows)
 		if (row.name == name)
 			return &row;
 	return nullptr;
+}
+
+// An operand's values as views, for the array writers' spans.
+tl::vector<std::string_view> views_of(const tl::vector<tl::string>& values) {
+	tl::vector<std::string_view> out;
+	out.reserve(values.size());
+	for (const tl::string& one : values)
+		out.push_back(one.view());
+	return out;
 }
 
 } // namespace
@@ -578,24 +586,24 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			// already has, never made local by its own assignment.
 			if (make_local && !state.is_local(name)) {
 				// Named with its subscript, as zsh names it: `a[2]`, `a[1,3]`.
-				std::string element{name};
+				tl::string element{name};
 				element += '[';
-				element += std::to_string(op->first);
+				element += tl::decimal{op->first};
 				if (op->range) {
 					element += ',';
-					element += std::to_string(op->last);
+					element += tl::decimal{op->last};
 				}
 				element += ']';
 				complain(state, who, "%s: can't create local array elements", element.c_str());
 				status = 1;
 				continue;
 			}
-			std::vector<std::string_view> with(op->values.begin(), op->values.end());
+			const tl::vector<std::string_view> with = views_of(op->values);
 			// Named above as written; written here 0-based under ksharrays (#345).
 			const bool ksh = state.opts().on(zsh_opt::opt::ksharrays);
 			const int64_t from = zsh_opt::subscript_index(op->first, ksh);
 			const int64_t to = zsh_opt::subscript_index(op->range ? op->last : op->first, ksh);
-			const bool ok = op->list || op->range ? state.splice(name, from, to, with)
+			const bool ok = op->list || op->range ? state.splice(name, from, to, {with.data(), with.size()})
 			                                      : state.set_element(name, from, with[0]);
 			if (!ok) {
 				shell_state::report_readonly(who, name);
@@ -632,7 +640,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		if (o.array && !state.is_array(name)) {
 			std::string_view previous;
 			const bool had = !created && state.lookup(name, previous) && !previous.empty();
-			const std::string kept{previous};
+			const tl::string kept{previous};
 			const std::string_view one[] = {kept};
 			if (!state.set_array(name, std::span<const std::string_view>(one, had ? 1 : 0))) {
 				shell_state::report_readonly(who, name);
@@ -663,8 +671,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		if (has_value) {
 			bool ok = false;
 			if (list) {
-				std::vector<std::string_view> with(op->values.begin(), op->values.end());
-				ok = state.set_array(name, with);
+				const tl::vector<std::string_view> with = views_of(op->values);
+				ok = state.set_array(name, {with.data(), with.size()});
 			} else if (o.array) {
 				const std::string_view one[] = {op != nullptr ? std::string_view{op->values[0]}
 				                                              : value};
@@ -689,9 +697,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 namespace {
 
 // zsh's spelling of an option name: case and underscores do not count.
-std::string option_spelling(std::string_view word) {
-	std::string name;
-	name.reserve(word.size());
+tl::small_string option_spelling(std::string_view word) {
+	tl::small_string name;
 	for (const char c : word) {
 		if (c == '_')
 			continue;
@@ -719,7 +726,7 @@ int zsh_option_row(std::string_view name) noexcept { return zsh_opt::row(name); 
 bool apply_lesh_option(shell_state::options& opts, std::string_view name, bool enable) {
 	if (shell_state::apply_option_name(opts, name, enable))
 		return true;
-	if (shell_state::apply_option_name(opts, "no" + std::string{name}, !enable))
+	if (shell_state::apply_option_name(opts, tl::concat("no", name), !enable))
 		return true;
 	return name.size() > 2 && name.starts_with("no") &&
 	       shell_state::apply_option_name(opts, name.substr(2), !enable);
@@ -754,12 +761,12 @@ const zsh_option_alias* find_option_alias(std::string_view name) noexcept {
 // An alias, or `no` and an alias, rewritten to the option it names, as zsh's
 // optlookup finds them: the whole word first, then the word without its `no`.
 // Anything else is left as it is.
-void resolve_option_alias(std::string& name, bool& enable) {
+void resolve_option_alias(tl::small_string& name, bool& enable) {
 	const zsh_option_alias* alias = find_option_alias(name);
 	bool inverted = false;
-	if (alias == nullptr && name.size() > 2 && name.starts_with("no") &&
+	if (alias == nullptr && name.size() > 2 && name.view().starts_with("no") &&
 	    zsh_option_row(name) < 0) {
-		alias = find_option_alias(std::string_view{name}.substr(2));
+		alias = find_option_alias(name.view().substr(2));
 		inverted = alias != nullptr;
 	}
 	if (alias == nullptr)
@@ -833,7 +840,7 @@ bool refuses_change(const shell_state& state, std::string_view name, bool enable
 // resolved, a state option from the state, lesh's own option where lesh has
 // one and the recorded bit otherwise, `no` turning any of them around.
 option_query query_option(const shell_state& state, std::string_view word) {
-	std::string name = option_spelling(word);
+	tl::small_string name = option_spelling(word);
 	if (name.empty())
 		return option_query::unknown;
 	bool want = true;  // false when the word asks about the option's `no` form
@@ -844,15 +851,15 @@ option_query query_option(const shell_state& state, std::string_view word) {
 	// The word as lesh spells it first, so `noglob` is lesh's own option.
 	for (int pass = 0; pass < 2; ++pass) {
 		if (pass == 1) {
-			if (zsh_option_row(name) >= 0 || name.size() <= 2 || !name.starts_with("no"))
+			if (zsh_option_row(name) >= 0 || name.size() <= 2 || !name.view().starts_with("no"))
 				break;
-			name.erase(0, 2);
+			name.assign(name.view().substr(2));
 			want = !want;
 		}
 		if (const state_option which = state_option_named(name); which != state_option::none)
 			return answer(state_option_on(state, which), want);
 		for (const auto& row : shell_state::option_table())
-			if (!row.name.empty() && row.name == name)
+			if (!row.name.empty() && row.name == name.view())
 				return answer(state.opts().*row.field, want);
 		if (const int row = zsh_option_row(name); row >= 0)
 			return answer(state.zsh_option_on(static_cast<size_t>(row)), want);
@@ -868,7 +875,7 @@ enum class option_change { applied, unknown, refused };
 // then lesh's own option when it has one and a recorded one otherwise, the
 // name before the name without its `no`, as zsh looks them up.
 option_change apply_zsh_option(shell_state& state, std::string_view word, bool enable) {
-	std::string name = option_spelling(word);
+	tl::small_string name = option_spelling(word);
 	if (name.empty())
 		return option_change::unknown;
 	resolve_option_alias(name, enable);
@@ -885,8 +892,8 @@ option_change apply_zsh_option(shell_state& state, std::string_view word, bool e
 	if (apply_lesh_option(state.mutable_opts(), name, enable))
 		return option_change::applied;
 	int row = zsh_option_row(name);
-	if (row < 0 && name.size() > 2 && name.starts_with("no")) {
-		row = zsh_option_row(std::string_view{name}.substr(2));
+	if (row < 0 && name.size() > 2 && name.view().starts_with("no")) {
+		row = zsh_option_row(name.view().substr(2));
 		enable = !enable;
 	}
 	if (row < 0)
@@ -903,12 +910,29 @@ option_change apply_zsh_option(shell_state& state, std::string_view word, bool e
 // own table that no row names (`leshnici`, `autosuggest`, ...) has only
 // lesh's defaults, so it is listed when it is on.
 void list_set_options(const shell_state& state, output_sink& out) {
-	std::vector<std::pair<std::string_view, std::string>> lines;
+	// A line is its option's name, `no` in front when `negated`; sorted by the
+	// name and then by the text, as the pairs of name and text this was sorted.
+	struct line {
+		std::string_view key;
+		bool negated;
+		[[nodiscard]] bool operator<(const line& other) const noexcept {
+			if (key != other.key)
+				return key < other.key;
+			if (negated == other.negated)
+				return false;
+			// "noX" against "X": the texts compare as their first bytes do.
+			const tl::string mine = negated ? tl::concat("no", key) : tl::string{key};
+			const tl::string theirs = other.negated ? tl::concat("no", other.key)
+			                                        : tl::string{other.key};
+			return mine.view() < theirs.view();
+		}
+	};
+	tl::vector<line> lines;
 	for (const auto& row : shell_state::option_table()) {
 		if (row.name.empty() || !(state.opts().*row.field) || zsh_option_row(row.name) >= 0 ||
 		    (row.name.starts_with("no") && zsh_option_row(row.name.substr(2)) >= 0))
 			continue;
-		lines.emplace_back(row.name, std::string{row.name});
+		lines.push_back({row.name, false});
 	}
 	const emulation current = state.current_emulation().shell;
 	for (size_t i = 0; i < zsh_opt::kRowCount; ++i) {
@@ -918,7 +942,7 @@ void list_set_options(const shell_state& state, output_sink& out) {
 		if (const state_option which = state_option_named(o.name);
 		    which != state_option::none) {
 			if (state_option_on(state, which))
-				lines.emplace_back(o.name, std::string{o.name});
+				lines.push_back({o.name, false});
 			continue;
 		}
 		// Measured from the default of the emulation in force, as zsh's
@@ -926,11 +950,13 @@ void list_set_options(const shell_state& state, output_sink& out) {
 		const bool on = state.zsh_option_on(i);
 		if (on == o.on_in(current))
 			continue;
-		lines.emplace_back(o.name, on ? std::string{o.name} : "no" + std::string{o.name});
+		lines.push_back({o.name, !on});
 	}
 	std::sort(lines.begin(), lines.end());
-	for (const auto& [key, text] : lines) {
-		out.put(text);
+	for (const line& one : lines) {
+		if (one.negated)
+			out.put("no");
+		out.put(one.key);
 		out.put('\n');
 	}
 }
@@ -971,11 +997,11 @@ builtin_result run_setopt(shell_state& state, char** argv, bool enable) {
 // value it asks for: an alias resolved, then the name, then the name without
 // its `no`. -1 for a name zsh has no option of.
 int emulate_option_row(std::string_view word, bool& enable) {
-	std::string name = option_spelling(word);
+	tl::small_string name = option_spelling(word);
 	resolve_option_alias(name, enable);
 	int row = zsh_option_row(name);
-	if (row < 0 && name.size() > 2 && name.starts_with("no")) {
-		row = zsh_option_row(std::string_view{name}.substr(2));
+	if (row < 0 && name.size() > 2 && name.view().starts_with("no")) {
+		row = zsh_option_row(name.view().substr(2));
 		enable = !enable;
 	}
 	return row;
@@ -1081,7 +1107,7 @@ int run_emulate(shell_state& state, char** argv, source_runner run, void* self) 
 
 	// The flags. Read in full before anything changes, so a bad one changes
 	// nothing.
-	std::vector<std::pair<uint16_t, bool>> flags;
+	tl::vector<std::pair<uint16_t, bool>> flags;
 	const char* command = nullptr;
 	for (; *word != nullptr; ++word) {
 		const std::string_view w{*word};
@@ -1120,7 +1146,9 @@ int run_emulate(shell_state& state, char** argv, source_runner run, void* self) 
 							return 1;
 						}
 					} else {
-						std::erase_if(flags, [&](const auto& f) { return f.first == row; });
+						for (size_t k = flags.size(); k-- > 0;)
+							if (flags[k].first == row)
+								flags.erase(flags.begin() + k);
 						flags.emplace_back(static_cast<uint16_t>(row), enable);
 					}
 				}

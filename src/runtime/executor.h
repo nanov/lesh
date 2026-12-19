@@ -5,12 +5,14 @@
 #include "runtime/regex_cache.h"
 #include "runtime/shell_state.h"
 #include "syntax/ast.h"
+#include "leshtl/string.h"
+#include "leshtl/vector.h"
 
 #include <bitset>
 #include <csignal>
 #include <optional>
-#include <string>
-#include <vector>
+
+
 
 #include <sys/types.h>
 #include <unistd.h>
@@ -246,7 +248,7 @@ private:
 	// there is no executable of that name on the path searched. `standard` picks
 	// the path `command -p` guarantees over $PATH.
 	[[nodiscard]] bool search_path_for(std::string_view name, bool standard,
-	                                   std::string& out) const;
+	                                   tl::string& out) const;
 
 	// Runs one already-parsed tree, WITHOUT the EXIT trap: read a command at a
 	// time, the trap belongs at the end of the input rather than at the end of
@@ -347,7 +349,7 @@ private:
 	// `autoload` (#347).
 	int run_autoload(char** argv);
 	// `autoload +X`: `name`'s definition read from `file` and installed.
-	int load_function(std::string_view name, const std::string& file);
+	int load_function(std::string_view name, const tl::string& file);
 	// `exec`. Returns only when there is no command to become, or the exec failed;
 	// on success this process IS the command. See the definition for why it is not
 	// a builtins.cpp builtin.
@@ -493,7 +495,7 @@ private:
 	// The pathname $PATH gives for a dot script. Separate from search_path_for
 	// because a dot script need only be READABLE - see the definition.
 	[[nodiscard]] bool search_path_for_dot(std::string_view name,
-	                                       std::string& out) const;
+	                                       tl::string& out) const;
 	// Records what fd `n` holds before a redirection displaces it. Returns false
 	// only when the copy could not be made for a reason other than "it was not
 	// open", which is recorded rather than treated as an error.
@@ -547,10 +549,16 @@ private:
 	// One function because four call sites apply a prefix - a function call, a
 	// builtin in the table, one of the executor's own, and `exec` - and two of them
 	// simply forgot to. `x=1 eval 'echo $x'` printed a blank line for that reason.
+	//
+	// What a prefix displaced goes on `_prefix_saves`, above the mark the caller
+	// took as `_prefix_saves.size()` before the call, and restore_prefix(mark)
+	// puts it back and pops it. A command run while the prefix stands pushes and
+	// pops above it, so the stack is the commands in progress (#350 stage 6): a
+	// warm `IFS= read -r line` saves and restores without the heap.
 	[[nodiscard]] bool apply_prefix(const tl::arena_array<std::string_view>& assignments,
-	                                bool persist, std::vector<saved_variable>& restore);
-	// Puts back what apply_prefix displaced.
-	void restore_prefix(std::vector<saved_variable>& restore);
+	                                bool persist);
+	// Puts back what apply_prefix displaced since `mark`, and pops it.
+	void restore_prefix(size_t mark);
 	// One extended assignment (#283) - `f=(...)`, `f+=(...)`, `f+=x` - expanded
 	// and applied, its trace text pushed to `traced`. False when it was refused,
 	// having reported why; an expansion error sets _expansion_error instead.
@@ -562,7 +570,7 @@ private:
 	[[nodiscard]] bool expand_declaration_operand(
 		const syntax::tree& t, syntax::node_index n, expander& ex,
 		tl::arena_array<std::string_view>& fields,
-		std::vector<shell_state::declaration_operand>& operands);
+		tl::vector<shell_state::declaration_operand>& operands);
 	// A command with no command name: its assignments, scalar and extended, in
 	// the order they were written. 0, or the status the command ends with.
 	[[nodiscard]] int apply_assignments_in_order(const syntax::tree& t, syntax::node_index n,
@@ -886,7 +894,7 @@ private:
 	// See captured_in_process.
 	uint64_t _captured_in_process = 0;
 	// The output of a builtin run by capture_in_process, kept for its capacity.
-	std::string _capture_text;
+	tl::string _capture_text;
 	// Set by `exit`, so the program loop stops rather than running the next command.
 	bool _exit_requested = false;
 	// Set with `_exit_requested` by abort_to_eval: the unwind is zsh's error
@@ -973,20 +981,22 @@ private:
 	// FUNCNEST's default leaves.
 	static constexpr int kMaxSourceDepth = 500;
 	// Background jobs, so `wait` can reap them and they do not become zombies.
-	std::vector<pid_t> _background;
+	tl::vector<pid_t> _background;
+	// See apply_prefix.
+	tl::vector<saved_variable> _prefix_saves;
 	// `a | b &` (#307): the stages of each background pipeline, in order, so
 	// `wait` on any of them waits for all of them and answers the pipeline's
 	// status, as dash's job does. Each pid is in `_background` as well.
 	struct background_pipeline {
-		std::vector<pid_t> pids;
+		tl::vector<pid_t> pids;
 		bool pipefail = false;
 	};
-	std::vector<background_pipeline> _background_pipelines;
+	tl::vector<background_pipeline> _background_pipelines;
 
 	// `=~`'s compiled patterns, kept for the life of the shell (#320).
 	regex_cache _regex_cache;
 	// The subject of `=~`, NUL-terminated, where regexec has no REG_STARTEND.
-	std::string _regex_subject;
+	tl::string _regex_subject;
 
 	// A runaway `while true` would otherwise take the machine down - which is
 	// precisely how a hung test cost this project a pegged core once already.

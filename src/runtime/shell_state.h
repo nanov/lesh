@@ -12,6 +12,10 @@
 #include "substrate/traits.h"
 #include "leshtl/argument_stack.h"
 #include "leshtl/name_table.h"
+#include "leshtl/small_string.h"
+#include "leshtl/stable_bytes.h"
+#include "leshtl/string.h"
+#include "leshtl/vector.h"
 
 #include <array>
 #include <cstddef>
@@ -19,9 +23,7 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <string>
 #include <string_view>
-#include <vector>
 
 namespace lesh::runtime {
 
@@ -258,12 +260,12 @@ public:
 	// A NAME'S WHOLE VALUE, put aside and put back - what an assignment that
 	// prefixes a command needs (`f=x cmd` must not destroy an Array `f`).
 	struct saved_value {
-		std::string name;
+		lesh::tl::small_string name;
 		bool was_set = false;
 		bool was_array = false;
-		std::string value;
-		std::vector<char> bytes;
-		std::vector<uint32_t> ends;
+		lesh::tl::small_string value;
+		lesh::tl::vector<char> bytes;
+		lesh::tl::vector<uint32_t> ends;
 	};
 	[[nodiscard]] saved_value save_value(std::string_view name) const;
 	// Puts it back. A refusal - the command made the name readonly - is the
@@ -362,9 +364,9 @@ public:
 		bool list = false;       // `=( ... )`
 		int64_t first = 0;
 		int64_t last = 0;
-		std::vector<std::string> values;  // the list's fields, or the one value
+		lesh::tl::vector<lesh::tl::string> values;  // the list's fields, or the one value
 	};
-	[[nodiscard]] std::vector<declaration_operand>& declaration_operands() noexcept {
+	[[nodiscard]] lesh::tl::vector<declaration_operand>& declaration_operands() noexcept {
 		return _declaration_operands;
 	}
 
@@ -389,18 +391,18 @@ public:
 	// getcwd, as a string. Empty when the kernel cannot say - a directory that has
 	// been removed under the shell, which is a state `pwd -P` and `cd -e` both have
 	// to report rather than paper over.
-	[[nodiscard]] static std::string physical_working_directory();
+	[[nodiscard]] static lesh::tl::string physical_working_directory();
 
 	// The LOGICAL working directory: $PWD when it still names the current directory,
 	// and the physical one otherwise. `pwd` prints it and `cd` extends a relative
 	// operand onto it, which is why a stale $PWD - what `readonly PWD; cd sub` leaves
 	// behind - must not be believed by either.
-	[[nodiscard]] std::string logical_working_directory() const;
+	[[nodiscard]] lesh::tl::string logical_working_directory() const;
 
 	// zsh's directory stack (#347): the entries BELOW the top, which is always
 	// the working directory itself, nearest first. `pushd`, `popd` and `dirs`
 	// are its only writers and readers; a cold path, so a vector of strings.
-	[[nodiscard]] std::vector<std::string>& directory_stack() noexcept { return _dir_stack; }
+	[[nodiscard]] lesh::tl::vector<lesh::tl::string>& directory_stack() noexcept { return _dir_stack; }
 
 	// --- marking a name: export and readonly ----------------------------------
 	//
@@ -461,7 +463,7 @@ public:
 		bool is_array = false;   // `value` is empty and `elements` holds it
 		array_view elements;
 	};
-	[[nodiscard]] std::vector<variable_row> variables() const;
+	[[nodiscard]] lesh::tl::vector<variable_row> variables() const;
 
 	// --- the exported environment (#288) ------------------------------------
 	//
@@ -563,7 +565,7 @@ private:
 	}
 
 public:
-	void set_script_name(std::string name) { _script_name = std::move(name); }
+	void set_script_name(std::string_view name) { _script_name.assign(name); }
 
 	// --- where the shell is (#76) ----------------------------------------------
 	//
@@ -957,7 +959,7 @@ public:
 	struct sticky_emulation {
 		emulation_mode mode;
 		// Rows of zsh_opt::kTable and their values, sorted by row.
-		std::vector<std::pair<uint16_t, bool>> options;
+		lesh::tl::vector<std::pair<uint16_t, bool>> options;
 		friend bool operator==(const sticky_emulation&, const sticky_emulation&) = default;
 	};
 	[[nodiscard]] uint32_t intern_sticky(sticky_emulation sticky);
@@ -976,7 +978,7 @@ public:
 	// The state OWNS its alias text, per ADR-0007. Legacy's aliases were the last
 	// blocker to a zero-leak gate: it strdup()s the text, points parse trees into
 	// it, and can therefore never free it - the "leak" LeakSanitizer reports there
-	// cannot be fixed without a use-after-free. Storing std::string here means the
+	// cannot be fixed without a use-after-free. Owning the bytes here means the
 	// text outlives every use and is released in the destructor.
 
 	void set_alias(std::string_view name, std::string_view value);
@@ -1017,7 +1019,7 @@ public:
 		std::string_view name;
 		std::string_view value;
 	};
-	[[nodiscard]] std::vector<alias_row> aliases() const;
+	[[nodiscard]] lesh::tl::vector<alias_row> aliases() const;
 
 	// A PARSED TREE VIEWS THE ALIAS BODIES IT SUBSTITUTED (#359). Aliases are
 	// substituted when a command is READ, so a tree runs the bodies as they were
@@ -1139,7 +1141,7 @@ public:
 	// NAMES ONLY, and deliberately: the bodies are trees this state keeps alive
 	// and the caller is on the other side of a thread boundary, so what crosses
 	// is a copy of the names and nothing that points back in here.
-	[[nodiscard]] std::vector<std::string_view> function_names() const;
+	[[nodiscard]] lesh::tl::vector<std::string_view> function_names() const;
 
 	// What the function table holds on the heap, bodies and all. Proportional to
 	// the functions defined and NOTHING ELSE: no command's tree or text is kept
@@ -1309,8 +1311,8 @@ public:
 	// process (#291), or null for stdout. Read through output_sink by the
 	// builtins that may run that way; set and cleared by the executor around
 	// exactly one of them.
-	void set_captured_output(std::string* into) noexcept { _captured_output = into; }
-	[[nodiscard]] std::string* captured_output() const noexcept { return _captured_output; }
+	void set_captured_output(lesh::tl::string* into) noexcept { _captured_output = into; }
+	[[nodiscard]] lesh::tl::string* captured_output() const noexcept { return _captured_output; }
 
 	// The keymap registry `bind` reaches, or null when there is no line editor
 	// (#118, #134). NON-OWNING and per-shell: the interactive wiring site owns
@@ -1494,7 +1496,7 @@ private:
 		// once from the caller's bytes rather than through a temporary (#276).
 		variable(std::string_view v, bool exported_, bool readonly_ = false, bool assigned_ = true)
 			: value(v), exported(exported_), readonly(readonly_), assigned(assigned_) {}
-		std::string value;
+		lesh::tl::small_string value;
 		bool exported = false;
 		bool readonly = false;
 		// `readonly x` or `export x` on an unset x creates the entry to hold the
@@ -1514,7 +1516,7 @@ private:
 	// anyway. Against a mirror rather than a literal, because the string's size
 	// is the library's (24 on libc++, 32 on libstdc++).
 	struct variable_without_arrays {
-		std::string value;
+		lesh::tl::small_string value;
 		bool exported, readonly, assigned;
 		origin where;
 	};
@@ -1525,7 +1527,7 @@ private:
 	// assigned, and the justification width. Keyed by name, and touched only
 	// when the variable's attribute byte says there is something here.
 	struct attribute_extra {
-		std::string raw;
+		lesh::tl::small_string raw;
 		uint32_t width = 0;
 	};
 	lesh::tl::name_table<attribute_extra> _attribute_extras;
@@ -1534,7 +1536,7 @@ private:
 	// An integer's text is evaluated only when `evaluate_integer` says so; its
 	// attribute still decides how -Z pads.
 	[[nodiscard]] bool derive_value(uint8_t attrs, uint32_t width, std::string_view raw,
-	                                std::string& out, bool evaluate_integer);
+	                                lesh::tl::small_string& out, bool evaluate_integer);
 	// The write a variable with value attributes takes instead of the plain one.
 	[[nodiscard]] bool set_with_attributes(variable& v, std::string_view name,
 	                                       std::string_view value);
@@ -1556,13 +1558,13 @@ private:
 		variable saved;           // owns the hidden binding's Array slot, if any
 		attribute_extra extra;
 	};
-	std::vector<shadowed> _shadowed;
-	std::vector<char> _shadowed_names;
+	lesh::tl::vector<shadowed> _shadowed;
+	lesh::tl::vector<char> _shadowed_names;
 	[[nodiscard]] std::string_view name_of(const shadowed& record) const noexcept {
 		return {_shadowed_names.data() + record.name_at, record.name_size};
 	}
-	std::vector<uint32_t> _scope_marks;
-	std::vector<declaration_operand> _declaration_operands;
+	lesh::tl::vector<uint32_t> _scope_marks;
+	lesh::tl::vector<declaration_operand> _declaration_operands;
 	// The hooks a write to `name` runs, for a binding that changed WITHOUT an
 	// assignment: `local` made it fresh, or a call's return put the caller's
 	// back (#326 renamed it from rerun_write_hooks). Nothing is refused here.
@@ -1571,15 +1573,15 @@ private:
 
 	// An Array's elements (#283), packed: every element's bytes concatenated in
 	// `bytes`, and `ends[i]` one past element i's last byte, so `ends.size()` is
-	// the count. Two heap blocks whatever the length; `std::vector<char>` rather
+	// the count. Two heap blocks whatever the length; a `tl::vector<char>` rather
 	// than a string, because a moved short string changes address and `_arrays`
 	// relocates as it grows.
 	struct array_storage {
-		std::vector<char> bytes;
-		std::vector<uint32_t> ends;
+		lesh::tl::vector<char> bytes;
+		lesh::tl::vector<uint32_t> ends;
 	};
-	std::vector<array_storage> _arrays;
-	std::vector<uint32_t> _free_array_slots;  // released slots, reused last-in first
+	lesh::tl::vector<array_storage> _arrays;
+	lesh::tl::vector<uint32_t> _free_array_slots;  // released slots, reused last-in first
 	[[nodiscard]] array_storage& storage_of(const variable& v) noexcept {
 		return _arrays[v.array_slot - 1];
 	}
@@ -1660,7 +1662,7 @@ private:
 	                                size_t still_to_come);
 
 	// _vars, the variable table, is the LAST member: see the end of the class.
-	std::string _ifs_default = " \t\n";
+	static constexpr std::string_view kIfsDefault = " \t\n";
 	// IFS's entry in _vars, or null for "not looked up yet" (#327). See ifs();
 	// erase_variable is the one way an entry leaves _vars, and it clears this.
 	mutable const variable* _ifs_entry = nullptr;
@@ -1681,11 +1683,11 @@ private:
 	// function's entry may be replaced or erased
 	// by the body it holds, so a call runs from its own reference to the body
 	// (tree_walking_executor::try_run_function).
-	mutable lesh::tl::name_table<std::string> _user_homes;
+	mutable lesh::tl::name_table<lesh::tl::string> _user_homes;
 	lesh::tl::name_table<alias_entry> _aliases;
 	// Interned origin file names (#276); an origin's `file` is an index + 1.
-	std::vector<std::string> _origin_files;
-	std::vector<std::string> _dir_stack;
+	lesh::tl::vector<lesh::tl::small_string> _origin_files;
+	lesh::tl::vector<lesh::tl::string> _dir_stack;
 	std::array<origin, kOptionCount> _option_origins{};
 	lesh::tl::name_table<function_definition> _functions;
 	// Lets go of a body the table held, forgetting its source if this was the last
@@ -1700,7 +1702,7 @@ private:
 	// overrides it: parse_invocation names $0 from an operand or from argv[0], so
 	// this literal is never what a running shell reports. It WAS, for every
 	// invocation that named no command_file, which is issue #43.
-	std::string _script_name = "lesh";
+	lesh::tl::string _script_name{std::string_view{"lesh"}};
 	// Where the running command begins. See set_command_origin.
 	const syntax::tree* _origin = nullptr;
 	uint32_t _origin_offset = 0;
@@ -1715,7 +1717,7 @@ private:
 	// gives the same digits - which is what keeps lookup() const.
 	mutable std::array<char, 12> _lineno_digits{};
 	int _pid = 0;
-	std::string _own_path;
+	lesh::tl::string _own_path;
 	signal_state _signals;
 	int _last_status = 0;
 	std::optional<int> _trap_entry_status;
@@ -1746,7 +1748,7 @@ private:
 	// See spawns_without_fork.
 	bool _spawns_without_fork = true;
 	// See captured_output.
-	std::string* _captured_output = nullptr;
+	lesh::tl::string* _captured_output = nullptr;
 	// Non-owning; see set_binding_console. Null in every non-interactive shell,
 	// which is what makes `bind` say "no line editor" rather than pretend.
 	binding_console* _binding_console = nullptr;
@@ -1780,9 +1782,9 @@ private:
 	void compact_hooks() noexcept;
 	[[nodiscard]] static std::uint8_t hook_bit(std::string_view name) noexcept;
 	std::span<const extension_builtin> _shipped_builtins;
-	std::vector<extension_builtin> _registered_builtins;
-	std::vector<std::unique_ptr<std::string>> _registered_names;
-	std::vector<extension_builtin> _merged_builtins;
+	lesh::tl::vector<extension_builtin> _registered_builtins;
+	lesh::tl::stable_bytes _registered_names;
+	lesh::tl::vector<extension_builtin> _merged_builtins;
 
 	struct hook_row {
 		std::uint32_t event;
@@ -1790,7 +1792,7 @@ private:
 		void* userdata;
 		std::uint64_t id;
 	};
-	std::vector<hook_row> _hooks;
+	lesh::tl::vector<hook_row> _hooks;
 	std::array<std::uint32_t, kHookEvents> _hook_counts{};
 	std::uint64_t _next_hook_id = 1;
 	std::uint32_t _hook_depth = 0;
@@ -1799,16 +1801,16 @@ private:
 	// Backing store for option_flags(). Rebuilt on demand and mutable because
 	// parameter_source::option_flags() is const, for the same reason
 	// environment_block() owns its strings: the returned view must outlive the call.
-	mutable std::string _option_flags;
+	mutable lesh::tl::string _option_flags;
 
 	// THE ENVIRONMENT CACHE (#288). `_env_bytes` holds every `name=value\0`
 	// back to back and `_env_pointers` points into it, null-terminated; both are
 	// reused, so a rebuild that fits allocates nothing. Current while
 	// `_env_built == _export_gen`. The overlay pair is environment_block(prefix)'s.
-	std::vector<char> _env_bytes;
-	std::vector<char*> _env_pointers;
-	std::vector<char> _overlay_bytes;
-	std::vector<char*> _overlay_pointers;
+	lesh::tl::vector<char> _env_bytes;
+	lesh::tl::vector<char*> _env_pointers;
+	lesh::tl::vector<char> _overlay_bytes;
+	lesh::tl::vector<char*> _overlay_pointers;
 	uint64_t _export_gen = 1;
 	uint64_t _env_built = 0;
 	uint64_t _variable_gen = 0;
@@ -1862,16 +1864,16 @@ private:
 		uint32_t level;
 		int signo;
 		disposition how;
-		std::string command;
+		lesh::tl::string command;
 	};
-	std::vector<option_snapshot> _option_snapshots;
-	std::vector<saved_trap> _saved_traps;
+	lesh::tl::vector<option_snapshot> _option_snapshots;
+	lesh::tl::vector<saved_trap> _saved_traps;
 	uint32_t _options_saved_through = 0;
 	// The deepest call with anything to put back, so a return tests one number.
 	uint32_t _restore_through = 0;
 	emulation_mode _emulation;
 	uint32_t _sticky = 0;
-	std::vector<sticky_emulation> _stickies;
+	lesh::tl::vector<sticky_emulation> _stickies;
 
 	// The positional parameters, one frame per function call in progress (#350
 	// stage 3). Its inline block, offsets and frames mean a start with short

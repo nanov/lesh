@@ -6,19 +6,22 @@
 #include "runtime/builtins.h"
 #include "runtime/pattern.h"
 #include "runtime/signals.h"
+#include "leshtl/decimal.h"
+#include "leshtl/nul_terminated.h"
 #include "substrate/assert.h"
 #include "substrate/char_utils.h"
 #include "substrate/fork_guard.h"
 #include "syntax/parser.h"
 
 #include <cerrno>
+#include <climits>
 #include <fcntl.h>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
-#include <string>
+
 #include <utility>
-#include <vector>
+
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -155,11 +158,12 @@ bool assigns_path(const tl::arena_array<std::string_view>& assignments) noexcept
 // `PATH= command -p cat` must still run cat, which is command-p.tst's 'executing
 // with standard path'.
 std::string_view standard_path() {
-	static const std::string value = [] {
+	static const tl::string value = [] {
 		const size_t needed = confstr(_CS_PATH, nullptr, 0);
 		if (needed == 0)
-			return std::string{"/usr/bin:/bin"};
-		std::string out(needed, '\0');
+			return tl::string{"/usr/bin:/bin"};
+		tl::string out;
+		out.resize(needed);
 		confstr(_CS_PATH, out.data(), needed);
 		// confstr counts the terminating NUL; a string_view over it would carry the
 		// NUL into the middle of a candidate pathname.
@@ -176,16 +180,16 @@ std::string_view standard_path() {
 // POSIX requires `command -v` to write an ABSOLUTE pathname, and both a relative
 // operand (`command -v ./foo`) and a relative PATH entry (`PATH=. command -v foo`)
 // reach here.
-std::string absolute_pathname(const shell_state& state, std::string_view path) {
+tl::string absolute_pathname(const shell_state& state, std::string_view path) {
 	if (!path.empty() && path[0] == '/')
-		return std::string{path};
+		return tl::string{path};
 	// The FOURTH copy of this rule, and the comment above was already claiming to
 	// follow it while doing something weaker: `$PWD` was taken on the strength of
 	// being absolute alone, so a stale or inherited-and-wrong one was believed here
 	// after #51 had stopped believing it in `cd` and `pwd`. One caller of one rule.
-	std::string base = state.logical_working_directory();
+	tl::string base = state.logical_working_directory();
 	if (base.empty())
-		return std::string{path};
+		return tl::string{path};
 	if (base.empty() || base.back() != '/')
 		base += '/';
 	base.append(path);
@@ -218,9 +222,9 @@ bool run_as_script(Attempt& attempt, std::string_view self, const char* file, ch
 	if (self.empty())
 		return false;
 	// argv becomes: <self> <file> <the original arguments after argv[0]>.
-	std::vector<char*> rewritten;
-	std::string self_owned{self};
-	std::string file_owned{file};
+	tl::vector<char*> rewritten;
+	tl::string self_owned{self};
+	tl::string file_owned{file};
 	rewritten.push_back(self_owned.data());
 	rewritten.push_back(file_owned.data());
 	for (size_t i = 1; argv[i] != nullptr; ++i)
@@ -256,21 +260,34 @@ int search_and_run(Attempt& attempt, char** argv, std::string_view path_value,
 			if (errno == ENOEXEC && run_as_script(attempt, self_path, remembered, argv))
 				return 0;
 		}
-		std::string candidate;
+		// PATH_MAX on the stack, as command_hash's search (#350): a candidate
+		// that does not fit is one execve would refuse with ENAMETOOLONG, which
+		// is what it is recorded as.
+		char candidate[PATH_MAX];
+		const size_t name_size = std::strlen(argv[0]);
 		size_t at = 0;
 		int last_errno = ENOENT;
 		while (at <= path_value.size()) {
 			const size_t colon = path_value.find(':', at);
-			const std::string_view dir = path_value.substr(
+			std::string_view dir = path_value.substr(
 				at, colon == std::string_view::npos ? std::string_view::npos : colon - at);
-			candidate.assign(dir.empty() ? std::string_view{"."} : dir);
-			candidate += '/';
-			candidate += argv[0];
-			if (attempt(candidate.c_str(), argv))
+			if (dir.empty())
+				dir = ".";
+			if (dir.size() + 1 + name_size >= sizeof candidate) {
+				last_errno = ENAMETOOLONG;
+				if (colon == std::string_view::npos)
+					break;
+				at = colon + 1;
+				continue;
+			}
+			std::memcpy(candidate, dir.data(), dir.size());
+			candidate[dir.size()] = '/';
+			std::memcpy(candidate + dir.size() + 1, argv[0], name_size + 1);
+			if (attempt(candidate, argv))
 				return 0;
 			// Found it, and it is a script without a shebang. This is the one
 			// "failure" that is not a failure.
-			if (errno == ENOEXEC && run_as_script(attempt, self_path, candidate.c_str(), argv))
+			if (errno == ENOEXEC && run_as_script(attempt, self_path, candidate, argv))
 				return 0;
 			// Only ENOENT means "keep looking"; anything else is the real answer.
 			if (errno != ENOENT)
@@ -652,25 +669,27 @@ bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
 	// a backslash-newline joins two physical lines into one, so the tabs after it
 	// are mid-line and stay, as in dash, bash and zsh; an escaped backslash
 	// before the newline joins nothing.
-	std::string stripped;
+	// Both rewrites below land in the arena, owned for this call by `blocks`
+	// (#350): a here-document in a loop body costs no heap per iteration.
+	tl::arena_blocks blocks{_pool};
 	if (body.strip_tabs) {
-		stripped.reserve(text.size());
+		char* const stripped = blocks.take(text.size(), 1);
+		size_t kept = 0;
 		bool at_line_start = true;
 		bool escaped = false;
 		for (const char c : text) {
 			if (at_line_start && c == '\t')
 				continue;
-			stripped += c;
+			stripped[kept++] = c;
 			at_line_start = c == '\n' && !(escaped && body.expand);
 			escaped = c == '\\' && !escaped;
 		}
-		text = stripped;
+		text = std::string_view{stripped, kept};
 	}
 
 	// An unquoted delimiter means the body is expanded: parameters, command
 	// substitution and arithmetic, but NOT field splitting or pathname expansion
 	// - the body is one blob of text, not a word list.
-	std::string expanded;
 	if (body.expand) {
 		// make_expander, not a hand-built one: `set -u` was recorded and inert here
 		// while every other expansion site honoured it, which is exactly the reason
@@ -688,8 +707,10 @@ bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
 		// other than a special builtin.
 		if (ex.fatal_error())
 			return false;
-		expanded.assign(result);
-		text = expanded;
+		// The expander's blocks outlive it in `blocks`, so the result is read
+		// where it was written.
+		ex.hand_blocks_to(blocks);
+		text = result;
 	}
 
 	// `3<<END` feeds the body to fd 3, not to stdin. Hardcoding STDIN_FILENO here
@@ -1386,7 +1407,7 @@ void tree_walking_executor::run_pending_traps() {
 		}
 		if (_state.signals().disposition_of(signo) != disposition::handler)
 			continue;
-		const std::string command{_state.signals().trap_command(signo)};
+		const tl::string command{_state.signals().trap_command(signo)};
 		if (command.empty())
 			continue;
 		// A TRAP DOES NOT INTERRUPT ITSELF. A signal that arrives while its own trap
@@ -1456,7 +1477,7 @@ bool tree_walking_executor::run_exit_trap(int& status) {
 	_exit_trap_ran = true;
 	if (_state.signals().disposition_of(kExitTrap) != disposition::handler)
 		return false;
-	const std::string command{_state.signals().trap_command(kExitTrap)};
+	const tl::string command{_state.signals().trap_command(kExitTrap)};
 	if (command.empty())
 		return false;
 
@@ -2084,8 +2105,8 @@ namespace {
 
 } // namespace
 
-int tree_walking_executor::load_function(std::string_view name, const std::string& file) {
-	std::string text;
+int tree_walking_executor::load_function(std::string_view name, const tl::string& file) {
+	tl::string text;
 	{
 		const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
 		if (fd < 0)
@@ -2108,7 +2129,7 @@ int tree_walking_executor::load_function(std::string_view name, const std::strin
 		if (defines_only(t, name))
 			return run_source(text, false, file);
 	}
-	std::string wrapped;
+	tl::string wrapped;
 	wrapped.reserve(text.size() + name.size() + 8);
 	wrapped.append(name);
 	wrapped.append("() {\n");
@@ -2150,7 +2171,7 @@ int tree_walking_executor::run_autoload(char** argv) {
 		if (!load_now) {
 			if (_state.has_function(name))
 				continue;
-			std::string stub;
+			tl::string stub;
 			stub.append(name);
 			stub.append("() { autoload +X ");
 			stub.append(operand[0] == '/' ? operand : name);
@@ -2163,7 +2184,7 @@ int tree_walking_executor::run_autoload(char** argv) {
 		}
 		// The candidate files: the operand itself when absolute, or `dir/name`
 		// for each directory of $fpath, first match wins.
-		std::vector<std::string> dirs;
+		tl::vector<tl::string> dirs;
 		if (operand[0] == '/') {
 			dirs.emplace_back(operand.substr(0, slash == 0 ? 1 : slash));
 		} else if (parameter_value fpath; _state.lookup_value("fpath", fpath) && fpath.is_array) {
@@ -2181,8 +2202,8 @@ int tree_walking_executor::run_autoload(char** argv) {
 			}
 		}
 		int loaded = -1;
-		for (const std::string& dir : dirs) {
-			std::string file = dir.empty() ? std::string{"."} : dir;
+		for (const tl::string& dir : dirs) {
+			tl::string file = dir.empty() ? tl::string{"."} : dir;
 			file += '/';
 			file.append(name);
 			struct stat info{};
@@ -2311,7 +2332,7 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 // dash does not do it, and doing it silently would make `. config` source a
 // different file than the reference shell.
 bool tree_walking_executor::search_path_for_dot(std::string_view name,
-                                                std::string& out) const {
+                                                tl::string& out) const {
 	std::string_view path_value;
 	if (!_state.lookup("PATH", path_value))
 		path_value = "/usr/bin:/bin";
@@ -2322,7 +2343,7 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 			at, colon == std::string_view::npos ? std::string_view::npos : colon - at);
 		// An EMPTY entry means the current directory, the same rule the command
 		// search itself follows.
-		std::string candidate{dir.empty() ? std::string_view{"."} : dir};
+		tl::string candidate{dir.empty() ? std::string_view{"."} : dir};
 		candidate += '/';
 		candidate.append(name);
 		struct stat info {};
@@ -2348,7 +2369,7 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 // there - a false pass, and with any other PATH lesh sourced a file dash refuses
 // to find.
 bool tree_walking_executor::run_dot_script(std::string_view operand, int& status) {
-	std::string path;
+	tl::string path;
 	if (operand.find('/') != std::string_view::npos) {
 		path.assign(operand);
 	} else if (!search_path_for_dot(operand, path)) {
@@ -2363,7 +2384,7 @@ bool tree_walking_executor::run_dot_script(std::string_view operand, int& status
 		status = kDotNotFound;
 		return false;
 	}
-	std::string source;
+	tl::string source;
 	char buffer[4096];
 	size_t got;
 	while ((got = std::fread(buffer, 1, sizeof(buffer), f)) > 0)
@@ -2412,7 +2433,7 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 	// backslash and a newline, so calling `func` reported "No such file or
 	// directory" (quote-p.tst's 'line continuation in function definition').
 	tl::arena_blocks blocks{_pool};
-	const std::string name{joined_text(t.text_of_token(name_token), blocks)};
+	const tl::string name{joined_text(t.text_of_token(name_token), blocks)};
 	// Recorded in SHELL STATE, which COPIES the body into storage the function
 	// owns (#234): `t` may be an `eval`'s or a dot script's tree, and dies with
 	// it. A redefinition replaces - and frees - the previous body there.
@@ -2635,7 +2656,7 @@ int tree_walking_executor::run_async(const tree& t, node_index n) {
 	_background.push_back(pid);
 	// `!` is not a NAME, so nothing can have made it readonly and the refusal path
 	// is unreachable here.
-	std::ignore = _state.set("!", std::to_string(pid));
+	std::ignore = _state.set("!", tl::decimal(pid));
 	return 0;
 }
 
@@ -2754,7 +2775,7 @@ public:
 		auto& operands = _state.declaration_operands();
 		if (operands.empty()) [[likely]]
 			return;
-		std::erase_if(operands, [&](const shell_state::declaration_operand& op) {
+		tl::erase_if(operands, [&](const shell_state::declaration_operand& op) {
 			return op.index < _argv.size() && _argv[op.index] == op.text;
 		});
 	}
@@ -2795,7 +2816,7 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	declaration_scan declaration;
 	_saw_extended_assignment = false;
 	// Published to the state once argv holds their names - see below.
-	std::vector<shell_state::declaration_operand> operands;
+	tl::vector<shell_state::declaration_operand> operands;
 
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		const node_index child = t.child_of(self, i);
@@ -3553,10 +3574,7 @@ bool tree_walking_executor::apply_assignment(std::string_view text) {
 }
 
 bool tree_walking_executor::apply_prefix(const tl::arena_array<std::string_view>& assignments,
-                                         bool persist,
-                                         std::vector<saved_variable>& restore) {
-	if (!persist)
-		restore.reserve(assignments.size());
+                                         bool persist) {
 	for (const auto& a : assignments) {
 		const size_t eq = a.find('=');
 		if (eq == std::string_view::npos)
@@ -3564,7 +3582,7 @@ bool tree_walking_executor::apply_prefix(const tl::arena_array<std::string_view>
 		// The old value is read BEFORE the new one lands, and only when it will be
 		// needed: a persisting prefix has nothing to put back by definition.
 		if (!persist)
-			restore.push_back(_state.save_value(a.substr(0, eq)));
+			_prefix_saves.push_back(_state.save_value(a.substr(0, eq)));
 		// Applied one at a time, in order, because `a=1 b=$a cmd` must see a's new
 		// value - dash does the same.
 		if (!apply_assignment(a))
@@ -3573,12 +3591,16 @@ bool tree_walking_executor::apply_prefix(const tl::arena_array<std::string_view>
 	return true;
 }
 
-void tree_walking_executor::restore_prefix(std::vector<saved_variable>& restore) {
+void tree_walking_executor::restore_prefix(size_t mark) {
 	// A name the command itself made readonly cannot be put back, and POSIX says a
 	// readonly variable stays readonly - so the refusal is the correct outcome here
 	// rather than an error to report twice.
-	for (auto& sv : restore)
-		_state.restore_value(std::move(sv));
+	//
+	// By index: a restore runs write hooks and nothing that pushes, but an index
+	// is what stays right if that ever changes.
+	for (size_t i = mark; i < _prefix_saves.size(); ++i)
+		_state.restore_value(std::move(_prefix_saves[i]));
+	_prefix_saves.truncate(mark);
 }
 
 namespace {
@@ -3600,7 +3622,7 @@ std::string_view extended_name(std::string_view head) noexcept {
 // assigns from in its turn. argv gets the bare name in its place.
 bool tree_walking_executor::expand_declaration_operand(
 	const tree& t, node_index n, expander& ex, tl::arena_array<std::string_view>& fields,
-	std::vector<shell_state::declaration_operand>& operands) {
+	tl::vector<shell_state::declaration_operand>& operands) {
 	const node& self = t[n];
 	const std::string_view head = t.text_of_token(t.token_at(self.first_token));
 	const std::string_view name = extended_name(head);
@@ -3894,7 +3916,7 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
                                           char* const* argv) {
 	std::string_view ps4 = "+ ";
 	std::string_view raw;
-	std::string expanded_ps4;
+	tl::string expanded_ps4;
 	if (_state.lookup("PS4", raw)) {
 		// A separate expander with NO runner: a command substitution in PS4 would
 		// otherwise recurse into tracing itself.
@@ -3903,7 +3925,7 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 		expanded_ps4.assign(ex.expand_value(raw, value_context::assignment));
 		ps4 = expanded_ps4;
 	}
-	std::string line{ps4};
+	tl::string line{ps4};
 	bool first = true;
 	for (const auto& p : prefix) {
 		if (!first)
@@ -3978,8 +4000,8 @@ int tree_walking_executor::run_exec(const tree& t, node_index n,
 		// Unless `command exec` demoted it, and then they are restored like any
 		// regular builtin's: `x=1 command exec; echo $x` prints nothing in dash
 		// where `x=1 exec; echo $x` prints 1.
-		std::vector<saved_variable> restore_vars;
-		const bool refused = !apply_prefix(assignments, !demoted, restore_vars);
+		const size_t restore_vars = _prefix_saves.size();
+		const bool refused = !apply_prefix(assignments, !demoted);
 		restore_prefix(restore_vars);
 		return refused ? assignment_error() : 0;
 	}
@@ -4129,7 +4151,7 @@ tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
 }
 
 bool tree_walking_executor::search_path_for(std::string_view name, bool standard,
-                                           std::string& out) const {
+                                           tl::string& out) const {
 	std::string_view path_value = standard_path();
 	if (!standard && !_state.lookup("PATH", path_value))
 		path_value = "/usr/bin:/bin";
@@ -4140,7 +4162,7 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 			at, colon == std::string_view::npos ? std::string_view::npos : colon - at);
 		// An EMPTY entry means the current directory, the same rule the command
 		// search itself follows.
-		std::string candidate{dir.empty() ? std::string_view{"."} : dir};
+		tl::string candidate{dir.empty() ? std::string_view{"."} : dir};
 		candidate += '/';
 		candidate.append(name);
 		if (access(candidate.c_str(), X_OK) == 0) {
@@ -4209,7 +4231,7 @@ int tree_walking_executor::describe_command(const command_prefix& opts,
 		std::printf(verbose ? "%.*s is a shell function\n" : "%.*s\n", width, name.data());
 		return 0;
 	}
-	std::string found;
+	tl::string found;
 	if (const builtin_kind kind = classify_builtin(_state, name); kind != builtin_kind::none) {
 		// A regular built-in UTILITY is written as the pathname the search finds for
 		// it and everything else as its own name; see builtin_report in builtins.h.
@@ -4241,7 +4263,7 @@ int tree_walking_executor::describe_command(const command_prefix& opts,
 		// POSIX still requires it WRITTEN as an absolute pathname, which is the one
 		// place dash prints the operand back unchanged and fails command-p.tst's
 		// 'output of describing external command (-v, with slash)'.
-		const std::string as_given{name};
+		const tl::string as_given{name};
 		if (access(as_given.c_str(), X_OK) == 0)
 			found = absolute_pathname(_state, name);
 	} else {
@@ -4324,10 +4346,10 @@ bool tree_walking_executor::try_run_executor_builtin(
 	tl::arena_array<saved_fd> saved{_pool, 4};
 	flush_command_streams();
 	const bool ok = apply_redirections(t, n, &saved);
-	std::vector<saved_variable> restore_vars;
+	const size_t restore_vars = _prefix_saves.size();
 	bool refused = false;
 	if (ok)
-		refused = !apply_prefix(assignments, special && !cmd.present, restore_vars);
+		refused = !apply_prefix(assignments, special && !cmd.present);
 	if (!ok) {
 		// POSIX 2.8.1 makes a redirection error on a SPECIAL builtin fatal to a
 		// non-interactive shell. dash agrees: `dash -c 'eval : </missing; echo
@@ -4349,7 +4371,7 @@ bool tree_walking_executor::try_run_executor_builtin(
 		//
 		// POSIX: the arguments are joined with spaces and read as shell input.
 		const size_t operand = first_operand(argv.data());
-		std::string joined;
+		tl::string joined;
 		for (size_t i = operand; argv[i] != nullptr; ++i) {
 			if (i > operand)
 				joined += ' ';
@@ -4481,7 +4503,7 @@ int tree_walking_executor::run_wait(char* const* argv) {
 			// failure - dash is silent here too.
 			status = 127;
 		}
-		std::erase(_background, target);
+		tl::erase(_background, target);
 	}
 	return status;
 }
@@ -4495,7 +4517,7 @@ int tree_walking_executor::wait_background_pipeline(const background_pipeline& j
 	for (size_t i = 0; i < job.pids.size(); ++i) {
 		int wait_status = 0;
 		const bool reaped = reap(job.pids[i], 0, &wait_status) > 0;
-		std::erase(_background, job.pids[i]);
+		tl::erase(_background, job.pids[i]);
 		const int status = reaped ? status_from_wait(wait_status) : 127;
 		if (status != 0)
 			rightmost_failure = status;
@@ -4694,14 +4716,14 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// conformance suite's expectation: `foo=2; foo=3 f` shows 3 inside f and 2
 		// after. Applying them AFTER the call - which is what this did - both hid
 		// them from the function and made them permanent.
-		std::vector<saved_variable> restore_vars;
+		const size_t restore_vars = _prefix_saves.size();
 		// A refused prefix assignment must not skip the restores below - an early
 		// return here would leave the redirections applied to the shell's own fds.
 		// The pre-check above makes this unreachable; leaving the path correct is
 		// cheaper than relying on that.
 		bool refused = false;
 		if (ok)
-			refused = !apply_prefix(assignments, /*persist=*/false, restore_vars);
+			refused = !apply_prefix(assignments, /*persist=*/false);
 		// The lookup above is still good when nothing ran between it and here: a
 		// redirection or a prefix can run a `$( )` that redefines the function
 		// and rehashes the table, so with either the call looks it up again.
@@ -4775,13 +4797,13 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// variable set that way. `read` does: every field-splitting case in
 		// read-p.tst is `IFS=' -' read a b c`, and with the prefix invisible twelve of
 		// them split on the default IFS and joined the whole line into one variable.
-		std::vector<saved_variable> restore_vars;
+		const size_t restore_vars = _prefix_saves.size();
 		// A refused prefix assignment must not skip the restores below, so it is a
 		// flag rather than an early return. The readonly pre-check above makes it
 		// unreachable; leaving the path correct is cheaper than relying on that.
 		bool refused = false;
 		if (ok)
-			refused = !apply_prefix(assignments, persist, restore_vars);
+			refused = !apply_prefix(assignments, persist);
 		if (ok && !refused) {
 			if (!run_builtin(_state, builtin, argv.data(), result, cmd.present)) {
 				// A CLASSIFIED name with no implementation. The registry guard in
@@ -5025,8 +5047,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 		// this stage, so there is no later command to hide the variables from
 		// again - and the fork is what keeps POSIX's "affects only that command's
 		// execution environment" true in the parent.
-		std::vector<saved_variable> restore_vars;
-		if (!apply_prefix(assignments, /*persist=*/true, restore_vars))
+		if (!apply_prefix(assignments, /*persist=*/true))
 			return assignment_error();
 		// Still good when nothing ran since the lookup: a redirection or a prefix
 		// can run a `$( )` that redefines the function, as in run_simple_command.
@@ -5234,7 +5255,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 			job.pids.push_back(pids[i]);
 		}
 		_background_pipelines.push_back(std::move(job));
-		std::ignore = _state.set("!", std::to_string(pids[pids.size() - 1]));
+		std::ignore = _state.set("!", tl::decimal(pids[pids.size() - 1]));
 		return 0;
 	}
 
