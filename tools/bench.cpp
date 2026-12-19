@@ -439,6 +439,85 @@ void bench_repaint() {
 	}
 }
 
+// THE EDITOR'S OWN ROWS (#350 stage 6b). Nanoseconds per operation, the median
+// of five rounds, on the release binary:
+//
+//   keystroke     one `step` on a warm 60-byte line: a typed `x`, then a
+//                 Backspace, alternating; each is one operation
+//   render        an edit at the end of a 60-byte line, then `render`
+//   long redraw   the same on a 2000-byte line that soft-wraps over 25 rows
+//   paste         one bracketed paste of a 100 KB line into an empty buffer,
+//                 then the clear an accept makes
+//
+// No reactors run (`render` is called directly), so these are the editor's
+// costs: dispatch, the buffer, undo, layout and the blit.
+template <typename F>
+double median_ns(std::size_t iterations, F&& body) {
+	double rounds[5];
+	for (double& one : rounds)
+		one = time_ns(iterations, body);
+	std::sort(std::begin(rounds), std::end(rounds));
+	return rounds[2];
+}
+
+void bench_editor() {
+	std::printf("\neditor (ns per op, median of 5)\n");
+	const std::string line(60, 'x');
+	{
+		leshper::state s;
+		leshper::apply_edit(s, leshper::position{}, leshper::position{}, line);
+		bool insert = true;
+		const auto one = [&] {
+			(void)leshper::step(s, insert ? leshper::event{leshper::key_event::of(char32_t{'x'})}
+			                              : leshper::event{leshper::key_event::of(
+												leshper::named_key::backspace)});
+			insert = !insert;
+		};
+		for (int i = 0; i < 1000; ++i)
+			one();
+		std::printf("  %-40s %12.1f ns\n", "keystroke (type x / backspace)", median_ns(200000, one));
+	}
+	const auto render_row = [&](const char* name, std::size_t length, std::size_t iterations) {
+		driven_loop driver;
+		ui::event_loop loop{driver.fds(), driver.options};
+		loop.enter_read();
+		leshper::state& s = loop.editor();
+		s.columns = 80;
+		s.rows = 40;
+		leshper::apply_edit(s, leshper::position{}, leshper::position{}, std::string(length, 'x'));
+		bool insert = true;
+		const auto one = [&] {
+			const leshper::position end = s.buffer.end_position();
+			if (insert)
+				leshper::apply_edit(s, end, end, "y");
+			else
+				leshper::apply_edit(s, s.buffer.previous_position(end), end, "");
+			insert = !insert;
+			loop.render();
+		};
+		for (int i = 0; i < 100; ++i)
+			one();
+		std::printf("  %-40s %12.1f ns\n", name, median_ns(iterations, one));
+	};
+	render_row("render (edit + render, 60 bytes)", 60, 20000);
+	render_row("long redraw (edit + render, 2000 bytes)", 2000, 5000);
+	{
+		leshper::state s;
+		leshper::paste_event paste;
+		const std::string big(100 * 1024, 'p');
+		paste.text = std::string_view{big};
+		const leshper::event pasted{paste};
+		const auto one = [&] {
+			(void)leshper::step(s, pasted);
+			leshper::apply_edit(s, leshper::position{}, s.buffer.end_position(), "");
+			s.undo.reset();
+		};
+		for (int i = 0; i < 10; ++i)
+			one();
+		std::printf("  %-40s %12.1f ns\n", "paste 100 KB line (+ clear)", median_ns(200, one));
+	}
+}
+
 // THE LUA ASYNC AND JIT ROWS (#261). `lesh_bench lua` runs every row twice:
 // once with ADR-0006's global off, once with the engine on and every chunk
 // lesh loads marked interpreted. The acceptance rule is that the second costs
@@ -741,6 +820,11 @@ int main(int argc, char** argv) {
 	// `lesh_bench repaint` runs the repaint section alone (#293).
 	if (argc > 1 && std::string_view{argv[1]} == "repaint") {
 		bench_repaint();
+		return 0;
+	}
+	// `lesh_bench editor` runs the editor's own rows alone (#350 stage 6b).
+	if (argc > 1 && std::string_view{argv[1]} == "editor") {
+		bench_editor();
 		return 0;
 	}
 	constexpr size_t kIterations = 20000;
