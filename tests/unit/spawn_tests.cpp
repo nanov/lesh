@@ -147,7 +147,7 @@ TEST_F(ExecutorSpawnLane, AnExpandingOperandForksAndKeepsItsEffectsThere) {
 TEST_F(ExecutorSpawnLane, AnOperandWithoutEffectsSpawns) {
 	const std::string d = scratch.dir();
 	EXPECT_EQ(spawned("out='" + d + "/a b'; /bin/echo q >\"$out\"; /bin/cat <$out >/dev/null"), 2u);
-	EXPECT_EQ(spawned("o=" + d + "/o; /usr/bin/true >${o} 2>${o}e <${o:-x} >>${u-$o}"), 1u);
+	EXPECT_EQ(spawned("o=" + d + "/o; /usr/bin/true >${o} 2>${o}e <${o:-x} 3>>${u-$o}"), 1u);
 	EXPECT_EQ(spawned("/usr/bin/true >${u:+x}" + d + "/p 3>" + d + "/${#HOME}"), 1u);
 	EXPECT_EQ(spawned("o=" + d + "/q.txt; /usr/bin/true >${o%.*} 3>${o%%.txt}r "
 	                  "4>${o%/*}/s${o##*/} 5>/${o#/}x 6>${u:-${o}}"),
@@ -189,6 +189,18 @@ TEST_F(ExecutorSpawnLane, NoclobberReadWriteAndSelfDupFork) {
 	EXPECT_EQ(spawned("/usr/bin/true >&1"), 0u);
 	EXPECT_EQ(spawned("/usr/bin/true 0<&0"), 0u);
 	EXPECT_EQ(spawned("/usr/bin/true 2>&1"), 1u);
+}
+
+TEST_F(ExecutorSpawnLane, AMultioForks) {
+	// #353: its writer is reaped after the command, which a spawn restored at
+	// once cannot wait for. One target per fd still spawns.
+	const std::string a = scratch.file("a");
+	const std::string b = scratch.file("b");
+	EXPECT_EQ(spawned("/bin/echo hi >" + a + " >" + b), 0u);
+	EXPECT_EQ(spawned("/bin/cat <" + a + " <" + b + " >/dev/null"), 0u);
+	EXPECT_EQ(spawned("/bin/echo hi >" + a + " 2>" + b), 1u);
+	state.install_emulation({emulation::sh, true});
+	EXPECT_EQ(spawned("/bin/echo hi >" + a + " >" + b), 1u);
 }
 
 TEST_F(ExecutorSpawnLane, PipelineStagesFork) {
@@ -290,6 +302,16 @@ TEST_F(ExecutorSpawnEquivalence, Redirections) {
 	              .out,
 	          "one\ntwo\nerr\nthree\necho: fflush: Bad file descriptor\n1\n"
 	          "script.sh:5:1: /no/such: No such file or directory\n2\n127\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, Multios) {
+	// #353, in the lesh preset the script runs under.
+	EXPECT_EQ(run("/bin/echo hi >a >b; /bin/cat a b\n"
+	              ": >d; /bin/cat <a <b >c >>d; /bin/cat d\n"
+	              "/bin/sh -c 'echo e >&2; exit 3' 2>d 2>e; echo $?; /bin/cat d e\n"
+	              "/bin/echo p >f | /bin/cat; /bin/cat f\n")
+	              .out,
+	          "hi\nhi\nhi\nhi\n3\ne\ne\np\np\n");
 }
 
 TEST_F(ExecutorSpawnEquivalence, FallbackShapesStillAgree) {

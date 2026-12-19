@@ -24,6 +24,7 @@
 #include <utility>
 
 #include <unistd.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <spawn.h>
@@ -433,7 +434,7 @@ bool tree_walking_executor::save_fd(int fd, tl::arena_array<saved_fd>* restore) 
 // for builtins - which run in this process and therefore need their fds put back.
 bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
                                               tl::arena_array<saved_fd>* restore,
-                                              uint64_t& outputs) {
+                                              redirect_walk& walk) {
 	const node& self = t[n];
 
 	// The operator sits immediately before the target word. `aux` holds the
@@ -449,11 +450,12 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	expander ex = make_expander();
 	tl::arena_array<std::string_view> fields{_pool, 2};
 	// zsh's `: >glob.tmp/{a,b}` (#347, D02glob's %prep): a target with a brace
-	// group, on an output operator, is brace-expanded into one target per word.
+	// group, on a file operator, is brace-expanded into one target per word -
+	// and `cat <{a,b}` into one source per word (#353).
 	const bool braced = (t.token_at(self.last_token).flags & syntax::flag_brace) != 0 &&
 	                    self.children_count == 1 &&
 	                    (op_token.kind == token_kind::great || op_token.kind == token_kind::dgreat ||
-	                     op_token.kind == token_kind::clobber) &&
+	                     op_token.kind == token_kind::clobber || op_token.kind == token_kind::less) &&
 	                    !_state.opts().on(zsh_opt::opt::ignorebraces);
 	if (braced) [[unlikely]] {
 		(void)ex.expand_word(t, t.child_of(self, 0), fields);
@@ -467,18 +469,50 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	// for `dash -u -c '> $x'` rather than creating a file called the empty string.
 	if (expansion_failed(ex))
 		return false;
-	if (fields.size() > 1) [[unlikely]] {
-		// Several targets: under multios zsh writes to every one of them, and
-		// without it they are bash's ambiguous redirect.
-		if (!_state.opts().on(zsh_opt::opt::multios)) {
-			report("%.*s: ambiguous redirect", static_cast<int>(target_text.size()),
-			       target_text.data());
-			return false;
-		}
-		return refuse_multios();
+	// Several targets are bash's ambiguous redirect. Under multios each is a
+	// target of its own, in order, exactly as `>a >b` writes them.
+	if (fields.size() > 1 && !walk.multios) [[unlikely]] {
+		report("%.*s: ambiguous redirect", static_cast<int>(target_text.size()),
+		       target_text.data());
+		return false;
 	}
-	const std::string_view target = fields.empty() ? std::string_view{} : fields[fields.size() - 1];
+	if (fields.empty())
+		fields.push(std::string_view{});
 
+	const int fd = self.aux == 0xFFFFFFFFu ? default_fd_for(op_token.kind)
+	                                       : static_cast<int>(self.aux);
+	if (fd > walk.highest)
+		walk.highest = fd;
+
+	// Saved BEFORE anything is opened, because open(2) hands back the LOWEST free
+	// descriptor - which is `fd` itself whenever `fd` is closed. Saving afterwards
+	// therefore recorded a copy of the file the redirection had just opened as if
+	// it were the fd's previous contents, and the restore reinstated that instead
+	// of closing: `{ :; } 3>/dev/null` left fd 3 pointing at /dev/null forever.
+	//
+	// ONCE PER FD PER COMMAND: the restore wants what the fd held before the
+	// command, and a later redirection of the same fd has nothing to add to that.
+	// Under multios a second copy would be worse than redundant - a copy of the
+	// multio's own pipe keeps its writer from ever seeing the end of it (#353).
+	if (!save_once(fd, restore, walk))
+		return false;
+
+	const target_kind kind = kind_of(op_token.kind, fields[0]);
+	for (const std::string_view target : fields) {
+		bool joining = false;
+		if (!before_target(walk, fd, kind, joining))
+			return false;
+		if (!open_onto(op_token.kind, fd, target))
+			return false;
+		if (!after_target(walk, fd, kind, joining))
+			return false;
+	}
+	return true;
+}
+
+// Opens one redirection target onto `fd`. Returns false on failure, having
+// reported why.
+bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view target) {
 	// NUL-terminate for open(2). Owned to the end of this function, which is as
 	// long as `path` is read: every open(2) and every error message below takes it
 	// (#226).
@@ -487,37 +521,8 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	std::memcpy(path, target.data(), target.size());
 	path[target.size()] = '\0';
 
-	const int fd = self.aux == 0xFFFFFFFFu ? default_fd_for(op_token.kind)
-	                                       : static_cast<int>(self.aux);
-
-	// A SECOND OUTPUT TARGET FOR THE SAME FD (#353). Under multios zsh writes to
-	// every target - `echo hi >a >b` puts hi in both - and lesh has no writer to
-	// copy to them yet. Applying the redirections one after the other leaves the
-	// output in the LAST file and the others empty, which is silent data loss, so
-	// until the copy exists the command is refused instead. A duplication `>&n`
-	// is a target as well; a close `>&-` is not. Under sh and bash the last
-	// target wins, as POSIX says, and nothing here runs.
-	const bool output = op_token.kind == token_kind::great ||
-	                    op_token.kind == token_kind::dgreat ||
-	                    op_token.kind == token_kind::clobber ||
-	                    (op_token.kind == token_kind::great_and && target != "-");
-	if (output && fd < 64) {
-		const uint64_t bit = uint64_t{1} << fd;
-		if ((outputs & bit) != 0 && _state.opts().on(zsh_opt::opt::multios))
-			return refuse_multios();
-		outputs |= bit;
-	}
-
-	// Saved BEFORE anything is opened, because open(2) hands back the LOWEST free
-	// descriptor - which is `fd` itself whenever `fd` is closed. Saving afterwards
-	// therefore recorded a copy of the file the redirection had just opened as if
-	// it were the fd's previous contents, and the restore reinstated that instead
-	// of closing: `{ :; } 3>/dev/null` left fd 3 pointing at /dev/null forever.
-	if (!save_fd(fd, restore))
-		return false;
-
 	int opened = -1;
-	switch (op_token.kind) {
+	switch (op) {
 		case token_kind::less:
 			opened = open(path, O_RDONLY);
 			break;
@@ -600,9 +605,9 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 			const int access = flags & O_ACCMODE;
 			const bool writable = access == O_WRONLY || access == O_RDWR;
 			const bool readable = access == O_RDONLY || access == O_RDWR;
-			if (op_token.kind == token_kind::great_and ? !writable : !readable) {
+			if (op == token_kind::great_and ? !writable : !readable) {
 				report("%d: %s", source,
-				       op_token.kind == token_kind::great_and
+				       op == token_kind::great_and
 				           ? "not open for output" : "not open for input");
 				return false;
 			}
@@ -667,7 +672,8 @@ std::string_view tree_walking_executor::joined_text(std::string_view text,
 // buffer - a body larger than it would block, so this forks a writer for exactly
 // that case rather than assuming bodies are small.
 bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
-                                           tl::arena_array<saved_fd>* restore) {
+                                           tl::arena_array<saved_fd>* restore,
+                                           redirect_walk& walk) {
 	const syntax::here_doc_body& body = t.here_doc_at(t[n].aux);
 	std::string_view text = t.here_doc_text(t[n].aux);
 
@@ -730,7 +736,14 @@ bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
 	// before it opens: pipe(2) returns the lowest free descriptors, so with `fd`
 	// closed the pipe lands ON it and a save taken afterwards would record the
 	// pipe as the fd's previous contents.
-	if (!save_fd(fd, restore))
+	if (fd > walk.highest)
+		walk.highest = fd;
+	if (!save_once(fd, restore, walk))
+		return false;
+	// Under multios a body is one more input, read in its place: `cat <a <<END`
+	// reads a and then the body, as zsh does.
+	bool joining = false;
+	if (!before_target(walk, fd, target_kind::input, joining))
 		return false;
 
 	int pipe_fds[2];
@@ -801,36 +814,416 @@ bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
 			return false;
 		}
 	}
-	return true;
+	return after_target(walk, fd, target_kind::input, joining);
 }
 
 // Applies every redirection on a command, LEFT TO RIGHT. The order is
-// observable: `>a >b` leaves the fd pointing at b while creating both files.
+// observable: `>a 2>&1 >b` sends stderr to a and stdout to b.
+//
+// MULTIOS (#353, ADR-0020). Under the lesh and zsh presets a second target for
+// one fd in the same direction does not replace the first: `echo hi >a >b` puts
+// hi in both, and `cat <a <b` reads a and then b. The fd becomes a pipe, and a
+// WRITER process copies between it and the targets in the order they were
+// written - see start_writers. Without the option the last target wins, as
+// POSIX says, and none of this runs.
 bool tree_walking_executor::apply_redirections(const tree& t, node_index command,
                                                tl::arena_array<saved_fd>* restore) {
 	const node& self = t[command];
-	uint64_t outputs = 0;
-	for (uint32_t i = 0; i < self.children_count; ++i) {
+	// Most commands have no redirection at all, and pay for nothing below.
+	uint32_t first = 0;
+	while (first < self.children_count) {
+		const node_kind kind = t[t.child_of(self, first)].kind;
+		if (kind == node_kind::redirect || kind == node_kind::here_doc)
+			break;
+		++first;
+	}
+	if (first == self.children_count)
+		return true;
+	redirect_walk walk{_pool, _state.opts().on(zsh_opt::opt::multios)};
+	// A pipeline stage's own pipes are targets of its own redirections.
+	if (walk.multios && command == _stage_command && &t == _stage_tree) [[unlikely]] {
+		if ((_stage_pipes & 1u) != 0)
+			walk.set(STDIN_FILENO, redirect_walk::input);
+		if ((_stage_pipes & 2u) != 0)
+			walk.set(STDOUT_FILENO, redirect_walk::output);
+	}
+	for (uint32_t i = first; i < self.children_count; ++i) {
 		const node_index child = t.child_of(self, i);
-		if (t[child].kind == node_kind::here_doc) {
-			if (!apply_here_doc(t, child, restore))
-				return false;
-			continue;
-		}
-		if (t[child].kind != node_kind::redirect)
-			continue;
-		if (!apply_redirection(t, child, restore, outputs))
+		const node_kind kind = t[child].kind;
+		bool ok = true;
+		if (kind == node_kind::here_doc)
+			ok = apply_here_doc(t, child, restore, walk);
+		else if (kind == node_kind::redirect)
+			ok = apply_redirection(t, child, restore, walk);
+		if (!ok) {
+			discard_multios(walk);
 			return false;
+		}
+	}
+	if (walk.list.empty()) [[likely]]
+		return true;
+	return start_writers(walk, restore);
+}
+
+// What a redirection does to its fd: sends output to a target, takes input
+// from a source, or neither - `>&-` closes, and `<>` is both at once.
+tree_walking_executor::target_kind tree_walking_executor::kind_of(token_kind op,
+                                                                  std::string_view target) noexcept {
+	switch (op) {
+		case token_kind::great: case token_kind::dgreat: case token_kind::clobber:
+			return target_kind::output;
+		case token_kind::great_and:
+			return target == "-" ? target_kind::other : target_kind::output;
+		case token_kind::less:
+			return target_kind::input;
+		case token_kind::less_and:
+			return target == "-" ? target_kind::other : target_kind::input;
+		default:
+			return target_kind::other;
+	}
+}
+
+bool tree_walking_executor::save_once(int fd, tl::arena_array<saved_fd>* restore,
+                                      redirect_walk& walk) {
+	const uint8_t was = walk.flags(fd);
+	if ((was & redirect_walk::saved) != 0)
+		return true;
+	walk.set(fd, was | redirect_walk::saved);
+	return save_fd(fd, restore);
+}
+
+uint8_t tree_walking_executor::redirect_walk::flags(int fd) const noexcept {
+	if (fd < 64) [[likely]] {
+		const uint64_t bit = uint64_t{1} << fd;
+		return static_cast<uint8_t>(((_saved & bit) != 0 ? saved : 0) |
+		                            ((_outputs & bit) != 0 ? output : 0) |
+		                            ((_inputs & bit) != 0 ? input : 0));
+	}
+	for (const high_fd& high : _high) {
+		if (high.fd == fd)
+			return high.flags;
+	}
+	return 0;
+}
+
+void tree_walking_executor::redirect_walk::set(int fd, uint8_t flags) noexcept {
+	if (fd < 64) [[likely]] {
+		const uint64_t bit = uint64_t{1} << fd;
+		_saved = (flags & saved) != 0 ? _saved | bit : _saved & ~bit;
+		_outputs = (flags & output) != 0 ? _outputs | bit : _outputs & ~bit;
+		_inputs = (flags & input) != 0 ? _inputs | bit : _inputs & ~bit;
+		return;
+	}
+	for (high_fd& high : _high) {
+		if (high.fd == fd) {
+			high.flags = flags;
+			return;
+		}
+	}
+	_high.push({fd, flags});
+}
+
+tree_walking_executor::multio* tree_walking_executor::find_multio(redirect_walk& walk,
+                                                                  int fd) noexcept {
+	for (multio& m : walk.list) {
+		if (m.fd == fd)
+			return &m;
+	}
+	return nullptr;
+}
+
+// Before a target is opened onto `fd`: whether it JOINS the fd's earlier ones,
+// which under multios is a second target in the same direction. The first join
+// turns the fd into a multio; a redirection that does not join drops the multio
+// the fd had, since it replaces everything on it.
+bool tree_walking_executor::before_target(redirect_walk& walk, int fd, target_kind kind,
+                                          bool& joining) {
+	joining = false;
+	multio* const existing = walk.list.empty() ? nullptr : find_multio(walk, fd);
+	if (walk.multios && kind != target_kind::other &&
+	    (walk.flags(fd) & redirect_walk::flag_for(kind)) != 0) {
+		joining = true;
+		return existing != nullptr || begin_multio(walk, fd, kind == target_kind::input);
+	}
+	if (existing != nullptr)
+		drop_multio(walk, *existing);
+	return true;
+}
+
+// After a target is opened onto `fd`. A joining target is taken aside as one more
+// member and the fd goes back to the pipe; any other is remembered as the fd's
+// target in its direction.
+bool tree_walking_executor::after_target(redirect_walk& walk, int fd, target_kind kind,
+                                         bool joining) {
+	if (!joining) {
+		walk.set(fd, (walk.flags(fd) & redirect_walk::saved) | redirect_walk::flag_for(kind));
+		return true;
+	}
+	const multio& m = *find_multio(walk, fd);
+	// A target that IS the multio's own pipe - `>a >b >&1`, or a copy of it taken
+	// on another fd - would never end: the writer would hold the pipe it waits to
+	// see closed. zsh writes every earlier target a second time, and so does this.
+	struct stat now{};
+	struct stat own{};
+	const bool itself = fstat(fd, &now) == 0 && fstat(m.command_end, &own) == 0 &&
+	                    now.st_dev == own.st_dev && now.st_ino == own.st_ino;
+	if (itself) {
+		const size_t count = walk.members.size();
+		for (size_t i = 0; i < count; ++i) {
+			if (walk.members[i].fd == fd && !add_member(walk, fd, walk.members[i].copy))
+				return false;
+		}
+	} else if (!add_member(walk, fd, fd)) {
+		return false;
+	}
+	if (dup2(m.command_end, fd) == -1) {
+		report("%d: %s", fd, std::strerror(errno));
+		return false;
 	}
 	return true;
 }
 
-// The refusal #353 stands in for a writer with: zsh's status for a redirection
-// it cannot perform, 1, and the command does not run.
-bool tree_walking_executor::refuse_multios() {
-	report("multios not supported yet");
-	_redirection_failure = 1;
-	return false;
+// A spare copy of `fd` at 10 or above, close-on-exec: the same place save_fd
+// keeps its copies and for the same reasons - a later redirection may name any
+// low fd, and nothing but the command's own fds may carry a pipe into an exec.
+static int spare_copy(int fd) noexcept {
+	return fcntl(fd, F_DUPFD_CLOEXEC, 10);
+}
+
+bool tree_walking_executor::add_member(redirect_walk& walk, int fd, int source) {
+	const int copy = spare_copy(source);
+	if (copy == -1) {
+		report("%d: %s", fd, std::strerror(errno));
+		return false;
+	}
+	walk.members.push({fd, copy});
+	return true;
+}
+
+// The first join: a pipe for the fd, and what the fd held so far - its first
+// target, or a stage's pipe - as the first member.
+bool tree_walking_executor::begin_multio(redirect_walk& walk, int fd, bool input) {
+	int ends[2];
+	if (pipe(ends) == -1) {
+		report("pipe: %s", std::strerror(errno));
+		return false;
+	}
+	const int read_end = spare_copy(ends[0]);
+	const int write_end = spare_copy(ends[1]);
+	const int error = errno;
+	close(ends[0]);
+	close(ends[1]);
+	if (read_end == -1 || write_end == -1) {
+		if (read_end != -1)
+			close(read_end);
+		if (write_end != -1)
+			close(write_end);
+		report("pipe: %s", std::strerror(error));
+		return false;
+	}
+	walk.list.push({fd, input, input ? read_end : write_end, input ? write_end : read_end});
+	return add_member(walk, fd, fd);
+}
+
+// Closes this process's copies for one multio and forgets it. What sits on the
+// fd itself is the caller's: a restore puts it back, or the next open replaces it.
+void tree_walking_executor::drop_multio(redirect_walk& walk, multio& m) noexcept {
+	for (multio_member& member : walk.members) {
+		if (member.fd == m.fd && member.copy >= 0) {
+			close(member.copy);
+			member.copy = -1;
+		}
+	}
+	close(m.command_end);
+	close(m.writer_end);
+	m.fd = -1;
+}
+
+void tree_walking_executor::discard_multios(redirect_walk& walk) noexcept {
+	for (multio& m : walk.list) {
+		if (m.fd >= 0)
+			drop_multio(walk, m);
+	}
+}
+
+// ONE WRITER PROCESS PER MULTIO, FORKED, and the reasons it is not the shell.
+//
+// The command may run in the shell itself - `echo`, a function, `{ ...; }` -
+// and write more than a pipe holds before it returns, so whoever copies must run
+// beside it. The shell has no thread to spare for that (ADR-0011), and a fiber
+// is not one: a builtin's write(2) blocks the whole process. So it is a process,
+// as in zsh. What the writer must never do is outlive the status: the shell
+// reaps it after the command, once nothing but the writer holds the pipe -
+// restore_fds for a command run here, fork_command_from_writers and
+// finish_orphan_writers for one run in a child the shell forked.
+bool tree_walking_executor::start_writers(redirect_walk& walk,
+                                          tl::arena_array<saved_fd>* restore) {
+	bool ok = true;
+	for (multio& m : walk.list) {
+		if (m.fd < 0)
+			continue;
+		if (restore == nullptr && _orphan_count == kMaxOrphanWriters) {
+			report("%d: too many multios", m.fd);
+			ok = false;
+			break;
+		}
+		const pid_t pid = fork();
+		if (pid == -1) {
+			report("fork: %s", std::strerror(errno));
+			ok = false;
+			break;
+		}
+		if (pid == 0)
+			run_writer(walk, m);
+		if (restore != nullptr)
+			restore->push({saved_fd::writer, pid});
+		else
+			_orphan_writers[_orphan_count++] = pid;
+	}
+	if (restore == nullptr && walk.highest > _orphan_highest)
+		_orphan_highest = walk.highest;
+	discard_multios(walk);
+	return ok;
+}
+
+namespace {
+
+bool write_all(int fd, const char* data, size_t size) noexcept {
+	while (size > 0) {
+		const ssize_t n = write(fd, data, size);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return false;
+		data += n;
+		size -= static_cast<size_t>(n);
+	}
+	return true;
+}
+
+ssize_t read_some(int fd, char* buffer, size_t size) noexcept {
+	ssize_t n = 0;
+	do {
+		n = read(fd, buffer, size);
+	} while (n < 0 && errno == EINTR);
+	return n;
+}
+
+} // namespace
+
+// The writer, in its own process. It holds nothing but its own ends: every fd
+// the command's redirections named may hold one of this command's pipes, its
+// own included, and a writer holding its own pipe's write end never sees the
+// end of it. A keyboard signal is the command's; the writer ends with its pipe.
+[[noreturn]] void tree_walking_executor::run_writer(redirect_walk& walk, const multio& own) {
+	for (const int signo : {SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGPIPE})
+		(void)std::signal(signo, SIG_IGN);
+	const auto mine = [&](int fd) {
+		if (fd == own.writer_end)
+			return true;
+		for (const multio_member& member : walk.members) {
+			if (member.fd == own.fd && member.copy == fd)
+				return true;
+		}
+		return false;
+	};
+	for (int fd = 0; fd <= walk.highest; ++fd) {
+		if (!mine(fd))
+			close(fd);
+	}
+	for (const multio& m : walk.list) {
+		if (m.fd < 0)
+			continue;
+		close(m.command_end);
+		if (&m != &own)
+			close(m.writer_end);
+	}
+	for (multio_member& member : walk.members) {
+		if (member.fd != own.fd && member.copy >= 0)
+			close(member.copy);
+	}
+
+	char buffer[8192];
+	if (own.input) {
+		// Every source in turn, each to its end. A command that stops reading
+		// early closes the pipe, and then there is no one left to write for.
+		for (const multio_member& member : walk.members) {
+			if (member.fd != own.fd || member.copy < 0)
+				continue;
+			ssize_t n = 0;
+			while ((n = read_some(member.copy, buffer, sizeof buffer)) > 0) {
+				if (!write_all(own.writer_end, buffer, static_cast<size_t>(n)))
+					_exit(0);
+			}
+		}
+		_exit(0);
+	}
+	// Every block to every target. A target that fails is dropped and the rest
+	// carry on, so the command never sees a write error it did not cause.
+	ssize_t n = 0;
+	while ((n = read_some(own.writer_end, buffer, sizeof buffer)) > 0) {
+		for (multio_member& member : walk.members) {
+			if (member.fd != own.fd || member.copy < 0)
+				continue;
+			if (!write_all(member.copy, buffer, static_cast<size_t>(n))) {
+				close(member.copy);
+				member.copy = -1;
+			}
+		}
+	}
+	_exit(0);
+}
+
+// A forked child whose redirections started writers, on its way out: drops its
+// own holds on their pipes - which are all on fds the redirections named - and
+// waits for them.
+void tree_walking_executor::finish_orphan_writers() noexcept {
+	if (_orphan_count == 0)
+		return;
+	for (int fd = 0; fd <= _orphan_highest; ++fd)
+		close(fd);
+	for (uint8_t i = 0; i < _orphan_count; ++i) {
+		int status = 0;
+		while (reap(_orphan_writers[i], 0, &status) == -1 && errno == EINTR) {
+		}
+	}
+	_orphan_count = 0;
+}
+
+// A child about to exec, whose redirections started writers. The exec would
+// leave nobody to wait for them, and the shell would report the command's status
+// with its output still on the way: `/bin/echo hi >a >b; cat a` could print
+// nothing. So the command is forked once more; this process waits for it and for
+// the writers, and then leaves exactly as the command did, which is what the
+// shell's wait sees.
+void tree_walking_executor::fork_command_from_writers() {
+	if (_orphan_count == 0) [[likely]]
+		return;
+	const pid_t command = fork();
+	if (command <= 0) {
+		// The command itself, or no second process to be had: then the writers
+		// finish on their own, and only the wait for them is lost.
+		_orphan_count = 0;
+		return;
+	}
+	int status = 0;
+	while (reap(command, 0, &status) == -1 && errno == EINTR) {
+	}
+	finish_orphan_writers();
+	if (WIFSIGNALED(status)) {
+		const int signo = WTERMSIG(status);
+		// The command's death, again, without a second core file.
+		const struct rlimit no_core{0, 0};
+		(void)setrlimit(RLIMIT_CORE, &no_core);
+		(void)std::signal(signo, SIG_DFL);
+		sigset_t only{};
+		sigemptyset(&only);
+		sigaddset(&only, signo);
+		(void)sigprocmask(SIG_UNBLOCK, &only, nullptr);
+		(void)raise(signo);
+		_exit(128 + signo);
+	}
+	_exit(WIFEXITED(status) ? WEXITSTATUS(status) : 1);
 }
 
 bool tree_walking_executor::has_redirections(const tree& t, node_index command) noexcept {
@@ -908,9 +1301,10 @@ int tree_walking_executor::run_redirections_only(const tree& t, node_index n) {
 		}
 		close(result_pipe[1]);
 		std::fflush(nullptr);
+		finish_orphan_writers();
 		// _exit, not exit: no EXIT trap and no buffers, because this subshell is
 		// implicit and never ran a command of its own.
-		_exit(ok ? 0 : redirection_failure());
+		_exit(ok ? 0 : kRedirectionError);
 	}
 	close(result_pipe[1]);
 	place_in_group(pid, pid);
@@ -971,9 +1365,14 @@ bool tree_walking_executor::drop_unwritable_output(const char* name) {
 }
 
 void tree_walking_executor::restore_fds(tl::arena_array<saved_fd>& saved) {
+	bool writers = false;
 	// In reverse, so nested saves of the same fd unwind correctly.
 	for (size_t i = saved.size(); i > 0; --i) {
 		const saved_fd& entry = saved[i - 1];
+		if (entry.original == saved_fd::writer) {
+			writers = true;
+			continue;
+		}
 		if (entry.saved == saved_fd::closed) {
 			// Putting back "not open" means closing. Without this the fd a
 			// redirection opened survived the construct that opened it (#34).
@@ -982,6 +1381,18 @@ void tree_walking_executor::restore_fds(tl::arena_array<saved_fd>& saved) {
 		}
 		dup2(entry.saved, entry.original);
 		close(entry.saved);
+	}
+	// A multio's writer (#353) ends when the last holder of its pipe lets go, and
+	// the restores above were the shell's holds - so it is reaped only now, and
+	// the command's output is in every target before its status is reported.
+	if (writers) [[unlikely]] {
+		for (const saved_fd& entry : saved) {
+			if (entry.original != saved_fd::writer)
+				continue;
+			int status = 0;
+			while (reap(entry.saved, 0, &status) == -1 && errno == EINTR) {
+			}
+		}
 	}
 	// Emptied because this is now the only thing that CLOSES fds: a second call on
 	// the same array would close descriptors that have since been handed out to
@@ -1573,7 +1984,7 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 				restore_fds(saved);
 				// POSIX: a redirection error on a COMPOUND command does not exit a
 				// non-interactive shell, unlike one on a special builtin.
-				return redirection_failure();
+				return kRedirectionError;
 			}
 			// run_node, not run_compound_list: a written brace group's child IS a
 			// compound_list, but a synthesised one wraps whatever construct carried
@@ -3116,6 +3527,13 @@ bool tree_walking_executor::redirections_fit_spawn(const tree& t, node_index com
 	// whatever must not happen in the SHELL'S process, or that #290 keeps on
 	// the fork lane until a case of its own shows it is the same.
 	const node& self = t[command];
+	// MULTIOS (#353): a second target for one fd needs a writer, and the writer
+	// must be reaped AFTER the command - restore_fds, right after the spawn,
+	// would wait for a pipe the command still holds, and a `$( )` reading the
+	// command's output would never be read. The fork lane waits in order.
+	const bool multios = _state.opts().on(zsh_opt::opt::multios);
+	uint64_t outputs = 0;
+	uint64_t inputs = 0;
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		const node& r = t[t.child_of(self, i)];
 		// A here-document's body is written by a process or a pipe of its own.
@@ -3123,6 +3541,24 @@ bool tree_walking_executor::redirections_fit_spawn(const tree& t, node_index com
 			return false;
 		if (r.kind != node_kind::redirect)
 			continue;
+		if (multios) {
+			const token_kind op = syntax::redirect_operator(t, r).kind;
+			const token& word = t.token_at(r.last_token);
+			const target_kind kind = kind_of(op, t.text_of_token(word));
+			if (kind != target_kind::other && (word.flags & syntax::flag_brace) != 0)
+				return false;
+			const int fd = r.aux == 0xFFFFFFFFu ? default_fd_for(op) : static_cast<int>(r.aux);
+			if (fd >= 64)
+				return false;
+			if (kind != target_kind::other) {
+				uint64_t& same = kind == target_kind::output ? outputs : inputs;
+				const uint64_t bit = uint64_t{1} << fd;
+				if ((same & bit) != 0)
+					return false;
+				same |= bit;
+				(kind == target_kind::output ? inputs : outputs) &= ~bit;
+			}
+		}
 		// AN OPERAND WITH AN EFFECT. Expanding in the child kept its effects
 		// there: `cmd >${x=f}` assigned x in a process that went away, `>$(...)`
 		// set `$?` there, and `set -u` on an unset name failed the child, not the
@@ -3185,7 +3621,7 @@ tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const sp
 	}
 	if (!apply_redirections(t, command, &saved)) {
 		restore_fds(saved);
-		return {.pid = 0, .status = redirection_failure()};
+		return {.pid = 0, .status = kRedirectionError};
 	}
 
 	// WHAT `become_command` DOES TO THE CHILD'S SIGNALS, AS ATTRIBUTES.
@@ -3477,7 +3913,8 @@ void tree_walking_executor::become_command(tl::arena_array<char*>& argv, exec_pl
 	// `> file` on a pipeline stage overrides the pipe - which is what POSIX
 	// requires and what `a | b > out` means.
 	if (t != nullptr && !apply_redirections(*t, command, nullptr))
-		_exit(redirection_failure());
+		_exit(kRedirectionError);
+	fork_command_from_writers();
 
 	// A redirection operand can WRITE a variable - `cmd >${x=f}` with x exported
 	// - and the command sees the write, as it did when the prefix and the
@@ -3996,8 +4433,11 @@ int tree_walking_executor::run_exec(const tree& t, node_index n,
 		// the flag rather than calling _exit.
 		if (fatal)
 			_exit_requested = true;
-		return redirection_failure();
+		return 2;
 	}
+	// The writers of `exec >a >b` belong to the shell from here on: its fds hold
+	// their pipes for as long as it runs, so nothing waits for them.
+	_orphan_count = 0;
 
 	// POSIX XBD 12.2 guideline 10: `--` ends the options, and exec has none, so it
 	// is simply skipped. dash does NOT do this - `dash -c 'exec -- echo hi'` says
@@ -4371,7 +4811,7 @@ bool tree_walking_executor::try_run_executor_builtin(
 		// reached'` exits 2 without printing `reached`, while a regular builtin in
 		// the same position reports 2 and carries on. `command eval ...` demotes it,
 		// which is what cmd.present records.
-		status = redirection_failure();
+		status = kRedirectionError;
 		if (special && !cmd.present && !_state.interactive())
 			_exit_requested = true;
 	} else if (refused) {
@@ -4751,7 +5191,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			flush_command_streams();
 		restore_fds(saved);
 		if (!ok)
-			return redirection_failure();
+			return kRedirectionError;
 		if (refused)
 			return assignment_error();
 		if (ran)
@@ -4831,7 +5271,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 				result.status = 127;
 			}
 		} else if (!ok) {
-			result.status = redirection_failure();
+			result.status = kRedirectionError;
 			// POSIX 2.8.1: a redirection error on a SPECIAL builtin exits a
 			// non-interactive shell; on a regular one it does not. Verified against
 			// dash, which exits 2 for `: </missing` and reports 2 and continues for
@@ -5003,7 +5443,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 		// rather than through run_redirections_only, which forks one of its own.
 		// The stage used to be skipped entirely, so `echo a | >out` created no file.
 		if (has_redirections(t, stage) && !apply_redirections(t, stage, nullptr))
-			return redirection_failure();
+			return kRedirectionError;
 		tl::arena_array<std::string_view> traced{_pool, 4};
 		if (const int refused = apply_assignments_in_order(t, stage, blocks, traced); refused != 0)
 			return refused;
@@ -5048,7 +5488,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 		// redirection has to make the STAGE fail, and discarding the result ran the
 		// builtin anyway, on the unredirected fds.
 		if (!apply_redirections(t, stage, nullptr))
-			return redirection_failure();
+			return kRedirectionError;
 		// POSIX 2.9.1 order for the stage too: the redirections, then the
 		// assignments, then the command. THE PREFIX REACHED NEITHER DISPATCH BELOW
 		// (#227): run_simple_command applies it before its try_run_builtin and its
@@ -5213,6 +5653,12 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 				dup2(pipe_fds[1], STDOUT_FILENO);
 				close(pipe_fds[1]);
 			}
+			// Under multios the pipes are targets of the stage's own redirections
+			// (#353): `echo hi >a | cat` writes hi to a and to cat, and
+			// `echo P | cat <a` reads P and then a.
+			_stage_tree = &t;
+			_stage_command = stage;
+			_stage_pipes = (i > 0 ? 1u : 0u) | (is_last ? 0u : 2u);
 			// A stage may be a COMPOUND command - `echo x | { read v; ... }` and
 			// `... | while read l; do ...; done` are both ordinary shell. Only a
 			// simple command has words to expand and a name to dispatch on, which is
@@ -5234,6 +5680,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 			if (run_exit_trap(from_trap))
 				status = from_trap;
 			std::fflush(nullptr);
+			finish_orphan_writers();
 			_exit(status);
 		}
 		if (pid == -1)

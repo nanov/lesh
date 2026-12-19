@@ -771,18 +771,36 @@ std::string file_text(const std::string& path) {
 }
 } // namespace
 
-TEST_F(ExecutorTest, SeveralOutputTargetsAreRefusedUnderMultios) {
-	// #353: the lesh preset has multios, and until its writer exists a second
-	// target for one fd is an error rather than a file left silently empty.
+TEST_F(ExecutorTest, EveryOutputTargetGetsTheOutputUnderMultios) {
+	// #353: the lesh preset has multios. Each file is read straight after the
+	// command: the writer is reaped before the status is reported.
 	const std::string a = scratch.file("multios_a");
 	const std::string b = scratch.file("multios_b");
-	EXPECT_EQ(run("echo hi >" + a + " >" + b + " 2>/dev/null"), 1);
-	EXPECT_EQ(file_text(a), "");
-	EXPECT_EQ(run("/bin/echo hi 2>/dev/null >" + a + " >>" + b), 1);
-	EXPECT_EQ(run("{ echo hi; } 2>/dev/null >" + a + " >&2"), 1);
-	// One target per fd is not a multio.
-	EXPECT_EQ(run("echo hi >" + a + " 2>" + b), 0);
+	const int before = ::open("/dev/null", O_RDONLY);
+	::close(before);
+	EXPECT_EQ(run("echo hi >" + a + " >" + b), 0);
 	EXPECT_EQ(file_text(a), "hi\n");
+	EXPECT_EQ(file_text(b), "hi\n");
+	EXPECT_EQ(run("/bin/echo ext >" + a + " >>" + b), 0);
+	EXPECT_EQ(file_text(a), "ext\n");
+	EXPECT_EQ(file_text(b), "hi\next\n");
+	EXPECT_EQ(run("{ echo g; /bin/sh -c 'exit 4'; } >" + a + " >" + b), 4);
+	EXPECT_EQ(file_text(b), "g\n");
+	// Every fd the walk took is put back or closed.
+	const int after = ::open("/dev/null", O_RDONLY);
+	::close(after);
+	EXPECT_EQ(after, before);
+}
+
+TEST_F(ExecutorTest, EveryInputSourceIsReadInOrderUnderMultios) {
+	const std::string a = scratch.file("multios_in_a");
+	const std::string b = scratch.file("multios_in_b");
+	const std::string c = scratch.file("multios_in_c");
+	EXPECT_EQ(run("echo A >" + a + "; echo B >" + b), 0);
+	EXPECT_EQ(run("/bin/cat <" + a + " <" + b + " >" + c), 0);
+	EXPECT_EQ(file_text(c), "A\nB\n");
+	EXPECT_EQ(run("read x <" + a + " <" + b + "; read y <" + b + "; echo $x$y >" + c), 0);
+	EXPECT_EQ(file_text(c), "AB\n");
 }
 
 TEST_F(ExecutorTest, TheLastOutputTargetWinsWithoutMultios) {
