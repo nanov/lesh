@@ -91,6 +91,56 @@ TEST_F(BuiltinRegistryTest, EveryClassifiedNameIsImplementedSomewhere) {
 	}
 }
 
+TEST_F(BuiltinRegistryTest, NameIndexResolvesExactlyTheRegistryNames) {
+	// The lookup is a perfect hash (#321), so a name that lands on a builtin's slot
+	// is told apart only by the final compare. Every registry name must resolve to
+	// its own row's kind, and every near miss - prefix, superset, one byte off, a
+	// trailing NUL, the wrong case - must not, unless it is itself a registry name
+	// (`unset` is a prefix of `unsetopt`).
+	std::vector<std::string_view> names;
+	for (const auto& descriptor : kBuiltinRegistry)
+		names.push_back(descriptor.name);
+	const auto registered = [&](std::string_view name) {
+		return std::find(names.begin(), names.end(), name) != names.end();
+	};
+
+	for (const auto& descriptor : kBuiltinRegistry) {
+		EXPECT_EQ(classify_builtin(descriptor.name), descriptor.kind) << descriptor.name;
+		EXPECT_EQ(classify_builtin(state, descriptor.name), descriptor.kind)
+			<< descriptor.name;
+		EXPECT_EQ(builtin_home_of(descriptor.name), descriptor.home) << descriptor.name;
+		EXPECT_EQ(builtin_report_of(descriptor.name), descriptor.report) << descriptor.name;
+	}
+
+	std::vector<std::string> misses{"", "x", "ls", "[[", "]", "::", "..", "/bin/echo",
+	                                "echo ", " echo", "Echo", "ECHO", "typesetx",
+	                                "a-very-long-command-name"};
+	for (const std::string_view name : names) {
+		const std::string base{name};
+		for (std::size_t length = 0; length < base.size(); ++length)
+			misses.push_back(base.substr(0, length));
+		misses.push_back(base + "x");
+		misses.push_back(base + base);
+		misses.push_back(base + std::string(1, '\0'));
+		misses.push_back(std::string(1, '\0') + base);
+		for (std::size_t at = 0; at < base.size(); ++at) {
+			std::string flipped = base;
+			flipped[at] = static_cast<char>(flipped[at] ^ 0x20);
+			misses.push_back(flipped);
+			flipped[at] = static_cast<char>(base[at] + 1);
+			misses.push_back(flipped);
+		}
+	}
+	for (const std::string& miss : misses) {
+		if (registered(miss))
+			continue;
+		EXPECT_EQ(classify_builtin(miss), builtin_kind::none)
+			<< "'" << miss << "' (" << miss.size() << " bytes) resolved as a builtin";
+		EXPECT_EQ(classify_builtin(state, miss), builtin_kind::none) << miss;
+		EXPECT_FALSE(builtin_has_handler(miss)) << miss;
+	}
+}
+
 TEST_F(BuiltinRegistryTest, ExecutorOwnedBuiltinsAreActuallyImplementedThere) {
 	// Five names are marked builtin_home::executor because they need the front end,
 	// the process, the function table, or the record of background jobs. Nothing but
