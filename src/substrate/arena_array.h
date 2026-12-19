@@ -1,6 +1,7 @@
 #pragma once
 
 #include "substrate/arena.h"
+#include "substrate/assert.h"
 
 #include <cstddef>
 #include <cstdlib>
@@ -38,6 +39,9 @@ class arena_array {
 public:
 	explicit arena_array(buffer_pool& pool, size_t initial_capacity = 16) noexcept
 		: _pool(pool) {
+#ifdef LESH_ENABLE_ASSERTS
+		_rewind_depth = pool.rewind_depth();
+#endif
 		reserve(initial_capacity);
 	}
 
@@ -49,6 +53,9 @@ public:
 	arena_array(arena_array&& other) noexcept
 		: _pool(other._pool), _data(other._data), _size(other._size),
 		  _capacity(other._capacity), _owns_block(other._owns_block) {
+#ifdef LESH_ENABLE_ASSERTS
+		_rewind_depth = other._rewind_depth;
+#endif
 		other._data = nullptr;
 		other._size = 0;
 		other._capacity = 0;
@@ -90,6 +97,10 @@ private:
 	void reserve(size_t wanted) noexcept {
 		if (wanted <= _capacity)
 			return;
+		// Taken before a rewind_scope that is still open, and growing inside it:
+		// the new block would be above the scope's mark, and its next rewind
+		// would give the block away under this array (#326).
+		LESH_ASSERT(_pool.rewind_depth() <= _rewind_depth);
 		char* raw = nullptr;
 		// The arena's return value says where the block came from. Pooled blocks are
 		// reclaimed on rewind; heap fallbacks are ours to free.
@@ -115,6 +126,10 @@ private:
 	size_t _capacity = 0;
 	// True when _data came from the arena's heap fallback, making it ours to free.
 	bool _owns_block = false;
+#ifdef LESH_ENABLE_ASSERTS
+	// The pool's rewind depth when this array was made: see rewind_scope.
+	uint32_t _rewind_depth = 0;
+#endif
 };
 
 } // namespace lesh

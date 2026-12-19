@@ -149,6 +149,13 @@ class buffer_pool {
 
 		char* at() const { return _current; }
 
+#ifdef LESH_ENABLE_ASSERTS
+		// How many rewind_scopes are open on this pool: see rewind_scope.
+		[[nodiscard]] uint32_t rewind_depth() const noexcept { return _rewind_depth; }
+		void enter_rewind_scope() noexcept { ++_rewind_depth; }
+		void leave_rewind_scope() noexcept { --_rewind_depth; }
+#endif
+
 		[[nodiscard]] size_t pool_size() const {
 			return reinterpret_cast<size_t>(_end) - reinterpret_cast<size_t>(_data);
 		}
@@ -156,6 +163,39 @@ class buffer_pool {
 		char* _data;
 		char* _current;
 		const char* _end;
+#ifdef LESH_ENABLE_ASSERTS
+		uint32_t _rewind_depth = 0;
+#endif
+};
+
+// A SCOPE THAT REWINDS THE POOL TO A MARK TAKEN AT ITS START (#323), declared so
+// a debug build can check the one rule that makes rewinding sound: an
+// `arena_array` taken BEFORE the mark does not grow while the scope is open.
+// Grown inside it, the array's new block lies above the mark, and the next
+// rewind hands that block to the next command while the array still points at
+// it - a silent corruption ASan cannot see, because the bytes never leave the
+// pool (#326). `arena_array` records the depth it was made at and asserts on
+// growth; in a release build this is an empty object.
+class rewind_scope {
+public:
+	explicit rewind_scope(buffer_pool& pool) noexcept
+#ifdef LESH_ENABLE_ASSERTS
+		: _pool(pool) {
+		_pool.enter_rewind_scope();
+	}
+	~rewind_scope() { _pool.leave_rewind_scope(); }
+#else
+	{
+		(void)pool;
+	}
+#endif
+	rewind_scope(const rewind_scope&) = delete;
+	rewind_scope& operator=(const rewind_scope&) = delete;
+
+private:
+#ifdef LESH_ENABLE_ASSERTS
+	buffer_pool& _pool;
+#endif
 };
 
 } // namespace lesh

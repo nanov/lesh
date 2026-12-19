@@ -253,3 +253,39 @@ TEST(Arena, ReturnsSuitablyAlignedMemory) {
 	ASSERT_TRUE(pool.allocate(sizeof(uint32_t), second, alignof(uint32_t)));
 	EXPECT_EQ(reinterpret_cast<uintptr_t>(second) % alignof(uint32_t), 0u);
 }
+
+// The rewind invariant's debug check (#326): an array taken before a
+// rewind_scope must not grow while the scope is open, because its new block
+// would sit above the mark the scope rewinds to. Growing one made inside the
+// scope is fine, and so is growing the outer one once the scope has closed.
+TEST(ArenaArray, GrowingInsideTheRewindScopeItPredatesIsAllowedOnlyAfter) {
+	lesh::buffer_pool pool{4096};
+	lesh::arena_array<int> outer{pool, 2};
+	outer.push(1);
+	{
+		const lesh::rewind_scope scope{pool};
+		lesh::arena_array<int> inner{pool, 1};
+		for (int i = 0; i < 64; ++i)
+			inner.push(i);
+		EXPECT_EQ(inner.size(), 64u);
+		outer.push(2);  // within capacity: no growth, nothing to check
+	}
+	outer.push(3);  // the scope is closed, so this may grow
+	EXPECT_EQ(outer.size(), 3u);
+}
+
+#ifdef LESH_ENABLE_ASSERTS
+namespace {
+void grow_an_array_inside_a_scope_it_predates() {
+	lesh::buffer_pool pool{4096};
+	lesh::arena_array<int> outer{pool, 1};
+	outer.push(1);
+	const lesh::rewind_scope scope{pool};
+	outer.push(2);
+}
+} // namespace
+
+TEST(ArenaArray, GrowingAcrossAnOpenRewindScopeIsCaughtInDebug) {
+	EXPECT_DEATH(grow_an_array_inside_a_scope_it_predates(), "assertion failed");
+}
+#endif

@@ -1038,6 +1038,7 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 	// were parsed one after another into the same 32 KB, and every command past
 	// that boundary parsed and ran on malloc.
 	char* const mark = _pool.at();
+	const rewind_scope rewinds{_pool};
 	while (at < source.size()) {
 		const size_t from = at;
 		// The tree dies with this command. A function it defines COPIES its body
@@ -1219,6 +1220,8 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	// could have: its in-process lane runs a builtin and never this loop, and its
 	// forked lane runs this loop in the child, while the parent only drains.
 	char* const mark = _pool.at();
+	// And says so, for the debug build's check of that last sentence (#326).
+	const rewind_scope rewinds{_pool};
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		// `set -n`: read and parse, execute nothing. POSIX says the option is
 		// ignored by an INTERACTIVE shell, or a typo would end the session.
