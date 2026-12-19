@@ -1,4 +1,5 @@
 #include "runtime/arithmetic.h"
+#include "substrate/unwind_canary.h"
 
 #include "substrate/char_utils.h"
 #include "substrate/numeric.h"
@@ -324,7 +325,7 @@ private:
 	// One level of a recursive production, refused past kMaxNesting. A counter and
 	// a compare, which is all the guard may cost: the evaluator is on the path of
 	// every `$(( ))`.
-	struct nesting {
+	struct nesting : private unwind_canary::guard {
 		evaluator& e;
 		bool too_deep;
 		explicit nesting(evaluator& owner) noexcept

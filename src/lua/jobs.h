@@ -103,8 +103,14 @@ public:
 	jobs(const jobs&) = delete;
 	jobs& operator=(const jobs&) = delete;
 
-	// `lesh.api.job(argv, opts, file, line)`: pushes the handle, or `nil, err`.
-	int start(lua_State* L);
+	// `lesh.api.job(argv, opts, file, line)`, phase 2 of the binding (#361):
+	// reads the options raw, starts the child and fills a record, raising
+	// nothing. LESH_OK with `made` the record; LESH_ERR_REFUSED at the job limit;
+	// LESH_ERR_NOTFOUND when the child did not start, `made->outcome.error`
+	// saying why.
+	std::int32_t start(lua_State* L, job_record*& made) noexcept;
+	// Phase 3: pushes the handle of a record `start` made.
+	int push_handle(lua_State* L, job_record& job);
 
 	// --- the loop's side -----------------------------------------------------
 

@@ -4,6 +4,7 @@
 #include "minicoro.h"
 #include "substrate/assert.h"
 #include "substrate/log.h"
+#include "substrate/unwind_canary.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -280,6 +281,8 @@ void scheduler::run_one_slice(fiber& f) {
 		read_host_stack(_host_stack_bottom, _host_stack_size);
 #endif
 
+	// The slice counts its scope guards on the fiber's own count (#361).
+	std::uint32_t* const host_guards = unwind_canary::enter(&f._guards);
 	const mco_result res = mco_resume(f._co);
 
 #if LESH_FIBER_ASAN
@@ -287,6 +290,7 @@ void scheduler::run_one_slice(fiber& f) {
 	// anything else touches this stack: see the ASan note at the top of this file.
 	back_on_the_host_stack(_host_stack_bottom, _host_stack_size);
 #endif
+	unwind_canary::enter(host_guards);
 
 #ifndef NDEBUG
 	// THE WATCHDOG. A slice that runs 50 ms without yielding is the thing this

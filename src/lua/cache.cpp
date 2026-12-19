@@ -1,4 +1,5 @@
 #include "lua/cache.h"
+#include "lua/protected.h"
 #include "leshtl/decimal.h"
 #include "leshtl/small_string.h"
 
@@ -159,7 +160,7 @@ bool dump_top(lua_State* L, tl::small_string& out) {
 	}
 	lua_pushvalue(L, -2);
 	lua_pushliteral(L, "s");
-	if (lua_pcall(L, 2, 1, 0) != 0) {
+	if (protected_call(L, 2, 1) != 0) {
 		lua_pop(L, 1);
 		return false;
 	}
