@@ -4947,10 +4947,120 @@ void tree_walking_executor::drain_capture(int fd, arena_array<char>& out) {
 	}
 }
 
+namespace {
+
+// The body of `$(<file)` (#296): one simple command whose only part is a `<`
+// redirection of fd 0 - no word, no assignment, no second redirection. The
+// redirection's node, or no_node for any other body. `$(3<f)` and
+// `$(<f 2>/dev/null)` are not it, in bash either; zsh reads the second.
+node_index lone_input_redirection(const tree& inner) noexcept {
+	const node_index root = inner.root();
+	if (root == syntax::no_node || inner[root].children_count != 1)
+		return syntax::no_node;
+	const node& command = inner[inner.child_of(inner[root], 0)];
+	if (command.kind != node_kind::simple_command || command.children_count != 1)
+		return syntax::no_node;
+	const node_index redirect = inner.child_of(command, 0);
+	const node& r = inner[redirect];
+	if (r.kind != node_kind::redirect || inner.token_at(r.last_token - 1).kind != token_kind::less)
+		return syntax::no_node;
+	if (r.aux != 0xFFFFFFFFu && r.aux != STDIN_FILENO)
+		return syntax::no_node;
+	return redirect;
+}
+
+} // namespace
+
+// THE FILE, READ BY THE SHELL (#296). ksh reads `$(<file)` in the parent
+// (macro.c:2450-2482), and so do zsh and bash's own child, which is `cat` built
+// in. The fd is the open's own, CLOEXEC, and never put anywhere: no fd the
+// script can name is displaced, which ksh 93u+m's latest fix had to learn
+// inside a virtual subshell. Only when one of fds 0-2 was closed does the open
+// land there, and then the read moves to 10 or above and gives it back closed.
+//
+// Errors are bash's words at bash's and zsh's status: a missing file is
+// `f: No such file or directory` and 1 in both. A directory opens and fails to
+// read; zsh reports it and answers 1, bash answers 0 in silence, and lesh takes
+// zsh's side with its own `d: Is a directory`.
+int tree_walking_executor::read_capture_file(const tree& inner, node_index redirect,
+                                             arena_array<char>* out) {
+	const std::string_view operand =
+		inner.text_of_token(inner.token_at(inner[redirect].last_token));
+	expander ex = make_expander();
+	const std::string_view expanded = ex.expand_value(operand, value_context::redirection_operand);
+	if (expansion_failed(ex))
+		return kExpansionError;
+	arena_blocks blocks{_pool};
+	char* path = blocks.take(expanded.size() + 1, 1);
+	std::memcpy(path, expanded.data(), expanded.size());
+	path[expanded.size()] = '\0';
+
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd == -1) {
+		report("%s: %s", path, std::strerror(errno));
+		return 1;
+	}
+	if (fd <= STDERR_FILENO) {
+		const int moved = fcntl(fd, F_DUPFD_CLOEXEC, 10);
+		const int error = errno;
+		close(fd);
+		if (moved == -1) {
+			report("%s: %s", path, std::strerror(error));
+			return 1;
+		}
+		fd = moved;
+	}
+	int status = 0;
+	char buffer[16384];
+	// A Ctrl-C at a prompt stops the read where a fork's child would have died
+	// of it: `$(</dev/zero)` has no end of its own.
+	while (!interrupted_at_the_keyboard()) {
+		const ssize_t got = read(fd, buffer, sizeof buffer);
+		if (got == 0)
+			break;
+		if (got < 0) {
+			if (errno == EINTR)
+				continue;
+			report("%s: %s", path, std::strerror(errno));
+			status = 1;
+			break;
+		}
+		if (out != nullptr) {
+			for (ssize_t i = 0; i < got; ++i)
+				out->push(buffer[i]);
+			continue;
+		}
+		for (ssize_t done = 0; done < got;) {
+			const ssize_t put = write(STDOUT_FILENO, buffer + done, static_cast<size_t>(got - done));
+			if (put < 0 && errno == EINTR)
+				continue;
+			if (put <= 0)
+				break;
+			done += put;
+		}
+	}
+	close(fd);
+	return status;
+}
+
 bool tree_walking_executor::capture_without_fork(const tree& inner, arena_array<char>& out) {
 	// LESH_SPAWN=fork is the bisect switch for every lane that skips a fork.
 	if (!_state.spawns_without_fork())
 		return false;
+	// `$(<file)` (#296), when expanding its operand leaves nothing behind. Any
+	// other operand is the forked child's to expand, and the child reads too.
+	if (const node_index redirect = lone_input_redirection(inner); redirect != syntax::no_node) {
+		const std::string_view operand =
+			inner.text_of_token(inner.token_at(inner[redirect].last_token));
+		if (!expands_without_effects(operand, _state.opts().error_on_unset))
+			return false;
+		const origin_guard origin{_state};
+		_state.set_command_origin(inner, inner.span_of(inner[redirect]).offset);
+		++_captured_in_process;
+		_state.set_last_status(read_capture_file(inner, redirect, &out));
+		++_substitutions;
+		return true;
+	}
 	// ONE SIMPLE COMMAND and nothing else: a program of one child, which the
 	// parser leaves unwrapped when it is neither a pipeline nor an and-or list.
 	// `! cmd`, `cmd &`, a compound command and a second command all fork.
@@ -5231,7 +5341,17 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 		// into a nested pool whose trees live only as long as the call, and a third
 		// spelling of the same loop is the shape #34, #35, #49 and #63 each cost
 		// this project once already.
-		int status = run_source(code, /*echo_as_read=*/false);
+		//
+		// `$(<file)` whose operand had an effect (#296) is read here, after the
+		// effect happened in this child; run as a command it would read nothing.
+		int status = 0;
+		if (const node_index redirect = lone_input_redirection(inner);
+		    redirect != syntax::no_node) {
+			_state.set_command_origin(inner, inner.span_of(inner[redirect]).offset);
+			status = read_capture_file(inner, redirect, nullptr);
+		} else {
+			status = run_source(code, /*echo_as_read=*/false);
+		}
 		// The EXIT trap is the child's own - enter_subshell() cleared the parent's
 		// above - and it runs on the way out of the substitution: `x=$(trap "echo T"
 		// EXIT; echo body)` puts both lines in x. run_source does not run it,

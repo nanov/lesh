@@ -165,7 +165,8 @@ public:
 
 	// How many commands started with `posix_spawn` rather than a fork (#290).
 	[[nodiscard]] uint64_t spawned_without_fork() const noexcept { return _spawned_without_fork; }
-	// How many `$( )` bodies ran as a builtin in this process (#291).
+	// How many `$( )` bodies ran in this process: a builtin (#291), or the read
+	// of `$(<file)` (#296).
 	[[nodiscard]] uint64_t captured_in_process() const noexcept { return _captured_in_process; }
 
 private:
@@ -823,6 +824,11 @@ private:
 	// The builtins a `$( )` may run in this process, and the run itself.
 	[[nodiscard]] bool builtin_fits_capture(char* const* argv) const;
 	void capture_in_process(char** argv, arena_array<char>& out);
+	// `$(<file)` (#296): the file named by the lone `<` redirection at
+	// `redirect`, read into `out`, or onto fd 1 when `out` is null - the forked
+	// child's half. Returns the substitution's status, having reported any error.
+	int read_capture_file(const syntax::tree& inner, syntax::node_index redirect,
+	                      arena_array<char>* out);
 
 	// Adapts this executor to the expander's port. A member rather than a global,
 	// so nesting works: `$(a $(b) c)` needs the inner capture to reach the same

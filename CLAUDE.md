@@ -159,10 +159,13 @@ redirection operand and for a `$( )` body's words alike (#303): reads and the
 backquote, `$(( ))`, a non-literal subscript, `LINENO` and anything under
 `set -u` do not.
 `spawn_lane_fits` in `executor.cpp` is the list. Since #291 it also turns off
-the two no-fork `$( )` lanes: a body of one external command spawned straight
-onto the capture pipe (`capture_without_fork`), and a body of one pure builtin
+the no-fork `$( )` lanes: a body of one external command spawned straight
+onto the capture pipe (`capture_without_fork`), a body of one pure builtin
 (echo, printf, print, pwd, true, false, test, `[`, `:`) run in the shell into
-an `output_sink`. `cmd &` keeps its fork on purpose: posix_spawn cannot set the
+an `output_sink`, and since #296 `$(<file)` read by the shell
+(`read_capture_file`). Under the switch, or when the operand fails
+`expands_without_effects`, `$(<file)` forks and the child reads the file, so
+the output is the same in both lanes. `cmd &` keeps its fork on purpose: posix_spawn cannot set the
 SIGINT/SIGQUIT ignore POSIX requires. It does NOT turn off #306's exec in
 place - the last command of a `&` or `( )` child replacing that child - on
 purpose, so `$!` is the command's pid in both lanes. Read once at startup. If a

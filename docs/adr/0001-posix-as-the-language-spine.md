@@ -48,7 +48,7 @@ the exact stdout lesh is expected to produce
 
 `tools/spec_run.py` reports these in their own tally - neither a pass nor a
 known-fail, so `known-fail` counts only gaps that are not yet implemented - and
-FAILs if a recorded expectation stops holding. There are 78 such cases today.
+FAILs if a recorded expectation stops holding. There are 81 such cases today.
 
 The entries below are the divergences argued in this ADR. The rest are argued where
 the cases are, in the block comments of `tests/spec/posix_gaps.spec` and
@@ -146,6 +146,16 @@ assertion that settles it, which is the source to write them up from.
   -N, `--` and the escapes are zsh's byte for byte. zsh's other options are
   refused with status 2, not implemented in part, and an unknown option is
   status 2 as in every lesh builtin, where zsh answers 1.
+- **`$(<file)` is the file's contents** (issue #296). dash runs the body as a
+  command that has only a redirection, so the substitution is empty. ksh, zsh
+  and bash substitute the file, and lesh reads it in the shell with no fork.
+  It applies when the body is one `<` (or `0<`) redirection and nothing else.
+  A missing file is reported and answers 1, as in bash and zsh. A directory is
+  reported and answers 1, as in zsh; bash answers 0 and reports nothing. An
+  operand whose expansion has an effect (`$(<${f=x})`) is expanded and read in
+  a forked child, so the effect does not reach the shell. zsh and bash both
+  apply it in the shell. Pinned in `tests/spec_zsh/capture_file.spec` and
+  `tests/spec_bash/capture_file.spec`.
 - **An array assignment makes an array** (issue #283). `a=(x y)` is a syntax
   error in dash and an Array in lesh. No POSIX script can contain the syntax,
   so no POSIX script changes meaning.
