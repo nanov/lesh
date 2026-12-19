@@ -988,6 +988,16 @@ if(Python3_Interpreter_FOUND)
 			${PROJECT_SOURCE_DIR}/tools/gen_unicode_tables.py --check)
 endif()
 
+# The release lesh links only libSystem (#350 stage 6d, #357). This keeps it so:
+# no new dylib, no library's import count up, no weak-def import. Release on
+# macOS only - the debug binary links libc++ on purpose. The test reads the
+# built binary, so it needs a single-config Release build.
+if(APPLE AND CMAKE_BUILD_TYPE STREQUAL "Release" AND Python3_Interpreter_FOUND)
+	add_test(NAME dynamic_surface
+		COMMAND ${Python3_EXECUTABLE}
+			${PROJECT_SOURCE_DIR}/tools/dynamic_surface.py $<TARGET_FILE:lesh>)
+endif()
+
 find_program(DASH_EXECUTABLE dash)
 if(DASH_EXECUTABLE AND Python3_Interpreter_FOUND)
 	# ONE axis, because there is one shell. The corpus ran twice - once per front
