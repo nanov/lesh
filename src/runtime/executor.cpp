@@ -954,7 +954,13 @@ void tree_walking_executor::restore_fds(tl::arena_array<saved_fd>& saved) {
 }
 
 int tree_walking_executor::run(const tree& t) {
-	int status = run_parsed(t);
+	// The caller parsed `t`, so it may view alias bodies: no sweep while it runs
+	// (#359, shell_state::alias_hold).
+	int status = 0;
+	{
+		const shell_state::alias_hold hold{_state};
+		status = run_parsed(t);
+	}
 	// The caller owns the tree and may drop it the moment this returns (#234).
 	_state.forget_origin(t);
 	// The EXIT trap runs on the way out, whether that is the end of input or an
@@ -1078,6 +1084,10 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		// into storage the function owns (#234, syntax::owned_subtree), so nothing
 		// the next command can reach points back into this tree or this text.
 		_pool.reset(mark);
+		// The tree views the alias bodies it substituted until it dies here, at
+		// the end of the pass; the last hold to go sweeps the bodies the command
+		// retired (#359).
+		const shell_state::alias_hold hold{_state};
 		const tree parsed = syntax::parse_next_command(_pool, source, at, &_state);
 		echo_if_verbose(source.substr(from, at - from), echo_when_verbose);
 		// BEFORE the command runs, not after: the whole point is that a command
@@ -2093,6 +2103,7 @@ int tree_walking_executor::load_function(std::string_view name, const std::strin
 	}
 	{
 		tl::buffer_pool pool{BUFFER_POOL_SIZE};
+		const shell_state::alias_hold hold{_state};
 		const tree t = syntax::parse(pool, text, &_state);
 		if (defines_only(t, name))
 			return run_source(text, false, file);
@@ -2248,6 +2259,7 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 	while (at < source.size()) {
 		const size_t from = at;
 		nested.reset(nothing_parsed);
+		const shell_state::alias_hold hold{_state};
 		const tree parsed = syntax::parse_next_command(nested, source, at, &_state);
 		// `set -v` writes input to standard error AS IT IS READ, and a dot script is
 		// input: dash echoes each of its commands, in the script's own bytes, right
@@ -5658,6 +5670,7 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	// child. `x=$(alias false=:<newline>false)` is that difference, and yash is
 	// the shell that gets it right.
 	tl::buffer_pool inner_pool{BUFFER_POOL_SIZE};
+	const shell_state::alias_hold hold{_state};
 	const tree inner = syntax::parse(inner_pool, code, &_state);
 	// has_errors() and never incomplete(): the body arrived whole, so there is no
 	// more input to continue it with - the same reading run_parsed gives the top

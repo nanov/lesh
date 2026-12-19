@@ -9,6 +9,21 @@
 #include <charconv>
 #include <cstring>
 #include <cstdlib>
+
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define LESH_ALIAS_ASAN 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && !defined(LESH_ALIAS_ASAN)
+#define LESH_ALIAS_ASAN 1
+#endif
+#ifndef LESH_ALIAS_ASAN
+#define LESH_ALIAS_ASAN 0
+#endif
+#if LESH_ALIAS_ASAN
+#include <sanitizer/asan_interface.h>
+#endif
 #include <string>
 #include <tuple>
 #include <climits>
@@ -232,27 +247,157 @@ shell_state::shell_state() {
 	bind_diagnostics(this);
 }
 
-shell_state::~shell_state() { unbind_diagnostics(this); }
+shell_state::~shell_state() {
+	sweep_retired_aliases();
+	_aliases.for_each([&](std::string_view, alias_entry& entry) { free_alias_text(entry.text); });
+	for (void* chunk = _alias_slabs; chunk != nullptr;) {
+		void* const next = *static_cast<void**>(chunk);
+		lesh::tl::free(chunk);
+		chunk = next;
+	}
+	unbind_diagnostics(this);
+}
+
+namespace {
+
+constexpr size_t kAliasSlabBlocks = 64;
+// The chunk's own link, padded so every block keeps the header's alignment.
+constexpr size_t kAliasSlabLink = 16;
+
+// A free block's bytes are poisoned, so a tree still viewing a body the sweep
+// let go of is a report under ASan, as it would be for a freed heap block.
+void poison_alias_bytes(char* at, size_t size, bool poisoned) noexcept {
+#if LESH_ALIAS_ASAN
+	if (poisoned)
+		ASAN_POISON_MEMORY_REGION(at, size);
+	else
+		ASAN_UNPOISON_MEMORY_REGION(at, size);
+#else
+	(void)at;
+	(void)size;
+	(void)poisoned;
+#endif
+}
+
+} // namespace
+
+shell_state::alias_text* shell_state::make_alias_text(std::string_view value) noexcept {
+	const auto size = static_cast<uint32_t>(value.size());
+	alias_text* made = nullptr;
+	if (size > kAliasSlabText[1]) {
+		made = static_cast<alias_text*>(lesh::tl::alloc(sizeof(alias_text) + size));
+		if (made == nullptr)
+			std::abort();
+		made->capacity = size;
+	} else {
+		const size_t kind = size <= kAliasSlabText[0] ? 0 : 1;
+		const size_t block = sizeof(alias_text) + kAliasSlabText[kind];
+		if (_free_alias_text[kind] == nullptr) {
+			char* const chunk =
+				static_cast<char*>(lesh::tl::alloc(kAliasSlabLink + kAliasSlabBlocks * block));
+			if (chunk == nullptr)
+				std::abort();
+			*reinterpret_cast<void**>(chunk) = _alias_slabs;
+			_alias_slabs = chunk;
+			for (size_t i = kAliasSlabBlocks; i-- > 0;) {
+				auto* const free = reinterpret_cast<alias_text*>(chunk + kAliasSlabLink + i * block);
+				free->next = _free_alias_text[kind];
+				free->capacity = kAliasSlabText[kind];
+				poison_alias_bytes(free->bytes(), kAliasSlabText[kind], true);
+				_free_alias_text[kind] = free;
+			}
+		}
+		made = _free_alias_text[kind];
+		_free_alias_text[kind] = made->next;
+		poison_alias_bytes(made->bytes(), made->capacity, false);
+	}
+	made->next = nullptr;
+	made->size = size;
+	if (size != 0)
+		std::memcpy(made->bytes(), value.data(), size);
+	return made;
+}
+
+void shell_state::free_alias_text(alias_text* text) noexcept {
+	if (text == nullptr)
+		return;
+	if (text->capacity > kAliasSlabText[1]) {
+		lesh::tl::free(text);
+		return;
+	}
+	const size_t kind = text->capacity == kAliasSlabText[0] ? 0 : 1;
+	poison_alias_bytes(text->bytes(), text->capacity, true);
+	text->next = _free_alias_text[kind];
+	_free_alias_text[kind] = text;
+}
+
+void shell_state::assign_alias(alias_entry& entry, std::string_view value) noexcept {
+	// No tree can view a body no lookup was handed, so it is rewritten where it
+	// fits - a batch re-set allocates nothing (#276). memmove: the caller's bytes
+	// are its own, but nothing here needs to rely on that.
+	if (!entry.lent && value.size() <= entry.text->capacity) {
+		if (!value.empty())
+			std::memmove(entry.text->bytes(), value.data(), value.size());
+		entry.text->size = static_cast<uint32_t>(value.size());
+		return;
+	}
+	alias_text* const fresh = make_alias_text(value);
+	release_alias_text(entry);
+	entry.text = fresh;
+	entry.lent = false;
+}
+
+void shell_state::release_alias_text(alias_entry& entry) noexcept {
+	if (entry.lent) {
+		entry.text->next = _retired_aliases;
+		_retired_aliases = entry.text;
+	} else {
+		free_alias_text(entry.text);
+	}
+	entry.text = nullptr;
+}
+
+void shell_state::sweep_retired_aliases() noexcept {
+	while (_retired_aliases != nullptr) {
+		alias_text* const next = _retired_aliases->next;
+		free_alias_text(_retired_aliases);
+		_retired_aliases = next;
+	}
+}
+
+size_t shell_state::retired_alias_bodies() const noexcept {
+	size_t count = 0;
+	for (const alias_text* at = _retired_aliases; at != nullptr; at = at->next)
+		++count;
+	return count;
+}
+
+void shell_state::clear_aliases() noexcept {
+	_aliases.for_each([&](std::string_view, alias_entry& entry) { release_alias_text(entry); });
+	_aliases.clear();
+	_global_aliases = 0;
+}
 
 void shell_state::set_alias(std::string_view name, std::string_view value) {
-	const auto [entry, made] = _aliases.try_emplace(name, value);
-	if (!made)
-		entry->value = value;
+	if (alias_entry* const found = _aliases.find(name))
+		assign_alias(*found, value);
+	else
+		(void)_aliases.try_emplace(name, make_alias_text(value), origin{});
 }
 
 void shell_state::set_alias(std::string_view name, std::string_view value, origin where,
                             size_t still_to_come) {
-	// A re-set assigns into the string it has, which reuses its storage when the
-	// new value fits: zero allocations (#276). A new name is built in its slot,
+	// A re-set rewrites the body it has when the new value fits and no parse was
+	// handed it: zero allocations (#276). A new name is built in its slot,
 	// name and value each copied once from the caller's bytes. `still_to_come`
 	// sizes the index once for the whole batch; a reserve never shrinks.
 	if (alias_entry* const found = _aliases.find(name)) {
-		found->value = value;
+		assign_alias(*found, value);
 		found->where = where;
 		return;
 	}
 	_aliases.reserve(_aliases.size() + 1 + still_to_come);
-	(void)_aliases.try_emplace(name, value, where);
+	(void)_aliases.try_emplace(name, make_alias_text(value), where);
 }
 
 void shell_state::reserve_variables(size_t more) { _vars.reserve(_vars.size() + more); }
@@ -326,6 +471,7 @@ bool shell_state::unset_alias(std::string_view name) {
 	if (found == nullptr)
 		return false;
 	_global_aliases -= found->global ? 1 : 0;
+	release_alias_text(*found);
 	_aliases.erase(found);
 	return true;
 }
@@ -352,15 +498,18 @@ bool shell_state::lookup_global_alias(std::string_view name, std::string_view& v
 	const alias_entry* const found = _aliases.find(name);
 	if (found == nullptr || !found->global)
 		return false;
-	value = found->value;
+	value = found->value();
+	found->lent = true;
 	return true;
 }
 
 std::vector<shell_state::alias_row> shell_state::aliases() const {
 	std::vector<alias_row> rows;
 	rows.reserve(_aliases.size());
-	_aliases.for_each(
-		[&](std::string_view name, const alias_entry& entry) { rows.push_back({name, entry.value}); });
+	_aliases.for_each([&](std::string_view name, const alias_entry& entry) {
+		rows.push_back({name, entry.value()});
+		entry.lent = true;
+	});
 	std::sort(rows.begin(), rows.end(),
 	          [](const alias_row& a, const alias_row& b) { return a.name < b.name; });
 	return rows;
@@ -379,7 +528,8 @@ bool shell_state::lookup_alias(std::string_view name, std::string_view& value) c
 	const alias_entry* const found = _aliases.find(name);
 	if (found == nullptr)
 		return false;
-	value = found->value;
+	value = found->value();
+	found->lent = true;
 	return true;
 }
 

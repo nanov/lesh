@@ -263,6 +263,25 @@ unalias nosuch; echo "[$?]"
 --- alias reports an operand it cannot find and still defines the others
 alias nosuch x=1; echo "[$?]"; alias x
 
+--- a loop runs the alias body it was read with, not a redefinition from its own body (#359) [stdin]
+alias a='echo one'
+for i in 1 2; do a; alias a='echo two'; done
+a
+
+--- a loop runs the alias body it was read with after unalias removes it (#359) [stdin]
+alias a='echo one'
+for i in 1 2; do a; unalias a; done
+a
+echo "[$?]"
+
+--- a function runs the alias body it was defined with (#359) [stdin]
+alias a='echo one'
+f() { a; }
+alias a='echo a longer second body'
+f
+unalias a
+f
+
 # --- reserved words are recognised BY POSITION, and only a word that is reserved
 # --- WHERE IT STANDS blocks substitution (alias-p.tst:298) ---------------------
 #

@@ -992,10 +992,7 @@ public:
 	// False when there was no such alias, which POSIX makes an error for `unalias`.
 	bool unset_alias(std::string_view name);
 	// `unalias -a`.
-	void clear_aliases() noexcept {
-		_aliases.clear();
-		_global_aliases = 0;
-	}
+	void clear_aliases() noexcept;
 	[[nodiscard]] bool lookup_alias(std::string_view name, std::string_view& value) const override;
 	[[nodiscard]] bool has_global_aliases() const noexcept override { return _global_aliases != 0; }
 	[[nodiscard]] uint8_t grammar_options() const noexcept override {
@@ -1021,6 +1018,40 @@ public:
 		std::string_view value;
 	};
 	[[nodiscard]] std::vector<alias_row> aliases() const;
+
+	// A PARSED TREE VIEWS THE ALIAS BODIES IT SUBSTITUTED (#359). Aliases are
+	// substituted when a command is READ, so a tree runs the bodies as they were
+	// then, whatever the command does to the table meanwhile: `alias a='echo
+	// one'; for i in 1 2; do a; alias a='echo two'; done; a` prints `one one
+	// two` in zsh, bash and dash alike. A redefinition or `unalias` therefore
+	// never frees nor rewrites a body a parse was handed: the body is RETIRED,
+	// left exactly as it was, and freed by the sweep. A body no parse was handed
+	// since it was written is rewritten or freed at once.
+	//
+	// THE SWEEP runs when the last hold goes. Every tree parsed against this
+	// table lives inside one (the executor's read loops, `eval`/`.`, the two
+	// check parses), so with none left no tree can still view a retired body.
+	// That is between two top-level commands, and anywhere else no parse is
+	// alive. A count, not a stack: holds taken on the execution fiber and on the
+	// host's stack interleave, and only "none at all" is a safe point for both.
+	//
+	// Anything that keeps a tree past its hold copies the bodies once, as it is
+	// stored: a function's body is an owned_subtree, which holds its alias text.
+	class alias_hold {
+	public:
+		explicit alias_hold(shell_state& state) noexcept : _state(state) { ++state._alias_holds; }
+		~alias_hold() {
+			if (--_state._alias_holds == 0 && _state._retired_aliases != nullptr)
+				_state.sweep_retired_aliases();
+		}
+		alias_hold(const alias_hold&) = delete;
+		alias_hold& operator=(const alias_hold&) = delete;
+
+	private:
+		shell_state& _state;
+	};
+	// How many retired bodies wait for the sweep. Walks the list: for tests.
+	[[nodiscard]] size_t retired_alias_bodies() const noexcept;
 
 	// --- functions --------------------------------------------------------------
 	//
@@ -1576,12 +1607,51 @@ private:
 	// write is, so a same-size replace moves no byte it does not have to.
 	[[nodiscard]] static bool replace_elements(array_storage& a, size_t first, size_t last,
 	                                           std::span<const std::string_view> with);
+	// One alias body (#359): a header that chains it onto the retired list or a
+	// free list, so retiring one allocates nothing, then its bytes. A body of up
+	// to kAliasSlabText[1] bytes is a block of a 64-block slab, so an rc file's
+	// aliases cost a chunk and not an allocation apiece, as the std::string's
+	// inline bytes made them before (#276); a longer one is a tl::alloc block
+	// of its own. `capacity` says which.
+	struct alias_text {
+		alias_text* next;
+		uint32_t size;
+		uint32_t capacity;
+		[[nodiscard]] char* bytes() noexcept { return reinterpret_cast<char*>(this + 1); }
+		[[nodiscard]] std::string_view view() const noexcept {
+			return {reinterpret_cast<const char*>(this + 1), size};
+		}
+	};
+	static constexpr std::array<uint32_t, 2> kAliasSlabText{16, 48};
 	struct alias_entry {
-		explicit alias_entry(std::string_view v, origin w = {}) : value(v), where(w) {}
-		std::string value;
+		alias_entry(alias_text* t, origin w) noexcept : text(t), where(w) {}
+		alias_entry(const alias_entry&) = delete;
+		alias_entry& operator=(const alias_entry&) = delete;
+		[[nodiscard]] std::string_view value() const noexcept { return text->view(); }
+		// The shell's to free, not the entry's: see release_alias_text.
+		alias_text* text;
 		origin where{};
 		bool global = false;  // `alias -g` (#347)
+		// A lookup handed `text` out since it was written, so a tree may view it.
+		// Mutable: the lookup is a const query, and this is the sweep's
+		// bookkeeping, not anything an observer can see.
+		mutable bool lent = false;
 	};
+	// Replaces `entry`'s body with `value`: in place when no lookup was handed
+	// the old one and it fits, else the old one retired (lent) or freed.
+	void assign_alias(alias_entry& entry, std::string_view value) noexcept;
+	// Lets go of `entry`'s body before the entry is erased.
+	void release_alias_text(alias_entry& entry) noexcept;
+	void sweep_retired_aliases() noexcept;
+	[[nodiscard]] alias_text* make_alias_text(std::string_view value) noexcept;
+	void free_alias_text(alias_text* text) noexcept;
+	// Each slab class's free blocks, and every slab chunk, for the destructor.
+	std::array<alias_text*, 2> _free_alias_text{};
+	void* _alias_slabs = nullptr;
+	// Bodies a lookup was handed and the table has since let go of. Freed when
+	// the last alias_hold goes.
+	alias_text* _retired_aliases = nullptr;
+	uint32_t _alias_holds = 0;
 	// How many entries of _aliases are global: the parser asks for a word's
 	// global alias only while this is non-zero (#347).
 	size_t _global_aliases = 0;
@@ -1606,10 +1676,9 @@ private:
 	//
 	// The three tables below are name_tables (#350 stage 4): an entry's address
 	// holds from its insert to its own erase, whatever else is inserted or
-	// erased. A home directory's view lives that long. An alias's value is
-	// reassigned in place by a redefinition, which may move its bytes; no tree
-	// views them, since the parser copies every body it substitutes
-	// (tree::own_region_text). A function's entry may be replaced or erased
+	// erased. A home directory's view lives that long. An alias's body is never
+	// rewritten nor freed while a tree may view it: see alias_hold. A
+	// function's entry may be replaced or erased
 	// by the body it holds, so a call runs from its own reference to the body
 	// (tree_walking_executor::try_run_function).
 	mutable lesh::tl::name_table<std::string> _user_homes;
