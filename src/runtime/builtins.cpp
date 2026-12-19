@@ -5,6 +5,7 @@
 #include "runtime/diagnostic.h"
 #include "runtime/option_word.h"
 #include "runtime/output_sink.h"
+#include "runtime/pattern.h"
 #include "substrate/args.h"
 #include "substrate/char_utils.h"
 #include "substrate/numeric.h"
@@ -1080,19 +1081,59 @@ enum class unset_target : std::uint8_t {
 
 struct unset_opts {
 	unset_target target = unset_target::variables;
+	bool by_pattern = false;
 };
 
 constexpr auto kUnset = args::spec<unset_opts>(
 	args::option{'f', args::field<&unset_opts::target>, unset_target::functions}
 		.help("unset functions rather than variables"),
+	args::option{'m', args::field<&unset_opts::by_pattern>, true}
+		.help("each operand is a pattern; unset every name it matches"),
 	args::option{'v', args::field<&unset_opts::target>, unset_target::variables}
 		.help("unset variables, which is the default"));
+
+// `unset -m pattern...` (#347), zsh's: every variable, or with -f every
+// function, whose NAME the pattern matches. D07multibyte's %prep runs
+// `unset -m LC_\*`. The names are copied out before the first unset, since an
+// unset erases the table entry a view would point into; a cold path, so a
+// vector of strings is the plain tool. A readonly match is reported and the
+// rest still go, then the status is zsh's error abort, as for a named one.
+static builtin_result unset_by_pattern(shell_state& state, char** operands, bool functions) {
+	std::vector<std::string> names;
+	if (functions) {
+		for (const std::string_view name : state.function_names())
+			names.emplace_back(name);
+	} else {
+		for (const auto& row : state.variables())
+			names.emplace_back(row.name);
+	}
+	int status = 0;
+	for (; *operands != nullptr; ++operands) {
+		const prepared_pattern pattern = prepare_pattern(*operands);
+		for (const std::string& name : names) {
+			if (!pattern_match(pattern, name))
+				continue;
+			if (functions) {
+				state.unset_function(name);
+			} else if (!state.unset(name)) {
+				shell_state::report_readonly("unset", name);
+				status = 2;
+			}
+		}
+	}
+	if (status != 0 && state.opts().on(zsh_opt::opt::errorabort))
+		return {1, control_flow::normal, 1, failure_kind::operational};
+	return {status};
+}
 
 builtin_result builtin_unset(shell_state& state, char** argv) {
 	const auto parsed = args::parse(kUnset, argv);
 	if (parsed.err)
 		return {report_option_error("unset", parsed.err)};
 	size_t i = static_cast<size_t>(parsed.rest - argv);
+
+	if (parsed.opts.by_pattern) [[unlikely]]
+		return unset_by_pattern(state, argv + i, parsed.opts.target == unset_target::functions);
 
 	// `unset -f name...` removes FUNCTIONS. It used to live in the executor, because
 	// the function table did; #106 moved the table to shell state, and try_run_builtin

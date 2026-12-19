@@ -151,6 +151,17 @@ shell_state::shell_state() {
 	// per file could not send the signal at all.
 	_vars.insert_or_assign("PPID", variable{std::to_string(getppid()), false});
 
+	// zsh's four id parameters (#347): C02cond's %prep runs `chgrp $EGID`.
+	// SEEDED, not answered per read: the ids change only through setuid(2),
+	// which nothing in lesh calls, so a value written once is the value a
+	// lookup would compute, and neither a read nor a miss pays anything. NOT
+	// readonly, as in zsh, which lists them with the other parameters and never
+	// as readonly; an assignment there tries a setuid, here it only replaces the
+	// value. Not exported, in every preset - zsh's sh emulation keeps them too.
+	for (const auto& [name, id] : {std::pair{"UID", ::getuid()}, std::pair{"EUID", ::geteuid()},
+	                               std::pair{"GID", ::getgid()}, std::pair{"EGID", ::getegid()}})
+		_vars.insert_or_assign(name, variable{std::to_string(id), false});
+
 	// POSIX: OPTIND is initialised to 1 when the shell is invoked - which is why
 	// this OVERRIDES an inherited value rather than importing it, and why it is
 	// unexported: `OPTIND=7 sh -c 'echo $OPTIND'` prints 1 in dash too, and
