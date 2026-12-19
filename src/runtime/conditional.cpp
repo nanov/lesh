@@ -14,6 +14,7 @@
 #include "runtime/pattern.h"
 #include "runtime/zsh_options.h"
 #include "substrate/collate.h"
+#include "substrate/numeric.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -136,12 +137,11 @@ bool plain_decimal(std::string_view text, int64_t& out) noexcept {
 	// A leading zero is octal to the evaluator in some readings; leave it there.
 	if (text.empty() || text.size() > 18 || (text.size() > 1 && text[0] == '0'))
 		return false;
-	int64_t value = 0;
-	for (const char c : text) {
-		if (c < '0' || c > '9')
-			return false;
-		value = value * 10 + (c - '0');
-	}
+	// 18 digits cannot overflow, so the run is whole or the text is not plain.
+	const lesh::digit_run run = lesh::scan_digits(text, 10, UINT64_MAX);
+	if (run.consumed != text.size())
+		return false;
+	const auto value = static_cast<int64_t>(run.value);
 	out = negative ? -value : value;
 	return true;
 }
