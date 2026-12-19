@@ -1,5 +1,6 @@
 #include "leshnici/prompt/git_head.h"
-
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 #include "substrate/fork_guard.h"
 
 #include <algorithm>
@@ -9,10 +10,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include <cerrno>
 #include <fcntl.h>
@@ -78,7 +77,7 @@ private:
 // ---------------------------------------------------------------------------
 
 // `<dir>/<name>`, with the one case that would otherwise produce `//`.
-void join_into(std::string& out, std::string_view dir, std::string_view name) {
+void join_into(tl::small_string& out, std::string_view dir, std::string_view name) {
 	out.assign(dir);
 	if (out != "/")
 		out += '/';
@@ -88,7 +87,7 @@ void join_into(std::string& out, std::string_view dir, std::string_view name) {
 // Trailing whitespace off, in place. Git writes a newline after HEAD and after
 // a loose ref; some tools write CRLF; a hand-edited file may have trailing
 // spaces. All three are the same file to git and are the same file here.
-void trim_trailing(std::string& text) {
+void trim_trailing(tl::small_string& text) {
 	std::size_t end = text.size();
 	while (end > 0 && static_cast<unsigned char>(text[end - 1]) <= ' ')
 		--end;
@@ -163,7 +162,7 @@ enum class read_result : std::uint8_t {
 // answer. `O_CLOEXEC` throughout - a prompt draw can be concurrent with the
 // shell's own exec, and an fd of ours in somebody else's child is a leak with a
 // long fuse.
-read_result read_file_capped(const std::string& path, std::size_t cap, std::string& out) {
+read_result read_file_capped(const tl::small_string& path, std::size_t cap, tl::small_string& out) {
 	out.clear();
 	const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
@@ -193,7 +192,7 @@ read_result read_file_capped(const std::string& path, std::size_t cap, std::stri
 	return status;
 }
 
-[[nodiscard]] bool path_exists(const std::string& path) noexcept {
+[[nodiscard]] bool path_exists(const tl::small_string& path) noexcept {
 	struct ::stat st{};
 	return ::stat(path.c_str(), &st) == 0;
 }
@@ -209,7 +208,7 @@ enum class packed_result : std::uint8_t { found, absent, expired, failed };
 // Read in fixed chunks with one carried partial line rather than slurped: a
 // busy repository's `packed-refs` is measured in megabytes (one line per remote
 // branch and per tag), this runs on every prompt, and the answer is usually in
-// the first few kilobytes. The carry is a `std::string` that settles at the
+// the first few kilobytes. The carry is a `tl::small_string` that settles at the
 // longest line seen and is reused for the rest of the file.
 //
 // THE MATCH IS EXACT, and that is the whole difficulty of this file. The format
@@ -220,14 +219,14 @@ enum class packed_result : std::uint8_t { found, absent, expired, failed };
 // and `^<sha>` is the PEELED target of the tag on the line before it, whose sha
 // is the commit an annotated tag points AT. Attributing a peeled line's sha to
 // the preceding refname would be wrong by one indirection.
-packed_result packed_ref_lookup(const std::string& path, std::string_view refname,
-                                const budget& deadline, std::string& sha_out) {
+packed_result packed_ref_lookup(const tl::small_string& path, std::string_view refname,
+                                const budget& deadline, tl::small_string& sha_out) {
 	const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return (errno == ENOENT || errno == ENOTDIR) ? packed_result::absent : packed_result::failed;
 
 	std::array<char, 8192> chunk{};
-	std::string line;
+	tl::small_string line;
 	packed_result result = packed_result::absent;
 
 	const auto examine = [&](std::string_view text) {
@@ -320,15 +319,15 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
                             git_watch_targets* watched = nullptr) {
 	if (directory.empty())
 		return layout_outcome::not_a_repo;
-	const auto note_in = [](std::vector<std::string>& list, const std::string& one) {
+	const auto note_in = [](tl::vector<tl::small_string>& list, const tl::small_string& one) {
 		if (std::find(list.begin(), list.end(), one) == list.end())
 			list.push_back(one);
 	};
-	const auto note = [&](const std::string& dir) {
+	const auto note = [&](const tl::small_string& dir) {
 		if (watched != nullptr)
 			note_in(watched->dirs, dir);
 	};
-	const auto note_file = [&](const std::string& file) {
+	const auto note_file = [&](const tl::small_string& file) {
 		if (watched != nullptr)
 			note_in(watched->files, file);
 	};
@@ -336,11 +335,11 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
 	// One scratch string for every path this function builds, and one for every
 	// file's contents. At prompt frequency the steady state is zero
 	// allocations after the first draw's growth.
-	std::string scan{directory};
+	tl::small_string scan{directory};
 	while (scan.size() > 1 && scan.back() == '/')
 		scan.pop_back();
-	std::string path;
-	std::string content;
+	tl::small_string path;
+	tl::small_string content;
 
 	// 1. DISCOVERY: climb until a `.git` turns up.
 	//
@@ -351,7 +350,7 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
 	// of a user nobody has met. `$GIT_DIR` in particular is a layout the
 	// fallback handles correctly today - `git -C <dir>` reads the caller's
 	// environment - so what is missing is the fast path for it, not the answer.
-	std::string gitdir;
+	tl::small_string gitdir;
 	for (;;) {
 		if (deadline.expired())
 			return layout_outcome::expired;
@@ -398,7 +397,7 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
 		if (scan == "/")
 			return layout_outcome::not_a_repo;
 		const std::size_t slash = scan.rfind('/');
-		if (slash == std::string::npos)
+		if (slash == tl::small_string::npos)
 			return layout_outcome::not_a_repo;   // a relative path, run out of components
 		scan.resize(slash == 0 ? 1 : slash);
 	}
@@ -412,7 +411,7 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
 	// common dir, and no third rule.
 	if (deadline.expired())
 		return layout_outcome::expired;
-	std::string commondir = gitdir;
+	tl::small_string commondir = gitdir;
 	join_into(path, gitdir, "commondir");
 	{
 		const read_result status = read_file_capped(path, 4096, content);
@@ -465,7 +464,7 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
 		return layout_outcome::answered;
 	}
 
-	const std::string refname{trim_leading_blanks(
+	const tl::small_string refname{trim_leading_blanks(
 		std::string_view{content}.substr(kRef.size()))};
 	if (!is_safe_refname(refname))
 		return layout_outcome::unrecognized;
@@ -478,7 +477,7 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
 	// branch of that name. The full refname is longer and true.
 	out.branch = std::string_view{refname}.starts_with(kHeads)
 		? refname.substr(kHeads.size())
-		: refname;
+		: refname.view();
 
 	// 5a. THE LOOSE REF, `<commondir>/refs/heads/<name>`.
 	if (deadline.expired())
@@ -487,7 +486,7 @@ layout_outcome resolve_head(std::string_view directory, const budget& deadline, 
 	// Its directory, or for a `feature/x` that is only packed, whatever part of
 	// that directory exists: creating the rest is an entry in the part that does.
 	if (watched != nullptr) {
-		std::string dir = path.substr(0, path.rfind('/'));
+		tl::small_string dir = path.substr(0, path.rfind('/'));
 		struct ::stat st{};
 		while (dir.size() > commondir.size() && ::stat(dir.c_str(), &st) != 0)
 			dir.resize(dir.rfind('/'));
@@ -574,7 +573,7 @@ void set_cloexec(int fd) noexcept {
 // helper or a pager takes its children with it. Nothing else can be relied on
 // to clean those up - we are not the session leader here.
 bool run_command(const char* command, char* const argv[], const budget& deadline,
-                 std::string& first_line, int& exit_code) {
+                 tl::small_string& first_line, int& exit_code) {
 	first_line.clear();
 	// Defense in depth, debug only, and the reason it is here rather than
 	// assumed: this runs from the editor's loop thread, and #129's rule is that
@@ -650,7 +649,7 @@ bool run_command(const char* command, char* const argv[], const budget& deadline
 	// because a reader that stops would leave the child blocked in write() and
 	// turn a bounded wait into a deadline.
 	constexpr std::size_t kOutputCap = 64 * 1024;
-	std::string output;
+	tl::small_string output;
 	bool timed_out = false;
 	for (;;) {
 		const int wait_ms = deadline.remaining_ms();
@@ -737,7 +736,7 @@ bool run_command(const char* command, char* const argv[], const budget& deadline
 	exit_code = WEXITSTATUS(status);
 
 	const std::size_t newline = output.find('\n');
-	first_line.assign(newline == std::string::npos ? output : output.substr(0, newline));
+	first_line.assign(output.substr(0, newline));  // the whole of it when there is no newline
 	trim_trailing(first_line);
 	return true;
 }
@@ -752,8 +751,8 @@ git_head spawn_fallback(std::string_view directory, const git_probe_options& opt
 	// caller gave us and the input git is built to take.
 	// Not const: `posix_spawn` wants `char* const argv[]`, so the one genuinely
 	// mutable byte string in the argv has to be one we own.
-	std::string dir{directory};
-	std::string line;
+	tl::small_string dir{directory};
+	tl::small_string line;
 	int exit_code = 0;
 
 	// `branch --show-current` rather than `rev-parse --abbrev-ref HEAD`,
@@ -860,13 +859,13 @@ bool git_head_cache::watch(const git_watch_targets& targets) {
 	unwatch();
 	if (!_watch.open())
 		return false;
-	for (const std::string& dir : targets.dirs) {
+	for (const tl::small_string& dir : targets.dirs) {
 		if (!_watch.add_directory(dir.c_str())) {
 			unwatch();
 			return false;
 		}
 	}
-	for (const std::string& file : targets.files) {
+	for (const tl::small_string& file : targets.files) {
 		// `O_EVTONLY` on macOS for the reason `file_watch` opens its directories
 		// with it: a descriptor held for notifications must not pin the volume.
 #ifdef O_EVTONLY

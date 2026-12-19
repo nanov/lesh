@@ -46,13 +46,13 @@
 // `git_head_cache` below is the stateful layer over it (#247), and the module
 // reads through that.
 
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 #include "substrate/file_watch.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <string_view>
-#include <vector>
 
 namespace lesh::leshnici::prompt {
 
@@ -72,8 +72,8 @@ namespace lesh::leshnici::prompt {
 struct git_head {
 	bool found = false;      // inside a git repo, and the head was read
 	bool detached = false;
-	std::string branch;      // symbolic HEAD: name after refs/heads/, or the full refname when it is not under refs/heads/; empty when detached
-	std::string short_sha;   // detached: always (first 7 hex); symbolic: when the ref resolves (loose or packed); empty for an unborn branch
+	tl::small_string branch;      // symbolic HEAD: name after refs/heads/, or the full refname when it is not under refs/heads/; empty when detached
+	tl::small_string short_sha;   // detached: always (first 7 hex); symbolic: when the ref resolves (loose or packed); empty for an unborn branch
 };
 
 // The knobs, all three of which exist for a reason a test can name.
@@ -131,8 +131,8 @@ struct git_probe_options {
 // What a cached answer was read from: the directories whose entries it depends
 // on and the files whose bytes it does. `git_head.cpp`'s walk fills it.
 struct git_watch_targets {
-	std::vector<std::string> dirs;
-	std::vector<std::string> files;
+	tl::vector<tl::small_string> dirs;
+	tl::vector<tl::small_string> files;
 
 	bool operator==(const git_watch_targets&) const = default;
 };
@@ -177,14 +177,14 @@ private:
 	// The files' descriptors, held because on macOS a file's registration lives
 	// exactly as long as the descriptor it was made with. ADR-0007: closed by
 	// `unwatch`, which the destructor calls.
-	std::vector<int> _held;
-	std::string _directory;
+	tl::vector<int> _held;
+	tl::small_string _directory;
 	// What `_watch` covers, and the same from the second resolve, compared
 	// against it.
 	git_watch_targets _targets;
 	git_watch_targets _scratch;
 	// The last directory a watch could not be established for.
-	std::string _unwatchable;
+	tl::small_string _unwatchable;
 	git_head _head;
 	bool _valid = false;
 	bool _watch_allowed = true;
