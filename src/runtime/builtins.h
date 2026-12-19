@@ -880,6 +880,39 @@ void note_broken_pipe(const char* words) noexcept;
 [[nodiscard]] bool builtin_has_handler(const shell_state& state,
                                        std::string_view name) noexcept;
 
+// Which of the builtins `builtin_home::executor` marks a name is.
+enum class executor_builtin : std::uint8_t {
+	none,
+	exec,
+	command,
+	eval,
+	dot,
+	wait,
+	fc,
+	emulate,
+};
+
+// THE COMMAND SEARCH'S ONE LOOKUP (#326). Everything the dispatch asks of a
+// builtin - its kind, whether it writes, which executor builtin it is and which
+// handler runs it - read off one registry row, once per command. The search
+// asked classify_builtin up to four times per command, builtin_output_of once
+// more and try_run_builtin's table once again, and compared the name against
+// the executor's six builtins by string on the way past.
+//
+// An EXTENSION builtin is recorded as one and found again when it runs: its
+// row lives in a table that a running builtin may rebuild, so nothing here
+// points into it (see run_extension, #313).
+struct builtin_lookup {
+	static constexpr std::uint8_t kNoHandler = 0xFF;
+	builtin_kind kind = builtin_kind::none;
+	builtin_output output = builtin_output::writes;
+	executor_builtin in_executor = executor_builtin::none;
+	bool extension = false;
+	std::uint8_t handler = kNoHandler;  // the row of builtins.cpp's handler table
+};
+[[nodiscard]] builtin_lookup find_builtin(const shell_state& state,
+                                          std::string_view name) noexcept;
+
 // Where a utility's OPERANDS begin, having discarded a leading `--`.
 //
 // POSIX XCU 1.4 Utility Description Defaults: a standard utility that accepts
@@ -951,6 +984,10 @@ void note_broken_pipe(const char* words) noexcept;
 // hand, and a default would let a third forget to pass it (#66).
 [[nodiscard]] bool try_run_builtin(shell_state& state, char** argv, builtin_result& out,
                                    bool demoted);
+// The same, for a name the caller has already looked up (#326): `found` is
+// find_builtin's answer for argv[0].
+[[nodiscard]] bool run_builtin(shell_state& state, const builtin_lookup& found, char** argv,
+                               builtin_result& out, bool demoted);
 
 // Whether the handler table has an entry for this name, WITHOUT running it.
 //

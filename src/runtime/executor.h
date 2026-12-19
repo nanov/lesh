@@ -319,7 +319,10 @@ private:
 	}
 	int run_function_definition(const syntax::tree& t, syntax::node_index n);
 	// Returns false when the name is not a function, so the caller execs instead.
-	bool try_run_function(const syntax::tree& t, arena_array<char*>& argv, int& status);
+	// `known` is the caller's lookup of argv[0] when nothing has run since that
+	// could have changed the table (#326); nullptr looks it up here.
+	bool try_run_function(const syntax::tree& t, arena_array<char*>& argv, int& status,
+	                      const shell_state::function_definition* known = nullptr);
 	bool consume_loop_flow(bool& should_break);
 	// Parses and runs source in this environment. Used by `eval`, `.` and a trap
 	// body.
@@ -346,7 +349,7 @@ private:
 	[[nodiscard]] bool try_run_executor_builtin(
 		const syntax::tree& t, syntax::node_index n, arena_array<char*>& argv,
 		const arena_array<std::string_view>& assignments, const command_prefix& cmd,
-		int& status);
+		const builtin_lookup& builtin, int& status);
 	// `wait`, which needs the executor's record of background jobs.
 	int run_wait(char* const* argv);
 	struct background_pipeline;

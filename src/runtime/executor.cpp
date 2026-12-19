@@ -2091,8 +2091,10 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 }
 
 bool tree_walking_executor::try_run_function(const tree&, arena_array<char*>& argv,
-                                             int& status) {
-	const shell_state::function_definition* found = _state.lookup_function(argv[0]);
+                                             int& status,
+                                             const shell_state::function_definition* known) {
+	const shell_state::function_definition* found =
+		known != nullptr ? known : _state.lookup_function(argv[0]);
 	if (found == nullptr)
 		return false;
 	// A COPY, taken before the body runs: the body may define a function, and an
@@ -3749,7 +3751,9 @@ tree_walking_executor::take_command_prefix(arena_array<char*>& argv) {
 	command_prefix opts;
 	// A loop, not one test: `command command echo hi` is two prefixes, and each
 	// one demotes what follows it.
-	while (argv.size() > 1 && std::string_view{argv[0]} == "command") {
+	// strcmp, not a string_view: it stops at the first byte that differs, where
+	// the view measured every command name to the end first.
+	while (argv.size() > 1 && std::strcmp(argv[0], "command") == 0) {
 		// A FUNCTION named `command` shadows the builtin: POSIX's search order puts
 		// functions ahead of regular builtins, and `command` is regular. Stripping
 		// the prefix regardless made `command() { echo F; }; command XXX` try to run
@@ -3943,8 +3947,12 @@ int tree_walking_executor::describe_command(const command_prefix& opts,
 bool tree_walking_executor::try_run_executor_builtin(
 		const tree& t, node_index n, arena_array<char*>& argv,
 		const arena_array<std::string_view>& assignments, const command_prefix& cmd,
-		int& status) {
-	const std::string_view name{argv[0]};
+		const builtin_lookup& builtin, int& status) {
+	// Which one, from the command's one registry lookup (#326) rather than six
+	// compares of the name on every command that is none of them.
+	const executor_builtin which = builtin.in_executor;
+	if (which == executor_builtin::none)
+		return false;
 
 	// `exec` replaces this process, so no table of functions could hold it. Until it
 	// landed it was classified with no handler anywhere, so try_run_builtin found
@@ -3956,17 +3964,14 @@ bool tree_walking_executor::try_run_executor_builtin(
 	// It comes before the redirection scaffolding below because it is the one
 	// builtin whose redirections must NOT be put back: `exec >log` redirects the
 	// shell for the rest of its life.
-	if (name == "exec") {
+	if (which == executor_builtin::exec) {
 		status = run_exec(t, n, argv, assignments, cmd.present);
 		return true;
 	}
 
-	// `command` in its DESCRIBING form, `eval`, `.` and `wait`. Only the running
-	// form of `command` is stripped from argv before this point, so a `command`
-	// arriving here is asking about a name rather than to run one.
-	if (name != "command" && name != "eval" && name != "." && name != "wait" &&
-	    name != "fc" && name != "emulate")
-		return false;
+	// `command` in its DESCRIBING form, `eval`, `.`, `wait`, `fc` and `emulate`.
+	// Only the running form of `command` is stripped from argv before this point,
+	// so a `command` arriving here is asking about a name rather than to run one.
 
 	// POSIX 2.9.1 order: the redirections, then the assignments, then the command -
 	// so `x=1 eval 'echo $x'` can read x, and `command -v foo >out` writes to the
@@ -3980,7 +3985,7 @@ bool tree_walking_executor::try_run_executor_builtin(
 	// than being restored, which is the difference from the regular-builtin path
 	// and from a function call; `command eval ...` demotes them and the prefix is
 	// restored after all.
-	const bool special = classify_builtin(_state, name) == builtin_kind::special;
+	const bool special = builtin.kind == builtin_kind::special;
 	arena_array<saved_fd> saved{_pool, 4};
 	flush_command_streams();
 	const bool ok = apply_redirections(t, n, &saved);
@@ -4000,7 +4005,7 @@ bool tree_walking_executor::try_run_executor_builtin(
 	} else if (refused) {
 		// Reported by apply_prefix; the status and the shell's fate are decided
 		// after the restores below, so a refusal cannot skip them.
-	} else if (name == "eval") {
+	} else if (which == executor_builtin::eval) {
 		// `eval` and `.` re-enter the FRONT END from inside execution, which is why
 		// they live here at all - giving every builtin a back-reference to the
 		// executor to serve two of them would be the wrong trade. This is the cycle
@@ -4016,7 +4021,7 @@ bool tree_walking_executor::try_run_executor_builtin(
 			joined += argv[i];
 		}
 		status = run_eval_builtin(joined);
-	} else if (name == ".") {
+	} else if (which == executor_builtin::dot) {
 		const size_t operand = first_operand(argv.data());
 		if (argv[operand] == nullptr) {
 			report(".: filename argument required");
@@ -4033,7 +4038,7 @@ bool tree_walking_executor::try_run_executor_builtin(
 			if (!cmd.present && !_state.interactive())
 				_exit_requested = true;
 		}
-	} else if (name == "command") {
+	} else if (which == executor_builtin::command) {
 		// Reported HERE and not where the prefix was read, so it goes through the
 		// command's own redirections: `command -z cat 2>/dev/null` is silent in dash,
 		// and reporting it before apply_redirections above let the message out.
@@ -4044,14 +4049,14 @@ bool tree_walking_executor::try_run_executor_builtin(
 		} else {
 			status = describe_command(cmd, argv.data());
 		}
-	} else if (name == "emulate") {
+	} else if (which == executor_builtin::emulate) {
 		status = run_emulate(
 			_state, argv.data(),
 			[](void* self, std::string_view source) {
 				return static_cast<tree_walking_executor*>(self)->run_eval_builtin(source);
 			},
 			this);
-	} else if (name == "fc") {
+	} else if (which == executor_builtin::fc) {
 		// `fc -s` and `fc -e` run what they found as `eval` runs its operands.
 		status = run_fc(
 			_state, argv.data(),
@@ -4302,6 +4307,11 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	if (argv.empty() || argv[0] == nullptr)
 		return 0;
 
+	// The registry's answer for this name, ONCE (#326): the search below asks
+	// whether it is special, whether it is a builtin at all, which executor
+	// builtin it is, whether it writes and which handler runs it.
+	const builtin_lookup builtin = find_builtin(_state, argv[0]);
+
 	// `set -x` traces the command once, HERE - before the search order decides
 	// whether this is a function, a builtin or a PATH lookup, so every one of them
 	// is traced exactly once and none of the paths below has to remember to.
@@ -4328,8 +4338,10 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// fd is closed. The re-open on the real path then waits for a reader that has
 	// already gone, so `echo foo >fifo & cat fifo` lost its output and
 	// `cat fifo & echo foo >fifo` hung outright - a deadlock built out of a lookup.
-	if (!cmd.present && classify_builtin(_state, argv[0]) != builtin_kind::special &&
-	    _state.has_function(argv[0])) {
+	const shell_state::function_definition* function =
+		!cmd.present && builtin.kind != builtin_kind::special ? _state.lookup_function(argv[0])
+		                                                     : nullptr;
+	if (function != nullptr) {
 		arena_array<saved_fd> saved{_pool, 4};
 		int status = 0;
 		// Flushed only around a call that moves an fd (#324): the body's own
@@ -4353,9 +4365,13 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		bool refused = false;
 		if (ok)
 			refused = !apply_prefix(assignments, /*persist=*/false, restore_vars);
+		// The lookup above is still good when nothing ran between it and here: a
+		// redirection or a prefix can run a `$( )` that redefines the function
+		// and rehashes the table, so with either the call looks it up again.
+		const bool nothing_ran = !redirected && assignments.empty();
 		bool ran = false;
 		if (ok && !refused)
-			ran = try_run_function(t, argv, status);
+			ran = try_run_function(t, argv, status, nothing_ran ? function : nullptr);
 		restore_prefix(restore_vars);
 		if (redirected)
 			flush_command_streams();
@@ -4372,14 +4388,14 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// builtins.cpp; see try_run_executor_builtin.
 	{
 		int status = 0;
-		if (try_run_executor_builtin(t, n, argv, assignments, cmd, status))
+		if (try_run_executor_builtin(t, n, argv, assignments, cmd, builtin, status))
 			return status;
 	}
 
 	// A builtin runs in THIS process - `cd` in a forked child would change the
 	// child's directory and exit, achieving nothing. So dispatch happens before
 	// the fork, not after.
-	if (classify_builtin(_state, argv[0]) != builtin_kind::none) {
+	if (builtin.kind != builtin_kind::none) {
 		// A builtin runs in THIS process, so its redirections must be undone
 		// afterwards or they would leak into the shell's own fds. dash does the
 		// same save-and-restore; the alternative is forking, which would defeat
@@ -4396,8 +4412,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// redirection (#324): no fd moves, and it puts nothing in stdout's buffer
 		// for the flush to place or the error check to find. `:`, `[`, `return`
 		// and `break` are most of a tight loop's commands, and this was ~18% of it.
-		const bool stdio = builtin_output_of(argv[0]) == builtin_output::writes ||
-		                   has_redirections(t, n);
+		const bool stdio = builtin.output == builtin_output::writes || has_redirections(t, n);
 		if (stdio) {
 			flush_command_streams();
 			// Cleared so the check after the call reports THIS builtin's write
@@ -4414,8 +4429,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// assignment follows the demotion: `a=a; a=b command :; echo $a` prints `a`
 		// in dash and printed `b` here, which is command-p.tst's 'assignment on
 		// special built-in is temporary'.
-		const bool persist =
-			classify_builtin(_state, argv[0]) == builtin_kind::special && !cmd.present;
+		const bool persist = builtin.kind == builtin_kind::special && !cmd.present;
 		// POSIX 2.9.1 performs the assignments AFTER the redirections and BEFORE the
 		// command, so the builtin can READ them. They used to be applied after the
 		// call, and only in the persisting case, under a note saying no builtin read a
@@ -4430,7 +4444,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		if (ok)
 			refused = !apply_prefix(assignments, persist, restore_vars);
 		if (ok && !refused) {
-			if (!try_run_builtin(_state, argv.data(), result, cmd.present)) {
+			if (!run_builtin(_state, builtin, argv.data(), result, cmd.present)) {
 				// A CLASSIFIED name with no implementation. The registry guard in
 				// builtins.cpp makes this a compile error, and this branch is what
 				// happens if the guard is ever removed: 127 and a diagnostic rather
@@ -4447,8 +4461,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			// dash, which exits 2 for `: </missing` and reports 2 and continues for
 			// `echo x </missing`. `command : </missing` is demoted to regular and
 			// survives, which is what bypass_functions records.
-			if (!cmd.present && !_state.interactive() &&
-			    classify_builtin(_state, argv[0]) == builtin_kind::special)
+			if (!cmd.present && !_state.interactive() && builtin.kind == builtin_kind::special)
 				_exit_requested = true;
 		}
 		if (stdio) {
@@ -4640,8 +4653,9 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 	// A `command` prefix takes the FUNCTION table out of the question, so a stage
 	// written `command f` where f is only a function is an external command that
 	// will not be found - which is what dash reports for it.
+	const builtin_lookup builtin = find_builtin(_state, argv[0]);
 	const bool in_process = (!cmd.present && _state.has_function(argv[0])) ||
-	                        classify_builtin(_state, argv[0]) != builtin_kind::none;
+	                        builtin.kind != builtin_kind::none;
 	if (in_process) {
 		// The executor's own builtins are dispatched here rather than through
 		// try_run_builtin, which has no entry for any of them: `exec echo foo | cat`
@@ -4649,7 +4663,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 		// apply_redirections below because each applies the stage's redirections
 		// itself where it needs them.
 		int status = 0;
-		if (try_run_executor_builtin(t, stage, argv, assignments, cmd, status))
+		if (try_run_executor_builtin(t, stage, argv, assignments, cmd, builtin, status))
 			return status;
 		// nullptr for `restore`: this process exists only for this stage, so there
 		// is nothing to put the fds back for. Its status matters though - a failed
@@ -4687,7 +4701,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 			// `cmd.present` for the same reason the branch above passes it, though this
 			// stage discards `r.flow` either way: a stage is its own process and has no
 			// shell left to end. Passing it keeps the two sites saying the same thing.
-			const bool handled = try_run_builtin(_state, argv.data(), r, cmd.present);
+			const bool handled = run_builtin(_state, builtin, argv.data(), r, cmd.present);
 			LESH_ASSERT(handled);
 			(void)handled;
 			status = r.status;

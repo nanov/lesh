@@ -360,6 +360,10 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
 
 const shell_state::function_definition*
 shell_state::lookup_function(std::string_view name) const {
+	// Asked of every command name, and libc++ hashes the key before it looks
+	// at the bucket count: a script with no functions paid a hash per command.
+	if (_functions.empty())
+		return nullptr;
 	const auto it = _functions.find(name);
 	return it == _functions.end() ? nullptr : &it->second;
 }

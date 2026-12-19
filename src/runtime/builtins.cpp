@@ -3391,6 +3391,41 @@ constexpr auto kHandlerRow = [] {
 	return rows;
 }();
 static_assert(std::size(kBuiltins) < kNoBuiltin, "the handler index stores rows as bytes");
+static_assert(kNoBuiltin == builtin_lookup::kNoHandler);
+
+// Registry row -> which executor builtin it is (#326), so the executor switches
+// on a value instead of comparing the name against each of its own.
+constexpr executor_builtin executor_builtin_named(std::string_view name) noexcept {
+	if (name == "exec") return executor_builtin::exec;
+	if (name == "command") return executor_builtin::command;
+	if (name == "eval") return executor_builtin::eval;
+	if (name == ".") return executor_builtin::dot;
+	if (name == "wait") return executor_builtin::wait;
+	if (name == "fc") return executor_builtin::fc;
+	if (name == "emulate") return executor_builtin::emulate;
+	return executor_builtin::none;
+}
+constexpr auto kExecutorRow = [] {
+	std::array<executor_builtin, kBuiltinRegistry.size()> rows{};
+	for (std::size_t row = 0; row < kBuiltinRegistry.size(); ++row)
+		rows[row] = kBuiltinRegistry[row].home == builtin_home::executor
+			? executor_builtin_named(kBuiltinRegistry[row].name)
+			: executor_builtin::none;
+	return rows;
+}();
+// Every row the registry gives the executor is one the executor knows by
+// value, and every other row has a handler here: nothing falls between.
+constexpr bool every_row_dispatches() {
+	for (std::size_t row = 0; row < kBuiltinRegistry.size(); ++row) {
+		const bool executor = kBuiltinRegistry[row].home == builtin_home::executor;
+		if (executor && kExecutorRow[row] == executor_builtin::none)
+			return false;
+		if (!executor && kHandlerRow[row] == kNoBuiltin)
+			return false;
+	}
+	return true;
+}
+static_assert(every_row_dispatches(), "a registry row reaches neither the executor nor a handler");
 
 // The one core lookup: the registry row for this name, or null.
 [[nodiscard]] constexpr const builtin_descriptor* find_core(std::string_view name) noexcept {
@@ -3703,6 +3738,24 @@ namespace {
 
 } // namespace
 
+builtin_lookup find_builtin(const shell_state& state, std::string_view name) noexcept {
+	builtin_lookup found;
+	// The core first, for the reason classify_builtin's overload below gives.
+	if (const builtin_descriptor* core = find_core(name); core != nullptr) {
+		const auto row = static_cast<std::size_t>(core - kBuiltinRegistry.data());
+		found.kind = core->kind;
+		found.output = core->output;
+		found.in_executor = kExecutorRow[row];
+		found.handler = kHandlerRow[row];
+		return found;
+	}
+	if (find_extension(state, name) != nullptr) {
+		found.kind = builtin_kind::regular;
+		found.extension = true;
+	}
+	return found;
+}
+
 builtin_kind classify_builtin(const shell_state& state, std::string_view name) noexcept {
 	// The CORE first, always: `set_extension_builtins` has already refused any
 	// name that could reach this line twice, so the order is a statement rather
@@ -3848,10 +3901,13 @@ bool try_run_builtin(shell_state& state, char** argv, builtin_result& out,
                      bool demoted) {
 	if (argv == nullptr || argv[0] == nullptr)
 		return false;
-	const std::string_view name{argv[0]};
+	return run_builtin(state, find_builtin(state, argv[0]), argv, out, demoted);
+}
 
-	if (const entry* handler = find_handler(name); handler != nullptr) {
-		out = handler->fn(state, argv);
+bool run_builtin(shell_state& state, const builtin_lookup& found, char** argv,
+                 builtin_result& out, bool demoted) {
+	if (found.handler != builtin_lookup::kNoHandler) {
+		out = kBuiltins[found.handler].fn(state, argv);
 
 		// UNDER errorabort A REFUSED READONLY WRITE IS AN ERROR ABORT (#285, #329,
 		// owner 2026-12-19), whichever builtin refused it: `export`, `readonly`,
@@ -3878,7 +3934,7 @@ bool try_run_builtin(shell_state& state, char** argv, builtin_result& out,
 		// name came to end a script at a line that had handled it.
 		if (out.flow == control_flow::normal && out.status != 0 && !demoted &&
 		    out.failure == failure_kind::usage &&
-		    classify_builtin(name) == builtin_kind::special && !state.interactive())
+		    found.kind == builtin_kind::special && !state.interactive())
 			out.flow = control_flow::exit_shell;
 		return true;
 	}
@@ -3892,8 +3948,13 @@ bool try_run_builtin(shell_state& state, char** argv, builtin_result& out,
 	// properties only a SPECIAL builtin has; a regular one has neither of them,
 	// and the executor has already taken the function table out of the question
 	// before it got here.
-	if (const extension_builtin* found = find_extension(state, name); found != nullptr) {
-		out = run_extension(state, *found, argv);
+	//
+	// Found AGAIN by name rather than carried from the lookup: the table may have
+	// been rebuilt since, and its rows with it (#313).
+	if (!found.extension)
+		return false;
+	if (const extension_builtin* one = find_extension(state, argv[0]); one != nullptr) {
+		out = run_extension(state, *one, argv);
 		return true;
 	}
 	return false;

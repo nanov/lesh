@@ -91,6 +91,31 @@ TEST_F(BuiltinRegistryTest, EveryClassifiedNameIsImplementedSomewhere) {
 	}
 }
 
+// The command search reads ONE lookup per command (#326), so it must say what
+// the separate questions it replaced said, for every row: the kind, whether it
+// writes, a handler exactly when builtins.cpp implements it, and an executor
+// builtin exactly when the executor does.
+TEST_F(BuiltinRegistryTest, OneLookupAnswersWhatTheSeparateQuestionsDid) {
+	for (const auto& descriptor : kBuiltinRegistry) {
+		const builtin_lookup found = find_builtin(state, descriptor.name);
+		EXPECT_EQ(found.kind, classify_builtin(state, descriptor.name)) << descriptor.name;
+		EXPECT_EQ(found.output, builtin_output_of(descriptor.name)) << descriptor.name;
+		EXPECT_FALSE(found.extension) << descriptor.name;
+		EXPECT_EQ(found.handler != builtin_lookup::kNoHandler,
+		          descriptor.home == builtin_home::table)
+			<< descriptor.name;
+		EXPECT_EQ(found.in_executor != executor_builtin::none,
+		          descriptor.home == builtin_home::executor)
+			<< descriptor.name;
+	}
+	const builtin_lookup none = find_builtin(state, "no-such-builtin");
+	EXPECT_EQ(none.kind, builtin_kind::none);
+	EXPECT_EQ(none.handler, builtin_lookup::kNoHandler);
+	EXPECT_EQ(none.in_executor, executor_builtin::none);
+	EXPECT_EQ(find_builtin(state, ".").in_executor, executor_builtin::dot);
+	EXPECT_EQ(find_builtin(state, "exec").in_executor, executor_builtin::exec);
+}
+
 TEST_F(BuiltinRegistryTest, NameIndexResolvesExactlyTheRegistryNames) {
 	// The lookup is a perfect hash (#321), so a name that lands on a builtin's slot
 	// is told apart only by the final compare. Every registry name must resolve to
