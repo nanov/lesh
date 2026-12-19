@@ -123,8 +123,11 @@ lesh preset; a unit test asserting POSIX's answer installs sh.
 - **The bash preset is not bash for arrays.** `ksharrays` stops the unbraced
   subscript, but 0-based indexing and `$a` meaning `${a[0]}` are not built
   (D6), so `$a` is still every element.
-- **`bashrematch` is not OPT_EMULATE**, as in zsh, so plain `emulate bash`
-  leaves it alone; `emulate -R bash`, `--emulate bash` and argv[0] set it.
+- **Any switch into the bash preset sets `banghist` and `bashrematch`**, plain
+  `emulate bash` and `emulate bash -c` included (#346). In zsh neither is
+  OPT_EMULATE, so only `emulate -R`, `--emulate` and argv[0] set them, but
+  lesh's bash preset is its own. The rule is one-way: leaving bash for another
+  preset follows zsh, where a plain `emulate` leaves non-OPT_EMULATE options alone.
 - `emulate -l` lists lesh's six options too, so its line counts are six more
   than zsh's; tests/spec_zsh_native/emulate.spec records that as a divergence.
 - Conformance runs the testee as `sh`, whose preset differs from the old

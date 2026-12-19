@@ -364,7 +364,8 @@ TEST_F(Conditional, ARegexFillsZshsMatchVariables) {
 }
 
 TEST_F(Conditional, ARegexFillsBashRematchUnderBashRematch) {
-	// -R: bashrematch is not OPT_EMULATE in zsh, so plain `emulate bash` leaves it.
+	// Plain `emulate bash` sets it too: lesh's bash preset is its own (#346).
+	EXPECT_EQ(capture("emulate -R sh; emulate bash; [[ ab =~ (a)b ]]; echo \"${BASH_REMATCH[@]}\""), "ab a\n");
 	EXPECT_EQ(capture("emulate -R bash; [[ abc =~ b(c) ]]; echo \"${BASH_REMATCH[@]}\" ${MATCH-unset}"),
 	          "bc c unset\n");
 	// zsh's sh emulation does not turn it on, and neither does lesh's (#329).
