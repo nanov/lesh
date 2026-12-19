@@ -1,3 +1,4 @@
+#include "leshtl/argument_stack.h"
 #include "leshtl/heap.h"
 #include "leshtl/hash.h"
 #include "leshtl/inline_vector.h"
@@ -291,6 +292,138 @@ TEST(LeshtlNameTable, ClearDestroysEveryValueAndTheTableRefills) {
 	for (int i = 0; i < 300; ++i)
 		t.try_emplace(name_number(i), long_text(i + 1));
 	EXPECT_EQ(*t.find(name_number(7)), long_text(8));
+}
+
+// --- argument_stack (#350 stage 3) -------------------------------------------
+
+using small_stack = lesh::tl::argument_stack<64, 4, 2>;
+
+template <typename Stack>
+std::vector<std::string> frame_of(const Stack& s) {
+	std::vector<std::string> out;
+	for (size_t i = 0; i < s.size(); ++i) {
+		out.emplace_back(s[i]);
+		EXPECT_EQ(std::strlen(s.c_str(i)), s[i].size());
+		EXPECT_EQ(s.c_str(i), s[i].data());
+	}
+	return out;
+}
+
+template <typename Stack>
+void push_list(Stack& s, const std::vector<std::string>& args) {
+	s.push(args.size(), [&](size_t i) { return std::string_view{args[i]}; });
+}
+template <typename Stack>
+void replace_list(Stack& s, const std::vector<std::string>& args) {
+	s.replace(args.size(), [&](size_t i) { return std::string_view{args[i]}; });
+}
+
+TEST(LeshtlArgumentStack, PushPopShiftAndReplace) {
+	small_stack s;
+	EXPECT_EQ(s.depth(), 1u);
+	EXPECT_EQ(s.size(), 0u);
+	replace_list(s, {"a", "", "ccc"});
+	EXPECT_EQ(frame_of(s), (std::vector<std::string>{"a", "", "ccc"}));
+	push_list(s, {"x", "y"});
+	EXPECT_EQ(s.depth(), 2u);
+	EXPECT_EQ(frame_of(s), (std::vector<std::string>{"x", "y"}));
+	EXPECT_TRUE(s.shift(1));
+	EXPECT_FALSE(s.shift(2));
+	EXPECT_EQ(frame_of(s), (std::vector<std::string>{"y"}));
+	replace_list(s, {"q"});
+	EXPECT_EQ(frame_of(s), (std::vector<std::string>{"q"}));
+	s.pop();
+	EXPECT_EQ(frame_of(s), (std::vector<std::string>{"a", "", "ccc"}));
+	s.pop();  // the bottom frame stays
+	EXPECT_EQ(s.depth(), 1u);
+	EXPECT_EQ(s.heap_blocks(), 0u);
+}
+
+// The contract the shell leans on: a view into a frame survives pushes above
+// it, however many blocks they take, and the pops that follow.
+TEST(LeshtlArgumentStack, ViewsIntoAFrameSurvivePushesAbove) {
+	small_stack s;
+	replace_list(s, {"bottom", std::string(40, 'b')});
+	const std::string_view held = s[1];
+	const char* const at = held.data();
+	std::vector<std::vector<std::string>> frames;
+	for (int depth = 0; depth < 200; ++depth) {
+		std::vector<std::string> args;
+		for (int i = 0; i < depth % 7; ++i)
+			args.push_back(std::string(static_cast<size_t>(depth * 3 + i),
+			                           static_cast<char>('a' + i)));
+		// The new frame's last argument is read out of the frame below it.
+		if (s.size() > 0)
+			args.push_back(std::string(s[0]));
+		s.push(args.size(), [&](size_t i) {
+			return i + 1 == args.size() && s.size() > 0 ? s[0] : std::string_view{args[i]};
+		});
+		frames.push_back(args);
+		ASSERT_EQ(frame_of(s), args);
+	}
+	EXPECT_GT(s.heap_blocks(), 0u);
+	for (int depth = 199; depth >= 0; --depth) {
+		ASSERT_EQ(frame_of(s), frames[static_cast<size_t>(depth)]);
+		s.pop();
+	}
+	EXPECT_EQ(held.data(), at);
+	EXPECT_EQ(held, std::string(40, 'b'));
+	EXPECT_EQ(frame_of(s), (std::vector<std::string>{"bottom", std::string(40, 'b')}));
+}
+
+// `set -- "$@" x` with the arguments pointing into the frame being replaced.
+TEST(LeshtlArgumentStack, ReplaceReadsItsOwnFrame) {
+	small_stack s;
+	replace_list(s, {"one", "two"});
+	for (int round = 0; round < 6; ++round) {
+		const size_t n = s.size();
+		std::vector<std::string> want = frame_of(s);
+		want.push_back("tail" + std::to_string(round));
+		const std::string extra = want.back();
+		s.replace(n + 1, [&](size_t i) { return i < n ? s[i] : std::string_view{extra}; });
+		ASSERT_EQ(frame_of(s), want);
+	}
+	// And from inside a pushed frame.
+	push_list(s, {std::string(100, 'p'), "q"});
+	s.replace(4, [&](size_t i) { return s[i % 2]; });
+	EXPECT_EQ(frame_of(s), (std::vector<std::string>{std::string(100, 'p'), "q",
+	                                                  std::string(100, 'p'), "q"}));
+	s.pop();
+	EXPECT_EQ(s.size(), 8u);
+	EXPECT_EQ(s[7], "tail5");
+}
+
+// A warm push and pop reuse the same bytes: nothing new is allocated, and the
+// frame starts where the last one did.
+TEST(LeshtlArgumentStack, AWarmPushReusesTheSameBytes) {
+	lesh::tl::argument_stack<> s;
+	const std::vector<std::string> args{"a", std::string(300, 'x'), "c"};
+	push_list(s, args);
+	const char* const first = s[0].data();
+	const size_t blocks = s.heap_blocks();
+	s.pop();
+	for (int i = 0; i < 100; ++i) {
+		push_list(s, args);
+		ASSERT_EQ(s[0].data(), first);
+		s.pop();
+	}
+	EXPECT_EQ(s.heap_blocks(), blocks);
+}
+
+TEST(LeshtlArgumentStack, AHundredThousandArgumentsShiftedOneAtATime) {
+	lesh::tl::argument_stack<> s;
+	std::vector<std::string> args;
+	for (int i = 1; i <= 100000; ++i)
+		args.push_back(std::to_string(i));
+	replace_list(s, args);
+	EXPECT_EQ(s.heap_blocks(), 1u);
+	for (size_t i = 0; i < args.size(); ++i) {
+		ASSERT_EQ(s[0], args[i]);
+		ASSERT_TRUE(s.shift(1));
+	}
+	EXPECT_EQ(s.size(), 0u);
+	replace_list(s, {"small"});
+	EXPECT_EQ(frame_of(s), (std::vector<std::string>{"small"}));
 }
 
 } // namespace

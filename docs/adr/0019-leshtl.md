@@ -218,3 +218,61 @@ cheaper. `lesh_name_table_bench` compares the index with
 `ankerl::unordered_dense` (a test-time copy under `tests/third_party/`): a hit
 3.4 ns against 4.6, a miss 2.2 against 2.3, an insert and erase 8.4 against
 15.3, on a 120-name table.
+
+## Stage 3: the positional parameters
+
+`lesh::tl::argument_stack` (`src/leshtl/argument_stack.h`) holds them. Each
+frame is its arguments' bytes, NUL-terminated and back to back, plus `n+1`
+32-bit offsets. A function call pushes a frame and its return pops it, `set --`
+replaces the top frame, and `shift` moves a counter in the frame. A pop only
+rewinds, so the next call writes over the same bytes.
+
+**The bytes live in blocks that never move.** A frame that does not fit in the
+rest of the current block starts the next block, and each block is at least
+twice the size of the one before it. That gives the contract the census asked
+for:
+
+- a view into a frame survives pushes and pops above it, and `shift`;
+- `set --` and a pop invalidate views into the frame they replace or pop;
+- `set -- "$@" x`, with arguments that point into the frame being replaced, is
+  built above the old frame and then moved down over it.
+
+Only one reader held views across code that could run `set --`: `for x do`
+with no word list. It now copies the list into the arena when the loop starts.
+Under the vector this replaced, `for x do set -- z; echo "$x"; done` read freed
+strings. `getopts` reads the one or two words it needs by index instead of
+collecting every positional parameter on every call, so a `while getopts` loop
+is O(n).
+
+The first 256 bytes, 32 offsets and 4 frames live in the object, so a start
+with short arguments and a shallow call allocate nothing under either
+allocator. `lesh -c true a bb ccc` never reaches `mi_malloc` (checked with an
+lldb breakpoint). The stack sits beside `_vars` at the end of `shell_state`
+for the reason stage 2 gave.
+
+`"$@"` passed on as arguments is still copied twice before the callee's frame
+copies it a third time: once into the expander's field buffer, then out to the
+NUL-terminated block that `build_argv` points at. A field that points straight
+into the frame would skip both copies, but it would leave a builtin's argv
+pointing into a frame that the builtin may replace.
+
+Release, instructions retired, median of 5, base 196693b. All binaries ran
+from the same directory, because the binary's path changes `lesh -c true` by
+about 0.3 M:
+
+| case | system: before | after | change | default: before | after | change |
+|---|---:|---:|---:|---:|---:|---:|
+| `lesh -c true` (median of 25) | 24.23 M | 24.29 M | +0.3% (noise is ±0.2%) | 24.87 M | 24.82 M | -0.2% |
+| #322 `while` loop, 1M | 6.960 G | 6.961 G | 0.0% | 6.963 G | 6.964 G | 0.0% |
+| `f a b`, 1M calls | 9.661 G | 9.033 G | **-6.5%** | 9.667 G | 9.039 G | **-6.5%** |
+| `f`, 1M calls | 8.382 G | 8.400 G | +0.2% | 8.392 G | 8.410 G | +0.2% |
+| `f() { g "$@"; }; f a bb ccc`, 200k | 2.965 G | 2.561 G | **-13.6%** | 2.966 G | 2.561 G | **-13.6%** |
+| `set -- $(seq 100000)` | 141.1 M | 138.9 M | -1.5% | 118.4 M | 115.5 M | -2.5% |
+| `getopts` over 1000 options | 80.8 M | 33.4 M | **-58.6%** | 81.3 M | 33.9 M | **-58.3%** |
+| `shift` in a loop over 100k | 677.6 M | 671.9 M | -0.8% | 655.4 M | 649.0 M | -1.0% |
+
+Peak RSS on `set -- $(seq 100000)` falls from 15.1 to 11.3 MB on the system
+build and from 16.7 to 11.2 MB on the default one: one byte block and one
+offsets array instead of 100k strings. A call with arguments costs about 630
+fewer instructions. A call with none costs about 18 more, because a push writes
+a frame and an offset where the vector code moved three pointers.

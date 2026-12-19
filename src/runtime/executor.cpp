@@ -1789,10 +1789,20 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 		// found no words and its body never ran at all - which is silently doing
 		// nothing, and it is the form yash's own test helpers use throughout, so it
 		// made a third of the conformance suite produce no result.
+		//
+		// COPIED, not viewed: the list is fixed when the loop starts, and a body
+		// that runs `set --` reuses the bytes the positional parameters were in
+		// (#350 stage 3), so a view would read the new arguments - or, under the
+		// vector this replaced, freed memory.
 		for (size_t i = 1; i <= _state.positional_count(); ++i) {
 			std::string_view arg;
-			if (_state.positional_at(i, arg))
-				items.push(arg);
+			if (!_state.positional_at(i, arg))
+				continue;
+			char* const copy = blocks.take(arg.size() + 1, 1);
+			if (!arg.empty())
+				std::memcpy(copy, arg.data(), arg.size());
+			copy[arg.size()] = '\0';
+			items.push(std::string_view{copy, arg.size()});
 		}
 	} else {
 		for (uint32_t i = 0; i < word_count; ++i)
@@ -2438,11 +2448,10 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 
 	// POSIX: the positional parameters are REPLACED for the duration of the call
 	// and restored afterwards. $0 is not replaced - it stays the shell's name.
-	std::vector<std::string> saved = _state.take_positional();
-	std::vector<std::string> arguments;
-	for (size_t i = 1; argv[i] != nullptr; ++i)
-		arguments.emplace_back(argv[i]);
-	_state.set_positional(std::move(arguments));
+	// A frame pushed on the positional stack (#350 stage 3): the arguments'
+	// bytes are copied in, nothing is allocated once the stack is warm, and the
+	// caller's frame below it is neither moved nor copied.
+	_state.push_positional(argv.data() + 1);
 
 	++_function_depth;
 	// A function call is a BOUNDARY for `break` and `continue`: the loops the
@@ -2493,7 +2502,7 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 	if (_flow == control_flow::break_loop || _flow == control_flow::continue_loop)
 		_flow = control_flow::normal;
 
-	_state.set_positional(std::move(saved));
+	_state.pop_positional();
 	// The call replaced or unset the function it was running, so the body goes
 	// when `target` does. Where the shell says it is was left inside that body;
 	// it goes back to the call, which is where it is (#234).

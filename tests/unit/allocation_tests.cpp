@@ -2743,6 +2743,27 @@ TEST_F(AllocationTest, AnArrayAssignmentCommandIsArenaOnly) {
 	EXPECT_EQ(state.array_length("f"), 3u);
 }
 
+// #350 stage 3: a function call's arguments go into the positional frame
+// stack, which a warm call reuses. With a vector of strings this was one
+// malloc for the vector and one per argument past the small-string limit.
+TEST_F(AllocationTest, AWarmFunctionCallWithArgumentsAllocatesNothing) {
+	runtime::shell_state state;
+	runtime::tree_walking_executor executor{pool, state};
+	const syntax::tree define = syntax::parse(pool, "f() { :; }");
+	ASSERT_EQ(executor.run(define), 0);
+	const syntax::tree t = syntax::parse(
+		pool, "f a an-argument-well-past-the-small-string-limit-of-libc++ c");
+	ASSERT_EQ(executor.run(t), 0);
+	int status = -1;
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 100; ++i)
+			status = executor.run(t);
+	});
+	EXPECT_EQ(status, 0);
+	EXPECT_EQ(counted, 0u) << "a warm `f a b c` reached malloc";
+	EXPECT_EQ(state.positional_depth(), 1u);
+}
+
 TEST_F(AllocationTest, ExpandingAnArrayNeverFallsBackToTheHeap) {
 	runtime::shell_state state;
 	const std::string_view elements[] = {"one", "t\xc3\xa9o", "three", "four"};
