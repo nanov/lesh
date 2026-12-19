@@ -288,6 +288,15 @@ public:
 	// swallow the error the caller has to act on.
 	[[nodiscard]] bool fatal_error() const noexcept { return _fatal_error; }
 
+	// build_argv's mode (#326): every field expand_word hands out is then a
+	// NUL-terminated copy in this expander's blocks - a literal word included,
+	// which is otherwise a view into the source - so an argv can point at the
+	// fields themselves instead of copying each one a second time.
+	void terminate_fields() noexcept { _terminate_fields = true; }
+	// Gives `owner` the blocks behind every view this expander handed out, so
+	// the views outlive it: the argv's owner sits in the caller's scope.
+	void hand_blocks_to(arena_blocks& owner) noexcept { owner.adopt(_blocks); }
+
 	// Expands one word node, appending its fields to `out`.
 	//
 	// Zero fields is a normal result: an unquoted unset parameter expands to
@@ -445,6 +454,8 @@ private:
 	// pattern, rematchquoteliteral for `=~`, ignorebraces for brace expansion.
 	zsh_opt::option_flags _options;
 	bool _fatal_error = false;
+	// See terminate_fields.
+	bool _terminate_fields = false;
 
 	// Reports an unset parameter under `set -u` and records the fatal error.
 	// Returns true when it fired, so a caller can skip substituting nothing.
@@ -586,6 +597,16 @@ private:
 	[[nodiscard, gnu::noinline]] unbraced_tail take_unbraced_tail(std::string_view text, size_t end,
 	                                                              std::string_view name,
 	                                                              bool double_quoted) const noexcept;
+	// A word that is one variable and nothing else - `$x`, `${x}`, `"$x"`,
+	// `"${x}"` - expanded without the lexer or the accumulators (#326). False
+	// when the value needs the general path: an Array, an unset name under
+	// `set -u`, or an unquoted value with an IFS or pattern byte in it, which
+	// splits or globs.
+	[[nodiscard]] bool expand_bare_variable(std::string_view text, bool one_value,
+	                                        arena_array<std::string_view>& out) noexcept;
+	// A copy of `bytes` this expander owns, NUL-terminated when the caller asked
+	// for an argv's fields (see terminate_fields).
+	[[nodiscard]] std::string_view own_field(std::string_view bytes) noexcept;
 	// One word's expansion after brace expansion has made it: the split, the
 	// glob and the field list (#283 factored it out of expand_word).
 	[[nodiscard]] expansion_status expand_one(std::string_view text, expand_context ctx,
@@ -642,6 +663,9 @@ private:
 	// One pattern form per completed field, in the order finish_field emitted them,
 	// so pattern_fields[k] belongs to the field at out[before_fields + k].
 	arena_array<std::string_view>* _pattern_fields = nullptr;
+	// Where this word's fields begin in `out`: _pattern_fields[k] is the
+	// pattern of out[_pattern_first_field + k], once it holds any.
+	size_t _pattern_first_field = 0;
 	// Whether _pattern holds this field. False means "the field IS its pattern".
 	bool _field_escaped = false;
 

@@ -2442,7 +2442,17 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	// The runner is passed here, so a command substitution inside a word reaches
 	// this same executor. That is what makes `echo $(echo $(echo x))` work.
 	expander ex = make_expander();
+	// Every field NUL-terminated in the expander's blocks, so argv points at
+	// the fields themselves below (#326).
+	ex.terminate_fields();
 	arena_array<std::string_view> fields{_pool, 8};
+	// The two fields the expander does not make, copied NUL-terminated here.
+	const auto terminated = [&blocks](std::string_view bytes) {
+		char* block = blocks.take(bytes.size() + 1, 1);
+		std::memcpy(block, bytes.data(), bytes.size());
+		block[bytes.size()] = '\0';
+		return std::string_view{block, bytes.size()};
+	};
 
 	// POSIX 2.9.1's declaration utility: an `export`/`readonly` operand in
 	// `NAME=value` form is an assignment and is expanded as one. Which operands
@@ -2466,6 +2476,7 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 			if ((t[child].aux & syntax::extended_operand) != 0) [[unlikely]] {
 				if (!expand_declaration_operand(t, child, ex, fields, operands))
 					return false;
+				fields[fields.size() - 1] = terminated(fields[fields.size() - 1]);
 				continue;
 			}
 			// Applied by the caller, in order with the scalar ones (#283).
@@ -2481,7 +2492,7 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 			// eligible after an unquoted colon. Going through expand_word instead
 			// made `a='x y'; export A=$a` export `x` and hand `y` to export as a
 			// second operand, and left `export A=~:~` holding both tildes.
-			fields.push(expand_assignment(word, blocks));
+			fields.push(terminated(expand_assignment(word, blocks)));
 			continue;
 		}
 		const size_t before = fields.size();
@@ -2502,16 +2513,14 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	if (fields.empty())
 		return false;
 
-	// One NUL-terminated copy per word, into the CALLER's owner: `argv` outlives
-	// this function and the expander that produced the fields, and every one of
-	// these is a lost `malloc` block once the arena is full - the hot site of #226,
-	// one per argv word per command for the life of the process.
-	for (const auto& f : fields) {
-		char* buf = blocks.take(f.size() + 1, 1);
-		std::memcpy(buf, f.data(), f.size());
-		buf[f.size()] = '\0';
-		argv.push(buf);
-	}
+	// The fields ARE the words (#326): each is a NUL-terminated block, and the
+	// expander's blocks go to the CALLER's owner, because `argv` outlives this
+	// function and the expander - a block past the arena's end is a `malloc`
+	// one, lost once the command is over unless its owner frees it (#226). The
+	// copy per word this replaced was a third of a literal word's cost.
+	ex.hand_blocks_to(blocks);
+	for (const auto& f : fields)
+		argv.push(const_cast<char*>(f.data()));
 	argv.push(nullptr);
 	// Each operand is told by the very string argv holds its name in, so a
 	// builtin can only ever take its own command's - and the command's

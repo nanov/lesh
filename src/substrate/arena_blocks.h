@@ -82,6 +82,15 @@ public:
 		return raw;
 	}
 
+	// Takes over every block `other` holds, which then holds none: what `other`
+	// handed out now lives as long as this owner (#326). Both must take from the
+	// same arena, or the pool blocks among the views would not be this scope's.
+	void adopt(arena_blocks& other) noexcept {
+		for (char* block : other._owned)
+			_owned.push(block);
+		other._owned.truncate(0);
+	}
+
 	// The arena this owner takes from, for scratch that lives as long as the
 	// caller's scope and needs no ledger of its own: an `arena_array` frees its
 	// own heap fallback, so it can be built on this pool directly (#292).
