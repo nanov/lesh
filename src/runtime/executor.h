@@ -290,6 +290,12 @@ private:
 	int run_if(const syntax::tree& t, syntax::node_index n);
 	int run_loop(const syntax::tree& t, syntax::node_index n, bool until);
 	int run_for(const syntax::tree& t, syntax::node_index n);
+	// `(( ))` and `for (( ))` (#347).
+	int run_arith_command(const syntax::tree& t, syntax::node_index n);
+	int run_for_arith(const syntax::tree& t, syntax::node_index n);
+	// One clause of an arithmetic command: 0 for non-zero, 1 for zero, 2 for
+	// an expression the evaluator refused. A blank clause is `empty_status`.
+	int arith_clause(std::string_view text, int empty_status);
 	int run_case(const syntax::tree& t, syntax::node_index n);
 	// `[[ ... ]]` (#320), in conditional.cpp. Each helper answers 0 for true, 1
 	// for false and anything else for an error that ends the evaluation.

@@ -1654,12 +1654,14 @@ TEST_F(ParserTest, NestingPastTheLimitIsRefusedRatherThanOverflowingTheStack) {
 	// #271 B-2: 10,000 nested `(` killed `lesh -n` with SIGSEGV. The refusal is
 	// the same for every recursive production - parens, keywords, `!`, and a
 	// function whose body is a function definition.
+	// The parens are spaced: `((` that closes as `))` is an arithmetic command
+	// (#347), one token however deep its interior is.
 	for (const std::string& src :
-	     {nested("(", "true", ")", 100000), nested("{ ", "true; ", "} ", 100000),
+	     {nested("( ", "true", " )", 100000), nested("{ ", "true; ", "} ", 100000),
 	      nested("if true; then ", "true; ", "fi; ", 100000),
 	      nested("while true; do ", "true; ", "done; ", 100000),
 	      nested("! ", "true", "", 1000000), nested("f() ", "{ true; }", "", 100000),
-	      nested("(", "true", ")", kMaxParseDepth + 1), nested("(", "", "", 100000)}) {
+	      nested("( ", "true", " )", kMaxParseDepth + 1), nested("(", "", "", 100000)}) {
 		const tree t = parse_it(src);
 		ASSERT_TRUE(t.has_errors()) << src.substr(0, 40);
 		const node_index at = t.first_error();

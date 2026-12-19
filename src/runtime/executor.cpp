@@ -1474,6 +1474,8 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 		case node_kind::while_loop:    return run_loop(t, n, /*until=*/false);
 		case node_kind::until_loop:    return run_loop(t, n, /*until=*/true);
 		case node_kind::for_loop:      return run_for(t, n);
+		case node_kind::arith_command: return run_arith_command(t, n);
+		case node_kind::for_arith:     return run_for_arith(t, n);
 		case node_kind::case_clause:   return run_case(t, n);
 		case node_kind::conditional:   return run_conditional(t, n);
 		case node_kind::brace_group: {
@@ -1795,6 +1797,105 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 			}
 			return status;
 		}
+	}
+	return status;
+}
+
+// `(( expr ))` and `for (( init; test; step ))` (#347). zsh's statuses: 0 for
+// a non-zero value, 1 for zero, 2 for an expression the evaluator refused -
+// which, unlike `$((1/0))`, ends nothing: zsh carries on at the next command.
+// An empty `(( ))` is zero, so 1; an empty TEST in a `for (( ))` is true.
+int tree_walking_executor::arith_clause(std::string_view text, int empty_status) {
+	if (text.find_first_not_of(" \t\n") == std::string_view::npos)
+		return empty_status;
+	expander ex = make_expander();
+	int64_t value = 0;
+	if (ex.evaluate_arithmetic_command(text, value) != expansion_status::ok)
+		return 2;
+	return value != 0 ? 0 : 1;
+}
+
+namespace {
+
+// The expression inside `((...))`: the token's text, line continuations
+// already removed, less the two parens at each end.
+std::string_view arith_interior(std::string_view whole) {
+	return whole.size() >= 4 ? whole.substr(2, whole.size() - 4) : std::string_view{};
+}
+
+// Where the next top-level `;` of a `for (( ))` interior is, from `from`:
+// quotes and nested parens, braces and brackets are stepped over, so a `;` in a
+// `$( )` or `${x;}` does not split. npos when there is none.
+size_t arith_separator(std::string_view text, size_t from) {
+	int depth = 0;
+	char quote = 0;
+	for (size_t i = from; i < text.size(); ++i) {
+		const char c = text[i];
+		if (quote != 0) {
+			if (c == '\\' && quote == '"')
+				++i;
+			else if (c == quote)
+				quote = 0;
+			continue;
+		}
+		switch (c) {
+			case '\\': ++i; break;
+			case '\'': case '"': case '`': quote = c; break;
+			case '(': case '{': case '[': ++depth; break;
+			case ')': case '}': case ']': --depth; break;
+			case ';': if (depth == 0) return i; break;
+			default: break;
+		}
+	}
+	return std::string_view::npos;
+}
+
+} // namespace
+
+int tree_walking_executor::run_arith_command(const tree& t, node_index n) {
+	arena_blocks blocks{_pool};
+	return arith_clause(
+		arith_interior(joined_text(t.text_of_token(t.token_at(t[n].first_token)), blocks)), 1);
+}
+
+int tree_walking_executor::run_for_arith(const tree& t, node_index n) {
+	const node& self = t[n];
+	if (self.children_count == 0)
+		return 0;
+	arena_blocks blocks{_pool};
+	const std::string_view interior =
+		arith_interior(joined_text(t.text_of_token(t.token_at(self.first_token + 1)), blocks));
+	const size_t first_semi = arith_separator(interior, 0);
+	const size_t second_semi =
+		first_semi == std::string_view::npos ? first_semi : arith_separator(interior, first_semi + 1);
+	if (second_semi == std::string_view::npos) {
+		report("syntax error in for (( )): two `;` expected");
+		return 2;
+	}
+	const std::string_view init = interior.substr(0, first_semi);
+	const std::string_view test = interior.substr(first_semi + 1, second_semi - first_semi - 1);
+	const std::string_view step = interior.substr(second_semi + 1);
+
+	if (arith_clause(init, 0) == 2)
+		return 2;
+	const loop_scope inside{*this};
+	int status = 0;
+	for (uint64_t iteration = 0; iteration < kMaxLoopIterations; ++iteration) {
+		const int cond = arith_clause(test, 0);
+		if (cond == 2)
+			return 2;
+		if (cond != 0)
+			break;
+		status = run_node(t, t.child_of(self, 0));
+		if (_exit_requested)
+			return status;
+		if (_flow != control_flow::normal) {
+			bool should_break = false;
+			if (!consume_loop_flow(should_break) || should_break || _flow != control_flow::normal)
+				return status;
+		}
+		if (arith_clause(step, 0) == 2)
+			return 2;
 	}
 	return status;
 }

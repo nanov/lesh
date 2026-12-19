@@ -694,6 +694,35 @@ private:
 		_plain_word_position = false;
 		parse_error defect = parse_error::none;
 
+		// `for (( init; test; step ))` (#347), zsh's, bash's and ksh's: the token
+		// after `for` is the arithmetic, then an optional `;` and newlines, then
+		// a do-group or, as zsh allows, a brace group.
+		if (peek().kind == token_kind::arith_command) {
+			advance();
+			if (peek().kind == token_kind::semi)
+				advance();
+			skip_newlines();
+			if (peek_reserved() == reserved::kw_lbrace) {
+				_scratch.push(parse_brace_group());
+			} else if (peek_reserved() != reserved::kw_do && peek().kind == token_kind::word) {
+				// zsh's short form, `for (( ... )) command`.
+				_scratch.push(parse_command_or_compound());
+			} else {
+				if (require(reserved::kw_do, defect))
+					_scratch.push(require_list(parse_compound_list(), defect));
+				require(reserved::kw_done, defect);
+			}
+			if (_scratch.size() == mark)
+				record_missing(defect, parse_error::missing_operand);
+			node n;
+			n.kind = node_kind::for_arith;
+			n.error = defect;
+			n.first_token = first;
+			n.last_token = _index > first ? _index - 1 : first;
+			commit_children(n, mark);
+			return _tree.add_node(n);
+		}
+
 		// `for name` - the one compound command whose operand is a WORD rather than a
 		// list, and the grammar makes it mandatory in all three productions. `for ; do
 		// echo x; done` ran the body zero times at status 0 where dash reports 2 (#58).
@@ -1377,6 +1406,12 @@ private:
 		substitute_word();
 		if (peek().kind == token_kind::lparen)
 			return attach_trailing_redirects(parse_subshell());
+		if (peek().kind == token_kind::arith_command) {
+			node n;
+			n.kind = node_kind::arith_command;
+			n.first_token = n.last_token = advance();
+			return attach_trailing_redirects(_tree.add_node(n));
+		}
 		if (at_function_definition())
 			return parse_function_definition();
 		switch (peek_reserved()) {

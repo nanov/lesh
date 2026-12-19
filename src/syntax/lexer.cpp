@@ -517,7 +517,7 @@ uint32_t lexer::skip_dollar_single_quote(uint32_t at, bool* terminated) const no
 
 uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
                                          bool* terminated, bool as_command,
-                                         uint32_t* inner_close) const noexcept {
+                                         uint32_t* inner_close, bool bare_paren) const noexcept {
 	// What ONE open construct has to remember. A struct rather than the parallel
 	// arrays this began as, because the list grew past a closer: whether a single
 	// quote is a quote there, whether the level is arithmetic rather than a
@@ -624,6 +624,9 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 		} else {
 			return at;
 		}
+	} else if (first == '(' && bare_paren) {
+		// `((` with no `$`: an arithmetic command, scanned as `$((` is.
+		open(')', 1, /*single_is_ordinary=*/false, /*arithmetic=*/true);
 	} else {
 		return at;
 	}
@@ -881,6 +884,20 @@ lexer::paren_extent lexer::scan_dollar_paren(uint32_t at) const noexcept {
 	out.arithmetic = false;
 	out.end = skip_quoted_or_expansion(at, false, &out.closed, /*as_command=*/true);
 	return out;
+}
+
+uint32_t lexer::scan_arith_command(uint32_t at) const noexcept {
+	if (at > _arith_unclosed)
+		return 0;
+	bool closed = false;
+	uint32_t inner_close = UINT32_MAX;
+	const uint32_t end = skip_quoted_or_expansion(at, false, &closed, false, &inner_close,
+	                                              /*bare_paren=*/true);
+	if (!closed)
+		_arith_unclosed = at;
+	if (!closed || inner_close == UINT32_MAX || past_continuations(inner_close + 1) != end - 1)
+		return 0;
+	return end;
 }
 
 token lexer::lex_operator() noexcept {
@@ -1585,6 +1602,22 @@ token lexer::next(lex_mode mode) noexcept {
 			if (skipped)
 				t.flags |= flag_preceded_by_blank;
 			_position = ahead;
+			return t;
+		}
+	}
+
+	// `((...))` in command mode (#347): the arithmetic command, when the parens
+	// close as one. Unclosed, it is two `(` operators as before, so a line still
+	// being typed is the incomplete subshell it always was.
+	if (mode == lex_mode::command && c == '(' && char_at(past_continuations(_position + 1)) == '(') {
+		if (const uint32_t end = scan_arith_command(_position); end != 0) {
+			token t;
+			t.kind = token_kind::arith_command;
+			t.offset = _position;
+			t.length = end - _position;
+			if (skipped)
+				t.flags |= flag_preceded_by_blank;
+			_position = end;
 			return t;
 		}
 	}

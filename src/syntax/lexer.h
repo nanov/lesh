@@ -138,6 +138,10 @@ private:
 	// the const scan, read by whoever finishes the token, cleared by next(): the
 	// token's error is then nested_too_deeply, and it is not incomplete (#272).
 	mutable bool _too_deep = false;
+	// The first `((` whose scan ran out of input (#347). Every `((` after it is
+	// read as two parens without a scan: the line is unfinished either way, and
+	// scanning each of 100,000 open parens to the end was quadratic.
+	mutable uint32_t _arith_unclosed = UINT32_MAX;
 
 	[[nodiscard]] constexpr bool at_end() const noexcept { return _position >= _source.size(); }
 	[[nodiscard]] constexpr char peek(size_t ahead = 0) const noexcept {
@@ -177,7 +181,10 @@ private:
 	[[nodiscard]] uint32_t skip_quoted_or_expansion(
 		uint32_t at, bool inside_double_quotes = false,
 		bool* terminated = nullptr, bool as_command = false,
-		uint32_t* inner_close = nullptr) const noexcept;
+		uint32_t* inner_close = nullptr, bool bare_paren = false) const noexcept;
+	// The end of a `((...))` arithmetic command at `at`, or 0 when the parens
+	// there are not one (#347). See token_kind::arith_command.
+	[[nodiscard]] uint32_t scan_arith_command(uint32_t at) const noexcept;
 
 	// A `$(` or `$((` at `at` (the `$`): where it ends, whether it closed, and
 	// which of the two it turned out to be (#272 B-12).
