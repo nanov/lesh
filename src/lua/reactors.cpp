@@ -1,4 +1,5 @@
 #include "lua/reactors.h"
+#include "leshtl/small_string.h"
 
 #include "leshper/abi.h"
 #include "leshper/theme.h"
@@ -40,8 +41,8 @@ constexpr int kHookCount = 10000;
 
 struct reactors::record {
 	reactors* owner = nullptr;
-	std::string name;
-	std::string file;
+	tl::small_string name;
+	tl::small_string file;
 	std::uint32_t line = 0;
 	int fn_ref = LUA_NOREF;
 	int thread_ref = LUA_NOREF;
@@ -50,7 +51,7 @@ struct reactors::record {
 	// The live request, during a compute only.
 	lesh_request* request = nullptr;
 	// The buffer, copied out on first read per compute; keeps its capacity.
-	std::string scratch;
+	tl::small_string scratch;
 	bool filled = false;
 	bool reported = false;
 	// The running slice's deadline, whether it has been read off the clock
@@ -73,7 +74,7 @@ reactors::record& live(lua_State* L) {
 	return *v->r;
 }
 
-const std::string& filled(reactors::record& r) {
+const tl::small_string& filled(reactors::record& r) {
 	if (!r.filled) {
 		size_t length = 0;
 		(void)lesh_request_buffer_length(r.request, &length);
@@ -186,13 +187,13 @@ int req_cursor(lua_State* L) {
 }
 
 int req_text(lua_State* L) {
-	const std::string& text = filled(live(L));
+	const tl::small_string& text = filled(live(L));
 	lua_pushlstring(L, text.data(), text.size());
 	return 1;
 }
 
 int req_sub(lua_State* L) {
-	const std::string& text = filled(live(L));
+	const tl::small_string& text = filled(live(L));
 	const auto n = static_cast<lua_Integer>(text.size());
 	lua_Integer i = check_index(L, 2);
 	lua_Integer j = lua_isnoneornil(L, 3) ? -1 : check_index(L, 3);

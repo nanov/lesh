@@ -16,6 +16,7 @@
 #include "ui/prompt/prompt.h"
 
 #include "temp_path.h"
+#include "leshtl_print.h"
 
 #include <gtest/gtest.h>
 
@@ -74,7 +75,7 @@ protected:
 		ASSERT_TRUE(lua.last_error().empty()) << lua.last_error();
 	}
 
-	std::string error;
+	lesh::tl::small_string error;
 	int reload(std::string_view code) {
 		init(code);
 		return lua.reload(error, false);

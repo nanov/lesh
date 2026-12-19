@@ -1,6 +1,7 @@
 #include "leshtl/argument_stack.h"
 #include "leshtl/decimal.h"
 #include "leshtl/nul_terminated.h"
+#include "leshtl/function.h"
 #include "leshtl/function_ref.h"
 #include "leshtl/heap.h"
 #include "leshtl/hash.h"
@@ -15,12 +16,14 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -541,6 +544,57 @@ TEST(LeshtlFunctionRef, CallsLambdasFunctionsAndIsNullable) {
 	EXPECT_EQ(total, 10);
 }
 
+TEST(LeshtlFunction, OwnsSmallAndLargeCallablesAndMovesThem) {
+	lesh::tl::function<int(int)> none;
+	EXPECT_FALSE(none);
+	lesh::tl::function<int(int)> f{doubled};
+	EXPECT_TRUE(f);
+	EXPECT_EQ(f(4), 8);
+
+	// Inline: a lambda with one small capture.
+	int calls = 0;
+	lesh::tl::function<int(int)> small{[&calls](int x) {
+		++calls;
+		return x + 1;
+	}};
+	EXPECT_EQ(small(1), 2);
+	EXPECT_EQ(calls, 1);
+
+	// On the heap: a capture larger than the inline buffer, whose bytes must
+	// survive moves of the owner.
+	std::string big(100, 'q');
+	lesh::tl::function<std::size_t()> large{[big, pad = std::array<char, 64>{}] {
+		return big.size() + pad.size();
+	}};
+	lesh::tl::function<std::size_t()> moved{std::move(large)};
+	EXPECT_FALSE(large);
+	EXPECT_EQ(moved(), 164u);
+	large = std::move(moved);
+	EXPECT_EQ(large(), 164u);
+	large = nullptr;
+	EXPECT_FALSE(large);
+
+	// A list of them relocates on growth, as the reload journal's does, and each
+	// captured string is destroyed exactly once (ASan/LSan would say otherwise).
+	lesh::tl::vector<lesh::tl::function<std::size_t()>> list;
+	for (int i = 0; i < 40; ++i) {
+		std::string text(static_cast<std::size_t>(i), 'x');
+		if (i % 2 == 0)
+			list.emplace_back([text] { return text.size(); });
+		else
+			list.emplace_back([text, pad = std::array<char, 64>{}] { return text.size() + pad.size(); });
+	}
+	std::size_t total = 0;
+	for (auto& one : list)
+		total += one();
+	EXPECT_EQ(total, (39u * 40u) / 2u + 20u * 64u);
+
+	// A move-only capture.
+	auto owned = std::make_unique<int>(7);
+	lesh::tl::function<int()> unique{[p = std::move(owned)] { return *p; }};
+	EXPECT_EQ(unique(), 7);
+}
+
 TEST(LeshtlStableBytes, AViewSurvivesEveryLaterKeep) {
 	lesh::tl::stable_bytes bytes;
 	EXPECT_TRUE(bytes.keep("").empty());
@@ -871,25 +925,19 @@ constexpr std::string_view kMigrated[] = {
 	// The fiber scheduler since #350 stage 6c; its five files that were already
 	// clean on 2026-12-19 were listed here one by one.
 	"src/fiber/",
+	// leshnici's builtins, prompt modules and jump as whole directories since
+	// #350 stage 6c; their files that were clean on 2026-12-19 were listed here.
+	"src/leshnici/coreutils/",
+	"src/leshnici/jump/",
+	"src/leshnici/prompt/",
 	// Clean on 2026-12-19, when stage 1 measured the tree file by file.
-	"src/leshnici/coreutils/builtins.cpp",
-	"src/leshnici/coreutils/byte_stream.h",
-	"src/leshnici/coreutils/cat.cpp",
-	"src/leshnici/coreutils/filevercmp.h",
-	"src/leshnici/coreutils/flavor.h",
-	"src/leshnici/coreutils/head_tail.h",
-	"src/leshnici/jump/z.h",
 	"src/leshnici/leshnici.h",
-	"src/leshnici/prompt/git.h",
-	"src/leshnici/prompt/modules.cpp",
-	"src/leshnici/prompt/modules.h",
 	// The whole line editor since #350 stage 6b; its nine files that were already
 	// clean on 2026-12-19 were listed here one by one.
 	"src/leshper/",
-	"src/lua/api.h",
-	"src/lua/bindings.h",
-	"src/lua/prelude.h",
-	"src/lua/timers.h",
+	// src/lua since #350 stage 6c: every file but embed_bytecode.cpp, which is
+	// exempt below.
+	"src/lua/",
 	// Whole directories since #350 stage 6c: the UI host (its history, prompt
 	// and console implementations) and the runtime, builtins.{h,cpp}' console
 	// interfaces included. The one generated file under src/ui/ is exempt below.
@@ -899,12 +947,16 @@ constexpr std::string_view kMigrated[] = {
 	"src/main.cpp",
 };
 
-// Generated code under a migrated directory: `flatc`'s output for
-// history.fbs, which UiHistoryBlobSchema.GeneratedHeaderIsCurrent diffs against
-// a fresh `flatc` run, so it is not edited by hand. Its `std::vector` is in the
-// `...Direct` builders, which nothing in src/ calls.
-constexpr std::string_view kGenerated[] = {
+// Files under a migrated directory that are not the shell's own code.
+constexpr std::string_view kExempt[] = {
+	// `flatc`'s output for history.fbs, which
+	// UiHistoryBlobSchema.GeneratedHeaderIsCurrent diffs against a fresh `flatc`
+	// run, so it is not edited by hand. Its `std::vector` is in the `...Direct`
+	// builders, which nothing in src/ calls.
 	"src/ui/history/history_generated.h",
+	// A build-time tool that turns Lua into bytecode, on iostreams; it is not
+	// linked into lesh.
+	"src/lua/embed_bytecode.cpp",
 };
 
 // The one file that may call the C library's allocator by name.
@@ -1023,7 +1075,7 @@ std::string_view raw_allocator_call(std::string_view code) {
 }
 
 bool migrated(std::string_view relative) {
-	for (const std::string_view path : kGenerated)
+	for (const std::string_view path : kExempt)
 		if (relative == path)
 			return false;
 	for (const std::string_view path : kMigrated) {

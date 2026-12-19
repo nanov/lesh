@@ -786,7 +786,7 @@ void bench_reload(const std::string& config) {
 	fresh([&](lua::runtime& lua) {
 		(void)lua.run_init();
 		std::vector<double> runs;
-		std::string error;
+		lesh::tl::small_string error;
 		for (int round = 0; round < 500; ++round) {
 			runs.push_back(time_ns(1, [&] {
 				if (lua.reload(error, false) == 2)
@@ -803,7 +803,7 @@ void bench_reload(const std::string& config) {
 int main(int argc, char** argv) {
 	// `lesh_bench reload [dir]` times a config reload (#277).
 	if (argc > 1 && std::string_view{argv[1]} == "reload") {
-		bench_reload(argc > 2 ? std::string{argv[2]} : lua::locations::from_environment().config);
+		bench_reload(argc > 2 ? std::string{argv[2]} : std::string{lua::locations::from_environment().config.view()});
 		return 0;
 	}
 	// `lesh_bench prompt` runs the prompt section alone; `prompt jit` with the

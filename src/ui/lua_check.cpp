@@ -37,16 +37,6 @@ constexpr const char* kSessionActions[] = {
 
 std::int32_t nothing(lesh_editor*, const lesh_invocation*, void*) { return LESH_OK; }
 
-// The string type `lua::runtime::reload` reports its error in: the Lua layer's
-// own, named by the signature so this file follows it when that layer's strings
-// change (#350 stage 6c).
-template <typename>
-struct error_type_of;
-template <typename C, typename R, typename E, typename... Rest>
-struct error_type_of<R (C::*)(E&, Rest...)> {
-	using type = E;
-};
-
 tl::small_string base_name(std::string_view path) {
 	const std::size_t slash = path.rfind('/');
 	return tl::small_string{slash == std::string_view::npos ? path : path.substr(slash + 1)};
@@ -57,7 +47,7 @@ tl::small_string base_name(std::string_view path) {
 int lua_check_console::check(std::string_view file, tl::small_string& out) {
 	tl::small_string path{file};
 	if (file.empty())
-		path = std::string_view{_where.init_file()};
+		path = _where.init_file();
 	const tl::small_string name = file.empty() ? tl::small_string{"init.lua"} : base_name(path);
 	struct stat st{};
 	if (path.empty() || ::stat(path.c_str(), &st) != 0) {
@@ -122,7 +112,7 @@ int lua_reload_console::check(std::string_view file, tl::small_string& out) {
 }
 
 int lua_reload_console::reload() {
-	error_type_of<decltype(&lua::runtime::reload)>::type error;
+	tl::small_string error;
 	return _live.reload(error, true);
 }
 

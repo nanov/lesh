@@ -3,15 +3,16 @@
 #include "leshnici/coreutils/byte_stream.h"
 #include "leshnici/coreutils/head_tail.h"
 #include "runtime/diagnostic.h"
+#include "leshtl/small_string.h"
+#include "leshtl/string.h"
+#include "leshtl/vector.h"
 #include "substrate/args.h"
 
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
-#include <string>
 #include <sys/types.h>
 #include <unistd.h>
-#include <vector>
 
 namespace lesh::leshnici::coreutils {
 
@@ -81,9 +82,10 @@ constexpr auto kHead = args::spec<head_opts>(
 // the count's letter decides - and the unused one costs an empty vector and an
 // empty string.
 struct elide_ring {
-	std::vector<std::string> lines; // grows to at most N, one slot per line held
-	std::string partial;            // the line still being read across blocks
-	std::string bytes;              // grows to at most N
+	// A line of up to 23 bytes lives in its slot with no block at all.
+	tl::vector<tl::small_string> lines; // grows to at most N, one slot per line held
+	tl::small_string partial;           // the line still being read across blocks
+	tl::string bytes;                   // grows to at most N
 	std::size_t next = 0;           // where the NEXT completed line goes
 	std::size_t held = 0;           // live slots, capped at N
 	std::size_t oldest = 0;         // the byte ring's first byte, once it is full
@@ -291,7 +293,7 @@ struct elide_ring {
 			if (!write_all(ring.bytes.data() + ring.oldest, n - ring.oldest) ||
 			    !write_all(ring.bytes.data(), ring.oldest) || !write_all(from, left - n))
 				return write_failed("head");
-			ring.bytes.assign(from + (left - n), n);
+			ring.bytes.assign(std::string_view{from + (left - n), n});
 			ring.oldest = 0;
 			continue;
 		}
@@ -314,7 +316,7 @@ struct elide_ring {
 	if (ring.held == n) {
 		// `next` is the OLDEST slot once the ring is full, so the line about to be
 		// overwritten is the one that has just stopped being among the last N.
-		const std::string& out = ring.lines[ring.next];
+		const tl::small_string& out = ring.lines[ring.next];
 		if (!write_all(out.data(), out.size()))
 			return write_failed("head");
 	} else if (ring.lines.size() == ring.next) {

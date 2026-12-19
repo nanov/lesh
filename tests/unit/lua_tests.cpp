@@ -6,6 +6,7 @@
 #include "runtime/shell_state.h"
 
 #include "temp_path.h"
+#include "leshtl_print.h"
 
 #include <gtest/gtest.h>
 
@@ -64,7 +65,7 @@ protected:
 	[[nodiscard]] std::vector<std::string> cache_files() const {
 		std::vector<std::string> out;
 		std::error_code ec;
-		for (const auto& e : std::filesystem::directory_iterator(where().cache, ec))
+		for (const auto& e : std::filesystem::directory_iterator(where().cache.view(), ec))
 			out.push_back(e.path().filename().string());
 		return out;
 	}
@@ -308,7 +309,7 @@ TEST_F(LuaCache, AnUnwritableCacheRunsUncachedAndSilently) {
 	if (::geteuid() == 0)
 		GTEST_SKIP() << "root ignores directory permissions";
 	write(init(), "lesh.var.v = 'a'\n");
-	std::filesystem::create_directories(where().cache);
+	std::filesystem::create_directories(where().cache.view());
 	ASSERT_EQ(::chmod(where().cache.c_str(), 0500), 0);
 	const cache::counters before = cache::stats();
 	std::string error;

@@ -11,6 +11,7 @@
 #include "runtime/shell_state.h"
 
 #include "temp_path.h"
+#include "leshtl_print.h"
 
 #include <gtest/gtest.h>
 

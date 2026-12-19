@@ -1,4 +1,6 @@
 #include "lua/timers.h"
+#include "leshtl/decimal.h"
+#include "leshtl/small_string.h"
 
 #include "leshper/abi.h"
 #include "lua/reload.h"
@@ -8,7 +10,6 @@ extern "C" {
 #include "lua.h"
 }
 
-#include <string>
 
 // See timers.h.
 
@@ -17,7 +18,7 @@ namespace lesh::lua {
 struct timers::record : task_origin {
 	timers* owner = nullptr;
 	std::uint32_t index = 0;
-	std::string action;          // `lua_timer_<index>`, registered once
+	tl::small_string action;          // `lua_timer_<index>`, registered once
 	bool registered = false;
 	bool armed = false;
 	std::uint64_t timer_id = 0;  // the ABI's
@@ -77,7 +78,8 @@ std::uint32_t timers::start(lua_State* L, std::uint64_t interval_ms, int fn_inde
 		_records[at] = std::make_unique<record>();
 		_records[at]->owner = this;
 		_records[at]->index = static_cast<std::uint32_t>(at);
-		_records[at]->action = "lua_timer_" + std::to_string(at);
+		_records[at]->action = "lua_timer_";
+		_records[at]->action += tl::decimal{at};
 	}
 	record& r = *_records[at];
 	// A CHECK ARMS NOTHING (#277): the handle is real, so `:stop` works, and the

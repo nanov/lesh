@@ -39,6 +39,7 @@
 // pooled. The chunk handed to Lua is a Lua string, which is Lua's.
 
 #include "lua/key_bindings.h"
+#include "leshtl/small_string.h"
 #include "lua/run.h"
 
 #include <array>
@@ -150,7 +151,7 @@ public:
 
 private:
 	void release(job_record& job);
-	bool deliver(job_record& job, stream_cursor& at, std::string& buffer, int fn);
+	bool deliver(job_record& job, stream_cursor& at, tl::small_string& buffer, int fn);
 
 	lua_State* _L;
 	::lesh::runtime::shell_state& _shell;

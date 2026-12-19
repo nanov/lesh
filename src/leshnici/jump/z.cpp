@@ -1,12 +1,12 @@
 #include "leshnici/jump/z.h"
 
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 #include "runtime/diagnostic.h"
 
 #include <cstdio>
 #include <span>
-#include <string>
 #include <string_view>
-#include <vector>
 
 #include <sys/stat.h>
 
@@ -17,10 +17,11 @@ namespace {
 // `cd -- target` through the shell's own `cd`, so PWD, OLDPWD, `-L` and every
 // diagnostic are cd's. The visit is not scored here: the host scores one when
 // it sees `$PWD` change at its command boundary, as it does for any `cd`.
-runtime::builtin_result change_to(runtime::shell_state& state, std::string target) {
-	std::string cd{"cd"};
-	std::string dashes{"--"};
-	char* argv[] = {cd.data(), dashes.data(), target.data(), nullptr};
+runtime::builtin_result change_to(runtime::shell_state& state, std::string_view target) {
+	char cd[] = "cd";
+	char dashes[] = "--";
+	tl::small_string operand{target};
+	char* argv[] = {cd, dashes, operand.data(), nullptr};
 	runtime::builtin_result out;
 	if (!runtime::try_run_builtin(state, argv, out, false))
 		return {1, runtime::control_flow::normal, 1, runtime::failure_kind::operational};
@@ -65,7 +66,7 @@ runtime::builtin_result builtin_z(runtime::shell_state& state, char** argv) {
 			runtime::report("z: HOME not set");
 			return failed();
 		}
-		return change_to(state, std::string{home});
+		return change_to(state, home);
 	}
 	const std::string_view first{args[0]};
 	if (count == 1 && first == "-") {
@@ -74,18 +75,18 @@ runtime::builtin_result builtin_z(runtime::shell_state& state, char** argv) {
 			runtime::report("z: OLDPWD not set");
 			return failed();
 		}
-		return change_to(state, std::string{previous});
+		return change_to(state, previous);
 	}
 	// A directory that `cd` would take as it is: relative to here, or absolute.
 	// zoxide asks by running `cd` in a subshell, which also follows `CDPATH`;
 	// lesh asks `stat`, so a `CDPATH`-only name is a query instead.
 	if (count == 1 && first != "-l" && is_directory(args[0]))
-		return change_to(state, std::string{first});
+		return change_to(state, first);
 	if (count == 2 && first == "--")
-		return change_to(state, std::string{args[1]});
+		return change_to(state, args[1]);
 
 	const bool list = first == "-l";
-	std::vector<std::string_view> words;
+	tl::vector<std::string_view> words;
 	for (std::size_t i = (list || first == "--") ? 1 : 0; i < count; ++i)
 		words.emplace_back(args[i]);
 
@@ -96,7 +97,7 @@ runtime::builtin_result builtin_z(runtime::shell_state& state, char** argv) {
 	}
 	if (list) {
 		tl::small_string out;
-		directories->list(words, out);
+		directories->list({words.data(), words.size()}, out);
 		std::fwrite(out.data(), 1, out.size(), stdout);
 		return {0};
 	}
@@ -105,9 +106,9 @@ runtime::builtin_result builtin_z(runtime::shell_state& state, char** argv) {
 	if (!state.lookup("PWD", here))
 		here = {};
 	tl::small_string target;
-	switch (directories->best(words, here, target)) {
+	switch (directories->best({words.data(), words.size()}, here, target)) {
 	case runtime::directory_console::outcome::found:
-		return change_to(state, std::move(target));
+		return change_to(state, target);
 	case runtime::directory_console::outcome::no_match:
 		runtime::report("z: no match found");
 		return failed();
@@ -128,7 +129,7 @@ runtime::builtin_result builtin_zi(runtime::shell_state& state, char** argv) {
 	char** at = argv + 1;
 	if (*at != nullptr && std::string_view{*at} == "--")
 		++at;
-	std::vector<std::string_view> words;
+	tl::vector<std::string_view> words;
 	for (; *at != nullptr; ++at)
 		words.emplace_back(*at);
 
@@ -138,9 +139,9 @@ runtime::builtin_result builtin_zi(runtime::shell_state& state, char** argv) {
 		return failed();
 	}
 	tl::small_string target;
-	switch (directories->pick(words, target)) {
+	switch (directories->pick({words.data(), words.size()}, target)) {
 	case runtime::directory_console::pick_outcome::picked:
-		return change_to(state, std::move(target));
+		return change_to(state, target);
 	case runtime::directory_console::pick_outcome::cancelled:
 		// Silent, as zoxide's `zi` is when fzf is left without a pick.
 		return failed();

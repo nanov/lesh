@@ -36,9 +36,9 @@
 
 #include "leshnici/coreutils/flavor.h"
 #include "runtime/builtins.h"
+#include "leshtl/small_string.h"
 #include "runtime/shell_state.h"
 
-#include <string>
 
 namespace lesh::leshnici::coreutils {
 
@@ -65,7 +65,7 @@ struct ls_flavor_probe {
 	bool ok = false;
 	bool no_group = false;
 	bool color_auto = false;
-	std::string usage;
+	tl::small_string usage;
 };
 
 template <g_flavor F>

@@ -29,8 +29,9 @@
 // No Lua header here: `lua_State` is forward-declared, so nothing above
 // `lesh_lua` compiles against LuaJIT.
 
+#include "leshtl/small_string.h"
+
 #include <cstdint>
-#include <string>
 #include <string_view>
 
 struct lua_State;
@@ -54,12 +55,12 @@ struct counters {
 // The entry a key is cached under: the key percent-encoded into one file name.
 // Empty when `cache_dir` is empty or the name would be too long for a directory
 // entry, which reads as "uncached".
-[[nodiscard]] std::string entry_path(std::string_view cache_dir, std::string_view key);
+[[nodiscard]] tl::small_string entry_path(std::string_view cache_dir, std::string_view key);
 
 // Loads the file at `path` as a chunk and pushes it. Returns 0, or LuaJIT's
 // load status with the message pushed instead (a syntax error, an unreadable
 // file). `chunkname` is what diagnostics call it, without the leading `@`.
-[[nodiscard]] int load_file(lua_State* L, const std::string& path,
+[[nodiscard]] int load_file(lua_State* L, const tl::small_string& path,
                             std::string_view cache_dir, std::string_view chunkname);
 
 // `require`'s half. Searches `<module_root>/<name>.lua`, then
@@ -67,6 +68,6 @@ struct counters {
 // through the cache. Returns 0 with the chunk pushed and `resolved` set; -1 with
 // nothing pushed when no file matched; or a load status with a message pushed.
 [[nodiscard]] int load_module(lua_State* L, std::string_view module_root, std::string_view name,
-                              std::string_view cache_dir, std::string& resolved);
+                              std::string_view cache_dir, tl::small_string& resolved);
 
 } // namespace lesh::lua::cache

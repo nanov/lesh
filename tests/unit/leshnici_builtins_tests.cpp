@@ -3,6 +3,7 @@
 #include "leshnici/coreutils/builtins.h"
 #include "leshnici/coreutils/filevercmp.h"
 #include "leshnici/coreutils/quoting.h"
+#include "leshtl_print.h"
 #include "runtime/builtins.h"
 #include "runtime/cooperation.h"
 #include "runtime/executor.h"
@@ -2612,10 +2613,10 @@ TEST(LeshniciUtilitiesQuoting, BothFlavoursDefaultsAreCompiledIntoThisBinary) {
 }
 
 TEST(LeshniciUtilitiesQuoting, EveryStyleRendersTheBytesCoreutilsRenders) {
-	std::string out;
+	lesh::tl::small_string out;
 	const auto quoted = [&out](std::string_view name, quote_style style,
 	                           std::string_view force = {}) {
-		return quote_name(name, style, force, out) ? out : std::string{name};
+		return quote_name(name, style, force, out) ? std::string{out.view()} : std::string{name};
 	};
 
 	// literal never rewrites, which is what keeps a plain `ls` allocation-free.
