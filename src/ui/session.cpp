@@ -461,7 +461,14 @@ struct prompt_facts {
 // And the wall clock, which IS what the `time` module shows. `localtime_r`
 // rather than `localtime`: the tick path calls this too, and the non-`_r` form
 // hands back a pointer into storage the next caller would reuse.
-void fill_wall_clock(prompt_facts& into) noexcept {
+//
+// ONLY WHEN SOMETHING SHOWS IT (#356). The first `localtime_r` in a process
+// loads the time zone, ~0.23 ms of the first prompt, and `time` is the one
+// module that reads these three fields - so a prompt without it never asks, and
+// the zone loads the first time a prompt with a clock is drawn.
+void fill_wall_clock(prompt_facts& into, const ui::prompt::engine& engine) noexcept {
+	if (!engine.places(&ui::prompt::kModuleTime))
+		return;
 	const std::time_t now = std::time(nullptr);
 	std::tm parts{};
 	if (::localtime_r(&now, &parts) == nullptr)
@@ -1072,7 +1079,7 @@ void session::fill_prompt_facts() {
 	_prompt_facts.jobs = 0;
 
 	_prompt_facts.tick = tick_now();
-	fill_wall_clock(_prompt_facts);
+	fill_wall_clock(_prompt_facts, _prompt_engine);
 
 	// LEGAL HERE AND NOWHERE ELSE. `lookup` reads `shell_state`, so the door is
 	// open only on the shell's own path out of a command; the tick path shuts it
@@ -1591,7 +1598,7 @@ std::int32_t session::prompt_tick(lesh_editor*, const lesh_invocation*, void* se
 	// is derived from a CLOCK and from nothing the shell owns, which is what makes
 	// the write legal from this side: no `shell_state`, no executor, no variable.
 	me._prompt_facts.tick = tick_now();
-	fill_wall_clock(me._prompt_facts);
+	fill_wall_clock(me._prompt_facts, me._prompt_engine);
 
 	ui::prompt::state facts = me._prompt_facts.view();
 
