@@ -1501,6 +1501,14 @@ private:
 
 	std::unordered_map<std::string, variable, lesh::transparent_string_hash, std::equal_to<>> _vars;
 	std::string _ifs_default = " \t\n";
+	// IFS's entry in _vars, or null for "not looked up yet" (#327). See ifs();
+	// erase_variable is the one way an entry leaves _vars, and it clears this.
+	mutable const variable* _ifs_entry = nullptr;
+	template <class Iterator>
+	void erase_variable(Iterator it) {
+		_ifs_entry = nullptr;
+		_vars.erase(it);
+	}
 	// `~user` lookups, cached. getpwnam returns a pointer into storage the NEXT
 	// call may reuse, and the expander is handed a string_view that has to outlive
 	// the call, so the answer is copied. Cached because a word can hold several
@@ -1564,6 +1572,9 @@ private:
 	[[nodiscard]] static bool refuse_history_value(std::string_view name,
 	                                               std::string_view value);
 	void note_history_setting(std::string_view name, const std::string_view* value) noexcept;
+	// Every hook of an assignment, for a name has_write_hook accepts. False when
+	// the value is refused.
+	[[nodiscard]] bool run_write_hooks(std::string_view name, std::string_view value);
 	options _options;
 	bool _interactive = false;
 	// Non-owning; see set_tty_fd. -1 in every non-interactive shell and in every

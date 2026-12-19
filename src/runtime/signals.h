@@ -253,6 +253,14 @@ private:
 // internal linkage in the .cpp would be cleaner, but a signal handler cannot
 // reach a member, so this is the one place a global is the right answer.
 extern volatile sig_atomic_t g_pending[kMaxSignal];
+// NON-ZERO WHEN SOME SLOT OF g_pending MAY BE SET (#327), so the check after
+// every command is one load instead of a scan of kMaxSignal slots. Written by
+// the handler after the slot, and cleared by take_pending before its scan, so a
+// delivery during a drain is never lost. It may be set with every slot clear - a
+// writer that clears one slot directly (run_extension's SIGPIPE) leaves it -
+// and the next take_pending then answers false and clears it. It is never clear
+// while a slot is set, except for the instant inside take_pending.
+extern volatile sig_atomic_t g_any_pending;
 
 // SIGPIPE WHEN ITS RULE IS THE DEFAULT ACTION (#233). The shell does not hold
 // SIG_DFL for it but a handler that BEHAVES as SIG_DFL - it ends the process the
