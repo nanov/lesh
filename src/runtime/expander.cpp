@@ -550,11 +550,15 @@ void expander::append(std::string_view bytes) noexcept {
 // non-white-space slot ends the run, so a second one starts a new separator.
 // White space at the very start of the word is not a separator at all, which is
 // why the two cases below differ.
+template <bool Literal>
 void expander::append_split(std::string_view bytes,
                             arena_array<std::string_view>& out) noexcept {
 	const std::string_view ifs = _params.ifs();
 	for (const char c : bytes) {
 		if (!is_ifs(c, ifs)) {
+			if constexpr (Literal)
+				if (_pattern != nullptr && is_pattern_syntax(c))
+					escape_in_pattern();
 			push_byte(c);
 			continue;
 		}
@@ -588,17 +592,26 @@ void expander::append_split(std::string_view bytes,
 	}
 }
 
-// What zsh does with an unquoted expansion's value (#336): shwordsplit splits
-// it - a command substitution always splits, so its caller passes `split`.
-// Glob-eligible either way.
-void expander::append_unquoted(std::string_view value, expand_context,
-                               bool split, arena_array<std::string_view>& out) noexcept {
-	if (has_pattern_characters(value))
-		_field_globbable = true;
+// What zsh does with an unquoted expansion's value (#336, #337), as two
+// options: shwordsplit splits it - a command substitution always splits, so
+// its caller passes `split` - and globsubst makes its bytes a pattern. Without
+// globsubst a metacharacter in it is DATA to a glob the rest of the word may
+// still be: `q='*'; echo f$q*` matches names that begin `f*`.
+void expander::append_unquoted(std::string_view value, expand_context ctx, bool split,
+                               arena_array<std::string_view>& out) noexcept {
+	if (_options.on(zsh_opt::opt::globsubst)) {
+		if (has_pattern_characters(value))
+			_field_globbable = true;
+		if (split)
+			append_split(value, out);
+		else if (!value.empty())
+			append(value);
+		return;
+	}
 	if (split)
-		append_split(value, out);
+		append_split<true>(value, out);
 	else if (!value.empty())
-		append(value);
+		append_quoted(value, ctx);
 }
 
 // Bytes a pattern matcher must read as DATA. Escaping rather than removing the
@@ -1611,6 +1624,7 @@ void expander::each_argument(expand_context ctx, arena_array<std::string_view>& 
 		                        .fields = false,
 		                        .double_quoted = false,
 		                        .pattern = true,
+		                        .literal_values = !_options.on(zsh_opt::opt::globsubst),
 		                        .mode = lex_mode::word_interior});
 	_saw_empty_at = outer_empty_at;
 	_saw_other_content = outer_other;
@@ -1656,6 +1670,7 @@ void expander::each_argument(expand_context ctx, arena_array<std::string_view>& 
 		                                          .fields = false,
 		                                          .double_quoted = false,
 		                                          .pattern = true,
+		                                          .literal_values = !_options.on(zsh_opt::opt::globsubst),
 		                                          .mode = lex_mode::word_interior});
 	expand_context word = brace_ctx(ctx);
 	word.pattern = false;
@@ -2235,6 +2250,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							                           .fields = false,
 							                           .double_quoted = false,
 							                           .pattern = true,
+							                           .literal_values = !_options.on(zsh_opt::opt::globsubst),
 							                           .mode = lex_mode::word_interior});
 						std::string_view result = value;
 						const bool prefix = p.op == param_op::trim_prefix_short ||
@@ -2414,8 +2430,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							// to become the matching filename. Missing here while the same
 							// rule was applied to a variable's value two branches up.
 							//
-							// Split whatever shwordsplit says: zsh splits a command
-							// substitution in every emulation (#336).
+							// Under globsubst only, and split whatever shwordsplit says:
+							// zsh splits a command substitution in every emulation (#336).
 							append_unquoted(result, ctx, /*split=*/true, out);
 						} else {
 							append_value(result, ctx);
@@ -2635,10 +2651,10 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 	// so a role test that lumped every non-ordinary role into one-value would
 	// silently stop splitting command names the day the role was recorded (#103).
 	// `[[`'s three roles are one value each too (#320): its operands are a
-	// case subject's, the right side of `==` a case pattern's - except that
-	// without globsubst an expansion's value is text, as zsh reads it - and
-	// the right side of `=~` is text whose QUOTED bytes are literal under
-	// rematchquoteliteral, as bash reads it (ADR-0017, ADR-0018).
+	// case subject's, the right side of `==` a case pattern's - in both of
+	// which an expansion's value is text without globsubst, as zsh reads it
+	// (#320, #337) - and the right side of `=~` is text whose QUOTED bytes are
+	// literal under rematchquoteliteral, as bash reads it (ADR-0017, ADR-0018).
 	const bool cond_pattern = role == syntax::word_role::cond_pattern;
 	const bool one_value = role == syntax::word_role::pattern ||
 	                       role == syntax::word_role::case_subject ||
@@ -2648,8 +2664,8 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 	const expand_context ctx = one_value
 		? expand_context{.split = false, .fields = false,
 		                 .pattern = role == syntax::word_role::pattern || cond_pattern,
-		                 .literal_values =
-		                     cond_pattern && !_options.on(zsh_opt::opt::globsubst),
+		                 .literal_values = (role == syntax::word_role::pattern || cond_pattern) &&
+		                                   !_options.on(zsh_opt::opt::globsubst),
 		                 .regex = role == syntax::word_role::cond_regex &&
 		                          _options.on(zsh_opt::opt::rematchquoteliteral)}
 		: expand_context{};
@@ -2728,15 +2744,19 @@ bool expander::expand_bare_variable(std::string_view text, bool one_value,
 	const bool found = _params.lookup_value(name, v);
 	if (v.is_array || (!found && _unset_is_error))
 		return false;
-	// Unquoted in a field list, the value is split under shwordsplit (#336) and
-	// globbed: one that holds none of the bytes those steps act on is one field,
-	// or none when empty.
+	// Unquoted in a field list, the value is split under shwordsplit and globbed
+	// under globsubst (#336, #337): one that holds none of the bytes those steps
+	// act on is one field, or none when empty. With both off, as in the lesh
+	// and zsh presets, every value is, and nothing is scanned.
 	if (!quoted && !one_value) {
-		const std::string_view ifs =
-			_options.on(zsh_opt::opt::shwordsplit) ? _params.ifs() : std::string_view{};
-		for (const char c : v.scalar)
-			if (c == '*' || c == '?' || c == '[' || is_ifs(c, ifs))
-				return false;
+		const bool split = _options.on(zsh_opt::opt::shwordsplit);
+		const bool glob = _glob_enabled && _options.on(zsh_opt::opt::globsubst);
+		if (split || glob) {
+			const std::string_view ifs = split ? _params.ifs() : std::string_view{};
+			for (const char c : v.scalar)
+				if ((glob && (c == '*' || c == '?' || c == '[')) || is_ifs(c, ifs))
+					return false;
+		}
 		if (found && !v.scalar.empty())
 			out.push(own_field(v.scalar));
 		return true;

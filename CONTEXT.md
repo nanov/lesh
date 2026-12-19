@@ -200,7 +200,10 @@ joined value once, as zsh does; bash trims each parameter and then joins (#244).
 _Avoid_: subshell, which names an execution environment, not this.
 
 **Pathname expansion** _[floor]_:
-Replacing a word containing `*`, `?`, or `[...]` with matching pathnames.
+Replacing a word containing `*`, `?`, or `[...]` with matching pathnames. A
+metacharacter that came out of an expansion is live only under `globsubst`;
+without it (the lesh and zsh presets) it is data, to the glob and to a `case`,
+`[[`, trim or replacement pattern alike (#337).
 _Avoid_: globbing in prose, though "glob pattern" is fine for the pattern itself.
 
 **Brace expansion** _[curated]_:

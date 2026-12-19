@@ -277,6 +277,21 @@ TEST_F(ExpanderTest, WithoutShwordsplitAnUnquotedValueIsOneField) {
 	EXPECT_EQ(expand("e $@ $* p$@q"), (v{"e", "a b", "c", "a b", "c", "pa b", "cq"}));
 }
 
+// The lesh preset (#337): without globsubst a value is data to a pattern -
+// a case pattern escapes it, and a trim or replacement matches it literally.
+TEST_F(ExpanderTest, WithoutGlobsubstAValueIsNotAPattern) {
+	params.vars["star"] = "x*";
+	params.vars["s"] = "a*b";
+	params.vars["p"] = "*";
+	using v = std::vector<std::string>;
+	EXPECT_EQ(patterns("case a in $star) ;; esac"), (v{"x\\*"}));
+	EXPECT_EQ(patterns("case a in x*$p) ;; esac"), (v{"x*\\*"}));
+	EXPECT_EQ(expand("e ${s##$p} ${s/$p/X} ${s##*}"), (v{"e", "a*b", "aXb"}));
+	install_sh();
+	EXPECT_EQ(patterns("case a in $star) ;; esac"), (v{"x*"}));
+	EXPECT_EQ(expand("e ${s##$p} ${s/$p/X}"), (v{"e", "X"}));
+}
+
 // terminate_fields is build_argv's mode: every field is a NUL-terminated copy
 // the expander owns, so the argv can be the fields themselves (#326).
 TEST_F(ExpanderTest, TerminatedFieldsAreCStrings) {
