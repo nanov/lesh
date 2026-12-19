@@ -813,12 +813,10 @@ constexpr std::string_view kMigrated[] = {
 	// Whole directories since #350 stage 6a: every file under them is clean.
 	"src/substrate/",
 	"src/syntax/",
+	// The fiber scheduler since #350 stage 6c; its five files that were already
+	// clean on 2026-12-19 were listed here one by one.
+	"src/fiber/",
 	// Clean on 2026-12-19, when stage 1 measured the tree file by file.
-	"src/fiber/minicoro.cpp",
-	"src/fiber/scheduler.cpp",
-	"src/fiber/slot.h",
-	"src/fiber/stack.cpp",
-	"src/fiber/stack.h",
 	"src/leshnici/coreutils/builtins.cpp",
 	"src/leshnici/coreutils/byte_stream.h",
 	"src/leshnici/coreutils/cat.cpp",
