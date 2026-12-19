@@ -27,14 +27,11 @@ x .d88"               z`    ^%    .uef^"
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
 #include <fcntl.h>
-#include <fstream>
-#include <iostream>
 #include <optional>
-#include <string>
 #include <string_view>
 #include <unistd.h>
-#include <vector>
 
 #include "leshnici/leshnici.h"
 #include "lua/locations.h"
@@ -113,13 +110,22 @@ int run_shell(std::string_view source, lesh::tl::buffer_pool& pool,
 // loop hands the descriptor back at each command boundary, so what the shell
 // holds in memory and what the file offset says are two different questions
 // (#67, and see runtime::script_input).
-std::string read_all(std::istream& in) {
-	std::string out;
-	std::string line;
-	while (std::getline(in, line)) {
-		out += line;
-		out += '\n';
+//
+// read(2) to end of file, not an istream (#357): the same bytes, and a final
+// line without its newline gets one, as reading it line by line gave it.
+lesh::tl::string read_all(int fd) {
+	lesh::tl::string out;
+	char chunk[16384];
+	for (;;) {
+		const ssize_t got = ::read(fd, chunk, sizeof chunk);
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got <= 0)
+			break;
+		out.append(chunk, static_cast<size_t>(got));
 	}
+	if (!out.empty() && out.back() != '\n')
+		out.push_back('\n');
 	return out;
 }
 
@@ -212,11 +218,11 @@ int run_interactive(lesh::runtime::shell_state& state, lesh::tl::buffer_pool& po
 	// WHICH rc, decided here; WHEN it runs is the session's (#101 decision 3).
 	// `$ENV` wins when it is set, per POSIX for an interactive shell; otherwise
 	// `~/.leshrc`, one file, no search. init.lua is looked up beside it, below.
-	std::string rc;
+	lesh::tl::string rc;
 	if (const char* env = std::getenv("ENV"); env != nullptr && env[0] != '\0') {
-		rc = env;
+		rc.assign(env);
 	} else if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
-		rc = std::string{home} + "/.leshrc";
+		rc = lesh::tl::concat(home, "/.leshrc");
 	}
 	// THE SAVED TTY (#158 decision 6, #159). One dup of the terminal, taken here
 	// because here is where the shell becomes the kind that manages one, and lent
@@ -299,9 +305,6 @@ int main(int argc, char **argv) {
 	const char* const term_on_entry = std::getenv("TERM");
 	setenv("TERM", "xterm-256color", 1);
 
-	// Flush after every std::cout / std::cerr
-	std::cout << std::unitbuf;
-	std::cerr << std::unitbuf;
 
 	// BEFORE the state, so it outlives it: the state holds the trees a function
 	// body is a node in, and those nodes are allocated here (#106).
@@ -379,16 +382,15 @@ int main(int argc, char **argv) {
 		// `-c` does not echo under `set -v`; see run_shell.
 		return run_shell(command_string, pool, state, false);
 	if (script_path) {
-		std::ifstream script{script_path};
-		if (!script) {
+		const int script = ::open(script_path, O_RDONLY | O_CLOEXEC);
+		if (script < 0) {
 			std::fprintf(stderr, "lesh: %s: cannot open\n", script_path);
 			return 127;
 		}
-		const std::string source = read_all(script);
-		// Closed before the first command runs: the stream's descriptor is not
-		// close-on-exec, so held open it reached every command the script ran
-		// as an fd 3 the user never opened (#302).
-		script.close();
+		const lesh::tl::string source = read_all(script);
+		// Closed before the first command runs: held open, it reached every
+		// command the script ran as an fd 3 the user never opened (#302).
+		::close(script);
 		return run_shell(source, pool, state);
 	}
 	// `-i` with input that is not a terminal is an ordinary POSIX invocation:
@@ -403,7 +405,7 @@ int main(int argc, char **argv) {
 		// begins, and read_all drains the descriptor to EOF on the next line.
 		// A pipe or a terminal leaves it inert and nothing below changes (#67).
 		lesh::runtime::script_input input{STDIN_FILENO};
-		const std::string source = read_all(std::cin);
+		const lesh::tl::string source = read_all(STDIN_FILENO);
 		return run_shell(source, pool, state, true, &input);
 	}
 	return run_interactive(state, pool, term_on_entry);

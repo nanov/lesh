@@ -124,19 +124,23 @@ void write_line(const sink& to, const char* bytes, size_t length) noexcept {
 // success; anything else is left for `open` to report, since a directory that
 // cannot be made and a file that cannot be opened are the same failure to the
 // caller.
-bool make_parent_directories(const std::string& path) noexcept {
-	for (size_t at = 1; at < path.size(); ++at) {
+// `path` is a copy the walk cuts at each separator and mends again.
+bool make_parent_directories(char* path, size_t size) noexcept {
+	for (size_t at = 1; at < size; ++at) {
 		if (path[at] != '/')
 			continue;
-		const std::string prefix = path.substr(0, at);
-		if (::mkdir(prefix.c_str(), 0700) != 0 && errno != EEXIST)
+		path[at] = '\0';
+		const bool made = ::mkdir(path, 0700) == 0 || errno == EEXIST;
+		path[at] = '/';
+		if (!made)
 			return false;
 	}
 	return true;
 }
 
-bool open_file_sink(sink& into, const std::string& path) noexcept {
-	if (!make_parent_directories(path))
+bool open_file_sink(sink& into, const tl::string& given) noexcept {
+	tl::string path{given};
+	if (!make_parent_directories(path.data(), path.size()))
 		return false;
 	const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
 	if (fd < 0)
@@ -172,11 +176,11 @@ uint64_t bits_for(level ceiling, category in) noexcept {
 // spec's own fallback, spelled out because neither variable is guaranteed set
 // and a logger that silently writes nowhere is worse than one that says it
 // could not.
-std::string default_log_path(const char* xdg_state_home, const char* home) {
+tl::string default_log_path(const char* xdg_state_home, const char* home) {
 	if (xdg_state_home != nullptr && xdg_state_home[0] != '\0')
-		return std::string{xdg_state_home} + "/lesh/log";
+		return tl::concat(xdg_state_home, "/lesh/log");
 	if (home != nullptr && home[0] != '\0')
-		return std::string{home} + "/.local/state/lesh/log";
+		return tl::concat(home, "/.local/state/lesh/log");
 	return {};
 }
 

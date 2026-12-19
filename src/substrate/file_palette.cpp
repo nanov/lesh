@@ -84,7 +84,7 @@ constexpr std::array<std::string_view, kColorKinds> kDefaultColors{{
 // appended to `buf`; false is coreutils' ST_ERROR - a `\` or `^` the grammar
 // cannot finish - after which the whole variable is unusable (see the caller).
 [[nodiscard]] bool funky_string(std::string_view src, std::size_t& i, bool equals_end,
-                                std::string& buf, std::size_t& count) {
+                                tl::string& buf, std::size_t& count) {
 	const std::size_t start = buf.size();
 	for (;;) {
 		const char c = i < src.size() ? src[i] : '\0';
@@ -458,7 +458,7 @@ void resolve_into(palette& p, std::string_view ls_colors, std::string_view lscol
 struct cache {
 	bool have = false;
 	bool set[4] = {};
-	std::string key[4];
+	tl::string key[4];
 	palette pal;
 };
 cache g_cache;

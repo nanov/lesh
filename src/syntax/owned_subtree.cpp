@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <limits>
-#include <vector>
+#include "leshtl/vector.h"
 
 namespace lesh::syntax {
 
@@ -24,12 +24,12 @@ struct extent {
 	tree::capacities sizes;
 	uint32_t first_token = kNone;
 	uint32_t last_token = 0;
-	std::vector<uint32_t> here_docs;  // the source tree's records, by index
+	tl::vector<uint32_t> here_docs;  // the source tree's records, by index
 };
 
 extent measure(const tree& from, node_index root) {
 	extent e;
-	std::vector<node_index> pending{root};
+	tl::vector<node_index> pending{root};
 	while (!pending.empty()) {
 		const node& n = from[pending.back()];
 		pending.pop_back();
@@ -82,7 +82,7 @@ public:
 			uint32_t next_child;
 			size_t mark;  // where this node's copied children begin in _scratch
 		};
-		std::vector<frame> stack{{root, 0, _scratch.size()}};
+		tl::vector<frame> stack{{root, 0, _scratch.size()}};
 		for (;;) {
 			frame& top = stack.back();
 			const node& n = _from[top.at];
@@ -137,12 +137,12 @@ private:
 	tree& _into;
 	uint32_t _token_base;
 	rebase _bytes;
-	std::vector<node_index> _scratch;
+	tl::vector<node_index> _scratch;
 };
 
 } // namespace
 
-owned_subtree::owned_subtree(std::string text, size_t source_length, size_t arena_bytes,
+owned_subtree::owned_subtree(tl::string text, size_t source_length, size_t arena_bytes,
                              const syntax::tree::capacities& sizes)
 	: _text(std::move(text)), _arena(arena_bytes),
 	  _tree(_arena, std::string_view{_text}.substr(0, source_length), sizes) {
@@ -201,7 +201,7 @@ owned_subtree* owned_subtree::copy(const syntax::tree& from, node_index root, co
 	size_t text_bytes = end - start;
 	for (uint32_t i = 0; i < from.region_count(); ++i)
 		text_bytes += from.region_at(i).text.size() + from.region_at(i).name.size();
-	std::string text;
+	tl::string text;
 	text.reserve(text_bytes);
 	text.append(input.substr(start, end - start));
 	for (uint32_t i = 0; i < from.region_count(); ++i)

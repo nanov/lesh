@@ -3871,7 +3871,7 @@ prompt_console::~prompt_console() = default;
 editor_console::~editor_console() = default;
 history_console::~history_console() = default;
 void history_console::for_each_event_newest_first(
-	const std::function<bool(std::string_view)>&) const {}
+	lesh::tl::function_ref<bool(std::string_view)>) const {}
 void history_console::replace_current(std::string_view) {}
 
 // And the visited directories' (#251).

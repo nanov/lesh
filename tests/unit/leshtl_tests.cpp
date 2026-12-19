@@ -681,6 +681,9 @@ std::filesystem::path guard_root() {
 
 constexpr std::string_view kMigrated[] = {
 	"src/leshtl/",
+	// Whole directories since #350 stage 6a: every file under them is clean.
+	"src/substrate/",
+	"src/syntax/",
 	// Clean on 2026-12-19, when stage 1 measured the tree file by file.
 	"src/fiber/minicoro.cpp",
 	"src/fiber/scheduler.cpp",
@@ -732,24 +735,6 @@ constexpr std::string_view kMigrated[] = {
 	"src/runtime/pattern.cpp",
 	"src/runtime/pattern.h",
 	"src/runtime/zsh_options.h",
-	"src/substrate/abi_status.h",
-	"src/substrate/args.cpp",
-	"src/substrate/args.h",
-	"src/substrate/assert.h",
-	"src/substrate/char_utils.h",
-	"src/substrate/collate.h",
-	"src/substrate/file_watch.cpp",
-	"src/substrate/fork_guard.h",
-	"src/substrate/grapheme.h",
-	"src/substrate/measure.h",
-	"src/substrate/numeric.h",
-	"src/substrate/unicode_tables.h",
-	"src/syntax/ast.h",
-	"src/syntax/lexer.cpp",
-	"src/syntax/lexer.h",
-	"src/syntax/parser.h",
-	"src/syntax/source_map.h",
-	"src/syntax/token.h",
 	// Clean on 2026-12-19, #350 stage 5: the history store and the files under it.
 	"src/ui/history/blob.cpp",
 	"src/ui/history/blob.h",
@@ -787,6 +772,13 @@ constexpr std::string_view kMigrated[] = {
 	"src/runtime/shell_state.h",
 	"src/runtime/signals.cpp",
 	"src/runtime/signals.h",
+	"src/main.cpp",
+	"src/runtime/builtins_utility.cpp",
+	"src/runtime/conditional.cpp",
+	"src/runtime/history_store.cpp",
+	"src/runtime/history_store.h",
+	"src/runtime/invocation.h",
+	"src/runtime/regex_cache.h",
 };
 
 // The one file that may call the C library's allocator by name.

@@ -9,7 +9,6 @@
 #include "syntax/owned_subtree.h"
 #include "syntax/parser.h"
 #include "syntax/source_map.h"
-#include "substrate/traits.h"
 #include "leshtl/argument_stack.h"
 #include "leshtl/name_table.h"
 #include "leshtl/small_string.h"

@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <locale.h>
 #include <regex.h>
-#include <string>
+#include "leshtl/small_string.h"
 #include <string_view>
 
 namespace lesh::runtime {
@@ -37,7 +37,7 @@ public:
 
 private:
 	struct entry {
-		std::string pattern;
+		lesh::tl::small_string pattern;
 		int flags = 0;
 		::locale_t locale = nullptr;
 		uint64_t used = 0;

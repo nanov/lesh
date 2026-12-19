@@ -228,7 +228,7 @@ public:
 	// The walk Up reads, so `fc`'s numbering is the order a user sees. The `fc`
 	// line itself is pending while it runs, and pending items are not walked.
 	void for_each_event_newest_first(
-		const std::function<bool(std::string_view)>& fn) const override {
+		tl::function_ref<bool(std::string_view)> fn) const override {
 		_history->for_each_newest_first(fn);
 	}
 

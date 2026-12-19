@@ -5,7 +5,7 @@
 #include "substrate/char_utils.h"
 
 #include <utility>
-#include <vector>
+#include "leshtl/vector.h"
 
 namespace lesh::syntax {
 
@@ -2345,8 +2345,8 @@ private:
 	lexer _lexer;
 	tree _tree;
 	tl::arena_array<node_index> _scratch;
-	std::vector<pending_here_doc> _pending_here_docs;
-	std::vector<alias_frame> _alias_stack;
+	tl::vector<pending_here_doc> _pending_here_docs;
+	tl::vector<alias_frame> _alias_stack;
 	const alias_source* _aliases = nullptr;
 	// The table had a global alias when this parse began (#347): only then is
 	// every word drawn looked up as one. See substitute_global.

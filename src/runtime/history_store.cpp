@@ -1,12 +1,13 @@
 #include "runtime/history_store.h"
 
+
 #include <cerrno>
 #include <cstdlib>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
-#include <vector>
+#include "leshtl/vector.h"
 
 namespace lesh::runtime {
 
@@ -19,7 +20,7 @@ namespace {
 // marks the entry's end. The backslash must be escaped FIRST, or a literal
 // backslash immediately before a literal `n` in the original text would
 // decode back as a newline nobody typed.
-void encode_entry(std::string_view entry, std::string& out) {
+void encode_entry(std::string_view entry, tl::string& out) {
 	out.clear();
 	out.reserve(entry.size() + 1);
 	for (const char c : entry) {
@@ -85,7 +86,7 @@ bool history_store::append(std::string_view entry) {
 	return written == static_cast<ssize_t>(_scratch.size());
 }
 
-void history_store::for_each_newest_first(const std::function<void(std::string_view)>& fn) const {
+void history_store::for_each_newest_first(tl::function_ref<void(std::string_view)> fn) const {
 	const int fd = ::open(_path.c_str(), O_RDONLY);
 	if (fd == -1)
 		return; // Missing (or unreadable) file: zero entries, not an error.
@@ -96,7 +97,8 @@ void history_store::for_each_newest_first(const std::function<void(std::string_v
 		return;
 	}
 
-	std::string content(static_cast<size_t>(st.st_size), '\0');
+	tl::string content;
+	content.resize(static_cast<size_t>(st.st_size));
 	size_t total_read = 0;
 	while (total_read < content.size()) {
 		const ssize_t n = ::read(fd, content.data() + total_read, content.size() - total_read);
@@ -119,7 +121,7 @@ void history_store::for_each_newest_first(const std::function<void(std::string_v
 	// segment with no terminator (a write cut off mid-entry, e.g. by a
 	// crash) is still collected, as the newest, malformed entry - dropped
 	// data would be a worse answer than a best-effort decode.
-	std::vector<std::pair<size_t, size_t>> lines;
+	tl::vector<std::pair<size_t, size_t>> lines;
 	size_t start = 0;
 	for (size_t i = 0; i < content.size(); ++i) {
 		if (content[i] == '\n') {
@@ -133,16 +135,16 @@ void history_store::for_each_newest_first(const std::function<void(std::string_v
 	// "Newest first" falls straight out of "append-only": the last line
 	// written is the last line in the file, so walking the spans back to
 	// front is the whole algorithm.
-	for (auto it = lines.rbegin(); it != lines.rend(); ++it)
-		fn(decode_entry(content.data() + it->first, it->second - it->first));
+	for (size_t k = lines.size(); k-- > 0;)
+		fn(decode_entry(content.data() + lines[k].first, lines[k].second - lines[k].first));
 }
 
-std::optional<std::string> history_store::default_path() {
+std::optional<tl::string> history_store::default_path() {
 	const char* home = std::getenv("HOME");
 	if (home == nullptr || home[0] == '\0')
 		return std::nullopt;
 
-	std::string path{home};
+	tl::string path{std::string_view{home}};
 	if (path.back() != '/')
 		path += '/';
 	path += ".lesh_history";

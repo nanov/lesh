@@ -210,7 +210,7 @@ int tree_walking_executor::condition_unary(const tree& t, const node& self, expa
 			return 1;
 		case cond_op::variable: {
 			// `${NAME+1}`, which knows Arrays, elements and the special parameters.
-			std::string text;
+			tl::string text;
 			text.reserve(operand.size() + 5);
 			text.append("${").append(operand).append("+1}");
 			const std::string_view value = ex.expand_value(text, value_context::assignment);

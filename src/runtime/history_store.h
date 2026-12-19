@@ -1,8 +1,9 @@
 #pragma once
 
-#include <functional>
+#include "leshtl/function_ref.h"
+#include "leshtl/string.h"
+
 #include <optional>
-#include <string>
 #include <string_view>
 
 namespace lesh::runtime {
@@ -40,14 +41,14 @@ namespace lesh::runtime {
 // malformed (hand-edited, truncated, or foreign) line decodes to.
 //
 // ADR-0007: this class holds no file descriptor and no arena allocation
-// across calls - only `std::string` members, which free themselves on
+// across calls - only `tl::string` members, which free themselves on
 // destruction - so the leak gate's expected count of this store is zero
 // without any explicit cleanup.
 class history_store {
 public:
 	// Does not touch the filesystem: opening (and creating, if necessary)
 	// happens per call, in `append()` and `for_each_newest_first()`.
-	explicit history_store(std::string path) : _path{std::move(path)} {}
+	explicit history_store(std::string_view path) : _path{path} {}
 
 	history_store(const history_store&) = delete;
 	history_store& operator=(const history_store&) = delete;
@@ -63,19 +64,19 @@ public:
 	// fresh on every call - a concurrent sibling shell's append becomes
 	// visible on the NEXT call, never mid-walk. A missing file iterates zero
 	// entries, not an error.
-	void for_each_newest_first(const std::function<void(std::string_view)>& fn) const;
+	void for_each_newest_first(lesh::tl::function_ref<void(std::string_view)> fn) const;
 
 	// The v1 default location: `~/.lesh_history`. Returns `nullopt` when
 	// `$HOME` is unset or empty - exactly the condition under which
 	// `~/.leshrc` also cannot be located.
-	[[nodiscard]] static std::optional<std::string> default_path();
+	[[nodiscard]] static std::optional<lesh::tl::string> default_path();
 
 private:
-	std::string _path;
+	lesh::tl::string _path;
 	// Reused across `append()` calls so a steady stream of appends - one per
 	// accepted command line - settles into zero further heap allocation
 	// rather than allocating an encode buffer fresh each time.
-	std::string _scratch;
+	lesh::tl::string _scratch;
 };
 
 } // namespace lesh::runtime

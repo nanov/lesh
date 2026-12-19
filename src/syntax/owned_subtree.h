@@ -7,7 +7,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <string>
+#include "leshtl/string.h"
 
 namespace lesh::syntax {
 
@@ -81,12 +81,12 @@ public:
 	[[nodiscard]] bool shared() const noexcept { return _refs > 1; }
 
 private:
-	owned_subtree(std::string text, size_t source_length, size_t arena_bytes,
+	owned_subtree(tl::string text, size_t source_length, size_t arena_bytes,
 	              const syntax::tree::capacities& sizes);
 
 	// Declared in this order so they are destroyed in the reverse: the tree's
 	// arrays live in the arena, and its views point into the text.
-	std::string _text;
+	tl::string _text;
 	tl::buffer_pool _arena;
 	syntax::tree _tree;
 	node_index _root = no_node;

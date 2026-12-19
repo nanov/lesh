@@ -1,7 +1,7 @@
 #include "substrate/collate.h"
 
 #include <cstdlib>
-#include <string>
+#include "leshtl/small_string.h"
 
 namespace lesh::collate {
 
@@ -27,7 +27,7 @@ inline constexpr std::size_t kKeyCount = sizeof kKeys / sizeof kKeys[0];
 // built on the first `ls` rather than on every process that links the substrate.
 struct cache {
 	::locale_t resolved = nullptr;
-	std::string key[kKeyCount];
+	lesh::tl::small_string key[kKeyCount];
 	bool filled = false;
 };
 

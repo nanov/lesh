@@ -53,7 +53,7 @@
 // descriptor is the caller's and is never closed here.
 
 #include <cstdint>
-#include <vector>
+#include "leshtl/vector.h"
 
 namespace lesh {
 
@@ -136,7 +136,7 @@ private:
 	// macOS only: the directories `add_directory` opened, held because closing
 	// one deletes its registration. Always empty on Linux, where a watch is a
 	// small integer inside the inotify instance and owns no descriptor.
-	std::vector<int> _held;
+	lesh::tl::vector<int> _held;
 };
 
 } // namespace lesh

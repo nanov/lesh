@@ -31,12 +31,13 @@
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
-#include <string>
+#include "leshtl/nul_terminated.h"
+#include "leshtl/string.h"
 #include <string_view>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <vector>
+#include "leshtl/vector.h"
 
 namespace lesh::runtime {
 
@@ -82,9 +83,9 @@ mode_t current_mask() noexcept {
 
 // `u=rwx,g=rx,o=rx`: the PERMISSIONS the mask leaves, which is what POSIX's
 // `-S` writes and what every shell here prints.
-std::string symbolic_mask(mode_t mask) {
+tl::string symbolic_mask(mode_t mask) {
 	const mode_t allowed = ~mask & 0777;
-	std::string out;
+	tl::string out;
 	const char who[] = {'u', 'g', 'o'};
 	for (int i = 0; i < 3; ++i) {
 		if (i != 0)
@@ -350,7 +351,7 @@ builtin_result ulimit(shell_state&, char** argv) {
 	bool hard = false;
 	bool soft = false;
 	bool all = false;
-	std::vector<const limit_row*> chosen;
+	tl::vector<const limit_row*> chosen;
 	std::size_t i = 1;
 	for (; argv[i] != nullptr; ++i) {
 		const std::string_view word{argv[i]};
@@ -550,7 +551,7 @@ builtin_result type(shell_state& state, char** argv) {
 		}
 		if (!found || o.all) {
 			if (name.find('/') != std::string_view::npos) {
-				const std::string given{name};
+				const tl::nul_terminated given{name};
 				if (is_executable_file(given.c_str())) {
 					found = true;
 					say_file(o, name, given.c_str(), false);
@@ -768,7 +769,7 @@ public:
 	}
 
 	// Events `low`..`high` (1-based, inclusive), oldest first.
-	void range(std::size_t low, std::size_t high, std::vector<std::string>& out) const {
+	void range(std::size_t low, std::size_t high, tl::vector<tl::string>& out) const {
 		out.clear();
 		if (_console == nullptr || low == 0 || low > high)
 			return;
@@ -813,15 +814,20 @@ std::size_t resolve_event(const fc_history& history, std::string_view operand) {
 
 // `fc -s [old=new] [command]`'s substitution: the FIRST occurrence, POSIX's
 // rule and zsh's. bash replaces every occurrence.
-std::string substitute(std::string_view text, std::string_view old_new) {
+tl::string substitute(std::string_view text, std::string_view old_new) {
 	const std::size_t eq = old_new.find('=');
 	const std::string_view from = old_new.substr(0, eq);
 	const std::string_view to = old_new.substr(eq + 1);
-	std::string out{text};
-	if (from.empty())
+	tl::string out;
+	const std::size_t at = from.empty() ? std::string_view::npos : text.find(from);
+	if (at == std::string_view::npos) {
+		out.assign(text);
 		return out;
-	if (const std::size_t at = out.find(from); at != std::string::npos)
-		out.replace(at, from.size(), to);
+	}
+	out.reserve(text.size() - from.size() + to.size());
+	out.append(text.substr(0, at));
+	out.append(to);
+	out.append(text.substr(at + from.size()));
 	return out;
 }
 
@@ -851,7 +857,7 @@ std::string_view editor_of(const shell_state& state, std::string_view given) {
 	return "vi";
 }
 
-void append_single_quoted(std::string& out, std::string_view text) {
+void append_single_quoted(tl::string& out, std::string_view text) {
 	out += '\'';
 	for (const char c : text) {
 		if (c == '\'')
@@ -937,9 +943,9 @@ int run_fc(shell_state& state, char** argv, source_runner run, void* self) {
 			report("fc: no command found");
 			return 1;
 		}
-		std::vector<std::string> found;
+		tl::vector<tl::string> found;
 		history.range(event, event, found);
-		const std::string command =
+		const tl::string command =
 			old_new.empty() ? std::move(found.front()) : substitute(found.front(), old_new);
 		return rerun(state, command, run, self);
 	}
@@ -973,7 +979,7 @@ int run_fc(shell_state& state, char** argv, source_runner run, void* self) {
 		std::swap(first, last);
 		reverse = !reverse;
 	}
-	std::vector<std::string> events;
+	tl::vector<tl::string> events;
 	history.range(first, last, events);
 
 	if (list) {
@@ -989,7 +995,7 @@ int run_fc(shell_state& state, char** argv, source_runner run, void* self) {
 	// Edit: the range into a temporary file, the editor on it, and what it left
 	// run as one script.
 	const char* tmpdir = std::getenv("TMPDIR");
-	std::string file{tmpdir != nullptr && *tmpdir != '\0' ? tmpdir : "/tmp"};
+	tl::string file{std::string_view{tmpdir != nullptr && *tmpdir != '\0' ? tmpdir : "/tmp"}};
 	if (file.back() != '/')
 		file += '/';
 	file += "lesh-fc.XXXXXX";
@@ -998,7 +1004,7 @@ int run_fc(shell_state& state, char** argv, source_runner run, void* self) {
 		report("fc: cannot create a temporary file: %s", std::strerror(errno));
 		return 1;
 	}
-	std::string text;
+	tl::string text;
 	for (std::size_t k = 0; k < events.size(); ++k) {
 		text += events[reverse ? events.size() - 1 - k : k];
 		text += '\n';
@@ -1012,7 +1018,7 @@ int run_fc(shell_state& state, char** argv, source_runner run, void* self) {
 		return 1;
 	}
 
-	std::string command{editor_of(state, editor)};
+	tl::string command{editor_of(state, editor)};
 	command += ' ';
 	append_single_quoted(command, file);
 	const int edited = run(self, command);
@@ -1021,7 +1027,7 @@ int run_fc(shell_state& state, char** argv, source_runner run, void* self) {
 		::unlink(file.c_str());
 		return edited;
 	}
-	std::string result;
+	tl::string result;
 	if (std::FILE* in = std::fopen(file.c_str(), "r")) {
 		char chunk[4096];
 		std::size_t got = 0;
@@ -1030,7 +1036,7 @@ int run_fc(shell_state& state, char** argv, source_runner run, void* self) {
 		std::fclose(in);
 	}
 	::unlink(file.c_str());
-	if (result.find_first_not_of(" \t\n") == std::string::npos)
+	if (result.view().find_first_not_of(" \t\n") == std::string_view::npos)
 		return 0;
 	return rerun(state, result, run, self);
 }

@@ -1,9 +1,9 @@
 #pragma once
 #include <array>
 #include <cstdint>
-#include <string>
+#include "leshtl/string.h"
 #include <string_view>
-#include <vector>
+#include "leshtl/vector.h"
 
 namespace lesh::file_palette {
 
@@ -139,11 +139,11 @@ enum class source : std::uint8_t {
 // is the only writer, and a private section would just be nine friends.
 struct palette {
 	std::array<std::string_view, kColorKinds> color{};
-	std::vector<color_ext> exts;      // head-first: later definitions win
+	lesh::tl::vector<color_ext> exts;     // head-first: later definitions win
 	bool link_as_target = false;      // `ln=target`, the one sequence that is a WORD
 	bool live = true;                 // false: poisoned LS_COLORS, or gate-refused defaults
 	source from = source::defaults;
-	std::string buf;                  // owns every processed sequence the views point into
+	lesh::tl::string buf;               // owns every processed sequence the views point into
 
 	[[nodiscard]] std::string_view seq(color_kind k) const noexcept {
 		return color[static_cast<std::size_t>(k)];
