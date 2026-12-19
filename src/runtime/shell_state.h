@@ -5,6 +5,7 @@
 #include "runtime/cooperation.h"
 #include "runtime/expander.h"
 #include "runtime/signals.h"
+#include "runtime/zsh_options.h"
 #include "syntax/owned_subtree.h"
 #include "syntax/parser.h"
 #include "syntax/source_map.h"
@@ -275,7 +276,12 @@ public:
 	// stored on the variable: it is where on the undo list the name was hidden,
 	// which only the declaration builtins and their listings ever ask.
 	void enter_function_scope() { _scope_marks.push_back(static_cast<uint32_t>(_shadowed.size())); }
-	void leave_function_scope() noexcept;
+	// Also where zsh's LOCAL_OPTIONS and LOCAL_TRAPS take effect (#286): a call
+	// that changed an option and returns with localoptions on gets the options
+	// it was entered with back, and a trap it set under localtraps is put back.
+	// `restore_options` puts them back whatever localoptions says, which is
+	// what leaving a sticky emulation does.
+	void leave_function_scope(bool restore_options = false) noexcept;
 	// How many function calls deep the shell is, zsh's `locallevel`.
 	[[nodiscard]] uint32_t scope_level() const noexcept {
 		return static_cast<uint32_t>(_scope_marks.size());
@@ -816,25 +822,97 @@ public:
 	// `apply_option_name` on this shell's options, recording `where` (#276).
 	// False for an unknown name, having changed nothing.
 	[[nodiscard]] bool set_option(std::string_view name, bool enable, origin where);
-	[[nodiscard]] options& opts() noexcept { return _options; }
+	// Reading is `opts()`. Writing is `mutable_opts()`, and only that: a write
+	// inside a function is what LOCAL_OPTIONS may have to undo (#286), so the
+	// first one in a call saves what the call was entered with. A read pays
+	// nothing for it.
 	[[nodiscard]] const options& opts() const noexcept { return _options; }
+	[[nodiscard]] options& mutable_opts() noexcept {
+		note_option_write();
+		return _options;
+	}
 
 	// zsh's options lesh does not implement, RECORDED AND INERT (#285
 	// follow-up, owner 2026-12-18): `setopt cbases` is accepted and remembered,
 	// `setopt` lists it, and nothing reads it. `set -o` does not show them. One
-	// bit per row of setopt's table of zsh 5.9's names (builtin_typeset.cpp),
-	// set when the option is NOT at zsh's default, so a new shell is all zeros.
+	// bit per row of zsh_opt::kTable (runtime/zsh_options.h), set when the
+	// option is NOT at zsh's default, so a new shell is all zeros.
 	static constexpr size_t kRecordedOptionWords = 3;
 	[[nodiscard]] bool recorded_option_flipped(size_t row) const noexcept {
 		return (_recorded_options[row / 64] >> (row % 64) & 1U) != 0;
 	}
 	void set_recorded_option_flipped(size_t row, bool flipped) noexcept {
+		note_option_write();
 		const uint64_t bit = uint64_t{1} << (row % 64);
 		if (flipped)
 			_recorded_options[row / 64] |= bit;
 		else
 			_recorded_options[row / 64] &= ~bit;
 	}
+
+	// --- emulation (#286) -------------------------------------------------------
+	//
+	// zsh's `emulate`. Which shell is emulated, and whether it was asked for
+	// with -R ("fully"), which sticky emulation compares. Every zsh option row
+	// carries a mask of the emulations it is on in (runtime/zsh_options.h);
+	// installing an emulation writes each row it covers through the same path
+	// `setopt` does, so a row lesh implements reaches lesh's real option.
+	// lesh's own `zsh` option goes with it, as an OPT_EMULATE row would: on
+	// for zsh and csh, off for sh and ksh.
+	struct emulation_mode {
+		emulation shell = emulation::zsh;
+		bool fully = false;
+		friend bool operator==(emulation_mode, emulation_mode) = default;
+	};
+	[[nodiscard]] emulation_mode current_emulation() const noexcept { return _emulation; }
+	void install_emulation(emulation_mode mode);
+	// A zsh option by its row in zsh_opt::kTable, lesh's own where lesh has
+	// one (`clobber` is `noclobber` turned the other way) and the recorded bit
+	// otherwise. A state option (zsh_opt::X) is the caller's to judge.
+	[[nodiscard]] bool zsh_option_on(size_t row) const noexcept;
+	void set_zsh_option(size_t row, bool on) noexcept;
+	// Whether the row is lesh's own option rather than a recorded one.
+	[[nodiscard]] static bool zsh_option_is_lesh(size_t row) noexcept;
+
+	// Everything an option write can change, for `emulate -c`, which runs its
+	// command under the emulation and then puts all of it back.
+	struct option_state {
+		options opts;
+		std::array<uint64_t, kRecordedOptionWords> recorded{};
+		emulation_mode mode;
+	};
+	[[nodiscard]] option_state option_state_now() const noexcept {
+		return {_options, _recorded_options, _emulation};
+	}
+	void restore_option_state(const option_state& saved) noexcept {
+		note_option_write();
+		put_option_state(saved);
+	}
+
+	// STICKY EMULATION. `emulate X -c '...'` makes every function DEFINED while
+	// it runs carry that emulation: calling one installs it, unless the caller
+	// is already in the same sticky emulation, and puts every option back when
+	// it returns. The same emulation is the same mode AND the same `-o`
+	// options, so each distinct one is interned once and a function carries
+	// its number (0: none) in padding its definition already had; comparing
+	// two is comparing two numbers. The table only grows, by one row per
+	// distinct `emulate ... -c` spelling a session ever runs.
+	struct sticky_emulation {
+		emulation_mode mode;
+		// Rows of zsh_opt::kTable and their values, sorted by row.
+		std::vector<std::pair<uint16_t, bool>> options;
+		friend bool operator==(const sticky_emulation&, const sticky_emulation&) = default;
+	};
+	[[nodiscard]] uint32_t intern_sticky(sticky_emulation sticky);
+	[[nodiscard]] uint32_t current_sticky() const noexcept { return _sticky; }
+	void set_current_sticky(uint32_t id) noexcept { _sticky = id; }
+	// Installs sticky emulation `id`: the mode, then its options.
+	void install_sticky(uint32_t id);
+
+	// LOCAL_TRAPS: called by `trap` before it changes `signo`. Inside a
+	// function with localtraps on, the first change a call makes to a signal
+	// saves what it was, and the call's return puts it back.
+	void note_trap_change(int signo);
 
 	// --- aliases --------------------------------------------------------------
 	//
@@ -894,18 +972,19 @@ public:
 		explicit function_definition(syntax::owned_subtree* adopted) noexcept
 			: owner(adopted), tree(&adopted->tree()), body(adopted->root()) {}
 		function_definition(const function_definition& other) noexcept
-			: owner(other.owner), tree(other.tree), body(other.body) {
+			: owner(other.owner), tree(other.tree), body(other.body), sticky(other.sticky) {
 			if (owner != nullptr)
 				owner->retain();
 		}
 		function_definition(function_definition&& other) noexcept
-			: owner(other.owner), tree(other.tree), body(other.body) {
+			: owner(other.owner), tree(other.tree), body(other.body), sticky(other.sticky) {
 			other.owner = nullptr;
 		}
 		function_definition& operator=(function_definition other) noexcept {
 			std::swap(owner, other.owner);
 			tree = other.tree;
 			body = other.body;
+			sticky = other.sticky;
 			return *this;
 		}
 		~function_definition() {
@@ -921,13 +1000,18 @@ public:
 		syntax::owned_subtree* owner = nullptr;
 		const syntax::tree* tree = nullptr;
 		syntax::node_index body = syntax::no_node;
+		// The sticky emulation it was defined under (#286), 0 for none. In the
+		// padding after `body`: a definition is the size it was.
+		uint32_t sticky = 0;
 	};
+	static_assert(sizeof(function_definition) == 3 * sizeof(void*));
 
 	// A redefinition replaces the previous body, which is what POSIX requires and
 	// what makes reloading an rc file work. `body` is a node of `t`, and is COPIED:
 	// neither needs to outlive this call.
+	// `sticky` is the sticky emulation it runs under (#286), 0 for none.
 	void define_function(std::string_view name, const syntax::tree& t,
-	                     syntax::node_index body);
+	                     syntax::node_index body, uint32_t sticky = 0);
 	// nullptr when there is no such function. The result is a POINTER INTO the
 	// table, so a caller that runs the body must take a copy first: the body may
 	// redefine the function, and an insertion rehashes. The copy is also what keeps
@@ -1580,6 +1664,43 @@ private:
 	zsh_frame _zsh_frame;
 	bool _reads_stdin = false;
 	std::array<uint64_t, kRecordedOptionWords> _recorded_options{};
+
+	// --- LOCAL_OPTIONS, LOCAL_TRAPS and emulation (#286) ----------------------
+	//
+	// SAVED LAZILY, so a call that changes no option costs nothing. zsh copies
+	// every option on every call; here the FIRST option write inside a call
+	// saves the options as they were, and that one copy is the entry state of
+	// every call between the deepest one already saved and this one, since no
+	// option changed in between. `_options_saved_through` is the deepest call
+	// the top snapshot covers, 0 for none, so the write path's whole test is
+	// one compare against the call depth.
+	struct option_snapshot {
+		option_state state;
+		uint32_t lowest;   // the shallowest call this is the entry state of
+		uint32_t highest;  // and the deepest
+	};
+	void note_option_write() noexcept {
+		if (_scope_marks.size() > _options_saved_through) [[unlikely]]
+			save_options_for_calls();
+	}
+	void save_options_for_calls();
+	void put_option_state(const option_state& saved) noexcept;
+	// What leaving call `level` owes: its options back, and its traps.
+	void restore_call(uint32_t level, bool restore_options) noexcept;
+	struct saved_trap {
+		uint32_t level;
+		int signo;
+		disposition how;
+		std::string command;
+	};
+	std::vector<option_snapshot> _option_snapshots;
+	std::vector<saved_trap> _saved_traps;
+	uint32_t _options_saved_through = 0;
+	// The deepest call with anything to put back, so a return tests one number.
+	uint32_t _restore_through = 0;
+	emulation_mode _emulation;
+	uint32_t _sticky = 0;
+	std::vector<sticky_emulation> _stickies;
 };
 
 } // namespace lesh::runtime

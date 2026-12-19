@@ -697,84 +697,17 @@ std::string option_spelling(std::string_view word) {
 	return name;
 }
 
-// EVERY OPTION ZSH 5.9 HAS, as `zsh -f -c 'set -o'` lists them, sorted, and
-// whether each is on by default (the ones that listing spells `noNAME`). A
-// name lesh's own table implements is reached there first and keeps its real
-// behaviour; every other one is RECORDED AND INERT (owner, 2026-12-18):
-// `setopt` accepts it, remembers it and lists it, `set -o` does not show it,
-// and nothing in the shell reads it yet. zsh's alternative spellings
-// (`dotglob`, `braceexpand`, ...) are kZshOptionAliases, below.
-struct zsh_option {
-	std::string_view name;
-	bool on_by_default;
-};
+// EVERY OPTION ZSH 5.9 HAS is zsh_opt::kTable (runtime/zsh_options.h), with
+// the emulations each defaults on in (#286). A name lesh's own table
+// implements is reached there first and keeps its real behaviour; every
+// other one is RECORDED AND INERT (owner, 2026-12-18): `setopt` accepts it,
+// remembers it and lists it, `set -o` does not show it, and nothing in the
+// shell reads it yet. zsh's alternative spellings (`dotglob`, `braceexpand`,
+// ...) are kZshOptionAliases, below.
+using zsh_opt::kTable;
+static_assert(kTable.size() <= shell_state::kRecordedOptionWords * 64);
 
-constexpr std::array<zsh_option, 185> kZshOptions = {{
-	{"aliases", true}, {"aliasfuncdef", false}, {"allexport", false}, {"alwayslastprompt", true},
-	{"alwaystoend", false}, {"appendcreate", false}, {"appendhistory", true}, {"autocd", false},
-	{"autocontinue", false}, {"autolist", true}, {"automenu", true}, {"autonamedirs", false},
-	{"autoparamkeys", true}, {"autoparamslash", true}, {"autopushd", false}, {"autoremoveslash", true},
-	{"autoresume", false}, {"badpattern", true}, {"banghist", true}, {"bareglobqual", true},
-	{"bashautolist", false}, {"bashrematch", false}, {"beep", true}, {"bgnice", true},
-	{"braceccl", false}, {"bsdecho", false}, {"caseglob", true}, {"casematch", true},
-	{"casepaths", false}, {"cbases", false}, {"cdablevars", false}, {"cdsilent", false},
-	{"chasedots", false}, {"chaselinks", false}, {"checkjobs", true}, {"checkrunningjobs", true},
-	{"clobber", true}, {"clobberempty", false}, {"combiningchars", false}, {"completealiases", false},
-	{"completeinword", false}, {"continueonerror", false}, {"correct", false}, {"correctall", false},
-	{"cprecedences", false}, {"cshjunkiehistory", false}, {"cshjunkieloops", false},
-	{"cshjunkiequotes", false}, {"cshnullcmd", false}, {"cshnullglob", false},
-	{"debugbeforecmd", true}, {"dvorak", false}, {"emacs", false}, {"equals", true},
-	{"errexit", false}, {"errreturn", false}, {"evallineno", true}, {"exec", true},
-	{"extendedglob", false}, {"extendedhistory", false}, {"flowcontrol", true}, {"forcefloat", false},
-	{"functionargzero", true}, {"glob", true}, {"globalexport", true}, {"globalrcs", true},
-	{"globassign", false}, {"globcomplete", false}, {"globdots", false}, {"globstarshort", false},
-	{"globsubst", false}, {"hashcmds", true}, {"hashdirs", true}, {"hashexecutablesonly", false},
-	{"hashlistall", true}, {"histallowclobber", false}, {"histbeep", true},
-	{"histexpiredupsfirst", false}, {"histfcntllock", false}, {"histfindnodups", false},
-	{"histignorealldups", false}, {"histignoredups", false}, {"histignorespace", false},
-	{"histlexwords", false}, {"histnofunctions", false}, {"histnostore", false},
-	{"histreduceblanks", false}, {"histsavebycopy", true}, {"histsavenodups", false},
-	{"histsubstpattern", false}, {"histverify", false}, {"hup", true}, {"ignorebraces", false},
-	{"ignoreclosebraces", false}, {"ignoreeof", false}, {"incappendhistory", false},
-	{"incappendhistorytime", false}, {"interactive", false}, {"interactivecomments", false},
-	{"ksharrays", false}, {"kshautoload", false}, {"kshglob", false}, {"kshoptionprint", false},
-	{"kshtypeset", false}, {"kshzerosubscript", false}, {"listambiguous", true}, {"listbeep", true},
-	{"listpacked", false}, {"listrowsfirst", false}, {"listtypes", true}, {"localloops", false},
-	{"localoptions", false}, {"localpatterns", false}, {"localtraps", false}, {"login", false},
-	{"longlistjobs", false}, {"magicequalsubst", false}, {"mailwarning", false}, {"markdirs", false},
-	{"menucomplete", false}, {"monitor", false}, {"multibyte", true}, {"multifuncdef", true},
-	{"multios", true}, {"nomatch", true}, {"notify", true}, {"nullglob", false},
-	{"numericglobsort", false}, {"octalzeroes", false}, {"overstrike", false}, {"pathdirs", false},
-	{"pathscript", false}, {"pipefail", false}, {"posixaliases", false}, {"posixargzero", false},
-	{"posixbuiltins", false}, {"posixcd", false}, {"posixidentifiers", false}, {"posixjobs", false},
-	{"posixstrings", false}, {"posixtraps", false}, {"printeightbit", false},
-	{"printexitvalue", false}, {"privileged", false}, {"promptbang", false}, {"promptcr", true},
-	{"promptpercent", true}, {"promptsp", true}, {"promptsubst", false}, {"pushdignoredups", false},
-	{"pushdminus", false}, {"pushdsilent", false}, {"pushdtohome", false}, {"rcexpandparam", false},
-	{"rcquotes", false}, {"rcs", true}, {"recexact", false}, {"rematchpcre", false},
-	{"restricted", false}, {"rmstarsilent", false}, {"rmstarwait", false}, {"sharehistory", false},
-	{"shfileexpansion", false}, {"shglob", false}, {"shinstdin", false}, {"shnullcmd", false},
-	{"shoptionletters", false}, {"shortloops", true}, {"shortrepeat", false}, {"shwordsplit", false},
-	{"singlecommand", false}, {"singlelinezle", false}, {"sourcetrace", false},
-	{"sunkeyboardhack", false}, {"transientrprompt", false}, {"trapsasync", false},
-	{"typesetsilent", false}, {"typesettounset", false}, {"unset", true}, {"verbose", false},
-	{"vi", false}, {"warncreateglobal", false}, {"warnnestedvar", false}, {"xtrace", false},
-	{"zle", false},
-}};
-static_assert(kZshOptions.size() <= shell_state::kRecordedOptionWords * 64);
-// zsh_option_row searches it.
-static_assert(std::is_sorted(kZshOptions.begin(), kZshOptions.end(),
-                             [](const zsh_option& a, const zsh_option& b) { return a.name < b.name; }));
-
-// The row of kZshOptions spelled `name`, or -1.
-int zsh_option_row(std::string_view name) noexcept {
-	const auto* it = std::lower_bound(
-		kZshOptions.begin(), kZshOptions.end(), name,
-		[](const zsh_option& row, std::string_view n) { return row.name < n; });
-	if (it == kZshOptions.end() || it->name != name)
-		return -1;
-	return static_cast<int>(it - kZshOptions.begin());
-}
+int zsh_option_row(std::string_view name) noexcept { return zsh_opt::row(name); }
 
 // One zsh option word, on or off, through lesh's own table. That table spells
 // some options negated (`noglob`, `noclobber`, `noexec`), so zsh's `glob` is
@@ -911,7 +844,7 @@ option_change apply_zsh_option(shell_state& state, std::string_view word, bool e
 		return option_change::refused;
 	if (state_option_named(plain) != state_option::none)
 		return option_change::applied;
-	if (apply_lesh_option(state.opts(), name, enable))
+	if (apply_lesh_option(state.mutable_opts(), name, enable))
 		return option_change::applied;
 	int row = zsh_option_row(name);
 	if (row < 0 && name.size() > 2 && name.starts_with("no")) {
@@ -921,7 +854,7 @@ option_change apply_zsh_option(shell_state& state, std::string_view word, bool e
 	if (row < 0)
 		return option_change::unknown;
 	const auto index = static_cast<size_t>(row);
-	state.set_recorded_option_flipped(index, enable != kZshOptions[index].on_by_default);
+	state.set_recorded_option_flipped(index, enable != kTable[index].on_by_default());
 	return option_change::applied;
 }
 
@@ -941,8 +874,9 @@ void list_set_options(const shell_state& state, output_sink& out) {
 			key.remove_prefix(2);
 		lines.emplace_back(key, std::string{row.name});
 	}
-	for (size_t i = 0; i < kZshOptions.size(); ++i) {
-		const zsh_option& o = kZshOptions[i];
+	const emulation current = state.current_emulation().shell;
+	for (size_t i = 0; i < kTable.size(); ++i) {
+		const zsh_option& o = kTable[i];
 		// A state option is listed when it is TRUE of this shell. All five are
 		// off in zsh's table, so the plain name is all a listing ever shows.
 		if (const state_option which = state_option_named(o.name);
@@ -951,10 +885,14 @@ void list_set_options(const shell_state& state, output_sink& out) {
 				lines.emplace_back(o.name, std::string{o.name});
 			continue;
 		}
-		if (!state.recorded_option_flipped(i))
+		// Measured from the default of the emulation in force, as zsh's
+		// listing is: after `emulate sh`, a zsh-on `banghist` is listed.
+		if (state.zsh_option_is_lesh(i))
 			continue;
-		lines.emplace_back(o.name, o.on_by_default ? "no" + std::string{o.name}
-		                                           : std::string{o.name});
+		const bool on = state.zsh_option_on(i);
+		if (on == o.on_in(current))
+			continue;
+		lines.emplace_back(o.name, on ? std::string{o.name} : "no" + std::string{o.name});
 	}
 	std::sort(lines.begin(), lines.end());
 	for (const auto& [key, text] : lines) {
@@ -993,7 +931,198 @@ builtin_result run_setopt(shell_state& state, char** argv, bool enable) {
 	return {status};
 }
 
+// --- emulate (#286) -----------------------------------------------------------
+
+// An option word for `emulate`'s flags, as a row of the zsh table and the
+// value it asks for: an alias resolved, then the name, then the name without
+// its `no`. -1 for a name zsh has no option of.
+int emulate_option_row(std::string_view word, bool& enable) {
+	std::string name = option_spelling(word);
+	resolve_option_alias(name, enable);
+	int row = zsh_option_row(name);
+	if (row < 0 && name.size() > 2 && name.starts_with("no")) {
+		row = zsh_option_row(std::string_view{name}.substr(2));
+		enable = !enable;
+	}
+	return row;
+}
+
+// `emulate -l`: every option the emulation would set, by name, `no` in front
+// of the ones it turns off. zsh's list_emulate_options: the list does not
+// depend on what is set now.
+void list_emulation(const shell_state& state, emulation e, bool fully, bool local) {
+	output_sink out{state.captured_output()};
+	for (size_t row = 0; row < kTable.size(); ++row) {
+		const zsh_option& o = kTable[row];
+		if (!o.emulated(fully))
+			continue;
+		bool on = o.on_in(e);
+		if (local && (static_cast<int>(row) == zsh_opt::kLocalOptions ||
+		              static_cast<int>(row) == zsh_opt::kLocalTraps ||
+		              static_cast<int>(row) == zsh_opt::kLocalPatterns))
+			on = true;
+		if (!on)
+			out.put("no");
+		out.put(o.name);
+		out.put('\n');
+	}
+}
+
+void set_local_options(shell_state& state) {
+	state.set_zsh_option(static_cast<size_t>(zsh_opt::kLocalOptions), true);
+	state.set_zsh_option(static_cast<size_t>(zsh_opt::kLocalTraps), true);
+	state.set_zsh_option(static_cast<size_t>(zsh_opt::kLocalPatterns), true);
+}
+
 } // namespace
+
+// zsh's bin_emulate, measured against zsh -f 5.9:
+//
+//   emulate                      prints the emulation in force
+//   emulate [-LR] NAME           installs it; -R resets every settable option,
+//                                not only the ones likely to break a script,
+//                                and -L makes it and what follows local to the
+//                                function (LOCAL_OPTIONS, LOCAL_TRAPS and
+//                                LOCAL_PATTERNS on)
+//   emulate -l[LR] NAME          lists what that would set
+//   emulate [-R] NAME FLAGS      installs it and then the flags: `-o NAME`
+//                                and `+o NAME`, and `-c ARG`, which runs ARG
+//                                as `eval` would under the emulation, puts
+//                                every option back afterwards, and makes every
+//                                function defined meanwhile STICKY.
+//
+// NAME is read as zsh reads a shell's name: `bash` is sh, and anything it
+// does not know is zsh. The single-letter invocation flags zsh also takes
+// here (`-x`, `-e`, ...) are refused: zsh's letters are not sh's, and lesh's
+// command line reads sh's.
+int run_emulate(shell_state& state, char** argv, source_runner run, void* self) {
+	constexpr std::string_view who = "emulate";
+	bool list = false, local = false, fully = false;
+	char** word = argv + 1;
+	for (; *word != nullptr && (*word)[0] == '-' && (*word)[1] != '\0'; ++word) {
+		if (std::strcmp(*word, "--") == 0) {
+			++word;
+			break;
+		}
+		for (const char* c = *word + 1; *c != '\0'; ++c) {
+			if (*c == 'l')
+				list = true;
+			else if (*c == 'L')
+				local = true;
+			else if (*c == 'R')
+				fully = true;
+			else {
+				complain(state, who, "bad option: -%c", *c);
+				return 1;
+			}
+		}
+	}
+	if (*word == nullptr) {
+		output_sink out{state.captured_output()};
+		out.put(zsh_opt::emulation_name(state.current_emulation().shell));
+		out.put('\n');
+		return 0;
+	}
+	const shell_state::emulation_mode mode{zsh_opt::emulation_named(*word), fully};
+	++word;
+	if (*word == nullptr) {
+		if (list) {
+			list_emulation(state, mode.shell, fully, local);
+			return 0;
+		}
+		state.install_emulation(mode);
+		if (local)
+			set_local_options(state);
+		return 0;
+	}
+	if (list) {
+		complain(state, who, "too many arguments for -l");
+		return 1;
+	}
+
+	// The flags. Read in full before anything changes, so a bad one changes
+	// nothing.
+	std::vector<std::pair<uint16_t, bool>> flags;
+	const char* command = nullptr;
+	for (; *word != nullptr; ++word) {
+		const std::string_view w{*word};
+		if (w.size() < 2 || (w[0] != '-' && w[0] != '+'))
+			break;
+		if (w == "--") {
+			++word;
+			break;
+		}
+		const bool minus = w[0] == '-';
+		for (size_t i = 1; i < w.size(); ++i) {
+			const char letter = w[i];
+			if (letter == 'o' || (letter == 'c' && minus)) {
+				const char* arg = nullptr;
+				if (i + 1 < w.size())
+					arg = *word + i + 1;
+				else if (word[1] != nullptr)
+					arg = *++word;
+				if (arg == nullptr) {
+					complain(state, who, "string expected after %c%c", minus ? '-' : '+', letter);
+					return 1;
+				}
+				if (letter == 'c') {
+					command = arg;
+				} else {
+					bool enable = minus;
+					const int row = emulate_option_row(arg, enable);
+					if (row < 0) {
+						complain(state, who, "no such option: %s", arg);
+						return 1;
+					}
+					const zsh_option& o = kTable[static_cast<size_t>(row)];
+					if ((o.mask & zsh_opt::X) != 0) {
+						if (refuses_change(state, o.name, enable)) {
+							complain(state, who, "can't change option: %s", arg);
+							return 1;
+						}
+					} else {
+						std::erase_if(flags, [&](const auto& f) { return f.first == row; });
+						flags.emplace_back(static_cast<uint16_t>(row), enable);
+					}
+				}
+				break;
+			}
+			complain(state, who, "bad option: %c%c", minus ? '-' : '+', letter);
+			return 1;
+		}
+		if (*word == nullptr)
+			break;
+	}
+	if (*word != nullptr) {
+		complain(state, who, "unknown argument %s", *word);
+		return 1;
+	}
+	if (command != nullptr && local) {
+		complain(state, who, "option -L incompatible with -c");
+		return 1;
+	}
+
+	if (command == nullptr) {
+		state.install_emulation(mode);
+		for (const auto& [row, on] : flags)
+			state.set_zsh_option(row, on);
+		if (local)
+			set_local_options(state);
+		return 0;
+	}
+
+	// `-c`: the command runs under the emulation and its flags as a STICKY
+	// emulation, and then every option, the emulation and the sticky one
+	// in force come back.
+	std::sort(flags.begin(), flags.end());
+	const shell_state::option_state saved = state.option_state_now();
+	const uint32_t caller_sticky = state.current_sticky();
+	state.install_sticky(state.intern_sticky({mode, std::move(flags)}));
+	const int status = run(self, command);
+	state.set_current_sticky(caller_sticky);
+	state.restore_option_state(saved);
+	return status;
+}
 
 builtin_result builtin_setopt(shell_state& state, char** argv) {
 	return run_setopt(state, argv, true);

@@ -75,6 +75,20 @@ a no-op until implemented. A name lesh does implement is never recorded, and
 neither is a **state option** (ADR-0015).
 _Avoid_: fake option, stub option.
 
+**Emulation** _[curated]_:
+Which shell zsh's options are set up to imitate: zsh, sh, ksh or csh. Every zsh
+option row carries the emulations it is on in; `emulate X` resets the rows zsh
+flags as portability risks, `emulate -R X` every settable one. It also turns
+lesh's `zsh` option on (zsh, csh) or off (sh, ksh). A shell started as `sh` or
+with `--emulate` begins in that emulation (#286, ADR-0016).
+_Avoid_: mode (the `zsh` option is a mode; the emulation sets it).
+
+**Sticky emulation** _[curated]_:
+The emulation, `-R` and `-o` flags of an `emulate X -c` that a function was
+defined under. Calling the function installs it and puts every option back on
+return, unless the caller is already in the same sticky emulation (ADR-0016).
+_Avoid_: function emulation, per-function options.
+
 **State option** _[curated]_:
 A zsh option that states a fact about the shell: `interactive`, `shinstdin`,
 `singlecommand`, `zle`, `monitor`. `setopt` refuses to change it, `can't change

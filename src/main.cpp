@@ -48,17 +48,38 @@ x .d88"               z`    ^%    .uef^"
 
 namespace {
 
-[[noreturn]] void usage_error(const char* message, const char* operand = nullptr) {
+[[noreturn]] void usage_error(const char* message, const char* operand = nullptr,
+                              int status = 2) {
 	if (operand != nullptr)
 		std::fprintf(stderr, "lesh: %s: %s\n", message, operand);
 	else
 		std::fprintf(stderr, "lesh: %s\n", message);
+	// zsh's `--emulate` errors are zsh's: status 1 and no usage line.
+	if (status != 2)
+		std::exit(status);
 	std::fprintf(stderr,
 	             "usage: lesh [-abCefhimnsuvx] [-o option]... "
 	             "[-c command | script] [args...]\n");
 	// POSIX: a shell that cannot parse its own invocation exits >0; 2 is the
 	// conventional choice, matching a syntax error.
 	std::exit(2);
+}
+
+// zsh's reading of the name it was started as: the basename, a login
+// shell's `-` dropped. Only a name that says sh, ksh, bash or csh (zsh's
+// rule, runtime/zsh_options.h) selects anything; `lesh` and `zsh` do not.
+std::optional<lesh::runtime::emulation> started_as(const char* argv0) {
+	if (argv0 == nullptr)
+		return std::nullopt;
+	std::string_view name{argv0};
+	if (const size_t slash = name.rfind('/'); slash != std::string_view::npos)
+		name.remove_prefix(slash + 1);
+	if (name.starts_with('-'))
+		name.remove_prefix(1);
+	const lesh::runtime::emulation e = lesh::runtime::zsh_opt::emulation_named(name);
+	if (e == lesh::runtime::emulation::zsh)
+		return std::nullopt;
+	return e;
 }
 
 } // namespace
@@ -226,7 +247,7 @@ int main(int argc, char **argv) {
 	// assertions (issue #33).
 	const lesh::runtime::invocation inv = lesh::runtime::parse_invocation(argc, argv);
 	if (inv.error != nullptr)
-		usage_error(inv.error, inv.error_operand);
+		usage_error(inv.error, inv.error_operand, inv.error_status);
 
 	const char* const command_string = inv.command_string;
 	const char* const script_path = inv.script_path;
@@ -256,7 +277,18 @@ int main(int argc, char **argv) {
 	lesh::runtime::shell_state state;
 	state.set_interactive(interactive);
 	state.set_reads_commands_from_stdin(!command_string && !script_path);
-	state.opts() = inv.options;
+	// THE EMULATION (#286). zsh reads it from `--emulate NAME`, or else from
+	// the name it was started as, and so does lesh: started as `sh` (or `ksh`,
+	// `bash`, `csh`) it emulates that shell from the first byte, interactive
+	// or not, every option at that shell's default before the command line
+	// applies its own. Any other name, `lesh` included, starts as it always
+	// has: zsh's emulation, the options at their defaults, and the `zsh`
+	// option on only interactively.
+	const std::optional<lesh::runtime::emulation> named =
+		inv.emulate ? inv.emulate : started_as(argv[0]);
+	if (named && *named != lesh::runtime::emulation::zsh)
+		state.install_emulation({*named, true});
+	state.mutable_opts() = inv.options;
 	// THE SHIPPED EXTENSION BUILTINS (#165), installed once and before either mode
 	// runs a byte. `lesh_leshnici` is linked by this executable and by nothing
 	// below it, so this is the one place in the program that can name them - the
@@ -277,14 +309,19 @@ int main(int argc, char **argv) {
 	// INTERACTIVE, which is #165's decision. A script sees the POSIX command
 	// search and nothing else - which is what keeps the conformance corpus, every
 	// line of it non-interactive, measuring the same shell it measured before.
-	state.opts().leshnici = inv.leshnici.value_or(interactive);
+	state.mutable_opts().leshnici = inv.leshnici.value_or(interactive);
 	// `-o zsh` (#283), by the same rule and for the same reason: zsh's readings
 	// at the prompt, sh's in every script the corpus runs.
-	state.opts().zsh = inv.zsh.value_or(interactive);
+	// An emulation named on the command line or by argv[0] decides it instead:
+	// zsh's readings under zsh and csh, sh's under sh and ksh.
+	const bool zsh_default =
+		named ? (*named == lesh::runtime::emulation::zsh || *named == lesh::runtime::emulation::csh)
+		      : interactive;
+	state.mutable_opts().zsh = inv.zsh.value_or(zsh_default);
 	// `-o emacs` (#262): an interactive shell edits in emacs unless the command
 	// line chose, as in bash and zsh; a script has neither on, as theirs do.
 	if (interactive && !inv.editing_mode_named)
-		state.opts().emacs = true;
+		state.mutable_opts().emacs = true;
 	// `leshper import` (#251), in both modes for the same reason: what it writes
 	// is lesh's history file, and a script may write it as well as a prompt.
 	// The data directory is the one an interactive session's store opens.

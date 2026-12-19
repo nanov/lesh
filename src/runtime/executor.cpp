@@ -2034,7 +2034,9 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 	// Recorded in SHELL STATE, which COPIES the body into storage the function
 	// owns (#234): `t` may be an `eval`'s or a dot script's tree, and dies with
 	// it. A redefinition replaces - and frees - the previous body there.
-	_state.define_function(name, t, t.child_of(self, 0));
+	// Under `emulate X -c`, or inside a function that runs under one, the
+	// definition takes that sticky emulation with it (#286).
+	_state.define_function(name, t, t.child_of(self, 0), _state.current_sticky());
 	return 0;
 }
 
@@ -2097,12 +2099,26 @@ bool tree_walking_executor::try_run_function(const tree&, arena_array<char*>& ar
 	// A call is a SCOPE for `local` (#285): whatever the body hid is put back
 	// when it returns, by however the body ended.
 	_state.enter_function_scope();
+	// STICKY EMULATION (#286): a function defined under `emulate X -c` runs
+	// under X, unless the caller already is in that same sticky emulation, and
+	// every option comes back when it returns. Inside the scope, so the
+	// install is a write this call saves the options for.
+	uint32_t caller_sticky = 0;
+	bool sticky = false;
+	if (target.sticky != 0) [[unlikely]] {
+		caller_sticky = _state.current_sticky();
+		sticky = target.sticky != caller_sticky;
+		if (sticky)
+			_state.install_sticky(target.sticky);
+	}
 	{
 		// zsh names the function and counts lines from its definition.
 		const zsh_frame_guard frame{_state, {argv[0], target.tree->first_line()}};
 		status = run_node(*target.tree, target.body);
 	}
-	_state.leave_function_scope();
+	_state.leave_function_scope(sticky);
+	if (sticky) [[unlikely]]
+		_state.set_current_sticky(caller_sticky);
 	_loop_depth = caller_loops;
 	--_function_depth;
 
@@ -3847,7 +3863,7 @@ bool tree_walking_executor::try_run_executor_builtin(
 	// form of `command` is stripped from argv before this point, so a `command`
 	// arriving here is asking about a name rather than to run one.
 	if (name != "command" && name != "eval" && name != "." && name != "wait" &&
-	    name != "fc")
+	    name != "fc" && name != "emulate")
 		return false;
 
 	// POSIX 2.9.1 order: the redirections, then the assignments, then the command -
@@ -3926,6 +3942,13 @@ bool tree_walking_executor::try_run_executor_builtin(
 		} else {
 			status = describe_command(cmd, argv.data());
 		}
+	} else if (name == "emulate") {
+		status = run_emulate(
+			_state, argv.data(),
+			[](void* self, std::string_view source) {
+				return static_cast<tree_walking_executor*>(self)->run_eval_builtin(source);
+			},
+			this);
 	} else if (name == "fc") {
 		// `fc -s` and `fc -e` run what they found as `eval` runs its operands.
 		status = run_fc(

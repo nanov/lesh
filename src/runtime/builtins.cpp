@@ -1309,7 +1309,7 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 	for (;;) {
 		scan.name = {};
 		const option_word step = next_option_word(kSet, cur, scan);
-		state.opts() = scan;
+		state.mutable_opts() = scan;
 		if (step.err) {
 			if (step.err.kind == args::error_kind::missing_argument &&
 			    step.err.letter == 'o') {
@@ -1342,7 +1342,7 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 				       static_cast<int>(scan.name.size()), scan.name.data());
 				return {2};
 			}
-			state.opts() = scan;
+			state.mutable_opts() = scan;
 		}
 		cur += step.consumed;
 		if (step.done) {
@@ -1360,8 +1360,8 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 	// -x and -v off, POSIX's obsolescent spelling of `set +xv --` (#273 B-13).
 	// Alone it keeps the positional parameters, as `set --` does not.
 	if (!separator && argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] == '\0') {
-		state.opts().trace = false;
-		state.opts().verbose = false;
+		state.mutable_opts().trace = false;
+		state.mutable_opts().verbose = false;
 		++i;
 	}
 	if (argv[i] != nullptr || separator) {
@@ -1561,6 +1561,8 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 			status = 1;
 			continue;
 		}
+		// zsh's LOCAL_TRAPS (#286): what the trap was, for the function's return.
+		state.note_trap_change(signo);
 		if (reset_only)
 			sigs.reset(signo);
 		else if (action.empty())

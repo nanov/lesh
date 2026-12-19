@@ -689,6 +689,7 @@ add_executable(lesh_tests
 	tests/unit/allocation_tests.cpp
 	tests/unit/array_tests.cpp
 	tests/unit/typeset_tests.cpp
+	tests/unit/emulate_tests.cpp
 	tests/unit/arithmetic_tests.cpp
 	tests/unit/builtin_registry_tests.cpp
 	tests/unit/cd_tests.cpp

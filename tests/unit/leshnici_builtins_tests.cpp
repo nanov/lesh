@@ -159,7 +159,7 @@ TEST_F(LeshniciBuiltinsTest, TheTableIsInstalledButInertUntilTheOptionIsOn) {
 	EXPECT_EQ(classify_builtin(state, "ls"), builtin_kind::none);
 	EXPECT_FALSE(builtin_has_handler(state, "ls"));
 
-	state.opts().leshnici = true;
+	state.mutable_opts().leshnici = true;
 	EXPECT_TRUE(state.extension_builtins_enabled());
 	// REGULAR, NEVER SPECIAL: POSIX 2.14's set is closed and a failing `ls` must
 	// not end a non-interactive shell that turned the option on.
@@ -173,9 +173,9 @@ TEST_F(LeshniciBuiltinsTest, TheTableIsInstalledButInertUntilTheOptionIsOn) {
 
 TEST_F(LeshniciBuiltinsTest, EveryExtensionNameIsVisibleExactlyWhenTheOptionIs) {
 	for (const extension_builtin& one : state.extension_builtins()) {
-		state.opts().leshnici = false;
+		state.mutable_opts().leshnici = false;
 		EXPECT_EQ(classify_builtin(state, one.name), builtin_kind::none) << one.name;
-		state.opts().leshnici = true;
+		state.mutable_opts().leshnici = true;
 		EXPECT_EQ(classify_builtin(state, one.name), builtin_kind::regular) << one.name;
 		EXPECT_TRUE(builtin_has_handler(state, one.name)) << one.name;
 	}
@@ -203,7 +203,7 @@ TEST_F(LeshniciBuiltinsTest, HelpListsAndDescribesTheExtensionSetOnlyWhenTheOpti
 		EXPECT_FALSE(has(off, one.name)) << one.name;
 	EXPECT_EQ(run("help ls 2>/dev/null"), 1);
 
-	state.opts().leshnici = true;
+	state.mutable_opts().leshnici = true;
 	const std::vector<std::string> on = lines(capture("help"));
 	EXPECT_TRUE(std::is_sorted(on.begin(), on.end()));
 	EXPECT_EQ(on.size(), off.size() + state.extension_builtins().size());
@@ -230,7 +230,7 @@ TEST_F(LeshniciBuiltinsTest, WithTheOptionOffTheNameFallsThroughToPath) {
 	const std::string described = capture("command -v ls");
 	EXPECT_NE(described.find("/ls\n"), std::string::npos) << described;
 
-	state.opts().leshnici = true;
+	state.mutable_opts().leshnici = true;
 	EXPECT_EQ(capture("command -v ls"), "ls\n")
 		<< "a regular built-in the shell really implements is written by name";
 	EXPECT_EQ(capture("ls " + bin), "ls\n")
@@ -295,7 +295,7 @@ TEST_F(LeshniciBuiltinsTest, ACollisionWithACoreBuiltinIsRefusedWhole) {
 	EXPECT_FALSE(fresh.set_extension_builtins(
 		std::span<const extension_builtin>{collides}));
 	EXPECT_TRUE(fresh.extension_builtins().empty());
-	fresh.opts().leshnici = true;
+	fresh.mutable_opts().leshnici = true;
 	EXPECT_EQ(classify_builtin(fresh, "ls"), builtin_kind::none);
 	// `cd` is still exactly what it was.
 	EXPECT_EQ(classify_builtin(fresh, "cd"), builtin_kind::regular);
@@ -305,7 +305,7 @@ TEST_F(LeshniciBuiltinsTest, ACollisionWithACoreBuiltinIsRefusedWhole) {
 TEST_F(LeshniciBuiltinsTest, AnEmptyTableLeavesTheShellUnchanged) {
 	shell_state fresh;
 	EXPECT_TRUE(fresh.set_extension_builtins({}));
-	fresh.opts().leshnici = true;
+	fresh.mutable_opts().leshnici = true;
 	// The option alone is not a table: `enabled` asks both questions.
 	EXPECT_FALSE(fresh.extension_builtins_enabled());
 	EXPECT_EQ(classify_builtin(fresh, "ls"), builtin_kind::none);
@@ -319,7 +319,7 @@ class LeshniciUtilitiesTest : public LeshniciBuiltinsTest {
 protected:
 	void SetUp() override {
 		LeshniciBuiltinsTest::SetUp();
-		state.opts().leshnici = true;
+		state.mutable_opts().leshnici = true;
 	}
 
 	// A COMMAND WITH A TERMINAL ON THE OTHER SIDE OF FD 1.
@@ -5018,7 +5018,7 @@ protected:
 
 	void SetUp() override {
 		LeshniciBuiltinsTest::SetUp();
-		state.opts().leshnici = true;
+		state.mutable_opts().leshnici = true;
 	}
 	void TearDown() override {
 		state.set_directory_console(nullptr);
