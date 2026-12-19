@@ -144,12 +144,33 @@ enum class builtin_report {
 // operand-only utilities `first_operand` reads, `echo`, `command`'s precedence
 // loop, `test`'s expression grammar) has no rows to format, so its row here
 // carries a one-line `synopsis` instead, written after `usage: ` as it stands.
+// WHETHER A BUILTIN CAN PUT BYTES IN stdout's BUFFER (#324). The executor
+// flushes stdout and stderr around a builtin, clears stdout's error flag before
+// it and reads that flag after it, because a builtin writes through stdio and
+// its bytes must reach the fd its redirections set up, in order. A builtin that
+// never writes standard output has no bytes to place: when it also has no
+// redirection there is nothing for the flush, the clear or the check to do -
+// and on macOS they were ~18% of a `while [ ]; do :; done` iteration.
+//
+// `silent` is a promise about STANDARD OUTPUT ONLY. A diagnostic goes to
+// stderr, which stdio leaves unbuffered, so it reaches the fd as it is written;
+// and stdout's buffer is already empty then, because every builtin that can fill
+// it is flushed after it runs. So a silent builtin's error still lands after the
+// output that came before it. A builtin that writes a listing for SOME operands
+// (`typeset` with none, `export -p`) is `writes`: the answer is per name, not
+// per call.
+enum class builtin_output {
+	writes,  // may write standard output: flushed and checked after every call
+	silent,  // never writes standard output
+};
+
 struct builtin_descriptor {
 	std::string_view name;
 	builtin_kind kind;
 	builtin_home home;
 	builtin_report report = builtin_report::name;
 	std::string_view synopsis = {};
+	builtin_output output = builtin_output::writes;
 };
 
 // THE registry: every name POSIX gives this shell as a builtin, its kind, and
@@ -175,11 +196,11 @@ constexpr std::array<builtin_descriptor, 47> kBuiltinRegistry = {{
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
 	{"break", builtin_kind::special, builtin_home::table, builtin_report::name,
-	 "break [n]"},
+	 "break [n]", builtin_output::silent},
 	{":", builtin_kind::special, builtin_home::table, builtin_report::name,
-	 ": [argument...]"},
+	 ": [argument...]", builtin_output::silent},
 	{"continue", builtin_kind::special, builtin_home::table, builtin_report::name,
-	 "continue [n]"},
+	 "continue [n]", builtin_output::silent},
 	{".", builtin_kind::special, builtin_home::executor, builtin_report::name,
 	 ". file"},
 	{"eval", builtin_kind::special, builtin_home::executor, builtin_report::name,
@@ -191,10 +212,10 @@ constexpr std::array<builtin_descriptor, 47> kBuiltinRegistry = {{
 	{"export", builtin_kind::special, builtin_home::table},
 	{"readonly", builtin_kind::special, builtin_home::table},
 	{"return", builtin_kind::special, builtin_home::table, builtin_report::name,
-	 "return [n]"},
+	 "return [n]", builtin_output::silent},
 	{"set", builtin_kind::special, builtin_home::table},
 	{"shift", builtin_kind::special, builtin_home::table, builtin_report::name,
-	 "shift [n]"},
+	 "shift [n]", builtin_output::silent},
 	{"times", builtin_kind::special, builtin_home::table, builtin_report::name,
 	 "times"},
 	{"trap", builtin_kind::special, builtin_home::table},
@@ -227,7 +248,7 @@ constexpr std::array<builtin_descriptor, 47> kBuiltinRegistry = {{
 	{"fc", builtin_kind::regular, builtin_home::executor, builtin_report::name,
 	 "fc [-e ename] [-lnr] [first [last]] | fc -s [old=new] [command]"},
 	{"false", builtin_kind::regular, builtin_home::table, builtin_report::pathname,
-	 "false"},
+	 "false", builtin_output::silent},
 	// `help` is lesh's own, like `bind`: there is no POSIX `help`, and bash's is
 	// the model (#148). Regular, so `help nosuch` reports and carries on, and
 	// described by its synopsis because its spec has no rows to format.
@@ -267,11 +288,11 @@ constexpr std::array<builtin_descriptor, 47> kBuiltinRegistry = {{
 	{"prompt", builtin_kind::regular, builtin_home::table},
 	{"read", builtin_kind::regular, builtin_home::table},
 	{"test", builtin_kind::regular, builtin_home::table, builtin_report::pathname,
-	 "test [expression]"},
+	 "test [expression]", builtin_output::silent},
 	{"[", builtin_kind::regular, builtin_home::table, builtin_report::pathname,
-	 "[ [expression] ]"},
+	 "[ [expression] ]", builtin_output::silent},
 	{"true", builtin_kind::regular, builtin_home::table, builtin_report::pathname,
-	 "true"},
+	 "true", builtin_output::silent},
 	{"type", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "type [-afptP] name..."},
 	{"ulimit", builtin_kind::regular, builtin_home::table, builtin_report::name,
@@ -949,5 +970,10 @@ void print_alias(std::string_view name, std::string_view value);
 // name that is not a builtin at all, which no caller asks about: classify_builtin
 // answers that question first.
 [[nodiscard]] builtin_report builtin_report_of(std::string_view name) noexcept;
+
+// Whether this builtin may write standard output. `writes` for a name the core
+// registry does not hold: an extension builtin (`ls`, `cat`) writes, and a wrong
+// `writes` costs a flush where a wrong `silent` loses output.
+[[nodiscard]] builtin_output builtin_output_of(std::string_view name) noexcept;
 
 } // namespace lesh::runtime

@@ -110,6 +110,7 @@ TEST_F(BuiltinRegistryTest, NameIndexResolvesExactlyTheRegistryNames) {
 			<< descriptor.name;
 		EXPECT_EQ(builtin_home_of(descriptor.name), descriptor.home) << descriptor.name;
 		EXPECT_EQ(builtin_report_of(descriptor.name), descriptor.report) << descriptor.name;
+		EXPECT_EQ(builtin_output_of(descriptor.name), descriptor.output) << descriptor.name;
 	}
 
 	std::vector<std::string> misses{"", "x", "ls", "[[", "]", "::", "..", "/bin/echo",
@@ -138,7 +139,30 @@ TEST_F(BuiltinRegistryTest, NameIndexResolvesExactlyTheRegistryNames) {
 			<< "'" << miss << "' (" << miss.size() << " bytes) resolved as a builtin";
 		EXPECT_EQ(classify_builtin(state, miss), builtin_kind::none) << miss;
 		EXPECT_FALSE(builtin_has_handler(miss)) << miss;
+		EXPECT_EQ(builtin_output_of(miss), builtin_output::writes) << miss;
 	}
+}
+
+TEST_F(BuiltinRegistryTest, TheSilentBuiltinsAreExactlyTheOnesThatNeverWriteStandardOutput) {
+	// The executor skips the flush, the clear and the error check for these when
+	// they carry no redirection (#324), so a name here that CAN write would leave
+	// its bytes in the buffer, behind whatever reaches the fd next. Pinned, so a
+	// row cannot become silent without someone reading this list and its handler.
+	std::vector<std::string_view> silent;
+	for (const auto& descriptor : kBuiltinRegistry)
+		if (descriptor.output == builtin_output::silent)
+			silent.push_back(descriptor.name);
+	std::sort(silent.begin(), silent.end());
+	const std::vector<std::string_view> expected{":",     "[",      "break", "continue",
+	                                             "false", "return", "shift", "test",
+	                                             "true"};
+	EXPECT_EQ(silent, expected);
+
+	// And the promise itself, for each: nothing on stdout, even when it fails.
+	for (const char* line : {":", "true", "false", "test 1 -eq x 2>/dev/null",
+	                         "[ 1 2>/dev/null", "[ 1 = 2 ]", "command shift 99 2>/dev/null",
+	                         "command break", "command continue", "f() { return 3; }; f"})
+		EXPECT_EQ(capture(line), "") << line;
 }
 
 TEST_F(BuiltinRegistryTest, ExecutorOwnedBuiltinsAreActuallyImplementedThere) {
