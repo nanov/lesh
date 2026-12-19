@@ -1014,11 +1014,17 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
                                      script_input* input) {
 	int status = _state.last_status();
 	size_t at = 0;
+	// Where each command's tree and everything it ran begins, and where the pool
+	// goes back to once the command is done (#323). Without it a script's commands
+	// were parsed one after another into the same 32 KB, and every command past
+	// that boundary parsed and ran on malloc.
+	char* const mark = _pool.at();
 	while (at < source.size()) {
 		const size_t from = at;
 		// The tree dies with this command. A function it defines COPIES its body
 		// into storage the function owns (#234, syntax::owned_subtree), so nothing
 		// the next command can reach points back into this tree or this text.
+		_pool.reset(mark);
 		const tree parsed = syntax::parse_next_command(_pool, source, at, &_state);
 		echo_if_verbose(source.substr(from, at - from), echo_when_verbose);
 		// BEFORE the command runs, not after: the whole point is that a command
@@ -1066,6 +1072,9 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 		if (input != nullptr)
 			at = input->resume_at(at, source.size());
 	}
+	// And the last command's tree goes too, or an interactive session - one call
+	// per line - would leave one tree behind per line.
+	_pool.reset(mark);
 	// The caller owns the text and may free it once this returns (#234).
 	_state.forget_source(source);
 	if (_defer_exit_trap)
@@ -1177,6 +1186,20 @@ int tree_walking_executor::run_parsed(const tree& t, source_kind kind) {
 int tree_walking_executor::run_command_list(const tree& t, node_index list,
                                             source_kind kind, int status) {
 	const node& self = t[list];
+	// EACH COMMAND GIVES ITS ARENA BACK (#323). Taken once, ABOVE everything the
+	// caller holds - the tree, a `for`'s words, a brace group's saved fds, a
+	// function call's argv - and every command in the list rewinds to it, so a
+	// loop body's commands reuse the same bytes on every iteration instead of
+	// walking the 32 KB pool off its end and falling back to malloc for each
+	// array of each command after about the twelfth turn.
+	//
+	// Sound because a command's only result is its status. What it leaves for
+	// later is copied into shell_state - variables, positional parameters,
+	// aliases, traps, a function's body - and no caller grows an array it took
+	// before this mark while the command runs. A `$( )` capture is the one that
+	// could have: its in-process lane runs a builtin and never this loop, and its
+	// forked lane runs this loop in the child, while the parent only drains.
+	char* const mark = _pool.at();
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		// `set -n`: read and parse, execute nothing. POSIX says the option is
 		// ignored by an INTERACTIVE shell, or a typo would end the session.
@@ -1187,6 +1210,7 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 		if (_state.opts().no_exec && !_state.interactive())
 			break;
 		status = run_node(t, t.child_of(self, i));
+		_pool.reset(mark);
 		_state.set_last_status(status);
 		run_pending_traps();
 		// THE COMMAND BOUNDARY (#199, step 1a of #145). One call per command, here
