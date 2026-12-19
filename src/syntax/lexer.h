@@ -123,6 +123,16 @@ public:
 	// restartable at ANY offset (#9) is what makes this a one-liner rather than a
 	// second input path.
 	constexpr void seek(uint32_t position) noexcept { _position = position; }
+
+	// zsh's parenthesised group INSIDE a command word (#347): `*(N)`,
+	// `*~(.)#`, `a(b|c)`. With it on, a `(` met after a word has begun takes
+	// the group to its matching `)` into the word, unless the word is an
+	// assignment's head (`x=(a b)` is an array) or the group is empty (`f()`
+	// is a definition). A group holding a blank, a quote or an operator is not
+	// taken, so those still lex as before. Off, `(` always ends the word, as
+	// POSIX and shglob have it. The parser turns it on from the shell's
+	// grammar options; this lexer only delimits - nothing matches a group yet.
+	constexpr void allow_word_groups(bool on) noexcept { _word_groups = on; }
 	[[nodiscard]] constexpr std::string_view source() const noexcept { return _source; }
 
 	// The bytes a token spans. Borrowed from the source, never copied.
@@ -133,11 +143,16 @@ public:
 private:
 	std::string_view _source;
 	uint32_t _position = 0;
+	bool _word_groups = false;
 	bool _incomplete = false;
 	// The last scan gave up for DEPTH rather than running out of input. Set by
 	// the const scan, read by whoever finishes the token, cleared by next(): the
 	// token's error is then nested_too_deeply, and it is not incomplete (#272).
 	mutable bool _too_deep = false;
+	// The first `((` whose scan ran out of input (#347). Every `((` after it is
+	// read as two parens without a scan: the line is unfinished either way, and
+	// scanning each of 100,000 open parens to the end was quadratic.
+	mutable uint32_t _arith_unclosed = UINT32_MAX;
 
 	[[nodiscard]] constexpr bool at_end() const noexcept { return _position >= _source.size(); }
 	[[nodiscard]] constexpr char peek(size_t ahead = 0) const noexcept {
@@ -177,7 +192,14 @@ private:
 	[[nodiscard]] uint32_t skip_quoted_or_expansion(
 		uint32_t at, bool inside_double_quotes = false,
 		bool* terminated = nullptr, bool as_command = false,
-		uint32_t* inner_close = nullptr) const noexcept;
+		uint32_t* inner_close = nullptr, bool bare_paren = false) const noexcept;
+	// The end of a `((...))` arithmetic command at `at`, or 0 when the parens
+	// there are not one (#347). See token_kind::arith_command.
+	[[nodiscard]] uint32_t scan_arith_command(uint32_t at) const noexcept;
+	// The end of zsh's numeric range `<N-M>` at `at` (either number may be
+	// absent: `<->`), or 0 when there is none (#347). Read as part of a WORD in
+	// a conditional's operand, where `<` would otherwise be an operator.
+	[[nodiscard]] uint32_t scan_numeric_range(uint32_t at) const noexcept;
 
 	// A `$(` or `$((` at `at` (the `$`): where it ends, whether it closed, and
 	// which of the two it turned out to be (#272 B-12).

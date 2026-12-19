@@ -16,6 +16,12 @@ enum class token_kind : uint16_t {
 	newline,      // significant in the shell grammar, unlike other blanks
 	word,         // anything that is not an operator
 	io_number,    // a digit run immediately before < or >
+	// `((...))` where a command may begin, the arithmetic command of zsh, bash
+	// and ksh (#347): one token over both pairs of parens. Only when the paren
+	// matching the second `(` is followed at once by the one matching the
+	// first, as for `$((`; anything else is a subshell inside a subshell, which
+	// is how `((exit 2); exit)` stays what dash reads.
+	arith_command,
 	// A comment, from `#` to the end of the line. EMITTED, not skipped (#103):
 	// a painter needs the span and a token is the lexer's only channel. The
 	// parser records comments on the tree's side list and keeps them out of the

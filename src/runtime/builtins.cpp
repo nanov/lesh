@@ -5,11 +5,13 @@
 #include "runtime/diagnostic.h"
 #include "runtime/option_word.h"
 #include "runtime/output_sink.h"
+#include "runtime/pattern.h"
 #include "substrate/args.h"
 #include "substrate/char_utils.h"
 #include "substrate/numeric.h"
 
 #include <cctype>
+#include <charconv>
 #include <cerrno>
 #include <cstdint>
 #include <csignal>
@@ -873,6 +875,210 @@ builtin_result run_test(std::string_view invoked_as, char** args, size_t count,
 	return {value ? 0 : 1};
 }
 
+// --- the directory stack: `pushd`, `popd`, `dirs` (#347) ----------------------
+//
+// zsh's, which bash shares in the parts used here. The stack's top is the
+// working directory and is never stored: state.directory_stack() holds the
+// entries below it. Each move goes through `cd`, so CDPATH, -L's logical
+// resolution and PWD/OLDPWD are cd's own, and a failed cd leaves the stack as
+// it was. Silent in a script, as zsh is; an interactive shell prints the stack
+// after a move unless pushdsilent is set, which lesh records but does not read,
+// so the interactive listing is always printed.
+//
+// B13whence's %prep runs `pushd whence.tmp/cwd` and `popd`. Cold builtins, so
+// std::string and std::vector are the plain tools.
+namespace {
+
+// `cd -- dir`, through the builtin itself.
+// cd's own diagnostic stands; the status is zsh's 1 rather than cd's 2.
+builtin_result change_directory(shell_state& state, const std::string& dir) {
+	std::string cd = "cd", dashes = "--", target = dir;
+	char* argv[] = {cd.data(), dashes.data(), target.data(), nullptr};
+	return {builtin_cd(state, argv).status != 0 ? 1 : 0};
+}
+
+// One stack entry as `dirs` writes it: under $HOME as `~/...` unless `full`.
+void put_directory(output_sink& out, std::string_view dir, const shell_state& state, bool full) {
+	const std::string_view home = state.home_directory();
+	if (!full && home.size() > 1 && dir.starts_with(home) &&
+	    (dir.size() == home.size() || dir[home.size()] == '/')) {
+		out.put('~');
+		out.put(dir.substr(home.size()));
+		return;
+	}
+	out.put(dir);
+}
+
+// `+N` counts from the top (0 is the working directory), `-N` from the bottom.
+// The index into the WHOLE stack, top included, or -1 when `arg` is not one or
+// is out of range; `is_index` says whether it was spelled as one at all.
+long stack_index(std::string_view arg, size_t whole, bool& is_index) {
+	is_index = arg.size() >= 2 && (arg[0] == '+' || arg[0] == '-') &&
+	           arg.find_first_not_of("0123456789", 1) == std::string_view::npos;
+	if (!is_index)
+		return -1;
+	const numeric_result parsed = parse_integer(arg.substr(1), numeric_site::dir_stack_index);
+	if (parsed.status != numeric_parse::ok || static_cast<uint64_t>(parsed.value) >= whole)
+		return -1;
+	const auto n = static_cast<size_t>(parsed.value);
+	return arg[0] == '+' ? static_cast<long>(n) : static_cast<long>(whole - 1 - n);
+}
+
+void print_stack(shell_state& state, bool full) {
+	output_sink out{state.captured_output()};
+	put_directory(out, state.logical_working_directory(), state, full);
+	for (const std::string& dir : state.directory_stack()) {
+		out.put(' ');
+		put_directory(out, dir, state, full);
+	}
+	out.put('\n');
+}
+
+} // namespace
+
+builtin_result builtin_dirs(shell_state& state, char** argv) {
+	bool full = false, lines = false, numbered = false;
+	size_t i = 1;
+	for (; argv[i] != nullptr && argv[i][0] == '-' && argv[i][1] != '\0'; ++i) {
+		if (std::strcmp(argv[i], "--") == 0) {
+			++i;
+			break;
+		}
+		for (const char* c = argv[i] + 1; *c != '\0'; ++c) {
+			switch (*c) {
+				case 'c': state.directory_stack().clear(); return {0};
+				case 'l': full = true; break;
+				case 'p': lines = true; break;
+				case 'v': lines = numbered = true; break;
+				default:
+					report("dirs: bad option: -%c", *c);
+					return {1};
+			}
+		}
+	}
+	// `dirs dir...` REPLACES the stack below the top with the operands.
+	if (argv[i] != nullptr) {
+		auto& stack = state.directory_stack();
+		stack.clear();
+		for (; argv[i] != nullptr; ++i)
+			stack.emplace_back(argv[i]);
+		return {0};
+	}
+	if (!lines) {
+		print_stack(state, full);
+		return {0};
+	}
+	output_sink out{state.captured_output()};
+	const std::string top = state.logical_working_directory();
+	size_t n = 0;
+	auto line = [&](std::string_view dir) {
+		if (numbered) {
+			char digits[24];
+			const char* end = std::to_chars(digits, digits + sizeof digits, n).ptr;
+			out.put(std::string_view{digits, static_cast<size_t>(end - digits)});
+			out.put('\t');
+		}
+		put_directory(out, dir, state, full);
+		out.put('\n');
+		++n;
+	};
+	line(top);
+	for (const std::string& dir : state.directory_stack())
+		line(dir);
+	return {0};
+}
+
+builtin_result builtin_pushd(shell_state& state, char** argv) {
+	size_t i = 1;
+	if (argv[i] != nullptr && std::strcmp(argv[i], "--") == 0)
+		++i;
+	auto& stack = state.directory_stack();
+	const std::string here = state.logical_working_directory();
+	if (argv[i] != nullptr && argv[i + 1] != nullptr) {
+		report("pushd: too many arguments");
+		return {1};
+	}
+	std::string target;
+	long rotate = -1;
+	if (argv[i] == nullptr) {
+		// No operand: swap the top two.
+		if (stack.empty()) {
+			report("pushd: no other directory");
+			return {1};
+		}
+		target = stack.front();
+		stack.erase(stack.begin());
+	} else if (bool is_index = false; (rotate = stack_index(argv[i], stack.size() + 1, is_index)) >= 0 ||
+	                                  is_index) {
+		if (rotate < 0) {
+			report("pushd: %s: no such entry in dir stack", argv[i]);
+			return {1};
+		}
+		if (rotate == 0)
+			return {0};
+		// `+N`: rotate so entry N is on top; the ones above it go to the bottom.
+		std::vector<std::string> whole;
+		whole.reserve(stack.size() + 1);
+		whole.push_back(here);
+		whole.insert(whole.end(), stack.begin(), stack.end());
+		std::rotate(whole.begin(), whole.begin() + rotate, whole.end());
+		target = whole.front();
+		const builtin_result moved = change_directory(state, target);
+		if (moved.status != 0)
+			return moved;
+		stack.assign(whole.begin() + 1, whole.end());
+		if (state.interactive())
+			print_stack(state, false);
+		return {0};
+	} else {
+		target = argv[i];
+	}
+	const builtin_result moved = change_directory(state, target);
+	if (moved.status != 0) {
+		if (argv[i] == nullptr)
+			stack.insert(stack.begin(), target);
+		return moved;
+	}
+	stack.insert(stack.begin(), here);
+	if (state.interactive())
+		print_stack(state, false);
+	return {0};
+}
+
+builtin_result builtin_popd(shell_state& state, char** argv) {
+	size_t i = 1;
+	if (argv[i] != nullptr && std::strcmp(argv[i], "--") == 0)
+		++i;
+	auto& stack = state.directory_stack();
+	if (stack.empty()) {
+		report("popd: directory stack empty");
+		return {1};
+	}
+	if (argv[i] != nullptr) {
+		bool is_index = false;
+		const long at = stack_index(argv[i], stack.size() + 1, is_index);
+		if (!is_index || at < 0) {
+			report("popd: %s: no such entry in dir stack", argv[i]);
+			return {1};
+		}
+		if (at > 0) {
+			// Removing an entry below the top does not move.
+			stack.erase(stack.begin() + (at - 1));
+			if (state.interactive())
+				print_stack(state, false);
+			return {0};
+		}
+	}
+	const std::string target = stack.front();
+	const builtin_result moved = change_directory(state, target);
+	if (moved.status != 0)
+		return moved;
+	stack.erase(stack.begin());
+	if (state.interactive())
+		print_stack(state, false);
+	return {0};
+}
+
 builtin_result builtin_test(shell_state& state, char** argv) {
 	const std::string_view name{argv[0]};
 	size_t count = argc_of(argv) - 1;
@@ -1080,19 +1286,59 @@ enum class unset_target : std::uint8_t {
 
 struct unset_opts {
 	unset_target target = unset_target::variables;
+	bool by_pattern = false;
 };
 
 constexpr auto kUnset = args::spec<unset_opts>(
 	args::option{'f', args::field<&unset_opts::target>, unset_target::functions}
 		.help("unset functions rather than variables"),
+	args::option{'m', args::field<&unset_opts::by_pattern>, true}
+		.help("each operand is a pattern; unset every name it matches"),
 	args::option{'v', args::field<&unset_opts::target>, unset_target::variables}
 		.help("unset variables, which is the default"));
+
+// `unset -m pattern...` (#347), zsh's: every variable, or with -f every
+// function, whose NAME the pattern matches. D07multibyte's %prep runs
+// `unset -m LC_\*`. The names are copied out before the first unset, since an
+// unset erases the table entry a view would point into; a cold path, so a
+// vector of strings is the plain tool. A readonly match is reported and the
+// rest still go, then the status is zsh's error abort, as for a named one.
+static builtin_result unset_by_pattern(shell_state& state, char** operands, bool functions) {
+	std::vector<std::string> names;
+	if (functions) {
+		for (const std::string_view name : state.function_names())
+			names.emplace_back(name);
+	} else {
+		for (const auto& row : state.variables())
+			names.emplace_back(row.name);
+	}
+	int status = 0;
+	for (; *operands != nullptr; ++operands) {
+		const prepared_pattern pattern = prepare_pattern(*operands);
+		for (const std::string& name : names) {
+			if (!pattern_match(pattern, name))
+				continue;
+			if (functions) {
+				state.unset_function(name);
+			} else if (!state.unset(name)) {
+				shell_state::report_readonly("unset", name);
+				status = 2;
+			}
+		}
+	}
+	if (status != 0 && state.opts().on(zsh_opt::opt::errorabort))
+		return {1, control_flow::normal, 1, failure_kind::operational};
+	return {status};
+}
 
 builtin_result builtin_unset(shell_state& state, char** argv) {
 	const auto parsed = args::parse(kUnset, argv);
 	if (parsed.err)
 		return {report_option_error("unset", parsed.err)};
 	size_t i = static_cast<size_t>(parsed.rest - argv);
+
+	if (parsed.opts.by_pattern) [[unlikely]]
+		return unset_by_pattern(state, argv + i, parsed.opts.target == unset_target::functions);
 
 	// `unset -f name...` removes FUNCTIONS. It used to live in the executor, because
 	// the function table did; #106 moved the table to shell state, and try_run_builtin
@@ -2327,14 +2573,29 @@ builtin_result builtin_alias(shell_state& state, char** argv) {
 	// needs, which is how alias-p.tst:93 asserts the listing is re-inputtable - a
 	// name beginning with `-` would otherwise be read as an option by a shell that
 	// has one.
-	const size_t first = first_operand(argv);
+	// zsh's `-g` (global) and `-r` (regular) flags (#347), and only those: any
+	// other word starting with `-` is still an operand, so `alias -p` is still
+	// the not-found lookup dash reports. A02alias's %prep runs `alias -g`. In
+	// every preset, as in zsh's sh emulation.
+	enum class kind : std::uint8_t { any, regular, global };
+	kind which = kind::any;
+	size_t first = 1;
+	for (; argv[first] != nullptr; ++first) {
+		const std::string_view w{argv[first]};
+		if (w.size() < 2 || w[0] != '-' || w.find_first_not_of("gr", 1) != std::string_view::npos)
+			break;
+		which = w.back() == 'g' ? kind::global : kind::regular;
+	}
+	if (first == 1)
+		first = first_operand(argv);
 
 	// No operands: every alias, sorted. It printed NOTHING before - a listing that
 	// produces no output fails every case that inspects one, and it made `unalias -a`
 	// look correct while doing nothing (#40).
 	if (argv[first] == nullptr) {
 		for (const auto& row : state.aliases())
-			print_alias(row.name, row.value);
+			if (which == kind::any || state.alias_is_global(row.name) == (which == kind::global))
+				print_alias(row.name, row.value);
 		return {0};
 	}
 	int status = 0;
@@ -2346,6 +2607,7 @@ builtin_result builtin_alias(shell_state& state, char** argv) {
 		// operand here and not a flag, and is reported as not found.
 		if (const size_t eq = arg.find('=', 1); eq != std::string_view::npos) {
 			state.set_alias(arg.substr(0, eq), arg.substr(eq + 1));
+			state.set_alias_global(arg.substr(0, eq), which == kind::global);
 		} else if (std::string_view value; state.lookup_alias(arg, value)) {
 			print_alias(arg, value);
 		} else {
@@ -3209,6 +3471,7 @@ builtin_result builtin_help(shell_state& state, char** argv);
 constexpr entry kBuiltins[] = {
 	{"true", builtin_true},   {"false", builtin_false}, {"echo", builtin_echo},
 	{"pwd", builtin_pwd, kPwd.view()},     {"cd", builtin_cd, kCd.view()},
+	{"pushd", builtin_pushd}, {"popd", builtin_popd}, {"dirs", builtin_dirs},
 	{":", builtin_colon},
 	{"exit", builtin_exit},   {"export", builtin_export, kDeclaration.view()},
 	{"unset", builtin_unset, kUnset.view()},
@@ -3404,6 +3667,7 @@ constexpr executor_builtin executor_builtin_named(std::string_view name) noexcep
 	if (name == "wait") return executor_builtin::wait;
 	if (name == "fc") return executor_builtin::fc;
 	if (name == "emulate") return executor_builtin::emulate;
+	if (name == "autoload") return executor_builtin::autoload;
 	return executor_builtin::none;
 }
 constexpr auto kExecutorRow = [] {

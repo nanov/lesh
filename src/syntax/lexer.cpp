@@ -517,7 +517,7 @@ uint32_t lexer::skip_dollar_single_quote(uint32_t at, bool* terminated) const no
 
 uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
                                          bool* terminated, bool as_command,
-                                         uint32_t* inner_close) const noexcept {
+                                         uint32_t* inner_close, bool bare_paren) const noexcept {
 	// What ONE open construct has to remember. A struct rather than the parallel
 	// arrays this began as, because the list grew past a closer: whether a single
 	// quote is a quote there, whether the level is arithmetic rather than a
@@ -624,6 +624,9 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 		} else {
 			return at;
 		}
+	} else if (first == '(' && bare_paren) {
+		// `((` with no `$`: an arithmetic command, scanned as `$((` is.
+		open(')', 1, /*single_is_ordinary=*/false, /*arithmetic=*/true);
 	} else {
 		return at;
 	}
@@ -881,6 +884,34 @@ lexer::paren_extent lexer::scan_dollar_paren(uint32_t at) const noexcept {
 	out.arithmetic = false;
 	out.end = skip_quoted_or_expansion(at, false, &out.closed, /*as_command=*/true);
 	return out;
+}
+
+uint32_t lexer::scan_numeric_range(uint32_t at) const noexcept {
+	if (char_at(at) != '<')
+		return 0;
+	uint32_t p = at + 1;
+	while (is_digit(char_at(p)))
+		++p;
+	if (char_at(p) != '-')
+		return 0;
+	++p;
+	while (is_digit(char_at(p)))
+		++p;
+	return char_at(p) == '>' ? p + 1 : 0;
+}
+
+uint32_t lexer::scan_arith_command(uint32_t at) const noexcept {
+	if (at > _arith_unclosed)
+		return 0;
+	bool closed = false;
+	uint32_t inner_close = UINT32_MAX;
+	const uint32_t end = skip_quoted_or_expansion(at, false, &closed, false, &inner_close,
+	                                              /*bare_paren=*/true);
+	if (!closed)
+		_arith_unclosed = at;
+	if (!closed || inner_close == UINT32_MAX || past_continuations(inner_close + 1) != end - 1)
+		return 0;
+	return end;
 }
 
 token lexer::lex_operator() noexcept {
@@ -1157,6 +1188,16 @@ token lexer::lex_word(lex_mode mode) noexcept {
 			continue;
 		}
 
+		// zsh's `<N-M>` inside an operand's word (#347): `[[ $n == <-> ]]`. The
+		// lexer only keeps it whole; matching it is the pattern engine's.
+		if (c == '<' && (mode == lex_mode::conditional_operand || regex)) {
+			if (const uint32_t end = scan_numeric_range(_position); end != 0) {
+				literal = false;
+				_position = end;
+				continue;
+			}
+		}
+
 		// A conditional's word carries its parenthesised groups whole, blanks and
 		// `|` inside them included (ADR-0017). Counted, so `((a)|b)` closes at the
 		// last paren; a quote or an expansion inside one was stepped over above.
@@ -1175,6 +1216,28 @@ token lexer::lex_word(lex_mode mode) noexcept {
 			}
 			++_position;
 			continue;
+		}
+
+		// zsh's group inside a word (#347); see allow_word_groups.
+		if (c == '(' && _word_groups && mode == lex_mode::command && _position > start &&
+		    _source[_position - 1] != '=') [[unlikely]] {
+			int depth = 1;
+			uint32_t p = _position + 1;
+			for (; p < _source.size() && depth > 0; ++p) {
+				const char g = _source[p];
+				if (g == '(')
+					++depth;
+				else if (g == ')')
+					--depth;
+				else if (g == ' ' || g == '\t' || g == '\n' || g == ';' || g == '&' || g == '<' ||
+				         g == '>' || g == '\'' || g == '"' || g == '`' || g == '\\' || g == '$')
+					break;
+			}
+			if (depth == 0 && p > _position + 2) {
+				literal = false;
+				_position = p;
+				continue;
+			}
 		}
 
 		if (operators_terminate && is_word_terminator(c))
@@ -1589,6 +1652,22 @@ token lexer::next(lex_mode mode) noexcept {
 		}
 	}
 
+	// `((...))` in command mode (#347): the arithmetic command, when the parens
+	// close as one. Unclosed, it is two `(` operators as before, so a line still
+	// being typed is the incomplete subshell it always was.
+	if (mode == lex_mode::command && c == '(' && char_at(past_continuations(_position + 1)) == '(') {
+		if (const uint32_t end = scan_arith_command(_position); end != 0) {
+			token t;
+			t.kind = token_kind::arith_command;
+			t.offset = _position;
+			t.length = end - _position;
+			if (skipped)
+				t.flags |= flag_preceded_by_blank;
+			_position = end;
+			return t;
+		}
+	}
+
 	// In a conditional's operand position a `(` begins a word with a group in it
 	// rather than the operator; every other terminator is the operator it always
 	// is (ADR-0017).
@@ -1597,7 +1676,8 @@ token lexer::next(lex_mode mode) noexcept {
 		is_word_terminator(c) &&
 		(mode == lex_mode::command || mode == lex_mode::conditional ||
 		 ((mode == lex_mode::conditional_operand || regex) && c != '(' &&
-		  !(regex && c == '|' && peek(1) != '|')));
+		  !(regex && c == '|' && peek(1) != '|') &&
+		  !(c == '<' && scan_numeric_range(_position) != 0)));
 	token t = operator_here ? lex_operator() : lex_word(mode);
 	if (skipped)
 		t.flags |= flag_preceded_by_blank;

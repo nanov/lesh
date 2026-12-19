@@ -419,7 +419,7 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 
 	// The operator sits immediately before the target word. `aux` holds the
 	// explicit fd, or the sentinel when none was written.
-	const token& op_token = t.token_at(self.last_token - 1);
+	const token& op_token = syntax::redirect_operator(t, self);
 	const std::string_view target_text =
 		t.text_of_token(t.token_at(self.last_token));
 
@@ -429,7 +429,16 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	// dash has.
 	expander ex = make_expander();
 	arena_array<std::string_view> fields{_pool, 2};
-	{
+	// zsh's `: >glob.tmp/{a,b}` (#347, D02glob's %prep): a target with a brace
+	// group, on an output operator, is brace-expanded into one target per word.
+	const bool braced = (t.token_at(self.last_token).flags & syntax::flag_brace) != 0 &&
+	                    self.children_count == 1 &&
+	                    (op_token.kind == token_kind::great || op_token.kind == token_kind::dgreat ||
+	                     op_token.kind == token_kind::clobber) &&
+	                    !_state.opts().on(zsh_opt::opt::ignorebraces);
+	if (braced) [[unlikely]] {
+		(void)ex.expand_word(t, t.child_of(self, 0), fields);
+	} else {
 		// Reparse the target as a standalone word so the expander sees it whole.
 		const std::string_view expanded =
 			ex.expand_value(target_text, value_context::redirection_operand);
@@ -439,7 +448,31 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	// for `dash -u -c '> $x'` rather than creating a file called the empty string.
 	if (expansion_failed(ex))
 		return false;
-	const std::string_view target = fields.empty() ? std::string_view{} : fields[0];
+	if (fields.size() > 1) [[unlikely]] {
+		// Several targets. Under multios each is opened, as zsh opens each; the
+		// output then goes to the LAST, as for `>a >b` - lesh has no tee yet.
+		// Without it they are bash's ambiguous redirect.
+		if (!_state.opts().on(zsh_opt::opt::multios)) {
+			report("%.*s: ambiguous redirect", static_cast<int>(target_text.size()),
+			       target_text.data());
+			return false;
+		}
+		const int flags = O_WRONLY | O_CREAT |
+		                  (op_token.kind == token_kind::dgreat ? O_APPEND : O_TRUNC);
+		arena_blocks names{_pool};
+		for (size_t i = 0; i + 1 < fields.size(); ++i) {
+			char* each = names.take(fields[i].size() + 1, 1);
+			std::memcpy(each, fields[i].data(), fields[i].size());
+			each[fields[i].size()] = '\0';
+			const int opened = open(each, flags, 0666);
+			if (opened == -1) {
+				report("%s: %s", each, std::strerror(errno));
+				return false;
+			}
+			close(opened);
+		}
+	}
+	const std::string_view target = fields.empty() ? std::string_view{} : fields[fields.size() - 1];
 
 	// NUL-terminate for open(2). Owned to the end of this function, which is as
 	// long as `path` is read: every open(2) and every error message below takes it
@@ -1474,6 +1507,8 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 		case node_kind::while_loop:    return run_loop(t, n, /*until=*/false);
 		case node_kind::until_loop:    return run_loop(t, n, /*until=*/true);
 		case node_kind::for_loop:      return run_for(t, n);
+		case node_kind::arith_command: return run_arith_command(t, n);
+		case node_kind::for_arith:     return run_for_arith(t, n);
 		case node_kind::case_clause:   return run_case(t, n);
 		case node_kind::conditional:   return run_conditional(t, n);
 		case node_kind::brace_group: {
@@ -1799,6 +1834,105 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 	return status;
 }
 
+// `(( expr ))` and `for (( init; test; step ))` (#347). zsh's statuses: 0 for
+// a non-zero value, 1 for zero, 2 for an expression the evaluator refused -
+// which, unlike `$((1/0))`, ends nothing: zsh carries on at the next command.
+// An empty `(( ))` is zero, so 1; an empty TEST in a `for (( ))` is true.
+int tree_walking_executor::arith_clause(std::string_view text, int empty_status) {
+	if (text.find_first_not_of(" \t\n") == std::string_view::npos)
+		return empty_status;
+	expander ex = make_expander();
+	int64_t value = 0;
+	if (ex.evaluate_arithmetic_command(text, value) != expansion_status::ok)
+		return 2;
+	return value != 0 ? 0 : 1;
+}
+
+namespace {
+
+// The expression inside `((...))`: the token's text, line continuations
+// already removed, less the two parens at each end.
+std::string_view arith_interior(std::string_view whole) {
+	return whole.size() >= 4 ? whole.substr(2, whole.size() - 4) : std::string_view{};
+}
+
+// Where the next top-level `;` of a `for (( ))` interior is, from `from`:
+// quotes and nested parens, braces and brackets are stepped over, so a `;` in a
+// `$( )` or `${x;}` does not split. npos when there is none.
+size_t arith_separator(std::string_view text, size_t from) {
+	int depth = 0;
+	char quote = 0;
+	for (size_t i = from; i < text.size(); ++i) {
+		const char c = text[i];
+		if (quote != 0) {
+			if (c == '\\' && quote == '"')
+				++i;
+			else if (c == quote)
+				quote = 0;
+			continue;
+		}
+		switch (c) {
+			case '\\': ++i; break;
+			case '\'': case '"': case '`': quote = c; break;
+			case '(': case '{': case '[': ++depth; break;
+			case ')': case '}': case ']': --depth; break;
+			case ';': if (depth == 0) return i; break;
+			default: break;
+		}
+	}
+	return std::string_view::npos;
+}
+
+} // namespace
+
+int tree_walking_executor::run_arith_command(const tree& t, node_index n) {
+	arena_blocks blocks{_pool};
+	return arith_clause(
+		arith_interior(joined_text(t.text_of_token(t.token_at(t[n].first_token)), blocks)), 1);
+}
+
+int tree_walking_executor::run_for_arith(const tree& t, node_index n) {
+	const node& self = t[n];
+	if (self.children_count == 0)
+		return 0;
+	arena_blocks blocks{_pool};
+	const std::string_view interior =
+		arith_interior(joined_text(t.text_of_token(t.token_at(self.first_token + 1)), blocks));
+	const size_t first_semi = arith_separator(interior, 0);
+	const size_t second_semi =
+		first_semi == std::string_view::npos ? first_semi : arith_separator(interior, first_semi + 1);
+	if (second_semi == std::string_view::npos) {
+		report("syntax error in for (( )): two `;` expected");
+		return 2;
+	}
+	const std::string_view init = interior.substr(0, first_semi);
+	const std::string_view test = interior.substr(first_semi + 1, second_semi - first_semi - 1);
+	const std::string_view step = interior.substr(second_semi + 1);
+
+	if (arith_clause(init, 0) == 2)
+		return 2;
+	const loop_scope inside{*this};
+	int status = 0;
+	for (uint64_t iteration = 0; iteration < kMaxLoopIterations; ++iteration) {
+		const int cond = arith_clause(test, 0);
+		if (cond == 2)
+			return 2;
+		if (cond != 0)
+			break;
+		status = run_node(t, t.child_of(self, 0));
+		if (_exit_requested)
+			return status;
+		if (_flow != control_flow::normal) {
+			bool should_break = false;
+			if (!consume_loop_flow(should_break) || should_break || _flow != control_flow::normal)
+				return status;
+		}
+		if (arith_clause(step, 0) == 2)
+			return 2;
+	}
+	return status;
+}
+
 int tree_walking_executor::run_case(const tree& t, node_index n) {
 	const node& self = t[n];
 	if (self.children_count == 0)
@@ -1872,6 +2006,179 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 		}
 	}
 	return 0;  // POSIX: no matching pattern is status zero
+}
+
+// --- `autoload` (#347) ---------------------------------------------------------
+//
+// zsh's, as far as a script needs it: `autoload [-Uz] name...` marks each name
+// as a function whose definition is read from the first directory of $fpath
+// holding a file of that name, on the first call. Z01is-at-least's %prep is
+// `autoload -Uz is-at-least`.
+//
+// THE MARK IS A STUB FUNCTION, so the command search is untouched: a call finds
+// `name` in the function table like any other, and the stub's body loads the
+// real definition over itself with `autoload +X` and calls it with the same
+// arguments. A function that redefines itself while running is ordinary shell
+// (the table counts references to a body), so nothing new is needed for that.
+// A name that is already a function is left as it is, as zsh does.
+//
+// Loading is zsh's rule without KSH_AUTOLOAD: the file's text is the
+// function's BODY - unless the file is nothing but a definition of `name`,
+// which is then run to define it. An absolute operand names the file itself
+// and the function is its last component.
+//
+// $fpath is read as an Array when set and FPATH's colon list otherwise: lesh
+// does not yet tie the two as zsh does, and FPATH is what the environment
+// carries. -U (no alias expansion) and -z/-k (the style) are accepted and not
+// read; -X, which only means something inside the function being loaded, is
+// refused.
+namespace {
+
+[[nodiscard]] bool plain_function_name(std::string_view name) {
+	if (name.empty())
+		return false;
+	for (const char c : name) {
+		const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+		if (!alnum && c != '_' && c != '-' && c != '.' && c != ':' && c != '+' && c != '@')
+			return false;
+	}
+	return true;
+}
+
+// Whether `t` is a single definition of the function `name` and nothing else.
+[[nodiscard]] bool defines_only(const tree& t, std::string_view name) {
+	if (t.has_errors())
+		return false;
+	node_index at = t.root();
+	for (;;) {
+		const node& n = t[at];
+		if (n.kind == node_kind::function_definition)
+			return t.text_of_token(t.token_at(n.aux)) == name;
+		if ((n.kind != node_kind::program && n.kind != node_kind::compound_list &&
+		     n.kind != node_kind::pipeline) ||
+		    n.children_count != 1)
+			return false;
+		at = t.child_of(n, 0);
+	}
+}
+
+} // namespace
+
+int tree_walking_executor::load_function(std::string_view name, const std::string& file) {
+	std::string text;
+	{
+		const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			return -1;
+		char chunk[4096];
+		for (;;) {
+			const ssize_t got = ::read(fd, chunk, sizeof chunk);
+			if (got < 0 && errno == EINTR)
+				continue;
+			if (got <= 0)
+				break;
+			text.append(chunk, static_cast<size_t>(got));
+		}
+		::close(fd);
+	}
+	{
+		buffer_pool pool{BUFFER_POOL_SIZE};
+		const tree t = syntax::parse(pool, text, &_state);
+		if (defines_only(t, name))
+			return run_source(text, false, file);
+	}
+	std::string wrapped;
+	wrapped.reserve(text.size() + name.size() + 8);
+	wrapped.append(name);
+	wrapped.append("() {\n");
+	wrapped.append(text);
+	wrapped.append("\n}");
+	return run_source(wrapped, false, file);
+}
+
+int tree_walking_executor::run_autoload(char** argv) {
+	bool load_now = false;
+	size_t i = 1;
+	for (; argv[i] != nullptr && (argv[i][0] == '-' || argv[i][0] == '+') && argv[i][1] != '\0';
+	     ++i) {
+		if (std::strcmp(argv[i], "--") == 0) {
+			++i;
+			break;
+		}
+		const bool plus = argv[i][0] == '+';
+		for (const char* c = argv[i] + 1; *c != '\0'; ++c) {
+			if (*c == 'X' && plus) {
+				load_now = true;
+			} else if (std::strchr("UzktTdw", *c) == nullptr) {
+				report("autoload: bad option: %c%c", argv[i][0], *c);
+				return 1;
+			}
+		}
+	}
+	int status = 0;
+	for (; argv[i] != nullptr; ++i) {
+		const std::string_view operand{argv[i]};
+		const size_t slash = operand.rfind('/');
+		const std::string_view name =
+			slash == std::string_view::npos ? operand : operand.substr(slash + 1);
+		if (!plain_function_name(name)) {
+			report("autoload: %s: bad function name", argv[i]);
+			status = 1;
+			continue;
+		}
+		if (!load_now) {
+			if (_state.has_function(name))
+				continue;
+			std::string stub;
+			stub.append(name);
+			stub.append("() { autoload +X ");
+			stub.append(operand[0] == '/' ? operand : name);
+			stub.append(" && ");
+			stub.append(name);
+			stub.append(" \"$@\"; }");
+			if (run_source(stub) != 0)
+				status = 1;
+			continue;
+		}
+		// The candidate files: the operand itself when absolute, or `dir/name`
+		// for each directory of $fpath, first match wins.
+		std::vector<std::string> dirs;
+		if (operand[0] == '/') {
+			dirs.emplace_back(operand.substr(0, slash == 0 ? 1 : slash));
+		} else if (parameter_value fpath; _state.lookup_value("fpath", fpath) && fpath.is_array) {
+			for (uint32_t k = 0; k < fpath.elements.count; ++k)
+				dirs.emplace_back(fpath.elements[k]);
+		} else if (std::string_view list; _state.lookup("FPATH", list)) {
+			size_t at = 0;
+			while (at <= list.size()) {
+				const size_t colon = list.find(':', at);
+				dirs.emplace_back(list.substr(at, colon == std::string_view::npos ? list.npos
+				                                                                  : colon - at));
+				if (colon == std::string_view::npos)
+					break;
+				at = colon + 1;
+			}
+		}
+		int loaded = -1;
+		for (const std::string& dir : dirs) {
+			std::string file = dir.empty() ? std::string{"."} : dir;
+			file += '/';
+			file.append(name);
+			struct stat info{};
+			if (::stat(file.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
+				continue;
+			loaded = load_function(name, file);
+			break;
+		}
+		if (loaded < 0) {
+			report("autoload: %.*s: function definition file not found",
+			       static_cast<int>(name.size()), name.data());
+			status = 1;
+		} else if (loaded != 0) {
+			status = loaded;
+		}
+	}
+	return status;
 }
 
 // Parses and runs source in THIS environment. `eval` and `.` both need it, and
@@ -2769,7 +3076,7 @@ bool tree_walking_executor::redirections_fit_spawn(const tree& t, node_index com
 		const std::string_view target = t.text_of_token(t.token_at(r.last_token));
 		if (!expands_without_effects(target, _state.opts().error_on_unset))
 			return false;
-		const token_kind op = t.token_at(r.last_token - 1).kind;
+		const token_kind op = syntax::redirect_operator(t, r).kind;
 		switch (op) {
 			case token_kind::less:
 			case token_kind::dgreat:
@@ -4064,6 +4371,8 @@ bool tree_walking_executor::try_run_executor_builtin(
 				return static_cast<tree_walking_executor*>(self)->run_eval_builtin(source);
 			},
 			this);
+	} else if (which == executor_builtin::autoload) {
+		status = run_autoload(argv.data());
 	} else if (which == executor_builtin::fc) {
 		// `fc -s` and `fc -e` run what they found as `eval` runs its operands.
 		status = run_fc(
@@ -5038,7 +5347,7 @@ node_index lone_input_redirection(const tree& inner) noexcept {
 		return syntax::no_node;
 	const node_index redirect = inner.child_of(command, 0);
 	const node& r = inner[redirect];
-	if (r.kind != node_kind::redirect || inner.token_at(r.last_token - 1).kind != token_kind::less)
+	if (r.kind != node_kind::redirect || syntax::redirect_operator(inner, r).kind != token_kind::less)
 		return syntax::no_node;
 	if (r.aux != 0xFFFFFFFFu && r.aux != STDIN_FILENO)
 		return syntax::no_node;

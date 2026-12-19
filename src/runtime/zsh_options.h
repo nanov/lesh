@@ -135,7 +135,8 @@ inline constexpr std::array<zsh_option, 185> kZshRows = {{
 //          so until a row is meant to differ.
 //   bash = sh, except that bash expands braces, takes `!` history at a prompt
 //          and fills BASH_REMATCH, where zsh's sh emulation does none of the
-//          three (D1): ignorebraces off, banghist and bashrematch on.
+//          three (D1): ignorebraces off, banghist and bashrematch on - and
+//          ignoreclosebraces on, so a sole `}` is still a word (#347).
 [[nodiscard]] constexpr uint8_t with_lesh_columns(const zsh_option& o) noexcept {
 	uint8_t m = o.mask;
 	if ((m & Z) != 0)
@@ -145,6 +146,10 @@ inline constexpr std::array<zsh_option, 185> kZshRows = {{
 		bash = true;
 	else if (o.name == "ignorebraces")
 		bash = false;
+	// bash reads a sole `}` as a word, so with braces expanding it needs the
+	// other half off too (#347).
+	else if (o.name == "ignoreclosebraces")
+		bash = true;
 	if (bash)
 		m |= B;
 	return m;
@@ -233,6 +238,12 @@ enum class opt : uint8_t {
 	bashrematch,          // `=~` fills BASH_REMATCH, not MATCH/match
 	casematch,            // `=~` is case-sensitive
 	ignorebraces,         // no brace expansion
+	ignoreclosebraces,    // a sole `}` is an ordinary word (#347)
+	shglob,               // no `<N-M>` numeric ranges in `[[ == ]]` (#347)
+	// A redirection target that brace-expands to several words opens each
+	// (#347). PARTIAL: the output goes to the last, as for `>a >b` - there is
+	// no tee yet. Off, several words are an ambiguous redirect, as in bash.
+	multios,
 	localoptions,
 	localtraps,
 	localpatterns,
@@ -246,7 +257,7 @@ enum class opt : uint8_t {
 };
 inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> kOptNames = {
 	"shwordsplit", "globsubst", "ksharrays", "posixidentifiers", "posixbuiltins",
-	"bashrematch", "casematch", "ignorebraces", "localoptions", "localtraps",
+	"bashrematch", "casematch", "ignorebraces", "ignoreclosebraces", "shglob", "multios", "localoptions", "localtraps",
 	"localpatterns", "lastpipe", "rematchquoteliteral", "newerthanmissing",
 	"rematcherrorstatus", "errorabort", "zshdiagnostics",
 };

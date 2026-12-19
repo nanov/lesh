@@ -384,6 +384,16 @@ int tree_walking_executor::condition_regex(std::string_view subject, std::string
 	return 0;
 }
 
+// `==`'s pattern, with zsh's numeric ranges outside shglob (#347). The range
+// scan runs only when the pattern has a `<` at all, so a pattern without one
+// costs one memchr.
+bool tree_walking_executor::condition_match(std::string_view pattern, std::string_view text) const {
+	if (pattern.find('<') != std::string_view::npos && !_state.opts().on(zsh_opt::opt::shglob) &&
+	    numeric_range_in(pattern)) [[unlikely]]
+		return pattern_match_numeric(pattern, text);
+	return pattern_match(pattern, text);
+}
+
 int tree_walking_executor::condition_binary(const tree& t, const node& self, expander& ex,
                                             arena_array<std::string_view>& scratch) {
 	const auto op = static_cast<cond_op>(self.aux);
@@ -395,8 +405,8 @@ int tree_walking_executor::condition_binary(const tree& t, const node& self, exp
 		return kExpansionError;
 	const auto truth = [](bool b) { return b ? 0 : 1; };
 	switch (op) {
-		case cond_op::str_eq: return truth(pattern_match(right, left));
-		case cond_op::str_ne: return truth(!pattern_match(right, left));
+		case cond_op::str_eq: return truth(condition_match(right, left));
+		case cond_op::str_ne: return truth(!condition_match(right, left));
 		case cond_op::str_lt: return truth(left < right);
 		case cond_op::str_gt: return truth(left > right);
 		case cond_op::regex:  return condition_regex(left, right);

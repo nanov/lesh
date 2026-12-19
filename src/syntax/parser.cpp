@@ -100,6 +100,10 @@ enum class reserved {
 	// `[[` (#320). Reserved in EVERY mode, as in bash and zsh (owner,
 	// 2026-12-19); `]]` is not a reserved word, only what closes one.
 	kw_dlbracket,
+	// `function name { ... }` (#347), ksh's and zsh's and bash's. POSIX lists
+	// `function` among the words that MAY be reserved, so reserving it is
+	// within the floor; dash does not, and runs a command called `function`.
+	kw_function,
 };
 
 reserved reserved_of(std::string_view text) noexcept {
@@ -120,6 +124,7 @@ reserved reserved_of(std::string_view text) noexcept {
 	if (text == "}") return reserved::kw_rbrace;
 	if (text == "!") return reserved::kw_bang;
 if (text == "[[") return reserved::kw_dlbracket;
+	if (text == "function") return reserved::kw_function;
 	return reserved::none;
 }
 
@@ -163,6 +168,11 @@ public:
 		  _aliases(aliases), _input_cursor(from),
 		  _max_depth(context == parse_context::reactor ? kMaxReactorParseDepth
 		                                               : kMaxParseDepth) {
+		_global_aliases = aliases != nullptr && aliases->has_global_aliases();
+		const uint8_t grammar = aliases != nullptr ? aliases->grammar_options() : 0;
+		_close_braces = (grammar & alias_source::close_brace_ends_command) != 0;
+		_word_groups = (grammar & alias_source::groups_in_words) != 0;
+		_lexer.allow_word_groups(_word_groups);
 		fill();
 	}
 
@@ -227,8 +237,8 @@ public:
 			// every offset the lexer reports is still its true position in the text
 			// the user typed. That is the whole reason the lexer takes (source,
 			// position) and owns neither (#9).
-			_lexer = lexer(_tree.source().substr(0, entry.interior.end()),
-			               entry.interior.offset);
+			_lexer = word_lexer(_tree.source().substr(0, entry.interior.end()));
+			_lexer.seek(entry.interior.offset);
 			_index = 0;
 			fill();
 			const uint32_t node_begin = static_cast<uint32_t>(_tree.node_count());
@@ -693,6 +703,35 @@ private:
 		accept_keyword();  // `for`
 		_plain_word_position = false;
 		parse_error defect = parse_error::none;
+
+		// `for (( init; test; step ))` (#347), zsh's, bash's and ksh's: the token
+		// after `for` is the arithmetic, then an optional `;` and newlines, then
+		// a do-group or, as zsh allows, a brace group.
+		if (peek().kind == token_kind::arith_command) {
+			advance();
+			if (peek().kind == token_kind::semi)
+				advance();
+			skip_newlines();
+			if (peek_reserved() == reserved::kw_lbrace) {
+				_scratch.push(parse_brace_group());
+			} else if (peek_reserved() != reserved::kw_do && peek().kind == token_kind::word) {
+				// zsh's short form, `for (( ... )) command`.
+				_scratch.push(parse_command_or_compound());
+			} else {
+				if (require(reserved::kw_do, defect))
+					_scratch.push(require_list(parse_compound_list(), defect));
+				require(reserved::kw_done, defect);
+			}
+			if (_scratch.size() == mark)
+				record_missing(defect, parse_error::missing_operand);
+			node n;
+			n.kind = node_kind::for_arith;
+			n.error = defect;
+			n.first_token = first;
+			n.last_token = _index > first ? _index - 1 : first;
+			commit_children(n, mark);
+			return _tree.add_node(n);
+		}
 
 		// `for name` - the one compound command whose operand is a WORD rather than a
 		// list, and the grammar makes it mandatory in all three productions. `for ; do
@@ -1325,6 +1364,40 @@ private:
 		return _tree.add_node(n);
 	}
 
+	// `function name [()] body` (#347). The same function_definition node as
+	// `name() body`, its first token the keyword; an optional `()` after the
+	// name, then newlines, then any compound command. zsh's several names
+	// (`function a b { }`) are not taken: the node holds one.
+	node_index parse_function_keyword() noexcept {
+		const uint32_t first = _index;
+		const uint32_t mark = mark_scratch();
+		_plain_word_position = true;
+		accept_keyword();  // `function`
+		_plain_word_position = false;
+		parse_error defect = parse_error::none;
+		uint32_t name_token = _index;
+		if (peek().kind == token_kind::word && peek_reserved() == reserved::none)
+			name_token = advance();
+		else
+			record_missing(defect, parse_error::missing_operand);
+		if (peek().kind == token_kind::lparen) {
+			advance();
+			require(token_kind::rparen, defect);
+		}
+		skip_newlines();
+		if (defect == parse_error::none)
+			_scratch.push(parse_command_or_compound());
+
+		node n;
+		n.kind = node_kind::function_definition;
+		n.error = defect;
+		n.first_token = first;
+		n.last_token = _index > first ? _index - 1 : first;
+		n.aux = name_token;
+		commit_children(n, mark);
+		return _tree.add_node(n);
+	}
+
 	// POSIX permits redirections AFTER a compound command: `if ...; fi > file`
 	// redirects the whole construct. They are attached to the compound node so the
 	// executor applies them around it.
@@ -1377,6 +1450,12 @@ private:
 		substitute_word();
 		if (peek().kind == token_kind::lparen)
 			return attach_trailing_redirects(parse_subshell());
+		if (peek().kind == token_kind::arith_command) {
+			node n;
+			n.kind = node_kind::arith_command;
+			n.first_token = n.last_token = advance();
+			return attach_trailing_redirects(_tree.add_node(n));
+		}
 		if (at_function_definition())
 			return parse_function_definition();
 		switch (peek_reserved()) {
@@ -1387,6 +1466,7 @@ private:
 			case reserved::kw_case:   return attach_trailing_redirects(parse_case());
 			case reserved::kw_lbrace: return attach_trailing_redirects(parse_brace_group());
 			case reserved::kw_dlbracket: return attach_trailing_redirects(parse_conditional());
+			case reserved::kw_function: return parse_function_keyword();
 			default:                  return parse_command(required);
 		}
 	}
@@ -1475,6 +1555,8 @@ private:
 				}
 				if (eligible)
 					substitute_word();
+				else if (_global_aliases)
+					substitute_global();
 				return;
 			}
 			eligible = eligible || _alias_stack.back().trailing_blank;
@@ -1529,6 +1611,44 @@ private:
 		// clause with `c p`.
 		if (eligible)
 			substitute_word();
+		else if (_global_aliases)
+			substitute_global();
+	}
+
+	// A lexer over an alias body or a sub-parse's interior, told what the
+	// input's lexer was told (#347).
+	[[nodiscard]] lexer word_lexer(std::string_view text) const noexcept {
+		lexer l{text};
+		l.allow_word_groups(_word_groups);
+		return l;
+	}
+
+	// zsh's GLOBAL ALIAS (#347): an unquoted word that names one is replaced
+	// wherever it stands, as it is drawn - the argument, the redirection target
+	// and the command word alike, so a global alias in command position is
+	// substituted here and its replacement is then offered to
+	// try_substitute_alias like any other command word. Only while the table
+	// had one when the parse began: a shell without global aliases pays the
+	// flag test per word and nothing else.
+	void substitute_global() noexcept {
+		if (_aliases == nullptr || peek().kind != token_kind::word || peek().is_error() ||
+		    (peek().flags & syntax::flag_literal) == 0 ||
+		    _alias_stack.size() >= static_cast<size_t>(kMaxAliasDepth))
+			return;
+		std::string_view value;
+		if (!_aliases->lookup_global_alias(text_of_token(_index), value))
+			return;
+		for (const auto& frame : _alias_stack)
+			if (frame.text == value)
+				return;
+		const uint32_t invoked_at = peek().offset;
+		const std::string_view spelled = text_of_token(_index);
+		const bool trailing_blank =
+			!value.empty() && (value.back() == ' ' || value.back() == '\t');
+		_alias_stack.push_back(
+			{word_lexer(value), value, _tree.add_text_region(value, spelled, invoked_at), trailing_blank});
+		_alias_depth = _alias_stack.size();
+		fill();
 	}
 
 	[[nodiscard]] const token& peek() const noexcept { return _tree.token_at(_index); }
@@ -1652,6 +1772,13 @@ private:
 				_scratch.push(parse_redirect());
 				continue;
 			}
+
+			// zsh's sole `}` (#347): after the first word it closes the command, and
+			// the brace group's `}` test then takes it, as `echo x; }` would.
+			if (_close_braces && _scratch.size() > mark && t.kind == token_kind::word &&
+			    (t.flags & syntax::flag_literal) != 0 && t.length == 1 &&
+			    text_of_token(_index) == "}") [[unlikely]]
+				break;
 
 			if (t.kind == token_kind::word) {
 				// POSIX substitutes an alias for the COMMAND WORD, which is the first
@@ -1870,11 +1997,16 @@ private:
 			// CONTINUATION, which quotes nothing.
 			char joined[64];
 			std::string_view name;
+			// A word with real quoting is looked up AS SPELLED, quotes and all
+			// (#347): zsh's `alias '\bar=echo'` names an alias `\bar` that the
+			// command word `\bar` runs, while `\ls` still bypasses `ls` - there is
+			// no alias spelled `\ls`. POSIX alias names cannot hold a quote, so
+			// the lookup can only find a name zsh's rules made.
 			if ((peek().flags & syntax::flag_literal) != 0)
 				name = text_of_token(_index);
 			else if (!name_across_line_continuations(text_of_token(_index), joined,
 			                                        sizeof joined, name))
-				return;
+				name = text_of_token(_index);
 
 			std::string_view value;
 			if (!_aliases->lookup_alias(name, value))
@@ -1904,7 +2036,7 @@ private:
 			const bool trailing_blank =
 				!value.empty() && (value.back() == ' ' || value.back() == '\t');
 			_alias_stack.push_back(
-				{lexer{value}, value,
+				{word_lexer(value), value,
 				 _tree.add_text_region(value, spelled, invoked_at), trailing_blank});
 			_alias_depth = _alias_stack.size();
 			fill();
@@ -2216,6 +2348,15 @@ private:
 	std::vector<pending_here_doc> _pending_here_docs;
 	std::vector<alias_frame> _alias_stack;
 	const alias_source* _aliases = nullptr;
+	// The table had a global alias when this parse began (#347): only then is
+	// every word drawn looked up as one. See substitute_global.
+	bool _global_aliases = false;
+	// A sole `}` ends the simple command it stands in (#347). See
+	// alias_source::close_brace_ends_command.
+	bool _close_braces = false;
+	// `(` inside a word opens a group of it (#347). Every lexer the parse makes
+	// - the input's and each alias body's - is told.
+	bool _word_groups = false;
 	// The word about to be drawn stands where the grammar accepts NO reserved word,
 	// so the alias table applies to it even if it spells one. POSIX 2.4 recognises a
 	// reserved word only where one can appear, and the `for` NAME is the position

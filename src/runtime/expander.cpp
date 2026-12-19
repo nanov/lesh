@@ -2678,11 +2678,13 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 		return expansion_status::ok;
 
 	// Brace expansion, on the words that are argument lists: a command's words,
-	// a `for` list's and an array literal's - never a pattern, a case subject or
-	// a redirection target, which is where zsh and bash leave it too. Not at
-	// all under ignorebraces (#329: the sh preset, as zsh's sh emulation and
-	// dash have it).
-	if ((tok.flags & syntax::flag_brace) != 0 && !one_value &&
+	// a `for` list's and an array literal's - never a pattern or a case subject,
+	// which is where zsh and bash leave it too. A redirection target too (#347):
+	// zsh expands `>{a,b}` into two targets, and the executor asks for the
+	// fields only then. Not at all under ignorebraces (#329: the sh preset, as
+	// zsh's sh emulation and dash have it).
+	if ((tok.flags & syntax::flag_brace) != 0 &&
+	    (!one_value || role == syntax::word_role::redirect_target) &&
 	    !_options.on(zsh_opt::opt::ignorebraces)) [[unlikely]] {
 		_brace_words = 0;
 		return expand_braces(text, ctx, out, 0);

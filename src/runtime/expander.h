@@ -312,6 +312,13 @@ public:
 	[[nodiscard]] std::string_view expand_value(std::string_view text,
 	                                            value_context context) noexcept;
 
+	// The expression of a `(( ))` or `for (( ))` (#347), expanded and evaluated
+	// as `$(( ))`'s interior is. A refusal is reported here.
+	[[nodiscard]] expansion_status evaluate_arithmetic_command(std::string_view text,
+	                                                           int64_t& value) noexcept {
+		return evaluate_arithmetic(text, value);
+	}
+
 private:
 	// Which of POSIX's word-expansion treatments apply to a piece of text.
 	//

@@ -398,6 +398,11 @@ public:
 	// behind - must not be believed by either.
 	[[nodiscard]] std::string logical_working_directory() const;
 
+	// zsh's directory stack (#347): the entries BELOW the top, which is always
+	// the working directory itself, nearest first. `pushd`, `popd` and `dirs`
+	// are its only writers and readers; a cold path, so a vector of strings.
+	[[nodiscard]] std::vector<std::string>& directory_stack() noexcept { return _dir_stack; }
+
 	// --- marking a name: export and readonly ----------------------------------
 	//
 	// ONE RULE, because POSIX asks both builtins the same question and answers it
@@ -958,11 +963,30 @@ public:
 	// once per batch as the variable batch setters do.
 	void set_alias(std::string_view name, std::string_view value, origin where,
 	               size_t still_to_come);
+	// zsh's `alias -g` and `alias -r` (#347): makes `name` global or regular.
+	// A global alias is substituted for an unquoted word in ANY position, not
+	// only a command word; lookup_alias answers both kinds.
+	void set_alias_global(std::string_view name, bool global) noexcept;
+	[[nodiscard]] bool alias_is_global(std::string_view name) const noexcept;
 	// False when there was no such alias, which POSIX makes an error for `unalias`.
 	bool unset_alias(std::string_view name);
 	// `unalias -a`.
-	void clear_aliases() noexcept { _aliases.clear(); }
+	void clear_aliases() noexcept {
+		_aliases.clear();
+		_global_aliases = 0;
+	}
 	[[nodiscard]] bool lookup_alias(std::string_view name, std::string_view& value) const override;
+	[[nodiscard]] bool has_global_aliases() const noexcept override { return _global_aliases != 0; }
+	[[nodiscard]] uint8_t grammar_options() const noexcept override {
+		uint8_t g = 0;
+		if (!_options.on(zsh_opt::opt::ignorebraces) && !_options.on(zsh_opt::opt::ignoreclosebraces))
+			g |= close_brace_ends_command;
+		if (!_options.on(zsh_opt::opt::shglob))
+			g |= groups_in_words;
+		return g;
+	}
+	[[nodiscard]] bool lookup_global_alias(std::string_view name,
+	                                       std::string_view& value) const override;
 	[[nodiscard]] bool has_aliases() const noexcept { return !_aliases.empty(); }
 
 	// Every alias, sorted by name, for the listing form of `alias`. Sorted for the
@@ -1528,7 +1552,11 @@ private:
 		explicit alias_entry(std::string_view v, origin w = {}) : value(v), where(w) {}
 		std::string value;
 		origin where{};
+		bool global = false;  // `alias -g` (#347)
 	};
+	// How many entries of _aliases are global: the parser asks for a word's
+	// global alias only while this is non-zero (#347).
+	size_t _global_aliases = 0;
 	// The one body of both public `set` forms; `where` may be null.
 	[[nodiscard]] bool set_variable(std::string_view name, std::string_view value, const origin* where,
 	                                size_t still_to_come);
@@ -1553,6 +1581,7 @@ private:
 	std::unordered_map<std::string, alias_entry, lesh::transparent_string_hash, std::equal_to<>> _aliases;
 	// Interned origin file names (#276); an origin's `file` is an index + 1.
 	std::vector<std::string> _origin_files;
+	std::vector<std::string> _dir_stack;
 	std::array<origin, kOptionCount> _option_origins{};
 	std::unordered_map<std::string, function_definition, lesh::transparent_string_hash,
 	                   std::equal_to<>> _functions;
