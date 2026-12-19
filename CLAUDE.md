@@ -50,6 +50,16 @@ differential harnesses (vs `gls`, `/bin/ls`, coreutils) are not measurement and
 stay with the agent. Exception: a ticket whose acceptance criterion is itself a
 release-binary measurement (an RSS curve, a bench number) keeps that one check.
 
+**A merge also runs the release `lesh_tests` on the default build** (#350,
+ADR-0019). Debug forces the system allocator and LuaJIT's own heap, so the
+sanitized gate never executes mimalloc behind `lesh::tl::alloc` or the Lua hook
+in `src/lua/runtime.cpp`, and a block handed to the wrong heap goes unnoticed
+there. No CMake test preset covers it; the command is
+`cmake --preset release && cmake --build --preset release -j8 &&
+./build/release/lesh_tests` (about 90 s). `./build/release/lesh --version` says
+which allocators the binary has; the release preset's default is
+`allocator: mimalloc` on every platform and `lua allocator: mimalloc` on macOS.
+
 **There is ONE shell.** `LESH_FRONTEND` and `spec_run.py --frontend` are gone with
 `src/legacy/` (#28); nothing reads the variable, and the corpus runs on one axis.
 A command remembered from an older session that still sets it is harmless, and its
