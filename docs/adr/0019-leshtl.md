@@ -435,6 +435,73 @@ first walk against 1511. The base reused one `thread_local` dedup table across
 stores; each store now grows its own once. A shell holds one store, so the
 first walk of a cold process (the row above) is the case that matters.
 
+## Stage 6a: the lower layers
+
+`src/substrate/`, `src/syntax/`, `src/main.cpp` and every file in
+`src/runtime/` except `builtins.cpp` and `builtins.h` name no banned type.
+The guard holds `src/substrate/` and `src/syntax/` as whole directories.
+
+**A variable's value is a `tl::small_string`** (`leshtl/small_string.h`). It
+is 24 bytes, the same as libc++'s `std::string`, so `variable` keeps its
+size. Up to 23 bytes live inline. The last byte holds `23 - size`, so a full
+inline value ends in a zero that is also its NUL. A longer value is a
+`tl::alloc` block whose capacity word carries a tag bit. A write that fits
+reuses the bytes the value already has, inline or on the heap, and a value
+that grows takes a block at least twice the old one. libc++'s string already
+had a 22-byte buffer and reused its capacity, which is why the #322 loops do
+not move: the gain is that the value goes through `tl::alloc` and that the
+type is lesh's.
+
+Also new in leshtl: `tl::decimal` (an integer's digits on the stack, for
+`std::to_string`), `tl::nul_terminated` (a C string for a system call, on the
+stack up to 255 bytes), and `erase`, `insert`, `erase_if` on `tl::vector`.
+`tl::free` tests for null inline, because an empty container's destructor
+calling into the allocator cost the while loop 0.8%.
+
+What else changed on the hot path:
+
+- A command's prefix assignments (`IFS= read -r line`) are saved on one stack
+  the executor keeps, with a mark per command, instead of a vector per
+  command. `read` keeps its line, flags and fields between calls.
+- Here-documents strip tabs and expand into the arena.
+- The `PATH` search builds candidates in a `PATH_MAX` buffer.
+- `expander::append` copies a run of bytes with one `memcpy`. It pushed one
+  byte at a time with a capacity check each, which made `s=$s.x` cost about
+  15 instructions per byte of `s`.
+- `cd` calls `chdir(2)`, not `std::filesystem::current_path`. `main` reads a
+  script or stdin with `read(2)`, not an `ifstream` or `std::cin`.
+
+`history_console::for_each_event_newest_first` takes a `tl::function_ref`;
+its one override is in `ui/session.cpp`. The console interfaces in
+`builtins.h` (bind, prompt, lua, zoxide, atuin) still pass `std::string` and
+`std::vector`, because their implementations are in `ui/`, `leshper/`, `lua/`
+and `leshnici/`. They move with those layers.
+
+`dyld_info -imports` on the release system-allocator build: libc++ 50 before,
+43 after (`cin`, `cout`, `cerr`, `filesystem::__current_path`,
+`error_code::message`, `system_category`, one `basic_string::insert`);
+libc++abi stays at 25. Every remaining libc++ name is pulled in by `ui/`,
+`lua/`, `leshper/` or `leshnici/`, except `logic_error`, `length_error` and
+`out_of_range`, which `std::string_view::substr` and the containers' size
+checks pull in from every layer.
+
+Release, system allocator, instructions retired, median of 5, base e143781,
+all binaries in one directory:
+
+| case | before | after | change |
+|---|---:|---:|---:|
+| `lesh -c true` | 23.88 M | 23.99 M | +0.5% |
+| #322 while loop | 6932 M | 6902 M | -0.4% |
+| #322 function loop | 8361 M | 8324 M | -0.4% |
+| `f(){ local x=1; }` 200k times | 2063 M | 2042 M | -1.0% |
+| 20 variables read per iteration | 1647 M | 1649 M | +0.1% |
+| `s=$s.x` 10k times | 1475 M | 184 M | -87.5% |
+| `set -- $(seq 100000)` | 139.2 M | 139.1 M | -0.1% |
+| alias bench | 573.2 M | 540.7 M | -5.7% |
+
+Peak RSS: `set -- $(seq 100000)` 11.6 MB before, 11.1 MB after (it varies by
+about 1 MB between runs); the others stay between 2.2 and 3.3 MB.
+
 ## Alias bodies: retire and sweep (#359)
 
 zsh, bash (`expand_aliases`) and dash agree on what a tree runs: the alias
