@@ -4,7 +4,6 @@
 #include "leshtl/arena_array.h"
 
 #include <cstddef>
-#include <cstdlib>
 
 namespace lesh::tl {
 
@@ -12,7 +11,7 @@ namespace lesh::tl {
 // THAT GIVES THEM BACK.
 //
 // `buffer_pool::allocate` returning false means the arena could not serve the
-// request, the block came from `malloc`, and THE CALLER OWNS IT. Twelve sites in
+// request, the block came from `tl::alloc`, and THE CALLER OWNS IT. Twelve sites in
 // the runtime discarded that bool, copied into the block, and handed the pointer
 // to something command-scoped that then went away - so every allocation past the
 // 32 KB boundary was LOST WHILE THE SHELL RAN. Not freed late at exit: the block
@@ -54,7 +53,7 @@ public:
 
 	~arena_blocks() noexcept {
 		for (char* block : _owned)
-			std::free(block);
+			tl::free(block);
 	}
 
 	arena_blocks(const arena_blocks&) = delete;
@@ -68,8 +67,8 @@ public:
 	// the only kind that is safe to use generically. Callers that genuinely want
 	// packed bytes ask for 1, which is what every string copy here does.
 	//
-	// The returned pointer is NOT the caller's to `free` or `realloc` - it may be
-	// arena storage, and when it is not, this object is already holding it.
+	// The returned pointer is NOT the caller's to `tl::free` or `tl::realloc` - it
+	// may be arena storage, and when it is not, this object is already holding it.
 	[[nodiscard]] char* take(std::size_t bytes,
 	                         std::size_t alignment = alignof(std::max_align_t)) noexcept {
 		char* raw = nullptr;

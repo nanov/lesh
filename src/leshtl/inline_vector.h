@@ -30,18 +30,27 @@
 // aligned bytes. Every current instantiation holds a variant of small values, so
 // that costs nothing; a type where it would is a type that wants a different
 // container.
+//
+// THE SPILL IS A RAW BLOCK FROM `tl::alloc` (#350), not a `std::vector`: the
+// elements past N are constructed in place, moved on growth and destroyed by
+// hand, so this header needs nothing from the containers leshtl replaces.
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <initializer_list>
+#include <new>
 #include <utility>
-#include <vector>
+
+#include "leshtl/heap.h"
 
 namespace lesh::tl {
 
 template <typename T, std::size_t N>
 class inline_vector {
+	static_assert(alignof(T) <= alignof(std::max_align_t),
+	              "the spill block is only aligned to max_align_t");
+
 public:
 	using value_type = T;
 	using size_type = std::size_t;
@@ -56,14 +65,44 @@ public:
 			push_back(one);
 	}
 
-	[[nodiscard]] size_type size() const noexcept {
-		return _spilled ? _spill.size() : _count;
+	inline_vector(const inline_vector& other)
+		: _inline(other._inline), _count(other._count), _spilled(other._spilled) {
+		if (other._spilled) {
+			reserve_spill(other._spill_capacity);
+			for (size_type at = 0; at < other._spill_size; ++at)
+				::new (static_cast<void*>(_spill + at)) T(other._spill[at]);
+			_spill_size = other._spill_size;
+		}
 	}
+
+	// The moved-from vector is left empty and unspilled: its block went with the
+	// move.
+	inline_vector(inline_vector&& other) noexcept
+		: _inline(std::move(other._inline)), _count(other._count), _spill(other._spill),
+		  _spill_size(other._spill_size), _spill_capacity(other._spill_capacity),
+		  _spilled(other._spilled) {
+		other._count = 0;
+		other._spill = nullptr;
+		other._spill_size = 0;
+		other._spill_capacity = 0;
+		other._spilled = false;
+	}
+
+	// One operator for both assignments: the argument is a copy or a move, and
+	// swapping it in hands the old storage to its destructor.
+	inline_vector& operator=(inline_vector other) noexcept {
+		swap(other);
+		return *this;
+	}
+
+	~inline_vector() { release_spill(); }
+
+	[[nodiscard]] size_type size() const noexcept { return _spilled ? _spill_size : _count; }
 	[[nodiscard]] bool empty() const noexcept { return size() == 0; }
 
-	[[nodiscard]] T* data() noexcept { return _spilled ? _spill.data() : _inline.data(); }
+	[[nodiscard]] T* data() noexcept { return _spilled ? _spill : _inline.data(); }
 	[[nodiscard]] const T* data() const noexcept {
-		return _spilled ? _spill.data() : _inline.data();
+		return _spilled ? _spill : _inline.data();
 	}
 
 	[[nodiscard]] iterator begin() noexcept { return data(); }
@@ -87,9 +126,7 @@ public:
 			_inline[_count++] = one;
 			return;
 		}
-		if (!_spilled)
-			spill();
-		_spill.push_back(one);
+		emplace_spill(one);
 	}
 
 	void push_back(T&& one) {
@@ -97,9 +134,7 @@ public:
 			_inline[_count++] = std::move(one);
 			return;
 		}
-		if (!_spilled)
-			spill();
-		_spill.push_back(std::move(one));
+		emplace_spill(std::move(one));
 	}
 
 	template <typename Iterator>
@@ -113,16 +148,18 @@ public:
 	// `push_back` - so clearing is two stores rather than a walk, at the cost of
 	// holding whatever the tail elements own until something replaces them. For
 	// a variant of small values, which is every instantiation here, that is
-	// nothing.
+	// nothing. The spilled elements ARE destroyed; their block is kept.
 	void clear() noexcept {
 		_count = 0;
-		_spill.clear();
+		destroy_spilled();
 	}
 
 	void swap(inline_vector& other) noexcept {
 		_inline.swap(other._inline);
 		std::swap(_count, other._count);
-		_spill.swap(other._spill);
+		std::swap(_spill, other._spill);
+		std::swap(_spill_size, other._spill_size);
+		std::swap(_spill_capacity, other._spill_capacity);
 		std::swap(_spilled, other._spilled);
 	}
 
@@ -131,17 +168,60 @@ public:
 	}
 
 private:
+	template <typename U>
+	void emplace_spill(U&& one) {
+		if (!_spilled)
+			spill();
+		if (_spill_size == _spill_capacity)
+			reserve_spill(_spill_capacity * 2);
+		::new (static_cast<void*>(_spill + _spill_size)) T(std::forward<U>(one));
+		++_spill_size;
+	}
+
+	// The inline elements move into a fresh block, and from here on the block is
+	// the storage.
 	void spill() {
-		_spill.reserve(N * 2);
+		reserve_spill(N * 2 > 4 ? N * 2 : 4);
 		for (size_type at = 0; at < _count; ++at)
-			_spill.push_back(std::move(_inline[at]));
+			::new (static_cast<void*>(_spill + at)) T(std::move(_inline[at]));
+		_spill_size = _count;
 		_count = 0;
 		_spilled = true;
 	}
 
+	void reserve_spill(size_type wanted) {
+		if (wanted <= _spill_capacity)
+			return;
+		T* const fresh = static_cast<T*>(tl::alloc(wanted * sizeof(T)));
+		if (fresh == nullptr)
+			throw std::bad_alloc{};
+		for (size_type at = 0; at < _spill_size; ++at) {
+			::new (static_cast<void*>(fresh + at)) T(std::move(_spill[at]));
+			_spill[at].~T();
+		}
+		tl::free(_spill);
+		_spill = fresh;
+		_spill_capacity = wanted;
+	}
+
+	void destroy_spilled() noexcept {
+		for (size_type at = 0; at < _spill_size; ++at)
+			_spill[at].~T();
+		_spill_size = 0;
+	}
+
+	void release_spill() noexcept {
+		destroy_spilled();
+		tl::free(_spill);
+		_spill = nullptr;
+		_spill_capacity = 0;
+	}
+
 	std::array<T, N> _inline{};
-	std::vector<T> _spill;
 	size_type _count = 0;
+	T* _spill = nullptr;
+	size_type _spill_size = 0;
+	size_type _spill_capacity = 0;
 	bool _spilled = false;
 };
 

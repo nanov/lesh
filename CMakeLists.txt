@@ -184,6 +184,7 @@ add_library(lesh_leshtl INTERFACE
 	src/leshtl/arena.h
 	src/leshtl/arena_array.h
 	src/leshtl/arena_blocks.h
+	src/leshtl/heap.h
 	src/leshtl/inline_vector.h)
 target_link_libraries(lesh_leshtl INTERFACE lesh_options)
 
@@ -732,6 +733,7 @@ add_executable(lesh_tests
 	tests/unit/leshnici_builtins_tests.cpp
 	tests/unit/leshnici_git_tests.cpp
 	tests/unit/leshnici_git_cache_tests.cpp
+	tests/unit/leshtl_tests.cpp
 	tests/unit/ui_prompt_tests.cpp
 	tests/unit/leshper_style_grammar_tests.cpp
 	tests/unit/ui_style_grammar_tests.cpp

@@ -17,12 +17,12 @@ namespace {
 
 // The overflow protocol: allocate() and reallocate() return false when the
 // request did not fit, meaning "this came from the heap and you own it". Callers
-// release with free() or grow with realloc(), so the arena must hand back
-// malloc-family memory. It previously used new char[] here, making both
-// undefined - see commit eb32f5a.
+// release with tl::free or grow with tl::realloc, so the arena must hand back
+// memory from that one entry point (leshtl/heap.h). It previously used new
+// char[] here, making both undefined - see commit eb32f5a.
 void release_if_heap(bool from_pool, char* p) {
 	if (!from_pool)
-		std::free(p);
+		lesh::tl::free(p);
 }
 
 } // namespace
@@ -76,7 +76,7 @@ TEST(Arena, OverflowFallsBackToTheHeapAndSaysSo) {
 
 TEST(Arena, OverflowMemoryIsFreeCompatible) {
 	// This is the regression test for eb32f5a. Allocating with new char[] and
-	// releasing with free() is undefined; ASan catches it. Only fires on the
+	// releasing with tl::free is undefined; ASan catches it. Only fires on the
 	// overflow path, which is why it went unnoticed for so long.
 	lesh::tl::buffer_pool pool{16};
 	for (int i = 0; i < 8; ++i) {
@@ -84,7 +84,7 @@ TEST(Arena, OverflowMemoryIsFreeCompatible) {
 		const bool from_pool = pool.allocate(1024, p);
 		ASSERT_FALSE(from_pool);
 		std::memset(p, i, 1024);
-		std::free(p);  // must match how the arena allocated it
+		lesh::tl::free(p);  // must match how the arena allocated it
 	}
 }
 
@@ -144,7 +144,7 @@ TEST(Arena, ReallocateBeyondCapacityCopiesToTheHeap) {
 	EXPECT_FALSE(from_pool);
 	ASSERT_NE(grown, nullptr);
 	EXPECT_STREQ(grown, "hello") << "contents must survive the move to the heap";
-	std::free(grown);
+	lesh::tl::free(grown);
 }
 
 TEST(Arena, InPlaceGrowthIsWhatDistinguishesItFromStdPmr) {
@@ -169,7 +169,7 @@ TEST(Arena, ManyAllocationsUpToCapacity) {
 		if (pool.allocate(8, p))
 			++from_pool_count;
 		else
-			std::free(p);
+			lesh::tl::free(p);
 		ASSERT_NE(p, nullptr);
 	}
 	EXPECT_GT(from_pool_count, 0);
