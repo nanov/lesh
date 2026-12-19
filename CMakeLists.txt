@@ -30,7 +30,14 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # libstdc++, and a link-only flag mixed the two. Global rather than on
 # lesh_options because googletest's objects must use the same library.
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -stdlib=libc++")
-set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -stdlib=libc++ -lc++abi")
+# `-lc++abi` only off Apple: macOS's libc++.dylib re-exports libc++abi, so the
+# flag added nothing there except a load command the release lesh, which links
+# neither (#350 stage 6d), could not shed - an explicit -l survives
+# -dead_strip_dylibs.
+set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -stdlib=libc++")
+if(NOT APPLE)
+	set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -lc++abi")
+endif()
 
 # ---------------------------------------------------------------------------
 # Shared build options.
@@ -870,10 +877,12 @@ endif()
 # NO libc++ (#350 stage 6d, ADR-0019 "Stage 6d"). The binary imports nothing
 # from it: no STL symbol, no exception, no `steady_clock::now`, and the headers'
 # would-be throws abort in place (src/leshtl/libcpp_config.h). Debug keeps it,
-# for the hardening checks' message handler. libc++abi stays on the link line
-# (CMAKE_EXE_LINKER_FLAGS) for the three array/sized `operator new`/`delete`
-# symbols FlatBuffers' DefaultAllocator still names.
+# for the hardening checks' message handler. The three array/sized
+# `operator new`/`delete` FlatBuffers' DefaultAllocator names are defined in
+# src/flatbuffers_operators.cpp over tl::alloc (owner's choice), so nothing is
+# left for libc++abi either. The release binary links only libSystem.
 target_link_options(lesh PRIVATE $<$<NOT:$<CONFIG:Debug>>:-nostdlib++;-Wno-unused-command-line-argument>)
+target_sources(lesh PRIVATE $<$<NOT:$<CONFIG:Debug>>:src/flatbuffers_operators.cpp>)
 # `lesh --version` says which build this is and which heaps it runs (#350).
 target_compile_definitions(lesh PRIVATE
 	LESH_BUILD_TYPE="${CMAKE_BUILD_TYPE}"

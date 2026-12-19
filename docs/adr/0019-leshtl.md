@@ -789,23 +789,27 @@ that start threads drive the history and directory stores, which hold none.
 A static that a second thread could reach must be constant-initialised or a
 namespace-scope global.
 
-**What is left: FlatBuffers.** `third_party/flatbuffers` is unmodified. Its
+**FlatBuffers' three operators.** `third_party/flatbuffers` is unmodified. Its
 `DefaultAllocator` says `new uint8_t[]` and `delete[]`, and `vector_downward`
 says `delete allocator_`. A `FlatBufferBuilder` given an allocator of its own
 keeps those branches, because the null test is made at run time. So the binary
-still names `operator new[]`, `operator delete[]` and the sized
-`operator delete`, three weak-def imports, and `-lc++abi` stays on the link
-line for them. There are three ways out, and the choice is the owner's: patch
-the vendored header, write the history blob without the builder, or define
-those three operators in lesh, unexported. The third was tried on the side and
-not committed. The binary then links only libSystem, and `lesh -c true` drops
-another 0.14 M instructions (22.81 to 22.67 M, min of 21). The operators are
-not exported, so dyld patches nothing.
+names `operator new[]`, `operator delete[]` and the sized `operator delete`.
+Of the three ways out (patch the vendored header, write the history blob
+without the builder, or define the three in lesh), the owner chose the third
+(2026-12-19): `src/flatbuffers_operators.cpp` defines exactly those three over
+`tl::alloc`, in release only - Debug keeps libc++abi's, which ASan intercepts
+to catch `new[]`/`delete` mismatches. They are not exported, so no other image
+binds to them and dyld patches nothing. Any other global operator a future
+change names (scalar `new`, an aligned form) is a release link error by design:
+use `tl::make`. `-lc++abi` left CMAKE_EXE_LINKER_FLAGS on Apple, where
+libc++.dylib re-exports it anyway; an explicit `-l` survives
+`-dead_strip_dylibs`, so it had kept a load command nothing used. Measured on
+the side before the change: `lesh -c true` 22.81 to 22.67 M instructions (min
+of 21).
 
 `otool -L` on the release binary:
 
 ```
-/usr/lib/libc++abi.dylib
 /usr/lib/libSystem.B.dylib
 ```
 

@@ -1031,6 +1031,8 @@ constexpr std::string_view kMigrated[] = {
 	"src/ui/",
 	// Clean on 2026-12-19, #350 stage 6a.
 	"src/main.cpp",
+	// The three operators FlatBuffers names, over tl::alloc (#350 stage 6d).
+	"src/flatbuffers_operators.cpp",
 };
 
 // Files under a migrated directory that are not the shell's own code.
