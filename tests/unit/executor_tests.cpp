@@ -755,10 +755,61 @@ TEST_F(ExecutorTest, ABareRedirectionWithSeveralOperandSubstitutionsTakesTheLast
 	// Two redirections, each with its own substitution in the operand: the LAST
 	// one PERFORMED - left to right, the order every redirection is applied in -
 	// decides the status, not the first and not whichever happened to succeed.
+	// POSIX's question, so POSIX's preset: under multios the two are one file
+	// written twice (#353).
+	state.install_emulation({emulation::sh, true});
 	const std::string path = scratch.file("bare_redirect_last_sub.txt");
 	std::remove(path.c_str());
 	EXPECT_EQ(run("> " + path + "$(exit 3) > " + path + "$(exit 9)"), 9);
 	std::remove(path.c_str());
+}
+
+namespace {
+std::string file_text(const std::string& path) {
+	std::ifstream in{path};
+	return {std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+}
+} // namespace
+
+TEST_F(ExecutorTest, EveryOutputTargetGetsTheOutputUnderMultios) {
+	// #353: the lesh preset has multios. Each file is read straight after the
+	// command: the writer is reaped before the status is reported.
+	const std::string a = scratch.file("multios_a");
+	const std::string b = scratch.file("multios_b");
+	const int before = ::open("/dev/null", O_RDONLY);
+	::close(before);
+	EXPECT_EQ(run("echo hi >" + a + " >" + b), 0);
+	EXPECT_EQ(file_text(a), "hi\n");
+	EXPECT_EQ(file_text(b), "hi\n");
+	EXPECT_EQ(run("/bin/echo ext >" + a + " >>" + b), 0);
+	EXPECT_EQ(file_text(a), "ext\n");
+	EXPECT_EQ(file_text(b), "hi\next\n");
+	EXPECT_EQ(run("{ echo g; /bin/sh -c 'exit 4'; } >" + a + " >" + b), 4);
+	EXPECT_EQ(file_text(b), "g\n");
+	// Every fd the walk took is put back or closed.
+	const int after = ::open("/dev/null", O_RDONLY);
+	::close(after);
+	EXPECT_EQ(after, before);
+}
+
+TEST_F(ExecutorTest, EveryInputSourceIsReadInOrderUnderMultios) {
+	const std::string a = scratch.file("multios_in_a");
+	const std::string b = scratch.file("multios_in_b");
+	const std::string c = scratch.file("multios_in_c");
+	EXPECT_EQ(run("echo A >" + a + "; echo B >" + b), 0);
+	EXPECT_EQ(run("/bin/cat <" + a + " <" + b + " >" + c), 0);
+	EXPECT_EQ(file_text(c), "A\nB\n");
+	EXPECT_EQ(run("read x <" + a + " <" + b + "; read y <" + b + "; echo $x$y >" + c), 0);
+	EXPECT_EQ(file_text(c), "AB\n");
+}
+
+TEST_F(ExecutorTest, TheLastOutputTargetWinsWithoutMultios) {
+	state.install_emulation({emulation::sh, true});
+	const std::string a = scratch.file("posix_a");
+	const std::string b = scratch.file("posix_b");
+	EXPECT_EQ(run("echo hi >" + a + " >" + b), 0);
+	EXPECT_EQ(file_text(a), "");
+	EXPECT_EQ(file_text(b), "hi\n");
 }
 
 TEST_F(ExecutorTest, ABareRedirectionsSubstitutionYieldsToALaterAssignments) {

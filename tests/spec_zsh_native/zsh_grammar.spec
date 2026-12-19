@@ -63,4 +63,4 @@ d=$(mktemp -d); mkdir $d/dir1 $d/dir2; : >$d/{,{dir1,dir2}/}{a,b,c}
 (cd $d && ls . dir1 dir2); rm -r $d
 
 --- the output goes to every target
-d=$(mktemp -d); echo hi >$d/{r1,r2}; cat $d/r2; ls $d; rm -r $d
+d=$(mktemp -d); echo hi >$d/{r1,r2}; cat $d/r1 $d/r2; ls $d; rm -r $d

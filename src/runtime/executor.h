@@ -192,10 +192,65 @@ private:
 	// pushed and restore_fds never closed the fd the redirection had just opened.
 	// That is issue #34 - `{ :; } 3>&2; echo foo >&3` printed foo instead of
 	// failing, because fd 3 outlived the brace group that opened it.
+	//
+	// `original` holds `writer` for an entry that is not an fd at all: `saved`
+	// is then the pid of a multio's writer, which restore_fds reaps after every
+	// fd is back (#353).
 	struct saved_fd {
 		static constexpr int closed = -1;
+		static constexpr int writer = -2;
 		int original;
 		int saved;
+	};
+
+	// MULTIOS (#353): one command's redirections as apply_redirections walks
+	// them. See the definition there.
+	enum class target_kind : uint8_t { output, input, other };
+	// An fd with more than one target in one direction: the command sees a
+	// pipe on `fd`, and a writer copies between the pipe's other end and the
+	// members. Both ends are kept as spare copies until the writer is forked.
+	struct multio {
+		int fd;  // -1 once dropped
+		bool input;
+		int command_end;
+		int writer_end;
+	};
+	// One target (or source) of the multio on `fd`, as a spare copy, in order.
+	struct multio_member {
+		int fd;
+		int copy;  // -1 once closed
+	};
+	struct redirect_walk {
+		redirect_walk(tl::buffer_pool& pool, bool on) noexcept
+			: multios(on), list(pool, 0), members(pool, 0), _high(pool, 0) {}
+		// What this command has done to an fd: saved it, and given it a target
+		// in either direction.
+		static constexpr uint8_t saved = 1, output = 2, input = 4;
+		[[nodiscard]] static constexpr uint8_t flag_for(target_kind kind) noexcept {
+			return kind == target_kind::output ? output
+			       : kind == target_kind::input ? input : 0;
+		}
+		[[nodiscard]] uint8_t flags(int fd) const noexcept;
+		void set(int fd, uint8_t flags) noexcept;
+
+		bool multios;
+		// The highest fd a redirection here named: every holder of this command's
+		// pipes is at or below it.
+		int highest = 2;
+		tl::arena_array<multio> list;
+		tl::arena_array<multio_member> members;
+
+	private:
+		// Bits for the fds below 64, which is every fd a script names in practice,
+		// and a list for the rest.
+		struct high_fd {
+			int fd;
+			uint8_t flags;
+		};
+		uint64_t _saved = 0;
+		uint64_t _outputs = 0;
+		uint64_t _inputs = 0;
+		tl::arena_array<high_fd> _high;
 	};
 
 	struct spawn_context {
@@ -504,15 +559,31 @@ private:
 	// open", which is recorded rather than treated as an error.
 	bool save_fd(int fd, tl::arena_array<saved_fd>* restore);
 	bool apply_redirection(const syntax::tree& t, syntax::node_index n,
-	                       tl::arena_array<saved_fd>* restore);
+	                       tl::arena_array<saved_fd>* restore, redirect_walk& walk);
+	bool open_onto(syntax::token_kind op, int fd, std::string_view target);
 	// A token's text with its line continuations removed, the rewritten copy - when
 	// one is needed at all - taken from `blocks`. See the definition.
 	[[nodiscard]] std::string_view joined_text(std::string_view text,
 	                                           tl::arena_blocks& blocks);
 	bool apply_here_doc(const syntax::tree& t, syntax::node_index n,
-	                    tl::arena_array<saved_fd>* restore);
+	                    tl::arena_array<saved_fd>* restore, redirect_walk& walk);
 	bool apply_redirections(const syntax::tree& t, syntax::node_index command,
 	                        tl::arena_array<saved_fd>* restore);
+	// The multios machinery (#353); see apply_redirections.
+	[[nodiscard]] static target_kind kind_of(syntax::token_kind op,
+	                                         std::string_view target) noexcept;
+	bool save_once(int fd, tl::arena_array<saved_fd>* restore, redirect_walk& walk);
+	[[nodiscard]] static multio* find_multio(redirect_walk& walk, int fd) noexcept;
+	bool before_target(redirect_walk& walk, int fd, target_kind kind, bool& joining);
+	bool after_target(redirect_walk& walk, int fd, target_kind kind, bool joining);
+	bool add_member(redirect_walk& walk, int fd, int source);
+	bool begin_multio(redirect_walk& walk, int fd, bool input);
+	static void drop_multio(redirect_walk& walk, multio& m) noexcept;
+	static void discard_multios(redirect_walk& walk) noexcept;
+	bool start_writers(redirect_walk& walk, tl::arena_array<saved_fd>* restore);
+	[[noreturn]] static void run_writer(redirect_walk& walk, const multio& own);
+	void finish_orphan_writers() noexcept;
+	void fork_command_from_writers();
 	void restore_fds(tl::arena_array<saved_fd>& saved);
 	// True when a builtin's output could not be written, having reported it and
 	// thrown away whatever stdio still holds.
@@ -896,6 +967,19 @@ private:
 	uint64_t _spawned_without_fork = 0;
 	// See captured_in_process.
 	uint64_t _captured_in_process = 0;
+	// Multio writers started by redirections applied with nowhere to restore to
+	// - in a forked child, on its way to an exec or an _exit - with the highest
+	// fd those redirections named (#353). See finish_orphan_writers.
+	static constexpr uint8_t kMaxOrphanWriters = 16;
+	pid_t _orphan_writers[kMaxOrphanWriters]{};
+	uint8_t _orphan_count = 0;
+	int _orphan_highest = 2;
+	// In a pipeline stage's child, the stage and which of its fds are the
+	// pipeline's pipes - bit 0 for fd 0, bit 1 for fd 1 - since under multios
+	// they are targets of the stage's own redirections (#353).
+	const syntax::tree* _stage_tree = nullptr;
+	syntax::node_index _stage_command = syntax::no_node;
+	uint32_t _stage_pipes = 0;
 	// The output of a builtin run by capture_in_process, kept for its capacity.
 	tl::string _capture_text;
 	// Set by `exit`, so the program loop stops rather than running the next command.

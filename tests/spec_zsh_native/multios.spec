@@ -1,0 +1,130 @@
+# multios (#353), in the lesh preset, against `zsh -f`: a second target for
+# one fd in the same direction does not replace the first. Output goes to every
+# target in order, input is read from every source in order, and a pipeline
+# stage's pipe counts as one of them. The command's status is reported only
+# after the copy is done, so each case reads its files straight afterwards.
+#
+# Each case works in a fresh directory, so the names it prints are its own.
+# Not here: the sh and bash presets, where the last target wins - spec_dash and
+# spec_bash run those.
+
+# --- output ------------------------------------------------------------------------
+
+--- a builtin writes to both files
+d=$(mktemp -d); cd $d; echo hi >a >b; cat a b; rm -r $d
+
+--- an external command writes to both files
+d=$(mktemp -d); cd $d; /bin/echo hi >a >b; cat a b; rm -r $d
+
+--- a function and a group write to both files
+d=$(mktemp -d); cd $d; f() { echo f1; /bin/echo f2; }; f >a >b; cat a b
+{ echo g1; /bin/echo g2; } >c >d; cat c d; rm -r $d
+
+--- a subshell, a loop and an if write to both files
+d=$(mktemp -d); cd $d; (echo sub) >a >b; for i in 1 2; do echo $i; done >c >d
+if true; then echo yes; fi >e >f; cat a b c d e f; rm -r $d
+
+--- three targets, and the order they are written in does not matter
+d=$(mktemp -d); cd $d; echo hi >a >b >c; cat a b c; rm -r $d
+
+--- append and truncate mix
+d=$(mktemp -d); cd $d; echo old >b; echo new >a >>b; cat a b; rm -r $d
+
+--- a duplication is a target
+d=$(mktemp -d); cd $d; echo hi >a >&2 2>/dev/null; cat a; echo hi >a 3>b >&3; cat a b; rm -r $d
+
+--- stderr joins after the multio, so it goes to every target
+d=$(mktemp -d); cd $d; ls nonexistent_353 >a >b 2>&1; cat a b; rm -r $d
+
+--- stderr taken before the second target stays with the first
+d=$(mktemp -d); cd $d; ls nonexistent_353 >a 2>&1 >b; cat a; echo .; cat b; rm -r $d
+
+--- fd 2 and fd 3 have multios of their own
+d=$(mktemp -d); cd $d; ls nonexistent_353 2>a 2>b; cat a b
+echo three 3>c 3>d >&3; cat c d; rm -r $d
+
+--- two multios, one feeding the other
+d=$(mktemp -d); cd $d; echo hi >a >b 2>c 2>d >&2; cat a b c d; rm -r $d
+
+--- the fd's own pipe as a target writes every target twice
+d=$(mktemp -d); cd $d; echo hi >a >&1; cat a; echo .; echo hi >a >b >&1; cat a b; rm -r $d
+
+--- a brace target is several targets
+d=$(mktemp -d); cd $d; echo hi >{a,b}; cat a b; rm -r $d
+
+--- nothing written still creates every target
+d=$(mktemp -d); cd $d; : >a >b; ls; rm -r $d
+
+--- a command substitution is not a target
+d=$(mktemp -d); cd $d; x=$(echo hi >a >b); echo "[$x]"; cat a b; rm -r $d
+
+--- but a duplication of it is
+d=$(mktemp -d); cd $d; x=$(echo hi >a >&1); echo "[$x]"; cat a; rm -r $d
+
+--- more than a pipe holds reaches every target
+d=$(mktemp -d); cd $d; yes | head -c 200000 >a >b; wc -c <a; wc -c <b; rm -r $d
+
+--- the status is the command's
+d=$(mktemp -d); cd $d; /bin/sh -c 'exit 3' >a >b; echo $?; false >a >b; echo $?; rm -r $d
+
+--- a background job writes to both before wait returns
+d=$(mktemp -d); cd $d; /bin/echo hi >a >b & wait; cat a b; rm -r $d
+
+--- exec makes the shell's own output a multio
+d=$(mktemp -d); cd $d; (exec >a >b; echo x; echo y); cat a b; rm -r $d
+
+--- a failed second target runs nothing
+# (Only that it failed: zsh says 1 for any redirection error, lesh 2.)
+d=$(mktemp -d); cd $d; echo hi >a >/nonexistent_353/x 2>/dev/null || echo refused; cat a; rm -r $d
+
+--- noclobber refuses an existing first target
+d=$(mktemp -d); cd $d; setopt noclobber; echo 1 >a; echo hi >a >b 2>/dev/null || echo refused; cat a; ls; rm -r $d
+
+# --- pipelines ---------------------------------------------------------------------
+
+--- the pipe is a target too
+d=$(mktemp -d); cd $d; echo hi >a | cat; cat a; rm -r $d
+
+--- and goes first, before the files
+d=$(mktemp -d); cd $d; echo hi >a >b | tr h H; cat a b; rm -r $d
+
+--- a function or a group in a stage
+d=$(mktemp -d); cd $d; f() { echo f1; /bin/echo f2; }; f >a >b | cat; cat a
+{ echo in; } >c >d | cat; cat d; rm -r $d
+
+--- the last stage has no pipe to add
+d=$(mktemp -d); cd $d; echo hi | cat >a >b; cat a b; rm -r $d
+
+# --- input -------------------------------------------------------------------------
+
+--- sources are read in order
+d=$(mktemp -d); cd $d; echo A >a; echo B >b; cat <a <b; rm -r $d
+
+--- the same file twice
+d=$(mktemp -d); cd $d; echo A >a; cat <a <a; yes | head -c 200000 >big; cat <big <big | wc -c; rm -r $d
+
+--- the pipe is a source, read first
+d=$(mktemp -d); cd $d; echo A >a; echo B >b; echo P | cat <a <b; rm -r $d
+
+--- a here-document is a source
+d=$(mktemp -d); cd $d; echo A >a; cat <a <<END
+H
+END
+rm -r $d
+
+--- a brace source is several sources
+d=$(mktemp -d); cd $d; echo A >a; cat <{a,a}; rm -r $d
+
+--- a reader that stops early
+d=$(mktemp -d); cd $d; yes | head -c 300000 >big; cat <big <big | head -c 5; echo; rm -r $d
+
+--- input and output multios together
+d=$(mktemp -d); cd $d; echo 1 >a; echo 2 >b; echo 0 >e; cat <a <b >c >>e; cat c e; rm -r $d
+
+--- a command substitution reads every source
+d=$(mktemp -d); cd $d; echo one >a; echo two >b; x=$(cat <a <b); echo "[$x]"; rm -r $d
+
+# --- emulation ---------------------------------------------------------------------
+
+--- emulate sh turns it off: the last target wins
+d=$(mktemp -d); cd $d; emulate sh; echo hi >a >b; echo "a:$(cat a) b:$(cat b)"; rm -r $d
