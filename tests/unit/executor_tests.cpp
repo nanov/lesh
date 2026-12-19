@@ -2686,6 +2686,76 @@ TEST_F(ExecutorTest, ALoopKeepsTheAliasBodiesItWasParsedWith) {
 	EXPECT_EQ(out, "short\nshort\nshort\n");
 }
 
+// --- #359: alias bodies are retired, not rewritten, and swept between commands
+
+TEST_F(ExecutorTest, AFunctionRunsTheAliasBodiesItWasDefinedWith) {
+	// The function's body is stored past the command that defined it, so it
+	// copies the bodies it substituted; the table's are retired and swept.
+	const std::string path = scratch.file("alias_function.txt");
+	const std::string script = "exec 9>&1 >" + path + "\n"
+	                           "alias a='echo one'\n"
+	                           "f() { a; }\n"
+	                           "alias a='echo a second body long enough not to fit the first'\n"
+	                           "f\n"
+	                           "unalias a\n"
+	                           "f\n"
+	                           "alias a='echo three'\n"
+	                           "f\n"
+	                           "exec 1>&9 9>&-\n";
+	tree_walking_executor ex{pool, state};
+	(void)ex.run_input(script, false);
+	std::ifstream in{path};
+	const std::string out{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+	EXPECT_EQ(out, "one\none\none\n");
+	EXPECT_EQ(state.retired_alias_bodies(), 0u);
+}
+
+TEST_F(ExecutorTest, ALoopRedefiningAnAliasRetiresOnlyTheBodyItWasParsedWith) {
+	// 100k redefinitions in ONE command. Only the body the loop's tree was
+	// handed is retired; every later one was handed to no parse, so it is
+	// rewritten in place. The hold stands in for a caller whose tree is still
+	// alive, so nothing is swept until it goes.
+	state.set_alias("a", "echo first");
+	const auto parsed = parse(pool, "i=0; while [ $i -lt 100000 ]; do a >/dev/null; "
+	                                "alias a=\"echo $i\"; i=$((i+1)); done",
+	                          &state);
+	tree_walking_executor ex{pool, state};
+	{
+		const shell_state::alias_hold hold{state};
+		EXPECT_EQ(ex.run(parsed), 0);
+		EXPECT_EQ(state.retired_alias_bodies(), 1u);
+	}
+	EXPECT_EQ(state.retired_alias_bodies(), 0u);
+	std::string_view value;
+	ASSERT_TRUE(state.lookup_alias("a", value));
+	EXPECT_EQ(value, "echo 99999");
+}
+
+TEST_F(ExecutorTest, TheRetiredListIsEmptyAfterTheCommandThatFilledIt) {
+	// Each `eval` parse is handed the body, so each redefinition retires one:
+	// the list is one command's redefinitions long, and the sweep between
+	// commands empties it.
+	const std::string script = "alias a=:\n"
+	                           "i=0; while [ $i -lt 1000 ]; do eval a; alias a=\": $i\"; "
+	                           "i=$((i+1)); done\n";
+	tree_walking_executor ex{pool, state};
+	EXPECT_EQ(ex.run_input(script, false), 0);
+	EXPECT_EQ(state.retired_alias_bodies(), 0u);
+}
+
+TEST_F(ExecutorTest, AnAliasNoParseWasHandedIsRewrittenNotRetired) {
+	state.set_alias("a", "echo one");
+	state.set_alias("a", "echo two");
+	EXPECT_TRUE(state.unset_alias("a"));
+	EXPECT_EQ(state.retired_alias_bodies(), 0u);
+	state.set_alias("b", "echo b");
+	std::string_view value;
+	ASSERT_TRUE(state.lookup_alias("b", value));
+	state.clear_aliases();
+	EXPECT_EQ(state.retired_alias_bodies(), 1u);
+	EXPECT_EQ(value, "echo b");  // retired, so still readable until a sweep
+}
+
 TEST_F(ExecutorTest, AFunctionThatUnsetsItselfFinishesItsBody) {
 	// The call holds a reference to the body, not to the table's entry: `unset
 	// -f` erases the entry and the body runs on to its end.
