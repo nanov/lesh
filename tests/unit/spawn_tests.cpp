@@ -407,6 +407,26 @@ f() { /bin/sh -c 'echo $PPID >p'; }; ( f ); same p $$
 	          "differs\ndiffers\ndiffers\ntrap\ndiffers\ndiffers\n7\n143\n0\n");
 }
 
+// THE CLAIM NAMES A TREE, NOT AN ADDRESS (#332). An `eval`'s, a dot script's
+// and a function call's commands are trees built one after another in the same
+// frame, so they share an address; a command in one of them that is not the
+// child's last still forks, and the child's real last command still execs once
+// they are gone.
+TEST_F(ExecutorSpawnEquivalence, TheClaimOutlivesNoTree) {
+	EXPECT_EQ(run(R"sh(same() { [ -s "$1" ] && [ "$(cat "$1")" = "$2" ] && echo same || echo differs; }
+printf '%s\n' '/bin/sh -c "echo \$PPID >p"' ':' >s
+( . ./s ); same p $$
+( eval "$(cat s)" ); same p $$
+( . ./s; . ./s ); same p $$
+g() { /bin/sh -c 'echo $PPID >p'; }; f() { eval :; g; :; }
+( f; f ); same p $$
+( eval :; /bin/sh -c 'echo $PPID >p'; eval : ); same p $$
+( . ./s; eval "$(cat s)"; f; /bin/sh -c 'echo $PPID >p' ); same p $$
+)sh")
+	              .out,
+	          "differs\ndiffers\ndiffers\ndiffers\ndiffers\nsame\n");
+}
+
 // `a | b &` FORKS ITS STAGES FROM THE SHELL (#307), as dash does: `$!` is the
 // last stage, `kill $!` reaches it, `wait $!` waits for every stage and answers
 // the pipeline's status, and no subshell sits between them.

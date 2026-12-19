@@ -327,7 +327,7 @@ private:
 	// True when `n` is that claimed node, whatever the traps say: an `if` or a
 	// `case` passes the claim on to the branch it takes (#307).
 	[[nodiscard]] bool is_claimed(const syntax::tree& t, syntax::node_index n) const noexcept {
-		return _last_tree == &t && _last_node == n;
+		return _last_tree == t.serial() && _last_node == n;
 	}
 	int run_function_definition(const syntax::tree& t, syntax::node_index n);
 	// Returns false when the name is not a function, so the caller execs instead.
@@ -936,9 +936,14 @@ private:
 	// THE LAST COMMAND OF A FORKED CHILD (#306): the node that `( )`, `&` or a
 	// compound pipeline stage will run last, with nothing after it, in the tree
 	// it belongs to. Set in the child, read where a simple command would fork or
-	// a `( )` would, and null in the shell that reads commands. See
+	// a `( )` would, and zero in the shell that reads commands. See
 	// claim_last_command.
-	const syntax::tree* _last_tree = nullptr;
+	//
+	// The tree is held by its SERIAL and not its address (#332): a tree on the
+	// stack dies, and the next one built in the same frame - an `eval`'s or a dot
+	// script's next command, a function call's - has the same address, so an
+	// address could match a command the claim was never made for.
+	uint64_t _last_tree = 0;
 	syntax::node_index _last_node = syntax::no_node;
 	// Set by break, continue and return; consumed by the enclosing loop or
 	// function. _flow_level implements `break 2`.
