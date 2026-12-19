@@ -35,7 +35,7 @@ namespace {
 
 class ExecutorTest : public ::testing::Test {
 protected:
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	shell_state state;
 	lesh::testing::temp_path scratch;
 
@@ -836,7 +836,7 @@ namespace {
 // that makes the terminal case terminate.
 class PipelineStdinTest : public ::testing::Test {
 protected:
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	shell_state state;
 	lesh::testing::temp_path scratch;
 	int _original_stdin = -1;
@@ -2119,7 +2119,7 @@ namespace {
 // would assert the opposite behaviour and is covered separately.
 class ScriptOnFdZeroTest : public ::testing::Test {
 protected:
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	shell_state state;
 	lesh::testing::temp_path scratch;
 

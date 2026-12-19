@@ -687,7 +687,7 @@ namespace {
 
 class UiHistoryImportBuiltin : public UiHistoryImport {
 protected:
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	lesh::runtime::shell_state state;
 
 	std::string capture(std::string_view src) {

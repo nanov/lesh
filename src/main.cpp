@@ -95,7 +95,7 @@ lesh::runtime::emulation started_as(const char* argv0) {
 //
 // `echo_when_verbose` is false for `-c`: POSIX makes `set -v` a property of
 // reading INPUT, and dash prints nothing for `dash -v -c 'echo hi'`.
-int run_shell(std::string_view source, lesh::buffer_pool& pool,
+int run_shell(std::string_view source, lesh::tl::buffer_pool& pool,
               lesh::runtime::shell_state& state,
               bool echo_when_verbose = true,
               lesh::runtime::script_input* input = nullptr) {
@@ -141,7 +141,7 @@ std::string read_all(std::istream& in) {
 // fiber per reactor on that same thread. Main is still the thread that forks,
 // execs and reaps, still the one a signal is delivered to, and now the only one
 // there is.
-int run_interactive(lesh::runtime::shell_state& state, lesh::buffer_pool& pool,
+int run_interactive(lesh::runtime::shell_state& state, lesh::tl::buffer_pool& pool,
                     const char* term) {
 	// #97 decision 3: below the floor, leshper never starts. One line, exit 2,
 	// the shape this file already had. The owner explicitly held open the
@@ -240,6 +240,13 @@ int run_interactive(lesh::runtime::shell_state& state, lesh::buffer_pool& pool,
 // ends compiled in and chosen by LESH_FRONTEND - closed when src/legacy/ was
 // deleted, so the variable is no longer read and setting it does nothing.
 int main(int argc, char **argv) {
+	// zsh's `--version`: first or not at all. The build info names both heaps
+	// (#350), so a bug report says which allocator ran.
+	if (argc > 1 && std::string_view{argv[1]} == "--version") {
+		std::printf("lesh (%s)\nallocator: %s\nlua allocator: %s\n", LESH_BUILD_TYPE,
+		            LESH_BUILD_ALLOCATOR, LESH_BUILD_LUA_ALLOCATOR);
+		return 0;
+	}
 	// Command-line parsing lives in runtime/invocation.h, not here: main() cannot
 	// be unit-tested, and getting this wrong silently gated 3,600 conformance
 	// assertions (issue #33).
@@ -271,7 +278,7 @@ int main(int argc, char **argv) {
 
 	// BEFORE the state, so it outlives it: the state holds the trees a function
 	// body is a node in, and those nodes are allocated here (#106).
-	lesh::buffer_pool pool{BUFFER_POOL_SIZE};
+	lesh::tl::buffer_pool pool{BUFFER_POOL_SIZE};
 	lesh::runtime::shell_state state;
 	state.set_interactive(interactive);
 	state.set_reads_commands_from_stdin(!command_string && !script_path);

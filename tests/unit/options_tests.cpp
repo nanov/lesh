@@ -26,7 +26,7 @@ namespace {
 // cannot happen again silently - each one asserts the EFFECT, not the flag.
 class OptionsTest : public ::testing::Test {
 protected:
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	shell_state state;
 	lesh::testing::temp_path scratch;
 

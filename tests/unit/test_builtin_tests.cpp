@@ -35,7 +35,7 @@ namespace {
 // tell apart from success.
 class TestBuiltinTest : public ::testing::Test {
 protected:
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	shell_state state;
 
 	int run(std::string_view src) {

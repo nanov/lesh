@@ -48,7 +48,7 @@
 #include <string>
 #include <string_view>
 
-namespace lesh {
+namespace lesh::tl {
 class buffer_pool;
 }
 
@@ -325,7 +325,7 @@ struct provider_bundle {
 // does not.
 using prompt_extension_installer = void (*)(ui::prompt::engine&);
 
-[[nodiscard]] int run_interactive_shell(runtime::shell_state& state, buffer_pool& pool,
+[[nodiscard]] int run_interactive_shell(runtime::shell_state& state, tl::buffer_pool& pool,
                                         const provider_bundle& providers, int in, int out,
                                         std::string_view rc_path = {},
                                         prompt_extension_installer install_extensions = nullptr,

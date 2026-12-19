@@ -1,6 +1,6 @@
 #pragma once
 
-#include "substrate/arena.h"
+#include "leshtl/arena.h"
 #include "syntax/ast.h"
 #include "syntax/lexer.h"
 
@@ -68,7 +68,7 @@ public:
 // execution limit.
 enum class parse_context : uint8_t { execution, reactor };
 
-tree parse(buffer_pool& pool, std::string_view source,
+tree parse(tl::buffer_pool& pool, std::string_view source,
            const alias_source* aliases = nullptr,
            parse_context context = parse_context::execution) noexcept;
 
@@ -91,7 +91,7 @@ tree parse(buffer_pool& pool, std::string_view source,
 // `position` reaches `source.size()` when nothing executable is left, which is
 // what ends the caller's loop. The whole source is passed every time so that
 // spans stay offsets into the real input.
-tree parse_next_command(buffer_pool& pool, std::string_view source, size_t& position,
+tree parse_next_command(tl::buffer_pool& pool, std::string_view source, size_t& position,
                         const alias_source* aliases = nullptr) noexcept;
 
 // True for one of the shell's reserved words.

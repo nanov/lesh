@@ -77,7 +77,7 @@ namespace {
 
 class ConditionalParse : public ::testing::Test {
 protected:
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 
 	// The first command of `src`.
 	static node_index command(const tree& t) { return t.child_of(t[t.root()], 0); }
@@ -219,7 +219,7 @@ namespace {
 
 class Conditional : public ::testing::Test {
 protected:
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	shell_state state;
 	lesh::testing::temp_path scratch;
 

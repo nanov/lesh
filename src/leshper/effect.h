@@ -1,7 +1,7 @@
 #pragma once
 
 #include "leshper/state.h"
-#include "substrate/inline_vector.h"
+#include "leshtl/inline_vector.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -322,6 +322,6 @@ using effect = std::variant<render_request, worker_request, spawn_request, line_
 // (which could lose a `line_accepted`) or asserting (which would make a legal
 // script a crash). `AllocationTest.AKeystrokeStepCostsNoHeap` is the
 // pin on the ordinary case.
-using effects = inline_vector<effect, 8>;
+using effects = tl::inline_vector<effect, 8>;
 
 } // namespace lesh::leshper

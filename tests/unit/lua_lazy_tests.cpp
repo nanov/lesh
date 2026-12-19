@@ -53,7 +53,7 @@ constexpr char32_t ctrl_g = 0x07;
 class lua_lazy : public ::testing::Test {
 protected:
 	lesh::testing::temp_path dir;
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	lesh::runtime::shell_state shell;
 	lesh::runtime::tree_walking_executor executor{pool, shell};
 	lesh::lua::runtime lua{shell, executor,
@@ -325,7 +325,7 @@ TEST_F(LuaCheck, WarningsAreCollectedNotPrinted) {
 class UiLuaCheck : public ::testing::Test {
 protected:
 	lesh::testing::temp_path dir;
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	lesh::runtime::shell_state live;
 	lesh::runtime::tree_walking_executor executor{pool, live};
 	lesh::ui::lua_check_console console{

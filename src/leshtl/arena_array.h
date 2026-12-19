@@ -1,14 +1,14 @@
 #pragma once
 
-#include "substrate/arena.h"
+#include "leshtl/arena.h"
+#include "leshtl/heap.h"
 #include "substrate/assert.h"
 
 #include <cstddef>
-#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
-namespace lesh {
+namespace lesh::tl {
 
 // Append-only array backed by an arena.
 //
@@ -116,7 +116,7 @@ private:
 
 	void release_block() noexcept {
 		if (_owns_block && _data != nullptr)
-			std::free(_data);
+			tl::free(_data);
 		_owns_block = false;
 	}
 
@@ -132,4 +132,4 @@ private:
 #endif
 };
 
-} // namespace lesh
+} // namespace lesh::tl

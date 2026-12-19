@@ -284,8 +284,9 @@ A redirection whose input is taken from the lines following the command.
 One directory, one namespace, one target: `src/X/Y.cpp` holds `lesh::X::Y` and is
 compiled into `lesh_X`. `src/substrate/` is the one flat exception — it is
 `lesh::` with no second component, because it is what everything else is built
-out of. The order is
-`substrate ← {syntax ← runtime ← lua, leshper} ← ui ← leshnici ← lesh`, and each target
+out of. `src/leshtl/` (#350, ADR-0019) is `lesh::tl`: the arena, its containers and
+the one allocation entry point, below the substrate. The order is
+`leshtl ← substrate ← {syntax ← runtime ← lua, leshper} ← ui ← leshnici ← lesh`, and each target
 names every dependency it uses rather than inheriting one: a layer violation is a
 link failure, not a review comment. Two rules are load-bearing and worth saying
 out loud — **leshper never includes `ui/` or `runtime/`** (the editor declares

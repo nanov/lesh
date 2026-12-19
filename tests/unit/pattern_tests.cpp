@@ -286,10 +286,10 @@ TEST(Pattern, AGlobNeverMatchesDotOrDotDot) {
 		std::ofstream touch(scratch.file(".hidden"));
 		ASSERT_TRUE(touch.good());
 	}
-	lesh::buffer_pool pool{1024 * 32};
-	lesh::arena_blocks blocks{pool};
+	lesh::tl::buffer_pool pool{1024 * 32};
+	lesh::tl::arena_blocks blocks{pool};
 	for (const char* pattern : {".*", ".?", ".[.]*", "[.]*"}) {
-		lesh::arena_array<std::string_view> out{pool, 8};
+		lesh::tl::arena_array<std::string_view> out{pool, 8};
 		EXPECT_TRUE(expand_pathnames(blocks, scratch.file(pattern), out));
 		std::vector<std::string> got(out.begin(), out.end());
 		const std::string want = std::string(pattern) == ".*" ? scratch.file(".hidden")
@@ -308,14 +308,14 @@ TEST(Pattern, AGlobKeepsTheWordsOwnSlashes) {
 		std::ofstream touch(scratch.file("d/e/f"));
 		ASSERT_TRUE(touch.good());
 	}
-	lesh::buffer_pool pool{1024 * 32};
-	lesh::arena_blocks blocks{pool};
+	lesh::tl::buffer_pool pool{1024 * 32};
+	lesh::tl::arena_blocks blocks{pool};
 	const std::pair<const char*, const char*> cases[] = {
 		{"d//*", "d//e"}, {"d//e//*", "d//e//f"}, {"d/e//f*", "d/e//f"},
 		{"d//*//", "d//e//"}, {"d///*/f", "d///e/f"},
 	};
 	for (const auto& [pattern, want] : cases) {
-		lesh::arena_array<std::string_view> out{pool, 8};
+		lesh::tl::arena_array<std::string_view> out{pool, 8};
 		EXPECT_TRUE(expand_pathnames(blocks, scratch.file(pattern), out));
 		ASSERT_EQ(out.size(), 1u) << pattern;
 		EXPECT_EQ(out[0], scratch.file(want)) << pattern;
@@ -340,9 +340,9 @@ TEST(Pattern, ALiteralComponentPastAnUnsearchableDirectoryIsNotConfirmed) {
 	// `dir/file` by name needs the `x` bit this removes.
 	ASSERT_EQ(::chmod(dir.c_str(), 0644), 0);
 
-	lesh::buffer_pool pool{1024 * 32};
-	lesh::arena_blocks blocks{pool};
-	lesh::arena_array<std::string_view> out{pool, 4};
+	lesh::tl::buffer_pool pool{1024 * 32};
+	lesh::tl::arena_blocks blocks{pool};
+	lesh::tl::arena_array<std::string_view> out{pool, 4};
 	const std::string word = scratch.dir() + "/no_search_d*r/file";
 
 	EXPECT_TRUE(expand_pathnames(blocks, word, out));
@@ -375,11 +375,11 @@ TEST(Pattern, AnUnterminatedBracketDoesNotOpenADirectory) {
 	}
 	lesh::testing::temp_path absent;  // ...and here none of them do.
 
-	lesh::buffer_pool pool{1024 * 32};
-	lesh::arena_blocks blocks{pool};
+	lesh::tl::buffer_pool pool{1024 * 32};
+	lesh::tl::arena_blocks blocks{pool};
 	for (const lesh::testing::temp_path* scratch : {&present, &absent}) {
 		for (const char* name : {"[", "]", "[abc", "a[b", "[]", "\\["}) {
-			lesh::arena_array<std::string_view> out{pool, 4};
+			lesh::tl::arena_array<std::string_view> out{pool, 4};
 			const std::string word = scratch->file(name);
 			EXPECT_FALSE(expand_pathnames(blocks, word, out)) << word;
 			EXPECT_EQ(out.size(), 0u) << word;
@@ -397,22 +397,22 @@ TEST(Pattern, AWellFormedBracketStillWalksTheDirectory) {
 		ASSERT_TRUE(touch.good()) << name;
 	}
 
-	lesh::buffer_pool pool{1024 * 32};
-	lesh::arena_blocks blocks{pool};
+	lesh::tl::buffer_pool pool{1024 * 32};
+	lesh::tl::arena_blocks blocks{pool};
 	{
-		lesh::arena_array<std::string_view> out{pool, 4};
+		lesh::tl::arena_array<std::string_view> out{pool, 4};
 		EXPECT_TRUE(expand_pathnames(blocks, scratch.file("[a]"), out));
 		ASSERT_EQ(out.size(), 1u);
 		EXPECT_EQ(out[0], scratch.file("a"));
 	}
 	{
-		lesh::arena_array<std::string_view> out{pool, 4};
+		lesh::tl::arena_array<std::string_view> out{pool, 4};
 		EXPECT_TRUE(expand_pathnames(blocks, scratch.file("[!a]"), out));
 		ASSERT_EQ(out.size(), 1u);
 		EXPECT_EQ(out[0], scratch.file("b"));
 	}
 	{
-		lesh::arena_array<std::string_view> out{pool, 4};
+		lesh::tl::arena_array<std::string_view> out{pool, 4};
 		EXPECT_TRUE(expand_pathnames(blocks, scratch.file("[ab]"), out));
 		ASSERT_EQ(out.size(), 2u);
 		EXPECT_EQ(out[0], scratch.file("a"));
@@ -431,9 +431,9 @@ TEST(Pattern, ABracketExpressionCannotSpanAPathComponent) {
 		ASSERT_TRUE(touch.good());
 	}
 
-	lesh::buffer_pool pool{1024 * 32};
-	lesh::arena_blocks blocks{pool};
-	lesh::arena_array<std::string_view> out{pool, 4};
+	lesh::tl::buffer_pool pool{1024 * 32};
+	lesh::tl::arena_blocks blocks{pool};
+	lesh::tl::arena_array<std::string_view> out{pool, 4};
 	const std::string word = scratch.file("[a/b]");
 	// True, because the word-level test cannot see that the '/' separates them -
 	// but each COMPONENT is taken literally, so the walk extends the path by name
@@ -459,10 +459,10 @@ TEST(Pattern, ATrailingSlashSelectsOnlyDirectories) {
 	ASSERT_EQ(::symlink("d", scratch.file("ld").c_str()), 0);
 	ASSERT_EQ(::symlink("nowhere", scratch.file("dang").c_str()), 0);
 
-	lesh::buffer_pool pool{1024 * 32};
-	lesh::arena_blocks blocks{pool};
+	lesh::tl::buffer_pool pool{1024 * 32};
+	lesh::tl::arena_blocks blocks{pool};
 	{
-		lesh::arena_array<std::string_view> out{pool, 8};
+		lesh::tl::arena_array<std::string_view> out{pool, 8};
 		EXPECT_TRUE(expand_pathnames(blocks, scratch.file("*/"), out));
 		ASSERT_EQ(out.size(), 2u);
 		EXPECT_EQ(out[0], scratch.file("d/"));
@@ -471,7 +471,7 @@ TEST(Pattern, ATrailingSlashSelectsOnlyDirectories) {
 	{
 		// A literal component before the slash is confirmed the same way: `*/f/`
 		// names no directory anywhere here, so the word stands for itself.
-		lesh::arena_array<std::string_view> out{pool, 8};
+		lesh::tl::arena_array<std::string_view> out{pool, 8};
 		const std::string word = scratch.file("*/f/");
 		EXPECT_TRUE(expand_pathnames(blocks, word, out));
 		ASSERT_EQ(out.size(), 1u);
@@ -623,10 +623,10 @@ TEST(PatternUtf8, GlobbingMatchesMultibyteNamesByCharacter) {
 		ASSERT_TRUE(touch.good()) << name;
 	}
 
-	lesh::buffer_pool pool{1024 * 32};
-	lesh::arena_blocks blocks{pool};
+	lesh::tl::buffer_pool pool{1024 * 32};
+	lesh::tl::arena_blocks blocks{pool};
 	const auto names = [&](const char* pattern) {
-		lesh::arena_array<std::string_view> out{pool, 8};
+		lesh::tl::arena_array<std::string_view> out{pool, 8};
 		EXPECT_TRUE(expand_pathnames(blocks, scratch.file(pattern), out)) << pattern;
 		std::vector<std::string> got;
 		for (const std::string_view path : out)
@@ -674,10 +674,10 @@ TEST(Pattern, AnEscapedMetacharacterIsNotAPatternAndOpensNoDirectory) {
 		ASSERT_TRUE(touch.good());
 	}
 
-	lesh::buffer_pool pool{1024 * 32};
-	lesh::arena_blocks blocks{pool};
+	lesh::tl::buffer_pool pool{1024 * 32};
+	lesh::tl::arena_blocks blocks{pool};
 	for (const char* name : {"a\\*b", "a\\?b", "\\[a\\]", "a\\*b\\*"}) {
-		lesh::arena_array<std::string_view> out{pool, 4};
+		lesh::tl::arena_array<std::string_view> out{pool, 4};
 		EXPECT_FALSE(expand_pathnames(blocks, scratch.file(name), out)) << name;
 		EXPECT_EQ(out.size(), 0u) << name;
 	}
@@ -693,10 +693,10 @@ TEST(Pattern, TheWalkReadsThePatternAndFallsBackToTheQuoteRemovedForm) {
 		ASSERT_TRUE(touch.good()) << name;
 	}
 
-	lesh::buffer_pool pool{1024 * 32};
-	lesh::arena_blocks blocks{pool};
+	lesh::tl::buffer_pool pool{1024 * 32};
+	lesh::tl::arena_blocks blocks{pool};
 	{
-		lesh::arena_array<std::string_view> out{pool, 4};
+		lesh::tl::arena_array<std::string_view> out{pool, 4};
 		EXPECT_TRUE(expand_pathnames(blocks, scratch.file("a\\*b*"),
 		                             scratch.file("a*b*"), out));
 		ASSERT_EQ(out.size(), 1u);
@@ -706,7 +706,7 @@ TEST(Pattern, TheWalkReadsThePatternAndFallsBackToTheQuoteRemovedForm) {
 		// Nothing matched, so the word expands to itself - and then quote removal
 		// runs on it, which is the second form and not the first. Passing the
 		// pattern here instead would print the backslash the user typed.
-		lesh::arena_array<std::string_view> out{pool, 4};
+		lesh::tl::arena_array<std::string_view> out{pool, 4};
 		EXPECT_TRUE(expand_pathnames(blocks, scratch.file("a\\*q*"),
 		                             scratch.file("a*q*"), out));
 		ASSERT_EQ(out.size(), 1u);
@@ -720,7 +720,7 @@ TEST(Pattern, TheWalkReadsThePatternAndFallsBackToTheQuoteRemovedForm) {
 		std::ofstream touch(tree.file("a*b/f"));
 		ASSERT_TRUE(touch.good());
 
-		lesh::arena_array<std::string_view> out{pool, 4};
+		lesh::tl::arena_array<std::string_view> out{pool, 4};
 		EXPECT_TRUE(expand_pathnames(blocks, tree.file("a\\*b/*"),
 		                             tree.file("a*b/*"), out));
 		ASSERT_EQ(out.size(), 1u);

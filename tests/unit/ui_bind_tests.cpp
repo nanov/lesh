@@ -23,7 +23,7 @@
 #include "runtime/executor.h"
 #include "runtime/shell_state.h"
 #include "ui/consoles.h"
-#include "substrate/arena.h"
+#include "leshtl/arena.h"
 
 #include "temp_path.h"
 
@@ -434,7 +434,7 @@ protected:
 		return state.lookup(name, value) ? std::string{value} : std::string{"<unset>"};
 	}
 
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	lesh::runtime::shell_state state;
 	lesh::ui::buffer_console console;
 };
@@ -670,7 +670,7 @@ TEST_F(UiEditorVariables, LeshperRefusesAWrongCommandLineWithAUsageStatus) {
 
 TEST(UiEditorVariablesWithoutAnEditor, TheyAreOrdinaryVariables) {
 	// No console is no line editor: a script's own `BUFFER` is its own.
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	const std::string source = "BUFFER=mine; CURSOR=abc";
 	lesh::runtime::shell_state state;
 	lesh::runtime::tree_walking_executor ex{pool, state};

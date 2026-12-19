@@ -1,8 +1,8 @@
 #pragma once
 
-#include "substrate/arena.h"
-#include "substrate/arena_array.h"
-#include "substrate/arena_blocks.h"
+#include "leshtl/arena.h"
+#include "leshtl/arena_array.h"
+#include "leshtl/arena_blocks.h"
 
 #include <string_view>
 
@@ -34,12 +34,12 @@ namespace lesh::runtime {
 // - so it is owned by whatever owns `out`, which is the only scope that knows how
 // long the fields are read for (#226). The walk's own scratch - the pathnames of
 // the directories it passes through - lands in the same arena and lives as long.
-[[nodiscard]] bool expand_pathnames(arena_blocks& blocks, std::string_view pattern,
+[[nodiscard]] bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
                                     std::string_view quote_removed,
-                                    arena_array<std::string_view>& out);
+                                    tl::arena_array<std::string_view>& out);
 
-[[nodiscard]] inline bool expand_pathnames(arena_blocks& blocks, std::string_view word,
-                                           arena_array<std::string_view>& out) {
+[[nodiscard]] inline bool expand_pathnames(tl::arena_blocks& blocks, std::string_view word,
+                                           tl::arena_array<std::string_view>& out) {
 	return expand_pathnames(blocks, word, word, out);
 }
 

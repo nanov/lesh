@@ -91,7 +91,7 @@ public:
 	substitution_result answer = substitution_result::ok;
 
 	substitution_result run_and_capture(std::string_view code,
-	                                    lesh::arena_array<char>& out) override {
+	                                    lesh::tl::arena_array<char>& out) override {
 		asked.emplace_back(code);
 		if (answer != substitution_result::ok)
 			return answer;
@@ -126,7 +126,7 @@ public:
 
 class ExpanderTest : public ::testing::Test {
 protected:
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	FakeParams params;
 	// The option word every helper's expander takes: the lesh preset, as a
 	// default-constructed shell_state is (ADR-0018). A test asserting POSIX's
@@ -150,7 +150,7 @@ protected:
 		const tree t = parse(pool, src);
 		const node_index cmd = t.child_of(t[t.root()], 0);
 		expander ex{pool, params, runner, true, vars, nullptr, false, options};
-		lesh::arena_array<std::string_view> fields{pool, 8};
+		lesh::tl::arena_array<std::string_view> fields{pool, 8};
 
 		expansion_status last = expansion_status::ok;
 		for (uint32_t i = 0; i < t[cmd].children_count; ++i) {
@@ -183,7 +183,7 @@ protected:
 		const node_index clause = t.child_of(t[t.root()], 0);
 		const node& item = t[t.child_of(t[clause], 1)];
 		expander ex{pool, params, nullptr, /*glob_enabled=*/true, nullptr, nullptr, false, options};
-		lesh::arena_array<std::string_view> fields{pool, 8};
+		lesh::tl::arena_array<std::string_view> fields{pool, 8};
 		for (uint32_t i = 0; i < item.aux; ++i)
 			std::ignore = ex.expand_word(t, t.child_of(item, i), fields);
 
@@ -198,7 +198,7 @@ protected:
 		const tree t = parse(pool, src);
 		const node_index clause = t.child_of(t[t.root()], 0);
 		expander ex{pool, params, nullptr, /*glob_enabled=*/true, nullptr, nullptr, false, options};
-		lesh::arena_array<std::string_view> fields{pool, 4};
+		lesh::tl::arena_array<std::string_view> fields{pool, 4};
 		std::ignore = ex.expand_word(t, t.child_of(t[clause], 0), fields);
 
 		std::vector<std::string> out;
@@ -230,7 +230,7 @@ TEST_F(ExpanderTest, LiteralWordsAreZeroCopyViewsIntoTheSource) {
 	const tree t = parse(pool, src);
 	const node_index cmd = t.child_of(t[t.root()], 0);
 	expander ex{pool, params};
-	lesh::arena_array<std::string_view> fields{pool, 4};
+	lesh::tl::arena_array<std::string_view> fields{pool, 4};
 	ex.expand_word(t, t.child_of(t[cmd], 1), fields);
 
 	ASSERT_EQ(fields.size(), 1u);
@@ -302,7 +302,7 @@ TEST_F(ExpanderTest, TerminatedFieldsAreCStrings) {
 	const node_index cmd = t.child_of(t[t.root()], 0);
 	expander ex{pool, params};
 	ex.terminate_fields();
-	lesh::arena_array<std::string_view> fields{pool, 8};
+	lesh::tl::arena_array<std::string_view> fields{pool, 8};
 	for (uint32_t i = 0; i < t[cmd].children_count; ++i)
 		std::ignore = ex.expand_word(t, t.child_of(t[cmd], i), fields);
 	ASSERT_EQ(fields.size(), 8u);
@@ -558,7 +558,7 @@ TEST_F(ExpanderTest, AssignDefaultRemovesQuotesBeforeAssigningAndThenSplitsTheVa
 	const tree t = parse(pool, "echo ${a=\\ x}");
 	const node_index cmd = t.child_of(t[t.root()], 0);
 	expander ex{pool, params, nullptr, true, nullptr, &assigner, false, options};
-	lesh::arena_array<std::string_view> fields{pool, 4};
+	lesh::tl::arena_array<std::string_view> fields{pool, 4};
 	ex.expand_word(t, t.child_of(t[cmd], 1), fields);
 	ASSERT_EQ(fields.size(), 1u);
 	EXPECT_EQ(std::string(fields[0]), "x") << "the substitution is split, so the blank goes";
@@ -607,7 +607,7 @@ TEST_F(ExpanderTest, AssigningToAPositionalOrSpecialParameterIsRefusedNotIgnored
 		const tree t = parse(pool, src);
 		const node_index cmd = t.child_of(t[t.root()], 0);
 		expander ex{pool, params, nullptr, true, nullptr, &assigner};
-		lesh::arena_array<std::string_view> fields{pool, 4};
+		lesh::tl::arena_array<std::string_view> fields{pool, 4};
 		ex.expand_word(t, t.child_of(t[cmd], 1), fields);
 		EXPECT_TRUE(ex.fatal_error()) << form;
 	}
@@ -1073,7 +1073,7 @@ TEST(ExpanderDepthTest, DeeplyNestedExpansionIsRefusedRatherThanExhaustingTheSta
 	//
 	// Its own pool: 5000 levels of source is 25 KB, and the fixture's is sized for
 	// one command line.
-	lesh::buffer_pool pool{1024 * 1024};
+	lesh::tl::buffer_pool pool{1024 * 1024};
 	FakeParams params;
 	expander ex{pool, params};
 

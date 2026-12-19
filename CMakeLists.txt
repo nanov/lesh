@@ -141,7 +141,7 @@ enable_testing()
 #
 # Current graph:
 #
-#   lesh_options ──► lesh_substrate ──► lesh_syntax ──► lesh_runtime ──► lesh_lua ─┐
+#   lesh_leshtl ───► lesh_substrate ──► lesh_syntax ──► lesh_runtime ──► lesh_lua ─┐
 #                            │                                          ▲ ▼        ▼
 #                            └───────────► lesh_leshper ────────────────┴► lesh_ui ───────────► lesh
 #                                                                      │                       ▲
@@ -164,7 +164,8 @@ enable_testing()
 # text, arenas, grapheme widths and logging.
 #
 # One directory, one namespace, one target: `src/X/Y` is `lesh::X::Y`, with
-# `substrate/` the one flat exception. `lesh_ui` is the ONE library that links
+# `substrate/` the one flat exception and `leshtl/` the one short one (`lesh::tl`).
+# `lesh_leshtl` links `lesh_options`. `lesh_ui` is the ONE library that links
 # both `lesh_runtime` and `lesh_leshper`; `lesh_leshnici` is the layer above it
 # and is named only by `src/main.cpp`. See CONTEXT.md's "Layering".
 #
@@ -174,8 +175,131 @@ enable_testing()
 # linked any of them, so nothing here inherits a dependency by accident.
 # ---------------------------------------------------------------------------
 
-# substrate: arena, containers, assertions, character classification, the logger.
-# Depends on nothing.
+# leshtl: lesh's own template library (#350, ADR-0019) - the arena, the arena
+# containers and `inline_vector`, namespace `lesh::tl`, and the one allocation
+# entry point. Header-only, so INTERFACE. Below the substrate: `fork_guard.h`
+# counts the arena's allocations. The one header it takes from the substrate is
+# `substrate/assert.h`, a macro with no object code.
+add_library(lesh_leshtl INTERFACE
+	src/leshtl/arena.h
+	src/leshtl/arena_array.h
+	src/leshtl/arena_blocks.h
+	src/leshtl/heap.h
+	src/leshtl/inline_vector.h)
+target_link_libraries(lesh_leshtl INTERFACE lesh_options)
+
+# ---------------------------------------------------------------------------
+# The allocators (#350, ADR-0019). Two build parameters, both printed below and
+# by `lesh --version`, so a bug report says which heap ran.
+#
+#   LESH_ALLOCATOR      mimalloc | system. What is behind lesh::tl::alloc
+#                       (src/leshtl/heap.h). Default mimalloc, every platform.
+#   LESH_LUA_ALLOCATOR  mimalloc | luajit. The release Lua state's heap.
+#                       Empty means the platform default: mimalloc on macOS
+#                       when LESH_ALLOCATOR is mimalloc, LuaJIT's own lj_alloc
+#                       everywhere else. GC64 needs every Lua object below
+#                       2^47, and macOS is the one platform where that has been
+#                       measured to hold for mimalloc's arenas (#333).
+#
+# DEBUG FORCES system AND luajit, whatever was asked for: the sanitized gate is
+# there to see every block, and ASan sees nothing inside mimalloc. Debug's
+# LuaJIT keeps SYSMALLOC, as before. So the gate never runs mimalloc, and the
+# release lesh_tests on the default build is the check that does (CLAUDE.md,
+# "Measuring").
+#
+# mimalloc is never a replacement for malloc. MI_OVERRIDE=OFF: libc, libc++,
+# `operator new` and every system library keep the system allocator, and lesh
+# reaches mimalloc only through its own entry points. See
+# third_party/mimalloc/README.lesh.md for how it is built.
+# ---------------------------------------------------------------------------
+set(LESH_ALLOCATOR "mimalloc" CACHE STRING "Behind lesh::tl::alloc: mimalloc or system")
+set_property(CACHE LESH_ALLOCATOR PROPERTY STRINGS mimalloc system)
+set(LESH_LUA_ALLOCATOR "" CACHE STRING
+	"The release Lua heap: mimalloc or luajit (empty: the platform default)")
+set_property(CACHE LESH_LUA_ALLOCATOR PROPERTY STRINGS "" mimalloc luajit)
+if(NOT LESH_ALLOCATOR MATCHES "^(mimalloc|system)$")
+	message(FATAL_ERROR "LESH_ALLOCATOR must be mimalloc or system, not '${LESH_ALLOCATOR}'")
+endif()
+if(NOT LESH_LUA_ALLOCATOR MATCHES "^(|mimalloc|luajit)$")
+	message(FATAL_ERROR "LESH_LUA_ALLOCATOR must be mimalloc, luajit or empty, not "
+	                    "'${LESH_LUA_ALLOCATOR}'")
+endif()
+if(LESH_LUA_ALLOCATOR STREQUAL "mimalloc" AND LESH_ALLOCATOR STREQUAL "system")
+	message(FATAL_ERROR "LESH_LUA_ALLOCATOR=mimalloc needs LESH_ALLOCATOR=mimalloc")
+endif()
+set(LESH_ALLOCATOR_USED "${LESH_ALLOCATOR}")
+set(LESH_LUA_ALLOCATOR_USED "${LESH_LUA_ALLOCATOR}")
+if(LESH_LUA_ALLOCATOR_USED STREQUAL "")
+	if(APPLE AND LESH_ALLOCATOR STREQUAL "mimalloc")
+		set(LESH_LUA_ALLOCATOR_USED "mimalloc")
+	else()
+		set(LESH_LUA_ALLOCATOR_USED "luajit")
+	endif()
+endif()
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+	set(LESH_ALLOCATOR_USED "system")
+	set(LESH_LUA_ALLOCATOR_USED "luajit")
+endif()
+
+if(LESH_ALLOCATOR_USED STREQUAL "mimalloc")
+	# Upstream's own CMake, as a separate project in the build tree: its
+	# CMAKE_SOURCE_DIR is then third_party/mimalloc, whose missing .git keeps
+	# upstream's `git describe` probe from making lesh's index a configure
+	# dependency. Release whatever lesh's type is; no LTO across the boundary,
+	# as #333 measured it.
+	include(ExternalProject)
+	# Nothing is installed (INSTALL_COMMAND is empty); this only quiets CMake.
+	if(POLICY CMP0225)
+		cmake_policy(SET CMP0225 NEW)
+	endif()
+	set(MIMALLOC_SOURCE_DIR "${PROJECT_SOURCE_DIR}/third_party/mimalloc")
+	set(MIMALLOC_BUILD_DIR "${CMAKE_BINARY_DIR}/mimalloc")
+	set(MIMALLOC_LIBRARY "${MIMALLOC_BUILD_DIR}/libmimalloc.a")
+	file(STRINGS "${MIMALLOC_SOURCE_DIR}/cmake/mimalloc-config-version.cmake" _mi_version
+		REGEX "set\\(mi_version_(major|minor|patch) [0-9]+\\)")
+	string(REGEX REPLACE "[^0-9;]" "" _mi_version "${_mi_version}")
+	string(REPLACE ";" "." MIMALLOC_VERSION "${_mi_version}")
+	ExternalProject_Add(lesh_mimalloc_build
+		SOURCE_DIR "${MIMALLOC_SOURCE_DIR}"
+		BINARY_DIR "${MIMALLOC_BUILD_DIR}"
+		CMAKE_ARGS
+			-DCMAKE_BUILD_TYPE=Release
+			-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+			-DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}
+			# No load-time constructor: the heap initialises on its first
+			# allocation, so a process that never allocates through it pays
+			# nothing (#333: `lesh -c true` +3.1% eager, +1.9% lazy).
+			-DCMAKE_C_FLAGS=-DMI_PRIM_HAS_PROCESS_ATTACH=1
+			-DMI_OVERRIDE=OFF
+			-DMI_BUILD_STATIC=ON
+			-DMI_BUILD_SHARED=OFF
+			-DMI_BUILD_OBJECT=OFF
+			-DMI_BUILD_TESTS=OFF
+		INSTALL_COMMAND ""
+		BUILD_BYPRODUCTS "${MIMALLOC_LIBRARY}")
+	add_library(lesh_mimalloc STATIC IMPORTED GLOBAL)
+	set_target_properties(lesh_mimalloc PROPERTIES IMPORTED_LOCATION "${MIMALLOC_LIBRARY}")
+	target_include_directories(lesh_mimalloc SYSTEM INTERFACE "${MIMALLOC_SOURCE_DIR}/include")
+	if(NOT APPLE)
+		target_link_libraries(lesh_mimalloc INTERFACE pthread)
+	endif()
+	add_dependencies(lesh_mimalloc lesh_mimalloc_build)
+	target_link_libraries(lesh_leshtl INTERFACE lesh_mimalloc)
+	target_compile_definitions(lesh_leshtl INTERFACE LESH_TL_MIMALLOC)
+	set(LESH_ALLOCATOR_DESCRIBED "mimalloc ${MIMALLOC_VERSION}")
+else()
+	set(LESH_ALLOCATOR_DESCRIBED "system")
+endif()
+if(LESH_LUA_ALLOCATOR_USED STREQUAL "mimalloc")
+	set(LESH_LUA_ALLOCATOR_DESCRIBED "mimalloc ${MIMALLOC_VERSION}")
+else()
+	set(LESH_LUA_ALLOCATOR_DESCRIBED "luajit")
+endif()
+message(STATUS "lesh allocator: ${LESH_ALLOCATOR_DESCRIBED}; "
+               "Lua allocator: ${LESH_LUA_ALLOCATOR_DESCRIBED}")
+
+# substrate: assertions, character classification, unicode, the logger and the
+# other OS-facing pieces. Depends on leshtl.
 #
 # STATIC rather than INTERFACE since #120: the logger owns two descriptors and a
 # gate word, and one translation unit has to own them or every linked target
@@ -188,8 +312,6 @@ enable_testing()
 # and cache their own.
 add_library(lesh_substrate STATIC
 	src/substrate/abi_status.h
-	src/substrate/arena.h
-	src/substrate/arena_blocks.h
 	src/substrate/args.cpp
 	src/substrate/args.h
 	src/substrate/assert.h
@@ -202,13 +324,12 @@ add_library(lesh_substrate STATIC
 	src/substrate/file_watch.h
 	src/substrate/fork_guard.h
 	src/substrate/grapheme.h
-	src/substrate/inline_vector.h
 	src/substrate/log.cpp
 	src/substrate/log.h
 	src/substrate/measure.h
 	src/substrate/traits.h
 	src/substrate/unicode_tables.h)
-target_link_libraries(lesh_substrate PUBLIC lesh_options)
+target_link_libraries(lesh_substrate PUBLIC lesh_leshtl)
 
 # syntax: lexer, tokens, and (later) the parser. The replacement front end.
 # Depends only on the substrate - never on legacy, never on the executor. That is
@@ -511,6 +632,11 @@ add_library(lesh_lua STATIC
 # `lesh_leshper` because `lesh.keymap`, `lesh.action` and the keys bound to Lua
 # (#259) speak the editor's flat ABI - `leshper/abi.h` and nothing above it.
 target_link_libraries(lesh_lua PUBLIC lesh_runtime lesh_leshper PRIVATE lesh_luajit)
+# The release Lua heap on mimalloc (#350, ADR-0019): `src/lua/runtime.cpp` creates
+# the state with its own lua_Alloc. mimalloc itself arrives through lesh_leshtl.
+if(LESH_LUA_ALLOCATOR_USED STREQUAL "mimalloc")
+	target_compile_definitions(lesh_lua PRIVATE LESH_LUA_MIMALLOC)
+endif()
 
 
 # ui: THE HOST. The session that runs an interactive shell, the loop that drives
@@ -683,6 +809,11 @@ add_subdirectory("tools")
 # libraries"), and said nothing the libraries had not already said.
 add_executable(lesh src/main.cpp)
 target_link_libraries(lesh PRIVATE lesh_leshnici)
+# `lesh --version` says which build this is and which heaps it runs (#350).
+target_compile_definitions(lesh PRIVATE
+	LESH_BUILD_TYPE="${CMAKE_BUILD_TYPE}"
+	LESH_BUILD_ALLOCATOR="${LESH_ALLOCATOR_DESCRIBED}"
+	LESH_BUILD_LUA_ALLOCATOR="${LESH_LUA_ALLOCATOR_DESCRIBED}")
 
 add_executable(lesh_tests
 	tests/base_tests.cpp
@@ -722,6 +853,7 @@ add_executable(lesh_tests
 	tests/unit/leshnici_builtins_tests.cpp
 	tests/unit/leshnici_git_tests.cpp
 	tests/unit/leshnici_git_cache_tests.cpp
+	tests/unit/leshtl_tests.cpp
 	tests/unit/ui_prompt_tests.cpp
 	tests/unit/leshper_style_grammar_tests.cpp
 	tests/unit/ui_style_grammar_tests.cpp
@@ -852,6 +984,7 @@ endif()
 # include is removed, and then breaks a file nobody touched.
 file(GLOB_RECURSE LESH_PUBLIC_HEADERS
 	RELATIVE ${PROJECT_SOURCE_DIR}/src
+	${PROJECT_SOURCE_DIR}/src/leshtl/*.h
 	${PROJECT_SOURCE_DIR}/src/substrate/*.h
 	${PROJECT_SOURCE_DIR}/src/syntax/*.h
 	${PROJECT_SOURCE_DIR}/src/fiber/*.h

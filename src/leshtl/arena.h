@@ -3,10 +3,11 @@
 // Bump allocator. Hands out memory and reclaims it in one shot.
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 
-namespace lesh {
+#include "leshtl/heap.h"
+
+namespace lesh::tl {
 
 #define BUFFER_POOL_SIZE (1024*32)
 
@@ -18,13 +19,13 @@ namespace lesh {
 // count is that constraint stated as a number.
 //
 // A heap_allocations increase is the one that matters - it means the arena
-// overflowed and fell back to malloc, which is the failure this design exists to
+// overflowed and fell back to the heap, which is the failure this design exists to
 // avoid.
 namespace metrics {
 
 struct allocation_counters {
 	size_t pool_allocations = 0;   // served from arena storage
-	size_t heap_allocations = 0;   // fell back to malloc: the number to watch
+	size_t heap_allocations = 0;   // fell back to tl::alloc: the number to watch
 	size_t bytes_from_pool = 0;
 	size_t bytes_from_heap = 0;
 
@@ -49,13 +50,13 @@ inline allocation_counters& allocations() noexcept {
 #ifdef LESH_ENABLE_ASSERTS
 #define LESH_COUNT_POOL_ALLOC(bytes)                                           \
 	do {                                                                       \
-		lesh::metrics::allocations().pool_allocations++;                       \
-		lesh::metrics::allocations().bytes_from_pool += (bytes);               \
+		lesh::tl::metrics::allocations().pool_allocations++;                   \
+		lesh::tl::metrics::allocations().bytes_from_pool += (bytes);           \
 	} while (0)
 #define LESH_COUNT_HEAP_ALLOC(bytes)                                           \
 	do {                                                                       \
-		lesh::metrics::allocations().heap_allocations++;                       \
-		lesh::metrics::allocations().bytes_from_heap += (bytes);               \
+		lesh::tl::metrics::allocations().heap_allocations++;                   \
+		lesh::tl::metrics::allocations().bytes_from_heap += (bytes);           \
 	} while (0)
 #else
 #define LESH_COUNT_POOL_ALLOC(bytes) ((void)0)
@@ -70,7 +71,8 @@ inline allocation_counters& allocations() noexcept {
 // `reset`, tracking it individually would defeat the point of a bump allocator,
 // and freeing it is undefined.
 //
-// They return FALSE when the request did not fit and came from `malloc` instead.
+// They return FALSE when the request did not fit and came from `tl::alloc`
+// (leshtl/heap.h) instead.
 // THAT BLOCK IS THE CALLER'S, and nothing else will ever release it - the arena
 // does not remember it, so it is unreachable the moment the caller drops the
 // pointer. Twelve sites in the runtime discarded the bool, and every allocation
@@ -83,15 +85,16 @@ inline allocation_counters& allocations() noexcept {
 // still climb, with the growth merely reachable instead of leaked. Only the
 // consumer knows how long the bytes are needed for.
 //
-// SO THE CONSUMER SAYS SO, IN ONE PLACE: `arena_blocks` (substrate/arena_blocks.h)
+// SO THE CONSUMER SAYS SO, IN ONE PLACE: `arena_blocks` (leshtl/arena_blocks.h)
 // is the owner every caller in the runtime goes through, and `arena_array` is the
 // same rule written out for a growing array. Reaching for `allocate` directly is
 // correct only where the false branch is handled on the spot.
 //
 // `reallocate` is the one entry point whose false block a caller may hand to
-// `realloc`, which is why its overflow path mallocs rather than `new[]`-ing. No
-// production caller does - only arena_tests.cpp exercises it - and a block taken
-// through `arena_blocks` must not be one of them: that owner will free it.
+// `tl::realloc`, which is why its overflow path takes `tl::alloc` rather than
+// `new[]`. No production caller does - only arena_tests.cpp exercises it - and a
+// block taken through `arena_blocks` must not be one of them: that owner will
+// free it.
 class buffer_pool {
 	public:
 		explicit buffer_pool(size_t size = 1024) : _data(new char[size]) {
@@ -106,7 +109,7 @@ class buffer_pool {
 		bool reallocate(char* at, size_t new_size, char*& result) {
 			if (at+new_size > _end) {
 				LESH_COUNT_HEAP_ALLOC(new_size);
-				result = static_cast<char *>(malloc(sizeof(char) * new_size));
+				result = static_cast<char *>(tl::alloc(new_size));
 				memcpy(result, at, _current - at);
 				_current = at;
 				return false;
@@ -129,13 +132,13 @@ class buffer_pool {
 			if (misalign != 0)
 				_current += alignment - misalign;
 			if (_current+size > _end) {
-				// malloc, not new char[]: returning false means "this came from the
-				// heap, the caller owns it", and such a caller releases it with free()
-				// or grows it with realloc(). Allocating with new[] here made both of
-				// those undefined. reallocate()'s overflow path above already uses
-				// malloc; this keeps one family behind one protocol.
+				// tl::alloc, not new char[]: returning false means "this came from
+				// the heap, the caller owns it", and such a caller releases it with
+				// tl::free or grows it with tl::realloc. Allocating with new[] here
+				// made both of those undefined. reallocate()'s overflow path above
+				// takes the same entry point; one family behind one protocol.
 				LESH_COUNT_HEAP_ALLOC(size);
-				result = static_cast<char *>(malloc(sizeof(char) * size));
+				result = static_cast<char *>(tl::alloc(size));
 				return false;
 			}
 			LESH_COUNT_POOL_ALLOC(size);
@@ -198,4 +201,4 @@ private:
 #endif
 };
 
-} // namespace lesh
+} // namespace lesh::tl

@@ -143,7 +143,7 @@ int foreground_status(pid_t pid, int wait_status) {
 
 // Whether a command's prefix assignments (`NAME=value`, already expanded) set
 // PATH, which is what keeps such a command out of the hash table (#254).
-bool assigns_path(const arena_array<std::string_view>& assignments) noexcept {
+bool assigns_path(const tl::arena_array<std::string_view>& assignments) noexcept {
 	for (const std::string_view a : assignments)
 		if (a.starts_with("PATH="))
 			return true;
@@ -390,7 +390,7 @@ int default_fd_for(token_kind op) noexcept {
 //
 // CLOEXEC because the saved copy is the shell's bookkeeping: an external command
 // run inside the construct - `{ ls; } 3>&2` - must not inherit it.
-bool tree_walking_executor::save_fd(int fd, arena_array<saved_fd>* restore) {
+bool tree_walking_executor::save_fd(int fd, tl::arena_array<saved_fd>* restore) {
 	if (restore == nullptr)
 		return true;
 	const int copy = fcntl(fd, F_DUPFD_CLOEXEC, 10);
@@ -414,7 +414,7 @@ bool tree_walking_executor::save_fd(int fd, arena_array<saved_fd>* restore) {
 // Called after fork and before exec for external commands, and around the call
 // for builtins - which run in this process and therefore need their fds put back.
 bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
-                                              arena_array<saved_fd>* restore) {
+                                              tl::arena_array<saved_fd>* restore) {
 	const node& self = t[n];
 
 	// The operator sits immediately before the target word. `aux` holds the
@@ -428,7 +428,7 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	// more than one field an error, and treating it as one word is the behaviour
 	// dash has.
 	expander ex = make_expander();
-	arena_array<std::string_view> fields{_pool, 2};
+	tl::arena_array<std::string_view> fields{_pool, 2};
 	// zsh's `: >glob.tmp/{a,b}` (#347, D02glob's %prep): a target with a brace
 	// group, on an output operator, is brace-expanded into one target per word.
 	const bool braced = (t.token_at(self.last_token).flags & syntax::flag_brace) != 0 &&
@@ -459,7 +459,7 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 		}
 		const int flags = O_WRONLY | O_CREAT |
 		                  (op_token.kind == token_kind::dgreat ? O_APPEND : O_TRUNC);
-		arena_blocks names{_pool};
+		tl::arena_blocks names{_pool};
 		for (size_t i = 0; i + 1 < fields.size(); ++i) {
 			char* each = names.take(fields[i].size() + 1, 1);
 			std::memcpy(each, fields[i].data(), fields[i].size());
@@ -477,7 +477,7 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	// NUL-terminate for open(2). Owned to the end of this function, which is as
 	// long as `path` is read: every open(2) and every error message below takes it
 	// (#226).
-	arena_blocks blocks{_pool};
+	tl::arena_blocks blocks{_pool};
 	char* path = blocks.take(target.size() + 1, 1);
 	std::memcpy(path, target.data(), target.size());
 	path[target.size()] = '\0';
@@ -621,7 +621,7 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 // nothing to remove, which is almost always, and costs nothing then - and takes
 // no block from `blocks` then either.
 std::string_view tree_walking_executor::joined_text(std::string_view text,
-                                                    arena_blocks& blocks) {
+                                                    tl::arena_blocks& blocks) {
 	size_t at = text.find('\\');
 	if (at == std::string_view::npos)
 		return text;
@@ -644,7 +644,7 @@ std::string_view tree_walking_executor::joined_text(std::string_view text,
 // buffer - a body larger than it would block, so this forks a writer for exactly
 // that case rather than assuming bodies are small.
 bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
-                                           arena_array<saved_fd>* restore) {
+                                           tl::arena_array<saved_fd>* restore) {
 	const syntax::here_doc_body& body = t.here_doc_at(t[n].aux);
 	std::string_view text = t.here_doc_text(t[n].aux);
 
@@ -780,7 +780,7 @@ bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
 // Applies every redirection on a command, LEFT TO RIGHT. The order is
 // observable: `>a >b` leaves the fd pointing at b while creating both files.
 bool tree_walking_executor::apply_redirections(const tree& t, node_index command,
-                                               arena_array<saved_fd>* restore) {
+                                               tl::arena_array<saved_fd>* restore) {
 	const node& self = t[command];
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		const node_index child = t.child_of(self, i);
@@ -915,7 +915,7 @@ bool tree_walking_executor::drop_unwritable_output(const char* name) {
 		return false;
 	report("%s: I/O error", name);
 	std::clearerr(stdout);
-	arena_array<saved_fd> displaced{_pool, 1};
+	tl::arena_array<saved_fd> displaced{_pool, 1};
 	if (!save_fd(STDOUT_FILENO, &displaced))
 		return true;
 	const int null_fd = open("/dev/null", O_WRONLY);
@@ -934,7 +934,7 @@ bool tree_walking_executor::drop_unwritable_output(const char* name) {
 	return true;
 }
 
-void tree_walking_executor::restore_fds(arena_array<saved_fd>& saved) {
+void tree_walking_executor::restore_fds(tl::arena_array<saved_fd>& saved) {
 	// In reverse, so nested saves of the same fd unwind correctly.
 	for (size_t i = saved.size(); i > 0; --i) {
 		const saved_fd& entry = saved[i - 1];
@@ -1071,7 +1071,7 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 	// were parsed one after another into the same 32 KB, and every command past
 	// that boundary parsed and ran on malloc.
 	char* const mark = _pool.at();
-	const rewind_scope rewinds{_pool};
+	const tl::rewind_scope rewinds{_pool};
 	while (at < source.size()) {
 		const size_t from = at;
 		// The tree dies with this command. A function it defines COPIES its body
@@ -1254,7 +1254,7 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	// forked lane runs this loop in the child, while the parent only drains.
 	char* const mark = _pool.at();
 	// And says so, for the debug build's check of that last sentence (#326).
-	const rewind_scope rewinds{_pool};
+	const tl::rewind_scope rewinds{_pool};
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		// `set -n`: read and parse, execute nothing. POSIX says the option is
 		// ignored by an INTERACTIVE shell, or a typo would end the session.
@@ -1521,7 +1521,7 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 			// command inside flushes what it wrote itself.
 			if (!has_redirections(t, n))
 				return run_node(t, t.child_of(t[n], 0));
-			arena_array<saved_fd> saved{_pool, 4};
+			tl::arena_array<saved_fd> saved{_pool, 4};
 			flush_command_streams();
 			if (!apply_redirections(t, n, &saved)) {
 				restore_fds(saved);
@@ -1571,7 +1571,7 @@ int tree_walking_executor::run_and_or(const tree& t, node_index n) {
 	// tree with a node per operator and the parser builds it in a loop, so its
 	// length is no nesting and no depth limit bounds it: recursing overflowed the
 	// main stack at ~4,650 operators under ASan (#272 follow-up).
-	arena_array<node_index> spine{_pool, 16};
+	tl::arena_array<node_index> spine{_pool, 16};
 	node_index leftmost = n;
 	while (t[leftmost].kind == node_kind::and_or) {
 		LESH_ASSERT(t[leftmost].children_count == 2);
@@ -1775,14 +1775,14 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 	// newline, so the body saw nothing (quote-p.tst's `for in do done` case).
 	// `var` is read on EVERY ITERATION of the loop below, so the owner is the whole
 	// function rather than this statement (#226).
-	arena_blocks blocks{_pool};
+	tl::arena_blocks blocks{_pool};
 	const std::string_view var =
 		joined_text(t.text_of_token(t.token_at(name_token)), blocks);
 
 	// Every child but the last is a word to iterate; the last is the body.
 	const uint32_t word_count = self.children_count - 1;
 	expander ex = make_expander();
-	arena_array<std::string_view> items{_pool, 8};
+	tl::arena_array<std::string_view> items{_pool, 8};
 
 	if (!has_in) {
 		// `for x do ...` iterates the POSITIONAL PARAMETERS. Without this the loop
@@ -1886,7 +1886,7 @@ size_t arith_separator(std::string_view text, size_t from) {
 } // namespace
 
 int tree_walking_executor::run_arith_command(const tree& t, node_index n) {
-	arena_blocks blocks{_pool};
+	tl::arena_blocks blocks{_pool};
 	return arith_clause(
 		arith_interior(joined_text(t.text_of_token(t.token_at(t[n].first_token)), blocks)), 1);
 }
@@ -1895,7 +1895,7 @@ int tree_walking_executor::run_for_arith(const tree& t, node_index n) {
 	const node& self = t[n];
 	if (self.children_count == 0)
 		return 0;
-	arena_blocks blocks{_pool};
+	tl::arena_blocks blocks{_pool};
 	const std::string_view interior =
 		arith_interior(joined_text(t.text_of_token(t.token_at(self.first_token + 1)), blocks));
 	const size_t first_semi = arith_separator(interior, 0);
@@ -1944,7 +1944,7 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 	// files in the current directory and matches nothing, which is exactly what
 	// happened before this flag was passed.
 	expander ex = make_expander(false);
-	arena_array<std::string_view> subject{_pool, 2};
+	tl::arena_array<std::string_view> subject{_pool, 2};
 	ex.expand_word(t, t.child_of(self, 0), subject);
 	// The subject is expanded before any pattern is looked at, so a `set -u`
 	// failure here stops the construct rather than matching against the empty
@@ -1963,7 +1963,7 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 		const uint32_t pattern_count = item.aux & 0x7FFFFFFFu;
 		bool matched = false;
 		for (uint32_t p = 0; p < pattern_count; ++p) {
-			arena_array<std::string_view> pattern{_pool, 2};
+			tl::arena_array<std::string_view> pattern{_pool, 2};
 			ex.expand_word(t, t.child_of(item, p), pattern);
 			// pattern is never empty here: since #54 a pattern word is ONE VALUE
 			// rather than a field list (word_role::pattern in expand_word), so an
@@ -2082,7 +2082,7 @@ int tree_walking_executor::load_function(std::string_view name, const std::strin
 		::close(fd);
 	}
 	{
-		buffer_pool pool{BUFFER_POOL_SIZE};
+		tl::buffer_pool pool{BUFFER_POOL_SIZE};
 		const tree t = syntax::parse(pool, text, &_state);
 		if (defines_only(t, name))
 			return run_source(text, false, file);
@@ -2211,7 +2211,7 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 	// one command defines owns a copy of its body (#234), so nothing later points
 	// back in here, and a dot script's memory is one command's rather than the
 	// whole file's.
-	buffer_pool nested{BUFFER_POOL_SIZE};
+	tl::buffer_pool nested{BUFFER_POOL_SIZE};
 	char* const nothing_parsed = nested.at();
 	// The text dies with the caller's frame. Declared BEFORE the origin guard so it
 	// runs after it, once the caller's origin is back. See forget_source.
@@ -2389,7 +2389,7 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 	// defines `func`, and the raw text registered a function whose name held a
 	// backslash and a newline, so calling `func` reported "No such file or
 	// directory" (quote-p.tst's 'line continuation in function definition').
-	arena_blocks blocks{_pool};
+	tl::arena_blocks blocks{_pool};
 	const std::string name{joined_text(t.text_of_token(name_token), blocks)};
 	// Recorded in SHELL STATE, which COPIES the body into storage the function
 	// owns (#234): `t` may be an `eval`'s or a dot script's tree, and dies with
@@ -2400,7 +2400,7 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 	return 0;
 }
 
-bool tree_walking_executor::try_run_function(const tree&, arena_array<char*>& argv,
+bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>& argv,
                                              int& status,
                                              const shell_state::function_definition* known) {
 	const shell_state::function_definition* found =
@@ -2725,7 +2725,7 @@ namespace {
 // another's operands wait (a `$(echo)` in a redirection) leaves those alone.
 class operand_scope {
 public:
-	operand_scope(shell_state& state, const arena_array<char*>& argv) noexcept
+	operand_scope(shell_state& state, const tl::arena_array<char*>& argv) noexcept
 		: _state(state), _argv(argv) {}
 	operand_scope(const operand_scope&) = delete;
 	operand_scope& operator=(const operand_scope&) = delete;
@@ -2740,15 +2740,15 @@ public:
 
 private:
 	shell_state& _state;
-	const arena_array<char*>& _argv;
+	const tl::arena_array<char*>& _argv;
 };
 
 } // namespace
 
 bool tree_walking_executor::build_argv(const tree& t, node_index n,
-                                       arena_array<char*>& argv,
-                                       arena_blocks& blocks,
-                                       arena_array<std::string_view>* assignments) {
+                                       tl::arena_array<char*>& argv,
+                                       tl::arena_blocks& blocks,
+                                       tl::arena_array<std::string_view>* assignments) {
 	const node& self = t[n];
 
 	// The runner is passed here, so a command substitution inside a word reaches
@@ -2757,7 +2757,7 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	// Every field NUL-terminated in the expander's blocks, so argv points at
 	// the fields themselves below (#326).
 	ex.terminate_fields();
-	arena_array<std::string_view> fields{_pool, 8};
+	tl::arena_array<std::string_view> fields{_pool, 8};
 	// The two fields the expander does not make, copied NUL-terminated here.
 	const auto terminated = [&blocks](std::string_view bytes) {
 		char* block = blocks.take(bytes.size() + 1, 1);
@@ -2847,8 +2847,8 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 }
 
 tree_walking_executor::spawned
-tree_walking_executor::spawn(arena_array<char*>& argv, const spawn_context& ctx,
-                             const arena_array<std::string_view>* assignments,
+tree_walking_executor::spawn(tl::arena_array<char*>& argv, const spawn_context& ctx,
+                             const tl::arena_array<std::string_view>* assignments,
                              const tree* t, node_index command,
                              bool standard_path) {
 	// Built-ins run in this process, so their output sits in our stdout buffer.
@@ -3107,7 +3107,7 @@ bool tree_walking_executor::redirections_fit_spawn(const tree& t, node_index com
 }
 
 tree_walking_executor::spawned
-tree_walking_executor::spawn_without_fork(arena_array<char*>& argv, const spawn_context& ctx,
+tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const spawn_context& ctx,
                                           const exec_plan& plan, const tree& t,
                                           node_index command) {
 	++_spawned_without_fork;
@@ -3115,7 +3115,7 @@ tree_walking_executor::spawn_without_fork(arena_array<char*>& argv, const spawn_
 	// copies are F_DUPFD_CLOEXEC, so the command sees the redirected fds and
 	// none of the shell's spares - which is what the forked child, holding no
 	// spares at all, saw.
-	arena_array<saved_fd> saved{_pool, 4};
+	tl::arena_array<saved_fd> saved{_pool, 4};
 	// A `$( )`'s capture pipe goes onto fd 1 FIRST, and the command's own
 	// redirections after it, which is the order the forked substitution had: its
 	// `dup2` onto fd 1 came before the command was even read, so `2>&1` names
@@ -3342,7 +3342,7 @@ static bool default_pipe_for_command(const signal_state& signals, struct sigacti
 
 tree_walking_executor::exec_plan
 tree_walking_executor::plan_exec(const char* name,
-                                 const arena_array<std::string_view>* assignments,
+                                 const tl::arena_array<std::string_view>* assignments,
                                  bool standard_path_wanted) {
 	exec_plan plan;
 	plan.written = _state.variable_generation();
@@ -3369,8 +3369,8 @@ tree_walking_executor::plan_exec(const char* name,
 	return plan;
 }
 
-void tree_walking_executor::become_command(arena_array<char*>& argv, exec_plan plan,
-                                           const arena_array<std::string_view>* assignments,
+void tree_walking_executor::become_command(tl::arena_array<char*>& argv, exec_plan plan,
+                                           const tl::arena_array<std::string_view>* assignments,
                                            const tree* t, node_index command,
                                            bool standard_path_wanted) {
 	// Nothing in the signal resets allocates (fork_guard.h). The redirections
@@ -3452,7 +3452,7 @@ bool is_plain_assignment_value(std::string_view value) noexcept {
 } // namespace
 
 tree_walking_executor::assignment_parts
-tree_walking_executor::expand_assignment_parts(std::string_view text, arena_blocks& blocks) {
+tree_walking_executor::expand_assignment_parts(std::string_view text, tl::arena_blocks& blocks) {
 	const size_t eq = text.find('=');
 	if (eq == std::string_view::npos)
 		return {};
@@ -3492,7 +3492,7 @@ tree_walking_executor::expand_assignment_parts(std::string_view text, arena_bloc
 }
 
 std::string_view tree_walking_executor::join_assignment(const assignment_parts& parts,
-                                                        arena_blocks& blocks) {
+                                                        tl::arena_blocks& blocks) {
 	char* joined = blocks.take(parts.name.size() + 1 + parts.value.size(), 1);
 	std::memcpy(joined, parts.name.data(), parts.name.size());
 	joined[parts.name.size()] = '=';
@@ -3505,7 +3505,7 @@ std::string_view tree_walking_executor::join_assignment(const assignment_parts& 
 // quotes, and `x=$y` assigns y's value. Storing the source text meant a later
 // `echo $x` printed the quotes.
 std::string_view tree_walking_executor::expand_assignment(std::string_view text,
-                                                          arena_blocks& blocks) {
+                                                          tl::arena_blocks& blocks) {
 	const assignment_parts parts = expand_assignment_parts(text, blocks);
 	return parts.valid ? join_assignment(parts, blocks) : text;
 }
@@ -3528,11 +3528,11 @@ bool tree_walking_executor::apply_assignment_parts(const assignment_parts& parts
 bool tree_walking_executor::apply_assignment(std::string_view text) {
 	// shell_state copies the value it is handed (ADR-0007) - so this statement
 	// is the whole of the expanded value's life and the owner is a local.
-	arena_blocks blocks{_pool};
+	tl::arena_blocks blocks{_pool};
 	return apply_assignment_parts(expand_assignment_parts(text, blocks));
 }
 
-bool tree_walking_executor::apply_prefix(const arena_array<std::string_view>& assignments,
+bool tree_walking_executor::apply_prefix(const tl::arena_array<std::string_view>& assignments,
                                          bool persist,
                                          std::vector<saved_variable>& restore) {
 	if (!persist)
@@ -3579,7 +3579,7 @@ std::string_view extended_name(std::string_view head) noexcept {
 // subscript evaluated, a value as an assignment's - into a record the builtin
 // assigns from in its turn. argv gets the bare name in its place.
 bool tree_walking_executor::expand_declaration_operand(
-	const tree& t, node_index n, expander& ex, arena_array<std::string_view>& fields,
+	const tree& t, node_index n, expander& ex, tl::arena_array<std::string_view>& fields,
 	std::vector<shell_state::declaration_operand>& operands) {
 	const node& self = t[n];
 	const std::string_view head = t.text_of_token(t.token_at(self.first_token));
@@ -3598,7 +3598,7 @@ bool tree_walking_executor::expand_declaration_operand(
 			return true;  // reported, and caught with the other expansion failures
 	}
 	if (operand.list) {
-		arena_array<std::string_view> elements{_pool, 8};
+		tl::arena_array<std::string_view> elements{_pool, 8};
 		for (uint32_t i = 0; i < self.children_count; ++i)
 			(void)ex.expand_word(t, t.child_of(self, i), elements);
 		operand.values.reserve(elements.size());
@@ -3613,8 +3613,8 @@ bool tree_walking_executor::expand_declaration_operand(
 }
 
 bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index n,
-                                                      arena_blocks& blocks,
-                                                      arena_array<std::string_view>& traced) {
+                                                      tl::arena_blocks& blocks,
+                                                      tl::arena_array<std::string_view>& traced) {
 	const node& self = t[n];
 	const std::string_view head = t.text_of_token(t.token_at(self.first_token));
 	const std::string_view name = extended_name(head);
@@ -3635,7 +3635,7 @@ bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index 
 	if ((self.aux & syntax::extended_list) != 0) {
 		// Every word of the list expanded as a command's argument is - split,
 		// globbed, quote-removed - into ONE run of fields, then copied in whole.
-		arena_array<std::string_view> elements{_pool, 8};
+		tl::arena_array<std::string_view> elements{_pool, 8};
 		for (uint32_t i = 0; i < self.children_count; ++i)
 			(void)ex.expand_word(t, t.child_of(self, i), elements);
 		// Checked BEFORE anything lands, as a scalar assignment's is.
@@ -3701,8 +3701,8 @@ bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index 
 bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n,
                                                      std::string_view head, std::string_view name,
                                                      std::string_view subscript, size_t eq,
-                                                     expander& ex, arena_blocks& blocks,
-                                                     arena_array<std::string_view>& traced) {
+                                                     expander& ex, tl::arena_blocks& blocks,
+                                                     tl::arena_array<std::string_view>& traced) {
 	const node& self = t[n];
 	const bool append = (self.aux & syntax::extended_append) != 0;
 	const bool list = (self.aux & syntax::extended_list) != 0;
@@ -3719,7 +3719,7 @@ bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n
 		       static_cast<int>(head.size() - 1), head.data());
 		return false;
 	}
-	arena_array<std::string_view> values{_pool, 8};
+	tl::arena_array<std::string_view> values{_pool, 8};
 	if (list) {
 		for (uint32_t i = 0; i < self.children_count; ++i)
 			(void)ex.expand_word(t, t.child_of(self, i), values);
@@ -3771,8 +3771,8 @@ bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n
 }
 
 int tree_walking_executor::apply_assignments_in_order(const tree& t, node_index n,
-                                                      arena_blocks& blocks,
-                                                      arena_array<std::string_view>& traced) {
+                                                      tl::arena_blocks& blocks,
+                                                      tl::arena_array<std::string_view>& traced) {
 	const node& self = t[n];
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		const node_index child = t.child_of(self, i);
@@ -3818,9 +3818,9 @@ int tree_walking_executor::refuse_extended_prefix(const tree& t, node_index n) {
 }
 
 
-bool tree_walking_executor::expand_prefix(const arena_array<std::string_view>& assignments,
-                                          arena_array<std::string_view>& expanded,
-                                          arena_blocks& blocks) {
+bool tree_walking_executor::expand_prefix(const tl::arena_array<std::string_view>& assignments,
+                                          tl::arena_array<std::string_view>& expanded,
+                                          tl::arena_blocks& blocks) {
 	for (const auto& a : assignments) {
 		expanded.push(expand_assignment(a, blocks));
 		// A fatal expansion error - `set -u` on an unset parameter, or `${x?}` - stops
@@ -3870,7 +3870,7 @@ bool tree_walking_executor::expand_prefix(const arena_array<std::string_view>& a
 // `prefix` holds ALREADY-EXPANDED `NAME=value` assignments; `argv` the expanded
 // words. Tracing is what the expansion is for: `+ echo bar` is the point, not
 // `+ echo $foo`.
-void tree_walking_executor::trace_command(const arena_array<std::string_view>& prefix,
+void tree_walking_executor::trace_command(const tl::arena_array<std::string_view>& prefix,
                                           char* const* argv) {
 	std::string_view ps4 = "+ ";
 	std::string_view raw;
@@ -3919,8 +3919,8 @@ void tree_walking_executor::trace_command(const arena_array<std::string_view>& p
 //
 // Returns only when there was no command to become, or the exec failed.
 int tree_walking_executor::run_exec(const tree& t, node_index n,
-                                    arena_array<char*>& argv,
-                                    const arena_array<std::string_view>& assignments,
+                                    tl::arena_array<char*>& argv,
+                                    const tl::arena_array<std::string_view>& assignments,
                                     bool demoted) {
 	const bool fatal = !demoted && !_state.interactive();
 
@@ -4062,7 +4062,7 @@ tree_walking_executor::read_command_options(char* const* argv) noexcept {
 }
 
 tree_walking_executor::command_prefix
-tree_walking_executor::take_command_prefix(arena_array<char*>& argv) {
+tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
 	command_prefix opts;
 	// A loop, not one test: `command command echo hi` is two prefixes, and each
 	// one demotes what follows it.
@@ -4260,8 +4260,8 @@ int tree_walking_executor::describe_command(const command_prefix& opts,
 // nothing for the same reason until `command` arrived here. Returns false when
 // the name is none of them.
 bool tree_walking_executor::try_run_executor_builtin(
-		const tree& t, node_index n, arena_array<char*>& argv,
-		const arena_array<std::string_view>& assignments, const command_prefix& cmd,
+		const tree& t, node_index n, tl::arena_array<char*>& argv,
+		const tl::arena_array<std::string_view>& assignments, const command_prefix& cmd,
 		const builtin_lookup& builtin, int& status) {
 	// Which one, from the command's one registry lookup (#326) rather than six
 	// compares of the name on every command that is none of them.
@@ -4301,7 +4301,7 @@ bool tree_walking_executor::try_run_executor_builtin(
 	// and from a function call; `command eval ...` demotes them and the prefix is
 	// restored after all.
 	const bool special = builtin.kind == builtin_kind::special;
-	arena_array<saved_fd> saved{_pool, 4};
+	tl::arena_array<saved_fd> saved{_pool, 4};
 	flush_command_streams();
 	const bool ok = apply_redirections(t, n, &saved);
 	std::vector<saved_variable> restore_vars;
@@ -4505,10 +4505,10 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// are this owner's, and every expansion below - the prefix, the assignments -
 	// puts its overflow blocks here too, because all of them are read until this
 	// command is over and none of them after (#226).
-	arena_blocks blocks{_pool};
-	arena_array<char*> argv{_pool, 8};
+	tl::arena_blocks blocks{_pool};
+	tl::arena_array<char*> argv{_pool, 8};
 	const operand_scope operands_of_this_command{_state, argv};
-	arena_array<std::string_view> assignments{_pool, 4};
+	tl::arena_array<std::string_view> assignments{_pool, 4};
 	_expansion_error = false;
 	const bool has_command = build_argv(t, n, argv, blocks, &assignments);
 	// An expansion that failed fatally - `set -u` on an unset parameter, or
@@ -4538,7 +4538,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// a's new value - dash does the same - and the expanded text is kept so
 		// `set -x` can print the values the assignments took without expanding a
 		// second time, which would run a command substitution in one of them twice.
-		arena_array<std::string_view> traced{_pool, 4};
+		tl::arena_array<std::string_view> traced{_pool, 4};
 		if (const int refused = apply_assignments_in_order(t, n, blocks, traced); refused != 0)
 			return refused;
 		if (_state.opts().trace)
@@ -4587,7 +4587,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// this command is not going to run. The speculative-open hazard the function
 		// lookup below documents does not apply: there is no second, real open
 		// afterwards for a FIFO's reader to have gone away before.
-		arena_array<saved_fd> saved{_pool, 4};
+		tl::arena_array<saved_fd> saved{_pool, 4};
 		const bool redirected = apply_redirections(t, n, &saved);
 		// A redirection that FAILED has already said so, and dash reports that and
 		// never mentions the variable. Reporting both would invent a second
@@ -4640,7 +4640,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// A trace that changes what the command does is worse than a trace that omits
 	// a field. Moving that expansion into the parent is its own change.
 	if (_state.opts().trace) {
-		const arena_array<std::string_view> no_prefix{_pool, 1};
+		const tl::arena_array<std::string_view> no_prefix{_pool, 1};
 		trace_command(no_prefix, argv.data());
 	}
 
@@ -4659,7 +4659,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		!cmd.present && builtin.kind != builtin_kind::special ? _state.lookup_function(argv[0])
 		                                                     : nullptr;
 	if (function != nullptr) {
-		arena_array<saved_fd> saved{_pool, 4};
+		tl::arena_array<saved_fd> saved{_pool, 4};
 		int status = 0;
 		// Flushed only around a call that moves an fd (#324): the body's own
 		// commands flush what they write, so without a redirection the bytes are
@@ -4717,7 +4717,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// afterwards or they would leak into the shell's own fds. dash does the
 		// same save-and-restore; the alternative is forking, which would defeat
 		// the point of a builtin.
-		arena_array<saved_fd> saved{_pool, 4};
+		tl::arena_array<saved_fd> saved{_pool, 4};
 		// Flush BEFORE redirecting and again before restoring. A builtin writes
 		// through stdio, so its bytes sit in the FILE* buffer: without the first
 		// flush, output queued earlier lands in the redirected file, and without
@@ -4830,7 +4830,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// expansion before the command runs, and the child had no command runner to
 	// reach - so a command substitution in a prefix value expanded to nothing and
 	// `x=$(echo z) sh -c 'echo $x'` exported x empty (#31).
-	arena_array<std::string_view> expanded{_pool, 4};
+	tl::arena_array<std::string_view> expanded{_pool, 4};
 	if (!expand_prefix(assignments, expanded, blocks))
 		return kExpansionError;
 
@@ -4926,10 +4926,10 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 
 	// Before `argv`, and for the same reason as in run_simple_command: it owns the
 	// words argv points at, and outlives them (#226).
-	arena_blocks blocks{_pool};
-	arena_array<char*> argv{_pool, 8};
+	tl::arena_blocks blocks{_pool};
+	tl::arena_array<char*> argv{_pool, 8};
 	const operand_scope operands_of_this_command{_state, argv};
-	arena_array<std::string_view> assignments{_pool, 4};
+	tl::arena_array<std::string_view> assignments{_pool, 4};
 	_expansion_error = false;
 	const bool has_command = build_argv(t, stage, argv, blocks, &assignments);
 	// A fatal expansion error - `${x?}`, or `set -u` on an unset parameter - stops
@@ -4947,7 +4947,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 		// The stage used to be skipped entirely, so `echo a | >out` created no file.
 		if (has_redirections(t, stage) && !apply_redirections(t, stage, nullptr))
 			return kRedirectionError;
-		arena_array<std::string_view> traced{_pool, 4};
+		tl::arena_array<std::string_view> traced{_pool, 4};
 		if (const int refused = apply_assignments_in_order(t, stage, blocks, traced); refused != 0)
 			return refused;
 		return _substitutions != substitutions_before ? _state.last_status() : 0;
@@ -5032,7 +5032,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 	// forked before its words were expanded, so the process that expanded them is
 	// the one that execs - and the prefix is expanded here for the same reason the
 	// words are, beside them rather than inside become_command.
-	arena_array<std::string_view> expanded{_pool, 4};
+	tl::arena_array<std::string_view> expanded{_pool, 4};
 	if (!expand_prefix(assignments, expanded, blocks))
 		return kExpansionError;
 	become_command(argv, plan_exec(argv[0], &expanded, cmd.standard_path), &expanded, &t, stage,
@@ -5043,7 +5043,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	const node& self = t[n];
 	LESH_ASSERT(self.children_count >= 2);
 
-	arena_array<pid_t> pids{_pool, self.children_count};
+	tl::arena_array<pid_t> pids{_pool, self.children_count};
 	pid_t group = 0;  // the first child becomes the leader; the rest join it
 	int input_fd = STDIN_FILENO;
 
@@ -5319,7 +5319,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 // reaches the shell too, and the interactive host catches SIGINT without
 // SA_RESTART - a read that stopped on it would cut the output short of a child
 // that caught the interrupt and went on writing.
-void tree_walking_executor::drain_capture(int fd, arena_array<char>& out) {
+void tree_walking_executor::drain_capture(int fd, tl::arena_array<char>& out) {
 	char buffer[4096];
 	for (;;) {
 		const ssize_t got = read(fd, buffer, sizeof(buffer));
@@ -5368,14 +5368,14 @@ node_index lone_input_redirection(const tree& inner) noexcept {
 // read; zsh reports it and answers 1, bash answers 0 in silence, and lesh takes
 // zsh's side with its own `d: Is a directory`.
 int tree_walking_executor::read_capture_file(const tree& inner, node_index redirect,
-                                             arena_array<char>* out) {
+                                             tl::arena_array<char>* out) {
 	const std::string_view operand =
 		inner.text_of_token(inner.token_at(inner[redirect].last_token));
 	expander ex = make_expander();
 	const std::string_view expanded = ex.expand_value(operand, value_context::redirection_operand);
 	if (expansion_failed(ex))
 		return kExpansionError;
-	arena_blocks blocks{_pool};
+	tl::arena_blocks blocks{_pool};
 	char* path = blocks.take(expanded.size() + 1, 1);
 	std::memcpy(path, expanded.data(), expanded.size());
 	path[expanded.size()] = '\0';
@@ -5428,7 +5428,7 @@ int tree_walking_executor::read_capture_file(const tree& inner, node_index redir
 	return status;
 }
 
-bool tree_walking_executor::capture_without_fork(const tree& inner, arena_array<char>& out) {
+bool tree_walking_executor::capture_without_fork(const tree& inner, tl::arena_array<char>& out) {
 	// LESH_SPAWN=fork is the bisect switch for every lane that skips a fork.
 	if (!_state.spawns_without_fork())
 		return false;
@@ -5482,10 +5482,10 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, arena_array<
 		}
 	}
 
-	arena_blocks blocks{_pool};
-	arena_array<char*> argv{_pool, 8};
+	tl::arena_blocks blocks{_pool};
+	tl::arena_array<char*> argv{_pool, 8};
 	const operand_scope operands_of_this_command{_state, argv};
-	arena_array<std::string_view> assignments{_pool, 4};
+	tl::arena_array<std::string_view> assignments{_pool, 4};
 	_expansion_error = false;
 	// Nothing above can fail to expand, so this has nothing to report and no
 	// reason to stop the shell. A body that expands to no command name is the
@@ -5556,7 +5556,7 @@ bool tree_walking_executor::builtin_fits_capture(char* const* argv) const {
 // executor keeps, so a warm substitution allocates nothing for its output, and
 // its status and diagnostics are the ones the subshell would have exited with
 // and written: the same function runs, and stderr is the same fd.
-void tree_walking_executor::capture_in_process(char** argv, arena_array<char>& out) {
+void tree_walking_executor::capture_in_process(char** argv, tl::arena_array<char>& out) {
 	++_captured_in_process;
 	_capture_text.clear();
 	_state.set_captured_output(&_capture_text);
@@ -5578,11 +5578,11 @@ void tree_walking_executor::capture_in_process(char** argv, arena_array<char>& o
 // the spawn's attributes (see command_defaults - the handlers a subshell resets
 // are reset by exec anyway, and the ignores it keeps are kept), its process
 // group is the shell's own (#237), and its stdin and stderr are the shell's.
-bool tree_walking_executor::capture_by_spawn(arena_array<char*>& argv,
-                                             const arena_array<std::string_view>& assignments,
-                                             arena_blocks& blocks, const tree& inner,
-                                             node_index command, arena_array<char>& out) {
-	arena_array<std::string_view> expanded{_pool, 4};
+bool tree_walking_executor::capture_by_spawn(tl::arena_array<char*>& argv,
+                                             const tl::arena_array<std::string_view>& assignments,
+                                             tl::arena_blocks& blocks, const tree& inner,
+                                             node_index command, tl::arena_array<char>& out) {
+	tl::arena_array<std::string_view> expanded{_pool, 4};
 	if (!expand_prefix(assignments, expanded, blocks))
 		return false;
 	int pipe_fds[2];
@@ -5620,7 +5620,7 @@ bool tree_walking_executor::capture_by_spawn(arena_array<char*>& argv,
 }
 
 substitution_result tree_walking_executor::capture(std::string_view code,
-                                                  arena_array<char>& out) {
+                                                  tl::arena_array<char>& out) {
 	// PARSED ON THIS SIDE OF THE FORK, and that is the whole of #57.
 	//
 	// The parse used to happen in the child, which refused correctly and `_exit(2)`,
@@ -5644,7 +5644,7 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	// of this same body define, and defining them means running them - in the
 	// child. `x=$(alias false=:<newline>false)` is that difference, and yash is
 	// the shell that gets it right.
-	buffer_pool inner_pool{BUFFER_POOL_SIZE};
+	tl::buffer_pool inner_pool{BUFFER_POOL_SIZE};
 	const tree inner = syntax::parse(inner_pool, code, &_state);
 	// has_errors() and never incomplete(): the body arrived whole, so there is no
 	// more input to continue it with - the same reading run_parsed gives the top

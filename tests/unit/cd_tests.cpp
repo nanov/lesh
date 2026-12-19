@@ -35,7 +35,7 @@ namespace {
 // system where /tmp is a real directory.
 class CdTest : public ::testing::Test {
 protected:
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	shell_state state;
 	lesh::testing::temp_path scratch;
 	std::string root;   // the PHYSICAL pathname of the scratch tree
@@ -372,7 +372,7 @@ namespace {
 // not name, so it is saved and restored around every case.
 class StartupPwdTest : public ::testing::Test {
 protected:
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	lesh::testing::temp_path scratch;
 	std::string root;   // the PHYSICAL pathname of the scratch tree
 

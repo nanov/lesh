@@ -79,7 +79,7 @@ protected:
 	// crossing the boundary on every long-name case is precisely what proves it:
 	// enlarging the pool again would put the overflow path back out of the gate's
 	// reach.
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	shell_state state;
 	lesh::testing::temp_path scratch;
 

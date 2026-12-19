@@ -36,7 +36,7 @@ void write(const std::string& path, std::string_view text) {
 class lua_fixture : public ::testing::Test {
 protected:
 	lesh::testing::temp_path dir;
-	lesh::buffer_pool pool{1024 * 64};
+	lesh::tl::buffer_pool pool{1024 * 64};
 	lesh::runtime::shell_state state;
 	lesh::runtime::tree_walking_executor executor{pool, state};
 

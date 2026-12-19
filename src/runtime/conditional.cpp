@@ -155,7 +155,7 @@ std::string_view digits(int64_t value, char* buffer, size_t size) noexcept {
 
 // An operand's one value. False when its expansion failed fatally.
 bool tree_walking_executor::condition_operand(const tree& t, node_index word, expander& ex,
-                                              arena_array<std::string_view>& scratch,
+                                              tl::arena_array<std::string_view>& scratch,
                                               std::string_view& out) {
 	scratch.truncate(0);
 	(void)ex.expand_word(t, word, scratch);
@@ -183,7 +183,7 @@ int tree_walking_executor::condition_integer(std::string_view text, int64_t& out
 }
 
 int tree_walking_executor::condition_unary(const tree& t, const node& self, expander& ex,
-                                           arena_array<std::string_view>& scratch) {
+                                           tl::arena_array<std::string_view>& scratch) {
 	const auto op = static_cast<cond_op>(self.aux);
 	if (op == cond_op::unknown || self.children_count == 0) {
 		const std::string_view name = t.text_of_token(t.token_at(self.first_token));
@@ -395,7 +395,7 @@ bool tree_walking_executor::condition_match(std::string_view pattern, std::strin
 }
 
 int tree_walking_executor::condition_binary(const tree& t, const node& self, expander& ex,
-                                            arena_array<std::string_view>& scratch) {
+                                            tl::arena_array<std::string_view>& scratch) {
 	const auto op = static_cast<cond_op>(self.aux);
 	std::string_view left;
 	std::string_view right;
@@ -437,7 +437,7 @@ int tree_walking_executor::condition_binary(const tree& t, const node& self, exp
 // `&&` and `||` are flat runs of operands (see parse_cond_and), so the only
 // recursion is through `!` and `( )`, which the parser bounds.
 int tree_walking_executor::condition(const tree& t, node_index n, expander& ex,
-                                     arena_array<std::string_view>& scratch) {
+                                     tl::arena_array<std::string_view>& scratch) {
 	const node& self = t[n];
 	switch (self.kind) {
 		case node_kind::cond_unary:  return condition_unary(t, self, ex, scratch);
@@ -466,7 +466,7 @@ int tree_walking_executor::run_conditional(const tree& t, node_index n) {
 	if (self.children_count == 0)
 		return 2;
 	expander ex = make_expander(false);
-	arena_array<std::string_view> scratch{_pool, 2};
+	tl::arena_array<std::string_view> scratch{_pool, 2};
 	return condition(t, t.child_of(self, 0), ex, scratch);
 }
 

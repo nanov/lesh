@@ -3,9 +3,9 @@
 #include "runtime/arithmetic.h"
 #include "runtime/zsh_options.h"
 
-#include "substrate/arena.h"
-#include "substrate/arena_array.h"
-#include "substrate/arena_blocks.h"
+#include "leshtl/arena.h"
+#include "leshtl/arena_array.h"
+#include "leshtl/arena_blocks.h"
 #include "syntax/ast.h"
 #include "syntax/lexer.h"
 
@@ -144,7 +144,7 @@ class command_runner {
 public:
 	virtual ~command_runner() = default;
 	[[nodiscard]] virtual substitution_result run_and_capture(std::string_view code,
-	                                                          arena_array<char>& out) = 0;
+	                                                          tl::arena_array<char>& out) = 0;
 };
 
 // Assigning to a parameter from ${x=default}. Separate from arithmetic's port
@@ -262,7 +262,7 @@ public:
 	// (`$((i += 1))`) while parameter expansion only reads. Completion supplies
 	// none, and arithmetic then evaluates against zeroes rather than mutating
 	// state as a side effect of drawing a suggestion.
-	expander(buffer_pool& pool, const parameter_source& params,
+	expander(tl::buffer_pool& pool, const parameter_source& params,
 	         command_runner* runner = nullptr, bool glob_enabled = true,
 	         arithmetic_variables* vars = nullptr,
 	         parameter_assigner* assign = nullptr,
@@ -295,7 +295,7 @@ public:
 	void terminate_fields() noexcept { _terminate_fields = true; }
 	// Gives `owner` the blocks behind every view this expander handed out, so
 	// the views outlive it: the argv's owner sits in the caller's scope.
-	void hand_blocks_to(arena_blocks& owner) noexcept { owner.adopt(_blocks); }
+	void hand_blocks_to(tl::arena_blocks& owner) noexcept { owner.adopt(_blocks); }
 
 	// Expands one word node, appending its fields to `out`.
 	//
@@ -303,7 +303,7 @@ public:
 	// nothing at all, which is why `echo $unset` passes no arguments rather than
 	// one empty one.
 	expansion_status expand_word(const syntax::tree& t, syntax::node_index word,
-	                             arena_array<std::string_view>& out) noexcept;
+	                             tl::arena_array<std::string_view>& out) noexcept;
 
 	// Expands raw text into a single VALUE with no field splitting and no pathname
 	// expansion: `x=a b` assigns "a" and runs `b`, but `x="a b"` assigns "a b" as
@@ -392,7 +392,7 @@ private:
 	};
 
 	expansion_status expand_text(std::string_view text, expand_context ctx,
-	                             arena_array<std::string_view>& out) noexcept;
+	                             tl::arena_array<std::string_view>& out) noexcept;
 	// Expands `text` into one value with the quoting rules of `outer`, which is what
 	// the argument of `${x=word}` and `${x?word}` needs: the value assigned or the
 	// message printed is one string, but its backslashes and quotes read the same
@@ -403,12 +403,12 @@ private:
 	// `Literal`: the bytes are not a pattern (globsubst off, #337), so a
 	// metacharacter among them is escaped in the pattern form, as a quoted one is.
 	template <bool Literal = false>
-	void append_split(std::string_view bytes, arena_array<std::string_view>& out) noexcept;
+	void append_split(std::string_view bytes, tl::arena_array<std::string_view>& out) noexcept;
 	// The value of an unquoted expansion in a field list (#336, #337): split on
 	// IFS when `split`, a pattern under globsubst and data without it. Unsplit, an
 	// empty value is no content, so a word that is only `$empty` is no field.
 	void append_unquoted(std::string_view value, expand_context ctx, bool split,
-	                     arena_array<std::string_view>& out) noexcept;
+	                     tl::arena_array<std::string_view>& out) noexcept;
 	void push_byte(char c) noexcept;
 	// The same context, marked as the interior of a `${...}`.
 	[[nodiscard]] static expand_context brace_ctx(expand_context ctx) noexcept;
@@ -427,7 +427,7 @@ private:
 	// was inside double quotes, because an unquoted `${a}` in a pattern is a
 	// pattern - `w='ab\bc' a='*'; ${w#${a}b}` matches while `${w#"${a}b"}` does not.
 	void append_value(std::string_view bytes, expand_context ctx) noexcept;
-	bool finish_field(arena_array<std::string_view>& out, bool even_if_empty = false) noexcept;
+	bool finish_field(tl::arena_array<std::string_view>& out, bool even_if_empty = false) noexcept;
 
 	// Where a run of IFS separators stands. Held across segments because ONE
 	// separator can be split between them: `$a$b` with a='1 ' and b=' 2' is two
@@ -443,7 +443,7 @@ private:
 	// there was a field to close when the run began.
 	bool _run_closed_a_field = false;
 
-	buffer_pool& _pool;
+	tl::buffer_pool& _pool;
 	// EVERY BLOCK THIS EXPANDER HANDS OUT A VIEW OF, and the reason the views are
 	// safe to return at all. A field, a `$@` join, an unescaped backquote body, a
 	// formatted `$?` and a globbed pathname are all copies into arena storage, and
@@ -453,7 +453,7 @@ private:
 	// them into the argv, run_for iterates them, apply_here_doc assigns them into a
 	// std::string, and shell_state owns the values it is given (ADR-0007). So the
 	// expander is the CONSUMER's scope, and this is where the blocks go back.
-	arena_blocks _blocks;
+	tl::arena_blocks _blocks;
 	const parameter_source& _params;
 	command_runner* _runner;
 	// `set -f` disables pathname expansion entirely.
@@ -525,7 +525,7 @@ private:
 	                                                  std::string_view pattern,
 	                                                  std::string_view replacement,
 	                                                  replace_kind kind, expand_context ctx,
-	                                                  arena_array<std::string_view>& out,
+	                                                  tl::arena_array<std::string_view>& out,
 	                                                  bool& nothing) noexcept;
 	// `${@#pat}` and the other trims on each positional parameter (#244): `#`/`##`
 	// trim a prefix, `##`/`%%` the longest match. "${*#pat}" is not one of these:
@@ -533,13 +533,13 @@ private:
 	[[nodiscard]] expansion_status expand_trim_arguments(bool prefix, bool longest,
 	                                                     std::string_view pattern,
 	                                                     expand_context ctx,
-	                                                     arena_array<std::string_view>& out,
+	                                                     tl::arena_array<std::string_view>& out,
 	                                                     bool& nothing) noexcept;
 	// Lays the positional parameters out one at a time, exactly as `$@` and `$*`
 	// are: `each(arg, sink)` puts what the operator makes of `arg` into `sink`.
 	// Shared by the replacement and the trims.
 	template <class Each>
-	void each_argument(expand_context ctx, arena_array<std::string_view>& out,
+	void each_argument(expand_context ctx, tl::arena_array<std::string_view>& out,
 	                   bool& nothing, Each&& each) noexcept;
 
 	// How deep expansion may nest.
@@ -581,7 +581,7 @@ private:
 	[[nodiscard, gnu::noinline]] array_step expand_array_parameter(
 		std::string_view name, param_op op, bool colon, std::string_view argument,
 		std::string_view subscripts, std::string_view text, size_t end, std::string_view body,
-		expand_context ctx, arena_array<std::string_view>& out) noexcept;
+		expand_context ctx, tl::arena_array<std::string_view>& out) noexcept;
 	// Elements [first, last) of an Array, laid out as the context asks (#283):
 	// `as_fields` is the `[@]` reading, a field each inside double quotes, and
 	// otherwise they are joined by IFS's first character wherever one value is
@@ -620,7 +620,7 @@ private:
 	// `set -u`, or an unquoted value that splits (an IFS byte under shwordsplit)
 	// or globs (a pattern byte under globsubst).
 	[[nodiscard]] bool expand_bare_variable(std::string_view text, bool one_value,
-	                                        arena_array<std::string_view>& out) noexcept;
+	                                        tl::arena_array<std::string_view>& out) noexcept;
 	// A copy of `bytes` this expander owns, NUL-terminated when the caller asked
 	// for an argv's fields (see terminate_fields).
 	[[nodiscard]] std::string_view own_field(std::string_view bytes) noexcept;
@@ -628,16 +628,16 @@ private:
 	// glob and the field list (#283 factored it out of expand_word).
 	[[nodiscard]] expansion_status expand_one(std::string_view text, expand_context ctx,
 	                                          bool one_value,
-	                                          arena_array<std::string_view>& out) noexcept;
+	                                          tl::arena_array<std::string_view>& out) noexcept;
 	// Brace expansion of a word as written (#283), then expand_one on each word
 	// it makes. `depth` is how many groups have been taken out above this call.
 	[[nodiscard]] expansion_status expand_braces(std::string_view text, expand_context ctx,
-	                                             arena_array<std::string_view>& out,
+	                                             tl::arena_array<std::string_view>& out,
 	                                             uint32_t depth) noexcept;
 	// One generated word: counted against the cap, then expanded on.
 	[[nodiscard]] expansion_status brace_word(std::string_view prefix, std::string_view middle,
 	                                          std::string_view suffix, expand_context ctx,
-	                                          arena_array<std::string_view>& out,
+	                                          tl::arena_array<std::string_view>& out,
 	                                          uint32_t depth) noexcept;
 	// Words brace expansion has made for the current word; capped (#283).
 	size_t _brace_words = 0;
@@ -646,7 +646,7 @@ private:
 	                                                 bool inside_double_quotes,
 	                                                 selection& out) noexcept;
 	bool emit_elements(array_view elements, uint32_t first, uint32_t last, bool as_fields,
-	                   expand_context ctx, arena_array<std::string_view>& out) noexcept;
+	                   expand_context ctx, tl::arena_array<std::string_view>& out) noexcept;
 	std::string_view int_to_scratch(int value) noexcept;
 	// A value held still while its operator word is expanded (#271 B-5).
 	std::string_view pin_value(std::string_view value, std::string_view word) noexcept;
@@ -654,7 +654,7 @@ private:
 	// Accumulates the field under construction. Completed fields are copied into
 	// exact-size arena blocks, because this buffer relocates as it grows and a
 	// string_view into it would dangle.
-	arena_array<char>* _current = nullptr;
+	tl::arena_array<char>* _current = nullptr;
 	bool _field_started = false;
 	// Set when a glob metacharacter arrived from unquoted text. Quoted ones are
 	// literal, so `echo "*.txt"` must not touch the filesystem.
@@ -676,10 +676,10 @@ private:
 	// Written only from the first quoted metacharacter of a field onwards: until
 	// then the two forms are the same bytes, which _field_escaped records and
 	// which is every field in almost every script. escape_in_pattern catches it up.
-	arena_array<char>* _pattern = nullptr;
+	tl::arena_array<char>* _pattern = nullptr;
 	// One pattern form per completed field, in the order finish_field emitted them,
 	// so pattern_fields[k] belongs to the field at out[before_fields + k].
-	arena_array<std::string_view>* _pattern_fields = nullptr;
+	tl::arena_array<std::string_view>* _pattern_fields = nullptr;
 	// Where this word's fields begin in `out`: _pattern_fields[k] is the
 	// pattern of out[_pattern_first_field + k], once it holds any.
 	size_t _pattern_first_field = 0;
