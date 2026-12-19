@@ -52,6 +52,9 @@ struct invocation {
 	std::optional<bool> leshnici;
 	// `-o zsh` / `+o zsh` (#283), the same tri-state for the same reason.
 	std::optional<bool> zsh;
+	// `--emulate NAME` (#286), zsh's: the shell to emulate, read as `emulate`
+	// reads a name. Only as the very first argument, as in zsh.
+	std::optional<emulation> emulate;
 	// Whether `-o vi`, `-o emacs` or either's `+o` was named (#262): if not, an
 	// interactive shell starts in emacs, as bash and zsh do.
 	bool editing_mode_named = false;
@@ -61,6 +64,9 @@ struct invocation {
 	const char* error = nullptr;
 	// The offending word, when `error` names one.
 	const char* error_operand = nullptr;
+	// The exit status for `error`. 2 is POSIX's usage error; zsh's own
+	// `--emulate` errors exit 1 and print no usage line, as zsh does.
+	int error_status = 2;
 };
 
 [[nodiscard]] invocation parse_invocation(int argc, char** argv);

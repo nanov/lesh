@@ -55,7 +55,7 @@ int lua_check_console::check(std::string_view file, std::string& out) {
 	// THE SCRATCH WORLD, declared so it is torn down Lua first.
 	buffer_pool pool{1024 * 64};
 	runtime::shell_state shell;
-	shell.opts() = _live.opts();
+	shell.mutable_opts() = _live.opts();
 	shell.set_interactive(true);
 	(void)shell.set_extension_builtins(_live.extension_builtins());
 	runtime::tree_walking_executor executor{pool, shell};

@@ -279,6 +279,7 @@ bool shell_state::set_option(std::string_view name, bool enable, origin where) {
 	const auto& table = option_table();
 	for (size_t i = 0; i < table.size(); ++i) {
 		if (!table[i].name.empty() && table[i].name == name) {
+			note_option_write();
 			write_option(_options, table[i].field, enable);
 			_option_origins[i] = where;
 			return true;
@@ -323,9 +324,10 @@ bool shell_state::lookup_alias(std::string_view name, std::string_view& value) c
 }
 
 void shell_state::define_function(std::string_view name, const syntax::tree& t,
-                                  syntax::node_index body) {
+                                  syntax::node_index body, uint32_t sticky) {
 	_hook_functions |= hook_bit(name);
 	function_definition fresh{syntax::owned_subtree::copy(t, body, lines_over(t.source()))};
+	fresh.sticky = sticky;
 	if (const auto it = _functions.find(name); it != _functions.end()) {
 		drop_function(it->second);
 		it->second = std::move(fresh);
@@ -1953,7 +1955,10 @@ bool shell_state::make_local(std::string_view name) {
 	return true;
 }
 
-void shell_state::leave_function_scope() noexcept {
+void shell_state::leave_function_scope(bool restore_options) noexcept {
+	const auto level = static_cast<uint32_t>(_scope_marks.size());
+	if (_restore_through >= level) [[unlikely]]
+		restore_call(level, restore_options);
 	const uint32_t mark = _scope_marks.back();
 	_scope_marks.pop_back();
 	while (_shadowed.size() > mark) {
@@ -2000,6 +2005,151 @@ uint32_t shell_state::binding_level(std::string_view name) const noexcept {
 			_scope_marks.begin());
 	}
 	return 0;
+}
+
+// --- LOCAL_OPTIONS, LOCAL_TRAPS and emulation (#286) ------------------------
+
+namespace {
+
+// Where each zsh option row lives in lesh's own table, when it does: the row
+// by its name, or by `no` and its name turned the other way (`clobber` is
+// `noclobber`). Built once from the two tables, so neither repeats the other.
+struct lesh_home {
+	bool shell_state::options::*field = nullptr;
+	bool inverted = false;
+};
+
+const std::array<lesh_home, zsh_opt::kTable.size()>& lesh_homes() {
+	static const auto homes = [] {
+		std::array<lesh_home, zsh_opt::kTable.size()> out{};
+		for (size_t i = 0; i < zsh_opt::kTable.size(); ++i) {
+			const std::string_view name = zsh_opt::kTable[i].name;
+			for (const auto& row : shell_state::option_table()) {
+				if (row.name.empty())
+					continue;
+				if (row.name == name)
+					out[i] = {row.field, false};
+				else if (row.name.size() == name.size() + 2 && row.name.starts_with("no") &&
+				         row.name.substr(2) == name)
+					out[i] = {row.field, true};
+			}
+		}
+		return out;
+	}();
+	return homes;
+}
+
+} // namespace
+
+bool shell_state::zsh_option_is_lesh(size_t row) noexcept {
+	return lesh_homes()[row].field != nullptr;
+}
+
+bool shell_state::zsh_option_on(size_t row) const noexcept {
+	const lesh_home& home = lesh_homes()[row];
+	if (home.field != nullptr)
+		return (_options.*home.field) != home.inverted;
+	return recorded_option_flipped(row) != zsh_opt::kTable[row].on_by_default();
+}
+
+void shell_state::set_zsh_option(size_t row, bool on) noexcept {
+	const lesh_home& home = lesh_homes()[row];
+	if (home.field != nullptr) {
+		note_option_write();
+		write_option(_options, home.field, on != home.inverted);
+		return;
+	}
+	set_recorded_option_flipped(row, on != zsh_opt::kTable[row].on_by_default());
+}
+
+// zsh's installemulation: every row the emulation covers takes its value in
+// that emulation, the OPT_EMULATE rows for `emulate X`, every settable one for
+// `emulate -R X`. lesh's `zsh` option goes with the emulation.
+void shell_state::install_emulation(emulation_mode mode) {
+	note_option_write();
+	for (size_t row = 0; row < zsh_opt::kTable.size(); ++row) {
+		const zsh_option& o = zsh_opt::kTable[row];
+		if (o.emulated(mode.fully))
+			set_zsh_option(row, o.on_in(mode.shell));
+	}
+	_options.zsh = mode.shell == emulation::zsh || mode.shell == emulation::csh;
+	_emulation = mode;
+}
+
+uint32_t shell_state::intern_sticky(sticky_emulation sticky) {
+	for (size_t i = 0; i < _stickies.size(); ++i)
+		if (_stickies[i] == sticky)
+			return static_cast<uint32_t>(i + 1);
+	_stickies.push_back(std::move(sticky));
+	return static_cast<uint32_t>(_stickies.size());
+}
+
+void shell_state::install_sticky(uint32_t id) {
+	const sticky_emulation& sticky = _stickies[id - 1];
+	install_emulation(sticky.mode);
+	for (const auto& [row, on] : sticky.options)
+		set_zsh_option(row, on);
+	_sticky = id;
+}
+
+void shell_state::save_options_for_calls() {
+	const auto level = static_cast<uint32_t>(_scope_marks.size());
+	_option_snapshots.push_back({option_state_now(), _options_saved_through + 1, level});
+	_options_saved_through = level;
+	_restore_through = std::max(_restore_through, level);
+}
+
+void shell_state::put_option_state(const option_state& saved) noexcept {
+	_options = saved.opts;
+	_recorded_options = saved.recorded;
+	_emulation = saved.mode;
+}
+
+// Leaving call `level`. zsh's doshfunc: the options come back when the call
+// returns with LOCAL_OPTIONS on (the value at the return is the one that
+// counts) or when it ran under a sticky emulation it installed; the traps it
+// saved under LOCAL_TRAPS come back either way.
+void shell_state::restore_call(uint32_t level, bool restore_options) noexcept {
+	if (_options_saved_through == level) {
+		option_snapshot& top = _option_snapshots.back();
+		if (restore_options || zsh_option_on(static_cast<size_t>(zsh_opt::kLocalOptions)))
+			put_option_state(top.state);
+		// Still the entry state of every shallower call it covers.
+		if (top.highest == top.lowest)
+			_option_snapshots.pop_back();
+		else
+			--top.highest;
+		_options_saved_through = _option_snapshots.empty() ? 0 : _option_snapshots.back().highest;
+	}
+	while (!_saved_traps.empty() && _saved_traps.back().level == level) {
+		saved_trap& t = _saved_traps.back();
+		switch (t.how) {
+		case disposition::handler:
+			_signals.set_trap(t.signo, std::move(t.command));
+			break;
+		case disposition::ignore:
+			_signals.set_ignore(t.signo);
+			break;
+		case disposition::default_action:
+			_signals.reset(t.signo);
+			break;
+		}
+		_saved_traps.pop_back();
+	}
+	const uint32_t traps = _saved_traps.empty() ? 0 : _saved_traps.back().level;
+	_restore_through = std::max(_options_saved_through, traps);
+}
+
+void shell_state::note_trap_change(int signo) {
+	const auto level = static_cast<uint32_t>(_scope_marks.size());
+	if (level == 0 || !zsh_option_on(static_cast<size_t>(zsh_opt::kLocalTraps)))
+		return;
+	for (size_t i = _saved_traps.size(); i-- > 0 && _saved_traps[i].level == level;)
+		if (_saved_traps[i].signo == signo)
+			return;
+	_saved_traps.push_back({level, signo, _signals.disposition_of(signo),
+	                        std::string{_signals.trap_command(signo)}});
+	_restore_through = std::max(_restore_through, level);
 }
 
 } // namespace lesh::runtime

@@ -105,9 +105,24 @@ invocation parse_invocation(int argc, char** argv) {
 	// scan in the tree walks; `argc` is still what the operand indices are reported
 	// against.
 	char** cur = argv;
+	// zsh's `--emulate NAME` (#286): first or not at all.
+	if (argc > 1 && std::string_view{argv[1]} == "--emulate") {
+		if (argv[2] == nullptr) {
+			inv.error = "--emulate: argument required";
+			inv.error_status = 1;
+			return inv;
+		}
+		inv.emulate = zsh_opt::emulation_named(argv[2]);
+		cur += 2;
+	}
 	for (;;) {
 		const option_word step = next_option_word(kInvocation, cur, scan);
 		(void)next_option_word(kInvocation, cur, probe);
+		if (step.err && cur[1] != nullptr && std::string_view{cur[1]} == "--emulate") {
+			inv.error = "--emulate: must precede other options";
+			inv.error_status = 1;
+			return inv;
+		}
 		if (step.err) {
 			// `-o` is the only row that takes an argument, so a missing one is its.
 			if (step.err.kind == args::error_kind::missing_argument) {

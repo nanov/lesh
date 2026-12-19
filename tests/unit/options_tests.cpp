@@ -110,14 +110,14 @@ TEST_F(OptionsTest, AnOptionPOSIXDoesNotNameIsRejected) {
 
 TEST_F(OptionsTest, DollarDashReportsTheLettersThatAreOn) {
 	EXPECT_EQ(state.option_flags(), "");
-	state.opts().exit_on_error = true;
-	state.opts().error_on_unset = true;
-	state.opts().trace = true;
+	state.mutable_opts().exit_on_error = true;
+	state.mutable_opts().error_on_unset = true;
+	state.mutable_opts().trace = true;
 	EXPECT_EQ(state.option_flags(), "eux") << "table order, so it is stable per call";
 	// `$-` was not a parameter at all: the lexer produced it and the expander had
 	// no case for it, so it expanded to nothing and every `$-` case in option-p.tst
 	// and set-p.tst failed on a shell that had recorded the options correctly.
-	state.opts() = {};
+	state.mutable_opts() = {};
 	EXPECT_EQ(capture("set -aef; echo \"[$-]\""), "[aef]\n");
 }
 
@@ -369,7 +369,7 @@ TEST_F(OptionsTest, NoExecReadsWithoutRunning) {
 		<< "`exit 42` must not run, so the status is the shell's own zero";
 	const std::string path = scratch.file("noexec_marker.txt");
 	std::remove(path.c_str());
-	state.opts() = {};
+	state.mutable_opts() = {};
 	EXPECT_EQ(run("set -n; > " + path), 0);
 	std::ifstream created{path};
 	EXPECT_FALSE(created.good()) << "a redirection ran under -n";
@@ -443,9 +443,9 @@ TEST_F(OptionsTest, PipefailReportsTheRightmostFailingStage) {
 	// fails both of pipeline-p.tst's cases for it.
 	EXPECT_EQ(run("exit 1 | exit 2 | exit 0"), 0);
 	EXPECT_EQ(run("set -o pipefail; exit 1 | exit 2 | exit 0"), 2);
-	state.opts() = {};
+	state.mutable_opts() = {};
 	EXPECT_EQ(run("set -o pipefail; exit 3 | exit 0 | exit 0"), 3);
-	state.opts() = {};
+	state.mutable_opts() = {};
 	EXPECT_EQ(run("set -o pipefail; exit 0 | exit 0 | exit 0"), 0);
 }
 

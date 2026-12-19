@@ -126,13 +126,13 @@ TEST(EnvironmentCache, ReadonlyOnAnExportedNameKeepsItAndItsValue) {
 
 TEST(EnvironmentCache, AllexportRebuildsOnACreatingAssignment) {
 	shell_state state;
-	state.opts().all_export = true;
+	state.mutable_opts().all_export = true;
 	EXPECT_TRUE(rebuilds(state, [&] { ASSERT_TRUE(state.set("E_ALL", "a")); }));
 	EXPECT_EQ(entries(state.environment_block()).at("E_ALL"), "a");
 	// And on a name that existed unexported before `set -a`.
-	state.opts().all_export = false;
+	state.mutable_opts().all_export = false;
 	ASSERT_TRUE(state.set("E_BEFORE", "b"));
-	state.opts().all_export = true;
+	state.mutable_opts().all_export = true;
 	EXPECT_TRUE(rebuilds(state, [&] { ASSERT_TRUE(state.set("E_BEFORE", "c")); }));
 	EXPECT_EQ(entries(state.environment_block()).at("E_BEFORE"), "c");
 }

@@ -53,7 +53,7 @@ protected:
 
 	void SetUp() override {
 		lua.set_reporting(false);
-		shell.opts().leshnici = true;
+		shell.mutable_opts().leshnici = true;
 		context_of(s).actions().host_prompt = &engine;
 		lua.attach_editor(&context_of(s).actions(), nullptr);
 		lua.attach_prompt(&kVerbs);
