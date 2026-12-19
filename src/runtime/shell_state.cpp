@@ -81,6 +81,28 @@ bool is_history_setting(std::string_view name) noexcept {
 	return name == "SAVEHIST" || name == "LESH_HISTDIR";
 }
 
+// Whether `name` is one a write must do more than store (#327): the line
+// editor's four (editor_console::variable_named), OPTIND, PATH, FUNCNEST, and
+// the history settings (is_count_variable, is_history_setting). The exact set
+// rather than a looser precheck, and every name added to any of those lists
+// must be added here, or its hook stops running on assignment.
+//
+// A PRECHECK ON THE NAME rather than a bit on the table entry: the editor's
+// names and a first assignment have no entry to carry one, and an entry is
+// rebuilt wholesale by `local`, by scope exit and by the environment import,
+// each of which would have to remember to set it. A switch on the length
+// cannot fall out of step with any of them.
+bool has_write_hook(std::string_view name) noexcept {
+	switch (name.size()) {
+		case 4:  return name == "PATH";
+		case 6:  return name == "OPTIND" || name == "BUFFER" || name == "CURSOR";
+		case 7:  return name == "LBUFFER" || name == "RBUFFER";
+		case 8:  return name == "FUNCNEST" || name == "SAVEHIST" || name == "HISTSIZE";
+		case 12: return name == "LESH_HISTDIR";
+		default: return false;
+	}
+}
+
 } // namespace
 
 shell_state::shell_state() {
@@ -535,12 +557,25 @@ bool shell_state::home_directory_of(std::string_view user, std::string_view& out
 }
 
 std::string_view shell_state::ifs() const {
-	std::string_view value;
+	// THE ENTRY IS CACHED, NOT THE VALUE (#327). _vars is node-based, so the
+	// address of IFS's entry holds across every insert and rehash and changes
+	// only when the entry is erased - and every erase clears the cache. Reading
+	// the value through it on each call means an assignment, `local IFS`, scope
+	// exit and an `IFS=x cmd` prefix and its restore need no invalidation of
+	// their own: each writes this entry in place. An absent IFS is not cached,
+	// so the insert that brings it back cannot be missed.
+	if (_ifs_entry == nullptr) {
+		const auto it = _vars.find("IFS");
+		if (it == _vars.end())
+			return _ifs_default;
+		_ifs_entry = &it->second;
+	}
 	// POSIX: when IFS is unset, splitting behaves as if it were space-tab-newline.
 	// When it is set but empty, no splitting happens at all - which is why this
-	// returns the value rather than falling back on emptiness.
-	if (lookup("IFS", value))
-		return value;
+	// returns the value rather than falling back on emptiness. lookup's rules: a
+	// readonly-only entry is unset and an Array is not a scalar.
+	if (_ifs_entry->assigned && _ifs_entry->array_slot == 0)
+		return _ifs_entry->value;
 	return _ifs_default;
 }
 
@@ -656,7 +691,11 @@ int64_t shell_state::get(std::string_view name) const {
 bool shell_state::set(std::string_view name, int64_t value) {
 	// Arithmetic's port, so the diagnostic is the unprefixed one: dash reports
 	// `x: is read only` for `$((x=1))` exactly as it does for `x=1`.
-	if (!set(name, std::to_string(value))) {
+	// to_chars into the stack: an int64_t is at most 20 characters with its sign.
+	char digits[24];
+	const auto [end, ec] = std::to_chars(digits, digits + sizeof digits, value);
+	(void)ec;  // cannot fail: the buffer holds every int64_t
+	if (!set(name, std::string_view{digits, static_cast<size_t>(end - digits)})) {
 		report_readonly({}, name);
 		return false;
 	}
@@ -707,10 +746,14 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 	// See `report_readonly`: the reason the LAST refused write gives, cleared on
 	// every write so a refusal nobody reported cannot word a later one.
 	t_refusal = nullptr;
+	// ONE TEST FOR EVERY HOOK BELOW (#327): an ordinary name - nearly every
+	// write a script makes - skips the editor's names, OPTIND, PATH, FUNCNEST
+	// and the history settings in a switch on its length.
+	const bool hooked = has_write_hook(name);
 	// The line being edited (#186): a write is the console's to collect, and
 	// outside a bound function it is refused - which every caller reports
 	// through `report_readonly`, worded by the console's reason.
-	if (_editor_console != nullptr) {
+	if (hooked && _editor_console != nullptr) {
 		editor_console::variable which{};
 		if (editor_console::variable_named(name, which)) {
 			switch (_editor_console->write(which, value)) {
@@ -738,25 +781,11 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 		// `read`, `getopts`, `${x=1}` and `$((x=1))` cannot each forget it.
 		if (it->second.readonly)
 			return false;
-		// Assigning OPTIND restarts getopts: the within-word position it kept beside
-		// the index is discarded, so `OPTIND=1; getopts abc o` re-reads `-abc` from
-		// its first letter instead of resuming at the letter it had reached. Every
-		// assignment funnels through here, so the hook cannot be bypassed by `export
-		// OPTIND=1`, `${OPTIND=1}`, or a `read OPTIND` - and it comes after the
-		// readonly test, because an assignment that was REFUSED must not restart the
-		// parse as a side effect of failing.
-		if (name == "OPTIND")
-			_getopts_offset = 0;
-		// POSIX: ANY assignment to PATH forgets every remembered command, even one
-		// that leaves the value unchanged - `PATH="$PATH"` is the documented way to
-		// make the shell see a newly installed command (yash simple-p.tst:249).
-		if (name == "PATH")
-			_commands.clear();
-		if (name == "FUNCNEST")
-			note_function_nest(&value);
-		if (refuse_history_value(name, value))
+		// The hooks come after the readonly test, because an assignment that was
+		// REFUSED must not restart getopts or forget the hashed commands as a side
+		// effect of failing.
+		if (hooked && !run_write_hooks(name, value)) [[unlikely]]
 			return false;
-		note_history_setting(name, &value);
 		// `typeset -i`, `-u`, `-L` and the rest (#285): one byte test here is
 		// all a variable without them pays.
 		if ((it->second.attrs & kValueAttributes) != 0) [[unlikely]] {
@@ -780,15 +809,8 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 		note_write(it->second.exported && !unchanged);
 		return true;
 	}
-	if (name == "OPTIND")
-		_getopts_offset = 0;
-	if (name == "PATH")
-		_commands.clear();
-	if (name == "FUNCNEST")
-		note_function_nest(&value);
-	if (refuse_history_value(name, value))
+	if (hooked && !run_write_hooks(name, value)) [[unlikely]]
 		return false;
-	note_history_setting(name, &value);
 	// Key and value built in the node, each copied once from the caller's bytes.
 	if (still_to_come > 1)
 		reserve_more(_vars, still_to_come);
@@ -921,7 +943,7 @@ bool shell_state::unset(std::string_view name) {
 			release_array(it->second);
 		if (it->second.attrs != 0)
 			clear_attributes(it->second, name);
-		_vars.erase(it);
+		erase_variable(it);
 		return true;
 	}
 	if (name == "OPTIND")
@@ -942,6 +964,30 @@ void shell_state::note_function_nest(const std::string_view* value) noexcept {
 	// zsh: "setting a negative value turns off the check".
 	_function_nest_limit = n.value < 0 ? INT_MAX
 	                                   : static_cast<int>(n.value);
+}
+
+// The hooks of an assignment to a name has_write_hook accepted, after the
+// readonly test so a refused write runs none of them. False when the value is
+// refused (a history count that is not one).
+bool shell_state::run_write_hooks(std::string_view name, std::string_view value) {
+	// Assigning OPTIND restarts getopts: the within-word position it kept beside
+	// the index is discarded, so `OPTIND=1; getopts abc o` re-reads `-abc` from
+	// its first letter instead of resuming at the letter it had reached. Every
+	// assignment funnels through set_variable, so the hook cannot be bypassed by
+	// `export OPTIND=1`, `${OPTIND=1}`, or a `read OPTIND`.
+	if (name == "OPTIND")
+		_getopts_offset = 0;
+	// POSIX: ANY assignment to PATH forgets every remembered command, even one
+	// that leaves the value unchanged - `PATH="$PATH"` is the documented way to
+	// make the shell see a newly installed command (yash simple-p.tst:249).
+	if (name == "PATH")
+		_commands.clear();
+	if (name == "FUNCNEST")
+		note_function_nest(&value);
+	if (refuse_history_value(name, value))
+		return false;
+	note_history_setting(name, &value);
+	return true;
 }
 
 bool shell_state::refuse_history_value(std::string_view name, std::string_view value) {
@@ -1217,7 +1263,7 @@ bool shell_state::set_array(std::string_view name, std::span<const std::string_v
 		return true;
 	}
 	if (created)
-		_vars.erase(_vars.find(name));
+		erase_variable(_vars.find(name));
 	return false;
 }
 
@@ -1232,7 +1278,7 @@ bool shell_state::append_array(std::string_view name, std::span<const std::strin
 		return true;
 	}
 	if (created)
-		_vars.erase(_vars.find(name));
+		erase_variable(_vars.find(name));
 	return false;
 }
 
@@ -1364,7 +1410,7 @@ bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
 	}
 	if (!ok && created) {
 		release_array(*v);
-		_vars.erase(_vars.find(name));
+		erase_variable(_vars.find(name));
 	}
 	if (ok && (v->attrs & attr_unique) != 0) [[unlikely]]
 		make_unique(*v);
@@ -1972,7 +2018,7 @@ void shell_state::leave_function_scope(bool restore_options) noexcept {
 			if (it->second.attrs != 0)
 				clear_attributes(it->second, record.name);
 			if (!record.existed) {
-				_vars.erase(it);
+				erase_variable(it);
 				it = _vars.end();
 			}
 		}

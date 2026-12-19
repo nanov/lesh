@@ -31,6 +31,7 @@
 namespace lesh::runtime {
 
 volatile sig_atomic_t g_pending[kMaxSignal] = {};
+volatile sig_atomic_t g_any_pending = 0;
 volatile sig_atomic_t g_pipe_owned = 0;
 volatile sig_atomic_t g_pipe_caught = 0;
 
@@ -58,8 +59,13 @@ namespace {
 // operation the standard guarantees here; anything else - allocating, printing,
 // taking a lock - is undefined and will eventually deadlock or corrupt.
 extern "C" void record_signal(int signo) {
-	if (signo > 0 && signo < kMaxSignal)
+	if (signo > 0 && signo < kMaxSignal) {
+		// The slot BEFORE the summary: see g_any_pending. Both are volatile, so
+		// the compiler keeps the order, and the handler runs on the thread that
+		// reads them, so nothing else can reorder it.
 		g_pending[signo] = 1;
+		g_any_pending = 1;
+	}
 }
 
 // SIGPIPE's DEFAULT ACTION, kept answerable (#233): see g_pipe_owned. Outside a
@@ -564,10 +570,7 @@ bool signal_state::any_handler() const {
 }
 
 bool signal_state::any_pending() const {
-	for (int i = 1; i < kMaxSignal; ++i)
-		if (g_pending[i] != 0)
-			return true;
-	return false;
+	return g_any_pending != 0;
 }
 
 bool signal_state::pending(int signo) const {
@@ -575,8 +578,10 @@ bool signal_state::pending(int signo) const {
 }
 
 void signal_state::note_pending(int signo) {
-	if (signo > 0 && signo < kMaxSignal)
+	if (signo > 0 && signo < kMaxSignal) {
 		g_pending[signo] = 1;
+		g_any_pending = 1;
+	}
 }
 
 void signal_state::discard_pending(int signo) {
@@ -585,14 +590,30 @@ void signal_state::discard_pending(int signo) {
 }
 
 bool signal_state::take_pending(int& signo) {
+	if (g_any_pending == 0)
+		return false;
+	// The summary is cleared BEFORE the slots are read (#327). A delivery that
+	// lands after this store sets its slot and then the summary again, so it is
+	// either found by the scan below or seen by the next any_pending; clearing
+	// AFTER the scan would wipe the summary of a slot the scan had already
+	// passed, and that signal would wait for an unrelated one to be noticed.
+	g_any_pending = 0;
+	int found = 0;
 	for (int i = 1; i < kMaxSignal; ++i) {
-		if (g_pending[i] != 0) {
-			g_pending[i] = 0;
-			signo = i;
-			return true;
+		if (g_pending[i] == 0)
+			continue;
+		if (found != 0) {
+			// A second one: the drain is not over.
+			g_any_pending = 1;
+			break;
 		}
+		g_pending[i] = 0;
+		found = i;
 	}
-	return false;
+	if (found == 0)
+		return false;
+	signo = found;
+	return true;
 }
 
 void signal_state::reset_for_subshell() {
@@ -640,6 +661,7 @@ void signal_state::reset_for_subshell() {
 	    !_entries[SIGPIPE].inherited_ignore_stands)
 		install(SIGPIPE);
 	// Pending signals do not carry into a subshell either.
+	g_any_pending = 0;
 	for (int i = 0; i < kMaxSignal; ++i)
 		g_pending[i] = 0;
 	g_pipe_owned = 0;

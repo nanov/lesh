@@ -146,7 +146,7 @@ TEST(Signals, PendingCoversTheWholeSignalRange) {
 	// literal 32 did to SIGRTMIN..SIGRTMAX on glibc.
 	signal_state s;
 	int signo = 0;
-	g_pending[kMaxSignal - 1] = 1;
+	s.note_pending(kMaxSignal - 1);
 	ASSERT_TRUE(s.take_pending(signo));
 	EXPECT_EQ(signo, kMaxSignal - 1);
 	EXPECT_FALSE(s.any_pending());
@@ -195,8 +195,8 @@ TEST(Signals, PendingIsEmptyUntilSomethingArrives) {
 
 TEST(Signals, PendingIsConsumedOnce) {
 	signal_state s;
-	// Simulating what the handler does - the only thing it is allowed to do.
-	g_pending[SIGUSR1] = 1;
+	// What the handler does: the slot, then the summary flag (#327).
+	s.note_pending(SIGUSR1);
 
 	EXPECT_TRUE(s.any_pending());
 	int signo = 0;
@@ -204,6 +204,56 @@ TEST(Signals, PendingIsConsumedOnce) {
 	EXPECT_EQ(signo, SIGUSR1);
 
 	EXPECT_FALSE(s.take_pending(signo)) << "taking must clear the flag";
+	EXPECT_FALSE(s.any_pending());
+}
+
+TEST(Signals, ASignalArrivingDuringADrainIsNotLost) {
+	// #327: the per-command check is one summary flag, cleared by take_pending.
+	// A REAL delivery between two takes - the handler, not a simulation of it -
+	// has to leave both its slot and the flag set, or the trap would wait for
+	// some unrelated signal to be noticed.
+	const saved_disposition usr1{SIGUSR1};
+	const saved_disposition usr2{SIGUSR2};
+	signal_state s;
+	s.set_trap(SIGUSR1, "echo one");
+	s.set_trap(SIGUSR2, "echo two");
+
+	ASSERT_EQ(::raise(SIGUSR1), 0);
+	ASSERT_TRUE(s.any_pending());
+	int signo = 0;
+	ASSERT_TRUE(s.take_pending(signo));
+	EXPECT_EQ(signo, SIGUSR1);
+	EXPECT_FALSE(s.any_pending()) << "the only pending signal was taken";
+
+	// Mid-drain: the executor is about to ask take_pending again.
+	ASSERT_EQ(::raise(SIGUSR2), 0);
+	EXPECT_TRUE(s.any_pending()) << "a delivery during the drain set no flag";
+	ASSERT_TRUE(s.take_pending(signo));
+	EXPECT_EQ(signo, SIGUSR2);
+	EXPECT_FALSE(s.take_pending(signo));
+	EXPECT_FALSE(s.any_pending());
+}
+
+TEST(Signals, TwoPendingSignalsKeepTheFlagUntilBothAreTaken) {
+	signal_state s;
+	s.note_pending(SIGUSR1);
+	s.note_pending(SIGUSR2);
+	int signo = 0;
+	ASSERT_TRUE(s.take_pending(signo));
+	EXPECT_TRUE(s.any_pending()) << "one is still pending";
+	ASSERT_TRUE(s.take_pending(signo));
+	EXPECT_FALSE(s.any_pending());
+	EXPECT_FALSE(s.take_pending(signo));
+}
+
+TEST(Signals, ASlotClearedBehindTheFlagsBackIsHarmless) {
+	// run_extension clears g_pending[SIGPIPE] directly and leaves the summary:
+	// the next take answers false and clears it.
+	signal_state s;
+	s.note_pending(SIGPIPE);
+	g_pending[SIGPIPE] = 0;
+	int signo = 0;
+	EXPECT_FALSE(s.take_pending(signo));
 	EXPECT_FALSE(s.any_pending());
 }
 

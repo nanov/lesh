@@ -230,6 +230,105 @@ TEST(ShellStateAttributes, AttributesAreHiddenWithTheBinding) {
 	EXPECT_EQ(state.attributes("u"), shell_state::attr_upper);
 }
 
+// --- the IFS cache and the write hooks (#327) ---------------------------------
+//
+// ifs() caches IFS's ENTRY, not its value; these walk every edge that writes
+// or removes that entry.
+
+TEST(ShellStateIfs, FollowsALocalAndComesBack) {
+	shell_state state;
+	ASSERT_TRUE(state.set("IFS", ":"));
+	EXPECT_EQ(state.ifs(), ":");
+	state.enter_function_scope();
+	ASSERT_TRUE(state.make_local("IFS"));
+	EXPECT_EQ(state.ifs(), "") << "a fresh local is set and empty: no splitting";
+	ASSERT_TRUE(state.set("IFS", ","));
+	EXPECT_EQ(state.ifs(), ",");
+	state.leave_function_scope();
+	EXPECT_EQ(state.ifs(), ":");
+}
+
+TEST(ShellStateIfs, UnsetFallsBackAndAReSetIsSeen) {
+	shell_state state;
+	EXPECT_EQ(state.ifs(), " \t\n");
+	ASSERT_TRUE(state.unset("IFS"));
+	EXPECT_EQ(state.ifs(), " \t\n") << "unset splits as the default";
+	ASSERT_TRUE(state.set("IFS", "-"));
+	EXPECT_EQ(state.ifs(), "-") << "the entry the cache had was erased";
+	ASSERT_TRUE(state.unset("IFS"));
+	EXPECT_EQ(state.ifs(), " \t\n");
+}
+
+TEST(ShellStateIfs, ALocalOfAnUnsetIfsIsGoneAfterTheCall) {
+	shell_state state;
+	ASSERT_TRUE(state.unset("IFS"));
+	state.enter_function_scope();
+	ASSERT_TRUE(state.make_local("IFS"));
+	ASSERT_TRUE(state.set("IFS", ":"));
+	EXPECT_EQ(state.ifs(), ":");
+	state.leave_function_scope();
+	EXPECT_EQ(state.ifs(), " \t\n") << "the local's entry was erased on return";
+	ASSERT_TRUE(state.set("IFS", "/"));
+	EXPECT_EQ(state.ifs(), "/");
+}
+
+TEST(ShellStateIfs, SaveAndRestoreAroundAPrefix) {
+	shell_state state;
+	ASSERT_TRUE(state.set("IFS", ":"));
+	EXPECT_EQ(state.ifs(), ":");
+	shell_state::saved_value saved = state.save_value("IFS");
+	ASSERT_TRUE(state.set("IFS", ","));
+	EXPECT_EQ(state.ifs(), ",");
+	state.restore_value(std::move(saved));
+	EXPECT_EQ(state.ifs(), ":");
+}
+
+TEST(ShellStateIfs, AnArrayOrAReadonlyOnlyEntryIsNotAValue) {
+	shell_state state;
+	EXPECT_EQ(state.ifs(), " \t\n");
+	const std::string_view in[] = {":"};
+	ASSERT_TRUE(state.set_array("IFS", in));
+	EXPECT_EQ(state.ifs(), " \t\n");
+	ASSERT_TRUE(state.unset("IFS"));
+	state.mark_readonly("IFS");
+	EXPECT_EQ(state.ifs(), " \t\n");
+}
+
+TEST(ShellStateWriteHooks, OrdinaryNamesStoreAndSpecialNamesStillHook) {
+	shell_state state;
+	ASSERT_TRUE(state.set("x", "1"));
+	EXPECT_EQ(value_of(state, "x"), "1");
+	// PATH: every write forgets the remembered commands, a first one included.
+	ASSERT_TRUE(state.unset("PATH"));
+	state.commands().assign("ls", "/a/ls", "");
+	ASSERT_TRUE(state.set("PATH", "/a"));
+	EXPECT_EQ(state.commands().find("ls", ""), nullptr);
+	state.commands().assign("ls", "/a/ls", "/a");
+	ASSERT_TRUE(state.set("PATH", "/a"));
+	EXPECT_EQ(state.commands().find("ls", "/a"), nullptr);
+	// A history count still refuses a non-count, new name or not.
+	ASSERT_TRUE(state.unset("HISTSIZE"));
+	EXPECT_FALSE(state.set("HISTSIZE", "many"));
+	EXPECT_EQ(value_of(state, "HISTSIZE"), "<unset>");
+	ASSERT_TRUE(state.set("HISTSIZE", "10"));
+	EXPECT_FALSE(state.set("HISTSIZE", "-1"));
+	EXPECT_EQ(value_of(state, "HISTSIZE"), "10");
+	// Lengths shared with a hooked name are ordinary unless they ARE one.
+	ASSERT_TRUE(state.set("PATHS", "x"));
+	ASSERT_TRUE(state.set("HISTSIZ", "many"));
+	ASSERT_TRUE(state.set("HISTSIZEX", "many"));
+}
+
+TEST(ShellStateWriteHooks, IntegerWritesTheDigits) {
+	shell_state state;
+	ASSERT_TRUE(state.set("n", int64_t{-9223372036854775807 - 1}));
+	EXPECT_EQ(value_of(state, "n"), "-9223372036854775808");
+	ASSERT_TRUE(state.set("n", int64_t{0}));
+	EXPECT_EQ(value_of(state, "n"), "0");
+	ASSERT_TRUE(state.set("n", int64_t{9223372036854775807}));
+	EXPECT_EQ(value_of(state, "n"), "9223372036854775807");
+}
+
 // --- the builtins ---------------------------------------------------------------
 
 namespace {
@@ -557,4 +656,37 @@ TEST_F(ExecutorTypeset, SetoptTakesZshsAlternativeNames) {
 	EXPECT_EQ(run("setopt no_brace_expand physical mail_warn prompt_vars histappend histexpand"), 0);
 	EXPECT_EQ(capture("setopt"),
 	          "autosuggest\nchaselinks\nhighlight\nignorebraces\nmailwarning\npromptsubst\n");
+}
+
+// #327's invalidation edges, end to end: splitting reads the cached IFS entry.
+
+TEST_F(ExecutorTypeset, SplittingFollowsALocalIfsAndComesBack) {
+	EXPECT_EQ(capture("v='a:b:c d'; f() { local IFS=:; set -- $v; echo $#; }; "
+	                  "set -- $v; echo $#; f; set -- $v; echo $#"),
+	          "2\n3\n2\n");
+	EXPECT_EQ(capture("v='a:b:c d'; f() { typeset IFS=:; set -- $v; echo $#; }; f; "
+	                  "set -- $v; echo $#"),
+	          "3\n2\n");
+}
+
+TEST_F(ExecutorTypeset, AnIfsPrefixIsUndoneAfterTheCommand) {
+	EXPECT_EQ(capture("v='a:b:c d'; g() { set -- $v; echo $#; }; IFS=: g; g; "
+	                  "IFS=: /usr/bin/true; set -- $v; echo $#"),
+	          "3\n2\n2\n");
+}
+
+TEST_F(ExecutorTypeset, SplittingSeesAssignAndUnsetOfIfs) {
+	EXPECT_EQ(capture("v='a:b c:d'; set -- $v; echo $#; IFS=:; set -- $v; echo $#; "
+	                  "unset IFS; set -- $v; echo $#; IFS=; set -- $v; echo $#"),
+	          "2\n3\n2\n1\n");
+}
+
+TEST_F(ExecutorTypeset, ALocalPathHidesTheHashedCommandAndGivesItBack) {
+	EXPECT_EQ(capture("PATH=/usr/bin:/bin; ls / >/dev/null; echo $?; "
+	                  "f() { local PATH=/nowhere; ls / >/dev/null 2>&1; echo $?; }; f; "
+	                  "ls / >/dev/null; echo $?"),
+	          "0\n127\n0\n");
+	EXPECT_EQ(capture("PATH=/usr/bin:/bin; f() { PATH=/nowhere; }; ls / >/dev/null; f; "
+	                  "ls / >/dev/null 2>&1; echo $?"),
+	          "127\n");
 }
