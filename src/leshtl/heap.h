@@ -8,21 +8,13 @@
 // in src/ calls the C library's malloc family directly; the LeshtlGuard test
 // fails the gate if something starts to.
 //
-// WHAT IS BEHIND IT is a build parameter, LESH_ALLOCATOR:
-//
-//   mimalloc  (the default) mimalloc v3, vendored and linked statically, reached
-//             ONLY from here. It does not replace malloc: libc, libc++,
-//             `operator new` and every system library keep the system
-//             allocator, and the lesh binary exports none of mimalloc's
-//             symbols.
-//   system    the C library's malloc family. Debug builds force it, so
-//             AddressSanitizer sees every block.
-//
-// A BLOCK FROM HERE IS NOT A malloc BLOCK. Under the default build the two are
-// different heaps, so a block from `tl::alloc` handed to `std::free`, or a
-// `std::malloc` block handed to `tl::free`, corrupts one of them. The system
-// build cannot catch that mismatch, because there both names are the same
-// function; the release lesh_tests on the default build is the check that can.
+// WHAT IS BEHIND IT is the C library's malloc family, in every build. mimalloc
+// stood here as a build option until the allocator decision of #350: merely
+// linking it cost `lesh -c true` ~0.8M instructions although `-c` never
+// allocated through it (ADR-0019, "Allocator decision"). The entry point stays
+// so the heap remains one seam: a profiler, a counter or another allocator
+// goes in here and nowhere else. So a `tl::alloc` block still goes back
+// through `tl::free`, never `std::free`, although today both are the same call.
 
 #include <cstddef>
 #include <cstdlib>
@@ -32,26 +24,14 @@
 
 #include <unistd.h>
 
-#if defined(LESH_TL_MIMALLOC)
-#include <mimalloc.h>
-#endif
-
 namespace lesh::tl {
 
 [[nodiscard]] inline void* alloc(std::size_t size) noexcept {
-#if defined(LESH_TL_MIMALLOC)
-	return mi_malloc(size);
-#else
 	return std::malloc(size);
-#endif
 }
 
 [[nodiscard]] inline void* realloc(void* block, std::size_t size) noexcept {
-#if defined(LESH_TL_MIMALLOC)
-	return mi_realloc(block, size);
-#else
 	return std::realloc(block, size);
-#endif
 }
 
 // A null block is tested here, inline, rather than handed to the allocator: an
@@ -61,11 +41,7 @@ namespace lesh::tl {
 inline void free(void* block) noexcept {
 	if (block == nullptr)
 		return;
-#if defined(LESH_TL_MIMALLOC)
-	mi_free(block);
-#else
 	std::free(block);
-#endif
 }
 
 // ALLOCATION FAILURE IS FATAL (#357, #350 stage 6d). lesh builds without

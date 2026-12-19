@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -137,9 +138,10 @@ TEST(LeshtlClock, AgreesWithTheLibraryClock) {
 	EXPECT_LT(after - before, std::chrono::milliseconds{50});
 }
 
-// `lesh --version` names both heaps, so a bug report says which ran. Debug
-// forces system and luajit; the other builds say what CMake chose.
-TEST(LeshtlBuildInfo, VersionNamesBothAllocators) {
+// `lesh --version` names the build and nothing else: since the allocator
+// decision of #350 there is one heap per platform, so there is no allocator
+// line left to print.
+TEST(LeshtlBuildInfo, VersionNamesTheBuildOnly) {
 	std::FILE* const out = ::popen(LESH_BINARY " --version", "r");
 	ASSERT_NE(out, nullptr);
 	std::string text;
@@ -147,16 +149,9 @@ TEST(LeshtlBuildInfo, VersionNamesBothAllocators) {
 	while (const size_t n = std::fread(chunk, 1, sizeof chunk, out))
 		text.append(chunk, n);
 	EXPECT_EQ(::pclose(out), 0);
-	EXPECT_NE(text.find("allocator: "), std::string::npos) << text;
-	EXPECT_NE(text.find("lua allocator: "), std::string::npos) << text;
-	EXPECT_TRUE(text.find("allocator: mimalloc") != std::string::npos ||
-	            text.find("allocator: system") != std::string::npos)
-		<< text;
-#if defined(LESH_ENABLE_ASSERTS) && defined(__has_feature)
-#if __has_feature(address_sanitizer)
-	EXPECT_NE(text.find("allocator: system\nlua allocator: luajit"), std::string::npos) << text;
-#endif
-#endif
+	EXPECT_EQ(text.rfind("lesh (", 0), 0u) << text;
+	EXPECT_EQ(text.find("allocator"), std::string::npos) << text;
+	EXPECT_EQ(std::count(text.begin(), text.end(), '\n'), 1) << text;
 }
 
 TEST(LeshtlInlineVector, SpillsPastNAndKeepsOrder) {
@@ -1134,7 +1129,7 @@ size_t banned_names_in(std::string_view code, std::vector<std::string>* found) {
 }
 
 // A call to one of the C allocator's names: `free(`, `std::free (`, `::free(`,
-// but not `tl::free(`, `mi_free(`, `pool.free(` or `p->free(`.
+// but not `tl::free(`, `pool.free(` or `p->free(`.
 std::string_view raw_allocator_call(std::string_view code) {
 	for (const std::string_view name : kRawAllocators) {
 		for (size_t at = code.find(name); at != std::string_view::npos;
