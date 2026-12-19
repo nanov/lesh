@@ -21,12 +21,23 @@
 // one-lua_thread-per-fiber rule has nothing to apply to yet.
 //
 // ADR-0007: the destructor is `lua_close`, which frees every Lua object.
+//
+// STRINGS FROM LUA (#350 stage 6c-2). `lua_tolstring` answers a view that is
+// good while the value stays on the stack (a string on the stack is never
+// collected). So every binding reads a Lua string as a `std::string_view` (or
+// the `const char*` and length) and uses it in place - for a lookup, a write
+// into the shell, a comparison - before it pops or calls back into Lua. It is
+// COPIED, into a `tl::small_string` (or `tl::vector` of them), only where the
+// value must outlive its stack slot: a record's name or file kept in a
+// registry, a `lesh.run` spec handed to a child, a journal's undo step. A C
+// string a C ABI verb needs is `tl::nul_terminated`, on the stack. Nothing in
+// src/lua keeps a view of a Lua string past the call that read it.
 
 #include "lua/locations.h"
+#include "leshtl/small_string.h"
 
 #include <cstdint>
 #include <memory>
-#include <string>
 #include <string_view>
 
 struct lua_State;
@@ -76,7 +87,7 @@ public:
 
 	// Runs a file through the cache, under `chunkname`. False on any error,
 	// which has been reported and is kept in `last_error`.
-	bool run_file(const std::string& path, std::string_view chunkname);
+	bool run_file(const tl::small_string& path, std::string_view chunkname);
 
 	// RELOAD (#277, reload.h): runs `<config>/init.lua` again in this state,
 	// journalling every write, and commits only when the file runs to its end.
@@ -85,7 +96,19 @@ public:
 	// now - with `error` saying why (`init.lua:12: ...` for a raise). `report`
 	// prints that error as the startup load would; `lesh.reload` returns it
 	// instead.
-	int reload(std::string& error, bool report);
+	//
+	// `error` is any string with `assign(const char*, size_t)`: the reason is
+	// built in a `tl::small_string` and copied out, so a caller that still
+	// holds a `std::string` (`ui/lua_check.cpp`, stage 6c-1's) compiles as it
+	// did.
+	template <typename Text>
+	int reload(Text& error, bool report) {
+		tl::small_string why;
+		const int status = reload_into(why, report);
+		error.assign(why.data(), why.size());
+		return status;
+	}
+	int reload_into(tl::small_string& error, bool report);
 
 	// The config load that last ran to completion: 1 after init.lua at
 	// startup, one more per successful reload, 0 before any.
@@ -99,7 +122,7 @@ public:
 	[[nodiscard]] bool started() const noexcept { return _L != nullptr; }
 
 	// The last error's text, without the `lesh: ` prefix; empty after a success.
-	[[nodiscard]] const std::string& last_error() const noexcept { return _last_error; }
+	[[nodiscard]] const tl::small_string& last_error() const noexcept { return _last_error; }
 
 	// Whether errors are written to stderr as well. On by default; the unit
 	// tests turn it off and read `last_error`.
@@ -159,7 +182,7 @@ private:
 	std::unique_ptr<lazy> _lazy;
 	check_counts* _check = nullptr;
 	std::uint32_t _generation = 0;
-	std::string _last_error;
+	tl::small_string _last_error;
 	bool _report = true;
 };
 

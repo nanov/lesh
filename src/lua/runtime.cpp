@@ -1,4 +1,5 @@
 #include "lua/runtime.h"
+#include "leshtl/small_string.h"
 
 #include "lua/bindings.h"
 #include "lua/callbacks.h"
@@ -21,7 +22,6 @@ extern "C" {
 }
 
 #include <cstdio>
-#include <string>
 #include <sys/stat.h>
 
 #if defined(LESH_LUA_MIMALLOC)
@@ -138,16 +138,16 @@ int search_module(lua_State* L) {
 	int status = 0;
 	{
 		// Scoped, so every std::string is gone before `lua_error` unwinds.
-		std::string resolved;
-		const std::string root = self->where().module_root();
+		tl::small_string resolved;
+		const tl::small_string root = self->where().module_root();
 		status = cache::load_module(L, root, std::string_view{name, length}, self->where().cache,
 		                            resolved);
 		if (status == -1) {
-			std::string relative{name, length};
+			tl::small_string relative{name, length};
 			for (char& c : relative)
 				if (c == '.')
 					c = '/';
-			const std::string tried = "\n\tno file '" + root + "/" + relative + ".lua'"
+			const tl::small_string tried = "\n\tno file '" + root + "/" + relative + ".lua'"
 				+ "\n\tno file '" + root + "/" + relative + "/init.lua'";
 			lua_pushlstring(L, tried.data(), tried.size());
 			return 1;
@@ -281,10 +281,10 @@ void mark_stock_loaders(lua_State* L) {
 	lua_setglobal(L, "dofile");
 }
 
-std::string message_of(lua_State* L) {
+tl::small_string message_of(lua_State* L) {
 	if (const char* s = lua_tostring(L, -1); s != nullptr)
 		return s;
-	return std::string{"(error object is a "} + luaL_typename(L, -1) + " value)";
+	return tl::small_string{"(error object is a "} + luaL_typename(L, -1) + " value)";
 }
 
 } // namespace
@@ -370,8 +370,8 @@ lua_State* runtime::state() {
 	// which would let the directory a shell starts in supply a module, and no C
 	// modules, which a static binary that exports no Lua API could not load.
 	lua_getglobal(L, "package");
-	const std::string root = _where.module_root();
-	const std::string path = root.empty() ? std::string{} : root + "/?.lua;" + root + "/?/init.lua";
+	const tl::small_string root = _where.module_root();
+	const tl::small_string path = root.empty() ? tl::small_string{} : root + "/?.lua;" + root + "/?/init.lua";
 	lua_pushlstring(L, path.data(), path.size());
 	lua_setfield(L, -2, "path");
 	lua_pushliteral(L, "");
@@ -421,7 +421,7 @@ bool runtime::call_loaded(int load_status, std::string_view chunkname) {
 	// A message that already starts with a `file:line:` position - this chunk's
 	// or a module's it called - is left alone.
 	if (!has_position(_last_error))
-		_last_error = std::string{chunkname} + ": " + _last_error;
+		_last_error = tl::small_string{chunkname} + ": " + _last_error;
 	if (_report) {
 		std::fprintf(stderr, "lesh: %s\n", _last_error.c_str());
 		std::fflush(stderr);
@@ -430,7 +430,7 @@ bool runtime::call_loaded(int load_status, std::string_view chunkname) {
 }
 
 bool runtime::run_init() {
-	const std::string file = _where.init_file();
+	const tl::small_string file = _where.init_file();
 	struct stat st{};
 	if (file.empty() || ::stat(file.c_str(), &st) != 0)
 		return false;
@@ -445,9 +445,9 @@ bool runtime::run_init() {
 	return true;
 }
 
-int runtime::reload(std::string& error, bool report) {
+int runtime::reload_into(tl::small_string& error, bool report) {
 	error.clear();
-	const auto refuse = [&](std::string why) {
+	const auto refuse = [&](tl::small_string why) {
 		error = std::move(why);
 		if (report) {
 			std::fprintf(stderr, "lesh: reload: %s\n", error.c_str());
@@ -457,10 +457,10 @@ int runtime::reload(std::string& error, bool report) {
 	};
 	if (_bindings != nullptr && _bindings->in_config())
 		return refuse("not while a config is loading");
-	const std::string file = _where.init_file();
+	const tl::small_string file = _where.init_file();
 	struct stat st{};
 	if (file.empty() || ::stat(file.c_str(), &st) != 0)
-		return refuse((file.empty() ? std::string{"init.lua"} : file) + ": no such file");
+		return refuse((file.empty() ? tl::small_string{"init.lua"} : file) + ": no such file");
 	if (state() == nullptr)
 		return refuse(_last_error);
 	journal j{_generation + 1};
@@ -494,7 +494,7 @@ int runtime::reload(std::string& error, bool report) {
 	return j.warnings != 0 ? 1 : 0;
 }
 
-bool runtime::run_file(const std::string& path, std::string_view chunkname) {
+bool runtime::run_file(const tl::small_string& path, std::string_view chunkname) {
 	if (state() == nullptr)
 		return false;
 	return call_loaded(cache::load_file(_L, path, _where.cache, chunkname), chunkname);
@@ -503,7 +503,7 @@ bool runtime::run_file(const std::string& path, std::string_view chunkname) {
 bool runtime::run_string(std::string_view code, std::string_view chunkname) {
 	if (state() == nullptr)
 		return false;
-	const std::string name = "=" + std::string{chunkname};
+	const tl::small_string name = "=" + tl::small_string{chunkname};
 	return call_loaded(luaL_loadbuffer(_L, code.data(), code.size(), name.c_str()), chunkname);
 }
 

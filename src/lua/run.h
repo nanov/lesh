@@ -1,5 +1,8 @@
 #pragma once
 
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
+
 // `lesh.run` (#259): ONE PROGRAM from an argv list - no shell between - with
 // its output captured. The shape is Rex's `rex.exec`: a result table of
 // `code`, `signal`, `stdout`, `stderr`, `timed_out`, `truncated` and `ok`, or
@@ -23,11 +26,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <string>
 #include <string_view>
 #include <sys/types.h>
 #include <utility>
-#include <vector>
 
 namespace lesh::runtime {
 class shell_state;
@@ -43,12 +44,12 @@ inline constexpr std::size_t kDefaultMaxBytes = std::size_t{16} * 1024 * 1024;
 inline constexpr std::chrono::milliseconds kKillGrace{2000};
 
 struct run_spec {
-	std::vector<std::string> argv;
-	std::optional<std::string> cwd;
+	tl::vector<tl::small_string> argv;
+	std::optional<tl::small_string> cwd;
 	// Applied in order over the starting environment; nullopt removes.
-	std::vector<std::pair<std::string, std::optional<std::string>>> env;
+	tl::vector<std::pair<tl::small_string, std::optional<tl::small_string>>> env;
 	bool clear_env = false;
-	std::optional<std::string> stdin_data;
+	std::optional<tl::small_string> stdin_data;
 	// `lesh.job`'s `stdin = true` (#261): the pipe stays open for `write`
 	// until `close_stdin`.
 	bool stdin_open = false;
@@ -76,11 +77,11 @@ struct run_spec {
 struct run_outcome {
 	// False when the program could not start; `error` says why.
 	bool started = false;
-	std::string error;
+	tl::small_string error;
 	int code = -1;
 	int signal = 0;
-	std::string out;
-	std::string err;
+	tl::small_string out;
+	tl::small_string err;
 	bool timed_out = false;
 	bool truncated = false;
 	// Set when the wait was cancelled (Ctrl-C at the prompt).
@@ -147,12 +148,12 @@ public:
 private:
 	void close_all() noexcept;
 	void signal_group(int signo) noexcept;
-	bool read_into(int& fd, std::string& into, run_outcome& outcome);
+	bool read_into(int& fd, tl::small_string& into, run_outcome& outcome);
 
 	pid_t _pid = -1;
 	bool _own_group = false;
 	int _out = -1, _err = -1, _in = -1;
-	std::string _stdin_buf;
+	tl::small_string _stdin_buf;
 	std::size_t _stdin_at = 0;
 	bool _stdin_keep_open = false;
 	std::size_t _max_bytes = kDefaultMaxBytes;
@@ -167,6 +168,6 @@ private:
 void run_blocking(const run_spec& spec, ::lesh::runtime::shell_state& shell, run_outcome& into);
 
 // "SIGTERM" for 15; "SIG" plus the number for one this table lacks.
-[[nodiscard]] std::string signal_name(int signo);
+[[nodiscard]] tl::small_string signal_name(int signo);
 
 } // namespace lesh::lua

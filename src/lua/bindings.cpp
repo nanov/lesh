@@ -1,4 +1,5 @@
 #include "lua/bindings.h"
+#include "leshtl/small_string.h"
 
 #include "lua/api.h"
 #include "lua/callbacks.h"
@@ -98,7 +99,7 @@ int reload(lua_State* L) {
 	int status = 0;
 	{
 		// Scoped, so the string is gone before anything here can raise.
-		std::string error;
+		tl::small_string error;
 		status = self.reload(error, false);
 		if (status == 2)
 			lua_pushlstring(L, error.data(), error.size());

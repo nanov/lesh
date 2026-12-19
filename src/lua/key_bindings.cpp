@@ -1,4 +1,6 @@
 #include "lua/key_bindings.h"
+#include "leshtl/nul_terminated.h"
+#include "leshtl/small_string.h"
 
 #include "lua/api.h"
 #include "lua/jobs.h"
@@ -43,7 +45,7 @@ void* counting_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
 struct key_bindings::action_record : task_origin {
 	key_bindings* owner = nullptr;
 	int fn_ref = LUA_NOREF;
-	std::string name;
+	tl::small_string name;
 	// No name and no function: free for the next registration once no task
 	// it started is alive (#315).
 	bool retired = false;
@@ -79,7 +81,7 @@ struct key_bindings::slot {
 	lesh_editor* editor = nullptr;
 	// The buffer, copied out once per slice on the first read that needs bytes,
 	// and kept: its capacity is what makes a warm read free.
-	std::string scratch;
+	tl::small_string scratch;
 	bool filled = false;
 	bool suspended = false;
 	std::uint64_t generation = 0;
@@ -116,7 +118,7 @@ key_bindings::slot& live_slot(lua_State* L) {
 	return *v->s;
 }
 
-const std::string& filled(key_bindings::slot& s) {
+const tl::small_string& filled(key_bindings::slot& s) {
 	if (!s.filled) {
 		size_t length = 0;
 		(void)lesh_buffer_get(s.editor, nullptr, 0, &length);
@@ -169,7 +171,7 @@ int view_cursor(lua_State* L) {
 int view_byte(lua_State* L) {
 	auto& s = live_slot(L);
 	const lua_Integer i = check_index(L, 2);
-	const std::string& text = filled(s);
+	const tl::small_string& text = filled(s);
 	if (i < 1 || static_cast<size_t>(i) > text.size()) {
 		lua_pushnil(L);
 		return 1;
@@ -187,14 +189,14 @@ int view_has_prefix(lua_State* L) {
 
 int view_text(lua_State* L) {
 	auto& s = live_slot(L);
-	const std::string& text = filled(s);
+	const tl::small_string& text = filled(s);
 	lua_pushlstring(L, text.data(), text.size());
 	return 1;
 }
 
 int view_sub(lua_State* L) {
 	auto& s = live_slot(L);
-	const std::string& text = filled(s);
+	const tl::small_string& text = filled(s);
 	const auto n = static_cast<lua_Integer>(text.size());
 	lua_Integer i = check_index(L, 2);
 	lua_Integer j = lua_isnoneornil(L, 3) ? -1 : check_index(L, 3);
@@ -285,7 +287,7 @@ void push_result(lua_State* L, const run_outcome& outcome) {
 	lua_pushinteger(L, outcome.code);
 	lua_setfield(L, -2, "code");
 	if (outcome.signal != 0) {
-		const std::string name = signal_name(outcome.signal);
+		const tl::small_string name = signal_name(outcome.signal);
 		lua_pushlstring(L, name.data(), name.size());
 		lua_setfield(L, -2, "signal");
 	}
@@ -330,7 +332,7 @@ std::int32_t key_bindings::register_action(lua_State* L, std::string_view name, 
 		return LESH_ERR_NOTFOUND;
 	if (!ensure_resume())
 		return LESH_ERR_INVAL;
-	const std::string key{name};
+	const tl::small_string key{name};
 	// WHAT THE NAME RAN BEFORE, when it was one of these records (#315): it is
 	// retired once this registration holds - its function let go, the record
 	// kept for the next registration to reuse - so re-registering a name, as
@@ -386,10 +388,13 @@ void key_bindings::retire(action_record& record) {
 	record.retired = true;
 }
 
-key_bindings::action_record* key_bindings::registered_record(const std::string& name) const {
+key_bindings::action_record* key_bindings::registered_record(std::string_view name) const {
 	lesh_action_fn fn = nullptr;
 	void* userdata = nullptr;
-	if (_registry == nullptr || lesh_action_lookup(_registry, name.c_str(), &fn, &userdata) != LESH_OK
+	if (_registry == nullptr)
+		return nullptr;
+	const tl::nul_terminated c_name{name};  // on the stack: a lookup copies nothing to the heap
+	if (lesh_action_lookup(_registry, c_name.c_str(), &fn, &userdata) != LESH_OK
 	    || fn != &run_action)
 		return nullptr;
 	auto* const record = static_cast<action_record*>(userdata);
@@ -398,7 +403,7 @@ key_bindings::action_record* key_bindings::registered_record(const std::string& 
 
 bool key_bindings::action_origin(std::string_view name, std::string_view& file,
                                  std::uint32_t& line) const {
-	const action_record* const record = registered_record(std::string{name});
+	const action_record* const record = registered_record(name);
 	if (record == nullptr)
 		return false;
 	file = record->file;
@@ -428,7 +433,7 @@ bool key_bindings::ensure_resume() {
 		return true;
 	if (_registry == nullptr)
 		return false;
-	const std::string resume{kResumeAction};
+	const tl::small_string resume{kResumeAction};
 	if (lesh_action_register(_registry, resume.c_str(), &resume_action, this) != LESH_OK)
 		return false;
 	_resume_registered = true;

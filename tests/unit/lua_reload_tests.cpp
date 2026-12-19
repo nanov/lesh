@@ -16,6 +16,7 @@
 #include "ui/prompt/prompt.h"
 
 #include "temp_path.h"
+#include "leshtl_print.h"
 
 #include <gtest/gtest.h>
 

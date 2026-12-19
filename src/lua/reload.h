@@ -1,5 +1,8 @@
 #pragma once
 
+#include "leshtl/function.h"
+#include "leshtl/vector.h"
+
 // A config reload's journal (#277, ADR-0013 "Reload keeps the last good
 // config"): `lesh.reload()` and `leshper lua reload`.
 //
@@ -36,9 +39,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <string_view>
-#include <vector>
 
 typedef struct lesh_registry lesh_registry;
 typedef struct lesh_shell lesh_shell;
@@ -55,8 +56,8 @@ public:
 	journal(const journal&) = delete;
 	journal& operator=(const journal&) = delete;
 
-	void undo(std::function<void()> step) { _undo.push_back(std::move(step)); }
-	void done(std::function<void()> step) { _done.push_back(std::move(step)); }
+	void undo(tl::function<void()> step) { _undo.push_back(std::move(step)); }
+	void done(tl::function<void()> step) { _done.push_back(std::move(step)); }
 
 	// Each runs its steps once and clears both lists.
 	void commit();
@@ -70,8 +71,8 @@ public:
 
 private:
 	std::uint32_t _generation;
-	std::vector<std::function<void()>> _undo;
-	std::vector<std::function<void()>> _done;
+	tl::vector<tl::function<void()>> _undo;
+	tl::vector<tl::function<void()>> _done;
 };
 
 // The journal entries for the editor's and the shell's tables, recorded BEFORE

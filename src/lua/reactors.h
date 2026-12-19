@@ -1,5 +1,7 @@
 #pragma once
 
+#include "leshtl/vector.h"
+
 // `lesh.reactor{ name, events, run = function(req) }` (#261): a Lua function
 // behind `lesh_reactor_register`, run where every reactor runs - on that
 // reactor's own fiber (#202), against a request token it did not mint.
@@ -24,8 +26,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <string>
-#include <vector>
 
 struct lua_State;
 typedef struct lesh_request lesh_request;
@@ -62,7 +62,7 @@ private:
 	std::uint32_t literal(lua_State* L, int at, lesh_registry* registry);
 
 	key_bindings& _tasks;
-	std::vector<std::unique_ptr<record>> _records;
+	tl::vector<std::unique_ptr<record>> _records;
 	// Name or packed style -> interned id: a table in the Lua registry, for
 	// `_styles_for`.
 	int _styles_ref = -2;  // LUA_NOREF

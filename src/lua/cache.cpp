@@ -1,4 +1,6 @@
 #include "lua/cache.h"
+#include "leshtl/decimal.h"
+#include "leshtl/small_string.h"
 
 extern "C" {
 #include "lauxlib.h"
@@ -15,7 +17,6 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
-#include <string>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -48,7 +49,7 @@ stamp stamp_of(const struct stat& st) {
 	return s;
 }
 
-bool stat_file(const std::string& path, stamp& out) {
+bool stat_file(const tl::small_string& path, stamp& out) {
 	struct stat st{};
 	if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
 		return false;
@@ -59,7 +60,7 @@ bool stat_file(const std::string& path, stamp& out) {
 // The whole file, and the stamp of the descriptor it was read through - so the
 // header written for a parse describes the bytes that were parsed, even if the
 // file changes while this runs.
-bool read_file(const std::string& path, std::string& out, stamp* st_out) {
+bool read_file(const tl::small_string& path, tl::small_string& out, stamp* st_out) {
 	const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return false;
@@ -86,11 +87,15 @@ bool read_file(const std::string& path, std::string& out, stamp* st_out) {
 	}
 }
 
-std::string header_for(const stamp& s, std::string_view source) {
-	std::string h = "lesh-luac 1\n";
+tl::small_string header_for(const stamp& s, std::string_view source) {
+	tl::small_string h = "lesh-luac 1\n";
 	h += build_id();
 	h += '\n';
-	h += std::to_string(s.size) + ' ' + std::to_string(s.sec) + ' ' + std::to_string(s.nsec);
+	h += tl::decimal{s.size};
+	h += ' ';
+	h += tl::decimal{s.sec};
+	h += ' ';
+	h += tl::decimal{s.nsec};
 	h += '\n';
 	h += source;
 	h += '\n';
@@ -112,7 +117,7 @@ bool parse_entry(std::string_view entry, stamp& st, std::string_view& source,
 	}
 	if (lines[0] != "lesh-luac 1" || lines[1] != build_id())
 		return false;
-	const std::string numbers{lines[2]};
+	const tl::small_string numbers{lines[2]};
 	unsigned long long size = 0;
 	long long sec = 0;
 	long long nsec = 0;
@@ -126,25 +131,25 @@ bool parse_entry(std::string_view entry, stamp& st, std::string_view& source,
 	return true;
 }
 
-bool make_directories(const std::string& dir) {
+bool make_directories(const tl::small_string& dir) {
 	struct stat st{};
 	if (::stat(dir.c_str(), &st) == 0)
 		return S_ISDIR(st.st_mode);
 	const size_t slash = dir.rfind('/');
-	if (slash != std::string::npos && slash > 0 && !make_directories(dir.substr(0, slash)))
+	if (slash != tl::small_string::npos && slash > 0 && !make_directories(dir.substr(0, slash)))
 		return false;
 	return ::mkdir(dir.c_str(), 0700) == 0 || errno == EEXIST;
 }
 
 int dump_writer(lua_State*, const void* p, size_t size, void* ud) {
-	static_cast<std::string*>(ud)->append(static_cast<const char*>(p), size);
+	static_cast<tl::small_string*>(ud)->append(static_cast<const char*>(p), size);
 	return 0;
 }
 
 // The chunk on top of the stack, as stripped bytecode. `string.dump` is the one
 // door to stripping (`lua_dump` never strips); the runtime stashed it in the
 // registry before any user code could replace the global.
-bool dump_top(lua_State* L, std::string& out) {
+bool dump_top(lua_State* L, tl::small_string& out) {
 	if (!kStrip)
 		return lua_dump(L, dump_writer, &out) == 0;
 	lua_getfield(L, LUA_REGISTRYINDEX, "lesh.string_dump");
@@ -168,16 +173,16 @@ bool dump_top(lua_State* L, std::string& out) {
 
 // temp + rename, in the entry's own directory so the rename never crosses a
 // filesystem. Every failure is silent and leaves no temp file behind.
-void write_entry(const std::string& entry, const std::string& header, const std::string& bytecode) {
+void write_entry(const tl::small_string& entry, const tl::small_string& header, const tl::small_string& bytecode) {
 	const size_t slash = entry.rfind('/');
-	if (slash == std::string::npos || !make_directories(entry.substr(0, slash)))
+	if (slash == tl::small_string::npos || !make_directories(entry.substr(0, slash)))
 		return;
-	std::string temp = entry + ".XXXXXX";
+	tl::small_string temp = entry + ".XXXXXX";
 	const int fd = ::mkstemp(temp.data());
 	if (fd < 0)
 		return;
 	bool ok = true;
-	for (const std::string* part : {&header, &bytecode}) {
+	for (const tl::small_string* part : {&header, &bytecode}) {
 		size_t done = 0;
 		while (ok && done < part->size()) {
 			const ssize_t n = ::write(fd, part->data() + done, part->size() - done);
@@ -200,11 +205,11 @@ void write_entry(const std::string& entry, const std::string& header, const std:
 // Tries an entry already read into memory. True with the chunk pushed on a
 // hit; false with the stack unchanged on any miss.
 bool try_hit(lua_State* L, std::string_view bytecode, const stamp& recorded,
-             const std::string& source, std::string_view chunkname) {
+             const tl::small_string& source, std::string_view chunkname) {
 	stamp now;
 	if (!stat_file(source, now) || !(now == recorded))
 		return false;
-	const std::string name = "@" + std::string{chunkname};
+	const tl::small_string name = "@" + tl::small_string{chunkname};
 	if (luaL_loadbufferx(L, bytecode.data(), bytecode.size(), name.c_str(), "b") != 0) {
 		lua_pop(L, 1);
 		return false;
@@ -214,27 +219,27 @@ bool try_hit(lua_State* L, std::string_view bytecode, const stamp& recorded,
 }
 
 // Reads and splits an entry. False is a miss.
-bool read_entry(const std::string& entry, std::string& bytes, stamp& recorded,
+bool read_entry(const tl::small_string& entry, tl::small_string& bytes, stamp& recorded,
                 std::string_view& source, std::string_view& bytecode) {
 	return !entry.empty() && read_file(entry, bytes, nullptr)
 	    && parse_entry(bytes, recorded, source, bytecode);
 }
 
 // The miss: parse `source`, push the chunk, and write the entry.
-int parse_and_store(lua_State* L, const std::string& source, std::string_view chunkname,
-                    const std::string& entry) {
-	std::string text;
+int parse_and_store(lua_State* L, const tl::small_string& source, std::string_view chunkname,
+                    const tl::small_string& entry) {
+	tl::small_string text;
 	stamp st;
 	if (!read_file(source, text, &st)) {
-		lua_pushfstring(L, "%s: cannot read", std::string{chunkname}.c_str());
+		lua_pushfstring(L, "%s: cannot read", tl::small_string{chunkname}.c_str());
 		return LUA_ERRFILE;
 	}
-	const std::string name = "@" + std::string{chunkname};
+	const tl::small_string name = "@" + tl::small_string{chunkname};
 	++stats().parses;
 	const int status = luaL_loadbufferx(L, text.data(), text.size(), name.c_str(), "t");
-	if (status != 0 || entry.empty() || source.find('\n') != std::string::npos)
+	if (status != 0 || entry.empty() || source.find('\n') != tl::small_string::npos)
 		return status;
-	std::string bytecode;
+	tl::small_string bytecode;
 	if (dump_top(L, bytecode))
 		write_entry(entry, header_for(st, source), bytecode);
 	return 0;
@@ -248,16 +253,16 @@ counters& stats() noexcept {
 }
 
 std::string_view build_id() noexcept {
-	static const std::string id = std::string{LUAJIT_VERSION} + (LJ_GC64 ? " gc64" : " gc32")
+	static const tl::small_string id = tl::small_string{LUAJIT_VERSION} + (LJ_GC64 ? " gc64" : " gc32")
 		+ (kStrip ? " stripped" : " debug");
 	return id;
 }
 
-std::string entry_path(std::string_view cache_dir, std::string_view key) {
+tl::small_string entry_path(std::string_view cache_dir, std::string_view key) {
 	if (cache_dir.empty())
 		return {};
 	static constexpr char hex[] = "0123456789ABCDEF";
-	std::string name;
+	tl::small_string name;
 	name.reserve(key.size() + 16);
 	for (const char c : key) {
 		const auto u = static_cast<unsigned char>(c);
@@ -275,13 +280,13 @@ std::string entry_path(std::string_view cache_dir, std::string_view key) {
 	// entry - the header's source line would catch it, but only after a read.
 	if (name.size() + 7 > 255)
 		return {};
-	return std::string{cache_dir} + "/" + name;
+	return tl::small_string{cache_dir} + "/" + name;
 }
 
-int load_file(lua_State* L, const std::string& path, std::string_view cache_dir,
+int load_file(lua_State* L, const tl::small_string& path, std::string_view cache_dir,
               std::string_view chunkname) {
-	const std::string entry = entry_path(cache_dir, path);
-	std::string bytes;
+	const tl::small_string entry = entry_path(cache_dir, path);
+	tl::small_string bytes;
 	stamp recorded;
 	std::string_view source;
 	std::string_view bytecode;
@@ -292,21 +297,21 @@ int load_file(lua_State* L, const std::string& path, std::string_view cache_dir,
 }
 
 int load_module(lua_State* L, std::string_view module_root, std::string_view name,
-                std::string_view cache_dir, std::string& resolved) {
+                std::string_view cache_dir, tl::small_string& resolved) {
 	if (module_root.empty() || name.empty())
 		return -1;
-	std::string relative{name};
+	tl::small_string relative{name};
 	for (char& c : relative)
 		if (c == '.')
 			c = '/';
-	const std::string root{module_root};
-	const std::string first = root + "/" + relative + ".lua";
-	const std::string second = root + "/" + relative + "/init.lua";
-	const std::string entry = entry_path(cache_dir, "require:" + root + ":" + std::string{name});
+	const tl::small_string root{module_root};
+	const tl::small_string first = root + "/" + relative + ".lua";
+	const tl::small_string second = root + "/" + relative + "/init.lua";
+	const tl::small_string entry = entry_path(cache_dir, "require:" + root + ":" + tl::small_string{name});
 
 	// The hit: the header says where `name` went last time, so no search.
 	{
-		std::string bytes;
+		tl::small_string bytes;
 		stamp recorded;
 		std::string_view source;
 		std::string_view bytecode;
@@ -316,9 +321,9 @@ int load_module(lua_State* L, std::string_view module_root, std::string_view nam
 			// takes over, as a fresh search would decide.
 			stamp shadow;
 			const bool shadowed = source == second && stat_file(first, shadow);
-			const std::string path{source};
+			const tl::small_string path{source};
 			if (!shadowed
-			    && try_hit(L, bytecode, recorded, path, "lua/" + path.substr(root.size() + 1))) {
+			    && try_hit(L, bytecode, recorded, path, tl::small_string{"lua/"} + path.substr(root.size() + 1))) {
 				resolved = path;
 				return 0;
 			}
@@ -333,7 +338,7 @@ int load_module(lua_State* L, std::string_view module_root, std::string_view nam
 		resolved = second;
 	else
 		return -1;
-	return parse_and_store(L, resolved, "lua/" + resolved.substr(root.size() + 1), entry);
+	return parse_and_store(L, resolved, tl::small_string{"lua/"} + resolved.substr(root.size() + 1), entry);
 }
 
 } // namespace lesh::lua::cache

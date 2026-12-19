@@ -1,5 +1,7 @@
 #pragma once
 
+#include "leshtl/vector.h"
+
 // `lesh.lazy{ module, keys, commands, events }` (#277, ADR-0013 "Nothing
 // subscribed costs nothing"): a module `require`d on its first trigger rather
 // than at config time - lazy.nvim's idea. Until a trigger fires, the module
@@ -38,8 +40,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <string>
-#include <vector>
 
 struct lua_State;
 typedef struct lesh_editor lesh_editor;
@@ -97,7 +97,7 @@ private:
 	runtime& _owner;
 	key_bindings& _tasks;
 	callbacks& _callbacks;
-	std::vector<std::unique_ptr<spec>> _specs;
+	tl::vector<std::unique_ptr<spec>> _specs;
 	std::uint32_t _next_action = 0;
 };
 

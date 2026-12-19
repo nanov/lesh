@@ -1,4 +1,6 @@
 #include "lua/api.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include "leshper/abi.h"
 #include "lua/callbacks.h"
@@ -15,7 +17,6 @@
 #include "runtime/shell_state.h"
 
 #include <optional>
-#include <string>
 #include <string_view>
 
 extern "C" {
@@ -27,7 +28,6 @@ extern "C" {
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <vector>
 
 // `lesh.api`: see api.h. Every function here raises with `luaL_error` only
 // while no C++ object with a destructor is live, as bindings.cpp does.
@@ -237,7 +237,7 @@ using text_getter = int32_t (*)(lesh_shell*, const char*, size_t, char*, size_t,
 // runs, and returns before the batch can raise.
 
 bool read_text(text_getter verb, lesh_shell* shell, const char* name, size_t name_len,
-               std::string& out) {
+               tl::small_string& out) {
 	size_t length = 0;
 	char small[256];
 	int32_t rc = verb(shell, name, name_len, small, sizeof small, &length);
@@ -254,15 +254,15 @@ bool read_text(text_getter verb, lesh_shell* shell, const char* name, size_t nam
 
 void remember_options(journal& j, lesh_shell* shell, const batch& b, size_t n) {
 	struct was {
-		std::string name;
+		tl::small_string name;
 		int32_t on;
 	};
-	std::vector<was> saved;
+	tl::vector<was> saved;
 	saved.reserve(n);
 	for (size_t i = 0; i < n; ++i) {
 		int32_t on = 0;
 		if (lesh_option_get(shell, b.names[i], b.name_lens[i], &on) == LESH_OK)
-			saved.push_back(was{std::string{b.names[i], b.name_lens[i]}, on});
+			saved.push_back(was{tl::small_string{b.names[i], b.name_lens[i]}, on});
 	}
 	j.undo([shell, saved = std::move(saved)] {
 		for (const was& one : saved) {
@@ -277,8 +277,8 @@ void remember_options(journal& j, lesh_shell* shell, const batch& b, size_t n) {
 void remember_texts(journal& j, lesh_shell* shell, ::lesh::runtime::shell_state& state, const batch& b,
                     size_t n, text_setter verb) {
 	struct was {
-		std::string name;
-		std::string value;
+		tl::small_string name;
+		tl::small_string value;
 		bool had = false;
 		bool exported = false;
 		// An Array (#283, #312): the verbs read it as its joined text, so it
@@ -287,7 +287,8 @@ void remember_texts(journal& j, lesh_shell* shell, ::lesh::runtime::shell_state&
 	};
 	const bool aliases = verb == &lesh_alias_set;
 	const bool env = verb == &lesh_env_set;
-	std::vector<was> saved(n);
+	tl::vector<was> saved;
+	saved.resize(n);
 	for (size_t i = 0; i < n; ++i) {
 		was& one = saved[i];
 		one.name.assign(b.names[i], b.name_lens[i]);
@@ -297,7 +298,7 @@ void remember_texts(journal& j, lesh_shell* shell, ::lesh::runtime::shell_state&
 		}
 		one.had = read_text(aliases ? &lesh_alias_get : &lesh_var_get, shell, b.names[i],
 		                    b.name_lens[i], one.value);
-		std::string ignored;
+		tl::small_string ignored;
 		one.exported = !aliases && one.had
 		               && read_text(&lesh_env_get, shell, b.names[i], b.name_lens[i], ignored);
 	}
@@ -873,7 +874,7 @@ void read_run_spec(lua_State* L, run_spec& spec) {
 	}
 	if (lua_type(L, 2) != LUA_TTABLE)
 		return;
-	const auto text = [&](const char* field, std::optional<std::string>& into) {
+	const auto text = [&](const char* field, std::optional<tl::small_string>& into) {
 		lua_getfield(L, 2, field);
 		if (lua_type(L, -1) == LUA_TSTRING) {
 			size_t len = 0;
@@ -909,7 +910,7 @@ void read_run_spec(lua_State* L, run_spec& spec) {
 			if (lua_type(L, -2) == LUA_TSTRING) {
 				size_t kl = 0;
 				const char* k = lua_tolstring(L, -2, &kl);
-				std::optional<std::string> value;
+				std::optional<tl::small_string> value;
 				if (lua_type(L, -1) == LUA_TSTRING || lua_type(L, -1) == LUA_TNUMBER) {
 					lua_pushvalue(L, -1);
 					size_t vl = 0;
@@ -917,7 +918,7 @@ void read_run_spec(lua_State* L, run_spec& spec) {
 					value.emplace(v, vl);
 					lua_pop(L, 1);
 				}
-				spec.env.emplace_back(std::string{k, kl}, std::move(value));
+				spec.env.emplace_back(tl::small_string{k, kl}, std::move(value));
 			}
 			lua_pop(L, 1);
 		}
@@ -1490,10 +1491,10 @@ int api_prompt_set(lua_State* L) {
 	constexpr lua_Number kMost = 1 << 24;
 	const auto slots = top >= 0 && top <= kMost ? static_cast<size_t>(top) : size_t{0};
 	const auto char_bytes = made >= 0 && made <= kMost ? static_cast<size_t>(made) : size_t{0};
-	std::vector<lesh_prompt_segment>& block = cb.prompt_layout();
+	tl::vector<lesh_prompt_segment>& block = cb.prompt_layout();
 	if (block.size() < slots + 1)
 		block.resize(slots + 1);
-	std::string& text = cb.prompt_text();
+	tl::small_string& text = cb.prompt_text();
 	if (text.size() < char_bytes)
 		text.resize(char_bytes);
 	layout_cursor c{block.data(), 0, block.size(), text.data(), 0, text.size(), 0};
