@@ -39,6 +39,9 @@
 // `strcoll_l` is declared by <string.h> only under `_USE_EXTENDED_LOCALES_`,
 // which <xlocale.h> defines. libc++ through LLVM 22 pulled it in
 // transitively; LLVM 23 does not, so the collated tie-break names it here.
+// <wchar.h> first, because <xlocale.h> declares `wcscoll_l` and `mbstowcs_l`
+// only for the headers already seen - see `widen_names`.
+#include <wchar.h>
 #include <xlocale.h>
 #include <sys/acl.h>
 #include <sys/xattr.h>
@@ -869,7 +872,12 @@ struct fileinfo {
 	std::size_t xattr_count = 0;
 	std::size_t acl_at = 0;
 	std::size_t acl_size = 0;
+	// The name decoded to wide characters, an offset into the lister's `_wide`,
+	// or `kUndecodable` - written by `widen_names` and read only by the sort.
+	std::size_t wide_at = 0;
 };
+
+inline constexpr std::size_t kUndecodable = static_cast<std::size_t>(-1);
 
 // The long format's columns, named and ordered. #183 selects a subset of these
 // and reorders them; today the options choose which are present and the order is
@@ -1781,6 +1789,9 @@ private:
 
 	// --- ordering -----------------------------------------------------------
 	void sort_entries();
+#if defined(__APPLE__)
+	void widen_names(::locale_t collation);
+#endif
 
 	// --- printing -----------------------------------------------------------
 	void print_block(bool is_directory_listing);
@@ -1902,6 +1913,9 @@ private:
 	// point: a `-R` over a deep tree pays the largest directory's allocation once.
 	tl::vector<fileinfo> _files;
 	tl::small_string _arena;
+	// `sort_entries`' two: the names `widen_names` decoded, and the permutation.
+	tl::vector<wchar_t> _wide;
+	tl::vector<std::uint32_t> _sort_order;
 	tl::small_string _path;     // the stat path being built, reused per entry
 	tl::small_string _scratch;  // `-q`'s rewrite, reused per name
 	// The BSD facts' two buffers (#225): `listxattr`'s name list lands in the
@@ -3116,6 +3130,51 @@ void lister::sort_entries() {
 		return collation != nullptr ? ::strcoll_l(left, right, collation)
 		                            : std::strcmp(left, right);
 	};
+	// THE NAME TIE-BREAK DECODES EACH NAME ONCE, NOT TWICE PER COMPARISON.
+	// Darwin's `strcoll_l` is `mbstowcs` of both strings into two fresh `malloc`
+	// blocks, then `wcscoll_l` on them, then two `free`s - or `strcmp` of the
+	// bytes when either string fails to decode. A sort of n names compares about
+	// n log n times, so it decoded every name some 28 times over: 10k names
+	// spent ~375M instructions in `strcoll_l`, measured. `widen_names` does the
+	// decoding once per name and the comparator below calls `wcscoll_l` itself,
+	// keeping the `strcmp` fallback per pair exactly where `strcoll_l` takes it.
+	//
+	// SAME SIGN ON EVERY PAIR, which is the whole correctness argument: `std::sort`
+	// is deterministic in its comparator's answers, so equal answers give the
+	// same permutation - ties and all, and Darwin's collation has ties between
+	// distinct names. Checked on macOS 27 over 1.44M ordered pairs per locale,
+	// three seeds, mixing ASCII, punctuation, accents, NFD, CJK, emoji and bytes
+	// that are not UTF-8, in C, POSIX, C.UTF-8, en_US/de_DE/sv_SE/cs_CZ/fr_FR/
+	// ja_JP/ru_RU/tr_TR/pl_PL/zh_CN/is_IS.UTF-8, en_US.ISO8859-1 and ja_JP.SJIS:
+	// zero disagreements. `LeshniciBuiltinsLsCollation` keeps a slice of it.
+	//
+	// NOT `strxfrm` keys, which would be cheaper still: Darwin's `strxfrm_l`
+	// disagrees with its own `strcoll_l` on 2-7% of those pairs in every UTF-8
+	// locale (punctuation is ignorable to one and not the other). And NOT on
+	// Linux, where glibc's `strcoll_l` reads the multibyte string itself and the
+	// equivalence has not been measured - that build keeps `strcoll_l`.
+	//
+	// `-X` still collates its extensions through `collate_names`: a suffix can
+	// decode where its whole name does not, so the whole name's wide form is not
+	// the extension's.
+#if defined(__APPLE__)
+	if (collation != nullptr)
+		widen_names(collation);
+	const wchar_t* const wide = _wide.data();
+#endif
+	const auto collate_entries = [&](const fileinfo& a, const fileinfo& b, const char* left,
+	                                 const char* right) {
+#if defined(__APPLE__)
+		if (collation != nullptr)
+			return a.wide_at != kUndecodable && b.wide_at != kUndecodable
+			           ? ::wcscoll_l(wide + a.wide_at, wide + b.wide_at, collation)
+			           : std::strcmp(left, right);
+#else
+		(void)a;
+		(void)b;
+#endif
+		return collate_names(left, right);
+	};
 	// THE SORT KEY, THREE-WAY, coreutils' `cmp_*` family under one switch. Each
 	// case answers only where its key separates the two entries; falling off the
 	// switch is the collated name tie-break they share.
@@ -3189,7 +3248,7 @@ void lister::sort_entries() {
 		case ordering::none:
 			break;
 		}
-		return collate_names(left, right);
+		return collate_entries(a, b, left, right);
 	};
 	// `-r` REVERSES THE WHOLE KEY, tie-break included, which is what coreutils'
 	// `rev_*` variants do by swapping their arguments - reversing only the
@@ -3206,15 +3265,77 @@ void lister::sort_entries() {
 	};
 	const bool group = _opts.group_dirs;
 	const bool reverse = _opts.reverse;
-	std::sort(_files.begin(), _files.end(), [&](const fileinfo& a, const fileinfo& b) {
+	const auto before = [&](const fileinfo& a, const fileinfo& b) {
 		if (group) {
 			const bool a_dir = linked_directory(a);
 			if (a_dir != linked_directory(b))
 				return a_dir;  // directories first, whatever `-r` says
 		}
 		return (reverse ? keyed(b, a) : keyed(a, b)) < 0;
+	};
+	// THE SORT MOVES INDICES, NOT ENTRIES. A `fileinfo` carries its `struct stat`
+	// by value, some 300 bytes, and `std::sort` moves elements about as often as
+	// it compares them. It moves four-byte positions here, and the entries are
+	// then put in place by following the permutation's cycles - each moved once,
+	// through one temporary, so no second vector of entries. `std::sort` does
+	// the same thing to any sequence its comparator answers the same way, so the
+	// order is the one sorting the entries themselves gave. ~2% of a bare `ls`
+	// on 10k names, measured.
+	const std::size_t count = _files.size();
+	_sort_order.clear();
+	_sort_order.reserve(count);
+	for (std::size_t i = 0; i < count; ++i)
+		_sort_order.push_back(static_cast<std::uint32_t>(i));
+	const fileinfo* const files = _files.data();  // stays put until the sort ends
+	std::sort(_sort_order.begin(), _sort_order.end(), [&](std::uint32_t x, std::uint32_t y) {
+		return before(files[x], files[y]);
 	});
+	// Slot `i` wants the entry at `_sort_order[i]`. A finished slot is marked by
+	// pointing at itself, which is also what an entry already home looks like.
+	std::uint32_t* const want = _sort_order.data();
+	for (std::size_t start = 0; start < count; ++start) {
+		if (want[start] == start)
+			continue;
+		fileinfo held = std::move(_files[start]);
+		std::size_t slot = start;
+		for (;;) {
+			const std::size_t from = want[slot];
+			want[slot] = static_cast<std::uint32_t>(slot);
+			if (from == start) {
+				_files[slot] = std::move(held);
+				break;
+			}
+			_files[slot] = std::move(_files[from]);
+			slot = from;
+		}
+	}
 }
+
+// Every name's wide form, once, for the sort's tie-break - see `sort_entries`.
+// `mbstowcs_l` through the same locale object `strcoll_l` decodes with; a name
+// never decodes to more wide characters than it has bytes, so `name_size + 1`
+// slots always hold it and its terminator.
+#if defined(__APPLE__)
+void lister::widen_names(::locale_t collation) {
+	std::size_t total = 0;
+	for (const fileinfo& f : _files)
+		total += f.name_size + 1;
+	_wide.clear();
+	_wide.resize(total);
+	wchar_t* const out = _wide.data();
+	const char* const base = _arena.data();
+	std::size_t at = 0;
+	for (fileinfo& f : _files) {
+		const std::size_t got = ::mbstowcs_l(out + at, base + f.name_at, f.name_size + 1, collation);
+		if (got == static_cast<std::size_t>(-1)) {
+			f.wide_at = kUndecodable;
+			continue;
+		}
+		f.wide_at = at;
+		at += got + 1;
+	}
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // The formats
