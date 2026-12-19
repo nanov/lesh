@@ -235,46 +235,28 @@ shell_state::shell_state() {
 shell_state::~shell_state() { unbind_diagnostics(this); }
 
 void shell_state::set_alias(std::string_view name, std::string_view value) {
-	if (const auto it = _aliases.find(name); it != _aliases.end()) {
-		it->second.value = value;
-		return;
-	}
-	_aliases.emplace(std::piecewise_construct, std::forward_as_tuple(name),
-	                 std::forward_as_tuple(value));
+	const auto [entry, made] = _aliases.try_emplace(name, value);
+	if (!made)
+		entry->value = value;
 }
-
-namespace {
-
-// Room for `more` beyond `size`, in one rehash, and never a shrink: libc++'s
-// `rehash` to a smaller count than it has can reallocate the buckets downwards.
-// Called by every creating write of a batch with the writes still to come, so
-// `size + more` is the same number each time and only the first call rehashes.
-template <typename Map>
-void reserve_more(Map& map, size_t more) {
-	const size_t want = map.size() + more;
-	if (static_cast<float>(want) > static_cast<float>(map.bucket_count()) * map.max_load_factor())
-		map.reserve(want);
-}
-
-} // namespace
 
 void shell_state::set_alias(std::string_view name, std::string_view value, origin where,
                             size_t still_to_come) {
 	// A re-set assigns into the string it has, which reuses its storage when the
-	// new value fits: zero allocations (#276). A new name is built in its node,
-	// key and value each copied once from the caller's bytes.
-	if (const auto it = _aliases.find(name); it != _aliases.end()) {
-		it->second.value = value;
-		it->second.where = where;
+	// new value fits: zero allocations (#276). A new name is built in its slot,
+	// name and value each copied once from the caller's bytes. `still_to_come`
+	// sizes the index once for the whole batch; a reserve never shrinks.
+	if (alias_entry* const found = _aliases.find(name)) {
+		found->value = value;
+		found->where = where;
 		return;
 	}
-	reserve_more(_aliases, still_to_come);
-	_aliases.emplace(std::piecewise_construct, std::forward_as_tuple(name),
-	                 std::forward_as_tuple(value, where));
+	_aliases.reserve(_aliases.size() + 1 + still_to_come);
+	(void)_aliases.try_emplace(name, value, where);
 }
 
 void shell_state::reserve_variables(size_t more) { _vars.reserve(_vars.size() + more); }
-void shell_state::reserve_aliases(size_t more) { reserve_more(_aliases, more); }
+void shell_state::reserve_aliases(size_t more) { _aliases.reserve(_aliases.size() + more); }
 
 shell_state::origin shell_state::make_origin(std::string_view file, uint32_t line) {
 	if (file.empty())
@@ -314,8 +296,8 @@ shell_state::origin shell_state::variable_origin(std::string_view name) const {
 }
 
 shell_state::origin shell_state::alias_origin(std::string_view name) const {
-	const auto it = _aliases.find(name);
-	return it == _aliases.end() ? origin{} : it->second.where;
+	const alias_entry* const found = _aliases.find(name);
+	return found == nullptr ? origin{} : found->where;
 }
 
 shell_state::origin shell_state::option_origin(std::string_view name) const {
@@ -340,19 +322,19 @@ bool shell_state::set_option(std::string_view name, bool enable, origin where) {
 }
 
 bool shell_state::unset_alias(std::string_view name) {
-	const auto it = _aliases.find(name);
-	if (it == _aliases.end())
+	alias_entry* const found = _aliases.find(name);
+	if (found == nullptr)
 		return false;
-	_global_aliases -= it->second.global ? 1 : 0;
-	_aliases.erase(it);
+	_global_aliases -= found->global ? 1 : 0;
+	_aliases.erase(found);
 	return true;
 }
 
 void shell_state::set_alias_global(std::string_view name, bool global) noexcept {
-	const auto it = _aliases.find(name);
-	if (it == _aliases.end() || it->second.global == global)
+	alias_entry* const found = _aliases.find(name);
+	if (found == nullptr || found->global == global)
 		return;
-	it->second.global = global;
+	found->global = global;
 	if (global)
 		++_global_aliases;
 	else
@@ -360,25 +342,25 @@ void shell_state::set_alias_global(std::string_view name, bool global) noexcept 
 }
 
 bool shell_state::alias_is_global(std::string_view name) const noexcept {
-	const auto it = _aliases.find(name);
-	return it != _aliases.end() && it->second.global;
+	const alias_entry* const found = _aliases.find(name);
+	return found != nullptr && found->global;
 }
 
 bool shell_state::lookup_global_alias(std::string_view name, std::string_view& value) const {
 	if (_global_aliases == 0)
 		return false;
-	const auto it = _aliases.find(name);
-	if (it == _aliases.end() || !it->second.global)
+	const alias_entry* const found = _aliases.find(name);
+	if (found == nullptr || !found->global)
 		return false;
-	value = it->second.value;
+	value = found->value;
 	return true;
 }
 
 std::vector<shell_state::alias_row> shell_state::aliases() const {
 	std::vector<alias_row> rows;
 	rows.reserve(_aliases.size());
-	for (const auto& [name, entry] : _aliases)
-		rows.push_back({name, entry.value});
+	_aliases.for_each(
+		[&](std::string_view name, const alias_entry& entry) { rows.push_back({name, entry.value}); });
 	std::sort(rows.begin(), rows.end(),
 	          [](const alias_row& a, const alias_row& b) { return a.name < b.name; });
 	return rows;
@@ -387,17 +369,17 @@ std::vector<shell_state::alias_row> shell_state::aliases() const {
 std::vector<std::string_view> shell_state::function_names() const {
 	std::vector<std::string_view> names;
 	names.reserve(_functions.size());
-	for (const auto& [name, definition] : _functions)
-		names.push_back(name);
+	_functions.for_each(
+		[&](std::string_view name, const function_definition&) { names.push_back(name); });
 	std::sort(names.begin(), names.end());
 	return names;
 }
 
 bool shell_state::lookup_alias(std::string_view name, std::string_view& value) const {
-	const auto it = _aliases.find(name);
-	if (it == _aliases.end())
+	const alias_entry* const found = _aliases.find(name);
+	if (found == nullptr)
 		return false;
-	value = it->second.value;
+	value = found->value;
 	return true;
 }
 
@@ -406,28 +388,26 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
 	_hook_functions |= hook_bit(name);
 	function_definition fresh{syntax::owned_subtree::copy(t, body, lines_over(t.source()))};
 	fresh.sticky = sticky;
-	if (const auto it = _functions.find(name); it != _functions.end()) {
-		drop_function(it->second);
-		it->second = std::move(fresh);
-		return;
+	const auto [entry, made] = _functions.try_emplace(name, std::move(fresh));
+	if (!made) {
+		drop_function(*entry);
+		*entry = std::move(fresh);
 	}
-	_functions.emplace(std::string(name), std::move(fresh));
 }
 
 const shell_state::function_definition*
 shell_state::lookup_function(std::string_view name) const {
-	// Asked of every command name, and libc++ hashes the key before it looks
-	// at the bucket count: a script with no functions paid a hash per command.
+	// Asked of every command name: a script with no functions pays one test,
+	// not a hash (name_table::find also checks, after hashing).
 	if (_functions.empty())
 		return nullptr;
-	const auto it = _functions.find(name);
-	return it == _functions.end() ? nullptr : &it->second;
+	return _functions.find(name);
 }
 
 void shell_state::unset_function(std::string_view name) {
-	if (const auto it = _functions.find(name); it != _functions.end()) {
-		drop_function(it->second);
-		_functions.erase(it);
+	if (function_definition* const found = _functions.find(name)) {
+		drop_function(*found);
+		_functions.erase(found);
 		_hook_functions &= static_cast<std::uint8_t>(~hook_bit(name));
 	}
 }
@@ -507,8 +487,9 @@ void shell_state::drop_function(function_definition& old) noexcept {
 
 size_t shell_state::function_storage_bytes() const noexcept {
 	size_t total = 0;
-	for (const auto& [name, definition] : _functions)
+	_functions.for_each([&](std::string_view, const function_definition& definition) {
 		total += definition.owner->bytes();
+	});
 	return total;
 }
 
@@ -587,20 +568,20 @@ std::string_view shell_state::home_directory() const {
 bool shell_state::home_directory_of(std::string_view user, std::string_view& out) const {
 	if (user.empty())
 		return false;
-	if (const auto it = _user_homes.find(user); it != _user_homes.end()) {
-		if (it->second.empty())
+	if (const std::string* const cached = _user_homes.find(user)) {
+		if (cached->empty())
 			return false;
-		out = it->second;
+		out = *cached;
 		return true;
 	}
 	// getpwnam wants a NUL-terminated name, and a string_view is not one.
 	const std::string name{user};
 	const struct passwd* entry = ::getpwnam(name.c_str());
-	const auto [it, _] = _user_homes.emplace(
-		name, entry != nullptr && entry->pw_dir != nullptr ? entry->pw_dir : "");
-	if (it->second.empty())
+	const std::string& home = *_user_homes.try_emplace(
+		user, entry != nullptr && entry->pw_dir != nullptr ? entry->pw_dir : "").first;
+	if (home.empty())
 		return false;
-	out = it->second;
+	out = home;
 	return true;
 }
 
