@@ -74,6 +74,17 @@ public:
 	// Drops everything past `keep`. Safe only because elements are trivially
 	// destructible, which is a static assertion above. Used by parsers that
 	// accumulate children on a scratch stack and unwind it per node.
+	// Room for `count` more elements at the end, which the caller fills: the
+	// size grows by `count` now. One block for a batch of known size, where a
+	// push per element would grow through every power of two on the way.
+	[[nodiscard]] T* extend(size_t count) noexcept {
+		if (_size + count > _capacity)
+			reserve(_size + count > _capacity * 2 ? _size + count : _capacity * 2);
+		T* const at = _data + _size;
+		_size += count;
+		return at;
+	}
+
 	void truncate(size_t keep) noexcept {
 		if (keep < _size)
 			_size = keep;

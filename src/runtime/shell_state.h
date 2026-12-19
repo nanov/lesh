@@ -21,7 +21,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace lesh::runtime {
@@ -1604,15 +1603,22 @@ private:
 	// the call, so the answer is copied. Cached because a word can hold several
 	// (`PATH=~a/bin:~a/sbin`) and because a failed lookup is worth not repeating.
 	// `mutable`: this is a cache behind a const query, not state the shell has.
-	mutable std::unordered_map<std::string, std::string, lesh::transparent_string_hash,
-	                           std::equal_to<>> _user_homes;
-	std::unordered_map<std::string, alias_entry, lesh::transparent_string_hash, std::equal_to<>> _aliases;
+	//
+	// The three tables below are name_tables (#350 stage 4): an entry's address
+	// holds from its insert to its own erase, whatever else is inserted or
+	// erased. A home directory's view lives that long. An alias's value is
+	// reassigned in place by a redefinition, which may move its bytes; no tree
+	// views them, since the parser copies every body it substitutes
+	// (tree::own_region_text). A function's entry may be replaced or erased
+	// by the body it holds, so a call runs from its own reference to the body
+	// (tree_walking_executor::try_run_function).
+	mutable lesh::tl::name_table<std::string> _user_homes;
+	lesh::tl::name_table<alias_entry> _aliases;
 	// Interned origin file names (#276); an origin's `file` is an index + 1.
 	std::vector<std::string> _origin_files;
 	std::vector<std::string> _dir_stack;
 	std::array<origin, kOptionCount> _option_origins{};
-	std::unordered_map<std::string, function_definition, lesh::transparent_string_hash,
-	                   std::equal_to<>> _functions;
+	lesh::tl::name_table<function_definition> _functions;
 	// Lets go of a body the table held, forgetting its source if this was the last
 	// reference. See forget_source.
 	void drop_function(function_definition& old) noexcept;

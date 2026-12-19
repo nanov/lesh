@@ -1912,7 +1912,10 @@ int32_t set_variables(runtime::shell_state& state, batch& b, bool exported) {
 
 } // namespace
 
-TEST_F(AllocationTest, AWarmAliasTableFormOfNNewNamesCostsOneAllocationPerAlias) {
+// Since #350 stage 4 the alias table is slots in chunks of 64 as well: 64 new
+// names after 4 take one chunk, or two when the first is nearly full. Values
+// this short live in the string's own bytes.
+TEST_F(AllocationTest, AWarmAliasTableFormOfNNewNamesCostsAChunkNotANodePerAlias) {
 	runtime::shell_state state;
 	batch first{"warm", 4};
 	batch fresh{"a", 64};
@@ -1922,20 +1925,21 @@ TEST_F(AllocationTest, AWarmAliasTableFormOfNNewNamesCostsOneAllocationPerAlias)
 	int32_t failed = -1;
 	const size_t counted = mallocs_during([&] { failed = set_aliases(state, fresh); });
 	EXPECT_EQ(failed, 0);
-	EXPECT_EQ(counted, fresh.size()) << "an alias cost more than its one node, or the crossing allocated";
+	EXPECT_GE(counted, 1u);
+	EXPECT_LE(counted, 2u) << "an alias cost an allocation of its own, or the crossing allocated";
 	std::string_view value;
 	ASSERT_TRUE(state.lookup_alias("a63", value));
 	EXPECT_EQ(value, "v63");
 }
 
 TEST_F(AllocationTest, AColdTableFormIsSizedInOneStep) {
-	// From an empty alias table: one node per alias, plus ONE bucket array for
-	// the whole batch and one slot for the origin's file name - not a rehash per
-	// doubling, which 64 entries would otherwise take several of.
+	// From an empty alias table: ONE index for the whole batch, one chunk of
+	// slots and its list, and one slot for the origin's file name - not a rehash
+	// per doubling, which 64 entries would otherwise take several of.
 	runtime::shell_state state;
 	batch fresh{"a", 64};
 	const size_t counted = mallocs_during([&] { (void)set_aliases(state, fresh); });
-	EXPECT_LE(counted, fresh.size() + 2);
+	EXPECT_LE(counted, 5u);
 }
 
 // Since #350 the variable table is slots in chunks of 64, not a node per name:

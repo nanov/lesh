@@ -16,11 +16,13 @@
 #include "runtime/builtins.h"
 
 #include "runtime/command_hash.h"
+#include "leshtl/inline_vector.h"
 #include "runtime/diagnostic.h"
 #include "substrate/args.h"
 #include "substrate/numeric.h"
 #include "syntax/parser.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdarg>
 #include <climits>
@@ -476,16 +478,16 @@ void say(const type_opts& o, std::string_view name, const char* word, const char
 	std::printf("%.*s %s\n", static_cast<int>(name.size()), name.data(), line);
 }
 
-void say_file(const type_opts& o, std::string_view name, const std::string& path, bool hashed) {
+void say_file(const type_opts& o, std::string_view name, const char* path, bool hashed) {
 	if (o.path || o.force_path)
-		std::printf("%s\n", path.c_str());
+		std::printf("%s\n", path);
 	else if (o.kind)
 		std::printf("file\n");
 	else if (hashed)
 		std::printf("%.*s is hashed (%s)\n", static_cast<int>(name.size()), name.data(),
-		            path.c_str());
+		            path);
 	else
-		std::printf("%.*s is %s\n", static_cast<int>(name.size()), name.data(), path.c_str());
+		std::printf("%.*s is %s\n", static_cast<int>(name.size()), name.data(), path);
 }
 
 } // namespace
@@ -551,20 +553,23 @@ builtin_result type(shell_state& state, char** argv) {
 				const std::string given{name};
 				if (is_executable_file(given.c_str())) {
 					found = true;
-					say_file(o, name, given, false);
+					say_file(o, name, given.c_str(), false);
 				}
 			} else if (const std::string_view path = state.search_path(); o.all) {
-				for_each_on_path(name, path, [&](const std::string& match) {
+				for_each_on_path(name, path, [&](const char* match) {
 					found = true;
 					say_file(o, name, match, false);
 					return true;
 				});
-			} else if (const std::string* hashed = state.commands().find(name, path)) {
+			} else if (const char* hashed = state.commands().find(name, path)) {
 				found = true;
-				say_file(o, name, *hashed, true);
-			} else if (std::string match; find_on_path(name, path, match)) {
-				found = true;
-				say_file(o, name, match, false);
+				say_file(o, name, hashed, true);
+			} else {
+				for_each_on_path(name, path, [&](const char* match) {
+					found = true;
+					say_file(o, name, match, false);
+					return false;
+				});
 			}
 		}
 		if (!found) {
@@ -602,10 +607,10 @@ constexpr auto kHash = args::spec<hash_opts>(
 	args::option{'t', args::field<&hash_opts::show>}
 		.help("write the remembered location of each NAME"));
 
-void print_reusable(std::string_view name, const std::string& path) {
+void print_reusable(std::string_view name, const char* path) {
 	// bash writes `builtin hash -p`; lesh has no `builtin` builtin, and the
 	// point of `-l` is a line this shell reads back.
-	std::printf("hash -p %s %.*s\n", path.c_str(), static_cast<int>(name.size()), name.data());
+	std::printf("hash -p %s %.*s\n", path, static_cast<int>(name.size()), name.data());
 }
 
 builtin_result operational(int status) {
@@ -654,8 +659,18 @@ builtin_result hash(shell_state& state, char** argv) {
 		}
 		if (o.reset)
 			return {0};
-		std::vector<std::pair<std::string_view, const command_hash::entry*>> rows;
-		table.sorted(path, rows);
+		// Sorted by name; the table's own order is the order names were
+		// remembered.
+		struct row {
+			std::string_view name;
+			const command_hash::entry* one;
+		};
+		tl::inline_vector<row, 32> rows;
+		table.for_each(path, [&](std::string_view name, const command_hash::entry& one) {
+			rows.push_back({name, &one});
+		});
+		std::sort(rows.begin(), rows.end(),
+		          [](const row& a, const row& b) { return a.name < b.name; });
 		if (rows.empty()) {
 			std::printf("hash: hash table empty\n");
 			return {0};
@@ -664,7 +679,7 @@ builtin_result hash(shell_state& state, char** argv) {
 			std::printf("hits\tcommand\n");
 		for (const auto& [name, one] : rows) {
 			if (o.reusable)
-				print_reusable(name, one->path);
+				print_reusable(name, one->path.c_str());
 			else
 				std::printf("%4u\t%s\n", static_cast<unsigned>(one->hits), one->path.c_str());
 		}
@@ -683,16 +698,16 @@ builtin_result hash(shell_state& state, char** argv) {
 				status = 1;
 			}
 		} else if (o.show) {
-			const std::string* where = table.find(name, path);
+			const char* const where = table.find(name, path);
 			if (where == nullptr) {
 				report_after_output("hash: %s: not found", *at);
 				status = 1;
 			} else if (o.reusable) {
-				print_reusable(name, *where);
+				print_reusable(name, where);
 			} else if (several) {
-				std::printf("%s\t%s\n", *at, where->c_str());
+				std::printf("%s\t%s\n", *at, where);
 			} else {
-				std::printf("%s\n", where->c_str());
+				std::printf("%s\n", where);
 			}
 		} else if (name.find('/') != std::string_view::npos || state.has_function(name) ||
 		           classify_builtin(state, name) != builtin_kind::none) {

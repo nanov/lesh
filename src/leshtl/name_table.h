@@ -89,11 +89,15 @@ public:
 	[[nodiscard]] bool empty() const noexcept { return _live == 0; }
 
 	// The value under `name`, or null.
+	// An empty table answers before hashing: the alias and function tables are
+	// asked about every command word and are empty in most scripts.
 	[[nodiscard]] T* find(std::string_view name) noexcept {
+		if (_live == 0)
+			return nullptr;
 		return find_hashed(name, fold(hash_bytes(name)));
 	}
 	[[nodiscard]] const T* find(std::string_view name) const noexcept {
-		return const_cast<name_table*>(this)->find_hashed(name, fold(hash_bytes(name)));
+		return const_cast<name_table*>(this)->find(name);
 	}
 
 	// The value under `name`, built from `args` when there was none. `.second`

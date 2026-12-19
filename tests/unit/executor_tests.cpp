@@ -2660,3 +2660,47 @@ TEST_F(ExecutorTest, TheShellsOwnInputRewindsBetweenCommandsAndKeepsWhatTheyLeft
 	const std::string out{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
 	EXPECT_EQ(out, "f:kept\n");
 }
+
+// --- #350 stage 4: what the name tables promise a running command ----------
+//
+// Functions, aliases and the command hash moved onto tl::name_table. These are
+// the lifetime contracts each table keeps, one test apiece, so a later change
+// of container cannot drop one silently.
+
+TEST_F(ExecutorTest, ALoopKeepsTheAliasBodiesItWasParsedWith) {
+	// Aliases are substituted when the loop is PARSED, so every pass runs the
+	// body `a` had then. The tree's tokens used to view the alias table's own
+	// bytes, and the loop rewrote them under itself: the redefinition moved a
+	// short body out of its string, the second pass read the pointer that
+	// replaced it (`<garbage>: not found`), and the unalias freed it.
+	state.set_alias("a", "echo short");
+	const std::string path = scratch.file("alias_capture.txt");
+	const std::string source = "{ for i in 1 2 3; do a; "
+	                           "alias a='echo a body long enough that it cannot stay inline'; "
+	                           "[ $i = 2 ] && unalias a; done; } > " + path;
+	tree_walking_executor ex{pool, state};
+	const auto parsed = parse(pool, source, &state);
+	(void)ex.run(parsed);
+	std::ifstream in{path};
+	const std::string out{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+	EXPECT_EQ(out, "short\nshort\nshort\n");
+}
+
+TEST_F(ExecutorTest, AFunctionThatUnsetsItselfFinishesItsBody) {
+	// The call holds a reference to the body, not to the table's entry: `unset
+	// -f` erases the entry and the body runs on to its end.
+	EXPECT_EQ(capture("f() { echo one; unset -f f; echo two; }; f; f 2>/dev/null; echo $?"),
+	          "one\ntwo\n127\n");
+}
+
+TEST_F(ExecutorTest, AFunctionThatRedefinesItselfFinishesTheOldBody) {
+	EXPECT_EQ(capture("f() { f() { echo new; }; echo old; }; f; f"), "old\nnew\n");
+}
+
+TEST_F(ExecutorTest, AFunctionBodySurvivesTheTableGrowingUnderIt) {
+	// Two hundred definitions while f runs: the index rehashes and new chunks of
+	// slots are taken, and neither moves f's entry or the body the call holds.
+	EXPECT_EQ(capture("f() { i=0; while [ $i -lt 200 ]; do eval \"g$i() { echo g$i; }\"; "
+	                  "i=$((i+1)); done; echo still-f; }; f; g0; g199; f >/dev/null; echo done"),
+	          "still-f\ng0\ng199\ndone\n");
+}

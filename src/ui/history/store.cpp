@@ -1,6 +1,7 @@
 #include "ui/history/store.h"
 
 #include "ui/history/locking.h"
+#include "leshtl/hash.h"
 
 #include <algorithm>
 #include <atomic>
@@ -158,17 +159,6 @@ std::uint64_t g_now_override = 0;
 // `history::scratch_growths` for why this exists.
 std::atomic<std::size_t> g_scratch_growths{0};
 
-[[nodiscard]] std::uint64_t hash_bytes(std::string_view bytes) noexcept {
-	// FNV-1a, 64-bit. Command lines are short and this is a dedup key, not a
-	// checksum: what it has to be is cheap and allocation-free.
-	std::uint64_t hash = 0xCBF29CE484222325ull;
-	for (const char byte : bytes) {
-		hash ^= static_cast<unsigned char>(byte);
-		hash *= 0x100000001B3ull;
-	}
-	return hash;
-}
-
 // The command lines a walk has already yielded.
 //
 // GENERATION-STAMPED, WHICH IS THE WHOLE TRICK. Clearing a hash table between
@@ -194,7 +184,9 @@ public:
 		if (_slots.empty() || (_live + 1) * 2 > _slots.size())
 			grow();
 
-		const std::uint64_t hash = hash_bytes(cmd);
+		// tl::hash_bytes, not the FNV-1a byte loop this was (#350 stage 4): a
+		// dedup key compared in full on a match, so what it has to be is cheap.
+		const std::uint64_t hash = tl::hash_bytes(cmd);
 		const std::size_t mask = _slots.size() - 1;
 		std::size_t at = static_cast<std::size_t>(hash) & mask;
 		while (true) {
