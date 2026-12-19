@@ -857,9 +857,20 @@ int api_keyboard_protocol(lua_State* L) {
 	binding_host* const host = bindings_of(L).host();
 	if (host != nullptr && host->kitty_keyboard())
 		lua_pushliteral(L, "kitty");
+	else if (host != nullptr && !host->keyboard_answered())
+		lua_pushliteral(L, "unknown");   // #281: not answered yet
 	else
 		lua_pushliteral(L, "legacy");
 	return 1;
+}
+
+// `lesh.api.keyboard_defer(text)` (#281): a warning that waits for the
+// terminal's answer, printed then only if the answer is legacy.
+int api_keyboard_defer(lua_State* L) {
+	size_t length = 0;
+	const char* const text = luaL_checklstring(L, 1, &length);
+	bindings_of(L).defer_keyboard_warning(std::string_view{text, length});
+	return 0;
 }
 
 } // namespace
@@ -1617,6 +1628,7 @@ constexpr luaL_Reg kVerbs[] = {
 	{"hook_list", api_hook_list},
 	{"style_check", api_style_check},
 	{"keyboard_protocol", api_keyboard_protocol},
+	{"keyboard_defer", api_keyboard_defer},
 	{"run", api_run},
 	{"timer_start", api_timer_start},
 	{"timer_stop", api_timer_stop},

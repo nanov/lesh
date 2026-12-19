@@ -5113,6 +5113,30 @@ TEST(UiPty, ALegacyTerminalIsAskedOnceAndNeverPushed) {
 	EXPECT_EQ(shell.count_of(kKittyPop), 0u) << shell.seen();
 }
 
+// #281: init.lua runs before the first prompt asks, so a Ctrl+Shift+letter
+// binding it makes waits for the answer - a warning on a legacy one, nothing on
+// kitty, and nothing before either.
+TEST(UiPty, ACtrlShiftBindingWarnsOnlyWhenTheAnswerIsLegacy) {
+	constexpr std::string_view kWarning = "needs the kitty keyboard protocol";
+	for (const bool kitty : {false, true}) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua",
+		                  "local K = lesh.keys\n"
+		                  "lesh.keymap.set('emacs', K(K.ctrl, K.shift, K.x), 'kill_line')\n");
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(shell.wait_for(kKittyQuery));
+		ASSERT_TRUE(shell.wait_for(kPrompt));
+		EXPECT_EQ(shell.count_of(kWarning), 0u) << "warned before the answer: " << shell.seen();
+		shell.type(kitty ? kKittyAnswers : kLegacyAnswer);
+		shell.type("echo answered$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("answered2")) << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+		EXPECT_EQ(shell.count_of(kWarning), kitty ? 0u : 1u)
+			<< (kitty ? "kitty" : "legacy") << ": " << shell.seen();
+	}
+}
+
 TEST(UiPty, DyingOnTheAssertPathPopsTheKittyFlags) {
 	// #98 decision 5's restore, with the protocol pushed: the async-signal-safe
 	// path writes the pop too, or the user's terminal keeps sending CSI u to
