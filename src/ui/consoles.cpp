@@ -63,7 +63,7 @@ void leshper_binding_console::action_names(std::vector<std::string>& into) const
 	into.clear();
 	into.reserve(_context->actions().actions.size());
 	for (const auto& one : _context->actions().actions)
-		into.push_back(one.first);
+		into.emplace_back(one.first);
 }
 
 runtime::binding_console::outcome
@@ -96,8 +96,8 @@ runtime::binding_console::outcome leshper_binding_console::lookup_key(
 	std::string encoded;
 	if (!leshper::parse_key_notation(notation, encoded))
 		return outcome::bad_notation;
-	const std::string* bound = map->action_for(encoded);
-	action_out = bound != nullptr ? *bound : std::string{};
+	const auto* bound = map->action_for(encoded);
+	action_out.assign(bound != nullptr ? bound->view() : std::string_view{});
 	return outcome::ok;
 }
 

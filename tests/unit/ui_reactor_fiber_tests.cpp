@@ -787,7 +787,7 @@ std::string without_escapes(std::string_view wire) {
 
 std::string shown_on(const event_loop& loop) {
 	const overlay_decoration* const shown = visible_overlay(loop.editor());
-	return shown == nullptr ? std::string{} : shown->text;
+	return shown == nullptr ? std::string{} : std::string{shown->text};
 }
 
 } // namespace

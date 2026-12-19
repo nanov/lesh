@@ -34,14 +34,14 @@
 #include "leshper/host.h"
 #include "leshper/state.h"
 #include "leshper/theme.h"
+#include "leshtl/ordered_name_table.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <map>
-#include <string>
 #include <string_view>
-#include <vector>
 
 namespace lesh::leshper {
 
@@ -117,6 +117,10 @@ struct lesh_registry {
 	struct action_entry {
 		lesh_action_fn fn = nullptr;
 		void* userdata = nullptr;
+		// The name it is filed under, again, NUL-terminated: what an invocation
+		// hands the action as `action_name`. The table's own copy of a name is
+		// bytes with no terminator.
+		lesh::tl::small_string<> name;
 	};
 
 	struct reactor_entry {
@@ -129,10 +133,11 @@ struct lesh_registry {
 		std::uint64_t priority = 0;
 	};
 
-	// std::less<> so a std::string_view looks up without building a std::string:
-	// dispatch happens once per keystroke and has no business allocating.
-	std::map<std::string, action_entry, std::less<>> actions;
-	std::map<std::string, reactor_entry, std::less<>> reactors;
+	// Looked up by `std::string_view` and listed in name order (#350 stage 6b:
+	// they were `std::map`s with `std::less<>`). Dispatch happens once per
+	// keystroke and has no business allocating; a lookup hashes the name.
+	lesh::tl::ordered_name_table<action_entry> actions;
+	lesh::tl::ordered_name_table<reactor_entry> reactors;
 
 	// Bumped whenever `reactors` changes shape or content.
 	//
@@ -159,7 +164,7 @@ struct lesh_registry {
 	// an id the caller has lost track of may now be somebody else's - and an
 	// answer no side of the boundary can give is a promise that cannot be kept.
 	// No interval, no action name, no clock.
-	std::vector<std::uint64_t> armed_timers;
+	lesh::tl::vector<std::uint64_t> armed_timers;
 	std::uint64_t next_timer_id = 0;
 
 	// The action names those timers name, interned (#168).
@@ -178,7 +183,7 @@ struct lesh_registry {
 	// The name is still resolved at DISPATCH and not here: a timer armed before
 	// its action is registered is legal, and re-registering the action replaces
 	// what the timer runs. Interning fixes the allocation without touching that.
-	std::vector<std::string> timer_actions;
+	lesh::tl::vector<lesh::tl::small_string<>> timer_actions;
 
 	// Effects an ABI verb produced with no action dispatch to hang them on
 	// (#168), drained by the host on its next turn.
@@ -199,11 +204,11 @@ struct lesh_registry {
 
 	// Interned style names. Index 0 is LESH_STYLE_NONE and is never a name.
 	// An empty name past index 0 is a literal pen (#310), kept below.
-	std::vector<std::string> styles{std::string{}};
+	lesh::tl::vector<lesh::tl::small_string<>> styles{lesh::tl::small_string<>{}};
 
 	// The pens `lesh_style_intern_pen` minted ids for, in id order, at most
 	// `kMaxLiteralPens` of them (theme.h).
-	std::vector<lesh::leshper::literal_pen> literal_pens;
+	lesh::tl::vector<lesh::leshper::literal_pen> literal_pens;
 
 	// Bumped per action call so a stashed handle can be told from a live one.
 	std::uint64_t calls = 0;
@@ -254,10 +259,10 @@ struct lesh_registry {
 	// one. Interned on first ask and never removed, so an id stays the same name
 	// for the registry's life - and a name, not an entry: re-registering an action
 	// re-points every binding to it, the late binding a keymap always had.
-	std::vector<std::string> action_ids;
-	std::vector<std::string> keymap_ids;
+	lesh::tl::vector<lesh::tl::small_string<>> action_ids;
+	lesh::tl::vector<lesh::tl::small_string<>> keymap_ids;
 	// `lesh_keymap_bind`'s scratch for one entry's encoded keys, reused.
-	std::string key_scratch;
+	lesh::tl::small_string<> key_scratch;
 };
 
 // The editor, for the duration of one action call.
@@ -272,7 +277,7 @@ struct lesh_editor {
 	// Staging. `staged` starts as a copy of the buffer and the action edits it;
 	// the loop diffs it against the real buffer at commit and applies the one
 	// replacement that explains the difference.
-	std::string staged;
+	lesh::tl::small_string<> staged;
 	std::size_t staged_cursor = 0;
 	bool buffer_written = false;
 	bool cursor_written = false;
@@ -289,7 +294,7 @@ struct lesh_editor {
 
 	// Input pushed with lesh_push_input, delivered at commit so it drains
 	// through the keymap after the action's edits have landed.
-	std::string pushed_input;
+	lesh::tl::small_string<> pushed_input;
 
 	// WHAT THE LOOP HAS APPLIED IS REACHED THROUGH `target` (#144). There was a
 	// borrowed `applied` pointer here, re-pointed on every `invoke` at a vector
@@ -343,7 +348,7 @@ struct lesh_editor {
 	// The function `lesh_run_shell_function` named, meaningful only while
 	// `outcome` is `run_shell_function` (#186). A member so its capacity is kept
 	// across dispatches.
-	std::string shell_function;
+	lesh::tl::small_string<> shell_function;
 
 	// Validity, debug-asserted. Zero between calls, so the common bug - an
 	// action stashing the handle and using it later - fires an assertion instead
@@ -363,7 +368,7 @@ struct lesh_editor {
 // The request token: one snapshot, one generation, and the only mint for
 // results.
 struct lesh_request {
-	std::string buffer;
+	lesh::tl::small_string<> buffer;
 	std::size_t cursor = 0;
 	std::size_t selection_start = 0;
 	std::size_t selection_end = 0;
@@ -430,9 +435,9 @@ struct lesh_request {
 
 	// The batch under construction. Emit-only from C's side - abi.h has no
 	// function that reads any of this back.
-	std::vector<lesh::leshper::decoration_span>* spans = nullptr;
-	std::vector<lesh::leshper::virtual_text>* texts = nullptr;
-	std::vector<lesh::leshper::proposal>* proposals = nullptr;
+	lesh::tl::vector<lesh::leshper::decoration_span>* spans = nullptr;
+	lesh::tl::vector<lesh::leshper::virtual_text>* texts = nullptr;
+	lesh::tl::vector<lesh::leshper::proposal>* proposals = nullptr;
 	lesh::leshper::overlay_decoration* overlay = nullptr;  // #270
 
 	std::uint64_t call_token = 0;
@@ -469,7 +474,7 @@ enum class loop_outcome : std::uint8_t {
 // the registry's own key across rather than a second copy that could disagree
 // with it - or allocate, on a path that runs once per keystroke.
 struct invocation {
-	std::string keys;
+	lesh::tl::small_string<> keys;
 	// The last key as an abi.h key code (#259); 0 when no key dispatched.
 	std::uint32_t key = 0;
 	std::int64_t numeric_argument = 0;
@@ -505,13 +510,13 @@ static_assert(LESH_OVERLAY_MAX_ROWS == overlay_max_rows,
 // travels with the batch: replacing a reactor replaces its decorations, and no
 // second namespacing mechanism is needed.
 struct reactor_batch {
-	std::string reactor;
+	lesh::tl::small_string<> reactor;
 	generation computed_against;
 	std::uint32_t event_kind = 0;
 	std::int32_t status = LESH_OK;
-	std::vector<decoration_span> spans;
-	std::vector<virtual_text> texts;
-	std::vector<proposal> proposals;
+	lesh::tl::vector<decoration_span> spans;
+	lesh::tl::vector<virtual_text> texts;
+	lesh::tl::vector<proposal> proposals;
 	// The batch's overlay (#270): empty text is none. One, not a list - see
 	// `lesh_emit_overlay`.
 	overlay_decoration overlay;
@@ -599,7 +604,7 @@ public:
 	//
 	// Synchronous, on this thread, which is the fake part. The token each
 	// reactor receives is the real one, generation-bound and emit-only.
-	[[nodiscard]] std::vector<reactor_batch> react(const state& target, std::uint32_t kinds);
+	[[nodiscard]] lesh::tl::vector<reactor_batch> react(const state& target, std::uint32_t kinds);
 
 	// APPLYING IS NOT A MEMBER any more, and neither is the store it wrote to:
 	// `apply_batch` above is the one applier and `state::proposals` is where the

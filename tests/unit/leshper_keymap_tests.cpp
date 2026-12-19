@@ -6,6 +6,8 @@
 #include "leshper/registry.h"
 #include "leshper/state.h"
 
+#include "leshtl_print.h"
+
 #include <gtest/gtest.h>
 
 #include <chrono>
@@ -310,7 +312,7 @@ TEST(LeshperKeymapRegistry, TheEmacsDefaultsAreTheHardcodedTableMovedIn) {
 		{"<Esc>", "dismiss_overlay"},
 	};
 	for (const auto& [written, action] : expected) {
-		const std::string* bound = emacs->action_for(keys(written));
+		const auto* bound = emacs->action_for(keys(written));
 		ASSERT_NE(bound, nullptr) << written;
 		EXPECT_EQ(*bound, action) << written;
 	}
@@ -331,8 +333,8 @@ TEST(LeshperKeymapRegistry, TheAcceptTableIsTheSameSixInEmacsAndViInsert) {
 	ASSERT_NE(insert, nullptr);
 
 	for (const char* written : {"<Right>", "<C-f>", "<End>", "<C-e>", "<A-f>", "<A-Right>"}) {
-		const std::string* in_emacs = emacs->action_for(keys(written));
-		const std::string* in_insert = insert->action_for(keys(written));
+		const auto* in_emacs = emacs->action_for(keys(written));
+		const auto* in_insert = insert->action_for(keys(written));
 		ASSERT_NE(in_emacs, nullptr) << written;
 		ASSERT_NE(in_insert, nullptr) << written;
 		EXPECT_EQ(*in_emacs, *in_insert) << written << " differs between the two modes";

@@ -58,7 +58,7 @@ state vi_state(std::string_view text, std::size_t at = 0) {
 
 std::string killed(const state& s) {
 	const auto* entry = s.kills.get(kill_store::unnamed);
-	return entry == nullptr ? std::string{"<nothing>"} : entry->text;
+	return entry == nullptr ? std::string{"<nothing>"} : std::string{entry->text};
 }
 
 bool kill_is_linewise(const state& s) {

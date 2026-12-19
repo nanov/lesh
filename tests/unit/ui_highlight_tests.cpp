@@ -7,6 +7,8 @@
 #include "leshper/theme.h"
 #include "ui/shell_knowledge.h"
 
+#include "leshtl_print.h"
+
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -62,7 +64,7 @@ struct highlight_fixture {
 		s.buffer.replace(s.buffer.begin_position(), s.buffer.begin_position(),
 		                 std::string(line));
 		s.gen.bump();
-		std::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+		lesh::tl::vector<reactor_batch> batches = loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 		EXPECT_EQ(batches.size(), 1u);
 		if (batches.empty())
 			return reactor_batch{};
@@ -444,7 +446,7 @@ TEST(UiHighlight, ThePollIsCheckedAndTheReactorGivesUpCooperatively) {
 	s.buffer.replace(s.buffer.begin_position(), s.buffer.begin_position(),
 	                 std::string("echo one; echo two; echo three"));
 	s.gen.bump();
-	const std::vector<reactor_batch> batches =
+	const lesh::tl::vector<reactor_batch> batches =
 		fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(batches.size(), 2u);
 	const reactor_batch* highlighter_batch = nullptr;
@@ -464,7 +466,7 @@ TEST(UiHighlight, AStaleHighlightHasNowhereToBeApplied) {
 	s.buffer.replace(s.buffer.begin_position(), s.buffer.begin_position(),
 	                 std::string("echo hi"));
 	s.gen.bump();
-	std::vector<reactor_batch> batches = fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	lesh::tl::vector<reactor_batch> batches = fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(batches.size(), 1u);
 
 	s.buffer.replace(s.buffer.end_position(), s.buffer.end_position(), std::string("!"));
@@ -496,13 +498,13 @@ TEST(UiHighlight, TheComputePathTakesNothingFromTheHeap) {
 	s.gen.bump();
 
 	// Warm once: the first parse is where a lazily-grown arena_array would grow.
-	std::vector<reactor_batch> warm = fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
+	lesh::tl::vector<reactor_batch> warm = fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	ASSERT_EQ(warm.size(), 1u);
 	EXPECT_FALSE(warm[0].spans.empty());
 
 	auto& counters = lesh::tl::metrics::allocations();
 	const std::size_t heap_before = counters.heap_allocations;
-	const std::vector<reactor_batch> again =
+	const lesh::tl::vector<reactor_batch> again =
 		fixture.loop.react(s, LESH_EVENT_BUFFER_CHANGED);
 	EXPECT_EQ(counters.heap_allocations, heap_before);
 	EXPECT_EQ(again.size(), 1u);

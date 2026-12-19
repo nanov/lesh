@@ -148,7 +148,7 @@ pager_grid grid_of(const state& s) {
 
 std::string selected_text(const state& s) {
 	const pager_candidate* one = pager_selected(s.pager);
-	return one == nullptr ? std::string{"<none>"} : one->text;
+	return one == nullptr ? std::string{"<none>"} : std::string{one->text};
 }
 
 } // namespace

@@ -37,10 +37,10 @@
 #include "leshper/surface.h"
 #include "substrate/file_palette.h"
 #include "substrate/grapheme.h"
+#include "leshtl/small_string.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <string_view>
 
 namespace lesh::leshper {
@@ -98,7 +98,7 @@ namespace lesh::leshper {
 
 // The bytes an accepted candidate replaces its span with: the text, then the
 // kind's trailer. Appended to `into`, which is cleared first.
-void pager_insertion(const pager_candidate& one, std::string& into);
+void pager_insertion(const pager_candidate& one, tl::small_string<>& into);
 
 // ---------------------------------------------------------------------------
 // The grid.
@@ -253,7 +253,7 @@ void pager_reveal(pager_state& pager, const pager_grid& grid);
 // Cluster-wise rather than byte-wise because a byte-wise prefix of two names
 // that agree for two bytes of a three-byte character would insert half of it -
 // F-3's invariant, applied to the one place in the pager that cuts text.
-[[nodiscard]] std::string pager_common_prefix(const pager_state& pager);
+[[nodiscard]] tl::small_string<> pager_common_prefix(const pager_state& pager);
 
 // What a filled pager should do (F-30, and the only decision this ticket makes
 // on a client's behalf).
@@ -273,7 +273,7 @@ struct pager_decision {
 	enum class kind : std::uint8_t { nothing, insert, open };
 
 	kind what = kind::nothing;
-	std::string text;   // set for `insert`, empty otherwise
+	tl::small_string<> text;   // set for `insert`, empty otherwise
 };
 
 [[nodiscard]] pager_decision decide_pager(const pager_state& pager, std::string_view typed);

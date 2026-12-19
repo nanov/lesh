@@ -15,11 +15,11 @@
 #include "leshper/host.h"
 #include "leshper/registry.h"
 #include "leshper/state.h"
+#include "leshtl/small_string.h"
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <string_view>
 
 namespace lesh::ui {
@@ -34,7 +34,7 @@ namespace lesh::ui {
 // ---------------------------------------------------------------------------
 
 struct request_snapshot {
-	std::string buffer;
+	tl::small_string<> buffer;
 	std::size_t cursor = 0;
 	std::size_t selection_start = 0;
 	std::size_t selection_end = 0;

@@ -675,11 +675,11 @@ void bench_lua_mode(bool engine) {
 		};
 		for (const auto& row : rows) {
 			const auto found = reg.reactors.find(row.reactor);
-			if (found == reg.reactors.end())
+			if (found == nullptr)
 				continue;
 			const auto once = [&] {
 				ui::take_snapshot(snapshot, s, LESH_EVENT_BUFFER_CHANGED);
-				ui::run_reactor_here(row.reactor, found->second.fn, found->second.userdata, snapshot,
+				ui::run_reactor_here(row.reactor, found->fn, found->userdata, snapshot,
 				                     superseded, batch);
 			};
 			double best = 1e18;

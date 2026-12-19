@@ -20,11 +20,11 @@
 
 #include "leshper/abi.h"
 #include "substrate/numeric.h"
+#include "leshtl/small_string.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <string>
 
 // The vi mode's own memory. See vi.h for why it is registration-time context
 // and not editor state.
@@ -40,7 +40,7 @@ struct lesh::leshper::vi_context {
 
 	std::uint8_t last_find = find_none;
 	std::uint8_t arming = find_none;   // which of the four is waiting for its target
-	std::string target;                // the bytes `;` looks for
+	tl::small_string<> target;                // the bytes `;` looks for
 
 	// The object that just ran telling the operator its span was a whole line.
 	// Shape lives in the mode (spec §6.3), and this is the mode holding it for
@@ -50,8 +50,8 @@ struct lesh::leshper::vi_context {
 	// Scratch, grown once and reused. A kill is an EDIT and may allocate; what
 	// must not allocate is the keystroke that did not edit, and none of the
 	// motions below touch these.
-	std::string scratch;
-	std::string line;
+	tl::small_string<> scratch;
+	tl::small_string<> line;
 };
 
 namespace {
@@ -203,19 +203,19 @@ std::int32_t perform_find(lesh_editor* editor, vi_context& self, std::uint8_t ki
 			// or `;` after `tx` would never move.
 			std::size_t from = relative + 1;
 			if (till && i == 0 && from < self.line.size()
-			    && self.line.compare(from, self.target.size(), self.target) == 0)
+			    && self.line.substr(from, self.target.size()) == self.target)
 				++from;
 			const std::size_t found = from > self.line.size()
-				? std::string::npos
+				? std::string_view::npos
 				: self.line.find(self.target, from);
-			if (found == std::string::npos)
+			if (found == std::string_view::npos)
 				return LESH_OK;   // not there: vi does nothing, and that is not an error
 			relative = found;
 		} else {
 			if (relative == 0)
 				return LESH_OK;
 			const std::size_t found = self.line.rfind(self.target, relative - 1);
-			if (found == std::string::npos)
+			if (found == std::string_view::npos)
 				return LESH_OK;
 			relative = found;
 		}
@@ -816,7 +816,7 @@ std::int32_t put(lesh_editor* editor, const lesh_invocation* how, void* u, bool 
 		// register's trailing newline is dropped rather than doubled.
 		if (self.scratch.back() == '\n')
 			self.scratch.pop_back();
-		self.scratch.insert(self.scratch.begin(), '\n');
+		self.scratch.insert(0, "\n");
 		lesh_buffer_replace(editor, line_finish, line_finish, self.scratch.data(),
 		                    self.scratch.size());
 		return lesh_cursor_set(editor, line_finish + 1);

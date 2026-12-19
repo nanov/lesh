@@ -1,6 +1,7 @@
 #include "leshper/blit.h"
 
 #include "substrate/assert.h"
+#include "leshtl/small_string.h"
 
 #include <algorithm>
 #include <cstring>
@@ -10,7 +11,7 @@ namespace lesh::leshper {
 
 namespace {
 
-void append_uint(std::string& out, unsigned value) {
+void append_uint(tl::small_string<>& out, unsigned value) {
 	char digits[8];
 	int written = 0;
 	do {
@@ -57,7 +58,7 @@ public:
 	// `established` is the deepest row the terminal is KNOWN to be showing of
 	// this frame (#231) - rows `0..established` exist on screen; anything below
 	// them does not, yet. The distinction decides which byte moves down.
-	emitter(std::string& out, const cluster_pool& pool, terminal_capabilities caps,
+	emitter(tl::small_string<>& out, const cluster_pool& pool, terminal_capabilities caps,
 	        cursor_placement start, std::uint16_t columns,
 	        std::uint16_t established) noexcept
 	    : _out(out), _pool(pool), _caps(caps), _row(start.row), _column(start.column),
@@ -239,18 +240,18 @@ private:
 		return out;
 	}
 
-	void add_param(std::string& params, std::string_view text) const {
+	void add_param(tl::small_string<>& params, std::string_view text) const {
 		if (!params.empty())
 			params.push_back(';');
 		params.append(text);
 	}
-	void add_param(std::string& params, unsigned value) const {
+	void add_param(tl::small_string<>& params, unsigned value) const {
 		if (!params.empty())
 			params.push_back(';');
 		append_uint(params, value);
 	}
 
-	void add_color(std::string& params, bool foreground, color which) const {
+	void add_color(tl::small_string<>& params, bool foreground, color which) const {
 		const unsigned base = foreground ? 30u : 40u;
 		switch (which.kind) {
 			case color_kind::terminal_default:
@@ -294,7 +295,7 @@ private:
 				return;
 		}
 
-		std::string params;
+		tl::small_string<> params;
 		const attribute added = want.attrs & ~_pen.attrs;
 		if (has(added, attribute::bold))
 			add_param(params, 1u);
@@ -322,7 +323,7 @@ private:
 		_pen = want;
 	}
 
-	std::string& _out;
+	tl::small_string<>& _out;
 	const cluster_pool& _pool;
 	terminal_capabilities _caps;
 	std::uint16_t _row = 0;
@@ -403,7 +404,7 @@ std::uint8_t quantize_to_256(std::uint8_t r, std::uint8_t g, std::uint8_t b) noe
 
 void blitter::emit(const surface* previous, const cursor_placement* from,
                    std::uint16_t frame_rows, const surface& desired,
-                   std::string& out) const {
+                   tl::small_string<>& out) const {
 	// A size change is a repaint. fish computes a whole new layout on resize
 	// rather than diffing across one, and for the same reason: the two grids
 	// stop being comparable cell by cell, and answering what a row means at a
@@ -573,33 +574,33 @@ void blitter::emit(const surface* previous, const cursor_placement* from,
 }
 
 void blitter::update_into(const surface& previous, const surface& desired,
-                          std::string& out) const {
+                          tl::small_string<>& out) const {
 	emit(&previous, nullptr, desired.rows(), desired, out);
 }
 
-std::string blitter::update(const surface& previous, const surface& desired) const {
-	std::string out;
+tl::small_string<> blitter::update(const surface& previous, const surface& desired) const {
+	tl::small_string<> out;
 	emit(&previous, nullptr, desired.rows(), desired, out);
 	return out;
 }
 
-void blitter::paint_into(const surface& desired, std::string& out) const {
+void blitter::paint_into(const surface& desired, tl::small_string<>& out) const {
 	emit(nullptr, nullptr, desired.rows(), desired, out);
 }
 
-std::string blitter::paint(const surface& desired) const {
-	std::string out;
+tl::small_string<> blitter::paint(const surface& desired) const {
+	tl::small_string<> out;
 	emit(nullptr, nullptr, desired.rows(), desired, out);
 	return out;
 }
 
 void blitter::paint_from(const cursor_placement& start, std::uint16_t frame_rows,
-                         const surface& desired, std::string& out) const {
+                         const surface& desired, tl::small_string<>& out) const {
 	emit(nullptr, &start, frame_rows, desired, out);
 }
 
 void blitter::paint_from(const cursor_placement& start, const surface& desired,
-                         std::string& out) const {
+                         tl::small_string<>& out) const {
 	emit(nullptr, &start, desired.rows(), desired, out);
 }
 

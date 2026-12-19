@@ -715,15 +715,9 @@ constexpr std::string_view kMigrated[] = {
 	"src/leshnici/prompt/git.h",
 	"src/leshnici/prompt/modules.cpp",
 	"src/leshnici/prompt/modules.h",
-	"src/leshper/abi.h",
-	"src/leshper/builtin_actions.cpp",
-	"src/leshper/editor.h",
-	"src/leshper/host.h",
-	"src/leshper/layout.h",
-	"src/leshper/pager_actions.cpp",
-	"src/leshper/sgr.h",
-	"src/leshper/style_grammar.h",
-	"src/leshper/vi.h",
+	// The whole line editor since #350 stage 6b; its nine files that were already
+	// clean on 2026-12-19 were listed here one by one.
+	"src/leshper/",
 	"src/lua/api.h",
 	"src/lua/bindings.h",
 	"src/lua/prelude.h",
@@ -789,6 +783,9 @@ constexpr std::string_view kMigrated[] = {
 	"src/ui/prompt/module_time.h",
 	"src/ui/prompt/modules.h",
 	"src/ui/reactor_call.cpp",
+	// #350 stage 6b: the snapshot's buffer is leshper's string, moved into a
+	// request token and back.
+	"src/ui/reactor_call.h",
 	"src/ui/reactors.cpp",
 	"src/ui/reactors.h",
 	"src/ui/shell_side.h",

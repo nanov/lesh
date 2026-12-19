@@ -1,5 +1,8 @@
 #pragma once
 
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
+
 // What the reactors say about the buffer, and the form the renderer reads it in
 // (A-7, F-20, F-21, F-24; #93, #133, #141).
 //
@@ -25,9 +28,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <string_view>
-#include <vector>
 
 namespace lesh::leshper {
 
@@ -57,7 +58,7 @@ struct decoration_span {
 // "the suggestion is never in the buffer" true on screen as well as in the model.
 struct virtual_text {
 	std::size_t at = 0;
-	std::string bytes;
+	tl::small_string<> bytes;
 	// The interned semantic id `lesh_emit_virtual_text_styled` carried, or 0
 	// from the unstyled emit (#133). Additive, and defaulted, so the two emit
 	// functions differ in exactly this field.
@@ -87,7 +88,7 @@ inline constexpr std::uint16_t overlay_max_rows = 8;
 
 struct overlay_decoration {
 	std::size_t anchor = 0;
-	std::string text;
+	tl::small_string<> text;
 	std::uint32_t style_id = 0;
 	std::uint64_t generation = 0;
 	std::size_t cursor = 0;
@@ -126,9 +127,9 @@ class decorations {
 public:
 	// One reactor's last word.
 	struct layer {
-		std::string reactor;
-		std::vector<decoration_span> spans;
-		std::vector<virtual_text> texts;
+		tl::small_string<> reactor;
+		tl::vector<decoration_span> spans;
+		tl::vector<virtual_text> texts;
 		overlay_decoration overlay;
 		// The reactor's registration order (#270), which decides whose overlay
 		// is shown when two layers hold one. Larger is later, and later wins.
@@ -145,8 +146,8 @@ public:
 	// hand the pool back an empty vector with no capacity, defeating the pooling
 	// on the very path it was built for. Answers nothing: an application always
 	// happens, the drop rule having been decided before we were called.
-	void apply(std::string_view reactor, std::vector<decoration_span>& spans,
-	           std::vector<virtual_text>& texts);
+	void apply(std::string_view reactor, tl::vector<decoration_span>& spans,
+	           tl::vector<virtual_text>& texts);
 
 	// The same, with the layer's overlay and the reactor's priority (#270).
 	// The overlay is SWAPPED like the vectors, for the same pooling reason: its
@@ -156,8 +157,8 @@ public:
 	// when the layer was empty and stays empty - the common answer of a reactor
 	// that has nothing to say about most lines. That case also skips the span
 	// sweep, because sweeping the same spans again produces the same lists.
-	bool apply(std::string_view reactor, std::vector<decoration_span>& spans,
-	           std::vector<virtual_text>& texts, overlay_decoration& overlay,
+	bool apply(std::string_view reactor, tl::vector<decoration_span>& spans,
+	           tl::vector<virtual_text>& texts, overlay_decoration& overlay,
 	           std::uint64_t priority);
 
 	// Drops one reactor's layer, and answers whether there was one. #133's
@@ -173,15 +174,15 @@ public:
 
 	[[nodiscard]] bool empty() const noexcept { return _painted.empty() && _texts.empty(); }
 
-	[[nodiscard]] const std::vector<layer>& layers() const noexcept { return _layers; }
+	[[nodiscard]] const tl::vector<layer>& layers() const noexcept { return _layers; }
 
 	// The renderer's two lists. `spans()` is sorted by start and non-overlapping;
 	// `texts()` is sorted by offset, stably, so two texts at one offset paint in
 	// the order they were emitted.
-	[[nodiscard]] const std::vector<decoration_span>& spans() const noexcept {
+	[[nodiscard]] const tl::vector<decoration_span>& spans() const noexcept {
 		return _painted;
 	}
-	[[nodiscard]] const std::vector<virtual_text>& texts() const noexcept { return _texts; }
+	[[nodiscard]] const tl::vector<virtual_text>& texts() const noexcept { return _texts; }
 
 	// The one overlay that may be shown, or null: among the layers holding one,
 	// the highest priority, and the later layer on a tie. Whether it is CURRENT
@@ -240,12 +241,12 @@ private:
 	// this leaves untouched; the copy is a fresh empty scratch that fills itself
 	// the first time the copy is applied to.
 	struct rebuild_scratch {
-		std::vector<decoration_span> flat;
-		std::vector<edge> edges;
+		tl::vector<decoration_span> flat;
+		tl::vector<edge> edges;
 		// The set open at the current offset. A small vector scanned for its
 		// maximum rather than a heap: the set is the NESTING DEPTH of a command
 		// line's highlights, which is two or three.
-		std::vector<std::uint32_t> active;
+		tl::vector<std::uint32_t> active;
 
 		rebuild_scratch() = default;
 		~rebuild_scratch() = default;
@@ -262,13 +263,13 @@ private:
 	void rebuild();
 	void pick_overlay() noexcept;
 
-	std::vector<layer> _layers;
+	tl::vector<layer> _layers;
 	// Index of the layer whose overlay wins, or past the end for none.
 	std::size_t _overlay_layer = static_cast<std::size_t>(-1);
 	std::uint64_t _dismissed_generation = 0;
 	bool _dismissed = false;
-	std::vector<decoration_span> _painted;
-	std::vector<virtual_text> _texts;
+	tl::vector<decoration_span> _painted;
+	tl::vector<virtual_text> _texts;
 	rebuild_scratch _scratch;
 };
 

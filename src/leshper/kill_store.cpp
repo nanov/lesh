@@ -1,6 +1,5 @@
 #include "leshper/kill_store.h"
 
-#include <string>
 #include <string_view>
 
 namespace lesh::leshper {
@@ -15,7 +14,7 @@ void kill_store::put(std::string_view key, std::string_view text, std::uint32_t 
 			return;
 		}
 	}
-	_entries.push_back(entry{std::string{key}, std::string{text}, flags});
+	_entries.push_back(entry{tl::small_string<>{key}, tl::small_string<>{text}, flags});
 }
 
 const kill_store::entry* kill_store::get(std::string_view key) const noexcept {

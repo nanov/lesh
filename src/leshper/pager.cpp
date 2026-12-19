@@ -1,12 +1,12 @@
 #include "leshper/pager.h"
 
 #include "leshper/sgr.h"
+#include "leshtl/small_string.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <string>
 #include <string_view>
 
 namespace lesh::leshper {
@@ -30,7 +30,7 @@ std::uint16_t clamp_u16(std::size_t value) noexcept {
 
 } // namespace
 
-void pager_insertion(const pager_candidate& one, std::string& into) {
+void pager_insertion(const pager_candidate& one, tl::small_string<>& into) {
 	into.assign(one.text);
 	into.append(pager_trailer(one.kind));
 }
@@ -156,7 +156,7 @@ void render_pager(surface& page, cluster_pool& pool, const pager_state& pager,
 	// deliberately does neither - it copies it flush left, which is where every
 	// shell's pager has always been.
 
-	std::string marker(1, ' ');
+	tl::small_string<> marker(1, ' ');
 	for (std::uint16_t row = 0; row < grid.visible_rows; ++row) {
 		for (std::uint16_t column = 0; column < grid.columns; ++column) {
 			const std::size_t at = (static_cast<std::size_t>(grid.first_row) + row)
@@ -277,7 +277,7 @@ const pager_candidate* pager_selected(const pager_state& pager) noexcept {
 // F-30.
 // ---------------------------------------------------------------------------
 
-std::string pager_common_prefix(const pager_state& pager) {
+tl::small_string<> pager_common_prefix(const pager_state& pager) {
 	if (pager.candidates.empty())
 		return {};
 
@@ -306,7 +306,7 @@ std::string pager_common_prefix(const pager_state& pager) {
 		boundary = next;
 		at = next;
 	}
-	return std::string{shared.substr(0, boundary)};
+	return tl::small_string<>{shared.substr(0, boundary)};
 }
 
 pager_decision decide_pager(const pager_state& pager, std::string_view typed) {
@@ -324,7 +324,7 @@ pager_decision decide_pager(const pager_state& pager, std::string_view typed) {
 		return answer;
 	}
 
-	std::string shared = pager_common_prefix(pager);
+	tl::small_string<> shared = pager_common_prefix(pager);
 	// It must EXTEND what is there, not merely be longer than it. A history
 	// search's candidates are whole lines and share a prefix that has nothing to
 	// do with the query; inserting it would replace the line with a stranger's

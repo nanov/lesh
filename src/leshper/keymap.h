@@ -39,15 +39,16 @@
 #include "leshper/registry.h"
 #include "leshper/state.h"
 #include "leshper/vi.h"
+#include "leshtl/ordered_name_table.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <map>
-#include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
-#include <vector>
 
 namespace lesh::leshper {
 
@@ -56,9 +57,20 @@ namespace lesh::leshper {
 inline constexpr std::size_t encoded_key_size = 6;
 
 // Appends the canonical encoding of one key event.
-void encode_key(const key_event& key, std::string& into);
+void encode_key(const key_event& key, tl::small_string<>& into);
 
-[[nodiscard]] std::string encode_key(const key_event& key);
+// The same, onto any other string with `append(const char*, size_t)` - the
+// console's, or a test's. Each `_into` overload below has this twin; the
+// encoding is built in a `tl::small_string` first, in its own buffer.
+template <typename Into>
+	requires(!std::is_same_v<Into, tl::small_string<>>)
+void encode_key(const key_event& key, Into& into) {
+	tl::small_string<> encoded;
+	encode_key(key, encoded);
+	into.append(encoded.data(), encoded.size());
+}
+
+[[nodiscard]] tl::small_string<> encode_key(const key_event& key);
 
 // Key classes (#259): one record standing for every digit or every letter,
 // with the modifiers it carries. Bound as the LAST key of a sequence only, and
@@ -67,7 +79,16 @@ void encode_key(const key_event& key, std::string& into);
 inline constexpr std::uint32_t key_class_any_digit = 1;
 inline constexpr std::uint32_t key_class_any_letter = 2;
 
-void encode_key_class(std::uint32_t which, const key_modifiers& modifiers, std::string& into);
+void encode_key_class(std::uint32_t which, const key_modifiers& modifiers,
+                      tl::small_string<>& into);
+
+template <typename Into>
+	requires(!std::is_same_v<Into, tl::small_string<>>)
+void encode_key_class(std::uint32_t which, const key_modifiers& modifiers, Into& into) {
+	tl::small_string<> encoded;
+	encode_key_class(which, modifiers, encoded);
+	into.append(encoded.data(), encoded.size());
+}
 
 // The class a key belongs to, or 0: digits and ASCII letters, either case.
 [[nodiscard]] std::uint32_t key_class_of(const key_event& key) noexcept;
@@ -106,16 +127,34 @@ void encode_key_class(std::uint32_t which, const key_modifiers& modifiers, std::
 // `<S-Tab>` parses today and nothing produces it yet: the decoder does not read
 // CSI Z. The notation is honest about what a keymap can hold, and the decoder
 // grows into it additively.
-[[nodiscard]] bool parse_key_notation(std::string_view text, std::string& into);
+[[nodiscard]] bool parse_key_notation(std::string_view text, tl::small_string<>& into);
+
+template <typename Into>
+	requires(!std::is_same_v<Into, tl::small_string<>>)
+[[nodiscard]] bool parse_key_notation(std::string_view text, Into& into) {
+	tl::small_string<> encoded;
+	if (!parse_key_notation(text, encoded))
+		return false;
+	into.assign(encoded.data(), encoded.size());
+	return true;
+}
 
 // The inverse, for `bind`'s listing. Round-trips through parse_key_notation.
-[[nodiscard]] std::string render_key_notation(std::string_view encoded);
+[[nodiscard]] tl::small_string<> render_key_notation(std::string_view encoded);
 
 // The bytes a key sequence would have typed, for `lesh_invocation::keys`.
 //
 // Codepoints only: a named key is not text and contributes nothing, which is
 // what makes `self_insert` bound to `<Up>` insert nothing rather than garbage.
-void encoded_keys_as_text(std::string_view encoded, std::string& into);
+void encoded_keys_as_text(std::string_view encoded, tl::small_string<>& into);
+
+template <typename Into>
+	requires(!std::is_same_v<Into, tl::small_string<>>)
+void encoded_keys_as_text(std::string_view encoded, Into& into) {
+	tl::small_string<> text;
+	encoded_keys_as_text(encoded, text);
+	into.append(text.data(), text.size());
+}
 
 // The last key of an encoded sequence as an abi.h key code, for
 // `lesh_invocation::key` (#259). 0 for an empty or malformed sequence.
@@ -142,8 +181,8 @@ void encoded_keys_as_text(std::string_view encoded, std::string& into);
 class keymap {
 public:
 	struct entry {
-		std::string keys;    // encoded, never notation
-		std::string action;
+		tl::small_string<> keys;    // encoded, never notation
+		tl::small_string<> action;
 		// Where the binding came from (#277): the binder's own tag, opaque here,
 		// 0 for none. What `lesh_keymap_entry` hands back.
 		std::uint64_t origin = 0;
@@ -163,14 +202,14 @@ public:
 	bool unbind(std::string_view keys);
 
 	// The action bound to exactly this sequence, or null.
-	[[nodiscard]] const std::string* action_for(std::string_view keys) const noexcept;
+	[[nodiscard]] const tl::small_string<>* action_for(std::string_view keys) const noexcept;
 
 	// True when some binding STRICTLY extends `keys` - the question that decides
 	// whether dispatch holds. Strictly: an exact match is not its own prefix, or
 	// every complete binding would hold forever.
 	[[nodiscard]] bool has_longer(std::string_view keys) const noexcept;
 
-	[[nodiscard]] const std::vector<entry>& entries() const noexcept { return _entries; }
+	[[nodiscard]] const tl::vector<entry>& entries() const noexcept { return _entries; }
 
 	// Room for `more` bindings in one step, for a batch that knows its size
 	// (#259's `lesh_keymap_bind`).
@@ -190,10 +229,10 @@ public:
 	// wins. Deliberately not consulted for an unmatched multi-key sequence: a
 	// held prefix that went nowhere is a mistake, and feeding its last key to
 	// the pager's default would type the `<C-x>` the user was in the middle of.
-	std::string default_action;
+	tl::small_string<> default_action;
 
 	// F-40's mode indicator, empty when this keymap does not claim one.
-	std::string indicator;
+	tl::small_string<> indicator;
 
 	// Whether any entry ends in a key class (#259) - what lets a keymap that has
 	// none skip the class lookup with one test. Set by `bind`, never cleared.
@@ -204,7 +243,7 @@ public:
 private:
 	// Sorted by `keys`. Fixed-width key records make byte order key order, so
 	// `lower_bound` answers both questions above.
-	std::vector<entry> _entries;
+	tl::vector<entry> _entries;
 };
 
 // ---------------------------------------------------------------------------
@@ -248,7 +287,15 @@ public:
 	bool erase(std::string_view name);
 
 	// Sorted, because `bind -l` is read by a human.
-	void names(std::vector<std::string>& into) const;
+	// Any list with `clear`, `reserve` and `emplace_back(std::string_view)`: the
+	// console's, or a test's.
+	template <typename Into>
+	void names(Into& into) const {
+		into.clear();
+		into.reserve(_maps.size());
+		for (const auto& [name, unused] : _maps)
+			into.emplace_back(name);
+	}
 
 	// The `index`th name in that order, or empty past the last. A walk: for
 	// config-time listing, never for a keypress.
@@ -266,7 +313,7 @@ public:
 	void install_defaults();
 
 private:
-	std::map<std::string, keymap, std::less<>> _maps;
+	tl::ordered_name_table<keymap> _maps;
 };
 
 // ---------------------------------------------------------------------------
@@ -335,7 +382,7 @@ struct resolution {
 	};
 
 	kind what = kind::unbound;
-	std::string action;   // set for `dispatch`, and for `unbound` never
+	tl::small_string<> action;   // set for `dispatch`, and for `unbound` never
 };
 
 // Walks the stack top-down against `candidate` (an encoded sequence).

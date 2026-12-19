@@ -1292,7 +1292,7 @@ private:
 	// the same argument `style_table::sync` is given, and this runs directly after
 	// it so that a name interned this frame has its default in place before its
 	// override is asked about.
-	void apply_theme_overrides(const std::vector<std::string>& names);
+	void apply_theme_overrides(const tl::vector<tl::small_string<>>& names);
 
 	loop_fds _fds;
 	loop_options _options;
@@ -1448,7 +1448,7 @@ private:
 	// the moment it moves (#179): that is how "a handler ran" reaches a fiber that
 	// has no `poll` of its own to be interrupted.
 	std::uint64_t _signals_drained = 0;
-	std::string _out;
+	tl::small_string<> _out;
 	std::string _accepted;
 	// `bind -x` (#186): the console and what a function left in it.
 	buffer_console _editor_console;

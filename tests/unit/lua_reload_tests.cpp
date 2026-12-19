@@ -236,7 +236,7 @@ TEST_F(LuaReload, ARaiseKeepsKeymapsAndActions) {
 	      "lesh.action{ name = 'greet', desc = 'hi', run = function() end }\n"
 	      "lesh.keymap.new('mine', 'emacs')\n"
 	      "lesh.keymap.set('mine', 'ctrl+g', 'greet')\n");
-	const auto greet_before = registry().actions.at("greet");
+	const auto greet_before = *registry().actions.find("greet");
 	const std::string ctrl_t = key("emacs", 0x14);
 	EXPECT_EQ(reload("lesh.action{ name = 'greet', desc = 'changed', run = function() end }\n"
 	                 "lesh.action{ name = 'fresh_one', run = function() end }\n"
@@ -256,7 +256,7 @@ TEST_F(LuaReload, ARaiseKeepsKeymapsAndActions) {
 	EXPECT_FALSE(action_exists("fresh_one"));
 	EXPECT_FALSE(action_exists(".fresh_one"));
 	EXPECT_EQ(lua_key_actions(), 0u);
-	EXPECT_EQ(registry().actions.at("greet").userdata, greet_before.userdata);
+	EXPECT_EQ(registry().actions.find("greet")->userdata, greet_before.userdata);
 	EXPECT_EQ(eval("(function() for _, a in ipairs(lesh.action.list()) do"
 	               " if a.name == 'greet' then return a.desc .. '@' .. a.line end end end)()"),
 	          "hi@2")
@@ -302,15 +302,15 @@ TEST_F(LuaReload, ARaiseKeepsAHookTheFileTookOff) {
 TEST_F(LuaReload, ARaiseKeepsReactorsAndLazySpecs) {
 	start("lesh.reactor{ name = 'mine', events = { 'buffer_changed' }, run = function() end }\n"
 	      "lesh.lazy{ module = 'later', commands = { 'later_cmd' } }\n");
-	const auto before = registry().reactors.at("mine");
+	const auto before = *registry().reactors.find("mine");
 	EXPECT_EQ(reload("lesh.reactor{ name = 'mine', events = { 'cursor_moved' }, run = function() end }\n"
 	                 "lesh.reactor{ name = 'other', events = { 'buffer_changed' }, run = function() end }\n"
 	                 "lesh.lazy{ module = 'elsewhere', keys = { 'ctrl+g' }, commands = { 'elsewhere' } }\n"
 	                 "error('late')\n"),
 	          2);
-	EXPECT_EQ(registry().reactors.at("mine").event_mask, before.event_mask);
-	EXPECT_EQ(registry().reactors.at("mine").userdata, before.userdata);
-	EXPECT_EQ(registry().reactors.count("other"), 0u);
+	EXPECT_EQ(registry().reactors.find("mine")->event_mask, before.event_mask);
+	EXPECT_EQ(registry().reactors.find("mine")->userdata, before.userdata);
+	EXPECT_EQ(registry().reactors.contains("other"), false);
 	EXPECT_EQ(lua.lazy_modules()->specs(), 1u);
 	EXPECT_NE(key("emacs", kCtrlG).rfind("lazy_key_", 0), 0u) << key("emacs", kCtrlG);
 	EXPECT_NE(executor.run_input("elsewhere 2>/dev/null"), 0);
@@ -343,7 +343,7 @@ TEST_F(LuaReload, AReactorIsReplacedByName) {
 	ASSERT_EQ(reload("lesh.reactor{ name = 'mine', events = { 'cursor_moved' }, run = function() end }"), 0)
 		<< error;
 	EXPECT_EQ(registry().reactors.size(), reactors);
-	EXPECT_EQ(registry().reactors.at("mine").event_mask, static_cast<std::uint32_t>(LESH_EVENT_CURSOR_MOVED));
+	EXPECT_EQ(registry().reactors.find("mine")->event_mask, static_cast<std::uint32_t>(LESH_EVENT_CURSOR_MOVED));
 }
 
 TEST_F(LuaReload, AFunctionBoundToAKeyKeepsOneAction) {
@@ -663,14 +663,14 @@ TEST_F(LuaReload, ARolledBackArrayComesBackAsAnArray) {
 TEST_F(LuaReload, ARolledBackReactorKeepsItsPriority) {
 	start("lesh.reactor{ name = 'mine', events = { 'buffer_changed' }, run = function() end }\n"
 	      "lesh.reactor{ name = 'other', events = { 'buffer_changed' }, run = function() end }\n");
-	const auto mine = registry().reactors.at("mine").priority;
-	const auto other = registry().reactors.at("other").priority;
+	const auto mine = registry().reactors.find("mine")->priority;
+	const auto other = registry().reactors.find("other")->priority;
 	ASSERT_LT(mine, other);
 	EXPECT_EQ(reload("lesh.reactor{ name = 'mine', events = { 'cursor_moved' }, run = function() end }\n"
 	                 "error('late')\n"),
 	          2);
-	EXPECT_EQ(registry().reactors.at("mine").priority, mine);
-	EXPECT_EQ(registry().reactors.at("other").priority, other);
+	EXPECT_EQ(registry().reactors.find("mine")->priority, mine);
+	EXPECT_EQ(registry().reactors.find("other")->priority, other);
 }
 
 } // namespace

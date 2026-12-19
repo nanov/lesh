@@ -26,11 +26,12 @@
 // over that with a length compare first is what a map would spend its
 // allocation to avoid.
 
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
+
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <string_view>
-#include <vector>
 
 namespace lesh::leshper {
 
@@ -51,8 +52,8 @@ public:
 	static constexpr std::string_view unnamed{};
 
 	struct entry {
-		std::string key;
-		std::string text;
+		tl::small_string<> key;
+		tl::small_string<> text;
 		std::uint32_t flags = kill_charwise;
 
 		friend bool operator==(const entry&, const entry&) noexcept = default;
@@ -70,14 +71,14 @@ public:
 
 	[[nodiscard]] bool empty() const noexcept { return _entries.empty(); }
 	[[nodiscard]] std::size_t size() const noexcept { return _entries.size(); }
-	[[nodiscard]] const std::vector<entry>& entries() const noexcept { return _entries; }
+	[[nodiscard]] const tl::vector<entry>& entries() const noexcept { return _entries; }
 
 	void clear() noexcept { _entries.clear(); }
 
 	friend bool operator==(const kill_store&, const kill_store&) noexcept = default;
 
 private:
-	std::vector<entry> _entries;
+	tl::vector<entry> _entries;
 };
 
 } // namespace lesh::leshper

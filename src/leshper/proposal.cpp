@@ -1,8 +1,11 @@
 #include "leshper/proposal.h"
 
+#include "leshtl/vector_edit.h"
+#include "leshtl/vector.h"
+
 namespace lesh::leshper {
 
-void applied_proposals::apply(std::string_view reactor, std::vector<proposal>& items) {
+void applied_proposals::apply(std::string_view reactor, tl::vector<proposal>& items) {
 	for (layer& held : _layers) {
 		if (held.reactor == reactor) {
 			held.items.swap(items);
@@ -16,23 +19,23 @@ void applied_proposals::apply(std::string_view reactor, std::vector<proposal>& i
 
 bool applied_proposals::dismiss(std::uint32_t kind, decorations& marks) {
 	bool dropped = false;
-	for (auto it = _layers.begin(); it != _layers.end();) {
+	for (std::size_t at = 0; at < _layers.size();) {
 		bool carries = false;
-		for (const proposal& one : it->items) {
+		for (const proposal& one : _layers[at].items) {
 			if (one.kind == kind) {
 				carries = true;
 				break;
 			}
 		}
 		if (!carries) {
-			++it;
+			++at;
 			continue;
 		}
 		// The painted half, taken with it. `forget` answers whether the reactor
 		// had a layer at all, which it need not have: a reactor may propose
 		// without drawing anything.
-		marks.forget(it->reactor);
-		it = _layers.erase(it);
+		marks.forget(_layers[at].reactor);
+		tl::erase_at(_layers, at);
 		dropped = true;
 	}
 	return dropped;

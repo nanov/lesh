@@ -4,12 +4,12 @@
 #include "leshper/sgr.h"
 #include "substrate/assert.h"
 #include "substrate/measure.h"
+#include "leshtl/vector.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 namespace lesh::leshper {
 
@@ -225,7 +225,7 @@ private:
 	[[nodiscard]] style span_pen(std::size_t offset, style under) {
 		if (_in.marks == nullptr || _in.theme == nullptr)
 			return under;
-		const std::vector<decoration_span>& spans = _in.marks->spans();
+		const tl::vector<decoration_span>& spans = _in.marks->spans();
 		while (_span_at < spans.size() && spans[_span_at].end <= offset)
 			++_span_at;
 		if (_span_at >= spans.size() || spans[_span_at].start > offset)
@@ -246,7 +246,7 @@ private:
 	void at_offset(std::size_t offset, std::size_t cursor_at) {
 		if (_in.marks == nullptr)
 			return;
-		const std::vector<virtual_text>& texts = _in.marks->texts();
+		const tl::vector<virtual_text>& texts = _in.marks->texts();
 		// Sorted by offset, so `<=` and not `==`: a text whose offset landed
 		// inside a cluster - or inside an escape the prompt walk skipped - is
 		// drawn at the next boundary rather than lost. A text past the end of a
