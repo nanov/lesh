@@ -190,6 +190,36 @@ TEST_F(BuiltinRegistryTest, TheSilentBuiltinsAreExactlyTheOnesThatNeverWriteStan
 		EXPECT_EQ(capture(line), "") << line;
 }
 
+// The declaration builtins write a listing for SOME calls (#326): silent when
+// every operand assigns and none is an option, `writes` for anything else -
+// and the flush the executor skips for the first must still happen for the
+// rest, or a listing lands behind the next command's output.
+TEST_F(BuiltinRegistryTest, DeclarationsAreSilentExactlyWhenEveryOperandAssigns) {
+	std::vector<std::string_view> declares;
+	for (const auto& descriptor : kBuiltinRegistry)
+		if (descriptor.output == builtin_output::declares)
+			declares.push_back(descriptor.name);
+	std::sort(declares.begin(), declares.end());
+	EXPECT_EQ(declares, (std::vector<std::string_view>{"declare", "integer", "local", "typeset"}));
+
+	char a[] = "local", b[] = "x=1", c[] = "y=", d[] = "z", e[] = "-p", f[] = "+x=1";
+	char* assigns[] = {a, b, c, nullptr};
+	char* bare[] = {a, b, d, nullptr};
+	char* option[] = {a, e, b, nullptr};
+	char* plus[] = {a, f, nullptr};
+	char* none[] = {a, nullptr};
+	EXPECT_FALSE(may_write_output(builtin_output::declares, assigns));
+	EXPECT_TRUE(may_write_output(builtin_output::declares, bare));
+	EXPECT_TRUE(may_write_output(builtin_output::declares, option));
+	EXPECT_TRUE(may_write_output(builtin_output::declares, plus));
+	EXPECT_TRUE(may_write_output(builtin_output::declares, none));
+	EXPECT_FALSE(may_write_output(builtin_output::silent, none));
+	EXPECT_TRUE(may_write_output(builtin_output::writes, assigns));
+
+	EXPECT_EQ(capture("f() { local a=1; typeset b=2; }; f; declare c=3; integer d=4"), "");
+	EXPECT_EQ(capture("c=3; typeset c; echo after"), "c=3\nafter\n");
+}
+
 TEST_F(BuiltinRegistryTest, ExecutorOwnedBuiltinsAreActuallyImplementedThere) {
 	// Five names are marked builtin_home::executor because they need the front end,
 	// the process, the function table, or the record of background jobs. Nothing but

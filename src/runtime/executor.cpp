@@ -4412,7 +4412,9 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// redirection (#324): no fd moves, and it puts nothing in stdout's buffer
 		// for the flush to place or the error check to find. `:`, `[`, `return`
 		// and `break` are most of a tight loop's commands, and this was ~18% of it.
-		const bool stdio = builtin.output == builtin_output::writes || has_redirections(t, n);
+		// `local x=1` is silent too (#326): see builtin_output::declares.
+		const bool stdio =
+			may_write_output(builtin.output, argv.data()) || has_redirections(t, n);
 		if (stdio) {
 			flush_command_streams();
 			// Cleared so the check after the call reports THIS builtin's write

@@ -158,11 +158,35 @@ enum class builtin_report {
 // it is flushed after it runs. So a silent builtin's error still lands after the
 // output that came before it. A builtin that writes a listing for SOME operands
 // (`typeset` with none, `export -p`) is `writes`: the answer is per name, not
-// per call.
+// per call - except for `declares` (#326), whose answer the operands give.
 enum class builtin_output {
 	writes,  // may write standard output: flushed and checked after every call
 	silent,  // never writes standard output
+	// `local`, `typeset`, `declare`, `integer`: silent when every operand is a
+	// NAME=value and none is an option word - `local x=1`, the declaration in a
+	// function body - and `writes` otherwise, because a bare name that is already
+	// set is listed, and so is everything under `-p` or with no operand at all.
+	declares,
 };
+
+// Whether this call of a builtin may write standard output: `output` itself,
+// with `declares` read off the operands (#326). An extended operand - `local
+// f=(a b)` - reaches argv as its bare name and so counts as writing, which
+// costs a flush and loses nothing.
+[[nodiscard]] constexpr bool may_write_output(builtin_output output,
+                                              char* const* argv) noexcept {
+	if (output != builtin_output::declares)
+		return output == builtin_output::writes;
+	if (argv[1] == nullptr)
+		return true;
+	for (size_t i = 1; argv[i] != nullptr; ++i) {
+		const std::string_view word{argv[i]};
+		if (word.empty() || word[0] == '-' || word[0] == '+' ||
+		    word.find('=') == std::string_view::npos)
+			return true;
+	}
+	return false;
+}
 
 struct builtin_descriptor {
 	std::string_view name;
@@ -305,19 +329,23 @@ constexpr std::array<builtin_descriptor, 47> kBuiltinRegistry = {{
 	// sh script can have meant anything else by these names. Regular, as in
 	// zsh: a bad operand reports and the script carries on.
 	{"declare", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "declare [-aiglLmpRrUuxZ] [+gilLmRrUuxZ] [name[=value]...]"},
+	 "declare [-aiglLmpRrUuxZ] [+gilLmRrUuxZ] [name[=value]...]",
+	 builtin_output::declares},
 	// `emulate` (#286) is the executor's for `fc`'s reason: `-c` runs a
 	// command line. Its option work is `run_emulate` in builtin_typeset.cpp.
 	{"emulate", builtin_kind::regular, builtin_home::executor, builtin_report::name,
 	 "emulate [-lLR] [{zsh|sh|ksh|csh} [-o|+o option]... [-c arg]]"},
 	{"integer", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "integer [-glLmpRrUuxZ] [name[=value]...]"},
+	 "integer [-glLmpRrUuxZ] [name[=value]...]",
+	 builtin_output::declares},
 	{"local", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "local [-ailLmpRrUuxZ] [name[=value]...]"},
+	 "local [-ailLmpRrUuxZ] [name[=value]...]",
+	 builtin_output::declares},
 	{"setopt", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "setopt [option...]"},
 	{"typeset", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "typeset [-aiglLmpRrUuxZ] [+gilLmRrUuxZ] [name[=value]...]"},
+	 "typeset [-aiglLmpRrUuxZ] [+gilLmRrUuxZ] [name[=value]...]",
+	 builtin_output::declares},
 	{"unsetopt", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "unsetopt [option...]"},
 	{"wait", builtin_kind::regular, builtin_home::executor, builtin_report::name,
