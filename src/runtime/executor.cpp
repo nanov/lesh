@@ -432,7 +432,8 @@ bool tree_walking_executor::save_fd(int fd, tl::arena_array<saved_fd>* restore) 
 // Called after fork and before exec for external commands, and around the call
 // for builtins - which run in this process and therefore need their fds put back.
 bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
-                                              tl::arena_array<saved_fd>* restore) {
+                                              tl::arena_array<saved_fd>* restore,
+                                              uint64_t& outputs) {
 	const node& self = t[n];
 
 	// The operator sits immediately before the target word. `aux` holds the
@@ -467,28 +468,14 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	if (expansion_failed(ex))
 		return false;
 	if (fields.size() > 1) [[unlikely]] {
-		// Several targets. Under multios each is opened, as zsh opens each; the
-		// output then goes to the LAST, as for `>a >b` - lesh has no tee yet.
-		// Without it they are bash's ambiguous redirect.
+		// Several targets: under multios zsh writes to every one of them, and
+		// without it they are bash's ambiguous redirect.
 		if (!_state.opts().on(zsh_opt::opt::multios)) {
 			report("%.*s: ambiguous redirect", static_cast<int>(target_text.size()),
 			       target_text.data());
 			return false;
 		}
-		const int flags = O_WRONLY | O_CREAT |
-		                  (op_token.kind == token_kind::dgreat ? O_APPEND : O_TRUNC);
-		tl::arena_blocks names{_pool};
-		for (size_t i = 0; i + 1 < fields.size(); ++i) {
-			char* each = names.take(fields[i].size() + 1, 1);
-			std::memcpy(each, fields[i].data(), fields[i].size());
-			each[fields[i].size()] = '\0';
-			const int opened = open(each, flags, 0666);
-			if (opened == -1) {
-				report("%s: %s", each, std::strerror(errno));
-				return false;
-			}
-			close(opened);
-		}
+		return refuse_multios();
 	}
 	const std::string_view target = fields.empty() ? std::string_view{} : fields[fields.size() - 1];
 
@@ -502,6 +489,24 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 
 	const int fd = self.aux == 0xFFFFFFFFu ? default_fd_for(op_token.kind)
 	                                       : static_cast<int>(self.aux);
+
+	// A SECOND OUTPUT TARGET FOR THE SAME FD (#353). Under multios zsh writes to
+	// every target - `echo hi >a >b` puts hi in both - and lesh has no writer to
+	// copy to them yet. Applying the redirections one after the other leaves the
+	// output in the LAST file and the others empty, which is silent data loss, so
+	// until the copy exists the command is refused instead. A duplication `>&n`
+	// is a target as well; a close `>&-` is not. Under sh and bash the last
+	// target wins, as POSIX says, and nothing here runs.
+	const bool output = op_token.kind == token_kind::great ||
+	                    op_token.kind == token_kind::dgreat ||
+	                    op_token.kind == token_kind::clobber ||
+	                    (op_token.kind == token_kind::great_and && target != "-");
+	if (output && fd < 64) {
+		const uint64_t bit = uint64_t{1} << fd;
+		if ((outputs & bit) != 0 && _state.opts().on(zsh_opt::opt::multios))
+			return refuse_multios();
+		outputs |= bit;
+	}
 
 	// Saved BEFORE anything is opened, because open(2) hands back the LOWEST free
 	// descriptor - which is `fd` itself whenever `fd` is closed. Saving afterwards
@@ -804,6 +809,7 @@ bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
 bool tree_walking_executor::apply_redirections(const tree& t, node_index command,
                                                tl::arena_array<saved_fd>* restore) {
 	const node& self = t[command];
+	uint64_t outputs = 0;
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		const node_index child = t.child_of(self, i);
 		if (t[child].kind == node_kind::here_doc) {
@@ -813,10 +819,18 @@ bool tree_walking_executor::apply_redirections(const tree& t, node_index command
 		}
 		if (t[child].kind != node_kind::redirect)
 			continue;
-		if (!apply_redirection(t, child, restore))
+		if (!apply_redirection(t, child, restore, outputs))
 			return false;
 	}
 	return true;
+}
+
+// The refusal #353 stands in for a writer with: zsh's status for a redirection
+// it cannot perform, 1, and the command does not run.
+bool tree_walking_executor::refuse_multios() {
+	report("multios not supported yet");
+	_redirection_failure = 1;
+	return false;
 }
 
 bool tree_walking_executor::has_redirections(const tree& t, node_index command) noexcept {
@@ -896,7 +910,7 @@ int tree_walking_executor::run_redirections_only(const tree& t, node_index n) {
 		std::fflush(nullptr);
 		// _exit, not exit: no EXIT trap and no buffers, because this subshell is
 		// implicit and never ran a command of its own.
-		_exit(ok ? 0 : kRedirectionError);
+		_exit(ok ? 0 : redirection_failure());
 	}
 	close(result_pipe[1]);
 	place_in_group(pid, pid);
@@ -1559,7 +1573,7 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 				restore_fds(saved);
 				// POSIX: a redirection error on a COMPOUND command does not exit a
 				// non-interactive shell, unlike one on a special builtin.
-				return kRedirectionError;
+				return redirection_failure();
 			}
 			// run_node, not run_compound_list: a written brace group's child IS a
 			// compound_list, but a synthesised one wraps whatever construct carried
@@ -3171,7 +3185,7 @@ tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const sp
 	}
 	if (!apply_redirections(t, command, &saved)) {
 		restore_fds(saved);
-		return {.pid = 0, .status = kRedirectionError};
+		return {.pid = 0, .status = redirection_failure()};
 	}
 
 	// WHAT `become_command` DOES TO THE CHILD'S SIGNALS, AS ATTRIBUTES.
@@ -3463,7 +3477,7 @@ void tree_walking_executor::become_command(tl::arena_array<char*>& argv, exec_pl
 	// `> file` on a pipeline stage overrides the pipe - which is what POSIX
 	// requires and what `a | b > out` means.
 	if (t != nullptr && !apply_redirections(*t, command, nullptr))
-		_exit(kRedirectionError);
+		_exit(redirection_failure());
 
 	// A redirection operand can WRITE a variable - `cmd >${x=f}` with x exported
 	// - and the command sees the write, as it did when the prefix and the
@@ -3982,7 +3996,7 @@ int tree_walking_executor::run_exec(const tree& t, node_index n,
 		// the flag rather than calling _exit.
 		if (fatal)
 			_exit_requested = true;
-		return 2;
+		return redirection_failure();
 	}
 
 	// POSIX XBD 12.2 guideline 10: `--` ends the options, and exec has none, so it
@@ -4357,7 +4371,7 @@ bool tree_walking_executor::try_run_executor_builtin(
 		// reached'` exits 2 without printing `reached`, while a regular builtin in
 		// the same position reports 2 and carries on. `command eval ...` demotes it,
 		// which is what cmd.present records.
-		status = kRedirectionError;
+		status = redirection_failure();
 		if (special && !cmd.present && !_state.interactive())
 			_exit_requested = true;
 	} else if (refused) {
@@ -4737,7 +4751,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			flush_command_streams();
 		restore_fds(saved);
 		if (!ok)
-			return kRedirectionError;
+			return redirection_failure();
 		if (refused)
 			return assignment_error();
 		if (ran)
@@ -4817,7 +4831,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 				result.status = 127;
 			}
 		} else if (!ok) {
-			result.status = kRedirectionError;
+			result.status = redirection_failure();
 			// POSIX 2.8.1: a redirection error on a SPECIAL builtin exits a
 			// non-interactive shell; on a regular one it does not. Verified against
 			// dash, which exits 2 for `: </missing` and reports 2 and continues for
@@ -4989,7 +5003,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 		// rather than through run_redirections_only, which forks one of its own.
 		// The stage used to be skipped entirely, so `echo a | >out` created no file.
 		if (has_redirections(t, stage) && !apply_redirections(t, stage, nullptr))
-			return kRedirectionError;
+			return redirection_failure();
 		tl::arena_array<std::string_view> traced{_pool, 4};
 		if (const int refused = apply_assignments_in_order(t, stage, blocks, traced); refused != 0)
 			return refused;
@@ -5034,7 +5048,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 		// redirection has to make the STAGE fail, and discarding the result ran the
 		// builtin anyway, on the unredirected fds.
 		if (!apply_redirections(t, stage, nullptr))
-			return kRedirectionError;
+			return redirection_failure();
 		// POSIX 2.9.1 order for the stage too: the redirections, then the
 		// assignments, then the command. THE PREFIX REACHED NEITHER DISPATCH BELOW
 		// (#227): run_simple_command applies it before its try_run_builtin and its

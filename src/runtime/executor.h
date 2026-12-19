@@ -503,8 +503,10 @@ private:
 	// only when the copy could not be made for a reason other than "it was not
 	// open", which is recorded rather than treated as an error.
 	bool save_fd(int fd, tl::arena_array<saved_fd>* restore);
+	// `outputs` is the set of fds this command has already sent output to, for
+	// multios: see the definition.
 	bool apply_redirection(const syntax::tree& t, syntax::node_index n,
-	                       tl::arena_array<saved_fd>* restore);
+	                       tl::arena_array<saved_fd>* restore, uint64_t& outputs);
 	// A token's text with its line continuations removed, the rewritten copy - when
 	// one is needed at all - taken from `blocks`. See the definition.
 	[[nodiscard]] std::string_view joined_text(std::string_view text,
@@ -513,6 +515,7 @@ private:
 	                    tl::arena_array<saved_fd>* restore);
 	bool apply_redirections(const syntax::tree& t, syntax::node_index command,
 	                        tl::arena_array<saved_fd>* restore);
+	bool refuse_multios();
 	void restore_fds(tl::arena_array<saved_fd>& saved);
 	// True when a builtin's output could not be written, having reported it and
 	// thrown away whatever stdio still holds.
@@ -896,6 +899,15 @@ private:
 	uint64_t _spawned_without_fork = 0;
 	// See captured_in_process.
 	uint64_t _captured_in_process = 0;
+	// The status the last failed apply_redirections answers: kRedirectionError,
+	// except where a redirection names a reason of its own (#353). Read once, by
+	// redirection_failure(), which puts the default back.
+	int _redirection_failure = 2;
+	int redirection_failure() noexcept {
+		const int status = _redirection_failure;
+		_redirection_failure = 2;
+		return status;
+	}
 	// The output of a builtin run by capture_in_process, kept for its capacity.
 	tl::string _capture_text;
 	// Set by `exit`, so the program loop stops rather than running the next command.

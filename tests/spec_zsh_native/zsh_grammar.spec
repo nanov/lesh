@@ -58,9 +58,9 @@ a=(x y); echo $a[2]; a+=(z); echo $#a; f(){ echo def; }; f
 
 # --- a brace group in a redirection target ------------------------------------------
 
---- each target is created
+--- each target is created [xfail: multios is refused until its writer exists (#353)]
 d=$(mktemp -d); mkdir $d/dir1 $d/dir2; : >$d/{,{dir1,dir2}/}{a,b,c}
 (cd $d && ls . dir1 dir2); rm -r $d
 
---- the output goes to every target
+--- the output goes to every target [xfail: multios is refused until its writer exists (#353)]
 d=$(mktemp -d); echo hi >$d/{r1,r2}; cat $d/r2; ls $d; rm -r $d

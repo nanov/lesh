@@ -755,10 +755,43 @@ TEST_F(ExecutorTest, ABareRedirectionWithSeveralOperandSubstitutionsTakesTheLast
 	// Two redirections, each with its own substitution in the operand: the LAST
 	// one PERFORMED - left to right, the order every redirection is applied in -
 	// decides the status, not the first and not whichever happened to succeed.
+	// POSIX's question, so POSIX's preset: under multios the two are one file
+	// written twice (#353).
+	state.install_emulation({emulation::sh, true});
 	const std::string path = scratch.file("bare_redirect_last_sub.txt");
 	std::remove(path.c_str());
 	EXPECT_EQ(run("> " + path + "$(exit 3) > " + path + "$(exit 9)"), 9);
 	std::remove(path.c_str());
+}
+
+namespace {
+std::string file_text(const std::string& path) {
+	std::ifstream in{path};
+	return {std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+}
+} // namespace
+
+TEST_F(ExecutorTest, SeveralOutputTargetsAreRefusedUnderMultios) {
+	// #353: the lesh preset has multios, and until its writer exists a second
+	// target for one fd is an error rather than a file left silently empty.
+	const std::string a = scratch.file("multios_a");
+	const std::string b = scratch.file("multios_b");
+	EXPECT_EQ(run("echo hi >" + a + " >" + b + " 2>/dev/null"), 1);
+	EXPECT_EQ(file_text(a), "");
+	EXPECT_EQ(run("/bin/echo hi 2>/dev/null >" + a + " >>" + b), 1);
+	EXPECT_EQ(run("{ echo hi; } 2>/dev/null >" + a + " >&2"), 1);
+	// One target per fd is not a multio.
+	EXPECT_EQ(run("echo hi >" + a + " 2>" + b), 0);
+	EXPECT_EQ(file_text(a), "hi\n");
+}
+
+TEST_F(ExecutorTest, TheLastOutputTargetWinsWithoutMultios) {
+	state.install_emulation({emulation::sh, true});
+	const std::string a = scratch.file("posix_a");
+	const std::string b = scratch.file("posix_b");
+	EXPECT_EQ(run("echo hi >" + a + " >" + b), 0);
+	EXPECT_EQ(file_text(a), "");
+	EXPECT_EQ(file_text(b), "hi\n");
 }
 
 TEST_F(ExecutorTest, ABareRedirectionsSubstitutionYieldsToALaterAssignments) {
