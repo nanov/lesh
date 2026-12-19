@@ -3235,6 +3235,26 @@ void make_al_files(const scratch_home& home) {
 	return shell.wait_for_uncoloured("album.txt") && shell.wait_for_uncoloured("alpha.txt");
 }
 
+// A keystroke, then a forced full repaint at `columns` - in THAT order, which
+// the wire alone does not promise (#358). The key goes through the pty's input
+// queue and the SIGWINCH goes straight to the process, so a shell that was off
+// the CPU when both arrived wakes with both pending and may serve the resize
+// first: the repaint then shows the line BEFORE the key, and the key's own
+// one-character diff follows it - the right final screen, but never the
+// contiguous text the caller waits for, so the wait ran out its budget. Seen
+// in 8 of 30 runs at load 25. Waiting for the key's diff (`marker`, a piece
+// of text that diff must write and that the wire shows one more time once it
+// has) before resizing makes the order the one the test means.
+[[nodiscard]] bool type_then_repaint(shell_on_a_pty& shell, std::string_view key,
+                                     std::string_view marker, unsigned short columns) {
+	const std::size_t before = shell.count_of_uncoloured(marker);
+	shell.type(key);
+	if (!shell.wait_for_uncoloured(marker, before + 1))
+		return false;
+	shell.resize(columns);
+	return true;
+}
+
 } // namespace
 
 TEST(UiPtyCompletion, TypingOverTheMenuEditsTheBufferAndNarrowsTheMenu) {
@@ -3245,9 +3265,9 @@ TEST(UiPtyCompletion, TypingOverTheMenuEditsTheBufferAndNarrowsTheMenu) {
 	ASSERT_TRUE(menu_is_open(shell)) << "saw: " << shell.seen();
 
 	// The reported keystroke, then the report's own confirmation: a forced
-	// full repaint, which paints the input line contiguously.
-	shell.type("p");
-	shell.resize(100);
+	// full repaint, which paints the input line contiguously. The resize waits
+	// for the keystroke's own paint (#358): see `type_then_repaint`.
+	ASSERT_TRUE(type_then_repaint(shell, "p", "pha.txt", 100)) << "saw: " << shell.seen();
 	ASSERT_TRUE(shell.wait_for_uncoloured("cat alp"))
 		<< "the keystroke never reached the input line; saw: " << shell.seen();
 
@@ -3275,8 +3295,7 @@ TEST(UiPtyCompletion, BackspaceOverTheMenuWidensItAndShortensTheBuffer) {
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(menu_is_open(shell)) << "saw: " << shell.seen();
 
-	shell.type("p");
-	shell.resize(100);
+	ASSERT_TRUE(type_then_repaint(shell, "p", "pha.txt", 100)) << "saw: " << shell.seen();
 	ASSERT_TRUE(shell.wait_for_uncoloured("cat alp")) << "saw: " << shell.seen();
 	const std::size_t album_paints = shell.count_of_uncoloured("album.txt");
 
@@ -3284,9 +3303,9 @@ TEST(UiPtyCompletion, BackspaceOverTheMenuWidensItAndShortensTheBuffer) {
 	// `album.txt` painted again, which it never is while the token is `alp`.
 	// The same full-repaint trick as above: the widening diff writes only
 	// `bum.txt` after the shared `al` the narrow menu already showed, so the
-	// name is made contiguous by one more resize.
-	shell.type("\x7f");
-	shell.resize(110);
+	// name is made contiguous by one more resize - sent only once that diff
+	// is on the wire (#358).
+	ASSERT_TRUE(type_then_repaint(shell, "\x7f", "bum.txt", 110)) << "saw: " << shell.seen();
 	EXPECT_TRUE(shell.wait_for_uncoloured("album.txt", album_paints + 1))
 		<< "the wider menu never returned; saw: " << shell.seen();
 
