@@ -376,6 +376,29 @@ TEST_F(AllocationTest, OneExportedAssignmentIsOneRebuildOfAtMostTwoAllocations) 
 	EXPECT_EQ(state.environment_rebuilds(), built + 1);
 }
 
+// `local x` of a name with no global binding, in a function called in a loop
+// (#350 stage 2): the node map made a node at `local` and freed it at return,
+// one malloc per local per call. The name table's free list hands the same slot
+// back, so a warm call allocates nothing.
+TEST_F(AllocationTest, AWarmLocalOfAFreshNameAllocatesNothing) {
+	runtime::shell_state state;
+	const auto call = [&state] {
+		state.enter_function_scope();
+		(void)state.make_local("loop_local");
+		(void)state.make_local("a_local_name_longer_than_the_inline_room");
+		(void)state.set("loop_local", "1");
+		state.leave_function_scope();
+	};
+	call();  // warm: the scope stacks and the slots grow once
+	const size_t counted = mallocs_during([&] {
+		for (int i = 0; i < 1000; ++i)
+			call();
+	});
+	EXPECT_EQ(counted, 0u) << "a warm `local` of a fresh name reached the heap";
+	std::string_view gone;
+	EXPECT_FALSE(state.lookup("loop_local", gone));
+}
+
 TEST_F(AllocationTest, AWarmPrefixOverlayAllocatesNothing) {
 	runtime::shell_state state;
 	export_many(state, 64);
@@ -1915,7 +1938,10 @@ TEST_F(AllocationTest, AColdTableFormIsSizedInOneStep) {
 	EXPECT_LE(counted, fresh.size() + 2);
 }
 
-TEST_F(AllocationTest, AWarmVariableTableFormOfNNewNamesCostsOneAllocationPerVariable) {
+// Since #350 the variable table is slots in chunks of 64, not a node per name:
+// 64 new names after 4 take one chunk (two if the shell's own seeds and the
+// environment left the current chunk nearly full). Values this short are inline.
+TEST_F(AllocationTest, AWarmVariableTableFormOfNNewNamesCostsAChunkNotANodePerVariable) {
 	for (const bool exported : {false, true}) {
 		runtime::shell_state state;
 		batch first{"WARM", 4};
@@ -1925,7 +1951,8 @@ TEST_F(AllocationTest, AWarmVariableTableFormOfNNewNamesCostsOneAllocationPerVar
 		int32_t failed = -1;
 		const size_t counted = mallocs_during([&] { failed = set_variables(state, fresh, exported); });
 		EXPECT_EQ(failed, 0);
-		EXPECT_EQ(counted, fresh.size()) << (exported ? "env" : "var");
+		EXPECT_GE(counted, 1u) << (exported ? "env" : "var");
+		EXPECT_LE(counted, 2u) << (exported ? "env" : "var");
 		EXPECT_EQ(state.is_exported(exported ? "E7" : "V7"), exported);
 	}
 }

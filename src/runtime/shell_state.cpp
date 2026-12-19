@@ -125,13 +125,19 @@ shell_state::shell_state() {
 	// Seed from the process environment. Copying rather than borrowing is the
 	// ADR-0007 decision: these strings are owned here and released in the
 	// destructor, so the leak gate expects zero rather than "zero except envp".
+	//
+	// The index is sized once, for the environment and the dozen names seeded
+	// below, so the import rehashes nothing (#350).
+	size_t inherited_count = 0;
+	for (char** e = environ; e != nullptr && *e != nullptr; ++e)
+		++inherited_count;
+	_vars.reserve(inherited_count + 16);
 	for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
 		const std::string_view entry{*e};
 		const size_t eq = entry.find('=');
 		if (eq == std::string_view::npos)
 			continue;
-		_vars.emplace(std::string(entry.substr(0, eq)),
-		              variable{std::string(entry.substr(eq + 1)), true});
+		_vars.try_emplace(entry.substr(0, eq), entry.substr(eq + 1), true);
 	}
 	// An inherited FUNCNEST counts, as it does in zsh; the copy above bypasses the
 	// hook in set().
@@ -267,7 +273,7 @@ void shell_state::set_alias(std::string_view name, std::string_view value, origi
 	                 std::forward_as_tuple(value, where));
 }
 
-void shell_state::reserve_variables(size_t more) { reserve_more(_vars, more); }
+void shell_state::reserve_variables(size_t more) { _vars.reserve(_vars.size() + more); }
 void shell_state::reserve_aliases(size_t more) { reserve_more(_aliases, more); }
 
 shell_state::origin shell_state::make_origin(std::string_view file, uint32_t line) {
@@ -304,7 +310,7 @@ static void write_option(shell_state::options& o, bool shell_state::options::*fi
 
 shell_state::origin shell_state::variable_origin(std::string_view name) const {
 	const auto it = _vars.find(name);
-	return it == _vars.end() ? origin{} : it->second.where;
+	return it == nullptr ? origin{} : it->where;
 }
 
 shell_state::origin shell_state::alias_origin(std::string_view name) const {
@@ -540,12 +546,12 @@ bool shell_state::lookup(std::string_view name, std::string_view& value) const {
 	// An entry that holds nothing but a readonly flag - `readonly x` on an unset x -
 	// is ABSENT to every reader: `${x-unset}` says unset in dash too, and reporting
 	// it as an empty string would make `set -u` accept it.
-	if (it != _vars.end() && it->second.assigned) {
+	if (it != nullptr && it->assigned) {
 		// An Array is not a scalar, and every caller of this asks a scalar
 		// question (#283).
-		if (it->second.array_slot != 0)
+		if (it->array_slot != 0)
 			return false;
-		value = it->second.value;
+		value = it->value;
 		return true;
 	}
 	// `LINENO` LAST, so an explicit assignment wins (#76). POSIX says the shell
@@ -611,8 +617,8 @@ bool shell_state::home_directory_of(std::string_view user, std::string_view& out
 }
 
 std::string_view shell_state::ifs() const {
-	// THE ENTRY IS CACHED, NOT THE VALUE (#327). _vars is node-based, so the
-	// address of IFS's entry holds across every insert and rehash and changes
+	// THE ENTRY IS CACHED, NOT THE VALUE (#327). _vars's slots never move (#350),
+	// so the address of IFS's entry holds across every insert and rehash and changes
 	// only when the entry is erased - and every erase clears the cache. Reading
 	// the value through it on each call means an assignment, `local IFS`, scope
 	// exit and an `IFS=x cmd` prefix and its restore need no invalidation of
@@ -620,9 +626,9 @@ std::string_view shell_state::ifs() const {
 	// so the insert that brings it back cannot be missed.
 	if (_ifs_entry == nullptr) {
 		const auto it = _vars.find("IFS");
-		if (it == _vars.end())
+		if (it == nullptr)
 			return _ifs_default;
-		_ifs_entry = &it->second;
+		_ifs_entry = it;
 	}
 	// POSIX: when IFS is unset, splitting behaves as if it were space-tab-newline.
 	// When it is set but empty, no splitting happens at all - which is why this
@@ -797,9 +803,9 @@ bool shell_state::set_exported(std::string_view name, std::string_view value, or
 // console and which has no flag to carry.
 void shell_state::mark_assigned_exported(std::string_view name) {
 	const auto it = _vars.find(name);
-	if (it == _vars.end() || it->second.exported)
+	if (it == nullptr || it->exported)
 		return;
-	it->second.exported = true;
+	it->exported = true;
 	note_write(true);
 }
 
@@ -837,11 +843,11 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 	// does, verified with `dash -a -c 'for i in 1; do sh -c "echo \${i-unset}"; done'`.
 	const bool exported = _options.all_export;
 	const auto it = _vars.find(name);
-	if (it != _vars.end()) {
+	if (it != nullptr) {
 		// POSIX: a readonly variable cannot be assigned to. Refused here, in the
 		// ONE place every assignment funnels through, so `x=1`, a `for` variable,
 		// `read`, `getopts`, `${x=1}` and `$((x=1))` cannot each forget it.
-		if (it->second.readonly)
+		if (it->readonly)
 			return false;
 		// The hooks come after the readonly test, because an assignment that was
 		// REFUSED must not restart getopts or forget the hashed commands as a side
@@ -850,40 +856,39 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 			return false;
 		// `typeset -i`, `-u`, `-L` and the rest (#285): one byte test here is
 		// all a variable without them pays.
-		if ((it->second.attrs & kValueAttributes) != 0) [[unlikely]] {
+		if ((it->attrs & kValueAttributes) != 0) [[unlikely]] {
 			if (where != nullptr)
-				it->second.where = *where;
-			return set_with_attributes(it->second, name, value);
+				it->where = *where;
+			return set_with_attributes(*it, name, value);
 		}
 		// The environment moves unless the name was already in it with this
 		// very value: `PATH="$PATH"` and a `cd .` rebuild nothing (#288).
-		const bool unchanged = in_environment(it->second) && it->second.value == value;
+		const bool unchanged = in_environment(*it) && it->value == value;
 		// A scalar write over an Array makes the name a scalar again (#283),
 		// except under ksharrays, where it is a write to `name[0]` (#345).
-		if (it->second.array_slot != 0) [[unlikely]] {
+		if (it->array_slot != 0) [[unlikely]] {
 			if (_options.on(zsh_opt::opt::ksharrays))
 				return set_element(name, 1, value);
-			release_array(it->second);
+			release_array(*it);
 		}
 		// Assigned into the string it has: a value that fits reuses its storage,
 		// so a re-set allocates nothing (#276).
-		it->second.value = value;
-		it->second.exported = it->second.exported || exported;
-		it->second.assigned = true;
+		it->value = value;
+		it->exported = it->exported || exported;
+		it->assigned = true;
 		if (where != nullptr)
-			it->second.where = *where;
-		note_write(it->second.exported && !unchanged);
+			it->where = *where;
+		note_write(it->exported && !unchanged);
 		return true;
 	}
 	if (hooked && !run_assignment_hooks(name, value)) [[unlikely]]
 		return false;
 	// Key and value built in the node, each copied once from the caller's bytes.
 	if (still_to_come > 1)
-		reserve_more(_vars, still_to_come);
-	const auto placed = _vars.emplace(std::piecewise_construct, std::forward_as_tuple(name),
-	                                  std::forward_as_tuple(value, exported));
+		_vars.reserve(_vars.size() + still_to_come);
+	variable* const placed = _vars.try_emplace(name, value, exported).first;
 	if (where != nullptr)
-		placed.first->second.where = *where;
+		placed->where = *where;
 	note_write(exported);
 	return true;
 }
@@ -897,13 +902,13 @@ bool shell_state::set_exported(std::string_view name, std::string_view value) {
 
 void shell_state::mark_exported(std::string_view name) {
 	const auto it = _vars.find(name);
-	if (it != _vars.end()) {
-		if (it->second.exported)
+	if (it != nullptr) {
+		if (it->exported)
 			return;
-		it->second.exported = true;
+		it->exported = true;
 		// Only a value enters the environment; a bare mark on an unset name or an
 		// Array changes nothing a child sees.
-		note_write(in_environment(it->second));
+		note_write(in_environment(*it));
 		return;
 	}
 	// Exported and UNSET, which is the whole of POSIX's "the export attribute is
@@ -913,36 +918,36 @@ void shell_state::mark_exported(std::string_view name) {
 	// `${x:-empty}` stay distinguishable, and environment_block() leaves it out, so
 	// a child sees NOTHING rather than `x=`. Measured: `dash -c 'export A; env'`
 	// prints no A line, and `sh -c 'echo ${A-unset}'` under it says unset (#71).
-	_vars.emplace(std::string(name), variable{std::string{}, true, false, false});
+	_vars.try_emplace(name, std::string_view{}, true, false, false);
 }
 
 void shell_state::unmark_exported(std::string_view name) {
 	const auto it = _vars.find(name);
-	if (it == _vars.end() || !it->second.exported)
+	if (it == nullptr || !it->exported)
 		return;
-	note_write(in_environment(it->second));
-	it->second.exported = false;
+	note_write(in_environment(*it));
+	it->exported = false;
 }
 
 void shell_state::mark_readonly(std::string_view name) {
 	const auto it = _vars.find(name);
-	if (it != _vars.end()) {
-		it->second.readonly = true;
+	if (it != nullptr) {
+		it->readonly = true;
 		return;
 	}
 	// Readonly and UNSET: the entry exists only to hold the flag, so lookup() and
 	// the environment block both skip it until something assigns.
-	_vars.emplace(std::string(name), variable{std::string{}, false, true, false});
+	_vars.try_emplace(name, std::string_view{}, false, true, false);
 }
 
 void shell_state::unmark_readonly(std::string_view name) {
-	if (const auto it = _vars.find(name); it != _vars.end())
-		it->second.readonly = false;
+	if (const auto it = _vars.find(name); it != nullptr)
+		it->readonly = false;
 }
 
 bool shell_state::is_readonly(std::string_view name) const {
 	const auto it = _vars.find(name);
-	return it != _vars.end() && it->second.readonly;
+	return it != nullptr && it->readonly;
 }
 
 void shell_state::report_readonly(std::string_view who, std::string_view name) {
@@ -979,14 +984,14 @@ bool shell_state::take_readonly_report() noexcept {
 std::vector<shell_state::variable_row> shell_state::variables() const {
 	std::vector<variable_row> rows;
 	rows.reserve(_vars.size());
-	for (const auto& [name, var] : _vars) {
+	_vars.for_each([&](std::string_view name, const variable& var) {
 		variable_row row{name, var.value, var.assigned, var.exported, var.readonly, false, {}};
 		if (var.array_slot != 0) {
 			row.is_array = true;
 			row.elements = view_of(var);
 		}
 		rows.push_back(row);
-	}
+	});
 	std::sort(rows.begin(), rows.end(),
 	          [](const variable_row& a, const variable_row& b) { return a.name < b.name; });
 	return rows;
@@ -996,19 +1001,19 @@ bool shell_state::unset(std::string_view name) {
 	// POSIX: unsetting a readonly variable is an error. Checked before the OPTIND
 	// hook, so a refused `unset OPTIND` does not restart getopts as a side effect
 	// of failing.
-	if (const auto it = _vars.find(name); it != _vars.end()) {
-		if (it->second.readonly)
+	if (const auto it = _vars.find(name); it != nullptr) {
+		if (it->readonly)
 			return false;
 		if (name == "OPTIND")
 			_getopts_offset = 0;  // same restart as an assignment; see set()
 		if (name == "FUNCNEST")
 			note_function_nest(nullptr);
 		note_history_setting(name, nullptr);
-		note_write(in_environment(it->second));
-		if (it->second.array_slot != 0)
-			release_array(it->second);
-		if (it->second.attrs != 0)
-			clear_attributes(it->second, name);
+		note_write(in_environment(*it));
+		if (it->array_slot != 0)
+			release_array(*it);
+		if (it->attrs != 0)
+			clear_attributes(*it, name);
 		erase_variable(it);
 		return true;
 	}
@@ -1092,7 +1097,7 @@ bool shell_state::set_optind(size_t index, size_t offset) {
 
 bool shell_state::is_exported(std::string_view name) const {
 	const auto it = _vars.find(name);
-	return it != _vars.end() && it->second.exported;
+	return it != nullptr && it->exported;
 }
 
 // The one table of POSIX shell options.
@@ -1239,7 +1244,7 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 		}
 	}
 	const auto it = _vars.find(name);
-	if (it != _vars.end() && it->second.readonly)
+	if (it != nullptr && it->readonly)
 		return nullptr;
 	// The hooks every write runs, after the readonly test as set_variable's are.
 	if (name == "OPTIND")
@@ -1248,29 +1253,27 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 		_commands.clear();
 	if (name == "FUNCNEST")
 		note_function_nest(nullptr);
-	if (it != _vars.end()) {
+	if (it != nullptr) {
 		// An Array is never in the environment, so an exported scalar about to
 		// become one leaves it (#288). Bumped here, before the write, because
 		// every Array writer passes through; one that is then refused costs a
 		// spare rebuild and nothing else.
-		note_write(in_environment(it->second));
-		it->second.exported = it->second.exported || _options.all_export;
+		note_write(in_environment(*it));
+		it->exported = it->exported || _options.all_export;
 		// An Array carries -U and no value attribute (#285): zsh's `typeset
 		// -R10 a=(x y)` justifies nothing.
-		if ((it->second.attrs & kValueAttributes) != 0) [[unlikely]] {
-			const uint8_t keep = it->second.attrs & attr_unique;
-			clear_attributes(it->second, name);
-			it->second.attrs = keep;
+		if ((it->attrs & kValueAttributes) != 0) [[unlikely]] {
+			const uint8_t keep = it->attrs & attr_unique;
+			clear_attributes(*it, name);
+			it->attrs = keep;
 		}
-		return &it->second;
+		return it;
 	}
 	note_write(false);
-	const auto placed = _vars.emplace(std::piecewise_construct, std::forward_as_tuple(name),
-	                                  std::forward_as_tuple(std::string_view{},
-	                                                        _options.all_export));
-	placed.first->second.assigned = false;  // fill_array assigns it, or nothing does
+	variable* const placed = _vars.try_emplace(name, std::string_view{}, _options.all_export).first;
+	placed->assigned = false;  // fill_array assigns it, or nothing does
 	created = true;
-	return &placed.first->second;
+	return placed;
 }
 
 bool shell_state::fill_array(variable& v, std::span<const std::string_view> elements,
@@ -1510,28 +1513,28 @@ bool shell_state::append_element(std::string_view name, int64_t index, std::stri
 
 bool shell_state::clear_element(std::string_view name, int64_t index) {
 	const auto it = _vars.find(name);
-	if (it == _vars.end() || it->second.array_slot == 0)
+	if (it == nullptr || it->array_slot == 0)
 		return true;
-	if (it->second.readonly)
+	if (it->readonly)
 		return false;
-	const auto count = static_cast<int64_t>(storage_of(it->second).ends.size());
+	const auto count = static_cast<int64_t>(storage_of(*it).ends.size());
 	const int64_t i = index < 0 ? count + 1 + index : index;
 	if (i < 1 || i > count)
 		return true;
 	const std::string_view blank[] = {std::string_view{}};
-	return replace_elements(storage_of(it->second), static_cast<size_t>(i - 1),
+	return replace_elements(storage_of(*it), static_cast<size_t>(i - 1),
 	                        static_cast<size_t>(i), blank);
 }
 
 bool shell_state::is_array(std::string_view name) const {
 	const auto it = _vars.find(name);
-	return it != _vars.end() && it->second.array_slot != 0;
+	return it != nullptr && it->array_slot != 0;
 }
 
 size_t shell_state::array_length(std::string_view name) const {
 	const auto it = _vars.find(name);
-	return it == _vars.end() || it->second.array_slot == 0 ? 0
-	                                                        : storage_of(it->second).ends.size();
+	return it == nullptr || it->array_slot == 0 ? 0
+	                                                        : storage_of(*it).ends.size();
 }
 
 bool shell_state::lookup_value(std::string_view name, parameter_value& out) const {
@@ -1539,14 +1542,14 @@ bool shell_state::lookup_value(std::string_view name, parameter_value& out) cons
 	// and LINENO are answered by lookup(), and none of them is an Array.
 	if (_editor_console == nullptr) {
 		const auto it = _vars.find(name);
-		if (it != _vars.end() && it->second.assigned) {
-			if (it->second.array_slot != 0) {
+		if (it != nullptr && it->assigned) {
+			if (it->array_slot != 0) {
 				out.is_array = true;
-				out.elements = view_of(it->second);
+				out.elements = view_of(*it);
 				return true;
 			}
 			out.is_array = false;
-			out.scalar = it->second.value;
+			out.scalar = it->value;
 			return true;
 		}
 		if (name != "LINENO")
@@ -1556,10 +1559,10 @@ bool shell_state::lookup_value(std::string_view name, parameter_value& out) cons
 	if (lookup(name, out.scalar))
 		return true;
 	const auto it = _vars.find(name);
-	if (it == _vars.end() || !it->second.assigned || it->second.array_slot == 0)
+	if (it == nullptr || !it->assigned || it->array_slot == 0)
 		return false;
 	out.is_array = true;
-	out.elements = view_of(it->second);
+	out.elements = view_of(*it);
 	return true;
 }
 
@@ -1567,10 +1570,10 @@ shell_state::saved_value shell_state::save_value(std::string_view name) const {
 	saved_value saved;
 	saved.name.assign(name);
 	const auto it = _vars.find(name);
-	if (it != _vars.end() && it->second.assigned && it->second.array_slot != 0) {
+	if (it != nullptr && it->assigned && it->array_slot != 0) {
 		saved.was_set = true;
 		saved.was_array = true;
-		const array_storage& a = storage_of(it->second);
+		const array_storage& a = storage_of(*it);
 		saved.bytes = a.bytes;
 		saved.ends = a.ends;
 		return saved;
@@ -1606,23 +1609,29 @@ char** shell_state::environment_block() {
 		return _env_pointers.data();
 	// Sized first, so the bytes are placed once and no pointer is taken into a
 	// buffer that could still move.
+	//
+	// IN TABLE ORDER, which since #350 is the order the names were first set:
+	// the inherited environment as it came, then what this shell added. The
+	// node map's order was its hash order. Nothing reads the order - POSIX
+	// leaves it unspecified, and every listing the shell prints (`set`,
+	// `export -p`, `typeset -p`) sorts through variables().
 	size_t bytes = 0;
 	size_t count = 0;
-	for (const auto& [name, var] : _vars) {
+	_vars.for_each([&](std::string_view name, const variable& var) {
 		// An Array is never exported: zsh accepts `export f` on one and puts
 		// nothing in the environment, and so does this (#283).
 		if (!in_environment(var))
-			continue;
+			return;
 		bytes += name.size() + 1 + var.value.size() + 1;
 		++count;
-	}
+	});
 	_env_bytes.resize(bytes);
 	_env_pointers.clear();
 	_env_pointers.reserve(count + 1);
 	char* at = _env_bytes.data();
-	for (const auto& [name, var] : _vars) {
+	_vars.for_each([&](std::string_view name, const variable& var) {
 		if (!in_environment(var))
-			continue;
+			return;
 		_env_pointers.push_back(at);
 		std::memcpy(at, name.data(), name.size());
 		at += name.size();
@@ -1630,7 +1639,7 @@ char** shell_state::environment_block() {
 		std::memcpy(at, var.value.data(), var.value.size());
 		at += var.value.size();
 		*at++ = '\0';
-	}
+	});
 	_env_pointers.push_back(nullptr);
 	_env_built = _export_gen;
 	++_env_rebuilds;
@@ -1834,9 +1843,9 @@ bool shell_state::derive_value(uint8_t attrs, uint32_t width, std::string_view r
 
 bool shell_state::set_with_attributes(variable& v, std::string_view name, std::string_view value) {
 	auto found = _attribute_extras.find(name);
-	if (found == _attribute_extras.end())
-		found = _attribute_extras.emplace(std::string(name), attribute_extra{}).first;
-	attribute_extra& extra = found->second;
+	if (found == nullptr)
+		found = _attribute_extras.try_emplace(name).first;
+	attribute_extra& extra = *found;
 	std::string number;
 	if ((v.attrs & attr_integer) != 0) {
 		if (!derive_value(attr_integer, 0, value, number, true))
@@ -1866,7 +1875,7 @@ bool shell_state::set_with_attributes(variable& v, std::string_view name, std::s
 void shell_state::clear_attributes(variable& v, std::string_view name) noexcept {
 	if ((v.attrs & kValueAttributes) != 0) {
 		const auto it = _attribute_extras.find(name);
-		if (it != _attribute_extras.end())
+		if (it != nullptr)
 			_attribute_extras.erase(it);
 	}
 	v.attrs = 0;
@@ -1894,26 +1903,26 @@ void shell_state::make_unique(variable& v) {
 
 uint8_t shell_state::attributes(std::string_view name) const noexcept {
 	const auto it = _vars.find(name);
-	return it == _vars.end() ? 0 : it->second.attrs;
+	return it == nullptr ? 0 : it->attrs;
 }
 
 uint32_t shell_state::attribute_width(std::string_view name) const noexcept {
 	const auto it = _attribute_extras.find(name);
-	return it == _attribute_extras.end() ? 0 : it->second.width;
+	return it == nullptr ? 0 : it->width;
 }
 
 bool shell_state::assigned_text(std::string_view name, std::string_view& out) const {
 	const auto it = _vars.find(name);
-	if (it == _vars.end() || !it->second.assigned || it->second.array_slot != 0)
+	if (it == nullptr || !it->assigned || it->array_slot != 0)
 		return false;
-	if ((it->second.attrs & kValueAttributes) != 0) {
+	if ((it->attrs & kValueAttributes) != 0) {
 		const auto extra = _attribute_extras.find(name);
-		if (extra != _attribute_extras.end()) {
-			out = extra->second.raw;
+		if (extra != nullptr) {
+			out = extra->raw;
 			return true;
 		}
 	}
-	out = it->second.value;
+	out = it->value;
 	return true;
 }
 
@@ -1921,9 +1930,9 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
                                     uint32_t width) {
 	t_refusal = nullptr;
 	const auto it = _vars.find(name);
-	if (it == _vars.end())
+	if (it == nullptr)
 		return true;
-	variable& v = it->second;
+	variable& v = *it;
 	if (v.readonly && (on != 0 || off != 0))
 		return false;
 	if (v.array_slot != 0) {
@@ -1939,9 +1948,9 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 		// The last value attribute gone: the value is the text as assigned again.
 		if ((v.attrs & kValueAttributes) != 0) {
 			const auto extra = _attribute_extras.find(name);
-			if (extra != _attribute_extras.end()) {
+			if (extra != nullptr) {
 				if (v.assigned)
-					v.value = std::move(extra->second.raw);
+					v.value = std::move(extra->raw);
 				_attribute_extras.erase(extra);
 			}
 			note_write(in_environment(v));
@@ -1952,13 +1961,13 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 	std::string raw;
 	if ((v.attrs & kValueAttributes) != 0) {
 		const auto extra = _attribute_extras.find(name);
-		if (extra != _attribute_extras.end())
-			raw = extra->second.raw;
+		if (extra != nullptr)
+			raw = extra->raw;
 	} else {
 		raw = v.value;
 	}
 	const uint8_t was = v.attrs;
-	attribute_extra& extra = _attribute_extras[std::string(name)];
+	attribute_extra& extra = _attribute_extras[name];
 	const uint32_t was_width = extra.width;
 	if (width != 0)
 		extra.width = width;
@@ -1971,7 +1980,7 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 	if (!set_with_attributes(v, name, raw)) {
 		v.attrs = was;
 		if ((was & kValueAttributes) == 0) {
-			_attribute_extras.erase(std::string(name));
+			_attribute_extras.erase(name);
 		} else {
 			extra.raw = std::move(raw);
 			extra.width = was_width;
@@ -1984,13 +1993,13 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 bool shell_state::append_scalar(std::string_view name, std::string_view value) {
 	if (_editor_console == nullptr) {
 		const auto it = _vars.find(name);
-		if (it != _vars.end() && it->second.assigned && it->second.array_slot == 0 &&
-		    (it->second.attrs & kValueAttributes) != 0) [[unlikely]] {
+		if (it != nullptr && it->assigned && it->array_slot == 0 &&
+		    (it->attrs & kValueAttributes) != 0) [[unlikely]] {
 			const auto extra = _attribute_extras.find(name);
-			std::string joined = extra != _attribute_extras.end() ? extra->second.raw
-			                                                      : it->second.value;
+			std::string joined = extra != nullptr ? extra->raw
+			                                                      : it->value;
 			// zsh: `+=` on an integer adds.
-			if ((it->second.attrs & attr_integer) != 0) {
+			if ((it->attrs & attr_integer) != 0) {
 				joined.insert(0, "(");
 				joined.append(")+(");
 				joined.append(value);
@@ -2025,48 +2034,49 @@ void shell_state::run_rebinding_hooks(std::string_view name, const std::string_v
 bool shell_state::make_local(std::string_view name) {
 	const auto it = _vars.find(name);
 	const auto fresh = [&] {
-		_vars.emplace(std::piecewise_construct, std::forward_as_tuple(name),
-		              std::forward_as_tuple(std::string_view{}, false));
+		_vars.try_emplace(name, std::string_view{}, false);
 		note_write(false);
 		const std::string_view empty;
 		run_rebinding_hooks(name, &empty);
 	};
 	if (_scope_marks.empty()) {
-		if (it != _vars.end())
+		if (it != nullptr)
 			return false;
 		fresh();
 		return true;
 	}
 	for (size_t i = _scope_marks.back(); i < _shadowed.size(); ++i) {
-		if (_shadowed[i].name != name)
+		if (name_of(_shadowed[i]) != name)
 			continue;
 		// Local to this call already. Unset since, it is set and empty again.
-		if (it != _vars.end())
+		if (it != nullptr)
 			return false;
 		fresh();
 		return true;
 	}
 	shadowed record;
-	record.name.assign(name);
-	if (it == _vars.end()) {
+	record.name_at = static_cast<uint32_t>(_shadowed_names.size());
+	record.name_size = static_cast<uint32_t>(name.size());
+	_shadowed_names.insert(_shadowed_names.end(), name.begin(), name.end());
+	if (it == nullptr) {
 		_shadowed.push_back(std::move(record));
 		fresh();
 		return true;
 	}
 	record.existed = true;
-	const bool was_in_environment = in_environment(it->second);
-	if ((it->second.attrs & kValueAttributes) != 0) {
+	const bool was_in_environment = in_environment(*it);
+	if ((it->attrs & kValueAttributes) != 0) {
 		const auto extra = _attribute_extras.find(name);
-		if (extra != _attribute_extras.end()) {
-			record.extra = std::move(extra->second);
+		if (extra != nullptr) {
+			record.extra = std::move(*extra);
 			record.had_extra = true;
 			_attribute_extras.erase(extra);
 		}
 	}
 	// The hidden binding MOVES: its string and its Array slot go with it, and
 	// nothing is copied.
-	record.saved = std::move(it->second);
-	it->second = variable{std::string_view{}, false};
+	record.saved = std::move(*it);
+	*it = variable{std::string_view{}, false};
 	_shadowed.push_back(std::move(record));
 	note_write(was_in_environment);
 	const std::string_view empty;
@@ -2082,42 +2092,46 @@ void shell_state::leave_function_scope(bool restore_options) noexcept {
 	_scope_marks.pop_back();
 	while (_shadowed.size() > mark) {
 		shadowed& record = _shadowed.back();
+		// Read before the record is popped and its bytes are dropped; nothing
+		// below pushes onto the stack, so the view holds.
+		const std::string_view name = name_of(record);
 		bool environment_changed = false;
-		auto it = _vars.find(record.name);
-		if (it != _vars.end()) {
-			environment_changed = in_environment(it->second);
-			if (it->second.array_slot != 0)
-				release_array(it->second);
-			if (it->second.attrs != 0)
-				clear_attributes(it->second, record.name);
+		auto it = _vars.find(name);
+		if (it != nullptr) {
+			environment_changed = in_environment(*it);
+			if (it->array_slot != 0)
+				release_array(*it);
+			if (it->attrs != 0)
+				clear_attributes(*it, name);
 			if (!record.existed) {
 				erase_variable(it);
-				it = _vars.end();
+				it = nullptr;
 			}
 		}
 		const std::string* restored = nullptr;
 		if (record.existed) {
-			if (it == _vars.end())
-				it = _vars.emplace(record.name, variable{}).first;
-			it->second = std::move(record.saved);
+			if (it == nullptr)
+				it = _vars.try_emplace(name).first;
+			*it = std::move(record.saved);
 			if (record.had_extra)
-				_attribute_extras.insert_or_assign(record.name, std::move(record.extra));
-			environment_changed = environment_changed || in_environment(it->second);
-			if (it->second.assigned && it->second.array_slot == 0)
-				restored = &it->second.value;
+				_attribute_extras.insert_or_assign(name, std::move(record.extra));
+			environment_changed = environment_changed || in_environment(*it);
+			if (it->assigned && it->array_slot == 0)
+				restored = &it->value;
 		}
 		std::string_view value;
 		if (restored != nullptr)
 			value = *restored;
-		run_rebinding_hooks(record.name, restored != nullptr ? &value : nullptr);
+		run_rebinding_hooks(name, restored != nullptr ? &value : nullptr);
 		note_write(environment_changed);
+		_shadowed_names.resize(record.name_at);
 		_shadowed.pop_back();
 	}
 }
 
 uint32_t shell_state::binding_level(std::string_view name) const noexcept {
 	for (size_t r = _shadowed.size(); r-- > 0;) {
-		if (_shadowed[r].name != name)
+		if (name_of(_shadowed[r]) != name)
 			continue;
 		return static_cast<uint32_t>(
 			std::upper_bound(_scope_marks.begin(), _scope_marks.end(), static_cast<uint32_t>(r)) -
