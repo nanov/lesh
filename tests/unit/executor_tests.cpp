@@ -2034,13 +2034,46 @@ TEST_F(ExecutorTest, ShiftRefusesBothWaysWithTheSAMEStatus) {
 // moves an offset now, and the vector is compacted only when more than half of
 // it is dead.
 TEST_F(ExecutorTest, ShiftingParametersOneAtATimeIsLinear) {
-	state.set_positional(std::vector<std::string>(60'000, "p"));
+	const std::vector<std::string_view> many(60'000, "p");
+	state.set_positional(many);
 	EXPECT_EQ(capture("n=0; while [ $# -gt 0 ]; do shift; n=$((n+1)); done; echo $n"),
 	          "60000\n");
 	EXPECT_EQ(capture("set -- a b c d e; shift; shift 2; echo \"$# $1 $*\"; "
 	                  "f() { shift; echo \"$# $1\"; }; f x y z; echo \"$# $1 $@\"; "
 	                  "set -- q; echo \"$# $1\""),
 	          "2 d d e\n2 y\n2 d d e\n1 q\n");
+}
+
+// #350 stage 3: the positional parameters are a frame stack. Each case is a
+// place where something reads them while they change underneath.
+TEST_F(ExecutorTest, PositionalFramesHoldAcrossCallsAndReplacement) {
+	// `for x do` fixes its list when it starts; `set --` in the body reuses the
+	// bytes the old list was in, so the loop must have copied it.
+	EXPECT_EQ(capture("set -- one-long-enough-argument-to-leave-sso b; "
+	                  "for x do set -- z; echo \"$x\"; done; echo \"$*\""),
+	          "one-long-enough-argument-to-leave-sso\nb\nz\n");
+	// `set --` reading the frame it replaces, at the top level and in a call.
+	EXPECT_EQ(capture("set -- a b; set -- \"$@\" \"$@\" c; echo \"$# $*\"; "
+	                  "f() { set -- \"$@\" x; set -- \"$@\" \"$@\"; echo \"$# $*\"; }; "
+	                  "f p; echo \"$# $*\""),
+	          "5 a b a b c\n4 p x p x\n5 a b a b c\n");
+	// A frame per call, each restored on return, shifted or replaced or not.
+	EXPECT_EQ(capture("g() { shift; echo \"g:$# $*\"; set -- r; }; "
+	                  "f() { g \"$@\" extra; echo \"f:$# $*\"; shift 2; echo \"f:$*\"; }; "
+	                  "set -- 1 2 3; f \"$@\"; echo \"top:$# $*\""),
+	          "g:3 2 3 extra\nf:3 1 2 3\nf:3\ntop:3 1 2 3\n");
+	// Slices and $0 read the same frame.
+	EXPECT_EQ(capture("f() { echo \"${@:2:2}|${*: -1}|$#\"; }; f a b c d"), "b c|d|4\n");
+}
+
+// getopts indexes the frame rather than collecting it on every call (#350).
+TEST_F(ExecutorTest, GetoptsWalksAThousandPositionalOptions) {
+	std::string script = "set --";
+	for (int i = 0; i < 1000; ++i)
+		script += i % 2 == 0 ? " -a" : " -b arg";
+	script += " -- tail; n=0; while getopts ab: o; do n=$((n+1)); done; "
+	          "shift $((OPTIND-1)); echo \"$n $*\"";
+	EXPECT_EQ(capture(script), "1000 tail\n");
 }
 
 TEST_F(ExecutorTest, ShiftSilentlyShiftedNothingForABadOperand) {

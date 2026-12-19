@@ -10,6 +10,7 @@
 #include "syntax/parser.h"
 #include "syntax/source_map.h"
 #include "substrate/traits.h"
+#include "leshtl/argument_stack.h"
 #include "leshtl/name_table.h"
 
 #include <array>
@@ -132,9 +133,7 @@ public:
 	[[nodiscard]] std::string_view ifs() const override;
 	[[nodiscard]] int last_status_value() const override { return _last_status; }
 	[[nodiscard]] int process_id_value() const override { return _pid; }
-	[[nodiscard]] size_t positional_count() const override {
-		return _positional.size() - _positional_offset;
-	}
+	[[nodiscard]] size_t positional_count() const override { return _positional.size(); }
 	[[nodiscard]] bool positional_at(size_t index, std::string_view& out) const override;
 	[[nodiscard]] std::string_view script_name_value() const override { return _script_name; }
 	[[nodiscard]] std::string_view option_flags() const override;
@@ -532,18 +531,39 @@ public:
 	// separately from variables because they are not variables: they have no
 	// names, `shift` renumbers them, and a function replaces them for the
 	// duration of a call (#25).
-	void set_positional(std::vector<std::string> args) {
-		_positional = std::move(args);
-		_positional_offset = 0;
+	//
+	// A FRAME STACK (#350 stage 3): a call pushes a frame and its return pops
+	// it; `set --` replaces the top frame. The bytes are packed, so neither
+	// allocates per argument and a warm call allocates nothing. A view from
+	// positional_at survives a push and a pop above it, and `shift`; `set --`
+	// in the same frame invalidates it (tl::argument_stack says why), so a
+	// reader that runs code before it is done with the views copies them.
+	//
+	// The argv forms take a NULL-terminated array, as a command's argv is.
+	void set_positional(char* const* argv) {
+		_positional.replace(argv_count(argv),
+		                    [argv](size_t i) { return std::string_view{argv[i]}; });
 	}
-	// The parameters, MOVED out - what a function call saves and puts back with
-	// set_positional. A move, so a call costs nothing per argument the caller has.
-	[[nodiscard]] std::vector<std::string> take_positional() {
-		_positional.erase(_positional.begin(),
-		                  _positional.begin() + static_cast<long>(_positional_offset));
-		_positional_offset = 0;
-		return std::move(_positional);
+	void set_positional(std::span<const std::string_view> args) {
+		_positional.replace(args.size(), [args](size_t i) { return args[i]; });
 	}
+	void push_positional(char* const* argv) {
+		_positional.push(argv_count(argv),
+		                 [argv](size_t i) { return std::string_view{argv[i]}; });
+	}
+	void pop_positional() noexcept { _positional.pop(); }
+	// Frames on the positional stack: 1 at the top level, one more per call.
+	[[nodiscard]] size_t positional_depth() const noexcept { return _positional.depth(); }
+
+private:
+	[[nodiscard]] static size_t argv_count(char* const* argv) noexcept {
+		size_t n = 0;
+		while (argv[n] != nullptr)
+			++n;
+		return n;
+	}
+
+public:
 	void set_script_name(std::string name) { _script_name = std::move(name); }
 
 	// --- where the shell is (#76) ----------------------------------------------
@@ -684,7 +704,8 @@ public:
 	}
 
 	// POSIX: `shift n` discards the first n, and is an error if n exceeds $#.
-	[[nodiscard]] bool shift_positional(size_t n);
+	// O(1): the frame's start moves and no byte does (#273, #350).
+	[[nodiscard]] bool shift_positional(size_t n) { return _positional.shift(n); }
 
 	// The path to this shell's own executable, resolved once at startup.
 	//
@@ -1600,12 +1621,6 @@ private:
 		return mapper.source().data() == source.data() &&
 		       mapper.source().size() == source.size();
 	}
-	std::vector<std::string> _positional;
-	// How many of _positional's front entries `shift` has discarded (#273). A
-	// shift moves this instead of every remaining parameter, and the dead front
-	// is erased only once it is more than half the vector, so draining N
-	// parameters one at a time is O(N) rather than O(N^2).
-	size_t _positional_offset = 0;
 	// $0 for a state nobody invoked - a unit test's, chiefly. A real shell always
 	// overrides it: parse_invocation names $0 from an operand or from argv[0], so
 	// this literal is never what a running shell reports. It WAS, for every
@@ -1782,6 +1797,14 @@ private:
 	emulation_mode _emulation;
 	uint32_t _sticky = 0;
 	std::vector<sticky_emulation> _stickies;
+
+	// The positional parameters, one frame per function call in progress (#350
+	// stage 3). Its inline block, offsets and frames mean a start with short
+	// arguments and shallow calls allocate nothing. About 1.1 KB, which is why it sits here
+	// with _vars after everything else rather than where the vector it replaced
+	// was: the members declared after it would have moved 1 KB further from the
+	// object's base for it. Its own counters come before its inline storage.
+	lesh::tl::argument_stack<> _positional;
 
 	// THE VARIABLE TABLE (#350 stage 2): a flat index over slots that never
 	// move, so a `variable*` and the views into its value hold across inserts,

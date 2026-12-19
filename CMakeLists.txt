@@ -182,6 +182,7 @@ enable_testing()
 # `substrate/assert.h`, a macro with no object code.
 add_library(lesh_leshtl INTERFACE
 	src/leshtl/arena.h
+	src/leshtl/argument_stack.h
 	src/leshtl/arena_array.h
 	src/leshtl/arena_blocks.h
 	src/leshtl/hash.h

@@ -1622,12 +1622,8 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 		state.mutable_opts().verbose = false;
 		++i;
 	}
-	if (argv[i] != nullptr || separator) {
-		std::vector<std::string> positional;
-		for (; argv[i] != nullptr; ++i)
-			positional.emplace_back(argv[i]);
-		state.set_positional(std::move(positional));
-	}
+	if (argv[i] != nullptr || separator)
+		state.set_positional(argv + i);  // straight into the frame (#350 stage 3)
 	return {0};
 }
 
@@ -2314,21 +2310,37 @@ bool is_name(std::string_view text) {
 // The arguments getopts parses: the `arg...` operands when given, and the
 // positional parameters otherwise.
 //
-// Views, not copies: the positional parameters outlive the call and nothing here
-// assigns to them. `state.set()` on OPTIND or OPTARG cannot invalidate them
-// either - they live in a separate vector.
-std::vector<std::string_view> getopts_arguments(const shell_state& state, char** argv) {
-	std::vector<std::string_view> args;
-	if (argv[3] != nullptr) {
-		for (size_t i = 3; argv[i] != nullptr; ++i)
-			args.emplace_back(argv[i]);
-		return args;
+// INDEXED, NOT COLLECTED (#350 stage 3): each call reads the one or two words it
+// needs, so a `while getopts` loop over n arguments is O(n) where building a
+// list of all of them on every call made it O(n^2). Views, not copies: nothing
+// here assigns to the positional parameters, and `state.set()` on OPTIND or
+// OPTARG cannot move them - they are not variables.
+class getopts_arguments {
+public:
+	getopts_arguments(const shell_state& state, char** argv) : _state(state) {
+		if (argv[3] != nullptr) {
+			_operands = argv + 3;
+			while (_operands[_count] != nullptr)
+				++_count;
+		} else {
+			_count = state.positional_count();
+		}
 	}
-	for (size_t i = 1; i <= state.positional_count(); ++i)
-		if (std::string_view value; state.positional_at(i, value))
-			args.push_back(value);
-	return args;
-}
+	[[nodiscard]] size_t size() const noexcept { return _count; }
+	// 0-based, as the vector this replaced was.
+	[[nodiscard]] std::string_view operator[](size_t at) const noexcept {
+		if (_operands != nullptr)
+			return _operands[at];
+		std::string_view value;
+		std::ignore = _state.positional_at(at + 1, value);
+		return value;
+	}
+
+private:
+	const shell_state& _state;
+	char** _operands = nullptr;
+	size_t _count = 0;
+};
 
 // One option per call, with the state split between the OPTIND variable and the
 // within-word offset beside it (shell_state::getopts_offset).
@@ -2385,7 +2397,7 @@ int getopts_step(shell_state& state, char** argv, bool& refused) {
 	const bool quiet = !optstring.empty() && optstring[0] == ':';
 	const std::string_view letters = quiet ? optstring.substr(1) : optstring;
 
-	const std::vector<std::string_view> args = getopts_arguments(state, argv);
+	const getopts_arguments args{state, argv};
 
 	// OPTIND is read back from the variable on every call. That is the point of
 	// keeping it there: a caller's `OPTIND=1` has to be obeyed, and a hidden

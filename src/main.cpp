@@ -346,10 +346,7 @@ int main(int argc, char **argv) {
 	// for an ordinary one.
 	if (inv.command_name != nullptr)
 		state.set_script_name(inv.command_name);
-	std::vector<std::string> args;
-	for (int a = i; a < argc; ++a)
-		args.emplace_back(argv[a]);
-	state.set_positional(std::move(args));
+	state.set_positional(argv + i);
 
 	if (command_string)
 		// `-c` does not echo under `set -v`; see run_shell.
