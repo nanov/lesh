@@ -1,6 +1,7 @@
 #include "leshtl/argument_stack.h"
 #include "leshtl/decimal.h"
 #include "leshtl/nul_terminated.h"
+#include "leshtl/function.h"
 #include "leshtl/function_ref.h"
 #include "leshtl/heap.h"
 #include "leshtl/hash.h"
@@ -14,12 +15,14 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -538,6 +541,57 @@ TEST(LeshtlFunctionRef, CallsLambdasFunctionsAndIsNullable) {
 	for (int i = 1; i <= 4; ++i)
 		add(i);
 	EXPECT_EQ(total, 10);
+}
+
+TEST(LeshtlFunction, OwnsSmallAndLargeCallablesAndMovesThem) {
+	lesh::tl::function<int(int)> none;
+	EXPECT_FALSE(none);
+	lesh::tl::function<int(int)> f{doubled};
+	EXPECT_TRUE(f);
+	EXPECT_EQ(f(4), 8);
+
+	// Inline: a lambda with one small capture.
+	int calls = 0;
+	lesh::tl::function<int(int)> small{[&calls](int x) {
+		++calls;
+		return x + 1;
+	}};
+	EXPECT_EQ(small(1), 2);
+	EXPECT_EQ(calls, 1);
+
+	// On the heap: a capture larger than the inline buffer, whose bytes must
+	// survive moves of the owner.
+	std::string big(100, 'q');
+	lesh::tl::function<std::size_t()> large{[big, pad = std::array<char, 64>{}] {
+		return big.size() + pad.size();
+	}};
+	lesh::tl::function<std::size_t()> moved{std::move(large)};
+	EXPECT_FALSE(large);
+	EXPECT_EQ(moved(), 164u);
+	large = std::move(moved);
+	EXPECT_EQ(large(), 164u);
+	large = nullptr;
+	EXPECT_FALSE(large);
+
+	// A list of them relocates on growth, as the reload journal's does, and each
+	// captured string is destroyed exactly once (ASan/LSan would say otherwise).
+	lesh::tl::vector<lesh::tl::function<std::size_t()>> list;
+	for (int i = 0; i < 40; ++i) {
+		std::string text(static_cast<std::size_t>(i), 'x');
+		if (i % 2 == 0)
+			list.emplace_back([text] { return text.size(); });
+		else
+			list.emplace_back([text, pad = std::array<char, 64>{}] { return text.size() + pad.size(); });
+	}
+	std::size_t total = 0;
+	for (auto& one : list)
+		total += one();
+	EXPECT_EQ(total, (39u * 40u) / 2u + 20u * 64u);
+
+	// A move-only capture.
+	auto owned = std::make_unique<int>(7);
+	lesh::tl::function<int()> unique{[p = std::move(owned)] { return *p; }};
+	EXPECT_EQ(unique(), 7);
 }
 
 TEST(LeshtlStableBytes, AViewSurvivesEveryLaterKeep) {
