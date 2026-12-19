@@ -83,6 +83,62 @@ enum class node_kind : uint16_t {
 	// extended_assignment_flags. With a list, the children are its words
 	// (`word_role::ordinary`), in order.
 	extended_assignment,
+
+	// --- the conditional expression (#320, ADR-0017) --------------------------
+	// `[[ expr ]]`. children: [expr], where expr is one of the five below; none
+	// when the expression is missing, which is then the node's defect.
+	conditional,
+	// A unary test, or a lone operand (`[[ $x ]]` is `-n`). `aux` is a cond_op;
+	// children: [operand], or none for zsh's `[[ -f ]]`, which is the runtime
+	// error "unknown condition". The operator's token is the node's first.
+	cond_unary,
+	// `aux` is a cond_op; children: [left, right].
+	cond_binary,
+	cond_not,  // children: [expr]
+	cond_and,  // children: [left, right]
+	cond_or,   // children: [left, right]
+};
+
+// What a conditional's test is (#320). Resolved by the parser from the
+// operator's text, so the executor switches on a number and never compares a
+// string. Unary first, binary from str_eq.
+enum class cond_op : uint32_t {
+	// `-X` zsh does not know, or a two-byte `-X` standing alone: zsh parses both
+	// and refuses at run time, `unknown condition: -X`, status 2.
+	unknown,
+	nonempty,     // -n, and a lone operand
+	empty,        // -z
+	exists,       // -e -a
+	regular,      // -f
+	directory,    // -d
+	readable,     // -r
+	writable,     // -w
+	executable,   // -x
+	non_empty_file,  // -s
+	symlink,      // -h -L
+	block,        // -b
+	character,    // -c
+	fifo,         // -p
+	socket,       // -S
+	setgid,       // -g
+	setuid,       // -u
+	sticky,       // -k
+	owned,        // -O
+	group_owned,  // -G
+	modified,     // -N: accessed no later than modified
+	terminal,     // -t
+	option,       // -o
+	variable,     // -v
+	// binary
+	str_eq,       // = ==   the right side is a pattern
+	str_ne,       // !=     ditto
+	str_lt,       // <
+	str_gt,       // >
+	regex,        // =~
+	int_eq, int_ne, int_lt, int_le, int_gt, int_ge,
+	newer,        // -nt
+	older,        // -ot
+	same_file,    // -ef
 };
 
 // What an extended_assignment says beyond its head's text.
@@ -142,6 +198,17 @@ enum class word_role : uint32_t {
 	// value_context::redirection_operand as before - the node exists so the
 	// target has a span for a painter and a place for completion to stand (#95).
 	redirect_target = 4,
+	// An operand of `[[ ... ]]` (#320): one value, quote-removed, never split or
+	// globbed - the case subject's treatment.
+	cond_operand = 5,
+	// The right side of `==`, `=` and `!=`: a case pattern's treatment, except
+	// that under `set -o zsh` without `globsubst` an expansion's value is text,
+	// as in zsh (ADR-0017).
+	cond_pattern = 6,
+	// The right side of `=~`: one value for regcomp. Under `set -o zsh` quotes
+	// are only removed, as in zsh; otherwise a quoted byte is a literal one, as
+	// in bash.
+	cond_regex = 7,
 };
 
 enum class parse_error : uint16_t {
@@ -186,6 +253,7 @@ enum class parse_error : uint16_t {
 		case node_kind::subshell:    return "unterminated subshell";
 		case node_kind::brace_group: return "unterminated brace group";
 		case node_kind::extended_assignment: return "unterminated array assignment";
+		case node_kind::conditional: return "unterminated conditional expression";
 		default:                     return nullptr;
 	}
 }
@@ -214,6 +282,14 @@ enum class parse_error : uint16_t {
 		// are the two operands a case clause cannot do without.
 		case node_kind::case_clause: return "case command with no word";
 		case node_kind::case_item:   return "case item with no pattern";
+		// zsh's words for every malformed `[[`: an empty one, an operator with
+		// no operand, two operands with no operator between them (#320).
+		case node_kind::conditional:
+		case node_kind::cond_unary:
+		case node_kind::cond_binary:
+		case node_kind::cond_not:
+		case node_kind::cond_and:
+		case node_kind::cond_or:     return "condition expected";
 		default:                     return nullptr;
 	}
 }

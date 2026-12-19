@@ -1,0 +1,464 @@
+// `[[ ... ]]`, the conditional expression (#320, ADR-0017).
+//
+// The parser has already resolved every operator to a cond_op and every word to
+// its role, so evaluation is a switch on numbers and one expansion per operand.
+// Nothing here forks, and the common tests - a string compare, `-n`/`-z`,
+// `-f`/`-d`, an integer compare and `==` against a pattern - allocate nothing
+// beyond the pool blocks one expander takes.
+
+#include "runtime/executor.h"
+
+#include "runtime/arithmetic.h"
+#include "runtime/builtins.h"
+#include "runtime/diagnostic.h"
+#include "runtime/pattern.h"
+#include "runtime/zsh_options.h"
+#include "substrate/collate.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <climits>
+#include <cstdio>
+#include <cstring>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace lesh::runtime {
+
+using syntax::cond_op;
+using syntax::node;
+using syntax::node_index;
+using syntax::node_kind;
+using syntax::tree;
+
+// --- regex_cache ---------------------------------------------------------------
+
+regex_cache::~regex_cache() {
+	for (entry& e : _entries)
+		if (e.live)
+			regfree(&e.compiled);
+}
+
+namespace {
+
+// regcomp and regexec under the user's LC_CTYPE, and only they: the shell runs in
+// the C locale (substrate/collate.h says why), and `.` must still match `é`.
+class locale_scope {
+public:
+	explicit locale_scope(::locale_t locale) noexcept
+		: _previous(locale != nullptr ? ::uselocale(locale) : nullptr) {}
+	~locale_scope() {
+		if (_previous != nullptr)
+			::uselocale(_previous);
+	}
+	locale_scope(const locale_scope&) = delete;
+	locale_scope& operator=(const locale_scope&) = delete;
+
+private:
+	::locale_t _previous;
+};
+
+} // namespace
+
+const regex_t* regex_cache::get(std::string_view pattern, int flags, ::locale_t locale,
+                                char* error, size_t error_size) {
+	++_clock;
+	entry* victim = &_entries[0];
+	for (entry& e : _entries) {
+		if (e.live && e.flags == flags && e.locale == locale && e.pattern == pattern) {
+			e.used = _clock;
+			return &e.compiled;
+		}
+		if (victim->live && (!e.live || e.used < victim->used))
+			victim = &e;
+	}
+	if (victim->live) {
+		regfree(&victim->compiled);
+		victim->live = false;
+	}
+	victim->pattern.assign(pattern);
+	++_compiles;
+	int rc = 0;
+	{
+		const locale_scope scope{locale};
+		rc = regcomp(&victim->compiled, victim->pattern.c_str(), flags);
+	}
+	if (rc != 0) {
+		regerror(rc, &victim->compiled, error, error_size);
+		return nullptr;
+	}
+	victim->flags = flags;
+	victim->locale = locale;
+	victim->used = _clock;
+	victim->live = true;
+	return &victim->compiled;
+}
+
+// --- evaluation ----------------------------------------------------------------
+
+namespace {
+
+constexpr int kExpansionError = 2;
+// Captures past this many are not reported; regexec still matches the whole.
+constexpr size_t kMaxCaptures = 64;
+
+// A path for the system, NUL-terminated on the stack. False when it cannot be
+// one: longer than PATH_MAX, or holding a NUL - neither names a file.
+bool as_path(std::string_view text, char (&out)[PATH_MAX + 1]) noexcept {
+	if (text.size() > PATH_MAX || text.find('\0') != std::string_view::npos)
+		return false;
+	std::memcpy(out, text.data(), text.size());
+	out[text.size()] = '\0';
+	return true;
+}
+
+// Characters in `text`, counting UTF-8 lead bytes: what zsh's MBEGIN and MEND
+// count in.
+int64_t characters(std::string_view text) noexcept {
+	int64_t n = 0;
+	for (const char c : text)
+		n += (static_cast<unsigned char>(c) & 0xC0) != 0x80;
+	return n;
+}
+
+// A plain decimal integer, optionally signed and blank-padded - nearly every
+// operand of `-lt` - read without the arithmetic evaluator.
+bool plain_decimal(std::string_view text, int64_t& out) noexcept {
+	while (!text.empty() && (text.front() == ' ' || text.front() == '\t'))
+		text.remove_prefix(1);
+	while (!text.empty() && (text.back() == ' ' || text.back() == '\t'))
+		text.remove_suffix(1);
+	bool negative = false;
+	if (!text.empty() && (text[0] == '-' || text[0] == '+')) {
+		negative = text[0] == '-';
+		text.remove_prefix(1);
+	}
+	// A leading zero is octal to the evaluator in some readings; leave it there.
+	if (text.empty() || text.size() > 18 || (text.size() > 1 && text[0] == '0'))
+		return false;
+	int64_t value = 0;
+	for (const char c : text) {
+		if (c < '0' || c > '9')
+			return false;
+		value = value * 10 + (c - '0');
+	}
+	out = negative ? -value : value;
+	return true;
+}
+
+std::string_view digits(int64_t value, char* buffer, size_t size) noexcept {
+	const int n = std::snprintf(buffer, size, "%lld", static_cast<long long>(value));
+	return {buffer, n > 0 ? static_cast<size_t>(n) : 0};
+}
+
+} // namespace
+
+// An operand's one value. False when its expansion failed fatally.
+bool tree_walking_executor::condition_operand(const tree& t, node_index word, expander& ex,
+                                              arena_array<std::string_view>& scratch,
+                                              std::string_view& out) {
+	scratch.truncate(0);
+	(void)ex.expand_word(t, word, scratch);
+	if (expansion_failed(ex))
+		return false;
+	out = scratch.empty() ? std::string_view{} : scratch[0];
+	return true;
+}
+
+// `-eq` and its kind: each operand is an arithmetic expression, as in zsh and
+// bash. 0 or 1 is the answer; anything else is the status to return.
+int tree_walking_executor::condition_integer(std::string_view text, int64_t& out) {
+	if (plain_decimal(text, out))
+		return 0;
+	const arithmetic_result r = evaluate(text, _state);
+	if (!r.ok) {
+		if (!r.assignment_refused)
+			report("bad math expression: %s: \"%.*s\"",
+			       r.error != nullptr ? r.error : "invalid expression",
+			       static_cast<int>(text.size()), text.data());
+		return 1;
+	}
+	out = r.value;
+	return 0;
+}
+
+int tree_walking_executor::condition_unary(const tree& t, const node& self, expander& ex,
+                                           arena_array<std::string_view>& scratch) {
+	const auto op = static_cast<cond_op>(self.aux);
+	if (op == cond_op::unknown || self.children_count == 0) {
+		const std::string_view name = t.text_of_token(t.token_at(self.first_token));
+		report("unknown condition: %.*s", static_cast<int>(name.size()), name.data());
+		return 2;
+	}
+	std::string_view operand;
+	if (!condition_operand(t, t.child_of(self, 0), ex, scratch, operand))
+		return kExpansionError;
+	const auto truth = [](bool b) { return b ? 0 : 1; };
+
+	switch (op) {
+		case cond_op::nonempty: return truth(!operand.empty());
+		case cond_op::empty:    return truth(operand.empty());
+		case cond_op::option:
+			switch (query_option(_state, operand)) {
+				case option_query::on:  return 0;
+				case option_query::off: return 1;
+				case option_query::unknown:
+					report("no such option: %.*s", static_cast<int>(operand.size()),
+					       operand.data());
+					return 3;  // zsh's status for it
+			}
+			return 1;
+		case cond_op::variable: {
+			// `${NAME+1}`, which knows Arrays, elements and the special parameters.
+			std::string text;
+			text.reserve(operand.size() + 5);
+			text.append("${").append(operand).append("+1}");
+			const std::string_view value = ex.expand_value(text, value_context::assignment);
+			if (expansion_failed(ex))
+				return kExpansionError;
+			return truth(!value.empty());
+		}
+		case cond_op::terminal: {
+			int64_t fd = 0;
+			if (const int s = condition_integer(operand, fd); s != 0)
+				return s;
+			return truth(fd >= 0 && fd <= INT32_MAX && isatty(static_cast<int>(fd)) == 1);
+		}
+		default:
+			break;
+	}
+
+	char path[PATH_MAX + 1];
+	if (!as_path(operand, path))
+		return 1;
+	switch (op) {
+		case cond_op::readable:   return truth(access(path, R_OK) == 0);
+		case cond_op::writable:   return truth(access(path, W_OK) == 0);
+		case cond_op::executable: return truth(access(path, X_OK) == 0);
+		default: break;
+	}
+	struct stat info {};
+	if (op == cond_op::symlink)
+		return truth(lstat(path, &info) == 0 && S_ISLNK(info.st_mode));
+	if (stat(path, &info) != 0)
+		return 1;
+	switch (op) {
+		case cond_op::exists:         return 0;
+		case cond_op::regular:        return truth(S_ISREG(info.st_mode));
+		case cond_op::directory:      return truth(S_ISDIR(info.st_mode));
+		case cond_op::non_empty_file: return truth(info.st_size > 0);
+		case cond_op::block:          return truth(S_ISBLK(info.st_mode));
+		case cond_op::character:      return truth(S_ISCHR(info.st_mode));
+		case cond_op::fifo:           return truth(S_ISFIFO(info.st_mode));
+		case cond_op::socket:         return truth(S_ISSOCK(info.st_mode));
+		case cond_op::setgid:         return truth((info.st_mode & S_ISGID) != 0);
+		case cond_op::setuid:         return truth((info.st_mode & S_ISUID) != 0);
+		case cond_op::sticky:         return truth((info.st_mode & S_ISVTX) != 0);
+		case cond_op::owned:          return truth(info.st_uid == geteuid());
+		case cond_op::group_owned:    return truth(info.st_gid == getegid());
+#if defined(__APPLE__)
+		case cond_op::modified:
+			return truth(info.st_atimespec.tv_sec < info.st_mtimespec.tv_sec ||
+			             (info.st_atimespec.tv_sec == info.st_mtimespec.tv_sec &&
+			              info.st_atimespec.tv_nsec <= info.st_mtimespec.tv_nsec));
+#else
+		case cond_op::modified:
+			return truth(info.st_atim.tv_sec < info.st_mtim.tv_sec ||
+			             (info.st_atim.tv_sec == info.st_mtim.tv_sec &&
+			              info.st_atim.tv_nsec <= info.st_mtim.tv_nsec));
+#endif
+		default: return 1;
+	}
+}
+
+int tree_walking_executor::condition_files(cond_op op, std::string_view left,
+                                           std::string_view right) {
+	char a[PATH_MAX + 1];
+	char b[PATH_MAX + 1];
+	struct stat first {};
+	struct stat second {};
+	const bool have_first = as_path(left, a) && stat(a, &first) == 0;
+	const bool have_second = as_path(right, b) && stat(b, &second) == 0;
+	const auto truth = [](bool v) { return v ? 0 : 1; };
+	if (op == cond_op::same_file)
+		return truth(have_first && have_second && first.st_dev == second.st_dev &&
+		             first.st_ino == second.st_ino);
+	// zsh asks both files to exist; bash, like `test`, calls an existing file
+	// newer than a missing one.
+	if (!have_first || !have_second) {
+		if (_state.opts().zsh || (!have_first && !have_second))
+			return 1;
+		return truth(op == cond_op::newer ? have_first : have_second);
+	}
+#if defined(__APPLE__)
+	const timespec& x = first.st_mtimespec;
+	const timespec& y = second.st_mtimespec;
+#else
+	const timespec& x = first.st_mtim;
+	const timespec& y = second.st_mtim;
+#endif
+	const bool newer = x.tv_sec > y.tv_sec || (x.tv_sec == y.tv_sec && x.tv_nsec > y.tv_nsec);
+	const bool older = x.tv_sec < y.tv_sec || (x.tv_sec == y.tv_sec && x.tv_nsec < y.tv_nsec);
+	return truth(op == cond_op::newer ? newer : older);
+}
+
+// `=~` (#320): POSIX ERE through the system's regcomp, compiled once per shell.
+// zsh's $MATCH, $MBEGIN, $MEND and, with groups, $match, $mbegin, $mend; or
+// bash's BASH_REMATCH under sh or ksh emulation or with bashrematch set.
+int tree_walking_executor::condition_regex(std::string_view subject, std::string_view pattern) {
+	int flags = REG_EXTENDED;
+	if (!_state.zsh_option_on(static_cast<size_t>(zsh_opt::kCaseMatch)))
+		flags |= REG_ICASE;
+	const ::locale_t locale = collate::locale();
+	char error[256];
+	const regex_t* re = _regex_cache.get(pattern, flags, locale, error, sizeof error);
+	if (re == nullptr) {
+		report("failed to compile regex: %s", error);
+		return _state.opts().zsh ? 1 : 2;
+	}
+
+	regmatch_t m[kMaxCaptures + 1];
+	const size_t wanted = std::min<size_t>(re->re_nsub + 1, kMaxCaptures + 1);
+	int rc = 0;
+	{
+		const locale_scope scope{locale};
+#ifdef REG_STARTEND
+		m[0].rm_so = 0;
+		m[0].rm_eo = static_cast<regoff_t>(subject.size());
+		rc = regexec(re, subject.data(), wanted, m, REG_STARTEND);
+#else
+		_regex_subject.assign(subject);
+		rc = regexec(re, _regex_subject.c_str(), wanted, m, 0);
+#endif
+	}
+
+	const emulation shell = _state.current_emulation().shell;
+	const bool bash_style = shell == emulation::sh || shell == emulation::ksh ||
+	                        _state.zsh_option_on(static_cast<size_t>(zsh_opt::kBashRematch));
+	if (rc != 0) {
+		// bash empties BASH_REMATCH on a failed match; zsh leaves $MATCH alone.
+		if (bash_style)
+			(void)_state.set_array("BASH_REMATCH", {});
+		return 1;
+	}
+
+	const auto part = [&](size_t i) -> std::string_view {
+		if (m[i].rm_so < 0)
+			return {};
+		return subject.substr(static_cast<size_t>(m[i].rm_so),
+		                      static_cast<size_t>(m[i].rm_eo - m[i].rm_so));
+	};
+	std::string_view parts[kMaxCaptures + 1];
+	for (size_t i = 0; i < wanted; ++i)
+		parts[i] = part(i);
+
+	if (bash_style) {
+		(void)_state.set_array("BASH_REMATCH", std::span<const std::string_view>{parts, wanted});
+		return 0;
+	}
+	char begin_text[24];
+	char end_text[24];
+	const int64_t begin = characters(subject.substr(0, static_cast<size_t>(m[0].rm_so))) + 1;
+	const int64_t end = characters(subject.substr(0, static_cast<size_t>(m[0].rm_eo)));
+	(void)_state.set("MATCH", parts[0]);
+	(void)_state.set("MBEGIN", digits(begin, begin_text, sizeof begin_text));
+	(void)_state.set("MEND", digits(end, end_text, sizeof end_text));
+	if (wanted > 1) {
+		const size_t groups = wanted - 1;
+		char numbers[2][kMaxCaptures][24];
+		std::string_view begins[kMaxCaptures];
+		std::string_view ends[kMaxCaptures];
+		for (size_t g = 0; g < groups; ++g) {
+			const regmatch_t& r = m[g + 1];
+			const int64_t b = r.rm_so < 0 ? -1
+				: characters(subject.substr(0, static_cast<size_t>(r.rm_so))) + 1;
+			const int64_t e = r.rm_so < 0 ? -1
+				: characters(subject.substr(0, static_cast<size_t>(r.rm_eo)));
+			begins[g] = digits(b, numbers[0][g], sizeof numbers[0][g]);
+			ends[g] = digits(e, numbers[1][g], sizeof numbers[1][g]);
+		}
+		(void)_state.set_array("match", std::span<const std::string_view>{parts + 1, groups});
+		(void)_state.set_array("mbegin", std::span<const std::string_view>{begins, groups});
+		(void)_state.set_array("mend", std::span<const std::string_view>{ends, groups});
+	}
+	return 0;
+}
+
+int tree_walking_executor::condition_binary(const tree& t, const node& self, expander& ex,
+                                            arena_array<std::string_view>& scratch) {
+	const auto op = static_cast<cond_op>(self.aux);
+	std::string_view left;
+	std::string_view right;
+	if (!condition_operand(t, t.child_of(self, 0), ex, scratch, left))
+		return kExpansionError;
+	if (!condition_operand(t, t.child_of(self, 1), ex, scratch, right))
+		return kExpansionError;
+	const auto truth = [](bool b) { return b ? 0 : 1; };
+	switch (op) {
+		case cond_op::str_eq: return truth(pattern_match(right, left));
+		case cond_op::str_ne: return truth(!pattern_match(right, left));
+		case cond_op::str_lt: return truth(left < right);
+		case cond_op::str_gt: return truth(left > right);
+		case cond_op::regex:  return condition_regex(left, right);
+		case cond_op::newer:
+		case cond_op::older:
+		case cond_op::same_file:
+			return condition_files(op, left, right);
+		default: break;
+	}
+	int64_t x = 0;
+	int64_t y = 0;
+	if (const int s = condition_integer(left, x); s != 0)
+		return s;
+	if (const int s = condition_integer(right, y); s != 0)
+		return s;
+	switch (op) {
+		case cond_op::int_eq: return truth(x == y);
+		case cond_op::int_ne: return truth(x != y);
+		case cond_op::int_lt: return truth(x < y);
+		case cond_op::int_le: return truth(x <= y);
+		case cond_op::int_gt: return truth(x > y);
+		case cond_op::int_ge: return truth(x >= y);
+		default: return 2;
+	}
+}
+
+// 0 true, 1 false, anything else an error status that stops the evaluation.
+// `&&` and `||` are flat runs of operands (see parse_cond_and), so the only
+// recursion is through `!` and `( )`, which the parser bounds.
+int tree_walking_executor::condition(const tree& t, node_index n, expander& ex,
+                                     arena_array<std::string_view>& scratch) {
+	const node& self = t[n];
+	switch (self.kind) {
+		case node_kind::cond_unary:  return condition_unary(t, self, ex, scratch);
+		case node_kind::cond_binary: return condition_binary(t, self, ex, scratch);
+		case node_kind::cond_not: {
+			const int s = condition(t, t.child_of(self, 0), ex, scratch);
+			return s > 1 ? s : 1 - s;
+		}
+		case node_kind::cond_and:
+		case node_kind::cond_or: {
+			// `&&` stops at the first operand that is not true, `||` at the first
+			// that is not false.
+			const int keep_going = self.kind == node_kind::cond_and ? 0 : 1;
+			int s = keep_going;
+			for (uint32_t i = 0; i < self.children_count && s == keep_going; ++i)
+				s = condition(t, t.child_of(self, i), ex, scratch);
+			return s;
+		}
+		default:
+			return 2;
+	}
+}
+
+int tree_walking_executor::run_conditional(const tree& t, node_index n) {
+	const node& self = t[n];
+	if (self.children_count == 0)
+		return 2;
+	expander ex = make_expander(false);
+	ex.set_glob_subst(_state.zsh_option_on(static_cast<size_t>(zsh_opt::kGlobSubst)));
+	arena_array<std::string_view> scratch{_pool, 2};
+	return condition(t, t.child_of(self, 0), ex, scratch);
+}
+
+} // namespace lesh::runtime

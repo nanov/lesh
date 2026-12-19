@@ -286,6 +286,11 @@ public:
 	// swallow the error the caller has to act on.
 	[[nodiscard]] bool fatal_error() const noexcept { return _fatal_error; }
 
+	// zsh's `globsubst` (#320): whether an unquoted expansion's value in a `[[`
+	// pattern is a pattern. Read only under `set -o zsh`; on by default, which is
+	// how a `case` pattern and bash read it.
+	void set_glob_subst(bool on) noexcept { _glob_subst = on; }
+
 	// Expands one word node, appending its fields to `out`.
 	//
 	// Zero fields is a normal result: an unquoted unset parameter expands to
@@ -342,6 +347,12 @@ private:
 		// way to write a literal brace there. `"${a+a\}b}"` is `a}b` in dash and was
 		// `a\}b` here, the whole of quote-p.tst's remaining three cases.
 		bool in_braces = false;
+		// An expansion's value is DATA even unquoted: zsh's `[[ x == $p ]]`
+		// without globsubst (#320). Only meaningful with `pattern`.
+		bool literal_values = false;
+		// The text is a bash `=~` operand: a QUOTED byte is escaped for regcomp
+		// rather than only having its quotes removed (#320).
+		bool regex = false;
 		// How the text is LEXED, which is a third thing again: a single quote is an
 		// ordinary byte inside double quotes and in a here-document body, and a
 		// tilde is eligible only where a word begins.
@@ -434,6 +445,8 @@ private:
 	// `set -o zsh` (#283): an unquoted Array element is one field, never split
 	// or globbed, and an empty one is dropped.
 	bool _zsh = false;
+	// zsh's `globsubst`, which a `[[` pattern reads under `set -o zsh` (#320).
+	bool _glob_subst = true;
 	bool _fatal_error = false;
 
 	// Reports an unset parameter under `set -u` and records the fatal error.

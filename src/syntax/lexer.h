@@ -38,6 +38,21 @@ enum class lex_mode : uint8_t {
 	// that never had quotes (#42).
 	here_doc_body,
 	here_doc_delimiter,  // the word after << : quoting matters, expansion does not
+	// Inside `[[ ... ]]` (#320, ADR-0017). Operators are operators where a token
+	// BEGINS, as in `command` - `(`, `)`, `&&`, `||`, `<`, `>` are the
+	// conditional's own grammar there - but a `(` met INSIDE a word opens a
+	// group that runs to its matching `)`, and inside the group blanks, `|`, `<`
+	// and `>` are bytes of the word: `^f(o+)$` and `a(b|c)` are one word each,
+	// as zsh lexes them. No IO_NUMBER: `[[ 1<2 ]]` compares.
+	conditional,
+	// The same, for the operand AFTER a binary operator, where a `(` at the
+	// start of the token opens a group too rather than a parenthesised
+	// sub-expression: `[[ $x == (a|b) ]]`, `[[ $s =~ (a b) ]]`.
+	conditional_operand,
+	// The operand after `=~`: conditional_operand, and a lone `|` outside any
+	// group is a byte of the word too. bash reads `[[ $x =~ a|b ]]` so; zsh
+	// refuses it, so reading it changes nothing a zsh script means.
+	conditional_regex,
 };
 
 // The first position at or after `at` that does not begin a line continuation.

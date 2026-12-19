@@ -43,3 +43,22 @@ a=(x y)
 echo ${#a} $a
 === expect
 2 x y
+
+# THE CONDITIONAL EXPRESSION (#320). `[[` is a reserved word in every mode, as in
+# bash and zsh (owner, 2026-12-19), so a script that runs a command called `[[`
+# gets the conditional where dash looks the name up and fails. ADR-0017 says why
+# that is safe: no POSIX utility is called `[[`, and a script that relied on
+# `[[: not found` was relying on an error. The semantics are pinned against zsh
+# and bash in tests/spec_zsh_native and tests/spec_bash.
+--- double brackets in command position are the conditional [divergence: dash runs a command called `[[`, which is not found, and exits 127 with a diagnostic]
+[[ abc == a* && -n x ]] && echo yes
+=== expect
+yes
+
+--- a malformed conditional is a syntax error [divergence: dash looks for a command called `[[` and reports it not found at 127]
+[[ a b ]]
+echo not reached
+=== expect [status: 2] [stderr]
+
+--- double brackets after a command name are arguments
+echo [[ a ]]

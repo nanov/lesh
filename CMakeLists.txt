@@ -240,6 +240,7 @@ add_library(lesh_runtime STATIC
 	src/runtime/builtins_utility.cpp
 	src/runtime/command_hash.cpp
 	src/runtime/command_hash.h
+	src/runtime/conditional.cpp
 	src/runtime/cooperation.cpp
 	src/runtime/cooperation.h
 	src/runtime/executor.cpp
@@ -251,6 +252,7 @@ add_library(lesh_runtime STATIC
 	src/runtime/history_store.h
 	src/runtime/pattern.cpp
 	src/runtime/pattern.h
+	src/runtime/regex_cache.h
 	src/runtime/expander.h
 	src/runtime/invocation.cpp
 	src/runtime/invocation.h
@@ -690,6 +692,7 @@ add_executable(lesh_tests
 	tests/unit/array_tests.cpp
 	tests/unit/typeset_tests.cpp
 	tests/unit/emulate_tests.cpp
+	tests/unit/conditional_tests.cpp
 	tests/unit/arithmetic_tests.cpp
 	tests/unit/builtin_registry_tests.cpp
 	tests/unit/cd_tests.cpp
@@ -919,4 +922,24 @@ if(ZSH_EXECUTABLE AND Python3_Interpreter_FOUND)
 			${PROJECT_SOURCE_DIR}/tests/spec_zsh_native)
 else()
 	message(STATUS "spec_zsh tests skipped: need zsh and python3")
+endif()
+# THE BASH AXIS (#320): where bash and lesh's script mode agree, `[[` first of
+# all. bash 4 or later: macOS's /bin/bash is 3.2, which has no `[[ -v` and
+# exits on an `||`-tested `[[` under errexit.
+find_program(BASH_EXECUTABLE NAMES bash HINTS /opt/homebrew/bin /usr/local/bin NO_DEFAULT_PATH)
+if(NOT BASH_EXECUTABLE)
+	find_program(BASH_EXECUTABLE bash)
+endif()
+if(BASH_EXECUTABLE)
+	execute_process(COMMAND ${BASH_EXECUTABLE} -c "echo \${BASH_VERSINFO[0]}"
+		OUTPUT_VARIABLE LESH_BASH_MAJOR OUTPUT_STRIP_TRAILING_WHITESPACE)
+endif()
+if(BASH_EXECUTABLE AND LESH_BASH_MAJOR GREATER_EQUAL 4 AND Python3_Interpreter_FOUND)
+	add_test(NAME spec_bash
+		COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/spec_run.py
+			--shell $<TARGET_FILE:lesh>
+			--ref ${BASH_EXECUTABLE}
+			${PROJECT_SOURCE_DIR}/tests/spec_bash)
+else()
+	message(STATUS "spec_bash test skipped: need bash 4 or later and python3")
 endif()

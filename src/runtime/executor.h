@@ -2,6 +2,7 @@
 
 #include "runtime/builtins.h"
 #include "runtime/expander.h"
+#include "runtime/regex_cache.h"
 #include "runtime/shell_state.h"
 #include "syntax/ast.h"
 
@@ -289,6 +290,20 @@ private:
 	int run_loop(const syntax::tree& t, syntax::node_index n, bool until);
 	int run_for(const syntax::tree& t, syntax::node_index n);
 	int run_case(const syntax::tree& t, syntax::node_index n);
+	// `[[ ... ]]` (#320), in conditional.cpp. Each helper answers 0 for true, 1
+	// for false and anything else for an error that ends the evaluation.
+	int run_conditional(const syntax::tree& t, syntax::node_index n);
+	int condition(const syntax::tree& t, syntax::node_index n, expander& ex,
+	              arena_array<std::string_view>& scratch);
+	int condition_unary(const syntax::tree& t, const syntax::node& self, expander& ex,
+	                    arena_array<std::string_view>& scratch);
+	int condition_binary(const syntax::tree& t, const syntax::node& self, expander& ex,
+	                     arena_array<std::string_view>& scratch);
+	int condition_regex(std::string_view subject, std::string_view pattern);
+	int condition_files(syntax::cond_op op, std::string_view left, std::string_view right);
+	int condition_integer(std::string_view text, int64_t& out);
+	bool condition_operand(const syntax::tree& t, syntax::node_index word, expander& ex,
+	                       arena_array<std::string_view>& scratch, std::string_view& out);
 	int run_subshell(const syntax::tree& t, syntax::node_index n);
 	int run_async(const syntax::tree& t, syntax::node_index n);
 	// Marks the command `body` ends in as the last thing this forked child
@@ -932,6 +947,11 @@ private:
 		bool pipefail = false;
 	};
 	std::vector<background_pipeline> _background_pipelines;
+
+	// `=~`'s compiled patterns, kept for the life of the shell (#320).
+	regex_cache _regex_cache;
+	// The subject of `=~`, NUL-terminated, where regexec has no REG_STARTEND.
+	std::string _regex_subject;
 
 	// A runaway `while true` would otherwise take the machine down - which is
 	// precisely how a hung test cost this project a pegged core once already.

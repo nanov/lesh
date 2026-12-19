@@ -940,6 +940,11 @@ token lexer::lex_word(lex_mode mode) noexcept {
 	// In a here-document delimiter, quoting still delimits (it decides whether the
 	// body is expanded) but nothing else is special.
 	const bool operators_terminate = (mode != lex_mode::here_doc_delimiter);
+	const bool conditional = mode == lex_mode::conditional ||
+	                         mode == lex_mode::conditional_operand ||
+	                         mode == lex_mode::conditional_regex;
+	const bool regex = mode == lex_mode::conditional_regex;
+	int groups = 0;  // open `(` of a conditional's word
 
 	token t;
 	t.kind = token_kind::word;
@@ -1142,6 +1147,26 @@ token lexer::lex_word(lex_mode mode) noexcept {
 			continue;
 		}
 
+		// A conditional's word carries its parenthesised groups whole, blanks and
+		// `|` inside them included (ADR-0017). Counted, so `((a)|b)` closes at the
+		// last paren; a quote or an expansion inside one was stepped over above.
+		if (conditional && (c == '(' || (c == ')' && groups > 0) ||
+		                    (groups > 0 && c != '\n' && is_word_terminator(c)) ||
+		                    (regex && c == '|' && peek(1) != '|'))) {
+			literal = false;
+			if (c == '(') {
+				if (groups == kMaxScanNesting) {
+					_too_deep = true;
+					return finish(token_error::nested_too_deeply, _position);
+				}
+				++groups;
+			} else if (c == ')') {
+				--groups;
+			}
+			++_position;
+			continue;
+		}
+
 		if (operators_terminate && is_word_terminator(c))
 			break;
 
@@ -1149,6 +1174,9 @@ token lexer::lex_word(lex_mode mode) noexcept {
 		++_position;
 	}
 
+	// A group the input ended inside: more input may close it.
+	if (groups > 0 && at_end())
+		_incomplete = true;
 	return finish();
 }
 
@@ -1551,9 +1579,16 @@ token lexer::next(lex_mode mode) noexcept {
 		}
 	}
 
-	token t = (mode == lex_mode::command && is_word_terminator(c))
-	          ? lex_operator()
-	          : lex_word(mode);
+	// In a conditional's operand position a `(` begins a word with a group in it
+	// rather than the operator; every other terminator is the operator it always
+	// is (ADR-0017).
+	const bool regex = mode == lex_mode::conditional_regex;
+	const bool operator_here =
+		is_word_terminator(c) &&
+		(mode == lex_mode::command || mode == lex_mode::conditional ||
+		 ((mode == lex_mode::conditional_operand || regex) && c != '(' &&
+		  !(regex && c == '|' && peek(1) != '|')));
+	token t = operator_here ? lex_operator() : lex_word(mode);
 	if (skipped)
 		t.flags |= flag_preceded_by_blank;
 	return t;
