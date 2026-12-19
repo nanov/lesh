@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -27,6 +28,28 @@ TEST(LeshtlHeap, AllocReallocFreeRoundTrip) {
 	EXPECT_EQ(std::memcmp(grown, "0123456789abcdef", 16), 0);
 	lesh::tl::free(grown);
 	lesh::tl::free(nullptr);
+}
+
+// `lesh --version` names both heaps, so a bug report says which ran. Debug
+// forces system and luajit; the other builds say what CMake chose.
+TEST(LeshtlBuildInfo, VersionNamesBothAllocators) {
+	std::FILE* const out = ::popen(LESH_BINARY " --version", "r");
+	ASSERT_NE(out, nullptr);
+	std::string text;
+	char chunk[256];
+	while (const size_t n = std::fread(chunk, 1, sizeof chunk, out))
+		text.append(chunk, n);
+	EXPECT_EQ(::pclose(out), 0);
+	EXPECT_NE(text.find("allocator: "), std::string::npos) << text;
+	EXPECT_NE(text.find("lua allocator: "), std::string::npos) << text;
+	EXPECT_TRUE(text.find("allocator: mimalloc") != std::string::npos ||
+	            text.find("allocator: system") != std::string::npos)
+		<< text;
+#if defined(LESH_ENABLE_ASSERTS) && defined(__has_feature)
+#if __has_feature(address_sanitizer)
+	EXPECT_NE(text.find("allocator: system\nlua allocator: luajit"), std::string::npos) << text;
+#endif
+#endif
 }
 
 TEST(LeshtlInlineVector, SpillsPastNAndKeepsOrder) {

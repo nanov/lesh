@@ -58,12 +58,4 @@ inline void free(void* block) noexcept {
 #endif
 }
 
-// Which allocator this build put behind the entry point, for `lesh --version`.
-inline constexpr const char* kAllocatorName =
-#if defined(LESH_TL_MIMALLOC)
-	"mimalloc";
-#else
-	"system";
-#endif
-
 } // namespace lesh::tl

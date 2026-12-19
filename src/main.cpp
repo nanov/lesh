@@ -240,6 +240,13 @@ int run_interactive(lesh::runtime::shell_state& state, lesh::tl::buffer_pool& po
 // ends compiled in and chosen by LESH_FRONTEND - closed when src/legacy/ was
 // deleted, so the variable is no longer read and setting it does nothing.
 int main(int argc, char **argv) {
+	// zsh's `--version`: first or not at all. The build info names both heaps
+	// (#350), so a bug report says which allocator ran.
+	if (argc > 1 && std::string_view{argv[1]} == "--version") {
+		std::printf("lesh (%s)\nallocator: %s\nlua allocator: %s\n", LESH_BUILD_TYPE,
+		            LESH_BUILD_ALLOCATOR, LESH_BUILD_LUA_ALLOCATOR);
+		return 0;
+	}
 	// Command-line parsing lives in runtime/invocation.h, not here: main() cannot
 	// be unit-tested, and getting this wrong silently gated 3,600 conformance
 	// assertions (issue #33).
