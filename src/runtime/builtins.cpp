@@ -4154,6 +4154,14 @@ void discard_unwritten_output() noexcept {
                                            char** argv) {
 	const int write_failure = one.write_failure;
 	const bool trap_pending = g_pending[SIGPIPE] != 0;
+	// AN EXTENSION BUILTIN MAY RUN ANOTHER (#318): a `lesh.lazy` placeholder runs
+	// the function its module defined, and that function's `cat` is a builtin too.
+	// The inner call reports its own failure; what it noted and the window it
+	// closed are put back when it returns, so the outer call answers only for
+	// writes of its own and `hello: write error` never follows `cat`'s line.
+	const bool outer_noted = g_noted;
+	const char* const outer_words = g_noted_words;
+	const sig_atomic_t outer_owned = g_pipe_owned;
 	g_noted = false;
 	g_noted_words = nullptr;
 	g_pipe_caught = 0;
@@ -4173,7 +4181,9 @@ void discard_unwritten_output() noexcept {
 		broke = true;
 		words = "write error";
 	}
-	g_pipe_owned = 0;
+	g_noted = outer_noted;
+	g_noted_words = outer_words;
+	g_pipe_owned = outer_owned;
 	if (!broke) {
 		if (g_pipe_caught != 0)
 			die_of_sigpipe();
