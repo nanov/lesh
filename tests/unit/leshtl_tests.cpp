@@ -1,8 +1,12 @@
 #include "leshtl/argument_stack.h"
+#include "leshtl/function_ref.h"
 #include "leshtl/heap.h"
 #include "leshtl/hash.h"
 #include "leshtl/inline_vector.h"
 #include "leshtl/name_table.h"
+#include "leshtl/stable_bytes.h"
+#include "leshtl/string.h"
+#include "leshtl/vector.h"
 
 #include <gtest/gtest.h>
 
@@ -424,6 +428,127 @@ TEST(LeshtlArgumentStack, AHundredThousandArgumentsShiftedOneAtATime) {
 	EXPECT_EQ(s.size(), 0u);
 	replace_list(s, {"small"});
 	EXPECT_EQ(frame_of(s), (std::vector<std::string>{"small"}));
+}
+
+// --- Stage 5: vector, string, function_ref, stable_bytes ------------------
+
+TEST(LeshtlVector, GrowsKeepsOrderAndDestroysEveryElement) {
+	lesh::tl::vector<std::string> v;
+	for (int i = 0; i < 100; ++i)
+		v.push_back(long_text(i));
+	ASSERT_EQ(v.size(), 100u);
+	for (int i = 0; i < 100; ++i)
+		EXPECT_EQ(v[static_cast<size_t>(i)], long_text(i));
+	v.pop_back();
+	EXPECT_EQ(v.back(), long_text(98));
+	v.truncate(10);
+	EXPECT_EQ(v.size(), 10u);
+	v.resize(12);
+	EXPECT_TRUE(v[11].empty());
+	v.clear();
+	EXPECT_TRUE(v.empty());
+	EXPECT_GE(v.capacity(), 100u) << "clear keeps the block";
+}
+
+TEST(LeshtlVector, PushingAnElementOfItselfAcrossGrowthCopiesIt) {
+	lesh::tl::vector<std::string> v;
+	v.push_back(long_text(1));
+	while (v.size() < v.capacity())
+		v.push_back(long_text(2));
+	v.push_back(v[0]);   // grows, and the argument lives in the old block
+	EXPECT_EQ(v.back(), long_text(1));
+	lesh::tl::vector<char> bytes;
+	bytes.append("abcdefgh", 8);
+	bytes.append(bytes.data(), bytes.size());   // self-append across growth
+	EXPECT_EQ(std::string(bytes.data(), bytes.size()), "abcdefghabcdefgh");
+}
+
+TEST(LeshtlVector, CopyIsDeepAndMoveLeavesTheSourceEmpty) {
+	lesh::tl::vector<std::string> a{long_text(1), long_text(2)};
+	lesh::tl::vector<std::string> b{a};
+	EXPECT_TRUE(a == b);
+	b.push_back(long_text(3));
+	EXPECT_EQ(a.size(), 2u);
+	lesh::tl::vector<std::string> c{std::move(b)};
+	EXPECT_EQ(c.size(), 3u);
+	EXPECT_TRUE(b.empty());
+	a = c;
+	EXPECT_TRUE(a == c);
+}
+
+TEST(LeshtlString, AssignAppendAndTheNul) {
+	lesh::tl::string s;
+	EXPECT_TRUE(s.empty());
+	EXPECT_STREQ(s.c_str(), "");
+	s.assign("/home/someone");
+	s.append("/.local/share/lesh");
+	EXPECT_EQ(s, std::string_view{"/home/someone/.local/share/lesh"});
+	EXPECT_EQ(std::strlen(s.c_str()), s.size());
+	const std::string with_nul{"a\0b", 3};
+	s.assign(with_nul);
+	EXPECT_EQ(s.size(), 3u);
+	EXPECT_EQ(s.view(), std::string_view(with_nul));
+	s.assign(s.view().substr(1));   // a view of its own bytes
+	EXPECT_EQ(s.view(), std::string_view("\0b", 2));
+	EXPECT_EQ(lesh::tl::concat("dir", "/file"), std::string_view{"dir/file"});
+}
+
+TEST(LeshtlString, CopyAndMoveAreValues) {
+	lesh::tl::string a{std::string_view{long_text(5)}};
+	lesh::tl::string b{a};
+	b.push_back('!');
+	EXPECT_EQ(a, std::string_view{long_text(5)});
+	lesh::tl::string c{std::move(b)};
+	EXPECT_TRUE(b.empty());
+	EXPECT_EQ(c.size(), long_text(5).size() + 1);
+	const std::string_view self = c;
+	c.append(self);   // appending its own bytes across growth
+	EXPECT_EQ(c.size(), 2 * (long_text(5).size() + 1));
+}
+
+int doubled(int x) { return 2 * x; }
+
+TEST(LeshtlFunctionRef, CallsLambdasFunctionsAndIsNullable) {
+	int calls = 0;
+	const auto count = [&calls](int x) {
+		++calls;
+		return x + 1;
+	};
+	lesh::tl::function_ref<int(int)> a{count};
+	EXPECT_EQ(a(1), 2);
+	EXPECT_EQ(calls, 1);
+	lesh::tl::function_ref<int(int)> b{doubled};
+	EXPECT_EQ(b(4), 8);
+	lesh::tl::function_ref<int(int)> c{[](int x) { return x * 3; }};   // captureless
+	EXPECT_EQ(c(2), 6);
+	lesh::tl::function_ref<int(int)> none;
+	EXPECT_FALSE(none);
+	EXPECT_TRUE(a);
+	none = nullptr;
+	EXPECT_FALSE(none);
+	// Mutable state through a borrowed reference, which is the point of it.
+	int total = 0;
+	auto sum = [&total](int x) { total += x; };
+	lesh::tl::function_ref<void(int)> add{sum};
+	for (int i = 1; i <= 4; ++i)
+		add(i);
+	EXPECT_EQ(total, 10);
+}
+
+TEST(LeshtlStableBytes, AViewSurvivesEveryLaterKeep) {
+	lesh::tl::stable_bytes bytes;
+	EXPECT_TRUE(bytes.keep("").empty());
+	const std::string_view first = bytes.keep("the first command");
+	std::vector<std::string_view> later;
+	for (int i = 0; i < 5000; ++i)
+		later.push_back(bytes.keep(long_text(i)));
+	const std::string huge(3 << 20, 'x');   // bigger than any block it would double to
+	const std::string_view big = bytes.keep(huge);
+	EXPECT_EQ(first, "the first command");
+	for (int i = 0; i < 5000; ++i)
+		ASSERT_EQ(later[static_cast<size_t>(i)], long_text(i));
+	EXPECT_EQ(big.size(), huge.size());
+	EXPECT_EQ(bytes.bytes_kept(), 17u + 5000u * 40u + huge.size());
 }
 
 } // namespace
