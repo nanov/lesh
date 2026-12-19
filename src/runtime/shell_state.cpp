@@ -73,6 +73,10 @@ bool parse_count(std::string_view text, std::uint64_t& out) noexcept {
 	return true;
 }
 
+} // namespace
+
+namespace write_hooks {
+
 bool is_count_variable(std::string_view name) noexcept {
 	return name == "SAVEHIST" || name == "HISTSIZE";
 }
@@ -91,7 +95,7 @@ bool is_history_setting(std::string_view name) noexcept {
 // names and a first assignment have no entry to carry one, and an entry is
 // rebuilt wholesale by `local`, by scope exit and by the environment import,
 // each of which would have to remember to set it. A switch on the length
-// cannot fall out of step with any of them.
+// cannot fall out of step with any of them - and WriteHooks* pins it to them.
 bool has_write_hook(std::string_view name) noexcept {
 	switch (name.size()) {
 		case 4:  return name == "PATH";
@@ -102,6 +106,14 @@ bool has_write_hook(std::string_view name) noexcept {
 		default: return false;
 	}
 }
+
+} // namespace write_hooks
+
+namespace {
+
+using write_hooks::has_write_hook;
+using write_hooks::is_count_variable;
+using write_hooks::is_history_setting;
 
 } // namespace
 
@@ -360,6 +372,10 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
 
 const shell_state::function_definition*
 shell_state::lookup_function(std::string_view name) const {
+	// Asked of every command name, and libc++ hashes the key before it looks
+	// at the bucket count: a script with no functions paid a hash per command.
+	if (_functions.empty())
+		return nullptr;
 	const auto it = _functions.find(name);
 	return it == _functions.end() ? nullptr : &it->second;
 }
@@ -785,7 +801,7 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 		// The hooks come after the readonly test, because an assignment that was
 		// REFUSED must not restart getopts or forget the hashed commands as a side
 		// effect of failing.
-		if (hooked && !run_write_hooks(name, value)) [[unlikely]]
+		if (hooked && !run_assignment_hooks(name, value)) [[unlikely]]
 			return false;
 		// `typeset -i`, `-u`, `-L` and the rest (#285): one byte test here is
 		// all a variable without them pays.
@@ -810,7 +826,7 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 		note_write(it->second.exported && !unchanged);
 		return true;
 	}
-	if (hooked && !run_write_hooks(name, value)) [[unlikely]]
+	if (hooked && !run_assignment_hooks(name, value)) [[unlikely]]
 		return false;
 	// Key and value built in the node, each copied once from the caller's bytes.
 	if (still_to_come > 1)
@@ -970,7 +986,7 @@ void shell_state::note_function_nest(const std::string_view* value) noexcept {
 // The hooks of an assignment to a name has_write_hook accepted, after the
 // readonly test so a refused write runs none of them. False when the value is
 // refused (a history count that is not one).
-bool shell_state::run_write_hooks(std::string_view name, std::string_view value) {
+bool shell_state::run_assignment_hooks(std::string_view name, std::string_view value) {
 	// Assigning OPTIND restarts getopts: the within-word position it kept beside
 	// the index is discarded, so `OPTIND=1; getopts abc o` re-reads `-abc` from
 	// its first letter instead of resuming at the letter it had reached. Every
@@ -1946,7 +1962,7 @@ bool shell_state::append_scalar(std::string_view name, std::string_view value) {
 	return set(name, value);
 }
 
-void shell_state::rerun_write_hooks(std::string_view name, const std::string_view* value) noexcept {
+void shell_state::run_rebinding_hooks(std::string_view name, const std::string_view* value) noexcept {
 	if (name == "OPTIND")
 		_getopts_offset = 0;
 	else if (name == "PATH")
@@ -1964,7 +1980,7 @@ bool shell_state::make_local(std::string_view name) {
 		              std::forward_as_tuple(std::string_view{}, false));
 		note_write(false);
 		const std::string_view empty;
-		rerun_write_hooks(name, &empty);
+		run_rebinding_hooks(name, &empty);
 	};
 	if (_scope_marks.empty()) {
 		if (it != _vars.end())
@@ -2005,7 +2021,7 @@ bool shell_state::make_local(std::string_view name) {
 	_shadowed.push_back(std::move(record));
 	note_write(was_in_environment);
 	const std::string_view empty;
-	rerun_write_hooks(name, &empty);
+	run_rebinding_hooks(name, &empty);
 	return true;
 }
 
@@ -2044,7 +2060,7 @@ void shell_state::leave_function_scope(bool restore_options) noexcept {
 		std::string_view value;
 		if (restored != nullptr)
 			value = *restored;
-		rerun_write_hooks(record.name, restored != nullptr ? &value : nullptr);
+		run_rebinding_hooks(record.name, restored != nullptr ? &value : nullptr);
 		note_write(environment_changed);
 		_shadowed.pop_back();
 	}

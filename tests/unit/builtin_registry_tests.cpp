@@ -91,6 +91,31 @@ TEST_F(BuiltinRegistryTest, EveryClassifiedNameIsImplementedSomewhere) {
 	}
 }
 
+// The command search reads ONE lookup per command (#326), so it must say what
+// the separate questions it replaced said, for every row: the kind, whether it
+// writes, a handler exactly when builtins.cpp implements it, and an executor
+// builtin exactly when the executor does.
+TEST_F(BuiltinRegistryTest, OneLookupAnswersWhatTheSeparateQuestionsDid) {
+	for (const auto& descriptor : kBuiltinRegistry) {
+		const builtin_lookup found = find_builtin(state, descriptor.name);
+		EXPECT_EQ(found.kind, classify_builtin(state, descriptor.name)) << descriptor.name;
+		EXPECT_EQ(found.output, builtin_output_of(descriptor.name)) << descriptor.name;
+		EXPECT_FALSE(found.extension) << descriptor.name;
+		EXPECT_EQ(found.handler != builtin_lookup::kNoHandler,
+		          descriptor.home == builtin_home::table)
+			<< descriptor.name;
+		EXPECT_EQ(found.in_executor != executor_builtin::none,
+		          descriptor.home == builtin_home::executor)
+			<< descriptor.name;
+	}
+	const builtin_lookup none = find_builtin(state, "no-such-builtin");
+	EXPECT_EQ(none.kind, builtin_kind::none);
+	EXPECT_EQ(none.handler, builtin_lookup::kNoHandler);
+	EXPECT_EQ(none.in_executor, executor_builtin::none);
+	EXPECT_EQ(find_builtin(state, ".").in_executor, executor_builtin::dot);
+	EXPECT_EQ(find_builtin(state, "exec").in_executor, executor_builtin::exec);
+}
+
 TEST_F(BuiltinRegistryTest, NameIndexResolvesExactlyTheRegistryNames) {
 	// The lookup is a perfect hash (#321), so a name that lands on a builtin's slot
 	// is told apart only by the final compare. Every registry name must resolve to
@@ -163,6 +188,36 @@ TEST_F(BuiltinRegistryTest, TheSilentBuiltinsAreExactlyTheOnesThatNeverWriteStan
 	                         "[ 1 2>/dev/null", "[ 1 = 2 ]", "command shift 99 2>/dev/null",
 	                         "command break", "command continue", "f() { return 3; }; f"})
 		EXPECT_EQ(capture(line), "") << line;
+}
+
+// The declaration builtins write a listing for SOME calls (#326): silent when
+// every operand assigns and none is an option, `writes` for anything else -
+// and the flush the executor skips for the first must still happen for the
+// rest, or a listing lands behind the next command's output.
+TEST_F(BuiltinRegistryTest, DeclarationsAreSilentExactlyWhenEveryOperandAssigns) {
+	std::vector<std::string_view> declares;
+	for (const auto& descriptor : kBuiltinRegistry)
+		if (descriptor.output == builtin_output::declares)
+			declares.push_back(descriptor.name);
+	std::sort(declares.begin(), declares.end());
+	EXPECT_EQ(declares, (std::vector<std::string_view>{"declare", "integer", "local", "typeset"}));
+
+	char a[] = "local", b[] = "x=1", c[] = "y=", d[] = "z", e[] = "-p", f[] = "+x=1";
+	char* assigns[] = {a, b, c, nullptr};
+	char* bare[] = {a, b, d, nullptr};
+	char* option[] = {a, e, b, nullptr};
+	char* plus[] = {a, f, nullptr};
+	char* none[] = {a, nullptr};
+	EXPECT_FALSE(may_write_output(builtin_output::declares, assigns));
+	EXPECT_TRUE(may_write_output(builtin_output::declares, bare));
+	EXPECT_TRUE(may_write_output(builtin_output::declares, option));
+	EXPECT_TRUE(may_write_output(builtin_output::declares, plus));
+	EXPECT_TRUE(may_write_output(builtin_output::declares, none));
+	EXPECT_FALSE(may_write_output(builtin_output::silent, none));
+	EXPECT_TRUE(may_write_output(builtin_output::writes, assigns));
+
+	EXPECT_EQ(capture("f() { local a=1; typeset b=2; }; f; declare c=3; integer d=4"), "");
+	EXPECT_EQ(capture("c=3; typeset c; echo after"), "c=3\nafter\n");
 }
 
 TEST_F(BuiltinRegistryTest, ExecutorOwnedBuiltinsAreActuallyImplementedThere) {
@@ -779,3 +834,56 @@ TEST(NumericParserGuard, NoSiteReadsANumberWithoutTheOneParser) {
 			return joined;
 		}();
 }
+
+namespace {
+
+// has_write_hook is one switch over name lengths (#327), and its comment says
+// every name a hook list gains must be added to it or that hook stops running.
+// This pins the switch to the lists (#326): over every hooked name, every
+// one-byte edit of one, and the shell's other well-known variables, the switch
+// answers exactly what the lists and the three names run_assignment_hooks tests
+// by hand answer.
+bool hooked_by_a_list(std::string_view name) {
+	editor_console::variable which{};
+	return editor_console::variable_named(name, which) ||
+	       write_hooks::is_count_variable(name) || write_hooks::is_history_setting(name) ||
+	       name == "OPTIND" || name == "PATH" || name == "FUNCNEST";
+}
+
+TEST(WriteHooks, ThePrecheckAcceptsExactlyTheNamesTheHookListsHold) {
+	const std::vector<std::string> hooked{"BUFFER",   "LBUFFER",  "RBUFFER",      "CURSOR",
+	                                      "SAVEHIST", "HISTSIZE", "LESH_HISTDIR", "OPTIND",
+	                                      "PATH",     "FUNCNEST"};
+	std::vector<std::string> candidates = hooked;
+	for (const std::string_view other :
+	     {"IFS", "HOME", "PWD", "OLDPWD", "PS1", "PS2", "PS4", "LINENO", "RANDOM", "SECONDS",
+	      "HISTFILE", "CDPATH", "ENV", "MAIL", "OPTARG", "REPLY", "TERM", "LANG", "LC_ALL",
+	      "SHLVL", "_", "x", "i", "path", "buffer", "Cursor", ""})
+		candidates.emplace_back(other);
+	constexpr std::string_view kBytes = "ABCDEFGHIJKLMNOPQRSTUVWXYZ_abc0";
+	for (const std::string& name : hooked) {
+		for (size_t at = 0; at <= name.size(); ++at) {
+			if (at < name.size()) {
+				std::string dropped = name;
+				dropped.erase(at, 1);
+				candidates.push_back(dropped);
+			}
+			for (const char c : kBytes) {
+				std::string inserted = name;
+				inserted.insert(at, 1, c);
+				candidates.push_back(inserted);
+				if (at < name.size()) {
+					std::string replaced = name;
+					replaced[at] = c;
+					candidates.push_back(replaced);
+				}
+			}
+		}
+	}
+	for (const std::string& name : hooked)
+		EXPECT_TRUE(hooked_by_a_list(name)) << name << " is in no hook list any more";
+	for (const std::string& name : candidates)
+		EXPECT_EQ(write_hooks::has_write_hook(name), hooked_by_a_list(name)) << "'" << name << "'";
+}
+
+} // namespace

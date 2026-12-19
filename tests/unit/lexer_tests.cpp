@@ -177,6 +177,21 @@ TEST(Lexer, LiteralFlagMarksWordsThatNeedNoExpansion) {
 	}
 }
 
+// A `[` with no `]` anywhere in the word cannot open a bracket expression, so
+// it is an ordinary byte (#326): the test builtin's own name, `[[`, and a word
+// that merely contains one take the literal path. Either bracket order with
+// both present stays a candidate, because the expander decides.
+TEST(Lexer, UnclosedBracketIsLiteral) {
+	for (std::string_view src : {"[", "[[", "a[b", "]", "]]", "a]b"}) {
+		lexer lx{src};
+		EXPECT_TRUE(lx.next().flags & flag_literal) << "source: " << src;
+	}
+	for (std::string_view src : {"[a]", "a]b[", "[]", "x[1]y"}) {
+		lexer lx{src};
+		EXPECT_FALSE(lx.next().flags & flag_literal) << "source: " << src;
+	}
+}
+
 TEST(Lexer, BlankSeparationIsRecorded) {
 	lexer lx{"a b"};
 	const token first = lx.next();

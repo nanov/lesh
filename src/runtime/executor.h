@@ -319,7 +319,10 @@ private:
 	}
 	int run_function_definition(const syntax::tree& t, syntax::node_index n);
 	// Returns false when the name is not a function, so the caller execs instead.
-	bool try_run_function(const syntax::tree& t, arena_array<char*>& argv, int& status);
+	// `known` is the caller's lookup of argv[0] when nothing has run since that
+	// could have changed the table (#326); nullptr looks it up here.
+	bool try_run_function(const syntax::tree& t, arena_array<char*>& argv, int& status,
+	                      const shell_state::function_definition* known = nullptr);
 	bool consume_loop_flow(bool& should_break);
 	// Parses and runs source in this environment. Used by `eval`, `.` and a trap
 	// body.
@@ -346,7 +349,7 @@ private:
 	[[nodiscard]] bool try_run_executor_builtin(
 		const syntax::tree& t, syntax::node_index n, arena_array<char*>& argv,
 		const arena_array<std::string_view>& assignments, const command_prefix& cmd,
-		int& status);
+		const builtin_lookup& builtin, int& status);
 	// `wait`, which needs the executor's record of background jobs.
 	int run_wait(char* const* argv);
 	struct background_pipeline;
@@ -392,8 +395,22 @@ private:
 	// The joined copy goes into `blocks` - the CALLER's owner, because only the
 	// caller knows how long the returned view is read (#226).
 	std::string_view expand_assignment(std::string_view text, arena_blocks& blocks);
+	// `NAME=value` read as its two halves, the value expanded (#326). `valid` is
+	// false for text with no `=`. Both views live as long as `blocks` and the
+	// text do: a plain value - `x=1` - IS the text, and expands without an
+	// expander at all.
+	struct assignment_parts {
+		std::string_view name;
+		std::string_view value;
+		bool valid = false;
+	};
+	[[nodiscard]] assignment_parts expand_assignment_parts(std::string_view text,
+	                                                       arena_blocks& blocks);
+	// `NAME=value` from the two halves, in `blocks`.
+	[[nodiscard]] static std::string_view join_assignment(const assignment_parts& parts,
+	                                                      arena_blocks& blocks);
 	// False when the name is READONLY, having reported it. See the definition.
-	[[nodiscard]] bool apply_expanded_assignment(std::string_view expanded);
+	[[nodiscard]] bool apply_assignment_parts(const assignment_parts& parts);
 	// POSIX 2.8.1's variable assignment error: arranges for a non-interactive
 	// shell to exit and returns the status to report.
 	int assignment_error();

@@ -24,16 +24,26 @@ constexpr bool is_digit(char c) noexcept { return c >= '0' && c <= '9'; }
 // `byte_special` marks every byte lex_word's loop has a branch for - a quote, a
 // backslash, a `$`, a backquote, a word terminator - so a byte without it is
 // taken in one test.
+//
+// A `[` is a pattern byte only with a `]` somewhere in the word to close it
+// (#326): POSIX 2.13.1 makes an unclosed one ordinary, so `[` and `[[` are
+// literal and the test builtin's name skips the expander's glob path. The two
+// bits are read together when the word ends, so the test costs no byte more.
 enum : uint8_t {
 	byte_plain = 0,
 	byte_expands = 1 << 0,
 	byte_brace = 1 << 1,
 	byte_special = 1 << 2,
+	byte_open_bracket = 1 << 3,
+	byte_close_bracket = 1 << 4,
 };
+constexpr uint8_t kBracketPair = byte_open_bracket | byte_close_bracket;
 constexpr std::array<uint8_t, 256> kWordByte = [] {
 	std::array<uint8_t, 256> t{};
-	for (const char c : std::string_view("$`\\'\"~*?["))
+	for (const char c : std::string_view("$`\\'\"~*?"))
 		t[static_cast<unsigned char>(c)] = byte_expands;
+	t[static_cast<unsigned char>('[')] = byte_open_bracket;
+	t[static_cast<unsigned char>(']')] = byte_close_bracket;
 	t[static_cast<unsigned char>('{')] = byte_brace;
 	for (const char c : std::string_view("'\"\\$`"))
 		t[static_cast<unsigned char>(c)] |= byte_special;
@@ -963,7 +973,7 @@ token lexer::lex_word(lex_mode mode) noexcept {
 		}
 		t.error = error;
 		t.error_offset = (error != token_error::none) ? error_at : 0;
-		if (literal && (bytes & byte_expands) == 0)
+		if (literal && (bytes & byte_expands) == 0 && (bytes & kBracketPair) != kBracketPair)
 			t.flags |= flag_literal;
 		if ((bytes & byte_brace) != 0)
 			t.flags |= flag_brace;

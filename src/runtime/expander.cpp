@@ -784,19 +784,27 @@ bool expander::finish_field(arena_array<std::string_view>& out, bool even_if_emp
 	if (!_field_started && !even_if_empty)
 		return false;
 	const size_t n = _current->size();
-	// Exact-size copy out of the accumulator: the accumulator relocates as it
-	// grows, so a view into it would dangle the moment the next field is built.
-	char* block = _blocks.take(n == 0 ? 1 : n);
+	// A copy out of the accumulator: the accumulator relocates as it grows, so a
+	// view into it would dangle the moment the next field is built. One byte
+	// longer than the field and NUL-terminated, so an argv can point at it
+	// rather than copy it again (#326).
+	char* block = _blocks.take(n + 1, 1);
 	if (n > 0)
 		std::memcpy(block, _current->data(), n);
+	block[n] = '\0';
 	out.push(std::string_view(block, n));
 	_current->truncate(0);
 	_field_started = false;
 	// The pattern form of the field just emitted, in lockstep with `out` so the
 	// two can be indexed together. A field with no quoted metacharacter in it is
 	// its own pattern and SHARES the block rather than copying it, which is every
-	// field in almost every script.
-	if (_pattern_fields != nullptr) {
+	// field in almost every script - and while every field of the word so far is
+	// that, the list stays EMPTY and the glob reads the fields themselves (#326).
+	// The first escaped field catches the list up with the fields before it.
+	if (_pattern_fields != nullptr && (_field_escaped || !_pattern_fields->empty())) {
+		const size_t this_field = out.size() - 1 - _pattern_first_field;
+		while (_pattern_fields->size() < this_field)
+			_pattern_fields->push(out[_pattern_first_field + _pattern_fields->size()]);
 		if (!_field_escaped) {
 			_pattern_fields->push(std::string_view(block, n));
 		} else {
@@ -2582,7 +2590,7 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 	// A `{` takes a literal word off it (#283): `{a,b}` holds no byte the rest
 	// of expansion cares about, and is still two words.
 	if ((tok.flags & (syntax::flag_literal | syntax::flag_brace)) == syntax::flag_literal) {
-		out.push(text);
+		out.push(_terminate_fields ? own_field(text) : text);
 		return expansion_status::ok;
 	}
 
@@ -2627,6 +2635,13 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 		                          _options.on(zsh_opt::opt::rematchquoteliteral)}
 		: expand_context{};
 
+	// One variable and nothing else (#326), in every role whose value is the
+	// value: a pattern escapes its quoted bytes and a regex escapes them for
+	// regcomp, so those three keep the general path.
+	if (text.size() >= 2 && (text[0] == '$' || text[0] == '"') && !ctx.pattern && !ctx.regex &&
+	    expand_bare_variable(text, one_value, out))
+		return expansion_status::ok;
+
 	// Brace expansion, on the words that are argument lists: a command's words,
 	// a `for` list's and an array literal's - never a pattern, a case subject or
 	// a redirection target, which is where zsh and bash leave it too. Not at
@@ -2640,6 +2655,77 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 	return expand_one(text, ctx, one_value, out);
 }
 
+std::string_view expander::own_field(std::string_view bytes) noexcept {
+	char* block = _blocks.take(bytes.size() + 1, 1);
+	if (!bytes.empty())
+		std::memcpy(block, bytes.data(), bytes.size());
+	block[bytes.size()] = '\0';
+	return {block, bytes.size()};
+}
+
+namespace {
+
+constexpr bool is_name_byte(char c) noexcept {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= '0' && c <= '9');
+}
+
+// The NAME of a word that is `$name`, `${name}`, `"$name"` or `"${name}"` and
+// nothing else, or empty. A name in the shell's portable sense - a letter or
+// `_`, then letters, digits and `_` - so a special parameter, a positional
+// one, an operator and a subscript all answer empty and take the general path.
+std::string_view bare_variable_name(std::string_view text, bool& quoted) noexcept {
+	quoted = text[0] == '"';
+	if (quoted) {
+		if (text.size() < 4 || text.back() != '"')
+			return {};
+		text = text.substr(1, text.size() - 2);
+		if (text[0] != '$')
+			return {};
+	}
+	std::string_view name = text.substr(1);
+	if (!name.empty() && name[0] == '{') {
+		if (name.size() < 3 || name.back() != '}')
+			return {};
+		name = name.substr(1, name.size() - 2);
+	}
+	if (name.empty() || (name[0] >= '0' && name[0] <= '9'))
+		return {};
+	for (const char c : name)
+		if (!is_name_byte(c))
+			return {};
+	return name;
+}
+
+} // namespace
+
+bool expander::expand_bare_variable(std::string_view text, bool one_value,
+                                    arena_array<std::string_view>& out) noexcept {
+	bool quoted = false;
+	const std::string_view name = bare_variable_name(text, quoted);
+	if (name.empty())
+		return false;
+	// The same lookup the general path makes for a name (lookup_parameter).
+	parameter_value v;
+	const bool found = _params.lookup_value(name, v);
+	if (v.is_array || (!found && _unset_is_error))
+		return false;
+	// Unquoted in a field list, the value is split and globbed: one that holds
+	// none of the bytes either step acts on is one field, or none when empty.
+	if (!quoted && !one_value) {
+		const std::string_view ifs = _params.ifs();
+		for (const char c : v.scalar)
+			if (c == '*' || c == '?' || c == '[' || is_ifs(c, ifs))
+				return false;
+		if (found && !v.scalar.empty())
+			out.push(own_field(v.scalar));
+		return true;
+	}
+	// Quoted, or in a role that takes one value: the value, and an empty one
+	// when unset - `"$unset"` is one empty field where `$unset` above is none.
+	out.push(own_field(found ? v.scalar : std::string_view{}));
+	return true;
+}
+
 expansion_status expander::expand_one(std::string_view text, expand_context ctx, bool one_value,
                                       arena_array<std::string_view>& out) noexcept {
 	arena_array<char> accumulator{_pool, 64};
@@ -2648,14 +2734,15 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 	// The escaped form of each field, for the walk to read. Built only where it
 	// could be read: a one_value role is not pathname-expanded, and `set -f`
 	// switches pathname expansion off entirely - in both cases the field is the
-	// only answer anyone wants, and the buffers are sized so that asking for them
-	// costs one arena byte.
+	// only answer anyone wants. Both start EMPTY and take arena bytes only once
+	// a quoted metacharacter makes a field's pattern differ from it (#326).
 	const bool build_pattern = _glob_enabled && !one_value;
-	arena_array<char> pattern_accumulator{_pool, build_pattern ? 64u : 1u};
-	arena_array<std::string_view> pattern_fields{_pool, build_pattern ? 4u : 1u};
+	arena_array<char> pattern_accumulator{_pool, 0};
+	arena_array<std::string_view> pattern_fields{_pool, 0};
 	if (build_pattern) {
 		_pattern = &pattern_accumulator;
 		_pattern_fields = &pattern_fields;
+		_pattern_first_field = out.size();
 	}
 	_field_escaped = false;
 	// One word, one separator state: a run left over from the previous word would
@@ -2678,16 +2765,20 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 	// however that changes.
 	if (build_pattern && _field_globbable) {
 		// finish_field pushed one pattern form per field, in the same order, so the
-		// two arrays are indexed together. Nothing between the two loops emits a
-		// field, which is what makes that an invariant rather than a hope.
-		LESH_ASSERT(pattern_fields.size() == out.size() - before_fields);
+		// two arrays are indexed together - or none at all, when every field is its
+		// own pattern. Nothing between the two loops emits a field, which is what
+		// makes that an invariant rather than a hope.
+		const bool own_patterns = pattern_fields.empty();
+		LESH_ASSERT(own_patterns || pattern_fields.size() == out.size() - before_fields);
 		arena_array<std::string_view> globbed{_pool, out.size() - before_fields + 4};
 		bool any = false;
 		for (size_t i = before_fields; i < out.size(); ++i) {
 			// The walk reads the escaped form and falls back to the field: `a\*b*`
 			// matches the file literally called `a*b` and nothing else, and `echo
 			// a\*b*` with no such file prints `a*b` (#210).
-			if (expand_pathnames(_blocks, pattern_fields[i - before_fields], out[i], globbed))
+			const std::string_view pattern =
+				own_patterns ? out[i] : pattern_fields[i - before_fields];
+			if (expand_pathnames(_blocks, pattern, out[i], globbed))
 				any = true;
 			else
 				globbed.push(out[i]);
@@ -2768,7 +2859,8 @@ expansion_status expander::brace_word(std::string_view prefix, std::string_view 
 	const size_t n = prefix.size() + middle.size() + suffix.size();
 	if (n == 0) {
 		// `{a,}`'s empty alternative is an empty word, as in zsh - not no word.
-		out.push(std::string_view{});
+		// A NUL-terminated one, as every field is (see terminate_fields).
+		out.push(std::string_view{"", 0});
 		return expansion_status::ok;
 	}
 	char* block = _blocks.take(n, 1);

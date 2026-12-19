@@ -48,6 +48,20 @@ enum class builtin_kind {
 // the command search never reached PATH and `test 1 = 2` silently succeeded (#35).
 [[nodiscard]] builtin_kind classify_builtin(std::string_view name) noexcept;
 
+// The names a variable write must do more than store (#327), visible so a test
+// can pin the precheck to the lists it summarises (#326). Defined in
+// shell_state.cpp.
+namespace write_hooks {
+// HISTSIZE and SAVEHIST: a write that is not a count is refused.
+[[nodiscard]] bool is_count_variable(std::string_view name) noexcept;
+// SAVEHIST and LESH_HISTDIR: a write bumps the history settings' generation.
+[[nodiscard]] bool is_history_setting(std::string_view name) noexcept;
+// The one test set_variable makes of every name: true for each name of
+// editor_console::variable_named, is_count_variable, is_history_setting, and
+// OPTIND, PATH and FUNCNEST - and for no other.
+[[nodiscard]] bool has_write_hook(std::string_view name) noexcept;
+} // namespace write_hooks
+
 // Declared in runtime/builtins.h; only POINTED AT here, so shell_state can hold
 // the `bind` seam (#134) without this header depending on the builtin table.
 class binding_console;
@@ -1466,8 +1480,11 @@ private:
 	std::vector<shadowed> _shadowed;
 	std::vector<uint32_t> _scope_marks;
 	std::vector<declaration_operand> _declaration_operands;
-	// The hooks a write to `name` runs, for a binding put back. nullptr: unset.
-	void rerun_write_hooks(std::string_view name, const std::string_view* value) noexcept;
+	// The hooks a write to `name` runs, for a binding that changed WITHOUT an
+	// assignment: `local` made it fresh, or a call's return put the caller's
+	// back (#326 renamed it from rerun_write_hooks). Nothing is refused here.
+	// nullptr: the binding is now unset.
+	void run_rebinding_hooks(std::string_view name, const std::string_view* value) noexcept;
 
 	// An Array's elements (#283), packed: every element's bytes concatenated in
 	// `bytes`, and `ends[i]` one past element i's last byte, so `ends.size()` is
@@ -1589,9 +1606,9 @@ private:
 	[[nodiscard]] static bool refuse_history_value(std::string_view name,
 	                                               std::string_view value);
 	void note_history_setting(std::string_view name, const std::string_view* value) noexcept;
-	// Every hook of an assignment, for a name has_write_hook accepts. False when
-	// the value is refused.
-	[[nodiscard]] bool run_write_hooks(std::string_view name, std::string_view value);
+	// Every hook of an ASSIGNMENT, for a name has_write_hook accepts (#326
+	// renamed it from run_write_hooks). False when the value is refused.
+	[[nodiscard]] bool run_assignment_hooks(std::string_view name, std::string_view value);
 	options _options;
 	bool _interactive = false;
 	// Non-owning; see set_tty_fd. -1 in every non-interactive shell and in every

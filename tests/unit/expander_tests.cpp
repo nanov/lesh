@@ -235,6 +235,50 @@ TEST_F(ExpanderTest, LiteralWordsAreZeroCopyViewsIntoTheSource) {
 		<< "a literal field should point into the original source, not a copy";
 }
 
+// A word that is one variable takes expand_bare_variable (#326), and must give
+// exactly the fields the general path gives: split, globbed, dropped when empty
+// and unquoted, one empty field when quoted - and the general path's answer
+// whenever the value holds a byte one of those steps acts on.
+TEST_F(ExpanderTest, BareVariableWordsMatchTheGeneralPath) {
+	params.vars["one"] = "abc";
+	params.vars["two"] = "a b";
+	params.vars["empty"] = "";
+	params.vars["star"] = "x*";
+	using v = std::vector<std::string>;
+	EXPECT_EQ(expand("e $one ${one} \"$one\" \"${one}\""), (v{"e", "abc", "abc", "abc", "abc"}));
+	EXPECT_EQ(expand("e $two"), (v{"e", "a", "b"}));
+	EXPECT_EQ(expand("e \"$two\""), (v{"e", "a b"}));
+	EXPECT_EQ(expand("e $empty $unset"), (v{"e"}));
+	EXPECT_EQ(expand("e \"$empty\" \"${unset}\""), (v{"e", "", ""}));
+	EXPECT_EQ(expand("e \"$star\""), (v{"e", "x*"}));
+	params.separators = "b";
+	EXPECT_EQ(expand("e $one"), (v{"e", "a", "c"}));
+	EXPECT_EQ(subject("case $two in *) ;; esac"), (v{"a b"}));
+	EXPECT_EQ(subject("case $unset in *) ;; esac"), (v{""}));
+}
+
+// terminate_fields is build_argv's mode: every field is a NUL-terminated copy
+// the expander owns, so the argv can be the fields themselves (#326).
+TEST_F(ExpanderTest, TerminatedFieldsAreCStrings) {
+	params.vars["x"] = "val";
+	params.vars["y"] = "p q";
+	const std::string src = "echo lit $x \"$y\" a$x {m,} \"\"";
+	const tree t = parse(pool, src);
+	const node_index cmd = t.child_of(t[t.root()], 0);
+	expander ex{pool, params};
+	ex.terminate_fields();
+	lesh::arena_array<std::string_view> fields{pool, 8};
+	for (uint32_t i = 0; i < t[cmd].children_count; ++i)
+		std::ignore = ex.expand_word(t, t.child_of(t[cmd], i), fields);
+	ASSERT_EQ(fields.size(), 8u);
+	const char* source_begin = t.source().data();
+	for (const auto& f : fields) {
+		EXPECT_EQ(f.data()[f.size()], '\0') << f;
+		EXPECT_FALSE(f.data() >= source_begin && f.data() < source_begin + src.size())
+			<< f << " is a view into the source";
+	}
+}
+
 TEST_F(ExpanderTest, ParameterExpansionSubstitutesTheValue) {
 	params.vars["NAME"] = "world";
 	EXPECT_EQ(expand("echo $NAME"), (std::vector<std::string>{"echo", "world"}));

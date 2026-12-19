@@ -158,11 +158,35 @@ enum class builtin_report {
 // it is flushed after it runs. So a silent builtin's error still lands after the
 // output that came before it. A builtin that writes a listing for SOME operands
 // (`typeset` with none, `export -p`) is `writes`: the answer is per name, not
-// per call.
+// per call - except for `declares` (#326), whose answer the operands give.
 enum class builtin_output {
 	writes,  // may write standard output: flushed and checked after every call
 	silent,  // never writes standard output
+	// `local`, `typeset`, `declare`, `integer`: silent when every operand is a
+	// NAME=value and none is an option word - `local x=1`, the declaration in a
+	// function body - and `writes` otherwise, because a bare name that is already
+	// set is listed, and so is everything under `-p` or with no operand at all.
+	declares,
 };
+
+// Whether this call of a builtin may write standard output: `output` itself,
+// with `declares` read off the operands (#326). An extended operand - `local
+// f=(a b)` - reaches argv as its bare name and so counts as writing, which
+// costs a flush and loses nothing.
+[[nodiscard]] constexpr bool may_write_output(builtin_output output,
+                                              char* const* argv) noexcept {
+	if (output != builtin_output::declares)
+		return output == builtin_output::writes;
+	if (argv[1] == nullptr)
+		return true;
+	for (size_t i = 1; argv[i] != nullptr; ++i) {
+		const std::string_view word{argv[i]};
+		if (word.empty() || word[0] == '-' || word[0] == '+' ||
+		    word.find('=') == std::string_view::npos)
+			return true;
+	}
+	return false;
+}
 
 struct builtin_descriptor {
 	std::string_view name;
@@ -305,19 +329,23 @@ constexpr std::array<builtin_descriptor, 47> kBuiltinRegistry = {{
 	// sh script can have meant anything else by these names. Regular, as in
 	// zsh: a bad operand reports and the script carries on.
 	{"declare", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "declare [-aiglLmpRrUuxZ] [+gilLmRrUuxZ] [name[=value]...]"},
+	 "declare [-aiglLmpRrUuxZ] [+gilLmRrUuxZ] [name[=value]...]",
+	 builtin_output::declares},
 	// `emulate` (#286) is the executor's for `fc`'s reason: `-c` runs a
 	// command line. Its option work is `run_emulate` in builtin_typeset.cpp.
 	{"emulate", builtin_kind::regular, builtin_home::executor, builtin_report::name,
 	 "emulate [-lLR] [{zsh|sh|ksh|csh} [-o|+o option]... [-c arg]]"},
 	{"integer", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "integer [-glLmpRrUuxZ] [name[=value]...]"},
+	 "integer [-glLmpRrUuxZ] [name[=value]...]",
+	 builtin_output::declares},
 	{"local", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "local [-ailLmpRrUuxZ] [name[=value]...]"},
+	 "local [-ailLmpRrUuxZ] [name[=value]...]",
+	 builtin_output::declares},
 	{"setopt", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "setopt [option...]"},
 	{"typeset", builtin_kind::regular, builtin_home::table, builtin_report::name,
-	 "typeset [-aiglLmpRrUuxZ] [+gilLmRrUuxZ] [name[=value]...]"},
+	 "typeset [-aiglLmpRrUuxZ] [+gilLmRrUuxZ] [name[=value]...]",
+	 builtin_output::declares},
 	{"unsetopt", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "unsetopt [option...]"},
 	{"wait", builtin_kind::regular, builtin_home::executor, builtin_report::name,
@@ -880,6 +908,39 @@ void note_broken_pipe(const char* words) noexcept;
 [[nodiscard]] bool builtin_has_handler(const shell_state& state,
                                        std::string_view name) noexcept;
 
+// Which of the builtins `builtin_home::executor` marks a name is.
+enum class executor_builtin : std::uint8_t {
+	none,
+	exec,
+	command,
+	eval,
+	dot,
+	wait,
+	fc,
+	emulate,
+};
+
+// THE COMMAND SEARCH'S ONE LOOKUP (#326). Everything the dispatch asks of a
+// builtin - its kind, whether it writes, which executor builtin it is and which
+// handler runs it - read off one registry row, once per command. The search
+// asked classify_builtin up to four times per command, builtin_output_of once
+// more and try_run_builtin's table once again, and compared the name against
+// the executor's six builtins by string on the way past.
+//
+// An EXTENSION builtin is recorded as one and found again when it runs: its
+// row lives in a table that a running builtin may rebuild, so nothing here
+// points into it (see run_extension, #313).
+struct builtin_lookup {
+	static constexpr std::uint8_t kNoHandler = 0xFF;
+	builtin_kind kind = builtin_kind::none;
+	builtin_output output = builtin_output::writes;
+	executor_builtin in_executor = executor_builtin::none;
+	bool extension = false;
+	std::uint8_t handler = kNoHandler;  // the row of builtins.cpp's handler table
+};
+[[nodiscard]] builtin_lookup find_builtin(const shell_state& state,
+                                          std::string_view name) noexcept;
+
 // Where a utility's OPERANDS begin, having discarded a leading `--`.
 //
 // POSIX XCU 1.4 Utility Description Defaults: a standard utility that accepts
@@ -951,6 +1012,10 @@ void note_broken_pipe(const char* words) noexcept;
 // hand, and a default would let a third forget to pass it (#66).
 [[nodiscard]] bool try_run_builtin(shell_state& state, char** argv, builtin_result& out,
                                    bool demoted);
+// The same, for a name the caller has already looked up (#326): `found` is
+// find_builtin's answer for argv[0].
+[[nodiscard]] bool run_builtin(shell_state& state, const builtin_lookup& found, char** argv,
+                               builtin_result& out, bool demoted);
 
 // Whether the handler table has an entry for this name, WITHOUT running it.
 //

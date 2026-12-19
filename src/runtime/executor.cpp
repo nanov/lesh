@@ -1038,6 +1038,7 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 	// were parsed one after another into the same 32 KB, and every command past
 	// that boundary parsed and ran on malloc.
 	char* const mark = _pool.at();
+	const rewind_scope rewinds{_pool};
 	while (at < source.size()) {
 		const size_t from = at;
 		// The tree dies with this command. A function it defines COPIES its body
@@ -1219,6 +1220,8 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	// could have: its in-process lane runs a builtin and never this loop, and its
 	// forked lane runs this loop in the child, while the parent only drains.
 	char* const mark = _pool.at();
+	// And says so, for the debug build's check of that last sentence (#326).
+	const rewind_scope rewinds{_pool};
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		// `set -n`: read and parse, execute nothing. POSIX says the option is
 		// ignored by an INTERACTIVE shell, or a typo would end the session.
@@ -2091,8 +2094,10 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 }
 
 bool tree_walking_executor::try_run_function(const tree&, arena_array<char*>& argv,
-                                             int& status) {
-	const shell_state::function_definition* found = _state.lookup_function(argv[0]);
+                                             int& status,
+                                             const shell_state::function_definition* known) {
+	const shell_state::function_definition* found =
+		known != nullptr ? known : _state.lookup_function(argv[0]);
 	if (found == nullptr)
 		return false;
 	// A COPY, taken before the body runs: the body may define a function, and an
@@ -2442,7 +2447,17 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	// The runner is passed here, so a command substitution inside a word reaches
 	// this same executor. That is what makes `echo $(echo $(echo x))` work.
 	expander ex = make_expander();
+	// Every field NUL-terminated in the expander's blocks, so argv points at
+	// the fields themselves below (#326).
+	ex.terminate_fields();
 	arena_array<std::string_view> fields{_pool, 8};
+	// The two fields the expander does not make, copied NUL-terminated here.
+	const auto terminated = [&blocks](std::string_view bytes) {
+		char* block = blocks.take(bytes.size() + 1, 1);
+		std::memcpy(block, bytes.data(), bytes.size());
+		block[bytes.size()] = '\0';
+		return std::string_view{block, bytes.size()};
+	};
 
 	// POSIX 2.9.1's declaration utility: an `export`/`readonly` operand in
 	// `NAME=value` form is an assignment and is expanded as one. Which operands
@@ -2466,6 +2481,7 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 			if ((t[child].aux & syntax::extended_operand) != 0) [[unlikely]] {
 				if (!expand_declaration_operand(t, child, ex, fields, operands))
 					return false;
+				fields[fields.size() - 1] = terminated(fields[fields.size() - 1]);
 				continue;
 			}
 			// Applied by the caller, in order with the scalar ones (#283).
@@ -2481,7 +2497,7 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 			// eligible after an unquoted colon. Going through expand_word instead
 			// made `a='x y'; export A=$a` export `x` and hand `y` to export as a
 			// second operand, and left `export A=~:~` holding both tildes.
-			fields.push(expand_assignment(word, blocks));
+			fields.push(terminated(expand_assignment(word, blocks)));
 			continue;
 		}
 		const size_t before = fields.size();
@@ -2502,16 +2518,14 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	if (fields.empty())
 		return false;
 
-	// One NUL-terminated copy per word, into the CALLER's owner: `argv` outlives
-	// this function and the expander that produced the fields, and every one of
-	// these is a lost `malloc` block once the arena is full - the hot site of #226,
-	// one per argv word per command for the life of the process.
-	for (const auto& f : fields) {
-		char* buf = blocks.take(f.size() + 1, 1);
-		std::memcpy(buf, f.data(), f.size());
-		buf[f.size()] = '\0';
-		argv.push(buf);
-	}
+	// The fields ARE the words (#326): each is a NUL-terminated block, and the
+	// expander's blocks go to the CALLER's owner, because `argv` outlives this
+	// function and the expander - a block past the arena's end is a `malloc`
+	// one, lost once the command is over unless its owner frees it (#226). The
+	// copy per word this replaced was a third of a literal word's cost.
+	ex.hand_blocks_to(blocks);
+	for (const auto& f : fields)
+		argv.push(const_cast<char*>(f.data()));
 	argv.push(nullptr);
 	// Each operand is told by the very string argv holds its name in, so a
 	// builtin can only ever take its own command's - and the command's
@@ -3114,62 +3128,101 @@ void tree_walking_executor::become_command(arena_array<char*>& argv, exec_plan p
 // Expands the value of a NAME=value assignment, returning the whole thing with
 // the value expanded and the name untouched.
 //
-// The value is expanded, not stored raw: `x="a b"` assigns `a b` without the
-// quotes, and `x=$y` assigns y's value. Storing the source text meant a later
-// `echo $x` printed the quotes.
-std::string_view tree_walking_executor::expand_assignment(std::string_view text,
-                                                          arena_blocks& blocks) {
+namespace {
+
+// True when an assignment's value is its own expansion (#326): none of the bytes
+// expansion or quote removal acts on in one - no `$`, backquote, backslash,
+// quote or tilde. No field splitting, pathname or brace expansion happens in an
+// assignment, so a `*` or a `{` is a byte like any other there. `x=1` is the most
+// common command in a script, and it no longer builds an expander.
+bool is_plain_assignment_value(std::string_view value) noexcept {
+	for (const char c : value)
+		if (c == '$' || c == '`' || c == '\\' || c == '\'' || c == '"' || c == '~')
+			return false;
+	return true;
+}
+
+} // namespace
+
+tree_walking_executor::assignment_parts
+tree_walking_executor::expand_assignment_parts(std::string_view text, arena_blocks& blocks) {
 	const size_t eq = text.find('=');
 	if (eq == std::string_view::npos)
-		return text;
-	expander ex = make_expander();
-	const std::string_view value =
-		ex.expand_value(text.substr(eq + 1), value_context::assignment);
-	(void)expansion_failed(ex);
+		return {};
+	assignment_parts parts;
+	parts.valid = true;
+	const std::string_view raw_value = text.substr(eq + 1);
+	if (is_plain_assignment_value(raw_value)) {
+		parts.value = raw_value;
+	} else {
+		expander ex = make_expander();
+		parts.value = ex.expand_value(raw_value, value_context::assignment);
+		(void)expansion_failed(ex);
+		// The CALLER's owner: the value is applied, and traced under `set -x`,
+		// after `ex` has gone (#226).
+		ex.hand_blocks_to(blocks);
+	}
 	// The NAME's line continuations are removed too, and here rather than in the
 	// expander: the expander is handed the value alone. `fo\<newline>o=bar` assigns
 	// to `foo`, and copying the name verbatim created a variable whose name held a
 	// backslash and a newline (quote-p.tst's 'line continuation in assignment').
 	const std::string_view raw_name = text.substr(0, eq);
-	// The CALLER's owner: the returned view is what `set -x` traces and what the
-	// assignment is applied from, both after `ex` above has gone (#226).
-	char* joined = blocks.take(raw_name.size() + 1 + value.size(), 1);
+	if (raw_name.find('\\') == std::string_view::npos) {
+		parts.name = raw_name;
+		return parts;
+	}
+	char* name = blocks.take(raw_name.size(), 1);
 	size_t written = 0;
 	for (size_t i = 0; i < raw_name.size(); ++i) {
 		if (raw_name[i] == '\\' && i + 1 < raw_name.size() && raw_name[i + 1] == '\n') {
 			++i;
 			continue;
 		}
-		joined[written++] = raw_name[i];
+		name[written++] = raw_name[i];
 	}
-	const std::string_view name{joined, written};
-	joined[name.size()] = '=';
-	std::memcpy(joined + name.size() + 1, value.data(), value.size());
-	return {joined, name.size() + 1 + value.size()};
+	parts.name = {name, written};
+	return parts;
+}
+
+std::string_view tree_walking_executor::join_assignment(const assignment_parts& parts,
+                                                        arena_blocks& blocks) {
+	char* joined = blocks.take(parts.name.size() + 1 + parts.value.size(), 1);
+	std::memcpy(joined, parts.name.data(), parts.name.size());
+	joined[parts.name.size()] = '=';
+	if (!parts.value.empty())
+		std::memcpy(joined + parts.name.size() + 1, parts.value.data(), parts.value.size());
+	return {joined, parts.name.size() + 1 + parts.value.size()};
+}
+
+// The value is expanded, not stored raw: `x="a b"` assigns `a b` without the
+// quotes, and `x=$y` assigns y's value. Storing the source text meant a later
+// `echo $x` printed the quotes.
+std::string_view tree_walking_executor::expand_assignment(std::string_view text,
+                                                          arena_blocks& blocks) {
+	const assignment_parts parts = expand_assignment_parts(text, blocks);
+	return parts.valid ? join_assignment(parts, blocks) : text;
 }
 
 // False when the assignment was REFUSED because the name is readonly, having
 // reported it. POSIX 2.8.1 calls that a variable assignment error and makes it
 // fatal to a non-interactive shell, which is why the result travels rather than
 // being dropped here: `readonly a=1; a=2; echo not reached` must print nothing.
-bool tree_walking_executor::apply_expanded_assignment(std::string_view expanded) {
-	const size_t eq = expanded.find('=');
-	if (eq == std::string_view::npos)
+//
+// Handed the name and the value apart (#326): joining them to `NAME=value` only
+// to find the `=` again was a copy and a scan per assignment.
+bool tree_walking_executor::apply_assignment_parts(const assignment_parts& parts) {
+	if (!parts.valid || _state.set(parts.name, parts.value))
 		return true;
-	const std::string_view name = expanded.substr(0, eq);
-	if (_state.set(name, expanded.substr(eq + 1)))
-		return true;
-	shell_state::report_readonly({}, name);
+	shell_state::report_readonly({}, parts.name);
 	return false;
 }
 
 // Splits NAME=value, expands the value, and applies it.
 bool tree_walking_executor::apply_assignment(std::string_view text) {
-	// The expanded text is read once, by the call it is an argument to, and
-	// shell_state copies the value it is handed (ADR-0007) - so this statement is
-	// the whole of its life and the owner is a local.
+	// shell_state copies the value it is handed (ADR-0007) - so this statement
+	// is the whole of the expanded value's life and the owner is a local.
 	arena_blocks blocks{_pool};
-	return apply_expanded_assignment(expand_assignment(text, blocks));
+	return apply_assignment_parts(expand_assignment_parts(text, blocks));
 }
 
 bool tree_walking_executor::apply_prefix(const arena_array<std::string_view>& assignments,
@@ -3413,15 +3466,17 @@ int tree_walking_executor::apply_assignments_in_order(const tree& t, node_index 
 		const node_index child = t.child_of(self, i);
 		const node_kind kind = t[child].kind;
 		if (kind == node_kind::assignment) {
-			const std::string_view expanded = expand_assignment(t.text_of(t[child]), blocks);
+			const assignment_parts parts = expand_assignment_parts(t.text_of(t[child]), blocks);
 			// Checked BEFORE the assignment lands: dash leaves x unset after
 			// `sh -u -c 'x=${y}'` rather than assigning the empty string it never
 			// managed to expand.
 			if (_expansion_error)
 				return kExpansionError;
-			if (!apply_expanded_assignment(expanded))
+			if (!apply_assignment_parts(parts))
 				return assignment_error();
-			traced.push(expanded);
+			// Joined only for `set -x`, the one reader of `traced` (#326).
+			if (_state.opts().trace)
+				traced.push(join_assignment(parts, blocks));
 		} else if (kind == node_kind::extended_assignment) {
 			if (!apply_extended_assignment(t, child, blocks, traced))
 				return assignment_error();
@@ -3699,7 +3754,9 @@ tree_walking_executor::take_command_prefix(arena_array<char*>& argv) {
 	command_prefix opts;
 	// A loop, not one test: `command command echo hi` is two prefixes, and each
 	// one demotes what follows it.
-	while (argv.size() > 1 && std::string_view{argv[0]} == "command") {
+	// strcmp, not a string_view: it stops at the first byte that differs, where
+	// the view measured every command name to the end first.
+	while (argv.size() > 1 && std::strcmp(argv[0], "command") == 0) {
 		// A FUNCTION named `command` shadows the builtin: POSIX's search order puts
 		// functions ahead of regular builtins, and `command` is regular. Stripping
 		// the prefix regardless made `command() { echo F; }; command XXX` try to run
@@ -3893,8 +3950,12 @@ int tree_walking_executor::describe_command(const command_prefix& opts,
 bool tree_walking_executor::try_run_executor_builtin(
 		const tree& t, node_index n, arena_array<char*>& argv,
 		const arena_array<std::string_view>& assignments, const command_prefix& cmd,
-		int& status) {
-	const std::string_view name{argv[0]};
+		const builtin_lookup& builtin, int& status) {
+	// Which one, from the command's one registry lookup (#326) rather than six
+	// compares of the name on every command that is none of them.
+	const executor_builtin which = builtin.in_executor;
+	if (which == executor_builtin::none)
+		return false;
 
 	// `exec` replaces this process, so no table of functions could hold it. Until it
 	// landed it was classified with no handler anywhere, so try_run_builtin found
@@ -3906,17 +3967,14 @@ bool tree_walking_executor::try_run_executor_builtin(
 	// It comes before the redirection scaffolding below because it is the one
 	// builtin whose redirections must NOT be put back: `exec >log` redirects the
 	// shell for the rest of its life.
-	if (name == "exec") {
+	if (which == executor_builtin::exec) {
 		status = run_exec(t, n, argv, assignments, cmd.present);
 		return true;
 	}
 
-	// `command` in its DESCRIBING form, `eval`, `.` and `wait`. Only the running
-	// form of `command` is stripped from argv before this point, so a `command`
-	// arriving here is asking about a name rather than to run one.
-	if (name != "command" && name != "eval" && name != "." && name != "wait" &&
-	    name != "fc" && name != "emulate")
-		return false;
+	// `command` in its DESCRIBING form, `eval`, `.`, `wait`, `fc` and `emulate`.
+	// Only the running form of `command` is stripped from argv before this point,
+	// so a `command` arriving here is asking about a name rather than to run one.
 
 	// POSIX 2.9.1 order: the redirections, then the assignments, then the command -
 	// so `x=1 eval 'echo $x'` can read x, and `command -v foo >out` writes to the
@@ -3930,7 +3988,7 @@ bool tree_walking_executor::try_run_executor_builtin(
 	// than being restored, which is the difference from the regular-builtin path
 	// and from a function call; `command eval ...` demotes them and the prefix is
 	// restored after all.
-	const bool special = classify_builtin(_state, name) == builtin_kind::special;
+	const bool special = builtin.kind == builtin_kind::special;
 	arena_array<saved_fd> saved{_pool, 4};
 	flush_command_streams();
 	const bool ok = apply_redirections(t, n, &saved);
@@ -3950,7 +4008,7 @@ bool tree_walking_executor::try_run_executor_builtin(
 	} else if (refused) {
 		// Reported by apply_prefix; the status and the shell's fate are decided
 		// after the restores below, so a refusal cannot skip them.
-	} else if (name == "eval") {
+	} else if (which == executor_builtin::eval) {
 		// `eval` and `.` re-enter the FRONT END from inside execution, which is why
 		// they live here at all - giving every builtin a back-reference to the
 		// executor to serve two of them would be the wrong trade. This is the cycle
@@ -3966,7 +4024,7 @@ bool tree_walking_executor::try_run_executor_builtin(
 			joined += argv[i];
 		}
 		status = run_eval_builtin(joined);
-	} else if (name == ".") {
+	} else if (which == executor_builtin::dot) {
 		const size_t operand = first_operand(argv.data());
 		if (argv[operand] == nullptr) {
 			report(".: filename argument required");
@@ -3983,7 +4041,7 @@ bool tree_walking_executor::try_run_executor_builtin(
 			if (!cmd.present && !_state.interactive())
 				_exit_requested = true;
 		}
-	} else if (name == "command") {
+	} else if (which == executor_builtin::command) {
 		// Reported HERE and not where the prefix was read, so it goes through the
 		// command's own redirections: `command -z cat 2>/dev/null` is silent in dash,
 		// and reporting it before apply_redirections above let the message out.
@@ -3994,14 +4052,14 @@ bool tree_walking_executor::try_run_executor_builtin(
 		} else {
 			status = describe_command(cmd, argv.data());
 		}
-	} else if (name == "emulate") {
+	} else if (which == executor_builtin::emulate) {
 		status = run_emulate(
 			_state, argv.data(),
 			[](void* self, std::string_view source) {
 				return static_cast<tree_walking_executor*>(self)->run_eval_builtin(source);
 			},
 			this);
-	} else if (name == "fc") {
+	} else if (which == executor_builtin::fc) {
 		// `fc -s` and `fc -e` run what they found as `eval` runs its operands.
 		status = run_fc(
 			_state, argv.data(),
@@ -4252,6 +4310,11 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	if (argv.empty() || argv[0] == nullptr)
 		return 0;
 
+	// The registry's answer for this name, ONCE (#326): the search below asks
+	// whether it is special, whether it is a builtin at all, which executor
+	// builtin it is, whether it writes and which handler runs it.
+	const builtin_lookup builtin = find_builtin(_state, argv[0]);
+
 	// `set -x` traces the command once, HERE - before the search order decides
 	// whether this is a function, a builtin or a PATH lookup, so every one of them
 	// is traced exactly once and none of the paths below has to remember to.
@@ -4278,8 +4341,10 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// fd is closed. The re-open on the real path then waits for a reader that has
 	// already gone, so `echo foo >fifo & cat fifo` lost its output and
 	// `cat fifo & echo foo >fifo` hung outright - a deadlock built out of a lookup.
-	if (!cmd.present && classify_builtin(_state, argv[0]) != builtin_kind::special &&
-	    _state.has_function(argv[0])) {
+	const shell_state::function_definition* function =
+		!cmd.present && builtin.kind != builtin_kind::special ? _state.lookup_function(argv[0])
+		                                                     : nullptr;
+	if (function != nullptr) {
 		arena_array<saved_fd> saved{_pool, 4};
 		int status = 0;
 		// Flushed only around a call that moves an fd (#324): the body's own
@@ -4303,9 +4368,13 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		bool refused = false;
 		if (ok)
 			refused = !apply_prefix(assignments, /*persist=*/false, restore_vars);
+		// The lookup above is still good when nothing ran between it and here: a
+		// redirection or a prefix can run a `$( )` that redefines the function
+		// and rehashes the table, so with either the call looks it up again.
+		const bool nothing_ran = !redirected && assignments.empty();
 		bool ran = false;
 		if (ok && !refused)
-			ran = try_run_function(t, argv, status);
+			ran = try_run_function(t, argv, status, nothing_ran ? function : nullptr);
 		restore_prefix(restore_vars);
 		if (redirected)
 			flush_command_streams();
@@ -4322,14 +4391,14 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// builtins.cpp; see try_run_executor_builtin.
 	{
 		int status = 0;
-		if (try_run_executor_builtin(t, n, argv, assignments, cmd, status))
+		if (try_run_executor_builtin(t, n, argv, assignments, cmd, builtin, status))
 			return status;
 	}
 
 	// A builtin runs in THIS process - `cd` in a forked child would change the
 	// child's directory and exit, achieving nothing. So dispatch happens before
 	// the fork, not after.
-	if (classify_builtin(_state, argv[0]) != builtin_kind::none) {
+	if (builtin.kind != builtin_kind::none) {
 		// A builtin runs in THIS process, so its redirections must be undone
 		// afterwards or they would leak into the shell's own fds. dash does the
 		// same save-and-restore; the alternative is forking, which would defeat
@@ -4346,8 +4415,9 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// redirection (#324): no fd moves, and it puts nothing in stdout's buffer
 		// for the flush to place or the error check to find. `:`, `[`, `return`
 		// and `break` are most of a tight loop's commands, and this was ~18% of it.
-		const bool stdio = builtin_output_of(argv[0]) == builtin_output::writes ||
-		                   has_redirections(t, n);
+		// `local x=1` is silent too (#326): see builtin_output::declares.
+		const bool stdio =
+			may_write_output(builtin.output, argv.data()) || has_redirections(t, n);
 		if (stdio) {
 			flush_command_streams();
 			// Cleared so the check after the call reports THIS builtin's write
@@ -4364,8 +4434,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// assignment follows the demotion: `a=a; a=b command :; echo $a` prints `a`
 		// in dash and printed `b` here, which is command-p.tst's 'assignment on
 		// special built-in is temporary'.
-		const bool persist =
-			classify_builtin(_state, argv[0]) == builtin_kind::special && !cmd.present;
+		const bool persist = builtin.kind == builtin_kind::special && !cmd.present;
 		// POSIX 2.9.1 performs the assignments AFTER the redirections and BEFORE the
 		// command, so the builtin can READ them. They used to be applied after the
 		// call, and only in the persisting case, under a note saying no builtin read a
@@ -4380,7 +4449,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		if (ok)
 			refused = !apply_prefix(assignments, persist, restore_vars);
 		if (ok && !refused) {
-			if (!try_run_builtin(_state, argv.data(), result, cmd.present)) {
+			if (!run_builtin(_state, builtin, argv.data(), result, cmd.present)) {
 				// A CLASSIFIED name with no implementation. The registry guard in
 				// builtins.cpp makes this a compile error, and this branch is what
 				// happens if the guard is ever removed: 127 and a diagnostic rather
@@ -4397,8 +4466,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			// dash, which exits 2 for `: </missing` and reports 2 and continues for
 			// `echo x </missing`. `command : </missing` is demoted to regular and
 			// survives, which is what bypass_functions records.
-			if (!cmd.present && !_state.interactive() &&
-			    classify_builtin(_state, argv[0]) == builtin_kind::special)
+			if (!cmd.present && !_state.interactive() && builtin.kind == builtin_kind::special)
 				_exit_requested = true;
 		}
 		if (stdio) {
@@ -4590,8 +4658,9 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 	// A `command` prefix takes the FUNCTION table out of the question, so a stage
 	// written `command f` where f is only a function is an external command that
 	// will not be found - which is what dash reports for it.
+	const builtin_lookup builtin = find_builtin(_state, argv[0]);
 	const bool in_process = (!cmd.present && _state.has_function(argv[0])) ||
-	                        classify_builtin(_state, argv[0]) != builtin_kind::none;
+	                        builtin.kind != builtin_kind::none;
 	if (in_process) {
 		// The executor's own builtins are dispatched here rather than through
 		// try_run_builtin, which has no entry for any of them: `exec echo foo | cat`
@@ -4599,7 +4668,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 		// apply_redirections below because each applies the stage's redirections
 		// itself where it needs them.
 		int status = 0;
-		if (try_run_executor_builtin(t, stage, argv, assignments, cmd, status))
+		if (try_run_executor_builtin(t, stage, argv, assignments, cmd, builtin, status))
 			return status;
 		// nullptr for `restore`: this process exists only for this stage, so there
 		// is nothing to put the fds back for. Its status matters though - a failed
@@ -4637,7 +4706,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 			// `cmd.present` for the same reason the branch above passes it, though this
 			// stage discards `r.flow` either way: a stage is its own process and has no
 			// shell left to end. Passing it keeps the two sites saying the same thing.
-			const bool handled = try_run_builtin(_state, argv.data(), r, cmd.present);
+			const bool handled = run_builtin(_state, builtin, argv.data(), r, cmd.present);
 			LESH_ASSERT(handled);
 			(void)handled;
 			status = r.status;
