@@ -883,3 +883,80 @@ x=$(/bin/echo $f[2] ${f[3]}); echo "[$x] $i"
 	              .out,
 	          "[a] 1\n[b c] 1\nw\n");
 }
+
+// --- #296: `$(<file)` is read by the shell, with no fork ---
+
+TEST_F(ExecutorSpawnLane, ACaptureOfALoneInputRedirectionReadsInProcess) {
+	const std::string f = scratch.file("f");
+	std::ofstream{f} << "a\nb\n\n\n";
+	const int before = lowest_free_fd();
+	EXPECT_EQ(captured("x=$(<" + f + ")"), 1u);
+	EXPECT_EQ(value_of("x"), "a\nb");
+	EXPECT_EQ(last_status, 0);
+	EXPECT_EQ(captured("g=" + f + "; x=$(< \"$g\")"), 1u);
+	EXPECT_EQ(value_of("x"), "a\nb");
+	EXPECT_EQ(captured("x=$(0<${u:-" + f + "})"), 1u);
+	EXPECT_EQ(value_of("x"), "a\nb");
+	EXPECT_EQ(captured("x=$(</no/such/file 2>/dev/null)"), 0u);
+	EXPECT_EQ(lowest_free_fd(), before);
+}
+
+TEST_F(ExecutorSpawnLane, ACaptureOfAnyOtherRedirectionForks) {
+	const std::string f = scratch.file("f");
+	std::ofstream{f} << "a\n";
+	// An operand with an effect, a second redirection, another fd or operator.
+	EXPECT_EQ(captured("x=$(<${y=" + f + "})"), 0u);
+	EXPECT_EQ(value_of("y"), "<unset>");
+	EXPECT_EQ(value_of("x"), "a");
+	EXPECT_EQ(captured("x=$(<$(echo " + f + "))"), 0u);
+	EXPECT_EQ(value_of("x"), "a");
+	EXPECT_EQ(captured("f=" + f + "; set -u; x=$(<$f); set +u"), 0u);
+	EXPECT_EQ(value_of("x"), "a");
+	EXPECT_EQ(captured("x=$(<" + f + " 2>/dev/null)"), 0u);
+	EXPECT_EQ(captured("x=$(3<" + f + ")"), 0u);
+	EXPECT_EQ(captured("x=$(<>" + f + ")"), 0u);
+	EXPECT_EQ(captured("x=$(<&0)"), 0u);
+	state.set_spawns_without_fork(false);
+	EXPECT_EQ(captured("x=$(<" + f + ")"), 0u);
+	EXPECT_EQ(value_of("x"), "a");
+}
+
+TEST_F(ExecutorSpawnLane, ACaptureFileReadLeavesAClosedStdinClosed) {
+	const std::string f = scratch.file("f");
+	std::ofstream{f} << "a\n";
+	const int saved = ::dup(STDIN_FILENO);
+	::close(STDIN_FILENO);
+	const uint64_t read_here = captured("x=$(<" + f + ")");
+	errno = 0;
+	const int flags = ::fcntl(STDIN_FILENO, F_GETFD);
+	const int error = errno;
+	::dup2(saved, STDIN_FILENO);
+	::close(saved);
+	EXPECT_EQ(read_here, 1u);
+	EXPECT_EQ(flags, -1);
+	EXPECT_EQ(error, EBADF);
+	EXPECT_EQ(value_of("x"), "a");
+}
+
+// Both lanes: with LESH_SPAWN=fork the forked child reads the file.
+TEST_F(ExecutorSpawnEquivalence, CaptureOfAFile) {
+	std::ofstream{scratch.file("f")} << "a\nb\n\n\n";
+	std::ofstream{scratch.file("nn")} << "no newline";
+	std::ofstream{scratch.file("big")} << std::string(300000, 'x') << "\n";
+	::mkdir(scratch.file("adir").c_str(), 0755);
+	EXPECT_EQ(run(R"X(x=$(<f); echo "[$x] $?"
+x=$(< "nn"); echo "[$x] $?"
+x=$(<big); echo "${#x}"
+x=$(<nosuch); echo "[$x] $?"
+x=$(<adir); echo "[$x] $?"
+x=$(<$(echo f)); echo "[$x] $?"
+x=$(<${y=nn}); echo "[$x] [$y]"
+exec 3<f; x=$(<nn); read -r l <&3; echo "[$l] [$x]"
+echo "$(<f)$(<nn)"
+)X")
+	              .out,
+	          "[a\nb] 0\n[no newline] 0\n300000\n"
+	          "script.sh:1:1: nosuch: No such file or directory\n[] 1\n"
+	          "script.sh:1:1: adir: Is a directory\n[] 1\n"
+	          "[a\nb] 0\n[no newline] []\n[a] [no newline]\na\nbno newline\n");
+}

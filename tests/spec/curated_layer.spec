@@ -62,3 +62,11 @@ echo not reached
 
 --- double brackets after a command name are arguments
 echo [[ a ]]
+
+# `$(<file)` is the file's contents (#296), read by the shell with no fork, as
+# in ksh, zsh and bash. Pinned against both in tests/spec_zsh/capture_file.spec
+# and tests/spec_bash/capture_file.spec.
+--- a substitution of a lone input redirection is the file [divergence: dash runs the body as a command with only a redirection and substitutes nothing; ADR-0001 records it]
+printf 'a\n\n' > f; x=$(<f); echo "[$x] $?"
+=== expect
+[a] 0
