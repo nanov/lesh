@@ -2484,3 +2484,90 @@ TEST_F(ExecutorTest, QuotedPositionalMetacharactersStayLiteralBesideALiveGlob) {
 	EXPECT_EQ(capture("unset u; echo ${u=" + d + "/*1}"),
 	          d + "/*x1 " + d + "/ax1 " + d + "/bx1\n");
 }
+
+// --- #323: the pool rewinds after every command --------------------------------
+//
+// run_command_list and run_input take a mark and put the pool back to it once
+// each command is done, so the bytes one command used are the next one's. A view
+// that outlived its command would then read whatever the next command wrote
+// there - not freed memory, so ASan cannot see it, but wrong bytes, which these
+// compare. Each case runs a FILL between making the value and reading it, so
+// reclaimed space is overwritten before the read.
+
+namespace {
+
+// One command that takes a few hundred bytes of the pool in words, fields and
+// argv, all different from anything a test expects to read back.
+std::string pool_fill() {
+	std::string fill{": "};
+	for (int i = 0; i < 40; ++i)
+		fill += "zzzzzzzzzzzzzzzzzzzzzzzz" + std::to_string(i) + " ";
+	return fill;
+}
+
+} // namespace
+
+TEST_F(ExecutorTest, ACapturedValueOutlivesTheCommandThatCapturedIt) {
+	const std::string fill = pool_fill();
+	EXPECT_EQ(capture("for i in 1 2 3; do x=$(echo \"v$i\"); " + fill + "; y=\"$x$x\"; " + fill +
+	                  "; done; " + fill + "; echo \"$x $y\""),
+	          "v3 v3v3\n");
+	// A capture that feeds an OUTER word, one forked with a list inside and one
+	// in-process, and the word read after more commands.
+	EXPECT_EQ(capture("for i in a b; do w=\"[$(echo one; " + fill + "; echo \"two$i\")|$(echo three)]\"; " +
+	                  fill + "; done; echo \"$w\""),
+	          "[one\ntwob|three]\n");
+}
+
+TEST_F(ExecutorTest, NestedSubstitutionsSurviveTheRewindsInsideThem) {
+	const std::string fill = pool_fill();
+	EXPECT_EQ(capture("i=0; while [ $i -lt 3 ]; do r=\"<$(echo \"($(echo in$i; " + fill +
+	                  ")$(echo mid))\"; " + fill + ")>\"; " + fill + "; i=$((i+1)); done; echo \"$r\""),
+	          "<(in2mid)>\n");
+}
+
+TEST_F(ExecutorTest, ADeclarationOperandIsAssignedAfterTheRewindsBeforeIt) {
+	const std::string fill = pool_fill();
+	EXPECT_EQ(capture("f() { " + fill + "; local a=(x$1 y$1 z$1) b=$1; " + fill +
+	                  "; echo \"${a[2]} $b\"; }; for i in 1 2 3; do " + fill + "; f $i; done"),
+	          "y1 1\ny2 2\ny3 3\n");
+	EXPECT_EQ(capture("for i in 1 2; do typeset -a t=($(echo p$i; " + fill + ") q$i); " + fill +
+	                  "; done; echo \"${t[1]} ${t[2]}\""),
+	          "p2 q2\n");
+}
+
+TEST_F(ExecutorTest, ALoopBodyThatDefinesAFunctionThenCallsIt) {
+	const std::string fill = pool_fill();
+	EXPECT_EQ(capture("for i in 1 2 3; do g() { " + fill + "; echo \"g$i:$1\"; }; " + fill +
+	                  "; g arg$i; done; " + fill + "; g last"),
+	          "g1:arg1\ng2:arg2\ng3:arg3\ng3:last\n");
+}
+
+TEST_F(ExecutorTest, ACompoundCommandsOwnStateSurvivesItsBodysRewinds) {
+	const std::string fill = pool_fill();
+	// A `for`'s words, read after each body has rewound the pool.
+	EXPECT_EQ(capture("for w in alpha beta gamma; do " + fill + "; echo $w; " + fill + "; done"),
+	          "alpha\nbeta\ngamma\n");
+	// A brace group's saved fds, restored after its body rewound the pool: fd 3
+	// is closed again afterwards, so the write to it fails.
+	EXPECT_EQ(capture("{ " + fill + "; echo in >&3; " + fill + "; } 3>&1; { echo out >&3; } "
+	                  "2>/dev/null || echo closed"),
+	          "in\nclosed\n");
+	// An `eval`'s text, read a command at a time while its commands rewind.
+	EXPECT_EQ(capture("for i in 1 2; do eval \"" + fill + "; echo e$i; " + fill + "; echo f$i\"; done"),
+	          "e1\nf1\ne2\nf2\n");
+}
+
+TEST_F(ExecutorTest, TheShellsOwnInputRewindsBetweenCommandsAndKeepsWhatTheyLeft) {
+	const std::string fill = pool_fill();
+	const std::string path = scratch.file("rewind_input.txt");
+	std::string script = "exec 9>&1 >" + path + "\nf() { echo \"f:$1\"; }\nx=$(echo kept)\n";
+	for (int i = 0; i < 200; ++i)
+		script += fill + "\n";
+	script += "f \"$x\"\nexec 1>&9 9>&-\n";
+	tree_walking_executor ex{pool, state};
+	EXPECT_EQ(ex.run_input(script, false), 0);
+	std::ifstream in{path};
+	const std::string out{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+	EXPECT_EQ(out, "f:kept\n");
+}

@@ -2946,4 +2946,81 @@ TEST_F(AllocationTest, AWarmGlobCostsWhatOpendirCostsWhateverTheDirectoryHolds) 
 	EXPECT_EQ(costs[0][1], costs[1][1]) << "a two-component glob's heap cost grew with the directory";
 }
 
+// --- #323: a loop's iterations reuse one command's worth of the pool -----------
+//
+// The pool only bumped forward, and a whole `while` loop is one command, so the
+// 32 KB ran out after about twelve turns and every array of every command after
+// that came from malloc - 38 malloc/free pairs a turn. Each command now gives its
+// bytes back, so a warm loop reaches neither the heap fallback nor malloc,
+// however many times it turns: 10,000 here, against a pool that the old code
+// exhausted in twelve.
+
+namespace {
+
+struct warm_loop_cost {
+	size_t mallocs = 0;
+	size_t heap_fallbacks = 0;
+};
+
+// What 10,000 turns of `body` cost once 20 turns have warmed the shell.
+warm_loop_cost warm_loop(buffer_pool& pool, const char* body) {
+	runtime::shell_state state;
+	runtime::tree_walking_executor executor{pool, state};
+	const syntax::tree define =
+		syntax::parse(pool, "f() { return 0; }; g() { local v=$1; : \"$v\"; }");
+	EXPECT_EQ(executor.run(define), 0);
+	const std::string warm_text = std::string{"i=0; while [ $i -lt 20 ]; do "} + body +
+	                              "; i=$((i+1)); done";
+	const std::string loop_text = std::string{"i=0; while [ $i -lt 10000 ]; do "} + body +
+	                              "; i=$((i+1)); done";
+	const syntax::tree warm = syntax::parse(pool, warm_text);
+	const syntax::tree loop = syntax::parse(pool, loop_text);
+	EXPECT_EQ(executor.run(warm), 0) << body;
+	metrics::allocations().reset();
+	int status = -1;
+	warm_loop_cost cost;
+	cost.mallocs = mallocs_during([&] { status = executor.run(loop); });
+	cost.heap_fallbacks = metrics::allocations().heap_allocations;
+	EXPECT_EQ(status, 0) << body;
+	std::string_view i;
+	EXPECT_TRUE(state.lookup("i", i));
+	EXPECT_EQ(i, "10000") << body;
+	return cost;
+}
+
+} // namespace
+
+TEST_F(AllocationTest, AWarmLoopReachesNoMallocHoweverManyTimesItTurns) {
+	// A brace group's saved-fd array and a function call's frame are the two that
+	// refilled the pool when only the simple command was scoped.
+	for (const char* body : {":", "{ :; }", "f", "{ f; }"}) {
+		const warm_loop_cost cost = warm_loop(pool, body);
+		EXPECT_EQ(cost.heap_fallbacks, 0u) << "`" << body << "` in a loop overflowed the arena";
+		EXPECT_EQ(cost.mallocs, 0u) << "`" << body << "` in a warm loop reached malloc";
+	}
+}
+
+// An argument and a `local` each cost one malloc a call, and neither is the
+// pool's: the call's `$@` is a std::vector<std::string>, and `local` inserts a
+// node into the variable table. Pinned so they cannot grow unnoticed, and so the
+// arena's share - zero - is asserted for a call that has both.
+TEST_F(AllocationTest, AFunctionCallsArgumentsAndLocalsAreItsOnlyMallocs) {
+	const warm_loop_cost cost = warm_loop(pool, "g x");
+	EXPECT_EQ(cost.heap_fallbacks, 0u) << "a call with an argument overflowed the arena";
+	EXPECT_LE(cost.mallocs, 2u * 10000u) << "a call grew a malloc beyond $@ and local";
+}
+
+// The shell's own input is the same loop one level up: a script of many commands
+// parsed into one pool used to walk off its end just the same.
+TEST_F(AllocationTest, AScriptOfManyCommandsStaysInTheArena) {
+	runtime::shell_state state;
+	runtime::tree_walking_executor executor{pool, state};
+	std::string script;
+	for (int i = 0; i < 2000; ++i)
+		script += "x=" + std::to_string(i) + "; : \"$x\" a b c\n";
+	metrics::allocations().reset();
+	EXPECT_EQ(executor.run_input(script, false), 0);
+	EXPECT_EQ(heap(), 0u) << "a long script's commands overflowed the arena";
+}
+
 #endif
