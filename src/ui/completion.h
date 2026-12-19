@@ -56,6 +56,7 @@
 // directories Tab lists, kept until a file watch says their entries changed.
 
 #include "ui/shell_knowledge.h"
+#include "leshtl/heap.h"
 #include "leshper/state.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -141,6 +142,7 @@ class directory_reader {
 public:
 	directory_reader() = default;
 	virtual ~directory_reader() = default;
+	LESH_TL_CLASS_HEAP
 
 	directory_reader(const directory_reader&) = delete;
 	directory_reader& operator=(const directory_reader&) = delete;
@@ -176,6 +178,7 @@ class completer {
 public:
 	completer() = default;
 	virtual ~completer() = default;
+	LESH_TL_CLASS_HEAP
 
 	completer(const completer&) = delete;
 	completer& operator=(const completer&) = delete;

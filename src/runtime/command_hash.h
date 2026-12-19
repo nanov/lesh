@@ -100,7 +100,7 @@ public:
 			if (text.size() + 1 > _capacity) {
 				char* const fresh = static_cast<char*>(tl::alloc(text.size() + 1));
 				if (fresh == nullptr)
-					throw std::bad_alloc{};
+					tl::out_of_memory();
 				tl::free(_data);
 				_data = fresh;
 				_capacity = static_cast<std::uint32_t>(text.size() + 1);

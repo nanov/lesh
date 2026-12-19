@@ -70,7 +70,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include "leshtl/heap.h"
 #include <string_view>
 #include <sys/types.h>
 
@@ -249,13 +249,13 @@ private:
 	file_watch _path_watch;
 	tl::small_string _path_value;
 	bool _path_known = false;
-	tl::vector<std::unique_ptr<path_element>> _path;
+	tl::vector<tl::unique<path_element>> _path;
 	// A warm is owed (#356), and the element it reads next.
 	bool _warm_owed = false;
 	std::size_t _warm_next = 0;
 
 	file_watch _listing_watch;
-	tl::vector<std::unique_ptr<listing_slot>> _listings;
+	tl::vector<tl::unique<listing_slot>> _listings;
 	dev_t _cwd_device = 0;
 	ino_t _cwd_inode = 0;
 	bool _cwd_known = false;

@@ -75,7 +75,7 @@ std::uint32_t timers::start(lua_State* L, std::uint64_t interval_ms, int fn_inde
 	while (at < kMaxTimers && _records[at] != nullptr && _records[at]->armed)
 		++at;
 	if (_records[at] == nullptr) {
-		_records[at] = std::make_unique<record>();
+		_records[at] = tl::make_unique<record>();
 		_records[at]->owner = this;
 		_records[at]->index = static_cast<std::uint32_t>(at);
 		_records[at]->action = "lua_timer_";
@@ -180,13 +180,13 @@ std::size_t timers::stop_config_timers(std::uint32_t keep, std::string_view chun
 	const auto restarted = [&](const record& old) {
 		if (old.file == chunk)
 			return true;
-		for (const std::unique_ptr<record>& r : _records)
+		for (const tl::unique<record>& r : _records)
 			if (r != nullptr && r->armed && r->load == keep && r->file == old.file)
 				return true;
 		return false;
 	};
 	std::size_t stopped = 0;
-	for (const std::unique_ptr<record>& r : _records)
+	for (const tl::unique<record>& r : _records)
 		if (r != nullptr && r->armed && r->load != 0 && r->load != keep && restarted(*r)
 		    && stop(id_of(*r)))
 			++stopped;

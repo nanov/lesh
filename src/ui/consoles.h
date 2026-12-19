@@ -19,7 +19,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include "leshtl/heap.h"
 #include <string_view>
 #include <utility>
 
@@ -75,7 +75,7 @@ private:
 	                              void* record);
 
 	leshper::editing_context* _context;
-	tl::vector<std::unique_ptr<bound_function>> _functions;
+	tl::vector<tl::unique<bound_function>> _functions;
 };
 
 // The line being edited, as `$BUFFER`, `$LBUFFER`, `$RBUFFER` and `$CURSOR`

@@ -1,4 +1,5 @@
 #include "leshnici/coreutils/builtins.h"
+#include "leshtl/clock.h"
 
 #include "leshnici/coreutils/byte_stream.h"
 #include "leshnici/coreutils/head_tail.h"
@@ -899,10 +900,10 @@ void recheck(followed& f, const follow_plan& plan) {
 		if (!watching.off && (!watching.live || watched_set(files) != watching.built_from) &&
 		    watch_files(watching, files, plan))
 			watching.next_recheck =
-				std::chrono::steady_clock::now() + std::chrono::milliseconds(recheck_ms(plan));
+				tl::steady_clock::now() + std::chrono::milliseconds(recheck_ms(plan));
 		if (watching.live) {
 			const unsigned fired = watching.watch.drain();
-			const auto now = std::chrono::steady_clock::now();
+			const auto now = tl::steady_clock::now();
 			if (by_name && ((fired & (watch_identity | watch_entries)) != 0 ||
 			                now >= watching.next_recheck))
 				watching.names_pending = true;
@@ -995,7 +996,7 @@ void recheck(followed& f, const follow_plan& plan) {
 		if (watching.names_pending) {
 			watching.names_pending = false;
 			watching.next_recheck =
-				std::chrono::steady_clock::now() + std::chrono::milliseconds(recheck_ms(plan));
+				tl::steady_clock::now() + std::chrono::milliseconds(recheck_ms(plan));
 		}
 		// ONCE THE WRITER IS GONE THE FILES ARE READ ONE MORE TIME, which is
 		// coreutils' answer to the race between its last write and this check.

@@ -167,7 +167,7 @@ TEST_F(UiHistoryRecall, TheCursorYieldsExactlyTheMergeWalk) {
 	const std::vector<std::string> expected = walk(mine);
 	EXPECT_EQ(expected, (std::vector<std::string>{"mine, live", "mine, archived",
 	                                              "theirs, logged", "theirs, vacuumed"}));
-	const std::unique_ptr<lesh::ui::history_cursor> cursor = mine.open_cursor();
+	const lesh::tl::unique<lesh::ui::history_cursor> cursor = mine.open_cursor();
 	EXPECT_EQ(drain_cursor(*cursor), expected);
 }
 
@@ -302,7 +302,7 @@ TEST(UiHistoryRecallDefault, AnyHistorySourceGetsACopiedCursorWithoutConsecutive
 	// The A-13 override point: a provider that is not the store still walks,
 	// through the default cursor - one snapshot, copied.
 	lesh::ui::vector_history_source source{{"a", "b", "b", "c"}};
-	const std::unique_ptr<lesh::ui::history_cursor> cursor = source.open_cursor();
+	const lesh::tl::unique<lesh::ui::history_cursor> cursor = source.open_cursor();
 	source.append("d");   // after the snapshot: not in it
 	EXPECT_EQ(drain_cursor(*cursor), (std::vector<std::string>{"c", "b", "a"}));
 }

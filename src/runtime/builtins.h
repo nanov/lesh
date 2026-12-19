@@ -1,5 +1,6 @@
 #pragma once
 #include "substrate/args.h"
+#include "leshtl/heap.h"
 #include "substrate/numeric.h"
 
 #include "runtime/shell_state.h"
@@ -389,6 +390,7 @@ constexpr std::array<builtin_descriptor, 51> kBuiltinRegistry = {{
 class binding_console {
 public:
 	virtual ~binding_console();
+	LESH_TL_CLASS_HEAP
 
 	binding_console(const binding_console&) = delete;
 	binding_console& operator=(const binding_console&) = delete;
@@ -485,6 +487,7 @@ protected:
 class prompt_console {
 public:
 	virtual ~prompt_console();
+	LESH_TL_CLASS_HEAP
 
 	prompt_console(const prompt_console&) = delete;
 	prompt_console& operator=(const prompt_console&) = delete;
@@ -608,6 +611,7 @@ protected:
 class editor_console {
 public:
 	virtual ~editor_console();
+	LESH_TL_CLASS_HEAP
 
 	editor_console(const editor_console&) = delete;
 	editor_console& operator=(const editor_console&) = delete;
@@ -669,6 +673,7 @@ protected:
 class history_console {
 public:
 	virtual ~history_console();
+	LESH_TL_CLASS_HEAP
 
 	history_console(const history_console&) = delete;
 	history_console& operator=(const history_console&) = delete;
@@ -757,6 +762,7 @@ using source_runner = int (*)(void* self, std::string_view source);
 class directory_console {
 public:
 	virtual ~directory_console();
+	LESH_TL_CLASS_HEAP
 
 	directory_console(const directory_console&) = delete;
 	directory_console& operator=(const directory_console&) = delete;
@@ -806,6 +812,7 @@ protected:
 class lua_console {
 public:
 	virtual ~lua_console();
+	LESH_TL_CLASS_HEAP
 
 	lua_console(const lua_console&) = delete;
 	lua_console& operator=(const lua_console&) = delete;

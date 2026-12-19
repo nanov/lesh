@@ -1,5 +1,6 @@
 #pragma once
 
+#include "leshtl/heap.h"
 // A-5: what the editing session needs from the shell, and nothing more
 // (ADR-0009, #134, #136).
 //
@@ -41,6 +42,7 @@ namespace lesh::ui {
 class shell_side {
 public:
 	virtual ~shell_side() = default;
+	LESH_TL_CLASS_HEAP
 
 	// Runs an accepted command line to completion. Answers its exit status.
 	//

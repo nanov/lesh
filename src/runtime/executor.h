@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/builtins.h"
+#include "leshtl/heap.h"
 #include "runtime/expander.h"
 #include "runtime/regex_cache.h"
 #include "runtime/shell_state.h"
@@ -92,6 +93,7 @@ private:
 class executor {
 public:
 	virtual ~executor() = default;
+	LESH_TL_CLASS_HEAP
 
 	// Returns the exit status of the last command, which is what `$?` and a
 	// non-interactive shell's own exit status are defined to be.

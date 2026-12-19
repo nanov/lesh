@@ -34,7 +34,7 @@
 #include "leshtl/vector.h"
 
 #include <cstdint>
-#include <memory>
+#include "leshtl/heap.h"
 #include <string_view>
 
 struct lua_State;
@@ -174,9 +174,9 @@ private:
 	std::uint32_t _dispatching = 0;
 	const prompt_abi* _prompt = nullptr;
 	lesh_registry* _registry = nullptr;
-	tl::vector<std::unique_ptr<hook_record>> _hooks;
-	tl::vector<std::unique_ptr<builtin_record>> _builtins;
-	tl::vector<std::unique_ptr<module_record>> _modules;
+	tl::vector<tl::unique<hook_record>> _hooks;
+	tl::vector<tl::unique<builtin_record>> _builtins;
+	tl::vector<tl::unique<module_record>> _modules;
 	// A module's placement argument, copied out; capacity kept so a warm read
 	// is free.
 	tl::small_string _arg_scratch;

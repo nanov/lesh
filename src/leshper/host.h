@@ -39,6 +39,7 @@
 // nothing, which is the ordinary nothing rather than a diagnostic.
 
 #include "leshper/effect.h"
+#include "leshtl/heap.h"
 #include "leshper/event.h"
 
 #include <cstdint>
@@ -50,6 +51,7 @@ class host {
 public:
 	host() = default;
 	virtual ~host() = default;
+	LESH_TL_CLASS_HEAP
 
 	host(const host&) = delete;
 	host& operator=(const host&) = delete;

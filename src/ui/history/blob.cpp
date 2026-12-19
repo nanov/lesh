@@ -5,9 +5,10 @@
 
 #include <cerrno>
 #include <cstring>
-#include <new>
+#include <cstddef>
 #include <utility>
 
+#include "leshtl/heap.h"
 #include "leshtl/vector.h"
 
 #include <fcntl.h>
@@ -37,8 +38,11 @@ constexpr std::size_t k_identifier_end = 8;
 
 // What a finished buffer's first byte must be aligned to: the widest scalar in
 // `history.fbs`, which is `uint64`. `mmap` gives a page and is therefore free;
-// #195's heap fallback has to ask for it, and this is the number it asks for.
+// #195's heap fallback is a `tl::alloc` block, aligned to `max_align_t`, which
+// must be at least this.
 constexpr std::size_t k_blob_alignment = 8;
+static_assert(k_blob_alignment <= alignof(std::max_align_t),
+              "the remote fallback's tl::alloc block must hold a blob root");
 
 [[nodiscard]] std::span<const std::byte> bytes_of(
 	const ::flatbuffers::Vector<std::uint8_t>* vector) noexcept {
@@ -116,7 +120,7 @@ struct blob_writer::impl {
 	tl::vector<::flatbuffers::Offset<fb::Record>> offsets;
 };
 
-blob_writer::blob_writer() : _impl(std::make_unique<impl>()) {}
+blob_writer::blob_writer() : _impl(tl::make_unique<impl>()) {}
 blob_writer::~blob_writer() = default;
 blob_writer::blob_writer(blob_writer&&) noexcept = default;
 blob_writer& blob_writer::operator=(blob_writer&&) noexcept = default;
@@ -175,7 +179,7 @@ struct record_writer::impl {
 	::flatbuffers::FlatBufferBuilder builder;
 };
 
-record_writer::record_writer() : _impl(std::make_unique<impl>()) {}
+record_writer::record_writer() : _impl(tl::make_unique<impl>()) {}
 record_writer::~record_writer() = default;
 record_writer::record_writer(record_writer&&) noexcept = default;
 record_writer& record_writer::operator=(record_writer&&) noexcept = default;
@@ -227,7 +231,7 @@ struct record_reader::impl {
 	tl::vector<std::byte> aligned;
 };
 
-record_reader::record_reader() : _impl(std::make_unique<impl>()) {}
+record_reader::record_reader() : _impl(tl::make_unique<impl>()) {}
 record_reader::~record_reader() = default;
 record_reader::record_reader(record_reader&&) noexcept = default;
 record_reader& record_reader::operator=(record_reader&&) noexcept = default;
@@ -372,11 +376,8 @@ mapped_blob& mapped_blob::operator=(mapped_blob&& other) noexcept {
 void mapped_blob::close() noexcept {
 	if (_data != nullptr) {
 		if (_owns_buffer) {
-			// #195's remote fallback. Allocated with the matching aligned
-			// `operator new` below; the size and the alignment are both part of
-			// the sized-delete contract and both have to match.
-			::operator delete(const_cast<void*>(_data), _size,
-			                  std::align_val_t{k_blob_alignment});
+			// #195's remote fallback, a `tl::alloc` block (below).
+			tl::free(const_cast<void*>(_data));
 		} else {
 			// The mapping is read-only and `munmap` does not modify it; the cast
 			// is the POSIX signature's, not a licence to write.
@@ -464,13 +465,10 @@ blob_status mapped_blob::open_impl(std::string_view path, bool copy) {
 		if (copy) {
 			// THE REMOTE FALLBACK. Eight-byte alignment is FlatBuffers'
 			// requirement on the root (`uint64` is the widest scalar in
-			// `history.fbs`), and it is what `mmap` gave for free; a plain
-			// `new std::byte[]` would satisfy it on both platforms this builds
-			// for and would be relying on `__STDCPP_DEFAULT_NEW_ALIGNMENT__` to
-			// keep doing so, where the aligned form says the requirement out
-			// loud and UBSan checks it.
-			void* const buffer = ::operator new(
-				size, std::align_val_t{k_blob_alignment}, std::nothrow);
+			// `history.fbs`), and it is what `mmap` gave for free. A
+			// `tl::alloc` block is aligned to `max_align_t`; the static_assert
+			// at `k_blob_alignment` holds that to the requirement.
+			void* const buffer = tl::alloc(size);
 			if (buffer == nullptr) {
 				_error = ENOMEM;
 				return blob_status::io_error;
@@ -484,8 +482,7 @@ blob_status mapped_blob::open_impl(std::string_view path, bool copy) {
 					if (errno == EINTR)
 						continue;
 					_error = errno;
-					::operator delete(buffer, size,
-					                  std::align_val_t{k_blob_alignment});
+					tl::free(buffer);
 					return blob_status::io_error;
 				}
 				if (got == 0)

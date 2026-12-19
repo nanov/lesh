@@ -27,6 +27,7 @@ struct row {
 	std::uint64_t when = 0;
 	std::int32_t exit_code = 0;
 	std::uint64_t session_id = 0;
+	std::size_t order = 0;  // the row's place in atuin's order, for a stable sort
 };
 
 // atuin's session is a uuid as 32 hex digits (or with dashes): its low 64 bits,
@@ -127,8 +128,13 @@ bool import_atuin(store& target, std::string_view atuin_db, import_report& repor
 
 	// NEWEST FIRST, so the first row of a command line is the run to keep and
 	// every older one is a skip - whatever order atuin's rowids are in.
-	std::stable_sort(rows.begin(), rows.end(),
-	                 [](const row& a, const row& b) { return a.when > b.when; });
+	// Stable by `order`, with `std::sort`: `std::stable_sort` takes its buffer
+	// from `operator new`, which the lesh binary does not have (#350 stage 6d).
+	for (std::size_t i = 0; i < rows.size(); ++i)
+		rows[i].order = i;
+	std::sort(rows.begin(), rows.end(), [](const row& a, const row& b) {
+		return a.when != b.when ? a.when > b.when : a.order < b.order;
+	});
 	tl::name_table<bool> taken;
 	tl::vector<record> records;
 	for (const row& one : rows) {

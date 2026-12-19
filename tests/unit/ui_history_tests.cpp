@@ -887,7 +887,7 @@ TEST(UiHistorySnapshot, AHeldCursorKeepsItsViewThroughAppendsMergesAndAnEphemera
 	run_command(storage, "beta", "/b");
 	run_command(storage, " a secret");
 
-	const std::unique_ptr<lesh::ui::history_cursor> cursor = storage.open_cursor();
+	const lesh::tl::unique<lesh::ui::history_cursor> cursor = storage.open_cursor();
 	lesh::ui::history_cursor::item newest;
 	ASSERT_TRUE(cursor->next_item(newest));
 	ASSERT_EQ(newest.text, " a secret");
@@ -923,7 +923,7 @@ TEST(UiHistorySnapshot, APendingCommandResolvedUnderAHeldCursorStaysOutOfIt) {
 	store storage;
 	run_command(storage, "before");
 	ASSERT_EQ(storage.add("running", "/tmp"), add_status::added);
-	const std::unique_ptr<lesh::ui::history_cursor> cursor = storage.open_cursor();
+	const lesh::tl::unique<lesh::ui::history_cursor> cursor = storage.open_cursor();
 	ASSERT_TRUE(storage.replace_pending("what fc ran instead"));
 	storage.resolve_pending(3);
 	EXPECT_EQ(drain(*cursor), (std::vector<std::string>{"before"}));
@@ -941,7 +941,7 @@ TEST(UiHistorySnapshot, AHeldCursorKeepsTheMappingAndTheLogThroughAVacuumsReload
 	ASSERT_TRUE(open_quietly(storage, scratch.dir()).tier1_mapped);
 	run_command(storage, "mine");
 
-	const std::unique_ptr<lesh::ui::history_cursor> cursor = storage.open_cursor();
+	const lesh::tl::unique<lesh::ui::history_cursor> cursor = storage.open_cursor();
 	std::string_view mine;
 	std::string_view logged;
 	ASSERT_TRUE(cursor->next(mine));
@@ -970,7 +970,7 @@ TEST(UiHistorySnapshot, AHeldCursorKeepsTheOldDirectoryThroughARetarget) {
 	ASSERT_TRUE(open_quietly(storage, first.dir()).tier1_mapped);
 	run_command(storage, "typed here");
 
-	const std::unique_ptr<lesh::ui::history_cursor> cursor = storage.open_cursor();
+	const lesh::tl::unique<lesh::ui::history_cursor> cursor = storage.open_cursor();
 	std::string_view entry;
 	ASSERT_TRUE(cursor->next(entry));
 	ASSERT_EQ(entry, "typed here");

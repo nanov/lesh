@@ -1,4 +1,5 @@
 #include "ui/session.h"
+#include "leshtl/clock.h"
 
 #include "leshper/abi.h"
 #include "leshper/keymap.h"
@@ -467,7 +468,7 @@ struct prompt_facts {
 // clock, which steps when the machine's does - a spinner must not stall or
 // double-step because ntp moved the hour.
 [[nodiscard]] std::uint64_t tick_now() noexcept {
-	const auto since = std::chrono::steady_clock::now().time_since_epoch();
+	const auto since = tl::steady_clock::now().time_since_epoch();
 	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(since).count();
 	return static_cast<std::uint64_t>(ms) / 10;
 }
@@ -1498,9 +1499,9 @@ std::int32_t session::execute(std::string_view line) {
 			_state.run_hooks(ev);
 		}
 
-		const auto began = std::chrono::steady_clock::now();
+		const auto began = tl::steady_clock::now();
 		const int status = _executor.run_input(line);
-		const auto elapsed = std::chrono::steady_clock::now() - began;
+		const auto elapsed = tl::steady_clock::now() - began;
 
 		// AFTER THE WAIT, which is the point of the split: this is where the
 		// exit code exists, and it is where the frame reaches the log.

@@ -64,10 +64,10 @@ callbacks::~callbacks() {
 	// THE SHELL OUTLIVES THIS OBJECT, and keeps calling what is registered on
 	// it: every subscription and every row goes, so nothing calls a record that
 	// is about to be freed. The Lua references go with the state.
-	for (const std::unique_ptr<hook_record>& each : _hooks)
+	for (const tl::unique<hook_record>& each : _hooks)
 		if (each->live)
 			(void)lesh_hook_remove(_shell, each->id);
-	for (const std::unique_ptr<builtin_record>& each : _builtins)
+	for (const tl::unique<builtin_record>& each : _builtins)
 		(void)lesh_builtin_unregister(_shell, each->name.data(), each->name.size());
 }
 
@@ -152,7 +152,7 @@ std::int32_t callbacks::add_hook(lua_State* L, std::uint32_t event, int fn_index
                                  std::string_view file, std::uint32_t line,
                                  std::uint64_t& id_out) {
 	compact_hooks();
-	hook_record& record = *_hooks.emplace_back(std::make_unique<hook_record>());
+	hook_record& record = *_hooks.emplace_back(tl::make_unique<hook_record>());
 	record.owner = this;
 	record.seq = _next_seq++;
 	record.event = event;
@@ -185,7 +185,7 @@ void callbacks::compact_hooks() {
 	// still put a parked one back. The shell never calls a removed record again.
 	if (_dispatching != 0 || reload_journal() != nullptr)
 		return;
-	tl::erase_if(_hooks, [](const std::unique_ptr<hook_record>& r) {
+	tl::erase_if(_hooks, [](const tl::unique<hook_record>& r) {
 		return !r->live && r->fn_ref == LUA_NOREF;
 	});
 }
@@ -241,7 +241,7 @@ std::int32_t callbacks::remove_hook(std::uint64_t id) {
 void callbacks::push_hook_list(lua_State* L) const {
 	lua_newtable(L);
 	int n = 0;
-	for (const std::unique_ptr<hook_record>& each : _hooks) {
+	for (const tl::unique<hook_record>& each : _hooks) {
 		const hook_record& record = *each;
 		if (!record.live)
 			continue;
@@ -279,7 +279,7 @@ void callbacks::deliver_since(std::size_t mark, const lesh_hook_event& event) {
 }
 
 bool callbacks::has_builtin(std::string_view name) const noexcept {
-	for (const std::unique_ptr<builtin_record>& each : _builtins)
+	for (const tl::unique<builtin_record>& each : _builtins)
 		if (each->name == name)
 			return true;
 	return false;
@@ -310,7 +310,7 @@ void callbacks::on_event(lesh_shell*, const lesh_hook_event* event, void* record
 }
 
 std::uint64_t callbacks::hook_errors(std::uint64_t id) const noexcept {
-	for (const std::unique_ptr<hook_record>& each : _hooks)
+	for (const tl::unique<hook_record>& each : _hooks)
 		if (each->id == id)
 			return each->errors;
 	return 0;
@@ -339,12 +339,12 @@ std::int32_t callbacks::add_builtin(lua_State* L, std::string_view name, int fn_
 	lua_rawset(L, -3);
 	lua_pop(L, 1);
 	builtin_record* found = nullptr;
-	for (const std::unique_ptr<builtin_record>& each : _builtins)
+	for (const tl::unique<builtin_record>& each : _builtins)
 		if (each->name == name)
 			found = each.get();
 	const bool fresh = found == nullptr;
 	if (fresh) {
-		found = _builtins.emplace_back(std::make_unique<builtin_record>()).get();
+		found = _builtins.emplace_back(tl::make_unique<builtin_record>()).get();
 		found->name.assign(name);
 	}
 	if (j != nullptr) {
@@ -463,12 +463,12 @@ std::int32_t callbacks::add_module(lua_State* L, std::string_view name, int fn_i
 	if (_prompt == nullptr || _registry == nullptr)
 		return LESH_ERR_NOTFOUND;
 	module_record* record = nullptr;
-	for (const std::unique_ptr<module_record>& each : _modules)
+	for (const tl::unique<module_record>& each : _modules)
 		if (each->name == name)
 			record = each.get();
 	const bool fresh = record == nullptr;
 	if (fresh) {
-		record = _modules.emplace_back(std::make_unique<module_record>()).get();
+		record = _modules.emplace_back(tl::make_unique<module_record>()).get();
 		record->owner = this;
 		record->name.assign(name);
 	}
@@ -573,7 +573,7 @@ std::int32_t callbacks::on_render(lesh_prompt_context* context, void* record_) {
 }
 
 std::uint64_t callbacks::module_errors(std::string_view name) const noexcept {
-	for (const std::unique_ptr<module_record>& each : _modules)
+	for (const tl::unique<module_record>& each : _modules)
 		if (each->name == name)
 			return each->errors;
 	return 0;

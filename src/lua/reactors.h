@@ -25,7 +25,7 @@
 #include "leshtl/vector.h"
 
 #include <cstdint>
-#include <memory>
+#include "leshtl/heap.h"
 
 struct lua_State;
 typedef struct lesh_request lesh_request;
@@ -62,7 +62,7 @@ private:
 	std::uint32_t literal(lua_State* L, int at, lesh_registry* registry);
 
 	key_bindings& _tasks;
-	tl::vector<std::unique_ptr<record>> _records;
+	tl::vector<tl::unique<record>> _records;
 	// Name or packed style -> interned id: a table in the Lua registry, for
 	// `_styles_for`.
 	int _styles_ref = -2;  // LUA_NOREF

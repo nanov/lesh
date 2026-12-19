@@ -39,7 +39,7 @@
 #include "leshtl/vector.h"
 
 #include <cstdint>
-#include <memory>
+#include "leshtl/heap.h"
 
 struct lua_State;
 typedef struct lesh_editor lesh_editor;
@@ -97,7 +97,7 @@ private:
 	runtime& _owner;
 	key_bindings& _tasks;
 	callbacks& _callbacks;
-	tl::vector<std::unique_ptr<spec>> _specs;
+	tl::vector<tl::unique<spec>> _specs;
 	std::uint32_t _next_action = 0;
 };
 

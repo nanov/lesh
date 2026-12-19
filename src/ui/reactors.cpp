@@ -47,6 +47,7 @@
 // owns the arena is the fiber that is suspended in it.
 
 #include "ui/reactors.h"
+#include "leshtl/heap.h"
 
 #include "leshper/abi.h"
 
@@ -609,9 +610,9 @@ constexpr style_slot kStyles[] = {
 // header but abi.h. Declared in reactors.h; see the note at the top.
 namespace lesh::ui {
 
-highlighter* highlighter_create() { return new highlighter{}; }
+highlighter* highlighter_create() { return tl::make<highlighter>(); }
 
-void highlighter_destroy(highlighter* self) noexcept { delete self; }
+void highlighter_destroy(highlighter* self) noexcept { tl::destroy(self); }
 
 std::size_t register_reactors(lesh_registry& reg, highlighter& self) {
 	// Interning is the loop's (ADR-0008), so a reactor interns everything it will
@@ -844,12 +845,12 @@ std::int32_t autosuggest(lesh_request* request, void* userdata) {
 namespace lesh::ui {
 
 autosuggester* autosuggester_create(const history_source* source) {
-	autosuggester* self = new autosuggester{};
+	autosuggester* self = tl::make<autosuggester>();
 	self->source = source;
 	return self;
 }
 
-void autosuggester_destroy(autosuggester* self) noexcept { delete self; }
+void autosuggester_destroy(autosuggester* self) noexcept { tl::destroy(self); }
 
 std::size_t register_autosuggester(lesh_registry& reg, autosuggester& self) {
 	// Interning is the loop's (ADR-0008), so the one id this reactor will ever

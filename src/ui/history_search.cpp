@@ -44,8 +44,8 @@ private:
 
 } // namespace
 
-std::unique_ptr<history_cursor> history_source::open_cursor() const {
-	return std::make_unique<copied_cursor>(*this);
+tl::unique<history_cursor> history_source::open_cursor() const {
+	return tl::make_unique<copied_cursor>(*this);
 }
 
 void vector_history_source::for_each_newest_first(

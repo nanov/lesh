@@ -29,7 +29,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include "leshtl/heap.h"
 #include <string_view>
 
 struct lua_State;
@@ -81,7 +81,7 @@ private:
 
 	lua_State* _L;
 	key_bindings& _tasks;
-	std::array<std::unique_ptr<record>, kMaxTimers> _records;
+	std::array<tl::unique<record>, kMaxTimers> _records;
 	std::size_t _live = 0;
 };
 

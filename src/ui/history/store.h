@@ -94,7 +94,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include "leshtl/heap.h"
 #include <optional>
 #include <span>
 #include <string_view>
@@ -454,7 +454,7 @@ public:
 	// and mapping, and stay valid until the cursor is destroyed. The dedup set is
 	// the cursor's own, not the store's, because a cursor lives across reactor
 	// slices that run walks of their own.
-	[[nodiscard]] std::unique_ptr<history_cursor> open_cursor() const override;
+	[[nodiscard]] tl::unique<history_cursor> open_cursor() const override;
 
 	// --- What the session and #194 ask -------------------------------------
 

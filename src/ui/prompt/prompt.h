@@ -92,7 +92,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include "leshtl/heap.h"
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -843,6 +843,11 @@ struct compiled_template {
 
 namespace compile_detail {
 
+// Declared and never defined: calling one in a consteval function is ill-formed,
+// so a template that does not parse fails the build with this name in the
+// diagnostic. A `throw` did the same until lesh built without exceptions.
+void the_prompt_template_does_not_parse();
+
 struct sizes {
 	std::size_t steps = 0;
 	std::size_t bytes = 0;
@@ -937,7 +942,7 @@ template <fixed_string Template>
 		// entire point: `compile<"{gti}">()` does not compile, and a shipped default
 		// that stopped parsing is caught by the compiler rather than by a user whose
 		// prompt went blank.
-		throw "lesh: the prompt template does not parse";
+		the_prompt_template_does_not_parse();
 	return counting.counted;
 }
 
@@ -957,7 +962,7 @@ template <fixed_string Template>
 	compile_detail::building_policy<counted.steps, counted.bytes> building;
 	const template_check checked = scan_template(Template.view(), building);
 	if (!checked.ok || building.overflowed)
-		throw "lesh: the prompt template does not parse";
+		compile_detail::the_prompt_template_does_not_parse();
 	return building.made;
 }
 
@@ -1358,7 +1363,7 @@ private:
 	// Hashed, listed in name order (`module_names`).
 	tl::ordered_name_table<const module*> _modules;
 	// A slot never moves, and neither does the object it owns (#252).
-	tl::name_table<std::unique_ptr<abi_module>> _abi_modules;
+	tl::name_table<tl::unique<abi_module>> _abi_modules;
 	std::array<surface, static_cast<std::size_t>(surface_id::count_)> _surfaces;
 
 	tl::vector<memo_entry> _memo;
@@ -1446,6 +1451,9 @@ static_assert(timer_interval_ms(100, 6100) == 10);
 // ---------------------------------------------------------------------------
 
 namespace selftest {
+
+// Declared and never defined, as `compile_detail::the_prompt_template_does_not_parse`.
+void the_selftest_handed_a_module_a_type_it_refuses();
 
 // A render, in a fixed buffer, comparable to a string literal.
 template <std::size_t N>
@@ -1710,7 +1718,7 @@ constexpr params_blob params_for(const module& which, std::string_view type) {
 	params_blob made;
 	parse_error why;
 	if (!which.parse(type, made, why))
-		throw "the selftest handed a module a type it refuses";
+		the_selftest_handed_a_module_a_type_it_refuses();
 	return made;
 }
 static_assert(params_for(kModulePath, "s") == params_for(kModulePath, "short"));
@@ -1824,10 +1832,10 @@ static_assert(validate_template("a\\").error == template_error::bad_escape);
 static_assert(validate_template("{env::a\\qb}").error == template_error::bad_escape);
 
 // A BAD DEFAULT IS A BUILD FAILURE, and there is no assertion for it because the
-// assertion would BE the failure. `compile<"{gti}">()` throws out of a `consteval`
-// function, which is ill-formed at the point of the call - so a shipped default
-// that stopped parsing, or a `path` variant renamed out from under one, stops the
-// build here rather than blanking somebody's prompt. Try it by hand if you doubt
+// assertion would BE the failure. `compile<"{gti}">()` calls an undefined
+// function from a `consteval` function, which is ill-formed at the point of the
+// call - so a shipped default that stopped parsing, or a `path` variant renamed
+// out from under one, stops the build here rather than blanking somebody's prompt. Try it by hand if you doubt
 // it; it cannot be left in the file.
 
 // The unescape, which is the other half of the escape rule: the flag is what says

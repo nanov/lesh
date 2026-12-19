@@ -53,7 +53,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
-#include <memory>
+#include "leshtl/heap.h"
 #include <type_traits>
 #include <span>
 #include <string_view>
@@ -89,6 +89,7 @@ class history_cursor {
 public:
 	history_cursor() = default;
 	virtual ~history_cursor() = default;
+	LESH_TL_CLASS_HEAP
 
 	history_cursor(const history_cursor&) = delete;
 	history_cursor& operator=(const history_cursor&) = delete;
@@ -122,6 +123,7 @@ class history_source {
 public:
 	history_source() = default;
 	virtual ~history_source() = default;
+	LESH_TL_CLASS_HEAP
 
 	history_source(const history_source&) = delete;
 	history_source& operator=(const history_source&) = delete;
@@ -143,7 +145,7 @@ public:
 	// at the first Up - fine for a vector and for a user's provider (A-13), and
 	// the reason `history::store` overrides it with a cursor over its own
 	// immutable view that copies nothing.
-	[[nodiscard]] virtual std::unique_ptr<history_cursor> open_cursor() const;
+	[[nodiscard]] virtual tl::unique<history_cursor> open_cursor() const;
 };
 
 // A history that is a vector, which is what a test has and what F-17 wants.

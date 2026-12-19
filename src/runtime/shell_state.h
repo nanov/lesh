@@ -120,6 +120,8 @@ class shell_state final : public parameter_source,
 public:
 	shell_state();
 	~shell_state() override;
+	// Four roots each name one; this one settles which.
+	LESH_TL_CLASS_HEAP
 
 	shell_state(const shell_state&) = delete;
 	shell_state& operator=(const shell_state&) = delete;

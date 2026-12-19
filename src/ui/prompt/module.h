@@ -14,6 +14,7 @@
 // and this header is what that sentence means spelled as a dependency.
 
 #include "leshper/surface.h"
+#include "leshtl/heap.h"
 #include "leshtl/constexpr_string.h"
 
 #include <array>
@@ -457,6 +458,7 @@ struct parse_error {
 class module {
 public:
 	constexpr virtual ~module() = default;
+	LESH_TL_CLASS_HEAP
 
 	module(const module&) = delete;
 	module& operator=(const module&) = delete;

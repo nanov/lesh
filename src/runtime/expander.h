@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/arithmetic.h"
+#include "leshtl/heap.h"
 #include "runtime/zsh_options.h"
 
 #include "leshtl/arena.h"
@@ -67,6 +68,7 @@ struct parameter_value {
 class parameter_source {
 public:
 	virtual ~parameter_source() = default;
+	LESH_TL_CLASS_HEAP
 	// False when the parameter is unset. An unset parameter expands to nothing;
 	// whether that is an error under `set -u` is the caller's policy, not ours.
 	//
@@ -143,6 +145,7 @@ enum class substitution_result {
 class command_runner {
 public:
 	virtual ~command_runner() = default;
+	LESH_TL_CLASS_HEAP
 	[[nodiscard]] virtual substitution_result run_and_capture(std::string_view code,
 	                                                          tl::arena_array<char>& out) = 0;
 };
@@ -152,6 +155,7 @@ public:
 class parameter_assigner {
 public:
 	virtual ~parameter_assigner() = default;
+	LESH_TL_CLASS_HEAP
 	// False when the assignment was REFUSED - a readonly variable - having already
 	// reported it. POSIX makes that a variable assignment error, which is fatal to
 	// a non-interactive shell, so `readonly x; : ${x=1}; echo not reached` must

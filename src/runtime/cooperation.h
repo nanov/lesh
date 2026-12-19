@@ -1,5 +1,6 @@
 #pragma once
 
+#include "leshtl/heap.h"
 #include <cstddef>
 #include <span>
 
@@ -37,6 +38,7 @@ namespace lesh::runtime {
 class cooperation {
 public:
 	virtual ~cooperation() = default;
+	LESH_TL_CLASS_HEAP
 
 	// THE COMMAND BOUNDARY, and a no-op for every non-interactive shell.
 	//

@@ -97,7 +97,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include "leshtl/heap.h"
 
 struct mco_coro;
 
@@ -411,7 +411,7 @@ private:
 	void unlink_ready(fiber& f) noexcept;
 
 	scheduler_options _options;
-	tl::vector<std::unique_ptr<fiber>> _fibers;
+	tl::vector<tl::unique<fiber>> _fibers;
 	// ARRIVAL ORDER, OLDEST FIRST (#211 §3.1). Holds every fiber that is `ready`
 	// or `running` and nothing else; see `fiber::_ready_next`.
 	fiber* _ready_head = nullptr;

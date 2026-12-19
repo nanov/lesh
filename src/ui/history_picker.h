@@ -49,7 +49,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include "leshtl/heap.h"
 #include <string_view>
 
 namespace lesh::ui {
@@ -127,7 +127,7 @@ private:
 
 	void spans_of(const entry& one, tl::vector<leshper::picker_span>& into) const;
 
-	std::unique_ptr<history_cursor> _cursor;
+	tl::unique<history_cursor> _cursor;
 	tl::small_string _arena;
 	tl::vector<entry> _entries;
 	std::size_t _own_prefix = 0;

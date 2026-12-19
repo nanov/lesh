@@ -1030,23 +1030,14 @@ editing_context::editing_context() {
 
 editing_context& context_handle::make() {
 	release();
-	void* const block = tl::alloc(sizeof(editing_context));
-	if (block == nullptr)
-		throw std::bad_alloc{};
-	try {
-		_context = ::new (block) editing_context();
-	} catch (...) {
-		tl::free(block);
-		throw;
-	}
+	_context = tl::make<editing_context>();
 	_owned = true;
 	return *_context;
 }
 
 void context_handle::release() noexcept {
 	if (_owned) {
-		_context->~editing_context();
-		tl::free(_context);
+		tl::destroy(_context);
 	}
 	_context = nullptr;
 	_owned = false;
