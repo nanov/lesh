@@ -597,7 +597,7 @@ dyld coalesced weak definitions at every launch. `lesh -c true` went from
 `__mh_execute_header` included, and the binary still launches.
 
 The list is empty because nothing loads native code into lesh. `package.cpath`
-is already `""` (`src/lua/runtime.cpp`), `lesh.api` is `lua_CFunction`s and
+is already `""` (`src/lua/runtime.cpp`; gone altogether since #362), `lesh.api` is `lua_CFunction`s and
 needs no export (ADR-0013), and lesh's Lua never reaches its own C ABI through
 `ffi.C`. `require` of a Lua module, `ffi.C` on libSystem functions, `ffi.new`
 and JIT-compiled traces were checked on the relinked binary.
@@ -607,7 +607,8 @@ already rejected `ffi.C` as the ABI's door.
 
 If native Lua C plugins are allowed later (the owner's call, 2026-12-19: not
 for now), the list gains exactly three patterns, `_lua_*`, `_luaL_*` and
-`_luaJIT_*`, and `package.cpath` is re-enabled. A plugin is built with
+`_luaJIT_*`, and `require` gets a C searcher back, with `package.cpath` and
+`package.loadlib` (see "LuaJIT's imports (#362)" for what that costs). A plugin is built with
 `-undefined dynamic_lookup` and never links a libluajit of its own, so there is
 one Lua VM in the process. Do not "fix" the empty list back to an export-all
 default.
@@ -616,6 +617,42 @@ On Linux the target links with `-Wl,--exclude-libs,ALL`. An ELF executable
 exports nothing without `-rdynamic`; the flag keeps the static archives'
 symbols out of the dynamic table if anything ever adds one. It is untested: the
 owner's machine is macOS.
+
+### LuaJIT's imports (#362)
+
+Every libSystem import costs every launch of `lesh`, whether Lua runs or not.
+22 of the release binary's imports came only from LuaJIT code lesh blocks or
+does not use: `lib_os` (`system`, `mktime`, `gmtime_r`, `difftime`, `clock`,
+`setlocale`, `remove`), `lib_io` (`popen`, `pclose`, `tmpfile`, `fscanf`,
+`fseeko`, `ftello`, `getc`, `ungetc`, `setvbuf`), the profiler
+(`setitimer`), `lib_package` and the FFI's `lj_clib` (`dlopen`, `dlsym`,
+`dlclose`, `dlerror`, and `strstr` through `luaL_gsub`).
+
+The vendored tree is unmodified. LuaJIT is built with
+`LUAJIT_DISABLE_PROFILE` and `LUAJIT_DISABLE_FFI`, and `luaL_openlibs` is
+replaced by `lua::open_libraries` (`src/lua/stdlib.cpp`). It opens LuaJIT's
+base, table, string, math, debug, bit and jit, and gives lesh's own `os`,
+`io`, `package` and `require` over calls the shell already imports:
+`clock_gettime` for `os.clock`, `localtime_r` plus calendar arithmetic for
+`os.time` and `os.date("!...")`, `unlink` for `os.remove`, and `fgets` and
+`fread` for file reads. `require` keeps LuaJIT's behaviour (`package.loaded`,
+the loop sentinel, `package.loaders` in order, with `package.preload` first
+and lesh's config searcher second). What is gone is listed in
+docs/lua/reference.md, "Standard libraries". Nothing init.lua or the docs
+used is among it, and the FFI was not used anywhere: ADR-0013 chose
+`lua_CFunction`s over it.
+
+Release, `lesh -c true`, base 2eb387c, both binaries in one directory,
+interleaved:
+
+| | 2eb387c | #362 |
+|---|---:|---:|
+| libSystem imports | 231 | 209 |
+| instructions, min of 21 | 22.84 M | 22.14 M |
+| wall p10 of 500 | 5.18 ms | 4.98 ms |
+
+That is about 32k instructions an import. `lesh_bench lua`'s startup row and
+`lesh_bench reload` on the owner's init.lua are the same within the noise.
 
 ## Stage 6b: the line editor
 
