@@ -7,7 +7,8 @@
 // bytes - nearly every shell variable - is two overlapping loads and two
 // multiplies, with no loop and no byte-at-a-time chain. libc++'s
 // `std::hash<string_view>` (CityHash64) was what `_vars` paid before, and
-// FNV-1a, which `seen_commands` still uses, is one dependent multiply per byte.
+// FNV-1a, which `seen_commands` used until stage 4, is one dependent multiply
+// per byte.
 //
 // NOT a checksum and NOT seeded per process. Every table that hashes with it
 // compares the key's bytes on a match, so a collision costs a probe, never a
