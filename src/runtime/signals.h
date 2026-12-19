@@ -167,6 +167,11 @@ public:
 	// SIG_IGN under the same rule, so they never arrive at all.
 	[[nodiscard]] bool interrupts_command(int signo) const;
 
+	// True when this process CATCHES `signo` - a trap's handler, or the
+	// interactive default - so that its arrival is noted and not fatal. False in
+	// a subshell of the interactive shell with no trap, which dies of SIGINT.
+	[[nodiscard]] bool catches(int signo) const;
+
 	// True when a command this shell execs must INHERIT SIG_IGN for `signo`: a user
 	// `trap '' SIG`, or an ignore this process was given on entry and has never
 	// replaced (#37). False for everything else - the default action, a `trap 'cmd'`
