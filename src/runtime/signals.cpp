@@ -484,6 +484,14 @@ bool signal_state::interrupts_command(int signo) const {
 	       interactive_default(signo);
 }
 
+bool signal_state::catches(int signo) const {
+	if (signo <= 0 || signo >= kMaxSignal)
+		return false;
+	const disposition how = _entries[signo].how;
+	return how == disposition::handler ||
+	       (how == disposition::default_action && interactive_default(signo));
+}
+
 bool signal_state::ignore_reaches_command(int signo) const {
 	if (signo <= 0 || signo >= kMaxSignal)
 		return false;

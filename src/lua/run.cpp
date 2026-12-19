@@ -223,7 +223,14 @@ bool child_run::start(const run_spec& spec, ::lesh::runtime::shell_state& shell,
 	// prompt reaches it only as the loop forwards it, and a timeout's kill takes
 	// whatever it started with it. A tty child stays in the shell's group, which
 	// is the terminal's foreground group, so it may read.
-	_own_group = !spec.tty;
+	//
+	// AND ONLY WHERE THE SHELL CATCHES SIGINT TO FORWARD IT (#317): the
+	// interactive shell, or a subshell with an INT trap. A `$( )`, a `( )` or a
+	// pipeline stage forked from the prompt takes SIGINT's default action, so a
+	// Ctrl-C killed it and left a child in a group of its own running as an
+	// orphan. There the child stays in this process's group, which is the
+	// group the Ctrl-C reaches - as #304 keeps a script's commands in its group.
+	_own_group = !spec.tty && shell.signals().catches(SIGINT);
 	if (_own_group) {
 		::posix_spawnattr_setpgroup(&attr, 0);
 		flags |= POSIX_SPAWN_SETPGROUP;
@@ -435,12 +442,13 @@ void run_blocking(const run_spec& spec, ::lesh::runtime::shell_state& shell, run
 		return;
 	// CTRL-C (#314). The child has a group of its own, so the terminal's
 	// SIGINT reaches only the shell, whose handler notes it; the run is
-	// interrupted from here, as the loop interrupts a binding's. A tty child
-	// shares the shell's group and got the Ctrl-C itself.
+	// interrupted from here, as the loop interrupts a binding's. A child that
+	// shares the shell's group - a tty child, or any child of a shell that does
+	// not catch SIGINT (#317) - got the Ctrl-C itself.
 	::lesh::runtime::signal_state& signals = shell.signals();
 	bool interrupted = false;
 	while (!child.service(into)) {
-		if (!spec.tty && !interrupted && signals.pending(SIGINT)) {
+		if (child.own_group() && !interrupted && signals.pending(SIGINT)) {
 			interrupted = true;
 			child.interrupt(into);
 			continue;

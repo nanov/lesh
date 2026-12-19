@@ -3013,7 +3013,7 @@ void tree_walking_executor::claim_last_command(const tree& t, node_index body) n
 		else
 			n = syntax::no_node;
 	}
-	_last_tree = n == syntax::no_node ? nullptr : &t;
+	_last_tree = n == syntax::no_node ? 0 : t.serial();
 	_last_node = n;
 }
 

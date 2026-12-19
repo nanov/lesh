@@ -5308,6 +5308,51 @@ TEST(UiPtyExecution, ControlCInterruptsABlockingLeshRunInBothModes) {
 	}
 }
 
+// #317: the same blocking run inside a child the prompt forked. A pipeline
+// stage, a `$( )` and a `( )` take SIGINT's default action, so nothing in them
+// forwards the Ctrl-C; with the program in a group of its own the child died and
+// the program ran on as an orphan. It stays in the child's group now, which the
+// terminal's Ctrl-C reaches.
+TEST(UiPtyExecution, ControlCReachesALeshRunInAForkedChildInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		const std::string pidfile = home.path() + "/run.pid";
+		home.write_config("init.lua",
+		                  "lesh.builtin('slowrun', function(argv)\n"
+		                  "  lesh.run{ 'sh', '-c', 'echo $$ > " + pidfile + "; exec sleep 30' }\n"
+		                  "  return 0\n"
+		                  "end)\n");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		std::size_t prompts = 1;
+		for (const char* shape : {"slowrun | cat", "x=$(slowrun)", "(slowrun; :)"}) {
+			std::filesystem::remove(pidfile);
+			shell.type(std::string{shape} + "\r");
+			pid_t child = 0;
+			for (int i = 0; i < 300 && child <= 0; ++i) {
+				std::ifstream in{pidfile};
+				in >> child;
+				if (child <= 0)
+					std::this_thread::sleep_for(std::chrono::milliseconds{10});
+			}
+			ASSERT_GT(child, 0) << mode_name(execution) << " " << shape << ": never started";
+			shell.type("\x03");
+			bool gone = false;
+			for (int i = 0; i < 300 && !gone; ++i) {
+				gone = ::kill(child, 0) != 0 && errno == ESRCH;
+				if (!gone)
+					std::this_thread::sleep_for(std::chrono::milliseconds{10});
+			}
+			EXPECT_TRUE(gone) << mode_name(execution) << " " << shape << ": the program outlived Ctrl-C";
+			if (!gone)
+				(void)::kill(child, SIGKILL);
+			EXPECT_TRUE(shell.wait_for(kPrompt, ++prompts))
+				<< mode_name(execution) << " " << shape << ": saw: " << shell.seen();
+		}
+	}
+}
+
 TEST(UiPtyExecution, ATtyRunGetsTheTerminalAndTheEditorComesBackInBothModes) {
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};

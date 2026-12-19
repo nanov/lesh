@@ -145,6 +145,9 @@ public:
 
 	[[nodiscard]] bool active() const noexcept { return _pid > 0; }
 	[[nodiscard]] pid_t pid() const noexcept { return _pid; }
+	// Whether the child leads a group of its own, which the terminal's Ctrl-C
+	// does not reach: see `start`.
+	[[nodiscard]] bool own_group() const noexcept { return _own_group; }
 
 private:
 	void close_all() noexcept;

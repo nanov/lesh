@@ -1599,7 +1599,7 @@ TEST_F(LeshniciUtilitiesTest, LsOrderIsStdSortOverStrcollInEveryInstalledLocale)
 	static constexpr const char* kNames[] = {
 		"a-b", "ab-", "-ab", "a b", "a_b", "a.b", "a~b", "AB-x", "x1", "x-1", "x 1",
 		"x10", "x2", "Zeta", "zeta-", "_under", "~tilde", "#hash", "(paren)",
-		"é1", "é2", "ä3", "Å4", "ø5", "ß6", "ss7", "č8", "ﬁ9", "Ω10",
+		"é1", ("e\xcc\x81" "2"), "ä3", "Å4", "ø5", "ß6", "ss7", "č8", "ﬁ9", "Ω10",
 		"日本", "本日", "日", "ж", "Жук", "ア", "ｱ", "😀", "Ａ", ".hidden", "..double",
 	};
 	for (const char* name : kNames)

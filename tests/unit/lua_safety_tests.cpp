@@ -235,6 +235,44 @@ TEST_F(LuaSafety, ALazyCommandThatUnregistersItselfReadsNoFreedRowOnABrokenPipe)
 	EXPECT_EQ(err.find(words, first + 1), std::string::npos) << err;
 }
 
+TEST_F(LuaSafety, ANestedBuiltinOnADeadPipeIsReportedOnceByTheInnermostWriter) {
+	// #318: `hello` is the lazy placeholder, an extension builtin, and the `cat`
+	// its function runs is another. cat noted the broken pipe, and the note was
+	// still up when the placeholder's own call returned, so the outer seam
+	// reported `hello: write error` after cat's line. An external script that
+	// runs cat prints cat's line only.
+	lesh::leshnici::install_builtins(shell);
+	const std::string file = dir.file("data");
+	std::ofstream{file} << std::string(64 * 1024, 'x');
+	module("nested", "lesh.cmd([[hello() { cat \"$1\"; }]])");
+	ASSERT_TRUE(run("lesh.lazy{ module = 'nested', commands = { 'hello' } }")) << lua.last_error();
+	(void)executor.run_input("set -o leshnici");
+
+	struct sigaction before {};
+	ASSERT_EQ(::sigaction(SIGPIPE, nullptr, &before), 0);
+	int fds[2];
+	ASSERT_EQ(::pipe(fds), 0);
+	::close(fds[0]);
+	std::fflush(stdout);
+	const int saved = ::dup(STDOUT_FILENO);
+	::dup2(fds[1], STDOUT_FILENO);
+	::close(fds[1]);
+	::testing::internal::CaptureStderr();
+	const int status = executor.run_input("trap '' PIPE; hello '" + file + "'");
+	const std::string err = ::testing::internal::GetCapturedStderr();
+	std::fflush(stdout);
+	std::clearerr(stdout);
+	::dup2(saved, STDOUT_FILENO);
+	::close(saved);
+	(void)executor.run_input("trap - PIPE");
+	::sigaction(SIGPIPE, &before, nullptr);
+
+	EXPECT_NE(status, 0);
+	EXPECT_NE(err.find("cat: write error: Broken pipe"), std::string::npos) << err;
+	EXPECT_EQ(err.find("hello:"), std::string::npos) << err;
+	EXPECT_EQ(err.find("write error"), err.rfind("write error")) << err;
+}
+
 // --- 4. lesh.lazy owning a name it does not hold --------------------------------------
 
 TEST_F(LuaSafety, ALazyCommandOverALuaBuiltinPutsTheBuiltinBack) {

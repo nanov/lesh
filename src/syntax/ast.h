@@ -469,6 +469,11 @@ struct invocation_site {
 	uint32_t depth = 0;
 };
 
+// A number no other tree in this process has had or will have (#332), for an
+// identity that outlives an address: a tree on the stack dies, and the next one
+// built in the same frame has the same `this`.
+[[nodiscard]] uint64_t next_tree_serial() noexcept;
+
 class tree {
 public:
 	// Text that is not the input, and where the user's own text asked for it. One
@@ -485,7 +490,7 @@ public:
 	tree(tl::buffer_pool& pool, std::string_view source) noexcept
 		: _source(source), _nodes(pool, 32), _children(pool, 64), _tokens(pool, 32),
 		  _here_docs(pool, 4), _comments(pool, 4), _sub_parses(pool, 4), _regions(pool, 4),
-		  _region_end(static_cast<uint32_t>(source.size())) {}
+		  _region_end(static_cast<uint32_t>(source.size())), _serial(next_tree_serial()) {}
 
 	// EXACT capacities, for a tree whose size is known before it is built: a
 	// function body copied out of the tree it was parsed in (#234, see
@@ -503,7 +508,7 @@ public:
 		: _source(source), _nodes(pool, exact.nodes), _children(pool, exact.children),
 		  _tokens(pool, exact.tokens), _here_docs(pool, exact.here_docs), _comments(pool, 0),
 		  _sub_parses(pool, 0), _regions(pool, exact.regions),
-		  _region_end(static_cast<uint32_t>(source.size())) {}
+		  _region_end(static_cast<uint32_t>(source.size())), _serial(next_tree_serial()) {}
 
 	// --- construction ---------------------------------------------------------
 
@@ -641,6 +646,9 @@ public:
 	[[nodiscard]] size_t node_count() const noexcept { return _nodes.size(); }
 	[[nodiscard]] size_t token_count() const noexcept { return _tokens.size(); }
 	[[nodiscard]] std::string_view source() const noexcept { return _source; }
+	// Which tree this is, never zero. Kept by a move, so it names the tree and not
+	// where it lives.
+	[[nodiscard]] uint64_t serial() const noexcept { return _serial; }
 
 	// Which line of the text it was written in source()'s first byte is on. 1 for
 	// every tree the parser builds; a function body copied out of one starts at
@@ -901,6 +909,7 @@ private:
 	// or one from a caller that never asked for interiors - reads exactly as it
 	// did before #104.
 	uint32_t _top_level_node_end = 0xFFFFFFFFu;
+	uint64_t _serial;
 	bool _incomplete = false;
 	bool _too_deep = false;
 };

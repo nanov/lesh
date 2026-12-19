@@ -5,10 +5,18 @@
 
 #include "substrate/char_utils.h"
 
+#include <atomic>
 #include <utility>
 #include "leshtl/vector.h"
 
 namespace lesh::syntax {
+
+uint64_t next_tree_serial() noexcept {
+	// Relaxed: uniqueness is all a serial promises, and the editor parses on a
+	// thread of its own.
+	static std::atomic<uint64_t> next{1};
+	return next.fetch_add(1, std::memory_order_relaxed);
+}
 
 namespace {
 
