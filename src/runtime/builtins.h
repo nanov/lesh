@@ -89,6 +89,10 @@ enum class source_kind : uint8_t {
 enum class failure_kind {
 	usage,        // the command line was wrong: fatal in a special builtin
 	operational,  // the command line was right and the operation failed: never fatal
+	// zsh's error abort (#285): a readonly write refused under `set -o zsh`.
+	// try_run_builtin sets it with `control_flow::exit_shell`, and the executor
+	// unwinds to the nearest `eval`, dot script or subshell rather than exiting.
+	aborts,
 };
 
 struct builtin_result {

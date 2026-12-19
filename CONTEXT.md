@@ -49,7 +49,16 @@ _Avoid_: env, which names only the exported subset.
 A variable that assignment and `unset` both refuse. The flag belongs to the
 variable rather than to a separate list, so a name can be readonly while **unset**:
 `readonly x` then `x=1` fails, and `${x-unset}` still says unset.
+Under `set -o zsh` a refused write is an **error abort** (ADR-0015).
 _Avoid_: constant, immutable, frozen.
+
+**Error abort** _[curated]_:
+zsh's answer to a refused readonly write, under `set -o zsh`: everything up to
+the nearest `eval` (status 1), dot script (126) or subshell (1) is abandoned; at
+the top a script exits 1 and a prompt drops the rest of the line. A prefix to an
+external command fails only that command (ADR-0015).
+_Avoid_: errflag (zsh's variable, not a lesh term), fatal error (POSIX's, which
+an `eval` does not stop).
 
 **Local variable** _[curated]_:
 A binding made by `local`, or by `typeset` without `-g`, inside a function. It
@@ -62,9 +71,16 @@ _Avoid_: scoped variable, private variable (zsh's `private` is a different thing
 **Recorded option** _[curated]_:
 A zsh option name lesh does not implement. `setopt` accepts it, remembers it and
 lists it; `set -o` does not show it, and nothing in the shell reads it, so it is
-a no-op until implemented. A name lesh does implement is never recorded
-(ADR-0015).
+a no-op until implemented. A name lesh does implement is never recorded, and
+neither is a **state option** (ADR-0015).
 _Avoid_: fake option, stub option.
+
+**State option** _[curated]_:
+A zsh option that states a fact about the shell: `interactive`, `shinstdin`,
+`singlecommand`, `zle`, `monitor`. `setopt` refuses to change it, `can't change
+option`, and lists it from lesh's real state, never from a recorded bit
+(ADR-0015).
+_Avoid_: read-only option.
 
 **Attribute** _[curated]_:
 A `typeset` letter that changes what a variable reads as: `-i` integer, `-l`/`-u`

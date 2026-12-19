@@ -982,7 +982,8 @@ constexpr auto kDeclaration = args::spec<declaration_opts>(
 builtin_result run_declaration(shell_state& state, char** argv, bool make_readonly) {
 	const std::string_view keyword{argv[0]};
 	// zsh's `readonly` is `typeset -r` (owner, 2026-12-18): local in a function,
-	// listed as `typeset -r`, and no failure of it exits a script.
+	// listed as `typeset -r`, and a readonly refusal is the error abort
+	// (try_run_builtin), not POSIX's special-builtin exit.
 	if (make_readonly && state.opts().zsh) {
 		builtin_result r = builtin_typeset(state, argv);
 		r.failure = failure_kind::operational;
@@ -1024,7 +1025,7 @@ builtin_result run_declaration(shell_state& state, char** argv, bool make_readon
 				// shell - the dispatch applies that, not this. readonly-p.tst and
 				// export-p.tst each have a case that requires exactly it.
 				shell_state::report_readonly(keyword, name);
-				// zsh: status 1, and the script carries on.
+				// zsh: status 1, which try_run_builtin turns into the error abort.
 				if (state.opts().zsh)
 					return {1, control_flow::normal, 1, failure_kind::operational};
 				return {2};
@@ -1155,7 +1156,7 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 			status = 2;
 		}
 	}
-	// zsh: a readonly operand is status 1, and the script carries on.
+	// zsh: status 1, which try_run_builtin turns into the error abort.
 	if (status != 0 && state.opts().zsh)
 		return {1, control_flow::normal, 1, failure_kind::operational};
 	return {status};
@@ -3725,6 +3726,17 @@ bool try_run_builtin(shell_state& state, char** argv, builtin_result& out,
 		if (b.name != name)
 			continue;
 		out = b.fn(state, argv);
+
+		// UNDER `set -o zsh` A REFUSED READONLY WRITE IS AN ERROR ABORT (#285,
+		// owner 2026-12-19), whichever builtin refused it: `export`, `readonly`,
+		// `typeset`, `unset`, `read`, `printf -v`. Every refusal reports through
+		// report_readonly, so asking it here is one rule for all of them. Taken
+		// on every failure, so a refusal POSIX mode reported is not left over.
+		if (out.status != 0 && shell_state::take_readonly_report() && state.opts().zsh) {
+			out.flow = control_flow::exit_shell;
+			out.failure = failure_kind::aborts;
+			return true;
+		}
 
 		// POSIX 2.8.1: a failing SPECIAL builtin exits a non-interactive shell. The
 		// same failure in a regular builtin does not. This is the one place that

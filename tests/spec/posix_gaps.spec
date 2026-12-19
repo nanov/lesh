@@ -827,6 +827,18 @@ readonly a=1; echo $a; a=2; echo not reached
 --- a refused readonly assignment says so in dash's words, and exits
 (readonly r=1; r=2; echo not reached) 2>&1 | sed 's/.*\(r: is read only\)$/\1/'
 
+# `set -o zsh` makes a refused readonly write zsh's error abort, which an
+# `eval` contains and which spares a script when the prefix belongs to an
+# external command (#285). Without it nothing moved: dash exits for both.
+--- an eval does not contain a readonly assignment error
+readonly r=1; eval 'r=2' 2>/dev/null; echo not reached
+
+--- a readonly prefix to an external command exits
+readonly r=1; r=2 /bin/echo no 2>/dev/null; echo not reached
+
+--- a dot script does not contain a readonly assignment error
+printf 'r=2\necho no\n' > ro.dot; readonly r=1; . ./ro.dot 2>/dev/null; echo not reached
+
 --- unset refuses a readonly variable, and unset is a special builtin
 readonly a=1; unset a; echo not reached
 

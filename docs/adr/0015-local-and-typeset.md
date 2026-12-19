@@ -83,22 +83,21 @@ reads no `base#n`). Each reports and returns 2.
 ## Follow-up: the owner's three decisions (2026-12-18)
 
 All three apply under `set -o zsh` only. Without it, a refused readonly
-assignment still prints dash's `r: is read only` and exits a script, and
-`readonly` is still global and listed as `readonly r='1'`.
+assignment still prints dash's `r: is read only` and exits a script, an `eval`
+or a dot script does not stop that, and `readonly` is still global and listed
+as `readonly r='1'`.
 
-**A readonly assignment is zsh's message, status 1, and the script carries
-on.** Every refusal reports through `report_readonly`, which under `set -o zsh`
-prints `<where>: read-only variable: r` whichever builtin refused. `<where>` is
+**A readonly assignment prints zsh's message.** Every refusal reports through
+`report_readonly`, which under `set -o zsh` prints `<where>: read-only
+variable: r` whichever builtin refused. `<where>` is
 zsh's `scriptname` and line: `(eval):3:` in an eval, `f:2:` in a function (the
 line counted from the definition, and left out when it is 0), the dot script's
 path in a dot script, `$0` otherwise. The executor keeps that frame beside the
 command origin and puts the caller's back when a call, an eval or a dot script
-ends. `assignment_error` returns 1 instead of exiting when the refusal was a
-readonly one; `export`, `unset` and `readonly` return 1 and are not fatal.
-`zsh -f` itself abandons the rest of the script; carrying on is the owner's
-choice, and the spec cases test inside an `eval`, where the two shells agree.
-`typeset`'s own diagnostics take the same prefix with the builtin named,
-`(eval):local:1: a[2]: can't create local array elements`.
+ends. `typeset`'s own diagnostics take the same prefix with the builtin
+named, `(eval):local:1: a[2]: can't create local array elements`. What the
+refusal does next is the second follow-up's, below: it was first built to carry
+on with status 1, on the wrong premise that `zsh -f` does.
 
 **`readonly` is `typeset -r`.** In a function it makes a local. With no operand
 it lists the readonly names as `name=value`, and `readonly -p` prints
@@ -111,10 +110,72 @@ default. A name lesh's own option table answers to keeps its real behaviour;
 any other is accepted, kept as one bit (set when it is away from zsh's
 default) and listed by `setopt` with no operand as zsh lists it, `cbases` or
 `nonomatch`. Nothing reads them: they are no-ops until each is implemented.
-`set -o` does not show them and `set -o cbases` is still an error. zsh's
-alternative spellings (`dotglob`, `braceexpand`) are not in the table, and
-neither are the refusals zsh gives for `setopt interactive` and the other
-state options.
+`set -o` does not show them and `set -o cbases` is still an error.
 
 B02typeset goes from 21/79 to 28/79 and D04parameter from 16/226 to 21/226.
 The 1e6-assignment loop retires 0.1% more instructions in the same cycles.
+
+## Second follow-up: the owner's corrected decisions (2026-12-19)
+
+Again under `set -o zsh` only, and each measured against `zsh -f` 5.9.
+
+**A refused readonly write is zsh's error abort.** `zsh -f` does not carry on
+after one: it abandons the script and exits 1. An `eval` stops the abort and
+returns 1, a dot script stops it and returns 126 (zsh's `.` answers 128 minus
+SOURCE_ERROR), and a `( )`, a `$( )` or a pipeline stage stops it by being a
+process of its own. Every way of writing aborts alike: a plain or `+=`
+assignment, a prefix to a builtin, a function, `eval` or `.`, a `for`
+variable, `typeset`, `local`, `export`, `readonly`, `unset`, `read` and
+`printf -v`, at any depth of functions, loops and groups. The one exception is
+zsh's too: a prefix to an EXTERNAL command is applied in zsh's child, so `r=2
+/bin/echo` fails that command with status 1 and the script carries on. zsh's
+`command` always names an external command, so `r=2 command true` is one as
+well. An interactive shell abandons the line and reads the next. The EXIT
+trap still runs.
+
+The abort reuses the unwind POSIX's fatal errors already take.
+`_exit_requested` stops every command list, loop, function, `eval` and dot
+script, and a forked child exits on it; the abort sets it and `_aborting`
+beside it, and `eval`, `.` and an interactive `run_input` clear both where zsh
+contains the abort. A builtin's refusal reaches it through `try_run_builtin`,
+which asks `report_readonly`'s flag on a failing status and turns the result
+into `control_flow::exit_shell` with `failure_kind::aborts`. Nothing on the
+success path changed: the 1e6-assignment loop in a function retires 27.50e9 to
+27.52e9 instructions before and after, with and without `set -o zsh`, in 1.18 s
+to 1.20 s median on release; the differences are run-to-run noise.
+
+`zsh -c` skips the EXIT trap after an abort, and a script zsh reads from a
+file or from standard input runs it. lesh runs it in all three; the spec case
+runs on standard input.
+
+**State options are refused.** `interactive`, `shinstdin` and `singlecommand`
+cannot change; `zle` and `monitor` cannot be turned on without a terminal or
+job control; `exec` cannot be turned off in an interactive shell. Each refusal
+is `can't change option: X` with the word as given, status 1, and the words
+after it are still applied. Setting one to what it already is succeeds. A
+listing shows what is true of lesh: interactive is `interactive()`, shinstdin
+is "neither `-c` nor a script operand", zle is an interactive shell that took
+a terminal, monitor is the session's job control (`forms_process_groups`),
+and singlecommand is never on, as lesh has no `-t`. Turning zle or monitor off
+is accepted as zsh accepts it and changes nothing, since a script cannot turn
+lesh's editor or job control off; the listing still shows them on. `set -m` and
+`set -o monitor` are POSIX's and unchanged.
+
+**zsh's alternative option names are aliases.** The twelve in zshoptions(1)'s
+OPTION ALIASES: `braceexpand` (`noignorebraces`), `dotglob`, `hashall`,
+`histappend`, `histexpand`, `log` (`nohistnofunctions`), `mailwarn`, `onecmd`,
+`physical`, `promptvars`, `stdin` and `trackall`. Each resolves to its option
+before anything else asks, with a `no` prefix in front of an alias inverting
+it, so an alias of an option lesh implements reaches the real option. `setopt`
+never prints an alias. `log` now records `histnofunctions` where it used to
+turn off lesh's inert `nolog`.
+
+**`typeset +r` makes a readonly name writable again,** silently and with
+status 0, as zsh does without POSIX_BUILTINS. The other attributes and the
+export flag stay. In a function it makes a writable local, as any `typeset`
+there does, and with `-g` it reaches the global. Without `set -o zsh` it is
+still refused.
+
+ztst is unchanged per file (B02typeset 28/79, D04parameter 21/226, 83/407 in
+all): its driver runs every chunk through `eval`, which contained the old
+carry-on and contains the abort alike.

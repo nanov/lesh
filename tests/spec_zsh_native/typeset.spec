@@ -150,11 +150,39 @@ setopt cbases typesetsilent POSIX_BUILTINS nonomatch; setopt | grep -e cbases -e
 --- a recorded option turns off like any other
 unsetopt kshoptionprint; echo $?; setopt no_kshoptionprint; echo $?; setopt | grep -c kshoptionprint
 
-# --- readonly (#285 follow-up) ------------------------------------------------
+# The options that state a fact about the shell (#285, owner 2026-12-19).
+
+--- a state option cannot be turned on in a script
+for o in interactive monitor zle shinstdin singlecommand stdin onecmd; do eval "setopt $o" 2>&1; echo $?; done
+
+--- setting a state option to what it is is fine
+for o in nointeractive nomonitor nozle noshinstdin nosinglecommand nostdin NO_ONECMD; do setopt $o; echo $?; done; unsetopt interactive zle; echo $?
+
+--- the state options are not recorded
+setopt interactive monitor 2>/dev/null; setopt | grep -c -e interactive -e monitor -e zle -e shinstdin
+
+--- a refused option does not stop the ones after it
+eval 'setopt interactive cbases' 2>&1; echo $?; setopt | grep cbases
+
+# zsh's alternative names, from zshoptions(1)'s OPTION ALIASES.
+
+--- an alias reaches the option it names
+setopt dotglob hashall histappend histexpand mailwarn physical promptvars; setopt | grep -e globdots -e chaselinks -e mailwarning -e promptsubst
+
+--- a negated alias turns its option the other way
+setopt nobraceexpand; setopt | grep -c ignorebraces; setopt braceexpand; setopt | grep -c ignorebraces
+
+--- log is nohistnofunctions
+setopt nolog; setopt | grep histnofunctions; setopt log; setopt | grep -c histnofunctions
+
+--- an alias in zsh's other spellings
+setopt DOT_GLOB No_Brace_Expand; setopt | grep -e globdots -e ignorebraces; unsetopt dot_glob; setopt | grep -c globdots
+
+# --- readonly (#285 follow-ups) -----------------------------------------------
 #
-# Inside an `eval`, because zsh abandons the rest of a script after a refused
-# assignment and lesh, by the owner's decision, carries on: the eval is where
-# the two agree, on the words, the place and the status.
+# The words and the place, inside an `eval`: at the top of `-c` zsh names
+# itself `zsh` and lesh names itself, so a top-level case below sends its
+# diagnostics to /dev/null and asserts the status and what was not printed.
 
 --- a readonly assignment is zsh's diagnostic and status 1
 readonly r=1; eval 'r=2' 2>&1; echo $? $r
@@ -174,6 +202,80 @@ readonly r=1; f() {
 
 --- a dot script names itself
 printf 'echo in\nr=2\n' > ro.dot; readonly r=1; eval '. ./ro.dot' 2>&1; echo done
+
+# A refused readonly write is zsh's error abort (owner, 2026-12-19): the script
+# is abandoned with status 1, and only an `eval` (1), a dot script (126) or a
+# subshell (1) contains it.
+
+--- a readonly assignment abandons the script
+readonly r=1; exec 2>/dev/null; echo before; r=2; echo not reached
+
+--- the abort leaves a function, a loop and a group
+readonly r=1; exec 2>/dev/null; f() { r=2; echo in f; }; while :; do { f; echo in group; }; echo in loop; break; done; echo not reached
+
+--- every way of writing a readonly aborts, each in its own subshell
+readonly r=1; exec 2>/dev/null; f() { :; }
+(r=2; echo no); echo plain $?
+(r=2 true; echo no); echo builtin prefix $?
+(r=2 f; echo no); echo function prefix $?
+(r=2 eval :; echo no); echo eval prefix $?
+(typeset r=2; echo no); echo typeset $?
+(export r=2; echo no); echo export $?
+(readonly r=2; echo no); echo readonly $?
+(unset r; echo no); echo unset $?
+(r+=x; echo no); echo append $?
+(for r in a; do echo body; done; echo no); echo for $?
+(f() { r=2; echo no; }; f; echo no); echo in a function $?
+echo $r
+
+--- a prefix to an external command fails that command and nothing else
+readonly r=1; exec 2>/dev/null; r=2 /bin/echo no; echo after $?; r=2 command true; echo command $?
+
+--- an eval contains the abort and returns 1
+readonly r=1; exec 2>/dev/null; eval 'r=2; echo no'; echo eval $?; f() { eval 'r=2; echo no'; echo in f $?; }; f; echo after $?
+
+--- an eval inside an eval contains it first
+readonly r=1; exec 2>/dev/null; eval 'eval "r=2; echo no"; echo mid $?'; echo after $?
+
+--- a function called from an eval is contained by the eval
+readonly r=1; exec 2>/dev/null; f() { r=2; echo no; }; eval f; echo after $?
+
+--- a dot script contains the abort and returns 126
+printf 'r=2\necho no\n' > ro2.dot; readonly r=1; exec 2>/dev/null; . ./ro2.dot; echo after $?
+
+--- a prefix to a dot script aborts the caller
+printf 'echo no\n' > ro3.dot; readonly r=1; exec 2>/dev/null; r=2 . ./ro3.dot; echo not reached
+
+--- a subshell and a command substitution contain it
+readonly r=1; exec 2>/dev/null; (r=2; echo no); echo subshell $?; x=$(r=2; echo no); echo substitution $? "[$x]"; x=$(r=2 echo no); echo builtin $? "[$x]"
+
+--- a pipeline stage aborts its own process
+readonly r=1; exec 2>/dev/null; r=2 | cat; echo after $?
+
+# On fd 0, as a script runs: `zsh -c` skips the EXIT trap after an abort, and
+# a script zsh reads does not.
+--- the EXIT trap runs after the abort [stdin]
+readonly r=1; exec 2>/dev/null; trap 'eval "echo in trap"; echo trap $?' EXIT; r=2; echo not reached
+
+--- set -e exits on the status an eval returns
+readonly r=1; exec 2>/dev/null; set -e; eval r=2; echo not reached
+
+--- a local can still hide a readonly global
+readonly r=1; f() { local r=2; echo $r; typeset r=3; echo $r; }; f; echo $r
+
+# zsh 5.9 without POSIX_BUILTINS: `typeset +r` takes readonly away, silently.
+
+--- typeset +r makes a readonly writable again
+readonly r=1; typeset +r r; echo $?; typeset -p r; r=3; echo $r
+
+--- typeset +r with a value
+readonly r=1; typeset +r r=7; echo $? $r
+
+--- typeset +r keeps the other attributes
+typeset -rx e=1; typeset +r e; typeset -p e; readonly i=1; typeset +r -i i; typeset -p i
+
+--- typeset +r in a function makes a local, -g reaches the global
+readonly r=1 g=1; f() { typeset +r r; r=5; echo $r; typeset -g +r g; }; f; echo $r; g=2; echo $g
 
 --- readonly in a function is local
 g=1; f() { readonly g=2 l=3; echo $g $l; }; f; echo $g ${l-unset}; g=4; echo $g

@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -1047,6 +1048,10 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 			_abandoned_with.reset();
 			_state.set_last_status(status);
 		}
+		// zsh's error abort abandons the LINE of an interactive shell, which
+		// reads on; a script exits 1 below (abort_to_eval).
+		if (_state.interactive() && contain_abort())
+			status = 1;
 		// `_input_ended` is a `return` outside any function or dot script, which
 		// dash and zsh both answer by ending the input. Not folded into
 		// `_exit_requested`: that flag is `exit`, and every construct that stops
@@ -1374,6 +1379,9 @@ bool tree_walking_executor::run_exit_trap(int& status) {
 	// temporary files.
 	const bool already_exiting = _exit_requested;
 	_exit_requested = false;
+	// Nor is the trap body inside the abort that may have brought the shell
+	// here: an `eval` in it must not take that abort for its own.
+	const bool aborting = std::exchange(_aborting, false);
 	// The trap action's entry status, for an `exit` with no operand inside it:
 	// `trap exit EXIT; (exit 2); exit` exits 2 (exit-p.tst).
 	const std::optional<int> outer = _state.trap_entry_status();
@@ -1382,6 +1390,7 @@ bool tree_walking_executor::run_exit_trap(int& status) {
 	_state.set_trap_entry_status(outer);
 	const bool exited_here = _exit_requested;
 	_exit_requested = already_exiting || exited_here;
+	_aborting = aborting || _aborting;
 	if (!exited_here)
 		return false;
 	// `trap 'exit 7' EXIT; exit 1` exits 7: an `exit` in the trap REPLACES the
@@ -1817,7 +1826,9 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 // `. ./config` able to set variables the caller then reads.
 int tree_walking_executor::run_eval_builtin(std::string_view source) {
 	const zsh_frame_guard frame{_state, {"(eval)", 0}};
-	return run_source(source);
+	const int status = run_source(source);
+	// zsh's error abort stops here: the eval returns 1 (abort_to_eval).
+	return contain_abort() ? 1 : status;
 }
 
 int tree_walking_executor::run_source(std::string_view source, bool echo_as_read,
@@ -1986,6 +1997,10 @@ bool tree_walking_executor::run_dot_script(std::string_view operand, int& status
 		const zsh_frame_guard frame{_state, {}};
 		status = run_source(source, /*echo_as_read=*/true, path);
 	}
+	// zsh's error abort stops at a dot script too, which returns 126: zsh's
+	// `.` answers 128 minus SOURCE_ERROR (abort_to_eval).
+	if (contain_abort())
+		status = 126;
 	// A dot script is a RETURN BOUNDARY. POSIX XCU `return`: it returns from the
 	// function OR the dot script that invoked it, whichever is innermost - so the
 	// unwind stops at this one call and whatever invoked it carries on. dash and
@@ -3388,14 +3403,29 @@ bool tree_walking_executor::expand_prefix(const arena_array<std::string_view>& a
 // because every assignment site - a bare `x=1`, a command prefix, a `for` variable,
 // `exec`'s prefix, a function call's prefix - must not decide it separately.
 //
-// EXCEPT A READONLY ONE UNDER `set -o zsh` (#285 follow-up, owner 2026-12-18):
-// status 1, and the shell carries on, interactive or not.
+// EXCEPT A READONLY ONE UNDER `set -o zsh` (#285, owner 2026-12-19): zsh's
+// error abort, status 1, contained by the nearest `eval`, dot script or
+// subshell. See abort_to_eval.
 [[gnu::cold]] int tree_walking_executor::assignment_error() {
 	if (shell_state::take_readonly_report() && _state.opts().zsh)
-		return 1;
+		return abort_to_eval();
 	if (!_state.interactive())
 		_exit_requested = true;
 	return kExpansionError;
+}
+
+// `zsh -f` abandons a script after a refused readonly write and exits 1; an
+// `eval` returns 1 and its caller carries on, a dot script returns 126, a
+// `( )` or `$( )` exits 1, and a prompt abandons the line, all measured on zsh
+// 5.9. ONE UNWIND: `_exit_requested` already stops every list, loop, function,
+// `eval` and dot script, and a forked child exits on it, so the abort is that
+// flag plus `_aborting`, which run_eval_builtin, run_dot_script and run_input
+// read to stop it (contain_abort). The success path pays nothing.
+[[gnu::cold]] int tree_walking_executor::abort_to_eval() {
+	_exit_requested = true;
+	_aborting = true;
+	_state.set_last_status(1);
+	return 1;
 }
 
 // One `set -x` trace line.
@@ -4122,6 +4152,17 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// after the fds are back - onto the terminal, which is the leak this fixes.
 		std::fflush(nullptr);
 		restore_fds(saved);
+		// zsh applies an EXTERNAL command's prefix in the child it forked, so
+		// the refusal fails that command, status 1, and nothing is abandoned:
+		// `r=2 /bin/echo; echo after` prints `after` in `zsh -f`. zsh's
+		// `command` always names an external command, so `r=2 command true`
+		// is one too. A builtin's or a function's prefix is refused in the
+		// shell, and aborts.
+		if (_state.opts().zsh && !argv.empty() && argv[0] != nullptr &&
+		    (cmd.present || (classify_builtin(_state, argv[0]) == builtin_kind::none &&
+		                     !_state.has_function(argv[0]))) &&
+		    shell_state::take_readonly_report())
+			return 1;
 		// Either way the shell's fate is the same and so is the status: an
 		// assignment error and a redirection error are both 2, and both are fatal
 		// to a non-interactive shell.
@@ -4279,7 +4320,10 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			result.status = assignment_error();
 
 		if (result.flow == control_flow::exit_shell) {
-			_exit_requested = true;
+			if (result.failure == failure_kind::aborts)
+				result.status = abort_to_eval();
+			else
+				_exit_requested = true;
 		} else if ((result.flow == control_flow::break_loop ||
 		            result.flow == control_flow::continue_loop) &&
 		           _loop_depth == 0) {
