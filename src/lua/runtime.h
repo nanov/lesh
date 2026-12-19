@@ -97,6 +97,16 @@ public:
 	// prints that error as the startup load would; `lesh.reload` returns it
 	// instead.
 	int reload(tl::small_string& error, bool report);
+	// `require`'s searcher, phase 2 (#361): `cache::load_module` from the config
+	// directory. -1 when no file matched, with the paths tried kept in
+	// `module_search`; else its status, with the chunk or the message pushed.
+	int find_module(lua_State* L, std::string_view name) noexcept;
+	[[nodiscard]] const tl::small_string& module_search() const noexcept { return _module_search; }
+
+	// `lesh.reload`'s phase 2 (#361): `reload` with the error kept here, so the
+	// binding pushes it with nothing alive in its own frame.
+	int reload_for_lua() { return reload(_reload_error, false); }
+	[[nodiscard]] const tl::small_string& reload_error() const noexcept { return _reload_error; }
 
 	// The config load that last ran to completion: 1 after init.lua at
 	// startup, one more per successful reload, 0 before any.
@@ -171,6 +181,8 @@ private:
 	check_counts* _check = nullptr;
 	std::uint32_t _generation = 0;
 	tl::small_string _last_error;
+	tl::small_string _reload_error;
+	tl::small_string _module_search;
 	bool _report = true;
 };
 

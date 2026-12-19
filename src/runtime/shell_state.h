@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/abi.h"
+#include "substrate/unwind_canary.h"
 #include "runtime/command_hash.h"
 #include "runtime/cooperation.h"
 #include "runtime/expander.h"
@@ -1040,7 +1041,7 @@ public:
 	//
 	// Anything that keeps a tree past its hold copies the bodies once, as it is
 	// stored: a function's body is an owned_subtree, which holds its alias text.
-	class alias_hold {
+	class alias_hold : private unwind_canary::guard {
 	public:
 		explicit alias_hold(shell_state& state) noexcept : _state(state) { ++state._alias_holds; }
 		~alias_hold() {

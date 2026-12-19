@@ -284,6 +284,11 @@ builds it.
   name is close. The statement is skipped and the rest of the file runs, so one
   init.lua works across lesh versions. Reading an unknown option warns the same
   way and returns nil.
+- **A binding's raise crosses C++ frames without destructors** (#361). Since
+  #350 stage 6d lesh builds without exceptions, so the C++ side of a binding
+  is ADR-0019's three phases ("Lua errors and C++ frames"): read and check the
+  arguments, call a C ABI verb or a `noexcept` helper that returns a status,
+  then push the answer or raise from the status, with nothing alive.
 - **A handler error is reported once per handler.** Later errors from the same
   handler are counted, not printed, and the handler stays subscribed. A handler
   never stops the shell or the other handlers for its event.

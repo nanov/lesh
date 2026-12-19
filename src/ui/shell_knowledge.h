@@ -41,6 +41,7 @@
 // (#168 Phase B).
 
 #include "leshtl/small_string.h"
+#include "substrate/unwind_canary.h"
 #include "leshtl/heap.h"
 #include "leshtl/vector.h"
 
@@ -127,7 +128,7 @@ public:
 	// Raised for the length of one execution. RAII rather than a pair of calls,
 	// because what it brackets is a `virtual` the shell implements and may leave
 	// by throwing.
-	class scope {
+	class scope : private unwind_canary::guard {
 	public:
 		explicit scope(shell_executing_flag& flag) noexcept : _flag(&flag) {
 			_flag->_executing = true;
@@ -145,7 +146,7 @@ public:
 	// stopped inside a builtin that is waiting for the editor, so nothing writes
 	// shell state until it returns, and the editor's reads - the theme's
 	// variables on a repaint - are the reads of an idle shell. Put back as it was.
-	class pause {
+	class pause : private unwind_canary::guard {
 	public:
 		explicit pause(shell_executing_flag& flag) noexcept
 			: _flag(&flag), _was(flag._executing) {

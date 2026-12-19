@@ -1,4 +1,5 @@
 #include "lua/key_bindings.h"
+#include "lua/protected.h"
 #include "leshtl/clock.h"
 #include "leshtl/nul_terminated.h"
 #include "leshtl/small_string.h"
@@ -288,8 +289,11 @@ void push_result(lua_State* L, const run_outcome& outcome) {
 	lua_pushinteger(L, outcome.code);
 	lua_setfield(L, -2, "code");
 	if (outcome.signal != 0) {
-		const tl::small_string name = signal_name(outcome.signal);
-		lua_pushlstring(L, name.data(), name.size());
+		{
+			// Gone before the store, which can raise (#361).
+			const tl::small_string name = signal_name(outcome.signal);
+			lua_pushlstring(L, name.data(), name.size());
+		}
 		lua_setfield(L, -2, "signal");
 	}
 	lua_pushlstring(L, outcome.out.data(), outcome.out.size());
@@ -328,20 +332,24 @@ key_bindings::~key_bindings() = default;  // the state owns every Lua object
 
 std::int32_t key_bindings::register_action(lua_State* L, std::string_view name, int fn_index,
                                            std::string_view file, std::uint32_t line,
-                                           std::string_view label) {
+                                           std::string_view label) noexcept {
+	const no_raise phase_two;
 	if (_registry == nullptr)
 		return LESH_ERR_NOTFOUND;
 	if (!ensure_resume())
 		return LESH_ERR_INVAL;
-	const tl::small_string key{name};
 	// WHAT THE NAME RAN BEFORE, when it was one of these records (#315): it is
 	// retired once this registration holds - its function let go, the record
 	// kept for the next registration to reuse - so re-registering a name, as
 	// every reload does, grows nothing. Not the record the registry's `.name`
 	// original runs: that one is reachable for as long as the registry is.
-	action_record* replaced = registered_record(key);
-	if (replaced != nullptr && registered_record("." + key) == replaced)
-		replaced = nullptr;
+	action_record* replaced = registered_record(name);
+	if (replaced != nullptr) {
+		// Scoped: gone before `luaL_ref` below, which can raise (#361).
+		const tl::small_string original = "." + tl::small_string{name};
+		if (registered_record(original) == replaced)
+			replaced = nullptr;
+	}
 	action_record* recycled = nullptr;
 	for (const tl::unique<action_record>& each : _actions)
 		if (each->retired && each->live == 0) {
@@ -352,7 +360,7 @@ std::int32_t key_bindings::register_action(lua_State* L, std::string_view name, 
 	                                            : *_actions.emplace_back(tl::make_unique<action_record>());
 	record.owner = this;
 	record.retired = false;
-	record.name = key;
+	record.name.assign(name);
 	record.label.assign(label.empty() ? name : label);
 	record.file.assign(file);
 	record.line = line;
@@ -488,12 +496,12 @@ std::int32_t key_bindings::run_action(lesh_editor* editor, const lesh_invocation
 	lua_rawgeti(co, LUA_REGISTRYINDEX, s.view_ref);
 	lua_rawgeti(co, LUA_REGISTRYINDEX, s.inv_ref);
 	push_key(co, how);
-	lua_setfield(co, -2, "key");
+	raw_set_field(co, -2, "key");
 	if (how != nullptr && how->has_numeric_argument != 0)
 		lua_pushinteger(co, static_cast<lua_Integer>(how->numeric_argument));
 	else
 		lua_pushnil(co);
-	lua_setfield(co, -2, "count");
+	raw_set_field(co, -2, "count");
 	return self.drive(s, editor, 2);
 }
 
@@ -524,7 +532,7 @@ std::int32_t key_bindings::drive(slot& s, lesh_editor* editor, int nargs) {
 	s.filled = false;
 	s.at = slot::phase::running;
 	const auto started = tl::steady_clock::now();
-	const int status = lua_resume(s.thread, nargs);
+	const int status = protected_resume(s.thread, nargs);
 	time_slice(*s.origin, tl::steady_clock::now() - started);
 	s.editor = nullptr;
 
@@ -636,7 +644,8 @@ bool key_bindings::sleep(lua_State* L, double ms) {
 	return true;
 }
 
-void key_bindings::async(lua_State* L, int fn_index) {
+void key_bindings::async(lua_State* L, int fn_index) noexcept {
+	const no_raise phase_two;
 	// THE CALLER'S LINE, read here rather than in Lua: `debug.getinfo` would
 	// build a table per call, and a binding may start one per key. Level 1 is
 	// the user's code: `lesh.async` is this C function, handed out as it is.
@@ -763,6 +772,16 @@ void key_bindings::time_slice(task_origin& action, std::chrono::steady_clock::du
 	std::fprintf(stderr, "lesh: %s (%s:%u) blocked the line for %lld ms; use lesh.run (it doesn't block)\n",
 	             action.label.c_str(), action.file.c_str(), action.line, static_cast<long long>(ms));
 	std::fflush(stderr);
+}
+
+const run_outcome& key_bindings::run_now(lua_State* L) noexcept {
+	const no_raise phase_two;
+	_blocking_spec.clear();
+	_blocking_outcome.clear();
+	read_run_spec(L, _blocking_spec);
+	run_blocking(_blocking_spec, _shell, _blocking_outcome);
+	_blocking_spec.clear();
+	return _blocking_outcome;
 }
 
 bool key_bindings::suspend(lua_State* L, run_spec*& spec) {

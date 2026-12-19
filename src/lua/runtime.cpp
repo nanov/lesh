@@ -1,4 +1,5 @@
 #include "lua/runtime.h"
+#include "lua/protected.h"
 #include "leshtl/small_string.h"
 
 #include "lua/bindings.h"
@@ -135,23 +136,12 @@ int search_module(lua_State* L) {
 	auto* const self = static_cast<runtime*>(lua_touserdata(L, lua_upvalueindex(1)));
 	size_t length = 0;
 	const char* const name = luaL_checklstring(L, 1, &length);
-	int status = 0;
-	{
-		// Scoped, so every std::string is gone before `lua_error` unwinds.
-		tl::small_string resolved;
-		const tl::small_string root = self->where().module_root();
-		status = cache::load_module(L, root, std::string_view{name, length}, self->where().cache,
-		                            resolved);
-		if (status == -1) {
-			tl::small_string relative{name, length};
-			for (char& c : relative)
-				if (c == '.')
-					c = '/';
-			const tl::small_string tried = "\n\tno file '" + root + "/" + relative + ".lua'"
-				+ "\n\tno file '" + root + "/" + relative + "/init.lua'";
-			lua_pushlstring(L, tried.data(), tried.size());
-			return 1;
-		}
+	// Phase 2 (#361): the strings live and die in `find_module`.
+	const int status = self->find_module(L, std::string_view{name, length});
+	if (status == -1) {
+		const tl::small_string& tried = self->module_search();
+		lua_pushlstring(L, tried.data(), tried.size());
+		return 1;
 	}
 	if (status != 0)
 		return lua_error(L);
@@ -407,7 +397,7 @@ bool runtime::call_loaded(int load_status, std::string_view chunkname) {
 		// CONFIG TIME (#277) for as long as the chunk runs: what `lesh.lazy`
 		// asks before it agrees to anything.
 		_bindings->enter_config();
-		load_status = lua_pcall(L, 0, 0, 0);
+		load_status = protected_call(L, 0, 0);
 		_bindings->leave_config();
 		if (load_status == 0) {
 			_last_error.clear();
@@ -446,6 +436,7 @@ bool runtime::run_init() {
 }
 
 int runtime::reload(tl::small_string& error, bool report) {
+	const no_raise phase_two;
 	error.clear();
 	const auto refuse = [&](tl::small_string why) {
 		error = std::move(why);
@@ -492,6 +483,22 @@ int runtime::reload(tl::small_string& error, bool report) {
 	(void)_timers->stop_config_timers(j.generation(), "init.lua");
 	_generation = j.generation();
 	return j.warnings != 0 ? 1 : 0;
+}
+
+int runtime::find_module(lua_State* L, std::string_view name) noexcept {
+	const no_raise phase_two;
+	tl::small_string resolved;
+	const tl::small_string root = _where.module_root();
+	const int status = cache::load_module(L, root, name, _where.cache, resolved);
+	if (status == -1) {
+		tl::small_string relative{name};
+		for (char& c : relative)
+			if (c == '.')
+				c = '/';
+		_module_search = "\n\tno file '" + root + "/" + relative + ".lua'"
+			+ "\n\tno file '" + root + "/" + relative + "/init.lua'";
+	}
+	return status;
 }
 
 bool runtime::run_file(const tl::small_string& path, std::string_view chunkname) {

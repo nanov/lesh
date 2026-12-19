@@ -2,6 +2,8 @@
 #include "leshtl/small_string.h"
 
 #include "lua/api.h"
+#include "lua/protected.h"
+#include "substrate/abi_status.h"
 
 extern "C" {
 #include "lauxlib.h"
@@ -90,12 +92,11 @@ jobs::jobs(lua_State* L, ::lesh::runtime::shell_state& shell, key_bindings& task
 // shell. The Lua references go with the state.
 jobs::~jobs() = default;
 
-int jobs::start(lua_State* L) {
-	if (_in_use >= kMaxJobs) {
-		lua_pushnil(L);
-		lua_pushliteral(L, "job limit (64) reached");
-		return 2;
-	}
+std::int32_t jobs::start(lua_State* L, job_record*& made) noexcept {
+	const no_raise phase_two;
+	made = nullptr;
+	if (_in_use >= kMaxJobs)
+		return LESH_ERR_REFUSED;
 	job_record* free = nullptr;
 	for (job_record& each : _records)
 		if (!each.in_use) {
@@ -104,28 +105,35 @@ int jobs::start(lua_State* L) {
 		}
 	job_record& job = *free;
 	const bool has_opts = lua_type(L, 2) == LUA_TTABLE;
+	// EVERY OPTION IS READ RAW (#361): `lesh.api.job` takes any table, and a
+	// metamethod that raised after the child started left it running with a
+	// record and no handle. The prelude checked the raw fields; those are the
+	// options.
 	bool detach = false;
+	bool lines = false;
 	{
 		_spec.clear();
 		read_run_spec(L, _spec);
 		if (has_opts) {
-			lua_getfield(L, 2, "stdin");
+			raw_get_field(L, 2, "stdin");
 			_spec.stdin_open = lua_type(L, -1) == LUA_TBOOLEAN && lua_toboolean(L, -1) != 0;
 			lua_pop(L, 1);
-			lua_getfield(L, 2, "detach");
+			raw_get_field(L, 2, "detach");
 			detach = lua_toboolean(L, -1) != 0;
+			lua_pop(L, 1);
+			raw_get_field(L, 2, "lines");
+			lines = lua_toboolean(L, -1) != 0;
 			lua_pop(L, 1);
 		}
 		if (!job.child.start(_spec, _shell, job.outcome)) {
-			lua_pushnil(L);
-			lua_pushlstring(L, job.outcome.error.data(), job.outcome.error.size());
-			return 2;
+			made = &job;   // not in use: `outcome.error` says why
+			return LESH_ERR_NOTFOUND;
 		}
 	}
 	job.in_use = true;
 	job.over = job.settled = false;
 	job.writable = _spec.stdin_open;
-	job.lines = false;
+	job.lines = lines;
 	job.out_at = job.err_at = stream_cursor{};
 	job.max_bytes = _spec.max_bytes;
 	job.callback = nullptr;
@@ -142,7 +150,7 @@ int jobs::start(lua_State* L) {
 	const auto take_fn = [&](const char* field) {
 		int ref = LUA_NOREF;
 		if (has_opts) {
-			lua_getfield(L, 2, field);
+			raw_get_field(L, 2, field);
 			if (lua_type(L, -1) == LUA_TFUNCTION)
 				ref = luaL_ref(L, LUA_REGISTRYINDEX);
 			else
@@ -153,12 +161,11 @@ int jobs::start(lua_State* L) {
 	job.out_fn = take_fn("stdout");
 	job.err_fn = take_fn("stderr");
 	job.exit_fn = take_fn("on_exit");
-	if (has_opts) {
-		lua_getfield(L, 2, "lines");
-		job.lines = lua_toboolean(L, -1) != 0;
-		lua_pop(L, 1);
-	}
+	made = &job;
+	return LESH_OK;
+}
 
+int jobs::push_handle(lua_State* L, job_record& job) {
 	auto* h = static_cast<job_handle*>(lua_newuserdata(L, sizeof(job_handle)));
 	*h = job_handle{this, &job, job.generation, static_cast<int>(job.child.pid())};
 	if (luaL_newmetatable(L, kHandleMeta) != 0) {
@@ -313,7 +320,7 @@ void jobs::dispatch() {
 		lua_rawgeti(_L, LUA_REGISTRYINDEX, job.handle_ref);
 		lua_getfenv(_L, -1);
 		(void)push_run_answer(_L, job.outcome);
-		lua_setfield(_L, -2, "result");
+		raw_set_field(_L, -2, "result");
 		lua_pop(_L, 2);
 		job.settled = true;
 		if (job.exit_fn != LUA_NOREF) {
@@ -321,7 +328,7 @@ void jobs::dispatch() {
 			lua_State* const co = _tasks.begin(job.origin, job.exit_fn, slot);
 			lua_rawgeti(co, LUA_REGISTRYINDEX, job.handle_ref);
 			lua_getfenv(co, -1);
-			lua_getfield(co, -1, "result");
+			raw_get_field(co, -1, "result");
 			lua_replace(co, -3);
 			lua_pop(co, 1);
 			_tasks.launch(slot, nullptr, 1);
@@ -369,7 +376,7 @@ int jobs::push_wait_answer(lua_State* co, int handle_ref, bool timed_out) {
 	}
 	lua_rawgeti(co, LUA_REGISTRYINDEX, handle_ref);
 	lua_getfenv(co, -1);
-	lua_getfield(co, -1, "result");
+	raw_get_field(co, -1, "result");
 	lua_replace(co, -3);
 	lua_pop(co, 1);
 	return 1;
@@ -393,7 +400,7 @@ int handle_wait(lua_State* L) {
 		luaL_error(L, "job:wait is only inside lesh.async, a key binding, or a timer or job callback");
 	if (!live(h)) {
 		lua_getfenv(L, 1);
-		lua_getfield(L, -1, "result");
+		raw_get_field(L, -1, "result");
 		return 1;
 	}
 	// ITS OWN OUTPUT CALLBACK (#314): the job is not over until every callback

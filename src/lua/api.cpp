@@ -7,6 +7,7 @@
 #include "lua/check.h"
 #include "lua/key_bindings.h"
 #include "lua/lazy.h"
+#include "lua/protected.h"
 #include "lua/run.h"
 #include "lua/timers.h"
 #include "lua/jobs.h"
@@ -29,8 +30,10 @@ extern "C" {
 #include <cstdint>
 #include <cstring>
 
-// `lesh.api`: see api.h. Every function here raises with `luaL_error` only
-// while no C++ object with a destructor is live, as bindings.cpp does.
+// `lesh.api`: see api.h. Every function here is ADR-0019's three phases
+// (lua/protected.h, #361): read and check its arguments, call a C ABI verb or a
+// `noexcept` helper that raises nothing, then push or raise from the status -
+// with no C++ object that has a destructor alive whenever it can raise.
 //
 // SCRATCH, NOT PER-CALL HEAP. A batch decodes into arrays held in a Lua
 // userdata owned by the binding: grown when a table outgrows it, reused by
@@ -862,8 +865,10 @@ int api_keyboard_protocol(lua_State* L) {
 } // namespace
 
 // `run(argv, opts)`'s reading half. The prelude checked every type; this reads
-// and skips what it does not expect.
-void read_run_spec(lua_State* L, run_spec& spec) {
+// and skips what it does not expect. Raw (#361): `lesh.api.run` is reachable
+// with any table, and `lesh.run`'s caller holds a spec on its stack - a
+// metamethod raising here would leak it.
+void read_run_spec(lua_State* L, run_spec& spec) noexcept {
 	const auto n = static_cast<int>(lua_objlen(L, 1));
 	for (int i = 1; i <= n; ++i) {
 		lua_rawgeti(L, 1, i);
@@ -875,7 +880,7 @@ void read_run_spec(lua_State* L, run_spec& spec) {
 	if (lua_type(L, 2) != LUA_TTABLE)
 		return;
 	const auto text = [&](const char* field, std::optional<tl::small_string>& into) {
-		lua_getfield(L, 2, field);
+		raw_get_field(L, 2, field);
 		if (lua_type(L, -1) == LUA_TSTRING) {
 			size_t len = 0;
 			const char* s = lua_tolstring(L, -1, &len);
@@ -884,7 +889,7 @@ void read_run_spec(lua_State* L, run_spec& spec) {
 		lua_pop(L, 1);
 	};
 	const auto flag = [&](const char* field, bool& into) {
-		lua_getfield(L, 2, field);
+		raw_get_field(L, 2, field);
 		if (lua_type(L, -1) == LUA_TBOOLEAN)
 			into = lua_toboolean(L, -1) != 0;
 		lua_pop(L, 1);
@@ -895,15 +900,15 @@ void read_run_spec(lua_State* L, run_spec& spec) {
 	flag("stdout", spec.capture_stdout);
 	flag("stderr", spec.capture_stderr);
 	flag("tty", spec.tty);
-	lua_getfield(L, 2, "timeout");
+	raw_get_field(L, 2, "timeout");
 	if (lua_type(L, -1) == LUA_TNUMBER)
 		spec.timeout = lua_tonumber(L, -1);
 	lua_pop(L, 1);
-	lua_getfield(L, 2, "max_bytes");
+	raw_get_field(L, 2, "max_bytes");
 	if (lua_type(L, -1) == LUA_TNUMBER && lua_tonumber(L, -1) >= 0)
 		spec.max_bytes = static_cast<size_t>(lua_tonumber(L, -1));
 	lua_pop(L, 1);
-	lua_getfield(L, 2, "env");
+	raw_get_field(L, 2, "env");
 	if (lua_type(L, -1) == LUA_TTABLE) {
 		lua_pushnil(L);
 		while (lua_next(L, -2) != 0) {
@@ -958,15 +963,9 @@ int api_run(lua_State* L) {
 		// host's `lua_resume` hands the answer back as this call's results.
 		return lua_yield(L, 0);
 	}
-	int pushed = 0;
-	{
-		run_spec blocking;
-		read_run_spec(L, blocking);
-		run_outcome outcome;
-		run_blocking(blocking, kb.shell(), outcome);
-		pushed = push_run_answer(L, outcome);
-	}
-	return pushed;
+	// No host to suspend to: phase 2 runs it into the bindings' own buffer, and
+	// phase 3 pushes from there with nothing alive in this frame.
+	return push_run_answer(L, kb.run_now(L));
 }
 
 // --- timers, lesh.sleep and lesh.async (#261) ----------------------------------
@@ -1061,7 +1060,17 @@ int api_job(lua_State* L) {
 		lua_pushliteral(L, "not started (leshper lua check)");
 		return 2;
 	}
-	return static_cast<jobs*>(lua_touserdata(L, lua_upvalueindex(6)))->start(L);
+	jobs& all = *static_cast<jobs*>(lua_touserdata(L, lua_upvalueindex(6)));
+	job_record* made = nullptr;
+	const int32_t rc = all.start(L, made);
+	if (rc == LESH_OK)
+		return all.push_handle(L, *made);
+	lua_pushnil(L);
+	if (rc == LESH_ERR_REFUSED)
+		lua_pushliteral(L, "job limit (64) reached");
+	else
+		lua_pushlstring(L, made->outcome.error.data(), made->outcome.error.size());
+	return 2;
 }
 
 // `jit(fn) -> fn` (#261): opts `fn`, and every function nested in it, into the
@@ -1084,9 +1093,23 @@ int api_reactor_register(lua_State* L) {
 		lua_pushliteral(L, "no line editor");
 		return 2;
 	}
+	size_t n = 0;
+	const char* const name = luaL_checklstring(L, 1, &n);
+	const auto mask = static_cast<std::uint32_t>(luaL_checkinteger(L, 2));
+	luaL_checktype(L, 3, LUA_TFUNCTION);
 	if (check_counts* const counts = check_of(L); counts != nullptr)
 		++counts->reactors;
-	return bindings_of(L).lua_reactors()->add(L);
+	const int32_t rc = bindings_of(L).lua_reactors()->add(L, std::string_view{name, n}, mask);
+	if (rc != LESH_OK) {
+		lua_pushnil(L);
+		if (rc == LESH_ERR_NOTFOUND)
+			lua_pushliteral(L, "no line editor");
+		else
+			lua_pushliteral(L, "cannot register the reactor");
+		return 2;
+	}
+	lua_pushboolean(L, 1);
+	return 1;
 }
 
 // --- hooks, builtins and prompt modules (#260) ----------------------------------
@@ -1554,9 +1577,18 @@ int api_lazy_register(lua_State* L) {
 	luaL_checktype(L, 2, LUA_TTABLE);
 	luaL_checktype(L, 3, LUA_TTABLE);
 	luaL_checktype(L, 4, LUA_TTABLE);
+	size_t n = 0;
+	const char* const module = luaL_checklstring(L, 1, &n);
+	if (!lazy::keys_well_formed(L, 2))
+		luaL_error(L, "lesh.api.lazy_register: keys: a malformed key list");
 	if (check_counts* const counts = check_of(L); counts != nullptr)
 		++counts->lazy;
-	return static_cast<lazy*>(lua_touserdata(L, lua_upvalueindex(7)))->add(L);
+	const int refused =
+		static_cast<lazy*>(lua_touserdata(L, lua_upvalueindex(7)))->add(L, std::string_view{module, n});
+	if (refused == 0)
+		return 0;
+	lua_rawgeti(L, 3, refused);   // the name that is a core builtin's
+	return 1;
 }
 
 constexpr luaL_Reg kVerbs[] = {

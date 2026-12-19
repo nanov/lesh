@@ -1,4 +1,5 @@
 #include "lua/lazy.h"
+#include "lua/protected.h"
 #include "leshtl/decimal.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -22,8 +23,8 @@ extern "C" {
 #include <cstdio>
 #include <string_view>
 
-// See lazy.h. Nothing here raises into Lua except `add`, which does so only
-// before it has made anything.
+// See lazy.h. Nothing here raises into Lua (#361): `add` is the binding's
+// phase 2, its arguments checked before it is called.
 
 namespace lesh::lua {
 
@@ -138,10 +139,18 @@ bool still_ours(lesh_shell* shell, const tl::small_string& name, const void* tri
 	       && userdata == trigger;
 }
 
+// `require(name)`, run by `lazy::load` under its pcall.
+int require_module(lua_State* L) {
+	lua_getglobal(L, "require");
+	lua_insert(L, 1);
+	lua_call(L, 1, 0);
+	return 0;
+}
+
 // `keys` as the prelude lays it out, `{ map, n, code1..coden, ... }`, checked
 // whole before anything is made (#313): a count that is not a whole number
 // the list holds walked the list backwards, or not at all, forever.
-bool keys_well_formed(lua_State* L, int index) {
+bool well_formed_keys(lua_State* L, int index) {
 	const auto total = static_cast<lua_Number>(lua_objlen(L, index));
 	for (lua_Number at = 1; at + 1 <= total;) {
 		lua_rawgeti(L, index, static_cast<int>(at + 1));
@@ -192,13 +201,12 @@ std::size_t lazy::loaded() const noexcept {
 	return n;
 }
 
-int lazy::add(lua_State* L) {
+bool lazy::keys_well_formed(lua_State* L, int index) noexcept { return well_formed_keys(L, index); }
+
+int lazy::add(lua_State* L, std::string_view module) noexcept {
+	const no_raise phase_two;
 	// (module, keys, commands, events, file, line), every type checked by the
-	// prelude.
-	size_t module_len = 0;
-	const char* const module = luaL_checklstring(L, 1, &module_len);
-	if (!keys_well_formed(L, 2))
-		luaL_error(L, "lesh.api.lazy_register: keys: a malformed key list");
+	// prelude and the binding.
 	lesh_shell* const shell = shell_handle(_owner);
 	lesh_registry* const registry = _tasks.registry();
 
@@ -210,14 +218,14 @@ int lazy::add(lua_State* L) {
 	if (j != nullptr)
 		for (const tl::unique<spec>& older : _specs)
 			if (older->load != j->generation()
-			    && std::string_view{older->module} == std::string_view{module, module_len})
+			    && std::string_view{older->module} == module)
 				return 0;
 
 	auto made = tl::make_unique<spec>();
 	spec& s = *made;
 	s.self = this;
 	s.load = j != nullptr ? j->generation() : _tasks.config_load();
-	s.module.assign(module, module_len);
+	s.module.assign(module);
 	// Its undo runs LAST, after every placeholder it made has been taken back.
 	if (j != nullptr)
 		j->undo([this, gone = &s] {
@@ -342,8 +350,10 @@ void lazy::load(spec& s) {
 	// the load writes, so it runs last.
 	journal* const j = _tasks.reload_journal();
 	if (j != nullptr) {
-		lua_getfield(L, LUA_REGISTRYINDEX, "_LOADED");
-		lua_getfield(L, -1, s.module.c_str());
+		// Raw, here and in the undo (#361): neither is under a pcall, and
+		// `package.loaded` is the user's to give a metatable.
+		raw_get_field(L, LUA_REGISTRYINDEX, "_LOADED");
+		raw_get_field(L, -1, s.module.c_str());
 		const bool was_loaded = !lua_isnil(L, -1);
 		lua_settop(L, base);
 		j->undo([this, at = &s, was_loaded] {
@@ -356,9 +366,9 @@ void lazy::load(spec& s) {
 				c->registered = true;
 			if (was_loaded || _lane == nullptr)
 				return;
-			lua_getfield(_lane, LUA_REGISTRYINDEX, "_LOADED");
+			raw_get_field(_lane, LUA_REGISTRYINDEX, "_LOADED");
 			lua_pushnil(_lane);
-			lua_setfield(_lane, -2, at->module.c_str());
+			raw_set_field(_lane, -2, at->module.c_str());
 			lua_pop(_lane, 1);
 		});
 	}
@@ -389,9 +399,12 @@ void lazy::load(spec& s) {
 	// need the module first, and must not stop when that call returns.
 	jobs* const shell_jobs = _owner.shell_jobs();
 	const std::uint64_t outer_scope = shell_jobs != nullptr ? shell_jobs->swap_scope(0) : 0;
-	lua_getglobal(L, "require");
+	// `require` is looked up INSIDE the pcall (#361): `lua_getglobal` runs the
+	// globals' `__index`, and a strict-globals module's raises. Out here that
+	// error unwound the shell's frames - this is a command's or a hook's.
+	lua_pushcfunction(L, &require_module);
 	lua_pushlstring(L, s.module.data(), s.module.size());
-	const bool ok = lua_pcall(L, 1, 0, 0) == 0;
+	const bool ok = protected_call(L, 1, 0) == 0;
 	if (shell_jobs != nullptr)
 		(void)shell_jobs->swap_scope(outer_scope);
 	_tasks.set_config_load(outer_load);

@@ -25,6 +25,7 @@
 #include "leshtl/vector.h"
 
 #include <cstdint>
+#include <string_view>
 #include "leshtl/heap.h"
 
 struct lua_State;
@@ -45,10 +46,11 @@ public:
 	reactors(const reactors&) = delete;
 	reactors& operator=(const reactors&) = delete;
 
-	// `lesh.api.reactor_register(name, mask, fn, file, line, parts)`: pushes
-	// true, or
-	// `nil, err` with no line editor.
-	int add(lua_State* L);
+	// `lesh.api.reactor_register(name, mask, fn, file, line, parts)`, `name`,
+	// `mask` and `fn` checked by the binding. Phase 2 of the binding (#361):
+	// raises nothing. LESH_OK, LESH_ERR_NOTFOUND with no line editor, or
+	// LESH_ERR_REFUSED when the registry would not take it.
+	std::int32_t add(lua_State* L, std::string_view name, std::uint32_t mask) noexcept;
 
 	// Whether `L` is a reactor's thread: where forking and waiting raise.
 	[[nodiscard]] bool owns(const lua_State* L) const noexcept;

@@ -1,4 +1,5 @@
 #include "runtime/builtins.h"
+#include "substrate/unwind_canary.h"
 
 #include "runtime/arithmetic.h"
 
@@ -2247,10 +2248,10 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	if (scratch->busy)
 		scratch = &own;
 	scratch->busy = true;
-	struct release_scratch {
+	struct release_scratch : unwind_canary::guard {
 		read_scratch* held;
 		~release_scratch() { held->busy = false; }
-	} const release{scratch};
+	} const release{{}, scratch};
 	read_input_line(state, delimiter, raw, scratch->line);
 	const input_line& line = scratch->line;
 	// INTERRUPTED: nothing assigned, 130, and the SIGINT left pending for the

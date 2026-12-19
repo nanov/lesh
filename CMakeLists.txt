@@ -378,7 +378,8 @@ add_library(lesh_substrate STATIC
 	src/substrate/log.cpp
 	src/substrate/log.h
 	src/substrate/measure.h
-	src/substrate/unicode_tables.h)
+	src/substrate/unicode_tables.h
+	src/substrate/unwind_canary.h)
 target_link_libraries(lesh_substrate PUBLIC lesh_leshtl)
 
 # syntax: lexer, tokens, and (later) the parser. The replacement front end.
@@ -672,6 +673,8 @@ add_library(lesh_lua STATIC
 	src/lua/locations.h
 	src/lua/prelude.h
 	src/lua/prelude.lua
+	src/lua/protected.cpp
+	src/lua/protected.h
 	"${CMAKE_CURRENT_BINARY_DIR}/generated/lua/prelude.cpp"
 	src/lua/run.cpp
 	src/lua/run.h
@@ -921,6 +924,7 @@ add_executable(lesh_tests
 	tests/unit/lua_reload_tests.cpp
 	tests/unit/lua_async_tests.cpp
 	tests/unit/lua_reactor_tests.cpp
+	tests/unit/lua_unwind_tests.cpp
 	tests/unit/leshper_decoration_tests.cpp
 	tests/unit/leshper_layout_tests.cpp
 	tests/unit/leshper_pager_tests.cpp
@@ -989,6 +993,8 @@ add_executable(lesh_tests
 # `gtest`, not `gtest_main`: tests/unit/test_main.cpp is gtest_main plus the
 # listener that fails a case which leaves the working directory moved (#257).
 target_link_libraries(lesh_tests PRIVATE lesh_leshnici gtest)
+# The Lua headers, for LuaUnwind (#361): its cases are lua_CFunctions of their own.
+target_link_libraries(lesh_tests PRIVATE lesh_luajit)
 # The grapheme tests read the vendored UCD conformance file rather than a
 # generated fixture, so a stale table cannot be validated by an equally stale
 # expectation (#108).

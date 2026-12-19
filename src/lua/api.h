@@ -36,7 +36,7 @@ struct run_spec;
 
 // `run(argv, opts)`'s reading half, shared with `lesh.job` (#261): argv at
 // index 1, the options at 2. The prelude has checked every type.
-void read_run_spec(lua_State* L, run_spec& spec);
+void read_run_spec(lua_State* L, run_spec& spec) noexcept;
 
 // `lesh.run`'s answer: the result table, or `nil, err` when the program never
 // started. Answers how many values it pushed.
