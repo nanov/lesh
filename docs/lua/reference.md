@@ -174,7 +174,34 @@ finds a function and not nil:
 | `os.exit` | use `lesh.cmd('exit')` |
 | `io.read`, `io.lines()`, `io.stdin:read()` | reading stdin is not available: it is the terminal the editor owns |
 
-`io.open` and `io.lines(path)` are unchanged.
+`io.open` and `io.lines(path)` still read and write files.
+
+## Standard libraries
+
+LuaJIT's `string`, `table`, `math`, `coroutine`, `debug`, `bit` and `jit`
+are there as LuaJIT ships them, with the base functions. `os`, `io`,
+`package` and `require` are lesh's own (#362): LuaJIT's versions import C
+functions lesh has no other use for, such as `popen`, `system`, `mktime` and
+`dlopen`, and every import costs every `lesh` launch, whether Lua runs or not.
+
+| Library | What is there |
+|---|---|
+| `os` | `getenv`, `time` (no argument, or a date table), `date` (a format, `!` for UTC, `*t`), `clock`, `difftime`, `rename`, `remove` (files only, not directories) |
+| `io` | `open`, `lines(path)`, `write`, `flush`, `close`, `type`, `stdout`, `stderr` |
+| file handles | `read`, `write`, `lines`, `flush`, `close` |
+| `package` | `loaded`, `preload`, `loaders`, `path` |
+| `require` | `package.preload`, then the config directory's `lua/` through the bytecode cache, in `package.loaders` order |
+
+`file:read` takes `"l"` (the default), `"L"`, `"a"` and a byte count, with or
+without LuaJIT's `*`. `os.time` with a date table ignores `isdst`: in the hour
+a daylight-saving change repeats, it answers the first of the two times.
+
+Not there: `os.setlocale` (the shell owns the locale), `os.tmpname`,
+`io.input`, `io.output`, `io.tmpfile`, `file:seek`, `file:setvbuf`, the
+`"n"` read format, formats in `lines`, `package.cpath`, `package.loadlib`,
+`package.searchpath`, `package.seeall`, `module`, and the `ffi` module, since
+lesh loads no native code (ADR-0019, "Exported symbols"). `jit.profile` is
+compiled out.
 
 ## `lesh.opt` — `set -o` options
 

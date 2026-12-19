@@ -47,7 +47,8 @@ still links only the substrate.
 
 **One `lua_State` per interactive process, created lazily.** The session owns a
 `lua::runtime`. Without an init.lua it costs one `stat` and creates no state.
-When it does create one: `luaL_openlibs`, `jit.off()` (a script may call
+When it does create one: the standard libraries (LuaJIT's, with lesh's own
+`os`, `io` and `package` since #362; docs/lua/reference.md), `jit.off()` (a script may call
 `jit.on()`), the `require` searcher replaced, and the `lesh` global. The
 destructor calls `lua_close` (ADR-0007), before the executor that `lesh.cmd`
 re-enters is destroyed.
@@ -65,7 +66,8 @@ keeps the last word. Both run on the host stack, after the terminal is taken and
 before the signal hub's first take and the loop.
 
 **`require`** searches `<config>/lua/?.lua` and then `<config>/lua/?/init.lua`,
-and nothing else. `package.path` says exactly that, and `package.cpath` is empty.
+and nothing else, after `package.preload`. `package.path` says exactly that,
+and since #362 there is no `package.cpath` or `package.loadlib`.
 There is no `./?.lua`, so the directory a shell starts in cannot supply a module,
 and no C modules, which a static binary exporting no Lua API could not load
 anyway.

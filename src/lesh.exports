@@ -5,7 +5,8 @@
 # symbols the binary used to export by accident.
 #
 # IF NATIVE LUA C PLUGINS ARE EVER ALLOWED, list exactly these patterns here
-# and nothing else, and re-enable `package.cpath` in src/lua/runtime.cpp:
+# and nothing else, and bring back a C searcher, `package.cpath` and
+# `package.loadlib` (gone since #362, src/lua/stdlib.cpp):
 #   _lua_*
 #   _luaL_*
 #   _luaJIT_*

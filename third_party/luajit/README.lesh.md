@@ -40,6 +40,13 @@ our side, in `CMakeLists.txt`'s LuaJIT block:
   `LUA_USE_APICHECK` and `LUA_USE_ASSERT`. The exception is aarch64 Linux,
   which gets no SYSMALLOC: ASan's heap there sits above 2^47, and GC64 refuses
   a state whose memory it cannot address (`luaL_newstate` returns NULL);
+- every build defines `LUAJIT_DISABLE_PROFILE` and `LUAJIT_DISABLE_FFI`
+  (#362): the profiler imports `setitimer` and the FFI's C library loader
+  `dlopen`, `dlsym`, `dlclose` and `dlerror`, and lesh uses neither. lesh
+  also does not call `luaL_openlibs`; `src/lua/stdlib.cpp` opens the
+  libraries it keeps and provides its own `os`, `io` and `package`, so
+  `lib_os.o`, `lib_io.o`, `lib_package.o` and `lib_init.o` are never linked
+  into `lesh`;
 - the JIT is compiled in; lesh turns it off at run time (`jit.off()` by
   default, ADR-0006, ADR-0012).
 

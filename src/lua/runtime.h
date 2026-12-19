@@ -6,9 +6,10 @@
 // LAZY, AND THAT IS THE COST MODEL. Constructing this object allocates nothing
 // and touches no file. `run_init` stats init.lua and returns if there is none,
 // so a shell without one pays one `stat` and never creates a state. When a
-// state is created it is `luaL_openlibs`, the JIT switched off (ADR-0006), the
-// `require` searcher pointed at the config directory through the bytecode cache,
-// and a `lesh` global whose submodules are built on first touch.
+// state is created it gets lesh's standard libraries (`lua/stdlib.h`, #362),
+// the JIT switched off (ADR-0006), `require` pointed at the config directory
+// through the bytecode cache, and a `lesh` global whose submodules are built on
+// first touch.
 //
 // EVERY ENTRY IS A PROTECTED CALL. An error - a syntax error, a runtime error,
 // an error raised by a binding - prints ONE line, `lesh: <file>:<line>: <msg>`,

@@ -11,6 +11,7 @@
 #include "lua/lazy.h"
 #include "lua/cache.h"
 #include "lua/reload.h"
+#include "lua/stdlib.h"
 #include "runtime/abi.h"
 #include "runtime/executor.h"
 #include "runtime/shell_state.h"
@@ -19,7 +20,6 @@ extern "C" {
 #include "lauxlib.h"
 #include "lua.h"
 #include "luajit.h"
-#include "lualib.h"
 }
 
 #include <cstdio>
@@ -128,25 +128,6 @@ void interpret_only(lua_State* L) noexcept {
 
 namespace {
 
-// `require`'s searcher, in place of the stock `package.path` one: the same two
-// patterns, through the bytecode cache. Upvalue 1 is the runtime.
-int search_module(lua_State* L) {
-	auto* const self = static_cast<runtime*>(lua_touserdata(L, lua_upvalueindex(1)));
-	size_t length = 0;
-	const char* const name = luaL_checklstring(L, 1, &length);
-	// Phase 2 (#361): the strings live and die in `find_module`.
-	const int status = self->find_module(L, std::string_view{name, length});
-	if (status == -1) {
-		const tl::small_string& tried = self->module_search();
-		lua_pushlstring(L, tried.data(), tried.size());
-		return 1;
-	}
-	if (status != 0)
-		return lua_error(L);
-	interpret_only(L);
-	return 1;
-}
-
 // Whether `message` starts `<name>:<digits>:`, the shape LuaJIT gives a
 // positioned error. The name runs to the first colon and holds no space.
 bool has_position(std::string_view message) {
@@ -159,75 +140,6 @@ bool has_position(std::string_view message) {
 	while (at < message.size() && message[at] >= '0' && message[at] <= '9')
 		++at;
 	return at > digits_from && at < message.size() && message[at] == ':';
-}
-
-// --- no blocking primitives (ADR-0013) ---------------------------------------
-//
-// A function that waits for a child or for the terminal would freeze the line
-// from a key binding or a hook, so lesh's Lua state does not offer one. Each
-// keeps its name and raises, naming what to use instead - a library that
-// probes `os.execute` finds a function, never nil. Upvalue 1 is the message.
-int raise_message(lua_State* L, const char* message) {
-	lua_Debug ar;
-	// The caller's position, as `luaL_error` would give a C function's error.
-	if (lua_getstack(L, 1, &ar) != 0 && lua_getinfo(L, "Sl", &ar) != 0 && ar.currentline > 0)
-		lua_pushfstring(L, "%s:%d: %s", ar.short_src, ar.currentline, message);
-	else
-		lua_pushstring(L, message);
-	return lua_error(L);
-}
-
-int blocked(lua_State* L) { return raise_message(L, lua_tostring(L, lua_upvalueindex(1))); }
-
-// `io.lines(path)` is kept; `io.lines()` reads stdin and is not. Upvalue 1 is
-// the original, upvalue 2 the message.
-int lines_of_a_file(lua_State* L) {
-	if (lua_isnoneornil(L, 1))
-		return raise_message(L, lua_tostring(L, lua_upvalueindex(2)));
-	lua_pushvalue(L, lua_upvalueindex(1));
-	lua_insert(L, 1);
-	lua_call(L, lua_gettop(L) - 1, LUA_MULTRET);
-	return lua_gettop(L);
-}
-
-int answer_upvalue(lua_State* L) {
-	lua_pushvalue(L, lua_upvalueindex(1));
-	return 1;
-}
-
-void block(lua_State* L, const char* table, const char* name, const char* message) {
-	lua_getglobal(L, table);
-	lua_pushstring(L, message);
-	lua_pushcclosure(L, blocked, 1);
-	lua_setfield(L, -2, name);
-	lua_pop(L, 1);
-}
-
-void remove_blocking_primitives(lua_State* L) {
-	block(L, "os", "execute", "os.execute is not available in lesh; use lesh.run{...}");
-	block(L, "io", "popen", "io.popen is not available in lesh; use lesh.run{...}");
-	block(L, "os", "exit", "os.exit is not available in lesh; use lesh.cmd('exit')");
-	constexpr const char* kStdin =
-		"reading stdin is not available in lesh: it is the terminal the editor owns";
-	block(L, "io", "read", kStdin);
-	lua_getglobal(L, "io");
-	lua_getfield(L, -1, "lines");
-	lua_pushstring(L, kStdin);
-	lua_pushcclosure(L, lines_of_a_file, 2);
-	lua_setfield(L, -2, "lines");
-	// `io.stdin` becomes a stand-in whose every method raises.
-	lua_newtable(L);
-	lua_newtable(L);
-	lua_pushstring(L, kStdin);
-	lua_pushcclosure(L, blocked, 1);
-	lua_pushvalue(L, -1);
-	lua_setfield(L, -3, "__call");
-	// __index answers the raising function for any method name.
-	lua_pushcclosure(L, answer_upvalue, 1);
-	lua_setfield(L, -2, "__index");
-	lua_setmetatable(L, -2);
-	lua_setfield(L, -2, "stdin");
-	lua_pop(L, 1);
 }
 
 // `load`, `loadstring`, `loadfile` and `dofile`: the stock ones, then the
@@ -337,9 +249,15 @@ lua_State* runtime::state() {
 	}
 	// Counted, so the allocation tests can tell the Lua heap from lesh's side.
 	key_bindings::count_lua_allocations(L);
-	luaL_openlibs(L);
+	// `require`: the config directory's lua/ and nothing else - not `./?.lua`,
+	// which would let the directory a shell starts in supply a module, and no C
+	// modules (#362: no `cpath`, no `loadlib`).
+	{
+		const tl::small_string root = _where.module_root();
+		const tl::small_string path = root.empty() ? tl::small_string{} : root + "/?.lua;" + root + "/?/init.lua";
+		open_libraries(L, *this, path.c_str());
+	}
 	attach_error_finalizer(L);
-	remove_blocking_primitives(L);
 	// ADR-0006 AS #261 REFINED IT: the engine runs, and every chunk lesh loads
 	// is marked interpreted as it is loaded (`interpret_only`), so nothing is
 	// compiled unless `lesh.jit(fn)` opts it in. `set_jit_engine(false)` is
@@ -353,22 +271,6 @@ lua_State* runtime::state() {
 	lua_getfield(L, -1, "dump");
 	lua_setfield(L, LUA_REGISTRYINDEX, "lesh.string_dump");
 	lua_pop(L, 1);
-
-	// `require`: the config directory's lua/ and nothing else - not `./?.lua`,
-	// which would let the directory a shell starts in supply a module, and no C
-	// modules, which a static binary that exports no Lua API could not load.
-	lua_getglobal(L, "package");
-	const tl::small_string root = _where.module_root();
-	const tl::small_string path = root.empty() ? tl::small_string{} : root + "/?.lua;" + root + "/?/init.lua";
-	lua_pushlstring(L, path.data(), path.size());
-	lua_setfield(L, -2, "path");
-	lua_pushliteral(L, "");
-	lua_setfield(L, -2, "cpath");
-	lua_getfield(L, -1, "loaders");
-	lua_pushlightuserdata(L, this);
-	lua_pushcclosure(L, search_module, 1);
-	lua_rawseti(L, -2, 2);
-	lua_pop(L, 2);
 
 	_bindings = tl::make_unique<key_bindings>(L, _state, _registry);
 	_bindings->set_host(_host);

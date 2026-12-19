@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -197,12 +198,150 @@ TEST_F(LuaRuntime, RequireSearchesOnlyTheConfigDirectory) {
 	lua.set_reporting(false);
 	EXPECT_TRUE(lua.run_string(
 		"assert(package.path == '" + where().module_root() + "/?.lua;" + where().module_root()
-			+ "/?/init.lua')\nassert(package.cpath == '')",
+			+ "/?/init.lua')\nassert(package.cpath == nil and package.loadlib == nil)",
 		"t"))
 		<< lua.last_error();
 	EXPECT_FALSE(lua.run_string("require('nowhere')", "t"));
 	EXPECT_NE(lua.last_error().find("module 'nowhere' not found"), std::string::npos)
 		<< lua.last_error();
+}
+
+// --- the standard libraries (#362) ---------------------------------------------
+//
+// LuaJIT's base, table, string, math, debug, bit and jit; lesh's own os, io and
+// package, over calls the shell already imports.
+
+class LuaStdlib : public lua_fixture {
+protected:
+	bool run(const std::string& code) {
+		if (!_lua) {
+			_lua = std::make_unique<lesh::lua::runtime>(state, executor, where());
+			_lua->set_reporting(false);
+		}
+		return _lua->run_string(code, "t");
+	}
+	[[nodiscard]] std::string error() const { return _lua ? std::string{_lua->last_error().view()} : ""; }
+
+private:
+	std::unique_ptr<lesh::lua::runtime> _lua;
+};
+
+TEST_F(LuaStdlib, TheLibrariesOpenedAndTheOnesThatAreNot) {
+	EXPECT_TRUE(run("for _, n in ipairs{'string', 'table', 'math', 'debug', 'bit', 'jit', 'coroutine',\n"
+	                "                     'os', 'io', 'package'} do\n"
+	                "  assert(type(_G[n]) == 'table', n)\n"
+	                "  assert(package.loaded[n] == _G[n], n)\n"
+	                "end\n"
+	                "assert(type(require('table.new')) == 'function')\n"
+	                "assert(type(require('string.buffer')) == 'table')\n"
+	                "assert(not pcall(require, 'ffi'))\n"
+	                "assert(not pcall(require, 'jit.profile'))\n"
+	                "assert(module == nil and package.loadlib == nil and package.cpath == nil)\n"
+	                "assert(os.setlocale == nil and os.tmpname == nil and io.popen ~= nil)"))
+		<< error();
+}
+
+TEST_F(LuaStdlib, OsDateInUtcIsTheCalendar) {
+	EXPECT_TRUE(run("assert(os.date('!%Y-%m-%d %H:%M:%S', 0) == '1970-01-01 00:00:00')\n"
+	                "assert(os.date('!%Y-%m-%d %H:%M:%S', -1) == '1969-12-31 23:59:59')\n"
+	                "assert(os.date('!%Y-%m-%d %a', 951782400) == '2000-02-29 Tue')\n"
+	                "assert(os.date('!%Y-%m-%d', 4107542400) == '2100-03-01')\n"
+	                "assert(os.date('!%Z', 0) == 'UTC')\n"
+	                "local t = os.date('!*t', 951782400 + 3723)\n"
+	                "assert(t.year == 2000 and t.month == 2 and t.day == 29 and t.hour == 1)\n"
+	                "assert(t.min == 2 and t.sec == 3 and t.wday == 3 and t.yday == 60)\n"
+	                "assert(t.isdst == false)\n"
+	                "assert(os.date('') == '')"))
+		<< error();
+}
+
+TEST_F(LuaStdlib, OsTimeOfOsDateIsTheSameInstant) {
+	EXPECT_TRUE(run("for _, t in ipairs{0, 86399, 951782400, 1700000000, 1711846800, 1729990800,\n"
+	                "                     1710054000, 1730595600, 2000000000} do\n"
+	                "  local back = os.time(os.date('*t', t))\n"
+	                "  assert(back == t, t .. ' came back as ' .. tostring(back))\n"
+	                "end\n"
+	                "assert(os.time{year = 2024, month = 13, day = 1, hour = 0}\n"
+	                "       == os.time{year = 2025, month = 1, day = 1, hour = 0})\n"
+	                "assert(os.time{year = 2024, month = 3, day = 0} == os.time{year = 2024, month = 2, day = 29})\n"
+	                "assert(os.time{year = 2024, month = 1, day = 1} - os.time{year = 2024, month = 1, day = 1, hour = 0}\n"
+	                "       == 12 * 3600)\n"
+	                "assert(math.abs(os.time() - os.time(os.date('*t'))) <= 1)\n"
+	                "assert(os.difftime(5, 2) == 3 and os.difftime(5) == 5)\n"
+	                "local c = os.clock() assert(type(c) == 'number' and c >= 0)"))
+		<< error();
+	EXPECT_FALSE(run("os.time{year = 2024, month = 1}"));
+	EXPECT_NE(error().find("field 'day' missing in date table"), std::string::npos) << error();
+}
+
+TEST_F(LuaStdlib, OsGetenvRemoveAndRename) {
+	::setenv("LESH_STDLIB_PROBE", "here", 1);
+	const std::string a = dir.file("a.txt"), b = dir.file("b.txt");
+	write(a, "x");
+	EXPECT_TRUE(run("assert(os.getenv('LESH_STDLIB_PROBE') == 'here')\n"
+	                "assert(os.getenv('LESH_STDLIB_NOT_SET') == nil)\n"
+	                "assert(os.rename('" + a + "', '" + b + "'))\n"
+	                "assert(io.open('" + a + "') == nil)\n"
+	                "assert(os.remove('" + b + "'))\n"
+	                "local ok, msg, code = os.remove('" + b + "')\n"
+	                "assert(ok == nil and msg:find('b.txt: ', 1, true) and type(code) == 'number')"))
+		<< error();
+	::unsetenv("LESH_STDLIB_PROBE");
+}
+
+TEST_F(LuaStdlib, FilesReadWriteAndClose) {
+	const std::string path = dir.file("f.txt");
+	EXPECT_TRUE(run("local f = assert(io.open('" + path + "', 'w'))\n"
+	                "assert(io.type(f) == 'file' and tostring(f):find('^file %('))\n"
+	                "assert(f:write('one\\n', 2, '\\nthree') == f)\n"
+	                "assert(f:close())\n"
+	                "assert(io.type(f) == 'closed file' and tostring(f) == 'file (closed)')\n"
+	                "assert(not pcall(f.write, f, 'x'))\n"
+	                "f = assert(io.open('" + path + "', 'rb'))\n"
+	                "assert(f:read() == 'one')\n"
+	                "assert(f:read('*L') == '2\\n')\n"
+	                "assert(f:read(2) == 'th' and f:read(0) == '')\n"
+	                "assert(f:read('a') == 'ree')\n"
+	                "assert(f:read('l') == nil and f:read('*a') == '' and f:read(1) == nil)\n"
+	                "f:close()\n"
+	                "local lines = {}\n"
+	                "f = io.open('" + path + "')\n"
+	                "for l in f:lines() do lines[#lines + 1] = l end\n"
+	                "f:close()\n"
+	                "for l in io.lines('" + path + "') do lines[#lines + 1] = l end\n"
+	                "assert(table.concat(lines, ',') == 'one,2,three,one,2,three')\n"
+	                "local none, msg, code = io.open('" + dir.file("missing") + "')\n"
+	                "assert(none == nil and msg:find('missing: ', 1, true) and type(code) == 'number')\n"
+	                "assert(not pcall(io.open, '" + path + "', 'rw'))\n"
+	                "assert(not pcall(io.lines, '" + dir.file("missing") + "'))\n"
+	                "assert(io.type(42) == nil and io.type(io.stdout) == 'file')\n"
+	                "local ok, why = io.stdout:close()\n"
+	                "assert(ok == nil and why == 'cannot close standard file')\n"
+	                "assert(io.close() == nil)\n"
+	                "assert(io.write() == io.stdout and io.stderr:write() == io.stderr)\n"
+	                "assert(io.flush() and io.stdout:flush())"))
+		<< error();
+	EXPECT_FALSE(run("io.open('" + path + "'):read('n')"));
+	EXPECT_NE(error().find("invalid format"), std::string::npos) << error();
+}
+
+TEST_F(LuaStdlib, RequireUsesPreloadLoadersAndCatchesALoop) {
+	write(module("loop.lua"), "return require('loop')\n");
+	write(module("quiet.lua"), "QUIET = (QUIET or 0) + 1\n");
+	EXPECT_TRUE(run("package.preload.pre = function(name) return { name = name } end\n"
+	                "assert(require('pre').name == 'pre' and require('pre') == require('pre'))\n"
+	                "assert(require('quiet') == true and require('quiet') == true and QUIET == 1)\n"
+	                "table.insert(package.loaders, function(name)\n"
+	                "  if name == 'made' then return function() return 'made' end end\n"
+	                "  return '\\n\\tnot made'\n"
+	                "end)\n"
+	                "assert(require('made') == 'made')\n"
+	                "local ok, err = pcall(require, 'nowhere')\n"
+	                "assert(not ok and err:find(\"no field package.preload['nowhere']\", 1, true)\n"
+	                "       and err:find('nowhere.lua', 1, true) and err:find('not made', 1, true), err)\n"
+	                "ok, err = pcall(require, 'loop')\n"
+	                "assert(not ok and err:find(\"loop or previous error loading module 'loop'\", 1, true), err)"))
+		<< error();
 }
 
 TEST_F(LuaRuntime, AModuleSyntaxErrorNamesTheModuleFile) {
