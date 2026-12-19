@@ -465,15 +465,21 @@ set_source_files_properties(src/fiber/minicoro.cpp PROPERTIES COMPILE_OPTIONS "-
 # (ADR-0006's default). `MACOSX_DEPLOYMENT_TARGET` is mandatory on Darwin, and is
 # the host's version unless a deployment target was configured - the same minos
 # clang gives every other object in the link.
+#
+# NO PROFILER AND NO FFI (#362). Every libSystem import costs every launch
+# ~48k instructions, used or not. The profiler is `setitimer`; the FFI's C
+# library loader is `dlopen`, `dlsym`, `dlclose` and `dlerror`, and lesh's Lua
+# reaches C through `lua_CFunction`s (ADR-0013), loads no native code (the
+# binary exports nothing, #356) and has no use for `ffi`.
 find_program(LESH_MAKE NAMES gmake make REQUIRED)
 set(LUAJIT_BUILD_DIR "${CMAKE_BINARY_DIR}/luajit")
 set(LUAJIT_LIBRARY "${LUAJIT_BUILD_DIR}/src/libluajit.a")
 file(GLOB_RECURSE LUAJIT_VENDORED CONFIGURE_DEPENDS
 	"${PROJECT_SOURCE_DIR}/third_party/luajit/src/*"
 	"${PROJECT_SOURCE_DIR}/third_party/luajit/dynasm/*")
-set(LUAJIT_XCFLAGS "")
+set(LUAJIT_XCFLAGS "-DLUAJIT_DISABLE_PROFILE -DLUAJIT_DISABLE_FFI")
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-	set(LUAJIT_XCFLAGS "-DLUA_USE_APICHECK -DLUA_USE_ASSERT")
+	string(APPEND LUAJIT_XCFLAGS " -DLUA_USE_APICHECK -DLUA_USE_ASSERT")
 endif()
 set(LUAJIT_ENV "")
 if(APPLE)
@@ -572,6 +578,8 @@ add_library(lesh_lua STATIC
 	src/lua/run.h
 	src/lua/runtime.cpp
 	src/lua/runtime.h
+	src/lua/stdlib.cpp
+	src/lua/stdlib.h
 	src/lua/timers.cpp
 	src/lua/timers.h)
 # `lesh_leshper` because `lesh.keymap`, `lesh.action` and the keys bound to Lua
