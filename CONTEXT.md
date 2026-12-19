@@ -156,7 +156,10 @@ Splitting the result of an unquoted expansion on the characters in `IFS`. A
 **separator** has a SHAPE rather than being one byte: IFS white space, then at most
 one non-white-space IFS character, then more IFS white space. Two separators in a
 row therefore leave an EMPTY field between them, which is the difference between
-this and dropping IFS bytes.
+this and dropping IFS bytes. A parameter's value and an arithmetic result split
+only under `shwordsplit`; without it (the lesh and zsh presets) one is a single
+field, and an empty one none. A command substitution splits in every preset, as
+in zsh (#336).
 _Avoid_: word splitting, tokenizing. Also avoid calling the run between two fields
 a "delimiter" when it may be several characters — separator is the POSIX word.
 

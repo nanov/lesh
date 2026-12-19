@@ -588,6 +588,19 @@ void expander::append_split(std::string_view bytes,
 	}
 }
 
+// What zsh does with an unquoted expansion's value (#336): shwordsplit splits
+// it - a command substitution always splits, so its caller passes `split`.
+// Glob-eligible either way.
+void expander::append_unquoted(std::string_view value, expand_context,
+                               bool split, arena_array<std::string_view>& out) noexcept {
+	if (has_pattern_characters(value))
+		_field_globbable = true;
+	if (split)
+		append_split(value, out);
+	else if (!value.empty())
+		append(value);
+}
+
 // Bytes a pattern matcher must read as DATA. Escaping rather than removing the
 // quotes is how the quoting survives expansion: `\*` is the only channel there is
 // for telling the matcher that an asterisk is an asterisk.
@@ -1278,7 +1291,7 @@ expander::array_step expander::expand_array_parameter(
 	}
 	if (op == param_op::use_alternate) {
 		expand_context arg = brace_ctx(ctx);
-		arg.substituted = true;
+		arg.substituted = _options.on(zsh_opt::opt::shwordsplit);
 		step.status = expand_text(argument, arg, out);
 		return step;
 	}
@@ -1556,10 +1569,9 @@ void expander::each_argument(expand_context ctx, arena_array<std::string_view>& 
 	// A value, so quoted it is DATA: `"${@#q}"*` must not let the parameter's own
 	// `*` wildcard beside the live one (#273 B-10).
 	const auto into_field = [this, ctx](std::string_view piece) { append_value(piece, ctx); };
+	const bool split = _options.on(zsh_opt::opt::shwordsplit);
 	const auto into_split = [&](std::string_view piece) {
-		if (has_pattern_characters(piece))
-			_field_globbable = true;
-		append_split(piece, out);
+		append_unquoted(piece, ctx, split, out);
 	};
 	const std::string_view sep = _params.ifs();
 	const char joiner = sep.empty() ? '\0' : sep[0];
@@ -1675,10 +1687,9 @@ void expander::each_argument(expand_context ctx, arena_array<std::string_view>& 
 	// A value like any other from here: split and glob-eligible unquoted, one
 	// piece of data inside double quotes.
 	if (ctx.split) {
+		const bool split = _options.on(zsh_opt::opt::shwordsplit);
 		substitute(value, search, kind, with, [&](std::string_view piece) {
-			if (has_pattern_characters(piece))
-				_field_globbable = true;
-			append_split(piece, out);
+			append_unquoted(piece, ctx, split, out);
 		});
 	} else {
 		substitute(value, search, kind, with,
@@ -1989,15 +2000,17 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						// which does not split unquoted expansions at all, gives two.
 						// And glob-eligible, as `$1` is (#213, #245): bash and dash
 						// expand `c*.py` from `$@` too.
+						//
+						// Without shwordsplit each is one field and an empty one is
+						// none, as zsh lays out an Array (#336).
+						const bool split = _options.on(zsh_opt::opt::shwordsplit);
 						for (size_t i = first; i < last; ++i) {
 							std::string_view arg;
 							if (!argument(i, arg))
 								continue;
 							if (i > first)
 								finish_field(out);
-							if (has_pattern_characters(arg))
-								_field_globbable = true;
-							append_split(arg, out);
+							append_unquoted(arg, ctx, split, out);
 						}
 					}
 					break;
@@ -2080,7 +2093,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					case param_op::use_default:
 						if (absent) {
 							expand_context arg = brace_ctx(ctx);
-							arg.substituted = true;
+							arg.substituted = _options.on(zsh_opt::opt::shwordsplit);
 							const expansion_status inner = expand_text(p.argument, arg, out);
 							if (inner != expansion_status::ok)
 								status = inner;
@@ -2130,9 +2143,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							// The value like any other: glob-eligible unquoted, data quoted
 							// (#273) - `"${u=*x}"*` matched every file, `${u=*1}` none.
 							if (ctx.split) {
-								if (has_pattern_characters(d))
-									_field_globbable = true;
-								append_split(d, out);
+								append_unquoted(d, ctx, _options.on(zsh_opt::opt::shwordsplit), out);
 							} else {
 								append_value(d, ctx);
 							}
@@ -2143,7 +2154,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					case param_op::use_alternate:
 						if (!absent) {
 							expand_context arg = brace_ctx(ctx);
-							arg.substituted = true;
+							arg.substituted = _options.on(zsh_opt::opt::shwordsplit);
 							const expansion_status inner = expand_text(p.argument, arg, out);
 							if (inner != expansion_status::ok)
 								status = inner;
@@ -2239,9 +2250,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						if (ctx.split) {
 							// The result is glob-eligible like any value (#213): `${s#'*'}`
 							// on `***` leaves `**`, which dash and bash expand.
-							if (has_pattern_characters(result))
-								_field_globbable = true;
-							append_split(result, out);
+							append_unquoted(result, ctx, _options.on(zsh_opt::opt::shwordsplit),
+							                out);
 						} else {
 							append_value(result, ctx);
 						}
@@ -2262,9 +2272,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						// A value like any other from here: split and glob-eligible
 						// unquoted, one piece of data inside double quotes.
 						if (ctx.split) {
-							if (has_pattern_characters(slice))
-								_field_globbable = true;
-							append_split(slice, out);
+							append_unquoted(slice, ctx, _options.on(zsh_opt::opt::shwordsplit),
+							                out);
 						} else {
 							append_value(slice, ctx);
 						}
@@ -2294,9 +2303,8 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						}
 						if (found) {
 							if (ctx.split) {
-								if (has_pattern_characters(value))
-									_field_globbable = true;
-								append_split(value, out);
+								append_unquoted(value, ctx, _options.on(zsh_opt::opt::shwordsplit),
+								                out);
 							} else {
 								append_value(value, ctx);
 							}
@@ -2405,9 +2413,10 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							// on result of command substitution' requires `$(echo 'dumm*ile')`
 							// to become the matching filename. Missing here while the same
 							// rule was applied to a variable's value two branches up.
-							if (has_pattern_characters(result))
-								_field_globbable = true;
-							append_split(result, out);
+							//
+							// Split whatever shwordsplit says: zsh splits a command
+							// substitution in every emulation (#336).
+							append_unquoted(result, ctx, /*split=*/true, out);
 						} else {
 							append_value(result, ctx);
 						}
@@ -2435,9 +2444,13 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				// Split like any other expansion result. Digits look unsplittable
 				// until IFS holds one: fsplit-p.tst's 'field splitting applies to
 				// results of expansions' sets `IFS=' 0'` and requires `$((708))` to
-				// become two fields.
+				// become two fields. Under shwordsplit only: zsh leaves `$((101))`
+				// whole with IFS=0 (#336).
 				const std::string_view text{digits, static_cast<size_t>(end - digits)};
-				if (ctx.split) append_split(text, out); else append_value(text, ctx);
+				if (ctx.split && _options.on(zsh_opt::opt::shwordsplit))
+					append_split(text, out);
+				else
+					append_value(text, ctx);
 			} break;
 
 			default:
@@ -2715,10 +2728,12 @@ bool expander::expand_bare_variable(std::string_view text, bool one_value,
 	const bool found = _params.lookup_value(name, v);
 	if (v.is_array || (!found && _unset_is_error))
 		return false;
-	// Unquoted in a field list, the value is split and globbed: one that holds
-	// none of the bytes either step acts on is one field, or none when empty.
+	// Unquoted in a field list, the value is split under shwordsplit (#336) and
+	// globbed: one that holds none of the bytes those steps act on is one field,
+	// or none when empty.
 	if (!quoted && !one_value) {
-		const std::string_view ifs = _params.ifs();
+		const std::string_view ifs =
+			_options.on(zsh_opt::opt::shwordsplit) ? _params.ifs() : std::string_view{};
 		for (const char c : v.scalar)
 			if (c == '*' || c == '?' || c == '[' || is_ifs(c, ifs))
 				return false;

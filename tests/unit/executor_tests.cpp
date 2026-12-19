@@ -2290,6 +2290,7 @@ TEST(ScriptInputTest, AnOffsetPastTheEndOfWhatWasReadIsEndOfInput) {
 // #239, end to end: `${@:2:2}` slices the arguments a script was given, and a
 // substring that cannot be taken stops the script as zsh and bash stop it.
 TEST_F(ExecutorTest, SubstringSlicesTheScriptsArguments) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#336, #337)
 	EXPECT_EQ(capture("set -- a b c d e; printf '<%s>' \"${@:2:2}\"; echo"), "<b><c>\n");
 	EXPECT_EQ(capture("set -- a b c d e; printf '<%s>' \"${*:2:2}\"; echo"), "<b c>\n");
 	EXPECT_EQ(capture("set -- 'a b' c; printf '<%s>' ${@:1:2}; echo"), "<a><b><c>\n");
@@ -2310,6 +2311,7 @@ TEST_F(ExecutorTest, ASubstringThatCannotBeTakenIsFatal) {
 // ${x/pat/rep} (#240), end to end: the positional parameters per element, the
 // unquoted result split and globbed, and `set -u`.
 TEST_F(ExecutorTest, PatternSubstitutionRunsEndToEnd) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#336, #337)
 	EXPECT_EQ(capture("set -- ab cb 'd b'; printf '<%s>' \"${@/b/X}\"; echo"),
 	          "<aX><cX><d X>\n");
 	EXPECT_EQ(capture("set -- ab cb 'd b'; printf '<%s>' ${@/b/X}; echo"),
@@ -2354,6 +2356,7 @@ TEST_F(ExecutorTest, AnAssignmentInsideTheOperatorWordLeavesTheValueAsItWas) {
 }
 
 TEST_F(ExecutorTest, TrimsOnThePositionalParametersActPerParameter) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#336, #337)
 	EXPECT_EQ(capture("set -- ab cb; printf '<%s>' \"${@#?}\"; echo"), "<b><b>\n");
 	EXPECT_EQ(capture("set -- 'a b' 'c d'; printf '<%s>' ${@#?}; echo"), "<b><d>\n");
 	EXPECT_EQ(capture("set -- ab cb; printf '<%s>' \"${*#?}\"; echo"), "<b cb>\n");
@@ -2376,6 +2379,7 @@ TEST_F(ExecutorTest, TrimsOnThePositionalParametersActPerParameter) {
 // leaving `c*.py` alone while `$1` expanded it was an inconsistency. Quoted they
 // never glob, `set -f` turns it off, and a pattern that matches nothing stays.
 TEST_F(ExecutorTest, UnquotedPositionalParametersArePathnameExpanded) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#336, #337)
 	const lesh::testing::temp_path tmp;
 	for (const char* name : {"cc.py", "cd.py", "ab.py", "a b.py"})
 		std::ofstream{tmp.file(name)} << "";
@@ -2423,6 +2427,7 @@ TEST_F(ExecutorTest, ABackslashNewlineInsideACommandSubstitutionIsTheInteriorsTo
 }
 
 TEST_F(ExecutorTest, ABackslashNewlineInAParameterExpansionIsJoinedOnlyWhereItIsOne) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#336, #337)
 	// The same scan serves `${...}`, where the name and operator are read off the
 	// raw bytes: `${f\<newline>#x}` must still be `${f#x}`. An escaped backslash
 	// is not a continuation there either.
@@ -2516,6 +2521,7 @@ TEST_F(ExecutorTest, AHereDocumentContinuationLineKeepsItsTabsUnderDashLessThan)
 // unescaped, so `set -- "*x"; echo "$@"*` matched every file ending in x-anything.
 // bash and dash both select only the file literally named `*x1`.
 TEST_F(ExecutorTest, QuotedPositionalMetacharactersStayLiteralBesideALiveGlob) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#336, #337)
 	const lesh::testing::temp_path tmp;
 	for (const char* name : {"*x1", "ax1", "bx1"})
 		std::ofstream{tmp.file(name)} << "";

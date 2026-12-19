@@ -225,7 +225,7 @@ static_assert(kLocalOptions >= 0 && kLocalTraps >= 0 && kLocalPatterns >= 0);
 // homed in the word, never in a recorded bit; `options{}` starts at the lesh
 // preset's values. Order is the bit number, nothing more.
 enum class opt : uint8_t {
-	shwordsplit,          // an unquoted Array element splits (scalars: #329 ticket)
+	shwordsplit,          // an unquoted expansion splits on IFS (#336)
 	globsubst,            // an expansion's value is a pattern
 	ksharrays,            // 0-based subscripts, `$f` is `${f[0]}`, `$f[1]` is `$f` then `[1]`
 	posixidentifiers,     // `$#f` is `$#` then `f`
