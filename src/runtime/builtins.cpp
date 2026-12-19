@@ -2573,14 +2573,29 @@ builtin_result builtin_alias(shell_state& state, char** argv) {
 	// needs, which is how alias-p.tst:93 asserts the listing is re-inputtable - a
 	// name beginning with `-` would otherwise be read as an option by a shell that
 	// has one.
-	const size_t first = first_operand(argv);
+	// zsh's `-g` (global) and `-r` (regular) flags (#347), and only those: any
+	// other word starting with `-` is still an operand, so `alias -p` is still
+	// the not-found lookup dash reports. A02alias's %prep runs `alias -g`. In
+	// every preset, as in zsh's sh emulation.
+	enum class kind : std::uint8_t { any, regular, global };
+	kind which = kind::any;
+	size_t first = 1;
+	for (; argv[first] != nullptr; ++first) {
+		const std::string_view w{argv[first]};
+		if (w.size() < 2 || w[0] != '-' || w.find_first_not_of("gr", 1) != std::string_view::npos)
+			break;
+		which = w.back() == 'g' ? kind::global : kind::regular;
+	}
+	if (first == 1)
+		first = first_operand(argv);
 
 	// No operands: every alias, sorted. It printed NOTHING before - a listing that
 	// produces no output fails every case that inspects one, and it made `unalias -a`
 	// look correct while doing nothing (#40).
 	if (argv[first] == nullptr) {
 		for (const auto& row : state.aliases())
-			print_alias(row.name, row.value);
+			if (which == kind::any || state.alias_is_global(row.name) == (which == kind::global))
+				print_alias(row.name, row.value);
 		return {0};
 	}
 	int status = 0;
@@ -2592,6 +2607,7 @@ builtin_result builtin_alias(shell_state& state, char** argv) {
 		// operand here and not a flag, and is reported as not found.
 		if (const size_t eq = arg.find('=', 1); eq != std::string_view::npos) {
 			state.set_alias(arg.substr(0, eq), arg.substr(eq + 1));
+			state.set_alias_global(arg.substr(0, eq), which == kind::global);
 		} else if (std::string_view value; state.lookup_alias(arg, value)) {
 			print_alias(arg, value);
 		} else {

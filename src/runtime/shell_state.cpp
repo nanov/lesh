@@ -337,7 +337,34 @@ bool shell_state::unset_alias(std::string_view name) {
 	const auto it = _aliases.find(name);
 	if (it == _aliases.end())
 		return false;
+	_global_aliases -= it->second.global ? 1 : 0;
 	_aliases.erase(it);
+	return true;
+}
+
+void shell_state::set_alias_global(std::string_view name, bool global) noexcept {
+	const auto it = _aliases.find(name);
+	if (it == _aliases.end() || it->second.global == global)
+		return;
+	it->second.global = global;
+	if (global)
+		++_global_aliases;
+	else
+		--_global_aliases;
+}
+
+bool shell_state::alias_is_global(std::string_view name) const noexcept {
+	const auto it = _aliases.find(name);
+	return it != _aliases.end() && it->second.global;
+}
+
+bool shell_state::lookup_global_alias(std::string_view name, std::string_view& value) const {
+	if (_global_aliases == 0)
+		return false;
+	const auto it = _aliases.find(name);
+	if (it == _aliases.end() || !it->second.global)
+		return false;
+	value = it->second.value;
 	return true;
 }
 

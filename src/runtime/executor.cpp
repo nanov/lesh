@@ -419,7 +419,7 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 
 	// The operator sits immediately before the target word. `aux` holds the
 	// explicit fd, or the sentinel when none was written.
-	const token& op_token = t.token_at(self.last_token - 1);
+	const token& op_token = syntax::redirect_operator(t, self);
 	const std::string_view target_text =
 		t.text_of_token(t.token_at(self.last_token));
 
@@ -3043,7 +3043,7 @@ bool tree_walking_executor::redirections_fit_spawn(const tree& t, node_index com
 		const std::string_view target = t.text_of_token(t.token_at(r.last_token));
 		if (!expands_without_effects(target, _state.opts().error_on_unset))
 			return false;
-		const token_kind op = t.token_at(r.last_token - 1).kind;
+		const token_kind op = syntax::redirect_operator(t, r).kind;
 		switch (op) {
 			case token_kind::less:
 			case token_kind::dgreat:
@@ -5314,7 +5314,7 @@ node_index lone_input_redirection(const tree& inner) noexcept {
 		return syntax::no_node;
 	const node_index redirect = inner.child_of(command, 0);
 	const node& r = inner[redirect];
-	if (r.kind != node_kind::redirect || inner.token_at(r.last_token - 1).kind != token_kind::less)
+	if (r.kind != node_kind::redirect || syntax::redirect_operator(inner, r).kind != token_kind::less)
 		return syntax::no_node;
 	if (r.aux != 0xFFFFFFFFu && r.aux != STDIN_FILENO)
 		return syntax::no_node;

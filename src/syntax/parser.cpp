@@ -163,6 +163,7 @@ public:
 		  _aliases(aliases), _input_cursor(from),
 		  _max_depth(context == parse_context::reactor ? kMaxReactorParseDepth
 		                                               : kMaxParseDepth) {
+		_global_aliases = aliases != nullptr && aliases->has_global_aliases();
 		fill();
 	}
 
@@ -1510,6 +1511,8 @@ private:
 				}
 				if (eligible)
 					substitute_word();
+				else if (_global_aliases)
+					substitute_global();
 				return;
 			}
 			eligible = eligible || _alias_stack.back().trailing_blank;
@@ -1564,6 +1567,43 @@ private:
 		// clause with `c p`.
 		if (eligible)
 			substitute_word();
+		else if (_global_aliases)
+			substitute_global();
+	}
+
+	// A lexer over an alias body or a sub-parse's interior, told what the
+	// input's lexer was told (#347).
+	[[nodiscard]] lexer word_lexer(std::string_view text) const noexcept {
+		lexer l{text};
+		return l;
+	}
+
+	// zsh's GLOBAL ALIAS (#347): an unquoted word that names one is replaced
+	// wherever it stands, as it is drawn - the argument, the redirection target
+	// and the command word alike, so a global alias in command position is
+	// substituted here and its replacement is then offered to
+	// try_substitute_alias like any other command word. Only while the table
+	// had one when the parse began: a shell without global aliases pays the
+	// flag test per word and nothing else.
+	void substitute_global() noexcept {
+		if (_aliases == nullptr || peek().kind != token_kind::word || peek().is_error() ||
+		    (peek().flags & syntax::flag_literal) == 0 ||
+		    _alias_stack.size() >= static_cast<size_t>(kMaxAliasDepth))
+			return;
+		std::string_view value;
+		if (!_aliases->lookup_global_alias(text_of_token(_index), value))
+			return;
+		for (const auto& frame : _alias_stack)
+			if (frame.text == value)
+				return;
+		const uint32_t invoked_at = peek().offset;
+		const std::string_view spelled = text_of_token(_index);
+		const bool trailing_blank =
+			!value.empty() && (value.back() == ' ' || value.back() == '\t');
+		_alias_stack.push_back(
+			{word_lexer(value), value, _tree.add_text_region(value, spelled, invoked_at), trailing_blank});
+		_alias_depth = _alias_stack.size();
+		fill();
 	}
 
 	[[nodiscard]] const token& peek() const noexcept { return _tree.token_at(_index); }
@@ -1905,11 +1945,16 @@ private:
 			// CONTINUATION, which quotes nothing.
 			char joined[64];
 			std::string_view name;
+			// A word with real quoting is looked up AS SPELLED, quotes and all
+			// (#347): zsh's `alias '\bar=echo'` names an alias `\bar` that the
+			// command word `\bar` runs, while `\ls` still bypasses `ls` - there is
+			// no alias spelled `\ls`. POSIX alias names cannot hold a quote, so
+			// the lookup can only find a name zsh's rules made.
 			if ((peek().flags & syntax::flag_literal) != 0)
 				name = text_of_token(_index);
 			else if (!name_across_line_continuations(text_of_token(_index), joined,
 			                                        sizeof joined, name))
-				return;
+				name = text_of_token(_index);
 
 			std::string_view value;
 			if (!_aliases->lookup_alias(name, value))
@@ -2251,6 +2296,9 @@ private:
 	std::vector<pending_here_doc> _pending_here_docs;
 	std::vector<alias_frame> _alias_stack;
 	const alias_source* _aliases = nullptr;
+	// The table had a global alias when this parse began (#347): only then is
+	// every word drawn looked up as one. See substitute_global.
+	bool _global_aliases = false;
 	// The word about to be drawn stands where the grammar accepts NO reserved word,
 	// so the alias table applies to it even if it spells one. POSIX 2.4 recognises a
 	// reserved word only where one can appear, and the `for` NAME is the position

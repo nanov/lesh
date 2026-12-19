@@ -31,6 +31,14 @@ public:
 	virtual ~alias_source() = default;
 	[[nodiscard]] virtual bool lookup_alias(std::string_view name,
 	                                        std::string_view& value) const = 0;
+	// zsh's global aliases (#347), substituted for a word in any position. The
+	// parser asks has_global_aliases once per parse and looks a word up only
+	// when it said yes, so a shell without one pays nothing per word.
+	[[nodiscard]] virtual bool has_global_aliases() const noexcept { return false; }
+	[[nodiscard]] virtual bool lookup_global_alias(std::string_view,
+	                                               std::string_view&) const {
+		return false;
+	}
 };
 
 // Which stack the parse runs on, and so how deep it may nest (#271 B-2).

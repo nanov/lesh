@@ -900,4 +900,12 @@ private:
 	bool _too_deep = false;
 };
 
+// A redirect node's OPERATOR token: its first, or the one after an IO_NUMBER.
+// Not `last_token - 1`: a global alias substituted for the target (#347)
+// leaves its own word between the operator and the replacement.
+[[nodiscard]] inline const token& redirect_operator(const tree& t, const node& r) noexcept {
+	const token& first = t.token_at(r.first_token);
+	return first.kind == token_kind::io_number ? t.token_at(r.first_token + 1) : first;
+}
+
 } // namespace lesh::syntax
