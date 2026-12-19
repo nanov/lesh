@@ -34,11 +34,11 @@ echo $a[1]
 --- braces around a word list are a grouping keyword, not a list
 { echo grouped; }
 
---- an array assignment makes an array [divergence: dash reads the `(` as a syntax error and exits 2; lesh has zsh's arrays (#283), a syntax no POSIX script can contain, so no POSIX script changes meaning]
+--- an array assignment makes an array [divergence: dash reads the `(` as a syntax error and exits 2; lesh has zsh's arrays (#283), a syntax no POSIX script can contain, so no POSIX script changes meaning. Under sh's ksharrays `$a` is the first element (#345), as in zsh's sh emulation]
 a=(x y)
-echo ${#a} $a
+echo ${#a} $a ${#a[@]} "${a[@]}"
 === expect
-2 x y
+1 x 2 x y
 
 # THE CONDITIONAL EXPRESSION (#320). `[[` is a reserved word in every mode, as in
 # bash and zsh (owner, 2026-12-19), so a script that runs a command called `[[`

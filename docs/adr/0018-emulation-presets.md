@@ -120,9 +120,15 @@ lesh preset; a unit test asserting POSIX's answer installs sh.
   `bsdecho`, `equals`, `functionargzero` and `shortloops`: the lesh preset sets
   zsh's value, and `setopt` reports it, but lesh still behaves as sh does. Each
   is its own ticket (D12), `shwordsplit` and `globsubst` first.
-- **The bash preset is not bash for arrays.** `ksharrays` stops the unbraced
-  subscript, but 0-based indexing and `$a` meaning `${a[0]}` are not built
-  (D6), so `$a` is still every element.
+- **`ksharrays` is built in full** (#345; this bullet said it was not, until
+  then). Under it subscripts count from 0 and a name without one is its first
+  element, `$a` = `${a[0]}`, for reads, element writes, `typeset`, `unset`,
+  arithmetic, and a scalar write or `+=` without a subscript. Where bash and
+  zsh disagree, lesh follows zsh, whose option it is: `unset 'a[i]'` blanks
+  the element, a scalar's subscript is a character, a write past the end
+  fills the gap, `${a[i,j]}` is a range. `${a[@]:i:n}` and `${!a[@]}` are
+  still refused in every preset, so `BASH_REMATCH[1]` is bash's but an
+  array slice is not.
 - **Any switch into the bash preset sets `banghist` and `bashrematch`**, plain
   `emulate bash` and `emulate bash -c` included (#346). In zsh neither is
   OPT_EMULATE, so only `emulate -R`, `--emulate` and argv[0] set them, but

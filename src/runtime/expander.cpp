@@ -1022,10 +1022,12 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 		const expansion_status first = evaluate_arithmetic(inner.substr(0, comma), g.a);
 		if (first != expansion_status::ok)
 			return first;
+		g.a = zsh_opt::subscript_index(g.a, _options.on(zsh_opt::opt::ksharrays));
 		if (g.kind == group_kind::range) {
 			const expansion_status second = evaluate_arithmetic(inner.substr(comma + 1), g.b);
 			if (second != expansion_status::ok)
 				return second;
+			g.b = zsh_opt::subscript_index(g.b, _options.on(zsh_opt::opt::ksharrays));
 		}
 	}
 
@@ -1196,6 +1198,10 @@ expander::array_step expander::expand_array_parameter(
 			return step;
 		step.found = false;
 		step.value = {};
+		// Under ksharrays (#345) an Array without a subscript is its first
+		// element, for every operator: `$a` and `${#a}` read `${a[0]}`.
+		if (_options.on(zsh_opt::opt::ksharrays))
+			subscripts = "[0]";
 	}
 	selection sel;
 	const expansion_status selected = select_subscripts(name, subscripts, subscripts_quoted, sel);
