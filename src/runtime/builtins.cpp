@@ -3288,6 +3288,128 @@ static_assert(every_builtin_has_help(),
               "every kBuiltinRegistry name needs exactly one of a synopsis in its "
               "registry row or a spec in its kBuiltins row. See issue #148.");
 
+// --- THE NAME INDEX (#321) ----------------------------------------------------
+//
+// Every command name the executor sees is asked "is this a builtin?", most of
+// them several times, and most of them are not: an external command misses the
+// registry. A scan cost one comparison per row, so every builtin added (emulate,
+// typeset, setopt...) taxed every external command. This is a perfect hash built
+// at compile time from the same table, so a lookup is one multiply, one byte read
+// and at most one string compare however many rows there are, and adding a
+// builtin is still one registry row: the index rebuilds itself.
+//
+// The key is the name packed into one 64-bit word (no name is longer than eight
+// bytes, and the static_assert says so), hashed by multiply-shift with a seed
+// searched for at compile time until no two names share a slot. A name longer
+// than any builtin is refused before it is hashed.
+
+constexpr std::uint8_t kNoBuiltin = 0xff;
+static_assert(kBuiltinRegistry.size() < kNoBuiltin, "the name index stores rows as bytes");
+
+constexpr std::size_t kLongestBuiltinName = [] {
+	std::size_t longest = 0;
+	for (const auto& d : kBuiltinRegistry)
+		longest = std::max(longest, d.name.size());
+	return longest;
+}();
+static_assert(kLongestBuiltinName <= 8, "the name index packs a builtin name into 64 bits");
+
+constexpr std::uint64_t name_word(std::string_view name) noexcept {
+	std::uint64_t word = 0;
+	for (std::size_t i = 0; i < name.size(); ++i)
+		word |= std::uint64_t{static_cast<unsigned char>(name[i])} << (8 * i);
+	return word;
+}
+
+constexpr std::size_t name_slot(std::uint64_t word, std::uint64_t seed, unsigned bits) noexcept {
+	return static_cast<std::size_t>((word * seed) >> (64 - bits));
+}
+
+// The seed search. Seeds come from splitmix64 so the result is the same on every
+// build; a table of 2^bits slots is tried with a bounded number of seeds before
+// it doubles, so a growing registry costs bytes, never a broken build.
+struct name_seed {
+	std::uint64_t seed = 0;
+	unsigned bits = 0;
+};
+
+constexpr name_seed find_name_seed() {
+	for (unsigned bits = 8; bits <= 14; ++bits) {
+		std::uint64_t state = 0;
+		for (int attempt = 0; attempt < 512; ++attempt) {
+			state += 0x9e3779b97f4a7c15ULL;
+			std::uint64_t z = state;
+			z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+			z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+			const std::uint64_t seed = (z ^ (z >> 31)) | 1;
+			std::array<std::uint64_t, (std::size_t{1} << 14) / 64> taken{};
+			bool perfect = true;
+			for (const auto& d : kBuiltinRegistry) {
+				const std::size_t slot = name_slot(name_word(d.name), seed, bits);
+				const std::uint64_t bit = std::uint64_t{1} << (slot % 64);
+				perfect = perfect && (taken[slot / 64] & bit) == 0;
+				taken[slot / 64] |= bit;
+			}
+			if (perfect)
+				return {seed, bits};
+		}
+	}
+	return {};
+}
+
+constexpr name_seed kNameSeed = find_name_seed();
+static_assert(kNameSeed.seed != 0, "no perfect hash found for kBuiltinRegistry's names");
+
+constexpr auto kNameSlots = [] {
+	std::array<std::uint8_t, std::size_t{1} << kNameSeed.bits> slots{};
+	slots.fill(kNoBuiltin);
+	for (std::size_t row = 0; row < kBuiltinRegistry.size(); ++row)
+		slots[name_slot(name_word(kBuiltinRegistry[row].name), kNameSeed.seed,
+		                kNameSeed.bits)] = static_cast<std::uint8_t>(row);
+	return slots;
+}();
+
+// Registry row -> kBuiltins row, kNoBuiltin for a name the executor implements.
+constexpr auto kHandlerRow = [] {
+	std::array<std::uint8_t, kBuiltinRegistry.size()> rows{};
+	rows.fill(kNoBuiltin);
+	for (std::size_t row = 0; row < kBuiltinRegistry.size(); ++row)
+		for (std::size_t b = 0; b < std::size(kBuiltins); ++b)
+			if (kBuiltins[b].name == kBuiltinRegistry[row].name)
+				rows[row] = static_cast<std::uint8_t>(b);
+	return rows;
+}();
+static_assert(std::size(kBuiltins) < kNoBuiltin, "the handler index stores rows as bytes");
+
+// The one core lookup: the registry row for this name, or null.
+[[nodiscard]] constexpr const builtin_descriptor* find_core(std::string_view name) noexcept {
+	if (name.empty() || name.size() > kLongestBuiltinName)
+		return nullptr;
+	const std::uint8_t row =
+		kNameSlots[name_slot(name_word(name), kNameSeed.seed, kNameSeed.bits)];
+	if (row == kNoBuiltin || kBuiltinRegistry[row].name != name)
+		return nullptr;
+	return &kBuiltinRegistry[row];
+}
+
+// The handler a core name dispatches to, or null - an executor builtin or no
+// builtin at all.
+[[nodiscard]] const entry* find_handler(std::string_view name) noexcept {
+	const builtin_descriptor* core = find_core(name);
+	if (core == nullptr)
+		return nullptr;
+	const std::uint8_t row = kHandlerRow[static_cast<std::size_t>(core - kBuiltinRegistry.data())];
+	return row == kNoBuiltin ? nullptr : &kBuiltins[row];
+}
+
+constexpr bool index_finds_every_name() {
+	for (const auto& d : kBuiltinRegistry)
+		if (find_core(d.name) != &d)
+			return false;
+	return true;
+}
+static_assert(index_finds_every_name(), "the name index lost a kBuiltinRegistry row");
+
 // `help` writes to standard output through stdio, as every other builtin here
 // does, so its text interleaves with theirs in the order it was written.
 void write_stdout(void*, std::string_view text) {
@@ -3335,10 +3457,7 @@ builtin_result builtin_help(shell_state& state, char** argv) {
 	int status = 0;
 	for (char** at = parsed.rest; *at != nullptr; ++at) {
 		const std::string_view name{*at};
-		const builtin_descriptor* core = nullptr;
-		for (const auto& d : kBuiltinRegistry)
-			if (d.name == name)
-				core = &d;
+		const builtin_descriptor* core = find_core(name);
 		if (core != nullptr) {
 			if (!core->synopsis.empty()) {
 				out("usage: ");
@@ -3453,14 +3572,12 @@ void print_alias(std::string_view name, std::string_view value) {
 }
 
 builtin_kind classify_builtin(std::string_view name) noexcept {
-	for (const auto& d : kBuiltinRegistry)
-		if (d.name == name)
-			return d.kind;
-	return builtin_kind::none;
+	const builtin_descriptor* core = find_core(name);
+	return core != nullptr ? core->kind : builtin_kind::none;
 }
 
 bool builtin_has_handler(std::string_view name) noexcept {
-	return has_handler(name);
+	return find_handler(name) != nullptr;
 }
 
 // --- the extension table (#165) ---------------------------------------------
@@ -3477,13 +3594,11 @@ bool shell_state::set_extension_builtins(std::span<const extension_builtin> tabl
 	// so. Every name is checked so one report names every collision.
 	bool collided = false;
 	for (const extension_builtin& one : table) {
-		for (const builtin_descriptor& core : kBuiltinRegistry) {
-			if (core.name != one.name)
-				continue;
-			report("leshnici: %.*s is already a shell builtin",
-			       static_cast<int>(one.name.size()), one.name.data());
-			collided = true;
-		}
+		if (find_core(one.name) == nullptr)
+			continue;
+		report("leshnici: %.*s is already a shell builtin",
+		       static_cast<int>(one.name.size()), one.name.data());
+		collided = true;
 	}
 	if (collided)
 		return false;
@@ -3518,9 +3633,8 @@ void shell_state::merge_extension_builtins() {
 
 std::int32_t shell_state::add_extension_builtin(std::string_view name, lesh_builtin_fn fn,
                                                 void* userdata) {
-	for (const builtin_descriptor& core : kBuiltinRegistry)
-		if (core.name == name)
-			return LESH_ERR_REFUSED;
+	if (find_core(name) != nullptr)
+		return LESH_ERR_REFUSED;
 	for (extension_builtin& mine : _registered_builtins)
 		if (mine.name == name) {
 			mine.abi_fn = fn;
@@ -3591,21 +3705,17 @@ builtin_kind classify_builtin(const shell_state& state, std::string_view name) n
 }
 
 bool builtin_has_handler(const shell_state& state, std::string_view name) noexcept {
-	return has_handler(name) || find_extension(state, name) != nullptr;
+	return find_handler(name) != nullptr || find_extension(state, name) != nullptr;
 }
 
 builtin_home builtin_home_of(std::string_view name) noexcept {
-	for (const auto& d : kBuiltinRegistry)
-		if (d.name == name)
-			return d.home;
-	return builtin_home::table;
+	const builtin_descriptor* core = find_core(name);
+	return core != nullptr ? core->home : builtin_home::table;
 }
 
 builtin_report builtin_report_of(std::string_view name) noexcept {
-	for (const auto& d : kBuiltinRegistry)
-		if (d.name == name)
-			return d.report;
-	return builtin_report::name;
+	const builtin_descriptor* core = find_core(name);
+	return core != nullptr ? core->report : builtin_report::name;
 }
 
 namespace {
@@ -3724,10 +3834,8 @@ bool try_run_builtin(shell_state& state, char** argv, builtin_result& out,
 		return false;
 	const std::string_view name{argv[0]};
 
-	for (const auto& b : kBuiltins) {
-		if (b.name != name)
-			continue;
-		out = b.fn(state, argv);
+	if (const entry* handler = find_handler(name); handler != nullptr) {
+		out = handler->fn(state, argv);
 
 		// UNDER `set -o zsh` A REFUSED READONLY WRITE IS AN ERROR ABORT (#285,
 		// owner 2026-12-19), whichever builtin refused it: `export`, `readonly`,
