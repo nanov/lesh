@@ -24,6 +24,13 @@ extern "C" {
 #include <string>
 #include <sys/stat.h>
 
+#if defined(LESH_LUA_MIMALLOC)
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <mimalloc.h>
+#endif
+
 namespace lesh::lua {
 
 namespace {
@@ -31,6 +38,84 @@ namespace {
 // On since #261: measured to cost nothing against the global off while every
 // chunk is marked (ADR-0013), and it is what lets `lesh.jit` mean anything.
 bool g_jit_engine = true;
+
+#if defined(LESH_LUA_MIMALLOC)
+// THE LUA HEAP ON MIMALLOC (#350, ADR-0019; measured in #333): the release state
+// allocates through mimalloc instead of LuaJIT's lj_alloc. macOS only by
+// default (CMakeLists.txt, LESH_LUA_ALLOCATOR).
+//
+// GC64 needs every GC object below 2^47, and LuaJIT checks only the state's
+// first block (`checkptrGC` on the GG_State, lj_state.c). So every block is
+// checked here: one that ends above the line is released and reported as out of
+// memory, which LuaJIT raises as a Lua error instead of truncating a pointer.
+//
+// NOT mi_realloc. A grown block that moved has already released the old one,
+// and a NULL return tells LuaJIT the old block is still good - so a move that
+// landed above the line would leave Lua holding freed memory. The fresh block
+// is checked before the old one is let go. The in-place rule is mi_realloc's
+// own: keep the block while the new size fits and uses at least half of it.
+constexpr std::uintptr_t kGc64Limit = std::uintptr_t{1} << 47;
+
+void* lua_mimalloc(void*, void* ptr, size_t osize, size_t nsize) noexcept {
+	if (nsize == 0) {
+		mi_free(ptr);
+		return nullptr;
+	}
+	if (ptr != nullptr) {
+		const size_t usable = mi_usable_size(ptr);
+		if (nsize <= usable && nsize >= usable / 2)
+			return ptr;
+	}
+	void* const fresh = mi_malloc(nsize);
+	if (fresh == nullptr)
+		return nullptr;
+	if (reinterpret_cast<std::uintptr_t>(fresh) + nsize > kGc64Limit) [[unlikely]] {
+		mi_free(fresh);
+		return nullptr;
+	}
+	if (ptr != nullptr) {
+		std::memcpy(fresh, ptr, std::min(osize, nsize));
+		mi_free(ptr);
+	}
+	return fresh;
+}
+
+// luaL_newstate's panic handler and finalizer-error reporter, rebuilt over the
+// public API because lua_newstate leaves both out (lib_aux.c).
+int lua_panic(lua_State* L) {
+	const char* const s = lua_tostring(L, -1);
+	std::fprintf(stderr, "PANIC: unprotected error in call to Lua API (%s)\n", s != nullptr ? s : "?");
+	std::fflush(stderr);
+	return 0;
+}
+
+int lua_error_finalizer(lua_State* L) {
+	const char* const s = lua_tostring(L, -1);
+	std::fprintf(stderr, "ERROR in finalizer: %s\n", s != nullptr ? s : "?");
+	std::fflush(stderr);
+	return 0;
+}
+
+lua_State* new_state() {
+	lua_State* const L = lua_newstate(&lua_mimalloc, nullptr);
+	if (L != nullptr)
+		lua_atpanic(L, &lua_panic);
+	return L;
+}
+
+// Needs the `jit` library open.
+void attach_error_finalizer(lua_State* L) {
+	lua_getglobal(L, "jit");
+	lua_getfield(L, -1, "attach");
+	lua_pushcfunction(L, &lua_error_finalizer);
+	lua_pushliteral(L, "errfin");
+	lua_call(L, 2, 0);
+	lua_pop(L, 1);
+}
+#else
+lua_State* new_state() { return luaL_newstate(); }
+void attach_error_finalizer(lua_State*) {}
+#endif
 
 } // namespace
 
@@ -253,7 +338,7 @@ void runtime::attach_prompt(const prompt_abi* verbs) noexcept {
 lua_State* runtime::state() {
 	if (_L != nullptr)
 		return _L;
-	lua_State* const L = luaL_newstate();
+	lua_State* const L = new_state();
 	if (L == nullptr) {
 		// Out of memory, or a heap above GC64's 47-bit reach. Said, because a
 		// config that silently did nothing is worse than one line.
@@ -265,6 +350,7 @@ lua_State* runtime::state() {
 	// Counted, so the allocation tests can tell the Lua heap from lesh's side.
 	key_bindings::count_lua_allocations(L);
 	luaL_openlibs(L);
+	attach_error_finalizer(L);
 	remove_blocking_primitives(L);
 	// ADR-0006 AS #261 REFINED IT: the engine runs, and every chunk lesh loads
 	// is marked interpreted as it is loaded (`interpret_only`), so nothing is
