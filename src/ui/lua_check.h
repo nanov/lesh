@@ -17,8 +17,8 @@
 
 #include "lua/locations.h"
 #include "runtime/builtins.h"
+#include "leshtl/small_string.h"
 
-#include <string>
 #include <string_view>
 #include <utility>
 
@@ -44,7 +44,7 @@ public:
 	                  prompt_installer install) noexcept
 		: _live(live), _where(std::move(where)), _install(install) {}
 
-	int check(std::string_view file, std::string& out) override;
+	int check(std::string_view file, tl::small_string& out) override;
 
 private:
 	const runtime::shell_state& _live;
@@ -61,7 +61,7 @@ public:
 	lua_reload_console(runtime::shell_state& state, lua::runtime& live) noexcept;
 	~lua_reload_console() override;
 
-	int check(std::string_view file, std::string& out) override;
+	int check(std::string_view file, tl::small_string& out) override;
 	int reload() override;
 
 private:

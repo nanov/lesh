@@ -445,7 +445,7 @@ bool runtime::run_init() {
 	return true;
 }
 
-int runtime::reload_into(tl::small_string& error, bool report) {
+int runtime::reload(tl::small_string& error, bool report) {
 	error.clear();
 	const auto refuse = [&](tl::small_string why) {
 		error = std::move(why);

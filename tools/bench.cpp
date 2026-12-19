@@ -786,7 +786,7 @@ void bench_reload(const std::string& config) {
 	fresh([&](lua::runtime& lua) {
 		(void)lua.run_init();
 		std::vector<double> runs;
-		std::string error;
+		lesh::tl::small_string error;
 		for (int round = 0; round < 500; ++round) {
 			runs.push_back(time_ns(1, [&] {
 				if (lua.reload(error, false) == 2)

@@ -1585,7 +1585,7 @@ TEST_F(AllocationTest, AWarmPromptRenderNeverReachesTheHeap) {
 	// `git` below is leshnici's since #163, so the engine has to be handed the
 	// shipped extension set the way the wiring site hands it to the session's.
 	leshnici::install_prompt_modules(which);
-	std::string error;
+	lesh::tl::small_string error;
 	// The owner's own example: a short cyan path, a magenta branch in a group that
 	// vanishes with it, red brackets round `$?` that vanish with the number, and
 	// an unconditional arrow.
@@ -1660,7 +1660,7 @@ TEST_F(AllocationTest, ACachedGitPromptInAnUnchangedRepositoryNeverReachesTheHea
 
 	prompt::engine which;
 	leshnici::install_prompt_modules(which);
-	std::string error;
+	lesh::tl::small_string error;
 	ASSERT_TRUE(which.set_template(prompt::surface_id::left, "{git}> ", error)) << error;
 	prompt::state facts;
 	facts.pwd = repo;
@@ -2533,7 +2533,7 @@ TEST_F(AllocationTest, ATypedPromptWithALuaModuleRendersWithNoHeap) {
 
 TEST_F(AllocationTest, TheCharModuleRendersWithNoHeap) {
 	ui::prompt::engine which;
-	std::string error;
+	lesh::tl::small_string error;
 	ASSERT_TRUE(which.set_template(ui::prompt::surface_id::left, "{char:blue.bold:> #} ", error)) << error;
 	const ui::prompt::state facts = prompt_facts();
 	for (int round = 0; round < 2; ++round) {

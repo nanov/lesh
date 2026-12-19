@@ -40,11 +40,12 @@
 // because a cost cache that can never change an answer belongs with the caller
 // (#168 Phase B).
 
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
+
 #include <cstdint>
 #include <cstdlib>
-#include <string>
 #include <string_view>
-#include <vector>
 
 namespace lesh::ui {
 
@@ -269,7 +270,7 @@ public:
 	// implementations and several fakes, and #130's growth rule for this door is
 	// additive. A knowledge with no tables to walk answers nothing, which reads
 	// as an empty shell rather than as an error.
-	virtual void enumerate(name_domain which, std::vector<std::string>& into) const {
+	virtual void enumerate(name_domain which, tl::vector<tl::small_string>& into) const {
 		(void)which;
 		(void)into;
 	}

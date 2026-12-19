@@ -26,11 +26,11 @@
 
 #include "runtime/builtins.h"
 #include "ui/history/store.h"
+#include "leshtl/function_ref.h"
+#include "leshtl/small_string.h"
 
 #include <cstddef>
-#include <functional>
 #include <optional>
-#include <string>
 
 namespace lesh::ui::history {
 
@@ -46,8 +46,8 @@ struct import_report {
 // Imports `atuin_db` into `target`, which must be open on a data directory. False
 // with `error` set when the file cannot be read or the vacuum that writes the
 // records does not land; nothing has been written to lesh's history then.
-[[nodiscard]] bool import_atuin(store& target, const std::string& atuin_db,
-                                import_report& report, std::string& error);
+[[nodiscard]] bool import_atuin(store& target, std::string_view atuin_db,
+                                import_report& report, tl::small_string& error);
 
 // What `leshper import` reaches through (runtime/builtins.h). A STORE OF ITS OWN
 // per import, opened on the data directory, rather than the session's: the
@@ -59,8 +59,9 @@ namespace test_hooks {
 
 // Called with the attempt number (from 0) between each snapshot's `open` and
 // its `scan`, where a checkpoint landing would tear the read. Null in every
-// shipping run.
-void set_between_open_and_scan(std::function<void(int attempt)> hook);
+// shipping run. BORROWED (#350 stage 6c), as the store's vacuum hook is: the
+// caller keeps the callable alive until it sets null again.
+void set_between_open_and_scan(tl::function_ref<void(int attempt)> hook);
 
 } // namespace test_hooks
 
@@ -68,17 +69,17 @@ class import_console final : public runtime::history_console {
 public:
 	// `data_directory` is lesh's (`store::default_data_directory()`); nullopt
 	// makes every import the "no history" error.
-	explicit import_console(std::optional<std::string> data_directory)
+	explicit import_console(std::optional<tl::small_string> data_directory)
 		: _directory(std::move(data_directory)) {}
 	// The shell's own (#262): the directory is decided at each import, from
 	// `$LESH_HISTDIR` or the default, so it is the one the session's store
 	// opens in.
 	explicit import_console(const runtime::shell_state& state) : _state(&state) {}
 
-	import_result import_atuin(const std::string& path) override;
+	import_result import_atuin(std::string_view path) override;
 
 private:
-	std::optional<std::string> _directory;
+	std::optional<tl::small_string> _directory;
 	const runtime::shell_state* _state = nullptr;
 };
 

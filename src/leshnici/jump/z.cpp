@@ -6,7 +6,6 @@
 
 #include <cstdio>
 #include <span>
-#include <string>
 #include <string_view>
 
 #include <sys/stat.h>
@@ -97,7 +96,7 @@ runtime::builtin_result builtin_z(runtime::shell_state& state, char** argv) {
 		return failed();
 	}
 	if (list) {
-		std::string out;
+		tl::small_string out;
 		directories->list({words.data(), words.size()}, out);
 		std::fwrite(out.data(), 1, out.size(), stdout);
 		return {0};
@@ -106,7 +105,7 @@ runtime::builtin_result builtin_z(runtime::shell_state& state, char** argv) {
 	std::string_view here;
 	if (!state.lookup("PWD", here))
 		here = {};
-	std::string target;
+	tl::small_string target;
 	switch (directories->best({words.data(), words.size()}, here, target)) {
 	case runtime::directory_console::outcome::found:
 		return change_to(state, target);
@@ -139,7 +138,7 @@ runtime::builtin_result builtin_zi(runtime::shell_state& state, char** argv) {
 		runtime::report("zi: no directory store in this shell");
 		return failed();
 	}
-	std::string target;
+	tl::small_string target;
 	switch (directories->pick({words.data(), words.size()}, target)) {
 	case runtime::directory_console::pick_outcome::picked:
 		return change_to(state, target);

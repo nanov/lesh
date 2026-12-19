@@ -14,12 +14,12 @@
 // and this header is what that sentence means spelled as a dependency.
 
 #include "leshper/surface.h"
+#include "leshtl/constexpr_string.h"
 
 #include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <string_view>
 #include <type_traits>
 
@@ -171,7 +171,8 @@ struct decimal {
 //     absent because reset already said them;
 //   * undercurl is `4:3` and takes precedence over a plain underline, which is
 //     the one place the two attributes are not independent at the terminal.
-constexpr void emit_sgr(const style& pen, std::string& out) {
+template <class Out>
+constexpr void emit_sgr(const style& pen, Out& out) {
 	out.append("\x1b[");
 	if (pen == style{}) {
 		out.append("0m");
@@ -303,7 +304,7 @@ public:
 	void reserve(std::size_t bytes) { _bytes.reserve(bytes); }
 
 private:
-	std::string _bytes;
+	tl::constexpr_string _bytes;
 	std::uint64_t _wake = 0;
 };
 

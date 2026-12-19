@@ -14,6 +14,7 @@
 
 #include "temp_path.h"
 #include "working_directory.h"
+#include "leshtl_print.h"
 
 #include <gtest/gtest.h>
 
@@ -4980,25 +4981,25 @@ public:
 	std::string imported_from = "(none)";
 
 	outcome best(std::span<const std::string_view> words, std::string_view exclude,
-	             std::string& out) override {
+	             lesh::tl::small_string& out) override {
 		asked.assign(words.begin(), words.end());
 		excluded.assign(exclude);
-		out = target;
+		out.assign(target);
 		return answer;
 	}
-	void list(std::span<const std::string_view> words, std::string& out) override {
+	void list(std::span<const std::string_view> words, lesh::tl::small_string& out) override {
 		asked.assign(words.begin(), words.end());
 		out += "   4.0 /listed\n";
 	}
-	bool import_zoxide(std::string_view path, std::string& line) override {
+	bool import_zoxide(std::string_view path, lesh::tl::small_string& line) override {
 		imported_from.assign(path);
 		line = "zoxide: 1 directories from x: 1 new, 0 raised, 0 unchanged, 0 skipped";
 		return true;
 	}
 	pick_outcome picked = pick_outcome::picked;
-	pick_outcome pick(std::span<const std::string_view> words, std::string& out) override {
+	pick_outcome pick(std::span<const std::string_view> words, lesh::tl::small_string& out) override {
 		asked.assign(words.begin(), words.end());
-		out = target;
+		out.assign(target);
 		return picked;
 	}
 };

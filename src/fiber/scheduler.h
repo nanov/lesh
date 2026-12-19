@@ -92,12 +92,12 @@
 // that fact written down as a test.
 
 #include "fiber/stack.h"
+#include "leshtl/vector.h"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <vector>
 
 struct mco_coro;
 
@@ -411,7 +411,7 @@ private:
 	void unlink_ready(fiber& f) noexcept;
 
 	scheduler_options _options;
-	std::vector<std::unique_ptr<fiber>> _fibers;
+	tl::vector<std::unique_ptr<fiber>> _fibers;
 	// ARRIVAL ORDER, OLDEST FIRST (#211 §3.1). Holds every fiber that is `ready`
 	// or `running` and nothing else; see `fiber::_ready_next`.
 	fiber* _ready_head = nullptr;
@@ -424,7 +424,7 @@ private:
 	// its arrival among all wakes and not merely among its group's. Reserved to
 	// `fiber_count()` at every spawn, and deduplicated, so it holds at most one
 	// entry per fiber and `wake` can stay `noexcept` without allocating.
-	std::vector<fiber*> _pending_wakes;
+	tl::vector<fiber*> _pending_wakes;
 	fiber* _current = nullptr;
 	// WHAT ASan THINKS THIS THREAD'S STACK IS, read once before the first slice.
 	// The vendored library does not tell ASan the thread is back on its own stack

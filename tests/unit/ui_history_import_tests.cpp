@@ -18,6 +18,7 @@
 #include "syntax/parser.h"
 
 #include "temp_path.h"
+#include "leshtl_print.h"
 
 #include <gtest/gtest.h>
 
@@ -49,7 +50,7 @@ struct read_row {
 	bool missing_is_null = false;
 };
 
-std::vector<read_row> read_all(const std::string& path, std::string& error) {
+std::vector<read_row> read_all(const std::string& path, lesh::tl::small_string& error) {
 	sqlite::reader db;
 	std::vector<read_row> out;
 	if (!db.open(path, error))
@@ -96,7 +97,7 @@ std::vector<std::string> listing(const std::string& dir) {
 // ===========================================================================
 
 TEST(UiHistorySqlite, ReadsEveryRowOfACheckpointedDatabaseInRowidOrder) {
-	std::string error;
+	lesh::tl::small_string error;
 	const std::vector<read_row> rows = read_all(k_fixtures + "/main.db", error);
 	ASSERT_EQ(rows.size(), 301u) << error;
 	EXPECT_EQ(rows[0].command, "echo row 1");
@@ -113,7 +114,7 @@ TEST(UiHistorySqlite, ReadsEveryRowOfACheckpointedDatabaseInRowidOrder) {
 }
 
 TEST(UiHistorySqlite, TheWriteAheadLogIsLaidOverTheMainFile) {
-	std::string error;
+	lesh::tl::small_string error;
 	sqlite::reader db;
 	ASSERT_TRUE(db.open(k_fixtures + "/wal.db", error)) << error;
 	EXPECT_GT(db.wal_pages(), 0u);
@@ -131,7 +132,7 @@ TEST(UiHistorySqlite, ALogFrameThatFailsItsChecksumEndsTheLog) {
 	std::string log = bytes_of(k_fixtures + "/wal.db-wal");
 	log[32 + 24 + 100] ^= 0x5A;   // the first frame's page data
 	write_bytes(temp.file("h.db-wal"), log);
-	std::string error;
+	lesh::tl::small_string error;
 	const std::vector<read_row> rows = read_all(temp.file("h.db"), error);
 	ASSERT_EQ(rows.size(), 301u) << "every frame from the broken one on is not the database: "
 	                             << error;
@@ -145,7 +146,7 @@ TEST(UiHistorySqlite, ReadingWritesNothingBesideTheDatabase) {
 	write_bytes(temp.file("history.db"), bytes_of(k_fixtures + "/wal.db"));
 	write_bytes(temp.file("history.db-wal"), bytes_of(k_fixtures + "/wal.db-wal"));
 	const std::vector<std::string> before = listing(temp.dir());
-	std::string error;
+	lesh::tl::small_string error;
 	ASSERT_EQ(read_all(temp.file("history.db"), error).size(), 302u) << error;
 	EXPECT_EQ(listing(temp.dir()), before);
 	EXPECT_EQ(bytes_of(temp.file("history.db")), bytes_of(k_fixtures + "/wal.db"));
@@ -155,7 +156,7 @@ TEST(UiHistorySqlite, ReadingWritesNothingBesideTheDatabase) {
 TEST(UiHistorySqlite, WhatIsNotADatabaseOrATableIsAnError) {
 	const lesh::testing::temp_path temp;
 	write_bytes(temp.file("text.db"), std::string(4096, 'x'));
-	std::string error;
+	lesh::tl::small_string error;
 	sqlite::reader text;
 	EXPECT_FALSE(text.open(temp.file("text.db"), error));
 	EXPECT_EQ(error, "not an SQLite 3 database");
@@ -184,7 +185,7 @@ TEST(UiHistorySqlite, ADamagedFileIsAnErrorOrFewerRowsNeverACrash) {
 		const std::size_t at = round < 100 ? random() % 100 : random() % damaged.size();
 		damaged[at] = static_cast<char>(random());
 		write_bytes(temp.file("d.db"), damaged);
-		std::string error;
+		lesh::tl::small_string error;
 		const auto started = std::chrono::steady_clock::now();
 		const std::vector<read_row> rows = read_all(temp.file("d.db"), error);
 		EXPECT_LE(rows.size(), 302u);
@@ -343,7 +344,7 @@ std::string wal_over(const std::string& db, std::uint32_t number, std::uint32_t 
 // bound loose enough for the sanitized debug build, and four hundred times what
 // a 4 KiB file needs.
 std::string hostile(const std::string& path, std::size_t& rows) {
-	std::string error;
+	lesh::tl::small_string error;
 	const auto started = std::chrono::steady_clock::now();
 	rows = read_all(path, error).size();
 	EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds{1});
@@ -369,7 +370,7 @@ TEST(UiHistorySqlite, TheHonestDagFixtureIsWellFormedEnoughToReach) {
 	interior(db, 2, 3, 3, 0);
 	leaf(db, 3, "echo once");
 	write_bytes(temp.file("ok.db"), db);
-	std::string error;
+	lesh::tl::small_string error;
 	const std::vector<read_row> rows = read_all(temp.file("ok.db"), error);
 	ASSERT_EQ(rows.size(), 1u) << error;
 	EXPECT_EQ(rows[0].command, "echo once");
@@ -392,7 +393,7 @@ TEST(UiHistorySqlite, AWalCommitThatClaimsFourBillionPagesIsClampedToTheFiles) {
 	write_bytes(temp.file("w.db"), db);
 	write_bytes(temp.file("w.db-wal"), wal_over(db, 2, 0xFFFFFFFFu));
 	sqlite::reader probe;
-	std::string error;
+	lesh::tl::small_string error;
 	ASSERT_TRUE(probe.open(temp.file("w.db"), error)) << error;
 	ASSERT_EQ(probe.wal_pages(), 1u) << "the frame's checksums are what the reader computes";
 	std::size_t rows = 0;
@@ -495,7 +496,7 @@ TEST_F(UiHistoryImport, OneRecordPerCommandCarryingItsNewestRun) {
 	target.set_automatic_vacuum(false);
 	(void)target.open(_temp.dir());
 	import_report report;
-	std::string error;
+	lesh::tl::small_string error;
 	ASSERT_TRUE(import_atuin(target, k_fixtures + "/main.db", report, error)) << error;
 	EXPECT_EQ(report.rows, 301u);
 	EXPECT_EQ(report.imported, 121u) << "120 distinct `echo row N` and the long one";
@@ -516,7 +517,7 @@ TEST_F(UiHistoryImport, ASecondRunImportsNothing) {
 	target.set_automatic_vacuum(false);
 	(void)target.open(_temp.dir());
 	import_report report;
-	std::string error;
+	lesh::tl::small_string error;
 	ASSERT_TRUE(import_atuin(target, k_fixtures + "/main.db", report, error)) << error;
 	const std::string blob = bytes_of(_temp.file("history.data"));
 	ASSERT_TRUE(import_atuin(target, k_fixtures + "/main.db", report, error)) << error;
@@ -537,7 +538,7 @@ TEST_F(UiHistoryImport, TheLogsRowsAndDeletionsAreHonoured) {
 	target.set_automatic_vacuum(false);
 	(void)target.open(_temp.dir());
 	import_report report;
-	std::string error;
+	lesh::tl::small_string error;
 	ASSERT_TRUE(import_atuin(target, k_fixtures + "/wal.db", report, error)) << error;
 	EXPECT_EQ(report.imported, 122u);
 	EXPECT_EQ(report.skipped, 180u);
@@ -555,7 +556,7 @@ TEST_F(UiHistoryImport, ANewerRunInLeshIsKeptAndOwnCommandsStillComeFirst) {
 	(void)target.open(_temp.dir());
 	ASSERT_EQ(target.add("echo row 7", "/mine", false), add_status::added);
 	import_report report;
-	std::string error;
+	lesh::tl::small_string error;
 	ASSERT_TRUE(import_atuin(target, k_fixtures + "/main.db", report, error)) << error;
 	EXPECT_EQ(report.imported, 120u) << "lesh's own run of `echo row 7` is newer";
 	const found seven = look_up(target, "echo row 7");
@@ -588,7 +589,7 @@ TEST_F(UiHistoryImport, UnderTheCapTheGenuinelyOldestGoWhicheverHistoryTheyCameF
 
 	target.set_vacuum_cap(100);
 	import_report report;
-	std::string error;
+	lesh::tl::small_string error;
 	ASSERT_TRUE(import_atuin(target, k_fixtures + "/main.db", report, error)) << error;
 	EXPECT_EQ(report.imported, 97u) << "121 to import, 24 over a cap of 100 with lesh's 3";
 	EXPECT_EQ(report.skipped, 204u) << "the 180 skips and the 24 the cap took";
@@ -630,7 +631,7 @@ TEST_F(UiHistoryImport, ACheckpointThatTearsTheReadIsReadAgain) {
 		write_bytes(path, bytes);
 	};
 	std::vector<int> attempts;
-	test_hooks::set_between_open_and_scan([&](int attempt) {
+	const auto tear = [&](int attempt) {
 		attempts.push_back(attempt);
 		if (attempt == 0) {
 			std::string torn = pristine;
@@ -640,12 +641,13 @@ TEST_F(UiHistoryImport, ACheckpointThatTearsTheReadIsReadAgain) {
 		} else if (attempt == 1) {
 			in_place(db, pristine);
 		}
-	});
+	};
+	test_hooks::set_between_open_and_scan(tear);   // borrowed: `tear` outlives the import
 	store target;
 	target.set_automatic_vacuum(false);
 	(void)target.open(_temp.dir());
 	import_report report;
-	std::string error;
+	lesh::tl::small_string error;
 	const bool imported = import_atuin(target, db, report, error);
 	test_hooks::set_between_open_and_scan(nullptr);
 	ASSERT_TRUE(imported) << error;
@@ -659,7 +661,8 @@ TEST_F(UiHistoryImport, ACheckpointThatTearsTheReadIsReadAgain) {
 	std::fill(damaged.begin() + 100, damaged.end(), '\0');
 	write_bytes(db, damaged);
 	attempts.clear();
-	test_hooks::set_between_open_and_scan([&](int attempt) { attempts.push_back(attempt); });
+	const auto count = [&](int attempt) { attempts.push_back(attempt); };
+	test_hooks::set_between_open_and_scan(count);
 	EXPECT_FALSE(import_atuin(target, db, report, error));
 	test_hooks::set_between_open_and_scan(nullptr);
 	EXPECT_FALSE(error.empty());
@@ -673,7 +676,7 @@ TEST_F(UiHistoryImport, AFileThatIsNotADatabaseImportsNothing) {
 	(void)target.open(_temp.dir());
 	write_bytes(_temp.file("bogus.db"), "hello");
 	import_report report;
-	std::string error;
+	lesh::tl::small_string error;
 	EXPECT_FALSE(import_atuin(target, _temp.file("bogus.db"), report, error));
 	EXPECT_EQ(error, "not an SQLite 3 database");
 	EXPECT_FALSE(std::filesystem::exists(_temp.file("history.data")));

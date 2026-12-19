@@ -10,6 +10,7 @@
 
 #include "interactive_signal_guard.h"
 #include "temp_path.h"
+#include "leshtl_print.h"
 
 #include <gtest/gtest.h>
 
@@ -73,7 +74,7 @@ TEST(UiSessionSyntax, VaredsLayerAcceptsEverything) {
 TEST(UiSessionPrompt, TheDefaultsArePosixAndComeFromTheShell) {
 	const lesh::runtime::shell_state state;
 	const shell_prompt_source prompt{state};
-	std::string text;
+	lesh::tl::small_string text;
 	prompt.left(text);
 	EXPECT_EQ(text, "$ ");
 	prompt.continuation(text);
@@ -89,7 +90,7 @@ TEST(UiSessionPrompt, ThePromptIsLiteralBytesAndNothingIsExpanded) {
 	ASSERT_TRUE(state.set("PS1", "\\w \\u$ "));
 	ASSERT_TRUE(state.set("PS2", "$PWD> "));
 	const shell_prompt_source prompt{state};
-	std::string text;
+	lesh::tl::small_string text;
 	prompt.left(text);
 	EXPECT_EQ(text, "\\w \\u$ ");
 	prompt.continuation(text);
@@ -98,7 +99,7 @@ TEST(UiSessionPrompt, ThePromptIsLiteralBytesAndNothingIsExpanded) {
 
 TEST(UiSessionPrompt, AFixedSourceIsWhatVaredAndTheTestsPass) {
 	const fixed_prompt_source prompt{"name: ", "..."};
-	std::string text;
+	lesh::tl::small_string text;
 	prompt.left(text);
 	EXPECT_EQ(text, "name: ");
 	prompt.continuation(text);
@@ -401,7 +402,7 @@ TEST(UiSessionSignals, TheHubCallsTheHandlerItReplaced) {
 	// Nothing was SAVED for SIGUSR1 - this hub never installed - so nothing is
 	// chained, and the wakeup is still ours.
 	EXPECT_EQ(g_previous_ran, 0);
-	std::vector<int> pending;
+	lesh::tl::vector<int> pending;
 	EXPECT_EQ(hub.drain(pending), 1u);
 	ASSERT_EQ(pending.size(), 1u);
 	EXPECT_EQ(pending[0], SIGUSR1);

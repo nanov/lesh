@@ -340,7 +340,7 @@ protected:
 		std::ofstream{dir.file("config/lesh/init.lua")} << code;
 	}
 
-	std::string out;
+	lesh::tl::small_string out;
 	int check(std::string_view file = {}) {
 		out.clear();
 		return console.check(file, out);

@@ -37,12 +37,12 @@
 #include "ui/history_picker.h"
 #include "ui/history_search.h"
 #include "ui/shell_knowledge.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <cstdint>
 #include <memory>
-#include <string>
 #include <string_view>
-#include <vector>
 
 namespace lesh::ui {
 
@@ -113,7 +113,7 @@ public:
 	// closing question that names an accepted match leaves it for
 	// `take_directory_choice`, which is how the session learns what `zi` picked.
 	void set_visited(history::directory_store* store) noexcept { _visited = store; }
-	bool take_directory_choice(std::string& out) { return _directory_picker.take_choice(out); }
+	bool take_directory_choice(tl::small_string& out) { return _directory_picker.take_choice(out); }
 
 private:
 	bool answer_directories(const leshper::want_picker& what, leshper::picker_rows& answer);
@@ -131,7 +131,7 @@ private:
 	// The held walk and what it has yielded so far, index 0 = newest. The views
 	// point into the cursor's snapshot, so they die with it.
 	std::unique_ptr<history_cursor> _walk;
-	std::vector<std::string_view> _walked;
+	tl::vector<std::string_view> _walked;
 
 	history_picker _picker;
 

@@ -19,6 +19,7 @@
 #include "runtime/builtins.h"
 #include "runtime/shell_state.h"
 #include "temp_path.h"
+#include "leshtl_print.h"
 
 #include <gtest/gtest.h>
 
@@ -429,11 +430,11 @@ TEST(UiPromptModules, EnvReadsTheVariableItsTypeSlotNames) {
 TEST(UiPromptEngine, RegistersTheBuiltInsAndListsThemSorted) {
 	engine which;
 
-	std::vector<std::string> names;
+	lesh::tl::vector<lesh::tl::small_string> names;
 	which.module_names(names);
 	const std::vector<std::string> expected{"char", "duration", "env",    "jobs", "mode",
 	                                        "path",     "status", "time"};
-	EXPECT_EQ(names, expected);
+	EXPECT_EQ(lesh::tl::as_std(names), expected);
 
 	EXPECT_TRUE(which.module_exists("path"));
 	// SEVEN, AND `git` IS NOT ONE OF THEM (#163). It is leshnici's, and a bare
@@ -449,7 +450,7 @@ TEST(UiPromptEngine, PlacesSaysWhetherAModuleIsOnAnySurface) {
 	engine which;
 	EXPECT_FALSE(which.places(&prompt::kModuleTime)) << "the default prompt shows no clock";
 	EXPECT_TRUE(which.places(&prompt::kModulePath));
-	std::string error;
+	lesh::tl::small_string error;
 	ASSERT_TRUE(which.set_template(surface_id::continuation, "{status}[{time::24hs}]> ", error))
 		<< error;
 	EXPECT_TRUE(which.places(&prompt::kModuleTime));
@@ -946,7 +947,7 @@ TEST(UiPromptAbi, SetPlacementsSpellsExactlyWhatATemplateDoes) {
 	// AND THE SAME CONFIGURATION AS A STRING RENDERS THE SAME BYTES. Two
 	// spellings, one language - asserted rather than asserted-by-comment.
 	engine spelled;
-	std::string error;
+	lesh::tl::small_string error;
 	ASSERT_TRUE(spelled.set_template(surface_id::left, "{path:cyan:s}{status:red::[:]}> ", error))
 		<< error;
 	for (const prompt::state& against : {failed, quiet()}) {
@@ -1166,7 +1167,7 @@ TEST(UiPromptAbi, RegisterWithAValidatorRefusesAndNamesWhy) {
 
 	// AND THE WORDS TRAVEL THROUGH THE TEMPLATE, where there is a message
 	// channel - `lesh_prompt_set_placements` has none, by design (abi.h says why).
-	std::string error;
+	lesh::tl::small_string error;
 	EXPECT_FALSE(which.set_template(surface_id::left, "{checked::nope}", error));
 	EXPECT_EQ(error, "checked: must be 'ok' at byte 10");
 }
@@ -1181,7 +1182,7 @@ TEST(UiPromptAbi, ReRegisteringABuiltInsNameTakesEffectOnTheNextConfiguration) {
 	lesh_registry registry;
 	registry.host_prompt = &which;
 
-	std::string error;
+	lesh::tl::small_string error;
 	ASSERT_TRUE(which.set_template(surface_id::left, "{status}", error)) << error;
 	ASSERT_EQ(lesh_prompt_module_register(&registry, "status", &abi_module, &probe), LESH_OK);
 
@@ -1208,7 +1209,7 @@ TEST(UiPromptAbi, ReRegisteringAPlacedTemplateModuleSwapsItsGrammarToo) {
 	registry.host_prompt = &which;
 
 	ASSERT_EQ(lesh_prompt_module_register(&registry, "probe", &abi_module, &first), LESH_OK);
-	std::string error;
+	lesh::tl::small_string error;
 	ASSERT_TRUE(which.set_template(surface_id::left, "{probe::ok}", error)) << error;
 	which.render_full(quiet());
 
@@ -1394,7 +1395,7 @@ class test_prompt_console final : public lesh::runtime::prompt_console {
 public:
 	explicit test_prompt_console(engine& which) noexcept : _engine(&which) {}
 
-	void module_names(std::vector<std::string>& into) const override {
+	void module_names(lesh::tl::vector<lesh::tl::small_string>& into) const override {
 		_engine->module_names(into);
 	}
 
@@ -1411,13 +1412,13 @@ public:
 	// The same two bodies `ui/session.cpp`'s adapter has, now that there is a
 	// language to read a template in: one parse-and-swap, and the source string
 	// it remembered.
-	outcome set(surface which, std::string_view template_text, std::string& error_out) override {
+	outcome set(surface which, std::string_view template_text, lesh::tl::small_string& error_out) override {
 		return _engine->set_template(surface_of(which), template_text, error_out)
 			? outcome::ok
 			: outcome::bad_template;
 	}
 
-	void text(surface which, std::string& out) const override {
+	void text(surface which, lesh::tl::small_string& out) const override {
 		out.assign(_engine->template_text(surface_of(which)));
 	}
 
@@ -1458,7 +1459,7 @@ TEST(UiPromptWiring, TheConsoleVerbsReachTheEngineAndBothSurfaces) {
 	test_prompt_console console{which};
 	lesh::runtime::prompt_console& seam = console;
 
-	std::vector<std::string> names;
+	lesh::tl::vector<lesh::tl::small_string> names;
 	seam.module_names(names);
 	EXPECT_NE(std::find(names.begin(), names.end(), "git"), names.end());
 	EXPECT_NE(std::find(names.begin(), names.end(), "path"), names.end());
@@ -1466,7 +1467,7 @@ TEST(UiPromptWiring, TheConsoleVerbsReachTheEngineAndBothSurfaces) {
 	// The two surfaces are configured apart, and what this asserts is the
 	// translation between the runtime's `surface` and leshper's `surface_id`:
 	// bytes put on one must not appear on the other.
-	std::string error;
+	lesh::tl::small_string error;
 	EXPECT_EQ(seam.clear(console_surface::left), console_outcome::ok);
 	EXPECT_EQ(seam.clear(console_surface::continuation), console_outcome::ok);
 	EXPECT_EQ(seam.set(console_surface::left, "L", error), console_outcome::ok) << error;
@@ -1566,7 +1567,7 @@ TEST(UiPromptEngine, ConfiguredIsFalseUntilAVerbRunsAndIsNeverRegained) {
 		// take `$PS1` away and leave nothing in its place.
 		engine one;
 		lesh::leshnici::install_prompt_modules(one);
-		std::string error;
+		lesh::tl::small_string error;
 		EXPECT_FALSE(one.set_template(surface_id::left, "{gti}", error));
 		EXPECT_FALSE(one.configured());
 		EXPECT_TRUE(one.set_template(surface_id::left, "{git}", error));
@@ -1589,7 +1590,7 @@ TEST(UiPromptEngine, ConfiguredIsFalseUntilAVerbRunsAndIsNeverRegained) {
 // A template set on the left surface and rendered. The whole omission table is
 // checked through this.
 std::string set_and_render(engine& which, std::string_view text, const prompt::state& facts) {
-	std::string error;
+	lesh::tl::small_string error;
 	EXPECT_TRUE(which.set_template(surface_id::left, text, error)) << text << ": " << error;
 	which.render_full(facts);
 	return std::string{which.output(surface_id::left)};
@@ -1642,7 +1643,7 @@ TEST(UiPromptTemplate, TheStandaloneLiteralCarriesItsTextInTheAffixSlots) {
 	EXPECT_EQ(set_and_render(which, "{literal:::plain}", quiet()), "plain");
 	EXPECT_EQ(set_and_render(which, "plain", quiet()), "plain");
 
-	std::string error;
+	lesh::tl::small_string error;
 	// THE TYPE SLOT IS NOT WHERE THE TEXT GOES. Slot 3 is always the type and
 	// `literal` has none, so the spelling that looks like it ought to work is the
 	// refusal that matters most.
@@ -1696,7 +1697,7 @@ TEST(UiPromptTemplate, EveryRefusalIsOneSentenceWithTheByteItPointsAt) {
 	engine which;
 	// `{git::x}` below is a module's own refusal, and the module is leshnici's.
 	lesh::leshnici::install_prompt_modules(which);
-	std::string error;
+	lesh::tl::small_string error;
 
 	const auto refuses = [&](std::string_view text, std::string_view said) {
 		error.clear();
@@ -1733,14 +1734,14 @@ TEST(UiPromptTemplate, EveryRefusalIsOneSentenceWithTheByteItPointsAt) {
 	// AND WHAT IS NO LONGER A REFUSAL, which is the model change seen from the
 	// outside: `path` had no type slot at all and now owns five variants, so the
 	// spelling that used to be `path takes no argument` is a prompt.
-	std::string ok;
+	lesh::tl::small_string ok;
 	EXPECT_TRUE(which.set_template(surface_id::left, "{path::short}", ok)) << ok;
 	EXPECT_TRUE(which.set_template(surface_id::left, "{path:cyan:s}", ok)) << ok;
 }
 
 TEST(UiPromptTemplate, ARefusedTemplateLeavesEverythingExactlyAsItWas) {
 	engine which;
-	std::string error;
+	lesh::tl::small_string error;
 
 	ASSERT_TRUE(which.set_template(surface_id::left, "{path:cyan}> ", error));
 	which.render_full(loud());
@@ -1767,7 +1768,7 @@ TEST(UiPromptTemplate, TheDefaultTableAndItsTemplateAgree) {
 	engine table_side;
 	engine template_side;
 
-	std::string error;
+	lesh::tl::small_string error;
 	ASSERT_TRUE(template_side.set_template(surface_id::left, prompt::kDefaultLeftTemplate, error));
 	ASSERT_TRUE(template_side.set_template(surface_id::continuation,
 	                                       prompt::kDefaultContinuationTemplate, error));
@@ -1807,7 +1808,7 @@ TEST(UiPromptTemplate, TheDefaultAlsoAgreesWithItsOwnArrayForm) {
 	ASSERT_EQ(prompt::set_placements(&registry, LESH_PROMPT_CONTINUATION, continuation), LESH_OK);
 
 	engine template_side;
-	std::string error;
+	lesh::tl::small_string error;
 	ASSERT_TRUE(template_side.set_template(surface_id::left, prompt::kDefaultLeftTemplate, error));
 	ASSERT_TRUE(template_side.set_template(surface_id::continuation,
 	                                       prompt::kDefaultContinuationTemplate, error));
@@ -1842,7 +1843,7 @@ TEST(UiPromptTemplate, TheRememberedTextIsTheSourceOrNothingAtAll) {
 	which.clear(surface_id::left);
 	EXPECT_EQ(which.template_text(surface_id::left), "");
 
-	std::string error;
+	lesh::tl::small_string error;
 	ASSERT_TRUE(which.set_template(surface_id::left, "{path:cyan}$ ", error));
 	EXPECT_EQ(which.template_text(surface_id::left), "{path:cyan}$ ");
 
@@ -1868,7 +1869,7 @@ TEST(UiPromptTemplate, TheValidatorsBuiltInTableIsTheRegistrys) {
 	// #163: the table is the BUILT-INS, and an engine that has been handed the
 	// shipped extension set has more than the built-ins in it.
 	engine which;
-	std::vector<std::string> names;
+	lesh::tl::vector<lesh::tl::small_string> names;
 	which.module_names(names);
 
 	ASSERT_EQ(names.size(), std::size(prompt::kBuiltinModules));
@@ -1879,7 +1880,7 @@ TEST(UiPromptTemplate, TheValidatorsBuiltInTableIsTheRegistrys) {
 	// same no-drift question: the extension set is a list somebody maintains too,
 	// and this is where it is stated rather than assumed.
 	lesh::leshnici::install_prompt_modules(which);
-	std::vector<std::string> after;
+	lesh::tl::vector<lesh::tl::small_string> after;
 	which.module_names(after);
 
 	std::vector<std::string> added;
@@ -1908,7 +1909,7 @@ TEST(UiPromptTemplate, AModuleTheAbiRegisteredOwnsItsOwnArgument) {
 	// the name resolves to does.
 	test_module mine{"path", "p"};
 	mine.constant = true;
-	std::string error;
+	lesh::tl::small_string error;
 	EXPECT_FALSE(which.set_template(surface_id::left, "{path::medum}", error));
 	EXPECT_EQ(error, "path: unknown variant 'medum' at byte 7");
 	ASSERT_EQ(which.register_module("path", &mine), LESH_OK);

@@ -9,6 +9,7 @@
 #include "leshtl/name_table.h"
 #include "leshtl/ordered_name_table.h"
 #include "leshtl/small_string.h"
+#include "leshtl/constexpr_string.h"
 #include "leshtl/stable_bytes.h"
 #include "leshtl/string.h"
 #include "leshtl/vector.h"
@@ -831,6 +832,60 @@ TEST(LeshtlOrderedNameTable, ListsInNameOrderWhateverTheInsertOrder) {
 	EXPECT_EQ(at, model.size());
 }
 
+// --- Stage 6c's additions ----------------------------------------------------
+
+TEST(LeshtlVector, SizedRangeAndReverseFormsAgreeWithStdVector) {
+	const lesh::tl::vector<int> zeros(3);
+	EXPECT_EQ((std::vector<int>(zeros.begin(), zeros.end())), (std::vector<int>{0, 0, 0}));
+	const lesh::tl::vector<int> sevens(2, 7);
+	EXPECT_EQ((std::vector<int>(sevens.begin(), sevens.end())), (std::vector<int>{7, 7}));
+	const std::vector<std::string> source{"a", "bb", "ccc"};
+	lesh::tl::vector<std::string> copied(source.begin(), source.end());
+	ASSERT_EQ(copied.size(), 3u);
+	EXPECT_EQ(copied[2], "ccc");
+	copied.assign(source.begin() + 1, source.end());
+	EXPECT_EQ((std::vector<std::string>(copied.begin(), copied.end())),
+	          (std::vector<std::string>{"bb", "ccc"}));
+	lesh::tl::vector<int> v{1, 2, 3};
+	const int more[] = {8, 9};
+	v.insert(v.begin() + 1, std::begin(more), std::end(more));
+	EXPECT_EQ((std::vector<int>(v.begin(), v.end())), (std::vector<int>{1, 8, 9, 2, 3}));
+	v.insert(v.end(), std::begin(more), std::end(more));
+	v.insert(v.begin(), std::begin(more), std::begin(more));   // empty: nothing moves
+	EXPECT_EQ((std::vector<int>(v.begin(), v.end())), (std::vector<int>{1, 8, 9, 2, 3, 8, 9}));
+	EXPECT_EQ((std::vector<int>(v.rbegin(), v.rend())), (std::vector<int>{9, 8, 3, 2, 9, 8, 1}));
+}
+
+// The prompt's compile-time scanner runs on it, so the type is proved where it
+// is used: inside a constant expression, growing past its first block.
+constexpr bool constexpr_string_grows_in_a_constant_expression() {
+	lesh::tl::constexpr_string text;
+	for (int i = 0; i < 40; ++i)
+		text.push_back(static_cast<char>('a' + i % 26));
+	text.append(text.view().substr(0, 3));   // its own bytes, across growth
+	lesh::tl::constexpr_string copy{text};
+	copy.clear();
+	copy.append("xyz");
+	return text.size() == 43 && text.view().substr(40) == "abc" && copy == "xyz";
+}
+static_assert(constexpr_string_grows_in_a_constant_expression());
+
+TEST(LeshtlConstexprString, AtRunTimeItKeepsItsBlockAcrossClear) {
+	lesh::tl::constexpr_string text;
+	text.reserve(100);
+	const char* const block = text.data();
+	text.append(std::string(80, 'q'));
+	text.clear();
+	text.append("again");
+	EXPECT_EQ(text.data(), block);
+	EXPECT_EQ(text.view(), "again");
+	text.append(text.view());   // a source inside the string, no growth
+	EXPECT_EQ(text.view(), "againagain");
+	lesh::tl::constexpr_string moved{std::move(text)};
+	EXPECT_EQ(moved.data(), block);
+	EXPECT_TRUE(text.empty());   // NOLINT(bugprone-use-after-move): defined empty
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -867,119 +922,41 @@ constexpr std::string_view kMigrated[] = {
 	// Whole directories since #350 stage 6a: every file under them is clean.
 	"src/substrate/",
 	"src/syntax/",
-	// Clean on 2026-12-19, when stage 1 measured the tree file by file.
-	"src/fiber/minicoro.cpp",
-	"src/fiber/scheduler.cpp",
-	"src/fiber/slot.h",
-	"src/fiber/stack.cpp",
-	"src/fiber/stack.h",
-	// leshnici's builtins and prompt modules as whole directories since #350
-	// stage 6c-2; their files that were clean on 2026-12-19 were listed here.
+	// The fiber scheduler since #350 stage 6c; its five files that were already
+	// clean on 2026-12-19 were listed here one by one.
+	"src/fiber/",
+	// leshnici's builtins, prompt modules and jump as whole directories since
+	// #350 stage 6c; their files that were clean on 2026-12-19 were listed here.
 	"src/leshnici/coreutils/",
+	"src/leshnici/jump/",
 	"src/leshnici/prompt/",
-	"src/leshnici/jump/z.h",
+	// Clean on 2026-12-19, when stage 1 measured the tree file by file.
 	"src/leshnici/leshnici.h",
 	// The whole line editor since #350 stage 6b; its nine files that were already
 	// clean on 2026-12-19 were listed here one by one.
 	"src/leshper/",
-	// src/lua since #350 stage 6c-2: every file but locations.h and check.h,
-	// which keep a std::string each for ui/lua_check.cpp (stage 6c-1's), and
-	// embed_bytecode.cpp, a build-time tool on iostreams.
-	"src/lua/api.cpp",
-	"src/lua/api.h",
-	"src/lua/bindings.cpp",
-	"src/lua/bindings.h",
-	"src/lua/cache.cpp",
-	"src/lua/cache.h",
-	"src/lua/callbacks.cpp",
-	"src/lua/callbacks.h",
-	"src/lua/check.cpp",
-	"src/lua/jobs.cpp",
-	"src/lua/jobs.h",
-	"src/lua/key_bindings.cpp",
-	"src/lua/key_bindings.h",
-	"src/lua/lazy.cpp",
-	"src/lua/lazy.h",
-	"src/lua/locations.cpp",
-	"src/lua/prelude.h",
-	"src/lua/reactors.cpp",
-	"src/lua/reactors.h",
-	"src/lua/reload.cpp",
-	"src/lua/reload.h",
-	"src/lua/run.cpp",
-	"src/lua/run.h",
-	"src/lua/runtime.cpp",
-	"src/lua/runtime.h",
-	"src/lua/timers.cpp",
-	"src/lua/timers.h",
-	"src/runtime/abi.cpp",
-	"src/runtime/abi.h",
-	"src/runtime/arithmetic.cpp",
-	"src/runtime/arithmetic.h",
-	"src/runtime/builtin_print.cpp",
-	// Clean on 2026-12-19, #350 stage 4.
-	"src/runtime/command_hash.cpp",
-	"src/runtime/command_hash.h",
-	"src/runtime/cooperation.cpp",
-	"src/runtime/cooperation.h",
-	"src/runtime/diagnostic.h",
-	"src/runtime/escape.h",
-	"src/runtime/expander.cpp",
-	"src/runtime/expander.h",
-	"src/runtime/glob.cpp",
-	"src/runtime/glob.h",
-	"src/runtime/invocation.cpp",
-	"src/runtime/option_word.h",
-	"src/runtime/pattern.cpp",
-	"src/runtime/pattern.h",
-	"src/runtime/zsh_options.h",
-	// Clean on 2026-12-19, #350 stage 5: the history store and the files under it.
-	"src/ui/history/blob.cpp",
-	"src/ui/history/blob.h",
-	"src/ui/history/locking.cpp",
-	"src/ui/history/locking.h",
-	"src/ui/history/log.cpp",
-	"src/ui/history/log.h",
-	"src/ui/history/store.cpp",
-	"src/ui/history/store.h",
-	"src/ui/history/vacuum.h",
-	"src/ui/lua_host.cpp",
-	"src/ui/prompt/abi.h",
-	"src/ui/prompt/module_char.h",
-	"src/ui/prompt/module_duration.h",
-	"src/ui/prompt/module_env.h",
-	"src/ui/prompt/module_jobs.h",
-	"src/ui/prompt/module_mode.h",
-	"src/ui/prompt/module_path.h",
-	"src/ui/prompt/module_status.h",
-	"src/ui/prompt/module_time.h",
-	"src/ui/prompt/modules.h",
-	"src/ui/reactor_call.cpp",
-	// #350 stage 6b: the snapshot's buffer is leshper's string, moved into a
-	// request token and back.
-	"src/ui/reactor_call.h",
-	"src/ui/reactors.cpp",
-	"src/ui/reactors.h",
-	"src/ui/shell_side.h",
-	"src/ui/tty.cpp",
-	"src/ui/tty.h",
-	// Clean on 2026-12-19, #350 stage 6a: the lower layers.
-	"src/runtime/builtin_printf.cpp",
-	"src/runtime/builtin_typeset.cpp",
-	"src/runtime/executor.cpp",
-	"src/runtime/executor.h",
-	"src/runtime/output_sink.h",
-	"src/runtime/shell_state.cpp",
-	"src/runtime/shell_state.h",
-	"src/runtime/signals.cpp",
-	"src/runtime/signals.h",
+	// src/lua since #350 stage 6c: every file but embed_bytecode.cpp, which is
+	// exempt below.
+	"src/lua/",
+	// Whole directories since #350 stage 6c: the UI host (its history, prompt
+	// and console implementations) and the runtime, builtins.{h,cpp}' console
+	// interfaces included. The one generated file under src/ui/ is exempt below.
+	"src/runtime/",
+	"src/ui/",
+	// Clean on 2026-12-19, #350 stage 6a.
 	"src/main.cpp",
-	"src/runtime/builtins_utility.cpp",
-	"src/runtime/conditional.cpp",
-	"src/runtime/history_store.cpp",
-	"src/runtime/history_store.h",
-	"src/runtime/invocation.h",
-	"src/runtime/regex_cache.h",
+};
+
+// Files under a migrated directory that are not the shell's own code.
+constexpr std::string_view kExempt[] = {
+	// `flatc`'s output for history.fbs, which
+	// UiHistoryBlobSchema.GeneratedHeaderIsCurrent diffs against a fresh `flatc`
+	// run, so it is not edited by hand. Its `std::vector` is in the `...Direct`
+	// builders, which nothing in src/ calls.
+	"src/ui/history/history_generated.h",
+	// A build-time tool that turns Lua into bytecode, on iostreams; it is not
+	// linked into lesh.
+	"src/lua/embed_bytecode.cpp",
 };
 
 // The one file that may call the C library's allocator by name.
@@ -1098,6 +1075,9 @@ std::string_view raw_allocator_call(std::string_view code) {
 }
 
 bool migrated(std::string_view relative) {
+	for (const std::string_view path : kExempt)
+		if (relative == path)
+			return false;
 	for (const std::string_view path : kMigrated) {
 		if (path.ends_with('/') ? relative.starts_with(path) : relative == path)
 			return true;

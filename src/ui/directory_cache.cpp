@@ -1,4 +1,6 @@
 #include "ui/directory_cache.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -69,8 +71,8 @@ void directory_listing::clear() noexcept {
 }
 
 void directory_listing::release() noexcept {
-	std::string{}.swap(_names);
-	std::vector<row>{}.swap(_rows);
+	tl::small_string{}.swap(_names);
+	tl::vector<row>{}.swap(_rows);
 	_loaded = false;
 }
 

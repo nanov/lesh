@@ -44,13 +44,13 @@
 #include "leshper/event.h"
 #include "leshper/state.h"
 #include "ui/history_search.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <string>
 #include <string_view>
-#include <vector>
 
 namespace lesh::ui {
 
@@ -102,8 +102,8 @@ private:
 
 	// One query the user passed through, and what it matched.
 	struct level {
-		std::string query;
-		std::vector<std::uint32_t> matches;
+		tl::small_string query;
+		tl::vector<std::uint32_t> matches;
 		// The empty query's level: every entry of the filter's base, which is
 		// not materialised - `base_at` answers it.
 		bool whole_base = false;
@@ -115,8 +115,8 @@ private:
 	void parse(std::string_view query);
 	[[nodiscard]] bool entry_matches(std::uint32_t index, std::size_t from_word = 0,
 	                                 std::size_t known = SIZE_MAX);
-	void scan_range(std::uint32_t from, std::uint32_t to, std::vector<std::uint32_t>& into);
-	void narrow(const level& from, std::size_t from_word, std::vector<std::uint32_t>& into);
+	void scan_range(std::uint32_t from, std::uint32_t to, tl::vector<std::uint32_t>& into);
+	void narrow(const level& from, std::size_t from_word, tl::vector<std::uint32_t>& into);
 	[[nodiscard]] const level& level_for(std::string_view query);
 	void reset_levels(std::uint32_t which);
 
@@ -125,25 +125,25 @@ private:
 	[[nodiscard]] std::size_t level_size(const level& one) const noexcept;
 	[[nodiscard]] std::uint32_t level_at(const level& one, std::size_t at) const noexcept;
 
-	void spans_of(const entry& one, std::vector<leshper::picker_span>& into) const;
+	void spans_of(const entry& one, tl::vector<leshper::picker_span>& into) const;
 
 	std::unique_ptr<history_cursor> _cursor;
-	std::string _arena;
-	std::vector<entry> _entries;
+	tl::small_string _arena;
+	tl::vector<entry> _entries;
 	std::size_t _own_prefix = 0;
-	std::vector<std::uint32_t> _here;
+	tl::vector<std::uint32_t> _here;
 
 	std::uint32_t _filter = global;
-	std::vector<level> _levels;
+	tl::vector<level> _levels;
 	std::size_t _depth = 0;   // levels in use; the rest are idle capacity
 
-	std::string _query_lowered;
-	std::vector<word> _words;
+	tl::small_string _query_lowered;
+	tl::vector<word> _words;
 	std::size_t _anchor = 0;  // the word the arena scan looks for
 
-	std::vector<leshper::picker_span> _spans;
-	std::vector<leshper::picker_row_view> _rows;
-	std::vector<std::size_t> _row_spans;   // where each row's spans start
+	tl::vector<leshper::picker_span> _spans;
+	tl::vector<leshper::picker_row_view> _rows;
+	tl::vector<std::size_t> _row_spans;   // where each row's spans start
 
 	std::size_t _checked = 0;
 	std::size_t _scans = 0;

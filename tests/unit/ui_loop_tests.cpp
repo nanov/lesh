@@ -13,6 +13,7 @@
 #include "interactive_signal_guard.h"
 #include "temp_path.h"
 #include "ui_fakes.h"
+#include "leshtl_print.h"
 
 #include <gtest/gtest.h>
 
@@ -262,7 +263,7 @@ TEST(UiLoopSignals, ResizesAreCountedRatherThanQueued) {
 	hub.deliver(SIGWINCH);
 	EXPECT_EQ(hub.resize_count(), 3u);
 
-	std::vector<int> pending;
+	lesh::tl::vector<int> pending;
 	EXPECT_EQ(hub.drain(pending), 0u) << "SIGWINCH is the counter, never a queued number";
 	EXPECT_TRUE(pending.empty());
 }
@@ -273,7 +274,7 @@ TEST(UiLoopSignals, DrainConsumesTheByteAndThePendingSet) {
 	hub.deliver(SIGINT);
 	hub.deliver(SIGCHLD);
 
-	std::vector<int> pending;
+	lesh::tl::vector<int> pending;
 	EXPECT_EQ(hub.drain(pending), 2u) << "the pending set is a set, not a count";
 	EXPECT_EQ(pending.size(), 2u);
 

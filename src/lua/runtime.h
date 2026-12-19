@@ -96,19 +96,7 @@ public:
 	// now - with `error` saying why (`init.lua:12: ...` for a raise). `report`
 	// prints that error as the startup load would; `lesh.reload` returns it
 	// instead.
-	//
-	// `error` is any string with `assign(const char*, size_t)`: the reason is
-	// built in a `tl::small_string` and copied out, so a caller that still
-	// holds a `std::string` (`ui/lua_check.cpp`, stage 6c-1's) compiles as it
-	// did.
-	template <typename Text>
-	int reload(Text& error, bool report) {
-		tl::small_string why;
-		const int status = reload_into(why, report);
-		error.assign(why.data(), why.size());
-		return status;
-	}
-	int reload_into(tl::small_string& error, bool report);
+	int reload(tl::small_string& error, bool report);
 
 	// The config load that last ran to completion: 1 after init.lua at
 	// startup, one more per successful reload, 0 before any.

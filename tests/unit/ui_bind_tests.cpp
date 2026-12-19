@@ -26,6 +26,7 @@
 #include "leshtl/arena.h"
 
 #include "temp_path.h"
+#include "leshtl_print.h"
 
 #include <gtest/gtest.h>
 
@@ -452,7 +453,7 @@ TEST_F(UiEditorVariables, ReadsAreTheLineAndTheCursorCountsCharacters) {
 	EXPECT_EQ(value_of("l"), "h\xC3\xA9llo w\xC3\xB6");
 	EXPECT_EQ(value_of("r"), "rld");
 	EXPECT_EQ(value_of("c"), "8");   // zsh: CURSOR=8, not 10
-	std::string text;
+	lesh::tl::small_string text;
 	std::size_t cursor = 0;
 	EXPECT_FALSE(console.end(text, cursor)) << "nothing was written";
 }
@@ -466,7 +467,7 @@ TEST_F(UiEditorVariables, LbufferMovesTheCursorToItsEndAndRbufferLeavesIt) {
 	EXPECT_EQ(value_of("b2"), "XY__");       // zsh
 	EXPECT_EQ(value_of("c2"), "2");          // zsh
 
-	std::string text;
+	lesh::tl::small_string text;
 	std::size_t cursor = 0;
 	ASSERT_TRUE(console.end(text, cursor));
 	EXPECT_EQ(text, "XY__");
@@ -494,7 +495,7 @@ TEST_F(UiEditorVariables, CursorClampsAndCountsCharactersOnAWideLine) {
 	ASSERT_EQ(run("CURSOR=$((CURSOR + 1)); up=$CURSOR"), 0);
 	EXPECT_EQ(value_of("up"), "1");
 
-	std::string text;
+	lesh::tl::small_string text;
 	std::size_t cursor = 0;
 	ASSERT_TRUE(console.end(text, cursor));
 	EXPECT_EQ(cursor, 2u) << "a byte offset: `é` is two bytes";
@@ -539,7 +540,7 @@ TEST_F(UiEditorVariables, ACursorInsideAClusterSnapsBackToItsStart) {
 TEST_F(UiEditorVariables, TheLastWriteWinsAndOnlyTheResultLeaves) {
 	console.begin("start", 5);
 	ASSERT_EQ(run("BUFFER=one; BUFFER=two; LBUFFER=x; RBUFFER=yz; CURSOR=0"), 0);
-	std::string text;
+	lesh::tl::small_string text;
 	std::size_t cursor = 99;
 	ASSERT_TRUE(console.end(text, cursor));
 	// BUFFER=two keeps the cursor at 3 (clamped from 5); LBUFFER=x replaces
@@ -576,7 +577,7 @@ TEST_F(UiEditorVariables, AWriteInASubshellDiesWithIt) {
 	console.begin("abc", 3);
 	ASSERT_EQ(run("(LBUFFER=zz); seen=$(printf %s \"$BUFFER\")"), 0);
 	EXPECT_EQ(value_of("seen"), "abc");
-	std::string text;
+	lesh::tl::small_string text;
 	std::size_t cursor = 0;
 	EXPECT_FALSE(console.end(text, cursor));
 }
@@ -593,9 +594,9 @@ TEST_F(UiEditorVariables, AWriteInASubshellDiesWithIt) {
 namespace {
 
 std::vector<std::string> taken(lesh::ui::buffer_console& console) {
-	std::vector<std::string> out;
+	lesh::tl::vector<lesh::tl::small_string> out;
 	console.take_actions(out);
-	return out;
+	return lesh::tl::as_std(out);
 }
 
 } // namespace
@@ -606,7 +607,7 @@ TEST_F(UiEditorVariables, AcceptLineQueuesTheRegistrysActionOnce) {
 	// the buffer it accepts is the function's final one - neither is the
 	// builtin's business beyond queueing the name once.
 	ASSERT_EQ(run("leshper accept-line; LBUFFER=x; leshper accept-line; LBUFFER=y"), 0);
-	std::string text;
+	lesh::tl::small_string text;
 	std::size_t cursor = 0;
 	ASSERT_TRUE(console.end(text, cursor));
 	EXPECT_EQ(text, "y");
@@ -619,7 +620,7 @@ TEST_F(UiEditorVariables, ResetPromptIsAcceptedAndQueuesNothing) {
 	// so there is nothing left for the verb to ask for.
 	console.begin("abc", 3);
 	ASSERT_EQ(run("leshper reset-prompt"), 0);
-	std::string text;
+	lesh::tl::small_string text;
 	std::size_t cursor = 0;
 	EXPECT_FALSE(console.end(text, cursor));
 	EXPECT_TRUE(taken(console).empty());
@@ -628,7 +629,7 @@ TEST_F(UiEditorVariables, ResetPromptIsAcceptedAndQueuesNothing) {
 TEST_F(UiEditorVariables, ANewFunctionStartsWithAnEmptyQueue) {
 	console.begin("abc", 3);
 	ASSERT_EQ(run("leshper accept-line"), 0);
-	std::string text;
+	lesh::tl::small_string text;
 	std::size_t cursor = 0;
 	(void)console.end(text, cursor);
 	// Nobody took it: the next function must not inherit an accept.
@@ -662,7 +663,7 @@ TEST_F(UiEditorVariables, LeshperRefusesAWrongCommandLineWithAUsageStatus) {
 	// The underscore spelling is the registry's, not a verb: v1 is exactly two.
 	(void)run_for_stderr("leshper accept_line", status);
 	EXPECT_EQ(status, 2);
-	std::string text;
+	lesh::tl::small_string text;
 	std::size_t cursor = 0;
 	(void)console.end(text, cursor);
 	EXPECT_TRUE(taken(console).empty()) << "nothing wrong was queued";

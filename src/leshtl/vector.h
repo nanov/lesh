@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstring>
 #include <initializer_list>
+#include <iterator>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -43,6 +44,19 @@ public:
 	using const_reference = const T&;
 
 	vector() noexcept = default;
+
+	// `count` value-initialised elements, or `count` copies of `value` (#350
+	// stage 6c: what `std::vector`'s two sized constructors did for the UI).
+	explicit vector(size_type count) { resize(count); }
+	vector(size_type count, const T& value) { assign(count, value); }
+
+	// A copy of [first, last), from any input range of T-convertible values.
+	template <typename It>
+		requires(!std::is_integral_v<It>)
+	vector(It first, It last) {
+		for (; first != last; ++first)
+			emplace_back(*first);
+	}
 
 	vector(std::initializer_list<T> items) {
 		reserve(items.size());
@@ -219,6 +233,43 @@ public:
 		return _data + index;
 	}
 
+	// Replaces the contents with a copy of [first, last), which must not be this
+	// vector's own elements (#350 stage 6c).
+	template <typename It>
+		requires(!std::is_integral_v<It>)
+	void assign(It first, It last) {
+		clear();
+		for (; first != last; ++first)
+			emplace_back(*first);
+	}
+
+	// Inserts a copy of [first, last) before `at`. The range must not be this
+	// vector's own elements (#350 stage 6c).
+	template <typename It>
+		requires(!std::is_integral_v<It>)
+	iterator insert(const_iterator at, It first, It last) {
+		const size_type index = static_cast<size_type>(at - _data);
+		const size_type old_size = _size;
+		for (; first != last; ++first)
+			emplace_back(*first);
+		rotate_tail(index, old_size);
+		return _data + index;
+	}
+
+	// Back to front, for the callers that walked a `std::vector` newest first.
+	[[nodiscard]] std::reverse_iterator<iterator> rbegin() noexcept {
+		return std::reverse_iterator<iterator>{end()};
+	}
+	[[nodiscard]] std::reverse_iterator<iterator> rend() noexcept {
+		return std::reverse_iterator<iterator>{begin()};
+	}
+	[[nodiscard]] std::reverse_iterator<const_iterator> rbegin() const noexcept {
+		return std::reverse_iterator<const_iterator>{end()};
+	}
+	[[nodiscard]] std::reverse_iterator<const_iterator> rend() const noexcept {
+		return std::reverse_iterator<const_iterator>{begin()};
+	}
+
 	void swap(vector& other) noexcept {
 		std::swap(_data, other._data);
 		std::swap(_size, other._size);
@@ -235,6 +286,23 @@ public:
 	}
 
 private:
+	// Brings [middle, _size) down in front of [index, middle): what an `insert`
+	// appended lands at `index`, and what was there follows it.
+	void rotate_tail(size_type index, size_type middle) {
+		if (index == middle || middle == _size)
+			return;
+		// Three reversals: no extra storage, every element moved by swap.
+		reverse_range(_data + index, _data + middle);
+		reverse_range(_data + middle, _data + _size);
+		reverse_range(_data + index, _data + _size);
+	}
+	static void reverse_range(T* first, T* last) noexcept {
+		while (first != last && first != --last) {
+			std::swap(*first, *last);
+			++first;
+		}
+	}
+
 	void grow(size_type needed) {
 		size_type next = _capacity == 0 ? 8 : _capacity * 2;
 		if (next < needed)

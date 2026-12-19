@@ -3,6 +3,9 @@
 #include "ui/history/locking.h"
 #include "ui/history/log.h"
 #include "substrate/numeric.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
+#include "leshtl/decimal.h"
 
 #include <algorithm>
 #include <bit>
@@ -47,7 +50,7 @@ constexpr std::size_t k_compaction_floor = 4096;
 	return hash;
 }
 
-void put_u64(std::vector<std::byte>& out, std::uint64_t value) {
+void put_u64(tl::vector<std::byte>& out, std::uint64_t value) {
 	for (int shift = 0; shift < 64; shift += 8)
 		out.push_back(static_cast<std::byte>((value >> shift) & 0xFFu));
 }
@@ -68,7 +71,7 @@ void put_u64(std::vector<std::byte>& out, std::uint64_t value) {
 	       && path.find_first_of("\n\r") == std::string_view::npos;
 }
 
-[[nodiscard]] bool is_directory(const std::string& path) noexcept {
+[[nodiscard]] bool is_directory(const tl::small_string& path) noexcept {
 	// zoxide's `fs::metadata(..).is_dir()`: follows symlinks.
 	struct ::stat st{};
 	return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
@@ -85,12 +88,12 @@ void put_u64(std::vector<std::byte>& out, std::uint64_t value) {
 	return written == static_cast<::ssize_t>(bytes.size());
 }
 
-[[nodiscard]] bool make_directory(const std::string& path) {
+[[nodiscard]] bool make_directory(const tl::small_string& path) {
 	// `mkdir -p`, 0700 for the last component as the history's `open` does.
 	for (std::size_t at = 1; at <= path.size(); ++at) {
 		if (at != path.size() && path[at] != '/')
 			continue;
-		const std::string prefix = path.substr(0, at);
+		const tl::small_string prefix = path.substr(0, at);
 		if (::mkdir(prefix.c_str(), at == path.size() ? 0700 : 0755) != 0 && errno != EEXIST)
 			return false;
 	}
@@ -129,18 +132,18 @@ namespace {
 
 } // namespace
 
-bool matches_keywords(std::string_view path, std::span<const std::string> words) noexcept {
+bool matches_keywords(std::string_view path, std::span<const tl::small_string> words) noexcept {
 	return matches_keywords(path, words, std::span<std::size_t>{});
 }
 
-bool matches_keywords(std::string_view path, std::span<const std::string> words,
+bool matches_keywords(std::string_view path, std::span<const tl::small_string> words,
                       std::span<std::size_t> starts) noexcept {
 	const bool record = starts.size() >= words.size();
 	if (words.empty())
 		return true;
 	// The LAST word first, and its LAST occurrence: nothing after it may be a
 	// separator, which is "it matches within the last component".
-	const std::string& last = words.back();
+	const tl::small_string& last = words.back();
 	const std::size_t at = last_occurrence(path, last);
 	if (at == std::string_view::npos)
 		return false;
@@ -162,7 +165,7 @@ bool matches_keywords(std::string_view path, std::span<const std::string> words,
 	return true;
 }
 
-void fold_case(std::string_view in, std::string& out) {
+void fold_case(std::string_view in, tl::small_string& out) {
 	out.assign(in);
 	for (char& c : out)
 		if (c >= 'A' && c <= 'Z')
@@ -352,7 +355,7 @@ void directory_store::encode_visit(std::string_view path, std::uint64_t now) {
 	_payload.push_back(static_cast<std::byte>(frame_kind::visit));
 	put_u64(_payload, now);
 	const auto* bytes = reinterpret_cast<const std::byte*>(path.data());
-	_payload.insert(_payload.end(), bytes, bytes + path.size());
+	_payload.append(bytes, path.size());
 }
 
 void directory_store::encode_import(std::string_view path, double rank,
@@ -362,7 +365,7 @@ void directory_store::encode_import(std::string_view path, double rank,
 	put_u64(_payload, last_accessed);
 	put_u64(_payload, std::bit_cast<std::uint64_t>(rank));
 	const auto* bytes = reinterpret_cast<const std::byte*>(path.data());
-	_payload.insert(_payload.end(), bytes, bytes + path.size());
+	_payload.append(bytes, path.size());
 }
 
 void directory_store::encode_remove(std::string_view path) {
@@ -370,10 +373,10 @@ void directory_store::encode_remove(std::string_view path) {
 	_payload.push_back(static_cast<std::byte>(frame_kind::remove));
 	put_u64(_payload, 0);
 	const auto* bytes = reinterpret_cast<const std::byte*>(path.data());
-	_payload.insert(_payload.end(), bytes, bytes + path.size());
+	_payload.append(bytes, path.size());
 }
 
-directory_open_report directory_store::open(const std::string& directory) {
+directory_open_report directory_store::open(const tl::small_string& directory) {
 	directory_open_report out;
 	if (_fd >= 0) {
 		::close(_fd);
@@ -530,7 +533,7 @@ void directory_store::compact_locked() {
 	// THE TABLE AS IMPORT FRAMES, in table order: a fold of the new file from
 	// empty inserts them in this order with these ranks, so every sibling that
 	// re-reads it holds exactly this table - including the order aging walks.
-	std::vector<std::byte> out;
+	tl::vector<std::byte> out;
 	out.reserve(_entries.size() * 80);
 	for (const entry_t& one : _entries) {
 		encode_import(one.path, one.rank, one.last_accessed);
@@ -541,8 +544,9 @@ void directory_store::compact_locked() {
 	// into it - but dropping them would have an older binary erase a newer
 	// one's history. Their place relative to the table is lost, which nothing
 	// can avoid: the table they were interleaved with is now one frame each.
-	out.insert(out.end(), _foreign.begin(), _foreign.end());
-	const std::string temp = _log_path + ".compact." + std::to_string(::getpid());
+	out.append(_foreign.data(), _foreign.size());
+	tl::small_string temp = _log_path + ".compact.";
+	temp.append(tl::decimal{::getpid()});
 	const int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 	if (fd < 0)
 		return;
@@ -629,7 +633,7 @@ void directory_store::visit(std::string_view path, std::uint64_t now, std::strin
 }
 
 void directory_store::query(const directory_query& question,
-                            const std::function<bool(std::string_view, double)>& fn) {
+                            tl::function_ref<bool(std::string_view, double)> fn) {
 	refresh();
 	_words.resize(question.words.size());
 	for (std::size_t i = 0; i < question.words.size(); ++i)
@@ -674,7 +678,7 @@ void directory_store::query(const directory_query& question,
 	if (_drops.empty())
 		return;
 	_framed.clear();
-	for (const std::string& gone : _drops) {
+	for (const tl::small_string& gone : _drops) {
 		encode_remove(gone);
 		encode_frame(_framed, _payload, k_directory_log_version);
 	}
@@ -682,7 +686,7 @@ void directory_store::query(const directory_query& question,
 }
 
 jump_outcome directory_store::best(const directory_query& question, std::string_view exclude,
-                                   std::string& out) {
+                                   tl::small_string& out) {
 	// zoxide's `query_first`: nothing at all is "no match found"; only the
 	// current directory is "you are already in the only match".
 	bool any = false;
@@ -754,12 +758,12 @@ namespace {
 
 } // namespace
 
-void parse_zoxide_text(std::string_view text, std::vector<imported_directory>& out,
+void parse_zoxide_text(std::string_view text, tl::vector<imported_directory>& out,
                        std::size_t& bad) {
 	constexpr std::string_view bom = "\xEF\xBB\xBF";
 	if (text.starts_with(bom))
 		text.remove_prefix(bom.size());
-	std::string number;
+	tl::small_string number;
 	while (!text.empty()) {
 		const std::size_t end = text.find('\n');
 		std::string_view line = text.substr(0, end);
@@ -801,7 +805,7 @@ void parse_zoxide_text(std::string_view text, std::vector<imported_directory>& o
 	}
 }
 
-bool parse_zoxide_binary(std::span<const std::byte> bytes, std::vector<imported_directory>& out) {
+bool parse_zoxide_binary(std::span<const std::byte> bytes, tl::vector<imported_directory>& out) {
 	std::size_t at = 0;
 	const auto take = [&](std::size_t n, std::uint64_t& value) {
 		if (bytes.size() - at < n)
@@ -843,26 +847,26 @@ bool parse_zoxide_binary(std::span<const std::byte> bytes, std::vector<imported_
 	return true;
 }
 
-std::vector<std::string> zoxide_database_candidates(std::string_view zo_data_dir,
+tl::vector<tl::small_string> zoxide_database_candidates(std::string_view zo_data_dir,
                                                     std::string_view xdg_data_home,
                                                     std::string_view home) {
-	std::vector<std::string> out;
-	const auto both = [&](const std::string& dir) {
+	tl::vector<tl::small_string> out;
+	const auto both = [&](const tl::small_string& dir) {
 		out.push_back(dir + "/db.txt");
 		out.push_back(dir + "/db.zo");
 	};
 	// `_ZO_DATA_DIR` replaces every default, the legacy one included.
 	if (!zo_data_dir.empty()) {
-		both(std::string{zo_data_dir});
+		both(tl::small_string{zo_data_dir});
 		return out;
 	}
 	if (!xdg_data_home.empty() && xdg_data_home.front() == '/')
-		both(std::string{xdg_data_home} + "/zoxide");
+		both(tl::small_string{xdg_data_home} + "/zoxide");
 	else if (!home.empty())
-		both(std::string{home} + "/.local/share/zoxide");
+		both(tl::small_string{home} + "/.local/share/zoxide");
 #if defined(__APPLE__)
 	if (!home.empty())
-		out.push_back(std::string{home} + "/Library/Application Support/zoxide/db.zo");
+		out.push_back(tl::small_string{home} + "/Library/Application Support/zoxide/db.zo");
 #endif
 	return out;
 }

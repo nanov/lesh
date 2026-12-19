@@ -9,6 +9,9 @@
 #include "substrate/file_palette.h"
 #include "substrate/fork_guard.h"
 #include "substrate/log.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
+#include "leshtl/decimal.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -90,7 +93,7 @@ void fish_style_handler(int signo) {
 //
 // APPENDS INTO `out` AFTER CLEARING IT, so the caller's string keeps its
 // capacity. It is called once per interned id, ever.
-void derive_color_variable(std::string_view name, std::string& out) {
+void derive_color_variable(std::string_view name, tl::small_string& out) {
 	constexpr std::string_view kPrefix = "LESH_COLOR_";
 	out.clear();
 	out.reserve(kPrefix.size() + name.size());
@@ -327,7 +330,7 @@ struct reactor_lane {
 	fiber::slot<std::uint32_t> inbox;
 	// OWNED, because the fiber's name must outlive the scheduler and the registry
 	// key this was copied from is only guaranteed to outlive the dispatch table.
-	std::string name;
+	tl::small_string name;
 	lesh_reactor_fn fn = nullptr;
 	void* userdata = nullptr;
 	// The reactor's registration order, which ranks its overlay (#270).
@@ -435,7 +438,7 @@ unsigned signal_hub::resize_count() const noexcept {
 	return static_cast<unsigned>(_resizes);
 }
 
-std::size_t signal_hub::drain(std::vector<int>& out) noexcept {
+std::size_t signal_hub::drain(tl::vector<int>& out) noexcept {
 	// The byte first, then the flags: the opposite order loses a signal that
 	// lands between the two reads, because its byte would be consumed by the
 	// read that preceded its flag being set. fish's `iothread_service_main`
@@ -1168,7 +1171,7 @@ turn_result event_loop::turn(int timeout_ms) {
 	// A NESTED PICK'S TURN WALKS ITS OWN VECTOR (#251). It runs from inside
 	// the outer walk - the line that ran `zi` was accepted by an event of it -
 	// and swapping `_carried_events` here would free what that walk is reading.
-	std::vector<leshper::event>& carried = _walk_depth == 0 ? _carried_events : _nested_events;
+	tl::vector<leshper::event>& carried = _walk_depth == 0 ? _carried_events : _nested_events;
 	LESH_ASSERT(_walk_depth < 2 && "a pick nested inside a pick");
 	// BY INDEX, AND THE SIZE RE-READ EVERY STEP: a pick or a bound function
 	// handled by the outer walk takes the events after it away (`take_walk_tail`),
@@ -1295,7 +1298,7 @@ void event_loop::note_terminal_reports(unsigned reports) noexcept {
 		_terminal.primary_attributes_reported();
 }
 
-void event_loop::interrupt_from_keys(std::vector<leshper::event>& events,
+void event_loop::interrupt_from_keys(tl::vector<leshper::event>& events,
                                      std::size_t from) noexcept {
 	// UNDER THE PROTOCOL CTRL-C IS A KEY, `CSI 99;5u`, and the line discipline
 	// never sees a VINTR byte to turn into SIGINT. Everything the shell does on
@@ -2561,7 +2564,7 @@ void event_loop::run_bound_function(const leshper::run_shell_function& request) 
 	(void)run_the_line(request.name, true);
 	std::size_t cursor = 0;
 	const bool written = _editor_console.end(_function_text, cursor);
-	std::vector<std::string> then;
+	tl::vector<tl::small_string> then;
 	_editor_console.take_actions(then);
 
 	// THE SAME QUESTION `accept_current_line` ASKS: the function may have run
@@ -2594,7 +2597,7 @@ void event_loop::run_bound_function(const leshper::run_shell_function& request) 
 		leshper::set_buffer answer{request.computed_against, _function_text, cursor};
 		_function_text.clear();
 		answer.then.reserve(then.size());
-		for (const std::string& name : then)
+		for (const tl::small_string& name : then)
 			answer.then.emplace_back(name);
 		_events.push_back(std::move(answer));
 	}
@@ -2610,7 +2613,7 @@ void event_loop::run_bound_function(const leshper::run_shell_function& request) 
 	// out, `cd` and all.
 }
 
-void event_loop::take_walk_tail(std::vector<leshper::event>& into) {
+void event_loop::take_walk_tail(tl::vector<leshper::event>& into) {
 	// THE OUTER WALK ONLY. It is the one walking `_carried_events`, and it is
 	// the one a line, a pick or a bound function is handled from; a nested
 	// walk's own vector holds what a pick's turns read, and that is the pick's.
@@ -2627,10 +2630,10 @@ void event_loop::take_walk_tail(std::vector<leshper::event>& into) {
 void event_loop::erase_frame() {
 	if (_have_previous && _fds.output >= 0) {
 		const replaced_frame frame = frame_top_above_cursor();
-		std::string erase{"\r"};
+		tl::small_string erase{"\r"};
 		if (frame.top.row > 0) {
 			erase += "\x1b[";
-			erase += std::to_string(frame.top.row);
+			erase += tl::decimal{frame.top.row};
 			erase += 'A';
 		}
 		erase += "\x1b[J";
@@ -2678,7 +2681,7 @@ event_loop::pick_end event_loop::pick(std::uint32_t source, std::string_view que
 		_resizes_seen = _signals->resize_count();
 	refresh_size_from_terminal();
 
-	std::string saved_prompt = std::move(_options.prompt);
+	tl::small_string saved_prompt = std::move(_options.prompt);
 	_options.prompt.assign(prompt);
 
 	// THE KEYS ALREADY READ AFTER `zi`'s ENTER ARE THE PICKER'S (#251's
@@ -2822,7 +2825,7 @@ std::int32_t event_loop::run_the_line(std::string_view line, bool as_function) {
 	// `accept_current_line`, which is a rule nothing wrote down and `vared`'s
 	// nested read will break. One copy per accepted line is human frequency and
 	// buys a message that owns its bytes.
-	_exec_inbox.send(execution_request{std::string{line}, as_function});
+	_exec_inbox.send(execution_request{tl::small_string{line}, as_function});
 
 	// AND THE HOST KEEPS TURNING. This is the whole of what the ticket buys: the
 	// signal topic and the watch are polled, the execution fiber gets its slices,

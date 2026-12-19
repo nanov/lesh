@@ -66,14 +66,14 @@ void report(const char* what, std::vector<double> samples, const char* unit) {
 
 // 10k directories shaped like a developer's: 100 projects of 100 subdirectories,
 // ranks and ages spread so the frecency multipliers all occur.
-std::vector<imported_directory> ten_thousand(const std::string& root) {
-	std::vector<imported_directory> rows;
+lesh::tl::vector<imported_directory> ten_thousand(const std::string& root) {
+	lesh::tl::vector<imported_directory> rows;
 	const std::uint64_t now = unix_now();
 	for (int project = 0; project < 100; ++project)
 		for (int sub = 0; sub < 100; ++sub) {
 			imported_directory row;
-			row.path = root + "/src/project-" + std::to_string(project) + "/module-"
-			           + std::to_string(sub);
+			row.path.assign(root + "/src/project-" + std::to_string(project) + "/module-"
+			           + std::to_string(sub));
 			row.rank = 1.0 + static_cast<double>((project * 7 + sub * 13) % 50) / 10.0;
 			row.last_accessed = now - static_cast<std::uint64_t>((project * 37 + sub) % 30) * 86'400;
 			rows.push_back(std::move(row));
@@ -85,9 +85,9 @@ int visit(const std::string& dir, int iterations) {
 	directory_store store;
 	if (!store.open(dir + "/lesh").log_writable)
 		return 1;
-	const std::vector<imported_directory> rows = ten_thousand(dir);
+	const lesh::tl::vector<imported_directory> rows = ten_thousand(dir);
 	(void)store.import(rows);
-	const std::string known = rows[4321].path;
+	const std::string known{rows[4321].path.view()};
 	store.visit(known, unix_now());
 	std::vector<double> us;
 	for (int i = 0; i < iterations; ++i) {
@@ -104,16 +104,16 @@ int query(const std::string& dir, int iterations) {
 	directory_store store;
 	if (!store.open(dir + "/lesh").log_writable)
 		return 1;
-	const std::vector<imported_directory> rows = ten_thousand(dir);
+	const lesh::tl::vector<imported_directory> rows = ten_thousand(dir);
 	for (const imported_directory& row : rows)
-		std::filesystem::create_directories(row.path);
+		std::filesystem::create_directories(row.path.view());
 	(void)store.import(rows);
-	const std::string here = rows[0].path;
+	const std::string here{rows[0].path.view()};
 
 	const auto time = [&](const char* what, std::vector<std::string_view> words) {
 		directory_query question;
 		question.words = words;
-		std::string out;
+		lesh::tl::small_string out;
 		std::vector<double> us;
 		jump_outcome last = jump_outcome::no_match;
 		for (int i = 0; i < iterations; ++i) {
@@ -136,9 +136,9 @@ int zi(const std::string& dir, int iterations) {
 	directory_store store;
 	if (!store.open(dir + "/lesh").log_writable)
 		return 1;
-	const std::vector<imported_directory> rows = ten_thousand(dir);
+	const lesh::tl::vector<imported_directory> rows = ten_thousand(dir);
 	for (const imported_directory& row : rows)
-		std::filesystem::create_directories(row.path);
+		std::filesystem::create_directories(row.path.view());
 	(void)store.import(rows);
 
 	lesh::ui::editor_host host;
@@ -210,7 +210,7 @@ int zi(const std::string& dir, int iterations) {
 	return 0;
 }
 
-bool read_database(const std::string& db, std::vector<imported_directory>& rows,
+bool read_database(const std::string& db, lesh::tl::vector<imported_directory>& rows,
                    std::size_t& unreadable) {
 	std::ifstream in{db, std::ios::binary};
 	if (!in)
@@ -228,7 +228,7 @@ int import(const std::string& db, const std::string& dir) {
 	if (!store.open(dir + "/lesh").log_writable)
 		return 1;
 	const std::int64_t begin = now_ns();
-	std::vector<imported_directory> rows;
+	lesh::tl::vector<imported_directory> rows;
 	std::size_t unreadable = 0;
 	if (!read_database(db, rows, unreadable))
 		return 1;
@@ -256,7 +256,7 @@ int list(const std::string& db, const std::string& dir, std::vector<std::string_
 	directory_store store;
 	if (!store.open(dir + "/lesh").log_writable)
 		return 1;
-	std::vector<imported_directory> rows;
+	lesh::tl::vector<imported_directory> rows;
 	std::size_t unreadable = 0;
 	if (!read_database(db, rows, unreadable))
 		return 1;

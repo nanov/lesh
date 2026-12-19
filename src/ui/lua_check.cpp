@@ -13,6 +13,7 @@
 #include "leshtl/arena.h"
 #include "ui/prompt/abi.h"
 #include "ui/prompt/prompt.h"
+#include "leshtl/small_string.h"
 
 #include <sys/stat.h>
 
@@ -36,19 +37,21 @@ constexpr const char* kSessionActions[] = {
 
 std::int32_t nothing(lesh_editor*, const lesh_invocation*, void*) { return LESH_OK; }
 
-std::string base_name(std::string_view path) {
+tl::small_string base_name(std::string_view path) {
 	const std::size_t slash = path.rfind('/');
-	return std::string{slash == std::string_view::npos ? path : path.substr(slash + 1)};
+	return tl::small_string{slash == std::string_view::npos ? path : path.substr(slash + 1)};
 }
 
 } // namespace
 
-int lua_check_console::check(std::string_view file, std::string& out) {
-	const std::string path = file.empty() ? _where.init_file() : std::string{file};
-	const std::string name = file.empty() ? std::string{"init.lua"} : base_name(path);
+int lua_check_console::check(std::string_view file, tl::small_string& out) {
+	tl::small_string path{file};
+	if (file.empty())
+		path = _where.init_file();
+	const tl::small_string name = file.empty() ? tl::small_string{"init.lua"} : base_name(path);
 	struct stat st{};
 	if (path.empty() || ::stat(path.c_str(), &st) != 0) {
-		out += (path.empty() ? std::string{"init.lua"} : path) + ": no such file\n";
+		out += (path.empty() ? tl::small_string{"init.lua"} : path) + ": no such file\n";
 		return 2;
 	}
 
@@ -70,7 +73,7 @@ int lua_check_console::check(std::string_view file, std::string& out) {
 
 	lua::check_counts counts;
 	// No cache: a check writes no file, the bytecode cache's included.
-	lua::runtime lua{shell, executor, lua::locations{_where.config, std::string{}}};
+	lua::runtime lua{shell, executor, lua::locations{_where.config, tl::small_string{}}};
 	lua.set_reporting(false);
 	lua.set_check(&counts);
 	lua.attach_editor(&actions, nullptr);
@@ -80,7 +83,7 @@ int lua_check_console::check(std::string_view file, std::string& out) {
 		lua.lazy_modules()->load_all();
 
 	out += name + ": " + counts.summary() + "\n";
-	for (const std::string& warning : counts.warnings)
+	for (const auto& warning : counts.warnings)
 		out += warning + "\n";
 	if (!ok) {
 		out += lua.last_error();
@@ -100,7 +103,7 @@ lua_reload_console::~lua_reload_console() {
 		_state.set_lua_console(_inner);
 }
 
-int lua_reload_console::check(std::string_view file, std::string& out) {
+int lua_reload_console::check(std::string_view file, tl::small_string& out) {
 	if (_inner == nullptr) {
 		out += "no check in this shell\n";
 		return 2;
@@ -109,7 +112,7 @@ int lua_reload_console::check(std::string_view file, std::string& out) {
 }
 
 int lua_reload_console::reload() {
-	std::string error;
+	tl::small_string error;
 	return _live.reload(error, true);
 }
 

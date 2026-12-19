@@ -12,7 +12,6 @@
 
 #include "leshtl/small_string.h"
 
-#include <string>
 
 namespace lesh::lua {
 
@@ -26,15 +25,11 @@ struct locations {
 
 	[[nodiscard]] static locations from_environment();
 
-	// STILL `std::string` (#350 stage 6c-2): `ui/lua_check.cpp` picks between
-	// this and a `std::string` in a conditional expression, which a
-	// `tl::small_string` would make ambiguous, and `src/ui` is stage 6c-1's.
-	// When that line changes, these return `tl::small_string`.
-	[[nodiscard]] std::string init_file() const {
-		return config.empty() ? std::string{} : std::string{config.view()} + "/init.lua";
+	[[nodiscard]] tl::small_string init_file() const {
+		return config.empty() ? tl::small_string{} : config + "/init.lua";
 	}
-	[[nodiscard]] std::string module_root() const {
-		return config.empty() ? std::string{} : std::string{config.view()} + "/lua";
+	[[nodiscard]] tl::small_string module_root() const {
+		return config.empty() ? tl::small_string{} : config + "/lua";
 	}
 };
 

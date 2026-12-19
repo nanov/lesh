@@ -1,9 +1,13 @@
 #include "ui/history/sqlite_reader.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
+#include "leshtl/nul_terminated.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 
@@ -140,7 +144,7 @@ std::string_view first_token(std::string_view piece, std::string_view& rest) noe
 }
 
 struct column_def {
-	std::string name;
+	tl::small_string name;
 	bool rowid_alias = false;   // INTEGER PRIMARY KEY: the value lives in the rowid
 };
 
@@ -148,8 +152,8 @@ struct column_def {
 // of the statement as written - and rewrites it on `ALTER TABLE ADD COLUMN` -
 // so splitting the parenthesised list at its top-level commas and taking each
 // piece's first token, skipping table constraints, is the declared order.
-std::vector<column_def> columns_of(std::string_view sql) {
-	std::vector<column_def> out;
+tl::vector<column_def> columns_of(std::string_view sql) {
+	tl::vector<column_def> out;
 	const std::size_t open = sql.find('(');
 	if (open == std::string_view::npos)
 		return out;
@@ -280,8 +284,8 @@ reader::~reader() {
 		::close(_wal_fd);
 }
 
-bool reader::open(const std::string& path, std::string& error) {
-	_db = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+bool reader::open(std::string_view path, tl::small_string& error) {
+	_db = ::open(tl::nul_terminated{path}.c_str(), O_RDONLY | O_CLOEXEC);
 	if (_db < 0) {
 		error = std::strerror(errno);
 		return false;
@@ -324,7 +328,9 @@ bool reader::open(const std::string& path, std::string& error) {
 	if (_page_count == 0 || be32(header + 24) != be32(header + 92))
 		_page_count = static_cast<std::uint32_t>(info.st_size / _page_size);
 
-	_wal_fd = ::open((path + "-wal").c_str(), O_RDONLY | O_CLOEXEC);
+	tl::small_string wal{path};
+	wal.append("-wal");
+	_wal_fd = ::open(wal.c_str(), O_RDONLY | O_CLOEXEC);
 	if (_wal_fd < 0) {
 		if (errno != ENOENT) {
 			error = std::strerror(errno);
@@ -350,7 +356,7 @@ bool reader::open(const std::string& path, std::string& error) {
 // are the header's and the running checksum holds, and only frames up to the
 // last COMMIT frame (non-zero database size) are the database. A log that
 // fails its header checksum is no log at all - which is what SQLite does too.
-bool reader::read_wal(std::string& error) {
+bool reader::read_wal(tl::small_string& error) {
 	struct ::stat info {};
 	if (::fstat(_wal_fd, &info) != 0) {
 		error = std::strerror(errno);
@@ -373,8 +379,10 @@ bool reader::read_wal(std::string& error) {
 	const std::uint32_t salt2 = be32(header + 20);
 	_wal_salts = static_cast<std::uint64_t>(salt1) << 32 | salt2;
 
-	std::unordered_map<std::uint32_t, std::uint64_t> pending;
-	std::vector<std::uint8_t> frame(24 + static_cast<std::size_t>(_page_size));
+	// The frames since the last commit, in log order: a later frame of the same
+	// page lands after an earlier one, so it wins, as the map did.
+	tl::vector<std::pair<std::uint32_t, std::uint64_t>> pending;
+	tl::vector<std::uint8_t> frame(24 + static_cast<std::size_t>(_page_size));
 	for (std::uint64_t at = 32; at + frame.size() <= static_cast<std::uint64_t>(info.st_size);
 	     at += frame.size()) {
 		if (!read_exact(_wal_fd, frame.data(), frame.size(), at))
@@ -387,15 +395,32 @@ bool reader::read_wal(std::string& error) {
 		checksum(sum, frame.data() + 24, _page_size, _wal_big_endian);
 		if (sum[0] != be32(frame.data() + 16) || sum[1] != be32(frame.data() + 20))
 			break;
-		pending[number] = at + 24;
+		pending.push_back({number, at + 24});
 		if (commit != 0) {
 			for (const auto& [page_number, offset] : pending)
-				_wal[page_number] = offset;
+				set_wal_offset(page_number, offset);
 			pending.clear();
 			_page_count = commit;
 		}
 	}
 	return true;
+}
+
+std::uint64_t reader::wal_offset(std::uint32_t number) const noexcept {
+	const auto at = std::lower_bound(
+		_wal.begin(), _wal.end(), number,
+		[](const std::pair<std::uint32_t, std::uint64_t>& one, std::uint32_t n) { return one.first < n; });
+	return at != _wal.end() && at->first == number ? at->second : 0;
+}
+
+void reader::set_wal_offset(std::uint32_t number, std::uint64_t offset) {
+	const auto at = std::lower_bound(
+		_wal.begin(), _wal.end(), number,
+		[](const std::pair<std::uint32_t, std::uint64_t>& one, std::uint32_t n) { return one.first < n; });
+	if (at != _wal.end() && at->first == number)
+		at->second = offset;
+	else
+		_wal.insert(at, {number, offset});
 }
 
 bool reader::stable() const {
@@ -414,31 +439,34 @@ bool reader::stable() const {
 	return true;
 }
 
-const std::uint8_t* reader::page(std::uint32_t number, std::string& error) {
+const std::uint8_t* reader::page(std::uint32_t number, tl::small_string& error) {
 	if (number == 0 || number > _page_count) {
 		error = "a page reference past the end of the database";
 		return nullptr;
 	}
-	if (const auto found = _pages.find(number); found != _pages.end())
-		return found->second.data();
-	std::vector<std::uint8_t> bytes(_page_size);
-	const auto in_log = _wal.find(number);
-	const bool read = in_log != _wal.end()
-	                      ? read_exact(_wal_fd, bytes.data(), bytes.size(), in_log->second)
+	if (number >= _pages.size())
+		_pages.resize(static_cast<std::size_t>(_page_count) + 1);
+	if (!_pages[number].empty())
+		return _pages[number].data();
+	tl::vector<std::uint8_t> bytes(_page_size);
+	const std::uint64_t in_log = wal_offset(number);
+	const bool read = in_log != 0
+	                      ? read_exact(_wal_fd, bytes.data(), bytes.size(), in_log)
 	                      : read_exact(_db, bytes.data(), bytes.size(),
 	                                   static_cast<std::uint64_t>(number - 1) * _page_size);
 	if (!read) {
 		error = "a page could not be read";
 		return nullptr;
 	}
-	return _pages.emplace(number, std::move(bytes)).first->second.data();
+	_pages[number] = std::move(bytes);
+	return _pages[number].data();
 }
 
 // §1.6: a table b-tree leaf cell is the payload size, the rowid, the payload's
 // local part and - when it spills - the first overflow page. The local size is
 // the format's own formula, so it is computed here exactly as SQLite does.
 bool reader::payload_of(const std::uint8_t* cell, const std::uint8_t* end, std::int64_t& rowid,
-                        std::span<const std::uint8_t>& out, std::string& error) {
+                        std::span<const std::uint8_t>& out, tl::small_string& error) {
 	std::uint64_t size = 0;
 	std::uint64_t key = 0;
 	if (!varint(cell, end, size) || !varint(cell, end, key)) {
@@ -470,7 +498,8 @@ bool reader::payload_of(const std::uint8_t* cell, const std::uint8_t* end, std::
 		error = "a broken overflow chain";
 		return false;
 	}
-	_payload.assign(cell, cell + local);
+	_payload.clear();
+	_payload.append(cell, static_cast<std::size_t>(local));
 	std::uint32_t next = be32(cell + local);
 	std::uint64_t remaining = size - local;
 	while (remaining > 0) {
@@ -486,7 +515,7 @@ bool reader::payload_of(const std::uint8_t* cell, const std::uint8_t* end, std::
 		if (overflow == nullptr)
 			return false;
 		const std::uint64_t take = remaining < usable - 4 ? remaining : usable - 4;
-		_payload.insert(_payload.end(), overflow + 4, overflow + 4 + take);
+		_payload.append(overflow + 4, static_cast<std::size_t>(take));
 		remaining -= take;
 		next = be32(overflow);
 	}
@@ -497,7 +526,7 @@ bool reader::payload_of(const std::uint8_t* cell, const std::uint8_t* end, std::
 // §1.6: interior pages (0x05) are left children and a right-most pointer, leaf
 // pages (0x0D) are rows. Rowid order is in-order: each cell's left child, then
 // the right-most child.
-bool reader::walk(std::uint32_t number, int depth, const payload_fn& payload, std::string& error) {
+bool reader::walk(std::uint32_t number, int depth, payload_fn payload, tl::small_string& error) {
 	const std::uint8_t* const bytes = page(number, error);
 	if (bytes == nullptr)
 		return false;
@@ -559,7 +588,7 @@ bool reader::walk(std::uint32_t number, int depth, const payload_fn& payload, st
 }
 
 bool reader::scan(std::string_view table, std::span<const std::string_view> columns,
-                  const row_fn& row, std::string& error) {
+                  row_fn row, tl::small_string& error) {
 	if (_db < 0) {
 		error = "not open";
 		return false;
@@ -567,7 +596,7 @@ bool reader::scan(std::string_view table, std::span<const std::string_view> colu
 	// §2.6: the schema table is rooted at page 1 - type, name, tbl_name,
 	// rootpage, sql.
 	std::uint32_t root = 0;
-	std::string sql;
+	tl::small_string sql;
 	{
 		const int wanted[] = {0, 1, 3, 4};
 		const char alias[] = {0, 0, 0, 0};
@@ -596,20 +625,20 @@ bool reader::scan(std::string_view table, std::span<const std::string_view> colu
 		}
 	}
 	if (root == 0) {
-		error = "no table named " + std::string{table};
+		error = "no table named " + tl::small_string{table};
 		return false;
 	}
 
-	const std::vector<column_def> defs = columns_of(sql);
-	std::vector<int> wanted(columns.size(), -1);
-	std::vector<char> alias_bytes(columns.size(), 0);
+	const tl::vector<column_def> defs = columns_of(sql);
+	tl::vector<int> wanted(columns.size(), -1);
+	tl::vector<char> alias_bytes(columns.size(), 0);
 	for (std::size_t slot = 0; slot < columns.size(); ++slot)
 		for (std::size_t at = 0; at < defs.size(); ++at)
 			if (iequals(defs[at].name, columns[slot])) {
 				wanted[slot] = static_cast<int>(at);
 				alias_bytes[slot] = defs[at].rowid_alias ? 1 : 0;
 			}
-	std::vector<value> values(columns.size());
+	tl::vector<value> values(columns.size());
 
 	bool malformed = false;
 	_seen.assign(static_cast<std::size_t>(_page_count) + 1, false);

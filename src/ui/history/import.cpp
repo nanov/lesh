@@ -1,12 +1,13 @@
 #include "ui/history/import.h"
 
 #include "ui/history/sqlite_reader.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
+#include "leshtl/name_table.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <string_view>
-#include <unordered_map>
-#include <vector>
 
 namespace lesh::ui::history {
 
@@ -15,14 +16,14 @@ namespace {
 // Snapshot reads before giving up on a database atuin keeps checkpointing.
 constexpr int k_attempts = 3;
 
-std::function<void(int)>& between_open_and_scan() {
-	static std::function<void(int)> hook;
+tl::function_ref<void(int)>& between_open_and_scan() {
+	static tl::function_ref<void(int)> hook;
 	return hook;
 }
 
 struct row {
-	std::string cmd;
-	std::string cwd;
+	tl::small_string cmd;
+	tl::small_string cwd;
 	std::uint64_t when = 0;
 	std::int32_t exit_code = 0;
 	std::uint64_t session_id = 0;
@@ -56,8 +57,8 @@ std::span<const std::byte> as_bytes(std::string_view text) {
 	return {reinterpret_cast<const std::byte*>(text.data()), text.size()};
 }
 
-bool read_rows(const std::string& path, std::vector<row>& rows, import_report& report,
-               std::string& error) {
+bool read_rows(std::string_view path, tl::vector<row>& rows, import_report& report,
+               tl::small_string& error) {
 	static constexpr std::string_view columns[] = {"timestamp", "exit",    "command",
 	                                               "cwd",       "session", "deleted_at"};
 	for (int attempt = 0; attempt < k_attempts; ++attempt) {
@@ -102,25 +103,25 @@ bool read_rows(const std::string& path, std::vector<row>& rows, import_report& r
 
 } // namespace
 
-void test_hooks::set_between_open_and_scan(std::function<void(int attempt)> hook) {
-	between_open_and_scan() = std::move(hook);
+void test_hooks::set_between_open_and_scan(tl::function_ref<void(int attempt)> hook) {
+	between_open_and_scan() = hook;
 }
 
-bool import_atuin(store& target, const std::string& atuin_db, import_report& report,
-                  std::string& error) {
+bool import_atuin(store& target, std::string_view atuin_db, import_report& report,
+                  tl::small_string& error) {
 	report = import_report{};
-	std::vector<row> rows;
+	tl::vector<row> rows;
 	if (!read_rows(atuin_db, rows, report, error))
 		return false;
 
 	// What lesh holds now: each command line once, at its newest known time.
-	std::unordered_map<std::string_view, std::uint64_t> held;
+	tl::name_table<std::uint64_t> held;
 	target.for_each_merged_newest_first([&held](const merged_entry& one) {
 		const std::string_view cmd{reinterpret_cast<const char*>(one.what.cmd.data()),
 		                           one.what.cmd.size()};
 		auto [at, fresh] = held.try_emplace(cmd, one.what.when);
-		if (!fresh && at->second < one.what.when)
-			at->second = one.what.when;
+		if (!fresh && *at < one.what.when)
+			*at = one.what.when;
 		return true;
 	});
 
@@ -128,14 +129,14 @@ bool import_atuin(store& target, const std::string& atuin_db, import_report& rep
 	// every older one is a skip - whatever order atuin's rowids are in.
 	std::stable_sort(rows.begin(), rows.end(),
 	                 [](const row& a, const row& b) { return a.when > b.when; });
-	std::unordered_map<std::string_view, bool> taken;
-	std::vector<record> records;
+	tl::name_table<bool> taken;
+	tl::vector<record> records;
 	for (const row& one : rows) {
 		if (!taken.try_emplace(one.cmd, true).second) {
 			++report.skipped;
 			continue;
 		}
-		if (const auto found = held.find(one.cmd); found != held.end() && found->second >= one.when) {
+		if (const std::uint64_t* found = held.find(one.cmd); found != nullptr && *found >= one.when) {
 			++report.skipped;
 			continue;
 		}
@@ -175,13 +176,13 @@ bool import_atuin(store& target, const std::string& atuin_db, import_report& rep
 	return false;
 }
 
-runtime::history_console::import_result import_console::import_atuin(const std::string& path) {
+runtime::history_console::import_result import_console::import_atuin(std::string_view path) {
 	import_result out;
 	if (_state != nullptr) {
 		std::string_view chosen;
 		(void)_state->lookup(std::string_view{"LESH_HISTDIR"}, chosen);
 		if (const std::optional<tl::string> dir = store::data_directory(chosen))
-			_directory = std::string{dir->view()};
+			_directory = tl::small_string{dir->view()};
 		else
 			_directory.reset();
 	}
@@ -201,7 +202,7 @@ runtime::history_console::import_result import_console::import_atuin(const std::
 		return out;
 	}
 	import_report report;
-	std::string error;
+	tl::small_string error;
 	if (!history::import_atuin(target, path, report, error)) {
 		out.error = error.empty() ? "import failed" : error;
 		return out;

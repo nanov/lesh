@@ -25,11 +25,13 @@
 #include "leshper/registry.h"
 #include "substrate/assert.h"
 #include "substrate/char_utils.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
+#include "leshtl/decimal.h"
 
 #include <algorithm>
 #include <unistd.h>
 #include <variant>
-#include <string>
 #include <string_view>
 #include <utility>
 
@@ -55,6 +57,8 @@ struct lesh_prompt_context {
 		return call_token != 0 && facts != nullptr && out != nullptr;
 	}
 };
+
+namespace tl = lesh::tl;
 
 namespace {
 
@@ -118,11 +122,11 @@ bool context_ok(const lesh_prompt_context* context) noexcept {
 // even here. The module's name and the module's own words are both carried on the
 // check; there is no table of which module says what, because a module registered
 // by a binding could never be in it.
-std::string describe_template_error(const lesh::ui::prompt::template_check& why) {
+tl::small_string describe_template_error(const lesh::ui::prompt::template_check& why) {
 	using lesh::ui::prompt::template_error;
 
-	const std::string what{why.what};
-	std::string said;
+	const tl::small_string what{why.what};
+	tl::small_string said;
 	switch (why.error) {
 		case template_error::none:
 			return {};
@@ -153,7 +157,7 @@ std::string describe_template_error(const lesh::ui::prompt::template_check& why)
 		case template_error::bad_type:
 			// The module owns the whole predicate, separator included, so this line
 			// joins two strings and quotes a token rather than choosing a shape.
-			said = std::string{why.subject} + std::string{why.detail};
+			said = tl::small_string{why.subject} + tl::small_string{why.detail};
 			if (!what.empty())
 				said += " '" + what + "'";
 			break;
@@ -165,7 +169,7 @@ std::string describe_template_error(const lesh::ui::prompt::template_check& why)
 			break;
 	}
 	said += " at byte ";
-	said += std::to_string(why.error_at);
+	said += lesh::tl::decimal{why.error_at};
 	return said;
 }
 
@@ -224,7 +228,7 @@ struct abi_params {
 // pointed at; here the object IS the module, `parse` is the validator and
 // `render` is the call. Nothing in the render path knows this module came from C.
 struct engine::abi_module final : typed_module<abi_params> {
-	std::string named;
+	tl::small_string named;
 	lesh_prompt_module_fn fn = nullptr;
 	lesh_prompt_validate_fn validate = nullptr;
 	void* userdata = nullptr;
@@ -233,7 +237,7 @@ struct engine::abi_module final : typed_module<abi_params> {
 	// sentence being built. `parse_error::what` is a view and a validator's phrase
 	// is dynamic, so it needs storage with a lifetime; the set-time path reads it
 	// immediately, before anything else can parse.
-	mutable std::string refusal;
+	mutable tl::small_string refusal;
 
 	[[nodiscard]] std::string_view name() const noexcept override { return named; }
 
@@ -356,7 +360,7 @@ std::int32_t engine::register_module(std::string_view name, const module* which)
 	// than freed (see `register_abi_module`, #252). Re-pointing placements here
 	// instead would be wrong, not just slower: their params were parsed by the
 	// old module's grammar, and the new one would read them as its own type.
-	_modules[std::string{name}] = which;
+	_modules.insert_or_assign(name, which);
 	return LESH_OK;
 }
 
@@ -379,10 +383,10 @@ std::int32_t engine::register_abi_module(std::string_view name, lesh_prompt_modu
 	// placement's params are `abi_params` on both sides, so they still mean
 	// what they meant. What was validated stays validated: the new `validate`
 	// answers the next configuration, not the placements already made.
-	auto [slot, fresh] = _abi_modules.try_emplace(std::string{name});
+	auto [slot, fresh] = _abi_modules.try_emplace(name);
 	if (fresh)
-		slot->second = std::make_unique<abi_module>();
-	abi_module& target = *slot->second;
+		*slot = std::make_unique<abi_module>();
+	abi_module& target = **slot;
 	target.named.assign(name);
 	target.fn = fn;
 	target.validate = validate;
@@ -391,10 +395,10 @@ std::int32_t engine::register_abi_module(std::string_view name, lesh_prompt_modu
 }
 
 bool engine::module_exists(std::string_view name) const {
-	return _modules.find(name) != _modules.end();
+	return _modules.find(name) != nullptr;
 }
 
-void engine::module_names(std::vector<std::string>& out) const {
+void engine::module_names(tl::vector<tl::small_string>& out) const {
 	out.clear();
 	out.reserve(_modules.size());
 	for (const auto& [name, which] : _modules) {
@@ -480,7 +484,7 @@ namespace {
 // the steps mean the same thing on both sides, and the offsets in them index the
 // same bytes once those bytes are copied in the same order.
 template <std::size_t Steps, std::size_t Bytes>
-void copy_compiled(std::vector<step>& program, std::string& arena,
+void copy_compiled(tl::vector<step>& program, tl::small_string& arena,
                    const compiled_template<Steps, Bytes>& from) {
 	program.assign(from.steps.begin(), from.steps.end());
 	arena.assign(from.arena.data(), Bytes);
@@ -516,10 +520,10 @@ place_result engine::place(surface_id which, std::string_view name, std::string_
 	// failure changed nothing at all, so `configured()` does not move either.
 	const module* core = nullptr;
 	if (!name.empty()) {
-		const auto found = _modules.find(name);
-		if (found == _modules.end())
+		const module* const* found = _modules.find(name);
+		if (found == nullptr)
 			return place_result::unknown_module;
-		core = found->second;
+		core = *found;
 	}
 
 	style pen{};
@@ -604,17 +608,17 @@ bool engine::close_group(surface_id which) {
 // because nothing was applied. The engine is borrowed only to resolve names.
 struct engine::builder {
 	engine* owner = nullptr;
-	std::vector<step> program;
-	std::string arena;
-	std::vector<std::size_t> open;   // the group stack; the scanner guarantees it balances
+	tl::vector<step> program;
+	tl::small_string arena;
+	tl::vector<std::size_t> open;   // the group stack; the scanner guarantees it balances
 
 	// KEYED ON WHAT THE NAME RESOLVES TO, and then the module decides. A user who
 	// registered their own `path` owns its type grammar as surely as they own its
 	// bytes, which is the only answer that does not make the engine the arbiter of
 	// a vocabulary it did not define.
 	[[nodiscard]] const module* resolve(std::string_view name) const {
-		const auto found = owner->_modules.find(name);
-		return found == owner->_modules.end() ? nullptr : found->second;
+		const module* const* found = owner->_modules.find(name);
+		return found == nullptr ? nullptr : *found;
 	}
 
 	[[nodiscard]] bytes intern(std::string_view text) {
@@ -648,7 +652,7 @@ struct engine::builder {
 	}
 };
 
-void engine::adopt(surface& target, std::vector<step>&& program, std::string&& arena) {
+void engine::adopt(surface& target, tl::vector<step>&& program, tl::small_string&& arena) {
 	target.program = std::move(program);
 	target.arena = std::move(arena);
 	target.open = kNoGroup;
@@ -660,7 +664,7 @@ void engine::adopt(surface& target, std::vector<step>&& program, std::string&& a
 	refit(target);
 }
 
-bool engine::set_template(surface_id which, std::string_view text, std::string& error_out) {
+bool engine::set_template(surface_id which, std::string_view text, tl::small_string& error_out) {
 	builder build;
 	build.owner = this;
 	// A structural count, not an exact one: every step is a placement or a group,
@@ -710,7 +714,7 @@ std::string_view counted(const char* data, std::size_t length) noexcept {
 // the strings counted. Nothing here parses a style; a module's type slot is
 // still the module's own grammar, as it is from a template.
 std::int32_t engine::build_segments(builder& build, const lesh_prompt_segment* items,
-                                    std::size_t count, std::string& error_out) {
+                                    std::size_t count, tl::small_string& error_out) {
 	for (std::size_t i = 0; i < count; ++i) {
 		const lesh_prompt_segment& item = items[i];
 		const bool has_children = item.children != nullptr && item.child_count != 0;
@@ -734,7 +738,7 @@ std::int32_t engine::build_segments(builder& build, const lesh_prompt_segment* i
 		if (!literal_keyword) {
 			core = build.resolve(name);
 			if (core == nullptr) {
-				error_out = "unknown module '" + std::string{name} + "'";
+				error_out = "unknown module '" + tl::small_string{name} + "'";
 				return 1;
 			}
 		}
@@ -748,8 +752,8 @@ std::int32_t engine::build_segments(builder& build, const lesh_prompt_segment* i
 		if (core != nullptr) {
 			parse_error why;
 			if (!core->parse(type, params, why)) {
-				error_out = std::string{name} + ": bad type '" + std::string{type} + "'"
-				            + std::string{why.what};
+				error_out = tl::small_string{name} + ": bad type '" + tl::small_string{type} + "'"
+				            + tl::small_string{why.what};
 				return 1;
 			}
 		} else if (!type.empty()) {
@@ -768,10 +772,10 @@ std::int32_t engine::build_segments(builder& build, const lesh_prompt_segment* i
 }
 
 std::int32_t engine::set_surfaces(std::span<const lesh_prompt_surface_spec> specs,
-                                  std::size_t& failed_out, std::string& error_out) {
+                                  std::size_t& failed_out, tl::small_string& error_out) {
 	// Config time: one builder per spec, kept until every one has compiled.
-	std::vector<builder> built(specs.size());
-	std::vector<surface_id> targets(specs.size());
+	tl::vector<builder> built(specs.size());
+	tl::vector<surface_id> targets(specs.size());
 	for (std::size_t i = 0; i < specs.size(); ++i) {
 		const lesh_prompt_surface_spec& spec = specs[i];
 		failed_out = i;
@@ -821,8 +825,8 @@ engine::saved_surface engine::save(surface_id which) const {
 }
 
 engine::saved_module engine::save_module(std::string_view name) const {
-	const auto found = _modules.find(name);
-	return saved_module{std::string{name}, found == _modules.end() ? nullptr : found->second};
+	const module* const* found = _modules.find(name);
+	return saved_module{tl::small_string{name}, found == nullptr ? nullptr : *found};
 }
 
 void engine::restore(saved_surface&& saved) {
@@ -838,7 +842,7 @@ void engine::restore(const saved_module& saved) {
 	if (saved.which == nullptr)
 		_modules.erase(saved.name);
 	else
-		_modules[saved.name] = saved.which;
+		_modules.insert_or_assign(saved.name, saved.which);
 }
 
 // THE ARRAY VERB'S FRONT DOOR onto `set_template`'s builder (#157, owner's
@@ -1279,7 +1283,7 @@ std::int32_t lesh_prompt_set(lesh_registry* registry, std::uint32_t surface, con
 	if ((text == nullptr && length != 0) || error_length_out == nullptr)
 		return LESH_ERR_INVAL;
 
-	std::string message;
+	tl::small_string message;
 	const std::string_view source =
 		length == 0 ? std::string_view{} : std::string_view{text, length};
 	if (which->set_template(target, source, message)) {
@@ -1316,7 +1320,7 @@ std::int32_t lesh_prompt_set_surfaces(lesh_registry* registry,
 		return LESH_OK;
 	if (specs == nullptr)
 		return LESH_ERR_INVAL;
-	std::string message;
+	tl::small_string message;
 	const std::int32_t rc =
 		which->set_surfaces(std::span<const lesh_prompt_surface_spec>{specs, count}, *failed_out, message);
 	if (rc != 1)
