@@ -10,6 +10,7 @@
 #include "syntax/parser.h"
 #include "syntax/source_map.h"
 #include "substrate/traits.h"
+#include "leshtl/name_table.h"
 
 #include <array>
 #include <cstddef>
@@ -1476,8 +1477,7 @@ private:
 		std::string raw;
 		uint32_t width = 0;
 	};
-	std::unordered_map<std::string, attribute_extra, lesh::transparent_string_hash,
-	                   std::equal_to<>> _attribute_extras;
+	lesh::tl::name_table<attribute_extra> _attribute_extras;
 	// The value readers see, from the text as assigned. False with the
 	// refusal worded when an integer's expression does not evaluate.
 	// An integer's text is evaluated only when `evaluate_integer` says so; its
@@ -1494,14 +1494,22 @@ private:
 
 	// THE UNDO LIST (#285). One record per binding a `local` hid, in the order
 	// they were hidden; `_scope_marks[k]` is where call k+1's records start.
+	//
+	// The names are a byte stack beside the records (#350), pushed and popped
+	// with them, so a warm `local` of any length of name allocates nothing.
 	struct shadowed {
-		std::string name;
+		uint32_t name_at = 0;     // where the name starts in _shadowed_names
+		uint32_t name_size = 0;
 		bool existed = false;     // false: the name had no binding to hide
 		bool had_extra = false;
 		variable saved;           // owns the hidden binding's Array slot, if any
 		attribute_extra extra;
 	};
 	std::vector<shadowed> _shadowed;
+	std::vector<char> _shadowed_names;
+	[[nodiscard]] std::string_view name_of(const shadowed& record) const noexcept {
+		return {_shadowed_names.data() + record.name_at, record.name_size};
+	}
 	std::vector<uint32_t> _scope_marks;
 	std::vector<declaration_operand> _declaration_operands;
 	// The hooks a write to `name` runs, for a binding that changed WITHOUT an
@@ -1561,15 +1569,14 @@ private:
 	[[nodiscard]] bool set_variable(std::string_view name, std::string_view value, const origin* where,
 	                                size_t still_to_come);
 
-	std::unordered_map<std::string, variable, lesh::transparent_string_hash, std::equal_to<>> _vars;
+	// _vars, the variable table, is the LAST member: see the end of the class.
 	std::string _ifs_default = " \t\n";
 	// IFS's entry in _vars, or null for "not looked up yet" (#327). See ifs();
 	// erase_variable is the one way an entry leaves _vars, and it clears this.
 	mutable const variable* _ifs_entry = nullptr;
-	template <class Iterator>
-	void erase_variable(Iterator it) {
+	void erase_variable(variable* v) noexcept {
 		_ifs_entry = nullptr;
-		_vars.erase(it);
+		_vars.erase(v);
 	}
 	// `~user` lookups, cached. getpwnam returns a pointer into storage the NEXT
 	// call may reuse, and the expander is handed a string_view that has to outlive
@@ -1775,6 +1782,23 @@ private:
 	emulation_mode _emulation;
 	uint32_t _sticky = 0;
 	std::vector<sticky_emulation> _stickies;
+
+	// THE VARIABLE TABLE (#350 stage 2): a flat index over slots that never
+	// move, so a `variable*` and the views into its value hold across inserts,
+	// rehashes and erases of OTHER names - the three contracts the node map
+	// used to give for one malloc per variable. See leshtl/name_table.h.
+	//
+	// TWO CHUNKS INLINE, 128 variables: an environment of a hundred-odd names
+	// and the shell's dozen seeds fit without a tl::alloc, so `lesh -c true`
+	// does not pay mimalloc's first-use initialisation to hold its variables.
+	// About 15 KB, which shell_state - one per shell, on main's stack - holds.
+	//
+	// LAST, because those 15 KB would otherwise push every member declared
+	// after it past the 4 KB an arm64 byte load reaches from its base in one
+	// instruction: in the middle of the class it cost the #322 loop 30-40
+	// instructions an iteration in address arithmetic. The table's own fields
+	// come before its inline storage, so they stay within reach.
+	lesh::tl::name_table<variable, 2> _vars;
 };
 
 } // namespace lesh::runtime

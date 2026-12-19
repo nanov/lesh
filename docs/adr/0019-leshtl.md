@@ -172,3 +172,49 @@ The signs match #333 round 2 and the sizes do not all: round 2 measured
 older tree (1bbb6b0). The interactive case is within its own noise. The
 smaller `$@` and glob gains are the ones stage 3 and later stages should
 re-measure against.
+
+## Stage 2: `name_table`
+
+`lesh::tl::name_table<T, InlineChunks>` (`src/leshtl/name_table.h`) holds
+`_vars` and `_attribute_extras`. The index is an array of 8-byte buckets (a
+32-bit hash and a slot id), linear probing at half load, deletion by backward
+shift. The slots sit in 64-slot chunks that never move; a freed slot goes on a
+free list and the next insert takes it back. Names up to 24 bytes live in the
+slot, longer ones in a bump pool the table frees with itself. The hash is
+`tl::hash_bytes` (`src/leshtl/hash.h`), wyhash/rapidhash-shaped. Variable
+values are still `std::string`; converting them is later work.
+
+Two findings shaped it:
+
+- **The first `tl::alloc` of a process initialises mimalloc**, about 230k
+  instructions. Before this stage `lesh -c true` never called it. A heap-only
+  table made startup 0.6% slower on the default build and 0.4% faster on the
+  system build. So `_vars` keeps two chunks, their index and a 1 KB name block
+  inline (about 15 KB): an environment of up to about 115 names starts without
+  touching mimalloc.
+- **Those 15 KB go last in `shell_state`.** In the middle of the class they
+  pushed later members past the 4 KB an arm64 byte load reaches in one
+  instruction, and the `while` loop paid 30-40 instructions an iteration for it.
+
+The environment block now follows table order, which is the order names were
+first set; the node map's was its hash order. `set`, `export -p` and
+`typeset -p` sort, as before. `local` of a fresh name allocates nothing once
+warm (`AllocationTest.AWarmLocalOfAFreshNameAllocatesNothing`); the `local`
+undo list keeps its names on a byte stack for that reason.
+
+Release, instructions retired, median of 5, against 574516f:
+
+| case | before | after | change |
+|---|---:|---:|---:|
+| `lesh -c true` | 24.88 M | 24.81 M | -0.3% |
+| #322 `while` loop, 1M iterations | 7.054 G | 6.962 G | -1.3% |
+| #322 function loop, 1M calls | 8.480 G | 8.391 G | -1.0% |
+| `f() { local x=1; }`, 200k calls | 2.184 G | 2.071 G | -5.2% |
+| 20 variables read per iteration, 100k | 2.221 G | 2.157 G | -2.9% |
+
+The census estimated 3-5% of the `while` loop. The table was a smaller share
+of the loop than that: three lookups an iteration, each about 20 instructions
+cheaper. `lesh_name_table_bench` compares the index with
+`ankerl::unordered_dense` (a test-time copy under `tests/third_party/`): a hit
+3.4 ns against 4.6, a miss 2.2 against 2.3, an insert and erase 8.4 against
+15.3, on a 120-name table.
