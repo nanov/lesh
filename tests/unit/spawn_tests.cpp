@@ -726,7 +726,7 @@ TEST_F(ExecutorSpawnEquivalence, CaptureOfOneCommand) {
 	              .out,
 	          "[a] 0\nscript.sh:1:1: no_such_command_291: not found\n[] 127\n143\nhi\n[]\n"
 	          "script.sh:1:1: /no/such: No such file or directory\n[] 2\n[a]\n[] f\n"
-	          "script.sh:1:1: R: is read only\n[] 2\n");
+	          "script.sh:1: read-only variable: R\n[] 1\n");  // the lesh preset: zsh's (#329)
 }
 
 TEST_F(ExecutorSpawnEquivalence, CaptureLargerThanThePipeAndClosedEarly) {

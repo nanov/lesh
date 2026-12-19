@@ -267,6 +267,7 @@ TEST_F(ReadTest, WithNoOperandsTheLineGoesToREPLY) {
 }
 
 TEST_F(ReadTest, AReadonlyTargetFailsWithoutAssigning) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#329, D11)
 	// dash reports `read: a: is read only`, returns 2, and - being a REGULAR builtin
 	// - carries on rather than exiting the shell.
 	feed("B\n");

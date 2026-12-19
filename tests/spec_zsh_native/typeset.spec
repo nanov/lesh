@@ -1,5 +1,5 @@
 # `local`, `typeset`, `declare`, `integer`, `setopt` and `unsetopt` (#285), with
-# `set -o zsh` ON, against `zsh -f`. The scope is dynamic, as zsh's is: a
+# the lesh preset (#329), against `zsh -f`. The scope is dynamic, as zsh's is: a
 # function's `local` hides the caller's binding until it returns, and every
 # function it calls sees the hiding one.
 

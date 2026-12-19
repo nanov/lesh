@@ -1,8 +1,8 @@
-# zsh arrays (#283), in lesh's script mode - `set -o zsh` OFF - against
-# `zsh -f -o shwordsplit -o globsubst +o nomatch`: zsh with sh's reading of an
-# unquoted expansion, which is the reading lesh gives an Array's elements when
-# the option is off. tests/spec_zsh_native holds the option-ON half against
-# zsh's own defaults.
+# zsh arrays (#283), both shells run as `-o shwordsplit -o globsubst +o
+# nomatch` (#329): zsh with sh's reading of an unquoted expansion, which is
+# the reading lesh gives an Array's elements under those two options.
+# tests/spec_zsh_native holds the other half, the lesh preset against zsh's
+# own defaults.
 #
 # Every case here is one where the two agree; the divergences lesh chose carry
 # their own expectations at the end, and docs/adr/0014-arrays.md says why.
@@ -101,15 +101,14 @@ f=(a b); unset f; echo "<${f-gone}>"
 --- an exported array is never in the environment
 f=(a b); export f; echo "st=$?"; env | grep "^f="; echo "grep=$?"
 
---- an array cannot be assigned once readonly [divergence: zsh exits 1; lesh's status for a refused assignment is POSIX's variable assignment error, 2, as it is for a scalar]
+# Status 1, zsh's error abort: errorabort is on in the lesh preset (#329).
+--- an array cannot be assigned once readonly
 f=(a); readonly f; f+=(c)
 echo not reached
-=== expect [status: 2] [stderr]
 
---- reassigning a readonly array is refused [divergence: zsh exits 1; 2 as above]
+--- reassigning a readonly array is refused
 f=(a); readonly f; f=(b c)
 echo not reached
-=== expect [status: 2] [stderr]
 
 --- the elements are copied in, not referenced
 f=(a b); g=($f); f=(x); echo $g
@@ -228,20 +227,16 @@ f=(a b); echo "${(@)f}"
 echo not reached
 === expect [status: 2] [stderr]
 
---- an unbraced subscript on a scalar is text without set -o zsh [divergence: zsh selects the first character; in lesh's script mode an unbraced subscript on a scalar keeps its POSIX meaning]
+# ksharrays and posixidentifiers are off here, as in zsh (#329): these were
+# divergences while lesh's scripts kept an unbraced subscript for an Array.
+--- an unbraced subscript on a scalar selects a character
 s=xyz; echo $s[1]
-=== expect
-xyz[1]
 
---- an unbraced count of a scalar is text without set -o zsh [divergence: zsh prints 3; in lesh's script mode `$#s` is `$#` and then `s`]
+--- an unbraced count of a scalar is its length
 s=xyz; echo $#s
-=== expect
-0s
 
---- an unbraced subscript of an unset name is text without set -o zsh [divergence: zsh prints nothing]
+--- an unbraced subscript of an unset name is nothing
 echo $nosuch[1]
-=== expect
-[1]
 
 # --- element writes -------------------------------------------------------------
 
@@ -291,10 +286,9 @@ f=(y b z); f[-4]=q
 echo not reached
 === expect [status: 2] [stderr]
 
---- an element write to a readonly array is refused [divergence: zsh exits 1; 2 in lesh]
+--- an element write to a readonly array is refused
 f=(a); readonly f; f[1]=x
 echo not reached
-=== expect [status: 2] [stderr]
 
 --- an element write to a scalar is refused [divergence: zsh assigns the scalar's characters; lesh has not built that and refuses]
 s=abc; s[1]=X

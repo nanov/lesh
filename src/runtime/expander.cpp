@@ -926,10 +926,13 @@ bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last,
 		_field_started = true;
 		return true;
 	}
-	if (_zsh) {
+	// Two options, as in zsh (#329): shwordsplit splits each element,
+	// globsubst makes its bytes a pattern.
+	const bool glob_subst = _options.on(zsh_opt::opt::globsubst);
+	if (!_options.on(zsh_opt::opt::shwordsplit)) {
 		// zsh's own reading: an element is one field, whatever it holds, and an
-		// empty one is nothing. QUOTED bytes, so a `*` in one is data to a glob
-		// the rest of the word may still be.
+		// empty one is nothing. Without globsubst its bytes are QUOTED, so a
+		// `*` in one is data to a glob the rest of the word may still be.
 		bool emitted = false;
 		for (uint32_t i = first; i < last; ++i) {
 			const std::string_view e = elements[i];
@@ -937,19 +940,25 @@ bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last,
 				continue;
 			if (emitted)
 				finish_field(out);
-			append_quoted(e, ctx);
+			if (glob_subst) {
+				if (has_pattern_characters(e))
+					_field_globbable = true;
+				append(e);
+			} else {
+				append_quoted(e, ctx);
+			}
 			emitted = true;
 		}
 		return true;
 	}
-	// sh's reading, which is `$@`'s: a field per element, then each split and
-	// glob-eligible as any unquoted value is - zsh under `setopt shwordsplit
-	// globsubst`. An empty element vanishes, as an empty `$1` does.
+	// sh's reading, which is `$@`'s: a field per element, then each split -
+	// and with globsubst glob-eligible - as any unquoted value is. An empty
+	// element vanishes, as an empty `$1` does.
 	for (uint32_t i = first; i < last; ++i) {
 		const std::string_view e = elements[i];
 		if (i > first)
 			finish_field(out);
-		if (has_pattern_characters(e))
+		if (glob_subst && has_pattern_characters(e))
 			_field_globbable = true;
 		append_split(e, out);
 	}
@@ -1121,7 +1130,7 @@ expander::unbraced_tail expander::take_unbraced_tail(std::string_view text, size
 	if (text[end] == '[') {
 		const uint32_t close =
 			syntax::subscript_end(text, static_cast<uint32_t>(end), double_quoted);
-		if (close > end && is_assignable_name(name) && (_zsh || names_an_array(name)))
+		if (close > end && is_assignable_name(name) && !_options.on(zsh_opt::opt::ksharrays))
 			out.resume = close;
 		return out;
 	}
@@ -1132,7 +1141,7 @@ expander::unbraced_tail expander::take_unbraced_tail(std::string_view text, size
 	       lesh::string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(text[e])))
 		++e;
 	const std::string_view counted = text.substr(end, e - end);
-	if (_zsh || names_an_array(counted)) {
+	if (!_options.on(zsh_opt::opt::posixidentifiers)) {
 		out.counted = counted;
 		out.resume = static_cast<uint32_t>(e);
 	}
@@ -1150,9 +1159,11 @@ expander::array_step expander::expand_array_parameter(
 	array_step step;
 	step.name = name;
 	step.op = op;
-	// An unbraced `$f[...]` or `$#f`: one group binds, as in zsh. Without
-	// `set -o zsh` only on an Array, so a POSIX script's `$x[1]` and `$#x` keep
-	// their POSIX meaning.
+	// An unbraced `$f[...]` or `$#f`: one group binds, as in zsh. Under
+	// ksharrays (`$f[1]`) or posixidentifiers (`$#f`) neither does, whatever
+	// `f` holds, so a POSIX script's `$x[1]` and `$#x` keep their POSIX
+	// meaning - the sh, ksh and bash presets (#329, which retired ADR-0014's
+	// Array-only fallback, as zsh has none).
 	bool subscripts_quoted = false;
 	if (subscripts.empty() && end < text.size() && op == param_op::none && body.size() >= 2 &&
 	    body[1] != '{') {
@@ -1194,16 +1205,24 @@ expander::array_step expander::expand_array_parameter(
 	if (!sel.is_array) {
 		step.found = sel.found;
 		step.value = sel.scalar;
-		// An element under `set -o zsh`, substituted unquoted: one field, or
-		// none - never split. Substituted means no operator, or `-`, `=` or `?`
-		// on an element that is there.
-		if (sel.from_array && sel.found && _zsh && ctx.split) {
+		// An element without shwordsplit, substituted unquoted: one field, or
+		// none - never split, and a pattern only under globsubst. Substituted
+		// means no operator, or `-`, `=` or `?` on an element that is there.
+		if (sel.from_array && sel.found && ctx.split &&
+		    !_options.on(zsh_opt::opt::shwordsplit)) {
 			const bool present = !(colon && sel.scalar.empty());
 			if (op == param_op::none ||
 			    (present && (op == param_op::use_default || op == param_op::assign_default ||
 			                 op == param_op::error_if_unset))) {
-				if (!sel.scalar.empty())
+				if (sel.scalar.empty()) {
+					// nothing: an empty element is no field
+				} else if (_options.on(zsh_opt::opt::globsubst)) {
+					if (has_pattern_characters(sel.scalar))
+						_field_globbable = true;
+					append(sel.scalar);
+				} else {
 					append_quoted(sel.scalar, ctx);
+				}
 				step.handled = true;
 			}
 		}
@@ -2590,9 +2609,9 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 	// silently stop splitting command names the day the role was recorded (#103).
 	// `[[`'s three roles are one value each too (#320): its operands are a
 	// case subject's, the right side of `==` a case pattern's - except that
-	// under `set -o zsh` without globsubst an expansion's value is text, as
-	// zsh reads it - and the right side of `=~` is text whose QUOTED bytes are
-	// literal outside `set -o zsh`, as bash reads it (ADR-0017).
+	// without globsubst an expansion's value is text, as zsh reads it - and
+	// the right side of `=~` is text whose QUOTED bytes are literal under
+	// rematchquoteliteral, as bash reads it (ADR-0017, ADR-0018).
 	const bool cond_pattern = role == syntax::word_role::cond_pattern;
 	const bool one_value = role == syntax::word_role::pattern ||
 	                       role == syntax::word_role::case_subject ||
@@ -2602,14 +2621,19 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 	const expand_context ctx = one_value
 		? expand_context{.split = false, .fields = false,
 		                 .pattern = role == syntax::word_role::pattern || cond_pattern,
-		                 .literal_values = cond_pattern && _zsh && !_glob_subst,
-		                 .regex = role == syntax::word_role::cond_regex && !_zsh}
+		                 .literal_values =
+		                     cond_pattern && !_options.on(zsh_opt::opt::globsubst),
+		                 .regex = role == syntax::word_role::cond_regex &&
+		                          _options.on(zsh_opt::opt::rematchquoteliteral)}
 		: expand_context{};
 
 	// Brace expansion, on the words that are argument lists: a command's words,
 	// a `for` list's and an array literal's - never a pattern, a case subject or
-	// a redirection target, which is where zsh and bash leave it too.
-	if ((tok.flags & syntax::flag_brace) != 0 && !one_value) [[unlikely]] {
+	// a redirection target, which is where zsh and bash leave it too. Not at
+	// all under ignorebraces (#329: the sh preset, as zsh's sh emulation and
+	// dash have it).
+	if ((tok.flags & syntax::flag_brace) != 0 && !one_value &&
+	    !_options.on(zsh_opt::opt::ignorebraces)) [[unlikely]] {
 		_brace_words = 0;
 		return expand_braces(text, ctx, out, 0);
 	}

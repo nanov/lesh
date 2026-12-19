@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/arithmetic.h"
+#include "runtime/zsh_options.h"
 
 #include "substrate/arena.h"
 #include "substrate/arena_array.h"
@@ -265,10 +266,11 @@ public:
 	         command_runner* runner = nullptr, bool glob_enabled = true,
 	         arithmetic_variables* vars = nullptr,
 	         parameter_assigner* assign = nullptr,
-	         bool unset_is_error = false, bool zsh = false) noexcept
+	         bool unset_is_error = false,
+	         zsh_opt::option_flags options = zsh_opt::option_flags{}) noexcept
 		: _pool(pool), _blocks(pool), _params(params), _runner(runner),
 		  _glob_enabled(glob_enabled), _vars(vars), _assign(assign),
-		  _unset_is_error(unset_is_error), _zsh(zsh) {}
+		  _unset_is_error(unset_is_error), _options(options) {}
 
 	// The interior of one `[...]` an element write names (#283): `i` or `a,b`,
 	// each side expanded and then evaluated as arithmetic. A refusal is
@@ -285,11 +287,6 @@ public:
 	// so a redirection target or an assignment right-hand side would otherwise
 	// swallow the error the caller has to act on.
 	[[nodiscard]] bool fatal_error() const noexcept { return _fatal_error; }
-
-	// zsh's `globsubst` (#320): whether an unquoted expansion's value in a `[[`
-	// pattern is a pattern. Read only under `set -o zsh`; on by default, which is
-	// how a `case` pattern and bash read it.
-	void set_glob_subst(bool on) noexcept { _glob_subst = on; }
 
 	// Expands one word node, appending its fields to `out`.
 	//
@@ -442,11 +439,11 @@ private:
 	// POSIX makes it the CALLER's policy - completion expands the same words
 	// without wanting the shell to die over an unset variable.
 	bool _unset_is_error = false;
-	// `set -o zsh` (#283): an unquoted Array element is one field, never split
-	// or globbed, and an empty one is dropped.
-	bool _zsh = false;
-	// zsh's `globsubst`, which a `[[` pattern reads under `set -o zsh` (#320).
-	bool _glob_subst = true;
+	// The shell's option word (#329), snapshotted at construction: shwordsplit
+	// and globsubst for an unquoted Array element, ksharrays and
+	// posixidentifiers for an unbraced `$f[i]` and `$#f`, globsubst for a `[[`
+	// pattern, rematchquoteliteral for `=~`, ignorebraces for brace expansion.
+	zsh_opt::option_flags _options;
 	bool _fatal_error = false;
 
 	// Reports an unset parameter under `set -u` and records the fatal error.
@@ -560,13 +557,13 @@ private:
 	// Elements [first, last) of an Array, laid out as the context asks (#283):
 	// `as_fields` is the `[@]` reading, a field each inside double quotes, and
 	// otherwise they are joined by IFS's first character wherever one value is
-	// being made. Unquoted, a field each - split and globbed as `$@`'s are, or
-	// under `set -o zsh` exactly one field each with the empty ones dropped.
+	// being made. Unquoted, a field each with the empty ones dropped, split
+	// under shwordsplit and a pattern under globsubst (#329).
 	// Returns false for "$f[@]" with no elements, which is no content at all.
 	//
 	// What a run of subscripts selects (#283): nothing (`found` false), one
 	// scalar, or elements [first, last) of an Array. `from_array` says the value
-	// came out of an Array, which `set -o zsh` reads as one field unquoted.
+	// came out of an Array, which is one field unquoted without shwordsplit.
 	struct selection {
 		std::string_view scalar;
 		array_view elements;
@@ -579,12 +576,6 @@ private:
 	};
 	// `subscripts` is one or more `[...]` groups after `name`. Every group is
 	// evaluated before the name is read, since a subscript may assign to it.
-	// Whether `name` holds an Array: the test an unbraced subscript makes
-	// without `set -o zsh`, paid only when a `[` follows the name.
-	[[nodiscard]] bool names_an_array(std::string_view name) const noexcept {
-		parameter_value v;
-		return _params.lookup_value(name, v) && v.is_array;
-	}
 	// What an unbraced `$name` takes from the text after it: `resume` is where
 	// lexing goes on, zero when it takes nothing; `counted` is the name `$#name`
 	// counts, empty when what it took is a subscript, `text[end, resume)`.

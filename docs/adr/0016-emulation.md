@@ -62,6 +62,12 @@ installs that shell's defaults before the command line applies, and turns the
 `zsh` included, starts as before: zsh's emulation and defaults, the `zsh`
 option on only interactively.
 
+*Superseded in part by ADR-0018 (#329):* the `zsh` option is gone (`set -o
+zsh` is `emulate zsh`), bash and lesh are presets in the same byte, `b` names
+bash, and a start under any name but a preset's is the lesh preset, scripts
+included. The command line now applies over the preset instead of replacing
+it.
+
 ## Consequences
 
 - Measured on release: 300k calls of `f() { :; }` take 0.499 s median against

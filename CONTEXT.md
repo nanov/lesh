@@ -49,11 +49,12 @@ _Avoid_: env, which names only the exported subset.
 A variable that assignment and `unset` both refuse. The flag belongs to the
 variable rather than to a separate list, so a name can be readonly while **unset**:
 `readonly x` then `x=1` fails, and `${x-unset}` still says unset.
-Under `set -o zsh` a refused write is an **error abort** (ADR-0015).
+Under `errorabort` (the lesh, zsh, ksh, csh and bash presets) a refused write
+is an **error abort** (ADR-0015, ADR-0018).
 _Avoid_: constant, immutable, frozen.
 
 **Error abort** _[curated]_:
-zsh's answer to a refused readonly write, under `set -o zsh`: everything up to
+zsh's answer to a refused readonly write, under `errorabort`: everything up to
 the nearest `eval` (status 1), dot script (126) or subshell (1) is abandoned; at
 the top a script exits 1 and a prompt drops the rest of the line. A prefix to an
 external command fails only that command (ADR-0015).
@@ -65,7 +66,7 @@ A binding made by `local`, or by `typeset` without `-g`, inside a function. It
 hides the binding the caller could see until the function returns, and every
 function called meanwhile sees and writes it: dynamic scope, as in zsh. At the
 top level there is nothing to hide and both make a global (#285, ADR-0015).
-Under `set -o zsh`, `readonly` in a function makes one too, as `local -r`.
+Without `posixbuiltins`, `readonly` in a function makes one too, as `local -r`.
 _Avoid_: scoped variable, private variable (zsh's `private` is a different thing).
 
 **Recorded option** _[curated]_:
@@ -76,12 +77,21 @@ neither is a **state option** (ADR-0015).
 _Avoid_: fake option, stub option.
 
 **Emulation** _[curated]_:
-Which shell zsh's options are set up to imitate: zsh, sh, ksh or csh. Every zsh
-option row carries the emulations it is on in; `emulate X` resets the rows zsh
-flags as portability risks, `emulate -R X` every settable one. It also turns
-lesh's `zsh` option on (zsh, csh) or off (sh, ksh). A shell started as `sh` or
-with `--emulate` begins in that emulation (#286, ADR-0016).
-_Avoid_: mode (the `zsh` option is a mode; the emulation sets it).
+Which shell the options are set up to imitate: zsh's four, zsh, sh, ksh and csh,
+and lesh's two **presets**, bash and lesh. Every option row carries the
+emulations it is on in; `emulate X` resets the rows zsh flags as portability
+risks, `emulate -R X` every settable one. A shell started as `sh` (or `bash`,
+`ksh`, ...) or with `--emulate` begins in that emulation; any other start is the
+lesh preset (#286, #329, ADR-0016, ADR-0018).
+_Avoid_: mode.
+
+**Preset** _[curated]_:
+An emulation as a table of option values and nothing else: every behaviour that
+differs between lesh, zsh, bash, sh, ksh and csh is an option, zsh's where zsh
+has one and lesh's own otherwise (`errorabort`, `newerthanmissing`, ...). The
+lesh preset equals zsh's and is where scripts, `-c` and the prompt all start.
+`set -o zsh` is `emulate zsh` and `set +o zsh` is `emulate sh` (#329, ADR-0018).
+_Avoid_: profile, mode.
 
 **Sticky emulation** _[curated]_:
 The emulation, `-R` and `-o` flags of an `emulate X -c` that a function was
@@ -108,8 +118,9 @@ What sits between the brackets in `$var[key]` — the selector into a map or an 
 On an Array it is arithmetic and 1-based, a negative one counts from the end, and
 `[a,b]` is a range; on a scalar it selects characters. The braced form `${f[i]}`
 always takes one, and chains (`${f[i][1,2]}`). The unbraced `$f[i]` and `$#f` take
-one only on an Array, unless `set -o zsh` is on, which makes them take one on any
-name (#283).
+one on any name, unless `ksharrays` (for `$f[i]`) or `posixidentifiers` (for
+`$#f`) is on, as in the sh, ksh and bash presets, where they never do (#283,
+#329).
 _Avoid_: key, index. The code currently uses both, for opposite halves of the same
 call.
 
@@ -122,8 +133,9 @@ _Avoid_: associative array, dictionary, hash.
 A variable whose values are addressed by integer subscript. Exists in every mode
 (#283): `f=(a b)`, `f+=(c)`, `f[i]=v`. Every scalar reader sees an Array as unset,
 it is never in the environment, and an element outside it is unset. Unquoted, each
-element is its own field: split and globbed as `$@`'s are, or exactly one field
-with empty elements dropped under `set -o zsh`. See ADR-0014.
+element is its own field with empty elements dropped, split under
+`shwordsplit` and a pattern under `globsubst` (both off in the lesh preset).
+See ADR-0014, ADR-0018.
 _Avoid_: list, vector.
 
 ### Expansion

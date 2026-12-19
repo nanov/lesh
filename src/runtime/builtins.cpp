@@ -58,10 +58,12 @@ builtin_result builtin_true(shell_state&, char**) { return {0}; }
 builtin_result builtin_false(shell_state&, char**) { return {1}; }
 
 builtin_result builtin_echo(shell_state& state, char** argv) {
-	// POSIX leaves -n implementation-defined and XSI specifies backslash escapes;
-	// the widely-portable behaviour, and what dash does, is to honour -n and
-	// interpret escapes. Matching dash matters because dash is the differential
-	// reference for the floor.
+	// POSIX leaves -n implementation-defined and XSI specifies backslash escapes.
+	// This echo honours -n and interprets NO escapes, in every preset: `echo
+	// 'a\nb'` prints `a\nb`, as bash, ksh93 and zsh's sh emulation do - zsh's
+	// `bsdecho` on. dash and zsh itself print two lines. The lesh and zsh
+	// presets record bsdecho off, so this is one of the behaviours #329 left
+	// for its own ticket.
 	//
 	// `echo` GETS NO SPEC (#148), and the reasoning was re-read against the corpus
 	// rather than carried over. POSIX gives `echo` no OPTIONS section at all, so a
@@ -599,7 +601,7 @@ bool test_unary(std::string_view op, const char* operand, test_failure& fail) {
 }
 
 bool test_binary(const char* left, std::string_view op, const char* right,
-                 test_failure& fail) {
+                 bool newer_than_missing, test_failure& fail) {
 	const std::string_view a{left};
 	const std::string_view b{right};
 	if (op == "=")
@@ -620,17 +622,17 @@ bool test_binary(const char* left, std::string_view op, const char* right,
 		if (op == "-ef")
 			return have_first && have_second && first.st_dev == second.st_dev &&
 			       first.st_ino == second.st_ino;
-		// A file that does not exist has no modification time, so it cannot be newer
-		// than anything - and a file that does exist is newer than one that is not
-		// there. `test XXXXX -ot newer` is TRUE and `test newer -nt XXXXX` is TRUE,
-		// which is what test-p.tst asserts and what bash answers; two missing
-		// operands are neither newer nor older than each other.
-		//
-		// Refusing both the moment either stat failed made an ABSENT file
-		// indistinguishable from a file with the same timestamp, which is the answer
-		// dash and zsh give and the one thing a freshness test is asked for: `[ out
-		// -nt in ]` is how every hand-written build rule spells "rebuild", and with
-		// no `out` yet it said there was nothing to do.
+		// A file that does not exist has no modification time. With
+		// `newerthanmissing` (#329: the sh, ksh and bash presets) a file that does
+		// exist is newer than one that is not there: `test XXXXX -ot newer` is
+		// TRUE and `test newer -nt XXXXX` is TRUE, which is what test-p.tst and
+		// POSIX.1-2024 assert and what bash and ksh93 answer. Without it (the lesh
+		// and zsh presets) either missing operand is false, as in zsh and dash -
+		// so `[ out -nt in ]` with no `out` yet says there is nothing to rebuild,
+		// the cost decision D7 accepted for zsh parity. Two missing operands are
+		// neither newer nor older than each other either way.
+		if ((!have_first || !have_second) && !newer_than_missing)
+			return false;
 		if (!have_first && !have_second)
 			return false;
 		if (!have_first)
@@ -703,6 +705,7 @@ struct test_parser {
 	char** args = nullptr;
 	size_t count = 0;
 	size_t at = 0;
+	bool newer_than_missing = true;  // the shell's newerthanmissing (#329)
 	test_failure fail;
 	// Open parentheses. See kMaxTestNesting.
 	int depth = 0;
@@ -780,7 +783,7 @@ struct test_parser {
 		if (!done() && is_test_binary(peek()) && at + 1 < count) {
 			const std::string_view op = peek();
 			at += 2;
-			return test_binary(left, op, args[at - 1], fail);
+			return test_binary(left, op, args[at - 1], newer_than_missing, fail);
 		}
 		// A bare operand is true when it is not the empty string. An operator here
 		// is a syntax error rather than a string, which is what tells
@@ -796,9 +799,9 @@ struct test_parser {
 // The three-argument rule, which the four-argument rule applies inside itself:
 // `test ! a = b` is `!` in front of the three-argument case, so this has to be one
 // function rather than a branch.
-bool test_three(char** args, test_failure& fail) {
+bool test_three(char** args, bool newer_than_missing, test_failure& fail) {
 	if (is_test_binary(args[1]))
-		return test_binary(args[0], args[1], args[2], fail);
+		return test_binary(args[0], args[1], args[2], newer_than_missing, fail);
 	if (std::string_view{args[0]} == "!")
 		return !test_two(args + 1, fail);
 	if (std::string_view{args[0]} == "(" && std::string_view{args[2]} == ")")
@@ -806,7 +809,7 @@ bool test_three(char** args, test_failure& fail) {
 	// POSIX calls the rest of this case unspecified. The expression grammar is the
 	// answer that agrees with dash on `test -a -a -a` and reports `test x bogus y`
 	// rather than guessing.
-	test_parser parser{args, 3, 0, {}};
+	test_parser parser{args, 3, 0, newer_than_missing, {}};
 	const bool value = parser.parse_expression();
 	fail = parser.fail;
 	if (!fail.message && !parser.done())
@@ -819,7 +822,8 @@ bool test_three(char** args, test_failure& fail) {
 // Status is 0 for true, 1 for false, and 2 for an ERROR - which is the difference
 // this builtin exists to make: an unimplemented `test` returned 0, so
 // `test 1 = 2` was indistinguishable from success (#35).
-builtin_result run_test(std::string_view invoked_as, char** args, size_t count) {
+builtin_result run_test(std::string_view invoked_as, char** args, size_t count,
+                        bool newer_than_missing) {
 	test_failure fail;
 	bool value = false;
 	switch (count) {
@@ -827,15 +831,15 @@ builtin_result run_test(std::string_view invoked_as, char** args, size_t count) 
 		case 0: value = false; break;
 		case 1: value = test_one(args[0]); break;
 		case 2: value = test_two(args, fail); break;
-		case 3: value = test_three(args, fail); break;
+		case 3: value = test_three(args, newer_than_missing, fail); break;
 		case 4:
 			if (std::string_view{args[0]} == "!") {
-				value = !test_three(args + 1, fail);
+				value = !test_three(args + 1, newer_than_missing, fail);
 			} else if (std::string_view{args[0]} == "(" &&
 			           std::string_view{args[3]} == ")") {
 				value = test_two(args + 1, fail);
 			} else {
-				test_parser parser{args, count, 0, {}};
+				test_parser parser{args, count, 0, newer_than_missing, {}};
 				value = parser.parse_expression();
 				fail = parser.fail;
 				if (!fail.message && !parser.done())
@@ -843,7 +847,7 @@ builtin_result run_test(std::string_view invoked_as, char** args, size_t count) 
 			}
 			break;
 		default: {
-			test_parser parser{args, count, 0, {}};
+			test_parser parser{args, count, 0, newer_than_missing, {}};
 			value = parser.parse_expression();
 			fail = parser.fail;
 			// Arguments left over are an error, not something to ignore: without this
@@ -869,7 +873,7 @@ builtin_result run_test(std::string_view invoked_as, char** args, size_t count) 
 	return {value ? 0 : 1};
 }
 
-builtin_result builtin_test(shell_state&, char** argv) {
+builtin_result builtin_test(shell_state& state, char** argv) {
 	const std::string_view name{argv[0]};
 	size_t count = argc_of(argv) - 1;
 	// `[` is the same utility and must require its closing bracket, which is the
@@ -882,7 +886,7 @@ builtin_result builtin_test(shell_state&, char** argv) {
 		}
 		--count;
 	}
-	return run_test(name, argv + 1, count);
+	return run_test(name, argv + 1, count, state.opts().on(zsh_opt::opt::newerthanmissing));
 }
 
 // --- special builtins --------------------------------------------------------
@@ -984,7 +988,7 @@ builtin_result run_declaration(shell_state& state, char** argv, bool make_readon
 	// zsh's `readonly` is `typeset -r` (owner, 2026-12-18): local in a function,
 	// listed as `typeset -r`, and a readonly refusal is the error abort
 	// (try_run_builtin), not POSIX's special-builtin exit.
-	if (make_readonly && state.opts().zsh) {
+	if (make_readonly && !state.opts().on(zsh_opt::opt::posixbuiltins)) {
 		builtin_result r = builtin_typeset(state, argv);
 		r.failure = failure_kind::operational;
 		return r;
@@ -1026,7 +1030,7 @@ builtin_result run_declaration(shell_state& state, char** argv, bool make_readon
 				// export-p.tst each have a case that requires exactly it.
 				shell_state::report_readonly(keyword, name);
 				// zsh: status 1, which try_run_builtin turns into the error abort.
-				if (state.opts().zsh)
+				if (state.opts().on(zsh_opt::opt::errorabort))
 					return {1, control_flow::normal, 1, failure_kind::operational};
 				return {2};
 			}
@@ -1157,7 +1161,7 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 		}
 	}
 	// zsh: status 1, which try_run_builtin turns into the error abort.
-	if (status != 0 && state.opts().zsh)
+	if (status != 0 && state.opts().on(zsh_opt::opt::errorabort))
 		return {1, control_flow::normal, 1, failure_kind::operational};
 	return {status};
 }
@@ -1337,7 +1341,14 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 			// value was once discarded with a `(void)`, so `set -o bogus` succeeded
 			// silently - and `set` is a special builtin, so dash both reports and
 			// exits a non-interactive shell. Status 2 and the wording are dash's.
-			if (!shell_state::apply_option_name(scan, scan.name, cur[1][0] == '-')) {
+			//
+			// `zsh` IS NOT AN OPTION BUT A PRESET (#329, owner 2026-12-19): `set
+			// -o zsh` is `emulate zsh` and `set +o zsh` is `emulate sh`, kept so
+			// the spelling #283 taught still works. `set -o` does not list it.
+			if (scan.name == "zsh") {
+				state.install_emulation({cur[1][0] == '-' ? emulation::zsh : emulation::sh, false});
+				static_cast<shell_state::options&>(scan) = state.opts();
+			} else if (!shell_state::apply_option_name(scan, scan.name, cur[1][0] == '-')) {
 				report("set: Illegal option %co %.*s", cur[1][0],
 				       static_cast<int>(scan.name.size()), scan.name.data());
 				return {2};
@@ -3842,12 +3853,13 @@ bool try_run_builtin(shell_state& state, char** argv, builtin_result& out,
 	if (const entry* handler = find_handler(name); handler != nullptr) {
 		out = handler->fn(state, argv);
 
-		// UNDER `set -o zsh` A REFUSED READONLY WRITE IS AN ERROR ABORT (#285,
+		// UNDER errorabort A REFUSED READONLY WRITE IS AN ERROR ABORT (#285, #329,
 		// owner 2026-12-19), whichever builtin refused it: `export`, `readonly`,
 		// `typeset`, `unset`, `read`, `printf -v`. Every refusal reports through
 		// report_readonly, so asking it here is one rule for all of them. Taken
 		// on every failure, so a refusal POSIX mode reported is not left over.
-		if (out.status != 0 && shell_state::take_readonly_report() && state.opts().zsh) {
+		if (out.status != 0 && shell_state::take_readonly_report() &&
+		    state.opts().on(zsh_opt::opt::errorabort)) {
 			out.flow = control_flow::exit_shell;
 			out.failure = failure_kind::aborts;
 			return true;

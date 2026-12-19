@@ -57,6 +57,13 @@ something in POSIX are decided by type or by option:
   elements split and glob as `$@`'s do, which is zsh with `shwordsplit` and
   `globsubst`.
 
+  *Superseded by ADR-0018 (#329):* `set -o zsh` is now `emulate zsh`, and
+  each reading is its own option. Elements split under `shwordsplit` and are
+  patterns under `globsubst`; `$f[i]` takes a subscript unless `ksharrays` is
+  on and `$#f` a count unless `posixidentifiers` is on, whatever `f` holds, so
+  the Array-only fallback is gone. Scripts start in the lesh preset, where all
+  four are off.
+
 **Brace expansion** is always on, a recorded ADR-0001 divergence. Its structure
 is read from the word as written: an unquoted, unescaped `{`, `,`, `..` or `}`
 outside every expansion. A range's endpoints are expanded when the group is

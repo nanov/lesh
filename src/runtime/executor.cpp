@@ -3469,11 +3469,11 @@ bool tree_walking_executor::expand_prefix(const arena_array<std::string_view>& a
 // because every assignment site - a bare `x=1`, a command prefix, a `for` variable,
 // `exec`'s prefix, a function call's prefix - must not decide it separately.
 //
-// EXCEPT A READONLY ONE UNDER `set -o zsh` (#285, owner 2026-12-19): zsh's
+// EXCEPT A READONLY ONE UNDER errorabort (#285, #329, owner 2026-12-19): zsh's
 // error abort, status 1, contained by the nearest `eval`, dot script or
 // subshell. See abort_to_eval.
 [[gnu::cold]] int tree_walking_executor::assignment_error() {
-	if (shell_state::take_readonly_report() && _state.opts().zsh)
+	if (shell_state::take_readonly_report() && _state.opts().on(zsh_opt::opt::errorabort))
 		return abort_to_eval();
 	if (!_state.interactive())
 		_exit_requested = true;
@@ -3511,7 +3511,8 @@ void tree_walking_executor::trace_command(const arena_array<std::string_view>& p
 	if (_state.lookup("PS4", raw)) {
 		// A separate expander with NO runner: a command substitution in PS4 would
 		// otherwise recurse into tracing itself.
-		expander ex{_pool, _state, nullptr, false, &_state, &_state};
+		expander ex{_pool, _state, nullptr, false, &_state, &_state, false,
+		            zsh_opt::option_flags{_state.opts().flags}};
 		expanded_ps4.assign(ex.expand_value(raw, value_context::assignment));
 		ps4 = expanded_ps4;
 	}
@@ -3606,7 +3607,8 @@ int tree_walking_executor::run_exec(const tree& t, node_index n,
 	// just to shell state: `FOO=bar exec env` prints FOO=bar in dash. There is no
 	// "afterwards" to restore it for, so this is exported outright.
 	{
-		expander ex{_pool, _state, &_runner, true, &_state, &_state};
+		expander ex{_pool, _state, &_runner, true, &_state, &_state, false,
+		            zsh_opt::option_flags{_state.opts().flags}};
 		for (const auto& a : assignments) {
 			const size_t eq = a.find('=');
 			if (eq == std::string_view::npos)
@@ -4231,7 +4233,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 		// `command` always names an external command, so `r=2 command true`
 		// is one too. A builtin's or a function's prefix is refused in the
 		// shell, and aborts.
-		if (_state.opts().zsh && !argv.empty() && argv[0] != nullptr &&
+		if (_state.opts().on(zsh_opt::opt::errorabort) && !argv.empty() && argv[0] != nullptr &&
 		    (cmd.present || (classify_builtin(_state, argv[0]) == builtin_kind::none &&
 		                     !_state.has_function(argv[0]))) &&
 		    shell_state::take_readonly_report())

@@ -52,8 +52,9 @@ named, because lesh cannot parse `() { ... }`. That one assertion is therefore
 out of the denominator. D02glob's two `Misc/globtests` cases fail under both
 runners, since only Test/ is vendored.
 
-lesh runs with `set -o zsh` (ADR-0014): these are zsh's tests, and lesh's zsh
-reading is the thing measured. zsh runs as `zsh -f`, as zsh's `make check` does.
+lesh runs with `set -o zsh`, which is `emulate zsh` since #329 (ADR-0018): these
+are zsh's tests, and lesh's zsh reading is the thing measured. zsh runs as
+`zsh -f`, as zsh's `make check` does.
 
 Pattern lines are matched by zsh itself (`[[ $line == ${~pattern} ]]` under
 `setopt extendedglob`, the harness's own test) for both shells: the matcher is

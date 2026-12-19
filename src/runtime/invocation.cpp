@@ -1,5 +1,6 @@
 #include "runtime/invocation.h"
 
+#include "runtime/builtins.h"
 #include "runtime/option_word.h"
 
 #include <string_view>
@@ -95,9 +96,17 @@ invocation parse_invocation(int argc, char** argv) {
 	// This is not #150's bug wearing a new hat. That was two DIFFERENT rules reading
 	// one command line and disagreeing; this is one rule applied twice, which cannot.
 	// It costs a few dozen byte compares, once, at startup.
+	//
+	// The same two seeds say which OPTIONS were written (#329): the probe starts
+	// with every option of the table the other way round, so a row that comes
+	// back equal in both was named. main() applies those, and only those, over
+	// the preset.
 	invocation_scan scan;
 	invocation_scan probe;
 	probe.interactive = true;
+	const auto& table = shell_state::option_table();
+	for (const auto& row : table)
+		probe.*row.field = !(scan.*row.field);
 
 	// THE ARRAY IS NULL-TERMINATED, and the parser reads it through that terminator
 	// rather than through `argc`. ISO C 5.1.2.2.1 and POSIX XBD 8 both require
@@ -147,18 +156,23 @@ invocation parse_invocation(int argc, char** argv) {
 			// are two different answers on an interactive shell.
 			if (scan.name == "leshnici")
 				inv.leshnici = enable;
-			if (scan.name == "zsh")
-				inv.zsh = enable;
 			if (scan.name == "vi" || scan.name == "emacs")
 				inv.editing_mode_named = true;
-			if (!shell_state::apply_option_name(scan, scan.name, enable)) {
+			bool row_enable = enable;
+			int row = -1;
+			if (scan.name == "zsh") {
+				// A preset, not an option (#329): `emulate zsh` or `emulate sh`.
+				inv.zsh = enable;
+			} else if (shell_state::apply_option_name(scan, scan.name, enable)) {
+				(void)shell_state::apply_option_name(probe, scan.name, enable);
+			} else if (row = option_row_named(scan.name, row_enable); row >= 0) {
+				// zsh's names (#319 item 8): `lesh -o shwordsplit +o nomatch`.
+				inv.zsh_options.emplace_back(static_cast<uint16_t>(row), row_enable);
+			} else {
 				inv.error = "invalid option name";
 				inv.error_operand = scan.name.data();
 				return inv;
 			}
-			// The probe carries the same options; only `interactive` differs.
-			static_cast<shell_state::options&>(probe) =
-				static_cast<const shell_state::options&>(scan);
 			scan.name = {};
 			probe.name = {};
 		}
@@ -179,6 +193,9 @@ invocation parse_invocation(int argc, char** argv) {
 	}
 
 	inv.options = scan;
+	for (size_t i = 0; i < table.size(); ++i)
+		if (scan.*table[i].field == probe.*table[i].field)
+			inv.options_named |= uint32_t{1} << i;
 	inv.read_stdin = scan.read_stdin;
 	// Written by either sigil, or by neither - see the two seeds above.
 	if (scan.interactive == probe.interactive)

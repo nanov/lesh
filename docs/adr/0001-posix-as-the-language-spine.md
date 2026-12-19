@@ -130,6 +130,9 @@ assertion that settles it, which is the source to write them up from.
   escaping the brace keeps the word as written. A word holding a group is
   expanded once per generated word, as in bash, so `$(cmd){a,b}` runs `cmd`
   twice where zsh runs it once. ADR-0014 has the rules.
+  *Superseded by ADR-0018 (#329):* the sh preset sets `ignorebraces`, as zsh's
+  sh emulation does, so lesh run as `sh` expands no braces and agrees with
+  dash; every other preset expands them.
 - **`printf` reads `\e` and `\E` as ESC, and takes `-v VAR`** (issue #299). dash
   prints `\e` as written and refuses every option. POSIX leaves an escape outside
   its list unspecified, bash reads both spellings as ESC and zsh reads `\e`, and a

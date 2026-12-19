@@ -82,6 +82,11 @@ reads no `base#n`). Each reports and returns 2.
 
 ## Follow-up: the owner's three decisions (2026-12-18)
 
+*Since ADR-0018 (#329), "under `set -o zsh`" below means: under the option
+that now decides it - `zshdiagnostics` for the wording, `errorabort` for the
+abort, `posixbuiltins` off for `readonly` as `typeset -r`. The lesh preset,
+where every script starts, has all three zsh's way.*
+
 All three apply under `set -o zsh` only. Without it, a refused readonly
 assignment still prints dash's `r: is read only` and exits a script, an `eval`
 or a dot script does not stop that, and `readonly` is still global and listed

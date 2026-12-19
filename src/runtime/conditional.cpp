@@ -283,10 +283,11 @@ int tree_walking_executor::condition_files(cond_op op, std::string_view left,
 	if (op == cond_op::same_file)
 		return truth(have_first && have_second && first.st_dev == second.st_dev &&
 		             first.st_ino == second.st_ino);
-	// zsh asks both files to exist; bash, like `test`, calls an existing file
-	// newer than a missing one.
+	// zsh asks both files to exist; under newerthanmissing (#329: bash's
+	// answer, and `test`'s in the same preset) an existing file is newer than
+	// a missing one.
 	if (!have_first || !have_second) {
-		if (_state.opts().zsh || (!have_first && !have_second))
+		if (!_state.opts().on(zsh_opt::opt::newerthanmissing) || (!have_first && !have_second))
 			return 1;
 		return truth(op == cond_op::newer ? have_first : have_second);
 	}
@@ -304,17 +305,18 @@ int tree_walking_executor::condition_files(cond_op op, std::string_view left,
 
 // `=~` (#320): POSIX ERE through the system's regcomp, compiled once per shell.
 // zsh's $MATCH, $MBEGIN, $MEND and, with groups, $match, $mbegin, $mend; or
-// bash's BASH_REMATCH under sh or ksh emulation or with bashrematch set.
+// bash's BASH_REMATCH with bashrematch set (the bash preset; #329 took away
+// the sh and ksh emulations' own claim, which zsh 5.9 does not make).
 int tree_walking_executor::condition_regex(std::string_view subject, std::string_view pattern) {
 	int flags = REG_EXTENDED;
-	if (!_state.zsh_option_on(static_cast<size_t>(zsh_opt::kCaseMatch)))
+	if (!_state.opts().on(zsh_opt::opt::casematch))
 		flags |= REG_ICASE;
 	const ::locale_t locale = collate::locale();
 	char error[256];
 	const regex_t* re = _regex_cache.get(pattern, flags, locale, error, sizeof error);
 	if (re == nullptr) {
 		report("failed to compile regex: %s", error);
-		return _state.opts().zsh ? 1 : 2;
+		return _state.opts().on(zsh_opt::opt::rematcherrorstatus) ? 2 : 1;
 	}
 
 	regmatch_t m[kMaxCaptures + 1];
@@ -332,9 +334,7 @@ int tree_walking_executor::condition_regex(std::string_view subject, std::string
 #endif
 	}
 
-	const emulation shell = _state.current_emulation().shell;
-	const bool bash_style = shell == emulation::sh || shell == emulation::ksh ||
-	                        _state.zsh_option_on(static_cast<size_t>(zsh_opt::kBashRematch));
+	const bool bash_style = _state.opts().on(zsh_opt::opt::bashrematch);
 	if (rc != 0) {
 		// bash empties BASH_REMATCH on a failed match; zsh leaves $MATCH alone.
 		if (bash_style)
@@ -456,7 +456,6 @@ int tree_walking_executor::run_conditional(const tree& t, node_index n) {
 	if (self.children_count == 0)
 		return 2;
 	expander ex = make_expander(false);
-	ex.set_glob_subst(_state.zsh_option_on(static_cast<size_t>(zsh_opt::kGlobSubst)));
 	arena_array<std::string_view> scratch{_pool, 2};
 	return condition(t, t.child_of(self, 0), ex, scratch);
 }

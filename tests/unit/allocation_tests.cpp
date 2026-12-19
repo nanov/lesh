@@ -2722,12 +2722,19 @@ TEST_F(AllocationTest, ExpandingAnArrayNeverFallsBackToTheHeap) {
 	ASSERT_TRUE(state.set_array("f", elements));
 	for (const char* src : {"echo $f", "echo \"$f[@]\"", "echo ${f[2]}", "echo ${f[2][1,2]}",
 	                        "echo $#f", "echo $f[2,3]", "echo \"$f\""}) {
-		for (const bool zsh : {false, true}) {
+		// The lesh preset, and the same with an element split and globbed
+		// (shwordsplit, globsubst) - not the sh preset, whose ksharrays makes
+		// `$f[2,3]` a glob that reads a directory.
+		namespace zo = runtime::zsh_opt;
+		const uint32_t lesh = zo::preset_flags(runtime::emulation::lesh);
+		const uint32_t split = zo::flag(zo::opt::shwordsplit) | zo::flag(zo::opt::globsubst);
+		for (const uint32_t flags : {lesh, lesh | split}) {
 			buffer_pool fresh{BUFFER_POOL_SIZE};
 			const syntax::tree t = syntax::parse(fresh, src);
 			const syntax::node_index cmd = t.child_of(t[t.root()], 0);
 			metrics::allocations().reset();
-			runtime::expander ex{fresh, state, nullptr, true, &state, &state, false, zsh};
+			runtime::expander ex{fresh, state, nullptr, true, &state, &state, false,
+			                     zo::option_flags{flags}};
 			arena_array<std::string_view> fields{fresh, 8};
 			const size_t counted = mallocs_during([&] {
 				for (uint32_t i = 0; i < t[cmd].children_count; ++i)

@@ -58,13 +58,13 @@ bool is_name(std::string_view text) noexcept {
 using attr = shell_state::attribute;
 
 // One of these builtins' diagnostics: `who: message` positioned as every
-// diagnostic is, or under `set -o zsh` as zsh positions a builtin's,
+// diagnostic is, or under zshdiagnostics as zsh positions a builtin's,
 // `(eval):local:1: message` (#285 follow-up).
 __attribute__((format(printf, 3, 4)))
 void complain(const shell_state& state, std::string_view who, const char* fmt, ...) {
 	std::va_list args;
 	va_start(args, fmt);
-	if (state.opts().zsh) {
+	if (state.opts().on(zsh_opt::opt::zshdiagnostics)) {
 		write_zsh_prefix(stderr, who);
 		std::vfprintf(stderr, fmt, args);
 	} else {
@@ -480,7 +480,7 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	if (first == nullptr)
 		return {status};
 	// zsh's `readonly` is `typeset -r` (#285 follow-up; run_declaration sends it
-	// here under `set -o zsh`), and its listings list only the readonly names,
+	// here without posixbuiltins), and its listings list only the readonly names,
 	// `name=value` bare and `typeset -r ...` with -p. The -r is taken AFTER the
 	// listing tests below, which ask whether anything else would change.
 	const bool readonly_builtin = who == "readonly";
@@ -639,9 +639,9 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		}
 		// zsh 5.9 without POSIX_BUILTINS takes the attribute away, silently,
 		// status 0, and the name is writable again (#285, verified on `zsh -f`).
-		// Without `set -o zsh` it is still bash's refusal.
+		// Under posixbuiltins (the sh, ksh and bash presets) it is still the refusal.
 		if (o.readonly_off && state.is_readonly(name)) {
-			if (!state.opts().zsh) {
+			if (state.opts().on(zsh_opt::opt::posixbuiltins)) {
 				shell_state::report_readonly(who, name);
 				status = 1;
 				continue;
@@ -705,7 +705,7 @@ std::string option_spelling(std::string_view word) {
 // shell reads it yet. zsh's alternative spellings (`dotglob`, `braceexpand`,
 // ...) are kZshOptionAliases, below.
 using zsh_opt::kTable;
-static_assert(kTable.size() <= shell_state::kRecordedOptionWords * 64);
+static_assert(zsh_opt::kRowCount <= shell_state::kRecordedOptionWords * 64);
 
 int zsh_option_row(std::string_view name) noexcept { return zsh_opt::row(name); }
 
@@ -889,29 +889,27 @@ option_change apply_zsh_option(shell_state& state, std::string_view word, bool e
 	if (row < 0)
 		return option_change::unknown;
 	const auto index = static_cast<size_t>(row);
-	state.set_recorded_option_flipped(index, enable != kTable[index].on_by_default());
+	state.set_zsh_option(index, enable);
 	return option_change::applied;
 }
 
-// `setopt` with no operand. zsh lists the options that differ from its
-// defaults, sorted by name, a default-on one as `noNAME`; the recorded ones
-// are listed exactly so. lesh's own table has its own defaults, so its
-// options are listed when they are on, in its spelling, sorted among them by
-// the zsh name they answer to (`noglob` sorts as `glob`).
+// `setopt` with no operand. zsh lists the options that differ from the
+// defaults of the emulation in force, sorted by name, a default-on one as
+// `noNAME`; every row is listed exactly so, lesh's own table's included
+// (#329: `noclobber` is the `clobber` row turned off). An option of lesh's
+// own table that no row names (`leshnici`, `autosuggest`, ...) has only
+// lesh's defaults, so it is listed when it is on.
 void list_set_options(const shell_state& state, output_sink& out) {
 	std::vector<std::pair<std::string_view, std::string>> lines;
 	for (const auto& row : shell_state::option_table()) {
-		// `monitor` is a state option, listed below from the state.
-		if (row.name.empty() || !(state.opts().*row.field) || row.name == "monitor")
+		if (row.name.empty() || !(state.opts().*row.field) || zsh_option_row(row.name) >= 0 ||
+		    (row.name.starts_with("no") && zsh_option_row(row.name.substr(2)) >= 0))
 			continue;
-		std::string_view key = row.name;
-		if (key.starts_with("no") && zsh_option_row(key.substr(2)) >= 0)
-			key.remove_prefix(2);
-		lines.emplace_back(key, std::string{row.name});
+		lines.emplace_back(row.name, std::string{row.name});
 	}
 	const emulation current = state.current_emulation().shell;
-	for (size_t i = 0; i < kTable.size(); ++i) {
-		const zsh_option& o = kTable[i];
+	for (size_t i = 0; i < zsh_opt::kRowCount; ++i) {
+		const zsh_option& o = zsh_opt::at(i);
 		// A state option is listed when it is TRUE of this shell. All five are
 		// off in zsh's table, so the plain name is all a listing ever shows.
 		if (const state_option which = state_option_named(o.name);
@@ -922,8 +920,6 @@ void list_set_options(const shell_state& state, output_sink& out) {
 		}
 		// Measured from the default of the emulation in force, as zsh's
 		// listing is: after `emulate sh`, a zsh-on `banghist` is listed.
-		if (state.zsh_option_is_lesh(i))
-			continue;
 		const bool on = state.zsh_option_on(i);
 		if (on == o.on_in(current))
 			continue;
@@ -987,8 +983,8 @@ int emulate_option_row(std::string_view word, bool& enable) {
 // depend on what is set now.
 void list_emulation(const shell_state& state, emulation e, bool fully, bool local) {
 	output_sink out{state.captured_output()};
-	for (size_t row = 0; row < kTable.size(); ++row) {
-		const zsh_option& o = kTable[row];
+	for (size_t row = 0; row < zsh_opt::kRowCount; ++row) {
+		const zsh_option& o = zsh_opt::at(row);
 		if (!o.emulated(fully))
 			continue;
 		bool on = o.on_in(e);
@@ -1011,6 +1007,10 @@ void set_local_options(shell_state& state) {
 
 } // namespace
 
+int option_row_named(std::string_view word, bool& enable) {
+	return emulate_option_row(word, enable);
+}
+
 // zsh's bin_emulate, measured against zsh -f 5.9:
 //
 //   emulate                      prints the emulation in force
@@ -1026,8 +1026,9 @@ void set_local_options(shell_state& state) {
 //                                every option back afterwards, and makes every
 //                                function defined meanwhile STICKY.
 //
-// NAME is read as zsh reads a shell's name: `bash` is sh, and anything it
-// does not know is zsh. The single-letter invocation flags zsh also takes
+// NAME is read by zsh_opt::emulation_named (#329, D3): lesh, zsh, bash, sh,
+// ksh and csh by name, `dash` as sh, then zsh's first letter, and anything
+// else is lesh - which `emulate` alone then prints. The single-letter invocation flags zsh also takes
 // here (`-x`, `-e`, ...) are refused: zsh's letters are not sh's, and lesh's
 // command line reads sh's.
 int run_emulate(shell_state& state, char** argv, source_runner run, void* self) {
@@ -1109,7 +1110,7 @@ int run_emulate(shell_state& state, char** argv, source_runner run, void* self) 
 						complain(state, who, "no such option: %s", arg);
 						return 1;
 					}
-					const zsh_option& o = kTable[static_cast<size_t>(row)];
+					const zsh_option& o = zsh_opt::at(static_cast<size_t>(row));
 					if ((o.mask & zsh_opt::X) != 0) {
 						if (refuses_change(state, o.name, enable)) {
 							complain(state, who, "can't change option: %s", arg);

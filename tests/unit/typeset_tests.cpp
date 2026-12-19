@@ -465,7 +465,6 @@ TEST_F(ExecutorTypeset, OnlyTheDeclarationBuiltinsTakeAList) {
 
 // zsh's error abort (#285, owner 2026-12-19): what `zsh -f` does, measured.
 TEST_F(ExecutorTypeset, ZshReadonlyAssignmentAbandonsTheScript) {
-	state.mutable_opts().zsh = true;
 	EXPECT_EQ(run("readonly r=1; { r=2; } 2>/dev/null; echo not reached"), 1);
 	EXPECT_EQ(capture("readonly r=1; { r=2; } 2>/dev/null; echo not reached"), "");
 	// Out of a function, a loop and a brace group alike.
@@ -475,7 +474,6 @@ TEST_F(ExecutorTypeset, ZshReadonlyAssignmentAbandonsTheScript) {
 }
 
 TEST_F(ExecutorTypeset, EveryReadonlyWriteAbortsAndAnEvalContainsIt) {
-	state.mutable_opts().zsh = true;
 	EXPECT_EQ(capture("readonly r=1; f() { :; }; "
 	                  "for c in 'r=2' 'r=2 true' 'r=2 f' 'r=2 eval :' 'typeset r=2' 'export r=2' "
 	                  "'readonly r=2' 'local r=2' 'unset r' 'r+=x' 'for r in a; do :; done' "
@@ -485,7 +483,6 @@ TEST_F(ExecutorTypeset, EveryReadonlyWriteAbortsAndAnEvalContainsIt) {
 }
 
 TEST_F(ExecutorTypeset, TheAbortStopsAtTheNearestEvalDotScriptOrSubshell) {
-	state.mutable_opts().zsh = true;
 	const std::string dot = scratch.file("ro_dot.sh");
 	{
 		std::ofstream out{dot};
@@ -501,7 +498,6 @@ TEST_F(ExecutorTypeset, TheAbortStopsAtTheNearestEvalDotScriptOrSubshell) {
 }
 
 TEST_F(ExecutorTypeset, AnExternalCommandsPrefixFailsOnlyThatCommand) {
-	state.mutable_opts().zsh = true;
 	// And zsh's `command` names an external command even where a builtin has
 	// the name.
 	EXPECT_EQ(capture("readonly r=1; { r=2 /bin/echo no; echo after $?; "
@@ -510,7 +506,6 @@ TEST_F(ExecutorTypeset, AnExternalCommandsPrefixFailsOnlyThatCommand) {
 }
 
 TEST_F(ExecutorTypeset, TheExitTrapRunsAfterTheAbortAndItsEvalIsItsOwn) {
-	state.mutable_opts().zsh = true;
 	const std::string path = scratch.file("ro_trap.txt");
 	EXPECT_EQ(run("readonly r=1; trap '{ eval \"echo trap\"; echo $?; } >" + path + "' EXIT; "
 	              "{ r=2; } 2>/dev/null; echo not reached"),
@@ -522,7 +517,6 @@ TEST_F(ExecutorTypeset, TheExitTrapRunsAfterTheAbortAndItsEvalIsItsOwn) {
 }
 
 TEST_F(ExecutorTypeset, AnInteractiveAbortAbandonsTheLine) {
-	state.mutable_opts().zsh = true;
 	state.set_interactive(true);
 	const std::string path = scratch.file("ro_interactive.txt");
 	const std::string source = "readonly r=1\n{ r=2; echo no; } >" + path +
@@ -537,13 +531,12 @@ TEST_F(ExecutorTypeset, AnInteractiveAbortAbandonsTheLine) {
 }
 
 TEST_F(ExecutorTypeset, PosixEvalDoesNotContainAReadonlyError) {
-	ASSERT_FALSE(state.opts().zsh);
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(capture("readonly r=1; eval 'r=2' 2>/dev/null; echo not reached"), "");
 	EXPECT_EQ(capture("readonly r=1; r=2 /bin/echo no 2>/dev/null; echo not reached"), "");
 }
 
 TEST_F(ExecutorTypeset, ZshPlusRMakesAReadonlyWritableAgain) {
-	state.mutable_opts().zsh = true;
 	EXPECT_EQ(capture("readonly r=1; typeset +r r; echo $?; r=2; echo $r; "
 	                  "readonly q=1; typeset +r q=7; echo $? $q; typeset -p q; "
 	                  "readonly g=1; f() { typeset +r g; g=5; echo $g; }; f; echo $g; "
@@ -552,12 +545,12 @@ TEST_F(ExecutorTypeset, ZshPlusRMakesAReadonlyWritableAgain) {
 }
 
 TEST_F(ExecutorTypeset, PosixPlusRIsStillRefused) {
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(run("readonly r=1; typeset +r r 2>/dev/null"), 1);
 	EXPECT_TRUE(state.is_readonly("r"));
 }
 
 TEST_F(ExecutorTypeset, ZshReadonlyAssignmentIsWordedAsZshWordsIt) {
-	state.mutable_opts().zsh = true;
 	EXPECT_EQ(capture("readonly r=1; eval 'echo; r=2'; "
 	                  "f() {\n  :\n  r=4\n}; eval f; typeset r=3",
 	                  "2"),
@@ -567,21 +560,19 @@ TEST_F(ExecutorTypeset, ZshReadonlyAssignmentIsWordedAsZshWordsIt) {
 }
 
 TEST_F(ExecutorTypeset, PosixReadonlyAssignmentStillExitsWithDashsWords) {
-	ASSERT_FALSE(state.opts().zsh);
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(capture("readonly r=1; r=2; echo not reached"), "");
 	EXPECT_NE(capture("readonly r=1; r=2", "2").find("r: is read only"), std::string::npos);
 	EXPECT_EQ(run("readonly q=1; q=2; echo not reached"), 2);
 }
 
 TEST_F(ExecutorTypeset, ZshReadonlyInAFunctionIsLocal) {
-	state.mutable_opts().zsh = true;
 	EXPECT_EQ(capture("g=1; f() { readonly g=2 l=3; echo $g $l; }; f; echo $g ${l-unset}; g=4; "
 	                  "echo $g"),
 	          "2 3\n1 unset\n4\n");
 }
 
 TEST_F(ExecutorTypeset, ZshReadonlyListsAsTypesetDashR) {
-	state.mutable_opts().zsh = true;
 	EXPECT_EQ(capture("x=1; readonly foo=bar novalue; a=(x y); readonly a; readonly -p; readonly"),
 	          "typeset -ar a=( x y )\ntypeset -r foo=bar\ntypeset -r novalue=''\n"
 	          "a=( x y )\nfoo=bar\nnovalue=''\n");
@@ -591,6 +582,7 @@ TEST_F(ExecutorTypeset, ZshReadonlyListsAsTypesetDashR) {
 }
 
 TEST_F(ExecutorTypeset, PosixReadonlyIsGlobalAndListsAsReadonly) {
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(capture("f() { readonly l=1; }; f; echo $l; readonly -p"), "1\nreadonly l='1'\n");
 }
 
@@ -612,7 +604,6 @@ TEST_F(ExecutorTypeset, SetoptRecordsTheZshOptionsLeshDoesNotImplement) {
 }
 
 TEST_F(ExecutorTypeset, SetoptRefusesToChangeAStateOption) {
-	state.mutable_opts().zsh = true;
 	EXPECT_EQ(capture("for o in interactive monitor zle shinstdin singlecommand stdin onecmd; do "
 	                  "setopt $o; echo $?; unsetopt $o; echo $?; done",
 	                  "2"),
@@ -628,7 +619,7 @@ TEST_F(ExecutorTypeset, SetoptRefusesToChangeAStateOption) {
 	          "1\n0\n1\n0\n1\n0\n1\n0\n1\n0\n");
 	EXPECT_FALSE(state.opts().monitor);
 	// Nothing was recorded: the listing says what is true of the shell.
-	EXPECT_EQ(capture("setopt"), "autosuggest\nhighlight\nzsh\n");
+	EXPECT_EQ(capture("setopt"), "autosuggest\nhighlight\n");
 }
 
 TEST_F(ExecutorTypeset, SetoptListsTheStateOptionsFromTheShell) {

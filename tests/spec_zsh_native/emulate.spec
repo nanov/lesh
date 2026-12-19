@@ -1,4 +1,6 @@
-# `emulate` (#286), with `set -o zsh` ON, against `zsh -f`. These cases predate
+# `emulate` (#286), in the lesh preset (#329), against `zsh -f`. A case that
+# ends by printing the emulation starts with `emulate zsh`, since a plain lesh
+# says `lesh` where zsh says `zsh` (D10). These cases predate
 # `[[` (#320), so an option is read off `setopt`'s listing, which zsh measures from
 # the defaults of the emulation in force: after `emulate sh`, an on `banghist`
 # is listed and an on `shwordsplit` is not. `opts` filters the listing to the
@@ -7,11 +9,24 @@
 
 # --- the emulation in force -----------------------------------------------------
 
---- emulate with no operand names the emulation
+--- emulate with no operand names the emulation [divergence: zsh prints zsh first; a plain lesh is in the lesh preset and says so (#329, D10)]
 emulate; emulate sh; emulate; emulate ksh; emulate; emulate csh; emulate; emulate zsh; emulate
+=== expect
+lesh
+sh
+ksh
+csh
+zsh
 
---- a name is read as zsh reads a shell's name
+--- a name is read as zsh reads a shell's name [divergence: zsh reads bash as sh and an unknown name as zsh; lesh has a bash preset and reads an unknown name as lesh (#329, D3)]
 emulate bash; emulate; emulate rksh; emulate; emulate whatever; emulate
+=== expect
+bash
+ksh
+lesh
+
+--- a name zsh's letter rule knows is read the same
+emulate rksh; emulate; emulate sh5; emulate; emulate csh; emulate; emulate zsh; emulate
 
 --- emulate sh resets the portability options and leaves the rest
 opts() { setopt | grep -xE '(no)?(shwordsplit|banghist|globsubst|ksharrays|nomatch|equals)' | tr '\n' ' '; echo; }
@@ -30,10 +45,21 @@ f() { emulate sh; }; f; opts; emulate
 
 --- emulate -L is local to the function
 opts() { setopt | grep -xE '(no)?(shwordsplit|banghist|localoptions|localtraps)' | tr '\n' ' '; echo; }
-f() { emulate -L sh; opts; emulate; }; f; opts; emulate
+emulate zsh; f() { emulate -L sh; opts; emulate; }; f; opts; emulate
 
 --- emulate -l lists what the emulation would set
-emulate -l sh | head -5; emulate -l sh | wc -l; emulate -lR ksh | wc -l; emulate -lL zsh | grep local
+zshrows() { grep -vxE '(no)?(errorabort|lastpipe|newerthanmissing|rematcherrorstatus|rematchquoteliteral|zshdiagnostics)'; }
+emulate -l sh | head -5; emulate -l sh | zshrows | wc -l; emulate -lR ksh | zshrows | wc -l; emulate -lL zsh | grep local
+
+--- emulate -l lists lesh's own options too [divergence: zsh has none of the six; lesh's options are rows like zsh's and every preset sets them (#329)]
+emulate -l sh | grep -xE '(no)?(errorabort|lastpipe|newerthanmissing|rematcherrorstatus|rematchquoteliteral|zshdiagnostics)'
+=== expect
+noerrorabort
+nolastpipe
+newerthanmissing
+norematcherrorstatus
+norematchquoteliteral
+nozshdiagnostics
 
 --- emulate with flags but no -c applies both
 opts() { setopt | grep -xE '(no)?(ignorebraces|extendedglob|cbases)' | tr '\n' ' '; echo; }
@@ -43,7 +69,7 @@ setopt ignorebraces; emulate zsh -o extendedglob +o nomatch -o cbases; opts
 
 --- emulate -c runs under the emulation and puts everything back
 opts() { setopt | grep -xE '(no)?(shwordsplit|banghist|extendedglob)' | tr '\n' ' '; echo; }
-emulate sh -c 'opts; emulate'; opts; emulate -R sh -o extendedglob -c 'opts'; opts; emulate
+emulate zsh; emulate sh -c 'opts; emulate'; opts; emulate -R sh -o extendedglob -c 'opts'; opts; emulate
 
 --- emulate -c returns the command's status
 emulate sh -c 'false'; echo $?; emulate sh -c 'return 3' 2>/dev/null; echo $?
@@ -52,7 +78,7 @@ emulate sh -c 'false'; echo $?; emulate sh -c 'return 3' 2>/dev/null; echo $?
 s=abc; emulate sh -c 'echo $s[1]'; echo $s[1]
 
 --- a bad flag changes nothing
-emulate zsh -o fixallmybugs 'print This was executed, bad' 2>/dev/null; echo $?; emulate
+emulate zsh; emulate zsh -o fixallmybugs 'print This was executed, bad' 2>/dev/null; echo $?; emulate
 
 --- emulate's diagnostics
 for args in '-o' '-c' '-L zsh -c :' '-l zsh extra' 'zsh extra' '-Q' 'zsh -o nosuch'; do
@@ -63,7 +89,7 @@ done
 
 --- a function defined under emulate -c runs under that emulation
 opts() { setopt | grep -xE '(no)?(shwordsplit|banghist|cshnullglob)' | tr '\n' ' '; echo; }
-emulate -R sh -c 'shf() { opts; emulate; }'; opts; shf; opts; emulate
+emulate zsh; emulate -R sh -c 'shf() { opts; emulate; }'; opts; shf; opts; emulate
 
 --- sticky emulations nest and come back
 opts() { setopt | grep -xE '(no)?(shwordsplit|banghist|cshnullglob)' | tr '\n' ' '; echo; }
@@ -87,7 +113,7 @@ emulate zsh -o extendedglob -o cbases -c 'outer2() { inner; opts; }'
 outer2
 
 --- a function defined inside a sticky function is sticky too
-emulate sh -c 'maker() { made() { emulate; }; }'; maker; made; emulate
+emulate zsh; emulate sh -c 'maker() { made() { emulate; }; }'; maker; made; emulate
 
 # --- LOCAL_OPTIONS and LOCAL_TRAPS ---------------------------------------------
 
@@ -112,5 +138,5 @@ f() { trap 'echo hup' HUP; }; f; trap
 d=$(mktemp -d); ln -s "$TESTEE" "$d/sh"; "$d/sh" -c 'emulate; s=abc; echo $s[1]'; rm -r "$d"
 
 --- --emulate names the emulation, and must come first with its argument
-for m in ksh bash zsh; do "$TESTEE" --emulate $m -c 'emulate; s=abc; echo $s[1]'; done
+for m in ksh sh zsh; do "$TESTEE" --emulate $m -c 'emulate; s=abc; echo $s[1]'; done
 "$TESTEE" -f --emulate sh 2>/dev/null; echo $?; "$TESTEE" --emulate 2>/dev/null; echo $?

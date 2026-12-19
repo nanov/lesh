@@ -278,6 +278,7 @@ TEST_F(ExecutorArray, AppendingAValueToAScalarConcatenates) {
 }
 
 TEST_F(ExecutorArray, AReadonlyArrayRefusesTheWriteAndTheShellGoesOn) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#329, D11)
 	state.set_interactive(true);
 	ASSERT_EQ(run("f=(a); readonly f"), 0);
 	EXPECT_EQ(run("f+=(b) 2>/dev/null"), 2);
@@ -286,6 +287,7 @@ TEST_F(ExecutorArray, AReadonlyArrayRefusesTheWriteAndTheShellGoesOn) {
 }
 
 TEST_F(ExecutorArray, TheListingsSayAnArrayInAFormTheShellReadsBack) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#329, D11)
 	ASSERT_EQ(run("f=(a 'b c' ''); readonly f"), 0);
 	EXPECT_EQ(capture("set | grep '^f='"), "f=('a' 'b c' '')\n");
 	EXPECT_EQ(capture("readonly -p | grep -A1 '^f='"), "f=('a' 'b c' '')\nreadonly f\n");
@@ -380,10 +382,18 @@ protected:
 	bool unset_is_error = false;
 	bool fatal = false;  // the last expand's expander::fatal_error()
 
+	// `zsh` false is what lesh's scripts did before #329, and what spec_zsh
+	// still runs lesh as: the lesh preset with shwordsplit and globsubst on.
 	strings expand(std::string_view src, bool zsh) {
+		uint32_t flags = zsh_opt::preset_flags(emulation::lesh);
+		if (!zsh)
+			flags |= zsh_opt::flag(zsh_opt::opt::shwordsplit) | zsh_opt::flag(zsh_opt::opt::globsubst);
+		return expand(src, zsh_opt::option_flags{flags});
+	}
+	strings expand(std::string_view src, zsh_opt::option_flags options) {
 		const tree t = parse(pool, src);
 		const node_index cmd = t.child_of(t[t.root()], 0);
-		expander ex{pool, state, nullptr, true, &state, &state, unset_is_error, zsh};
+		expander ex{pool, state, nullptr, true, &state, &state, unset_is_error, options};
 		lesh::arena_array<std::string_view> fields{pool, 8};
 		for (uint32_t i = 0; i < t[cmd].children_count; ++i)
 			std::ignore = ex.expand_word(t, t.child_of(t[cmd], i), fields);
@@ -462,11 +472,14 @@ TEST_F(ExpanderArray, SubscriptsChainLeftToRight) {
 	          (strings{"echo", "xy", "wxyz", "z"}));
 }
 
-TEST_F(ExpanderArray, WithoutTheOptionAnUnbracedSubscriptBindsOnlyToAnArray) {
+// ksharrays and posixidentifiers (#329, D6): no unbraced subscript or count
+// binds, not even to an Array - ADR-0014's Array-only fallback is gone.
+TEST_F(ExpanderArray, UnderKshArraysNoUnbracedSubscriptBinds) {
 	ASSERT_TRUE(state.set("s", "xyz"));
 	set("f", {"a", "b"});
-	EXPECT_EQ(expand("echo $s[1] $#s $nosuch[1] $f[2] $#f", false),
-	          (strings{"echo", "xyz[1]", "0s", "[1]", "b", "2"}));
+	EXPECT_EQ(expand("echo $s[1] $#s $nosuch[1] $f[2] $#f",
+	                 zsh_opt::option_flags{zsh_opt::preset_flags(emulation::sh)}),
+	          (strings{"echo", "xyz[1]", "0s", "[1]", "a", "b[2]", "0f"}));
 }
 
 TEST_F(ExpanderArray, WithTheOptionAnUnbracedSubscriptBindsToAnything) {

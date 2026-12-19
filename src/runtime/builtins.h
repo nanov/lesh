@@ -89,7 +89,7 @@ enum class source_kind : uint8_t {
 enum class failure_kind {
 	usage,        // the command line was wrong: fatal in a special builtin
 	operational,  // the command line was right and the operation failed: never fatal
-	// zsh's error abort (#285): a readonly write refused under `set -o zsh`.
+	// zsh's error abort (#285): a readonly write refused under errorabort (#329).
 	// try_run_builtin sets it with `control_flow::exit_shell`, and the executor
 	// unwinds to the nearest `eval`, dot script or subshell rather than exiting.
 	aborts,
@@ -686,6 +686,10 @@ builtin_result builtin_setopt(shell_state& state, char** argv);
 // Whether the option `word` names is on, as `[[ -o word ]]` asks (#320).
 enum class option_query { off, on, unknown };
 [[nodiscard]] option_query query_option(const shell_state& state, std::string_view word);
+// The option row (zsh_opt::at) a word names as `setopt` and `emulate -o` read
+// it - zsh's spelling rules, an alias resolved, a `no` turning it around in
+// `enable` - or -1. The command line's `-o NAME` falls back to it (#329).
+[[nodiscard]] int option_row_named(std::string_view word, bool& enable);
 builtin_result builtin_unsetopt(shell_state& state, char** argv);
 
 // `fc` (#274), whose `-s` and `-e` forms RUN a command line: `run(self,

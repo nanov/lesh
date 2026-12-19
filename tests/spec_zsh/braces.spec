@@ -1,5 +1,5 @@
-# Brace expansion (#283) against zsh. It is always on, whatever `set -o zsh`
-# says, so this file is the same in both modes; it runs in the OFF corpus.
+# Brace expansion (#283) against zsh. It is on in every preset but sh, whose
+# `ignorebraces` turns it off (#329); this corpus runs neither shell as sh.
 
 --- integer and letter ranges, lists, prefixes and suffixes
 echo {1..3} {3..1} {1..5..2} {01..03} {a..c} {a,b}x pre{1,2}post

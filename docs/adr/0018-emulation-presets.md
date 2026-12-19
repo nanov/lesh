@@ -1,0 +1,141 @@
+# ADR-0018: Emulation presets
+
+**Status:** Accepted
+**Date:** 2026-12-19
+**Supersedes:** ADR-0001's "brace expansion is always on"; ADR-0014's
+Array-only fallback for `$f[i]` and `$#f`, and its `set -o zsh` defaults;
+ADR-0016's `zsh` option and argv[0] rule; ADR-0017's keying of `[[` on
+`set -o zsh`.
+
+Issue #329. The design is `docs/research/emulation-presets-proposal.md`; the
+owner's decisions on it are the issue's comment of 2026-12-19, and they accept
+D1, D3, D4, D6-D11 and D13 as the proposal recommends.
+
+## Context
+
+Before this, one boolean, `set -o zsh`, chose between zsh's readings and sh's
+for about twenty unrelated behaviours: how an Array element splits, whether
+`readonly` is `typeset -r`, how a refused readonly write ends, how `=~` treats
+a quoted byte, which wording a diagnostic uses. It was on at the prompt and off
+in every script. `emulate` existed (ADR-0016) and set zsh's option rows, but
+lesh's behaviour mostly read the boolean, so `emulate sh` and `set +o zsh`
+did different subsets of the same job, and there was no way to ask for bash.
+
+The owner's direction: every behavioural difference is an option, a preset
+only sets options, and a plain lesh is fully zsh, scripts and `-c` included.
+
+## Decision
+
+**Six presets, one byte.** zsh's four emulations, zsh, sh, ksh and csh, plus
+lesh's bash and lesh. Each option row's mask byte is `Z S K C B L E X`: one
+bit per preset, then zsh's OPT_EMULATE and OPT_SPECIAL. The two new columns
+are derived, not written out (`with_lesh_columns`, `runtime/zsh_options.h`):
+
+- lesh = zsh on every row, with a `static_assert` that keeps it so until a row
+  is meant to differ (D13);
+- bash = sh, except that `ignorebraces` is off and `banghist` and `bashrematch`
+  are on (D1).
+
+**Lesh's own options.** Where zsh has no option for a difference, lesh adds
+one, in a second table of the same shape, `kLeshTable`, kept apart so
+`kTable` stays zsh 5.9's 185 rows:
+
+| option | on in | when on |
+|---|---|---|
+| `errorabort` | zsh, lesh, ksh, csh, bash | a refused readonly write is zsh's error abort (status 1, contained by `eval`, `.` or a subshell); an external command's prefix fails only that command |
+| `lastpipe` | zsh, lesh, ksh, csh | a pipeline's last stage runs in the shell (recorded; #331 builds it) |
+| `newerthanmissing` | sh, ksh, bash | `-nt`/`-ot`: an existing file is newer than a missing one, in `[[`, `test` and `[` alike (D7) |
+| `rematcherrorstatus` | bash | a `=~` regex that does not compile is status 2, not 1 |
+| `rematchquoteliteral` | bash | a quoted byte in a `=~` operand matches itself |
+| `zshdiagnostics` | zsh, lesh, ksh, csh | diagnostics worded as zsh words them, `(eval):1: read-only variable: r` |
+
+Each carries OPT_EMULATE, so `emulate sh` resets it as it resets zsh's
+behaviour rows. Rows are numbered across both tables (zsh's first), and
+`setopt`, `emulate`, `emulate -l`, `[[ -o ]]` and the listing read both.
+
+**What lesh reads is one word.** The seventeen rows lesh's behaviour reads
+(`shwordsplit`, `globsubst`, `ksharrays`, `posixidentifiers`,
+`posixbuiltins`, `bashrematch`, `casematch`, `ignorebraces`, the three
+`local*` rows and the six above) live in `options::flags`, a `uint32_t`
+indexed by `zsh_opt::opt`. A read is one AND. The expander copies the word once
+when it is built, and `[[` no longer looks anything up per evaluation:
+`zsh_option_on()`'s row-to-home table is built at compile time from the two
+tables, so the function-local static and its guard are gone. Every other row
+is lesh's own `set -o` field (`errexit`, `clobber` as `noclobber`, ...) or a
+recorded bit, as before.
+
+**Every branch reads its option.** The proposal's section 1 lists the 23
+places: Array elements split under `shwordsplit` and are patterns under
+`globsubst`, separately; an unbraced `$f[i]` takes no subscript under
+`ksharrays` and `$#f` no count under `posixidentifiers`, whatever `f` holds
+(D6: the Array-only fallback of ADR-0014 is gone, as zsh has none); a `[[`
+pattern's expansion is text without `globsubst`; `readonly` is `typeset -r`
+without `posixbuiltins`, which also decides `typeset +r`; and the lesh options
+above. Brace expansion is off under `ignorebraces`, which only the sh preset
+sets (D5 as the owner decided it).
+
+**Selection.** `emulate NAME`, `--emulate NAME` and argv[0]'s basename all read
+a name the same way (D3): `lesh`, `zsh`, `bash`, `sh`, `ksh`, `csh` exactly,
+and `dash` as sh; after a leading `r`, the exact names again; then zsh's first
+letter, `c` csh, `k` ksh, `s` sh, `b` bash and `z` zsh; anything else is lesh.
+A shell started under any other name, `lesh` included, is the lesh preset, at
+the prompt, in a script and under `-c`. `emulate` alone prints the preset in
+force, so a plain lesh says `lesh` (D10).
+
+**`set -o zsh` is kept as an alias.** `set -o zsh` is `emulate zsh` and
+`set +o zsh` is `emulate sh`, the same on the command line. It is no longer an
+option: `set -o` does not list it, so `set +o`'s re-inputtable listing cannot
+restore a preset by accident.
+
+**The command line applies over the preset.** `main` installs the preset
+(`-R`), then `-o zsh`/`+o zsh` if given, then only the options the command
+line named. It used to assign the whole option struct after the preset, which
+put back every row the preset had set: `lesh --emulate csh` lost csh's
+`nounset`, and a plain lesh lost zsh's `notify`. The parser finds which options
+were named with the two-seed probe it already used for `-i`: the probe starts
+with every option inverted, and a row that comes back equal in both was
+written. `-o` and `+o` also take any zsh option name (#319 item 8), applied
+after lesh's own.
+
+**The corpora run under their preset (D11).** spec_dash runs lesh as
+`--emulate sh`; spec_bash as `--emulate bash`; spec_zsh runs both shells as
+`-o shwordsplit -o globsubst +o nomatch`, which is not a preset, since sh would
+also turn on `ksharrays`; spec_zsh_native runs a plain lesh. The yash suite
+already invokes the testee as `sh`. A default-constructed `shell_state` is the
+lesh preset; a unit test asserting POSIX's answer installs sh.
+
+## Consequences
+
+- **Scripts are zsh now.** A plain `lesh script` or `lesh -c` reads as zsh
+  wherever an option decides: an unquoted Array element is one field and is
+  not globbed; `$s[1]` and `$#s` subscript and count a scalar; a refused
+  readonly write is status 1 and an `eval` contains it, worded `(eval):1:
+  read-only variable: r`; `readonly` in a function is local; `[[ ==` takes an
+  expansion as text; a quoted `=~` byte loses only its quotes; a bad regex is
+  status 1; `-nt`/`-ot` with a missing file are false, in `test` and `[` too;
+  `$-` carries `b` (`notify`). A script that wants sh says `emulate sh` or
+  runs as `sh`.
+- **Nine behaviours exist only the sh way.** `shwordsplit` for scalars,
+  `globsubst` for ordinary words, `nomatch`, `octalzeroes`, `cprecedences`,
+  `bsdecho`, `equals`, `functionargzero` and `shortloops`: the lesh preset sets
+  zsh's value, and `setopt` reports it, but lesh still behaves as sh does. Each
+  is its own ticket (D12), `shwordsplit` and `globsubst` first.
+- **The bash preset is not bash for arrays.** `ksharrays` stops the unbraced
+  subscript, but 0-based indexing and `$a` meaning `${a[0]}` are not built
+  (D6), so `$a` is still every element.
+- **`bashrematch` is not OPT_EMULATE**, as in zsh, so plain `emulate bash`
+  leaves it alone; `emulate -R bash`, `--emulate bash` and argv[0] set it.
+- `emulate -l` lists lesh's six options too, so its line counts are six more
+  than zsh's; tests/spec_zsh_native/emulate.spec records that as a divergence.
+- Conformance runs the testee as `sh`, whose preset differs from the old
+  sh start in one way that reaches a script: brace expansion is off.
+
+## Performance
+
+Measured on release, median of nine runs of a 1e6-iteration loop, before
+(1bbb6b0) and after, back to back on the same machine:
+
+| loop | before | after |
+|---|---|---|
+| `while [[ $i -lt 1000000 ]]; do i=$((i+1)); done` | 192.8 ms | 188.9 ms |
+| `while [ $i -lt 1000000 ]; do :; i=$((i+1)); done` | 391.2 ms | 384.7 ms |
