@@ -7,7 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
+#include "leshtl/function_ref.h"
 #include <span>
 #include <string>
 #include <string_view>
@@ -689,7 +689,7 @@ public:
 	// nothing, `fc -s` finds no command); the interactive session overrides it
 	// over its store.
 	virtual void for_each_event_newest_first(
-		const std::function<bool(std::string_view)>& fn) const;
+		lesh::tl::function_ref<bool(std::string_view)> fn) const;
 
 	// `fc -s` and `fc -e` (#274): the command line they ran takes the place of
 	// the `fc` line in the history, as it does in bash and zsh, so Up recalls

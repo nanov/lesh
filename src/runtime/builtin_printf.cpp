@@ -52,7 +52,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <string>
 #include <string_view>
 
 namespace lesh::runtime {
@@ -189,7 +188,7 @@ using escape::is_octal;
 //
 // `\0NNN` takes its `0` as a prefix, so `\0101` is `A`; a `\NNN` without one is
 // still octal, which is dash's reading (zsh prints `\101` as it stands).
-bool expand_b(const char* text, std::string& out) {
+bool expand_b(const char* text, tl::string& out) {
 	for (;;) {
 		const char ch = *text++;
 		if (ch == '\0')
@@ -215,10 +214,10 @@ bool expand_b(const char* text, std::string& out) {
 // shell runs one builtin at a time and `printf` runs no shell code, so nothing
 // can re-enter while these are in use.
 struct scratch {
-	std::string assigned;   // what -v will assign
-	std::string bytes;      // %b's argument, escapes expanded
-	std::string placeholder;
-	std::string padded;
+	tl::string assigned;   // what -v will assign
+	tl::string bytes;      // %b's argument, escapes expanded
+	tl::string placeholder;
+	tl::string padded;
 };
 scratch& buffers() {
 	static scratch s;
@@ -229,24 +228,28 @@ scratch& buffers() {
 // may hold a NUL, so this is dash's trick: format a run of `X`s of the same
 // length, then lay the real bytes over the run. The run is the only `X` in the
 // result - padding is spaces or zeros - so the first one found is where it is.
-[[nodiscard]] bool put_b(sink& out, std::string& spec, const int* stars, int count,
+[[nodiscard]] bool put_b(sink& out, tl::small_string& spec, const int* stars, int count,
                          std::string_view bytes) {
 	if (spec.size() == 2) {   // a bare `%b`: nothing to pad or cut
 		out.put(bytes);
 		return true;
 	}
 	scratch& s = buffers();
-	s.placeholder.assign(bytes.size(), 'X');
+	s.placeholder.resize(bytes.size());
+	if (!bytes.empty())
+		std::memset(s.placeholder.data(), 'X', bytes.size());
 	s.padded.clear();
-	spec.back() = 's';
+	spec.data()[spec.size() - 1] = 's';
 	if (!sink::append_formatted(s.padded, spec.c_str(), stars, count, s.placeholder.c_str()))
 		return false;
-	const size_t run = s.padded.find('X');
-	if (run != std::string::npos) {
+	const size_t run = s.padded.view().find('X');
+	if (run != std::string_view::npos) {
 		size_t length = 0;
 		while (run + length < s.padded.size() && s.padded[run + length] == 'X')
 			++length;
-		s.padded.replace(run, length, bytes.substr(0, length));
+		// The run is the argument's length or a precision's cut of it, so the
+		// bytes laid over it are exactly as long.
+		std::memcpy(s.padded.data() + run, bytes.data(), length);
 	}
 	out.put(s.padded);
 	return true;
@@ -260,7 +263,13 @@ enum class pass {
 
 // ONE PASS OVER THE FORMAT, consuming arguments as its conversions ask.
 pass run_format(const char* format, operands& ops, sink& out) {
-	std::string spec;   // one conversion: short enough for the string's own buffer
+	tl::small_string spec;   // one conversion: short enough for the inline buffer
+	// `j` before the conversion letter, for an intmax_t argument.
+	const auto widen = [&spec] {
+		const char letter = spec.back();
+		spec.data()[spec.size() - 1] = 'j';
+		spec.push_back(letter);
+	};
 	for (const char* f = format; *f != '\0';) {
 		const char ch = *f++;
 		if (ch == '\\') {
@@ -307,7 +316,7 @@ pass run_format(const char* format, operands& ops, sink& out) {
 			return pass::failed;
 		}
 		++f;
-		spec.assign(start, static_cast<size_t>(f - start));
+		spec.assign(std::string_view{start, static_cast<size_t>(f - start)});
 
 		bool formatted = true;
 		switch (conversion) {
@@ -330,14 +339,14 @@ pass run_format(const char* format, operands& ops, sink& out) {
 			case 'i':
 				// dash's `mklong`: the value is an intmax_t, so the C conversion
 				// is `%jd`.
-				spec.insert(spec.size() - 1, 1, 'j');
+				widen();
 				formatted = out.format(spec.c_str(), stars, count, take_signed(ops));
 				break;
 			case 'o':
 			case 'u':
 			case 'x':
 			case 'X':
-				spec.insert(spec.size() - 1, 1, 'j');
+				widen();
 				formatted = out.format(spec.c_str(), stars, count, take_unsigned(ops));
 				break;
 			case 'a':
@@ -383,7 +392,7 @@ builtin_result builtin_printf(shell_state& state, char** argv) {
 		return {kUsage};
 	}
 
-	std::string& assigned = buffers().assigned;
+	tl::string& assigned = buffers().assigned;
 	assigned.clear();
 	sink out{assigning ? &assigned : state.captured_output()};
 	operands ops{parsed.rest + 1};

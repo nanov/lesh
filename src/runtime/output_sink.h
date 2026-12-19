@@ -2,9 +2,10 @@
 
 // See output_sink.
 
+#include "leshtl/string.h"
+
 #include <cstddef>
 #include <cstdio>
-#include <string>
 #include <string_view>
 
 namespace lesh::runtime {
@@ -18,7 +19,7 @@ namespace lesh::runtime {
 // substitutions. One pointer test per append is the whole cost of the choice.
 class output_sink {
 public:
-	explicit output_sink(std::string* into = nullptr) noexcept : _into(into) {}
+	explicit output_sink(lesh::tl::string* into = nullptr) noexcept : _into(into) {}
 
 	void put(const char* text) { put(std::string_view{text}); }
 
@@ -51,7 +52,7 @@ public:
 	}
 
 	template <class T>
-	[[nodiscard]] static bool append_formatted(std::string& to, const char* spec, const int* stars,
+	[[nodiscard]] static bool append_formatted(lesh::tl::string& to, const char* spec, const int* stars,
 	                                           int count, T value) {
 		const int n = write_into(nullptr, 0, spec, stars, count, value);
 		if (n <= 0)
@@ -82,7 +83,7 @@ private:
 		}
 	}
 
-	std::string* _into;
+	lesh::tl::string* _into;
 };
 
 } // namespace lesh::runtime

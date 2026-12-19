@@ -3,6 +3,8 @@
 
 #include "runtime/diagnostic.h"
 #include "substrate/numeric.h"
+#include "leshtl/decimal.h"
+#include "leshtl/nul_terminated.h"
 
 #include <algorithm>
 #include <array>
@@ -24,7 +26,6 @@
 #if LESH_ALIAS_ASAN
 #include <sanitizer/asan_interface.h>
 #endif
-#include <string>
 #include <tuple>
 #include <climits>
 #include <pwd.h>
@@ -44,22 +45,19 @@ namespace {
 // This process's own executable path. There is no portable call for it: macOS has
 // _NSGetExecutablePath, Linux has /proc/self/exe. Both are one line, and the
 // alternative - trusting argv[0] - is wrong the moment the shell is found on PATH.
-std::string resolve_own_path() {
+tl::string resolve_own_path() {
+	// PATH_MAX on the stack: a longer path is one no exec could have named.
+	char buffer[PATH_MAX];
 #if defined(__APPLE__)
-	uint32_t size = 0;
-	_NSGetExecutablePath(nullptr, &size);  // asks for the required length
-	std::string buffer(size, '\0');
-	if (size == 0 || _NSGetExecutablePath(buffer.data(), &size) != 0)
+	uint32_t size = sizeof buffer;
+	if (_NSGetExecutablePath(buffer, &size) != 0)
 		return {};
-	buffer.resize(std::strlen(buffer.c_str()));
-	return buffer;
+	return tl::string{std::string_view{buffer}};
 #else
-	std::string buffer(4096, '\0');
-	const ssize_t got = readlink("/proc/self/exe", buffer.data(), buffer.size() - 1);
+	const ssize_t got = readlink("/proc/self/exe", buffer, sizeof buffer - 1);
 	if (got <= 0)
 		return {};
-	buffer.resize(static_cast<size_t>(got));
-	return buffer;
+	return tl::string{std::string_view{buffer, static_cast<size_t>(got)}};
 #endif
 }
 
@@ -70,7 +68,7 @@ std::string resolve_own_path() {
 thread_local const char* t_refusal = nullptr;
 // A refusal that names the value (#262), worded into storage that outlives the
 // call so `report_readonly` can print it.
-thread_local std::string t_refusal_text;
+thread_local tl::string t_refusal_text;
 // Whether the last report_readonly was for a readonly variable, for the
 // executor's assignment error to ask (take_readonly_report).
 thread_local bool t_readonly_reported = false;
@@ -170,7 +168,7 @@ shell_state::shell_state() {
 	// It was missing, and the yash signal tests use `kill -s SIG $PPID` from a child
 	// shell for every case whose sender is another process: ninety of the 180 cases
 	// per file could not send the signal at all.
-	_vars.insert_or_assign("PPID", variable{std::to_string(getppid()), false});
+	_vars.insert_or_assign("PPID", variable{tl::decimal{getppid()}, false});
 
 	// zsh's four id parameters (#347): C02cond's %prep runs `chgrp $EGID`.
 	// SEEDED, not answered per read: the ids change only through setuid(2),
@@ -181,7 +179,7 @@ shell_state::shell_state() {
 	// value. Not exported, in every preset - zsh's sh emulation keeps them too.
 	for (const auto& [name, id] : {std::pair{"UID", ::getuid()}, std::pair{"EUID", ::geteuid()},
 	                               std::pair{"GID", ::getgid()}, std::pair{"EGID", ::getegid()}})
-		_vars.insert_or_assign(name, variable{std::to_string(id), false});
+		_vars.insert_or_assign(name, variable{tl::decimal{id}, false});
 
 	// POSIX: OPTIND is initialised to 1 when the shell is invoked - which is why
 	// this OVERRIDES an inherited value rather than importing it, and why it is
@@ -230,8 +228,8 @@ shell_state::shell_state() {
 	// plausible pathname with an empty string would lose the last thing known.
 	if (std::string_view inherited;
 	    !lookup("PWD", inherited) || !names_current_directory(inherited)) {
-		if (std::string here = physical_working_directory(); !here.empty())
-			_vars.insert_or_assign("PWD", variable{std::move(here), true});
+		if (const tl::string here = physical_working_directory(); !here.empty())
+			_vars.insert_or_assign("PWD", variable{here, true});
 	}
 
 	//
@@ -503,8 +501,8 @@ bool shell_state::lookup_global_alias(std::string_view name, std::string_view& v
 	return true;
 }
 
-std::vector<shell_state::alias_row> shell_state::aliases() const {
-	std::vector<alias_row> rows;
+tl::vector<shell_state::alias_row> shell_state::aliases() const {
+	tl::vector<alias_row> rows;
 	rows.reserve(_aliases.size());
 	_aliases.for_each([&](std::string_view name, const alias_entry& entry) {
 		rows.push_back({name, entry.value()});
@@ -515,8 +513,8 @@ std::vector<shell_state::alias_row> shell_state::aliases() const {
 	return rows;
 }
 
-std::vector<std::string_view> shell_state::function_names() const {
-	std::vector<std::string_view> names;
+tl::vector<std::string_view> shell_state::function_names() const {
+	tl::vector<std::string_view> names;
 	names.reserve(_functions.size());
 	_functions.for_each(
 		[&](std::string_view name, const function_definition&) { names.push_back(name); });
@@ -718,17 +716,17 @@ std::string_view shell_state::home_directory() const {
 bool shell_state::home_directory_of(std::string_view user, std::string_view& out) const {
 	if (user.empty())
 		return false;
-	if (const std::string* const cached = _user_homes.find(user)) {
+	if (const tl::string* const cached = _user_homes.find(user)) {
 		if (cached->empty())
 			return false;
 		out = *cached;
 		return true;
 	}
 	// getpwnam wants a NUL-terminated name, and a string_view is not one.
-	const std::string name{user};
+	const tl::nul_terminated name{user};
 	const struct passwd* entry = ::getpwnam(name.c_str());
-	const std::string& home = *_user_homes.try_emplace(
-		user, entry != nullptr && entry->pw_dir != nullptr ? entry->pw_dir : "").first;
+	const tl::string& home = *_user_homes.try_emplace(
+		user, std::string_view{entry != nullptr && entry->pw_dir != nullptr ? entry->pw_dir : ""}).first;
 	if (home.empty())
 		return false;
 	out = home;
@@ -746,7 +744,7 @@ std::string_view shell_state::ifs() const {
 	if (_ifs_entry == nullptr) {
 		const auto it = _vars.find("IFS");
 		if (it == nullptr)
-			return _ifs_default;
+			return kIfsDefault;
 		_ifs_entry = it;
 	}
 	// POSIX: when IFS is unset, splitting behaves as if it were space-tab-newline.
@@ -755,7 +753,7 @@ std::string_view shell_state::ifs() const {
 	// readonly-only entry is unset and an Array is not a scalar.
 	if (_ifs_entry->assigned && _ifs_entry->array_slot == 0)
 		return _ifs_entry->value;
-	return _ifs_default;
+	return kIfsDefault;
 }
 
 namespace {
@@ -805,13 +803,13 @@ bool shell_state::names_current_directory(std::string_view path) {
 	// `/tmp` and `/private/tmp` are one directory and these two numbers say so.
 	struct stat named{};
 	struct stat here{};
-	const std::string terminated{path};   // stat needs a NUL, string_view has none
+	const tl::nul_terminated terminated{path};   // stat needs a NUL, string_view has none
 	if (::stat(terminated.c_str(), &named) != 0 || ::stat(".", &here) != 0)
 		return false;
 	return named.st_dev == here.st_dev && named.st_ino == here.st_ino;
 }
 
-std::string shell_state::physical_working_directory() {
+tl::string shell_state::physical_working_directory() {
 	// PATH_MAX on the stack rather than getcwd's allocating GNU extension, which is
 	// not portable, and rather than a growing loop, which would answer a question
 	// nothing here asks: a pathname the kernel cannot fit in PATH_MAX is one no
@@ -819,22 +817,22 @@ std::string shell_state::physical_working_directory() {
 	char buffer[PATH_MAX];
 	if (::getcwd(buffer, sizeof buffer) == nullptr)
 		return {};
-	return std::string{buffer};
+	return tl::string{std::string_view{buffer}};
 }
 
-std::string shell_state::logical_working_directory() const {
+tl::string shell_state::logical_working_directory() const {
 	std::string_view pwd;
 	const bool has_pwd = lookup("PWD", pwd);
 	if (has_pwd && names_current_directory(pwd))
-		return std::string{pwd};
-	std::string here = physical_working_directory();
+		return tl::string{pwd};
+	tl::string here = physical_working_directory();
 	// getcwd cannot answer once the directory is REMOVED under the shell, and
 	// PWD cannot be stat()ed either - but it is still the last place the shell
 	// knowingly went. Answering "" there made `cd ..` join `..` onto nothing and
 	// land in `/` (#273 B-9). bash, dash and zsh all keep the text: `pwd` prints
 	// it and `cd ..` lands in the surviving parent, or fails when that is gone too.
 	if (here.empty() && has_pwd && is_canonical_absolute(pwd))
-		return std::string{pwd};
+		return tl::string{pwd};
 	return here;
 }
 
@@ -1100,8 +1098,8 @@ bool shell_state::take_readonly_report() noexcept {
 	return reported;
 }
 
-std::vector<shell_state::variable_row> shell_state::variables() const {
-	std::vector<variable_row> rows;
+tl::vector<shell_state::variable_row> shell_state::variables() const {
+	tl::vector<variable_row> rows;
 	rows.reserve(_vars.size());
 	_vars.for_each([&](std::string_view name, const variable& var) {
 		variable_row row{name, var.value, var.assigned, var.exported, var.readonly, false, {}};
@@ -1208,7 +1206,7 @@ void shell_state::note_history_setting(std::string_view name,
 bool shell_state::set_optind(size_t index, size_t offset) {
 	// set() clears the offset unconditionally, so the offset getopts wants to keep
 	// is written back AFTER the index. Ordering, not redundancy.
-	if (!set("OPTIND", std::to_string(index)))
+	if (!set("OPTIND", tl::decimal{index}))
 		return false;
 	_getopts_offset = offset;
 	return true;
@@ -1341,8 +1339,8 @@ void shell_state::release_array(variable& v) noexcept {
 	// enough that holding them for a name that may never come back is the cost.
 	constexpr size_t kKeep = 64 * 1024;
 	if (a.bytes.capacity() > kKeep || a.ends.capacity() * sizeof(uint32_t) > kKeep) {
-		std::vector<char>().swap(a.bytes);
-		std::vector<uint32_t>().swap(a.ends);
+		tl::vector<char>().swap(a.bytes);
+		tl::vector<uint32_t>().swap(a.ends);
 	} else {
 		a.bytes.clear();
 		a.ends.clear();
@@ -1426,11 +1424,11 @@ bool shell_state::fill_array(variable& v, std::span<const std::string_view> elem
 		a = &storage_of(v);
 	} else if (onto_scalar) {
 		// `s=x; s+=(y z)` is `(x y z)`: the scalar becomes the first element.
-		std::string scalar = std::move(v.value);
+		const tl::small_string scalar = std::move(v.value);
 		a = &make_array(v);
 		a->bytes.reserve(total);
 		a->ends.reserve(count);
-		a->bytes.insert(a->bytes.end(), scalar.begin(), scalar.end());
+		a->bytes.append(scalar.data(), scalar.size());
 		a->ends.push_back(static_cast<uint32_t>(a->bytes.size()));
 	} else {
 		a = &make_array(v);
@@ -1440,7 +1438,7 @@ bool shell_state::fill_array(variable& v, std::span<const std::string_view> elem
 		a->ends.reserve(count);
 	}
 	for (const std::string_view e : elements) {
-		a->bytes.insert(a->bytes.end(), e.begin(), e.end());
+		a->bytes.append(e.data(), e.size());
 		a->ends.push_back(static_cast<uint32_t>(a->bytes.size()));
 	}
 	v.assigned = true;
@@ -1516,12 +1514,14 @@ bool shell_state::replace_elements(array_storage& a, size_t first, size_t last,
 	// A value read out of this very Array - `f[1]=$f[2]` - views the bytes the
 	// move below shifts, so it is copied out first. Rare, and the one case that
 	// pays for a copy.
-	std::vector<std::string> held;
+	tl::vector<tl::string> held;
 	const char* const lo = a.bytes.data();
 	const char* const hi = lo + a.bytes.size();
 	for (const std::string_view e : with) {
 		if (!e.empty() && e.data() < hi && e.data() + e.size() > lo) {
-			held.assign(with.begin(), with.end());
+			held.reserve(with.size());
+			for (const std::string_view one : with)
+				held.emplace_back(one);
 			break;
 		}
 	}
@@ -1619,12 +1619,12 @@ bool shell_state::set_element(std::string_view name, int64_t index, std::string_
 
 bool shell_state::append_element(std::string_view name, int64_t index, std::string_view value) {
 	parameter_value now;
-	std::string joined;
+	tl::string joined;
 	if (lookup_value(name, now) && now.is_array) {
 		const int64_t count = now.elements.count;
 		const int64_t i = index < 0 ? count + 1 + index : index;
 		if (i >= 1 && i <= count)
-			joined = now.elements[static_cast<uint32_t>(i - 1)];
+			joined.assign(now.elements[static_cast<uint32_t>(i - 1)]);
 	}
 	joined.append(value);
 	return set_element(name, index, joined);
@@ -1883,16 +1883,20 @@ size_t character_offset(std::string_view text, size_t index) noexcept {
 
 // zsh's -L: leading blanks dropped (and zeros, with -Z), then cut or padded
 // with blanks on the right to `width` characters.
-void justify_left(std::string& value, uint32_t width, bool drop_zeros) {
+void justify_left(tl::small_string& value, uint32_t width, bool drop_zeros) {
+	std::string_view text = value;
 	size_t from = 0;
-	while (from < value.size() && (is_blank(value[from]) || (drop_zeros && value[from] == '0')))
+	while (from < text.size() && (is_blank(text[from]) || (drop_zeros && text[from] == '0')))
 		++from;
-	value.erase(0, from);
-	const size_t n = characters(value);
-	if (n > width)
-		value.resize(character_offset(value, width));
-	else
-		value.append(width - n, ' ');
+	text.remove_prefix(from);
+	const size_t n = characters(text);
+	if (n > width) {
+		value.assign(text.substr(0, character_offset(text, width)));
+		return;
+	}
+	value.assign(text);
+	for (size_t i = n; i < width; ++i)
+		value.push_back(' ');
 }
 
 // zsh's -R and -Z (params.c, getstrvalue): padded on the left to `width`, or
@@ -1900,10 +1904,11 @@ void justify_left(std::string& value, uint32_t width, bool drop_zeros) {
 // leading blanks (and an integer's minus sign), a digit comes next - and pads
 // AFTER those blanks and that sign, so ` 43` is ` 000000043` and an integer's
 // `-42` is `-000000042`.
-void justify_right(std::string& value, uint32_t width, bool zeros, bool numeric) {
-	const size_t n = characters(value);
+void justify_right(tl::small_string& value, uint32_t width, bool zeros, bool numeric) {
+	const std::string_view text = value;
+	const size_t n = characters(text);
 	if (n >= width) {
-		value.erase(0, character_offset(value, n - width));
+		value.assign(text.substr(character_offset(text, n - width)));
 		return;
 	}
 	size_t prefix = 0;
@@ -1917,13 +1922,17 @@ void justify_right(std::string& value, uint32_t width, bool zeros, bool numeric)
 		prefix = t;
 		zero = t < value.size() && (numeric || (value[t] >= '0' && value[t] <= '9'));
 	}
-	value.insert(prefix, width - n, zero ? '0' : ' ');
+	tl::small_string padded{text.substr(0, prefix)};
+	for (size_t i = n; i < width; ++i)
+		padded.push_back(zero ? '0' : ' ');
+	padded.append(text.substr(prefix));
+	value = std::move(padded);
 }
 
 } // namespace
 
 bool shell_state::derive_value(uint8_t attrs, uint32_t width, std::string_view raw,
-                               std::string& out, bool evaluate_integer) {
+                               tl::small_string& out, bool evaluate_integer) {
 	out.assign(raw);
 	if (evaluate_integer && (attrs & attr_integer) != 0) {
 		// Blank is zero, as `$((  ))` is.
@@ -1940,11 +1949,13 @@ bool shell_state::derive_value(uint8_t attrs, uint32_t width, std::string_view r
 			}
 			number = r.value;
 		}
-		out = std::to_string(number);
+		out.assign(tl::decimal{number});
 	}
 	if ((attrs & (attr_lower | attr_upper)) != 0) {
 		const bool upper = (attrs & attr_upper) != 0;
-		for (char& c : out) {
+		char* const bytes = out.data();
+		for (size_t i = 0; i < out.size(); ++i) {
+			char& c = bytes[i];
 			if (upper && c >= 'a' && c <= 'z')
 				c = static_cast<char>(c - 'a' + 'A');
 			else if (!upper && c >= 'A' && c <= 'Z')
@@ -1965,7 +1976,7 @@ bool shell_state::set_with_attributes(variable& v, std::string_view name, std::s
 	if (found == nullptr)
 		found = _attribute_extras.try_emplace(name).first;
 	attribute_extra& extra = *found;
-	std::string number;
+	tl::small_string number;
 	if ((v.attrs & attr_integer) != 0) {
 		if (!derive_value(attr_integer, 0, value, number, true))
 			return false;
@@ -1973,11 +1984,11 @@ bool shell_state::set_with_attributes(variable& v, std::string_view name, std::s
 	}
 	// The text as assigned is kept; an integer keeps the number it came to, so
 	// `typeset -p` prints `i=3` for `i=1+2`, as zsh does.
-	std::string raw{value};
+	tl::small_string raw{value};
 	// zsh: a -L, -R or -Z with no width takes the first value's.
 	if (extra.width == 0 && (v.attrs & (attr_left | attr_right | attr_zero)) != 0)
 		extra.width = static_cast<uint32_t>(characters(raw));
-	std::string shown;
+	tl::small_string shown;
 	if (!derive_value(v.attrs, extra.width, raw, shown, false))
 		return false;
 	extra.raw = std::move(raw);
@@ -2003,7 +2014,7 @@ void shell_state::clear_attributes(variable& v, std::string_view name) noexcept 
 void shell_state::make_unique(variable& v) {
 	array_storage& a = storage_of(v);
 	const array_view view{a.bytes.data(), a.ends.data(), static_cast<uint32_t>(a.ends.size())};
-	std::vector<std::string_view> kept;
+	tl::vector<std::string_view> kept;
 	kept.reserve(view.count);
 	for (uint32_t i = 0; i < view.count; ++i) {
 		const std::string_view e = view[i];
@@ -2014,7 +2025,7 @@ void shell_state::make_unique(variable& v) {
 		return;
 	array_storage fresh;
 	for (const std::string_view e : kept) {
-		fresh.bytes.insert(fresh.bytes.end(), e.begin(), e.end());
+		fresh.bytes.append(e.data(), e.size());
 		fresh.ends.push_back(static_cast<uint32_t>(fresh.bytes.size()));
 	}
 	a = std::move(fresh);
@@ -2077,7 +2088,7 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 		v.attrs = now;
 		return true;
 	}
-	std::string raw;
+	tl::small_string raw;
 	if ((v.attrs & kValueAttributes) != 0) {
 		const auto extra = _attribute_extras.find(name);
 		if (extra != nullptr)
@@ -2115,15 +2126,17 @@ bool shell_state::append_scalar(std::string_view name, std::string_view value) {
 		if (it != nullptr && it->assigned && it->array_slot == 0 &&
 		    (it->attrs & kValueAttributes) != 0) [[unlikely]] {
 			const auto extra = _attribute_extras.find(name);
-			std::string joined = extra != nullptr ? extra->raw
-			                                                      : it->value;
+			const std::string_view was = extra != nullptr ? extra->raw.view() : it->value.view();
+			tl::string joined;
 			// zsh: `+=` on an integer adds.
 			if ((it->attrs & attr_integer) != 0) {
-				joined.insert(0, "(");
+				joined.push_back('(');
+				joined.append(was);
 				joined.append(")+(");
 				joined.append(value);
 				joined.push_back(')');
 			} else {
+				joined.append(was);
 				joined.append(value);
 			}
 			return set(name, joined);
@@ -2132,7 +2145,7 @@ bool shell_state::append_scalar(std::string_view name, std::string_view value) {
 	std::string_view previous;
 	if (lookup(name, previous)) {
 		// A copy, because the write replaces the bytes `previous` views.
-		std::string joined{previous};
+		tl::string joined{previous};
 		joined.append(value);
 		return set(name, joined);
 	}
@@ -2176,7 +2189,7 @@ bool shell_state::make_local(std::string_view name) {
 	shadowed record;
 	record.name_at = static_cast<uint32_t>(_shadowed_names.size());
 	record.name_size = static_cast<uint32_t>(name.size());
-	_shadowed_names.insert(_shadowed_names.end(), name.begin(), name.end());
+	_shadowed_names.append(name.data(), name.size());
 	if (it == nullptr) {
 		_shadowed.push_back(std::move(record));
 		fresh();
@@ -2227,7 +2240,7 @@ void shell_state::leave_function_scope(bool restore_options) noexcept {
 				it = nullptr;
 			}
 		}
-		const std::string* restored = nullptr;
+		const tl::small_string* restored = nullptr;
 		if (record.existed) {
 			if (it == nullptr)
 				it = _vars.try_emplace(name).first;
@@ -2395,7 +2408,7 @@ void shell_state::restore_call(uint32_t level, bool restore_options) noexcept {
 		saved_trap& t = _saved_traps.back();
 		switch (t.how) {
 		case disposition::handler:
-			_signals.set_trap(t.signo, std::move(t.command));
+			_signals.set_trap(t.signo, t.command);
 			break;
 		case disposition::ignore:
 			_signals.set_ignore(t.signo);
@@ -2418,7 +2431,7 @@ void shell_state::note_trap_change(int signo) {
 		if (_saved_traps[i].signo == signo)
 			return;
 	_saved_traps.push_back({level, signo, _signals.disposition_of(signo),
-	                        std::string{_signals.trap_command(signo)}});
+	                        tl::string{_signals.trap_command(signo)}});
 	_restore_through = std::max(_restore_through, level);
 }
 

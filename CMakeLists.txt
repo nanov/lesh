@@ -185,11 +185,14 @@ add_library(lesh_leshtl INTERFACE
 	src/leshtl/argument_stack.h
 	src/leshtl/arena_array.h
 	src/leshtl/arena_blocks.h
+	src/leshtl/decimal.h
 	src/leshtl/function_ref.h
 	src/leshtl/hash.h
 	src/leshtl/heap.h
 	src/leshtl/inline_vector.h
 	src/leshtl/name_table.h
+	src/leshtl/nul_terminated.h
+	src/leshtl/small_string.h
 	src/leshtl/stable_bytes.h
 	src/leshtl/string.h
 	src/leshtl/vector.h)
@@ -334,7 +337,6 @@ add_library(lesh_substrate STATIC
 	src/substrate/log.cpp
 	src/substrate/log.h
 	src/substrate/measure.h
-	src/substrate/traits.h
 	src/substrate/unicode_tables.h)
 target_link_libraries(lesh_substrate PUBLIC lesh_leshtl)
 

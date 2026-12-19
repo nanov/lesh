@@ -1,9 +1,10 @@
 #pragma once
 
+#include "leshtl/string.h"
+#include "leshtl/vector.h"
+
 #include <csignal>
-#include <string>
 #include <string_view>
-#include <vector>
 
 namespace lesh::runtime {
 
@@ -54,7 +55,7 @@ public:
 
 	// Records `command` as the trap for `signo`. An empty command means ignore;
 	// resetting to default is reset().
-	void set_trap(int signo, std::string command);
+	void set_trap(int signo, std::string_view command);
 	void set_ignore(int signo);
 	void reset(int signo);
 
@@ -218,7 +219,7 @@ private:
 
 	struct entry {
 		disposition how = disposition::default_action;
-		std::string command;
+		lesh::tl::string command;
 		// Ignored when this PROCESS started, read from the kernel in the constructor.
 		// A plain bool and not volatile sig_atomic_t: nothing in signal context ever
 		// looks at it - the readers are this class and the `trap` builtin, both of
@@ -244,7 +245,7 @@ private:
 	// which is the caller's business.
 	[[nodiscard]] bool interactive_default(int signo) const;
 
-	std::vector<entry> _entries;
+	lesh::tl::vector<entry> _entries;
 	bool _interactive = false;
 	bool _interactive_defaults = false;
 };

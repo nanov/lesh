@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <utility>
-#include <vector>
+#include "leshtl/vector.h"
 
 namespace lesh::runtime {
 
@@ -68,7 +68,7 @@ struct invocation {
 	// `-o NAME` for a name only the zsh option table knows (#319 item 8:
 	// `lesh -o shwordsplit`), as rows of zsh_opt::at and the value asked
 	// for, in command-line order. Applied after `options_named`.
-	std::vector<std::pair<uint16_t, bool>> zsh_options;
+	lesh::tl::vector<std::pair<uint16_t, bool>> zsh_options;
 	// Whether `-o vi`, `-o emacs` or either's `+o` was named (#262): if not, an
 	// interactive shell starts in emacs, as bash and zsh do.
 	bool editing_mode_named = false;

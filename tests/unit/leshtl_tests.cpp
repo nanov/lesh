@@ -1,4 +1,7 @@
 #include "leshtl/argument_stack.h"
+#include "leshtl/decimal.h"
+#include "leshtl/nul_terminated.h"
+#include "leshtl/small_string.h"
 #include "leshtl/function_ref.h"
 #include "leshtl/heap.h"
 #include "leshtl/hash.h"
@@ -10,6 +13,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -551,6 +555,99 @@ TEST(LeshtlStableBytes, AViewSurvivesEveryLaterKeep) {
 	EXPECT_EQ(bytes.bytes_kept(), 17u + 5000u * 40u + huge.size());
 }
 
+TEST(LeshtlSmallString, UpTo23BytesStayInlineAndTheNulIsAlwaysThere) {
+	lesh::tl::small_string s;
+	EXPECT_TRUE(s.empty());
+	EXPECT_FALSE(s.on_heap());
+	EXPECT_STREQ(s.c_str(), "");
+	for (size_t n = 0; n <= lesh::tl::small_string::inline_capacity; ++n) {
+		const std::string text(n, 'q');
+		s.assign(text);
+		ASSERT_FALSE(s.on_heap()) << n;
+		ASSERT_EQ(s.view(), text) << n;
+		ASSERT_EQ(std::strlen(s.c_str()), n) << n;
+	}
+	s.assign(long_text(1));
+	EXPECT_TRUE(s.on_heap());
+	EXPECT_EQ(s.view(), long_text(1));
+	EXPECT_EQ(std::strlen(s.c_str()), 40u);
+}
+
+TEST(LeshtlSmallString, AWriteThatFitsReusesTheBlockItHas) {
+	// What `i=$((i+1))` and every re-set of a long value lean on (#276).
+	lesh::tl::small_string s{std::string_view{long_text(2)}};
+	const char* const block = s.data();
+	s.assign("short");
+	EXPECT_EQ(s.data(), block);
+	EXPECT_EQ(s.view(), "short");
+	s.assign(long_text(3));
+	EXPECT_EQ(s.data(), block);
+	EXPECT_EQ(s.view(), long_text(3));
+	s.reset();
+	EXPECT_FALSE(s.on_heap());
+	EXPECT_TRUE(s.empty());
+}
+
+TEST(LeshtlSmallString, OwnBytesAcrossGrowthAndCopiesAreValues) {
+	lesh::tl::small_string s{std::string_view{"abcdefghij"}};
+	s.assign(s.view().substr(3));   // its own bytes, inline
+	EXPECT_EQ(s.view(), "defghij");
+	for (int i = 0; i < 6; ++i)
+		s.append(s.view());          // its own bytes, across growth each time
+	EXPECT_EQ(s.size(), 7u * 64u);
+	const std::string_view grown = s;
+	EXPECT_EQ(grown.substr(0, 14), "defghijdefghij");
+	s.append(lesh::tl::decimal{-42});
+	EXPECT_TRUE(s.view().ends_with("-42"));
+	lesh::tl::small_string copy{s};
+	copy.push_back('!');
+	EXPECT_EQ(copy.size(), s.size() + 1);
+	lesh::tl::small_string moved{std::move(copy)};
+	EXPECT_TRUE(copy.empty());
+	EXPECT_FALSE(copy.on_heap());
+	EXPECT_EQ(moved.back(), '!');
+	lesh::tl::small_string inline_moved{std::string_view{"tiny"}};
+	moved = std::move(inline_moved);
+	EXPECT_EQ(moved.view(), "tiny");
+	EXPECT_FALSE(moved.on_heap());
+}
+
+TEST(LeshtlDecimal, EverySixtyFourBitIntegerAndItsSign) {
+	EXPECT_EQ(lesh::tl::decimal{0}.view(), "0");
+	EXPECT_EQ(lesh::tl::decimal{-1}.view(), "-1");
+	EXPECT_EQ(lesh::tl::decimal{INT64_MIN}.view(), "-9223372036854775808");
+	EXPECT_EQ(lesh::tl::decimal{UINT64_MAX}.view(), "18446744073709551615");
+	EXPECT_STREQ(lesh::tl::decimal{1234u}.c_str(), "1234");
+}
+
+TEST(LeshtlNulTerminated, ShortOnTheStackLongOnTheHeapBothTerminated) {
+	const std::string_view path = std::string_view{"/etc/hosts and more"}.substr(0, 10);
+	const lesh::tl::nul_terminated shortish{path};
+	EXPECT_STREQ(shortish.c_str(), "/etc/hosts");
+	const std::string huge(5000, 'z');
+	const lesh::tl::nul_terminated big{huge};
+	EXPECT_EQ(std::strlen(big.c_str()), 5000u);
+}
+
+TEST(LeshtlVector, EraseInsertAndEraseIfKeepTheOrder) {
+	lesh::tl::vector<std::string> v;
+	for (int i = 0; i < 6; ++i)
+		v.push_back(long_text(i));
+	v.erase(v.begin() + 1);
+	v.insert(v.begin(), long_text(9));
+	ASSERT_EQ(v.size(), 6u);
+	EXPECT_EQ(v[0], long_text(9));
+	EXPECT_EQ(v[1], long_text(0));
+	EXPECT_EQ(v[2], long_text(2));
+	EXPECT_EQ(lesh::tl::erase_if(v, [](const std::string& s) { return s == long_text(2); }), 1u);
+	EXPECT_EQ(lesh::tl::erase(v, long_text(9)), 1u);
+	ASSERT_EQ(v.size(), 4u);
+	EXPECT_EQ(v[0], long_text(0));
+	EXPECT_EQ(v[3], long_text(5));
+	v.erase(v.begin() + 1, v.end());
+	EXPECT_EQ(v.size(), 1u);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -584,6 +681,9 @@ std::filesystem::path guard_root() {
 
 constexpr std::string_view kMigrated[] = {
 	"src/leshtl/",
+	// Whole directories since #350 stage 6a: every file under them is clean.
+	"src/substrate/",
+	"src/syntax/",
 	// Clean on 2026-12-19, when stage 1 measured the tree file by file.
 	"src/fiber/minicoro.cpp",
 	"src/fiber/scheduler.cpp",
@@ -635,24 +735,6 @@ constexpr std::string_view kMigrated[] = {
 	"src/runtime/pattern.cpp",
 	"src/runtime/pattern.h",
 	"src/runtime/zsh_options.h",
-	"src/substrate/abi_status.h",
-	"src/substrate/args.cpp",
-	"src/substrate/args.h",
-	"src/substrate/assert.h",
-	"src/substrate/char_utils.h",
-	"src/substrate/collate.h",
-	"src/substrate/file_watch.cpp",
-	"src/substrate/fork_guard.h",
-	"src/substrate/grapheme.h",
-	"src/substrate/measure.h",
-	"src/substrate/numeric.h",
-	"src/substrate/unicode_tables.h",
-	"src/syntax/ast.h",
-	"src/syntax/lexer.cpp",
-	"src/syntax/lexer.h",
-	"src/syntax/parser.h",
-	"src/syntax/source_map.h",
-	"src/syntax/token.h",
 	// Clean on 2026-12-19, #350 stage 5: the history store and the files under it.
 	"src/ui/history/blob.cpp",
 	"src/ui/history/blob.h",
@@ -680,6 +762,23 @@ constexpr std::string_view kMigrated[] = {
 	"src/ui/shell_side.h",
 	"src/ui/tty.cpp",
 	"src/ui/tty.h",
+	// Clean on 2026-12-19, #350 stage 6a: the lower layers.
+	"src/runtime/builtin_printf.cpp",
+	"src/runtime/builtin_typeset.cpp",
+	"src/runtime/executor.cpp",
+	"src/runtime/executor.h",
+	"src/runtime/output_sink.h",
+	"src/runtime/shell_state.cpp",
+	"src/runtime/shell_state.h",
+	"src/runtime/signals.cpp",
+	"src/runtime/signals.h",
+	"src/main.cpp",
+	"src/runtime/builtins_utility.cpp",
+	"src/runtime/conditional.cpp",
+	"src/runtime/history_store.cpp",
+	"src/runtime/history_store.h",
+	"src/runtime/invocation.h",
+	"src/runtime/regex_cache.h",
 };
 
 // The one file that may call the C library's allocator by name.

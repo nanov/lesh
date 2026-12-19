@@ -9,6 +9,8 @@
 #include "substrate/args.h"
 #include "substrate/char_utils.h"
 #include "substrate/numeric.h"
+#include "leshtl/decimal.h"
+#include "leshtl/nul_terminated.h"
 
 #include <cctype>
 #include <charconv>
@@ -17,7 +19,6 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
-#include <filesystem>
 #include <limits>
 #include <span>
 #include <string>
@@ -168,7 +169,7 @@ builtin_result builtin_pwd(shell_state& state, char** argv) {
 	// changes no answer, so refusing it would be a divergence from dash that buys
 	// nothing.
 
-	const std::string here = mode == cd_mode::logical
+	const tl::string here = mode == cd_mode::logical
 		? state.logical_working_directory()
 		: shell_state::physical_working_directory();
 	if (here.empty()) {
@@ -208,9 +209,9 @@ builtin_result builtin_pwd(shell_state& state, char** argv) {
 // the check and `cd ..` from it would be refused, where bash, dash and zsh all go
 // to the surviving parent (#273 B-9). The chdir still decides whether the result
 // exists.
-bool canonicalize_logical(std::string_view path, std::string& out, std::string& offender,
+bool canonicalize_logical(std::string_view path, tl::string& out, tl::string& offender,
                           size_t trusted = 0) {
-	std::vector<std::string_view> parts;
+	tl::vector<std::string_view> parts;
 	// The check is only meaningful for an ABSOLUTE path, which is all cd hands over:
 	// curpath has PWD prepended before it gets here. A relative path would be
 	// stat()ed against the process's real directory, which under -L is not where the
@@ -223,7 +224,7 @@ bool canonicalize_logical(std::string_view path, std::string& out, std::string& 
 			at, slash == std::string_view::npos ? std::string_view::npos : slash - at);
 		if (part == "..") {
 			if (!parts.empty()) {
-				std::string prefix;
+				tl::string prefix;
 				if (absolute) {
 					for (const auto& kept : parts) {
 						prefix += '/';
@@ -257,12 +258,15 @@ bool canonicalize_logical(std::string_view path, std::string& out, std::string& 
 			break;
 		at = slash + 1;
 	}
-	std::string joined;
+	tl::string joined;
 	for (const auto& part : parts) {
 		joined += '/';
 		joined.append(part);
 	}
-	out = joined.empty() ? "/" : std::move(joined);
+	if (joined.empty())
+		out.assign("/");
+	else
+		out = std::move(joined);
 	return true;
 }
 
@@ -279,7 +283,7 @@ bool canonicalize_logical(std::string_view path, std::string& out, std::string& 
 // Returns true when an entry matched: `out` is the concatenated path and
 // `announce` says whether the new directory must be printed.
 bool search_cdpath(const shell_state& state, std::string_view operand,
-                   std::string& out, bool& announce) {
+                   tl::string& out, bool& announce) {
 	// The FIRST COMPONENT, not the first character: `.hidden` is an ordinary name
 	// that CDPATH is searched for, while `./hidden` and `..` are not.
 	const size_t slash = operand.find('/');
@@ -297,7 +301,7 @@ bool search_cdpath(const shell_state& state, std::string_view operand,
 		const size_t colon = cdpath.find(':', at);
 		const std::string_view entry = cdpath.substr(
 			at, colon == std::string_view::npos ? std::string_view::npos : colon - at);
-		std::string candidate{entry.empty() ? std::string_view{"."} : entry};
+		tl::string candidate{entry.empty() ? std::string_view{"."} : entry};
 		candidate += '/';
 		candidate.append(operand);
 		struct stat info{};
@@ -337,8 +341,8 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 		return {2};
 	}
 
-	std::string operand;       // what the user asked for, for the diagnostic
-	std::string curpath;       // POSIX's curpath, which may come from CDPATH
+	tl::string operand;       // what the user asked for, for the diagnostic
+	tl::string curpath;       // POSIX's curpath, which may come from CDPATH
 	bool announce = false;     // POSIX: some forms WRITE the new directory
 	if (argv[at] == nullptr) {
 		std::string_view home;
@@ -370,7 +374,7 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 		}
 		curpath = operand;
 		if (operand[0] != '/') {
-			std::string found;
+			tl::string found;
 			if (search_cdpath(state, operand, found, announce))
 				curpath = std::move(found);
 		}
@@ -386,7 +390,7 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 	// leaves behind, and what a lie in the environment used to leave at startup -
 	// would make every relative operand resolve against a directory the shell is not
 	// in. `pwd` falls back by the same rule, so the two cannot disagree.
-	const std::string previous_pwd = state.logical_working_directory();
+	const tl::string previous_pwd = state.logical_working_directory();
 	if (previous_pwd.empty() && (curpath.empty() || curpath[0] != '/')) {
 		// No directory to extend a relative operand onto: getcwd failed (the
 		// directory was removed) and PWD offers no absolute name. Joining onto ""
@@ -398,13 +402,13 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 	size_t trusted = 0;
 	if (curpath.empty() || curpath[0] != '/') {
 		trusted = previous_pwd.size();
-		std::string joined = previous_pwd;
+		tl::string joined = previous_pwd;
 		joined += '/';
 		joined += curpath;
 		curpath = std::move(joined);
 	}
 
-	std::string next_pwd;
+	tl::string next_pwd;
 	bool pwd_unknown = false;
 	if (mode == cd_mode::physical) {
 		// -P: the kernel does the resolving, and PWD is read BACK from it. That is
@@ -412,10 +416,10 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 		// is gone. No lexical canonicalization runs, because POSIX's step 10 is -L's
 		// alone: `cd -P link/..` must land where the LINK's parent is, not where the
 		// text says.
-		std::error_code ec;
-		std::filesystem::current_path(curpath, ec);
-		if (ec) {
-			report("cd: %s: %s", operand.c_str(), ec.message().c_str());
+		// chdir(2) itself, not std::filesystem::current_path, which is the
+		// same call behind an error_code and a libc++ import (#357).
+		if (::chdir(curpath.c_str()) != 0) {
+			report("cd: %s: %s", operand.c_str(), std::strerror(errno));
 			return {2};
 		}
 		next_pwd = shell_state::physical_working_directory();
@@ -427,7 +431,7 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 			pwd_unknown = true;
 		}
 	} else {
-		std::string offender;
+		tl::string offender;
 		if (!canonicalize_logical(curpath, next_pwd, offender, trusted)) {
 			report("cd: %s: %s", offender.c_str(), std::strerror(errno));
 			return {2};
@@ -435,10 +439,8 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 		// The CANONICAL path is what gets chdir'd, not the operand: under -L the two
 		// name different directories whenever a symlink and a `..` meet, and PWD has
 		// to describe the one the shell actually moved to.
-		std::error_code ec;
-		std::filesystem::current_path(next_pwd, ec);
-		if (ec) {
-			report("cd: %s: %s", operand.c_str(), ec.message().c_str());
+		if (::chdir(next_pwd.c_str()) != 0) {
+			report("cd: %s: %s", operand.c_str(), std::strerror(errno));
 			return {2};
 		}
 	}
@@ -886,14 +888,16 @@ builtin_result run_test(std::string_view invoked_as, char** args, size_t count,
 // so the interactive listing is always printed.
 //
 // B13whence's %prep runs `pushd whence.tmp/cwd` and `popd`. Cold builtins, so
-// std::string and std::vector are the plain tools.
+// tl::string and std::vector are the plain tools.
 namespace {
 
 // `cd -- dir`, through the builtin itself.
 // cd's own diagnostic stands; the status is zsh's 1 rather than cd's 2.
-builtin_result change_directory(shell_state& state, const std::string& dir) {
-	std::string cd = "cd", dashes = "--", target = dir;
-	char* argv[] = {cd.data(), dashes.data(), target.data(), nullptr};
+builtin_result change_directory(shell_state& state, const tl::string& dir) {
+	char cd[] = "cd";
+	char dashes[] = "--";
+	tl::string target = dir;
+	char* argv[] = {cd, dashes, target.data(), nullptr};
 	return {builtin_cd(state, argv).status != 0 ? 1 : 0};
 }
 
@@ -927,7 +931,7 @@ long stack_index(std::string_view arg, size_t whole, bool& is_index) {
 void print_stack(shell_state& state, bool full) {
 	output_sink out{state.captured_output()};
 	put_directory(out, state.logical_working_directory(), state, full);
-	for (const std::string& dir : state.directory_stack()) {
+	for (const tl::string& dir : state.directory_stack()) {
 		out.put(' ');
 		put_directory(out, dir, state, full);
 	}
@@ -969,7 +973,7 @@ builtin_result builtin_dirs(shell_state& state, char** argv) {
 		return {0};
 	}
 	output_sink out{state.captured_output()};
-	const std::string top = state.logical_working_directory();
+	const tl::string top = state.logical_working_directory();
 	size_t n = 0;
 	auto line = [&](std::string_view dir) {
 		if (numbered) {
@@ -983,7 +987,7 @@ builtin_result builtin_dirs(shell_state& state, char** argv) {
 		++n;
 	};
 	line(top);
-	for (const std::string& dir : state.directory_stack())
+	for (const tl::string& dir : state.directory_stack())
 		line(dir);
 	return {0};
 }
@@ -993,12 +997,12 @@ builtin_result builtin_pushd(shell_state& state, char** argv) {
 	if (argv[i] != nullptr && std::strcmp(argv[i], "--") == 0)
 		++i;
 	auto& stack = state.directory_stack();
-	const std::string here = state.logical_working_directory();
+	const tl::string here = state.logical_working_directory();
 	if (argv[i] != nullptr && argv[i + 1] != nullptr) {
 		report("pushd: too many arguments");
 		return {1};
 	}
-	std::string target;
+	tl::string target;
 	long rotate = -1;
 	if (argv[i] == nullptr) {
 		// No operand: swap the top two.
@@ -1017,16 +1021,19 @@ builtin_result builtin_pushd(shell_state& state, char** argv) {
 		if (rotate == 0)
 			return {0};
 		// `+N`: rotate so entry N is on top; the ones above it go to the bottom.
-		std::vector<std::string> whole;
+		tl::vector<tl::string> whole;
 		whole.reserve(stack.size() + 1);
 		whole.push_back(here);
-		whole.insert(whole.end(), stack.begin(), stack.end());
+		for (const tl::string& dir : stack)
+			whole.push_back(dir);
 		std::rotate(whole.begin(), whole.begin() + rotate, whole.end());
 		target = whole.front();
 		const builtin_result moved = change_directory(state, target);
 		if (moved.status != 0)
 			return moved;
-		stack.assign(whole.begin() + 1, whole.end());
+		stack.clear();
+		for (size_t k = 1; k < whole.size(); ++k)
+			stack.push_back(std::move(whole[k]));
 		if (state.interactive())
 			print_stack(state, false);
 		return {0};
@@ -1069,7 +1076,7 @@ builtin_result builtin_popd(shell_state& state, char** argv) {
 			return {0};
 		}
 	}
-	const std::string target = stack.front();
+	const tl::string target = stack.front();
 	const builtin_result moved = change_directory(state, target);
 	if (moved.status != 0)
 		return moved;
@@ -1304,7 +1311,7 @@ constexpr auto kUnset = args::spec<unset_opts>(
 // vector of strings is the plain tool. A readonly match is reported and the
 // rest still go, then the status is zsh's error abort, as for a named one.
 static builtin_result unset_by_pattern(shell_state& state, char** operands, bool functions) {
-	std::vector<std::string> names;
+	tl::vector<tl::string> names;
 	if (functions) {
 		for (const std::string_view name : state.function_names())
 			names.emplace_back(name);
@@ -1315,7 +1322,7 @@ static builtin_result unset_by_pattern(shell_state& state, char** operands, bool
 	int status = 0;
 	for (; *operands != nullptr; ++operands) {
 		const prepared_pattern pattern = prepare_pattern(*operands);
-		for (const std::string& name : names) {
+		for (const tl::string& name : names) {
 			if (!pattern_match(pattern, name))
 				continue;
 			if (functions) {
@@ -1822,7 +1829,7 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 		else if (action.empty())
 			sigs.set_ignore(signo);
 		else
-			sigs.set_trap(signo, std::string(action));
+			sigs.set_trap(signo, action);
 	}
 	return trap_condition_status(status);
 }
@@ -2104,14 +2111,18 @@ byte_read read_byte(shell_state& state, char& c) {
 // has to know that this space arrived as `\ ` and is not a delimiter. Resolving
 // the escapes first and splitting afterwards loses exactly that.
 struct input_line {
-	std::string text;
-	std::string escaped;  // '\1' where text[i] came from a backslash escape
+	tl::string text;
+	tl::string escaped;  // '\1' where text[i] came from a backslash escape
 	bool at_eof = false;  // input ended before the delimiter was seen
 	bool interrupted = false;  // a keyboard interrupt ended it (#242)
 };
 
-input_line read_input_line(shell_state& state, char delimiter, bool raw) {
-	input_line line;
+// Into `line`, emptied first: the caller's buffers, kept between reads (#350).
+void read_input_line(shell_state& state, char delimiter, bool raw, input_line& line) {
+	line.text.clear();
+	line.escaped.clear();
+	line.at_eof = false;
+	line.interrupted = false;
 	for (;;) {
 		char c = '\0';
 		if (const byte_read got = read_byte(state, c); got != byte_read::byte) {
@@ -2139,7 +2150,6 @@ input_line read_input_line(shell_state& state, char delimiter, bool raw) {
 		line.text += c;
 		line.escaped += '\0';
 	}
-	return line;
 }
 
 bool is_ifs_at(const input_line& line, std::string_view ifs, size_t i) {
@@ -2160,8 +2170,8 @@ struct line_field {
 	size_t end = 0;
 };
 
-std::vector<line_field> split_line(const input_line& line, std::string_view ifs) {
-	std::vector<line_field> fields;
+void split_line(const input_line& line, std::string_view ifs, tl::vector<line_field>& fields) {
+	fields.clear();
 	const size_t n = line.text.size();
 	size_t at = 0;
 	while (at < n && is_ifs_space_at(line, ifs, at))
@@ -2186,7 +2196,19 @@ std::vector<line_field> split_line(const input_line& line, std::string_view ifs)
 				++at;
 		}
 	}
-	return fields;
+}
+
+// `read`'s buffers, kept between calls so a warm `while read` loop takes no heap
+// for its lines (#350 stage 6). One per nesting level: `read` runs no shell code,
+// but a trap could, so a call that finds them in use takes its own.
+struct read_scratch {
+	input_line line;
+	tl::vector<line_field> fields;
+	bool busy = false;
+};
+read_scratch& shared_read_scratch() {
+	static read_scratch scratch;
+	return scratch;
 }
 
 // `read`'s options. `-d` is POSIX Issue 8 and the reason read-p.tst scores 32
@@ -2222,7 +2244,17 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	const char delimiter = parsed.opts.delimiter.empty() ? '\0' : parsed.opts.delimiter.front();
 	size_t first = static_cast<size_t>(parsed.rest - argv);
 
-	const input_line line = read_input_line(state, delimiter, raw);
+	read_scratch* scratch = &shared_read_scratch();
+	read_scratch own;
+	if (scratch->busy)
+		scratch = &own;
+	scratch->busy = true;
+	struct release_scratch {
+		read_scratch* held;
+		~release_scratch() { held->busy = false; }
+	} const release{scratch};
+	read_input_line(state, delimiter, raw, scratch->line);
+	const input_line& line = scratch->line;
 	// INTERRUPTED: nothing assigned, 130, and the SIGINT left pending for the
 	// boundary, which abandons the rest of the line (#242). bash leaves the
 	// variables as they were too; zsh empties them.
@@ -2257,8 +2289,9 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	// a view of the old one dangled the moment that assignment reallocated it - a
 	// heap-use-after-free. bash and dash split the whole line on the IFS `read`
 	// started with. Three bytes by default, so the small-string buffer holds it.
-	const std::string ifs{state.ifs()};
-	const std::vector<line_field> fields = split_line(line, ifs);
+	const tl::small_string ifs{state.ifs()};
+	split_line(line, ifs, scratch->fields);
+	const tl::vector<line_field>& fields = scratch->fields;
 	const size_t names = argc_of(argv) - first;
 
 	for (size_t v = 0; v < names; ++v) {
@@ -3761,7 +3794,7 @@ builtin_result builtin_help(shell_state& state, char** argv) {
 	const bool extensions = state.extension_builtins_enabled();
 
 	if (*parsed.rest == nullptr) {
-		std::vector<std::string_view> names;
+		tl::vector<std::string_view> names;
 		names.reserve(kBuiltinRegistry.size() + state.extension_builtins().size());
 		for (const auto& d : kBuiltinRegistry)
 			names.push_back(d.name);
@@ -3838,7 +3871,7 @@ prompt_console::~prompt_console() = default;
 editor_console::~editor_console() = default;
 history_console::~history_console() = default;
 void history_console::for_each_event_newest_first(
-	const std::function<bool(std::string_view)>&) const {}
+	lesh::tl::function_ref<bool(std::string_view)>) const {}
 void history_console::replace_current(std::string_view) {}
 
 // And the visited directories' (#251).
@@ -3965,9 +3998,10 @@ std::int32_t shell_state::add_extension_builtin(std::string_view name, lesh_buil
 			merge_extension_builtins();
 			return LESH_OK;
 		}
-	_registered_names.push_back(std::make_unique<std::string>(name));
+	// The name's bytes never move and stay until the shell goes, a removal's
+	// included: registration is config time, a handful per session.
 	extension_builtin row{};
-	row.name = *_registered_names.back();
+	row.name = _registered_names.keep(name);
 	row.abi_fn = fn;
 	row.userdata = userdata;
 	_registered_builtins.push_back(row);
@@ -3980,7 +4014,6 @@ bool shell_state::remove_extension_builtin(std::string_view name) {
 		if (_registered_builtins[i].name != name)
 			continue;
 		_registered_builtins.erase(_registered_builtins.begin() + static_cast<std::ptrdiff_t>(i));
-		_registered_names.erase(_registered_names.begin() + static_cast<std::ptrdiff_t>(i));
 		merge_extension_builtins();
 		return true;
 	}

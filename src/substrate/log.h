@@ -53,7 +53,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
-#include <string>
+#include "leshtl/string.h"
 #include <string_view>
 
 namespace lesh::log {
@@ -296,7 +296,7 @@ struct settings {
 	// Where the text sink goes when it goes to a file. Always resolved - the
 	// explicit `$LESH_LOG_FILE` or the XDG default - so a caller never has to
 	// rebuild the default itself.
-	std::string log_path;
+	lesh::tl::string log_path;
 	// Whether `log_path` came from `$LESH_LOG_FILE` rather than from the default.
 	// The one thing that distinguishes "write it here" from "write it wherever
 	// lesh keeps its state", and therefore the field that decides whether a
@@ -304,7 +304,7 @@ struct settings {
 	// while the host owns the terminal, whatever this says).
 	bool log_path_explicit = false;
 	// Where the structured sink goes. Empty means no replay file.
-	std::string replay_path;
+	lesh::tl::string replay_path;
 	// `LESH_LOG` named something that is not a level or not a category. Carried
 	// rather than printed, because this layer has no business writing to a
 	// terminal it may not own.

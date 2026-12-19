@@ -525,11 +525,13 @@ void expander::append(std::string_view bytes) noexcept {
 	// The pattern form only exists once a quoted metacharacter has diverged it -
 	// until then the field is its own pattern, so this costs one branch per run of
 	// bytes and nothing else.
-	if (_field_escaped)
-		for (const char c : bytes)
-			_pattern->push(c);
-	for (const char c : bytes)
-		_current->push(c);
+	// One copy per run rather than a push per byte: `s=$s.x` hands this the
+	// whole of `s` every time.
+	if (!bytes.empty()) {
+		if (_field_escaped)
+			std::memcpy(_pattern->extend(bytes.size()), bytes.data(), bytes.size());
+		std::memcpy(_current->extend(bytes.size()), bytes.data(), bytes.size());
+	}
 	// Content, so any separator run is over even when `bytes` is empty: `''` after
 	// a separator starts a field, which is what makes `bracket ''$b''` two fields
 	// rather than one (fsplit-p.tst 'empty field removal').

@@ -50,7 +50,13 @@ namespace lesh::tl {
 #endif
 }
 
+// A null block is tested here, inline, rather than handed to the allocator: an
+// empty `tl::string` or `tl::vector` is destroyed on paths that run per command,
+// and a call into the C library to free nothing costs more than the test (#350
+// stage 6).
 inline void free(void* block) noexcept {
+	if (block == nullptr)
+		return;
 #if defined(LESH_TL_MIMALLOC)
 	mi_free(block);
 #else

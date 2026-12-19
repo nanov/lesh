@@ -1,14 +1,13 @@
 #include "runtime/signals.h"
 
 #include "substrate/numeric.h"
+#include "leshtl/decimal.h"
 
 #include <cctype>
 #include <csignal>
 #include <pthread.h>
 #include <unistd.h>
 #include <cstdlib>
-#include <string>
-#include <vector>
 
 // Each platform publishes its own signal names somewhere different, and neither
 // spelling is portable, so the probe is here rather than inline: glibc 2.32 added
@@ -81,7 +80,7 @@ extern "C" void catch_broken_pipe(int) {
 }
 
 struct name_entry {
-	std::string name;
+	tl::string name;
 	int number;
 	// False for a spelling that resolves as INPUT but is never printed back:
 	// SIGIOT and SIGABRT are one number, and `kill -l` must name it once.
@@ -94,18 +93,18 @@ struct name_entry {
 // This is the LAST resort in the table below, and the reason the table cannot go
 // stale again: a signal this file has never heard of is still nameable, because
 // the platform is asked directly.
-std::string library_signal_name(int signo) {
+tl::string library_signal_name(int signo) {
 #if LESH_LIBRARY_SIGNAL_NAMES == 1
 	// glibc hands back "HUP" - already uppercase and unprefixed.
 	if (const char* abbrev = ::sigabbrev_np(signo))
-		return abbrev;
+		return tl::string{std::string_view{abbrev}};
 #elif LESH_LIBRARY_SIGNAL_NAMES == 2
 	// The BSDs, macOS among them, publish sys_signame[] - lowercase, unprefixed.
 	if (signo > 0 && signo < kMaxSignal)
 		if (const char* lower = sys_signame[signo]) {
-			std::string name{lower};
-			for (char& c : name)
-				c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+			tl::string name{std::string_view{lower}};
+			for (size_t i = 0; i < name.size(); ++i)
+				name.data()[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(name[i])));
 			return name;
 		}
 #endif
@@ -139,27 +138,27 @@ std::string library_signal_name(int signo) {
 // test it. Naming them is not a promise to implement it. The stop is the
 // kernel's default action, which is why kill3-p.tst's `kill -s STOP $$` passes
 // with no job-control code anywhere: the suite's own subshell sends the SIGCONT.
-std::vector<name_entry> build_signal_table() {
-	std::vector<name_entry> table;
+tl::vector<name_entry> build_signal_table() {
+	tl::vector<name_entry> table;
 	table.reserve(kMaxSignal + 8);
 	// Which numbers already have a printable name, so the later sources only fill
 	// gaps instead of shadowing the POSIX spelling.
-	std::vector<char> named(static_cast<size_t>(kMaxSignal), 0);
+	char named[kMaxSignal] = {};
 
 	// EXIT is condition 0, not a signal. It resolves as input for `trap EXIT` and
 	// never appears in `kill -l`, which is why it is not canonical.
-	table.push_back({"EXIT", kExitTrap, false});
+	table.push_back({tl::string{std::string_view{"EXIT"}}, kExitTrap, false});
 
-	const auto primary = [&](std::string name, int number) {
+	const auto primary = [&](std::string_view name, int number) {
 		if (number <= 0 || number >= kMaxSignal || named[static_cast<size_t>(number)])
 			return;
 		named[static_cast<size_t>(number)] = 1;
-		table.push_back({std::move(name), number, true});
+		table.push_back({tl::string{name}, number, true});
 	};
-	const auto alias = [&](std::string name, int number) {
+	const auto alias = [&](std::string_view name, int number) {
 		if (number <= 0 || number >= kMaxSignal)
 			return;
-		table.push_back({std::move(name), number, false});
+		table.push_back({tl::string{name}, number, false});
 	};
 
 	// The spelling and the macro come from one token, so `LESH_SIGNAL(URG)` cannot
@@ -304,16 +303,16 @@ std::vector<name_entry> build_signal_table() {
 		primary("RTMIN", rtmin);
 		primary("RTMAX", rtmax);
 		for (int n = rtmin + 1; n < rtmax; ++n) {
-			primary("RTMIN+" + std::to_string(n - rtmin), n);
-			alias("RTMAX-" + std::to_string(rtmax - n), n);
+			primary(tl::concat("RTMIN+", tl::decimal{n - rtmin}), n);
+			alias(tl::concat("RTMAX-", tl::decimal{rtmax - n}), n);
 		}
 	}
 #endif
 
 	for (int n = 1; n < kMaxSignal; ++n)
 		if (!named[static_cast<size_t>(n)])
-			if (std::string name = library_signal_name(n); !name.empty())
-				primary(std::move(name), n);
+			if (const tl::string name = library_signal_name(n); !name.empty())
+				primary(name, n);
 
 	return table;
 }
@@ -321,14 +320,15 @@ std::vector<name_entry> build_signal_table() {
 // Built once, on first use, and never mutated afterwards. It is read only from
 // ordinary shell context - never from the signal handler, which touches nothing
 // but g_pending.
-const std::vector<name_entry>& signal_table() {
-	static const std::vector<name_entry> table = build_signal_table();
+const tl::vector<name_entry>& signal_table() {
+	static const tl::vector<name_entry> table = build_signal_table();
 	return table;
 }
 
 } // namespace
 
-signal_state::signal_state() : _entries(kMaxSignal) {
+signal_state::signal_state() {
+	_entries.resize(kMaxSignal);
 	// ISSUE #37. Which signals arrived already ignored has to be captured HERE, and
 	// nowhere later: install() is the only thing that changes a disposition, and it
 	// is reachable only through set_trap / set_ignore / reset, which need a running
@@ -519,11 +519,11 @@ bool signal_state::cannot_be_trapped(int signo) const {
 	return _entries[signo].ignored_on_entry && !_interactive;
 }
 
-void signal_state::set_trap(int signo, std::string command) {
+void signal_state::set_trap(int signo, std::string_view command) {
 	if (signo < 0 || signo >= kMaxSignal || cannot_be_trapped(signo))
 		return;
 	_entries[signo].how = disposition::handler;
-	_entries[signo].command = std::move(command);
+	_entries[signo].command.assign(command);
 	install(signo);
 }
 
