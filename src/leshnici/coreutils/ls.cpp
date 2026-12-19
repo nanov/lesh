@@ -2,6 +2,8 @@
 
 #include "leshnici/coreutils/filevercmp.h"
 #include "leshnici/coreutils/quoting.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 #include "runtime/diagnostic.h"
 #include "substrate/args.h"
 #include "substrate/collate.h"
@@ -18,19 +20,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <deque>
 #include <dirent.h>
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <grp.h>
 #include <pwd.h>
-#include <string>
 #include <string_view>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
-#include <vector>
 
 // The BSD layer's two questions (#225): what the extended attributes say and
 // what the ACL says. Darwin has both APIs; Linux spells the first `llistxattr`
@@ -968,7 +967,7 @@ void mode_string(mode_t mode, char out[11]) noexcept {
 // The owner's name, or the number when there is none. The passwd and group
 // databases are looked up per entry and not cached: a directory listing is
 // bounded by what a person will read, and `getpwuid` is already cached by libc.
-void owner_name(uid_t uid, std::string& into) {
+void owner_name(uid_t uid, tl::small_string& into) {
 	number_buffer buffer;
 	if (const struct passwd* pw = ::getpwuid(uid); pw != nullptr && pw->pw_name != nullptr)
 		into.assign(pw->pw_name);
@@ -976,7 +975,7 @@ void owner_name(uid_t uid, std::string& into) {
 		into.assign(unsigned_text(uid, buffer));
 }
 
-void group_name(gid_t gid, std::string& into) {
+void group_name(gid_t gid, tl::small_string& into) {
 	number_buffer buffer;
 	if (const struct group* gr = ::getgrgid(gid); gr != nullptr && gr->gr_name != nullptr)
 		into.assign(gr->gr_name);
@@ -1709,7 +1708,7 @@ inline constexpr std::size_t kTimeBufferSize = 1024;
 // builtin runs on the shell's stack, or on an execution fiber's, and neither is
 // a place to spend a frame per directory level.
 struct pending_directory {
-	std::string path;
+	tl::small_string path;
 	bool is_marker = false;
 	bool command_line = false;
 };
@@ -1723,11 +1722,11 @@ struct pending_directory {
 // command line (NUL-terminated by the kernel, which is what lets `fnmatch` take
 // `.data()` straight) or one of `-B`'s two literals.
 struct pattern_lists {
-	std::vector<std::string_view> ignores;
-	std::vector<std::string_view> hides;
+	tl::vector<std::string_view> ignores;
+	tl::vector<std::string_view> hides;
 
 	static void push(void* context, std::string_view text) {
-		static_cast<std::vector<std::string_view>*>(context)->push_back(text);
+		static_cast<tl::vector<std::string_view>*>(context)->push_back(text);
 	}
 
 	[[nodiscard]] args::view_sink ignore_sink() { return {&push, &ignores}; }
@@ -1760,7 +1759,7 @@ private:
 	void gobble_bsd_facts(fileinfo& f, const char* full_path);
 	void measure(fileinfo& f);
 	[[nodiscard]] std::string_view shown(std::string_view raw, std::string_view force,
-	                                     std::string& scratch, bool* quoted = nullptr) const;
+	                                     tl::small_string& scratch, bool* quoted = nullptr) const;
 	[[nodiscard]] std::string_view name_of(const fileinfo& f) const noexcept {
 		return std::string_view{_arena.data() + f.name_at, f.name_size};
 	}
@@ -1811,15 +1810,15 @@ private:
 	                     bool quoted, std::size_t start_col, std::size_t padded);
 	void write_uri_escaped(std::string_view text, bool is_path) const;
 	void hyperlink_open(const fileinfo& f);
-	void canonical_path(const char* full_path, std::string& out);
+	void canonical_path(const char* full_path, tl::small_string& out);
 	[[nodiscard]] std::size_t entry_width(const fileinfo& f, bool padded_frills) const;
 	[[nodiscard]] std::size_t calculate_columns(bool by_columns);
 	void measure_frills();
 
 	// --- recursion ----------------------------------------------------------
 	void extract_directories(const char* parent, bool command_line);
-	void list_directory(const std::string& path, bool command_line);
-	void queue(std::string path, bool command_line);
+	void list_directory(const tl::small_string& path, bool command_line);
+	void queue(tl::small_string path, bool command_line);
 
 	// --- diagnostics --------------------------------------------------------
 	void failure(bool command_line, const char* what, const char* path, int error_number);
@@ -1838,7 +1837,7 @@ private:
 	quote_style _quotes = quote_style::literal;
 	bool _align_quotes = false;
 	bool _some_quoted = false;
-	std::string _filename_force;
+	tl::small_string _filename_force;
 	bool _headers = false;
 	bool _wrote_a_block = false;
 	// ZERO IS NO LIMIT, which is coreutils' own sentinel rather than a saving on a
@@ -1893,36 +1892,38 @@ private:
 	bool _check_symlink_color = false;
 	bool _used_color = false;
 	const file_palette::palette* _palette = &file_palette::defaults();
-	std::string _hostname;
-	std::string _cwd;           // --hyperlink's base for relative operands
-	std::string _hyper_work;    // canonical_path's scratch, reused per entry
-	std::string _hyper_leaf;
-	std::string _hyper_out;
+	tl::small_string _hostname;
+	tl::small_string _cwd;           // --hyperlink's base for relative operands
+	tl::small_string _hyper_work;    // canonical_path's scratch, reused per entry
+	tl::small_string _hyper_leaf;
+	tl::small_string _hyper_out;
 
 	// Reused for the whole invocation. `clear()` keeps the capacity, which is the
 	// point: a `-R` over a deep tree pays the largest directory's allocation once.
-	std::vector<fileinfo> _files;
-	std::string _arena;
-	std::string _path;     // the stat path being built, reused per entry
-	std::string _scratch;  // `-q`'s rewrite, reused per name
+	tl::vector<fileinfo> _files;
+	tl::small_string _arena;
+	tl::small_string _path;     // the stat path being built, reused per entry
+	tl::small_string _scratch;  // `-q`'s rewrite, reused per name
 	// The BSD facts' two buffers (#225): `listxattr`'s name list lands in the
 	// scratch (reused per entry, so the largest list of the walk is paid once)
 	// and the per-name sizes `-@` prints go here, offset-addressed like the
 	// arena because the entries above them get sorted. Cleared with `_files`.
-	std::string _xattr_scratch;
-	std::vector<long long> _xattr_sizes;
-	std::deque<pending_directory> _pending;
-	std::vector<std::pair<dev_t, ino_t>> _active;  // the `-R` chain, for cycles
+	tl::small_string _xattr_scratch;
+	tl::vector<long long> _xattr_sizes;
+	// A STACK: the next directory to list is the last one pushed, which is the
+	// order coreutils' queue (pushed and popped at its front) drains in.
+	tl::vector<pending_directory> _pending;
+	tl::vector<std::pair<dev_t, ino_t>> _active;  // the `-R` chain, for cycles
 
 	// The column solver's arrays, sized from `max_cols` and reused.
-	std::vector<std::size_t> _column_widths;  // max_cols x max_cols, row-major
-	std::vector<std::size_t> _line_lengths;
-	std::vector<bool> _fits;
+	tl::vector<std::size_t> _column_widths;  // max_cols x max_cols, row-major
+	tl::vector<std::size_t> _line_lengths;
+	tl::vector<bool> _fits;
 	std::size_t _max_cols = 0;  // the stride of `_column_widths`
 
 	// The long format's rendered cells and the arena they point into.
-	std::vector<long_row> _rows;
-	std::string _text;
+	tl::vector<long_row> _rows;
+	tl::small_string _text;
 	std::array<std::size_t, kColumnCount> _widths{};
 	std::array<column, kColumnCount> _order{};
 	std::size_t _order_size = 0;
@@ -2418,7 +2419,7 @@ bool lister::needs_stat() const noexcept {
 // run. FNM_PERIOD is coreutils' flag and matters - it stops `*` from matching a
 // leading dot, so `--ignore='*'` still leaves `.` and `..` to the dot rule.
 bool lister::ignored(const char* name) const noexcept {
-	const auto matches = [name](const std::vector<std::string_view>& patterns) {
+	const auto matches = [name](const tl::vector<std::string_view>& patterns) {
 		for (const std::string_view pattern : patterns)
 			if (::fnmatch(pattern.data(), name, FNM_PERIOD) == 0)
 				return true;
@@ -2553,7 +2554,7 @@ void lister::gobble(std::string_view name, const char* full_path, bool command_l
 	// The symlink's target, which only the long format writes. A `readlink` per
 	// symlink and none per anything else.
 	if (f.stat_ok && S_ISLNK(f.st.st_mode) && _shape == layout::long_form) {
-		std::string target;
+		tl::small_string target;
 		target.resize(256);
 		for (;;) {
 			const ssize_t got = ::readlink(full_path, target.data(), target.size());
@@ -2782,7 +2783,7 @@ void lister::measure(fileinfo& f) {
 // same no-per-name-allocation shape `printable` had, with the quote pass now
 // inside it.
 std::string_view lister::shown(std::string_view raw, std::string_view force,
-                               std::string& scratch, bool* quoted) const {
+                               tl::small_string& scratch, bool* quoted) const {
 	const bool rewritten = quote_name(raw, _quotes, force, scratch);
 	if (quoted != nullptr)
 		*quoted = rewritten;
@@ -3023,8 +3024,8 @@ void lister::write_decorated(const fileinfo& f, bool symlink_target, std::string
 // every component exists; a missing or dangling LEAF is resolved by hand -
 // parent through realpath, the leaf's own symlink chain followed step by step,
 // bounded the way every symlink walk must be.
-void lister::canonical_path(const char* full_path, std::string& out) {
-	std::string& work = _hyper_work;
+void lister::canonical_path(const char* full_path, tl::small_string& out) {
+	tl::small_string& work = _hyper_work;
 	if (full_path[0] == '/') {
 		work.assign(full_path);
 	} else {
@@ -3039,8 +3040,8 @@ void lister::canonical_path(const char* full_path, std::string& out) {
 			out.assign(resolved);
 			return;
 		}
-		const std::size_t slash = work.find_last_of('/');
-		_hyper_leaf.assign(work, slash + 1, std::string::npos);
+		const std::size_t slash = work.rfind('/');
+		_hyper_leaf.assign(work.substr(slash + 1));
 		work.resize(slash == 0 ? 1 : slash);  // the parent; "/" survives whole
 		if (::realpath(work.c_str(), resolved) != nullptr)
 			work.assign(resolved);
@@ -3518,8 +3519,8 @@ void lister::print_long() {
 	_text.clear();
 	_widths.fill(0);
 
-	std::string owner;
-	std::string group;
+	tl::small_string owner;
+	tl::small_string group;
 	char mode[12];  // 10 mode characters, the BSD marker (#225), the terminator
 	char when[kTimeBufferSize];
 	number_buffer buffer;
@@ -3869,8 +3870,8 @@ void lister::print_block(bool is_directory_listing) {
 // Directories, and the queue `-R` drains
 // ---------------------------------------------------------------------------
 
-void lister::queue(std::string path, bool command_line) {
-	_pending.push_front(pending_directory{std::move(path), false, command_line});
+void lister::queue(tl::small_string path, bool command_line) {
+	_pending.push_back(pending_directory{std::move(path), false, command_line});
 }
 
 // The directories among `_files`, onto the queue.
@@ -3880,12 +3881,12 @@ void lister::queue(std::string path, bool command_line) {
 // a directory it stays in the listing and is queued as well, which is what makes
 // `ls -R` show `sub` in `.`'s listing and then list `./sub`.
 //
-// PUSHED IN REVERSE so the front of the queue comes out in sorted order, and the
+// PUSHED IN REVERSE so the top of the stack comes off in sorted order, and the
 // marker pushed FIRST so it ends up behind them all - it is what pops the active
 // set once this directory's whole subtree is done.
 void lister::extract_directories(const char* parent, bool command_line) {
 	if (parent != nullptr && _opts.recursive)
-		_pending.push_front(pending_directory{std::string{}, true, false});
+		_pending.push_back(pending_directory{tl::small_string{}, true, false});
 
 	for (std::size_t i = _files.size(); i-- != 0;) {
 		const fileinfo& f = _files[i];
@@ -3898,9 +3899,9 @@ void lister::extract_directories(const char* parent, bool command_line) {
 		if (parent != nullptr && (name == "." || name == ".."))
 			continue;
 		if (parent == nullptr || name.front() == '/') {
-			queue(std::string{name}, command_line);
+			queue(tl::small_string{name}, command_line);
 		} else {
-			std::string path{parent};
+			tl::small_string path{parent};
 			if (!path.empty() && path.back() != '/')
 				path.push_back('/');
 			path.append(name);
@@ -3911,13 +3912,11 @@ void lister::extract_directories(const char* parent, bool command_line) {
 	if (parent == nullptr) {
 		// A directory named on the command line is listed by its CONTENTS, so it
 		// leaves the block of loose operands.
-		_files.erase(std::remove_if(_files.begin(), _files.end(),
-		                            [](const fileinfo& f) { return f.is_dir; }),
-		             _files.end());
+		tl::erase_if(_files, [](const fileinfo& f) { return f.is_dir; });
 	}
 }
 
-void lister::list_directory(const std::string& path, bool command_line) {
+void lister::list_directory(const tl::small_string& path, bool command_line) {
 	DIR* const dir = ::opendir(path.c_str());
 	if (dir == nullptr) {
 		failure(command_line, "cannot open directory", path.c_str(), errno);
@@ -4062,8 +4061,8 @@ int lister::run(char** operands) {
 	}
 
 	while (!_pending.empty()) {
-		pending_directory next = std::move(_pending.front());
-		_pending.pop_front();
+		pending_directory next = std::move(_pending.back());
+		_pending.pop_back();
 		if (next.is_marker) {
 			if (!_active.empty())
 				_active.pop_back();
@@ -4135,7 +4134,7 @@ ls_flavor_probe probe_ls_g(char** argv) {
 	out.color_auto = opts.color == when::automatic;
 	const args::sink usage{
 		[](void* context, std::string_view text) {
-			static_cast<std::string*>(context)->append(text);
+			static_cast<tl::small_string*>(context)->append(text);
 		},
 		&out.usage};
 	args::write_usage(usage, "ls", kSpec);

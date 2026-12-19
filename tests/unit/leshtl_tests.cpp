@@ -819,17 +819,14 @@ constexpr std::string_view kMigrated[] = {
 	"src/fiber/slot.h",
 	"src/fiber/stack.cpp",
 	"src/fiber/stack.h",
-	"src/leshnici/coreutils/builtins.cpp",
-	"src/leshnici/coreutils/byte_stream.h",
-	"src/leshnici/coreutils/cat.cpp",
-	"src/leshnici/coreutils/filevercmp.h",
-	"src/leshnici/coreutils/flavor.h",
-	"src/leshnici/coreutils/head_tail.h",
-	"src/leshnici/jump/z.h",
-	"src/leshnici/leshnici.h",
+	// leshnici's builtins and prompt modules as whole directories since #350
+	// stage 6c-2; their files that were clean on 2026-12-19 were listed here.
+	"src/leshnici/coreutils/",
 	"src/leshnici/prompt/git.h",
 	"src/leshnici/prompt/modules.cpp",
 	"src/leshnici/prompt/modules.h",
+	"src/leshnici/jump/z.h",
+	"src/leshnici/leshnici.h",
 	// The whole line editor since #350 stage 6b; its nine files that were already
 	// clean on 2026-12-19 were listed here one by one.
 	"src/leshper/",
