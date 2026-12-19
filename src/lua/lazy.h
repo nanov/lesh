@@ -1,7 +1,5 @@
 #pragma once
 
-#include "leshtl/vector.h"
-
 // `lesh.lazy{ module, keys, commands, events }` (#277, ADR-0013 "Nothing
 // subscribed costs nothing"): a module `require`d on its first trigger rather
 // than at config time - lazy.nvim's idea. Until a trigger fires, the module
@@ -37,6 +35,8 @@
 //
 // ON ITS OWN LUA THREAD, made once: a trigger fires from the editor's dispatch
 // or the command lane, and `callbacks`' lane may be mid-call under it.
+
+#include "leshtl/vector.h"
 
 #include <cstdint>
 #include <memory>

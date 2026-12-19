@@ -1,7 +1,5 @@
 #pragma once
 
-#include "leshtl/small_string.h"
-
 // The bytecode cache (#258, ADR-0006, ADR-0012): Neovim's `vim.loader` model.
 //
 // A chunk's source is parsed once; its bytecode, WITH its debug info (line
@@ -30,6 +28,8 @@
 //
 // No Lua header here: `lua_State` is forward-declared, so nothing above
 // `lesh_lua` compiles against LuaJIT.
+
+#include "leshtl/small_string.h"
 
 #include <cstdint>
 #include <string_view>

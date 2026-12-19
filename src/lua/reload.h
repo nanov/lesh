@@ -1,8 +1,5 @@
 #pragma once
 
-#include "leshtl/function.h"
-#include "leshtl/vector.h"
-
 // A config reload's journal (#277, ADR-0013 "Reload keeps the last good
 // config"): `lesh.reload()` and `leshper lua reload`.
 //
@@ -36,6 +33,9 @@
 // the session).
 //
 // Config time only. Undo and done steps are called from C and never raise.
+
+#include "leshtl/function.h"
+#include "leshtl/vector.h"
 
 #include <cstddef>
 #include <cstdint>

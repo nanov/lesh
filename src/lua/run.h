@@ -1,8 +1,5 @@
 #pragma once
 
-#include "leshtl/small_string.h"
-#include "leshtl/vector.h"
-
 // `lesh.run` (#259): ONE PROGRAM from an argv list - no shell between - with
 // its output captured. The shape is Rex's `rex.exec`: a result table of
 // `code`, `signal`, `stdout`, `stderr`, `timed_out`, `truncated` and `ok`, or
@@ -21,6 +18,9 @@
 // posix_spawn, never fork (the rule `git_head.cpp` states for the prompt): the
 // host is mid-edit with the terminal in raw mode, and nothing runs between the
 // spawn and the exec.
+
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
 
 #include <chrono>
 #include <cstddef>

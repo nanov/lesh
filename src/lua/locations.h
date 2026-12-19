@@ -1,9 +1,5 @@
 #pragma once
 
-#include "leshtl/small_string.h"
-
-#include <string>
-
 // Where Lua's files live (#258, ADR-0012): the config directory init.lua and
 // `require`'s modules are read from, and the cache directory compiled chunks are
 // written to.
@@ -14,6 +10,9 @@
 // `$HOME` default. No `$HOME` and no absolute XDG value means no directory, and
 // an empty string is how that reads back - no init.lua, no cache.
 
+#include "leshtl/small_string.h"
+
+#include <string>
 
 namespace lesh::lua {
 

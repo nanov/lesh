@@ -1,7 +1,5 @@
 #pragma once
 
-#include "leshtl/vector.h"
-
 // `lesh.reactor{ name, events, run = function(req) }` (#261): a Lua function
 // behind `lesh_reactor_register`, run where every reactor runs - on that
 // reactor's own fiber (#202), against a request token it did not mint.
@@ -23,6 +21,8 @@
 //
 // THE REQUEST VIEW is one userdata per reactor, made at registration and live
 // only during a compute: kept and used after `run` returned, it raises.
+
+#include "leshtl/vector.h"
 
 #include <cstdint>
 #include <memory>
