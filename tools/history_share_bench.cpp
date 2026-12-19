@@ -5,6 +5,9 @@
 //   lesh_history_share_bench --walk <dir> [iterations]  prefix-search cost, 100k entries
 //   lesh_history_share_bench --up <dir> [iterations]    one Up/Down step (#253), same data
 //   lesh_history_share_bench --search <dir> [iterations] one Ctrl-R keystroke (#251), same data
+//   lesh_history_share_bench --make <dir>               write the 100k data set below and stop
+//   lesh_history_share_bench --load <dir> [iterations]  `open` an EXISTING history, and walk it once
+//   lesh_history_share_bench --append <dir> [count]     `count` commands recorded, on disk and in memory
 //
 // `<dir>` must not exist or be empty: each mode writes a history into it.
 //
@@ -36,6 +39,7 @@
 #include "leshper/event.h"
 
 #include <poll.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -48,6 +52,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -366,11 +371,90 @@ int walk(const std::string& dir, int iterations) {
 	return 0;
 }
 
+
+// --make: the #248 data set alone, for --load to open afterwards.
+int make(const std::string& dir) {
+	store mine;
+	seed(dir, mine);
+	return 0;
+}
+
+// LOAD is a shell's history `open` (#350 stage 5): Tier 1 mapped and verified,
+// the log read, the watch armed. `<dir>` is a history that already exists - a
+// COPY of a real one, or `--make`'s. Each iteration builds a fresh store, opens
+// it, and walks it to the end once (what the first Ctrl-R or a miss pays); the
+// store is destroyed outside the timed region. The process's peak RSS is
+// printed last, for `--load <dir> 1`.
+int load(const std::string& dir, int iterations) {
+	std::vector<double> opened;
+	std::vector<double> walked;
+	std::size_t entries = 0;
+	for (int at = 0; at < iterations; ++at) {
+		auto storage = std::make_unique<store>();
+		storage->set_automatic_vacuum(false);
+		std::int64_t start = now_ns();
+		(void)storage->open(dir);
+		opened.push_back(static_cast<double>(now_ns() - start) / 1000.0);
+		entries = 0;
+		start = now_ns();
+		static_cast<const lesh::ui::history_source&>(*storage).for_each_newest_first(
+			[&](std::string_view) {
+				++entries;
+				return true;
+			});
+		walked.push_back(static_cast<double>(now_ns() - start) / 1000.0);
+	}
+	std::printf("entries: %zu\n", entries);
+	report("load: open", opened, "us");
+	report("load: first full walk", walked, "us");
+	struct ::rusage usage {};
+	::getrusage(RUSAGE_SELF, &usage);
+	std::printf("peak RSS: %.1f MB\n", static_cast<double>(usage.ru_maxrss) / (1024.0 * 1024.0));
+	return 0;
+}
+
+// APPEND is the recording path (#350 stage 5): `count` commands, each an `add`
+// and a `resolve_pending`, all distinct, into a fresh directory with the
+// periodic vacuum off (so the number is the append and not a rewrite every 25),
+// and the same into a memory-only store, which is the in-memory half alone.
+int append(const std::string& dir, int count) {
+	std::filesystem::create_directories(dir);
+	std::vector<std::string> cmds;
+	cmds.reserve(static_cast<std::size_t>(count));
+	for (int at = 0; at < count; ++at)
+		cmds.push_back("make -C build/release target-" + std::to_string(at) + " -j8");
+	std::vector<double> disk;
+	std::vector<double> memory;
+	for (int round = 0; round < 5; ++round) {
+		const std::string here = dir + "/round-" + std::to_string(round);
+		std::filesystem::create_directories(here);
+		{
+			store storage;
+			storage.set_automatic_vacuum(false);
+			(void)storage.open(here);
+			const std::int64_t start = now_ns();
+			for (const std::string& one : cmds)
+				run_command(storage, one);
+			disk.push_back(static_cast<double>(now_ns() - start) / 1e6);
+		}
+		{
+			store storage;
+			const std::int64_t start = now_ns();
+			for (const std::string& one : cmds)
+				run_command(storage, one);
+			memory.push_back(static_cast<double>(now_ns() - start) / 1e6);
+		}
+	}
+	report("append: on disk, total", disk, "ms");
+	report("append: in memory, total", memory, "ms");
+	return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
 	if (argc < 3) {
-		std::fprintf(stderr, "usage: %s --latency|--drain|--walk|--up|--search <dir> [n]\n", argv[0]);
+		std::fprintf(stderr, "usage: %s --latency|--drain|--walk|--up|--search|--make|--load|--append <dir> [n]\n", argv[0]);
 		return 2;
 	}
 	const std::string mode = argv[1];
@@ -386,5 +470,11 @@ int main(int argc, char** argv) {
 		return search(dir, n > 0 ? n : 20);
 	if (mode == "--walk")
 		return walk(dir, n > 0 ? n : 200);
+	if (mode == "--make")
+		return make(dir);
+	if (mode == "--load")
+		return load(dir, n > 0 ? n : 20);
+	if (mode == "--append")
+		return append(dir, n > 0 ? n : 10000);
 	return 2;
 }
