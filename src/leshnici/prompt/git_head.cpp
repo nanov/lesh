@@ -815,29 +815,24 @@ git_head spawn_fallback(std::string_view directory, const git_probe_options& opt
 git_head read_git_head(std::string_view directory, const git_probe_options& options) {
 	const budget deadline{options.budget_ms};
 
-	// The one `catch`, and it is a policy rather than a safety net. Everything
-	// below reports failure by returning; the only throw that can reach here is
-	// an allocation failure from one of the scratch strings. A prompt is not
-	// the place to propagate that - the shell is drawing, not computing - so it
-	// degrades to the same answer every other failure degrades to.
-	try {
-		git_head head;
-		switch (resolve_head(directory, deadline, head)) {
-		case layout_outcome::answered:
-			return head;
-		case layout_outcome::not_a_repo:
-		case layout_outcome::expired:
-			return {};
-		case layout_outcome::unrecognized:
-			break;
-		}
-
-		if (!options.allow_spawn)
-			return {};
-		return spawn_fallback(directory, options, deadline);
-	} catch (...) {
+	// NO `catch` (#350 stage 6c-2). Everything below reports failure by
+	// returning. The one throw that could reach here was an allocation failure
+	// from a scratch string, which this turned into "no repository"; lesh builds
+	// without exceptions, and an allocation failure is fatal everywhere.
+	git_head head;
+	switch (resolve_head(directory, deadline, head)) {
+	case layout_outcome::answered:
+		return head;
+	case layout_outcome::not_a_repo:
+	case layout_outcome::expired:
 		return {};
+	case layout_outcome::unrecognized:
+		break;
 	}
+
+	if (!options.allow_spawn)
+		return {};
+	return spawn_fallback(directory, options, deadline);
 }
 
 // ---------------------------------------------------------------------------
@@ -906,58 +901,52 @@ const git_head& git_head_cache::read(std::string_view directory,
 	unwatch();
 
 	const budget deadline{options.budget_ms};
-	try {
-		_directory.assign(directory);
-		_targets.dirs.clear();
-		_targets.files.clear();
-		git_head head;
-		++_resolves;
-		const layout_outcome first = resolve_head(directory, deadline, head, &_targets);
-		const bool cacheable =
-			first == layout_outcome::answered || first == layout_outcome::not_a_repo;
-		if (!cacheable || !_watch_allowed || directory == _unwatchable) {
-			// Today's answer, today's way: not cached, read again next time.
-			if (first == layout_outcome::unrecognized && options.allow_spawn)
-				head = spawn_fallback(directory, options, deadline);
-			else if (first != layout_outcome::answered)
-				head = git_head{};
-			_head = std::move(head);
-			return _head;
-		}
-
-		// THE WATCH BEFORE THE ANSWER IT GUARDS. The first resolve said where to
-		// look; a change between it and the watch going up would never be
-		// reported, so the answer kept is a second resolve made with the watch
-		// already in place.
-		if (deadline.expired() || !watch(_targets)) {
-			// A network filesystem, no instance left, a file gone: this place is
-			// read per call, as before #247, until the directory changes.
-			if (!deadline.expired())
-				_unwatchable.assign(directory);
-			_head = std::move(head);
-			return _head;
-		}
-		_scratch.dirs.clear();
-		_scratch.files.clear();
-		git_head second;
-		++_resolves;
-		const layout_outcome again = resolve_head(directory, deadline, second, &_scratch);
-		if ((again == layout_outcome::answered || again == layout_outcome::not_a_repo)
-		    && _scratch == _targets) {
-			_head = std::move(second);
-			_valid = true;
-			return _head;
-		}
-		// It moved while the watch went up. Answer what was just read, uncached;
-		// the next call starts over.
-		unwatch();
-		_head = again == layout_outcome::answered ? std::move(second) : git_head{};
-		return _head;
-	} catch (...) {
-		unwatch();
-		_head = git_head{};
+	_directory.assign(directory);
+	_targets.dirs.clear();
+	_targets.files.clear();
+	git_head head;
+	++_resolves;
+	const layout_outcome first = resolve_head(directory, deadline, head, &_targets);
+	const bool cacheable =
+		first == layout_outcome::answered || first == layout_outcome::not_a_repo;
+	if (!cacheable || !_watch_allowed || directory == _unwatchable) {
+		// Today's answer, today's way: not cached, read again next time.
+		if (first == layout_outcome::unrecognized && options.allow_spawn)
+			head = spawn_fallback(directory, options, deadline);
+		else if (first != layout_outcome::answered)
+			head = git_head{};
+		_head = std::move(head);
 		return _head;
 	}
+
+	// THE WATCH BEFORE THE ANSWER IT GUARDS. The first resolve said where to
+	// look; a change between it and the watch going up would never be
+	// reported, so the answer kept is a second resolve made with the watch
+	// already in place.
+	if (deadline.expired() || !watch(_targets)) {
+		// A network filesystem, no instance left, a file gone: this place is
+		// read per call, as before #247, until the directory changes.
+		if (!deadline.expired())
+			_unwatchable.assign(directory);
+		_head = std::move(head);
+		return _head;
+	}
+	_scratch.dirs.clear();
+	_scratch.files.clear();
+	git_head second;
+	++_resolves;
+	const layout_outcome again = resolve_head(directory, deadline, second, &_scratch);
+	if ((again == layout_outcome::answered || again == layout_outcome::not_a_repo)
+	    && _scratch == _targets) {
+		_head = std::move(second);
+		_valid = true;
+		return _head;
+	}
+	// It moved while the watch went up. Answer what was just read, uncached;
+	// the next call starts over.
+	unwatch();
+	_head = again == layout_outcome::answered ? std::move(second) : git_head{};
+	return _head;
 }
 
 git_head_cache& prompt_git_cache() noexcept {
