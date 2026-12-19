@@ -248,6 +248,10 @@ TEST_F(ExecutorArray, AssignmentsApplyInTheOrderTheyAreWritten) {
 TEST_F(ExecutorArray, AListIsExpandedLikeArguments) {
 	ASSERT_TRUE(state.set("x", "p q"));
 	EXPECT_EQ(run("f=($x \"$x\" '' 'lit*')"), 0);
+	EXPECT_EQ(elements_of(state, "f"), (strings{"p q", "p q", "", "lit*"}))
+		<< "the lesh preset: an unquoted scalar is one element (#336)";
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#336)
+	EXPECT_EQ(run("f=($x \"$x\" '' 'lit*')"), 0);
 	EXPECT_EQ(elements_of(state, "f"), (strings{"p", "q", "p q", "", "lit*"}));
 }
 

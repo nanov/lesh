@@ -128,6 +128,11 @@ class ExpanderTest : public ::testing::Test {
 protected:
 	lesh::buffer_pool pool{1024 * 64};
 	FakeParams params;
+	// The option word every helper's expander takes: the lesh preset, as a
+	// default-constructed shell_state is (ADR-0018). A test asserting POSIX's
+	// splitting or globbing of an unquoted value installs sh (#336, #337).
+	zsh_opt::option_flags options;
+	void install_sh() { options = zsh_opt::option_flags{zsh_opt::preset_flags(emulation::sh)}; }
 
 	// Expands the first word of a command and returns its fields.
 	//
@@ -144,7 +149,7 @@ protected:
 	                                arithmetic_variables* vars = nullptr) {
 		const tree t = parse(pool, src);
 		const node_index cmd = t.child_of(t[t.root()], 0);
-		expander ex{pool, params, runner, true, vars};
+		expander ex{pool, params, runner, true, vars, nullptr, false, options};
 		lesh::arena_array<std::string_view> fields{pool, 8};
 
 		expansion_status last = expansion_status::ok;
@@ -177,7 +182,7 @@ protected:
 		const tree t = parse(pool, src);
 		const node_index clause = t.child_of(t[t.root()], 0);
 		const node& item = t[t.child_of(t[clause], 1)];
-		expander ex{pool, params, nullptr, /*glob_enabled=*/true};
+		expander ex{pool, params, nullptr, /*glob_enabled=*/true, nullptr, nullptr, false, options};
 		lesh::arena_array<std::string_view> fields{pool, 8};
 		for (uint32_t i = 0; i < item.aux; ++i)
 			std::ignore = ex.expand_word(t, t.child_of(item, i), fields);
@@ -192,7 +197,7 @@ protected:
 	std::vector<std::string> subject(std::string_view src) {
 		const tree t = parse(pool, src);
 		const node_index clause = t.child_of(t[t.root()], 0);
-		expander ex{pool, params, nullptr, /*glob_enabled=*/true};
+		expander ex{pool, params, nullptr, /*glob_enabled=*/true, nullptr, nullptr, false, options};
 		lesh::arena_array<std::string_view> fields{pool, 4};
 		std::ignore = ex.expand_word(t, t.child_of(t[clause], 0), fields);
 
@@ -206,7 +211,7 @@ protected:
 	// three differ in their quoting rules, which is the whole reason
 	// value_context exists (#42).
 	std::string value(std::string_view text, value_context context) {
-		expander ex{pool, params};
+		expander ex{pool, params, nullptr, true, nullptr, nullptr, false, options};
 		return std::string(ex.expand_value(text, context));
 	}
 };
@@ -240,6 +245,7 @@ TEST_F(ExpanderTest, LiteralWordsAreZeroCopyViewsIntoTheSource) {
 // and unquoted, one empty field when quoted - and the general path's answer
 // whenever the value holds a byte one of those steps acts on.
 TEST_F(ExpanderTest, BareVariableWordsMatchTheGeneralPath) {
+	install_sh();  // POSIX's answer (#336, #337)
 	params.vars["one"] = "abc";
 	params.vars["two"] = "a b";
 	params.vars["empty"] = "";
@@ -255,6 +261,35 @@ TEST_F(ExpanderTest, BareVariableWordsMatchTheGeneralPath) {
 	EXPECT_EQ(expand("e $one"), (v{"e", "a", "c"}));
 	EXPECT_EQ(subject("case $two in *) ;; esac"), (v{"a b"}));
 	EXPECT_EQ(subject("case $unset in *) ;; esac"), (v{""}));
+}
+
+// The lesh preset (#336): without shwordsplit an unquoted value is one field
+// and an empty one none, on the bare-variable path and the general one alike,
+// for an operator's result and each positional parameter too.
+TEST_F(ExpanderTest, WithoutShwordsplitAnUnquotedValueIsOneField) {
+	params.vars["two"] = "a b";
+	params.vars["empty"] = "";
+	using v = std::vector<std::string>;
+	EXPECT_EQ(expand("e $two ${two} x$two ${two#a}"), (v{"e", "a b", "a b", "xa b", " b"}));
+	EXPECT_EQ(expand("e $empty $unset ${empty#x} x$empty"), (v{"e", "x"}));
+	EXPECT_EQ(expand("e ${unset:-a b} ${two:+c  d}"), (v{"e", "a b", "c  d"}));
+	params.args = {"a b", "", "c"};
+	EXPECT_EQ(expand("e $@ $* p$@q"), (v{"e", "a b", "c", "a b", "c", "pa b", "cq"}));
+}
+
+// The lesh preset (#337): without globsubst a value is data to a pattern -
+// a case pattern escapes it, and a trim or replacement matches it literally.
+TEST_F(ExpanderTest, WithoutGlobsubstAValueIsNotAPattern) {
+	params.vars["star"] = "x*";
+	params.vars["s"] = "a*b";
+	params.vars["p"] = "*";
+	using v = std::vector<std::string>;
+	EXPECT_EQ(patterns("case a in $star) ;; esac"), (v{"x\\*"}));
+	EXPECT_EQ(patterns("case a in x*$p) ;; esac"), (v{"x*\\*"}));
+	EXPECT_EQ(expand("e ${s##$p} ${s/$p/X} ${s##*}"), (v{"e", "a*b", "aXb"}));
+	install_sh();
+	EXPECT_EQ(patterns("case a in $star) ;; esac"), (v{"x*"}));
+	EXPECT_EQ(expand("e ${s##$p} ${s/$p/X}"), (v{"e", "X"}));
 }
 
 // terminate_fields is build_argv's mode: every field is a NUL-terminated copy
@@ -315,6 +350,7 @@ TEST_F(ExpanderTest, QuotedUnsetParameterStillProducesAnEmptyField) {
 }
 
 TEST_F(ExpanderTest, UnquotedExpansionIsFieldSplit) {
+	install_sh();  // POSIX's answer (#336, #337)
 	params.vars["LIST"] = "a b c";
 	EXPECT_EQ(expand("echo $LIST"), (std::vector<std::string>{"echo", "a", "b", "c"}));
 }
@@ -331,6 +367,7 @@ TEST_F(ExpanderTest, LiteralBlanksAreNeverSplitByExpansion) {
 }
 
 TEST_F(ExpanderTest, FieldSplittingHonoursIfs) {
+	install_sh();  // POSIX's answer (#336, #337)
 	params.separators = ":";
 	params.vars["P"] = "a:b:c";
 	EXPECT_EQ(expand("echo $P"), (std::vector<std::string>{"echo", "a", "b", "c"}));
@@ -341,18 +378,21 @@ TEST_F(ExpanderTest, FieldSplittingHonoursIfs) {
 // is EMPTY fields, which the previous "drop every IFS byte" loop could not
 // produce at all. Ten of fsplit-p.tst's twelve failures were this one rule (#42).
 TEST_F(ExpanderTest, SuccessiveNonWhitespaceSeparatorsLeaveAnEmptyFieldBetweenThem) {
+	install_sh();  // POSIX's answer (#336, #337)
 	params.separators = "-";
 	params.vars["P"] = "1--2";
 	EXPECT_EQ(expand("echo $P"), (std::vector<std::string>{"echo", "1", "", "2"}));
 }
 
 TEST_F(ExpanderTest, ALeadingNonWhitespaceSeparatorLeavesAnEmptyFieldBeforeIt) {
+	install_sh();  // POSIX's answer (#336, #337)
 	params.separators = "-";
 	params.vars["P"] = "-1";
 	EXPECT_EQ(expand("echo $P"), (std::vector<std::string>{"echo", "", "1"}));
 }
 
 TEST_F(ExpanderTest, ALeadingWhitespaceSeparatorDoesNot) {
+	install_sh();  // POSIX's answer (#336, #337)
 	// The asymmetry is the point: white space at the start of the input is not a
 	// separator, so there is no field for it to end.
 	params.separators = " ";
@@ -361,6 +401,7 @@ TEST_F(ExpanderTest, ALeadingWhitespaceSeparatorDoesNot) {
 }
 
 TEST_F(ExpanderTest, WhitespaceAroundANonWhitespaceSeparatorIsPartOfIt) {
+	install_sh();  // POSIX's answer (#336, #337)
 	// ` - ` is ONE separator, not three, so this is two fields rather than four.
 	params.separators = " -";
 	params.vars["P"] = "1 - 2";
@@ -368,6 +409,7 @@ TEST_F(ExpanderTest, WhitespaceAroundANonWhitespaceSeparatorIsPartOfIt) {
 }
 
 TEST_F(ExpanderTest, ASeparatorThatHasUsedItsSlotStartsANewOne) {
+	install_sh();  // POSIX's answer (#336, #337)
 	// fsplit-p.tst's 'complex field splitting with successive non-whitespace IFS':
 	// leading white space has no field to close, so the first `-` produces the
 	// empty field and the second produces another.
@@ -377,6 +419,7 @@ TEST_F(ExpanderTest, ASeparatorThatHasUsedItsSlotStartsANewOne) {
 }
 
 TEST_F(ExpanderTest, ATrailingSeparatorDoesNotAddAnEmptyLastField) {
+	install_sh();  // POSIX's answer (#336, #337)
 	// "empty last field is ignored": one separator at the end yields nothing extra,
 	// two yield one empty field. Achieved by never emitting a field until content
 	// arrives, so the end of the word simply drops what is owed.
@@ -390,6 +433,7 @@ TEST_F(ExpanderTest, ATrailingSeparatorDoesNotAddAnEmptyLastField) {
 }
 
 TEST_F(ExpanderTest, OneSeparatorMaySpanTwoExpansions) {
+	install_sh();  // POSIX's answer (#336, #337)
 	// The separator state has to outlive a segment: `$a$b` is `1  2` here, which is
 	// ONE separator and two fields. Resetting per segment made it three.
 	params.separators = " ";
@@ -485,6 +529,7 @@ TEST_F(ExpanderTest, AQuotedDollarAtInACommandWordStillMakesOneFieldPerParameter
 // The argument of a ${...} operator is part of the WORD, so it is expanded in the
 // context of the expansion rather than flattened to a value and appended.
 TEST_F(ExpanderTest, ADefaultsArgumentIsExpandedInContext) {
+	install_sh();  // POSIX's answer (#336, #337)
 	// Unquoted, so the backslash escapes anything and the escaped blank does not
 	// separate while the bare one does. quote-p.tst's eleven 'backslashes in
 	// substitution of expansion' cases are this.
@@ -503,6 +548,7 @@ TEST_F(ExpanderTest, ASingleQuoteInADefaultIsAQuoteOutsideDoubleQuotesAndAByteIn
 }
 
 TEST_F(ExpanderTest, AssignDefaultRemovesQuotesBeforeAssigningAndThenSplitsTheValue) {
+	install_sh();  // POSIX's answer (#336, #337)
 	// The one operator that needs a value AND a substitution, and they are not the
 	// same string: quote removal happens before the assignment, so the value holds
 	// a literal blank where the word held `\ ` - and the substitution then splits
@@ -511,7 +557,7 @@ TEST_F(ExpanderTest, AssignDefaultRemovesQuotesBeforeAssigningAndThenSplitsTheVa
 	FakeAssigner assigner;
 	const tree t = parse(pool, "echo ${a=\\ x}");
 	const node_index cmd = t.child_of(t[t.root()], 0);
-	expander ex{pool, params, nullptr, true, nullptr, &assigner};
+	expander ex{pool, params, nullptr, true, nullptr, &assigner, false, options};
 	lesh::arena_array<std::string_view> fields{pool, 4};
 	ex.expand_word(t, t.child_of(t[cmd], 1), fields);
 	ASSERT_EQ(fields.size(), 1u);
@@ -664,6 +710,7 @@ TEST_F(ExpanderTest, AnUnquotedMetacharacterInATrimPatternStillWildcards) {
 }
 
 TEST_F(ExpanderTest, AMetacharacterSurvivingATrimIsGlobEligible) {
+	install_sh();  // POSIX's answer (#336, #337)
 	// #213: the RESULT of a trim is a value like any other, so an unquoted one is
 	// subject to pathname expansion - the eligibility check the bare `$x` and
 	// command-substitution branches make was missing here. A real directory,
@@ -693,6 +740,7 @@ TEST_F(ExpanderTest, AMetacharacterSurvivingATrimIsGlobEligible) {
 }
 
 TEST_F(ExpanderTest, AnExpansionInAPatternIsAPatternUnlessItWasQuoted) {
+	install_sh();  // POSIX's answer (#336, #337)
 	// param-p.tst's 'parameter expansion in embedded pattern': the value of `a` is
 	// an asterisk, so unquoted it wildcards and quoted it is one literal asterisk
 	// that `ab\bc` does not contain.
@@ -726,6 +774,7 @@ TEST_F(ExpanderTest, AnUnquotedMetacharacterInACasePatternStillWildcards) {
 }
 
 TEST_F(ExpanderTest, ABackslashArrivingFromAnExpansionInACasePatternIsSpecial) {
+	install_sh();  // POSIX's answer (#336, #337)
 	// XCU 2.9.4: an unquoted backslash in the pattern is special even when it came
 	// out of an expansion, so `$bs` wildcards nothing and escapes the `a`. Quoting
 	// the expansion makes both backslashes data. Same rule append_value already
@@ -1442,6 +1491,7 @@ TEST_F(ExpanderTest, QuotingABracketIsUnchangedByTheRule) {
 }
 
 TEST_F(ExpanderTest, ABracketExpressionMayBeASSEMBLEDFromSeveralSegments) {
+	install_sh();  // POSIX's answer (#336, #337)
 	// The reason the strict test lives at the WALK and not at the segment gate. A
 	// segment test strict enough to reject `[a` on its own would refuse this word
 	// pathname expansion entirely, and `[a]` is a perfectly good pattern once the
@@ -1528,6 +1578,7 @@ TEST_F(ExpanderTest, AnUnmatchedGlobExpandsToTheQuoteRemovedWord) {
 }
 
 TEST_F(ExpanderTest, ABackslashFromAVALUEIsNotQuotingAndIsNotRemoved) {
+	install_sh();  // POSIX's answer (#336, #337)
 	// The reason the pattern form is a second buffer instead of the field escaped
 	// in place. Both words below reach the matcher as `*\Q`; only one of the two
 	// backslashes was ever quoting.
@@ -1728,6 +1779,7 @@ TEST_F(SubstringTest, UnsetAndEmptyAreEmpty) {
 }
 
 TEST_F(SubstringTest, TheResultIsSplitUnquotedAndKeptWholeQuoted) {
+	install_sh();  // POSIX's answer (#336, #337)
 	params.vars["x"] = "a b  c";
 	EXPECT_EQ(e("echo ${x:0:5}"), (fields_t{"echo", "a", "b"}));
 	EXPECT_EQ(e("echo \"${x:0:5}\""), (fields_t{"echo", "a b  "}));
@@ -1917,6 +1969,7 @@ TEST_F(PatternSubstitutionTest, TheSeparatorIsTheFirstUnquotedSlash) {
 }
 
 TEST_F(PatternSubstitutionTest, QuotedPatternCharactersAreLiteral) {
+	install_sh();  // POSIX's answer (#336, #337)
 	params.vars["s"] = "a*b";
 	EXPECT_EQ(e("echo ${s/'*'/X} ${s/\\*/X} \"${s/\"*\"/X}\""),
 	          (fields_t{"echo", "aXb", "aXb", "aXb"}));
@@ -1963,6 +2016,7 @@ TEST_F(PatternSubstitutionTest, ATildeInTheReplacementIsAHome) {
 }
 
 TEST_F(PatternSubstitutionTest, TheResultIsSplitUnquotedAndKeptWholeQuoted) {
+	install_sh();  // POSIX's answer (#336, #337)
 	// lesh splits an unquoted result as it does every other expansion's - bash's
 	// reading; zsh does not split at all.
 	params.vars["x"] = "abc";
@@ -2004,6 +2058,7 @@ TEST_F(PatternSubstitutionTest, CharactersNotBytes) {
 }
 
 TEST_F(PatternSubstitutionTest, EachPositionalParameterOnItsOwn) {
+	install_sh();  // POSIX's answer (#336, #337)
 	params.args = {"ab", "cb", "d b"};
 	EXPECT_EQ(e("printf \"${@/b/X}\""), (fields_t{"printf", "aX", "cX", "d X"}));
 	EXPECT_EQ(e("printf ${@/b/X}"), (fields_t{"printf", "aX", "cX", "d", "X"}));
@@ -2050,6 +2105,7 @@ class ExpanderTrimArgumentsTest : public SubstringTest {};
 // bash 5.3 and zsh 5.9 agree: "${@#?}" trims each parameter into a field of its
 // own, and unquoted ${@...} and ${*...} trim each one and then split.
 TEST_F(ExpanderTrimArgumentsTest, EachPositionalParameterOnItsOwn) {
+	install_sh();  // POSIX's answer (#336, #337)
 	params.args = {"ab", "cb"};
 	EXPECT_EQ(e("printf \"${@#?}\""), (fields_t{"printf", "b", "b"}));
 	EXPECT_EQ(e("printf \"${@##*a}\""), (fields_t{"printf", "b", "cb"}));

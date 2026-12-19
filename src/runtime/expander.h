@@ -339,7 +339,8 @@ private:
 		// field splitting sees. In an ordinary word they are not: `echo a b` is two
 		// words because the LEXER split them, and `echo "$x"` on `a b` is one field.
 		// But `${a+ x}` really does substitute a leading blank that then separates,
-		// which is why the two cannot share one flag.
+		// which is why the two cannot share one flag. Set only under shwordsplit:
+		// zsh's `${u:-a b}` is one field (#336).
 		bool substituted = false;
 		// The text is a PATTERN - the argument of `${x#word}` and friends. Quoting
 		// inside it is TRANSLATED into backslash escapes rather than removed,
@@ -353,8 +354,9 @@ private:
 		// way to write a literal brace there. `"${a+a\}b}"` is `a}b` in dash and was
 		// `a\}b` here, the whole of quote-p.tst's remaining three cases.
 		bool in_braces = false;
-		// An expansion's value is DATA even unquoted: zsh's `[[ x == $p ]]`
-		// without globsubst (#320). Only meaningful with `pattern`.
+		// An expansion's value is DATA even unquoted: zsh's `[[ x == $p ]]`,
+		// `case` pattern and `${x#$p}` without globsubst (#320, #337). Only
+		// meaningful with `pattern`.
 		bool literal_values = false;
 		// The text is a bash `=~` operand: a QUOTED byte is escaped for regcomp
 		// rather than only having its quotes removed (#320).
@@ -391,7 +393,15 @@ private:
 	[[nodiscard]] std::string_view expand_to_value(std::string_view text,
 	                                               expand_context outer) noexcept;
 	void append(std::string_view bytes) noexcept;
+	// `Literal`: the bytes are not a pattern (globsubst off, #337), so a
+	// metacharacter among them is escaped in the pattern form, as a quoted one is.
+	template <bool Literal = false>
 	void append_split(std::string_view bytes, arena_array<std::string_view>& out) noexcept;
+	// The value of an unquoted expansion in a field list (#336, #337): split on
+	// IFS when `split`, a pattern under globsubst and data without it. Unsplit, an
+	// empty value is no content, so a word that is only `$empty` is no field.
+	void append_unquoted(std::string_view value, expand_context ctx, bool split,
+	                     arena_array<std::string_view>& out) noexcept;
 	void push_byte(char c) noexcept;
 	// The same context, marked as the interior of a `${...}`.
 	[[nodiscard]] static expand_context brace_ctx(expand_context ctx) noexcept;
@@ -600,8 +610,8 @@ private:
 	// A word that is one variable and nothing else - `$x`, `${x}`, `"$x"`,
 	// `"${x}"` - expanded without the lexer or the accumulators (#326). False
 	// when the value needs the general path: an Array, an unset name under
-	// `set -u`, or an unquoted value with an IFS or pattern byte in it, which
-	// splits or globs.
+	// `set -u`, or an unquoted value that splits (an IFS byte under shwordsplit)
+	// or globs (a pattern byte under globsubst).
 	[[nodiscard]] bool expand_bare_variable(std::string_view text, bool one_value,
 	                                        arena_array<std::string_view>& out) noexcept;
 	// A copy of `bytes` this expander owns, NUL-terminated when the caller asked

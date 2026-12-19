@@ -652,6 +652,7 @@ TEST_F(ExecutorTypeset, SetoptTakesZshsAlternativeNames) {
 // #327's invalidation edges, end to end: splitting reads the cached IFS entry.
 
 TEST_F(ExecutorTypeset, SplittingFollowsALocalIfsAndComesBack) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#336, #337)
 	EXPECT_EQ(capture("v='a:b:c d'; f() { local IFS=:; set -- $v; echo $#; }; "
 	                  "set -- $v; echo $#; f; set -- $v; echo $#"),
 	          "2\n3\n2\n");
@@ -661,12 +662,14 @@ TEST_F(ExecutorTypeset, SplittingFollowsALocalIfsAndComesBack) {
 }
 
 TEST_F(ExecutorTypeset, AnIfsPrefixIsUndoneAfterTheCommand) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#336, #337)
 	EXPECT_EQ(capture("v='a:b:c d'; g() { set -- $v; echo $#; }; IFS=: g; g; "
 	                  "IFS=: /usr/bin/true; set -- $v; echo $#"),
 	          "3\n2\n2\n");
 }
 
 TEST_F(ExecutorTypeset, SplittingSeesAssignAndUnsetOfIfs) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer (#336, #337)
 	EXPECT_EQ(capture("v='a:b c:d'; set -- $v; echo $#; IFS=:; set -- $v; echo $#; "
 	                  "unset IFS; set -- $v; echo $#; IFS=; set -- $v; echo $#"),
 	          "2\n3\n2\n1\n");
