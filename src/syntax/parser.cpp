@@ -185,6 +185,9 @@ public:
 			_tree.set_incomplete(false);
 			_tree.set_too_deep(true);
 		}
+		// The alias bodies the tree's tokens read are the table's until here; a
+		// command the tree runs may redefine or remove them.
+		_tree.own_region_text();
 		return std::move(_tree);
 	}
 

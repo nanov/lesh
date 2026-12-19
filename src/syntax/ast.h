@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <string_view>
 #include <utility>
 
@@ -485,7 +486,7 @@ public:
 	tree(tl::buffer_pool& pool, std::string_view source) noexcept
 		: _source(source), _nodes(pool, 32), _children(pool, 64), _tokens(pool, 32),
 		  _here_docs(pool, 4), _comments(pool, 4), _sub_parses(pool, 4), _regions(pool, 4),
-		  _region_end(static_cast<uint32_t>(source.size())) {}
+		  _region_bytes(pool, 0), _region_end(static_cast<uint32_t>(source.size())) {}
 
 	// EXACT capacities, for a tree whose size is known before it is built: a
 	// function body copied out of the tree it was parsed in (#234, see
@@ -503,7 +504,7 @@ public:
 		: _source(source), _nodes(pool, exact.nodes), _children(pool, exact.children),
 		  _tokens(pool, exact.tokens), _here_docs(pool, exact.here_docs), _comments(pool, 0),
 		  _sub_parses(pool, 0), _regions(pool, exact.regions),
-		  _region_end(static_cast<uint32_t>(source.size())) {}
+		  _region_bytes(pool, 0), _region_end(static_cast<uint32_t>(source.size())) {}
 
 	// --- construction ---------------------------------------------------------
 
@@ -534,8 +535,11 @@ public:
 	// position - which is what the line editor's highlighting needs (#10) - and each
 	// registered region takes the next len bytes above it.
 	//
-	// The view must outlive the tree. Alias text does: shell_state owns it
-	// (ADR-0007), and a parse finishes before any command can redefine an alias.
+	// The views need only outlive the PARSE: own_region_text, which the parser
+	// calls as it hands the tree over, copies them into the tree. A tree outlives
+	// the alias table's bytes - a loop's body runs `alias a=...` or `unalias a`
+	// while its own tokens still read `a`'s old body - so a view into the table
+	// read freed or rewritten storage on the next pass (#350 stage 4).
 	//
 	// `name` and `invoked_at` are what turn a region from a place to READ bytes
 	// into a place a diagnostic can be reported FROM (#76). `invoked_at` is the
@@ -550,6 +554,28 @@ public:
 		_regions.push({text, name, invoked_at, base});
 		_region_end += static_cast<uint32_t>(text.size());
 		return base;
+	}
+
+	// Every region's text and name copied into one block the tree owns, and the
+	// regions pointed at the copies. After this nothing in the tree views bytes
+	// outside its source. Nothing at all for a tree with no region, which is
+	// every parse that substituted no alias.
+	void own_region_text() noexcept {
+		if (_regions.empty())
+			return;
+		size_t total = 0;
+		for (const text_region& r : _regions)
+			total += r.text.size() + r.name.size();
+		char* at = _region_bytes.extend(total);
+		// The sources are still the alias table's, live until the parse returns.
+		for (text_region& r : _regions) {
+			std::memcpy(at, r.text.data(), r.text.size());
+			r.text = {at, r.text.size()};
+			at += r.text.size();
+			std::memcpy(at, r.name.data(), r.name.size());
+			r.name = {at, r.name.size()};
+			at += r.name.size();
+		}
 	}
 
 	// Here-doc bodies are stored separately and referenced by index from a
@@ -888,6 +914,8 @@ private:
 	tl::arena_array<span> _comments;
 	tl::arena_array<sub_parse> _sub_parses;
 	tl::arena_array<text_region> _regions;
+	// The regions' bytes once own_region_text has copied them.
+	tl::arena_array<char> _region_bytes;
 	uint32_t _region_end = 0;
 	uint32_t _first_line = 1;
 	node_index _root = no_node;
