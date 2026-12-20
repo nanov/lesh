@@ -101,6 +101,9 @@ m1 m2() { echo m }; m1; m2
 --- noglob leaves patterns alone
 noglob echo /bin/s*
 
+--- noglob before a declaration and after an assignment
+noglob export A=/bin/s*; echo "$A"; x=1 noglob echo /bin/s*
+
 --- exec -a names the command
 (exec -a /bin/SPLATTER /bin/sh -c 'echo $0')
 

@@ -3925,6 +3925,13 @@ private:
 
 } // namespace
 
+// fields without its first, in place.
+[[gnu::noinline]] static void drop_first_field(tl::arena_array<std::string_view>& fields) {
+	for (size_t i = 0; i + 1 < fields.size(); ++i)
+		fields[i] = fields[i + 1];
+	fields.truncate(fields.size() - 1);
+}
+
 // The child index of the `noglob` word the parser found (kSimpleNoglob): the
 // command's first word. A function named `noglob` is called instead, as in zsh.
 [[gnu::noinline]] uint32_t tree_walking_executor::noglob_modifier(const tree& t,
@@ -3995,7 +4002,7 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 			_saw_extended_assignment = true;
 			continue;
 		}
-		if (t[child].kind != node_kind::word || i == noglob_word)
+		if (t[child].kind != node_kind::word)
 			continue;
 		const std::string_view word = t.text_of(t[child]);
 		if (declaration.operand_is_assignment(word)) {
@@ -4043,6 +4050,13 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	// `sh -u -c 'echo ${x}'` printed a blank line and reported success.
 	if (expansion_failed(ex))
 		return false;
+
+	// The `noglob` word expanded like any other, to the one field `noglob`
+	// and first: it comes off here rather than being skipped in the loop,
+	// whose every word paid for asking. declaration_scan let it pass, as it
+	// lets `command` pass, so `noglob export A=*` still declares.
+	if (noglob_word != UINT32_MAX && !fields.empty()) [[unlikely]]
+		drop_first_field(fields);
 
 	if (fields.empty())
 		return false;

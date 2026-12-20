@@ -1111,7 +1111,7 @@ private:
 		// zsh's `case word { ... }` takes braces for `in` and `esac`.
 		reserved closer = reserved::kw_esac;
 		bool has_in = false;
-		if (_zsh_grammar && peek_reserved() == reserved::kw_lbrace) [[unlikely]] {
+		if (_zsh_grammar && peek().length == 1 && peek_reserved() == reserved::kw_lbrace) [[unlikely]] {
 			accept_keyword();
 			closer = reserved::kw_rbrace;
 			has_in = true;
@@ -1882,9 +1882,15 @@ private:
 		return 0;
 	}
 
-	[[gnu::noinline]] node_index maybe_always(node_index group) noexcept {
-		if (!_zsh_grammar || peek().kind != token_kind::word ||
-		    (peek().flags & flag_literal) == 0 || text_of_token(_index) != "always" ||
+	// The test inline, the rest out of line: every brace group asks.
+	node_index maybe_always(node_index group) noexcept {
+		if (!_zsh_grammar || peek().kind != token_kind::word || peek().length != 6) [[likely]]
+			return group;
+		return always_block(group);
+	}
+
+	[[gnu::noinline]] node_index always_block(node_index group) noexcept {
+		if ((peek().flags & flag_literal) == 0 || text_of_token(_index) != "always" ||
 		    _tree[group].kind != node_kind::brace_group)
 			return group;
 		const uint32_t mark = mark_scratch();
@@ -2412,8 +2418,13 @@ private:
 		n.last_token = _index > first ? _index - 1 : first;
 		if (required && _scratch.size() == mark)
 			record_missing(n.error, parse_error::missing_operand);
-		if (_zsh_grammar && _scratch.size() > mark + 1) [[unlikely]]
-			n.aux = noglob_modifier(mark);
+		// The first child a six-byte word, or not a word at all (an
+		// assignment or a redirection may come first): only then look.
+		if (_zsh_grammar && _scratch.size() > mark + 1) [[unlikely]] {
+			const node& head = _tree[_scratch[mark]];
+			if (head.kind != node_kind::word || _tree.token_at(head.first_token).length == 6)
+				n.aux = noglob_modifier(mark);
+		}
 		commit_children(n, mark);
 		return _tree.add_node(n);
 	}

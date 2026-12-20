@@ -3320,6 +3320,10 @@ void declaration_scan::note_expanded_word(std::string_view field) noexcept {
 		_after_command = true;
 		return;
 	}
+	// zsh's `noglob` precommand modifier names no utility either; the
+	// executor drops it from argv.
+	if (field == "noglob")
+		return;
 	if (_after_command && !field.empty() && field[0] == '-')
 		return;  // an option of that `command`, not the utility's name
 	_state = state::other;
