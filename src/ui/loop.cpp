@@ -1697,6 +1697,20 @@ void event_loop::carry_out(const leshper::effects& produced) {
 	// path that runs per effect per keystroke. `effect_index` keeps the labels
 	// spelled as TYPES, so reordering the variant moves the labels with it rather
 	// than silently re-pointing them.
+	//
+	// zsh's `clear-screen` (#374) is a flag on the registry and not an effect,
+	// to keep it off the editor's keystroke path: home, erase, and the frame
+	// painted at the top as a first paint is - from the origin, nothing to diff
+	// against. Not over the picker.
+	if (bool& clear = context_of(_state).actions().clear_screen_pending; clear) {
+		clear = false;
+		if (!_picking) {
+			if (_fds.output >= 0)
+				write_all(_fds.output, "\x1b[H\x1b[2J");
+			_have_previous = false;
+			_needs_render = true;
+		}
+	}
 	for (const leshper::effect& one : produced) {
 		switch (one.index()) {
 			case effect_index<leshper::render_request>:
@@ -1738,6 +1752,9 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				if (_options.manage_terminal || _fds.output >= 0)
 					write_all(_fds.output, "^C\r\n");
 				apply_edit(_state, leshper::position{}, _state.buffer.end_position(), "");
+				// A line `push-line` set aside comes back now (#374), as zsh
+				// pops its buffer stack at the next prompt.
+				leshper::restore_pushed_line(_state);
 				// The history goes with the line, as at accept (#173), and the
 				// history WALK with it (#253).
 				_state.undo.reset();
@@ -2616,6 +2633,10 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	// typing cost no heap.
 	if (!_state.buffer.text().empty())
 		apply_edit(_state, leshper::position{}, _state.buffer.end_position(), "");
+	// And a line `push-line` set aside takes its place (#374): zsh's buffer
+	// stack, popped at the next prompt. Before the undo reset, so Ctrl-_ on
+	// the restored line does not empty it again.
+	leshper::restore_pushed_line(_state);
 	_state.undo.reset();
 	// And so is the history walk (#253): the next Up starts from the newest
 	// entry with an empty draft, whatever this line recalled.

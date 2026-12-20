@@ -231,6 +231,15 @@ private:
 // builtin as well, so that the action is `zi` and not a second copy of it.
 constexpr const char* kDirectoryPickerCommand = "zi";
 
+// What the `edit_command_line` action asks the host to run (#374): not a
+// function, and no name a function can have, so a user's own
+// `edit-command-line` - zsh's autoloaded one, written against zle - is never
+// what runs. `session::run_function` answers it in C++.
+constexpr std::string_view kEditCommandLine = "\x01lesh edit-command-line";
+// Ctrl-D on an empty line under `set -o ignoreeof`: zsh's notice, printed
+// from the shell side as a bound function's output is, so the line redraws.
+constexpr std::string_view kIgnoredEof = "\x01lesh ignored-eof";
+
 [[nodiscard]] std::uint64_t unix_seconds() noexcept {
 	return static_cast<std::uint64_t>(std::time(nullptr));
 }
@@ -557,6 +566,9 @@ public:
 	std::int32_t execute(std::string_view line) override;
 	std::int32_t port_call(std::string_view code) override;
 	std::int32_t run_function(std::string_view name) override;
+	// zsh's `edit-command-line` (#374), run where `run_function` runs a bound
+	// function: the terminal handed back and `$BUFFER` live.
+	std::int32_t edit_command_line();
 
 	// --- what the loop reads, between calls ---------------------------------
 
@@ -591,6 +603,7 @@ private:
 	// Nothing until the startup files have run; after that, one integer
 	// compare when neither variable was written.
 	void apply_history_settings();
+	void apply_word_chars();
 	// Opens both stores in `_history_dir`, now.
 	void open_history();
 	// The owed first open (#356), if it is still owed: for whatever needs the
@@ -776,6 +789,9 @@ private:
 	// (empty: none).
 	bool _history_ready = false;
 	std::uint64_t _history_applied = 0;
+	// The WORDCHARS generation the editor was last pushed (#374); none yet, so
+	// the first boundary pushes an inherited value.
+	std::uint64_t _word_chars_applied = UINT64_MAX;
 	tl::small_string _history_dir;
 	// The first open, owed to the idle work (#356); whether any open has run;
 	// whether `_history_dir` is one the user named, for the one warning.
@@ -785,6 +801,7 @@ private:
 	bool _highlighting = false;
 	bool _suggesting = false;
 	bool _vi = false;
+	bool _ignore_eof = false;
 
 };
 
@@ -1053,6 +1070,14 @@ void session::register_line_actions() {
 			return lesh_run_shell_function(editor, kDirectoryPickerCommand);
 		},
 		this);
+	// zsh's `edit-command-line` (#374), through the same door: the editor runs
+	// with the terminal, and what it leaves in the file lands as one edit.
+	lesh_action_register(
+		&actions, "edit_command_line",
+		[](lesh_editor* editor, const lesh_invocation*, void*) -> std::int32_t {
+			return lesh_run_shell_function(editor, kEditCommandLine.data());
+		},
+		this);
 }
 
 void session::bind_line_keys() {
@@ -1092,8 +1117,11 @@ void session::bind_line_keys() {
 		bind(map_name, "<C-m>", "accept_line");
 		bind(map_name, "<C-j>", "accept_line");
 	}
-	bind(leshper::keymap_registry::emacs, "<C-d>", "end_of_file");
-	bind(leshper::keymap_registry::vi_insert, "<C-d>", "end_of_file");
+	// Ctrl-D is zsh's `delete-char-or-list` (owner, 2026-12-20): the character
+	// under the cursor, the list at the end of the line, and `end_of_file` - with
+	// its ignoreeof rule - on an empty one.
+	bind(leshper::keymap_registry::emacs, "<C-d>", "delete_char_or_list");
+	bind(leshper::keymap_registry::vi_insert, "<C-d>", "delete_char_or_list");
 
 	// TAB COMPLETES, and it is bound HERE rather than in keymap.cpp's default
 	// tables for the same reason `accept_line` is: a completion needs a
@@ -1107,6 +1135,11 @@ void session::bind_line_keys() {
 	// entered.
 	bind(leshper::keymap_registry::emacs, "<Tab>", "complete_word");
 	bind(leshper::keymap_registry::vi_insert, "<Tab>", "complete_word");
+
+	// zsh's `edit-command-line` has no default key; bash's `C-x C-e` and fish's
+	// Alt-e are what a hand reaches for, and both are free here.
+	bind(leshper::keymap_registry::emacs, "<C-x><C-e>", "edit_command_line");
+	bind(leshper::keymap_registry::emacs, "<A-e>", "edit_command_line");
 }
 
 bool session::prompt_variable(const void* ctx, std::string_view name, std::string_view& out) {
@@ -1185,6 +1218,7 @@ void session::refresh_prompt() {
 	// `lesh.opt.autosuggest = false`, from whichever door, take effect here.
 	apply_editor_settings();
 	apply_history_settings();
+	apply_word_chars();
 	// AND THE VISIT (#251), at the same boundary for the same reason: a `cd`,
 	// a `z`, a sourced script that moved, a bound function that moved - every
 	// way the shell's directory changes ends here.
@@ -1242,6 +1276,7 @@ void session::refresh_prompt() {
 
 void session::apply_editor_settings() {
 	const runtime::shell_state::options& want = _state.opts();
+	_ignore_eof = want.ignore_eof;
 	leshper::editing_context& context = context_of(_loop.editor());
 	if (want.highlight != _highlighting) {
 		_highlighting = want.highlight;
@@ -1279,6 +1314,24 @@ void session::attach_history_watch() {
 			static_cast<history_recorder*>(userdata)->drain_watch();
 		},
 		_providers.recorder);
+}
+
+// `$WORDCHARS` PUSHED, never pulled (#374): the editor holds a table of word
+// bytes and its motions test a bit of it. The variable's write hook moves a
+// generation, and this boundary - which every command ends at - hands the
+// editor the new table, or zsh's default when the variable is unset.
+void session::apply_word_chars() {
+	const std::uint64_t generation = _state.editor_settings_generation();
+	if (generation == _word_chars_applied) [[likely]]
+		return;
+	_word_chars_applied = generation;
+	lesh_registry& actions = context_of(_loop.editor()).actions();
+	std::string_view chars;
+	if (_state.lookup(std::string_view{"WORDCHARS"}, chars))
+		(void)lesh_word_chars_set(&actions, chars.data() != nullptr ? chars.data() : "",
+		                          chars.size());
+	else
+		(void)lesh_word_chars_set(&actions, nullptr, 0);
 }
 
 void session::apply_history_settings() {
@@ -1605,7 +1658,12 @@ std::int32_t session::run_function(std::string_view name) {
 	std::int32_t status = 127;
 	// A user's own `zi` function - zoxide's init script defines one - wins, as
 	// it does at the prompt; the builtin is what runs otherwise.
-	if (!_state.has_function(name) && name != kDirectoryPickerCommand) {
+	if (name == kEditCommandLine) {
+		status = edit_command_line();
+	} else if (name == kIgnoredEof) {
+		runtime::report("use 'exit' to exit.");
+		status = 0;
+	} else if (!_state.has_function(name) && name != kDirectoryPickerCommand) {
 		// ONLY A FUNCTION, and checked HERE rather than at `bind -x` time: bash
 		// and zsh both take a name nothing defines yet - an rc file binds before
 		// the plugin that defines the function is sourced - and both say so when
@@ -1634,6 +1692,96 @@ std::int32_t session::run_function(std::string_view name) {
 		_loop.request_stop();
 	refresh_prompt();
 	_signals.reassert();
+	return status;
+}
+
+std::int32_t session::edit_command_line() {
+	// zsh 5.9's contrib `edit-command-line`, in C++: the line into a temporary
+	// file, `${=${VISUAL:-${EDITOR:-vi}}} $file` on the terminal, and whatever
+	// the file holds afterwards - trailing newlines dropped, as `$(<file)` drops
+	// them - is the line, cursor at its end. The editor's status is not asked:
+	// zsh reads the file back whatever it was.
+	runtime::editor_console* const line = _state.editor();
+	std::string_view text;
+	if (line == nullptr || !line->read(runtime::editor_console::variable::buffer, text))
+		return 1;
+
+	std::string_view directory;
+	if (!_state.lookup(std::string_view{"TMPDIR"}, directory) || directory.empty())
+		directory = "/tmp";
+	while (directory.size() > 1 && directory.ends_with('/'))
+		directory.remove_suffix(1);
+	tl::small_string path{directory};
+	path += "/lesh-ecl.XXXXXX";
+	const int fd = ::mkstemp(path.data());
+	if (fd < 0) {
+		runtime::report("edit-command-line: %.*s: %s", static_cast<int>(path.size()),
+		                path.data(), std::strerror(errno));
+		return 1;
+	}
+	(void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+	tl::small_string contents{text};
+	contents += '\n';
+	bool wrote = true;
+	for (std::size_t at = 0; at < contents.size();) {
+		const ::ssize_t n = ::write(fd, contents.data() + at, contents.size() - at);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0) {
+			wrote = false;
+			break;
+		}
+		at += static_cast<std::size_t>(n);
+	}
+	::close(fd);
+	if (!wrote) {
+		runtime::report("edit-command-line: %.*s: %s", static_cast<int>(path.size()),
+		                path.data(), std::strerror(errno));
+		(void)::unlink(path.c_str());
+		return 1;
+	}
+
+	// The editor's words, split on blanks as `${=...}` splits and each quoted,
+	// then the file: `code --wait` is two words and a name, never `eval`'d.
+	std::string_view editor;
+	if (!_state.lookup(std::string_view{"VISUAL"}, editor) || editor.empty())
+		if (!_state.lookup(std::string_view{"EDITOR"}, editor) || editor.empty())
+			editor = "vi";
+	tl::small_string command;
+	const auto quoted = [&command](std::string_view word) {
+		command += '\'';
+		for (const char c : word) {
+			if (c == '\'')
+				command += "'\\''";
+			else
+				command += c;
+		}
+		command += "' ";
+	};
+	const auto blank = [](char c) { return c == ' ' || c == '\t' || c == '\n'; };
+	for (std::size_t at = 0; at < editor.size();) {
+		if (blank(editor[at])) {
+			++at;
+			continue;
+		}
+		std::size_t end = at;
+		while (end < editor.size() && !blank(editor[end]))
+			++end;
+		quoted(editor.substr(at, end - at));
+		at = end;
+	}
+	quoted(path.view());
+	const std::int32_t status = _executor.run_input(command);
+
+	tl::small_string edited;
+	const bool read = read_file(path.view(), edited);
+	(void)::unlink(path.c_str());
+	if (!read)
+		return status;
+	while (!edited.empty() && edited.view().back() == '\n')
+		edited.resize(edited.size() - 1);
+	(void)line->write(runtime::editor_console::variable::buffer, std::string_view{});
+	(void)line->write(runtime::editor_console::variable::lbuffer, edited.view());
 	return status;
 }
 
@@ -1688,7 +1836,9 @@ std::int32_t session::end_of_file(lesh_editor* editor, const lesh_invocation*, v
 	// dispatch and `$?` is the shell's - reading it here would be reading state
 	// ADR-0011 gives one owner. `run` returns the shell's last status, so nothing
 	// is lost by not guessing at it from the wrong side.
-	(void)me;
+	// `set -o ignoreeof` (zsh, bash): the key says how to leave and stays.
+	if (me._ignore_eof)
+		return lesh_run_shell_function(editor, kIgnoredEof.data());
 	return lesh_exit(editor, 0);
 }
 

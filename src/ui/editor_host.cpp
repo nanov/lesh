@@ -151,8 +151,14 @@ bool editor_host::carry_out(const leshper::want_history& what, leshper::history_
 	// is not fresh but finds no walk held - the session dropped it at accept and
 	// the editor's walk outlived the line - opens one too, rather than answering
 	// nothing for a key that obviously meant something.
+	// THE QUERY ARRIVES ONCE (#374), on the fresh question, and is kept here
+	// beside the cursor opened for it: a walk reopened without a fresh question
+	// is the same walk, queried the same way.
+	if (what.fresh)
+		_walk_query.assign(what.query);
 	if (what.fresh || !_walk) {
-		_walk = _history->open_cursor();
+		_walk = _walk_query.empty() ? _history->open_cursor()
+		                            : _history->open_matches(std::string_view{_walk_query});
 		_walked.clear();
 	}
 	// PULL ONLY WHAT THE INDEX NEEDS. An Up asks for one more than it has; a

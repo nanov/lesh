@@ -233,6 +233,64 @@ std::size_t word_end_next(std::string_view text, std::size_t at, bool big) noexc
 	return lesh::grapheme::prev_boundary(text, p);
 }
 
+// --- zsh's words (#374) -------------------------------------------------------
+//
+// zsh's rule, not vi's: a word is a run of alphanumerics and `$WORDCHARS`, and
+// everything else - punctuation outside the set, blanks, newlines - separates.
+// Non-ASCII is a word character, the class rule above, where zsh would ask
+// `iswalnum`: a run of Cyrillic or CJK stays one word, and a typographic symbol
+// that zsh would split on does not split here.
+
+using word_table = std::array<std::uint64_t, 4>;
+
+constexpr word_table kDefaultWordTable =
+	lesh::leshper::word_chars_table(lesh::leshper::kDefaultWordChars);
+
+// The table `lesh_word_chars_set` last pushed - a field load, never a question
+// to the host - and the default for an editor with no registry.
+const word_table& word_chars_of(const lesh_editor& editor) noexcept {
+	return editor.registry != nullptr ? editor.registry->word_chars : kDefaultWordTable;
+}
+
+// Whether the cluster starting at `at` is a word cluster. Its first byte
+// decides: a cluster's lead code point is the base, and a combining mark after
+// it never changes which side of a word boundary the cluster is on.
+bool shell_word_at(std::string_view text, std::size_t at, const word_table& chars) noexcept {
+	const unsigned char c = static_cast<unsigned char>(text[at]);
+	return ((chars[c >> 6] >> (c & 63)) & 1) != 0;
+}
+
+// `backward-word`: back over separators, then back over the word.
+std::size_t shell_word_prev(std::string_view text, std::size_t at,
+                            const word_table& chars) noexcept {
+	std::size_t p = snap_back(text, at);
+	while (p > 0) {
+		const std::size_t back = lesh::grapheme::prev_boundary(text, p);
+		if (shell_word_at(text, back, chars))
+			break;
+		p = back;
+	}
+	while (p > 0) {
+		const std::size_t back = lesh::grapheme::prev_boundary(text, p);
+		if (!shell_word_at(text, back, chars))
+			break;
+		p = back;
+	}
+	return p;
+}
+
+// `emacs-forward-word`: forward over separators, then over the word.
+std::size_t shell_word_end_next(std::string_view text, std::size_t at,
+                                const word_table& chars) noexcept {
+	const std::size_t size = text.size();
+	std::size_t p = snap_back(text, at);
+	while (p < size && !shell_word_at(text, p, chars))
+		p = lesh::grapheme::next_boundary(text, p);
+	while (p < size && shell_word_at(text, p, chars))
+		p = lesh::grapheme::next_boundary(text, p);
+	return p;
+}
+
 // --- Line geometry the 2D buffer makes real (F-2) ---------------------------
 
 std::size_t first_nonblank_of(std::string_view text, std::size_t at) noexcept {
@@ -1130,6 +1188,12 @@ int32_t lesh_position_move(lesh_editor* editor, size_t from, lesh_motion motion,
 	case LESH_MOTION_BLANK_WORD_END_NEXT:
 		*out = word_end_next(text, at, true);
 		return LESH_OK;
+	case LESH_MOTION_SHELL_WORD_PREV:
+		*out = shell_word_prev(text, at, word_chars_of(*editor));
+		return LESH_OK;
+	case LESH_MOTION_SHELL_WORD_END_NEXT:
+		*out = shell_word_end_next(text, at, word_chars_of(*editor));
+		return LESH_OK;
 	}
 	return LESH_ERR_INVAL;  // an enumerator from a newer header than this build
 }
@@ -1169,6 +1233,18 @@ int32_t lesh_span_at(lesh_editor* editor, size_t at, lesh_span which,
 	case LESH_SPAN_BLANK_WORD:
 		big = true;
 		break;
+	case LESH_SPAN_SHELL_WORD: {
+		const std::string_view text{editor->staged};
+		const word_table& chars = word_chars_of(*editor);
+		const std::size_t p = snap_back(text, at);
+		*start_out = p;
+		*end_out = p;
+		if (p >= text.size() || !shell_word_at(text, p, chars))
+			return LESH_OK;
+		*start_out = shell_word_prev(text, lesh::grapheme::next_boundary(text, p), chars);
+		*end_out = shell_word_end_next(text, p, chars);
+		return LESH_OK;
+	}
 	default:
 		return LESH_ERR_INVAL;   // an enumerator from a newer header than this build
 	}
@@ -1699,6 +1775,15 @@ int32_t lesh_complete_setting_set(lesh_registry* registry, const char* name, siz
 		registry->completion, view_of(name, name_len), view_of(value, value_len)));
 }
 
+int32_t lesh_word_chars_set(lesh_registry* registry, const char* chars, size_t length) {
+	if (registry == nullptr || (chars == nullptr && length != 0))
+		return LESH_ERR_INVAL;
+	registry->word_chars = chars == nullptr
+		? lesh::leshper::word_chars_table(lesh::leshper::kDefaultWordChars)
+		: lesh::leshper::word_chars_table(std::string_view{chars, length});
+	return LESH_OK;
+}
+
 int32_t lesh_complete_setting_get(lesh_registry* registry, const char* name, size_t name_len,
                                   char* out, size_t capacity, size_t* length_out) {
 	if (registry == nullptr || length_out == nullptr || (name == nullptr && name_len != 0))
@@ -1726,8 +1811,11 @@ int32_t lesh_complete_setting_default(const char* name, size_t name_len, char* o
 
 // --- History navigation, from the action side (#253) -----------------------
 
-int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out) {
-	LESH_EDITOR_HANDLE(editor);
+namespace {
+
+// Both Ups. `query_mode` is whether a walk this call STARTS takes the typed
+// line as its query; a walk in progress keeps whatever it started as.
+int32_t history_step(lesh_editor* editor, int64_t by, int64_t* moved_out, bool query_mode) {
 	if (moved_out != nullptr)
 		*moved_out = 0;
 	if (editor->registry == nullptr || editor->registry->host == nullptr)
@@ -1737,7 +1825,8 @@ int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out) {
 
 	lesh::leshper::state& target = *editor->target;
 	lesh::leshper::history_walk& walk = target.walk;
-	lesh::leshper::host& door = *editor->registry->host;
+	lesh_registry& reg = *editor->registry;
+	lesh::leshper::host& door = *reg.host;
 
 	// STILL WALKING, or the line was edited since the last move. An edit is any
 	// generation other than the one the last move left - an undo included - and
@@ -1752,7 +1841,14 @@ int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out) {
 			return LESH_OK;
 		walk.active = false;
 		walk.index = 0;
+		reg.walk_searching = false;
+		reg.walk_querying = query_mode && !editor->staged.empty();
 	}
+	// THE QUERY GOES ONCE, with the question that starts the walk: the host
+	// keeps it beside the match cursor it opens for it, and every later
+	// question is "match N" over that cursor, as a plain walk's is "entry N".
+	const std::string_view query = !live && reg.walk_querying ? std::string_view{editor->staged}
+	                                                          : std::string_view{};
 
 	std::size_t index = walk.index;
 	lesh::leshper::history_entry found{};
@@ -1763,7 +1859,7 @@ int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out) {
 		// takes its snapshot. A step past the oldest entry stops the count.
 		bool fresh = !live;
 		for (int64_t step = 0; step < by; ++step) {
-			const lesh::leshper::want_history asked{target.gen, index + 1, fresh};
+			const lesh::leshper::want_history asked{target.gen, index + 1, fresh, query};
 			lesh::leshper::history_entry answer{};
 			if (!door.carry_out(asked, answer))
 				break;
@@ -1786,7 +1882,7 @@ int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out) {
 			return LESH_OK;
 		index = back >= index ? 0 : index - back;
 		if (index > 0) {
-			if (!door.carry_out(lesh::leshper::want_history{target.gen, index, false}, found))
+			if (!door.carry_out(lesh::leshper::want_history{target.gen, index, false, query}, found))
 				return LESH_ERR_NOTFOUND;
 			have = true;
 		}
@@ -1806,6 +1902,126 @@ int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out) {
 	if (moved_out != nullptr)
 		*moved_out = static_cast<int64_t>(index) - static_cast<int64_t>(walk.index);
 	walk.index = index;
+	reg.walk_searching = false;
+	return LESH_OK;
+}
+
+} // namespace
+
+int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out) {
+	LESH_EDITOR_HANDLE(editor);
+	return history_step(editor, by, moved_out, false);
+}
+
+int32_t lesh_history_query_move(lesh_editor* editor, int64_t by, int64_t* moved_out) {
+	LESH_EDITOR_HANDLE(editor);
+	return history_step(editor, by, moved_out, true);
+}
+
+int32_t lesh_history_search(lesh_editor* editor, const char* prefix, size_t length, int64_t by,
+                            uint32_t flags, int64_t* moved_out) {
+	LESH_EDITOR_HANDLE(editor);
+	if (moved_out != nullptr)
+		*moved_out = 0;
+	if (prefix == nullptr && length != 0)
+		return LESH_ERR_INVAL;
+	if (editor->registry == nullptr || editor->registry->host == nullptr)
+		return LESH_ERR_NOTFOUND;
+	if (by == 0)
+		return LESH_OK;
+
+	lesh::leshper::state& target = *editor->target;
+	lesh::leshper::history_walk& walk = target.walk;
+	lesh_registry& reg = *editor->registry;
+	lesh::leshper::host& door = *reg.host;
+
+	// `lesh_history_move`'s rule for a walk still in progress, word for word -
+	// except that a query walk's indices count matches, not entries, so a
+	// search after one starts a plain walk of its own.
+	const bool live = walk.active && !reg.walk_querying
+	                  && (editor->history_landed
+	                      || (walk.landed == target.gen && !editor->buffer_written));
+	if (!live) {
+		if (by < 0)
+			return LESH_OK;
+		walk.active = false;
+		walk.index = 0;
+		reg.walk_searching = false;
+		reg.walk_querying = false;
+	}
+	// The prefix this search is for. Copied before the walk moves: with
+	// CONTINUE it is the walk's own, and a caller's may be a view of the
+	// buffer the hit is about to replace.
+	if ((flags & LESH_HISTORY_SEARCH_CONTINUE) == 0 || !live || !reg.walk_searching)
+		reg.search_prefix.assign(prefix == nullptr ? "" : prefix, length);
+	const std::string_view wanted{reg.search_prefix};
+	const std::string_view current{editor->staged};
+	// zsh's `zlinecmp(entry, prefix) < 0`: an entry must be LONGER than the
+	// prefix it begins with. The draft may equal it - zsh's own test for the
+	// line being edited is `<= 0`. Neither may be the line already shown.
+	const auto matches = [&](std::string_view text) {
+		return text.size() > wanted.size() && text.starts_with(wanted) && text != current;
+	};
+	const auto draft_matches = [&](std::string_view text) {
+		return text.starts_with(wanted) && text != current;
+	};
+
+	std::size_t index = walk.index;
+	lesh::leshper::history_entry found{};
+	bool have = false;
+	bool to_draft = false;
+	if (by > 0) {
+		// ONE QUESTION PER ENTRY, as Up asks: the host's walk is amortised O(1)
+		// a step, and a miss over the whole history is one pass over it.
+		bool fresh = !live;
+		for (;;) {
+			lesh::leshper::history_entry answer{};
+			if (!door.carry_out(lesh::leshper::want_history{target.gen, index + 1, fresh, {}}, answer))
+				break;
+			fresh = false;
+			++index;
+			if (matches(std::string_view{answer.text, answer.length})) {
+				found = answer;
+				have = true;
+				break;
+			}
+		}
+		if (!have)
+			return LESH_OK;
+		if (!live) {
+			walk.draft.assign(editor->staged);
+			walk.active = true;
+		}
+	} else {
+		while (index > 1) {
+			--index;
+			if (!door.carry_out(lesh::leshper::want_history{target.gen, index, false, {}}, found))
+				return LESH_ERR_NOTFOUND;
+			if (matches(std::string_view{found.text, found.length})) {
+				have = true;
+				break;
+			}
+		}
+		// Past the newest match: the draft, when it is one.
+		if (!have) {
+			if (walk.index == 0 || !draft_matches(std::string_view{walk.draft}))
+				return LESH_OK;
+			index = 0;
+			to_draft = true;
+		}
+	}
+
+	const std::string_view text = to_draft ? std::string_view{walk.draft}
+	                                       : std::string_view{found.text, found.length};
+	editor->staged.assign(text.data(), text.size());
+	editor->staged_cursor = editor->staged.size();
+	editor->buffer_written = true;
+	editor->cursor_written = true;
+	editor->history_landed = true;
+	walk.index = index;
+	reg.walk_searching = true;
+	if (moved_out != nullptr)
+		*moved_out = 1;
 	return LESH_OK;
 }
 
@@ -1822,6 +2038,28 @@ int32_t lesh_proposal_dismiss(lesh_editor* editor, uint32_t kind) {
 int32_t lesh_overlay_dismiss(lesh_editor* editor) {
 	LESH_EDITOR_HANDLE(editor);
 	editor->overlay_dismiss_requested = true;
+	return LESH_OK;
+}
+
+int32_t lesh_clear_screen(lesh_editor* editor) {
+	LESH_EDITOR_HANDLE(editor);
+	if (editor->registry == nullptr)
+		return LESH_ERR_NOTFOUND;
+	editor->registry->clear_screen_pending = true;
+	return LESH_OK;
+}
+
+int32_t lesh_buffer_push(lesh_editor* editor) {
+	LESH_EDITOR_HANDLE(editor);
+	if (editor->registry == nullptr)
+		return LESH_ERR_NOTFOUND;
+	const std::string_view text{editor->staged};
+	editor->registry->pushed.push_back(lesh::leshper::pushed_line{
+		lesh::tl::small_string{text}, snap_back(text, editor->staged_cursor)});
+	editor->staged.clear();
+	editor->staged_cursor = 0;
+	editor->buffer_written = true;
+	editor->cursor_written = true;
 	return LESH_OK;
 }
 

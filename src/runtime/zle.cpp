@@ -217,6 +217,13 @@ namespace {
 // first row naming an action is the name a listing prints for it, so each
 // group leads with the widget zsh binds by default.
 //
+// The #374 rows (zsh's word, case, transpose and history-search widgets, the
+// contrib `edit-command-line` and `*-line-or-beginning-search`) are zsh's
+// behaviour with one recorded difference each: words follow `$WORDCHARS` but
+// treat all non-ASCII as word characters, case mapping is ASCII-only, and a
+// `up-line-or-beginning-search` that finds nothing leaves the cursor where it
+// was rather than at the end of the line.
+//
 // Four rows bind to a lesh action that does a little more than zsh's widget,
 // and on purpose: `forward-char`, `end-of-line`, `forward-word` and
 // `emacs-forward-word` accept a shown autosuggestion first, as lesh's own keys
@@ -240,6 +247,12 @@ constexpr widget_row kLine[] = {
 	{"history-incremental-pattern-search-forward", "history_search"},
 	{"vi-history-search-backward", "history_search"},
 	{"vi-history-search-forward", "history_search"},
+	{"history-search-backward", "history_search_backward"},
+	{"history-search-forward", "history_search_forward"},
+	{"history-beginning-search-backward", "history_beginning_search_backward"},
+	{"history-beginning-search-forward", "history_beginning_search_forward"},
+	{"up-line-or-beginning-search", "up_line_or_beginning_search"},
+	{"down-line-or-beginning-search", "down_line_or_beginning_search"},
 	// motion
 	{"backward-char", "backward_char"},
 	{"forward-char", "accept_suggestion_or_forward_char"},
@@ -247,6 +260,8 @@ constexpr widget_row kLine[] = {
 	{"end-of-line", "accept_suggestion_or_end_of_line"},
 	{"forward-word", "accept_suggestion_or_forward_word"},
 	{"emacs-forward-word", "accept_suggestion_or_forward_word"},
+	{"backward-word", "backward_word"},
+	{"emacs-backward-word", "backward_word"},
 	{"vi-backward-char", "vi_backward_char"},
 	{"vi-forward-char", "vi_forward_char"},
 	{"vi-beginning-of-line", "beginning_of_line"},
@@ -274,6 +289,17 @@ constexpr widget_row kLine[] = {
 	{"vi-backward-kill-word", "delete_backward_word"},
 	{"backward-kill-line", "unix_line_discard"},
 	{"kill-line", "kill_line"},
+	{"kill-word", "kill_word"},
+	{"kill-whole-line", "kill_whole_line"},
+	{"delete-char", "delete_char"},
+	{"delete-char-or-list", "delete_char_or_list"},
+	{"transpose-chars", "transpose_chars"},
+	{"transpose-words", "transpose_words"},
+	{"capitalize-word", "capitalize_word"},
+	{"up-case-word", "up_case_word"},
+	{"down-case-word", "down_case_word"},
+	{"push-line", "push_line"},
+	{"push-input", "push_line"},
 	{"vi-kill-eol", "vi_delete_to_line_end"},
 	{"yank", "yank"},
 	{"undo", "undo"},
@@ -306,9 +332,13 @@ constexpr widget_row kLine[] = {
 	{"expand-or-complete", "complete_word"},
 	{"complete-word", "complete_word"},
 	{"menu-complete", "complete_word"},
+	{"reverse-menu-complete", "reverse_menu_complete"},
+	{"clear-screen", "clear_screen"},
+	{"edit-command-line", "edit_command_line"},
 	// zsh-autosuggestions' widgets, which lesh's native suggestion answers
 	{"autosuggest-accept", "accept_autosuggestion"},
 	{"autosuggest-clear", "dismiss_autosuggestion"},
+	{"autosuggest-execute", "execute_autosuggestion"},
 };
 
 // The history search's keymap (zsh's `isearch`, lesh's `picker`).

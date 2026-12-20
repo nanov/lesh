@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <thread>
@@ -4225,6 +4226,106 @@ TEST(UiPtyExecution, ACommandSubstitutionInTheRcFileReadsTheTerminalInBothModes)
 	}
 }
 
+// ===========================================================================
+// #374's two host actions: `edit-command-line` and `clear-screen`
+// ===========================================================================
+
+TEST(UiPty, EditCommandLineRunsTheEditorOnTheLineAndTakesBackWhatItWrote) {
+	// The "editor" reads the line it was handed and writes a longer one back,
+	// with arithmetic in it so the line on screen and what it prints differ.
+	const scratch_home home{kRc};
+	const std::string editor = home.path() + "/editor.sh";
+	{
+		std::ofstream script{editor};
+		script << "#!/bin/sh\n"
+		          "read line < \"$1\"\n"
+		          "printf '%s; echo edited-$((40 + 2))\\n\\n' \"$line\" > \"$1\"\n";
+	}
+	ASSERT_EQ(::chmod(editor.c_str(), 0755), 0);
+	{
+		std::ofstream rc{home.path() + "/.leshrc", std::ios::app};
+		rc << "unset VISUAL\nEDITOR='" << editor << "'\n";
+	}
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+
+	shell.type("echo before-$((1 + 1))");
+	ASSERT_TRUE(shell.wait_for_uncoloured("before-$((1 + 1))"));
+	shell.type("\x18\x05");   // Ctrl-X Ctrl-E
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo edited-$((40 + 2))")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	// The trailing newlines went; the line runs once, as one line.
+	shell.type("\r");
+	EXPECT_TRUE(shell.wait_for("before-2")) << shell.seen();
+	EXPECT_TRUE(shell.wait_for("edited-42")) << shell.seen();
+
+	// Alt-e is the same action, and `$VISUAL` wins over `$EDITOR`.
+	const std::string visual = home.path() + "/visual.sh";
+	{
+		std::ofstream script{visual};
+		script << "#!/bin/sh\nprintf 'echo visual-$((5 + 5))\\n' > \"$1\"\n";
+	}
+	ASSERT_EQ(::chmod(visual.c_str(), 0755), 0);
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << shell.seen();
+	shell.type("VISUAL='" + visual + "'\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << shell.seen();
+	shell.type("dropped\x1b" "e");
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo visual-$((5 + 5))")) << shell.seen();
+	shell.type("\r");
+	EXPECT_TRUE(shell.wait_for("visual-10")) << shell.seen();
+}
+
+// `$WORDCHARS` is pushed to the editor when the shell writes it (#374): Alt-b
+// stops where the value says from the next line on, and unset is the default.
+// The `$((7))` makes what the line prints differ from what was typed.
+TEST(UiPty, WordcharsWrittenByTheShellMovesAltBsStop) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+
+	// A digit per round, so each round's line and output are its own.
+	const auto round = [&shell](char digit) {
+		const std::string typed = std::string{"$(("} + digit + "))-ab/cd";
+		shell.type("echo " + typed);
+		EXPECT_TRUE(shell.wait_for_uncoloured(typed)) << shell.seen();
+		shell.type("\x1b" "bX\r");
+	};
+	round('7');
+	EXPECT_TRUE(shell.wait_for("X7-ab/cd"))
+		<< "the default set holds $ ( ) - /: one word" << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+
+	shell.type("WORDCHARS=''\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << shell.seen();
+	round('8');
+	EXPECT_TRUE(shell.wait_for("8-ab/Xcd")) << "empty: the slash separates" << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << shell.seen();
+
+	shell.type("unset WORDCHARS\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 5)) << shell.seen();
+	round('9');
+	EXPECT_TRUE(shell.wait_for("X9-ab/cd")) << "unset is the default again" << shell.seen();
+}
+
+TEST(UiPty, ClearScreenClearsAndRepaintsThePromptAndTheLine) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+
+	shell.type("echo kept-$((1 + 1))");
+	ASSERT_TRUE(shell.wait_for_uncoloured("kept-$((1 + 1))"));
+	shell.type("\x0c");   // Ctrl-L
+	EXPECT_TRUE(shell.wait_for("\x1b[H\x1b[2J")) << shell.seen();
+	// The prompt and the line are painted again on the cleared screen.
+	EXPECT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	EXPECT_TRUE(shell.wait_for_uncoloured("kept-$((1 + 1))", 2)) << shell.seen();
+	shell.type("\r");
+	EXPECT_TRUE(shell.wait_for("kept-2")) << shell.seen();
+}
+
 TEST(UiPty, AFunctionThatDoesNotExistIsReportedWhenTheKeyIsPressed) {
 	const scratch_home home{kBindRc};
 	shell_on_a_pty shell{home};
@@ -4545,6 +4646,65 @@ TEST(UiPtyExecution, UpRecallsNewestFirstAndDownRestoresTheDraftInBothModes) {
 			<< mode_name(execution) << ": the draft did not come back; saw: " << shell.seen();
 		ASSERT_TRUE(shell.wait_for(kPrompt, 5)) << mode_name(execution);
 	}
+}
+
+TEST(UiPty, UpWithTextRecallsAPrefixMatchFirstAndThenASubstringMatch) {
+	// #374, owner 2026-12-20: with text typed, Up walks the entries that begin
+	// with it, then the ones that contain it. `beta` is the newer line, so a
+	// plain Up would have recalled it.
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("echo alpha-$((1+1))\r");
+	ASSERT_TRUE(shell.wait_for("alpha-2"));
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+	shell.type("echo beta-$((2+2))\r");
+	ASSERT_TRUE(shell.wait_for("beta-4"));
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3));
+
+	shell.type("echo al");
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo al"));
+	shell.type("\x1b[A\r");
+	EXPECT_TRUE(shell.wait_for("alpha-2", 2)) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << shell.seen();
+	EXPECT_EQ(shell.count_of("beta-4"), 1u) << shell.seen();
+
+	// Nothing begins with `beta`; one line contains it.
+	shell.type("beta");
+	ASSERT_TRUE(shell.wait_for_uncoloured("beta", 2));
+	shell.type("\x1b[A\r");
+	EXPECT_TRUE(shell.wait_for("beta-4", 2)) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 5)) << shell.seen();
+}
+
+TEST(UiPty, ControlDInTheMiddleOfALineDeletesTheCharacterUnderTheCursor) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("echo ab-$((1+1))-X");
+	ASSERT_TRUE(shell.wait_for_uncoloured("-X"));
+	shell.type("\x1b[D\x04Y\r");   // Left onto the X, Ctrl-D, then Y
+	EXPECT_TRUE(shell.wait_for("ab-2-Y\r\n")) << shell.seen();
+	EXPECT_EQ(shell.count_of("ab-2-YX"), 0u) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	// And on an empty line it is still end of file: the shell exits.
+	shell.type("\x04");
+	EXPECT_TRUE(shell.reap(std::chrono::seconds{5}).has_value())
+		<< "Ctrl-D on an empty line did not exit; saw: " << shell.seen();
+}
+
+TEST(UiPty, ControlDOnAnEmptyLineUnderIgnoreeofSaysHowToLeave) {
+	const scratch_home home{"PS1='lesh-test>'\nset -o ignoreeof\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("\x04");
+	EXPECT_TRUE(shell.wait_for("use 'exit' to exit.")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	shell.type("echo still-$((1+1))\r");
+	EXPECT_TRUE(shell.wait_for("still-2")) << shell.seen();
 }
 
 TEST(UiPtyExecution, InAMultiLineBufferUpMovesALineFirstInBothModes) {

@@ -424,6 +424,19 @@ void end_picker(state& current) {
 		context_of(current).loop().close_picker(current);
 }
 
+bool restore_pushed_line(state& current) {
+	lesh::tl::vector<pushed_line>& pushed = context_of(current).actions().pushed;
+	if (pushed.empty() || !current.buffer.empty())
+		return false;
+	pushed_line line = std::move(pushed.back());
+	pushed.pop_back();
+	// The pushing call snapped it to a cluster of this same text.
+	const position at = position::from_byte_offset(
+		line.cursor < line.text.size() ? line.cursor : line.text.size());
+	apply_edit(current, position{}, position{}, line.text.view(), &at);
+	return true;
+}
+
 // F-5's hold, and the loop's two calls around it. See editor.h.
 std::optional<std::chrono::steady_clock::time_point>
 keymap_deadline(const state& current) noexcept {

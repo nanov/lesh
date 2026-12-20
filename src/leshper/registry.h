@@ -39,6 +39,7 @@
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -95,6 +96,33 @@ struct command_kind_memo {
 	// on the path this memo exists to make cheap.
 	entry entries[capacity];
 	std::uint32_t used = 0;
+};
+
+// zsh's buffer stack (#374): one line `push-line` set aside, with its cursor.
+// zsh's default `$WORDCHARS`, and the 256-bit table of word bytes for a
+// value: alphanumerics and the bytes at or above 0x80 always, the value's
+// bytes besides (#374).
+inline constexpr std::string_view kDefaultWordChars = "*?_-.[]~=/&;!#$%^(){}<>";
+
+constexpr std::array<std::uint64_t, 4> word_chars_table(std::string_view chars) noexcept {
+	std::array<std::uint64_t, 4> bits{0, 0, ~std::uint64_t{0}, ~std::uint64_t{0}};
+	const auto set = [&bits](unsigned char c) {
+		bits[c >> 6] |= std::uint64_t{1} << (c & 63);
+	};
+	for (unsigned c = 0; c < 10; ++c)
+		set(static_cast<unsigned char>('0' + c));
+	for (unsigned c = 0; c < 26; ++c) {
+		set(static_cast<unsigned char>('a' + c));
+		set(static_cast<unsigned char>('A' + c));
+	}
+	for (const char c : chars)
+		set(static_cast<unsigned char>(c));
+	return bits;
+}
+
+struct pushed_line {
+	tl::small_string text;
+	std::size_t cursor = 0;
 };
 
 } // namespace lesh::leshper
@@ -265,10 +293,35 @@ struct lesh_registry {
 	// `lesh_keymap_bind`'s scratch for one entry's encoded keys, reused.
 	lesh::tl::small_string key_scratch;
 
+	// zsh's WORD CHARACTERS (#374), one bit per byte: alphanumerics, every
+	// byte at or above 0x80, and `$WORDCHARS`. Pushed by `lesh_word_chars_set`
+	// when the shell's variable changes; the word motions test a bit and never
+	// ask the host. Starts as zsh's default.
+	std::array<std::uint64_t, 4> word_chars =
+		lesh::leshper::word_chars_table(lesh::leshper::kDefaultWordChars);
+
 	// THE COMPLETION SETTINGS (#371), written by `lesh_complete_setting_set`
 	// (`lesh.complete{}`) and read by a field load: the completer through its
 	// query, the pager when it opens.
 	lesh::leshper::completion_settings completion;
+
+	// #374's editor memory that no keystroke reads, HERE AND NOT IN `state` on
+	// purpose (owner, 2026-12-20): growing `state::walk` cost the type-x /
+	// backspace bench 4% in cycles at an unchanged instruction count.
+	//
+	// `push-line`'s stack, newest last: what a line BEFORE this one set aside,
+	// popped by `restore_pushed_line` when the host starts a fresh one.
+	lesh::tl::vector<lesh::leshper::pushed_line> pushed;
+	// The walk in `state::walk` is a SEARCH (`lesh_history_search`) and this is
+	// its prefix, or a QUERY walk (`lesh_history_query_move`), whose indices
+	// count the host's matches. Meaningful only while that walk is live; every
+	// call that starts a walk sets both.
+	lesh::tl::small_string search_prefix;
+	bool walk_searching = false;
+	bool walk_querying = false;
+	// `clear-screen` asked for a cleared terminal (#374): the host clears it,
+	// and this, when it carries out the turn's effects, and repaints.
+	bool clear_screen_pending = false;
 };
 
 // The editor, for the duration of one action call.

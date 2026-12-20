@@ -60,6 +60,8 @@ namespace write_hooks {
 [[nodiscard]] bool is_count_variable(std::string_view name) noexcept;
 // SAVEHIST and LESH_HISTDIR: a write bumps the history settings' generation.
 [[nodiscard]] bool is_history_setting(std::string_view name) noexcept;
+// WORDCHARS (#374): a write bumps the editor settings' generation.
+[[nodiscard]] bool is_editor_setting(std::string_view name) noexcept;
 // zsh's special ties (#367): PATH and path, FPATH and fpath, CDPATH and
 // cdpath, MANPATH and manpath, MODULE_PATH and module_path, MAILPATH and
 // mailpath. True for either side, with both names given back.
@@ -67,7 +69,7 @@ namespace write_hooks {
                                std::string_view& array) noexcept;
 // The one test set_variable makes of every name: true for each name of
 // editor_console::variable_named, is_count_variable, is_history_setting,
-// special_tie, and OPTIND, PATH and FUNCNEST - and for no other.
+// is_editor_setting, special_tie, and OPTIND, PATH and FUNCNEST - and for no other.
 [[nodiscard]] bool has_write_hook(std::string_view name) noexcept;
 } // namespace write_hooks
 
@@ -872,6 +874,12 @@ public:
 	[[nodiscard]] std::uint64_t history_settings_generation() const noexcept {
 		return _history_settings_generation;
 	}
+	// Bumped by every write or unset of WORDCHARS (#374): the session pushes
+	// the editor its word characters when this moves, and the editor never
+	// reads the variable while it edits.
+	[[nodiscard]] std::uint64_t editor_settings_generation() const noexcept {
+		return _editor_settings_generation;
+	}
 
 	// getopts' own write of OPTIND. The one path that does NOT clear the offset,
 	// since getopts is reporting the position it just reached rather than asking to
@@ -927,7 +935,7 @@ public:
 		bool error_on_unset = false;  // -u
 		bool verbose = false;         // -v
 		bool trace = false;           // -x
-		bool ignore_eof = false;      // -o ignoreeof, inert
+		bool ignore_eof = false;      // -o ignoreeof, read by the editor's Ctrl-D
 		bool no_log = false;          // -o nolog, inert
 		bool pipefail = false;        // -o pipefail
 		// THE EDITOR'S SETTINGS (#262), read by the interactive session at every
@@ -1978,6 +1986,8 @@ private:
 	bool _save_history_set = false;
 	std::uint64_t _save_history = 0;
 	std::uint64_t _history_settings_generation = 0;
+	std::uint64_t _editor_settings_generation = 0;
+	void note_editor_setting(std::string_view name) noexcept;
 	// The history variables' hooks (#262). `refuse_history_value` answers
 	// whether `value` may be assigned to `name`, wording the refusal when not;
 	// `note_history_setting` records an accepted write (nullptr: an unset).

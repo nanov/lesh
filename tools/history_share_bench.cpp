@@ -252,15 +252,15 @@ int up(const std::string& dir, int iterations) {
 			lesh::ui::editor_host host;
 			host.set_history(&mine);
 			first.push_back(timed([&] {
-				(void)host.carry_out(lesh::leshper::want_history{{}, 1, true}, answer);
+				(void)host.carry_out(lesh::leshper::want_history{{}, 1, true, {}}, answer);
 			}));
 			for (std::size_t index = 2; index < depth; ++index)
-				(void)host.carry_out(lesh::leshper::want_history{{}, index, false}, answer);
+				(void)host.carry_out(lesh::leshper::want_history{{}, index, false, {}}, answer);
 			step.push_back(timed([&] {
-				(void)host.carry_out(lesh::leshper::want_history{{}, depth + 1, false}, answer);
+				(void)host.carry_out(lesh::leshper::want_history{{}, depth + 1, false, {}}, answer);
 			}));
 			back.push_back(timed([&] {
-				(void)host.carry_out(lesh::leshper::want_history{{}, depth, false}, answer);
+				(void)host.carry_out(lesh::leshper::want_history{{}, depth, false, {}}, answer);
 			}));
 			rewalk.push_back(timed([&] {
 				std::size_t seen = 0;

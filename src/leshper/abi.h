@@ -313,7 +313,21 @@ typedef enum lesh_motion {
 	 * what emacs's `forward-word` means and is a different place. */
 	LESH_MOTION_BLANK_WORD_START_NEXT = 14,
 	LESH_MOTION_BLANK_WORD_START_PREV = 15,
-	LESH_MOTION_BLANK_WORD_END_NEXT = 16
+	LESH_MOTION_BLANK_WORD_END_NEXT = 16,
+
+	/* --- Appended by #374 ---------------------------------------------------
+	 *
+	 * zsh's words: a cluster is a WORD cluster when its first code point is an
+	 * ASCII letter or digit, any non-ASCII code point (the class rule above), or
+	 * a character of `$WORDCHARS` - the table `lesh_word_chars_set` last
+	 * pushed, `*?_-.[]~=/&;!#$%^(){}<>` when it is unset. Everything else, blanks and
+	 * newlines included, separates words.
+	 *
+	 * PREV is `backward-word`: back over separators, then over the word, to its
+	 * start. END_NEXT is `emacs-forward-word` and the end `kill-word` and the
+	 * case words stop at: forward over separators, then over the word. */
+	LESH_MOTION_SHELL_WORD_PREV = 17,
+	LESH_MOTION_SHELL_WORD_END_NEXT = 18
 } lesh_motion;
 
 int32_t lesh_position_move(lesh_editor* editor, size_t from, lesh_motion motion, size_t* out);
@@ -732,6 +746,14 @@ int32_t lesh_complete_setting_get(lesh_registry* registry, const char* name, siz
 int32_t lesh_complete_setting_default(const char* name, size_t name_len, char* out,
                                       size_t capacity, size_t* length_out);
 
+/* zsh's `$WORDCHARS` (#374), PUSHED and never pulled: the host calls this when
+ * the variable is written or unset, and once at startup for an inherited
+ * value, and the word motions (LESH_MOTION_SHELL_WORD_*, LESH_SPAN_SHELL_WORD)
+ * test a bit of the table it builds. `chars` null is "unset": zsh's default,
+ * `*?_-.[]~=/&;!#$%^(){}<>`. Set and empty is empty. Letters, digits and every
+ * byte at or above 0x80 are word characters whatever it says. */
+int32_t lesh_word_chars_set(lesh_registry* registry, const char* chars, size_t length);
+
 /* The half-open byte range of the buffer the candidates replace - what
  * `lesh_pager_open` wants.
  *
@@ -778,6 +800,52 @@ int32_t lesh_completion_candidate(lesh_editor* editor, size_t index, char* out,
  * past the oldest entry, or newer than the draft, and then nothing is staged.
  * LESH_ERR_NOTFOUND when no host is attached. */
 int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out);
+
+/* zsh's `history-beginning-search-backward` and its kin (#374): the same walk,
+ * moved to the next entry in direction `by` (positive is OLDER, and only its
+ * sign counts) that begins with `prefix` and is not the text already staged -
+ * so a run of duplicates is one step. Staged as `lesh_history_move` stages,
+ * cursor at the end; the caller puts it elsewhere.
+ *
+ * With LESH_HISTORY_SEARCH_CONTINUE, a call that continues a walk the last
+ * search left - no edit since - searches for THAT search's prefix and ignores
+ * `prefix`: what `up-line-or-beginning-search` needs, whose cursor goes to the
+ * end of each hit while the prefix stays what was typed.
+ *
+ * Newer than the newest match lands on the draft when the draft begins with the
+ * prefix. `*moved_out` (may be NULL) is 1 when something was staged, 0 when no
+ * entry matched and nothing changed. LESH_ERR_NOTFOUND when no host is
+ * attached. */
+#define LESH_HISTORY_SEARCH_CONTINUE 0x1u
+
+int32_t lesh_history_search(lesh_editor* editor, const char* prefix, size_t length, int64_t by,
+                            uint32_t flags, int64_t* moved_out);
+
+/* `lesh_history_move` with the typed line as a query (#374, lesh's Up). A walk
+ * that starts on an EMPTY line is the plain walk, exactly `lesh_history_move`'s.
+ * One that starts with text walks the host's MATCHES for that text instead, in
+ * the host's order (today: entries that begin with it, newest first, then
+ * entries that contain it elsewhere, each text once), and a step newer than
+ * the first match puts the typed text back. An edit ends the walk, so the
+ * next call queries the new text. Same staging, cursor and `moved_out` as
+ * `lesh_history_move`. */
+int32_t lesh_history_query_move(lesh_editor* editor, int64_t by, int64_t* moved_out);
+
+/* ------------------------------------------------------------------------- */
+/* The screen and the buffer stack (#374)                                     */
+/* ------------------------------------------------------------------------- */
+
+/* zsh's `clear-screen`: clears the terminal and repaints the prompt and the
+ * line at its top. Requested, never performed, like the loop outcomes: the host
+ * clears once the action's writes are committed. Not one of the outcomes, so it
+ * does not displace one asked for in the same call. */
+int32_t lesh_clear_screen(lesh_editor* editor);
+
+/* zsh's `push-line`: the staged buffer and cursor go onto a stack and the
+ * buffer is emptied (a staged write, one undo entry). The host pops the stack
+ * into the buffer when the next line starts, after the line typed meanwhile
+ * has run or been cancelled. The stack outlives lines, not the editor. */
+int32_t lesh_buffer_push(lesh_editor* editor);
 
 /* ------------------------------------------------------------------------- */
 /* The picker, from the ACTION side (#251)                                    */
@@ -992,7 +1060,11 @@ typedef enum lesh_span {
 	/* Class-aware: identifier bytes, punctuation, or blanks (vi's `iw`). */
 	LESH_SPAN_WORD = 0,
 	/* Blank-separated (vi's `iW`). */
-	LESH_SPAN_BLANK_WORD = 1
+	LESH_SPAN_BLANK_WORD = 1,
+	/* zsh's word under `at` (#374, the motions' classes): the run of word
+	 * clusters `at` is in. EMPTY, `[at, at)`, when `at` is on a separator - the
+	 * one span here that answers "is this a word" as well as "how far". */
+	LESH_SPAN_SHELL_WORD = 2
 } lesh_span;
 
 int32_t lesh_span_at(lesh_editor* editor, size_t at, lesh_span which,

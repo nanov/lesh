@@ -1695,15 +1695,15 @@ TEST_F(AllocationTest, AnUpStepOnAHeldWalkNeverReachesTheHeap) {
 	ui::editor_host host;
 	host.set_history(&storage);
 	lesh::leshper::history_entry answer{};
-	ASSERT_TRUE(host.carry_out(lesh::leshper::want_history{{}, 1, true}, answer));
+	ASSERT_TRUE(host.carry_out(lesh::leshper::want_history{{}, 1, true, {}}, answer));
 	for (std::size_t index = 2; index <= 100; ++index)
-		ASSERT_TRUE(host.carry_out(lesh::leshper::want_history{{}, index, false}, answer));
+		ASSERT_TRUE(host.carry_out(lesh::leshper::want_history{{}, index, false, {}}, answer));
 
 	const size_t stepped = mallocs_during([&] {
 		for (std::size_t index = 101; index <= 120; ++index)
-			(void)host.carry_out(lesh::leshper::want_history{{}, index, false}, answer);
+			(void)host.carry_out(lesh::leshper::want_history{{}, index, false, {}}, answer);
 		for (std::size_t index = 120; index >= 1; --index)
-			(void)host.carry_out(lesh::leshper::want_history{{}, index, false}, answer);
+			(void)host.carry_out(lesh::leshper::want_history{{}, index, false, {}}, answer);
 	});
 	EXPECT_EQ(stepped, 0u) << "an Up or Down step on a held walk reached the heap";
 	EXPECT_EQ(std::string_view(answer.text, answer.length), "command number 299");

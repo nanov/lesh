@@ -489,7 +489,11 @@ fallthrough to_vi_word_end{"accept_autosuggestion_word", "vi_word_end"};
 // Feeds one completion into the pager and commits it. `*outcome` is what commit
 // decided; `*inserted_length` is how many bytes the span grew by, which is how
 // the caller below learns whether a directory was just entered.
-int32_t offer_completion(lesh_editor* editor, uint32_t* outcome) {
+//
+// With `list_only` the set is SHOWN (`lesh_pager_show`) rather than committed:
+// F-30's insert branch is not taken, which is what `delete_char_or_list` wants
+// of zsh's `list-choices` (#374).
+int32_t offer_completion(lesh_editor* editor, uint32_t* outcome, bool list_only = false) {
 	size_t count = 0;
 	int32_t status = lesh_complete(editor, &count);
 	// No completer wired up. Not an error to report: Tab in a leshper with no
@@ -527,6 +531,8 @@ int32_t offer_completion(lesh_editor* editor, uint32_t* outcome) {
 	// held and answers NOTHING, which is what Tab on an unmatched prefix should
 	// do - and leaving a stale list open instead would be a pager showing
 	// candidates for a line that has moved on.
+	if (list_only)
+		return lesh_pager_show(editor);
 	return lesh_pager_commit(editor, outcome);
 }
 
@@ -593,7 +599,10 @@ int64_t vertical_count(const lesh_invocation* how) {
 
 // A count repeats the whole decision, one step at a time; a walk that hits the
 // oldest entry stops the count rather than spinning on it.
-int32_t line_or_history(lesh_editor* editor, const lesh_invocation* how, int64_t older) {
+using history_stepper = int32_t (*)(lesh_editor*, int64_t, int64_t*);
+
+int32_t line_or_history(lesh_editor* editor, const lesh_invocation* how, int64_t older,
+                        history_stepper step = lesh_history_move) {
 	for (int64_t count = vertical_count(how); count > 0; --count) {
 		size_t cursor = 0;
 		int32_t status = lesh_cursor_get(editor, &cursor);
@@ -620,7 +629,7 @@ int32_t line_or_history(lesh_editor* editor, const lesh_invocation* how, int64_t
 			continue;
 		}
 		int64_t moved = 0;
-		status = lesh_history_move(editor, older, &moved);
+		status = step(editor, older, &moved);
 		// No host is no history: the key does nothing, which is not an error.
 		if (status == LESH_ERR_NOTFOUND)
 			return LESH_OK;
@@ -638,6 +647,21 @@ int32_t up_line_or_history(lesh_editor* editor, const lesh_invocation* how, void
 
 int32_t down_line_or_history(lesh_editor* editor, const lesh_invocation* how, void*) {
 	return line_or_history(editor, how, -1);
+}
+
+// lesh's own Up and Down (#374, owner 2026-12-20), bound by default: the line
+// half as above, and the history half queried by what was typed. On an empty
+// line it is the plain walk; with text it walks the host's matches for it -
+// today the entries that begin with it, then those that contain it, newest
+// first and each once (`history_source::open_matches`, which is where lesh's
+// store will plug in its own ranking). zsh's `up-line-or-history` and
+// `up-line-or-beginning-search` stay as they were for a .zshrc that binds them.
+int32_t up_line_or_search(lesh_editor* editor, const lesh_invocation* how, void*) {
+	return line_or_history(editor, how, 1, lesh_history_query_move);
+}
+
+int32_t down_line_or_search(lesh_editor* editor, const lesh_invocation* how, void*) {
+	return line_or_history(editor, how, -1, lesh_history_query_move);
 }
 
 // The two halves alone, unbound by default: zsh's `up-history` and
@@ -696,6 +720,430 @@ int32_t redo_action(lesh_editor* editor, const lesh_invocation*, void*) {
 	return lesh_redo(editor);
 }
 
+// --- zsh's editing widgets (#374) -------------------------------------------
+//
+// The actions behind the zsh widget names a .zshrc binds that lesh had nothing
+// for, each read off zsh 5.9's own (zle_word.c, zle_misc.c, zle_hist.c and the
+// contrib functions) and written against the ABI. The word boundaries are the
+// editor's `LESH_MOTION_SHELL_WORD_*` and `LESH_SPAN_SHELL_WORD` - zsh's
+// `$WORDCHARS` rule, asked of the editor - and never a second rule here.
+
+// Kills [from, to) into the one store, as the three kills above do: a span past
+// the scratch is deleted and not stored, never stored truncated.
+int32_t kill_span(lesh_editor* editor, size_t from, size_t to) {
+	if (to <= from)
+		return LESH_OK;
+	char killed[kCandidateBytes];
+	size_t length = 0;
+	if (lesh_buffer_read(editor, from, to, killed, sizeof(killed), &length) == LESH_OK)
+		lesh_kill_set(editor, nullptr, killed, length, LESH_KILL_CHARWISE);
+	return lesh_buffer_replace(editor, from, to, nullptr, 0);
+}
+
+// Where `count` applications of `motion` from `from` land.
+int32_t move_times(lesh_editor* editor, size_t from, lesh_motion motion, int64_t count,
+                   size_t* out) {
+	*out = from;
+	for (; count > 0; --count) {
+		size_t next = 0;
+		const int32_t status = lesh_position_move(editor, *out, motion, &next);
+		if (status != LESH_OK)
+			return status;
+		if (next == *out)
+			break;
+		*out = next;
+	}
+	return LESH_OK;
+}
+
+// `backward-word` and `emacs-backward-word`, which zsh 5.9 implements alike.
+int32_t backward_word(lesh_editor* editor, const lesh_invocation* how, void*) {
+	size_t cursor = 0;
+	int32_t status = lesh_cursor_get(editor, &cursor);
+	size_t target = 0;
+	if (status == LESH_OK)
+		status = move_times(editor, cursor, LESH_MOTION_SHELL_WORD_PREV, vertical_count(how),
+		                    &target);
+	return status == LESH_OK ? lesh_cursor_set(editor, target) : status;
+}
+
+// `kill-word`: from the cursor to the end of the next word, into the store.
+int32_t kill_word(lesh_editor* editor, const lesh_invocation* how, void*) {
+	size_t cursor = 0;
+	int32_t status = lesh_cursor_get(editor, &cursor);
+	size_t to = 0;
+	if (status == LESH_OK)
+		status = move_times(editor, cursor, LESH_MOTION_SHELL_WORD_END_NEXT,
+		                    vertical_count(how), &to);
+	return status == LESH_OK ? kill_span(editor, cursor, to) : status;
+}
+
+// `kill-whole-line`: the cursor's line and the newline after it, into the
+// store; on the last line of several, the newline before it stays. At the very
+// end of the buffer zsh steps back one first, so `a\n|` kills `a\n`.
+int32_t kill_whole_line(lesh_editor* editor, const lesh_invocation*, void*) {
+	size_t cursor = 0;
+	size_t length = 0;
+	int32_t status = lesh_cursor_get(editor, &cursor);
+	if (status == LESH_OK)
+		status = lesh_buffer_length(editor, &length);
+	if (status == LESH_OK && cursor == length && cursor > 0)
+		status = lesh_position_move(editor, cursor, LESH_MOTION_PREV_CLUSTER, &cursor);
+	size_t from = 0;
+	size_t to = 0;
+	if (status == LESH_OK)
+		status = lesh_position_move(editor, cursor, LESH_MOTION_LINE_START, &from);
+	if (status == LESH_OK)
+		status = lesh_position_move(editor, cursor, LESH_MOTION_LINE_END, &to);
+	if (status != LESH_OK)
+		return status;
+	if (to < length)
+		++to;  // the newline that ends the line
+	return kill_span(editor, from, to);
+}
+
+// `delete-char`, the Delete key: the cluster under the cursor, not killed. At
+// the end of the buffer - an empty line included - nothing.
+int32_t delete_char(lesh_editor* editor, const lesh_invocation* how, void*) {
+	for (int64_t count = vertical_count(how); count > 0; --count) {
+		size_t cursor = 0;
+		size_t next = 0;
+		int32_t status = lesh_cursor_get(editor, &cursor);
+		if (status == LESH_OK)
+			status = lesh_position_move(editor, cursor, LESH_MOTION_NEXT_CLUSTER, &next);
+		if (status != LESH_OK)
+			return status;
+		if (next <= cursor)
+			break;
+		status = lesh_buffer_replace(editor, cursor, next, nullptr, 0);
+		if (status != LESH_OK)
+			return status;
+	}
+	return LESH_OK;
+}
+
+// `delete-char-or-list`, zsh's Ctrl-D: end of input on an empty line (through
+// `end_of_file`, the session's), the completions listed at the end of the
+// line, and `delete-char` anywhere else.
+int32_t delete_char_or_list(lesh_editor* editor, const lesh_invocation* how, void*) {
+	size_t cursor = 0;
+	size_t length = 0;
+	int32_t status = lesh_cursor_get(editor, &cursor);
+	if (status == LESH_OK)
+		status = lesh_buffer_length(editor, &length);
+	if (status != LESH_OK)
+		return status;
+	if (length == 0) {
+		lesh_invocation none{};
+		status = lesh_action_invoke(editor, "end_of_file", how != nullptr ? how : &none);
+		return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
+	}
+	if (cursor < length)
+		return delete_char(editor, how, nullptr);
+	uint32_t outcome = LESH_PAGER_NOTHING;
+	return offer_completion(editor, &outcome, true);
+}
+
+// `clear-screen`: the host clears and repaints once the action returns.
+int32_t clear_screen(lesh_editor* editor, const lesh_invocation*, void*) {
+	return lesh_clear_screen(editor);
+}
+
+// The buffer's first word and the blank after it: `history-search-backward`'s
+// prefix. Answers its length, 0 for an empty buffer.
+size_t first_word(lesh_editor* editor, char* out, size_t capacity) {
+	size_t length = 0;
+	if (lesh_buffer_read(editor, 0, capacity, out, capacity, &length) != LESH_OK)
+		return 0;
+	size_t at = 0;
+	while (at < length && out[at] != ' ' && out[at] != '\t' && out[at] != '\n')
+		++at;
+	return at < length ? at + 1 : at;
+}
+
+// `history-search-backward` / `-forward`: the next entry beginning with the
+// buffer's first word, cursor at its end.
+int32_t history_search_by_first_word(lesh_editor* editor, int64_t by) {
+	char prefix[kCandidateBytes];
+	const size_t length = first_word(editor, prefix, sizeof(prefix));
+	const int32_t status = lesh_history_search(editor, prefix, length, by, 0, nullptr);
+	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
+}
+
+int32_t history_search_backward(lesh_editor* editor, const lesh_invocation*, void*) {
+	return history_search_by_first_word(editor, 1);
+}
+
+int32_t history_search_forward(lesh_editor* editor, const lesh_invocation*, void*) {
+	return history_search_by_first_word(editor, -1);
+}
+
+// `history-beginning-search-backward` / `-forward`: the next entry beginning
+// with the text before the cursor, and the cursor stays where it was. With
+// `to_end`, the contrib `up-`/`down-line-or-beginning-search`'s half: the
+// cursor goes to the end of a hit, and the prefix is the one the walk began
+// with rather than the text before the cursor now.
+int32_t beginning_search(lesh_editor* editor, int64_t by, bool to_end) {
+	size_t cursor = 0;
+	int32_t status = lesh_cursor_get(editor, &cursor);
+	if (status != LESH_OK)
+		return status;
+	char prefix[kCandidateBytes];
+	size_t length = 0;
+	if (lesh_buffer_read(editor, 0, cursor, prefix, sizeof(prefix), &length) != LESH_OK)
+		return LESH_OK;  // a prefix past the scratch is a paste, not a search
+	int64_t moved = 0;
+	status = lesh_history_search(editor, prefix, length, by,
+	                             to_end ? LESH_HISTORY_SEARCH_CONTINUE : 0u, &moved);
+	if (status == LESH_ERR_NOTFOUND)
+		return LESH_OK;
+	if (status != LESH_OK || moved == 0 || to_end)
+		return status;
+	return lesh_cursor_set(editor, cursor);
+}
+
+int32_t history_beginning_search_backward(lesh_editor* editor, const lesh_invocation*, void*) {
+	return beginning_search(editor, 1, false);
+}
+
+int32_t history_beginning_search_forward(lesh_editor* editor, const lesh_invocation*, void*) {
+	return beginning_search(editor, -1, false);
+}
+
+// zsh's contrib `up-line-or-beginning-search`, the Up most .zshrc files bind:
+// below the first line of a multi-line buffer, up a line; otherwise the
+// beginning search, cursor to the end of the hit. A search that finds nothing
+// leaves the cursor where it was, where zsh's moves it to the end anyway - the
+// next press then searches for the same prefix rather than the whole line.
+int32_t up_line_or_beginning_search(lesh_editor* editor, const lesh_invocation*, void*) {
+	size_t cursor = 0;
+	size_t start = 0;
+	int32_t status = lesh_cursor_get(editor, &cursor);
+	if (status == LESH_OK)
+		status = lesh_position_move(editor, cursor, LESH_MOTION_LINE_START, &start);
+	if (status != LESH_OK)
+		return status;
+	if (start > 0)
+		return cursor_to(editor, LESH_MOTION_LINE_UP);
+	return beginning_search(editor, 1, true);
+}
+
+int32_t down_line_or_beginning_search(lesh_editor* editor, const lesh_invocation*, void*) {
+	size_t cursor = 0;
+	size_t end = 0;
+	size_t length = 0;
+	int32_t status = lesh_cursor_get(editor, &cursor);
+	if (status == LESH_OK)
+		status = lesh_position_move(editor, cursor, LESH_MOTION_LINE_END, &end);
+	if (status == LESH_OK)
+		status = lesh_buffer_length(editor, &length);
+	if (status != LESH_OK)
+		return status;
+	if (end < length)
+		return cursor_to(editor, LESH_MOTION_LINE_DOWN);
+	return beginning_search(editor, -1, true);
+}
+
+// `transpose-chars`, cluster-wise: the cluster before the cursor and the one
+// under it trade places, and the cursor moves past both. At the start of a line
+// the first two trade; at its end, the last two. Within one line only.
+int32_t transpose_chars(lesh_editor* editor, const lesh_invocation*, void*) {
+	size_t cursor = 0;
+	size_t start = 0;
+	size_t end = 0;
+	int32_t status = lesh_cursor_get(editor, &cursor);
+	if (status == LESH_OK)
+		status = lesh_position_move(editor, cursor, LESH_MOTION_LINE_START, &start);
+	if (status == LESH_OK)
+		status = lesh_position_move(editor, cursor, LESH_MOTION_LINE_END, &end);
+	if (status != LESH_OK || start == end)
+		return status;
+	if (cursor == start)
+		status = lesh_position_move(editor, cursor, LESH_MOTION_NEXT_CLUSTER, &cursor);
+	if (status == LESH_OK && cursor == end)
+		status = lesh_position_move(editor, cursor, LESH_MOTION_PREV_CLUSTER, &cursor);
+	size_t before = 0;
+	size_t after = 0;
+	if (status == LESH_OK)
+		status = lesh_position_move(editor, cursor, LESH_MOTION_PREV_CLUSTER, &before);
+	if (status == LESH_OK)
+		status = lesh_position_move(editor, cursor, LESH_MOTION_NEXT_CLUSTER, &after);
+	if (status != LESH_OK || before >= cursor || after <= cursor || before < start
+	    || after > end)
+		return status;
+	char pair[kCandidateBytes];
+	char swapped[kCandidateBytes];
+	size_t length = 0;
+	if (lesh_buffer_read(editor, before, after, pair, sizeof(pair), &length) != LESH_OK)
+		return LESH_OK;
+	const size_t first = cursor - before;
+	for (size_t i = first; i < length; ++i)
+		swapped[i - first] = pair[i];
+	for (size_t i = 0; i < first; ++i)
+		swapped[length - first + i] = pair[i];
+	status = lesh_buffer_replace(editor, before, after, swapped, length);
+	return status == LESH_OK ? lesh_cursor_set(editor, after) : status;
+}
+
+// The zsh word `at` is in, or false when `at` is on a separator.
+bool shell_word(lesh_editor* editor, size_t at, size_t* start, size_t* end) {
+	return lesh_span_at(editor, at, LESH_SPAN_SHELL_WORD, start, end) == LESH_OK
+	       && *end > *start;
+}
+
+// `transpose-words`: the word at or after the cursor and the word before it
+// trade places, what lies between them staying put, and the cursor lands after
+// both. With no word ahead, the last word before the cursor is the second of
+// the pair. One word alone is zsh's failure, and nothing here.
+int32_t transpose_words(lesh_editor* editor, const lesh_invocation*, void*) {
+	size_t cursor = 0;
+	size_t end = 0;
+	int32_t status = lesh_cursor_get(editor, &cursor);
+	if (status == LESH_OK)
+		status = lesh_position_move(editor, cursor, LESH_MOTION_SHELL_WORD_END_NEXT, &end);
+	if (status != LESH_OK)
+		return status;
+	size_t second_start = 0;
+	size_t second_end = 0;
+	size_t last = 0;
+	const bool ahead =
+		end > cursor && lesh_position_move(editor, end, LESH_MOTION_PREV_CLUSTER, &last) == LESH_OK
+		&& shell_word(editor, last, &second_start, &second_end);
+	size_t back = 0;
+	if (!ahead
+	    && (lesh_position_move(editor, cursor, LESH_MOTION_SHELL_WORD_PREV, &back) != LESH_OK
+	        || !shell_word(editor, back, &second_start, &second_end)))
+		return LESH_OK;
+	size_t first_start = 0;
+	size_t first_end = 0;
+	if (second_start == 0
+	    || lesh_position_move(editor, second_start, LESH_MOTION_SHELL_WORD_PREV, &back) != LESH_OK
+	    || !shell_word(editor, back, &first_start, &first_end) || first_end > second_start)
+		return LESH_OK;
+	char text[kCandidateBytes];
+	char swapped[kCandidateBytes];
+	size_t span = 0;
+	if (lesh_buffer_read(editor, first_start, second_end, text, sizeof(text), &span) != LESH_OK)
+		return LESH_OK;
+	// The second word, what lay between, the first word - offsets from
+	// `first_start`.
+	const size_t first_length = first_end - first_start;
+	const size_t second = second_start - first_start;
+	size_t out = 0;
+	for (size_t i = second; i < span; ++i)
+		swapped[out++] = text[i];
+	for (size_t i = first_length; i < second; ++i)
+		swapped[out++] = text[i];
+	for (size_t i = 0; i < first_length; ++i)
+		swapped[out++] = text[i];
+	status = lesh_buffer_replace(editor, first_start, second_end, swapped, span);
+	return status == LESH_OK ? lesh_cursor_set(editor, second_end) : status;
+}
+
+// The three case words, from the cursor to the end of the next word, cursor
+// after it. ASCII letters only: a non-ASCII letter keeps its case, and in
+// `capitalize` it still counts as the word's first letter.
+enum class word_case { up, down, capitalize };
+
+int32_t case_words(lesh_editor* editor, const lesh_invocation* how, word_case which) {
+	for (int64_t count = vertical_count(how); count > 0; --count) {
+		size_t cursor = 0;
+		size_t end = 0;
+		int32_t status = lesh_cursor_get(editor, &cursor);
+		if (status == LESH_OK)
+			status = lesh_position_move(editor, cursor, LESH_MOTION_SHELL_WORD_END_NEXT, &end);
+		if (status != LESH_OK)
+			return status;
+		if (end <= cursor)
+			return LESH_OK;
+		char text[kCandidateBytes];
+		size_t length = 0;
+		if (lesh_buffer_read(editor, cursor, end, text, sizeof(text), &length) != LESH_OK)
+			return lesh_cursor_set(editor, end);
+		bool lettered = false;
+		for (size_t i = 0; i < length; ++i) {
+			const unsigned char c = static_cast<unsigned char>(text[i]);
+			if (c >= 0x80) {
+				// A lead byte is a letter for `capitalize`'s count; no case
+				// mapping reaches it.
+				lettered = lettered || c >= 0xC0;
+				continue;
+			}
+			const bool lower = c >= 'a' && c <= 'z';
+			const bool upper = c >= 'A' && c <= 'Z';
+			if (!lower && !upper)
+				continue;
+			bool to_upper = which == word_case::up;
+			if (which == word_case::capitalize) {
+				to_upper = !lettered;
+				lettered = true;
+			}
+			if (to_upper && lower)
+				text[i] = static_cast<char>(c - 'a' + 'A');
+			else if (!to_upper && upper)
+				text[i] = static_cast<char>(c - 'A' + 'a');
+		}
+		status = lesh_buffer_replace(editor, cursor, end, text, length);
+		if (status == LESH_OK)
+			status = lesh_cursor_set(editor, end);
+		if (status != LESH_OK)
+			return status;
+	}
+	return LESH_OK;
+}
+
+int32_t up_case_word(lesh_editor* editor, const lesh_invocation* how, void*) {
+	return case_words(editor, how, word_case::up);
+}
+
+int32_t down_case_word(lesh_editor* editor, const lesh_invocation* how, void*) {
+	return case_words(editor, how, word_case::down);
+}
+
+int32_t capitalize_word(lesh_editor* editor, const lesh_invocation* how, void*) {
+	return case_words(editor, how, word_case::capitalize);
+}
+
+// `push-line` and `push-input`: the line goes onto the buffer stack, the
+// buffer empties, and the host puts the line back when the next one starts. An
+// empty line pushes nothing.
+int32_t push_line(lesh_editor* editor, const lesh_invocation*, void*) {
+	size_t length = 0;
+	const int32_t status = lesh_buffer_length(editor, &length);
+	if (status != LESH_OK || length == 0)
+		return status;
+	return lesh_buffer_push(editor);
+}
+
+// zsh-autosuggestions' `autosuggest-execute`: accept what is suggested, then
+// the line - both by name, so a user's replacement of either is what runs.
+int32_t execute_autosuggestion(lesh_editor* editor, const lesh_invocation* how, void*) {
+	lesh_invocation none{};
+	const lesh_invocation* with = how != nullptr ? how : &none;
+	int32_t status = lesh_action_invoke(editor, "accept_autosuggestion", with);
+	if (status != LESH_OK)
+		return status;
+	status = lesh_action_invoke(editor, "accept_line", with);
+	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
+}
+
+// `reverse-menu-complete`: with the menu open, the previous entry; without one,
+// a completion that opens the menu on its LAST entry, zsh's Shift-Tab.
+int32_t reverse_menu_complete(lesh_editor* editor, const lesh_invocation*, void*) {
+	int32_t open = 0;
+	if (lesh_pager_status(editor, &open, nullptr, nullptr) == LESH_OK && open != 0) {
+		const int32_t moved = lesh_pager_move(editor, -1, LESH_PAGER_BY_CANDIDATE);
+		return moved == LESH_ERR_NOTFOUND || moved == LESH_ERR_REFUSED ? LESH_OK : moved;
+	}
+	uint32_t outcome = LESH_PAGER_NOTHING;
+	const int32_t status = offer_completion(editor, &outcome);
+	if (status != LESH_OK || outcome != LESH_PAGER_OPENED)
+		return status;
+	// A `list` menu has no entry to be on (#371): it stays a list.
+	const int32_t moved = lesh_pager_move(editor, -1, LESH_PAGER_BY_CANDIDATE);
+	return moved == LESH_ERR_REFUSED ? LESH_OK : moved;
+}
+
 struct builtin {
 	const char* name;
 	lesh_action_fn fn;
@@ -723,6 +1171,8 @@ constexpr builtin builtins[] = {
 	// are their history halves, bound to nothing.
 	{"up_line_or_history", up_line_or_history},
 	{"down_line_or_history", down_line_or_history},
+	{"up_line_or_search", up_line_or_search},
+	{"down_line_or_search", down_line_or_search},
 	{"previous_history", previous_history},
 	{"next_history", next_history},
 	// #256's: the line halves, also bound to nothing.
@@ -758,6 +1208,28 @@ constexpr builtin builtins[] = {
 	// there. zsh calls it `expand-or-complete`, readline `complete`, fish
 	// `complete`; `complete_word` says which of the two things Tab could mean.
 	{"complete_word", complete_word},
+	// #374's: the zsh widgets a .zshrc binds, as lesh actions. zle.cpp maps the
+	// widget names; keymap.cpp binds the ones fish and zsh give keys.
+	{"backward_word", backward_word},
+	{"kill_word", kill_word},
+	{"kill_whole_line", kill_whole_line},
+	{"delete_char", delete_char},
+	{"delete_char_or_list", delete_char_or_list},
+	{"clear_screen", clear_screen},
+	{"history_search_backward", history_search_backward},
+	{"history_search_forward", history_search_forward},
+	{"history_beginning_search_backward", history_beginning_search_backward},
+	{"history_beginning_search_forward", history_beginning_search_forward},
+	{"up_line_or_beginning_search", up_line_or_beginning_search},
+	{"down_line_or_beginning_search", down_line_or_beginning_search},
+	{"transpose_chars", transpose_chars},
+	{"transpose_words", transpose_words},
+	{"capitalize_word", capitalize_word},
+	{"up_case_word", up_case_word},
+	{"down_case_word", down_case_word},
+	{"push_line", push_line},
+	{"execute_autosuggestion", execute_autosuggestion},
+	{"reverse_menu_complete", reverse_menu_complete},
 };
 
 } // namespace

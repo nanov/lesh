@@ -132,6 +132,9 @@ private:
 	// point into the cursor's snapshot, so they die with it.
 	tl::unique<history_cursor> _walk;
 	tl::vector<std::string_view> _walked;
+	// What the held walk matches (#374): the typed text a query walk started
+	// with, or empty for the plain walk.
+	tl::small_string _walk_query;
 
 	history_picker _picker;
 

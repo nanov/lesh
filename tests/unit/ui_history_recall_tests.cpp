@@ -18,7 +18,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
+#include <initializer_list>
 #include <functional>
 #include <memory>
 #include <span>
@@ -94,7 +96,7 @@ void run_command(store& storage, std::string_view cmd) {
 // The host's answer as text, or "<none>".
 [[nodiscard]] std::string ask(lesh::ui::editor_host& host, std::size_t index, bool fresh) {
 	lesh::leshper::history_entry answer{};
-	if (!host.carry_out(lesh::leshper::want_history{{}, index, fresh}, answer))
+	if (!host.carry_out(lesh::leshper::want_history{{}, index, fresh, {}}, answer))
 		return "<none>";
 	return std::string{answer.text, answer.length};
 }
@@ -269,8 +271,9 @@ TEST_F(UiHistoryRecall, AHostWithNoHistoryAnswersNothing) {
 }
 
 TEST_F(UiHistoryRecall, TheSeamEndToEndUpThroughTheEditorIntoTheStoreAndBack) {
-	// The real pair: leshper's `up_line_or_history` raising `want_history`, and
-	// `editor_host` answering it from a store - no loop, no terminal.
+	// The real pair: leshper's Up raising `want_history`, and `editor_host`
+	// answering it from a store - no loop, no terminal. Up is a query walk since
+	// #374, so the draft is a prefix both entries share.
 	const std::string dir = _temp.dir();
 	store mine;
 	ASSERT_TRUE(open_quietly(mine, dir).log_watched);
@@ -282,7 +285,7 @@ TEST_F(UiHistoryRecall, TheSeamEndToEndUpThroughTheEditorIntoTheStoreAndBack) {
 	host.set_history(&mine);
 	lesh::leshper::state s;
 	lesh::leshper::context_of(s).actions().host = &host;
-	for (const char byte : std::string_view{"draft"})
+	for (const char byte : std::string_view{"echo"})
 		(void)lesh::leshper::step(s, lesh::leshper::key_event::of(static_cast<char32_t>(byte)));
 
 	const auto press = [&](lesh::leshper::named_key key) {
@@ -294,7 +297,7 @@ TEST_F(UiHistoryRecall, TheSeamEndToEndUpThroughTheEditorIntoTheStoreAndBack) {
 	EXPECT_EQ(s.buffer.text(), "echo older");
 	press(lesh::leshper::named_key::down);
 	press(lesh::leshper::named_key::down);
-	EXPECT_EQ(s.buffer.text(), "draft");
+	EXPECT_EQ(s.buffer.text(), "echo");
 	EXPECT_EQ(host.history_entries_walked(), 2u);
 }
 
@@ -305,4 +308,130 @@ TEST(UiHistoryRecallDefault, AnyHistorySourceGetsACopiedCursorWithoutConsecutive
 	const lesh::tl::unique<lesh::ui::history_cursor> cursor = source.open_cursor();
 	source.append("d");   // after the snapshot: not in it
 	EXPECT_EQ(drain_cursor(*cursor), (std::vector<std::string>{"c", "b", "a"}));
+}
+
+// ===========================================================================
+// Up with text typed (#374): `history_source::open_matches` and the walk over it
+// ===========================================================================
+
+TEST(UiHistoryQuery, PrefixMatchesNewestFirstThenSubstringMatchesNewestFirst) {
+	// Append order, oldest first.
+	lesh::ui::vector_history_source source{
+		std::vector<std::string>{"git status", "ls git", "git commit", "echo git", "gitk", "make"}};
+	const lesh::tl::unique<lesh::ui::history_cursor> matches = source.open_matches("git");
+	EXPECT_EQ(drain_cursor(*matches), (std::vector<std::string>{"gitk", "git commit", "git status",
+	                                                            "echo git", "ls git"}));
+}
+
+TEST(UiHistoryQuery, EachTextOnceAndNeverTheQueryItself) {
+	lesh::ui::vector_history_source source{
+		std::vector<std::string>{"git a", "ls git", "git", "git a", "ls git", "git b"}};
+	const lesh::tl::unique<lesh::ui::history_cursor> matches = source.open_matches("git");
+	EXPECT_EQ(drain_cursor(*matches), (std::vector<std::string>{"git b", "git a", "ls git"}));
+	const lesh::tl::unique<lesh::ui::history_cursor> none = source.open_matches("zzz");
+	EXPECT_TRUE(drain_cursor(*none).empty());
+}
+
+namespace {
+
+struct query_walk {
+	explicit query_walk(std::initializer_list<const char*> oldest_first) {
+		for (const char* one : oldest_first)
+			source.append(lesh::tl::small_string{one});
+		host.set_history(&source);
+		lesh::leshper::context_of(s).actions().host = &host;
+	}
+	void type(std::string_view text) {
+		for (const char byte : text)
+			press(static_cast<char32_t>(static_cast<unsigned char>(byte)));
+	}
+	void press(lesh::leshper::named_key key) {
+		(void)lesh::leshper::step(s, lesh::leshper::key_event::of(key));
+	}
+	void press(char32_t codepoint) {
+		(void)lesh::leshper::step(s, lesh::leshper::key_event::of(codepoint));
+	}
+	[[nodiscard]] std::string text() const { return std::string{s.buffer.text()}; }
+
+	lesh::ui::vector_history_source source;
+	lesh::ui::editor_host host;
+	lesh::leshper::state s;
+};
+
+} // namespace
+
+TEST(UiHistoryQuery, UpWithTextWalksTheMatchesAndDownComesBackToTheTypedText) {
+	using lesh::leshper::named_key;
+	query_walk w{"git status", "ls git", "git commit", "echo git", "gitk", "make"};
+	w.type("git");
+	w.press(named_key::up);
+	EXPECT_EQ(w.text(), "gitk");
+	w.press(named_key::up);
+	EXPECT_EQ(w.text(), "git commit");
+	w.press(named_key::up);
+	EXPECT_EQ(w.text(), "git status");
+	w.press(named_key::up);
+	EXPECT_EQ(w.text(), "echo git") << "the prefix matches ran out: the substring ones";
+	w.press(named_key::up);
+	EXPECT_EQ(w.text(), "ls git");
+	w.press(named_key::up);
+	EXPECT_EQ(w.text(), "ls git") << "past the last match it stays";
+	for (int i = 0; i < 4; ++i)
+		w.press(named_key::down);
+	EXPECT_EQ(w.text(), "gitk");
+	w.press(named_key::down);
+	EXPECT_EQ(w.text(), "git") << "below the newest match, the text that was typed";
+	EXPECT_EQ(w.s.cursor.byte_offset(), 3u);
+}
+
+TEST(UiHistoryQuery, TypingStartsANewQueryFromTheLineAsItIsNow) {
+	using lesh::leshper::named_key;
+	query_walk w{"make test", "git commit", "gitk"};
+	w.type("git");
+	w.press(named_key::up);
+	EXPECT_EQ(w.text(), "gitk");
+	w.press(U'\x7F');   // backspace: an edit, so the walk is over
+	EXPECT_EQ(w.text(), "git");
+	w.press(named_key::up);
+	EXPECT_EQ(w.text(), "gitk") << "a fresh query for `git`, from its first match";
+	w.press(named_key::up);
+	EXPECT_EQ(w.text(), "git commit");
+}
+
+TEST(UiHistoryQuery, AnEmptyLineIsThePlainWalk) {
+	using lesh::leshper::named_key;
+	query_walk w{"one", "two", "two", "three"};
+	w.press(named_key::up);
+	EXPECT_EQ(w.text(), "three");
+	w.press(named_key::up);
+	EXPECT_EQ(w.text(), "two");
+	w.press(named_key::up);
+	EXPECT_EQ(w.text(), "one") << "an unfiltered walk, adjacent repeats folded as before";
+}
+
+TEST_F(UiHistoryRecall, AQueryUpOverAHundredThousandRecordsStaysInteractive) {
+	// The owner's cost question, on the real store: 100k records, and the
+	// worst Up there is - nothing begins with the text and nothing contains
+	// it, so the walk reads every record once. Bounded generously here so a
+	// sanitized build passes; the release number is printed.
+	const std::string dir = _temp.dir();
+	write_blob(dir, 100'000);
+	store mine;
+	ASSERT_TRUE(open_quietly(mine, dir).log_watched);
+	run_command(mine, "echo needle");
+
+	for (const std::string_view query : {std::string_view{"echo"}, std::string_view{"needle"},
+	                                     std::string_view{"absent"}}) {
+		const auto started = std::chrono::steady_clock::now();
+		const lesh::tl::unique<lesh::ui::history_cursor> matches = mine.open_matches(query);
+		std::string_view first;
+		const bool found = matches->next(first);
+		const auto took = std::chrono::duration_cast<std::chrono::microseconds>(
+			std::chrono::steady_clock::now() - started);
+		std::printf("[ query  ] first Up for `%.*s` over 100k: %lld us (%s)\n",
+		            static_cast<int>(query.size()), query.data(),
+		            static_cast<long long>(took.count()), found ? "found" : "none");
+		EXPECT_EQ(found, query != "absent") << query;
+		EXPECT_LT(took, std::chrono::seconds{2}) << query;
+	}
 }

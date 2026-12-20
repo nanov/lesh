@@ -983,8 +983,10 @@ TEST(UiBindkeyWidgets, ANameIsMappedUnmappedUnknownOrAnUnbind) {
 	EXPECT_EQ(what("accept-line").action, "accept_line");
 	EXPECT_EQ(what("accept-line", family::isearch).action, "picker_accept_line");
 	EXPECT_EQ(what("accept-line", family::menu).action, "pager_accept");
-	EXPECT_EQ(what("kill-word").what, kind::unmapped);
-	EXPECT_EQ(what("up-line-or-beginning-search").what, kind::unmapped);
+	EXPECT_EQ(what("kill-word").action, "kill_word");
+	EXPECT_EQ(what("up-line-or-beginning-search").action, "up_line_or_beginning_search");
+	EXPECT_EQ(what("edit-command-line").action, "edit_command_line");
+	EXPECT_EQ(what("quoted-insert").what, kind::unmapped);
 	EXPECT_EQ(what("fzf-history-widget").what, kind::unknown);
 	EXPECT_EQ(what("undefined-key").what, kind::unbind);
 	// The listing's name for an action is the first row that maps to it.
@@ -1035,9 +1037,10 @@ TEST(UiBindkey, AWidgetLeshLacksIsRefusedAndTheKeyKeepsItsBinding) {
 	state s;
 	editing_context& context = context_of(s);
 	const console_guard guard{context};
-	const bind_run ran = run_bind({"bindkey", "^W", "kill-word"});
+	const bind_run ran = run_bind({"bindkey", "^W", "quoted-insert"});
 	EXPECT_EQ(ran.status, 1);
-	EXPECT_NE(ran.output.find("kill-word: no lesh equivalent"), std::string::npos) << ran.output;
+	EXPECT_NE(ran.output.find("quoted-insert: no lesh equivalent"), std::string::npos)
+		<< ran.output;
 	EXPECT_EQ(bound(context, "emacs", "<C-w>"), "delete_backward_word");
 
 	const bind_run keymap = run_bind({"bindkey", "-M", "command", "x", "undo"});
@@ -1111,8 +1114,8 @@ TEST(UiBind, AcceptsZleWidgetNamesAsAliasesOfItsActions) {
 	EXPECT_EQ(bound(context, "emacs", "<C-g>"), "delete_backward_word");
 	EXPECT_EQ(run_bind({"bind", "-m", "picker", "<C-t>", "send-break"}).status, 0);
 	EXPECT_EQ(bound(context, "picker", "<C-t>"), "picker_cancel");
-	const bind_run lacking = run_bind({"bind", "<C-g>", "transpose-chars"});
+	const bind_run lacking = run_bind({"bind", "<C-g>", "copy-prev-word"});
 	EXPECT_EQ(lacking.status, 1);
-	EXPECT_NE(lacking.output.find("transpose-chars: no lesh equivalent"), std::string::npos);
+	EXPECT_NE(lacking.output.find("copy-prev-word: no lesh equivalent"), std::string::npos);
 	EXPECT_EQ(bound(context, "emacs", "<C-g>"), "delete_backward_word");
 }

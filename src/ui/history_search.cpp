@@ -1,6 +1,7 @@
 #include "ui/history_search.h"
 
 #include "syntax/lexer.h"
+#include "leshtl/name_table.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
@@ -42,10 +43,63 @@ private:
 	std::size_t _at = 0;
 };
 
+// `history_source::open_matches`'s default (#374): one pass over the source's
+// own cursor. A prefix match is yielded the moment it is read; an entry that
+// only CONTAINS the query is set aside and yielded once the prefix matches run
+// out. Each text once, and never the query itself, which is the line already
+// on screen.
+//
+// THE COST IS A STEP'S UNTIL THE PREFIX MATCHES RUN OUT: an Up that finds one
+// reads as far as it, no further. The Up after the last prefix match reads the
+// rest of the history once, comparing each entry with `find`; every step after
+// that is a lookup in what that pass set aside.
+class matching_cursor final : public history_cursor {
+public:
+	matching_cursor(tl::unique<history_cursor> inner, std::string_view query)
+		: _inner(std::move(inner)), _query(query) {}
+
+	bool next(std::string_view& entry) override {
+		std::string_view one;
+		const std::string_view query{_query};
+		while (!_drained && _inner && _inner->next(one)) {
+			if (one == query)
+				continue;
+			const bool prefix = one.starts_with(query);
+			if (!prefix && one.find(query) == std::string_view::npos)
+				continue;
+			if (!_seen.try_emplace(one).second)
+				continue;
+			if (prefix) {
+				entry = one;
+				return true;
+			}
+			_contained.push_back(one);
+		}
+		_drained = true;
+		if (_given >= _contained.size())
+			return false;
+		entry = _contained[_given++];
+		return true;
+	}
+
+private:
+	tl::unique<history_cursor> _inner;
+	tl::small_string _query;
+	// Every text yielded or set aside, so a repeat further back is skipped.
+	tl::name_table<bool> _seen;
+	tl::vector<std::string_view> _contained;
+	std::size_t _given = 0;
+	bool _drained = false;
+};
+
 } // namespace
 
 tl::unique<history_cursor> history_source::open_cursor() const {
 	return tl::make_unique<copied_cursor>(*this);
+}
+
+tl::unique<history_cursor> history_source::open_matches(std::string_view query) const {
+	return tl::make_unique<matching_cursor>(open_cursor(), query);
 }
 
 void vector_history_source::for_each_newest_first(
