@@ -62,6 +62,12 @@ case grumph in gr(u|a)mph) echo group ;; esac
 --- an empty alternative
 case '' in (spurble|) echo empty ;; esac
 
+--- || between patterns is two separators and an empty alternative
+case '' in a||b) echo empty ;; esac; case b in a||b) echo b ;; esac; case x in ||x) echo lead ;; esac
+
+--- a group after a plain first pattern, and a plain list in command mode
+case ab in x|a(b|c)) echo later ;; esac; case c in a | b | c ) echo plain ;; esac
+
 --- a group in [[
 [[ grumph == (no|(grumph)) ]] && echo cond
 

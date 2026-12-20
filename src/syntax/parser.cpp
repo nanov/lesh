@@ -121,29 +121,51 @@ enum class reserved {
 };
 
 reserved reserved_of(std::string_view text) noexcept {
-	if (text == "if") return reserved::kw_if;
-	if (text == "then") return reserved::kw_then;
-	if (text == "elif") return reserved::kw_elif;
-	if (text == "else") return reserved::kw_else;
-	if (text == "fi") return reserved::kw_fi;
-	if (text == "while") return reserved::kw_while;
-	if (text == "until") return reserved::kw_until;
-	if (text == "do") return reserved::kw_do;
-	if (text == "done") return reserved::kw_done;
-	if (text == "for") return reserved::kw_for;
-	if (text == "in") return reserved::kw_in;
-	if (text == "case") return reserved::kw_case;
-	if (text == "esac") return reserved::kw_esac;
-	if (text == "{") return reserved::kw_lbrace;
-	if (text == "}") return reserved::kw_rbrace;
-	if (text == "!") return reserved::kw_bang;
-if (text == "[[") return reserved::kw_dlbracket;
-	if (text == "function") return reserved::kw_function;
-	if (text == "repeat") return reserved::kw_repeat;
-	if (text == "foreach") return reserved::kw_foreach;
-	if (text == "end") return reserved::kw_end;
-	if (text == "select") return reserved::kw_select;
-	return reserved::none;
+	// By length, then by bytes: nearly every word asked is no keyword at all,
+	// and most of those are told so by their length or first byte alone. A
+	// keyword zsh's grammar adds costs the words of its length one compare.
+	switch (text.size()) {
+		case 1:
+			switch (text[0]) {
+				case '{': return reserved::kw_lbrace;
+				case '}': return reserved::kw_rbrace;
+				case '!': return reserved::kw_bang;
+				default: return reserved::none;
+			}
+		case 2:
+			switch (text[0]) {
+				case 'i': return text[1] == 'f' ? reserved::kw_if
+				               : text[1] == 'n' ? reserved::kw_in : reserved::none;
+				case 'f': return text[1] == 'i' ? reserved::kw_fi : reserved::none;
+				case 'd': return text[1] == 'o' ? reserved::kw_do : reserved::none;
+				case '[': return text[1] == '[' ? reserved::kw_dlbracket : reserved::none;
+				default: return reserved::none;
+			}
+		case 3:
+			if (text == "for") return reserved::kw_for;
+			if (text == "end") return reserved::kw_end;
+			return reserved::none;
+		case 4:
+			switch (text[0]) {
+				case 't': return text == "then" ? reserved::kw_then : reserved::none;
+				case 'e':
+					if (text == "elif") return reserved::kw_elif;
+					if (text == "else") return reserved::kw_else;
+					return text == "esac" ? reserved::kw_esac : reserved::none;
+				case 'd': return text == "done" ? reserved::kw_done : reserved::none;
+				case 'c': return text == "case" ? reserved::kw_case : reserved::none;
+				default: return reserved::none;
+			}
+		case 5:
+			if (text == "while") return reserved::kw_while;
+			return text == "until" ? reserved::kw_until : reserved::none;
+		case 6:
+			if (text == "repeat") return reserved::kw_repeat;
+			return text == "select" ? reserved::kw_select : reserved::none;
+		case 7: return text == "foreach" ? reserved::kw_foreach : reserved::none;
+		case 8: return text == "function" ? reserved::kw_function : reserved::none;
+		default: return reserved::none;
+	}
 }
 
 constexpr bool is_redirect_operator(token_kind k) noexcept {
@@ -1185,28 +1207,46 @@ private:
 	// pattern (`(a)(b))`), anything else the list, whose parentheses come off
 	// and whose `|`s split it (`( a | (b) ) cmd`).
 	[[gnu::noinline]] uint32_t zsh_case_patterns(parse_error& item_defect) noexcept {
-		// A plain word that opens the list is what case_pattern would read too
-		// (command mode cannot begin a word with `(`), so only the tokens after
-		// it need the mode. Relexing every pattern doubled a case's lexing.
-		const bool word_first = peek().kind == token_kind::word && _alias_stack.empty() &&
-		                        _index + 1 == _tree.token_count();
-		if (!word_first && !relex_current(lex_mode::case_pattern))
-			return case_patterns(item_defect);
-		if (peek().kind == token_kind::word && !peek().is_error() &&
-		    text_of_token(_index).front() == '(' && !pattern_follows(peek()))
-			return split_case_list();
+		// A list that opens with a plain word is read in command mode for as
+		// long as command mode reads it as case_pattern would: a word with no
+		// `(` or `<` against its end, and `|`, `||` and `)`. Only a token that
+		// is not one of those is relexed, and the mode switched from there on.
+		// A POSIX list - nearly every one - so costs what case_patterns does.
+		if (peek().kind != token_kind::word) [[unlikely]] {
+			if (!relex_current(lex_mode::case_pattern))
+				return case_patterns(item_defect);
+			if (peek().kind == token_kind::word && !peek().is_error() &&
+			    text_of_token(_index).front() == '(' && !pattern_follows(peek()))
+				return split_case_list();
+			_lex_mode = lex_mode::case_pattern;
+		}
 		uint32_t patterns = 0;
-		_lex_mode = lex_mode::case_pattern;
 		for (;;) {
+			if (_lex_mode == lex_mode::command && needs_pattern_mode(peek())) [[unlikely]] {
+				if (!relex_current(lex_mode::case_pattern))
+					break;
+				_lex_mode = lex_mode::case_pattern;
+			}
 			if (peek().kind == token_kind::word) {
 				_scratch.push(word_node(advance(), node_kind::word, word_role::pattern));
-			} else if (peek().kind == token_kind::pipe || peek().kind == token_kind::rparen) {
+			} else if (peek().kind == token_kind::pipe || peek().kind == token_kind::rparen ||
+			           peek().kind == token_kind::or_if) {
 				_scratch.push(word_node(pattern_token(peek().offset, 0), node_kind::word,
 				                        word_role::pattern));
 			} else {
 				break;
 			}
 			++patterns;
+			// `||` is two separators with an empty pattern between them: the
+			// lexer reads it as one operator, as it does everywhere.
+			if (peek().kind == token_kind::or_if) {
+				const uint32_t between = peek().offset + 1;
+				advance();
+				_scratch.push(word_node(pattern_token(between, 0), node_kind::word,
+				                        word_role::pattern));
+				++patterns;
+				continue;
+			}
 			if (peek().kind != token_kind::pipe)
 				break;
 			advance();
@@ -1216,6 +1256,17 @@ private:
 			record_missing(item_defect, parse_error::missing_operand);
 		require(token_kind::rparen, item_defect);
 		return patterns;
+	}
+
+	// Whether command mode may have read `t` other than case_pattern would.
+	[[nodiscard]] bool needs_pattern_mode(const token& t) const noexcept {
+		if (t.kind == token_kind::word) {
+			const std::string_view src = _lexer.source();
+			const uint32_t end = t.end_offset();
+			return end < src.size() && (src[end] == '(' || src[end] == '<');
+		}
+		return t.kind != token_kind::pipe && t.kind != token_kind::rparen &&
+		       t.kind != token_kind::or_if;
 	}
 
 	// `( a | (b) )`, one balanced word: its parentheses are the item's, and the
@@ -1675,7 +1726,7 @@ private:
 		return _aliases->lookup_alias(name, value);
 	}
 
-	void probe_ahead(token* out, size_t count) noexcept {
+	[[gnu::always_inline]] void probe_ahead(token* out, size_t count) noexcept {
 		// Text and position rather than lexer copies, so nothing here needs a lexer
 		// that can be default-constructed. A lexer owns neither, which is what makes
 		// resuming one at a recorded position the same operation as starting it.

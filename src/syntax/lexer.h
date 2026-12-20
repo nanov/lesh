@@ -155,7 +155,6 @@ private:
 	uint32_t _position = 0;
 	bool _word_groups = false;
 	bool _amp_redirects = false;
-	token single_pipe(bool skipped) noexcept;
 	bool _incomplete = false;
 	// The last scan gave up for DEPTH rather than running out of input. Set by
 	// the const scan, read by whoever finishes the token, cleared by next(): the

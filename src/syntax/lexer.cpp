@@ -1556,18 +1556,6 @@ uint32_t subscript_end(std::string_view text, uint32_t open, bool inside_double_
 	return open;
 }
 
-// One `|`, where a case pattern (lex_mode::case_pattern) reads `||` as two.
-[[gnu::noinline]] token lexer::single_pipe(bool skipped) noexcept {
-	token t;
-	t.kind = token_kind::pipe;
-	t.offset = _position;
-	t.length = 1;
-	++_position;
-	if (skipped)
-		t.flags |= flag_preceded_by_blank;
-	return t;
-}
-
 token lexer::next(lex_mode mode) noexcept {
 	_incomplete = false;
 	_too_deep = false;
@@ -1690,17 +1678,13 @@ token lexer::next(lex_mode mode) noexcept {
 	// rather than the operator; every other terminator is the operator it always
 	// is (ADR-0017).
 	const bool regex = mode == lex_mode::conditional_regex;
-	const bool terminator = is_word_terminator(c);
-	// A case pattern (zsh's): outside a group `|` is one `|`, a `(` begins a
-	// word, and every other terminator is the operator it always is. lex_word
-	// and lex_operator keep ONE call site each, so both stay inlined here.
-	if (terminator && mode == lex_mode::case_pattern && c == '|') [[unlikely]]
-		return single_pipe(skipped);
+	// A case pattern (zsh's) is read as an operand is: a `(` begins a word.
+	// Its `||` is the parser's to split - the lexer stays as it was for every
+	// other mode, with lex_word and lex_operator at one call site each.
 	const bool operator_here =
-		terminator &&
+		is_word_terminator(c) &&
 		(mode == lex_mode::command || mode == lex_mode::conditional ||
-		 (mode == lex_mode::case_pattern && c != '(') ||
-		 ((mode == lex_mode::conditional_operand || regex) && c != '(' &&
+		 ((mode >= lex_mode::conditional_operand) && c != '(' &&
 		  !(regex && c == '|' && peek(1) != '|') &&
 		  !(c == '<' && scan_numeric_range(_position) != 0)));
 	token t = operator_here ? lex_operator() : lex_word(mode);
