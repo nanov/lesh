@@ -710,6 +710,17 @@ is the sample producer.
 _Avoid_: popup, tooltip, a second pager - the pager takes input, the overlay
 never does.
 
+**Panel** _[lesh]_ (proposed, ADR-0023, #381):
+The one primitive for anything drawn that is not the edit line: a window
+config (placement `below`, `above` or `float`; anchor; size constraints;
+z-index; focusable; keymap layer), held as data on the registry, over a tree
+of content components (box, list, text, input), placed by `lay_out` into rows
+the frame owns. The pager, the **History picker**, the **Directory picker**
+and the **Overlay** are meant to become panels. A focused panel's keymap is
+pushed on the **Keymap** stack; the theme owns its pens and its chrome.
+_Avoid_: window (Neovim's word, and the terminal's), widget, popup as the
+general name - "the popup" is the completion panel's float variant.
+
 **Host** _[lesh]_:
 Whatever drives the editor — `src/ui/` in the shell, a fake in a test. It owns
 the loop, the terminal, the timers, the reactor fibers and the shell handoff; it owns
