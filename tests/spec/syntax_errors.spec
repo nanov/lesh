@@ -446,3 +446,15 @@ eval 'case x in x) echo x ;| esac' 2>/dev/null; echo "st=$?"
 
 --- noglob is a command name
 noglob echo x 2>/dev/null; echo "st=$?"
+
+--- &! is & then !
+true &! echo b; echo "st=$?"
+
+--- &| is & then a stray |
+eval 'echo a &| cat' 2>/dev/null; echo "st=$?"
+
+--- |& is | then a stray &
+eval 'echo a |& cat' 2>/dev/null; echo "st=$?"
+
+--- time and coproc are command names
+eval 'coproc true' 2>/dev/null; echo "st=$?"
