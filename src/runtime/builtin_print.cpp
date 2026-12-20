@@ -46,11 +46,11 @@
 #include "runtime/diagnostic.h"
 #include "runtime/escape.h"
 #include "runtime/output_sink.h"
+#include "substrate/numeric.h"
 
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <string_view>
 #include <unistd.h>
@@ -278,14 +278,14 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 					const char* digits = letter + 1;
 					if (*digits == '\0' && operand[1] != nullptr)
 						digits = *++operand;
-					char* end = nullptr;
-					const long fd = std::strtol(digits, &end, 10);
-					if (*digits == '\0' || *end != '\0' || fd < 0 || fd > 1024) {
+					const std::string_view text{digits};
+					const numeric_result fd = parse_integer(text, numeric_site::print_descriptor);
+					if (fd.status != numeric_parse::ok) {
 						report("print: number expected after -u: %s", digits);
 						return {1};
 					}
-					o.fd = static_cast<int>(fd);
-					letter = end - 1;
+					o.fd = static_cast<int>(fd.value);
+					letter = digits + text.size() - 1;
 					break;
 				}
 				default:

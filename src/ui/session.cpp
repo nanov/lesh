@@ -30,6 +30,7 @@
 #include "leshtl/arena.h"
 #include "substrate/assert.h"
 #include "substrate/log.h"
+#include "substrate/numeric.h"
 #include "syntax/parser.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -1377,14 +1378,12 @@ void session::run_periodic() {
 	std::string_view text;
 	if (!_state.lookup(std::string_view{"PERIOD"}, text) || text.empty())
 		return;
-	std::int64_t period = 0;
-	for (const char c : text) {
-		if (c < '0' || c > '9' || period > 1'000'000'000)
-			return;
-		period = period * 10 + (c - '0');
-	}
+	const numeric_result parsed = parse_integer(text, numeric_site::hook_period);
+	if (parsed.status != numeric_parse::ok)
+		return;
+	const std::int64_t period = parsed.value;
 	const auto now = static_cast<std::int64_t>(unix_seconds());
-	if (period <= 0 || now <= _periodic_at + period)
+	if (period <= 0 || now - _periodic_at <= period)
 		return;
 	_state.run_hook(runtime::shell_state::hook_function::periodic);
 	_periodic_at = now;

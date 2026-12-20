@@ -119,6 +119,8 @@ enum class numeric_site : uint8_t {
 	dir_stack_index,              // `popd +2`                      builtins.cpp
 	numeric_range_bound,          // `[[ 5 == <1-10> ]]`             pattern.cpp
 	descriptor_listing,           // `/dev/fd/7`                 script_host.cpp
+	print_descriptor,             // `print -u 2`            builtin_print.cpp
+	hook_period,                  // `PERIOD=60`                     session.cpp
 	count_,                       // must stay last
 };
 
@@ -258,6 +260,11 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// A name under /dev/fd, read while a forked child closes what exec would
 	// have (#330). An fd is an `int`; anything else there is not one of ours.
 	{numeric_site::descriptor_listing,         0,              kNumericIntMax, false, numeric_blanks::none},
+	// zsh's `print -u N` (#368): a descriptor, which is an `int`.
+	{numeric_site::print_descriptor,           0,              kNumericIntMax, false, numeric_blanks::none},
+	// zsh's $PERIOD (#368), in seconds. Anything that is not a plain count -
+	// a sign, a blank, past the representation - runs no `periodic` at all.
+	{numeric_site::hook_period,                0,              INT64_MAX,      false, numeric_blanks::none},
 };
 
 // The registry guard, in #35's shape. The first catches a site added to the enum
