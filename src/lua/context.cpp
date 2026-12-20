@@ -24,13 +24,27 @@ const char* refusal(const context& at, needs what) noexcept {
 			return "not available in a prompt module";
 		}
 		break;
-	case entry::reactor:
+	case entry::panel:
 		switch (what) {
 		case needs::fork:
-			return "not available in a reactor: it must not fork or wait";
+			return "not available in a panel callback: it must not fork or wait";
+		case needs::wait:
+			return "not available in a panel callback: return an effect instead";
+		case needs::replace:
+		case needs::reload:
+			return "not available in a panel callback";
+		}
+		break;
+	case entry::reactor:
+	case entry::provider:
+		switch (what) {
+		case needs::fork:
+			return at.kind == entry::reactor ? "not available in a reactor: it must not fork or wait"
+			                                 : "not available in a provider: it must not fork or wait";
 		case needs::wait:
 		case needs::reload:
-			return "not available in a reactor";
+			return at.kind == entry::reactor ? "not available in a reactor"
+			                                 : "not available in a provider";
 		case needs::replace:
 			return nullptr;
 		}

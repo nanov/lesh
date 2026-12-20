@@ -78,6 +78,9 @@ struct reactors::record {
 	tl::small_string scratch;
 	bool filled = false;
 	bool reported = false;
+	// Moved on by every registration of the name (#316): a handle names one.
+	std::uint32_t generation = 0;
+	bool live = false;
 	// The running slice's deadline on the thread's CPU clock, whether it has
 	// been read off the clock yet, and whether it has passed.
 	std::chrono::nanoseconds deadline{};
@@ -467,7 +470,8 @@ std::uint32_t reactors::literal(lua_State* L, int at, lesh_registry* registry) {
 
 bool reactors::running() noexcept { return g_running != nullptr; }
 
-std::int32_t reactors::add(lua_State* L, std::string_view name, std::uint32_t mask) noexcept {
+std::int32_t reactors::add(lua_State* L, std::string_view name, std::uint32_t mask,
+                           std::uint32_t& generation) noexcept {
 	const no_raise phase_two;
 	if (_tasks.registry() == nullptr)
 		return LESH_ERR_NOTFOUND;
@@ -518,11 +522,14 @@ std::int32_t reactors::add(lua_State* L, std::string_view name, std::uint32_t ma
 	}
 	if (j != nullptr) {
 		lua_State* const main = _tasks.main_state();
-		j->undo([main, at = found, old_ref = found->fn_ref, file = found->file, line = found->line] {
+		j->undo([main, at = found, old_ref = found->fn_ref, file = found->file, line = found->line,
+		         was = found->generation, was_live = found->live] {
 			luaL_unref(main, LUA_REGISTRYINDEX, at->fn_ref);
 			at->fn_ref = old_ref;
 			at->file = file;
 			at->line = line;
+			at->generation = was;
+			at->live = was_live;
 		});
 		j->done([main, old_ref = found->fn_ref] { luaL_unref(main, LUA_REGISTRYINDEX, old_ref); });
 	}
@@ -537,7 +544,38 @@ std::int32_t reactors::add(lua_State* L, std::string_view name, std::uint32_t ma
 		_parts_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 	}
 	const std::int32_t rc = lesh_reactor_register(_tasks.registry(), found->name.c_str(), mask, &compute, found);
-	return rc == LESH_OK ? LESH_OK : LESH_ERR_REFUSED;
+	if (rc != LESH_OK)
+		return LESH_ERR_REFUSED;
+	found->live = true;
+	generation = ++found->generation;
+	return LESH_OK;
+}
+
+std::int32_t reactors::remove(std::string_view name, std::uint32_t generation) noexcept {
+	const no_raise phase_two;
+	for (const tl::unique<record>& each : _records) {
+		record& r = *each;
+		if (r.name != name)
+			continue;
+		if (!r.live || r.generation != generation || _tasks.registry() == nullptr)
+			return LESH_ERR_NOTFOUND;
+		journal* const j = _tasks.reload_journal();
+		if (j != nullptr) {
+			remember_reactor(*j, _tasks.registry(), name);
+			j->undo([at = &r] { at->live = true; });
+		}
+		(void)lesh_reactor_unregister(_tasks.registry(), r.name.c_str());
+		r.live = false;
+		return LESH_OK;
+	}
+	return LESH_ERR_NOTFOUND;
+}
+
+bool reactors::live(std::string_view name, std::uint32_t generation) const noexcept {
+	for (const tl::unique<record>& each : _records)
+		if (each->name == name)
+			return each->live && each->generation == generation;
+	return false;
 }
 
 } // namespace lesh::lua

@@ -292,7 +292,7 @@ TEST_F(LuaUnwindShell, AJobReadsItsOptionsRawAndBeforeItStarts) {
 	}
 	jobs.dispatch();
 	EXPECT_EQ(jobs.active(), 0u);
-	EXPECT_TRUE(run("assert(not h:running())")) << lua.last_error();
+	EXPECT_TRUE(run("assert(not h:alive())")) << lua.last_error();
 }
 
 // A hook's event table is the handler's to keep, metatable and all. The fields

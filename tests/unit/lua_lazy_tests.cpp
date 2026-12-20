@@ -142,7 +142,7 @@ TEST_F(LuaIntrospection, ActionListHasTheDescriptionAndOriginAndNoPlumbing) {
 TEST_F(LuaIntrospection, HooksListHasTheEventOriginAndErrorCount) {
 	ASSERT_TRUE(run("lesh.on('preexec', function() error('x') end)\n"
 	                "local h = lesh.on('precmd', function() end)\n"
-	                "h:off()"))
+	                "h:close()"))
 		<< lua.last_error();
 	(void)stderr_during([&] { fire_preexec("a"); });
 	ASSERT_TRUE(run("local l = lesh.hooks.list()\n"
@@ -280,7 +280,7 @@ TEST_F(LuaCheck, CountsAndStubsWhatReachesOutsideTheProcess) {
 	                "local job, why = lesh.job{ 'touch', '" + marker + "' }\n"
 	                "assert(job == nil and why:find('not started'))\n"
 	                "local t = lesh.timer(5, function() end)\n"
-	                "t:stop()\n"
+	                "t:close()\n"
 	                "lesh.timer(5, function() end)\n"
 	                "lesh.keymap.set('emacs', 'ctrl+g', 'end_of_line')"))
 		<< lua.last_error();

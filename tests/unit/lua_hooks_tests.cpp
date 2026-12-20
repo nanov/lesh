@@ -170,7 +170,7 @@ TEST_F(LuaHooks, OffUnsubscribesAndASecondOffIsANoOp) {
 	                "h = lesh.on('preexec', function() n = n + 1 end)"))
 		<< lua.last_error();
 	fire_preexec("x");
-	ASSERT_TRUE(run("h:off(); h:off()")) << lua.last_error();
+	ASSERT_TRUE(run("h:close(); h:close()")) << lua.last_error();
 	fire_preexec("y");
 	EXPECT_FALSE(shell.hooked(LESH_HOOK_PREEXEC));
 	EXPECT_TRUE(run("assert(n == 1)")) << lua.last_error();
@@ -179,7 +179,7 @@ TEST_F(LuaHooks, OffUnsubscribesAndASecondOffIsANoOp) {
 TEST_F(LuaHooks, AHandlerTurningItselfOffMidDispatchLetsTheOthersRun) {
 	ASSERT_TRUE(run("order = ''\n"
 	                "local h\n"
-	                "h = lesh.on('preexec', function() order = order .. 'a'; h:off() end)\n"
+	                "h = lesh.on('preexec', function() order = order .. 'a'; h:close() end)\n"
 	                "lesh.on('preexec', function() order = order .. 'b' end)"))
 		<< lua.last_error();
 	fire_preexec("x");
@@ -233,6 +233,22 @@ TEST_F(LuaBuiltins, RunsWithArgvAndAnswersItsStatus) {
 	// The argv table is reused: a shorter call sees no stale tail.
 	EXPECT_EQ(executor.run_input("greet"), 1);
 	EXPECT_EQ(var("GOT"), "greet");
+}
+
+// THE HANDLE (#316, ADR-0024): a builtin can be removed, and a handle names
+// one registration - after the name is registered again, the old handle is
+// dead and closing it removes nothing.
+TEST_F(LuaBuiltins, AHandleClosesItsOwnRegistrationOnly) {
+	(void)executor.run_input("set -o leshnici");
+	ASSERT_TRUE(run("old = lesh.builtin('greet', function() return 3 end)\n"
+	                "assert(old:alive() and old.name == 'greet')\n"
+	                "new = lesh.builtin('greet', function() return 4 end)\n"
+	                "assert(not old:alive() and new:alive())\n"
+	                "old:close()"))
+		<< lua.last_error();
+	EXPECT_EQ(executor.run_input("greet"), 4);
+	ASSERT_TRUE(run("new:close(); new:close(); assert(not new:alive())")) << lua.last_error();
+	EXPECT_EQ(executor.run_input("greet 2>/dev/null"), 127);
 }
 
 TEST_F(LuaBuiltins, StatusConventions) {

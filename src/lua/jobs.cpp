@@ -66,7 +66,8 @@ int handle_wait(lua_State* L);
 int handle_write(lua_State* L);
 int handle_close_stdin(lua_State* L);
 int handle_kill(lua_State* L);
-int handle_running(lua_State* L);
+int handle_alive(lua_State* L);
+int handle_close(lua_State* L);
 
 int handle_index(lua_State* L) {
 	const job_handle& h = handle_at(L);
@@ -171,7 +172,7 @@ int jobs::push_handle(lua_State* L, job_record& job) {
 	if (luaL_newmetatable(L, kHandleMeta) != 0) {
 		constexpr luaL_Reg kMethods[] = {
 			{"wait", handle_wait},   {"write", handle_write}, {"close_stdin", handle_close_stdin},
-			{"kill", handle_kill},   {"running", handle_running},
+			{"kill", handle_kill},   {"alive", handle_alive}, {"close", handle_close},
 		};
 		lua_pushlightuserdata(L, this);
 		lua_createtable(L, 0, static_cast<int>(sizeof kMethods / sizeof kMethods[0]));
@@ -440,17 +441,27 @@ int handle_kill(lua_State* L) {
 	}
 	if (!live(h) || h.record->over || !h.record->child.signal(signo)) {
 		lua_pushnil(L);
-		lua_pushliteral(L, "not running");
+		lua_pushliteral(L, "closed");
 		return 2;
 	}
 	lua_pushboolean(L, 1);
 	return 1;
 }
 
-int handle_running(lua_State* L) {
+// THE HANDLE CONVENTION (#316, ADR-0024): `alive` is "not over" and `close`
+// ends it as its owner's end would - SIGTERM to the group, SIGKILL after the
+// grace - with `on_exit` still to run. Closing one that is over does nothing.
+int handle_alive(lua_State* L) {
 	const job_handle& h = handle_at(L);
 	lua_pushboolean(L, live(h) && !h.record->over);
 	return 1;
+}
+
+int handle_close(lua_State* L) {
+	const job_handle& h = handle_at(L);
+	if (live(h) && !h.record->over)
+		h.record->child.terminate();
+	return 0;
 }
 
 } // namespace

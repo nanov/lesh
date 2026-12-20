@@ -243,6 +243,19 @@ TEST_F(LuaReactor, MistakesRaiseAndNoEditorAnswersNil) {
 		<< lua.last_error();
 }
 
+// THE HANDLE (#316): `lesh.reactor` answers one, and `close` unregisters the
+// reactor it names; a handle from before a re-registration names nothing.
+TEST_F(LuaReactor, AHandleUnregistersItsReactor) {
+	ASSERT_TRUE(run("a = lesh.reactor{ name = 'r', events = { 'cursor_moved' }, run = print }\n"
+	                "b = lesh.reactor{ name = 'r', events = { 'cursor_moved' }, run = print }\n"
+	                "assert(not a:alive() and b:alive())\n"
+	                "a:close()"))
+		<< lua.last_error();
+	EXPECT_NE(reg.reactors.find("r"), nullptr);
+	ASSERT_TRUE(run("b:close(); assert(not b:alive())")) << lua.last_error();
+	EXPECT_EQ(reg.reactors.find("r"), nullptr);
+}
+
 // THE RUNAWAY GUARD (#309). A reactor that loops without polling is stopped
 // once its slice passes the budget, the error is reported once, and the loop
 // goes on: the next keystroke is read and the same reactor runs normally on it.

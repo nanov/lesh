@@ -56,8 +56,10 @@ public:
 	// record arms next.
 	std::uint32_t start(lua_State* L, std::uint64_t interval_ms, int fn_index,
 	                    std::string_view file, std::uint32_t line, const char*& why) noexcept;
-	// `handle:stop()`. False when it is not live - stopping twice is a no-op.
+	// `handle:close()`. False when it is not live - closing twice is a no-op.
 	bool stop(std::uint32_t id);
+	// `handle:alive()` (#316): armed, and `id` is still its generation.
+	[[nodiscard]] bool live(std::uint32_t id) const noexcept { return live_record(id) != nullptr; }
 
 	[[nodiscard]] std::size_t live() const noexcept { return _live; }
 

@@ -1,6 +1,6 @@
 #pragma once
 
-// THE CURRENT LUA CONTEXT (#316, ADR-0023): one value that says what kind of
+// THE CURRENT LUA CONTEXT (#316, ADR-0024): one value that says what kind of
 // call the shell made into Lua, set at the entry and put back when it returns.
 //
 // WHY ONE VALUE. Four predicates used to answer "where is this Lua running":
@@ -53,6 +53,14 @@ enum class entry : std::uint8_t {
 	prompt_module,  // `lesh.prompt.module`, inside a render
 	task,           // a coroutine the loop drives
 	reactor,        // `lesh.reactor`, on the reactor's fiber
+	// #381's panels (ADR-0023 section 5), reserved here so its Lua door is a
+	// pure addition: `view`, `init`, `update` and a Lua formatter run as one
+	// protected call inside the keystroke and may neither fork nor wait (E2:
+	// `update` does not yield - a wait is an effect that answers by message);
+	// an async provider runs on its reactor fiber under the reactor's guard and
+	// budget, and is refused what a reactor is.
+	panel,
+	provider,
 };
 
 struct context {

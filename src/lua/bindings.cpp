@@ -37,7 +37,9 @@ namespace {
 // 6: lesh.opt.vi, .emacs, .autosuggest and .highlight as real settings (#262).
 // 7: lesh.keymap.list, lesh.action.list, lesh.hooks.list and lesh.lazy (#277).
 // 8: lesh.reload (#277).
-constexpr int kApiLevel = 8;
+// 9: one handle shape, :close() and :alive(), on hooks, timers, jobs, builtins
+//    and reactors; :off, :stop and :running are gone (#316).
+constexpr int kApiLevel = 9;
 
 runtime& owner(lua_State* L) {
 	return *static_cast<runtime*>(lua_touserdata(L, lua_upvalueindex(1)));

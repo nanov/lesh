@@ -41,6 +41,10 @@ struct callbacks::builtin_record {
 	tl::small_string name;
 	tl::small_string file;
 	std::uint32_t line = 0;
+	// Moved on by every registration of the name, so a handle from an earlier
+	// one names nothing (#316); false once a handle closed it.
+	std::uint32_t generation = 0;
+	bool live = true;
 };
 
 struct callbacks::module_record {
@@ -72,7 +76,8 @@ callbacks::~callbacks() {
 		if (each->live)
 			(void)lesh_hook_remove(_shell, each->id);
 	for (const tl::unique<builtin_record>& each : _builtins)
-		(void)lesh_builtin_unregister(_shell, each->name.data(), each->name.size());
+		if (each->live)
+			(void)lesh_builtin_unregister(_shell, each->name.data(), each->name.size());
 }
 
 void callbacks::report(std::string_view message) {
@@ -283,9 +288,43 @@ void callbacks::deliver_since(std::size_t mark, const lesh_hook_event& event) {
 
 bool callbacks::has_builtin(std::string_view name) const noexcept {
 	for (const tl::unique<builtin_record>& each : _builtins)
-		if (each->name == name)
+		if (each->name == name && each->live)
 			return true;
 	return false;
+}
+
+bool callbacks::hook_live(std::uint64_t id) const noexcept {
+	for (const tl::unique<hook_record>& each : _hooks)
+		if (each->id == id)
+			return each->live;
+	return false;
+}
+
+bool callbacks::builtin_live(std::string_view name, std::uint32_t generation) const noexcept {
+	for (const tl::unique<builtin_record>& each : _builtins)
+		if (each->name == name)
+			return each->live && each->generation == generation;
+	return false;
+}
+
+std::int32_t callbacks::remove_builtin(std::string_view name, std::uint32_t generation) noexcept {
+	const no_raise phase_two;
+	builtin_record* found = nullptr;
+	for (const tl::unique<builtin_record>& each : _builtins)
+		if (each->name == name)
+			found = each.get();
+	if (found == nullptr || !found->live || found->generation != generation)
+		return LESH_ERR_NOTFOUND;
+	journal* const j = reload_journal();
+	if (j != nullptr)
+		remember_builtin(*j, _shell, name);
+	(void)lesh_builtin_unregister(_shell, name.data(), name.size());
+	// The function stays in the dispatch table until it is registered again:
+	// nothing calls a name the shell no longer has.
+	found->live = false;
+	if (j != nullptr)
+		j->undo([found] { found->live = true; });
+	return LESH_OK;
 }
 
 void callbacks::on_event(lesh_shell*, const lesh_hook_event* event, void* record_) {
@@ -327,7 +366,8 @@ std::uint64_t callbacks::hook_errors(std::uint64_t id) const noexcept {
 // --- builtins ------------------------------------------------------------------
 
 std::int32_t callbacks::add_builtin(lua_State* L, std::string_view name, int fn_index,
-                                    std::string_view file, std::uint32_t line) noexcept {
+                                    std::string_view file, std::uint32_t line,
+                                    std::uint32_t& generation) noexcept {
 	const no_raise phase_two;
 	journal* const j = reload_journal();
 	if (j != nullptr)
@@ -357,7 +397,8 @@ std::int32_t callbacks::add_builtin(lua_State* L, std::string_view name, int fn_
 		found->name.assign(name);
 	}
 	if (j != nullptr) {
-		j->undo([this, record = found, fresh, old_ref, file = found->file, line = found->line] {
+		j->undo([this, record = found, fresh, old_ref, file = found->file, line = found->line,
+		         was = found->generation, was_live = found->live] {
 			lua_State* const S = _L;
 			lua_rawgeti(S, LUA_REGISTRYINDEX, _builtins_ref);
 			lua_pushlstring(S, record->name.data(), record->name.size());
@@ -375,11 +416,15 @@ std::int32_t callbacks::add_builtin(lua_State* L, std::string_view name, int fn_
 			}
 			record->file = file;
 			record->line = line;
+			record->generation = was;
+			record->live = was_live;
 		});
 		j->done([this, old_ref] { luaL_unref(_L, LUA_REGISTRYINDEX, old_ref); });
 	}
 	found->file.assign(file);
 	found->line = line;
+	found->live = true;
+	generation = ++found->generation;
 	return LESH_OK;
 }
 

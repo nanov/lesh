@@ -117,9 +117,18 @@ public:
 	// Whether a Lua builtin of that name is registered.
 	[[nodiscard]] bool has_builtin(std::string_view name) const noexcept;
 
-	// `lesh.api.builtin_register(name, fn, file, line)`.
+	// `lesh.api.builtin_register(name, fn, file, line)`. `generation` names
+	// this registration for the handle (#316): a later one of the name moves it.
 	std::int32_t add_builtin(lua_State* L, std::string_view name, int fn_index,
-	                         std::string_view file, std::uint32_t line) noexcept;
+	                         std::string_view file, std::uint32_t line,
+	                         std::uint32_t& generation) noexcept;
+	// A builtin handle's `close` (#316): unregisters `name` if `generation` is
+	// still its registration, so a shipped builtin it replaced comes back.
+	// LESH_ERR_NOTFOUND otherwise, having changed nothing.
+	std::int32_t remove_builtin(std::string_view name, std::uint32_t generation) noexcept;
+	// The handles' `alive` (#316).
+	[[nodiscard]] bool builtin_live(std::string_view name, std::uint32_t generation) const noexcept;
+	[[nodiscard]] bool hook_live(std::uint64_t id) const noexcept;
 
 	// `lesh.api.prompt_module_register(name, fn, file, line)`.
 	std::int32_t add_module(lua_State* L, std::string_view name, int fn_index,

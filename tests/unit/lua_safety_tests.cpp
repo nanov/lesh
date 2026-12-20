@@ -335,7 +335,7 @@ TEST_F(LuaSafety, ALazyModulesJobIsNotTheTriggeringCallsJob) {
 			EXPECT_EQ(one.owner, 0u) << "the module's job belongs to the session";
 		}
 	EXPECT_EQ(live, 1u);
-	EXPECT_TRUE(run("assert(JOB:running(), 'the job was stopped with outer')\nJOB:kill()"))
+	EXPECT_TRUE(run("assert(JOB:alive(), 'the job was stopped with outer')\nJOB:kill()"))
 		<< lua.last_error();
 }
 
