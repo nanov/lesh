@@ -387,6 +387,8 @@ add_library(lesh_leshper STATIC
 	src/leshper/decode.h
 	src/leshper/blit.cpp
 	src/leshper/blit.h
+	src/leshper/banner.cpp
+	src/leshper/banner.h
 	src/leshper/completion_settings.h
 	src/leshper/abi.h
 	src/leshper/builtin_actions.cpp
@@ -846,6 +848,7 @@ add_executable(lesh_tests
 	tests/unit/leshnici_git_tests.cpp
 	tests/unit/leshnici_git_cache_tests.cpp
 	tests/unit/leshtl_tests.cpp
+	tests/unit/banner_tests.cpp
 	tests/unit/ui_prompt_tests.cpp
 	tests/unit/ui_prompt_zsh_tests.cpp
 	tests/unit/leshper_style_grammar_tests.cpp

@@ -3,6 +3,7 @@
 #include "leshtl/vector.h"
 
 #include "leshper/abi.h"
+#include "leshper/banner.h"
 #include "lua/callbacks.h"
 #include "lua/check.h"
 #include "lua/key_bindings.h"
@@ -29,6 +30,7 @@ extern "C" {
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <unistd.h>
 
 // `lesh.api`: see api.h. Every function here is ADR-0019's three phases
 // (lua/protected.h, #361): read and check its arguments, call a C ABI verb or a
@@ -1009,6 +1011,41 @@ int api_wordchars_get(lua_State* L) {
 	return 1;
 }
 
+// --- The banner ----------------------------------------------------------------
+//
+// `banner(as_text)`: `lesh.banner()` writes the banner to fd 1 through
+// `write_banner`, the function `lesh --banner` calls; `lesh.banner.text()`
+// answers the same bytes. The depth is the best fd 1 supports, from the
+// shell's own TERM, COLORTERM and NO_COLOR. A dry run prints nothing.
+//
+// THE THREE PHASES (#361): read the argument; render into a stack buffer and
+// write, neither of which raises; push.
+int api_banner(lua_State* L) {
+	// Phase 1: read.
+	const bool as_text = lua_toboolean(L, 1) != 0;
+
+	// Phase 2: render. Nothing below raises.
+	::lesh::runtime::shell_state& state = bindings_of(L).shell();
+	const auto value = [&state](std::string_view name) {
+		std::string_view out;
+		return state.lookup(name, out) ? out : std::string_view{};
+	};
+	const leshper::terminal_capabilities caps = leshper::terminal_capabilities::from_values(
+		value("TERM"), value("COLORTERM"), value("NO_COLOR"));
+	if (!as_text) {
+		if (check_of(L) == nullptr)
+			(void)leshper::write_banner(STDOUT_FILENO, caps);
+		return 0;
+	}
+	char bytes[leshper::kBannerCapacity];
+	const std::size_t length = leshper::render_banner(
+		leshper::banner_depth(::isatty(STDOUT_FILENO) == 1, caps), bytes, sizeof bytes);
+
+	// Phase 3: answer.
+	lua_pushlstring(L, bytes, length);
+	return 1;
+}
+
 // `style_check(map)`: nil when every value is a style the theme's grammar
 // accepts, else the first key (in `next` order) whose value is not.
 int api_style_check(lua_State* L) {
@@ -1850,6 +1887,7 @@ constexpr luaL_Reg kVerbs[] = {
 	{"complete_get", api_complete_get},
 	{"wordchars_set", api_wordchars_set},
 	{"wordchars_get", api_wordchars_get},
+	{"banner", api_banner},
 	{"keyboard_protocol", api_keyboard_protocol},
 	{"keyboard_defer", api_keyboard_defer},
 	{"run", api_run},

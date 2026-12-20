@@ -233,6 +233,22 @@ local opt = setmetatable({}, {
 	end,
 })
 
+-- --- lesh.banner ---------------------------------------------------------------
+--
+-- `lesh.banner()` prints the banner, the same function `lesh --banner` calls;
+-- `lesh.banner.text()` answers the same bytes. Both at the best depth stdout
+-- supports. Called from init.lua, it shows at startup.
+
+local banner = setmetatable({
+	text = function()
+		return api.banner(true)
+	end,
+}, {
+	__call = function()
+		api.banner(false)
+	end,
+})
+
 -- --- lesh.complete ---------------------------------------------------------------
 --
 -- The completion settings (#371), Neovim's `setup{}` shape: `lesh.complete{
@@ -1932,6 +1948,6 @@ return {
 	keys = keys, actions = actions, keymaps = keymaps, keymap = keymap, action = action,
 	theme = theme, run = run, on = on, hooks = hooks, builtin = builtin, styles = styles, prompt = prompt,
 	timer = timer, sleep = api.sleep, async = api.async, job = job, reactor = reactor, lazy = lazy,
-	complete = complete,
+	complete = complete, banner = banner,
 	jit = api.jit,
 }
