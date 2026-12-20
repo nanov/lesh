@@ -1057,6 +1057,10 @@ constexpr std::string_view kBannedNames[] = {
 	"std::cout", "std::cerr", "std::clog", "std::cin", "std::ostream", "std::istream",
 	"std::iostream", "std::ifstream", "std::ofstream", "std::fstream",
 	"std::stringstream", "std::ostringstream", "std::istringstream",
+	// They take a scratch buffer through `operator new(nothrow)`, which the
+	// -nostdlib++ release link does not provide, while debug links them fine:
+	// three agents met this only at the release build (#369, #371).
+	"std::stable_sort", "std::stable_partition", "std::inplace_merge",
 };
 
 constexpr std::string_view kRawAllocators[] = {
