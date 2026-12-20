@@ -48,8 +48,9 @@ plugins, modelled on Neovim's `nvim_open_win`. It must support three
 placements, styled from the theme, and Lua must reach it through the same
 ABI the built-ins use (#93).
 
-The owner's concrete target is atuin v18's inline Up panel, configured from
-init.lua. Typing `c` and pressing Up opens it. It has these parts:
+The owner's concrete target is lesh's history panel laid out the way atuin
+v18's inline Up panel looks, configured from init.lua. Typing `c` and pressing
+Up opens it. It has these parts:
 
 - About 35 rows below the prompt, with no alt screen.
 - A header with the name and version, plus key hints generated from the
@@ -190,6 +191,11 @@ reuses. A definition's content is such a tree, and so is what a `view`
 function returns in the Elm loop (section 9). The renderers read nodes, never
 callbacks, so the same tree can come from a built-in definition, from the ABI,
 or from Lua.
+
+**Opening is an action with an option set.** A definition holds defaults,
+and an action that opens it carries a typed set of overrides (section 6). The
+open copies the merged options into the panel's state slot, so later keys
+read one struct. This is how one history panel serves both Ctrl-R and Up.
 
 A panel has one or more **views** (atuin's tabs). Each view is one component
 tree plus a source. `state` holds the active view. The tab strip is a header
@@ -344,8 +350,9 @@ changes").
   the completer (#308's registry later), and Lua providers;
 - answering `want_panel` with a window of rows;
 - formatters that need host facts (age needs `now`);
-- the built-in panel definitions (`completion`, `history`, `history_up`,
-  `directories`, `overlay`, `suggestions`), registered through the ABI like any extension's.
+- the built-in panel definitions (`completion`, `history`, `directories`,
+  `overlay`, `suggestions`) and the option sets of the actions that open them,
+  registered through the ABI like any extension's.
 
 **In `state`, compared by N-3**, the input half: for each open panel its
 definition id, active view, filter index, selection, scroll hint, query and
@@ -377,7 +384,7 @@ owns:
   pushed off the screen. The size constraint replaces `pager_row_budget`, whose
   half-screen rule stays as the default `max_height = 0.5`. The frame grows
   with `\n`, and at the bottom of the screen that scrolls the conversation up.
-  A 35-row atuin panel on a 30-row terminal is clamped to `rows - edit_rows`.
+  A 35-row history panel on a 30-row terminal is clamped to `rows - edit_rows`.
 - **above**: the panel takes the frame's TOP rows and the edit line moves down
   under it. The rows the move needs are created with `\n`, as for `below`. At
   the bottom of the screen (the usual case once there is output) the scroll
@@ -466,8 +473,8 @@ its `keys` keymap onto `keymap_stack`. Closing it pops. One dispatch system,
 no second one (CONTEXT.md, **Keymap**). A panel's keymap is an ordinary named
 keymap, created and bound with `lesh_keymap_*` / `lesh.keymap`, so
 `bind` and `lesh.keymap.set` reach it unchanged. The existing
-`pager` and `picker` keymaps become the `completion` and `history` panels'
-layers, unrenamed.
+`pager` keymap becomes the `completion` panel's layer, unrenamed, and
+`picker` stays `zi`'s; the `history` panel's layer starts as a copy of it.
 
 **Focus**: at most one panel is focused, the topmost focusable one opened.
 State records which. Unfocused panels (the overlay, a documentation float)
@@ -485,7 +492,9 @@ meaning what they mean on the line unless its layer binds them (the overlay's
 **Triggers**, each an action, so each is a binding:
 
 - **Tab**: `complete_word`, as today. Completion's default (owner).
-- **A bound key**: `panel_open:<name>` (e.g. Ctrl-K, or Up for `history_up`).
+- **A bound key**: an action that opens a panel with its option set
+  (`history_search` on Ctrl-R, `history_up` on Up when opted in), or
+  `panel_open:<name>` with the definition's defaults.
 - **As-you-type**: a reactor on `LESH_EVENT_BUFFER_CHANGED` that opens or
   refreshes a non-modal float. It is off by default and enabled by
   `lesh.complete{ auto = true }` (owner). Its provider runs on the reactor's
@@ -587,9 +596,25 @@ steps has no Lua dependency.
 ### 6. The built-in panels and their options
 
 The built-ins come first and are configured through **options, not Lua
-code**. Each built-in panel's settings are a typed struct, read by field load
-when the panel opens. This is the `completion_settings` pattern of #371
-(ADR-0013, "Completion settings are typed fields"), reached through a
+code**.
+
+**A panel definition plus action option sets** (owner). A built-in panel is
+ONE definition with default options. It is opened by ACTIONS, and each action
+carries its own option set, which overrides the definition's defaults for
+that open:
+
+- height and max_height;
+- placement;
+- columns;
+- filter mode;
+- reverse;
+- numbering;
+- the initial query: empty, the line's text, or the typed prefix;
+- where the query lives: on the edit line or in the panel.
+
+Two actions with the same options behave identically. Both levels are typed
+structs, read by field load when the action opens the panel. This is the
+`completion_settings` pattern of #371 (ADR-0013, "Completion settings are typed fields"), reached through a
 `setup{}`-style table door like `lesh.complete{}`, which exists today and
 needs nothing from #316. Unknown keys raise, as they do in `lesh.complete{}`.
 No Lua runs while a built-in panel is open.
@@ -598,8 +623,7 @@ No Lua runs while a built-in panel is open.
 |---|---|---|---|
 | `completion`, `menu = "below"` | Tab | `below` (today's pager) | multi-column grid, groups, kind markers |
 | `completion`, `menu = "popup"` | Tab, or as-you-type | `float` at `word_start`, above the line when it can be (section 3) | the popup, below |
-| `history` | Ctrl-R | `below` | list with match spans; query on the edit line; filter cycle |
-| `history_up` | Up with text (when enabled) | `below` (or `above`) | the atuin target: header with hints, Search/Inspect tabs, duration/age/command columns, reversed, numbers, mode footer, in-panel query |
+| `history` | `history_search` (Ctrl-R), `history_up` (Up with text, opt-in) | per action | lesh's history panel: list with match spans, filter cycle, and, as options, a header with hints, Search/Inspect tabs, duration/age/command columns, reverse layout, numbers, a mode footer, in-panel or edit-line query |
 | `directories` | `zi` | `below` | list with match spans |
 | `overlay` | a reactor's `lesh_emit_overlay` | `float` | text, not focusable |
 | `suggestions` | a bound key | `float` | the autosuggester's candidates (#137's third client). The ghost text stays a decoration. |
@@ -667,19 +691,22 @@ What the popup needs from completion that it lacks today:
 ```lua
 lesh.complete{ menu = "popup", auto = false, max_rows = 10, doc = false }  -- or menu = "below"
 
-lesh.panels.history_up{
-  enabled = true,                 -- Up with text opens the panel instead of the walk
-  height = 35, layout = "bottom", marker = ">", numbers = true,
-  input = "panel",                -- query line inside the panel, prefilled from the line
-  header = { "title", "hints" }, footer = { "mode", "input" },
-  tabs = { "search", "inspect" },
+lesh.panels.history{                     -- the definition's defaults
   columns = { "duration", "age", "command" },
   duration_scale = { 100, 1000, 10000, 60000 },   -- ms thresholds -> panel.scale.1..5
+  header = { "title", "hints" }, footer = { "mode" },
+  tabs = { "search", "inspect" },
+  filter = "global", placement = "below", max_height = 0.5,
+  actions = {                              -- per-action overrides
+    history_search = { height = 10, query = "line", input = "line" },             -- Ctrl-R
+    history_up = { height = 35, reverse = true, numbers = true, marker = ">",
+                   query = "prefix", input = "panel" },                           -- Up with text
+  },
 }
-lesh.panels.history{ height = 10 }                 -- Ctrl-R
 lesh.panels.directories{ height = 10 }             -- zi
 
-lesh.keymap.set("history_up", "<C-o>", "panel_view_next")    -- rebinding; the hint follows
+lesh.keymap.set("emacs", "<Up>", "history_up")        -- opt-in; Up's default stays the walk
+lesh.keymap.set("history", "<C-o>", "panel_view_next")  -- the panel's layer; the hint follows
 lesh.theme.set{
   chrome = { border = "none", scrollbar = false, padding = { 0, 1 } },  -- all panels
   comment = lesh.styles.fg(8),     -- borders, details and hints follow `comment`
@@ -687,11 +714,24 @@ lesh.theme.set{
 lesh.panels.overlay{ border = "rounded" }          -- a per-panel chrome override
 ```
 
-The `history_up` keymap ships with atuin's defaults: Esc exits, Tab edits,
-Enter runs, Ctrl-O inspects, Ctrl-R cycles the filter, Alt-1..9 pick. Each
-built-in action carries its hint label, so the header follows a rebinding.
+Ctrl-R (`history_search`, the existing action) and Up-with-text
+(`history_up`, new) are two actions opening the same panel. With the same
+options, as in the owner's own setup, they behave identically. The atuin-like
+look is a layout of lesh's history panel, not a separate panel.
 
-**Data the atuin target needs that lesh does not have.** The history `Record`
+Both actions share the panel's layer, a `history` keymap created as a copy of
+today's `picker` map so that additions do not reach `zi`. Its bindings:
+- Esc exits;
+- Tab edits;
+- Enter runs;
+- Ctrl-O inspects;
+- Ctrl-R cycles the filter;
+- Alt-1..9 pick when numbering is on.
+
+Each built-in action carries its hint label, so the header follows a
+rebinding.
+
+**Data the duration and age columns need that lesh does not have.** The history `Record`
 (`src/ui/history/history.fbs`) carries `cmd`, `when`, `cwd`, `exit_code` and
 `session_id`. It has **no duration** and **no hostname**, and
 `history_cursor::item` exposes only `text`, `cwd` and `own`. The duration
@@ -733,17 +773,23 @@ step ships alone and is guarded so that the existing picture does not move:
      live, Tab, Enter, Esc, accepting a line with the reserve made (no blank
      rows left), and a resize while open;
    - `AllocationTest` for a popup keystroke and an as-you-type keystroke.
-4. **Ctrl-R and `zi`** become the `history` and `directories` panels (input on
-   the edit line). Guard: every `LeshperPicker*`, `UiHistoryPicker*`,
+4. **Ctrl-R and `zi`** become the `history` and `directories` panels, with
+   `history_search` opening `history` with today's options (input on the edit
+   line). Guard: every `LeshperPicker*`, `UiHistoryPicker*`,
    `UiDirectoryPicker*` and `UiPty` Ctrl-R/`zi` case unchanged, and
    `AllocationTest.ACtrlRKeystrokeOnAWarmPickerNeverReachesTheHeap`.
-5. **The atuin Up panel** (`history_up`): the in-panel input, tabs, columns,
-   numbers and mode footer, plus the `duration_ms` field (B8).
-   The `above` placement lands here as its option. Guards: grids; `UiPty` for
-   Up with `c` opening prefilled, Alt-3 picking, Ctrl-O switching tabs, Tab
-   editing, Enter running, and a resize with the cursor in the panel;
-   `UiHistoryPicker*` for the per-entry metadata. The walk (#378) stays the
-   default (B1).
+5. **The history panel's full option set and the `history_up` action**: the
+   in-panel input, initial query modes, tabs, columns, reverse, numbers, the
+   mode footer and action option sets, plus the `duration_ms` field (B8). The
+   `above` placement lands here as an option. Guards:
+   - grids for each option;
+   - a test that `history_search` and `history_up` with equal option sets
+     produce equal states and equal grids;
+   - `UiPty` for Up with `c` opening prefilled, Alt-3 picking, Ctrl-O switching
+     tabs, Tab editing, Enter running, and a resize with the cursor in the panel;
+   - `UiHistoryPicker*` for the per-entry metadata.
+
+   Up stays the walk (#378) unless bound to `history_up` (B1).
 6. **The overlay and autosuggest**: `lesh_emit_overlay` becomes
    `lesh_emit_panel` on the `overlay` float, and the autosuggester's candidate
    view becomes the `suggestions` float. Guard: the existing #270 tests
@@ -808,7 +854,8 @@ in C++, and the repaint stays allocation-free on lesh's side.
 The questions below were put to the owner. The answers:
 
 - **B1, B3 and B8 decided as recommended.**
-  - B1: the walk stays the default, and `history_up` is the opt-in panel.
+  - B1: the walk stays Up's default, and binding Up to the `history_up` action
+    is the opt-in.
   - B3: the popup opens above when the prompt is near the screen bottom (a
     scroll), otherwise below; the prompt never moves mid-screen.
   - B8: `duration_ms` is appended to `Record`, with no hostname and no host
@@ -821,6 +868,12 @@ The questions below were put to the owner. The answers:
   `NO_COLOR` and on 8-colour terminals. The default chrome stays as
   recommended: `border = "none"` and no scrollbar for the popup and the bands,
   and `rounded` for the overlay through its per-panel override.
+- **One history panel** (owner correction). There is no separate Ctrl-R
+  panel and no `history_up` panel. There is one `history` definition, opened by
+  the `history_search` and `history_up` actions, each with its own option set
+  (section 6).
+- **B9** is reframed: the heights are default option values per action, not
+  fixed sizes.
 - **Everything else is accepted as recommended**, unless the owner objects
   later: B2, B4-B7, B9, B10, B12-B14 and E1-E5.
 
@@ -831,8 +884,8 @@ The questions are kept below as the record of what was decided.
 ### The built-ins
 
 B1. **Up with text: panel or walk?** #378 just made Up a ranked walk; the atuin
-    target opens a panel. *Recommend:* ship `history_up` behind
-    `lesh.panels.history_up{ enabled = true }`, keep the walk as the default for
+    target opens a panel. *Recommend:* ship the `history_up` action, unbound
+    by default, keep the walk as the default for
     zsh/fish parity, and let the owner flip the default after living with it.
 B2. **Completion default: `menu = "below"` or `"popup"`.** *Recommend:*
     `below` stays the default until the popup has shipped and been lived with
@@ -862,14 +915,15 @@ B6. **Popup as-you-type details.** *Recommend:*
       inserts an unseen candidate;
     - Tab accepts or cycles, and Esc closes until the next word.
 B7. **Where the history query lives.** On the edit line (today's Ctrl-R) or in
-    the panel (atuin). *Recommend:* in the panel for `history_up`, on the edit
-    line for Ctrl-R until you say otherwise.
+    the panel (atuin). *Recommend:* an action option; `history_up` defaults to
+    in the panel, `history_search` to the edit line.
 B8. **History schema.** Approve appending `duration_ms` to `Record`. Hostname
     too? *Recommend:* duration yes. No hostname and no `host` filter: global,
     session and directory are what Ctrl-R cycles, and lesh has no multi-host
     sync for a host filter to mean anything.
-B9. **Default heights.** *Recommend:* Ctrl-R 10, `menu = "below"` half the
-    screen, popup 10, `history_up` 35 clamped to the screen.
+B9. **Default heights**, as default option values per action. *Recommend:*
+    `history_search` 10, `menu = "below"` half the screen, popup 10,
+    `history_up` 35, each clamped to the screen.
 B10. **`above` close.** When an `above` panel (not the popup reserve) closes,
      the edit line returns to the frame's origin or stays where it is.
      *Recommend:* use the popup's rule: keep the rows until the line ends, and
@@ -931,7 +985,7 @@ E5. **Built-ins rewritten on the Elm loop.** *Recommend:* only once an Elm
 - A panel with an in-panel input moves the terminal cursor off the edit line.
   Every frame computation already reads the cursor from the surface, but a
   `UiPty` resize case with the cursor in a panel is required before step 5
-  ships `history_up`.
+  ships the in-panel query.
 - The history store gains a field (B8), and the picker
   index gains per-entry metadata, both measured against `resident_bytes()`.
 - Rejected: an alt-screen mode (the owner: inline in scrollback), a
