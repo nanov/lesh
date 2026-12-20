@@ -151,6 +151,31 @@ public:
 	// #378 the host answers it from Ctrl-R's index (`history_picker::open_walk`),
 	// which ranks what `open_cursor` yields - so a user's provider is ranked
 	// exactly as the store is.
+
+	// WHAT A KEPT INDEX ASKS BETWEEN TWO WALKS (#378). The index is built from
+	// `open_cursor` once and then kept; before each walk it asks what changed.
+	//
+	// `layout` changes whenever the order changed in any way OTHER than this
+	// session recording commands on top of it - another session's commands, a
+	// vacuum, a reload, a removed entry - and then the index is rebuilt. ZERO
+	// means the source cannot say, which is the default: every walk rebuilds,
+	// so a vector or a user's provider (A-13) is never served a stale index.
+	// `own` is a position in this session's recording, for `own_since`.
+	struct revision {
+		std::uint64_t layout = 0;
+		std::uint64_t own = 0;
+	};
+	[[nodiscard]] virtual revision revision_now() const { return {}; }
+
+	// This session's commands recorded since `from` - an `own` this source
+	// answered under the same `layout` - oldest first, each as the cursor would
+	// yield it (`own` set). Answers the `own` that covers them. Asked only while
+	// `layout` is unchanged, so each one ranks above everything before it.
+	virtual std::uint64_t own_since(std::uint64_t from,
+	                                tl::function_ref<void(const history_cursor::item&)> fn) const {
+		(void)fn;
+		return from;
+	}
 };
 
 // A history that is a vector, which is what a test has and what F-17 wants.

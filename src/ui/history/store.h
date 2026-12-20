@@ -456,6 +456,15 @@ public:
 	// slices that run walks of their own.
 	[[nodiscard]] tl::unique<history_cursor> open_cursor() const override;
 
+	// A kept index's questions (#378). `layout` moves when a view's tiers
+	// change (a sibling's frames, a reload, a vacuum, a re-`open`) and when an
+	// ephemeral item leaves; recording a command - an adjacent duplicate's
+	// merge included, which only moves a text to the top - does not. `own` is
+	// a row index: rows below it that a view can see are in the current view.
+	[[nodiscard]] revision revision_now() const override;
+	std::uint64_t own_since(std::uint64_t from,
+	                        tl::function_ref<void(const history_cursor::item&)> fn) const override;
+
 	// --- What the session and #194 ask -------------------------------------
 
 	// Low 64 bits of this session's uuidv7 (ADR-0010 §Tier 1). It exists for the
@@ -657,6 +666,9 @@ private:
 	blob_tier* _blob = nullptr;
 	// The current snapshot. Its tiers are pinned for as long as it is current.
 	view _view;
+	// `revision_now`'s `layout` (#378): bumped wherever the order changes by
+	// more than a recording on top.
+	std::uint64_t _layout = 1;
 	// The walks and cursors open on this store, for the destructor's assertion.
 	mutable std::size_t _readers = 0;
 	// The dedup table a callback walk borrows, and whether one is borrowing it

@@ -437,6 +437,7 @@ std::optional<tl::string> store::data_directory(std::string_view lesh_histdir) {
 
 open_report store::open(std::string_view directory) {
 	open_report out;
+	++_layout;   // other files, another order (#378)
 
 	// A SECOND `open` REPLACES THE FIRST, descriptor and all - `$LESH_HISTDIR`
 	// re-targeting does exactly this (#262). A leaked fd per re-target is the
@@ -781,6 +782,8 @@ add_status store::add(std::string_view cmd, std::string_view cwd, bool pending) 
 	while (!_new_items.empty() && _rows[_new_items.back()].mode == persist_mode::ephemeral) {
 		_rows[_new_items.back()].dead = next;
 		_new_items.pop_back();
+		// A text leaving, which a kept index cannot see by reading what is new.
+		++_layout;
 		if (_first_unwritten > _new_items.size())
 			_first_unwritten = _new_items.size();
 	}
@@ -1152,6 +1155,9 @@ vacuum_result store::vacuum_now(std::span<const record> imported) {
 	}
 	_new_items.truncate(kept);
 	_first_unwritten = cursor;
+	// Rows moving into the archive tier: a rebuild for a kept index (#378),
+	// whatever the remap below does.
+	++_layout;
 
 	// THE REMAP. #195 owns the flag - its directory watch is the other thing
 	// that sets it - and here the reload happens in the same call, because a
@@ -1187,6 +1193,12 @@ void store::publish() {
 	fresh.logged = _logged;
 	fresh.logged_end = _logged != nullptr ? _logged->rows.size() : 0;
 	fresh.blob = _blob;
+	// A kept index (#378) cannot fold in another session's frames or a new
+	// mapping; it rebuilds when this moves. The old tiers are still pinned by
+	// `_view` here, so a new tier cannot have an old one's address.
+	if (fresh.logged != _view.logged || fresh.logged_end != _view.logged_end
+	    || fresh.blob != _view.blob)
+		++_layout;
 	pin(fresh.logged);
 	pin(fresh.blob);
 	release(_view.logged);
@@ -1398,6 +1410,30 @@ private:
 
 tl::unique<history_cursor> store::open_cursor() const {
 	return tl::make_unique<held_cursor>(*this, _view);
+}
+
+// The rows a view can see are below `own_end`; a pending row is always the
+// back and is in no view yet, so the position stops short of it and the next
+// question, after `resolve_pending`, reads it.
+history_source::revision store::revision_now() const {
+	std::size_t own = _view.own_end;
+	if (own > 0 && _rows[own - 1].pending)
+		--own;
+	return revision{_layout, own};
+}
+
+std::uint64_t store::own_since(std::uint64_t from,
+                               tl::function_ref<void(const history_cursor::item&)> fn) const {
+	const std::uint64_t generation = _view.generation;
+	const std::uint64_t end = revision_now().own;
+	for (std::uint64_t at = from; at < end; ++at) {
+		const own_row& one = _rows[at];
+		// A row merged into a newer one is dead; the newer one is further on.
+		if (one.born > generation || one.dead <= generation || one.archived <= generation)
+			continue;
+		fn(history_cursor::item{one.cmd, one.cwd, true});
+	}
+	return end < from ? from : end;
 }
 
 // ---------------------------------------------------------------------------
