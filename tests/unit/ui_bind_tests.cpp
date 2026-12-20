@@ -22,6 +22,7 @@
 #include "runtime/builtins.h"
 #include "runtime/executor.h"
 #include "runtime/shell_state.h"
+#include "runtime/zle.h"
 #include "ui/consoles.h"
 #include "leshtl/arena.h"
 
@@ -850,4 +851,268 @@ TEST(UiBindUnbind, ARefusedMinusRIsAUsageErrorAndAWrongNameIsNot) {
 	g_test_console = nullptr;
 	EXPECT_EQ(run_bind({"bind", "-r", "<C-a>"}).status, 1);
 	EXPECT_EQ(run_bind({"bind", "-r"}).status, 2);
+}
+
+// ===========================================================================
+// zsh's `bindkey` and `zle` (#369), and zle's widget names in `bind` (#298)
+// ===========================================================================
+
+namespace {
+
+std::string keys_of(std::string_view text) {
+	lesh::tl::small_string bytes;
+	lesh::runtime::zle::parse_keys(text, bytes);
+	return std::string{bytes.view()};
+}
+
+std::string rendered(std::string_view bytes) {
+	lesh::tl::small_string out;
+	lesh::runtime::zle::render_keys(bytes, out);
+	return std::string{out.view()};
+}
+
+std::string quoted(std::string_view text) {
+	lesh::tl::small_string out;
+	lesh::runtime::zle::quote(text, out);
+	return std::string{out.view()};
+}
+
+// The action `notation` is bound to in `map`, or "" - read off the keymap
+// itself, so a test sees what a keypress would find.
+std::string bound(editing_context& context, std::string_view map, std::string_view notation) {
+	lesh::tl::small_string encoded;
+	EXPECT_TRUE(parse_key_notation(notation, encoded)) << notation;
+	const keymap* found = context.keymaps().find(map);
+	if (found == nullptr)
+		return "<no keymap>";
+	const auto* action = found->action_for(encoded);
+	return action == nullptr ? std::string{} : std::string{action->view()};
+}
+
+// A context with the session's actions as well, as a running shell has.
+void add_session_actions(editing_context& context) {
+	for (const char* const action : lesh::ui::session_action_names)
+		(void)lesh_action_register(
+			&context.actions(), action,
+			[](lesh_editor*, const lesh_invocation*, void*) -> std::int32_t { return LESH_OK; },
+			nullptr);
+}
+
+} // namespace
+
+TEST(UiBindkeyKeys, ZshKeyStringsAreTheBytesZshReadsThemAs) {
+	EXPECT_EQ(keys_of("^R"), "\x12");
+	EXPECT_EQ(keys_of("^r"), "\x12");
+	EXPECT_EQ(keys_of("^["), "\x1b");
+	EXPECT_EQ(keys_of("^?"), "\x7f");
+	EXPECT_EQ(keys_of("^@"), std::string(1, '\0'));
+	EXPECT_EQ(keys_of("\\e[A"), "\x1b[A");
+	EXPECT_EQ(keys_of("\\E"), "\x1b");
+	EXPECT_EQ(keys_of("\\C-x\\C-e"), "\x18\x05");
+	EXPECT_EQ(keys_of("\\C-?"), "\x7f");
+	EXPECT_EQ(keys_of("\\M-a"), "\xe1");
+	EXPECT_EQ(keys_of("\\M-\\C-a"), "\x81");
+	EXPECT_EQ(keys_of("\\033[3~"), "\x1b[3~");
+	EXPECT_EQ(keys_of("\\x41\\101"), "AA");
+	EXPECT_EQ(keys_of("\\u00e9"), "\xc3\xa9");
+	EXPECT_EQ(keys_of("\\n\\t\\r"), "\n\t\r");
+	EXPECT_EQ(keys_of("\\q"), "q");
+	EXPECT_EQ(keys_of("\\C"), "C");
+	// A trailing `^` or `\` is itself, and nothing at all is nothing.
+	EXPECT_EQ(keys_of("a^"), "a^");
+	EXPECT_EQ(keys_of("a\\"), "a\\");
+	EXPECT_EQ(keys_of(""), "");
+}
+
+TEST(UiBindkeyKeys, TheListingWritesBytesAsZshDoes) {
+	EXPECT_EQ(rendered("\x12"), "^R");
+	EXPECT_EQ(rendered("\x1b[A"), "^[[A");
+	EXPECT_EQ(rendered("\x7f"), "^?");
+	EXPECT_EQ(rendered("\xe1"), "\\M-a");
+	EXPECT_EQ(rendered("\xc3\xa9"), "\\M-C\\M-)");
+	EXPECT_EQ(rendered("\\"), "\\\\");
+	EXPECT_EQ(rendered("^"), "\\^");
+	// zsh 5.9's quoting, measured: a backslash is doubled only where double
+	// quotes would read it.
+	EXPECT_EQ(quoted("^R"), "\"^R\"");
+	EXPECT_EQ(quoted("\\\\"), "\"\\\\\\\\\"");
+	EXPECT_EQ(quoted("\\^"), "\"\\^\"");
+	EXPECT_EQ(quoted("\\M-\\\\"), "\"\\M-\\\\\\\\\"");
+	EXPECT_EQ(quoted("a\"b$c`"), "\"a\\\"b\\$c\\`\"");
+	// And every byte round-trips through the two.
+	for (int c = 1; c < 256; ++c) {
+		const std::string one(1, static_cast<char>(c));
+		EXPECT_EQ(keys_of(rendered(one)), one) << c;
+	}
+}
+
+TEST(UiBindkeyWidgets, EveryMappedWidgetNamesAnActionLeshHas) {
+	state s;
+	editing_context& context = context_of(s);
+	add_session_actions(context);
+	using lesh::runtime::zle::family;
+	for (const family in : {family::line, family::isearch, family::menu}) {
+		const lesh::runtime::zle::widget_row* rows = nullptr;
+		const std::size_t count = lesh::runtime::zle::widget_rows(in, rows);
+		ASSERT_GT(count, 0u);
+		for (std::size_t i = 0; i < count; ++i) {
+			std::int32_t exists = 0;
+			const std::string action{rows[i].action};
+			ASSERT_EQ(lesh_action_exists(&context.actions(), action.c_str(), &exists), LESH_OK);
+			EXPECT_NE(exists, 0) << rows[i].widget << " -> " << rows[i].action;
+			// And each is a name zsh ships, or zsh-autosuggestions'.
+			EXPECT_EQ(lesh::runtime::zle::widget(rows[i].widget, in).what,
+			          lesh::runtime::zle::widget_answer::kind::mapped);
+			const std::string_view* known = nullptr;
+			const std::size_t known_count = lesh::runtime::zle::known_widgets(known);
+			EXPECT_TRUE(std::binary_search(known, known + known_count, rows[i].widget))
+				<< rows[i].widget;
+		}
+	}
+}
+
+TEST(UiBindkeyWidgets, ANameIsMappedUnmappedUnknownOrAnUnbind) {
+	using lesh::runtime::zle::family;
+	using kind = lesh::runtime::zle::widget_answer::kind;
+	const auto what = [](std::string_view name, family in = family::line) {
+		return lesh::runtime::zle::widget(name, in);
+	};
+	EXPECT_EQ(what("backward-kill-word").action, "delete_backward_word");
+	EXPECT_EQ(what(".backward-kill-word").action, "delete_backward_word");
+	EXPECT_EQ(what("history-incremental-search-backward").action, "history_search");
+	EXPECT_EQ(what("accept-line").action, "accept_line");
+	EXPECT_EQ(what("accept-line", family::isearch).action, "picker_accept_line");
+	EXPECT_EQ(what("accept-line", family::menu).action, "pager_accept");
+	EXPECT_EQ(what("kill-word").what, kind::unmapped);
+	EXPECT_EQ(what("up-line-or-beginning-search").what, kind::unmapped);
+	EXPECT_EQ(what("fzf-history-widget").what, kind::unknown);
+	EXPECT_EQ(what("undefined-key").what, kind::unbind);
+	// The listing's name for an action is the first row that maps to it.
+	EXPECT_EQ(lesh::runtime::zle::widget_for("history_search", family::line),
+	          "history-incremental-search-backward");
+	EXPECT_EQ(lesh::runtime::zle::widget_for("complete_word", family::line),
+	          "expand-or-complete");
+	EXPECT_EQ(lesh::runtime::zle::widget_for("dismiss_overlay", family::line), "");
+}
+
+TEST(UiBindkey, AZshWidgetBindsTheLeshActionAtBindTime) {
+	state s;
+	editing_context& context = context_of(s);
+	add_session_actions(context);
+	const console_guard guard{context};
+
+	EXPECT_EQ(run_bind({"bindkey", "^G", "backward-kill-word"}).status, 0);
+	EXPECT_EQ(bound(context, "emacs", "<C-g>"), "delete_backward_word");
+	// Both cursor-key spellings are the one decoded key.
+	EXPECT_EQ(run_bind({"bindkey", "^[[A", "up-history"}).status, 0);
+	EXPECT_EQ(bound(context, "emacs", "<Up>"), "previous_history");
+	EXPECT_EQ(run_bind({"bindkey", "\\eOB", "down-history"}).status, 0);
+	EXPECT_EQ(bound(context, "emacs", "<Down>"), "next_history");
+	// `\M-x` is Alt, a sequence is a sequence, `^?` is DEL.
+	EXPECT_EQ(run_bind({"bindkey", "\\M-x", "undo"}).status, 0);
+	EXPECT_EQ(bound(context, "emacs", "<A-x>"), "undo");
+	EXPECT_EQ(run_bind({"bindkey", "^X^U", "undo"}).status, 0);
+	EXPECT_EQ(bound(context, "emacs", "<C-x><C-u>"), "undo");
+	EXPECT_EQ(run_bind({"bindkey", "^?", "backward-kill-word"}).status, 0);
+	EXPECT_EQ(bound(context, "emacs", "<BS>"), "delete_backward_word");
+
+	// The keymaps by zsh's names, and `-a`.
+	EXPECT_EQ(run_bind({"bindkey", "-M", "viins", "^G", "accept-line"}).status, 0);
+	EXPECT_EQ(bound(context, "vi_insert", "<C-g>"), "accept_line");
+	EXPECT_EQ(run_bind({"bindkey", "-a", "H", "vi-beginning-of-line"}).status, 0);
+	EXPECT_EQ(bound(context, "vi_command", "H"), "beginning_of_line");
+	EXPECT_EQ(run_bind({"bindkey", "-M", "isearch", "^G", "send-break"}).status, 0);
+	EXPECT_EQ(bound(context, "picker", "<C-g>"), "picker_cancel");
+
+	// `undefined-key` and `-r` both unbind.
+	EXPECT_EQ(run_bind({"bindkey", "^G", "undefined-key"}).status, 0);
+	EXPECT_EQ(bound(context, "emacs", "<C-g>"), "");
+	EXPECT_EQ(run_bind({"bindkey", "-r", "^X^U"}).status, 0);
+	EXPECT_EQ(bound(context, "emacs", "<C-x><C-u>"), "");
+}
+
+TEST(UiBindkey, AWidgetLeshLacksIsRefusedAndTheKeyKeepsItsBinding) {
+	state s;
+	editing_context& context = context_of(s);
+	const console_guard guard{context};
+	const bind_run ran = run_bind({"bindkey", "^W", "kill-word"});
+	EXPECT_EQ(ran.status, 1);
+	EXPECT_NE(ran.output.find("kill-word: no lesh equivalent"), std::string::npos) << ran.output;
+	EXPECT_EQ(bound(context, "emacs", "<C-w>"), "delete_backward_word");
+
+	const bind_run keymap = run_bind({"bindkey", "-M", "command", "x", "undo"});
+	EXPECT_EQ(keymap.status, 1);
+	EXPECT_NE(keymap.output.find("no such keymap `command'"), std::string::npos);
+}
+
+TEST(UiBindkey, AnUnknownNameBindsAndZleMinusNDefinesItLater) {
+	state s;
+	editing_context& context = context_of(s);
+	leshper_binding_console console{context};
+	g_test_console = &console;
+
+	// Bound first, as zsh allows: a widget nothing defined yet.
+	EXPECT_EQ(run_bind({"bindkey", "^T", "my-widget"}).status, 0);
+	const std::string action = bound(context, "emacs", "<C-t>");
+	EXPECT_EQ(action, "widget_my_widget");
+	EXPECT_FALSE(console.widget_defined("my-widget"));
+	EXPECT_EQ(run_bind({"bindkey", "^T"}).output, "\"^T\" my-widget\n");
+
+	// `zle -N` defines it; the key already bound is the key that runs it.
+	EXPECT_EQ(run_bind({"zle", "-N", "my-widget", "my_function"}).status, 0);
+	EXPECT_TRUE(console.widget_defined("my-widget"));
+	EXPECT_EQ(bound(context, "emacs", "<C-t>"), action);
+	EXPECT_EQ(run_bind({"zle", "-l"}).output, "my-widget (my_function)\n");
+	EXPECT_EQ(run_bind({"zle", "-lL"}).output, "zle -N my-widget my_function\n");
+
+	// A defined widget binds by its name too, and lists by it.
+	EXPECT_EQ(run_bind({"bindkey", "^X^T", "my-widget"}).status, 0);
+	EXPECT_EQ(bound(context, "emacs", "<C-x><C-t>"), action);
+
+	// Outside a widget, `zle WIDGET` is zsh's error.
+	const bind_run outside = run_bind({"zle", "accept-line"});
+	EXPECT_EQ(outside.status, 1);
+	EXPECT_NE(outside.output.find("widgets can only be called when ZLE is active"),
+	          std::string::npos);
+	g_test_console = nullptr;
+}
+
+TEST(UiBindkey, ListsInZshsFormat) {
+	state s;
+	editing_context& context = context_of(s);
+	add_session_actions(context);
+	const console_guard guard{context};
+
+	EXPECT_EQ(run_bind({"bindkey", "^R"}).output, "\"^R\" history-incremental-search-backward\n");
+	EXPECT_EQ(run_bind({"bindkey", "-L", "^R"}).output,
+	          "bindkey \"^R\" history-incremental-search-backward\n");
+	EXPECT_EQ(run_bind({"bindkey", "^Q"}).output, "\"^Q\" undefined-key\n");
+	// An unbound printable types itself in a keymap that types.
+	EXPECT_EQ(run_bind({"bindkey", "x"}).output, "\"x\" self-insert\n");
+	EXPECT_EQ(run_bind({"bindkey", "-a", "x"}).output, "\"x\" vi-delete-char\n");
+	// vi's digits are one range, as in zsh's listing, and -a is printed.
+	const bind_run vicmd = run_bind({"bindkey", "-L", "-M", "vicmd"});
+	EXPECT_NE(vicmd.output.find("bindkey -R -a \"1\"-\"9\" digit-argument\n"), std::string::npos)
+		<< vicmd.output;
+	// A string lists as one.
+	EXPECT_EQ(run_bind({"bindkey", "-s", "^Xh", "echo hi\\n"}).status, 0);
+	EXPECT_EQ(run_bind({"bindkey", "-L", "^Xh"}).output, "bindkey -s \"^Xh\" \"echo hi^J\"\n");
+	// The keymaps, with `main` as the link it is.
+	const bind_run maps = run_bind({"bindkey", "-lL", "main", "isearch"});
+	EXPECT_EQ(maps.output, "bindkey -A emacs main\nbindkey -N isearch\n");
+}
+
+TEST(UiBind, AcceptsZleWidgetNamesAsAliasesOfItsActions) {
+	// #298: a zshrc's widget names carry over to `bind` too.
+	state s;
+	editing_context& context = context_of(s);
+	const console_guard guard{context};
+	EXPECT_EQ(run_bind({"bind", "<C-g>", "backward-kill-word"}).status, 0);
+	EXPECT_EQ(bound(context, "emacs", "<C-g>"), "delete_backward_word");
+	EXPECT_EQ(run_bind({"bind", "-m", "picker", "<C-t>", "send-break"}).status, 0);
+	EXPECT_EQ(bound(context, "picker", "<C-t>"), "picker_cancel");
+	const bind_run lacking = run_bind({"bind", "<C-g>", "transpose-chars"});
+	EXPECT_EQ(lacking.status, 1);
+	EXPECT_NE(lacking.output.find("transpose-chars: no lesh equivalent"), std::string::npos);
+	EXPECT_EQ(bound(context, "emacs", "<C-g>"), "delete_backward_word");
 }

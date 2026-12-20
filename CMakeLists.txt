@@ -302,6 +302,7 @@ add_library(lesh_runtime STATIC
 	src/runtime/abi.h
 	src/runtime/arithmetic.cpp
 	src/runtime/arithmetic.h
+	src/runtime/builtin_bindkey.cpp
 	src/runtime/builtin_print.cpp
 	src/runtime/builtin_printf.cpp
 	src/runtime/builtin_typeset.cpp
@@ -331,6 +332,8 @@ add_library(lesh_runtime STATIC
 	src/runtime/shell_state.cpp
 	src/runtime/signals.cpp
 	src/runtime/signals.h
+	src/runtime/zle.cpp
+	src/runtime/zle.h
 	src/runtime/shell_state.h)
 target_link_libraries(lesh_runtime PUBLIC lesh_syntax)
 

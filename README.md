@@ -43,6 +43,13 @@ as `lesh.opt.vi`, `lesh.opt.autosuggest` and so on. History lives in
 `$LESH_HISTDIR` (default `~/.local/share/lesh`), and `SAVEHIST` caps what is kept
 on disk; `HISTFILE` is not read.
 
+A `.zshrc`'s key bindings carry over: `bindkey` takes zsh's key strings
+(`^R`, `\e[A`, `\C-x`), keymap names (`main`, `viins`, `vicmd`, `isearch`) and
+widget names, and maps each widget to a lesh action when the binding is made.
+`bindkey -v` is `set -o vi`. `zle -N name func` makes a widget out of a shell
+function. A zsh widget lesh has no action for is refused with a message, and the
+key keeps its binding. `bind` accepts the same widget names.
+
 A key can also run a shell function mid-edit (`bind -x`). Inside it, `$BUFFER`,
 `$LBUFFER`, `$RBUFFER` and `$CURSOR` read and write the line, and `leshper
 accept-line` / `leshper reset-prompt` do what zsh's `zle accept-line` /

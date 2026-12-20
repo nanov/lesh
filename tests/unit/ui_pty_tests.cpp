@@ -5982,3 +5982,71 @@ TEST(UiPty, AScriptRunInPlaceSeesWhatAReExecedOneDid) {
 			<< in_place;
 	}
 }
+
+// ===========================================================================
+// zsh's `bindkey` and `zle -N`, from a startup file, on the real binary (#369)
+// ===========================================================================
+//
+// What a `.zshrc` does with them: bind a zsh widget name to a key, bind a
+// string, make a widget out of a shell function, switch to vi. Each key is
+// pressed and what it did is read off the screen. The keys avoid the ones the
+// line discipline claims (see the `bind -x` section above).
+
+namespace {
+
+constexpr std::string_view kBindkeyRc =
+	"PS1='lesh-test>'\n"
+	"bindkey -e\n"
+	"bindkey '^G' backward-kill-word\n"
+	"bindkey -s '^Xh' 'echo hel''lo-$((40 + 2))\\n'\n"
+	"wrap() { BUFFER=\"echo widget:$BUFFER\"; CURSOR=${#BUFFER}; }\n"
+	"zle -N wrap-line wrap\n"
+	"bindkey '^T' wrap-line\n";
+
+} // namespace
+
+TEST(UiPtyBindkey, ZshWidgetNamesStringsAndUserWidgetsBoundInTheRc) {
+	const scratch_home home{kBindkeyRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << "saw: " << shell.seen();
+
+	// `backward-kill-word` is lesh's `delete_backward_word`.
+	shell.type("echo kept gone");
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo kept gone"));
+	shell.type("\x07\r");
+	EXPECT_TRUE(shell.wait_for("kept\r\n")) << "saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+
+	// `bindkey -s`: the string is typed, its `\n` included.
+	shell.type("\x18h");
+	EXPECT_TRUE(shell.wait_for("hello-42\r\n")) << "saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3));
+
+	// `zle -N`: the function sees the line in `$BUFFER` and rewrites it.
+	shell.type("seen");
+	ASSERT_TRUE(shell.wait_for_uncoloured("seen"));
+	shell.type("\x14");
+	EXPECT_TRUE(shell.wait_for_uncoloured("echo widget:seen")) << "saw: " << shell.seen();
+	shell.type("\r");
+	EXPECT_TRUE(shell.wait_for("widget:seen\r\n")) << "saw: " << shell.seen();
+}
+
+TEST(UiPtyBindkey, BindkeyMinusVIsViModeAndTheListingSaysSo) {
+	const scratch_home home{"PS1='lesh-test>'\nbindkey -v\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << "saw: " << shell.seen();
+
+	// Esc, `b` back a word, `D` deletes to the end: vi's command mode.
+	shell.type("echo one two");
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo one two"));
+	shell.type("\x1b");
+	std::this_thread::sleep_for(std::chrono::milliseconds{100});
+	shell.type("bD\r");
+	EXPECT_TRUE(shell.wait_for("one\r\n")) << "saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+
+	shell.type("bindkey -lL main\r");
+	EXPECT_TRUE(shell.wait_for("bindkey -A viins main\r\n")) << "saw: " << shell.seen();
+}

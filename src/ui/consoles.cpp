@@ -1,8 +1,11 @@
 #include "ui/consoles.h"
 
 #include "leshper/abi.h"
+#include "leshper/decode.h"
+#include "leshper/event.h"
 #include "leshper/keymap.h"
 #include "leshper/registry.h"
+#include "leshper/state.h"
 #include "substrate/grapheme.h"
 #include "leshtl/decimal.h"
 #include "leshtl/small_string.h"
@@ -10,6 +13,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <system_error>
@@ -43,8 +47,9 @@ namespace {
 // into snake_case, the only spelling `lesh_action_register` takes. Folding is
 // lossy (`a-b` and `a_b` meet), which is why the caller checks for a collision
 // and why `function_of` answers from a table rather than by unfolding.
-void action_name_for(std::string_view function, tl::small_string& into) {
-	into.assign("function_");
+void action_name_for(std::string_view function, tl::small_string& into,
+                     std::string_view prefix = "function_") {
+	into.assign(prefix);
 	for (const char c : function) {
 		if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')
 			into.push_back(c);
@@ -55,29 +60,104 @@ void action_name_for(std::string_view function, tl::small_string& into) {
 	}
 }
 
+std::int32_t nothing(lesh_editor*, const lesh_invocation*, void*) { return LESH_OK; }
+
+// A zsh key sequence's bytes, made ready for the decoder (#369). zsh's `\M-x`
+// sets a byte's high bit, which no terminal lesh reads sends: lesh reads
+// UTF-8, and a high byte that starts no valid UTF-8 sequence would decode to
+// nothing. Such a byte is read as the META it was written as - ESC and the
+// byte without its high bit, which is Alt, the way every terminal sends Meta
+// today. Valid UTF-8 (`\M-C\M-)` is `é`, the way zsh's listing writes it) is
+// left alone.
+void meta_as_escape(std::string_view bytes, tl::small_string& out) {
+	for (std::size_t i = 0; i < bytes.size();) {
+		const auto b = static_cast<unsigned char>(bytes[i]);
+		std::size_t length = 0;
+		if (b < 0x80)
+			length = 1;
+		else if (b >= 0xC2 && b <= 0xDF)
+			length = 2;
+		else if (b >= 0xE0 && b <= 0xEF)
+			length = 3;
+		else if (b >= 0xF0 && b <= 0xF4)
+			length = 4;
+		bool valid = length != 0 && i + length <= bytes.size();
+		for (std::size_t k = 1; valid && k < length; ++k)
+			valid = (static_cast<unsigned char>(bytes[i + k]) & 0xC0) == 0x80;
+		if (valid) {
+			out.append(bytes.substr(i, length));
+			i += length;
+		} else {
+			out.push_back('\x1b');
+			out.push_back(static_cast<char>(b & 0x7F));
+			++i;
+		}
+	}
+}
+
+// Bytes a terminal sends, as the editor's decoder reads them, into the keymap's
+// encoding. False when they are not keys: nothing, or a paste.
+[[nodiscard]] bool decode_bytes(std::string_view bytes, tl::small_string& encoded) {
+	tl::small_string ready;
+	meta_as_escape(bytes, ready);
+	leshper::input_decoder decoder;
+	const leshper::input_instant now{};
+	bool keys_only = true;
+	std::size_t keys = 0;
+	const auto sink = [&](leshper::event&& one) {
+		if (const auto* key = std::get_if<leshper::key_event>(&one)) {
+			leshper::encode_key(*key, encoded);
+			++keys;
+		} else {
+			keys_only = false;
+		}
+	};
+	decoder.feed_to(ready, now, sink);
+	// Nothing more is coming: a held ESC is the Escape key.
+	decoder.expire_to(now + std::chrono::hours{1}, sink);
+	return keys_only && keys != 0;
+}
+
 } // namespace
 
+leshper_binding_console::leshper_binding_console(leshper::editing_context& context) noexcept
+	: _context(&context) {}
+
+leshper_binding_console::leshper_binding_console() noexcept : _context(nullptr) {}
+
+leshper_binding_console::~leshper_binding_console() = default;
+
+leshper::editing_context& leshper_binding_console::context() const {
+	if (_context == nullptr) {
+		_own = tl::make_unique<leshper::state>();
+		_context = &leshper::context_of(*_own);
+		for (const char* const action : session_action_names)
+			(void)lesh_action_register(&_context->actions(), action, &nothing, nullptr);
+	}
+	return *_context;
+}
+
 void leshper_binding_console::keymap_names(tl::vector<tl::small_string>& into) const {
-	_context->keymaps().names(into);
+	context().keymaps().names(into);
 }
 
 void leshper_binding_console::action_names(tl::vector<tl::small_string>& into) const {
 	// The registry's map is already ordered by name.
 	into.clear();
-	into.reserve(_context->actions().actions.size());
-	for (const auto& one : _context->actions().actions)
+	into.reserve(context().actions().actions.size());
+	for (const auto& one : context().actions().actions)
 		into.emplace_back(one.first);
 }
 
 runtime::binding_console::outcome
 leshper_binding_console::create_keymap(std::string_view name, std::string_view from) {
-	return _context->keymaps().create(name, from) != nullptr ? outcome::ok
+	return context().keymaps().create(name, from) != nullptr ? outcome::ok
 	                                                         : outcome::no_such_keymap;
 }
 
 runtime::binding_console::outcome leshper_binding_console::bind_key(
 	std::string_view name, std::string_view notation, std::string_view action) {
-	leshper::keymap* map = keymap_named(*_context, name);
+	leshper::keymap* map = keymap_named(context(), name);
 	if (map == nullptr)
 		return outcome::no_such_keymap;
 	tl::small_string encoded;
@@ -85,7 +165,7 @@ runtime::binding_console::outcome leshper_binding_console::bind_key(
 		return outcome::bad_notation;
 	// Bound to something that exists, or the binding is a typo that only shows
 	// up as a dead key months later.
-	if (!action.empty() && !action_exists(*_context, action))
+	if (!action.empty() && !action_exists(context(), action))
 		return outcome::no_such_action;
 	map->bind(encoded, action);
 	return outcome::ok;
@@ -93,7 +173,7 @@ runtime::binding_console::outcome leshper_binding_console::bind_key(
 
 runtime::binding_console::outcome leshper_binding_console::lookup_key(
 	std::string_view name, std::string_view notation, tl::small_string& action_out) const {
-	const leshper::keymap* map = keymap_named(*_context, name);
+	const leshper::keymap* map = keymap_named(context(), name);
 	if (map == nullptr)
 		return outcome::no_such_keymap;
 	tl::small_string encoded;
@@ -106,7 +186,7 @@ runtime::binding_console::outcome leshper_binding_console::lookup_key(
 
 runtime::binding_console::outcome leshper_binding_console::list_bindings(
 	std::string_view name, tl::vector<std::pair<tl::small_string, tl::small_string>>& into) const {
-	const leshper::keymap* map = keymap_named(*_context, name);
+	const leshper::keymap* map = keymap_named(context(), name);
 	if (map == nullptr)
 		return outcome::no_such_keymap;
 	into.clear();
@@ -119,7 +199,7 @@ runtime::binding_console::outcome leshper_binding_console::bind_function(
 	std::string_view name, std::string_view notation, std::string_view function) {
 	// The keymap and the notation are checked BEFORE anything is registered, so
 	// a refused `bind -x` leaves no action behind.
-	leshper::keymap* map = keymap_named(*_context, name);
+	leshper::keymap* map = keymap_named(context(), name);
 	if (map == nullptr)
 		return outcome::no_such_keymap;
 	tl::small_string encoded;
@@ -163,7 +243,7 @@ leshper_binding_console::record_for_function(std::string_view function) {
 	tl::small_string action;
 	action_name_for(function, action);
 	const std::size_t stem = action.size();
-	for (unsigned suffix = 2; action_exists(*_context, action); ++suffix) {
+	for (unsigned suffix = 2; action_exists(context(), action); ++suffix) {
 		action.resize(stem);
 		action += '_';
 		action.append(tl::decimal{suffix});
@@ -171,7 +251,7 @@ leshper_binding_console::record_for_function(std::string_view function) {
 
 	bound_function& added =
 		*_functions.emplace_back(tl::make_unique<bound_function>(bound_function{function, action}));
-	if (lesh_action_register(&_context->actions(), added.action.c_str(),
+	if (lesh_action_register(&context().actions(), added.action.c_str(),
 	                         &leshper_binding_console::run_bound, &added)
 	    != LESH_OK) {
 		_functions.pop_back();
@@ -188,6 +268,197 @@ std::int32_t leshper_binding_console::run_bound(lesh_editor* editor, const lesh_
 	// effect, after the commit, and the loop performs it (#186).
 	return lesh_run_shell_function(editor,
 	                               static_cast<const bound_function*>(record)->function.c_str());
+}
+
+// ---------------------------------------------------------------------------
+// `bindkey` and `zle` (#369)
+// ---------------------------------------------------------------------------
+
+bool leshper_binding_console::has_keymap(std::string_view keymap) const {
+	return context().keymaps().find(keymap) != nullptr;
+}
+
+runtime::binding_console::outcome leshper_binding_console::bind_bytes(
+	std::string_view name, std::string_view bytes, std::string_view action) {
+	leshper::keymap* map = keymap_named(context(), name);
+	if (map == nullptr)
+		return outcome::no_such_keymap;
+	tl::small_string encoded;
+	if (!decode_bytes(bytes, encoded))
+		return outcome::bad_notation;
+	if (!action.empty() && !action_exists(context(), action))
+		return outcome::no_such_action;
+	map->bind(encoded, action);
+	return outcome::ok;
+}
+
+runtime::binding_console::outcome leshper_binding_console::lookup_bytes(
+	std::string_view name, std::string_view bytes, tl::small_string& action_out) const {
+	const leshper::keymap* map = keymap_named(context(), name);
+	if (map == nullptr)
+		return outcome::no_such_keymap;
+	tl::small_string encoded;
+	if (!decode_bytes(bytes, encoded))
+		return outcome::bad_notation;
+	action_out.clear();
+	if (const auto* bound = map->action_for(encoded)) {
+		action_out.assign(bound->view());
+		return outcome::ok;
+	}
+	// One key nothing binds: what this keymap alone does with it.
+	std::size_t at = 0;
+	leshper::key_event key;
+	if (encoded.size() != leshper::encoded_key_size || !leshper::decode_key(encoded, at, key))
+		return outcome::ok;
+	if (!map->default_action.empty())
+		action_out.assign(map->default_action.view());
+	else if (!map->opaque && leshper::is_self_inserting(key))
+		action_out.assign("self_insert");
+	return outcome::ok;
+}
+
+runtime::binding_console::outcome leshper_binding_console::list_bytes(
+	std::string_view name,
+	tl::vector<std::pair<tl::small_string, tl::small_string>>& into) const {
+	const leshper::keymap* map = keymap_named(context(), name);
+	if (map == nullptr)
+		return outcome::no_such_keymap;
+	into.clear();
+	for (const leshper::keymap::entry& one : map->entries()) {
+		tl::small_string bytes;
+		bool spelled = true;
+		std::size_t at = 0;
+		while (spelled && at < one.keys.size()) {
+			leshper::key_event key;
+			// A key class, or a chord only the kitty protocol reports, has no
+			// bytes of its own; zsh could not have bound it.
+			spelled = leshper::decode_key(one.keys, at, key)
+			          && leshper::legacy_spelling(key) == key
+			          && leshper::append_legacy_bytes(key, bytes);
+		}
+		if (spelled && !bytes.empty())
+			into.emplace_back(std::move(bytes), one.action);
+	}
+	std::stable_sort(into.begin(), into.end(), [](const auto& a, const auto& b) {
+		return a.first.view() < b.first.view();
+	});
+	into.erase(std::unique(into.begin(), into.end(),
+	                       [](const auto& a, const auto& b) { return a.first == b.first; }),
+	           into.end());
+	return outcome::ok;
+}
+
+void leshper_binding_console::fresh_action(std::string_view prefix, std::string_view stem,
+                                           tl::small_string& into) {
+	action_name_for(stem, into, prefix);
+	const std::size_t base = into.size();
+	for (unsigned suffix = 2; action_exists(context(), into); ++suffix) {
+		into.resize(base);
+		into += '_';
+		into.append(tl::decimal{suffix});
+	}
+}
+
+bool leshper_binding_console::widget_action(std::string_view name,
+                                            tl::small_string& action_out) {
+	for (const auto& one : _widgets)
+		if (one->name == name) {
+			action_out = one->action;
+			return true;
+		}
+	tl::small_string action;
+	fresh_action("widget_", name, action);
+	user_widget& added = *_widgets.emplace_back(
+		tl::make_unique<user_widget>(user_widget{tl::small_string{name}, {}, action}));
+	if (lesh_action_register(&context().actions(), added.action.c_str(),
+	                         &leshper_binding_console::run_widget, &added)
+	    != LESH_OK) {
+		_widgets.pop_back();
+		return false;
+	}
+	action_out = added.action;
+	return true;
+}
+
+bool leshper_binding_console::define_widget(std::string_view name, std::string_view function) {
+	tl::small_string action;
+	if (!widget_action(name, action))
+		return false;
+	for (const auto& one : _widgets)
+		if (one->name == name)
+			one->function.assign(function);
+	return true;
+}
+
+bool leshper_binding_console::widget_defined(std::string_view name) const {
+	for (const auto& one : _widgets)
+		if (one->name == name)
+			return !one->function.empty();
+	return false;
+}
+
+void leshper_binding_console::widgets(
+	tl::vector<std::pair<tl::small_string, tl::small_string>>& into) const {
+	into.clear();
+	for (const auto& one : _widgets)
+		if (!one->function.empty())
+			into.emplace_back(one->name, one->function);
+	std::sort(into.begin(), into.end(),
+	          [](const auto& a, const auto& b) { return a.first.view() < b.first.view(); });
+}
+
+bool leshper_binding_console::macro_action(std::string_view bytes,
+                                           tl::small_string& action_out) {
+	for (const auto& one : _macros)
+		if (one->bytes == bytes) {
+			action_out = one->action;
+			return true;
+		}
+	tl::small_string action;
+	fresh_action("string_", "macro", action);
+	macro& added =
+		*_macros.emplace_back(tl::make_unique<macro>(macro{tl::small_string{bytes}, action}));
+	if (lesh_action_register(&context().actions(), added.action.c_str(),
+	                         &leshper_binding_console::run_macro, &added)
+	    != LESH_OK) {
+		_macros.pop_back();
+		return false;
+	}
+	action_out = added.action;
+	return true;
+}
+
+runtime::binding_console::maker leshper_binding_console::made_by(
+	std::string_view action, tl::small_string& text_out) const {
+	for (const auto& one : _widgets)
+		if (one->action == action) {
+			text_out = one->name;
+			return maker::widget;
+		}
+	for (const auto& one : _macros)
+		if (one->action == action) {
+			text_out = one->bytes;
+			return maker::macro;
+		}
+	return maker::none;
+}
+
+std::int32_t leshper_binding_console::run_widget(lesh_editor* editor, const lesh_invocation*,
+                                                 void* record) {
+	// `bind -x`'s door: the function runs after the commit, with the terminal,
+	// and what it leaves in `$BUFFER` and friends lands as one edit. A widget
+	// nothing defined yet is a key that does nothing - zsh's beeps.
+	const auto& widget = *static_cast<const user_widget*>(record);
+	if (widget.function.empty())
+		return LESH_OK;
+	return lesh_run_shell_function(editor, widget.function.c_str());
+}
+
+std::int32_t leshper_binding_console::run_macro(lesh_editor* editor, const lesh_invocation*,
+                                                void* record) {
+	// Through the keymap, as typed: zsh's `bindkey -s`.
+	const auto& text = static_cast<const macro*>(record)->bytes;
+	return lesh_push_input(editor, text.data(), text.size());
 }
 
 // ---------------------------------------------------------------------------

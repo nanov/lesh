@@ -7,6 +7,7 @@
 #include "runtime/option_word.h"
 #include "runtime/output_sink.h"
 #include "runtime/pattern.h"
+#include "runtime/zle.h"
 #include "substrate/args.h"
 #include "substrate/char_utils.h"
 #include "substrate/numeric.h"
@@ -2974,7 +2975,19 @@ builtin_result builtin_bind(shell_state& state, char** argv) {
 		report("bind: too many operands");
 		return {2};
 	}
-	const std::string_view action{argv[at + 1]};
+	// A zle widget name is an alias of the lesh action it is (#298), read
+	// through `bindkey`'s table, so a zshrc's widget names carry over.
+	std::string_view action{argv[at + 1]};
+	const zle::widget_answer widget =
+		zle::widget(action, zle::family_of(keymap.empty() ? std::string_view{"emacs"} : keymap));
+	if (widget.what == zle::widget_answer::kind::mapped
+	    || widget.what == zle::widget_answer::kind::unbind)
+		action = widget.action;
+	else if (widget.what == zle::widget_answer::kind::unmapped) {
+		report("bind: %.*s: no lesh equivalent for this zsh widget",
+		       static_cast<int>(action.size()), action.data());
+		return {1};
+	}
 	const binding_console::outcome what = console->bind_key(keymap, keys, action);
 	if (what == binding_console::outcome::no_such_keymap)
 		return {report_bind_outcome(what, keymap)};
@@ -3590,7 +3603,7 @@ constexpr entry kBuiltins[] = {
 	{"return", builtin_return}, {"shift", builtin_shift},
 	{"alias", builtin_alias}, {"unalias", builtin_unalias, kUnalias.view()},
 	{"bind", builtin_bind, kBind.view()}, {"prompt", builtin_prompt, kPrompt.view()},
-	{"leshper", builtin_leshper},
+	{"leshper", builtin_leshper}, {"bindkey", builtin_bindkey}, {"zle", builtin_zle},
 	{"read", builtin_read, kRead.view()}, {"times", builtin_times},
 	{"trap", builtin_trap, kTrap.view()}, {"kill", builtin_kill, kKill.view()},
 	{"getopts", builtin_getopts},

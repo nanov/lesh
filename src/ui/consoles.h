@@ -25,9 +25,17 @@
 
 namespace lesh::leshper {
 class editing_context;
+struct state;
 }
 
 namespace lesh::ui {
+
+// The actions `session::register_line_actions` adds to the editor's own. A
+// console or a check with no session registers them as no-ops, so a binding to
+// `accept_line` binds a real action there too.
+inline constexpr const char* session_action_names[] = {
+	"accept_line", "cancel_line", "end_of_file", "prompt_tick", "directory_picker",
+};
 
 // `bind`, from the other side of the link boundary.
 //
@@ -39,10 +47,16 @@ namespace lesh::ui {
 // `function_atuin_search`) because action names are snake_case and function
 // names need not be; `function_of` maps it back, which is how `bind` lists the
 // binding as `-x KEYS FUNCTION`.
+//
+// WITH NO CONTEXT (#369) it keeps keymaps of its own, made on first use: the
+// console a non-interactive shell has, so `bindkey` and `zle -N` work on
+// keymaps in a script as zsh's do with zle off. A script that never binds a key
+// pays for nothing.
 class leshper_binding_console final : public runtime::binding_console {
 public:
-	explicit leshper_binding_console(leshper::editing_context& context) noexcept
-		: _context(&context) {}
+	explicit leshper_binding_console(leshper::editing_context& context) noexcept;
+	leshper_binding_console() noexcept;
+	~leshper_binding_console() override;
 
 	void keymap_names(tl::vector<tl::small_string>& into) const override;
 	void action_names(tl::vector<tl::small_string>& into) const override;
@@ -59,6 +73,23 @@ public:
 	[[nodiscard]] bool function_of(std::string_view action,
 	                               tl::small_string& function_out) const override;
 
+	[[nodiscard]] bool has_keymap(std::string_view keymap) const override;
+	outcome bind_bytes(std::string_view keymap, std::string_view bytes,
+	                   std::string_view action) override;
+	outcome lookup_bytes(std::string_view keymap, std::string_view bytes,
+	                     tl::small_string& action_out) const override;
+	outcome list_bytes(
+		std::string_view keymap,
+		tl::vector<std::pair<tl::small_string, tl::small_string>>& into) const override;
+	bool define_widget(std::string_view name, std::string_view function) override;
+	bool widget_action(std::string_view name, tl::small_string& action_out) override;
+	[[nodiscard]] bool widget_defined(std::string_view name) const override;
+	void widgets(
+		tl::vector<std::pair<tl::small_string, tl::small_string>>& into) const override;
+	bool macro_action(std::string_view bytes, tl::small_string& action_out) override;
+	[[nodiscard]] maker made_by(std::string_view action,
+	                            tl::small_string& text_out) const override;
+
 private:
 	// One per function ever bound, and the action's userdata: each its own block
 	// so the address the registry holds never moves.
@@ -74,8 +105,36 @@ private:
 	static std::int32_t run_bound(lesh_editor* editor, const lesh_invocation* how,
 	                              void* record);
 
-	leshper::editing_context* _context;
+	// A zsh widget `zle -N` made, or a name `bindkey` bound before it did
+	// (#369). Undefined - `function` empty - it does nothing when pressed.
+	struct user_widget {
+		tl::small_string name;
+		tl::small_string function;
+		tl::small_string action;
+	};
+	// A `bindkey -s` string.
+	struct macro {
+		tl::small_string bytes;
+		tl::small_string action;
+	};
+
+	// An action name no other action has: `stem` folded to snake_case, and a
+	// suffix when that is taken.
+	void fresh_action(std::string_view prefix, std::string_view stem, tl::small_string& into);
+	static std::int32_t run_widget(lesh_editor* editor, const lesh_invocation* how,
+	                               void* record);
+	static std::int32_t run_macro(lesh_editor* editor, const lesh_invocation* how,
+	                              void* record);
+
+	// The context, made here on first use when the console was given none.
+	leshper::editing_context& context() const;
+
+	mutable leshper::editing_context* _context;
+	// What a context-less console edits; null until first use.
+	mutable tl::unique<leshper::state> _own;
 	tl::vector<tl::unique<bound_function>> _functions;
+	tl::vector<tl::unique<user_widget>> _widgets;
+	tl::vector<tl::unique<macro>> _macros;
 };
 
 // The line being edited, as `$BUFFER`, `$LBUFFER`, `$RBUFFER` and `$CURSOR`
