@@ -1178,3 +1178,96 @@ TEST(LeshperPagerFileColors, NoPaletteMeansTheMenuEveryCallerThatPredatesItDrew)
 	for (std::uint16_t column = 7; column < 12; ++column)
 		EXPECT_EQ(painted.at(0, column).pen, style{}) << "column " << column;
 }
+
+// ---------------------------------------------------------------------------
+// #371: group headers, a menu open on nothing, and a case-folded agreement.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr std::uint32_t grouped_kind(std::uint32_t kind, std::uint32_t group) {
+	return kind | (group << LESH_PAGER_GROUP_SHIFT);
+}
+
+} // namespace
+
+TEST(LeshperPagerGroups, EachRunOfAGroupStartsUnderItsHeader) {
+	cluster_pool pool;
+	state s = sized_state(40, 20);
+	feed what;
+	what.candidates = {{"bin", grouped_kind(LESH_PAGER_DIRECTORY, LESH_PAGER_GROUP_DIRECTORIES)},
+	                   {"src", grouped_kind(LESH_PAGER_DIRECTORY, LESH_PAGER_GROUP_DIRECTORIES)},
+	                   {"a.c", grouped_kind(LESH_PAGER_FILE, LESH_PAGER_GROUP_FILES)},
+	                   {"b.c", grouped_kind(LESH_PAGER_FILE, LESH_PAGER_GROUP_FILES)},
+	                   {"c.c", grouped_kind(LESH_PAGER_FILE, LESH_PAGER_GROUP_FILES)}};
+	ASSERT_EQ(fill(s, what), LESH_PAGER_OPENED);
+	EXPECT_EQ(s.pager.candidates[0].group, LESH_PAGER_GROUP_DIRECTORIES);
+	EXPECT_EQ(s.pager.candidates[0].kind, pager_kind::directory) << "the kind is the low byte";
+
+	const pager_grid grid = grid_of(s);
+	// The column is as wide as the widest header, `directories`: eleven, so
+	// three columns of thirteen fit in forty.
+	EXPECT_EQ(grid.entry_width, 11u);
+	EXPECT_EQ(grid.columns, 3u);
+	EXPECT_EQ(grid.rows, 4u) << "a header and one row per group";
+	const surface painted = render_pager(pool, s.pager, grid);
+	const std::vector<std::string> rows = rows_of(pool, painted);
+	ASSERT_EQ(rows.size(), 4u);
+	EXPECT_EQ(rows[0], padded("directories", painted));
+	EXPECT_EQ(rows[1], padded("bin/         src/", painted));
+	EXPECT_EQ(rows[2], padded("files", painted));
+	EXPECT_EQ(rows[3], padded("a.c          b.c          c.c", painted));
+	EXPECT_EQ(painted.at(0, 0).pen, pager_pens{}.header);
+	EXPECT_EQ(painted.at(1, 0).pen, pager_pens{}.selected) << "the selection is `bin`";
+}
+
+TEST(LeshperPagerGroups, TheSelectionsRowCountsTheHeadersAboveIt) {
+	state s = sized_state(20, 8);   // a budget of four rows
+	feed what;
+	for (const char* name : {"d1", "d2", "d3"})
+		what.candidates.push_back(
+			{name, grouped_kind(LESH_PAGER_DIRECTORY, LESH_PAGER_GROUP_DIRECTORIES)});
+	for (const char* name : {"f1", "f2", "f3"})
+		what.candidates.push_back({name, grouped_kind(LESH_PAGER_FILE, LESH_PAGER_GROUP_FILES)});
+	ASSERT_EQ(fill(s, what), LESH_PAGER_OPENED);
+	s.pager.selected = 5;   // `f3`
+	const pager_grid grid = grid_of(s);
+	ASSERT_EQ(grid.columns, 1u) << "a header is as wide as `directories`, so one column fits";
+	EXPECT_EQ(grid.rows, 8u);
+	EXPECT_EQ(grid.first_row, 4u) << "rows 4-7 are `files`, f1, f2, f3";
+}
+
+TEST(LeshperPagerGroups, AKindWithAGroupBeyondTheLastIsRefused) {
+	state s = sized_state();
+	feed what;
+	what.candidates = {{"x", grouped_kind(LESH_PAGER_FILE, LESH_PAGER_GROUP_FILES + 1)}};
+	EXPECT_NE(fill(s, what), LESH_PAGER_OPENED);
+	EXPECT_TRUE(s.pager.candidates.empty());
+}
+
+TEST(LeshperPagerUnselected, AMenuOpenOnNothingHighlightsNothingAndSelectsNothing) {
+	cluster_pool pool;
+	state s = sized_state(40, 10);
+	feed what = words({"one", "two"});
+	ASSERT_EQ(fill(s, what), LESH_PAGER_OPENED);
+	s.pager.unselected = true;
+	EXPECT_EQ(pager_selected(s.pager), nullptr);
+	const surface painted = picture(pool, s);
+	for (std::uint16_t column = 0; column < painted.columns(); ++column)
+		EXPECT_NE(painted.at(0, column).pen, pager_pens{}.selected) << "column " << column;
+}
+
+TEST(LeshperPagerCommonPrefix, AFoldedAgreementRewritesTheCaseOnlyWhenAskedTo) {
+	pager_state pager;
+	pager.candidates = {{"Documents", pager_kind::directory}, {"Downloads", pager_kind::directory}};
+	// Sensitive: `Do` does not extend `do`, so the list opens.
+	EXPECT_EQ(decide_pager(pager, "do").what, pager_decision::kind::open);
+	// Folded: `Do` is what they agree on, in their case.
+	const pager_decision folded = decide_pager(pager, "do", true);
+	EXPECT_EQ(folded.what, pager_decision::kind::insert);
+	EXPECT_EQ(folded.text, "Do");
+	// And typed exactly, folding has nothing to fix.
+	EXPECT_EQ(decide_pager(pager, "Do", true).what, pager_decision::kind::open);
+	pager.candidates = {{"Documents", pager_kind::directory}, {"Docker", pager_kind::directory}};
+	EXPECT_EQ(decide_pager(pager, "do", true).text, "Doc");
+}

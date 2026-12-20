@@ -121,7 +121,35 @@ struct completion_result {
 struct completion_query {
 	std::string_view buffer;
 	std::size_t cursor = 0;
+	// The settings (#371), borrowed from the registry for this one call; null
+	// is the defaults.
+	const leshper::completion_settings* settings = nullptr;
 };
+
+// ---------------------------------------------------------------------------
+// Matching (#371)
+// ---------------------------------------------------------------------------
+
+// Which test a name is put to. A Tab asks `prefix` first and, with `fuzzy` on,
+// the other two only while every earlier one found nothing.
+enum class match_stage : std::uint8_t {
+	prefix,       // the name starts with what was typed
+	substring,    // it contains it
+	subsequence,  // it contains its bytes in order (`gco` finds `git-checkout`)
+};
+
+// One name test, by value: a view of the typed text and two flags.
+struct name_matcher {
+	std::string_view typed;
+	bool fold_case = false;  // ASCII letters compare without case
+	match_stage stage = match_stage::prefix;
+
+	[[nodiscard]] bool operator()(std::string_view name) const noexcept;
+};
+
+// Whether `typed` matches without case under `mode`: always, never, or (smart)
+// while it holds no uppercase ASCII letter.
+[[nodiscard]] bool folds_case(leshper::complete_case mode, std::string_view typed) noexcept;
 
 // ---------------------------------------------------------------------------
 // The two doors the completer reaches through (A-5, both)
@@ -214,18 +242,25 @@ public:
 	void complete(const completion_query& query, completion_result& into) const override;
 
 private:
-	// One domain, one call into the shell's tables, filtered by prefix.
+	// What one pass over the sources asks: the name test, and whether the
+	// candidates carry their group.
+	struct gather_pass {
+		name_matcher match;
+		bool groups = false;
+	};
+
+	// One domain, one call into the shell's tables, filtered by `pass`.
 	// `scratch` is the caller's, reused across the domains of one Tab.
-	void gather_names(name_domain which, leshper::pager_kind kind, std::string_view typed,
+	void gather_names(name_domain which, leshper::pager_kind kind, const gather_pass& pass,
 	                  tl::vector<candidate>& out, tl::vector<tl::small_string>& scratch) const;
 	// The three tables plus the `$PATH` walk.
-	void gather_commands(std::string_view typed, tl::vector<candidate>& out,
+	void gather_commands(const gather_pass& pass, tl::vector<candidate>& out,
 	                     tl::vector<tl::small_string>& scratch) const;
-	void gather_paths(std::string_view directory, std::string_view typed,
+	void gather_paths(std::string_view directory, const gather_pass& pass,
 	                  tl::vector<candidate>& out) const;
 
-	void gather_cached_commands(std::string_view typed, tl::vector<candidate>& out) const;
-	void gather_cached_paths(std::string_view where, std::string_view typed,
+	void gather_cached_commands(const gather_pass& pass, tl::vector<candidate>& out) const;
+	void gather_cached_paths(std::string_view where, const gather_pass& pass,
 	                         tl::vector<candidate>& out) const;
 
 	const shell_knowledge* _knowledge;

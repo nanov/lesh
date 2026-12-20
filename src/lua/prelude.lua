@@ -178,6 +178,79 @@ local opt = setmetatable({}, {
 	end,
 })
 
+-- --- lesh.complete ---------------------------------------------------------------
+--
+-- The completion settings (#371), Neovim's `setup{}` shape: `lesh.complete{
+-- case = "smart", menu = "select" }` merges the given fields over what is set,
+-- and `lesh.complete.case = "smart"` / `lesh.complete.case` write and read one,
+-- through the same check and the same verb. The values live in the editor's
+-- registry and the Tab path reads them there; nothing here is kept.
+--
+-- THE NAMESPACE. The settings are never raw fields of this table, so every read
+-- and write of one reaches `__index`/`__newindex`. A function `lesh.complete`
+-- grows later (`provider`, #308) is a raw field and wins over the proxy, and
+-- the two name sets are disjoint.
+
+local complete_names = { "case", "fuzzy", "menu", "colors", "groups", "dirs_first" }
+local complete_values = {
+	case = "'sensitive', 'insensitive' or 'smart'",
+	menu = "'select', 'cycle' or 'list'",
+	colors = "'ls' or 'none'",
+	fuzzy = "true or false",
+	groups = "true or false",
+	dirs_first = "true or false",
+}
+
+local function complete_error(key, why, value, level)
+	local name = tostring(key)
+	if why == "name" then
+		local best, best_d = nil, 3
+		if type(key) == "string" then
+			for _, candidate in next, complete_names do
+				local d = distance(key, candidate)
+				if d < best_d then
+					best, best_d = candidate, d
+				end
+			end
+		end
+		error("lesh.complete: unknown setting '" .. name .. "'"
+			.. (best and (" (did you mean '" .. best .. "'?)") or ""), level + 1)
+	end
+	error("lesh.complete: " .. name .. ": expected " .. complete_values[name] .. ", not "
+		.. (type(value) == "string" and ("'" .. value .. "'") or type(value)), level + 1)
+end
+
+local complete = setmetatable({}, {
+	__index = function(_, name)
+		local value, why = api.complete_get(type(name) == "string" and name or "")
+		if why ~= nil then
+			complete_error(name, why, nil, 2)
+		end
+		return value
+	end,
+	__newindex = function(_, name, value)
+		if value == nil then
+			local _, unknown = api.complete_get(type(name) == "string" and name or "")
+			complete_error(name, unknown or "type", nil, 2)
+		end
+		one[name] = value
+		local bad, why = api.complete_set(one)
+		one[name] = nil
+		if bad ~= nil then
+			complete_error(bad, why, value, 2)
+		end
+	end,
+	__call = function(_, map)
+		if type(map) ~= "table" then
+			error("lesh.complete: expected a table, not " .. type(map), 2)
+		end
+		local bad, why = api.complete_set(map)
+		if bad ~= nil then
+			complete_error(bad, why, map[bad], 2)
+		end
+	end,
+})
+
 -- --- lesh.var and lesh.env -------------------------------------------------------
 
 -- The variables the shell refuses anything but a count for (#262), checked here
@@ -1804,5 +1877,6 @@ return {
 	keys = keys, actions = actions, keymaps = keymaps, keymap = keymap, action = action,
 	theme = theme, run = run, on = on, hooks = hooks, builtin = builtin, styles = styles, prompt = prompt,
 	timer = timer, sleep = api.sleep, async = api.async, job = job, reactor = reactor, lazy = lazy,
+	complete = complete,
 	jit = api.jit,
 }

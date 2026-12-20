@@ -22,6 +22,33 @@ constexpr std::size_t kPathBytes = 4096;
 	return !directory.empty() && directory.front() == '/';
 }
 
+[[nodiscard]] constexpr bool is_upper(char c) noexcept { return c >= 'A' && c <= 'Z'; }
+
+[[nodiscard]] constexpr char lower(char c) noexcept {
+	return is_upper(c) ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+// Byte order after lowering ASCII letters; ties broken by length.
+[[nodiscard]] bool folded_less(std::string_view a, std::string_view b) noexcept {
+	const std::size_t n = std::min(a.size(), b.size());
+	for (std::size_t at = 0; at < n; ++at) {
+		const auto x = static_cast<unsigned char>(lower(a[at]));
+		const auto y = static_cast<unsigned char>(lower(b[at]));
+		if (x != y)
+			return x < y;
+	}
+	return a.size() < b.size();
+}
+
+[[nodiscard]] bool folded_starts_with(std::string_view name, std::string_view lowered) noexcept {
+	if (name.size() < lowered.size())
+		return false;
+	for (std::size_t at = 0; at < lowered.size(); ++at)
+		if (lower(name[at]) != lowered[at])
+			return false;
+	return true;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -60,19 +87,49 @@ bool directory_listing::read(std::string_view path) {
 		return std::string_view{base + a.offset, a.length}
 		       < std::string_view{base + b.offset, b.length};
 	});
+	// THE FOLDED INDEX (#371), only for a listing that needs one.
+	if (std::any_of(_names.begin(), _names.end(), is_upper)) {
+		_folded.resize(_rows.size());
+		for (std::uint32_t at = 0; at < _folded.size(); ++at)
+			_folded[at] = at;
+		const row* rows = _rows.data();
+		std::sort(_folded.begin(), _folded.end(), [base, rows](std::uint32_t a, std::uint32_t b) {
+			return folded_less(std::string_view{base + rows[a].offset, rows[a].length},
+			                   std::string_view{base + rows[b].offset, rows[b].length});
+		});
+	}
 	_loaded = true;
 	return true;
+}
+
+void directory_listing::folded_range(std::string_view lowered, const std::uint32_t*& first,
+                                     const std::uint32_t*& last) const noexcept {
+	const char* base = _names.data();
+	const row* rows = _rows.data();
+	const auto name_at = [base, rows](std::uint32_t at) {
+		return std::string_view{base + rows[at].offset, rows[at].length};
+	};
+	first = std::lower_bound(_folded.data(), _folded.data() + _folded.size(), lowered,
+	                         [&](std::uint32_t at, std::string_view p) {
+		                         return folded_less(name_at(at), p);
+	                         });
+	last = first;
+	const std::uint32_t* const end = _folded.data() + _folded.size();
+	while (last != end && folded_starts_with(name_at(*last), lowered))
+		++last;
 }
 
 void directory_listing::clear() noexcept {
 	_names.clear();
 	_rows.clear();
+	_folded.clear();
 	_loaded = false;
 }
 
 void directory_listing::release() noexcept {
 	tl::small_string{}.swap(_names);
 	tl::vector<row>{}.swap(_rows);
+	tl::vector<std::uint32_t>{}.swap(_folded);
 	_loaded = false;
 }
 

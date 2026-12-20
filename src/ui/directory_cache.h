@@ -112,6 +112,29 @@ public:
 	// The row named exactly `name`, or null.
 	[[nodiscard]] const row* find(std::string_view name) const noexcept;
 
+	// THE FOLDED SEARCH (#371): the rows whose name starts with `lowered` when
+	// ASCII case is ignored. `lowered` holds no uppercase ASCII letter. Calls
+	// `each(row)` for each, in no particular order. One binary search, as
+	// `with_prefix` is: a listing with no uppercase name is searched as it is
+	// sorted, and one with any keeps a second index of its rows sorted by
+	// lowered name, built when it is read.
+	template <typename Each>
+	void with_folded_prefix(std::string_view lowered, Each&& each) const {
+		if (_folded.empty()) {
+			const row* first = nullptr;
+			const row* last = nullptr;
+			with_prefix(lowered, first, last);
+			for (; first != last; ++first)
+				each(*first);
+			return;
+		}
+		const std::uint32_t* first = nullptr;
+		const std::uint32_t* last = nullptr;
+		folded_range(lowered, first, last);
+		for (; first != last; ++first)
+			each(_rows[*first]);
+	}
+
 	// The entry's `entry_kind` bits, `stat`ing it at most once per epoch.
 	[[nodiscard]] std::uint8_t kind_of(const row& one) const noexcept;
 
@@ -127,6 +150,11 @@ private:
 	tl::small_string _path;  // as opened, with a trailing slash; for `stat`ing an entry
 	tl::small_string _names;
 	tl::vector<row> _rows;
+	// Indices into `_rows` sorted by lowered name; empty when no name holds an
+	// uppercase ASCII letter, because then `_rows` is already in that order.
+	tl::vector<std::uint32_t> _folded;
+	void folded_range(std::string_view lowered, const std::uint32_t*& first,
+	                  const std::uint32_t*& last) const noexcept;
 	const std::uint32_t* _epoch = nullptr;
 	bool _loaded = false;
 };

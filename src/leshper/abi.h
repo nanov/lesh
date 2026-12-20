@@ -708,6 +708,30 @@ int32_t lesh_overlay_dismiss(lesh_editor* editor);
  * discarded. */
 int32_t lesh_complete(lesh_editor* editor, size_t* count_out);
 
+/* THE COMPLETION SETTINGS (#371): `lesh.complete{}`'s door. A setting is a
+ * name and a value, both bytes; a boolean is spelled `true` or `false`.
+ *
+ *   case        sensitive | insensitive | smart          (smart)
+ *   fuzzy       true | false                             (true)
+ *   menu        select | cycle | list                    (select)
+ *   colors      ls | none                                (ls)
+ *   groups      true | false                             (false)
+ *   dirs_first  true | false                             (false)
+ *
+ * `_check` is pure: LESH_OK for a value the setting takes, LESH_ERR_NOTFOUND
+ * for a name that is no setting, LESH_ERR_INVAL for a value it does not take.
+ * `_set` answers the same and writes only on LESH_OK; the next Tab reads it.
+ * `_get` copies the current value out, the copy-out rules of every reader. */
+int32_t lesh_complete_setting_check(const char* name, size_t name_len, const char* value,
+                                    size_t value_len);
+int32_t lesh_complete_setting_set(lesh_registry* registry, const char* name, size_t name_len,
+                                  const char* value, size_t value_len);
+int32_t lesh_complete_setting_get(lesh_registry* registry, const char* name, size_t name_len,
+                                  char* out, size_t capacity, size_t* length_out);
+/* The default value of `name`, as `_get` would copy it out of a fresh registry. */
+int32_t lesh_complete_setting_default(const char* name, size_t name_len, char* out,
+                                      size_t capacity, size_t* length_out);
+
 /* The half-open byte range of the buffer the candidates replace - what
  * `lesh_pager_open` wants.
  *
@@ -1049,6 +1073,23 @@ int32_t lesh_last_change_replayable(lesh_editor* editor, int32_t* out);
  * the file is something `LS_COLORS` has an opinion about, and the renderer
  * needs the two told apart to colour one and never the other. */
 #define LESH_PAGER_FILE 5u
+
+/* THE GROUP A CANDIDATE IS LISTED UNDER (#371), in bits 8-15 of the same
+ * `kind` word `lesh_pager_add` takes and `lesh_completion_candidate` gives:
+ * `LESH_PAGER_FILE | (LESH_PAGER_GROUP_FILES << LESH_PAGER_GROUP_SHIFT)`.
+ * Zero is no group, so every kind written before #371 means what it meant. A
+ * pager whose candidates carry groups draws a header row above each run of
+ * one group; a client that wants headers adds its candidates sorted by group.
+ * The completer sets them only while `lesh.complete{ groups = true }`. */
+#define LESH_PAGER_GROUP_SHIFT 8u
+#define LESH_PAGER_GROUP_NONE 0u
+#define LESH_PAGER_GROUP_COMMANDS 1u     /* external commands on `$PATH` */
+#define LESH_PAGER_GROUP_BUILTINS 2u
+#define LESH_PAGER_GROUP_FUNCTIONS 3u
+#define LESH_PAGER_GROUP_ALIASES 4u
+#define LESH_PAGER_GROUP_VARIABLES 5u
+#define LESH_PAGER_GROUP_DIRECTORIES 6u
+#define LESH_PAGER_GROUP_FILES 7u
 
 /* What `lesh_pager_commit` did. */
 #define LESH_PAGER_NOTHING 0u   /* no candidates; nothing changed */

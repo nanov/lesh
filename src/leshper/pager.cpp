@@ -1,5 +1,7 @@
 #include "leshper/pager.h"
 
+#include "leshper/abi.h"
+
 #include "leshper/sgr.h"
 #include "leshtl/small_string.h"
 
@@ -28,7 +30,72 @@ std::uint16_t clamp_u16(std::size_t value) noexcept {
 	return static_cast<std::uint16_t>(std::min<std::size_t>(value, row_ceiling));
 }
 
+// THE ROWS OF A GROUPED LIST (#371). Ungrouped, row `r` is candidates
+// `[r * columns, (r + 1) * columns)`. Grouped, each run of one group starts on
+// a row of its own under a header row, so the walk below is the one place that
+// knows which row holds what; `measure`, `reveal` and `render` all ask it.
+// `visit(row, header, first, end)` gets a header row with `header` its group
+// and an empty range, or a row of entries with `header` 0. Stops early when
+// `visit` answers true. Answers the rows it walked.
+template <typename Visit>
+std::size_t walk_rows(const pager_state& pager, std::size_t columns, Visit&& visit) {
+	const std::size_t count = pager.candidates.size();
+	std::size_t row = 0;
+	std::size_t at = 0;
+	while (at < count) {
+		const std::uint8_t group = pager.candidates[at].group;
+		std::size_t end = at + 1;
+		while (end < count && pager.candidates[end].group == group)
+			++end;
+		if (group != 0 && visit(row++, group, at, at))
+			return row;
+		for (std::size_t first = at; first < end; first += columns) {
+			if (visit(row++, std::uint8_t{0}, first, std::min(end, first + columns)))
+				return row;
+		}
+		at = end;
+	}
+	return row;
+}
+
+[[nodiscard]] bool grouped(const pager_state& pager) noexcept {
+	for (const pager_candidate& one : pager.candidates)
+		if (one.group != 0)
+			return true;
+	return false;
+}
+
+// The grid row candidate `index` is drawn on.
+[[nodiscard]] std::size_t row_of(const pager_state& pager, std::size_t columns,
+                                 std::size_t index) {
+	if (!grouped(pager))
+		return index / columns;
+	std::size_t found = 0;
+	(void)walk_rows(pager, columns,
+	                [&](std::size_t row, std::uint8_t header, std::size_t first, std::size_t end) {
+		                if (header == 0 && index >= first && index < end) {
+			                found = row;
+			                return true;
+		                }
+		                return false;
+	                });
+	return found;
+}
+
 } // namespace
+
+std::string_view pager_group_title(std::uint8_t group) noexcept {
+	switch (group) {
+		case LESH_PAGER_GROUP_COMMANDS: return "commands";
+		case LESH_PAGER_GROUP_BUILTINS: return "builtins";
+		case LESH_PAGER_GROUP_FUNCTIONS: return "functions";
+		case LESH_PAGER_GROUP_ALIASES: return "aliases";
+		case LESH_PAGER_GROUP_VARIABLES: return "variables";
+		case LESH_PAGER_GROUP_DIRECTORIES: return "directories";
+		case LESH_PAGER_GROUP_FILES: return "files";
+		default: return {};
+	}
+}
 
 void pager_insertion(const pager_candidate& one, tl::small_string& into) {
 	into.assign(one.text);
@@ -60,6 +127,10 @@ pager_grid measure_pager(const pager_state& pager, std::uint16_t columns,
 		if (pager_marker(one.kind) != '\0')
 			++width;
 		widest = std::max(widest, width);
+		// A header is drawn across the page, so the page is at least as wide
+		// as the widest header it holds (#371).
+		if (one.group != 0)
+			widest = std::max(widest, grapheme::string_width(pager_group_title(one.group), policy));
 	}
 	// A candidate wider than the screen gets the screen and is clipped by the
 	// surface's own rule; it does not get to make the column width meaningless.
@@ -81,7 +152,12 @@ pager_grid measure_pager(const pager_state& pager, std::uint16_t columns,
 	grid.columns = static_cast<std::uint16_t>(
 		std::min<std::size_t>(static_cast<std::size_t>(std::max(1, fit)), grid.count));
 
-	const std::size_t needed = (grid.count + grid.columns - 1) / grid.columns;
+	const std::size_t needed =
+		grouped(pager) ? walk_rows(pager, grid.columns,
+		                           [](std::size_t, std::uint8_t, std::size_t, std::size_t) {
+			                           return false;
+		                           })
+		               : (grid.count + grid.columns - 1) / grid.columns;
 	grid.rows = clamp_u16(needed);
 	grid.visible_rows = std::min(grid.rows, max_rows);
 
@@ -91,8 +167,7 @@ pager_grid measure_pager(const pager_state& pager, std::uint16_t columns,
 	const std::uint16_t furthest = static_cast<std::uint16_t>(grid.rows - grid.visible_rows);
 	std::uint16_t first = std::min(pager.scroll_row, furthest);
 	const std::size_t selected = std::min(pager.selected, grid.count - 1);
-	const std::uint16_t selected_row =
-		clamp_u16(selected / static_cast<std::size_t>(grid.columns));
+	const std::uint16_t selected_row = clamp_u16(row_of(pager, grid.columns, selected));
 	if (selected_row < first)
 		first = selected_row;
 	else if (selected_row >= static_cast<std::uint16_t>(first + grid.visible_rows))
@@ -163,14 +238,18 @@ void render_pager(surface& page, cluster_pool& pool, const pager_state& pager,
 	// shell's pager has always been.
 
 	tl::small_string marker(1, ' ');
-	for (std::uint16_t row = 0; row < grid.visible_rows; ++row) {
-		for (std::uint16_t column = 0; column < grid.columns; ++column) {
-			const std::size_t at = (static_cast<std::size_t>(grid.first_row) + row)
-			                           * grid.columns + column;
-			if (at >= grid.count)
-				break;
+	// One grid row: a group's header, or the entries `[first, end)`.
+	const auto draw_row = [&](std::uint16_t row, std::uint8_t header, std::size_t first,
+	                          std::size_t end) {
+		if (header != 0) {
+			(void)page.write(pool, row, 0, pager_group_title(header), pens.header, policy);
+			return;
+		}
+		for (std::size_t at = first; at < end; ++at) {
+			const auto column = static_cast<std::uint16_t>(at - first);
 			const pager_candidate& one = pager.candidates[at];
-			const bool is_selected = at == pager.selected;
+			// A menu open on nothing (#371) highlights nothing.
+			const bool is_selected = !pager.unselected && at == pager.selected;
 			const style& pen = is_selected ? pens.selected : pens.entry;
 			const std::uint16_t start =
 				static_cast<std::uint16_t>(column * grid.column_width);
@@ -229,7 +308,27 @@ void render_pager(surface& page, cluster_pool& pool, const pager_state& pager,
 				page.write(pool, row, after, marker, pen, policy);
 			}
 		}
+	};
+
+	const std::size_t top = grid.first_row;
+	const std::size_t bottom = top + grid.visible_rows;
+	if (!grouped(pager)) {
+		for (std::uint16_t row = 0; row < grid.visible_rows; ++row) {
+			const std::size_t first = (top + row) * grid.columns;
+			if (first >= grid.count)
+				break;
+			draw_row(row, 0, first, std::min(grid.count, first + grid.columns));
+		}
+		return;
 	}
+	(void)walk_rows(pager, grid.columns,
+	                [&](std::size_t row, std::uint8_t header, std::size_t first, std::size_t end) {
+		                if (row >= bottom)
+			                return true;
+		                if (row >= top)
+			                draw_row(static_cast<std::uint16_t>(row - top), header, first, end);
+		                return false;
+	                });
 }
 
 // ---------------------------------------------------------------------------
@@ -259,8 +358,7 @@ void pager_reveal(pager_state& pager, const pager_grid& grid) {
 		pager.scroll_row = 0;
 		return;
 	}
-	const std::uint16_t selected_row =
-		clamp_u16(pager.selected / static_cast<std::size_t>(grid.columns));
+	const std::uint16_t selected_row = clamp_u16(row_of(pager, grid.columns, pager.selected));
 	const std::uint16_t furthest =
 		grid.rows > grid.visible_rows
 			? static_cast<std::uint16_t>(grid.rows - grid.visible_rows)
@@ -274,7 +372,7 @@ void pager_reveal(pager_state& pager, const pager_grid& grid) {
 }
 
 const pager_candidate* pager_selected(const pager_state& pager) noexcept {
-	if (pager.selected >= pager.candidates.size())
+	if (pager.unselected || pager.selected >= pager.candidates.size())
 		return nullptr;
 	return &pager.candidates[pager.selected];
 }
@@ -315,7 +413,7 @@ tl::small_string pager_common_prefix(const pager_state& pager) {
 	return tl::small_string{shared.substr(0, boundary)};
 }
 
-pager_decision decide_pager(const pager_state& pager, std::string_view typed) {
+pager_decision decide_pager(const pager_state& pager, std::string_view typed, bool fold_case) {
 	pager_decision answer;
 	if (pager.candidates.empty())
 		return answer;
@@ -337,7 +435,16 @@ pager_decision decide_pager(const pager_state& pager, std::string_view typed) {
 	// beginning. Completion candidates start with the token by construction, so
 	// this costs the ordinary case one comparison and buys the general case its
 	// correctness.
-	if (shared.size() > typed.size() && std::string_view{shared}.substr(0, typed.size()) == typed) {
+	const std::string_view head = std::string_view{shared}.substr(0, std::min(shared.size(), typed.size()));
+	const bool extends = shared.size() > typed.size() && head == typed;
+	// Folded: as long as what is typed and different from it only in case.
+	const auto lower = [](char c) {
+		return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+	};
+	const bool refolds = fold_case && shared.size() >= typed.size() && head != typed
+	                     && std::equal(head.begin(), head.end(), typed.begin(), typed.end(),
+	                                   [&](char a, char b) { return lower(a) == lower(b); });
+	if (extends || refolds) {
 		// The agreement goes further than the user has typed: insert it and stay
 		// closed (F-30). No trailer - the candidates disagree about what comes
 		// next, which is the whole reason there is more than one of them.

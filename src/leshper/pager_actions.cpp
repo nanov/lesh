@@ -35,28 +35,43 @@ constexpr size_t kCandidateBytes = 4096;
 
 // --- Moving ----------------------------------------------------------------
 
-int32_t move_by(lesh_editor* editor, int64_t by, uint32_t axis) {
+// A `list` menu's answer to a key it does not navigate with (#371): the list
+// closes and the key goes back through the keymap the line had, as though the
+// list had never been there - so Enter runs the line, an arrow moves the
+// cursor, and Tab completes again (which lists again, bash's second Tab).
+int32_t give_the_key_back(lesh_editor* editor, const lesh_invocation* how) {
+	const int32_t status = lesh_pager_close(editor);
+	if (status != LESH_OK || how == nullptr || how->keys == nullptr || how->keys_length == 0)
+		return status;
+	return lesh_push_input(editor, how->keys, how->keys_length);
+}
+
+int32_t move_by(lesh_editor* editor, const lesh_invocation* how, int64_t by, uint32_t axis) {
 	const int32_t status = lesh_pager_move(editor, by, axis);
 	// A move with no pager is not an error: a key bound in the pager's map can
 	// only arrive while it is pushed, and a user who bound one elsewhere gets
 	// nothing rather than a beep.
-	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
+	if (status == LESH_ERR_NOTFOUND)
+		return LESH_OK;
+	if (status == LESH_ERR_REFUSED)
+		return give_the_key_back(editor, how);
+	return status;
 }
 
-int32_t pager_next(lesh_editor* editor, const lesh_invocation*, void*) {
-	return move_by(editor, 1, LESH_PAGER_BY_CANDIDATE);
+int32_t pager_next(lesh_editor* editor, const lesh_invocation* how, void*) {
+	return move_by(editor, how, 1, LESH_PAGER_BY_CANDIDATE);
 }
 
-int32_t pager_previous(lesh_editor* editor, const lesh_invocation*, void*) {
-	return move_by(editor, -1, LESH_PAGER_BY_CANDIDATE);
+int32_t pager_previous(lesh_editor* editor, const lesh_invocation* how, void*) {
+	return move_by(editor, how, -1, LESH_PAGER_BY_CANDIDATE);
 }
 
-int32_t pager_next_row(lesh_editor* editor, const lesh_invocation*, void*) {
-	return move_by(editor, 1, LESH_PAGER_BY_ROW);
+int32_t pager_next_row(lesh_editor* editor, const lesh_invocation* how, void*) {
+	return move_by(editor, how, 1, LESH_PAGER_BY_ROW);
 }
 
-int32_t pager_previous_row(lesh_editor* editor, const lesh_invocation*, void*) {
-	return move_by(editor, -1, LESH_PAGER_BY_ROW);
+int32_t pager_previous_row(lesh_editor* editor, const lesh_invocation* how, void*) {
+	return move_by(editor, how, -1, LESH_PAGER_BY_ROW);
 }
 
 // --- Accepting and closing --------------------------------------------------
@@ -65,9 +80,18 @@ int32_t pager_previous_row(lesh_editor* editor, const lesh_invocation*, void*) {
 // out - what a candidate of this kind inserts - belongs to the editor, where
 // F-30's common-prefix insertion also reads it. Two copies of the trailing-byte
 // rule would be two answers to "does a directory get a slash".
-int32_t pager_accept(lesh_editor* editor, const lesh_invocation*, void*) {
+int32_t pager_accept(lesh_editor* editor, const lesh_invocation* how, void*) {
 	const int32_t status = lesh_pager_accept(editor);
-	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
+	if (status != LESH_ERR_NOTFOUND)
+		return status;
+	// OPEN ON NOTHING (#371): a `list` menu, or a re-listed `cycle` one. Enter
+	// there is the line's Enter.
+	int32_t open = 0;
+	size_t selected = 0;
+	if (lesh_pager_status(editor, &open, nullptr, &selected) == LESH_OK && open != 0
+	    && selected == SIZE_MAX)
+		return give_the_key_back(editor, how);
+	return LESH_OK;
 }
 
 int32_t pager_close(lesh_editor* editor, const lesh_invocation*, void*) {

@@ -1,5 +1,6 @@
 #include "leshper/abi.h"
 #include "ui/completion.h"
+#include "ui/directory_cache.h"
 #include "ui/editor_host.h"
 #include "leshper/pager.h"
 #include "leshper/registry.h"
@@ -22,6 +23,8 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 using namespace lesh::leshper;
 using namespace lesh::ui;
@@ -1165,4 +1168,337 @@ TEST(UiCompleteIncludeDiscipline, TheCompleterIncludesNothingFromTheExpander) {
 		   "stopped enforcing it when the file moved into lesh_ui (#168 Phase B), so "
 		   "this assertion is the only thing left that does. Found: "
 		<< (offences.empty() ? std::string{} : offences.front());
+}
+
+// ---------------------------------------------------------------------------
+// #371: the completion settings, one setting at a time.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+completion_result run_with(complete_fixture& fixture, const completion_settings& settings,
+                           std::string_view buffer) {
+	const shell_completer completer{&fixture.names, fixture.directories};
+	completion_result result;
+	completer.complete(completion_query{buffer, buffer.size(), &settings}, result);
+	return result;
+}
+
+completion_settings with_case(complete_case mode, bool fuzzy = false) {
+	completion_settings settings;
+	settings.match_case = mode;
+	settings.fuzzy = fuzzy;
+	return settings;
+}
+
+void with_doc_files(complete_fixture& fixture) {
+	fixture.directories.directory("", "Documents");
+	fixture.directories.file("", "docs.txt");
+	fixture.directories.file("", "notes");
+}
+
+std::vector<std::string> texts_of(const completion_result& result) {
+	return complete_fixture::texts(result);
+}
+
+} // namespace
+
+TEST(UiCompleteMatching, SensitiveMatchesOnlyTheTypedCase) {
+	complete_fixture fixture;
+	with_doc_files(fixture);
+	const completion_settings settings = with_case(complete_case::sensitive);
+	EXPECT_EQ(texts_of(run_with(fixture, settings, "ls do")), (std::vector<std::string>{"docs.txt"}));
+	EXPECT_EQ(texts_of(run_with(fixture, settings, "ls Do")), (std::vector<std::string>{"Documents"}));
+}
+
+TEST(UiCompleteMatching, InsensitiveMatchesEitherCase) {
+	complete_fixture fixture;
+	with_doc_files(fixture);
+	const completion_settings settings = with_case(complete_case::insensitive);
+	const std::vector<std::string> both{"Documents", "docs.txt"};
+	EXPECT_EQ(texts_of(run_with(fixture, settings, "ls do")), both);
+	EXPECT_EQ(texts_of(run_with(fixture, settings, "ls DO")), both);
+}
+
+TEST(UiCompleteMatching, SmartFoldsUntilTheTypedTextHasAnUppercaseLetter) {
+	complete_fixture fixture;
+	with_doc_files(fixture);
+	const completion_settings settings = with_case(complete_case::smart);
+	EXPECT_EQ(texts_of(run_with(fixture, settings, "ls do")),
+	          (std::vector<std::string>{"Documents", "docs.txt"}));
+	EXPECT_EQ(texts_of(run_with(fixture, settings, "ls Do")), (std::vector<std::string>{"Documents"}));
+	EXPECT_TRUE(folds_case(complete_case::smart, "do-1_x"));
+	EXPECT_FALSE(folds_case(complete_case::smart, "doX"));
+	EXPECT_TRUE(folds_case(complete_case::insensitive, "DO"));
+	EXPECT_FALSE(folds_case(complete_case::sensitive, "do"));
+}
+
+TEST(UiCompleteMatching, FoldingCoversCommandsAndVariablesToo) {
+	complete_fixture fixture;
+	fixture.names.define(name_domain::builtin, {"Echo", "exit"});
+	fixture.names.define(name_domain::variable, {"HOME", "home_dir"});
+	const completion_settings settings = with_case(complete_case::smart);
+	EXPECT_EQ(texts_of(run_with(fixture, settings, "e")), (std::vector<std::string>{"Echo", "exit"}));
+	EXPECT_EQ(texts_of(run_with(fixture, settings, "echo $ho")),
+	          (std::vector<std::string>{"HOME", "home_dir"}));
+}
+
+TEST(UiCompleteMatching, TheDefaultsAreSmartCaseAndFuzzy) {
+	complete_fixture fixture;
+	with_doc_files(fixture);
+	// No settings in the query: the defaults.
+	EXPECT_EQ(complete_fixture::texts(fixture.run("ls do")),
+	          (std::vector<std::string>{"Documents", "docs.txt"}));
+	EXPECT_EQ(complete_fixture::texts(fixture.run("ls ote")), (std::vector<std::string>{"notes"}));
+}
+
+TEST(UiCompleteFuzzy, WhenNothingStartsWithItANameThatContainsItIsOffered) {
+	complete_fixture fixture;
+	fixture.directories.file("", "my-notes.txt");
+	fixture.directories.file("", "other");
+	const completion_settings settings = with_case(complete_case::smart, true);
+	EXPECT_EQ(texts_of(run_with(fixture, settings, "cat note")),
+	          (std::vector<std::string>{"my-notes.txt"}));
+	// The span is still the typed component: accepting replaces `note`.
+	const completion_result result = run_with(fixture, settings, "cat note");
+	EXPECT_EQ(result.replace_from, 4u);
+	EXPECT_EQ(result.replace_to, 8u);
+}
+
+TEST(UiCompleteFuzzy, WhenNothingContainsItTheLettersInOrderAreEnough) {
+	complete_fixture fixture;
+	fixture.directories.file("", "git-checkout");
+	fixture.directories.file("", "grep");
+	const completion_settings settings = with_case(complete_case::smart, true);
+	EXPECT_EQ(texts_of(run_with(fixture, settings, "ls gco")),
+	          (std::vector<std::string>{"git-checkout"}));
+}
+
+TEST(UiCompleteFuzzy, APrefixMatchHidesTheFallbacks) {
+	complete_fixture fixture;
+	fixture.directories.file("", "note");
+	fixture.directories.file("", "my-note");
+	const completion_settings settings = with_case(complete_case::smart, true);
+	EXPECT_EQ(texts_of(run_with(fixture, settings, "cat no")), (std::vector<std::string>{"note"}));
+}
+
+TEST(UiCompleteFuzzy, OffMeansAPrefixOrNothing) {
+	complete_fixture fixture;
+	fixture.directories.file("", "my-notes.txt");
+	const completion_settings settings = with_case(complete_case::smart, false);
+	EXPECT_TRUE(run_with(fixture, settings, "cat note").candidates.empty());
+}
+
+TEST(UiCompleteFuzzy, TheMatcherStagesOneByOne) {
+	name_matcher match{"Ab", false, match_stage::prefix};
+	EXPECT_TRUE(match("Abc"));
+	EXPECT_FALSE(match("abc"));
+	match.fold_case = true;
+	EXPECT_TRUE(match("abc"));
+	match.stage = match_stage::substring;
+	EXPECT_TRUE(match("xxaBy"));
+	EXPECT_FALSE(match("a-b"));
+	match.stage = match_stage::subsequence;
+	EXPECT_TRUE(match("a-b"));
+	EXPECT_FALSE(match("b-a"));
+}
+
+TEST(UiCompleteGroups, CommandsAreTaggedAndOrderedByTheirSource) {
+	complete_fixture fixture;
+	fixture.names.define(name_domain::builtin, {"gbuiltin"});
+	fixture.names.define(name_domain::function, {"gfunc"});
+	fixture.names.define(name_domain::alias, {"galias"});
+	fixture.names.define(name_domain::path_directory, {"/bin"});
+	fixture.directories.file("/bin", "gawk", true);
+	completion_settings settings;
+	settings.groups = true;
+	const completion_result result = run_with(fixture, settings, "g");
+	ASSERT_EQ(texts_of(result), (std::vector<std::string>{"gawk", "gbuiltin", "gfunc", "galias"}));
+	EXPECT_EQ(result.candidates[0].group, LESH_PAGER_GROUP_COMMANDS);
+	EXPECT_EQ(result.candidates[1].group, LESH_PAGER_GROUP_BUILTINS);
+	EXPECT_EQ(result.candidates[2].group, LESH_PAGER_GROUP_FUNCTIONS);
+	EXPECT_EQ(result.candidates[3].group, LESH_PAGER_GROUP_ALIASES);
+}
+
+TEST(UiCompleteGroups, DirectoriesComeBeforeFilesAndOffCarriesNoGroup) {
+	complete_fixture fixture;
+	fixture.directories.file("", "alpha");
+	fixture.directories.directory("", "beta");
+	fixture.directories.file("", "gamma", true);
+	completion_settings settings;
+	settings.groups = true;
+	const completion_result grouped = run_with(fixture, settings, "ls ");
+	ASSERT_EQ(texts_of(grouped), (std::vector<std::string>{"beta", "alpha", "gamma"}));
+	EXPECT_EQ(grouped.candidates[0].group, LESH_PAGER_GROUP_DIRECTORIES);
+	EXPECT_EQ(grouped.candidates[1].group, LESH_PAGER_GROUP_FILES);
+	EXPECT_EQ(grouped.candidates[2].group, LESH_PAGER_GROUP_FILES);
+
+	const completion_result plain = run_with(fixture, completion_settings{}, "ls ");
+	ASSERT_EQ(texts_of(plain), (std::vector<std::string>{"alpha", "beta", "gamma"}));
+	for (const candidate& one : plain.candidates)
+		EXPECT_EQ(one.group, 0u);
+}
+
+TEST(UiCompleteGroups, DirsFirstPutsDirectoriesFirstAndKeepsEachHalfSorted) {
+	complete_fixture fixture;
+	fixture.directories.file("", "a.txt");
+	fixture.directories.directory("", "zdir");
+	fixture.directories.file("", "b.txt");
+	fixture.directories.directory("", "adir");
+	completion_settings settings;
+	settings.dirs_first = true;
+	EXPECT_EQ(texts_of(run_with(fixture, settings, "ls ")),
+	          (std::vector<std::string>{"adir", "zdir", "a.txt", "b.txt"}));
+}
+
+// THE CACHED WALK (#249) under the settings: a real directory, because the
+// cache is the real filesystem by construction.
+TEST(UiCompleteMatching, TheCachedListingFoldsAndFallsBackLikeTheReader) {
+	const std::filesystem::path root =
+		std::filesystem::temp_directory_path() / ("lesh-371-" + std::to_string(::getpid()));
+	std::filesystem::create_directories(root / "Makefiles");
+	for (const char* name : {"main.c", "README", "my-notes"})
+		std::ofstream{root / name} << "x";
+	directory_cache cache;
+	fake_names names;
+	const shell_completer completer{&names, cache};
+	const std::string dir = root.string() + "/";
+	const auto ask = [&](const std::string& tail, const completion_settings& settings) {
+		const std::string line = "ls " + dir + tail;
+		completion_result result;
+		completer.complete(completion_query{line, line.size(), &settings}, result);
+		return complete_fixture::texts(result);
+	};
+	EXPECT_EQ(ask("ma", with_case(complete_case::smart)),
+	          (std::vector<std::string>{"Makefiles", "main.c"}));
+	EXPECT_EQ(ask("Ma", with_case(complete_case::smart)), (std::vector<std::string>{"Makefiles"}));
+	EXPECT_EQ(ask("ma", with_case(complete_case::sensitive)), (std::vector<std::string>{"main.c"}));
+	EXPECT_EQ(ask("rea", with_case(complete_case::insensitive)), (std::vector<std::string>{"README"}));
+	EXPECT_EQ(ask("note", with_case(complete_case::smart, true)),
+	          (std::vector<std::string>{"my-notes"}));
+	EXPECT_TRUE(ask("note", with_case(complete_case::smart, false)).empty());
+	std::filesystem::remove_all(root);
+}
+
+// --- The menu modes, through the actions ----------------------------------------
+
+namespace {
+
+void with_re_files(action_fixture& fixture) {
+	fixture.directories.file("", "readme");
+	fixture.directories.file("", "report");
+}
+
+} // namespace
+
+TEST(UiCompleteMenu, SelectOpensOnTheFirstEntryAndLeavesTheLineAlone) {
+	action_fixture fixture;
+	with_re_files(fixture);
+	lesh::leshper::state s = action_fixture::line("cat re");
+	ASSERT_EQ(fixture.tab(s).status, LESH_OK);
+	ASSERT_TRUE(s.pager.open);
+	EXPECT_EQ(s.pager.menu, complete_menu::select);
+	EXPECT_FALSE(s.pager.unselected);
+	EXPECT_EQ(s.buffer.text(), "cat re");
+	ASSERT_EQ(fixture.loop.invoke(s, "pager_next", typed("\t")).status, LESH_OK);
+	EXPECT_EQ(s.buffer.text(), "cat re") << "select moves the bar, not the line";
+	EXPECT_EQ(s.pager.selected, 1u);
+}
+
+TEST(UiCompleteMenu, CycleWritesEachEntryIntoTheLineAndAcceptAddsTheTrailer) {
+	action_fixture fixture;
+	with_re_files(fixture);
+	fixture.reg.completion.menu = complete_menu::cycle;
+	lesh::leshper::state s = action_fixture::line("cat re");
+	ASSERT_EQ(fixture.tab(s).status, LESH_OK);
+	ASSERT_TRUE(s.pager.open);
+	EXPECT_EQ(s.buffer.text(), "cat readme");
+	ASSERT_EQ(fixture.loop.invoke(s, "pager_next", typed("\t")).status, LESH_OK);
+	EXPECT_EQ(s.buffer.text(), "cat report");
+	ASSERT_EQ(fixture.loop.invoke(s, "pager_next", typed("\t")).status, LESH_OK);
+	EXPECT_EQ(s.buffer.text(), "cat readme") << "it wraps";
+	ASSERT_EQ(fixture.loop.invoke(s, "pager_previous", typed("")).status, LESH_OK);
+	EXPECT_EQ(s.buffer.text(), "cat report");
+	ASSERT_EQ(fixture.loop.invoke(s, "pager_accept", typed("\r")).status, LESH_OK);
+	EXPECT_EQ(s.buffer.text(), "cat report ");
+	EXPECT_FALSE(s.pager.open);
+}
+
+TEST(UiCompleteMenu, ListShowsNothingSelectedAndHandsTheNextKeyBack) {
+	action_fixture fixture;
+	with_re_files(fixture);
+	fixture.reg.completion.menu = complete_menu::list;
+	lesh::leshper::state s = action_fixture::line("cat re");
+	ASSERT_EQ(fixture.tab(s).status, LESH_OK);
+	ASSERT_TRUE(s.pager.open);
+	EXPECT_TRUE(s.pager.unselected);
+	EXPECT_EQ(pager_selected(s.pager), nullptr);
+	// Enter: the list closes and the key goes back to the line's keymap.
+	ASSERT_EQ(fixture.loop.invoke(s, "pager_accept", typed("\r")).status, LESH_OK);
+	EXPECT_FALSE(s.pager.open);
+	EXPECT_EQ(s.buffer.text(), "cat re");
+	EXPECT_EQ(s.pending.injected, "\r");
+}
+
+TEST(UiCompleteMenu, AListDoesNotNavigateAndTabHandsItselfBack) {
+	action_fixture fixture;
+	with_re_files(fixture);
+	fixture.reg.completion.menu = complete_menu::list;
+	lesh::leshper::state s = action_fixture::line("cat re");
+	ASSERT_EQ(fixture.tab(s).status, LESH_OK);
+	ASSERT_EQ(fixture.loop.invoke(s, "pager_next", typed("\t")).status, LESH_OK);
+	EXPECT_FALSE(s.pager.open);
+	EXPECT_EQ(s.pending.injected, "\t");
+}
+
+TEST(UiCompleteMenu, ACaseFoldedAgreementIsWrittenInTheNamesCase) {
+	action_fixture fixture;
+	fixture.directories.directory("", "Documents");
+	fixture.directories.directory("", "Downloads");
+	lesh::leshper::state s = action_fixture::line("cd do");
+	ASSERT_EQ(fixture.tab(s).status, LESH_OK);
+	EXPECT_EQ(s.buffer.text(), "cd Do");
+	EXPECT_FALSE(s.pager.open);
+	ASSERT_EQ(fixture.tab(s).status, LESH_OK);
+	EXPECT_TRUE(s.pager.open) << "the second Tab lists";
+
+	fixture.reg.completion.match_case = complete_case::sensitive;
+	lesh::leshper::state exact = action_fixture::line("cd do");
+	ASSERT_EQ(fixture.tab(exact).status, LESH_OK);
+	EXPECT_EQ(exact.buffer.text(), "cd do");
+	EXPECT_FALSE(exact.pager.open);
+}
+
+TEST(UiCompleteMenu, TheGroupsReachThePagerThroughTheKind) {
+	action_fixture fixture;
+	fixture.directories.file("", "rfile");
+	fixture.directories.directory("", "rdir");
+	fixture.reg.completion.groups = true;
+	lesh::leshper::state s = action_fixture::line("ls r");
+	ASSERT_EQ(fixture.tab(s).status, LESH_OK);
+	ASSERT_TRUE(s.pager.open);
+	ASSERT_EQ(s.pager.candidates.size(), 2u);
+	EXPECT_EQ(s.pager.candidates[0].text, "rdir");
+	EXPECT_EQ(s.pager.candidates[0].kind, pager_kind::directory);
+	EXPECT_EQ(s.pager.candidates[0].group, LESH_PAGER_GROUP_DIRECTORIES);
+	EXPECT_EQ(s.pager.candidates[1].group, LESH_PAGER_GROUP_FILES);
+}
+
+TEST(UiCompleteAbi, TheSettingVerbsCheckSetAndGet) {
+	registry reg;
+	EXPECT_EQ(lesh_complete_setting_check("case", 4, "smart", 5), LESH_OK);
+	EXPECT_EQ(lesh_complete_setting_check("case", 4, "loud", 4), LESH_ERR_INVAL);
+	EXPECT_EQ(lesh_complete_setting_check("cse", 3, "smart", 5), LESH_ERR_NOTFOUND);
+	EXPECT_EQ(lesh_complete_setting_set(&reg, "menu", 4, "bogus", 5), LESH_ERR_INVAL);
+	EXPECT_EQ(reg.completion.menu, complete_menu::select) << "nothing written on a refusal";
+	EXPECT_EQ(lesh_complete_setting_set(&reg, "menu", 4, "cycle", 5), LESH_OK);
+	EXPECT_EQ(reg.completion.menu, complete_menu::cycle);
+	char out[16];
+	std::size_t length = 0;
+	ASSERT_EQ(lesh_complete_setting_get(&reg, "menu", 4, out, sizeof out, &length), LESH_OK);
+	EXPECT_EQ(std::string_view(out, length), "cycle");
+	ASSERT_EQ(lesh_complete_setting_get(&reg, "dirs_first", 10, out, sizeof out, &length), LESH_OK);
+	EXPECT_EQ(std::string_view(out, length), "false");
+	EXPECT_EQ(lesh_complete_setting_get(&reg, "nope", 4, out, sizeof out, &length),
+	          LESH_ERR_NOTFOUND);
 }

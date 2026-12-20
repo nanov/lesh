@@ -96,6 +96,10 @@ namespace lesh::leshper {
 	return {};
 }
 
+// The header a `LESH_PAGER_GROUP_*` is listed under ("directories", "files",
+// ...), or empty for none (#371).
+[[nodiscard]] std::string_view pager_group_title(std::uint8_t group) noexcept;
+
 // The bytes an accepted candidate replaces its span with: the text, then the
 // kind's trailer. Appended to `into`, which is cleared first.
 void pager_insertion(const pager_candidate& one, tl::small_string& into);
@@ -151,6 +155,8 @@ struct pager_grid {
 // decided it. The selected entry defaults to reverse video, which is what a
 // terminal has always had and what needs no colour at all.
 struct pager_pens {
+	// A group's header row (#371): dim, as the picker's header is.
+	style header{style{color::of_default(), color::of_default(), attribute::dim}};
 	style entry{};
 	style selected{style{color::of_default(), color::of_default(), attribute::reverse}};
 
@@ -276,7 +282,13 @@ struct pager_decision {
 	tl::small_string text;   // set for `insert`, empty otherwise
 };
 
-[[nodiscard]] pager_decision decide_pager(const pager_state& pager, std::string_view typed);
+//
+// `fold_case` (#371) is a completion matched without case: the agreement then
+// counts as extending the typed text when the two differ only in ASCII case,
+// so `do<Tab>` over `Documents` and `Downloads` writes `Do` - the case the
+// names have - rather than opening on a prefix it could have fixed.
+[[nodiscard]] pager_decision decide_pager(const pager_state& pager, std::string_view typed,
+                                          bool fold_case = false);
 
 // ---------------------------------------------------------------------------
 // The picker's picture (#251): the same surface, one column, a header row.

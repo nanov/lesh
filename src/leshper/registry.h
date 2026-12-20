@@ -28,6 +28,7 @@
 // it applies lands in the state (#144). What was never fake is everything under
 // that: staging, commit, generation binding, the drop rule.
 
+#include "leshper/completion_settings.h"
 #include "leshper/abi.h"
 #include "leshper/effect.h"
 #include "leshper/event.h"
@@ -263,6 +264,11 @@ struct lesh_registry {
 	lesh::tl::vector<lesh::tl::small_string> keymap_ids;
 	// `lesh_keymap_bind`'s scratch for one entry's encoded keys, reused.
 	lesh::tl::small_string key_scratch;
+
+	// THE COMPLETION SETTINGS (#371), written by `lesh_complete_setting_set`
+	// (`lesh.complete{}`) and read by a field load: the completer through its
+	// query, the pager when it opens.
+	lesh::leshper::completion_settings completion;
 };
 
 // The editor, for the duration of one action call.
