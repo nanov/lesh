@@ -2345,10 +2345,6 @@ bool is_digit(char c) noexcept {
 	return c >= '0' && c <= '9';
 }
 
-bool is_hex_digit(char c) noexcept {
-	return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-}
-
 // zsh's `(n)` order: where both strings have a run of digits at the first
 // difference, the runs compare as numbers, and of two equal numbers the one
 // with more leading zeros sorts first. `signed_numbers` is `(-)`: a `-` before
@@ -3334,16 +3330,9 @@ void process_escapes(std::string_view w, std::string_view options, tl::arena_arr
 			unsigned char v = static_cast<unsigned char>(w[i]);
 			if (w[i] == '\\' && i + 1 < w.size()) {
 				// one nested octal escape: \C-\130
-				size_t k = i + 1;
-				unsigned value = 0;
-				int digits = 0;
-				while (k < w.size() && digits < 3 && w[k] >= '0' && w[k] <= '7') {
-					value = value * 8 + static_cast<unsigned>(w[k] - '0');
-					++k;
-					++digits;
-				}
-				v = static_cast<unsigned char>(value);
-				i = k - 1;
+				const digit_run run = scan_digits(w.substr(i + 1, 3), 8, UINT64_MAX);
+				v = static_cast<unsigned char>(run.value);
+				i += run.consumed;
 			}
 			if (e == 'M')
 				v = static_cast<unsigned char>(v | 0x80);
@@ -3363,26 +3352,16 @@ void process_escapes(std::string_view w, std::string_view options, tl::arena_arr
 			case 'v': out.push('\v'); break;
 			case '\\': out.push('\\'); break;
 			case 'x': {
-				unsigned value = 0;
-				int digits = 0;
-				while (i + 1 < w.size() && digits < 2 && is_hex_digit(w[i + 1])) {
-					const char h = w[++i];
-					value = value * 16 + static_cast<unsigned>(h <= '9' ? h - '0' : (h | 0x20) - 'a' + 10);
-					++digits;
-				}
-				out.push(static_cast<char>(value));
+				const digit_run run = scan_digits(w.substr(i + 1, 2), 16, UINT64_MAX);
+				i += run.consumed;
+				out.push(static_cast<char>(run.value));
 				break;
 			}
 			case 'u':
 			case 'U': {
-				unsigned value = 0;
-				const int most = e == 'u' ? 4 : 8;
-				int digits = 0;
-				while (i + 1 < w.size() && digits < most && is_hex_digit(w[i + 1])) {
-					const char h = w[++i];
-					value = value * 16 + static_cast<unsigned>(h <= '9' ? h - '0' : (h | 0x20) - 'a' + 10);
-					++digits;
-				}
+				const digit_run run = scan_digits(w.substr(i + 1, e == 'u' ? 4 : 8), 16, UINT64_MAX);
+				i += run.consumed;
+				const auto value = static_cast<uint32_t>(run.value);
 				char utf8[4];
 				size_t n = 0;
 				if (value < 0x80) {
@@ -3405,16 +3384,10 @@ void process_escapes(std::string_view w, std::string_view options, tl::arena_arr
 			}
 			default:
 				if (e >= '0' && e <= '7' && (octal_bare || e == '0')) {
-					unsigned value = 0;
-					int digits = 0;
-					size_t k = e == '0' && !octal_bare ? i + 1 : i;
-					while (k < w.size() && digits < 3 && w[k] >= '0' && w[k] <= '7') {
-						value = value * 8 + static_cast<unsigned>(w[k] - '0');
-						++k;
-						++digits;
-					}
-					i = k - 1;
-					out.push(static_cast<char>(value));
+					const size_t k = e == '0' && !octal_bare ? i + 1 : i;
+					const digit_run run = scan_digits(w.substr(k, 3), 8, UINT64_MAX);
+					i = k + run.consumed - 1;
+					out.push(static_cast<char>(run.value));
 					break;
 				}
 				out.push('\\');
