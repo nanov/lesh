@@ -1574,6 +1574,32 @@ public:
 		// A FIFTH (#368): the child is not the main shell, whose exit is the one
 		// that runs `zshexit`.
 		_in_subshell = true;
+		// A SIXTH (#316): the parent's own write ends - a Lua job's stdin pipe -
+		// are closed, or a subshell that never execs would keep them open and
+		// the job's program would see no EOF until it ended.
+		if (_parent_fd_count != 0)
+			close_parent_fds();
+	}
+
+	// THE PARENT'S PRIVATE DESCRIPTORS (#316): ones close-on-exec cannot keep
+	// out of a child that does not exec. Held while open, released just before
+	// the holder closes them; `enter_subshell` closes whatever is held. A full
+	// table holds nothing more, which is the behaviour before this table.
+	void hold_parent_fd(int fd) noexcept {
+		for (int& each : _parent_fds)
+			if (each < 0) {
+				each = fd;
+				++_parent_fd_count;
+				return;
+			}
+	}
+	void release_parent_fd(int fd) noexcept {
+		for (int& each : _parent_fds)
+			if (each == fd) {
+				each = -1;
+				--_parent_fd_count;
+				return;
+			}
 	}
 
 	[[nodiscard]] signal_state& signals() noexcept { return _signals; }
@@ -2370,6 +2396,14 @@ private:
 	std::uint8_t _hook_functions = 0;
 	std::uint8_t _hook_arrays = 0;
 	bool _in_subshell = false;
+	// `hold_parent_fd`'s table: a Lua job's stdin at most per job, and a run's.
+	void close_parent_fds() noexcept;
+	std::array<int, 72> _parent_fds = [] {
+		std::array<int, 72> none{};
+		none.fill(-1);
+		return none;
+	}();
+	std::size_t _parent_fd_count = 0;
 	hook_runner* _hook_runner = nullptr;
 	std::uint64_t _history_event = 0;
 	// Backing store for option_flags(). Rebuilt on demand and mutable because

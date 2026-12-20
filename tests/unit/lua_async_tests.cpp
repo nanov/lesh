@@ -16,6 +16,8 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/stat.h>
+
 #include <chrono>
 #include <string>
 #include <string_view>
@@ -375,6 +377,26 @@ TEST_F(LuaJob, CloseEndsTheJobAndOnExitStillRuns) {
 	                "local ok, err = h:write('x')\n"
 	                "assert(ok == nil and err == 'closed', err)"))
 		<< lua.last_error();
+}
+
+// #316 point 8: a subshell the shell forks and does not exec - `( ... ) &` -
+// must not keep a job's stdin pipe open, or `close_stdin` delivers no EOF
+// until it ends.
+TEST_F(LuaJob, ASubshellForkedMeanwhileDoesNotHoldTheJobsStdinOpen) {
+	ASSERT_TRUE(run("res = nil\n"
+	                "h = lesh.job({ 'cat' }, { stdin = true, on_exit = function(r) res = r end })"))
+		<< lua.last_error();
+	const std::string fifo = dir.file("never");
+	ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+	// `read` from a FIFO nobody writes: a builtin, so the subshell lives on
+	// without exec'ing anything.
+	(void)executor.run_input("( read -t 3 x <>'" + fifo + "' ) >/dev/null 2>&1 & SUB=$!");
+	ASSERT_TRUE(run("h:close_stdin()")) << lua.last_error();
+	const auto started = clock_type::now();
+	ASSERT_TRUE(pump_until("res ~= nil")) << lua.last_error();
+	EXPECT_LT(clock_type::now() - started, std::chrono::milliseconds{1500})
+		<< "cat saw EOF only when the subshell ended";
+	(void)executor.run_input("kill $SUB 2>/dev/null; wait $SUB 2>/dev/null");
 }
 
 TEST_F(LuaJob, KillTakesANameOrANumber) {

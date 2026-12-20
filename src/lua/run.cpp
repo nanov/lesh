@@ -99,6 +99,14 @@ child_run::~child_run() {
 void child_run::close_all() noexcept {
 	close_fd(_out);
 	close_fd(_err);
+	close_in();
+}
+
+void child_run::close_in() noexcept {
+	if (_in < 0)
+		return;
+	if (_shell != nullptr)
+		_shell->release_parent_fd(_in);
 	close_fd(_in);
 }
 
@@ -260,6 +268,9 @@ bool child_run::start(const run_spec& spec, ::lesh::runtime::shell_state& shell,
 	for (const int fd : {_out, _err, _in})
 		if (fd >= 0)
 			set_cloexec_nonblock(fd);
+	_shell = &shell;
+	if (_in >= 0)
+		shell.hold_parent_fd(_in);
 	_stdin_buf.clear();
 	_stdin_at = 0;
 	_stdin_keep_open = spec.stdin_open;
@@ -267,7 +278,7 @@ bool child_run::start(const run_spec& spec, ::lesh::runtime::shell_state& shell,
 		if (spec.stdin_data.has_value())
 			_stdin_buf = *spec.stdin_data;
 		if (_stdin_buf.empty() && !_stdin_keep_open)
-			close_fd(_in);
+			close_in();
 	}
 	if (spec.timeout > 0)
 		_term_at = clock::now()
@@ -324,14 +335,14 @@ bool child_run::service(run_outcome& into) {
 			continue;
 		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
 			break;
-		close_fd(_in);   // EPIPE: the child stopped reading
+		close_in();   // EPIPE: the child stopped reading
 	}
 	if (_in >= 0 && !stdin_pending()) {
 		// Drained: the buffer keeps its capacity for the next `write`.
 		_stdin_buf.clear();
 		_stdin_at = 0;
 		if (!_stdin_keep_open)
-			close_fd(_in);
+			close_in();
 	}
 
 	const auto now = clock::now();
@@ -433,7 +444,7 @@ bool child_run::write(std::string_view bytes) {
 void child_run::close_stdin() {
 	_stdin_keep_open = false;
 	if (_in >= 0 && !stdin_pending())
-		close_fd(_in);
+		close_in();
 }
 
 void run_blocking(const run_spec& spec, ::lesh::runtime::shell_state& shell, run_outcome& into) {
