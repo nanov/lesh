@@ -1056,19 +1056,32 @@ TEST_F(PipelineStdinTest, ASubstitutionInsideArithmeticInAStageReadsThePipe) {
 // of it is a reader that never goes away: once the real reader exits, writes
 // still succeed until the pipe fills and then block forever, so `yes | head -1`
 // never returned and `tail -f log | head -1` could not notice `head` had gone.
-// The last stage closes fd 0 and only THEN opens a FIFO to write, so when the
-// first stage's open of the FIFO returns, the only reader left is whatever the
-// first stage itself holds. A handshake, not a polling deadline (#363): the
-// 500-poll wait it replaces ran out under load, and the write then found the
-// last stage still reading. Each open blocks until the other end comes, and
-// both stages always reach theirs. SIGPIPE is ignored in the first stage, so
-// the write's failure is a status and the test never hangs either way.
+//
+// The first stage writes once every OTHER reader of its pipe is provably gone,
+// and the write must then fail. There are two others, and an event for each:
+//
+//   - The second stage's fd 0. It closes it and only THEN opens FIFO `closed`
+//     to write, so the third stage's open of `closed` returns after the close.
+//   - THE SHELL'S OWN COPY (#376). The parent closes its read end only after
+//     the fork of the stage that reads it has returned. Under load it was
+//     descheduled in that window while #363's two stages finished their
+//     handshake, and the write found the shell still holding the pipe (4 in
+//     300 at load 30). That close comes before the parent forks the NEXT
+//     stage, so the third stage running at all is the event that proves it.
+//
+// The third stage then opens FIFO `go` to write, which releases the first
+// stage's `read`. Each open blocks until its other end comes and every stage
+// reaches its own, so nothing here waits on a clock. SIGPIPE is ignored in the
+// first stage, so the write's failure is a status and the test never hangs.
 TEST_F(ExecutorTest, AStageHoldsNoReadEndOfItsOwnOutputPipe) {
-	const std::string handshake = scratch.file("reader_gone");
+	const std::string closed = scratch.file("second_stage_closed_its_input");
+	const std::string go = scratch.file("only_the_writer_is_left");
 	const std::string verdict = scratch.file("write_status");
-	ASSERT_EQ(::mkfifo(handshake.c_str(), 0600), 0);
-	(void)run("{ trap '' PIPE; read line < " + handshake + "; echo b; echo $? > " + verdict +
-	          "; } | { exec <&-; : > " + handshake + "; }");
+	ASSERT_EQ(::mkfifo(closed.c_str(), 0600), 0);
+	ASSERT_EQ(::mkfifo(go.c_str(), 0600), 0);
+	(void)run("{ trap '' PIPE; read line < " + go + "; echo b; echo $? > " + verdict + "; }"
+	          + " | { exec <&-; : > " + closed + "; }"
+	          + " | { read line < " + closed + "; : > " + go + "; }");
 	std::ifstream in{verdict};
 	std::string status;
 	std::getline(in, status);
