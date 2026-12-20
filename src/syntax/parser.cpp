@@ -2168,7 +2168,8 @@ private:
 			drawn = _lexer.next(_lex_mode);
 		}
 		_index = _tree.add_token(drawn);
-		if (_brace_depth != 0 && _brace_words && drawn.kind == token_kind::word &&
+		// Inside a group only, and only a word the lexer saw a `}` in.
+		if ((drawn.flags & flag_close_brace) != 0 && _brace_depth != 0 && _brace_words &&
 		    _lex_mode == lex_mode::command) [[unlikely]]
 			split_closing_brace();
 		if (_lexer.incomplete())

@@ -181,6 +181,10 @@ enum token_flags : uint8_t {
 	// costs a brace test of one bit, and a literal word keeps its fast path
 	// unless it has one.
 	flag_brace = 1 << 3,
+	// The word holds an unquoted `}` the scan took as a plain byte. A hint
+	// for zsh's grammar, which may split a closing `}` off a word inside a
+	// brace group: a word without one is not looked at.
+	flag_close_brace = 1 << 4,
 };
 
 // 16 bytes, trivially copyable, owns nothing. Offsets rather than pointers so a

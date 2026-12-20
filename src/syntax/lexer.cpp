@@ -36,6 +36,7 @@ enum : uint8_t {
 	byte_special = 1 << 2,
 	byte_open_bracket = 1 << 3,
 	byte_close_bracket = 1 << 4,
+	byte_close_brace = 1 << 5,
 };
 constexpr uint8_t kBracketPair = byte_open_bracket | byte_close_bracket;
 constexpr std::array<uint8_t, 256> kWordByte = [] {
@@ -45,6 +46,7 @@ constexpr std::array<uint8_t, 256> kWordByte = [] {
 	t[static_cast<unsigned char>('[')] = byte_open_bracket;
 	t[static_cast<unsigned char>(']')] = byte_close_bracket;
 	t[static_cast<unsigned char>('{')] = byte_brace;
+	t[static_cast<unsigned char>('}')] = byte_close_brace;
 	for (const char c : std::string_view("'\"\\$`"))
 		t[static_cast<unsigned char>(c)] |= byte_special;
 	for (int c = 0; c < 256; ++c)
@@ -1018,8 +1020,9 @@ token lexer::lex_word(lex_mode mode) noexcept {
 		t.error_offset = (error != token_error::none) ? error_at : 0;
 		if (literal && (bytes & byte_expands) == 0 && (bytes & kBracketPair) != kBracketPair)
 			t.flags |= flag_literal;
-		if ((bytes & byte_brace) != 0)
-			t.flags |= flag_brace;
+		if ((bytes & (byte_brace | byte_close_brace)) != 0) [[unlikely]]
+			t.flags |= static_cast<uint8_t>(((bytes & byte_brace) != 0 ? flag_brace : 0) |
+			                                ((bytes & byte_close_brace) != 0 ? flag_close_brace : 0));
 		return t;
 	};
 

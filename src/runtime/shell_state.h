@@ -2171,7 +2171,6 @@ private:
 	// Non-owning; see set_tty_fd. -1 in every non-interactive shell and in every
 	// detached subshell, which is what makes the terminal handoff opt-in.
 	int _tty_fd = -1;
-	coprocess_fds _coprocess;
 	// See set_forms_process_groups. True only under the interactive session's job
 	// control, and never inside a command substitution.
 	bool _forms_process_groups = false;
@@ -2318,6 +2317,8 @@ private:
 	// object's base for it. Its own counters come before its inline storage.
 	lesh::tl::argument_stack<> _positional;
 
+	// Late in the class, so no member a command reads moves (see _vars).
+	coprocess_fds _coprocess;
 	// THE VARIABLE TABLE (#350 stage 2): a flat index over slots that never
 	// move, so a `variable*` and the views into its value hold across inserts,
 	// rehashes and erases of OTHER names - the three contracts the node map

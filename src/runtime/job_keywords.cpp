@@ -170,6 +170,8 @@ void tree_walking_executor::disown_last_job(pid_t pid, bool pipeline) {
 		_disowned.push_back(pid);
 		return;
 	}
+	if (_background_pipelines.empty())
+		return;
 	const background_pipeline& job = _background_pipelines.back();
 	for (const pid_t stage : job.pids) {
 		tl::erase(_background, stage);

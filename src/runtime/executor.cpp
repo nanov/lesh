@@ -684,21 +684,10 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	if (fields.empty())
 		fields.push(std::string_view{});
 	// zsh's `>&p` and `<&p`: the coprocess's input and output.
-	tl::decimal coprocess_fd{0};
 	if (fields[0] == "p" && (op_token.kind == token_kind::great_and ||
-	                         op_token.kind == token_kind::less_and)) [[unlikely]] {
-		const emulation shell = _state.current_emulation().shell;
-		const int fd = op_token.kind == token_kind::great_and ? _state.coprocess().write
-		                                                      : _state.coprocess().read;
-		if (shell != emulation::sh && shell != emulation::bash) {
-			if (fd < 0) {
-				report("p: bad file descriptor");
-				return false;
-			}
-			coprocess_fd = tl::decimal{fd};
-			fields[0] = coprocess_fd;
-		}
-	}
+	                         op_token.kind == token_kind::less_and)) [[unlikely]]
+		if (!coprocess_target(op_token.kind == token_kind::great_and, fields[0]))
+			return false;
 
 	// `&>file`, `&>>file`, and zsh's and bash's `>&file` naming no descriptor:
 	// standard output to the file, and standard error with it.
@@ -737,6 +726,22 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 		if (!after_target(walk, fd, kind, joining))
 			return false;
 	}
+	return true;
+}
+
+// zsh's `p` after `>&` or `<&`, replaced by the coprocess's descriptor,
+// written where the view outlives this call. bash and sh name a file `p`.
+[[gnu::noinline]] bool tree_walking_executor::coprocess_target(bool output, std::string_view& target) {
+	const emulation shell = _state.current_emulation().shell;
+	if (shell == emulation::sh || shell == emulation::bash)
+		return true;
+	const int fd = output ? _state.coprocess().write : _state.coprocess().read;
+	if (fd < 0) {
+		report("p: bad file descriptor");
+		return false;
+	}
+	const int n = std::snprintf(_coprocess_digits, sizeof _coprocess_digits, "%d", fd);
+	target = std::string_view{_coprocess_digits, static_cast<size_t>(n)};
 	return true;
 }
 
@@ -3976,10 +3981,10 @@ int tree_walking_executor::run_async(const tree& t, node_index n) {
 	// list with work after the pipeline, and runs in a subshell of its own.
 	if (!_disowned.empty()) [[unlikely]]
 		reap_disowned();
-	const bool disown = (t[n].aux & syntax::kAsyncDisown) != 0;
+	const bool disown = t[n].aux != 0;  // kAsyncDisown
 	if (t[t.child_of(t[n], 0)].kind == node_kind::pipeline) {
 		const int status = run_pipeline(t, t.child_of(t[n], 0), /*background=*/true);
-		if (disown && !_background_pipelines.empty()) [[unlikely]]
+		if (disown) [[unlikely]]
 			disown_last_job(0, /*pipeline=*/true);
 		return status;
 	}
