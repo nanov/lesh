@@ -31,18 +31,24 @@ x .d88"               z`    ^%    .uef^"
 #include <fcntl.h>
 #include <optional>
 #include <string_view>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include "leshnici/leshnici.h"
 #include "lua/locations.h"
 #include "runtime/executor.h"
 #include "runtime/invocation.h"
+#include "runtime/script_host.h"
 #include "runtime/shell_state.h"
+#include "substrate/fork_guard.h"
 #include "substrate/log.h"
+#include "substrate/unwind_canary.h"
 #include "syntax/parser.h"
 #include "ui/history/import.h"
 #include "ui/lua_check.h"
 #include "ui/session.h"
+
+extern char** environ;
 
 namespace {
 
@@ -269,10 +275,113 @@ int run_interactive(lesh::runtime::shell_state& state, lesh::tl::buffer_pool& po
 	return status;
 }
 
+namespace {
+
+bool fresh_accepts(char** argv);
+[[noreturn]] void fresh_run(char** argv, char** envp, const char* own_path);
+
+// What main lends the executor so a forked child can become a fresh lesh
+// instead of exec'ing one (#330); see runtime/script_host.h.
+constexpr lesh::runtime::fresh_shell kFreshShell{&fresh_accepts, &fresh_run};
+
+int start_shell(int argc, char** argv, const char* own_path);
+
+// THE STACK IS THE ONE STATE A FORK CANNOT HAND BACK FRESH. A child that
+// becomes a fresh lesh keeps running on the stack it was forked on, below the
+// frames of every lesh above it in the chain - an exec'd one starts on an empty
+// one. So a chain of scripts that call scripts would carry its ancestors'
+// frames down with it, and a self-calling script would run out of stack where
+// the exec'd chain never did (measured: under `ulimit -s 512`, a 60-deep chain
+// that the re-exec finishes died of SIGSEGV in place).
+//
+// `g_stack_top` is where the stack this chain runs on began: main's frame, or
+// - when the fork happened on another stack, an interactive shell's execution
+// fiber - the frame `fresh_run` was entered in. A child whose inherited part
+// is past a sixteenth of the stack limit is exec'd instead, and its chain
+// starts again from an empty stack, as every chain did before.
+char* g_stack_top = nullptr;
+
+std::size_t stack_limit() {
+	struct rlimit limit{};
+	if (::getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY &&
+	    limit.rlim_cur > 0)
+		return static_cast<std::size_t>(limit.rlim_cur);
+	return std::size_t{8} << 20;
+}
+
+// How much of this stack lies above `here`, or nothing when `here` is on
+// another stack than the one the chain began on.
+std::optional<std::size_t> inherited_stack(const char* here) {
+	if (g_stack_top == nullptr || here > g_stack_top)
+		return std::nullopt;
+	const auto used = static_cast<std::size_t>(g_stack_top - here);
+	if (used >= stack_limit())
+		return std::nullopt;
+	return used;
+}
+
+int count_of(char** argv) {
+	int argc = 0;
+	while (argv[argc] != nullptr)
+		++argc;
+	return argc;
+}
+
+// Whether `start_shell` on `argv` would run a script, a `-c` string or stdin
+// without a terminal - and without the usage error, whose `exit` would run
+// this process's atexit handlers. Anything else is exec'd, as it was.
+bool fresh_accepts(char** argv) {
+	if (const auto used = inherited_stack(static_cast<const char*>(__builtin_frame_address(0)));
+	    used && *used > stack_limit() / 16)
+		return false;
+	const int argc = count_of(argv);
+	if (argc > 1 && std::string_view{argv[1]} == "--version")
+		return true;
+	const lesh::runtime::invocation inv = lesh::runtime::parse_invocation(argc, argv);
+	if (inv.error != nullptr)
+		return false;
+	return !inv.interactive.value_or(!inv.command_string && !inv.script_path &&
+	                                 isatty(STDIN_FILENO) && isatty(STDERR_FILENO));
+}
+
+// THE EXEC, WITHOUT THE EXEC (#330). Everything below the runtime that a fresh
+// image starts without is put back first - the logger's descriptors before the
+// sweep that would close them under it, the fork and canary bookkeeping the
+// debug assertions read - then the runtime's half (script_host.h), then the
+// environment the exec would have passed. The startup is main's own.
+//
+// `_exit`, not a return into the frames this child was forked in, and not
+// `exit`: the parent's atexit handlers - the terminal restore an interactive
+// shell arms - are the parent's, and an exec would have dropped them.
+[[noreturn]] void fresh_run(char** argv, char** envp, const char* own_path) {
+	if (char* const here = static_cast<char*>(__builtin_frame_address(0)); !inherited_stack(here))
+		g_stack_top = here;
+	lesh::log::shutdown();
+	lesh::forget_forked_child();
+	lesh::unwind_canary::reset_to_fresh_image();
+	lesh::runtime::reset_process_for_fresh_image();
+	environ = envp;
+	const int status = start_shell(count_of(argv), argv, own_path);
+	std::fflush(nullptr);
+	_exit(status);
+}
+
+} // namespace
+
 // There is ONE front end (#28). The strangler seam ADR-0002 opened - two front
 // ends compiled in and chosen by LESH_FRONTEND - closed when src/legacy/ was
 // deleted, so the variable is no longer read and setting it does nothing.
 int main(int argc, char **argv) {
+	g_stack_top = static_cast<char*>(__builtin_frame_address(0));
+	return start_shell(argc, argv, nullptr);
+}
+
+namespace {
+
+// Everything a lesh does from its argv: main's whole body, and what a forked
+// child runs when it becomes a fresh lesh in place of an exec (#330), with
+// `own_path` the executable path that exec would have resolved.
+int start_shell(int argc, char** argv, const char* own_path) {
 	// zsh's `--version`: first or not at all.
 	if (argc > 1 && std::string_view{argv[1]} == "--version") {
 		std::printf("lesh (%s)\n", LESH_BUILD_TYPE);
@@ -308,6 +417,9 @@ int main(int argc, char **argv) {
 	// body is a node in, and those nodes are allocated here (#106).
 	lesh::tl::buffer_pool pool{BUFFER_POOL_SIZE};
 	lesh::runtime::shell_state state;
+	if (own_path != nullptr)
+		state.set_own_path(own_path);
+	state.set_fresh_shell(&kFreshShell);
 	state.set_interactive(interactive);
 	state.set_reads_commands_from_stdin(!command_string && !script_path);
 	// THE PRESET (#286, #329). zsh reads its emulation from `--emulate NAME`,
@@ -408,3 +520,5 @@ int main(int argc, char **argv) {
 	}
 	return run_interactive(state, pool, term_on_entry);
 }
+
+} // namespace

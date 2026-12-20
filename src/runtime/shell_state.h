@@ -5,6 +5,7 @@
 #include "runtime/command_hash.h"
 #include "runtime/cooperation.h"
 #include "runtime/expander.h"
+#include "runtime/script_host.h"
 #include "runtime/signals.h"
 #include "runtime/zsh_options.h"
 #include "syntax/owned_subtree.h"
@@ -729,6 +730,24 @@ public:
 	// SHELL SCRIPT rather than reporting a format error. Doing that needs a path to
 	// re-exec, and argv[0] is not one when the shell was found on PATH.
 	[[nodiscard]] std::string_view own_path() const noexcept { return _own_path; }
+	// The file that path named at startup, so a binary replaced since is not
+	// taken for this image (#330).
+	[[nodiscard]] const image_identity& own_identity() const noexcept { return _own_identity; }
+	// For a fresh lesh started in place of an exec (#330): the path the exec'd
+	// image would have resolved, which is not always this process's - a
+	// shebang names lesh by its own path, `env` by the one PATH found.
+	void set_own_path(std::string_view path) { _own_path.assign(path); }
+
+	// LESH'S OWN SCRIPTS RUN IN THE FORKED CHILD (#330): see script_host.h.
+	// Main lends the entry points; null - in every state a unit test builds,
+	// and in a process started with `LESH_SCRIPT=exec`, read once in the
+	// constructor - and the child execs lesh as it always did.
+	void set_fresh_shell(const fresh_shell* host) noexcept { _fresh_shell = host; }
+	[[nodiscard]] const fresh_shell* fresh_shell_host() const noexcept {
+		return _scripts_in_place ? _fresh_shell : nullptr;
+	}
+	// The pathnames known not to be lesh scripts; see script_verdicts.
+	[[nodiscard]] script_verdicts& not_lesh_scripts() const noexcept { return _not_lesh_scripts; }
 
 	// --- getopts ---------------------------------------------------------------
 	//
@@ -1744,6 +1763,10 @@ private:
 	mutable std::array<char, 12> _lineno_digits{};
 	int _pid = 0;
 	lesh::tl::string _own_path;
+	image_identity _own_identity;
+	const fresh_shell* _fresh_shell = nullptr;
+	bool _scripts_in_place = true;
+	mutable script_verdicts _not_lesh_scripts;
 	signal_state _signals;
 	int _last_status = 0;
 	std::optional<int> _trap_entry_status;

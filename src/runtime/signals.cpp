@@ -34,6 +34,14 @@ volatile sig_atomic_t g_any_pending = 0;
 volatile sig_atomic_t g_pipe_owned = 0;
 volatile sig_atomic_t g_pipe_caught = 0;
 
+void forget_pending_signals() noexcept {
+	for (int signo = 0; signo < kMaxSignal; ++signo)
+		g_pending[signo] = 0;
+	g_any_pending = 0;
+	g_pipe_owned = 0;
+	g_pipe_caught = 0;
+}
+
 void die_of_sigpipe() noexcept {
 	// Inside the handler SIGPIPE is blocked, so the raise stays pending and is
 	// delivered - now with SIG_DFL - the moment the handler returns; from

@@ -932,6 +932,8 @@ private:
 	[[nodiscard]] exec_plan plan_exec(const char* name,
 	                                  const tl::arena_array<std::string_view>* assignments,
 	                                  bool standard_path);
+	// Fills `not_lesh_scripts` for the file a plan is about to run (#330).
+	void learn_script_verdict(const char* file, char** envp);
 
 	// The spawn lane: `posix_spawn` of the planned command, with the shell's
 	// redirections around it and the exec failures reported here, as the

@@ -287,6 +287,11 @@ extern volatile sig_atomic_t g_any_pending;
 extern volatile sig_atomic_t g_pipe_owned;
 extern volatile sig_atomic_t g_pipe_caught;
 
+// Every flag above back to the value a fresh image starts with: no trap
+// pending, no SIGPIPE window open. For a forked child that becomes a new lesh
+// without exec'ing one (#330), after its handlers are defaulted.
+void forget_pending_signals() noexcept;
+
 // The death the default action would have dealt: SIGPIPE back to SIG_DFL,
 // unblocked, raised. No flush and no EXIT trap - a signal death runs neither.
 // Async-signal-safe, because the handler calls it too.

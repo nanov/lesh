@@ -133,8 +133,11 @@ using write_hooks::is_history_setting;
 shell_state::shell_state() {
 	_pid = static_cast<int>(getpid());
 	_own_path = resolve_own_path();
+	_own_identity = identity_of(_own_path);
 	if (const char* lane = std::getenv("LESH_SPAWN"); lane != nullptr && std::string_view{lane} == "fork")
 		_spawns_without_fork = false;
+	if (const char* lane = std::getenv("LESH_SCRIPT"); lane != nullptr && std::string_view{lane} == "exec")
+		_scripts_in_place = false;
 	// Seed from the process environment. Copying rather than borrowing is the
 	// ADR-0007 decision: these strings are owned here and released in the
 	// destructor, so the leak gate expects zero rather than "zero except envp".

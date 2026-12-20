@@ -6,6 +6,7 @@
 #include "runtime/diagnostic.h"
 #include "runtime/builtins.h"
 #include "runtime/pattern.h"
+#include "runtime/script_host.h"
 #include "runtime/signals.h"
 #include "leshtl/decimal.h"
 #include "leshtl/nul_terminated.h"
@@ -242,6 +243,9 @@ template <class Attempt>
 bool run_as_script(Attempt& attempt, std::string_view self, const char* file, char** argv) {
 	if (self.empty())
 		return false;
+	// The same lesh, started without the exec when it can be (#330).
+	if (attempt.no_shebang_in_place(self, file, argv))
+		return true;
 	// argv becomes: <self> <file> <the original arguments after argv[0]>.
 	tl::vector<char*> rewritten;
 	tl::string self_owned{self};
@@ -251,7 +255,7 @@ bool run_as_script(Attempt& attempt, std::string_view self, const char* file, ch
 	for (size_t i = 1; argv[i] != nullptr; ++i)
 		rewritten.push_back(argv[i]);
 	rewritten.push_back(nullptr);
-	return attempt(self_owned.c_str(), rewritten.data());
+	return attempt.start(self_owned.c_str(), rewritten.data());
 }
 
 // Answers 0 when something now runs, and otherwise the errno that says why
@@ -322,13 +326,151 @@ int search_and_run(Attempt& attempt, char** argv, std::string_view path_value,
 	return errno;
 }
 
-// The fork lane's search: execve, which never comes back from a success.
-int search_and_exec(char** argv, char** env, std::string_view path_value,
-                    std::string_view self_path, const char* remembered = nullptr) {
-	auto exec = [env](const char* file, char** args) {
+// The question both lanes ask of a file before running it (#330), answered
+// from `not_lesh_scripts` when the shell already knows. `learn` where the
+// answer outlives the call - in the shell itself; a forked child's copy of the
+// table dies with it, which is why `plan_exec` asks in the shell first. A
+// missing file is remembered with the rest: next time execve says so itself,
+// one call either way.
+script_kind classify_script(const shell_state& state, const char* file, char* const* args,
+                            char* const* envp, fresh_invocation& inv, bool learn) {
+	if (state.not_lesh_scripts().known_other(file))
+		return script_kind::other;
+	const script_kind kind = lesh_shebang(file, args, envp, state.own_identity(), inv);
+	if (kind != script_kind::lesh && learn) {
+		const int saved = errno;
+		state.not_lesh_scripts().note_other(file);
+		errno = saved;
+	}
+	return kind;
+}
+
+// The fork lane's attempt: execve, which never comes back from a success.
+//
+// `in_place` is the shell whose `fresh_shell` may run a lesh script in this
+// process instead (#330): set only in a forked child that is about to become
+// its command, and only when the state has a host to lend. Null - the `exec`
+// builtin, which has no child to spend - and every script is exec'd.
+struct exec_attempt {
+	char** env;
+	const shell_state* in_place = nullptr;
+
+	bool start(const char* file, char** args) const {
 		execve(file, args, env);
 		return false;
-	};
+	}
+	// Returns only when `inv` is not one the host will run.
+	void become(fresh_invocation& inv) const {
+		const fresh_shell* host = in_place->fresh_shell_host();
+		if (host->accepts(inv.argv.data()))
+			host->run(inv.argv.data(), env, inv.own_path.c_str());
+	}
+	bool operator()(const char* file, char** args) const {
+		if (in_place != nullptr) {
+			fresh_invocation inv;
+			switch (classify_script(*in_place, file, args, env, inv, false)) {
+				case script_kind::lesh:
+					become(inv);
+					break;
+				case script_kind::missing:
+					return false;
+				case script_kind::other:
+					break;
+			}
+		}
+		return start(file, args);
+	}
+	bool no_shebang_in_place(std::string_view self, const char* file, char** args) const {
+		if (in_place == nullptr)
+			return false;
+		fresh_invocation inv;
+		if (no_shebang(self, in_place->own_identity(), file, args, inv))
+			become(inv);
+		return false;
+	}
+};
+
+// The spawn lane's attempt: `posix_spawn`, whose failure comes back as the
+// return value - there is no child to report it - and is handed to the search
+// as errno, as execve's is.
+//
+// A LESH SCRIPT IS FORKED INSTEAD (#330), when the state has a host to lend:
+// a fork, the spawn's own attributes applied by hand - the group, the
+// dispositions SETSIGDEF names, the mask - and the child becomes the fresh
+// lesh. Decided before the fork, so a child that exists always runs: nothing
+// is left for it to report that the shell would have had to.
+struct spawn_attempt {
+	pid_t& pid;
+	const posix_spawnattr_t& attr;
+	char** envp;
+	const shell_state& state;
+	const fresh_shell* host;
+	const sigset_t& defaults;
+	const sigset_t& mask;
+	bool set_group;
+	pid_t group;
+
+	bool start(const char* file, char** args) const {
+		const int rc = ::posix_spawn(&pid, file, nullptr, &attr, args, envp);
+		if (rc == 0)
+			return true;
+		errno = rc;
+		return false;
+	}
+	bool fork_fresh(fresh_invocation& inv) const {
+		const pid_t child = ::fork();
+		if (child == -1)
+			return false;
+		if (child == 0) {
+			if (set_group)
+				(void)::setpgid(0, group);
+			struct sigaction dfl{};
+			dfl.sa_handler = SIG_DFL;
+			sigemptyset(&dfl.sa_mask);
+			for (int signo = 1; signo < NSIG; ++signo)
+				if (sigismember(&defaults, signo) == 1)
+					(void)::sigaction(signo, &dfl, nullptr);
+			(void)::sigprocmask(SIG_SETMASK, &mask, nullptr);
+			host->run(inv.argv.data(), envp, inv.own_path.c_str());
+			_exit(127);  // unreachable: `run` ends the process
+		}
+		// Both sides set the group, as `spawn` does: whichever runs first wins.
+		if (set_group)
+			(void)::setpgid(child, group == 0 ? child : group);
+		pid = child;
+		return true;
+	}
+	bool operator()(const char* file, char** args) const {
+		if (host != nullptr) {
+			fresh_invocation inv;
+			switch (classify_script(state, file, args, envp, inv, true)) {
+				case script_kind::lesh:
+					if (host->accepts(inv.argv.data()))
+						return fork_fresh(inv);
+					break;
+				case script_kind::missing:
+					return false;
+				case script_kind::other:
+					break;
+			}
+		}
+		return start(file, args);
+	}
+	bool no_shebang_in_place(std::string_view self, const char* file, char** args) const {
+		if (host == nullptr)
+			return false;
+		fresh_invocation inv;
+		return no_shebang(self, state.own_identity(), file, args, inv) &&
+		       host->accepts(inv.argv.data()) && fork_fresh(inv);
+	}
+};
+
+int search_and_exec(char** argv, char** env, std::string_view path_value,
+                    std::string_view self_path, const char* remembered = nullptr,
+                    const shell_state* in_place = nullptr) {
+	exec_attempt exec{env, in_place != nullptr && in_place->fresh_shell_host() != nullptr
+	                           ? in_place
+	                           : nullptr};
 	return search_and_run(exec, argv, path_value, self_path, remembered);
 }
 
@@ -370,8 +512,9 @@ int report_exec_failure(const char* name, int failure) {
 }
 
 [[noreturn]] void exec_or_die(char** argv, char** env, std::string_view path_value,
-                              std::string_view self_path, const char* remembered) {
-	const int failure = search_and_exec(argv, env, path_value, self_path, remembered);
+                              std::string_view self_path, const char* remembered,
+                              const shell_state* in_place) {
+	const int failure = search_and_exec(argv, env, path_value, self_path, remembered, in_place);
 	// _exit, not exit: never flush buffers inherited from the parent.
 	_exit(report_exec_failure(argv[0], failure));
 }
@@ -3894,13 +4037,15 @@ tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const sp
 	// comes back as the return value - there is no child to report it - and the
 	// search reads it from errno, as it reads execve's.
 	pid_t pid = 0;
-	auto start = [&](const char* file, char** args) {
-		const int rc = ::posix_spawn(&pid, file, nullptr, &attr, args, plan.envp);
-		if (rc == 0)
-			return true;
-		errno = rc;
-		return false;
-	};
+	spawn_attempt start{.pid = pid,
+	                    .attr = attr,
+	                    .envp = plan.envp,
+	                    .state = _state,
+	                    .host = _state.fresh_shell_host(),
+	                    .defaults = defaults,
+	                    .mask = mask,
+	                    .set_group = (flags & POSIX_SPAWN_SETPGROUP) != 0,
+	                    .group = ctx.group};
 	const int failure =
 		search_and_run(start, argv.data(), plan.path, _state.own_path(), plan.remembered);
 	::posix_spawnattr_destroy(&attr);
@@ -4099,7 +4244,21 @@ tree_walking_executor::plan_exec(const char* name,
 	if (!_state.lookup("PATH", plan.path))
 		plan.path = "/usr/bin:/bin";
 	plan.remembered = _state.commands().find(name, plan.path);
+	learn_script_verdict(std::strchr(name, '/') != nullptr ? name : plan.remembered, plan.envp);
 	return plan;
+}
+
+// WHETHER THE FILE ABOUT TO RUN IS A LESH SCRIPT, asked here in the shell the
+// first time a pathname is run, so the answer is in the table every forked
+// child inherits and the child execs without asking (#330). The spawn lane's
+// search learns for itself; this is what the fork lane has instead.
+void tree_walking_executor::learn_script_verdict(const char* file, char** envp) {
+	if (file == nullptr || _state.fresh_shell_host() == nullptr ||
+	    _state.not_lesh_scripts().known_other(file))
+		return;
+	char* args[] = {const_cast<char*>(file), nullptr};
+	fresh_invocation inv;
+	(void)classify_script(_state, file, args, envp, inv, true);
 }
 
 void tree_walking_executor::become_command(tl::arena_array<char*>& argv, exec_plan plan,
@@ -4163,7 +4322,7 @@ void tree_walking_executor::become_command(tl::arena_array<char*>& argv, exec_pl
 	// read again; the rare case pays, in this child, what every command used to.
 	if (_state.variable_generation() != plan.written)
 		plan = plan_exec(argv[0], assignments, standard_path_wanted);
-	exec_or_die(argv.data(), plan.envp, plan.path, _state.own_path(), plan.remembered);
+	exec_or_die(argv.data(), plan.envp, plan.path, _state.own_path(), plan.remembered, &_state);
 }
 
 // Expands the value of a NAME=value assignment, returning the whole thing with

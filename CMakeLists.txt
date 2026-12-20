@@ -326,6 +326,8 @@ add_library(lesh_runtime STATIC
 	src/runtime/expander.h
 	src/runtime/invocation.cpp
 	src/runtime/invocation.h
+	src/runtime/script_host.cpp
+	src/runtime/script_host.h
 	src/runtime/shell_state.cpp
 	src/runtime/signals.cpp
 	src/runtime/signals.h
@@ -834,6 +836,7 @@ add_executable(lesh_tests
 	tests/unit/args_tests.cpp
 	tests/unit/executor_tests.cpp
 	tests/unit/spawn_tests.cpp
+	tests/unit/script_host_tests.cpp
 	tests/unit/environment_tests.cpp
 	tests/unit/file_palette_tests.cpp
 	tests/unit/file_watch_tests.cpp
