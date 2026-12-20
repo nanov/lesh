@@ -518,6 +518,48 @@ void bench_editor() {
 	}
 }
 
+// THE TERMINAL'S READ PATH (#264). One `turn` that reads, decodes and walks
+// what was written to the loop's input: a typed key (`x`, then Backspace,
+// alternating) and a 1 KB bracketed paste into an empty line, then cleared.
+// No reactors, so this is the drain and the editor's step around it. Run with
+// `bytes` to price the per-byte reads a kernel without TIOCSTI gets.
+void bench_typeahead(bool per_byte) {
+	std::printf("\nterminal read path (ns per turn, median of 5)%s\n",
+	            per_byte ? ", per-byte reads" : "");
+	{
+		driven_loop driver;
+		driver.options.per_byte_reads = per_byte;
+		ui::event_loop loop{driver.fds(), driver.options};
+		loop.enter_read();
+		bool insert = true;
+		const auto one = [&] {
+			driver.type(insert ? std::string_view{"x"} : std::string_view{"\x7f"});
+			insert = !insert;
+			benchmark_sink += loop.turn(0).events;
+		};
+		for (int i = 0; i < 1000; ++i)
+			one();
+		std::printf("  %-40s %12.1f ns\n", "typed key (x / backspace)", median_ns(20000, one));
+	}
+	{
+		driven_loop driver;
+		driver.options.per_byte_reads = per_byte;
+		ui::event_loop loop{driver.fds(), driver.options};
+		loop.enter_read();
+		const std::string paste = "\x1b[200~" + std::string(1024, 'p') + "\x1b[201~";
+		const auto one = [&] {
+			driver.type(paste);
+			benchmark_sink += loop.turn(0).events;
+			leshper::state& s = loop.editor();
+			leshper::apply_edit(s, leshper::position{}, s.buffer.end_position(), "");
+			s.undo.reset();
+		};
+		for (int i = 0; i < 100; ++i)
+			one();
+		std::printf("  %-40s %12.1f ns\n", "1 KB bracketed paste (+ clear)", median_ns(5000, one));
+	}
+}
+
 // THE LUA ASYNC AND JIT ROWS (#261). `lesh_bench lua` runs every row twice:
 // once with ADR-0006's global off, once with the engine on and every chunk
 // lesh loads marked interpreted. The acceptance rule is that the second costs
@@ -820,6 +862,11 @@ int main(int argc, char** argv) {
 	// `lesh_bench repaint` runs the repaint section alone (#293).
 	if (argc > 1 && std::string_view{argv[1]} == "repaint") {
 		bench_repaint();
+		return 0;
+	}
+	// `lesh_bench typeahead [bytes]` runs the terminal read path alone (#264).
+	if (argc > 1 && std::string_view{argv[1]} == "typeahead") {
+		bench_typeahead(argc > 2 && std::string_view{argv[2]} == "bytes");
 		return 0;
 	}
 	// `lesh_bench editor` runs the editor's own rows alone (#350 stage 6b).
