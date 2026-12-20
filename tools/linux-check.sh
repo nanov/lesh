@@ -26,6 +26,10 @@ image="lesh-linux-check:llvm${llvm_version}"
 checkout_id="$(printf '%s' "$root" | cksum | cut -d' ' -f1)"
 volume="lesh-linux-check-build-llvm${llvm_version}-${checkout_id}"
 
+# The build fetches from apt.llvm.org and the dash site. Without the network
+# inside the build it fails, and an image built earlier is still the right one:
+# the check runs on that instead, and says so (#380).
+build_image() {
 docker build --quiet --tag "$image" --build-arg "LLVM_VERSION=${llvm_version}" - <<'DOCKERFILE' >/dev/null
 FROM ubuntu:24.04
 ARG LLVM_VERSION
@@ -57,6 +61,15 @@ RUN useradd --create-home lesh && mkdir -p /src/build && chown lesh:lesh /src/bu
 USER lesh
 WORKDIR /src
 DOCKERFILE
+}
+if ! build_image; then
+	if docker image inspect "$image" >/dev/null 2>&1; then
+		echo "linux-check: docker build failed; running on the existing $image" >&2
+	else
+		echo "linux-check: docker build failed and there is no $image to fall back on" >&2
+		exit 1
+	fi
+fi
 
 # No -t: the pty cases open their own pty pairs and pass without a terminal,
 # so the script runs the same from CI as from a developer's shell.

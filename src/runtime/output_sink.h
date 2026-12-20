@@ -44,10 +44,20 @@ public:
 	// (`%*s 2147483648`) is EOVERFLOW - which dash reports and stops at, status
 	// 2. A failed WRITE is not that: it leaves the stream's error flag set, and
 	// the executor reports it as `printf: I/O error` the way it does `echo`'s.
+	//
+	// A REFUSAL WRITES NOTHING, on every C library (#380). glibc's fprintf
+	// streams what it has formatted and only then reports the overflow - two
+	// gigabytes of blanks before `%*s 2147483648`'s EOVERFLOW - where Apple's
+	// refuses first, and so does dash, whose xvsnprintf measures before it
+	// writes. A conversion whose width or precision could carry it past
+	// INT_MAX is measured first, the same way; any other cannot be refused.
 	template <class T>
 	[[nodiscard]] bool format(const char* spec, const int* stars, int count, T value) {
-		if (_into == nullptr)
+		if (_into == nullptr) {
+			if (could_overflow(spec, stars, count) && write_into(nullptr, 0, spec, stars, count, value) < 0) [[unlikely]]
+				return false;
 			return emit(stdout, spec, stars, count, value) >= 0 || std::ferror(stdout) != 0;
+		}
 		return append_formatted(*_into, spec, stars, count, value);
 	}
 
@@ -65,6 +75,25 @@ public:
 	}
 
 private:
+	// A width or precision of nine digits or more, written or starred. The
+	// conversion's own text adds a few hundred bytes at most (a `%f` of 1e308),
+	// so below this nothing can reach INT_MAX. Out of line and out of the hot
+	// text: inlined into printf's directive loop it moved `%s` and `%5s|%d`,
+	// which never call it, by about 1% (#380).
+	__attribute__((noinline, cold)) static bool could_overflow(const char* spec, const int* stars, int count) noexcept {
+		constexpr int kLarge = 100000000;
+		for (int i = 0; i < count; ++i)
+			if (stars[i] >= kLarge || stars[i] <= -kLarge)
+				return true;
+		int digits = 0;
+		for (const char* at = spec; *at != '\0'; ++at) {
+			digits = *at >= '0' && *at <= '9' ? digits + 1 : 0;
+			if (digits >= 9)
+				return true;
+		}
+		return false;
+	}
+
 	template <class T>
 	static int emit(std::FILE* out, const char* spec, const int* stars, int count, T value) {
 		switch (count) {

@@ -122,6 +122,30 @@ TEST_F(PrintfTest, ARefusedDirectiveStopsWithTwoAfterWhatCameBefore) {
 	EXPECT_EQ(status, 2);
 }
 
+// #380: glibc's fprintf wrote two gigabytes of blanks before refusing
+// `%*s 2147483648`, and only Apple's libc refused first. A refusal now writes
+// nothing of the conversion on either. The subshell's file-size limit bounds a
+// regression to a SIGXFSZ status instead of a disk filled.
+TEST_F(PrintfTest, AConversionPastIntMaxWritesNothingBeforeItIsRefused) {
+	int status = -1;
+	EXPECT_EQ(capture("( ulimit -f 64; printf 'a%*s|' 2147483648 x )", &status), "a");
+	EXPECT_EQ(status, 2);
+	EXPECT_EQ(capture("( ulimit -f 64; printf 'b%*s|' -2147483648 x )", &status), "b");
+	EXPECT_EQ(status, 2);
+	EXPECT_EQ(capture("( ulimit -f 64; printf 'c%+.2147483647d|' 5 )", &status), "c");
+	EXPECT_EQ(status, 2);
+	// Measured first, and still printed: a large precision that fits.
+	EXPECT_EQ(capture("printf '%.100000000s|%.*s|' abc 100000000 de", &status), "abc|de|");
+	EXPECT_EQ(status, 0);
+}
+
+TEST_F(PrintfZshTest, AConversionPastIntMaxWritesNothingBeforeItIsRefused) {
+	int status = -1;
+	EXPECT_EQ(capture("( ulimit -f 64; printf 'a%*s|' 2147483648 x )", &status), "a");
+	EXPECT_NE(status, 0);
+	EXPECT_LT(status, 128);
+}
+
 TEST_F(PrintfTest, BackslashEIsEscapeWhereDashPrintsItAsWritten) {
 	// The divergence #299 was opened for: macOS's /usr/bin/printf has no `\e`.
 	EXPECT_EQ(capture("printf '\\e[1m|\\E|'"), "\x1b[1m|\x1b|");
