@@ -701,19 +701,24 @@ void bench_lua_mode(bool engine) {
 		                    "lesh.reactor{ name = 'bench_pen_kept', events = { 'buffer_changed' },\n"
 		                    "  run = function(req) req:span(1, 4, CB) end }\n"
 		                    "lesh.reactor{ name = 'bench_polls', events = { 'buffer_changed' },\n"
-		                    "  run = function(req) for i = 1, 10 do req:superseded() end end }",
+		                    "  run = function(req) for i = 1, 10 do req:superseded() end end }\n"
+		                    "lesh.reactor{ name = 'bench_walk', events = { 'buffer_changed' },\n"
+		                    "  run = function(req) local s = 0 for i = 1, 100000 do s = s + i end end }",
 		                    "reactors"))
 			std::printf("  reactors: %s\n", lua.last_error().c_str());
 		leshper::registry& reg = leshper::context_of(s).actions();
 		ui::request_snapshot snapshot;
 		leshper::reactor_batch batch;
 		const std::atomic<bool> superseded{false};
-		const struct { const char* reactor; const char* name; } rows[] = {
+		const struct { const char* reactor; const char* name; size_t reps = 200000; } rows[] = {
 			{"bench_empty", "reactor compute (empty run, warm)"},
 			{"bench_name", "reactor compute (one span, style name)"},
 			{"bench_pen", "reactor compute (one span, lesh.styles value)"},
 			{"bench_pen_kept", "reactor compute (one span, a kept styles value)"},
 			{"bench_polls", "reactor compute (ten req:superseded())"},
+			// Long enough to reach the guard's hook about 20 times, so it reads the
+			// budget's clock (#363): the one row the clock's price shows in.
+			{"bench_walk", "reactor compute (100k-iteration walk)", 200},
 		};
 		for (const auto& row : rows) {
 			const auto found = reg.reactors.find(row.reactor);
@@ -726,7 +731,7 @@ void bench_lua_mode(bool engine) {
 			};
 			double best = 1e18;
 			for (int round = 0; round < 7; ++round)
-				best = std::min(best, time_ns(200000, once));
+				best = std::min(best, time_ns(row.reps, once));
 			std::printf("  %-44s %12.1f ns\n", row.name, best);
 		}
 	}

@@ -1041,16 +1041,19 @@ TEST_F(PipelineStdinTest, ASubstitutionInsideArithmeticInAStageReadsThePipe) {
 // of it is a reader that never goes away: once the real reader exits, writes
 // still succeed until the pipe fills and then block forever, so `yes | head -1`
 // never returned and `tail -f log | head -1` could not notice `head` had gone.
-// The last stage closes fd 0 and only THEN leaves the marker, so when the first
-// stage writes, the only reader left is whatever the first stage itself holds.
-// SIGPIPE is ignored in that stage, so the write's failure is a status and the
-// test never hangs either way; the wait for the marker is bounded.
+// The last stage closes fd 0 and only THEN opens a FIFO to write, so when the
+// first stage's open of the FIFO returns, the only reader left is whatever the
+// first stage itself holds. A handshake, not a polling deadline (#363): the
+// 500-poll wait it replaces ran out under load, and the write then found the
+// last stage still reading. Each open blocks until the other end comes, and
+// both stages always reach theirs. SIGPIPE is ignored in the first stage, so
+// the write's failure is a status and the test never hangs either way.
 TEST_F(ExecutorTest, AStageHoldsNoReadEndOfItsOwnOutputPipe) {
-	const std::string marker = scratch.file("reader_gone");
+	const std::string handshake = scratch.file("reader_gone");
 	const std::string verdict = scratch.file("write_status");
-	(void)run("{ trap '' PIPE; i=0; while [ ! -e " + marker + " ] && [ $i -lt 500 ]; do sleep 0.01;"
-	          " i=$((i+1)); done; echo b; echo $? > " + verdict + "; } | { exec <&-; : > " +
-	          marker + "; }");
+	ASSERT_EQ(::mkfifo(handshake.c_str(), 0600), 0);
+	(void)run("{ trap '' PIPE; read line < " + handshake + "; echo b; echo $? > " + verdict +
+	          "; } | { exec <&-; : > " + handshake + "; }");
 	std::ifstream in{verdict};
 	std::string status;
 	std::getline(in, status);

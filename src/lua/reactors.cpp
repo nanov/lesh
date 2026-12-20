@@ -1,6 +1,5 @@
 #include "lua/reactors.h"
 #include "lua/protected.h"
-#include "leshtl/clock.h"
 #include "leshtl/small_string.h"
 
 #include "leshper/abi.h"
@@ -17,6 +16,8 @@ extern "C" {
 #include <cstdio>
 #include <string_view>
 
+#include <time.h>
+
 // See reactors.h. Every `luaL_error` here is raised with no C++ object that has
 // a destructor live in the raising frame, and `add` raises nothing (#361).
 
@@ -32,12 +33,33 @@ constexpr const char* kRequestMeta = "lesh.reactor_request";
 // #198) - and aborts on it in the fiber tests. Half of that leaves the guard
 // room to fire, unwind and report before the watchdog ever measures the
 // slice, under ASan as well.
+//
+// IT IS THE THREAD'S CPU TIME, NOT THE WALL'S (#363, ADR-0013). The guard asks
+// whether the reactor spins, and a thread the kernel took off the core for
+// 30 ms between two polls did not spin: on a loaded machine the wall clock
+// stopped reactors that polled every half millisecond. A reactor that really
+// spins burns its 25 ms of CPU and is stopped all the same. One thread runs
+// every slice and the budget is a difference taken inside one slice, so a
+// fiber parked in `req:superseded()` accrues nothing from the work done while
+// it is parked. The price: under load, 25 ms of CPU can outlast the debug
+// watchdog's 50 ms of wall, which then logs the slice. It aborts only in the
+// tests that ask for it, and those run C reactors, not Lua.
 constexpr std::chrono::milliseconds kSliceBudget{25};
 
 // Instructions between two clock reads. Interpreted LuaJIT runs one in about
-// a nanosecond, so the deadline is read every ten microseconds or so, and the
-// read is a fraction of a percent of the work between reads.
+// a nanosecond, so the deadline is read every ten microseconds or so. The read
+// is a syscall, not a commpage load: 87 ns against CLOCK_MONOTONIC_RAW's 14 on
+// this machine (#363), under 1% of the work between reads.
 constexpr int kHookCount = 10000;
+
+// The calling thread's CPU time, user and system. `clock_gettime` is already
+// an import; `clock_gettime_nsec_np` and `thread_info` would be new ones, and
+// `thread_info` costs 630 ns besides.
+std::chrono::nanoseconds thread_cpu_now() noexcept {
+	timespec at{};
+	(void)::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &at);
+	return std::chrono::seconds{at.tv_sec} + std::chrono::nanoseconds{at.tv_nsec};
+}
 
 } // namespace
 
@@ -56,9 +78,9 @@ struct reactors::record {
 	tl::small_string scratch;
 	bool filled = false;
 	bool reported = false;
-	// The running slice's deadline, whether it has been read off the clock
-	// yet, and whether it has passed.
-	std::chrono::steady_clock::time_point deadline{};
+	// The running slice's deadline on the thread's CPU clock, whether it has
+	// been read off the clock yet, and whether it has passed.
+	std::chrono::nanoseconds deadline{};
 	bool timed = false;
 	bool expired = false;
 };
@@ -136,7 +158,7 @@ void guard_hook(lua_State* L, lua_Debug*) {
 	if (r == nullptr)
 		return;
 	if (!r->expired) {
-		const auto now = tl::steady_clock::now();
+		const auto now = thread_cpu_now();
 		if (!r->timed) {
 			r->deadline = now + kSliceBudget;
 			r->timed = true;

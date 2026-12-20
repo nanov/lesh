@@ -15,8 +15,14 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <string>
 #include <string_view>
+#include <thread>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
@@ -261,7 +267,9 @@ TEST_F(LuaReactor, ARunawayReactorIsStoppedReportedOnceAndTheLoopCarriesOn) {
 
 // `req:superseded()` is the yield, and it starts the budget again: a reactor
 // that polls between short pieces of work may run for far longer than the
-// budget in all.
+// budget in all. The pieces are paced on `os.clock()`, the process's CPU time,
+// which never runs slower than this thread's - the budget's clock (#363) - so
+// a 0.5 ms piece is at most 0.5 ms of the budget however loaded the machine.
 TEST_F(LuaReactor, AReactorThatPollsIsNeverStopped) {
 	ASSERT_TRUE(run("pieces = nil\n"
 	                "lesh.reactor{ name = 'polite', events = { 'buffer_changed' },\n"
@@ -283,6 +291,48 @@ TEST_F(LuaReactor, AReactorThatPollsIsNeverStopped) {
 	const std::string err = ::testing::internal::GetCapturedStderr();
 	EXPECT_TRUE(finished) << lua.last_error();
 	EXPECT_EQ(err.find("reactor polite: "), std::string::npos) << err;
+}
+
+// THE BUDGET IS CPU TIME (#363): a slice the kernel keeps off the core is not
+// a spin. A read of a FIFO stands in for the scheduler: the writer holds it
+// 60 ms, more than twice the budget, and the reactor spends no CPU waiting -
+// between two stretches long enough to reach the hook, the first of which
+// starts the budget and the second reads it. On the wall clock it was stopped.
+TEST_F(LuaReactor, ASliceKeptOffTheCoreIsNotASpin) {
+	const std::string fifo = dir.file("fifo");
+	ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+	ASSERT_TRUE(run("done = nil\n"
+	                "lesh.reactor{ name = 'patient', events = { 'buffer_changed' },\n"
+	                "  run = function(req)\n"
+	                "    local s = 0\n"
+	                "    for i = 1, 30000 do s = s + i end\n"
+	                "    local f = assert(io.open('" + fifo + "', 'r'))\n"
+	                "    assert(f:read(1) == 'x')\n"
+	                "    f:close()\n"
+	                "    for i = 1, 30000 do s = s + i end\n"
+	                "    done = true\n"
+	                "  end }"))
+		<< lua.last_error();
+	// The open blocks until the reactor opens its end, so the 60 ms start once
+	// the first stretch has run.
+	std::thread writer([&] {
+		const int fd = ::open(fifo.c_str(), O_WRONLY);
+		std::this_thread::sleep_for(std::chrono::milliseconds{60});
+		(void)::write(fd, "x", 1);
+		::close(fd);
+	});
+	start();
+	::testing::internal::CaptureStderr();
+	tty.type("a");
+	const bool finished = turn_until([&] { return run("assert(done)"); }, 5000);
+	const std::string err = ::testing::internal::GetCapturedStderr();
+	// A reactor that never reached its open would leave the writer blocked in
+	// its own; a reader that opens and closes releases it.
+	const int release = ::open(fifo.c_str(), O_RDONLY | O_NONBLOCK);
+	writer.join();
+	::close(release);
+	EXPECT_TRUE(finished) << lua.last_error();
+	EXPECT_EQ(err.find("reactor patient: "), std::string::npos) << err;
 }
 
 // The same for a fiber park: a `lesh.jit` reactor whose hot loop polls. The

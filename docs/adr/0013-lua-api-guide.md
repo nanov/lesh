@@ -261,6 +261,31 @@ a compiled loop and a `lesh.jit` reactor polling inside one. **Ctrl-C does not
 interrupt a compiled loop**, because compiled code skips the count hook the
 deadline check runs in.
 
+**A reactor's 25 ms budget is the thread's CPU time, not wall time** (#363,
+amending #309). The guard is a spin detector: it stops a reactor whose Lua runs
+25 ms without calling `req:superseded()`. Measured on the wall clock, it also
+stopped reactors that polled every half millisecond whenever a loaded machine
+kept the thread off the core for 25 ms between two polls; at load 20-30 that
+failed two merge gates, and under 48 busy processes on 12 cores the polling test
+failed 8 runs in 30. A reactor is not to blame for being descheduled. The
+budget now reads `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`, which counts user
+and system time. A reactor that really spins burns 25 ms of CPU and is still
+stopped (30 of 30 under the same load). Every slice runs on the host thread,
+and the budget is the difference from the slice's own start, read lazily at the
+first hook call, so a fiber parked in `req:superseded()` accrues nothing from
+the work done while it is parked. Time a reactor spends blocked in a call such as
+a read is not counted, but the wall clock never stopped those either: the hook
+fires between Lua instructions, not inside a call.
+
+The read is a syscall, not a commpage load: 87 ns against `CLOCK_MONOTONIC_RAW`'s
+14 ns, and `thread_info` costs 630 ns. It happens once every `kHookCount` (10,000)
+instructions, about 10 µs of interpreted work, so it costs under 1% there. The
+short reactor rows in `lesh_bench lua` never reach the hook and did not move. A
+100,000-iteration walk, which reads the clock about 20 times, measured 313-317 µs
+on both clocks, within the noise. The other clocks in `src/lua/` stay on wall
+time: the per-binding duration warning reports what the user waited, and timers
+and `lesh.run` deadlines are wall-clock by definition.
+
 **`lesh.complete.provider` is not built.** It opens the #94 provider door for
 Lua, and the C side of that door does not exist yet: `lesh_complete` reads one
 completer that the host wires up. Whether a provider replaces or adds to the
