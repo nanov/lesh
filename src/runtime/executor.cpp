@@ -81,6 +81,25 @@ private:
 	shell_state::zsh_frame _saved;
 };
 
+// `$0` for a function call or a dot script under functionargzero (#343),
+// read when the call starts as zsh's doshfunc reads it: with the option off
+// the caller's `$0` carries through, the caller's own name included.
+class argzero_guard : private unwind_canary::guard {
+public:
+	argzero_guard(shell_state& state, std::string_view name) noexcept
+		: _state(state), _saved(state.argzero_now()) {
+		if (state.opts().on(zsh_opt::opt::functionargzero))
+			state.set_argzero(name);
+	}
+	~argzero_guard() { _state.set_argzero(_saved); }
+	argzero_guard(const argzero_guard&) = delete;
+	argzero_guard& operator=(const argzero_guard&) = delete;
+
+private:
+	shell_state& _state;
+	std::string_view _saved;
+};
+
 // Tells the state a nested source's text is going away, on every way out of the
 // frame that owns it. See shell_state::forget_source (#234).
 class source_forgetter : private unwind_canary::guard {
@@ -365,7 +384,8 @@ int report_exec_failure(const char* name, int failure) {
 // command, a function and a pipeline stage. lesh answered 1, which is also what a
 // command that RAN and failed reports - and a redirection error means the command
 // never ran at all, so the two deserve different numbers.
-constexpr int kRedirectionError = 2;
+// redirection_error_status() answers it, or 1 after a nomatch failure (#338).
+[[maybe_unused]] constexpr int kRedirectionError = 2;
 // The status dash reports for `set -u` on an unset parameter and for `${x?}`.
 constexpr int kExpansionError = 2;
 // The status `.` reports when the script cannot be found or read. dash answers 2,
@@ -457,8 +477,15 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	                    (op_token.kind == token_kind::great || op_token.kind == token_kind::dgreat ||
 	                     op_token.kind == token_kind::clobber || op_token.kind == token_kind::less) &&
 	                    !_state.opts().on(zsh_opt::opt::ignorebraces);
+	// zsh globs a file operator's target too; under nomatch (#338) one that
+	// matches nothing is an error, and one that matches is the file it names.
+	const bool globbed = !braced && self.children_count == 1 && may_fail_to_match(target_text) &&
+	                     (op_token.kind == token_kind::great || op_token.kind == token_kind::dgreat ||
+	                      op_token.kind == token_kind::clobber || op_token.kind == token_kind::less);
 	if (braced) [[unlikely]] {
 		(void)ex.expand_word(t, t.child_of(self, 0), fields);
+	} else if (globbed) [[unlikely]] {
+		(void)ex.expand_globbed_target(target_text, fields);
 	} else {
 		// Reparse the target as a standalone word so the expander sees it whole.
 		const std::string_view expanded =
@@ -1323,7 +1350,7 @@ int tree_walking_executor::run_redirections_only(const tree& t, node_index n) {
 	int result_pipe[2];
 	if (pipe(result_pipe) == -1) {
 		report("pipe: %s", std::strerror(errno));
-		return kRedirectionError;
+		return redirection_error_status();
 	}
 	// Moved to 10 or above, same as save_fd and for the same reason: pipe(2)
 	// hands back the LOWEST free descriptors, and the command's OWN redirections
@@ -1345,7 +1372,7 @@ int tree_walking_executor::run_redirections_only(const tree& t, node_index n) {
 		report("fork: %s", std::strerror(errno));
 		close(result_pipe[0]);
 		close(result_pipe[1]);
-		return kRedirectionError;
+		return redirection_error_status();
 	}
 	if (pid == 0) {
 		close(result_pipe[0]);
@@ -1364,7 +1391,7 @@ int tree_walking_executor::run_redirections_only(const tree& t, node_index n) {
 		finish_orphan_writers();
 		// _exit, not exit: no EXIT trap and no buffers, because this subshell is
 		// implicit and never ran a command of its own.
-		_exit(ok ? 0 : kRedirectionError);
+		_exit(ok ? 0 : redirection_error_status());
 	}
 	close(result_pipe[1]);
 	place_in_group(pid, pid);
@@ -2026,6 +2053,7 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 		case node_kind::for_loop:      return run_for(t, n);
 		case node_kind::arith_command: return run_arith_command(t, n);
 		case node_kind::for_arith:     return run_for_arith(t, n);
+		case node_kind::repeat_loop:   return run_repeat(t, n);
 		case node_kind::case_clause:   return run_case(t, n);
 		case node_kind::conditional:   return run_conditional(t, n);
 		case node_kind::brace_group: {
@@ -2044,7 +2072,7 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 				restore_fds(saved);
 				// POSIX: a redirection error on a COMPOUND command does not exit a
 				// non-interactive shell, unlike one on a special builtin.
-				return kRedirectionError;
+				return redirection_error_status();
 			}
 			// run_node, not run_compound_list: a written brace group's child IS a
 			// compound_list, but a synthesised one wraps whatever construct carried
@@ -2328,8 +2356,9 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 		// there is nothing to iterate and nothing to decide from. It was REPORTED
 		// and then ignored: `sh -u -c 'for i in $nope; do echo x; done; echo reached'`
 		// printed the diagnostic and then `reached`, where dash stops at 2 (#39).
+		check_csh_null_glob(ex);
 		if (expansion_failed(ex))
-			return kExpansionError;
+			return ex.zsh_error() ? 1 : kExpansionError;
 	}
 
 	// After the word list is expanded, not before: the words are evaluated once,
@@ -2456,6 +2485,43 @@ int tree_walking_executor::run_for_arith(const tree& t, node_index n) {
 		}
 		if (arith_clause(step, 0) == 2)
 			return 2;
+	}
+	return status;
+}
+
+// zsh's `repeat word body` (#344): the word expanded and evaluated as
+// arithmetic, and the body run that many times - none for zero, a negative
+// count or an unset name. Status 0 when it never ran.
+int tree_walking_executor::run_repeat(const tree& t, node_index n) {
+	const node& self = t[n];
+	if (self.children_count < 2)
+		return 0;
+	expander ex = make_expander();
+	tl::arena_array<std::string_view> fields{_pool, 2};
+	ex.expand_word(t, t.child_of(self, 0), fields);
+	if (expansion_failed(ex))
+		return ex.zsh_error() ? 1 : kExpansionError;
+	tl::string text;
+	for (size_t i = 0; i < fields.size(); ++i) {
+		if (i != 0)
+			text += ' ';
+		text.append(fields[i]);
+	}
+	int64_t count = 0;
+	if (std::string_view{text}.find_first_not_of(" \t\n") != std::string_view::npos &&
+	    ex.evaluate_arithmetic_command(text, count) != expansion_status::ok)
+		return 1;
+	const loop_scope inside{*this};
+	int status = 0;
+	for (int64_t i = 0; i < count && static_cast<uint64_t>(i) < kMaxLoopIterations; ++i) {
+		status = run_node(t, t.child_of(self, 1));
+		if (_exit_requested)
+			return status;
+		if (_flow != control_flow::normal) {
+			bool should_break = false;
+			if (!consume_loop_flow(should_break) || should_break || _flow != control_flow::normal)
+				return status;
+		}
 	}
 	return status;
 }
@@ -2890,6 +2956,7 @@ bool tree_walking_executor::run_dot_script(std::string_view operand, int& status
 	{
 		// zsh names the file too, even from inside a function.
 		const zsh_frame_guard frame{_state, {}};
+		const argzero_guard zero{_state, operand};
 		status = run_source(source, /*echo_as_read=*/true, path);
 	}
 	// zsh's error abort stops at a dot script too, which returns 126: zsh's
@@ -3010,6 +3077,7 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 	{
 		// zsh names the function and counts lines from its definition.
 		const zsh_frame_guard frame{_state, {argv[0], target.tree->first_line()}};
+		const argzero_guard zero{_state, argv[0]};
 		status = run_node(*target.tree, target.body);
 	}
 	_state.leave_function_scope(sticky);
@@ -3310,6 +3378,8 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	_saw_extended_assignment = false;
 	// Published to the state once argv holds their names - see below.
 	tl::vector<shell_state::declaration_operand> operands;
+	// Whether the command's name had expanded before a pattern failed (#338).
+	bool named_before_failure = false;
 
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		const node_index child = t.child_of(self, i);
@@ -3346,8 +3416,30 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 		(void)ex.expand_word(t, child, fields);
 		// A word that expanded to no fields at all names no utility, so it leaves
 		// the scan where it was rather than settling it on nothing.
+		// zsh stops at the first pattern that matched nothing (#338).
+		if (ex.zsh_error()) [[unlikely]] {
+			named_before_failure = before != 0;
+			break;
+		}
 		if (fields.size() > before)
 			declaration.note_expanded_word(fields[before]);
+	}
+
+	if (ex.globbed()) [[unlikely]]
+		check_csh_null_glob(ex);
+	// zsh expands an EXTERNAL command's words in the child it forked, so nomatch
+	// there fails that command, status 1, and nothing is abandoned: `/bin/echo
+	// *.none; echo after` prints `after` in `zsh -f`, and `command` always names
+	// an external command. A builtin's or a function's words abort (#338).
+	if (named_before_failure && ex.unmatched_glob() &&
+	    _state.opts().on(zsh_opt::opt::errorabort)) [[unlikely]] {
+		const std::string_view name = fields[0];
+		if (name == "command" || (classify_builtin(_state, name) == builtin_kind::none &&
+		                          !_state.has_function(name))) {
+			_expansion_error = true;
+			_no_match = true;
+			return false;
+		}
 	}
 
 	// `set -u` on an unset parameter, or `${x?}`, must stop the command rather
@@ -3584,6 +3676,75 @@ bool tree_walking_executor::spawn_lane_fits(const spawn_context& ctx, const tree
 	return redirections_fit_spawn(t, command);
 }
 
+// A word as written that may be a pattern (#338): an unquoted `*` or `?`, or a
+// `[` with a `]` after it, outside every quote and expansion - `$?`, `${o#*}`
+// and a lone `[` are not. Under globsubst any expansion may be one too.
+// Conservative where it cannot tell, which only costs a fork.
+bool tree_walking_executor::may_glob(std::string_view text) const noexcept {
+	const bool values = _state.opts().on(zsh_opt::opt::globsubst);
+	for (size_t i = 0; i < text.size(); ++i) {
+		switch (text[i]) {
+			case '\\':
+				++i;
+				break;
+			case '\'':
+				i = text.find('\'', i + 1);
+				if (i == std::string_view::npos)
+					return false;
+				break;
+			case '"':
+				for (++i; i < text.size() && text[i] != '"'; ++i)
+					if (text[i] == '\\')
+						++i;
+				break;
+			case '`':
+				return true;
+			case '$': {
+				if (values)
+					return true;
+				if (i + 1 >= text.size())
+					break;
+				const char open = text[i + 1];
+				if (open != '{' && open != '(') {
+					++i;   // `$?`, `$#`, `$*`, or the first byte of a name
+					if (!string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(open)))
+						break;
+					while (i + 1 < text.size() &&
+					       string_utils::is_valid_var_name_non_first_char(
+							   static_cast<unsigned char>(text[i + 1])))
+						++i;
+					// zsh's unbraced `$f[1]` is a subscript.
+					if (i + 1 < text.size() && text[i + 1] == '[' &&
+					    !_state.opts().on(zsh_opt::opt::ksharrays)) {
+						const size_t close = text.find(']', i + 1);
+						if (close != std::string_view::npos)
+							i = close;
+					}
+					break;
+				}
+				const char close = open == '{' ? '}' : ')';
+				int depth = 0;
+				for (++i; i < text.size(); ++i) {
+					if (text[i] == open)
+						++depth;
+					else if (text[i] == close && --depth == 0)
+						break;
+				}
+			} break;
+			case '*':
+			case '?':
+				return true;
+			case '[':
+				if (text.find(']', i + 1) != std::string_view::npos)
+					return true;
+				break;
+			default:
+				break;
+		}
+	}
+	return false;
+}
+
 bool tree_walking_executor::redirections_fit_spawn(const tree& t, node_index command) const {
 	// THE REDIRECTIONS RUN IN THIS PROCESS, around the spawn, by the same code
 	// that runs them around a builtin. That is what makes an error the same
@@ -3645,7 +3806,8 @@ bool tree_walking_executor::redirections_fit_spawn(const tree& t, node_index com
 		// so an unquoted `$out` holding a space or a `*` names the file it names
 		// in both lanes, and an empty one fails the open in both.
 		const std::string_view target = t.text_of_token(t.token_at(r.last_token));
-		if (!expands_without_effects(target, _state.opts().error_on_unset))
+		if (!expands_without_effects(target, _state.opts().error_on_unset) ||
+		    may_fail_to_match(target))
 			return false;
 		const token_kind op = syntax::redirect_operator(t, r).kind;
 		switch (op) {
@@ -3700,7 +3862,7 @@ tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const sp
 	}
 	if (!apply_redirections(t, command, &saved)) {
 		restore_fds(saved);
-		return {.pid = 0, .status = kRedirectionError};
+		return {.pid = 0, .status = redirection_error_status()};
 	}
 
 	// WHAT `become_command` DOES TO THE CHILD'S SIGNALS, AS ATTRIBUTES.
@@ -3992,7 +4154,7 @@ void tree_walking_executor::become_command(tl::arena_array<char*>& argv, exec_pl
 	// `> file` on a pipeline stage overrides the pipe - which is what POSIX
 	// requires and what `a | b > out` means.
 	if (t != nullptr && !apply_redirections(*t, command, nullptr))
-		_exit(kRedirectionError);
+		_exit(redirection_error_status());
 	fork_command_from_writers();
 
 	// A redirection operand can WRITE a variable - `cmd >${x=f}` with x exported
@@ -4015,9 +4177,15 @@ namespace {
 // assignment, so a `*` or a `{` is a byte like any other there. `x=1` is the most
 // common command in a script, and it no longer builds an expander.
 bool is_plain_assignment_value(std::string_view value) noexcept {
-	for (const char c : value)
+	char before = ':';
+	for (const char c : value) {
 		if (c == '$' || c == '`' || c == '\\' || c == '\'' || c == '"' || c == '~')
 			return false;
+		// zsh's `=cmd`, first or after a `:` (#342).
+		if (c == '=' && before == ':')
+			return false;
+		before = c;
+	}
 	return true;
 }
 
@@ -4211,6 +4379,7 @@ bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index 
 		tl::arena_array<std::string_view> elements{_pool, 8};
 		for (uint32_t i = 0; i < self.children_count; ++i)
 			(void)ex.expand_word(t, t.child_of(self, i), elements);
+		check_csh_null_glob(ex);
 		// Checked BEFORE anything lands, as a scalar assignment's is.
 		if (expansion_failed(ex))
 			return true;
@@ -4356,7 +4525,7 @@ int tree_walking_executor::apply_assignments_in_order(const tree& t, node_index 
 			// `sh -u -c 'x=${y}'` rather than assigning the empty string it never
 			// managed to expand.
 			if (_expansion_error)
-				return kExpansionError;
+				return _no_match ? 1 : kExpansionError;
 			if (!apply_assignment_parts(parts))
 				return assignment_error();
 			// Joined only for `set -x`, the one reader of `traced` (#326).
@@ -4366,7 +4535,7 @@ int tree_walking_executor::apply_assignments_in_order(const tree& t, node_index 
 			if (!apply_extended_assignment(t, child, blocks, traced))
 				return assignment_error();
 			if (_expansion_error)
-				return kExpansionError;
+				return _no_match ? 1 : kExpansionError;
 		}
 	}
 	return 0;
@@ -4684,6 +4853,26 @@ tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
 	return opts;
 }
 
+bool tree_walking_executor::command_path(std::string_view name, tl::string& out) const {
+	if (name.find('/') != std::string_view::npos) {
+		const tl::nul_terminated path{name};
+		struct stat st {};
+		if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || access(path.c_str(), X_OK) != 0)
+			return false;
+		out.assign(name);
+		return true;
+	}
+	// The command table first, as zsh's: `hash foo=/bin/cat` makes `=foo` that.
+	std::string_view path_value;
+	if (!_state.lookup("PATH", path_value))
+		path_value = "/usr/bin:/bin";
+	if (const char* hashed = _state.commands().find(name, path_value)) {
+		out.assign(std::string_view{hashed});
+		return true;
+	}
+	return search_path_for(name, false, out);
+}
+
 bool tree_walking_executor::search_path_for(std::string_view name, bool standard,
                                            tl::string& out) const {
 	std::string_view path_value = standard_path();
@@ -4890,7 +5079,7 @@ bool tree_walking_executor::try_run_executor_builtin(
 		// reached'` exits 2 without printing `reached`, while a regular builtin in
 		// the same position reports 2 and carries on. `command eval ...` demotes it,
 		// which is what cmd.present records.
-		status = kRedirectionError;
+		status = redirection_error_status();
 		if (special && !cmd.present && !_state.interactive())
 			_exit_requested = true;
 	} else if (refused) {
@@ -5086,13 +5275,14 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	const operand_scope operands_of_this_command{_state, argv};
 	tl::arena_array<std::string_view> assignments{_pool, 4};
 	_expansion_error = false;
+	_no_match = false;
 	const bool has_command = build_argv(t, n, argv, blocks, &assignments);
 	// An expansion that failed fatally - `set -u` on an unset parameter, or
 	// `${x?}` - must not go on to run anything. build_argv has already arranged
 	// for a non-interactive shell to stop; all that is left is the status, which
-	// dash reports as 2.
+	// dash reports as 2, and zsh's nomatch as 1.
 	if (_expansion_error)
-		return kExpansionError;
+		return _no_match ? 1 : kExpansionError;
 
 	if (!has_command) {
 		// The redirections come first, and only their success lets the assignments
@@ -5270,7 +5460,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			flush_command_streams();
 		restore_fds(saved);
 		if (!ok)
-			return kRedirectionError;
+			return redirection_error_status();
 		if (refused)
 			return assignment_error();
 		if (ran)
@@ -5350,7 +5540,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 				result.status = 127;
 			}
 		} else if (!ok) {
-			result.status = kRedirectionError;
+			result.status = redirection_error_status();
 			// POSIX 2.8.1: a redirection error on a SPECIAL builtin exits a
 			// non-interactive shell; on a regular one it does not. Verified against
 			// dash, which exits 2 for `: </missing` and reports 2 and continues for
@@ -5508,6 +5698,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 	const operand_scope operands_of_this_command{_state, argv};
 	tl::arena_array<std::string_view> assignments{_pool, 4};
 	_expansion_error = false;
+	_no_match = false;
 	const bool has_command = build_argv(t, stage, argv, blocks, &assignments);
 	// A fatal expansion error - `${x?}`, or `set -u` on an unset parameter - stops
 	// the shell it happens in, and that shell is THIS one: the stage's subshell.
@@ -5515,7 +5706,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 	// so the command after the pipeline never ran; dash reports 2 for the stage and
 	// carries on.
 	if (_expansion_error)
-		return kExpansionError;
+		return _no_match ? 1 : kExpansionError;
 
 	if (!has_command) {
 		// No command name still performs the redirections and the assignments, in a
@@ -5523,7 +5714,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 		// rather than through run_redirections_only, which forks one of its own.
 		// The stage used to be skipped entirely, so `echo a | >out` created no file.
 		if (has_redirections(t, stage) && !apply_redirections(t, stage, nullptr))
-			return kRedirectionError;
+			return redirection_error_status();
 		tl::arena_array<std::string_view> traced{_pool, 4};
 		if (const int refused = apply_assignments_in_order(t, stage, blocks, traced); refused != 0)
 			return refused;
@@ -5568,7 +5759,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 		// redirection has to make the STAGE fail, and discarding the result ran the
 		// builtin anyway, on the unredirected fds.
 		if (!apply_redirections(t, stage, nullptr))
-			return kRedirectionError;
+			return redirection_error_status();
 		// POSIX 2.9.1 order for the stage too: the redirections, then the
 		// assignments, then the command. THE PREFIX REACHED NEITHER DISPATCH BELOW
 		// (#227): run_simple_command applies it before its try_run_builtin and its
@@ -6025,7 +6216,8 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, tl::arena_ar
 	if (const node_index redirect = lone_input_redirection(inner); redirect != syntax::no_node) {
 		const std::string_view operand =
 			inner.text_of_token(inner.token_at(inner[redirect].last_token));
-		if (!expands_without_effects(operand, _state.opts().error_on_unset))
+		if (!expands_without_effects(operand, _state.opts().error_on_unset) ||
+		    may_fail_to_match(operand))
 			return false;
 		const origin_guard origin{_state};
 		_state.set_command_origin(inner, inner.span_of(inner[redirect]).offset);
@@ -6059,7 +6251,8 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, tl::arena_ar
 		switch (child.kind) {
 			case node_kind::word:
 			case node_kind::assignment:
-				if (!expands_without_effects(inner.text_of(child), nounset))
+				if (!expands_without_effects(inner.text_of(child), nounset) ||
+				    may_fail_to_match(inner.text_of(child)))
 					return false;
 				break;
 			case node_kind::redirect:

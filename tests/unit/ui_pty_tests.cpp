@@ -2757,7 +2757,7 @@ TEST(UiPtyExecution, ControlCDuringAReadAbandonsTheLineAndAssignsNothingInBothMo
 				<< shell.seen();
 			EXPECT_EQ(shell.count_of("in-f-2"), 0u) << mode_name(execution);
 
-			shell.type("echo got=[$x] st=$?\r");
+			shell.type("echo \"got=[$x] st=$?\"\r");
 			EXPECT_TRUE(shell.wait_for("got=[old] st=130"))
 				<< mode_name(execution) << ": `" << line << "`; saw: " << shell.seen();
 		}

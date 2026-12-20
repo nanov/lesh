@@ -4,6 +4,8 @@
 #include "substrate/char_utils.h"
 #include "substrate/numeric.h"
 
+#include <iterator>
+
 
 namespace lesh::runtime {
 
@@ -102,17 +104,31 @@ namespace {
 	return b == -1 ? 0 : a % b;
 }
 
-// The binary operators below the ternary, by C's precedence, which POSIX
-// requires. Higher binds tighter. `**` is not here: it sits between the unary
-// operators and `*` and is right associative, so parse_power owns it.
+// The binary operators below the ternary. `**` is right associative; every
+// other one is left associative.
 enum class binary_op : uint8_t {
 	none, logical_or, logical_and, bit_or, bit_xor, bit_and, eq, ne,
-	lt, le, gt, ge, shl, shr, add, sub, mul, div, mod,
+	lt, le, gt, ge, shl, shr, add, sub, mul, div, mod, pow, count_,
 };
+
+// THE TWO PRECEDENCE TABLES (#340), higher binding tighter, indexed by
+// binary_op. C's, which POSIX requires and cprecedences selects, puts `**`
+// just below the unary operators. zsh's own (its math.c z_prec, and the
+// manual's "Arithmetic Evaluation") binds the shifts, then `&`, `^` and `|`,
+// tighter than `**`, and `**` tighter than `*`: `1 << 2 + 1` is 5 and
+// `1 & 2 == 2` is 0. The unary operators bind tighter than either table.
+inline constexpr uint8_t kCPrecedence[] = {
+	0, 1, 2, 3, 4, 5, 6, 6, 7, 7, 7, 7, 8, 8, 9, 9, 10, 10, 10, 11,
+};
+inline constexpr uint8_t kZshPrecedence[] = {
+	0, 1, 2, 8, 9, 10, 3, 3, 4, 4, 4, 4, 11, 11, 5, 5, 6, 6, 6, 7,
+};
+static_assert(std::size(kCPrecedence) == static_cast<size_t>(binary_op::count_));
+static_assert(std::size(kZshPrecedence) == static_cast<size_t>(binary_op::count_));
 
 struct binary_token {
 	binary_op op;
-	uint8_t precedence;  // 0 for none
+	uint8_t precedence;  // C's; the evaluator reads its own table. 0 for none
 	uint8_t length;
 };
 
@@ -120,7 +136,7 @@ struct binary_token {
 // Each answer is the one the recursive descent this replaced gave, operator by
 // operator: `|=`, `^=`, `&=`, `*=` and `<<=` read as their FIRST operator - an
 // assignment is only one at the start of an assignment, so `1|=2` is `|`
-// followed by a malformed operand - and `**` is not infix at all here.
+// followed by a malformed operand.
 [[nodiscard]] inline binary_token classify_binary(const char* p, const char* end) noexcept {
 	if (p == end)
 		return {binary_op::none, 0, 0};
@@ -150,7 +166,7 @@ struct binary_token {
 		case '+': return {binary_op::add, 9, 1};
 		case '-': return {binary_op::sub, 9, 1};
 		case '*':
-			return next == '*' ? binary_token{binary_op::none, 0, 0}
+			return next == '*' ? binary_token{binary_op::pow, 11, 2}
 			                   : binary_token{binary_op::mul, 10, 1};
 		case '/': return {binary_op::div, 10, 1};
 		case '%': return {binary_op::mod, 10, 1};
@@ -242,8 +258,10 @@ struct assignment_token {
 // outside stays skipped however its own conditions come out.
 class evaluator {
 public:
-	evaluator(std::string_view text, arithmetic_variables& vars) noexcept
-		: _p(text.data()), _end(text.data() + text.size()), _vars(vars) {}
+	evaluator(std::string_view text, arithmetic_variables& vars, uint8_t mode) noexcept
+		: _p(text.data()), _end(text.data() + text.size()), _vars(vars),
+		  _mode(mode),
+		  _precedence((_mode & arith_c_precedences) != 0 ? kCPrecedence : kZshPrecedence) {}
 
 	arithmetic_result run() noexcept {
 		const int64_t value = parse_comma();
@@ -259,6 +277,8 @@ private:
 	const char* _p;
 	const char* _end;
 	arithmetic_variables& _vars;
+	uint8_t _mode;
+	const uint8_t* _precedence;
 	bool _failed = false;
 	bool _refused = false;
 	// False while parsing an operand a short-circuit skipped. See the note above
@@ -413,7 +433,6 @@ private:
 				return 0;
 			value = name_operand(name);
 		}
-		value = power_tail(value);
 		return conditional_tail(climb(value, 1));
 	}
 
@@ -491,7 +510,7 @@ private:
 	}
 
 	int64_t parse_binary(uint8_t min_precedence) noexcept {
-		return climb(parse_power(), min_precedence);
+		return climb(parse_unary(), min_precedence);
 	}
 
 	// Precedence climbing from a parsed left operand: every operator at least as
@@ -501,11 +520,21 @@ private:
 		for (;;) {
 			skip_blanks();
 			const binary_token t = classify_binary(_p, _end);
-			if (t.precedence < min_precedence || t.op == binary_op::none)
+			const uint8_t precedence = _precedence[static_cast<size_t>(t.op)];
+			if (precedence < min_precedence || t.op == binary_op::none)
 				return value;
 			_p += t.length;
-			const auto tighter = static_cast<uint8_t>(t.precedence + 1);
+			const auto tighter = static_cast<uint8_t>(precedence + 1);
 			switch (t.op) {
+				case binary_op::pow: {
+					// Right associative: the right operand takes another `**` at
+					// this same level, so this recursion is bounded like every
+					// other recursive production.
+					const nesting level{*this};
+					if (level.too_deep)
+						return 0;
+					value = power(value, parse_binary(precedence));
+				} break;
 				case binary_op::logical_or: {
 					// A true left operand settles the answer, so the right one is
 					// skipped - `$((1 || (x=1)))` must not assign.
@@ -565,23 +594,6 @@ private:
 			case binary_op::mul: return wrap_mul(a, b);
 			default: return b;
 		}
-	}
-
-	// `**`, bash's and zsh's: right associative, tighter than `*` and looser than
-	// the unary operators - `-3**2` is 9 in both.
-	int64_t parse_power() noexcept { return power_tail(parse_unary()); }
-
-	int64_t power_tail(int64_t base) noexcept {
-		skip_blanks();
-		if (peek() != '*' || peek(1) != '*')
-			return base;
-		_p += 2;
-		// Right associative, so this recurses on its right operand: bounded like
-		// every other recursive production.
-		const nesting level{*this};
-		if (level.too_deep)
-			return 0;
-		return power(base, parse_power());
 	}
 
 	int64_t parse_unary() noexcept {
@@ -657,11 +669,13 @@ private:
 
 	int64_t parse_number() noexcept {
 		// C bases, as POSIX requires: 0x hex, leading 0 octal, otherwise decimal.
+		// Without octalzeroes a leading 0 is decimal, as in zsh (#339).
 		uint64_t base = 10;
 		if (peek() == '0' && (peek(1) == 'x' || peek(1) == 'X')) {
 			base = 16;
 			_p += 2;
-		} else if (peek() == '0' && peek(1) >= '0' && peek(1) <= '7') {
+		} else if (peek() == '0' && peek(1) >= '0' && peek(1) <= '7' &&
+		           (_mode & arith_octal_zeroes) != 0) {
 			base = 8;
 			++_p;
 		}
@@ -696,7 +710,13 @@ private:
 
 arithmetic_result evaluate(std::string_view expression,
                            arithmetic_variables& vars) noexcept {
-	evaluator e{expression, vars};
+	evaluator e{expression, vars, vars.arithmetic_mode()};
+	return e.run();
+}
+
+arithmetic_result evaluate(std::string_view expression, arithmetic_variables& vars,
+                           uint8_t mode) noexcept {
+	evaluator e{expression, vars, mode};
 	return e.run();
 }
 

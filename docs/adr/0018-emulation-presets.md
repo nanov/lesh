@@ -53,10 +53,10 @@ Each carries OPT_EMULATE, so `emulate sh` resets it as it resets zsh's
 behaviour rows. Rows are numbered across both tables (zsh's first), and
 `setopt`, `emulate`, `emulate -l`, `[[ -o ]]` and the listing read both.
 
-**What lesh reads is one word.** The seventeen rows lesh's behaviour reads
-(`shwordsplit`, `globsubst`, `ksharrays`, `posixidentifiers`,
-`posixbuiltins`, `bashrematch`, `casematch`, `ignorebraces`, the three
-`local*` rows and the six above) live in `options::flags`, a `uint32_t`
+**What lesh reads is one word.** The thirty rows lesh's behaviour reads
+(`kOptNames` in `runtime/zsh_options.h`, among them `shwordsplit`,
+`globsubst`, `ksharrays`, the three `local*` rows, the six above and the
+nine of #338-#344) live in `options::flags`, a `uint32_t`
 indexed by `zsh_opt::opt`. A read is one AND. The expander copies the word once
 when it is built, and `[[` no longer looks anything up per evaluation:
 `zsh_option_on()`'s row-to-home table is built at compile time from the two
@@ -115,16 +115,23 @@ lesh preset; a unit test asserting POSIX's answer installs sh.
   status 1; `-nt`/`-ot` with a missing file are false, in `test` and `[` too;
   `$-` carries `b` (`notify`). A script that wants sh says `emulate sh` or
   runs as `sh`.
-- **Seven behaviours exist only the sh way.** `nomatch`, `octalzeroes`,
-  `cprecedences`, `bsdecho`, `equals`, `functionargzero` and `shortloops`: the
-  lesh preset sets zsh's value, and `setopt` reports it, but lesh still behaves
-  as sh does. Each is its own ticket (D12). There were nine until
-  `shwordsplit` and `globsubst` were built for every expansion (#336, #337):
+- **The seven behaviours that existed only the sh way are built** (#338-#344).
+  `nomatch` (with `nullglob` and `cshnullglob`), `octalzeroes`,
+  `cprecedences`, `bsdecho`, `equals`, `functionargzero` and `shortloops`
+  (with `shortrepeat`) are each read from the word, so the lesh preset behaves
+  as `zsh -f` does and the sh and bash presets as before. zsh's alternate loop
+  forms (`for x (a b)`, a brace body, `repeat`, `foreach ... end`) are its
+  grammar rather than an option, and zsh takes them under every emulation;
+  real bash and ksh take a for loop's brace body too. Every preset parses
+  them except sh's, which refuses them as dash does. That is the one place
+  the sh preset parts from `zsh -c 'emulate sh'` on grammar: setting
+  shortloops or shortrepeat there brings the forms back with the short
+  bodies, which follow the option bit in any preset, as zsh's do. Before these, `shwordsplit` and `globsubst` were
+  built for every expansion (#336, #337):
   without them an unquoted scalar, an operator's result and each positional
   parameter are one field, an empty one none, and a value is never a pattern,
   to a glob or to a `case`, trim or replacement pattern. A command substitution
-  still splits, as zsh's does; arithmetic does not. `${=x}` and `${~x}`, which
-  force either for one expansion, are not built.
+  still splits, as zsh's does; arithmetic does not. `${=x}` and `${~x}` force either for one expansion.
 - **`ksharrays` is built in full** (#345; this bullet said it was not, until
   then). Under it subscripts count from 0 and a name without one is its first
   element, `$a` = `${a[0]}`, for reads, element writes, `typeset`, `unset`,

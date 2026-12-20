@@ -34,9 +34,13 @@ namespace lesh::runtime {
 // - so it is owned by whatever owns `out`, which is the only scope that knows how
 // long the fields are read for (#226). The walk's own scratch - the pathnames of
 // the directories it passes through - lands in the same arena and lives as long.
+//
+// `keep_unmatched` false appends NOTHING when nothing matched, for zsh's
+// nullglob and nomatch (#338); the caller tells by the size of `out`.
 [[nodiscard]] bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
                                     std::string_view quote_removed,
-                                    tl::arena_array<std::string_view>& out);
+                                    tl::arena_array<std::string_view>& out,
+                                    bool keep_unmatched = true);
 
 [[nodiscard]] inline bool expand_pathnames(tl::arena_blocks& blocks, std::string_view word,
                                            tl::arena_array<std::string_view>& out) {

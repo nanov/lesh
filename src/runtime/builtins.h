@@ -723,6 +723,8 @@ builtin_result builtin_printf(shell_state& state, char** argv);
 
 // `print` (#294), zsh's, defined in builtin_print.cpp.
 builtin_result builtin_print(shell_state& state, char** argv);
+// zsh's `echo`, which `echo` is when bsdecho is off (#341); same file.
+builtin_result zsh_echo(shell_state& state, char** argv);
 
 // `typeset`, `declare`, `local`, `integer`, `setopt` and `unsetopt` (#285),
 // defined in builtin_typeset.cpp.

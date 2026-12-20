@@ -307,6 +307,8 @@ private:
 	// the path `command -p` guarantees over $PATH.
 	[[nodiscard]] bool search_path_for(std::string_view name, bool standard,
 	                                   tl::string& out) const;
+	// zsh's `=cmd` (#342): see command_runner::command_path.
+	[[nodiscard]] bool command_path(std::string_view name, tl::string& out) const;
 
 	// Runs one already-parsed tree, WITHOUT the EXIT trap: read a command at a
 	// time, the trap belongs at the end of the input rather than at the end of
@@ -354,6 +356,7 @@ private:
 	// `(( ))` and `for (( ))` (#347).
 	int run_arith_command(const syntax::tree& t, syntax::node_index n);
 	int run_for_arith(const syntax::tree& t, syntax::node_index n);
+	int run_repeat(const syntax::tree& t, syntax::node_index n);
 	// One clause of an arithmetic command: 0 for non-zero, 1 for zero, 2 for
 	// an expression the evaluator refused. A blank clause is `empty_status`.
 	int arith_clause(std::string_view text, int empty_status);
@@ -457,6 +460,10 @@ private:
 		if (!ex.fatal_error())
 			return false;
 		_expansion_error = true;
+		if (ex.zsh_error()) [[unlikely]] {
+			no_match_failed();
+			return true;
+		}
 		if (!_state.interactive())
 			_exit_requested = true;
 		return true;
@@ -495,12 +502,44 @@ private:
 	// `_exit_requested`, the unwind every construct already stops for, and
 	// `_aborting` says that this one is to be contained. Returns 1.
 	int abort_to_eval();
+	// zsh's nomatch (#338), already reported: zsh's error abort under
+	// errorabort, as for a refused readonly write, and otherwise the fatal
+	// expansion error POSIX makes of any other. `_no_match` makes the command's
+	// status 1, zsh's, rather than 2.
+	[[gnu::cold]] void no_match_failed() noexcept {
+		_no_match = true;
+		if (_state.opts().on(zsh_opt::opt::errorabort))
+			(void)abort_to_eval();
+		else if (!_state.interactive())
+			_exit_requested = true;
+	}
+	// Whether a redirection operand or a `$( )` body word may glob under
+	// nomatch (#338), or be an `=cmd` under equals (#342), and so fail: such a
+	// one keeps its fork, where the failure belongs to the child, and a file
+	// operator's target goes through expand_globbed_target. See may_glob.
+	[[nodiscard]] bool may_fail_to_match(std::string_view text) const noexcept {
+		if (text.size() > 1 && text[0] == '=' && _state.opts().on(zsh_opt::opt::equals))
+			[[unlikely]]
+			return true;
+		return _state.opts().on(zsh_opt::opt::nomatch) && may_glob(text);
+	}
+	[[nodiscard]] bool may_glob(std::string_view text) const noexcept;
+	// zsh's cshnullglob (#338): a command, `for` list or array whose patterns
+	// all matched nothing fails as nomatch does, worded `no match`.
+	void check_csh_null_glob(expander& ex) noexcept {
+		if (ex.every_pattern_failed() && _state.opts().on(zsh_opt::opt::cshnullglob) &&
+		    !_state.opts().on(zsh_opt::opt::nullglob) && !ex.fatal_error()) [[unlikely]]
+			ex.report_csh_no_match();
+	}
+	// A redirection's failure status: 2, POSIX's, or 1 when it was nomatch's.
+	[[nodiscard]] int redirection_error_status() const noexcept { return _no_match ? 1 : 2; }
 	// Where an `eval`, a dot script or a prompt line contains that abort:
 	// true when one reached it, having cleared it.
 	[[nodiscard]] bool contain_abort() noexcept {
 		if (!_aborting)
 			return false;
 		_aborting = false;
+		_no_match = false;
 		_exit_requested = false;
 		return true;
 	}
@@ -961,6 +1000,9 @@ private:
 		                                    tl::arena_array<char>& out) override {
 			return _owner.capture(code, out);
 		}
+		bool command_path(std::string_view name, tl::string& out) override {
+			return _owner.command_path(name, out);
+		}
 	private:
 		tree_walking_executor& _owner;
 	};
@@ -1023,6 +1065,8 @@ private:
 	// the start of every simple command, so it answers about THIS command and not
 	// about one three constructs ago.
 	bool _expansion_error = false;
+	// The expansion error was nomatch's, whose status is 1 (#338).
+	bool _no_match = false;
 	// Set by build_argv when the command holds an extended assignment (#283), so
 	// the common command pays nothing to ask whether it does.
 	bool _saw_extended_assignment = false;

@@ -15,6 +15,8 @@ public:
 	std::map<std::string, int64_t> values;
 	// Names that refuse a write, standing in for a readonly variable.
 	std::set<std::string> refusing;
+	uint8_t mode = arith_octal_zeroes | arith_c_precedences;
+	uint8_t arithmetic_mode() const noexcept override { return mode; }
 	int64_t get(std::string_view name) const override {
 		const auto it = values.find(std::string(name));
 		return it == values.end() ? 0 : it->second;
@@ -57,6 +59,30 @@ TEST_F(ArithmeticTest, BasesFollowC) {
 	EXPECT_EQ(eval("0X1F"), 31);
 	EXPECT_EQ(eval("010"), 8) << "a leading zero is octal";
 	EXPECT_EQ(eval("10"), 10);
+}
+
+// Without cprecedences, zsh's default, zsh's table (#340): the shifts and
+// the bitwise operators bind tighter than `**`, `**` tighter than `*`.
+TEST_F(ArithmeticTest, ZshPrecedenceWithoutCPrecedences) {
+	EXPECT_EQ(eval("1 << 2 + 1"), 8) << "C's table by default";
+	vars.mode = arith_octal_zeroes;
+	EXPECT_EQ(eval("1 << 2 + 1"), 5);
+	EXPECT_EQ(eval("1 & 2 == 2"), 0);
+	EXPECT_EQ(eval("7 - 1 | 8 / 2"), 3);
+	EXPECT_EQ(eval("2 ** 3 | 1"), 8);
+	EXPECT_EQ(eval("2 * 3 ** 2"), 18);
+	EXPECT_EQ(eval("2 ** 3 ** 2"), 512) << "still right associative";
+	EXPECT_EQ(eval("-2 ** 2"), 4) << "unary binds tighter";
+	EXPECT_EQ(eval("1 || 0 && 0"), 1);
+}
+
+// Without octalzeroes, zsh's default, a leading zero is decimal (#339).
+TEST_F(ArithmeticTest, LeadingZeroIsDecimalWithoutOctalZeroes) {
+	vars.mode = arith_c_precedences;
+	EXPECT_EQ(eval("010"), 10);
+	EXPECT_EQ(eval("-010 + 08"), -2);
+	EXPECT_EQ(eval("0x10"), 16) << "hex is unaffected";
+	EXPECT_EQ(eval("0"), 0);
 }
 
 TEST_F(ArithmeticTest, PrecedenceIsCs) {

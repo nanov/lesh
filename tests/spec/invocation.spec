@@ -136,13 +136,13 @@ bar
 d=$(mktemp -d)
 cat > $d/s <<'END'
 "$TESTEE" -c 'read -r line && printf "%s\n" "$line"'
-echo - read by the nested shell and printed by printf
-echo - read and executed by the outer shell
+echo + read by the nested shell and printed by printf
+echo + read and executed by the outer shell
 END
 "$TESTEE" < $d/s
 === expect
-echo - read by the nested shell and printed by printf
-- read and executed by the outer shell
+echo + read by the nested shell and printed by printf
++ read and executed by the outer shell
 
 --- a here-document body is collected from the seekable script and the line after it still runs
 d=$(mktemp -d)

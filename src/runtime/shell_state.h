@@ -138,7 +138,9 @@ public:
 	[[nodiscard]] int process_id_value() const override { return _pid; }
 	[[nodiscard]] size_t positional_count() const override { return _positional.size(); }
 	[[nodiscard]] bool positional_at(size_t index, std::string_view& out) const override;
-	[[nodiscard]] std::string_view script_name_value() const override { return _script_name; }
+	[[nodiscard]] std::string_view script_name_value() const override {
+		return _argzero.data() != nullptr ? _argzero : std::string_view{_script_name};
+	}
 	[[nodiscard]] std::string_view option_flags() const override;
 
 	// --- arithmetic_variables -------------------------------------------------
@@ -148,6 +150,10 @@ public:
 		return read_number(name, ignored);
 	}
 	[[nodiscard]] int64_t read_number(std::string_view name, bool& is_set) const override;
+	[[nodiscard]] uint8_t arithmetic_mode() const noexcept override {
+		return (_options.on(zsh_opt::opt::octalzeroes) ? arith_octal_zeroes : 0) |
+		       (_options.on(zsh_opt::opt::cprecedences) ? arith_c_precedences : 0);
+	}
 	bool set(std::string_view name, int64_t value) override;
 	[[nodiscard]] bool defined(std::string_view name) const override {
 		std::string_view ignored;
@@ -568,6 +574,12 @@ private:
 
 public:
 	void set_script_name(std::string_view name) { _script_name.assign(name); }
+	// `$0` inside a function or a dot script under functionargzero (#343): the
+	// function's name or the operand. A null view is the script name. The
+	// executor sets it around a call and puts the caller's back; the view's
+	// text outlives the call.
+	[[nodiscard]] std::string_view argzero_now() const noexcept { return _argzero; }
+	void set_argzero(std::string_view name) noexcept { _argzero = name; }
 
 	// --- where the shell is (#76) ----------------------------------------------
 	//
@@ -1005,6 +1017,17 @@ public:
 			g |= close_brace_ends_command;
 		if (!_options.on(zsh_opt::opt::shglob))
 			g |= groups_in_words;
+		// zsh's loop grammar (#344), which zsh keeps under every emulation. The
+		// sh preset alone refuses it, as dash does, unless shortloops or
+		// shortrepeat asks for the short forms, which need the rest.
+		const bool short_loops_on = _options.on(zsh_opt::opt::shortloops);
+		const bool short_repeat_on = short_loops_on || _options.on(zsh_opt::opt::shortrepeat);
+		if (_emulation.shell != emulation::sh || short_repeat_on)
+			g |= zsh_loop_forms;
+		if (short_loops_on)
+			g |= short_loops;
+		if (short_repeat_on)
+			g |= short_repeat;
 		return g;
 	}
 	[[nodiscard]] bool lookup_global_alias(std::string_view name,
@@ -1705,6 +1728,7 @@ private:
 	// this literal is never what a running shell reports. It WAS, for every
 	// invocation that named no command_file, which is issue #43.
 	lesh::tl::string _script_name{std::string_view{"lesh"}};
+	std::string_view _argzero;
 	// Where the running command begins. See set_command_origin.
 	const syntax::tree* _origin = nullptr;
 	uint32_t _origin_offset = 0;

@@ -74,7 +74,7 @@ void expand_component(tl::arena_blocks& blocks, std::string_view dir,
 
 bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
                       std::string_view quote_removed,
-                      tl::arena_array<std::string_view>& out) {
+                      tl::arena_array<std::string_view>& out, bool keep_unmatched) {
 	// POSIX 2.13.1's bracket rule is applied HERE rather than at the expander's
 	// segment gate, because it is a question about the whole word: an unterminated
 	// `[` is an ordinary character, and this is the first place the assembled word
@@ -206,7 +206,7 @@ bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
 	// allocation.
 	std::sort(out.begin() + base, out.end());
 
-	if (out.size() == base) {
+	if (out.size() == base && keep_unmatched) {
 		// Nothing matched: POSIX says the word expands to ITSELF, unchanged - and
 		// then quote removal runs on it, which is why this is the quote-removed
 		// form rather than the pattern. `echo a\*b` with no such file prints `a*b`,
