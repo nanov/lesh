@@ -127,3 +127,23 @@ d=$(mktemp -d); print 'echo loaded "$@"' >$d/ld; fpath=($d); ld() { autoload -X;
 
 --- functions -c loads an autoload first
 d=$(mktemp -d); print 'echo I am $0' >$d/tbc; fpath=($d); autoload -Uz tbc; functions -c tbc copy; copy; tbc; rm -r $d
+
+# --- $functions -----------------------------------------------------------------
+
+--- $functions[name] is the body, a tab before each line
+f() { echo a; if x; then y; fi }; print -r -- "[${functions[f]}]"; print -r -- "[$functions[nosuch]]"
+
+--- assigning a key defines the function, += adds to it
+functions[n]="echo hi; echo there"; functions n; n; functions[n]+=" ; echo more"; n
+
+--- unsetting a key removes the function (zsh needs zsh/parameter loaded first)
+: ${#functions}; n() { :; }; unset "functions[n]"; whence n; echo st=$?
+
+--- keys, values and counts
+b() { echo b; }; a() { echo a; }; print -l ${(ok)functions}; echo ${+functions[a]} ${+functions[zz]} ${#functions}
+
+--- a function saved under another name and wrapped
+f() { echo orig; }; functions[f_orig]=$functions[f]; f() { echo wrapped; f_orig; }; f; functions f_orig
+
+--- an autoload's text
+autoload lazy; print -r -- "[$functions[lazy]]"

@@ -889,6 +889,7 @@ add_executable(lesh_tests
 	tests/unit/expander_tests.cpp
 	tests/unit/fiber_tests.cpp
 	tests/unit/pattern_tests.cpp
+	tests/unit/deparse_tests.cpp
 	tests/unit/parser_tests.cpp
 	tests/unit/prompt_builtin_tests.cpp
 	tests/unit/print_builtin_tests.cpp
