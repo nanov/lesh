@@ -938,11 +938,17 @@ token lexer::lex_operator() noexcept {
 	};
 
 	switch (c) {
-		case '|': return c1 == '|' ? emit(token_kind::or_if, at2) : emit(token_kind::pipe, at1);
+		case '|':
+			if (c1 == '|') return emit(token_kind::or_if, at2);
+			if (c1 == '&' && _amp_redirects) [[unlikely]]
+				return emit(token_kind::pipe_amp, at2);
+			return emit(token_kind::pipe, at1);
 		case '&':
 			if (c1 == '&') return emit(token_kind::and_if, at2);
 			if (c1 == '>' && _amp_redirects) [[unlikely]]
 				return c2 == '>' ? emit(token_kind::amp_dgreat, at3) : emit(token_kind::amp_great, at2);
+			if ((c1 == '|' || c1 == '!') && _zsh_operators) [[unlikely]]
+				return emit(token_kind::amp, at2);
 			return emit(token_kind::amp, at1);
 		// `;&` is its own token rather than `semi` followed by `amp`: a lexer that
 		// owns no memory and mutates nothing cannot glue two tokens back together

@@ -2034,3 +2034,136 @@ TEST_F(ParserTest, AmpRedirectsAreOneOperatorOnlyWhenAsked) {
 	for (uint32_t i = 0; i < posix.token_count(); ++i)
 		EXPECT_NE(posix.token_at(i).kind, token_kind::amp_great);
 }
+
+// --- zsh's and bash's job keywords and operators -------------------------------
+
+namespace {
+constexpr uint8_t kBashBits = alias_source::zsh_loop_forms | alias_source::amp_redirects;
+
+bool holds_token(const tree& t, token_kind kind) {
+	for (uint32_t i = 0; i < t.token_count(); ++i)
+		if (t.token_at(i).kind == kind)
+			return true;
+	return false;
+}
+} // namespace
+
+TEST_F(ParserTest, PipeAmpGivesTheCommandBeforeItATargetlessRedirect) {
+	const zsh_grammar_source zsh{kZshBits};
+	const tree t = parse(pool, "a 2>/dev/null |& b", &zsh);
+	ASSERT_FALSE(t.has_errors());
+	ASSERT_EQ(t[t.root()].children_count, 1u);
+	const node& pipe = t[t.child_of(t[t.root()], 0)];
+	ASSERT_EQ(pipe.kind, node_kind::pipeline);
+	const node& first = t[t.child_of(pipe, 0)];
+	// The word, its own redirect, then the `|&`'s, last.
+	ASSERT_EQ(first.children_count, 3u);
+	const node& joined = t[t.child_of(first, 2)];
+	EXPECT_EQ(joined.kind, node_kind::redirect);
+	EXPECT_EQ(joined.aux, 2u);
+	EXPECT_EQ(redirect_operator(t, joined).kind, token_kind::pipe_amp);
+	// A compound command takes it through the trailing-redirect wrapper.
+	const tree g = parse(pool, "{ a } |& b", &zsh);
+	ASSERT_FALSE(g.has_errors());
+	EXPECT_TRUE(holds_token(g, token_kind::pipe_amp));
+	// bash has it too; the sh preset reads `|` and a stray `&`.
+	const zsh_grammar_source bash{kBashBits};
+	EXPECT_FALSE(parse(pool, "a |& b", &bash).has_errors());
+	const zsh_grammar_source sh{0};
+	EXPECT_TRUE(parse(pool, "a |& b", &sh).has_errors());
+	EXPECT_TRUE(parse(pool, "a |&", &zsh).has_errors());
+}
+
+TEST_F(ParserTest, AmpBarAndAmpBangDisownInZshGrammarOnly) {
+	const zsh_grammar_source zsh{kZshBits};
+	for (const char* src : {"a &| b", "a &! b", "a &!b", "a &|; b"}) {
+		const tree t = parse(pool, src, &zsh);
+		ASSERT_FALSE(t.has_errors()) << src;
+		EXPECT_EQ(aux_of_first(t, node_kind::async_list), kAsyncDisown) << src;
+	}
+	EXPECT_EQ(aux_of_first(parse(pool, "a & b", &zsh), node_kind::async_list), 0u);
+	// bash refuses `&|`; dash reads `&!` as `&` then `! b`.
+	const zsh_grammar_source bash{kBashBits};
+	EXPECT_TRUE(parse(pool, "a &| b", &bash).has_errors());
+	const zsh_grammar_source sh{0};
+	const tree posix = parse(pool, "a &! b", &sh);
+	EXPECT_FALSE(posix.has_errors());
+	EXPECT_TRUE(holds_kind(posix, node_kind::negation));
+	EXPECT_EQ(aux_of_first(posix, node_kind::async_list), 0u);
+}
+
+TEST_F(ParserTest, TimeIsAKeywordWhereZshOrBashParse) {
+	const zsh_grammar_source zsh{kZshBits};
+	const tree t = parse(pool, "time ! a | b", &zsh);
+	ASSERT_FALSE(t.has_errors());
+	const node& timed = t[t.child_of(t[t.root()], 0)];
+	ASSERT_EQ(timed.kind, node_kind::timed_pipeline);
+	ASSERT_EQ(timed.children_count, 1u);
+	EXPECT_EQ(t[t.child_of(timed, 0)].kind, node_kind::negation);
+	// Bare, and in zsh `-p` is the command.
+	const tree bare = parse(pool, "time; time -p x", &zsh);
+	ASSERT_FALSE(bare.has_errors());
+	EXPECT_EQ(t[t.child_of(t[t.root()], 0)].aux, 0u);
+	EXPECT_EQ(bare[bare.child_of(bare[bare.root()], 0)].children_count, 0u);
+	EXPECT_EQ(bare[bare.child_of(bare[bare.root()], 1)].aux, 0u);
+	const zsh_grammar_source bash{kBashBits};
+	const tree p = parse(pool, "time -p x", &bash);
+	ASSERT_FALSE(p.has_errors());
+	EXPECT_EQ(aux_of_first(p, node_kind::timed_pipeline), kTimePosix);
+	// After a command word it is an argument; in sh it is a command name.
+	EXPECT_FALSE(holds_kind(parse(pool, "echo time", &zsh), node_kind::timed_pipeline));
+	const zsh_grammar_source sh{0};
+	EXPECT_FALSE(holds_kind(parse(pool, "time a", &sh), node_kind::timed_pipeline));
+}
+
+TEST_F(ParserTest, CoprocTakesAPipelineInZshAndANameBeforeACompoundInBash) {
+	const zsh_grammar_source zsh{kZshBits};
+	const tree t = parse(pool, "coproc a | b", &zsh);
+	ASSERT_FALSE(t.has_errors());
+	const node& co = t[t.child_of(t[t.root()], 0)];
+	ASSERT_EQ(co.kind, node_kind::coproc);
+	EXPECT_EQ(co.aux, kCoprocUnnamed);
+	EXPECT_EQ(t[t.child_of(co, 0)].kind, node_kind::pipeline);
+	const zsh_grammar_source bash{kBashBits};
+	const tree named = parse(pool, "coproc NM { cat; }", &bash);
+	ASSERT_FALSE(named.has_errors());
+	const uint32_t name = aux_of_first(named, node_kind::coproc);
+	ASSERT_NE(name, kCoprocUnnamed);
+	EXPECT_EQ(named.text_of_token(named.token_at(name)), "NM");
+	EXPECT_EQ(aux_of_first(parse(pool, "coproc cat file", &bash), node_kind::coproc),
+	          kCoprocUnnamed);
+	EXPECT_TRUE(parse(pool, "coproc", &zsh).has_errors());
+}
+
+TEST_F(ParserTest, NocorrectIsDroppedBeforeTheCommandWord) {
+	const zsh_grammar_source zsh{kZshBits};
+	const tree t = parse(pool, "x=1 nocorrect echo nocorrect", &zsh);
+	ASSERT_FALSE(t.has_errors());
+	const node& cmd = t[t.child_of(t[t.root()], 0)];
+	ASSERT_EQ(cmd.children_count, 3u);  // x=1, echo, nocorrect
+	EXPECT_EQ(t.text_of(t[t.child_of(cmd, 1)]), "echo");
+	EXPECT_TRUE(parse(pool, "nocorrect", &zsh).has_errors());
+	const zsh_grammar_source bash{kBashBits};
+	const tree b = parse(pool, "nocorrect echo", &bash);
+	EXPECT_EQ(b[b.child_of(b[b.root()], 0)].children_count, 2u);
+}
+
+TEST_F(ParserTest, ZshReadsBracesGluedToWordsAsTheGroups) {
+	const zsh_grammar_source zsh{kZshBits};
+	for (const char* src : {"{!}", "{echo hi}", "{ echo a}", "{ echo a}}", "x=1; { echo ${x}}"}) {
+		const tree t = parse(pool, src, &zsh);
+		EXPECT_FALSE(t.has_errors()) << src;
+		EXPECT_TRUE(holds_kind(t, node_kind::brace_group)) << src;
+	}
+	// The `}` that splits is the last and unmatched one, outside quotes.
+	const tree kept = parse(pool, "{ echo a}b \"c}\" d{e} }", &zsh);
+	ASSERT_FALSE(kept.has_errors());
+	bool saw = false;
+	for (uint32_t i = 0; i < kept.token_count(); ++i)
+		saw = saw || kept.text_of_token(kept.token_at(i)) == "d{e}";
+	EXPECT_TRUE(saw);
+	// Outside a group a word keeps its brace, and POSIX never splits.
+	EXPECT_FALSE(parse(pool, "echo a}", &zsh).has_errors());
+	const zsh_grammar_source sh{0};
+	EXPECT_FALSE(holds_kind(parse(pool, "{!}", &sh), node_kind::brace_group));
+}

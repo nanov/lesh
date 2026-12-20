@@ -116,7 +116,23 @@ enum class node_kind : uint16_t {
 	// error, `return`, `break`, `exit` - with TRY_BLOCK_ERROR saying whether it
 	// was an error, and then that ending goes on.
 	try_always,
+
+	// --- zsh's and bash's job keywords ----------------------------------------
+	// `time pipeline`, or a bare `time`. Its first token is `time`; children:
+	// [pipeline], or none. `aux` is kTimePosix when bash's `-p` was written.
+	timed_pipeline,
+	// zsh's `coproc pipeline` and bash's `coproc [NAME] command`. Its first
+	// token is `coproc`; children: [command]. `aux` is the NAME's token when
+	// bash's name was written, kCoprocUnnamed otherwise.
+	coproc,
 };
+
+// A timed_pipeline's `aux`: bash's `time -p`, the POSIX format.
+inline constexpr uint32_t kTimePosix = 1u << 0;
+// A coproc's `aux` when no NAME was written.
+inline constexpr uint32_t kCoprocUnnamed = 0xFFFFFFFFu;
+// An async_list's `aux`: zsh's `&|` or `&!` ended it, so the job is disowned.
+inline constexpr uint32_t kAsyncDisown = 1u << 0;
 
 // The top bits of a for_loop's `aux`; the token index is below them.
 enum for_loop_flags : uint32_t {

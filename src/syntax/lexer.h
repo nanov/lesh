@@ -142,7 +142,11 @@ public:
 	constexpr void allow_word_groups(bool on) noexcept { _word_groups = on; }
 	// zsh's and bash's `&>file` and `&>>file`: one operator rather than `&`
 	// then `>`. Off in the sh preset, where dash reads a background job.
+	// The same two shells' `|&`, a pipe of standard output and standard error.
 	constexpr void allow_amp_redirects(bool on) noexcept { _amp_redirects = on; }
+	// zsh's `&|` and `&!`: `&` that disowns. Off in sh and bash, where dash
+	// reads `&` then `!` and bash refuses `&|`.
+	constexpr void allow_zsh_operators(bool on) noexcept { _zsh_operators = on; }
 	[[nodiscard]] constexpr std::string_view source() const noexcept { return _source; }
 
 	// The bytes a token spans. Borrowed from the source, never copied.
@@ -155,6 +159,7 @@ private:
 	uint32_t _position = 0;
 	bool _word_groups = false;
 	bool _amp_redirects = false;
+	bool _zsh_operators = false;
 	bool _incomplete = false;
 	// The last scan gave up for DEPTH rather than running out of input. Set by
 	// the const scan, read by whoever finishes the token, cleared by next(): the

@@ -30,6 +30,11 @@ enum class token_kind : uint16_t {
 	comment,
 	// control operators
 	pipe,         // |
+	// `|&`: a pipe that takes standard error too, zsh's and bash's spelling
+	// of `2>&1 |`. Lexed only where the lexer was told (allow_amp_redirects);
+	// POSIX reads `|` then `&`. The parser gives the command before it a
+	// `2>&1` of its own, a redirect node whose operator is this token.
+	pipe_amp,
 	and_if,       // &&
 	or_if,        // ||
 	semi,         // ;
@@ -39,7 +44,11 @@ enum class token_kind : uint16_t {
 	// Lexed in every preset; outside zsh's grammar the parser refuses it, as
 	// `;` then `|` with nothing before it is refused.
 	semi_pipe,
-	amp,          // &
+	// `&`, and zsh's `&|` and `&!` (allow_zsh_operators): the same separator,
+	// two bytes long, that also DISOWNS the job. One kind rather than two,
+	// because every rule about `&` holds for them; the parser reads the last
+	// byte to mark the async_list (kAsyncDisown).
+	amp,
 	lparen,       // (
 	rparen,       // )
 	// redirection operators
