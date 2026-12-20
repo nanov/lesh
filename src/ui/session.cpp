@@ -604,6 +604,9 @@ private:
 	// compare when neither variable was written.
 	void apply_history_settings();
 	void apply_word_chars();
+	// TERM, COLORTERM and NO_COLOR as the terminal's colour depth (#377),
+	// recomputed when one was written. One integer compare when none was.
+	void apply_terminal_settings();
 	// Opens both stores in `_history_dir`, now.
 	void open_history();
 	// The owed first open (#356), if it is still owed: for whatever needs the
@@ -789,6 +792,10 @@ private:
 	// (empty: none).
 	bool _history_ready = false;
 	std::uint64_t _history_applied = 0;
+	// The terminal-settings generation the loop's colour depth answers for
+	// (#377). Starts at the generation an unwritten shell has, which the
+	// startup read already answers.
+	std::uint64_t _terminal_applied = 0;
 	tl::small_string _history_dir;
 	// The first open, owed to the idle work (#356); whether any open has run;
 	// whether `_history_dir` is one the user named, for the one warning.
@@ -817,6 +824,10 @@ loop_options options_for(const provider_bundle& providers, bool manage_terminal)
 	// round trip with a timeout is a latency tax on everyone. The one query
 	// there is, #278's keyboard protocol, is asked at the first prompt and its
 	// answer taken whenever it arrives (`event_loop::enter_read`).
+	//
+	// THE FIRST ANSWER ONLY (#377): a later write of any of the three in the
+	// shell is a write hook, and `apply_terminal_settings` recomputes from the
+	// shell's own values at the next command boundary.
 	options.capabilities = leshper::terminal_capabilities::from_env(
 		std::getenv("TERM"), std::getenv("COLORTERM"), std::getenv("NO_COLOR"));
 	options.manage_terminal = manage_terminal;
@@ -1216,6 +1227,7 @@ void session::refresh_prompt() {
 	apply_editor_settings();
 	apply_history_settings();
 	apply_word_chars();
+	apply_terminal_settings();
 	// AND THE VISIT (#251), at the same boundary for the same reason: a `cd`,
 	// a `z`, a sourced script that moved, a bound function that moved - every
 	// way the shell's directory changes ends here.
@@ -1333,6 +1345,32 @@ void session::apply_word_chars() {
 		                          chars.size());
 	else
 		(void)lesh_word_chars_set(&actions, nullptr, 0);
+}
+
+// TERM, COLORTERM and NO_COLOR PUSHED, never pulled (#377). Startup read them
+// from the environment (`options_for`); a write of any of them in the shell
+// moves a generation, and this boundary recomputes the colour depth from the
+// shell's values and hands it to the loop's blitter. `export NO_COLOR=1` makes
+// the next line monochrome, `unset NO_COLOR` gives the colour back, and no
+// keystroke or render reads a variable for it.
+//
+// NOTHING ELSE CACHES THE ANSWER. The theme's pens are colours whatever the
+// terminal is, and the blitter drops or quantizes them at emit time. The
+// completion menu's LS_COLORS palette and the `ls` builtin's read TERM and
+// COLORTERM from the shell each time they resolve, so they follow already.
+void session::apply_terminal_settings() {
+	const std::uint64_t generation = _state.terminal_settings_generation();
+	if (generation == _terminal_applied) [[likely]]
+		return;
+	_terminal_applied = generation;
+	const auto value = [this](std::string_view name) {
+		std::string_view out;
+		if (!_state.lookup(name, out))
+			return std::string_view{};
+		return out;
+	};
+	_loop.set_capabilities(leshper::terminal_capabilities::from_values(
+		value("TERM"), value("COLORTERM"), value("NO_COLOR")));
 }
 
 void session::apply_history_settings() {

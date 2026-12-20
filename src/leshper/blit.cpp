@@ -344,13 +344,23 @@ private:
 
 terminal_capabilities terminal_capabilities::from_env(const char* term, const char* colorterm,
                                                       const char* no_color) noexcept {
+	const auto view = [](const char* s) {
+		return s != nullptr ? std::string_view{s} : std::string_view{};
+	};
+	return from_values(view(term), view(colorterm), view(no_color));
+}
+
+terminal_capabilities terminal_capabilities::from_values(std::string_view term,
+                                                         std::string_view colorterm,
+                                                         std::string_view no_color) noexcept {
+	// Unset and set-empty answer alike for all three, so the null data a view
+	// uses for unset needs no test of its own.
 	terminal_capabilities caps;
-	if (no_color != nullptr && no_color[0] != '\0')
+	if (!no_color.empty())
 		caps.colors = color_depth::monochrome;
-	else if (term == nullptr || term[0] == '\0' || std::strcmp(term, "dumb") == 0)
+	else if (term.empty() || term == "dumb")
 		caps.colors = color_depth::monochrome;
-	else if (colorterm != nullptr && (std::strcmp(colorterm, "truecolor") == 0
-	                                  || std::strcmp(colorterm, "24bit") == 0))
+	else if (colorterm == "truecolor" || colorterm == "24bit")
 		caps.colors = color_depth::truecolor;
 	// Undercurl is left off. No environment variable announces it and #97
 	// forbids asking the terminal, so the answer arrives - if ever - as an

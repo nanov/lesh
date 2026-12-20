@@ -319,6 +319,31 @@ TEST(ShellStateWriteHooks, OrdinaryNamesStoreAndSpecialNamesStillHook) {
 	ASSERT_TRUE(state.set("HISTSIZEX", "many"));
 }
 
+// The colour variables move their own generation (#377), and only it: the
+// session recomputes the colour depth when it moves, and a write of one of
+// them must not push $WORDCHARS over a `lesh.opt.wordchars` (#375).
+TEST(ShellStateWriteHooks, TheColourVariablesMoveTheTerminalGeneration) {
+	shell_state state;
+	for (const char* name : {"TERM", "COLORTERM", "NO_COLOR"}) {
+		const std::uint64_t terminal = state.terminal_settings_generation();
+		const std::uint64_t editor = state.editor_settings_generation();
+		ASSERT_TRUE(state.set(name, "1"));
+		EXPECT_GT(state.terminal_settings_generation(), terminal) << name << ": assign";
+		const std::uint64_t assigned = state.terminal_settings_generation();
+		ASSERT_TRUE(state.set_exported(name, "2"));
+		EXPECT_GT(state.terminal_settings_generation(), assigned) << name << ": export";
+		const std::uint64_t exported = state.terminal_settings_generation();
+		ASSERT_TRUE(state.unset(name));
+		EXPECT_GT(state.terminal_settings_generation(), exported) << name << ": unset";
+		EXPECT_EQ(state.editor_settings_generation(), editor) << name;
+	}
+	const std::uint64_t terminal = state.terminal_settings_generation();
+	ASSERT_TRUE(state.set("WORDCHARS", ""));
+	ASSERT_TRUE(state.set("TERMS", "x"));
+	ASSERT_TRUE(state.set("NO_COLOUR", "x"));
+	EXPECT_EQ(state.terminal_settings_generation(), terminal);
+}
+
 TEST(ShellStateWriteHooks, IntegerWritesTheDigits) {
 	shell_state state;
 	ASSERT_TRUE(state.set("n", int64_t{-9223372036854775807 - 1}));
