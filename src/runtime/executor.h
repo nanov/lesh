@@ -305,6 +305,8 @@ private:
 	command_prefix take_command_prefix(tl::arena_array<char*>& argv);
 	void take_zsh_modifiers(tl::arena_array<char*>& argv, command_prefix& opts);
 	bool dot_not_found(std::string_view operand, int error, int& status);
+	// zsh's autocd: whether `name` was taken as `cd name`, and its status.
+	[[nodiscard]] bool run_autocd(const char* name, int& status);
 	[[nodiscard]] uint32_t noglob_modifier(const syntax::tree& t, const syntax::node& self) const;
 	// `exec -c -l -a NAME` (zsh, bash).
 	struct exec_options {

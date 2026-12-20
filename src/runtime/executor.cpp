@@ -3652,6 +3652,29 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 	return _state.opts().on(zsh_opt::opt::errorabort);
 }
 
+// zsh's autocd, as zsh's execcmd decides it: only with the shell reading its
+// commands from a terminal, only when the name is no command on $PATH, and
+// only when it names a directory. Then it is `cd -- name`, and cd says why
+// if that fails.
+[[gnu::noinline]] bool tree_walking_executor::run_autocd(const char* name, int& status) {
+	if (!_state.interactive())
+		return false;
+	if (std::strchr(name, '/') == nullptr &&
+	    _state.commands().remember(name, _state.search_path(), false) != nullptr)
+		return false;
+	struct stat info{};
+	if (::stat(name, &info) != 0 || !S_ISDIR(info.st_mode))
+		return false;
+	char cd[] = "cd";
+	char dashes[] = "--";
+	tl::string operand{name};
+	char* cd_argv[] = {cd, dashes, operand.data(), nullptr};
+	builtin_result result{};
+	(void)try_run_builtin(_state, cd_argv, result, false);
+	status = result.status;
+	return true;
+}
+
 [[gnu::noinline]] bool tree_walking_executor::run_dot_script(std::string_view operand, int& status) {
 	tl::string path;
 	if (operand.find('/') != std::string_view::npos) {
@@ -6654,6 +6677,14 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// run of the same name searches nothing. Not for `command -p`, whose search
 	// is the standard path's, and not when a prefix assigns PATH - that child
 	// searches a value the table was not filled under, and misses by itself.
+	// zsh's autocd: at an interactive shell, a one-word command that names no
+	// command but a directory is `cd` to it. One bit test when it is off.
+	if (_state.opts().on(zsh_opt::opt::autocd)) [[unlikely]] {
+		int status = 0;
+		if (!cmd.present && assignments.empty() && argv[1] == nullptr &&
+		    !has_redirections(t, n) && run_autocd(argv[0], status))
+			return status;
+	}
 	if (!cmd.standard_path && std::strchr(argv[0], '/') == nullptr &&
 	    !assigns_path(expanded))
 		(void)_state.commands().remember(argv[0], _state.search_path(), true);

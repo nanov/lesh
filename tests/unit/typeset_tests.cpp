@@ -599,9 +599,11 @@ TEST_F(ExecutorTypeset, SetoptRecordsTheZshOptionsLeshDoesNotImplement) {
 	EXPECT_EQ(run("setopt noglob"), 0);
 	EXPECT_TRUE(state.opts().no_glob);
 	EXPECT_EQ(capture("setopt"), "autosuggest\nnoglob\nhighlight\nposixbuiltins\n");
-	// A name zsh does not have is still refused, and `set -o` has no recorded one.
+	// A name zsh does not have is still refused. `set -o` takes zsh's names
+	// as zsh's does, but lists none of the recorded ones.
 	EXPECT_EQ(run("setopt nosuchoption 2>/dev/null"), 1);
-	EXPECT_NE(run("set -o cbases 2>/dev/null"), 0);
+	EXPECT_NE(run("set -o nosuchoption 2>/dev/null"), 0);
+	EXPECT_EQ(run("set -o cbases; unsetopt cbases"), 0);
 }
 
 TEST_F(ExecutorTypeset, SetoptRefusesToChangeAStateOption) {

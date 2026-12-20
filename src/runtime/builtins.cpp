@@ -114,10 +114,19 @@ builtin_result builtin_echo(shell_state& state, char** argv) {
 // Which directory each mode NAMES is decided in shell_state, not here: `cd` and
 // `pwd` are two views of one working directory and a shell whose two builtins
 // disagree about where it is would be worse than one that is wrong in both (#51).
+// `unspecified` is neither letter given: logical, or physical under zsh's
+// chaselinks.
 enum class cd_mode {
+	unspecified,
 	logical,
 	physical,
 };
+
+[[nodiscard]] cd_mode resolved(cd_mode mode, const shell_state& state) noexcept {
+	if (mode != cd_mode::unspecified)
+		return mode;
+	return state.opts().on(zsh_opt::opt::chaselinks) ? cd_mode::physical : cd_mode::logical;
+}
 
 // The options the two share, as two rows of a table rather than a scan (#148).
 // POSIX gives both utilities the same pair and the same tie-break: the LAST of
@@ -138,7 +147,7 @@ enum class cd_mode {
 // A lone `-` is cd's OLDPWD OPERAND rather than an empty option group, and the
 // parser knows it: XBD 12.2 says a word of one character is an operand.
 struct directory_opts {
-	cd_mode mode = cd_mode::logical;   // POSIX: the default is -L
+	cd_mode mode = cd_mode::unspecified;   // POSIX: the default is -L
 	bool require_pwd = false;          // -e
 	bool quiet = false;                // cd -q: no chpwd (#368)
 };
@@ -170,7 +179,7 @@ builtin_result builtin_pwd(shell_state& state, char** argv) {
 	const auto parsed = args::parse(kPwd, argv);
 	if (parsed.err)
 		return {report_option_error("pwd", parsed.err)};
-	const cd_mode mode = parsed.opts.mode;
+	const cd_mode mode = resolved(parsed.opts.mode, state);
 	// Operands are IGNORED rather than diagnosed, which is where `pwd` parts from
 	// `cd`: #46 diagnoses `cd a b` because taking the first operand and dropping the
 	// rest lands the shell somewhere the user did not name. An extra operand to `pwd`
@@ -325,14 +334,62 @@ bool search_cdpath(const shell_state& state, std::string_view operand,
 	return false;
 }
 
-builtin_result builtin_cd(shell_state& state, char** argv) {
+// zsh's cdablevars: `cd name/rest`, when `name/rest` is no directory here,
+// is `cd $name/rest` - a variable whose value is an absolute path, which is
+// what zsh's getnameddir accepts. True when it rewrote `curpath`.
+[[gnu::noinline]] bool cdable_variable(const shell_state& state, std::string_view operand,
+                                       tl::string& curpath) {
+	struct stat info{};
+	if (::stat(curpath.c_str(), &info) == 0 && S_ISDIR(info.st_mode))
+		return false;
+	const size_t slash = operand.find('/');
+	const std::string_view name = operand.substr(0, slash);
+	std::string_view value;
+	if (!is_name(name) || !state.lookup(name, value) || value.empty() || value[0] != '/')
+		return false;
+	tl::string rewritten{value};
+	if (slash != std::string_view::npos)
+		rewritten.append(operand.substr(slash));
+	curpath = std::move(rewritten);
+	return true;
+}
+
+// zsh's pushdignoredups, then the push: an older copy of `dir` leaves the
+// stack before `dir` goes on top of it.
+void push_directory(shell_state& state, const tl::string& dir) {
+	auto& stack = state.directory_stack();
+	if (state.opts().on(zsh_opt::opt::pushdignoredups)) [[unlikely]] {
+		for (size_t k = 0; k < stack.size(); ++k) {
+			if (stack[k] == dir) {
+				stack.erase(stack.begin() + static_cast<std::ptrdiff_t>(k));
+				break;
+			}
+		}
+	}
+	stack.insert(stack.begin(), dir);
+}
+
+// `cd` itself. `stack_move` is pushd's and popd's own move, which autopushd
+// leaves alone: they keep the stack themselves.
+builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 	// cd-p.tst's 'the last option wins' is `cd -P -L -PL`, whose answer is -L; the
 	// table is shared in shape with `pwd`, which has the same pair and the same
 	// tie-break, and differs only by the row for -e.
 	const auto parsed = args::parse(kCd, argv);
 	if (parsed.err)
 		return {report_option_error("cd", parsed.err)};
-	const cd_mode mode = parsed.opts.mode;
+	// zsh words a failed cd as it words every failed call, and answers 1.
+	const bool zsh_words = state.opts().on(zsh_opt::opt::zshdiagnostics);
+	const auto failed = [zsh_words](std::string_view subject, int error) -> builtin_result {
+		if (zsh_words) {
+			report_zsh_errno("cd", error, subject);
+			return {1};
+		}
+		report("cd: %.*s: %s", static_cast<int>(subject.size()), subject.data(),
+		       std::strerror(error));
+		return {2};
+	};
+	cd_mode mode = resolved(parsed.opts.mode, state);
 	const bool require_pwd = parsed.opts.require_pwd;
 	// The untouched operand tail, as an index into the caller's own argv.
 	const size_t at = static_cast<size_t>(parsed.rest - argv);
@@ -385,6 +442,8 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 			tl::string found;
 			if (search_cdpath(state, operand, found, announce))
 				curpath = std::move(found);
+			else if (state.opts().on(zsh_opt::opt::cdablevars)) [[unlikely]]
+				announce = cdable_variable(state, operand, curpath) && state.interactive();
 		}
 	}
 
@@ -404,8 +463,7 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 		// directory was removed) and PWD offers no absolute name. Joining onto ""
 		// would resolve against `/` - the one answer that must never come out of
 		// `cd ..` (#273 B-9). dash refuses here too.
-		report("cd: %s: %s", operand.c_str(), std::strerror(errno ? errno : ENOENT));
-		return {2};
+		return failed(operand, errno ? errno : ENOENT);
 	}
 	size_t trusted = 0;
 	if (curpath.empty() || curpath[0] != '/') {
@@ -414,6 +472,19 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 		joined += '/';
 		joined += curpath;
 		curpath = std::move(joined);
+	}
+	// zsh's chasedots: a `..` is the physical parent, so a path holding one
+	// is resolved by the kernel.
+	if (mode == cd_mode::logical && state.opts().on(zsh_opt::opt::chasedots)) [[unlikely]] {
+		const std::string_view path{curpath};
+		for (size_t dots = path.find(".."); dots != std::string_view::npos;
+		     dots = path.find("..", dots + 2)) {
+			if ((dots == 0 || path[dots - 1] == '/') &&
+			    (dots + 2 == path.size() || path[dots + 2] == '/')) {
+				mode = cd_mode::physical;
+				break;
+			}
+		}
 	}
 
 	tl::string next_pwd;
@@ -426,10 +497,8 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 		// text says.
 		// chdir(2) itself, not std::filesystem::current_path, which is the
 		// same call behind an error_code and a libc++ import (#357).
-		if (::chdir(curpath.c_str()) != 0) {
-			report("cd: %s: %s", operand.c_str(), std::strerror(errno));
-			return {2};
-		}
+		if (::chdir(curpath.c_str()) != 0)
+			return failed(operand, errno);
 		next_pwd = shell_state::physical_working_directory();
 		if (next_pwd.empty()) {
 			// The directory DID change and only its name is unknown, so this is not a
@@ -440,17 +509,13 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 		}
 	} else {
 		tl::string offender;
-		if (!canonicalize_logical(curpath, next_pwd, offender, trusted)) {
-			report("cd: %s: %s", offender.c_str(), std::strerror(errno));
-			return {2};
-		}
+		if (!canonicalize_logical(curpath, next_pwd, offender, trusted))
+			return failed(zsh_words ? std::string_view{operand} : std::string_view{offender}, errno);
 		// The CANONICAL path is what gets chdir'd, not the operand: under -L the two
 		// name different directories whenever a symlink and a `..` meet, and PWD has
 		// to describe the one the shell actually moved to.
-		if (::chdir(next_pwd.c_str()) != 0) {
-			report("cd: %s: %s", operand.c_str(), std::strerror(errno));
-			return {2};
-		}
+		if (::chdir(next_pwd.c_str()) != 0)
+			return failed(operand, errno);
 	}
 
 	// POSIX: `cd -`, and a cd resolved through a NON-EMPTY CDPATH entry, write the
@@ -477,6 +542,9 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 	// same as not having moved.
 	if (status == 0 && pwd_unknown && require_pwd)
 		status = 1;
+	// zsh's autopushd: a cd pushes the directory it left, as pushd would.
+	if (!stack_move && !previous_pwd.empty() && state.opts().on(zsh_opt::opt::autopushd)) [[unlikely]]
+		push_directory(state, previous_pwd);
 	// `chpwd` and `chpwd_functions` (#368), in every shell and not only at a
 	// prompt, as zsh runs them from cd itself - `cd .` included, `cd -q` not.
 	// Their status is not cd's, unless the shell is leaving from inside one.
@@ -487,6 +555,10 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 			return {state.last_status()};
 	}
 	return {status};
+}
+
+builtin_result builtin_cd(shell_state& state, char** argv) {
+	return cd_to(state, argv, false);
 }
 
 // --- test and [ --------------------------------------------------------------
@@ -901,8 +973,8 @@ builtin_result run_test(std::string_view invoked_as, char** args, size_t count,
 // entries below it. Each move goes through `cd`, so CDPATH, -L's logical
 // resolution and PWD/OLDPWD are cd's own, and a failed cd leaves the stack as
 // it was. Silent in a script, as zsh is; an interactive shell prints the stack
-// after a move unless pushdsilent is set, which lesh records but does not read,
-// so the interactive listing is always printed.
+// after a move unless pushdsilent is set. pushdminus, pushdtohome and
+// pushdignoredups are read here too, autopushd by `cd`.
 //
 // B13whence's %prep runs `pushd whence.tmp/cwd` and `popd`. Cold builtins, so
 // tl::string and std::vector are the plain tools.
@@ -918,7 +990,30 @@ builtin_result change_directory(shell_state& state, const tl::string& dir) {
 	char dashes[] = "--";
 	tl::string target = dir;
 	char* argv[] = {cd, quiet, dashes, target.data(), nullptr};
-	return {builtin_cd(state, argv).status != 0 ? 1 : 0};
+	return {cd_to(state, argv, true).status != 0 ? 1 : 0};
+}
+
+// A pushd, popd or dirs diagnostic: `popd: message`, or zsh's
+// `(eval):popd:3: message` under zshdiagnostics.
+__attribute__((format(printf, 3, 4)))
+void stack_complain(const shell_state& state, std::string_view who, const char* fmt, ...) {
+	std::va_list args;
+	va_start(args, fmt);
+	if (state.opts().on(zsh_opt::opt::zshdiagnostics))
+		write_zsh_prefix(stderr, who);
+	else {
+		write_diagnostic_prefix(stderr);
+		std::fprintf(stderr, "%.*s: ", static_cast<int>(who.size()), who.data());
+	}
+	std::vfprintf(stderr, fmt, args);
+	va_end(args);
+	std::fputc('\n', stderr);
+}
+
+// Whether pushd and popd print the stack after a move: interactively, unless
+// pushdsilent.
+bool stack_announced(const shell_state& state) noexcept {
+	return state.interactive() && !state.opts().on(zsh_opt::opt::pushdsilent);
 }
 
 // The status pushd and popd answer once they moved: 0, or the status the
@@ -947,7 +1042,8 @@ void put_directory(output_sink& out, std::string_view dir, const shell_state& st
 // `+N` counts from the top (0 is the working directory), `-N` from the bottom.
 // The index into the WHOLE stack, top included, or -1 when `arg` is not one or
 // is out of range; `is_index` says whether it was spelled as one at all.
-long stack_index(std::string_view arg, size_t whole, bool& is_index) {
+// zsh's pushdminus trades the two.
+long stack_index(const shell_state& state, std::string_view arg, size_t whole, bool& is_index) {
 	is_index = arg.size() >= 2 && (arg[0] == '+' || arg[0] == '-') &&
 	           arg.find_first_not_of("0123456789", 1) == std::string_view::npos;
 	if (!is_index)
@@ -956,7 +1052,8 @@ long stack_index(std::string_view arg, size_t whole, bool& is_index) {
 	if (parsed.status != numeric_parse::ok || static_cast<uint64_t>(parsed.value) >= whole)
 		return -1;
 	const auto n = static_cast<size_t>(parsed.value);
-	return arg[0] == '+' ? static_cast<long>(n) : static_cast<long>(whole - 1 - n);
+	const bool from_top = (arg[0] == '+') != state.opts().on(zsh_opt::opt::pushdminus);
+	return from_top ? static_cast<long>(n) : static_cast<long>(whole - 1 - n);
 }
 
 void print_stack(shell_state& state, bool full) {
@@ -986,7 +1083,7 @@ builtin_result builtin_dirs(shell_state& state, char** argv) {
 				case 'p': lines = true; break;
 				case 'v': lines = numbered = true; break;
 				default:
-					report("dirs: bad option: -%c", *c);
+					stack_complain(state, "dirs", "bad option: -%c", *c);
 					return {1};
 			}
 		}
@@ -1030,23 +1127,30 @@ builtin_result builtin_pushd(shell_state& state, char** argv) {
 	auto& stack = state.directory_stack();
 	const tl::string here = state.logical_working_directory();
 	if (argv[i] != nullptr && argv[i + 1] != nullptr) {
-		report("pushd: too many arguments");
+		stack_complain(state, "pushd", "too many arguments");
 		return {1};
 	}
 	tl::string target;
 	long rotate = -1;
-	if (argv[i] == nullptr) {
+	// zsh's pushdtohome: no operand is $HOME.
+	std::string_view home;
+	const bool to_home = argv[i] == nullptr &&
+	                     state.opts().on(zsh_opt::opt::pushdtohome) &&
+	                     state.lookup("HOME", home) && !home.empty();
+	if (to_home) {
+		target.assign(home);
+	} else if (argv[i] == nullptr) {
 		// No operand: swap the top two.
 		if (stack.empty()) {
-			report("pushd: no other directory");
+			stack_complain(state, "pushd", "no other directory");
 			return {1};
 		}
 		target = stack.front();
 		stack.erase(stack.begin());
-	} else if (bool is_index = false; (rotate = stack_index(argv[i], stack.size() + 1, is_index)) >= 0 ||
+	} else if (bool is_index = false; (rotate = stack_index(state, argv[i], stack.size() + 1, is_index)) >= 0 ||
 	                                  is_index) {
 		if (rotate < 0) {
-			report("pushd: %s: no such entry in dir stack", argv[i]);
+			stack_complain(state, "pushd", "%s: no such entry in dir stack", argv[i]);
 			return {1};
 		}
 		if (rotate == 0)
@@ -1065,7 +1169,7 @@ builtin_result builtin_pushd(shell_state& state, char** argv) {
 		stack.clear();
 		for (size_t k = 1; k < whole.size(); ++k)
 			stack.push_back(std::move(whole[k]));
-		if (state.interactive())
+		if (stack_announced(state))
 			print_stack(state, false);
 		return moved_directory(state);
 	} else {
@@ -1073,12 +1177,12 @@ builtin_result builtin_pushd(shell_state& state, char** argv) {
 	}
 	const builtin_result moved = change_directory(state, target);
 	if (moved.status != 0) {
-		if (argv[i] == nullptr)
+		if (argv[i] == nullptr && !to_home)
 			stack.insert(stack.begin(), target);
 		return moved;
 	}
-	stack.insert(stack.begin(), here);
-	if (state.interactive())
+	push_directory(state, here);
+	if (stack_announced(state))
 		print_stack(state, false);
 	return moved_directory(state);
 }
@@ -1089,20 +1193,20 @@ builtin_result builtin_popd(shell_state& state, char** argv) {
 		++i;
 	auto& stack = state.directory_stack();
 	if (stack.empty()) {
-		report("popd: directory stack empty");
+		stack_complain(state, "popd", "directory stack empty");
 		return {1};
 	}
 	if (argv[i] != nullptr) {
 		bool is_index = false;
-		const long at = stack_index(argv[i], stack.size() + 1, is_index);
+		const long at = stack_index(state, argv[i], stack.size() + 1, is_index);
 		if (!is_index || at < 0) {
-			report("popd: %s: no such entry in dir stack", argv[i]);
+			stack_complain(state, "popd", "%s: no such entry in dir stack", argv[i]);
 			return {1};
 		}
 		if (at > 0) {
 			// Removing an entry below the top does not move.
 			stack.erase(stack.begin() + (at - 1));
-			if (state.interactive())
+			if (stack_announced(state))
 				print_stack(state, false);
 			return {0};
 		}
@@ -1112,7 +1216,7 @@ builtin_result builtin_popd(shell_state& state, char** argv) {
 	if (moved.status != 0)
 		return moved;
 	stack.erase(stack.begin());
-	if (state.interactive())
+	if (stack_announced(state))
 		print_stack(state, false);
 	return moved_directory(state);
 }
@@ -1695,7 +1799,14 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 			if (scan.name == "zsh") {
 				state.install_emulation({cur[1][0] == '-' ? emulation::zsh : emulation::sh, false});
 				static_cast<shell_state::options&>(scan) = state.opts();
-			} else if (!shell_state::apply_option_name(scan, scan.name, cur[1][0] == '-')) {
+			} else if (shell_state::apply_option_name(scan, scan.name, cur[1][0] == '-')) {
+			} else if (const emulation shell = state.current_emulation().shell;
+			           shell != emulation::sh && shell != emulation::bash &&
+			           set_option_word(state, scan.name, cur[1][0] == '-')) {
+				// zsh's `set -o` takes every name `setopt` does - `set -o
+				// glob`, `set -o globdots` - where sh and bash know only theirs.
+				static_cast<shell_state::options&>(scan) = state.opts();
+			} else {
 				report("set: Illegal option %co %.*s", cur[1][0],
 				       static_cast<int>(scan.name.size()), scan.name.data());
 				return {2};

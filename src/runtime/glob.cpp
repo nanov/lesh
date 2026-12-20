@@ -39,7 +39,7 @@ std::string_view intern(tl::arena_blocks& blocks, std::string_view text) {
 // which is kept as written.
 void expand_component(tl::arena_blocks& blocks, std::string_view dir,
                       std::string_view component, std::string_view separators,
-                      bool is_last, path_list& results) {
+                      bool is_last, bool dots, path_list& results) {
 	DIR* handle = opendir(dir.empty() ? "." : dir.data());
 	if (handle == nullptr)
 		return;
@@ -54,7 +54,7 @@ void expand_component(tl::arena_blocks& blocks, std::string_view dir,
 		// (#273).
 		if (name == "." || name == "..")
 			continue;
-		if (!pattern_match(pattern, name, /*period_is_special=*/true))
+		if (!pattern_match(pattern, name, /*period_is_special=*/!dots))
 			continue;
 		if (!is_last && entry->d_type != DT_DIR && entry->d_type != DT_LNK && entry->d_type != DT_UNKNOWN)
 			continue;
@@ -70,11 +70,49 @@ void expand_component(tl::arena_blocks& blocks, std::string_view dir,
 
 }
 
+// numericglobsort's order: bytewise, except that two runs of digits met at the
+// same place compare by value - `ngs2` before `ngs10`. Equal values compare
+// by length, so `01` and `1` keep an order.
+bool numeric_before(std::string_view a, std::string_view b) noexcept {
+	const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+	size_t i = 0, j = 0;
+	while (i < a.size() && j < b.size()) {
+		if (digit(a[i]) && digit(b[j])) {
+			size_t ie = i, je = j;
+			while (ie < a.size() && a[ie] == '0')
+				++ie;
+			while (je < b.size() && b[je] == '0')
+				++je;
+			size_t ia = ie, jb = je;
+			while (ia < a.size() && digit(a[ia]))
+				++ia;
+			while (jb < b.size() && digit(b[jb]))
+				++jb;
+			if (ia - ie != jb - je)
+				return ia - ie < jb - je;
+			const int c = a.substr(ie, ia - ie).compare(b.substr(je, jb - je));
+			if (c != 0)
+				return c < 0;
+			if (ia - i != jb - j)
+				return ia - i < jb - j;
+			i = ia;
+			j = jb;
+			continue;
+		}
+		if (a[i] != b[j])
+			return static_cast<unsigned char>(a[i]) < static_cast<unsigned char>(b[j]);
+		++i;
+		++j;
+	}
+	return a.size() - i < b.size() - j;
+}
+
 } // namespace
 
 bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
                       std::string_view quote_removed,
-                      tl::arena_array<std::string_view>& out, bool keep_unmatched) {
+                      tl::arena_array<std::string_view>& out, bool keep_unmatched,
+                      uint8_t flags) {
 	// POSIX 2.13.1's bracket rule is applied HERE rather than at the expander's
 	// segment gate, because it is a question about the whole word: an unterminated
 	// `[` is an ordinary character, and this is the first place the assembled word
@@ -131,7 +169,8 @@ bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
 		const bool scanned = is_pattern(component);
 		for (const std::string_view dir : *current) {
 			if (scanned) {
-				expand_component(blocks, dir, component, separators, is_last, into);
+				expand_component(blocks, dir, component, separators, is_last,
+				                 (flags & glob_dots) != 0, into);
 				continue;
 			}
 			// A literal component: extend without a directory scan - a non-last
@@ -204,7 +243,27 @@ bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
 	// per-directory sort is not enough, because the separator takes part. `a/f`
 	// sorts after `a-/f` although `a` sorts before `a-`. Sorted in place, so no
 	// allocation.
-	std::sort(out.begin() + base, out.end());
+	if ((flags & glob_numeric_sort) != 0) [[unlikely]]
+		std::sort(out.begin() + base, out.end(), numeric_before);
+	else
+		std::sort(out.begin() + base, out.end());
+
+	// markdirs: every matched directory gets a `/`, as zsh adds it: by lstat, so
+	// a link to one does not, and after a slash the pattern already kept.
+	if ((flags & glob_mark_dirs) != 0) [[unlikely]] {
+		for (size_t i = base; i < out.size(); ++i) {
+			const std::string_view path = out[i];
+			struct stat st;
+			if (path.empty() || ::lstat(path.data(), &st) != 0 ||
+			    !S_ISDIR(st.st_mode))
+				continue;
+			char* slashed = blocks.take(path.size() + 2, 1);
+			std::memcpy(slashed, path.data(), path.size());
+			slashed[path.size()] = '/';
+			slashed[path.size() + 1] = '\0';
+			out[i] = {slashed, path.size() + 1};
+		}
+	}
 
 	if (out.size() == base && keep_unmatched) {
 		// Nothing matched: POSIX says the word expands to ITSELF, unchanged - and

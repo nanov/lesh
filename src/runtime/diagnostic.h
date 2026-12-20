@@ -7,6 +7,7 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <string_view>
 
 namespace lesh::runtime {
@@ -173,6 +174,17 @@ inline void report_zsh(std::string_view cmd, const char* fmt, ...) {
 	std::vfprintf(stderr, fmt, args);
 	va_end(args);
 	std::fputc('\n', stderr);
+}
+
+// zsh's words for a failed system call: strerror with its first letter
+// lowered, then what it failed on - `(eval):cd:4: no such file or directory: x`.
+inline void report_zsh_errno(std::string_view cmd, int error, std::string_view subject) {
+	const char* reason = std::strerror(error);
+	const char first = reason[0] >= 'A' && reason[0] <= 'Z'
+	                       ? static_cast<char>(reason[0] - 'A' + 'a')
+	                       : reason[0];
+	report_zsh(cmd, "%c%s: %.*s", first, first == '\0' ? "" : reason + 1,
+	           static_cast<int>(subject.size()), subject.data());
 }
 
 // The format attribute is not decoration. Every diagnostic in the shell was moved

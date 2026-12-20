@@ -6240,6 +6240,11 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 		                       _options.on(zsh_opt::opt::cshnullglob);
 		const bool report_unmatched =
 			!null_glob && _vars != nullptr && _options.on(zsh_opt::opt::nomatch);
+		// zsh's options that change the walk, as glob.h's flags.
+		const auto glob_walk = static_cast<uint8_t>(
+			(_options.on(zsh_opt::opt::globdots) ? glob_dots : 0) |
+			(_options.on(zsh_opt::opt::markdirs) ? glob_mark_dirs : 0) |
+			(_options.on(zsh_opt::opt::numericglobsort) ? glob_numeric_sort : 0));
 		for (size_t i = before_fields; i < out.size(); ++i) {
 			// The walk reads the escaped form and falls back to the field: `a\*b*`
 			// matches the file literally called `a*b` and nothing else, and `echo
@@ -6248,7 +6253,7 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 				own_patterns ? out[i] : pattern_fields[i - before_fields];
 			const size_t mark = globbed.size();
 			if (expand_pathnames(_blocks, pattern, out[i], globbed,
-			                     !(null_glob || report_unmatched))) {
+			                     !(null_glob || report_unmatched), glob_walk)) {
 				any = true;
 				++_patterns;
 				if (globbed.size() != mark)

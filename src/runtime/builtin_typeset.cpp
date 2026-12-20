@@ -1400,6 +1400,14 @@ option_change apply_zsh_option(shell_state& state, std::string_view word, bool e
 	return option_change::applied;
 }
 
+} // namespace
+
+bool set_option_word(shell_state& state, std::string_view word, bool enable) {
+	return apply_zsh_option(state, word, enable) == option_change::applied;
+}
+
+namespace {
+
 // `setopt` with no operand. zsh lists the options that differ from the
 // defaults of the emulation in force, sorted by name, a default-on one as
 // `noNAME`; every row is listed exactly so, lesh's own table's included

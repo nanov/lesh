@@ -826,6 +826,9 @@ builtin_result builtin_setopt(shell_state& state, char** argv);
 // Whether the option `word` names is on, as `[[ -o word ]]` asks (#320).
 enum class option_query { off, on, unknown };
 [[nodiscard]] option_query query_option(const shell_state& state, std::string_view word);
+// `set -o word` as zsh reads it, any option `setopt` names: false when there
+// is no such option or it may not change.
+[[nodiscard]] bool set_option_word(shell_state& state, std::string_view word, bool enable);
 // The option row (zsh_opt::at) a word names as `setopt` and `emulate -o` read
 // it - zsh's spelling rules, an alias resolved, a `no` turning it around in
 // `enable` - or -1. The command line's `-o NAME` falls back to it (#329).
