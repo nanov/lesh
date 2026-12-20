@@ -6,6 +6,7 @@
 #include "runtime/zsh_options.h"
 #include "substrate/grapheme.h"
 #include "substrate/measure.h"
+#include "substrate/numeric.h"
 
 #include <pwd.h>
 #include <unistd.h>
@@ -86,16 +87,6 @@ void put_path(std::string_view pwd, std::string_view home, int npath, bool tilde
 
 // --- Colours -----------------------------------------------------------------
 
-[[nodiscard]] int hex_digit(char c) noexcept {
-	if (c >= '0' && c <= '9')
-		return c - '0';
-	if (c >= 'a' && c <= 'f')
-		return c - 'a' + 10;
-	if (c >= 'A' && c <= 'F')
-		return c - 'A' + 10;
-	return -1;
-}
-
 void put_number(tl::string& out, std::int64_t value) {
 	out.append(tl::decimal{value}.view());
 }
@@ -109,36 +100,27 @@ void put_color(std::string_view spec, bool foreground, tl::string& out) {
 	out.append("\x1b[");
 	if (!spec.empty() && spec[0] == '#') {
 		const std::string_view hex = spec.substr(1);
-		int rgb[3] = {0, 0, 0};
-		bool ok = hex.size() == 6 || hex.size() == 3;
-		for (std::size_t i = 0; ok && i < hex.size(); ++i)
-			ok = hex_digit(hex[i]) >= 0;
+		const bool ok = (hex.size() == 6 || hex.size() == 3)
+		                && scan_digits(hex, 16, UINT64_MAX).consumed == hex.size();
 		if (ok) {
-			for (int c = 0; c < 3; ++c)
-				rgb[c] = hex.size() == 6 ? hex_digit(hex[2 * c]) * 16 + hex_digit(hex[2 * c + 1])
-				                         : hex_digit(hex[c]) * 17;
+			const std::size_t width = hex.size() / 3;
 			put_number(out, base + 8);
-			out.append(";2;");
-			put_number(out, rgb[0]);
-			out.push_back(';');
-			put_number(out, rgb[1]);
-			out.push_back(';');
-			put_number(out, rgb[2]);
+			out.append(";2");
+			for (std::size_t c = 0; c < 3; ++c) {
+				const std::uint64_t value = scan_digits(hex.substr(c * width, width), 16, 255).value;
+				out.push_back(';');
+				put_number(out, static_cast<std::int64_t>(width == 1 ? value * 17 : value));
+			}
 			out.push_back('m');
 			return;
 		}
 	}
 	int number = -1;
-	if (!spec.empty() && spec.size() <= 3) {
-		number = 0;
-		for (const char c : spec) {
-			if (c < '0' || c > '9') {
-				number = -1;
-				break;
-			}
-			number = number * 10 + (c - '0');
-		}
-	}
+	if (const numeric_result parsed = parse_integer(spec, numeric_site::prompt_argument);
+	    parsed.status == numeric_parse::ok && parsed.value <= 255)
+		number = static_cast<int>(parsed.value);
+	else if (!spec.empty() && spec[0] >= '0' && spec[0] <= '9')
+		number = 256;   // a number past the palette: the default, as zsh writes it
 	for (int i = 0; number < 0 && i < 8; ++i)
 		if (spec == kNames[i])
 			number = i;
@@ -412,17 +394,11 @@ private:
 	}
 
 	[[nodiscard]] bool read_number(int& out) noexcept {
-		bool any = false;
-		int value = 0;
-		while (_at < _text.size() && _text[_at] >= '0' && _text[_at] <= '9') {
-			if (value < 100000)
-				value = value * 10 + (_text[_at] - '0');
-			++_at;
-			any = true;
-		}
-		if (any)
-			out = value;
-		return any;
+		const digit_run run = scan_digits(_text.substr(_at), 10, 100000);
+		_at += run.consumed;
+		if (run.consumed != 0)
+			out = static_cast<int>(run.value);
+		return run.consumed != 0;
 	}
 
 	// `{...}` at `_at`, consumed; its inside. Unterminated runs to the end.
@@ -644,17 +620,8 @@ private:
 	std::string_view value;
 	if (!state.lookup(name, value))
 		return 0;
-	std::int64_t n = 0;
-	bool negative = false;
-	std::size_t i = 0;
-	if (!value.empty() && value[0] == '-') {
-		negative = true;
-		i = 1;
-	}
-	for (; i < value.size() && value[i] >= '0' && value[i] <= '9'; ++i)
-		if (n < (INT64_MAX - 9) / 10)
-			n = n * 10 + (value[i] - '0');
-	return negative ? -n : n;
+	const numeric_result parsed = parse_integer(value, numeric_site::prompt_variable);
+	return parsed.status == numeric_parse::ok ? parsed.value : 0;
 }
 
 std::string_view psvar_at(const void* ctx, std::uint32_t index) {

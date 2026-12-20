@@ -123,6 +123,8 @@ enum class numeric_site : uint8_t {
 	print_descriptor,             // `print -u 2`            builtin_print.cpp
 	hook_period,                  // `PERIOD=60`                     session.cpp
 	modifier_count,               // `${x:h2}`             expander_modifiers.cpp
+	prompt_argument,              // `%3~`, `%F{123}`, `#ff0000`  prompt_escapes.cpp
+	prompt_variable,              // `$SHLVL` for `%L`          prompt_escapes.cpp
 	count_,                       // must stay last
 };
 
@@ -276,6 +278,13 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// Past the representation is more than any path has, so the clamp is the
 	// answer - the whole path.
 	{numeric_site::modifier_count,             0,              INT64_MAX,      false, numeric_blanks::none},
+	// zsh's prompt escapes (#370): a count after `%`, a colour number or a
+	// `#rrggbb` digit pair. The meaning - 0-255 for a colour, how many path
+	// components - is the caller's; past the representation saturates.
+	{numeric_site::prompt_argument,            0,              INT64_MAX,      false, numeric_blanks::none},
+	// `$SHLVL`, `$LINENO`, `$SECONDS` and `$COLUMNS` read for the prompt. A
+	// value that is not a number is 0, as zsh's own integer parameters read it.
+	{numeric_site::prompt_variable,            INT64_MIN,      INT64_MAX,      true,  numeric_blanks::none},
 };
 
 // The registry guard, in #35's shape. The first catches a site added to the enum
