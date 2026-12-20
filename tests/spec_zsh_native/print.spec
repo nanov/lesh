@@ -113,3 +113,8 @@ printf '\x25s|\x41é\n' arg; printf '%x\n' "'"$(printf '\xf0')
 
 --- %b reads echo's escapes
 printf '%b|' '\0123' '\101' '\x41' '\q' 'é'; echo; printf '%s!%5b!\n' abc
+
+--- simple widths and flags, formatted without the C library
+for f in '%5s|' '%-5s|' '%.2s|' '%5.2s|' '%010s|' '%05d|' '%-5d|' '%5d|' '%-05d|' '%5i|'; do
+  printf "$f" abc 2>/dev/null; printf "$f" 42; printf "$f" -42; printf "$f" ''; printf "$f"; echo
+done

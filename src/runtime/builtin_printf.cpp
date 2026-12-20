@@ -488,6 +488,106 @@ bool star_argument(engine& e, const char*& f, const char*& text, bool& present) 
 	return true;
 }
 
+// `count` copies of `fill`, from a constant run rather than a byte at a time.
+void put_fill(sink& out, char fill, size_t count) {
+	static constexpr char kSpaces[] = "                                ";
+	static constexpr char kZeros[] = "00000000000000000000000000000000";
+	const char* run = fill == '0' ? kZeros : kSpaces;
+	while (count != 0) {
+		const size_t chunk = count < sizeof(kSpaces) - 1 ? count : sizeof(kSpaces) - 1;
+		out.put(std::string_view{run, chunk});
+		count -= chunk;
+	}
+}
+
+// A width or a precision of plain digits, small enough to format by hand.
+// False, with `at` unmoved, for one this path leaves to the C library.
+bool read_small_number(const char*& at, size_t& value) noexcept {
+	size_t digits = 0;
+	while (at[digits] >= '0' && at[digits] <= '9')
+		++digits;
+	if (digits > 6)
+		return false;
+	value = static_cast<size_t>(scan_digits(std::string_view{at, digits}, 10, 999999).value);
+	at += digits;
+	return true;
+}
+
+// THE SIMPLE DIRECTIVES, which are most of the ones scripts write: `s` with a
+// `-` flag, a width and a precision, and `d` or `i` with `-` and `0` and a
+// width. Byte for byte what the C library prints for them - `-` beats `0`, the
+// sign goes before zero padding, a precision cuts `%s` in bytes. `f` is just
+// past the `%`; returns past the conversion, or null for anything else, which
+// the general path below formats.
+const char* put_simple(engine& e, const char* f, sink& out) {
+	bool left = false;
+	bool zero = false;
+	for (;; ++f) {
+		if (*f == '-')
+			left = true;
+		else if (*f == '0')
+			zero = true;
+		else
+			break;
+	}
+	size_t width = 0;
+	if (!read_small_number(f, width) || *f == '$')
+		return nullptr;   // a huge width, or zsh's `N$`: the general path
+	bool precise = false;
+	size_t precision = 0;
+	if (*f == '.') {
+		++f;
+		if (!read_small_number(f, precision))
+			return nullptr;
+		precise = true;
+	}
+	const char conversion = *f;
+	// `%05s` pads with zeros in the C library dash calls, with blanks in zsh.
+	if (conversion == 's' && (!zero || e.zsh)) {
+		const char* text = e.take();
+		std::string_view bytes{text != nullptr ? text : ""};
+		if (precise && bytes.size() > precision)
+			bytes = bytes.substr(0, precision);
+		const size_t pad = width > bytes.size() ? width - bytes.size() : 0;
+		if (!left)
+			put_fill(out, ' ', pad);
+		out.put(bytes);
+		if (left)
+			put_fill(out, ' ', pad);
+		return f + 1;
+	}
+	if ((conversion == 'd' || conversion == 'i') && !precise) {
+		const intmax_t value = signed_of(e, e.take());
+		char digits[24];
+		size_t at = sizeof(digits);
+		uintmax_t magnitude = value < 0 ? uintmax_t{0} - static_cast<uintmax_t>(value)
+		                                : static_cast<uintmax_t>(value);
+		do {
+			digits[--at] = static_cast<char>('0' + magnitude % 10);
+			magnitude /= 10;
+		} while (magnitude != 0);
+		const std::string_view number{digits + at, sizeof(digits) - at};
+		const size_t length = number.size() + (value < 0 ? 1 : 0);
+		const size_t pad = width > length ? width - length : 0;
+		if (left || !zero) {
+			if (!left)
+				put_fill(out, ' ', pad);
+			if (value < 0)
+				out.put('-');
+			out.put(number);
+			if (left)
+				put_fill(out, ' ', pad);
+		} else {
+			if (value < 0)
+				out.put('-');
+			put_fill(out, '0', pad);
+			out.put(number);
+		}
+		return f + 1;
+	}
+	return nullptr;
+}
+
 // ONE PASS OVER THE FORMAT, consuming arguments as its conversions ask.
 pass run_format(engine& e, const char* format, sink& out) {
 	spec_buffer spec;
@@ -542,6 +642,12 @@ pass run_format(engine& e, const char* format, sink& out) {
 			const char* text = e.take();
 			if (text != nullptr)
 				out.put(text);
+			continue;
+		}
+		// `%5s`, `%-10s`, `%.3s`, `%05d`, `%-4i`: formatted here, padding and
+		// digits by hand, with no spec built and no trip through the C library.
+		if (const char* after = put_simple(e, f, out); after != nullptr) {
+			f = after;
 			continue;
 		}
 
@@ -732,16 +838,21 @@ pass run_format(engine& e, const char* format, sink& out) {
 // A format that holds a `%n`, which makes each pass write into a string first
 // so the directive can count it. Not every `n` after a `%`: a `\n` is in
 // nearly every format, and would send every pass through the copy.
+// By hand rather than strspn, which builds its table on every call: this runs
+// once per printf.
 bool may_count(const char* format) noexcept {
 	for (const char* f = std::strchr(format, '%'); f != nullptr; f = std::strchr(f, '%')) {
 		++f;
-		if (*f == '%') {
-			++f;
-			continue;
+		for (;; ++f) {
+			const char c = *f;
+			if ((c < '0' || c > '9') && c != '$' && c != '#' && c != '-' && c != '+' &&
+			    c != ' ' && c != '\'' && c != '.' && c != '*' && c != 'l' && c != 'L' && c != 'h')
+				break;
 		}
-		f += std::strspn(f, "0123456789$#-+ '.*lLh");
 		if (*f == 'n')
 			return true;
+		if (*f == '%')
+			++f;
 	}
 	return false;
 }
