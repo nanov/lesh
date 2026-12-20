@@ -2551,7 +2551,7 @@ bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
 		return expand_with_flags(flag_spec{}, pbody, ctx, out, status, no_content);
 	// A name, its subscripts, and one of zsh's operators no name-first parse
 	// takes: `::=`, `:|`, `:*`, `:^`, `:^^` (see parse_parameter).
-	if (zsh_forms) {
+	if (zsh_forms && !pbody.empty()) {
 		const size_t n = parameter_name_length(pbody);
 		size_t at = n;
 		if (n != 0 && at < pbody.size() && pbody[at] == '[')
