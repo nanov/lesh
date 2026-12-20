@@ -1,5 +1,5 @@
-# print (#294): zsh's, against zsh. The scope is -r, -l, -n, -N, `--`, and the
-# escapes zsh decodes without -r. zsh's other options are refused with status 2;
+# print (#294): zsh's, against zsh. The scope is -r, -l, -n, -N, -u (#368),
+# `--`, and the escapes zsh decodes without -r. zsh's other options are refused with status 2;
 # the divergences at the end record that.
 
 --- words are joined by a space
@@ -230,10 +230,8 @@ print -z a; echo "st=$?"
 === expect [stderr]
 st=2
 
---- -u is refused [divergence: not implemented (#294's scope); zsh writes to the descriptor it names]
-print -u1 a; echo "st=$?"
-=== expect [stderr]
-st=2
+--- -u writes to the descriptor it names (#368)
+print -u1 a; print -u2 b 2>/dev/null; print -u 2 c 2>&1; echo "st=$?"
 
 --- -f is refused [divergence: not implemented (#294's scope); zsh formats as printf does]
 print -f '%s\n' a; echo "st=$?"

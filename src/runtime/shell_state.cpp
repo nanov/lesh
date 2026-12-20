@@ -610,7 +610,22 @@ std::uint8_t shell_state::hook_bit(std::string_view name) noexcept {
 		return static_cast<std::uint8_t>(hook_function::precmd);
 	if (name == "chpwd")
 		return static_cast<std::uint8_t>(hook_function::chpwd);
+	if (name == "periodic")
+		return static_cast<std::uint8_t>(hook_function::periodic);
+	if (name == "zshexit")
+		return static_cast<std::uint8_t>(hook_function::zshexit);
 	return 0;
+}
+
+std::string_view shell_state::hook_name(hook_function which) noexcept {
+	switch (which) {
+		case hook_function::preexec: return "preexec";
+		case hook_function::precmd: return "precmd";
+		case hook_function::chpwd: return "chpwd";
+		case hook_function::periodic: return "periodic";
+		case hook_function::zshexit: return "zshexit";
+	}
+	return {};
 }
 
 // --- hooks (#260) -------------------------------------------------------------
@@ -1465,6 +1480,10 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 		if (name == "FUNCNEST")
 			note_function_nest(nullptr);
 	}
+	// A hook's Array (#368): `precmd_functions` and the rest mark their hook
+	// as possibly in use. Past the ten bytes of `_functions` itself.
+	if (name.size() > 10 && name.ends_with("_functions")) [[unlikely]]
+		_hook_arrays |= hook_bit(name.substr(0, name.size() - 10));
 	if (it != nullptr) {
 		// An Array is never in the environment, so an exported scalar about to
 		// become one leaves it (#288). Bumped here, before the write, because

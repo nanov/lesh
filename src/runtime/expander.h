@@ -731,6 +731,33 @@ private:
 	[[nodiscard, gnu::noinline]] bool expand_indices(std::string_view spec, expand_context ctx,
 	                                                 tl::arena_array<std::string_view>& out,
 	                                                 bool& no_content) noexcept;
+	[[nodiscard]] expansion_status parse_subscript_flags(std::string_view inner, char& how,
+	                                                     bool& exact, int64_t& nth,
+	                                                     std::string_view& pattern) noexcept;
+	// `${x:#pat}` (#368): its pattern, and the scalar and Array halves.
+	[[nodiscard]] std::string_view filter_pattern(std::string_view argument) noexcept;
+	[[gnu::noinline]] void expand_filter(std::string_view value, std::string_view argument,
+	                                     expand_context ctx,
+	                                     tl::arena_array<std::string_view>& out) noexcept;
+	[[nodiscard]] bool filter_elements(const selection& sel, std::string_view argument,
+	                                   expand_context ctx,
+	                                   tl::arena_array<std::string_view>& out) noexcept;
+	// zsh's forms that open with something other than a name (#368):
+	// `${(flags)...}`, `${+name}`, and `${${name}...}` with a name inside.
+	[[nodiscard]] bool expand_flagged(std::string_view pbody, expand_context ctx,
+	                                  tl::arena_array<std::string_view>& out,
+	                                  expansion_status& status, bool& no_content) noexcept;
+	[[nodiscard]] bool expand_is_set(std::string_view spec) noexcept;
+	[[nodiscard]] bool expand_nested(std::string_view pbody, expand_context ctx,
+	                                 tl::arena_array<std::string_view>& out,
+	                                 expansion_status& status, bool& no_content) noexcept;
+	// `${(P)name}`'s target: the name `name`'s value names, or false when the
+	// value is not one a parameter expansion can name.
+	[[nodiscard]] bool indirect_target(std::string_view name, std::string_view& target) noexcept;
+	// Expands `${` prefix target rest `}` as if it had been written so.
+	[[nodiscard]] expansion_status expand_rebuilt(std::string_view prefix, std::string_view target,
+	                                              std::string_view rest, expand_context ctx,
+	                                              tl::arena_array<std::string_view>& out) noexcept;
 	std::string_view int_to_scratch(int value) noexcept;
 	// A value held still while its operator word is expanded (#271 B-5).
 	std::string_view pin_value(std::string_view value, std::string_view word) noexcept;

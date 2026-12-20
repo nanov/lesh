@@ -1651,6 +1651,7 @@ int tree_walking_executor::run(const tree& t) {
 	int from_trap = 0;
 	if (run_exit_trap(from_trap))
 		status = from_trap;
+	run_zshexit(status);
 	return status;
 }
 
@@ -1658,8 +1659,91 @@ int tree_walking_executor::finish(int status) {
 	_defer_exit_trap = false;
 	int from_trap = 0;
 	if (run_exit_trap(from_trap))
-		return from_trap;
+		status = from_trap;
+	run_zshexit(status);
 	return status;
+}
+
+// zsh's callhookfunc (#368). The function first, then the Array's functions
+// in order - a copy of it, as zsh's arrdup, since one of them may rewrite it.
+// A name that is not a function is passed over in silence, a duplicate runs
+// twice, and a function's status changes nothing: each one sees the `$?` the
+// hook began with, and so does what runs after the hook.
+// A scalar under the Array's name is not an Array, and zsh reads none.
+bool tree_walking_executor::run_hook(shell_state::hook_function which,
+                                     std::span<const std::string_view> args) {
+	const std::string_view name = shell_state::hook_name(which);
+	const int status_before = _state.last_status();
+	if (_state.has_hook_function(which))
+		call_hook_function(name, args);
+	if (_state.has_hook_array(which)) {
+		tl::string array_name{name};
+		array_name.append("_functions");
+		parameter_value v;
+		if (!_state.lookup_value(array_name, v) || !v.is_array || v.elements.count == 0) {
+			// Nothing to run, and at the top level nothing a `local` hides can
+			// come back on its own: the next Array write sets the bit again.
+			if (_function_depth == 0)
+				_state.forget_hook_array(which);
+		} else {
+			tl::vector<tl::string> names;
+			names.reserve(v.elements.count);
+			for (uint32_t i = 0; i < v.elements.count; ++i)
+				names.emplace_back(v.elements[i]);
+			for (const tl::string& each : names) {
+				if (_exit_requested)
+					break;
+				if (_state.lookup_function(each) != nullptr) {
+					// Each sees the `$?` the hook was entered with, as in zsh.
+					_state.set_last_status(status_before);
+					call_hook_function(each, args);
+				}
+			}
+		}
+	}
+	// Unless the shell is leaving from inside one - `exit`, or errexit on a
+	// failure in it - when the status is the one it leaves with.
+	if (_exit_requested)
+		return true;
+	_state.set_last_status(status_before);
+	return false;
+}
+
+void tree_walking_executor::call_hook_function(std::string_view name,
+                                               std::span<const std::string_view> args) {
+	// BY NAME, QUOTED, so nothing in the line is expanded twice and no alias
+	// stands in for the function.
+	tl::string line;
+	const auto quoted = [&line](std::string_view word) {
+		line += '\'';
+		for (const char c : word) {
+			if (c == '\'')
+				line.append("'\\''");
+			else
+				line += c;
+		}
+		line += '\'';
+	};
+	quoted(name);
+	for (const std::string_view arg : args) {
+		line += ' ';
+		quoted(arg);
+	}
+	(void)run_source(line);
+}
+
+void tree_walking_executor::run_zshexit(int status) {
+	// The main shell's exit only: zsh runs it neither in a subshell nor when a
+	// function returns. After the EXIT trap, with `$?` the status the shell
+	// leaves with, which it does not change.
+	if (_state.in_subshell() || !_state.has_hook(shell_state::hook_function::zshexit))
+		return;
+	const bool already_exiting = std::exchange(_exit_requested, false);
+	const bool aborting = std::exchange(_aborting, false);
+	_state.set_last_status(status);
+	_state.run_hook(shell_state::hook_function::zshexit);
+	_exit_requested = already_exiting || _exit_requested;
+	_aborting = aborting || _aborting;
 }
 
 // ABANDONS THE LINE an interactive shell is running, the way SIGINT does (#52)
@@ -1822,6 +1906,7 @@ int tree_walking_executor::run_input(std::string_view source, bool echo_when_ver
 	int from_trap = 0;
 	if (run_exit_trap(from_trap))
 		status = from_trap;
+	run_zshexit(status);
 	return status;
 }
 

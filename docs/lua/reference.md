@@ -542,8 +542,12 @@ with status 0 and no time; `chpwd` fires once per line that moved the directory,
 not for the one the shell starts in.
 
 The same events, except `exit`, exist as shell functions: `preexec` (with the
-line as `$1`), `precmd` and `chpwd`, zsh's names. A defined function runs before
-the Lua handlers, and `$?` is restored after it. For `exit`, use `trap ... EXIT`.
+line as `$1`, `$2` and `$3`), `precmd` and `chpwd`, zsh's names, each followed
+by the functions its zsh Array names (`precmd_functions` and so on, which
+add-zsh-hook writes). They run before the Lua handlers, and `$?` is restored
+after them. The shell `chpwd` runs from `cd` itself, as zsh's does; the Lua
+`chpwd` stays once per line. For `exit`, use `trap ... EXIT` or zsh's
+`zshexit`.
 
 A handler that errors is reported once; later errors are counted, and it stays
 subscribed. `lesh.hooks.list()` shows the subscribed handlers in order, each
