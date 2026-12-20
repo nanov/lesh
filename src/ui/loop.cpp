@@ -870,16 +870,6 @@ int event_loop::poll_timeout_ms() const noexcept {
 	// decoded, and a lone Esc that closes it must resolve on time.
 	if (_phase == phase::executing)
 		soonest = _picking ? _decoder.deadline() : std::nullopt;
-	// A LUA RUN'S DEADLINE (#259) - its timeout, or the kill after it - in
-	// every phase: the program is the loop's to end whatever else is running.
-	if (_lua_busy != 0)
-		for (const lua_run& each : _lua_runs) {
-			if (!each.busy)
-				continue;
-			const std::optional<clock::time_point> due = each.child.deadline();
-			if (due.has_value() && (!soonest.has_value() || *due < *soonest))
-				soonest = due;
-		}
 	// And a resume owed at the prompt is work for this turn.
 	if (_lua_resumes_owed != 0 && _phase == phase::editing && !_picking)
 		return 0;
@@ -1011,21 +1001,10 @@ turn_result event_loop::turn(int timeout_ms) {
 		for (const int fd : _awaits[i]->fds)
 			if (fd >= 0)
 				(void)poll_on(fd);
-	// THE LUA RUNS' PIPES (#259), polled and never drained here: whatever the
-	// poll says, `service_lua_runs` below reads what is there and reaps what
-	// has ended - the SIGCHLD byte is what wakes the turn for the second.
-	if (_lua_busy != 0)
-		for (const lua_run& each : _lua_runs) {
-			if (!each.busy)
-				continue;
-			if (each.child.out_fd() >= 0)
-				(void)poll_on(each.child.out_fd());
-			if (each.child.err_fd() >= 0)
-				(void)poll_on(each.child.err_fd());
-			if (each.child.in_fd() >= 0)
-				_poll[static_cast<std::size_t>(poll_on(each.child.in_fd()))].events = POLLOUT;
-		}
-	// AND THE JOBS' (#261), the same way, in every phase.
+	// THE JOBS' PIPES (#261) - a `lesh.run`'s among them (#316) - polled and
+	// never drained here, in every phase: whatever the poll says, `service`
+	// below reads what is there and reaps what has ended, the SIGCHLD byte
+	// waking the turn for the second.
 	if (const lua::jobs* const jobs = lua_jobs(); jobs != nullptr && jobs->active() != 0)
 		for (const lua::job_record& each : jobs->records()) {
 			if (!each.in_use || each.over)
@@ -1125,10 +1104,7 @@ turn_result event_loop::turn(int timeout_ms) {
 	// way, and costing one probe per outstanding wait per wake.
 	if (_await_count != 0)
 		service_awaits();
-	// THE LUA RUNS (#259), every phase; their resumes only at the prompt.
-	if (_lua_busy != 0)
-		service_lua_runs();
-	// THE JOBS (#261): read and reaped in every phase, their callbacks run at
+	// THE JOBS (#261), a `lesh.run` among them (#316): read and reaped in every phase, their callbacks run at
 	// the prompt only - then the tasks whose wait is over, at the prompt only
 	// too: a resume is an action, and no timer, sleep or job callback runs while
 	// a command does.

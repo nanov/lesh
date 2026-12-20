@@ -194,11 +194,18 @@ public:
 	// The host finished the request: `outcome` is moved into the slot, which is
 	// now ready, and the host dispatches `lua_resume` once for it.
 	void complete(std::uint32_t slot, run_outcome& outcome);
-	// The host cancelled the request (Ctrl-C): the binding is dropped without
-	// being resumed, its thread replaced, the slot idle again.
-	void abandon(std::uint32_t slot);
 	// The outcome storage for `slot`, for a host that fills it in place.
 	[[nodiscard]] run_outcome& outcome_of(std::uint32_t slot);
+	// THE ONE CHILD-PROCESS PATH (#316): the request a binding made, run as a
+	// job (jobs.h, `job_source::run`) owned by its task, which waits on it as
+	// `job:wait` does. True when it started; false when the answer - `nil, err`
+	// - is already in the slot, which is ready and owes one `lua_resume`.
+	bool run_as_job(std::uint32_t slot, const run_spec& spec);
+	// The run `job` that `slot` waits on is over: its outcome is moved into
+	// the slot - `wake` finds it ready - or, when a Ctrl-C reached it, the task
+	// is dropped. Nothing when the slot no longer waits on that job (its task
+	// ended another way and the slot may be someone else's).
+	void run_over(std::uint32_t slot, job_record& job);
 	[[nodiscard]] std::size_t waiting() const noexcept { return _waiting; }
 
 	// --- called from Lua ----------------------------------------------------

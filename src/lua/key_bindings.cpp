@@ -841,14 +841,48 @@ bool key_bindings::take_request(std::uint32_t& index, const run_spec*& spec,
 
 run_outcome& key_bindings::outcome_of(std::uint32_t index) { return _slots[index]->outcome; }
 
-void key_bindings::abandon(std::uint32_t index) {
+bool key_bindings::run_as_job(std::uint32_t index, const run_spec& spec) {
 	slot& s = *_slots[index];
+	job_record* made = nullptr;
+	const std::int32_t rc = _jobs != nullptr ? _jobs->start_run(spec, s.serial, index, made)
+	                                         : LESH_ERR_REFUSED;
+	if (_waiting > 0)
+		--_waiting;
+	if (rc == LESH_OK) {
+		s.at = slot::phase::joining;
+		s.owed = slot::answer::run;
+		s.joined = made;
+		s.joined_generation = made->generation;
+		s.has_due = false;
+		s.timed_out = false;
+		++_dormant;
+		return true;
+	}
+	s.outcome.clear();
+	if (rc == LESH_ERR_NOTFOUND && made != nullptr)
+		std::swap(s.outcome, made->outcome);
+	else
+		s.outcome.error = rc == LESH_ERR_REFUSED && _jobs != nullptr ? "job limit (64) reached"
+		                                                             : "no job table";
+	make_ready(s);
+	return false;
+}
+
+void key_bindings::run_over(std::uint32_t index, job_record& job) {
+	slot& s = *_slots[index];
+	if (s.at != slot::phase::joining || s.owed != slot::answer::run || s.joined != &job
+	    || s.joined_generation != job.generation)
+		return;
+	if (!job.cancelled) {
+		std::swap(s.outcome, job.outcome);
+		return;
+	}
 	// A suspended coroutine cannot be unwound from here, and a fresh one is
 	// cheaper than reasoning about one that is half-way through a call.
 	s.outcome.clear();
 	end_task(s, true);
-	if (_waiting > 0)
-		--_waiting;
+	if (_dormant > 0)
+		--_dormant;
 }
 
 void key_bindings::complete(std::uint32_t index, run_outcome& outcome) {

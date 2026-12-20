@@ -3,6 +3,7 @@
 #include "leshper/keymap.h"
 #include "leshper/registry.h"
 #include "leshper/state.h"
+#include "lua/jobs.h"
 #include "lua/key_bindings.h"
 #include "lua/locations.h"
 #include "lua/run.h"
@@ -20,6 +21,7 @@
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <thread>
 
 // #259: keys, keymaps, actions, the theme, lesh.run and the blocking
 // primitives - in process, against a real `leshper::state` whose context is the
@@ -456,6 +458,39 @@ TEST_F(LuaBinding, AResumeWithNothingTypedReportsUnchanged) {
 	lua.bindings()->complete(slot, outcome);
 	(void)context_of(s).loop().invoke(s, lesh::lua::kResumeAction, {});
 	EXPECT_EQ(text_of(s), "same");
+}
+
+// ONE CHILD-PROCESS PATH (#316): what the loop does with a request is start
+// it as a job its task waits on; the jobs' own service, dispatch and wake
+// bring the answer back, and the run counts against the job limit meanwhile.
+TEST_F(LuaBinding, ARunIsAJobItsTaskWaitsOn) {
+	lua.attach_editor(&context_of(s).actions(), &host);
+	ASSERT_TRUE(run("lesh.keymap.set('emacs', 'ctrl+g', function(buf)\n"
+	                "  local r = lesh.run{ 'sh', '-c', 'printf out' }\n"
+	                "  buf:insert(r.stdout)\n"
+	                "end)"))
+		<< lua.last_error();
+	press(s, ctrl_g);
+	std::uint32_t slot = 0;
+	const lesh::lua::run_spec* spec = nullptr;
+	ASSERT_TRUE(lua.bindings()->take_request(slot, spec, s.gen.value()));
+	ASSERT_TRUE(lua.bindings()->run_as_job(slot, *spec));
+	lesh::lua::jobs& jobs = *lua.shell_jobs();
+	EXPECT_EQ(jobs.active(), 1u);
+	EXPECT_EQ(lua.bindings()->waiting(), 0u);
+	std::size_t woken = 0;
+	for (int i = 0; i < 500 && woken == 0; ++i) {
+		jobs.service();
+		if (jobs.owed())
+			jobs.dispatch();
+		woken = lua.bindings()->wake(lesh::tl::steady_clock::now());
+		if (woken == 0)
+			std::this_thread::sleep_for(std::chrono::milliseconds{5});
+	}
+	ASSERT_EQ(woken, 1u);
+	EXPECT_EQ(jobs.active(), 0u);
+	(void)context_of(s).loop().invoke(s, lesh::lua::kResumeAction, {});
+	EXPECT_EQ(text_of(s), "out");
 }
 
 TEST_F(LuaBinding, WithNoHostLeshRunInABindingBlocksAndAnswers) {

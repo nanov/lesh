@@ -132,6 +132,8 @@ std::int32_t jobs::start(lua_State* L, job_record*& made) noexcept {
 		}
 	}
 	job.in_use = true;
+	job.from = job_source::job;
+	job.cancelled = false;
 	job.over = job.settled = false;
 	job.writable = _spec.stdin_open;
 	job.lines = lines;
@@ -164,6 +166,57 @@ std::int32_t jobs::start(lua_State* L, job_record*& made) noexcept {
 	job.exit_fn = take_fn("on_exit");
 	made = &job;
 	return LESH_OK;
+}
+
+std::int32_t jobs::start_run(const run_spec& spec, std::uint64_t owner, std::uint32_t waiter,
+                             job_record*& made) noexcept {
+	made = nullptr;
+	if (_in_use >= kMaxJobs)
+		return LESH_ERR_REFUSED;
+	job_record* free = nullptr;
+	for (job_record& each : _records)
+		if (!each.in_use) {
+			free = &each;
+			break;
+		}
+	job_record& job = *free;
+	made = &job;
+	job.outcome.clear();
+	if (!job.child.start(spec, _shell, job.outcome))
+		return LESH_ERR_NOTFOUND;   // not in use: `outcome.error` says why
+	job.in_use = true;
+	job.from = job_source::run;
+	job.waiter = waiter;
+	job.cancelled = false;
+	job.over = job.settled = false;
+	job.writable = false;
+	job.lines = false;
+	job.out_at = job.err_at = stream_cursor{};
+	job.max_bytes = spec.max_bytes;
+	job.callback = nullptr;
+	job.owner = owner;
+	job.origin.file.clear();
+	job.origin.line = 0;
+	job.origin.label = "lesh.run";
+	job.origin.warned_slow = job.origin.reported_error = false;
+	job.origin.live = 0;
+	job.out_fn = job.err_fn = job.exit_fn = job.handle_ref = LUA_NOREF;
+	++_in_use;
+	++_active;
+	return LESH_OK;
+}
+
+bool jobs::interrupt_runs() noexcept {
+	bool any = false;
+	if (_active == 0)
+		return false;
+	for (job_record& each : _records)
+		if (each.in_use && each.from == job_source::run && !each.over && !each.cancelled) {
+			each.cancelled = true;
+			each.child.interrupt(each.outcome);
+			any = true;
+		}
+	return any;
 }
 
 int jobs::push_handle(lua_State* L, job_record& job) {
@@ -304,6 +357,16 @@ void jobs::dispatch() {
 	for (job_record& job : _records) {
 		if (!job.in_use || job.origin.live != 0)
 			continue;
+		// A `lesh.run`: no callbacks and no handle. Over, its result goes to the
+		// task waiting on it - which `wake` then finds ready, the record
+		// released - or, after a Ctrl-C, the task is dropped.
+		if (job.from == job_source::run) {
+			if (!job.over)
+				continue;
+			_tasks.run_over(job.waiter, job);
+			release(job);
+			continue;
+		}
 		if (job.settled) {
 			// `on_exit` has ended: nothing of the job's is running any more.
 			release(job);
