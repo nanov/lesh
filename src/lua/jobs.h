@@ -128,19 +128,10 @@ public:
 
 	// --- ownership -----------------------------------------------------------
 
-	// A hook or a builtin call is a scope: enter answers the scope that was
-	// current, leave puts it back and stops the jobs the call started.
-	std::uint64_t enter_scope() noexcept;
-	void leave_scope(std::uint64_t previous) noexcept;
-	// Stops every job `owner` started that was not detached.
+	// A job's owner is the current context's scope (context.h): a task's
+	// serial, a hook's or a builtin's call, or 0 for config time and
+	// `detach = true`. Stops every job `owner` started that was not detached.
 	void end_scope(std::uint64_t owner) noexcept;
-	// Makes `to` the current scope and answers the one it replaces; stops
-	// nothing. A lazy module's load runs under 0, config time's (#313).
-	std::uint64_t swap_scope(std::uint64_t to) noexcept {
-		const std::uint64_t previous = _scope;
-		_scope = to;
-		return previous;
-	}
 
 	// --- for `key_bindings` ------------------------------------------------------
 
@@ -165,7 +156,6 @@ private:
 	std::array<job_record, kMaxJobs> _records;
 	std::size_t _active = 0;
 	std::size_t _in_use = 0;
-	std::uint64_t _scope = 0;
 	run_spec _spec;   // reused by every start
 };
 

@@ -54,7 +54,8 @@ struct callbacks::module_record {
 	bool reported = false;
 };
 
-callbacks::callbacks(lua_State* L, lesh_shell* shell) noexcept : _L(L), _shell(shell) {
+callbacks::callbacks(lua_State* L, lesh_shell* shell, key_bindings& tasks) noexcept
+	: _L(L), _shell(shell), _tasks(&tasks) {
 	_lane = lua_newthread(L);
 	_lane_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 	lua_newtable(L);
@@ -178,9 +179,7 @@ std::int32_t callbacks::add_hook(lua_State* L, std::uint32_t event, int fn_index
 	return LESH_OK;
 }
 
-journal* callbacks::reload_journal() const noexcept {
-	return _tasks != nullptr ? _tasks->reload_journal() : nullptr;
-}
+journal* callbacks::reload_journal() const noexcept { return _tasks->reload_journal(); }
 
 void callbacks::compact_hooks() {
 	// REMOVED RECORDS ARE ERASED (#315), so a one-shot hook per prompt does not
@@ -301,13 +300,18 @@ void callbacks::on_event(lesh_shell*, const lesh_hook_event* event, void* record
 	refresh_event_table(L, *event);
 	// A SCOPE FOR THE JOBS THE HANDLER STARTS (#261): they stop when it returns,
 	// unless detached.
-	const std::uint64_t outer = self._jobs != nullptr ? self._jobs->enter_scope() : 0;
+	const std::uint64_t scope = self._tasks->new_scope();
 	++self._dispatching;
-	if (protected_call(L, 1, 0) != 0)
+	int rc = 0;
+	{
+		const entered in{*self._tasks, entry::hook, scope};
+		rc = protected_call(L, 1, 0);
+	}
+	if (rc != 0)
 		self.report_once(record.reported, record.errors, L);
 	--self._dispatching;
 	if (self._jobs != nullptr)
-		self._jobs->leave_scope(outer);
+		self._jobs->end_scope(scope);
 	lua_settop(L, base);
 	// `record` is not touched past here: it may be erased now.
 	self.compact_hooks();
@@ -423,10 +427,14 @@ std::int32_t callbacks::on_builtin(lesh_shell*, char** argv, void* self_) {
 	}
 	self.push_argv(argv);
 	++self._builtin_depth;
-	const std::uint64_t outer = self._jobs != nullptr ? self._jobs->enter_scope() : 0;
-	const int rc = protected_call(L, 1, 1);
+	const std::uint64_t scope = self._tasks->new_scope();
+	int rc = 0;
+	{
+		const entered in{*self._tasks, entry::builtin, scope};
+		rc = protected_call(L, 1, 1);
+	}
 	if (self._jobs != nullptr)
-		self._jobs->leave_scope(outer);
+		self._jobs->end_scope(scope);
 	--self._builtin_depth;
 	std::int32_t status = 0;
 	if (rc != 0) {
@@ -555,9 +563,11 @@ std::int32_t callbacks::on_render(lesh_prompt_context* context, void* record_) {
 		lua_pushnil(L);
 	raw_set_field(L, -2, "arg");
 
-	self._in_module = true;
-	const int rc = protected_call(L, 1, 1);
-	self._in_module = false;
+	int rc = 0;
+	{
+		const entered in{*self._tasks, entry::prompt_module};
+		rc = protected_call(L, 1, 1);
+	}
 	std::int32_t answer = LESH_PROMPT_OMITTED;
 	if (rc != 0) {
 		self.report_once(record.reported, record.errors, L);

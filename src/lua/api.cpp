@@ -6,6 +6,7 @@
 #include "leshper/banner.h"
 #include "lua/callbacks.h"
 #include "lua/check.h"
+#include "lua/context.h"
 #include "lua/key_bindings.h"
 #include "lua/lazy.h"
 #include "lua/protected.h"
@@ -1208,11 +1209,8 @@ callbacks& callbacks_of(lua_State* L) {
 int api_run(lua_State* L) {
 	if (lua_type(L, 1) != LUA_TTABLE)
 		luaL_error(L, "lesh.api.run: argv must be a list, not %s", luaL_typename(L, 1));
-	if (callbacks_of(L).in_module())
-		luaL_error(L, "lesh.run is not available in a prompt module: it must not fork or wait");
 	key_bindings& kb = bindings_of(L);
-	if (kb.in_reactor(L))
-		luaL_error(L, "lesh.run is not available in a reactor: it must not fork or wait");
+	refuse_unless_allowed(L, kb.current(), needs::fork, "lesh.run");
 	// A CHECK RUNS NO PROGRAM (#277): the answer is a run that succeeded with
 	// no output, so the config goes on as it would.
 	if (check_counts* const counts = kb.check(); counts != nullptr) {
@@ -1240,17 +1238,6 @@ int api_run(lua_State* L) {
 // Upvalue 5: the timers.
 timers& timers_of(lua_State* L) {
 	return *static_cast<timers*>(lua_touserdata(L, lua_upvalueindex(5)));
-}
-
-// A raise naming the line that called this C function - which, for
-// `lesh.sleep` and `lesh.async`, is the user's: the prelude hands them out as
-// they are.
-[[noreturn]] void raise_at_caller(lua_State* L, const char* message) {
-	luaL_where(L, 1);
-	lua_pushstring(L, message);
-	lua_concat(L, 2);
-	lua_error(L);
-	__builtin_unreachable();
 }
 
 // `timer_start(ms, fn, file, line) -> id` or `nil, err`.
@@ -1293,11 +1280,10 @@ constexpr const char* kOnlyInATask =
 int api_sleep(lua_State* L) {
 	if (lua_type(L, 1) != LUA_TNUMBER || lua_tonumber(L, 1) < 0)
 		luaL_error(L, "lesh.sleep: ms must be a non-negative number, not %s", luaL_typename(L, 1));
-	if (callbacks_of(L).in_module())
-		raise_at_caller(L, "lesh.sleep is not available in a prompt module");
+	refuse_unless_allowed(L, bindings_of(L).current(), needs::wait, "lesh.sleep");
 	if (!bindings_of(L).sleep(L, lua_tonumber(L, 1))) {
 		lua_pushfstring(L, "lesh.sleep is %s", kOnlyInATask);
-		raise_at_caller(L, lua_tostring(L, -1));
+		raise_at_user(L, lua_tostring(L, -1));
 	}
 	return lua_yield(L, 0);
 }
@@ -1305,8 +1291,7 @@ int api_sleep(lua_State* L) {
 // `async(fn)`: `fn` as a task, run now to its end or its first wait.
 int api_async(lua_State* L) {
 	luaL_checktype(L, 1, LUA_TFUNCTION);
-	if (callbacks_of(L).in_module())
-		raise_at_caller(L, "lesh.async is not available in a prompt module");
+	refuse_unless_allowed(L, bindings_of(L).current(), needs::wait, "lesh.async");
 	bindings_of(L).async(L, 1);
 	return 0;
 }
@@ -1315,10 +1300,7 @@ int api_async(lua_State* L) {
 int api_job(lua_State* L) {
 	if (lua_type(L, 1) != LUA_TTABLE)
 		luaL_error(L, "lesh.api.job: argv must be a list, not %s", luaL_typename(L, 1));
-	if (callbacks_of(L).in_module())
-		luaL_error(L, "lesh.job is not available in a prompt module: it must not fork");
-	if (bindings_of(L).in_reactor(L))
-		luaL_error(L, "lesh.job is not available in a reactor: it must not fork");
+	refuse_unless_allowed(L, bindings_of(L).current(), needs::fork, "lesh.job");
 	// A CHECK STARTS NO PROGRAM (#277): the environment-failure answer, which a
 	// config already has to handle.
 	if (check_counts* const counts = check_of(L); counts != nullptr) {
@@ -1754,8 +1736,7 @@ void remember_surfaces(journal& j, callbacks& cb, const lesh_prompt_surface_spec
 int api_prompt_set(lua_State* L) {
 	// A MODULE RUNS INSIDE A RENDER (#313), which holds a view of the program
 	// this would replace and free.
-	if (callbacks_of(L).in_module())
-		luaL_error(L, "lesh.prompt.set is not available in a prompt module: it would replace the prompt being rendered");
+	refuse_unless_allowed(L, bindings_of(L).current(), needs::replace, "lesh.prompt.set");
 	lua_settop(L, kCharBytes);
 	const bool have_stack = lua_type(L, kStack) == LUA_TTABLE;
 	int roots[2] = {0, 0};

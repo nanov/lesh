@@ -42,6 +42,7 @@
 // returned, raised or was abandoned - stops the jobs it started unless they
 // were detached (`jobs::end_scope`).
 
+#include "lua/context.h"
 #include "lua/run.h"
 #include "leshtl/clock.h"
 #include "leshtl/small_string.h"
@@ -144,11 +145,18 @@ public:
 	// (#277). False when no Lua action has that name.
 	bool action_origin(std::string_view name, std::string_view& file, std::uint32_t& line) const;
 
-	// CONFIG TIME (#277): while init.lua, a file the runtime runs, or a module
-	// `lesh.lazy` loads is running. What `lesh.lazy` asks: it is config-only.
-	void enter_config() noexcept { ++_config_depth; }
-	void leave_config() noexcept { --_config_depth; }
-	[[nodiscard]] bool in_config() const noexcept { return _config_depth != 0; }
+	// THE CURRENT CONTEXT (#316, context.h): what kind of entry the running Lua
+	// came in by. A reactor's is read off the runaway guard; every other entry
+	// sets it with an `entered` and puts it back on the way out.
+	[[nodiscard]] context current() const noexcept;
+	// CONFIG TIME (#277): a config load is on the stack. What `lesh.lazy` asks:
+	// it is config-only.
+	[[nodiscard]] bool in_config() const noexcept { return current().loading; }
+	// The context an entry of `kind` sets: `loading` inherited from the one it
+	// is entered from, `scope` as given.
+	[[nodiscard]] context nested(entry kind, std::uint64_t scope) const noexcept {
+		return context{kind, kind == entry::config || _context.loading, scope};
+	}
 
 	// A dry run's counts (#277, check.h): non-null while `leshper lua check`
 	// runs a config, which is when the verbs count and the ones that reach
@@ -218,14 +226,12 @@ public:
 	// builtin's call, for the jobs it starts.
 	std::uint64_t new_scope() noexcept { return ++_next_serial; }
 	void set_jobs(jobs* owner) noexcept { _jobs = owner; }
-	// `lesh.reactor` (#261), and whether `L` is a reactor's thread.
+	// `lesh.reactor` (#261).
 	void set_reactors(reactors* owner) noexcept { _reactors = owner; }
 	[[nodiscard]] reactors* lua_reactors() const noexcept { return _reactors; }
-	[[nodiscard]] bool in_reactor(const lua_State* L) const noexcept;
-	// The serial of the task `L` is running, or 0 when `L` is not one.
-	[[nodiscard]] std::uint64_t task_of(lua_State* L) const noexcept;
-	// Whether `L` is a running task: what a wait asks before it yields.
-	[[nodiscard]] bool in_task(lua_State* L) const noexcept { return task_of(L) != 0; }
+	// Whether `L` is a running task's own coroutine: what a wait asks before it
+	// yields, since only that coroutine's yield reaches the loop.
+	[[nodiscard]] bool in_task(lua_State* L) const noexcept { return running_slot(L) != nullptr; }
 
 	// --- starting a task (#261) ----------------------------------------------
 
@@ -309,11 +315,33 @@ private:
 	// `run_now`'s spec and answer, reused.
 	run_spec _blocking_spec;
 	run_outcome _blocking_outcome;
-	std::uint32_t _config_depth = 0;
+	context _context;
+	friend class entered;
 	check_counts* _check = nullptr;
 	journal* _journal = nullptr;
 	std::uint32_t _reload_serial = 0;
 	std::uint32_t _config_load = 0;
+};
+
+// AN ENTRY INTO LUA (#316): sets the context for as long as it lives and puts
+// the outer one back. Every place the shell calls Lua makes one around its
+// protected call, except a reactor (context.h). No raise crosses it: it lives
+// in the C++ frame around the `lua_pcall` or `lua_resume`.
+class entered {
+public:
+	entered(key_bindings& hub, entry kind, std::uint64_t scope = 0) noexcept
+		: _hub(hub), _outer(hub._context) {
+		hub._context = hub.nested(kind, scope);
+	}
+	~entered() { _hub._context = _outer; }
+	entered(const entered&) = delete;
+	entered& operator=(const entered&) = delete;
+
+	[[nodiscard]] std::uint64_t scope() const noexcept { return _hub._context.scope; }
+
+private:
+	key_bindings& _hub;
+	context _outer;
 };
 
 } // namespace lesh::lua

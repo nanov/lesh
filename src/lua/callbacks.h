@@ -66,7 +66,7 @@ struct prompt_abi {
 
 class callbacks {
 public:
-	callbacks(lua_State* L, lesh_shell* shell) noexcept;
+	callbacks(lua_State* L, lesh_shell* shell, key_bindings& tasks) noexcept;
 	~callbacks();
 
 	callbacks(const callbacks&) = delete;
@@ -80,9 +80,6 @@ public:
 	[[nodiscard]] lesh_registry* registry() const noexcept { return _registry; }
 	// The jobs a hook or a builtin starts are scoped to its call (#261).
 	void set_jobs(jobs* owner) noexcept { _jobs = owner; }
-	// Where a reload's journal is found (#277): every add and remove here
-	// records its undo while one is attached.
-	void set_tasks(key_bindings* tasks) noexcept { _tasks = tasks; }
 
 	// A RELOAD (#277, reload.h). `begin_reload` marks the hooks that predate
 	// it: one of them removed while the reload runs is parked rather than
@@ -128,10 +125,6 @@ public:
 	std::int32_t add_module(lua_State* L, std::string_view name, int fn_index,
 	                        std::string_view file, std::uint32_t line) noexcept;
 
-	// Whether a prompt module is running: `lesh.run` and `lesh.cmd` raise inside
-	// one, because a module must not fork or wait (ADR-0013's per-prompt class).
-	[[nodiscard]] bool in_module() const noexcept { return _in_module; }
-
 	// For tests: how many times hook `id` failed, and how many lines were
 	// printed for failures of any kind.
 	[[nodiscard]] std::uint64_t hook_errors(std::uint64_t id) const noexcept;
@@ -166,7 +159,8 @@ private:
 	std::uint32_t _builtin_depth = 0;
 	lesh_shell* _shell;
 	jobs* _jobs = nullptr;
-	key_bindings* _tasks = nullptr;
+	// Where the current context and a reload's journal are (#277, #316).
+	key_bindings* _tasks;
 	std::size_t _reload_mark = 0;
 	// The next hook record's `seq`, and how deep handlers are running: no
 	// record is erased while one is (#315).
@@ -183,7 +177,6 @@ private:
 	tl::vector<lesh_prompt_segment> _layout;
 	tl::small_string _layout_text;
 	std::size_t _reports = 0;
-	bool _in_module = false;
 };
 
 } // namespace lesh::lua

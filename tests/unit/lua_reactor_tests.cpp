@@ -197,6 +197,25 @@ TEST_F(LuaReactor, AnErrorIsReportedOnceAndForkingRaises) {
 	EXPECT_EQ(err.find("reactor forker: "), err.rfind("reactor forker: ")) << "reported twice: " << err;
 }
 
+// ONE CONTEXT, NOT A THREAD SCAN (#316): a coroutine the reactor makes is
+// another Lua thread, and asking which thread was running let it through. The
+// context is the entry's, so the coroutine is refused like the reactor, and
+// the error names the reactor's line.
+TEST_F(LuaReactor, ACoroutineInsideAReactorCannotForkEither) {
+	ASSERT_TRUE(run("why = nil\n"
+	                "lesh.reactor{ name = 'sneaky', events = { 'buffer_changed' },\n"
+	                "  run = function(req)\n"
+	                "    local ok, err = pcall(coroutine.wrap(function() lesh.cmd('true') end))\n"
+	                "    why = err\n"
+	                "  end }"))
+		<< lua.last_error();
+	start();
+	tty.type("a");
+	ASSERT_TRUE(turn_until([&] { return run("assert(why ~= nil)"); }));
+	ASSERT_TRUE(run("assert(why:find('t:4: lesh.cmd is not available in a reactor', 1, true), why)"))
+		<< lua.last_error();
+}
+
 TEST_F(LuaReactor, ARequestKeptPastItsRunRaises) {
 	ASSERT_TRUE(run("kept = nil\n"
 	                "lesh.reactor{ name = 'keeper', events = { 'buffer_changed' },\n"

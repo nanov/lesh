@@ -580,6 +580,8 @@ add_library(lesh_lua STATIC
 	src/lua/cache.h
 	src/lua/check.cpp
 	src/lua/check.h
+	src/lua/context.cpp
+	src/lua/context.h
 	src/lua/jobs.cpp
 	src/lua/jobs.h
 	src/lua/key_bindings.cpp

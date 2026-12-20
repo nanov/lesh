@@ -431,7 +431,7 @@ TEST_F(LuaReload, LeshReloadAnswersTrueOrNilAndTheError) {
 TEST_F(LuaReload, LeshReloadRaisesWhileAConfigLoads) {
 	init("lesh.reload()");
 	ASSERT_TRUE(lua.run_init());
-	EXPECT_NE(lua.last_error().find("init.lua:1: lesh.reload: not while a config is loading"),
+	EXPECT_NE(lua.last_error().find("init.lua:1: lesh.reload is not available while a config is loading"),
 	          std::string::npos)
 		<< lua.last_error();
 }

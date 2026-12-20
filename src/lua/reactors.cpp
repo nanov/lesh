@@ -465,12 +465,7 @@ std::uint32_t reactors::literal(lua_State* L, int at, lesh_registry* registry) {
 	return id;
 }
 
-bool reactors::owns(const lua_State* L) const noexcept {
-	for (const tl::unique<record>& each : _records)
-		if (each->thread == L)
-			return true;
-	return false;
-}
+bool reactors::running() noexcept { return g_running != nullptr; }
 
 std::int32_t reactors::add(lua_State* L, std::string_view name, std::uint32_t mask) noexcept {
 	const no_raise phase_two;

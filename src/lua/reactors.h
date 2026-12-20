@@ -52,8 +52,9 @@ public:
 	// LESH_ERR_REFUSED when the registry would not take it.
 	std::int32_t add(lua_State* L, std::string_view name, std::uint32_t mask) noexcept;
 
-	// Whether `L` is a reactor's thread: where forking and waiting raise.
-	[[nodiscard]] bool owns(const lua_State* L) const noexcept;
+	// Whether a reactor's Lua is running now, on its fiber - not parked in
+	// `req:superseded()`. The current context's reactor half (context.h).
+	[[nodiscard]] static bool running() noexcept;
 
 	// The style argument at `at` as an interned id: nil and `S.none` are
 	// LESH_STYLE_NONE; a name, or a `lesh.styles` number as a literal pen

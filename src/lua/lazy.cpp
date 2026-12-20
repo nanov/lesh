@@ -391,24 +391,22 @@ void lazy::load(spec& s) {
 	// A LAZY LOAD IS CONFIG TIME: the module may call what init.lua may. It is
 	// not init.lua's load, though, so its timers are not that load's (#277):
 	// a reload does not run the module again to start them again.
-	_tasks.enter_config();
 	const std::uint32_t outer_load = _tasks.config_load();
 	_tasks.set_config_load(0);
-	// Nor is it the call that triggered it (#313): a job the module starts at
-	// load is config time's, not the hook's or builtin's that happened to
-	// need the module first, and must not stop when that call returns.
-	jobs* const shell_jobs = _owner.shell_jobs();
-	const std::uint64_t outer_scope = shell_jobs != nullptr ? shell_jobs->swap_scope(0) : 0;
 	// `require` is looked up INSIDE the pcall (#361): `lua_getglobal` runs the
 	// globals' `__index`, and a strict-globals module's raises. Out here that
 	// error unwound the shell's frames - this is a command's or a hook's.
 	lua_pushcfunction(L, &require_module);
 	lua_pushlstring(L, s.module.data(), s.module.size());
-	const bool ok = protected_call(L, 1, 0) == 0;
-	if (shell_jobs != nullptr)
-		(void)shell_jobs->swap_scope(outer_scope);
+	bool ok = false;
+	{
+		// A config entry, so scope 0 (#313): a job the module starts at load
+		// is config time's, not the hook's or builtin's that happened to need
+		// the module first, and must not stop when that call returns.
+		const entered in{_tasks, entry::config};
+		ok = protected_call(L, 1, 0) == 0;
+	}
 	_tasks.set_config_load(outer_load);
-	_tasks.leave_config();
 	if (!ok) {
 		const char* const message = lua_tostring(L, -1);
 		tl::small_string text = "lazy module '" + s.module + "': ";

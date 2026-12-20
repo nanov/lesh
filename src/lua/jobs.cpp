@@ -137,7 +137,7 @@ std::int32_t jobs::start(lua_State* L, job_record*& made) noexcept {
 	job.out_at = job.err_at = stream_cursor{};
 	job.max_bytes = _spec.max_bytes;
 	job.callback = nullptr;
-	job.owner = detach ? 0 : (_tasks.task_of(L) != 0 ? _tasks.task_of(L) : _scope);
+	job.owner = detach ? 0 : _tasks.current().scope;
 	++_in_use;
 	++_active;
 	size_t n = 0;
@@ -347,17 +347,6 @@ void jobs::release(job_record& job) {
 	job.in_use = false;
 	++job.generation;
 	--_in_use;
-}
-
-std::uint64_t jobs::enter_scope() noexcept {
-	const std::uint64_t previous = _scope;
-	_scope = _tasks.new_scope();
-	return previous;
-}
-
-void jobs::leave_scope(std::uint64_t previous) noexcept {
-	end_scope(_scope);
-	_scope = previous;
 }
 
 void jobs::end_scope(std::uint64_t owner) noexcept {

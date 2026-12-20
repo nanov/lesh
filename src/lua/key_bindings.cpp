@@ -533,7 +533,11 @@ std::int32_t key_bindings::drive(slot& s, lesh_editor* editor, int nargs) {
 	s.filled = false;
 	s.at = slot::phase::running;
 	const auto started = tl::steady_clock::now();
-	const int status = protected_resume(s.thread, nargs);
+	int status = 0;
+	{
+		const entered in{*this, entry::task, s.serial};
+		status = protected_resume(s.thread, nargs);
+	}
 	time_slice(*s.origin, tl::steady_clock::now() - started);
 	s.editor = nullptr;
 
@@ -617,9 +621,13 @@ key_bindings::slot* key_bindings::running_slot(lua_State* L) const noexcept {
 	return nullptr;
 }
 
-std::uint64_t key_bindings::task_of(lua_State* L) const noexcept {
-	const slot* const s = running_slot(L);
-	return s != nullptr ? s->serial : 0;
+context key_bindings::current() const noexcept {
+	// A REACTOR'S LUA IS RUNNING when the guard names one (context.h): it is
+	// set at the compute's entry and cleared at every park, so the host's own
+	// value below is never the reactor's.
+	if (reactors::running())
+		return context{entry::reactor, false, 0};
+	return _context;
 }
 
 // A WAIT THAT CANNOT YIELD changes nothing (#315). Under a C function that
@@ -676,10 +684,6 @@ void key_bindings::async(lua_State* L, int fn_index) noexcept {
 	// The thread holds the function now; the registry need not.
 	luaL_unref(L, LUA_REGISTRYINDEX, fn_ref);
 	launch(index, nullptr, 0);
-}
-
-bool key_bindings::in_reactor(const lua_State* L) const noexcept {
-	return _reactors != nullptr && _reactors->owns(L);
 }
 
 bool key_bindings::join(lua_State* L, const job_record& job, int handle_index, double seconds) {

@@ -390,6 +390,22 @@ TEST_F(LuaJob, AJobATaskStartedStopsWhenTheTaskEndsUnlessDetached) {
 		<< lua.last_error();
 }
 
+// A COROUTINE OF THE USER'S IS STILL THE TASK'S (#316): the owner is the
+// context's scope, not the running thread's, so a job started inside a
+// `coroutine.wrap` the task made is stopped with the task. It used to belong
+// to nobody and run on.
+TEST_F(LuaJob, AJobStartedInACoroutineInsideATaskBelongsToTheTask) {
+	ASSERT_TRUE(run("owned = nil\n"
+	                "lesh.async(function()\n"
+	                "  coroutine.wrap(function()\n"
+	                "    lesh.job({ 'sleep', '5' }, { on_exit = function(r) owned = r end })\n"
+	                "  end)()\n"
+	                "end)"))
+		<< lua.last_error();
+	ASSERT_TRUE(pump_until("owned ~= nil")) << lua.last_error();
+	EXPECT_TRUE(run("assert(owned.signal == 'SIGTERM', tostring(owned.signal))")) << lua.last_error();
+}
+
 TEST_F(LuaJob, AJobStartedAtConfigTimeBelongsToTheSession) {
 	ASSERT_TRUE(run("res = nil\n"
 	                "lesh.job({ 'sleep', '0.05' }, { on_exit = function(r) res = r end })"))

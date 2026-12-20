@@ -4,6 +4,7 @@
 #include "lua/api.h"
 #include "lua/callbacks.h"
 #include "lua/check.h"
+#include "lua/context.h"
 #include "lua/key_bindings.h"
 #include "lua/prelude.h"
 #include "lua/protected.h"
@@ -57,10 +58,8 @@ std::string_view check_string(lua_State* L, int index) {
 int cmd(lua_State* L) {
 	const std::string_view source = check_string(L, 1);
 	runtime& self = owner(L);
-	if (self.shell_callbacks() != nullptr && self.shell_callbacks()->in_module())
-		luaL_error(L, "lesh.cmd is not available in a prompt module: it must not fork or wait");
-	if (self.bindings() != nullptr && self.bindings()->in_reactor(L))
-		luaL_error(L, "lesh.cmd is not available in a reactor: it must not fork or wait");
+	if (self.bindings() != nullptr)
+		refuse_unless_allowed(L, self.bindings()->current(), needs::fork, "lesh.cmd");
 	// A CHECK RUNS NO SHELL CODE (ADR-0013): counted, and answered 0.
 	if (check_counts* const counts = self.bindings() != nullptr ? self.bindings()->check() : nullptr;
 	    counts != nullptr) {
@@ -85,24 +84,10 @@ int cmd(lua_State* L) {
 // Not a `lesh.api` verb either, for `lesh.cmd`'s reason: it runs a file, which
 // no shell-state verb does.
 
-// Raises `message` at the Lua caller's file:line.
-int raise_at_caller(lua_State* L, const char* message) {
-	lua_Debug ar;
-	if (lua_getstack(L, 1, &ar) != 0 && lua_getinfo(L, "Sl", &ar) != 0 && ar.currentline > 0)
-		lua_pushfstring(L, "%s:%d: %s", ar.short_src, ar.currentline, message);
-	else
-		lua_pushstring(L, message);
-	return lua_error(L);
-}
-
 int reload(lua_State* L) {
 	runtime& self = owner(L);
-	if (self.shell_callbacks() != nullptr && self.shell_callbacks()->in_module())
-		return raise_at_caller(L, "lesh.reload is not available in a prompt module");
-	if (self.bindings() != nullptr && self.bindings()->in_reactor(L))
-		return raise_at_caller(L, "lesh.reload is not available in a reactor");
-	if (self.bindings() != nullptr && self.bindings()->in_config())
-		return raise_at_caller(L, "lesh.reload: not while a config is loading");
+	if (self.bindings() != nullptr)
+		refuse_unless_allowed(L, self.bindings()->current(), needs::reload, "lesh.reload");
 	// Phase 2, and phase 3 from the runtime's buffer: nothing in this frame
 	// has a destructor.
 	if (self.reload_for_lua() == 2) {
