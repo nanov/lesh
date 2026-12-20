@@ -316,6 +316,7 @@ add_library(lesh_runtime STATIC
 	src/runtime/executor.cpp
 	src/runtime/executor.h
 	src/runtime/expander.cpp
+	src/runtime/expander_modifiers.cpp
 	src/runtime/modifiers.cpp
 	src/runtime/modifiers.h
 	src/runtime/glob.cpp

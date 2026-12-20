@@ -153,6 +153,7 @@ enum class param_op {
 	substring,          // ${x:offset}  ${x:offset:length}  (#239)
 	replace,            // ${x/pat/rep} and its forms, see replace_kind  (#240)
 	filter,             // ${x:#pat}: the value, or each element, unless it matches (#368)
+	modify,             // ${x:h}, ${x:gs/l/r/}: zsh's modifiers, `argument` the chain (#372)
 	// Anything else. A "bad substitution", never a value: before #239 an operator
 	// lesh did not know was read as part of the NAME or dropped, so `${x:1:1}`
 	// substituted all of x and `${x/a/b}` nothing, both at status zero.
@@ -166,7 +167,10 @@ struct parsed_parameter {
 	param_op op = param_op::none;
 	std::string_view argument;   // for `substring`, the offset; for `replace`, the pattern
 	std::string_view length;     // `substring` only, when has_length
-	std::string_view replacement;  // `replace` only
+	// `replace`: the replacement. `substring`: the modifier chain after the
+	// offset or the length, zsh's `${x:1:2:h}` (#372), or empty - one field for
+	// the two rather than a member every `$x` parse would have to clear.
+	std::string_view replacement;
 	bool colon = false;  // the colon variants also treat empty as unset
 	bool has_length = false;
 	replace_kind kind = replace_kind::first;
@@ -248,19 +252,31 @@ size_t unnested(std::string_view text, char separator) noexcept {
 }
 
 // `${name:` has been read and what follows is not `-`, `=`, `?` or `+`: the
-// substring form, or one of the shapes zsh refuses (#239).
+// substring form, zsh's modifiers, or one of the shapes zsh refuses (#239).
 //
-// zsh reads a LETTER straight after the colon as a history modifier - `${x:a}` is
-// an absolute path, `${x:h}` a dirname - where bash reads it as arithmetic on a
-// variable. lesh has no modifiers yet, and taking bash's reading would make a zsh
-// script silently wrong, so it is refused, as zsh refuses a letter it does not
-// know. A blank first makes it arithmetic in both: `${x: i}`.
+// zsh reads a LETTER straight after the colon as a modifier - `${x:a}` is an
+// absolute path, `${x:h}` a dirname, `${x:&}` the last substitution again -
+// where bash reads it as arithmetic on a variable. So it is `modify` here
+// (#372), and the expander refuses it under the presets whose shells read it
+// otherwise: a script for one must not be silently wrong in the other. A
+// blank first makes it arithmetic in both: `${x: i}`.
 //
-// zsh also refuses an empty length (`${x:2:}`, which bash reads as zero) and
-// anything after the length (`${x:1:2:3}`). An empty OFFSET is zero in both.
+// Modifiers may follow the offset or the length too: `${x:1:h}` and
+// `${x:1:2:u}` slice and then modify, in zsh. zsh refuses an empty length
+// (`${x:2:}`, which bash reads as zero) and anything after the length that
+// is not a modifier (`${x:1:2:3}`). An empty OFFSET is zero in both.
+bool modifier_first(std::string_view text) noexcept {
+	return !text.empty() && (is_ascii_letter(text[0]) || text[0] == '&');
+}
+
 void parse_substring(std::string_view rest, parsed_parameter& out) noexcept {
-	if (rest.empty() || is_ascii_letter(rest[0])) {
+	if (rest.empty()) {
 		out.op = param_op::invalid;
+		return;
+	}
+	if (modifier_first(rest)) {
+		out.op = param_op::modify;
+		out.argument = rest;
 		return;
 	}
 	out.op = param_op::substring;
@@ -270,11 +286,23 @@ void parse_substring(std::string_view rest, parsed_parameter& out) noexcept {
 		return;
 	}
 	out.argument = rest.substr(0, colon);
-	out.length = rest.substr(colon + 1);
+	const std::string_view after = rest.substr(colon + 1);
+	if (modifier_first(after)) [[unlikely]] {
+		out.replacement = after;
+		return;
+	}
+	const size_t second = unnested(after, ':');
+	out.length = after.substr(0, second);
 	out.has_length = true;
-	if (out.length.empty() || is_ascii_letter(out.length[0]) ||
-	    unnested(out.length, ':') != std::string_view::npos)
-		out.op = param_op::invalid;
+	if (out.length.empty() ||
+	    (second != std::string_view::npos && second + 1 == after.size())) [[unlikely]] {
+		// `${x:2:}`, `${x:1:2:}`: an empty modifier, which zsh names as one.
+		out.op = param_op::modify;
+		out.argument = {};
+		return;
+	}
+	if (second != std::string_view::npos) [[unlikely]]
+		out.replacement = after.substr(second + 1);
 }
 
 // `${name/` has been read: pattern substitution (#240). `rest` is what follows
@@ -1413,7 +1441,9 @@ expander::array_step expander::expand_array_parameter(
 	std::string_view name, param_op op, bool colon, std::string_view argument,
 	std::string_view subscripts, std::string_view text, size_t end, std::string_view body,
 	const substring_bounds& bounds, expand_context ctx,
-	tl::arena_array<std::string_view>& out) noexcept {
+	tl::arena_array<std::string_view>& out, std::string_view replacement) noexcept {
+	// `${a:1:2:h}`'s chain travels in `replacement`; see parsed_parameter.
+	const std::string_view modifiers = op == param_op::substring ? replacement : std::string_view{};
 	array_step step;
 	step.name = name;
 	step.op = op;
@@ -1502,7 +1532,7 @@ expander::array_step expander::expand_array_parameter(
 		append(std::string_view(digits, written > 0 ? static_cast<size_t>(written) : 0));
 		return step;
 	}
-	if (op == param_op::substring) {
+	if (op == param_op::substring && modifiers.empty()) {
 		// A slice of the elements (#348): `${a[@]:1:2}`, `${a:1:2}` without
 		// ksharrays, `${a[2,4]:1}`. The offset counts from 0 whatever ksharrays
 		// says, in zsh and bash alike; the bounds follow slice_characters.
@@ -1518,6 +1548,12 @@ expander::array_step expander::expand_array_parameter(
 	}
 	if (op == param_op::filter) {
 		step.no_content = !filter_elements(sel, argument, ctx, out);
+		return step;
+	}
+	if (op == param_op::modify || (op == param_op::substring && !modifiers.empty())) {
+		// zsh's modifiers on each element (#372), after the slice when there
+		// is one: the operators' evaluation, as below.
+		step.status = expand_modifier_operator(name, true, body, ctx, out, step.no_content);
 		return step;
 	}
 	if (op != param_op::use_default && op != param_op::assign_default &&
@@ -1913,8 +1949,15 @@ expansion_status expander::evaluate_substring(std::string_view offset,
 // "substring expression: 3 < 4". bash's "-3: substring expression < 0" names
 // only the operand.
 void expander::report_substring_order(int64_t end, int64_t start) noexcept {
-	report("substring expression: %lld < %lld", static_cast<long long>(end),
-	       static_cast<long long>(start));
+	// zsh's error, status 1 there (#372).
+	if (_options.on(zsh_opt::opt::zshdiagnostics)) {
+		report_zsh({}, "substring expression: %lld < %lld", static_cast<long long>(end),
+		           static_cast<long long>(start));
+		_zsh_error = true;
+	} else {
+		report("substring expression: %lld < %lld", static_cast<long long>(end),
+		       static_cast<long long>(start));
+	}
 	_fatal_error = true;
 }
 
@@ -2219,9 +2262,15 @@ bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
 			status = expansion_status::expansion_error;
 		return true;
 	}
-	// Braced only: zsh refuses `${$x}`.
-	if (pbody.size() > 2 && pbody[0] == '$' && pbody[1] == '{')
-		return expand_nested(pbody, ctx, out, status, no_content);
+	// Nested (#368, #372): `${${x}...}`, `${$(cmd)...}`, `${"$(cmd)"...}`, and
+	// a count of one or of a modified name, `${#${x}}` and `${#x:h}`. The
+	// flagged evaluation with no flags reads the inner level as words and
+	// applies the rest to them, and refuses what zsh refuses - a name after
+	// the inner level. An unbraced `${$x}` never gets there.
+	if (pbody.size() > 2 && zsh_forms &&
+	    ((pbody[0] == '$' && (pbody[1] == '{' || pbody[1] == '(')) || pbody[0] == '"' ||
+	     pbody[0] == '#'))
+		return expand_with_flags(flag_spec{}, pbody, ctx, out, status, no_content);
 	return false;
 }
 
@@ -3877,8 +3926,8 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 				p.op = param_op::invalid;
 		}
 		if (p.op == param_op::invalid || p.op == param_op::length || p.op == param_op::none) {
-			// Not one this evaluation builds - a modifier: the plain path's, on a
-			// name, else a bad substitution.
+			// Not one this evaluation builds: the plain path's, on a name, else a
+			// bad substitution.
 			if (nested || name.empty() || f.indirect)
 				return false;
 			char* const block = _blocks.take(rest.size() + 3, 1);
@@ -4036,7 +4085,29 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 						status = evaluated;
 						return true;
 					}
-					if (is_array) {
+					if (!nested && (name == "@" || name == "*")) {
+						// The positional parameters count from `$0`, as the plain
+						// `${@:1:2}` does: offset 1 is `$1`, offset 0 takes `$0` too.
+						size_t first = 0;
+						size_t last = 0;
+						if (!slice_arguments(bounds, first, last)) {
+							status = expansion_status::expansion_error;
+							return true;
+						}
+						words.truncate(0);
+						for (size_t i = first; i < last; ++i) {
+							std::string_view arg = _params.script_name_value();
+							if (i == 0 || _params.positional_at(i, arg))
+								words.push(pin(arg));
+						}
+						is_array = true;
+						if (joined) {
+							const std::string_view w = join_words(words, f.has_join ? f.join : ifs_first);
+							words.truncate(0);
+							words.push(w);
+							is_array = false;
+						}
+					} else if (is_array) {
 						uint32_t first = 0;
 						uint32_t last = 0;
 						if (!slice_elements(static_cast<uint32_t>(words.size()), bounds, first, last)) {
@@ -4056,6 +4127,26 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 						}
 						words.truncate(0);
 						words.push(sliced);
+					}
+					// `${x:1:2:h}` (#372): the slice, then its modifiers.
+					if (!p.replacement.empty()) {
+						const expansion_status modified = apply_modifiers(p.replacement, words);
+						if (modified != expansion_status::ok) {
+							status = modified;
+							return true;
+						}
+					}
+					break;
+				}
+				case param_op::modify: {
+					// zsh's modifiers (#372), the same rule 7 as the operators: each
+					// word of this level.
+					if (!modifiers_on())
+						return false;
+					const expansion_status modified = apply_modifiers(p.argument, words);
+					if (modified != expansion_status::ok) {
+						status = modified;
+						return true;
 					}
 					break;
 				}
@@ -4425,35 +4516,24 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 	return true;
 }
 
-// `${${name}rest}` and `${${(P)name}rest}` (#368): an inner expansion that is
-// only a name - or a name's indirection - is that name, so the outer one is
-// `${name rest}`. Any other inner expansion is not built.
-bool expander::expand_nested(std::string_view pbody, expand_context ctx,
-                             tl::arena_array<std::string_view>& out, expansion_status& status,
-                             bool& no_content) noexcept {
-	lexer lx{pbody};
-	const token seg = lx.next(lex_mode::word_interior);
-	if (seg.kind != token_kind::seg_parameter || seg.offset != 0 || seg.error != token_error::none)
-		return false;
-	const std::string_view inner = pbody.substr(0, seg.length);
-	const std::string_view rest = pbody.substr(seg.length);
-	std::string_view body = parameter_body(inner);
-	std::string_view target;
-	if (body.starts_with("(P)")) {
-		body.remove_prefix(3);
-		if (body.empty() || parameter_name_length(body) != body.size())
-			return false;
-		no_content = true;
-		if (!indirect_target(body, target))
-			return true;
-	} else {
-		if (body.empty() || parameter_name_length(body) != body.size())
-			return false;
-		target = body;
+[[gnu::noinline]] expansion_status expander::expand_modifier_operator(
+	std::string_view name, bool found, std::string_view body, expand_context ctx,
+	tl::arena_array<std::string_view>& out, bool& nothing) noexcept {
+	if (!modifiers_on()) {
+		report("%.*s: bad substitution", static_cast<int>(body.size()), body.data());
+		_fatal_error = true;
+		return expansion_status::expansion_error;
 	}
-	no_content = true;
-	status = expand_rebuilt({}, target, rest, ctx, out);
-	return true;
+	if (!found && name != "@" && name != "*" && report_unset(name))
+		return expansion_status::parameter_unset;
+	expansion_status status = expansion_status::ok;
+	if (!expand_with_flags(flag_spec{}, parameter_body(without_continuations(body)), ctx, out, status,
+	                       nothing)) {
+		report("%.*s: bad substitution", static_cast<int>(body.size()), body.data());
+		_fatal_error = true;
+		return expansion_status::expansion_error;
+	}
+	return status;
 }
 
 // `${!a[@]}` and `${!a[*]}` (#348): an Array's indices, 0-based as ksharrays
@@ -4887,8 +4967,10 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				// `${x:offset:length}` evaluates its operands whatever x holds and
 				// whether or not it is set: zsh does, so `${unset:(i+=1)}` still
 				// increments i.
+				// A slice followed by modifiers (`${x:1:2:h}`, #372) is evaluated
+				// whole where the modifiers are, once.
 				substring_bounds bounds;
-				if (p.op == param_op::substring) {
+				if (p.op == param_op::substring && p.replacement.empty()) {
 					const expansion_status evaluated =
 						evaluate_substring(p.argument, p.length, p.has_length, bounds);
 					if (evaluated != expansion_status::ok) {
@@ -4905,8 +4987,19 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				//
 				// `${@:2:3}` is the same, over a run of the arguments rather than all
 				// of them - and only there can the run include `$0`, at index zero.
-				if ((p.op == param_op::none || p.op == param_op::substring) &&
+				if ((p.op == param_op::none ||
+				     (p.op == param_op::substring && p.replacement.empty())) &&
 				    (p.name == "@" || p.name == "*")) {
+					// zsh's unbraced `$@:h` (#372).
+					if (const size_t end = seg.offset + seg.length;
+					    p.op == param_op::none && end < text.size() && text[end] == ':' &&
+					    body.size() == 2) [[unlikely]] {
+						const size_t e = expand_unbraced_modified(text, end, p.name, ctx, out, status);
+						if (e != 0) {
+							lx.seek(static_cast<uint32_t>(e));
+							break;
+						}
+					}
 					size_t first = 1;
 					size_t last = _params.positional_count() + 1;
 					if (p.op == param_op::substring && !slice_arguments(bounds, first, last)) {
@@ -4995,15 +5088,26 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				bool found = false;
 				const size_t end = seg.offset + seg.length;
 				bool slow = !p.subscripts.empty() ||
-				            (end < text.size() && (text[end] == '[' || p.name == "#"));
+				            (end < text.size() &&
+				             (text[end] == '[' || text[end] == ':' || p.name == "#"));
 				if (!slow) [[likely]] {
 					bool is_array = false;
 					found = lookup_parameter(p.name, value, is_array);
 					slow = is_array;
 				}
 				if (slow) [[unlikely]] {
+					// zsh's unbraced `$x:h` and `$a[1]:t` (#372).
+					if (end < text.size() && p.op == param_op::none && p.name != "#" &&
+					    body.size() >= 2 && body[1] != '{') {
+						const size_t e = expand_unbraced_modified(text, end, p.name, ctx, out, status);
+						if (e != 0) {
+							lx.seek(static_cast<uint32_t>(e));
+							break;
+						}
+					}
 					const array_step step = expand_array_parameter(
-						p.name, p.op, p.colon, p.argument, p.subscripts, text, end, body, bounds, ctx, out);
+						p.name, p.op, p.colon, p.argument, p.subscripts, text, end, body, bounds, ctx, out,
+						p.replacement);
 					if (step.resume != 0)
 						lx.seek(step.resume);
 					if (step.handled) {
@@ -5225,6 +5329,18 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					}
 
 					case param_op::substring: {
+						if (!p.replacement.empty()) [[unlikely]] {
+							// `${x:1:2:h}` (#372): the slice, modified - bounds and all
+							// evaluated there.
+							bool nothing = false;
+							const expansion_status modified =
+								expand_modifier_operator(p.name, found, body, ctx, out, nothing);
+							if (modified != expansion_status::ok)
+								status = modified;
+							if (nothing)
+								segment_is_content = false;
+							break;
+						}
 						if (!found) {
 							if (report_unset(p.name))
 								status = expansion_status::parameter_unset;
@@ -5269,6 +5385,17 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						}
 						expand_filter(pin_value(value, p.argument), p.argument, ctx, out);
 						break;
+
+					case param_op::modify: {
+						bool nothing = false;
+						const expansion_status modified = expand_modifier_operator(
+							p.name, found, body, ctx, out, nothing);
+						if (modified != expansion_status::ok)
+							status = modified;
+						if (nothing)
+							segment_is_content = false;
+						break;
+					}
 
 					case param_op::none:
 					substitute_value:

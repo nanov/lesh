@@ -1,4 +1,5 @@
 #include "runtime/expander.h"
+#include "runtime/modifiers.h"
 
 #include "syntax/parser.h"
 
@@ -1820,20 +1821,28 @@ TEST_F(SubstringTest, SlicesOnePositionalParameter) {
 }
 
 TEST_F(SubstringTest, ShapesZshReadsAsModifiersAreRefused) {
-	// A letter straight after the colon is a zsh modifier - `${x:a}` is an
-	// absolute path there, `${x:h}` a dirname - so reading it as bash's
-	// arithmetic would make a zsh script silently wrong. lesh has no modifiers yet,
-	// so it refuses, as zsh does for a letter it does not know.
+	// A letter straight after the colon is a zsh modifier (#372) - `${x:h}` is a
+	// dirname - so one zsh does not know is refused, as zsh refuses it, rather
+	// than read as bash's arithmetic on a variable.
 	params.vars["x"] = "abcdef";
 	vars.values["i"] = 2;
 	EXPECT_TRUE(refused("echo ${x:i}"));
-	EXPECT_TRUE(refused("echo ${x:a}"));
 	EXPECT_TRUE(refused("echo ${x:1:i}"));
 	// And the shapes zsh rejects outright.
 	EXPECT_TRUE(refused("echo ${x:}"));
 	EXPECT_TRUE(refused("echo ${x:2:}")) << "bash reads an empty length as zero";
 	EXPECT_TRUE(refused("echo ${x:1:2:3}"));
 	EXPECT_TRUE(refused("echo ${x:1::}"));
+}
+
+TEST_F(SubstringTest, UnderTheShPresetEveryModifierIsRefused) {
+	// dash calls `${x:h}` a bad substitution and bash reads arithmetic; lesh's
+	// sh, ksh and bash presets refuse it rather than guess either way.
+	install_sh();
+	params.vars["x"] = "/a/b";
+	EXPECT_TRUE(refused("echo ${x:h}"));
+	EXPECT_TRUE(refused("echo ${x:1:h}"));
+	EXPECT_EQ(e("echo $x:h"), (fields_t{"echo", "/a/b:h"})) << "unbraced, it is text";
 }
 
 // Every modifier lesh does not implement is a "bad substitution", never the
@@ -1846,7 +1855,7 @@ TEST_F(SubstringTest, AnUnsupportedModifierIsABadSubstitution) {
 	for (const char* form :
 	     {"${x^^}", "${x^}", "${x,,}", "${x,}", "${x~}",
 	      "${x@Q}", "${!y}", "${x!}", "${x.y}", "${x;}", "${x }", "${ x}", "${=}",
-	      "${#x:1}", "${1[1]}", "${1a}", "${}", "${x*}"}) {
+	      "${1[1]}", "${1a}", "${}", "${x*}"}) {
 		const std::string src = std::string("echo ") + form;
 		EXPECT_TRUE(refused(src)) << form;
 	}
@@ -2197,4 +2206,160 @@ TEST_F(ExpanderTrimArgumentsTest, AssignmentsJoinEachTrimmedParameter) {
 	EXPECT_EQ(value("\"${@#a}\"", value_context::assignment), "b c");
 	EXPECT_EQ(value("${*#a}", value_context::assignment), "b c");
 	EXPECT_EQ(value("\"${*#a}\"", value_context::assignment), "b ac");
+}
+
+// --- zsh's modifiers and nested expansion (#372) ------------------------------
+//
+// Every expectation was measured against `zsh -f` 5.9.
+
+namespace {
+
+std::string run_into(void (*f)(std::string_view, lesh::tl::arena_array<char>&),
+                     std::string_view in) {
+	lesh::tl::buffer_pool pool{1024};
+	lesh::tl::arena_array<char> out{pool, 16};
+	f(in, out);
+	return std::string(out.data(), out.size());
+}
+
+} // namespace
+
+TEST(Modifier, HeadKeepsTheComponentsZshKeeps) {
+	namespace m = lesh::runtime::modifier;
+	EXPECT_EQ(m::head("/one/two/three/four", 0), "/one/two/three");
+	EXPECT_EQ(m::head("/one/two/three/four", 1), "/");
+	EXPECT_EQ(m::head("/one/two/three/four", 2), "/one");
+	EXPECT_EQ(m::head("/one/two/three/four", 5), "/one/two/three/four");
+	EXPECT_EQ(m::head("trailing/slashes/are/removed///", 0), "trailing/slashes/are");
+	EXPECT_EQ(m::head("trailing/slashes/are/removed///", 2), "trailing/slashes");
+	EXPECT_EQ(m::head("///this//has////lots//and", 3), "///this//has");
+	EXPECT_EQ(m::head("//a//b//", 0), "//a");
+	EXPECT_EQ(m::head("/", 0), "/");
+	EXPECT_EQ(m::head("/a", 0), "/");
+	EXPECT_EQ(m::head("a", 0), ".");
+	EXPECT_EQ(m::head("a/", 0), ".");
+	EXPECT_EQ(m::head("", 0), ".");
+}
+
+TEST(Modifier, TailKeepsTheComponentsZshKeeps) {
+	namespace m = lesh::runtime::modifier;
+	EXPECT_EQ(m::tail("/one/two/three/four", 0), "four");
+	EXPECT_EQ(m::tail("/one/two/three/four", 2), "three/four");
+	EXPECT_EQ(m::tail("/one/two/three/four", 4), "one/two/three/four");
+	EXPECT_EQ(m::tail("/one/two/three/four", 5), "/one/two/three/four");
+	EXPECT_EQ(m::tail("///this//has////lots//and////lots//of////slashes", 4),
+	          "and////lots//of////slashes");
+	EXPECT_EQ(m::tail("trailing/slashes/are/removed///", 2), "are/removed");
+	EXPECT_EQ(m::tail("/", 0), "");
+	EXPECT_EQ(m::tail("a/", 0), "a");
+	EXPECT_EQ(m::tail("hello", 3), "hello");
+}
+
+TEST(Modifier, RootAndExtensionLookOnlyAtTheLastComponent) {
+	namespace m = lesh::runtime::modifier;
+	EXPECT_EQ(m::root("a.b.c"), "a.b");
+	EXPECT_EQ(m::extension("a.b.c"), "c");
+	EXPECT_EQ(m::root("a/b.c/d"), "a/b.c/d");
+	EXPECT_EQ(m::extension("a/b.c/d"), "");
+	EXPECT_EQ(m::root(".a"), "");
+	EXPECT_EQ(m::extension(".a"), "a");
+	EXPECT_EQ(m::root("a.."), "a.");
+}
+
+TEST(Modifier, QuoteEscapesWhatTheShellWouldReadAndUnquoteUndoesIt) {
+	namespace m = lesh::runtime::modifier;
+	EXPECT_EQ(run_into(m::quote, "a b"), "a\\ b");
+	EXPECT_EQ(run_into(m::quote, "*?[]"), "\\*\\?\\[\\]");
+	EXPECT_EQ(run_into(m::quote, "=a=b"), "\\=a=b") << "`=` and `~` only when they lead";
+	EXPECT_EQ(run_into(m::quote, "~a~"), "\\~a~");
+	EXPECT_EQ(run_into(m::quote, "a\nb\x01"), "a$'\\n'b$'\\001'");
+	EXPECT_EQ(run_into(m::quote, "\xc3\xa9\xff"), "\xc3\xa9$'\\377'");
+	EXPECT_EQ(run_into(m::unquote, "'a b'\"c\\$\"\\d"), "a bc$d");
+	EXPECT_EQ(run_into(m::unquote, "$'a\\x41'"), "aA");
+	EXPECT_EQ(run_into(m::unquote, "a'b"), "a'b") << "a quote nothing closes is a byte";
+	EXPECT_EQ(run_into(m::unquote, "a\\"), "a");
+}
+
+TEST(Modifier, SubstituteIsLiteralAndItsAmpersandIsTheMatch) {
+	namespace m = lesh::runtime::modifier;
+	lesh::tl::buffer_pool pool{1024};
+	lesh::tl::arena_array<char> out{pool, 16};
+	EXPECT_TRUE(m::substitute("one/two", "/", "X&Y", false, out));
+	EXPECT_EQ(std::string(out.data(), out.size()), "oneX/Ytwo");
+	out.truncate(0);
+	EXPECT_TRUE(m::substitute("a*c*", "*", "\\&", true, out));
+	EXPECT_EQ(std::string(out.data(), out.size()), "a&c&");
+	out.truncate(0);
+	EXPECT_FALSE(m::substitute("abc", "?", "X", false, out)) << "not a pattern";
+}
+
+TEST(Modifier, CaseCoversLatinGreekAndCyrillic) {
+	namespace m = lesh::runtime::modifier;
+	lesh::tl::buffer_pool pool{1024};
+	lesh::tl::arena_array<char> out{pool, 16};
+	m::change_case("ab\xc3\xa9\xce\xb1\xd0\xb4", true, out);
+	EXPECT_EQ(std::string(out.data(), out.size()), "AB\xc3\x89\xce\x91\xd0\x94");
+	out.truncate(0);
+	m::change_case("AB\xc3\x89", false, out);
+	EXPECT_EQ(std::string(out.data(), out.size()), "ab\xc3\xa9");
+}
+
+TEST_F(SubstringTest, ModifiersOnAScalar) {
+	params.vars["p"] = "/one/two/three.txt";
+	EXPECT_EQ(e("echo ${p:h} ${p:t} ${p:r} ${p:e} ${p:h2} ${p:t2} ${p:h:t}"),
+	          (fields_t{"echo", "/one/two", "three.txt", "/one/two/three", "txt", "/one",
+	                    "two/three.txt", "two"}));
+	EXPECT_EQ(e("echo ${p:u} ${p:t:r:u}"), (fields_t{"echo", "/ONE/TWO/THREE.TXT", "THREE"}));
+	EXPECT_EQ(e("echo ${p:fh} ${p:F:2:h} ${p:F(1)h}"), (fields_t{"echo", "/", "/one", "/one/two"}));
+	params.vars["x"] = "abab";
+	EXPECT_EQ(e("echo ${x:s/b/X/} ${x:gs/b/X/} ${x:s/b/X/:&} ${x:s/b/&&/} ${x:s/b/\\&/}"),
+	          (fields_t{"echo", "aXab", "aXaX", "aXaX", "abbab", "a&ab"}));
+	EXPECT_EQ(e("echo ${x:s,b,/,}"), (fields_t{"echo", "a/ab"})) << "any delimiter";
+	params.vars["y"] = "Q";
+	EXPECT_EQ(e("echo ${x:s/a/${y}/}"), (fields_t{"echo", "Qbab"})) << "the operands expand";
+	params.vars["w"] = "a/b c/d";
+	EXPECT_EQ(e("echo ${w:wt} ${w:wh}"), (fields_t{"echo", "b d", "a c"}));
+	params.vars["q"] = "it's";
+	EXPECT_EQ(e("echo ${q:q} ${q:q:Q}"), (fields_t{"echo", "it\\'s", "it's"}));
+	EXPECT_EQ(e("echo ${p:1:4:u} ${p: -3:h}"), (fields_t{"echo", "ONE/", "."}))
+		<< "a slice, then the modifiers";
+	EXPECT_EQ(e("echo \"[${unset:h}]\" \"[${unset:t}]\""), (fields_t{"echo", "[.]", "[]"}));
+}
+
+TEST_F(SubstringTest, ModifiersAfterAnUnbracedName) {
+	params.vars["p"] = "/a/b/c";
+	EXPECT_EQ(e("echo $p:h $p:h:h $p:t:u \"$p:h\""), (fields_t{"echo", "/a/b", "/a", "C", "/a/b"}));
+	EXPECT_EQ(e("echo $p:h2 $p:port ${p}:h"), (fields_t{"echo", "/a/b2", "/a/b/c:port", "/a/b/c:h"}))
+		<< "no count without braces, and a letter that is no modifier ends it";
+	params.vars["x"] = "abc";
+	EXPECT_EQ(e("echo $x:s/b/X/y $x:gs/b/X"), (fields_t{"echo", "aXcy", "aXc"}));
+	params.args = {"/a/b", "/c/d"};
+	EXPECT_EQ(e("echo $1:t $@:h"), (fields_t{"echo", "b", "/a", "/c"}));
+}
+
+TEST_F(SubstringTest, AnUnknownModifierIsRefusedAsZshRefusesIt) {
+	params.vars["x"] = "abc";
+	EXPECT_TRUE(refused("echo ${x:z}"));
+	EXPECT_TRUE(refused("echo ${x:hz}"));
+	EXPECT_TRUE(refused("echo ${x:w}"));
+	EXPECT_TRUE(refused("echo ${x:h:}"));
+	EXPECT_TRUE(refused("echo ${x:s//b/}")) << "no previous substitution";
+	EXPECT_EQ(e("echo ${x:&}"), (fields_t{"echo", "abc"})) << "nothing to repeat";
+	EXPECT_TRUE(refused("echo ${x:s/b}"));
+}
+
+TEST_F(SubstringTest, NestedExpansionOperatesOnTheInnerResult) {
+	params.vars["x"] = "abc";
+	params.vars["p"] = "/a/b";
+	EXPECT_EQ(e("echo ${${x#a}%c} ${${${x}#a}:u} ${#${x}} ${${x}[2]} ${${p:h}:t}"),
+	          (fields_t{"echo", "b", "BC", "3", "b", "a"}));
+	EXPECT_EQ(e("echo ${:-word} ${${:-one/two}:s,/,X&Y,} [${:h}]"),
+	          (fields_t{"echo", "word", "oneX/Ytwo", "[.]"}));
+	EXPECT_EQ(e("echo ${${unset}-default}x ${${unset}:-default}"),
+	          (fields_t{"echo", "x", "default"}))
+		<< "a nested result is always set";
+	EXPECT_EQ(e("echo ${#p:h} ${#x:1}"), (fields_t{"echo", "2", "2"}))
+		<< "the length of what the modifiers made";
+	EXPECT_TRUE(refused("echo ${$x}"));
+	EXPECT_TRUE(refused("echo ${${x}x}"));
 }

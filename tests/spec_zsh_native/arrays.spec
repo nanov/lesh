@@ -83,10 +83,9 @@ f=(a b c d e); n "${f[@]: -2}"; n "${f[@]: -2:1}"; n "${f[@]: -9}"; n "${f[@]: -
 n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
 f=(a b c d e); n "${f[@]:1:-1}"; n "${f[@]:1:-4}"; n "${f[@]:0:-5}"
 
---- a negative length that ends before the offset is an error [divergence: zsh exits 1; 2 in lesh, as for every expansion error]
+--- a negative length that ends before the offset is an error, status 1 as in zsh (#372)
 f=(a b c d e); echo "${f[@]:3:-3}"
 echo not reached
-=== expect [status: 2] [stderr]
 
 --- past the end is nothing, even inside quotes
 n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
