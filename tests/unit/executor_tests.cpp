@@ -1071,8 +1071,11 @@ TEST_F(PipelineStdinTest, ASubstitutionInsideArithmeticInAStageReadsThePipe) {
 //
 // The third stage then opens FIFO `go` to write, which releases the first
 // stage's `read`. Each open blocks until its other end comes and every stage
-// reaches its own, so nothing here waits on a clock. SIGPIPE is ignored in the
-// first stage, so the write's failure is a status and the test never hangs.
+// reaches its own, so nothing here waits on a clock. EACH HANDSHAKE SENDS A
+// LINE rather than relying on EOF: with an empty `: >` writer, the reader on
+// macOS sometimes stayed in `read` after the writer had closed (once in ~400
+// runs under load, a hang). SIGPIPE is ignored in the first stage, so the
+// write's failure is a status and the test never hangs on it.
 TEST_F(ExecutorTest, AStageHoldsNoReadEndOfItsOwnOutputPipe) {
 	const std::string closed = scratch.file("second_stage_closed_its_input");
 	const std::string go = scratch.file("only_the_writer_is_left");
@@ -1080,8 +1083,8 @@ TEST_F(ExecutorTest, AStageHoldsNoReadEndOfItsOwnOutputPipe) {
 	ASSERT_EQ(::mkfifo(closed.c_str(), 0600), 0);
 	ASSERT_EQ(::mkfifo(go.c_str(), 0600), 0);
 	(void)run("{ trap '' PIPE; read line < " + go + "; echo b; echo $? > " + verdict + "; }"
-	          + " | { exec <&-; : > " + closed + "; }"
-	          + " | { read line < " + closed + "; : > " + go + "; }");
+	          + " | { exec <&-; echo > " + closed + "; }"
+	          + " | { read line < " + closed + "; echo > " + go + "; }");
 	std::ifstream in{verdict};
 	std::string status;
 	std::getline(in, status);
