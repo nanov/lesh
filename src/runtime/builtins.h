@@ -446,6 +446,64 @@ public:
 	[[nodiscard]] virtual bool function_of(std::string_view action,
 	                                       tl::small_string& function_out) const = 0;
 
+	// --- zsh's `bindkey` and `zle` (#369) ----------------------------------
+	//
+	// A zsh key sequence is the BYTES a terminal sends. These verbs take them
+	// as bytes and decode them here, with the editor's own input decoder, so
+	// `^[[A` and `^[OA` both bind the key `<Up>` - the keymap still holds key
+	// events and a keypress still looks up nothing but them.
+
+	// Whether `keymap` exists (`bindkey -M`, `bindkey -l NAME`).
+	[[nodiscard]] virtual bool has_keymap(std::string_view keymap) const = 0;
+
+	// `bind_key`, with the sequence as bytes. An empty action unbinds.
+	// `bad_notation` when the bytes decode to no key, or to something that is
+	// not a key (a paste).
+	virtual outcome bind_bytes(std::string_view keymap, std::string_view bytes,
+	                           std::string_view action) = 0;
+
+	// What the sequence runs in `keymap` alone: its binding, or for a single key
+	// nothing binds, what the keymap does with it - `self_insert` for a
+	// printable in a keymap that types, the keymap's default action - and
+	// empty when nothing.
+	virtual outcome lookup_bytes(std::string_view keymap, std::string_view bytes,
+	                             tl::small_string& action_out) const = 0;
+
+	// Every binding the legacy encoding can spell, as the bytes a terminal
+	// sends and the action, sorted by the bytes. A sequence two keys share
+	// (`<C-h>` and the Backspace key both send `^H`) is listed once.
+	virtual outcome list_bytes(
+		std::string_view keymap,
+		tl::vector<std::pair<tl::small_string, tl::small_string>>& into) const = 0;
+
+	// `zle -N NAME FUNCTION`: the widget NAME runs the shell function FUNCTION
+	// with `$BUFFER` and friends, through `bind -x`'s door. Redefining a widget
+	// re-points every key already bound to it. False when the registry refused
+	// the action.
+	virtual bool define_widget(std::string_view name, std::string_view function) = 0;
+
+	// The action a user widget is bound through, made when there is none yet -
+	// so `bindkey KEY NAME` before `zle -N NAME` binds, as zsh's does. A widget
+	// nothing defined does nothing when its key is pressed.
+	virtual bool widget_action(std::string_view name, tl::small_string& action_out) = 0;
+
+	// Whether `zle -N` defined NAME.
+	[[nodiscard]] virtual bool widget_defined(std::string_view name) const = 0;
+
+	// `zle -l`: every defined widget and its function, sorted by name.
+	virtual void widgets(
+		tl::vector<std::pair<tl::small_string, tl::small_string>>& into) const = 0;
+
+	// `bindkey -s`: the action that types `bytes` as though they were typed,
+	// one per distinct string.
+	virtual bool macro_action(std::string_view bytes, tl::small_string& action_out) = 0;
+
+	// What made `action`, when a verb above did: a widget's name or a macro's
+	// bytes in `text_out`. What the listing prints instead of the action.
+	enum class maker : std::uint8_t { none, widget, macro };
+	[[nodiscard]] virtual maker made_by(std::string_view action,
+	                                    tl::small_string& text_out) const = 0;
+
 protected:
 	binding_console() = default;
 };

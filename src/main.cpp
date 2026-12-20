@@ -44,6 +44,7 @@ x .d88"               z`    ^%    .uef^"
 #include "substrate/log.h"
 #include "substrate/unwind_canary.h"
 #include "syntax/parser.h"
+#include "ui/consoles.h"
 #include "ui/history/import.h"
 #include "ui/lua_check.h"
 #include "ui/session.h"
@@ -485,6 +486,11 @@ int start_shell(int argc, char** argv, const char* own_path) {
 	lesh::ui::lua_check_console lua_checker{state, lesh::lua::locations::from_environment(),
 	                                        &lesh::leshnici::install_prompt_modules};
 	state.set_lua_console(&lua_checker);
+	// `bindkey`, `zle -N` and `bind` (#369), in both modes: a script works on
+	// keymaps of its own, as zsh's does with zle off, made on first use only.
+	// An interactive session installs its editor's in place of this one.
+	lesh::ui::leshper_binding_console keymaps;
+	state.set_binding_console(&keymaps);
 	// $0. With -c the operand after the command string is the command name, not
 	// the first positional parameter - which is why first_argument is past it.
 	// parse_invocation falls back to argv[0] when no operand names $0, so this

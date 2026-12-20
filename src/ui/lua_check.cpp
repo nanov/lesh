@@ -11,6 +11,7 @@
 #include "runtime/executor.h"
 #include "runtime/shell_state.h"
 #include "leshtl/arena.h"
+#include "ui/consoles.h"
 #include "ui/prompt/abi.h"
 #include "ui/prompt/prompt.h"
 #include "leshtl/small_string.h"
@@ -28,12 +29,6 @@ constexpr lua::prompt_abi kPromptVerbs{
 	&lesh_prompt_discard,
 };
 
-// The actions an interactive session registers on top of the editor's own
-// (`session::register_line_actions`), as no-ops: a config that binds a key to
-// `accept_line` is binding a real action, and a check must not warn about it.
-constexpr const char* kSessionActions[] = {
-	"accept_line", "cancel_line", "end_of_file", "prompt_tick", "directory_picker",
-};
 
 std::int32_t nothing(lesh_editor*, const lesh_invocation*, void*) { return LESH_OK; }
 
@@ -64,7 +59,9 @@ int lua_check_console::check(std::string_view file, tl::small_string& out) {
 	runtime::tree_walking_executor executor{pool, shell};
 	leshper::state editor;
 	leshper::registry& actions = leshper::context_of(editor).actions();
-	for (const char* const action : kSessionActions)
+	// The session's actions, as no-ops: a config that binds a key to
+	// `accept_line` is binding a real action, and a check must not warn.
+	for (const char* const action : session_action_names)
 		(void)lesh_action_register(&actions, action, &nothing, nullptr);
 	prompt::engine engine;
 	if (_install != nullptr)
