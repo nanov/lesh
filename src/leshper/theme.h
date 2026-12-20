@@ -131,13 +131,82 @@ inline constexpr theme_entry default_theme[] = {
 	{"overlay", style{}},
 };
 
+// THE PANEL ROLES THAT ARE NOT A COLOUR OF SOME OTHER ROLE (ADR-0023 B11), and
+// the path roles the panel's file kinds alias. A table of their own rather than
+// rows of `default_theme`, because two of them break that table's rule on
+// purpose: `panel` is the one default with a BACKGROUND (palette 8, the slot
+// every scheme makes a grey off its background), and `panel.selection` and
+// `panel.match` are attributes with no colour at all - the two pens that
+// survive `NO_COLOR`.
+//
+// THE PATH ROLES (owner, amending B11): a file kind's colour is the theme's
+// `path.*`, NOT `LS_COLORS`. `LS_COLORS` is the opt-in (`colors = "ls"`), and
+// the pager's `colors` default is unchanged by this table: these rows name
+// what a panel's kind column wears, and nothing reads them for a typed path
+// yet. ls's own defaults, as palette slots: `di=01;34`, `ex=01;32`,
+// `ln=01;36`, and a plain file in the terminal's own colour.
+inline constexpr theme_entry default_panel_theme[] = {
+	{"panel", style{color::of_default(), color::of_index(8)}},
+	{"panel.selection", style{color::of_default(), color::of_default(), attribute::reverse}},
+	{"panel.match",
+	 style{color::of_default(), color::of_default(), attribute::bold | attribute::underline}},
+	{"path.directory", style{color::of_index(4), color::of_default(), attribute::bold}},
+	{"path.file", style{}},
+	{"path.executable", style{color::of_index(2), color::of_default(), attribute::bold}},
+	{"path.link", style{color::of_index(6), color::of_default(), attribute::bold}},
+};
+
+// A PANEL ROLE THAT MEANS SOMETHING LESH ALREADY THEMES IS AN ALIAS of that
+// role, not a pen of its own (ADR-0023 B11), so a user theme that recolours
+// `comment` recolours every panel border with it. `style_table::sync` resolves
+// the alias by name; an explicit pen for the role (`LESH_COLOR_PANEL_BORDER`,
+// `lesh.theme.set`) wins over it, and unbinding that pen goes back to the alias.
+struct theme_alias {
+	std::string_view name;
+	std::string_view target;
+};
+
+inline constexpr theme_alias default_theme_aliases[] = {
+	{"panel.kind.command", "command.builtin"},
+	{"panel.kind.variable", "expansion.parameter"},
+	{"panel.kind.option", "keyword"},
+	{"panel.mode", "keyword"},
+	{"panel.kind.file", "path.file"},
+	{"panel.kind.directory", "path.directory"},
+	{"panel.kind.executable", "path.executable"},
+	{"panel.kind.symlink", "path.link"},
+	{"panel.border", "comment"},
+	{"panel.detail", "comment"},
+	{"panel.hint", "comment"},
+	{"panel.number", "comment"},
+	{"panel.header", "comment"},
+	{"panel.footer", "comment"},
+	{"panel.scrollbar", "comment"},
+	{"panel.scale.1", "command.builtin"},
+	{"panel.scale.3", "string.single"},
+	{"panel.scale.5", "command.unknown"},
+};
+
 // The default pen for a semantic name, or null when this table has no opinion.
 [[nodiscard]] constexpr const theme_entry* find_default_style(std::string_view name) noexcept {
 	for (const theme_entry& one : default_theme) {
 		if (one.name == name)
 			return &one;
 	}
+	for (const theme_entry& one : default_panel_theme) {
+		if (one.name == name)
+			return &one;
+	}
 	return nullptr;
+}
+
+// The role `name` is an alias of, or empty when it is no alias.
+[[nodiscard]] constexpr std::string_view find_theme_alias(std::string_view name) noexcept {
+	for (const theme_alias& one : default_theme_aliases) {
+		if (one.name == name)
+			return one.target;
+	}
+	return {};
 }
 
 // A LITERAL PEN (#310): an id the registry minted for a colour rather than a
@@ -169,8 +238,15 @@ public:
 	// Whether this table knows what `id` looks like. False for id 0, which is
 	// abi.h's LESH_STYLE_NONE and is never a name, and false for an id that was
 	// interned under a name the theme has no row for.
+	//
+	// AN ALIAS (ADR-0023 B11) IS KNOWN WHILE ITS TARGET IS: an id with no pen of
+	// its own answers through the role it aliases. One level deep by
+	// construction - no alias names another alias.
 	[[nodiscard]] bool knows(std::uint32_t id) const noexcept {
-		return id != 0 && id < _pens.size() && _pens[id].known;
+		if (id == 0 || id >= _pens.size())
+			return false;
+		const entry& one = _pens[id];
+		return one.known || (one.alias != 0 && one.alias < _pens.size() && _pens[one.alias].known);
 	}
 
 	// The pen for `id` OVER `under`: the theme's pen when it has one, and
@@ -178,14 +254,23 @@ public:
 	// going to paint in - an unknown id degrades to ordinary text rather than to
 	// the terminal's default colour.
 	[[nodiscard]] style over(std::uint32_t id, style under) const noexcept {
-		return knows(id) ? _pens[id].pen : under;
+		if (id == 0 || id >= _pens.size())
+			return under;
+		const entry& one = _pens[id];
+		if (one.known)
+			return one.pen;
+		if (one.alias != 0 && one.alias < _pens.size() && _pens[one.alias].known)
+			return _pens[one.alias].pen;
+		return under;
 	}
 
 	// Binds one id to one pen. The seam a real theme arrives at: a configured
 	// table calls this instead of `sync`, and nothing else in leshper changes.
+	// An alias stays recorded under the pen, so an `unbind` goes back to it.
 	void bind(std::uint32_t id, style pen) {
 		grow(id);
-		_pens[id] = entry{pen, true};
+		_pens[id].pen = pen;
+		_pens[id].known = true;
 	}
 
 	// The inverse, and the row goes back to UNKNOWN rather than to black (#216).
@@ -206,7 +291,7 @@ public:
 	// An id past the end was never bound and needs no row minted to say so.
 	void unbind(std::uint32_t id) noexcept {
 		if (id < _pens.size())
-			_pens[id] = entry{};
+			_pens[id] = entry{style{}, false, _pens[id].alias};
 	}
 
 	// Binds every id the registry has interned and this table has not seen yet,
@@ -232,7 +317,8 @@ public:
 				continue;
 			}
 			const theme_entry* found = find_default_style(names[id]);
-			_pens[id] = entry{found == nullptr ? style{} : found->pen, found != nullptr};
+			_pens[id] = entry{found == nullptr ? style{} : found->pen, found != nullptr,
+			                  found == nullptr ? alias_id(names, names[id]) : 0u};
 		}
 		_synced = names.size();
 	}
@@ -252,9 +338,28 @@ private:
 		return at != literals.end() && at->id == id ? &*at : nullptr;
 	}
 
+	// The id of the role `name` aliases, or 0. The registry interns an alias's
+	// target before the alias (`lesh_style_intern`), so a target is always
+	// below it in `names`; a hand-built table without it gets no alias, which
+	// is the ordinary unknown id.
+	[[nodiscard]] static std::uint32_t alias_id(const tl::vector<tl::small_string>& names,
+	                                            std::string_view name) noexcept {
+		const std::string_view target = find_theme_alias(name);
+		if (target.empty())
+			return 0;
+		for (std::size_t id = 1; id < names.size(); ++id) {
+			if (std::string_view{names[id]} == target)
+				return static_cast<std::uint32_t>(id);
+		}
+		return 0;
+	}
+
 	struct entry {
 		style pen;
 		bool known = false;
+		// The role this one aliases (ADR-0023 B11), answered while no pen of
+		// its own is bound. 0 is none.
+		std::uint32_t alias = 0;
 	};
 
 	void grow(std::uint32_t id) {
