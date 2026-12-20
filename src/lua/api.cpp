@@ -1263,14 +1263,6 @@ int api_timer_start(lua_State* L) {
 	return 1;
 }
 
-// `timer_live(id) -> boolean` (#316).
-int api_timer_live(lua_State* L) {
-	if (lua_type(L, 1) != LUA_TNUMBER)
-		luaL_error(L, "lesh.api.timer_live: id must be a number, not %s", luaL_typename(L, 1));
-	lua_pushboolean(L, timers_of(L).live(static_cast<uint32_t>(lua_tointeger(L, 1))) ? 1 : 0);
-	return 1;
-}
-
 // `timer_stop(id) -> true` or `nil, "notfound"`.
 int api_timer_stop(lua_State* L) {
 	if (lua_type(L, 1) != LUA_TNUMBER)
@@ -1370,29 +1362,6 @@ int api_reactor_register(lua_State* L) {
 	return 1;
 }
 
-// `reactor_remove(name, generation) -> true` or `nil, "notfound"` (#316).
-int api_reactor_remove(lua_State* L) {
-	size_t n = 0;
-	const char* const name = luaL_checklstring(L, 1, &n);
-	const auto generation = static_cast<uint32_t>(luaL_checkinteger(L, 2));
-	reactors* const owner = bindings_of(L).lua_reactors();
-	const int32_t rc = owner == nullptr ? LESH_ERR_NOTFOUND : owner->remove(std::string_view{name, n}, generation);
-	if (rc != LESH_OK)
-		return push_failure(L, rc);
-	lua_pushboolean(L, 1);
-	return 1;
-}
-
-// `reactor_live(name, generation) -> boolean` (#316).
-int api_reactor_live(lua_State* L) {
-	size_t n = 0;
-	const char* const name = luaL_checklstring(L, 1, &n);
-	const auto generation = static_cast<uint32_t>(luaL_checkinteger(L, 2));
-	const reactors* const owner = bindings_of(L).lua_reactors();
-	lua_pushboolean(L, owner != nullptr && owner->live(std::string_view{name, n}, generation) ? 1 : 0);
-	return 1;
-}
-
 // --- hooks, builtins and prompt modules (#260) ----------------------------------
 
 // Arguments `at` and `at + 1`: the provenance's file and line, or "" and 0.
@@ -1450,14 +1419,6 @@ int api_hook_remove(lua_State* L) {
 	return 1;
 }
 
-// `hook_live(id) -> boolean` (#316): still subscribed.
-int api_hook_live(lua_State* L) {
-	if (lua_type(L, 1) != LUA_TNUMBER)
-		luaL_error(L, "lesh.api.hook_live: id must be a number, not %s", luaL_typename(L, 1));
-	lua_pushboolean(L, callbacks_of(L).hook_live(static_cast<uint64_t>(lua_tonumber(L, 1))) ? 1 : 0);
-	return 1;
-}
-
 // `hook_list() -> { { event, file, line, errors }, ... }`: the subscribed Lua
 // hooks in subscription order (#277).
 int api_hook_list(lua_State* L) {
@@ -1482,27 +1443,6 @@ int api_builtin_register(lua_State* L) {
 	if (rc != LESH_OK)
 		return push_failure(L, rc);
 	lua_pushinteger(L, generation);
-	return 1;
-}
-
-// `builtin_remove(name, generation) -> true` or `nil, "notfound"` (#316).
-int api_builtin_remove(lua_State* L) {
-	size_t n = 0;
-	const char* const name = luaL_checklstring(L, 1, &n);
-	const auto generation = static_cast<uint32_t>(luaL_checkinteger(L, 2));
-	const int32_t rc = callbacks_of(L).remove_builtin(std::string_view{name, n}, generation);
-	if (rc != LESH_OK)
-		return push_failure(L, rc);
-	lua_pushboolean(L, 1);
-	return 1;
-}
-
-// `builtin_live(name, generation) -> boolean` (#316).
-int api_builtin_live(lua_State* L) {
-	size_t n = 0;
-	const char* const name = luaL_checklstring(L, 1, &n);
-	const auto generation = static_cast<uint32_t>(luaL_checkinteger(L, 2));
-	lua_pushboolean(L, callbacks_of(L).builtin_live(std::string_view{name, n}, generation) ? 1 : 0);
 	return 1;
 }
 
@@ -1901,6 +1841,58 @@ int api_lazy_register(lua_State* L) {
 	return 1;
 }
 
+// THE HANDLES' TWO VERBS (#316, ADR-0024): `handle_close(kind, key,
+// generation)` and `handle_alive(kind, key, generation)`, kind 1 a hook (key
+// its id), 2 a timer (its id), 3 a builtin (its name) and 4 a reactor (its
+// name). One pair for every kind, so the api table grows by two closures and
+// the prelude needs one metatable. `close` answers true or `nil, "notfound"`.
+int api_handle_close(lua_State* L) {
+	const lua_Integer kind = luaL_checkinteger(L, 1);
+	int32_t rc = LESH_ERR_NOTFOUND;
+	if (kind == 1 || kind == 2) {
+		if (lua_type(L, 2) != LUA_TNUMBER)
+			luaL_error(L, "lesh.api.handle_close: id must be a number, not %s", luaL_typename(L, 2));
+		if (kind == 1)
+			rc = callbacks_of(L).remove_hook(static_cast<uint64_t>(lua_tonumber(L, 2)));
+		else
+			rc = timers_of(L).stop(static_cast<uint32_t>(lua_tointeger(L, 2))) ? LESH_OK : LESH_ERR_NOTFOUND;
+	} else if (kind == 3 || kind == 4) {
+		size_t n = 0;
+		const char* const name = luaL_checklstring(L, 2, &n);
+		const auto generation = static_cast<uint32_t>(luaL_checkinteger(L, 3));
+		if (kind == 3)
+			rc = callbacks_of(L).remove_builtin(std::string_view{name, n}, generation);
+		else if (reactors* const owner = bindings_of(L).lua_reactors(); owner != nullptr)
+			rc = owner->remove(std::string_view{name, n}, generation);
+	} else {
+		luaL_error(L, "lesh.api.handle_close: no handle kind %d", static_cast<int>(kind));
+	}
+	if (rc != LESH_OK)
+		return push_failure(L, rc);
+	lua_pushboolean(L, 1);
+	return 1;
+}
+
+int api_handle_alive(lua_State* L) {
+	const lua_Integer kind = luaL_checkinteger(L, 1);
+	bool live = false;
+	if (kind == 1 || kind == 2) {
+		if (lua_type(L, 2) == LUA_TNUMBER)
+			live = kind == 1 ? callbacks_of(L).hook_live(static_cast<uint64_t>(lua_tonumber(L, 2)))
+			                 : timers_of(L).live(static_cast<uint32_t>(lua_tointeger(L, 2)));
+	} else if ((kind == 3 || kind == 4) && lua_type(L, 2) == LUA_TSTRING && lua_type(L, 3) == LUA_TNUMBER) {
+		size_t n = 0;
+		const char* const name = lua_tolstring(L, 2, &n);
+		const auto generation = static_cast<uint32_t>(lua_tointeger(L, 3));
+		if (kind == 3)
+			live = callbacks_of(L).builtin_live(std::string_view{name, n}, generation);
+		else if (const reactors* const owner = bindings_of(L).lua_reactors(); owner != nullptr)
+			live = owner->live(std::string_view{name, n}, generation);
+	}
+	lua_pushboolean(L, live ? 1 : 0);
+	return 1;
+}
+
 constexpr luaL_Reg kVerbs[] = {
 	{"config_time", api_config_time},
 	{"lazy_register", api_lazy_register},
@@ -1908,10 +1900,9 @@ constexpr luaL_Reg kVerbs[] = {
 	{"hook_event_name", api_hook_event_name},
 	{"hook_add", api_hook_add},
 	{"hook_remove", api_hook_remove},
-	{"hook_live", api_hook_live},
 	{"builtin_register", api_builtin_register},
-	{"builtin_remove", api_builtin_remove},
-	{"builtin_live", api_builtin_live},
+	{"handle_close", api_handle_close},
+	{"handle_alive", api_handle_alive},
 	{"prompt_module_register", api_prompt_module_register},
 	{"prompt_set", api_prompt_set},
 	{"style_parse", api_style_parse},
@@ -1939,13 +1930,10 @@ constexpr luaL_Reg kVerbs[] = {
 	{"run", api_run},
 	{"timer_start", api_timer_start},
 	{"timer_stop", api_timer_stop},
-	{"timer_live", api_timer_live},
 	{"sleep", api_sleep},
 	{"async", api_async},
 	{"job", api_job},
 	{"reactor_register", api_reactor_register},
-	{"reactor_remove", api_reactor_remove},
-	{"reactor_live", api_reactor_live},
 	{"jit", api_jit},
 	{"option_get", api_option_get}, {"option_set", api_option_set},
 	{"option_name", api_option_name}, {"var_get", api_var_get},

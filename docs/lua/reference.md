@@ -873,15 +873,14 @@ loops.
 | `style_check` | `lesh.api.style_check({ [slot] = style, ... }) -> nil` or the first bad slot | config | raises for a non-table | available |
 | `keyboard_protocol` | `lesh.api.keyboard_protocol() -> "kitty"` or `"legacy"` | config | none | available |
 | `run` | `lesh.api.run(argv, opts)`, what `lesh.run` calls after checking | as `lesh.run` | none of its own | available |
-| `timer_start`, `timer_stop`, `timer_live` | `lesh.api.timer_start(ms, fn, file, line) -> id` or `nil, err`; `lesh.api.timer_stop(id)` and `lesh.api.timer_live(id)`, what a timer handle's `:close` and `:alive` call | as `lesh.timer` | none of their own | available |
+| `timer_start`, `timer_stop` | `lesh.api.timer_start(ms, fn, file, line) -> id` or `nil, err`; `lesh.api.timer_stop(id)` | as `lesh.timer` | none of their own | available |
 | `sleep`, `async`, `jit` | `lesh.sleep`, `lesh.async` and `lesh.jit` themselves | as those | as those | available |
 | `job` | `lesh.api.job(argv, opts, file, line) -> job` or `nil, err`, what `lesh.job` calls after checking | as `lesh.job` | none of its own | available |
 | `keymap_list` | `lesh.api.keymap_list(map_id) -> { { key, action, file, line }, ... }` or `nil, "notfound"` | config | raises for a non-number | available |
 | `action_origin` | `lesh.api.action_origin(name) -> file, line`, nothing for an action Lua did not register | config | raises for a non-string | available |
 | `hook_list` | `lesh.api.hook_list()`, what `lesh.hooks.list` returns | config | none | available |
-| `hook_live` | `lesh.api.hook_live(id) -> boolean`, what a subscription's `:alive` calls | config | raises for a non-number | available |
-| `builtin_register`, `builtin_remove`, `builtin_live` | `lesh.api.builtin_register(name, fn, file, line) -> generation` or `nil, "refused"`; `builtin_remove(name, generation) -> true` or `nil, "notfound"`; `builtin_live(name, generation) -> boolean` | config | as `lesh.builtin` | available |
-| `reactor_register`, `reactor_remove`, `reactor_live` | `lesh.api.reactor_register(...) -> generation` or `nil, err`; `reactor_remove(name, generation) -> true` or `nil, "notfound"`; `reactor_live(name, generation) -> boolean` | config | as `lesh.reactor` | available |
+| `builtin_register`, `reactor_register` | `lesh.api.builtin_register(name, fn, file, line) -> generation` or `nil, "refused"`; `lesh.api.reactor_register(...) -> generation` or `nil, err` | config | as `lesh.builtin`, `lesh.reactor` | available |
+| `handle_close`, `handle_alive` | `lesh.api.handle_close(kind, key, generation) -> true` or `nil, "notfound"`; `lesh.api.handle_alive(kind, key, generation) -> boolean`. `kind` is 1 a hook, 2 a timer (`key` the id, no generation), 3 a builtin, 4 a reactor (`key` the name). What every handle's `:close` and `:alive` call. | config | `handle_close` raises for an unknown kind or a wrong key type; `handle_alive` never raises | available |
 | `lazy_register` | `lesh.api.lazy_register(module, flat_keys, commands, event_ids, file, line) -> nil` or the refused command name, what `lesh.lazy` calls after checking | config | raises for a non-table list | available |
 | `config_time` | `lesh.api.config_time() -> boolean`, whether a config is loading | config | none | available |
 | `reactor_register` | `lesh.api.reactor_register(name, mask, fn, file, line) -> true` or `nil, err`, `mask` a bitwise or of `LESH_EVENT_*` | config | none of its own | available |

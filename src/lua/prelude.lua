@@ -1018,27 +1018,33 @@ end
 -- and closes nothing. Dropping a handle closes nothing either: it is a name,
 -- not an owner.
 --
--- `key` is the field the C side keys the thing by; `close` and `live` are the
--- `lesh.api` verbs, called with `self[key]` and, when there is one,
--- `self.generation`. A close in a reload is journalled like any other write.
-local function handle_class(key, close, live)
-	return {
-		__index = {
-			close = function(self)
-				local k = rawget(self, key)
-				if k ~= nil then
-					close(k, rawget(self, "generation"))
-					remember(self, key)
-					self[key] = nil
-				end
-			end,
-			alive = function(self)
-				local k = rawget(self, key)
-				return k ~= nil and live(k, rawget(self, "generation")) == true
-			end,
-		},
-	}
-end
+-- ONE METATABLE for the four kinds made here, and two `lesh.api` verbs:
+-- `handle_close` and `handle_alive` take the kind (1 hook, 2 timer, 3 builtin,
+-- 4 reactor), the key - `id` for the first two, `name` for the others - and
+-- the generation. One table and two closures at startup, whatever the kinds
+-- number. A close in a reload is journalled like any other write.
+local handle_close, handle_alive = api.handle_close, api.handle_alive
+local handle_key = { "id", "id", "name", "name" }
+
+local handle_meta = {
+	__index = {
+		close = function(self)
+			local kind = rawget(self, "kind")
+			local key = handle_key[kind]
+			local k = rawget(self, key)
+			if k ~= nil then
+				handle_close(kind, k, rawget(self, "generation"))
+				remember(self, key)
+				self[key] = nil
+			end
+		end,
+		alive = function(self)
+			local kind = rawget(self, "kind")
+			local k = rawget(self, handle_key[kind])
+			return k ~= nil and handle_alive(kind, k, rawget(self, "generation")) == true
+		end,
+	},
+}
 
 -- --- lesh.on (#260) --------------------------------------------------------------
 --
@@ -1047,7 +1053,6 @@ end
 
 local hook_names
 
-local handle_meta = handle_class("id", api.hook_remove, api.hook_live)
 
 -- lesh.hooks.list(): the subscribed handlers, { event, file, line, errors }
 -- each, in the order they subscribed (#277).
@@ -1074,7 +1079,7 @@ local function on(event, fn)
 	if id == nil then
 		return nil, err
 	end
-	return setmetatable({ id = id, event = event }, handle_meta)
+	return setmetatable({ kind = 1, id = id, event = event }, handle_meta)
 end
 
 -- --- lesh.timer, lesh.sleep and lesh.async (#261) ---------------------------------
@@ -1083,7 +1088,6 @@ end
 -- callback runs as a task. `lesh.sleep` and `lesh.async` are `lesh.api`'s own
 -- functions, handed out as they are, so a raise names the caller's line.
 
-local timer_meta = handle_class("id", api.timer_stop, api.timer_live)
 
 local function timer(ms, fn)
 	if type(ms) ~= "number" or ms < 1 then
@@ -1097,7 +1101,7 @@ local function timer(ms, fn)
 	if id == nil then
 		return nil, err
 	end
-	return setmetatable({ id = id }, timer_meta)
+	return setmetatable({ kind = 2, id = id }, handle_meta)
 end
 
 -- --- lesh.job (#261) ----------------------------------------------------------------
@@ -1172,8 +1176,6 @@ local reactor_field_names = sorted_keys(reactor_fields)
 -- reactor's C side reads `req:span(i, j, S.cyan)` (#310). Set with lesh.styles.
 local reactor_style_parts
 
-local reactor_meta = handle_class("name", api.reactor_remove, api.reactor_live)
-
 local function reactor(spec)
 	if type(spec) ~= "table" then
 		error("lesh.reactor: expects a table { name, events, run }, not " .. type(spec), 2)
@@ -1210,12 +1212,10 @@ local function reactor(spec)
 	if generation == nil then
 		return nil, err
 	end
-	return setmetatable({ name = name, generation = generation }, reactor_meta)
+	return setmetatable({ kind = 4, name = name, generation = generation }, handle_meta)
 end
 
 -- --- lesh.builtin (#260) ------------------------------------------------------------
-
-local builtin_meta = handle_class("name", api.builtin_remove, api.builtin_live)
 
 local function builtin(name, fn)
 	if type(name) ~= "string" or not is_alias_name(name) or find(name, "/", 1, true) then
@@ -1229,7 +1229,7 @@ local function builtin(name, fn)
 	if generation == nil then
 		error("lesh.builtin: " .. name .. ": is a shell builtin and cannot be replaced", 2)
 	end
-	return setmetatable({ name = name, generation = generation }, builtin_meta)
+	return setmetatable({ kind = 3, name = name, generation = generation }, handle_meta)
 end
 
 -- --- lesh.lazy (#277) -----------------------------------------------------------------
