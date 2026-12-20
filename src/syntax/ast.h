@@ -194,10 +194,11 @@ enum extended_assignment_flags : uint32_t {
 };
 
 // Whether a command word, as written, names a declaration builtin whose
-// operands may be array assignments (#285). zsh parses these four as reserved
+// operands may be array assignments (#285). zsh parses these five as reserved
 // words; lesh reads the literal name, so `v=local; $v f=(a)` is a syntax error.
 [[nodiscard]] constexpr bool declares_arrays(std::string_view word) noexcept {
-	return word == "typeset" || word == "local" || word == "declare" || word == "integer";
+	return word == "typeset" || word == "local" || word == "declare" || word == "integer" ||
+	       word == "float";
 }
 
 // What the GRAMMAR makes of a word, which decides how the expander treats it.

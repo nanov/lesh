@@ -420,8 +420,7 @@ TEST_F(ExecutorTypeset, IntegerAddsOnAppend) {
 
 // `-A` is built (#365); its `+A` is not.
 TEST_F(ExecutorTypeset, UnsupportedLettersAreRefused) {
-	EXPECT_EQ(capture("typeset +A m 2>/dev/null; echo $?; typeset -F f 2>/dev/null; echo $?"),
-	          "2\n2\n");
+	EXPECT_EQ(capture("typeset +A m 2>/dev/null; echo $?"), "2\n");
 	EXPECT_EQ(capture("typeset -i 16 h 2>/dev/null; echo $?"), "2\n");
 }
 

@@ -12,9 +12,9 @@
 // the letter or as the next word, and `-p` takes an optional digit.
 //
 // THE LETTERS LESH HAS NO MODEL FOR ARE REFUSED, NOT HALF-DONE: -A (Maps are
-// not built), -E and -F (no floating point), -h, -H, -t and -f each say they
-// are not supported, status 2, and nothing changes. So is a base after -i
-// other than 10, since lesh's arithmetic reads no `base#n`.
+// not built), -h, -H, -t and -f each say they are not supported, status 2,
+// and nothing changes. So is a base after -i other than 10: lesh prints no
+// variable in another base. -E and -F are floating point.
 //
 // -T TIES A SCALAR TO AN ARRAY (#367): `typeset -T VAR var [sep]`, see
 // shell_state::tie. `+T` is refused as zsh refuses it: unset either side.
@@ -164,6 +164,11 @@ struct typeset_opts {
 	bool match_names = false;  // +m
 	bool tie = false;          // -T
 	bool untie = false;        // +T
+	// -E, -F and -i: the numeric form attr_integer is given, with -E's or
+	// -F's precision. `numeric` says one of them was written.
+	bool numeric = false;
+	char numeric_kind = 0;
+	uint8_t precision = 0;
 	// Any letter that changes a variable, as opposed to one that lists.
 	[[nodiscard]] bool changes() const noexcept {
 		return on != 0 || off != 0 || array || assoc || export_on || export_off || readonly_on ||
@@ -234,6 +239,8 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 					break;
 				case 'i': {
 					flip(attr::attr_integer);
+					o.numeric = minus;
+					o.numeric_kind = 0;
 					const uint32_t base = minus ? letter_number(letter, word) : 0;
 					if (base != 0 && base != 10) {
 						complain(state, who, "-i %u: an integer base other than 10 is not supported",
@@ -304,13 +311,25 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 					o.tie = minus;
 					o.untie = !minus;
 					break;
+				case 'E':
+				case 'F': {
+					// Floating point, attr_integer with a float form.
+					flip(attr::attr_integer);
+					if (minus) {
+						o.numeric = true;
+						o.numeric_kind = *letter == 'E' ? 'e' : 'f';
+						const uint32_t precision = letter_number(letter, word);
+						o.precision = static_cast<uint8_t>(precision > 99 ? 99 : precision);
+					}
+					break;
+				}
 				case 'A':
 					if (minus) {
 						o.assoc = true;
 						break;
 					}
 					[[fallthrough]];
-				case 'E': case 'F': case 'h': case 'H': case 't': case 'f':
+				case 'h': case 'H': case 't': case 'f':
 					complain(state, who, "%c%c: option not supported", minus ? '-' : '+',
 					         *letter);
 					status = 2;
@@ -375,6 +394,7 @@ struct described {
 	bool readonly = false;
 	uint8_t attrs = 0;
 	uint32_t width = 0;
+	char numeric_kind = 0;  // -E or -F
 	uint32_t level = 0;
 	std::string_view value;     // as assigned, for a scalar
 	array_view elements;
@@ -399,6 +419,7 @@ described describe(const shell_state& state, const shell_state::variable_row& ro
 	d.elements = row.elements;
 	d.attrs = state.attributes(row.name);
 	d.width = state.attribute_width(row.name);
+	d.numeric_kind = state.numeric_kind(row.name);
 	d.level = state.binding_level(row.name);
 	if (!state.assigned_text(row.name, d.value))
 		d.value = row.value;
@@ -577,7 +598,7 @@ void put_declaration(output_sink& out, const shell_state& state, const described
 		}
 	};
 	if ((d.attrs & attr::attr_integer) != 0)
-		letter('i', 0);
+		letter(d.numeric_kind == 'e' ? 'E' : d.numeric_kind == 'f' ? 'F' : 'i', 0);
 	if (d.is_hash)
 		letter('A', 0);
 	else if (d.is_array)
@@ -638,7 +659,7 @@ void put_attribute_words(output_sink& out, const described& d) {
 			word(tl::decimal{d.width});
 	};
 	if ((d.attrs & attr::attr_integer) != 0)
-		word("integer");
+		word(d.numeric_kind != 0 ? "float" : "integer");
 	if (d.is_hash)
 		word("association");
 	else if (d.is_array)
@@ -864,8 +885,11 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 	};
 
 	typeset_opts o;
-	if (who == "integer")
+	if (who == "integer" || who == "float") {
 		o.on |= attr::attr_integer;
+		o.numeric = true;
+		o.numeric_kind = who == "float" ? 'e' : 0;
+	}
 	int status = 0;
 	char** first = parse_options(state, who, argv, o, status);
 	if (first == nullptr)
@@ -918,6 +942,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				if (!row.assigned || !listed(row) || !match_with_groups(pattern, row.name))
 					continue;
 				if (o.changes()) {
+					if (o.numeric && (o.on & attr::attr_integer) != 0)
+						state.set_numeric_format(row.name, o.numeric_kind, o.precision);
 					if (!state.change_attributes(row.name, o.on, o.off, o.width))
 						status = 1;
 					continue;
@@ -1112,6 +1138,8 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			}
 			state.unmark_readonly(name);
 		}
+		if (o.numeric && (o.on & attr::attr_integer) != 0)
+			state.set_numeric_format(name, o.numeric_kind, o.precision);
 		if ((o.on != 0 || o.off != 0) && !state.change_attributes(name, o.on, o.off, o.width)) {
 			shell_state::report_readonly(who, name);
 			status = 1;
