@@ -2097,7 +2097,8 @@ bool has_arithmetic_expansions(std::string_view text) noexcept {
 } // namespace
 
 expansion_status expander::evaluate_arithmetic(std::string_view text, arithmetic_result& out,
-                                               bool blank_is_zero, uint8_t extra_mode) noexcept {
+                                               bool blank_is_zero, uint8_t extra_mode,
+                                               arithmetic_format* format) noexcept {
 	// The text is expanded first: `$((x + $y))` is legal, and the evaluator sees
 	// only arithmetic. Double-quoted rules, because the evaluator wants the bytes
 	// the user wrote rather than a shell-quoted version of them.
@@ -2129,7 +2130,7 @@ expansion_status expander::evaluate_arithmetic(std::string_view text, arithmetic
 		(_options.on(zsh_opt::opt::octalzeroes) ? arith_octal_zeroes : 0) |
 		(_options.on(zsh_opt::opt::cprecedences) ? arith_c_precedences : 0) |
 		(_options.on(zsh_opt::opt::zsharithmetic) ? arith_zsh | extra_mode | _vars->recorded_mode() : 0));
-	evaluate_into(resolved, *_vars, mode, out);
+	evaluate_into(resolved, *_vars, mode, out, format);
 	const arithmetic_result& r = out;
 	if (!r.ok) {
 		// A refused assignment - `readonly x; echo $((x=1))` - is a variable
@@ -5024,39 +5025,22 @@ std::string_view expander::pin_value(std::string_view value,
 	return {block, value.size()};
 }
 
-// One `$((...))` segment, evaluated and appended. Its own frame, so the
-// result and the text buffer are not on expand_text's, which every word
-// passes through.
-expansion_status expander::append_arithmetic(std::string_view body, expand_context ctx,
-                                             tl::arena_array<std::string_view>& out) noexcept {
-	// The lexer spans `$((...))`; strip the delimiters and evaluate. The
-	// delimiters are at fixed offsets only once the line continuations
-	// between their characters are gone - `$\<newline>(\<newline>(1+2))`
-	// has a five-byte opener.
-	std::string_view inner = without_continuations(body);
-	if (inner.size() >= 5)
-		inner = inner.substr(3, inner.size() - 5);
+namespace {
+// A formatted answer's text, until the next one.
+thread_local char t_shown[kArithmeticTextMax];
+} // namespace
 
-	arithmetic_result value;
-	const expansion_status evaluated = evaluate_arithmetic(inner, value, false, arith_blank_zero);
+expansion_status expander::evaluate_arithmetic_segment(std::string_view inner, int64_t& value,
+                                                       std::string_view& shown) noexcept {
+	arithmetic_result r;
+	arithmetic_format format;
+	const expansion_status evaluated =
+		evaluate_arithmetic(inner, r, false, arith_blank_zero, &format);
 	if (evaluated != expansion_status::ok)
 		return evaluated;
-	char digits[kArithmeticTextMax];
-	// A float or a `[#16]` answer is printed as zsh prints it.
-	const char* const end =
-		__builtin_expect(value.is_float || value.out_base != 0 || value.out_group != 0, 0)
-			? digits + format_arithmetic(value, digits, sizeof digits)
-			: std::to_chars(digits, digits + sizeof digits, value.value).ptr;
-	// Split like any other expansion result. Digits look unsplittable
-	// until IFS holds one: fsplit-p.tst's 'field splitting applies to
-	// results of expansions' sets `IFS=' 0'` and requires `$((708))` to
-	// become two fields. Under shwordsplit only: zsh leaves `$((101))`
-	// whole with IFS=0 (#336).
-	const std::string_view text{digits, static_cast<size_t>(end - digits)};
-	if (ctx.split && _options.on(zsh_opt::opt::shwordsplit))
-		append_split(text, out);
-	else
-		append_value(text, ctx);
+	value = r.value;
+	if (r.formatted) [[unlikely]]
+		shown = {t_shown, format_arithmetic(r.value, format, t_shown, sizeof t_shown)};
 	return expansion_status::ok;
 }
 
@@ -5847,9 +5831,34 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 			} break;
 
 			case token_kind::seg_arithmetic: {
-				const expansion_status evaluated = append_arithmetic(body, ctx, out);
-				if (evaluated != expansion_status::ok)
+				// The lexer spans `$((...))`; strip the delimiters and evaluate. The
+				// delimiters are at fixed offsets only once the line continuations
+				// between their characters are gone - `$\<newline>(\<newline>(1+2))`
+				// has a five-byte opener.
+				std::string_view inner = without_continuations(body);
+				if (inner.size() >= 5)
+					inner = inner.substr(3, inner.size() - 5);
+
+				int64_t value = 0;
+				std::string_view shown;
+				const expansion_status evaluated = evaluate_arithmetic_segment(inner, value, shown);
+				if (evaluated != expansion_status::ok) {
 					status = evaluated;
+					break;
+				}
+				char digits[24];
+				if (shown.data() == nullptr) [[likely]]
+					shown = {digits, static_cast<size_t>(
+										 std::to_chars(digits, digits + sizeof digits, value).ptr - digits)};
+				// Split like any other expansion result. Digits look unsplittable
+				// until IFS holds one: fsplit-p.tst's 'field splitting applies to
+				// results of expansions' sets `IFS=' 0'` and requires `$((708))` to
+				// become two fields. Under shwordsplit only: zsh leaves `$((101))`
+				// whole with IFS=0 (#336).
+				if (ctx.split && _options.on(zsh_opt::opt::shwordsplit))
+					append_split(shown, out);
+				else
+					append_value(shown, ctx);
 			} break;
 
 			default:

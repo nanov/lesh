@@ -90,3 +90,13 @@ x=hello; i=1; echo ${x:i+1:2} ${x[i*2]}
 
 --- overflow wraps
 echo $(( 9223372036854775807 + 1 )) $(( -9223372036854775807 - 2 ))
+
+--- effects happen once when an integer expression turns out to need floats
+i=1; (( i++, j = i * 1.5 )); echo $i $j
+x=5; (( x += 1, y = 2 ** -1 )); echo $x $y
+i=3; echo $(( i++ + 0.5 )) $i
+a=(1 2); i=0; (( i++, a[2] += 5 )); echo $i $a
+f=1.5; i=0; (( i++, f++ )); echo $i $f
+i=0; (( i++, i++, i++, i++, i++, i++, i++, i++, i++, i++ )); echo $i
+k=0; (( k++, k = k + 0.5 )); echo $k
+export e=1; (( e++, z = 1. )); echo $e $(printenv e)

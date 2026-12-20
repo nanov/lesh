@@ -2671,10 +2671,12 @@ builtin_result builtin_let(shell_state& state, char** argv) {
 		return {1};
 	}
 	arithmetic_result r;
+	arithmetic_format format{};
 	for (size_t i = 1; argv[i] != nullptr; ++i) {
 		const std::string_view expression{argv[i]};
-		r = evaluate(expression, state,
-		             static_cast<uint8_t>(state.arithmetic_mode() | arith_blank_zero));
+		r = {};
+		evaluate_into(expression, state,
+		              static_cast<uint8_t>(state.arithmetic_mode() | arith_blank_zero), r, &format);
 		if (!r.ok) {
 			if (!r.assignment_refused) {
 				if (zsh_words)
@@ -2695,7 +2697,8 @@ builtin_result builtin_let(shell_state& state, char** argv) {
 			return {1};
 		}
 	}
-	return {(r.is_float ? r.real != 0 : r.value != 0) ? 0 : 1};
+	const bool truth = r.formatted ? format.truth(r.value) : r.value != 0;
+	return {truth ? 0 : 1};
 }
 
 builtin_result builtin_times(shell_state&, char**) {

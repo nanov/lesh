@@ -1090,6 +1090,77 @@ bool shell_state::set_value(std::string_view name, arith_value& value) {
 	return set_value_slowly(name, value, shown);
 }
 
+// The integer pass's read: read_value's lookup, and `plain` false for
+// a value that is not an integer - a float's text never parses as one.
+int64_t shell_state::read_integer(std::string_view name, bool& is_set, bool& plain) const {
+	std::string_view text;
+	is_set = lookup(name, text);
+	if (!is_set) [[unlikely]] {
+		std::string_view expression;
+		const arith_value v = read_value(name, is_set, expression);
+		plain = !v.is_float && expression.empty();
+		return v.is_float ? 0 : v.i;
+	}
+	// number_of's reading, inline: nearly every value is a plain integer.
+	const numeric_result r = parse_integer(text, numeric_site::variable_as_number);
+	if (r.status == numeric_parse::not_a_number) [[unlikely]] {
+		plain = false;
+		return 0;
+	}
+	if (!text.empty() && !(text[0] >= '1' && text[0] <= '9') && r.status == numeric_parse::ok &&
+	    !_options.on(zsh_opt::opt::octalzeroes) && reads_as_octal(text)) [[unlikely]]
+		return parse_integer(text, numeric_site::test_operand).value;
+	return r.value;
+}
+
+// The integer pass's write: set_value's plain-scalar path, with the old
+// text kept so the write can be undone. Anything else is left for the wide
+// pass, unwritten.
+integer_write shell_state::write_integer(std::string_view name, int64_t value, arith_undo& undo) {
+	const auto it = _vars.find(name);
+	if (it == nullptr || !it->assigned || it->array_slot != 0 || it->readonly ||
+	    (it->attrs & kSlowWriteAttributes) != 0) [[unlikely]]
+		return integer_write::slow;
+	const std::string_view old = it->value;
+	if (old.size() > sizeof undo.text || has_write_hook(name)) [[unlikely]]
+		return integer_write::slow;
+	undo.name = name.data();
+	undo.name_length = static_cast<uint32_t>(name.size());
+	undo.length = static_cast<uint8_t>(old.size());
+	// A counter's digits are short: two overlapping fixed-size copies, not a
+	// call into memmove for a few bytes.
+	const size_t n = old.size();
+	if (n >= 8 && n <= 16) {
+		std::memcpy(undo.text, old.data(), 8);
+		std::memcpy(undo.text + n - 8, old.data() + n - 8, 8);
+	} else if (n >= 4 && n < 8) {
+		std::memcpy(undo.text, old.data(), 4);
+		std::memcpy(undo.text + n - 4, old.data() + n - 4, 4);
+	} else if (n > 0 && n < 4) {
+		undo.text[0] = old[0];
+		undo.text[n / 2] = old[n / 2];
+		undo.text[n - 1] = old[n - 1];
+	} else if (n > 16) {
+		std::memcpy(undo.text, old.data(), n);
+	}
+	char digits[24];
+	const auto end = std::to_chars(digits, digits + sizeof digits, value).ptr;
+	const std::string_view shown{digits, static_cast<size_t>(end - digits)};
+	const bool unchanged = in_environment(*it) && old == shown;
+	it->value = shown;
+	it->exported = it->exported || _options.all_export;
+	note_write(it->exported && !unchanged);
+	return integer_write::ok;
+}
+
+void shell_state::restore_integer(const arith_undo& undo) {
+	const auto it = _vars.find(undo.name_view());
+	if (it == nullptr)
+		return;
+	it->value = std::string_view{undo.text, undo.length};
+	note_write(it->exported);
+}
+
 bool shell_state::set_value_slowly(std::string_view name, arith_value& value,
                                    std::string_view shown) {
 	// zsh makes a name arithmetic CREATES numeric: `(( n = 3 ))` leaves an
@@ -2702,15 +2773,19 @@ bool shell_state::derive_value(uint8_t attrs, uint32_t width, std::string_view r
 		double real = 0;
 		bool is_float = false;
 		if (first < raw.size()) {
-			const arithmetic_result r = evaluate(raw, *this);
+			arithmetic_result r;
+			arithmetic_format format;
+			evaluate_into(raw, *this, arithmetic_mode(), r, &format);
 			if (!r.ok) {
 				t_refusal_text.assign(r.error != nullptr ? r.error : "bad math expression");
 				t_refusal = t_refusal_text.c_str();
 				return false;
 			}
 			number = r.value;
-			real = r.real;
-			is_float = r.is_float;
+			if (r.formatted && format.is_float) {
+				real = format.real;
+				is_float = true;
+			}
 		}
 		if (numeric_kind != 0) [[unlikely]] {
 			// `typeset -E` and `-F`: the value in its float form.

@@ -72,6 +72,21 @@ struct arith_value {
 // How an element write went: `a[i]=` in arithmetic.
 enum class element_write : uint8_t { ok, refused, bad_subscript };
 
+// THE INTEGER PASS'S WRITES. Arithmetic runs first as pure int64; when a
+// float turns up part way through, that pass is undone and the expression is
+// evaluated again with floats. A write the integer pass made is undone from
+// the old text kept here. A target whose old text does not fit, or that is
+// anything but a plain scalar, is not written by that pass at all.
+struct arith_undo {
+	// Raw rather than a string_view, so a log of these costs nothing to create.
+	const char* name;
+	uint32_t name_length;
+	uint8_t length;
+	char text[43];
+	[[nodiscard]] std::string_view name_view() const noexcept { return {name, name_length}; }
+};
+enum class integer_write : uint8_t { ok, slow };
+
 class arithmetic_variables {
 public:
 	virtual ~arithmetic_variables() = default;
@@ -138,6 +153,27 @@ public:
 		(void)value;
 		return element_write::bad_subscript;
 	}
+	// THE INTEGER PASS'S READ AND WRITE. read_integer is read_value for a
+	// value that is an integer; `plain` false says it is not - a float, or text
+	// zsh's reading evaluates - and the pass gives way to the full one.
+	// write_integer stores a plain scalar's new digits, keeping its old text in
+	// `undo`, and answers `slow`, having written nothing, for anything else.
+	[[nodiscard]] virtual int64_t read_integer(std::string_view name, bool& is_set,
+	                                           bool& plain) const {
+		std::string_view expression;
+		const arith_value v = read_value(name, is_set, expression);
+		plain = !v.is_float && expression.empty();
+		return v.is_float ? 0 : v.i;
+	}
+	[[nodiscard]] virtual integer_write write_integer(std::string_view name, int64_t value,
+	                                                  arith_undo& undo) {
+		(void)name;
+		(void)value;
+		(void)undo;
+		return integer_write::slow;
+	}
+	// One write_integer undone.
+	virtual void restore_integer(const arith_undo& undo) { (void)undo; }
 	// The mode bits that come from zsh options lesh RECORDS rather than reads
 	// from its option word - forcefloat and cbases - kept current by the table
 	// that owns them, so a reader takes them with one load and no call.
@@ -156,17 +192,9 @@ struct arithmetic_result {
 	// malformed expression is a bad expansion, while a refused assignment is a
 	// variable assignment error POSIX makes fatal to a non-interactive shell.
 	bool assignment_refused = false;
-	// The answer was floating point; `real` holds it.
-	bool is_float = false;
-	// `[#base]`: the base the expression asked its answer printed in, 0
-	// when it asked for none; `[##base]` prints no prefix; `[#_]` groups the
-	// digits `out_group` at a time with `_`; cbases was on.
-	uint8_t out_base = 0;
-	uint8_t out_group = 0;
-	bool out_bare = false;
-	bool out_c_bases = false;
-	bool out_octal_zeroes = false;
-	double real = 0;
+	// The answer is floating point or asked for an output base: the
+	// arithmetic_format the caller passed says how, and format_arithmetic prints it.
+	bool formatted = false;
 	const char* error = nullptr;  // set when ok is false: lesh's words
 	// zsh's words for the same failure, whole: `bad math expression: operand
 	// expected at end of string`, `division by zero`. Set with `error`.
@@ -175,6 +203,23 @@ struct arithmetic_result {
 	// POSIX makes it an error under `set -u` and 0 otherwise, and which of those
 	// applies is the caller's policy, not the evaluator's.
 	std::string_view unset_name;
+};
+static_assert(sizeof(arithmetic_result) <= 48, "the integer answer's result stays small");
+
+// The rare half of an answer, filled only when arithmetic_result says
+// `formatted`, so the integer path never initialises it. `real` holds a float
+// answer; `[#base]` asks for `base`, `[##base]` with no prefix (`bare`), `[#_]`
+// groups the digits `group` at a time; cbases and octalzeroes were on.
+struct arithmetic_format {
+	double real;
+	bool is_float;
+	uint8_t base;
+	uint8_t group;
+	bool bare;
+	bool c_bases;
+	bool octal_zeroes;
+	// The answer's truth: a float's is not its truncation (`(( 0.5 ))` is true).
+	[[nodiscard]] bool truth(int64_t value) const noexcept { return is_float ? real != 0 : value != 0; }
 };
 
 // POSIX specifies signed long arithmetic. Division by zero is an error rather
@@ -201,8 +246,10 @@ struct arithmetic_result {
                                          uint8_t mode) noexcept;
 // The same into a result the caller holds, default-constructed: the path
 // `$(( ))` and `(( ))` take, which writes only the fields an answer sets.
+// `format`, when given, receives a float or `[#base]` answer's form; without
+// one such an answer is its integer part.
 void evaluate_into(std::string_view expression, arithmetic_variables& vars, uint8_t mode,
-                   arithmetic_result& out) noexcept;
+                   arithmetic_result& out, arithmetic_format* format = nullptr) noexcept;
 
 // What `$(( ))` substitutes for a result that is floating point or asked for
 // an output base; an integer with neither is the caller's to_chars.
@@ -210,7 +257,7 @@ void evaluate_into(std::string_view expression, arithmetic_variables& vars, uint
 // otherwise read as an integer (`3.`, `0.75`, `1e+20`), `Inf`, `-Inf`, `NaN`;
 // `16#FF`, `FF` for `[##16]`, `0xFF` under cbases; `1_000_000` grouped.
 inline constexpr size_t kArithmeticTextMax = 160;
-[[nodiscard]] size_t format_arithmetic(const arithmetic_result& r, char* out,
+[[nodiscard]] size_t format_arithmetic(int64_t value, const arithmetic_format& f, char* out,
                                        size_t capacity) noexcept;
 // A double as a variable shows it: `kind` 'e' is `typeset -E` (`precision`
 // significant digits, scientific), 'f' is `typeset -F` (`precision` decimals),

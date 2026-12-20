@@ -166,6 +166,11 @@ public:
 	[[nodiscard]] arith_value read_value(std::string_view name, bool& is_set,
 	                                     std::string_view& expression) const override;
 	[[nodiscard]] bool set_value(std::string_view name, arith_value& value) override;
+	[[nodiscard]] int64_t read_integer(std::string_view name, bool& is_set,
+	                                   bool& plain) const override;
+	[[nodiscard]] integer_write write_integer(std::string_view name, int64_t value,
+	                                          arith_undo& undo) override;
+	void restore_integer(const arith_undo& undo) override;
 	[[nodiscard]] bool read_text(std::string_view name, std::string_view& text) const override {
 		return lookup(name, text);
 	}

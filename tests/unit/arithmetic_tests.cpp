@@ -556,12 +556,14 @@ protected:
 	void SetUp() override { vars.mode = arith_zsh; }
 	arithmetic_result run(std::string_view e) { return evaluate(e, vars); }
 	std::string shown(std::string_view e) {
-		const arithmetic_result r = run(e);
+		arithmetic_result r;
+		arithmetic_format format{};
+		evaluate_into(e, vars, vars.mode, r, &format);
 		EXPECT_TRUE(r.ok) << e << ": " << (r.error ? r.error : "");
-		if (!r.is_float && r.out_base == 0 && r.out_group == 0)
+		if (!r.formatted)
 			return std::to_string(r.value);
 		char text[kArithmeticTextMax];
-		return std::string(text, format_arithmetic(r, text, sizeof text));
+		return std::string(text, format_arithmetic(r.value, format, text, sizeof text));
 	}
 	std::string zsh_error(std::string_view e) {
 		const arithmetic_result r = run(e);
