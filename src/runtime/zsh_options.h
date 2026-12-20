@@ -351,6 +351,11 @@ static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),
 
 // The options pattern_dialect reads, as a mask of the word.
 inline constexpr uint64_t kPatternOptions = flag(opt::extendedglob) | flag(opt::kshglob);
+// The options under which a glob is zsh's rather than POSIX's, and their
+// values when it is POSIX's: shglob on, the others off.
+inline constexpr uint64_t kZshGlobOptions =
+	kPatternOptions | flag(opt::shglob) | flag(opt::bareglobqual);
+inline constexpr uint64_t kZshGlobOff = flag(opt::shglob);
 
 // The word as a value a reader keeps beside it - the expander snapshots it
 // once per construction. Explicit, so a `bool` cannot pass for one.

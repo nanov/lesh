@@ -753,6 +753,37 @@ bool has_pattern_characters(std::string_view text) noexcept {
 	return false;
 }
 
+namespace {
+constexpr auto kGlobClasses = [] {
+	struct table {
+		uint8_t at[256] = {};
+	} t;
+	t.at[static_cast<uint8_t>('*')] = 1;
+	t.at[static_cast<uint8_t>('?')] = 1;
+	t.at[static_cast<uint8_t>('[')] = 1;
+	t.at[static_cast<uint8_t>('(')] = 2;
+	t.at[static_cast<uint8_t>('<')] = 2;
+	t.at[static_cast<uint8_t>('^')] = 4;
+	t.at[static_cast<uint8_t>('~')] = 4;
+	t.at[static_cast<uint8_t>('#')] = 4;
+	t.at[static_cast<uint8_t>('\\')] = 128;
+	return t;
+}();
+} // namespace
+
+bool has_pattern_characters(std::string_view text, uint8_t mask) noexcept {
+	for (size_t i = 0; i < text.size(); ++i) {
+		const uint8_t c = kGlobClasses.at[static_cast<uint8_t>(text[i])];
+		if (c == 128) {
+			++i;  // escaped: not a metacharacter
+			continue;
+		}
+		if ((c & mask) != 0)
+			return true;
+	}
+	return false;
+}
+
 bool is_pattern(std::string_view word) noexcept {
 	size_t last_close = std::string_view::npos;
 	bool looked_for_close = false;

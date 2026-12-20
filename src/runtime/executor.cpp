@@ -3347,12 +3347,17 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 	// Under extendedglob or kshglob the items are tested by the matcher's
 	// dialect: a second copy of the loop, so the plain one is unchanged.
 	if ((_state.opts().flags & zsh_opt::kPatternOptions) != 0) [[unlikely]]
-		return run_case_items<true>(t, self, ex, text, last);
+		return run_case_dialect(t, self, ex, text, last);
 	return run_case_items<false>(t, self, ex, text, last);
 }
 
+int tree_walking_executor::run_case_dialect(const tree& t, const node& self, expander& ex,
+                                            std::string_view text, bool last) {
+	return run_case_items<true>(t, self, ex, text, last);
+}
+
 template <bool Dialect>
-int tree_walking_executor::run_case_items(const tree& t, const node& self, expander& ex,
+inline int tree_walking_executor::run_case_items(const tree& t, const node& self, expander& ex,
                                           std::string_view text, bool last) {
 	// The status of the last body a `;|` went on from, or -1.
 	int tested_on = -1;

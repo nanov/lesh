@@ -161,14 +161,10 @@ struct parser {
 			return false;
 		size_t j = i + 3;
 		const auto number = [&](uint64_t& out) {
-			const size_t from = j;
-			uint64_t v = 0;
-			while (j < p.size() && p[j] >= '0' && p[j] <= '9') {
-				v = v > (kUnbounded - 9) / 10 ? kUnbounded - 1 : v * 10 + static_cast<uint64_t>(p[j] - '0');
-				++j;
-			}
-			out = v;
-			return j != from;
+			const lesh::digit_run digits = lesh::scan_digits(p.substr(j), 10, kUnbounded - 1);
+			j += digits.consumed;
+			out = digits.value;
+			return digits.consumed != 0;
 		};
 		const bool has_low = number(low);
 		if (!has_low)
@@ -730,7 +726,7 @@ bool extended_pattern::run(context& c, uint32_t start, size_t from) const noexce
 					uint64_t value = 0;
 					for (size_t length = 1; length <= run; ++length) {
 						const auto d = static_cast<uint64_t>(text[pos + length - 1] - '0');
-						value = value > (kUnbounded - 9) / 10 ? kUnbounded : value * 10 + d;
+						std::ignore = lesh::accumulate_digit(value, d, 10, kUnbounded);
 						if (value >= x.low && value <= x.high)
 							_stack.push_back({x.next, static_cast<uint32_t>(_log.size()), pos + length, npos});
 					}

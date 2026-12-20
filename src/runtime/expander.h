@@ -988,6 +988,23 @@ private:
 			return trim_match_dialect(pattern, text, prefix, longest, dialect);
 		return prefix ? match_prefix(pattern, text, longest) : match_suffix(pattern, text, longest);
 	}
+	// The pattern_syntax classes an unquoted literal globs on: POSIX's three,
+	// zsh's `(` and `<` outside shglob, and extendedglob's `^ ~ #`.
+	[[nodiscard]] uint8_t glob_characters() const noexcept {
+		return static_cast<uint8_t>(
+			1u | (_options.on(zsh_opt::opt::shglob) ? 0u : 2u) |
+			(_options.on(zsh_opt::opt::extendedglob) ? 4u : 0u));
+	}
+	// A literal word the lexer marked with flag_open_bracket or flag_extended:
+	// 0 to keep it as it is, 1 to expand it (extendedglob globs it), -1 for
+	// badpattern's error, reported.
+	[[gnu::noinline, gnu::cold]] int literal_word_globs(const syntax::node& n,
+	                                                    std::string_view text,
+	                                                    uint8_t flags) noexcept;
+	[[gnu::noinline, gnu::cold]] int glob_zsh(std::string_view pattern, std::string_view field,
+	                                          tl::arena_array<std::string_view>& globbed,
+	                                          bool null_glob, bool report_unmatched,
+	                                          uint8_t walk);
 	[[gnu::noinline, gnu::cold]] bool pmatch_dialect(std::string_view pattern,
 	                                                 std::string_view text,
 	                                                 uint8_t dialect) noexcept;

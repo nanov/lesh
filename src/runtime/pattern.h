@@ -86,6 +86,9 @@ struct prepared_pattern {
 // its own would stop globbing it. Whether the assembled word is actually a
 // pattern is is_pattern's question, below.
 [[nodiscard]] bool has_pattern_characters(std::string_view text) noexcept;
+// The same, for the classes in `mask`: 1 is `* ? [`, 2 zsh's `(` and `<`, 4
+// extendedglob's `^ ~ #`.
+[[nodiscard]] bool has_pattern_characters(std::string_view text, uint8_t mask) noexcept;
 
 // True when the whole WORD is a pattern - the gate pathname expansion consults
 // before it touches the filesystem.

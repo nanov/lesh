@@ -2087,6 +2087,112 @@ std::string_view expander::equals_value(std::string_view text) noexcept {
 
 // zsh's `no matches found: PAT` (#338), once per expander: zsh stops at the
 // first, and so does build_argv.
+int expander::literal_word_globs(const syntax::node& n, std::string_view text,
+                                 uint8_t flags) noexcept {
+	if (!_glob_enabled || n.kind != syntax::node_kind::word ||
+	    static_cast<syntax::word_role>(n.aux) != syntax::word_role::ordinary)
+		return 0;
+	if ((flags & syntax::flag_open_bracket) != 0 && text.size() > 1 &&
+	    _options.on(zsh_opt::opt::badpattern) && !_options.on(zsh_opt::opt::shglob)) {
+		report_zsh({}, "bad pattern: %.*s", static_cast<int>(text.size()), text.data());
+		_zsh_error = true;
+		_fatal_error = true;
+		return -1;
+	}
+	return (flags & syntax::flag_extended) != 0 && _options.on(zsh_opt::opt::extendedglob) ? 1
+	                                                                                        : 0;
+}
+
+// One field's walk with zsh's globbing. 1 when it was a pattern, 0 when not
+// (the field pushed as it is), -1 for a bad pattern or qualifier, reported.
+int expander::glob_zsh(std::string_view pattern, std::string_view field,
+                       tl::arena_array<std::string_view>& globbed, bool null_glob,
+                       bool report_unmatched, uint8_t walk) {
+	const bool sh = _options.on(zsh_opt::opt::shglob);
+	const uint8_t dialect = static_cast<uint8_t>(
+		_options.pattern_dialect() | (sh ? 0 : pattern_groups | pattern_numeric));
+	if (!sh)
+		walk |= glob_recursive;
+	glob_qualifiers q;
+	const glob_qualifiers* qualifiers = nullptr;
+	std::string_view walked = pattern;
+	if (!sh) {
+		const size_t open =
+			find_glob_qualifiers(pattern, _options.on(zsh_opt::opt::bareglobqual),
+			                     _options.on(zsh_opt::opt::extendedglob),
+			                     _options.on(zsh_opt::opt::kshglob));
+		if (open != std::string_view::npos) {
+			char bad = 0;
+			if (!parse_glob_qualifiers(pattern.substr(open + 1, pattern.size() - open - 2), q,
+			                           bad)) {
+				report_zsh({}, "unknown file attribute: %c", bad);
+				_zsh_error = true;
+				_fatal_error = true;
+				return -1;
+			}
+			qualifiers = &q;
+			walked = pattern.substr(0, open);
+			if (q.null_glob) {
+				null_glob = true;
+				report_unmatched = false;
+			}
+			if (q.dots)
+				walk |= glob_dots;
+			if (q.numeric)
+				walk |= glob_numeric_sort;
+		}
+	}
+	const size_t mark = globbed.size();
+	if (!expand_pathnames(_blocks, walked, field, globbed, false, walk, dialect, qualifiers)) {
+		if (_options.on(zsh_opt::opt::badpattern) && glob_pattern_bad(walked, dialect)) {
+			report_zsh({}, "bad pattern: %.*s", static_cast<int>(field.size()), field.data());
+			_zsh_error = true;
+			_fatal_error = true;
+			return -1;
+		}
+		globbed.push(field);
+		return 0;
+	}
+	++_patterns;
+	if (globbed.size() == mark) {
+		if (_options.on(zsh_opt::opt::badpattern) && glob_pattern_bad(walked, dialect)) {
+			report_zsh({}, "bad pattern: %.*s", static_cast<int>(field.size()), field.data());
+			_zsh_error = true;
+			_fatal_error = true;
+			return -1;
+		}
+		if (report_unmatched) {
+			report_no_match(field);
+			globbed.push(field);
+		} else if (!null_glob) {
+			globbed.push(field);
+		}
+		return 1;
+	}
+	++_patterns_matched;
+	if (!q.modifiers.empty()) {
+		tl::arena_array<std::string_view> values{_pool, globbed.size() - mark};
+		for (size_t i = mark; i < globbed.size(); ++i)
+			values.push(globbed[i]);
+		if (apply_modifiers(q.modifiers, values) != expansion_status::ok)
+			return -1;
+		// A modifier can shorten a path in place, and a field is read up to its
+		// NUL: each is copied, terminated.
+		globbed.truncate(mark);
+		for (const std::string_view v : values) {
+			char* copy = _blocks.take(v.size() + 1, 1);
+			if (!v.empty())
+				std::memcpy(copy, v.data(), v.size());
+			copy[v.size()] = '\0';
+			globbed.push({copy, v.size()});
+		}
+		// zsh sorts what the modifiers made, unless an order was asked for.
+		if (q.sort_count == 0 && !q.subscript)
+			std::sort(globbed.begin() + static_cast<ptrdiff_t>(mark), globbed.end());
+	}
+	return 1;
+}
+
 void expander::report_no_match(std::string_view pattern) noexcept {
 	if (!_unmatched_glob) {
 		if (_options.on(zsh_opt::opt::zshdiagnostics))
@@ -5505,7 +5611,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				// expression can open in one and close in another - `[a$x` with x=`]`
 				// globs - so the segment test stays generous on purpose and
 				// expand_pathnames decides on the assembled word (#204).
-				if (ctx.split && has_pattern_characters(body))
+				if (ctx.split && has_pattern_characters(body, glob_characters()))
 					_field_globbable = true;
 				// Backslash removal is part of quote removal, and which bytes a
 				// backslash escapes depends on the context - see
@@ -6610,9 +6716,24 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 	//
 	// A `{` takes a literal word off it (#283): `{a,b}` holds no byte the rest
 	// of expansion cares about, and is still two words.
-	if ((tok.flags & (syntax::flag_literal | syntax::flag_brace)) == syntax::flag_literal) {
+	//
+	// A literal word with an unclosed `[` or a `#` or `^` leaves it in one test,
+	// and zsh's options decide below whether it is literal after all.
+	constexpr uint8_t kLiteralTest = syntax::flag_literal | syntax::flag_brace |
+	                                 syntax::flag_open_bracket | syntax::flag_extended;
+	if ((tok.flags & kLiteralTest) == syntax::flag_literal) {
 		out.push(_terminate_fields ? own_field(text) : text);
 		return expansion_status::ok;
+	}
+	if ((tok.flags & (syntax::flag_literal | syntax::flag_brace)) == syntax::flag_literal)
+		[[unlikely]] {
+		const int globbed = literal_word_globs(n, text, tok.flags);
+		if (globbed < 0)
+			return expansion_status::expansion_error;
+		if (globbed == 0) {
+			out.push(_terminate_fields ? own_field(text) : text);
+			return expansion_status::ok;
+		}
 	}
 
 	// The role the parser recorded, because only the parser can see it: `*)` and
@@ -6822,6 +6943,17 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 			const std::string_view pattern =
 				own_patterns ? out[i] : pattern_fields[i - before_fields];
 			const size_t mark = globbed.size();
+			// zsh's patterns past POSIX's: groups, `<N-M>`, `**/`, qualifiers and
+			// extendedglob - out of line, so the walk below is the plain one.
+			if ((_options.bits & zsh_opt::kZshGlobOptions) != zsh_opt::kZshGlobOff) [[unlikely]] {
+				const int r = glob_zsh(pattern, out[i], globbed, null_glob, report_unmatched,
+				                       glob_walk);
+				if (r < 0)
+					return expansion_status::expansion_error;
+				if (r > 0)
+					any = true;
+				continue;
+			}
 			if (expand_pathnames(_blocks, pattern, out[i], globbed,
 			                     !(null_glob || report_unmatched), glob_walk)) {
 				any = true;
