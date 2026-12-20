@@ -7,6 +7,8 @@
 #include "ui/reactors.h"
 #include "leshper/event.h"
 #include "leshper/keymap.h"
+#include "leshper/layout.h"
+#include "leshper/panel.h"
 #include "leshper/host.h"
 #include "leshper/registry.h"
 #include "leshnici/leshnici.h"
@@ -1560,6 +1562,91 @@ TEST_F(AllocationTest, PaintingAnOverlayAddsNothingToWhatALayoutAlreadyCosts) {
 		<< "a zero here would mean the hook, not the layout, is broken";
 	EXPECT_EQ(cost(plain), 0u) << "a warm layout into a reused one reached the heap";
 	EXPECT_EQ(cost(boxed), 0u) << "painting the overlay reached the heap";
+}
+
+// ADR-0023 section 8, #381: a warm repaint with panels open allocates nothing,
+// for each placement alone and with three open at once (a band below, one
+// above, a float). Each panel renders into its own reused surface in the
+// layout and is composited cell for cell, so a count here would mean a panel
+// grew a container per paint.
+TEST_F(AllocationTest, AWarmRepaintWithPanelsOpenAllocatesNothing) {
+	leshper::cluster_pool pool;
+	const auto definition = [](leshper::panel_placement placement) {
+		leshper::panel_definition def;
+		def.config.placement = placement;
+		def.config.row = 1;
+		def.config.chrome.set = leshper::panel_chrome_override::border;
+		def.config.chrome.values.border = leshper::border_style::rounded;
+		def.slots[0] = leshper::panel_slot_spec{leshper::panel_slot_kind::literal,
+		                                        lesh::tl::small_string{"title"}};
+		def.slots[5] = leshper::panel_slot_spec{leshper::panel_slot_kind::position, {}};
+		leshper::panel_view_def view;
+		const std::uint16_t box = view.tree.add(leshper::panel_node{});
+		leshper::panel_node list;
+		list.kind = leshper::panel_component::list;
+		list.numbers = true;
+		const std::uint16_t node = view.tree.add(list, box);
+		leshper::panel_column right;
+		right.width.fixed = leshper::panel_extent{4, 0};
+		right.align = leshper::panel_align::right;
+		view.tree.add_column(node, right);
+		view.tree.add_column(node, leshper::panel_column{});
+		def.views.push_back(std::move(view));
+		return def;
+	};
+	const leshper::panel_definition below = definition(leshper::panel_placement::below);
+	const leshper::panel_definition above = definition(leshper::panel_placement::above);
+	const leshper::panel_definition floating = definition(leshper::panel_placement::floating);
+	leshper::panel_window window;
+	window.begin();
+	for (const char* one : {"git status", "git commit -m wip", "make test"}) {
+		window.add_row();
+		window.add_cell("12ms");
+		window.add_cell(one);
+		window.add_span(0, 3);
+	}
+	window.total = 3;
+	leshper::panel_slot_state slot;
+	slot.selected = 1;
+
+	leshper::layout_input plain;
+	plain.columns = 40;
+	plain.rows = 24;
+	plain.prompt = "$ ";
+	plain.buffer = "git";
+	plain.cursor = leshper::position::from_byte_offset(3);
+	const auto with = [&](std::initializer_list<const leshper::panel_definition*> defs) {
+		leshper::layout_input in = plain;
+		for (const leshper::panel_definition* def : defs) {
+			const bool first = in.panel_count == 0;
+			in.panels[in.panel_count++] =
+				leshper::layout_input::panel_input{def, &slot, &window, first};
+		}
+		return in;
+	};
+	const leshper::layout_input shapes[] = {with({&below}), with({&above}), with({&floating}),
+	                                        with({&below, &above, &floating})};
+
+	leshper::layout reused;
+	for (int i = 0; i < 4; ++i)
+		for (const leshper::layout_input& in : shapes) {
+			lay_out(pool, plain, reused);
+			lay_out(pool, in, reused);
+		}
+	for (const leshper::layout_input& in : shapes)
+		ASSERT_GT(lay_out(pool, in).screen.rows(), 1u) << "no panel was drawn; nothing is measured";
+
+	int shape = 0;
+	for (const leshper::layout_input& in : shapes) {
+		const size_t counted = mallocs_during([&] {
+			for (int i = 0; i < 20; ++i) {
+				lay_out(pool, in, reused);
+				lay_out(pool, plain, reused);
+			}
+		});
+		EXPECT_EQ(counted, 0u) << "shape " << shape << ": a warm repaint with panels reached the heap";
+		++shape;
+	}
 }
 
 // §6.10's steady-state cost for the prompt composer (#157), as the number it is

@@ -1048,6 +1048,8 @@ editing_context::editing_context() {
 	// Registered with a null context because they have none to need: everything
 	// the pager remembers is editor state, which the handle reaches.
 	register_pager_actions(_actions);
+	// The panel actions (ADR-0023), the same rule.
+	register_panel_actions(_actions);
 	_keymaps.install_defaults();
 }
 

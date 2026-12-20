@@ -614,6 +614,151 @@ std::uint16_t first_visible_row(const geometry& content, std::uint16_t rows) {
 	return static_cast<std::uint16_t>(std::clamp(centred, 0, furthest));
 }
 
+// The overlay's box (#270), painted OVER whatever the walk composed there - or
+// onto the grown blank rows, which `resize` left hard, so the blitter
+// positions to them rather than wrapping into them. Painted AFTER the walk
+// and the pager copy so nothing repaints over it, and BEFORE the cursor
+// placement below so it provably cannot move the cursor: nothing past this
+// block reads the overlay. It never paints above the surface's origin -
+// `widget.row` is a screen coordinate and the placement rule never goes
+// above screen row zero.
+//
+// THE BORDER IS DIM, AND DERIVED RATHER THAN CHOSEN BY THE PRODUCER: the
+// frame is furniture - it exists to separate the text from the line under
+// it, not to be read - so it wears the text's own colours with the `dim`
+// attribute added, #97's floor set where every terminal degrades it to
+// something quieter than the text. Deriving it from the one pen the
+// producer already hands over means any producer's palette gets a matching
+// subdued frame for free, and `overlay_input` needs no second pen field
+// and no second decision. Reverse video was rejected for the border AND
+// for the text: the pager's selection bar wears reverse, and a box that
+// wore it too would read as something selected, which an unsolicited
+// annotation is not - the border now does the delimiting that reverse did
+// when the overlay was one bare row.
+//
+// EACH GLYPH IS ITS OWN `write`, and that is not a loop that allocates:
+// the box characters intern into `pool` once ever (the pool grows to the
+// set of distinct clusters that have ever been on screen and dedupes), so
+// a repaint with the box on it is lookups, exactly like a repaint of the
+// prompt. Writes past the right edge are skipped by the guard below -
+// clipping a clamped-to-zero box that is still too wide - which is
+// `write`'s own clip contract applied a column early.
+void paint_overlay(surface& screen, cluster_pool& pool, const layout_input& in,
+                   const overlay_shape& box, const overlay_placement& widget) {
+	const std::uint16_t height = box.box_rows();
+	LESH_ASSERT(static_cast<std::uint16_t>(widget.row + height) <= screen.rows());
+	// The text's pen is the producer's id resolved over the pen the input
+	// carries, the way a span's id is resolved over the text pen.
+	const style text_pen = in.theme == nullptr
+	                           ? in.overlay.pen
+	                           : in.theme->over(in.overlay.style_id, in.overlay.pen);
+	style frame_pen = text_pen;
+	frame_pen.attrs |= attribute::dim;
+	const std::uint16_t left = widget.column;
+	const std::uint16_t right =
+		static_cast<std::uint16_t>(left + 1 + box.text_width + 2);
+	const auto put = [&](std::uint16_t row, std::uint16_t column,
+	                     std::string_view glyph, const style& pen) {
+		if (column >= screen.columns())
+			return column;
+		return screen.write(pool, row, column, glyph, pen, in.width);
+	};
+	// Repeats `glyph` from `column` up to (not including) `until`. Until the
+	// glyph stops advancing, too: under a width policy that makes `─` two
+	// columns the last one may not fit before the edge, and `write` then
+	// answers the column it was given.
+	const auto fill = [&](std::uint16_t row, std::uint16_t column, std::uint16_t until,
+	                      std::string_view glyph, const style& pen) {
+		while (column < until && column < screen.columns()) {
+			const std::uint16_t next = put(row, column, glyph, pen);
+			if (next == column)
+				break;
+			column = next;
+		}
+		return column;
+	};
+	const auto rule = [&](std::uint16_t row, std::string_view head,
+	                      std::string_view tail) {
+		const std::uint16_t column = put(row, left, head, frame_pen);
+		fill(row, column, right, "─", frame_pen);
+		put(row, right, tail, frame_pen);
+	};
+
+	// A ROW TOO WIDE IS CUT AND SAYS SO: the clusters that fit before an
+	// ellipsis, then the ellipsis, so the right border stays on screen and
+	// the reader can see the row did not end there. A text area narrower
+	// than the ellipsis itself keeps what fits and nothing else.
+	constexpr std::string_view ellipsis = "…";
+	const int ellipsis_width = grapheme::display_width(ellipsis, in.width);
+
+	rule(widget.row, "╭", "╮");
+	overlay_rows rows{in.overlay.text};
+	std::uint16_t row = static_cast<std::uint16_t>(widget.row + 1);
+	for (std::string_view text; rows.next(text); ++row) {
+		std::uint16_t column = put(row, left, "│", frame_pen);
+		column = put(row, column, " ", text_pen);
+		if (grapheme::display_width(text, in.width) > box.text_width) {
+			const bool marked = box.text_width >= ellipsis_width;
+			const int keep = marked ? box.text_width - ellipsis_width : box.text_width;
+			text = text.substr(0, fitting_prefix(text, keep, in.width));
+			if (column < screen.columns())
+				column = screen.write(pool, row, column, text, text_pen, in.width);
+			if (marked)
+				column = put(row, column, ellipsis, text_pen);
+		} else if (column < screen.columns()) {
+			column = screen.write(pool, row, column, text, text_pen, in.width);
+		}
+		// The padding: a short row is filled out to the box's width in the
+		// text's own pen, so a themed background is one solid block.
+		fill(row, column, right, " ", text_pen);
+		put(row, right, "│", frame_pen);
+	}
+	rule(static_cast<std::uint16_t>(widget.row + height - 1), "╰", "╯");
+
+	// A wide cluster half-covered at either edge would leave a row
+	// malformed: a base whose continuation column now holds box text, or a
+	// continuation whose base the box overwrote. Blank the orphan on every
+	// row the box touches, keeping its pen, so each one is still a
+	// well-formed grid for the differ and the blitter.
+	const std::uint16_t past = static_cast<std::uint16_t>(right + 1);
+	for (std::uint16_t touched = widget.row;
+	     touched < static_cast<std::uint16_t>(widget.row + height); ++touched) {
+		if (left > 0) {
+			cell& before = screen.at(touched, static_cast<std::uint16_t>(left - 1));
+			if (before.width > 1) {
+				before.glyph = grapheme_ref::blank();
+				before.width = 1;
+			}
+		}
+		if (past < screen.columns()) {
+			cell& after = screen.at(touched, past);
+			if (after.glyph.is_continuation()) {
+				after.glyph = grapheme_ref::blank();
+				after.width = 1;
+			}
+		}
+	}
+}
+
+// A panel's paint context from its layout input.
+panel_paint paint_of(const layout_input& in, const layout_input::panel_input& one) {
+	panel_paint paint;
+	paint.definition = one.definition;
+	paint.slot = one.slot;
+	paint.window = one.window;
+	paint.pens = in.panel_pen;
+	paint.chrome = in.chrome;
+	paint.theme = in.theme;
+	paint.ascii = in.ascii;
+	paint.focused = one.focused;
+	paint.width = in.width;
+	return paint;
+}
+
+bool is_band(const panel_definition& def) noexcept {
+	return def.config.placement != panel_placement::floating;
+}
+
 } // namespace
 
 layout lay_out(cluster_pool& pool, const layout_input& in) {
@@ -625,17 +770,26 @@ layout lay_out(cluster_pool& pool, const layout_input& in) {
 void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	// BACK TO A FRESH LAYOUT'S VALUE FIRST, keeping only capacity (#293). Every
 	// field is reset here, before anything reads it, so nothing the caller's
-	// object held can reach the picture: both surfaces shrink to nothing (their
-	// vectors keep their storage) and their cursors go back to a new surface's.
+	// object held can reach the picture: every surface shrinks to nothing (its
+	// vectors keep their storage) and its cursor goes back to a new surface's.
+	// Only the panel slots the last picture used are touched - the slots past
+	// `panel_count` are empty by construction - so a picture with no panels
+	// pays one loop that does not run.
 	made.content_rows = 0;
 	made.first_visible_row = 0;
 	made.cursor_row = 0;
 	made.cursor_column = 0;
 	made.pager_rows = 0;
+	made.above_rows = 0;
 	made.screen.resize(0, 0);
 	made.screen.cursor() = cursor_placement{};
-	made.page.resize(0, 0);
-	made.page.cursor() = cursor_placement{};
+	for (std::uint8_t i = 0; i < made.panel_count; ++i) {
+		made.panels[i].resize(0, 0);
+		made.panels[i].cursor() = cursor_placement{};
+		made.panel_rects[i] = rect{};
+	}
+	made.panel_count = 0;
+	made.page_shown = false;
 
 	// A size nobody has reported is not a size. An empty layout diffs to
 	// nothing and paints nothing, which is the honest answer before the loop's
@@ -643,27 +797,80 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	if (in.columns == 0 || in.rows == 0)
 		return;
 
-	// THE PAGER FIRST, and that ordering is the decision (#138, layout.h note 6).
-	// Its rows come off the terminal's height BEFORE the edit view is windowed,
-	// so a long list narrows the window the buffer scrolls in rather than
-	// pushing the edit line off the screen. It renders into a surface of its own
-	// (A-6); this file only copies it.
-	surface& page = made.page;
-	if (in.picker != nullptr && in.picker->active) {
-		// The picker's own budget is the pager's: half the screen, never the
-		// last row, so the edit line - which is the query - stays on screen.
-		render_picker(page, pool, *in.picker, in.columns, pager_row_budget(in.rows),
-		              in.picker_pen, in.width);
-	} else if (in.pager != nullptr && in.pager->showing()) {
-		const pager_grid grid =
-			measure_pager(*in.pager, in.columns, pager_row_budget(in.rows), in.width);
-		if (!grid.empty())
-			render_pager(page, pool, *in.pager, grid, in.pager_pen, in.file_colors,
-			             in.width);
+	// THE BANDS FIRST, and that ordering is the decision (#138, layout.h note 6;
+	// ADR-0023 section 3). Their rows come off the terminal's height BEFORE the
+	// edit view is windowed, so a long list narrows the window the buffer
+	// scrolls in rather than pushing the edit line off the screen. Each renders
+	// into a surface of its own (A-6); this file only composites.
+	//
+	// THE PAGER AND THE PICKER ARE THE FIRST BAND (step 2): below, at most
+	// `pager_row_budget` rows (half the screen, never the last row - the
+	// completion panel's `max_height = 0.5`), nearest the edit line.
+	std::uint16_t below = 0;
+	std::uint16_t above = 0;
+	{
+		surface& page = made.panels[0];
+		if (in.picker != nullptr && in.picker->active) {
+			render_picker(page, pool, *in.picker, in.columns, pager_row_budget(in.rows),
+			              in.picker_pen, in.width);
+		} else if (in.pager != nullptr && in.pager->showing()) {
+			const pager_grid grid =
+				measure_pager(*in.pager, in.columns, pager_row_budget(in.rows), in.width);
+			if (!grid.empty())
+				render_pager(page, pool, *in.pager, grid, in.pager_pen, in.file_colors,
+				             in.width);
+		}
+		if (page.rows() != 0) {
+			made.panel_count = 1;
+			made.page_shown = true;
+			below = page.rows();
+		} else {
+			page.resize(0, 0);
+			page.cursor() = cursor_placement{};
+		}
 	}
-	const std::uint16_t pager_rows = page.rows();
-	// `pager_row_budget` never takes the last row, so this is at least one.
-	const std::uint16_t edit_rows = static_cast<std::uint16_t>(in.rows - pager_rows);
+
+	// THE PANELS' BANDS, in open order with the focused one nearest the line.
+	// Each takes `band_rows` of what is left, never the edit line's last row.
+	// Floats are placed after the walk: they need an anchor's cell.
+	std::array<std::uint8_t, panel_set::most> band_of{};   // made slot -> input index
+	std::array<std::uint8_t, panel_set::most> floats{};
+	std::uint8_t float_count = 0;
+	std::uint8_t band_first = made.panel_count;
+	if (in.panel_count != 0) {
+		for (int pass = 0; pass < 2; ++pass) {
+			for (std::uint8_t i = 0; i < in.panel_count; ++i) {
+				const layout_input::panel_input& one = in.panels[i];
+				if (one.definition == nullptr || !is_band(*one.definition)
+				    || one.focused != (pass == 0))
+					continue;
+				if (made.panel_count >= made.panels.size())
+					break;
+				const int left = static_cast<int>(in.rows) - 1 - below - above;
+				if (left <= 0)
+					break;
+				const panel_paint paint = paint_of(in, one);
+				const panel_size natural = measure_panel(paint, in.columns);
+				const std::uint16_t height = band_rows(one.definition->config, in.rows,
+				                                       static_cast<std::uint16_t>(left), natural.rows);
+				if (height == 0)
+					continue;
+				const std::uint8_t slot = made.panel_count++;
+				band_of[slot] = i;
+				render_panel(made.panels[slot], pool, paint, height, in.columns);
+				if (one.definition->config.placement == panel_placement::above)
+					above = static_cast<std::uint16_t>(above + height);
+				else
+					below = static_cast<std::uint16_t>(below + height);
+			}
+		}
+		for (std::uint8_t i = 0; i < in.panel_count; ++i)
+			if (in.panels[i].definition != nullptr && !is_band(*in.panels[i].definition))
+				floats[float_count++] = i;
+	}
+	const std::uint8_t band_end = made.panel_count;
+	// The bands never take the last row, so this is at least one.
+	const std::uint16_t edit_rows = static_cast<std::uint16_t>(in.rows - below - above);
 	LESH_ASSERT(edit_rows >= 1);
 
 	const geometry content =
@@ -676,6 +883,7 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	made.first_visible_row = first_visible_row(content, edit_rows);
 
 	const std::uint16_t shown = std::min(content.content_rows, edit_rows);
+	const std::uint16_t top = made.first_visible_row;
 
 	// THE OVERLAY (#232), decided HERE because a below-placement may GROW the
 	// surface by up to the whole box (rows + 2) and `resize` clears - the height
@@ -694,26 +902,78 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	// the overlay is unsolicited annotation. Drawing both would either paint
 	// over the menu mid-navigation or push it down a row, a reflow the overlay
 	// is forbidden to cause. An overlay is an enhancement, never an
-	// obligation, so it is the one suppressed.
+	// obligation, so it is the one suppressed. A below band of any panel
+	// suppresses it for the same reason.
 	overlay_placement widget;
 	overlay_shape box;
-	if (!in.overlay.text.empty() && pager_rows == 0)
+	if (!in.overlay.text.empty() && below == 0)
 		box = measure_overlay(in.overlay.text, in.columns, in.width);
 	if (box.rows > 0) {
 		layout_input probe = in;
 		probe.cursor = position::from_byte_offset(in.overlay.anchor);
-		const geometry anchor =
+		geometry anchor =
 			walker{probe, [](std::uint16_t, std::uint16_t, std::string_view, const style&) {},
 			       [](std::uint16_t, bool) {}}.run();
-		widget = place_overlay(in, box, anchor, made.first_visible_row, shown, in.rows);
+		// An anchor the window scrolled away stays away; one on screen moves
+		// down under the above bands with the rest of the edit view.
+		if (anchor.cursor_row >= top) {
+			anchor.cursor_row = static_cast<std::uint16_t>(anchor.cursor_row + above);
+			widget = place_overlay(in, box, anchor, top, static_cast<std::uint16_t>(above + shown),
+			                       in.rows);
+		}
 	}
 
-	made.screen.resize(in.columns, static_cast<std::uint16_t>(shown + pager_rows
-	                                                          + widget.grow));
-	made.pager_rows = pager_rows;
+	// THE FLOATS (ADR-0023 section 3): placed against the frame the bands and
+	// the edit view make, at an anchor the walk answers, and allowed to grow
+	// the frame downward exactly as the overlay is.
+	const std::uint16_t frame_rows = static_cast<std::uint16_t>(above + shown + below);
+	std::uint16_t float_grow = 0;
+	std::array<std::uint8_t, panel_set::most> float_slot{};
+	std::array<bool, panel_set::most> float_placed{};
+	for (std::uint8_t f = 0; f < float_count; ++f) {
+		if (made.panel_count >= made.panels.size())
+			break;
+		const layout_input::panel_input& one = in.panels[floats[f]];
+		const panel_config& config = one.definition->config;
+		std::uint16_t anchor_row = static_cast<std::uint16_t>(made.cursor_row - top + above);
+		std::uint16_t anchor_column = made.cursor_column;
+		if (config.relative == panel_relative::word_start && one.slot != nullptr) {
+			layout_input probe = in;
+			probe.cursor = one.slot->replace_from;
+			const geometry at =
+				walker{probe, [](std::uint16_t, std::uint16_t, std::string_view, const style&) {},
+				       [](std::uint16_t, bool) {}}.run();
+			if (at.cursor_row < top || at.cursor_row - top >= shown)
+				continue;
+			anchor_row = static_cast<std::uint16_t>(at.cursor_row - top + above);
+			anchor_column = at.cursor_column;
+		} else if (config.relative == panel_relative::line) {
+			anchor_column = 0;
+		} else if (config.relative == panel_relative::prompt) {
+			anchor_row = above;
+			anchor_column = 0;
+		}
+		const panel_paint paint = paint_of(in, one);
+		const panel_size natural = measure_panel(paint, in.columns);
+		const float_placement placed = place_float(config, natural.rows, natural.columns,
+		                                           anchor_row, anchor_column, frame_rows, in.rows,
+		                                           in.columns);
+		if (!placed.shown)
+			continue;
+		const std::uint8_t slot = made.panel_count++;
+		float_slot[f] = slot;
+		float_placed[f] = true;
+		made.panel_rects[slot] = placed.at;
+		render_panel(made.panels[slot], pool, paint, placed.at.rows, placed.at.columns);
+		float_grow = std::max(float_grow, placed.grow);
+	}
+
+	made.screen.resize(in.columns,
+	                   static_cast<std::uint16_t>(frame_rows + std::max(widget.grow, float_grow)));
+	made.pager_rows = below;
+	made.above_rows = above;
 
 	surface& screen = made.screen;
-	const std::uint16_t top = made.first_visible_row;
 	// The first free column on the buffer's first row, for the right prompt.
 	std::uint16_t input_row_used = 0;
 	const bool want_right = !in.right_prompt.empty();
@@ -729,7 +989,8 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 		       const std::uint16_t on_screen = static_cast<std::uint16_t>(row - top);
 		       if (on_screen >= shown)
 			       return;
-		       screen.write(pool, on_screen, column, text, pen, in.width);
+		       screen.write(pool, static_cast<std::uint16_t>(on_screen + above), column, text, pen,
+		                    in.width);
 	       },
 	       [&](std::uint16_t row, bool hard) {
 		       // #189, and row zero is deliberately not settable: the frame's
@@ -741,7 +1002,7 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 		       const std::uint16_t on_screen = static_cast<std::uint16_t>(row - top);
 		       if (on_screen >= shown)
 			       return;
-		       screen.set_row_starts_hard_line(on_screen, hard);
+		       screen.set_row_starts_hard_line(static_cast<std::uint16_t>(on_screen + above), hard);
 	       }}.run();
 
 	// THE RIGHT PROMPT (#370), zsh's placement: its last column one short of the
@@ -755,18 +1016,64 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 		const int width = grapheme::display_width(in.right_prompt, in.width);
 		const int start = static_cast<int>(in.columns) - 1 - width;
 		if (width > 0 && start > static_cast<int>(input_row_used))
-			paint_right_prompt(screen, pool, in, static_cast<std::uint16_t>(content.input_row - top),
+			paint_right_prompt(screen, pool, in,
+			                   static_cast<std::uint16_t>(content.input_row - top + above),
 			                   static_cast<std::uint16_t>(start));
 	}
 
-	// The pager's cells, copied in under the edit line. Cell for cell rather
-	// than through `write`, because the pager already decided what every one of
-	// them is - re-deriving them here would be a second layout engine, and the
-	// two would disagree the first time a candidate was two columns wide.
-	for (std::uint16_t row = 0; row < pager_rows; ++row) {
-		for (std::uint16_t column = 0; column < page.columns(); ++column)
-			screen.at(static_cast<std::uint16_t>(shown + row), column) = page.at(row, column);
+	// THE BANDS' CELLS, composited cell for cell rather than through `write`,
+	// because each band already decided what every one of them is - re-deriving
+	// them here would be a second layout engine, and the two would disagree the
+	// first time a candidate was two columns wide. Each under the clip of its
+	// own band, which by construction excludes the edit rows. Below bands stack
+	// down from the edit view, above bands up from it.
+	clip_stack clips{rect{0, 0, screen.rows(), screen.columns()}};
+	std::uint16_t below_at = static_cast<std::uint16_t>(above + shown);
+	std::uint16_t above_at = above;
+	for (std::uint8_t slot = 0; slot < band_end; ++slot) {
+		const surface& band = made.panels[slot];
+		const bool up = slot >= band_first
+		                && in.panels[band_of[slot]].definition->config.placement
+		                       == panel_placement::above;
+		rect at{0, 0, band.rows(), in.columns};
+		if (up) {
+			above_at = static_cast<std::uint16_t>(above_at - band.rows());
+			at.row = above_at;
+		} else {
+			at.row = below_at;
+			below_at = static_cast<std::uint16_t>(below_at + band.rows());
+		}
+		made.panel_rects[slot] = at;
+		if (clips.push(at)) {
+			composite(screen, band, at, clips.top(), false);
+			clips.pop();
+		}
 	}
+
+	// THE FLOATS, after the bands, in ascending `zindex` with ties in open
+	// order (Neovim's rule), clipped to the frame only: a float is the one
+	// kind that may cover edit cells. The overlay (#270) sits at its zindex,
+	// 50, among them.
+	std::array<std::uint8_t, panel_set::most> order{};
+	std::uint8_t ordered = 0;
+	for (std::uint8_t f = 0; f < float_count; ++f) {
+		if (!float_placed[f])
+			continue;
+		std::uint8_t at = ordered++;
+		const std::int16_t z = in.panels[floats[f]].definition->config.zindex;
+		while (at > 0 && in.panels[floats[order[at - 1]]].definition->config.zindex > z) {
+			order[at] = order[at - 1];
+			--at;
+		}
+		order[at] = f;
+	}
+	const auto paint_float = [&](std::uint8_t f) {
+		const std::uint8_t slot = float_slot[f];
+		composite(screen, made.panels[slot], made.panel_rects[slot], clips.top(), true);
+	};
+	std::uint8_t next = 0;
+	for (; next < ordered && in.panels[floats[order[next]]].definition->config.zindex < 50; ++next)
+		paint_float(order[next]);
 
 	// The overlay's box, painted OVER whatever the walk composed there - or
 	// onto the grown blank rows, which `resize` left hard, so the blitter
@@ -776,127 +1083,16 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	// block reads the overlay. It never paints above the surface's origin -
 	// `widget.row` is a screen coordinate and the placement rule never goes
 	// above screen row zero.
-	//
-	// THE BORDER IS DIM, AND DERIVED RATHER THAN CHOSEN BY THE PRODUCER: the
-	// frame is furniture - it exists to separate the text from the line under
-	// it, not to be read - so it wears the text's own colours with the `dim`
-	// attribute added, #97's floor set where every terminal degrades it to
-	// something quieter than the text. Deriving it from the one pen the
-	// producer already hands over means any producer's palette gets a matching
-	// subdued frame for free, and `overlay_input` needs no second pen field
-	// and no second decision. Reverse video was rejected for the border AND
-	// for the text: the pager's selection bar wears reverse, and a box that
-	// wore it too would read as something selected, which an unsolicited
-	// annotation is not - the border now does the delimiting that reverse did
-	// when the overlay was one bare row.
-	//
-	// EACH GLYPH IS ITS OWN `write`, and that is not a loop that allocates:
-	// the box characters intern into `pool` once ever (the pool grows to the
-	// set of distinct clusters that have ever been on screen and dedupes), so
-	// a repaint with the box on it is lookups, exactly like a repaint of the
-	// prompt. Writes past the right edge are skipped by the guard below -
-	// clipping a clamped-to-zero box that is still too wide - which is
-	// `write`'s own clip contract applied a column early.
-	if (widget.shown) {
-		const std::uint16_t height = box.box_rows();
-		LESH_ASSERT(static_cast<std::uint16_t>(widget.row + height) <= screen.rows());
-		// The text's pen is the producer's id resolved over the pen the input
-		// carries, the way a span's id is resolved over the text pen.
-		const style text_pen = in.theme == nullptr
-		                           ? in.overlay.pen
-		                           : in.theme->over(in.overlay.style_id, in.overlay.pen);
-		style frame_pen = text_pen;
-		frame_pen.attrs |= attribute::dim;
-		const std::uint16_t left = widget.column;
-		const std::uint16_t right =
-			static_cast<std::uint16_t>(left + 1 + box.text_width + 2);
-		const auto put = [&](std::uint16_t row, std::uint16_t column,
-		                     std::string_view glyph, const style& pen) {
-			if (column >= screen.columns())
-				return column;
-			return screen.write(pool, row, column, glyph, pen, in.width);
-		};
-		// Repeats `glyph` from `column` up to (not including) `until`. Until the
-		// glyph stops advancing, too: under a width policy that makes `─` two
-		// columns the last one may not fit before the edge, and `write` then
-		// answers the column it was given.
-		const auto fill = [&](std::uint16_t row, std::uint16_t column, std::uint16_t until,
-		                      std::string_view glyph, const style& pen) {
-			while (column < until && column < screen.columns()) {
-				const std::uint16_t next = put(row, column, glyph, pen);
-				if (next == column)
-					break;
-				column = next;
-			}
-			return column;
-		};
-		const auto rule = [&](std::uint16_t row, std::string_view head,
-		                      std::string_view tail) {
-			const std::uint16_t column = put(row, left, head, frame_pen);
-			fill(row, column, right, "─", frame_pen);
-			put(row, right, tail, frame_pen);
-		};
+	if (widget.shown)
+		paint_overlay(screen, pool, in, box, widget);
 
-		// A ROW TOO WIDE IS CUT AND SAYS SO: the clusters that fit before an
-		// ellipsis, then the ellipsis, so the right border stays on screen and
-		// the reader can see the row did not end there. A text area narrower
-		// than the ellipsis itself keeps what fits and nothing else.
-		constexpr std::string_view ellipsis = "…";
-		const int ellipsis_width = grapheme::display_width(ellipsis, in.width);
-
-		rule(widget.row, "╭", "╮");
-		overlay_rows rows{in.overlay.text};
-		std::uint16_t row = static_cast<std::uint16_t>(widget.row + 1);
-		for (std::string_view text; rows.next(text); ++row) {
-			std::uint16_t column = put(row, left, "│", frame_pen);
-			column = put(row, column, " ", text_pen);
-			if (grapheme::display_width(text, in.width) > box.text_width) {
-				const bool marked = box.text_width >= ellipsis_width;
-				const int keep = marked ? box.text_width - ellipsis_width : box.text_width;
-				text = text.substr(0, fitting_prefix(text, keep, in.width));
-				if (column < screen.columns())
-					column = screen.write(pool, row, column, text, text_pen, in.width);
-				if (marked)
-					column = put(row, column, ellipsis, text_pen);
-			} else if (column < screen.columns()) {
-				column = screen.write(pool, row, column, text, text_pen, in.width);
-			}
-			// The padding: a short row is filled out to the box's width in the
-			// text's own pen, so a themed background is one solid block.
-			fill(row, column, right, " ", text_pen);
-			put(row, right, "│", frame_pen);
-		}
-		rule(static_cast<std::uint16_t>(widget.row + height - 1), "╰", "╯");
-
-		// A wide cluster half-covered at either edge would leave a row
-		// malformed: a base whose continuation column now holds box text, or a
-		// continuation whose base the box overwrote. Blank the orphan on every
-		// row the box touches, keeping its pen, so each one is still a
-		// well-formed grid for the differ and the blitter.
-		const std::uint16_t past = static_cast<std::uint16_t>(right + 1);
-		for (std::uint16_t touched = widget.row;
-		     touched < static_cast<std::uint16_t>(widget.row + height); ++touched) {
-			if (left > 0) {
-				cell& before = screen.at(touched, static_cast<std::uint16_t>(left - 1));
-				if (before.width > 1) {
-					before.glyph = grapheme_ref::blank();
-					before.width = 1;
-				}
-			}
-			if (past < screen.columns()) {
-				cell& after = screen.at(touched, past);
-				if (after.glyph.is_continuation()) {
-					after.glyph = grapheme_ref::blank();
-					after.width = 1;
-				}
-			}
-		}
-	}
+	for (; next < ordered; ++next)
+		paint_float(order[next]);
 
 	// The window is derived FROM the cursor, so it contains it by construction.
 	LESH_ASSERT(made.cursor_row >= top
 	            && static_cast<std::uint16_t>(made.cursor_row - top) < shown);
-	screen.cursor().row = static_cast<std::uint16_t>(made.cursor_row - top);
+	screen.cursor().row = static_cast<std::uint16_t>(made.cursor_row - top + above);
 	screen.cursor().column = made.cursor_column;
 	screen.cursor().visible = true;
 }

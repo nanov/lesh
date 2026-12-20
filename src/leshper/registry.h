@@ -33,6 +33,7 @@
 #include "leshper/effect.h"
 #include "leshper/event.h"
 #include "leshper/host.h"
+#include "leshper/panel.h"
 #include "leshper/state.h"
 #include "leshper/theme.h"
 #include "leshtl/ordered_name_table.h"
@@ -299,6 +300,11 @@ struct lesh_registry {
 	// ask the host. Starts as zsh's default.
 	std::array<std::uint64_t, 4> word_chars =
 		lesh::leshper::word_chars_table(lesh::leshper::kDefaultWordChars);
+
+	// THE PANEL DEFINITIONS (ADR-0023, #381): config time, beside the keymaps,
+	// environment and not state. `lesh_panel_define` writes them; a paint
+	// borrows them by pointer.
+	lesh::leshper::panel_registry panels;
 
 	// THE COMPLETION SETTINGS (#371), written by `lesh_complete_setting_set`
 	// (`lesh.complete{}`) and read by a field load: the completer through its
@@ -725,6 +731,12 @@ std::size_t register_builtin_actions(registry& reg);
 // leshper - exactly builtin_actions.cpp's shape, declared here for the same
 // reason `register_builtin_actions` is. Answers how many were registered.
 std::size_t register_pager_actions(registry& reg);
+
+// Registers the panel actions (ADR-0023, #381): moving, accepting, picking,
+// switching views and filters, closing and editing the query of the focused
+// panel. Its own translation unit against abi.h alone, `register_pager_actions`'s
+// shape and reason.
+std::size_t register_panel_actions(registry& reg);
 
 // THE BUILT-IN REACTORS ARE THE HOST'S (#168 Phase B). The highlighter
 // (F-20/F-21/F-22) and the autosuggester (F-24 to F-26) were declared here and

@@ -2,6 +2,7 @@
 
 #include "leshper/event.h"
 #include "leshper/pager.h"
+#include "leshper/panel.h"
 #include "leshper/state.h"
 #include "leshper/surface.h"
 #include "leshper/text.h"
@@ -280,6 +281,28 @@ struct layout_input {
 	};
 	overlay_input overlay{};
 
+	// THE PANELS (ADR-0023, #381), up to four, borrowed for this call: each a
+	// definition from the registry, the state's slot and its row window. A
+	// FIXED ARRAY, so a paint grows nothing per panel. `panel_count` 0 - the
+	// default - is the picture with none, and costs `lay_out` one branch.
+	//
+	// THE PAGER AND THE PICKER ARE PANELS TOO, below the line, taken from
+	// `pager`/`picker` above: their band is placed and composited by the same
+	// code (step 2), before any panel here, nearest the edit line.
+	struct panel_input {
+		const panel_definition* definition = nullptr;
+		const panel_slot_state* slot = nullptr;
+		const panel_window* window = nullptr;
+		bool focused = false;
+	};
+	std::array<panel_input, panel_set::most> panels{};
+	std::uint8_t panel_count = 0;
+	// The theme's pens per panel role and its chrome; null is the defaults.
+	const panel_pens* panel_pen = nullptr;
+	const panel_chrome* chrome = nullptr;
+	// The ASCII glyph set (a non-UTF-8 locale, or the user's `ascii = true`).
+	bool ascii = false;
+
 	// #108's width seam, passed through to every measurement and to the
 	// surface, so one policy answers for the layout and the cells alike.
 	grapheme::width_policy width{};
@@ -322,6 +345,19 @@ struct layout_input {
 	return in;
 }
 
+// The state's open panels, onto `in`, with their definitions from `defs` (the
+// registry's). A panel whose definition is gone is skipped. Allocates nothing.
+inline void attach_panels(layout_input& in, const state& s, const panel_registry& defs) noexcept {
+	in.panel_count = 0;
+	for (const panel_slot_state& slot : s.panels.open) {
+		const panel_definition* def = defs.find(slot.definition);
+		if (def == nullptr || in.panel_count >= in.panels.size())
+			continue;
+		in.panels[in.panel_count++] =
+			layout_input::panel_input{def, &slot, &s.panels.window_of(slot), slot.focused};
+	}
+}
+
 // A laid-out picture: the surface the blitter paints, and the geometry that
 // produced it.
 //
@@ -356,22 +392,61 @@ struct layout {
 	// every reader that predates it correct.
 	std::uint16_t pager_rows = 0;
 
-	// The pager's or the picker's own picture (A-6, decision 6), as it was
-	// rendered before being copied into the bottom `pager_rows` of `screen`.
-	// Empty when neither shows. It is here so that a reused layout (#293)
-	// reuses these cells too; it is a function of the input like every other
-	// field, so it takes part in `operator==` without changing what equal means.
-	surface page;
+	// Rows at the TOP of `screen` that belong to `above` panels (ADR-0023):
+	// the edit line is painted under them. Zero with none open.
+	std::uint16_t above_rows = 0;
 
-	// Rows of `screen` the edit line has: everything the pager did not take.
+	// EACH PANEL'S OWN PICTURE (A-6, decision 6; ADR-0023), as it was rendered
+	// before being composited into `screen`, and the rect it went to. The
+	// pager's or the picker's is slot 0 when either shows. Slots past
+	// `panel_count` are always empty. They are here so that a reused layout
+	// (#293) reuses these cells too; they are a function of the input like
+	// every other field, so they take part in `operator==` without changing
+	// what equal means.
+	std::array<surface, panel_set::most> panels{};
+	std::array<rect, panel_set::most> panel_rects{};
+	std::uint8_t panel_count = 0;
+	// Whether slot 0 is the pager's or the picker's band.
+	bool page_shown = false;
+
+	// THE PAGER'S PICTURE, by its old name (ADR-0023 step 2's compatibility
+	// accessor): the pager's or the picker's surface, or an empty one.
+	[[nodiscard]] const surface& page() const noexcept {
+		static const surface none;
+		return page_shown ? panels[0] : none;
+	}
+
+	// Rows of `screen` the edit line has: everything the bands did not take.
 	[[nodiscard]] std::uint16_t edit_rows() const noexcept {
-		return static_cast<std::uint16_t>(screen.rows() - pager_rows);
+		return static_cast<std::uint16_t>(screen.rows() - pager_rows - above_rows);
 	}
 
 	// True when the view is a window rather than the whole content.
 	[[nodiscard]] bool scrolled() const noexcept { return content_rows > edit_rows(); }
 
 	friend bool operator==(const layout&, const layout&) noexcept = default;
+
+	// The double buffer's swap (#293), field by field and only over the panel
+	// slots either picture used: the slots past both counts are empty in both,
+	// so trading them would move storage for nothing, and a repaint with no
+	// panel open pays for the screen alone - what it paid before ADR-0023.
+	friend void swap(layout& a, layout& b) noexcept {
+		using std::swap;
+		swap(a.screen, b.screen);
+		swap(a.content_rows, b.content_rows);
+		swap(a.first_visible_row, b.first_visible_row);
+		swap(a.cursor_row, b.cursor_row);
+		swap(a.cursor_column, b.cursor_column);
+		swap(a.pager_rows, b.pager_rows);
+		swap(a.above_rows, b.above_rows);
+		const std::uint8_t used = a.panel_count > b.panel_count ? a.panel_count : b.panel_count;
+		for (std::uint8_t i = 0; i < used; ++i) {
+			swap(a.panels[i], b.panels[i]);
+			swap(a.panel_rects[i], b.panel_rects[i]);
+		}
+		swap(a.panel_count, b.panel_count);
+		swap(a.page_shown, b.page_shown);
+	}
 };
 
 // The function. Interns into `pool` - the one pool both surfaces of a diff

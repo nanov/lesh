@@ -1,0 +1,1223 @@
+#include "leshper/panel.h"
+
+#include "leshper/keymap.h"
+
+#include <algorithm>
+#include <string_view>
+
+namespace lesh::leshper {
+
+namespace {
+
+constexpr std::uint16_t clamp_u16(int value) noexcept {
+	return static_cast<std::uint16_t>(std::clamp(value, 0, 0xFFFF));
+}
+
+// `v` under `axis`'s min and max, MIN WINNING.
+std::uint16_t clamp_to(const panel_axis& axis, std::uint16_t total, std::uint16_t v) noexcept {
+	if (axis.max.set())
+		v = std::min(v, axis.max.of(total));
+	if (axis.min.set())
+		v = std::max(v, axis.min.of(total));
+	return v;
+}
+
+int width_of(std::string_view text, const grapheme::width_policy& policy) {
+	return grapheme::string_width(text, policy);
+}
+
+// The most children a box lays out, and the most columns a list has. A tree
+// wider than this draws its first ones; the arrays below live on the stack.
+constexpr std::size_t most_children = 16;
+
+} // namespace
+
+// ===========================================================================
+// Geometry.
+// ===========================================================================
+
+rect intersect(const rect& a, const rect& b) noexcept {
+	const int top = std::max<int>(a.row, b.row);
+	const int left = std::max<int>(a.column, b.column);
+	const int bottom = std::min(a.bottom(), b.bottom());
+	const int right = std::min(a.right(), b.right());
+	if (bottom <= top || right <= left)
+		return rect{a.row, a.column, 0, 0};
+	return rect{clamp_u16(top), clamp_u16(left), clamp_u16(bottom - top), clamp_u16(right - left)};
+}
+
+std::uint16_t clip_write(surface& into, cluster_pool& pool, const rect& clip, std::uint16_t row,
+                         std::uint16_t column, std::string_view text, const style& pen,
+                         const grapheme::width_policy& policy) {
+	if (row < clip.row || row >= clip.bottom() || clip.empty())
+		return clamp_u16(column + width_of(text, policy));
+	int col = column;
+	std::size_t at = 0;
+	// Clusters left of the clip are skipped whole: a wide one cut by the left
+	// edge leaves its visible half blank rather than drawing half a glyph.
+	while (at < text.size() && col < clip.column) {
+		const std::size_t next = grapheme::next_boundary(text, at);
+		col += grapheme::cluster_width(text.substr(at, next - at), policy);
+		at = next;
+	}
+	const std::size_t begin = at;
+	const int begin_column = col;
+	while (at < text.size()) {
+		const std::size_t next = grapheme::next_boundary(text, at);
+		const int one = grapheme::cluster_width(text.substr(at, next - at), policy);
+		if (col + one > clip.right())
+			break;
+		col += one;
+		at = next;
+	}
+	if (at > begin && begin_column < into.columns() && row < into.rows())
+		(void)into.write(pool, row, static_cast<std::uint16_t>(begin_column),
+		                 text.substr(begin, at - begin), pen, policy);
+	if (at < text.size())
+		col += width_of(text.substr(at), policy);
+	return clamp_u16(col);
+}
+
+void clip_fill(surface& into, const rect& clip, std::uint16_t row, std::uint16_t from,
+               std::uint16_t to, const style& pen) noexcept {
+	if (row < clip.row || row >= clip.bottom() || row >= into.rows())
+		return;
+	const int begin = std::max<int>(from, clip.column);
+	const int end = std::min({static_cast<int>(to), clip.right(), static_cast<int>(into.columns())});
+	for (int c = begin; c < end; ++c) {
+		cell& one = into.at(row, static_cast<std::uint16_t>(c));
+		one = blank_cell;
+		one.pen = pen;
+	}
+}
+
+// ===========================================================================
+// Size.
+// ===========================================================================
+
+std::uint16_t resolve_axis(const panel_axis& axis, std::uint16_t total, std::uint16_t available,
+                           std::uint16_t content, bool shrink) noexcept {
+	std::uint16_t want = 0;
+	if (axis.fixed.set())
+		want = axis.fixed.of(total);
+	else if (shrink)
+		want = content;
+	else if (axis.max.set())
+		want = axis.max.of(total);
+	else
+		want = available;
+	want = clamp_to(axis, total, want);
+	return std::min(want, available);
+}
+
+void distribute(const panel_axis* sizes, const std::uint16_t* natural, const bool* flex,
+                std::size_t count, std::uint16_t total, std::uint16_t room,
+                std::uint16_t* out) noexcept {
+	count = std::min(count, most_children);
+	std::array<bool, most_children> frozen{};
+	for (std::size_t i = 0; i < count; ++i) {
+		out[i] = 0;
+		if (sizes[i].fixed.set()) {
+			out[i] = clamp_to(sizes[i], total, sizes[i].fixed.of(total));
+			frozen[i] = true;
+		} else if (!flex[i]) {
+			out[i] = clamp_to(sizes[i], total, natural[i]);
+			frozen[i] = true;
+		}
+	}
+	// The flex shares: split what is left, freeze any a min or max moved, and
+	// split the rest again. Each pass freezes at least one child or ends.
+	for (std::size_t pass = 0; pass <= count; ++pass) {
+		int used = 0;
+		std::size_t open = 0;
+		for (std::size_t i = 0; i < count; ++i) {
+			if (frozen[i])
+				used += out[i];
+			else
+				++open;
+		}
+		if (open == 0)
+			break;
+		const int left = std::max(0, static_cast<int>(room) - used);
+		const int share = left / static_cast<int>(open);
+		int extra = left % static_cast<int>(open);
+		bool moved = false;
+		for (std::size_t i = 0; i < count; ++i) {
+			if (frozen[i])
+				continue;
+			const int mine = share + (extra > 0 ? 1 : 0);
+			if (extra > 0)
+				--extra;
+			const std::uint16_t clamped = clamp_to(sizes[i], total, clamp_u16(mine));
+			out[i] = clamped;
+			if (clamped != mine) {
+				frozen[i] = true;
+				moved = true;
+			}
+		}
+		if (!moved)
+			break;
+	}
+	// More than the room - mins that won, or naturals too wide - is taken back
+	// from the last children first.
+	int sum = 0;
+	for (std::size_t i = 0; i < count; ++i)
+		sum += out[i];
+	for (std::size_t i = count; i > 0 && sum > room; --i) {
+		const int take = std::min<int>(out[i - 1], sum - room);
+		out[i - 1] = static_cast<std::uint16_t>(out[i - 1] - take);
+		sum -= take;
+	}
+}
+
+// ===========================================================================
+// The theme.
+// ===========================================================================
+
+const panel_pens& default_panel_pens() noexcept {
+	static const panel_pens made = [] {
+		panel_pens out;
+		for (std::size_t r = 0; r < panel_role_count; ++r) {
+			const std::string_view name = panel_roles[r].name;
+			if (const theme_entry* own = find_default_style(name)) {
+				out.pen[r] = own->pen;
+				continue;
+			}
+			if (const std::string_view target = find_theme_alias(name); !target.empty()) {
+				const theme_entry* aliased = find_default_style(target);
+				out.pen[r] = aliased == nullptr ? style{} : aliased->pen;
+				continue;
+			}
+			out.pen[r] = r == 0 ? style{} : out[panel_roles[r].parent];
+		}
+		return out;
+	}();
+	return made;
+}
+
+void resolve_panel_pens(const style_table& theme,
+                        const std::array<std::uint32_t, panel_role_count>& ids,
+                        panel_pens& out) noexcept {
+	const panel_pens& defaults = default_panel_pens();
+	for (std::size_t r = 0; r < panel_role_count; ++r) {
+		const std::uint32_t id = ids[r];
+		if (id == 0)
+			out.pen[r] = defaults.pen[r];
+		else if (theme.knows(id))
+			out.pen[r] = theme.over(id, style{});
+		else
+			out.pen[r] = r == 0 ? style{} : out[panel_roles[r].parent];
+	}
+}
+
+const border_glyphs& border_glyphs_of(border_style which) noexcept {
+	static constexpr border_glyphs single{
+		{"┌", "+"}, {"─", "-"}, {"┐", "+"}, {"│", "|"}, {"│", "|"}, {"└", "+"}, {"─", "-"},
+		{"┘", "+"}, {"├", "+"}, {"┤", "+"}, {"┬", "+"}, {"┴", "+"}};
+	static constexpr border_glyphs rounded{
+		{"╭", "+"}, {"─", "-"}, {"╮", "+"}, {"│", "|"}, {"│", "|"}, {"╰", "+"}, {"─", "-"},
+		{"╯", "+"}, {"├", "+"}, {"┤", "+"}, {"┬", "+"}, {"┴", "+"}};
+	static constexpr border_glyphs double_line{
+		{"╔", "+"}, {"═", "="}, {"╗", "+"}, {"║", "|"}, {"║", "|"}, {"╚", "+"}, {"═", "="},
+		{"╝", "+"}, {"╠", "+"}, {"╣", "+"}, {"╦", "+"}, {"╩", "+"}};
+	static constexpr border_glyphs heavy{
+		{"┏", "+"}, {"━", "-"}, {"┓", "+"}, {"┃", "|"}, {"┃", "|"}, {"┗", "+"}, {"━", "-"},
+		{"┛", "+"}, {"┣", "+"}, {"┫", "+"}, {"┳", "+"}, {"┻", "+"}};
+	switch (which) {
+		case border_style::rounded: return rounded;
+		case border_style::double_line: return double_line;
+		case border_style::heavy: return heavy;
+		case border_style::none:
+		case border_style::single:
+		case border_style::custom: break;
+	}
+	return single;
+}
+
+panel_role kind_role(panel_item_kind kind) noexcept {
+	switch (kind) {
+		case panel_item_kind::command: return panel_role::kind_command;
+		case panel_item_kind::file: return panel_role::kind_file;
+		case panel_item_kind::directory: return panel_role::kind_directory;
+		case panel_item_kind::executable: return panel_role::kind_executable;
+		case panel_item_kind::symlink: return panel_role::kind_symlink;
+		case panel_item_kind::option: return panel_role::kind_option;
+		case panel_item_kind::variable: return panel_role::kind_variable;
+		case panel_item_kind::branch: return panel_role::kind_branch;
+		case panel_item_kind::none:
+		case panel_item_kind::count: break;
+	}
+	return panel_role::detail;
+}
+
+panel_chrome resolve_chrome(const panel_chrome& theme, const panel_chrome_override& over) noexcept {
+	panel_chrome out = theme;
+	const panel_chrome& v = over.values;
+	if ((over.set & panel_chrome_override::border) != 0) {
+		out.border = v.border;
+		out.custom = v.custom;
+	}
+	if ((over.set & panel_chrome_override::padding) != 0)
+		out.padding = v.padding;
+	if ((over.set & panel_chrome_override::scrollbar) != 0) {
+		out.scrollbar = v.scrollbar;
+		out.track = v.track;
+		out.thumb = v.thumb;
+	}
+	if ((over.set & panel_chrome_override::marker) != 0)
+		out.marker = v.marker;
+	if ((over.set & panel_chrome_override::shadow) != 0)
+		out.shadow = v.shadow;
+	if ((over.set & panel_chrome_override::title_align) != 0)
+		out.title_align = v.title_align;
+	if ((over.set & panel_chrome_override::footer_align) != 0)
+		out.footer_align = v.footer_align;
+	return out;
+}
+
+// ===========================================================================
+// Components.
+// ===========================================================================
+
+std::uint16_t panel_tree::add(const panel_node& node, std::uint16_t parent) {
+	const auto index = static_cast<std::uint16_t>(_nodes.size());
+	if (index == no_node)
+		return no_node;
+	if (parent == no_node) {
+		if (!_nodes.empty())
+			return no_node;
+	} else {
+		if (parent >= _nodes.size() || _nodes[parent].kind != panel_component::box)
+			return no_node;
+		panel_node& owner = _nodes[parent];
+		if (owner.child_count == 0)
+			owner.first_child = index;
+		else if (owner.first_child + owner.child_count != index)
+			return no_node;
+		++owner.child_count;
+	}
+	panel_node& added = _nodes.emplace_back(node);
+	added.parent = parent;
+	added.first_child = 0;
+	added.child_count = 0;
+	added.first_column = 0;
+	added.column_count = 0;
+	return index;
+}
+
+bool panel_tree::add_column(std::uint16_t node, const panel_column& column) {
+	if (node >= _nodes.size() || _nodes[node].kind != panel_component::list)
+		return false;
+	panel_node& list = _nodes[node];
+	const auto at = static_cast<std::uint16_t>(_columns.size());
+	if (list.column_count == 0)
+		list.first_column = at;
+	else if (list.first_column + list.column_count != at)
+		return false;
+	_columns.push_back(column);
+	++list.column_count;
+	return true;
+}
+
+// ===========================================================================
+// Definitions and hints.
+// ===========================================================================
+
+std::string_view panel_action_hint(std::string_view action) noexcept {
+	struct row {
+		std::string_view action;
+		std::string_view hint;
+	};
+	static constexpr row hints[] = {
+		{"panel_close", "exit"},          {"panel_accept", "edit"},
+		{"panel_accept_line", "run"},     {"panel_view_next", "view"},
+		{"panel_cycle_filter", "filter"},
+	};
+	for (const row& one : hints)
+		if (one.action == action)
+			return one.hint;
+	return {};
+}
+
+void derive_hints(const keymap& map, tl::small_string& out) {
+	out.clear();
+	for (const keymap::entry& one : map.entries()) {
+		const std::string_view hint = panel_action_hint(one.action);
+		if (hint.empty())
+			continue;
+		tl::small_string key = render_key_notation(one.keys);
+		for (char& c : key)
+			if (c >= 'A' && c <= 'Z')
+				c = static_cast<char>(c - 'A' + 'a');
+		if (!out.empty())
+			out.append(", ");
+		out.append(key);
+		out.append(": ");
+		out.append(hint);
+	}
+}
+
+std::uint32_t panel_registry::define(std::string_view name, const panel_config& config) {
+	std::uint32_t id = id_of(name);
+	if (id == 0) {
+		_defs.emplace_back();
+		id = static_cast<std::uint32_t>(_defs.size());
+	}
+	panel_definition& made = _defs[id - 1];
+	made = panel_definition{};
+	made.name.assign(name);
+	made.config = config;
+	return id;
+}
+
+std::uint32_t panel_registry::id_of(std::string_view name) const noexcept {
+	for (std::size_t i = 0; i < _defs.size(); ++i)
+		if (std::string_view{_defs[i].name} == name)
+			return static_cast<std::uint32_t>(i + 1);
+	return 0;
+}
+
+// ===========================================================================
+// Formatters.
+// ===========================================================================
+
+namespace {
+
+// Decimal digits of `v` (non-negative) onto `out`, zero-padded to `pad`. No
+// printf: a format string is one more import for the release binary to carry.
+void put(tl::small_string& out, long long v, int pad = 0) {
+	char digits[24];
+	int n = 0;
+	do {
+		digits[n++] = static_cast<char>('0' + v % 10);
+		v /= 10;
+	} while (v != 0);
+	for (; n < pad; ++n)
+		digits[n] = '0';
+	while (n > 0)
+		out.push_back(digits[--n]);
+}
+
+void put(tl::small_string& out, std::string_view text) { out.append(text); }
+
+// `whole`, then `.tenth` when `tenth` is given, then `unit`.
+void number_unit(tl::small_string& out, long long whole, std::string_view unit, long long tenth = -1) {
+	out.clear();
+	put(out, whole);
+	if (tenth >= 0) {
+		out.push_back('.');
+		put(out, tenth);
+	}
+	put(out, unit);
+}
+
+// `major` `unit1` `minor` (two digits) `unit2`: 2m05s, 1h07m.
+void two_units(tl::small_string& out, long long major, char unit1, long long minor, char unit2) {
+	out.clear();
+	put(out, major);
+	out.push_back(unit1);
+	put(out, minor, 2);
+	out.push_back(unit2);
+}
+
+} // namespace
+
+void format_duration(std::int64_t ms, tl::small_string& out) {
+	const long long v = ms < 0 ? 0 : ms;
+	if (v < 1000)
+		number_unit(out, v, "ms");
+	else if (v < 60'000)
+		number_unit(out, v / 1000, "s", (v % 1000) / 100);
+	else if (v < 3'600'000)
+		two_units(out, v / 60'000, 'm', (v % 60'000) / 1000, 's');
+	else
+		two_units(out, v / 3'600'000, 'h', (v % 3'600'000) / 60'000, 'm');
+}
+
+void format_age(std::int64_t seconds, tl::small_string& out) {
+	const long long s = seconds < 0 ? 0 : seconds;
+	if (s < 1) {
+		out.clear();
+		put(out, "now");
+	} else if (s < 60)
+		number_unit(out, s, "s ago");
+	else if (s < 3600)
+		number_unit(out, s / 60, "m ago");
+	else if (s < 86'400)
+		number_unit(out, s / 3600, "h ago");
+	else if (s < 7 * 86'400)
+		number_unit(out, s / 86'400, "d ago");
+	else if (s < 365 * 86'400)
+		number_unit(out, s / (7 * 86'400), "w ago");
+	else
+		number_unit(out, s / (365 * 86'400), "y ago");
+}
+
+void format_count(std::int64_t value, tl::small_string& out) {
+	const long long v = value < 0 ? 0 : value;
+	if (v < 1000)
+		number_unit(out, v, "");
+	else if (v < 10'000)
+		number_unit(out, v / 1000, "k", (v % 1000) / 100);
+	else if (v < 1'000'000)
+		number_unit(out, v / 1000, "k");
+	else if (v < 10'000'000)
+		number_unit(out, v / 1'000'000, "M", (v % 1'000'000) / 100'000);
+	else
+		number_unit(out, v / 1'000'000, "M");
+}
+
+panel_role scale_role(const panel_column& column, std::int64_t value) noexcept {
+	if (!column.scaled)
+		return column.role;
+	std::size_t step = 0;
+	while (step < column.scale.size() && value >= column.scale[step])
+		++step;
+	return static_cast<panel_role>(static_cast<std::size_t>(panel_role::scale_1) + step);
+}
+
+// ===========================================================================
+// Placement.
+// ===========================================================================
+
+std::uint16_t band_rows(const panel_config& config, std::uint16_t terminal_rows,
+                        std::uint16_t available, std::uint16_t content) noexcept {
+	return resolve_axis(config.height, terminal_rows, available, content, config.shrink);
+}
+
+float_placement place_float(const panel_config& config, std::uint16_t content_rows,
+                            std::uint16_t content_columns, std::uint16_t anchor_row,
+                            std::uint16_t anchor_column, std::uint16_t frame_rows,
+                            std::uint16_t terminal_rows, std::uint16_t terminal_columns) noexcept {
+	float_placement out;
+	const std::uint16_t height =
+		resolve_axis(config.height, terminal_rows, terminal_rows, content_rows, config.shrink);
+	const std::uint16_t width = resolve_axis(config.width, terminal_columns, terminal_columns,
+	                                         content_columns, config.shrink);
+	if (height == 0 || width == 0)
+		return out;
+	const std::uint16_t least =
+		std::max<std::uint16_t>(1, config.height.min.set()
+		                               ? std::min(config.height.min.of(terminal_rows), height)
+		                               : height);
+
+	const bool down = config.anchor == panel_anchor::nw || config.anchor == panel_anchor::ne;
+	// The anchor POINT: a grid line, the top-left corner of the anchor cell
+	// moved by the offset. Flipping mirrors it about the anchor cell, so a
+	// popup one row below the line flips to end one row above it.
+	const int point = static_cast<int>(anchor_row) + config.row;
+	const int mirrored = 2 * static_cast<int>(anchor_row) + 1 - point;
+
+	// A candidate: `rows` tall, from `edge` going down (top edge) or up
+	// (bottom edge). `limit` is the lowest row it may reach.
+	const auto fits = [&](int edge, bool downward, int rows, int limit, int& top) {
+		top = downward ? edge : edge - rows;
+		return rows > 0 && top >= 0 && top + rows <= limit;
+	};
+	int top = 0;
+	int rows = height;
+	bool placed = false;
+	if (fits(point, down, height, terminal_rows, top)) {
+		placed = true;
+	} else if (fits(mirrored, !down, height, frame_rows, top)) {
+		placed = true;
+		out.flipped = true;
+	} else {
+		const int room = down ? static_cast<int>(terminal_rows) - point : point;
+		rows = std::min<int>(height, room);
+		if (rows >= least && fits(point, down, rows, terminal_rows, top)) {
+			placed = true;
+		} else {
+			const int flipped_room = !down ? static_cast<int>(frame_rows) - mirrored : mirrored;
+			rows = std::min<int>(height, flipped_room);
+			if (rows >= least && fits(mirrored, !down, rows, frame_rows, top)) {
+				placed = true;
+				out.flipped = true;
+			}
+		}
+	}
+	if (!placed)
+		return float_placement{};
+
+	const bool leftward = config.anchor == panel_anchor::ne || config.anchor == panel_anchor::se;
+	const int point_column = static_cast<int>(anchor_column) + config.column;
+	int left = leftward ? point_column - width : point_column;
+	if (left + width > terminal_columns)
+		left = static_cast<int>(terminal_columns) - width;
+	if (left < 0)
+		left = 0;
+
+	out.shown = true;
+	out.at = rect{clamp_u16(top), clamp_u16(left), clamp_u16(rows),
+	              std::min(width, terminal_columns)};
+	const int bottom = top + rows;
+	out.grow = bottom > frame_rows ? clamp_u16(bottom - frame_rows) : 0;
+	return out;
+}
+
+// ===========================================================================
+// Rendering.
+// ===========================================================================
+
+namespace {
+
+// The rows the chrome takes from the top and the bottom, and the columns from
+// each side.
+struct chrome_box {
+	std::uint16_t top = 0, bottom = 0, left = 0, right = 0;
+	bool header_row = false;
+	bool footer_row = false;
+};
+
+bool slots_used(const panel_definition& def, std::size_t from) noexcept {
+	for (std::size_t i = from; i < from + 3; ++i)
+		if (def.slots[i].kind != panel_slot_kind::none)
+			return true;
+	return false;
+}
+
+chrome_box chrome_of(const panel_definition& def, const panel_chrome& chrome) noexcept {
+	chrome_box box;
+	const bool framed = chrome.border != border_style::none;
+	const bool header = slots_used(def, 0);
+	const bool footer = slots_used(def, 3);
+	box.top = static_cast<std::uint16_t>((framed ? 1 : 0) + chrome.padding[0]);
+	box.right = static_cast<std::uint16_t>((framed ? 1 : 0) + chrome.padding[1]);
+	box.bottom = static_cast<std::uint16_t>((framed ? 1 : 0) + chrome.padding[2]);
+	box.left = static_cast<std::uint16_t>((framed ? 1 : 0) + chrome.padding[3]);
+	// Unframed, a header or footer is a row of its own (ADR-0023: "drawn in
+	// the border, or as rows when border = none").
+	if (!framed && header) {
+		++box.top;
+		box.header_row = true;
+	}
+	if (!framed && footer) {
+		++box.bottom;
+		box.footer_row = true;
+	}
+	return box;
+}
+
+const panel_view_def* view_of(const panel_paint& paint) noexcept {
+	if (paint.definition == nullptr || paint.definition->views.empty())
+		return nullptr;
+	const std::uint16_t at = paint.slot == nullptr ? 0 : paint.slot->view;
+	return &paint.definition->views[at < paint.definition->views.size() ? at : 0];
+}
+
+// One paint's worth of context, so the recursive renderers take one argument.
+struct painter {
+	surface& into;
+	cluster_pool& pool;
+	const panel_paint& paint;
+	const panel_tree& tree;
+	panel_pens pens;
+	panel_chrome chrome;
+	clip_stack clips;
+
+	[[nodiscard]] style base() const noexcept { return pens[panel_role::panel]; }
+	[[nodiscard]] style on(panel_role role, const style& under) const noexcept {
+		return layer_pen(pens[role], under);
+	}
+	[[nodiscard]] const grapheme::width_policy& width() const noexcept { return paint.width; }
+
+	// A cell's own pen: its style id through the theme over its column's role.
+	[[nodiscard]] style cell_pen(std::uint32_t style_id, panel_role role, const style& row) const {
+		style own = pens[role];
+		if (style_id != 0 && paint.theme != nullptr)
+			own = paint.theme->over(style_id, own);
+		return layer_pen(own, row);
+	}
+
+	void write(std::uint16_t row, std::uint16_t column, std::string_view text, const style& pen) {
+		(void)clip_write(into, pool, clips.top(), row, column, text, pen, width());
+	}
+
+	// `text` in `[column, column + room)`, aligned, its spans in the match pen.
+	void cell_text(std::uint16_t row, std::uint16_t column, std::uint16_t room,
+	               std::string_view text, const panel_span* spans, std::size_t span_count,
+	               panel_align align, const style& pen) {
+		if (room == 0)
+			return;
+		const int wide = width_of(text, width());
+		int start = column;
+		if (wide < room) {
+			if (align == panel_align::right)
+				start += room - wide;
+			else if (align == panel_align::center)
+				start += (room - wide) / 2;
+		}
+		if (!clips.push(rect{row, column, 1, room}))
+			return;
+		const style matched = on(panel_role::match, pen);
+		std::uint16_t at = clamp_u16(start);
+		std::size_t from = 0;
+		for (std::size_t s = 0; s < span_count; ++s) {
+			const std::size_t begin = std::min<std::size_t>(spans[s].start, text.size());
+			const std::size_t end = std::min<std::size_t>(spans[s].end, text.size());
+			if (begin > from)
+				at = clip_write(into, pool, clips.top(), row, at, text.substr(from, begin - from),
+				                pen, width());
+			if (end > begin)
+				at = clip_write(into, pool, clips.top(), row, at, text.substr(begin, end - begin),
+				                matched, width());
+			from = std::max(from, end);
+		}
+		if (from < text.size())
+			(void)clip_write(into, pool, clips.top(), row, at, text.substr(from), pen, width());
+		clips.pop();
+	}
+
+	void frame(const rect& area, panel_role role) {
+		const border_glyphs& g = chrome.border == border_style::custom
+		                             ? chrome.custom
+		                             : border_glyphs_of(chrome.border);
+		const bool ascii = paint.ascii;
+		const style pen = on(role, base());
+		if (area.rows < 2 || area.columns < 2)
+			return;
+		const auto last_row = static_cast<std::uint16_t>(area.bottom() - 1);
+		const auto last_column = static_cast<std::uint16_t>(area.right() - 1);
+		write(area.row, area.column, g.top_left.pick(ascii), pen);
+		write(area.row, last_column, g.top_right.pick(ascii), pen);
+		write(last_row, area.column, g.bottom_left.pick(ascii), pen);
+		write(last_row, last_column, g.bottom_right.pick(ascii), pen);
+		for (std::uint16_t c = static_cast<std::uint16_t>(area.column + 1); c < last_column; ++c) {
+			write(area.row, c, g.top.pick(ascii), pen);
+			write(last_row, c, g.bottom.pick(ascii), pen);
+		}
+		for (std::uint16_t r = static_cast<std::uint16_t>(area.row + 1); r < last_row; ++r) {
+			write(r, area.column, g.left.pick(ascii), pen);
+			write(r, last_column, g.right.pick(ascii), pen);
+		}
+	}
+
+	// The text of a slot, into `scratch` when it has to be made.
+	std::string_view slot_text(const panel_slot_spec& spec, tl::small_string& scratch) const {
+		switch (spec.kind) {
+			case panel_slot_kind::none: return {};
+			case panel_slot_kind::literal: return spec.text;
+			case panel_slot_kind::label:
+				return paint.window == nullptr ? std::string_view{} : std::string_view{paint.window->label};
+			case panel_slot_kind::hints: return paint.definition->hints;
+			case panel_slot_kind::position: {
+				const std::size_t total = paint.window == nullptr ? 0 : paint.window->total;
+				const std::size_t at = paint.slot == nullptr || total == 0 ? 0 : paint.slot->selected + 1;
+				char text[48];
+				const int length = std::snprintf(text, sizeof(text), "%zu/%zu", at, total);
+				scratch.assign(text, length > 0 ? static_cast<std::size_t>(length) : 0);
+				return scratch;
+			}
+			case panel_slot_kind::tabs: break;
+		}
+		return {};
+	}
+
+	[[nodiscard]] static panel_role slot_role(panel_slot_kind kind, bool header) noexcept {
+		switch (kind) {
+			case panel_slot_kind::label: return panel_role::mode;
+			case panel_slot_kind::hints: return panel_role::hint;
+			case panel_slot_kind::position: return panel_role::number;
+			case panel_slot_kind::tabs: return panel_role::tab;
+			case panel_slot_kind::literal:
+			case panel_slot_kind::none: break;
+		}
+		return header ? panel_role::title : panel_role::footer;
+	}
+
+	// The tab strip: every view's name, the active one in `tab.active`.
+	void tabs(std::uint16_t row, std::uint16_t column, std::uint16_t right) {
+		const panel_definition& def = *paint.definition;
+		const std::uint16_t active = paint.slot == nullptr ? 0 : paint.slot->view;
+		std::uint16_t at = column;
+		for (std::size_t v = 0; v < def.views.size() && at < right; ++v) {
+			if (v != 0)
+				at = clip_write(into, pool, clips.top(), row, at, " | ", on(panel_role::tab, base()),
+				                width());
+			const panel_role role = v == active ? panel_role::tab_active : panel_role::tab;
+			at = clip_write(into, pool, clips.top(), row, at, def.views[v].name,
+			                on(role, base()), width());
+		}
+	}
+
+	// Three slots on `row`, between `left` and `right`.
+	void slots(std::uint16_t row, std::uint16_t left, std::uint16_t right, std::size_t first,
+	           bool header) {
+		if (right <= left)
+			return;
+		const panel_definition& def = *paint.definition;
+		const std::uint16_t room = static_cast<std::uint16_t>(right - left);
+		if (!clips.push(rect{row, left, 1, room}))
+			return;
+		for (std::size_t i = 0; i < 3; ++i) {
+			const panel_slot_spec& spec = def.slots[first + i];
+			if (spec.kind == panel_slot_kind::none)
+				continue;
+			if (spec.kind == panel_slot_kind::tabs) {
+				tabs(row, left, right);
+				continue;
+			}
+			tl::small_string scratch;
+			const std::string_view text = slot_text(spec, scratch);
+			const int wide = width_of(text, width());
+			int at = left;
+			if (i == 1)
+				at = left + std::max(0, (room - wide) / 2);
+			else if (i == 2)
+				at = std::max<int>(left, right - wide);
+			write(row, clamp_u16(at), text, on(slot_role(spec.kind, header), base()));
+		}
+		clips.pop();
+	}
+
+	// THE LIST: rows of columns, or the pager's grid.
+	void list(const panel_node& node, const rect& area) {
+		const panel_window* window = paint.window;
+		if (window == nullptr || area.empty())
+			return;
+		if (node.multi_column) {
+			grid(area);
+			return;
+		}
+		rect body = area;
+		// The scrollbar takes the last column when the list is longer than it.
+		const bool bar = chrome.scrollbar && window->total > body.rows && body.columns > 1;
+		if (bar)
+			--body.columns;
+
+		const std::string_view marker = chrome.marker.pick(paint.ascii);
+		const std::uint16_t marker_width =
+			marker.empty() ? 0 : clamp_u16(width_of(marker, width()) + 1);
+		const std::uint16_t number_width = node.numbers ? 2 : 0;
+		const std::uint16_t kind_width = node.kinds ? 2 : 0;
+		const std::uint16_t prefix = static_cast<std::uint16_t>(marker_width + number_width + kind_width);
+
+		// The column widths, from what the visible rows hold.
+		const std::size_t shown =
+			std::min<std::size_t>(window->row_count(), static_cast<std::size_t>(body.rows));
+		const std::size_t count = std::min<std::size_t>(std::max<std::size_t>(node.column_count, 1), most_children);
+		std::array<panel_axis, most_children> sizes{};
+		std::array<std::uint16_t, most_children> natural{};
+		std::array<bool, most_children> flex{};
+		std::array<std::uint16_t, most_children> widths{};
+		const panel_column* columns =
+			node.column_count == 0 ? nullptr : &tree.columns()[node.first_column];
+		for (std::size_t c = 0; c < count; ++c) {
+			if (columns != nullptr) {
+				sizes[c] = columns[c].width;
+				flex[c] = !columns[c].width.fixed.set() && !columns[c].width.min.set()
+				          && !columns[c].width.max.set();
+			} else {
+				flex[c] = true;
+			}
+		}
+		for (std::size_t r = 0; r < shown; ++r) {
+			const panel_row& row = window->row(r);
+			if (row.header)
+				continue;
+			for (std::size_t c = 0; c < count; ++c)
+				if (const panel_cell* one = window->cell(row, c))
+					natural[c] = std::max(natural[c], clamp_u16(width_of(one->text, width())));
+		}
+		const int content = static_cast<int>(body.columns) - prefix;
+		const int gutters = static_cast<int>(count) - 1;
+		distribute(sizes.data(), natural.data(), flex.data(), count, body.columns,
+		           clamp_u16(content - gutters), widths.data());
+
+		const std::size_t selected = paint.slot == nullptr ? static_cast<std::size_t>(-1)
+		                                                   : paint.slot->selected;
+		for (std::size_t r = 0; r < shown; ++r) {
+			const auto line = static_cast<std::uint16_t>(
+				node.bottom ? body.row + body.rows - 1 - r : body.row + r);
+			const panel_row& row = window->row(r);
+			if (row.header) {
+				if (const panel_cell* title = window->cell(row, 0))
+					write(line, body.column, title->text, on(panel_role::header, base()));
+				continue;
+			}
+			const bool is_selected = window->first + r == selected;
+			const style row_pen = is_selected ? on(panel_role::selection, base()) : base();
+			// The whole row wears the row's pen: the selection is a full-width
+			// band, never a ragged highlight the width of the text.
+			clip_fill(into, clips.top(), line, body.column, clamp_u16(body.right()), row_pen);
+			std::uint16_t at = body.column;
+			if (marker_width != 0) {
+				if (is_selected)
+					write(line, at, marker, on(panel_role::marker, row_pen));
+				at = static_cast<std::uint16_t>(at + marker_width);
+			}
+			if (number_width != 0) {
+				if (r < 9) {
+					const char digit[2] = {static_cast<char>('1' + r), '\0'};
+					write(line, at, std::string_view{digit, 1}, on(panel_role::number, row_pen));
+				}
+				at = static_cast<std::uint16_t>(at + number_width);
+			}
+			if (kind_width != 0) {
+				const auto kind = static_cast<panel_item_kind>(
+					row.kind < panel_item_kind_count ? row.kind : 0);
+				write(line, at, chrome.kinds[static_cast<std::size_t>(kind)].pick(paint.ascii),
+				      on(kind_role(kind), row_pen));
+				at = static_cast<std::uint16_t>(at + kind_width);
+			}
+			for (std::size_t c = 0; c < count; ++c) {
+				const panel_cell* one = window->cell(row, c);
+				if (one != nullptr) {
+					const panel_role role = columns == nullptr ? panel_role::panel : columns[c].role;
+					const panel_align align = columns == nullptr ? panel_align::left : columns[c].align;
+					cell_text(line, at, widths[c], one->text, window->spans_of(*one), one->span_count,
+					          align, cell_pen(one->style_id, role, row_pen));
+				}
+				at = clamp_u16(at + widths[c] + 1);
+			}
+		}
+
+		if (bar) {
+			const auto column = static_cast<std::uint16_t>(body.right());
+			const std::size_t total = window->total;
+			const std::size_t visible = body.rows;
+			const std::size_t thumb = std::max<std::size_t>(1, visible * visible / total);
+			const std::size_t travel = visible - std::min(thumb, visible);
+			const std::size_t top =
+				total > visible ? std::min(travel, window->first * travel / (total - visible)) : 0;
+			for (std::size_t r = 0; r < visible; ++r) {
+				const bool on_thumb = r >= top && r < top + thumb;
+				const auto line = static_cast<std::uint16_t>(
+					node.bottom ? body.row + body.rows - 1 - r : body.row + r);
+				write(line, column, on_thumb ? chrome.thumb.pick(paint.ascii) : chrome.track.pick(paint.ascii),
+				      on(on_thumb ? panel_role::scrollbar_thumb : panel_role::scrollbar, base()));
+			}
+		}
+	}
+
+	// The pager's shape on a window: first cells row-major across columns as
+	// wide as the widest entry plus a two-cell gutter.
+	void grid(const rect& area) {
+		const panel_window& window = *paint.window;
+		int widest = 1;
+		for (std::size_t r = 0; r < window.row_count(); ++r)
+			if (const panel_cell* one = window.cell(window.row(r), 0))
+				widest = std::max(widest, width_of(one->text, width()));
+		const int column_width = std::min<int>(widest, area.columns) + 2;
+		const int across = std::max(1, (static_cast<int>(area.columns) + 2) / column_width);
+		const std::size_t selected =
+			paint.slot == nullptr ? static_cast<std::size_t>(-1) : paint.slot->selected;
+		for (std::size_t r = 0; r < window.row_count(); ++r) {
+			const auto line = static_cast<std::uint16_t>(area.row + r / static_cast<std::size_t>(across));
+			if (line >= area.bottom())
+				break;
+			const auto column = static_cast<std::uint16_t>(
+				area.column + (r % static_cast<std::size_t>(across)) * column_width);
+			const panel_cell* one = window.cell(window.row(r), 0);
+			const style pen = window.first + r == selected ? on(panel_role::selection, base()) : base();
+			clip_fill(into, clips.top(), line, column, clamp_u16(column + column_width - 2), pen);
+			if (one != nullptr)
+				cell_text(line, column, clamp_u16(column_width - 2), one->text, window.spans_of(*one),
+				          one->span_count, panel_align::left, cell_pen(one->style_id, panel_role::panel, pen));
+		}
+	}
+
+	// THE TEXT: the window's first cells as lines, clipped or wrapped.
+	void text(const panel_node& node, const rect& area) {
+		const panel_window* window = paint.window;
+		if (window == nullptr || area.empty())
+			return;
+		std::uint16_t line = area.row;
+		for (std::size_t r = 0; r < window->row_count() && line < area.bottom(); ++r) {
+			const panel_cell* one = window->cell(window->row(r), 0);
+			if (one == nullptr) {
+				++line;
+				continue;
+			}
+			const style pen = cell_pen(one->style_id, node.text_role, base());
+			const std::string_view all = one->text;
+			if (!node.wrap) {
+				write(line++, area.column, all, pen);
+				continue;
+			}
+			std::size_t at = 0;
+			do {
+				// The clusters that fit this line.
+				std::size_t end = at;
+				int used = 0;
+				while (end < all.size()) {
+					const std::size_t next = grapheme::next_boundary(all, end);
+					const int one_width = grapheme::cluster_width(all.substr(end, next - end), width());
+					if (used + one_width > area.columns && end > at)
+						break;
+					used += one_width;
+					end = next;
+				}
+				write(line++, area.column, all.substr(at, end - at), pen);
+				at = end;
+			} while (at < all.size() && line < area.bottom());
+		}
+	}
+
+	// THE INPUT, a stub until the in-panel query lands (ADR-0023 step 5): the
+	// query drawn on one row. The terminal cursor stays on the edit line.
+	void input(const panel_node& node, const rect& area) {
+		if (node.input_on_line || paint.slot == nullptr || area.empty())
+			return;
+		write(area.row, area.column, paint.slot->query, base());
+	}
+
+	void node(std::uint16_t index, const rect& area) {
+		if (index >= tree.nodes().size() || area.empty())
+			return;
+		const panel_node& one = tree.nodes()[index];
+		if (!clips.push(area))
+			return;
+		switch (one.kind) {
+			case panel_component::box: box(one, area); break;
+			case panel_component::list: list(one, area); break;
+			case panel_component::text: text(one, area); break;
+			case panel_component::input: input(one, area); break;
+		}
+		clips.pop();
+	}
+
+	void box(const panel_node& one, rect area) {
+		if (one.border) {
+			frame(area, paint.focused ? panel_role::border_focus : panel_role::border);
+			if (area.rows < 2 || area.columns < 2)
+				return;
+			area = rect{static_cast<std::uint16_t>(area.row + 1), static_cast<std::uint16_t>(area.column + 1),
+			            static_cast<std::uint16_t>(area.rows - 2), static_cast<std::uint16_t>(area.columns - 2)};
+		}
+		const std::size_t count = std::min<std::size_t>(one.child_count, most_children);
+		if (one.axis == box_axis::stack) {
+			for (std::size_t c = 0; c < count; ++c)
+				node(static_cast<std::uint16_t>(one.first_child + c), area);
+			return;
+		}
+		const bool vertical = one.axis == box_axis::vertical;
+		std::array<panel_axis, most_children> sizes{};
+		std::array<std::uint16_t, most_children> natural{};
+		std::array<bool, most_children> flex{};
+		std::array<std::uint16_t, most_children> out{};
+		for (std::size_t c = 0; c < count; ++c) {
+			sizes[c] = tree.nodes()[one.first_child + c].size;
+			flex[c] = true;
+		}
+		const std::uint16_t room = vertical ? area.rows : area.columns;
+		distribute(sizes.data(), natural.data(), flex.data(), count, room, room, out.data());
+		std::uint16_t at = vertical ? area.row : area.column;
+		for (std::size_t c = 0; c < count; ++c) {
+			const rect child = vertical ? rect{at, area.column, out[c], area.columns}
+			                            : rect{area.row, at, area.rows, out[c]};
+			node(static_cast<std::uint16_t>(one.first_child + c), child);
+			at = static_cast<std::uint16_t>(at + out[c]);
+		}
+	}
+};
+
+panel_pens pens_for(const panel_paint& paint) {
+	panel_pens pens = paint.pens == nullptr ? default_panel_pens() : *paint.pens;
+	// `winhighlight`: the definition's own style per role, over the theme's.
+	if (paint.definition != nullptr && paint.theme != nullptr)
+		for (std::size_t r = 0; r < panel_role_count; ++r)
+			if (const std::uint32_t id = paint.definition->config.styles[r]; id != 0)
+				pens.pen[r] = paint.theme->over(id, pens.pen[r]);
+	return pens;
+}
+
+panel_chrome chrome_for(const panel_paint& paint) {
+	const panel_chrome& theme = paint.chrome == nullptr ? default_panel_chrome : *paint.chrome;
+	return paint.definition == nullptr ? theme : resolve_chrome(theme, paint.definition->config.chrome);
+}
+
+// A node's natural size.
+panel_size natural_of(const panel_paint& paint, const panel_tree& tree, const panel_chrome& chrome,
+                      std::uint16_t index) {
+	panel_size out;
+	if (index >= tree.nodes().size())
+		return out;
+	const panel_node& one = tree.nodes()[index];
+	const panel_window* window = paint.window;
+	switch (one.kind) {
+		case panel_component::list: {
+			if (window == nullptr)
+				return out;
+			out.rows = clamp_u16(static_cast<int>(std::max(window->total, window->row_count())));
+			const std::string_view marker = chrome.marker.pick(paint.ascii);
+			int prefix = (marker.empty() ? 0 : width_of(marker, paint.width) + 1)
+			             + (one.numbers ? 2 : 0) + (one.kinds ? 2 : 0);
+			int widest = 0;
+			for (std::size_t r = 0; r < window->row_count(); ++r) {
+				const panel_row& row = window->row(r);
+				int wide = 0;
+				for (std::size_t c = 0; c < row.cell_count; ++c)
+					wide += width_of(window->cell(row, c)->text, paint.width) + (c == 0 ? 0 : 1);
+				widest = std::max(widest, wide);
+			}
+			out.columns = clamp_u16(prefix + widest + (chrome.scrollbar ? 1 : 0));
+			return out;
+		}
+		case panel_component::text: {
+			if (window == nullptr)
+				return out;
+			out.rows = clamp_u16(static_cast<int>(window->row_count()));
+			for (std::size_t r = 0; r < window->row_count(); ++r)
+				if (const panel_cell* cell = window->cell(window->row(r), 0))
+					out.columns = std::max(out.columns, clamp_u16(width_of(cell->text, paint.width)));
+			return out;
+		}
+		case panel_component::input:
+			out.rows = one.input_on_line ? 0 : 1;
+			out.columns = paint.slot == nullptr ? 1 : clamp_u16(width_of(paint.slot->query, paint.width) + 1);
+			return out;
+		case panel_component::box: {
+			const bool vertical = one.axis == box_axis::vertical;
+			const bool stacked = one.axis == box_axis::stack;
+			for (std::size_t c = 0; c < one.child_count; ++c) {
+				const std::uint16_t child = static_cast<std::uint16_t>(one.first_child + c);
+				panel_size size = natural_of(paint, tree, chrome, child);
+				const panel_axis& own = tree.nodes()[child].size;
+				if (own.fixed.set()) {
+					if (vertical)
+						size.rows = own.fixed.cells;
+					else if (!stacked)
+						size.columns = own.fixed.cells;
+				}
+				if (stacked) {
+					out.rows = std::max(out.rows, size.rows);
+					out.columns = std::max(out.columns, size.columns);
+				} else if (vertical) {
+					out.rows = clamp_u16(out.rows + size.rows);
+					out.columns = std::max(out.columns, size.columns);
+				} else {
+					out.rows = std::max(out.rows, size.rows);
+					out.columns = clamp_u16(out.columns + size.columns);
+				}
+			}
+			if (one.border) {
+				out.rows = clamp_u16(out.rows + 2);
+				out.columns = clamp_u16(out.columns + 2);
+			}
+			return out;
+		}
+	}
+	return out;
+}
+
+} // namespace
+
+panel_size measure_panel(const panel_paint& paint, std::uint16_t max_columns) {
+	panel_size out;
+	if (paint.definition == nullptr)
+		return out;
+	const panel_chrome chrome = chrome_for(paint);
+	const chrome_box box = chrome_of(*paint.definition, chrome);
+	if (const panel_view_def* view = view_of(paint); view != nullptr && !view->tree.empty())
+		out = natural_of(paint, view->tree, chrome, 0);
+	out.rows = clamp_u16(out.rows + box.top + box.bottom + (chrome.shadow ? 1 : 0));
+	out.columns = clamp_u16(out.columns + box.left + box.right + (chrome.shadow ? 1 : 0));
+	out.columns = std::min(out.columns, max_columns);
+	return out;
+}
+
+std::uint16_t panel_list_rows(const panel_definition& definition, const panel_chrome& chrome,
+                              std::uint16_t rows) noexcept {
+	const panel_chrome resolved = resolve_chrome(chrome, definition.config.chrome);
+	const chrome_box box = chrome_of(definition, resolved);
+	const int taken = box.top + box.bottom + (resolved.shadow ? 1 : 0);
+	return clamp_u16(static_cast<int>(rows) - taken);
+}
+
+void render_panel(surface& into, cluster_pool& pool, const panel_paint& paint, std::uint16_t rows,
+                  std::uint16_t columns) {
+	into.cursor() = cursor_placement{};
+	into.resize(columns, rows);
+	if (paint.definition == nullptr || rows == 0 || columns == 0)
+		return;
+	static const panel_tree no_tree;
+	const panel_view_def* view = view_of(paint);
+	painter p{into, pool, paint, view == nullptr ? no_tree : view->tree, pens_for(paint),
+	          chrome_for(paint), clip_stack{rect{0, 0, rows, columns}}};
+
+	rect area{0, 0, rows, columns};
+	if (p.chrome.shadow && rows > 1 && columns > 1) {
+		area.rows = static_cast<std::uint16_t>(rows - 1);
+		area.columns = static_cast<std::uint16_t>(columns - 1);
+		const style shadow = p.pens[panel_role::shadow];
+		for (std::uint16_t r = 1; r < rows; ++r)
+			clip_fill(into, p.clips.top(), r, area.columns, columns, shadow);
+		clip_fill(into, p.clips.top(), area.rows, 1, columns, shadow);
+	}
+	const style base = p.base();
+	for (std::uint16_t r = area.row; r < area.bottom(); ++r)
+		clip_fill(into, p.clips.top(), r, area.column, clamp_u16(area.right()), base);
+
+	const chrome_box box = chrome_of(*paint.definition, p.chrome);
+	const bool framed = p.chrome.border != border_style::none;
+	if (framed)
+		p.frame(area, paint.focused ? panel_role::border_focus : panel_role::border);
+	// The header and footer: in the frame's rule, or on a row of their own.
+	if (area.rows >= 1) {
+		const std::uint16_t inset = framed ? 1 : 0;
+		const auto left = static_cast<std::uint16_t>(area.column + inset);
+		const auto right = static_cast<std::uint16_t>(area.right() - inset);
+		if (framed || box.header_row)
+			p.slots(area.row, left, right, 0, true);
+		if (framed || box.footer_row)
+			p.slots(static_cast<std::uint16_t>(area.bottom() - 1), left, right, 3, false);
+	}
+	const int inner_rows = static_cast<int>(area.rows) - box.top - box.bottom;
+	const int inner_columns = static_cast<int>(area.columns) - box.left - box.right;
+	if (inner_rows <= 0 || inner_columns <= 0 || view == nullptr || view->tree.empty())
+		return;
+	p.node(0, rect{static_cast<std::uint16_t>(area.row + box.top),
+	               static_cast<std::uint16_t>(area.column + box.left), clamp_u16(inner_rows),
+	               clamp_u16(inner_columns)});
+}
+
+void composite(surface& into, const surface& from, const rect& at, const rect& clip,
+               bool repair_edges) noexcept {
+	const rect target = intersect(intersect(at, clip),
+	                              rect{0, 0, into.rows(), into.columns()});
+	if (target.empty())
+		return;
+	for (std::uint16_t r = target.row; r < target.bottom(); ++r) {
+		const auto source_row = static_cast<std::uint16_t>(r - at.row);
+		if (source_row >= from.rows())
+			break;
+		for (std::uint16_t c = target.column; c < target.right(); ++c) {
+			const auto source_column = static_cast<std::uint16_t>(c - at.column);
+			if (source_column >= from.columns())
+				break;
+			into.at(r, c) = from.at(source_row, source_column);
+		}
+		if (!repair_edges)
+			continue;
+		// A wide cluster half-covered at either edge: blank the orphan, keeping
+		// its pen, as the overlay's box does.
+		cell& first = into.at(r, target.column);
+		if (first.glyph.is_continuation()) {
+			first.glyph = grapheme_ref::blank();
+			first.width = 1;
+		}
+		if (target.column > 0) {
+			cell& before = into.at(r, static_cast<std::uint16_t>(target.column - 1));
+			if (before.width > 1) {
+				before.glyph = grapheme_ref::blank();
+				before.width = 1;
+			}
+		}
+		const int last = target.right() - 1;
+		cell& end = into.at(r, static_cast<std::uint16_t>(last));
+		if (end.width > 1) {
+			end.glyph = grapheme_ref::blank();
+			end.width = 1;
+		}
+		if (target.right() < into.columns()) {
+			cell& after = into.at(r, static_cast<std::uint16_t>(target.right()));
+			if (after.glyph.is_continuation()) {
+				after.glyph = grapheme_ref::blank();
+				after.width = 1;
+			}
+		}
+	}
+}
+
+} // namespace lesh::leshper

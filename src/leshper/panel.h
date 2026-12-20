@@ -1,0 +1,659 @@
+#pragma once
+
+// THE PANEL (ADR-0023, #381): one primitive for everything that is not the
+// edit line. A window config (data) over a content component tree (data),
+// placed by `lay_out`, rendered into a surface of its own, composited under a
+// clip stack, and driven by a keymap layer of its own.
+//
+// WHAT IS HERE is the editor's half, pure: the types, the size rule, the
+// placement rule, the theme's chrome and pen roles, the component renderers and
+// the definitions table. No history, no `$PATH`, no Lua - `lesh_leshper` links
+// `lesh_substrate` and nothing else. The state half is `panel_state.h`; the
+// ABI verbs are registry.cpp's; the actions are panel_actions.cpp's.
+//
+// ALLOCATION. Everything below that runs per paint - measuring, placing,
+// rendering, compositing - writes into storage the caller keeps (a `surface`
+// the layout reuses, a fixed clip stack) and allocates nothing once warm. What
+// allocates is config time: defining a panel, adding a node or a column.
+
+#include "leshper/panel_state.h"
+#include "leshper/surface.h"
+#include "leshper/theme.h"
+#include "substrate/grapheme.h"
+#include "leshtl/small_string.h"
+#include "leshtl/vector.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
+
+namespace lesh::leshper {
+
+class keymap;
+
+// ===========================================================================
+// Geometry: rects and the clip stack.
+// ===========================================================================
+
+// A rectangle of cells, in whichever surface's coordinates the caller means.
+struct rect {
+	std::uint16_t row = 0;
+	std::uint16_t column = 0;
+	std::uint16_t rows = 0;
+	std::uint16_t columns = 0;
+
+	[[nodiscard]] constexpr bool empty() const noexcept { return rows == 0 || columns == 0; }
+	[[nodiscard]] constexpr int bottom() const noexcept { return row + rows; }
+	[[nodiscard]] constexpr int right() const noexcept { return column + columns; }
+	[[nodiscard]] constexpr bool contains(int r, int c) const noexcept {
+		return r >= row && r < bottom() && c >= column && c < right();
+	}
+
+	friend constexpr bool operator==(const rect&, const rect&) noexcept = default;
+};
+
+// The overlap of two rects; empty (at `a`'s corner) when they do not meet.
+[[nodiscard]] rect intersect(const rect& a, const rect& b) noexcept;
+
+// A FIXED-DEPTH CLIP STACK (cpp-tui's push/pop shape without its allocation).
+// The frame is the bottom; every push intersects with what is on top, so a
+// component can only ever narrow where it may write. A push past the depth is
+// refused and the caller draws nothing, which is the honest answer for a tree
+// nested deeper than any panel has reason to be.
+class clip_stack {
+public:
+	static constexpr std::size_t depth = 8;
+
+	explicit clip_stack(const rect& frame) noexcept { _rects[0] = frame; }
+
+	bool push(const rect& area) noexcept {
+		if (_size >= depth)
+			return false;
+		_rects[_size] = intersect(_rects[_size - 1], area);
+		++_size;
+		return true;
+	}
+	void pop() noexcept {
+		if (_size > 1)
+			--_size;
+	}
+	[[nodiscard]] const rect& top() const noexcept { return _rects[_size - 1]; }
+	[[nodiscard]] std::size_t size() const noexcept { return _size; }
+
+private:
+	std::array<rect, depth> _rects{};
+	std::size_t _size = 1;
+};
+
+// `surface::write`, clipped on all four sides: clusters wholly inside `clip`
+// are written in one call, a cluster cut by an edge is not drawn, and a row
+// outside the clip writes nothing. Answers the column after the text, as
+// though it had all been written, so a caller can lay out past the edge.
+std::uint16_t clip_write(surface& into, cluster_pool& pool, const rect& clip, std::uint16_t row,
+                         std::uint16_t column, std::string_view text, const style& pen,
+                         const grapheme::width_policy& policy);
+
+// Blanks `[from, to)` of `row` in `pen`, inside `clip`.
+void clip_fill(surface& into, const rect& clip, std::uint16_t row, std::uint16_t from,
+               std::uint16_t to, const style& pen) noexcept;
+
+// ===========================================================================
+// Size: one axis, cells or a fraction, min wins over max.
+// ===========================================================================
+
+// Cells, or a fraction of the screen in thousandths. Neither set is unset.
+struct panel_extent {
+	std::uint16_t cells = 0;
+	std::uint16_t permille = 0;
+
+	[[nodiscard]] constexpr bool set() const noexcept { return cells != 0 || permille != 0; }
+	[[nodiscard]] constexpr std::uint16_t of(std::uint16_t total) const noexcept {
+		return cells != 0 ? cells
+		                  : static_cast<std::uint16_t>(static_cast<std::uint32_t>(total) * permille / 1000u);
+	}
+
+	friend constexpr bool operator==(const panel_extent&, const panel_extent&) noexcept = default;
+};
+
+// A constraint on one axis (ADR-0023 section 1: `height`/`min_height`/
+// `max_height`). `fixed` fixes both ends.
+struct panel_axis {
+	panel_extent fixed{};
+	panel_extent min{};
+	panel_extent max{};
+
+	friend constexpr bool operator==(const panel_axis&, const panel_axis&) noexcept = default;
+};
+
+// The size one axis gets. `total` is what fractions are of (the screen),
+// `available` the room left, `content` the natural size.
+//
+// The want is `fixed`, else the content when shrinking (fzf's `~`), else
+// `max`, else everything available. Then `max` caps it and `min` raises it -
+// MIN WINS OVER MAX, cpp-tui's rule - and nothing gets more than is available.
+[[nodiscard]] std::uint16_t resolve_axis(const panel_axis& axis, std::uint16_t total,
+                                         std::uint16_t available, std::uint16_t content,
+                                         bool shrink) noexcept;
+
+// Shares `room` between `count` children along one axis (a box's layout pass,
+// and a list's column widths). `sizes[i]` is child i's constraint, `natural[i]`
+// its content, and `flex` whether it takes a share of what is left. The
+// answers go to `out`. MULTI-PASS: fixed and natural children first, then the
+// rest split evenly among the flex ones, a share clamped by its own min/max is
+// frozen and the remainder re-split, until nothing moves. Min wins over max; a
+// total past `room` is taken back from the last children first.
+void distribute(const panel_axis* sizes, const std::uint16_t* natural, const bool* flex,
+                std::size_t count, std::uint16_t total, std::uint16_t room,
+                std::uint16_t* out) noexcept;
+
+// ===========================================================================
+// The theme: pen roles and chrome.
+// ===========================================================================
+
+// The pen roles (ADR-0023 section 1). ORDERED so that every role's parent comes
+// before it: resolution is one pass.
+enum class panel_role : std::uint8_t {
+	panel,
+	border,
+	border_focus,
+	header,
+	title,
+	footer,
+	hint,
+	mode,
+	tab,
+	tab_active,
+	selection,
+	marker,
+	match,
+	number,
+	detail,
+	kind_command,
+	kind_file,
+	kind_directory,
+	kind_executable,
+	kind_symlink,
+	kind_option,
+	kind_variable,
+	kind_branch,
+	doc,
+	doc_border,
+	scrollbar,
+	scrollbar_thumb,
+	shadow,
+	scale_1,
+	scale_2,
+	scale_3,
+	scale_4,
+	scale_5,
+	count,
+};
+
+inline constexpr std::size_t panel_role_count = static_cast<std::size_t>(panel_role::count);
+
+struct panel_role_info {
+	std::string_view name;
+	panel_role parent;
+};
+
+// Names and fallbacks. A role with neither a pen nor an alias falls back to
+// its parent, so a theme that sets only `panel` is complete.
+inline constexpr std::array<panel_role_info, panel_role_count> panel_roles{{
+	{"panel", panel_role::panel},
+	{"panel.border", panel_role::panel},
+	{"panel.border.focus", panel_role::border},
+	{"panel.header", panel_role::panel},
+	{"panel.title", panel_role::header},
+	{"panel.footer", panel_role::panel},
+	{"panel.hint", panel_role::panel},
+	{"panel.mode", panel_role::panel},
+	{"panel.tab", panel_role::header},
+	{"panel.tab.active", panel_role::tab},
+	{"panel.selection", panel_role::panel},
+	{"panel.marker", panel_role::panel},
+	{"panel.match", panel_role::panel},
+	{"panel.number", panel_role::panel},
+	{"panel.detail", panel_role::panel},
+	{"panel.kind.command", panel_role::detail},
+	{"panel.kind.file", panel_role::detail},
+	{"panel.kind.directory", panel_role::detail},
+	{"panel.kind.executable", panel_role::detail},
+	{"panel.kind.symlink", panel_role::detail},
+	{"panel.kind.option", panel_role::detail},
+	{"panel.kind.variable", panel_role::detail},
+	{"panel.kind.branch", panel_role::detail},
+	{"panel.doc", panel_role::panel},
+	{"panel.doc.border", panel_role::border},
+	{"panel.scrollbar", panel_role::panel},
+	{"panel.scrollbar.thumb", panel_role::scrollbar},
+	{"panel.shadow", panel_role::panel},
+	{"panel.scale.1", panel_role::panel},
+	{"panel.scale.2", panel_role::scale_1},
+	{"panel.scale.3", panel_role::panel},
+	{"panel.scale.4", panel_role::scale_5},
+	{"panel.scale.5", panel_role::panel},
+}};
+
+// One resolved pen per role, NOT YET LAYERED: a role's own colours and
+// attributes. The renderer layers each over the row it paints on
+// (`layer_pen`), so a detail on the panel background keeps the background.
+struct panel_pens {
+	std::array<style, panel_role_count> pen{};
+
+	[[nodiscard]] const style& operator[](panel_role role) const noexcept {
+		return pen[static_cast<std::size_t>(role)];
+	}
+	[[nodiscard]] style& operator[](panel_role role) noexcept {
+		return pen[static_cast<std::size_t>(role)];
+	}
+
+	friend bool operator==(const panel_pens&, const panel_pens&) noexcept = default;
+};
+
+// `top` over `base`: a colour `top` leaves at the terminal default is
+// `base`'s, and the attributes add.
+[[nodiscard]] constexpr style layer_pen(const style& top, const style& base) noexcept {
+	style out = base;
+	if (top.fg.kind != color_kind::terminal_default)
+		out.fg = top.fg;
+	if (top.bg.kind != color_kind::terminal_default)
+		out.bg = top.bg;
+	out.attrs |= top.attrs;
+	return out;
+}
+
+// The default theme's pens, with no user theme over them: own rows, then
+// aliases (to the aliased role's default row), then parents.
+[[nodiscard]] const panel_pens& default_panel_pens() noexcept;
+
+// The pens a theme gives the roles. `ids` are the interned ids of the role
+// names (0 for one never interned, which takes the default). A known id is the
+// theme's (aliases included, `style_table::over`); an interned but unknown one
+// - a user unbound it and it aliases nothing - falls back to its parent.
+void resolve_panel_pens(const style_table& theme,
+                        const std::array<std::uint32_t, panel_role_count>& ids,
+                        panel_pens& out) noexcept;
+
+// A glyph and its ASCII fallback (ADR-0023: every glyph is a pair).
+struct glyph_pair {
+	std::string_view unicode;
+	std::string_view ascii;
+
+	[[nodiscard]] constexpr std::string_view pick(bool use_ascii) const noexcept {
+		return use_ascii ? ascii : unicode;
+	}
+
+	friend constexpr bool operator==(const glyph_pair&, const glyph_pair&) noexcept = default;
+};
+
+enum class border_style : std::uint8_t { none, single, rounded, double_line, heavy, custom };
+
+// Eight corner and edge glyphs and the four junctions a title, a tab strip or
+// a doc box needs where it meets the frame.
+struct border_glyphs {
+	glyph_pair top_left, top, top_right, left, right, bottom_left, bottom, bottom_right;
+	glyph_pair tee_left, tee_right, tee_down, tee_up;
+
+	friend constexpr bool operator==(const border_glyphs&, const border_glyphs&) noexcept = default;
+};
+
+// The glyphs of a named style; `custom` and `none` answer `single`'s, and a
+// caller asks `border_style::none` before drawing any.
+[[nodiscard]] const border_glyphs& border_glyphs_of(border_style style) noexcept;
+
+enum class panel_align : std::uint8_t { left, center, right };
+
+// What a row's kind column shows (B4: letters by default).
+enum class panel_item_kind : std::uint8_t {
+	none,
+	command,
+	file,
+	directory,
+	executable,
+	symlink,
+	option,
+	variable,
+	branch,
+	count,
+};
+
+inline constexpr std::size_t panel_item_kind_count = static_cast<std::size_t>(panel_item_kind::count);
+
+// The role a kind's marker wears.
+[[nodiscard]] panel_role kind_role(panel_item_kind kind) noexcept;
+
+// THE CHROME: the theme's non-colour half (ADR-0023 section 1).
+struct panel_chrome {
+	border_style border = border_style::none;
+	border_glyphs custom{};
+	panel_align title_align = panel_align::left;
+	panel_align footer_align = panel_align::left;
+	// Top, right, bottom, left.
+	std::array<std::uint8_t, 4> padding{};
+	bool scrollbar = false;
+	glyph_pair track{"│", "|"};
+	glyph_pair thumb{"▐", "#"};
+	// The selection marker; empty is the reverse-video bar alone.
+	glyph_pair marker{};
+	std::array<glyph_pair, panel_item_kind_count> kinds{{
+		{"", ""},
+		{"c", "c"},
+		{"f", "f"},
+		{"d", "d"},
+		{"x", "x"},
+		{"l", "l"},
+		{"o", "o"},
+		{"v", "v"},
+		{"b", "b"},
+	}};
+	// A one-cell offset shadow, painted with `panel.shadow`.
+	bool shadow = false;
+
+	friend constexpr bool operator==(const panel_chrome&, const panel_chrome&) noexcept = default;
+};
+
+// The theme's chrome when nothing overrides it: B11's default, no border and
+// no scrollbar.
+inline constexpr panel_chrome default_panel_chrome{};
+
+// A PER-PANEL OVERRIDE (Neovim's border + winhighlight model): the fields
+// whose bit is set replace the theme's for this panel only.
+struct panel_chrome_override {
+	enum field : std::uint32_t {
+		border = 1u << 0,
+		padding = 1u << 1,
+		scrollbar = 1u << 2,
+		marker = 1u << 3,
+		shadow = 1u << 4,
+		title_align = 1u << 5,
+		footer_align = 1u << 6,
+	};
+	std::uint32_t set = 0;
+	panel_chrome values{};
+
+	friend constexpr bool operator==(const panel_chrome_override&,
+	                                 const panel_chrome_override&) noexcept = default;
+};
+
+[[nodiscard]] panel_chrome resolve_chrome(const panel_chrome& theme,
+                                          const panel_chrome_override& over) noexcept;
+
+// ===========================================================================
+// The window config.
+// ===========================================================================
+
+enum class panel_placement : std::uint8_t { below, above, floating };
+enum class panel_relative : std::uint8_t { cursor, word_start, line, prompt };
+enum class panel_anchor : std::uint8_t { nw, ne, sw, se };
+
+// What a header or footer slot shows.
+enum class panel_slot_kind : std::uint8_t { none, literal, label, tabs, position, hints };
+
+struct panel_slot_spec {
+	panel_slot_kind kind = panel_slot_kind::none;
+	tl::small_string text;   // a literal's bytes
+};
+
+// The slots, left/centre/right of the header then of the footer.
+enum class panel_slot : std::uint8_t {
+	header_left,
+	header_center,
+	header_right,
+	footer_left,
+	footer_center,
+	footer_right,
+	count,
+};
+
+inline constexpr std::size_t panel_slot_count = static_cast<std::size_t>(panel_slot::count);
+
+// THE WINDOW CONFIG IS DATA (ADR-0023 section 1), named after `nvim_open_win`.
+struct panel_config {
+	panel_placement placement = panel_placement::below;
+	panel_relative relative = panel_relative::cursor;
+	panel_anchor anchor = panel_anchor::nw;
+	std::int16_t row = 0;
+	std::int16_t column = 0;
+	// The band default: half the screen at most (`pager_row_budget`'s rule).
+	panel_axis height{{}, {}, {0, 500}};
+	panel_axis width{};
+	bool shrink = true;
+	panel_chrome_override chrome{};
+	std::int16_t zindex = 50;
+	bool focusable = true;
+	bool modal = false;
+	bool transient = true;
+	// The keymap pushed while the panel is focused; empty is none.
+	tl::small_string keys;
+	// `winhighlight`: an interned style id per role, 0 for the theme's.
+	std::array<std::uint32_t, panel_role_count> styles{};
+	// What the rows are; the host interprets it. 0 is a static panel.
+	std::uint32_t source = 0;
+};
+
+// ===========================================================================
+// Components: a tree stored as a flat node array.
+// ===========================================================================
+
+enum class panel_component : std::uint8_t { box, list, text, input };
+enum class box_axis : std::uint8_t { vertical, horizontal, stack };
+enum class panel_formatter : std::uint8_t { text, duration, age, count, path };
+
+inline constexpr std::uint16_t no_node = 0xFFFFu;
+
+// One list column: a width rule (fixed, min/max, or flex when neither is set),
+// an alignment, the formatter the host fills it through, and a theme scale.
+struct panel_column {
+	panel_axis width{};
+	panel_align align = panel_align::left;
+	panel_formatter format = panel_formatter::text;
+	// Thresholds mapping a value to `panel.scale.1`..`.5`; unused when `scaled`
+	// is false.
+	std::array<std::int64_t, 4> scale{};
+	bool scaled = false;
+	// The role the cell wears under its own style id.
+	panel_role role = panel_role::panel;
+};
+
+// One node: a kind, its options, its parent and a child range. Children are
+// CONTIGUOUS (`panel_tree::add` refuses otherwise), so a box reads its
+// children as one run.
+struct panel_node {
+	panel_component kind = panel_component::box;
+	std::uint16_t parent = no_node;
+	std::uint16_t first_child = 0;
+	std::uint16_t child_count = 0;
+	// The node's size along its parent box's axis; neither end set is flex.
+	panel_axis size{};
+
+	// box
+	box_axis axis = box_axis::vertical;
+	bool border = false;
+
+	// list
+	std::uint16_t first_column = 0;
+	std::uint16_t column_count = 0;
+	bool bottom = false;      // `layout = bottom`: row 0 next to the input
+	bool numbers = false;     // quick-pick labels 1..9 on the nearest rows
+	bool kinds = false;       // the kind column
+	bool multi_column = false; // the pager's row-major grid
+	// Which column's text an accept takes.
+	std::uint16_t value_column = 0;
+
+	// text
+	bool wrap = false;
+	panel_role text_role = panel_role::panel;
+
+	// input
+	bool input_on_line = true;  // on the edit line; else inside the panel
+};
+
+// A component tree plus its list columns.
+class panel_tree {
+public:
+	// Appends a node under `parent` (`no_node` for the root, which must be
+	// first). Refused - `no_node` answered - when the parent is not a box,
+	// when the root is added twice, or when the parent's children would stop
+	// being contiguous.
+	std::uint16_t add(const panel_node& node, std::uint16_t parent = no_node);
+
+	// Appends a column to list `node`; refused (false) for a node that is not a
+	// list or whose columns would stop being contiguous.
+	bool add_column(std::uint16_t node, const panel_column& column);
+
+	[[nodiscard]] const tl::vector<panel_node>& nodes() const noexcept { return _nodes; }
+	[[nodiscard]] const tl::vector<panel_column>& columns() const noexcept { return _columns; }
+	[[nodiscard]] bool empty() const noexcept { return _nodes.empty(); }
+
+private:
+	tl::vector<panel_node> _nodes;
+	tl::vector<panel_column> _columns;
+};
+
+// A view (atuin's tabs): a tree plus a source. `name` is its tab label.
+struct panel_view_def {
+	tl::small_string name;
+	panel_tree tree;
+	std::uint32_t source = 0;
+};
+
+// ===========================================================================
+// Definitions: config time, on the registry.
+// ===========================================================================
+
+struct panel_definition {
+	tl::small_string name;
+	panel_config config;
+	tl::vector<panel_view_def> views;
+	std::array<panel_slot_spec, panel_slot_count> slots{};
+	// KEY HINTS, derived when the keymap or the definition changes and never at
+	// paint: `<key>: label, ...` for every entry of the panel's keymap whose
+	// action has a hint label.
+	tl::small_string hints;
+};
+
+// The hint label an action carries (`exit`, `run`, ...), or empty.
+[[nodiscard]] std::string_view panel_action_hint(std::string_view action) noexcept;
+
+// `<key>: label, <key>: label` for `map`'s entries whose action has a hint,
+// in the keymap's order. Into `out`, cleared first.
+void derive_hints(const keymap& map, tl::small_string& out);
+
+// The definitions, by id (index + 1). Redefining a name keeps its id.
+class panel_registry {
+public:
+	// Defines (or redefines) `name`; answers its id.
+	std::uint32_t define(std::string_view name, const panel_config& config);
+
+	[[nodiscard]] panel_definition* find(std::uint32_t id) noexcept {
+		return id == 0 || id > _defs.size() ? nullptr : &_defs[id - 1];
+	}
+	[[nodiscard]] const panel_definition* find(std::uint32_t id) const noexcept {
+		return id == 0 || id > _defs.size() ? nullptr : &_defs[id - 1];
+	}
+	[[nodiscard]] std::uint32_t id_of(std::string_view name) const noexcept;
+	[[nodiscard]] std::size_t size() const noexcept { return _defs.size(); }
+
+	// The interned ids of the role names, filled on the first define.
+	std::array<std::uint32_t, panel_role_count> role_ids{};
+	bool roles_interned = false;
+
+private:
+	tl::vector<panel_definition> _defs;
+};
+
+// ===========================================================================
+// Formatters: run when the window is FILLED, never at paint.
+// ===========================================================================
+
+// `1.2s`, `350ms`, `2m05s`, `1h02m`. Into `out`, cleared first.
+void format_duration(std::int64_t milliseconds, tl::small_string& out);
+// `now`, `45s ago`, `3m ago`, `5h ago`, `3d ago`, `2w ago`, `1y ago`.
+void format_age(std::int64_t seconds, tl::small_string& out);
+// `999`, `1.2k`, `34k`, `1.2M`.
+void format_count(std::int64_t value, tl::small_string& out);
+
+// The scale role `value` lands on under `column`'s thresholds: `scale.1`
+// below the first, `scale.5` at or past the last. `column.role` when the
+// column is not scaled.
+[[nodiscard]] panel_role scale_role(const panel_column& column, std::int64_t value) noexcept;
+
+// ===========================================================================
+// Placement (ADR-0023 section 3).
+// ===========================================================================
+
+// The most rows a band may take: `height` against the screen, with `available`
+// rows left (the edit line keeps one). Shrinking bands are measured first and
+// rendered at most this tall.
+[[nodiscard]] std::uint16_t band_rows(const panel_config& config, std::uint16_t terminal_rows,
+                                      std::uint16_t available, std::uint16_t content) noexcept;
+
+// Where a float goes.
+struct float_placement {
+	bool shown = false;
+	rect at{};                // screen coordinates
+	std::uint16_t grow = 0;   // rows past `frame_rows` the frame must grow by
+	bool flipped = false;
+};
+
+// THE FLOAT RULE, the overlay's generalised by anchor and constraint. The
+// anchor point is the TOP-LEFT CORNER of cell (`anchor_row`, `anchor_column`)
+// moved by the config's `row`/`col`; the config's corner sits on it. Tried in
+// order:
+//   1. the requested corner, which may grow the frame downward (never past the
+//      terminal's height);
+//   2. the same size, flipped vertically, into rows the frame already owns;
+//   3. shrunk toward `min_height` in the requested direction;
+//   4. shrunk in the flipped direction, into owned rows;
+//   5. not shown.
+// Horizontally it shifts left to stay on screen. It never goes above row 0:
+// rows above the frame's origin are scrollback.
+[[nodiscard]] float_placement place_float(const panel_config& config, std::uint16_t content_rows,
+                                          std::uint16_t content_columns, std::uint16_t anchor_row,
+                                          std::uint16_t anchor_column, std::uint16_t frame_rows,
+                                          std::uint16_t terminal_rows,
+                                          std::uint16_t terminal_columns) noexcept;
+
+// ===========================================================================
+// Rendering a panel into a surface of its own.
+// ===========================================================================
+
+// Everything a panel's picture depends on, borrowed for one paint.
+struct panel_paint {
+	const panel_definition* definition = nullptr;
+	const panel_slot_state* slot = nullptr;
+	const panel_window* window = nullptr;
+	const panel_pens* pens = nullptr;          // null: the default pens
+	const panel_chrome* chrome = nullptr;      // null: the default chrome
+	const style_table* theme = nullptr;        // a cell's style id; null: none
+	bool ascii = false;
+	bool focused = false;
+	grapheme::width_policy width{};
+};
+
+struct panel_size {
+	std::uint16_t rows = 0;
+	std::uint16_t columns = 0;
+};
+
+// The panel's natural size, chrome included, no wider than `max_columns`.
+[[nodiscard]] panel_size measure_panel(const panel_paint& paint, std::uint16_t max_columns);
+
+// The picture, `rows` x `columns` (the shadow, when on, inside that), into
+// `into`, which is resized and cleared - its cells reused (#293).
+void render_panel(surface& into, cluster_pool& pool, const panel_paint& paint,
+                  std::uint16_t rows, std::uint16_t columns);
+
+// How many list rows a panel `rows` tall shows once its chrome is paid for:
+// the window the editor asks the host for.
+[[nodiscard]] std::uint16_t panel_list_rows(const panel_definition& definition,
+                                            const panel_chrome& chrome, std::uint16_t rows) noexcept;
+
+// Copies `from` into `into` at `at`'s corner, under `clip`. A float's copy
+// also blanks a wide cluster it cut in half at either edge, so every row stays
+// a well-formed grid.
+void composite(surface& into, const surface& from, const rect& at, const rect& clip,
+               bool repair_edges) noexcept;
+
+} // namespace lesh::leshper

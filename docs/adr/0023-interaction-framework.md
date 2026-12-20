@@ -259,10 +259,18 @@ both data in `src/leshper/theme.h` and both free of shell vocabulary:
   | `panel.kind.command` | `command.builtin` | palette 2 |
   | `panel.kind.variable` | `expansion.parameter` | palette 6 |
   | `panel.kind.option`, `panel.mode` | `keyword` | palette 5 |
-  | `panel.kind.file`, `.directory`, `.executable`, `.symlink` | the FILE palette (`LS_COLORS`, #229) | the user's `di`/`ex`/`ln`/`fi` |
+  | `panel.kind.file`, `.directory`, `.executable`, `.symlink` | `path.file`, `path.directory`, `path.executable`, `path.link` (owner amendment, below) | none / palette 4 / 2 / 6, bold as ls's `di`/`ex`/`ln` defaults |
   | `panel.border`, `panel.detail`, `panel.hint`, `panel.number`, `panel.header`, `panel.footer`, `panel.scrollbar` | `comment` | palette 8 |
   | `panel.scale.1` / `.3` / `.5` | `command.builtin` / `string.single` / `command.unknown` | palette 2 / 3 / 1 |
   | `panel.match` | none: bold + underline, today's picker pen | no colour |
+
+  **File kinds do not default to `LS_COLORS`** (owner amendment,
+  2026-12-21). The theme gains the roles `path.directory`, `path.file`,
+  `path.executable` and `path.link`, and the panel's file kinds alias them.
+  `LS_COLORS` becomes the opt-in (`colors = "ls"`). Until that option lands,
+  the below-the-line completion menu keeps today's `colors` behaviour, so step
+  2's grids do not move; making the highlighter paint a typed path argument
+  with the `path.*` roles is a separate follow-up.
 
   Second, **the two pens with no existing role use ANSI palette slots**, which
   every terminal colour scheme defines, so a panel follows the terminal's

@@ -2187,6 +2187,17 @@ void event_loop::render() {
 		in.theme = &_theme;
 	}
 
+	// THE PANELS (ADR-0023, #381): the state's open ones with the registry's
+	// definitions, and their pens resolved through the same theme. Gated on one
+	// being open, so a plain repaint pays one emptiness test.
+	if (!_state.panels.open.empty() && _registry != nullptr) {
+		leshper::attach_panels(in, _state, _registry->panels);
+		if (_registry->panels.roles_interned) {
+			leshper::resolve_panel_pens(_theme, _registry->panels.role_ids, _panel_pens);
+			in.panel_pen = &_panel_pens;
+		}
+	}
+
 	// THE FILE PALETTE, RESOLVED PER PAINT AND HANDED DOWN (#229). This is the
 	// one place the two sides can meet: the pager colours by `(kind, name)`
 	// through a palette it is handed and cannot name `LS_COLORS` itself -
@@ -2279,7 +2290,7 @@ void event_loop::render() {
 	}
 
 	// A swap of two layouts trades their vectors' storage, and allocates nothing.
-	std::swap(_previous, _next);
+	swap(_previous, _next);  // layout's own: the used panel slots only
 	_have_previous = true;
 	// The input beside the picture, so the next repaint can ask where the
 	// terminal has since moved this frame's top row to (#185). `assign` into
