@@ -116,3 +116,22 @@ x=1; { echo ${x}}
 
 --- functions prints |&, &| and time as zsh does
 f() { a |& b; c &!; time d; nocorrect e }; functions f
+
+# --- read -u, -t, -e, -E ----------------------------------------------------------
+
+--- read -u reads another descriptor
+read -u 3 x 3<<<"from three"; echo $x
+
+--- read -t fails when nothing comes in time
+/bin/sleep 1 | { read -t 0.1 x; echo "st=$? x=$x" }
+
+--- read -e echoes and assigns nothing
+x=old; echo hi | { read -e x; echo "x=$x" }
+
+--- read -E echoes and assigns
+echo hi | { read -E x; echo "x=$x" }
+
+--- a coprocess read with a timeout, echoed
+coproc { read -et 5 || echo KILLED }
+print -p done
+read -et 6 -p

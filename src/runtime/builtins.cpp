@@ -17,6 +17,8 @@
 #include <cctype>
 #include <charconv>
 #include <cerrno>
+#include <cstdlib>
+#include <poll.h>
 #include <cstdint>
 #include <csignal>
 #include <cstdio>
@@ -2317,6 +2319,9 @@ struct read_opts {
 	std::string_view delimiter{"\n"}; // -d
 	std::string_view fd;              // -u: ksh's, bash's and zsh's descriptor
 	bool coprocess = false;           // -p: zsh's coprocess
+	std::string_view timeout;         // -t: seconds to wait for the first byte
+	bool echo_only = false;           // -e: zsh's, echo the line, assign nothing
+	bool echo = false;                // -E: zsh's, echo the line and assign it
 };
 
 constexpr auto kRead = args::spec<read_opts>(
@@ -2327,7 +2332,13 @@ constexpr auto kRead = args::spec<read_opts>(
 	args::option{'u', args::field<&read_opts::fd>, args::value("FD")}
 		.help("read from descriptor FD rather than standard input"),
 	args::option{'p', args::field<&read_opts::coprocess>}
-		.help("read from the coprocess (zsh)"));
+		.help("read from the coprocess (zsh)"),
+	args::option{'t', args::field<&read_opts::timeout>, args::value("SECONDS")}
+		.help("fail if no input arrives within SECONDS"),
+	args::option{'e', args::field<&read_opts::echo_only>}
+		.help("echo the line to standard output and assign nothing (zsh)"),
+	args::option{'E', args::field<&read_opts::echo>}
+		.help("echo the line to standard output as well (zsh)"));
 
 builtin_result builtin_read(shell_state& state, char** argv) {
 	// POSIX: reads ONE line, splits it on IFS, and assigns to the named variables
@@ -2364,6 +2375,28 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 			return {1};
 		}
 	}
+	// `-t SECONDS`: nothing arriving in time fails with nothing assigned.
+	if (!parsed.opts.timeout.empty()) [[unlikely]] {
+		char* end = nullptr;
+		const tl::small_string text{parsed.opts.timeout};
+		const double seconds = std::strtod(text.c_str(), &end);
+		if (end == text.c_str() || *end != '\0' || seconds < 0) {
+			report("read: %.*s: invalid timeout specification",
+			       static_cast<int>(parsed.opts.timeout.size()), parsed.opts.timeout.data());
+			return {1};
+		}
+		pollfd ready{fd, POLLIN, 0};
+		const int ms = seconds > 2e6 ? 2000000000 : static_cast<int>(seconds * 1000.0);
+		int got = 0;
+		while ((got = ::poll(&ready, 1, ms)) == -1 && errno == EINTR) {
+		}
+		if (got <= 0)
+			return {1};
+	}
+	// zsh's `-e` and `-E`; bash's `-e` is readline, which reads as without it.
+	const bool zsh_echo = state.current_emulation().shell != emulation::bash;
+	const bool echo_line = zsh_echo && (parsed.opts.echo || parsed.opts.echo_only);
+	const bool assign_none = zsh_echo && parsed.opts.echo_only;
 
 	read_scratch* scratch = &shared_read_scratch();
 	read_scratch own;
@@ -2399,6 +2432,13 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	// reached without newline"). Returning early on EOF is what left every variable
 	// UNSET.
 	const int status = line.at_eof ? 1 : 0;
+	if (echo_line) [[unlikely]] {
+		std::fwrite(line.text.data(), 1, line.text.size(), stdout);
+		std::fputc('\n', stdout);
+		std::fflush(stdout);
+		if (assign_none)
+			return {status};
+	}
 
 	// No operands: bash, ksh and zsh assign REPLY; dash makes it an error. Kept
 	// because no conformance assertion covers it and `while read; do` is common.
