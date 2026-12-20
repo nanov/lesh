@@ -8,6 +8,7 @@
 #include <cstring>
 #include <ctime>
 
+#include <poll.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 
@@ -59,8 +60,8 @@ std::atomic<std::uint64_t> g_lock_attempts{0};
 //
 // NEVER A BLOCKING `flock` (#366). A blocking one waits as long as the holder
 // holds, and a sibling stopped with ^Z mid-compaction holds forever. `LOCK_NB`
-// polled with a doubling sleep answers within the budget plus one sleep step
-// (16 ms at most), and the first try costs exactly what a blocking `flock` on
+// polled with a doubling sleep (1 ms to 16) answers within the budget plus one
+// millisecond, and the first try costs exactly what a blocking `flock` on
 // an uncontended file did: one syscall.
 [[nodiscard]] lock_result maybe_lock(int fd, int how, double wait_seconds) noexcept {
 	if (fd < 0)
@@ -72,10 +73,9 @@ std::atomic<std::uint64_t> g_lock_attempts{0};
 
 	g_lock_attempts.fetch_add(1, std::memory_order_relaxed);
 
-	constexpr long k_first_step_ns = 500'000;      // 0.5 ms
-	constexpr long k_last_step_ns = 16'000'000;    // 16 ms
+	constexpr int k_last_step_ms = 16;
 	double began = -1.0;
-	long step_ns = k_first_step_ns;
+	int step_ms = 1;
 	for (;;) {
 		if (::flock(fd, how | LOCK_NB) == 0)
 			return lock_result::held;
@@ -96,13 +96,12 @@ std::atomic<std::uint64_t> g_lock_attempts{0};
 			         now - began);
 			return lock_result::busy;
 		}
-		const double step = std::min(static_cast<double>(step_ns) / 1e9, left);
-		struct ::timespec pause {
-			.tv_sec = 0, .tv_nsec = static_cast<long>(step * 1e9),
-		};
-		while (::nanosleep(&pause, &pause) != 0 && errno == EINTR) {
-		}
-		step_ns = std::min(step_ns * 2, k_last_step_ns);
+		// `poll` with no descriptors as the sleep: already in the binary's
+		// import table, where `nanosleep` would be one more (#357). An EINTR
+		// just ends the step early; the loop re-reads the clock.
+		const int step = std::max(1, std::min(step_ms, static_cast<int>(left * 1000.0) + 1));
+		(void)::poll(nullptr, 0, step);
+		step_ms = std::min(step_ms * 2, k_last_step_ms);
 	}
 }
 

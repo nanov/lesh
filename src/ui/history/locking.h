@@ -194,7 +194,7 @@ enum class lock_result : std::uint8_t {
 inline constexpr double k_lock_wait_seconds = 0.25;
 
 // `flock(fd, LOCK_EX)` / `flock(fd, LOCK_SH)`, never waiting longer than
-// `wait_seconds`: `LOCK_NB`, then a poll with backoff from half a millisecond
+// `wait_seconds`: `LOCK_NB`, then a poll with backoff from one millisecond
 // to sixteen while a sibling holds it, then `busy`. A budget of 0 is one try.
 //
 // LOCK_EX for an append, a compaction or a vacuum; LOCK_SH for the moment a
