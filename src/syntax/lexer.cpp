@@ -987,10 +987,9 @@ token lexer::lex_word(lex_mode mode) noexcept {
 	// In a here-document delimiter, quoting still delimits (it decides whether the
 	// body is expanded) but nothing else is special.
 	const bool operators_terminate = (mode != lex_mode::here_doc_delimiter);
-	const bool conditional = mode == lex_mode::conditional ||
-	                         mode == lex_mode::conditional_operand ||
-	                         mode == lex_mode::case_pattern ||
-	                         mode == lex_mode::conditional_regex;
+	// The three conditional modes and case_pattern, which lex_mode keeps last
+	// and together so this is one range test.
+	const bool conditional = mode >= lex_mode::conditional;
 	const bool regex = mode == lex_mode::conditional_regex;
 	int groups = 0;  // open `(` of a conditional's word
 
@@ -1557,6 +1556,18 @@ uint32_t subscript_end(std::string_view text, uint32_t open, bool inside_double_
 	return open;
 }
 
+// One `|`, where a case pattern (lex_mode::case_pattern) reads `||` as two.
+[[gnu::noinline]] token lexer::single_pipe(bool skipped) noexcept {
+	token t;
+	t.kind = token_kind::pipe;
+	t.offset = _position;
+	t.length = 1;
+	++_position;
+	if (skipped)
+		t.flags |= flag_preceded_by_blank;
+	return t;
+}
+
 token lexer::next(lex_mode mode) noexcept {
 	_incomplete = false;
 	_too_deep = false;
@@ -1679,25 +1690,16 @@ token lexer::next(lex_mode mode) noexcept {
 	// rather than the operator; every other terminator is the operator it always
 	// is (ADR-0017).
 	const bool regex = mode == lex_mode::conditional_regex;
-	if (mode == lex_mode::case_pattern) [[unlikely]] {
-		if (c == '|') {
-			token t;
-			t.kind = token_kind::pipe;
-			t.offset = _position;
-			t.length = 1;
-			++_position;
-			if (skipped)
-				t.flags |= flag_preceded_by_blank;
-			return t;
-		}
-		token t = is_word_terminator(c) && c != '(' ? lex_operator() : lex_word(mode);
-		if (skipped)
-			t.flags |= flag_preceded_by_blank;
-		return t;
-	}
+	const bool terminator = is_word_terminator(c);
+	// A case pattern (zsh's): outside a group `|` is one `|`, a `(` begins a
+	// word, and every other terminator is the operator it always is. lex_word
+	// and lex_operator keep ONE call site each, so both stay inlined here.
+	if (terminator && mode == lex_mode::case_pattern && c == '|') [[unlikely]]
+		return single_pipe(skipped);
 	const bool operator_here =
-		is_word_terminator(c) &&
+		terminator &&
 		(mode == lex_mode::command || mode == lex_mode::conditional ||
+		 (mode == lex_mode::case_pattern && c != '(') ||
 		 ((mode == lex_mode::conditional_operand || regex) && c != '(' &&
 		  !(regex && c == '|' && peek(1) != '|') &&
 		  !(c == '<' && scan_numeric_range(_position) != 0)));

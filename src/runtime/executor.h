@@ -386,7 +386,7 @@ private:
 	int run_repeat(const syntax::tree& t, syntax::node_index n);
 	// One clause of an arithmetic command: 0 for non-zero, 1 for zero, 2 for
 	// an expression the evaluator refused. A blank clause is `empty_status`.
-	int arith_clause(std::string_view text, int empty_status);
+	int arith_clause(std::string_view text, int empty_status, bool blank_is_zero = false);
 	int run_case(const syntax::tree& t, syntax::node_index n);
 	// `[[ ... ]]` (#320), in conditional.cpp. Each helper answers 0 for true, 1
 	// for false and anything else for an error that ends the evaluation.
@@ -463,7 +463,16 @@ private:
 	// The builtins the executor owns - `command`, `exec`, `wait`, `eval` and `.`.
 	// False when the name is none of them. See the definition, and
 	// builtin_home::executor in runtime/builtins.h.
+	// The test is here and the work out of line: every builtin asks, nearly
+	// none is one of these, and the body's frame was paid by all of them.
 	[[nodiscard]] bool try_run_executor_builtin(
+		const syntax::tree& t, syntax::node_index n, tl::arena_array<char*>& argv,
+		const tl::arena_array<std::string_view>& assignments, const command_prefix& cmd,
+		const builtin_lookup& builtin, int& status) {
+		return builtin.in_executor != executor_builtin::none &&
+		       run_executor_builtin(t, n, argv, assignments, cmd, builtin, status);
+	}
+	bool run_executor_builtin(
 		const syntax::tree& t, syntax::node_index n, tl::arena_array<char*>& argv,
 		const tl::arena_array<std::string_view>& assignments, const command_prefix& cmd,
 		const builtin_lookup& builtin, int& status);

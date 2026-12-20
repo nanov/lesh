@@ -724,8 +724,8 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 
 // Whether `>&target` names a file rather than a descriptor: zsh's and bash's
 // reading, not the sh preset's, of a target that is not `-` and not digits.
-bool tree_walking_executor::names_a_file(std::string_view target) const noexcept {
-	if ((_state.grammar_options() & syntax::alias_source::amp_redirects) == 0 || target == "-" ||
+[[gnu::noinline]] bool tree_walking_executor::names_a_file(std::string_view target) const noexcept {
+	if (_state.current_emulation().shell == emulation::sh || target == "-" ||
 	    target.empty())
 		return false;
 	for (const char c : target)
@@ -735,7 +735,7 @@ bool tree_walking_executor::names_a_file(std::string_view target) const noexcept
 }
 
 // Standard output onto `target` as `op` opens it, and standard error a copy.
-bool tree_walking_executor::redirect_both(token_kind op, std::string_view target,
+[[gnu::noinline]] bool tree_walking_executor::redirect_both(token_kind op, std::string_view target,
                                           tl::arena_array<saved_fd>* restore,
                                           redirect_walk& walk) {
 	if (!save_once(STDOUT_FILENO, restore, walk) || !save_once(STDERR_FILENO, restore, walk))
@@ -2733,7 +2733,7 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 	return status;
 }
 
-uint32_t tree_walking_executor::last_function_name(const tree& t, uint32_t first) noexcept {
+[[gnu::noinline]] uint32_t tree_walking_executor::last_function_name(const tree& t, uint32_t first) noexcept {
 	uint32_t last = first;
 	for (uint32_t i = first + 1; i < t.token_count(); ++i) {
 		const token& w = t.token_at(i);
@@ -2744,7 +2744,7 @@ uint32_t tree_walking_executor::last_function_name(const tree& t, uint32_t first
 	return last;
 }
 
-int tree_walking_executor::run_for_several(const tree& t, node_index n, uint32_t name_token,
+[[gnu::noinline]] int tree_walking_executor::run_for_several(const tree& t, node_index n, uint32_t name_token,
                                            const tl::arena_array<std::string_view>& items) {
 	const node& self = t[n];
 	tl::arena_blocks blocks{_pool};
@@ -2829,7 +2829,7 @@ bool read_select_line(tl::string& line) {
 
 } // namespace
 
-int tree_walking_executor::run_select(const tree& t, node_index n, std::string_view var,
+[[gnu::noinline]] int tree_walking_executor::run_select(const tree& t, node_index n, std::string_view var,
                                       const tl::arena_array<std::string_view>& items) {
 	const node& self = t[n];
 	if (items.empty())
@@ -2887,7 +2887,7 @@ int tree_walking_executor::run_select(const tree& t, node_index n, std::string_v
 // TRY_BLOCK_ERROR 1 for an error and 0 otherwise, and then goes on; an error
 // is forgotten instead when the always list set TRY_BLOCK_ERROR to 0. An
 // ending of the always list's own wins. The status is the try list's.
-int tree_walking_executor::run_try_always(const tree& t, node_index n) {
+[[gnu::noinline]] int tree_walking_executor::run_try_always(const tree& t, node_index n) {
 	const node& self = t[n];
 	if (self.children_count < 2)
 		return self.children_count == 0 ? 0 : run_node(t, t.child_of(self, 0));
@@ -2933,12 +2933,13 @@ int tree_walking_executor::run_try_always(const tree& t, node_index n) {
 // a non-zero value, 1 for zero, 2 for an expression the evaluator refused -
 // which, unlike `$((1/0))`, ends nothing: zsh carries on at the next command.
 // An empty `(( ))` is zero, so 1; an empty TEST in a `for (( ))` is true.
-int tree_walking_executor::arith_clause(std::string_view text, int empty_status) {
+int tree_walking_executor::arith_clause(std::string_view text, int empty_status,
+                                       bool blank_is_zero) {
 	if (text.find_first_not_of(" \t\n") == std::string_view::npos)
 		return empty_status;
 	expander ex = make_expander();
 	int64_t value = 0;
-	if (ex.evaluate_arithmetic_command(text, value) != expansion_status::ok)
+	if (ex.evaluate_arithmetic_command(text, value, blank_is_zero) != expansion_status::ok)
 		return 2;
 	return value != 0 ? 0 : 1;
 }
@@ -3004,12 +3005,13 @@ int tree_walking_executor::run_for_arith(const tree& t, node_index n) {
 	const std::string_view test = interior.substr(first_semi + 1, second_semi - first_semi - 1);
 	const std::string_view step = interior.substr(second_semi + 1);
 
-	if (arith_clause(init, 0) == 2)
+	// Any clause may expand to nothing in zsh: `for (( $(true); ; ))`.
+	if (arith_clause(init, 0, /*blank_is_zero=*/true) == 2)
 		return 2;
 	const loop_scope inside{*this};
 	int status = 0;
 	for (uint64_t iteration = 0; iteration < kMaxLoopIterations; ++iteration) {
-		const int cond = arith_clause(test, 0);
+		const int cond = arith_clause(test, 0, /*blank_is_zero=*/true);
 		if (cond == 2)
 			return 2;
 		if (cond != 0)
@@ -3022,7 +3024,7 @@ int tree_walking_executor::run_for_arith(const tree& t, node_index n) {
 			if (!consume_loop_flow(should_break) || should_break || _flow != control_flow::normal)
 				return status;
 		}
-		if (arith_clause(step, 0) == 2)
+		if (arith_clause(step, 0, /*blank_is_zero=*/true) == 2)
 			return 2;
 	}
 	return status;
@@ -3479,7 +3481,7 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 // to find.
 // zsh's failure to find or read a dot script: its words, status 127, and the
 // shell carries on, as zsh's `.` is no special builtin outside sh emulation.
-bool tree_walking_executor::dot_not_found(std::string_view operand, int error, int& status) {
+[[gnu::noinline]] bool tree_walking_executor::dot_not_found(std::string_view operand, int error, int& status) {
 	// zsh lowers strerror's first letter.
 	const char* reason = std::strerror(error);
 	const char first = reason[0] >= 'A' && reason[0] <= 'Z' ? static_cast<char>(reason[0] - 'A' + 'a')
@@ -3490,7 +3492,7 @@ bool tree_walking_executor::dot_not_found(std::string_view operand, int error, i
 	return _state.opts().on(zsh_opt::opt::errorabort);
 }
 
-bool tree_walking_executor::run_dot_script(std::string_view operand, int& status) {
+[[gnu::noinline]] bool tree_walking_executor::run_dot_script(std::string_view operand, int& status) {
 	tl::string path;
 	if (operand.find('/') != std::string_view::npos) {
 		path.assign(operand);
@@ -3923,21 +3925,15 @@ private:
 
 } // namespace
 
-// The child index of a leading `noglob` word followed by another word, or
-// UINT32_MAX. A function named `noglob` is called instead, as in zsh.
-uint32_t tree_walking_executor::noglob_modifier(const tree& t, const node& self) const {
-	for (uint32_t i = 0; i < self.children_count; ++i) {
-		const node& child = t[t.child_of(self, i)];
-		if (child.kind != node_kind::word)
-			continue;
-		if (t.text_of(child) != "noglob" || i + 1 >= self.children_count ||
-		    _state.has_function("noglob"))
-			return UINT32_MAX;
-		for (uint32_t k = i + 1; k < self.children_count; ++k)
-			if (t[t.child_of(self, k)].kind == node_kind::word)
-				return i;
+// The child index of the `noglob` word the parser found (kSimpleNoglob): the
+// command's first word. A function named `noglob` is called instead, as in zsh.
+[[gnu::noinline]] uint32_t tree_walking_executor::noglob_modifier(const tree& t,
+                                                                 const node& self) const {
+	if (_state.has_function("noglob"))
 		return UINT32_MAX;
-	}
+	for (uint32_t i = 0; i < self.children_count; ++i)
+		if (t[t.child_of(self, i)].kind == node_kind::word)
+			return i;
 	return UINT32_MAX;
 }
 
@@ -3950,7 +3946,8 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 	// zsh's `noglob` precommand modifier: the words after it are not globbed,
 	// and the word itself is dropped. A literal word, as zsh's parser sees it.
 	uint32_t noglob_word = UINT32_MAX;
-	if ((_state.grammar_options() & syntax::alias_source::zsh_grammar) != 0) [[unlikely]]
+	// The parser marked it: one bit, where looking cost every command.
+	if ((self.aux & syntax::kSimpleNoglob) != 0) [[unlikely]]
 		noglob_word = noglob_modifier(t, self);
 	// The runner is passed here, so a command substitution inside a word reaches
 	// this same executor. That is what makes `echo $(echo $(echo x))` work.
@@ -5275,7 +5272,7 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 // exactly that, by requiring the shell to survive and report 1..125.
 //
 // Returns only when there was no command to become, or the exec failed.
-int tree_walking_executor::run_exec(const tree& t, node_index n,
+[[gnu::noinline]] int tree_walking_executor::run_exec(const tree& t, node_index n,
                                     tl::arena_array<char*>& argv,
                                     const tl::arena_array<std::string_view>& assignments,
                                     bool demoted) {
@@ -5408,7 +5405,7 @@ int tree_walking_executor::run_exec(const tree& t, node_index n,
 // `-aNAME`, clustered or not, up to the first word that is not one or `--`.
 // `first` is left at the command. False, having said why, for an option exec
 // does not have or an `-a` with no name.
-bool tree_walking_executor::read_exec_options(const tl::arena_array<char*>& argv, size_t& first,
+[[gnu::noinline]] bool tree_walking_executor::read_exec_options(const tl::arena_array<char*>& argv, size_t& first,
                                               exec_options& opts) {
 	size_t i = 1;
 	for (; argv[i] != nullptr; ++i) {
@@ -5446,7 +5443,7 @@ bool tree_walking_executor::read_exec_options(const tl::arena_array<char*>& argv
 }
 
 // The argv[0] `exec`'s options ask for, or null for the command's own.
-char* tree_walking_executor::renamed_argv0(char* name, const exec_options& opts) {
+[[gnu::noinline]] char* tree_walking_executor::renamed_argv0(char* name, const exec_options& opts) {
 	if (opts.name == nullptr && !opts.login)
 		return nullptr;
 	_argv0_text.clear();
@@ -5545,7 +5542,7 @@ tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
 
 // `-` and `builtin` off the front of argv, as take_command_prefix strips
 // `command`.
-void tree_walking_executor::take_zsh_modifiers(tl::arena_array<char*>& argv,
+[[gnu::noinline]] void tree_walking_executor::take_zsh_modifiers(tl::arena_array<char*>& argv,
                                                command_prefix& opts) {
 	for (;;) {
 		const std::string_view word{argv[0]};
@@ -5635,7 +5632,7 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 // the state this file's 14/49 came from, and one of those 14 passed only because
 // `lesh: -V: No such file or directory` happens to be a non-zero status
 // ('describing non-existent command (-V)' checks nothing else).
-int tree_walking_executor::describe_command(const command_prefix& opts,
+[[gnu::noinline]] int tree_walking_executor::describe_command(const command_prefix& opts,
                                            char* const* argv) {
 	// No operand at all: nothing to report, and nothing wrong either. dash answers
 	// 0 for a bare `command -v`.
@@ -5744,15 +5741,14 @@ int tree_walking_executor::describe_command(const command_prefix& opts,
 // defect as the unimplemented `test` in #35. `echo hi | command cat` printed
 // nothing for the same reason until `command` arrived here. Returns false when
 // the name is none of them.
-bool tree_walking_executor::try_run_executor_builtin(
+[[gnu::noinline]] bool tree_walking_executor::run_executor_builtin(
 		const tree& t, node_index n, tl::arena_array<char*>& argv,
 		const tl::arena_array<std::string_view>& assignments, const command_prefix& cmd,
 		const builtin_lookup& builtin, int& status) {
 	// Which one, from the command's one registry lookup (#326) rather than six
-	// compares of the name on every command that is none of them.
+	// compares of the name on every command that is none of them. The caller
+	// has already asked whether it is one at all.
 	const executor_builtin which = builtin.in_executor;
-	if (which == executor_builtin::none)
-		return false;
 
 	// `exec` replaces this process, so no table of functions could hold it. Until it
 	// landed it was classified with no handler anywhere, so try_run_builtin found

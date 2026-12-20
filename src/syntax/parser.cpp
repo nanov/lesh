@@ -1185,7 +1185,12 @@ private:
 	// pattern (`(a)(b))`), anything else the list, whose parentheses come off
 	// and whose `|`s split it (`( a | (b) ) cmd`).
 	[[gnu::noinline]] uint32_t zsh_case_patterns(parse_error& item_defect) noexcept {
-		if (!relex_current(lex_mode::case_pattern))
+		// A plain word that opens the list is what case_pattern would read too
+		// (command mode cannot begin a word with `(`), so only the tokens after
+		// it need the mode. Relexing every pattern doubled a case's lexing.
+		const bool word_first = peek().kind == token_kind::word && _alias_stack.empty() &&
+		                        _index + 1 == _tree.token_count();
+		if (!word_first && !relex_current(lex_mode::case_pattern))
 			return case_patterns(item_defect);
 		if (peek().kind == token_kind::word && !peek().is_error() &&
 		    text_of_token(_index).front() == '(' && !pattern_follows(peek()))
@@ -1807,6 +1812,25 @@ private:
 
 	// zsh's `{ ... } always { ... }`, the brace group read: `always` after its
 	// `}` makes it the try list of a try_always.
+	// kSimpleNoglob when the command's first word is a literal `noglob` and
+	// another word follows it.
+	[[gnu::noinline]] uint32_t noglob_modifier(uint32_t mark) const noexcept {
+		for (uint32_t i = mark; i < _scratch.size(); ++i) {
+			const node& w = _tree[_scratch[i]];
+			if (w.kind != node_kind::word)
+				continue;
+			const token& first = _tree.token_at(w.first_token);
+			if (w.first_token != w.last_token || first.length != 6 ||
+			    (first.flags & flag_literal) == 0 || text_of_token(w.first_token) != "noglob")
+				return 0;
+			for (uint32_t k = i + 1; k < _scratch.size(); ++k)
+				if (_tree[_scratch[k]].kind == node_kind::word)
+					return kSimpleNoglob;
+			return 0;
+		}
+		return 0;
+	}
+
 	[[gnu::noinline]] node_index maybe_always(node_index group) noexcept {
 		if (!_zsh_grammar || peek().kind != token_kind::word ||
 		    (peek().flags & flag_literal) == 0 || text_of_token(_index) != "always" ||
@@ -2337,6 +2361,8 @@ private:
 		n.last_token = _index > first ? _index - 1 : first;
 		if (required && _scratch.size() == mark)
 			record_missing(n.error, parse_error::missing_operand);
+		if (_zsh_grammar && _scratch.size() > mark + 1) [[unlikely]]
+			n.aux = noglob_modifier(mark);
 		commit_children(n, mark);
 		return _tree.add_node(n);
 	}
