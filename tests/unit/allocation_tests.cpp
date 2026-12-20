@@ -2024,12 +2024,19 @@ TEST_F(AllocationTest, AColdTableFormIsSizedInOneStep) {
 }
 
 // Since #350 the variable table is slots in chunks of 64, not a node per name:
-// 64 new names after 4 take one chunk (two if the shell's own seeds and the
-// environment left the current chunk nearly full). Values this short are inline.
+// 64 new names take one chunk, or two when the current one is nearly full.
+// Values this short are inline.
+//
+// The table's first two chunks live inside shell_state, so where the batch lands
+// depends on how many names the shell's seeds and the ENVIRONMENT already took:
+// macOS's login environment pushed 4 + 64 past them, a container's short one did
+// not, and the batch cost nothing on Linux (#364). 130 warm names fill both
+// inline chunks whatever the environment holds, and the chunk list's first
+// growth to 8 is paid there too, so the batch measures heap chunks only.
 TEST_F(AllocationTest, AWarmVariableTableFormOfNNewNamesCostsAChunkNotANodePerVariable) {
 	for (const bool exported : {false, true}) {
 		runtime::shell_state state;
-		batch first{"WARM", 4};
+		batch first{"WARM", 130};
 		batch fresh{exported ? "E" : "V", 64};
 		ASSERT_EQ(set_variables(state, first, exported), 0);
 		state.reserve_variables(fresh.size());
@@ -2976,11 +2983,23 @@ TEST_F(AllocationTest, AWarmConditionalReachesNoMalloc) {
 // mallocs (2026-12-19) with groups or without and in either emulation, so they
 // are the system regexec's own working memory, not the shell's: bounded, and
 // never a compile.
+//
+// The bound is the C library's, so it is per C library. glibc's regexec builds
+// its match context on the heap per call - the input string's buffer, the state
+// log and, with a group to report, the registers it backtracks over - and a warm
+// `^f(o+)` measured six there and `^fo` none (#364). The cold run, which
+// compiles, measured 131 and 60.
+#if defined(__APPLE__)
+constexpr size_t kWarmRegexecMallocs = 2;
+#else
+constexpr size_t kWarmRegexecMallocs = 6;
+#endif
+
 TEST_F(AllocationTest, AWarmRegexDoesNotCompileAgain) {
 	runtime::shell_state state;
 	ASSERT_TRUE(state.set("s", "foobar"));
-	EXPECT_LE(warm_run_mallocs(state, pool, "[[ $s =~ ^f(o+) ]]"), 2u);
-	EXPECT_LE(warm_run_mallocs(state, pool, "[[ $s =~ ^fo ]]"), 2u);
+	EXPECT_LE(warm_run_mallocs(state, pool, "[[ $s =~ ^f(o+) ]]"), kWarmRegexecMallocs);
+	EXPECT_LE(warm_run_mallocs(state, pool, "[[ $s =~ ^fo ]]"), kWarmRegexecMallocs);
 }
 
 // #294: `print` decodes its escapes straight to standard output, so a warm one
