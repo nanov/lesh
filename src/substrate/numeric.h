@@ -118,6 +118,7 @@ enum class numeric_site : uint8_t {
 	printf_argument,              // `printf %d 0x1f`        builtin_printf.cpp
 	dir_stack_index,              // `popd +2`                      builtins.cpp
 	numeric_range_bound,          // `[[ 5 == <1-10> ]]`             pattern.cpp
+	descriptor_listing,           // `/dev/fd/7`                 script_host.cpp
 	count_,                       // must stay last
 };
 
@@ -254,6 +255,9 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// Past the representation a run SATURATES, so an over-long number still
 	// compares above every bound a pattern can write.
 	{numeric_site::numeric_range_bound,        0,              INT64_MAX,      false, numeric_blanks::none},
+	// A name under /dev/fd, read while a forked child closes what exec would
+	// have (#330). An fd is an `int`; anything else there is not one of ours.
+	{numeric_site::descriptor_listing,         0,              kNumericIntMax, false, numeric_blanks::none},
 };
 
 // The registry guard, in #35's shape. The first catches a site added to the enum

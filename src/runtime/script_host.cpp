@@ -1,6 +1,7 @@
 #include "runtime/script_host.h"
 
 #include "runtime/signals.h"
+#include "substrate/numeric.h"
 
 #include <cerrno>
 #include <csignal>
@@ -319,11 +320,11 @@ void reset_process_for_fresh_image() noexcept {
 		}
 		const int own = ::dirfd(dir);
 		while (const dirent* entry = ::readdir(dir)) {
-			if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+			const numeric_result name =
+				parse_integer(entry->d_name, numeric_site::descriptor_listing);
+			if (name.status != numeric_parse::ok)
 				continue;
-			int fd = 0;
-			for (const char* d = entry->d_name; *d >= '0' && *d <= '9'; ++d)
-				fd = fd * 10 + (*d - '0');
+			const int fd = static_cast<int>(name.value);
 			if (fd == own)
 				continue;
 			const int flags = ::fcntl(fd, F_GETFD);
