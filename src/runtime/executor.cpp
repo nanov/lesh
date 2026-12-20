@@ -2188,14 +2188,6 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 		status = run_node(t, t.child_of(self, i));
 		_pool.reset(mark);
 		_state.set_last_status(status);
-		// zsh's printexitvalue, for the commands a shell reads from its standard
-		// input outside every function and subshell. PARTIAL: zsh says it of
-		// every pipeline, `false` in `false || true` too; this, of each command
-		// of a list.
-		if (status != 0 && _state.opts().on(zsh_opt::opt::printexitvalue)) [[unlikely]] {
-			if (_function_depth == 0 && _state.reads_commands_from_stdin() && !_state.in_subshell())
-				std::fprintf(stderr, "zsh: exit %d\n", status);
-		}
 		run_pending_traps();
 		// THE COMMAND BOUNDARY (#199, step 1a of #145). One call per command, here
 		// because this is THE command loop - the shell's own input, an `eval`, a
@@ -2276,20 +2268,38 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 			_exit_requested = true;
 			break;
 		}
-		// zsh's errreturn: an implicit `return` - which outside every function
-		// ends a script as errexit would, and leaves a prompt alone.
-		if (errreturn_fires(status)) [[unlikely]] {
-			if (_function_depth > 0) {
-				_flow = control_flow::return_from;
+		// zsh's printexitvalue and errreturn: one test of the status and the
+		// option word, the rest out of line.
+		if (status != 0 && (_state.opts().flags & (zsh_opt::flag(zsh_opt::opt::printexitvalue) |
+		                                           zsh_opt::flag(zsh_opt::opt::errreturn))) != 0)
+		    [[unlikely]] {
+			if (zsh_command_failed(status))
 				break;
-			}
-			if (!_state.interactive()) {
-				_exit_requested = true;
-				break;
-			}
 		}
 	}
 	return status;
+}
+
+// zsh's printexitvalue, for the commands a shell reads from its standard
+// input outside every function and subshell. PARTIAL: zsh says it of every
+// pipeline, `false` in `false || true` too; this, of each command of a list.
+// Then errreturn: an implicit `return` - which outside every function ends a
+// script as errexit would, and leaves a prompt alone. True to end the list.
+[[gnu::cold, gnu::noinline]] bool tree_walking_executor::zsh_command_failed(int status) {
+	if (_state.opts().on(zsh_opt::opt::printexitvalue) && _function_depth == 0 &&
+	    _state.reads_commands_from_stdin() && !_state.in_subshell())
+		std::fprintf(stderr, "zsh: exit %d\n", status);
+	if (!errreturn_fires(status))
+		return false;
+	if (_function_depth > 0) {
+		_flow = control_flow::return_from;
+		return true;
+	}
+	if (!_state.interactive()) {
+		_exit_requested = true;
+		return true;
+	}
+	return false;
 }
 
 // Runs any traps whose signals have arrived.

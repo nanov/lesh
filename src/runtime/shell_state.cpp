@@ -613,6 +613,10 @@ bool shell_state::functions_parameter_live() const {
 	return computed_parameter_live("functions");
 }
 
+bool shell_state::computed_hash_named(std::string_view name) const {
+	return functions_parameter(name) || options_parameter(name);
+}
+
 bool shell_state::computed_parameter_live(std::string_view name) const {
 	const emulation e = _emulation.shell;
 	return (e == emulation::zsh || e == emulation::lesh || e == emulation::ksh ||

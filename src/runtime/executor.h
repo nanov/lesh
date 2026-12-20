@@ -308,6 +308,7 @@ private:
 	// zsh's autocd: whether `name` was taken as `cd name`, and its status.
 	[[nodiscard]] bool run_autocd(const char* name, int& status);
 	int run_anonymous_function(const syntax::tree& t, syntax::node_index n);
+	[[nodiscard]] bool zsh_command_failed(int status);
 	[[nodiscard]] uint32_t noglob_modifier(const syntax::tree& t, const syntax::node& self) const;
 	// `exec -c -l -a NAME` (zsh, bash).
 	struct exec_options {

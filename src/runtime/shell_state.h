@@ -344,8 +344,13 @@ public:
 	[[nodiscard]] bool options_parameter(std::string_view name) const {
 		return name.size() == 7 && name == "options" && computed_parameter_live(name);
 	}
+	// One test for both lengths on every variable read; the names and the
+	// emulation are asked out of line.
+	[[nodiscard]] static bool computed_hash_length(size_t size) noexcept {
+		return ((size - 7) & ~size_t{2}) == 0;  // 7 or 9
+	}
 	[[nodiscard]] bool computed_hash(std::string_view name) const {
-		return functions_parameter(name) || options_parameter(name);
+		return computed_hash_length(name.size()) && computed_hash_named(name);
 	}
 	// `typeset -A name`: `name` becomes an empty hash, whatever it was. A
 	// hash stays as it is. Refused for a readonly or tied name.
@@ -2037,6 +2042,7 @@ private:
 	[[nodiscard]] bool find_hash(std::string_view name) const;
 	[[nodiscard]] bool functions_parameter_live() const;
 	[[nodiscard]] bool computed_parameter_live(std::string_view name) const;
+	[[gnu::cold]] bool computed_hash_named(std::string_view name) const;
 	// `$functions`' listing: names sorted, values beside them, built on the
 	// first read after the function table changed.
 	struct function_listing {
