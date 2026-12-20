@@ -138,7 +138,11 @@ inline constexpr uint32_t kSimpleNoglob = 1u << 0;
 // A function_definition's `aux` is its name's token; this bit says zsh's
 // several names follow it (`function a b { }`, `a b () { }`).
 inline constexpr uint32_t kFunctionSeveralNames = 1u << 31;
-inline constexpr uint32_t kFunctionNameMask = kFunctionSeveralNames - 1;
+// zsh's anonymous function, `() { body } args` or `function { body } args`:
+// defined and called at once, named `(anon)`. Its children are the body and,
+// when words or redirections follow it, a simple_command holding them.
+inline constexpr uint32_t kFunctionAnonymous = 1u << 30;
+inline constexpr uint32_t kFunctionNameMask = kFunctionAnonymous - 1;
 
 // What a conditional's test is (#320). Resolved by the parser from the
 // operator's text, so the executor switches on a number and never compares a

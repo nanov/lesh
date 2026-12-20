@@ -3764,10 +3764,60 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 	return true;
 }
 
+// zsh's anonymous function: defined as `(anon)`, called at once with the
+// words after it - its redirections around the call - and gone again. The
+// call holds its own reference to the body, so a nested one replacing the
+// name leaves this one running.
+[[gnu::noinline]] int tree_walking_executor::run_anonymous_function(const tree& t, node_index n) {
+	const node& self = t[n];
+	static constexpr std::string_view kName{"(anon)"};
+	_state.define_function(kName, t, t.child_of(self, 0), _state.current_sticky());
+	tl::arena_blocks blocks{_pool};
+	tl::arena_array<char*> argv{_pool, 8};
+	char name[] = "(anon)";
+	argv.push(name);
+	tl::arena_array<saved_fd> saved{_pool, 4};
+	bool redirected = false;
+	if (self.children_count > 1) {
+		const node_index call = t.child_of(self, 1);
+		tl::arena_array<char*> words{_pool, 8};
+		_expansion_error = false;
+		_no_match = false;
+		(void)build_argv(t, call, words, blocks, nullptr);
+		if (_expansion_error) {
+			_state.unset_function(kName);
+			return _no_match ? 1 : kExpansionError;
+		}
+		for (char* word : words)
+			if (word != nullptr)
+				argv.push(word);
+		redirected = has_redirections(t, call);
+		if (redirected) {
+			flush_command_streams();
+			if (!apply_redirections(t, call, &saved)) {
+				restore_fds(saved);
+				_state.unset_function(kName);
+				return redirection_error_status();
+			}
+		}
+	}
+	argv.push(nullptr);
+	int status = 0;
+	(void)try_run_function(t, argv, status, nullptr);
+	if (redirected) {
+		flush_command_streams();
+		restore_fds(saved);
+	}
+	_state.unset_function(kName);
+	return status;
+}
+
 int tree_walking_executor::run_function_definition(const tree& t, node_index n) {
 	const node& self = t[n];
 	if (self.children_count == 0)
 		return 0;
+	if ((self.aux & syntax::kFunctionAnonymous) != 0) [[unlikely]]
+		return run_anonymous_function(t, n);
 	const uint32_t first_name = self.aux & syntax::kFunctionNameMask;
 	// zsh's several names (`function a b`, `a b ()`): the words from the first
 	// up to the `(` or the body's opening keyword, each defined.
@@ -3847,7 +3897,17 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 	// body must leave the caller's own count intact, or the loop it returns into
 	// would think it was outermost.
 	const int caller_loops = _loop_depth;
-	_loop_depth = 0;
+	const int caller_hidden = _hidden_loops;
+	// zsh's nolocalloops, outside the sh and bash presets: the callers' loops
+	// stay this body's, so its `break` breaks them. Under localloops they are
+	// hidden, and a `break` that reaches one stops at the end of the call.
+	const emulation shell = _state.current_emulation().shell;
+	const bool zsh_loops = shell != emulation::sh && shell != emulation::bash;
+	const bool local_loops = !zsh_loops || _state.opts().on(zsh_opt::opt::localloops);
+	if (local_loops) {
+		_hidden_loops = zsh_loops ? caller_hidden + caller_loops : 0;
+		_loop_depth = 0;
+	}
 	const uint32_t caller_floor = _errreturn_floor;
 	_errreturn_floor = _errexit_suppressed;
 	// A call is a SCOPE for `local` (#285): whatever the body hid is put back
@@ -3887,6 +3947,13 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 		const argzero_guard zero{_state, argv[0]};
 		status = run_node(*target.tree, target.body);
 	}
+	// Said where the caller is, as zsh says it.
+	if (local_loops && _hidden_loops > 0 &&
+	    (_flow == control_flow::break_loop || _flow == control_flow::continue_loop)) [[unlikely]] {
+		_state.restore_command_origin(caller);
+		report_zsh({}, "`%s' active at end of function scope",
+		           _flow == control_flow::break_loop ? "break" : "continue");
+	}
 	_state.leave_function_scope(sticky);
 	if (sticky) [[unlikely]]
 		_state.set_current_sticky(caller_sticky);
@@ -3894,6 +3961,7 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 		_state.mutable_opts().trace = false;
 	_state.leave_optind_frame(optind);
 	_loop_depth = caller_loops;
+	_hidden_loops = caller_hidden;
 	_errreturn_floor = caller_floor;
 	--_function_depth;
 
@@ -3902,8 +3970,10 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 	if (_flow == control_flow::return_from)
 		_flow = control_flow::normal;
 	// And so does a `break n` whose level outlived the loops inside the body: with
-	// no loop here to consume it, it would break the CALLER's loop.
-	if (_flow == control_flow::break_loop || _flow == control_flow::continue_loop)
+	// no loop here to consume it, it would break the CALLER's loop - which is
+	// what zsh's nolocalloops does, so there it travels on.
+	if (local_loops &&
+	    (_flow == control_flow::break_loop || _flow == control_flow::continue_loop))
 		_flow = control_flow::normal;
 
 	_state.pop_positional();
@@ -6658,7 +6728,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			}
 		} else if ((result.flow == control_flow::break_loop ||
 		            result.flow == control_flow::continue_loop) &&
-		           _loop_depth == 0) {
+		           _loop_depth == 0 && _hidden_loops == 0) {
 			// A `break` or `continue` with NO ENCLOSING LOOP. POSIX leaves it
 			// unspecified, and dash makes it a silent no-op that the commands after it
 			// carry on from: `break; echo x` prints x, and so does `{ break; echo x; }`

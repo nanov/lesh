@@ -307,6 +307,7 @@ private:
 	bool dot_not_found(std::string_view operand, int error, int& status);
 	// zsh's autocd: whether `name` was taken as `cd name`, and its status.
 	[[nodiscard]] bool run_autocd(const char* name, int& status);
+	int run_anonymous_function(const syntax::tree& t, syntax::node_index n);
 	[[nodiscard]] uint32_t noglob_modifier(const syntax::tree& t, const syntax::node& self) const;
 	// `exec -c -l -a NAME` (zsh, bash).
 	struct exec_options {
@@ -1197,8 +1198,14 @@ private:
 	// parent is running is untouched because the parent never sees the flow.
 	//
 	// A FUNCTION CALL resets it - see try_run_function - and `.` and `eval` do
-	// not, which is dash's answer for all three.
+	// not, which is dash's answer for all three. zsh's (nolocalloops) does not
+	// reset it, outside the sh and bash presets: a `break` in a function
+	// breaks the caller's loop.
 	int _loop_depth = 0;
+	// Under zsh's localloops, the loops the callers are running, which a
+	// `break` in the function sees, and which stop it at the function's end
+	// with zsh's warning.
+	int _hidden_loops = 0;
 
 	// Guards runaway recursion: shell functions running in this process, compared
 	// against FUNCNEST (shell_state::function_nest_limit). A function that calls
