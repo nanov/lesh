@@ -36,6 +36,7 @@ enum : uint8_t {
 	byte_special = 1 << 2,
 	byte_open_bracket = 1 << 3,
 	byte_close_bracket = 1 << 4,
+	byte_close_brace = 1 << 5,
 };
 constexpr uint8_t kBracketPair = byte_open_bracket | byte_close_bracket;
 constexpr std::array<uint8_t, 256> kWordByte = [] {
@@ -45,6 +46,7 @@ constexpr std::array<uint8_t, 256> kWordByte = [] {
 	t[static_cast<unsigned char>('[')] = byte_open_bracket;
 	t[static_cast<unsigned char>(']')] = byte_close_bracket;
 	t[static_cast<unsigned char>('{')] = byte_brace;
+	t[static_cast<unsigned char>('}')] = byte_close_brace;
 	for (const char c : std::string_view("'\"\\$`"))
 		t[static_cast<unsigned char>(c)] |= byte_special;
 	for (int c = 0; c < 256; ++c)
@@ -939,11 +941,17 @@ token lexer::lex_operator() noexcept {
 	};
 
 	switch (c) {
-		case '|': return c1 == '|' ? emit(token_kind::or_if, at2) : emit(token_kind::pipe, at1);
+		case '|':
+			if (c1 == '|') return emit(token_kind::or_if, at2);
+			if (c1 == '&' && _amp_redirects) [[unlikely]]
+				return emit(token_kind::pipe_amp, at2);
+			return emit(token_kind::pipe, at1);
 		case '&':
 			if (c1 == '&') return emit(token_kind::and_if, at2);
 			if (c1 == '>' && _amp_redirects) [[unlikely]]
 				return c2 == '>' ? emit(token_kind::amp_dgreat, at3) : emit(token_kind::amp_great, at2);
+			if ((c1 == '|' || c1 == '!') && _zsh_operators) [[unlikely]]
+				return emit(token_kind::amp, at2);
 			return emit(token_kind::amp, at1);
 		// `;&` is its own token rather than `semi` followed by `amp`: a lexer that
 		// owns no memory and mutates nothing cannot glue two tokens back together
@@ -1013,8 +1021,9 @@ token lexer::lex_word(lex_mode mode) noexcept {
 		t.error_offset = (error != token_error::none) ? error_at : 0;
 		if (literal && (bytes & byte_expands) == 0 && (bytes & kBracketPair) != kBracketPair)
 			t.flags |= flag_literal;
-		if ((bytes & byte_brace) != 0)
-			t.flags |= flag_brace;
+		if ((bytes & (byte_brace | byte_close_brace)) != 0) [[unlikely]]
+			t.flags |= static_cast<uint8_t>(((bytes & byte_brace) != 0 ? flag_brace : 0) |
+			                                ((bytes & byte_close_brace) != 0 ? flag_close_brace : 0));
 		return t;
 	};
 

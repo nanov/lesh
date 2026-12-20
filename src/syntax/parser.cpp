@@ -113,11 +113,15 @@ enum class reserved {
 	// `function` among the words that MAY be reserved, so reserving it is
 	// within the floor; dash does not, and runs a command called `function`.
 	kw_function,
-	// zsh's (#344), and reserved only where zsh_loop_forms is on - and `end`
-	// only inside a `foreach`. See peek_reserved.
-	kw_repeat, kw_foreach, kw_end,
+	// Every word from here on is reserved only in some grammars, which
+	// peek_reserved tests as one range. zsh's (#344), reserved only where
+	// zsh_loop_forms is on - and `end` only inside a `foreach`.
+	kw_end, kw_repeat, kw_foreach,
 	// `select` (bash's, ksh's and zsh's), reserved with zsh's loop forms.
 	kw_select,
+	// zsh's and bash's `time pipeline` and `coproc` (amp_redirects): the sh
+	// preset runs the utility called `time`, as dash does.
+	kw_time, kw_coproc,
 };
 
 reserved reserved_of(std::string_view text) noexcept {
@@ -147,7 +151,9 @@ reserved reserved_of(std::string_view text) noexcept {
 			return reserved::none;
 		case 4:
 			switch (text[0]) {
-				case 't': return text == "then" ? reserved::kw_then : reserved::none;
+				case 't':
+					if (text == "then") return reserved::kw_then;
+					return text == "time" ? reserved::kw_time : reserved::none;
 				case 'e':
 					if (text == "elif") return reserved::kw_elif;
 					if (text == "else") return reserved::kw_else;
@@ -161,6 +167,7 @@ reserved reserved_of(std::string_view text) noexcept {
 			return text == "until" ? reserved::kw_until : reserved::none;
 		case 6:
 			if (text == "repeat") return reserved::kw_repeat;
+			if (text == "coproc") return reserved::kw_coproc;
 			return text == "select" ? reserved::kw_select : reserved::none;
 		case 7: return text == "foreach" ? reserved::kw_foreach : reserved::none;
 		case 8: return text == "function" ? reserved::kw_function : reserved::none;
@@ -185,7 +192,8 @@ constexpr bool is_redirect_operator(token_kind k) noexcept {
 constexpr bool ends_command(token_kind k) noexcept {
 	switch (k) {
 		case token_kind::end: case token_kind::newline: case token_kind::semi:
-		case token_kind::amp: case token_kind::pipe: case token_kind::and_if:
+		case token_kind::amp: case token_kind::pipe: case token_kind::pipe_amp:
+		case token_kind::and_if:
 		case token_kind::or_if: case token_kind::dsemi: case token_kind::rparen:
 		// `;&` ends a case item's compound_list exactly as `;;` does; the only
 		// difference is what happens AFTER the item, which is run_case's concern.
@@ -219,8 +227,10 @@ public:
 		_short_repeat = _zsh_loops && (grammar & alias_source::short_repeat) != 0;
 		_zsh_grammar = (grammar & alias_source::zsh_grammar) != 0;
 		_amp_redirects = (grammar & alias_source::amp_redirects) != 0;
+		_brace_words = _close_braces && _zsh_grammar;
 		_lexer.allow_word_groups(_word_groups);
 		_lexer.allow_amp_redirects(_amp_redirects);
+		_lexer.allow_zsh_operators(_zsh_grammar);
 		fill();
 	}
 
@@ -337,7 +347,7 @@ private:
 			const uint32_t before = _index;
 			const node_index item = parse_list_item();
 			_scratch.push(item);
-			after_item = _tree[item].kind != node_kind::async_list;
+			after_item = _zsh_grammar || _tree[item].kind != node_kind::async_list;
 
 			// PROGRESS GUARANTEE. Recovery that consumes nothing is not recovery, it
 			// is a hang. `;;` at top level ends a command without being a separator,
@@ -376,12 +386,21 @@ private:
 	// stand anywhere a linebreak may: blank lines are not empty commands.
 	//
 	// `after_item` is whether the last thing read was a list item that did not
-	// consume its own `&` - `echo a &` already ended with its separator.
+	// consume its own `&` - `echo a &` already ended with its separator. zsh's
+	// grammar takes a `;` after one, `a & ; b` and `a &| ; b`, so there every
+	// item counts.
 	bool refuse_stray_separator(bool after_item) noexcept {
 		if (after_item || peek().kind == token_kind::newline)
 			return false;
 		_scratch.push(error_node(advance(), parse_error::unexpected_operator));
 		return true;
+	}
+
+	// kAsyncDisown when the `&` token at `amp` is spelled `&|` or `&!` - its
+	// last byte, since a line continuation may sit inside it.
+	[[nodiscard]] uint32_t disowns(uint32_t amp) const noexcept {
+		const std::string_view text = text_of_token(amp);
+		return text.back() == '|' || text.back() == '!' ? kAsyncDisown : 0u;
 	}
 
 	// One and-or list plus the `&` that may follow it, which makes it ASYNCHRONOUS.
@@ -394,14 +413,23 @@ private:
 	// `( echo x >fifo & ); cat fifo` does. It ran in the program body and hung in
 	// every compound command.
 	node_index parse_list_item() noexcept {
-		node_index item = parse_and_or();
+		const node_index item = parse_and_or();
 		if (peek().kind != token_kind::amp)
 			return item;
-		advance();
+		return async_list(item);
+	}
+
+	// Out of line, as every frame on the recursion's path is kept small: the
+	// list item is one of them, and its `&` is not.
+	[[gnu::noinline]] node_index async_list(node_index item) noexcept {
+		const uint32_t amp = advance();
 		node async;
 		async.kind = node_kind::async_list;
 		async.first_token = _tree[item].first_token;
 		async.last_token = _index > 0 ? _index - 1 : 0;
+		// zsh's `&|` and `&!`, which only its grammar lexes as one token.
+		if (_tree.token_at(amp).length > 1) [[unlikely]]
+			async.aux = disowns(amp);
 		const uint32_t child_mark = mark_scratch();
 		_scratch.push(item);
 		commit_children(async, child_mark);
@@ -440,12 +468,19 @@ private:
 
 	[[nodiscard]] reserved peek_reserved() const noexcept {
 		const reserved r = peek_reserved_word();
-		if (r == reserved::kw_repeat || r == reserved::kw_foreach || r == reserved::kw_select)
-			[[unlikely]]
-			return _zsh_loops ? r : reserved::none;
-		if (r == reserved::kw_end) [[unlikely]]
-			return _foreach_depth != 0 ? r : reserved::none;
+		if (r >= reserved::kw_end) [[unlikely]]
+			return gated_reserved(r);
 		return r;
+	}
+
+	// A word reserved only in some grammars: none where this one lacks it.
+	[[nodiscard]] reserved gated_reserved(reserved r) const noexcept {
+		switch (r) {
+			case reserved::kw_end: return _foreach_depth != 0 ? r : reserved::none;
+			case reserved::kw_time:
+			case reserved::kw_coproc: return _amp_redirects ? r : reserved::none;
+			default: return _zsh_loops ? r : reserved::none;
+		}
 	}
 
 	[[nodiscard]] reserved peek_reserved_word() const noexcept {
@@ -680,7 +715,7 @@ private:
 			const uint32_t before = _index;
 			const node_index item = parse_list_item();
 			_scratch.push(item);
-			after_item = _tree[item].kind != node_kind::async_list;
+			after_item = _zsh_grammar || _tree[item].kind != node_kind::async_list;
 			if (_index == before)  // progress guarantee, as in parse_program
 				_scratch.push(error_node(advance(), parse_error::unexpected_operator));
 		}
@@ -1355,6 +1390,8 @@ private:
 	node_index parse_brace_group() noexcept {
 		const uint32_t first = _index;
 		const uint32_t mark = mark_scratch();
+		// Before the `{` is stepped over: that draws the group's first word.
+		++_brace_depth;
 		accept_keyword();  // `{`
 		parse_error defect = parse_error::none;
 		// `{ }` and `f() { }` both ran to status 0; dash refuses both, because the
@@ -1364,6 +1401,9 @@ private:
 		// zsh runs an empty one, as it runs an empty `( )`.
 		const node_index list = parse_compound_list();
 		_scratch.push(_zsh_grammar ? list : require_list(list, defect));
+		// Before the `}` is stepped over, for the same reason: the word after it
+		// is outside this group.
+		--_brace_depth;
 		require(reserved::kw_rbrace, defect);
 
 		node n;
@@ -1943,13 +1983,16 @@ private:
 	// redirects the whole construct. They are attached to the compound node so the
 	// executor applies them around it.
 	node_index attach_trailing_redirects(node_index compound) noexcept {
-		if (!is_redirect_operator(peek().kind) && peek().kind != token_kind::io_number)
+		if (!is_redirect_operator(peek().kind) && peek().kind != token_kind::io_number &&
+		    peek().kind != token_kind::pipe_amp)
 			return compound;
 
 		const uint32_t mark = mark_scratch();
 		_scratch.push(compound);
 		while (is_redirect_operator(peek().kind) || peek().kind == token_kind::io_number)
 			_scratch.push(parse_redirect());
+		if (peek().kind == token_kind::pipe_amp) [[unlikely]]
+			_scratch.push(stderr_to_pipe());
 
 		// A brace group wrapping the compound plus its redirections: the executor
 		// already applies a command's redirect children, so reusing that shape
@@ -1989,6 +2032,8 @@ private:
 		if (guard.too_deep())
 			return too_deep_node();
 		substitute_word();
+		if (_brace_words && (peek().flags & flag_brace) != 0 && peek().length > 1) [[unlikely]]
+			split_opening_brace();
 		if (peek().kind == token_kind::lparen)
 			return attach_trailing_redirects(parse_subshell());
 		if (peek().kind == token_kind::arith_command) {
@@ -2123,6 +2168,10 @@ private:
 			drawn = _lexer.next(_lex_mode);
 		}
 		_index = _tree.add_token(drawn);
+		// Inside a group only, and only a word the lexer saw a `}` in.
+		if ((drawn.flags & flag_close_brace) != 0 && _brace_depth != 0 && _brace_words &&
+		    _lex_mode == lex_mode::command) [[unlikely]]
+			split_closing_brace();
 		if (_lexer.incomplete())
 			mark_incomplete();
 
@@ -2160,12 +2209,67 @@ private:
 			substitute_global();
 	}
 
+	// zsh's `{` and `}` inside words (close_brace_ends_command with its
+	// grammar): `{` opens a group where a command begins whatever follows it,
+	// so `{!}` and `{echo x}` are groups, and inside a group a `}` ending a
+	// word with no `{` of its own to close is the group's: `{ echo a}` prints
+	// a. Done on the token the input's lexer just drew, which is shortened and
+	// the lexer sent back to read the rest - never one from an alias body.
+	// Outside every group zsh refuses `echo a}`; lesh leaves it a word.
+	[[gnu::noinline]] void split_opening_brace() noexcept {
+		token t = peek();
+		if (!_alias_stack.empty() || t.end_offset() != _lexer.position() ||
+		    _tree.source()[t.offset] != '{')
+			return;
+		t.length = 1;
+		t.error = token_error::none;
+		t.error_offset = 0;
+		t.flags = static_cast<uint8_t>((t.flags & flag_preceded_by_blank) | flag_literal);
+		_tree.set_token(_index, t);
+		_lexer.seek(t.offset + 1);
+	}
+
+	[[gnu::noinline]] void split_closing_brace() noexcept {
+		token t = _tree.token_at(_index);
+		const std::string_view source = _lexer.source();
+		if (t.length < 2 || t.is_error() || t.end_offset() > source.size() ||
+		    source[t.end_offset() - 1] != '}')
+			return;
+		// The braces outside quotes and expansions, by the word's own segments:
+		// the last must be a literal ending in an unescaped `}`.
+		lexer segments{source.substr(0, t.end_offset()), t.offset};
+		int balance = 0;
+		bool last_literal = false;
+		for (token seg = segments.next(lex_mode::word_interior); seg.kind != token_kind::end;
+		     seg = segments.next(lex_mode::word_interior)) {
+			last_literal = seg.kind == token_kind::seg_literal;
+			if (!last_literal)
+				continue;
+			const std::string_view text = source.substr(seg.offset, seg.length);
+			for (size_t i = 0; i < text.size(); ++i) {
+				if (text[i] == '\\') {
+					if (i + 1 == text.size())
+						last_literal = false;
+					++i;
+					continue;
+				}
+				balance += text[i] == '{' ? 1 : text[i] == '}' ? -1 : 0;
+			}
+		}
+		if (!last_literal || balance >= 0)
+			return;
+		t.length -= 1;
+		_tree.set_token(_index, t);
+		_lexer.seek(t.end_offset());
+	}
+
 	// A lexer over an alias body or a sub-parse's interior, told what the
 	// input's lexer was told (#347).
 	[[nodiscard]] lexer word_lexer(std::string_view text) const noexcept {
 		lexer l{text};
 		l.allow_word_groups(_word_groups);
 		l.allow_amp_redirects(_amp_redirects);
+		l.allow_zsh_operators(_zsh_grammar);
 		return l;
 	}
 
@@ -2239,32 +2343,14 @@ private:
 		// `! pipeline` inverts the pipeline's status: zero becomes one and anything
 		// non-zero becomes zero. POSIX puts Bang in the pipeline production, so it
 		// binds to the WHOLE pipeline - `! a | b` negates the pipeline, not `a`.
-		if (accept(reserved::kw_bang)) {
-			// Each `!` is a level, so `! ! ! ...` a million long is refused rather
-			// than recursed through (#271 B-2).
-			const depth_guard guard{*this};
-			const uint32_t child_mark = mark_scratch();
-			if (guard.too_deep())
-				_scratch.push(too_deep_node());
-			// A BARE `!`, with nothing after it but the end of the command: bash and
-			// zsh run it to status 1, and only dash refuses. Kept running rather than
-			// becoming #272's empty-command error, which is for a command an
-			// OPERATOR promised.
-			else if (ends_command(peek().kind) && peek().kind != token_kind::pipe)
-				_scratch.push(parse_command(/*required=*/false));
-			else
-				_scratch.push(parse_pipeline());
-			node neg;
-			neg.kind = node_kind::negation;
-			neg.first_token = first;
-			neg.last_token = _index > first ? _index - 1 : first;
-			commit_children(neg, child_mark);
-			return _tree.add_node(neg);
-		}
+		const reserved opening = peek_reserved();
+		if (opening == reserved::kw_bang || opening == reserved::kw_time ||
+		    opening == reserved::kw_coproc)
+			return pipeline_keyword(opening, first);
 
 		const uint32_t mark = mark_scratch();
 		_scratch.push(parse_command_or_compound(/*required=*/!aliased));
-		while (peek().kind == token_kind::pipe) {
+		while (peek().kind == token_kind::pipe || peek().kind == token_kind::pipe_amp) {
 			advance();
 			skip_linebreak();
 			// `!` opens a PIPELINE, so after a `|` it is a word in command position
@@ -2288,6 +2374,117 @@ private:
 		n.first_token = first;
 		n.last_token = _index > first ? _index - 1 : first;
 		commit_children(n, mark);
+		return _tree.add_node(n);
+	}
+
+	// `!`, `time` and `coproc` opening a pipeline, the parser standing on the
+	// word. Out of line, so the frame parse_pipeline keeps on every level of a
+	// nested parse stays as small as it was.
+	[[gnu::noinline]] node_index pipeline_keyword(reserved opening, uint32_t first) noexcept {
+		if (opening == reserved::kw_time)
+			return parse_time();
+		if (opening == reserved::kw_coproc)
+			return parse_coproc();
+		accept_keyword();  // `!`
+		// Each `!` is a level, so `! ! ! ...` a million long is refused rather
+		// than recursed through (#271 B-2).
+		const depth_guard guard{*this};
+		const uint32_t child_mark = mark_scratch();
+		if (guard.too_deep())
+			_scratch.push(too_deep_node());
+		// A BARE `!`, with nothing after it but the end of the command: bash and
+		// zsh run it to status 1, and only dash refuses. Kept running rather than
+		// becoming #272's empty-command error, which is for a command an
+		// OPERATOR promised.
+		else if (bare_keyword_ends_here())
+			_scratch.push(parse_command(/*required=*/false));
+		else
+			_scratch.push(parse_pipeline());
+		node neg;
+		neg.kind = node_kind::negation;
+		neg.first_token = first;
+		neg.last_token = _index > first ? _index - 1 : first;
+		commit_children(neg, child_mark);
+		return _tree.add_node(neg);
+	}
+
+	// Nothing follows a `!` or a `time` but the end of the command: a `}`,
+	// `done` and the like, or an operator other than a pipe. zsh's `{!}`.
+	[[nodiscard]] bool bare_keyword_ends_here() const noexcept {
+		const token_kind k = peek().kind;
+		if (k == token_kind::pipe || k == token_kind::pipe_amp)
+			return false;
+		return ends_command(k) || (k == token_kind::word && at_list_terminator());
+	}
+
+	// zsh's and bash's `time [pipeline]`, the parser standing on `time`. bash's
+	// `-p` asks for the POSIX format, and so, in bash, does `--`.
+	[[gnu::noinline]] node_index parse_time() noexcept {
+		const uint32_t first = _index;
+		accept_keyword();  // `time`
+		uint32_t flags = 0;
+		if (!_zsh_grammar)
+			while (peek().kind == token_kind::word && (peek().flags & flag_literal) != 0 &&
+			       (text_of_token(_index) == "-p" || text_of_token(_index) == "--")) {
+				flags |= kTimePosix;
+				advance();
+			}
+		const uint32_t child_mark = mark_scratch();
+		if (!bare_keyword_ends_here()) {
+			const depth_guard guard{*this};
+			_scratch.push(guard.too_deep() ? too_deep_node() : parse_pipeline());
+		}
+		node n;
+		n.kind = node_kind::timed_pipeline;
+		n.first_token = first;
+		n.last_token = _index > first ? _index - 1 : first;
+		n.aux = flags;
+		commit_children(n, child_mark);
+		return _tree.add_node(n);
+	}
+
+	// zsh's `coproc pipeline` and bash's `coproc [NAME] command`. bash takes a
+	// NAME only before a compound command, since before a simple one the word
+	// is the command's.
+	[[gnu::noinline]] node_index parse_coproc() noexcept {
+		const uint32_t first = _index;
+		accept_keyword();  // `coproc`
+		parse_error defect = parse_error::none;
+		uint32_t name = kCoprocUnnamed;
+		// Probed in the input only: a probed token's offsets are into whatever
+		// body it was lexed from.
+		if (!_zsh_grammar && _alias_stack.empty() && peek().kind == token_kind::word &&
+		    (peek().flags & flag_literal) != 0 && peek_reserved() == reserved::none) {
+			token after[1];
+			probe_ahead(after, 1);
+			const std::string_view input = _lexer.source();
+			if (after[0].kind == token_kind::word && (after[0].flags & flag_literal) != 0 &&
+			    after[0].end_offset() <= input.size()) {
+				const reserved r = reserved_of(input.substr(after[0].offset, after[0].length));
+				if (r == reserved::kw_lbrace || r == reserved::kw_if || r == reserved::kw_while ||
+				    r == reserved::kw_until || r == reserved::kw_for || r == reserved::kw_case ||
+				    r == reserved::kw_dlbracket || r == reserved::kw_select)
+					name = advance();
+			} else if (after[0].kind == token_kind::lparen || after[0].kind == token_kind::arith_command) {
+				name = advance();
+			}
+		}
+		const uint32_t child_mark = mark_scratch();
+		if (bare_keyword_ends_here()) {
+			record_missing(defect, parse_error::missing_operand);
+		} else {
+			const depth_guard guard{*this};
+			_scratch.push(guard.too_deep()       ? too_deep_node()
+			              : _zsh_grammar         ? parse_pipeline()
+			                                     : parse_command_or_compound());
+		}
+		node n;
+		n.kind = node_kind::coproc;
+		n.error = defect;
+		n.first_token = first;
+		n.last_token = _index > first ? _index - 1 : first;
+		n.aux = name;
+		commit_children(n, child_mark);
 		return _tree.add_node(n);
 	}
 
@@ -2337,6 +2534,16 @@ private:
 				// replacement may carry its own prefix, as ` >&- c >/dev/null ` does, and
 				// its command word deserves the same turn. A word that is not an alias
 				// falls through and is consumed, so the loop cannot spin.
+				// zsh's `nocorrect`, before the command word: spelling correction
+				// is off for the command, which lesh never corrects, so the word
+				// is dropped. The word after it is in command position still.
+				if (!seen_command_name && t.length == 9 && _zsh_grammar &&
+				    (t.flags & syntax::flag_literal) != 0 &&
+				    text_of_token(_index) == "nocorrect") [[unlikely]] {
+					advance();
+					substitute_word();
+					continue;
+				}
 				if (!seen_command_name && _scratch.size() > mark &&
 				    !looks_like_assignment(text_of_token(_index)) &&
 				    !extended_head_at(_index).extended) {
@@ -2412,11 +2619,15 @@ private:
 			_scratch.push(error_node(advance(), parse_error::unexpected_operator));
 		}
 
+		// Before the missing test: `|&` alone is still nothing to run.
+		const bool empty = _scratch.size() == mark;
+		if (peek().kind == token_kind::pipe_amp) [[unlikely]]
+			_scratch.push(stderr_to_pipe());
 		node n;
 		n.kind = node_kind::simple_command;
 		n.first_token = first;
 		n.last_token = _index > first ? _index - 1 : first;
-		if (required && _scratch.size() == mark)
+		if (required && empty)
 			record_missing(n.error, parse_error::missing_operand);
 		// The first child a six-byte word, or not a word at all (an
 		// assignment or a redirection may come first): only then look.
@@ -2713,6 +2924,18 @@ private:
 		return _tree.add_node(n);
 	}
 
+	// The `2>&1` a `|&` after a command gives it, after its own redirections,
+	// as zsh's and bash's parsers add one: a redirect node whose operator token
+	// is the `|&` itself, and which has no target. The pipe loop then reads the
+	// token as a `|`.
+	[[gnu::noinline]] node_index stderr_to_pipe() noexcept {
+		node n;
+		n.kind = node_kind::redirect;
+		n.first_token = n.last_token = _index;
+		n.aux = 2;
+		return _tree.add_node(n);
+	}
+
 	node_index error_node(uint32_t at, parse_error why) noexcept {
 		node n;
 		n.kind = node_kind::error;
@@ -2926,6 +3149,11 @@ private:
 	// amp_redirects).
 	bool _zsh_grammar = false;
 	bool _amp_redirects = false;
+	// zsh's `{` and `}` inside words: _close_braces in its grammar. See
+	// split_opening_brace.
+	bool _brace_words = false;
+	// Brace groups open around the word being drawn.
+	uint32_t _brace_depth = 0;
 	// How many `foreach` lists are open: only inside one is `end` reserved.
 	uint32_t _foreach_depth = 0;
 	// The _depth whose compound list is an if's or a loop's test (#344), or

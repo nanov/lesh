@@ -125,10 +125,12 @@ TEST_F(PrintTest, DashUWritesToTheDescriptorItNames) {
 TEST_F(PrintTest, RefusedOptionsPrintNothingAndFailWithTwo) {
 	int status = -1;
 	for (const char* letter : {"z", "s", "f", "a", "c", "C", "o", "O", "i", "m", "R",
-	                           "b", "D", "v", "x", "X", "S", "p"}) {
+	                           "b", "D", "v", "x", "X", "S"}) {
 		EXPECT_EQ(capture(std::string("print -l") + letter + " a", &status), "") << letter;
 		EXPECT_EQ(status, 2) << letter;
 	}
+	EXPECT_EQ(capture("print -p a", &status), "") << "-p with no coprocess";
+	EXPECT_EQ(status, 1);
 	EXPECT_EQ(capture("print -Q a", &status), "");
 	EXPECT_EQ(status, 2);
 	EXPECT_EQ(capture("print -n1 a", &status), "");

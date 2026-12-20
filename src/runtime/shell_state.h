@@ -1532,6 +1532,15 @@ public:
 	void set_tty_fd(int fd) noexcept { _tty_fd = fd; }
 	[[nodiscard]] int tty_fd() const noexcept { return _tty_fd; }
 
+	// The shell's ends of the last `coproc`'s pipes, -1 when none is running:
+	// the one zsh's `>&p`, `print -p` and `read -p` write and read. Owned by
+	// the executor, which closes them when the next coproc starts.
+	struct coprocess_fds {
+		int read = -1;   // the coprocess's standard output
+		int write = -1;  // its standard input
+	};
+	[[nodiscard]] coprocess_fds& coprocess() noexcept { return _coprocess; }
+
 	// Whether a child this shell forks gets a process group of its own (#237,
 	// #304).
 	//
@@ -2355,6 +2364,8 @@ private:
 	// object's base for it. Its own counters come before its inline storage.
 	lesh::tl::argument_stack<> _positional;
 
+	// Late in the class, so no member a command reads moves (see _vars).
+	coprocess_fds _coprocess;
 	// THE VARIABLE TABLE (#350 stage 2): a flat index over slots that never
 	// move, so a `variable*` and the views into its value hold across inserts,
 	// rehashes and erases of OTHER names - the three contracts the node map

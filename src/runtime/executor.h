@@ -101,13 +101,18 @@ public:
 	[[nodiscard]] virtual int run(const syntax::tree& t) = 0;
 };
 
+// Records when the shell began, for zsh's bare `time` (job_keywords.cpp).
+void note_shell_started() noexcept;
+
 class tree_walking_executor final : public executor, private shell_state::hook_runner {
 public:
 	// Installs itself as the state's hook runner (#368) for as long as it
 	// lives, and puts back the one it displaced.
 	tree_walking_executor(tl::buffer_pool& pool, shell_state& state) noexcept
 		: _pool(pool), _state(state), _runner(*this),
-		  _displaced_hook_runner(state.exchange_hook_runner(this)) {}
+		  _displaced_hook_runner(state.exchange_hook_runner(this)) {
+		note_shell_started();
+	}
 	~tree_walking_executor() override { (void)_state.exchange_hook_runner(_displaced_hook_runner); }
 	tree_walking_executor(const tree_walking_executor&) = delete;
 	tree_walking_executor& operator=(const tree_walking_executor&) = delete;
@@ -489,6 +494,17 @@ private:
 	struct background_pipeline;
 	int wait_background_pipeline(const background_pipeline& job);
 	int run_negation(const syntax::tree& t, syntax::node_index n);
+	// zsh's and bash's `time` and `coproc` (job_keywords.cpp).
+	// Out of line under LTO too: run_node's frame is every command's.
+	[[gnu::noinline]] int run_timed(const syntax::tree& t, syntax::node_index n);
+	void report_shell_times();
+	[[gnu::noinline]] int run_coproc(const syntax::tree& t, syntax::node_index n);
+	// zsh's `&|` and `&!`: the job just started is nobody's to wait for.
+	void disown_last_job(pid_t pid, bool pipeline);
+	void reap_disowned() noexcept;
+	// The `2>&1` a `|&` gives the command before it.
+	bool join_stderr_to_pipe(tl::arena_array<saved_fd>* restore, redirect_walk& walk);
+	bool coprocess_target(bool output, std::string_view& target);
 
 	// Builds an expander wired to this executor AND to this shell's options.
 	//
@@ -1233,6 +1249,12 @@ private:
 	// A runaway `while true` would otherwise take the machine down - which is
 	// precisely how a hung test cost this project a pegged core once already.
 	static constexpr uint64_t kMaxLoopIterations = 10'000'000;
+	// zsh's disowned jobs (`&|`, `&!`): no `wait` reaps them, so each new
+	// background job reaps the ones that have finished. Last, so no member
+	// a command reads moves.
+	tl::vector<pid_t> _disowned;
+	// The digits coprocess_target puts in place of `p`.
+	char _coprocess_digits[12] = {};
 };
 
 } // namespace lesh::runtime

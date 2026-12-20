@@ -94,6 +94,22 @@ TEST(Deparse, ListsPipelinesAndGroups) {
 	expect_round_trip("f() { a; } >out 2>err");
 }
 
+// zsh's and bash's job keywords and operators (`functions` in zsh -f prints
+// these texts): `|&` is its `2>&1 |`, `&!` is `&|`, `nocorrect` is dropped.
+TEST(Deparse, JobKeywordsAndOperators) {
+	expect_round_trip("f() { a |& b; { a } |& b; a >x |& b && c &!; d &| }",
+	                  "f () {\n\ta 2>&1 | b\n\t{\n\t\ta\n\t} 2>&1 | b\n"
+	                  "\ta > x 2>&1 | b && c &|\n\td &|\n}\n");
+	expect_round_trip("f() { time ! false; time a | b; ! time a; time; }",
+	                  "f () {\n\ttime ! false\n\ttime a | b\n\t! time a\n\ttime\n}\n");
+	expect_round_trip("f() { nocorrect ls; x=1 nocorrect echo; }",
+	                  "f () {\n\tls\n\tx=1 echo\n}\n");
+	expect_round_trip("f() { coproc { cat }; coproc a | b }",
+	                  "f () {\n\tcoproc {\n\t\tcat\n\t}\n\tcoproc a | b\n}\n");
+	expect_round_trip("f() { cat <<-HERE |& cat\n\tFOO\n\tHERE\n}",
+	                  "f () {\n\tcat <<HERE 2>&1 | cat\nFOO\nHERE\n}\n");
+}
+
 TEST(Deparse, HereDocuments) {
 	expect_round_trip("f() { cat <<E\nhello $x\nE\ncat <<-'Q'\n\tlit\n\tQ\ncat <<<\"s\"; }",
 	                  "f () {\n\tcat <<E\nhello $x\nE\n\tcat <<'Q'\nlit\nQ\n\tcat <<< \"s\"\n}\n");

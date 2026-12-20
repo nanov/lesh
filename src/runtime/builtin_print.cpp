@@ -66,7 +66,7 @@ namespace {
 constexpr int kUsage = 2;
 
 // zsh's options this builtin knows and refuses.
-constexpr std::string_view kNotSupported = "zsfacCoOimRbDvxXSp";
+constexpr std::string_view kNotSupported = "zsfacCoOimRbDvxXS";
 
 struct print_opts {
 	bool raw = false;          // -r: no escapes
@@ -278,6 +278,14 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 				case 'n': o.no_newline = true; break;
 				case 'N': o.nul = true; break;
 				case 'P': o.prompt = true; break;
+				case 'p':
+					// The coprocess's input (job_keywords.cpp).
+					if (state.coprocess().write < 0) {
+						report("print: -p: no coprocess");
+						return {1};
+					}
+					o.fd = state.coprocess().write;
+					break;
 				case 'u': {
 					// `-u N`, `-uN`: the descriptor, the rest of this word or the
 					// next one, as zsh reads it.

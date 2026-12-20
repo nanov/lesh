@@ -30,6 +30,11 @@ enum class token_kind : uint16_t {
 	comment,
 	// control operators
 	pipe,         // |
+	// `|&`: a pipe that takes standard error too, zsh's and bash's spelling
+	// of `2>&1 |`. Lexed only where the lexer was told (allow_amp_redirects);
+	// POSIX reads `|` then `&`. The parser gives the command before it a
+	// `2>&1` of its own, a redirect node whose operator is this token.
+	pipe_amp,
 	and_if,       // &&
 	or_if,        // ||
 	semi,         // ;
@@ -39,7 +44,11 @@ enum class token_kind : uint16_t {
 	// Lexed in every preset; outside zsh's grammar the parser refuses it, as
 	// `;` then `|` with nothing before it is refused.
 	semi_pipe,
-	amp,          // &
+	// `&`, and zsh's `&|` and `&!` (allow_zsh_operators): the same separator,
+	// two bytes long, that also DISOWNS the job. One kind rather than two,
+	// because every rule about `&` holds for them; the parser reads the last
+	// byte to mark the async_list (kAsyncDisown).
+	amp,
 	lparen,       // (
 	rparen,       // )
 	// redirection operators
@@ -172,6 +181,10 @@ enum token_flags : uint8_t {
 	// costs a brace test of one bit, and a literal word keeps its fast path
 	// unless it has one.
 	flag_brace = 1 << 3,
+	// The word holds an unquoted `}` the scan took as a plain byte. A hint
+	// for zsh's grammar, which may split a closing `}` off a word inside a
+	// brace group: a word without one is not looked at.
+	flag_close_brace = 1 << 4,
 };
 
 // 16 bytes, trivially copyable, owns nothing. Offsets rather than pointers so a
