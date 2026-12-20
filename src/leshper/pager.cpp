@@ -63,7 +63,13 @@ pager_grid measure_pager(const pager_state& pager, std::uint16_t columns,
 	}
 	// A candidate wider than the screen gets the screen and is clipped by the
 	// surface's own rule; it does not get to make the column width meaningless.
-	grid.entry_width = static_cast<std::uint16_t>(std::min<int>(widest, columns));
+	// AND NEVER SO WIDE THAT THE GUTTER WRAPS THE COLUMN (#268): at 65534
+	// columns or more a screen-wide entry plus its gutter does not fit the
+	// uint16 the grid holds it in, and a column width of 0 or 1 is a division by
+	// zero below or a grid of thousands of columns. Two cells of a 65535-wide
+	// screen are nothing anybody can see.
+	grid.entry_width =
+		static_cast<std::uint16_t>(std::min<int>({widest, columns, UINT16_MAX - gutter}));
 	grid.column_width = static_cast<std::uint16_t>(grid.entry_width + gutter);
 
 	// The last column needs no gutter after it, which is why the width is added

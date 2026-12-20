@@ -544,6 +544,24 @@ TEST(LeshperUndo, EditGroupsNest) {
 	EXPECT_EQ(text_of(s), "");
 }
 
+TEST(LeshperUndo, TypingAfterAGroupIsAStepOfItsOwn) {
+	// #268: the typing run before a group must not survive it, or the first
+	// keystroke after `end_group` coalesces into the group's last record and one
+	// undo takes back both.
+	state s;
+	type(s, "ab");
+	s.undo.begin_group();
+	type(s, "c");
+	s.undo.end_group();
+	type(s, "d");
+	ASSERT_EQ(text_of(s), "abcd");
+	EXPECT_EQ(s.undo.step_count(), 3u);
+	press(s, undo_key);
+	EXPECT_EQ(text_of(s), "abc");
+	press(s, undo_key);
+	EXPECT_EQ(text_of(s), "ab");
+}
+
 TEST(LeshperUndo, UndoingWithNothingToUndoIsANoOp) {
 	state s;
 	const state before = s;

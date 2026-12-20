@@ -23,9 +23,11 @@
 #include "leshtl/heap.h"
 #include "leshtl/small_string.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string_view>
 
 // The vi mode's own memory. See vi.h for why it is registration-time context
 // and not editor state.
@@ -776,6 +778,24 @@ std::int32_t vi_yank_line(lesh_editor* editor, const lesh_invocation* how, void*
 	return LESH_OK;
 }
 
+// THE PUT CEILING (#268): `count` copies of the register, but never more bytes
+// than this. `count_of` bounds the count at 100000 and nothing bounded the
+// register, so `99999p` over a 1 MB kill asked for 100 GB. vim has no such cap;
+// a prompt is not vim, and 1 MiB is macOS's ARG_MAX - a line longer than that
+// could not be handed to a command anyway. A register that is bigger on its own
+// is still put once: the cap stops the repeat, it does not refuse the text.
+constexpr std::size_t kPutCeiling = std::size_t{1} << 20;
+
+void repeat_into(lesh::tl::small_string& into, std::string_view one, std::int64_t count) {
+	into.clear();
+	if (one.empty())
+		return;
+	const std::size_t most = std::max<std::size_t>(1, kPutCeiling / one.size());
+	const std::size_t copies = std::min(static_cast<std::size_t>(count), most);
+	for (std::size_t i = 0; i < copies; ++i)
+		into.append(one);
+}
+
 std::int32_t put(lesh_editor* editor, const lesh_invocation* how, void* u, bool after) {
 	vi_context& self = context_of(u);
 	std::size_t length = 0;
@@ -790,9 +810,7 @@ std::int32_t put(lesh_editor* editor, const lesh_invocation* how, void* u, bool 
 	if (length != 0)
 		lesh_kill_get(editor, nullptr, self.line.data(), length, &length, &flags);
 
-	self.scratch.clear();
-	for (std::int64_t i = 0; i < count_of(how); ++i)
-		self.scratch.append(self.line);
+	repeat_into(self.scratch, self.line, count_of(how));
 	if (self.scratch.empty())
 		return LESH_OK;
 
@@ -858,9 +876,7 @@ std::int32_t yank(lesh_editor* editor, const lesh_invocation* how, void* u) {
 	self.line.resize(length);
 	if (lesh_kill_get(editor, nullptr, self.line.data(), length, &length, &flags) != LESH_OK)
 		return LESH_OK;
-	self.scratch.clear();
-	for (std::int64_t i = 0; i < count_of(how); ++i)
-		self.scratch.append(self.line);
+	repeat_into(self.scratch, self.line, count_of(how));
 	const std::size_t at = cursor_now(editor);
 	// lesh_buffer_replace leaves the cursor at the end of what it wrote, which is
 	// where emacs's point goes; nothing more to say.

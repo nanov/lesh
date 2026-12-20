@@ -623,6 +623,15 @@ TEST_F(ExecutorTest, AForkThatFailsIsReportedAndFailsTheConstruct) {
 	// A subshell that cannot be created already failed at 1, but said nothing.
 	EXPECT_EQ(run_without_fork("( : )"), 1);
 	EXPECT_NE(diagnostic().find("fork"), std::string::npos) << diagnostic();
+
+	// A PIPELINE WHOSE STAGE CANNOT BE STARTED FAILS (#268), as in dash, bash and
+	// zsh. It answered 0 - no stage ran, so no stage failed - and reported every
+	// stage's fork in turn; now the first failure ends the launch.
+	EXPECT_EQ(run_without_fork(": | : | :"), 1);
+	const std::string said = diagnostic();
+	EXPECT_NE(said.find("fork"), std::string::npos) << said;
+	EXPECT_EQ(said.find("fork"), said.rfind("fork")) << "reported once: " << said;
+	EXPECT_EQ(run_without_fork("set -o pipefail; : | :"), 1);
 }
 
 TEST_F(ExecutorTest, ARedirectionFailureOnASpecialBuiltinExitsANonInteractiveShell) {
