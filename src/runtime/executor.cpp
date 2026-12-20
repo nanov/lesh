@@ -81,6 +81,25 @@ private:
 	shell_state::zsh_frame _saved;
 };
 
+// `$0` for a function call or a dot script under functionargzero (#343),
+// read when the call starts as zsh's doshfunc reads it: with the option off
+// the caller's `$0` carries through, the caller's own name included.
+class argzero_guard : private unwind_canary::guard {
+public:
+	argzero_guard(shell_state& state, std::string_view name) noexcept
+		: _state(state), _saved(state.argzero_now()) {
+		if (state.opts().on(zsh_opt::opt::functionargzero))
+			state.set_argzero(name);
+	}
+	~argzero_guard() { _state.set_argzero(_saved); }
+	argzero_guard(const argzero_guard&) = delete;
+	argzero_guard& operator=(const argzero_guard&) = delete;
+
+private:
+	shell_state& _state;
+	std::string_view _saved;
+};
+
 // Tells the state a nested source's text is going away, on every way out of the
 // frame that owns it. See shell_state::forget_source (#234).
 class source_forgetter : private unwind_canary::guard {
@@ -2884,6 +2903,7 @@ bool tree_walking_executor::run_dot_script(std::string_view operand, int& status
 	{
 		// zsh names the file too, even from inside a function.
 		const zsh_frame_guard frame{_state, {}};
+		const argzero_guard zero{_state, operand};
 		status = run_source(source, /*echo_as_read=*/true, path);
 	}
 	// zsh's error abort stops at a dot script too, which returns 126: zsh's
@@ -3004,6 +3024,7 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 	{
 		// zsh names the function and counts lines from its definition.
 		const zsh_frame_guard frame{_state, {argv[0], target.tree->first_line()}};
+		const argzero_guard zero{_state, argv[0]};
 		status = run_node(*target.tree, target.body);
 	}
 	_state.leave_function_scope(sticky);

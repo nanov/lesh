@@ -138,7 +138,9 @@ public:
 	[[nodiscard]] int process_id_value() const override { return _pid; }
 	[[nodiscard]] size_t positional_count() const override { return _positional.size(); }
 	[[nodiscard]] bool positional_at(size_t index, std::string_view& out) const override;
-	[[nodiscard]] std::string_view script_name_value() const override { return _script_name; }
+	[[nodiscard]] std::string_view script_name_value() const override {
+		return _argzero.data() != nullptr ? _argzero : std::string_view{_script_name};
+	}
 	[[nodiscard]] std::string_view option_flags() const override;
 
 	// --- arithmetic_variables -------------------------------------------------
@@ -568,6 +570,12 @@ private:
 
 public:
 	void set_script_name(std::string_view name) { _script_name.assign(name); }
+	// `$0` inside a function or a dot script under functionargzero (#343): the
+	// function's name or the operand. A null view is the script name. The
+	// executor sets it around a call and puts the caller's back; the view's
+	// text outlives the call.
+	[[nodiscard]] std::string_view argzero_now() const noexcept { return _argzero; }
+	void set_argzero(std::string_view name) noexcept { _argzero = name; }
 
 	// --- where the shell is (#76) ----------------------------------------------
 	//
@@ -1705,6 +1713,7 @@ private:
 	// this literal is never what a running shell reports. It WAS, for every
 	// invocation that named no command_file, which is issue #43.
 	lesh::tl::string _script_name{std::string_view{"lesh"}};
+	std::string_view _argzero;
 	// Where the running command begins. See set_command_origin.
 	const syntax::tree* _origin = nullptr;
 	uint32_t _origin_offset = 0;

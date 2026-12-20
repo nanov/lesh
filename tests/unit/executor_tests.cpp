@@ -2189,6 +2189,15 @@ TEST_F(ExecutorTest, PositionalFramesHoldAcrossCallsAndReplacement) {
 	EXPECT_EQ(capture("f() { echo \"${@:2:2}|${*: -1}|$#\"; }; f a b c d"), "b c|d|4\n");
 }
 
+// functionargzero (#343): `$0` in a call is the function's name in the lesh
+// preset, the shell's own name in sh's, and the caller's comes back.
+TEST_F(ExecutorTest, FunctionArgzeroFollowsTheOption) {
+	state.set_script_name("script");
+	EXPECT_EQ(capture("f() { echo $0; }; f; echo $0"), "f\nscript\n");
+	state.install_emulation({emulation::sh, true});
+	EXPECT_EQ(capture("f; echo $0"), "script\nscript\n");
+}
+
 // getopts indexes the frame rather than collecting it on every call (#350).
 TEST_F(ExecutorTest, GetoptsWalksAThousandPositionalOptions) {
 	std::string script = "set --";

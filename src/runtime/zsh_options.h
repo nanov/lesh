@@ -253,13 +253,14 @@ enum class opt : uint8_t {
 	rematcherrorstatus,
 	errorabort,
 	zshdiagnostics,
+	functionargzero,      // `$0` in a function or dot script is its name (#343)
 	count_,
 };
 inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> kOptNames = {
 	"shwordsplit", "globsubst", "ksharrays", "posixidentifiers", "posixbuiltins",
 	"bashrematch", "casematch", "ignorebraces", "ignoreclosebraces", "shglob", "multios", "localoptions", "localtraps",
 	"localpatterns", "lastpipe", "rematchquoteliteral", "newerthanmissing",
-	"rematcherrorstatus", "errorabort", "zshdiagnostics",
+	"rematcherrorstatus", "errorabort", "zshdiagnostics", "functionargzero",
 };
 static_assert(kOptNames.size() <= 32);
 static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),
