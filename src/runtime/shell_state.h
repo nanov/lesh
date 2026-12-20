@@ -288,7 +288,7 @@ public:
 	// A HASH IS AN ARRAY WITH KEYS. It takes an Array slot like any Array, and
 	// the slot points at its entries, a tl::insertion_map: so a scalar pays
 	// nothing and an indexed Array pays one pointer test where a hash and it
-	// part ways. Entries iterate in INSERTION ORDER (ADR-0021); zsh's order is
+	// part ways. Entries iterate in INSERTION ORDER (ADR-0022); zsh's order is
 	// its hash order, which no script can rely on.
 	//
 	// Every reader of a whole Array - `lookup_value`, `variables()` - sees a
@@ -299,10 +299,10 @@ public:
 	// The writers return false having written nothing, worded through
 	// `report_readonly` as the Array writers are. `set_array` and
 	// `append_array` on a hash take KEY VALUE pairs, zsh's `h=(k v ...)`.
-	// One test of a counter while no hash exists, so a script without one
-	// pays no lookup for asking (`f[i]=v` asks before its subscript).
+	// One test of g_hashes_alive while no hash exists, so a script without
+	// one pays no lookup for asking (`f[i]=v` asks before its subscript).
 	[[nodiscard]] bool is_hash(std::string_view name) const {
-		return _live_hashes != 0 && find_hash(name);
+		return g_hashes_alive.load(std::memory_order_relaxed) != 0 && find_hash(name);
 	}
 	// `typeset -A name`: `name` becomes an empty hash, whatever it was. A
 	// hash stays as it is. Refused for a readonly or tied name.
@@ -317,7 +317,7 @@ public:
 	[[nodiscard]] bool unset_key(std::string_view name, std::string_view key);
 	[[nodiscard]] bool lookup_key(std::string_view name, std::string_view key,
 	                              std::string_view& out) const override;
-	[[nodiscard]] bool names_hash(std::string_view name) const override { return is_hash(name); }
+	[[nodiscard]] bool names_hash(std::string_view name) const override { return find_hash(name); }
 	[[nodiscard]] bool lookup_keys(std::string_view name, array_view& out) const override;
 
 	// A NAME'S WHOLE VALUE, put aside and put back - what an assignment that
@@ -1874,6 +1874,10 @@ private:
 	// write that would make a listing past what an end offset holds is refused.
 	struct hash_storage {
 		LESH_TL_CLASS_HEAP
+		hash_storage() noexcept { g_hashes_alive.fetch_add(1, std::memory_order_relaxed); }
+		~hash_storage() { g_hashes_alive.fetch_sub(1, std::memory_order_relaxed); }
+		hash_storage(const hash_storage&) = delete;
+		hash_storage& operator=(const hash_storage&) = delete;
 		lesh::tl::insertion_map map;
 		lesh::tl::vector<char> key_bytes;
 		lesh::tl::vector<uint32_t> key_ends;
@@ -1932,12 +1936,7 @@ private:
 	[[nodiscard]] static array_view hash_values(hash_storage& h) noexcept;
 	[[nodiscard]] static array_view hash_keys(hash_storage& h) noexcept;
 	[[nodiscard]] bool find_hash(std::string_view name) const;
-	void drop_hash(array_storage& a) noexcept {
-		if (a.hash != nullptr) {
-			delete std::exchange(a.hash, nullptr);
-			--_live_hashes;
-		}
-	}
+	static void drop_hash(array_storage& a) noexcept { delete std::exchange(a.hash, nullptr); }
 	[[nodiscard]] bool holds_hash(const variable& v) const noexcept {
 		return v.array_slot != 0 && storage_of(v).hash != nullptr;
 	}
@@ -2272,12 +2271,6 @@ private:
 	// instructions an iteration in address arithmetic. The table's own fields
 	// come before its inline storage, so they stay within reach.
 	lesh::tl::name_table<variable, 2> _vars;
-	// How many hashes exist, for is_hash's shortcut (#365); a hash's storage
-	// is made in make_hash and let go in make_array and release_array. After
-	// _vars for the reason above: eight bytes more in the middle moved the
-	// members behind them out of a byte load's reach, and cost the #322 loop
-	// and every subscript.
-	size_t _live_hashes = 0;
 };
 
 } // namespace lesh::runtime

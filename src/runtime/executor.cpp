@@ -4983,6 +4983,14 @@ uint32_t keyed_element(std::string_view text) noexcept {
 
 } // namespace
 
+bool tree_walking_executor::expand_hash_list(const tree& t, const node& list, expander& ex,
+                                             tl::arena_array<std::string_view>& pairs) {
+	const int keyed = expand_keyed_list(t, list, ex, pairs);
+	for (uint32_t i = 0; keyed == 0 && i < list.children_count; ++i)
+		(void)ex.expand_word(t, t.child_of(list, i), pairs);
+	return keyed >= 0;
+}
+
 int tree_walking_executor::expand_keyed_list(const tree& t, const node& list, expander& ex,
                                              tl::arena_array<std::string_view>& pairs) {
 	uint32_t keyed = 0;
@@ -5086,12 +5094,15 @@ bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index 
 		// Every word of the list expanded as a command's argument is - split,
 		// globbed, quote-removed - into ONE run of fields, then copied in whole.
 		tl::arena_array<std::string_view> elements{_pool, 8};
-		// A hash's `([k]=v ...)` (#365) is pairs, each half one value.
-		const int keyed = _state.is_hash(name) ? expand_keyed_list(t, self, ex, elements) : 0;
-		if (keyed < 0)
-			return false;
-		for (uint32_t i = 0; keyed == 0 && i < self.children_count; ++i)
-			(void)ex.expand_word(t, t.child_of(self, i), elements);
+		// A hash's `([k]=v ...)` (#365) is pairs, each half one value; out of
+		// line, so the indexed path is the size it was.
+		if (_state.is_hash(name)) [[unlikely]] {
+			if (!expand_hash_list(t, self, ex, elements))
+				return false;
+		} else {
+			for (uint32_t i = 0; i < self.children_count; ++i)
+				(void)ex.expand_word(t, t.child_of(self, i), elements);
+		}
 		check_csh_null_glob(ex);
 		// Checked BEFORE anything lands, as a scalar assignment's is.
 		if (expansion_failed(ex))
@@ -5129,13 +5140,13 @@ bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index 
 	if (expansion_failed(ex))
 		return true;
 	bool ok = false;
-	if (_state.opts().on(zsh_opt::opt::ksharrays) && _state.is_hash(name)) [[unlikely]] {
-		ok = _state.set_key(name, "0", value, true);  // bash's `h+=v` is `h[0]+=v` (#365)
-	} else if (_state.is_array(name)) {
-		// Under ksharrays `f+=v` is `f[0]+=v`, as `$f` is `${f[0]}` (#345).
+	if (_state.is_array(name)) {
+		// Under ksharrays `f+=v` is `f[0]+=v`, as `$f` is `${f[0]}` (#345),
+		// and bash's `h+=v` is `h[0]+=v` (#365).
 		const std::string_view one[] = {value};
-		ok = _state.opts().on(zsh_opt::opt::ksharrays) ? _state.append_element(name, 1, value)
-		                                               : _state.append_array(name, one);
+		ok = !_state.opts().on(zsh_opt::opt::ksharrays) ? _state.append_array(name, one)
+		     : _state.is_hash(name)                     ? _state.set_key(name, "0", value, true)
+		                                                : _state.append_element(name, 1, value);
 	} else {
 		ok = _state.append_scalar(name, value);
 	}
@@ -5155,11 +5166,19 @@ bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index 
 // What apply_element_assignment does with a hash (#365): the subscript is a
 // key, never arithmetic, and `(e)` takes the rest as written, zsh's way to say
 // `*` is a key.
-bool tree_walking_executor::apply_key_assignment(std::string_view head, std::string_view name,
-                                                 std::string_view subscript, size_t eq,
-                                                 bool append, bool list, expander& ex,
+bool tree_walking_executor::apply_key_assignment(const tree& t, node_index n, expander& ex,
                                                  tl::arena_blocks& blocks,
                                                  tl::arena_array<std::string_view>& traced) {
+	// Read off the node again rather than passed in: the fewer arguments,
+	// the less the call costs the indexed path it sits in.
+	const node& self = t[n];
+	const std::string_view head = t.text_of_token(t.token_at(self.first_token));
+	const std::string_view name = extended_name(head);
+	const bool append = (self.aux & syntax::extended_append) != 0;
+	const bool list = (self.aux & syntax::extended_list) != 0;
+	const uint32_t close = syntax::subscript_end(head, static_cast<uint32_t>(name.size()), false);
+	const std::string_view subscript = head.substr(name.size() + 1, close - name.size() - 2);
+	const size_t eq = close + (append ? 1 : 0);
 	if (list || subscript == "@" || subscript == "*") {
 		report("%.*s: attempt to set slice of associative array",
 		       static_cast<int>(name.size()), name.data());
@@ -5205,7 +5224,7 @@ bool tree_walking_executor::apply_element_assignment(const tree& t, node_index n
 	const bool append = (self.aux & syntax::extended_append) != 0;
 	const bool list = (self.aux & syntax::extended_list) != 0;
 	if (_state.is_hash(name)) [[unlikely]]
-		return apply_key_assignment(head, name, subscript, eq, append, list, ex, blocks, traced);
+		return apply_key_assignment(t, n, ex, blocks, traced);
 	int64_t first = 0;
 	int64_t last = 0;
 	bool range = false;

@@ -256,6 +256,25 @@ TEST(ShellStateHash, TheListingRowsCarryKeysAndValues) {
 	FAIL() << "no row for h";
 }
 
+TEST(ShellStateHash, TheProcessCountsItsHashesInAndOut) {
+	const uint32_t before = g_hashes_alive.load();
+	{
+		shell_state state;
+		ASSERT_TRUE(state.make_hash("h"));
+		ASSERT_TRUE(state.make_hash("g"));
+		EXPECT_EQ(g_hashes_alive.load(), before + 2);
+		const std::string_view pairs[] = {"k", "v"};
+		ASSERT_TRUE(state.set_array("h", pairs));  // a list's scratch map comes and goes
+		EXPECT_EQ(g_hashes_alive.load(), before + 2);
+		ASSERT_TRUE(state.set("g", "scalar"));
+		EXPECT_EQ(g_hashes_alive.load(), before + 1);
+		ASSERT_TRUE(state.unset("h"));
+		EXPECT_EQ(g_hashes_alive.load(), before);
+		ASSERT_TRUE(state.make_hash("h"));
+	}
+	EXPECT_EQ(g_hashes_alive.load(), before) << "the shell's end lets its hashes go";
+}
+
 TEST(ShellStateHash, TheTypeIsAssociation) {
 	shell_state state;
 	ASSERT_TRUE(state.make_hash("h"));

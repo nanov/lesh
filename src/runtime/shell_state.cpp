@@ -2078,7 +2078,6 @@ bool shell_state::make_hash(std::string_view name, bool declared) {
 		return false;
 	array_storage& a = make_array(*v);
 	a.hash = new hash_storage;
-	++_live_hashes;
 	a.hash->declared_only = declared;
 	v->assigned = true;
 	return true;

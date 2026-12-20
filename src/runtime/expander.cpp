@@ -1192,14 +1192,27 @@ expansion_status expander::parse_subscript_flags(std::string_view inner, char& h
 // the end, and one outside 1..count is UNSET; a range clamps to the elements
 // there are and is empty when it runs backwards. A scalar's subscripts select
 // characters, and one out of range is empty but SET.
+bool expander::select_if_hash(std::string_view name, std::string_view subscripts,
+                              bool inside_double_quotes, selection& out,
+                              expansion_status& status) noexcept {
+	if (!_params.names_hash(name))
+		return false;
+	status = select_hash(name, subscripts, inside_double_quotes, out);
+	return true;
+}
+
 expansion_status expander::select_subscripts(std::string_view name, std::string_view subscripts,
                                              bool inside_double_quotes,
                                              selection& out,
                                              const parameter_value* given) noexcept {
 	// A HASH reads its subscripts as keys (#365), so what `name` holds is
-	// asked before they are evaluated: while no hash exists, a counter's test.
-	if (given == nullptr && _params.names_hash(name)) [[unlikely]]
-		return select_hash(name, subscripts, inside_double_quotes, out);
+	// asked before they are evaluated: while no hash exists, a load and a
+	// branch.
+	if (given == nullptr && g_hashes_alive.load(std::memory_order_relaxed) != 0) [[unlikely]] {
+		expansion_status status = expansion_status::ok;
+		if (select_if_hash(name, subscripts, inside_double_quotes, out, status))
+			return status;
+	}
 	enum class group_kind : uint8_t { all_fields, all_joined, index, range, search };
 	struct group {
 		group_kind kind;
@@ -1409,7 +1422,7 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 // written, `@` and `*` are every value, and the flags search - `(r)` and
 // `(R)` match the values against a pattern, `(i)` and `(I)` the keys, and
 // `(k)` and `(K)` take each KEY as a pattern for the text. The lower-case
-// flags take the first match, in insertion order (ADR-0021), and the
+// flags take the first match, in insertion order (ADR-0022), and the
 // upper-case ones every match. `(i)` and `(I)` give keys, the rest values. A
 // search that matches nothing is set and empty.
 expansion_status expander::select_hash(std::string_view name, std::string_view subscripts,

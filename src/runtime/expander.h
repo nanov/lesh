@@ -11,6 +11,7 @@
 #include "syntax/ast.h"
 #include "syntax/lexer.h"
 
+#include <atomic>
 #include <cstdint>
 #include <span>
 #include <string_view>
@@ -71,6 +72,14 @@ struct parameter_value {
 // What the expander needs from shell state, as a port - so it does not depend on
 // the state's representation, which #12 has not designed yet, and so tests can
 // supply a fake.
+// How many associative arrays exist in the process (#365): a hash's storage
+// counts itself in and out. A subscript asks it before anything else, a load
+// and a branch, and asks its source whether the name is a hash only when it
+// is not zero - so a script with no hash pays no call. A process with
+// several shells shares it, which costs a shell with none a call, never a
+// wrong answer.
+inline std::atomic<uint32_t> g_hashes_alive{0};
+
 class parameter_source {
 public:
 	virtual ~parameter_source() = default;
@@ -99,7 +108,8 @@ public:
 		return false;
 	}
 	// Whether `name` holds a hash (#365), asked before a subscript is
-	// evaluated: a hash's subscript is a key, an Array's arithmetic.
+	// evaluated - a hash's subscript is a key, an Array's arithmetic - and
+	// only while g_hashes_alive says one exists.
 	[[nodiscard]] virtual bool names_hash(std::string_view name) const {
 		(void)name;
 		return false;
@@ -778,6 +788,13 @@ private:
 	                                                 bool inside_double_quotes,
 	                                                 selection& out,
 	                                                 const parameter_value* given = nullptr) noexcept;
+	// select_subscripts' question while some hash exists (#365): true, with
+	// `status`, when `name` is a hash and select_hash has answered.
+	// preserve_most: the call keeps the caller's registers, so the indexed
+	// path around it is allocated as if it were not there.
+	[[nodiscard, gnu::noinline, clang::preserve_most]] bool select_if_hash(
+		std::string_view name, std::string_view subscripts, bool inside_double_quotes,
+		selection& out, expansion_status& status) noexcept;
 	// select_subscripts on a hash (#365): the first group is a key, `@` or
 	// `*`, or a search; any after it read the result as an Array's would.
 	[[nodiscard, gnu::noinline]] expansion_status select_hash(std::string_view name,
