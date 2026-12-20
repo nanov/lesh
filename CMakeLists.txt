@@ -287,6 +287,8 @@ target_link_libraries(lesh_substrate PUBLIC lesh_leshtl)
 # link them, so reaching for them will not compile.
 add_library(lesh_syntax STATIC
 	src/syntax/ast.h
+	src/syntax/deparse.cpp
+	src/syntax/deparse.h
 	src/syntax/lexer.cpp
 	src/syntax/lexer.h
 	src/syntax/owned_subtree.cpp
