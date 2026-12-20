@@ -152,6 +152,7 @@ enum class param_op {
 	trim_suffix_long,   // ${x%%pat}
 	substring,          // ${x:offset}  ${x:offset:length}  (#239)
 	replace,            // ${x/pat/rep} and its forms, see replace_kind  (#240)
+	filter,             // ${x:#pat}: the value, or each element, unless it matches (#368)
 	// Anything else. A "bad substitution", never a value: before #239 an operator
 	// lesh did not know was read as part of the NAME or dropped, so `${x:1:1}`
 	// substituted all of x and `${x/a/b}` nothing, both at status zero.
@@ -400,6 +401,12 @@ parsed_parameter parse_parameter(std::string_view body) noexcept {
 		if (next == '/') {
 			// zsh's whole-value form; bash reads `/...` as arithmetic and fails.
 			parse_replacement(body.substr(at + 2), true, out);
+			return out;
+		}
+		if (next == '#') [[unlikely]] {
+			// zsh's `${x:#pat}` (#368); bash reads `#...` as arithmetic and fails.
+			out.op = param_op::filter;
+			out.argument = body.substr(at + 2);
 			return out;
 		}
 		if (next != '-' && next != '=' && next != '?' && next != '+') {
@@ -1002,6 +1009,64 @@ bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last,
 	return true;
 }
 
+// zsh's subscript flags (#368): `(r)`, `(R)`, `(i)` and `(I)` search, `(e)`
+// compares instead of matching, and `(n:N:)` takes the Nth match - a negative
+// N counting from the other end. `how` stays 0 when the parenthesis does not
+// hold flags, and the group is then arithmetic, as `$a[(1+1)]` is.
+//
+// The pattern is expanded here, with every other group, before the name is
+// read. A parameter's value in it is a pattern whatever globsubst says: zsh's
+// `a=(x '*'); f='*'; ${a[(i)$f]}` is 1.
+expansion_status expander::parse_subscript_flags(std::string_view inner, char& how, bool& exact,
+                                                 int64_t& nth, std::string_view& pattern) noexcept {
+	how = 0;
+	exact = false;
+	nth = 1;
+	char found = 0;
+	size_t at = 1;
+	for (; at < inner.size() && inner[at] != ')'; ++at) {
+		const char c = inner[at];
+		if (c == 'r' || c == 'R' || c == 'i' || c == 'I') {
+			found = c;
+		} else if (c == 'e') {
+			exact = true;
+		} else if (c == 'n' && at + 1 < inner.size()) {
+			const char delimiter = inner[at + 1];
+			const size_t close = inner.find(delimiter, at + 2);
+			if (close == std::string_view::npos)
+				return expansion_status::ok;
+			int64_t count = 0;
+			const std::string_view digits = inner.substr(at + 2, close - at - 2);
+			const auto parsed =
+				std::from_chars(digits.data(), digits.data() + digits.size(), count);
+			if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size())
+				return expansion_status::ok;
+			nth = count == 0 ? 1 : count;
+			at = close;
+		} else {
+			return expansion_status::ok;
+		}
+	}
+	if (found == 0 || at >= inner.size())
+		return expansion_status::ok;
+	if (nth < 0) {
+		nth = -nth;
+		found = found == 'r' ? 'R' : found == 'R' ? 'r' : found == 'i' ? 'I' : 'i';
+	}
+	const bool was_fatal = _fatal_error;
+	pattern = expand_to_value(inner.substr(at + 1),
+	                          expand_context{.split = false,
+	                                         .fields = false,
+	                                         .double_quoted = false,
+	                                         .pattern = !exact,
+	                                         .literal_values = false,
+	                                         .mode = lex_mode::word_interior});
+	if (_fatal_error && !was_fatal)
+		return expansion_status::expansion_error;
+	how = found;
+	return expansion_status::ok;
+}
+
 // The selection model of #283. Every group is evaluated first - `$f[i++]`
 // assigns, and an array_view held across that would point at storage the
 // assignment may have moved - and the name is read after, once.
@@ -1013,11 +1078,14 @@ bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last,
 expansion_status expander::select_subscripts(std::string_view name, std::string_view subscripts,
                                              bool inside_double_quotes,
                                              selection& out) noexcept {
-	enum class group_kind : uint8_t { all_fields, all_joined, index, range };
+	enum class group_kind : uint8_t { all_fields, all_joined, index, range, search };
 	struct group {
 		group_kind kind;
-		int64_t a;
+		int64_t a;  // `search`: which match, 1 for the first (zsh's `n:N:`)
 		int64_t b;
+		std::string_view pattern;  // `search` only
+		char how = 0;              // `search`: r, R, i or I
+		bool exact = false;        // `search`: (e), compared rather than matched
 	};
 	// Bounded so a chain costs no allocation. Sixteen is more than any chain
 	// anyone writes; zsh has no limit, and past this lesh refuses rather than
@@ -1045,6 +1113,16 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 		if (inner == "*") {
 			g.kind = group_kind::all_joined;
 			continue;
+		}
+		if (!inner.empty() && inner[0] == '(') [[unlikely]] {
+			const expansion_status flagged = parse_subscript_flags(inner, g.how, g.exact, g.a,
+			                                                       g.pattern);
+			if (flagged != expansion_status::ok)
+				return flagged;
+			if (g.how != 0) {
+				g.kind = group_kind::search;
+				continue;
+			}
 		}
 		const size_t comma = unnested(inner, ',');
 		g.kind = comma == std::string_view::npos ? group_kind::index : group_kind::range;
@@ -1081,6 +1159,58 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 		const group& g = groups[k];
 		if (g.kind == group_kind::all_fields || g.kind == group_kind::all_joined) {
 			as_fields = g.kind == group_kind::all_fields;  // on a scalar, the scalar
+			continue;
+		}
+		if (g.kind == group_kind::search) [[unlikely]] {
+			// zsh's subscript flags (#368). An index answer is a number, which
+			// a later group reads as a scalar's characters, as zsh's does.
+			const bool list = now == state::list;
+			const bool backwards = g.how == 'R' || g.how == 'I';
+			const bool wants_index = g.how == 'i' || g.how == 'I';
+			const int64_t base = _options.on(zsh_opt::opt::ksharrays) ? 1 : 0;
+			const int64_t n = list ? last - first
+			                       : static_cast<int64_t>(grapheme::characters(value));
+			// A scalar has one more position than characters: the empty end.
+			const int64_t positions = list ? n : n + 1;
+			const auto matches = [&](int64_t at) {
+				if (list) {
+					const std::string_view e = elements[first + static_cast<uint32_t>(at) - 1];
+					return g.exact ? e == g.pattern : pattern_match(g.pattern, e);
+				}
+				const size_t off =
+					grapheme::advance_characters(value, 0, static_cast<size_t>(at - 1));
+				const std::string_view rest = value.substr(off);
+				return g.exact ? rest.starts_with(g.pattern)
+				               : match_prefix(g.pattern, rest, false) != no_match;
+			};
+			int64_t found = 0;
+			int64_t wanted = g.a;
+			for (int64_t step = 0; step < positions && found == 0; ++step) {
+				const int64_t at = backwards ? positions - step : step + 1;
+				if (matches(at) && --wanted == 0)
+					found = at;
+			}
+			if (wants_index) {
+				// Not found is one past the end for `i` and 0 for `I`, which
+				// ksharrays does not shift: zsh's `(I)` is 0 there too.
+				const int64_t answer = found != 0   ? found - base
+				                       : g.how == 'i' ? n + 1 - base
+				                                      : 0;
+				value = int_to_scratch(static_cast<int>(answer));
+				now = state::scalar;
+			} else if (found == 0) {
+				if (list)
+					now = state::unset;
+				else
+					value = {};
+			} else if (list) {
+				value = elements[first + static_cast<uint32_t>(found) - 1];
+				now = state::scalar;
+			} else {
+				const size_t off =
+					grapheme::advance_characters(value, 0, static_cast<size_t>(found - 1));
+				value = value.substr(off, grapheme::advance_characters(value, off, 1) - off);
+			}
 			continue;
 		}
 		if (now == state::list) {
@@ -1298,6 +1428,10 @@ expander::array_step expander::expand_array_parameter(
 			!emit_elements(sel.elements, sel.first + first, sel.first + last, sel.as_fields, ctx, out);
 		return step;
 	}
+	if (op == param_op::filter) {
+		step.no_content = !filter_elements(sel, argument, ctx, out);
+		return step;
+	}
 	if (op != param_op::use_default && op != param_op::assign_default &&
 	    op != param_op::error_if_unset && op != param_op::use_alternate) {
 		// The pattern operators and the replacement are not
@@ -1329,6 +1463,82 @@ expander::array_step expander::expand_array_parameter(
 	// A set Array under `-`, `=` or `?`: the Array itself.
 	step.no_content = !emit_elements(sel.elements, sel.first, sel.last, sel.as_fields, ctx, out);
 	return step;
+}
+
+// The pattern of `${x:#pat}` (#368), expanded as a trim's is: quoting makes a
+// byte data, and a parameter's value is data too unless globsubst says not.
+std::string_view expander::filter_pattern(std::string_view argument) noexcept {
+	return expand_to_value(argument,
+	                       expand_context{.split = false,
+	                                      .fields = false,
+	                                      .double_quoted = false,
+	                                      .pattern = true,
+	                                      .literal_values = !_options.on(zsh_opt::opt::globsubst),
+	                                      .mode = lex_mode::word_interior});
+}
+
+// `${s:#pat}` on a scalar: nothing when the whole value matches, the value
+// when it does not.
+void expander::expand_filter(std::string_view value, std::string_view argument,
+                             expand_context ctx, tl::arena_array<std::string_view>& out) noexcept {
+	if (pattern_match(filter_pattern(argument), value))
+		return;
+	if (ctx.split)
+		append_unquoted(value, ctx, _options.on(zsh_opt::opt::shwordsplit), out);
+	else
+		append_value(value, ctx);
+}
+
+// `${a:#pat}` on an Array: the elements that do not match, laid out as the
+// Array would be. Inside double quotes without `[@]` the elements are joined
+// first and the joined value filtered, as zsh does. False when nothing was
+// laid out, emit_elements' answer.
+bool expander::filter_elements(const selection& sel, std::string_view argument,
+                               expand_context ctx, tl::arena_array<std::string_view>& out) noexcept {
+	// COPIED before the pattern is expanded: expanding it may write a
+	// variable, and `sel` views the variable table (array_view's rule).
+	const uint32_t n = sel.last - sel.first;
+	size_t total = 0;
+	for (uint32_t i = sel.first; i < sel.last; ++i)
+		total += sel.elements[i].size();
+	const bool join = ctx.double_quoted && !sel.as_fields;
+	const std::string_view sep = _params.ifs();
+	const size_t joiners = join && !sep.empty() && n > 1 ? n - 1 : 0;
+	char* const bytes = _blocks.take(total + joiners + 1, 1);
+	auto* const ends = reinterpret_cast<uint32_t*>(
+		_blocks.take((n == 0 ? 1 : n) * sizeof(uint32_t), alignof(uint32_t)));
+	size_t at = 0;
+	for (uint32_t i = 0; i < n; ++i) {
+		if (i > 0 && joiners != 0)
+			bytes[at++] = sep[0];
+		const std::string_view e = sel.elements[sel.first + i];
+		std::memcpy(bytes + at, e.data(), e.size());
+		at += e.size();
+		ends[i] = static_cast<uint32_t>(at);
+	}
+	const std::string_view pat = filter_pattern(argument);
+	if (join) {
+		const std::string_view joined{bytes, at};
+		if (!pattern_match(pat, joined))
+			append_value(joined, ctx);
+		_field_started = true;
+		return true;
+	}
+	// The kept ones compacted in place: each moves down or stays.
+	uint32_t kept = 0;
+	uint32_t begin = 0;
+	size_t write = 0;
+	for (uint32_t i = 0; i < n; ++i) {
+		const uint32_t end = ends[i];
+		const std::string_view e{bytes + begin, end - begin};
+		begin = end;
+		if (pattern_match(pat, e))
+			continue;
+		std::memmove(bytes + write, e.data(), e.size());
+		write += e.size();
+		ends[kept++] = static_cast<uint32_t>(write);
+	}
+	return emit_elements(array_view{bytes, ends, kept}, 0, kept, sel.as_fields, ctx, out);
 }
 
 // `set -u` met an unset parameter. Returns true when that is an error, so the
@@ -1893,7 +2103,214 @@ bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
 	// model, whose ksh93 has them too; zsh refuses them.
 	if (pbody.size() > 4 && pbody[0] == '!' && _options.on(zsh_opt::opt::ksharrays))
 		return expand_indices(pbody.substr(1), ctx, out, no_content);
+	// zsh's own (#368): flags, `${+name}`, and a nested expansion of a name.
+	if (pbody.size() > 2 && pbody[0] == '(')
+		return expand_flagged(pbody, ctx, out, status, no_content);
+	if (pbody.size() > 1 && pbody[0] == '+') {
+		if (!expand_is_set(pbody.substr(1)))
+			return false;
+		if (_fatal_error)
+			status = expansion_status::expansion_error;
+		return true;
+	}
+	if (pbody.size() > 1 && pbody[0] == '$')
+		return expand_nested(pbody, ctx, out, status, no_content);
 	return false;
+}
+
+// `${+spec}` (#368): `1` when the parameter - or the element a subscript
+// selects - is set, `0` when not. False when `spec` is neither a parameter's
+// name nor a variable with subscripts, which stays a bad substitution.
+bool expander::expand_is_set(std::string_view spec) noexcept {
+	const size_t n = parameter_name_length(spec);
+	if (n == 0)
+		return false;
+	const std::string_view name = spec.substr(0, n);
+	bool set = false;
+	if (n == spec.size()) {
+		std::string_view ignored;
+		bool is_array = false;
+		set = lookup_parameter(name, ignored, is_array);
+	} else {
+		if (!is_assignable_name(name) || subscript_run(spec, n, false) != spec.size())
+			return false;
+		selection sel;
+		if (select_subscripts(name, spec.substr(n), false, sel) != expansion_status::ok)
+			return true;  // reported, and fatal
+		set = sel.found;
+	}
+	append(set ? std::string_view{"1"} : std::string_view{"0"});
+	return true;
+}
+
+// The name `name`'s value names, for `${(P)name}` (#368): a variable, a
+// variable with subscripts, or a positional or special parameter. Anything
+// else - an empty value, `a b`, a subscript that would run code - is false,
+// and zsh substitutes nothing for it. The subscripts are checked for `$` and
+// a backquote because the target is expanded as if written in the source.
+bool expander::indirect_target(std::string_view name, std::string_view& target) noexcept {
+	if (name.empty())
+		return false;
+	std::string_view value;
+	bool is_array = false;
+	if (!lookup_parameter(name, value, is_array) || is_array)
+		return false;
+	const size_t n = value.empty() ? 0 : parameter_name_length(value);
+	if (n == 0)
+		return false;
+	if (n < value.size()) {
+		if (!is_assignable_name(value.substr(0, n)) ||
+		    subscript_run(value, n, false) != value.size() ||
+		    value.find_first_of("$`") != std::string_view::npos)
+			return false;
+	}
+	// Pinned: expanding the rebuilt text may write the variable that holds it.
+	char* const copy = _blocks.take(value.size(), 1);
+	std::memcpy(copy, value.data(), value.size());
+	target = {copy, value.size()};
+	return true;
+}
+
+expansion_status expander::expand_rebuilt(std::string_view prefix, std::string_view target,
+                                          std::string_view rest, expand_context ctx,
+                                          tl::arena_array<std::string_view>& out) noexcept {
+	const size_t n = 3 + prefix.size() + target.size() + rest.size();
+	char* const block = _blocks.take(n, 1);
+	block[0] = '$';
+	block[1] = '{';
+	size_t w = 2;
+	std::memcpy(block + w, prefix.data(), prefix.size());
+	w += prefix.size();
+	std::memcpy(block + w, target.data(), target.size());
+	w += target.size();
+	std::memcpy(block + w, rest.data(), rest.size());
+	block[n - 1] = '}';
+	return expand_text(std::string_view{block, n}, ctx, out);
+}
+
+// `${(flags)rest}` (#368). THE FRAME: every flag is read here, into the one
+// struct below, before anything is expanded - zsh's order - and a flag lesh
+// has not built is refused as a bad substitution rather than ignored. A later
+// flag is a field and a case.
+//
+// Built: `P`, name indirection. Its name binds the subscripts written after
+// it, before the indirection - `${(P)x[2]}` names whatever `${x[2]}` holds -
+// and the operators after that apply to the target, as zsh applies them; the
+// switches zsh reads after the flags (`#`, `+`, `=`, `~`, `^`) as well.
+bool expander::expand_flagged(std::string_view pbody, expand_context ctx,
+                              tl::arena_array<std::string_view>& out, expansion_status& status,
+                              bool& no_content) noexcept {
+	struct parameter_flags {
+		bool indirect = false;  // P
+	};
+	parameter_flags flags;
+	size_t at = 1;
+	for (; at < pbody.size() && pbody[at] != ')'; ++at) {
+		const char c = pbody[at];
+		switch (c) {
+			case 'P':
+				flags.indirect = true;
+				break;
+			default:
+				// Unbuilt: a bad substitution. A flag with a delimited argument
+				// reads it here when it is built, and moves `at` past it.
+				return false;
+		}
+	}
+	if (at >= pbody.size())
+		return false;
+	std::string_view rest = pbody.substr(at + 1);
+	no_content = true;
+	if (!flags.indirect) {
+		status = expand_rebuilt({}, {}, rest, ctx, out);
+		return true;
+	}
+	// The switches, then the name and the subscripts it binds.
+	size_t name_at = 0;
+	while (name_at < rest.size() && std::strchr("#+=~^", rest[name_at]) != nullptr)
+		++name_at;
+	const std::string_view prefix = rest.substr(0, name_at);
+	rest.remove_prefix(name_at);
+	if (rest.empty())
+		return false;
+	if (rest[0] == '$' || rest[0] == '(') {
+		// `${(P)${name}}` and friends: not built.
+		return false;
+	}
+	const size_t n = parameter_name_length(rest);
+	if (n == 0)
+		return false;
+	std::string_view name = rest.substr(0, n);
+	size_t end = n;
+	std::string_view target;
+	bool named = false;
+	if (n < rest.size() && rest[n] == '[' && is_assignable_name(name)) {
+		end = subscript_run(rest, n, ctx.double_quoted);
+		if (end == std::string_view::npos)
+			return false;
+		selection sel;
+		const expansion_status selected =
+			select_subscripts(name, rest.substr(n, end - n), ctx.double_quoted, sel);
+		if (selected != expansion_status::ok) {
+			status = selected;
+			return true;
+		}
+		if (sel.found && !sel.is_array) {
+			// The selection is the name, so it is held as a variable's value is.
+			const size_t k = sel.scalar.empty() ? 0 : parameter_name_length(sel.scalar);
+			if (k != 0 && (k == sel.scalar.size() ||
+			               (is_assignable_name(sel.scalar.substr(0, k)) &&
+			                subscript_run(sel.scalar, k, false) == sel.scalar.size() &&
+			                sel.scalar.find_first_of("$`") == std::string_view::npos))) {
+				char* const copy = _blocks.take(sel.scalar.size(), 1);
+				std::memcpy(copy, sel.scalar.data(), sel.scalar.size());
+				target = {copy, sel.scalar.size()};
+				named = true;
+			}
+		}
+	} else {
+		named = indirect_target(name, target);
+	}
+	if (!named) {
+		// Nothing to name: zsh substitutes nothing, and `${(P)+x}` and
+		// `${(P)#x}` count nothing.
+		if (prefix.find_first_of("#+") != std::string_view::npos)
+			append("0");
+		return true;
+	}
+	status = expand_rebuilt(prefix, target, rest.substr(end), ctx, out);
+	return true;
+}
+
+// `${${name}rest}` and `${${(P)name}rest}` (#368): an inner expansion that is
+// only a name - or a name's indirection - is that name, so the outer one is
+// `${name rest}`. Any other inner expansion is not built.
+bool expander::expand_nested(std::string_view pbody, expand_context ctx,
+                             tl::arena_array<std::string_view>& out, expansion_status& status,
+                             bool& no_content) noexcept {
+	lexer lx{pbody};
+	const token seg = lx.next(lex_mode::word_interior);
+	if (seg.kind != token_kind::seg_parameter || seg.offset != 0 || seg.error != token_error::none)
+		return false;
+	const std::string_view inner = pbody.substr(0, seg.length);
+	const std::string_view rest = pbody.substr(seg.length);
+	std::string_view body = parameter_body(inner);
+	std::string_view target;
+	if (body.starts_with("(P)")) {
+		body.remove_prefix(3);
+		if (body.empty() || parameter_name_length(body) != body.size())
+			return false;
+		no_content = true;
+		if (!indirect_target(body, target))
+			return true;
+	} else {
+		if (body.empty() || parameter_name_length(body) != body.size())
+			return false;
+		target = body;
+	}
+	no_content = true;
+	status = expand_rebuilt({}, target, rest, ctx, out);
+	return true;
 }
 
 // `${!a[@]}` and `${!a[*]}` (#348): an Array's indices, 0-based as ksharrays
@@ -2693,6 +3110,15 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							segment_is_content = false;
 						break;
 					}
+
+					case param_op::filter:
+						if (!found) {
+							if (report_unset(p.name))
+								status = expansion_status::parameter_unset;
+							break;
+						}
+						expand_filter(pin_value(value, p.argument), p.argument, ctx, out);
+						break;
 
 					case param_op::none:
 					substitute_value:
