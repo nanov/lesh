@@ -4581,6 +4581,65 @@ TEST(UiPtyExecution, UpRecallsNewestFirstAndDownRestoresTheDraftInBothModes) {
 	}
 }
 
+TEST(UiPty, UpWithTextRecallsAPrefixMatchFirstAndThenASubstringMatch) {
+	// #374, owner 2026-12-20: with text typed, Up walks the entries that begin
+	// with it, then the ones that contain it. `beta` is the newer line, so a
+	// plain Up would have recalled it.
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("echo alpha-$((1+1))\r");
+	ASSERT_TRUE(shell.wait_for("alpha-2"));
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+	shell.type("echo beta-$((2+2))\r");
+	ASSERT_TRUE(shell.wait_for("beta-4"));
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3));
+
+	shell.type("echo al");
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo al"));
+	shell.type("\x1b[A\r");
+	EXPECT_TRUE(shell.wait_for("alpha-2", 2)) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << shell.seen();
+	EXPECT_EQ(shell.count_of("beta-4"), 1u) << shell.seen();
+
+	// Nothing begins with `beta`; one line contains it.
+	shell.type("beta");
+	ASSERT_TRUE(shell.wait_for_uncoloured("beta", 2));
+	shell.type("\x1b[A\r");
+	EXPECT_TRUE(shell.wait_for("beta-4", 2)) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 5)) << shell.seen();
+}
+
+TEST(UiPty, ControlDInTheMiddleOfALineDeletesTheCharacterUnderTheCursor) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("echo ab-$((1+1))-X");
+	ASSERT_TRUE(shell.wait_for_uncoloured("-X"));
+	shell.type("\x1b[D\x04Y\r");   // Left onto the X, Ctrl-D, then Y
+	EXPECT_TRUE(shell.wait_for("ab-2-Y\r\n")) << shell.seen();
+	EXPECT_EQ(shell.count_of("ab-2-YX"), 0u) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	// And on an empty line it is still end of file: the shell exits.
+	shell.type("\x04");
+	EXPECT_TRUE(shell.reap(std::chrono::seconds{5}).has_value())
+		<< "Ctrl-D on an empty line did not exit; saw: " << shell.seen();
+}
+
+TEST(UiPty, ControlDOnAnEmptyLineUnderIgnoreeofSaysHowToLeave) {
+	const scratch_home home{"PS1='lesh-test>'\nset -o ignoreeof\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("\x04");
+	EXPECT_TRUE(shell.wait_for("use 'exit' to exit.")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	shell.type("echo still-$((1+1))\r");
+	EXPECT_TRUE(shell.wait_for("still-2")) << shell.seen();
+}
+
 TEST(UiPtyExecution, InAMultiLineBufferUpMovesALineFirstInBothModes) {
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{kRc};

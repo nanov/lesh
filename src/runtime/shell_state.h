@@ -924,7 +924,7 @@ public:
 		bool error_on_unset = false;  // -u
 		bool verbose = false;         // -v
 		bool trace = false;           // -x
-		bool ignore_eof = false;      // -o ignoreeof, inert
+		bool ignore_eof = false;      // -o ignoreeof, read by the editor's Ctrl-D
 		bool no_log = false;          // -o nolog, inert
 		bool pipefail = false;        // -o pipefail
 		// THE EDITOR'S SETTINGS (#262), read by the interactive session at every

@@ -210,6 +210,9 @@ constexpr const char* kDirectoryPickerCommand = "zi";
 // `edit-command-line` - zsh's autoloaded one, written against zle - is never
 // what runs. `session::run_function` answers it in C++.
 constexpr std::string_view kEditCommandLine = "\x01lesh edit-command-line";
+// Ctrl-D on an empty line under `set -o ignoreeof`: zsh's notice, printed
+// from the shell side as a bound function's output is, so the line redraws.
+constexpr std::string_view kIgnoredEof = "\x01lesh ignored-eof";
 
 [[nodiscard]] std::uint64_t unix_seconds() noexcept {
 	return static_cast<std::uint64_t>(std::time(nullptr));
@@ -767,6 +770,7 @@ private:
 	bool _highlighting = false;
 	bool _suggesting = false;
 	bool _vi = false;
+	bool _ignore_eof = false;
 
 };
 
@@ -1082,8 +1086,11 @@ void session::bind_line_keys() {
 		bind(map_name, "<C-m>", "accept_line");
 		bind(map_name, "<C-j>", "accept_line");
 	}
-	bind(leshper::keymap_registry::emacs, "<C-d>", "end_of_file");
-	bind(leshper::keymap_registry::vi_insert, "<C-d>", "end_of_file");
+	// Ctrl-D is zsh's `delete-char-or-list` (owner, 2026-12-20): the character
+	// under the cursor, the list at the end of the line, and `end_of_file` - with
+	// its ignoreeof rule - on an empty one.
+	bind(leshper::keymap_registry::emacs, "<C-d>", "delete_char_or_list");
+	bind(leshper::keymap_registry::vi_insert, "<C-d>", "delete_char_or_list");
 
 	// TAB COMPLETES, and it is bound HERE rather than in keymap.cpp's default
 	// tables for the same reason `accept_line` is: a completion needs a
@@ -1243,6 +1250,7 @@ void session::refresh_prompt() {
 
 void session::apply_editor_settings() {
 	const runtime::shell_state::options& want = _state.opts();
+	_ignore_eof = want.ignore_eof;
 	leshper::editing_context& context = context_of(_loop.editor());
 	if (want.highlight != _highlighting) {
 		_highlighting = want.highlight;
@@ -1601,6 +1609,9 @@ std::int32_t session::run_function(std::string_view name) {
 	// it does at the prompt; the builtin is what runs otherwise.
 	if (name == kEditCommandLine) {
 		status = edit_command_line();
+	} else if (name == kIgnoredEof) {
+		runtime::report("use 'exit' to exit.");
+		status = 0;
 	} else if (!_state.has_function(name) && name != kDirectoryPickerCommand) {
 		// ONLY A FUNCTION, and checked HERE rather than at `bind -x` time: bash
 		// and zsh both take a name nothing defines yet - an rc file binds before
@@ -1774,7 +1785,9 @@ std::int32_t session::end_of_file(lesh_editor* editor, const lesh_invocation*, v
 	// dispatch and `$?` is the shell's - reading it here would be reading state
 	// ADR-0011 gives one owner. `run` returns the shell's last status, so nothing
 	// is lost by not guessing at it from the wrong side.
-	(void)me;
+	// `set -o ignoreeof` (zsh, bash): the key says how to leave and stays.
+	if (me._ignore_eof)
+		return lesh_run_shell_function(editor, kIgnoredEof.data());
 	return lesh_exit(editor, 0);
 }
 
