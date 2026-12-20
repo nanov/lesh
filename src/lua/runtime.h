@@ -161,6 +161,10 @@ public:
 	[[nodiscard]] const locations& where() const noexcept { return _where; }
 	[[nodiscard]] lesh::runtime::shell_state& shell() noexcept { return _state; }
 	[[nodiscard]] lesh::runtime::tree_walking_executor& executor() noexcept { return _executor; }
+	// `lesh.cmd`'s body (#316): `source` run by the shell, `$?` set to its
+	// status, which is answered. Phase 2: every entry the shell makes back into
+	// Lua is protected, so nothing raises out of it (#361).
+	int run_command(std::string_view source) noexcept;
 
 private:
 	lua_State* state();

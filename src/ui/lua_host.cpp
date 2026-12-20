@@ -56,7 +56,13 @@ void event_loop::run_lua_on_tty(std::uint32_t slot, const lua::run_spec& spec) {
 	quiesce();
 	assert_quiesced();
 	lua::run_outcome& outcome = bindings->outcome_of(slot);
-	lua::run_blocking(spec, bindings->shell(), outcome);
+	if (spec.command.has_value()) {
+		// `lesh.cmd` (#316): the shell runs it, with the terminal it now has.
+		outcome.clear();
+		outcome.started = true;
+		outcome.code = _lua->run_command(*spec.command);
+	} else
+		lua::run_blocking(spec, bindings->shell(), outcome);
 	// THE CHILD SHARED THE SHELL'S GROUP, so a Ctrl-C typed at it reached the
 	// shell's handler too. It was the child's to answer, and it did.
 	bindings->shell().signals().discard_pending(SIGINT);

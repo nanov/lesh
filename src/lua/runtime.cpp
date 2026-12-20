@@ -334,6 +334,13 @@ bool runtime::run_init() {
 	return true;
 }
 
+int runtime::run_command(std::string_view source) noexcept {
+	const no_raise phase_two;
+	const int status = _executor.run_eval(source);
+	_state.set_last_status(status);
+	return status;
+}
+
 int runtime::reload(tl::small_string& error, bool report) {
 	const no_raise phase_two;
 	error.clear();

@@ -69,15 +69,13 @@ int cmd(lua_State* L) {
 		lua_pushinteger(L, 0);
 		return 1;
 	}
-	// Phase 2 is the shell itself: every entry it makes back into Lua is
-	// protected, so nothing raises out of it (#361).
-	int status = 0;
-	{
-		const no_raise phase_two;
-		status = self.executor().run_eval(source);
-		self.shell().set_last_status(status);
-	}
-	lua_pushinteger(L, status);
+	// FROM A TASK AT THE PROMPT (#316) the editor's frame is on the screen and
+	// the terminal is raw: the task yields, and the host runs the command as it
+	// runs `bind -x` - frame erased, terminal handed over - and resumes the task
+	// with the status. Elsewhere it runs here.
+	if (self.bindings() != nullptr && self.bindings()->suspend_command(L, source))
+		return lua_yield(L, 0);
+	lua_pushinteger(L, self.run_command(source));
 	return 1;
 }
 

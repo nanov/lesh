@@ -214,6 +214,11 @@ public:
 	// stores the spec and answers true - the caller then yields. Else false, and
 	// the caller runs it blocking.
 	bool suspend(lua_State* L, run_spec*& spec);
+	// `lesh.cmd` (#316): the same suspension for shell code, which the host
+	// runs on the terminal - the frame erased and the editor parked, as for
+	// `bind -x` - and answers with its status. False, and the caller runs it in
+	// place, with no host, outside a task, or where the coroutine cannot yield.
+	bool suspend_command(lua_State* L, std::string_view source);
 	// `lesh.api.run` with no host to suspend to (#361): reads the spec at
 	// arguments 1 and 2 and runs it to its end, into a buffer this keeps. Phase
 	// 2 of the binding: never raises, and nothing it makes outlives it but the
