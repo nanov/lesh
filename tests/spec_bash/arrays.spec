@@ -65,3 +65,49 @@ a=("a b" c); n(){ echo "argc=$#"; }; n $a; n "$a"; n ${a[0]}; n ${a[@]}
 
 --- an unbraced name takes no subscript
 a=(x y); echo $a[1]
+
+# --- slices and indices (#348) ----------------------------------------------
+# Where bash and zsh agree: a non-negative offset counts from 0, a length past
+# the end clamps, a negative offset within the array counts from its end. They
+# part on a negative length (zsh counts it from the end, bash refuses it) and an
+# offset before the start (zsh clamps, bash substitutes nothing); lesh follows
+# zsh, tests/spec_zsh_native/arrays.spec.
+
+--- a slice takes elements from a 0-based offset
+n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
+a=(a b c d e); n "${a[@]:1:2}"; n "${a[@]:0:2}"; n "${a[@]:2}"; n "${a[@]:1:100}"; n "${a[@]:0:0}"
+
+--- a negative offset counts from the end
+n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
+a=(a b c d e); n "${a[@]: -2}"; n "${a[@]: -2:1}"; n "${a[@]: -5:2}"
+
+--- past the end is nothing, even inside quotes
+n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
+a=(a b c); n "${a[@]:5}"; n "${a[@]:3}"; n "x${a[@]:5}y"; n "${a[*]:5}"; e=(); n "${e[@]:0}"
+
+--- `[*]` joins inside quotes, and a name without a subscript is element 0
+n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
+a=(abc b c); n "${a[*]:1:2}"; IFS=-; n "${a[*]:1:2}"; n "${a:1}" "${a: -1}"
+
+--- unquoted, each element is split
+n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
+a=("x y" "" z w); n ${a[@]:0:3}; n "${a[@]:0:3}"; n x${a[@]:2:2}y
+
+--- the operands are arithmetic
+n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
+a=(a b c d e); i=1; n "${a[@]:$i:2}"; n "${a[@]:$((i+1))}"; n "${a[@]:(1)}"; n "${a[@]: i}"
+
+--- a slice in a list and a loop
+a=(a b c d e); b=("${a[@]:1:3}" "${a[@]:0:1}"); echo ${#b[@]} "${b[@]}"
+for x in "${a[@]: -2}"; do echo $x; done; set -- "${a[@]:3}"; echo $# $1
+
+--- the indices of an array
+n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
+a=(x y z); n "${!a[@]}"; n "${!a[*]}"; n ${!a[@]}; IFS=:; n "${!a[*]}"
+
+--- the indices of an empty array, a scalar and an unset name
+n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
+e=(); s=v; n "${!e[@]}"; n "${!e[*]}"; n "${!s[@]}"; n "${!u[@]}"; n ${!u[*]}
+
+--- the indices in a loop
+a=(x y z); for i in "${!a[@]}"; do echo "$i=${a[i]}"; done

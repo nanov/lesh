@@ -519,6 +519,9 @@ private:
 	// bounds select, where index 0 is `$0`.
 	[[nodiscard]] bool slice_arguments(const substring_bounds& b, size_t& first,
 	                                   size_t& last) noexcept;
+	// The same for an Array's elements (#348): [first, last) of `n`, 0-based.
+	[[nodiscard]] bool slice_elements(uint32_t n, const substring_bounds& b, uint32_t& first,
+	                                  uint32_t& last) noexcept;
 	void report_substring_order(int64_t end, int64_t start) noexcept;
 
 	// `${x/pat/rep}` and its forms (#240), on one parameter - `found` and `value`
@@ -585,7 +588,8 @@ private:
 	[[nodiscard, gnu::noinline]] array_step expand_array_parameter(
 		std::string_view name, param_op op, bool colon, std::string_view argument,
 		std::string_view subscripts, std::string_view text, size_t end, std::string_view body,
-		expand_context ctx, tl::arena_array<std::string_view>& out) noexcept;
+		const substring_bounds& bounds, expand_context ctx,
+		tl::arena_array<std::string_view>& out) noexcept;
 	// Elements [first, last) of an Array, laid out as the context asks (#283):
 	// `as_fields` is the `[@]` reading, a field each inside double quotes, and
 	// otherwise they are joined by IFS's first character wherever one value is
@@ -669,6 +673,11 @@ private:
 	// either end that a separator leaves - `"${=x}"` on ` a ` is three fields.
 	void split_quoted(std::string_view value, expand_context ctx,
 	                  tl::arena_array<std::string_view>& out) noexcept;
+	// bash's `${!a[@]}` and `${!a[*]}` (#348); `spec` is the body after `!`.
+	// False when it is not that shape.
+	[[nodiscard, gnu::noinline]] bool expand_indices(std::string_view spec, expand_context ctx,
+	                                                 tl::arena_array<std::string_view>& out,
+	                                                 bool& no_content) noexcept;
 	std::string_view int_to_scratch(int value) noexcept;
 	// A value held still while its operator word is expanded (#271 B-5).
 	std::string_view pin_value(std::string_view value, std::string_view word) noexcept;

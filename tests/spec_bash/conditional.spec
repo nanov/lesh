@@ -9,9 +9,10 @@
 # ADR-0017, ADR-0018.
 #
 # Needs bash 4 or later (CMakeLists.txt checks): macOS's /bin/bash 3.2 has no
-# `[[ -v` and exits on an `||`-tested `[[` under errexit. No case reads
-# BASH_REMATCH, which lesh fills only under sh or ksh emulation, and none uses
-# `<` between letters of two cases, which bash collates and lesh compares by byte.
+# `[[ -v` and exits on an `||`-tested `[[` under errexit. The preset sets
+# bashrematch (#346), so `=~` fills BASH_REMATCH as bash does; it is an array,
+# and its case is in arrays.spec. No case uses `<` between letters of two
+# cases, which bash collates and lesh compares by byte.
 
 --- string equality and its negation
 [[ a == a ]]; echo $?; [[ a = b ]]; echo $?; [[ a != b ]]; echo $?
