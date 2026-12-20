@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <type_traits>
 #include <variant>
 
@@ -204,14 +205,21 @@ struct want_completion {
 // SYNCHRONOUS, carried out where it is raised, for `want_completion`'s reason:
 // `lesh_history_move` stages the answer in the same ABI call. The generation
 // travels anyway so the pair stays droppable if it ever moves off the loop.
+//
+// `query` (#374) is that prefix field, grown: a walk started with text typed
+// (`lesh_history_query_move`) carries the text, and `index` counts MATCHES for
+// it, in the order the host's `history_source::open_matches` yields them. Empty
+// is the plain walk. BORROWED from the editor's walk for the call, and the same
+// for every question of one walk, so a host that lost its walk can reopen it.
 struct want_history {
 	generation computed_against;
 	std::size_t index = 0;
 	bool fresh = false;
+	std::string_view query;
 
 	friend bool operator==(const want_history& a, const want_history& b) noexcept {
 		return a.computed_against == b.computed_against && a.index == b.index
-		       && a.fresh == b.fresh;
+		       && a.fresh == b.fresh && a.query == b.query;
 	}
 };
 

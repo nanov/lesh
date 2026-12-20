@@ -599,7 +599,10 @@ int64_t vertical_count(const lesh_invocation* how) {
 
 // A count repeats the whole decision, one step at a time; a walk that hits the
 // oldest entry stops the count rather than spinning on it.
-int32_t line_or_history(lesh_editor* editor, const lesh_invocation* how, int64_t older) {
+using history_stepper = int32_t (*)(lesh_editor*, int64_t, int64_t*);
+
+int32_t line_or_history(lesh_editor* editor, const lesh_invocation* how, int64_t older,
+                        history_stepper step = lesh_history_move) {
 	for (int64_t count = vertical_count(how); count > 0; --count) {
 		size_t cursor = 0;
 		int32_t status = lesh_cursor_get(editor, &cursor);
@@ -626,7 +629,7 @@ int32_t line_or_history(lesh_editor* editor, const lesh_invocation* how, int64_t
 			continue;
 		}
 		int64_t moved = 0;
-		status = lesh_history_move(editor, older, &moved);
+		status = step(editor, older, &moved);
 		// No host is no history: the key does nothing, which is not an error.
 		if (status == LESH_ERR_NOTFOUND)
 			return LESH_OK;
@@ -644,6 +647,21 @@ int32_t up_line_or_history(lesh_editor* editor, const lesh_invocation* how, void
 
 int32_t down_line_or_history(lesh_editor* editor, const lesh_invocation* how, void*) {
 	return line_or_history(editor, how, -1);
+}
+
+// lesh's own Up and Down (#374, owner 2026-12-20), bound by default: the line
+// half as above, and the history half queried by what was typed. On an empty
+// line it is the plain walk; with text it walks the host's matches for it -
+// today the entries that begin with it, then those that contain it, newest
+// first and each once (`history_source::open_matches`, which is where lesh's
+// store will plug in its own ranking). zsh's `up-line-or-history` and
+// `up-line-or-beginning-search` stay as they were for a .zshrc that binds them.
+int32_t up_line_or_search(lesh_editor* editor, const lesh_invocation* how, void*) {
+	return line_or_history(editor, how, 1, lesh_history_query_move);
+}
+
+int32_t down_line_or_search(lesh_editor* editor, const lesh_invocation* how, void*) {
+	return line_or_history(editor, how, -1, lesh_history_query_move);
 }
 
 // The two halves alone, unbound by default: zsh's `up-history` and
@@ -1153,6 +1171,8 @@ constexpr builtin builtins[] = {
 	// are their history halves, bound to nothing.
 	{"up_line_or_history", up_line_or_history},
 	{"down_line_or_history", down_line_or_history},
+	{"up_line_or_search", up_line_or_search},
+	{"down_line_or_search", down_line_or_search},
 	{"previous_history", previous_history},
 	{"next_history", next_history},
 	// #256's: the line halves, also bound to nothing.

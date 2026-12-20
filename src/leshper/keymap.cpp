@@ -723,8 +723,10 @@ void keymap_registry::install_defaults() {
 	// #253: zsh's emacs keymap binds the arrows AND `^P`/`^N` to
 	// `up-line-or-history` / `down-line-or-history` (verified against zsh 5.9's
 	// `bindkey -M emacs`); fish binds `ctrl-p`/`ctrl-n` to the same pair.
-	bind_notation(*emacs_map, "<Up>", "up_line_or_history");
-	bind_notation(*emacs_map, "<Down>", "down_line_or_history");
+	// The ARROWS are lesh's own since #374 (owner, 2026-12-20): with text
+	// typed they search for it, prefix matches first, then substring ones.
+	bind_notation(*emacs_map, "<Up>", "up_line_or_search");
+	bind_notation(*emacs_map, "<Down>", "down_line_or_search");
 	bind_notation(*emacs_map, "<C-p>", "up_line_or_history");
 	bind_notation(*emacs_map, "<C-n>", "down_line_or_history");
 	// #251: Ctrl-R opens the history picker - zsh 5.9's emacs `^R` is
@@ -772,8 +774,8 @@ void keymap_registry::install_defaults() {
 	bind_notation(*insert_map, "<Home>", "beginning_of_line");
 	bind_notation(*insert_map, "<Esc>", "vi_command_mode");
 	// #253: zsh's `viins` binds the arrows to `up-line-or-history` too.
-	bind_notation(*insert_map, "<Up>", "up_line_or_history");
-	bind_notation(*insert_map, "<Down>", "down_line_or_history");
+	bind_notation(*insert_map, "<Up>", "up_line_or_search");
+	bind_notation(*insert_map, "<Down>", "down_line_or_search");
 	// #374: Delete deletes forward, and zsh's `viins` binds `^L` to
 	// `clear-screen` as its emacs map does. The Alt keys stay emacs's: in
 	// insert mode a quick Escape-then-letter is a vi command.

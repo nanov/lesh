@@ -1807,8 +1807,11 @@ int32_t lesh_complete_setting_default(const char* name, size_t name_len, char* o
 
 // --- History navigation, from the action side (#253) -----------------------
 
-int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out) {
-	LESH_EDITOR_HANDLE(editor);
+namespace {
+
+// Both Ups. `query_mode` is whether a walk this call STARTS takes the typed
+// line as its query; a walk in progress keeps whatever it started as.
+int32_t history_step(lesh_editor* editor, int64_t by, int64_t* moved_out, bool query_mode) {
 	if (moved_out != nullptr)
 		*moved_out = 0;
 	if (editor->registry == nullptr || editor->registry->host == nullptr)
@@ -1833,7 +1836,15 @@ int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out) {
 			return LESH_OK;
 		walk.active = false;
 		walk.index = 0;
+		walk.querying = false;
 	}
+	// THE QUERY IS FIXED FOR THE WALK: the line typed when it started, or
+	// nothing. Asked with every question, so a host that dropped its walk
+	// reopens the same one.
+	const bool querying = live ? walk.querying : query_mode && !editor->staged.empty();
+	const std::string_view query = !querying ? std::string_view{}
+	                               : live    ? std::string_view{walk.draft}
+	                                         : std::string_view{editor->staged};
 
 	std::size_t index = walk.index;
 	lesh::leshper::history_entry found{};
@@ -1844,7 +1855,7 @@ int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out) {
 		// takes its snapshot. A step past the oldest entry stops the count.
 		bool fresh = !live;
 		for (int64_t step = 0; step < by; ++step) {
-			const lesh::leshper::want_history asked{target.gen, index + 1, fresh};
+			const lesh::leshper::want_history asked{target.gen, index + 1, fresh, query};
 			lesh::leshper::history_entry answer{};
 			if (!door.carry_out(asked, answer))
 				break;
@@ -1860,6 +1871,7 @@ int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out) {
 			// then recalled gets its edit back on the way down.
 			walk.draft.assign(editor->staged);
 			walk.active = true;
+			walk.querying = querying;
 		}
 	} else {
 		const std::size_t back = static_cast<std::size_t>(-(by + 1)) + 1;
@@ -1867,7 +1879,7 @@ int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out) {
 			return LESH_OK;
 		index = back >= index ? 0 : index - back;
 		if (index > 0) {
-			if (!door.carry_out(lesh::leshper::want_history{target.gen, index, false}, found))
+			if (!door.carry_out(lesh::leshper::want_history{target.gen, index, false, query}, found))
 				return LESH_ERR_NOTFOUND;
 			have = true;
 		}
@@ -1891,6 +1903,18 @@ int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out) {
 	return LESH_OK;
 }
 
+} // namespace
+
+int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out) {
+	LESH_EDITOR_HANDLE(editor);
+	return history_step(editor, by, moved_out, false);
+}
+
+int32_t lesh_history_query_move(lesh_editor* editor, int64_t by, int64_t* moved_out) {
+	LESH_EDITOR_HANDLE(editor);
+	return history_step(editor, by, moved_out, true);
+}
+
 int32_t lesh_history_search(lesh_editor* editor, const char* prefix, size_t length, int64_t by,
                             uint32_t flags, int64_t* moved_out) {
 	LESH_EDITOR_HANDLE(editor);
@@ -1907,8 +1931,10 @@ int32_t lesh_history_search(lesh_editor* editor, const char* prefix, size_t leng
 	lesh::leshper::history_walk& walk = target.walk;
 	lesh::leshper::host& door = *editor->registry->host;
 
-	// `lesh_history_move`'s rule for a walk still in progress, word for word.
-	const bool live = walk.active
+	// `lesh_history_move`'s rule for a walk still in progress, word for word -
+	// except that a query walk's indices count matches, not entries, so a
+	// search after one starts a plain walk of its own.
+	const bool live = walk.active && !walk.querying
 	                  && (editor->history_landed
 	                      || (walk.landed == target.gen && !editor->buffer_written));
 	if (!live) {
@@ -1917,6 +1943,7 @@ int32_t lesh_history_search(lesh_editor* editor, const char* prefix, size_t leng
 		walk.active = false;
 		walk.index = 0;
 		walk.searching = false;
+		walk.querying = false;
 	}
 	// The prefix this search is for. Copied before the walk moves: with
 	// CONTINUE it is the walk's own, and a caller's may be a view of the
@@ -1945,7 +1972,7 @@ int32_t lesh_history_search(lesh_editor* editor, const char* prefix, size_t leng
 		bool fresh = !live;
 		for (;;) {
 			lesh::leshper::history_entry answer{};
-			if (!door.carry_out(lesh::leshper::want_history{target.gen, index + 1, fresh}, answer))
+			if (!door.carry_out(lesh::leshper::want_history{target.gen, index + 1, fresh, {}}, answer))
 				break;
 			fresh = false;
 			++index;
@@ -1964,7 +1991,7 @@ int32_t lesh_history_search(lesh_editor* editor, const char* prefix, size_t leng
 	} else {
 		while (index > 1) {
 			--index;
-			if (!door.carry_out(lesh::leshper::want_history{target.gen, index, false}, found))
+			if (!door.carry_out(lesh::leshper::want_history{target.gen, index, false, {}}, found))
 				return LESH_ERR_NOTFOUND;
 			if (matches(std::string_view{found.text, found.length})) {
 				have = true;

@@ -146,6 +146,15 @@ public:
 	// the reason `history::store` overrides it with a cursor over its own
 	// immutable view that copies nothing.
 	[[nodiscard]] virtual tl::unique<history_cursor> open_cursor() const;
+
+	// Up with text typed (#374): a held walk over the entries that match
+	// `query`, best first, each text once, never `query` itself. THE SEAM for
+	// ranking: the default is `open_cursor` filtered, prefix matches newest
+	// first and then the entries that contain `query` elsewhere, newest first.
+	// A source that knows more - `history::store`, with each record's
+	// directory, count and age - overrides this, and the editor's walk does
+	// not change: it asks for match N and shows what comes back.
+	[[nodiscard]] virtual tl::unique<history_cursor> open_matches(std::string_view query) const;
 };
 
 // A history that is a vector, which is what a test has and what F-17 wants.

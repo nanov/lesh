@@ -547,6 +547,9 @@ struct history_walk {
 	// searches for again.
 	bool searching = false;
 	tl::small_string search;
+	// The walk `lesh_history_query_move` started with text typed: its query is
+	// `draft`, and `index` counts the host's matches for it rather than entries.
+	bool querying = false;
 
 	// A fresh line. Keeps the draft's capacity, so the next walk's first Up
 	// costs no heap for a line no longer than this one.
@@ -556,6 +559,7 @@ struct history_walk {
 		draft.clear();
 		searching = false;
 		search.clear();
+		querying = false;
 	}
 };
 

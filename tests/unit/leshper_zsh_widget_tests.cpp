@@ -45,13 +45,23 @@ public:
 		                               candidates.size(), 0, completing_length};
 		return true;
 	}
+	// A query walk's entries are the ones CONTAINING the query, in history
+	// order: the host's real order is `UiHistoryQuery*`'s, and what is asserted
+	// here is what the editor asks.
 	[[nodiscard]] bool carry_out(const want_history& what, history_entry& answer) override {
 		++history_questions;
-		if (what.index == 0 || what.index > history.size())
-			return false;
-		const std::string& one = history[what.index - 1];
-		answer = history_entry{what.computed_against, one.data(), one.size()};
-		return true;
+		queries.emplace_back(what.query);
+		fresh.push_back(what.fresh);
+		std::size_t seen = 0;
+		for (const std::string& one : history) {
+			if (!what.query.empty() && one.find(what.query) == std::string::npos)
+				continue;
+			if (++seen == what.index) {
+				answer = history_entry{what.computed_against, one.data(), one.size()};
+				return true;
+			}
+		}
+		return false;
 	}
 	[[nodiscard]] bool variable(std::string_view name, std::string_view& out) const override {
 		++variable_reads;
@@ -66,6 +76,8 @@ public:
 	std::vector<pager_candidate> candidates;
 	std::size_t completing_length = 0;
 	std::size_t history_questions = 0;
+	std::vector<std::string> queries;
+	std::vector<bool> fresh;
 	mutable std::size_t variable_reads = 0;
 };
 
@@ -466,4 +478,108 @@ TEST(LeshperZshStack, ReverseMenuCompleteOpensTheMenuOnItsLastEntry) {
 	EXPECT_EQ(s.pager.selected, 2u);
 	run(s, "reverse_menu_complete");
 	EXPECT_EQ(s.pager.selected, 1u) << "open, it walks back";
+}
+
+// ===========================================================================
+// lesh's Up and Down (#374, owner 2026-12-20): the walk queried by the line
+// ===========================================================================
+
+TEST(LeshperUpSearch, TheArrowsAreTheQueryWalkAndControlPNIsThePlainOne) {
+	state s;
+	const keymap* emacs = context_of(s).keymaps().find(keymap_registry::emacs);
+	const keymap* insert = context_of(s).keymaps().find(keymap_registry::vi_insert);
+	ASSERT_NE(emacs, nullptr);
+	ASSERT_NE(insert, nullptr);
+	const auto action = [](const keymap& map, std::string_view notation) -> std::string {
+		std::string keys;
+		EXPECT_TRUE(parse_key_notation(notation, keys));
+		const lesh::tl::small_string* bound = map.action_for(keys);
+		return bound == nullptr ? std::string{"<unbound>"} : std::string{bound->view()};
+	};
+	EXPECT_EQ(action(*emacs, "<Up>"), "up_line_or_search");
+	EXPECT_EQ(action(*emacs, "<Down>"), "down_line_or_search");
+	EXPECT_EQ(action(*insert, "<Up>"), "up_line_or_search");
+	EXPECT_EQ(action(*insert, "<Down>"), "down_line_or_search");
+	EXPECT_EQ(action(*emacs, "<C-p>"), "up_line_or_history");
+}
+
+TEST(LeshperUpSearch, EveryQuestionOfAWalkCarriesTheTextTypedWhenItStarted) {
+	widget_host door;
+	door.history = {"git status", "ls", "make git", "git commit"};
+	state s = with(door, "git");
+	run(s, "up_line_or_search");
+	EXPECT_EQ(text_of(s), "git status");
+	run(s, "up_line_or_search");
+	EXPECT_EQ(text_of(s), "make git");
+	run(s, "down_line_or_search");
+	EXPECT_EQ(text_of(s), "git status");
+	run(s, "down_line_or_search");
+	EXPECT_EQ(text_of(s), "git") << "the typed text comes back below the newest match";
+	EXPECT_EQ(cursor_of(s), 3u);
+	ASSERT_EQ(door.queries.size(), 3u) << "the draft costs no question";
+	for (const std::string& asked : door.queries)
+		EXPECT_EQ(asked, "git") << "not the entry on screen";
+	EXPECT_EQ(door.fresh, (std::vector<bool>{true, false, false}));
+}
+
+TEST(LeshperUpSearch, AnEmptyLineAsksWithNoQuery) {
+	widget_host door;
+	door.history = {"one", "two"};
+	state s = with(door, "");
+	run(s, "up_line_or_search");
+	run(s, "up_line_or_search");
+	EXPECT_EQ(text_of(s), "two");
+	ASSERT_EQ(door.queries.size(), 2u);
+	EXPECT_EQ(door.queries[0], "");
+	EXPECT_EQ(door.queries[1], "") << "the recalled `one` did not become a query";
+}
+
+TEST(LeshperUpSearch, AnEditEndsTheWalkAndTheNextUpQueriesTheNewText) {
+	widget_host door;
+	door.history = {"git status", "make all", "make"};
+	state s = with(door, "git");
+	run(s, "up_line_or_search");
+	EXPECT_EQ(text_of(s), "git status");
+	apply_edit(s, position{}, s.buffer.end_position(), "mak");
+	run(s, "up_line_or_search");
+	EXPECT_EQ(text_of(s), "make all");
+	ASSERT_EQ(door.queries.size(), 2u);
+	EXPECT_EQ(door.queries[1], "mak");
+	EXPECT_TRUE(door.fresh[1]) << "a new walk, a new snapshot";
+	run(s, "down_line_or_search");
+	EXPECT_EQ(text_of(s), "mak");
+}
+
+TEST(LeshperUpSearch, NoMatchLeavesTheLineAndDownBeforeAnyUpDoesNothing) {
+	widget_host door;
+	door.history = {"ls"};
+	state s = with(door, "git");
+	run(s, "down_line_or_search");
+	EXPECT_EQ(door.history_questions, 0u);
+	run(s, "up_line_or_search");
+	EXPECT_EQ(text_of(s), "git");
+	EXPECT_EQ(cursor_of(s), 3u);
+}
+
+TEST(LeshperUpSearch, AMultiLineBufferMovesBetweenItsLinesFirst) {
+	widget_host door;
+	door.history = {"for x"};
+	state s = with(door, "for x in a\ndo echo");
+	run(s, "up_line_or_search");
+	EXPECT_EQ(text_of(s), "for x in a\ndo echo");
+	EXPECT_LT(cursor_of(s), 11u);
+	EXPECT_EQ(door.history_questions, 0u);
+}
+
+TEST(LeshperUpSearch, ASearchWidgetAfterAQueryWalkStartsAPlainWalkOfItsOwn) {
+	widget_host door;
+	door.history = {"git status", "gitk", "git commit"};
+	state s = with(door, "git");
+	run(s, "up_line_or_search");
+	EXPECT_EQ(text_of(s), "git status");
+	run(s, "history_beginning_search_backward");
+	// The search's first question: fresh and unqueried.
+	ASSERT_GE(door.fresh.size(), 2u);
+	EXPECT_TRUE(door.fresh[1]) << "match indices are not entry indices";
+	EXPECT_TRUE(door.queries[1].empty());
 }

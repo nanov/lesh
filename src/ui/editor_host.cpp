@@ -156,7 +156,7 @@ bool editor_host::carry_out(const leshper::want_history& what, leshper::history_
 	// the editor's walk outlived the line - opens one too, rather than answering
 	// nothing for a key that obviously meant something.
 	if (what.fresh || !_walk) {
-		_walk = _history->open_cursor();
+		_walk = what.query.empty() ? _history->open_cursor() : _history->open_matches(what.query);
 		_walked.clear();
 	}
 	// PULL ONLY WHAT THE INDEX NEEDS. An Up asks for one more than it has; a

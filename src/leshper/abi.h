@@ -813,6 +813,16 @@ int32_t lesh_history_move(lesh_editor* editor, int64_t by, int64_t* moved_out);
 int32_t lesh_history_search(lesh_editor* editor, const char* prefix, size_t length, int64_t by,
                             uint32_t flags, int64_t* moved_out);
 
+/* `lesh_history_move` with the typed line as a query (#374, lesh's Up). A walk
+ * that starts on an EMPTY line is the plain walk, exactly `lesh_history_move`'s.
+ * One that starts with text walks the host's MATCHES for that text instead, in
+ * the host's order (today: entries that begin with it, newest first, then
+ * entries that contain it elsewhere, each text once), and a step newer than
+ * the first match puts the typed text back. An edit ends the walk, so the
+ * next call queries the new text. Same staging, cursor and `moved_out` as
+ * `lesh_history_move`. */
+int32_t lesh_history_query_move(lesh_editor* editor, int64_t by, int64_t* moved_out);
+
 /* ------------------------------------------------------------------------- */
 /* The screen and the buffer stack (#374)                                     */
 /* ------------------------------------------------------------------------- */
