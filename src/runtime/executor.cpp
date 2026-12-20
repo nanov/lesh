@@ -3409,14 +3409,13 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 		(void)ex.expand_word(t, child, fields);
 		// A word that expanded to no fields at all names no utility, so it leaves
 		// the scan where it was rather than settling it on nothing.
-		if (fields.size() > before) [[likely]] {
-			declaration.note_expanded_word(fields[before]);
-		} else if (ex.zsh_error()) [[unlikely]] {
-			// zsh stops at the first pattern that matched nothing (#338), and a
-			// failed word expands to nothing, so only an empty one asks.
+		// zsh stops at the first pattern that matched nothing (#338).
+		if (ex.zsh_error()) [[unlikely]] {
 			named_before_failure = before != 0;
 			break;
 		}
+		if (fields.size() > before)
+			declaration.note_expanded_word(fields[before]);
 	}
 
 	if (ex.globbed()) [[unlikely]]

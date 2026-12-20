@@ -3241,9 +3241,8 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 				if (globbed.size() != mark)
 					++_patterns_matched;
 				else if (report_unmatched) [[unlikely]] {
-					// The word expands to nothing, which is how build_argv
-					// notices the failure without asking after every word.
 					report_no_match(out[i]);
+					globbed.push(out[i]);
 				}
 			} else {
 				globbed.push(out[i]);
