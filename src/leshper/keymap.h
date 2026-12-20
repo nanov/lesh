@@ -425,6 +425,28 @@ struct resolution {
 // one. For every key a legacy terminal can produce this is the identity.
 [[nodiscard]] key_event legacy_spelling(const key_event& key) noexcept;
 
+// The BYTES a legacy terminal sends for `key`, appended to `out` (#264): the
+// inverse of the decoder's legacy half, for the keys a line accept left behind.
+// They were typed for the command, which reads a cooked terminal with the kitty
+// protocol popped and was written for legacy bytes, so a key decoded from the
+// protocol goes back the way a legacy terminal would have sent it - folded by
+// `legacy_spelling` first, so Ctrl-I is Tab and Ctrl-1 is `1`.
+//
+//   text          its UTF-8, behind an ESC when `alt` (the decoder's Alt rule)
+//   C0 controls   the byte itself: Enter is CR, Ctrl-A is U+0001
+//   Shift-Tab     `CSI Z`, xterm's back-tab - the one chord the fold would lose
+//                 that a legacy terminal does send
+//   named keys    xterm's normal-cursor-mode spelling: `CSI X` and `CSI n ~`,
+//                 `CSI 1 ; m X` and `CSI n ; m ~` when modified, F1-F4 as SS3
+//                 when not. An SS3 arrow read in application mode goes back as
+//                 its CSI form, which is the mode a command starts in.
+//
+// FALSE, AND NOTHING APPENDED, for a key with no legacy form: a codepoint that
+// is not a Unicode scalar value. The protocol's keys a legacy terminal cannot
+// send at all - F13 and up, media keys, Super and Hyper chords, releases - never
+// become events (`input_decoder`), so they are already gone by here.
+[[nodiscard]] bool append_legacy_bytes(const key_event& key, tl::small_string& out);
+
 // F-40: the indicator the topmost keymap declaring one asks for, empty when
 // none does. VISUAL shows while pushed; the pager, declaring none, hides
 // nothing.
