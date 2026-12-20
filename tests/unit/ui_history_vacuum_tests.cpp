@@ -1058,10 +1058,10 @@ TEST(UiHistoryVacuumLocking, AnExclusiveLockIsTakenAndReleased) {
 	// so that a `lock_exclusive` followed by an `unlock` leaves the descriptor
 	// lockable again rather than wedged.
 	//
-	// THE LATCH AND THE REMOTE FLAG ARE PROCESS-WIDE (#195), so this resets
-	// them first: a sibling suite that provoked either one would otherwise make
-	// `lock_exclusive` here answer false for a reason that has nothing to do
-	// with what is being tested.
+	// THE REMOTE FLAG IS PROCESS-WIDE (#195), so this resets it first: a
+	// sibling suite that set it would otherwise make `lock_exclusive` here
+	// answer `unlocked` for a reason that has nothing to do with what is being
+	// tested.
 	test_hooks::reset_locking_state();
 	const lesh::testing::temp_path scratch;
 	const std::string path = scratch.file("locked");
@@ -1069,9 +1069,9 @@ TEST(UiHistoryVacuumLocking, AnExclusiveLockIsTakenAndReleased) {
 	const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
 	ASSERT_GE(fd, 0);
 
-	EXPECT_TRUE(lock_exclusive(fd));
+	EXPECT_EQ(lock_exclusive(fd, 0.0), lock_result::held);
 	unlock(fd);
-	EXPECT_TRUE(lock_exclusive(fd));
+	EXPECT_EQ(lock_exclusive(fd, 0.0), lock_result::held);
 	unlock(fd);
 	::close(fd);
 }

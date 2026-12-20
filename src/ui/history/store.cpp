@@ -903,12 +903,18 @@ int store::open_locked_log() {
 		if (fd < 0)
 			return -1;
 
-		// FALSE IS NOT A FAILURE (`locking.h`): the process may have given up on
-		// locking, or the directory may be remote. The append proceeds either
-		// way - the frame is one `writev` and POSIX makes that atomic against
-		// other appenders, which is why the lock is an optimisation against
-		// interleaved ORDER and not a correctness requirement.
-		(void)lock_exclusive(fd);
+		// UNLOCKED IS NOT A FAILURE (`locking.h`): the directory may be remote,
+		// or the filesystem lockless. The append proceeds - the frame is one
+		// `writev` and POSIX makes that atomic against other appenders.
+		//
+		// BUSY IS (#366): a sibling's vacuum holds the log while it truncates
+		// what it merged, and an append landing between its size check and its
+		// `ftruncate` would be cut away unmerged. The frames wait for the next
+		// flush instead.
+		if (lock_exclusive(fd, k_lock_wait_seconds) == lock_result::busy) {
+			::close(fd);
+			return k_log_busy;
+		}
 
 		if (file_id_equal(file_id_of_path(_log_path), file_id_of_fd(fd)))
 			return fd;
@@ -940,6 +946,8 @@ bool store::flush() {
 	// at all" (`open_report::log_writable`, and the `_unwritable` accounting
 	// below), and is the fallback when the dance could not be completed.
 	const int locked_fd = open_locked_log();
+	if (locked_fd == k_log_busy)
+		return false;  // the cursor stays; the next command's flush writes them
 	const int write_fd = locked_fd >= 0 ? locked_fd : _log_fd;
 
 	bool complete = true;
@@ -1003,8 +1011,18 @@ bool store::save() {
 	// items to the log and does not vacuum." The rewrite - the LRU dedup, the
 	// 256 Ki cap, the temp-and-`rename` - is #194, and `may_rewrite_tier1()` is
 	// the one question this milestone answers on its behalf.
+	//
+	// A BUSY LOG (#366) gets a few more budgets here and not more: this is the
+	// last chance, and the shell is exiting, not drawing a prompt. Items still
+	// behind the cursor after that are as absent as a dropped one.
+	const auto behind = [this] {
+		return _first_unwritten < _new_items.size()
+		       && !_rows[_new_items[_first_unwritten]].pending;
+	};
 	(void)flush();
-	return _unwritable == 0;
+	for (int retry = 0; retry < 3 && behind(); ++retry)
+		(void)flush();
+	return !behind() && _unwritable == 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1101,9 +1119,16 @@ vacuum_result store::vacuum_now(std::span<const record> imported) {
 	// this design that could lose a resolved command. Leaving the log alone
 	// instead costs duplicates, which the merge walk hides and the next vacuum
 	// removes. `vacuum_result::log_bytes_merged` carries the length.
-	if (_log_fd >= 0) {
+	//
+	// THE CHECK AND THE TRUNCATION ARE ONE STEP UNDER THE LOG'S LOCK (#366),
+	// the lock every append takes on its own descriptor of the same file: an
+	// append can no longer land between the size and the `ftruncate`. A busy
+	// lock skips the truncation, which is the duplicates case above.
+	const lock_result log_lock = _log_fd >= 0 ? lock_exclusive(_log_fd, k_lock_wait_seconds)
+	                                          : lock_result::busy;
+	if (log_lock != lock_result::busy) {
 		const file_id_t now = file_id_of_path(_log_path);
-		if (now != k_invalid_file_id && now.size == done.log_bytes_merged) {
+		if (file_id_equal(now, file_id_of_fd(_log_fd)) && now.size == done.log_bytes_merged) {
 			(void)::ftruncate(_log_fd, 0);
 			// FRAMES OF ANOTHER VERSION GO BACK, verbatim and in order: this
 			// build skipped them, so the blob does not hold them, and the
@@ -1117,6 +1142,8 @@ vacuum_result store::vacuum_now(std::span<const record> imported) {
 				} while (written == -1 && errno == EINTR);
 			}
 		}
+		if (log_lock == lock_result::held)
+			unlock(_log_fd);
 	}
 
 	// THE CURSOR AND THE ITEMS (ADR-0010 as amended by #193): a successful

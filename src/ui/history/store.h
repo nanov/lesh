@@ -622,8 +622,11 @@ private:
 	// verify `file_id_for_path == file_id_for_fd`; retry up to 1024").
 	//
 	// -1 when it could not be had, which is when `flush` falls back to the
-	// session's own `_log_fd`. The returned descriptor is LOCKED and the caller
-	// closes it, which is also what releases the lock.
+	// session's own `_log_fd`. `k_log_busy` when a sibling held the lock for the
+	// whole wait budget (#366): `flush` then writes nothing and keeps its
+	// cursor. The returned descriptor is LOCKED and the caller closes it, which
+	// is also what releases the lock.
+	static constexpr int k_log_busy = -2;
 	[[nodiscard]] int open_locked_log();
 	// One `stat` of `history.data`, compared with the cached id: the other half
 	// of the append-path check, and the thing that makes an appending session

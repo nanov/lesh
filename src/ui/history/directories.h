@@ -20,7 +20,7 @@
 // THE HISTORY'S PATTERN, NOT A THIRD ONE. The file is an append log of frames
 // in `log.h`'s format - the same header, CRC, resync and torn-tail rules - and
 // it is shared live between terminals the way `history.new.log` is: every
-// append takes `flock` (`locking.h`, with its give-up latch and its remote
+// append takes `flock` (`locking.h`, with its bounded wait and its remote
 // refusal), checks the descriptor still names the file, writes ONE frame and
 // then reads the log's tail, so this session folds its own frame and every
 // sibling's in FILE ORDER. That order is what makes every terminal hold the
@@ -252,7 +252,12 @@ private:
 	void encode_remove(std::string_view path);
 	// Appends the framed bytes in `_framed` under the lock and folds the tail
 	// (which includes them). With no log, folds `_framed` directly.
-	void commit();
+	//
+	// `lock_wait` is how long a sibling's lock may hold it up (#366): the
+	// visit after a command waits `k_lock_wait_seconds`, a refresh on the
+	// query path none. Past it the frames stay pending; nothing is written
+	// unlocked to a log a sibling may be compacting.
+	void commit(double lock_wait);
 	// Reads `[_offset, end)` and folds every whole frame in it.
 	void read_tail();
 	// Re-opens the log by name and re-reads it from zero: at `open`, and when
@@ -278,7 +283,8 @@ private:
 	tl::vector<std::byte> _payload;
 	tl::vector<std::byte> _framed;
 	// Framed bytes a commit could not write because siblings compacted on every
-	// try (#265): written ahead of the next commit's, or by the next refresh.
+	// try (#265) or held the lock past its wait (#366): written ahead of the
+	// next commit's, or by the next refresh.
 	tl::vector<std::byte> _pending;
 	tl::vector<std::byte> _read;
 	tl::vector<tl::small_string> _words;

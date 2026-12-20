@@ -470,13 +470,13 @@ void directory_store::read_tail() {
 		}
 		return frame_verdict::taken;
 	});
-	// Only past whole frames: a torn tail - a sibling mid-write with locking
-	// abandoned - is read again, whole, next time.
+	// Only past whole frames: a torn tail - a sibling mid-write on a lockless
+	// filesystem - is read again, whole, next time.
 	_offset += got - scan.tail_bytes;
 	_frames += scan.frames + scan.skipped_frames;
 }
 
-void directory_store::commit() {
+void directory_store::commit(double lock_wait) {
 	if (_fd < 0) {
 		// Memory only: the frames are folded as if they had been read back.
 		(void)for_each_frame(std::span<const std::byte>{_framed},
@@ -495,7 +495,15 @@ void directory_store::commit() {
 	// open and our lock, which a sibling does once per thousands of visits.
 	for (int attempt = 0; attempt < 4 && _fd >= 0; ++attempt) {
 		const int held = _fd;
-		const bool locked = lock_exclusive(held);
+		const lock_result lock = lock_exclusive(held, lock_wait);
+		if (lock == lock_result::busy) {
+			// A SIBLING HOLDS IT - compacting, most likely, in which case the
+			// log this descriptor names is about to be renamed away and a write
+			// now would land in an unlinked inode (#366). Pending, like the
+			// exhausted retries below; the next commit or refresh tries again.
+			return;
+		}
+		const bool locked = lock == lock_result::held;
 		if (!still_the_log()) {
 			if (locked)
 				unlock(held);
@@ -598,7 +606,10 @@ void directory_store::compact_now() {
 	if (_fd < 0)
 		return;
 	const int held = _fd;
-	const bool locked = lock_exclusive(held);
+	const lock_result lock = lock_exclusive(held, k_lock_wait_seconds);
+	if (lock == lock_result::busy)
+		return;
+	const bool locked = lock == lock_result::held;
 	if (still_the_log()) {
 		read_tail();
 		compact_locked();
@@ -615,9 +626,11 @@ void directory_store::refresh() {
 	// A visit a commit gave up on (#265) goes out now, and the commit reads the
 	// tail - every sibling's frame with it. The watch is drained as usual below,
 	// which costs a tail read of nothing new.
+	// ONE TRY AND NO WAIT: a refresh runs on the query path, and a lock that is
+	// still busy leaves the visit pending for the next one.
 	if (!_pending.empty()) {
 		_framed.clear();
-		commit();
+		commit(0.0);
 	}
 	// THE WATCH SAYS WHETHER TO LOOK. Nothing fired: no syscall beyond the drain.
 	if (_watch.is_open() && _watch.drain() == 0)
@@ -647,7 +660,7 @@ void directory_store::visit(std::string_view path, std::uint64_t now, std::strin
 		encode_visit(path, now);
 	}
 	encode_frame(_framed, _payload, k_directory_log_version);
-	commit();
+	commit(k_lock_wait_seconds);
 }
 
 void directory_store::query(const directory_query& question,
@@ -700,7 +713,7 @@ void directory_store::query(const directory_query& question,
 		encode_remove(gone);
 		encode_frame(_framed, _payload, k_directory_log_version);
 	}
-	commit();
+	commit(0.0);  // the query path: drops are not worth a wait
 }
 
 jump_outcome directory_store::best(const directory_query& question, std::string_view exclude,
@@ -748,7 +761,7 @@ directory_import_report directory_store::import(std::span<const imported_directo
 		encode_frame(_framed, _payload, k_directory_log_version);
 	}
 	if (!_framed.empty())
-		commit();
+		commit(k_lock_wait_seconds);
 	return report;
 }
 

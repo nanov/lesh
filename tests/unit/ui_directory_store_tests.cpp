@@ -447,10 +447,17 @@ TEST_F(UiDirectoryStore, BackToBackCompactionsDelayAVisitButNeverDropIt) {
 	(void)b.open(dir);
 	constexpr int k_visits = 300;
 	std::atomic<bool> stop{false};
+	std::atomic<int> compacted{0};
 	std::thread compactor{[&] {
-		while (!stop.load(std::memory_order_relaxed))
+		while (!stop.load(std::memory_order_relaxed)) {
 			a.compact_now();
+			compacted.fetch_add(1, std::memory_order_relaxed);
+		}
 	}};
+	// THE RACE IS WAITED FOR, NOT ASSUMED (#366): on a loaded machine the thread
+	// can start after every visit is done, and the case then proves nothing.
+	while (compacted.load(std::memory_order_relaxed) == 0)
+		std::this_thread::yield();
 	std::size_t gave_up = 0;
 	for (int i = 0; i < k_visits; ++i) {
 		b.refresh();
@@ -475,6 +482,57 @@ TEST_F(UiDirectoryStore, BackToBackCompactionsDelayAVisitButNeverDropIt) {
 	(void)fresh.open(dir);
 	EXPECT_EQ(fresh.size(), static_cast<std::size_t>(k_visits));
 	RecordProperty("give_ups", static_cast<int>(gave_up));
+}
+
+TEST_F(UiDirectoryStore, AVisitBehindACompactorsLockWaitsAndLandsInTheNewLog) {
+	// #366, deterministically. A sibling compacts and holds the lock past the
+	// wait budget - here, for as long as its compaction hook runs, which is
+	// after the rename and before the unlock. The visit made in that window used
+	// to block (or, once the process-wide latch had tripped, be appended
+	// unlocked to the log the rename had just replaced, and be lost). Now it
+	// answers busy, stays pending, and the next refresh writes it to the new log.
+	const lesh::testing::temp_path scratch;
+	const std::string dir = scratch.file("lesh");
+	directory_store a;
+	directory_store b;
+	(void)a.open(dir);
+	(void)b.open(dir);
+	b.visit("/w/before", kNow);
+	a.refresh();
+	bool hooked = false;
+	std::size_t pending_in_window = 0;
+	const auto window = [&] {
+		hooked = true;
+		const auto began = std::chrono::steady_clock::now();
+		b.visit("/w/held", kNow);
+		pending_in_window = b.pending_bytes();
+		EXPECT_GE(std::chrono::steady_clock::now() - began,
+		          std::chrono::duration<double>{k_lock_wait_seconds})
+			<< "the visit waited its budget before giving up";
+	};
+	a.set_compaction_hook(window);  // borrowed: `window` outlives the compaction
+	a.compact_now();
+	a.set_compaction_hook(nullptr);
+	ASSERT_TRUE(hooked);
+	EXPECT_GT(pending_in_window, 0u) << "nothing written while the compactor held the lock";
+	EXPECT_EQ(a.compactions(), 1u);
+
+	// The lock is free: the pending visit goes out, into the log the rename
+	// put in place, once.
+	b.refresh();
+	EXPECT_EQ(b.pending_bytes(), 0u);
+	a.refresh();
+	EXPECT_EQ(a.entry("/w/held"), std::make_optional(std::pair{1.0, kNow}));
+	directory_store fresh;
+	(void)fresh.open(dir);
+	EXPECT_EQ(fresh.entry("/w/held"), std::make_optional(std::pair{1.0, kNow}));
+	EXPECT_EQ(fresh.entry("/w/before"), std::make_optional(std::pair{1.0, kNow}));
+
+	// AND NOTHING LATCHED: the next visit locks and writes straight away.
+	b.visit("/w/after", kNow);
+	EXPECT_EQ(b.pending_bytes(), 0u);
+	a.refresh();
+	EXPECT_TRUE(a.entry("/w/after").has_value());
 }
 
 TEST_F(UiDirectoryStore, ATornTailIsLeftForTheNextReadAndDamageIsSkipped) {
