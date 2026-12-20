@@ -256,6 +256,7 @@ enum class opt : uint8_t {
 	functionargzero,      // `$0` in a function or dot script is its name (#343)
 	bsdecho,              // `echo` is POSIX's: -n only, no escapes (#341)
 	octalzeroes,          // a leading `0` makes an arithmetic constant octal (#339)
+	cprecedences,         // arithmetic binds as C does (#340)
 	count_,
 };
 inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> kOptNames = {
@@ -263,7 +264,7 @@ inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> 
 	"bashrematch", "casematch", "ignorebraces", "ignoreclosebraces", "shglob", "multios", "localoptions", "localtraps",
 	"localpatterns", "lastpipe", "rematchquoteliteral", "newerthanmissing",
 	"rematcherrorstatus", "errorabort", "zshdiagnostics", "functionargzero",
-	"bsdecho", "octalzeroes",
+	"bsdecho", "octalzeroes", "cprecedences",
 };
 static_assert(kOptNames.size() <= 32);
 static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),

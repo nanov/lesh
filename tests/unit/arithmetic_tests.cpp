@@ -61,6 +61,21 @@ TEST_F(ArithmeticTest, BasesFollowC) {
 	EXPECT_EQ(eval("10"), 10);
 }
 
+// Without cprecedences, zsh's default, zsh's table (#340): the shifts and
+// the bitwise operators bind tighter than `**`, `**` tighter than `*`.
+TEST_F(ArithmeticTest, ZshPrecedenceWithoutCPrecedences) {
+	EXPECT_EQ(eval("1 << 2 + 1"), 8) << "C's table by default";
+	vars.mode = arith_octal_zeroes;
+	EXPECT_EQ(eval("1 << 2 + 1"), 5);
+	EXPECT_EQ(eval("1 & 2 == 2"), 0);
+	EXPECT_EQ(eval("7 - 1 | 8 / 2"), 3);
+	EXPECT_EQ(eval("2 ** 3 | 1"), 8);
+	EXPECT_EQ(eval("2 * 3 ** 2"), 18);
+	EXPECT_EQ(eval("2 ** 3 ** 2"), 512) << "still right associative";
+	EXPECT_EQ(eval("-2 ** 2"), 4) << "unary binds tighter";
+	EXPECT_EQ(eval("1 || 0 && 0"), 1);
+}
+
 // Without octalzeroes, zsh's default, a leading zero is decimal (#339).
 TEST_F(ArithmeticTest, LeadingZeroIsDecimalWithoutOctalZeroes) {
 	vars.mode = arith_c_precedences;
