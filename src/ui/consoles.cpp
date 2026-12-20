@@ -324,27 +324,35 @@ runtime::binding_console::outcome leshper_binding_console::list_bytes(
 	if (map == nullptr)
 		return outcome::no_such_keymap;
 	into.clear();
-	for (const leshper::keymap::entry& one : map->entries()) {
-		tl::small_string bytes;
-		bool spelled = true;
-		std::size_t at = 0;
-		while (spelled && at < one.keys.size()) {
-			leshper::key_event key;
-			// A key class, or a chord only the kitty protocol reports, has no
-			// bytes of its own; zsh could not have bound it.
-			spelled = leshper::decode_key(one.keys, at, key)
-			          && leshper::legacy_spelling(key) == key
-			          && leshper::append_legacy_bytes(key, bytes);
+	// Two passes, so a sequence two keys share is listed as the key made of
+	// codepoints (`<C-h>`), the one a zsh key string binds, and not as the
+	// named key (the Backspace key) that sends the same bytes.
+	for (const bool named_pass : {false, true})
+		for (const leshper::keymap::entry& one : map->entries()) {
+			tl::small_string bytes;
+			bool spelled = true;
+			bool named = false;
+			std::size_t at = 0;
+			while (spelled && at < one.keys.size()) {
+				leshper::key_event key;
+				// A key class, or a chord only the kitty protocol reports, has
+				// no bytes of its own; zsh could not have bound it.
+				spelled = leshper::decode_key(one.keys, at, key)
+				          && leshper::legacy_spelling(key) == key
+				          && leshper::append_legacy_bytes(key, bytes);
+				named = named || key.named;
+			}
+			if (!spelled || bytes.empty() || named != named_pass)
+				continue;
+			const bool listed = std::any_of(into.begin(), into.end(),
+			                                [&](const auto& row) { return row.first == bytes; });
+			if (!listed)
+				into.emplace_back(std::move(bytes), one.action);
 		}
-		if (spelled && !bytes.empty())
-			into.emplace_back(std::move(bytes), one.action);
-	}
-	std::stable_sort(into.begin(), into.end(), [](const auto& a, const auto& b) {
-		return a.first.view() < b.first.view();
-	});
-	into.erase(std::unique(into.begin(), into.end(),
-	                       [](const auto& a, const auto& b) { return a.first == b.first; }),
-	           into.end());
+	// Not `stable_sort`: no two rows share bytes now, and its scratch buffer
+	// would reach for a `std::nothrow` the release link does not have.
+	std::sort(into.begin(), into.end(),
+	          [](const auto& a, const auto& b) { return a.first.view() < b.first.view(); });
 	return outcome::ok;
 }
 
