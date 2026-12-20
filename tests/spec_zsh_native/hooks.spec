@@ -76,3 +76,11 @@ add-zsh-hook zshexit bye; bye() { echo bye; }; echo hi
 
 --- under emulate sh the Arrays are still the hooks, as in zsh
 emulate sh; chpwd_functions=(f); f() { echo f; }; cd /
+
+--- add-zsh-hook -L lists one hook's Array
+fpath=($(command zsh -fc 'print -r -- $fpath')); autoload -Uz add-zsh-hook
+foo() { :; }; bar() { :; }; add-zsh-hook chpwd foo; add-zsh-hook chpwd bar; add-zsh-hook precmd bar
+add-zsh-hook -L chpwd; echo "st=$?"; add-zsh-hook -L | sort
+
+--- typeset -m reads zsh's (a|b) groups
+ab=1 cd=2 ce=3; typeset -m '(ab|zz)'; typeset -m 'c(d|x)'; typeset -m 'c(e)'
