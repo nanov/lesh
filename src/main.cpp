@@ -435,6 +435,13 @@ int start_shell(int argc, char** argv, const char* own_path) {
 	if (inv.zsh)
 		state.install_emulation(
 			{*inv.zsh ? lesh::runtime::emulation::zsh : lesh::runtime::emulation::sh, false});
+	// zsh's tied PATH and path (#367) are zsh's, csh's and lesh's, decided
+	// here once as zsh decides them at startup: under sh, ksh and bash the
+	// scalar is a plain variable and the array an ordinary name.
+	if (const auto preset = state.current_emulation().shell;
+	    preset == lesh::runtime::emulation::sh || preset == lesh::runtime::emulation::ksh ||
+	    preset == lesh::runtime::emulation::bash)
+		state.untie_specials();
 	{
 		const auto& table = lesh::runtime::shell_state::option_table();
 		for (size_t i = 0; i < table.size(); ++i)

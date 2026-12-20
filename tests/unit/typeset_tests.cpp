@@ -684,3 +684,142 @@ TEST_F(ExecutorTypeset, ALocalPathHidesTheHashedCommandAndGivesItBack) {
 	                  "ls / >/dev/null 2>&1; echo $?"),
 	          "127\n");
 }
+
+// --- tied parameters (#367) ---------------------------------------------------
+//
+// Both sides are stored; a write to either rewrites the other. What zsh prints
+// is pinned against `zsh -f` in tests/spec_zsh_native/tied.spec.
+
+TEST(ShellStateTie, PathIsPathSplitAndAPathWriteRewritesPath) {
+	shell_state state;
+	ASSERT_TRUE(state.set("PATH", "/a::/b"));
+	EXPECT_EQ(elements_of(state, "path"), (strings{"/a", "", "/b"}));
+	const std::string_view three[] = {"/x", "/y", "/z"};
+	ASSERT_TRUE(state.set_array("path", three));
+	EXPECT_EQ(value_of(state, "PATH"), "/x:/y:/z");
+	EXPECT_EQ(state.search_path(), "/x:/y:/z");
+	ASSERT_TRUE(state.set_element("path", 2, "/q"));
+	EXPECT_EQ(value_of(state, "PATH"), "/x:/q:/z");
+	ASSERT_TRUE(state.append_scalar("PATH", ":/w"));
+	EXPECT_EQ(elements_of(state, "path"), (strings{"/x", "/q", "/z", "/w"}));
+}
+
+TEST(ShellStateTie, AWriteThroughPathForgetsTheHashedCommands) {
+	shell_state state;
+	ASSERT_TRUE(state.set("PATH", "/usr/bin:/bin"));
+	state.commands().assign("ls", "/bin/ls", "/usr/bin:/bin");
+	const std::string_view one[] = {"/nowhere"};
+	ASSERT_TRUE(state.append_array("path", one));
+	EXPECT_EQ(state.commands().find("ls", "/usr/bin:/bin"), nullptr);
+	EXPECT_EQ(value_of(state, "PATH"), "/usr/bin:/bin:/nowhere");
+}
+
+TEST(ShellStateTie, TheExportedScalarCarriesAnArrayWriteToTheEnvironment) {
+	shell_state state;
+	ASSERT_TRUE(state.set_exported("PATH", "/a"));
+	const std::string_view two[] = {"/b", "/c"};
+	ASSERT_TRUE(state.set_array("path", two));
+	bool found = false;
+	for (char** e = state.environment_block(); *e != nullptr; ++e) {
+		EXPECT_FALSE(std::string_view{*e}.starts_with("path="));
+		found = found || std::string_view{*e} == "PATH=/b:/c";
+	}
+	EXPECT_TRUE(found);
+}
+
+TEST(ShellStateTie, UnsettingEitherSideUnsetsBothAndAWriteTiesAgain) {
+	shell_state state;
+	ASSERT_TRUE(state.set("FPATH", "/f"));
+	ASSERT_TRUE(state.unset("fpath"));
+	EXPECT_EQ(value_of(state, "FPATH"), "<unset>");
+	const std::string_view one[] = {"/g"};
+	ASSERT_TRUE(state.set_array("fpath", one));
+	EXPECT_EQ(value_of(state, "FPATH"), "/g");
+}
+
+TEST(ShellStateTie, TheTiedScalarTakesNoArray) {
+	shell_state state;
+	ASSERT_TRUE(state.set("CDPATH", "/a"));
+	const std::string_view one[] = {"/b"};
+	EXPECT_FALSE(state.set_array("CDPATH", one));
+	EXPECT_EQ(value_of(state, "CDPATH"), "/a");
+}
+
+TEST(ShellStateTie, ALocalSpecialHidesBothSidesAndBothComeBack) {
+	shell_state state;
+	ASSERT_TRUE(state.set("PATH", "/a:/b"));
+	state.enter_function_scope();
+	ASSERT_TRUE(state.make_local("path"));
+	EXPECT_EQ(value_of(state, "PATH"), "");
+	EXPECT_EQ(state.binding_level("PATH"), 1u);
+	const std::string_view one[] = {"/l"};
+	ASSERT_TRUE(state.set_array("path", one));
+	EXPECT_EQ(value_of(state, "PATH"), "/l");
+	state.leave_function_scope();
+	EXPECT_EQ(value_of(state, "PATH"), "/a:/b");
+	EXPECT_EQ(elements_of(state, "path"), (strings{"/a", "/b"}));
+}
+
+TEST(ShellStateTie, UniqueIsPerSide) {
+	shell_state state;
+	ASSERT_TRUE(state.set("PATH", "/a:/a:/b"));
+	ASSERT_TRUE(state.change_attributes("path", shell_state::attr_unique, 0, 0));
+	EXPECT_EQ(value_of(state, "PATH"), "/a:/b");
+	ASSERT_TRUE(state.set("PATH", "/c:/c"));
+	EXPECT_EQ(elements_of(state, "path"), (strings{"/c", "/c"}));
+	ASSERT_TRUE(state.change_attributes("PATH", shell_state::attr_unique, 0, 0));
+	ASSERT_TRUE(state.set("PATH", "/d:/e:/d"));
+	EXPECT_EQ(value_of(state, "PATH"), "/d:/e");
+}
+
+TEST(ShellStateTie, UntiedSpecialsArePlainNames) {
+	shell_state state;
+	ASSERT_TRUE(state.set("PATH", "/a:/b"));
+	state.untie_specials();
+	EXPECT_FALSE(state.specials_tied());
+	EXPECT_EQ(elements_of(state, "path"), (strings{"<not an array>"}));
+	const std::string_view one[] = {"/x"};
+	ASSERT_TRUE(state.set_array("path", one));
+	EXPECT_EQ(value_of(state, "PATH"), "/a:/b");
+	ASSERT_TRUE(state.set("PATH", "/c"));
+	EXPECT_EQ(elements_of(state, "path"), (strings{"/x"}));
+}
+
+TEST(ShellStateTie, AUserTieFollowsItsSeparatorAndUnsetEndsIt) {
+	shell_state state;
+	ASSERT_EQ(state.tie("FOO", "foo", ';'), shell_state::tie_refusal::none);
+	const std::string_view two[] = {"a", "b"};
+	ASSERT_TRUE(state.set_array("foo", two));
+	EXPECT_EQ(value_of(state, "FOO"), "a;b");
+	EXPECT_EQ(state.tie("FOO", "bar", ':'), shell_state::tie_refusal::scalar_tied);
+	EXPECT_EQ(state.tie("PATH", "bar", ':'), shell_state::tie_refusal::special);
+	EXPECT_EQ(state.tie("X", "X", ':'), shell_state::tie_refusal::itself);
+	ASSERT_TRUE(state.unset("FOO"));
+	EXPECT_EQ(elements_of(state, "foo"), (strings{"<not an array>"}));
+	ASSERT_TRUE(state.set("FOO", "x;y"));
+	EXPECT_EQ(elements_of(state, "foo"), (strings{"<not an array>"}));
+}
+
+TEST(ShellStateTie, AHiddenUserSideCatchesUpWhenTheCallReturns) {
+	shell_state state;
+	ASSERT_EQ(state.tie("FOO", "foo", ':'), shell_state::tie_refusal::none);
+	ASSERT_TRUE(state.set("FOO", "a:b"));
+	state.enter_function_scope();
+	ASSERT_TRUE(state.make_local("FOO"));
+	const std::string_view one[] = {"q"};
+	ASSERT_TRUE(state.set_array("foo", one));
+	EXPECT_EQ(value_of(state, "FOO"), "");
+	state.leave_function_scope();
+	EXPECT_EQ(value_of(state, "FOO"), "q");
+}
+
+TEST_F(ExecutorTypeset, TypesetTTiesAPairAndPrintsIt) {
+	EXPECT_EQ(capture("typeset -T FOO foo ';'; foo=(a b); echo $FOO; typeset -p FOO foo"),
+	          "a;b\ntypeset -T FOO foo=( a b ) ';'\ntypeset -aT FOO foo=( a b ) ';'\n");
+	EXPECT_EQ(capture("typeset -T A=x:y a=(p) 2>/dev/null; echo $?"), "1\n");
+	EXPECT_EQ(capture("typeset +T A 2>/dev/null; echo $?"), "1\n");
+}
+
+TEST_F(ExecutorTypeset, TypesetUPathThenAppendStaysUnique) {
+	EXPECT_EQ(capture("PATH=/a:/b:/a; typeset -U path; path+=(/b /c); echo $PATH"), "/a:/b:/c\n");
+}

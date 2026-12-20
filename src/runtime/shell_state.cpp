@@ -98,9 +98,33 @@ bool is_history_setting(std::string_view name) noexcept {
 	return name == "SAVEHIST" || name == "LESH_HISTDIR";
 }
 
+namespace {
+struct special_pair {
+	std::string_view scalar;
+	std::string_view array;
+};
+constexpr std::array<special_pair, 6> kSpecialTies = {{
+	{"PATH", "path"},       {"FPATH", "fpath"},             {"CDPATH", "cdpath"},
+	{"MANPATH", "manpath"}, {"MODULE_PATH", "module_path"}, {"MAILPATH", "mailpath"},
+}};
+} // namespace
+
+bool special_tie(std::string_view name, std::string_view& scalar,
+                 std::string_view& array) noexcept {
+	for (const special_pair& p : kSpecialTies) {
+		if (p.scalar == name || p.array == name) {
+			scalar = p.scalar;
+			array = p.array;
+			return true;
+		}
+	}
+	return false;
+}
+
 // Whether `name` is one a write must do more than store (#327): the line
-// editor's four (editor_console::variable_named), OPTIND, PATH, FUNCNEST, and
-// the history settings (is_count_variable, is_history_setting). The exact set
+// editor's four (editor_console::variable_named), OPTIND, PATH, FUNCNEST, the
+// history settings (is_count_variable, is_history_setting) and both sides of
+// zsh's special ties (special_tie, #367). The exact set
 // rather than a looser precheck, and every name added to any of those lists
 // must be added here, or its hook stops running on assignment.
 //
@@ -109,12 +133,24 @@ bool is_history_setting(std::string_view name) noexcept {
 // rebuilt wholesale by `local`, by scope exit and by the environment import,
 // each of which would have to remember to set it. A switch on the length
 // cannot fall out of step with any of them - and WriteHooks* pins it to them.
-bool has_write_hook(std::string_view name) noexcept {
+//
+// ALWAYS INLINED: with the tie's eleven names the switch grew past what the
+// inliner takes on its own, and a call on every write of every name cost the
+// #322 loop 0.3% (#367).
+[[gnu::always_inline]] bool has_write_hook(std::string_view name) noexcept {
 	switch (name.size()) {
-		case 4:  return name == "PATH";
-		case 6:  return name == "OPTIND" || name == "BUFFER" || name == "CURSOR";
-		case 7:  return name == "LBUFFER" || name == "RBUFFER";
-		case 8:  return name == "FUNCNEST" || name == "SAVEHIST" || name == "HISTSIZE";
+		case 4:  return name == "PATH" || name == "path";
+		case 5:  return name == "FPATH" || name == "fpath";
+		case 6:
+			return name == "OPTIND" || name == "BUFFER" || name == "CURSOR" ||
+			       name == "CDPATH" || name == "cdpath";
+		case 7:
+			return name == "LBUFFER" || name == "RBUFFER" || name == "MANPATH" ||
+			       name == "manpath";
+		case 8:
+			return name == "FUNCNEST" || name == "SAVEHIST" || name == "HISTSIZE" ||
+			       name == "MAILPATH" || name == "mailpath";
+		case 11: return name == "MODULE_PATH" || name == "module_path";
 		case 12: return name == "LESH_HISTDIR";
 		default: return false;
 	}
@@ -163,6 +199,9 @@ shell_state::shell_state() {
 	// a string and ignored, since there is no assignment here to refuse.
 	if (std::string_view inherited; lookup("SAVEHIST", inherited))
 		note_history_setting("SAVEHIST", &inherited);
+	// The lesh preset's ties (#367): an inherited PATH is `$path` too. main
+	// takes them away again for the sh, ksh and bash presets.
+	tie_specials();
 
 	// PPID is a variable POSIX requires the shell to set at startup, not a special
 	// parameter - it is assignable and it is NOT exported, which is what dash does
@@ -994,12 +1033,12 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 		// effect of failing.
 		if (hooked && !run_assignment_hooks(name, value)) [[unlikely]]
 			return false;
-		// `typeset -i`, `-u`, `-L` and the rest (#285): one byte test here is
-		// all a variable without them pays.
-		if ((it->attrs & kValueAttributes) != 0) [[unlikely]] {
-			if (where != nullptr)
-				it->where = *where;
-			return set_with_attributes(*it, name, value);
+		// `typeset -i`, `-u`, `-L` and the rest (#285), and a side of a tie
+		// (#367): one byte test here is all a variable without them pays.
+		if (hooked || (it->attrs & kSlowWriteAttributes) != 0) [[unlikely]] {
+			if (const write_outcome r = write_slow(*it, name, value, where, hooked);
+			    r != write_outcome::plain)
+				return r == write_outcome::written;
 		}
 		// The environment moves unless the name was already in it with this
 		// very value: `PATH="$PATH"` and a `cd .` rebuild nothing (#288).
@@ -1021,8 +1060,13 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 		note_write(it->exported && !unchanged);
 		return true;
 	}
-	if (hooked && !run_assignment_hooks(name, value)) [[unlikely]]
-		return false;
+	if (hooked) [[unlikely]] {
+		if (!run_assignment_hooks(name, value))
+			return false;
+		if (const write_outcome r = create_tied(name, value, where, exported);
+		    r != write_outcome::plain)
+			return r == write_outcome::written;
+	}
 	// Key and value built in the node, each copied once from the caller's bytes.
 	if (still_to_come > 1)
 		_vars.reserve(_vars.size() + still_to_come);
@@ -1144,6 +1188,10 @@ bool shell_state::unset(std::string_view name) {
 	if (const auto it = _vars.find(name); it != nullptr) {
 		if (it->readonly)
 			return false;
+		// Either side of a tie unsets both (#367); a user tie is gone with them.
+		tie_view t;
+		const bool hooked = has_write_hook(name);
+		const bool tied = (hooked || (it->attrs & attr_tied) != 0) && tie_for(name, it, hooked, t);
 		if (name == "OPTIND")
 			_getopts_offset = 0;  // same restart as an assignment; see set()
 		if (name == "FUNCNEST")
@@ -1155,6 +1203,20 @@ bool shell_state::unset(std::string_view name) {
 		if (it->attrs != 0)
 			clear_attributes(*it, name);
 		erase_variable(it);
+		if (tied) [[unlikely]] {
+			const std::string_view other = name == t.scalar ? t.array : t.scalar;
+			const auto partner = _vars.find(other);
+			if (partner != nullptr && (t.special || (partner->attrs & attr_tied) != 0)) {
+				if (other == "PATH")
+					_commands.clear();
+				note_write(in_environment(*partner));
+				if (partner->array_slot != 0)
+					release_array(*partner);
+				if (partner->attrs != 0)
+					clear_attributes(*partner, other);
+				erase_variable(partner);
+			}
+		}
 		return true;
 	}
 	if (name == "OPTIND")
@@ -1386,13 +1448,23 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 	const auto it = _vars.find(name);
 	if (it != nullptr && it->readonly)
 		return nullptr;
+	const bool hooked = has_write_hook(name);
+	// The scalar side of a tie takes no Array, as in zsh (#367).
+	if (hooked || (it != nullptr && (it->attrs & attr_tied) != 0)) [[unlikely]] {
+		if (tie_view t; tie_for(name, it, hooked, t) && name == t.scalar) {
+			t_refusal = "attempt to assign array value to non-array";
+			return nullptr;
+		}
+	}
 	// The hooks every write runs, after the readonly test as set_variable's are.
-	if (name == "OPTIND")
-		_getopts_offset = 0;
-	if (name == "PATH")
-		_commands.clear();
-	if (name == "FUNCNEST")
-		note_function_nest(nullptr);
+	if (hooked) [[unlikely]] {
+		if (name == "OPTIND")
+			_getopts_offset = 0;
+		if (name == "PATH")
+			_commands.clear();
+		if (name == "FUNCNEST")
+			note_function_nest(nullptr);
+	}
 	if (it != nullptr) {
 		// An Array is never in the environment, so an exported scalar about to
 		// become one leaves it (#288). Bumped here, before the write, because
@@ -1403,7 +1475,7 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 		// An Array carries -U and no value attribute (#285): zsh's `typeset
 		// -R10 a=(x y)` justifies nothing.
 		if ((it->attrs & kValueAttributes) != 0) [[unlikely]] {
-			const uint8_t keep = it->attrs & attr_unique;
+			const uint8_t keep = it->attrs & (attr_unique | attr_tied);
 			clear_attributes(*it, name);
 			it->attrs = keep;
 		}
@@ -1476,6 +1548,7 @@ bool shell_state::set_array(std::string_view name, std::span<const std::string_v
 	if (fill_array(*v, elements, false)) {
 		if ((v->attrs & attr_unique) != 0) [[unlikely]]
 			make_unique(*v);
+		after_array_write(name, *v);
 		return true;
 	}
 	if (created)
@@ -1491,6 +1564,7 @@ bool shell_state::append_array(std::string_view name, std::span<const std::strin
 	if (fill_array(*v, elements, true)) {
 		if ((v->attrs & attr_unique) != 0) [[unlikely]]
 			make_unique(*v);
+		after_array_write(name, *v);
 		return true;
 	}
 	if (created)
@@ -1632,6 +1706,8 @@ bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
 	}
 	if (ok && (v->attrs & attr_unique) != 0) [[unlikely]]
 		make_unique(*v);
+	if (ok)
+		after_array_write(name, *v);
 	return ok;
 }
 
@@ -1664,8 +1740,11 @@ bool shell_state::clear_element(std::string_view name, int64_t index) {
 	if (i < 1 || i > count)
 		return true;
 	const std::string_view blank[] = {std::string_view{}};
-	return replace_elements(storage_of(*it), static_cast<size_t>(i - 1),
-	                        static_cast<size_t>(i), blank);
+	if (!replace_elements(storage_of(*it), static_cast<size_t>(i - 1), static_cast<size_t>(i),
+	                      blank))
+		return false;
+	after_array_write(name, *it);
+	return true;
 }
 
 bool shell_state::is_array(std::string_view name) const {
@@ -1744,6 +1823,7 @@ void shell_state::restore_value(saved_value&& saved) {
 	a.bytes = std::move(saved.bytes);
 	a.ends = std::move(saved.ends);
 	v->assigned = true;
+	after_array_write(saved.name, *v);
 }
 
 char** shell_state::environment_block() {
@@ -2054,6 +2134,302 @@ void shell_state::make_unique(variable& v) {
 	a = std::move(fresh);
 }
 
+// --- tied parameters (#367) ---------------------------------------------------
+
+namespace {
+
+// zsh's colonsplit: N separators are N+1 elements, so "" is one empty element.
+template <typename Each>
+void split_at(std::string_view value, char separator, Each&& each) {
+	for (;;) {
+		const size_t at = value.find(separator);
+		if (at == std::string_view::npos) {
+			each(value);
+			return;
+		}
+		each(value.substr(0, at));
+		value.remove_prefix(at + 1);
+	}
+}
+
+// `value` without the elements equal to an earlier one: a write through a
+// tied scalar that has -U.
+tl::string unique_joined(std::string_view value, char separator) {
+	tl::vector<std::string_view> kept;
+	split_at(value, separator, [&](std::string_view e) {
+		if (std::find(kept.begin(), kept.end(), e) == kept.end())
+			kept.push_back(e);
+	});
+	tl::string out;
+	for (size_t i = 0; i < kept.size(); ++i) {
+		if (i != 0)
+			out.push_back(separator);
+		out.append(kept[i]);
+	}
+	return out;
+}
+
+} // namespace
+
+bool shell_state::tie_for(std::string_view name, const variable* v, bool hooked,
+                          tie_view& out) const {
+	if (hooked && _special_ties) {
+		std::string_view scalar, array;
+		if (write_hooks::special_tie(name, scalar, array)) {
+			out = {scalar, array, ':', true};
+			return true;
+		}
+	}
+	if (v == nullptr || (v->attrs & attr_tied) == 0)
+		return false;
+	for (const tie_entry& t : _ties) {
+		if (t.scalar.view() == name || t.array.view() == name) {
+			out = {t.scalar, t.array, t.separator, false};
+			return true;
+		}
+	}
+	return false;
+}
+
+// Out of line, so the plain write set_variable makes of every other name
+// stays the size it was.
+[[gnu::noinline]] shell_state::write_outcome
+shell_state::write_slow(variable& v, std::string_view name, std::string_view value,
+                        const origin* where, bool hooked) {
+	if (tie_view t; tie_for(name, &v, hooked, t)) {
+		if (where != nullptr)
+			v.where = *where;
+		return write_tied(v, name, value, t) ? write_outcome::written : write_outcome::refused;
+	}
+	if ((v.attrs & kValueAttributes) == 0)
+		return write_outcome::plain;
+	if (where != nullptr)
+		v.where = *where;
+	return set_with_attributes(v, name, value) ? write_outcome::written : write_outcome::refused;
+}
+
+// A special tie's side made again after an unset.
+[[gnu::noinline]] shell_state::write_outcome
+shell_state::create_tied(std::string_view name, std::string_view value, const origin* where,
+                         bool exported) {
+	tie_view t;
+	if (!tie_for(name, nullptr, true, t))
+		return write_outcome::plain;
+	variable* const made = _vars.try_emplace(name, std::string_view{}, exported).first;
+	if (where != nullptr)
+		made->where = *where;
+	return write_tied(*made, name, value, t) ? write_outcome::written : write_outcome::refused;
+}
+
+bool shell_state::tie_of(std::string_view name, tie_view& out) const {
+	return tie_for(name, _vars.find(name), has_write_hook(name), out);
+}
+
+void shell_state::sync_array_from_scalar(const tie_view& t, std::string_view value) {
+	variable* p = _vars.find(t.array);
+	if (p == nullptr) {
+		if (!t.special)
+			return;
+		p = _vars.try_emplace(t.array, std::string_view{}, false).first;
+	} else if (!t.special && (p->attrs & attr_tied) == 0) {
+		return;
+	}
+	note_write(in_environment(*p));
+	if ((p->attrs & kValueAttributes) != 0) {
+		const uint8_t keep = p->attrs & (attr_unique | attr_tied);
+		clear_attributes(*p, t.array);
+		p->attrs = keep;
+	}
+	array_storage& a = make_array(*p);
+	split_at(value, t.separator, [&](std::string_view e) {
+		a.bytes.append(e.data(), e.size());
+		a.ends.push_back(static_cast<uint32_t>(a.bytes.size()));
+	});
+	p->assigned = true;
+}
+
+void shell_state::sync_scalar_from_array(const tie_view& t, const variable& array) {
+	variable* s = _vars.find(t.scalar);
+	if (s == nullptr) {
+		if (!t.special)
+			return;
+		s = _vars.try_emplace(t.scalar, std::string_view{}, _options.all_export).first;
+	} else if (!t.special && (s->attrs & attr_tied) == 0) {
+		return;
+	}
+	tl::string joined;
+	if (array.array_slot != 0) {
+		const array_view view = view_of(array);
+		for (uint32_t i = 0; i < view.count; ++i) {
+			if (i != 0)
+				joined.push_back(t.separator);
+			joined.append(view[i]);
+		}
+	}
+	// What a write to PATH itself does: the command hash is forgotten.
+	if (t.scalar == "PATH")
+		_commands.clear();
+	if ((s->attrs & kValueAttributes) != 0) {
+		(void)set_with_attributes(*s, t.scalar, joined.view());
+		return;
+	}
+	const bool unchanged = in_environment(*s) && s->value == joined.view();
+	if (s->array_slot != 0)
+		release_array(*s);
+	s->value = joined.view();
+	s->assigned = true;
+	note_write(s->exported && !unchanged);
+}
+
+bool shell_state::write_tied(variable& v, std::string_view name, std::string_view value,
+                             const tie_view& t) {
+	if (name == t.array) {
+		// `path=/x` is `path=(/x)`. Copied first: the value may view the
+		// elements the write replaces.
+		const tl::string one{value};
+		note_write(in_environment(v));
+		array_storage& a = make_array(v);
+		a.bytes.append(one.data(), one.size());
+		a.ends.push_back(static_cast<uint32_t>(a.bytes.size()));
+		v.assigned = true;
+		v.exported = v.exported || _options.all_export;
+		sync_scalar_from_array(t, v);
+		return true;
+	}
+	tl::string deduped;
+	if ((v.attrs & attr_unique) != 0) [[unlikely]] {
+		deduped = unique_joined(value, t.separator);
+		value = deduped.view();
+	}
+	if ((v.attrs & kValueAttributes) != 0) {
+		if (!set_with_attributes(v, name, value))
+			return false;
+	} else {
+		const bool unchanged = in_environment(v) && v.value == value;
+		if (v.array_slot != 0)
+			release_array(v);
+		v.value = value;
+		v.exported = v.exported || _options.all_export;
+		v.assigned = true;
+		note_write(v.exported && !unchanged);
+	}
+	sync_array_from_scalar(t, v.value);
+	return true;
+}
+
+void shell_state::after_array_write(std::string_view name, const variable& v) {
+	if ((v.attrs & attr_tied) == 0 && !_special_ties)
+		return;
+	const bool hooked = has_write_hook(name);
+	if (tie_view t; (hooked || (v.attrs & attr_tied) != 0) && tie_for(name, &v, hooked, t))
+		sync_scalar_from_array(t, v);
+}
+
+shell_state::tie_refusal shell_state::tie(std::string_view scalar, std::string_view array,
+                                          char separator) {
+	if (scalar == array)
+		return tie_refusal::itself;
+	if (tie_view special; tie_for(scalar, nullptr, has_write_hook(scalar), special) ||
+	                      tie_for(array, nullptr, has_write_hook(array), special)) {
+		// The special pair is tied already, and stays as it is.
+		return special.scalar == scalar && special.array == array ? tie_refusal::none
+		                                                          : tie_refusal::special;
+	}
+	variable* sv = _vars.find(scalar);
+	variable* av = _vars.find(array);
+	const bool scalar_tied = sv != nullptr && (sv->attrs & attr_tied) != 0;
+	const bool array_tied = av != nullptr && (av->attrs & attr_tied) != 0;
+	size_t same = _ties.size();
+	for (size_t i = 0; i < _ties.size(); ++i) {
+		const tie_entry& t = _ties[i];
+		if (t.scalar.view() == scalar && t.array.view() == array)
+			same = i;
+		else if (scalar_tied && (t.scalar.view() == scalar || t.array.view() == scalar))
+			return tie_refusal::scalar_tied;
+	}
+	if (same != _ties.size() && scalar_tied && array_tied) {
+		_ties[same].separator = separator;
+		return tie_refusal::none;
+	}
+	// An array tied to another scalar leaves it, and that scalar is unset.
+	if (tie_view old; array_tied && tie_for(array, av, false, old) && old.array == array) {
+		const tl::small_string was{old.scalar};
+		av->attrs = static_cast<uint8_t>(av->attrs & ~attr_tied);
+		if (const auto o = _vars.find(was); o != nullptr && (o->attrs & attr_tied) != 0) {
+			o->attrs = static_cast<uint8_t>(o->attrs & ~attr_tied);
+			(void)unset(was);
+		}
+	}
+	if (same == _ties.size()) {
+		// Entries that name either side belong to no binding any more.
+		tl::erase_if(_ties, [&](const tie_entry& t) {
+			return t.scalar.view() == scalar || t.array.view() == array ||
+			       t.scalar.view() == array || t.array.view() == scalar;
+		});
+		tie_entry made;
+		made.scalar.assign(scalar);
+		made.array.assign(array);
+		_ties.push_back(std::move(made));
+		same = _ties.size() - 1;
+	}
+	_ties[same].separator = separator;
+	// The scalar keeps a value it has; anything else is empty.
+	sv = _vars.find(scalar);
+	if (sv == nullptr) {
+		sv = _vars.try_emplace(scalar, std::string_view{}, _options.all_export).first;
+	} else if (sv->array_slot != 0 || !sv->assigned) {
+		note_write(in_environment(*sv));
+		if (sv->array_slot != 0)
+			release_array(*sv);
+		sv->value.clear();
+		sv->assigned = true;
+	}
+	sv->attrs = static_cast<uint8_t>(sv->attrs | attr_tied);
+	av = _vars.find(array);
+	if (av == nullptr)
+		av = _vars.try_emplace(array, std::string_view{}, false).first;
+	av->attrs = static_cast<uint8_t>(av->attrs | attr_tied);
+	const tie_view t{_ties[same].scalar, _ties[same].array, separator, false};
+	if (sv->value.empty()) {
+		note_write(in_environment(*av));
+		if ((av->attrs & kValueAttributes) != 0) {
+			const uint8_t keep = av->attrs & (attr_unique | attr_tied);
+			clear_attributes(*av, array);
+			av->attrs = keep;
+		}
+		(void)make_array(*av);
+		av->assigned = true;
+	} else {
+		sync_array_from_scalar(t, sv->value);
+	}
+	return tie_refusal::none;
+}
+
+void shell_state::tie_specials() {
+	_special_ties = true;
+	for (const auto& p : write_hooks::kSpecialTies) {
+		const variable* const sv = _vars.find(p.scalar);
+		if (sv != nullptr && sv->assigned && sv->array_slot == 0)
+			sync_array_from_scalar({p.scalar, p.array, ':', true}, sv->value);
+		else if (const auto av = _vars.find(p.array); av != nullptr)
+			erase_variable(av);
+	}
+}
+
+void shell_state::untie_specials() noexcept {
+	if (!_special_ties)
+		return;
+	_special_ties = false;
+	// The arrays tie_specials made: under sh, ksh and bash they are no names.
+	for (const auto& p : write_hooks::kSpecialTies) {
+		if (const auto av = _vars.find(p.array); av != nullptr && av->array_slot != 0) {
+			release_array(*av);
+			erase_variable(av);
+			note_write(false);
+		}
+	}
+}
+
 uint8_t shell_state::attributes(std::string_view name) const noexcept {
 	const auto it = _vars.find(name);
 	return it == nullptr ? 0 : it->attrs;
@@ -2092,14 +2468,23 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 		// An Array takes -U and nothing else.
 		const uint8_t was = v.attrs;
 		v.attrs = static_cast<uint8_t>((v.attrs | (on & attr_unique)) & ~(off & attr_unique));
-		if ((v.attrs & attr_unique) != 0 && (was & attr_unique) == 0)
+		if ((v.attrs & attr_unique) != 0 && (was & attr_unique) == 0) {
 			make_unique(v);
+			after_array_write(name, v);
+		}
 		return true;
 	}
+	// A tied scalar whose value the change rewrote rewrites its array (#367).
+	const auto follow = [&] {
+		const bool hooked = has_write_hook(name);
+		if (tie_view t; (hooked || (v.attrs & attr_tied) != 0) && tie_for(name, &v, hooked, t))
+			sync_array_from_scalar(t, v.value);
+	};
 	const auto now = static_cast<uint8_t>((v.attrs | on) & ~off);
 	if ((now & kValueAttributes) == 0) {
 		// The last value attribute gone: the value is the text as assigned again.
-		if ((v.attrs & kValueAttributes) != 0) {
+		const bool rewritten = (v.attrs & kValueAttributes) != 0;
+		if (rewritten) {
 			const auto extra = _attribute_extras.find(name);
 			if (extra != nullptr) {
 				if (v.assigned)
@@ -2109,6 +2494,8 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 			note_write(in_environment(v));
 		}
 		v.attrs = now;
+		if (rewritten && v.assigned)
+			follow();
 		return true;
 	}
 	tl::small_string raw;
@@ -2140,6 +2527,7 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 		}
 		return false;
 	}
+	follow();
 	return true;
 }
 
@@ -2187,6 +2575,29 @@ void shell_state::run_rebinding_hooks(std::string_view name, const std::string_v
 }
 
 bool shell_state::make_local(std::string_view name) {
+	const bool made = make_local_one(name);
+	// A special tie's two sides are local together, and tied (#367): zsh's
+	// `local PATH` is a PATH and a path of this call's. The new pair is the
+	// declared side's empty value: `local PATH` makes path `('')`, `local path`
+	// makes PATH empty.
+	if (!made || !has_write_hook(name)) [[likely]]
+		return made;
+	tie_view t;
+	if (!tie_for(name, nullptr, true, t))
+		return made;
+	const bool scalar = name == t.scalar;
+	(void)make_local_one(scalar ? t.array : t.scalar);
+	if (scalar) {
+		sync_array_from_scalar(t, {});
+	} else if (variable* const v = _vars.find(name); v != nullptr) {
+		(void)make_array(*v);
+		v->assigned = true;
+		sync_scalar_from_array(t, *v);
+	}
+	return made;
+}
+
+bool shell_state::make_local_one(std::string_view name) {
 	const auto it = _vars.find(name);
 	const auto fresh = [&] {
 		_vars.try_emplace(name, std::string_view{}, false);
@@ -2245,6 +2656,9 @@ void shell_state::leave_function_scope(bool restore_options) noexcept {
 		restore_call(level, restore_options);
 	const uint32_t mark = _scope_marks.back();
 	_scope_marks.pop_back();
+	// The user-tied bindings this return put back (#367). One whose partner
+	// stayed visible through the call may have missed a write to it.
+	tl::vector<tl::small_string> retied;
 	while (_shadowed.size() > mark) {
 		shadowed& record = _shadowed.back();
 		// Read before the record is popped and its bytes are dropped; nothing
@@ -2273,6 +2687,8 @@ void shell_state::leave_function_scope(bool restore_options) noexcept {
 			environment_changed = environment_changed || in_environment(*it);
 			if (it->assigned && it->array_slot == 0)
 				restored = &it->value;
+			if ((it->attrs & attr_tied) != 0) [[unlikely]]
+				retied.emplace_back(name);
 		}
 		std::string_view value;
 		if (restored != nullptr)
@@ -2281,6 +2697,23 @@ void shell_state::leave_function_scope(bool restore_options) noexcept {
 		note_write(environment_changed);
 		_shadowed_names.resize(record.name_at);
 		_shadowed.pop_back();
+	}
+	for (const tl::small_string& name : retied) {
+		const auto it = _vars.find(name);
+		tie_view t;
+		if (it == nullptr || !tie_for(name, it, false, t))
+			continue;
+		const std::string_view other = name.view() == t.scalar ? t.array : t.scalar;
+		bool both = false;
+		for (const tl::small_string& one : retied)
+			both = both || one.view() == other;
+		const auto partner = _vars.find(other);
+		if (both || partner == nullptr || (partner->attrs & attr_tied) == 0)
+			continue;
+		if (other == t.scalar)
+			sync_array_from_scalar(t, partner->value);
+		else
+			sync_scalar_from_array(t, *partner);
 	}
 }
 
