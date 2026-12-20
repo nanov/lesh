@@ -24,7 +24,8 @@ and later redirections see the pipe, so `>a >b 2>&1` sends stderr to both
 files and `>a 2>&1 >b` sends it to a only, as zsh does. After the last
 redirection, one writer is forked per multio. An output writer copies each
 block to every target in order and drops a target whose write fails. An input
-writer reads each source to its end in order, here-document bodies included.
+writer reads each source to its end in order, here-document bodies and
+here-strings (#352) included.
 A redirection that does not join (another direction, `<>`, `>&-`) drops the
 fd's multio and replaces it.
 

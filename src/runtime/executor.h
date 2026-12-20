@@ -567,6 +567,13 @@ private:
 	                                           tl::arena_blocks& blocks);
 	bool apply_here_doc(const syntax::tree& t, syntax::node_index n,
 	                    tl::arena_array<saved_fd>* restore, redirect_walk& walk);
+	bool apply_here_string(const syntax::tree& t, syntax::node_index n,
+	                       tl::arena_array<saved_fd>* restore, redirect_walk& walk);
+	// The text a here-document or a here-string feeds, onto `fd`. See the
+	// definitions.
+	bool feed_input(int fd, std::string_view text, tl::arena_array<saved_fd>* restore,
+	                redirect_walk& walk);
+	[[nodiscard]] int input_holding(std::string_view text);
 	bool apply_redirections(const syntax::tree& t, syntax::node_index command,
 	                        tl::arena_array<saved_fd>* restore);
 	// The multios machinery (#353); see apply_redirections.

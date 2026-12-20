@@ -130,8 +130,25 @@ TEST_F(ExecutorSpawnLane, ExecFailuresAreReportedByTheShell) {
 	EXPECT_EQ(last_status, 126);
 }
 
-TEST_F(ExecutorSpawnLane, AHereDocumentForks) {
-	EXPECT_EQ(spawned("/bin/cat >/dev/null <<EOF\nx\nEOF\n"), 0u);
+// #352: the shell writes a here-document's body and a here-string's line
+// before the command starts, so neither needs the fork - unless expanding the
+// text could assign, fail or run something, which the child keeps.
+TEST_F(ExecutorSpawnLane, HereDocumentsAndHereStringsSpawn) {
+	const int before = lowest_free_fd();
+	EXPECT_EQ(spawned("/bin/cat >/dev/null <<EOF\nx $HOME ${u:-d}\nEOF\n"), 1u);
+	EXPECT_EQ(spawned("/bin/cat >/dev/null <<'EOF'\n$(x) ${y=1}\nEOF\n"), 1u);
+	EXPECT_EQ(spawned("/bin/cat >/dev/null <<< \"$HOME ${u:-d}\""), 1u);
+	EXPECT_EQ(spawned("/bin/cat >/dev/null 3<<< x <&3"), 1u);
+	EXPECT_EQ(lowest_free_fd(), before);
+	EXPECT_EQ(spawned("/bin/cat >/dev/null <<EOF\n${y=1}\nEOF\n"), 0u);
+	EXPECT_EQ(spawned("/bin/cat >/dev/null <<< $(/usr/bin/true)"), 0u);
+	EXPECT_EQ(spawned("/bin/cat >/dev/null <<< ${z=1}"), 0u);
+	std::string_view v;
+	EXPECT_FALSE(state.lookup("y", v));
+	EXPECT_FALSE(state.lookup("z", v));
+	// Under multios, a second input for one fd needs a writer.
+	EXPECT_EQ(spawned("/bin/cat >/dev/null </dev/null <<< x"), 0u);
+	EXPECT_EQ(spawned("/bin/cat >/dev/null <<EOF <<< x\nh\nEOF\n"), 0u);
 }
 
 TEST_F(ExecutorSpawnLane, AnExpandingOperandForksAndKeepsItsEffectsThere) {
@@ -320,6 +337,21 @@ TEST_F(ExecutorSpawnEquivalence, FallbackShapesStillAgree) {
 	              "/bin/cat <<EOF\nhere\nEOF\n")
 	              .out,
 	          "[]\nscript.sh:2:9: f: File exists\nscript.sh:2:25: f: File exists\n2\nhere\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, HereStrings) {
+	// #352: the lesh preset, so a second input joins the first (multios).
+	EXPECT_EQ(run("/bin/cat <<< hi; /bin/cat <<< \"a  b\"; x='p  *'; /bin/cat <<< $x\n"
+	              "/bin/cat 3<<< three <&3; /bin/cat <<< ''; echo $?\n"
+	              "/bin/cat <<< $(echo sub); /bin/cat <<< ${u:-dflt}\n"
+	              "echo A >a; /bin/cat <a <<< x; /bin/cat <<< y | /bin/cat\n"
+	              "x=$(/bin/cat <<< cap); echo \"[$x]\"\n"
+	              "big=$(printf '%0100000d' 0); /bin/cat <<< \"$big\" | /usr/bin/wc -c\n"
+	              "/bin/cat <<EOF | /usr/bin/wc -c\n$big\nEOF\n"
+	              "/bin/cat <<EOF\nhd $u\nEOF\n")
+	              .out,
+	          "hi\na  b\np  *\nthree\n\n0\nsub\ndflt\nA\nx\ny\n[cap]\n"
+	          "  100001\n  100001\nhd \n");
 }
 
 TEST_F(ExecutorSpawnEquivalence, PrefixAssignments) {
@@ -692,6 +724,17 @@ TEST_F(ExecutorSpawnLane, ACaptureThatFailsBeforeRunningReportsTheSubshellsStatu
 	EXPECT_EQ(lowest_free_fd(), before);
 }
 
+// #352: a body that reads a here-document or a here-string spawns onto the
+// capture pipe like any other redirected command.
+TEST_F(ExecutorSpawnLane, ACaptureWithAHereDocumentOrAHereStringSpawns) {
+	EXPECT_EQ(spawned("x=$(/bin/cat <<EOF\nh\nEOF\n)"), 1u);
+	EXPECT_EQ(value_of("x"), "h");
+	EXPECT_EQ(spawned("x=$(/bin/cat <<< \"$HOME\")"), 1u);
+	EXPECT_EQ(value_of("x"), value_of("HOME"));
+	EXPECT_EQ(spawned("x=$(/bin/cat <<< $(echo y))"), 0u);
+	EXPECT_EQ(value_of("x"), "y");
+}
+
 TEST_F(ExecutorSpawnLane, ACaptureTheSubshellCouldBeToldApartFromForks) {
 	// Two commands, a pipeline, a negation, a compound command, an async list.
 	EXPECT_EQ(spawned("x=$(/usr/bin/true; /usr/bin/true)"), 0u);
@@ -708,10 +751,9 @@ TEST_F(ExecutorSpawnLane, ACaptureTheSubshellCouldBeToldApartFromForks) {
 	EXPECT_EQ(spawned("x=$(/bin/echo $((1+1)))"), 0u);
 	EXPECT_EQ(spawned("x=$(/bin/echo $LINENO)"), 0u);
 	EXPECT_EQ(spawned("set -u; x=$(/bin/echo $HOME); set +u"), 0u);
-	// A function, a here-document, `set -x`, an unsuitable redirection, a
+	// A function, `set -x`, an unsuitable redirection, a
 	// readonly prefix, and a body that names no command.
 	EXPECT_EQ(spawned("f() { /usr/bin/true; }; x=$(f)"), 0u);
-	EXPECT_EQ(spawned("x=$(/bin/cat <<EOF\nh\nEOF\n)"), 0u);
 	EXPECT_EQ(spawned("set -x; x=$(/usr/bin/true) 2>/dev/null; set +x"), 0u);
 	EXPECT_EQ(spawned("x=$(/usr/bin/true >&1)"), 0u);
 	EXPECT_EQ(spawned("readonly r=1; x=$(r=2 /usr/bin/true 2>/dev/null)"), 0u);
