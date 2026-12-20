@@ -46,6 +46,8 @@ struct geometry {
 	std::uint16_t content_rows = 1;
 	std::uint16_t cursor_row = 0;
 	std::uint16_t cursor_column = 0;
+	// The row the buffer starts on: where a right prompt goes (#370).
+	std::uint16_t input_row = 0;
 };
 
 // The one traversal, run twice.
@@ -92,6 +94,9 @@ public:
 		// exactly "the walk left row 0's column arithmetic".
 		LESH_ASSERT(_row != 0 || _column >= _in.columns
 		            || _column == grapheme::display_width(_in.prompt, _in.width));
+		// A prompt that filled its last row leaves the buffer to start below it.
+		const std::uint16_t input_row =
+			_column >= _in.columns && _row < last_row ? static_cast<std::uint16_t>(_row + 1) : _row;
 
 		// The one place this file reads a byte offset out of a `position`
 		// (text.h: every such call is a site #88 must revisit). It is a
@@ -110,6 +115,7 @@ public:
 		answer.content_rows = static_cast<std::uint16_t>(_max_row + 1);
 		answer.cursor_row = _cursor_row;
 		answer.cursor_column = _cursor_column;
+		answer.input_row = input_row;
 		return answer;
 	}
 
@@ -569,6 +575,37 @@ overlay_placement place_overlay(const layout_input& in, const overlay_shape& box
 // Which content row the top of the screen shows (layout.h, decision 4):
 // centred on the cursor, clamped to the content's two ends, and derived rather
 // than remembered.
+// The right prompt's bytes from `column` on `row`: its escapes move the pen,
+// starting from the prompt's, exactly as the left prompt's do in the walk.
+void paint_right_prompt(surface& screen, cluster_pool& pool, const layout_input& in,
+                        std::uint16_t row, std::uint16_t column) {
+	const std::string_view text = in.right_prompt;
+	style pen = in.prompt_pen;
+	std::size_t from = 0;
+	const auto flush = [&](std::size_t to) {
+		if (to <= from)
+			return;
+		const std::string_view run = text.substr(from, to - from);
+		screen.write(pool, row, column, run, pen, in.width);
+		column = static_cast<std::uint16_t>(column + grapheme::display_width(run, in.width));
+	};
+	std::size_t i = 0;
+	while (i < text.size()) {
+		if (static_cast<unsigned char>(text[i]) == 0x1B) {
+			const std::size_t length = grapheme::measure_detail::escape_length(text, i);
+			if (length != 0) {
+				flush(i);
+				pen = apply_sgr(text.substr(i, length), pen);
+				i += length;
+				from = i;
+				continue;
+			}
+		}
+		++i;
+	}
+	flush(text.size());
+}
+
 std::uint16_t first_visible_row(const geometry& content, std::uint16_t rows) {
 	if (content.content_rows <= rows)
 		return 0;
@@ -677,8 +714,16 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 
 	surface& screen = made.screen;
 	const std::uint16_t top = made.first_visible_row;
+	// The first free column on the buffer's first row, for the right prompt.
+	std::uint16_t input_row_used = 0;
+	const bool want_right = !in.right_prompt.empty();
 	walker{in, [&](std::uint16_t row, std::uint16_t column, std::string_view text,
 	               const style& pen) {
+		       if (want_right && row == content.input_row) {
+			       const int end = column + grapheme::display_width(text, in.width);
+			       input_row_used = static_cast<std::uint16_t>(
+				       std::max<int>(input_row_used, std::min<int>(end, in.columns)));
+		       }
 		       if (row < top)
 			       return;
 		       const std::uint16_t on_screen = static_cast<std::uint16_t>(row - top);
@@ -698,6 +743,21 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 			       return;
 		       screen.set_row_starts_hard_line(on_screen, hard);
 	       }}.run();
+
+	// THE RIGHT PROMPT (#370), zsh's placement: its last column one short of the
+	// right edge (ZLE_RPROMPT_INDENT's 1), on the row the buffer starts on, and
+	// only with a blank column between it and whatever that row already holds.
+	// A buffer, a wrap or a suggestion that reaches it hides it - it is never
+	// drawn over and never pushes anything. Cells are written after the walk and
+	// before the cursor is placed, so it cannot move the cursor.
+	if (want_right && content.input_row >= top && content.input_row - top < shown
+	    && in.right_prompt.find('\n') == std::string_view::npos) {
+		const int width = grapheme::display_width(in.right_prompt, in.width);
+		const int start = static_cast<int>(in.columns) - 1 - width;
+		if (width > 0 && start > static_cast<int>(input_row_used))
+			paint_right_prompt(screen, pool, in, static_cast<std::uint16_t>(content.input_row - top),
+			                   static_cast<std::uint16_t>(start));
+	}
 
 	// The pager's cells, copied in under the edit line. Cell for cell rather
 	// than through `write`, because the pager already decided what every one of

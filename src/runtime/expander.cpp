@@ -4303,11 +4303,18 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 			}
 		});
 	}
-	// 13: escapes, then prompt sequences (only `%%` is built).
+	// 13: escapes, then prompt sequences (#370): `(%)` the escapes, `(%%)` a
+	// prompt's whole expansion. A source with no shell behind it has only `%%`.
 	if (f.escapes)
 		rewrite([&](std::string_view w, tl::arena_array<char>& b) { process_escapes(w, f.escape_options, b); });
 	if (f.percent != 0) {
 		rewrite([&](std::string_view w, tl::arena_array<char>& b) {
+			tl::string expanded;
+			if (_params.expand_prompt(w, f.percent >= 2, expanded)) {
+				for (const char c : expanded.view())
+					b.push(c);
+				return;
+			}
 			for (size_t i = 0; i < w.size(); ++i) {
 				if (w[i] == '%' && i + 1 < w.size() && w[i + 1] == '%')
 					++i;

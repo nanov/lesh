@@ -325,6 +325,8 @@ add_library(lesh_runtime STATIC
 	src/runtime/history_store.cpp
 	src/runtime/history_store.h
 	src/runtime/pattern.cpp
+	src/runtime/prompt_escapes.cpp
+	src/runtime/prompt_escapes.h
 	src/runtime/pattern.h
 	src/runtime/regex_cache.h
 	src/runtime/expander.h
@@ -836,6 +838,7 @@ add_executable(lesh_tests
 	tests/unit/leshnici_git_cache_tests.cpp
 	tests/unit/leshtl_tests.cpp
 	tests/unit/ui_prompt_tests.cpp
+	tests/unit/ui_prompt_zsh_tests.cpp
 	tests/unit/leshper_style_grammar_tests.cpp
 	tests/unit/ui_style_grammar_tests.cpp
 	tests/unit/leshper_proposal_tests.cpp

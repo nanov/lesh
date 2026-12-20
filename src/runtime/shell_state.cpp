@@ -2,6 +2,7 @@
 #include "runtime/builtins.h"
 
 #include "runtime/diagnostic.h"
+#include "runtime/prompt_escapes.h"
 #include "substrate/numeric.h"
 #include "leshtl/decimal.h"
 #include "leshtl/nul_terminated.h"
@@ -1869,6 +1870,12 @@ size_t shell_state::array_length(std::string_view name) const {
 	const auto it = _vars.find(name);
 	return it == nullptr || it->array_slot == 0 ? 0
 	                                                        : storage_of(*it).ends.size();
+}
+
+bool shell_state::expand_prompt(std::string_view text, bool full, lesh::tl::string& out) const {
+	runtime::expand_prompt(*this, text, full ? prompt_expansion::full : prompt_expansion::escapes,
+	                       out);
+	return true;
 }
 
 bool shell_state::lookup_value(std::string_view name, parameter_value& out) const {

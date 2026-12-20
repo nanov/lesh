@@ -446,6 +446,9 @@ private:
 	// `_functions` Array names, in order, with `args`. `$?` is left as it was.
 	bool run_hook(shell_state::hook_function which,
 	              std::span<const std::string_view> args) override;
+	// PROMPT_SUBST and %j (#370), for `runtime/prompt_escapes.cpp`.
+	bool substitute_prompt(std::string_view text, lesh::tl::string& out) override;
+	[[nodiscard]] std::size_t live_jobs() const override;
 	// One hook function by name, through `eval`'s door with every word quoted.
 	void call_hook_function(std::string_view name, std::span<const std::string_view> args);
 	// `zshexit`, on the main shell's way out after the EXIT trap (#368).

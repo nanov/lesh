@@ -655,6 +655,12 @@ render's memo) and must not wait: `lesh.run` and `lesh.cmd` raise inside it.
 Returning `nil` or `""` hides it, as an empty module in a group hides the group.
 Use a job and a variable for slow data.
 
+A prompt set here outranks zsh's `PROMPT`/`PS1` and `PROMPT2`/`PS2` from an rc
+file. With no `lesh.prompt.set` and no `prompt` template, a `PROMPT` or a
+changed `PS1` is rendered with zsh's `%` escapes instead of this engine's
+default. `RPROMPT` is drawn on the right in both cases, because this engine has
+no right prompt yet. ADR-0021 has the rule.
+
 ## Async: `lesh.timer`, `lesh.job`, `lesh.sleep`, `lesh.async`
 
 A **task** is a Lua coroutine the loop drives: a Lua key binding, a timer

@@ -404,6 +404,12 @@ struct loop_options {
 	// caller does, which is the same seam.
 	tl::small_string prompt = "$ ";
 	tl::small_string continuation;
+	// zsh's RPROMPT (#370): drawn at the right edge of the line the input
+	// starts on while the input leaves room for it. Empty is none. With
+	// `transient_right_prompt` (TRANSIENT_RPROMPT) an accepted line's frame is
+	// redrawn without it.
+	tl::small_string right_prompt;
+	bool transient_right_prompt = false;
 
 	std::chrono::milliseconds escape_timeout = leshper::default_escape_timeout;
 	leshper::terminal_capabilities capabilities = leshper::terminal_capabilities::floor();
@@ -952,6 +958,8 @@ public:
 	// it would go into the scrollback above the command's output, and the
 	// output's first row would land on the box's top rule.
 	void retire_overlay();
+	// The same for the right prompt, under TRANSIENT_RPROMPT (#370).
+	void retire_right_prompt();
 	// Forgets `previous`, so the next render repaints everything.
 	void invalidate() noexcept { _have_previous = false; }
 
@@ -1339,6 +1347,8 @@ private:
 	leshper::layout _next;
 	leshper::layout _reflowed;
 	bool _have_previous = false;
+	// True for the one repaint `retire_right_prompt` makes.
+	bool _right_prompt_retired = false;
 
 	// THE PREVIOUS FRAME'S INPUT, kept beside the previous frame itself (#185).
 	//

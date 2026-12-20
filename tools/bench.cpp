@@ -30,6 +30,7 @@
 #include "lua/runtime.h"
 #include "runtime/executor.h"
 #include "runtime/expander.h"
+#include "runtime/prompt_escapes.h"
 #include "runtime/shell_state.h"
 #include "substrate/grapheme.h"
 #include "syntax/lexer.h"
@@ -360,6 +361,37 @@ void bench_prompt(bool jit) {
 			if (std::string_view{p.name} == "README prompt, typed" && out != previous)
 				std::printf("  (the typed render differs from the template's)\n");
 			previous = out;
+		}
+
+		// ZSH'S PROMPT (#370): the same directory through runtime/prompt_escapes.h,
+		// on facts handed over (`render_prompt`) and gathered from the shell the
+		// way the session does (`expand_prompt`). Into a kept string, as the
+		// session's scratch is.
+		{
+			(void)state.set("PWD", "/home/u/src");
+			(void)state.set("HOME", "/home/u");
+			runtime::prompt_facts zfacts;
+			zfacts.pwd = "/home/u/src";
+			zfacts.home = "/home/u";
+			zfacts.euid = 501;
+			lesh::tl::string zout;
+			const struct { const char* name; const char* text; bool from_shell; } zsh_prompts[] = {
+				{"zsh '%~ %# ', facts", "%~ %# ", false},
+				{"zsh '%~ %# ', from the shell", "%~ %# ", true},
+				{"zsh #370's PROMPT, from the shell", "%F{cyan}%~%f %(?.%#.%F{red}%#%f) ", true},
+			};
+			for (const auto& p : zsh_prompts) {
+				double best = 1e18;
+				for (int round = 0; round < 7; ++round)
+					best = std::min(best, time_ns(200000, [&] {
+						zout.clear();
+						if (p.from_shell)
+							runtime::expand_prompt(state, p.text, runtime::prompt_expansion::full, zout);
+						else
+							runtime::render_prompt(p.text, zfacts, runtime::prompt_flags{}, zout);
+					}));
+				std::printf("  %-40s %12.1f ns\n", p.name, best);
+			}
 		}
 
 		// SETTING IT (#284): the same two forms set 1,000 times in one chunk,

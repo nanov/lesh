@@ -1741,6 +1741,33 @@ int tree_walking_executor::finish(int status) {
 // twice, and a function's status changes nothing: each one sees the `$?` the
 // hook began with, and so does what runs after the hook.
 // A scalar under the Array's name is not an Array, and zsh reads none.
+bool tree_walking_executor::substitute_prompt(std::string_view text, lesh::tl::string& out) {
+	// A here-document body's rules, which are zsh's for a prompt (parsestr):
+	// `$`, a backquote and a backslash are special, quotes are bytes. No
+	// splitting and no globbing. The `$( )` it runs must not move `$?`, or
+	// `%?` after it would report the substitution rather than the command.
+	const int status = _state.last_status();
+	expander ex = make_expander(false);
+	const std::string_view result = ex.expand_value(text, value_context::here_document_body);
+	const bool ok = !ex.fatal_error();
+	if (ok)
+		out.assign(result);
+	_state.set_last_status(status);
+	return ok;
+}
+
+std::size_t tree_walking_executor::live_jobs() const {
+	// WNOWAIT, so asking reaps nothing: `wait` still gets the status.
+	std::size_t live = 0;
+	for (const pid_t pid : _background) {
+		siginfo_t info{};
+		if (::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0
+		    && info.si_pid == 0)
+			++live;
+	}
+	return live;
+}
+
 bool tree_walking_executor::run_hook(shell_state::hook_function which,
                                      std::span<const std::string_view> args) {
 	const std::string_view name = shell_state::hook_name(which);

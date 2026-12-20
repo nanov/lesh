@@ -84,6 +84,16 @@ public:
 		out.is_array = false;
 		return lookup(name, out.scalar);
 	}
+	// zsh's prompt expansion, for the `(%)` flag (#370): `full` is `(%%)`,
+	// which honours PROMPT_SUBST, PROMPT_PERCENT and PROMPT_BANG. False when
+	// this source has no shell behind it, and `%%` is then all the flag reads.
+	[[nodiscard]] virtual bool expand_prompt(std::string_view text, bool full,
+	                                         lesh::tl::string& out) const {
+		(void)text;
+		(void)full;
+		(void)out;
+		return false;
+	}
 	[[nodiscard]] virtual std::string_view home_directory() const = 0;
 	// A NAMED user's home directory, for `~user`. False when there is no such user,
 	// which POSIX leaves unspecified and dash answers by leaving the word alone -

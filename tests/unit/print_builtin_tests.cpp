@@ -124,7 +124,7 @@ TEST_F(PrintTest, DashUWritesToTheDescriptorItNames) {
 
 TEST_F(PrintTest, RefusedOptionsPrintNothingAndFailWithTwo) {
 	int status = -1;
-	for (const char* letter : {"P", "z", "s", "f", "a", "c", "C", "o", "O", "i", "m", "R",
+	for (const char* letter : {"z", "s", "f", "a", "c", "C", "o", "O", "i", "m", "R",
 	                           "b", "D", "v", "x", "X", "S", "p"}) {
 		EXPECT_EQ(capture(std::string("print -l") + letter + " a", &status), "") << letter;
 		EXPECT_EQ(status, 2) << letter;
@@ -135,4 +135,12 @@ TEST_F(PrintTest, RefusedOptionsPrintNothingAndFailWithTwo) {
 	EXPECT_EQ(status, 2);
 	EXPECT_EQ(capture("print -Q; echo after"), "after\n")
 		<< "print is a regular builtin: its failure does not exit the shell";
+}
+
+TEST_F(PrintTest, DashPExpandsPromptSequencesAfterTheEscapes) {
+	// #370: runtime/prompt_escapes.h's renderer, on what the escapes left.
+	EXPECT_EQ(capture("print -P '100%%' 'a%(?.ok.no)'"), "100% aok\n");
+	EXPECT_EQ(capture("print -P '\\x25%%'"), "%\n");
+	EXPECT_EQ(capture("print -rP '\\x41%%'"), "\\x41%\n");
+	EXPECT_EQ(capture("print -lP a%% b%%"), "a%\nb%\n");
 }
