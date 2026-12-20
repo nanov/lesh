@@ -5314,6 +5314,28 @@ uint32_t keyed_element(std::string_view text) noexcept {
 	return close > 1 && close < text.size() && text[close] == '=' ? close : 0;
 }
 
+// The same with zsh's `[key]+=value` too, which appends to the element: one
+// past the `]`, or 0.
+uint32_t keyed_or_appending(std::string_view text) noexcept {
+	if (text.size() < 3 || text[0] != '[')
+		return 0;
+	const uint32_t close = syntax::subscript_end(text, 0, false);
+	if (close <= 1 || close >= text.size())
+		return 0;
+	if (text[close] == '=')
+		return close;
+	return text[close] == '+' && close + 1 < text.size() && text[close + 1] == '=' ? close : 0;
+}
+
+// Whether a list has an element of either shape. Asked only of a list the
+// parser marked extended_bracket.
+bool has_keyed_element(const syntax::tree& t, const syntax::node& list) noexcept {
+	for (uint32_t i = 0; i < list.children_count; ++i)
+		if (keyed_or_appending(t.text_of(t[t.child_of(list, i)])) != 0)
+			return true;
+	return false;
+}
+
 } // namespace
 
 bool tree_walking_executor::expand_hash_list(const tree& t, const node& list, expander& ex,
@@ -5344,6 +5366,157 @@ int tree_walking_executor::expand_keyed_list(const tree& t, const node& list, ex
 		pairs.push(ex.expand_value(text.substr(close + 1), value_context::assignment));
 	}
 	return 1;
+}
+
+// zsh 5.9's keyed elements in a list (bash has them too). On an Array, a
+// `[i]=v` element sets element i - arithmetic, 0-based under ksharrays - and
+// a plain word the element after the last one set, so `(a [3]=c d)` is
+// `(a '' c d)`; `[i]+=v` appends to the element's text. `name+=(...)` starts
+// from the Array as it is, the words after its end. Only the plain words are
+// split and globbed, and a value is an assignment's. On a hash every element
+// must be keyed, and `[k]+=v` appends to the key's value.
+bool tree_walking_executor::apply_keyed_list(const tree& t, const node& list,
+                                             std::string_view name, bool append, expander& ex,
+                                             tl::arena_blocks& blocks,
+                                             tl::arena_array<std::string_view>& elements) {
+	if (_state.is_hash(name)) {
+		bool appending = false;
+		for (uint32_t i = 0; i < list.children_count; ++i) {
+			const std::string_view text = t.text_of(t[t.child_of(list, i)]);
+			const uint32_t close = keyed_or_appending(text);
+			if (close == 0) {
+				if (_state.opts().on(zsh_opt::opt::zshdiagnostics)) {
+					report_zsh({}, "bad [key]=value syntax for associative array");
+					_expansion_error = true;
+					no_match_failed();
+					return true;
+				}
+				report("bad [key]=value syntax for associative array");
+				return false;
+			}
+			appending = appending || text[close] == '+';
+		}
+		if (!appending) {
+			if (!expand_hash_list(t, list, ex, elements))
+				return false;
+			if (expansion_failed(ex))
+				return true;
+			const std::span<const std::string_view> pairs{elements.data(), elements.size()};
+			if (!(append ? _state.append_array(name, pairs) : _state.set_array(name, pairs))) {
+				shell_state::report_readonly({}, name);
+				return false;
+			}
+			return true;
+		}
+		tl::arena_array<std::string_view> pairs{_pool, 8};
+		for (uint32_t i = 0; i < list.children_count; ++i) {
+			const std::string_view text = t.text_of(t[t.child_of(list, i)]);
+			const uint32_t close = keyed_or_appending(text);
+			const bool plus = text[close] == '+';
+			pairs.push(ex.expand_value(text.substr(1, close - 2), value_context::redirection_operand));
+			pairs.push(ex.expand_value(text.substr(close + (plus ? 2 : 1)), value_context::assignment));
+		}
+		if (expansion_failed(ex))
+			return true;
+		if (!append && !_state.set_array(name, {})) {
+			shell_state::report_readonly({}, name);
+			return false;
+		}
+		for (uint32_t i = 0; i < list.children_count; ++i) {
+			const std::string_view text = t.text_of(t[t.child_of(list, i)]);
+			const bool plus = text[keyed_or_appending(text)] == '+';
+			if (!_state.set_key(name, pairs[2 * i], pairs[2 * i + 1], plus)) {
+				shell_state::report_readonly({}, name);
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// The Array as it stands, copied: the write below replaces what views of
+	// it would point at.
+	const auto own = [&](std::string_view v) {
+		if (v.empty())
+			return v;
+		char* const at = blocks.take(v.size(), 1);
+		std::memcpy(at, v.data(), v.size());
+		return std::string_view{at, v.size()};
+	};
+	if (append) {
+		parameter_value v;
+		if (_state.lookup_value(name, v)) {
+			if (v.is_array) {
+				for (uint32_t i = 0; i < v.elements.count; ++i)
+					elements.push(own(v.elements[i]));
+			} else {
+				elements.push(own(v.scalar));
+			}
+		}
+	}
+	const bool ksh = _state.opts().on(zsh_opt::opt::ksharrays);
+	size_t next = elements.size();
+	const auto put = [&](size_t at, std::string_view value) {
+		while (elements.size() <= at)
+			elements.push(std::string_view{});
+		elements[at] = value;
+	};
+	tl::arena_array<std::string_view> words{_pool, 4};
+	for (uint32_t i = 0; i < list.children_count; ++i) {
+		const node_index child = t.child_of(list, i);
+		const std::string_view text = t.text_of(t[child]);
+		const uint32_t close = keyed_or_appending(text);
+		if (close == 0) {
+			words.truncate(0);
+			(void)ex.expand_word(t, child, words);
+			for (const std::string_view w : words)
+				put(next++, w);
+			continue;
+		}
+		int64_t first = 0;
+		int64_t last = 0;
+		bool range = false;
+		if (ex.evaluate_subscript(text.substr(1, close - 2), first, last, range) !=
+		    expansion_status::ok) {
+			(void)expansion_failed(ex);
+			return true;
+		}
+		const int64_t written = first;
+		first = zsh_opt::subscript_index(first, ksh);
+		if (first <= 0 || range) {
+			if (!_state.opts().on(zsh_opt::opt::zshdiagnostics)) {
+				report("bad subscript for direct array assignment: %lld",
+				       static_cast<long long>(written));
+				return false;
+			}
+			report_zsh({}, "bad subscript for direct array assignment: %lld",
+			           static_cast<long long>(written));
+			_expansion_error = true;
+			no_match_failed();
+			return true;
+		}
+		const bool plus = text[close] == '+';
+		std::string_view value =
+			ex.expand_value(text.substr(close + (plus ? 2 : 1)), value_context::assignment);
+		const auto at = static_cast<size_t>(first - 1);
+		if (plus && at < elements.size() && !elements[at].empty()) {
+			const std::string_view old = elements[at];
+			char* const joined = blocks.take(old.size() + value.size(), 1);
+			std::memcpy(joined, old.data(), old.size());
+			if (!value.empty())
+				std::memcpy(joined + old.size(), value.data(), value.size());
+			value = {joined, old.size() + value.size()};
+		}
+		put(at, value);
+		next = at + 1;
+	}
+	check_csh_null_glob(ex);
+	if (expansion_failed(ex))
+		return true;
+	if (!_state.set_array(name, std::span<const std::string_view>{elements.data(), elements.size()})) {
+		shell_state::report_readonly({}, name);
+		return false;
+	}
+	return true;
 }
 
 // An array operand of `typeset` and its kin (#285), expanded as the same
@@ -5427,23 +5600,32 @@ bool tree_walking_executor::apply_extended_assignment(const tree& t, node_index 
 		// Every word of the list expanded as a command's argument is - split,
 		// globbed, quote-removed - into ONE run of fields, then copied in whole.
 		tl::arena_array<std::string_view> elements{_pool, 8};
-		// A hash's `([k]=v ...)` (#365) is pairs, each half one value; out of
-		// line, so the indexed path is the size it was.
-		if (_state.is_hash(name)) [[unlikely]] {
-			if (!expand_hash_list(t, self, ex, elements))
+		// zsh's keyed elements, `([k]=v w [k]+=v ...)`, out of line: the parser
+		// marked a list with a word that opens with `[`.
+		if ((self.aux & syntax::extended_bracket) != 0 && has_keyed_element(t, self)) [[unlikely]] {
+			if (!apply_keyed_list(t, self, name, append, ex, blocks, elements))
 				return false;
+			if (_expansion_error)
+				return true;
 		} else {
-			for (uint32_t i = 0; i < self.children_count; ++i)
-				(void)ex.expand_word(t, t.child_of(self, i), elements);
-		}
-		check_csh_null_glob(ex);
-		// Checked BEFORE anything lands, as a scalar assignment's is.
-		if (expansion_failed(ex))
-			return true;
-		const std::span<const std::string_view> list{elements.data(), elements.size()};
-		if (!(append ? _state.append_array(name, list) : _state.set_array(name, list))) {
-			shell_state::report_readonly({}, name);
-			return false;
+			// A hash's `([k]=v ...)` (#365) is pairs, each half one value; out of
+			// line, so the indexed path is the size it was.
+			if (_state.is_hash(name)) [[unlikely]] {
+				if (!expand_hash_list(t, self, ex, elements))
+					return false;
+			} else {
+				for (uint32_t i = 0; i < self.children_count; ++i)
+					(void)ex.expand_word(t, t.child_of(self, i), elements);
+			}
+			check_csh_null_glob(ex);
+			// Checked BEFORE anything lands, as a scalar assignment's is.
+			if (expansion_failed(ex))
+				return true;
+			const std::span<const std::string_view> list{elements.data(), elements.size()};
+			if (!(append ? _state.append_array(name, list) : _state.set_array(name, list))) {
+				shell_state::report_readonly({}, name);
+				return false;
+			}
 		}
 		if (_state.opts().trace) {
 			// `f=( a b )`, zsh's spelling of the trace.

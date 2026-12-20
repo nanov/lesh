@@ -818,6 +818,14 @@ private:
 	// when some did and some did not.
 	[[nodiscard]] int expand_keyed_list(const syntax::tree& t, const syntax::node& list,
 	                                    expander& ex, tl::arena_array<std::string_view>& pairs);
+	// `name=(... [k]=v [k]+=v ...)`, a list with an element of that shape in
+	// it, on an Array or a hash; `elements` gets what an Array landed as, for
+	// the trace. False when refused, reported.
+	[[gnu::noinline, gnu::cold]] bool apply_keyed_list(const syntax::tree& t,
+	                                                   const syntax::node& list,
+	                                                   std::string_view name, bool append,
+	                                                   expander& ex, tl::arena_blocks& blocks,
+	                                                   tl::arena_array<std::string_view>& elements);
 	// Expands the values of an assignment prefix, leaving the names alone, so the
 	// child of a fork is handed text it only has to split and set.
 	//
