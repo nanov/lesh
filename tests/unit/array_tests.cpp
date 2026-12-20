@@ -574,7 +574,28 @@ TEST_F(ExpanderArray, AWholeArrayPatternOperatorAppliesToEachElement) {
 	                   "_"}));
 	EXPECT_EQ(expand("echo \"${f#a}\" \"${f[@]#a}\"", true),
 	          (strings{"echo", "bc axy b", "bc", "xy", "b"}));
+	EXPECT_FALSE(fatal);
 	EXPECT_EQ(expand("echo ${f[1]#a}", false), (strings{"echo", "bc"}));
+}
+
+TEST_F(ExpanderArray, ModifiersApplyToEachElement) {
+	// zsh's (#372): each element, and joined first inside double quotes.
+	set("f", {"a/b", "c/d", "e"});
+	EXPECT_EQ(expand("echo ${f:t} ${f:h}", true), (strings{"echo", "b", "d", "e", "a", "c", "."}));
+	EXPECT_EQ(expand("echo \"${f:t}\" \"${f[@]:u}\"", true),
+	          (strings{"echo", "d e", "A/B", "C/D", "E"}));
+	EXPECT_EQ(expand("echo $f:t ${f[2]:h} ${f:e}x", true), (strings{"echo", "b", "d", "e", "c", "x"}));
+}
+
+TEST_F(ExpanderArray, ANestedArrayKeepsItsElements) {
+	// zsh's (#372): unquoted, the inner Array is an Array, even of one element;
+	// inside double quotes it is joined unless `[@]` keeps it apart.
+	set("f", {"ab", "cd", "ef"});
+	EXPECT_EQ(expand("echo ${#${f}} ${${f}[2]} ${${f}#?}", true),
+	          (strings{"echo", "3", "cd", "b", "d", "f"}));
+	EXPECT_EQ(expand("echo \"${${f}[2,4]}\" \"${#${f[@]}}\"", true), (strings{"echo", "b c", "3"}));
+	set("g", {"abc"});
+	EXPECT_EQ(expand("echo ${#${g}} ${${g}[2]}x", true), (strings{"echo", "1", "x"}));
 }
 
 // Slices (#348): the offset counts from 0 with or without ksharrays, a negative

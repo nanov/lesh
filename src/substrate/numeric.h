@@ -122,6 +122,7 @@ enum class numeric_site : uint8_t {
 	descriptor_listing,           // `/dev/fd/7`                 script_host.cpp
 	print_descriptor,             // `print -u 2`            builtin_print.cpp
 	hook_period,                  // `PERIOD=60`                     session.cpp
+	modifier_count,               // `${x:h2}`             expander_modifiers.cpp
 	count_,                       // must stay last
 };
 
@@ -271,6 +272,10 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// zsh's $PERIOD (#368), in seconds. Anything that is not a plain count -
 	// a sign, a blank, past the representation - runs no `periodic` at all.
 	{numeric_site::hook_period,                0,              INT64_MAX,      false, numeric_blanks::none},
+	// zsh's `${x:h2}` and `${x:t3}` (#372): how many path components to keep.
+	// Past the representation is more than any path has, so the clamp is the
+	// answer - the whole path.
+	{numeric_site::modifier_count,             0,              INT64_MAX,      false, numeric_blanks::none},
 };
 
 // The registry guard, in #35's shape. The first catches a site added to the enum

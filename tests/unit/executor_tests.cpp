@@ -2536,7 +2536,7 @@ TEST_F(ExecutorTest, SubstringSlicesTheScriptsArguments) {
 }
 
 TEST_F(ExecutorTest, ASubstringThatCannotBeTakenIsFatal) {
-	EXPECT_EQ(run("x=abc; echo ${x:1:-9}; exit 42"), 2);
+	EXPECT_EQ(run("x=abc; echo ${x:1:-9}; exit 42"), 1) << "zsh's error, zsh's status (#372)";
 	EXPECT_EQ(run("x=abc; echo ${x^^}; exit 42"), 2) << "an unsupported modifier";
 	EXPECT_EQ(run("x=abc; echo ${x:}; exit 42"), 2);
 	EXPECT_EQ(run("set -u; echo ${unset:1}; exit 42"), 2);

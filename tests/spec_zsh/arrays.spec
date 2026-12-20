@@ -217,8 +217,8 @@ f=(a); echo $f[1x]
 echo not reached
 === expect [status: 2] [stderr]
 
---- a whole-array pattern operator trims each element
-f=(abc abd); echo ${f#a}
+--- a whole-array pattern operator applies to each element
+f=(abc abd); echo ${f#a} "${f#a}" "${f[@]#a}" ${f%d} ${f/b/X} "${f//b/X}"
 
 --- a parameter flag
 f=(a b); printf '<%s>' "${(@)f}" "${(j:,:)f}"; echo

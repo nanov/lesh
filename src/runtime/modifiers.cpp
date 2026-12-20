@@ -1,0 +1,357 @@
+#include "runtime/modifiers.h"
+
+#include "substrate/grapheme.h"
+#include "syntax/lexer.h"
+
+#include <climits>
+#include <cstdlib>
+#include <cstring>
+
+namespace lesh::runtime::modifier {
+
+namespace {
+
+void put(tl::arena_array<char>& out, std::string_view bytes) noexcept {
+	if (!bytes.empty())
+		std::memcpy(out.extend(bytes.size()), bytes.data(), bytes.size());
+}
+
+// The case pair of `cp` in the scripts change_case knows, or `cp` itself.
+char32_t upper_of(char32_t cp) noexcept {
+	if (cp >= U'a' && cp <= U'z')
+		return cp - 32;
+	if (cp >= 0xE0 && cp <= 0xFE && cp != 0xF7)
+		return cp - 32;
+	if (cp == 0xFF)
+		return 0x178;
+	if ((cp >= 0x100 && cp <= 0x137) || (cp >= 0x14A && cp <= 0x177))
+		return cp & ~char32_t{1};
+	if ((cp >= 0x139 && cp <= 0x148) || (cp >= 0x179 && cp <= 0x17E))
+		return (cp & 1) != 0 ? cp : cp - 1;
+	if (cp == 0x3C2)
+		return 0x3A3;
+	if (cp >= 0x3B1 && cp <= 0x3C9)
+		return cp - 32;
+	if (cp >= 0x430 && cp <= 0x44F)
+		return cp - 32;
+	if (cp >= 0x450 && cp <= 0x45F)
+		return cp - 80;
+	return cp;
+}
+
+char32_t lower_of(char32_t cp) noexcept {
+	if (cp >= U'A' && cp <= U'Z')
+		return cp + 32;
+	if (cp >= 0xC0 && cp <= 0xDE && cp != 0xD7)
+		return cp + 32;
+	if (cp == 0x178)
+		return 0xFF;
+	if ((cp >= 0x100 && cp <= 0x137) || (cp >= 0x14A && cp <= 0x177))
+		return cp | 1;
+	if ((cp >= 0x139 && cp <= 0x148) || (cp >= 0x179 && cp <= 0x17E))
+		return (cp & 1) != 0 ? cp + 1 : cp;
+	if (cp >= 0x391 && cp <= 0x3A9 && cp != 0x3A2)
+		return cp + 32;
+	if (cp >= 0x410 && cp <= 0x42F)
+		return cp + 32;
+	if (cp >= 0x400 && cp <= 0x40F)
+		return cp + 80;
+	return cp;
+}
+
+// The bytes zsh's `:q` escapes wherever they stand; `=` and `~` only lead.
+constexpr bool is_quoted_special(char c) noexcept {
+	switch (c) {
+		case ' ': case '"': case '#': case '$': case '&': case '\'': case '(': case ')':
+		case '*': case ';': case '<': case '>': case '?': case '[': case '\\': case ']':
+		case '^': case '`': case '{': case '|': case '}':
+			return true;
+		default:
+			return false;
+	}
+}
+
+void put_octal(tl::arena_array<char>& out, unsigned char byte) noexcept {
+	const char text[] = {'$', '\'', '\\', static_cast<char>('0' + (byte >> 6)),
+	                     static_cast<char>('0' + ((byte >> 3) & 7)),
+	                     static_cast<char>('0' + (byte & 7)), '\''};
+	put(out, {text, sizeof text});
+}
+
+} // namespace
+
+std::string_view head(std::string_view path, int64_t count) noexcept {
+	ptrdiff_t s = static_cast<ptrdiff_t>(path.size()) - 1;
+	while (s >= 0 && path[static_cast<size_t>(s)] == '/')
+		--s;
+	if (count <= 0) {
+		while (s >= 0 && path[static_cast<size_t>(s)] != '/')
+			--s;
+		if (s < 0)
+			return !path.empty() && path[0] == '/' ? std::string_view{"/"} : std::string_view{"."};
+		while (s > 0 && path[static_cast<size_t>(s) - 1] == '/')
+			--s;
+		if (s == 0) {
+			// Never the root slash; and a leading `//`, which some systems
+			// give a meaning, stays two.
+			s = 1;
+			if (path.size() > 1 && path[1] == '/' && (path.size() == 2 || path[2] != '/'))
+				s = 2;
+		}
+		return path.substr(0, static_cast<size_t>(s));
+	}
+	// The first `count` components, the leading slash one of them.
+	for (ptrdiff_t p = 0; p < s; ++p) {
+		if (path[static_cast<size_t>(p)] != '/')
+			continue;
+		if (--count <= 0)
+			return path.substr(0, static_cast<size_t>(p == 0 ? 1 : p));
+		while (static_cast<size_t>(p) + 1 < path.size() && path[static_cast<size_t>(p) + 1] == '/')
+			++p;
+	}
+	return path;
+}
+
+std::string_view tail(std::string_view path, int64_t count) noexcept {
+	size_t end = path.size();
+	while (end > 0 && path[end - 1] == '/')
+		--end;
+	ptrdiff_t i = static_cast<ptrdiff_t>(end) - 1;
+	while (i >= 0) {
+		if (path[static_cast<size_t>(i)] != '/') {
+			--i;
+			continue;
+		}
+		if (--count > 0) {
+			while (i > 0 && path[static_cast<size_t>(i) - 1] == '/')
+				--i;
+			--i;
+			continue;
+		}
+		return path.substr(static_cast<size_t>(i) + 1, end - static_cast<size_t>(i) - 1);
+	}
+	return path.substr(0, end);
+}
+
+std::string_view root(std::string_view path) noexcept {
+	for (size_t i = path.size(); i > 0 && path[i - 1] != '/'; --i)
+		if (path[i - 1] == '.')
+			return path.substr(0, i - 1);
+	return path;
+}
+
+std::string_view extension(std::string_view path) noexcept {
+	for (size_t i = path.size(); i > 0 && path[i - 1] != '/'; --i)
+		if (path[i - 1] == '.')
+			return path.substr(i);
+	return {};
+}
+
+void change_case(std::string_view text, bool upper, tl::arena_array<char>& out) noexcept {
+	for (size_t i = 0; i < text.size();) {
+		const auto byte = static_cast<unsigned char>(text[i]);
+		if (byte < 0x80) {
+			char c = text[i];
+			if (upper && c >= 'a' && c <= 'z')
+				c = static_cast<char>(c - 32);
+			else if (!upper && c >= 'A' && c <= 'Z')
+				c = static_cast<char>(c + 32);
+			out.push(c);
+			++i;
+			continue;
+		}
+		const grapheme::decoded d = grapheme::decode(text, i);
+		const char32_t mapped = d.valid ? (upper ? upper_of(d.cp) : lower_of(d.cp)) : d.cp;
+		// Every pair above is two bytes on both sides.
+		if (d.valid && mapped != d.cp && d.length == 2 && mapped >= 0x80 && mapped < 0x800) {
+			out.push(static_cast<char>(0xC0 | (mapped >> 6)));
+			out.push(static_cast<char>(0x80 | (mapped & 0x3F)));
+		} else {
+			put(out, text.substr(i, d.length));
+		}
+		i += d.length;
+	}
+}
+
+void quote(std::string_view text, tl::arena_array<char>& out) noexcept {
+	for (size_t i = 0; i < text.size();) {
+		const char c = text[i];
+		const auto byte = static_cast<unsigned char>(c);
+		if (byte >= 0x80) {
+			const grapheme::decoded d = grapheme::decode(text, i);
+			if (d.valid) {
+				put(out, text.substr(i, d.length));
+				i += d.length;
+			} else {
+				put_octal(out, byte);
+				++i;
+			}
+			continue;
+		}
+		++i;
+		if (byte < 0x20 || byte == 0x7F) {
+			const char* named = nullptr;
+			switch (c) {
+				case '\n': named = "$'\\n'"; break;
+				case '\t': named = "$'\\t'"; break;
+				case '\r': named = "$'\\r'"; break;
+				case '\a': named = "$'\\a'"; break;
+				case '\b': named = "$'\\b'"; break;
+				case '\f': named = "$'\\f'"; break;
+				case '\v': named = "$'\\v'"; break;
+				default: break;
+			}
+			if (named != nullptr)
+				put(out, named);
+			else
+				put_octal(out, byte);
+			continue;
+		}
+		if (is_quoted_special(c) || (i == 1 && (c == '=' || c == '~')))
+			out.push('\\');
+		out.push(c);
+	}
+}
+
+void unquote(std::string_view text, tl::arena_array<char>& out) noexcept {
+	const size_t n = text.size();
+	for (size_t i = 0; i < n;) {
+		const char c = text[i];
+		if (c == '\\') {
+			if (i + 1 < n)
+				out.push(text[i + 1]);
+			i += 2;
+		} else if ((c == '\'' || c == '"') && text.find(c, i + 1) == std::string_view::npos) {
+			// A quote nothing closes is a byte, as zsh keeps it.
+			out.push(c);
+			++i;
+		} else if (c == '\'') {
+			size_t j = i + 1;
+			while (j < n && text[j] != '\'')
+				out.push(text[j++]);
+			i = j + 1;
+		} else if (c == '"') {
+			size_t j = i + 1;
+			for (; j < n && text[j] != '"'; ++j) {
+				if (text[j] == '\\' && j + 1 < n && text[j + 1] != '\0' &&
+				    std::strchr("$`\"\\\n", text[j + 1]) != nullptr)
+					++j;
+				out.push(text[j]);
+			}
+			i = j + 1;
+		} else if (c == '$' && i + 1 < n && text[i + 1] == '\'') {
+			size_t j = i + 2;
+			while (j < n && text[j] != '\'')
+				j += text[j] == '\\' ? 2 : 1;
+			const std::string_view inner = text.substr(i + 2, (j < n ? j : n) - i - 2);
+			for (size_t k = 0; k < inner.size();) {
+				const syntax::ansi_c_step step = syntax::decode_ansi_c_escape(inner, k);
+				if (step.truncates)
+					break;
+				for (uint8_t b = 0; b < step.count; ++b)
+					out.push(static_cast<char>(step.bytes[b]));
+				k += step.consumed;
+			}
+			i = j + 1;
+		} else {
+			out.push(c);
+			++i;
+		}
+	}
+}
+
+void absolute(std::string_view path, std::string_view pwd, tl::arena_array<char>& out) noexcept {
+	const size_t start = out.size();
+	out.push('/');
+	// Each component of `pwd` (when `path` is relative) and then of `path`,
+	// with `.` dropped and `..` taking one back - never past the root.
+	const auto take = [&out, start](std::string_view text) {
+		size_t at = 0;
+		while (at < text.size()) {
+			while (at < text.size() && text[at] == '/')
+				++at;
+			size_t end = at;
+			while (end < text.size() && text[end] != '/')
+				++end;
+			const std::string_view part = text.substr(at, end - at);
+			at = end;
+			if (part.empty() || part == ".")
+				continue;
+			if (part == "..") {
+				size_t keep = out.size();
+				while (keep > start + 1 && out[keep - 1] != '/')
+					--keep;
+				if (keep > start + 1)
+					--keep;  // the slash before the component
+				out.truncate(keep);
+				continue;
+			}
+			if (out.size() > start + 1)
+				out.push('/');
+			put(out, part);
+		}
+	};
+	if (path.empty() || path[0] != '/')
+		take(pwd);
+	take(path);
+}
+
+void resolve_links(std::string_view path, tl::arena_array<char>& out) noexcept {
+	char copy[PATH_MAX];
+	char resolved[PATH_MAX];
+	if (path.size() >= sizeof copy) {
+		put(out, path);
+		return;
+	}
+	std::memcpy(copy, path.data(), path.size());
+	// The longest prefix that exists, then what is left as written.
+	for (size_t end = path.size(); end > 0;) {
+		copy[end] = '\0';
+		if (::realpath(copy, resolved) != nullptr) {
+			const std::string_view done{resolved, std::strlen(resolved)};
+			put(out, done);
+			std::string_view rest = path.substr(end);
+			if (done.ends_with('/'))
+				while (!rest.empty() && rest[0] == '/')
+					rest.remove_prefix(1);
+			put(out, rest);
+			return;
+		}
+		if (end == 1)
+			break;
+		while (end > 0 && path[end - 1] != '/')
+			--end;
+		while (end > 1 && path[end - 1] == '/')
+			--end;
+	}
+	put(out, path);
+}
+
+bool substitute(std::string_view value, std::string_view left, std::string_view right,
+                bool global, tl::arena_array<char>& out) noexcept {
+	if (left.empty())
+		return false;
+	size_t at = value.find(left);
+	if (at == std::string_view::npos)
+		return false;
+	size_t from = 0;
+	while (at != std::string_view::npos) {
+		put(out, value.substr(from, at - from));
+		for (size_t i = 0; i < right.size(); ++i) {
+			if (right[i] == '\\' && i + 1 < right.size())
+				out.push(right[++i]);
+			else if (right[i] == '&')
+				put(out, left);
+			else
+				out.push(right[i]);
+		}
+		from = at + left.size();
+		if (!global)
+			break;
+		at = value.find(left, from);
+	}
+	put(out, value.substr(from));
+	return true;
+}
+
+} // namespace lesh::runtime::modifier

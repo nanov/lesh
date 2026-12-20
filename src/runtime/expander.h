@@ -653,7 +653,7 @@ private:
 		std::string_view name, param_op op, bool colon, std::string_view argument,
 		std::string_view subscripts, std::string_view text, size_t end, std::string_view body,
 		const substring_bounds& bounds, expand_context ctx,
-		tl::arena_array<std::string_view>& out) noexcept;
+		tl::arena_array<std::string_view>& out, std::string_view replacement = {}) noexcept;
 	// Elements [first, last) of an Array, laid out as the context asks (#283):
 	// `as_fields` is the `[@]` reading, a field each inside double quotes, and
 	// otherwise they are joined by IFS's first character wherever one value is
@@ -817,9 +817,6 @@ private:
 	// collected was an Array.
 	bool _keep_elements = false;
 	bool _list_is_array = false;
-	[[nodiscard]] bool expand_nested(std::string_view pbody, expand_context ctx,
-	                                 tl::arena_array<std::string_view>& out,
-	                                 expansion_status& status, bool& no_content) noexcept;
 	// `${(P)name}`'s target: the name `name`'s value names, or false when the
 	// value is not one a parameter expansion can name.
 	[[nodiscard]] bool indirect_target(std::string_view name, std::string_view& target) noexcept;
@@ -874,6 +871,73 @@ private:
 	// not. Two flags rather than one, because `""` must still start a field.
 	bool _saw_empty_at = false;
 	bool _saw_other_content = false;
+
+	// --- zsh's modifiers (#372) ---------------------------------------------
+	// expander_modifiers.cpp. All of it is out of line: a plain `$x`, `${x}`,
+	// `${x#y}` or `${x:-y}` reaches none of it.
+
+	// One modifier of a chain - `h2`, `gs/l/r/`, `F:2:h`, `wq` - as read.
+	struct modifier_step {
+		std::string_view left;       // `s`: the operands as written
+		std::string_view right;
+		std::string_view separator;  // `W:sep:`
+		std::string_view repeat;     // `F:expr:`
+		int64_t count = 0;           // `h2`, `t2`
+		char letter = 0;
+		bool global = false;         // `g`
+		bool words = false;          // `w`, `W`
+		bool fixed_point = false;    // `f`
+		bool has_separator = false;
+		bool has_repeat = false;
+	};
+	// Reads the modifier at `text[at]` (past its colon). One past it, or 0 when
+	// it is not a modifier; `braced` reads `h2`'s digits, and `bad` is then the
+	// letter zsh names as unrecognized (0 for none).
+	[[nodiscard]] size_t read_modifier(std::string_view text, size_t at, bool braced,
+	                                   modifier_step& step, char& bad) const noexcept;
+	// Applies `chain` - the text after a `${x:` - to every value, in place.
+	[[nodiscard]] expansion_status apply_modifiers(std::string_view chain,
+	                                               tl::arena_array<std::string_view>& values) noexcept;
+	[[nodiscard]] expansion_status modify_values(const modifier_step& step,
+	                                             tl::arena_array<std::string_view>& values) noexcept;
+	[[nodiscard]] std::string_view modify_one(const modifier_step& step, std::string_view value,
+	                                          std::string_view left, std::string_view right) noexcept;
+	[[nodiscard]] std::string_view modify_word(const modifier_step& step, std::string_view value,
+	                                           std::string_view left, std::string_view right) noexcept;
+	// An operand of `:s`, expanded: `left` a literal string, `right` a template
+	// whose `\c` is a literal `c` and whose bare `&` is the match.
+	[[nodiscard]] std::string_view substitution_operand(std::string_view raw, char delimiter,
+	                                                    bool right) noexcept;
+	// The `modify` operator - or a slice followed by modifiers - as expand_text
+	// meets it on a scalar or `$@`/`$*`: refused under the presets that read
+	// `${x:h}` otherwise, `set -u` on an unset name, and otherwise evaluated
+	// by expand_with_flags, the one evaluation of a word list there is, which
+	// applies the chain to each word. `body` is the segment, `${...}`.
+	[[gnu::noinline]] expansion_status expand_modifier_operator(
+		std::string_view name, bool found, std::string_view body, expand_context ctx,
+		tl::arena_array<std::string_view>& out, bool& nothing) noexcept;
+	// zsh's unbraced `$x:h`, `$a[1]:t:u`, `$x:s/l/r/` (not under ksharrays):
+	// `end` is where the name's segment ends. Where lexing goes on, or 0 when no
+	// modifier follows and the bytes stay text.
+	[[gnu::noinline]] size_t expand_unbraced_modified(std::string_view text, size_t end,
+	                                                  std::string_view name, expand_context ctx,
+	                                                  tl::arena_array<std::string_view>& out,
+	                                                  expansion_status& status) noexcept;
+	// Whether a `${x:letter}` is a modifier here: not under posixidentifiers,
+	// whose presets read it as bash's arithmetic or dash's bad substitution.
+	[[nodiscard]] bool modifiers_on() const noexcept {
+		return !_options.on(zsh_opt::opt::posixidentifiers);
+	}
+	// `:s`'s last operands, for `:&` and an empty left side; null until the
+	// first `:s`. Every expander is built for every command, so this state is
+	// one pointer, taken from the blocks when it is needed, rather than four
+	// members each construction has to clear (#372 measured ~20 instructions
+	// a command for the four).
+	struct substitution_memory {
+		std::string_view left;
+		std::string_view right;
+	};
+	substitution_memory* _subst = nullptr;
 };
 
 } // namespace lesh::runtime
