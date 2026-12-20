@@ -1356,6 +1356,29 @@ void expander::report_malformed(token_error error) noexcept {
 	_fatal_error = true;
 }
 
+// zsh's `no matches found: PAT` (#338), once per expander: zsh stops at the
+// first, and so does build_argv.
+void expander::report_no_match(std::string_view pattern) noexcept {
+	if (!_unmatched_glob) {
+		if (_options.on(zsh_opt::opt::zshdiagnostics))
+			report_zsh({}, "no matches found: %.*s", static_cast<int>(pattern.size()),
+			           pattern.data());
+		else
+			report("no matches found: %.*s", static_cast<int>(pattern.size()), pattern.data());
+	}
+	_unmatched_glob = true;
+	_fatal_error = true;
+}
+
+void expander::report_csh_no_match() noexcept {
+	if (_options.on(zsh_opt::opt::zshdiagnostics))
+		report_zsh({}, "no match");
+	else
+		report("no match");
+	_unmatched_glob = true;
+	_fatal_error = true;
+}
+
 // Arithmetic that would not evaluate. POSIX 2.8.1 makes it an EXPANSION ERROR,
 // which is fatal to a non-interactive shell - and until this existed there was no
 // message at all: `echo $((1/0))` printed an empty line and reported success.
@@ -3084,16 +3107,35 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 		LESH_ASSERT(own_patterns || pattern_fields.size() == out.size() - before_fields);
 		tl::arena_array<std::string_view> globbed{_pool, out.size() - before_fields + 4};
 		bool any = false;
+		// zsh's nullglob drops an unmatched pattern and its nomatch reports one
+		// (#338); nullglob wins. Only for an expander that runs things, so
+		// completion and the highlighter never report.
+		// cshnullglob drops them too, and the executor fails the command when
+		// none of its patterns matched.
+		const bool null_glob = _options.on(zsh_opt::opt::nullglob) ||
+		                       _options.on(zsh_opt::opt::cshnullglob);
+		const bool report_unmatched =
+			!null_glob && _vars != nullptr && _options.on(zsh_opt::opt::nomatch);
 		for (size_t i = before_fields; i < out.size(); ++i) {
 			// The walk reads the escaped form and falls back to the field: `a\*b*`
 			// matches the file literally called `a*b` and nothing else, and `echo
 			// a\*b*` with no such file prints `a*b` (#210).
 			const std::string_view pattern =
 				own_patterns ? out[i] : pattern_fields[i - before_fields];
-			if (expand_pathnames(_blocks, pattern, out[i], globbed))
+			const size_t mark = globbed.size();
+			if (expand_pathnames(_blocks, pattern, out[i], globbed,
+			                     !(null_glob || report_unmatched))) {
 				any = true;
-			else
+				++_patterns;
+				if (globbed.size() != mark)
+					++_patterns_matched;
+				else if (report_unmatched) [[unlikely]] {
+					report_no_match(out[i]);
+					globbed.push(out[i]);
+				}
+			} else {
 				globbed.push(out[i]);
+			}
 		}
 		if (any) {
 			out.truncate(before_fields);

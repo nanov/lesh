@@ -59,10 +59,8 @@ s=héllo; f=(a b); echo "$s[2]x" "$f[2]x"
 f=(⢬⡥⡜⢣ ⢣⡜⡜⢣ ⡜⢣⢬⡥); d=(.3 .15 .2)
 for i in 1 2 3; do printf '\r%s\n\r%s\033[1A' ${f[i][1,2]} ${f[i][3,4]}; echo " $d[i]"; done
 
---- a positional parameter takes no unbraced subscript [divergence: zsh globs the word and reports no match; lesh leaves it as text]
-set -- a b; echo $1[1]
-=== expect
-a[1]
+--- a positional parameter takes no unbraced subscript, so the word is a pattern (nomatch, #338)
+set -- a b; eval 'echo $1[1]'; echo "st=$?"
 
 --- a set -u count of an unset name is fatal [divergence: zsh exits 1; 2 in lesh, as in dash]
 set -u; echo $#nosuch

@@ -291,6 +291,9 @@ public:
 	// so a redirection target or an assignment right-hand side would otherwise
 	// swallow the error the caller has to act on.
 	[[nodiscard]] bool fatal_error() const noexcept { return _fatal_error; }
+	// The fatal error was zsh's nomatch (#338): a pattern matched nothing, and
+	// it was reported. The executor answers it with zsh's error abort.
+	[[nodiscard]] bool unmatched_glob() const noexcept { return _unmatched_glob; }
 
 	// build_argv's mode (#326): every field expand_word hands out is then a
 	// NUL-terminated copy in this expander's blocks - a literal word included,
@@ -308,6 +311,19 @@ public:
 	// one empty one.
 	expansion_status expand_word(const syntax::tree& t, syntax::node_index word,
 	                             tl::arena_array<std::string_view>& out) noexcept;
+
+	// A redirection target as zsh reads one under nomatch (#338): a command
+	// word's expansion, so a pattern globs - and matching nothing is reported.
+	expansion_status expand_globbed_target(std::string_view text,
+	                                       tl::arena_array<std::string_view>& out) noexcept {
+		return expand_one(text, expand_context{}, false, out);
+	}
+	// zsh's cshnullglob (#338): when every pattern a command held matched
+	// nothing, `no match`, as nomatch's failure.
+	[[nodiscard]] bool every_pattern_failed() const noexcept {
+		return _patterns != 0 && _patterns_matched == 0;
+	}
+	[[gnu::cold]] void report_csh_no_match() noexcept;
 
 	// Expands raw text into a single VALUE with no field splitting and no pathname
 	// expansion: `x=a b` assigns "a" and runs `b`, but `x="a b"` assigns "a b" as
@@ -475,6 +491,10 @@ private:
 	// pattern, rematchquoteliteral for `=~`, ignorebraces for brace expansion.
 	zsh_opt::option_flags _options;
 	bool _fatal_error = false;
+	bool _unmatched_glob = false;
+	// Patterns walked and patterns that matched, for cshnullglob.
+	uint32_t _patterns = 0;
+	uint32_t _patterns_matched = 0;
 	// See terminate_fields.
 	bool _terminate_fields = false;
 
@@ -487,6 +507,8 @@ private:
 	// caught it is lesh's business and not the user's.
 	void report_malformed(syntax::token_error error) noexcept;
 
+	// zsh's nomatch: see expander.cpp.
+	[[gnu::cold]] void report_no_match(std::string_view pattern) noexcept;
 	// Reports arithmetic that would not evaluate and records the fatal error.
 	// `expression` is the text as the evaluator received it, which dash prints
 	// too - `$((1/0))` and `$((x/0))` are the same complaint about different

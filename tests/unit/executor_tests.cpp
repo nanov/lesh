@@ -1073,7 +1073,7 @@ TEST_F(ExecutorTest, ACommandSubstitutionInAPrefixReachesTheCommand) {
 TEST_F(ExecutorTest, APrefixOnEvalAndDotIsVisibleAndPersists) {
 	// try_run_executor_builtin was handed the assignments and passed them on to
 	// `exec` alone, so neither `eval` nor `.` could see its own prefix.
-	EXPECT_EQ(capture("x=1 eval 'echo in=[$x]'"), "in=[1]\n");
+	EXPECT_EQ(capture("x=1 eval 'echo \"in=[$x]\"'"), "in=[1]\n");
 	std::string_view value;
 	// Both are SPECIAL builtins, so POSIX makes the prefix persist rather than be
 	// restored. dash prints 1 for `x=1 . /dev/null; echo $x`.
@@ -1094,7 +1094,7 @@ TEST_F(ExecutorTest, CommandDemotesASpecialBuiltinSoItsPrefixIsRestored) {
 	std::string_view value;
 	ASSERT_TRUE(state.lookup("a", value));
 	EXPECT_EQ(value, "a") << "the prefix outlived a builtin `command` had demoted";
-	EXPECT_EQ(capture("x=1 command eval 'echo in=[$x]'"), "in=[1]\n")
+	EXPECT_EQ(capture("x=1 command eval 'echo \"in=[$x]\"'"), "in=[1]\n")
 		<< "demoted or not, the builtin still has to SEE its prefix";
 	EXPECT_FALSE(state.lookup("x", value));
 	// `exec` with no command is the same rule: it persists, unless demoted.
@@ -2187,6 +2187,16 @@ TEST_F(ExecutorTest, PositionalFramesHoldAcrossCallsAndReplacement) {
 	          "g:3 2 3 extra\nf:3 1 2 3\nf:3\ntop:3 1 2 3\n");
 	// Slices and $0 read the same frame.
 	EXPECT_EQ(capture("f() { echo \"${@:2:2}|${*: -1}|$#\"; }; f a b c d"), "b c|d|4\n");
+}
+
+// nomatch (#338): in the lesh preset a pattern that matches nothing is zsh's
+// error abort, which `eval` contains at status 1; in sh's it is the word.
+TEST_F(ExecutorTest, NomatchFollowsTheOption) {
+	const std::string none = scratch.dir() + "/*.none";
+	EXPECT_EQ(capture("eval 'echo a " + none + "; echo no'; echo st=$?"), "st=1\n");
+	EXPECT_EQ(capture("setopt nullglob; echo a " + none + " b; unsetopt nullglob"), "a b\n");
+	state.install_emulation({emulation::sh, true});
+	EXPECT_EQ(capture("echo " + none), none + "\n");
 }
 
 // functionargzero (#343): `$0` in a call is the function's name in the lesh
