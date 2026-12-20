@@ -758,6 +758,14 @@ private:
 		return zsh_if_step::none;
 	}
 
+	// A `then` or an `else` body. zsh lets either be empty, which runs nothing
+	// at status 0: `if false; then else echo x; fi`. POSIX does not (#58).
+	node_index if_body(parse_error& defect) noexcept {
+		if (_zsh_loops) [[unlikely]]
+			return parse_compound_list(true);
+		return require_list(parse_compound_list(), defect);
+	}
+
 	node_index parse_if() noexcept {
 		const uint32_t first = _index;
 		const uint32_t mark = mark_scratch();
@@ -783,14 +791,14 @@ private:
 			}
 			if (!require(reserved::kw_then, defect))
 				break;
-			_scratch.push(require_list(parse_compound_list(), defect));   // body
+			_scratch.push(if_body(defect));   // body
 			++pairs;
 			if (!accept(reserved::kw_elif))
 				break;
 		}
 		if (!closed_by_zsh_form) {
 			if (accept(reserved::kw_else))
-				_scratch.push(require_list(parse_compound_list(), defect));
+				_scratch.push(if_body(defect));
 			require(reserved::kw_fi, defect);
 		}
 

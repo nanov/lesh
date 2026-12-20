@@ -1248,6 +1248,26 @@ builtin_result builtin_test(shell_state& state, char** argv) {
 
 builtin_result builtin_colon(shell_state&, char**) { return {0}; }
 
+// zsh reads `exit`'s and `return`'s operand as arithmetic: `exit $?+8`. In the
+// zsh and lesh presets only, and only once it is not a plain number, so the
+// POSIX presets keep their `not a number` at status 2. An expression that fails
+// is reported and counts as 0, which is the status zsh then leaves with.
+[[nodiscard]] int zsh_status_operand(shell_state& state, const char* operand) {
+	arithmetic_result r;
+	evaluate_into(operand, state, static_cast<uint8_t>(state.arithmetic_mode() | arith_blank_zero), r);
+	if (!r.ok) {
+		if (!r.assignment_refused)
+			report_zsh({}, "%s", r.zsh_error != nullptr ? r.zsh_error : "bad math expression");
+		return 0;
+	}
+	return static_cast<int>(r.value);
+}
+
+[[nodiscard]] bool zsh_reads_status_as_math(const shell_state& state) {
+	const emulation shell = state.current_emulation().shell;
+	return shell == emulation::zsh || shell == emulation::lesh;
+}
+
 builtin_result builtin_exit(shell_state& state, char** argv) {
 	const size_t operand = first_operand(argv);
 	// POSIX: with no operand, exit with the status of the last command - except
@@ -1271,8 +1291,11 @@ builtin_result builtin_exit(shell_state& state, char** argv) {
 	// is how `return 99999999999999999999` came to report -1: a number too large to
 	// be an int is refused here, and a number that fits is passed through whole.
 	const numeric_result parsed = parse_integer(argv[operand], numeric_site::exit_status);
-	if (parsed.status != numeric_parse::ok)
+	if (parsed.status != numeric_parse::ok) {
+		if (zsh_reads_status_as_math(state))
+			return {zsh_status_operand(state, argv[operand]), control_flow::exit_shell};
 		return {report_bad_number("exit", argv[operand], parsed.status)};
+	}
 	return {static_cast<int>(parsed.value), control_flow::exit_shell};
 }
 
@@ -1869,10 +1892,30 @@ void print_single_quoted(std::string_view text) {
 // disposition prints nothing, because there is nothing to restore; with it the
 // line reads `trap -- - NAME`, which is how a caller saves and restores a trap it
 // has not set.
-void print_trap(const signal_state& sigs, int signo, bool include_default) {
-	const std::string_view name = signal_state::signal_name(signo);
+void print_trap(const shell_state& state, int signo, bool include_default) {
+	const signal_state& sigs = state.signals();
+	const std::string_view name = sigs.trap_condition_name(signo);
 	if (name.empty())
 		return;
+	// zsh's TRAPxxx: the trap is the function, and zsh lists it as `functions`
+	// would.
+	if (sigs.is_function_trap(signo)) {
+		tl::string text;
+		write_function_text(text, state, state.trap_function_name(signo).view());
+		std::fwrite(text.data(), 1, text.size(), stdout);
+		return;
+	}
+	// zsh quotes the action only when it must (quotedzputs): `trap -- int INT`.
+	const emulation shell = state.current_emulation().shell;
+	const bool zsh_quoting = shell == emulation::zsh || shell == emulation::lesh;
+	const auto put_action = [&](std::string_view action) {
+		if (zsh_quoting) {
+			output_sink out;
+			put_zsh_quoted(out, action);
+		} else {
+			print_single_quoted(action);
+		}
+	};
 	// A signal ignored on entry to a non-interactive shell prints NOTHING, with or
 	// without -p: there is no trap to report and nothing a caller could restore,
 	// since the condition cannot be changed. `trap -- - INT` would be worse than
@@ -1887,11 +1930,11 @@ void print_trap(const signal_state& sigs, int signo, bool include_default) {
 	switch (sigs.disposition_of(signo)) {
 		case disposition::ignore:
 			std::fputs("trap -- ", stdout);
-			print_single_quoted("");
+			put_action("");
 			break;
 		case disposition::handler:
 			std::fputs("trap -- ", stdout);
-			print_single_quoted(sigs.trap_command(signo));
+			put_action(sigs.trap_command(signo));
 			break;
 		case disposition::default_action: {
 			// A command may still be recorded here: a subshell reverts the ACTION to
@@ -1900,7 +1943,7 @@ void print_trap(const signal_state& sigs, int signo, bool include_default) {
 			const std::string_view inherited = sigs.trap_command(signo);
 			if (!inherited.empty()) {
 				std::fputs("trap -- ", stdout);
-				print_single_quoted(inherited);
+				put_action(inherited);
 				break;
 			}
 			if (!include_default)
@@ -1987,19 +2030,19 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 	// is no action - the operands are conditions to report.
 	if (argv[i] == nullptr || include_default) {
 		if (argv[i] == nullptr) {
-			for (int signo = 0; signo < kMaxSignal; ++signo)
-				print_trap(sigs, signo, include_default);
+			for (int signo = 0; signo < kTrapConditions; ++signo)
+				print_trap(state, signo, include_default);
 			return trap_condition_status(0);
 		}
 		int status = 0;
 		for (; argv[i] != nullptr; ++i) {
-			const int signo = signal_state::signal_number(argv[i]);
+			const int signo = signal_state::trap_condition_number(argv[i]);
 			if (signo < 0) {
 				report("trap: %s: bad signal", argv[i]);
 				status = 1;
 				continue;
 			}
-			print_trap(sigs, signo, include_default);
+			print_trap(state, signo, include_default);
 		}
 		// The listing form reaches the same lookup as the setting form below and takes
 		// the same answer for the same reason; a condition that named no signal must
@@ -2017,7 +2060,7 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 		// The POSIX rule: a numeric first operand makes every operand a condition.
 		reset_only = true;
 		first_signal = i;
-	} else if (signal_state::signal_number(action) >= 0 && argv[i + 1] == nullptr) {
+	} else if (signal_state::trap_condition_number(action) >= 0 && argv[i + 1] == nullptr) {
 		// `trap INT` with nothing after it. POSIX specifies only the numeric form,
 		// so this stays conditional on there being no further operands - otherwise
 		// `trap INT USR1` would stop meaning "run the command INT on USR1".
@@ -2025,22 +2068,34 @@ builtin_result builtin_trap(shell_state& state, char** argv) {
 		first_signal = i;
 	}
 
+	// zsh's `trap -` with no condition: every trap back to its default.
+	if (reset_only && argv[first_signal] == nullptr) {
+		const emulation shell = state.current_emulation().shell;
+		if (shell == emulation::zsh || shell == emulation::lesh)
+			for (int signo = 0; signo < kTrapConditions; ++signo)
+				if (sigs.disposition_of(signo) != disposition::default_action)
+					state.change_trap(signo, shell_state::trap_change::reset);
+		return trap_condition_status(0);
+	}
+
 	int status = 0;
 	for (size_t s = first_signal; argv[s] != nullptr; ++s) {
-		const int signo = signal_state::signal_number(argv[s]);
+		const int signo = signal_state::trap_condition_number(argv[s]);
 		if (signo < 0) {
 			report("trap: %s: bad signal", argv[s]);
 			status = 1;
 			continue;
 		}
-		// zsh's LOCAL_TRAPS (#286): what the trap was, for the function's return.
-		state.note_trap_change(signo);
+		if (signo == kZerrTrap)
+			sigs.set_err_spelling(std::string_view{argv[s]} == "ERR");
+		// zsh's LOCAL_TRAPS (#286), a TRAPxxx function this replaces and the
+		// call a zsh EXIT trap belongs to: shell_state's one door.
 		if (reset_only)
-			sigs.reset(signo);
+			state.change_trap(signo, shell_state::trap_change::reset);
 		else if (action.empty())
-			sigs.set_ignore(signo);
+			state.change_trap(signo, shell_state::trap_change::ignore);
 		else
-			sigs.set_trap(signo, action);
+			state.change_trap(signo, shell_state::trap_change::command, action);
 	}
 	return trap_condition_status(status);
 }
@@ -3824,8 +3879,11 @@ builtin_result builtin_return(shell_state& state, char** argv) {
 	// mask both, dash and zsh mask neither, and masking only the negative half
 	// would agree with nobody.
 	const numeric_result parsed = parse_integer(argv[operand], numeric_site::return_status);
-	if (parsed.status != numeric_parse::ok)
+	if (parsed.status != numeric_parse::ok) {
+		if (zsh_reads_status_as_math(state))
+			return {zsh_status_operand(state, argv[operand]), control_flow::return_from};
 		return {report_bad_number("return", argv[operand], parsed.status)};
+	}
 	return {static_cast<int>(parsed.value), control_flow::return_from};
 }
 

@@ -431,6 +431,27 @@ TEST_F(ExecutorSpawnEquivalence, ATrapKeepsTheChildAShell) {
 	          "exit-trap\ndiffers\nexit-trap\n143\nusr1\n0\nsame\ninner\n0\n");
 }
 
+// zsh's ZERR keeps a subshell a shell, as any trap with an action does: its
+// last command fails inside it, and the subshell then fails as a command.
+TEST_F(ExecutorSpawnEquivalence, AZerrTrapKeepsTheChildAShell) {
+	EXPECT_EQ(run("trap 'echo zerr' ZERR; ( /usr/bin/false ); echo $?\n"
+	              "x=$( /usr/bin/false ); echo \"[$x] $?\"\n"
+	              "/usr/bin/false; echo $?\n")
+	              .out,
+	          "zerr\nzerr\n1\nzerr\n[zerr] 1\nzerr\n1\n");
+}
+
+// POSIX XCU 2.11: a trapped signal that arrives while `wait` blocks ends the
+// wait at once with a status above 128, the trap runs, and the child is still
+// there to be waited for.
+TEST_F(ExecutorSpawnEquivalence, ATrappedSignalCutsAWaitShort) {
+	EXPECT_EQ(run("trap 'echo got' USR1\n"
+	              "/bin/sh -c 'kill -USR1 $PPID; sleep 1; exit 7' & p=$!\n"
+	              "wait $p; kill -l $?; wait $p; echo $?\n")
+	              .out,
+	          "got\nUSR1\n7\n");
+}
+
 TEST_F(ExecutorSpawnEquivalence, AReplacedBackgroundJobStillIgnoresSigint) {
 	EXPECT_EQ(run("( /bin/sh -c 'kill -INT $$; kill -QUIT $$; echo survived' ) & wait $!; echo $?\n"
 	              "{ :; /bin/sh -c 'kill -INT $$; echo survived'; } & wait $!; echo $?\n")

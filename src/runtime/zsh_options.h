@@ -294,6 +294,7 @@ enum class opt : uint8_t {
 	rcquotes,             // `''` inside single quotes is one quote
 	aliases,              // aliases are expanded
 	localloops,           // a `break` in a function cannot reach its caller's loop
+	posixtraps,           // an EXIT trap set in a function is the shell's, not the call's
 	count_,
 };
 inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> kOptNames = {
@@ -306,7 +307,7 @@ inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> 
 	"autocd", "autopushd", "cdablevars", "chasedots", "chaselinks", "pushdignoredups",
 	"pushdminus", "pushdsilent", "pushdtohome", "globdots", "markdirs", "numericglobsort",
 	"errreturn", "printexitvalue", "appendcreate", "braceccl", "rcexpandparam", "rcquotes",
-	"aliases", "localloops",
+	"aliases", "localloops", "posixtraps",
 };
 static_assert(kOptNames.size() <= 64);
 static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),

@@ -857,6 +857,10 @@ builtin_result builtin_whence(shell_state& state, char** argv);
 // `name () { ... }` for `name`'s definition, appended; nothing when there is
 // none. The body's list alone, a tab before each line, is `$functions[name]`.
 void write_function_text(tl::string& out, const shell_state& state, std::string_view name);
+// zsh's quoting for a listed value (quotedzputs): bare when nothing in it is
+// special, single quotes otherwise. `typeset -p`'s, and `trap`'s in zsh.
+class output_sink;
+void put_zsh_quoted(output_sink& out, std::string_view text);
 void write_function_body(tl::string& out, const shell_state& state, std::string_view name);
 
 // ---------------------------------------------------------------------------

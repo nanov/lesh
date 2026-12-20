@@ -1748,4 +1748,6 @@ builtin_result builtin_unsetopt(shell_state& state, char** argv) {
 	return run_setopt(state, argv, false);
 }
 
+void put_zsh_quoted(output_sink& out, std::string_view text) { put_quoted(out, text); }
+
 } // namespace lesh::runtime
