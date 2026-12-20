@@ -13,9 +13,55 @@
 // Header-only for the reason runtime/diagnostic.h is: CMakeLists.txt lists
 // sources explicitly and there is nothing here that wants a translation unit.
 
+#include <cstdint>
+
 namespace lesh::runtime::escape {
 
 constexpr bool is_octal(char c) noexcept { return c >= '0' && c <= '7'; }
+
+constexpr int hex_digit(char c) noexcept {
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+// Up to `most` hex digits from `text`, advanced past them. None is zero: zsh's
+// `\x` with no digit is a NUL, in print and in printf's zsh format alike.
+constexpr uint32_t read_hex(const char*& text, int most) noexcept {
+	uint32_t value = 0;
+	for (int d = 0; d < most; ++d) {
+		const int digit = hex_digit(*text);
+		if (digit < 0)
+			break;
+		value = (value << 4) | static_cast<uint32_t>(digit);
+		++text;
+	}
+	return value;
+}
+
+// zsh's `ucs4tomb`: UTF-8 as RFC 2279 wrote it, up to six bytes and 31 bits,
+// so every value `\U` can spell has an encoding. Returns the length written.
+constexpr int encode_utf8(uint32_t code, char (&out)[6]) noexcept {
+	if (code < 0x80) {
+		out[0] = static_cast<char>(code);
+		return 1;
+	}
+	constexpr uint32_t kLimit[] = {0x800, 0x10000, 0x200000, 0x4000000};
+	constexpr unsigned char kLead[] = {0xc0, 0xe0, 0xf0, 0xf8, 0xfc};
+	int length = 2;
+	while (length - 2 < 4 && code >= kLimit[length - 2])
+		++length;
+	for (int i = length - 1; i > 0; --i) {
+		out[i] = static_cast<char>(0x80 | (code & 0x3f));
+		code >>= 6;
+	}
+	out[0] = static_cast<char>(kLead[length - 2] | code);
+	return length;
+}
 
 // ONE ESCAPE, read from just past its backslash: dash's `conv_escape`, plus `\e`
 // and `\E`. Returns where reading stopped. An unknown escape - and the NUL of a

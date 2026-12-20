@@ -122,6 +122,7 @@ enum class numeric_site : uint8_t {
 	numeric_range_bound,          // `[[ 5 == <1-10> ]]`             pattern.cpp
 	descriptor_listing,           // `/dev/fd/7`                 script_host.cpp
 	print_descriptor,             // `print -u 2`            builtin_print.cpp
+	print_count,                  // `print -C 3`, `print -x 4` builtin_print.cpp
 	hook_period,                  // `PERIOD=60`                     session.cpp
 	modifier_count,               // `${x:h2}`             expander_modifiers.cpp
 	prompt_argument,              // `%3~`, `%F{123}`, `#ff0000`  prompt_escapes.cpp
@@ -272,6 +273,10 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	{numeric_site::descriptor_listing,         0,              kNumericIntMax, false, numeric_blanks::none},
 	// zsh's `print -u N` (#368): a descriptor, which is an `int`.
 	{numeric_site::print_descriptor,           0,              kNumericIntMax, false, numeric_blanks::none},
+	// zsh's `print -C N`, `-x N` and `-X N`: a column count or a tab stop,
+	// signed as zsh's zstrtol reads it, so `-C -1` is an invalid count rather
+	// than not a number. Past an `int` it saturates; positive is the caller's.
+	{numeric_site::print_count,                kNumericIntMin, kNumericIntMax, true,  numeric_blanks::none},
 	// zsh's $PERIOD (#368), in seconds. Anything that is not a plain count -
 	// a sign, a blank, past the representation - runs no `periodic` at all.
 	{numeric_site::hook_period,                0,              INT64_MAX,      false, numeric_blanks::none},

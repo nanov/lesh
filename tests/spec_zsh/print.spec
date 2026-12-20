@@ -1,6 +1,7 @@
-# print (#294): zsh's, against zsh. The scope is -r, -l, -n, -N, -u (#368),
-# `--`, and the escapes zsh decodes without -r. zsh's other options are refused with status 2;
-# the divergences at the end record that.
+# print (#294): zsh's, against zsh. Every option zsh has but -s, -S, -z and -b,
+# which are refused with status 2 - the divergences at the end record that -
+# and the escapes zsh decodes without -r. tests/spec_zsh_native/print.spec
+# holds the options' finer cases.
 
 --- words are joined by a space
 print a b 'c  d'
@@ -212,18 +213,16 @@ st=2
 --- -P expands prompt sequences (#370)
 print -P '%%'; echo "st=$?"
 
---- -R is refused [divergence: not implemented (#294's scope); zsh prints as BSD echo does]
+--- -R prints as BSD echo does
 print -R 'a\tb'; echo "st=$?"
-=== expect [stderr]
-st=2
 
---- -s and -S are refused [divergence: not implemented (#294's scope); zsh adds to the history]
+--- -s and -S are refused [divergence: not implemented; zsh adds to the history]
 print -s a; echo "st=$?"; print -S a; echo "st=$?"
 === expect [stderr]
 st=2
 st=2
 
---- -z is refused [divergence: not implemented (#294's scope); zsh pushes onto the editing buffer stack]
+--- -z is refused [divergence: not implemented; zsh pushes onto the editing buffer stack]
 print -z a; echo "st=$?"
 === expect [stderr]
 st=2
@@ -231,64 +230,41 @@ st=2
 --- -u writes to the descriptor it names (#368)
 print -u1 a; print -u2 b 2>/dev/null; print -u 2 c 2>&1; print -u 3 d 3>&1; echo "st=$?"
 
---- -f is refused [divergence: not implemented (#294's scope); zsh formats as printf does]
+--- -f formats as printf does
 print -f '%s\n' a; echo "st=$?"
-=== expect [stderr]
-st=2
 
---- -c and -C are refused [divergence: not implemented (#294's scope); zsh prints in columns]
+--- -c and -C print in columns
 print -c a b; echo "st=$?"; print -C2 a b; echo "st=$?"
-=== expect [stderr]
-st=2
-st=2
 
---- -a is refused [divergence: not implemented (#294's scope); zsh changes how -c and -C fill columns]
+--- -a alone changes nothing
 print -a a; echo "st=$?"
-=== expect [stderr]
-st=2
 
---- -o -O and -i are refused [divergence: not implemented (#294's scope); zsh sorts the arguments]
+--- -o -O and -i sort
 print -o b a; echo "st=$?"; print -O a b; echo "st=$?"; print -i b a; echo "st=$?"
-=== expect [stderr]
-st=2
-st=2
-st=2
 
---- -m is refused [divergence: not implemented (#294's scope); zsh keeps the arguments matching a pattern]
+--- -m keeps the arguments a pattern matches
 print -m 'a*' ab b; echo "st=$?"
-=== expect [stderr]
-st=2
 
---- -b is refused [divergence: not implemented (#294's scope); zsh reads bindkey escapes]
+--- -b is refused [divergence: not implemented; zsh reads bindkey escapes]
 print -b '\C-a'; echo "st=$?"
 === expect [stderr]
 st=2
 
---- -D is refused [divergence: not implemented (#294's scope); zsh abbreviates directories with named directories]
-print -D /tmp; echo "st=$?"
-=== expect [stderr]
-st=2
+--- -D abbreviates a directory under HOME
+HOME=/tmp/h; print -D /tmp /tmp/h /tmp/h/x /tmp/hx; echo "st=$?"
 
---- -v is refused [divergence: not implemented (#294's scope); zsh assigns the output to a variable]
-print -v x a; echo "st=$?"
-=== expect [stderr]
-st=2
+--- -v assigns the output
+print -v x a b; echo "st=$? [$x]"
 
---- -x and -X are refused [divergence: not implemented (#294's scope); zsh expands tabs]
+--- -x and -X expand tabs
 print -x 2 a; echo "st=$?"; print -X2 a; echo "st=$?"
-=== expect [stderr]
-st=2
-st=2
 
 --- -p with no coprocess fails with 1
 print -p a 2>/dev/null; echo "st=$?"
 
---- a refused option prints nothing at all [divergence: not implemented (#294's scope); zsh honours -R]
+--- -R with -l
 print -lR a b; echo "st=$?"
-=== expect [stderr]
-st=2
 
---- a double-dash word with letters [divergence: lesh refuses -f in it, status 2; zsh skips the dashes and runs -f and -o]
+--- a double-dash word with letters is a cluster with the dashes skipped
 print --foo; echo "st=$?"
-=== expect [stderr]
-st=2
+

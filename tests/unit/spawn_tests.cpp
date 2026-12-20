@@ -945,8 +945,8 @@ TEST_F(ExecutorSpawnLane, ACaptureOfAPureBuiltinRunsInProcess) {
 	EXPECT_EQ(last_status, 1);
 	EXPECT_EQ(captured("x=$([ a = a ]); y=$(test 1 -gt 2); z=$(:)"), 3u);
 	EXPECT_EQ(last_status, 0);
-	EXPECT_EQ(captured("x=$(printf %d nan 2>/dev/null)"), 0u);  // redirected: forks
-	EXPECT_EQ(captured("x=$(printf %d nan)"), 1u);
+	EXPECT_EQ(captured("x=$(printf %d 1x 2>/dev/null)"), 0u);  // redirected: forks
+	EXPECT_EQ(captured("x=$(printf %d 1x)"), 1u);
 	EXPECT_EQ(value_of("x"), "0");
 	EXPECT_EQ(last_status, 1);
 }
@@ -971,8 +971,8 @@ TEST_F(ExecutorSpawnLane, ACaptureOfAnyOtherBuiltinForks) {
 TEST_F(ExecutorSpawnEquivalence, CaptureOfAPureBuiltin) {
 	EXPECT_EQ(run(R"(x=$(echo a b); echo "[$x] $?"
 x=$(printf '%s-%d\n' a 1 b 2); echo "[$x] $?"
-x=$(printf %d xx); echo "[$x] $?"
-x=$(printf %ld 1); echo "[$x] $?"
+x=$(printf %d 1x); echo "[$x] $?"
+x=$(printf %z 1); echo "[$x] $?"
 x=$(printf '%b' 'a\cb'); echo "[$x]"
 x=$(print 'a\tb' 'é'); echo "[$x]"
 x=$(print -s a); echo "[$x] $?"
@@ -986,8 +986,8 @@ y=w; x=$(echo "h $y" $#); echo "[$x]"
 )")
 	              .out,
 	          "[a b] 0\n[a-1\nb-2] 0\n"
-	          "script.sh:1:1: printf: xx: expected numeric value\n[0] 1\n"
-	          "script.sh:1:1: printf: %l: invalid directive\n[] 2\n[a]\n[a\tb é]\n"
+	          "script.sh:1: bad math expression: operator expected at `x'\n[0] 1\n"
+	          "script.sh:printf:1: %z: invalid directive\n[] 1\n[a]\n[a\tb é]\n"
 	          "script.sh:1:1: print: -s: option not supported\n[] 2\n"
 	          "script.sh:1:1: pwd: Illegal option -Z\n[] 2\nd\nd\n"
 	          "script.sh:1:1: test: 1: unexpected operator\n2\n"

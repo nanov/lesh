@@ -2,9 +2,8 @@
 //
 // Every zsh test corpus - zsh's own Test/*.ztst and zshrs's parity snippets -
 // writes its output with `print`, so without it none of them can be imported.
-// The scope is the part those corpora lean on: -r, -l, -n, -N, `--`, and the
-// escapes zsh decodes without -r. THE REFERENCE IS `zsh -f`, measured against
-// zsh 5.9 on macOS, and tests/spec_zsh/print.spec holds the cases.
+// THE REFERENCE IS `zsh -f`, measured against zsh 5.9 on macOS; tests/spec_zsh
+// and tests/spec_zsh_native hold the cases, and zsh's B03print scores them.
 //
 // THE OPTIONS ARE ZSH'S GRAMMAR, NOT POSIX'S, so this does not use `lesh::args`,
 // for `echo`'s reason: the table cannot say what zsh says.
@@ -15,17 +14,43 @@
 //     prints `-1n a`. A digit later in a cluster is a bad option (`-n1`).
 //   - A `-` inside a cluster is skipped: `print -n- a` is `print -n a`.
 //   - A word starting with `+` is an operand: `print +n` prints `+n`.
+//   - -C, -f, -u, -v, -x and -X take the rest of their word or the next one;
+//     with neither, zsh's `argument expected: -f`, status 1.
+//   - AFTER -R, BSD echo: only words made of `n` and `e` are options, and a
+//     lone `-` ends them. `print -R -r a` prints `-r a`. -e decodes escapes.
 //
-// -u N writes to descriptor N (#368), which add-zsh-hook's usage needs.
+// THE OPTIONS, in the order zsh applies them:
 //
-// -P is zsh's prompt expansion (#370), runtime/prompt_escapes.h's, run on each
-// argument after its escapes are decoded.
+//   -m PAT    the first argument is a pattern; arguments it does not match go.
+//   -o -O -i  sort the arguments, ascending or descending, -i ignoring case. In
+//             byte order, which is zsh's under LC_ALL=C - `${(o)x}`'s reading.
+//   (escapes) decoded unless -r, or -R without -e, or -f.
+//   -P        zsh's prompt expansion (#370), runtime/prompt_escapes.h's.
+//   -D        $HOME at the front of an argument becomes `~`.
+//   -f FMT    printf's engine (runtime/print_engine.h) over the arguments, zsh's
+//             reading whatever the emulation, since print is zsh's builtin. -l,
+//             -n, -N, -c and -x do nothing beside it. With -m or -o and no
+//             argument left, nothing is printed at all.
+//   -c -C N   in columns: -c as many as $COLUMNS holds, -C N exactly N, filled
+//             down, or across with -a. A row ends in a newline, or -N's NUL; -n
+//             does nothing here.
+//   -l -N     one argument per line; NUL-separated and NUL-terminated.
+//   -x N -X N tabs expanded to stops N apart: -X every tab, -x only a tab before
+//             anything else on its line or in its argument.
+//   -n        no terminator.
+//   -v NAME   the output assigned to NAME, without its terminator. With -f, an
+//             indexed array NAME takes one element per pass of the format.
+//   -u N, -p  to descriptor N (#368), or to the coprocess.
 //
-// THE REST OF ZSH'S LETTERS ARE REFUSED, NOT HALF-DONE. -z, -s, -f, -a,
-// -c, -C, -o, -O, -i, -m, -R, -b, -D, -v, -x, -X, -S and -p are real options in
-// zsh: each says it is not supported here, status 2, and nothing is printed. A
-// letter zsh does not know either is `Illegal option`, status 2 as every lesh
-// builtin's is, where zsh says `bad option` with status 1.
+// REFUSED, NOT HALF-DONE: -s and -S (the history), -z (the editor's buffer
+// stack) and -b (bindkey's escapes) are real options in zsh, and each says it
+// is not supported here, status 2, with nothing printed. A letter zsh does not
+// know either is `Illegal option`, status 2 as every lesh builtin's is, where
+// zsh says `bad option` with status 1.
+//
+// THE FAST PATH: none of -m -o -O -D -c -C -x -X -f -v. Each argument goes
+// straight to the sink, decoded as it goes - no buffer, so a warm `print` costs
+// what a warm `echo` does. Anything else builds the arguments first.
 //
 // ESCAPES WITHOUT -r, beyond the set runtime/escape.h shares with printf:
 //
@@ -49,14 +74,19 @@
 #include "runtime/diagnostic.h"
 #include "runtime/escape.h"
 #include "runtime/output_sink.h"
+#include "runtime/pattern.h"
+#include "runtime/print_engine.h"
 #include "runtime/prompt_escapes.h"
 #include "substrate/numeric.h"
 
+#include <algorithm>
 #include <cerrno>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string_view>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 namespace lesh::runtime {
@@ -66,7 +96,7 @@ namespace {
 constexpr int kUsage = 2;
 
 // zsh's options this builtin knows and refuses.
-constexpr std::string_view kNotSupported = "zsfacCoOimRbDvxXS";
+constexpr std::string_view kNotSupported = "zsSb";
 
 struct print_opts {
 	bool raw = false;          // -r: no escapes
@@ -74,62 +104,149 @@ struct print_opts {
 	bool no_newline = false;   // -n: no terminator
 	bool nul = false;          // -N: NUL-separated and NUL-terminated
 	bool prompt = false;       // -P: prompt expansion (#370)
-	int fd = 1;                // -u N: to descriptor N (#368)
+	bool bsd = false;          // -R: BSD echo
+	bool bsd_escapes = false;  // -e after -R
+	bool sort = false;         // -o, -O
+	bool descending = false;   // -O
+	bool fold = false;         // -i
+	bool match = false;        // -m
+	bool directories = false;  // -D
+	bool columns = false;      // -c
+	bool across = false;       // -a
+	const char* column_count = nullptr;   // -C N
+	const char* tab_stop = nullptr;       // -x N, -X N
+	bool all_tabs = false;                // -X
+	const char* format = nullptr;         // -f FMT
+	const char* var = nullptr;            // -v NAME
+	int fd = 1;                           // -u N (#368), -p
+
+	// Whatever needs the arguments built before anything is written.
+	[[nodiscard]] bool slow() const noexcept {
+		return sort || match || directories || columns || column_count != nullptr ||
+		       tab_stop != nullptr || format != nullptr || var != nullptr;
+	}
+	[[nodiscard]] bool decodes() const noexcept { return !raw && (!bsd || bsd_escapes); }
 };
 
-int hex_digit(char c) noexcept {
-	if (c >= '0' && c <= '9')
-		return c - '0';
-	if (c >= 'a' && c <= 'f')
-		return c - 'a' + 10;
-	if (c >= 'A' && c <= 'F')
-		return c - 'A' + 10;
-	return -1;
+// A diagnostic as zsh words a builtin's under zshdiagnostics, `(eval):print:1:
+// message`, and positioned as every lesh diagnostic is otherwise.
+__attribute__((format(printf, 2, 3)))
+void complain(const shell_state& state, const char* fmt, ...) {
+	std::fflush(stdout);
+	std::va_list args;
+	va_start(args, fmt);
+	if (state.opts().on(zsh_opt::opt::zshdiagnostics)) {
+		write_zsh_prefix(stderr, "print");
+		std::vfprintf(stderr, fmt, args);
+	} else {
+		write_diagnostic_prefix(stderr);
+		std::fputs("print: ", stderr);
+		std::vfprintf(stderr, fmt, args);
+		write_alias_chain(stderr);
+	}
+	va_end(args);
+	std::fputc('\n', stderr);
 }
 
-// Up to `most` hex digits from `text`, advanced past them. None is zero.
-uint32_t read_hex(const char*& text, int most) noexcept {
-	uint32_t value = 0;
-	for (int d = 0; d < most; ++d) {
-		const int digit = hex_digit(*text);
-		if (digit < 0)
-			break;
-		value = (value << 4) | static_cast<uint32_t>(digit);
-		++text;
+// The value of an option that takes one: the rest of this word, or the next
+// word. `letter` is left on the word's last byte, so the cluster ends there.
+// Null when there is neither.
+const char* option_value(const char*& letter, char**& operand) noexcept {
+	const char* value = letter + 1;
+	if (*value == '\0') {
+		if (operand[1] == nullptr)
+			return nullptr;
+		value = *++operand;
 	}
+	letter = value + std::strlen(value) - 1;
 	return value;
 }
 
-// zsh's `ucs4tomb`: UTF-8 as RFC 2279 wrote it, up to six bytes and 31 bits,
-// so every value `\U` can spell has an encoding.
-void put_utf8(output_sink& sink, uint32_t code) {
-	char out[6];
-	int length = 1;
-	if (code < 0x80) {
-		out[0] = static_cast<char>(code);
-	} else {
-		static constexpr uint32_t kLimit[] = {0x800, 0x10000, 0x200000, 0x4000000};
-		static constexpr unsigned char kLead[] = {0xc0, 0xe0, 0xf0, 0xf8, 0xfc};
-		length = 2;
-		while (length - 2 < 4 && code >= kLimit[length - 2])
-			++length;
-		for (int i = length - 1; i > 0; --i) {
-			out[i] = static_cast<char>(0x80 | (code & 0x3f));
-			code >>= 6;
-		}
-		out[0] = static_cast<char>(kLead[length - 2] | code);
+// A count zsh reads with zstrtol: the whole word, or `complaint`, status 1.
+bool read_count(const shell_state& state, const char* text, int& count,
+                const char* complaint) {
+	const numeric_result n = parse_integer(std::string_view{text}, numeric_site::print_count);
+	if (n.status == numeric_parse::not_a_number) {
+		complain(state, complaint, text);
+		return false;
 	}
-	sink.put(std::string_view{out, static_cast<size_t>(length)});
+	count = static_cast<int>(n.value);
+	return true;
 }
 
-// One argument, escapes decoded, straight to standard output - no buffer, so a
-// warm `print` costs what a warm `echo` does. False when it met `\c`.
+// Characters, for a column's width: UTF-8 continuation bytes take none.
+size_t width_of(std::string_view text) noexcept {
+	size_t width = 0;
+	for (const char c : text)
+		width += (static_cast<unsigned char>(c) & 0xc0) != 0x80 ? 1 : 0;
+	return width;
+}
+
+void pad(output_sink& out, size_t from, size_t to) {
+	for (; from < to; ++from)
+		out.put(' ');
+}
+
+// -x and -X, over one piece of output. `column` carries across pieces; a piece
+// that is an argument starts `leading`, as does every line.
+struct tab_expander {
+	int stop;
+	bool all;
+	size_t column = 0;
+
+	void put(output_sink& out, std::string_view text, bool argument) {
+		bool leading = argument;
+		for (const char c : text) {
+			if (c == '\t') {
+				const size_t to = (column / static_cast<size_t>(stop) + 1) * static_cast<size_t>(stop);
+				if (all || leading)
+					pad(out, column, to);
+				else
+					out.put('\t');
+				column = to;
+				continue;
+			}
+			out.put(c);
+			if (c == '\n') {
+				column = 0;
+				leading = true;
+				continue;
+			}
+			leading = false;
+			if (c != '\0' && (static_cast<unsigned char>(c) & 0xc0) != 0x80)
+				++column;
+		}
+	}
+};
+
+int compare_bytes(std::string_view a, std::string_view b, bool fold) noexcept {
+	if (!fold)
+		return a.compare(b);
+	const size_t n = std::min(a.size(), b.size());
+	for (size_t i = 0; i < n; ++i) {
+		auto x = static_cast<unsigned char>(a[i]);
+		auto y = static_cast<unsigned char>(b[i]);
+		if (x >= 'A' && x <= 'Z')
+			x = static_cast<unsigned char>(x + 32);
+		if (y >= 'A' && y <= 'Z')
+			y = static_cast<unsigned char>(y + 32);
+		if (x != y)
+			return x < y ? -1 : 1;
+	}
+	return a.size() < b.size() ? -1 : a.size() > b.size() ? 1 : 0;
+}
+
+} // namespace
+
+// One argument, escapes decoded, straight to the sink. False when it met `\c`.
 //
 // `echo` reads zsh's GETKEYS_ECHO set (#341), which differs from print's in
 // three ways: an unknown escape KEEPS its backslash (`\q` is `\q`), octal is
 // `\0` and up to three more digits (`\0101` is `A`, `\101` is itself), and
-// `\M`, `\C` and `\E` are unknown.
-bool put_decoded(output_sink& sink, const char* text, bool echo = false) {
+// `\M`, `\C` and `\E` are unknown. printf's zsh `%b` reads echo's set, but `\E`
+// is ESC there, lesh's reading since #299.
+bool put_decoded(output_sink& sink, const char* text, escape_set set) {
+	const bool echo = set != escape_set::print;
 	// zsh's getkeystring: `meta` is 2 when `\C` came first, so the high bit is
 	// set BEFORE the control mask and `\C-\M-?` is 0x9f where `\M-\C-?` is 0xff.
 	int meta = 0;
@@ -162,7 +279,8 @@ bool put_decoded(output_sink& sink, const char* text, bool echo = false) {
 		}
 		if (echo) {
 			const char e = *text;
-			if (e == 'M' || e == 'C' || e == 'E' || (e >= '1' && e <= '7')) {
+			if (e == 'M' || e == 'C' || (e == 'E' && set == escape_set::echo) ||
+			    (e >= '1' && e <= '7')) {
 				put('\\');   // unknown to echo: the byte after prints as text
 				continue;
 			}
@@ -190,7 +308,7 @@ bool put_decoded(output_sink& sink, const char* text, bool echo = false) {
 				continue;
 			case 'x':
 				++text;
-				put(static_cast<int>(read_hex(text, 2)));
+				put(static_cast<int>(escape::read_hex(text, 2)));
 				continue;
 			case 'u':
 			case 'U': {
@@ -198,7 +316,9 @@ bool put_decoded(output_sink& sink, const char* text, bool echo = false) {
 				++text;
 				meta = 0;
 				control = false;
-				put_utf8(sink, read_hex(text, most));
+				char bytes[6];
+				const int length = escape::encode_utf8(escape::read_hex(text, most), bytes);
+				sink.put(std::string_view{bytes, static_cast<size_t>(length)});
 				continue;
 			}
 			default: {
@@ -215,6 +335,189 @@ bool put_decoded(output_sink& sink, const char* text, bool echo = false) {
 			}
 		}
 	}
+}
+
+namespace {
+
+// -c and -C: the words in `columns` columns of the widest word's width plus
+// two, filled down - or across with -a - as zsh's bin_print lays them out. A
+// cell is padded when another follows it in its row, and across, whenever it is
+// not in the last column.
+void put_columns(output_sink& out, const tl::vector<std::string_view>& words, size_t columns,
+                 size_t cell, bool across, char end_of_row) {
+	const size_t count = words.size();
+	const size_t rows = (count + columns - 1) / columns;
+	for (size_t row = 0; row < rows; ++row) {
+		if (across) {
+			for (size_t column = 0; column < columns; ++column) {
+				const size_t i = row * columns + column;
+				if (i >= count)
+					break;
+				out.put(words[i]);
+				if (column + 1 < columns)
+					pad(out, width_of(words[i]), cell);
+			}
+		} else {
+			for (size_t i = row; i < count; i += rows) {
+				out.put(words[i]);
+				if (i + rows < count)
+					pad(out, width_of(words[i]), cell);
+			}
+		}
+		out.put(end_of_row);
+	}
+}
+
+// The width -c fills: $COLUMNS, or the terminal's when it is unset, or 0 - one
+// column - off a terminal, which is what zsh's $COLUMNS is there.
+size_t terminal_columns(const shell_state& state) {
+	std::string_view value;
+	if (state.lookup("COLUMNS", value)) {
+		const numeric_result n = parse_integer(value, numeric_site::line_length);
+		return n.status == numeric_parse::not_a_number ? 0 : static_cast<size_t>(n.value);
+	}
+	winsize size{};
+	if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0)
+		return size.ws_col;
+	return 0;
+}
+
+// EVERYTHING BUT THE FAST PATH: the arguments built first - matched, decoded,
+// expanded, abbreviated, sorted - then printed by format, in columns, or joined.
+// `measured` and `pass_ends` are -f's, for an array -v.
+int print_slow(shell_state& state, const print_opts& o, char** args, output_sink& out,
+               const tl::string* measured, tl::vector<size_t>* pass_ends) {
+	const char* pattern = nullptr;
+	if (o.match) {
+		if (*args == nullptr) {
+			complain(state, "no pattern specified");
+			return 1;
+		}
+		pattern = *args++;
+	}
+
+	// One buffer, each argument followed by a NUL so -f can hand them on as C
+	// strings; the views are taken once it has stopped growing.
+	tl::string text;
+	tl::vector<size_t> starts;
+	bool truncated = false;
+	{
+		tl::string decoded;
+		tl::string expanded;
+		const std::string_view home = o.directories ? state.home_directory() : std::string_view{};
+		for (char** a = args; *a != nullptr && !truncated; ++a) {
+			if (pattern != nullptr && !pattern_match(std::string_view{pattern}, std::string_view{*a}))
+				continue;
+			std::string_view word{*a};
+			if (o.format == nullptr && o.decodes()) {
+				decoded.clear();
+				output_sink into{&decoded};
+				truncated = !put_decoded(into, *a, escape_set::print);
+				word = decoded.view();
+			}
+			if (o.prompt) {
+				expanded.clear();
+				expand_prompt(state, word, prompt_expansion::full, expanded);
+				word = expanded.view();
+			}
+			starts.push_back(text.size());
+			if (!home.empty() && home != "/" && word.starts_with(home) &&
+			    (word.size() == home.size() || word[home.size()] == '/')) {
+				text.push_back('~');
+				word.remove_prefix(home.size());
+			}
+			text.append(word);
+			text.push_back('\0');
+		}
+	}
+	tl::vector<std::string_view> words;
+	for (size_t i = 0; i < starts.size(); ++i) {
+		const size_t end = i + 1 < starts.size() ? starts[i + 1] : text.size();
+		words.push_back(std::string_view{text.data() + starts[i], end - starts[i] - 1});
+	}
+
+	if (o.sort && words.size() > 1) {
+		tl::vector<size_t> order;
+		for (size_t i = 0; i < words.size(); ++i)
+			order.push_back(i);
+		std::sort(order.begin(), order.end(), [&](size_t x, size_t y) {
+			const int c = compare_bytes(words[x], words[y], o.fold);
+			if (c == 0)
+				return x < y;
+			return o.descending ? c > 0 : c < 0;
+		});
+		tl::vector<std::string_view> sorted;
+		for (const size_t i : order)
+			sorted.push_back(words[i]);
+		words = sorted;
+	}
+
+	if (o.format != nullptr) {
+		if ((o.match || o.sort) && words.empty())
+			return 0;
+		tl::vector<char*> pointers;
+		for (const std::string_view w : words)
+			pointers.push_back(const_cast<char*>(w.data()));
+		pointers.push_back(nullptr);
+		return run_printf(state, "print", true, o.format, pointers.data(), out, measured, pass_ends)
+		    .status;
+	}
+
+	if (o.columns || o.column_count != nullptr) {
+		int requested = 0;
+		if (o.column_count != nullptr) {
+			if (!read_count(state, o.column_count, requested, "number expected after -C: %s"))
+				return 1;
+			if (requested <= 0) {
+				complain(state, "invalid number of columns: %s", o.column_count);
+				return 1;
+			}
+		}
+		const char end_of_row = o.nul ? '\0' : '\n';
+		if (words.empty())
+			return 0;   // no rows at all, so not even a newline
+		size_t widest = 0;
+		for (const std::string_view w : words)
+			widest = std::max(widest, width_of(w));
+		const size_t cell = widest + 2;
+		size_t columns = static_cast<size_t>(requested);
+		if (o.column_count == nullptr) {
+			columns = (terminal_columns(state) + 1) / cell;
+			if (columns == 0)
+				columns = 1;
+		}
+		put_columns(out, words, columns, cell, o.across, end_of_row);
+		return 0;
+	}
+
+	int stop = 0;
+	if (o.tab_stop != nullptr) {
+		if (!read_count(state, o.tab_stop, stop, "positive integer expected after -x: %s"))
+			return 1;
+		if (stop <= 0) {
+			complain(state, "positive integer expected after -x: %s", o.tab_stop);
+			return 1;
+		}
+	}
+	const char separator = o.lines ? '\n' : o.nul ? '\0' : ' ';
+	tab_expander tabs{stop, o.all_tabs};
+	for (size_t i = 0; i < words.size(); ++i) {
+		if (i != 0) {
+			if (stop != 0)
+				tabs.put(out, std::string_view{&separator, 1}, false);
+			else
+				out.put(separator);
+		}
+		if (stop != 0)
+			tabs.put(out, words[i], true);
+		else
+			out.put(words[i]);
+	}
+	// -v leaves the terminator off, except -l's newline: zsh's `print -v x -l a`
+	// assigns `a` and a newline.
+	if (!truncated && !o.no_newline && (o.var == nullptr || o.lines))
+		out.put(o.nul ? '\0' : '\n');
+	return 0;
 }
 
 } // namespace
@@ -249,7 +552,7 @@ builtin_result zsh_echo(shell_state& state, char** argv, bool bsd) {
 			out.put(' ');
 		if (!decode)
 			out.put(*a);
-		else if (!put_decoded(out, *a, /*echo=*/true))
+		else if (!put_decoded(out, *a, escape_set::echo))
 			return {0};   // `\c`: nothing more, not even the newline
 	}
 	if (newline)
@@ -264,6 +567,21 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 		const char* word = *operand;
 		if (word[0] != '-')
 			break;
+		if (o.bsd) {
+			// BSD echo: a lone `-` ends the options, a word of `n` and `e` is
+			// options, and any other word is the first argument.
+			if (word[1] == '\0') {
+				++operand;
+				break;
+			}
+			if (word[std::strspn(word + 1, "ne") + 1] != '\0')
+				break;
+			for (const char* letter = word + 1; *letter != '\0'; ++letter) {
+				o.no_newline = o.no_newline || *letter == 'n';
+				o.bsd_escapes = o.bsd_escapes || *letter == 'e';
+			}
+			continue;
+		}
 		if (word[1] == '\0' || (word[1] == '-' && word[2] == '\0')) {
 			++operand;   // `-` and `--` end the options and are consumed
 			break;
@@ -278,6 +596,17 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 				case 'n': o.no_newline = true; break;
 				case 'N': o.nul = true; break;
 				case 'P': o.prompt = true; break;
+				case 'R': o.bsd = true; break;
+				case 'o': o.sort = true; break;
+				case 'O':
+					o.sort = true;
+					o.descending = true;
+					break;
+				case 'i': o.fold = true; break;
+				case 'm': o.match = true; break;
+				case 'D': o.directories = true; break;
+				case 'c': o.columns = true; break;
+				case 'a': o.across = true; break;
 				case 'p':
 					// The coprocess's input (job_keywords.cpp).
 					if (state.coprocess().write < 0) {
@@ -286,20 +615,37 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 					}
 					o.fd = state.coprocess().write;
 					break;
-				case 'u': {
-					// `-u N`, `-uN`: the descriptor, the rest of this word or the
-					// next one, as zsh reads it.
-					const char* digits = letter + 1;
-					if (*digits == '\0' && operand[1] != nullptr)
-						digits = *++operand;
-					const std::string_view text{digits};
-					const numeric_result fd = parse_integer(text, numeric_site::print_descriptor);
-					if (fd.status != numeric_parse::ok) {
-						report("print: number expected after -u: %s", digits);
+				case 'C':
+				case 'f':
+				case 'u':
+				case 'v':
+				case 'x':
+				case 'X': {
+					const char option = *letter;
+					const char* value = option_value(letter, operand);
+					if (value == nullptr) {
+						complain(state, "argument expected: -%c", option);
 						return {1};
 					}
-					o.fd = static_cast<int>(fd.value);
-					letter = digits + text.size() - 1;
+					if (option == 'C') {
+						o.column_count = value;
+					} else if (option == 'f') {
+						o.format = value;
+					} else if (option == 'v') {
+						o.var = value;
+					} else if (option == 'u') {
+						// `-u N`, `-uN`: the descriptor, as zsh reads it.
+						const numeric_result fd =
+							parse_integer(std::string_view{value}, numeric_site::print_descriptor);
+						if (fd.status != numeric_parse::ok) {
+							report("print: number expected after -u: %s", value);
+							return {1};
+						}
+						o.fd = static_cast<int>(fd.value);
+					} else {
+						o.tab_stop = value;
+						o.all_tabs = option == 'X';
+					}
 					break;
 				}
 				default:
@@ -313,42 +659,56 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 		}
 	}
 
-	// Another descriptor's text is built whole and written once.
+	// Another descriptor's text, or a variable's, is built whole first.
 	tl::string other;
-	output_sink out{o.fd != 1 ? &other : state.captured_output()};
-	const char separator = o.lines ? '\n' : o.nul ? '\0' : ' ';
-	bool terminate = !o.no_newline;
-	// -P EXPANDS WHAT THE ESCAPES LEFT, as zsh's does: `print -P '\x25n'` is
-	// the user name. Into a string first, then through runtime/prompt_escapes.h.
-	tl::string decoded;
-	tl::string expanded;
-	for (char** a = operand; *a != nullptr; ++a) {
-		if (a != operand)
-			out.put(separator);
-		if (o.prompt) {
-			decoded.clear();
-			output_sink into{&decoded};
-			bool more = true;
-			if (o.raw)
-				into.put(*a);
-			else
-				more = put_decoded(into, *a);
-			expanded.clear();
-			expand_prompt(state, decoded.view(), prompt_expansion::full, expanded);
-			out.put(expanded.view());
-			if (!more) {
-				terminate = false;
+	output_sink out{o.var != nullptr || o.fd != 1 ? &other : state.captured_output()};
+	int status = 0;
+	if (o.slow()) {
+		tl::vector<size_t> pass_ends;
+		status = print_slow(state, o, operand, out, &other,
+		                    o.var != nullptr && o.format != nullptr ? &pass_ends : nullptr);
+		if (o.var != nullptr) {
+			if (status == 0 &&
+			    !assign_printed(state, "print", o.var, other, &pass_ends, true))
+				return {1};
+			return {status};
+		}
+	} else {
+		const char separator = o.lines ? '\n' : o.nul ? '\0' : ' ';
+		const bool decode = o.decodes();
+		bool terminate = !o.no_newline;
+		// -P EXPANDS WHAT THE ESCAPES LEFT, as zsh's does: `print -P '\x25n'` is
+		// the user name. Into a string first, then through runtime/prompt_escapes.h.
+		tl::string decoded;
+		tl::string expanded;
+		for (char** a = operand; *a != nullptr; ++a) {
+			if (a != operand)
+				out.put(separator);
+			if (o.prompt) {
+				decoded.clear();
+				output_sink into{&decoded};
+				bool more = true;
+				if (!decode)
+					into.put(*a);
+				else
+					more = put_decoded(into, *a, escape_set::print);
+				expanded.clear();
+				expand_prompt(state, decoded.view(), prompt_expansion::full, expanded);
+				out.put(expanded.view());
+				if (!more) {
+					terminate = false;
+					break;
+				}
+			} else if (!decode) {
+				out.put(*a);
+			} else if (!put_decoded(out, *a, escape_set::print)) {
+				terminate = false;   // `\c`: nothing more, not even the terminator
 				break;
 			}
-		} else if (o.raw) {
-			out.put(*a);
-		} else if (!put_decoded(out, *a)) {
-			terminate = false;   // `\c`: nothing more, not even the terminator
-			break;
 		}
+		if (terminate)
+			out.put(o.nul ? '\0' : '\n');
 	}
-	if (terminate)
-		out.put(o.nul ? '\0' : '\n');
 	if (o.fd != 1) {
 		std::fflush(stdout);
 		for (size_t at = 0; at < other.size();) {
@@ -362,7 +722,7 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 			at += static_cast<size_t>(wrote);
 		}
 	}
-	return {0};
+	return {status};
 }
 
 } // namespace lesh::runtime

@@ -122,10 +122,27 @@ TEST_F(PrintTest, DashUWritesToTheDescriptorItNames) {
 	EXPECT_EQ(status, 1);
 }
 
+// The options that build the arguments first: what each one leaves.
+TEST_F(PrintTest, TheSlowPathOptions) {
+	EXPECT_EQ(capture("print -R -n a -r 'b\\t'; print -R -e 'c\\t'"), "a -r b\\tc\t\n");
+	EXPECT_EQ(capture("print -m '[0-9]' one 2 three 4"), "2 4\n");
+	EXPECT_EQ(capture("print -o b C a; print -O b C a; print -io b C a"), "C a b\nb a C\na b C\n");
+	EXPECT_EQ(capture("print -C2 a b c; print -aC2 a b c"), "a  c\nb\na  b\nc  \n")
+		<< "across pads every cell outside the last column, as zsh does";
+	EXPECT_EQ(capture("print -X4 'a\\tb'"), "a   b\n");
+	EXPECT_EQ(capture("print -f '<%s>' a b"), "<a><b>");
+	EXPECT_EQ(capture("print -v x a b; print -r -- \"[$x]\""), "[a b]\n");
+	EXPECT_EQ(capture("HOME=/h; print -D /h/x /hx"), "~/x /hx\n");
+	int status = -1;
+	EXPECT_EQ(capture("print -f", &status), "");
+	EXPECT_EQ(status, 1);
+	EXPECT_EQ(capture("print -C 0 a", &status), "");
+	EXPECT_EQ(status, 1);
+}
+
 TEST_F(PrintTest, RefusedOptionsPrintNothingAndFailWithTwo) {
 	int status = -1;
-	for (const char* letter : {"z", "s", "f", "a", "c", "C", "o", "O", "i", "m", "R",
-	                           "b", "D", "v", "x", "X", "S"}) {
+	for (const char* letter : {"z", "s", "b", "S"}) {
 		EXPECT_EQ(capture(std::string("print -l") + letter + " a", &status), "") << letter;
 		EXPECT_EQ(status, 2) << letter;
 	}
