@@ -180,6 +180,14 @@ run every case twice, and `UiPty`'s harness takes the value as its third
 constructor argument. Unset is the fiber. If a hang or a fork-related sanitizer
 report ever appears under a command, this variable is the first bisect.
 
+**`LESH_TYPEAHEAD=bytes` forces per-byte terminal reads** (#264). Keys typed after
+the Enter that starts a command reach the command: on macOS the loop pushes the
+leftover bytes back with TIOCSTI after leaving raw mode (re-encoded to legacy
+bytes under kitty); where TIOCSTI is refused (Linux 6.2+ without
+`legacy_tiocsti`) it reads one byte at a time outside a paste and stops after
+Enter. The variable forces the second mode on macOS; `UiPty` passes it through
+`typeahead_scope`.
+
 **`LESH_SPAWN=fork` puts every external command back on fork+exec** (#290).
 Unset, a simple command with no terminal to hand over starts with `posix_spawn`:
 a script, `lesh -c`, and the commands inside a `&` job or a `$( )`. Since #352
