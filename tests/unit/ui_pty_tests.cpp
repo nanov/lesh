@@ -2945,7 +2945,14 @@ TEST(UiPty, ControlCEndsAScriptAndTheCommandItIsWaitingOn) {
 	for (std::size_t at = 0; at < runners.size(); ++at) {
 		const std::string tag = std::to_string(at);
 		std::remove(pid_file.c_str());
-		shell.type(runners[at] + " ~/script.sh; echo status" + tag + "=$((0 + $?))\r");
+		// The status is asked for on a line of its own, after the parent's next
+		// prompt. Written as `script; echo $?`, the answer depended on the PARENT:
+		// bash, macOS's /bin/sh, goes on with the list after its job dies of
+		// SIGINT, while an interactive dash - Linux's /bin/sh - abandons the rest
+		// of the line, so the echo never ran for either runner (#364). Both set
+		// `$?` to 130 either way, and that is the runner's status this reads.
+		const std::size_t prompts = shell.count_of("parent$ ");
+		shell.type(runners[at] + " ~/script.sh\r");
 		ASSERT_TRUE(shell.wait_for("started", at + 1)) << runners[at] << ": " << shell.seen();
 		// The sleep is running once its pid is written; the Ctrl-C must land then.
 		pid_t sleep_pid = 0;
@@ -2956,6 +2963,8 @@ TEST(UiPty, ControlCEndsAScriptAndTheCommandItIsWaitingOn) {
 		ASSERT_GT(sleep_pid, 0) << runners[at] << ": " << shell.seen();
 		std::this_thread::sleep_for(std::chrono::milliseconds{100});
 		shell.type("\x03");
+		ASSERT_TRUE(shell.wait_for("parent$ ", prompts + 1)) << runners[at] << ": " << shell.seen();
+		shell.type("echo status" + tag + "=$((0 + $?))\r");
 		EXPECT_TRUE(shell.wait_for("status" + tag + "=130"))
 			<< runners[at] << ": " << shell.seen();
 		bool gone = false;
