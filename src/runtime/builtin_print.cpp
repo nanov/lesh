@@ -16,7 +16,9 @@
 //   - A `-` inside a cluster is skipped: `print -n- a` is `print -n a`.
 //   - A word starting with `+` is an operand: `print +n` prints `+n`.
 //
-// THE REST OF ZSH'S LETTERS ARE REFUSED, NOT HALF-DONE. -P, -z, -s, -u, -f, -a,
+// -u N writes to descriptor N (#368), which add-zsh-hook's usage needs.
+//
+// THE REST OF ZSH'S LETTERS ARE REFUSED, NOT HALF-DONE. -P, -z, -s, -f, -a,
 // -c, -C, -o, -O, -i, -m, -R, -b, -D, -v, -x, -X, -S and -p are real options in
 // zsh: each says it is not supported here, status 2, and nothing is printed. A
 // letter zsh does not know either is `Illegal option`, status 2 as every lesh
@@ -45,10 +47,13 @@
 #include "runtime/escape.h"
 #include "runtime/output_sink.h"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string_view>
+#include <unistd.h>
 
 namespace lesh::runtime {
 
@@ -57,13 +62,14 @@ namespace {
 constexpr int kUsage = 2;
 
 // zsh's options this builtin knows and refuses.
-constexpr std::string_view kNotSupported = "PzsufacCoOimRbDvxXSp";
+constexpr std::string_view kNotSupported = "PzsfacCoOimRbDvxXSp";
 
 struct print_opts {
 	bool raw = false;          // -r: no escapes
 	bool lines = false;        // -l: one argument per line
 	bool no_newline = false;   // -n: no terminator
 	bool nul = false;          // -N: NUL-separated and NUL-terminated
+	int fd = 1;                // -u N: to descriptor N (#368)
 };
 
 int hex_digit(char c) noexcept {
@@ -266,6 +272,22 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 				case 'l': o.lines = true; break;
 				case 'n': o.no_newline = true; break;
 				case 'N': o.nul = true; break;
+				case 'u': {
+					// `-u N`, `-uN`: the descriptor, the rest of this word or the
+					// next one, as zsh reads it.
+					const char* digits = letter + 1;
+					if (*digits == '\0' && operand[1] != nullptr)
+						digits = *++operand;
+					char* end = nullptr;
+					const long fd = std::strtol(digits, &end, 10);
+					if (*digits == '\0' || *end != '\0' || fd < 0 || fd > 1024) {
+						report("print: number expected after -u: %s", digits);
+						return {1};
+					}
+					o.fd = static_cast<int>(fd);
+					letter = end - 1;
+					break;
+				}
 				default:
 					if (kNotSupported.find(*letter) != std::string_view::npos) {
 						report("print: -%c: option not supported", *letter);
@@ -277,18 +299,36 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 		}
 	}
 
-	output_sink out{state.captured_output()};
+	// Another descriptor's text is built whole and written once.
+	tl::string other;
+	output_sink out{o.fd != 1 ? &other : state.captured_output()};
 	const char separator = o.lines ? '\n' : o.nul ? '\0' : ' ';
+	bool terminate = !o.no_newline;
 	for (char** a = operand; *a != nullptr; ++a) {
 		if (a != operand)
 			out.put(separator);
-		if (o.raw)
+		if (o.raw) {
 			out.put(*a);
-		else if (!put_decoded(out, *a))
-			return {0};   // `\c`: nothing more, not even the terminator
+		} else if (!put_decoded(out, *a)) {
+			terminate = false;   // `\c`: nothing more, not even the terminator
+			break;
+		}
 	}
-	if (!o.no_newline)
+	if (terminate)
 		out.put(o.nul ? '\0' : '\n');
+	if (o.fd != 1) {
+		std::fflush(stdout);
+		for (size_t at = 0; at < other.size();) {
+			const ssize_t wrote = ::write(o.fd, other.data() + at, other.size() - at);
+			if (wrote < 0 && errno == EINTR)
+				continue;
+			if (wrote <= 0) {
+				report("print: write error: %s", std::strerror(errno));
+				return {1};
+			}
+			at += static_cast<size_t>(wrote);
+		}
+	}
 	return {0};
 }
 

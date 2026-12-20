@@ -549,12 +549,10 @@ private:
 	// Scores a visit when the logical `$PWD` is not the one the last boundary
 	// saw (#251).
 	void note_working_directory();
-	// THE ZSH HOOK FUNCTIONS (#260): runs the shell function `name`, with `arg`
-	// as `$1` when given, if it is defined - a flag check when it is not - and
-	// puts `$?` back as it found it.
-	void run_hook_function(runtime::shell_state::hook_function which, std::string_view name,
-	                       const std::string_view* arg);
-	// `precmd`: the function, then the Lua subscribers, before a prompt.
+	// `periodic` and `periodic_functions` (#368): before a prompt, once $PERIOD
+	// seconds have passed since they last ran.
+	void run_periodic();
+	// `precmd`: the function, its Array, then the Lua subscribers, before a prompt.
 	void before_prompt(int status, std::uint64_t duration_ms);
 	// THE EDITOR'S SETTINGS (#262), brought in line with `set -o` at a command
 	// boundary: the highlighter and the autosuggester registered or unregistered
@@ -703,8 +701,8 @@ private:
 	bool _visited_seeded = false;
 	// The `chpwd` event's `old`, copied before `_visited_pwd` moves on (#260).
 	tl::small_string _previous_pwd;
-	// A hook function's call line, built here so a warm one reuses the storage.
-	tl::small_string _hook_call;
+	// When `periodic` last ran (#368), in seconds; zero before the first run.
+	std::int64_t _periodic_at = 0;
 
 	bool _cancelled = false;
 	// Scratch for the accept action, and scratch for the prompt. Members so
@@ -1345,9 +1343,10 @@ void session::note_working_directory() {
 		return;
 	if (_visited_seeded && pwd == _visited_pwd)
 		return;
+	// The `chpwd` FUNCTION and `chpwd_functions` are not run here: `cd` runs
+	// them itself, in a script as at the prompt, as zsh does (#368).
 	const bool first = !_visited_seeded;
-	const bool hooked = _state.hooked(LESH_HOOK_CHPWD)
-	                    || _state.has_hook_function(runtime::shell_state::hook_function::chpwd);
+	const bool hooked = _state.hooked(LESH_HOOK_CHPWD);
 	if (hooked && !first)
 		_previous_pwd.swap(_visited_pwd);
 	_visited_pwd.assign(pwd);
@@ -1355,18 +1354,13 @@ void session::note_working_directory() {
 	if (first)
 		return;
 	if (hooked) {
-		// The function first, then the subscribers, as zsh runs `chpwd` before
-		// `chpwd_functions`. A copy of the new directory: the function may move.
-		run_hook_function(runtime::shell_state::hook_function::chpwd, "chpwd", nullptr);
-		if (_state.hooked(LESH_HOOK_CHPWD)) {
-			lesh_hook_event ev{};
-			ev.event = LESH_HOOK_CHPWD;
-			ev.old_dir = _previous_pwd.data();
-			ev.old_dir_len = _previous_pwd.size();
-			ev.new_dir = _visited_pwd.data();
-			ev.new_dir_len = _visited_pwd.size();
-			_state.run_hooks(ev);
-		}
+		lesh_hook_event ev{};
+		ev.event = LESH_HOOK_CHPWD;
+		ev.old_dir = _previous_pwd.data();
+		ev.old_dir_len = _previous_pwd.size();
+		ev.new_dir = _visited_pwd.data();
+		ev.new_dir_len = _visited_pwd.size();
+		_state.run_hooks(ev);
 	}
 	if (_providers.directories == nullptr)
 		return;
@@ -1376,30 +1370,32 @@ void session::note_working_directory() {
 	_providers.directories->visit(_visited_pwd, unix_seconds(), home);
 }
 
-void session::run_hook_function(runtime::shell_state::hook_function which, std::string_view name,
-                                const std::string_view* arg) {
-	if (!_state.has_hook_function(which))
+void session::run_periodic() {
+	// zsh's rule: one period for the function and its Array together, run only
+	// when $PERIOD is a positive count and more than that many seconds have
+	// passed - the first prompt included - and the clock restarts when they ran.
+	std::string_view text;
+	if (!_state.lookup(std::string_view{"PERIOD"}, text) || text.empty())
 		return;
-	// BY NAME, QUOTED, through the executor's door - `run_function`'s way - with
-	// the argument single-quoted, so nothing in the line is expanded twice.
-	_hook_call.assign(name);
-	if (arg != nullptr) {
-		_hook_call += " '";
-		for (const char c : *arg) {
-			if (c == '\'')
-				_hook_call += "'\\''";
-			else
-				_hook_call += c;
-		}
-		_hook_call += '\'';
+	std::int64_t period = 0;
+	for (const char c : text) {
+		if (c < '0' || c > '9' || period > 1'000'000'000)
+			return;
+		period = period * 10 + (c - '0');
 	}
-	const int status_before = _state.last_status();
-	(void)_executor.run_input(_hook_call, false);
-	_state.set_last_status(status_before);
+	const auto now = static_cast<std::int64_t>(unix_seconds());
+	if (period <= 0 || now <= _periodic_at + period)
+		return;
+	_state.run_hook(runtime::shell_state::hook_function::periodic);
+	_periodic_at = now;
 }
 
 void session::before_prompt(int status, std::uint64_t duration_ms) {
-	run_hook_function(runtime::shell_state::hook_function::precmd, "precmd", nullptr);
+	// zsh's preprompt order: `precmd`, then `periodic` (#368). Each is one
+	// flag test when nothing is defined.
+	_state.run_hook(runtime::shell_state::hook_function::precmd);
+	if (_state.has_hook(runtime::shell_state::hook_function::periodic)) [[unlikely]]
+		run_periodic();
 	if (!_state.hooked(LESH_HOOK_PRECMD))
 		return;
 	lesh_hook_event ev{};
@@ -1495,9 +1491,14 @@ std::int32_t session::execute(std::string_view line) {
 		// what a user means by "how long did that take", and it is measured here
 		// because this call is the only side that knows when the command began and
 		// when it ended - the loop is inside it for the whole of it.
-		// `preexec` (#260): the function with the line as `$1`, then the Lua
-		// subscribers - each a flag check when there is none.
-		run_hook_function(runtime::shell_state::hook_function::preexec, "preexec", &line);
+		// `preexec` (#260): the function, then `preexec_functions` (#368), then
+		// the Lua subscribers - each a flag check when there is none. zsh's
+		// three arguments are the line as typed, a one-line summary of it and
+		// the full text; lesh passes the line as typed for all three.
+		if (_state.has_hook(runtime::shell_state::hook_function::preexec)) [[unlikely]] {
+			const std::string_view args[] = {line, line, line};
+			_state.run_hook(runtime::shell_state::hook_function::preexec, args);
+		}
 		if (_state.hooked(LESH_HOOK_PREEXEC)) {
 			lesh_hook_event ev{};
 			ev.event = LESH_HOOK_PREEXEC;

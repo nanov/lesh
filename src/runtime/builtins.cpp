@@ -139,6 +139,7 @@ enum class cd_mode {
 struct directory_opts {
 	cd_mode mode = cd_mode::logical;   // POSIX: the default is -L
 	bool require_pwd = false;          // -e
+	bool quiet = false;                // cd -q: no chpwd (#368)
 };
 
 constexpr auto kCd = args::spec<directory_opts>(
@@ -147,7 +148,9 @@ constexpr auto kCd = args::spec<directory_opts>(
 	args::option{'P', args::field<&directory_opts::mode>, cd_mode::physical}
 		.help("resolve .. against the physical working directory"),
 	args::option{'e', args::field<&directory_opts::require_pwd>}
-		.help("with -P, fail when the new working directory cannot be determined"));
+		.help("with -P, fail when the new working directory cannot be determined"),
+	args::option{'q', args::field<&directory_opts::quiet>}
+		.help("do not run the chpwd hook"));
 
 constexpr auto kPwd = args::spec<directory_opts>(
 	args::option{'L', args::field<&directory_opts::mode>, cd_mode::logical}
@@ -473,6 +476,15 @@ builtin_result builtin_cd(shell_state& state, char** argv) {
 	// same as not having moved.
 	if (status == 0 && pwd_unknown && require_pwd)
 		status = 1;
+	// `chpwd` and `chpwd_functions` (#368), in every shell and not only at a
+	// prompt, as zsh runs them from cd itself - `cd .` included, `cd -q` not.
+	// Their status is not cd's, unless the shell is leaving from inside one.
+	// One flag test when there are none.
+	if (!parsed.opts.quiet && state.has_hook(shell_state::hook_function::chpwd)) [[unlikely]] {
+		std::fflush(stdout);
+		if (state.run_hook(shell_state::hook_function::chpwd))
+			return {state.last_status()};
+	}
 	return {status};
 }
 
@@ -895,14 +907,28 @@ builtin_result run_test(std::string_view invoked_as, char** args, size_t count,
 // tl::string and std::vector are the plain tools.
 namespace {
 
-// `cd -- dir`, through the builtin itself.
+// `cd -q -- dir`, through the builtin itself.
 // cd's own diagnostic stands; the status is zsh's 1 rather than cd's 2.
+// Quiet, because zsh runs `chpwd` once the stack has moved too (#368): the
+// caller runs it, through `moved_directory`.
 builtin_result change_directory(shell_state& state, const tl::string& dir) {
 	char cd[] = "cd";
+	char quiet[] = "-q";
 	char dashes[] = "--";
 	tl::string target = dir;
-	char* argv[] = {cd, dashes, target.data(), nullptr};
+	char* argv[] = {cd, quiet, dashes, target.data(), nullptr};
 	return {builtin_cd(state, argv).status != 0 ? 1 : 0};
+}
+
+// The status pushd and popd answer once they moved: 0, or the status the
+// shell leaves with when `chpwd` exited it.
+builtin_result moved_directory(shell_state& state) {
+	if (state.has_hook(shell_state::hook_function::chpwd)) [[unlikely]] {
+		std::fflush(stdout);
+		if (state.run_hook(shell_state::hook_function::chpwd))
+			return {state.last_status()};
+	}
+	return {0};
 }
 
 // One stack entry as `dirs` writes it: under $HOME as `~/...` unless `full`.
@@ -1040,7 +1066,7 @@ builtin_result builtin_pushd(shell_state& state, char** argv) {
 			stack.push_back(std::move(whole[k]));
 		if (state.interactive())
 			print_stack(state, false);
-		return {0};
+		return moved_directory(state);
 	} else {
 		target = argv[i];
 	}
@@ -1053,7 +1079,7 @@ builtin_result builtin_pushd(shell_state& state, char** argv) {
 	stack.insert(stack.begin(), here);
 	if (state.interactive())
 		print_stack(state, false);
-	return {0};
+	return moved_directory(state);
 }
 
 builtin_result builtin_popd(shell_state& state, char** argv) {
@@ -1087,7 +1113,7 @@ builtin_result builtin_popd(shell_state& state, char** argv) {
 	stack.erase(stack.begin());
 	if (state.interactive())
 		print_stack(state, false);
-	return {0};
+	return moved_directory(state);
 }
 
 builtin_result builtin_test(shell_state& state, char** argv) {
@@ -1548,11 +1574,45 @@ void print_variables(const shell_state& state) {
 	}
 }
 
+// `set -A name value...` and `set +A name value...` (#368). Cold: a copy of
+// the old elements is the plain way to keep the ones `+A` does not replace.
+builtin_result set_array_operand(shell_state& state, char** argv) {
+	const std::string_view name{argv[2]};
+	if (!is_name(name)) {
+		report("set: %s: not an identifier", argv[2]);
+		return {1};
+	}
+	tl::vector<tl::string> kept;
+	if (argv[1][0] == '+') {
+		parameter_value old;
+		if (state.lookup_value(name, old) && old.is_array)
+			for (uint32_t i = 0; i < old.elements.count; ++i)
+				kept.emplace_back(old.elements[i]);
+	}
+	tl::vector<std::string_view> values;
+	size_t given = 0;
+	for (char** v = argv + 3; *v != nullptr; ++v, ++given)
+		values.emplace_back(*v);
+	for (size_t i = given; i < kept.size(); ++i)
+		values.emplace_back(kept[i]);
+	if (!state.set_array(name, {values.data(), values.size()})) {
+		shell_state::report_readonly("set", name);
+		return {1};
+	}
+	return {0};
+}
+
 builtin_result builtin_set(shell_state& state, char** argv) {
 	if (argv[1] == nullptr) {
 		print_variables(state);
 		return {0};
 	}
+	// zsh's `set -A name [value...]` and `set +A name [value...]` (#368):
+	// assign an Array, or with `+` overwrite only its first elements.
+	// add-zsh-hook writes its hook Arrays this way.
+	if ((argv[1][0] == '-' || argv[1][0] == '+') && argv[1][1] == 'A' && argv[1][2] == '\0' &&
+	    argv[2] != nullptr) [[unlikely]]
+		return set_array_operand(state, argv);
 
 	// The scan IS the option state, seeded from it. A word that is refused half way
 	// therefore leaves the letters it had already applied applied - `set -x -Z`

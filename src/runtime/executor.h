@@ -101,10 +101,16 @@ public:
 	[[nodiscard]] virtual int run(const syntax::tree& t) = 0;
 };
 
-class tree_walking_executor final : public executor {
+class tree_walking_executor final : public executor, private shell_state::hook_runner {
 public:
+	// Installs itself as the state's hook runner (#368) for as long as it
+	// lives, and puts back the one it displaced.
 	tree_walking_executor(tl::buffer_pool& pool, shell_state& state) noexcept
-		: _pool(pool), _state(state), _runner(*this) {}
+		: _pool(pool), _state(state), _runner(*this),
+		  _displaced_hook_runner(state.exchange_hook_runner(this)) {}
+	~tree_walking_executor() override { (void)_state.exchange_hook_runner(_displaced_hook_runner); }
+	tree_walking_executor(const tree_walking_executor&) = delete;
+	tree_walking_executor& operator=(const tree_walking_executor&) = delete;
 
 	[[nodiscard]] int run(const syntax::tree& t) override;
 
@@ -410,6 +416,14 @@ private:
 	// `eval`'s operand: run_source under zsh's `(eval)` name for a diagnostic.
 	// Out of line so the builtin dispatch that calls it carries no guard.
 	[[gnu::noinline]] int run_eval_builtin(std::string_view source);
+	// zsh's callhookfunc (#368): the hook function, then each function its
+	// `_functions` Array names, in order, with `args`. `$?` is left as it was.
+	bool run_hook(shell_state::hook_function which,
+	              std::span<const std::string_view> args) override;
+	// One hook function by name, through `eval`'s door with every word quoted.
+	void call_hook_function(std::string_view name, std::span<const std::string_view> args);
+	// `zshexit`, on the main shell's way out after the EXIT trap (#368).
+	void run_zshexit(int status);
 	// `autoload` (#347).
 	int run_autoload(char** argv);
 	// `autoload +X`: `name`'s definition read from `file` and installed.
@@ -1012,6 +1026,7 @@ private:
 	tl::buffer_pool& _pool;
 	shell_state& _state;
 	runner_adapter _runner;
+	shell_state::hook_runner* _displaced_hook_runner;
 	// How many command substitutions this executor has completed. Only the DELTA
 	// is ever read: it tells a command with no command name whether it performed a
 	// substitution whose status it must adopt (POSIX 2.9.1).

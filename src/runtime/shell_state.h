@@ -1280,6 +1280,9 @@ public:
 		// runs shell code WITHOUT calling `enter_subshell` would inherit the pointer,
 		// and the fix then is to call this, not to null-check at the boundary.
 		_cooperation = &noop_cooperation();
+		// A FIFTH (#368): the child is not the main shell, whose exit is the one
+		// that runs `zshexit`.
+		_in_subshell = true;
 	}
 
 	[[nodiscard]] signal_state& signals() noexcept { return _signals; }
@@ -1514,13 +1517,62 @@ public:
 	void run_hooks(const lesh_hook_event& event);
 	static constexpr std::uint32_t kHookEvents = 4;
 
-	// THE ZSH HOOK FUNCTIONS (#260): whether `preexec`, `precmd` or `chpwd` is
-	// defined, kept as a bit each by `define_function` and `unset_function`, so
-	// the event site asks a flag rather than the function table.
-	enum class hook_function : std::uint8_t { preexec = 1, precmd = 2, chpwd = 4 };
+	// THE ZSH HOOK FUNCTIONS (#260): whether `preexec`, `precmd`, `chpwd`,
+	// `periodic` or `zshexit` is defined, kept as a bit each by `define_function`
+	// and `unset_function`, so the event site asks a flag rather than the
+	// function table.
+	enum class hook_function : std::uint8_t {
+		preexec = 1, precmd = 2, chpwd = 4, periodic = 8, zshexit = 16
+	};
 	[[nodiscard]] bool has_hook_function(hook_function which) const noexcept {
 		return (_hook_functions & static_cast<std::uint8_t>(which)) != 0;
 	}
+	// AND THEIR ARRAYS (#368), `precmd_functions` and the rest: a bit each,
+	// set by every Array write to the name (`array_target`, the one door) and
+	// cleared by `forget_hook_array` once a top-level run finds it empty. So the
+	// bit says "may be non-empty", and a shell that never wrote one asks nothing.
+	[[nodiscard]] bool has_hook_array(hook_function which) const noexcept {
+		return (_hook_arrays & static_cast<std::uint8_t>(which)) != 0;
+	}
+	void forget_hook_array(hook_function which) noexcept {
+		_hook_arrays &= static_cast<std::uint8_t>(~static_cast<std::uint8_t>(which));
+	}
+	// The function, its array, or both: the whole cost of a hook site nobody
+	// uses is this one test.
+	[[nodiscard]] bool has_hook(hook_function which) const noexcept {
+		return ((_hook_functions | _hook_arrays) & static_cast<std::uint8_t>(which)) != 0;
+	}
+	// The hook's name, `chpwd` for chpwd; its array is that plus `_functions`.
+	[[nodiscard]] static std::string_view hook_name(hook_function which) noexcept;
+
+	// WHAT RUNS A HOOK (#368): zsh's callhookfunc - the function, then each
+	// function its array names - needs the executor, and `cd` is a builtin
+	// that only has the state. The executor installs itself; the state only
+	// points at it.
+	class hook_runner {
+	public:
+		// True when the shell is leaving from inside a hook: `exit`, or errexit.
+		virtual bool run_hook(hook_function which, std::span<const std::string_view> args) = 0;
+
+	protected:
+		~hook_runner() = default;
+	};
+	[[nodiscard]] hook_runner* exchange_hook_runner(hook_runner* runner) noexcept {
+		hook_runner* const was = _hook_runner;
+		_hook_runner = runner;
+		return was;
+	}
+	// Runs the hook when it has a function or an array, one flag test when not.
+	// True when the shell is leaving from inside it, with `last_status()` the
+	// status it leaves with: a builtin that ran it answers that, not its own.
+	bool run_hook(hook_function which, std::span<const std::string_view> args = {}) {
+		if (has_hook(which) && _hook_runner != nullptr) [[unlikely]]
+			return _hook_runner->run_hook(which, args);
+		return false;
+	}
+	// A forked child running shell code (`enter_subshell`): not the main shell,
+	// so not the one `zshexit` belongs to.
+	[[nodiscard]] bool in_subshell() const noexcept { return _in_subshell; }
 
 	// Whether the extension table is CONSULTED. `set -o leshnici`, default on iff
 	// the shell is interactive (src/main.cpp), so the conformance corpus - which
@@ -1847,6 +1899,9 @@ private:
 	std::uint32_t _hook_depth = 0;
 	bool _hooks_removed = false;
 	std::uint8_t _hook_functions = 0;
+	std::uint8_t _hook_arrays = 0;
+	bool _in_subshell = false;
+	hook_runner* _hook_runner = nullptr;
 	// Backing store for option_flags(). Rebuilt on demand and mutable because
 	// parameter_source::option_flags() is const, for the same reason
 	// environment_block() owns its strings: the returned view must outlive the call.

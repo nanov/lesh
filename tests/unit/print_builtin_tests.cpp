@@ -114,7 +114,7 @@ TEST_F(PrintTest, BackslashCEndsEverythingAfterTheSeparator) {
 
 TEST_F(PrintTest, RefusedOptionsPrintNothingAndFailWithTwo) {
 	int status = -1;
-	for (const char* letter : {"P", "z", "s", "u", "f", "a", "c", "C", "o", "O", "i", "m", "R",
+	for (const char* letter : {"P", "z", "s", "f", "a", "c", "C", "o", "O", "i", "m", "R",
 	                           "b", "D", "v", "x", "X", "S", "p"}) {
 		EXPECT_EQ(capture(std::string("print -l") + letter + " a", &status), "") << letter;
 		EXPECT_EQ(status, 2) << letter;

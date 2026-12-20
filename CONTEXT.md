@@ -1391,8 +1391,14 @@ accepted line runs, `precmd` before each prompt (the first one too), `chpwd`
 when a line moved the working directory, `exit` before the shell tears down. A
 Lua hook is a `lesh_hook_add` subscription made by `lesh.on`; a **hook
 function** is a shell function of the same name (`precmd() { ...; }`), zsh's
-form, which runs first. With nothing subscribed and no function defined, an
-event site costs one flag check. A Lua hook owns one event table, refreshed in
+form, which runs first, followed by each function its **hook Array**
+(`precmd_functions`, `preexec_functions`, `chpwd_functions`,
+`periodic_functions`, `zshexit_functions`; #368) names, in order - the Arrays
+add-zsh-hook writes. The shell function and its Array are zsh's, so `chpwd`
+runs from `cd` itself, in a script too, and `zshexit` when the main shell
+exits; the Lua `chpwd` event still fires at the boundary, once per line. With
+nothing subscribed, no function defined and no hook Array written, an event
+site costs one flag check. A Lua hook owns one event table, refreshed in
 place for each call; its first error is printed and later ones are counted.
 _Avoid_: "callback" for a hook; a hook is the subscription, not the function.
 

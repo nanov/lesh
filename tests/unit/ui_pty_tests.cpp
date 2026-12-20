@@ -5603,6 +5603,64 @@ TEST(UiPtyExecution, ZshStyleHookFunctionsRunInBothModes) {
 	}
 }
 
+// The directory zsh's own add-zsh-hook lives in, from the zsh on $PATH, or
+// empty when there is none (#368).
+std::string zsh_add_zsh_hook_directory() {
+	FILE* const pipe =
+		::popen("zsh -fc 'print -r -- ${^fpath}/add-zsh-hook(N[1]:h)' 2>/dev/null", "r");
+	if (pipe == nullptr)
+		return {};
+	std::string out;
+	char chunk[256];
+	while (std::fgets(chunk, sizeof chunk, pipe) != nullptr)
+		out += chunk;
+	(void)::pclose(pipe);
+	while (!out.empty() && (out.back() == '\n' || out.back() == ' '))
+		out.pop_back();
+	return out;
+}
+
+// zsh's add-zsh-hook, unmodified, from zsh's own $fpath (#368): it adds to the
+// hook Arrays, precmd_functions and preexec_functions run at the prompt after
+// the plain functions with preexec's three arguments, and -d takes one away. And
+// `periodic` runs once $PERIOD allows.
+TEST(UiPtyExecution, ZshsAddZshHookDrivesTheHookArraysInBothModes) {
+	const std::string dir = zsh_add_zsh_hook_directory();
+	if (dir.empty())
+		GTEST_SKIP() << "no zsh with add-zsh-hook on $PATH";
+	const std::string rc = std::string{kRc}
+	                       + "fpath=('" + dir + "')\n"
+	                         "autoload -Uz add-zsh-hook\n"
+	                         "precmd() { echo \"FNPOST-$?\"; }\n"
+	                         "foo() { echo \"ARRPOST-$?\"; }\n"
+	                         "pre() { echo \"ARRPRE-$#-$1-$3\"; }\n"
+	                         "add-zsh-hook precmd foo\n"
+	                         "add-zsh-hook preexec pre\n"
+	                         "PERIOD=1000; periodic() { echo PERIODIC; }\n";
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{rc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("ARRPOST-0")) << mode_name(execution) << ": saw: " << shell.seen();
+
+		shell.type("(exit 4)\r");
+		EXPECT_TRUE(shell.wait_for("ARRPRE-3-(exit 4)-(exit 4)"))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("FNPOST-4")) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for("ARRPOST-4")) << mode_name(execution) << ": saw: " << shell.seen();
+
+		shell.type("add-zsh-hook -d precmd foo; echo \"left-${#precmd_functions}-${+precmd_functions}\"\r");
+		EXPECT_TRUE(shell.wait_for("left-0-0")) << mode_name(execution) << ": saw: " << shell.seen();
+		shell.type("echo marker\r");
+		EXPECT_TRUE(shell.wait_for("FNPOST-0")) << mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_EQ(shell.count_of("ARRPOST-"), 2u)
+			<< mode_name(execution) << ": foo ran at the first two prompts and no more";
+		// periodic: at the first prompt, then not again within $PERIOD.
+		EXPECT_EQ(shell.count_of("PERIODIC"), 1u) << mode_name(execution) << ": saw: " << shell.seen();
+	}
+}
+
 TEST(UiPtyExecution, ALuaBuiltinRunsInAPipelineAndASubstitutionInBothModes) {
 	for (const char* execution : kExecutionModes) {
 		const scratch_home home{""};
