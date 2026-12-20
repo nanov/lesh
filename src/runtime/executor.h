@@ -1195,8 +1195,6 @@ private:
 	// itself unconditionally would otherwise exhaust the stack rather than
 	// reporting anything.
 	int _function_depth = 0;
-	// The function the innermost call is running, for `autoload -X`.
-	std::string_view _function_name;
 	// How many run_source calls are open: `eval`, `.`, trap bodies and command
 	// substitutions. A command substitution is a fork that inherits the count,
 	// so recursion through `$(eval ...)` stops too rather than forking on.

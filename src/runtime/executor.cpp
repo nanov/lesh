@@ -3379,11 +3379,13 @@ int tree_walking_executor::run_autoload(char** argv) {
 	// `autoload -X [dir]` inside a function: load that function's definition
 	// over it and run it with the arguments the call was given.
 	if (load_self) {
-		if (_function_name.empty()) {
+		// The function running is the zsh frame's name, which every call sets.
+		const std::string_view running = _state.zsh_frame_now().name;
+		if (_function_depth == 0 || running.empty() || _state.lookup_function(running) == nullptr) {
 			report("autoload: -X: not in a function");
 			return 1;
 		}
-		const tl::string name{_function_name};
+		const tl::string name{running};
 		const std::string_view dir = argv[i] != nullptr ? std::string_view{argv[i]} : std::string_view{};
 		const tl::string file = find_function_file(name, dir, fpath_too || dir.empty());
 		if (file.empty()) {
@@ -3829,10 +3831,7 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 		// zsh names the function and counts lines from its definition.
 		const zsh_frame_guard frame{_state, {argv[0], target.tree->first_line()}};
 		const argzero_guard zero{_state, argv[0]};
-		// For `autoload -X`, which loads the function it is called from.
-		const std::string_view caller_name = std::exchange(_function_name, argv[0]);
 		status = run_node(*target.tree, target.body);
-		_function_name = caller_name;
 	}
 	_state.leave_function_scope(sticky);
 	if (sticky) [[unlikely]]
