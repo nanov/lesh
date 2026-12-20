@@ -10,6 +10,7 @@
 #include "runtime/pattern.h"
 #include "runtime/shell_state.h"
 #include "syntax/deparse.h"
+#include "substrate/numeric.h"
 #include "syntax/parser.h"
 
 #include "leshtl/nul_terminated.h"
@@ -80,13 +81,9 @@ int list_all(const shell_state& state, output_sink& out, bool names_only, uint16
 [[nodiscard]] bool parse_count(std::string_view text, uint32_t& value) {
 	if (text.empty() || text.size() > 4)
 		return false;
-	value = 0;
-	for (const char c : text) {
-		if (c < '0' || c > '9')
-			return false;
-		value = value * 10 + static_cast<uint32_t>(c - '0');
-	}
-	return true;
+	const lesh::digit_run run = lesh::scan_digits(text, 10, 9999);
+	value = static_cast<uint32_t>(run.value);
+	return run.consumed == text.size();
 }
 
 } // namespace
