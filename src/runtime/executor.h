@@ -399,8 +399,11 @@ private:
 	// text (per command, as this reads it) while echoing neither an `eval` operand
 	// nor a trap body - both of which it has already echoed once as part of the
 	// line that carried them.
+	//
+	// `claim_last` is a forked `$( )` child's (#289): its last command may replace
+	// the child, as `( )`'s does. See claim_last_command.
 	int run_source(std::string_view source, bool echo_as_read = false,
-	               std::string_view file = {});
+	               std::string_view file = {}, bool claim_last = false);
 	// `eval`'s operand: run_source under zsh's `(eval)` name for a diagnostic.
 	// Out of line so the builtin dispatch that calls it carries no guard.
 	[[gnu::noinline]] int run_eval_builtin(std::string_view source);
@@ -1024,11 +1027,11 @@ private:
 	// the common command pays nothing to ask whether it does.
 	bool _saw_extended_assignment = false;
 	bool _exit_trap_ran = false;
-	// THE LAST COMMAND OF A FORKED CHILD (#306): the node that `( )`, `&` or a
-	// compound pipeline stage will run last, with nothing after it, in the tree
-	// it belongs to. Set in the child, read where a simple command would fork or
-	// a `( )` would, and zero in the shell that reads commands. See
-	// claim_last_command.
+	// THE LAST COMMAND OF A FORKED CHILD (#306): the node that `( )`, `&`, a
+	// forked `$( )` (#289) or a compound pipeline stage will run last, with
+	// nothing after it, in the tree it belongs to. Set in the child, read where a
+	// simple command would fork or a `( )` would, and zero in the shell that
+	// reads commands. See claim_last_command.
 	//
 	// The tree is held by its SERIAL and not its address (#332): a tree on the
 	// stack dies, and the next one built in the same frame - an `eval`'s or a dot
