@@ -52,3 +52,24 @@ bindkey -v; bindkey -lL main; bindkey -e; bindkey -lL main; bindkey -l main
 --- the errors zsh reports
 bindkey '' x; echo $?; bindkey a b c; echo $?; bindkey -s a; echo $?
 bindkey -e -M emacs; echo $?; bindkey -R abc x; echo $?; bindkey -r; echo $?
+
+--- the editing widgets #374 gave lesh actions bind, and list by their names
+bindkey -e
+for w in backward-word kill-word kill-whole-line delete-char delete-char-or-list \
+    clear-screen history-search-backward history-search-forward \
+    history-beginning-search-backward history-beginning-search-forward \
+    transpose-chars transpose-words capitalize-word up-case-word down-case-word \
+    push-line reverse-menu-complete; do
+  bindkey '^Xw' $w || echo refused $w; bindkey '^Xw'
+done
+
+--- the contrib widgets, autoloaded and zle -N'd as a zshrc does
+autoload -Uz up-line-or-beginning-search down-line-or-beginning-search edit-command-line
+zle -N up-line-or-beginning-search; zle -N down-line-or-beginning-search
+zle -N edit-command-line
+bindkey -e; bindkey '^[[A' up-line-or-beginning-search; bindkey '^[[B' down-line-or-beginning-search
+bindkey '^X^E' edit-command-line; echo $?
+bindkey '^[[A'; bindkey '^[[B'; bindkey '^X^E'
+
+--- the aliases bind without a warning
+bindkey -e; bindkey '^Xb' emacs-backward-word; echo $?; bindkey '^Xp' push-input; echo $?
