@@ -1109,6 +1109,10 @@ public:
 			g |= short_loops;
 		if (short_repeat_on)
 			g |= short_repeat;
+		if (_emulation.shell != emulation::sh && _emulation.shell != emulation::bash)
+			g |= zsh_grammar;
+		if (_emulation.shell != emulation::sh)
+			g |= amp_redirects;
 		return g;
 	}
 	[[nodiscard]] bool lookup_global_alias(std::string_view name,

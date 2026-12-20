@@ -5,6 +5,7 @@
 
 #include "interactive_signal_guard.h"
 #include "temp_path.h"
+#include "working_directory.h"
 
 #include <gtest/gtest.h>
 
@@ -46,9 +47,12 @@ protected:
 		// its body (#234), so nothing may lean on the text outliving the run.
 		const std::string source{src};
 		tree_walking_executor ex{pool, state};
-		const auto parsed = parse(pool, source);
+		const auto parsed = parse(pool, source, grammar_from_state ? &state : nullptr);
 		return ex.run(parsed);
 	}
+	// Parse with the grammar the state's preset asks for, as the shell does,
+	// rather than POSIX's.
+	bool grammar_from_state = false;
 
 	// The standard output of `src`, taken through a FILE rather than a pipe: an
 	// external command in the source writes to fd 1 directly, so intercepting
@@ -116,6 +120,8 @@ TEST_F(ExecutorTest, StatusIsRecordedForTheNextCommand) {
 }
 
 TEST_F(ExecutorTest, SyntaxErrorReportsTwo) {
+	EXPECT_EQ(run(";;"), 1) << "zsh: a parse error is status 1 (A01grammar)";
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	EXPECT_EQ(run(";;"), 2) << "POSIX: a syntax error exits non-zero";
 }
 
@@ -1269,7 +1275,10 @@ TEST_F(ExecutorTest, DotSearchesPathForAnOperandWithNoSlash) {
 TEST_F(ExecutorTest, DotFailingToFindItsScriptExitsANonInteractiveShell) {
 	// `.` is a SPECIAL builtin, so the rule #34 established for a redirection
 	// failure applies: `. _no_such_file_; echo not reached` printed `not reached`.
-	// dot-p.tst's 'dot script not found' cases, in $PATH and relative.
+	// dot-p.tst's 'dot script not found' cases, in $PATH and relative. zsh's
+	// `.` is no special builtin: 127, and the shell goes on (A01grammar).
+	EXPECT_EQ(capture(". ./_no_such_file_ 2>/dev/null; echo $?"), "127\n");
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	EXPECT_EQ(capture(". _no_such_file_ 2>/dev/null; echo not reached"), "");
 	EXPECT_EQ(capture(". ./_no_such_file_ 2>/dev/null; echo not reached"), "");
 	EXPECT_EQ(capture(". 2>/dev/null; echo not reached"), "");
@@ -1389,13 +1398,17 @@ TEST_F(ExecutorTest, NoexecSetInsideAnEvalStopsTheRestOfThatEval) {
 TEST_F(ExecutorTest, NoexecStillParses) {
 	// A syntax error under `-n` is still an error, which is what makes `sh -n` a
 	// checker rather than a no-op.
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	EXPECT_EQ(run("eval 'set -n\nif' 2>/dev/null"), 2);
 }
 
 TEST_F(ExecutorTest, ASyntaxErrorInANestedSourceStillReportsTwo) {
 	// The status is run_parsed's return value and not `$?`: a syntax error is
 	// diagnosed BEFORE any command in the unit set a status, so re-reading the
-	// state would report whatever ran before the `eval`.
+	// state would report whatever ran before the `eval`. zsh's eval fails with
+	// 1 and the shell goes on (A01grammar).
+	EXPECT_EQ(capture("(exit 5); eval 'if' 2>/dev/null; echo $?"), "1\n");
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	EXPECT_EQ(run("true; eval 'if' 2>/dev/null"), 2);
 	EXPECT_EQ(run("(exit 5); eval 'if' 2>/dev/null"), 2);
 }
@@ -2104,7 +2117,8 @@ TEST_F(ExecutorTest, ARedirectionTargetFdTooLargeToBeOneIsRefused) {
 	// #62's answer, now reached through the shared parser: an fd is an `int`, so a
 	// number too large to be one is invalid the way `>&99` already is and takes the
 	// same diagnostic. Saturating would be meaningless - there is no "largest file
-	// descriptor" for a clamp to land on.
+	// descriptor" for a clamp to land on. In the sh preset: zsh's `>&x` is a file.
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	EXPECT_EQ(run("echo hi >&99999999999999999999 2>/dev/null"), 2);
 	EXPECT_EQ(run("echo hi >&x 2>/dev/null"), 2);
 }
@@ -2723,7 +2737,7 @@ TEST_F(ExecutorTest, CompoundCommandsNestedToTheParseLimitRun) {
 	          "case\n");
 	EXPECT_EQ(run(repeated("{ ", kMaxParseDepth + 1) + "echo no; " +
 	              repeated("} ", kMaxParseDepth + 1)),
-	          2)
+	          1)
 		<< "past the limit is refused rather than crashing";
 }
 
@@ -2962,4 +2976,46 @@ TEST_F(ExecutorTest, AFunctionBodySurvivesTheTableGrowingUnderIt) {
 	EXPECT_EQ(capture("f() { i=0; while [ $i -lt 200 ]; do eval \"g$i() { echo g$i; }\"; "
 	                  "i=$((i+1)); done; echo still-f; }; f; g0; g199; f >/dev/null; echo done"),
 	          "still-f\ng0\ng199\ndone\n");
+}
+
+// --- zsh's grammar and precommand modifiers (A01grammar) ---------------------
+
+TEST_F(ExecutorTest, AlwaysRunsAfterTheTryListAndKeepsItsStatus) {
+	grammar_from_state = true;
+	EXPECT_EQ(capture("{ echo try; false } always { echo always }; echo $?"),
+	          "try\nalways\n1\n");
+	EXPECT_EQ(capture("for i in 1 2; do { break } always { echo $i }; done; echo after"),
+	          "1\nafter\n");
+	EXPECT_EQ(capture("{ : } always { echo $TRY_BLOCK_ERROR }; echo $TRY_BLOCK_ERROR"),
+	          "0\n-1\n");
+}
+
+TEST_F(ExecutorTest, AlwaysCanForgetTheTryListsError) {
+	grammar_from_state = true;
+	// An error abort in the try list: TRY_BLOCK_ERROR is 1 in the always list,
+	// and setting it to 0 there lets the shell go on.
+	EXPECT_EQ(capture("readonly r=1; { r=2 } always { TRY_BLOCK_ERROR=0 } 2>/dev/null; "
+	                  "echo went on"),
+	          "went on\n");
+}
+
+TEST_F(ExecutorTest, ForWithSeveralNamesAndCaseTestingOn) {
+	grammar_from_state = true;
+	EXPECT_EQ(capture("for k v in a 1 b; do echo \"$k=$v\"; done"), "a=1\nb=\n");
+	EXPECT_EQ(capture("case abc in a*) echo a ;| *c) echo c ;; *) echo no ;; esac"),
+	          "a\nc\n");
+}
+
+TEST_F(ExecutorTest, ZshPrecommandModifiers) {
+	grammar_from_state = true;
+	EXPECT_EQ(capture("noglob echo /bin/s*"), "/bin/s*\n");
+	const lesh::testing::working_directory_guard back;
+	EXPECT_EQ(capture("cd() { echo F; }; builtin cd / && pwd; unfunction cd"), "/\n");
+	EXPECT_EQ(capture("builtin nosuch 2>/dev/null; echo $?"), "1\n");
+	EXPECT_EQ(capture("unfunction nosuch 2>/dev/null; echo $?"), "1\n");
+	EXPECT_EQ(capture("(exec -a NAME /bin/sh -c 'echo $0')"), "NAME\n");
+	EXPECT_EQ(capture("true; - /bin/sh -c 'echo $0'"), "-/bin/sh\n");
+	// The sh preset has none of them: `noglob` is a command name.
+	state.install_emulation({emulation::sh, true});
+	EXPECT_EQ(capture("noglob echo x 2>/dev/null; echo $?"), "127\n");
 }

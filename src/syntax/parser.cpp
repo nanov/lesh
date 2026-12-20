@@ -116,6 +116,8 @@ enum class reserved {
 	// zsh's (#344), and reserved only where zsh_loop_forms is on - and `end`
 	// only inside a `foreach`. See peek_reserved.
 	kw_repeat, kw_foreach, kw_end,
+	// `select` (bash's, ksh's and zsh's), reserved with zsh's loop forms.
+	kw_select,
 };
 
 reserved reserved_of(std::string_view text) noexcept {
@@ -140,6 +142,7 @@ if (text == "[[") return reserved::kw_dlbracket;
 	if (text == "repeat") return reserved::kw_repeat;
 	if (text == "foreach") return reserved::kw_foreach;
 	if (text == "end") return reserved::kw_end;
+	if (text == "select") return reserved::kw_select;
 	return reserved::none;
 }
 
@@ -149,6 +152,7 @@ constexpr bool is_redirect_operator(token_kind k) noexcept {
 		case token_kind::dgreat: case token_kind::dless_dash: case token_kind::tless:
 		case token_kind::less_and:
 		case token_kind::great_and: case token_kind::less_great: case token_kind::clobber:
+		case token_kind::amp_great: case token_kind::amp_dgreat:
 			return true;
 		default:
 			return false;
@@ -163,7 +167,7 @@ constexpr bool ends_command(token_kind k) noexcept {
 		case token_kind::or_if: case token_kind::dsemi: case token_kind::rparen:
 		// `;&` ends a case item's compound_list exactly as `;;` does; the only
 		// difference is what happens AFTER the item, which is run_case's concern.
-		case token_kind::semi_and:
+		case token_kind::semi_and: case token_kind::semi_pipe:
 			return true;
 		default:
 			return false;
@@ -191,7 +195,10 @@ public:
 		_zsh_loops = (grammar & alias_source::zsh_loop_forms) != 0;
 		_short_loops = _zsh_loops && (grammar & alias_source::short_loops) != 0;
 		_short_repeat = _zsh_loops && (grammar & alias_source::short_repeat) != 0;
+		_zsh_grammar = (grammar & alias_source::zsh_grammar) != 0;
+		_amp_redirects = (grammar & alias_source::amp_redirects) != 0;
 		_lexer.allow_word_groups(_word_groups);
+		_lexer.allow_amp_redirects(_amp_redirects);
 		fill();
 	}
 
@@ -411,7 +418,8 @@ private:
 
 	[[nodiscard]] reserved peek_reserved() const noexcept {
 		const reserved r = peek_reserved_word();
-		if (r == reserved::kw_repeat || r == reserved::kw_foreach) [[unlikely]]
+		if (r == reserved::kw_repeat || r == reserved::kw_foreach || r == reserved::kw_select)
+			[[unlikely]]
 			return _zsh_loops ? r : reserved::none;
 		if (r == reserved::kw_end) [[unlikely]]
 			return _foreach_depth != 0 ? r : reserved::none;
@@ -478,7 +486,9 @@ private:
 	// time ended the unit at the newline.
 	void skip_linebreak() noexcept {
 		for (;;) {
-			while (peek().kind == token_kind::newline)
+			// zsh reads a `;` there as it reads a newline: `a | ; b` is `a | b`.
+			while (peek().kind == token_kind::newline ||
+			       (_zsh_grammar && peek().kind == token_kind::semi))
 				advance();
 			// An alias that substituted to NOTHING leaves the newline it stood in front
 			// of, and the linebreak rule then applies again: with `alias a=`,
@@ -642,6 +652,7 @@ private:
 			    peek().kind == token_kind::rparen ||
 			    peek().kind == token_kind::dsemi ||
 			    peek().kind == token_kind::semi_and ||
+			    peek().kind == token_kind::semi_pipe ||
 			    at_list_terminator())
 				break;
 			const uint32_t before = _index;
@@ -824,11 +835,15 @@ private:
 			name_token = advance();
 		else
 			record_missing(defect, parse_error::missing_operand);
+		uint32_t flags = text_of_token(first) == "select" ? for_select : 0u;
+		// zsh's several names, `for k v in ...`: words up to `in` or `(`.
+		if (_zsh_grammar && flags == 0) [[unlikely]]
+			flags |= more_loop_names();
 
 		// zsh's `for x (a b) body` (#344): the words in parentheses, newlines
 		// allowed among them, and then the body with no separator needed.
 		if (_zsh_loops && peek().kind == token_kind::lparen) [[unlikely]]
-			return parse_for_parenthesised(first, mark, defect, name_token);
+			return parse_for_parenthesised(first, mark, defect, name_token | flags);
 
 		// POSIX puts a `linebreak` between the name and `in`, so `for i<newline>in a b`
 		// is one loop. Without this the `in` was read as the first word of the BODY,
@@ -887,7 +902,20 @@ private:
 				_scratch.push(require_list(parse_compound_list(), defect));
 			require(reserved::kw_done, defect);
 		}
-		return finish_for(first, mark, defect, name_token, has_in);
+		return finish_for(first, mark, defect, name_token | flags, has_in);
+	}
+
+	// The names after a `for` loop's first, in zsh's grammar: plain words up to
+	// the `in` or the `(`. for_several_names when there were any.
+	[[gnu::noinline]] uint32_t more_loop_names() noexcept {
+		uint32_t flags = 0;
+		while (peek().kind == token_kind::word && (peek().flags & flag_literal) != 0 &&
+		       peek_reserved() != reserved::kw_in && peek_reserved() != reserved::kw_do &&
+		       peek_reserved() != reserved::kw_lbrace) {
+			advance();
+			flags = for_several_names;
+		}
+		return flags;
 	}
 
 	[[gnu::noinline]] node_index parse_for_parenthesised(uint32_t first, uint32_t mark,
@@ -910,7 +938,7 @@ private:
 		n.last_token = _index > first ? _index - 1 : first;
 		// aux packs the name token and the has_in flag: the top bit says whether
 		// an `in` clause was written.
-		n.aux = name_token | (has_in ? 0x80000000u : 0u);
+		n.aux = name_token | (has_in ? for_has_in : 0u);
 		commit_children(n, mark);
 		return _tree.add_node(n);
 	}
@@ -949,8 +977,16 @@ private:
 		if (_index == 0)
 			return false;
 		const token& last = _tree.token_at(_index - 1);
-		return last.kind == token_kind::arith_command ||
-		       (last.kind == token_kind::word && text_of_token(_index - 1) == "]]");
+		if (last.kind == token_kind::arith_command || last.kind == token_kind::rparen)
+			return true;
+		if (last.kind != token_kind::word)
+			return false;
+		const std::string_view text = text_of_token(_index - 1);
+		// `]]`, and the keyword closing a compound command: zsh ends a list at
+		// any complex command no separator follows, so `if (true) { ... }` and
+		// `if { true } print x` find their bodies.
+		return text == "]]" || ((last.flags & flag_keyword) != 0 &&
+		                        (text == "}" || text == "fi" || text == "done" || text == "esac"));
 	}
 
 	// Whether a short body (#344) can begin here: something that starts a
@@ -1050,35 +1086,24 @@ private:
 		skip_newlines();
 		// Without its `in` there are no items to read: what follows is not a
 		// pattern list, and reading it as one named the wrong defect first.
-		const bool has_in = require(reserved::kw_in, defect);
+		// zsh's `case word { ... }` takes braces for `in` and `esac`.
+		reserved closer = reserved::kw_esac;
+		bool has_in = false;
+		if (_zsh_grammar && peek_reserved() == reserved::kw_lbrace) [[unlikely]] {
+			accept_keyword();
+			closer = reserved::kw_rbrace;
+			has_in = true;
+		} else {
+			has_in = require(reserved::kw_in, defect);
+		}
 		skip_newlines();
 
-		while (has_in && peek().kind != token_kind::end &&
-		       peek_reserved() != reserved::kw_esac) {
+		while (has_in && peek().kind != token_kind::end && peek_reserved() != closer) {
 			const uint32_t item_first = _index;
 			const uint32_t item_mark = mark_scratch();
-			uint32_t patterns = 0;
 			parse_error item_defect = parse_error::none;
-
-			// An optional leading '(' is allowed before the first pattern.
-			if (peek().kind == token_kind::lparen)
-				advance();
-
-			while (peek().kind == token_kind::word) {
-				_scratch.push(word_node(advance(), node_kind::word, word_role::pattern));
-				++patterns;
-				if (peek().kind != token_kind::pipe)
-					break;
-				advance();  // `|` separates alternative patterns
-			}
-			// `case a in ) echo y;; esac` has no pattern at all, which the grammar's
-			// `pattern: WORD | pattern '|' WORD` does not allow (#272).
-			if (patterns == 0)
-				record_missing(item_defect, parse_error::missing_operand);
-			// The `)` closing the pattern list is what dash names for `case a in`
-			// itself - `expecting ")"`. Recorded on the ITEM rather than on the clause
-			// so `case a in a) x;; b x;; esac` points at the item that is wrong.
-			require(token_kind::rparen, item_defect);
+			const uint32_t patterns = _word_groups ? zsh_case_patterns(item_defect)
+			                                       : case_patterns(item_defect);
 
 			// NOT require_list: a case item's `compound_list` is the one POSIX makes
 			// optional, so `case a in b) ;; esac` and `case a in esac` are both valid
@@ -1088,6 +1113,9 @@ private:
 			// Read before the terminator is consumed, so the node records which one
 			// closed IT rather than whatever follows.
 			const bool falls_through = peek().kind == token_kind::semi_and;
+			const bool tests_on = peek().kind == token_kind::semi_pipe;
+			if (tests_on && !_zsh_grammar)
+				record_missing(item_defect, parse_error::missing_terminator);
 
 			node item;
 			item.kind = node_kind::case_item;
@@ -1098,11 +1126,13 @@ private:
 			// `;;` or `esac` directly - the same packing for_loop uses for its name
 			// token and `in` flag. run_case reads it to decide whether to keep
 			// running into the NEXT item's body without testing its pattern.
-			item.aux = patterns | (falls_through ? 0x80000000u : 0u);
+			item.aux = patterns | (falls_through ? kCaseFallsThrough : 0u) |
+			           (tests_on ? kCaseTestsOn : 0u);
 			commit_children(item, item_mark);
 			_scratch.push(_tree.add_node(item));
 
-			if (peek().kind == token_kind::dsemi || peek().kind == token_kind::semi_and)
+			if (peek().kind == token_kind::dsemi || peek().kind == token_kind::semi_and ||
+			    peek().kind == token_kind::semi_pipe)
 				advance();
 			// `case_item: pattern ')' compound_list DSEMI linebreak` - a linebreak and
 			// nothing else, so `a) echo;; ; esac` is refused as dash refuses it.
@@ -1110,7 +1140,7 @@ private:
 			if (_index == item_first)  // progress guarantee
 				break;
 		}
-		require(reserved::kw_esac, defect);
+		require(closer, defect);
 
 		node n;
 		n.kind = node_kind::case_clause;
@@ -1119,6 +1149,151 @@ private:
 		n.last_token = _index > first ? _index - 1 : first;
 		commit_children(n, mark);
 		return _tree.add_node(n);
+	}
+
+	// A case item's patterns and the `)` after them, POSIX's way: an optional
+	// `(`, then WORDs separated by `|`.
+	[[gnu::noinline]] uint32_t case_patterns(parse_error& item_defect) noexcept {
+		uint32_t patterns = 0;
+		// An optional leading '(' is allowed before the first pattern.
+		if (peek().kind == token_kind::lparen)
+			advance();
+
+		while (peek().kind == token_kind::word) {
+			_scratch.push(word_node(advance(), node_kind::word, word_role::pattern));
+			++patterns;
+			if (peek().kind != token_kind::pipe)
+				break;
+			advance();  // `|` separates alternative patterns
+		}
+		// `case a in ) echo y;; esac` has no pattern at all, which the grammar's
+		// `pattern: WORD | pattern '|' WORD` does not allow (#272).
+		if (patterns == 0)
+			record_missing(item_defect, parse_error::missing_operand);
+		// The `)` closing the pattern list is what dash names for `case a in`
+		// itself - `expecting ")"`. Recorded on the ITEM rather than on the clause
+		// so `case a in a) x;; b x;; esac` points at the item that is wrong.
+		require(token_kind::rparen, item_defect);
+		return patterns;
+	}
+
+	// The same in zsh's grammar (groups_in_words), where a pattern is read as
+	// zsh's lexer reads it: groups whole, blanks and `|` inside them included,
+	// and an alternative may be empty (`a||b)`, `|b)`). A leading `(` either
+	// opens the list or a group of the first pattern, and zsh tells the two
+	// apart by what follows the balanced word it begins: `)` or `|` means a
+	// pattern (`(a)(b))`), anything else the list, whose parentheses come off
+	// and whose `|`s split it (`( a | (b) ) cmd`).
+	[[gnu::noinline]] uint32_t zsh_case_patterns(parse_error& item_defect) noexcept {
+		if (!relex_current(lex_mode::case_pattern))
+			return case_patterns(item_defect);
+		if (peek().kind == token_kind::word && !peek().is_error() &&
+		    text_of_token(_index).front() == '(' && !pattern_follows(peek()))
+			return split_case_list();
+		uint32_t patterns = 0;
+		_lex_mode = lex_mode::case_pattern;
+		for (;;) {
+			if (peek().kind == token_kind::word) {
+				_scratch.push(word_node(advance(), node_kind::word, word_role::pattern));
+			} else if (peek().kind == token_kind::pipe || peek().kind == token_kind::rparen) {
+				_scratch.push(word_node(pattern_token(peek().offset, 0), node_kind::word,
+				                        word_role::pattern));
+			} else {
+				break;
+			}
+			++patterns;
+			if (peek().kind != token_kind::pipe)
+				break;
+			advance();
+		}
+		_lex_mode = lex_mode::command;
+		if (patterns == 0)
+			record_missing(item_defect, parse_error::missing_operand);
+		require(token_kind::rparen, item_defect);
+		return patterns;
+	}
+
+	// `( a | (b) )`, one balanced word: its parentheses are the item's, and the
+	// patterns are what its top-level `|`s separate, blanks trimmed.
+	[[gnu::noinline]] uint32_t split_case_list() noexcept {
+		const token whole = peek();
+		const std::string_view text = text_of_token(_index);
+		uint32_t patterns = 0;
+		uint32_t piece = 1;
+		int depth = 0;
+		for (uint32_t i = 1; i < text.size(); ++i) {
+			const bool last = i + 1 == text.size();
+			const char c = last ? '|' : text[i];
+			if (c == '\\' && i + 2 < text.size()) {
+				++i;
+				continue;
+			}
+			if (c == '\'' || c == '"') {
+				const size_t close = text.find(c, i + 1);
+				if (close != std::string_view::npos && close + 1 < text.size())
+					i = static_cast<uint32_t>(close);
+				continue;
+			}
+			if (c == '(' || c == '[')
+				++depth;
+			else if ((c == ')' || c == ']') && depth > 0)
+				--depth;
+			if (c != '|' || (depth != 0 && !last))
+				continue;
+			uint32_t from = piece, to = i;
+			while (from < to && is_pattern_blank(text[from]))
+				++from;
+			while (to > from && is_pattern_blank(text[to - 1]))
+				--to;
+			_scratch.push(word_node(pattern_token(whole.offset + from, to - from),
+			                        node_kind::word, word_role::pattern));
+			++patterns;
+			piece = i + 1;
+		}
+		advance();
+		return patterns;
+	}
+
+	static constexpr bool is_pattern_blank(char c) noexcept {
+		return c == ' ' || c == '\t' || c == '\n';
+	}
+
+	// Whether a `)` or a `|` follows the word `w`, blanks between.
+	[[nodiscard]] bool pattern_follows(const token& w) const noexcept {
+		const std::string_view src = _lexer.source();
+		uint32_t at = w.end_offset();
+		while (at < src.size() && (src[at] == ' ' || src[at] == '\t'))
+			++at;
+		return at < src.size() && (src[at] == ')' || src[at] == '|');
+	}
+
+	// A word token over `length` bytes of the input at `offset`, added for a
+	// pattern zsh's grammar cuts out of a larger word. Not literal, so it is
+	// always expanded the long way.
+	[[nodiscard]] uint32_t pattern_token(uint32_t offset, uint32_t length) noexcept {
+		token t;
+		t.kind = token_kind::word;
+		t.offset = offset;
+		t.length = length;
+		return _tree.add_token(t);
+	}
+
+	// Lexes the token the parser is looking at again, in `mode`: it was lexed
+	// as a command word before anything knew it begins a case pattern. Only
+	// for a token straight from the input and the last one drawn, which nothing
+	// refers to yet; false otherwise, and nothing changes.
+	bool relex_current(lex_mode mode) noexcept {
+		const token old = peek();
+		if (!_alias_stack.empty() || old.kind == token_kind::end ||
+		    _index + 1 != _tree.token_count() || old.offset >= _lexer.source().size())
+			return false;
+		_lexer.seek(old.offset);
+		token t = _lexer.next(mode);
+		t.flags |= old.flags & flag_preceded_by_blank;
+		_tree.set_token(_index, t);
+		if (_lexer.incomplete())
+			mark_incomplete();
+		return true;
 	}
 
 	node_index parse_brace_group() noexcept {
@@ -1130,7 +1305,9 @@ private:
 		// grammar is `{ compound_list }` and a compound_list holds at least one
 		// and_or. A group holding nothing but a REDIRECTION is a different thing and
 		// stays valid - `{ >/dev/null; }` is a simple command with no words (#58).
-		_scratch.push(require_list(parse_compound_list(), defect));
+		// zsh runs an empty one, as it runs an empty `( )`.
+		const node_index list = parse_compound_list();
+		_scratch.push(_zsh_grammar ? list : require_list(list, defect));
 		require(reserved::kw_rbrace, defect);
 
 		node n;
@@ -1147,7 +1324,8 @@ private:
 		const uint32_t mark = mark_scratch();
 		advance();  // `(`
 		parse_error defect = parse_error::none;
-		_scratch.push(require_list(parse_compound_list(), defect));  // `( )` - see above
+		const node_index list = parse_compound_list();  // `( )` - see parse_brace_group
+		_scratch.push(_zsh_grammar ? list : require_list(list, defect));
 		require(token_kind::rparen, defect);
 
 		node n;
@@ -1416,7 +1594,7 @@ private:
 			const token_kind k = peek().kind;
 			if (k == token_kind::end || k == token_kind::newline || k == token_kind::semi ||
 			    k == token_kind::amp || k == token_kind::pipe || k == token_kind::dsemi ||
-			    k == token_kind::semi_and)
+			    k == token_kind::semi_and || k == token_kind::semi_pipe)
 				break;
 			advance_as(lex_mode::conditional);
 		}
@@ -1603,6 +1781,12 @@ private:
 			name_token = advance();
 		else
 			record_missing(defect, parse_error::missing_operand);
+		// zsh's several names, `function a b { }`: each is defined.
+		if (_zsh_grammar && defect == parse_error::none) [[unlikely]]
+			while (peek().kind == token_kind::word && peek_reserved() == reserved::none) {
+				advance();
+				name_token |= kFunctionSeveralNames;
+			}
 		if (peek().kind == token_kind::lparen) {
 			advance();
 			require(token_kind::rparen, defect);
@@ -1617,6 +1801,59 @@ private:
 		n.first_token = first;
 		n.last_token = _index > first ? _index - 1 : first;
 		n.aux = name_token;
+		commit_children(n, mark);
+		return _tree.add_node(n);
+	}
+
+	// zsh's `{ ... } always { ... }`, the brace group read: `always` after its
+	// `}` makes it the try list of a try_always.
+	[[gnu::noinline]] node_index maybe_always(node_index group) noexcept {
+		if (!_zsh_grammar || peek().kind != token_kind::word ||
+		    (peek().flags & flag_literal) == 0 || text_of_token(_index) != "always" ||
+		    _tree[group].kind != node_kind::brace_group)
+			return group;
+		const uint32_t mark = mark_scratch();
+		_scratch.push(group);
+		accept_keyword();  // `always`
+		parse_error defect = parse_error::none;
+		skip_newlines();
+		if (peek_reserved() == reserved::kw_lbrace)
+			_scratch.push(parse_brace_group());
+		else
+			record_missing(defect, parse_error::missing_terminator);
+		node n;
+		n.kind = node_kind::try_always;
+		n.error = defect;
+		n.first_token = _tree[group].first_token;
+		n.last_token = _index > n.first_token ? _index - 1 : n.first_token;
+		commit_children(n, mark);
+		return _tree.add_node(n);
+	}
+
+	// `a b () body` (zsh's multifuncdef), the parser standing on the `(`: when
+	// every word before it is a plain word and a `)` follows, a definition of
+	// each. no_node, and nothing consumed, otherwise.
+	[[gnu::noinline]] node_index several_names_defined(uint32_t first, uint32_t mark) noexcept {
+		for (uint32_t i = mark; i < _scratch.size(); ++i) {
+			const node& w = _tree[_scratch[i]];
+			if (w.kind != node_kind::word || (_tree.token_at(w.first_token).flags & flag_literal) == 0)
+				return no_node;
+		}
+		token after[1];
+		probe_ahead(after, 1);
+		if (after[0].kind != token_kind::rparen)
+			return no_node;
+		const uint32_t name_token = _tree[_scratch[mark]].first_token;
+		_scratch.truncate(mark);
+		advance();  // (
+		advance();  // )
+		skip_newlines();
+		_scratch.push(parse_command_or_compound());
+		node n;
+		n.kind = node_kind::function_definition;
+		n.first_token = first;
+		n.last_token = _index > first ? _index - 1 : first;
+		n.aux = name_token | kFunctionSeveralNames;
 		commit_children(n, mark);
 		return _tree.add_node(n);
 	}
@@ -1688,8 +1925,10 @@ private:
 			case reserved::kw_for:    return attach_trailing_redirects(parse_for());
 			case reserved::kw_repeat: return attach_trailing_redirects(parse_repeat());
 			case reserved::kw_foreach: return attach_trailing_redirects(parse_foreach());
+			case reserved::kw_select: return attach_trailing_redirects(parse_for());
 			case reserved::kw_case:   return attach_trailing_redirects(parse_case());
-			case reserved::kw_lbrace: return attach_trailing_redirects(parse_brace_group());
+			case reserved::kw_lbrace:
+				return attach_trailing_redirects(maybe_always(parse_brace_group()));
 			case reserved::kw_dlbracket: return attach_trailing_redirects(parse_conditional());
 			case reserved::kw_function: return parse_function_keyword();
 			default:                  return parse_command(required);
@@ -1845,6 +2084,7 @@ private:
 	[[nodiscard]] lexer word_lexer(std::string_view text) const noexcept {
 		lexer l{text};
 		l.allow_word_groups(_word_groups);
+		l.allow_amp_redirects(_amp_redirects);
 		return l;
 	}
 
@@ -2078,6 +2318,14 @@ private:
 				continue;
 			}
 
+			// zsh's multifuncdef, `a b () { }`: every word before the `()` names a
+			// function, as `function a b` does.
+			if (_zsh_grammar && t.kind == token_kind::lparen && _scratch.size() > mark + 1)
+				[[unlikely]] {
+				const node_index defined = several_names_defined(first, mark);
+				if (defined != no_node)
+					return defined;
+			}
 			// An operator where a word belongs. Emit an error node for it and keep
 			// going: the point of recovery is that the rest of the line still parses.
 			_scratch.push(error_node(advance(), parse_error::unexpected_operator));
@@ -2586,6 +2834,10 @@ private:
 	bool _zsh_loops = false;
 	bool _short_loops = false;
 	bool _short_repeat = false;
+	// zsh's grammar past its loop forms, and `&>` (alias_source::zsh_grammar,
+	// amp_redirects).
+	bool _zsh_grammar = false;
+	bool _amp_redirects = false;
 	// How many `foreach` lists are open: only inside one is `end` reserved.
 	uint32_t _foreach_depth = 0;
 	// The _depth whose compound list is an if's or a loop's test (#344), or

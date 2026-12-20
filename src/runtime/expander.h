@@ -349,7 +349,9 @@ public:
 	// as `$(( ))`'s interior is. A refusal is reported here.
 	[[nodiscard]] expansion_status evaluate_arithmetic_command(std::string_view text,
 	                                                           int64_t& value) noexcept {
-		return evaluate_arithmetic(text, value);
+		// An expression that EXPANDED to nothing is zero, as zsh has it:
+		// `for (( $(true); ; ))`.
+		return evaluate_arithmetic(text, value, /*blank_is_zero=*/true);
 	}
 
 private:

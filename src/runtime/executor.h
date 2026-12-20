@@ -303,6 +303,17 @@ private:
 	// run. argv is left ALONE when the prefix asked to DESCRIBE a name, because
 	// then there is nothing to run and describe_command reads the operand itself.
 	command_prefix take_command_prefix(tl::arena_array<char*>& argv);
+	void take_zsh_modifiers(tl::arena_array<char*>& argv, command_prefix& opts);
+	bool dot_not_found(std::string_view operand, int error, int& status);
+	[[nodiscard]] uint32_t noglob_modifier(const syntax::tree& t, const syntax::node& self) const;
+	// `exec -c -l -a NAME` (zsh, bash).
+	struct exec_options {
+		char* name = nullptr;
+		bool login = false;
+		bool clear_environment = false;
+	};
+	bool read_exec_options(const tl::arena_array<char*>& argv, size_t& first, exec_options& opts);
+	char* renamed_argv0(char* name, const exec_options& opts);
 
 	// `command -v` and `command -V`. See the definition for why it is here and not
 	// in builtins.cpp.
@@ -358,6 +369,16 @@ private:
 	int run_if(const syntax::tree& t, syntax::node_index n);
 	int run_loop(const syntax::tree& t, syntax::node_index n, bool until);
 	int run_for(const syntax::tree& t, syntax::node_index n);
+	// zsh's `for k v in ...`: the names from `name_token` take the items in
+	// turn, an absent one the empty string.
+	int run_for_several(const syntax::tree& t, syntax::node_index n, uint32_t name_token,
+	                    const tl::arena_array<std::string_view>& items);
+	// `select name in ...`: a menu on standard error, a line from standard
+	// input per pass, until end of input or a `break`.
+	int run_select(const syntax::tree& t, syntax::node_index n, std::string_view var,
+	               const tl::arena_array<std::string_view>& items);
+	// zsh's `{ ... } always { ... }`.
+	int run_try_always(const syntax::tree& t, syntax::node_index n);
 	[[nodiscard]] bool condition_match(std::string_view pattern, std::string_view text) const;
 	// `(( ))` and `for (( ))` (#347).
 	int run_arith_command(const syntax::tree& t, syntax::node_index n);
@@ -394,6 +415,11 @@ private:
 		return _last_tree == t.serial() && _last_node == n;
 	}
 	int run_function_definition(const syntax::tree& t, syntax::node_index n);
+	[[nodiscard]] bool names_a_file(std::string_view target) const noexcept;
+	bool redirect_both(syntax::token_kind op, std::string_view target,
+	                   tl::arena_array<saved_fd>* restore, redirect_walk& walk);
+	// The last of zsh's several function names starting at token `first`.
+	[[nodiscard]] static uint32_t last_function_name(const syntax::tree& t, uint32_t first) noexcept;
 	// Returns false when the name is not a function, so the caller execs instead.
 	// `known` is the caller's lookup of argv[0] when nothing has run since that
 	// could have changed the table (#326); nullptr looks it up here.
@@ -1056,6 +1082,14 @@ private:
 	// Set with `_exit_requested` by abort_to_eval: the unwind is zsh's error
 	// abort, which an `eval` or a dot script stops, not an `exit`.
 	bool _aborting = false;
+	// Set with `_exit_requested` by the `exit` builtin itself, so an always
+	// block can tell an exit from an error (run_try_always).
+	bool _exit_called = false;
+	// The argv[0] the external command this simple command runs is exec'd
+	// under, or null for its own: zsh's `-` precommand modifier. Set by
+	// take_command_prefix, which every simple command passes through.
+	char* _argv0_override = nullptr;
+	tl::string _argv0_text;
 	// See defer_exit_trap. False everywhere but an interactive session.
 	bool _defer_exit_trap = false;
 	// Set by a `return` that reached the top level - outside any function and any

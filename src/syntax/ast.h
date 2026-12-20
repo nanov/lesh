@@ -50,7 +50,9 @@ enum class node_kind : uint16_t {
 	while_loop,      // children: [cond, body]
 	until_loop,      // children: [cond, body]
 	// children: [word, word, ..., body]. `aux` is the token index of the loop
-	// variable's name; the body is always the last child.
+	// variable's name; the body is always the last child. Its top bits are
+	// for_loop_flags: an `in` clause was written, zsh's several names follow
+	// the first (`for k v in ...`), the loop is a `select`.
 	for_loop,
 	case_clause,     // children: [subject, case_item, case_item, ...]
 	// children: [pattern, pattern, ..., body]. `aux` packs the pattern count in
@@ -58,7 +60,8 @@ enum class node_kind : uint16_t {
 	// rather than `;;` or `esac` - the same shape for_loop uses for its name
 	// token and `in` flag. `;&` (POSIX.1-2024) runs the NEXT item's body
 	// without testing its pattern, so the executor has to know which terminator
-	// closed this item to decide whether to keep going.
+	// closed this item to decide whether to keep going. kCaseTestsOn marks zsh's
+	// `;|`, which goes on TESTING the items after it.
 	case_item,
 	subshell,        // children: [compound_list] - runs in its own environment
 	brace_group,     // children: [compound_list] - runs in this one
@@ -108,7 +111,30 @@ enum class node_kind : uint16_t {
 	// zsh's `repeat word body` (#344). Its first token is `repeat`; children:
 	// [word, body]. The word is expanded and evaluated as arithmetic.
 	repeat_loop,
+	// zsh's `{ try-list } always { always-list }`. children: [try, always], each
+	// a brace_group. The always list runs however the try list ended - an
+	// error, `return`, `break`, `exit` - with TRY_BLOCK_ERROR saying whether it
+	// was an error, and then that ending goes on.
+	try_always,
 };
+
+// The top bits of a for_loop's `aux`; the token index is below them.
+enum for_loop_flags : uint32_t {
+	for_has_in = 1u << 31,
+	for_several_names = 1u << 30,  // zsh's `for a b in ...`: names up to `in` or `(`
+	for_select = 1u << 29,         // `select name in ...`
+	for_name_mask = (1u << 29) - 1,
+};
+
+// The top bits of a case_item's `aux`; the pattern count is below them.
+inline constexpr uint32_t kCaseFallsThrough = 1u << 31;  // `;&`
+inline constexpr uint32_t kCaseTestsOn = 1u << 30;       // `;|`
+inline constexpr uint32_t kCasePatternMask = (1u << 30) - 1;
+
+// A function_definition's `aux` is its name's token; this bit says zsh's
+// several names follow it (`function a b { }`, `a b () { }`).
+inline constexpr uint32_t kFunctionSeveralNames = 1u << 31;
+inline constexpr uint32_t kFunctionNameMask = kFunctionSeveralNames - 1;
 
 // What a conditional's test is (#320). Resolved by the parser from the
 // operator's text, so the executor switches on a number and never compares a
@@ -261,6 +287,7 @@ enum class parse_error : uint16_t {
 		case node_kind::for_loop:
 		case node_kind::for_arith:   return "unterminated for loop";
 		case node_kind::repeat_loop: return "unterminated repeat loop";
+		case node_kind::try_always:  return "unterminated always block";
 		case node_kind::case_clause: return "unterminated case command";
 		case node_kind::case_item:   return "unterminated case pattern list";
 		case node_kind::subshell:    return "unterminated subshell";
@@ -527,6 +554,9 @@ public:
 	// because at that moment it is only a word - `done` becomes a keyword when the
 	// grammar accepts it there, one production later.
 	void mark_keyword(uint32_t i) noexcept { _tokens[i].flags |= flag_keyword; }
+	// Replaces the token at `i`, which the parser re-lexed in another mode
+	// before any node referred to it (a zsh `case` pattern).
+	void set_token(uint32_t i, const token& t) noexcept { _tokens[i] = t; }
 
 	// Registers text a token may point into that is NOT the input, and returns the
 	// virtual offset of its first byte.

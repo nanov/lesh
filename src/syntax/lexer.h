@@ -53,6 +53,11 @@ enum class lex_mode : uint8_t {
 	// group is a byte of the word too. bash reads `[[ $x =~ a|b ]]` so; zsh
 	// refuses it, so reading it changes nothing a zsh script means.
 	conditional_regex,
+	// A `case` pattern in zsh's grammar (groups_in_words): a word may begin
+	// with `(` and carries its groups whole, blanks and `|` inside them
+	// included, as conditional_operand does; outside a group `|` is always one
+	// `|`, so `a||b)` is three patterns, the middle one empty.
+	case_pattern,
 };
 
 // The first position at or after `at` that does not begin a line continuation.
@@ -133,6 +138,9 @@ public:
 	// POSIX and shglob have it. The parser turns it on from the shell's
 	// grammar options; this lexer only delimits - nothing matches a group yet.
 	constexpr void allow_word_groups(bool on) noexcept { _word_groups = on; }
+	// zsh's and bash's `&>file` and `&>>file`: one operator rather than `&`
+	// then `>`. Off in the sh preset, where dash reads a background job.
+	constexpr void allow_amp_redirects(bool on) noexcept { _amp_redirects = on; }
 	[[nodiscard]] constexpr std::string_view source() const noexcept { return _source; }
 
 	// The bytes a token spans. Borrowed from the source, never copied.
@@ -144,6 +152,7 @@ private:
 	std::string_view _source;
 	uint32_t _position = 0;
 	bool _word_groups = false;
+	bool _amp_redirects = false;
 	bool _incomplete = false;
 	// The last scan gave up for DEPTH rather than running out of input. Set by
 	// the const scan, read by whoever finishes the token, cleared by next(): the

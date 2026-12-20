@@ -527,7 +527,11 @@ TEST_F(BuiltinRegistryTest, CommandDescribesAUtilityByPathnameAndTheRestByName) 
 	// pathname the search finds and a must-be-built-in one as its own name.
 	// PATH is pinned to /bin because the pathname is whatever the search reaches
 	// first: a usrmerge Linux has the same file at /usr/bin/echo, and its default
-	// PATH lists /usr/bin before /bin (#246).
+	// PATH lists /usr/bin before /bin (#246). POSIX's answer, so the sh preset's:
+	// zsh and bash name every builtin by its name (A01grammar).
+	EXPECT_EQ(capture("PATH=/bin; command -v echo"), "echo\n");
+	EXPECT_EQ(capture("PATH=/bin; command -pV echo"), "echo is a shell builtin\n");
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(capture("PATH=/bin; command -v echo"), "/bin/echo\n");
 	// The -V line repeats the pathname because command-p.tst greps the -V output for
 	// the whole of the -v output.

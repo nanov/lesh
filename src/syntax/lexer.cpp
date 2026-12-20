@@ -939,7 +939,11 @@ token lexer::lex_operator() noexcept {
 
 	switch (c) {
 		case '|': return c1 == '|' ? emit(token_kind::or_if, at2) : emit(token_kind::pipe, at1);
-		case '&': return c1 == '&' ? emit(token_kind::and_if, at2) : emit(token_kind::amp, at1);
+		case '&':
+			if (c1 == '&') return emit(token_kind::and_if, at2);
+			if (c1 == '>' && _amp_redirects) [[unlikely]]
+				return c2 == '>' ? emit(token_kind::amp_dgreat, at3) : emit(token_kind::amp_great, at2);
+			return emit(token_kind::amp, at1);
 		// `;&` is its own token rather than `semi` followed by `amp`: a lexer that
 		// owns no memory and mutates nothing cannot glue two tokens back together
 		// downstream, so a two-character operator has to be recognised HERE or not
@@ -948,6 +952,7 @@ token lexer::lex_operator() noexcept {
 		case ';':
 			if (c1 == ';') return emit(token_kind::dsemi, at2);
 			if (c1 == '&') return emit(token_kind::semi_and, at2);
+			if (c1 == '|') return emit(token_kind::semi_pipe, at2);
 			return emit(token_kind::semi, at1);
 		case '(': return emit(token_kind::lparen, at1);
 		case ')': return emit(token_kind::rparen, at1);
@@ -984,6 +989,7 @@ token lexer::lex_word(lex_mode mode) noexcept {
 	const bool operators_terminate = (mode != lex_mode::here_doc_delimiter);
 	const bool conditional = mode == lex_mode::conditional ||
 	                         mode == lex_mode::conditional_operand ||
+	                         mode == lex_mode::case_pattern ||
 	                         mode == lex_mode::conditional_regex;
 	const bool regex = mode == lex_mode::conditional_regex;
 	int groups = 0;  // open `(` of a conditional's word
@@ -1673,6 +1679,22 @@ token lexer::next(lex_mode mode) noexcept {
 	// rather than the operator; every other terminator is the operator it always
 	// is (ADR-0017).
 	const bool regex = mode == lex_mode::conditional_regex;
+	if (mode == lex_mode::case_pattern) [[unlikely]] {
+		if (c == '|') {
+			token t;
+			t.kind = token_kind::pipe;
+			t.offset = _position;
+			t.length = 1;
+			++_position;
+			if (skipped)
+				t.flags |= flag_preceded_by_blank;
+			return t;
+		}
+		token t = is_word_terminator(c) && c != '(' ? lex_operator() : lex_word(mode);
+		if (skipped)
+			t.flags |= flag_preceded_by_blank;
+		return t;
+	}
 	const bool operator_here =
 		is_word_terminator(c) &&
 		(mode == lex_mode::command || mode == lex_mode::conditional ||

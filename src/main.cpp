@@ -27,6 +27,7 @@ x .d88"               z`    ^%    .uef^"
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cerrno>
 #include <fcntl.h>
 #include <optional>
@@ -499,9 +500,34 @@ int start_shell(int argc, char** argv, const char* own_path) {
 		// `-c` does not echo under `set -v`; see run_shell.
 		return run_shell(command_string, pool, state, false);
 	if (script_path) {
-		const int script = ::open(script_path, O_RDONLY | O_CLOEXEC);
+		int script = ::open(script_path, O_RDONLY | O_CLOEXEC);
+		// zsh's PATHSCRIPT: a script named without a slash that is not in the
+		// working directory is looked for on $PATH.
+		lesh::tl::string found;
+		if (script < 0 && std::strchr(script_path, '/') == nullptr &&
+		    state.zsh_option_on(static_cast<size_t>(lesh::runtime::zsh_opt::row("pathscript")))) {
+			std::string_view path;
+			if (state.lookup("PATH", path)) {
+				size_t at = 0;
+				while (script < 0 && at <= path.size()) {
+					const size_t colon = path.find(':', at);
+					found.assign(path.substr(at, colon == std::string_view::npos ? std::string_view::npos
+					                                                         : colon - at));
+					found += found.empty() ? "./" : "/";
+					found.append(script_path);
+					script = ::open(found.c_str(), O_RDONLY | O_CLOEXEC);
+					if (colon == std::string_view::npos)
+						break;
+					at = colon + 1;
+				}
+			}
+		}
 		if (script < 0) {
-			std::fprintf(stderr, "lesh: %s: cannot open\n", script_path);
+			// zsh's words under its diagnostics, `$0` as it was started.
+			if (state.opts().on(lesh::runtime::zsh_opt::opt::zshdiagnostics))
+				std::fprintf(stderr, "%s: can't open input file: %s\n", argv[0], script_path);
+			else
+				std::fprintf(stderr, "lesh: %s: cannot open\n", script_path);
 			return 127;
 		}
 		const lesh::tl::string source = read_all(script);

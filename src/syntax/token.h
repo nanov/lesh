@@ -35,6 +35,10 @@ enum class token_kind : uint16_t {
 	semi,         // ;
 	dsemi,        // ;;
 	semi_and,     // ;& - POSIX.1-2024 case fallthrough, distinct from `;` `&`
+	// `;|` - zsh's case terminator: go on TESTING the items after this one.
+	// Lexed in every preset; outside zsh's grammar the parser refuses it, as
+	// `;` then `|` with nothing before it is refused.
+	semi_pipe,
 	amp,          // &
 	lparen,       // (
 	rparen,       // )
@@ -49,6 +53,11 @@ enum class token_kind : uint16_t {
 	great_and,    // >&
 	less_great,   // <>
 	clobber,      // >|
+	// `&>` and `&>>`: standard output and standard error both, zsh's and
+	// bash's. Lexed only where the lexer was told (allow_amp_redirects);
+	// POSIX reads `&` then `>`.
+	amp_great,
+	amp_dgreat,
 
 	// --- word interior -------------------------------------------------------
 	// Emitted only in lex_mode::word_interior. A word is not one rich token (see

@@ -60,6 +60,14 @@ public:
 		short_loops = 1u << 3,
 		// shortrepeat, or shortloops: `repeat N command`.
 		short_repeat = 1u << 4,
+		// zsh's own grammar beyond its loop forms: `{ } always { }`, several
+		// loop variables, `function a b`, `case x { }`, `;|`, a `;` standing
+		// for a newline after `|`, `&&` and `||`. Every preset but sh's and
+		// bash's, whose shells refuse each of these.
+		zsh_grammar = 1u << 5,
+		// `&>file` and `&>>file` (and `>&file` naming no descriptor) send
+		// standard output and standard error both: zsh's and bash's.
+		amp_redirects = 1u << 6,
 	};
 	[[nodiscard]] virtual uint8_t grammar_options() const noexcept { return 0; }
 };

@@ -465,13 +465,45 @@ struct spawn_attempt {
 	}
 };
 
+// An attempt that runs the file it is handed under another argv[0]: zsh's
+// `exec -a NAME`, `exec -l` and the `-` precommand modifier. The search still
+// looks for the command by its own name.
+template <class Attempt>
+struct renamed_attempt {
+	Attempt& inner;
+	char* name;
+
+	bool start(const char* file, char** args) const { return inner.start(file, args); }
+	bool no_shebang_in_place(std::string_view self, const char* file, char** args) const {
+		return inner.no_shebang_in_place(self, file, args);
+	}
+	bool operator()(const char* file, char** args) const {
+		char* const was = args[0];
+		args[0] = name;
+		const bool ran = inner(file, args);
+		const int saved = errno;
+		args[0] = was;
+		errno = saved;
+		return ran;
+	}
+};
+
+template <class Attempt>
+int search_and_run_as(Attempt& attempt, char** argv, std::string_view path_value,
+                      std::string_view self_path, const char* remembered, char* argv0) {
+	if (argv0 == nullptr) [[likely]]
+		return search_and_run(attempt, argv, path_value, self_path, remembered);
+	renamed_attempt<Attempt> renamed{attempt, argv0};
+	return search_and_run(renamed, argv, path_value, self_path, remembered);
+}
+
 int search_and_exec(char** argv, char** env, std::string_view path_value,
                     std::string_view self_path, const char* remembered = nullptr,
-                    const shell_state* in_place = nullptr) {
+                    const shell_state* in_place = nullptr, char* argv0 = nullptr) {
 	exec_attempt exec{env, in_place != nullptr && in_place->fresh_shell_host() != nullptr
 	                           ? in_place
 	                           : nullptr};
-	return search_and_run(exec, argv, path_value, self_path, remembered);
+	return search_and_run_as(exec, argv, path_value, self_path, remembered, argv0);
 }
 
 // THE TWO STREAMS A COMMAND RUN IN THIS PROCESS CAN WRITE, flushed before its
@@ -513,8 +545,9 @@ int report_exec_failure(const char* name, int failure) {
 
 [[noreturn]] void exec_or_die(char** argv, char** env, std::string_view path_value,
                               std::string_view self_path, const char* remembered,
-                              const shell_state* in_place) {
-	const int failure = search_and_exec(argv, env, path_value, self_path, remembered, in_place);
+                              const shell_state* in_place, char* argv0) {
+	const int failure =
+		search_and_exec(argv, env, path_value, self_path, remembered, in_place, argv0);
 	// _exit, not exit: never flush buffers inherited from the parent.
 	_exit(report_exec_failure(argv[0], failure));
 }
@@ -649,6 +682,15 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	if (fields.empty())
 		fields.push(std::string_view{});
 
+	// `&>file`, `&>>file`, and zsh's and bash's `>&file` naming no descriptor:
+	// standard output to the file, and standard error with it.
+	if (op_token.kind == token_kind::amp_great || op_token.kind == token_kind::amp_dgreat ||
+	    (op_token.kind == token_kind::great_and && self.aux == 0xFFFFFFFFu &&
+	     names_a_file(fields[0]))) [[unlikely]]
+		return redirect_both(op_token.kind == token_kind::amp_dgreat ? token_kind::dgreat
+		                                                            : token_kind::great,
+		                     fields[0], restore, walk);
+
 	const int fd = self.aux == 0xFFFFFFFFu ? default_fd_for(op_token.kind)
 	                                       : static_cast<int>(self.aux);
 	if (fd > walk.highest)
@@ -676,6 +718,35 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 			return false;
 		if (!after_target(walk, fd, kind, joining))
 			return false;
+	}
+	return true;
+}
+
+// Whether `>&target` names a file rather than a descriptor: zsh's and bash's
+// reading, not the sh preset's, of a target that is not `-` and not digits.
+bool tree_walking_executor::names_a_file(std::string_view target) const noexcept {
+	if ((_state.grammar_options() & syntax::alias_source::amp_redirects) == 0 || target == "-" ||
+	    target.empty())
+		return false;
+	for (const char c : target)
+		if (c < '0' || c > '9')
+			return true;
+	return false;
+}
+
+// Standard output onto `target` as `op` opens it, and standard error a copy.
+bool tree_walking_executor::redirect_both(token_kind op, std::string_view target,
+                                          tl::arena_array<saved_fd>* restore,
+                                          redirect_walk& walk) {
+	if (!save_once(STDOUT_FILENO, restore, walk) || !save_once(STDERR_FILENO, restore, walk))
+		return false;
+	if (walk.highest < STDERR_FILENO)
+		walk.highest = STDERR_FILENO;
+	if (!open_onto(op, STDOUT_FILENO, target))
+		return false;
+	if (dup2(STDOUT_FILENO, STDERR_FILENO) == -1) {
+		report("%d: %s", STDERR_FILENO, std::strerror(errno));
+		return false;
 	}
 	return true;
 }
@@ -1940,8 +2011,46 @@ void tree_walking_executor::echo_if_verbose(std::string_view unit, bool enabled)
 // own start otherwise. Same scan error_detail does, and for the same reason: a
 // redirect's first token is the operator and its unterminated target is the one
 // worth pointing at.
+// zsh's words for the same defect: `unmatched '` for a quote the input ran
+// out inside, positioned where the input ended, and otherwise `parse error
+// near `TOKEN'`, naming the last token the parser had read when it gave up,
+// a newline as `\n`.
+[[gnu::cold]] static void report_zsh_syntax_error(shell_state& state, const tree& t,
+                                                   syntax::node_index at) {
+	const syntax::node& n = t[at];
+	for (uint32_t i = n.first_token; i <= n.last_token && i < t.token_count(); ++i) {
+		const syntax::token& tok = t.token_at(i);
+		const char quote = tok.error == syntax::token_error::unterminated_single_quote ? '\''
+			: tok.error == syntax::token_error::unterminated_double_quote             ? '"'
+			: tok.error == syntax::token_error::unterminated_backquote                ? '`'
+			                                                                          : '\0';
+		if (quote != '\0') {
+			state.set_command_origin(t, static_cast<uint32_t>(t.source().size()));
+			report_zsh({}, "unmatched %c", quote);
+			return;
+		}
+	}
+	uint32_t near = n.last_token;
+	while (near > n.first_token && near < t.token_count() &&
+	       (t.token_at(near).kind == syntax::token_kind::end || t.token_at(near).length == 0))
+		--near;
+	if (near >= t.token_count()) {
+		report_zsh({}, "parse error");
+		return;
+	}
+	const syntax::token& tok = t.token_at(near);
+	const bool newline = tok.kind == syntax::token_kind::newline;
+	state.set_command_origin(t, newline ? tok.end_offset() : tok.offset);
+	const std::string_view text = newline ? std::string_view{"\\n"} : t.text_of_token(tok);
+	report_zsh({}, "parse error near `%.*s'", static_cast<int>(text.size()), text.data());
+}
+
 static void report_syntax_error(shell_state& state, const tree& t) {
 	const syntax::node_index at = t.first_error();
+	if (at != syntax::no_node && state.opts().on(zsh_opt::opt::zshdiagnostics)) [[unlikely]] {
+		report_zsh_syntax_error(state, t, at);
+		return;
+	}
 	if (at != syntax::no_node) {
 		const syntax::node& n = t[at];
 		uint32_t where = t.span_of(n).offset;
@@ -1978,6 +2087,10 @@ int tree_walking_executor::run_parsed(const tree& t, source_kind kind) {
 	// tree::incomplete() for why the two are separate questions.
 	if (!_state.interactive() && t.has_errors()) {
 		report_syntax_error(_state, t);
+		// zsh: status 1, and an `eval` or a dot script that holds the error
+		// fails with the error abort's status instead of ending the shell.
+		if (_state.opts().on(zsh_opt::opt::errorabort)) [[unlikely]]
+			return abort_to_eval();
 		_exit_requested = true;
 		return 2;
 	}
@@ -2282,6 +2395,7 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 		case node_kind::arith_command: return run_arith_command(t, n);
 		case node_kind::for_arith:     return run_for_arith(t, n);
 		case node_kind::repeat_loop:   return run_repeat(t, n);
+		case node_kind::try_always:    return run_try_always(t, n);
 		case node_kind::case_clause:   return run_case(t, n);
 		case node_kind::conditional:   return run_conditional(t, n);
 		case node_kind::brace_group: {
@@ -2537,12 +2651,8 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 	if (self.children_count == 0)
 		return 0;
 
-	const std::string_view name = t.text_of(t[t.child_of(self, 0)]).empty()
-	                              ? std::string_view{}
-	                              : std::string_view{};
-	(void)name;
-	const bool has_in = (self.aux & 0x80000000u) != 0;
-	const uint32_t name_token = self.aux & 0x7FFFFFFFu;
+	const bool has_in = (self.aux & syntax::for_has_in) != 0;
+	const uint32_t name_token = self.aux & syntax::for_name_mask;
 	// Line continuations removed: `fo\<newline>r i\<newline>x in ...` names the
 	// variable `ix`, and the raw text created one whose name held a backslash and a
 	// newline, so the body saw nothing (quote-p.tst's `for in do done` case).
@@ -2589,6 +2699,11 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 			return ex.zsh_error() ? 1 : kExpansionError;
 	}
 
+	if ((self.aux & (syntax::for_several_names | syntax::for_select)) != 0) [[unlikely]]
+		return (self.aux & syntax::for_select) != 0
+			? run_select(t, n, var, items)
+			: run_for_several(t, n, name_token, items);
+
 	// After the word list is expanded, not before: the words are evaluated once,
 	// ahead of the first iteration, so a `break` in a command substitution there is
 	// not inside this loop.
@@ -2615,6 +2730,202 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 			return status;
 		}
 	}
+	return status;
+}
+
+uint32_t tree_walking_executor::last_function_name(const tree& t, uint32_t first) noexcept {
+	uint32_t last = first;
+	for (uint32_t i = first + 1; i < t.token_count(); ++i) {
+		const token& w = t.token_at(i);
+		if (w.kind != token_kind::word || (w.flags & syntax::flag_keyword) != 0)
+			break;
+		last = i;
+	}
+	return last;
+}
+
+int tree_walking_executor::run_for_several(const tree& t, node_index n, uint32_t name_token,
+                                           const tl::arena_array<std::string_view>& items) {
+	const node& self = t[n];
+	tl::arena_blocks blocks{_pool};
+	tl::arena_array<std::string_view> names{_pool, 4};
+	for (uint32_t i = name_token; i <= last_function_name(t, name_token); ++i)
+		names.push(joined_text(t.text_of_token(t.token_at(i)), blocks));
+	const loop_scope inside{*this};
+	int status = 0;
+	for (size_t at = 0; at < items.size(); at += names.size()) {
+		for (size_t k = 0; k < names.size(); ++k) {
+			const std::string_view value = at + k < items.size() ? items[at + k] : std::string_view{};
+			if (!_state.set(names[k], value)) {
+				shell_state::report_readonly({}, names[k]);
+				return assignment_error();
+			}
+		}
+		status = run_node(t, t.child_of(self, self.children_count - 1));
+		if (_exit_requested)
+			return status;
+		if (_flow != control_flow::normal) {
+			bool should_break = false;
+			if (!consume_loop_flow(should_break) || should_break || _flow != control_flow::normal)
+				return status;
+		}
+	}
+	return status;
+}
+
+namespace {
+
+// zsh's select menu (loop.c's selectlist): the items in columns down then
+// across, each `N) item` padded to the column's width, on standard error.
+void write_select_menu(const tl::arena_array<std::string_view>& items, size_t columns) {
+	size_t longest = 0;
+	for (const std::string_view item : items)
+		longest = std::max(longest, item.size());
+	++longest;
+	for (size_t count = items.size(); count != 0; count /= 10)
+		++longest;
+	const size_t usable = columns > 1 ? columns - 1 : 1;
+	size_t per_row = usable / (longest + 3);
+	size_t width = 0;
+	if (per_row == 0)
+		per_row = 1;
+	else
+		width = usable / per_row;
+	const size_t rows = (items.size() + per_row - 1) / per_row;
+	tl::string out;
+	for (size_t row = 0; row < rows; ++row) {
+		for (size_t at = row; at < items.size(); at += rows) {
+			char number[24];
+			const int digits = std::snprintf(number, sizeof number, "%zu) ", at + 1);
+			out.append(number, static_cast<size_t>(digits));
+			out.append(items[at]);
+			for (size_t used = items[at].size() + static_cast<size_t>(digits); used < width; ++used)
+				out += ' ';
+		}
+		out += '\n';
+	}
+	std::fwrite(out.data(), 1, out.size(), stderr);
+}
+
+// One line of standard input, without its newline; false at end of input with
+// nothing read. A byte at a time, so nothing past the line is taken from a
+// pipe the body reads next.
+bool read_select_line(tl::string& line) {
+	line.clear();
+	bool any = false;
+	for (;;) {
+		char c = 0;
+		const ssize_t got = ::read(STDIN_FILENO, &c, 1);
+		if (got == -1 && errno == EINTR)
+			continue;
+		if (got <= 0)
+			return any;
+		any = true;
+		if (c == '\n')
+			return true;
+		line += c;
+	}
+}
+
+} // namespace
+
+int tree_walking_executor::run_select(const tree& t, node_index n, std::string_view var,
+                                      const tl::arena_array<std::string_view>& items) {
+	const node& self = t[n];
+	if (items.empty())
+		return 0;
+	size_t columns = 80;
+	std::string_view value;
+	if (_state.lookup("COLUMNS", value)) {
+		const numeric_result parsed = parse_integer(value, numeric_site::redirection_target_fd);
+		if (parsed.status == numeric_parse::ok && parsed.value > 0)
+			columns = static_cast<size_t>(parsed.value);
+	}
+	const loop_scope inside{*this};
+	int status = 0;
+	flush_command_streams();
+	write_select_menu(items, columns);
+	tl::string line;
+	for (;;) {
+		// A blank line shows the menu again.
+		for (;;) {
+			std::string_view prompt = "?# ";
+			(void)_state.lookup("PS3", prompt);
+			std::fwrite(prompt.data(), 1, prompt.size(), stderr);
+			if (!read_select_line(line)) {
+				std::fputc('\n', stderr);
+				return status;
+			}
+			if (!line.empty())
+				break;
+			write_select_menu(items, columns);
+		}
+		(void)_state.set("REPLY", line);
+		const numeric_result chosen = parse_integer(line, numeric_site::redirection_target_fd);
+		const std::string_view item =
+			chosen.status == numeric_parse::ok && chosen.value >= 1 &&
+			        static_cast<uint64_t>(chosen.value) <= items.size()
+				? items[static_cast<size_t>(chosen.value) - 1]
+				: std::string_view{};
+		if (!_state.set(var, item)) {
+			shell_state::report_readonly({}, var);
+			return assignment_error();
+		}
+		status = run_node(t, t.child_of(self, self.children_count - 1));
+		if (_exit_requested)
+			return status;
+		if (_flow != control_flow::normal) {
+			bool should_break = false;
+			if (!consume_loop_flow(should_break) || should_break || _flow != control_flow::normal)
+				return status;
+		}
+	}
+}
+
+// zsh's try/always. The try list's ending - an error, `exit`, `return`,
+// `break`, `continue` - is held while the always list runs, with
+// TRY_BLOCK_ERROR 1 for an error and 0 otherwise, and then goes on; an error
+// is forgotten instead when the always list set TRY_BLOCK_ERROR to 0. An
+// ending of the always list's own wins. The status is the try list's.
+int tree_walking_executor::run_try_always(const tree& t, node_index n) {
+	const node& self = t[n];
+	if (self.children_count < 2)
+		return self.children_count == 0 ? 0 : run_node(t, t.child_of(self, 0));
+	const int status = run_node(t, t.child_of(self, 0));
+	const bool exiting = _exit_requested;
+	const bool aborting = _aborting;
+	const bool called_exit = _exit_called;
+	const control_flow flow = _flow;
+	const int level = _flow_level;
+	const bool error = exiting && !called_exit;
+	_exit_requested = false;
+	_aborting = false;
+	_exit_called = false;
+	_flow = control_flow::normal;
+	tl::string saved;
+	std::string_view before;
+	const bool had = _state.lookup("TRY_BLOCK_ERROR", before);
+	if (had)
+		saved.assign(before);
+	(void)_state.set("TRY_BLOCK_ERROR", error ? "1" : "0");
+	(void)run_node(t, t.child_of(self, 1));
+	std::string_view after;
+	const bool still_error =
+		error && _state.lookup("TRY_BLOCK_ERROR", after) && after != "0" && !after.empty();
+	// zsh's TRY_BLOCK_ERROR is -1 outside every always list.
+	(void)_state.set("TRY_BLOCK_ERROR", had ? std::string_view{saved} : std::string_view{"-1"});
+	if (_exit_requested || _flow != control_flow::normal)
+		return _state.last_status();
+	if (still_error || (exiting && !error)) {
+		_exit_requested = true;
+		_aborting = aborting;
+		_exit_called = called_exit;
+	}
+	if (!error) {
+		_flow = flow;
+		_flow_level = level;
+	}
+	_state.set_last_status(status);
 	return status;
 }
 
@@ -2724,7 +3035,8 @@ int tree_walking_executor::run_repeat(const tree& t, node_index n) {
 	const node& self = t[n];
 	if (self.children_count < 2)
 		return 0;
-	expander ex = make_expander();
+	// Not globbed: `repeat 2*2` is arithmetic, not a pattern.
+	expander ex = make_expander(false);
 	tl::arena_array<std::string_view> fields{_pool, 2};
 	ex.expand_word(t, t.child_of(self, 0), fields);
 	if (expansion_failed(ex))
@@ -2776,12 +3088,14 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 	const std::string_view text = subject.empty() ? std::string_view{} : subject[0];
 	// The last thing a forked child runs (#307): so is the last body it runs.
 	const bool last = is_claimed(t, n);
+	// The status of the last body a `;|` went on from, or -1.
+	int tested_on = -1;
 
 	for (uint32_t i = 1; i < self.children_count; ++i) {
 		const node& item = t[t.child_of(self, i)];
 		// Low 31 bits: pattern count. High bit: the item was closed by `;&`
 		// (POSIX.1-2024) rather than `;;` or `esac` - see case_item in ast.h.
-		const uint32_t pattern_count = item.aux & 0x7FFFFFFFu;
+		const uint32_t pattern_count = item.aux & syntax::kCasePatternMask;
 		bool matched = false;
 		for (uint32_t p = 0; p < pattern_count; ++p) {
 			tl::arena_array<std::string_view> pattern{_pool, 2};
@@ -2815,17 +3129,26 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 		// the yash test file's).
 		for (uint32_t cur = i;; ++cur) {
 			const node& cur_item = t[t.child_of(self, cur)];
-			const uint32_t cur_patterns = cur_item.aux & 0x7FFFFFFFu;
-			const bool falls_through = (cur_item.aux & 0x80000000u) != 0;
+			const uint32_t cur_patterns = cur_item.aux & syntax::kCasePatternMask;
+			const bool falls_through = (cur_item.aux & syntax::kCaseFallsThrough) != 0;
+			const bool tests_on = (cur_item.aux & syntax::kCaseTestsOn) != 0;
 			const bool final_body = !falls_through || cur + 1 >= self.children_count;
 			const bool has_body = cur_item.children_count > cur_patterns;
-			if (last && final_body && has_body)
+			if (last && final_body && has_body && !tests_on)
 				claim_last_command(t, t.child_of(cur_item, cur_patterns));
 			const int status = has_body ? run_node(t, t.child_of(cur_item, cur_patterns)) : 0;
+			// zsh's `;|`: the items after this one are TESTED again.
+			if (tests_on && !_exit_requested && _flow == control_flow::normal) [[unlikely]] {
+				tested_on = status;
+				i = cur;
+				break;
+			}
 			if (final_body)
 				return status;
 		}
 	}
+	if (tested_on >= 0)
+		return tested_on;
 	return 0;  // POSIX: no matching pattern is status zero
 }
 
@@ -3154,11 +3477,26 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 // passed anyway, because the case sets `PATH=$PWD` and the two answers coincide
 // there - a false pass, and with any other PATH lesh sourced a file dash refuses
 // to find.
+// zsh's failure to find or read a dot script: its words, status 127, and the
+// shell carries on, as zsh's `.` is no special builtin outside sh emulation.
+bool tree_walking_executor::dot_not_found(std::string_view operand, int error, int& status) {
+	// zsh lowers strerror's first letter.
+	const char* reason = std::strerror(error);
+	const char first = reason[0] >= 'A' && reason[0] <= 'Z' ? static_cast<char>(reason[0] - 'A' + 'a')
+	                                                         : reason[0];
+	report_zsh(".", "%c%s: %.*s", first, first == '\0' ? "" : reason + 1,
+	           static_cast<int>(operand.size()), operand.data());
+	status = 127;
+	return _state.opts().on(zsh_opt::opt::errorabort);
+}
+
 bool tree_walking_executor::run_dot_script(std::string_view operand, int& status) {
 	tl::string path;
 	if (operand.find('/') != std::string_view::npos) {
 		path.assign(operand);
 	} else if (!search_path_for_dot(operand, path)) {
+		if (_state.opts().on(zsh_opt::opt::zshdiagnostics)) [[unlikely]]
+			return dot_not_found(operand, ENOENT, status);
 		report(".: %.*s: not found",
 		       static_cast<int>(operand.size()), operand.data());
 		status = kDotNotFound;
@@ -3166,6 +3504,8 @@ bool tree_walking_executor::run_dot_script(std::string_view operand, int& status
 	}
 	std::FILE* f = std::fopen(path.c_str(), "rb");
 	if (f == nullptr) {
+		if (_state.opts().on(zsh_opt::opt::zshdiagnostics)) [[unlikely]]
+			return dot_not_found(operand, errno, status);
 		report(".: %s: %s", path.c_str(), std::strerror(errno));
 		status = kDotNotFound;
 		return false;
@@ -3214,19 +3554,26 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 	const node& self = t[n];
 	if (self.children_count == 0)
 		return 0;
-	const token& name_token = t.token_at(self.aux);
-	// Line continuations removed, like every other name: `f\<newline>unc () { ... }`
-	// defines `func`, and the raw text registered a function whose name held a
-	// backslash and a newline, so calling `func` reported "No such file or
-	// directory" (quote-p.tst's 'line continuation in function definition').
-	tl::arena_blocks blocks{_pool};
-	const tl::string name{joined_text(t.text_of_token(name_token), blocks)};
-	// Recorded in SHELL STATE, which COPIES the body into storage the function
-	// owns (#234): `t` may be an `eval`'s or a dot script's tree, and dies with
-	// it. A redefinition replaces - and frees - the previous body there.
-	// Under `emulate X -c`, or inside a function that runs under one, the
-	// definition takes that sticky emulation with it (#286).
-	_state.define_function(name, t, t.child_of(self, 0), _state.current_sticky());
+	const uint32_t first_name = self.aux & syntax::kFunctionNameMask;
+	// zsh's several names (`function a b`, `a b ()`): the words from the first
+	// up to the `(` or the body's opening keyword, each defined.
+	const uint32_t last_name = (self.aux & syntax::kFunctionSeveralNames) != 0
+		? last_function_name(t, first_name)
+		: first_name;
+	for (uint32_t i = first_name; i <= last_name; ++i) {
+		// Line continuations removed, like every other name: `f\<newline>unc () { ... }`
+		// defines `func`, and the raw text registered a function whose name held a
+		// backslash and a newline, so calling `func` reported "No such file or
+		// directory" (quote-p.tst's 'line continuation in function definition').
+		tl::arena_blocks blocks{_pool};
+		const tl::string name{joined_text(t.text_of_token(t.token_at(i)), blocks)};
+		// Recorded in SHELL STATE, which COPIES the body into storage the function
+		// owns (#234): `t` may be an `eval`'s or a dot script's tree, and dies with
+		// it. A redefinition replaces - and frees - the previous body there.
+		// Under `emulate X -c`, or inside a function that runs under one, the
+		// definition takes that sticky emulation with it (#286).
+		_state.define_function(name, t, t.child_of(self, 0), _state.current_sticky());
+	}
 	return 0;
 }
 
@@ -3576,15 +3923,38 @@ private:
 
 } // namespace
 
+// The child index of a leading `noglob` word followed by another word, or
+// UINT32_MAX. A function named `noglob` is called instead, as in zsh.
+uint32_t tree_walking_executor::noglob_modifier(const tree& t, const node& self) const {
+	for (uint32_t i = 0; i < self.children_count; ++i) {
+		const node& child = t[t.child_of(self, i)];
+		if (child.kind != node_kind::word)
+			continue;
+		if (t.text_of(child) != "noglob" || i + 1 >= self.children_count ||
+		    _state.has_function("noglob"))
+			return UINT32_MAX;
+		for (uint32_t k = i + 1; k < self.children_count; ++k)
+			if (t[t.child_of(self, k)].kind == node_kind::word)
+				return i;
+		return UINT32_MAX;
+	}
+	return UINT32_MAX;
+}
+
 bool tree_walking_executor::build_argv(const tree& t, node_index n,
                                        tl::arena_array<char*>& argv,
                                        tl::arena_blocks& blocks,
                                        tl::arena_array<std::string_view>* assignments) {
 	const node& self = t[n];
 
+	// zsh's `noglob` precommand modifier: the words after it are not globbed,
+	// and the word itself is dropped. A literal word, as zsh's parser sees it.
+	uint32_t noglob_word = UINT32_MAX;
+	if ((_state.grammar_options() & syntax::alias_source::zsh_grammar) != 0) [[unlikely]]
+		noglob_word = noglob_modifier(t, self);
 	// The runner is passed here, so a command substitution inside a word reaches
 	// this same executor. That is what makes `echo $(echo $(echo x))` work.
-	expander ex = make_expander();
+	expander ex = make_expander(noglob_word == UINT32_MAX && !_state.opts().no_glob);
 	// Every field NUL-terminated in the expander's blocks, so argv points at
 	// the fields themselves below (#326).
 	ex.terminate_fields();
@@ -3628,7 +3998,7 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 			_saw_extended_assignment = true;
 			continue;
 		}
-		if (t[child].kind != node_kind::word)
+		if (t[child].kind != node_kind::word || i == noglob_word)
 			continue;
 		const std::string_view word = t.text_of(t[child]);
 		if (declaration.operand_is_assignment(word)) {
@@ -4131,8 +4501,8 @@ tree_walking_executor::spawn_without_fork(tl::arena_array<char*>& argv, const sp
 	                    .mask = mask,
 	                    .set_group = (flags & POSIX_SPAWN_SETPGROUP) != 0,
 	                    .group = ctx.group};
-	const int failure =
-		search_and_run(start, argv.data(), plan.path, _state.own_path(), plan.remembered);
+	const int failure = search_and_run_as(start, argv.data(), plan.path, _state.own_path(),
+	                                      plan.remembered, _argv0_override);
 	::posix_spawnattr_destroy(&attr);
 
 	// Reported with the redirections still in place, as the child reported it:
@@ -4407,7 +4777,8 @@ void tree_walking_executor::become_command(tl::arena_array<char*>& argv, exec_pl
 	// read again; the rare case pays, in this child, what every command used to.
 	if (_state.variable_generation() != plan.written)
 		plan = plan_exec(argv[0], assignments, standard_path_wanted);
-	exec_or_die(argv.data(), plan.envp, plan.path, _state.own_path(), plan.remembered, &_state);
+	exec_or_die(argv.data(), plan.envp, plan.path, _state.own_path(), plan.remembered, &_state,
+	            _argv0_override);
 }
 
 // Expands the value of a NAME=value assignment, returning the whole thing with
@@ -4936,8 +5307,19 @@ int tree_walking_executor::run_exec(const tree& t, node_index n,
 	// `exec: --: not found` - and fails both `-- separator` cases in exec-p.tst.
 	// Divergence recorded rather than copied: dash is behind the standard here.
 	size_t first = 1;
-	if (argv[1] != nullptr && std::string_view{argv[1]} == "--")
+	// zsh's and bash's `exec -c -l -a NAME`: clear the environment, `-` before
+	// argv[0], argv[0] NAME. POSIX's exec has no options, so the sh preset runs
+	// a command called `-a`.
+	exec_options opts;
+	if (_state.current_emulation().shell != emulation::sh) [[unlikely]] {
+		if (!read_exec_options(argv, first, opts)) {
+			if (fatal)
+				_exit_requested = true;
+			return 1;
+		}
+	} else if (argv[1] != nullptr && std::string_view{argv[1]} == "--") {
 		first = 2;
+	}
 
 	if (argv[first] == nullptr) {
 		// No command: the redirections were the whole point. The assignments persist
@@ -4990,8 +5372,12 @@ int tree_walking_executor::run_exec(const tree& t, node_index n,
 	_state.signals().drop_interactive_defaults();
 	struct sigaction pipe_was{};
 	const bool pipe_dropped = default_pipe_for_command(_state.signals(), pipe_was);
-	const int failure = search_and_exec(argv.data(), _state.environment_block(),
-	                                   path_value, _state.own_path());
+	char* empty_environment[] = {nullptr};
+	char* const argv0 = renamed_argv0(argv[0], opts);
+	const int failure = search_and_exec(argv.data(),
+	                                   opts.clear_environment ? empty_environment
+	                                                          : _state.environment_block(),
+	                                   path_value, _state.own_path(), nullptr, nullptr, argv0);
 	// The exec did not happen, and an interactive shell reports and carries on - so
 	// the dispositions dropped for an image that never arrived have to come back.
 	_state.signals().restore_interactive_defaults();
@@ -5016,6 +5402,58 @@ int tree_walking_executor::run_exec(const tree& t, node_index n,
 	if (fatal)
 		_exit_requested = true;
 	return status;
+}
+
+// `exec`'s options in zsh and bash, from argv[1] on: `-c`, `-l`, `-a NAME` or
+// `-aNAME`, clustered or not, up to the first word that is not one or `--`.
+// `first` is left at the command. False, having said why, for an option exec
+// does not have or an `-a` with no name.
+bool tree_walking_executor::read_exec_options(const tl::arena_array<char*>& argv, size_t& first,
+                                              exec_options& opts) {
+	size_t i = 1;
+	for (; argv[i] != nullptr; ++i) {
+		const std::string_view arg{argv[i]};
+		if (arg == "--") {
+			++i;
+			break;
+		}
+		if (arg.size() < 2 || arg[0] != '-')
+			break;
+		for (size_t k = 1; k < arg.size(); ++k) {
+			const char c = arg[k];
+			if (c == 'c') {
+				opts.clear_environment = true;
+			} else if (c == 'l') {
+				opts.login = true;
+			} else if (c == 'a') {
+				if (k + 1 < arg.size()) {
+					opts.name = argv[i] + k + 1;
+				} else if (argv[i + 1] != nullptr) {
+					opts.name = argv[++i];
+				} else {
+					report("exec: argument expected: -a");
+					return false;
+				}
+				break;
+			} else {
+				report("exec: bad option: -%c", c);
+				return false;
+			}
+		}
+	}
+	first = i;
+	return true;
+}
+
+// The argv[0] `exec`'s options ask for, or null for the command's own.
+char* tree_walking_executor::renamed_argv0(char* name, const exec_options& opts) {
+	if (opts.name == nullptr && !opts.login)
+		return nullptr;
+	_argv0_text.clear();
+	if (opts.login)
+		_argv0_text += '-';
+	_argv0_text.append(opts.name != nullptr ? std::string_view{opts.name} : std::string_view{name});
+	return _argv0_text.data();
 }
 
 tree_walking_executor::command_prefix
@@ -5053,6 +5491,14 @@ tree_walking_executor::read_command_options(char* const* argv) noexcept {
 tree_walking_executor::command_prefix
 tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
 	command_prefix opts;
+	_argv0_override = nullptr;
+	// zsh's precommand modifiers before a `command` (#A01): `-` runs the
+	// command with `-` before its argv[0], `builtin` runs a builtin, never a
+	// function. bash has `builtin` too; the sh preset has neither.
+	if (argv.size() > 2 && (argv[0][0] == '-' || argv[0][0] == 'b') &&
+	    _state.current_emulation().shell != emulation::sh) [[unlikely]] {
+		take_zsh_modifiers(argv, opts);
+	}
 	// A loop, not one test: `command command echo hi` is two prefixes, and each
 	// one demotes what follows it.
 	// strcmp, not a string_view: it stops at the first byte that differs, where
@@ -5095,6 +5541,34 @@ tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
 			return opts;
 	}
 	return opts;
+}
+
+// `-` and `builtin` off the front of argv, as take_command_prefix strips
+// `command`.
+void tree_walking_executor::take_zsh_modifiers(tl::arena_array<char*>& argv,
+                                               command_prefix& opts) {
+	for (;;) {
+		const std::string_view word{argv[0]};
+		if (argv.size() <= 2 || (word != "-" && word != "builtin"))
+			return;
+		if (word == "-" && _state.current_emulation().shell == emulation::bash)
+			return;
+		// `builtin NAME` naming no builtin is left for the `builtin` builtin to
+		// refuse, through this command's redirections.
+		if (word == "builtin" && classify_builtin(_state, argv[1]) == builtin_kind::none)
+			return;
+		for (size_t i = 0; i + 1 < argv.size(); ++i)
+			argv[i] = argv[i + 1];
+		argv.truncate(argv.size() - 1);
+		if (word == "-") {
+			_argv0_text.assign("-");
+			_argv0_text.append(argv[0]);
+			_argv0_override = _argv0_text.data();
+			continue;
+		}
+		// `builtin NAME`: a function of that name is bypassed.
+		opts.present = true;
+	}
 }
 
 bool tree_walking_executor::command_path(std::string_view name, tl::string& out) const {
@@ -5204,7 +5678,9 @@ int tree_walking_executor::describe_command(const command_prefix& opts,
 		// it and everything else as its own name; see builtin_report in builtins.h.
 		// The name is the fallback when the search comes up empty, because the name
 		// is still the truth about what would run.
+		// POSIX's answer; zsh and bash name every builtin by its name.
 		const bool as_path = builtin_report_of(name) == builtin_report::pathname &&
+		                     _state.current_emulation().shell == emulation::sh &&
 		                     search_path_for(name, opts.standard_path, found);
 		if (!verbose) {
 			if (as_path)
@@ -5804,10 +6280,12 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			result.status = assignment_error();
 
 		if (result.flow == control_flow::exit_shell) {
-			if (result.failure == failure_kind::aborts)
+			if (result.failure == failure_kind::aborts) {
 				result.status = abort_to_eval();
-			else
+			} else {
 				_exit_requested = true;
+				_exit_called = true;
+			}
 		} else if ((result.flow == control_flow::break_loop ||
 		            result.flow == control_flow::continue_loop) &&
 		           _loop_depth == 0) {
