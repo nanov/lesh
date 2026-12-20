@@ -310,14 +310,17 @@ TEST_F(ExecutorSpawnEquivalence, NotFoundNotExecutableAndADirectory) {
 }
 
 TEST_F(ExecutorSpawnEquivalence, Redirections) {
+	// `>&-` reaches the command closed: its status says so. Its complaint is the
+	// C library's words - BSD's `echo: fflush`, GNU's `write error` (#380) - and
+	// the two lanes are compared on it above, so only the words are dropped.
 	EXPECT_EQ(run("/bin/echo one >f; /bin/echo two >>f; /bin/cat <f\n"
 	              "/bin/echo err >&2 2>&1\n"
 	              "/bin/sh -c 'echo three >&3' 3>g; /bin/cat g\n"
-	              "/bin/echo gone >&-; echo $?\n"
+	              "/bin/echo gone >&- 2>e; echo $?; [ -s e ] && echo complained\n"
 	              "/bin/cat </no/such; echo $?\n"
 	              "no_such_command_290 2>/dev/null; echo $?\n")
 	              .out,
-	          "one\ntwo\nerr\nthree\necho: fflush: Bad file descriptor\n1\n"
+	          "one\ntwo\nerr\nthree\n1\ncomplained\n"
 	          "script.sh:5: no such file or directory: /no/such\n2\n127\n");
 }
 
@@ -346,12 +349,13 @@ TEST_F(ExecutorSpawnEquivalence, HereStrings) {
 	              "/bin/cat <<< $(echo sub); /bin/cat <<< ${u:-dflt}\n"
 	              "echo A >a; /bin/cat <a <<< x; /bin/cat <<< y | /bin/cat\n"
 	              "x=$(/bin/cat <<< cap); echo \"[$x]\"\n"
-	              "big=$(printf '%0100000d' 0); /bin/cat <<< \"$big\" | /usr/bin/wc -c\n"
-	              "/bin/cat <<EOF | /usr/bin/wc -c\n$big\nEOF\n"
+	              // BSD's wc pads its count and GNU's does not (#380): the blanks go.
+	              "big=$(printf '%0100000d' 0); /bin/cat <<< \"$big\" | /usr/bin/wc -c | /usr/bin/tr -d ' '\n"
+	              "/bin/cat <<EOF | /usr/bin/wc -c | /usr/bin/tr -d ' '\n$big\nEOF\n"
 	              "/bin/cat <<EOF\nhd $u\nEOF\n")
 	              .out,
 	          "hi\na  b\np  *\nthree\n\n0\nsub\ndflt\nA\nx\ny\n[cap]\n"
-	          "  100001\n  100001\nhd \n");
+	          "100001\n100001\nhd \n");
 }
 
 TEST_F(ExecutorSpawnEquivalence, PrefixAssignments) {
