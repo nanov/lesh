@@ -1,4 +1,5 @@
 #include "lua/jobs.h"
+#include "lua/context.h"
 #include "leshtl/small_string.h"
 
 #include "lua/api.h"
@@ -444,13 +445,13 @@ int handle_wait(lua_State* L) {
 	double seconds = -1;
 	if (!lua_isnoneornil(L, 2)) {
 		if (lua_type(L, 2) != LUA_TNUMBER || lua_tonumber(L, 2) < 0)
-			luaL_error(L, "job:wait: seconds must be a non-negative number, not %s", luaL_typename(L, 2));
+			raise_at_userf(L, "job:wait: seconds must be a non-negative number, not %s", luaL_typename(L, 2));
 		seconds = lua_tonumber(L, 2);
 	}
 	jobs& self = jobs_of(L);
 	key_bindings& tasks = self.tasks();
 	if (!tasks.in_task(L))
-		luaL_error(L, "job:wait is only inside lesh.async, a key binding, or a timer or job callback");
+		raise_at_userf(L, "job:wait is only inside lesh.async, a key binding, or a timer or job callback");
 	if (!live(h)) {
 		lua_getfenv(L, 1);
 		raw_get_field(L, -1, "result");
@@ -459,7 +460,7 @@ int handle_wait(lua_State* L) {
 	// ITS OWN OUTPUT CALLBACK (#314): the job is not over until every callback
 	// has returned, and this one would not return until the job was over.
 	if (h.record->origin.live != 0 && h.record->callback == L)
-		luaL_error(L, "job:wait: a job's stdout or stderr callback cannot wait for that job");
+		raise_at_userf(L, "job:wait: a job's stdout or stderr callback cannot wait for that job");
 	(void)tasks.join(L, *h.record, 1, seconds);
 	return lua_yield(L, 0);
 }
@@ -469,9 +470,9 @@ int handle_write(lua_State* L) {
 	size_t n = 0;
 	const char* const data = lua_type(L, 2) == LUA_TSTRING ? lua_tolstring(L, 2, &n) : nullptr;
 	if (data == nullptr)
-		luaL_error(L, "job:write: data must be a string, not %s", luaL_typename(L, 2));
+		raise_at_userf(L, "job:write: data must be a string, not %s", luaL_typename(L, 2));
 	if (h.record->generation == h.generation && h.record->in_use && !h.record->writable)
-		luaL_error(L, "job:write: the job was started without stdin = true");
+		raise_at_userf(L, "job:write: the job was started without stdin = true");
 	if (!live(h) || !h.record->child.write(std::string_view{data, n})) {
 		lua_pushnil(L);
 		lua_pushliteral(L, "closed");
@@ -498,9 +499,9 @@ int handle_kill(lua_State* L) {
 		const char* const name = lua_tolstring(L, 2, &n);
 		signo = signal_number(std::string_view{name, n});
 		if (signo == 0)
-			luaL_error(L, "job:kill: unknown signal '%s'", name);
+			raise_at_userf(L, "job:kill: unknown signal '%s'", name);
 	} else if (!lua_isnoneornil(L, 2)) {
-		luaL_error(L, "job:kill: a signal is a name or a number, not %s", luaL_typename(L, 2));
+		raise_at_userf(L, "job:kill: a signal is a name or a number, not %s", luaL_typename(L, 2));
 	}
 	if (!live(h) || h.record->over || !h.record->child.signal(signo)) {
 		lua_pushnil(L);

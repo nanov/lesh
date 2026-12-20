@@ -399,6 +399,15 @@ TEST_F(LuaJob, ASubshellForkedMeanwhileDoesNotHoldTheJobsStdinOpen) {
 	(void)executor.run_input("kill $SUB 2>/dev/null; wait $SUB 2>/dev/null");
 }
 
+// #316 point 7: a handle verb the user calls raises at the user's line.
+TEST_F(LuaJob, AMisusedVerbNamesTheCallersLine) {
+	EXPECT_FALSE(run("h = lesh.job({ 'true' })\n"
+	                 "h:write('x')"));
+	EXPECT_EQ(lua.last_error().rfind("t:2: job:write:", 0), 0u) << lua.last_error();
+	EXPECT_FALSE(run("\nlesh.sleep(-1)"));
+	EXPECT_EQ(lua.last_error().rfind("t:2: lesh.sleep:", 0), 0u) << lua.last_error();
+}
+
 TEST_F(LuaJob, KillTakesANameOrANumber) {
 	ASSERT_TRUE(run("res = nil\n"
 	                "h = lesh.job({ 'sleep', '5' }, { on_exit = function(r) res = r end })\n"

@@ -5,6 +5,7 @@ extern "C" {
 #include "lua.h"
 }
 
+#include <cstdarg>
 #include <cstring>
 
 // See context.h.
@@ -73,6 +74,14 @@ void raise_at_user(lua_State* L, const char* message) {
 	lua_pushstring(L, message);
 	lua_error(L);
 	__builtin_unreachable();
+}
+
+void raise_at_userf(lua_State* L, const char* format, ...) {
+	va_list args;
+	va_start(args, format);
+	const char* const message = lua_pushvfstring(L, format, args);
+	va_end(args);
+	raise_at_user(L, message);
 }
 
 void refuse_unless_allowed(lua_State* L, const context& at, needs what, const char* verb) {

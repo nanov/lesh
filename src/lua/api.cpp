@@ -1287,7 +1287,7 @@ constexpr const char* kOnlyInATask =
 // `sleep(ms)`: yields the running task until `ms` from now. Raises outside one.
 int api_sleep(lua_State* L) {
 	if (lua_type(L, 1) != LUA_TNUMBER || lua_tonumber(L, 1) < 0)
-		luaL_error(L, "lesh.sleep: ms must be a non-negative number, not %s", luaL_typename(L, 1));
+		raise_at_userf(L, "lesh.sleep: ms must be a non-negative number, not %s", luaL_typename(L, 1));
 	refuse_unless_allowed(L, bindings_of(L).current(), needs::wait, "lesh.sleep");
 	if (!bindings_of(L).sleep(L, lua_tonumber(L, 1))) {
 		lua_pushfstring(L, "lesh.sleep is %s", kOnlyInATask);
