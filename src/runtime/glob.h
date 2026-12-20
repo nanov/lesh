@@ -45,11 +45,65 @@ enum glob_flag : uint8_t {
 	glob_dots = 1u << 0,          // globdots: `*` matches a leading `.`
 	glob_mark_dirs = 1u << 1,     // markdirs: a directory gets a trailing `/`
 	glob_numeric_sort = 1u << 2,  // numericglobsort: digit runs sort by value
+	glob_recursive = 1u << 3,     // zsh outside shglob: `**/` and `***/` recurse
 };
+
+// zsh's glob qualifiers, the `(...)` that ends a word under bareglobqual or the
+// `(#q...)` under extendedglob: tests on each file, an order, a subscript and
+// a chain of modifiers. parse_glob_qualifiers fills one; expand_pathnames
+// applies all but the modifiers, which are the expander's.
+struct glob_qualifiers {
+	// One test. `kind` is the qualifier's letter; `cmp` is -1, 0 or 1 for a
+	// size or time's `-`, exact or `+`; `unit` scales `value`.
+	struct test {
+		char kind = 0;
+		bool negate = false;
+		bool follow = false;  // after `-`: stat the link's target
+		int8_t cmp = 0;
+		uint8_t group = 0;    // `,` starts the next alternative
+		int64_t unit = 1;
+		int64_t value = 0;
+	};
+	static constexpr size_t kMaxTests = 16;
+	static constexpr size_t kMaxSorts = 4;
+	test tests[kMaxTests];
+	uint8_t count = 0;
+	uint8_t groups = 1;
+	char sorts[kMaxSorts] = {};  // n L m a c d N, upper case for `O`
+	bool descending[kMaxSorts] = {};
+	bool sort_follow[kMaxSorts] = {};
+	uint8_t sort_count = 0;
+	bool null_glob = false;
+	bool dots = false;
+	bool numeric = false;
+	bool subscript = false;
+	int64_t first = 1;
+	int64_t last = -1;
+	int64_t limit = 0;          // Y: at most this many
+	std::string_view modifiers; // after the first `:`, without it
+};
+
+// Where the qualifier group that ends `pattern` (the escaped form) opens, or
+// npos when the word ends in none. `bare` is bareglobqual, `hash_q` extendedglob
+// (for `(#q...)`) and `ksh` kshglob, under which `@(...)` and its friends are
+// patterns.
+[[nodiscard]] size_t find_glob_qualifiers(std::string_view pattern, bool bare, bool hash_q,
+                                          bool ksh) noexcept;
+// Reads the text between the parentheses. False, with `bad` the offending
+// character, for a qualifier lesh does not know.
+[[nodiscard]] bool parse_glob_qualifiers(std::string_view text, glob_qualifiers& q,
+                                         char& bad) noexcept;
+
 [[nodiscard]] bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
                                     std::string_view quote_removed,
                                     tl::arena_array<std::string_view>& out,
-                                    bool keep_unmatched = true, uint8_t flags = 0);
+                                    bool keep_unmatched = true, uint8_t flags = 0,
+                                    uint8_t dialect = 0,
+                                    const glob_qualifiers* qualifiers = nullptr);
+
+// badpattern's question about a word that globbed to nothing: an unclosed `[`
+// past the first byte, or a pattern the extended engine refuses.
+[[nodiscard]] bool glob_pattern_bad(std::string_view pattern, uint8_t dialect) noexcept;
 
 [[nodiscard]] inline bool expand_pathnames(tl::arena_blocks& blocks, std::string_view word,
                                            tl::arena_array<std::string_view>& out) {

@@ -37,6 +37,7 @@ enum : uint8_t {
 	byte_open_bracket = 1 << 3,
 	byte_close_bracket = 1 << 4,
 	byte_close_brace = 1 << 5,
+	byte_extended = 1 << 6,  // `#` or `^`: extendedglob's, see flag_extended
 };
 constexpr uint8_t kBracketPair = byte_open_bracket | byte_close_bracket;
 constexpr std::array<uint8_t, 256> kWordByte = [] {
@@ -47,6 +48,8 @@ constexpr std::array<uint8_t, 256> kWordByte = [] {
 	t[static_cast<unsigned char>(']')] = byte_close_bracket;
 	t[static_cast<unsigned char>('{')] = byte_brace;
 	t[static_cast<unsigned char>('}')] = byte_close_brace;
+	t[static_cast<unsigned char>('#')] = byte_extended;
+	t[static_cast<unsigned char>('^')] = byte_extended;
 	for (const char c : std::string_view("'\"\\$`"))
 		t[static_cast<unsigned char>(c)] |= byte_special;
 	for (int c = 0; c < 256; ++c)
@@ -1020,7 +1023,10 @@ token lexer::lex_word(lex_mode mode) noexcept {
 		t.error = error;
 		t.error_offset = (error != token_error::none) ? error_at : 0;
 		if (literal && (bytes & byte_expands) == 0 && (bytes & kBracketPair) != kBracketPair)
-			t.flags |= flag_literal;
+			t.flags |= static_cast<uint8_t>(
+				flag_literal |
+				((bytes & byte_open_bracket) != 0 && t.length > 1 ? flag_open_bracket : 0) |
+				((bytes & byte_extended) != 0 ? flag_extended : 0));
 		if ((bytes & (byte_brace | byte_close_brace)) != 0) [[unlikely]]
 			t.flags |= static_cast<uint8_t>(((bytes & byte_brace) != 0 ? flag_brace : 0) |
 			                                ((bytes & byte_close_brace) != 0 ? flag_close_brace : 0));
@@ -1205,8 +1211,10 @@ token lexer::lex_word(lex_mode mode) noexcept {
 		}
 
 		// zsh's `<N-M>` inside an operand's word (#347): `[[ $n == <-> ]]`. The
-		// lexer only keeps it whole; matching it is the pattern engine's.
-		if (c == '<' && (mode == lex_mode::conditional_operand || regex)) {
+		// lexer only keeps it whole; matching it is the pattern engine's. In a
+		// command's word too, after its first byte, where zsh globs it: `n<->`.
+		if (c == '<' && (mode == lex_mode::conditional_operand || regex ||
+		                 (mode == lex_mode::command && _word_groups && _position > start))) {
 			if (const uint32_t end = scan_numeric_range(_position); end != 0) {
 				literal = false;
 				_position = end;

@@ -1,8 +1,11 @@
 #pragma once
 
+#include <cstdint>
 #include <string_view>
 
 namespace lesh::runtime {
+
+struct pattern_captures;  // zpattern.h
 
 // Shell pattern matching. See issue #23.
 //
@@ -26,17 +29,40 @@ namespace lesh::runtime {
 [[nodiscard]] bool pattern_match(std::string_view pattern, std::string_view text,
                                  bool period_is_special = false) noexcept;
 
+// The same, read under a DIALECT of zsh's options (zpattern.h's
+// pattern_dialect bits: extendedglob, kshglob, numeric ranges). Zero is the
+// call above exactly; otherwise a pattern that uses the dialect's syntax goes
+// to the extended engine, and `caps`, when given, receives what its (#b) and
+// (#m) recorded. Out of line and cold: a caller passes its options' bits and
+// pays one compare when they are zero.
+[[nodiscard]] bool pattern_match_dialect(std::string_view pattern, std::string_view text,
+                                         bool period_is_special, uint8_t dialect,
+                                         pattern_captures* caps) noexcept;
+[[nodiscard]] inline bool pattern_match(std::string_view pattern, std::string_view text,
+                                        bool period_is_special, uint8_t dialect,
+                                        pattern_captures* caps = nullptr) noexcept {
+	if (dialect != 0) [[unlikely]]
+		return pattern_match_dialect(pattern, text, period_is_special, dialect, caps);
+	return pattern_match(pattern, text, period_is_special);
+}
+
 // One pattern matched against many subjects - a directory scan (#238).
 //
 // pattern_match takes a byte-at-a-time path when the pattern and the subject are
 // both pure ASCII, and a character-at-a-time one otherwise, and asks which on
 // every call. A walk over a thousand names would ask about the same pattern a
 // thousand times; this asks once, and the matching is otherwise identical.
+//
+// `extended` when the pattern needs zsh's extended engine under the dialect it
+// was prepared with: then every subject goes there, and the program compiled
+// for the first is reused for the rest.
 struct prepared_pattern {
 	std::string_view text;
 	bool ascii;
+	bool extended = false;
+	uint8_t dialect = 0;
 };
-[[nodiscard]] prepared_pattern prepare_pattern(std::string_view pattern) noexcept;
+[[nodiscard]] prepared_pattern prepare_pattern(std::string_view pattern, uint8_t dialect = 0) noexcept;
 [[nodiscard]] bool pattern_match(const prepared_pattern& pattern, std::string_view text,
                                  bool period_is_special = false) noexcept;
 
@@ -60,6 +86,9 @@ struct prepared_pattern {
 // its own would stop globbing it. Whether the assembled word is actually a
 // pattern is is_pattern's question, below.
 [[nodiscard]] bool has_pattern_characters(std::string_view text) noexcept;
+// The same, for the classes in `mask`: 1 is `* ? [`, 2 zsh's `(` and `<`, 4
+// extendedglob's `^ ~ #`.
+[[nodiscard]] bool has_pattern_characters(std::string_view text, uint8_t mask) noexcept;
 
 // True when the whole WORD is a pattern - the gate pathname expansion consults
 // before it touches the filesystem.
@@ -91,9 +120,27 @@ struct prepared_pattern {
 // that turns out to be unnecessary is merely unnecessary. `case '-' in [a\-c]`
 // is the two-character set, and dropping the backslash from a quoted `-` put the
 // range back.
+//
+// And zsh's: a group's `(`, `|` and `)`, extendedglob's `#` and `~`, and a
+// numeric range's `<` and `>` - a quoted one is data under every option, so
+// it is escaped whatever the options are. One table lookup for the lot.
+inline constexpr uint64_t kPatternSyntaxLow = [] {
+	uint64_t m = 0;
+	for (const char c : {'!', '#', '(', ')', '*', '-', '<', '>', '?'})
+		m |= uint64_t{1} << c;
+	return m;
+}();
+inline constexpr uint64_t kPatternSyntaxHigh = [] {
+	uint64_t m = 0;
+	for (const char c : {'[', '\\', ']', '^', '|', '~'})
+		m |= uint64_t{1} << (c - 64);
+	return m;
+}();
 [[nodiscard]] constexpr bool is_pattern_syntax(char c) noexcept {
-	return c == '\\' || c == '*' || c == '?' || c == '[' || c == ']' || c == '-' ||
-	       c == '!' || c == '^';
+	const auto u = static_cast<unsigned char>(c);
+	if (u < 64)
+		return ((kPatternSyntaxLow >> u) & 1u) != 0;
+	return u < 128 && ((kPatternSyntaxHigh >> (u - 64)) & 1u) != 0;
 }
 
 // Copies `pattern` with its escapes removed, writing to `out` - which must have
@@ -118,6 +165,24 @@ struct prepared_pattern {
                                   bool longest) noexcept;
 [[nodiscard]] size_t match_suffix(std::string_view pattern, std::string_view text,
                                   bool longest) noexcept;
+// The two trims under a dialect, as pattern_match's overload above.
+[[nodiscard]] size_t match_affix_dialect(std::string_view pattern, std::string_view text,
+                                         bool prefix, bool longest, uint8_t dialect,
+                                         pattern_captures* caps) noexcept;
+[[nodiscard]] inline size_t match_prefix(std::string_view pattern, std::string_view text,
+                                         bool longest, uint8_t dialect,
+                                         pattern_captures* caps = nullptr) noexcept {
+	if (dialect != 0) [[unlikely]]
+		return match_affix_dialect(pattern, text, true, longest, dialect, caps);
+	return match_prefix(pattern, text, longest);
+}
+[[nodiscard]] inline size_t match_suffix(std::string_view pattern, std::string_view text,
+                                         bool longest, uint8_t dialect,
+                                         pattern_captures* caps = nullptr) noexcept {
+	if (dialect != 0) [[unlikely]]
+		return match_affix_dialect(pattern, text, false, longest, dialect, caps);
+	return match_suffix(pattern, text, longest);
+}
 
 inline constexpr size_t no_match = static_cast<size_t>(-1);
 
@@ -147,12 +212,23 @@ struct search_pattern {
 	char first = '\0';         // an ASCII byte every match starts with, or '\0'
 	bool ascii = false;
 	bool is_literal = false;
+	// The extended engine's, when the dialect's syntax is in the pattern: the
+	// three searches below then go there and none of the fields above is used.
+	bool extended = false;
+	uint8_t dialect = 0;
 };
 
 // `scratch` holds the unescaped literal when the pattern has escapes; it needs
 // pattern.size() bytes and may be null, in which case an escaped literal is
 // searched for as a pattern - the same answer, more slowly.
-[[nodiscard]] search_pattern prepare_search(std::string_view pattern, char* scratch) noexcept;
+[[nodiscard]] search_pattern prepare_search(std::string_view pattern, char* scratch,
+                                            uint8_t dialect = 0) noexcept;
+
+// What an extended search pattern's (#b) and (#m) record for the match
+// text[start, end), which a search above found. False when the pattern records
+// nothing; `caps` is then untouched.
+bool search_captures(const search_pattern& pattern, std::string_view text, size_t start,
+                     size_t end, pattern_captures& caps) noexcept;
 
 struct match_span {
 	size_t start = no_match;

@@ -402,7 +402,22 @@ private:
 	               const tl::arena_array<std::string_view>& items);
 	// zsh's `{ ... } always { ... }`.
 	int run_try_always(const syntax::tree& t, syntax::node_index n);
-	[[nodiscard]] bool condition_match(std::string_view pattern, std::string_view text) const;
+	[[nodiscard]] int condition_match(std::string_view pattern, std::string_view text);
+	[[gnu::noinline, gnu::cold]] int condition_match_dialect(std::string_view pattern,
+	                                                         std::string_view text,
+	                                                         uint8_t dialect);
+	[[gnu::noinline, gnu::cold]] int run_case_dialect(const syntax::tree& t,
+	                                                  const syntax::node& self, expander& ex,
+	                                                  std::string_view text, bool last);
+	template <bool Dialect>
+	[[gnu::always_inline]] int run_case_items(const syntax::tree& t, const syntax::node& self,
+	                                          expander& ex,
+	                   std::string_view text, bool last);
+	// A `case` item's patterns under extendedglob or kshglob, the matching
+	// one's (#b) and (#m) published.
+	[[gnu::noinline, gnu::cold]] bool case_item_matches(const syntax::tree& t, const syntax::node& item,
+	                                                    uint32_t count, expander& ex,
+	                                                    std::string_view text, uint8_t dialect);
 	// `(( ))` and `for (( ))` (#347).
 	int run_arith_command(const syntax::tree& t, syntax::node_index n);
 	int run_for_arith(const syntax::tree& t, syntax::node_index n);

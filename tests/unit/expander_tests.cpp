@@ -1471,6 +1471,7 @@ TEST_F(ExpanderTest, DollarSingleQuoteIsLiteralInsideDoubleQuotes) {
 // --- POSIX 2.13.1's bracket rule at the field level (#204) -------------------
 
 TEST_F(ExpanderTest, AnUnterminatedBracketIsAnOrdinaryCharacterInAField) {
+	install_sh();  // POSIX's answer: zsh's badpattern makes `a[` an error
 	// The word names itself, and - the point of #204 - reaches that answer without
 	// a directory scan. `[ $i -lt 1 ]` is two such words per loop iteration.
 	EXPECT_EQ(expand("echo ["), (std::vector<std::string>{"echo", "["}));

@@ -1,11 +1,16 @@
 #include "runtime/glob.h"
 
 #include "runtime/pattern.h"
+#include "runtime/zpattern.h"
+#include "substrate/numeric.h"
 
 #include <algorithm>
 #include <cstring>
+#include <ctime>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <tuple>
+#include <unistd.h>
 #include <utility>
 
 namespace lesh::runtime {
@@ -39,12 +44,12 @@ std::string_view intern(tl::arena_blocks& blocks, std::string_view text) {
 // which is kept as written.
 void expand_component(tl::arena_blocks& blocks, std::string_view dir,
                       std::string_view component, std::string_view separators,
-                      bool is_last, bool dots, path_list& results) {
+                      bool is_last, bool dots, path_list& results, uint8_t dialect) {
 	DIR* handle = opendir(dir.empty() ? "." : dir.data());
 	if (handle == nullptr)
 		return;
 
-	const prepared_pattern pattern = prepare_pattern(component);
+	const prepared_pattern pattern = prepare_pattern(component, dialect);
 	while (const dirent* entry = readdir(handle)) {
 		const std::string_view name{entry->d_name};
 		// A leading period must be matched explicitly - and even then `.` and
@@ -68,6 +73,247 @@ void expand_component(tl::arena_blocks& blocks, std::string_view dir,
 	}
 	closedir(handle);
 
+}
+
+// zsh's `**/` and `***/`: `dir` itself and every directory below it, each
+// ending in `/`, appended to `into`. Breadth first over `into` itself, so the
+// walk needs no stack of its own. `**` does not descend through a link and
+// `***` does; a directory whose name starts with `.` is entered only under
+// globdots, as zsh does.
+void expand_recursive(tl::arena_blocks& blocks, std::string_view dir, bool dots, bool follow,
+                      path_list& into) {
+	const size_t start = into.size();
+	into.push(dir);
+	for (size_t i = start; i < into.size(); ++i) {
+		const std::string_view parent = into[i];
+		DIR* handle = opendir(parent.empty() ? "." : parent.data());
+		if (handle == nullptr)
+			continue;
+		while (const dirent* entry = readdir(handle)) {
+			const std::string_view name{entry->d_name};
+			if (name == "." || name == ".." || (!dots && name[0] == '.'))
+				continue;
+			const bool check = entry->d_type == DT_UNKNOWN || (follow && entry->d_type == DT_LNK);
+			if (entry->d_type != DT_DIR && !check)
+				continue;
+			const size_t length = parent.size() + name.size() + 1;
+			char* path = blocks.take(length + 1, 1);
+			std::memcpy(path, parent.data(), parent.size());
+			std::memcpy(path + parent.size(), name.data(), name.size());
+			path[length - 1] = '\0';
+			if (check) {
+				struct stat st;
+				if ((follow ? ::stat(path, &st) : ::lstat(path, &st)) != 0 || !S_ISDIR(st.st_mode))
+					continue;
+			}
+			path[length - 1] = '/';
+			path[length] = '\0';
+			into.push({path, length});
+		}
+		closedir(handle);
+	}
+}
+
+// The top-level `~` of an extendedglob pattern, or npos: what follows it is
+// matched against each whole pathname the part before it found.
+size_t exclusion_at(std::string_view p) noexcept {
+	int depth = 0;
+	for (size_t i = 0; i < p.size(); ++i) {
+		const char c = p[i];
+		if (c == '\\') {
+			++i;
+			continue;
+		}
+		if (c == '[') {
+			size_t past = i;
+			bool well_formed = true;
+			std::ignore = pattern_detail::bracket(p, past, 0, well_formed);
+			if (well_formed)
+				i = past - 1;
+			continue;
+		}
+		if (c == '(')
+			++depth;
+		else if (c == ')' && depth > 0)
+			--depth;
+		else if (c == '~' && depth == 0 && i > 0)
+			return i;
+	}
+	return std::string_view::npos;
+}
+
+// One qualifier's test of a file. `st` is lstat's answer, or stat's after `-`.
+bool qualifier_holds(const glob_qualifiers::test& t, const struct stat& st, const char* path,
+                     time_t now) noexcept {
+	const mode_t m = st.st_mode;
+	const auto compare = [&](int64_t v) {
+		return t.cmp < 0 ? v < t.value : t.cmp > 0 ? v > t.value : v == t.value;
+	};
+	const auto age = [&](time_t when) { return compare((now - when) / t.unit); };
+	switch (t.kind) {
+	case '/': return S_ISDIR(m);
+	case '.': return S_ISREG(m);
+	case '@': return S_ISLNK(m);
+	case '=': return S_ISSOCK(m);
+	case 'p': return S_ISFIFO(m);
+	case '%': return S_ISCHR(m) || S_ISBLK(m);
+	case '*': return S_ISREG(m) && (m & 0111) != 0;
+	case 'r': return (m & S_IRUSR) != 0;
+	case 'w': return (m & S_IWUSR) != 0;
+	case 'x': return (m & S_IXUSR) != 0;
+	case 'A': return (m & S_IRGRP) != 0;
+	case 'I': return (m & S_IWGRP) != 0;
+	case 'E': return (m & S_IXGRP) != 0;
+	case 'R': return (m & S_IROTH) != 0;
+	case 'W': return (m & S_IWOTH) != 0;
+	case 'X': return (m & S_IXOTH) != 0;
+	case 's': return (m & S_ISUID) != 0;
+	case 'S': return (m & S_ISGID) != 0;
+	case 't': return (m & S_ISVTX) != 0;
+	case 'U': return st.st_uid == ::geteuid();
+	case 'L': return compare((static_cast<int64_t>(st.st_size) + t.unit - 1) / t.unit);
+	case 'm': return age(st.st_mtime);
+	case 'a': return age(st.st_atime);
+	case 'c': return age(st.st_ctime);
+	case 'F': {
+		if (!S_ISDIR(m))
+			return false;
+		DIR* handle = opendir(path);
+		if (handle == nullptr)
+			return false;
+		bool full = false;
+		while (const dirent* entry = readdir(handle)) {
+			const std::string_view name{entry->d_name};
+			if (name != "." && name != "..") {
+				full = true;
+				break;
+			}
+		}
+		closedir(handle);
+		return full;
+	}
+	default: return false;
+	}
+}
+
+// Whether `path` passes the qualifiers' tests: every test of one `,`
+// alternative.
+bool qualifiers_hold(const glob_qualifiers& q, const char* path, time_t now) noexcept {
+	if (q.count == 0)
+		return true;
+	struct stat own;
+	struct stat target;
+	const bool have_own = ::lstat(path, &own) == 0;
+	int have_target = -1;
+	for (uint8_t g = 0; g < q.groups; ++g) {
+		bool all = true;
+		for (uint8_t i = 0; i < q.count && all; ++i) {
+			const glob_qualifiers::test& t = q.tests[i];
+			if (t.group != g)
+				continue;
+			const struct stat* st = have_own ? &own : nullptr;
+			if (t.follow) {
+				if (have_target < 0)
+					have_target = ::stat(path, &target) == 0 ? 1 : 0;
+				if (have_target == 1)
+					st = &target;
+			}
+			const bool holds = st != nullptr && qualifier_holds(t, *st, path, now);
+			all = holds != t.negate;
+		}
+		if (all)
+			return true;
+	}
+	return false;
+}
+
+bool numeric_before(std::string_view a, std::string_view b) noexcept;
+
+struct sort_entry {
+	std::string_view path;
+	int64_t keys[glob_qualifiers::kMaxSorts];
+};
+
+// The qualifiers' tests over out[base..], and `Y`'s limit in the order the
+// walk found them, as zsh's short-circuit takes the first it meets.
+void filter_qualified(const glob_qualifiers& q, tl::arena_array<std::string_view>& out,
+                      size_t base) {
+	const time_t now = ::time(nullptr);
+	size_t kept = base;
+	for (size_t i = base; i < out.size(); ++i)
+		if (qualifiers_hold(q, out[i].data(), now))
+			out[kept++] = out[i];
+	out.truncate(kept);
+	if (q.limit > 0 && out.size() - base > static_cast<size_t>(q.limit))
+		out.truncate(base + static_cast<size_t>(q.limit));
+}
+
+// The qualifiers' order and subscript, over out[base..].
+void apply_qualifiers(tl::arena_blocks& blocks, const glob_qualifiers& q,
+                      tl::arena_array<std::string_view>& out, size_t base) {
+	const size_t n = out.size() - base;
+	bool unsorted = false;
+	for (uint8_t k = 0; k < q.sort_count; ++k)
+		unsorted |= q.sorts[k] == 'N';
+	if (q.sort_count != 0 && !unsorted && n > 1) {
+		tl::arena_array<sort_entry> entries{blocks.pool(), n};
+		for (size_t i = base; i < out.size(); ++i) {
+			sort_entry e{out[i], {}};
+			struct stat st;
+			const bool have = ::lstat(out[i].data(), &st) == 0;
+			for (uint8_t k = 0; k < q.sort_count; ++k) {
+				int64_t key = 0;
+				switch (q.sorts[k]) {
+				case 'L': key = have ? static_cast<int64_t>(st.st_size) : 0; break;
+				case 'm': key = have ? -static_cast<int64_t>(st.st_mtime) : 0; break;
+				case 'a': key = have ? -static_cast<int64_t>(st.st_atime) : 0; break;
+				case 'c': key = have ? -static_cast<int64_t>(st.st_ctime) : 0; break;
+				case 'd': {
+					int64_t depth = 0;
+					for (const char c : out[i])
+						depth += c == '/';
+					key = -depth;
+					break;
+				}
+				default: break;
+				}
+				e.keys[k] = q.descending[k] ? -key : key;
+			}
+			entries.push(e);
+		}
+		const bool numeric = q.numeric;
+		std::sort(entries.begin(), entries.end(), [&](const sort_entry& a, const sort_entry& b) {
+			for (uint8_t k = 0; k < q.sort_count; ++k) {
+				if (q.sorts[k] == 'n') {
+					const bool lt = numeric ? numeric_before(a.path, b.path) : a.path < b.path;
+					const bool gt = numeric ? numeric_before(b.path, a.path) : b.path < a.path;
+					if (lt != gt)
+						return q.descending[k] ? gt : lt;
+					continue;
+				}
+				if (a.keys[k] != b.keys[k])
+					return a.keys[k] < b.keys[k];
+			}
+			return a.path < b.path;
+		});
+		for (size_t i = 0; i < n; ++i)
+			out[base + i] = entries[i].path;
+	}
+	if (q.subscript) {
+		const auto at = [&](int64_t v) -> int64_t {
+			return v < 0 ? static_cast<int64_t>(n) + v + 1 : v;
+		};
+		int64_t first = at(q.first);
+		int64_t last = at(q.last);
+		if (first < 1)
+			first = 1;
+		if (last > static_cast<int64_t>(n))
+			last = static_cast<int64_t>(n);
+		size_t w = base;
+		for (int64_t i = first; i <= last; ++i)
+			out[w++] = out[base + static_cast<size_t>(i - 1)];
+		out.truncate(w);
+	}
 }
 
 // numericglobsort's order: bytewise, except that two runs of digits met at the
@@ -107,12 +353,13 @@ bool numeric_before(std::string_view a, std::string_view b) noexcept {
 	return a.size() - i < b.size() - j;
 }
 
-} // namespace
-
-bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
-                      std::string_view quote_removed,
-                      tl::arena_array<std::string_view>& out, bool keep_unmatched,
-                      uint8_t flags) {
+// The walk. `dialect` is the matcher's, `q` zsh's qualifiers and `exclusion`
+// the extended program a pathname must not match; `forced` walks a word that
+// is no pattern, for a qualifier on a literal name.
+bool expand_walk(tl::arena_blocks& blocks, std::string_view pattern,
+                 std::string_view quote_removed, tl::arena_array<std::string_view>& out,
+                 bool keep_unmatched, uint8_t flags, uint8_t dialect, const glob_qualifiers* q,
+                 const extended_pattern* exclusion, bool forced) {
 	// POSIX 2.13.1's bracket rule is applied HERE rather than at the expander's
 	// segment gate, because it is a question about the whole word: an unterminated
 	// `[` is an ordinary character, and this is the first place the assembled word
@@ -122,7 +369,10 @@ bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
 	// Asked of the PATTERN form, which is the one that still knows which
 	// metacharacters arrived quoted: `a\*b` holds no live `*` and is not a pattern
 	// at all, so it costs no directory scan either (#210).
-	if (!is_pattern(pattern))
+	if (!forced && !is_pattern(pattern) &&
+	    !(dialect != 0 && needs_extended(pattern, dialect)))
+		return false;
+	if (pattern.empty()) [[unlikely]]
 		return false;
 
 	// Every path in a list is empty or ends in the separator run that followed
@@ -171,11 +421,23 @@ bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
 		// The same question again, per component: `[a/b]` holds a `[` and a
 		// `]`, but a bracket expression cannot span a `/`, so neither component
 		// is a pattern and neither is scanned.
-		const bool scanned = is_pattern(component);
+		const bool scanned =
+			is_pattern(component) || (dialect != 0 && needs_extended(component, dialect));
+		// zsh's recursive step: `**/` or `***/` names every directory below.
+		if ((flags & glob_recursive) != 0 && !is_last &&
+		    (component == "**" || component == "***")) [[unlikely]] {
+			for (const std::string_view dir : *current)
+				expand_recursive(blocks, dir, (flags & glob_dots) != 0, component.size() == 3,
+				                 into);
+			if (!final_step)
+				std::swap(current, next);
+			at = next_at;
+			continue;
+		}
 		for (const std::string_view dir : *current) {
 			if (scanned) {
 				expand_component(blocks, dir, component, separators, is_last,
-				                 (flags & glob_dots) != 0, into);
+				                 (flags & glob_dots) != 0, into, dialect);
 				continue;
 			}
 			// A literal component: extend without a directory scan - a non-last
@@ -244,14 +506,30 @@ bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
 		out.truncate(kept);
 	}
 
+	if (exclusion != nullptr) [[unlikely]] {
+		size_t kept = base;
+		for (size_t i = base; i < out.size(); ++i)
+			if (!exclusion->match(out[i]))
+				out[kept++] = out[i];
+		out.truncate(kept);
+	}
+
+	if (q != nullptr) [[unlikely]]
+		filter_qualified(*q, out, base);
+
 	// POSIX requires the matches collated over the WHOLE pathname, byte-wise: a
 	// per-directory sort is not enough, because the separator takes part. `a/f`
 	// sorts after `a-/f` although `a` sorts before `a-`. Sorted in place, so no
 	// allocation.
-	if ((flags & glob_numeric_sort) != 0) [[unlikely]]
+	// zsh's `Y` keeps the order the walk met them in.
+	if (q != nullptr && q->limit > 0) [[unlikely]]
+		;
+	else if ((flags & glob_numeric_sort) != 0) [[unlikely]]
 		std::sort(out.begin() + base, out.end(), numeric_before);
 	else
 		std::sort(out.begin() + base, out.end());
+	if (q != nullptr) [[unlikely]]
+		apply_qualifiers(blocks, *q, out, base);
 
 	// markdirs: every matched directory gets a `/`, as zsh adds it: by lstat, so
 	// a link to one does not, and after a slash the pattern already kept.
@@ -277,6 +555,217 @@ bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
 		// while `x='\Q'; echo *$x` prints `*\Q`: a backslash the USER wrote is
 		// removed here and one that arrived in a VALUE was never quoting at all.
 		out.push(intern(blocks, quote_removed));
+	}
+	return true;
+}
+
+} // namespace
+
+bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
+                      std::string_view quote_removed,
+                      tl::arena_array<std::string_view>& out, bool keep_unmatched,
+                      uint8_t flags, uint8_t dialect, const glob_qualifiers* qualifiers) {
+	if (dialect == 0 && qualifiers == nullptr) [[likely]]
+		return expand_walk(blocks, pattern, quote_removed, out, keep_unmatched, flags, 0,
+		                   nullptr, nullptr, false);
+	const extended_pattern* exclusion = nullptr;
+	if ((dialect & pattern_extended) != 0) {
+		const size_t tilde = exclusion_at(pattern);
+		if (tilde != std::string_view::npos) {
+			exclusion = extended_cached(pattern.substr(tilde + 1), dialect);
+			pattern = pattern.substr(0, tilde);
+		}
+	}
+	return expand_walk(blocks, pattern, quote_removed, out, keep_unmatched, flags, dialect,
+	                   qualifiers, exclusion, qualifiers != nullptr);
+}
+
+bool glob_pattern_bad(std::string_view pattern, uint8_t dialect) noexcept {
+	for (size_t i = 0; i < pattern.size(); ++i) {
+		if (pattern[i] == '\\') {
+			++i;
+			continue;
+		}
+		if (pattern[i] != '[')
+			continue;
+		size_t past = i;
+		bool well_formed = true;
+		std::ignore = pattern_detail::bracket(pattern, past, 0, well_formed);
+		if (!well_formed)
+			return pattern.size() > 1;
+		i = past - 1;
+	}
+	return dialect != 0 && needs_extended(pattern, dialect) &&
+	       extended_cached(pattern, dialect) == nullptr;
+}
+
+size_t find_glob_qualifiers(std::string_view p, bool bare, bool hash_q, bool ksh) noexcept {
+	if (p.size() < 3 || p.back() != ')')
+		return std::string_view::npos;
+	int depth = 0;
+	size_t open = std::string_view::npos;
+	for (size_t i = 0; i < p.size(); ++i) {
+		const char c = p[i];
+		if (c == '\\') {
+			++i;
+			continue;
+		}
+		if (c == '[' && depth == 0) {
+			size_t past = i;
+			bool well_formed = true;
+			std::ignore = pattern_detail::bracket(p, past, 0, well_formed);
+			if (well_formed)
+				i = past - 1;
+			continue;
+		}
+		if (c == '(') {
+			if (depth++ == 0)
+				open = i;
+		} else if (c == ')' && depth > 0) {
+			--depth;
+		}
+	}
+	if (depth != 0 || open == std::string_view::npos || open == 0)
+		return std::string_view::npos;
+	const std::string_view inside = p.substr(open + 1, p.size() - open - 2);
+	if (inside.size() >= 2 && inside[0] == '#' && inside[1] == 'q')
+		return hash_q ? open : std::string_view::npos;
+	if (!bare || inside.empty() || inside[0] == '#')
+		return std::string_view::npos;
+	// zsh reads `*(...)` as qualifiers even under kshglob.
+	if (ksh && std::string_view{"@+?!"}.find(p[open - 1]) != std::string_view::npos)
+		return std::string_view::npos;
+	for (size_t i = 0; i < inside.size(); ++i) {
+		if (inside[i] == '\\') {
+			++i;
+			continue;
+		}
+		if (inside[i] == '|' || inside[i] == '(' || inside[i] == '~')
+			return std::string_view::npos;
+	}
+	return open;
+}
+
+bool parse_glob_qualifiers(std::string_view text, glob_qualifiers& q, char& bad) noexcept {
+	size_t i = 0;
+	if (text.size() >= 2 && text[0] == '#' && text[1] == 'q')
+		i = 2;
+	bool negate = false;
+	bool follow = false;
+	const auto number = [&](int64_t& v) {
+		bool minus = false;
+		if (i < text.size() && text[i] == '-') {
+			minus = true;
+			++i;
+		}
+		const lesh::digit_run digits = lesh::scan_digits(text.substr(i), 10, INT64_MAX);
+		i += digits.consumed;
+		v = static_cast<int64_t>(digits.value);
+		if (minus)
+			v = -v;
+		return digits.consumed != 0;
+	};
+	while (i < text.size()) {
+		const char c = text[i++];
+		switch (c) {
+		case '^': negate = !negate; continue;
+		case '-': follow = !follow; continue;
+		case ',':
+			if (q.groups == 255) {
+				bad = c;
+				return false;
+			}
+			++q.groups;
+			negate = false;
+			follow = false;
+			continue;
+		case ':': q.modifiers = text.substr(i); return true;
+		case 'N': q.null_glob = true; continue;
+		case 'D': q.dots = true; continue;
+		case 'n': q.numeric = true; continue;
+		case 'Y':
+			// `^Y` turns the limit off and takes no number.
+			if (negate) {
+				int64_t ignored = 0;
+				std::ignore = number(ignored);
+				q.limit = 0;
+				continue;
+			}
+			if (!number(q.limit)) {
+				bad = c;
+				return false;
+			}
+			continue;
+		case 'o':
+		case 'O': {
+			if (i >= text.size() || std::string_view{"nLmacdN"}.find(text[i]) == std::string_view::npos ||
+			    q.sort_count == glob_qualifiers::kMaxSorts) {
+				bad = c;
+				return false;
+			}
+			q.sorts[q.sort_count] = text[i++];
+			q.descending[q.sort_count] = c == 'O';
+			++q.sort_count;
+			continue;
+		}
+		case '[': {
+			if (!number(q.first)) {
+				bad = c;
+				return false;
+			}
+			q.last = q.first;
+			if (i < text.size() && text[i] == ',') {
+				++i;
+				if (!number(q.last)) {
+					bad = c;
+					return false;
+				}
+			}
+			if (i >= text.size() || text[i] != ']') {
+				bad = c;
+				return false;
+			}
+			++i;
+			q.subscript = true;
+			continue;
+		}
+		default: break;
+		}
+		if (std::string_view{"/.@=p%*rwxAIERWXsStUFLmac"}.find(c) == std::string_view::npos ||
+		    q.count == glob_qualifiers::kMaxTests) {
+			bad = c;
+			return false;
+		}
+		glob_qualifiers::test t;
+		t.kind = c;
+		t.negate = negate;
+		t.follow = follow;
+		t.group = static_cast<uint8_t>(q.groups - 1);
+		if (c == 'L' || c == 'm' || c == 'a' || c == 'c') {
+			t.unit = c == 'L' ? 1 : 86400;
+			if (i < text.size()) {
+				const char u = text[i];
+				int64_t unit = 0;
+				if (c == 'L')
+					unit = (u == 'k' || u == 'K') ? 1024 : (u == 'm' || u == 'M') ? 1048576
+					     : (u == 'p' || u == 'P') ? 512 : 0;
+				else
+					unit = u == 'M' ? 2592000 : u == 'w' ? 604800 : u == 'h' ? 3600
+					     : u == 'm' ? 60 : u == 's' ? 1 : 0;
+				if (unit != 0) {
+					t.unit = unit;
+					++i;
+				}
+			}
+			if (i < text.size() && (text[i] == '+' || text[i] == '-'))
+				t.cmp = text[i++] == '+' ? 1 : -1;
+			if (i >= text.size() || text[i] < '0' || text[i] > '9') {
+				bad = c;
+				return false;
+			}
+			std::ignore = number(t.value);
+		}
+		q.tests[q.count++] = t;
 	}
 	return true;
 }

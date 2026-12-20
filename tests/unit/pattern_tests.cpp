@@ -1,6 +1,7 @@
 #include "runtime/pattern.h"
 
 #include "runtime/glob.h"
+#include "runtime/zpattern.h"
 
 #include "temp_path.h"
 
@@ -923,4 +924,112 @@ TEST(Pattern, AGroupThatNeverClosesIsLiteral) {
 	EXPECT_TRUE(pattern_match("a(b", "a(b"));
 	EXPECT_FALSE(pattern_match("a(b", "ab"));
 	EXPECT_TRUE(pattern_match("\\(a|b\\)", "(a|b)"));
+}
+
+// zsh's globbing past POSIX's (glob.h): `**/` recursion, the qualifiers'
+// parser and their tests, and the extendedglob exclusion over whole paths.
+namespace {
+std::vector<std::string> strip(const std::string& dir,
+                               const lesh::tl::arena_array<std::string_view>& out) {
+	std::vector<std::string> v;
+	for (const auto p : out)
+		v.emplace_back(p.substr(dir.size() + 1));
+	return v;
+}
+} // namespace
+
+TEST(GlobZsh, RecursiveStepNamesEveryDirectoryBelow) {
+	lesh::testing::temp_path scratch;
+	ASSERT_EQ(::mkdir(scratch.file("a").c_str(), 0755), 0);
+	ASSERT_EQ(::mkdir(scratch.file("a/b").c_str(), 0755), 0);
+	ASSERT_EQ(::mkdir(scratch.file(".h").c_str(), 0755), 0);
+	for (const char* f : {"f", "a/f", "a/b/f", ".h/f"}) {
+		std::ofstream touch(scratch.file(f));
+		ASSERT_TRUE(touch.good());
+	}
+	const std::string dir = scratch.file("");
+	const std::string base = dir.substr(0, dir.size() - 1);
+	lesh::tl::buffer_pool pool{1024 * 32};
+	lesh::tl::arena_blocks blocks{pool};
+	lesh::tl::arena_array<std::string_view> out{pool, 8};
+	const std::string pattern = scratch.file("**/f");
+	EXPECT_TRUE(expand_pathnames(blocks, pattern, pattern, out, false, glob_recursive));
+	EXPECT_EQ(strip(base, out), (std::vector<std::string>{"a/b/f", "a/f", "f"}));
+	lesh::tl::arena_array<std::string_view> plain{pool, 8};
+	EXPECT_TRUE(expand_pathnames(blocks, pattern, pattern, plain, false, 0));
+	EXPECT_EQ(strip(base, plain), (std::vector<std::string>{"a/f"}));
+}
+
+TEST(GlobZsh, QualifiersParseAndReject) {
+	glob_qualifiers q;
+	char bad = 0;
+	EXPECT_TRUE(parse_glob_qualifiers("^/,@NDoLOn[2,-1]Lk+3m-1:t:r", q, bad));
+	EXPECT_EQ(q.count, 4);
+	EXPECT_EQ(q.groups, 2);
+	EXPECT_TRUE(q.tests[0].negate);
+	EXPECT_EQ(q.tests[1].group, 1);
+	EXPECT_TRUE(q.null_glob && q.dots);
+	EXPECT_EQ(q.sort_count, 2);
+	EXPECT_TRUE(q.descending[1]);
+	EXPECT_TRUE(q.subscript);
+	EXPECT_EQ(q.first, 2);
+	EXPECT_EQ(q.last, -1);
+	EXPECT_EQ(q.tests[2].unit, 1024);
+	EXPECT_EQ(q.tests[2].cmp, 1);
+	EXPECT_EQ(q.modifiers, "t:r");
+	glob_qualifiers r;
+	EXPECT_FALSE(parse_glob_qualifiers("Q", r, bad));
+	EXPECT_EQ(bad, 'Q');
+	glob_qualifiers s;
+	EXPECT_FALSE(parse_glob_qualifiers("L", s, bad));
+}
+
+TEST(GlobZsh, FindsTheTrailingGroup) {
+	const auto npos = std::string_view::npos;
+	EXPECT_EQ(find_glob_qualifiers("*(.)", true, false, false), 1u);
+	EXPECT_EQ(find_glob_qualifiers("*(.)", false, false, false), npos);
+	EXPECT_EQ(find_glob_qualifiers("a(b|c)", true, false, false), npos);
+	EXPECT_EQ(find_glob_qualifiers("*(#i)", true, false, false), npos);
+	EXPECT_EQ(find_glob_qualifiers("*(#q.)", false, true, false), 1u);
+	EXPECT_EQ(find_glob_qualifiers("a@(b)", true, false, true), npos);
+	EXPECT_EQ(find_glob_qualifiers("*\\(.)", true, false, false), npos);
+}
+
+TEST(GlobZsh, QualifiersFilterSortAndExclusionIsOverThePath) {
+	lesh::testing::temp_path scratch;
+	ASSERT_EQ(::mkdir(scratch.file("d").c_str(), 0755), 0);
+	{
+		std::ofstream a(scratch.file("a.c"));
+		a << "12345";
+		std::ofstream b(scratch.file("b.o"));
+		b << "1";
+	}
+	const std::string dir = scratch.file("");
+	const std::string base = dir.substr(0, dir.size() - 1);
+	lesh::tl::buffer_pool pool{1024 * 32};
+	lesh::tl::arena_blocks blocks{pool};
+	const std::string star = scratch.file("*");
+	glob_qualifiers files;
+	char bad = 0;
+	ASSERT_TRUE(parse_glob_qualifiers(".oL", files, bad));
+	lesh::tl::arena_array<std::string_view> out{pool, 8};
+	EXPECT_TRUE(expand_pathnames(blocks, star, star, out, false, 0, pattern_groups, &files));
+	EXPECT_EQ(strip(base, out), (std::vector<std::string>{"b.o", "a.c"}));
+	glob_qualifiers dirs;
+	ASSERT_TRUE(parse_glob_qualifiers("/", dirs, bad));
+	lesh::tl::arena_array<std::string_view> only{pool, 8};
+	EXPECT_TRUE(expand_pathnames(blocks, star, star, only, false, 0, pattern_groups, &dirs));
+	EXPECT_EQ(strip(base, only), (std::vector<std::string>{"d"}));
+	const std::string excluded = star + "~*.o";
+	lesh::tl::arena_array<std::string_view> kept{pool, 8};
+	EXPECT_TRUE(expand_pathnames(blocks, excluded, excluded, kept, false, 0,
+	                             pattern_extended | pattern_groups));
+	EXPECT_EQ(strip(base, kept), (std::vector<std::string>{"a.c", "d"}));
+}
+
+TEST(GlobZsh, BadPatterns) {
+	EXPECT_TRUE(glob_pattern_bad("a[", 0));
+	EXPECT_FALSE(glob_pattern_bad("[", 0));
+	EXPECT_FALSE(glob_pattern_bad("a[b]", 0));
+	EXPECT_FALSE(glob_pattern_bad("a(b)", pattern_groups));
 }

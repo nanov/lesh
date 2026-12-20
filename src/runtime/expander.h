@@ -2,6 +2,7 @@
 
 #include "runtime/arithmetic.h"
 #include "leshtl/heap.h"
+#include "runtime/pattern.h"
 #include "runtime/zsh_options.h"
 
 #include "leshtl/arena.h"
@@ -245,6 +246,16 @@ public:
 		return false;
 	}
 };
+
+struct pattern_captures;
+struct search_pattern;
+
+// zsh's (#b) and (#m) after a successful match of `text`: the groups into
+// `match`, `mbegin` and `mend`, the whole match into MATCH, MBEGIN and MEND -
+// positions in characters, 1-based, `mend` the last character's. A group that
+// took no part is empty, at -1. Nothing when the pattern recorded nothing.
+void publish_captures(parameter_assigner& to, std::string_view text,
+                      const pattern_captures& caps);
 
 // What a caller wants expanded into a single VALUE rather than into a field list.
 //
@@ -678,6 +689,14 @@ private:
 	                                                  replace_kind kind, expand_context ctx,
 	                                                  tl::arena_array<std::string_view>& out,
 	                                                  bool& nothing) noexcept;
+	// ${x/pat/rep} whose pattern records (#b) or (#m): the replacement is
+	// expanded once per match, after the match is published, as zsh does - so
+	// `${x//(#m)?/<$MATCH>}` sees each match. Built whole and pinned.
+	[[nodiscard]] std::string_view substitute_captured(std::string_view value,
+	                                                   const search_pattern& pattern,
+	                                                   replace_kind kind,
+	                                                   std::string_view replacement,
+	                                                   expand_context ctx) noexcept;
 	// `${@#pat}` and the other trims on each positional parameter (#244): `#`/`##`
 	// trim a prefix, `##`/`%%` the longest match. "${*#pat}" is not one of these:
 	// it trims the joined value, as zsh does.
@@ -949,10 +968,60 @@ private:
 	[[nodiscard]] std::string_view match_operator(std::string_view word, std::string_view pattern,
 	                                              bool prefix, bool longest,
 	                                              const flag_spec& f) noexcept;
+	// The matcher under this expander's options (extendedglob, kshglob), with
+	// what a successful match's (#b) and (#m) recorded published. A pattern
+	// matches all of `text`; a trim returns the length it takes, or no_match;
+	// a span matches text[s, e) and sees the rest for (#s) and (#e).
+	//
+	// Inline, with the dialect's work out of line and cold: a call site in a
+	// hot expansion keeps the plain matcher's cost and frame.
+	[[nodiscard]] bool pmatch(std::string_view pattern, std::string_view text) noexcept {
+		const uint8_t dialect = _options.pattern_dialect();
+		if (dialect != 0) [[unlikely]]
+			return pmatch_dialect(pattern, text, dialect);
+		return pattern_match(pattern, text);
+	}
+	[[nodiscard]] size_t trim_match(std::string_view pattern, std::string_view text, bool prefix,
+	                                bool longest) noexcept {
+		const uint8_t dialect = _options.pattern_dialect();
+		if (dialect != 0) [[unlikely]]
+			return trim_match_dialect(pattern, text, prefix, longest, dialect);
+		return prefix ? match_prefix(pattern, text, longest) : match_suffix(pattern, text, longest);
+	}
+	// The pattern_syntax classes an unquoted literal globs on: POSIX's three,
+	// zsh's `(` and `<` outside shglob, and extendedglob's `^ ~ #`.
+	[[nodiscard]] uint8_t glob_characters() const noexcept {
+		return static_cast<uint8_t>(
+			1u | (_options.on(zsh_opt::opt::shglob) ? 0u : 2u) |
+			(_options.on(zsh_opt::opt::extendedglob) ? 4u : 0u));
+	}
+	// A literal word the lexer marked with flag_open_bracket or flag_extended:
+	// 0 to keep it as it is, 1 to expand it (extendedglob globs it), -1 for
+	// badpattern's error, reported.
+	[[gnu::noinline, gnu::cold]] int literal_word_globs(const syntax::node& n,
+	                                                    std::string_view text,
+	                                                    uint8_t flags) noexcept;
+	[[gnu::noinline, gnu::cold]] int glob_zsh(std::string_view pattern, std::string_view field,
+	                                          tl::arena_array<std::string_view>& globbed,
+	                                          bool null_glob, bool report_unmatched,
+	                                          uint8_t walk);
+	[[gnu::noinline, gnu::cold]] bool pmatch_dialect(std::string_view pattern,
+	                                                 std::string_view text,
+	                                                 uint8_t dialect) noexcept;
+	[[gnu::noinline, gnu::cold]] size_t trim_match_dialect(std::string_view pattern,
+	                                                       std::string_view text, bool prefix,
+	                                                       bool longest, uint8_t dialect) noexcept;
+	[[nodiscard]] bool span_match(std::string_view pattern, std::string_view text, size_t s,
+	                              size_t e, bool publish) noexcept;
+	struct lazy_replacement {
+		std::string_view text;
+		expand_context ctx;
+	};
 	[[nodiscard]] std::string_view replace_flagged(std::string_view word,
 	                                               std::string_view pattern,
 	                                               replace_kind kind, std::string_view with,
-	                                               const flag_spec& f) noexcept;
+	                                               const flag_spec& f,
+	                                               const lazy_replacement* lazy = nullptr) noexcept;
 	void emit_flag_words(const word_list& words, bool is_array, bool separate, bool glob,
 	                     expand_context ctx, tl::arena_array<std::string_view>& out,
 	                     bool& no_content) noexcept;

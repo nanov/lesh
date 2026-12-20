@@ -185,6 +185,11 @@ enum token_flags : uint8_t {
 	// for zsh's grammar, which may split a closing `}` off a word inside a
 	// brace group: a word without one is not looked at.
 	flag_close_brace = 1 << 4,
+	// A literal word holding a `[` nothing closes: an ordinary byte to POSIX,
+	// and a bad pattern to zsh's badpattern unless it is the whole word.
+	flag_open_bracket = 1 << 5,
+	// A literal word holding a `#` or `^`, which extendedglob makes a pattern.
+	flag_extended = 1 << 6,
 };
 
 // 16 bytes, trivially copyable, owns nothing. Offsets rather than pointers so a

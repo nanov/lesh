@@ -1,5 +1,7 @@
 #include "runtime/pattern.h"
 
+#include "runtime/zpattern.h"
+
 #include "substrate/numeric.h"
 
 #include "substrate/grapheme.h"
@@ -639,12 +641,21 @@ bool match_groups(std::string_view pattern, std::string_view text,
 
 } // namespace
 
-prepared_pattern prepare_pattern(std::string_view pattern) noexcept {
-	return {pattern, is_ascii(pattern)};
+prepared_pattern prepare_pattern(std::string_view pattern, uint8_t dialect) noexcept {
+	prepared_pattern p{pattern, is_ascii(pattern)};
+	if (dialect != 0 && needs_extended(pattern, dialect)) [[unlikely]] {
+		p.extended = true;
+		p.dialect = dialect;
+	}
+	return p;
 }
 
 bool pattern_match(const prepared_pattern& pattern, std::string_view text,
                    bool period_is_special) noexcept {
+	if (pattern.extended) [[unlikely]] {
+		const extended_pattern* e = extended_cached(pattern.text, pattern.dialect);
+		return e != nullptr && e->match(text, 0, text.size(), period_is_special, nullptr);
+	}
 	if (pattern.ascii && is_ascii(text))
 		return match_bytes(pattern.text, text, period_is_special);
 	return match_characters(pattern.text, text, text.size(), period_is_special);
@@ -742,6 +753,37 @@ bool has_pattern_characters(std::string_view text) noexcept {
 	return false;
 }
 
+namespace {
+constexpr auto kGlobClasses = [] {
+	struct table {
+		uint8_t at[256] = {};
+	} t;
+	t.at[static_cast<uint8_t>('*')] = 1;
+	t.at[static_cast<uint8_t>('?')] = 1;
+	t.at[static_cast<uint8_t>('[')] = 1;
+	t.at[static_cast<uint8_t>('(')] = 2;
+	t.at[static_cast<uint8_t>('<')] = 2;
+	t.at[static_cast<uint8_t>('^')] = 4;
+	t.at[static_cast<uint8_t>('~')] = 4;
+	t.at[static_cast<uint8_t>('#')] = 4;
+	t.at[static_cast<uint8_t>('\\')] = 128;
+	return t;
+}();
+} // namespace
+
+bool has_pattern_characters(std::string_view text, uint8_t mask) noexcept {
+	for (size_t i = 0; i < text.size(); ++i) {
+		const uint8_t c = kGlobClasses.at[static_cast<uint8_t>(text[i])];
+		if (c == 128) {
+			++i;  // escaped: not a metacharacter
+			continue;
+		}
+		if ((c & mask) != 0)
+			return true;
+	}
+	return false;
+}
+
 bool is_pattern(std::string_view word) noexcept {
 	size_t last_close = std::string_view::npos;
 	bool looked_for_close = false;
@@ -809,6 +851,50 @@ size_t remove_pattern_escapes(std::string_view pattern, char* out) noexcept {
 		out[written++] = pattern[i];
 	}
 	return written;
+}
+
+bool pattern_match_dialect(std::string_view pattern, std::string_view text, bool period_is_special,
+                           uint8_t dialect, pattern_captures* caps) noexcept {
+	if (!needs_extended(pattern, dialect))
+		return pattern_match(pattern, text, period_is_special);
+	const extended_pattern* e = extended_cached(pattern, dialect);
+	return e != nullptr && e->match(text, 0, text.size(), period_is_special, caps);
+}
+
+// The trims on the extended engine: a prefix is one pass collecting every end
+// from the start; a suffix tries each start, from the end inwards for the
+// shortest and from the start for the longest.
+size_t match_affix_dialect(std::string_view pattern, std::string_view text, bool prefix,
+                           bool longest, uint8_t dialect, pattern_captures* caps) noexcept {
+	if (!needs_extended(pattern, dialect))
+		return prefix ? match_prefix(pattern, text, longest) : match_suffix(pattern, text, longest);
+	const extended_pattern* e = extended_cached(pattern, dialect);
+	if (e == nullptr)
+		return no_match;
+	if (prefix) {
+		const extended_pattern::ends ends = e->match_ends(text, 0, text.size());
+		const size_t end = longest ? ends.longest : ends.shortest;
+		if (end == extended_pattern::no_end)
+			return no_match;
+		if (caps != nullptr && e->wants_captures())
+			std::ignore = e->match(text, 0, end, false, caps);
+		return end;
+	}
+	const bool ascii = is_ascii(text);
+	size_t start = longest ? 0 : text.size();
+	for (;;) {
+		if (e->match(text, start, text.size(), false, caps))
+			return text.size() - start;
+		if (longest) {
+			if (start == text.size())
+				return no_match;
+			start += ascii ? 1 : grapheme::character_length(text, start);
+		} else {
+			if (start == 0)
+				return no_match;
+			start = ascii ? start - 1 : grapheme::character_before(text, start);
+		}
+	}
 }
 
 // Both trims try every split point - shortest wants the first hit, longest the
@@ -1062,9 +1148,15 @@ size_t characters_on(std::string_view text, size_t at, size_t count, bool ascii)
 
 } // namespace
 
-search_pattern prepare_search(std::string_view pattern, char* scratch) noexcept {
+search_pattern prepare_search(std::string_view pattern, char* scratch, uint8_t dialect) noexcept {
 	search_pattern p;
 	p.text = pattern;
+	if (dialect != 0 && needs_extended(pattern, dialect)) [[unlikely]] {
+		p.extended = true;
+		p.dialect = dialect;
+		p.ascii = is_ascii(pattern);
+		return p;
+	}
 	p.ascii = is_ascii(pattern);
 	p.fixed = fixed_characters(pattern);
 
@@ -1098,8 +1190,33 @@ search_pattern prepare_search(std::string_view pattern, char* scratch) noexcept 
 	return p;
 }
 
+namespace {
+
+// The longest match of an extended pattern starting at `at`, as a length.
+size_t extended_longest_at(const search_pattern& p, std::string_view text, size_t at) noexcept {
+	const extended_pattern* e = extended_cached(p.text, p.dialect);
+	if (e == nullptr)
+		return no_match;
+	const extended_pattern::ends ends = e->match_ends(text, at, text.size());
+	return ends.longest == extended_pattern::no_end ? no_match : ends.longest - at;
+}
+
+} // namespace
+
+bool search_captures(const search_pattern& p, std::string_view text, size_t start, size_t end,
+                     pattern_captures& caps) noexcept {
+	if (!p.extended)
+		return false;
+	const extended_pattern* e = extended_cached(p.text, p.dialect);
+	if (e == nullptr || !e->wants_captures())
+		return false;
+	return e->match(text, start, end, false, &caps);
+}
+
 size_t match_longest_at(const search_pattern& p, std::string_view text, size_t at,
                         bool text_ascii) noexcept {
+	if (p.extended) [[unlikely]]
+		return extended_longest_at(p, text, at);
 	if (p.is_literal)
 		return text.substr(at).starts_with(p.literal) ? p.literal.size() : no_match;
 
@@ -1140,6 +1257,17 @@ size_t match_longest_at(const search_pattern& p, std::string_view text, size_t a
 
 match_span find_longest(const search_pattern& p, std::string_view text, size_t from,
                         bool text_ascii) noexcept {
+	if (p.extended) [[unlikely]] {
+		for (size_t at = from; at <= text.size();) {
+			const size_t len = extended_longest_at(p, text, at);
+			if (len != no_match)
+				return {at, len};
+			if (at == text.size())
+				break;
+			at += text_ascii ? 1 : grapheme::character_length(text, at);
+		}
+		return {};
+	}
 	if (p.is_literal) {
 		const size_t at = text.find(p.literal, from);
 		if (at == std::string_view::npos)
@@ -1178,6 +1306,8 @@ match_span find_longest(const search_pattern& p, std::string_view text, size_t f
 
 size_t match_longest_suffix(const search_pattern& p, std::string_view text,
                             bool text_ascii) noexcept {
+	if (p.extended) [[unlikely]]
+		return match_affix_dialect(p.text, text, false, true, p.dialect, nullptr);
 	if (p.is_literal)
 		return text.ends_with(p.literal) ? p.literal.size() : no_match;
 	if (p.fixed != no_match) {
@@ -1195,5 +1325,25 @@ size_t match_longest_suffix(const search_pattern& p, std::string_view text,
 	}
 	return match_suffix(p.text, text, true);
 }
+
+// The extended engine's view of the grammar it shares with this one (#zpattern):
+// a bracket expression and a character are read exactly as they are here.
+namespace pattern_detail {
+
+bool bracket(std::string_view pattern, size_t& at, char32_t c, bool& well_formed) noexcept {
+	return match_char_bracket(pattern, at, c, well_formed);
+}
+
+char32_t read_char(std::string_view s, size_t at, size_t& length) noexcept {
+	const character c = read_character(s, at);
+	length = c.length;
+	return c.value;
+}
+
+bool ascii(std::string_view s) noexcept {
+	return is_ascii(s);
+}
+
+} // namespace pattern_detail
 
 } // namespace lesh::runtime

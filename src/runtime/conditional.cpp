@@ -13,6 +13,7 @@
 #include "runtime/builtins.h"
 #include "runtime/diagnostic.h"
 #include "runtime/pattern.h"
+#include "runtime/zpattern.h"
 #include "runtime/zsh_options.h"
 #include "substrate/collate.h"
 #include "substrate/numeric.h"
@@ -385,14 +386,37 @@ int tree_walking_executor::condition_regex(std::string_view subject, std::string
 	return 0;
 }
 
-// `==`'s pattern, with zsh's numeric ranges outside shglob (#347). The range
-// scan runs only when the pattern has a `<` at all, so a pattern without one
-// costs one memchr.
-bool tree_walking_executor::condition_match(std::string_view pattern, std::string_view text) const {
-	if (pattern.find('<') != std::string_view::npos && !_state.opts().on(zsh_opt::opt::shglob) &&
-	    numeric_range_in(pattern)) [[unlikely]]
-		return pattern_match_numeric(pattern, text);
-	return pattern_match(pattern, text);
+// `==`'s pattern, with zsh's numeric ranges outside shglob (#347) and the
+// extended patterns under extendedglob. The range scan runs only when the
+// pattern has a `<` at all, so a pattern without one costs one memchr; with
+// neither option asking for more, the dialect is zero and this is the plain
+// matcher. (#b) and (#m) publish what a successful match recorded.
+//
+// 0 matched, 1 not, 2 a bad pattern - reported, as zsh's "bad pattern: ...".
+int tree_walking_executor::condition_match(std::string_view pattern, std::string_view text) {
+	uint8_t dialect = zsh_opt::pattern_dialect(_state.opts().flags);
+	if (pattern.find('<') != std::string_view::npos && !_state.opts().on(zsh_opt::opt::shglob))
+		dialect |= pattern_numeric;
+	if (dialect != 0) [[unlikely]]
+		return condition_match_dialect(pattern, text, dialect);
+	return pattern_match(pattern, text) ? 0 : 1;
+}
+
+int tree_walking_executor::condition_match_dialect(std::string_view pattern, std::string_view text,
+                                                   uint8_t dialect) {
+	if (needs_extended(pattern, dialect)) {
+		const extended_pattern* x = extended_cached(pattern, dialect);
+		if (x == nullptr) {
+			report("bad pattern: %.*s", static_cast<int>(pattern.size()), pattern.data());
+			return 2;
+		}
+		pattern_captures caps;
+		const bool matched = x->match(text, 0, text.size(), false, &caps);
+		if (matched && caps.wanted())
+			publish_captures(_state, text, caps);
+		return matched ? 0 : 1;
+	}
+	return pattern_match(pattern, text) ? 0 : 1;
 }
 
 int tree_walking_executor::condition_binary(const tree& t, const node& self, expander& ex,
@@ -406,8 +430,11 @@ int tree_walking_executor::condition_binary(const tree& t, const node& self, exp
 		return kExpansionError;
 	const auto truth = [](bool b) { return b ? 0 : 1; };
 	switch (op) {
-		case cond_op::str_eq: return truth(condition_match(right, left));
-		case cond_op::str_ne: return truth(!condition_match(right, left));
+		case cond_op::str_eq: return condition_match(right, left);
+		case cond_op::str_ne: {
+			const int matched = condition_match(right, left);
+			return matched == 2 ? 2 : 1 - matched;
+		}
 		case cond_op::str_lt: return truth(left < right);
 		case cond_op::str_gt: return truth(left > right);
 		case cond_op::regex:  return condition_regex(left, right);
