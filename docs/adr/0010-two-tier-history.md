@@ -151,9 +151,14 @@ it redundant, and a `stat` per keystroke is a syscall on the autosuggest path.
 ### Locking and staleness
 
 - Appends and vacuums take `flock(LOCK_EX)`; mapping Tier 1 takes `LOCK_SH`
-  only long enough to get a consistent size. If any lock takes > 0.25 s, set
+  only long enough to get a consistent size. ~~If any lock takes > 0.25 s, set
   `abandoned_locking` and never lock again this process (fish
-  `maybe_lock_file`). Never lock and never mmap when the data dir is remote
+  `maybe_lock_file`).~~ Amended by #366: no lock blocks and none is ever
+  switched off. Each call polls `LOCK_NB` within a budget (0.25 s on the
+  commit path, one try on the read path) and answers `busy` past it; a writer
+  that gets `busy` keeps its items for the next flush rather than writing
+  unlocked, because an unlocked append can land in a log a sibling's
+  compaction has just replaced. Never lock and never mmap when the data dir is remote
   (`statfs`: `f_fstypename` on macOS, `f_type` magic list on Linux, fish's
   `path_remoteness`); read Tier 1 into a heap buffer instead (fish PR #5097).
 - `file_id_t = {dev, inode, size}` cached per opened file. On every append:
@@ -250,8 +255,8 @@ Amended by #194, five points, all in `src/ui/history/vacuum.{h,cpp}`:
 Locking is `src/ui/history/locking.{h,cpp}`, the seam #194 and #195 share.
 #194 was written against a stub of it and #195 landed first, so the merge takes
 #195's bodies: `file_id_t` with `k_invalid_file_id` for a failed `stat`, the
-0.25 s give-up, the process-wide `abandoned_locking` latch and the
-remote-filesystem refusal. One behaviour changed hands — `file_id_equal` says
+0.25 s give-up, the process-wide `abandoned_locking` latch (removed by #366
+for the per-call budget above) and the remote-filesystem refusal. One behaviour changed hands — `file_id_equal` says
 **two failed `stat`s are NOT a match**, where the stub called them equal. The
 vacuum's step 3 is unaffected: "the target is gone" was always its own
 disjunct, and it, not the comparison, is what lets a first vacuum on a fresh

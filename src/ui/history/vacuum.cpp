@@ -351,9 +351,11 @@ public:
 		// A REFUSED LOCK IS NOT A REFUSED VACUUM: `locking.h` says why (a
 		// lockless filesystem answers `ENOTSUP` and fish proceeds anyway), and
 		// the `file_id` check is what actually keeps two vacuums from
-		// overwriting each other's work.
+		// overwriting each other's work. A BUSY one is (#366): the holder is a
+		// sibling's vacuum between its own check and its rename, and an id
+		// check now would pass and then lose to that rename.
 		if (_fd >= 0)
-			(void)lock_exclusive(_fd);
+			_busy = lock_exclusive(_fd, k_lock_wait_seconds) == lock_result::busy;
 	}
 
 	~locked_target() {
@@ -367,9 +369,11 @@ public:
 	locked_target& operator=(const locked_target&) = delete;
 
 	[[nodiscard]] int fd() const noexcept { return _fd; }
+	[[nodiscard]] bool busy() const noexcept { return _busy; }
 
 private:
 	int _fd = -1;
+	bool _busy = false;
 };
 
 // `<data path>.corrupt-<unix seconds>`.
@@ -529,6 +533,12 @@ vacuum_result vacuum(const vacuum_request& request) {
 		// descriptor still names the old inode however many times it has been
 		// renamed over.
 		const locked_target target_after{request.data_path};
+		if (target_after.busy()) {
+			// Another shell is vacuuming now. The caller's give-up path
+			// appends instead, and the next period rewrites.
+			out.error = EWOULDBLOCK;
+			break;
+		}
 		const file_id_t after = target_after.fd() >= 0
 			                            ? file_id_of_path(request.data_path)
 			                            : k_invalid_file_id;

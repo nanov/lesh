@@ -19,10 +19,12 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -46,19 +48,20 @@ using namespace lesh::ui::history;
 //   steps leaves you appending, under a lock nobody respects, to an inode that
 //   has already been unlinked.
 //
-//   THE GIVE-UP LATCH is fish's answer to lockless NFS, where `flock` can block
-//   for minutes. One slow lock and this process never takes another. It is
-//   tested with an injected duration, because a test that actually waited a
-//   quarter of a second for it would be a test nobody runs.
+//   THE BOUNDED LOCK replaced fish's give-up latch (#366). The latch switched
+//   locking off for the process after one slow `flock`, and an unlocked append
+//   could then land in a log a sibling had just replaced. Every lock is now
+//   bounded per call: a sibling that holds it past the budget makes THAT write
+//   wait for the next flush, and the next call locks again. Tested with a real
+//   second lock owner - a second `open` of the same file - and no seam.
 //
 //   THE REMOTE FALLBACK is fish PR #5097. An `mmap` over NFS faults when the
 //   server drops the file, and the fault is a SIGBUS in a shell that did nothing
 //   wrong. The bytes are read into a heap buffer instead, and the assertion that
 //   matters is that NOTHING ABOVE CAN TELL: the same records come out.
 //
-// EVERY PROCESS-WIDE FLAG IS RESET AROUND EVERY TEST. The latch, the remote
-// flag, the overrides and the lock counter are deliberately process-wide (that
-// is ADR-0010's design - "no atomic beyond `abandoned_locking`"), which means a
+// EVERY PROCESS-WIDE FLAG IS RESET AROUND EVERY TEST. The remote flag, the
+// override and the lock counter are deliberately process-wide, which means a
 // test that left one set would be a test that broke the next one.
 
 namespace {
@@ -384,52 +387,98 @@ TEST_F(UiHistoryStaleAppend, TwoFailedStatsAreNotAMatch) {
 }
 
 // ===========================================================================
-// The give-up latch - fish `maybe_lock_file`
+// The bounded lock - fish `maybe_lock_file`, minus its latch (#366)
 // ===========================================================================
 
-TEST_F(UiHistoryStaleLocking, ASlowLockIsAbandonedOnceAndForTheWholeProcess) {
-	// ADR-0010: "If any lock takes > 0.25 s, set `abandoned_locking` and never
-	// lock again this process." The duration is injected because the alternative
-	// is a test that waits a quarter of a second to find out.
+TEST_F(UiHistoryStaleLocking, AContendedLockIsBusyForThatCallOnly) {
+	// THE ISSUE'S BUG, at the seam. A sibling holds the lock past the budget:
+	// this call answers `busy` - never `held`, never a licence to write - and
+	// once the sibling lets go the very next call locks. Nothing is latched.
+	const std::string path = _temp.file("lockable");
+	write_file(path, as_bytes("x"));
+	const int sibling = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+	const int ours = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+	ASSERT_GE(sibling, 0);
+	ASSERT_GE(ours, 0);
+	ASSERT_EQ(::flock(sibling, LOCK_EX), 0);
+
+	const auto began = std::chrono::steady_clock::now();
+	EXPECT_EQ(lock_exclusive(ours, 0.05), lock_result::busy);
+	EXPECT_GE(std::chrono::steady_clock::now() - began, std::chrono::milliseconds{50})
+		<< "busy only after the budget, not on the first refusal";
+	EXPECT_EQ(lock_shared(ours, 0.0), lock_result::busy) << "a zero budget is one try";
+
+	ASSERT_EQ(::flock(sibling, LOCK_UN), 0);
+	EXPECT_EQ(lock_exclusive(ours, 0.0), lock_result::held);
+	unlock(ours);
+	EXPECT_EQ(test_hooks::lock_attempts(), 3u);
+
+	::close(ours);
+	::close(sibling);
+}
+
+TEST_F(UiHistoryStaleLocking, ALockReleasedWithinTheBudgetIsTaken) {
+	// The poll is a wait, not one try: a sibling that lets go mid-budget is
+	// waited out. The budget is far above the release so that a loaded machine
+	// cannot turn this into a `busy`.
+	const std::string path = _temp.file("lockable");
+	write_file(path, as_bytes("x"));
+	const int sibling = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+	const int ours = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+	ASSERT_GE(sibling, 0);
+	ASSERT_GE(ours, 0);
+	ASSERT_EQ(::flock(sibling, LOCK_EX), 0);
+	std::thread release{[sibling] {
+		std::this_thread::sleep_for(std::chrono::milliseconds{20});
+		(void)::flock(sibling, LOCK_UN);
+	}};
+	EXPECT_EQ(lock_exclusive(ours, 30.0), lock_result::held);
+	release.join();
+	unlock(ours);
+	::close(ours);
+	::close(sibling);
+}
+
+TEST_F(UiHistoryStaleLocking, AnUncontendedLockIsHeld) {
 	const std::string path = _temp.file("lockable");
 	write_file(path, as_bytes("x"));
 	const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
 	ASSERT_GE(fd, 0);
 
-	EXPECT_FALSE(abandoned_locking());
-
-	test_hooks::set_lock_duration_override(k_lock_give_up_seconds + 0.01);
-	EXPECT_TRUE(lock_exclusive(fd));
+	EXPECT_EQ(lock_shared(fd, 0.0), lock_result::held);
 	unlock(fd);
-	EXPECT_TRUE(abandoned_locking());
-	EXPECT_EQ(test_hooks::lock_attempts(), 1u);
-
-	// NEVER AGAIN, and "never" is the point: the second call does not reach
-	// `flock` at all, which is what the counter proves and a returned `false`
-	// would not.
-	test_hooks::set_lock_duration_override(-1.0);
-	EXPECT_FALSE(lock_exclusive(fd));
-	EXPECT_FALSE(lock_shared(fd));
-	EXPECT_EQ(test_hooks::lock_attempts(), 1u);
-	EXPECT_TRUE(abandoned_locking());
+	EXPECT_EQ(lock_exclusive(fd, 0.0), lock_result::held);
+	unlock(fd);
+	EXPECT_EQ(test_hooks::lock_attempts(), 2u);
 
 	::close(fd);
 }
 
-TEST_F(UiHistoryStaleLocking, AQuickLockLeavesTheLatchAlone) {
-	const std::string path = _temp.file("lockable");
-	write_file(path, as_bytes("x"));
-	const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
-	ASSERT_GE(fd, 0);
+TEST_F(UiHistoryStaleAppend, AnAppendBehindABusyLogWaitsAndIsNotLost) {
+	// The store's side of #366: a sibling holds the log's lock past the budget.
+	// The command is not written unlocked; it stays behind the cursor, and the
+	// next command's flush writes both, in order.
+	const std::string dir = _temp.dir();
+	store storage;
+	ASSERT_TRUE(open_quietly(storage, dir).log_writable);
+	const std::string log = dir + "/history.new.log";
+	const int sibling = ::open(log.c_str(), O_RDWR | O_CLOEXEC);
+	ASSERT_GE(sibling, 0);
+	ASSERT_EQ(::flock(sibling, LOCK_EX), 0);
 
-	EXPECT_TRUE(lock_shared(fd));
-	unlock(fd);
-	EXPECT_TRUE(lock_exclusive(fd));
-	unlock(fd);
-	EXPECT_FALSE(abandoned_locking());
-	EXPECT_EQ(test_hooks::lock_attempts(), 2u);
+	run_command(storage, "typed while locked");
+	EXPECT_TRUE(read_file(log).empty()) << "nothing written past a busy lock";
+	EXPECT_FALSE(storage.save()) << "the session is not wholly on disk";
 
-	::close(fd);
+	ASSERT_EQ(::flock(sibling, LOCK_UN), 0);
+	::close(sibling);
+	run_command(storage, "typed after");
+	EXPECT_EQ(storage.unwritable_items(), 0u);
+	EXPECT_TRUE(storage.save());
+
+	store reader;
+	ASSERT_TRUE(open_quietly(reader, dir).log_writable);
+	EXPECT_EQ(walk(reader), (std::vector<std::string>{"typed after", "typed while locked"}));
 }
 
 TEST_F(UiHistoryStaleLocking, ARemoteDataDirectoryIsNeverLocked) {
@@ -442,17 +491,16 @@ TEST_F(UiHistoryStaleLocking, ARemoteDataDirectoryIsNeverLocked) {
 	ASSERT_GE(fd, 0);
 
 	set_data_directory_remote(true);
-	EXPECT_FALSE(lock_exclusive(fd));
-	EXPECT_FALSE(lock_shared(fd));
+	EXPECT_EQ(lock_exclusive(fd, k_lock_wait_seconds), lock_result::unlocked);
+	EXPECT_EQ(lock_shared(fd, k_lock_wait_seconds), lock_result::unlocked);
 	EXPECT_EQ(test_hooks::lock_attempts(), 0u);
-	EXPECT_FALSE(abandoned_locking()) << "refusing to lock is not giving up on locking";
 
 	::close(fd);
 }
 
 TEST_F(UiHistoryStaleLocking, UnlockingSomethingNeverLockedIsHarmless) {
-	// The ordinary state once the latch has tripped: every `unlock` in the code
-	// is paired with a `lock_*` that answered false.
+	// The ordinary state on a remote directory or a lockless filesystem: an
+	// `unlock` paired with a `lock_*` that answered `unlocked`.
 	unlock(-1);
 	const std::string path = _temp.file("lockable");
 	write_file(path, as_bytes("x"));

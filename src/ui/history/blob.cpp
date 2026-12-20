@@ -59,12 +59,18 @@ using record_vector = ::flatbuffers::Vector<::flatbuffers::Offset<fb::Record>>;
 //
 // RAII because `open_impl` has seven exits and six of them are failures, and a
 // history file left locked by an error path would be a shell that hangs the next
-// terminal's vacuum. Taking the lock may be REFUSED - the process has given up,
-// or the directory is remote - and that is not a failure: the constructor
-// records what happened and the destructor undoes only what was done.
+// terminal's vacuum. Taking the lock may be REFUSED - the directory is remote,
+// or a vacuum holds it - and that is not a failure: the constructor records
+// what happened and the destructor undoes only what was done.
+//
+// ONE TRY AND NO WAIT (#366). This runs when the watch says `history.data`
+// changed, between keystrokes, and a vacuum never writes through the inode a
+// reader opened - it renames a new one over the name - so a lock a vacuum
+// holds is one the read can do without.
 class shared_lock_guard {
 public:
-	explicit shared_lock_guard(int fd) noexcept : _fd(lock_shared(fd) ? fd : -1) {}
+	explicit shared_lock_guard(int fd) noexcept
+		: _fd(lock_shared(fd, 0.0) == lock_result::held ? fd : -1) {}
 	~shared_lock_guard() {
 		if (_fd >= 0)
 			unlock(_fd);

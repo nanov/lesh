@@ -8,22 +8,25 @@
 //
 //   Is anybody else writing right now?   `lock_exclusive` / `lock_shared`.
 //   Is this still the file I opened?     `file_id_t` and its two constructors.
-//   Is locking even legal here?          `is_remote`, and the give-up latch.
+//   Is locking even legal here?          `is_remote`.
 //
-// EVERY ONE OF THEM MAY ANSWER "NO" AND THE SHELL CARRIES ON. That is the whole
-// posture, and it is fish's: a lock that cannot be taken is a lock we do without
-// (the risk is interleaved items, which is better than no history, and the
-// single-`writev` frame in `log.h` was chosen so that the risk is bounded to
-// ordering rather than to corruption); a filesystem that will not say whether it
-// is remote is treated as local; an `flock` that took a quarter of a second once
-// is an `flock` this process never takes again. None of these is an error path.
+// A LOCK THAT CANNOT BE TAKEN IS ONE OF TWO THINGS, and the caller is told
+// which (`lock_result`). A filesystem that refuses `flock` outright, or a data
+// directory that is remote, is a lock we do without - fish's posture: the risk
+// is interleaved items, bounded to ordering by the single-`writev` frame in
+// `log.h`. A lock a SIBLING HOLDS past the wait budget is different: the
+// sibling may be compacting, and a write made now could land in the file it is
+// about to rename away. That answer is `busy`, and a writer keeps its frames
+// for a later try instead of writing them (#366).
 //
-// THE GIVE-UP LATCH IS PROCESS-WIDE AND IT IS THE ONE PIECE OF SHARED MUTABLE
-// STATE IN THE SUBSYSTEM (ADR-0010 says so in as many words: "no thread, no
-// atomic beyond `abandoned_locking`"). fish learned this from users on lockless
-// NFS and on filesystems where `flock` blocks for minutes: the first slow lock
-// is a warning, and every lock after it is skipped, for every history object in
-// the process. One relaxed atomic bool, set once, never cleared outside a test.
+// NO PROCESS-WIDE GIVE-UP (#366). This file used to carry fish's latch: one
+// `flock` slower than a quarter second switched locking off for the rest of the
+// process. Under load the latch was reachable, and every append after it was
+// unlocked - a sibling's compaction could then replace the log between the
+// writer's identity check and its write, and the frame went into the unlinked
+// inode. Every lock is now bounded per call (`LOCK_NB` polled with backoff up
+// to the caller's budget), so a slow home directory costs one deferred write,
+// never the locking of every later one.
 //
 // WHY A `size` IN THE FILE ID. `dev` and `ino` alone say "the same inode"; the
 // history's question is "the same CONTENTS I mapped", and an appended-to file
@@ -39,8 +42,8 @@
 // implementation of the identity check rather than each carrying a copy.
 //
 // THREADS: `file_id_*`, `lock_*` and `unlock` are called from the one thread
-// (ADR-0011) and hold no state between calls; the latch is atomic. Nothing here
-// allocates.
+// (ADR-0011) and hold no state between calls; the remote flag is atomic.
+// Nothing here allocates.
 
 #include <climits>
 #include <cstdint>
@@ -135,7 +138,7 @@ enum class remoteness : std::uint8_t {
 	remote,
 	// `statfs` failed, or the platform has no way to ask. TREATED AS LOCAL,
 	// which is fish's choice too: the cost of being wrong here is a slow lock,
-	// and the give-up latch below already bounds that.
+	// and the per-call wait budget below bounds that.
 	unknown,
 };
 
@@ -167,32 +170,43 @@ enum class remoteness : std::uint8_t {
 // The locks
 // ---------------------------------------------------------------------------
 
-// How long an `flock` may take before this process stops taking them
-// (fish `maybe_lock_file`, and ADR-0010 quotes the number).
-inline constexpr double k_lock_give_up_seconds = 0.25;
+// What a `lock_*` call did.
+enum class lock_result : std::uint8_t {
+	// The lock is held; `unlock` releases it.
+	held,
+	// Not taken, and there is nothing to wait for: the data directory is
+	// remote, or `flock` itself refused (a lockless filesystem answers
+	// `ENOTSUP`/`ENOLCK`). The caller proceeds unlocked - nobody else can lock
+	// there either, and the identity checks are what remain.
+	unlocked,
+	// A sibling held the lock for the whole wait budget. NOT A LICENCE TO WRITE
+	// UNLOCKED: the sibling may be renaming a compacted file over the one this
+	// descriptor names. A writer keeps its frames and tries again later; a
+	// reader that only wants a consistent size may proceed.
+	busy,
+};
 
-// `flock(fd, LOCK_EX)` / `flock(fd, LOCK_SH)`, with the three refusals.
+// The wait budget of a commit-path lock: the append after a command, the
+// directory store's visit, a vacuum. fish's quarter second, which used to be
+// the threshold of its give-up latch and is now how long ONE call may poll a
+// contended lock before answering `busy`. The keystroke path passes 0 - one
+// non-blocking try - and never waits.
+inline constexpr double k_lock_wait_seconds = 0.25;
+
+// `flock(fd, LOCK_EX)` / `flock(fd, LOCK_SH)`, never waiting longer than
+// `wait_seconds`: `LOCK_NB`, then a poll with backoff from one millisecond
+// to sixteen while a sibling holds it, then `busy`. A budget of 0 is one try.
 //
-// FALSE MEANS "NOT LOCKED", not "failed": the caller proceeds either way, which
-// is what makes this `maybe_lock_file` and not `lock_file`. It is false when the
-// process has given up, when the data directory is remote, and when `flock`
-// itself refused - and the caller cannot tell those apart because there is
-// nothing it would do differently.
-//
-// LOCK_EX for an append or a vacuum; LOCK_SH for the moment a reader spends
-// reading a consistent size out of `history.data` before it maps it
-// (ADR-0010: "mapping Tier 1 takes `LOCK_SH` only long enough to get a
+// LOCK_EX for an append, a compaction or a vacuum; LOCK_SH for the moment a
+// reader spends reading a consistent size out of `history.data` before it maps
+// it (ADR-0010: "mapping Tier 1 takes `LOCK_SH` only long enough to get a
 // consistent size").
-[[nodiscard]] bool lock_exclusive(int fd) noexcept;
-[[nodiscard]] bool lock_shared(int fd) noexcept;
+[[nodiscard]] lock_result lock_exclusive(int fd, double wait_seconds) noexcept;
+[[nodiscard]] lock_result lock_shared(int fd, double wait_seconds) noexcept;
 
-// `flock(fd, LOCK_UN)`. Safe on a descriptor that was never locked - which is
-// the ordinary case once the latch has tripped, and the reason this takes no
-// "was it locked" flag from the caller.
+// `flock(fd, LOCK_UN)`. Safe on a descriptor that was never locked, which is
+// the reason this takes no "was it locked" flag from the caller.
 void unlock(int fd) noexcept;
-
-// Whether this process has given up on locking. Latched: once true, forever.
-[[nodiscard]] bool abandoned_locking() noexcept;
 
 // Records that the history's data directory is on a remote filesystem, for
 // every subsequent `lock_*` in this process (fish asks
@@ -200,25 +214,20 @@ void unlock(int fd) noexcept;
 // the answer is cached rather than re-derived is that it is one `statfs` per
 // lock otherwise, on the per-command append path).
 //
-// PROCESS-WIDE, LIKE THE LATCH, and for the same reason: one shell has one data
-// directory, and a second `history` object in the process (a test's) is over the
-// same one or over a temp dir the test also controls.
+// PROCESS-WIDE because one shell has one data directory, and a second
+// `history` object in the process (a test's) is over the same one or over a
+// temp dir the test also controls.
 void set_data_directory_remote(bool remote) noexcept;
 
 // ---------------------------------------------------------------------------
 // The test seam
 // ---------------------------------------------------------------------------
 
-// NOTHING IN THE SHIPPED BINARY CALLS ANY OF THIS. It exists because the two
-// behaviours this file is here for - "a slow lock is abandoned" and "a remote
-// directory is never locked or mapped" - cannot be provoked by a unit test
-// otherwise: one needs a quarter-second stall inside `flock` and the other needs
-// an NFS mount.
+// NOTHING IN THE SHIPPED BINARY CALLS ANY OF THIS. It exists because "a
+// remote directory is never locked or mapped" cannot be provoked by a unit
+// test otherwise: it needs an NFS mount. A contended lock needs no seam - a
+// second `open` of the same file is a second lock owner, in-process.
 namespace test_hooks {
-
-// Makes every subsequent `lock_*` report `seconds` as the time its `flock` took,
-// instead of reading the clock. Negative turns the override off.
-void set_lock_duration_override(double seconds) noexcept;
 
 // Makes `remoteness_of` answer this without calling `statfs`. Passing
 // `remoteness::unknown` after a `local`/`remote` override does NOT turn the
@@ -227,11 +236,12 @@ void set_lock_duration_override(double seconds) noexcept;
 void set_remoteness_override(remoteness answer) noexcept;
 void clear_remoteness_override() noexcept;
 
-// `flock` calls actually issued, process-wide. The instrument that says "never
-// lock again this process" is a fact and not a comment.
+// `lock_*` calls that reached `flock`, process-wide - one per call however many
+// times it polled. The instrument that says "a remote directory is never
+// locked" is a fact and not a comment.
 [[nodiscard]] std::uint64_t lock_attempts() noexcept;
 
-// Puts the latch, the remote flag, the overrides and the counter back. A test
+// Puts the remote flag, the override and the counter back. A test
 // fixture's `SetUp`, because every one of them is process-wide by design.
 void reset_locking_state() noexcept;
 

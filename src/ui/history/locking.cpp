@@ -2,11 +2,13 @@
 
 #include "substrate/log.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <ctime>
 
+#include <poll.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 
@@ -22,19 +24,16 @@ namespace lesh::ui::history {
 namespace {
 
 // ---------------------------------------------------------------------------
-// The process-wide state: three flags and a counter, and that is the whole of it
+// The process-wide state: one flag and the test seam
 // ---------------------------------------------------------------------------
 
-// ADR-0010's one atomic. `relaxed` throughout, exactly as fish's
-// `relaxed_atomic_bool_t` is: nothing is published through this flag - it
-// guards no data - so all it has to be is not a data race.
-std::atomic<bool> g_abandoned{false};
+// `relaxed` throughout: nothing is published through these - they guard no
+// data - so all they have to be is not a data race.
 std::atomic<bool> g_data_dir_remote{false};
 
 // The test seam. Atomics rather than plain bools because a test may set one from
 // a thread of its own while the shell reads it, which would otherwise be a race
 // TSan is right about even though nothing real depends on the ordering.
-std::atomic<double> g_lock_duration_override{-1.0};
 std::atomic<int> g_remoteness_override{-1};
 std::atomic<std::uint64_t> g_lock_attempts{0};
 
@@ -58,38 +57,52 @@ std::atomic<std::uint64_t> g_lock_attempts{0};
 
 // The shared body of the two lock verbs. `LOCK_EX` or `LOCK_SH`, never
 // `LOCK_UN` - unlocking has its own entry point and does none of this.
-[[nodiscard]] bool maybe_lock(int fd, int how) noexcept {
+//
+// NEVER A BLOCKING `flock` (#366). A blocking one waits as long as the holder
+// holds, and a sibling stopped with ^Z mid-compaction holds forever. `LOCK_NB`
+// polled with a doubling sleep (1 ms to 16) answers within the budget plus one
+// millisecond, and the first try costs exactly what a blocking `flock` on
+// an uncontended file did: one syscall.
+[[nodiscard]] lock_result maybe_lock(int fd, int how, double wait_seconds) noexcept {
 	if (fd < 0)
-		return false;
-	// THE THREE REFUSALS, in fish's order. The latch first because it is the
-	// cheapest and the most likely; remote second because it is a cached flag
-	// rather than a `statfs` per lock.
-	if (g_abandoned.load(std::memory_order_relaxed))
-		return false;
+		return lock_result::unlocked;
+	// Remote: NEVER lock (fish's users have watched `flock` block for minutes
+	// on lockless NFS). A cached flag rather than a `statfs` per lock.
 	if (g_data_dir_remote.load(std::memory_order_relaxed))
-		return false;
+		return lock_result::unlocked;
 
 	g_lock_attempts.fetch_add(1, std::memory_order_relaxed);
 
-	const double began = monotonic_seconds();
-	const int answer = ::flock(fd, how);
-	const double override_seconds = g_lock_duration_override.load(std::memory_order_relaxed);
-	const double took = override_seconds >= 0.0 ? override_seconds
-	                                            : monotonic_seconds() - began;
-
-	if (took > k_lock_give_up_seconds) {
-		// SET ONCE AND NEVER CLEARED. `exchange` rather than `store` so the log
-		// line is printed by the one call that tripped it, however many threads
-		// or history objects the process has (it has one of each today, and the
-		// line is here so that stays true by accident rather than by luck).
-		if (!g_abandoned.exchange(true, std::memory_order_relaxed)) {
-			LESH_LOG(log::level::warn, log::category::history,
-			         "locking the history file took %.3f s; locking is abandoned for "
-			         "this process",
-			         took);
+	constexpr int k_last_step_ms = 16;
+	double began = -1.0;
+	int step_ms = 1;
+	for (;;) {
+		if (::flock(fd, how | LOCK_NB) == 0)
+			return lock_result::held;
+		if (errno == EINTR)
+			continue;
+		// ENOTSUP, ENOLCK, EOPNOTSUPP: the filesystem has no locks to take,
+		// and nobody else holds one either. fish proceeds; so do we.
+		if (errno != EWOULDBLOCK)
+			return lock_result::unlocked;
+		const double now = monotonic_seconds();
+		if (began < 0.0)
+			began = now;
+		const double left = wait_seconds - (now - began);
+		if (left <= 0.0) {
+			LESH_LOG(log::level::info, log::category::history,
+			         "history lock held by another shell for %.3f s; this write waits for "
+			         "the next one",
+			         now - began);
+			return lock_result::busy;
 		}
+		// `poll` with no descriptors as the sleep: already in the binary's
+		// import table, where `nanosleep` would be one more (#357). An EINTR
+		// just ends the step early; the loop re-reads the clock.
+		const int step = std::max(1, std::min(step_ms, static_cast<int>(left * 1000.0) + 1));
+		(void)::poll(nullptr, 0, step);
+		step_ms = std::min(step_ms * 2, k_last_step_ms);
 	}
-	return answer != -1;
 }
 
 } // namespace
@@ -142,8 +155,8 @@ remoteness classify_filesystem(const char* type_name, std::uint64_t type_magic) 
 			return remoteness::remote;
 		default:
 			// Every other filesystem is assumed local, which is fish's default
-			// and the safe one: being wrong costs a lock the latch will give up
-			// on, not correctness.
+			// and the safe one: being wrong costs a bounded wait, not
+			// correctness.
 			return remoteness::local;
 	}
 #else
@@ -190,16 +203,18 @@ bool is_remote(std::string_view path) noexcept {
 // The locks
 // ---------------------------------------------------------------------------
 
-bool lock_exclusive(int fd) noexcept { return maybe_lock(fd, LOCK_EX); }
+lock_result lock_exclusive(int fd, double wait_seconds) noexcept {
+	return maybe_lock(fd, LOCK_EX, wait_seconds);
+}
 
-bool lock_shared(int fd) noexcept { return maybe_lock(fd, LOCK_SH); }
+lock_result lock_shared(int fd, double wait_seconds) noexcept {
+	return maybe_lock(fd, LOCK_SH, wait_seconds);
+}
 
 void unlock(int fd) noexcept {
 	if (fd >= 0)
 		(void)::flock(fd, LOCK_UN);
 }
-
-bool abandoned_locking() noexcept { return g_abandoned.load(std::memory_order_relaxed); }
 
 void set_data_directory_remote(bool remote) noexcept {
 	g_data_dir_remote.store(remote, std::memory_order_relaxed);
@@ -210,10 +225,6 @@ void set_data_directory_remote(bool remote) noexcept {
 // ---------------------------------------------------------------------------
 
 namespace test_hooks {
-
-void set_lock_duration_override(double seconds) noexcept {
-	g_lock_duration_override.store(seconds, std::memory_order_relaxed);
-}
 
 void set_remoteness_override(remoteness answer) noexcept {
 	g_remoteness_override.store(static_cast<int>(answer), std::memory_order_relaxed);
@@ -228,9 +239,7 @@ std::uint64_t lock_attempts() noexcept {
 }
 
 void reset_locking_state() noexcept {
-	g_abandoned.store(false, std::memory_order_relaxed);
 	g_data_dir_remote.store(false, std::memory_order_relaxed);
-	g_lock_duration_override.store(-1.0, std::memory_order_relaxed);
 	g_remoteness_override.store(-1, std::memory_order_relaxed);
 	g_lock_attempts.store(0, std::memory_order_relaxed);
 }

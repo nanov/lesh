@@ -41,7 +41,7 @@
 // does), it does not decide WHEN to run (the countdown lives in `history`), it
 // does not touch `new_items` or the write cursor or the mapping (`history`'s
 // bookkeeping, and it happens only after this returns `ok`), and it does not
-// own the give-up-timer or remote-filesystem policy that `locking.h` fronts
+// own the lock-wait or remote-filesystem policy that `locking.h` fronts
 // (#195). It is handed the three sources, and it either renames a finished blob
 // into place or reports precisely why it did not.
 
