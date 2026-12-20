@@ -3366,8 +3366,8 @@ int tree_walking_executor::run_autoload(char** argv) {
 			} else if (*c == 'r' || *c == 'R') {
 				resolve = true;
 				strict = strict || *c == 'R';
-			} else if (std::strchr("UzktTw", *c) != nullptr) {
-				if (!plus && std::strchr(letters.c_str(), *c) == nullptr)
+			} else if (std::string_view{"UzktTw"}.find(*c) != std::string_view::npos) {
+				if (!plus && letters.view().find(*c) == std::string_view::npos)
 					letters.push_back(*c);
 			} else {
 				report("autoload: bad option: %c%c", argv[i][0], *c);
@@ -3460,9 +3460,9 @@ int tree_walking_executor::run_autoload(char** argv) {
 				continue;
 			}
 			uint16_t flags = shell_state::function_undefined;
-			if (std::strchr(letters.c_str(), 't') != nullptr)
+			if (letters.view().find('t') != std::string_view::npos)
 				flags |= shell_state::function_traced;
-			if (std::strchr(letters.c_str(), 'T') != nullptr)
+			if (letters.view().find('T') != std::string_view::npos)
 				flags |= shell_state::function_traced_local;
 			_state.set_function_flags(name, flags, 0);
 			continue;
