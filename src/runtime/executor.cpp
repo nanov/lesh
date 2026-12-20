@@ -813,8 +813,11 @@ int tree_walking_executor::input_holding(std::string_view text) {
 		ssize_t written = 0;
 		if (!text.empty()) {
 			// The write end's file description only: the command's read end is a
-			// description of its own and stays blocking.
-			(void)fcntl(pipe_fds[1], F_SETFL, O_NONBLOCK);
+			// description of its own and stays blocking. Up to PIPE_BUF bytes
+			// into an empty pipe cannot block, so the common short text skips
+			// the call.
+			if (text.size() > PIPE_BUF)
+				(void)fcntl(pipe_fds[1], F_SETFL, O_NONBLOCK);
 			written = write(pipe_fds[1], text.data(), text.size());
 		}
 		const int error = errno;
