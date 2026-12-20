@@ -60,12 +60,15 @@ builtin_result builtin_true(shell_state&, char**) { return {0}; }
 builtin_result builtin_false(shell_state&, char**) { return {1}; }
 
 builtin_result builtin_echo(shell_state& state, char** argv) {
-	// POSIX leaves -n implementation-defined and XSI specifies backslash escapes.
-	// This echo honours -n and interprets NO escapes, in every preset: `echo
-	// 'a\nb'` prints `a\nb`, as bash, ksh93 and zsh's sh emulation do - zsh's
-	// `bsdecho` on. dash and zsh itself print two lines. The lesh and zsh
-	// presets record bsdecho off, so this is one of the behaviours #329 left
-	// for its own ticket.
+	// bsdecho OFF - the lesh and zsh presets - is zsh's echo (#341): -n, -e
+	// and -E, and `echo 'a\nb'` prints two lines. See zsh_echo.
+	//
+	// bsdecho ON - the sh and bash presets - is this one. POSIX leaves -n
+	// implementation-defined and XSI specifies backslash escapes; this echo
+	// honours -n and interprets NO escapes: `echo 'a\nb'` prints `a\nb`, as
+	// bash and ksh93 do. It keeps dash's grammar, `-e` and `-` are operands,
+	// where zsh's echo under bsdecho still takes -e and -E: the sh preset
+	// stays as the spec_dash corpus has it.
 	//
 	// `echo` GETS NO SPEC (#148), and the reasoning was re-read against the corpus
 	// rather than carried over. POSIX gives `echo` no OPTIONS section at all, so a
@@ -81,6 +84,8 @@ builtin_result builtin_echo(shell_state& state, char** argv) {
 	// not have and should not grow for one utility. Six lines of special case are
 	// less code than the row that would replace them, and `--` stays absent here
 	// for the same reason - `echo --` prints `--`, as it does in dash.
+	if (!state.opts().on(zsh_opt::opt::bsdecho))
+		return zsh_echo(state, argv);
 	size_t first = 1;
 	bool newline = true;
 	if (argv[1] != nullptr && std::strcmp(argv[1], "-n") == 0) {

@@ -113,7 +113,12 @@ void put_utf8(output_sink& sink, uint32_t code) {
 
 // One argument, escapes decoded, straight to standard output - no buffer, so a
 // warm `print` costs what a warm `echo` does. False when it met `\c`.
-bool put_decoded(output_sink& sink, const char* text) {
+//
+// `echo` reads zsh's GETKEYS_ECHO set (#341), which differs from print's in
+// three ways: an unknown escape KEEPS its backslash (`\q` is `\q`), octal is
+// `\0` and up to three more digits (`\0101` is `A`, `\101` is itself), and
+// `\M`, `\C` and `\E` are unknown.
+bool put_decoded(output_sink& sink, const char* text, bool echo = false) {
 	// zsh's getkeystring: `meta` is 2 when `\C` came first, so the high bit is
 	// set BEFORE the control mask and `\C-\M-?` is 0x9f where `\M-\C-?` is 0xff.
 	int meta = 0;
@@ -144,6 +149,21 @@ bool put_decoded(output_sink& sink, const char* text) {
 			put(ch);
 			continue;
 		}
+		if (echo) {
+			const char e = *text;
+			if (e == 'M' || e == 'C' || e == 'E' || (e >= '1' && e <= '7')) {
+				put('\\');   // unknown to echo: the byte after prints as text
+				continue;
+			}
+			if (e == '0') {
+				int value = 0;
+				++text;
+				for (int digits = 0; digits < 3 && escape::is_octal(*text); ++digits)
+					value = (value << 3) | (*text++ - '0');
+				put(value);
+				continue;
+			}
+		}
 		switch (*text) {
 			case 'c':
 				return false;
@@ -173,9 +193,10 @@ bool put_decoded(output_sink& sink, const char* text) {
 			default: {
 				int value = 0;
 				const char* after = escape::read(text, value);
-				// Unknown: zsh drops the backslash and prints the character. A
-				// trailing backslash has no character, and prints itself.
-				if (after == text && *text != '\0')
+				// Unknown: zsh's print drops the backslash and prints the
+				// character, echo keeps both. A trailing backslash has no
+				// character, and prints itself.
+				if (after == text && *text != '\0' && !echo)
 					value = static_cast<unsigned char>(*after++);
 				text = after;
 				put(value);
@@ -186,6 +207,44 @@ bool put_decoded(output_sink& sink, const char* text) {
 }
 
 } // namespace
+
+// zsh's `echo` (#341), when bsdecho is off. Its options are `-n`, `-e` and
+// `-E`, clustered, in words made only of those letters: any other word ends
+// them and is printed, `-x` and `--` included. A lone `-` ends them and is
+// consumed. Escapes are read unless -E came without -e: zsh tests -e first.
+builtin_result zsh_echo(shell_state& state, char** argv) {
+	char** operand = argv + 1;
+	bool newline = true, e = false, big_e = false;
+	for (; *operand != nullptr; ++operand) {
+		const char* word = *operand;
+		if (word[0] != '-')
+			break;
+		if (word[1] == '\0') {
+			++operand;
+			break;
+		}
+		if (word[std::strspn(word + 1, "neE") + 1] != '\0')
+			break;
+		for (const char* letter = word + 1; *letter != '\0'; ++letter) {
+			newline = newline && *letter != 'n';
+			e = e || *letter == 'e';
+			big_e = big_e || *letter == 'E';
+		}
+	}
+	const bool decode = e || !big_e;
+	output_sink out{state.captured_output()};
+	for (char** a = operand; *a != nullptr; ++a) {
+		if (a != operand)
+			out.put(' ');
+		if (!decode)
+			out.put(*a);
+		else if (!put_decoded(out, *a, /*echo=*/true))
+			return {0};   // `\c`: nothing more, not even the newline
+	}
+	if (newline)
+		out.put('\n');
+	return {0};
+}
 
 builtin_result builtin_print(shell_state& state, char** argv) {
 	print_opts o;
