@@ -707,7 +707,8 @@ uint32_t lexer::skip_quoted_or_expansion(uint32_t at, bool inside_double_quotes,
 		// COMMENT, and everything to the newline - a closing paren included - is
 		// text. `$(\n echo a # ) comment \n)` closed at the paren in the comment and
 		// ran `echo a #` (cmdsub-p.tst's 'comment in command substitution').
-		if (c == '#' && cur.closer == ')' && starts_a_word(p, at)) {
+		// Not in arithmetic, where `#` is zsh's character code: `$(( ##A ))`.
+		if (c == '#' && command_list && starts_a_word(p, at)) {
 			while (p < _source.size() && _source[p] != '\n')
 				++p;
 			continue;

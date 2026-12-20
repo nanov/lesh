@@ -1,6 +1,7 @@
 #pragma once
 
 #include "leshtl/heap.h"
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
@@ -17,8 +18,9 @@ namespace lesh::runtime {
 // (`$((i + 1))`) and ASSIGNS (`$((i = 3))`, `$((i += 1))`), which is why this is
 // its own port rather than the expander's read-only parameter_source.
 // zsh's options that change what an expression MEANS, as the port reports
-// them. Both are on for a port that says nothing, which is C's reading and
-// POSIX's: the sh and bash presets set both, the lesh and zsh presets neither.
+// them. The first two are on for a port that says nothing, which is C's
+// reading and POSIX's: the sh and bash presets set both, the lesh and zsh
+// presets neither.
 enum arithmetic_mode : uint8_t {
 	// A leading `0` makes a constant octal (#339). Off, `010` is ten.
 	arith_octal_zeroes = 1u << 0,
@@ -26,7 +28,49 @@ enum arithmetic_mode : uint8_t {
 	// the bitwise operators tighter than `**` and `*`, and `**` looser than
 	// them; see arithmetic.cpp.
 	arith_c_precedences = 1u << 1,
+	// ZSH'S ARITHMETIC, the zsharithmetic option: floating point
+	// (`1.5`, `1e3`, Inf and NaN), `0b101`, `_` inside a constant, `#c` and
+	// `##c` character codes, `[#16]` output bases, `^^`, `**` with a negative
+	// exponent, `$(( ))` as zero, and a variable whose value is not a number
+	// read as an EXPRESSION. Off - the sh and bash presets - none of it parses.
+	arith_zsh = 1u << 2,
+	// zsh's forcefloat: constants and integer variables read as floating point.
+	arith_force_float = 1u << 3,
+	// zsh's cbases: `[#16]` prints `0xFF` rather than `16#FF`.
+	arith_c_bases = 1u << 4,
+	// `$(( ))` and `(( ))` with nothing in them are zero under arith_zsh, as in
+	// zsh; a subscript or any other operand that is blank stays an error.
+	arith_blank_zero = 1u << 5,
 };
+
+// ONE ARITHMETIC VALUE: an integer or, under zsh's reading, a double. Sixteen
+// bytes, so a function returning one returns it in two registers; the integer
+// path tests one byte and never touches the double.
+struct arith_value {
+	union {
+		int64_t i;
+		double d;
+	};
+	bool is_float;
+	constexpr arith_value() noexcept : i(0), is_float(false) {}
+	constexpr explicit arith_value(int64_t v) noexcept : i(v), is_float(false) {}
+	[[nodiscard]] static constexpr arith_value real(double v) noexcept {
+		arith_value r;
+		r.d = v;
+		r.is_float = true;
+		return r;
+	}
+	[[nodiscard]] double as_double() const noexcept {
+		return is_float ? d : static_cast<double>(i);
+	}
+	// Truncated toward zero, as zsh converts. NaN is 0, and a double past the
+	// range saturates rather than being the undefined behaviour C's cast is.
+	[[nodiscard]] int64_t as_integer() const noexcept;
+	[[nodiscard]] bool truth() const noexcept { return is_float ? d != 0 : i != 0; }
+};
+
+// How an element write went: `a[i]=` in arithmetic.
+enum class element_write : uint8_t { ok, refused, bad_subscript };
 
 class arithmetic_variables {
 public:
@@ -54,21 +98,83 @@ public:
 		is_set = defined(name);
 		return get(name);
 	}
+	// THE READ THE EVALUATOR MAKES: read_number's answer, and - when the
+	// value is set but is not an integer - its text in `expression`, which zsh's
+	// reading evaluates (`x=1+2; $((x))` is 3, `x=3.5` is a float) and POSIX's
+	// reads as 0. `expression` is left empty for a number.
+	[[nodiscard]] virtual arith_value read_value(std::string_view name, bool& is_set,
+	                                             std::string_view& expression) const {
+		(void)expression;
+		return arith_value{read_number(name, is_set)};
+	}
+	// The write the evaluator makes. `value` comes back as what was STORED: an
+	// integer variable keeps the integer part of `x = 5.5 / 2`, and that is what
+	// the assignment answers, as in zsh. The default stores an integer.
+	[[nodiscard]] virtual bool set_value(std::string_view name, arith_value& value) {
+		value = arith_value{value.as_integer()};
+		return set(name, value.i);
+	}
+	// A variable's text, for zsh's `#name` (the code of its first character).
+	[[nodiscard]] virtual bool read_text(std::string_view name, std::string_view& text) const {
+		(void)name;
+		(void)text;
+		return false;
+	}
+	// `name[index]`, the index as written - 1-based, or 0-based under
+	// ksharrays, which the table applies. `expression` as for read_value.
+	[[nodiscard]] virtual arith_value read_element(std::string_view name, int64_t index,
+	                                               bool& is_set,
+	                                               std::string_view& expression) const {
+		(void)name;
+		(void)index;
+		(void)expression;
+		is_set = false;
+		return {};
+	}
+	[[nodiscard]] virtual element_write set_element_value(std::string_view name, int64_t index,
+	                                                      arith_value& value) {
+		(void)name;
+		(void)index;
+		(void)value;
+		return element_write::bad_subscript;
+	}
+	// The mode bits that come from zsh options lesh RECORDS rather than reads
+	// from its option word - forcefloat and cbases - kept current by the table
+	// that owns them, so a reader takes them with one load and no call.
+	[[nodiscard]] uint8_t recorded_mode() const noexcept { return _recorded_mode; }
+
+protected:
+	uint8_t _recorded_mode = 0;
 };
 
 struct arithmetic_result {
+	// The answer, as an integer: a floating-point one truncated toward zero.
 	int64_t value = 0;
 	bool ok = true;
-	const char* error = nullptr;  // set when ok is false
-	// The first variable READ that was not set. Reported rather than acted on:
-	// POSIX makes it an error under `set -u` and 0 otherwise, and which of those
-	// applies is the caller's policy, not the evaluator's.
-	std::string_view unset_name;
 	// True when the expression tried to ASSIGN to a variable that refused the
 	// write. Separate from `error` because the caller acts on it differently: a
 	// malformed expression is a bad expansion, while a refused assignment is a
 	// variable assignment error POSIX makes fatal to a non-interactive shell.
 	bool assignment_refused = false;
+	// The answer was floating point; `real` holds it.
+	bool is_float = false;
+	// `[#base]`: the base the expression asked its answer printed in, 0
+	// when it asked for none; `[##base]` prints no prefix; `[#_]` groups the
+	// digits `out_group` at a time with `_`; cbases was on.
+	uint8_t out_base = 0;
+	uint8_t out_group = 0;
+	bool out_bare = false;
+	bool out_c_bases = false;
+	bool out_octal_zeroes = false;
+	double real = 0;
+	const char* error = nullptr;  // set when ok is false: lesh's words
+	// zsh's words for the same failure, whole: `bad math expression: operand
+	// expected at end of string`, `division by zero`. Set with `error`.
+	const char* zsh_error = nullptr;
+	// The first variable READ that was not set. Reported rather than acted on:
+	// POSIX makes it an error under `set -u` and 0 otherwise, and which of those
+	// applies is the caller's policy, not the evaluator's.
+	std::string_view unset_name;
 };
 
 // POSIX specifies signed long arithmetic. Division by zero is an error rather
@@ -93,5 +199,23 @@ struct arithmetic_result {
 // (the expander's snapshot) and so need not ask `vars` for it.
 [[nodiscard]] arithmetic_result evaluate(std::string_view expression, arithmetic_variables& vars,
                                          uint8_t mode) noexcept;
+// The same into a result the caller holds, default-constructed: the path
+// `$(( ))` and `(( ))` take, which writes only the fields an answer sets.
+void evaluate_into(std::string_view expression, arithmetic_variables& vars, uint8_t mode,
+                   arithmetic_result& out) noexcept;
+
+// What `$(( ))` substitutes for a result that is floating point or asked for
+// an output base; an integer with neither is the caller's to_chars.
+// zsh's forms: a double with 17 significant digits and a `.` when it would
+// otherwise read as an integer (`3.`, `0.75`, `1e+20`), `Inf`, `-Inf`, `NaN`;
+// `16#FF`, `FF` for `[##16]`, `0xFF` under cbases; `1_000_000` grouped.
+inline constexpr size_t kArithmeticTextMax = 160;
+[[nodiscard]] size_t format_arithmetic(const arithmetic_result& r, char* out,
+                                       size_t capacity) noexcept;
+// A double as a variable shows it: `kind` 'e' is `typeset -E` (`precision`
+// significant digits, scientific), 'f' is `typeset -F` (`precision` decimals),
+// and 0 is the form `$(( ))` prints. Inf and NaN as zsh spells them.
+[[nodiscard]] size_t format_float(double value, char kind, int precision, char* out,
+                                  size_t capacity) noexcept;
 
 } // namespace lesh::runtime

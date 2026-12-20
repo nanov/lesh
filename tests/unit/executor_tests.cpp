@@ -2556,7 +2556,8 @@ TEST_F(ExecutorTest, ASubstringThatCannotBeTakenIsFatal) {
 	EXPECT_EQ(run("x=abc; echo ${x^^}; exit 42"), 2) << "an unsupported modifier";
 	EXPECT_EQ(run("x=abc; echo ${x:}; exit 42"), 2);
 	EXPECT_EQ(run("set -u; echo ${unset:1}; exit 42"), 2);
-	EXPECT_EQ(run("set -u; x=abc; echo ${x:1+unset}; exit 42"), 2);
+	EXPECT_EQ(run("set -u; x=abc; echo ${x:1+unset}; exit 42"), 1)
+		<< "a name arithmetic reads is zsh's error and status";
 	EXPECT_EQ(run("x=abc; echo ${x:1:1} > /dev/null; exit 42"), 42) << "the control";
 }
 

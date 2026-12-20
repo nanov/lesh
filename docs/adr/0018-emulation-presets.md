@@ -47,6 +47,7 @@ one, in a second table of the same shape, `kLeshTable`, kept apart so
 | `newerthanmissing` | sh, ksh, bash | `-nt`/`-ot`: an existing file is newer than a missing one, in `[[`, `test` and `[` alike (D7) |
 | `rematcherrorstatus` | bash | a `=~` regex that does not compile is status 2, not 1 |
 | `rematchquoteliteral` | bash | a quoted byte in a `=~` operand matches itself |
+| `zsharithmetic` | zsh, lesh, ksh, csh | arithmetic as zsh reads it: floating point, `#c`, `[#16]`, `^^`, a value read as an expression |
 | `zshdiagnostics` | zsh, lesh, ksh, csh | diagnostics worded as zsh words them, `(eval):1: read-only variable: r` |
 
 Each carries OPT_EMULATE, so `emulate sh` resets it as it resets zsh's
@@ -146,7 +147,7 @@ lesh preset; a unit test asserting POSIX's answer installs sh.
   OPT_EMULATE, so only `emulate -R`, `--emulate` and argv[0] set them, but
   lesh's bash preset is its own. The rule is one-way: leaving bash for another
   preset follows zsh, where a plain `emulate` leaves non-OPT_EMULATE options alone.
-- `emulate -l` lists lesh's six options too, so its line counts are six more
+- `emulate -l` lists lesh's seven options too, so its line counts are seven more
   than zsh's; tests/spec_zsh_native/emulate.spec records that as a divergence.
 - Conformance runs the testee as `sh`, whose preset differs from the old
   sh start in one way that reaches a script: brace expansion is off.

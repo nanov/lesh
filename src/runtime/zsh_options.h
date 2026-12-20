@@ -18,7 +18,7 @@
 // shell_state (ADR-0015). zsh's alternative spellings (`dotglob`, ...) are
 // not rows: setopt resolves them first.
 //
-// lesh adds two presets to zsh's four, bash and lesh, and seven options of its
+// lesh adds two presets to zsh's four, bash and lesh, and eight options of its
 // own (kLeshTable): every behavioural difference between the presets is an
 // option, and a preset only sets options (ADR-0018).
 //
@@ -180,11 +180,13 @@ static_assert(std::all_of(kTable.begin(), kTable.end(), [](const zsh_option& o) 
 //                        one, in `[[` and in `test` alike (D7)
 //   rematcherrorstatus   a `=~` regex that does not compile is status 2, not 1
 //   rematchquoteliteral  a quoted byte in a `=~` operand matches itself
+//   zsharithmetic        floating point, `#c` and `[#16]`: zsh's arithmetic
 //   zshdiagnostics       diagnostics in zsh's form, `(eval):1: ...`
-inline constexpr std::array<zsh_option, 7> kLeshTable = {{
+inline constexpr std::array<zsh_option, 8> kLeshTable = {{
 	{"basharrays", B|E}, {"errorabort", Z|K|C|B|L|E}, {"lastpipe", Z|K|C|L|E},
 	{"newerthanmissing", S|K|B|E}, {"rematcherrorstatus", B|E},
-	{"rematchquoteliteral", B|E}, {"zshdiagnostics", Z|K|C|L|E},
+	{"rematchquoteliteral", B|E}, {"zsharithmetic", Z|K|C|L|E},
+	{"zshdiagnostics", Z|K|C|L|E},
 }};
 static_assert(std::is_sorted(kLeshTable.begin(), kLeshTable.end(),
                              [](const zsh_option& a, const zsh_option& b) { return a.name < b.name; }));
@@ -268,6 +270,7 @@ enum class opt : uint8_t {
 	// between an indexed and an associative array is refused, and `typeset -p`
 	// prints bash's `declare` form.
 	basharrays,
+	zsharithmetic,        // floating point, `#c`, `[#16]`: zsh's arithmetic
 	count_,
 };
 inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> kOptNames = {
@@ -276,7 +279,7 @@ inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> 
 	"localpatterns", "lastpipe", "rematchquoteliteral", "newerthanmissing",
 	"rematcherrorstatus", "errorabort", "zshdiagnostics", "functionargzero",
 	"bsdecho", "octalzeroes", "cprecedences", "nomatch", "nullglob",
-	"cshnullglob", "equals", "shortloops", "shortrepeat", "basharrays",
+	"cshnullglob", "equals", "shortloops", "shortrepeat", "basharrays", "zsharithmetic",
 };
 static_assert(kOptNames.size() <= 32);
 static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),

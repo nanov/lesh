@@ -426,7 +426,7 @@ public:
 	[[nodiscard]] expansion_status evaluate_arithmetic_command(std::string_view text,
 	                                                           int64_t& value,
 	                                                           bool blank_is_zero = false) noexcept {
-		return evaluate_arithmetic(text, value, blank_is_zero);
+		return evaluate_arithmetic(text, value, blank_is_zero, arith_blank_zero);
 	}
 
 private:
@@ -514,6 +514,9 @@ private:
 	// metacharacter among them is escaped in the pattern form, as a quoted one is.
 	template <bool Literal = false>
 	void append_split(std::string_view bytes, tl::arena_array<std::string_view>& out) noexcept;
+	// One `$((...))` segment, evaluated, printed and appended.
+	[[gnu::noinline]] expansion_status append_arithmetic(std::string_view body, expand_context ctx,
+	                                                    tl::arena_array<std::string_view>& out) noexcept;
 	// The value of an unquoted expansion in a field list (#336, #337): split on
 	// IFS when `split`, a pattern under globsubst and data without it. Unsplit, an
 	// empty value is no content, so a word that is only `$empty` is no field.
@@ -591,7 +594,7 @@ private:
 
 	// Reports an unset parameter under `set -u` and records the fatal error.
 	// Returns true when it fired, so a caller can skip substituting nothing.
-	bool report_unset(std::string_view name) noexcept;
+	bool report_unset(std::string_view name, bool arithmetic = false) noexcept;
 
 	// Reports an unterminated construct found inside an expansion and records the
 	// fatal error. Worded exactly as the parser words it, because which layer
@@ -608,7 +611,7 @@ private:
 	// `expression` is the text as the evaluator received it, which dash prints
 	// too - `$((1/0))` and `$((x/0))` are the same complaint about different
 	// input, and the message that names neither is the one nobody can act on.
-	void report_arithmetic(const char* why, std::string_view expression) noexcept;
+	void report_arithmetic(const arithmetic_result& r, std::string_view expression) noexcept;
 
 	// `text` expanded and then evaluated as arithmetic: the interior of `$((...))`
 	// and each operand of `${x:offset:length}`. Every refusal is reported and
@@ -616,7 +619,13 @@ private:
 	// is the operands': one that expands to nothing is zero there.
 	[[nodiscard]] expansion_status evaluate_arithmetic(std::string_view text,
 	                                                   int64_t& value,
-	                                                   bool blank_is_zero = false) noexcept;
+	                                                   bool blank_is_zero = false,
+	                                                   uint8_t extra_mode = 0) noexcept;
+	// The same with the whole result, for `$((...))`, which prints a float or a
+	// `[#16]` answer. Inlined into its two callers.
+	[[nodiscard, gnu::always_inline]] expansion_status
+	evaluate_arithmetic(std::string_view text, arithmetic_result& out,
+	                    bool blank_is_zero = false, uint8_t extra_mode = 0) noexcept;
 
 	// `${x:offset:length}` (#239), its operands evaluated.
 	struct substring_bounds {
