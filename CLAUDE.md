@@ -182,9 +182,12 @@ report ever appears under a command, this variable is the first bisect.
 
 **`LESH_SPAWN=fork` puts every external command back on fork+exec** (#290).
 Unset, a simple command with no terminal to hand over starts with `posix_spawn`:
-a script, `lesh -c`, and the commands inside a `&` job or a `$( )`. A here-doc,
-an operand whose expansion could assign, fail or run something, noclobber,
-`<>` and a self-dup keep the fork, and so do pipeline stages and every
+a script, `lesh -c`, and the commands inside a `&` job or a `$( )`. Since #352
+here-docs and here-strings spawn too: the shell fills a pipe (up to 64 KiB) or
+an unlinked temp file before the command starts, so no writer is forked. A
+here-doc or here-string whose text fails `expands_without_effects`, several
+inputs on one fd (multios), an operand whose expansion could assign, fail or
+run something, noclobber, `<>` and a self-dup keep the fork, and so do pipeline stages and every
 interactive foreground command. `expands_without_effects` is that test, for a
 redirection operand and for a `$( )` body's words alike (#303): reads and the
 `:-` `-` `:+` `+` `#` `##` `%` `%%` operators pass; `=`, `?`, `$( )`, a
