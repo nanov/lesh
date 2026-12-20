@@ -1356,6 +1356,91 @@ void expander::report_malformed(token_error error) noexcept {
 	_fatal_error = true;
 }
 
+// ZSH'S `=cmd` (#342), under the equals option: a word whose first byte is an
+// unquoted `=` is the pathname of the command the rest of it names, the rest
+// expanded first - `=$x` and `="ls"` are `=ls` - and the result is one field,
+// not split and not a pattern. An alias, a function or a builtin does not
+// count: `=echo` is /bin/echo. A name that is no command is zsh's error
+// abort, `ls not found`. False when the rest expanded to nothing, which
+// leaves the word itself.
+bool expander::expand_equals(std::string_view rest,
+                             tl::arena_array<std::string_view>& out) noexcept {
+	const std::string_view name = expand_value(rest, value_context::redirection_operand);
+	if (_fatal_error)
+		return true;
+	if (name.empty())
+		return false;
+	tl::string path;
+	if (!_runner->command_path(name, path)) {
+		if (_options.on(zsh_opt::opt::zshdiagnostics))
+			report_zsh({}, "%.*s not found", static_cast<int>(name.size()), name.data());
+		else
+			report("%.*s not found", static_cast<int>(name.size()), name.data());
+		_zsh_error = true;
+		_fatal_error = true;
+		return true;
+	}
+	out.push(own_field(path));
+	return true;
+}
+
+// An assignment's value under equals (#342): `=cmd` first in it and after each
+// unquoted `:` outside an expansion, as tilde expansion is - `x=a:=ls:b` is
+// `a:/bin/ls:b`. Each piece is expanded on its own and the pieces joined, so a
+// value with no such `=` is expanded whole as it always was.
+std::string_view expander::equals_value(std::string_view text) noexcept {
+	expand_context ctx;
+	ctx.double_quoted = false;
+	ctx.mode = lex_mode::assignment_interior;
+	// The top-level `:`s, found as the lexer would: not inside quotes, `${ }`
+	// or `$( )`.
+	tl::arena_array<size_t> colons{_pool, 4};
+	bool any = text[0] == '=';
+	int depth = 0;
+	for (size_t i = 0; i < text.size(); ++i) {
+		const char c = text[i];
+		if (c == '\\') {
+			++i;
+		} else if (c == '\'' && depth == 0) {
+			const size_t close = text.find('\'', i + 1);
+			i = close == std::string_view::npos ? text.size() : close;
+		} else if (c == '"' && depth == 0) {
+			for (++i; i < text.size() && text[i] != '"'; ++i)
+				if (text[i] == '\\')
+					++i;
+		} else if (c == '$' && i + 1 < text.size() && (text[i + 1] == '{' || text[i + 1] == '(')) {
+			++depth;
+			++i;
+		} else if ((c == '}' || c == ')') && depth > 0) {
+			--depth;
+		} else if (c == ':' && depth == 0) {
+			colons.push(i);
+			if (i + 1 < text.size() && text[i + 1] == '=')
+				any = true;
+		}
+	}
+	if (!any)
+		return expand_to_value(text, ctx);
+	tl::string joined;
+	size_t start = 0;
+	for (size_t k = 0; k <= colons.size(); ++k) {
+		const size_t end = k < colons.size() ? colons[k] : text.size();
+		const std::string_view piece = text.substr(start, end - start);
+		if (k != 0)
+			joined += ':';
+		tl::arena_array<std::string_view> field{_pool, 1};
+		if (piece.size() > 1 && piece[0] == '=' && expand_equals(piece.substr(1), field)) {
+			if (_fatal_error)
+				return {};
+			joined.append(field[0]);
+		} else {
+			joined.append(expand_to_value(piece, ctx));
+		}
+		start = end + 1;
+	}
+	return own_field(joined);
+}
+
 // zsh's `no matches found: PAT` (#338), once per expander: zsh stops at the
 // first, and so does build_argv.
 void expander::report_no_match(std::string_view pattern) noexcept {
@@ -1367,6 +1452,7 @@ void expander::report_no_match(std::string_view pattern) noexcept {
 			report("no matches found: %.*s", static_cast<int>(pattern.size()), pattern.data());
 	}
 	_unmatched_glob = true;
+	_zsh_error = true;
 	_fatal_error = true;
 }
 
@@ -1376,6 +1462,7 @@ void expander::report_csh_no_match() noexcept {
 	else
 		report("no match");
 	_unmatched_glob = true;
+	_zsh_error = true;
 	_fatal_error = true;
 }
 
@@ -2820,6 +2907,10 @@ std::string_view expander::expand_value(std::string_view text,
 			// `PATH=~/bin:~/sbin` expands both.
 			ctx.double_quoted = false;
 			ctx.mode = lex_mode::assignment_interior;
+			// And zsh's `=cmd` in the same places (#342).
+			if (!text.empty() && _runner != nullptr && _options.on(zsh_opt::opt::equals) &&
+			    (text[0] == '=' || text.find(":=") != std::string_view::npos)) [[unlikely]]
+				return equals_value(text);
 			break;
 		case value_context::redirection_operand:
 			// UNQUOTED backslash rules. This is the half the old single flag got
@@ -2899,6 +2990,20 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 	const syntax::node& n = t[word];
 	const std::string_view text = t.text_of(n);
 	const token& tok = t.token_at(n.first_token);
+
+	// zsh's `=cmd` (#342), on any word but a pattern: an unquoted `=` first and
+	// something after it. A word with a brace group gets it per word, in
+	// expand_braces, unless ignorebraces leaves the braces as text.
+	if (text.size() > 1 && text[0] == '=') [[unlikely]] {
+		const auto role = n.kind == syntax::node_kind::word ? static_cast<syntax::word_role>(n.aux)
+		                                                     : syntax::word_role::ordinary;
+		if (_options.on(zsh_opt::opt::equals) && _runner != nullptr &&
+		    ((tok.flags & syntax::flag_brace) == 0 || _options.on(zsh_opt::opt::ignorebraces)) &&
+		    role != syntax::word_role::pattern &&
+		    role != syntax::word_role::cond_pattern && role != syntax::word_role::cond_regex &&
+		    expand_equals(text.substr(1), out))
+			return _fatal_error ? expansion_status::expansion_error : expansion_status::ok;
+	}
 
 	// The fast path the lexer's flag_literal exists for. A word with no quoting,
 	// no expansion and no glob characters expands to itself - so the field is a
@@ -3389,7 +3494,11 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 		return expansion_status::ok;
 	}
 
-	// No group: the word is itself.
+	// No group: the word is itself, and an `=cmd` once the braces are gone
+	// (#342): `{=ls,b}` is `/bin/ls b`.
+	if (text.size() > 1 && text[0] == '=' && _runner != nullptr &&
+	    _options.on(zsh_opt::opt::equals) && expand_equals(text.substr(1), out)) [[unlikely]]
+		return _fatal_error ? expansion_status::expansion_error : expansion_status::ok;
 	return expand_one(text, ctx, false, out);
 }
 

@@ -307,6 +307,8 @@ private:
 	// the path `command -p` guarantees over $PATH.
 	[[nodiscard]] bool search_path_for(std::string_view name, bool standard,
 	                                   tl::string& out) const;
+	// zsh's `=cmd` (#342): see command_runner::command_path.
+	[[nodiscard]] bool command_path(std::string_view name, tl::string& out) const;
 
 	// Runs one already-parsed tree, WITHOUT the EXIT trap: read a command at a
 	// time, the trap belongs at the end of the input rather than at the end of
@@ -454,7 +456,7 @@ private:
 		if (!ex.fatal_error())
 			return false;
 		_expansion_error = true;
-		if (ex.unmatched_glob()) [[unlikely]] {
+		if (ex.zsh_error()) [[unlikely]] {
 			no_match_failed();
 			return true;
 		}
@@ -508,9 +510,13 @@ private:
 			_exit_requested = true;
 	}
 	// Whether a redirection operand or a `$( )` body word may glob under
-	// nomatch (#338), and so fail: such a one keeps its fork, where the failure
-	// belongs to the child. See the definition.
+	// nomatch (#338), or be an `=cmd` under equals (#342), and so fail: such a
+	// one keeps its fork, where the failure belongs to the child, and a file
+	// operator's target goes through expand_globbed_target. See may_glob.
 	[[nodiscard]] bool may_fail_to_match(std::string_view text) const noexcept {
+		if (text.size() > 1 && text[0] == '=' && _state.opts().on(zsh_opt::opt::equals))
+			[[unlikely]]
+			return true;
 		return _state.opts().on(zsh_opt::opt::nomatch) && may_glob(text);
 	}
 	[[nodiscard]] bool may_glob(std::string_view text) const noexcept;
@@ -989,6 +995,9 @@ private:
 		substitution_result run_and_capture(std::string_view code,
 		                                    tl::arena_array<char>& out) override {
 			return _owner.capture(code, out);
+		}
+		bool command_path(std::string_view name, tl::string& out) override {
+			return _owner.command_path(name, out);
 		}
 	private:
 		tree_walking_executor& _owner;

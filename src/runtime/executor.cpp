@@ -2356,7 +2356,7 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 		// printed the diagnostic and then `reached`, where dash stops at 2 (#39).
 		check_csh_null_glob(ex);
 		if (expansion_failed(ex))
-			return ex.unmatched_glob() ? 1 : kExpansionError;
+			return ex.zsh_error() ? 1 : kExpansionError;
 	}
 
 	// After the word list is expanded, not before: the words are evaluated once,
@@ -3369,7 +3369,7 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 		const size_t before = fields.size();
 		(void)ex.expand_word(t, child, fields);
 		// zsh stops at the first pattern that matched nothing (#338).
-		if (ex.unmatched_glob()) [[unlikely]] {
+		if (ex.zsh_error()) [[unlikely]] {
 			named_before_failure = before != 0;
 			break;
 		}
@@ -4130,9 +4130,15 @@ namespace {
 // assignment, so a `*` or a `{` is a byte like any other there. `x=1` is the most
 // common command in a script, and it no longer builds an expander.
 bool is_plain_assignment_value(std::string_view value) noexcept {
-	for (const char c : value)
+	char before = ':';
+	for (const char c : value) {
 		if (c == '$' || c == '`' || c == '\\' || c == '\'' || c == '"' || c == '~')
 			return false;
+		// zsh's `=cmd`, first or after a `:` (#342).
+		if (c == '=' && before == ':')
+			return false;
+		before = c;
+	}
 	return true;
 }
 
@@ -4798,6 +4804,26 @@ tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
 			return opts;
 	}
 	return opts;
+}
+
+bool tree_walking_executor::command_path(std::string_view name, tl::string& out) const {
+	if (name.find('/') != std::string_view::npos) {
+		const tl::nul_terminated path{name};
+		struct stat st {};
+		if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || access(path.c_str(), X_OK) != 0)
+			return false;
+		out.assign(name);
+		return true;
+	}
+	// The command table first, as zsh's: `hash foo=/bin/cat` makes `=foo` that.
+	std::string_view path_value;
+	if (!_state.lookup("PATH", path_value))
+		path_value = "/usr/bin:/bin";
+	if (const char* hashed = _state.commands().find(name, path_value)) {
+		out.assign(std::string_view{hashed});
+		return true;
+	}
+	return search_path_for(name, false, out);
 }
 
 bool tree_walking_executor::search_path_for(std::string_view name, bool standard,

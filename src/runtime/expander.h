@@ -7,6 +7,7 @@
 #include "leshtl/arena.h"
 #include "leshtl/arena_array.h"
 #include "leshtl/arena_blocks.h"
+#include "leshtl/string.h"
 #include "syntax/ast.h"
 #include "syntax/lexer.h"
 
@@ -148,6 +149,10 @@ public:
 	LESH_TL_CLASS_HEAP
 	[[nodiscard]] virtual substitution_result run_and_capture(std::string_view code,
 	                                                          tl::arena_array<char>& out) = 0;
+	// zsh's `=cmd` (#342): the pathname `name` runs from, found on $PATH as
+	// `whence -p` finds it - a builtin, alias or function does not count - or
+	// `name` itself when it holds a `/` and names an executable. False for none.
+	[[nodiscard]] virtual bool command_path(std::string_view, tl::string&) { return false; }
 };
 
 // Assigning to a parameter from ${x=default}. Separate from arithmetic's port
@@ -294,6 +299,9 @@ public:
 	// The fatal error was zsh's nomatch (#338): a pattern matched nothing, and
 	// it was reported. The executor answers it with zsh's error abort.
 	[[nodiscard]] bool unmatched_glob() const noexcept { return _unmatched_glob; }
+	// A failure zsh makes its error abort, status 1: nomatch, or an `=cmd`
+	// naming no command (#342).
+	[[nodiscard]] bool zsh_error() const noexcept { return _zsh_error; }
 
 	// build_argv's mode (#326): every field expand_word hands out is then a
 	// NUL-terminated copy in this expander's blocks - a literal word included,
@@ -316,6 +324,9 @@ public:
 	// word's expansion, so a pattern globs - and matching nothing is reported.
 	expansion_status expand_globbed_target(std::string_view text,
 	                                       tl::arena_array<std::string_view>& out) noexcept {
+		if (text.size() > 1 && text[0] == '=' && _runner != nullptr &&
+		    _options.on(zsh_opt::opt::equals) && expand_equals(text.substr(1), out)) [[unlikely]]
+			return _fatal_error ? expansion_status::expansion_error : expansion_status::ok;
 		return expand_one(text, expand_context{}, false, out);
 	}
 	// zsh's cshnullglob (#338): when every pattern a command held matched
@@ -492,6 +503,7 @@ private:
 	zsh_opt::option_flags _options;
 	bool _fatal_error = false;
 	bool _unmatched_glob = false;
+	bool _zsh_error = false;
 	// Patterns walked and patterns that matched, for cshnullglob.
 	uint32_t _patterns = 0;
 	uint32_t _patterns_matched = 0;
@@ -507,6 +519,10 @@ private:
 	// caught it is lesh's business and not the user's.
 	void report_malformed(syntax::token_error error) noexcept;
 
+	// zsh's `=cmd` (#342). See expander.cpp.
+	[[gnu::cold]] bool expand_equals(std::string_view rest,
+	                                 tl::arena_array<std::string_view>& out) noexcept;
+	[[gnu::cold]] std::string_view equals_value(std::string_view text) noexcept;
 	// zsh's nomatch: see expander.cpp.
 	[[gnu::cold]] void report_no_match(std::string_view pattern) noexcept;
 	// Reports arithmetic that would not evaluate and records the fatal error.

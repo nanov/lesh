@@ -2199,6 +2199,15 @@ TEST_F(ExecutorTest, NomatchFollowsTheOption) {
 	EXPECT_EQ(capture("echo " + none), none + "\n");
 }
 
+// equals (#342): `=cmd` is the pathname in the lesh preset, an unknown name
+// is zsh's error abort, and the sh preset leaves the word alone.
+TEST_F(ExecutorTest, EqualsFollowsTheOption) {
+	EXPECT_EQ(capture("PATH=/bin; echo =sh; x=a:=sh; echo $x"), "/bin/sh\na:/bin/sh\n");
+	EXPECT_EQ(capture("eval 'echo =no_such_342; echo no'; echo st=$?"), "st=1\n");
+	state.install_emulation({emulation::sh, true});
+	EXPECT_EQ(capture("echo =sh; x==sh; echo $x"), "=sh\n=sh\n");
+}
+
 // functionargzero (#343): `$0` in a call is the function's name in the lesh
 // preset, the shell's own name in sh's, and the caller's comes back.
 TEST_F(ExecutorTest, FunctionArgzeroFollowsTheOption) {
