@@ -12,7 +12,7 @@
 #include "runtime/shell_state.h"
 #include "leshtl/arena.h"
 #include "ui/consoles.h"
-#include "ui/prompt/abi.h"
+#include "ui/lua_prompt_verbs.h"
 #include "ui/prompt/prompt.h"
 #include "leshtl/small_string.h"
 
@@ -21,13 +21,6 @@
 namespace lesh::ui {
 
 namespace {
-
-// session.cpp's, for the same reason: `lesh_lua` cannot link them.
-constexpr lua::prompt_abi kPromptVerbs{
-	&lesh_prompt_module_register, &lesh_prompt_write, &lesh_prompt_arg, &lesh_prompt_last_status,
-	&lesh_prompt_set_surfaces, &lesh_prompt_save_surface, &lesh_prompt_save_module, &lesh_prompt_restore,
-	&lesh_prompt_discard,
-};
 
 
 std::int32_t nothing(lesh_editor*, const lesh_invocation*, void*) { return LESH_OK; }
@@ -63,6 +56,24 @@ int lua_check_console::check(std::string_view file, tl::small_string& out) {
 	// `accept_line` is binding a real action, and a check must not warn.
 	for (const char* const action : session_action_names)
 		(void)lesh_action_register(&actions, action, &nothing, nullptr);
+	// AND WHAT THE LIVE EDITOR HAS GAINED SINCE (#316): a `bind -x` action and
+	// a `bind -N` keymap from the rc file are there when init.lua runs, so a
+	// config that binds to them loads clean and must check clean. Empty
+	// keymaps and no-op actions: the check asks only whether the names exist.
+	if (const runtime::binding_console* const live = _live.console(); live != nullptr) {
+		tl::vector<tl::small_string> names;
+		live->action_names(names);
+		for (const tl::small_string& name : names) {
+			std::int32_t exists = 0;
+			if (lesh_action_exists(&actions, name.c_str(), &exists) == LESH_OK && exists == 0)
+				(void)lesh_action_register(&actions, name.c_str(), &nothing, nullptr);
+		}
+		leshper::keymap_registry& maps = leshper::context_of(editor).keymaps();
+		live->keymap_names(names);
+		for (const tl::small_string& name : names)
+			if (maps.find(name) == nullptr)
+				(void)maps.create(name);
+	}
 	prompt::engine engine;
 	if (_install != nullptr)
 		_install(engine);
@@ -74,7 +85,7 @@ int lua_check_console::check(std::string_view file, tl::small_string& out) {
 	lua.set_reporting(false);
 	lua.set_check(&counts);
 	lua.attach_editor(&actions, nullptr);
-	lua.attach_prompt(&kPromptVerbs);
+	lua.attach_prompt(&kLuaPromptVerbs);
 	const bool ok = lua.run_file(path, name);
 	if (ok && lua.lazy_modules() != nullptr)
 		lua.lazy_modules()->load_all();

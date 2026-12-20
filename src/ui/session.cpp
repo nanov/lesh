@@ -6,6 +6,7 @@
 #include "leshper/registry.h"
 #include "lua/callbacks.h"
 #include "lua/runtime.h"
+#include "ui/lua_prompt_verbs.h"
 #include "ui/prompt/abi.h"
 #include "ui/completion.h"
 #include "ui/consoles.h"
@@ -168,14 +169,6 @@ namespace {
 // gives real bodies - the operand grammar the builtin hands over is the language,
 // and the parse happens on this side of the boundary because only this side has
 // the registry to resolve a module name against.
-
-// The prompt verbs `lesh.prompt` calls (#260): `lesh_lua` sits below this
-// library and cannot link them, so the session hands them over.
-constexpr lua::prompt_abi kLuaPromptVerbs{
-	&lesh_prompt_module_register, &lesh_prompt_write, &lesh_prompt_arg, &lesh_prompt_last_status,
-	&lesh_prompt_set_surfaces, &lesh_prompt_save_surface, &lesh_prompt_save_module, &lesh_prompt_restore,
-	&lesh_prompt_discard,
-};
 
 class prompt_console_impl final : public runtime::prompt_console {
 public:
@@ -1060,34 +1053,38 @@ session::~session() {
 }
 
 void session::register_line_actions() {
-	leshper::registry& actions = context_of(_loop.editor()).actions();
-	lesh_action_register(&actions, "accept_line", &session::accept_line, this);
-	lesh_action_register(&actions, "cancel_line", &session::cancel_line, this);
-	lesh_action_register(&actions, "end_of_file", &session::end_of_file, this);
-	// BY NAME, resolved at expiry (see `lesh_timer_start`) - so this registration
-	// and the arming below it are independent, and a user who rebinds
-	// `prompt_tick` to their own action gets their own action ticked. That is the
-	// same rule a key follows, which is the point of routing the prompt's wake
-	// through the action table at all rather than through a private callback.
-	lesh_action_register(&actions, "prompt_tick", &session::prompt_tick, this);
-	// `zi` as a key (#251), bound to nothing: `bind '<M-c>' directory_picker`.
-	// It runs `zi` through `bind -x`'s door, so the line under it is kept, the
-	// prompt comes back in the new directory and nothing enters the history -
-	// fish's Alt-C, and zoxide's own advice for a key.
-	lesh_action_register(
-		&actions, "directory_picker",
+	// ONE LIST OF NAMES (#316): `session_action_names` (consoles.h) is what a
+	// check or a console registers as no-ops, and these are the bodies, in its
+	// order - a name added there without a body here, or here without a name
+	// there, fails the assertions below rather than a check warning later.
+	const lesh_action_fn bodies[] = {
+		&session::accept_line,
+		&session::cancel_line,
+		&session::end_of_file,
+		// BY NAME, resolved at expiry (see `lesh_timer_start`) - so this
+		// registration and the arming are independent, and a user who rebinds
+		// `prompt_tick` to their own action gets their own action ticked. That
+		// is the same rule a key follows, which is the point of routing the
+		// prompt's wake through the action table at all.
+		&session::prompt_tick,
+		// `zi` as a key (#251), bound to nothing: `bind '<M-c>' directory_picker`.
+		// It runs `zi` through `bind -x`'s door, so the line under it is kept,
+		// the prompt comes back in the new directory and nothing enters the
+		// history - fish's Alt-C, and zoxide's own advice for a key.
 		[](lesh_editor* editor, const lesh_invocation*, void*) -> std::int32_t {
 			return lesh_run_shell_function(editor, kDirectoryPickerCommand);
 		},
-		this);
-	// zsh's `edit-command-line` (#374), through the same door: the editor runs
-	// with the terminal, and what it leaves in the file lands as one edit.
-	lesh_action_register(
-		&actions, "edit_command_line",
+		// zsh's `edit-command-line` (#374), through the same door: the editor
+		// runs with the terminal, and what it leaves in the file lands as one edit.
 		[](lesh_editor* editor, const lesh_invocation*, void*) -> std::int32_t {
 			return lesh_run_shell_function(editor, kEditCommandLine.data());
 		},
-		this);
+	};
+	static_assert(std::size(bodies) == std::size(session_action_names),
+	              "one body per name in session_action_names");
+	leshper::registry& actions = context_of(_loop.editor()).actions();
+	for (std::size_t i = 0; i < std::size(bodies); ++i)
+		lesh_action_register(&actions, session_action_names[i], bodies[i], this);
 }
 
 void session::bind_line_keys() {

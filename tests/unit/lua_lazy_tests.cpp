@@ -13,6 +13,7 @@
 #include "runtime/abi.h"
 #include "runtime/executor.h"
 #include "runtime/shell_state.h"
+#include "ui/consoles.h"
 #include "ui/lua_check.h"
 #include "ui/prompt/abi.h"
 #include "ui/prompt/prompt.h"
@@ -386,6 +387,19 @@ TEST_F(UiLuaCheck, ALazyModuleIsLoadedSoItsErrorsShow) {
 	EXPECT_EQ(check(), 1) << out;
 	EXPECT_NE(out.find("1 lazy module"), std::string::npos) << out;
 	EXPECT_NE(out.find("later.lua:1: unknown option 'noclober'"), std::string::npos) << out;
+}
+
+// #316: what the rc file added to the live editor - a `bind -x` action, a
+// `bind -N` keymap - is there when init.lua runs, so a check sees it too.
+TEST_F(UiLuaCheck, TheLiveEditorsActionsAndKeymapsAreInTheScratchWorld) {
+	lesh::ui::leshper_binding_console bindings;
+	live.set_binding_console(&bindings);
+	ASSERT_EQ(bindings.create_keymap("mine", ""), lesh::runtime::binding_console::outcome::ok);
+	ASSERT_EQ(bindings.bind_function("emacs", "ctrl+t", "pick"), lesh::runtime::binding_console::outcome::ok);
+	init("lesh.keymap.set('mine', 'ctrl+g', 'function_pick')");
+	EXPECT_EQ(check(), 0) << out;
+	live.set_binding_console(nullptr);
+	EXPECT_EQ(check(), 1) << out;
 }
 
 TEST_F(UiLuaCheck, TheBuiltinReachesTheConsole) {

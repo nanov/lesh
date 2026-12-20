@@ -30,7 +30,8 @@ struct state;
 
 namespace lesh::ui {
 
-// The actions `session::register_line_actions` adds to the editor's own. A
+// The actions `session::register_line_actions` adds to the editor's own, in
+// the order of its bodies (#316: it registers from this list). A
 // console or a check with no session registers them as no-ops, so a binding to
 // `accept_line` binds a real action there too.
 inline constexpr const char* session_action_names[] = {
