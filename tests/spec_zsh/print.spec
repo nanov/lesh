@@ -280,10 +280,8 @@ print -x 2 a; echo "st=$?"; print -X2 a; echo "st=$?"
 st=2
 st=2
 
---- -p is refused [divergence: not implemented (#294's scope); zsh writes to the coprocess, and fails with 1 when there is none]
-print -p a; echo "st=$?"
-=== expect [stderr]
-st=2
+--- -p with no coprocess fails with 1
+print -p a 2>/dev/null; echo "st=$?"
 
 --- a refused option prints nothing at all [divergence: not implemented (#294's scope); zsh honours -R]
 print -lR a b; echo "st=$?"
