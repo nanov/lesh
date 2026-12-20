@@ -390,7 +390,7 @@ struct redirection_substitution {
 int default_fd_for(token_kind op) noexcept {
 	switch (op) {
 		case token_kind::less: case token_kind::dless: case token_kind::dless_dash:
-		case token_kind::less_and: case token_kind::less_great:
+		case token_kind::tless: case token_kind::less_and: case token_kind::less_great:
 			return STDIN_FILENO;
 		default:
 			return STDOUT_FILENO;
@@ -665,12 +665,8 @@ std::string_view tree_walking_executor::joined_text(std::string_view text,
 	return {block, written};
 }
 
-// Feeds a here-document body to its fd - stdin unless one was written.
-//
-// Written into a pipe rather than a temporary file: no filesystem, no cleanup,
-// and no window where a signal leaves a stray file behind. The cost is the pipe
-// buffer - a body larger than it would block, so this forks a writer for exactly
-// that case rather than assuming bodies are small.
+// Feeds a here-document body to its fd - stdin unless one was written. See
+// input_holding for how the body gets there.
 bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
                                            tl::arena_array<saved_fd>* restore,
                                            redirect_walk& walk) {
@@ -732,89 +728,141 @@ bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
 	// here-documents on single command'.
 	const int fd = body.fd == 0 ? STDIN_FILENO : static_cast<int>(body.fd);
 
-	// Saved before the pipe is made, for the same reason apply_redirection saves
-	// before it opens: pipe(2) returns the lowest free descriptors, so with `fd`
-	// closed the pipe lands ON it and a save taken afterwards would record the
-	// pipe as the fd's previous contents.
+	return feed_input(fd, text, restore, walk);
+}
+
+// Feeds `cmd <<< word` (#352): the word expanded as a redirection operand is,
+// with no field splitting, no globbing and no brace expansion, and one newline
+// appended. zsh, bash and ksh agree on all of it; an array is its elements
+// joined by spaces, as in zsh, and an empty word is the newline alone.
+bool tree_walking_executor::apply_here_string(const tree& t, node_index n,
+                                              tl::arena_array<saved_fd>* restore,
+                                              redirect_walk& walk) {
+	const node& self = t[n];
+	const std::string_view word = t.text_of_token(t.token_at(self.last_token));
+	expander ex = make_expander();
+	const std::string_view value = ex.expand_value(word, value_context::redirection_operand);
+	if (expansion_failed(ex))
+		return false;
+	tl::arena_blocks blocks{_pool};
+	char* const line = blocks.take(value.size() + 1, 1);
+	std::memcpy(line, value.data(), value.size());
+	line[value.size()] = '\n';
+	const int fd = self.aux == 0xFFFFFFFFu ? STDIN_FILENO : static_cast<int>(self.aux);
+	return feed_input(fd, {line, value.size() + 1}, restore, walk);
+}
+
+// Puts `text` on `fd` for the command to read: a here-document's body or a
+// here-string's line. THE SHELL WRITES IT, AND NOTHING IS FORKED (#352, #331).
+//
+// Saved before anything is made, for the same reason apply_redirection saves
+// before it opens: pipe(2) returns the lowest free descriptors, so with `fd`
+// closed the pipe lands ON it and a save taken afterwards would record the
+// pipe as the fd's previous contents.
+bool tree_walking_executor::feed_input(int fd, std::string_view text,
+                                       tl::arena_array<saved_fd>* restore,
+                                       redirect_walk& walk) {
 	if (fd > walk.highest)
 		walk.highest = fd;
 	if (!save_once(fd, restore, walk))
 		return false;
-	// Under multios a body is one more input, read in its place: `cat <a <<END`
-	// reads a and then the body, as zsh does.
+	// Under multios the text is one more input, read in its place: `cat <a <<END`
+	// and `cat <a <<< x` read a and then the text, as zsh does.
 	bool joining = false;
 	if (!before_target(walk, fd, target_kind::input, joining))
 		return false;
-
-	int pipe_fds[2];
-	if (pipe(pipe_fds) == -1) {
-		report("pipe: %s", std::strerror(errno));
+	const int source = input_holding(text);
+	if (source == -1)
 		return false;
-	}
-
-	// A body that fits the pipe buffer is written directly; a larger one needs a
-	// writer process, or the write blocks before the reader has been started.
-	long buffer_capacity = fpathconf(pipe_fds[1], _PC_PIPE_BUF);
-	if (buffer_capacity <= 0)
-		buffer_capacity = 512;
-	if (text.size() <= static_cast<size_t>(buffer_capacity)) {
-		if (!text.empty()) {
-			// NO SHORT WRITE IS POSSIBLE HERE, and that is why the result was being
-			// discarded - but it was discarded without saying so, which is the same
-			// shape as the bugs #39 was opened for. POSIX XSH 2.9.1: a write of at
-			// most PIPE_BUF bytes to a pipe is atomic, and this branch is taken only
-			// when the body fits, so the call either transfers every byte or fails
-			// outright. What it can still do is FAIL - and a here-document whose body
-			// never reached the command is not something to carry on from silently.
-			const ssize_t written = write(pipe_fds[1], text.data(), text.size());
-			if (written != static_cast<ssize_t>(text.size())) {
-				report("here-document: %s", std::strerror(errno));
-				close(pipe_fds[0]);
-				close(pipe_fds[1]);
-				return false;
-			}
-		}
-		close(pipe_fds[1]);
-	} else {
-		std::fflush(nullptr);
-		const pid_t writer = fork();
-		if (writer == -1) {
-			// No writer means no body: the command would read an empty document
-			// and carry on as if it had been given one.
-			report("fork: %s", std::strerror(errno));
-			close(pipe_fds[0]);
-			close(pipe_fds[1]);
-			return false;
-		}
-		if (writer == 0) {
-			place_in_group(0, 0);
-			close(pipe_fds[0]);
-			size_t written = 0;
-			while (written < text.size()) {
-				const ssize_t n = write(pipe_fds[1], text.data() + written, text.size() - written);
-				if (n <= 0)
-					break;
-				written += static_cast<size_t>(n);
-			}
-			close(pipe_fds[1]);
-			_exit(0);
-		}
-		close(pipe_fds[1]);
-	}
-
-	// The read end may already BE `fd` - pipe(2) hands back the lowest free
-	// descriptors and `fd` is free whenever it was closed. Closing it then would
-	// throw away the body.
-	if (pipe_fds[0] != fd) {
-		const bool moved = dup2(pipe_fds[0], fd) != -1;
+	// The source may already BE `fd` - pipe(2) and mkstemp(3) hand back the
+	// lowest free descriptor, and `fd` is free whenever it was closed. Closing it
+	// then would throw away the text.
+	if (source != fd) {
+		const bool moved = dup2(source, fd) != -1;
 		const int error = errno;
-		close(pipe_fds[0]);
+		close(source);
 		if (!moved) {
 			report("%d: %s", fd, std::strerror(error));
 			return false;
 		}
 	}
 	return after_target(walk, fd, target_kind::input, joining);
+}
+
+// A descriptor that reads back `text` and then end of file, or -1 having
+// reported why.
+//
+// A PIPE, FILLED BEFORE THE COMMAND RUNS, when the text fits its buffer: no
+// filesystem and nothing to clean up. The write end is made non-blocking and
+// the write is simply tried. macOS takes 64 KiB into an empty pipe and Linux's
+// default is the same (F_GETPIPE_SZ), but neither promises it - a short write
+// is the answer, and the pipe is thrown away unread. Beyond that, or after a
+// short write, AN UNLINKED TEMPORARY FILE in $TMPDIR, written whole and read
+// from its start, which is what bash does for a large body and zsh for every
+// one. The pipe used to take only _PC_PIPE_BUF (512 bytes on macOS) and fork a
+// writer process for anything larger; a fork per here-document of a page of
+// text is what this replaces.
+int tree_walking_executor::input_holding(std::string_view text) {
+	constexpr size_t kPipeFill = 64 * 1024;
+	if (text.size() <= kPipeFill) {
+		int pipe_fds[2];
+		if (pipe(pipe_fds) == -1) {
+			report("pipe: %s", std::strerror(errno));
+			return -1;
+		}
+		ssize_t written = 0;
+		if (!text.empty()) {
+			// The write end's file description only: the command's read end is a
+			// description of its own and stays blocking.
+			(void)fcntl(pipe_fds[1], F_SETFL, O_NONBLOCK);
+			written = write(pipe_fds[1], text.data(), text.size());
+		}
+		const int error = errno;
+		close(pipe_fds[1]);
+		if (written == static_cast<ssize_t>(text.size()))
+			return pipe_fds[0];
+		close(pipe_fds[0]);
+		if (written == -1 && error != EAGAIN) {
+			report("here-document: %s", std::strerror(error));
+			return -1;
+		}
+	}
+
+	std::string_view dir;
+	if (!_state.lookup("TMPDIR", dir) || dir.empty())
+		dir = "/tmp";
+	constexpr std::string_view kName = "/lesh-here.XXXXXX";
+	tl::arena_blocks blocks{_pool};
+	char* const path = blocks.take(dir.size() + kName.size() + 1, 1);
+	std::memcpy(path, dir.data(), dir.size());
+	std::memcpy(path + dir.size(), kName.data(), kName.size());
+	path[dir.size() + kName.size()] = '\0';
+	const int file = mkstemp(path);
+	if (file == -1) {
+		report("here-document: %s: %s", path, std::strerror(errno));
+		return -1;
+	}
+	// Unlinked at once: the open descriptor is the file's only name, so no exit,
+	// signal or exec can leave it behind.
+	(void)unlink(path);
+	size_t done = 0;
+	while (done < text.size()) {
+		const ssize_t put = write(file, text.data() + done, text.size() - done);
+		if (put < 0 && errno == EINTR)
+			continue;
+		if (put <= 0) {
+			report("here-document: %s", std::strerror(put < 0 ? errno : ENOSPC));
+			close(file);
+			return -1;
+		}
+		done += static_cast<size_t>(put);
+	}
+	if (lseek(file, 0, SEEK_SET) == -1) {
+		report("here-document: %s", std::strerror(errno));
+		close(file);
+		return -1;
+	}
+	return file;
 }
 
 // Applies every redirection on a command, LEFT TO RIGHT. The order is
@@ -854,7 +902,9 @@ bool tree_walking_executor::apply_redirections(const tree& t, node_index command
 		if (kind == node_kind::here_doc)
 			ok = apply_here_doc(t, child, restore, walk);
 		else if (kind == node_kind::redirect)
-			ok = apply_redirection(t, child, restore, walk);
+			ok = syntax::redirect_operator(t, t[child]).kind == token_kind::tless
+			         ? apply_here_string(t, child, restore, walk)
+			         : apply_redirection(t, child, restore, walk);
 		if (!ok) {
 			discard_multios(walk);
 			return false;
@@ -874,7 +924,7 @@ tree_walking_executor::target_kind tree_walking_executor::kind_of(token_kind op,
 			return target_kind::output;
 		case token_kind::great_and:
 			return target == "-" ? target_kind::other : target_kind::output;
-		case token_kind::less:
+		case token_kind::less: case token_kind::tless:
 			return target_kind::input;
 		case token_kind::less_and:
 			return target == "-" ? target_kind::other : target_kind::input;
@@ -3543,18 +3593,27 @@ bool tree_walking_executor::redirections_fit_spawn(const tree& t, node_index com
 	uint64_t inputs = 0;
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		const node& r = t[t.child_of(self, i)];
-		// A here-document's body is written by a process or a pipe of its own.
-		if (r.kind == node_kind::here_doc)
-			return false;
-		if (r.kind != node_kind::redirect)
+		// A HERE-DOCUMENT'S BODY is written by the shell into a pipe or a file
+		// before anything runs (#352, input_holding), so it fits the lane as a
+		// here-string does - when expanding it here leaves nothing behind.
+		const bool here_doc = r.kind == node_kind::here_doc;
+		if (here_doc) {
+			const syntax::here_doc_body& body = t.here_doc_at(r.aux);
+			if (body.expand &&
+			    !expands_without_effects(t.here_doc_text(r.aux), _state.opts().error_on_unset))
+				return false;
+		} else if (r.kind != node_kind::redirect) {
 			continue;
+		}
 		if (multios) {
-			const token_kind op = syntax::redirect_operator(t, r).kind;
+			const token_kind op = here_doc ? token_kind::tless : syntax::redirect_operator(t, r).kind;
 			const token& word = t.token_at(r.last_token);
 			const target_kind kind = kind_of(op, t.text_of_token(word));
-			if (kind != target_kind::other && (word.flags & syntax::flag_brace) != 0)
+			if (!here_doc && kind != target_kind::other && (word.flags & syntax::flag_brace) != 0)
 				return false;
-			const int fd = r.aux == 0xFFFFFFFFu ? default_fd_for(op) : static_cast<int>(r.aux);
+			const int fd = here_doc ? static_cast<int>(t.here_doc_at(r.aux).fd)
+			               : r.aux == 0xFFFFFFFFu ? default_fd_for(op)
+			                                      : static_cast<int>(r.aux);
 			if (fd >= 64)
 				return false;
 			if (kind != target_kind::other) {
@@ -3566,6 +3625,8 @@ bool tree_walking_executor::redirections_fit_spawn(const tree& t, node_index com
 				(kind == target_kind::output ? inputs : outputs) &= ~bit;
 			}
 		}
+		if (here_doc)
+			continue;
 		// AN OPERAND WITH AN EFFECT. Expanding in the child kept its effects
 		// there: `cmd >${x=f}` assigned x in a process that went away, `>$(...)`
 		// set `$?` there, and `set -u` on an unset name failed the child, not the
@@ -3579,6 +3640,7 @@ bool tree_walking_executor::redirections_fit_spawn(const tree& t, node_index com
 		const token_kind op = syntax::redirect_operator(t, r).kind;
 		switch (op) {
 			case token_kind::less:
+			case token_kind::tless:
 			case token_kind::dgreat:
 			case token_kind::clobber:
 				break;
@@ -5977,8 +6039,8 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, tl::arena_ar
 		return false;
 
 	// Every word and assignment must expand to the same thing here and leave
-	// nothing behind. A here-document and an extended assignment are refused by
-	// kind; a redirection's operand by redirections_fit_spawn below.
+	// nothing behind. An extended assignment is refused by kind; a redirection's
+	// operand and a here-document's body by redirections_fit_spawn below.
 	const bool nounset = _state.opts().error_on_unset;
 	bool redirected = false;
 	for (uint32_t i = 0; i < self.children_count; ++i) {
@@ -5990,6 +6052,7 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, tl::arena_ar
 					return false;
 				break;
 			case node_kind::redirect:
+			case node_kind::here_doc:
 				redirected = true;
 				break;
 			default:

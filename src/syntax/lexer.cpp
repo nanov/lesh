@@ -952,6 +952,7 @@ token lexer::lex_operator() noexcept {
 		case '(': return emit(token_kind::lparen, at1);
 		case ')': return emit(token_kind::rparen, at1);
 		case '<':
+			if (c1 == '<' && c2 == '<') return emit(token_kind::tless, at3);
 			if (c1 == '<' && c2 == '-') return emit(token_kind::dless_dash, at3);
 			if (c1 == '<') return emit(token_kind::dless, at2);
 			if (c1 == '&') return emit(token_kind::less_and, at2);

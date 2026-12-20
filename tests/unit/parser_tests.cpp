@@ -1131,6 +1131,34 @@ TEST_F(ParserTest, ARedirectTargetIsAWordNodeWithItsOwnRole) {
 	EXPECT_EQ(t.text_of(target), "out");
 }
 
+// #352: `<<<` is a redirect like `<`, whose operand is a word and not a
+// delimiter - no body is collected from the next line.
+TEST_F(ParserTest, AHereStringIsARedirectWithAWordOperand) {
+	const tree t = parse_it("cat 3<<< \"$x y\"\necho next");
+	ASSERT_FALSE(t.has_errors());
+	ASSERT_EQ(t[t.root()].children_count, 2u) << "the next line is a command, not a body";
+	const node_index cmd = t.child_of(t[t.root()], 0);
+	ASSERT_EQ(t[cmd].children_count, 2u);
+	const node& redirect = t[t.child_of(t[cmd], 1)];
+	ASSERT_EQ(redirect.kind, node_kind::redirect);
+	EXPECT_EQ(redirect_operator(t, redirect).kind, token_kind::tless);
+	EXPECT_EQ(redirect.aux, 3u);
+	ASSERT_EQ(redirect.children_count, 1u);
+	const node& word = t[t.child_of(redirect, 0)];
+	EXPECT_EQ(static_cast<word_role>(word.aux), word_role::redirect_target);
+	EXPECT_EQ(t.text_of(word), "\"$x y\"");
+}
+
+TEST_F(ParserTest, AHereStringWithNoWordIsMissingItsOperand) {
+	const tree t = parse_it("cat <<<");
+	EXPECT_TRUE(t.has_errors());
+	const node_index cmd = t.child_of(t[t.root()], 0);
+	bool found = false;
+	for (uint32_t i = 0; i < t[cmd].children_count; ++i)
+		found = found || t[t.child_of(t[cmd], i)].error == parse_error::missing_operand;
+	EXPECT_TRUE(found);
+}
+
 TEST_F(ParserTest, ACommentIsRecordedBesideTheTreeAndNotAsAToken) {
 	const tree t = parse_it("echo hi # note");
 	ASSERT_EQ(t.comment_count(), 1u);

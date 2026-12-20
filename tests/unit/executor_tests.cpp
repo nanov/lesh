@@ -607,12 +607,18 @@ TEST_F(ExecutorTest, AForkThatFailsIsReportedAndFailsTheConstruct) {
 		return std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
 	};
 
-	// A body larger than the pipe buffer is fed by a forked writer. Without one
-	// the body never arrives, and `read` saw end of input - status 1, as if it
-	// had been handed an empty document - where the redirection has failed.
-	const std::string body(4096, 'a');
-	EXPECT_EQ(run_without_fork("read x <<END\n" + body + "\nEND\n"), 2);
-	EXPECT_NE(diagnostic().find("fork"), std::string::npos) << diagnostic();
+	// A body larger than the pipe buffer was fed by a forked writer, and
+	// without one the redirection failed. The shell writes every body itself
+	// now (#352) - into the pipe, or past 64 KiB into a file - so one arrives
+	// whole with no process to spare, and so does a here-string.
+	for (const size_t size : {size_t{4096}, size_t{100000}}) {
+		const std::string body(size, 'a');
+		const std::string length = std::to_string(size);
+		EXPECT_EQ(run_without_fork("read -r x <<END\n" + body + "\nEND\n[ ${#x} = " + length +
+		                           " ] && read -r y <<< \"$x\" && [ ${#y} = " + length + " ]"),
+		          0)
+			<< diagnostic();
+	}
 
 	// A subshell that cannot be created already failed at 1, but said nothing.
 	EXPECT_EQ(run_without_fork("( : )"), 1);
@@ -857,6 +863,72 @@ TEST_F(ExecutorTest, AHereDocumentGoesToTheFdItWasWrittenFor) {
 	EXPECT_EQ(run("/bin/cat 3<<END <&3 >/dev/null\nfoo\nEND\n"), 0);
 	EXPECT_EQ(run("{ /bin/cat <&4; /bin/cat <&3; } <<A 3<<B 4<<C >/dev/null\n"
 	              "zero\nA\nthree\nB\nfour\nC\n"), 0);
+}
+
+namespace {
+
+int lowest_free_fd() {
+	const int fd = ::open("/dev/null", O_RDONLY);
+	::close(fd);
+	return fd;
+}
+
+} // namespace
+
+// #352: the word is one field - not split, not globbed - with a newline added.
+TEST_F(ExecutorTest, AHereStringFeedsItsWordAndANewline) {
+	const int before = lowest_free_fd();
+	EXPECT_EQ(run("read a b <<< \"x  y z\"; s='p  *'; read -r v <<< $s; read -r e <<< ''"), 0);
+	std::string_view value;
+	ASSERT_TRUE(state.lookup("a", value));
+	EXPECT_EQ(value, "x");
+	ASSERT_TRUE(state.lookup("b", value));
+	EXPECT_EQ(value, "y z");
+	ASSERT_TRUE(state.lookup("v", value));
+	EXPECT_EQ(value, "p  *");
+	ASSERT_TRUE(state.lookup("e", value));
+	EXPECT_EQ(value, "");
+	EXPECT_EQ(run("{ read -r w <&5; } 5<<< five"), 0);
+	ASSERT_TRUE(state.lookup("w", value));
+	EXPECT_EQ(value, "five");
+	EXPECT_EQ(lowest_free_fd(), before) << "every fd the here-strings took is put back";
+	EXPECT_EQ(capture("/bin/cat <<< hi; /bin/cat 3<<< three <&3"), "hi\nthree\n");
+}
+
+// Every preset has it, sh included: POSIX gives `<<<` no meaning (it is `<<`
+// with no delimiter word), so no conforming script changes, and bash --posix,
+// ksh and lesh's own `[[` and arrays under sh take the same view. Without
+// multios the last input wins, as in bash.
+TEST_F(ExecutorTest, AHereStringUnderTheShPreset) {
+	state.install_emulation({emulation::sh, true});
+	EXPECT_EQ(run("read -r v </dev/null <<< 'a  b'"), 0);
+	std::string_view value;
+	ASSERT_TRUE(state.lookup("v", value));
+	EXPECT_EQ(value, "a  b");
+}
+
+// Past what one write into a pipe is sure to take, the text goes into an
+// unlinked file in $TMPDIR instead - for a here-string and a here-document
+// alike, and with no writer process for either. A TMPDIR that cannot hold it
+// fails the redirection; a short text never needs it.
+TEST_F(ExecutorTest, ATextLargerThanAPipeGoesThroughAFile) {
+	const int before = lowest_free_fd();
+	const std::string tmp = scratch.file("tmp");
+	ASSERT_EQ(::mkdir(tmp.c_str(), 0700), 0);
+	EXPECT_EQ(run("TMPDIR=" + tmp + "; big=$(printf '%0200000d' 0)\n"
+	              "read -r v <<< \"$big\"; n=${#v}\n"
+	              "read -r h <<EOF\n$big\nEOF\nm=${#h}"),
+	          0);
+	std::string_view value;
+	ASSERT_TRUE(state.lookup("n", value));
+	EXPECT_EQ(value, "200000");
+	ASSERT_TRUE(state.lookup("m", value));
+	EXPECT_EQ(value, "200000");
+	EXPECT_EQ(lowest_free_fd(), before);
+	EXPECT_EQ(capture("ls -A " + tmp), "") << "the file was unlinked at once";
+	EXPECT_EQ(run("TMPDIR=/_lesh_no_such_dir_352; read -r v 2>/dev/null <<< \"$big\""), 2);
+	EXPECT_EQ(run("read -r v <<< short"), 0);
+	EXPECT_EQ(lowest_free_fd(), before);
 }
 
 TEST_F(ExecutorTest, DuplicatingADescriptorChecksItsAccessMode) {

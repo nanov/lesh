@@ -87,6 +87,11 @@ TEST(Lexer, RecognisesMultiCharacterOperatorsGreedily) {
 	          (std::vector{token_kind::word, token_kind::dgreat, token_kind::word}));
 	EXPECT_EQ(kinds_of("a <<- b"),
 	          (std::vector{token_kind::word, token_kind::dless_dash, token_kind::word}));
+	EXPECT_EQ(kinds_of("a <<< b"),
+	          (std::vector{token_kind::word, token_kind::tless, token_kind::word}));
+	// No blank is needed on either side of it.
+	EXPECT_EQ(kinds_of("a<<<b"),
+	          (std::vector{token_kind::word, token_kind::tless, token_kind::word}));
 	EXPECT_EQ(kinds_of("a ;; b"),
 	          (std::vector{token_kind::word, token_kind::dsemi, token_kind::word}));
 }
@@ -275,6 +280,7 @@ TEST(Lexer, AnOperatorMayBeSplitByLineContinuations) {
 		{">\\\n>", token_kind::dgreat},
 		{"<\\\n<", token_kind::dless},
 		{"<\\\n<\\\n-", token_kind::dless_dash},
+		{"<\\\n<\\\n<", token_kind::tless},
 		{">\\\n|", token_kind::clobber},
 		{">\\\n&", token_kind::great_and},
 		{"<\\\n&", token_kind::less_and},

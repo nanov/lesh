@@ -140,7 +140,8 @@ if (text == "[[") return reserved::kw_dlbracket;
 constexpr bool is_redirect_operator(token_kind k) noexcept {
 	switch (k) {
 		case token_kind::less: case token_kind::great: case token_kind::dless:
-		case token_kind::dgreat: case token_kind::dless_dash: case token_kind::less_and:
+		case token_kind::dgreat: case token_kind::dless_dash: case token_kind::tless:
+		case token_kind::less_and:
 		case token_kind::great_and: case token_kind::less_great: case token_kind::clobber:
 			return true;
 		default:

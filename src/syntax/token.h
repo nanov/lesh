@@ -44,6 +44,7 @@ enum class token_kind : uint16_t {
 	dless,        // <<
 	dgreat,       // >>
 	dless_dash,   // <<-
+	tless,        // <<< - a here-string (#352): zsh, bash and ksh
 	less_and,     // <&
 	great_and,    // >&
 	less_great,   // <>
