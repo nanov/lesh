@@ -36,6 +36,7 @@ x .d88"               z`    ^%    .uef^"
 #include <unistd.h>
 
 #include "leshnici/leshnici.h"
+#include "leshper/banner.h"
 #include "lua/locations.h"
 #include "runtime/executor.h"
 #include "runtime/invocation.h"
@@ -389,6 +390,15 @@ int start_shell(int argc, char** argv, const char* own_path) {
 		std::printf("lesh (%s)\n", LESH_BUILD_TYPE);
 		return 0;
 	}
+	// `--banner`, on the same terms: first or not at all, and before the
+	// `setenv("TERM")` below, so the depth is the user's terminal's.
+	if (argc > 1 && std::string_view{argv[1]} == "--banner")
+		return lesh::leshper::write_banner(
+			       STDOUT_FILENO, lesh::leshper::terminal_capabilities::from_env(
+				                      std::getenv("TERM"), std::getenv("COLORTERM"),
+				                      std::getenv("NO_COLOR")))
+			? 0
+			: 1;
 	// Command-line parsing lives in runtime/invocation.h, not here: main() cannot
 	// be unit-tested, and getting this wrong silently gated 3,600 conformance
 	// assertions (issue #33).
