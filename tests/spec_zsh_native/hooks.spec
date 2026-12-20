@@ -56,7 +56,7 @@ fpath=($(command zsh -fc 'print -r -- $fpath')); autoload -Uz add-zsh-hook
 foo() { echo foo; }; add-zsh-hook chpwd foo; cd /; add-zsh-hook -d chpwd foo
 echo ${+chpwd_functions}; cd /; echo end
 
---- a second add-zsh-hook with an option in one shell [xfail: zsh resets OPTIND on function entry without posixbuiltins and restores it on return; lesh does not, so the second call's getopts starts past its -d]
+--- a second add-zsh-hook with an option in one shell
 fpath=($(command zsh -fc 'print -r -- $fpath')); autoload -Uz add-zsh-hook
 add-zsh-hook chpwd a; add-zsh-hook chpwd b; add-zsh-hook -d chpwd a; add-zsh-hook -d chpwd b
 echo ${+chpwd_functions}

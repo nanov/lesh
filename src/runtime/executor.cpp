@@ -3290,6 +3290,11 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 	// A call is a SCOPE for `local` (#285): whatever the body hid is put back
 	// when it returns, by however the body ended.
 	_state.enter_function_scope();
+	// zsh's getopts frame, by the caller's posixbuiltins; put back after the
+	// call's locals, so a `local OPTIND` is gone before the caller's returns.
+	shell_state::optind_frame optind;
+	if (!_state.opts().on(zsh_opt::opt::posixbuiltins))
+		_state.enter_optind_frame(optind);
 	// STICKY EMULATION (#286): a function defined under `emulate X -c` runs
 	// under X, unless the caller already is in that same sticky emulation, and
 	// every option comes back when it returns. Inside the scope, so the
@@ -3311,6 +3316,7 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 	_state.leave_function_scope(sticky);
 	if (sticky) [[unlikely]]
 		_state.set_current_sticky(caller_sticky);
+	_state.leave_optind_frame(optind);
 	_loop_depth = caller_loops;
 	--_function_depth;
 

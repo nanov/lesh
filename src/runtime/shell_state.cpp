@@ -1367,6 +1367,29 @@ bool shell_state::set_optind(size_t index, size_t offset) {
 	return true;
 }
 
+void shell_state::enter_optind_frame(optind_frame& frame) {
+	std::string_view value;
+	if (!lookup("OPTIND", value))
+		return;
+	frame.saved = true;
+	frame.offset = _getopts_offset;
+	frame.value = value;
+	if (value == "1" && _getopts_offset == 0)
+		return;
+	(void)set("OPTIND", std::string_view{"1"});
+}
+
+void shell_state::leave_optind_frame(optind_frame& frame) {
+	if (!frame.saved)
+		return;
+	std::string_view value;
+	const std::string_view caller = frame.value.view();
+	if (lookup("OPTIND", value) && value == caller && _getopts_offset == frame.offset)
+		return;
+	(void)set("OPTIND", caller);
+	_getopts_offset = frame.offset;
+}
+
 bool shell_state::is_exported(std::string_view name) const {
 	const auto it = _vars.find(name);
 	return it != nullptr && it->exported;

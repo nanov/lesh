@@ -878,6 +878,20 @@ public:
 	// rather than ignore - and dash does fail, so the offset is left alone too.
 	[[nodiscard]] bool set_optind(size_t index, size_t offset);
 
+	// zsh's getopts frame: a function call starts its own parse, OPTIND 1 and
+	// no offset, and the caller's comes back on return - unless posixbuiltins
+	// is set, as it is in the sh, ksh and bash presets, where OPTIND is one
+	// global as POSIX has it. An OPTIND unset at the call is left alone, as zsh
+	// leaves it. A call that finds 1 and no offset and leaves them so writes
+	// nothing, which is every call of a script that never runs getopts.
+	struct optind_frame {
+		tl::small_string value;
+		size_t offset = 0;
+		bool saved = false;
+	};
+	void enter_optind_frame(optind_frame& frame);
+	void leave_optind_frame(optind_frame& frame);
+
 	// --- options --------------------------------------------------------------
 
 	// Held here rather than as globals so a subshell can copy them.
