@@ -179,14 +179,15 @@ TEST_F(BuiltinRegistryTest, TheSilentBuiltinsAreExactlyTheOnesThatNeverWriteStan
 			silent.push_back(descriptor.name);
 	std::sort(silent.begin(), silent.end());
 	const std::vector<std::string_view> expected{":",     "[",      "break", "continue",
-	                                             "false", "return", "shift", "test",
-	                                             "true"};
+	                                             "false", "let",    "return", "shift",
+	                                             "test",  "true"};
 	EXPECT_EQ(silent, expected);
 
 	// And the promise itself, for each: nothing on stdout, even when it fails.
 	for (const char* line : {":", "true", "false", "test 1 -eq x 2>/dev/null",
 	                         "[ 1 2>/dev/null", "[ 1 = 2 ]", "command shift 99 2>/dev/null",
-	                         "command break", "command continue", "f() { return 3; }; f"})
+	                         "command break", "command continue", "f() { return 3; }; f",
+	                         "let x=1 2>/dev/null", "let '(' 2>/dev/null"})
 		EXPECT_EQ(capture(line), "") << line;
 }
 
@@ -200,7 +201,7 @@ TEST_F(BuiltinRegistryTest, DeclarationsAreSilentExactlyWhenEveryOperandAssigns)
 		if (descriptor.output == builtin_output::declares)
 			declares.push_back(descriptor.name);
 	std::sort(declares.begin(), declares.end());
-	EXPECT_EQ(declares, (std::vector<std::string_view>{"declare", "integer", "local", "typeset"}));
+	EXPECT_EQ(declares, (std::vector<std::string_view>{"declare", "float", "integer", "local", "typeset"}));
 
 	char a[] = "local", b[] = "x=1", c[] = "y=", d[] = "z", e[] = "-p", f[] = "+x=1";
 	char* assigns[] = {a, b, c, nullptr};

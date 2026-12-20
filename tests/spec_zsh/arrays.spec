@@ -207,15 +207,13 @@ set -u; f=(a); echo "<$f[5]>"
 echo not reached
 === expect [status: 2] [stderr]
 
---- an empty subscript is an error [divergence: zsh exits 1 for a bad math expression; lesh's arithmetic errors are 2 everywhere]
+--- an empty subscript is an error
 f=(a); echo $f[]
 echo not reached
-=== expect [status: 2] [stderr]
 
---- a malformed subscript is an error [divergence: zsh exits 1; 2 as above]
+--- a malformed subscript is an error
 f=(a); echo $f[1x]
 echo not reached
-=== expect [status: 2] [stderr]
 
 --- a whole-array pattern operator applies to each element
 f=(abc abd); echo ${f#a} "${f#a}" "${f[@]#a}" ${f%d} ${f/b/X} "${f//b/X}"

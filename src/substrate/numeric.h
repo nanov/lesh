@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <iterator>
 #include <string_view>
 
@@ -336,11 +337,12 @@ static_assert(numeric_policies_are_ordered(),
 }
 
 // This character's value in `base`, or -1 when it is not a digit of that base.
+// Letters run to `z` for zsh's `36#z`; a base of 16 or less sees only `a`-`f`.
 [[nodiscard]] constexpr int digit_value(char c, uint64_t base) noexcept {
 	int digit = -1;
 	if (c >= '0' && c <= '9') digit = c - '0';
-	else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
-	else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+	else if (c >= 'a' && c <= 'z') digit = c - 'a' + 10;
+	else if (c >= 'A' && c <= 'Z') digit = c - 'A' + 10;
 	return digit >= 0 && static_cast<uint64_t>(digit) < base ? digit : -1;
 }
 
@@ -365,6 +367,95 @@ struct digit_run {
 			run.overflowed = true;
 	}
 	return run;
+}
+
+// zsh's form: an `_` anywhere after the first digit is skipped, so
+// `1_000` is a thousand and `0x_ff_` is 255 (`_` straight after the `0x` too,
+// since the prefix's `0` counts as the first digit: `leading_digit`).
+// `consumed` counts the underscores.
+[[nodiscard]] constexpr digit_run scan_digits_underscored(std::string_view text, uint64_t base,
+                                                          uint64_t limit,
+                                                          bool leading_digit = false) noexcept {
+	digit_run run;
+	bool any = leading_digit;
+	bool digits = false;
+	for (; run.consumed < text.size(); ++run.consumed) {
+		const char c = text[run.consumed];
+		if (c == '_' && any)
+			continue;
+		const int digit = digit_value(c, base);
+		if (digit < 0)
+			break;
+		any = digits = true;
+		if (!accumulate_digit(run.value, static_cast<uint64_t>(digit), base, limit))
+			run.overflowed = true;
+	}
+	if (!digits && !leading_digit)
+		run.consumed = 0;
+	return run;
+}
+
+// A DECIMAL FLOATING-POINT CONSTANT as zsh's arithmetic reads one:
+// digits, an optional `.` and digits, an optional exponent - `e` or `E`, a sign,
+// digits - with `_` skipped among the digits when `underscores` says so. The
+// extent is what C's strtod would take, so `1e` is the constant 1 with `e`
+// left over. `consumed` is 0 when there is no digit at all (a lone `.`). The
+// value comes from strtod over the digits copied without their underscores; the
+// shell never calls setlocale, so the point is `.`. Past 120 digits the rest
+// are dropped from the copy, which only a constant nobody writes reaches.
+struct float_run {
+	size_t consumed = 0;
+	double value = 0;
+};
+
+[[nodiscard]] inline float_run scan_float(std::string_view text, bool underscores) noexcept {
+	float_run out;
+	char digits[128];
+	size_t n = 0;
+	size_t at = 0;
+	bool any = false;
+	const auto put = [&](char c) {
+		if (n + 2 < sizeof digits)
+			digits[n++] = c;
+	};
+	const auto run_of_digits = [&] {
+		while (at < text.size()) {
+			const char c = text[at];
+			if (c >= '0' && c <= '9') {
+				put(c);
+				any = true;
+			} else if (!(c == '_' && underscores && any)) {
+				break;
+			}
+			++at;
+		}
+	};
+	run_of_digits();
+	const bool whole = any;
+	if (at < text.size() && text[at] == '.') {
+		put('.');
+		++at;
+		run_of_digits();
+	}
+	if (!any && !whole)
+		return out;
+	if (at < text.size() && (text[at] == 'e' || text[at] == 'E')) {
+		size_t e = at + 1;
+		const bool negative = e < text.size() && text[e] == '-';
+		if (e < text.size() && (text[e] == '+' || text[e] == '-'))
+			++e;
+		if (e < text.size() && text[e] >= '0' && text[e] <= '9') {
+			put('e');
+			if (negative)
+				put('-');
+			at = e;
+			run_of_digits();
+		}
+	}
+	digits[n] = '\0';
+	out.consumed = at;
+	out.value = std::strtod(digits, nullptr);
+	return out;
 }
 
 [[nodiscard]] constexpr bool is_blank(char c, numeric_blanks blanks) noexcept {

@@ -159,10 +159,30 @@ public:
 		bool ignored = false;
 		return read_number(name, ignored);
 	}
-	[[nodiscard]] int64_t read_number(std::string_view name, bool& is_set) const override;
+	[[nodiscard]] int64_t read_number(std::string_view name, bool& is_set) const override {
+		std::string_view ignored;
+		return read_value(name, is_set, ignored).as_integer();
+	}
+	[[nodiscard]] arith_value read_value(std::string_view name, bool& is_set,
+	                                     std::string_view& expression) const override;
+	[[nodiscard]] bool set_value(std::string_view name, arith_value& value) override;
+	[[nodiscard]] int64_t read_integer(std::string_view name, bool& is_set,
+	                                   bool& plain) const override;
+	[[nodiscard]] integer_write write_integer(std::string_view name, int64_t value,
+	                                          arith_undo& undo) override;
+	void restore_integer(const arith_undo& undo) override;
+	[[nodiscard]] bool read_text(std::string_view name, std::string_view& text) const override {
+		return lookup(name, text);
+	}
+	[[nodiscard]] arith_value read_element(std::string_view name, int64_t index, bool& is_set,
+	                                       std::string_view& expression) const override;
+	[[nodiscard]] element_write set_element_value(std::string_view name, int64_t index,
+	                                              arith_value& value) override;
 	[[nodiscard]] uint8_t arithmetic_mode() const noexcept override {
-		return (_options.on(zsh_opt::opt::octalzeroes) ? arith_octal_zeroes : 0) |
-		       (_options.on(zsh_opt::opt::cprecedences) ? arith_c_precedences : 0);
+		return static_cast<uint8_t>(
+			(_options.on(zsh_opt::opt::octalzeroes) ? arith_octal_zeroes : 0) |
+			(_options.on(zsh_opt::opt::cprecedences) ? arith_c_precedences : 0) |
+			(_options.on(zsh_opt::opt::zsharithmetic) ? arith_zsh | _recorded_mode : 0));
 	}
 	bool set(std::string_view name, int64_t value) override;
 	[[nodiscard]] bool defined(std::string_view name) const override {
@@ -427,6 +447,13 @@ public:
 	// Array takes only -U. False when the name is readonly.
 	[[nodiscard]] bool change_attributes(std::string_view name, uint8_t on, uint8_t off,
 	                                     uint32_t width);
+	// FLOATING POINT: `typeset -E` and `-F` are attr_integer - "every
+	// assignment is evaluated arithmetically" - with a float form kept beside
+	// it: `kind` 'e' or 'f', 0 for an integer, and the precision, 0 for zsh's
+	// ten. Set before change_attributes, which derives the value in that form.
+	void set_numeric_format(std::string_view name, char kind, uint8_t precision);
+	// The form, 0 for an integer or a variable that is not numeric.
+	[[nodiscard]] char numeric_kind(std::string_view name) const noexcept;
 	// The value as ASSIGNED, before the attributes made it what readers see:
 	// what `typeset -p` prints. The plain value when there are none.
 	[[nodiscard]] bool assigned_text(std::string_view name, std::string_view& out) const;
@@ -1083,7 +1110,7 @@ public:
 	// `setopt` lists it, and nothing reads it. `set -o` does not show them. One
 	// bit per row of zsh_opt::kTable (runtime/zsh_options.h), set when the
 	// option is NOT at zsh's default, so a new shell is all zeros.
-	static constexpr size_t kRecordedOptionWords = 3;
+	static constexpr size_t kRecordedOptionWords = 4;
 	[[nodiscard]] bool recorded_option_flipped(size_t row) const noexcept {
 		return (_recorded_options[row / 64] >> (row % 64) & 1U) != 0;
 	}
@@ -1094,6 +1121,16 @@ public:
 			_recorded_options[row / 64] |= bit;
 		else
 			_recorded_options[row / 64] &= ~bit;
+		refresh_recorded_mode();
+	}
+	// forcefloat and cbases as arithmetic reads them: recorded options
+	// whose bits arithmetic_variables::recorded_mode() hands the expander.
+	void refresh_recorded_mode() noexcept {
+		static constexpr auto kForceFloat = static_cast<size_t>(zsh_opt::row("forcefloat"));
+		static constexpr auto kCBases = static_cast<size_t>(zsh_opt::row("cbases"));
+		_recorded_mode = static_cast<uint8_t>(
+			(recorded_option_flipped(kForceFloat) ? arith_force_float : 0) |
+			(recorded_option_flipped(kCBases) ? arith_c_bases : 0));
 	}
 
 	// --- emulation (#286) -------------------------------------------------------
@@ -1824,14 +1861,24 @@ private:
 	struct attribute_extra {
 		lesh::tl::small_string raw;
 		uint32_t width = 0;
+		// A numeric variable's form: 0 an integer, 'e' `typeset -E`, 'f'
+		// `typeset -F`, with its precision, 0 for zsh's ten.
+		char numeric_kind = 0;
+		uint8_t precision = 0;
 	};
 	lesh::tl::name_table<attribute_extra> _attribute_extras;
 	// The value readers see, from the text as assigned. False with the
 	// refusal worded when an integer's expression does not evaluate.
 	// An integer's text is evaluated only when `evaluate_integer` says so; its
 	// attribute still decides how -Z pads.
+	// A value's text as arithmetic reads it; see read_value.
+	[[nodiscard]] arith_value number_of(std::string_view text, std::string_view& expression) const;
+	// set_value's writes that are not a plain scalar's.
+	[[nodiscard]] bool set_value_slowly(std::string_view name, arith_value& value,
+	                                    std::string_view shown);
 	[[nodiscard]] bool derive_value(uint8_t attrs, uint32_t width, std::string_view raw,
-	                                lesh::tl::small_string& out, bool evaluate_integer);
+	                                lesh::tl::small_string& out, bool evaluate_integer,
+	                                char numeric_kind = 0, uint8_t precision = 0);
 	// The write a variable with value attributes takes instead of the plain one.
 	[[nodiscard]] bool set_with_attributes(variable& v, std::string_view name,
 	                                       std::string_view value);

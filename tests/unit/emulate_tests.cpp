@@ -66,7 +66,7 @@ TEST(EmulationTable, TheLeshColumnsAreDerived) {
 	// bash reads a sole `}` as a word, so its column turns the other half on (#347).
 	EXPECT_TRUE(zsh_opt::kTable[row_of("ignoreclosebraces")].on_in(emulation::bash));
 	EXPECT_FALSE(zsh_opt::kTable[row_of("ignoreclosebraces")].on_in(emulation::lesh));
-	EXPECT_EQ(zsh_opt::kRowCount, zsh_opt::kTable.size() + 7);
+	EXPECT_EQ(zsh_opt::kRowCount, zsh_opt::kTable.size() + 8);
 	EXPECT_GE(zsh_opt::row("errorabort"), static_cast<int>(zsh_opt::kTable.size()));
 }
 

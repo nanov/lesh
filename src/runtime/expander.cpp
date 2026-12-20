@@ -1892,9 +1892,16 @@ bool expander::filter_elements(const selection& sel, std::string_view argument,
 //
 // The message matches dash's `x: parameter not set` because dash is the reference
 // for the POSIX floor, minus its line number, which lesh does not track.
-bool expander::report_unset(std::string_view name) noexcept {
+bool expander::report_unset(std::string_view name, bool arithmetic) noexcept {
 	if (!_unset_is_error)
 		return false;
+	// A name arithmetic read: zsh's prefix and status 1.
+	if (arithmetic && _options.on(zsh_opt::opt::zshdiagnostics)) {
+		report_zsh({}, "%.*s: parameter not set", static_cast<int>(name.size()), name.data());
+		_zsh_error = true;
+		_fatal_error = true;
+		return true;
+	}
 	report("%.*s: parameter not set",
 	       static_cast<int>(name.size()), name.data());
 	_fatal_error = true;
@@ -2030,9 +2037,16 @@ void expander::report_csh_no_match() noexcept {
 // `dash: 1: arithmetic expression: division by zero: "1/0"`. The expression is
 // quoted back because the evaluator's `why` alone cannot say which of several
 // `$(( ))` on a line is the one that failed.
-void expander::report_arithmetic(const char* why, std::string_view expression) noexcept {
+void expander::report_arithmetic(const arithmetic_result& r, std::string_view expression) noexcept {
+	// zsh's words, and zsh's status: 1, the command abandoned.
+	if (_options.on(zsh_opt::opt::zshdiagnostics)) {
+		report_zsh({}, "%s", r.zsh_error != nullptr ? r.zsh_error : "bad math expression");
+		_zsh_error = true;
+		_fatal_error = true;
+		return;
+	}
 	report("arithmetic expression: %s: \"%.*s\"",
-	       why != nullptr ? why : "invalid expression",
+	       r.error != nullptr ? r.error : "invalid expression",
 	       static_cast<int>(expression.size()), expression.data());
 	_fatal_error = true;
 }
@@ -2082,8 +2096,9 @@ bool has_arithmetic_expansions(std::string_view text) noexcept {
 
 } // namespace
 
-expansion_status expander::evaluate_arithmetic(std::string_view text, int64_t& value,
-                                               bool blank_is_zero) noexcept {
+expansion_status expander::evaluate_arithmetic(std::string_view text, arithmetic_result& out,
+                                               bool blank_is_zero, uint8_t extra_mode,
+                                               arithmetic_format* format) noexcept {
 	// The text is expanded first: `$((x + $y))` is legal, and the evaluator sees
 	// only arithmetic. Double-quoted rules, because the evaluator wants the bytes
 	// the user wrote rather than a shell-quoted version of them.
@@ -2101,7 +2116,7 @@ expansion_status expander::evaluate_arithmetic(std::string_view text, int64_t& v
 
 	// A substring operand that EXPANDED to nothing is zero in zsh and bash alike:
 	// `${x:1:$unset}` is empty. `$(( ))` is not an operand, and keeps its refusal.
-	if (blank_is_zero && plain_integer(resolved, value))
+	if (blank_is_zero && plain_integer(resolved, out.value))
 		return expansion_status::ok;
 
 	if (_vars == nullptr) {
@@ -2113,8 +2128,10 @@ expansion_status expander::evaluate_arithmetic(std::string_view text, int64_t& v
 	// The mode from the snapshot, not through a virtual call per evaluation.
 	const auto mode = static_cast<uint8_t>(
 		(_options.on(zsh_opt::opt::octalzeroes) ? arith_octal_zeroes : 0) |
-		(_options.on(zsh_opt::opt::cprecedences) ? arith_c_precedences : 0));
-	const arithmetic_result r = evaluate(resolved, *_vars, mode);
+		(_options.on(zsh_opt::opt::cprecedences) ? arith_c_precedences : 0) |
+		(_options.on(zsh_opt::opt::zsharithmetic) ? arith_zsh | extra_mode | _vars->recorded_mode() : 0));
+	evaluate_into(resolved, *_vars, mode, out, format);
+	const arithmetic_result& r = out;
 	if (!r.ok) {
 		// A refused assignment - `readonly x; echo $((x=1))` - is a variable
 		// assignment error rather than a malformed expression, and POSIX makes it
@@ -2133,19 +2150,26 @@ expansion_status expander::evaluate_arithmetic(std::string_view text, int64_t& v
 		// unsupported_construct now means only what it says - a construct lesh has
 		// not built - and the one such case here is the branch above, where there is
 		// no mutable state to evaluate against.
-		report_arithmetic(r.error, resolved);
+		report_arithmetic(r, resolved);
 		return expansion_status::expansion_error;
 	}
 	// POSIX applies `set -u` inside arithmetic too, so `$((x))` on an unset x is an
 	// error rather than zero. dash does NOT do this and fails option-p.tst's
 	// 'nounset on: unset variable $((foo))'; divergence in lesh's favour, recorded
 	// rather than copied.
-	if (!r.unset_name.empty() && report_unset(r.unset_name))
+	if (!r.unset_name.empty() && report_unset(r.unset_name, true))
 		return expansion_status::parameter_unset;
-	value = r.value;
 	return expansion_status::ok;
 }
 
+expansion_status expander::evaluate_arithmetic(std::string_view text, int64_t& value,
+                                               bool blank_is_zero, uint8_t extra_mode) noexcept {
+	arithmetic_result r;
+	const expansion_status s = evaluate_arithmetic(text, r, blank_is_zero, extra_mode);
+	if (s == expansion_status::ok)
+		value = r.value;
+	return s;
+}
 
 expansion_status expander::evaluate_substring(std::string_view offset,
                                               std::string_view length, bool has_length,
@@ -5001,6 +5025,25 @@ std::string_view expander::pin_value(std::string_view value,
 	return {block, value.size()};
 }
 
+namespace {
+// A formatted answer's text, until the next one.
+thread_local char t_shown[kArithmeticTextMax];
+} // namespace
+
+expansion_status expander::evaluate_arithmetic_segment(std::string_view inner, int64_t& value,
+                                                       std::string_view& shown) noexcept {
+	arithmetic_result r;
+	arithmetic_format format;
+	const expansion_status evaluated =
+		evaluate_arithmetic(inner, r, false, arith_blank_zero, &format);
+	if (evaluated != expansion_status::ok)
+		return evaluated;
+	value = r.value;
+	if (r.formatted) [[unlikely]]
+		shown = {t_shown, format_arithmetic(r.value, format, t_shown, sizeof t_shown)};
+	return expansion_status::ok;
+}
+
 expansion_status expander::expand_text(std::string_view text, expand_context ctx,
                                        tl::arena_array<std::string_view>& out) noexcept {
 	// BOUNDED. Every nesting level in the input is a frame on this stack: a
@@ -5797,23 +5840,25 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					inner = inner.substr(3, inner.size() - 5);
 
 				int64_t value = 0;
-				const expansion_status evaluated = evaluate_arithmetic(inner, value);
+				std::string_view shown;
+				const expansion_status evaluated = evaluate_arithmetic_segment(inner, value, shown);
 				if (evaluated != expansion_status::ok) {
 					status = evaluated;
 					break;
 				}
 				char digits[24];
-				const char* const end = std::to_chars(digits, digits + sizeof digits, value).ptr;
+				if (shown.data() == nullptr) [[likely]]
+					shown = {digits, static_cast<size_t>(
+										 std::to_chars(digits, digits + sizeof digits, value).ptr - digits)};
 				// Split like any other expansion result. Digits look unsplittable
 				// until IFS holds one: fsplit-p.tst's 'field splitting applies to
 				// results of expansions' sets `IFS=' 0'` and requires `$((708))` to
 				// become two fields. Under shwordsplit only: zsh leaves `$((101))`
 				// whole with IFS=0 (#336).
-				const std::string_view text{digits, static_cast<size_t>(end - digits)};
 				if (ctx.split && _options.on(zsh_opt::opt::shwordsplit))
-					append_split(text, out);
+					append_split(shown, out);
 				else
-					append_value(text, ctx);
+					append_value(shown, ctx);
 			} break;
 
 			default:

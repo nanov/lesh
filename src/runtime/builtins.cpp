@@ -2658,6 +2658,49 @@ builtin_result builtin_getopts(shell_state& state, char** argv) {
 	return {refused ? 2 : status};
 }
 
+// `let arg...`: each argument an arithmetic expression, as `(( ))`
+// reads its one. Status 0 when the last is non-zero, 1 when it is zero or an
+// argument failed - zsh's and bash's both - and the shell carries on.
+builtin_result builtin_let(shell_state& state, char** argv) {
+	const bool zsh_words = state.opts().on(zsh_opt::opt::zshdiagnostics);
+	if (argv[1] == nullptr) {
+		if (zsh_words)
+			report_zsh("let", "not enough arguments");
+		else
+			report("let: expression expected");
+		return {1};
+	}
+	arithmetic_result r;
+	arithmetic_format format{};
+	for (size_t i = 1; argv[i] != nullptr; ++i) {
+		const std::string_view expression{argv[i]};
+		r = {};
+		evaluate_into(expression, state,
+		              static_cast<uint8_t>(state.arithmetic_mode() | arith_blank_zero), r, &format);
+		if (!r.ok) {
+			if (!r.assignment_refused) {
+				if (zsh_words)
+					report_zsh({}, "%s", r.zsh_error != nullptr ? r.zsh_error : "bad math expression");
+				else
+					report("let: arithmetic expression: %s: \"%s\"",
+					       r.error != nullptr ? r.error : "invalid expression", argv[i]);
+			}
+			return {1};
+		}
+		if (!r.unset_name.empty() && state.opts().error_on_unset) {
+			if (zsh_words)
+				report_zsh({}, "%.*s: parameter not set", static_cast<int>(r.unset_name.size()),
+				           r.unset_name.data());
+			else
+				report("%.*s: parameter not set", static_cast<int>(r.unset_name.size()),
+				       r.unset_name.data());
+			return {1};
+		}
+	}
+	const bool truth = r.formatted ? format.truth(r.value) : r.value != 0;
+	return {truth ? 0 : 1};
+}
+
 builtin_result builtin_times(shell_state&, char**) {
 	// The shell's own user and system time, then its waited-for children's, in
 	// POSIX's `%dm%fs` shape with bash's three decimals (#273: this printed
@@ -3644,6 +3687,7 @@ constexpr entry kBuiltins[] = {
 	{"print", builtin_print}, {"printf", builtin_printf},
 	{"typeset", builtin_typeset}, {"declare", builtin_typeset},
 	{"local", builtin_typeset}, {"integer", builtin_typeset},
+	{"float", builtin_typeset}, {"let", builtin_let},
 	{"setopt", builtin_setopt}, {"unsetopt", builtin_unsetopt},
 	{"whence", builtin_whence}, {"which", builtin_whence},
 };

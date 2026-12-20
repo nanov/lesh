@@ -1,13 +1,33 @@
 #include "runtime/arithmetic.h"
 #include "substrate/unwind_canary.h"
 
+#include "leshtl/small_string.h"
 #include "substrate/char_utils.h"
+#include "substrate/grapheme.h"
 #include "substrate/numeric.h"
 
+#include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <iterator>
+#include <limits>
+#include <algorithm>
+#include <array>
 
 
 namespace lesh::runtime {
+
+int64_t arith_value::as_integer() const noexcept {
+	if (!is_float)
+		return i;
+	if (d != d)
+		return 0;
+	if (d >= 9223372036854775807.0)
+		return INT64_MAX;
+	if (d <= -9223372036854775808.0)
+		return INT64_MIN;
+	return static_cast<int64_t>(d);
+}
 
 namespace {
 
@@ -81,7 +101,7 @@ namespace {
 [[nodiscard]] inline int64_t wrap_neg(int64_t a) noexcept { return wrap_sub(0, a); }
 
 // `**` by squaring, wrapping as `*` does: bash and zsh both answer 2**63 with
-// INT64_MIN. A negative exponent is the caller's error to raise.
+// INT64_MIN. A negative exponent is the caller's to decide.
 [[nodiscard]] inline int64_t wrap_pow(int64_t base, int64_t exponent) noexcept {
 	int64_t result = 1;
 	for (; exponent > 0; exponent >>= 1) {
@@ -105,86 +125,92 @@ namespace {
 }
 
 // The binary operators below the ternary. `**` is right associative; every
-// other one is left associative.
+// other one is left associative. `^^` is zsh's logical exclusive or.
 enum class binary_op : uint8_t {
-	none, logical_or, logical_and, bit_or, bit_xor, bit_and, eq, ne,
+	none, logical_or, logical_xor, logical_and, bit_or, bit_xor, bit_and, eq, ne,
 	lt, le, gt, ge, shl, shr, add, sub, mul, div, mod, pow, count_,
 };
 
 // THE TWO PRECEDENCE TABLES (#340), higher binding tighter, indexed by
 // binary_op. C's, which POSIX requires and cprecedences selects, puts `**`
-// just below the unary operators. zsh's own (its math.c z_prec, and the
-// manual's "Arithmetic Evaluation") binds the shifts, then `&`, `^` and `|`,
-// tighter than `**`, and `**` tighter than `*`: `1 << 2 + 1` is 5 and
-// `1 & 2 == 2` is 0. The unary operators bind tighter than either table.
+// just below the unary operators and zsh's `^^` between `||` and `&&`. zsh's
+// own (its math.c z_prec, and the manual's "Arithmetic Evaluation") binds the
+// shifts, then `&`, `^` and `|`, tighter than `**`, `**` tighter than `*`, and
+// `^^` with `||`: `1 << 2 + 1` is 5 and `1 & 2 == 2` is 0. The unary
+// operators bind tighter than either table.
 inline constexpr uint8_t kCPrecedence[] = {
-	0, 1, 2, 3, 4, 5, 6, 6, 7, 7, 7, 7, 8, 8, 9, 9, 10, 10, 10, 11,
+	0, 1, 2, 3, 4, 5, 6, 7, 7, 8, 8, 8, 8, 9, 9, 10, 10, 11, 11, 11, 12,
 };
 inline constexpr uint8_t kZshPrecedence[] = {
-	0, 1, 2, 8, 9, 10, 3, 3, 4, 4, 4, 4, 11, 11, 5, 5, 6, 6, 6, 7,
+	0, 1, 1, 2, 8, 9, 10, 3, 3, 4, 4, 4, 4, 11, 11, 5, 5, 6, 6, 6, 7,
 };
 static_assert(std::size(kCPrecedence) == static_cast<size_t>(binary_op::count_));
 static_assert(std::size(kZshPrecedence) == static_cast<size_t>(binary_op::count_));
 
 struct binary_token {
 	binary_op op;
-	uint8_t precedence;  // C's; the evaluator reads its own table. 0 for none
 	uint8_t length;
 };
 
-// What the byte at `p` begins as an infix operator, switching on that byte.
-// Each answer is the one the recursive descent this replaced gave, operator by
-// operator: `|=`, `^=`, `&=`, `*=` and `<<=` read as their FIRST operator - an
-// assignment is only one at the start of an assignment, so `1|=2` is `|`
-// followed by a malformed operand.
-[[nodiscard]] inline binary_token classify_binary(const char* p, const char* end) noexcept {
+// What each byte begins as an infix operator: alone, doubled (`||`, `<<`,
+// `**`, `==`) and followed by `=` (`<=`, `!=`). A table rather than a switch:
+// clang lowered the switch to constants that climb re-materialised after
+// every call it made, about ten instructions per operator.
+struct operator_start {
+	binary_op single = binary_op::none;
+	binary_op doubled = binary_op::none;
+	binary_op with_equals = binary_op::none;
+};
+constexpr auto kOperatorStart = [] {
+	std::array<operator_start, 256> t{};
+	const auto set = [&](char c, binary_op single, binary_op doubled, binary_op with_equals) {
+		t[static_cast<unsigned char>(c)] = {single, doubled, with_equals};
+	};
+	using enum binary_op;
+	set('|', bit_or, logical_or, none);
+	set('&', bit_and, logical_and, none);
+	set('^', bit_xor, logical_xor, none);
+	set('=', none, eq, none);
+	set('!', none, none, ne);
+	set('<', lt, shl, le);
+	set('>', gt, shr, ge);
+	set('+', add, none, none);
+	set('-', sub, none, none);
+	set('*', mul, pow, none);
+	set('/', div, none, none);
+	set('%', mod, none, none);
+	return t;
+}();
+
+// What the bytes at `p` begin as an infix operator. Each answer is the one the
+// recursive descent this replaced gave, operator by operator: `|=`, `^=`,
+// `&=`, `*=` and `<<=` read as their FIRST operator - an assignment is only one
+// at the start of an assignment, so `1|=2` is `|` followed by a malformed
+// operand.
+[[nodiscard, gnu::always_inline]] inline binary_token classify_binary(const char* p, const char* end) noexcept {
 	if (p == end)
-		return {binary_op::none, 0, 0};
+		return {binary_op::none, 0};
+	const operator_start& s = kOperatorStart[static_cast<unsigned char>(*p)];
 	const char next = p + 1 < end ? p[1] : '\0';
-	switch (*p) {
-		case '|':
-			return next == '|' ? binary_token{binary_op::logical_or, 1, 2}
-			                   : binary_token{binary_op::bit_or, 3, 1};
-		case '&':
-			return next == '&' ? binary_token{binary_op::logical_and, 2, 2}
-			                   : binary_token{binary_op::bit_and, 5, 1};
-		case '^': return {binary_op::bit_xor, 4, 1};
-		case '=':
-			return next == '=' ? binary_token{binary_op::eq, 6, 2}
-			                   : binary_token{binary_op::none, 0, 0};
-		case '!':
-			return next == '=' ? binary_token{binary_op::ne, 6, 2}
-			                   : binary_token{binary_op::none, 0, 0};
-		case '<':
-			if (next == '<') return {binary_op::shl, 8, 2};
-			if (next == '=') return {binary_op::le, 7, 2};
-			return {binary_op::lt, 7, 1};
-		case '>':
-			if (next == '>') return {binary_op::shr, 8, 2};
-			if (next == '=') return {binary_op::ge, 7, 2};
-			return {binary_op::gt, 7, 1};
-		case '+': return {binary_op::add, 9, 1};
-		case '-': return {binary_op::sub, 9, 1};
-		case '*':
-			return next == '*' ? binary_token{binary_op::pow, 11, 2}
-			                   : binary_token{binary_op::mul, 10, 1};
-		case '/': return {binary_op::div, 10, 1};
-		case '%': return {binary_op::mod, 10, 1};
-		default: return {binary_op::none, 0, 0};
-	}
+	if (next == *p && s.doubled != binary_op::none)
+		return {s.doubled, 2};
+	if (next == '=' && s.with_equals != binary_op::none)
+		return {s.with_equals, 2};
+	return {s.single, static_cast<uint8_t>(s.single != binary_op::none ? 1 : 0)};
 }
 
-// The assignment operators, `=` and the eleven compound forms, by the bytes
-// after a name - blanks between allowed, as in bash and zsh, though a newline
-// there is not one (it never was). `kind` is the binary operator a compound one
-// applies, or `none` for the plain `=`; `length` 0 is no assignment.
+// The assignment operators, `=` and the compound forms, by the bytes after a
+// name - blanks between allowed, as in bash and zsh, though a newline there is
+// not one (it never was). `kind` is the binary operator a compound one
+// applies, or `none` for the plain `=`; `length` 0 is no assignment. zsh's
+// `&&=`, `||=` and `^^=` are the three logical kinds.
 struct assignment_token {
 	binary_op kind;
 	bool power;
 	uint8_t length;
 };
 
-[[nodiscard]] inline assignment_token classify_assignment(const char* p,
+[[nodiscard, gnu::always_inline]] inline assignment_token classify_assignment(const char* p,
                                                           const char* end) noexcept {
 	const auto at = [&](size_t i) { return p + i < end ? p[i] : '\0'; };
 	const char c = at(0);
@@ -205,6 +231,15 @@ struct assignment_token {
 			if (next == '*' && at(2) == '=') return {binary_op::none, true, 3};
 			return next == '=' ? assignment_token{binary_op::mul, false, 2}
 			                   : assignment_token{binary_op::none, false, 0};
+		case '&':
+		case '|':
+		case '^':
+			if (next == c && at(2) == '=')
+				return {c == '&' ? binary_op::logical_and
+				        : c == '|' ? binary_op::logical_or
+				                   : binary_op::logical_xor,
+				        false, 3};
+			break;
 		default: break;
 	}
 	if (next != '=')
@@ -221,6 +256,11 @@ struct assignment_token {
 	}
 }
 
+[[nodiscard]] inline bool is_logical(binary_op op) noexcept {
+	return op == binary_op::logical_or || op == binary_op::logical_xor ||
+	       op == binary_op::logical_and;
+}
+
 [[nodiscard]] inline bool is_blank_byte(char c) noexcept {
 	return c == ' ' || c == '\t' || c == '\n';
 }
@@ -230,6 +270,100 @@ struct assignment_token {
 [[nodiscard]] inline bool is_name_rest(char c) noexcept {
 	return lesh::string_utils::is_valid_var_name_non_first_char(static_cast<unsigned char>(c));
 }
+[[nodiscard]] inline bool is_digit(char c) noexcept { return c >= '0' && c <= '9'; }
+
+[[nodiscard]] inline arith_value integer_answer(bool b) noexcept {
+	return arith_value{b ? int64_t{1} : int64_t{0}};
+}
+
+// The integer operators, on two integers. Division is the caller's, which
+// owns the zero test.
+[[nodiscard, gnu::always_inline]] inline int64_t apply_integer(binary_op op, int64_t a, int64_t b) noexcept {
+	switch (op) {
+		case binary_op::bit_or: return a | b;
+		case binary_op::bit_xor: return a ^ b;
+		case binary_op::bit_and: return a & b;
+		case binary_op::eq: return a == b ? 1 : 0;
+		case binary_op::ne: return a != b ? 1 : 0;
+		case binary_op::lt: return a < b ? 1 : 0;
+		case binary_op::le: return a <= b ? 1 : 0;
+		case binary_op::gt: return a > b ? 1 : 0;
+		case binary_op::ge: return a >= b ? 1 : 0;
+		case binary_op::shl: return static_cast<int64_t>(static_cast<uint64_t>(a) << (b & 63));
+		case binary_op::shr: return a >> (b & 63);
+		case binary_op::add: return wrap_add(a, b);
+		case binary_op::sub: return wrap_sub(a, b);
+		case binary_op::mul: return wrap_mul(a, b);
+		default: return b;
+	}
+}
+
+// The same operators when either side is floating point, as zsh does
+// them: the bitwise operators and the shifts on the integer parts, the
+// comparisons answering an integer, `/` by zero IEEE's Inf or NaN rather than
+// an error, `%` C's fmod.
+[[gnu::noinline]] arith_value apply_float(binary_op op, arith_value a, arith_value b) noexcept {
+	const double x = a.as_double();
+	const double y = b.as_double();
+	switch (op) {
+		case binary_op::bit_or:
+		case binary_op::bit_xor:
+		case binary_op::bit_and:
+		case binary_op::shl:
+		case binary_op::shr:
+			return arith_value{apply_integer(op, a.as_integer(), b.as_integer())};
+		case binary_op::eq: return integer_answer(x == y);
+		case binary_op::ne: return integer_answer(x != y);
+		case binary_op::lt: return integer_answer(x < y);
+		case binary_op::le: return integer_answer(x <= y);
+		case binary_op::gt: return integer_answer(x > y);
+		case binary_op::ge: return integer_answer(x >= y);
+		case binary_op::add: return arith_value::real(x + y);
+		case binary_op::sub: return arith_value::real(x - y);
+		case binary_op::mul: return arith_value::real(x * y);
+		case binary_op::div: return arith_value::real(x / y);
+		case binary_op::mod: return arith_value::real(std::fmod(x, y));
+		default: return b;
+	}
+}
+
+[[nodiscard]] inline arith_value apply_binary(binary_op op, arith_value a, arith_value b) noexcept {
+	if (!(a.is_float || b.is_float)) [[likely]]
+		return arith_value{apply_integer(op, a.i, b.i)};
+	return apply_float(op, a, b);
+}
+
+[[nodiscard]] inline arith_value step(arith_value v, bool up) noexcept {
+	if (v.is_float) [[unlikely]]
+		return arith_value::real(up ? v.d + 1 : v.d - 1);
+	return arith_value{up ? wrap_add(v.i, 1) : wrap_sub(v.i, 1)};
+}
+
+// zsh's Inf and NaN, any case, as constants rather than names.
+[[nodiscard]] bool constant_named(std::string_view name, arith_value& out) noexcept {
+	if (name.size() != 3)
+		return false;
+	char lower[3];
+	for (size_t i = 0; i < 3; ++i)
+		lower[i] = static_cast<char>(name[i] | 0x20);
+	const std::string_view l{lower, 3};
+	if (l == "inf") {
+		out = arith_value::real(HUGE_VAL);
+		return true;
+	}
+	if (l == "nan") {
+		out = arith_value::real(std::numeric_limits<double>::quiet_NaN());
+		return true;
+	}
+	return false;
+}
+
+// zsh's words for a failure that has them, built when the failure happens -
+// which is rare - so the success path carries one pointer it never sets. One
+// thread runs the shell (ADR-0011); thread_local keeps a test runner honest.
+thread_local char t_zsh_words[192];
+// The unset name a nested evaluation reported, outliving the text it read.
+thread_local char t_nested_unset[64];
 
 // One pass over the text: each operator is classified by switching on its first
 // byte, and the binary operators are parsed by PRECEDENCE CLIMBING - one loop
@@ -256,26 +390,140 @@ struct assignment_token {
 // three effect sites consult it - reading a variable, writing one, and dividing
 // by zero. `_live` also only ever goes off, never on, so an operand skipped from
 // outside stays skipped however its own conditions come out.
-class evaluator {
-public:
-	evaluator(std::string_view text, arithmetic_variables& vars, uint8_t mode) noexcept
-		: _p(text.data()), _end(text.data() + text.size()), _vars(vars),
-		  _mode(mode),
-		  _precedence((_mode & arith_c_precedences) != 0 ? kCPrecedence : kZshPrecedence) {}
+//
+// VALUES ARE TAGGED IN THE WIDE PASS. There every production answers an
+// arith_value, and an operator tests the two tags once and takes the integer
+// path unless either is floating point, which only zsh's reading (arith_zsh)
+// can produce. POSIX's and bash's readings never see a double. The integer pass
+// every expression starts in is described above the class.
 
-	arithmetic_result run() noexcept {
-		const int64_t value = parse_comma();
-		skip_blanks();
-		if (_failed)
-			return {0, false, _error, {}, _refused};
-		if (_p != _end)
-			return {0, false, "unexpected character", {}, false};
-		return {value, true, nullptr, _unset_name, false};
+// The bytes after a decimal run that make it a longer constant: a float, `_`
+// grouping, or `base#digits`. Any other byte ends the constant in both readings.
+constexpr auto kContinuesConstant = [] {
+	std::array<bool, 256> t{};
+	for (const char c : {'.', 'e', 'E', '_', '#'})
+		t[static_cast<unsigned char>(c)] = true;
+	return t;
+}();
+
+// THE INTEGER PASS'S VALUE: an int64 whose tag is a constant false, so
+// every float test in the evaluator folds away in that instantiation.
+struct narrow_value {
+	int64_t i;
+	static constexpr bool is_float = false;
+	static constexpr double d = 0;
+	constexpr narrow_value() noexcept : i(0) {}
+	constexpr explicit narrow_value(int64_t v) noexcept : i(v) {}
+	[[nodiscard]] double as_double() const noexcept { return static_cast<double>(i); }
+	[[nodiscard]] int64_t as_integer() const noexcept { return i; }
+	[[nodiscard]] bool truth() const noexcept { return i != 0; }
+};
+
+// The integer pass's writes, for undoing (see arith_undo).
+struct undo_log {
+	static constexpr uint8_t kCapacity = 8;
+	uint8_t count = 0;
+	arith_undo entries[kCapacity];
+};
+struct no_undo_log {};
+
+// TWO INSTANTIATIONS. `Wide` false is the integer pass every expression
+// takes first: values are int64, as before floats existed. Whatever would
+// make a float there - a float constant, Inf or NaN, a variable that is not an
+// integer, `**` with a negative exponent, a write to anything but a plain
+// scalar - stops it, undoes its writes and hands the expression to the wide
+// pass, whose values are tagged arith_values. Effects happen once: the integer
+// pass's are undone before the wide pass makes them again.
+template <bool Wide>
+class evaluator {
+	using V = std::conditional_t<Wide, arith_value, narrow_value>;
+
+public:
+	evaluator(std::string_view text, arithmetic_variables& vars, uint8_t mode,
+	          int depth = 0, int recursion = 0) noexcept
+		: _p(text.data()), _end(text.data() + text.size()), _begin(text.data()), _vars(vars),
+		  _mode(mode),
+		  _precedence((_mode & arith_c_precedences) != 0 ? kCPrecedence : kZshPrecedence),
+		  _depth(depth), _recursion(recursion) {}
+
+	// Into a default-constructed result: an integer answer writes two fields.
+	// False, with every write undone and `r` untouched, when the integer pass
+	// must give way to the wide one.
+	bool run(arithmetic_result& r, arithmetic_format* format) noexcept {
+		const V value = parse_whole();
+		if constexpr (!Wide) {
+			if (_need_wide) [[unlikely]] {
+				undo();
+				return false;
+			}
+		}
+		if (_failed) [[unlikely]] {
+			failure(r);
+			return true;
+		}
+		r.value = value.i;
+		r.unset_name = _unset_name;
+		if (value.is_float || _out_spec) [[unlikely]]
+			fill_format(r, format, value);
+		return true;
 	}
 
 private:
+
+	[[gnu::noinline]] void need_wide() noexcept {
+		_need_wide = true;
+		_failed = true;  // no further writes
+	}
+
+	[[gnu::noinline]] void undo() noexcept {
+		if constexpr (!Wide) {
+			for (uint8_t k = _log.count; k-- > 0;)
+				_vars.restore_integer(_log.entries[k]);
+		}
+	}
+
+	[[nodiscard]] static V answer(bool b) noexcept { return V{b ? int64_t{1} : int64_t{0}}; }
+
+	[[nodiscard, gnu::always_inline]] static V binary(binary_op op, V a, V b) noexcept {
+		if constexpr (Wide)
+			return apply_binary(op, a, b);
+		else
+			return V{apply_integer(op, a.i, b.i)};
+	}
+
+	[[nodiscard]] static V stepped(V v, bool up) noexcept {
+		if constexpr (Wide)
+			return step(v, up);
+		else
+			return V{up ? wrap_add(v.i, 1) : wrap_sub(v.i, 1)};
+	}
+
+	// A float, which only the wide pass holds.
+	[[nodiscard]] V make_real(double x) noexcept {
+		if constexpr (Wide) {
+			return arith_value::real(x);
+		} else {
+			(void)x;
+			need_wide();
+			return {};
+		}
+	}
+
+	// zsh's Inf and NaN.
+	[[nodiscard]] bool named_constant(std::string_view name, V& out) noexcept {
+		arith_value c;
+		if (!constant_named(name, c))
+			return false;
+		if constexpr (Wide)
+			out = c;
+		else
+			out = make_real(0);
+		return true;
+	}
+
 	const char* _p;
 	const char* _end;
+	const char* _begin;
 	arithmetic_variables& _vars;
 	uint8_t _mode;
 	const uint8_t* _precedence;
@@ -284,34 +532,252 @@ private:
 	// False while parsing an operand a short-circuit skipped. See the note above
 	// the class: the text is still read, nothing it describes is done.
 	bool _live = true;
+	// `[#base]` was written.
+	bool _out_spec = false;
+	bool _out_bare = false;
+	uint8_t _out_base = 0;
+	uint8_t _out_group = 0;
+	// The integer pass met something only the wide one can do.
+	bool _need_wide = false;
 	const char* _error = nullptr;
+	const char* _zsh_error = nullptr;
 	// How many of the recursive productions are open. See kMaxNesting.
 	int _depth = 0;
+	// How many variables' values this evaluation is inside: `a=b b=a`
+	// read as expressions would never end.
+	int _recursion = 0;
 	// The first name read that the caller had never set. Only the first, because
 	// that is the one `set -u` reports and the evaluation stops mattering after it.
 	std::string_view _unset_name;
+	// The integer pass's writes, last: only its count is set up front.
+	[[no_unique_address]] std::conditional_t<Wide, no_undo_log, undo_log> _log;
 
-	[[nodiscard]] int64_t read_variable(std::string_view name) noexcept {
+	struct lvalue {
+		std::string_view name;
+		int64_t index = 0;
+		bool indexed = false;
+	};
+
+	[[nodiscard]] bool zsh() const noexcept { return (_mode & arith_zsh) != 0; }
+
+	// The whole text, its trailing bytes refused.
+	V parse_whole() noexcept {
+		const V value = parse_comma();
+		skip_blanks();
+		if (!_failed && _p != _end) [[unlikely]]
+			trailing_failure();
+		return value;
+	}
+
+	[[gnu::noinline]] void failure(arithmetic_result& r) noexcept {
+		// zsh's `$(( ))` and `(( ))`, and either after an expansion that left
+		// nothing: zero. Its caller says so; anywhere else, a subscript `$f[]`
+		// say, blank text is zsh's "empty string".
+		bool blank = false;
+		if (zsh() && !_refused) {
+			const char* at = _begin;
+			while (at != _end && is_blank_byte(*at))
+				++at;
+			blank = at == _end;
+			if (blank && (_mode & arith_blank_zero) != 0)
+				return;
+		}
+		r.ok = false;
+		r.error = _error;
+		r.zsh_error = blank ? "bad math expression: empty string"
+		              : _zsh_error != nullptr ? _zsh_error : _error;
+		r.assignment_refused = _refused;
+	}
+
+	[[gnu::noinline]] void fill_format(arithmetic_result& r, arithmetic_format* f,
+	                                   V value) const noexcept {
+		if constexpr (Wide) {
+			if (value.is_float)
+				r.value = value.as_integer();
+		}
+		if (f == nullptr)
+			return;
+		r.formatted = true;
+		f->is_float = value.is_float;
+		f->real = value.is_float ? value.d : 0;
+		f->base = _out_spec ? _out_base : 0;
+		f->group = _out_spec ? _out_group : 0;
+		f->bare = _out_spec && _out_bare;
+		f->c_bases = (_mode & arith_c_bases) != 0;
+		f->octal_zeroes = (_mode & arith_octal_zeroes) != 0;
+	}
+
+	[[nodiscard, gnu::always_inline]] V read_variable(std::string_view name) noexcept {
 		// An operand that was not evaluated read nothing, so it owes the caller no
 		// unset name either: `set -u; echo $((0 && y))` is not a nounset error. zsh,
 		// which applies nounset inside arithmetic as lesh does, agrees; dash prints
 		// the same 0 for the simpler reason that it never applies nounset there.
 		if (!_live)
-			return 0;
+			return {};
 		// One lookup answers both questions: whether the name is set, for `set -u`,
 		// and what it holds.
 		bool is_set = true;
-		const int64_t value = _vars.read_number(name, is_set);
-		if (!is_set && _unset_name.empty())
-			_unset_name = name;
+		if constexpr (!Wide) {
+			bool plain = true;
+			const int64_t value = _vars.read_integer(name, is_set, plain);
+			if (!is_set && _unset_name.empty()) [[unlikely]]
+				_unset_name = name;
+			if (!plain) [[unlikely]]
+				return not_an_integer();
+			return V{value};
+		} else {
+			std::string_view expression;
+			V value = _vars.read_value(name, is_set, expression);
+			if (!is_set && _unset_name.empty()) [[unlikely]]
+				_unset_name = name;
+			if (!expression.empty()) [[unlikely]]
+				return evaluate_value(name, expression);
+			if ((_mode & arith_force_float) != 0) [[unlikely]]
+				value = make_real(value.as_double());
+			return value;
+		}
+	}
+
+	// A value the integer pass cannot hold: a float, or text zsh's reading
+	// evaluates. POSIX's reading is 0.
+	[[gnu::noinline]] V not_an_integer() noexcept {
+		if (zsh())
+			need_wide();
+		return {};
+	}
+
+	[[nodiscard]] V read_lvalue(const lvalue& lv) noexcept {
+		if (!lv.indexed)
+			return read_variable(lv.name);
+		return read_element(lv);
+	}
+
+	[[gnu::noinline]] V read_element(const lvalue& lv) noexcept {
+		if (!_live)
+			return {};
+		bool is_set = true;
+		std::string_view expression;
+		const arith_value value = _vars.read_element(lv.name, lv.index, is_set, expression);
+		if constexpr (!Wide) {
+			if (value.is_float || !expression.empty())
+				return not_an_integer();
+			return V{value.i};
+		} else {
+			if (!expression.empty())
+				return evaluate_value(lv.name, expression);
+			if ((_mode & arith_force_float) != 0)
+				return make_real(value.as_double());
+			return value;
+		}
+	}
+
+	// A VALUE THAT IS NOT A NUMBER, read the way zsh reads it: as an
+	// expression of its own, so `x=1+2` reads as 3, `x=3.5` as a float and
+	// `x=y` as whatever y holds. POSIX's reading, and lesh's bash preset's, is 0.
+	[[gnu::noinline]] V evaluate_value(std::string_view name,
+	                                             std::string_view expression) noexcept {
+		if (!zsh())
+			return {};
+		static constexpr int kMaxRecursion = 64;
+		if (_recursion >= kMaxRecursion) {
+			std::snprintf(t_zsh_words, sizeof t_zsh_words, "math recursion limit exceeded: %.*s",
+			              static_cast<int>(name.size()), name.data());
+			fail_words("math recursion limit exceeded", t_zsh_words);
+			return {};
+		}
+		// A copy: the expression may assign to the very variable it came from.
+		const tl::small_string text{expression};
+		evaluator inner{text.view(), _vars, _mode, _depth, _recursion + 1};
+		V value = inner.parse_whole();
+		if (inner._failed) {
+			const char* at = inner._begin;
+			while (at != inner._end && is_blank_byte(*at))
+				++at;
+			if (at == inner._end && !inner._refused)
+				return {};  // blank is zero
+			_refused = _refused || inner._refused;
+			fail_words(inner._error, inner._zsh_error);
+			return {};
+		}
+		if (!inner._unset_name.empty() && _unset_name.empty()) {
+			const size_t n = std::min(inner._unset_name.size(), sizeof t_nested_unset);
+			std::memcpy(t_nested_unset, inner._unset_name.data(), n);
+			_unset_name = std::string_view{t_nested_unset, n};
+		}
+		if ((_mode & arith_force_float) != 0)
+			value = make_real(value.as_double());
 		return value;
 	}
 
-	void fail(const char* why) noexcept {
+	void fail(const char* why) noexcept { fail_words(why, why); }
+
+	void fail_words(const char* why, const char* zsh_words) noexcept {
 		if (!_failed) {
 			_failed = true;
 			_error = why;
+			_zsh_error = zsh_words;
 		}
+	}
+
+	// zsh's "operand expected at `...'" and "operator expected": the text from
+	// the offending token, ten characters of it, or "at end of string".
+	[[gnu::noinline]] void fail_expected(const char* why, const char* what) noexcept {
+		if (_failed)
+			return;
+		skip_blanks();
+		if (_p == _end) {
+			std::snprintf(t_zsh_words, sizeof t_zsh_words,
+			              "bad math expression: %s expected at end of string", what);
+		} else {
+			const auto rest = static_cast<size_t>(_end - _p);
+			const size_t shown = rest > 10 ? 10 : rest;
+			std::snprintf(t_zsh_words, sizeof t_zsh_words, "bad math expression: %s expected at `%.*s%s'",
+			              what, static_cast<int>(shown), _p, rest > 10 ? "..." : "");
+		}
+		fail_words(why, t_zsh_words);
+	}
+
+	[[gnu::noinline]] void fail_illegal(char c) noexcept {
+		std::snprintf(t_zsh_words, sizeof t_zsh_words, "bad math expression: illegal character: %c", c);
+		fail_words("unexpected character", t_zsh_words);
+	}
+
+	[[gnu::noinline]] void fail_base(uint64_t base) noexcept {
+		std::snprintf(t_zsh_words, sizeof t_zsh_words,
+		              "invalid base (must be 2 to 36 inclusive): %llu",
+		              static_cast<unsigned long long>(base));
+		fail_words("invalid base", t_zsh_words);
+	}
+
+	void fail_lvalue() noexcept {
+		fail_words("lvalue required", "bad math expression: lvalue required");
+	}
+
+	// An operand was due and this byte is not one.
+	[[gnu::noinline]] void operand_failure() noexcept {
+		const char c = *_p;
+		if (std::strchr(")*/%<>=&|^,?:", c) != nullptr)
+			fail_expected("unexpected character", "operand");
+		else
+			fail_illegal(c);
+	}
+
+	// Bytes after a whole expression.
+	[[gnu::noinline]] void trailing_failure() noexcept {
+		const char c = *_p;
+		const char next = _p + 1 < _end ? _p[1] : '\0';
+		if (c == ')')
+			fail_words("unexpected character", "bad math expression: unexpected ')'");
+		else if (c == ':')
+			fail_words("unexpected character", "bad math expression: ':' without '?'");
+		else if (classify_assignment(_p, _end).length != 0 ||
+		         ((c == '+' || c == '-') && next == c))
+			fail_words("unexpected character", "bad math expression: lvalue required");
+		else if (is_digit(c) || is_name_first(c) || c == '(' || c == '.' || c == '#' ||
+		         c == '[' || c == '!' || c == '~')
+			fail_expected("unexpected character", "operator");
+		else
+			fail_illegal(c);
 	}
 
 	// Dividing by zero is an evaluation error, not a syntax one, so an operand
@@ -339,7 +805,8 @@ private:
 	// descent this replaced kept, level for level. The precedence climb between
 	// them recurses once per TIGHTER operator, so at most ten frames deep whatever
 	// the input, and needs no level of its own. bash refuses at 1,024 recursion
-	// levels too.
+	// levels too. A variable read as an expression starts its evaluator at
+	// the reader's depth, so the budget is shared.
 	static constexpr int kMaxNesting = 1024;
 
 	// One level of a recursive production, refused past kMaxNesting. A counter and
@@ -358,17 +825,17 @@ private:
 		nesting& operator=(const nesting&) = delete;
 	};
 
-	void skip_blanks() noexcept {
+	[[gnu::always_inline]] void skip_blanks() noexcept {
 		while (_p != _end && is_blank_byte(*_p))
 			++_p;
 	}
 
-	[[nodiscard]] char peek(size_t ahead = 0) const noexcept {
+	[[nodiscard, gnu::always_inline]] char peek(size_t ahead = 0) const noexcept {
 		return _p + ahead < _end ? _p[ahead] : '\0';
 	}
 
 	// True and past it when the next byte, after blanks, is `c`.
-	bool take(char c) noexcept {
+	[[gnu::always_inline]] bool take(char c) noexcept {
 		skip_blanks();
 		if (_p == _end || *_p != c)
 			return false;
@@ -376,23 +843,40 @@ private:
 		return true;
 	}
 
-	[[nodiscard]] const char* name_end(const char* at) const noexcept {
+	[[nodiscard, gnu::always_inline]] const char* name_end(const char* at) const noexcept {
 		while (at != _end && is_name_rest(*at))
 			++at;
 		return at;
 	}
 
-	int64_t parse_comma() noexcept {
-		int64_t value = parse_assignment();
+	[[nodiscard]] std::string_view rest() const noexcept {
+		return {_p, static_cast<size_t>(_end - _p)};
+	}
+
+	[[gnu::always_inline]] V parse_comma() noexcept {
+		V value = parse_assignment();
 		while (take(','))
 			value = parse_assignment();
 		return value;
 	}
 
-	int64_t parse_assignment() noexcept {
+	// `[index]` after a name, `_p` just past the `[`. The index is
+	// evaluated here, once, whatever the name is then used for: `a[++x]++`
+	// steps x once.
+	bool subscript(lvalue& lv) noexcept {
+		lv.index = parse_comma().as_integer();
+		lv.indexed = true;
+		if (!take(']')) {
+			fail_words("expected ']'", "bad math expression: ']' expected");
+			return false;
+		}
+		return !_failed;
+	}
+
+	V parse_assignment() noexcept {
 		const nesting level{*this};
 		if (level.too_deep)
-			return 0;
+			return {};
 		skip_blanks();
 		if (_p == _end || !is_name_first(*_p))
 			return parse_conditional();
@@ -403,35 +887,79 @@ private:
 		const char* const start = _p;
 		const char* const stop = name_end(start + 1);
 		const std::string_view name{start, static_cast<size_t>(stop - start)};
-		const char* after = stop;
-		while (after != _end && (*after == ' ' || *after == '\t'))
-			++after;
-		const assignment_token op = classify_assignment(after, _end);
-		if (op.length != 0) {
-			_p = after + op.length;
-			const int64_t rhs = parse_assignment();
+		if (stop - start == 3 && zsh()) [[unlikely]] {
+			// Inf and NaN are constants, so never assigned to: `NaN = 1` is
+			// zsh's "lvalue required", which the trailing `=` reports.
+			V constant;
+			if (named_constant(name, constant)) {
+				_p = stop;
+				return conditional_tail(climb(constant, 1));
+			}
+		}
+		if (stop != _end && *stop == '[') [[unlikely]]
+			return element_assignment(name, stop);
+		const char* op_at = stop;
+		while (op_at != _end && (*op_at == ' ' || *op_at == '\t'))
+			++op_at;
+		const assignment_token op = classify_assignment(op_at, _end);
+		if (op.length != 0 && (!is_logical(op.kind) || zsh())) {
+			_p = op_at + op.length;
+			V rhs = parse_assignment();
 			if (op.kind == binary_op::none && !op.power) {
-				store(name, rhs);
+				store_variable(name, rhs);
 				return rhs;
 			}
-			const int64_t lhs = read_variable(name);
-			const int64_t result = op.power ? power(lhs, rhs) : apply_compound(op.kind, lhs, rhs);
+			const V lhs = read_variable(name);
+			V result = op.power ? power(lhs, rhs) : apply_compound(op.kind, lhs, rhs);
 			// A readonly variable refuses the write. Failing the whole expression is
 			// the only honest answer: `$((x+=1))` that reports a value it did not
 			// store would be a lie the caller cannot see through. An assignment that
 			// never happened cannot be refused, so a skipped one does not ask.
-			store(name, result);
+			store_variable(name, result);
 			return result;
 		}
 
 		_p = stop;
-		int64_t value = 0;
+		V value;
 		{
 			// The unary level the operand would have been parsed under.
 			const nesting unary{*this};
 			if (unary.too_deep)
-				return 0;
-			value = name_operand(name);
+				return {};
+			value = named_operand(name);
+		}
+		return conditional_tail(climb(value, 1));
+	}
+
+	// parse_assignment for `name[index]`, `at` on the `[`: the same, with
+	// the element as the lvalue.
+	[[gnu::noinline]] V element_assignment(std::string_view name, const char* at) noexcept {
+		lvalue lv{name};
+		_p = at + 1;
+		if (!subscript(lv))
+			return {};
+		const char* op_at = _p;
+		while (op_at != _end && (*op_at == ' ' || *op_at == '\t'))
+			++op_at;
+		const assignment_token op = classify_assignment(op_at, _end);
+		if (op.length != 0 && (!is_logical(op.kind) || zsh())) {
+			_p = op_at + op.length;
+			V rhs = parse_assignment();
+			if (op.kind == binary_op::none && !op.power) {
+				store(lv, rhs);
+				return rhs;
+			}
+			const V lhs = read_lvalue(lv);
+			V result = op.power ? power(lhs, rhs) : apply_compound(op.kind, lhs, rhs);
+			store(lv, result);
+			return result;
+		}
+		V value;
+		{
+			const nesting unary{*this};
+			if (unary.too_deep)
+				return {};
+			value = operand(lv);
 		}
 		return conditional_tail(climb(value, 1));
 	}
@@ -440,83 +968,142 @@ private:
 	// when the value failed to compute: `x=5; $((x/=0))` stored the 0 the failed
 	// division answered, where bash and zsh leave x at 5 (#273). An assignment
 	// that completed before a LATER failure stays - `y=3, 1/0` keeps y at 3 in
-	// both.
-	void store(std::string_view name, int64_t value) noexcept {
+	// both. `value` comes back as what was stored.
+	[[gnu::always_inline]] void store_variable(std::string_view name, V& value) noexcept {
 		if (!_live || _failed)
 			return;
-		if (!_vars.set(name, value)) {
-			_refused = true;
-			fail("readonly variable");
+		if constexpr (!Wide) {
+			// A plain scalar's new digits, its old text kept to undo; anything
+			// else is the wide pass's to write.
+			if (_log.count == undo_log::kCapacity) [[unlikely]] {
+				need_wide();
+				return;
+			}
+			if (_vars.write_integer(name, value.i, _log.entries[_log.count]) == integer_write::ok)
+				[[likely]]
+				++_log.count;
+			else
+				need_wide();
+		} else {
+			if (!_vars.set_value(name, value)) [[unlikely]] {
+				_refused = true;
+				fail("readonly variable");
+			}
 		}
 	}
 
-	// `**`'s one evaluation error, gated like division by zero.
-	int64_t power(int64_t base, int64_t exponent) noexcept {
-		if (exponent < 0) {
+	void store(const lvalue& lv, V& value) noexcept {
+		if (!lv.indexed)
+			store_variable(lv.name, value);
+		else
+			store_element(lv, value);
+	}
+
+	[[gnu::noinline]] void store_element(const lvalue& lv, V& value) noexcept {
+		if (!_live || _failed)
+			return;
+		if constexpr (!Wide) {
+			(void)value;
+			need_wide();
+			return;
+		} else {
+			switch (_vars.set_element_value(lv.name, lv.index, value)) {
+				case element_write::ok: return;
+				case element_write::refused:
+					_refused = true;
+					fail("readonly variable");
+					return;
+				case element_write::bad_subscript:
+					std::snprintf(t_zsh_words, sizeof t_zsh_words,
+					              "%.*s: assignment to invalid subscript range",
+					              static_cast<int>(lv.name.size()), lv.name.data());
+					fail_words("assignment to invalid subscript range", t_zsh_words);
+					return;
+			}
+		}
+	}
+
+	// `**`. An integer to a negative power is an error in POSIX's and bash's
+	// reading and a float in zsh's (`2**-1` is 0.5), gated like division by zero.
+	V power(V base, V exponent) noexcept {
+		if (!(base.is_float || exponent.is_float)) [[likely]] {
+			if (exponent.i >= 0)
+				return V{wrap_pow(base.i, exponent.i)};
+			if (zsh())
+				return make_real(
+					std::pow(static_cast<double>(base.i), static_cast<double>(exponent.i)));
 			if (_live)
 				fail("exponent less than 0");
-			return 0;
+			return {};
 		}
-		return wrap_pow(base, exponent);
+		return make_real(std::pow(base.as_double(), exponent.as_double()));
 	}
 
-	// A compound assignment's operator, applied. Division by zero answers 0 and
-	// fails, which store() then declines to write.
-	int64_t apply_compound(binary_op op, int64_t a, int64_t b) noexcept {
+	// `/` and `%` on integers own the zero test; on a float they are IEEE's.
+	// Division by zero answers 0 and fails, which store() then declines to write.
+	V divide(binary_op op, V a, V b) noexcept {
+		if (!(a.is_float || b.is_float)) [[likely]] {
+			if (b.i == 0) {
+				divide_by_zero();
+				return {};
+			}
+			return V{op == binary_op::div ? wrap_div(a.i, b.i) : wrap_mod(a.i, b.i)};
+		}
+		if constexpr (Wide)
+			return apply_float(op, a, b);
+		else
+			return {};
+	}
+
+	// A compound assignment's operator, applied.
+	[[gnu::always_inline]] V apply_compound(binary_op op, V a, V b) noexcept {
 		switch (op) {
-			case binary_op::add: return wrap_add(a, b);
-			case binary_op::sub: return wrap_sub(a, b);
-			case binary_op::mul: return wrap_mul(a, b);
 			case binary_op::div:
-				if (b == 0) { divide_by_zero(); return 0; }
-				return wrap_div(a, b);
-			case binary_op::mod:
-				if (b == 0) { divide_by_zero(); return 0; }
-				return wrap_mod(a, b);
-			case binary_op::shl: return static_cast<int64_t>(static_cast<uint64_t>(a) << (b & 63));
-			case binary_op::shr: return a >> (b & 63);
-			case binary_op::bit_and: return a & b;
-			case binary_op::bit_xor: return a ^ b;
-			case binary_op::bit_or: return a | b;
-			default: return b;
+			case binary_op::mod: return divide(op, a, b);
+			case binary_op::logical_and: return answer(a.truth() && b.truth());
+			case binary_op::logical_or: return answer(a.truth() || b.truth());
+			// zsh 5.9 leaves the variable as it was: `c=5; (( c ^^= 3 ))` is 5.
+			case binary_op::logical_xor: return a;
+			default: return binary(op, a, b);
 		}
 	}
 
-	int64_t parse_conditional() noexcept { return conditional_tail(parse_binary(1)); }
+	[[gnu::always_inline]] V parse_conditional() noexcept { return conditional_tail(parse_binary(1)); }
 
 	// `?:` after its condition.
-	int64_t conditional_tail(int64_t condition) noexcept {
+	V conditional_tail(V condition) noexcept {
 		if (!take('?'))
 			return condition;
 		// Exactly one branch runs. Both are parsed, because a malformed branch is a
 		// malformed expression whichever way the condition went.
+		const bool truth = condition.truth();
 		const bool live = _live;
-		if (condition == 0)
+		if (!truth)
 			_live = false;
-		const int64_t when_true = parse_assignment();
+		const V when_true = parse_assignment();
 		_live = live;
 		if (!take(':')) {
-			fail("expected ':'");
-			return 0;
+			fail_words("expected ':'", "bad math expression: ':' expected");
+			return {};
 		}
-		if (condition != 0)
+		if (truth)
 			_live = false;
 		const nesting level{*this};
 		if (level.too_deep)
-			return 0;
-		const int64_t when_false = parse_conditional();
+			return {};
+		const V when_false = parse_conditional();
 		_live = live;
-		return condition != 0 ? when_true : when_false;
+		return truth ? when_true : when_false;
 	}
 
-	int64_t parse_binary(uint8_t min_precedence) noexcept {
+	[[gnu::always_inline]] V parse_binary(uint8_t min_precedence) noexcept {
 		return climb(parse_unary(), min_precedence);
 	}
 
 	// Precedence climbing from a parsed left operand: every operator at least as
 	// tight as `min_precedence` is applied here, its right operand parsed one level
 	// tighter, which is what makes each of them left associative.
-	int64_t climb(int64_t value, uint8_t min_precedence) noexcept {
+	V climb(V value, uint8_t min_precedence) noexcept {
 		for (;;) {
 			skip_blanks();
 			const binary_token t = classify_binary(_p, _end);
@@ -532,80 +1119,87 @@ private:
 					// other recursive production.
 					const nesting level{*this};
 					if (level.too_deep)
-						return 0;
+						return {};
 					value = power(value, parse_binary(precedence));
 				} break;
 				case binary_op::logical_or: {
 					// A true left operand settles the answer, so the right one is
 					// skipped - `$((1 || (x=1)))` must not assign.
 					const bool live = _live;
-					if (value != 0)
+					const bool left = value.truth();
+					if (left)
 						_live = false;
-					const int64_t rhs = parse_binary(tighter);
+					const V rhs = parse_binary(tighter);
 					_live = live;
-					value = (value != 0 || rhs != 0) ? 1 : 0;
+					value = answer(left || rhs.truth());
 				} break;
 				case binary_op::logical_and: {
 					// Mirror of `||`: a false left operand settles the answer.
 					const bool live = _live;
-					if (value == 0)
+					const bool left = value.truth();
+					if (!left)
 						_live = false;
-					const int64_t rhs = parse_binary(tighter);
+					const V rhs = parse_binary(tighter);
 					_live = live;
-					value = (value != 0 && rhs != 0) ? 1 : 0;
+					value = answer(left && rhs.truth());
+				} break;
+				case binary_op::logical_xor: {
+					// zsh's `^^`: both sides always count. Not an operator elsewhere.
+					if (!zsh()) {
+						_p -= t.length;
+						trailing_failure();
+						return {};
+					}
+					const V rhs = parse_binary(tighter);
+					value = answer(value.truth() != rhs.truth());
 				} break;
 				case binary_op::div:
 				case binary_op::mod: {
-					const int64_t divisor = parse_binary(tighter);
-					if (divisor == 0) {
+					const V divisor = parse_binary(tighter);
+					if (!(value.is_float || divisor.is_float) && divisor.i == 0) {
 						if (divide_by_zero())
-							return 0;
+							return {};
 						// Returning would abandon the rest of a skipped operand mid-text,
 						// and what was left of it would fail the expression that skipped it.
-						value = 0;
+						value = {};
 					} else {
-						value = t.op == binary_op::div ? wrap_div(value, divisor)
-						                               : wrap_mod(value, divisor);
+						value = divide(t.op, value, divisor);
 					}
 				} break;
 				default: {
-					const int64_t rhs = parse_binary(tighter);
-					value = apply_binary(t.op, value, rhs);
+					const V rhs = parse_binary(tighter);
+					value = binary(t.op, value, rhs);
 				} break;
 			}
 		}
 	}
 
-	[[nodiscard]] static int64_t apply_binary(binary_op op, int64_t a, int64_t b) noexcept {
-		switch (op) {
-			case binary_op::bit_or: return a | b;
-			case binary_op::bit_xor: return a ^ b;
-			case binary_op::bit_and: return a & b;
-			case binary_op::eq: return a == b ? 1 : 0;
-			case binary_op::ne: return a != b ? 1 : 0;
-			case binary_op::lt: return a < b ? 1 : 0;
-			case binary_op::le: return a <= b ? 1 : 0;
-			case binary_op::gt: return a > b ? 1 : 0;
-			case binary_op::ge: return a >= b ? 1 : 0;
-			case binary_op::shl: return static_cast<int64_t>(static_cast<uint64_t>(a) << (b & 63));
-			case binary_op::shr: return a >> (b & 63);
-			case binary_op::add: return wrap_add(a, b);
-			case binary_op::sub: return wrap_sub(a, b);
-			case binary_op::mul: return wrap_mul(a, b);
-			default: return b;
-		}
-	}
-
-	int64_t parse_unary() noexcept {
+	V parse_unary() noexcept {
 		const nesting level{*this};
 		if (level.too_deep)
-			return 0;
+			return {};
 		skip_blanks();
 		if (_p == _end) {
-			fail("unexpected end of expression");
-			return 0;
+			fail_expected("unexpected end of expression", "operand");
+			return {};
 		}
 		const char c = *_p;
+		// The two operands nearly every expression is made of, before the switch.
+		if (is_digit(c))
+			return parse_number();
+		if (is_name_first(c)) {
+			const char* const stop = name_end(_p + 1);
+			const std::string_view name{_p, static_cast<size_t>(stop - _p)};
+			_p = stop;
+			if (name.size() == 3 && zsh()) [[unlikely]] {
+				V constant;
+				if (named_constant(name, constant))
+					return constant;
+			}
+			if (_p != _end && *_p == '[') [[unlikely]]
+				return element_operand(name);
+			return named_operand(name);
+		}
 		switch (c) {
 			case '+':
 			case '-': {
@@ -617,57 +1211,135 @@ private:
 						++at;
 					if (at != _end && is_name_first(*at)) {
 						const char* const stop = name_end(at + 1);
-						const std::string_view name{at, static_cast<size_t>(stop - at)};
+						lvalue lv{std::string_view{at, static_cast<size_t>(stop - at)}};
 						_p = stop;
-						const int64_t value = c == '+' ? wrap_add(read_variable(name), 1)
-						                               : wrap_sub(read_variable(name), 1);
-						store(name, value);
+						if (_p != _end && *_p == '[' && (++_p, !subscript(lv)))
+							return {};
+						V value = stepped(read_lvalue(lv), c == '+');
+						store(lv, value);
+						// `++a++`: what `++a` answers is a value, not a variable.
+						const char after = peek();
+						if ((after == '+' || after == '-') && peek(1) == after) {
+							fail_lvalue();
+							return {};
+						}
 						return value;
 					}
 				}
 				++_p;
-				return c == '-' ? wrap_neg(parse_unary()) : parse_unary();
+				const V operand = parse_unary();
+				if (c == '+')
+					return operand;
+				return operand.is_float ? make_real(-operand.d)
+				                        : V{wrap_neg(operand.i)};
 			}
-			case '!': ++_p; return parse_unary() == 0 ? 1 : 0;
-			case '~': ++_p; return ~parse_unary();
+			case '!': ++_p; return answer(!parse_unary().truth());
+			case '~': ++_p; return V{~parse_unary().as_integer()};
 			case '(': {
 				++_p;
-				const int64_t value = parse_comma();
-				if (!take(')'))
-					fail("expected ')'");
+				const V value = parse_comma();
+				if (!take(')')) {
+					if (classify_assignment(_p, _end).length != 0)
+						fail_words("expected ')'", "bad math expression: lvalue required");
+					else
+						fail_words("expected ')'", "bad math expression: ')' expected");
+				}
 				return value;
 			}
+			case '#':
+				if (zsh())
+					return character_code();
+				break;
+			case '[':
+				if (zsh())
+					return output_format();
+				break;
+			case '.':
+				if (zsh() && is_digit(peek(1)))
+					return number_slowly(_p);
+				break;
 			default: break;
 		}
-		if (c >= '0' && c <= '9')
-			return parse_number();
-		if (is_name_first(c)) {
-			const char* const stop = name_end(_p + 1);
-			const std::string_view name{_p, static_cast<size_t>(stop - _p)};
-			_p = stop;
-			return name_operand(name);
-		}
-		fail("unexpected character");
-		return 0;
+		operand_failure();
+		return {};
+	}
+
+	// `name[index]` as an operand, `_p` on the `[`.
+	[[gnu::noinline]] V element_operand(std::string_view name) noexcept {
+		lvalue lv{name};
+		++_p;
+		if (!subscript(lv))
+			return {};
+		return operand(lv);
 	}
 
 	// A name read as an operand, `_p` just past it. Variables are read WITHOUT `$`
 	// inside arithmetic, and an unset or non-numeric one is 0 rather than an
 	// error - which is what lets `i=$((i+1))` work without initialising i.
-	int64_t name_operand(std::string_view name) noexcept {
-		const int64_t value = read_variable(name);
+	[[gnu::always_inline]] V named_operand(std::string_view name) noexcept {
+		const V value = read_variable(name);
 		// `name++` and `name--` answer the old value (#273). Blanks may come
 		// between, as in bash and zsh.
 		skip_blanks();
 		const char c = peek();
 		if ((c == '+' || c == '-') && peek(1) == c) {
 			_p += 2;
-			store(name, c == '+' ? wrap_add(value, 1) : wrap_sub(value, 1));
+			V next = stepped(value, c == '+');
+			store_variable(name, next);
 		}
 		return value;
 	}
 
-	int64_t parse_number() noexcept {
+	// The same for an element.
+	[[gnu::noinline]] V operand(const lvalue& lv) noexcept {
+		const V value = read_lvalue(lv);
+		skip_blanks();
+		const char c = peek();
+		if ((c == '+' || c == '-') && peek(1) == c) {
+			_p += 2;
+			V next = stepped(value, c == '+');
+			store(lv, next);
+		}
+		return value;
+	}
+
+	// A constant, as forcefloat reads it.
+	[[nodiscard]] V constant(uint64_t magnitude) const noexcept {
+		// forcefloat always takes the wide pass.
+		if constexpr (Wide) {
+			if ((_mode & arith_force_float) != 0) [[unlikely]]
+				return arith_value::real(static_cast<double>(magnitude));
+		}
+		return V{static_cast<int64_t>(magnitude)};
+	}
+
+	[[nodiscard]] static uint64_t literal_limit() noexcept {
+		// The limit comes from the numeric policy table (#63) rather than from an
+		// INT64_MAX written out here, so this site and the fourteen others answer
+		// one question in one place. Saturating is still THIS caller's choice: the
+		// mechanism reports that the value ran past the range and hands back the
+		// clamped magnitude, and what that means is decided here.
+		return static_cast<uint64_t>(policy_for(numeric_site::arithmetic_literal).high);
+	}
+
+	// THE CONSTANT EVERY LOOP COUNTER IS: decimal, no leading `0`, and no byte
+	// after it that a longer constant could continue with. Both readings take
+	// it with one scan and one table look; everything else is read below.
+	[[gnu::always_inline]] V parse_number() noexcept {
+		if (*_p != '0') [[likely]] {
+			const digit_run run = scan_digits(rest(), 10, literal_limit());
+			const char* const after = _p + run.consumed;
+			if (after == _end || !kContinuesConstant[static_cast<unsigned char>(*after)]) [[likely]] {
+				_p = after;
+				return constant(run.value);
+			}
+		}
+		return any_number();
+	}
+
+	[[gnu::noinline]] V any_number() noexcept {
+		if (zsh())
+			return zsh_number();
 		// C bases, as POSIX requires: 0x hex, leading 0 octal, otherwise decimal.
 		// Without octalzeroes a leading 0 is decimal, as in zsh (#339).
 		uint64_t base = 10;
@@ -686,38 +1358,364 @@ private:
 		// literal ends where it ends, and stopping early would leave the rest of it
 		// behind to be parsed as though it were operators, turning a representable
 		// answer into a syntax error.
-		//
-		// The limit comes from the numeric policy table (#63) rather than from an
-		// INT64_MAX written out here, so this site and the fourteen others answer
-		// one question in one place. Saturating is still THIS caller's choice: the
-		// mechanism reports that the value ran past the range and hands back the
-		// clamped magnitude, and what that means is decided here.
-		const uint64_t limit =
-			static_cast<uint64_t>(policy_for(numeric_site::arithmetic_literal).high);
-		const digit_run run =
-			scan_digits(std::string_view{_p, static_cast<size_t>(_end - _p)}, base, limit);
+		const digit_run run = scan_digits(rest(), base, literal_limit());
 		_p += run.consumed;
 		// "0x" with nothing after it names no number. A bare "0" is a valid decimal
 		// zero and the octal branch above has already eaten its leading digit, so
 		// only the hex prefix can leave the scan with nothing to read.
 		if (run.consumed == 0 && base == 16)
 			fail("malformed number");
-		return static_cast<int64_t>(run.value);
+		// bash's `base#digits`: `16#ff`, `2#101`.
+		if (base == 10 && peek() == '#') [[unlikely]]
+			return based(run.value, false);
+		return V{static_cast<int64_t>(run.value)};
+	}
+
+	// `base#digits`, `_p` at the `#`.
+	V based(uint64_t base, bool underscores) noexcept {
+		++_p;
+		if (base < 2 || base > 36) {
+			fail_base(base);
+			return {};
+		}
+		const digit_run run = underscores ? scan_digits_underscored(rest(), base, literal_limit())
+		                                  : scan_digits(rest(), base, literal_limit());
+		_p += run.consumed;
+		return constant(run.value);
+	}
+
+	// A constant as zsh reads one: `0x` and `0b` prefixes, `_` among the
+	// digits, `base#digits`, and a float when a `.` or an exponent follows the
+	// digits. The plain decimal integer every loop counter is costs one scan
+	// and one look at the byte after it.
+	V zsh_number() noexcept {
+		const char* const start = _p;
+		if (*_p == '0' && _p + 1 < _end) [[unlikely]] {
+			const char x = static_cast<char>(_p[1] | 0x20);
+			if (x == 'x' || x == 'b') {
+				_p += 2;
+				const digit_run run =
+					scan_digits_underscored(rest(), x == 'x' ? 16 : 2, literal_limit(), true);
+				_p += run.consumed;
+				return constant(run.value);
+			}
+		}
+		const digit_run run = scan_digits(rest(), 10, literal_limit());
+		const char* const after = _p + run.consumed;
+		if (after != _end) {
+			switch (*after) {
+				case '.':
+				case 'e':
+				case 'E':
+				case '_': return number_slowly(start);
+				case '#':
+					_p = after;
+					return based(run.value, true);
+				default: break;
+			}
+		}
+		if ((_mode & arith_octal_zeroes) != 0 && *start == '0' && run.consumed > 1) [[unlikely]] {
+			// octalzeroes: the run again in base 8, which stops at an 8 or a 9
+			// and leaves it for the caller to refuse.
+			const digit_run octal = scan_digits(rest(), 8, literal_limit());
+			_p += octal.consumed;
+			return constant(octal.value);
+		}
+		_p = after;
+		return constant(run.value);
+	}
+
+	// The constants zsh_number sends here: a float, or digits with `_` in them.
+	[[gnu::noinline]] V number_slowly(const char* start) noexcept {
+		const char* q = start;
+		while (q != _end && (is_digit(*q) || *q == '_'))
+			++q;
+		if (q != _end && (*q == '.' || *q == 'e' || *q == 'E')) {
+			const float_run f = scan_float(rest(), true);
+			if (f.consumed == 0) {
+				fail("bad floating point constant");
+				return {};
+			}
+			_p = start + f.consumed;
+			if (_p != _end && *_p == '.') {
+				fail("bad floating point constant");
+				return {};
+			}
+			return make_real(f.value);
+		}
+		const uint64_t base = (_mode & arith_octal_zeroes) != 0 && *start == '0' ? 8 : 10;
+		const digit_run run = scan_digits_underscored(rest(), base, literal_limit());
+		_p += run.consumed;
+		if (base == 10 && peek() == '#')
+			return based(run.value, true);
+		return constant(run.value);
+	}
+
+	// zsh's `#name` and `##c`: the code of a character. `##` takes the
+	// next character, as a key binding spells one (`##\C-a`, `##^A`, `##\e`);
+	// `#name` the first character of name's value. `#` alone is 0.
+	[[gnu::noinline]] V character_code() noexcept {
+		++_p;
+		if (_p != _end && (*_p == '#' || *_p == '\\')) {
+			if (*_p == '#')
+				++_p;
+			if (_p == _end) {
+				fail_words("character missing after ##",
+				           "bad math expression: character missing after ##");
+				return {};
+			}
+			return V{read_key()};
+		}
+		if (_p == _end || !is_name_first(*_p))
+			return {};
+		const char* const stop = name_end(_p + 1);
+		const std::string_view name{_p, static_cast<size_t>(stop - _p)};
+		_p = stop;
+		std::string_view text;
+		if (!_live || !_vars.read_text(name, text) || text.empty())
+			return {};
+		return V{static_cast<int64_t>(grapheme::decode(text, 0).cp)};
+	}
+
+	// One key as zsh's getkeystring reads it for `##`.
+	int64_t read_key() noexcept {
+		const char c = *_p;
+		if (c == '^' && _p + 1 < _end) {
+			const char k = _p[1];
+			_p += 2;
+			return k == '?' ? 127 : (k & 0x1f);
+		}
+		if (c == '\\' && _p + 1 < _end) {
+			const char e = _p[1];
+			if ((e == 'C' || e == 'M') && peek(2) == '-' && _p + 3 < _end) {
+				_p += 3;
+				const int64_t k = read_key();
+				return e == 'M' ? (k | 0x80) : (k == '?' ? 127 : (k & 0x1f));
+			}
+			_p += 2;
+			switch (e) {
+				case 'a': return 7;
+				case 'b': return 8;
+				case 'e':
+				case 'E': return 27;
+				case 'f': return 12;
+				case 'n': return 10;
+				case 'r': return 13;
+				case 't': return 9;
+				case 'v': return 11;
+				case 'x': {
+					const digit_run run = scan_digits(rest().substr(0, 2), 16, 255);
+					_p += run.consumed;
+					return static_cast<int64_t>(run.value);
+				}
+				default:
+					if (e >= '0' && e <= '7') {
+						--_p;
+						const digit_run run = scan_digits(rest().substr(0, 3), 8, 255);
+						_p += run.consumed;
+						return static_cast<int64_t>(run.value);
+					}
+					return static_cast<unsigned char>(e);
+			}
+		}
+		const grapheme::decoded d = grapheme::decode(rest(), 0);
+		_p += d.length != 0 ? d.length : 1;
+		return d.valid ? static_cast<int64_t>(d.cp) : static_cast<unsigned char>(c);
+	}
+
+	// zsh's `[#base]`, `[##base]` and `[#base_group]`: how the answer is
+	// printed, not a value - the operand after it is. `[base]digits` is zsh's
+	// old spelling of `base#digits`.
+	[[gnu::noinline]] V output_format() noexcept {
+		++_p;
+		const auto bad = [this] {
+			fail_words("bad output format", "bad output format specification");
+			return V{};
+		};
+		if (_p != _end && is_digit(*_p)) {
+			const digit_run base = scan_digits(rest(), 10, 1000);
+			_p += base.consumed;
+			if (_p == _end || *_p != ']')
+				return bad();
+			++_p;
+			if (base.value < 2 || base.value > 36) {
+				fail_base(base.value);
+				return {};
+			}
+			const digit_run run = scan_digits(rest(), base.value, literal_limit());
+			_p += run.consumed;
+			return constant(run.value);
+		}
+		if (_p == _end || *_p != '#')
+			return bad();
+		++_p;
+		const bool bare = _p != _end && *_p == '#';
+		if (bare)
+			++_p;
+		const digit_run base = scan_digits(rest(), 10, 1000);
+		_p += base.consumed;
+		bool grouped = false;
+		uint64_t group = 0;
+		if (_p != _end && *_p == '_') {
+			++_p;
+			grouped = true;
+			const digit_run size = scan_digits(rest(), 10, 100);
+			_p += size.consumed;
+			group = size.consumed != 0 ? size.value : 3;
+		}
+		if ((base.consumed == 0 && !grouped) || _p == _end || *_p != ']')
+			return bad();
+		++_p;
+		if (base.consumed != 0 && (base.value < 2 || base.value > 36)) {
+			fail_base(base.value);
+			return {};
+		}
+		_out_spec = true;
+		_out_base = static_cast<uint8_t>(base.consumed != 0 ? base.value : 0);
+		_out_bare = bare;
+		_out_group = static_cast<uint8_t>(group);
+		skip_blanks();
+		if (_p == _end)
+			return {};  // `[#16]` alone is zero in that base
+		return parse_unary();
 	}
 };
 
+// `_` between every `group` digits of `digits`, counted from the right when
+// `from_right`.
+size_t put_grouped(std::string_view digits, uint8_t group, bool from_right, char* out,
+                   size_t capacity) noexcept {
+	size_t n = 0;
+	for (size_t i = 0; i < digits.size() && n + 1 < capacity; ++i) {
+		const size_t position = from_right ? digits.size() - i : i;
+		if (i != 0 && position % group == 0 && n + 2 < capacity)
+			out[n++] = '_';
+		out[n++] = digits[i];
+	}
+	return n;
+}
+
 } // namespace
+
+size_t format_float(double value, char kind, int precision, char* out, size_t capacity) noexcept {
+	if (capacity == 0)
+		return 0;
+	if (value != value)
+		return static_cast<size_t>(std::snprintf(out, capacity, "NaN"));
+	if (value == HUGE_VAL || value == -HUGE_VAL)
+		return static_cast<size_t>(std::snprintf(out, capacity, "%sInf", value < 0 ? "-" : ""));
+	int n = 0;
+	if (kind == 'e')
+		n = std::snprintf(out, capacity, "%.*e", precision > 0 ? precision - 1 : 0, value);
+	else if (kind == 'f')
+		n = std::snprintf(out, capacity, "%.*f", precision, value);
+	else
+		n = std::snprintf(out, capacity, "%.17g", value);
+	if (n < 0)
+		return 0;
+	size_t length = static_cast<size_t>(n) < capacity ? static_cast<size_t>(n) : capacity - 1;
+	// zsh's default form says it is a float: `3.`, never `3`.
+	if (kind == 0 && std::memchr(out, '.', length) == nullptr &&
+	    std::memchr(out, 'e', length) == nullptr && length + 1 < capacity) {
+		out[length++] = '.';
+		out[length] = '\0';
+	}
+	return length;
+}
+
+size_t format_arithmetic(int64_t value, const arithmetic_format& f, char* out,
+                         size_t capacity) noexcept {
+	if (f.is_float && f.base == 0) {
+		char plain[64];
+		const size_t n = format_float(f.real, 0, 0, plain, sizeof plain);
+		const std::string_view text{plain, n};
+		if (f.group == 0 || text.find_first_of("eIN") != std::string_view::npos) {
+			const size_t m = n < capacity ? n : capacity - 1;
+			std::memcpy(out, plain, m);
+			return m;
+		}
+		// zsh groups the whole part from the point leftward and the fraction
+		// from the point rightward: 610_351.562_5.
+		size_t at = 0;
+		size_t k = 0;
+		if (text[0] == '-')
+			out[k++] = '-', at = 1;
+		const size_t point = text.find('.');
+		k += put_grouped(text.substr(at, point - at), f.group, true, out + k, capacity - k);
+		if (k + 1 < capacity)
+			out[k++] = '.';
+		k += put_grouped(text.substr(point + 1), f.group, false, out + k, capacity - k);
+		return k;
+	}
+	const int64_t v = value;
+	const uint64_t magnitude = v < 0 ? uint64_t{0} - static_cast<uint64_t>(v) : static_cast<uint64_t>(v);
+	const unsigned base = f.base != 0 ? f.base : 10;
+	char digits[72];
+	size_t d = sizeof digits;
+	uint64_t m = magnitude;
+	do {
+		const auto digit = static_cast<unsigned>(m % base);
+		digits[--d] = static_cast<char>(digit < 10 ? '0' + digit : 'A' + digit - 10);
+		m /= base;
+	} while (m != 0);
+	size_t k = 0;
+	if (v < 0)
+		out[k++] = '-';
+	if (f.base != 0 && !f.bare) {
+		if (f.c_bases && base == 16)
+			k += static_cast<size_t>(std::snprintf(out + k, capacity - k, "0x"));
+		else if (f.c_bases && base == 8 && f.octal_zeroes)
+			k += static_cast<size_t>(std::snprintf(out + k, capacity - k, "0"));
+		else
+			k += static_cast<size_t>(std::snprintf(out + k, capacity - k, "%u#", base));
+	}
+	const std::string_view text{digits + d, sizeof digits - d};
+	if (f.group != 0)
+		return k + put_grouped(text, f.group, true, out + k, capacity - k);
+	const size_t n = text.size() < capacity - k ? text.size() : capacity - k - 1;
+	std::memcpy(out + k, text.data(), n);
+	return k + n;
+}
 
 arithmetic_result evaluate(std::string_view expression,
                            arithmetic_variables& vars) noexcept {
-	evaluator e{expression, vars, vars.arithmetic_mode()};
-	return e.run();
+	arithmetic_result r;
+	evaluate_into(expression, vars, vars.arithmetic_mode(), r);
+	return r;
 }
 
 arithmetic_result evaluate(std::string_view expression, arithmetic_variables& vars,
                            uint8_t mode) noexcept {
-	evaluator e{expression, vars, mode};
-	return e.run();
+	arithmetic_result r;
+	evaluate_into(expression, vars, mode, r);
+	return r;
+}
+
+// The integer pass, and the wide one when it gives way (see evaluator).
+// forcefloat makes every constant a float, so it starts wide.
+namespace {
+// Each pass in a frame of its own, so the integer one pays for none of the
+// wide one's registers and evaluate_into keeps only what a retry needs.
+[[gnu::noinline]] bool run_wide(std::string_view expression, arithmetic_variables& vars,
+                                uint8_t mode, arithmetic_result& out,
+                                arithmetic_format* format) noexcept {
+	return evaluator<true>{expression, vars, mode}.run(out, format);
+}
+[[gnu::noinline]] bool run_narrow(std::string_view expression, arithmetic_variables& vars,
+                                  uint8_t mode, arithmetic_result& out,
+                                  arithmetic_format* format) noexcept {
+	return evaluator<false>{expression, vars, mode}.run(out, format);
+}
+} // namespace
+
+void evaluate_into(std::string_view expression, arithmetic_variables& vars, uint8_t mode,
+                   arithmetic_result& out, arithmetic_format* format) noexcept {
+	if ((mode & arith_force_float) != 0) [[unlikely]] {
+		(void)run_wide(expression, vars, mode, out, format);
+		return;
+	}
+	if (!run_narrow(expression, vars, mode, out, format)) [[unlikely]]
+		(void)run_wide(expression, vars, mode, out, format);
 }
 
 } // namespace lesh::runtime

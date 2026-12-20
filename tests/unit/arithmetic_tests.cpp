@@ -544,3 +544,92 @@ TEST(ArithmeticLookups, EachReadIsOneLookup) {
 	EXPECT_EQ(r.value, 12);
 	EXPECT_EQ(counting.lookups, 2);
 }
+
+// zsh's arithmetic: the arith_zsh mode bit, which the zsharithmetic
+// option sets. FakeVars reads integers only, so a value read as an expression
+// is exercised through shell_state in the spec corpus instead.
+namespace {
+
+class ZshArithmeticTest : public ::testing::Test {
+protected:
+	FakeVars vars;
+	void SetUp() override { vars.mode = arith_zsh; }
+	arithmetic_result run(std::string_view e) { return evaluate(e, vars); }
+	std::string shown(std::string_view e) {
+		arithmetic_result r;
+		arithmetic_format format{};
+		evaluate_into(e, vars, vars.mode, r, &format);
+		EXPECT_TRUE(r.ok) << e << ": " << (r.error ? r.error : "");
+		if (!r.formatted)
+			return std::to_string(r.value);
+		char text[kArithmeticTextMax];
+		return std::string(text, format_arithmetic(r.value, format, text, sizeof text));
+	}
+	std::string zsh_error(std::string_view e) {
+		const arithmetic_result r = run(e);
+		EXPECT_FALSE(r.ok) << e;
+		return r.zsh_error != nullptr ? r.zsh_error : "";
+	}
+};
+
+} // namespace
+
+TEST_F(ZshArithmeticTest, FloatingPointConstantsAndOperators) {
+	EXPECT_EQ(shown("1.5"), "1.5");
+	EXPECT_EQ(shown("3.0 / 2"), "1.5");
+	EXPECT_EQ(shown("7 / 2"), "3") << "two integers stay integer";
+	EXPECT_EQ(shown("7 / 2."), "3.5");
+	EXPECT_EQ(shown("1e3"), "1000.");
+	EXPECT_EQ(shown("0.1 + 0.2"), "0.30000000000000004");
+	EXPECT_EQ(shown("2 ** -1"), "0.5");
+	EXPECT_EQ(shown("1.5 < 2"), "1") << "a comparison answers an integer";
+	EXPECT_EQ(run("7.9").value, 7) << "the integer field truncates";
+}
+
+TEST_F(ZshArithmeticTest, InfinityAndNaN) {
+	EXPECT_EQ(shown("1.0 / 0"), "Inf");
+	EXPECT_EQ(shown("-1.0 / 0"), "-Inf");
+	EXPECT_EQ(shown("NaN"), "NaN");
+	EXPECT_EQ(zsh_error("1 / 0"), "division by zero") << "integers still refuse";
+}
+
+TEST_F(ZshArithmeticTest, ConstantsAndOutputBases) {
+	EXPECT_EQ(shown("0b101"), "5");
+	EXPECT_EQ(shown("1_000"), "1000");
+	EXPECT_EQ(shown("36#z"), "35");
+	EXPECT_EQ(shown("[#16] 255"), "16#FF");
+	EXPECT_EQ(shown("[##16] 255"), "FF");
+	EXPECT_EQ(shown("[#_] 1234567"), "1_234_567");
+	vars.mode |= arith_c_bases;
+	EXPECT_EQ(shown("[#16] 255"), "0xFF");
+}
+
+TEST_F(ZshArithmeticTest, CharacterCodesAndLogicalXor) {
+	EXPECT_EQ(shown("##A"), "65");
+	EXPECT_EQ(shown("##^A"), "1");
+	EXPECT_EQ(shown("1 ^^ 1"), "0");
+	EXPECT_EQ(shown("1 ^^ 0"), "1");
+}
+
+TEST_F(ZshArithmeticTest, ForceFloatReadsConstantsAsFloat) {
+	vars.mode |= arith_force_float;
+	EXPECT_EQ(shown("1 / 2"), "0.5");
+}
+
+TEST_F(ZshArithmeticTest, BlankIsZeroAndErrorsAreWordedAsZshWordsThem) {
+	EXPECT_EQ(zsh_error("  "), "bad math expression: empty string") << "a subscript, say";
+	vars.mode |= arith_blank_zero;
+	EXPECT_EQ(shown(""), "0") << "`$(( ))` and `(( ))`";
+	EXPECT_EQ(shown("  "), "0");
+	EXPECT_EQ(zsh_error("1 +"), "bad math expression: operand expected at end of string");
+	EXPECT_EQ(zsh_error("3 4"), "bad math expression: operator expected at `4'");
+	EXPECT_EQ(zsh_error("1 ? 2"), "bad math expression: ':' expected");
+}
+
+TEST_F(ArithmeticTest, ZshSyntaxIsRefusedWithoutTheZshBit) {
+	EXPECT_TRUE(fails("1.5"));
+	EXPECT_TRUE(fails("1 ^^ 0"));
+	EXPECT_TRUE(fails("[#16] 255"));
+	EXPECT_TRUE(fails("0b101"));
+	EXPECT_EQ(eval("16#ff"), 255) << "bash's base#digits";
+}

@@ -216,7 +216,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-constexpr std::array<builtin_descriptor, 58> kBuiltinRegistry = {{
+constexpr std::array<builtin_descriptor, 60> kBuiltinRegistry = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -375,6 +375,13 @@ constexpr std::array<builtin_descriptor, 58> kBuiltinRegistry = {{
 	{"integer", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "integer [-glLmpRrUuxZ] [name[=value]...]",
 	 builtin_output::declares},
+	// zsh's `float` is `typeset -E`; `let` evaluates each argument as
+	// arithmetic, as `(( ))` does one.
+	{"float", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "float [-EFglmprux] [name[=value]...]",
+	 builtin_output::declares},
+	{"let", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "let arg...", builtin_output::silent},
 	{"local", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "local [-ailLmpRrUuxZ] [name[=value]...]",
 	 builtin_output::declares},
