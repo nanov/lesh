@@ -216,7 +216,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-constexpr std::array<builtin_descriptor, 51> kBuiltinRegistry = {{
+constexpr std::array<builtin_descriptor, 53> kBuiltinRegistry = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -259,6 +259,11 @@ constexpr std::array<builtin_descriptor, 51> kBuiltinRegistry = {{
 	// and never by pathname: there is no `/usr/bin/bind` it could stand in for,
 	// and its whole purpose is to change the shell it runs in.
 	{"bind", builtin_kind::regular, builtin_home::table},
+	// zsh's spellings of the same surface (#369), by name for `bind`'s reason.
+	{"bindkey", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "bindkey [-evaR] [-M keymap] [-lLrsAN] [key [widget]]..."},
+	{"zle", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "zle -N widget [function] | -l [-L] | -D widget... | widget"},
 	{"cd", builtin_kind::regular, builtin_home::table},
 	// zsh's directory stack (#347), reported by name for `cd`'s reason: each
 	// exists to move the shell it runs in.
@@ -778,6 +783,10 @@ builtin_result hash(shell_state& state, char** argv);
 
 // `printf` (#299), defined in builtin_printf.cpp.
 builtin_result builtin_printf(shell_state& state, char** argv);
+
+// zsh's `bindkey` and `zle` (#369), defined in builtin_bindkey.cpp.
+builtin_result builtin_bindkey(shell_state& state, char** argv);
+builtin_result builtin_zle(shell_state& state, char** argv);
 
 // `print` (#294), zsh's, defined in builtin_print.cpp.
 builtin_result builtin_print(shell_state& state, char** argv);
