@@ -669,11 +669,13 @@ used later, it raises. `lesh.run`, `lesh.job` and `lesh.cmd` raise in a
 reactor, and `lesh.sleep` raises because a reactor is not a task. An error is
 reported once per reactor.
 
-A reactor whose Lua runs 25 ms without calling `req:superseded()` is stopped:
+A reactor whose Lua spends 25 ms of CPU time without calling
+`req:superseded()` is stopped:
 `run` raises "ran 25 ms without calling req:superseded(), and was stopped",
 which is reported like any other error, and the editor goes on. Each
 `req:superseded()` call starts the 25 ms again, so a long walk that polls is
-never stopped. A `pcall` inside `run` cannot keep it running. The check is a
+never stopped. Time the thread spends off the core, on a loaded machine, does
+not count. A `pcall` inside `run` cannot keep it running. The check is a
 count hook, so it covers interpreted code only: a loop compiled by `lesh.jit`
 is not stopped until it calls a function that is not compiled. While a hook set
 with `debug.sethook` is in place, the check is off.
