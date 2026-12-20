@@ -859,6 +859,23 @@ private:
 	// either end that a separator leaves - `"${=x}"` on ` a ` is three fields.
 	void split_quoted(std::string_view value, expand_context ctx,
 	                  tl::arena_array<std::string_view>& out) noexcept;
+	// zsh's `${^name}` and rcexpandparam: each element of the parameter's
+	// value, in a word of its own with the text around it. `elements` is the
+	// parameter's spec (`name`, `name[sub]`, `(flags)name`), `end` where the
+	// segment stops in `text`; the rest of `text` is consumed. Out of line.
+	[[gnu::noinline, gnu::cold]] void expand_rc(std::string_view text, size_t end,
+	                                            std::string_view elements, expand_context ctx,
+	                                            tl::arena_array<std::string_view>& out,
+	                                            expansion_status& status) noexcept;
+	[[nodiscard, gnu::noinline, gnu::cold]] bool expand_rc_option(
+		std::string_view text, size_t at, size_t length, std::string_view body,
+		std::string_view pbody, expand_context ctx, tl::arena_array<std::string_view>& out,
+		expansion_status& status) noexcept;
+	// Expands `text` to finished fields in `out` with the caller's field put
+	// aside, as expand_to_value does for one value.
+	void expand_isolated(std::string_view text, expand_context ctx,
+	                     tl::arena_array<std::string_view>& out,
+	                     expansion_status& status) noexcept;
 	// A `${...}` body the parse refused that is one of the forms not opening
 	// with a name: the switches (#351) and the index list (#348). False when
 	// it is none of them, and the caller reports a bad substitution.
@@ -992,6 +1009,10 @@ private:
 	size_t _pattern_first_field = 0;
 	// Whether _pattern holds this field. False means "the field IS its pattern".
 	bool _field_escaped = false;
+	// Whether an rc expansion (`${^a}`) took place in the text just expanded.
+	bool _rc_used = false;
+	// Set while a `${^^a}` expands its parameter, which rcexpandparam leaves alone.
+	bool _rc_off = false;
 
 	// Whether the text just expanded held a `"$@"` with no positional parameters,
 	// and whether it held anything else. POSIX: `"$@"` with nothing to expand

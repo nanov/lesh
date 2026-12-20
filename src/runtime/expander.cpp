@@ -1191,6 +1191,9 @@ expansion_status expander::parse_subscript_flags(std::string_view inner, char& h
 	// (#365), so the text is data; on anything else they are `(r)` and `(R)`.
 	const bool subject = found == 'k' || found == 'K';
 	const bool was_fatal = _fatal_error;
+	// The pattern is not content of the quotes around the expansion: a
+	// search that finds nothing in `"${(@)h[(I)x]}"` is no field at all.
+	const bool outer_other = _saw_other_content;
 	pattern = expand_to_value(inner.substr(at + 1),
 	                          expand_context{.split = false,
 	                                         .fields = false,
@@ -1198,6 +1201,7 @@ expansion_status expander::parse_subscript_flags(std::string_view inner, char& h
 	                                         .pattern = !exact && !subject,
 	                                         .literal_values = false,
 	                                         .mode = lex_mode::word_interior});
+	_saw_other_content = outer_other;
 	if (_fatal_error && !was_fatal)
 		return expansion_status::expansion_error;
 	how = found;
@@ -5433,9 +5437,44 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 			case token_kind::seg_parameter: {
 				const std::string_view pbody =
 					parameter_body(without_continuations(body));
+				if (_options.on(zsh_opt::opt::rcexpandparam)) [[unlikely]] {
+					if (expand_rc_option(text, seg.offset, seg.length, body, pbody, ctx, out,
+					                     status)) {
+						lx.seek(static_cast<uint32_t>(text.size()));
+						segment_is_content = false;
+						break;
+					}
+				}
 				parsed_parameter p = parse_parameter(pbody);
 
 				if (p.op == param_op::invalid) [[unlikely]] {
+					// zsh's `${^a}`: an element per word; `${^^a}` turns
+					// rcexpandparam off for the one expansion, and in quotes
+					// neither does anything.
+					if (pbody.size() > 1 && pbody[0] == '^' &&
+					    !_options.on(zsh_opt::opt::posixidentifiers)) {
+						if (pbody[1] != '^' && ctx.fields && !ctx.double_quoted) {
+							expand_rc(text, seg.offset + seg.length, pbody.substr(1), ctx, out,
+							          status);
+							lx.seek(static_cast<uint32_t>(text.size()));
+							segment_is_content = false;
+							break;
+						}
+						const std::string_view spec = pbody.substr(pbody[1] == '^' ? 2 : 1);
+						char* const plain = _blocks.take(spec.size() + 3, 1);
+						plain[0] = '$';
+						plain[1] = '{';
+						copy_bytes(plain + 2, spec.data(), spec.size());
+						plain[spec.size() + 2] = '}';
+						const bool was_off = _rc_off;
+						_rc_off = pbody[1] == '^';
+						const expansion_status s =
+							expand_text(std::string_view{plain, spec.size() + 3}, ctx, out);
+						_rc_off = was_off;
+						if (s != expansion_status::ok)
+							status = s;
+						break;
+					}
 					// A body the parse refuses may be one of the forms that do not
 					// open with a name - `${=x}`, `${~x}` (#351), `${!a[@]}` (#348) -
 					// asked out of line, so they cost the common path nothing.
@@ -6133,6 +6172,144 @@ std::string_view expander::expand_value(std::string_view text,
 			break;
 	}
 	return expand_to_value(text, ctx);
+}
+
+// Under rcexpandparam, a named parameter, braced or not and with its
+// subscripts, goes to expand_rc. False for anything else - `$1`, `${#x}`,
+// `${^x}`, a quoted one - which goes its usual way.
+bool expander::expand_rc_option(std::string_view text, size_t at, size_t length,
+                                std::string_view body, std::string_view pbody, expand_context ctx,
+                                tl::arena_array<std::string_view>& out,
+                                expansion_status& status) noexcept {
+	if (!ctx.fields || ctx.double_quoted || _rc_off)
+		return false;
+	std::string_view spec;
+	size_t end = at + length;
+	if (body.size() > 1 && body[1] == '{') {
+		if (pbody.empty() || (pbody[0] != '(' && !lesh::string_utils::is_valid_var_name_first_char(
+		                                            static_cast<unsigned char>(pbody[0]))))
+			return false;
+		spec = pbody;
+	} else {
+		if (body.size() < 2 ||
+		    !lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(body[1])))
+			return false;
+		// Unbraced, the spec runs on past the segment: `$a[2,3]`.
+		end = switched_unbraced_end(text, at + 1, false);
+		if (end <= at + 1)
+			return false;
+		spec = text.substr(at + 1, end - at - 1);
+	}
+	expand_rc(text, end, spec, ctx, out, status);
+	return true;
+}
+
+void expander::expand_isolated(std::string_view text, expand_context ctx,
+                               tl::arena_array<std::string_view>& out,
+                               expansion_status& status) noexcept {
+	tl::arena_array<char>* const outer_current = _current;
+	const bool outer_started = _field_started;
+	const bool outer_globbable = _field_globbable;
+	tl::arena_array<char>* const outer_pattern = _pattern;
+	tl::arena_array<std::string_view>* const outer_pattern_fields = _pattern_fields;
+	const bool outer_escaped = _field_escaped;
+	const split_run outer_run = _run;
+	const bool outer_run_closed = _run_closed_a_field;
+
+	tl::arena_array<char> accumulator{_pool, 64};
+	_current = &accumulator;
+	_field_started = false;
+	_field_globbable = false;
+	_pattern = nullptr;
+	_pattern_fields = nullptr;
+	_field_escaped = false;
+	_run = split_run::none;
+	_run_closed_a_field = false;
+
+	const expansion_status s = expand_text(text, ctx, out);
+	if (s != expansion_status::ok)
+		status = s;
+	std::ignore = finish_field(out);
+	const bool globbable = _field_globbable;
+
+	_current = outer_current;
+	_field_started = outer_started;
+	_field_globbable = outer_globbable || globbable;
+	_pattern = outer_pattern;
+	_pattern_fields = outer_pattern_fields;
+	_field_escaped = outer_escaped;
+	_run = outer_run;
+	_run_closed_a_field = outer_run_closed;
+}
+
+// zsh's rule: every element takes the field being built before it and the
+// first field of what follows, and the rest of what follows stands alone -
+// unless what follows is itself rc-expanded, and then the two multiply.
+// An empty element list takes the whole word with it.
+void expander::expand_rc(std::string_view text, size_t end, std::string_view elements,
+                         expand_context ctx, tl::arena_array<std::string_view>& out,
+                         expansion_status& status) noexcept {
+	// The elements, empty ones kept: `"${(@)spec}"`, the flags joined.
+	const bool flagged = !elements.empty() && elements[0] == '(';
+	const std::string_view open = flagged ? "\"${(@" : "\"${(@)";
+	const std::string_view spec = flagged ? elements.substr(1) : elements;
+	const size_t n = open.size() + spec.size() + 2;
+	char* const quoted = _blocks.take(n, 1);
+	copy_bytes(quoted, open.data(), open.size());
+	copy_bytes(quoted + open.size(), spec.data(), spec.size());
+	quoted[n - 2] = '}';
+	quoted[n - 1] = '"';
+	tl::arena_array<std::string_view> values{_pool, 8};
+	expand_isolated(std::string_view{quoted, n}, ctx, values, status);
+	if (_fatal_error)
+		return;
+
+	const std::string_view rest = text.substr(end);
+	tl::arena_array<std::string_view> after{_pool, 4};
+	_rc_used = false;
+	if (!rest.empty())
+		expand_isolated(rest, ctx, after, status);
+	const bool multiply = _rc_used;
+	_rc_used = true;
+
+	if (values.empty()) {
+		_current->truncate(0);
+		if (_pattern != nullptr)
+			_pattern->truncate(0);
+		_field_started = false;
+		_field_escaped = false;
+		return;
+	}
+	const size_t p = _current->size();
+	char* const prefix = _blocks.take(p == 0 ? 1 : p, 1);
+	copy_bytes(prefix, _current->data(), p);
+	const std::string_view before{prefix, p};
+	if (_pattern != nullptr)
+		_pattern->truncate(0);
+	_field_escaped = false;
+	const auto emit = [&](std::string_view head, std::string_view value, std::string_view tail) {
+		_current->truncate(0);
+		if (head.size() + value.size() + tail.size() == 0)
+			return;
+		copy_bytes(_current->extend(head.size()), head.data(), head.size());
+		copy_bytes(_current->extend(value.size()), value.data(), value.size());
+		copy_bytes(_current->extend(tail.size()), tail.data(), tail.size());
+		_field_started = true;
+		std::ignore = finish_field(out);
+	};
+	if (multiply && !after.empty()) {
+		for (const std::string_view v : values)
+			for (const std::string_view a : after)
+				emit(before, v, a);
+	} else {
+		const std::string_view first = after.empty() ? std::string_view{} : after[0];
+		for (const std::string_view v : values)
+			emit(before, v, first);
+		for (size_t i = 1; i < after.size(); ++i)
+			emit({}, after[i], {});
+	}
+	_current->truncate(0);
+	_field_started = false;
 }
 
 std::string_view expander::expand_to_value(std::string_view text,

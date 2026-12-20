@@ -59,3 +59,15 @@ s=thrimblewuddlefrong; print ${s[(ib.3.)w]} ${s[(ib.10.)w]} ${s[(ib.30.)w]} ${s[
 --- (P) of an Array names its first element's parameter, nested refuses more than one
 s1=foo; s2=bar; v=(s1); print ${(P)v} ${${(P)v}[1,2]}; v=(s1 s2); print ${(P)v}; v=(); print x${(P)v}x
 f() { eval 'print ${${(P)v}[1,3]}'; print $?; }; v=(s1 s2); f
+
+--- ${^a} puts each element in a word with the text around it
+arr=(a "" b); print -l ${^arr} . x${^arr}; print -l "${^arr}"; h=(); print -l a${^h}b .
+
+--- ${^a} beside another array: the first field joins, two rc arrays multiply
+a=(1 2); b=(p q); print a${^a}-${^b}z; print ${^a}${a}; print x${^a}"$b"; print c${a}d c${^^a}d
+
+--- rcexpandparam: unbraced and with subscripts, ${^^a} turns it off, an empty Array takes the word
+setopt rcexpandparam; arr=(a "" b); a=(1 2); print -l $arr .; print -l x$arr[2,3]y; e=(); print -l a ${e} b; s=""; print k$s v; print c${a}d c${^^a}d; x=$a; print $x
+
+--- a search of a hash that finds nothing is no field in quotes
+typeset -A hash; hash=(X x Y y); f() { print $#; }; f "${(@)hash[(I)Z]}"; f x "${hash[(I)Z][@]}"; f "${(@)hash[(I)?]}"
