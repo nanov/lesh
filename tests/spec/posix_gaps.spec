@@ -2155,3 +2155,8 @@ PATH=; echo hi; echo "st=$?"
 
 --- a PATH search does not decide whether pwd is a builtin
 PATH=./nowhere; pwd > /dev/null; echo "st=$?"
+
+# zsh's tied PATH and path (#367) are not sh's: under the sh preset path,
+# fpath and cdpath are ordinary names and a write to one leaves PATH alone.
+--- path, fpath and cdpath are plain variables
+PATH=/usr/bin:/bin; path=/x; fpath=/f; cdpath=/c; echo "$PATH $path $fpath $cdpath"; unset path; echo "$PATH"

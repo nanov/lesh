@@ -60,9 +60,14 @@ namespace write_hooks {
 [[nodiscard]] bool is_count_variable(std::string_view name) noexcept;
 // SAVEHIST and LESH_HISTDIR: a write bumps the history settings' generation.
 [[nodiscard]] bool is_history_setting(std::string_view name) noexcept;
+// zsh's special ties (#367): PATH and path, FPATH and fpath, CDPATH and
+// cdpath, MANPATH and manpath, MODULE_PATH and module_path, MAILPATH and
+// mailpath. True for either side, with both names given back.
+[[nodiscard]] bool special_tie(std::string_view name, std::string_view& scalar,
+                               std::string_view& array) noexcept;
 // The one test set_variable makes of every name: true for each name of
-// editor_console::variable_named, is_count_variable, is_history_setting, and
-// OPTIND, PATH and FUNCNEST - and for no other.
+// editor_console::variable_named, is_count_variable, is_history_setting,
+// special_tie, and OPTIND, PATH and FUNCNEST - and for no other.
 [[nodiscard]] bool has_write_hook(std::string_view name) noexcept;
 } // namespace write_hooks
 
@@ -337,10 +342,17 @@ public:
 		attr_right = 1u << 4,    // -R: right-justified to the width
 		attr_zero = 1u << 5,     // -Z: right-justified, zero-filled
 		attr_unique = 1u << 6,   // -U: an Array keeps the first of equal elements
+		// One side of a `typeset -T` pair (#367). zsh's own ties - PATH and
+		// path, and the rest of kSpecialTies - are known by NAME and never
+		// carry it; see tie_of.
+		attr_tied = 1u << 7,
 	};
 	// The attributes that change how a scalar's value reads.
 	static constexpr uint8_t kValueAttributes =
 		attr_integer | attr_lower | attr_upper | attr_left | attr_right | attr_zero;
+	// The bits that send a scalar write off the plain store: the same one
+	// byte test a write already paid for the value attributes.
+	static constexpr uint8_t kSlowWriteAttributes = kValueAttributes | attr_tied;
 	[[nodiscard]] uint8_t attributes(std::string_view name) const noexcept;
 	// The width -L, -R or -Z justify to; 0 when none was given.
 	[[nodiscard]] uint32_t attribute_width(std::string_view name) const noexcept;
@@ -356,6 +368,56 @@ public:
 	[[nodiscard]] bool is_local(std::string_view name) const noexcept {
 		return binding_level(name) != 0;
 	}
+
+	// --- tied parameters (#367) -------------------------------------------------
+	//
+	// A SCALAR AND AN ARRAY THAT ARE ONE VALUE: `PATH` and `path`, or a pair
+	// `typeset -T VAR var [sep]` made. BOTH SIDES ARE STORED, each as readers
+	// see it, so a read of either - PATH on every command search above all -
+	// is the one hash lookup it always was. The work is on the write: a write
+	// to either side rewrites the other, the scalar the array's elements
+	// joined by the separator, the array the scalar split at it.
+	//
+	// zsh's SPECIAL ties, kSpecialTies, are known by name and are on for the
+	// presets zsh has them in (zsh, csh, and lesh's); `untie_specials` turns
+	// them off once, at startup, for sh, ksh and bash, where the scalar is a
+	// plain variable and the array an ordinary name, as in `zsh --emulate sh`.
+	// A special pair is tied whatever happens to it: unset, it comes back
+	// tied with its next write; local, both sides are local together.
+	//
+	// A USER tie is a pair of bindings, each marked attr_tied: unsetting
+	// either side unsets both and the tie is gone, and a `local` of one side
+	// is a plain variable that hides it, as in zsh. A write to the other side
+	// meanwhile reaches only the visible binding; the hidden one is brought
+	// up to date when the call returns.
+	//
+	// EXPORT FOLLOWS THE SCALAR: only the scalar is ever in the environment,
+	// and `export path` changes nothing a child sees. -U is per side, as in
+	// zsh: it uniquifies the writes made THROUGH that side.
+	struct tie_view {
+		std::string_view scalar;
+		std::string_view array;
+		char separator = ':';
+		bool special = false;
+	};
+	// The tie `name`'s visible binding is a side of, if any.
+	[[nodiscard]] bool tie_of(std::string_view name, tie_view& out) const;
+	enum class tie_refusal : uint8_t {
+		none,
+		special,       // a special parameter tied to anything but its partner
+		itself,        // `typeset -T A A`
+		scalar_tied,   // the scalar is already tied to another array
+	};
+	// `typeset -T scalar array sep`, on the bindings visible now (the builtin
+	// makes them local first inside a function). The scalar keeps a value it
+	// has and the array is that value split; an unset scalar makes both
+	// empty. Tying a pair that is already tied only updates the separator.
+	// An array tied to another scalar is taken from it, the old scalar unset,
+	// as zsh does.
+	[[nodiscard]] tie_refusal tie(std::string_view scalar, std::string_view array, char separator);
+	// The sh, ksh and bash presets, from main before anything runs.
+	void untie_specials() noexcept;
+	[[nodiscard]] bool specials_tied() const noexcept { return _special_ties; }
 
 	// AN ARRAY OPERAND of a declaration builtin (#285): `local f=(a b)`,
 	// `typeset f[2]=x`, `typeset f[2,3]=(y)`. The executor expands it while it
@@ -1588,6 +1650,41 @@ private:
 	void clear_attributes(variable& v, std::string_view name) noexcept;
 	// -U: equal elements after the first are dropped.
 	void make_unique(variable& v);
+
+	// TIES (#367). User pairs; the special ones are a constant table.
+	struct tie_entry {
+		lesh::tl::small_string scalar;
+		lesh::tl::small_string array;
+		char separator = ':';
+	};
+	lesh::tl::vector<tie_entry> _ties;
+	bool _special_ties = true;
+	// The tie `name`'s binding `v` (may be null) is a side of. `hooked` is
+	// has_write_hook(name), which every special name passes.
+	[[nodiscard]] bool tie_for(std::string_view name, const variable* v, bool hooked,
+	                           tie_view& out) const;
+	// The other side rewritten from this one. A user tie's other binding must
+	// be tied itself; a special's is created when absent.
+	void sync_array_from_scalar(const tie_view& t, std::string_view value);
+	void sync_scalar_from_array(const tie_view& t, const variable& array);
+	// A scalar write to either side of `t`: the array side takes it as its
+	// one element.
+	[[nodiscard]] bool write_tied(variable& v, std::string_view name, std::string_view value,
+	                              const tie_view& t);
+	// set_variable's two ways off its plain store: a tied side or a value
+	// attribute on an existing entry, and a special side created anew.
+	enum class write_outcome : uint8_t { plain, written, refused };
+	[[nodiscard]] write_outcome write_slow(variable& v, std::string_view name,
+	                                       std::string_view value, const origin* where,
+	                                       bool hooked);
+	[[nodiscard]] write_outcome create_tied(std::string_view name, std::string_view value,
+	                                        const origin* where, bool exported);
+	// After any Array write: the scalar follows when `v` is tied.
+	void after_array_write(std::string_view name, const variable& v);
+	// Hides one binding; make_local hides a special's partner with it.
+	bool make_local_one(std::string_view name);
+	// zsh's ties of an environment the constructor imported.
+	void tie_specials();
 
 	// THE UNDO LIST (#285). One record per binding a `local` hid, in the order
 	// they were hidden; `_scope_marks[k]` is where call k+1's records start.

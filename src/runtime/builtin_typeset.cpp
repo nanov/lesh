@@ -12,9 +12,12 @@
 // the letter or as the next word, and `-p` takes an optional digit.
 //
 // THE LETTERS LESH HAS NO MODEL FOR ARE REFUSED, NOT HALF-DONE: -A (Maps are
-// not built), -E and -F (no floating point), -T (tied parameters), -h, -H, -t
-// and -f each say they are not supported, status 2, and nothing changes. So is
-// a base after -i other than 10, since lesh's arithmetic reads no `base#n`.
+// not built), -E and -F (no floating point), -h, -H, -t and -f each say they
+// are not supported, status 2, and nothing changes. So is a base after -i
+// other than 10, since lesh's arithmetic reads no `base#n`.
+//
+// -T TIES A SCALAR TO AN ARRAY (#367): `typeset -T VAR var [sep]`, see
+// shell_state::tie. `+T` is refused as zsh refuses it: unset either side.
 //
 // THE LISTINGS ARE zsh's. `-p` prints a declaration that reads back (`typeset
 // -g -a a=( x y )`, `export e=v`, `typeset -R10 r=v`), `-m` prints `name=value`
@@ -90,6 +93,8 @@ struct typeset_opts {
 	int print_style = 0;       // -p1: an Array one element per line
 	bool match = false;        // -m
 	bool match_names = false;  // +m
+	bool tie = false;          // -T
+	bool untie = false;        // +T
 	// Any letter that changes a variable, as opposed to one that lists.
 	[[nodiscard]] bool changes() const noexcept {
 		return on != 0 || off != 0 || array || export_on || export_off || readonly_on ||
@@ -226,7 +231,11 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 					o.match = minus;
 					o.match_names = !minus;
 					break;
-				case 'A': case 'E': case 'F': case 'T': case 'h': case 'H': case 't': case 'f':
+				case 'T':
+					o.tie = minus;
+					o.untie = !minus;
+					break;
+				case 'A': case 'E': case 'F': case 'h': case 'H': case 't': case 'f':
 					complain(state, who, "%c%c: option not supported", minus ? '-' : '+',
 					         *letter);
 					status = 2;
@@ -282,6 +291,12 @@ struct described {
 	uint32_t level = 0;
 	std::string_view value;     // as assigned, for a scalar
 	array_view elements;
+	// A side of a tie (#367): the other side's name, the separator, and the
+	// array's elements, which a declaration of either side prints.
+	bool tied = false;
+	std::string_view partner;
+	char separator = ':';
+	array_view tie_elements;
 };
 
 described describe(const shell_state& state, const shell_state::variable_row& row) {
@@ -297,13 +312,20 @@ described describe(const shell_state& state, const shell_state::variable_row& ro
 	d.level = state.binding_level(row.name);
 	if (!state.assigned_text(row.name, d.value))
 		d.value = row.value;
+	if (shell_state::tie_view t; state.tie_of(row.name, t)) [[unlikely]] {
+		d.tied = true;
+		d.partner = row.name == t.scalar ? t.array : t.scalar;
+		d.separator = t.separator;
+		if (parameter_value v; state.lookup_value(t.array, v) && v.is_array)
+			d.tie_elements = v.elements;
+	}
 	return d;
 }
 
 // zsh shows `exported` everywhere but on a global scalar, which `export`
 // already says.
 bool shows_exported(const described& d) noexcept {
-	return d.exported && (d.level != 0 || d.is_array);
+	return d.exported && (d.level != 0 || d.is_array) && !(d.tied && d.is_array);
 }
 
 void put_value(output_sink& out, const described& d, int style) {
@@ -382,6 +404,28 @@ void put_declaration(output_sink& out, const shell_state& state, const described
 		letter('x', 0);
 	if ((d.attrs & attr::attr_unique) != 0)
 		letter('U', 0);
+	if (d.tied) [[unlikely]] {
+		// zsh's `typeset -T PATH path=( /bin )`, `typeset -aT PATH path=( ... )`
+		// for the array side, the separator after when it is not a colon.
+		letter('T', 0);
+		const std::string_view scalar = d.is_array ? d.partner : d.name;
+		const std::string_view array = d.is_array ? d.name : d.partner;
+		out.put(' ');
+		out.put(scalar);
+		out.put(' ');
+		out.put(array);
+		described list = d;
+		list.assigned = true;
+		list.is_array = true;
+		list.elements = d.tie_elements;
+		put_value(out, list, style);
+		if (d.separator != ':') {
+			out.put(' ');
+			put_quoted(out, std::string_view{&d.separator, 1});
+		}
+		out.put('\n');
+		return;
+	}
 	out.put(' ');
 	out.put(d.name);
 	put_value(out, d, style);
@@ -421,6 +465,10 @@ void put_attribute_words(output_sink& out, const described& d) {
 		word("exported");
 	if ((d.attrs & attr::attr_unique) != 0)
 		word("unique");
+	if (d.tied) {
+		word("tied");
+		word(d.partner);
+	}
 }
 
 enum class listing : uint8_t { declaration, value, names, full };
@@ -467,6 +515,136 @@ tl::vector<std::string_view> views_of(const tl::vector<tl::string>& values) {
 	return out;
 }
 
+// `typeset -T SCALAR[=value] array[=(list)] [sep]` (#367), zsh's wording for
+// each refusal. Inside a function both names are made local first, and the
+// local pair is the one tied.
+int declare_tie(shell_state& state, std::string_view who, char** argv, char** first,
+                const typeset_opts& o) {
+	size_t count = 0;
+	for (char** p = first; *p != nullptr; ++p)
+		++count;
+	if (count < 2) {
+		complain(state, who, "-T requires names of scalar and array");
+		return 1;
+	}
+	if (count > 3) {
+		complain(state, who, "too many arguments for -T");
+		return 1;
+	}
+	const auto operand_for = [&](char** p) -> const shell_state::declaration_operand* {
+		const auto index = static_cast<size_t>(p - argv);
+		for (const auto& op : state.declaration_operands())
+			if (op.index == index && op.text == argv[index])
+				return &op;
+		return nullptr;
+	};
+	struct side {
+		std::string_view name;
+		const shell_state::declaration_operand* op = nullptr;
+		std::string_view value;
+		bool has_value = false;
+	};
+	side sides[2];
+	for (int i = 0; i < 2; ++i) {
+		side& one = sides[i];
+		const std::string_view arg{first[i]};
+		one.name = arg;
+		one.op = operand_for(first + i);
+		one.has_value = one.op != nullptr;
+		if (one.op == nullptr) {
+			if (const size_t eq = arg.find('='); eq != std::string_view::npos) {
+				one.name = arg.substr(0, eq);
+				one.value = arg.substr(eq + 1);
+				one.has_value = true;
+			}
+		}
+		if (!is_name(one.name) || (one.op != nullptr && one.op->subscripted)) {
+			complain(state, who, "%.*s: bad variable name", static_cast<int>(arg.size()), arg.data());
+			return 1;
+		}
+	}
+	const side& scalar = sides[0];
+	const side& array = sides[1];
+	if (scalar.has_value && array.has_value) {
+		complain(state, who, "only one tied parameter can have value: %.*s",
+		         static_cast<int>(scalar.name.size()), scalar.name.data());
+		return 1;
+	}
+	if (scalar.op != nullptr && scalar.op->list) {
+		complain(state, who, "%.*s: attempt to assign array value to non-array",
+		         static_cast<int>(scalar.name.size()), scalar.name.data());
+		return 1;
+	}
+	// zsh joins with the separator's first byte, and with NUL for an empty one.
+	const char separator = count == 3 ? first[2][0] : ':';
+
+	if (!o.global && state.scope_level() > 0) {
+		state.make_local(scalar.name);
+		state.make_local(array.name);
+	}
+	switch (state.tie(scalar.name, array.name, separator)) {
+		case shell_state::tie_refusal::none:
+			break;
+		case shell_state::tie_refusal::special: {
+			shell_state::tie_view t;
+			const bool scalar_special = state.tie_of(scalar.name, t);
+			if (!scalar_special)
+				(void)state.tie_of(array.name, t);
+			const std::string_view named = scalar_special ? scalar.name : array.name;
+			const std::string_view partner = named == t.scalar ? t.array : t.scalar;
+			complain(state, who, "%.*s special parameter can only be tied to special parameter %.*s",
+			         static_cast<int>(named.size()), named.data(),
+			         static_cast<int>(partner.size()), partner.data());
+			return 1;
+		}
+		case shell_state::tie_refusal::itself:
+			complain(state, who, "can't tie a variable to itself: %.*s",
+			         static_cast<int>(scalar.name.size()), scalar.name.data());
+			return 1;
+		case shell_state::tie_refusal::scalar_tied:
+			complain(state, who, "can't tie already tied scalar: %.*s",
+			         static_cast<int>(scalar.name.size()), scalar.name.data());
+			return 1;
+	}
+	int status = 0;
+	const auto refused = [&](std::string_view name) {
+		shell_state::report_readonly(who, name);
+		status = 1;
+	};
+	// The attributes go on both sides; -U then uniquifies each side's writes.
+	if (o.on != 0 || o.off != 0) {
+		if (!state.change_attributes(scalar.name, o.on, o.off, o.width))
+			refused(scalar.name);
+		if (!state.change_attributes(array.name, o.on, o.off, o.width))
+			refused(array.name);
+	}
+	if (o.export_on)
+		state.mark_exported(scalar.name);
+	else if (o.export_off)
+		state.unmark_exported(scalar.name);
+	if (scalar.has_value &&
+	    !state.set(scalar.name, scalar.op != nullptr ? std::string_view{scalar.op->values[0]}
+	                                                 : scalar.value))
+		refused(scalar.name);
+	if (array.has_value) {
+		bool ok = false;
+		if (array.op != nullptr) {
+			const tl::vector<std::string_view> with = views_of(array.op->values);
+			ok = state.set_array(array.name, {with.data(), with.size()});
+		} else {
+			const std::string_view one[] = {array.value};
+			ok = state.set_array(array.name, one);
+		}
+		if (!ok)
+			refused(array.name);
+	}
+	if (o.readonly_on) {
+		state.mark_readonly(scalar.name);
+		state.mark_readonly(array.name);
+	}
+	return status;
+}
+
 } // namespace
 
 builtin_result builtin_typeset(shell_state& state, char** argv) {
@@ -498,6 +676,23 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 
 	output_sink out{state.captured_output()};
 	const bool any_operand = *first != nullptr;
+
+	// +T: alone it lists the tied names, and with a name it is refused.
+	if (o.untie) {
+		if (any_operand) {
+			complain(state, who, "use unset to remove tied variables");
+			return {1};
+		}
+		for (const auto& row : state.variables()) {
+			if (shell_state::tie_view t; row.assigned && state.tie_of(row.name, t)) {
+				out.put(row.name);
+				out.put('\n');
+			}
+		}
+		return {0};
+	}
+	if (o.tie && !o.print && !o.match && !o.match_names)
+		return {declare_tie(state, who, argv, first, o)};
 
 	// THE LISTINGS: -p, -m, +m, and no operand at all.
 	if (o.match || o.match_names || (!any_operand && !o.changes())) {
@@ -618,7 +813,10 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		} else if (state.attributes(name) == 0 && !state.is_array(name)) {
 			std::string_view ignored;
 			if (!state.lookup(name, ignored) && !state.is_readonly(name)) {
-				if (!state.set(name, std::string_view{})) {
+				// A tie's array side is made an empty array, not `('')` (#367).
+				shell_state::tie_view t;
+				const bool array_side = state.tie_of(name, t) && name == t.array;
+				if (!(array_side ? state.set_array(name, {}) : state.set(name, std::string_view{}))) {
 					shell_state::report_readonly(who, name);
 					status = 1;
 					continue;

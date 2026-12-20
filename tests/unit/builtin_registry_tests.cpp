@@ -845,20 +845,25 @@ namespace {
 // by hand answer.
 bool hooked_by_a_list(std::string_view name) {
 	editor_console::variable which{};
+	std::string_view scalar, array;
 	return editor_console::variable_named(name, which) ||
 	       write_hooks::is_count_variable(name) || write_hooks::is_history_setting(name) ||
-	       name == "OPTIND" || name == "PATH" || name == "FUNCNEST";
+	       write_hooks::special_tie(name, scalar, array) || name == "OPTIND" ||
+	       name == "PATH" || name == "FUNCNEST";
 }
 
 TEST(WriteHooks, ThePrecheckAcceptsExactlyTheNamesTheHookListsHold) {
 	const std::vector<std::string> hooked{"BUFFER",   "LBUFFER",  "RBUFFER",      "CURSOR",
 	                                      "SAVEHIST", "HISTSIZE", "LESH_HISTDIR", "OPTIND",
-	                                      "PATH",     "FUNCNEST"};
+	                                      "PATH",     "FUNCNEST", "path",         "FPATH",
+	                                      "fpath",    "CDPATH",   "cdpath",       "MANPATH",
+	                                      "manpath",  "MAILPATH", "mailpath",     "MODULE_PATH",
+	                                      "module_path"};
 	std::vector<std::string> candidates = hooked;
 	for (const std::string_view other :
 	     {"IFS", "HOME", "PWD", "OLDPWD", "PS1", "PS2", "PS4", "LINENO", "RANDOM", "SECONDS",
 	      "HISTFILE", "CDPATH", "ENV", "MAIL", "OPTARG", "REPLY", "TERM", "LANG", "LC_ALL",
-	      "SHLVL", "_", "x", "i", "path", "buffer", "Cursor", ""})
+	      "SHLVL", "_", "x", "i", "Path", "buffer", "Cursor", ""})
 		candidates.emplace_back(other);
 	constexpr std::string_view kBytes = "ABCDEFGHIJKLMNOPQRSTUVWXYZ_abc0";
 	for (const std::string& name : hooked) {
