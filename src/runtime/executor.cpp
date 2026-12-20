@@ -3189,9 +3189,11 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 // `autoload -Uz is-at-least`.
 //
 // THE MARK IS A STUB FUNCTION, so the command search is untouched: a call finds
-// `name` in the function table like any other, and the stub's body loads the
-// real definition over itself with `autoload +X` and calls it with the same
-// arguments. A function that redefines itself while running is ordinary shell
+// `name` in the function table like any other, and the stub's body is zsh's
+// own, `builtin autoload -X[flags] [dir]`, which loads the real definition
+// over the function running it and calls it with the same arguments. The stub
+// carries shell_state::function_undefined, so `functions` prints it as zsh
+// does, `# undefined` above that body. A function that redefines itself while running is ordinary shell
 // (the table counts references to a body), so nothing new is needed for that.
 // A name that is already a function is left as it is, as zsh does.
 //
@@ -3202,9 +3204,9 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 //
 // $fpath is read as an Array when set and FPATH's colon list otherwise: lesh
 // does not yet tie the two as zsh does, and FPATH is what the environment
-// carries. -U (no alias expansion) and -z/-k (the style) are accepted and not
-// read; -X, which only means something inside the function being loaded, is
-// refused.
+// carries. -U (no alias expansion) and -z/-k (the style) are accepted, kept in
+// the stub's text and not read; -d searches $fpath after a stub's directory,
+// and -r/-R find the file when `autoload` runs (-R failing when none does).
 namespace {
 
 [[nodiscard]] bool plain_function_name(std::string_view name) {
@@ -3264,62 +3266,24 @@ int tree_walking_executor::load_function(std::string_view name, const tl::string
 	tl::string wrapped;
 	wrapped.reserve(text.size() + name.size() + 8);
 	wrapped.append(name);
-	wrapped.append("() {\n");
+	// The file's first line on the line the header is, so a line number inside
+	// the body counts the file's lines.
+	wrapped.append("() { ");
 	wrapped.append(text);
 	wrapped.append("\n}");
 	return run_source(wrapped, false, file);
 }
 
-int tree_walking_executor::run_autoload(char** argv) {
-	bool load_now = false;
-	size_t i = 1;
-	for (; argv[i] != nullptr && (argv[i][0] == '-' || argv[i][0] == '+') && argv[i][1] != '\0';
-	     ++i) {
-		if (std::strcmp(argv[i], "--") == 0) {
-			++i;
-			break;
-		}
-		const bool plus = argv[i][0] == '+';
-		for (const char* c = argv[i] + 1; *c != '\0'; ++c) {
-			if (*c == 'X' && plus) {
-				load_now = true;
-			} else if (std::strchr("UzktTdw", *c) == nullptr) {
-				report("autoload: bad option: %c%c", argv[i][0], *c);
-				return 1;
-			}
-		}
-	}
-	int status = 0;
-	for (; argv[i] != nullptr; ++i) {
-		const std::string_view operand{argv[i]};
-		const size_t slash = operand.rfind('/');
-		const std::string_view name =
-			slash == std::string_view::npos ? operand : operand.substr(slash + 1);
-		if (!plain_function_name(name)) {
-			report("autoload: %s: bad function name", argv[i]);
-			status = 1;
-			continue;
-		}
-		if (!load_now) {
-			if (_state.has_function(name))
-				continue;
-			tl::string stub;
-			stub.append(name);
-			stub.append("() { autoload +X ");
-			stub.append(operand[0] == '/' ? operand : name);
-			stub.append(" && ");
-			stub.append(name);
-			stub.append(" \"$@\"; }");
-			if (run_source(stub) != 0)
-				status = 1;
-			continue;
-		}
-		// The candidate files: the operand itself when absolute, or `dir/name`
-		// for each directory of $fpath, first match wins.
-		tl::vector<tl::string> dirs;
-		if (operand[0] == '/') {
-			dirs.emplace_back(operand.substr(0, slash == 0 ? 1 : slash));
-		} else if (parameter_value fpath; _state.lookup_value("fpath", fpath) && fpath.is_array) {
+// The file `name` loads from: `dir/name` for the first directory that has one,
+// `dirs` being the given directory when there is one and $fpath otherwise (or
+// after it, with `-d`). Empty when none does.
+tl::string tree_walking_executor::find_function_file(std::string_view name, std::string_view dir,
+                                                     bool fpath_too) {
+	tl::vector<tl::string> dirs;
+	if (!dir.empty())
+		dirs.emplace_back(dir);
+	if (dir.empty() || fpath_too) {
+		if (parameter_value fpath; _state.lookup_value("fpath", fpath) && fpath.is_array) {
 			for (uint32_t k = 0; k < fpath.elements.count; ++k)
 				dirs.emplace_back(fpath.elements[k]);
 		} else if (std::string_view list; _state.lookup("FPATH", list)) {
@@ -3333,24 +3297,193 @@ int tree_walking_executor::run_autoload(char** argv) {
 				at = colon + 1;
 			}
 		}
-		int loaded = -1;
-		for (const tl::string& dir : dirs) {
-			tl::string file = dir.empty() ? tl::string{"."} : dir;
-			file += '/';
-			file.append(name);
-			struct stat info{};
-			if (::stat(file.c_str(), &info) != 0 || !S_ISREG(info.st_mode))
-				continue;
-			loaded = load_function(name, file);
+	}
+	for (const tl::string& d : dirs) {
+		tl::string file = d.empty() ? tl::string{"."} : d;
+		file += '/';
+		file.append(name);
+		struct stat info{};
+		if (::stat(file.c_str(), &info) == 0 && S_ISREG(info.st_mode))
+			return file;
+	}
+	return {};
+}
+
+// The directory an autoload stub was given - the operand after its
+// `builtin autoload -X...` - or empty.
+std::string_view tree_walking_executor::stub_directory(std::string_view name) const {
+	const shell_state::function_definition* def = _state.lookup_function(name);
+	if (def == nullptr || (def->flags & shell_state::function_undefined) == 0)
+		return {};
+	const tree& t = *def->tree;
+	node_index at = def->body;
+	while (at != syntax::no_node && t[at].kind != node_kind::simple_command) {
+		const node& n = t[at];
+		at = n.children_count == 0 ? syntax::no_node : t.child_of(n, 0);
+	}
+	if (at == syntax::no_node)
+		return {};
+	const node& cmd = t[at];
+	uint32_t words = 0;
+	for (uint32_t i = 0; i < cmd.children_count; ++i) {
+		const node& w = t[t.child_of(cmd, i)];
+		if (w.kind == node_kind::word && ++words == 4)
+			return t.text_of_token(t.token_at(w.first_token));
+	}
+	return {};
+}
+
+// zsh's words for a function no file defines, with zsh's prefix when its
+// diagnostics are on.
+[[gnu::cold]] void tree_walking_executor::report_not_found(std::string_view name) const {
+	if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
+		report_zsh({}, "%.*s: function definition file not found", static_cast<int>(name.size()),
+		           name.data());
+	else
+		report("%.*s: function definition file not found", static_cast<int>(name.size()),
+		       name.data());
+}
+
+int tree_walking_executor::run_autoload(char** argv) {
+	bool load_now = false;   // +X
+	bool load_self = false;  // -X
+	bool fpath_too = false;  // -d
+	bool resolve = false, strict = false;  // -r, -R
+	tl::string letters;  // what the stub's `autoload -X` carries
+	size_t i = 1;
+	for (; argv[i] != nullptr && (argv[i][0] == '-' || argv[i][0] == '+') && argv[i][1] != '\0';
+	     ++i) {
+		if (std::strcmp(argv[i], "--") == 0) {
+			++i;
 			break;
 		}
-		if (loaded < 0) {
-			report("autoload: %.*s: function definition file not found",
-			       static_cast<int>(name.size()), name.data());
-			status = 1;
-		} else if (loaded != 0) {
-			status = loaded;
+		const bool plus = argv[i][0] == '+';
+		for (const char* c = argv[i] + 1; *c != '\0'; ++c) {
+			if (*c == 'X') {
+				(plus ? load_now : load_self) = true;
+			} else if (*c == 'd') {
+				fpath_too = true;
+			} else if (*c == 'r' || *c == 'R') {
+				resolve = true;
+				strict = strict || *c == 'R';
+			} else if (std::string_view{"UzktTw"}.find(*c) != std::string_view::npos) {
+				if (!plus && letters.view().find(*c) == std::string_view::npos)
+					letters.push_back(*c);
+			} else {
+				report("autoload: bad option: %c%c", argv[i][0], *c);
+				return 1;
+			}
 		}
+	}
+
+	// `autoload -X [dir]` inside a function: load that function's definition
+	// over it and run it with the arguments the call was given.
+	if (load_self) {
+		// The function running is the zsh frame's name, which every call sets.
+		const std::string_view running = _state.zsh_frame_now().name;
+		if (_function_depth == 0 || running.empty() || _state.lookup_function(running) == nullptr) {
+			report("autoload: -X: not in a function");
+			return 1;
+		}
+		const tl::string name{running};
+		const std::string_view dir = argv[i] != nullptr ? std::string_view{argv[i]} : std::string_view{};
+		const tl::string file = find_function_file(name, dir, fpath_too || dir.empty());
+		if (file.empty()) {
+			report_not_found(name);
+			return 1;
+		}
+		const int loaded = load_function(name, file);
+		if (loaded != 0)
+			return loaded;
+		tl::string call{name};
+		call.append(" \"$@\"");
+		return run_source(call);
+	}
+
+	int status = 0;
+	for (; argv[i] != nullptr; ++i) {
+		const std::string_view operand{argv[i]};
+		const size_t slash = operand.rfind('/');
+		const std::string_view name =
+			slash == std::string_view::npos ? operand : operand.substr(slash + 1);
+		if (!plain_function_name(name)) {
+			report("autoload: %s: bad function name", argv[i]);
+			status = 1;
+			continue;
+		}
+		const bool absolute = operand[0] == '/';
+		if (!load_now) {
+			if (const auto* def = _state.lookup_function(name)) {
+				// A loaded function stays, and so does a stub, unless an absolute
+				// path names where the stub should load from.
+				if ((def->flags & shell_state::function_undefined) == 0 || !absolute)
+					continue;
+			}
+			tl::string dir;
+			if (absolute) {
+				dir.append(operand.substr(0, slash == 0 ? 1 : slash));
+			} else if (resolve) {
+				// -r and -R find the file now and remember where.
+				const tl::string file = find_function_file(name, {}, true);
+				if (!file.empty() && file[0] == '/') {
+					dir.append(std::string_view{file}.substr(0, file.view().rfind('/')));
+				} else if (!file.empty()) {
+					char cwd[PATH_MAX];
+					if (::getcwd(cwd, sizeof cwd) != nullptr) {
+						dir.append(cwd);
+						dir += '/';
+						dir.append(std::string_view{file}.substr(0, file.view().rfind('/')));
+					}
+				} else if (strict) {
+					report_not_found(name);
+					status = 1;
+					continue;
+				}
+			}
+			tl::string stub;
+			stub.append(name);
+			stub.append("() { builtin autoload -X");
+			stub.append(letters);
+			if (fpath_too && !dir.empty())
+				stub.append("d");
+			if (!dir.empty()) {
+				stub.append(" '");
+				for (const char c : dir.view()) {
+					if (c == '\'')
+						stub.append("'\\''");
+					else
+						stub.push_back(c);
+				}
+				stub.push_back('\'');
+			}
+			stub.append("; }");
+			if (run_source(stub) != 0) {
+				status = 1;
+				continue;
+			}
+			uint16_t flags = shell_state::function_undefined;
+			if (letters.view().find('t') != std::string_view::npos)
+				flags |= shell_state::function_traced;
+			if (letters.view().find('T') != std::string_view::npos)
+				flags |= shell_state::function_traced_local;
+			_state.set_function_flags(name, flags, 0);
+			continue;
+		}
+		// +X: the stub's own directory when it has one, then the operand's.
+		tl::string dir{stub_directory(name)};
+		if (dir.size() >= 2 && dir[0] == '\'')
+			dir = tl::string{std::string_view{dir}.substr(1, dir.size() - 2)};
+		if (absolute)
+			dir = tl::string{operand.substr(0, slash == 0 ? 1 : slash)};
+		const tl::string file = find_function_file(name, dir, fpath_too);
+		if (file.empty()) {
+			report_not_found(name);
+			status = 1;
+			continue;
+		}
+		const int loaded = load_function(name, file);
+		if (loaded != 0)
+			status = loaded;
 	}
 	return status;
 }
@@ -3677,11 +3810,22 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 	// install is a write this call saves the options for.
 	uint32_t caller_sticky = 0;
 	bool sticky = false;
-	if (target.sticky != 0) [[unlikely]] {
-		caller_sticky = _state.current_sticky();
-		sticky = target.sticky != caller_sticky;
-		if (sticky)
-			_state.install_sticky(target.sticky);
+	// `functions -t` (zsh's PM_TAGGED): the body runs under xtrace, and the
+	// caller's setting comes back when it returns.
+	int caller_trace = -1;
+	if ((target.sticky | target.flags) != 0) [[unlikely]] {
+		if (target.sticky != 0) {
+			caller_sticky = _state.current_sticky();
+			sticky = target.sticky != caller_sticky;
+			if (sticky)
+				_state.install_sticky(target.sticky);
+		}
+		if ((target.flags & (shell_state::function_traced | shell_state::function_traced_local)) !=
+		        0 &&
+		    !_state.opts().trace) {
+			caller_trace = 0;
+			_state.mutable_opts().trace = true;
+		}
 	}
 	{
 		// zsh names the function and counts lines from its definition.
@@ -3692,6 +3836,8 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 	_state.leave_function_scope(sticky);
 	if (sticky) [[unlikely]]
 		_state.set_current_sticky(caller_sticky);
+	if (caller_trace == 0) [[unlikely]]
+		_state.mutable_opts().trace = false;
 	_state.leave_optind_frame(optind);
 	_loop_depth = caller_loops;
 	--_function_depth;
@@ -6019,6 +6165,13 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 			this);
 	} else if (which == executor_builtin::autoload) {
 		status = run_autoload(argv.data());
+	} else if (which == executor_builtin::functions) {
+		status = run_functions(
+			_state, argv.data(),
+			[](void* self, std::string_view source) {
+				return static_cast<tree_walking_executor*>(self)->run_source(source);
+			},
+			this);
 	} else if (which == executor_builtin::fc) {
 		// `fc -s` and `fc -e` run what they found as `eval` runs its operands.
 		status = run_fc(

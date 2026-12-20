@@ -3,6 +3,8 @@
 
 #include "runtime/diagnostic.h"
 #include "runtime/prompt_escapes.h"
+#include "syntax/deparse.h"
+#include "syntax/parser.h"
 #include "substrate/numeric.h"
 #include "leshtl/decimal.h"
 #include "leshtl/nul_terminated.h"
@@ -585,12 +587,85 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
                                   syntax::node_index body, uint32_t sticky) {
 	_hook_functions |= hook_bit(name);
 	function_definition fresh{syntax::owned_subtree::copy(t, body, lines_over(t.source()))};
-	fresh.sticky = sticky;
+	fresh.sticky = static_cast<uint16_t>(sticky);
+	_function_listing.fresh = false;
 	const auto [entry, made] = _functions.try_emplace(name, std::move(fresh));
 	if (!made) {
 		drop_function(*entry);
 		*entry = std::move(fresh);
 	}
+}
+
+bool shell_state::set_function_flags(std::string_view name, uint16_t set, uint16_t clear) {
+	function_definition* const found = _functions.find(name);
+	if (found == nullptr)
+		return false;
+	found->flags = static_cast<uint16_t>((found->flags & ~clear) | set);
+	_function_listing.fresh = false;
+	return true;
+}
+
+bool shell_state::functions_parameter_live() const {
+	const emulation e = _emulation.shell;
+	return (e == emulation::zsh || e == emulation::lesh || e == emulation::ksh ||
+	        e == emulation::csh) &&
+	       _vars.find("functions") == nullptr;
+}
+
+const shell_state::function_listing& shell_state::functions_listing() const {
+	function_listing& l = _function_listing;
+	if (l.fresh)
+		return l;
+	l.keys.clear();
+	l.key_ends.clear();
+	l.values.clear();
+	l.value_ends.clear();
+	for (const std::string_view name : function_names()) {
+		const function_definition* def = _functions.find(name);
+		l.keys.append(name);
+		l.key_ends.push_back(static_cast<uint32_t>(l.keys.size()));
+		// An autoload stub's text is its one command, unindented, as zsh's.
+		syntax::deparse_body(l.values, *def->tree, def->body,
+		                     (def->flags & function_undefined) != 0 ? 0 : 1);
+		l.value_ends.push_back(static_cast<uint32_t>(l.values.size()));
+	}
+	l.fresh = true;
+	return l;
+}
+
+// `functions[name]=body`: the text is parsed as a function's body and the
+// function defined from it, as zsh's setfunction does. A body that does not
+// parse leaves the function as it was and says so; the assignment still
+// succeeds, as in zsh.
+bool shell_state::set_function_text(std::string_view name, std::string_view body, bool append) {
+	tl::string text{"f() {\n"};
+	if (append) {
+		const function_listing& l = functions_listing();
+		for (uint32_t i = 0; i < l.key_ends.size(); ++i) {
+			const uint32_t kb = i == 0 ? 0 : l.key_ends[i - 1];
+			if (l.keys.view().substr(kb, l.key_ends[i] - kb) != name)
+				continue;
+			const uint32_t vb = i == 0 ? 0 : l.value_ends[i - 1];
+			text.append(l.values.view().substr(vb, l.value_ends[i] - vb));
+			break;
+		}
+	}
+	text.append(body);
+	text.append("\n}");
+	tl::buffer_pool pool{BUFFER_POOL_SIZE};
+	const alias_hold hold{*this};
+	const syntax::tree t = syntax::parse(pool, text, this);
+	syntax::node_index at = t.has_errors() ? syntax::no_node : t.root();
+	while (at != syntax::no_node && t[at].kind != syntax::node_kind::function_definition) {
+		const syntax::node& n = t[at];
+		at = n.children_count == 1 ? t.child_of(n, 0) : syntax::no_node;
+	}
+	if (at == syntax::no_node || t[at].children_count == 0) {
+		report("%.*s: invalid function definition", static_cast<int>(name.size()), name.data());
+		return true;
+	}
+	define_function(name, t, t.child_of(t[at], 0), _sticky);
+	return true;
 }
 
 const shell_state::function_definition*
@@ -604,6 +679,7 @@ shell_state::lookup_function(std::string_view name) const {
 
 void shell_state::unset_function(std::string_view name) {
 	if (function_definition* const found = _functions.find(name)) {
+		_function_listing.fresh = false;
 		drop_function(*found);
 		_functions.erase(found);
 		_hook_functions &= static_cast<std::uint8_t>(~hook_bit(name));
@@ -1941,14 +2017,31 @@ template <bool Whole>
 			out.scalar = it->value;
 			return true;
 		}
-		if (name != "LINENO")
+		if (name != "LINENO") {
+			if (functions_parameter(name)) [[unlikely]] {
+				const function_listing& l = functions_listing();
+				out.is_array = true;
+				out.is_hash = true;
+				out.elements = {l.values.data(), l.value_ends.data(),
+				                static_cast<uint32_t>(l.value_ends.size())};
+				return true;
+			}
 			return false;
+		}
 	}
 	out.is_array = false;
 	out.is_hash = false;
 	if (lookup(name, out.scalar))
 		return true;
 	const auto it = _vars.find(name);
+	if (it == nullptr && functions_parameter(name)) [[unlikely]] {
+		const function_listing& l = functions_listing();
+		out.is_array = true;
+		out.is_hash = true;
+		out.elements = {l.values.data(), l.value_ends.data(),
+		                static_cast<uint32_t>(l.value_ends.size())};
+		return true;
+	}
 	if (it == nullptr || !it->assigned || it->array_slot == 0)
 		return false;
 	array(*it);
@@ -2179,6 +2272,8 @@ bool shell_state::fill_hash(variable& v, std::span<const std::string_view> pairs
 
 bool shell_state::set_key(std::string_view name, std::string_view key, std::string_view value,
                           bool append) {
+	if (functions_parameter(name)) [[unlikely]]
+		return set_function_text(key, value, append);
 	variable* const v = hash_target(name);
 	if (v == nullptr)
 		return false;
@@ -2210,6 +2305,10 @@ bool shell_state::set_key(std::string_view name, std::string_view key, std::stri
 
 bool shell_state::unset_key(std::string_view name, std::string_view key) {
 	const auto it = _vars.find(name);
+	if (it == nullptr && functions_parameter(name)) [[unlikely]] {
+		unset_function(key);
+		return true;
+	}
 	if (it == nullptr || !holds_hash(*it))
 		return true;
 	if (it->readonly)
@@ -2227,6 +2326,11 @@ bool shell_state::unset_key(std::string_view name, std::string_view key) {
 
 bool shell_state::lookup_keys(std::string_view name, array_view& out) const {
 	const auto it = _vars.find(name);
+	if (it == nullptr && functions_parameter(name)) [[unlikely]] {
+		const function_listing& l = functions_listing();
+		out = {l.keys.data(), l.key_ends.data(), static_cast<uint32_t>(l.key_ends.size())};
+		return true;
+	}
 	if (it == nullptr || !it->assigned || !holds_hash(*it))
 		return false;
 	out = hash_keys(*storage_of(*it).hash);
@@ -2236,6 +2340,20 @@ bool shell_state::lookup_keys(std::string_view name, array_view& out) const {
 bool shell_state::lookup_key(std::string_view name, std::string_view key,
                              std::string_view& out) const {
 	const auto it = _vars.find(name);
+	if (it == nullptr && functions_parameter(name)) [[unlikely]] {
+		if (_functions.find(key) == nullptr)
+			return false;
+		const function_listing& l = functions_listing();
+		for (uint32_t i = 0; i < l.key_ends.size(); ++i) {
+			const uint32_t kb = i == 0 ? 0 : l.key_ends[i - 1];
+			if (l.keys.view().substr(kb, l.key_ends[i] - kb) != key)
+				continue;
+			const uint32_t vb = i == 0 ? 0 : l.value_ends[i - 1];
+			out = l.values.view().substr(vb, l.value_ends[i] - vb);
+			return true;
+		}
+		return false;
+	}
 	if (it == nullptr || !it->assigned || !holds_hash(*it))
 		return false;
 	const tl::small_string* const at = storage_of(*it).hash->map.find(key);

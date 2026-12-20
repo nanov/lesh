@@ -287,6 +287,8 @@ target_link_libraries(lesh_substrate PUBLIC lesh_leshtl)
 # link them, so reaching for them will not compile.
 add_library(lesh_syntax STATIC
 	src/syntax/ast.h
+	src/syntax/deparse.cpp
+	src/syntax/deparse.h
 	src/syntax/lexer.cpp
 	src/syntax/lexer.h
 	src/syntax/owned_subtree.cpp
@@ -306,6 +308,7 @@ add_library(lesh_runtime STATIC
 	src/runtime/builtin_bindkey.cpp
 	src/runtime/builtin_print.cpp
 	src/runtime/builtin_printf.cpp
+	src/runtime/builtin_functions.cpp
 	src/runtime/builtin_typeset.cpp
 	src/runtime/builtins.cpp
 	src/runtime/builtins.h
@@ -886,6 +889,7 @@ add_executable(lesh_tests
 	tests/unit/expander_tests.cpp
 	tests/unit/fiber_tests.cpp
 	tests/unit/pattern_tests.cpp
+	tests/unit/deparse_tests.cpp
 	tests/unit/parser_tests.cpp
 	tests/unit/prompt_builtin_tests.cpp
 	tests/unit/print_builtin_tests.cpp

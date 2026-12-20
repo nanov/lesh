@@ -3645,6 +3645,7 @@ constexpr entry kBuiltins[] = {
 	{"typeset", builtin_typeset}, {"declare", builtin_typeset},
 	{"local", builtin_typeset}, {"integer", builtin_typeset},
 	{"setopt", builtin_setopt}, {"unsetopt", builtin_unsetopt},
+	{"whence", builtin_whence}, {"which", builtin_whence},
 };
 
 constexpr bool has_handler(std::string_view name) {
@@ -3824,6 +3825,7 @@ constexpr executor_builtin executor_builtin_named(std::string_view name) noexcep
 	if (name == "fc") return executor_builtin::fc;
 	if (name == "emulate") return executor_builtin::emulate;
 	if (name == "autoload") return executor_builtin::autoload;
+	if (name == "functions") return executor_builtin::functions;
 	return executor_builtin::none;
 }
 constexpr auto kExecutorRow = [] {

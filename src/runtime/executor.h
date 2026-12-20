@@ -457,6 +457,11 @@ private:
 	int run_autoload(char** argv);
 	// `autoload +X`: `name`'s definition read from `file` and installed.
 	int load_function(std::string_view name, const tl::string& file);
+	// The file `name` loads from (`dir`, then $fpath when `fpath_too` or no
+	// `dir`), or empty; and the directory an autoload stub was given.
+	tl::string find_function_file(std::string_view name, std::string_view dir, bool fpath_too);
+	[[nodiscard]] std::string_view stub_directory(std::string_view name) const;
+	void report_not_found(std::string_view name) const;
 	// `exec`. Returns only when there is no command to become, or the exec failed;
 	// on success this process IS the command. See the definition for why it is not
 	// a builtins.cpp builtin.

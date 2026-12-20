@@ -304,7 +304,19 @@ public:
 	// One test of g_hashes_alive while no hash exists, so a script without
 	// one pays no lookup for asking (`f[i]=v` asks before its subscript).
 	[[nodiscard]] bool is_hash(std::string_view name) const {
-		return g_hashes_alive.load(std::memory_order_relaxed) != 0 && find_hash(name);
+		return (g_hashes_alive.load(std::memory_order_relaxed) != 0 && find_hash(name)) ||
+		       functions_parameter(name);
+	}
+	// zsh's `$functions` (zsh/parameter): a hash COMPUTED from the function
+	// table, never stored. Its keys are the functions' names, a value is the
+	// body as `functions` prints it, a tab before each line; writing a key
+	// defines that function from the text, `unset 'functions[k]'` removes it.
+	// Only while nothing else is called `functions`, and only in the zsh and
+	// lesh presets - an sh or bash script may use the name for itself. The
+	// first test is the name's length, so asking costs any other name one
+	// compare.
+	[[nodiscard]] bool functions_parameter(std::string_view name) const {
+		return name.size() == 9 && name == "functions" && functions_parameter_live();
 	}
 	// `typeset -A name`: `name` becomes an empty hash, whatever it was. A
 	// hash stays as it is. Refused for a readonly or tied name.
@@ -319,7 +331,9 @@ public:
 	[[nodiscard]] bool unset_key(std::string_view name, std::string_view key);
 	[[nodiscard]] bool lookup_key(std::string_view name, std::string_view key,
 	                              std::string_view& out) const override;
-	[[nodiscard]] bool names_hash(std::string_view name) const override { return find_hash(name); }
+	[[nodiscard]] bool names_hash(std::string_view name) const override {
+		return find_hash(name) || functions_parameter(name);
+	}
 	[[nodiscard]] bool lookup_keys(std::string_view name, array_view& out) const override;
 
 	// A NAME'S WHOLE VALUE, put aside and put back - what an assignment that
@@ -1273,12 +1287,14 @@ public:
 		explicit function_definition(syntax::owned_subtree* adopted) noexcept
 			: owner(adopted), tree(&adopted->tree()), body(adopted->root()) {}
 		function_definition(const function_definition& other) noexcept
-			: owner(other.owner), tree(other.tree), body(other.body), sticky(other.sticky) {
+			: owner(other.owner), tree(other.tree), body(other.body), sticky(other.sticky),
+			  flags(other.flags) {
 			if (owner != nullptr)
 				owner->retain();
 		}
 		function_definition(function_definition&& other) noexcept
-			: owner(other.owner), tree(other.tree), body(other.body), sticky(other.sticky) {
+			: owner(other.owner), tree(other.tree), body(other.body), sticky(other.sticky),
+			  flags(other.flags) {
 			other.owner = nullptr;
 		}
 		function_definition& operator=(function_definition other) noexcept {
@@ -1286,6 +1302,7 @@ public:
 			tree = other.tree;
 			body = other.body;
 			sticky = other.sticky;
+			flags = other.flags;
 			return *this;
 		}
 		~function_definition() {
@@ -1301,10 +1318,23 @@ public:
 		syntax::owned_subtree* owner = nullptr;
 		const syntax::tree* tree = nullptr;
 		syntax::node_index body = syntax::no_node;
-		// The sticky emulation it was defined under (#286), 0 for none. In the
-		// padding after `body`: a definition is the size it was.
-		uint32_t sticky = 0;
+		// The sticky emulation it was defined under (#286), 0 for none, and
+		// zsh's function flags (function_flag). Both in the padding after
+		// `body`: a definition is the size it was, and a call tests the two
+		// with one load.
+		uint16_t sticky = 0;
+		uint16_t flags = 0;
 	};
+	// zsh's per-function flags (`functions -t`, `autoload`), kept beside the
+	// sticky emulation so a call that has neither pays one test for both.
+	enum function_flag : uint16_t {
+		function_traced = 1u << 0,        // `functions -t`: runs under xtrace
+		function_traced_local = 1u << 1,  // `functions -T`: the same, zsh's local form
+		function_undefined = 1u << 2,     // an autoload stub not loaded yet
+	};
+	// Sets and clears `function_flag` bits on `name`'s definition; false when
+	// there is no such function.
+	bool set_function_flags(std::string_view name, uint16_t set, uint16_t clear);
 	static_assert(sizeof(function_definition) == 3 * sizeof(void*));
 
 	// A redefinition replaces the previous body, which is what POSIX requires and
@@ -1944,6 +1974,18 @@ private:
 	[[nodiscard]] static array_view hash_values(hash_storage& h) noexcept;
 	[[nodiscard]] static array_view hash_keys(hash_storage& h) noexcept;
 	[[nodiscard]] bool find_hash(std::string_view name) const;
+	[[nodiscard]] bool functions_parameter_live() const;
+	// `$functions`' listing: names sorted, values beside them, built on the
+	// first read after the function table changed.
+	struct function_listing {
+		lesh::tl::string keys;
+		lesh::tl::vector<uint32_t> key_ends;
+		lesh::tl::string values;
+		lesh::tl::vector<uint32_t> value_ends;
+		bool fresh = false;
+	};
+	const function_listing& functions_listing() const;
+	bool set_function_text(std::string_view name, std::string_view body, bool append);
 	static void drop_hash(array_storage& a) noexcept { delete std::exchange(a.hash, nullptr); }
 	[[nodiscard]] bool holds_hash(const variable& v) const noexcept {
 		return v.array_slot != 0 && storage_of(v).hash != nullptr;
@@ -2256,6 +2298,7 @@ private:
 	emulation_mode _emulation;
 	uint32_t _sticky = 0;
 	lesh::tl::vector<sticky_emulation> _stickies;
+	mutable function_listing _function_listing;
 
 	// The positional parameters, one frame per function call in progress (#350
 	// stage 3). Its inline block, offsets and frames mean a start with short

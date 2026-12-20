@@ -845,6 +845,15 @@ int declare_tie(shell_state& state, std::string_view who, char** argv, char** fi
 
 builtin_result builtin_typeset(shell_state& state, char** argv) {
 	const std::string_view who{argv[0]};
+	// `-f` and `+f` are about functions, not variables, and so is bash's
+	// `declare -F` - which in zsh is a floating-point attribute.
+	const bool bash_f = who == "declare" && state.current_emulation().shell == emulation::bash;
+	for (size_t i = 1; argv[i] != nullptr && (argv[i][0] == '-' || argv[i][0] == '+') &&
+	                   argv[i][1] != '\0' && std::strcmp(argv[i], "--") != 0;
+	     ++i)
+		for (const char* c = argv[i] + 1; *c != '\0'; ++c)
+			if (*c == 'f' || (bash_f && *c == 'F'))
+				return typeset_functions(state, argv);
 	// This command's array operands: the ones whose name is a string of this
 	// very argv (see shell_state::declaration_operand).
 	const auto operand_for = [&](size_t index) -> const shell_state::declaration_operand* {
