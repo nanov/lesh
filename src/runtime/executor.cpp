@@ -1116,8 +1116,12 @@ ssize_t read_some(int fd, char* buffer, size_t size) noexcept {
 // own included, and a writer holding its own pipe's write end never sees the
 // end of it. A keyboard signal is the command's; the writer ends with its pipe.
 [[noreturn]] void tree_walking_executor::run_writer(redirect_walk& walk, const multio& own) {
+	// sigaction, not signal(): signal() would be one more libSystem import (#357).
+	struct sigaction ignore{};
+	ignore.sa_handler = SIG_IGN;
+	sigemptyset(&ignore.sa_mask);
 	for (const int signo : {SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGPIPE})
-		(void)std::signal(signo, SIG_IGN);
+		(void)sigaction(signo, &ignore, nullptr);
 	const auto mine = [&](int fd) {
 		if (fd == own.writer_end)
 			return true;
@@ -1215,7 +1219,10 @@ void tree_walking_executor::fork_command_from_writers() {
 		// The command's death, again, without a second core file.
 		const struct rlimit no_core{0, 0};
 		(void)setrlimit(RLIMIT_CORE, &no_core);
-		(void)std::signal(signo, SIG_DFL);
+		struct sigaction dfl{};
+		dfl.sa_handler = SIG_DFL;
+		sigemptyset(&dfl.sa_mask);
+		(void)sigaction(signo, &dfl, nullptr);
 		sigset_t only{};
 		sigemptyset(&only);
 		sigaddset(&only, signo);
