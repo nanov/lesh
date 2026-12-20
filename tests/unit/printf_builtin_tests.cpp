@@ -24,7 +24,7 @@ using namespace lesh::syntax;
 
 namespace {
 
-class PrintfTest : public ::testing::Test {
+class PrintfFixture : public ::testing::Test {
 protected:
 	lesh::tl::buffer_pool pool{1024 * 64};
 	shell_state state;
@@ -59,6 +59,15 @@ protected:
 		return state.lookup(name, v) ? std::string{v} : std::string{"<unset>"};
 	}
 };
+
+// Dash's reading is the sh preset's.
+class PrintfTest : public PrintfFixture {
+protected:
+	PrintfTest() { state.install_emulation({emulation::sh, true}); }
+};
+
+// A default state is the lesh preset, whose printf is zsh's.
+class PrintfZshTest : public PrintfFixture {};
 
 } // namespace
 
@@ -161,4 +170,42 @@ TEST_F(PrintfTest, UsageErrorsAreTwo) {
 	EXPECT_EQ(run("printf -v x 2>/dev/null"), 2);
 	EXPECT_EQ(capture("printf -- -x"), "-x");
 	EXPECT_EQ(capture("printf -"), "-");
+}
+
+// The zsh reading's operands are arithmetic: a bad one prints 0, the rest still
+// print, and the status is 1.
+TEST_F(PrintfZshTest, NumbersAreArithmetic) {
+	EXPECT_EQ(capture("printf '%d|' 1+2 123.45 0x10 ''"), "3|123|16|0|");
+	int status = -1;
+	EXPECT_EQ(capture("printf '%d|%d' 3a 4", &status), "0|4");
+	EXPECT_EQ(status, 1);
+	EXPECT_EQ(capture("printf '%d' \"'\xc3\xa9\""), "233") << "a quoted character's code point";
+}
+
+TEST_F(PrintfZshTest, ArgumentNumbersAndOutOfRangeStopping) {
+	EXPECT_EQ(capture("printf '%2$d%1$d,' 1 2 3 4"), "21,43,");
+	EXPECT_EQ(capture("printf '%*1$.*d|' 5 2 3 4"), "   03|   0|");
+	int status = -1;
+	EXPECT_EQ(capture("printf '%2$s,' 1 2 3", &status), "2,");
+	EXPECT_EQ(status, 1);
+	EXPECT_EQ(capture("printf '%0$s' a", &status), "");
+	EXPECT_EQ(status, 1);
+}
+
+TEST_F(PrintfZshTest, PercentNCountsThePassAndPercentQQuotes) {
+	EXPECT_EQ(capture("printf '%d%n' 123 val val val; printf '|%d' val"), "1233|1");
+	EXPECT_EQ(capture("printf '%q|' '' 'a b' '~x' 'x~' $'\\t'"), "''|a\\ b|\\~x|x~|$'\\t'|");
+}
+
+TEST_F(PrintfZshTest, BackslashCAndHexInTheFormatAndTheOptions) {
+	EXPECT_EQ(capture("printf '\\x25s|1\\c2' a; printf x"), "%s|1x");
+	EXPECT_EQ(capture("printf -x; printf -; printf -- --"), "-x---");
+	int status = -1;
+	EXPECT_EQ(capture("printf --", &status), "");
+	EXPECT_EQ(status, 1);
+}
+
+TEST_F(PrintfZshTest, MinusVIntoAnArrayTakesOnePassAnElement) {
+	EXPECT_EQ(capture("typeset -a a; printf -v a '%s-' x y; print -l $a"), "x-\ny-\n");
+	EXPECT_EQ(capture("typeset -a a; printf -v a '%s-' x; print ${(t)a}"), "scalar\n");
 }

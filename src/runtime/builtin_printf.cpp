@@ -3,10 +3,15 @@
 // Before this `printf` resolved to /usr/bin/printf, so every call forked, and
 // macOS's printf has no `\e`. bash, zsh, dash and ksh all build it in.
 //
-// THE REFERENCE IS DASH, BYTE FOR BYTE: the conformance corpus calls printf 143
-// times, and dash is the POSIX floor (ADR-0001). The algorithm below is dash's
-// `printfcmd` (src/bltin/printf.c) read line by line, and each place it is less
-// than obvious says what dash does there. Measured against dash 0.5 on macOS:
+// TWO READINGS, chosen by the emulation (zsh_printf): dash's under the sh and
+// bash presets, which the conformance corpus measures, and zsh's under the lesh
+// and zsh presets, which zsh's own B03print measures. The engine is one loop;
+// each place the two part is marked `e.zsh`.
+//
+// THE DASH READING, BYTE FOR BYTE: the conformance corpus calls printf 143
+// times, and dash is the POSIX floor (ADR-0001). The algorithm is dash's
+// `printfcmd` (src/bltin/printf.c) read line by line. Measured against dash 0.5
+// on macOS:
 //
 //   - THE FORMAT IS REUSED while arguments remain, but only if a pass consumed
 //     one - `printf 'x\n' a b` prints one line.
@@ -25,22 +30,42 @@
 //     digits) and `\c`, which stops ALL output - the rest of this argument, the
 //     rest of the format and every argument after it.
 //
-// WHERE LESH IS NOT DASH, deliberately, each with a case in tests/spec_zsh:
+// THE ZSH READING, zsh 5.9's bin_print as `zsh -f` answers it:
+//
+//   - A NUMBER IS ARITHMETIC: `%d` of `1+2` is 3, of `123.45` is 123, and one
+//     that does not evaluate says zsh's `bad math expression`, prints 0 and makes
+//     the status 1. A float conversion tries strtod first, so `Inf` and `NaN` are
+//     constants whatever variables of those names hold. `'c` is c's code point.
+//   - `%N$` and `*N$` NAME AN ARGUMENT, counted from the pass's first. `*N$`
+//     moves the sequential cursor past N; a conversion's `N$` does not. The next
+//     pass starts past the furthest argument either reached. A number past the
+//     arguments is "argument specifier out of range" and ends the command.
+//   - A `*` with no argument left is no width at all, where dash reads 0.
+//   - One length modifier, `l`, `L` or `h`, is read and ignored.
+//   - `%q` quotes as `${(q)x}` does in zsh; `%n` assigns to its argument the
+//     count of bytes this pass has printed.
+//   - THE FORMAT'S ESCAPES add `\xHH`, `\u`, `\U` and `\c`, which ends all output.
+//     A `%` an escape produces is a byte, not a directive: `\x25s` prints `%s`.
+//   - %b reads zsh's echo set (`\0NNN`, `\x`, `\u`; `\101` is itself).
+//   - A refused directive is status 1, worded `%z: invalid directive`.
+//   - The options are zsh's: only `-v NAME` and `--`; any other word is the
+//     format, so `printf -x` prints `-x`.
+//
+// WHERE LESH IS NEITHER, deliberately, each with a case in tests/spec_zsh:
 //
 //   - `\e` and `\E` are ESC, in the format and in %b. dash prints them as they
 //     stand; bash takes both and zsh takes `\e`. A shell prompt that cannot say
 //     `printf '\e[1A'` is the defect this ticket was opened for.
 //   - `-v VAR` assigns the output to VAR instead of writing it (bash, zsh), so
 //     `x=$(printf ...)` need not fork. dash has no options at all and rejects it.
-//
-// `%q` (bash, zsh) is a follow-up, and `%2$s` positional arguments are refused
-// as dash refuses them.
 
 #include "runtime/builtins.h"
 
+#include "runtime/arithmetic.h"
 #include "runtime/diagnostic.h"
 #include "runtime/escape.h"
 #include "runtime/output_sink.h"
+#include "runtime/print_engine.h"
 #include "runtime/shell_state.h"
 #include "substrate/args.h"
 #include "substrate/char_utils.h"
@@ -68,17 +93,6 @@ constexpr auto kPrintf = args::spec<printf_opts>(
 	args::option{'v', args::field<&printf_opts::var>, args::value("VAR")}
 		.help("assign the output to VAR instead of writing it"));
 
-// A diagnostic among the output: standard output first, so a terminal shows the
-// two in the order they were made.
-__attribute__((format(printf, 1, 2)))
-void complain(const char* fmt, ...) {
-	std::fflush(stdout);
-	std::va_list args;
-	va_start(args, fmt);
-	vreport(fmt, args);
-	va_end(args);
-}
-
 bool is_variable_name(std::string_view text) {
 	if (text.empty() ||
 	    !string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(text[0])))
@@ -93,37 +107,104 @@ bool is_variable_name(std::string_view text) {
 // in the shell (#291), or the string `-v` assigns from.
 using sink = output_sink;
 
-// The arguments, consumed left to right, and the status their reading earned.
-struct operands {
-	char** next;
+// ONE RUN OF THE ENGINE: the arguments, consumed left to right, and the status
+// their reading earned.
+struct engine {
+	shell_state& state;
+	std::string_view who;
+	bool zsh;
+	char** first;          // this pass's first argument: where `N$` counts from
+	char** next;           // the sequential cursor
+	char** end;
+	size_t furthest = 0;   // the highest `N$` this pass named
 	int status = 0;
+	const tl::string* counted = nullptr;   // this pass's output, for `%n`
 
-	const char* take() noexcept { return *next != nullptr ? *next++ : nullptr; }
+	const char* take() noexcept { return next != end ? *next++ : nullptr; }
+	[[nodiscard]] size_t available() const noexcept { return static_cast<size_t>(end - first); }
 };
+
+// A diagnostic among the output: standard output first, so a terminal shows the
+// two in the order they were made. `named` puts the builtin's name in front, as
+// zsh's zwarnnam does; arithmetic's own complaints carry none.
+__attribute__((format(printf, 3, 4)))
+void warn(const engine& e, bool named, const char* fmt, ...) {
+	std::fflush(stdout);
+	std::va_list args;
+	va_start(args, fmt);
+	if (e.zsh && e.state.opts().on(zsh_opt::opt::zshdiagnostics)) {
+		write_zsh_prefix(stderr, named ? e.who : std::string_view{});
+		std::vfprintf(stderr, fmt, args);
+	} else {
+		write_diagnostic_prefix(stderr);
+		if (named)
+			std::fprintf(stderr, "%.*s: ", static_cast<int>(e.who.size()), e.who.data());
+		std::vfprintf(stderr, fmt, args);
+		write_alias_chain(stderr);
+	}
+	va_end(args);
+	std::fputc('\n', stderr);
+}
 
 // dash's `check_conversion`. `rest` is where the number stopped; a number that
 // read completely but did not fit is the C library's ERANGE, worded by it.
-void check_conversion(operands& ops, const char* text, const char* rest, bool out_of_range) {
+void check_conversion(engine& e, const char* text, const char* rest, bool out_of_range) {
 	if (*rest != '\0') {
-		complain(rest == text ? "printf: %s: expected numeric value"
-		                      : "printf: %s: not completely converted",
-		         text);
-		ops.status = 1;
+		if (rest == text)
+			warn(e, true, "%s: expected numeric value", text);
+		else
+			warn(e, true, "%s: not completely converted", text);
+		e.status = 1;
 	} else if (out_of_range) {
-		complain("printf: %s: %s", text, std::strerror(ERANGE));
-		ops.status = 1;
+		warn(e, true, "%s: %s", text, std::strerror(ERANGE));
+		e.status = 1;
 	}
 }
 
 bool quoted_character(const char* text) noexcept { return *text == '\'' || *text == '"'; }
 
+// `'c`'s value: the byte in dash; in zsh the code point of a well-formed UTF-8
+// character, and the first byte of anything else.
+uint32_t character_code(const engine& e, const char* text) noexcept {
+	const auto lead = static_cast<unsigned char>(text[0]);
+	if (!e.zsh || lead < 0xc2 || lead > 0xf4)
+		return lead;
+	const int length = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+	uint32_t code = lead & (0x7f >> length);
+	for (int i = 1; i < length; ++i) {
+		const auto c = static_cast<unsigned char>(text[i]);
+		if ((c & 0xc0) != 0x80)
+			return lead;
+		code = (code << 6) | (c & 0x3f);
+	}
+	return code;
+}
+
+// zsh's matheval of an operand: an error is zsh's words, a 0 and status 1.
+arith_value evaluate_operand(engine& e, const char* text) {
+	arithmetic_result r;
+	arithmetic_format format{};
+	evaluate_into(std::string_view{text}, e.state,
+	              static_cast<uint8_t>(e.state.arithmetic_mode() | arith_blank_zero), r, &format);
+	if (!r.ok) {
+		if (!r.assignment_refused)
+			warn(e, false, "%s", r.zsh_error != nullptr ? r.zsh_error : "bad math expression");
+		e.status = 1;
+		return arith_value{};
+	}
+	if (r.formatted && format.is_float)
+		return arith_value::real(format.real);
+	return arith_value{r.value};
+}
+
 // %d and %i, and every `*`: strtoimax, clamped to intmax_t on overflow.
-intmax_t take_signed(operands& ops) {
-	const char* text = ops.take();
+intmax_t signed_of(engine& e, const char* text) {
 	if (text == nullptr)
 		return 0;
 	if (quoted_character(text))
-		return static_cast<unsigned char>(text[1]);
+		return character_code(e, text + 1);
+	if (e.zsh)
+		return evaluate_operand(e, text).as_integer();
 	const c_integer n = scan_c_integer(text, numeric_site::printf_argument);
 	const uint64_t limit = numeric_limit(policy_for(numeric_site::printf_argument), n.negative);
 	const bool out_of_range = n.overflowed || n.magnitude > limit;
@@ -132,53 +213,47 @@ intmax_t take_signed(operands& ops) {
 		value = n.negative ? INTMAX_MIN : INTMAX_MAX;
 	else if (n.consumed != 0)
 		value = static_cast<intmax_t>(n.negative ? uint64_t{0} - n.magnitude : n.magnitude);
-	check_conversion(ops, text, text + n.consumed, out_of_range);
+	check_conversion(e, text, text + n.consumed, out_of_range);
 	return value;
 }
 
 // %o %u %x %X: strtoumax, where a minus NEGATES IN THE UNSIGNED DOMAIN - `%u -1`
 // is 18446744073709551615 in dash, zsh and C - and only a magnitude past 2^64-1
 // is out of range.
-uintmax_t take_unsigned(operands& ops) {
-	const char* text = ops.take();
+uintmax_t unsigned_of(engine& e, const char* text) {
 	if (text == nullptr)
 		return 0;
 	if (quoted_character(text))
-		return static_cast<unsigned char>(text[1]);
+		return character_code(e, text + 1);
+	if (e.zsh)
+		return static_cast<uintmax_t>(evaluate_operand(e, text).as_integer());
 	const c_integer n = scan_c_integer(text, numeric_site::printf_argument);
 	uintmax_t value = 0;
 	if (n.overflowed)
 		value = UINTMAX_MAX;
 	else
 		value = n.negative ? uintmax_t{0} - n.magnitude : n.magnitude;
-	check_conversion(ops, text, text + n.consumed, n.overflowed);
+	check_conversion(e, text, text + n.consumed, n.overflowed);
 	return value;
 }
 
 // %a %e %f %g and their capitals: strtod, as dash reads them. A floating-point
 // operand is not an integer site, so numeric.h has no row for it; strtod is the
 // reader dash uses, and its ERANGE (`1e400`) is reported as dash reports it.
-double take_double(operands& ops) {
-	const char* text = ops.take();
+// zsh takes strtod's answer when it read the whole operand, and evaluates it
+// otherwise.
+double double_of(engine& e, const char* text) {
 	if (text == nullptr)
 		return 0;
 	if (quoted_character(text))
-		return static_cast<unsigned char>(text[1]);
+		return character_code(e, text + 1);
 	char* rest = nullptr;
 	errno = 0;
 	const double value = std::strtod(text, &rest);
-	check_conversion(ops, text, rest, errno == ERANGE);
+	if (e.zsh)
+		return *rest == '\0' ? value : evaluate_operand(e, text).as_double();
+	check_conversion(e, text, rest, errno == ERANGE);
 	return value;
-}
-
-int take_char(operands& ops) {
-	const char* text = ops.take();
-	return text != nullptr ? static_cast<unsigned char>(*text) : 0;
-}
-
-const char* take_string(operands& ops) {
-	const char* text = ops.take();
-	return text != nullptr ? text : "";
 }
 
 using escape::is_octal;
@@ -210,14 +285,68 @@ bool expand_b(const char* text, tl::string& out) {
 	}
 }
 
+// zsh's `%q`, which is `${(q)x}`: a backslash before each byte the shell reads
+// specially - `=` and `~` only where they lead the word - `$'...'` around one
+// it cannot show, and `''` for an empty word. A well-formed UTF-8 character is
+// shown as it is.
+void quote_q(std::string_view w, tl::string& out) {
+	if (w.empty()) {
+		out.append("''");
+		return;
+	}
+	for (size_t i = 0; i < w.size(); ++i) {
+		const auto c = static_cast<unsigned char>(w[i]);
+		if (c >= 0x80) {
+			size_t length = c >= 0xc2 && c <= 0xdf ? 2 : c >= 0xe0 && c <= 0xef ? 3
+			                : c >= 0xf0 && c <= 0xf4                 ? 4
+			                                                         : 0;
+			for (size_t k = 1; k < length; ++k)
+				if (i + k >= w.size() || (static_cast<unsigned char>(w[i + k]) & 0xc0) != 0x80)
+					length = 0;
+			if (length != 0) {
+				out.append(w.substr(i, length));
+				i += length - 1;
+				continue;
+			}
+		}
+		if (c < 0x20 || c >= 0x7f) {
+			const char* named = nullptr;
+			switch (c) {
+				case '\a': named = "\\a"; break;
+				case '\b': named = "\\b"; break;
+				case '\f': named = "\\f"; break;
+				case '\n': named = "\\n"; break;
+				case '\r': named = "\\r"; break;
+				case '\t': named = "\\t"; break;
+				case '\v': named = "\\v"; break;
+				default: break;
+			}
+			char octal[5] = {'\\', static_cast<char>('0' + (c >> 6)),
+			                 static_cast<char>('0' + ((c >> 3) & 7)),
+			                 static_cast<char>('0' + (c & 7)), '\0'};
+			out.append("$'");
+			out.append(named != nullptr ? named : octal);
+			out.push_back('\'');
+			continue;
+		}
+		const bool special = std::strchr(" \"#$&'()*;<>?[\\]^`{|}", static_cast<int>(c)) != nullptr ||
+		                     (i == 0 && (c == '=' || c == '~'));
+		if (special)
+			out.push_back('\\');
+		out.push_back(static_cast<char>(c));
+	}
+}
+
 // The scratch storage, kept between calls so a warm `printf` reuses it. One
-// shell runs one builtin at a time and `printf` runs no shell code, so nothing
-// can re-enter while these are in use.
+// shell runs one builtin at a time, so nothing can re-enter while these are in
+// use: zsh's arithmetic operands read variables but run no command.
 struct scratch {
 	tl::string assigned;   // what -v will assign
-	tl::string bytes;      // %b's argument, escapes expanded
+	tl::string bytes;      // %b's argument, escapes expanded; %q's, quoted
 	tl::string placeholder;
 	tl::string padded;
+	tl::string pass;       // one pass's output, when the format has a %n
+	tl::vector<size_t> pass_ends;
 };
 scratch& buffers() {
 	static scratch s;
@@ -257,12 +386,53 @@ scratch& buffers() {
 
 enum class pass {
 	done,      // the format ran to its end
-	stopped,   // %b met `\c`: the command's output ends here, successfully
-	failed,    // a directive dash refuses: status 2, nothing more printed
+	stopped,   // `\c` ended the command's output here, successfully
+	failed,    // a directive refused: nothing more printed
 };
 
+// zsh's `N$`, read from `f` when it is there: the number, `f` moved past the
+// `$`. Zero when `f` has none. The number saturates, so an absurd one is simply
+// out of range.
+size_t argument_number(const char*& f) noexcept {
+	const digit_run run = scan_digits(std::string_view{f}, 10, UINT32_MAX);
+	if (run.consumed == 0 || f[run.consumed] != '$')
+		return 0;
+	f += run.consumed + 1;
+	return static_cast<size_t>(run.value);
+}
+
+// `*` or `*N$`: the argument a width or precision takes, or null for none -
+// which dash reads as 0 and zsh as no width at all. False when `N` is out of
+// range, already reported.
+bool star_argument(engine& e, const char*& f, const char*& text, bool& present) {
+	present = true;
+	if (e.zsh) {
+		const char* at = f;
+		const digit_run run = scan_digits(std::string_view{at}, 10, UINT32_MAX);
+		if (run.consumed != 0 && at[run.consumed] == '$') {
+			f += run.consumed + 1;
+			const size_t n = static_cast<size_t>(run.value);
+			if (n == 0 || n > e.available()) {
+				warn(e, true, "%zu: argument specifier out of range", n);
+				return false;
+			}
+			text = e.first[n - 1];
+			e.next = e.first + n;
+			if (n > e.furthest)
+				e.furthest = n;
+			return true;
+		}
+		if (e.next == e.end) {
+			present = false;
+			return true;
+		}
+	}
+	text = e.take();
+	return true;
+}
+
 // ONE PASS OVER THE FORMAT, consuming arguments as its conversions ask.
-pass run_format(const char* format, operands& ops, sink& out) {
+pass run_format(engine& e, const char* format, sink& out) {
 	tl::small_string spec;   // one conversion: short enough for the inline buffer
 	// `j` before the conversion letter, for an intmax_t argument.
 	const auto widen = [&spec] {
@@ -273,6 +443,27 @@ pass run_format(const char* format, operands& ops, sink& out) {
 	for (const char* f = format; *f != '\0';) {
 		const char ch = *f++;
 		if (ch == '\\') {
+			if (e.zsh) {
+				switch (*f) {
+					case 'c':
+						return pass::stopped;
+					case 'x':
+						++f;
+						out.put(static_cast<char>(escape::read_hex(f, 2)));
+						continue;
+					case 'u':
+					case 'U': {
+						const int most = *f == 'u' ? 4 : 8;
+						++f;
+						char bytes[6];
+						const int length = escape::encode_utf8(escape::read_hex(f, most), bytes);
+						out.put(std::string_view{bytes, static_cast<size_t>(length)});
+						continue;
+					}
+					default:
+						break;
+				}
+			}
 			int value = 0;
 			f = escape::read(f, value);
 			out.put(static_cast<char>(value));
@@ -288,66 +479,129 @@ pass run_format(const char* format, operands& ops, sink& out) {
 			continue;
 		}
 
-		// Flags, then a width or `*`, then `.` and a precision or `*` - each `*`
-		// consuming an argument as it is met, before the conversion is known.
+		// zsh's `N$`, then flags, then a width or `*`, then `.` and a precision or
+		// `*` - each `*` consuming an argument as it is met, before the conversion
+		// is known. The C library's spec is built as it is read, without the
+		// `N$`s and without a `*` that has no argument.
 		const char* start = f - 1;
-		int stars[2] = {0, 0};
-		int count = 0;
-		f += std::strspn(f, "#-+ 0");
-		if (*f == '*') {
-			++f;
-			// dash stores the value in an `int`, and so does this.
-			stars[count++] = static_cast<int>(take_signed(ops));
-		} else {
-			f += std::strspn(f, "0123456789");
-		}
-		if (*f == '.') {
-			++f;
-			if (*f == '*') {
-				++f;
-				stars[count++] = static_cast<int>(take_signed(ops));
-			} else {
-				f += std::strspn(f, "0123456789");
+		size_t position = 0;
+		if (e.zsh && *f >= '0' && *f <= '9') {
+			const char* at = f;
+			position = argument_number(at);
+			if (at != f) {
+				if (position == 0) {
+					warn(e, true, "%.*s: invalid directive", static_cast<int>(at - start), start);
+					return pass::failed;
+				}
+				f = at;
 			}
 		}
+		spec.assign(std::string_view{"%"});
+		const size_t flags = std::strspn(f, e.zsh ? "#-+ 0'" : "#-+ 0");
+		spec.append(std::string_view{f, flags});
+		f += flags;
+		int stars[2] = {0, 0};
+		int count = 0;
+		const auto width_or_precision = [&]() -> bool {
+			if (*f == '*') {
+				++f;
+				const char* text = nullptr;
+				bool present = true;
+				if (!star_argument(e, f, text, present))
+					return false;
+				if (present) {
+					// dash stores the value in an `int`, and so does this.
+					stars[count++] = static_cast<int>(signed_of(e, text));
+					spec.push_back('*');
+				}
+				return true;
+			}
+			const size_t digits = std::strspn(f, "0123456789");
+			spec.append(std::string_view{f, digits});
+			f += digits;
+			return true;
+		};
+		if (!width_or_precision())
+			return pass::failed;
+		if (*f == '.') {
+			++f;
+			const size_t before = spec.size();
+			spec.push_back('.');
+			const bool starred = *f == '*';
+			const int stars_before = count;
+			if (!width_or_precision())
+				return pass::failed;
+			if (starred && count == stars_before)
+				spec.resize(before);   // zsh: a `.*` with no argument is no precision
+		}
+		if (e.zsh && (*f == 'l' || *f == 'L' || *f == 'h'))
+			++f;
 		const char conversion = *f;
 		if (conversion == '\0') {
-			complain("printf: missing format character");
+			if (e.zsh)
+				warn(e, true, "%s: invalid directive", start);
+			else
+				warn(e, true, "missing format character");
 			return pass::failed;
 		}
 		++f;
-		spec.assign(std::string_view{start, static_cast<size_t>(f - start)});
+		spec.push_back(conversion);
+		const auto argument = [&e, position]() -> const char* {
+			if (position == 0)
+				return e.take();
+			if (position > e.available())
+				return nullptr;
+			if (position > e.furthest)
+				e.furthest = position;
+			return e.first[position - 1];
+		};
+		if (position > e.available()) {
+			warn(e, true, "%zu: argument specifier out of range", position);
+			return pass::failed;
+		}
 
 		bool formatted = true;
 		switch (conversion) {
 			case 'b': {
 				scratch& s = buffers();
 				s.bytes.clear();
-				const bool stop = expand_b(take_string(ops), s.bytes);
+				const char* text = argument();
+				bool stop = false;
+				if (e.zsh) {
+					output_sink into{&s.bytes};
+					stop = !put_decoded(into, text != nullptr ? text : "", escape_set::printf_b);
+				} else {
+					stop = expand_b(text != nullptr ? text : "", s.bytes);
+				}
 				formatted = put_b(out, spec, stars, count, s.bytes);
 				if (formatted && stop)
 					return pass::stopped;
 				break;
 			}
-			case 'c':
-				formatted = out.format(spec.c_str(), stars, count, take_char(ops));
+			case 'c': {
+				const char* text = argument();
+				formatted = out.format(spec.c_str(), stars, count,
+				                       text != nullptr ? static_cast<int>(static_cast<unsigned char>(*text)) : 0);
 				break;
-			case 's':
-				formatted = out.format(spec.c_str(), stars, count, take_string(ops));
+			}
+			case 's': {
+				const char* text = argument();
+				formatted = out.format(spec.c_str(), stars, count, text != nullptr ? text : "");
 				break;
+			}
 			case 'd':
 			case 'i':
 				// dash's `mklong`: the value is an intmax_t, so the C conversion
 				// is `%jd`.
 				widen();
-				formatted = out.format(spec.c_str(), stars, count, take_signed(ops));
+				formatted = out.format(spec.c_str(), stars, count, signed_of(e, argument()));
 				break;
 			case 'o':
 			case 'u':
 			case 'x':
 			case 'X':
 				widen();
-				formatted = out.format(spec.c_str(), stars, count, take_unsigned(ops));
+				formatted = out.format(spec.c_str(), stars, count, unsigned_of(e, argument()));
 				break;
 			case 'a':
 			case 'A':
@@ -357,62 +611,192 @@ pass run_format(const char* format, operands& ops, sink& out) {
 			case 'F':
 			case 'g':
 			case 'G':
-				formatted = out.format(spec.c_str(), stars, count, take_double(ops));
+				formatted = out.format(spec.c_str(), stars, count, double_of(e, argument()));
 				break;
+			case 'q':
+				if (e.zsh) {
+					scratch& s = buffers();
+					s.bytes.clear();
+					const char* text = argument();
+					quote_q(text != nullptr ? text : "", s.bytes);
+					spec.data()[spec.size() - 1] = 's';
+					formatted = out.format(spec.c_str(), stars, count, s.bytes.c_str());
+					break;
+				}
+				warn(e, true, "%s: invalid directive", spec.c_str());
+				return pass::failed;
+			case 'n':
+				if (e.zsh) {
+					const char* name = argument();
+					if (name == nullptr)
+						break;
+					if (!is_variable_name(name)) {
+						warn(e, false, "not an identifier: %s", name);
+						e.status = 1;
+						break;
+					}
+					const size_t written = e.counted != nullptr ? e.counted->size() : 0;
+					if (!e.state.set(std::string_view{name}, static_cast<int64_t>(written))) {
+						shell_state::report_readonly(e.who, name);
+						e.status = 1;
+					}
+					break;
+				}
+				warn(e, true, "%s: invalid directive", spec.c_str());
+				return pass::failed;
 			default:
-				complain("printf: %s: invalid directive", spec.c_str());
+				if (e.zsh)
+					warn(e, true, "%.*s: invalid directive", static_cast<int>(f - start), start);
+				else
+					warn(e, true, "%s: invalid directive", spec.c_str());
 				return pass::failed;
 		}
 		if (!formatted) {
-			complain("printf: %s: %s", spec.c_str(), std::strerror(errno));
+			warn(e, true, "%s: %s", spec.c_str(), std::strerror(errno));
 			return pass::failed;
 		}
 	}
 	return pass::done;
 }
 
+// A format that could hold a `%n`, which makes each pass write into a string
+// first so the directive can count it. Conservative: any `n` after a `%`.
+bool may_count(const char* format) noexcept {
+	const char* percent = std::strchr(format, '%');
+	return percent != nullptr && std::strchr(percent, 'n') != nullptr;
+}
+
 } // namespace
 
-builtin_result builtin_printf(shell_state& state, char** argv) {
-	const auto parsed = args::parse(kPrintf, argv);
-	if (parsed.err)
-		return {report_option_error("printf", parsed.err)};
-	const char* format = parsed.rest[0];
-	if (format == nullptr) {
-		report("printf: usage: printf [-v var] format [argument...]");
-		return {kUsage};
+bool zsh_printf(const shell_state& state) noexcept {
+	const emulation shell = state.current_emulation().shell;
+	return shell != emulation::sh && shell != emulation::bash;
+}
+
+printf_status run_printf(shell_state& state, std::string_view who, bool zsh, const char* format,
+               char** args, output_sink& out, const tl::string* measured,
+               tl::vector<size_t>* pass_ends) {
+	char** end = args;
+	while (*end != nullptr)
+		++end;
+	engine e{state, who, zsh, args, args, end};
+	const bool counting = zsh && may_count(format);
+	tl::string& pass_text = buffers().pass;
+	pass result = pass::done;
+	// THE FORMAT IS REUSED while arguments remain - but only if a pass took one,
+	// or a format with no conversions and a surplus argument would loop forever.
+	for (;;) {
+		char** const start = e.next;
+		e.first = e.next;
+		e.furthest = 0;
+		if (counting) {
+			pass_text.clear();
+			output_sink into{&pass_text};
+			e.counted = &pass_text;
+			result = run_format(e, format, into);
+			out.put(pass_text.view());
+		} else {
+			result = run_format(e, format, out);
+		}
+		if (e.first + e.furthest > e.next)
+			e.next = e.first + e.furthest;
+		if (pass_ends != nullptr && measured != nullptr)
+			pass_ends->push_back(measured->size());
+		if (result != pass::done || e.next == start || e.next == end)
+			break;
 	}
+	if (result == pass::failed)
+		return {zsh ? 1 : kUsage, true};
+	return {e.status, false};
+}
+
+bool assign_printed(shell_state& state, std::string_view who, std::string_view name,
+                    const tl::string& text, const tl::vector<size_t>* pass_ends, bool zsh) {
+	if (!is_variable_name(name)) {
+		if (state.opts().on(zsh_opt::opt::zshdiagnostics))
+			report_zsh({}, "not an identifier: %.*s", static_cast<int>(name.size()), name.data());
+		else
+			report("%.*s: %.*s: bad variable name", static_cast<int>(who.size()), who.data(),
+			       static_cast<int>(name.size()), name.data());
+		return false;
+	}
+	if (zsh && pass_ends != nullptr && pass_ends->size() > 1 && state.is_array(name) &&
+	    !state.is_hash(name)) {
+		tl::vector<std::string_view> elements;
+		size_t from = 0;
+		for (const size_t to : *pass_ends) {
+			elements.push_back(text.view().substr(from, to - from));
+			from = to;
+		}
+		if (state.set_array(name, std::span<const std::string_view>{elements.data(), elements.size()}))
+			return true;
+	} else if (state.set(name, text.view())) {
+		return true;
+	}
+	shell_state::report_readonly(who, name);
+	return false;
+}
+
+builtin_result builtin_printf(shell_state& state, char** argv) {
+	const bool zsh = zsh_printf(state);
+	std::string_view var;
+	char** rest = nullptr;
+	if (zsh) {
+		// zsh's printf knows `-v NAME` and `--`, each a word of its own; any other
+		// word - `-`, `-x`, `-vx` - is the format.
+		const engine words{state, "printf", true, nullptr, nullptr, nullptr};
+		rest = argv + 1;
+		while (*rest != nullptr && std::strcmp(*rest, "-v") == 0) {
+			if (rest[1] == nullptr) {
+				warn(words, true, "argument expected: -v");
+				return {1};
+			}
+			var = rest[1];
+			rest += 2;
+		}
+		if (*rest != nullptr && std::strcmp(*rest, "--") == 0)
+			++rest;
+		if (*rest == nullptr) {
+			warn(words, true, "not enough arguments");
+			return {1};
+		}
+	} else {
+		const auto parsed = args::parse(kPrintf, argv);
+		if (parsed.err)
+			return {report_option_error("printf", parsed.err)};
+		if (parsed.rest[0] == nullptr) {
+			report("printf: usage: printf [-v var] format [argument...]");
+			return {kUsage};
+		}
+		var = parsed.opts.var;
+		rest = parsed.rest;
+	}
+	const char* format = rest[0];
 
 	// -v names its variable before anything is formatted, as bash checks it: a
 	// name no expansion could reach is refused with nothing done.
-	const std::string_view var = parsed.opts.var;
 	const bool assigning = var.data() != nullptr;
 	if (assigning && !is_variable_name(var)) {
 		report("printf: %.*s: bad variable name", static_cast<int>(var.size()), var.data());
 		return {kUsage};
 	}
 
-	tl::string& assigned = buffers().assigned;
+	scratch& s = buffers();
+	tl::string& assigned = s.assigned;
 	assigned.clear();
+	s.pass_ends.clear();
 	sink out{assigning ? &assigned : state.captured_output()};
-	operands ops{parsed.rest + 1};
-	char** const first = ops.next;
-	pass result = pass::done;
-	// THE FORMAT IS REUSED while arguments remain - but only if a pass took one,
-	// or a format with no conversions and a surplus argument would loop forever.
-	do
-		result = run_format(format, ops, out);
-	while (result == pass::done && ops.next != first && *ops.next != nullptr);
+	const printf_status result = run_printf(state, "printf", zsh, format, rest + 1, out,
+	                                        assigning ? &assigned : nullptr,
+	                                        assigning ? &s.pass_ends : nullptr);
 
 	// A refused directive assigns nothing, as zsh leaves the variable alone; a
 	// `\c` assigns what came before it, as bash and zsh both do.
-	if (result == pass::failed)
+	if (result.refused)
+		return {result.status};
+	if (assigning && !assign_printed(state, "printf", var, assigned, &s.pass_ends, zsh))
 		return {kUsage};
-	if (assigning && !state.set(var, assigned)) {
-		shell_state::report_readonly("printf", var);
-		return {kUsage};
-	}
-	return {ops.status};
+	return {result.status};
 }
 
 } // namespace lesh::runtime
