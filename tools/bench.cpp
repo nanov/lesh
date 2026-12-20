@@ -550,6 +550,24 @@ void bench_complete() {
 		std::printf("  %-40s %12.1f ns  (%zu candidates)\n", query.name, ns,
 		            result.candidates.size());
 	}
+	// The same four under the settings lesh matched with before #371 - case
+	// sensitive, no fuzzy fallback - so a binary from before #371 and one from
+	// after compare like with like.
+	std::printf("  -- case = sensitive, fuzzy = false\n");
+	leshper::completion_settings legacy;
+	legacy.match_case = leshper::complete_case::sensitive;
+	legacy.fuzzy = false;
+	for (const auto& query : queries) {
+		const ui::completion_query asked{query.line, query.line.size(), &legacy};
+		for (int i = 0; i < 20; ++i)
+			completer.complete(asked, result);
+		const double ns = median_ns(2000, [&] {
+			completer.complete(asked, result);
+			benchmark_sink += static_cast<int>(result.candidates.size());
+		});
+		std::printf("  %-40s %12.1f ns  (%zu candidates)\n", query.name, ns,
+		            result.candidates.size());
+	}
 }
 
 // THE TERMINAL'S READ PATH (#264). One `turn` that reads, decodes and walks

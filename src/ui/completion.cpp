@@ -796,10 +796,9 @@ void shell_completer::gather_paths(std::string_view directory, const gather_pass
 // the prefix's rows instead of a scan comparing every entry, and an entry's kind
 // is `stat`ed only when its name has already matched - and then remembered.
 //
-// THE SEARCH UNDER THE SETTINGS (#371). A case-sensitive prefix is one binary
-// search, as before. A folded prefix is TWO: the rows that start with the typed
-// first letter in either case, each then compared folded, so a smart-case Tab
-// scans one letter's rows and not the listing. Only the fuzzy fallbacks, which
+// THE SEARCH UNDER THE SETTINGS (#371). A prefix is one binary search whether
+// or not it folds case: a folded one searches the listing's folded index
+// (`directory_listing::with_folded_prefix`). Only the fuzzy fallbacks, which
 // run when the prefix found nothing, walk every row.
 
 namespace {
@@ -827,14 +826,17 @@ void for_each_match(const directory_listing& listing, const name_matcher& match,
 			each(*one);
 		return;
 	}
-	const char lower = fold(typed.front());
-	const char upper = lower >= 'a' && lower <= 'z' ? static_cast<char>(lower - 'a' + 'A') : lower;
-	listing.with_prefix(std::string_view{&upper, 1}, first, last);
-	walk();
-	if (upper != lower) {
-		listing.with_prefix(std::string_view{&lower, 1}, first, last);
-		walk();
+	// Folded: the typed text lowered, then the listing's folded index.
+	char small[64];
+	tl::small_string large;
+	char* lowered = small;
+	if (typed.size() > sizeof small) {
+		large.resize(typed.size());
+		lowered = large.data();
 	}
+	for (std::size_t at = 0; at < typed.size(); ++at)
+		lowered[at] = fold(typed[at]);
+	listing.with_folded_prefix(std::string_view{lowered, typed.size()}, each);
 }
 
 } // namespace
