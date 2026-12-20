@@ -152,7 +152,7 @@ inline void write_zsh_prefix(std::FILE* out, std::string_view cmd) {
 	}
 	const bool positioned = !state->interactive() || state->scope_level() > 0;
 	const shell_state::zsh_frame frame = state->zsh_frame_now();
-	const std::string_view name = frame.name.empty() ? state->origin_file() : frame.name;
+	const std::string_view name = frame.name.empty() ? state->zsh_origin_file() : frame.name;
 	if (positioned || cmd.empty())
 		std::fprintf(out, "%.*s:", static_cast<int>(name.size()), name.data());
 	if (!cmd.empty())
@@ -185,6 +185,17 @@ inline void report_zsh_errno(std::string_view cmd, int error, std::string_view s
 	                       : reason[0];
 	report_zsh(cmd, "%c%s: %.*s", first, first == '\0' ? "" : reason + 1,
 	           static_cast<int>(subject.size()), subject.data());
+}
+
+// The other order: what failed, then zsh's lowered strerror -
+// `(eval):2: write error: bad file descriptor`.
+inline void report_zsh_reason(std::string_view cmd, std::string_view what, int error) {
+	const char* reason = std::strerror(error);
+	const char first = reason[0] >= 'A' && reason[0] <= 'Z'
+	                       ? static_cast<char>(reason[0] - 'A' + 'a')
+	                       : reason[0];
+	report_zsh(cmd, "%.*s: %c%s", static_cast<int>(what.size()), what.data(), first,
+	           first == '\0' ? "" : reason + 1);
 }
 
 // The format attribute is not decoration. Every diagnostic in the shell was moved

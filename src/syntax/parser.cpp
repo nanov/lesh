@@ -1956,7 +1956,7 @@ private:
 					break;
 			}
 		}
-		if (argument || peek().kind == token_kind::io_number || is_redirect_operator(peek().kind))
+		if (argument || is_io_prefix(peek().kind) || is_redirect_operator(peek().kind))
 			_scratch.push(parse_command(false));
 		node n;
 		n.kind = node_kind::function_definition;
@@ -2049,13 +2049,13 @@ private:
 	// redirects the whole construct. They are attached to the compound node so the
 	// executor applies them around it.
 	node_index attach_trailing_redirects(node_index compound) noexcept {
-		if (!is_redirect_operator(peek().kind) && peek().kind != token_kind::io_number &&
+		if (!is_redirect_operator(peek().kind) && !is_io_prefix(peek().kind) &&
 		    peek().kind != token_kind::pipe_amp)
 			return compound;
 
 		const uint32_t mark = mark_scratch();
 		_scratch.push(compound);
-		while (is_redirect_operator(peek().kind) || peek().kind == token_kind::io_number)
+		while (is_redirect_operator(peek().kind) || is_io_prefix(peek().kind))
 			_scratch.push(parse_redirect());
 		if (peek().kind == token_kind::pipe_amp) [[unlikely]]
 			_scratch.push(stderr_to_pipe());
@@ -2577,7 +2577,7 @@ private:
 
 			const token& t = peek();
 
-			if (is_redirect_operator(t.kind) || t.kind == token_kind::io_number) {
+			if (is_redirect_operator(t.kind) || is_io_prefix(t.kind)) {
 				_scratch.push(parse_redirect());
 				continue;
 			}
@@ -2913,6 +2913,9 @@ private:
 					value, static_cast<uint64_t>(digits[i] - '0'), 10, limit);
 			}
 			fd = static_cast<uint32_t>(value);
+			advance();
+		} else if (peek().kind == token_kind::io_varname) [[unlikely]] {
+			fd = kVariableFd;
 			advance();
 		}
 

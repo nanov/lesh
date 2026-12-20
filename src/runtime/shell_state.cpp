@@ -299,6 +299,9 @@ shell_state::shell_state() {
 	_vars.insert_or_assign("PS1", variable{"$ ", false});
 	_vars.insert_or_assign("PS2", variable{"> ", false});
 	_vars.insert_or_assign("PS4", variable{"+ ", false});
+	// zsh's null commands, which the sh, ksh and bash presets take away again.
+	_vars.try_emplace("NULLCMD", std::string_view{"cat"}, false);
+	_vars.try_emplace("READNULLCMD", std::string_view{"more"}, false);
 
 	// PWD, which #42 left to #46's author and #51 closed. POSIX 2.5.3 makes setting
 	// it the SHELL's job at initialization: from the environment only when the
@@ -3323,6 +3326,9 @@ void shell_state::untie_specials() noexcept {
 	if (!_special_ties)
 		return;
 	_special_ties = false;
+	for (const std::string_view name : {"NULLCMD", "READNULLCMD"})
+		if (const auto v = _vars.find(name); v != nullptr && !v->exported)
+			erase_variable(v);
 	// The arrays tie_specials made: under sh, ksh and bash they are no names.
 	for (const auto& p : write_hooks::kSpecialTies) {
 		if (const auto av = _vars.find(p.array); av != nullptr && av->array_slot != 0) {

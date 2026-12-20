@@ -885,6 +885,14 @@ public:
 	[[nodiscard]] std::string_view origin_file() const noexcept {
 		return _origin_file.empty() ? std::string_view{_script_name} : _origin_file;
 	}
+	// zsh's name for `-c` text in a diagnostic: the shell's own, whatever $0
+	// is - `zsh:1:`. lesh's is the last component of argv[0].
+	void set_command_string_name(std::string_view name) { _command_string_name.assign(name); }
+	[[nodiscard]] std::string_view zsh_origin_file() const noexcept {
+		return _origin_file.empty() && !_command_string_name.empty()
+		           ? std::string_view{_command_string_name}
+		           : origin_file();
+	}
 
 	// Where the running command sits in the text the user typed, as 1-based line
 	// and column. An offset inside an ALIAS BODY has no such place, so it resolves
@@ -2244,6 +2252,7 @@ private:
 	// this literal is never what a running shell reports. It WAS, for every
 	// invocation that named no command_file, which is issue #43.
 	lesh::tl::string _script_name{std::string_view{"lesh"}};
+	lesh::tl::string _command_string_name;
 	std::string_view _argzero;
 	// Where the running command begins. See set_command_origin.
 	const syntax::tree* _origin = nullptr;

@@ -166,10 +166,14 @@ public:
 	// carry redirections keeps them, braces and all, since the list alone
 	// would lose them.
 	void body_only(node_index body, uint32_t indent) {
+		const node& b = at(body);
+		// A body with redirections is its brace group, which zsh prints from
+		// the margin: `{`, the commands one level in, `} > file`.
+		if (b.kind == node_kind::brace_group && redirect_wrapper(b) && indent > 0)
+			--indent;
 		_indent = indent;
 		for (uint32_t i = 0; i < _indent; ++i)
 			put_indent_unit();
-		const node& b = at(body);
 		if (b.kind == node_kind::brace_group && !redirect_wrapper(b))
 			list(child(b, 0));
 		else
@@ -248,12 +252,23 @@ private:
 			std::string_view text = _t.here_doc_text(_here_docs[i].body);
 			_out.push_back('\n');
 			// zsh stores the body with `<<-`'s tabs already stripped.
+			// An expanding body's line continuations are joined too, so the
+			// tab after one is mid-line and stays (A04redirect:141).
 			const bool strip = b.strip_tabs;
 			bool line_start = true;
-			for (const char c : text) {
+			bool escaped = false;
+			for (size_t k = 0; k < text.size(); ++k) {
+				const char c = text[k];
 				if (line_start && strip && c == '\t')
 					continue;
+				if (b.expand && c == '\\' && !escaped && k + 1 < text.size() &&
+				    text[k + 1] == '\n') {
+					++k;
+					line_start = false;
+					continue;
+				}
 				line_start = c == '\n';
+				escaped = c == '\\' && !escaped;
 				_out.push_back(c);
 			}
 			if (!text.empty() && text.back() != '\n')
@@ -471,7 +486,7 @@ private:
 		if (r.kind != node_kind::redirect && r.kind != node_kind::here_doc)
 			return;
 		uint32_t op_token = r.first_token;
-		if (_t.token_at(op_token).kind == token_kind::io_number)
+		if (is_io_prefix(_t.token_at(op_token).kind))
 			++op_token;
 		const token_kind op = _t.token_at(op_token).kind;
 		// `|&`'s own `2>&1`, which zsh prints so.
@@ -485,7 +500,9 @@ private:
 		else
 			fd = r.aux;
 		_out.push_back(' ');
-		if (fd != 0xFFFFFFFFu && fd != default_fd(op)) {
+		if (fd == kVariableFd) [[unlikely]]
+			_out.append(_t.text_of_token(_t.token_at(r.first_token)));
+		else if (fd != 0xFFFFFFFFu && fd != default_fd(op)) {
 			char digits[12];
 			int len = 0;
 			uint32_t v = fd;

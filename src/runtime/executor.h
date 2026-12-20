@@ -523,6 +523,13 @@ private:
 	// The `2>&1` a `|&` gives the command before it.
 	bool join_stderr_to_pipe(tl::arena_array<saved_fd>* restore, redirect_walk& walk);
 	bool coprocess_target(bool output, std::string_view& target);
+	// zsh's and bash's `{name}>file` (named descriptors). variable_fd checks
+	// `name` may take a new descriptor and picks one, 10 or above (-1 having
+	// reported why not); variable_fd_opened stores it; close_variable_fd is
+	// `{name}>&-`. The descriptor outlives the command, as in both shells.
+	[[gnu::noinline]] int variable_fd(const syntax::tree& t, const syntax::node& r);
+	bool variable_fd_opened(const syntax::tree& t, const syntax::node& r, int fd);
+	[[gnu::noinline]] bool close_variable_fd(const syntax::tree& t, const syntax::node& r);
 
 	// Builds an expander wired to this executor AND to this shell's options.
 	//
@@ -636,8 +643,17 @@ private:
 		    !_state.opts().on(zsh_opt::opt::nullglob) && !ex.fatal_error()) [[unlikely]]
 			ex.report_csh_no_match();
 	}
-	// A redirection's failure status: 2, POSIX's, or 1 when it was nomatch's.
-	[[nodiscard]] int redirection_error_status() const noexcept { return _no_match ? 1 : 2; }
+	// Whether a special builtin's redirection error ends a script: POSIX's
+	// rule, which zsh keeps behind posixbuiltins (on in sh and ksh); bash
+	// outside posix mode carries on too.
+	[[nodiscard]] bool special_builtins_fatal() const noexcept {
+		return _state.opts().on(zsh_opt::opt::posixbuiltins);
+	}
+	// A redirection's failure status: 2 in sh, as dash has it; 1 in zsh, bash
+	// and ksh, and after a nomatch failure.
+	[[nodiscard]] int redirection_error_status() const noexcept {
+		return _no_match || _state.current_emulation().shell != emulation::sh ? 1 : 2;
+	}
 	// Where an `eval`, a dot script or a prompt line contains that abort:
 	// true when one reached it, having cleared it.
 	[[nodiscard]] bool contain_abort() noexcept {
@@ -746,7 +762,11 @@ private:
 	void restore_fds(tl::arena_array<saved_fd>& saved);
 	// True when a builtin's output could not be written, having reported it and
 	// thrown away whatever stdio still holds.
-	bool drop_unwritable_output(const char* name);
+	[[nodiscard]] bool wants_null_command(const syntax::tree& t, syntax::node_index n) const noexcept;
+	bool push_null_command(const syntax::tree& t, syntax::node_index n,
+	                       tl::arena_array<char*>& argv, tl::arena_blocks& blocks);
+	// errno of a failed write to standard output, reported; 0 for none.
+	int drop_unwritable_output(const char* name, const syntax::tree& t, syntax::node_index n);
 	// True when a command carries any redirection at all, so the no-command-name
 	// case can skip forking when there is nothing to perform.
 	[[nodiscard]] static bool has_redirections(const syntax::tree& t,
@@ -1316,6 +1336,9 @@ private:
 	tl::vector<pid_t> _disowned;
 	// The digits coprocess_target puts in place of `p`.
 	char _coprocess_digits[12] = {};
+	// Descriptors 10-73 a `{name}>` opened and nothing has closed since:
+	// noclobber refuses to overwrite a name holding one.
+	uint64_t _variable_fds = 0;
 	// Last, so no member a command reads moves: read only once a command has
 	// failed or a call has returned with an EXIT trap of its own.
 	// The function depth errexit fired at: of the EXIT traps calls set, only

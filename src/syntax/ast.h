@@ -388,6 +388,10 @@ struct node {
 
 static_assert(sizeof(node) == 24, "nodes are the bulk of the tree; the size is a cache property");
 
+// A redirect's (or a here-document body's) descriptor when it is `{name}`:
+// the shell picks one and stores it in `name`, the node's first token.
+inline constexpr uint32_t kVariableFd = 0xFFFFFFFEu;
+
 // Where a here-document's body lives in the source, and how to treat it.
 //
 // The lexer emits only the operator and the delimiter; the BODY is collected by
@@ -986,7 +990,7 @@ private:
 // leaves its own word between the operator and the replacement.
 [[nodiscard]] inline const token& redirect_operator(const tree& t, const node& r) noexcept {
 	const token& first = t.token_at(r.first_token);
-	return first.kind == token_kind::io_number ? t.token_at(r.first_token + 1) : first;
+	return is_io_prefix(first.kind) ? t.token_at(r.first_token + 1) : first;
 }
 
 } // namespace lesh::syntax

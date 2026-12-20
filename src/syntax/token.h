@@ -16,6 +16,9 @@ enum class token_kind : uint16_t {
 	newline,      // significant in the shell grammar, unlike other blanks
 	word,         // anything that is not an operator
 	io_number,    // a digit run immediately before < or >
+	// `{name}` immediately before < or >: zsh's and bash's named descriptor,
+	// which the shell allocates (10 or above) and stores in `name`.
+	io_varname,
 	// `((...))` where a command may begin, the arithmetic command of zsh, bash
 	// and ksh (#347): one token over both pairs of parens. Only when the paren
 	// matching the second `(` is followed at once by the one matching the
@@ -208,6 +211,11 @@ struct token {
 	[[nodiscard]] constexpr bool is_operator() const { return kind >= token_kind::pipe; }
 	[[nodiscard]] constexpr uint32_t end_offset() const { return offset + length; }
 };
+
+// What may stand before a redirection operator: `2` in `2>f`, `{fd}` in `{fd}>f`.
+[[nodiscard]] constexpr bool is_io_prefix(token_kind k) noexcept {
+	return k == token_kind::io_number || k == token_kind::io_varname;
+}
 
 static_assert(sizeof(token) == 16, "token must stay small: one is produced per input byte run");
 static_assert(alignof(token) == 4);

@@ -14,6 +14,10 @@ namespace {
 
 constexpr bool is_blank(char c) noexcept { return c == ' ' || c == '\t'; }
 constexpr bool is_digit(char c) noexcept { return c >= '0' && c <= '9'; }
+constexpr bool is_name_start(char c) noexcept {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+constexpr bool is_name_char(char c) noexcept { return is_name_start(c) || is_digit(c); }
 
 // What a word byte tells the flags, read with ONE table load per byte (#283).
 // A `byte_expands` byte means expansion or quote removal has work to do, and
@@ -1692,6 +1696,29 @@ token lexer::next(lex_mode mode) noexcept {
 				t.flags |= flag_preceded_by_blank;
 			_position = ahead;
 			return t;
+		}
+	}
+
+	// zsh's and bash's `{name}>file`: a brace-wrapped identifier right before a
+	// redirection operator names a VARIABLE the shell puts a fresh descriptor
+	// in. Not in sh, where dash reads a word `{name}`.
+	if (mode == lex_mode::command && c == '{' && _amp_redirects) [[unlikely]] {
+		uint32_t ahead = _position + 1;
+		if (ahead < _source.size() && (is_name_start(_source[ahead]))) {
+			while (ahead < _source.size() && is_name_char(_source[ahead]))
+				++ahead;
+			if (ahead + 1 < _source.size() && _source[ahead] == '}' &&
+			    (_source[ahead + 1] == '<' || _source[ahead + 1] == '>')) {
+				token t;
+				t.kind = token_kind::io_varname;
+				t.offset = _position;
+				t.length = ahead + 1 - _position;
+				t.flags |= flag_literal;
+				if (skipped)
+					t.flags |= flag_preceded_by_blank;
+				_position = ahead + 1;
+				return t;
+			}
 		}
 	}
 

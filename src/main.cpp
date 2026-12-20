@@ -502,9 +502,16 @@ int start_shell(int argc, char** argv, const char* own_path) {
 		state.set_script_name(inv.command_name);
 	state.set_positional(argv + i);
 
-	if (command_string)
+	if (command_string) {
+		if (argc > 0 && argv[0] != nullptr) {
+			const std::string_view zero{argv[0]};
+			const size_t slash = zero.rfind('/');
+			state.set_command_string_name(slash == std::string_view::npos ? zero
+			                                                              : zero.substr(slash + 1));
+		}
 		// `-c` does not echo under `set -v`; see run_shell.
 		return run_shell(command_string, pool, state, false);
+	}
 	if (script_path) {
 		int script = ::open(script_path, O_RDONLY | O_CLOEXEC);
 		// zsh's PATHSCRIPT: a script named without a slash that is not in the

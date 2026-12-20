@@ -519,7 +519,7 @@ token_under_cursor classify_token(std::string_view buffer, std::size_t cursor) {
 		if (starts_a_command(one.kind)) {
 			at_command_start = true;
 			expecting_redirect_target = false;
-		} else if (is_redirection(one.kind) || one.kind == token_kind::io_number) {
+		} else if (is_redirection(one.kind) || syntax::is_io_prefix(one.kind)) {
 			expecting_redirect_target = is_redirection(one.kind);
 		} else if (is_word) {
 			if (expecting_redirect_target)
