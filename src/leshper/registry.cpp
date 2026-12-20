@@ -1784,6 +1784,26 @@ int32_t lesh_word_chars_set(lesh_registry* registry, const char* chars, size_t l
 	return LESH_OK;
 }
 
+int32_t lesh_word_chars_get(lesh_registry* registry, char* out, size_t capacity,
+                            size_t* length_out) {
+	if (length_out == nullptr || (out == nullptr && capacity != 0))
+		return LESH_ERR_INVAL;
+	const std::array<std::uint64_t, 4>& bits =
+		registry != nullptr ? registry->word_chars : kDefaultWordTable;
+	static constexpr std::array<std::uint64_t, 4> always = lesh::leshper::word_chars_table({});
+	size_t length = 0;
+	for (unsigned c = 0; c < 0x80; ++c) {
+		const std::uint64_t bit = std::uint64_t{1} << (c & 63);
+		if ((bits[c >> 6] & bit) == 0 || (always[c >> 6] & bit) != 0)
+			continue;
+		if (length < capacity)
+			out[length] = static_cast<char>(c);
+		++length;
+	}
+	*length_out = length;
+	return length > capacity ? LESH_ERR_TOOSMALL : LESH_OK;
+}
+
 int32_t lesh_complete_setting_get(lesh_registry* registry, const char* name, size_t name_len,
                                   char* out, size_t capacity, size_t* length_out) {
 	if (registry == nullptr || length_out == nullptr || (name == nullptr && name_len != 0))

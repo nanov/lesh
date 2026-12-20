@@ -64,6 +64,9 @@ namespace write_hooks {
 [[nodiscard]] bool is_history_setting(std::string_view name) noexcept;
 // WORDCHARS (#374): a write bumps the editor settings' generation.
 [[nodiscard]] bool is_editor_setting(std::string_view name) noexcept;
+// TERM, COLORTERM and NO_COLOR (#377): a write bumps the terminal settings'
+// generation.
+[[nodiscard]] bool is_terminal_setting(std::string_view name) noexcept;
 // zsh's special ties (#367): PATH and path, FPATH and fpath, CDPATH and
 // cdpath, MANPATH and manpath, MODULE_PATH and module_path, MAILPATH and
 // mailpath. True for either side, with both names given back.
@@ -71,7 +74,8 @@ namespace write_hooks {
                                std::string_view& array) noexcept;
 // The one test set_variable makes of every name: true for each name of
 // editor_console::variable_named, is_count_variable, is_history_setting,
-// is_editor_setting, special_tie, and OPTIND, PATH and FUNCNEST - and for no other.
+// is_editor_setting, is_terminal_setting, special_tie, and OPTIND, PATH and
+// FUNCNEST - and for no other.
 [[nodiscard]] bool has_write_hook(std::string_view name) noexcept;
 } // namespace write_hooks
 
@@ -986,6 +990,20 @@ public:
 	[[nodiscard]] std::uint64_t editor_settings_generation() const noexcept {
 		return _editor_settings_generation;
 	}
+	// The generation the editor's word table already answers for (#375). The
+	// session pushes `$WORDCHARS` only when the generation above has moved past
+	// it; `lesh.opt.wordchars`, which writes the table itself, settles it at the
+	// present one. So of the two doors the later write wins: a `$WORDCHARS`
+	// write before the Lua one is not pushed over it, one after it is. Starts
+	// at "none", so the first boundary pushes an inherited value.
+	[[nodiscard]] std::uint64_t word_chars_settled() const noexcept { return _word_chars_settled; }
+	// Bumped by every write or unset of TERM, COLORTERM or NO_COLOR (#377):
+	// the session recomputes the terminal's colour depth when this moves, and
+	// nothing reads the three while a line is edited or painted.
+	[[nodiscard]] std::uint64_t terminal_settings_generation() const noexcept {
+		return _terminal_settings_generation;
+	}
+	void settle_word_chars(std::uint64_t generation) noexcept { _word_chars_settled = generation; }
 
 	// getopts' own write of OPTIND. The one path that does NOT clear the offset,
 	// since getopts is reporting the position it just reached rather than asking to
@@ -2229,6 +2247,8 @@ private:
 	std::uint64_t _save_history = 0;
 	std::uint64_t _history_settings_generation = 0;
 	std::uint64_t _editor_settings_generation = 0;
+	std::uint64_t _word_chars_settled = UINT64_MAX;
+	std::uint64_t _terminal_settings_generation = 0;
 	void note_editor_setting(std::string_view name) noexcept;
 	// The history variables' hooks (#262). `refuse_history_value` answers
 	// whether `value` may be assigned to `name`, wording the refusal when not;

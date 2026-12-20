@@ -105,6 +105,10 @@ bool is_editor_setting(std::string_view name) noexcept {
 	return name == "WORDCHARS";
 }
 
+bool is_terminal_setting(std::string_view name) noexcept {
+	return name == "TERM" || name == "COLORTERM" || name == "NO_COLOR";
+}
+
 namespace {
 struct special_pair {
 	std::string_view scalar;
@@ -131,7 +135,8 @@ bool special_tie(std::string_view name, std::string_view& scalar,
 // Whether `name` is one a write must do more than store (#327): the line
 // editor's four (editor_console::variable_named), OPTIND, PATH, FUNCNEST, the
 // history settings (is_count_variable, is_history_setting), the editor's
-// WORDCHARS (is_editor_setting, #374) and both sides of
+// WORDCHARS (is_editor_setting, #374), the colour variables
+// (is_terminal_setting, #377) and both sides of
 // zsh's special ties (special_tie, #367). The exact set
 // rather than a looser precheck, and every name added to any of those lists
 // must be added here, or its hook stops running on assignment.
@@ -147,7 +152,7 @@ bool special_tie(std::string_view name, std::string_view& scalar,
 // #322 loop 0.3% (#367).
 [[gnu::always_inline]] bool has_write_hook(std::string_view name) noexcept {
 	switch (name.size()) {
-		case 4:  return name == "PATH" || name == "path";
+		case 4:  return name == "PATH" || name == "path" || name == "TERM";
 		case 5:  return name == "FPATH" || name == "fpath";
 		case 6:
 			return name == "OPTIND" || name == "BUFFER" || name == "CURSOR" ||
@@ -157,8 +162,8 @@ bool special_tie(std::string_view name, std::string_view& scalar,
 			       name == "manpath";
 		case 8:
 			return name == "FUNCNEST" || name == "SAVEHIST" || name == "HISTSIZE" ||
-			       name == "MAILPATH" || name == "mailpath";
-		case 9:  return name == "WORDCHARS";
+			       name == "MAILPATH" || name == "mailpath" || name == "NO_COLOR";
+		case 9:  return name == "WORDCHARS" || name == "COLORTERM";
 		case 11: return name == "MODULE_PATH" || name == "module_path";
 		case 12: return name == "LESH_HISTDIR";
 		default: return false;
@@ -173,6 +178,7 @@ using write_hooks::has_write_hook;
 using write_hooks::is_count_variable;
 using write_hooks::is_editor_setting;
 using write_hooks::is_history_setting;
+using write_hooks::is_terminal_setting;
 
 } // namespace
 
@@ -1659,6 +1665,8 @@ bool shell_state::refuse_history_value(std::string_view name, std::string_view v
 void shell_state::note_editor_setting(std::string_view name) noexcept {
 	if (is_editor_setting(name))
 		++_editor_settings_generation;
+	else if (is_terminal_setting(name))
+		++_terminal_settings_generation;
 }
 
 void shell_state::note_history_setting(std::string_view name,

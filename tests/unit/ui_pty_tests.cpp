@@ -4309,6 +4309,91 @@ TEST(UiPty, WordcharsWrittenByTheShellMovesAltBsStop) {
 	EXPECT_TRUE(shell.wait_for("X9-ab/cd")) << "unset is the default again" << shell.seen();
 }
 
+// `lesh.opt.wordchars` writes the same table (#375), and between it and
+// `$WORDCHARS` the later write wins - in either order, within one command line.
+// `setwc` is the Lua door at command time.
+TEST(UiPty, WordcharsFromLuaAndFromTheVariableTheLaterWins) {
+	const scratch_home home{""};
+	home.write_config("init.lua",
+	                  "lesh.var.PS1 = 'lesh-test>'\n"
+	                  "lesh.opt.wordchars = ''\n"
+	                  "lesh.builtin('setwc', function(argv)\n"
+	                  "  lesh.opt.wordchars = argv[2] or ''\n"
+	                  "  return 0\n"
+	                  "end)\n");
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+
+	const auto round = [&shell](char digit) {
+		const std::string typed = std::string{"$(("} + digit + "))-ab/cd";
+		shell.type("echo " + typed);
+		EXPECT_TRUE(shell.wait_for_uncoloured(typed)) << shell.seen();
+		shell.type("\x1b" "bX\r");
+	};
+	round('6');
+	EXPECT_TRUE(shell.wait_for("6-ab/Xcd")) << "init.lua's empty set: the slash separates"
+	                                        << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+
+	shell.type("WORDCHARS=''; setwc /\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << shell.seen();
+	round('7');
+	EXPECT_TRUE(shell.wait_for("7-Xab/cd")) << "Lua wrote last: the slash joins, the dash separates"
+	                                        << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << shell.seen();
+
+	shell.type("setwc /; WORDCHARS=''\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 5)) << shell.seen();
+	round('8');
+	EXPECT_TRUE(shell.wait_for("8-ab/Xcd")) << "the variable wrote last: empty" << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 6)) << shell.seen();
+
+	shell.type("setwc /; unset WORDCHARS\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 7)) << shell.seen();
+	round('9');
+	EXPECT_TRUE(shell.wait_for("X9-ab/cd")) << "an unset is a write: the default" << shell.seen();
+}
+
+// TERM, COLORTERM and NO_COLOR are read again when the shell writes them
+// (#377), at the command boundary: `export NO_COLOR=1` makes the next line
+// monochrome and `unset NO_COLOR` gives the colour back; `TERM=dumb` does the
+// same through the other variable. Each round counts the highlighter's
+// runnable pen on the wire while one `echo` line is typed and run.
+TEST(UiPty, ColourVariablesWrittenInTheSessionTurnColourOffAndBackOn) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+
+	std::size_t prompts = 1;
+	const auto run = [&shell, &prompts](std::string_view line) {
+		shell.type(std::string{line} + "\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, ++prompts)) << shell.seen();
+	};
+	// How many runnable pens one typed-and-run `echo` line put on the wire.
+	const auto pens_for = [&shell, &prompts](int n) -> std::size_t {
+		const std::size_t before = shell.count_of(kRunnable);
+		const std::string typed = "echo $((" + std::to_string(n) + "))r";
+		shell.type(typed);
+		EXPECT_TRUE(shell.wait_for_uncoloured(typed)) << shell.seen();
+		shell.type("\r");
+		EXPECT_TRUE(shell.wait_for(std::to_string(n) + "r")) << shell.seen();
+		EXPECT_TRUE(shell.wait_for(kPrompt, ++prompts)) << shell.seen();
+		return shell.count_of(kRunnable) - before;
+	};
+
+	EXPECT_GT(pens_for(41), 0u) << "colour at startup" << shell.seen();
+	run("export NO_COLOR=1");
+	EXPECT_EQ(pens_for(42), 0u) << "NO_COLOR set: monochrome" << shell.seen();
+	run("unset NO_COLOR");
+	EXPECT_GT(pens_for(43), 0u) << "NO_COLOR unset: colour again" << shell.seen();
+	run("TERM=dumb");
+	EXPECT_EQ(pens_for(44), 0u) << "a dumb terminal: monochrome" << shell.seen();
+	run("TERM=xterm-256color");
+	EXPECT_GT(pens_for(45), 0u) << "TERM back: colour again" << shell.seen();
+}
+
 TEST(UiPty, ClearScreenClearsAndRepaintsThePromptAndTheLine) {
 	const scratch_home home{kRc};
 	shell_on_a_pty shell{home};

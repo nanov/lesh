@@ -2332,6 +2332,26 @@ TEST(LeshperBlitter, ReadsCapabilitiesFromTheEnvironmentAndNeverAsksTheTerminal)
 	EXPECT_EQ(caps::floor().colors, color_depth::indexed_256);
 }
 
+// The shell's values give the same answers (#377): null data is unset, and
+// unset and set-empty agree. A blitter told the new answer emits by it.
+TEST(LeshperBlitter, TheShellsValuesAnswerAsTheEnvironmentDoes) {
+	using caps = terminal_capabilities;
+	constexpr std::string_view unset{};
+	EXPECT_EQ(caps::from_values("xterm-256color", unset, unset),
+	          caps::from_env("xterm-256color", nullptr, nullptr));
+	EXPECT_EQ(caps::from_values("xterm-256color", "24bit", unset).colors, color_depth::truecolor);
+	EXPECT_EQ(caps::from_values("xterm-256color", "truecolor", "").colors, color_depth::truecolor);
+	EXPECT_EQ(caps::from_values("xterm-256color", "truecolor", "1").colors, color_depth::monochrome);
+	EXPECT_EQ(caps::from_values("dumb", unset, unset).colors, color_depth::monochrome);
+	EXPECT_EQ(caps::from_values(unset, unset, unset).colors, color_depth::monochrome);
+	EXPECT_EQ(caps::from_values("", unset, unset).colors, color_depth::monochrome);
+
+	cluster_pool pool;
+	blitter b{pool};
+	b.set_capabilities(caps::from_values("xterm-256color", unset, "1"));
+	EXPECT_EQ(b.capabilities().colors, color_depth::monochrome);
+}
+
 // ===========================================================================
 // The action/reactor ABI (#93, ADR-0008, architecture spec 6.1).
 //

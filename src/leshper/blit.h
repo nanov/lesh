@@ -4,6 +4,7 @@
 #include "leshtl/small_string.h"
 
 #include <cstdint>
+#include <string_view>
 #include <type_traits>
 
 namespace lesh::leshper {
@@ -68,6 +69,12 @@ struct terminal_capabilities {
 	[[nodiscard]] static terminal_capabilities from_env(const char* term,
 	                                                    const char* colorterm,
 	                                                    const char* no_color) noexcept;
+	// The same answer from the shell's own values (#377), where a view with
+	// null data is unset: what the session recomputes when one of the three
+	// variables is written.
+	[[nodiscard]] static terminal_capabilities from_values(std::string_view term,
+	                                                       std::string_view colorterm,
+	                                                       std::string_view no_color) noexcept;
 
 	friend constexpr bool operator==(terminal_capabilities,
 	                                 terminal_capabilities) noexcept = default;
@@ -114,6 +121,9 @@ public:
 	    : _pool(&pool), _caps(caps) {}
 
 	[[nodiscard]] const terminal_capabilities& capabilities() const noexcept { return _caps; }
+	// What the terminal can show from the next emit on (#377). The caller says
+	// when: a frame already on the screen keeps the pens it was painted with.
+	void set_capabilities(terminal_capabilities caps) noexcept { _caps = caps; }
 
 	// The minimal update from `previous` to `desired`: only rows that changed,
 	// only the span of each row that changed, one SGR per style transition, and

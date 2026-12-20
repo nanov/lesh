@@ -962,6 +962,14 @@ public:
 	void retire_right_prompt();
 	// Forgets `previous`, so the next render repaints everything.
 	void invalidate() noexcept { _have_previous = false; }
+	// What the terminal can show (#377), recomputed by the session at a
+	// command boundary when TERM, COLORTERM or NO_COLOR was written. The next
+	// line is painted with it; cells of a frame already on the screen that the
+	// next diff leaves alone keep the pens they had.
+	void set_capabilities(leshper::terminal_capabilities caps) noexcept {
+		_options.capabilities = caps;
+		_blitter.set_capabilities(caps);
+	}
 
 	// --- Idle work (#356) ----------------------------------------------------
 	//
