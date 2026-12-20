@@ -493,6 +493,108 @@ TEST_F(LuaTheme, ABadStyleRaisesAndSetsNothing) {
 	EXPECT_FALSE(run("lesh.theme.set('suggestion', true)"));
 }
 
+// --- the completion settings (#371) ----------------------------------------------
+
+using LuaComplete = lua_keys;
+
+TEST_F(LuaComplete, TheDefaultsAreFishsAndReadBack) {
+	const completion_settings& set = context_of(s).actions().completion;
+	EXPECT_EQ(set, completion_settings{});
+	EXPECT_EQ(set.match_case, complete_case::smart);
+	EXPECT_TRUE(set.fuzzy);
+	EXPECT_EQ(set.menu, complete_menu::select);
+	EXPECT_EQ(set.colors, complete_colors::ls);
+	EXPECT_FALSE(set.groups);
+	EXPECT_FALSE(set.dirs_first);
+	EXPECT_TRUE(run("assert(lesh.complete.case == 'smart')\n"
+	                "assert(lesh.complete.fuzzy == true)\n"
+	                "assert(lesh.complete.menu == 'select')\n"
+	                "assert(lesh.complete.colors == 'ls')\n"
+	                "assert(lesh.complete.groups == false)\n"
+	                "assert(lesh.complete.dirs_first == false)"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaComplete, TheTableFormCopiesEveryFieldIntoTheStruct) {
+	ASSERT_TRUE(run("lesh.complete{ case = 'insensitive', fuzzy = false, menu = 'cycle',\n"
+	                "  colors = 'none', groups = true, dirs_first = true }"))
+		<< lua.last_error();
+	const completion_settings& set = context_of(s).actions().completion;
+	EXPECT_EQ(set.match_case, complete_case::insensitive);
+	EXPECT_FALSE(set.fuzzy);
+	EXPECT_EQ(set.menu, complete_menu::cycle);
+	EXPECT_EQ(set.colors, complete_colors::none);
+	EXPECT_TRUE(set.groups);
+	EXPECT_TRUE(set.dirs_first);
+}
+
+TEST_F(LuaComplete, ALaterCallMergesOverWhatIsSet) {
+	ASSERT_TRUE(run("lesh.complete{ menu = 'list', groups = true }")) << lua.last_error();
+	ASSERT_TRUE(run("lesh.complete{ case = 'sensitive' }")) << lua.last_error();
+	const completion_settings& set = context_of(s).actions().completion;
+	EXPECT_EQ(set.menu, complete_menu::list);
+	EXPECT_TRUE(set.groups);
+	EXPECT_EQ(set.match_case, complete_case::sensitive);
+}
+
+TEST_F(LuaComplete, TheSingleFormWritesAndReadsOneField) {
+	ASSERT_TRUE(run("lesh.complete.case = 'sensitive'\n"
+	                "lesh.complete.groups = true\n"
+	                "assert(lesh.complete.case == 'sensitive')\n"
+	                "assert(lesh.complete.groups == true)"))
+		<< lua.last_error();
+	EXPECT_EQ(context_of(s).actions().completion.match_case, complete_case::sensitive);
+	EXPECT_TRUE(context_of(s).actions().completion.groups);
+	// No field became a raw one: the next write still reaches the struct.
+	ASSERT_TRUE(run("lesh.complete.case = 'smart'\nassert(rawget(lesh.complete, 'case') == nil)"))
+		<< lua.last_error();
+	EXPECT_EQ(context_of(s).actions().completion.match_case, complete_case::smart);
+}
+
+TEST_F(LuaComplete, AnUnknownSettingRaisesNamingItAndAppliesNothing) {
+	EXPECT_FALSE(run("lesh.complete{ menu = 'list', cse = 'smart' }"));
+	EXPECT_NE(lua.last_error().find("t:1: lesh.complete: unknown setting 'cse' (did you mean 'case'?)"),
+	          std::string::npos)
+		<< lua.last_error();
+	EXPECT_EQ(context_of(s).actions().completion.menu, complete_menu::select);
+	EXPECT_FALSE(run("lesh.complete.colours = 'ls'"));
+	EXPECT_NE(lua.last_error().find("unknown setting 'colours' (did you mean 'colors'?)"),
+	          std::string::npos)
+		<< lua.last_error();
+	EXPECT_FALSE(run("local _ = lesh.complete.nope"));
+	EXPECT_NE(lua.last_error().find("unknown setting 'nope'"), std::string::npos)
+		<< lua.last_error();
+}
+
+TEST_F(LuaComplete, ABadValueRaisesNamingTheKeyAndTheValuesItTakes) {
+	EXPECT_FALSE(run("lesh.complete{ groups = true, case = 'smrt' }"));
+	EXPECT_NE(lua.last_error().find(
+		          "lesh.complete: case: expected 'sensitive', 'insensitive' or 'smart', not 'smrt'"),
+	          std::string::npos)
+		<< lua.last_error();
+	EXPECT_FALSE(context_of(s).actions().completion.groups);
+	EXPECT_FALSE(run("lesh.complete.groups = 'yes'"));
+	EXPECT_NE(lua.last_error().find("lesh.complete: groups: expected true or false, not 'yes'"),
+	          std::string::npos)
+		<< lua.last_error();
+	EXPECT_FALSE(run("lesh.complete.menu = 3"));
+	EXPECT_NE(lua.last_error().find("lesh.complete: menu: expected 'select', 'cycle' or 'list', "
+	                                "not number"),
+	          std::string::npos)
+		<< lua.last_error();
+	EXPECT_FALSE(run("lesh.complete.menu = nil"));
+	EXPECT_FALSE(run("lesh.complete('menu')"));
+	EXPECT_NE(lua.last_error().find("lesh.complete: expected a table, not string"),
+	          std::string::npos)
+		<< lua.last_error();
+	EXPECT_EQ(context_of(s).actions().completion, completion_settings{});
+}
+
+TEST_F(LuaComplete, TheTableIsNotKept) {
+	ASSERT_TRUE(run("local t = { menu = 'list' }\nlesh.complete(t)\nt.menu = 'cycle'")) << lua.last_error();
+	EXPECT_EQ(context_of(s).actions().completion.menu, complete_menu::list);
+}
+
 // --- no blocking primitives -----------------------------------------------------
 
 using LuaBlocking = lua_keys;

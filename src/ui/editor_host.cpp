@@ -133,6 +133,7 @@ bool editor_host::carry_out(const leshper::want_completion& what,
 	query.buffer = what.buffer == nullptr ? std::string_view{}
 	                                      : std::string_view{what.buffer, what.length};
 	query.cursor = what.cursor;
+	query.settings = what.settings;
 	_completion->complete(query, _answer);
 
 	answer.computed_against = what.computed_against;

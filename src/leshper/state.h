@@ -1,5 +1,6 @@
 #pragma once
 
+#include "leshper/completion_settings.h"
 #include "leshper/decoration.h"
 #include "leshper/kill_store.h"
 #include "leshper/proposal.h"
@@ -432,6 +433,10 @@ struct pager_candidate {
 	// first time one of them was filtered.
 	tl::small_string text;
 	pager_kind kind = pager_kind::plain;
+	// The header the candidate is listed under (#371), a `pager_group`; 0 is
+	// none. Set by a completer only while `groups` is on, and the list arrives
+	// sorted by it, so a group is one contiguous run.
+	std::uint8_t group = 0;
 
 	friend bool operator==(const pager_candidate&, const pager_candidate&) noexcept = default;
 };
@@ -474,6 +479,14 @@ struct pager_state {
 	// false after F-30 inserted a common prefix instead of opening.
 	bool open = false;
 
+	// OPEN WITH NOTHING SELECTED (#371): a `list` menu, and a `cycle` menu
+	// re-listed after typing, until a Tab picks the first entry.
+	bool unselected = false;
+
+	// How the selection behaves, copied from the completion settings when a
+	// COMPLETION fills the pager; every other client gets `select`.
+	complete_menu menu = complete_menu::select;
+
 	// The span an accepted candidate replaces. The client's, set at open: the
 	// token under the cursor for completion, the whole buffer for history
 	// search, `[cursor, cursor)` for a suggestion.
@@ -487,6 +500,8 @@ struct pager_state {
 		selected = 0;
 		scroll_row = 0;
 		open = false;
+		unselected = false;
+		menu = complete_menu::select;
 		replace_from = position{};
 		replace_to = position{};
 	}

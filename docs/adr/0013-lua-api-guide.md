@@ -515,6 +515,41 @@ loop; the per-binding duration warning and Ctrl-C cover it.
   that created it. `lesh.keymap.list()`, `lesh.action.list()` and
   `lesh.hooks.list()` return it.
 
+### Completion settings are typed fields (#371)
+
+(Owner, 2026-12-20.) The settings zsh users write with `zstyle ':completion:*'`
+are typed fields of one struct, `completion_settings`
+(`src/leshper/completion_settings.h`), held on the editor's registry.
+`lesh.complete{ case = "smart", menu = "select" }` is the door, in the shape of
+Neovim's `setup{}`: one table literal, merged over what is set, plus
+`lesh.complete.case = "smart"` and `lesh.complete.case` for one field, as
+`lesh.opt` has. The binding checks every entry, copies the values into the
+struct, and keeps no reference to the table. The completer reads the struct
+through its query and the pager copies the menu mode when it opens, so a Tab
+costs a field load per setting and runs no Lua. `zstyle` comes later (#372), at
+low priority, as a second door to the same struct.
+
+The binding follows the three phases (#361). Phase 1 walks the table raw and
+checks each pair with the pure `lesh_complete_setting_check`. Phase 2 writes
+each through `lesh_complete_setting_set`, after a reload's rollback has saved
+the old values. Phase 3 pushes nil. On the first bad entry the binding applies
+nothing and answers the key and the reason, and the prelude raises with the
+caller's file:line.
+
+Two rules above do not hold here, and both are the owner's choice:
+
+- **An unknown setting raises**, where an unknown option warns. The rejection
+  of raising below protects an init.lua shared with an older lesh. These
+  settings have no older spelling, so a name lesh does not know is a typo.
+- **The table is a `setup{}`**, which "Rejected" turns down for the whole shell.
+  It is one namespace's table form, the same single crossing `lesh.opt{}` makes,
+  and its schema is six fields.
+
+The settings never become fields of `lesh.complete`, so its metatable sees
+every read and write of them. A function the namespace gains later
+(`lesh.complete.provider`, #308) is a plain field and never reaches the
+metatable. The names do not overlap.
+
 ## Consequences
 
 - **ADR-0012's error rule changes for one case.** It said an unknown option

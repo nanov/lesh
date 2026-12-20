@@ -175,10 +175,12 @@ struct want_completion {
 	const char* buffer = nullptr;
 	std::size_t length = 0;
 	std::size_t cursor = 0;
+	// The registry's completion settings (#371), borrowed; null is the defaults.
+	const completion_settings* settings = nullptr;
 
 	friend bool operator==(const want_completion& a, const want_completion& b) noexcept {
 		return a.computed_against == b.computed_against && a.buffer == b.buffer
-		       && a.length == b.length && a.cursor == b.cursor;
+		       && a.length == b.length && a.cursor == b.cursor && a.settings == b.settings;
 	}
 };
 

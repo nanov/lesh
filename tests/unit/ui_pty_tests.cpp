@@ -3212,6 +3212,55 @@ TEST(UiPtyCompletion, TabPaintsTheCompletionMenu) {
 		<< "half a menu; saw: " << shell.seen();
 }
 
+// #371: the completion settings on the real binary. `lesh.complete{}` in
+// init.lua, then smart case (lowercase `do` finds `Documents.txt` and
+// `Downloads.txt`, and the first Tab writes their agreement in THEIR case) and
+// the select menu (the second Tab opens on the first entry, the third moves to
+// the second, Enter takes it). The buffer speaks by running: `cat` prints the
+// file the menu picked.
+TEST(UiPtyCompletion, SmartCaseAndTheSelectMenuFromInitLua) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua", "lesh.complete{ case = 'smart', menu = 'select' }\n");
+	{
+		std::ofstream documents{home.path() + "/Documents.txt"};
+		documents << "content-of-documents\n";
+		std::ofstream downloads{home.path() + "/Downloads.txt"};
+		downloads << "content-of-downloads\n";
+	}
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
+	shell.type("cd \"$HOME\"\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << "saw: " << shell.seen();
+
+	shell.type("cat do");
+	ASSERT_TRUE(shell.wait_for_uncoloured("cat do")) << "saw: " << shell.seen();
+	shell.type("\t");   // F-30: `Do`, in the names' case
+	shell.type("\t");   // the menu, on `Documents.txt`
+	ASSERT_TRUE(shell.wait_for_uncoloured("Documents.txt")) << "no menu; saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for_uncoloured("Downloads.txt")) << "half a menu; saw: " << shell.seen();
+	shell.type("\t");   // the bar moves to `Downloads.txt`
+	shell.type("\r");   // and Enter takes it
+	shell.type("\r");   // then runs the line
+	EXPECT_TRUE(shell.wait_for("content-of-downloads")) << "saw: " << shell.seen();
+	EXPECT_FALSE(shell.wait_for("content-of-documents", 1, std::chrono::milliseconds{0}))
+		<< "saw: " << shell.seen();
+}
+
+// A bad value is a config-time error with the key in it, and the shell comes
+// up with the defaults.
+TEST(UiPtyCompletion, ABadCompletionSettingIsReportedAtStartup) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua", "lesh.complete{ menu = 'popup' }\n");
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for(
+		"init.lua:1: lesh.complete: menu: expected 'select', 'cycle' or 'list', not 'popup'", 1,
+		std::chrono::milliseconds{0}))
+		<< "saw: " << shell.seen();
+}
+
 // ---------------------------------------------------------------------------
 // #230: typing over the open menu edits the BUFFER, and the menu narrows
 // because the token grew. These three run the exact reported reproduction -

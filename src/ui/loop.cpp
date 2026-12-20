@@ -2191,7 +2191,12 @@ void event_loop::render() {
 	// ("unset both gives the index defaults") - and a poisoned `LS_COLORS` or a
 	// TERM/COLORTERM pair the gate refuses paints plain, exactly as `ls` goes
 	// plain on the same inputs.
-	if (in.pager != nullptr && in.pager->showing() && _shell_knowledge != nullptr) {
+	//
+	// `lesh.complete{ colors = "none" }` (#371) turns it off: one field load,
+	// and the variables are not read at all.
+	const bool menu_colors =
+		_registry == nullptr || _registry->completion.colors == leshper::complete_colors::ls;
+	if (menu_colors && in.pager != nullptr && in.pager->showing() && _shell_knowledge != nullptr) {
 		const auto shell_var = [this](const char* name) -> std::string_view {
 			std::string_view value;
 			if (!_shell_knowledge->variable(name, value))

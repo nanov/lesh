@@ -1,6 +1,7 @@
 #include "ui/completion.h"
 
 #include "ui/directory_cache.h"
+#include "leshper/abi.h"
 #include "syntax/lexer.h"
 #include "syntax/token.h"
 #include "leshtl/small_string.h"
@@ -162,9 +163,11 @@ private:
 // real name and the fact that it is about to become buffer bytes. `text` is
 // therefore what the pager shows AND what it inserts, which is pager.h's own
 // one-spelling rule honoured rather than worked around.
-void add_candidate(std::string_view name, leshper::pager_kind kind, tl::vector<candidate>& into) {
+void add_candidate(std::string_view name, leshper::pager_kind kind, tl::vector<candidate>& into,
+                   std::uint8_t group = 0) {
 	candidate one;
 	one.kind = kind;
+	one.group = group;
 	if (needs_quoting(name))
 		quote_into(name, one.text);
 	else
@@ -179,7 +182,11 @@ void add_candidate(std::string_view name, leshper::pager_kind kind, tl::vector<c
 // is the first in sort order, which is stable only because the kind is part of
 // the comparison's tie-break - so the answer does not depend on the order the
 // sources were asked in.
-void tidy(tl::vector<candidate>& candidates) {
+//
+// THEN THE ORDER THE SETTINGS ASK FOR (#371), stably so names stay sorted
+// inside it: by group while `groups` is on, which puts directories before
+// files by the groups' own order, or directories first under `dirs_first`.
+void tidy(tl::vector<candidate>& candidates, const leshper::completion_settings& settings) {
 	std::sort(candidates.begin(), candidates.end(),
 	          [](const candidate& a, const candidate& b) {
 		          if (a.text != b.text)
@@ -191,7 +198,38 @@ void tidy(tl::vector<candidate>& candidates) {
 		                             return a.text == b.text;
 	                             }),
 	                 candidates.end());
+	if (settings.groups) {
+		std::stable_sort(candidates.begin(), candidates.end(),
+		                 [](const candidate& a, const candidate& b) { return a.group < b.group; });
+	} else if (settings.dirs_first) {
+		std::stable_partition(candidates.begin(), candidates.end(), [](const candidate& one) {
+			return one.kind == leshper::pager_kind::directory;
+		});
+	}
 }
+
+[[nodiscard]] constexpr char fold(char c) noexcept {
+	return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+// The group a path entry is listed under, when groups are on.
+[[nodiscard]] std::uint8_t path_group(leshper::pager_kind kind) noexcept {
+	return kind == leshper::pager_kind::directory ? LESH_PAGER_GROUP_DIRECTORIES
+	                                              : LESH_PAGER_GROUP_FILES;
+}
+
+[[nodiscard]] std::uint8_t domain_group(name_domain which) noexcept {
+	switch (which) {
+		case name_domain::builtin: return LESH_PAGER_GROUP_BUILTINS;
+		case name_domain::function: return LESH_PAGER_GROUP_FUNCTIONS;
+		case name_domain::alias: return LESH_PAGER_GROUP_ALIASES;
+		case name_domain::variable: return LESH_PAGER_GROUP_VARIABLES;
+		default: return LESH_PAGER_GROUP_NONE;
+	}
+}
+
+// The default settings, for a query that carries none.
+constexpr leshper::completion_settings kDefaultSettings{};
 
 // `~` and `~/...`, EXPANDED FOR THE LISTING ONLY (spec 6.9).
 //
@@ -383,6 +421,54 @@ void unquote_into(std::string_view text, tl::small_string& into) {
 }
 
 // ---------------------------------------------------------------------------
+// Matching (#371)
+// ---------------------------------------------------------------------------
+
+bool folds_case(leshper::complete_case mode, std::string_view typed) noexcept {
+	switch (mode) {
+		case leshper::complete_case::sensitive:
+			return false;
+		case leshper::complete_case::insensitive:
+			return true;
+		case leshper::complete_case::smart:
+			break;
+	}
+	return std::none_of(typed.begin(), typed.end(), [](char c) { return c >= 'A' && c <= 'Z'; });
+}
+
+bool name_matcher::operator()(std::string_view name) const noexcept {
+	const auto same = [this](char a, char b) { return fold_case ? fold(a) == fold(b) : a == b; };
+	switch (stage) {
+		case match_stage::prefix:
+			if (name.size() < typed.size())
+				return false;
+			for (std::size_t at = 0; at < typed.size(); ++at)
+				if (!same(name[at], typed[at]))
+					return false;
+			return true;
+		case match_stage::substring:
+			if (typed.empty())
+				return true;
+			for (std::size_t at = 0; at + typed.size() <= name.size(); ++at) {
+				std::size_t k = 0;
+				while (k < typed.size() && same(name[at + k], typed[k]))
+					++k;
+				if (k == typed.size())
+					return true;
+			}
+			return false;
+		case match_stage::subsequence: {
+			std::size_t k = 0;
+			for (std::size_t at = 0; at < name.size() && k < typed.size(); ++at)
+				if (same(name[at], typed[k]))
+					++k;
+			return k == typed.size();
+		}
+	}
+	return false;
+}
+
+// ---------------------------------------------------------------------------
 // C-6: the token under the cursor
 // ---------------------------------------------------------------------------
 
@@ -538,6 +624,11 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	if (found.source == completion_source::none)
 		return;
 
+	// THE SETTINGS ARE A FIELD LOAD (#371): the registry's struct, borrowed
+	// through the query, or the defaults.
+	const leshper::completion_settings& settings =
+		query.settings != nullptr ? *query.settings : kDefaultSettings;
+
 	// What the user typed, read back as a name. The candidates are compared
 	// against THIS and the insertion is quoted back from it, which is how
 	// `my\ fi<Tab>` finds `my file.txt`.
@@ -550,28 +641,42 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	// about idle turns and self-insert, not this).
 	tl::vector<tl::small_string> names;
 
-	switch (found.source) {
-		case completion_source::command:
-			gather_commands(typed, into.candidates, names);
-			break;
-		case completion_source::variable:
-			// A variable is a WORD: no `ls -F` marker exists for one, and what
-			// follows `$HOME` on the line is another word.
-			gather_names(name_domain::variable, leshper::pager_kind::word, typed, into.candidates,
-			             names);
-			break;
-		case completion_source::path:
-			gather_paths(found.directory, typed, into.candidates);
-			break;
-		case completion_source::none:
-			break;
+	gather_pass pass;
+	pass.match.typed = typed;
+	pass.match.fold_case = folds_case(settings.match_case, typed);
+	pass.groups = settings.groups;
+
+	// PREFIX FIRST, AND THE FALLBACKS ONLY WHEN IT FOUND NOTHING (#371): fish's
+	// order - names that contain what was typed, then names that contain its
+	// letters in order. A Tab whose prefix matches pays for none of it.
+	const match_stage stages[] = {match_stage::prefix, match_stage::substring,
+	                              match_stage::subsequence};
+	const std::size_t passes = settings.fuzzy && !typed.empty() ? 3 : 1;
+	for (std::size_t at = 0; at < passes && into.candidates.empty(); ++at) {
+		pass.match.stage = stages[at];
+		switch (found.source) {
+			case completion_source::command:
+				gather_commands(pass, into.candidates, names);
+				break;
+			case completion_source::variable:
+				// A variable is a WORD: no `ls -F` marker exists for one, and what
+				// follows `$HOME` on the line is another word.
+				gather_names(name_domain::variable, leshper::pager_kind::word, pass,
+				             into.candidates, names);
+				break;
+			case completion_source::path:
+				gather_paths(found.directory, pass, into.candidates);
+				break;
+			case completion_source::none:
+				break;
+		}
 	}
 
-	tidy(into.candidates);
+	tidy(into.candidates, settings);
 }
 
 void shell_completer::gather_names(name_domain which, leshper::pager_kind kind,
-                                   std::string_view typed, tl::vector<candidate>& out,
+                                   const gather_pass& pass, tl::vector<candidate>& out,
                                    tl::vector<tl::small_string>& scratch) const {
 	if (_knowledge == nullptr)
 		return;
@@ -579,13 +684,14 @@ void shell_completer::gather_names(name_domain which, leshper::pager_kind kind,
 	// DIRECTLY, ON THIS THREAD (#151). See completion.h: the loop reads shell state
 	// while nothing executes, and inside an action nothing can.
 	_knowledge->enumerate(which, scratch);
+	const std::uint8_t group = pass.groups ? domain_group(which) : std::uint8_t{0};
 	for (const tl::small_string& name : scratch) {
-		if (name.size() >= typed.size() && std::string_view{name}.substr(0, typed.size()) == typed)
-			add_candidate(name, kind, out);
+		if (pass.match(name))
+			add_candidate(name, kind, out, group);
 	}
 }
 
-void shell_completer::gather_commands(std::string_view typed, tl::vector<candidate>& out,
+void shell_completer::gather_commands(const gather_pass& pass, tl::vector<candidate>& out,
                                       tl::vector<tl::small_string>& scratch) const {
 	// A BUILTIN, A FUNCTION AND AN ALIAS ARE ALL `word`, and that is #138's
 	// vocabulary rather than an omission: `ls -F` has a marker for a file and
@@ -593,10 +699,11 @@ void shell_completer::gather_commands(std::string_view typed, tl::vector<candida
 	// description. F-21 paints those three distinctly on the LINE, which is the
 	// highlighter's job over text the user has committed to - a candidate list is
 	// not that. Adding three markers would be adding a description vocabulary the
-	// pager does not have.
-	gather_names(name_domain::builtin, leshper::pager_kind::word, typed, out, scratch);
-	gather_names(name_domain::function, leshper::pager_kind::word, typed, out, scratch);
-	gather_names(name_domain::alias, leshper::pager_kind::word, typed, out, scratch);
+	// pager does not have. With `groups` on (#371) they are told apart by the
+	// header they are listed under instead.
+	gather_names(name_domain::builtin, leshper::pager_kind::word, pass, out, scratch);
+	gather_names(name_domain::function, leshper::pager_kind::word, pass, out, scratch);
+	gather_names(name_domain::alias, leshper::pager_kind::word, pass, out, scratch);
 
 	// THE `$PATH` WALK, AND THE SHELL DOES NOT DO IT. See shell_knowledge.h: the
 	// shell hands over the split value and this side does the readdir, which is
@@ -612,9 +719,10 @@ void shell_completer::gather_commands(std::string_view typed, tl::vector<candida
 	if (_knowledge == nullptr)
 		return;
 	if (_cache != nullptr) {
-		gather_cached_commands(typed, out);
+		gather_cached_commands(pass, out);
 		return;
 	}
+	const std::uint8_t group = pass.groups ? LESH_PAGER_GROUP_COMMANDS : 0;
 	scratch.clear();
 	_knowledge->enumerate(name_domain::path_directory, scratch);
 	tl::vector<directory_reader::entry> entries;
@@ -629,15 +737,14 @@ void shell_completer::gather_commands(std::string_view typed, tl::vector<candida
 		for (const directory_reader::entry& one : entries) {
 			if (one.directory || !one.executable)
 				continue;
-			if (one.name.size() < typed.size()
-			    || std::string_view{one.name}.substr(0, typed.size()) != typed)
+			if (!pass.match(one.name))
 				continue;
-			add_candidate(one.name, leshper::pager_kind::executable, out);
+			add_candidate(one.name, leshper::pager_kind::executable, out, group);
 		}
 	}
 }
 
-void shell_completer::gather_paths(std::string_view directory, std::string_view typed,
+void shell_completer::gather_paths(std::string_view directory, const gather_pass& pass,
                                    tl::vector<candidate>& out) const {
 	tl::small_string unquoted_directory;
 	unquote_into(directory, unquoted_directory);
@@ -645,7 +752,7 @@ void shell_completer::gather_paths(std::string_view directory, std::string_view 
 	if (where.empty() && !unquoted_directory.empty())
 		return;  // `~user/`, or a `$HOME` that is not set: nothing to walk
 	if (_cache != nullptr) {
-		gather_cached_paths(where, typed, out);
+		gather_cached_paths(where, pass, out);
 		return;
 	}
 
@@ -654,12 +761,12 @@ void shell_completer::gather_paths(std::string_view directory, std::string_view 
 		return;
 	// A DOTFILE IS OFFERED ONLY WHEN ASKED FOR, which is every shell's rule and
 	// the reason `ls <Tab>` in a home directory is usable at all.
+	const std::string_view typed = pass.match.typed;
 	const bool wants_hidden = !typed.empty() && typed.front() == '.';
 	for (const directory_reader::entry& one : entries) {
 		if (!wants_hidden && !one.name.empty() && one.name.front() == '.')
 			continue;
-		if (one.name.size() < typed.size()
-		    || std::string_view{one.name}.substr(0, typed.size()) != typed)
+		if (!pass.match(one.name))
 			continue;
 		// `file` and not `word` for an ordinary file (#229): the trailer is the
 		// same space either way - a completed argument is followed by another
@@ -671,7 +778,7 @@ void shell_completer::gather_paths(std::string_view directory, std::string_view 
 			: one.symlink                     ? leshper::pager_kind::symlink
 			: one.executable                  ? leshper::pager_kind::executable
 			                                  : leshper::pager_kind::file;
-		add_candidate(one.name, kind, out);
+		add_candidate(one.name, kind, out, pass.groups ? path_group(kind) : std::uint8_t{0});
 	}
 }
 
@@ -680,51 +787,90 @@ void shell_completer::gather_paths(std::string_view directory, std::string_view 
 // THE SAME RULES AS THE TWO ABOVE, over a sorted listing: a binary search finds
 // the prefix's rows instead of a scan comparing every entry, and an entry's kind
 // is `stat`ed only when its name has already matched - and then remembered.
+//
+// THE SEARCH UNDER THE SETTINGS (#371). A case-sensitive prefix is one binary
+// search, as before. A folded prefix is TWO: the rows that start with the typed
+// first letter in either case, each then compared folded, so a smart-case Tab
+// scans one letter's rows and not the listing. Only the fuzzy fallbacks, which
+// run when the prefix found nothing, walk every row.
 
-void shell_completer::gather_cached_commands(std::string_view typed,
+namespace {
+
+// Calls `each(row)` for every row of `listing` whose name `match` takes.
+template <typename Each>
+void for_each_match(const directory_listing& listing, const name_matcher& match, Each&& each) {
+	const directory_listing::row* first = nullptr;
+	const directory_listing::row* last = nullptr;
+	const auto walk = [&] {
+		for (const directory_listing::row* one = first; one != last; ++one)
+			if (match(listing.name(*one)))
+				each(*one);
+	};
+	if (match.stage != match_stage::prefix) {
+		first = listing.begin();
+		last = listing.end();
+		walk();
+		return;
+	}
+	const std::string_view typed = match.typed;
+	if (!match.fold_case || typed.empty()) {
+		listing.with_prefix(typed, first, last);
+		for (const directory_listing::row* one = first; one != last; ++one)
+			each(*one);
+		return;
+	}
+	const char lower = fold(typed.front());
+	const char upper = lower >= 'a' && lower <= 'z' ? static_cast<char>(lower - 'a' + 'A') : lower;
+	listing.with_prefix(std::string_view{&upper, 1}, first, last);
+	walk();
+	if (upper != lower) {
+		listing.with_prefix(std::string_view{&lower, 1}, first, last);
+		walk();
+	}
+}
+
+} // namespace
+
+void shell_completer::gather_cached_commands(const gather_pass& pass,
                                              tl::vector<candidate>& out) const {
 	// The value, not the split: the cache compares it with the one its watch was
 	// built for, and that compare is how an assignment to `PATH` re-targets it.
 	std::string_view path;
 	if (!_knowledge->path(path))
 		return;
+	const std::uint8_t group = pass.groups ? LESH_PAGER_GROUP_COMMANDS : 0;
 	const std::size_t count = _cache->sync_path(path);
 	for (std::size_t i = 0; i < count; ++i) {
 		const directory_listing* listing = _cache->path_listing(i);
 		if (listing == nullptr)
 			continue;
-		const directory_listing::row* first = nullptr;
-		const directory_listing::row* last = nullptr;
-		listing->with_prefix(typed, first, last);
-		for (const directory_listing::row* one = first; one != last; ++one) {
-			const std::uint8_t kind = listing->kind_of(*one);
+		for_each_match(*listing, pass.match, [&](const directory_listing::row& one) {
+			const std::uint8_t kind = listing->kind_of(one);
 			if ((kind & entry_directory) != 0 || (kind & entry_executable) == 0)
-				continue;
-			add_candidate(listing->name(*one), leshper::pager_kind::executable, out);
-		}
+				return;
+			add_candidate(listing->name(one), leshper::pager_kind::executable, out, group);
+		});
 	}
 }
 
-void shell_completer::gather_cached_paths(std::string_view where, std::string_view typed,
+void shell_completer::gather_cached_paths(std::string_view where, const gather_pass& pass,
                                           tl::vector<candidate>& out) const {
 	const directory_listing* listing = _cache->listing(where);
 	if (listing == nullptr)
 		return;
+	const std::string_view typed = pass.match.typed;
 	const bool wants_hidden = !typed.empty() && typed.front() == '.';
-	const directory_listing::row* first = nullptr;
-	const directory_listing::row* last = nullptr;
-	listing->with_prefix(typed, first, last);
-	for (const directory_listing::row* one = first; one != last; ++one) {
-		const std::string_view name = listing->name(*one);
+	for_each_match(*listing, pass.match, [&](const directory_listing::row& one) {
+		const std::string_view name = listing->name(one);
 		if (!wants_hidden && name.front() == '.')
-			continue;
-		const std::uint8_t kind = listing->kind_of(*one);
+			return;
+		const std::uint8_t kind = listing->kind_of(one);
 		const leshper::pager_kind as = (kind & entry_directory) != 0 ? leshper::pager_kind::directory
 			: (kind & entry_symlink) != 0                           ? leshper::pager_kind::symlink
 			: (kind & entry_executable) != 0                        ? leshper::pager_kind::executable
 			                                                        : leshper::pager_kind::file;
-		add_candidate(name, as, out);
-	}
+		add_candidate(name, as, out, pass.groups ? path_group(as) : std::uint8_t{0});
+	});
 }
 
 } // namespace lesh::ui

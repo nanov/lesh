@@ -441,8 +441,10 @@ static_assert(static_cast<std::uint32_t>(pager_kind::file) == LESH_PAGER_FILE);
 // without a keymap and could not be closed.
 constexpr std::string_view pager_keymap_name = lesh::leshper::keymap_registry::pager;
 
+// The low byte is the kind, bits 8-15 the group (#371), nothing above.
 bool kind_is_known(std::uint32_t kind) noexcept {
-	return kind <= LESH_PAGER_FILE;
+	return (kind & 0xFFu) <= LESH_PAGER_FILE
+	       && (kind >> LESH_PAGER_GROUP_SHIFT) <= LESH_PAGER_GROUP_FILES;
 }
 
 // The grid the CURRENT terminal size implies. The row question a binding cannot
@@ -489,6 +491,26 @@ void close_pager(lesh_editor* editor) {
 	    && target.keymaps.layers.back() == pager_keymap_name)
 		target.keymaps.pop();
 	target.pager.clear();
+}
+
+// The menu mode a pager filled in THIS action takes (#371): the completion
+// settings' when the list came from `lesh_complete`, `select` for every other
+// client - a history search or a suggestion list is never a cycle.
+lesh::leshper::complete_menu menu_for(const lesh_editor* editor) noexcept {
+	if (editor->completion_ran && editor->registry != nullptr)
+		return editor->registry->completion.menu;
+	return lesh::leshper::complete_menu::select;
+}
+
+// A `cycle` menu's write (#371): the selected candidate, bare of its trailer,
+// over the span, and the span moved to cover it so the next Tab replaces it.
+void cycle_into_buffer(lesh_editor* editor) {
+	pager_state& pager = editor->target->pager;
+	const pager_candidate* one = lesh::leshper::pager_selected(pager);
+	if (one == nullptr)
+		return;
+	stage_insertion(editor, one->text);
+	pager.replace_to = position::from_byte_offset(editor->staged_cursor);
 }
 
 // --- The picker's two helpers (#251) ----------------------------------------
@@ -594,6 +616,21 @@ int32_t requery(lesh_editor* editor) {
 		return LESH_ERR_NOTFOUND;
 	}
 	return LESH_OK;
+}
+
+// --- The completion settings' two helpers (#371) ----------------------------
+
+int32_t setting_answer(lesh::leshper::setting_status status) noexcept {
+	switch (status) {
+		case lesh::leshper::setting_status::ok: return LESH_OK;
+		case lesh::leshper::setting_status::unknown_name: return LESH_ERR_NOTFOUND;
+		case lesh::leshper::setting_status::bad_value: return LESH_ERR_INVAL;
+	}
+	return LESH_ERR_INVAL;
+}
+
+std::string_view view_of(const char* bytes, size_t length) noexcept {
+	return bytes == nullptr ? std::string_view{} : std::string_view{bytes, length};
 }
 } // namespace
 
@@ -1596,6 +1633,7 @@ int32_t lesh_complete(lesh_editor* editor, size_t* count_out) {
 	asked.buffer = editor->staged.data();
 	asked.length = editor->staged.size();
 	asked.cursor = editor->staged_cursor;
+	asked.settings = &editor->registry->completion;
 
 	// CARRIED OUT WHERE IT IS RAISED. Every other effect leaves on the vector
 	// `step` returns and is performed by the driver afterwards; this one cannot
@@ -1636,8 +1674,54 @@ int32_t lesh_completion_candidate(lesh_editor* editor, size_t index, char* out,
 	// The KIND FIRST, so a caller that got LESH_ERR_TOOSMALL still knows what it
 	// was about to add and can ask again with a bigger buffer.
 	if (kind_out != nullptr)
-		*kind_out = static_cast<std::uint32_t>(one.kind);
+		*kind_out = static_cast<std::uint32_t>(one.kind)
+		            | (static_cast<std::uint32_t>(one.group) << LESH_PAGER_GROUP_SHIFT);
 	return copy_out(one.text, out, capacity, length_out);
+}
+
+// --- The completion settings (#371) -----------------------------------------
+
+int32_t lesh_complete_setting_check(const char* name, size_t name_len, const char* value,
+                                    size_t value_len) {
+	if ((name == nullptr && name_len != 0) || (value == nullptr && value_len != 0))
+		return LESH_ERR_INVAL;
+	lesh::leshper::completion_settings scratch;
+	return setting_answer(lesh::leshper::set_completion_setting(
+		scratch, view_of(name, name_len), view_of(value, value_len)));
+}
+
+int32_t lesh_complete_setting_set(lesh_registry* registry, const char* name, size_t name_len,
+                                  const char* value, size_t value_len) {
+	if (registry == nullptr || (name == nullptr && name_len != 0)
+	    || (value == nullptr && value_len != 0))
+		return LESH_ERR_INVAL;
+	return setting_answer(lesh::leshper::set_completion_setting(
+		registry->completion, view_of(name, name_len), view_of(value, value_len)));
+}
+
+int32_t lesh_complete_setting_get(lesh_registry* registry, const char* name, size_t name_len,
+                                  char* out, size_t capacity, size_t* length_out) {
+	if (registry == nullptr || length_out == nullptr || (name == nullptr && name_len != 0))
+		return LESH_ERR_INVAL;
+	*length_out = 0;
+	const std::string_view value =
+		lesh::leshper::completion_setting(registry->completion, view_of(name, name_len));
+	if (value.empty())
+		return LESH_ERR_NOTFOUND;
+	return copy_out(value, out, capacity, length_out);
+}
+
+int32_t lesh_complete_setting_default(const char* name, size_t name_len, char* out,
+                                      size_t capacity, size_t* length_out) {
+	if (length_out == nullptr || (name == nullptr && name_len != 0))
+		return LESH_ERR_INVAL;
+	*length_out = 0;
+	const lesh::leshper::completion_settings defaults;
+	const std::string_view value =
+		lesh::leshper::completion_setting(defaults, view_of(name, name_len));
+	if (value.empty())
+		return LESH_ERR_NOTFOUND;
+	return copy_out(value, out, capacity, length_out);
 }
 
 // --- History navigation, from the action side (#253) -----------------------
@@ -1774,7 +1858,8 @@ int32_t lesh_pager_add(lesh_editor* editor, const char* bytes, size_t length,
 		return LESH_ERR_INVAL;
 	pager_candidate one;
 	one.text.assign(bytes == nullptr ? "" : bytes, length);
-	one.kind = static_cast<pager_kind>(kind);
+	one.kind = static_cast<pager_kind>(kind & 0xFFu);
+	one.group = static_cast<std::uint8_t>(kind >> LESH_PAGER_GROUP_SHIFT);
 	editor->target->pager.candidates.push_back(std::move(one));
 	return LESH_OK;
 }
@@ -1791,7 +1876,12 @@ int32_t lesh_pager_commit(lesh_editor* editor, uint32_t* outcome_out) {
 	const std::string_view typed =
 		end > begin ? text.substr(begin, end - begin) : std::string_view{};
 
-	const pager_decision decided = lesh::leshper::decide_pager(pager, typed);
+	// Folded when a completion matched without case (#371); never for any
+	// other client, whose candidates are not names matched against the span.
+	const bool fold_case = editor->completion_ran && editor->registry != nullptr
+	                       && editor->registry->completion.match_case
+	                              != lesh::leshper::complete_case::sensitive;
+	const pager_decision decided = lesh::leshper::decide_pager(pager, typed, fold_case);
 	std::uint32_t outcome = LESH_PAGER_NOTHING;
 	switch (decided.what) {
 		case pager_decision::kind::nothing:
@@ -1809,6 +1899,13 @@ int32_t lesh_pager_commit(lesh_editor* editor, uint32_t* outcome_out) {
 			pager.open = true;
 			pager.selected = 0;
 			pager.scroll_row = 0;
+			// THE MENU MODE (#371). `select` opens on the first entry, as it
+			// always has; `list` opens on none; `cycle` opens on the first and
+			// writes it into the line, zsh's `menu_complete`.
+			pager.menu = menu_for(editor);
+			pager.unselected = pager.menu == lesh::leshper::complete_menu::list;
+			if (pager.menu == lesh::leshper::complete_menu::cycle)
+				cycle_into_buffer(editor);
 			editor->target->keymaps.push(pager_keymap_name);
 			outcome = LESH_PAGER_OPENED;
 			break;
@@ -1844,8 +1941,9 @@ int32_t lesh_pager_status(lesh_editor* editor, int32_t* open_out, size_t* count_
 		*open_out = pager.showing() ? 1 : 0;
 	if (count_out != nullptr)
 		*count_out = pager.candidates.size();
+	// SIZE_MAX while open with nothing selected (#371): a `list` menu.
 	if (selected_out != nullptr)
-		*selected_out = pager.selected;
+		*selected_out = pager.unselected ? SIZE_MAX : pager.selected;
 	return LESH_OK;
 }
 
@@ -1882,8 +1980,22 @@ int32_t lesh_pager_move(lesh_editor* editor, int64_t by, uint32_t axis) {
 		return LESH_ERR_NOTFOUND;
 	if (axis != LESH_PAGER_BY_CANDIDATE && axis != LESH_PAGER_BY_ROW)
 		return LESH_ERR_INVAL;
+	// A LIST IS NOT A MENU (#371): nothing to walk. The binding closes it and
+	// hands the key back to the line.
+	if (pager.menu == lesh::leshper::complete_menu::list)
+		return LESH_ERR_REFUSED;
 
 	const pager_grid grid = grid_of(editor);
+	// THE FIRST MOVE OF A MENU OPEN ON NOTHING picks an end: forward the first
+	// entry, backward the last.
+	if (pager.unselected) {
+		pager.unselected = false;
+		pager.selected = by >= 0 ? 0 : pager.candidates.size() - 1;
+		lesh::leshper::pager_reveal(pager, grid);
+		if (pager.menu == lesh::leshper::complete_menu::cycle)
+			cycle_into_buffer(editor);
+		return LESH_OK;
+	}
 	// A row is as wide as the grid is, which is a question about the terminal
 	// the binding is not holding. One column - the answer at an unknown size -
 	// makes a row move a candidate move, which is the honest degradation.
@@ -1895,6 +2007,8 @@ int32_t lesh_pager_move(lesh_editor* editor, int64_t by, uint32_t axis) {
 	const auto lap = static_cast<std::int64_t>(pager.candidates.size());
 	lesh::leshper::pager_move(pager, (by % lap) * step);
 	lesh::leshper::pager_reveal(pager, grid);
+	if (pager.menu == lesh::leshper::complete_menu::cycle)
+		cycle_into_buffer(editor);
 	return LESH_OK;
 }
 
@@ -1913,6 +2027,10 @@ int32_t lesh_pager_show(lesh_editor* editor) {
 	pager.open = true;
 	pager.selected = 0;
 	pager.scroll_row = 0;
+	// A RE-LIST opens on nothing unless the menu is `select` (#371): a `cycle`
+	// writing its first entry over what was just typed would undo the typing.
+	pager.menu = menu_for(editor);
+	pager.unselected = pager.menu != lesh::leshper::complete_menu::select;
 	// Guarded where `commit`'s push is not, because `show` is the verb a
 	// refresh calls: `lesh_pager_open` popped the layer if this pager held it,
 	// but a caller that showed twice without reopening must not stack two.

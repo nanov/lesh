@@ -32,6 +32,7 @@ digits and underscores.
 [#261]: https://github.com/nanov/lesh/issues/261
 [#262]: https://github.com/nanov/lesh/issues/262
 [#277]: https://github.com/nanov/lesh/issues/277
+[#308]: https://github.com/nanov/lesh/issues/308
 
 ## `lesh` (root)
 
@@ -255,6 +256,61 @@ lesh.opt{ vi = true, autosuggest = false }   -- one crossing
 ```sh
 set -o vi +o autosuggest                     # the same two writes
 ```
+
+## `lesh.complete` — completion settings
+
+| Name | Signature | Cost | Errors | Status |
+|---|---|---|---|---|
+| table form | `lesh.complete{ NAME = value, ... }` | config, one crossing | raises for an unknown name (with did-you-mean), a value of the wrong type, or a value the setting does not take, naming the key; nothing applies unless every entry checks | available |
+| write | `lesh.complete.NAME = value` | config, one crossing | as the table form; assigning nil raises | available |
+| read | `lesh.complete.NAME -> value` | config | raises for an unknown name | available |
+
+These are the settings zsh users write as `zstyle ':completion:*' ...`, as
+typed fields. A call copies the values into the editor's settings struct and
+keeps no reference to the table. A later call changes only the fields it names,
+as Neovim's `setup{}` merges over defaults. Tab reads the struct with a field
+load: no Lua runs and no variable is looked up while completing.
+
+| Setting | Values | Default | Effect |
+|---|---|---|---|
+| `case` | `"sensitive"`, `"insensitive"`, `"smart"` | `"smart"` | How typed letters match names. `smart` ignores case until the typed text holds an uppercase letter, zsh's `matcher-list 'm:{a-z}={A-Z}'`. Only ASCII letters fold. When a match ignored case, a Tab that inserts the candidates' agreement writes it in their case: `cd do` Tab over `Documents` and `Downloads` gives `cd Do`. |
+| `fuzzy` | `true`, `false` | `true` | When no name starts with the typed text, offer names that contain it, and when none do, names that contain its letters in order (`gco` finds `git-checkout`). fish's fallback order. A Tab whose prefix matches never runs the fallbacks. |
+| `menu` | `"select"`, `"cycle"`, `"list"` | `"select"` | What an ambiguous Tab opens. `select` is a navigable menu on the first entry: Tab and the arrows move, Enter takes the entry (zsh's `menu select`). `cycle` writes each entry into the line as Tab moves to it, and Enter adds the trailer (zsh's `menu_complete`). `list` shows the candidates with nothing selected; the next key closes the list and then does what it does on the line, so Enter runs the line and Tab lists again (bash). |
+| `colors` | `"ls"`, `"none"` | `"ls"` | `ls` paints file names from `LS_COLORS` or `LSCOLORS`, or from the defaults `ls` uses when neither is set, the same palette lesh's `ls` builtin resolves and caches. `none` paints nothing. |
+| `groups` | `true`, `false` | `false` | A header row above each kind: `commands`, `builtins`, `functions`, `aliases`, `variables`, `directories`, `files`, in that order (zsh's `group-name ''` with a `format`). Directories therefore come before files. |
+| `dirs_first` | `true`, `false` | `false` | Directories before everything else, each half sorted (zsh's `list-dirs-first`). With `groups` on, the groups already order them. |
+
+The defaults follow fish, which matches case smartly, falls back to fuzzy
+matching and opens a navigable menu. Before #371 lesh matched case-sensitively
+and had no fallback; `lesh.complete{ case = "sensitive", fuzzy = false }`
+restores that.
+
+```lua
+lesh.complete{ case = "smart", menu = "select", colors = "ls", groups = true }
+lesh.complete.dirs_first = true          -- one field, the same check
+print(lesh.complete.menu)                -- "select"
+```
+
+```
+lesh: init.lua:3: lesh.complete: menu: expected 'select', 'cycle' or 'list', not 'popup'
+lesh: init.lua:4: lesh.complete: unknown setting 'cse' (did you mean 'case'?)
+```
+
+An unknown name raises here, where `lesh.opt` warns. The settings are new and
+have no older spelling a shared init.lua could carry, so a misspelt one is a
+mistake to report rather than a version difference to skip.
+
+**The namespace.** The settings are never stored as fields of the
+`lesh.complete` table, so every read and write of one goes through its
+metatable. A function added to `lesh.complete` later, such as `provider`
+(#308), is an ordinary field and does not pass through the metatable. The two
+sets of names are disjoint.
+
+**The C door.** `lesh_complete_setting_check`, `lesh_complete_setting_set`,
+`lesh_complete_setting_get` and `lesh_complete_setting_default`
+(`src/leshper/abi.h`) take a setting as two strings, a boolean spelled `true` or
+`false`. `lesh.api.complete_set(map)` and `lesh.api.complete_get(name)` bind
+them. `zstyle` (#372) can write the same struct through the same verbs.
 
 ## `lesh.var` — shell variables
 
@@ -660,7 +716,7 @@ shell code, pass `{ "sh", "-c", code }` and accept what that means.
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
 | `reactor` | `lesh.reactor{ name, events = { "buffer_changed", ... }, run = function(req) } -> true` or `nil, err` | config to register; `run` is key, on the reactor's own fiber | raises for a bad name, an unknown or empty event list, or a non-function `run`; an unknown field warns; `nil, "no line editor"` without one | available |
-| `complete.provider` | `lesh.complete.provider(name, fn(req))` | config to register; `fn` is key | raises for a bad name | no ticket: the C door it opens for Lua is not designed yet |
+| `complete.provider` | `lesh.complete.provider(name, fn(req))` | config to register; `fn` is key | raises for a bad name | [#308]: the C door it opens for Lua is not designed yet. The completion settings share the table; see [`lesh.complete`](#leshcomplete--completion-settings) |
 
 The events are `buffer_changed`, `cursor_moved` and `selection_changed`.
 Registering a name again replaces the reactor. Each reactor runs on its own

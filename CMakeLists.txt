@@ -372,6 +372,7 @@ add_library(lesh_leshper STATIC
 	src/leshper/decode.h
 	src/leshper/blit.cpp
 	src/leshper/blit.h
+	src/leshper/completion_settings.h
 	src/leshper/abi.h
 	src/leshper/builtin_actions.cpp
 	src/leshper/decoration.cpp

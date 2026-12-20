@@ -790,6 +790,151 @@ int api_action_origin(lua_State* L) {
 	return 2;
 }
 
+// --- The completion settings (#371) -----------------------------------------
+//
+// `complete_set(map)` -> nil, or the first bad key and why: "name" (no such
+// setting), "type" (neither a string nor a boolean) or "value" (one the
+// setting does not take). NOTHING APPLIES unless every entry checks, so a typo
+// in one field leaves the others as they were. One crossing per table.
+//
+// THE THREE PHASES (#361). Phase 1 reads the table raw (`lua_next`) and checks
+// every entry with the pure `lesh_complete_setting_check`; no C++ object is
+// alive. Phase 2 writes each entry through `lesh_complete_setting_set`, which
+// cannot raise, after remembering the old values for a reload's rollback.
+// Phase 3 pushes nil. The prelude raises from the answer, with the caller's
+// file:line. No registry (a script, or `lesh --check`) checks and applies
+// nothing: there is no completer to configure.
+
+// A value as the verb spells it: a string's bytes, or `true`/`false`.
+bool setting_value(lua_State* L, int index, const char*& bytes, size_t& length) {
+	switch (lua_type(L, index)) {
+		case LUA_TSTRING:
+			bytes = lua_tolstring(L, index, &length);
+			return true;
+		case LUA_TBOOLEAN:
+			bytes = lua_toboolean(L, index) != 0 ? "true" : "false";
+			length = std::strlen(bytes);
+			return true;
+		default:
+			return false;
+	}
+}
+
+// What a reload rolls back to: every setting's value, by name, in fixed
+// storage (the longest value is `insensitive`).
+struct completion_snapshot {
+	static constexpr size_t kSettings = 6;
+	static constexpr size_t kLongest = 16;
+	char values[kSettings][kLongest] = {};
+	size_t lengths[kSettings] = {};
+};
+
+constexpr const char* kCompletionSettingNames[completion_snapshot::kSettings] = {
+	"case", "fuzzy", "menu", "colors", "groups", "dirs_first",
+};
+
+void remember_completion(journal& j, lesh_registry* reg) {
+	completion_snapshot was;
+	for (size_t i = 0; i < completion_snapshot::kSettings; ++i) {
+		const char* const name = kCompletionSettingNames[i];
+		if (lesh_complete_setting_get(reg, name, std::strlen(name), was.values[i],
+		                              completion_snapshot::kLongest, &was.lengths[i])
+		    != LESH_OK)
+			was.lengths[i] = 0;
+	}
+	j.undo([reg, was] {
+		for (size_t i = 0; i < completion_snapshot::kSettings; ++i) {
+			const char* const name = kCompletionSettingNames[i];
+			if (was.lengths[i] != 0 && was.lengths[i] <= completion_snapshot::kLongest)
+				(void)lesh_complete_setting_set(reg, name, std::strlen(name), was.values[i],
+				                                was.lengths[i]);
+		}
+	});
+}
+
+int api_complete_set(lua_State* L) {
+	// Phase 1: read and check.
+	if (lua_type(L, 1) != LUA_TTABLE)
+		luaL_error(L, "lesh.api.complete_set: expected a table, not %s", luaL_typename(L, 1));
+	lua_settop(L, 1);
+	lua_pushnil(L);
+	while (lua_next(L, 1) != 0) {
+		const char* why = nullptr;
+		if (lua_type(L, -2) != LUA_TSTRING) {
+			why = "name";
+		} else {
+			size_t name_len = 0;
+			const char* const name = lua_tolstring(L, -2, &name_len);
+			const char* value = nullptr;
+			size_t value_len = 0;
+			if (!setting_value(L, -1, value, value_len)) {
+				why = lesh_complete_setting_check(name, name_len, "", 0) == LESH_ERR_NOTFOUND
+				          ? "name"
+				          : "type";
+			} else {
+				const int32_t rc = lesh_complete_setting_check(name, name_len, value, value_len);
+				if (rc == LESH_ERR_NOTFOUND)
+					why = "name";
+				else if (rc != LESH_OK)
+					why = "value";
+			}
+		}
+		if (why != nullptr) {
+			lua_pop(L, 1);              // the value; the key stays
+			lua_pushstring(L, why);
+			return 2;
+		}
+		lua_pop(L, 1);
+	}
+
+	// Phase 2: apply. Nothing below raises.
+	lesh_registry* const reg = registry_of(L);
+	if (reg != nullptr) {
+		if (journal* const j = journal_of(L); j != nullptr)
+			remember_completion(*j, reg);
+		lua_pushnil(L);
+		while (lua_next(L, 1) != 0) {
+			size_t name_len = 0;
+			const char* const name = lua_tolstring(L, -2, &name_len);
+			const char* value = nullptr;
+			size_t value_len = 0;
+			if (setting_value(L, -1, value, value_len))
+				(void)lesh_complete_setting_set(reg, name, name_len, value, value_len);
+			lua_pop(L, 1);
+		}
+	}
+
+	// Phase 3: answer.
+	lua_pushnil(L);
+	return 1;
+}
+
+// `complete_get(name)` -> the value (a string, or a boolean for the boolean
+// settings), or nil and "name" for no such setting. Without a registry the
+// defaults answer.
+int api_complete_get(lua_State* L) {
+	size_t name_len = 0;
+	const char* const name = luaL_checklstring(L, 1, &name_len);
+	char value[completion_snapshot::kLongest];
+	size_t length = 0;
+	int32_t rc = LESH_ERR_NOTFOUND;
+	if (lesh_registry* const reg = registry_of(L); reg != nullptr)
+		rc = lesh_complete_setting_get(reg, name, name_len, value, sizeof value, &length);
+	else
+		rc = lesh_complete_setting_default(name, name_len, value, sizeof value, &length);
+	if (rc != LESH_OK || length > sizeof value) {
+		lua_pushnil(L);
+		lua_pushliteral(L, "name");
+		return 2;
+	}
+	const std::string_view text{value, length};
+	if (text == "true" || text == "false")
+		lua_pushboolean(L, text == "true" ? 1 : 0);
+	else
+		lua_pushlstring(L, value, length);
+	return 1;
+}
+
 // `style_check(map)`: nil when every value is a style the theme's grammar
 // accepts, else the first key (in `next` order) whose value is not.
 int api_style_check(lua_State* L) {
@@ -1627,6 +1772,8 @@ constexpr luaL_Reg kVerbs[] = {
 	{"action_origin", api_action_origin},
 	{"hook_list", api_hook_list},
 	{"style_check", api_style_check},
+	{"complete_set", api_complete_set},
+	{"complete_get", api_complete_get},
 	{"keyboard_protocol", api_keyboard_protocol},
 	{"keyboard_defer", api_keyboard_defer},
 	{"run", api_run},
