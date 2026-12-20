@@ -64,12 +64,20 @@ public:
 
 	~arena_array() noexcept { release_block(); }
 
+	// Always inline in an optimised build, with the growth out of line: the
+	// expander pushes a field per word, and ThinLTO outlined the whole push
+	// once its callers grew. Not in a debug build, where forcing it adds its
+	// locals to every recursive parser frame (ParserStack).
+#ifdef NDEBUG
+	[[gnu::always_inline]]
+#endif
 	uint32_t push(const T& value) noexcept {
-		if (_size == _capacity)
-			reserve(_capacity == 0 ? 16 : _capacity * 2);
+		if (_size == _capacity) [[unlikely]]
+			grow();
 		_data[_size] = value;
 		return static_cast<uint32_t>(_size++);
 	}
+	[[gnu::noinline]] void grow() noexcept { reserve(_capacity == 0 ? 16 : _capacity * 2); }
 
 	// Drops everything past `keep`. Safe only because elements are trivially
 	// destructible, which is a static assertion above. Used by parsers that

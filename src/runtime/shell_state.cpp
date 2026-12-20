@@ -886,8 +886,9 @@ int64_t shell_state::read_number(std::string_view name, bool& is_set) const {
 	const numeric_result r = parse_integer(text, numeric_site::variable_as_number);
 	// Without octalzeroes a value's leading 0 is decimal too, as a literal's is
 	// (#339): x=010 is ten. Only a value that read as octal is read again.
-	if (!_options.on(zsh_opt::opt::octalzeroes) && r.status == numeric_parse::ok &&
-	    reads_as_octal(text)) [[unlikely]]
+	// The first byte decides most values: a digit 1-9 is never octal.
+	if (!text.empty() && !(text[0] >= '1' && text[0] <= '9') && r.status == numeric_parse::ok &&
+	    !_options.on(zsh_opt::opt::octalzeroes) && reads_as_octal(text)) [[unlikely]]
 		return parse_integer(text, numeric_site::test_operand).value;
 	return r.value;
 }

@@ -3407,23 +3407,25 @@ bool tree_walking_executor::build_argv(const tree& t, node_index n,
 		}
 		const size_t before = fields.size();
 		(void)ex.expand_word(t, child, fields);
-		// zsh stops at the first pattern that matched nothing (#338).
-		if (ex.zsh_error()) [[unlikely]] {
+		// A word that expanded to no fields at all names no utility, so it leaves
+		// the scan where it was rather than settling it on nothing.
+		if (fields.size() > before) [[likely]] {
+			declaration.note_expanded_word(fields[before]);
+		} else if (ex.zsh_error()) [[unlikely]] {
+			// zsh stops at the first pattern that matched nothing (#338), and a
+			// failed word expands to nothing, so only an empty one asks.
 			named_before_failure = before != 0;
 			break;
 		}
-		// A word that expanded to no fields at all names no utility, so it leaves
-		// the scan where it was rather than settling it on nothing.
-		if (fields.size() > before)
-			declaration.note_expanded_word(fields[before]);
 	}
 
-	check_csh_null_glob(ex);
+	if (ex.globbed()) [[unlikely]]
+		check_csh_null_glob(ex);
 	// zsh expands an EXTERNAL command's words in the child it forked, so nomatch
 	// there fails that command, status 1, and nothing is abandoned: `/bin/echo
 	// *.none; echo after` prints `after` in `zsh -f`, and `command` always names
 	// an external command. A builtin's or a function's words abort (#338).
-	if (ex.unmatched_glob() && named_before_failure &&
+	if (named_before_failure && ex.unmatched_glob() &&
 	    _state.opts().on(zsh_opt::opt::errorabort)) [[unlikely]] {
 		const std::string_view name = fields[0];
 		if (name == "command" || (classify_builtin(_state, name) == builtin_kind::none &&

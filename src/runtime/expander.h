@@ -331,6 +331,8 @@ public:
 	}
 	// zsh's cshnullglob (#338): when every pattern a command held matched
 	// nothing, `no match`, as nomatch's failure.
+	// Whether any word was globbed, which is when the checks above apply.
+	[[nodiscard]] bool globbed() const noexcept { return _patterns != 0; }
 	[[nodiscard]] bool every_pattern_failed() const noexcept {
 		return _patterns != 0 && _patterns_matched == 0;
 	}

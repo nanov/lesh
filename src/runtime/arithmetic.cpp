@@ -258,9 +258,9 @@ struct assignment_token {
 // outside stays skipped however its own conditions come out.
 class evaluator {
 public:
-	evaluator(std::string_view text, arithmetic_variables& vars) noexcept
+	evaluator(std::string_view text, arithmetic_variables& vars, uint8_t mode) noexcept
 		: _p(text.data()), _end(text.data() + text.size()), _vars(vars),
-		  _mode(vars.arithmetic_mode()),
+		  _mode(mode),
 		  _precedence((_mode & arith_c_precedences) != 0 ? kCPrecedence : kZshPrecedence) {}
 
 	arithmetic_result run() noexcept {
@@ -710,7 +710,13 @@ private:
 
 arithmetic_result evaluate(std::string_view expression,
                            arithmetic_variables& vars) noexcept {
-	evaluator e{expression, vars};
+	evaluator e{expression, vars, vars.arithmetic_mode()};
+	return e.run();
+}
+
+arithmetic_result evaluate(std::string_view expression, arithmetic_variables& vars,
+                           uint8_t mode) noexcept {
+	evaluator e{expression, vars, mode};
 	return e.run();
 }
 

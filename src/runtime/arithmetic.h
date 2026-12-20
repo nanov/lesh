@@ -89,5 +89,9 @@ struct arithmetic_result {
 // read for the caller's `set -u` to act on, and no division by zero. See #56.
 [[nodiscard]] arithmetic_result evaluate(std::string_view expression,
                                          arithmetic_variables& vars) noexcept;
+// The same with the mode given, for a caller that already holds the options
+// (the expander's snapshot) and so need not ask `vars` for it.
+[[nodiscard]] arithmetic_result evaluate(std::string_view expression, arithmetic_variables& vars,
+                                         uint8_t mode) noexcept;
 
 } // namespace lesh::runtime

@@ -1554,7 +1554,11 @@ expansion_status expander::evaluate_arithmetic(std::string_view text, int64_t& v
 		// drawing a suggestion.
 		return expansion_status::unsupported_construct;
 	}
-	const arithmetic_result r = evaluate(resolved, *_vars);
+	// The mode from the snapshot, not through a virtual call per evaluation.
+	const auto mode = static_cast<uint8_t>(
+		(_options.on(zsh_opt::opt::octalzeroes) ? arith_octal_zeroes : 0) |
+		(_options.on(zsh_opt::opt::cprecedences) ? arith_c_precedences : 0));
+	const arithmetic_result r = evaluate(resolved, *_vars, mode);
 	if (!r.ok) {
 		// A refused assignment - `readonly x; echo $((x=1))` - is a variable
 		// assignment error rather than a malformed expression, and POSIX makes it
@@ -2996,7 +3000,7 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 	// zsh's `=cmd` (#342), on any word but a pattern: an unquoted `=` first and
 	// something after it. A word with a brace group gets it per word, in
 	// expand_braces, unless ignorebraces leaves the braces as text.
-	if (text.size() > 1 && text[0] == '=') [[unlikely]] {
+	if (text[0] == '=' && text.size() > 1) [[unlikely]] {
 		const auto role = n.kind == syntax::node_kind::word ? static_cast<syntax::word_role>(n.aux)
 		                                                     : syntax::word_role::ordinary;
 		if (_options.on(zsh_opt::opt::equals) && _runner != nullptr &&
@@ -3237,8 +3241,9 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 				if (globbed.size() != mark)
 					++_patterns_matched;
 				else if (report_unmatched) [[unlikely]] {
+					// The word expands to nothing, which is how build_argv
+					// notices the failure without asking after every word.
 					report_no_match(out[i]);
-					globbed.push(out[i]);
 				}
 			} else {
 				globbed.push(out[i]);
