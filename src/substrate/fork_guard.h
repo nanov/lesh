@@ -75,6 +75,12 @@ inline void install_fork_child_detection() noexcept {
 	(void)once;
 }
 
+// A forked child that becomes a fresh lesh without exec'ing one (#330) is, to
+// every assertion below, the process an exec would have started.
+inline void forget_forked_child() noexcept {
+	detail::g_in_forked_child.store(false, std::memory_order_relaxed);
+}
+
 // True in a process that has been forked and has not exec'd.
 //
 // FOR DEBUG ASSERTIONS ONLY. Anything that must be right in the child - the

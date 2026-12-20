@@ -5806,3 +5806,72 @@ TEST(UiPty, SaveHistZeroFromInitLuaKeepsTheHistoryOffTheDiskButInTheSession) {
 	}
 	EXPECT_TRUE(history_in(home.history_dir()).empty()) << "SAVEHIST=0 still wrote the disk";
 }
+
+// #330 FROM THE PROMPT: a script the interactive shell runs in a forked child
+// without exec'ing lesh sees exactly what the re-exec'd one did. The same
+// driver, sourced at the prompt of two shells - one started with
+// `LESH_SCRIPT=exec`, the old path - leaves the shell's traps, an unexported
+// variable, a function, an alias, an option, an ignore, a umask, a logical
+// directory and a descriptor without close-on-exec behind it, and runs a
+// script without a shebang and one with `#!/usr/bin/env lesh`, each in the
+// foreground and inside a `$( )`. The two reports must be identical; the
+// interactive shell's own descriptors (the saved tty, the log) are among what
+// the reports would show if the fresh child kept one.
+TEST(UiPty, AScriptRunInPlaceSeesWhatAReExecedOneDid) {
+	const scratch_home home{kRc};
+	const std::string dir = home.path();
+	std::filesystem::create_directories(dir + "/bin");
+	std::filesystem::create_directories(dir + "/real");
+	std::filesystem::create_directory_symlink("real", dir + "/link");
+	std::filesystem::create_symlink(LESH_BINARY, dir + "/bin/lesh");
+	const std::string probe =
+		"echo \"argv0=$0 argc=$#\"\n"
+		"[ \"$PPID\" = \"$1\" ] && echo ppid=parent\n"
+		"echo \"secret=${secret-unset} E=${E-unset}\"\n"
+		"command -v f >/dev/null 2>&1 && echo function-leaked\n"
+		"alias; trap; set -o; umask; pwd; echo \"$PWD ${OLDPWD-unset}\"; emulate\n"
+		"env | grep -v '^LESH_SCRIPT=' | LC_ALL=C sort\n"
+		"n=0; while [ $n -lt 64 ]; do [ -e /dev/fd/$n ] && printf '%s ' $n; n=$((n+1)); done; echo\n"
+		"kill -HUP $$; echo survived-hup\n";
+	for (const char* name : {"p_nb", "p_env"}) {
+		const std::string path = dir + "/" + name;
+		std::ofstream{path} << (std::string_view{name} == "p_env" ? "#!/usr/bin/env lesh\n" : "")
+		                    << probe;
+		::chmod(path.c_str(), 0755);
+	}
+	std::ofstream{dir + "/driver"}
+		<< "secret=1; export E=1; f() { :; }; alias al=echo; trap 'echo usr1' USR1; trap '' HUP\n"
+		   "umask 027; set -f; cd ~/link; exec 7>/dev/null; PATH=~/bin:$PATH\n"
+		   "for p in p_nb p_env; do echo \"== $p\"; ../$p $$; echo \"status=$?\"; "
+		   "echo \"$(../$p $$)\"; done\n";
+
+	// Both execution modes (#208): the fork happens on the execution fiber's
+	// stack by default and on the host's under `inline`.
+	const char* execution = nullptr;
+	const auto report = [&](bool exec_lane, const char* out) {
+		if (exec_lane)
+			::setenv("LESH_SCRIPT", "exec", 1);
+		else
+			::unsetenv("LESH_SCRIPT");
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		::unsetenv("LESH_SCRIPT");
+		EXPECT_TRUE(shell.alive());
+		EXPECT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
+		shell.type(std::string{"{ . ~/driver; } >~/"} + out + " 2>&1; echo done-$((300 + 30))\r");
+		EXPECT_TRUE(shell.wait_for("done-330")) << "saw: " << shell.seen();
+		std::ifstream in{dir + "/" + out};
+		return std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+	};
+	for (const char* mode : {static_cast<const char*>(nullptr), "inline"}) {
+		execution = mode;
+		const std::string exec = report(true, "exec.out");
+		const std::string in_place = report(false, "place.out");
+		EXPECT_EQ(exec, in_place);
+		EXPECT_EQ(in_place.find("function-leaked"), std::string::npos) << in_place;
+		EXPECT_NE(in_place.find("secret=unset E=1"), std::string::npos) << in_place;
+		EXPECT_NE(in_place.find("survived-hup"), std::string::npos) << in_place;
+		EXPECT_NE(in_place.find("== p_env\nargv0=../p_env argc=1\nppid=parent\n"),
+		          std::string::npos)
+			<< in_place;
+	}
+}

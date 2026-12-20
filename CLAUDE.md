@@ -215,6 +215,25 @@ purpose, so `$!` is the command's pid in both lanes. Read once at startup. If a
 command's signals, fds or status differ between a script and the prompt, set it
 and compare. `ExecutorSpawnEquivalence` runs every case in both lanes.
 
+**`LESH_SCRIPT=exec` puts lesh's own scripts back on a re-exec of lesh** (#330).
+Unset, a script lesh would have exec'd itself for - one with no shebang (the
+ENOEXEC fallback, which re-ran `own_path`) or one whose shebang names this
+binary (`#!/path/to/lesh -e`, `#!/usr/bin/env lesh`, compared by inode) - runs
+in the forked child with no exec: `fresh_run` in `main.cpp` defaults the caught
+signals, closes the close-on-exec fds, clears the runtime's globals, sets
+`environ` to the block the exec would have passed and runs main's own startup
+on the argv the kernel would have built. In the spawn lane the shell forks for
+it instead of calling `posix_spawn`. `script_host.h` says what is classified and
+what falls back to the exec: a shebang the kernels could read differently, an
+interpreter that is not this image (a rebuilt binary), an invocation main would
+refuse or that would be interactive, more than a sixteenth of the stack limit
+inherited from the ancestors (a script calling itself), and the `exec` builtin.
+One difference stays: `ps` shows the parent's command line, not the script's.
+Read once at startup. `ScriptInPlaceEquivalence` and
+`UiPty.AScriptRunInPlaceSeesWhatAReExecedOneDid` run each case both ways. The
+conformance runner starts the testee as `sh`, and every script without a
+shebang it runs now takes this path.
+
 **Per-file scores reproduce exactly; totals do not across environments.** Measure
 before and after in the same environment and quote the delta, never a remembered
 baseline. Four tickets on this map have opened with a headline number that was

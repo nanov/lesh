@@ -59,6 +59,15 @@ inline std::uint32_t* enter(std::uint32_t* count) noexcept {
 #endif
 }
 
+// The count a fresh image starts with: the host's, at zero. For a forked child
+// that abandons every frame it was forked in and starts a new lesh (#330).
+inline void reset_to_fresh_image() noexcept {
+#ifdef LESH_ENABLE_ASSERTS
+	g_host = 0;
+	g_current = &g_host;
+#endif
+}
+
 // A base for a scope guard that restores state: counted while it is alive.
 // Derive privately. In a Release build it is empty and adds no size.
 class guard {
