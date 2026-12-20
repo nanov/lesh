@@ -34,6 +34,8 @@
 #include "substrate/grapheme.h"
 #include "syntax/lexer.h"
 #include "syntax/parser.h"
+#include "ui/completion.h"
+#include "ui/directory_cache.h"
 #include "ui/editor_host.h"
 #include "ui/prompt/abi.h"
 #include "ui/prompt/prompt.h"
@@ -518,6 +520,38 @@ void bench_editor() {
 	}
 }
 
+// ONE TAB'S COMPLETER (#371). `shell_completer::complete` over a warm
+// `directory_cache`, which is what a session's Tab calls before the pager sees
+// anything: the token is classified, the listing is searched and the
+// candidates are quoted and sorted. Four queries: a command name over the real
+// `$PATH`, a whole directory, a prefix in it, and a prefix nothing has (the
+// shape a fuzzy fallback pays for). Nanoseconds per call, the median of five.
+void bench_complete() {
+	std::printf("\ncompletion (shell_completer::complete, warm cache, ns per Tab)\n");
+	const char* const env_path = std::getenv("PATH");
+	const path_knowledge knowledge{env_path == nullptr ? std::string{} : std::string{env_path}};
+	ui::directory_cache cache;
+	const ui::shell_completer completer{&knowledge, cache};
+	const struct { const char* name; std::string_view line; } queries[] = {
+		{"command `g` over $PATH", "g"},
+		{"path `/usr/bin/` (whole listing)", "ls /usr/bin/"},
+		{"path `/usr/bin/py`", "ls /usr/bin/py"},
+		{"path `/usr/bin/zzq` (no match)", "ls /usr/bin/zzq"},
+	};
+	ui::completion_result result;
+	for (const auto& query : queries) {
+		const ui::completion_query asked{query.line, query.line.size()};
+		for (int i = 0; i < 20; ++i)
+			completer.complete(asked, result);
+		const double ns = median_ns(2000, [&] {
+			completer.complete(asked, result);
+			benchmark_sink += static_cast<int>(result.candidates.size());
+		});
+		std::printf("  %-40s %12.1f ns  (%zu candidates)\n", query.name, ns,
+		            result.candidates.size());
+	}
+}
+
 // THE TERMINAL'S READ PATH (#264). One `turn` that reads, decodes and walks
 // what was written to the loop's input: a typed key (`x`, then Backspace,
 // alternating) and a 1 KB bracketed paste into an empty line, then cleared.
@@ -872,6 +906,11 @@ int main(int argc, char** argv) {
 	// `lesh_bench typeahead [bytes]` runs the terminal read path alone (#264).
 	if (argc > 1 && std::string_view{argv[1]} == "typeahead") {
 		bench_typeahead(argc > 2 && std::string_view{argv[2]} == "bytes");
+		return 0;
+	}
+	// `lesh_bench completion` runs the completion rows alone (#371).
+	if (argc > 1 && std::string_view{argv[1]} == "completion") {
+		bench_complete();
 		return 0;
 	}
 	// `lesh_bench editor` runs the editor's own rows alone (#350 stage 6b).
