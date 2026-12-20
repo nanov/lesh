@@ -198,14 +198,22 @@ void tidy(tl::vector<candidate>& candidates, const leshper::completion_settings&
 		                             return a.text == b.text;
 	                             }),
 	                 candidates.end());
-	if (settings.groups) {
-		std::stable_sort(candidates.begin(), candidates.end(),
-		                 [](const candidate& a, const candidate& b) { return a.group < b.group; });
-	} else if (settings.dirs_first) {
-		std::stable_partition(candidates.begin(), candidates.end(), [](const candidate& one) {
-			return one.kind == leshper::pager_kind::directory;
-		});
-	}
+	// Texts are unique by now, so a plain sort on (rank, text) is as good as a
+	// stable one - and allocates nothing, where `std::stable_sort` takes a
+	// buffer from `operator new` the release binary does not link.
+	if (!settings.groups && !settings.dirs_first)
+		return;
+	const bool groups = settings.groups;
+	const auto rank = [groups](const candidate& one) -> std::uint32_t {
+		if (groups)
+			return one.group;
+		return one.kind == leshper::pager_kind::directory ? 0u : 1u;
+	};
+	std::sort(candidates.begin(), candidates.end(), [&](const candidate& a, const candidate& b) {
+		const std::uint32_t left = rank(a);
+		const std::uint32_t right = rank(b);
+		return left != right ? left < right : a.text < b.text;
+	});
 }
 
 [[nodiscard]] constexpr char fold(char c) noexcept {
