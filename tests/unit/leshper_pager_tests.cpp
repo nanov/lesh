@@ -238,6 +238,24 @@ TEST(LeshperPagerCommonPrefix, TheCommonPrefixIsTakenOverTheWholeList) {
 	EXPECT_EQ(pager_common_prefix(pager), "alp");
 }
 
+TEST(LeshperPagerGrid, AScreenWideEntryOnTheWidestScreenStillMakesAColumn) {
+	// #268: at 65534 columns and up a screen-wide entry plus its two-cell gutter
+	// wrapped the uint16 column width to 0 (a division by zero) or 1 (thousands
+	// of columns). The entry is clamped so the column still holds it.
+	const std::string wide(70000, 'x');
+	pager_state pager;
+	pager.candidates = {{lesh::tl::small_string{wide}, pager_kind::word},
+	                    {"b", pager_kind::word}};
+	for (const std::uint16_t columns : {std::uint16_t{65533}, std::uint16_t{65534},
+	                                    std::uint16_t{65535}}) {
+		const pager_grid grid = measure_pager(pager, columns, 10);
+		EXPECT_GE(grid.column_width, grid.entry_width) << columns;
+		EXPECT_GT(grid.column_width, 2u) << columns;
+		EXPECT_EQ(grid.columns, 1u) << columns;
+		EXPECT_EQ(grid.rows, 2u) << columns;
+	}
+}
+
 // ---------------------------------------------------------------------------
 // The keymap: #117's opaque-with-a-default, which is the whole of dispatch.
 // ---------------------------------------------------------------------------

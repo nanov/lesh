@@ -43,14 +43,22 @@ constexpr int kTransferRetries = 32;
 void fatal_restore_handler(int signo) noexcept;
 
 bool set_modes(int fd, const struct termios& modes) noexcept {
+	// ONE RETRY ON EIO, as fish gives it (#268). EIO is what a terminal gives
+	// after SIGHUP, and a terminal that is really gone answers it again; one
+	// that answered it in passing gets its modes back instead of being left
+	// raw. The bound is what keeps a dead terminal from spinning here.
+	bool retried_eio = false;
 	for (;;) {
 		if (tcsetattr(fd, TCSANOW, &modes) == 0)
 			return true;
-		// EINTR is ordinary. Anything else - EIO is what a terminal gives after
-		// SIGHUP - is answered as false, which the caller reads as "the
-		// terminal is gone".
+		// EINTR is ordinary. A second EIO, or anything else, is answered as
+		// false, which the caller reads as "the terminal is gone".
 		if (errno == EINTR)
 			continue;
+		if (errno == EIO && !retried_eio) {
+			retried_eio = true;
+			continue;
+		}
 		return false;
 	}
 }

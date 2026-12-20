@@ -5977,6 +5977,18 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	tl::arena_array<pid_t> pids{_pool, self.children_count};
 	pid_t group = 0;  // the first child becomes the leader; the rest join it
 	int input_fd = STDIN_FILENO;
+	// A STAGE THAT COULD NOT BE STARTED FAILS THE PIPELINE (#268). The loop used
+	// to report the fork and go on, so the next stage became the group leader
+	// reading a pipe nobody wrote, and `: | :` with no process to spare answered 0.
+	// dash (`Cannot fork`, an error), bash (throw_to_top_level after killing the
+	// pipeline) and zsh (`fork failed`, errflag, lastval 1) all stop there: no
+	// stage after the failed one starts, and the pipeline does not succeed. The
+	// stages already started are TERMINATED and reaped, bash's answer and the
+	// only one of the three that leaves nothing behind: dash and zsh abandon
+	// them, and waiting instead would hang on `sleep 100 | cat` for the sleep.
+	// The status is 1, zsh's and what every other failed fork in this file
+	// answers.
+	bool launch_failed = false;
 
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		const bool is_last = (i + 1 == self.children_count);
@@ -5984,6 +5996,7 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 		int pipe_fds[2] = {-1, -1};
 		if (!is_last && pipe(pipe_fds) == -1) {
 			report("pipe: %s", std::strerror(errno));
+			launch_failed = true;
 			break;
 		}
 
@@ -6004,9 +6017,9 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 			// is ONE foreground job, so the terminal goes to its process group and
 			// the later stages inherit it by joining that group. `group == 0` is
 			// exactly "I am the leader" - the parent sets `group` to the first
-			// surviving child's pid below - which is a truer test than `i == 0`,
-			// because if the first fork failed the second stage is the leader and
-			// owes the handoff instead. `ls | less` pages because of this line.
+			// child's pid below. Since #268 a failed fork ends the launch, so it is
+			// the first stage; the test stays the group because that is what the
+			// handoff is about. `ls | less` pages because of this line.
 			//
 			// THE HANDOFF IS PER GROUP; THE SIGNAL RESET IS PER PROCESS, and the two
 			// are separate functions for exactly that reason. This line is the whole
@@ -6113,8 +6126,17 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 			finish_orphan_writers();
 			_exit(status);
 		}
-		if (pid == -1)
+		if (pid == -1) {
 			report("fork: %s", std::strerror(errno));
+			launch_failed = true;
+			if (input_fd != STDIN_FILENO)
+				close(input_fd);
+			if (!is_last) {
+				close(pipe_fds[0]);
+				close(pipe_fds[1]);
+			}
+			break;
+		}
 		if (pid > 0) {
 			place_in_group(pid, group == 0 ? pid : group);
 			pids.push(pid);
@@ -6137,6 +6159,21 @@ int tree_walking_executor::run_pipeline(const tree& t, node_index n, bool backgr
 	// here. `$!` is the LAST stage, as in dash, and `wait $!` reaps the whole
 	// pipeline - see run_wait. `pipefail` is read now, at launch, which is when
 	// bash reads it for a background job.
+	if (launch_failed) {
+		// bash's terminate_current_pipeline: TERM, then CONT for a stage that
+		// was stopped before it could act on it.
+		for (size_t i = 0; i < pids.size(); ++i) {
+			::kill(pids[i], SIGTERM);
+			::kill(pids[i], SIGCONT);
+		}
+		for (size_t i = 0; i < pids.size(); ++i) {
+			int ignored = 0;
+			(void)reap(pids[i], 0, &ignored);
+		}
+		if (!background)
+			reclaim_terminal();
+		return 1;
+	}
 	if (background) {
 		if (pids.size() == 0)
 			return 1;

@@ -87,6 +87,11 @@ public:
 		if (_group_depth > 0) {
 			_records.push_back(_staged);
 			++_open_count;
+			// A GROUP'S RECORD ENDS THE TYPING RUN (#268). Without this the run
+			// typed before the group stayed live through it, and the first
+			// keystroke after `end_group` merged into the group's last record -
+			// so one undo took back the keystroke and the whole group with it.
+			_coalescing = false;
 			return;
 		}
 		if (coalesce_into_last(_staged))

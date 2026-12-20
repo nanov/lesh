@@ -271,6 +271,13 @@ int ready_now(struct pollfd* fds, int count, int timeout_ms) noexcept {
 
 	struct timeval right_now{};
 	const int ready = ::select(highest + 1, &readable, nullptr, nullptr, &right_now);
+	// EBADF IS ONE DESCRIPTOR, NOT THE SET (#268). `select` refuses the whole set
+	// when any member is closed, and the turn reads a -1 that is not EINTR as the
+	// terminal having gone; `poll` answers POLLNVAL for that descriptor alone and
+	// the rest normally, which is what a turn with a timeout has always got. The
+	// error is rare, so it pays poll's 8 us and the common answer does not.
+	if (ready < 0 && errno == EBADF)
+		return ::poll(fds, static_cast<nfds_t>(count), 0);
 	for (int i = 0; i < count; ++i) {
 		struct pollfd& one = fds[static_cast<std::size_t>(i)];
 		one.revents = ready > 0 && FD_ISSET(one.fd, &readable) ? POLLIN : 0;

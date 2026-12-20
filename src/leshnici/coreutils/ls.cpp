@@ -114,7 +114,8 @@
 // not guessed at here.
 //
 // THE BEHAVIOURAL REFERENCE IS coreutils' `ls.c`, read at master and MEASURED
-// against the GNU coreutils 9.11 on this machine's PATH, and the divergences are
+// against the GNU coreutils on this machine's PATH - 9.11, re-measured against
+// 9.12 for #266, which is what it follows now - and the divergences are
 // down to one, argued where it happens (#225 RETIRED the other: "the mode
 // string stops at `S`/`s`/`T`/`t`" was #180 calling the trailing `@`/`+` a
 // GNU-only nicety, which the owner's GNU-vs-BSD table found to be exactly
@@ -402,7 +403,7 @@ struct ls_opts {
 	// `-w`/`-T`, each with the bool that says the flag was there at all. A
 	// sentinel would not do for either: `-w 0` means NO LIMIT and `-T 0` means
 	// SPACES ONLY, so zero is an answer rather than an absence.
-	std::size_t line_width = 0;
+	std::string_view line_width{};  // decoded by `decode_line_length`
 	bool width_given = false;
 	std::size_t tab_stop = 0;
 	bool tab_given = false;
@@ -1365,7 +1366,8 @@ using size_buffer = char[48];
 // ---------------------------------------------------------------------------
 //
 // ls.c's colour region, ported whole for #224/#225 and MEASURED against the
-// GNU coreutils 9.11 on this machine's PATH, byte for byte over `od -c`
+// GNU coreutils 9.11 on this machine's PATH (re-measured against 9.12, #266),
+// byte for byte over `od -c`
 // differentials: the default palette, the COLORTERM/TERM gate, `ln=target`,
 // the orphan rules, the extension case rules, the escape grammar, the
 // first-use reset, `ec`/`rs`/`lc`/`rc` overrides, and the clear-to-eol on a
@@ -1470,7 +1472,7 @@ inline constexpr time_formats kTraditionalTime{"%b %e  %Y", "%b %e %H:%M"};
 // ls.c's four named styles, `time_style_args`, in its order. Matched with
 // argmatch's grammar - exact word, else a prefix unique BY VALUE - so `full`
 // is full-iso, `i` is iso, and `l` is refused because long-iso and locale
-// disagree; all measured against gls 9.11.
+// disagree; all measured against gls 9.11 and again against 9.12.
 enum class named_time_style : std::uint8_t {
 	invalid,
 	full_iso,  // %Y-%m-%d %H:%M:%S.%N %z, both rows: the one style with NANOSECONDS
@@ -1583,6 +1585,36 @@ inline constexpr std::size_t kTimeBufferSize = 1024;
 				for (std::size_t d = shown; d < width; ++d)
 					expanded[at++] = pad;
 			i = j + 1;
+			continue;
+		}
+		// A CONVERSION WITH NO LETTER IS TEXT, nstrftime's `bad_format`: a `%`
+		// whose flags, width, `E`/`O` and colons run into the end, another `%`
+		// or a character that is no conversion at all - or colons that do not
+		// end in `z` - is written as typed. `+%_%N` is `%_` then the nanoseconds
+		// and `%]` is `%]`, measured against gls 9.12; the libc would swallow
+		// the `%` and on macOS the next conversion with it (#266). A LETTER is
+		// still the libc's, so `%q` and `%P`, which gnulib has and macOS does
+		// not, stay a divergence.
+		std::size_t end = j;
+		if (end < format.size() && (format[end] == 'E' || format[end] == 'O'))
+			++end;
+		const std::size_t colons_from = end;
+		while (end < format.size() && format[end] == ':')
+			++end;
+		bool literal = end == format.size();
+		if (!literal) {
+			const char c = format[end];
+			const bool letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+			literal = c == '%' ? end > i + 1 : !letter || (end > colons_from && c != 'z');
+		}
+		if (literal) {
+			if (at + (end - i) + 1 >= sizeof expanded)
+				return -1;
+			expanded[at++] = '%';
+			expanded[at++] = '%';
+			for (std::size_t k = i + 1; k < end; ++k)
+				expanded[at++] = format[k];
+			i = end;
 			continue;
 		}
 		if (at + 2 >= sizeof expanded)
@@ -1838,6 +1870,9 @@ private:
 	pattern_lists& _patterns;
 	layout _shape = layout::one_per_line;
 	bool _hide_control = false;
+	// coreutils 9.12's `qmark_newline` (#266): a newline in a name becomes `?`
+	// even into a pipe, wherever it would read as the line separator.
+	bool _qmark_newline = false;
 	// THE RESOLVED QUOTING (#222): the style after the flags, `QUOTING_STYLE` and
 	// the flavour default have all spoken; whether this listing pads unquoted
 	// names (ls.c's align_variable_outer_quotes - a per-invocation fact of the
@@ -1887,6 +1922,7 @@ private:
 	// run under the other, both measured, so the two variables genuinely differ
 	// and copying the quiet answer here would invent leniency gls does not have.
 	bool _bad_time_style = false;
+	bool _bad_width = false;
 
 	// THE RESOLVED COLOURS (#224). `_palette` is `file_palette::resolve`'s
 	// answer - slots, extension entries and `ln=target` in one cached object
@@ -1930,10 +1966,9 @@ private:
 	tl::vector<std::pair<dev_t, ino_t>> _active;  // the `-R` chain, for cycles
 
 	// The column solver's arrays, sized from `max_cols` and reused.
-	tl::vector<std::size_t> _column_widths;  // max_cols x max_cols, row-major
+	tl::vector<std::size_t> _column_widths;  // a triangle: `c` columns at c*(c-1)/2
 	tl::vector<std::size_t> _line_lengths;
 	tl::vector<bool> _fits;
-	std::size_t _max_cols = 0;  // the stride of `_column_widths`
 
 	// The long format's rendered cells and the arena they point into.
 	tl::vector<long_row> _rows;
@@ -1948,22 +1983,37 @@ private:
 	std::uintmax_t _total_blocks = 0;
 };
 
+// coreutils' `decode_line_length`: what `-w` and `$COLUMNS` say, or -1 when it
+// is not a width at all. xstrtoumax with base 0, so `0x50` and `0120` are both
+// eighty and `08`, `12 ` and any `-` are refused. ZERO IS NO LIMIT, and so is a
+// width too large to hold - overflow included - which is what makes `ls -w
+// 99999999999999999999 -C` one long line in gls 9.12 rather than an error (#266).
+[[nodiscard]] std::ptrdiff_t decode_line_length(std::string_view spec) noexcept {
+	const c_integer read = scan_c_integer(spec, numeric_site::line_length);
+	if (read.consumed == 0 || read.consumed != spec.size() || read.negative)
+		return -1;
+	if (read.overflowed || read.magnitude > static_cast<std::uint64_t>(PTRDIFF_MAX))
+		return 0;
+	return static_cast<std::ptrdiff_t>(read.magnitude);
+}
+
 // WHAT THE TERMINAL IS WORTH, in coreutils' own order: 80, then `$COLUMNS`, then
 // `TIOCGWINSZ` when there is a terminal to ask - the ioctl LAST, so it wins.
 //
 // `$COLUMNS` IS READ OFF THE SHELL and not off the environment, which is the one
 // place a builtin can do better than the command it replaces: the variable is
 // the shell's own, `/bin/ls` sees it only when it has been exported, and this
-// runs inside the shell that owns it. A value that is not a number is ignored -
-// coreutils says so out loud and this stays quiet, because a diagnostic on every
-// `ls` in a session whose COLUMNS is junk is worse than the 80 it falls back to.
+// runs inside the shell that owns it. It is decoded as `-w` is, so `COLUMNS=0`
+// is no limit, as in gls. A value that is not a width is ignored - coreutils
+// says so out loud and this stays quiet, because a diagnostic on every `ls` in
+// a session whose COLUMNS is junk is worse than the 80 it falls back to.
 std::size_t lister::terminal_width(runtime::shell_state& state) const {
 	std::size_t width = 80;
 	std::string_view value;
-	if (state.lookup("COLUMNS", value)) {
-		const numeric_result read = parse_integer(value, numeric_site::terminal_columns);
-		if (read.status == numeric_parse::ok && read.value > 0)
-			width = static_cast<std::size_t>(read.value);
+	if (state.lookup("COLUMNS", value) && !value.empty()) {
+		const std::ptrdiff_t read = decode_line_length(value);
+		if (read >= 0)
+			width = static_cast<std::size_t>(read);
 	}
 	struct winsize ws {};
 	if (::isatty(STDOUT_FILENO) != 0 && ::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 &&
@@ -2313,9 +2363,27 @@ void lister::resolve(runtime::shell_state& state) {
 	// `-w` BEATS BOTH THE TERMINAL AND THE VARIABLE, which is coreutils' order:
 	// `width_opt` is consulted first and the environment is only asked when the
 	// flag was absent. Zero is a real answer here and means no limit.
-	_line_width = _opts.width_given ? _opts.line_width : terminal_width(state);
+	if (_opts.width_given) {
+		const std::ptrdiff_t width = decode_line_length(_opts.line_width);
+		_bad_width = width < 0;
+		_line_width = width < 0 ? 80 : static_cast<std::size_t>(width);
+	} else {
+		_line_width = terminal_width(state);
+	}
 	_tab_stop = tab_stop(state);
 	_eol = _opts.eol;
+
+	// A NEWLINE THAT WOULD READ AS A SEPARATOR IS A `?`, coreutils 9.12's
+	// `qmark_newline`: into a pipe too, unless `--show-control-chars` or `--zero`
+	// asked for the raw bytes, and only in a format whose entries a newline
+	// separates - every one of them but the two that write one unbroken line,
+	// `-m` and `-C`/`-x` at `-w 0`. `shown` spends it on the partial quoting
+	// styles alone; the others escape the newline already.
+	_qmark_newline =
+		_opts.controls != control_chars::raw && _eol == '\n' &&
+		((_line_width != 0 && (_shape == layout::comma || _shape == layout::many_per_line ||
+		                       _shape == layout::horizontal)) ||
+		 _shape == layout::one_per_line || _shape == layout::long_form);
 	resolve_sizes(state);
 	resolve_time_style(state);
 	// AFTER the tab stop and the follow rule, deliberately: colour zeroes the
@@ -2353,6 +2421,13 @@ void lister::resolve(runtime::shell_state& state) {
 		_filename_force.append("*=>@|");
 	else if (_opts.marks == indicator::classify)
 		_filename_force.append("=>@|");
+	// AND UNDER `-m` A COMMA, in the styles that have a way to quote one - 9.12's
+	// `with_commas` row (#266), so `a,b` cannot be read as two names. coreutils
+	// also lists c-maybe, a style this lister does not offer.
+	if (_shape == layout::comma &&
+	    (_quotes == quote_style::shell || _quotes == quote_style::shell_escape ||
+	     _quotes == quote_style::escape))
+		_filename_force.push_back(',');
 
 	// `-B` IS TWO PATTERNS AND NOT A FLAG, which is coreutils' own implementation
 	// (`add_ignore_pattern ("*~"); add_ignore_pattern (".*~");`) and matters for
@@ -2798,9 +2873,23 @@ void lister::measure(fileinfo& f) {
 // inside it.
 std::string_view lister::shown(std::string_view raw, std::string_view force,
                                tl::small_string& scratch, bool* quoted) const {
-	const bool rewritten = quote_name(raw, _quotes, force, scratch);
+	bool rewritten = quote_name(raw, _quotes, force, scratch);
 	if (quoted != nullptr)
 		*quoted = rewritten;
+	// 9.12's `extra_newline_protection`: the partial styles - shell,
+	// shell-always and literal - leave a newline raw, so where it would read as
+	// a separator it becomes `?`. Under `-q` the pass below does it anyway.
+	if (!_hide_control && _qmark_newline && raw.find('\n') != std::string_view::npos &&
+	    (_quotes == quote_style::literal || _quotes == quote_style::shell ||
+	     _quotes == quote_style::shell_always)) {
+		if (!rewritten) {
+			scratch.assign(raw);
+			rewritten = true;
+		}
+		for (char& c : scratch)
+			if (c == '\n')
+				c = '?';
+	}
 	if (_hide_control) {
 		if (!rewritten) {
 			if (!has_control_bytes(raw))
@@ -3454,12 +3543,17 @@ void lister::indent_to(std::size_t from, std::size_t to) const {
 // over two flat arrays, which is why the arrays are members and are resized
 // rather than rebuilt.
 //
+// THE WIDTHS ARE A TRIANGLE, as in coreutils: the candidate with `c` columns
+// owns `c` slots, so the rows sit at `c * (c - 1) / 2` and the whole table is
+// `max_cols * (max_cols + 1) / 2` cells - half the square #180 kept, which at a
+// huge `-w` over twenty thousand names is the difference between 1.6 and 3.2 GB.
+//
 // `by_columns` picks which entry lands in which column: `-C` fills DOWN, so the
 // column an entry belongs to depends on how many rows there will be, and `-x`
 // fills ACROSS, where it is just the index modulo the count.
 std::size_t lister::calculate_columns(bool by_columns) {
-	// coreutils' MIN_COLUMN_WIDTH: a column narrower than three cells could not
-	// hold a one-character name and its two-space gutter.
+	// coreutils' MIN_COLUMN_WIDTH: a non-final column narrower than three cells
+	// could not hold a one-character name and its two-space gutter.
 	constexpr std::size_t kMinColumnWidth = 3;
 	const std::size_t entries = _files.size();
 
@@ -3467,9 +3561,7 @@ std::size_t lister::calculate_columns(bool by_columns) {
 	// is load-bearing rather than tidy: the LAST column carries no gutter, so a
 	// width of 4 really does hold two one-character names (`a  c`) even though
 	// 4 / 3 is 1. #180 truncated here and answered one column where `/bin/ls`
-	// answers two, and one column fewer than `ls -x -w 8` gives - both measured
-	// against the GNU coreutils 9.11 on this machine, which is what `-w` has to
-	// reproduce (#219).
+	// answers two (#219).
 	//
 	// A CEILING OF ZERO IS NO CEILING. `-w 0` says the line has no length to fit
 	// inside, and `print_block` sends `-C` and `-x` to the separator printer
@@ -3479,24 +3571,22 @@ std::size_t lister::calculate_columns(bool by_columns) {
 	                            (_line_width % kMinColumnWidth != 0 ? 1 : 0);
 	const std::size_t max_cols =
 		(max_idx != 0 && max_idx < entries) ? max_idx : std::max<std::size_t>(entries, 1);
-	_max_cols = max_cols;
 
-	// EVERY COLUMN STARTS AT THE MINIMUM, which is coreutils' `init_column_info`
+	// EVERY COLUMN STARTS AT ITS MINIMUM, which is coreutils' `init_column_info`
 	// and not an optimisation: a candidate's line length has to include the
 	// gutters of the columns no entry has widened yet, or a layout that only just
-	// fits would be accepted and then overflow.
-	//
-	// THE LAST COLUMN IS COUNTED AT THE MINIMUM TOO, gutter and all, even though
-	// nothing is ever written in that gutter. It looks like an off-by-two and it
-	// is 9.11's; coreutils' master has since changed the pair to `i * 3 + 1` with
-	// a final column of 1, which moves the width at which a layout is accepted by
-	// two. The shipped `ls` is what a person here can hold this against, so this
-	// is 9.11's arithmetic - the same choice the comma printer's wrap makes.
-	_column_widths.assign(max_cols * max_cols, kMinColumnWidth);
+	// fits would be accepted and then overflow. A non-final column's minimum is
+	// three, the FINAL column's is one - it has no gutter - so `c` columns start
+	// at `(c - 1) * 3 + 1`. That is coreutils 9.12's arithmetic (#266); 9.11
+	// counted the final column at three and compared strictly, which put the
+	// switch-over two cells later.
+	_column_widths.assign(max_cols * (max_cols + 1) / 2, kMinColumnWidth);
 	_line_lengths.assign(max_cols, 0);
 	_fits.assign(max_cols, true);
-	for (std::size_t i = 0; i < max_cols; ++i)
-		_line_lengths[i] = (i + 1) * kMinColumnWidth;
+	for (std::size_t i = 0; i < max_cols; ++i) {
+		_line_lengths[i] = i * kMinColumnWidth + 1;
+		_column_widths[i * (i + 1) / 2 + i] = 1;
+	}
 
 	for (std::size_t index = 0; index < entries; ++index) {
 		const std::size_t width = entry_width(_files[index], /*padded_frills=*/true);
@@ -3508,16 +3598,14 @@ std::size_t lister::calculate_columns(bool by_columns) {
 				by_columns ? index / ((entries + i) / columns) : index % columns;
 			// Every column but the last carries a two-space gutter.
 			const std::size_t needed = width + (slot == i ? 0 : 2);
-			std::size_t& held = _column_widths[i * max_cols + slot];
+			std::size_t& held = _column_widths[i * (i + 1) / 2 + slot];
 			if (held < needed) {
 				_line_lengths[i] += needed - held;
 				held = needed;
-				// STRICTLY LESS, which is 9.11's `line_len < line_length` and not
-				// the `<=` #180 wrote: the running length already counts the last
-				// column's unused gutter, so the comparison that goes with it is the
-				// strict one. The pair moves the switch-over width by two and is the
-				// difference between reproducing `/bin/ls -w N` and nearly doing so.
-				_fits[i] = _line_lengths[i] < _line_width;
+				// AT MOST THE WIDTH, 9.12's `line_len <= line_length`: the running
+				// length no longer counts a gutter the last column never writes,
+				// so a line that fills the terminal exactly is a line that fits.
+				_fits[i] = _line_lengths[i] <= _line_width;
 			}
 		}
 	}
@@ -3531,7 +3619,7 @@ std::size_t lister::calculate_columns(bool by_columns) {
 void lister::print_many_per_line() {
 	const std::size_t entries = _files.size();
 	const std::size_t cols = calculate_columns(/*by_columns=*/true);
-	const std::size_t base = (cols - 1) * _max_cols;
+	const std::size_t base = cols * (cols - 1) / 2;
 	const std::size_t rows = entries / cols + (entries % cols != 0);
 
 	for (std::size_t row = 0; row < rows; ++row) {
@@ -3563,7 +3651,7 @@ void lister::print_many_per_line() {
 void lister::print_horizontal() {
 	const std::size_t entries = _files.size();
 	const std::size_t cols = calculate_columns(/*by_columns=*/false);
-	const std::size_t base = (cols - 1) * _max_cols;
+	const std::size_t base = cols * (cols - 1) / 2;
 
 	std::size_t pos = 0;
 	for (std::size_t index = 0; index < entries; ++index) {
@@ -3592,16 +3680,15 @@ void lister::print_horizontal() {
 // callers share a printer instead of the comma one being special.
 //
 // THE WRAP IS DECIDED BEFORE THE SEPARATOR IS WRITTEN, so a line never ends in a
-// bare comma-space - and the entry is measured WITH the comma that would follow
-// it, which is where the third column in `pos + width + 2 <` comes from.
+// bare comma-space - and an entry is measured WITH the comma that would follow
+// it, which is the third column in `2 + trailing`.
 //
-// THAT IS 9.11's ARITHMETIC AND NOT master's, MEASURED. coreutils' git master
-// spends the comma's column only on an entry that is not the last
-// (`sep == ',' && filesno < cwd_n_used - 1`), which changes exactly one case -
-// the final name on a line, at a width where it just fits. The `ls` this machine
-// ships is 9.11 and answers `ls -m -w 10 a b c d` as `a, b, c,` then `d`; the
-// refined rule would keep the `d`. #180 shipped 9.11's and it stays, because the
-// reference a person here can run is the one on their PATH.
+// ONLY AN ENTRY THAT IS NOT THE LAST pays for that comma, and the test is AT
+// MOST the width: coreutils 9.12's `next_pos <= line_length` (#266). 9.11 charged
+// every entry the comma and compared strictly, which differed in exactly one
+// case - the final name, at a width where it just fits: `ls -m -w 10 a b c d`
+// is one line now, where 9.11 wrapped the `d`. A space separator (`-w 0 -C`)
+// never wraps, so the comma's column is the only one the rule can spend.
 void lister::print_with_separator(char separator) {
 	const std::size_t entries = _files.size();
 	const bool padded = _shape != layout::comma;
@@ -3612,7 +3699,9 @@ void lister::print_with_separator(char separator) {
 		// is coreutils' own short-circuit and not an optimisation for its own sake.
 		const std::size_t width = _line_width != 0 ? entry_width(f, padded) : 0;
 		if (index != 0) {
-			if (_line_width == 0 || pos + width + 2 < _line_width) {
+			const std::size_t trailing =
+				separator == ',' && index + 1 < entries ? std::size_t{1} : std::size_t{0};
+			if (_line_width == 0 || pos + width + 2 + trailing <= _line_width) {
 				pos += 2;
 				std::fputc(separator, stdout);
 				std::fputc(' ', stdout);
@@ -4143,6 +4232,13 @@ int lister::run(char** operands) {
 	if (_bad_time_style)
 		return runtime::report_option_error(
 			"ls", args::error{args::error_kind::invalid_argument, '\0', "time-style"});
+
+	// A `-w` THAT IS NOT A WIDTH, on the same route. It is decoded here rather
+	// than by args because coreutils' reader is not args' one: C's bases, leading
+	// blanks, and a width too large to hold meaning no limit rather than refusal.
+	if (_bad_width)
+		return runtime::report_option_error(
+			"ls", args::error{args::error_kind::invalid_argument, 'w', nullptr});
 
 	std::size_t count = 0;
 	for (char** a = operands; *a != nullptr; ++a)
