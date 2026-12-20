@@ -50,8 +50,10 @@ constexpr char32_t ctrl_underscore = 0x1F;   // undo
 class recording_host : public lesh::lua::binding_host {
 public:
 	bool kitty = false;
+	bool answered = true;
 	int suspended = 0;
 	[[nodiscard]] bool kitty_keyboard() const noexcept override { return kitty; }
+	[[nodiscard]] bool keyboard_answered() const noexcept override { return answered; }
 	void binding_suspended() noexcept override { ++suspended; }
 };
 
@@ -216,6 +218,54 @@ TEST_F(LuaKeymap, CtrlShiftLetterWarnsWithoutTheKittyProtocol) {
 	EXPECT_EQ(stderr_of("local K = lesh.keys\n"
 	                    "lesh.keymap.set('emacs', K(K.ctrl, K.G), 'kill_line')"),
 	          "");
+}
+
+// #281, BIND THEN ANSWER: before the terminal has answered, the warning waits,
+// and is printed once on a legacy answer.
+TEST_F(LuaKeymap, CtrlShiftLetterBoundBeforeTheAnswerWarnsOnceWhenItIsLegacy) {
+	lua.attach_editor(&context_of(s).actions(), &host);
+	host.answered = false;
+	const char* const bind = "local K = lesh.keys\n"
+	                         "lesh.keymap.set('emacs', K(K.ctrl, K.shift, K.x), 'kill_line')";
+	EXPECT_EQ(stderr_of(bind), "");
+	EXPECT_EQ(stderr_of(bind), "");   // the same binding again: held once
+	lesh::lua::key_bindings& bindings = *lua.bindings();
+	EXPECT_EQ(bindings.deferred_keyboard_warnings(), 1u);
+
+	::testing::internal::CaptureStderr();
+	EXPECT_EQ(bindings.keyboard_answered(false), 1u);
+	const std::string warned = ::testing::internal::GetCapturedStderr();
+	EXPECT_NE(warned.find("t:2: "), std::string::npos) << warned;
+	EXPECT_NE(warned.find("ctrl+shift+x needs the kitty keyboard protocol"), std::string::npos)
+		<< warned;
+	::testing::internal::CaptureStderr();
+	EXPECT_EQ(bindings.keyboard_answered(false), 0u);   // once
+	EXPECT_EQ(::testing::internal::GetCapturedStderr(), "");
+}
+
+TEST_F(LuaKeymap, CtrlShiftLetterBoundBeforeAKittyAnswerNeverWarns) {
+	lua.attach_editor(&context_of(s).actions(), &host);
+	host.answered = false;
+	EXPECT_EQ(stderr_of("local K = lesh.keys\n"
+	                    "lesh.keymap.set('emacs', K(K.ctrl, K.shift, K.x), 'kill_line')"),
+	          "");
+	::testing::internal::CaptureStderr();
+	EXPECT_EQ(lua.bindings()->keyboard_answered(true), 0u);
+	EXPECT_EQ(::testing::internal::GetCapturedStderr(), "");
+	EXPECT_EQ(lua.bindings()->deferred_keyboard_warnings(), 0u);
+}
+
+// #281, ANSWER THEN BIND: the answer is in, so the binding decides at once.
+TEST_F(LuaKeymap, CtrlShiftLetterBoundAfterTheAnswerDecidesAtOnce) {
+	lua.attach_editor(&context_of(s).actions(), &host);
+	const char* const bind = "local K = lesh.keys\n"
+	                         "lesh.keymap.set('emacs', K(K.ctrl, K.shift, K.x), 'kill_line')";
+	host.answered = true;
+	host.kitty = false;
+	EXPECT_NE(stderr_of(bind).find("needs the kitty keyboard protocol"), std::string::npos);
+	host.kitty = true;
+	EXPECT_EQ(stderr_of(bind), "");
+	EXPECT_EQ(lua.bindings()->deferred_keyboard_warnings(), 0u);
 }
 
 TEST_F(LuaKeymap, AClassBindingSeesItsKeyAndTheExactOnesComeFirst) {

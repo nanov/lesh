@@ -10,6 +10,7 @@
 
 #include "leshper/abi.h"
 #include "lua/reload.h"
+#include "runtime/abi.h"
 #include "runtime/shell_state.h"
 
 extern "C" {
@@ -749,6 +750,25 @@ void key_bindings::report(task_origin& action, std::string_view message) {
 	action.reported_error = true;
 	std::fprintf(stderr, "lesh: %.*s\n", static_cast<int>(message.size()), message.data());
 	std::fflush(stderr);
+}
+
+void key_bindings::defer_keyboard_warning(std::string_view text) {
+	// Once per text: a reload before the answer binds the same keys again.
+	for (const tl::small_string& held : _keyboard_warnings)
+		if (held == text)
+			return;
+	_keyboard_warnings.emplace_back(text);
+}
+
+std::size_t key_bindings::keyboard_answered(bool kitty) {
+	std::size_t printed = 0;
+	if (!kitty)
+		for (const tl::small_string& held : _keyboard_warnings) {
+			(void)lesh_report(::lesh::runtime::abi_handle(_shell), held.data(), held.size());
+			++printed;
+		}
+	_keyboard_warnings.clear();
+	return printed;
 }
 
 void key_bindings::time_slice(task_origin& action, std::chrono::steady_clock::duration took) {

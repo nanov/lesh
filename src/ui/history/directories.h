@@ -212,6 +212,8 @@ public:
 	[[nodiscard]] std::size_t frames_since_compaction() const noexcept { return _frames; }
 	// Times the table's index had to grow - zero across a warm visit.
 	[[nodiscard]] std::size_t index_growths() const noexcept { return _index_growths; }
+	// Bytes of frames a commit gave up on and has not written yet (#265).
+	[[nodiscard]] std::size_t pending_bytes() const noexcept { return _pending.size(); }
 	[[nodiscard]] int watch_fd() const noexcept { return _watch.fd(); }
 
 private:
@@ -275,6 +277,9 @@ private:
 	// Reused buffers: the steady path allocates nothing.
 	tl::vector<std::byte> _payload;
 	tl::vector<std::byte> _framed;
+	// Framed bytes a commit could not write because siblings compacted on every
+	// try (#265): written ahead of the next commit's, or by the next refresh.
+	tl::vector<std::byte> _pending;
 	tl::vector<std::byte> _read;
 	tl::vector<tl::small_string> _words;
 	tl::vector<candidate> _candidates;

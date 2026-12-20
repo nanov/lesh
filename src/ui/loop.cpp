@@ -1293,10 +1293,20 @@ void event_loop::drain_tty(leshper::input_instant now, turn_result& result) {
 }
 
 void event_loop::note_terminal_reports(unsigned reports) noexcept {
+	const bool was_unknown = _terminal.keyboard() == terminal::keyboard_protocol::unknown;
 	if ((reports & leshper::terminal_report::keyboard_flags) != 0)
 		_terminal.keyboard_flags_reported();
 	if ((reports & leshper::terminal_report::primary_attributes) != 0)
 		_terminal.primary_attributes_reported();
+	// THE ANSWER IS IN (#281): a Ctrl+Shift+letter binding init.lua made before
+	// it held its warning, and it is printed now if the answer is legacy - with
+	// the prompt up, so the frame is drawn again below it.
+	if (was_unknown && _terminal.keyboard() != terminal::keyboard_protocol::unknown)
+		if (lua::key_bindings* const bindings = lua_bindings(); bindings != nullptr)
+			if (bindings->keyboard_answered(_terminal.keyboard()
+			                                == terminal::keyboard_protocol::kitty)
+			    != 0)
+				repaint_all();
 }
 
 void event_loop::interrupt_from_keys(tl::vector<leshper::event>& events,

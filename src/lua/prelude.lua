@@ -547,16 +547,24 @@ local function resolve_action(a, label, file, line)
 end
 
 -- Ctrl+Shift+letter needs the kitty keyboard protocol: without it the
--- terminal sends Ctrl+letter for both.
+-- terminal sends Ctrl+letter for both. Before the terminal has answered the
+-- query - init.lua runs before the first prompt asks - the warning waits for the
+-- answer and is printed then only if it is legacy (#281).
 local function warn_chords(codes, from, n, label, file, line)
 	for i = from, from + n - 1 do
 		local c = codes[i]
 		local base = band(c, 0x1FFFFF)
 		if band(c, CTRL) ~= 0 and band(c, SHIFT) ~= 0 and base >= LOW_A and base <= LOW_Z then
-			if api.keyboard_protocol() ~= "kitty" then
-				warn(file, line, tostring(label) .. ": ctrl+shift+" .. string.char(base)
+			local protocol = api.keyboard_protocol()
+			if protocol ~= "kitty" then
+				local message = tostring(label) .. ": ctrl+shift+" .. string.char(base)
 					.. " needs the kitty keyboard protocol, which this terminal did not report;"
-					.. " it will arrive as ctrl+" .. string.char(base))
+					.. " it will arrive as ctrl+" .. string.char(base)
+				if protocol == "unknown" then
+					api.keyboard_defer(file and (file .. ":" .. line .. ": " .. message) or message)
+				else
+					warn(file, line, message)
+				end
 			end
 			return
 		end

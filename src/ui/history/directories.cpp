@@ -487,6 +487,10 @@ void directory_store::commit() {
 		_framed.clear();
 		return;
 	}
+	// WHAT AN EARLIER COMMIT COULD NOT WRITE GOES FIRST (#265), so the log keeps
+	// this session's frames in the order they were made.
+	_pending.append(_framed.data(), _framed.size());
+	_framed.clear();
 	// A FEW TRIES AND NOT 1024: a retry means a sibling compacted between our
 	// open and our lock, which a sibling does once per thousands of visits.
 	for (int attempt = 0; attempt < 4 && _fd >= 0; ++attempt) {
@@ -499,11 +503,11 @@ void directory_store::commit() {
 			reopen();
 			continue;
 		}
-		const bool written = write_all(held, _framed);
+		const bool written = write_all(held, _pending);
 		// Ours, and any sibling's that landed before it, in file order.
 		read_tail();
 		if (!written)
-			(void)for_each_frame(std::span<const std::byte>{_framed},
+			(void)for_each_frame(std::span<const std::byte>{_pending},
 			                     [this](std::uint8_t, std::span<const std::byte> payload) {
 				                     (void)fold(payload);
 				                     return frame_verdict::taken;
@@ -516,17 +520,24 @@ void directory_store::commit() {
 			unlock(held);
 		if (held != _fd)
 			::close(held);
-		_framed.clear();
+		_pending.clear();
 		return;
 	}
-	// Could not hold the log still: count it here, as the history counts a
-	// command it could not write.
-	(void)for_each_frame(std::span<const std::byte>{_framed},
+	// COULD NOT HOLD THE LOG STILL: siblings compacted on every try (#265). The
+	// frames stay PENDING and go out ahead of the next commit or refresh. They
+	// are not folded now: the table is a fold of the file, the next reopen clears
+	// it - which is how a visit folded "in memory only" used to vanish - and a
+	// fold now plus the read of the same frames once written would count twice.
+	// A log that could not even be reopened is memory-only from here, and that is
+	// the one case the table takes them directly.
+	if (_fd >= 0)
+		return;
+	(void)for_each_frame(std::span<const std::byte>{_pending},
 	                     [this](std::uint8_t, std::span<const std::byte> payload) {
 		                     (void)fold(payload);
 		                     return frame_verdict::taken;
 	                     });
-	_framed.clear();
+	_pending.clear();
 }
 
 void directory_store::compact_locked() {
@@ -601,6 +612,13 @@ void directory_store::compact_now() {
 void directory_store::refresh() {
 	if (_fd < 0)
 		return;
+	// A visit a commit gave up on (#265) goes out now, and the commit reads the
+	// tail - every sibling's frame with it. The watch is drained as usual below,
+	// which costs a tail read of nothing new.
+	if (!_pending.empty()) {
+		_framed.clear();
+		commit();
+	}
 	// THE WATCH SAYS WHETHER TO LOOK. Nothing fired: no syscall beyond the drain.
 	if (_watch.is_open() && _watch.drain() == 0)
 		return;

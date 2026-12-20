@@ -1088,6 +1088,13 @@ private:
 		[[nodiscard]] bool kitty_keyboard() const noexcept override {
 			return _loop->_terminal.keyboard() == terminal::keyboard_protocol::kitty;
 		}
+		// #281: unanswered only while a query is still to come back - a loop that
+		// manages a real terminal and has not heard from it. One that manages
+		// none will never ask, and its answer is legacy now.
+		[[nodiscard]] bool keyboard_answered() const noexcept override {
+			return _loop->_terminal.keyboard() != terminal::keyboard_protocol::unknown
+			       || !_loop->_options.manage_terminal || !_loop->_terminal.is_terminal();
+		}
 		void binding_suspended() noexcept override { _loop->_lua_requested = true; }
 
 	private:

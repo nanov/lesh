@@ -87,6 +87,10 @@ public:
 	LESH_TL_CLASS_HEAP
 	// Whether the terminal reported the kitty keyboard protocol.
 	[[nodiscard]] virtual bool kitty_keyboard() const noexcept = 0;
+	// Whether the terminal has answered the protocol query at all (#281). Until
+	// it has, `kitty_keyboard()`'s false means "not yet", not "no". A host with
+	// no terminal to ask has its answer already.
+	[[nodiscard]] virtual bool keyboard_answered() const noexcept { return true; }
 	// A binding suspended: a request is waiting in `take_request`. Called from
 	// inside the action, so the host only notes it.
 	virtual void binding_suspended() noexcept = 0;
@@ -243,6 +247,18 @@ public:
 	// Tasks waiting in `lesh.sleep` or `job:wait`.
 	[[nodiscard]] std::size_t dormant() const noexcept { return _dormant; }
 
+	// --- the keyboard protocol's answer (#281) ---------------------------------
+
+	// A Ctrl+Shift+letter binding made before the terminal answered: the
+	// warning `text` is held, once per distinct text, until the answer.
+	void defer_keyboard_warning(std::string_view text);
+	// The terminal answered. Legacy prints every held warning; kitty drops them.
+	// Answers how many were printed.
+	std::size_t keyboard_answered(bool kitty);
+	[[nodiscard]] std::size_t deferred_keyboard_warnings() const noexcept {
+		return _keyboard_warnings.size();
+	}
+
 	// How many times a warning was printed, for tests.
 	[[nodiscard]] std::size_t warnings() const noexcept { return _warnings; }
 	// The Lua action records kept (#315), for tests.
@@ -281,6 +297,7 @@ private:
 	tl::vector<tl::unique<slot>> _slots;
 	// `lesh.async`'s origins, one per call site, found by file and line.
 	tl::vector<tl::unique<task_origin>> _async_origins;
+	tl::vector<tl::small_string> _keyboard_warnings;
 	jobs* _jobs = nullptr;
 	reactors* _reactors = nullptr;
 	std::uint64_t _next_serial = 0;
