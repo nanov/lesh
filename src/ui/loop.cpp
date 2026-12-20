@@ -2148,6 +2148,8 @@ void event_loop::render() {
 	}
 
 	leshper::layout_input in = input_for(_state, _options.prompt, _options.continuation);
+	if (!_right_prompt_retired)
+		in.right_prompt = _options.right_prompt;
 	in.width = _options.width;
 	in.prompt_pen = _options.prompt_pen;
 	in.text_pen = _options.text_pen;
@@ -2526,6 +2528,17 @@ void event_loop::retire_overlay() {
 	render();
 }
 
+void event_loop::retire_right_prompt() {
+	// TRANSIENT_RPROMPT (#370): the accepted line's frame without the right
+	// prompt. Off - zsh's default - the right prompt stays in the scrollback.
+	if (!_options.transient_right_prompt || _options.right_prompt.empty() || !_have_previous
+	    || _fds.output < 0)
+		return;
+	_right_prompt_retired = true;
+	render();
+	_right_prompt_retired = false;
+}
+
 std::optional<std::int32_t> event_loop::accept_current_line() {
 	_accepted.assign(_state.buffer.text());
 
@@ -2537,6 +2550,7 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	if (!_have_previous && _fds.output >= 0)
 		render();
 	retire_overlay();
+	retire_right_prompt();
 
 	// The cursor is left wherever the layout put it; the command's output has to
 	// start on a fresh row below the edit line (F-39 scrolls output above the

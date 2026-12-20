@@ -163,6 +163,13 @@ struct layout_input {
 	// caller that has not decided one yet should pass.
 	std::string_view continuation;
 
+	// The right prompt (#370, zsh's RPROMPT): bytes like the prompt's, drawn so
+	// they end one column short of the right edge on the row the buffer starts
+	// on - and only while everything on that row leaves a blank column before
+	// them, so typing into its space hides it rather than overwriting it. A
+	// U+000A in it means it is not drawn. Empty - the default - is none.
+	std::string_view right_prompt;
+
 	// What is being edited, and where the cursor is in it (A-1, F-2).
 	std::string_view buffer;
 	position cursor;

@@ -1635,3 +1635,72 @@ TEST(LeshperLayoutBytes, ASoftWrappedFrameBlitsTheBytesItAlwaysDid) {
 	          "x\xE6\x97\xA5"
 	          "and ascii to the edge of 20 columns\x1B[K\r\x1B[2A\x1B[11C|");
 }
+
+// ---------------------------------------------------------------------------
+// The right prompt (#370, zsh's RPROMPT).
+// ---------------------------------------------------------------------------
+
+TEST(LeshperLayout, TheRightPromptEndsOneColumnShortOfTheEdge) {
+	cluster_pool pool;
+	layout_input in = sized(12, 2);
+	in.prompt = "$ ";
+	in.buffer = "ls";
+	in.cursor = at(2);
+	in.right_prompt = "[0]";
+
+	const layout made = lay_out(pool, in);
+	EXPECT_EQ(glyphs_of(pool, made.screen, 0), "$ ls    [0] ");
+	// The cursor is the buffer's: drawing the right prompt does not move it.
+	EXPECT_EQ(made.cursor_column, 4);
+	EXPECT_TRUE(made.screen.cursor() == (cursor_placement{0, 4, true}));
+}
+
+TEST(LeshperLayout, AnInputThatReachesTheRightPromptHidesIt) {
+	cluster_pool pool;
+	layout_input in = sized(12, 2);
+	in.prompt = "$ ";
+	in.right_prompt = "[0]";
+	// The prompt takes columns 8-10 and needs column 7 blank: a buffer through
+	// column 7 hides it, one through column 6 does not.
+	in.buffer = "abcdef";
+	in.cursor = at(6);
+	EXPECT_EQ(glyphs_of(pool, lay_out(pool, in).screen, 0), padded("$ abcdef", 12));
+	in.buffer = "abcde";
+	in.cursor = at(5);
+	EXPECT_EQ(glyphs_of(pool, lay_out(pool, in).screen, 0), "$ abcde [0] ");
+}
+
+TEST(LeshperLayout, TheRightPromptGoesOnTheRowTheBufferStartsOn) {
+	cluster_pool pool;
+	layout_input in = sized(10, 4);
+	in.prompt = "top\n> ";
+	in.buffer = "x";
+	in.cursor = at(1);
+	in.right_prompt = "R";
+
+	const layout made = lay_out(pool, in);
+	EXPECT_EQ(glyphs_of(pool, made.screen, 0), padded("top", 10));
+	EXPECT_EQ(glyphs_of(pool, made.screen, 1), "> x     R ");
+}
+
+TEST(LeshperLayout, TheRightPromptsEscapesSetItsPenAndHaveNoWidth) {
+	cluster_pool pool;
+	layout_input in = sized(10, 2);
+	in.prompt = "$ ";
+	const std::string right = std::string(RED).append("ab").append(RESET);
+	in.right_prompt = right;
+
+	const layout made = lay_out(pool, in);
+	EXPECT_EQ(glyphs_of(pool, made.screen, 0), "$      ab ");
+	EXPECT_TRUE(made.screen.at(0, 7).pen.fg == color::of_index(1));
+	EXPECT_TRUE(made.screen.at(0, 7).pen.attrs == attribute::bold);
+	EXPECT_TRUE(made.screen.at(0, 2).pen == in.prompt_pen);
+}
+
+TEST(LeshperLayout, AMultiLineRightPromptIsNotDrawn) {
+	cluster_pool pool;
+	layout_input in = sized(10, 2);
+	in.prompt = "$ ";
+	in.right_prompt = "a\nb";
+	EXPECT_EQ(glyphs_of(pool, lay_out(pool, in).screen, 0), padded("$ ", 10));
+}
