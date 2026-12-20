@@ -28,6 +28,8 @@
 #include "leshtl/string.h"
 #include "leshtl/vector.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <string_view>
 #include <sys/types.h>
 
@@ -66,11 +68,67 @@ struct fresh_invocation {
 	tl::vector<char*> argv;
 };
 
-// `file` is about to be exec'd with `args` and `envp`. True, with `out`
+enum class script_kind : unsigned char {
+	other,    // not a lesh script: exec it
+	lesh,     // `out` is filled
+	missing,  // open said ENOENT, ENOTDIR, ELOOP or ENAMETOOLONG - errno is
+	          // what execve would have said, so the search need not ask it
+};
+
+// `file` is about to be exec'd with `args` and `envp`. `lesh`, with `out`
 // filled, when the kernel would start THIS lesh for it through a shebang - by
 // path, or through `/usr/bin/env lesh` and the PATH in `envp`.
-[[nodiscard]] bool lesh_shebang(const char* file, char* const* args, char* const* envp,
-                                const image_identity& self, fresh_invocation& out);
+//
+// Three calls for a binary (open, read, close), which is why `script_verdicts`
+// remembers the answer and the common command never asks twice.
+[[nodiscard]] script_kind lesh_shebang(const char* file, char* const* args, char* const* envp,
+                                       const image_identity& self, fresh_invocation& out);
+
+// WHICH PATHNAMES ARE NOT LESH SCRIPTS, remembered so an external command pays
+// for the question once per shell rather than once per run (#330). Only the
+// NEGATIVE answer is kept, and it is kept without a stat to validate it: if
+// the file changes into a lesh script, the stale answer sends it to execve -
+// the path every script took before #330 - so a wrong entry costs speed and
+// never correctness. A positive answer is never kept; a lesh script is peeked
+// every time, which is three calls beside a run that saves an exec.
+//
+// Direct-mapped, 64 slots, keyed by the pathname's hash and checked against
+// the pathname itself. The shell fills it before it forks (`plan_exec`, and
+// the spawn lane's own search), so a forked child reads its copy and adds no
+// call to the exec.
+class script_verdicts {
+public:
+	[[nodiscard]] bool known_other(std::string_view path) const noexcept {
+		const std::uint64_t key = hash(path);
+		const slot& s = _slots[key % kSlots];
+		return s.used && s.key == key && s.path.view() == path;
+	}
+	void note_other(std::string_view path) {
+		const std::uint64_t key = hash(path);
+		slot& s = _slots[key % kSlots];
+		s.key = key;
+		s.path.assign(path);
+		s.used = true;
+	}
+
+private:
+	static constexpr std::size_t kSlots = 64;
+	struct slot {
+		std::uint64_t key = 0;
+		tl::string path;
+		bool used = false;
+	};
+	// FNV-1a: a pathname is short, and this runs once per command.
+	[[nodiscard]] static std::uint64_t hash(std::string_view path) noexcept {
+		std::uint64_t h = 14695981039346656037ull;
+		for (const char c : path) {
+			h ^= static_cast<unsigned char>(c);
+			h *= 1099511628211ull;
+		}
+		return h;
+	}
+	slot _slots[kSlots];
+};
 
 // `file` was refused with ENOEXEC: what re-executing `self` on it would have
 // started. False when `self` is no longer the image this process runs.

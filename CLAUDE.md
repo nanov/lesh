@@ -229,6 +229,12 @@ interpreter that is not this image (a rebuilt binary), an invocation main would
 refuse or that would be interactive, more than a sixteenth of the stack limit
 inherited from the ancestors (a script calling itself), and the `exec` builtin.
 One difference stays: `ps` shows the parent's command line, not the script's.
+Finding a lesh shebang costs an open, a read and a close, paid once per
+pathname: `script_verdicts` remembers every file that is not a lesh script,
+filled in the shell before it forks, so a repeated command execs exactly as
+it did before #330 (same calls, parent instructions within noise of base).
+A remembered answer is never re-checked - a file rewritten into a lesh script
+keeps being exec'd for the rest of the session, which is slower, never wrong.
 Read once at startup. `ScriptInPlaceEquivalence` and
 `UiPty.AScriptRunInPlaceSeesWhatAReExecedOneDid` run each case both ways. The
 conformance runner starts the testee as `sh`, and every script without a

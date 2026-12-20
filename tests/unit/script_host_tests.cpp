@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <fstream>
@@ -59,7 +60,7 @@ TEST_F(ScriptHostClassify, ALeshShebangByPathKeepsItsArguments) {
 	const std::string script = scratch.file("s");
 	write_executable(script, std::string{"#!"} + LESH_BINARY + " -e  --emulate\tsh\necho\n");
 	fresh_invocation inv;
-	ASSERT_TRUE(lesh_shebang(script.c_str(), args, nullptr, self, inv));
+	ASSERT_EQ(lesh_shebang(script.c_str(), args, nullptr, self, inv), script_kind::lesh);
 #if defined(__APPLE__)
 	EXPECT_EQ(words_of(inv), (std::vector<std::string>{LESH_BINARY, "-e", "--emulate", "sh",
 	                                                   script, "one"}));
@@ -78,7 +79,7 @@ TEST_F(ScriptHostClassify, EnvFindsLeshOnTheEnvironmentsPath) {
 	std::string path = path_entry();
 	char* envp[] = {path.data(), nullptr};
 	fresh_invocation inv;
-	ASSERT_TRUE(lesh_shebang(script.c_str(), args, envp, self, inv));
+	ASSERT_EQ(lesh_shebang(script.c_str(), args, envp, self, inv), script_kind::lesh);
 	// execvp gives the program the name it was asked for.
 	EXPECT_EQ(words_of(inv), (std::vector<std::string>{"lesh", script, "one"}));
 #if defined(__APPLE__)
@@ -88,7 +89,7 @@ TEST_F(ScriptHostClassify, EnvFindsLeshOnTheEnvironmentsPath) {
 	// No PATH, and env's own default is not reproduced here: exec'd.
 	char* bare[] = {nullptr};
 	fresh_invocation none;
-	EXPECT_FALSE(lesh_shebang(script.c_str(), args, bare, self, none));
+	EXPECT_EQ(lesh_shebang(script.c_str(), args, bare, self, none), script_kind::other);
 }
 
 TEST_F(ScriptHostClassify, WhatIsNotThisLeshIsExeced) {
@@ -98,7 +99,7 @@ TEST_F(ScriptHostClassify, WhatIsNotThisLeshIsExeced) {
 		::unlink(script.c_str());
 		write_executable(script, body, mode);
 		fresh_invocation inv;
-		return !lesh_shebang(script.c_str(), args, envp, self, inv);
+		return lesh_shebang(script.c_str(), args, envp, self, inv) != script_kind::lesh;
 	};
 	EXPECT_TRUE(refuses("#!/bin/sh\necho\n"));
 	EXPECT_TRUE(refuses("echo no shebang\n"));
@@ -112,6 +113,31 @@ TEST_F(ScriptHostClassify, WhatIsNotThisLeshIsExeced) {
 	// env with an option or an assignment before the name.
 	EXPECT_TRUE(refuses("#!/usr/bin/env -i lesh\necho\n"));
 	EXPECT_TRUE(refuses("#!/usr/bin/env X=1 lesh\necho\n"));
+}
+
+TEST_F(ScriptHostClassify, AMissingFileAnswersWhatExecveWould) {
+	fresh_invocation inv;
+	errno = 0;
+	EXPECT_EQ(lesh_shebang(scratch.file("none").c_str(), args, nullptr, self, inv),
+	          script_kind::missing);
+	EXPECT_EQ(errno, ENOENT);
+	// A binary is `other` after one read.
+	EXPECT_EQ(lesh_shebang("/bin/sh", args, nullptr, self, inv), script_kind::other);
+}
+
+TEST(ScriptVerdicts, RemembersOnlyWhatItWasTold) {
+	script_verdicts table;
+	EXPECT_FALSE(table.known_other("/usr/bin/true"));
+	table.note_other("/usr/bin/true");
+	EXPECT_TRUE(table.known_other("/usr/bin/true"));
+	EXPECT_FALSE(table.known_other("/usr/bin/tru"));
+	// A colliding pathname replaces the slot, never answers for it.
+	for (int i = 0; i < 1000; ++i)
+		table.note_other("/p/" + std::to_string(i));
+	for (int i = 0; i < 1000; ++i)
+		if (table.known_other("/p/" + std::to_string(i)))
+			continue;  // still there, or evicted: both fine
+	EXPECT_FALSE(table.known_other("/p/1000"));
 }
 
 TEST_F(ScriptHostClassify, NoShebangIsWhatTheReExecWouldStart) {
@@ -277,6 +303,19 @@ TEST_F(ScriptInPlaceEquivalence, StartedAsSh) {
 
 TEST_F(ScriptInPlaceEquivalence, FromAScript) {
 	expect_fresh(run("lesh", "", true).out);
+}
+
+// A remembered "not a lesh script" that has gone stale - the file rewritten
+// into one - is exec'd, as every script was before #330: slower, never wrong.
+TEST_F(ScriptInPlaceEquivalence, AStaleVerdictIsExeced) {
+	write_executable(scratch.file("p_flip"), "#!/bin/sh\necho sh-version\n");
+	write_executable(scratch.file("driver"),
+	                 "./p_flip; printf '#!/usr/bin/env lesh\\necho lesh-version; "
+	                 "ps -o args= -p $$\\n' >p_flip; ./p_flip\n");
+	// In place only: the driver rewrites the file, so there is no second run.
+	const report r = run_in("lesh", "", true, false);
+	EXPECT_NE(r.out.find("sh-version\nlesh-version\n"), std::string::npos) << r.out;
+	EXPECT_NE(r.out.find("p_flip"), std::string::npos) << "the stale verdict ran in place";
 }
 
 // The whole point, asserted rather than assumed: the script's process shows

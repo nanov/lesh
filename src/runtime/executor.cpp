@@ -307,6 +307,25 @@ int search_and_run(Attempt& attempt, char** argv, std::string_view path_value,
 	return errno;
 }
 
+// The question both lanes ask of a file before running it (#330), answered
+// from `not_lesh_scripts` when the shell already knows. `learn` where the
+// answer outlives the call - in the shell itself; a forked child's copy of the
+// table dies with it, which is why `plan_exec` asks in the shell first. A
+// missing file is remembered with the rest: next time execve says so itself,
+// one call either way.
+script_kind classify_script(const shell_state& state, const char* file, char* const* args,
+                            char* const* envp, fresh_invocation& inv, bool learn) {
+	if (state.not_lesh_scripts().known_other(file))
+		return script_kind::other;
+	const script_kind kind = lesh_shebang(file, args, envp, state.own_identity(), inv);
+	if (kind != script_kind::lesh && learn) {
+		const int saved = errno;
+		state.not_lesh_scripts().note_other(file);
+		errno = saved;
+	}
+	return kind;
+}
+
 // The fork lane's attempt: execve, which never comes back from a success.
 //
 // `in_place` is the shell whose `fresh_shell` may run a lesh script in this
@@ -330,8 +349,15 @@ struct exec_attempt {
 	bool operator()(const char* file, char** args) const {
 		if (in_place != nullptr) {
 			fresh_invocation inv;
-			if (lesh_shebang(file, args, env, in_place->own_identity(), inv))
-				become(inv);
+			switch (classify_script(*in_place, file, args, env, inv, false)) {
+				case script_kind::lesh:
+					become(inv);
+					break;
+				case script_kind::missing:
+					return false;
+				case script_kind::other:
+					break;
+			}
 		}
 		return start(file, args);
 	}
@@ -398,9 +424,16 @@ struct spawn_attempt {
 	bool operator()(const char* file, char** args) const {
 		if (host != nullptr) {
 			fresh_invocation inv;
-			if (lesh_shebang(file, args, envp, state.own_identity(), inv) &&
-			    host->accepts(inv.argv.data()))
-				return fork_fresh(inv);
+			switch (classify_script(state, file, args, envp, inv, true)) {
+				case script_kind::lesh:
+					if (host->accepts(inv.argv.data()))
+						return fork_fresh(inv);
+					break;
+				case script_kind::missing:
+					return false;
+				case script_kind::other:
+					break;
+			}
 		}
 		return start(file, args);
 	}
@@ -4049,7 +4082,21 @@ tree_walking_executor::plan_exec(const char* name,
 	if (!_state.lookup("PATH", plan.path))
 		plan.path = "/usr/bin:/bin";
 	plan.remembered = _state.commands().find(name, plan.path);
+	learn_script_verdict(std::strchr(name, '/') != nullptr ? name : plan.remembered, plan.envp);
 	return plan;
+}
+
+// WHETHER THE FILE ABOUT TO RUN IS A LESH SCRIPT, asked here in the shell the
+// first time a pathname is run, so the answer is in the table every forked
+// child inherits and the child execs without asking (#330). The spawn lane's
+// search learns for itself; this is what the fork lane has instead.
+void tree_walking_executor::learn_script_verdict(const char* file, char** envp) {
+	if (file == nullptr || _state.fresh_shell_host() == nullptr ||
+	    _state.not_lesh_scripts().known_other(file))
+		return;
+	char* args[] = {const_cast<char*>(file), nullptr};
+	fresh_invocation inv;
+	(void)classify_script(_state, file, args, envp, inv, true);
 }
 
 void tree_walking_executor::become_command(tl::arena_array<char*>& argv, exec_plan plan,

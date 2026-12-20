@@ -161,35 +161,44 @@ image_identity identity_of(std::string_view path) noexcept {
 	return id;
 }
 
-bool lesh_shebang(const char* file, char* const* args, char* const* envp,
-                  const image_identity& self, fresh_invocation& out) {
+script_kind lesh_shebang(const char* file, char* const* args, char* const* envp,
+                         const image_identity& self, fresh_invocation& out) {
 	if (!self.known)
-		return false;
+		return script_kind::other;
 	const int fd = ::open(file, O_RDONLY | O_CLOEXEC);
-	if (fd < 0)
-		return false;
+	if (fd < 0) {
+		// The answers execve would give for the same pathname, so the search
+		// may take them instead of asking twice.
+		if (errno == ENOENT || errno == ENOTDIR || errno == ELOOP || errno == ENAMETOOLONG)
+			return script_kind::missing;
+		return script_kind::other;
+	}
+	// Three calls for a binary - open, one read, close - and the rest only for
+	// a file that starts `#!`. One read of 256 bytes costs what one of 2 does.
 	char line[kShebangBytes];
 	ssize_t got;
 	do
 		got = ::read(fd, line, sizeof line);
 	while (got < 0 && errno == EINTR);
+	if (got < 3 || line[0] != '#' || line[1] != '!') {
+		::close(fd);
+		return script_kind::other;
+	}
 	struct stat script{};
 	const bool regular = ::fstat(fd, &script) == 0 && S_ISREG(script.st_mode);
 	::close(fd);
-	if (got < 3 || line[0] != '#' || line[1] != '!' || !regular)
-		return false;
 	// The script itself must be one execve would accept: executable.
-	if (::access(file, X_OK) != 0)
-		return false;
+	if (!regular || ::access(file, X_OK) != 0)
+		return script_kind::other;
 	const auto* newline = static_cast<const char*>(std::memchr(line, '\n', static_cast<size_t>(got)));
 	if (newline == nullptr)
-		return false;
+		return script_kind::other;
 	const std::string_view text{line + 2, static_cast<size_t>(newline - line - 2)};
 	// Only the bytes both kernels read the same way: no NUL, no CR, no control
 	// character but the tab.
 	for (const char c : text)
 		if ((static_cast<unsigned char>(c) < 0x20 && c != '\t') || c == 0x7f)
-			return false;
+			return script_kind::other;
 
 	size_t i = 0;
 	while (i < text.size() && blank(text[i]))
@@ -198,7 +207,7 @@ bool lesh_shebang(const char* file, char* const* args, char* const* envp,
 	while (i < text.size() && !blank(text[i]))
 		++i;
 	if (i == interp_at)
-		return false;
+		return script_kind::other;
 	const tl::string interpreter{text.substr(interp_at, i - interp_at)};
 	word words[kShebangBytes];
 	const size_t count = split_arguments(text.substr(i), 2 + i, words);
@@ -222,20 +231,20 @@ bool lesh_shebang(const char* file, char* const* args, char* const* envp,
 		// `env NAME [args]`, and nothing env would read as its own: no option,
 		// no assignment.
 		if (count == 0)
-			return false;
+			return script_kind::other;
 		const std::string_view name = word_at(0);
 		if (name.starts_with('-') || name.find('=') != std::string_view::npos)
-			return false;
+			return script_kind::other;
 		tl::string target;
 		if (!env_target(name, envp, target) || ::stat(target.c_str(), &st) != 0 ||
 		    !same_image(st, self) || ::access(target.c_str(), X_OK) != 0)
-			return false;
+			return script_kind::other;
 		// execvp hands the program the name it was asked for as argv[0].
 		append_word(out, offsets, name);
 		own_path_for(target.c_str(), out.own_path);
 		first_argument = 1;
 	} else {
-		return false;
+		return script_kind::other;
 	}
 	for (size_t k = first_argument; k < count; ++k)
 		append_word(out, offsets, word_at(k));
@@ -246,7 +255,7 @@ bool lesh_shebang(const char* file, char* const* args, char* const* envp,
 	for (size_t k = 1; args[k] != nullptr; ++k)
 		out.argv.push_back(args[k]);
 	out.argv.push_back(nullptr);
-	return true;
+	return script_kind::lesh;
 }
 
 bool no_shebang(std::string_view self, const image_identity& identity, const char* file,

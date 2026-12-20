@@ -734,6 +734,8 @@ public:
 	[[nodiscard]] const fresh_shell* fresh_shell_host() const noexcept {
 		return _scripts_in_place ? _fresh_shell : nullptr;
 	}
+	// The pathnames known not to be lesh scripts; see script_verdicts.
+	[[nodiscard]] script_verdicts& not_lesh_scripts() const noexcept { return _not_lesh_scripts; }
 
 	// --- getopts ---------------------------------------------------------------
 	//
@@ -1740,6 +1742,7 @@ private:
 	image_identity _own_identity;
 	const fresh_shell* _fresh_shell = nullptr;
 	bool _scripts_in_place = true;
+	mutable script_verdicts _not_lesh_scripts;
 	signal_state _signals;
 	int _last_status = 0;
 	std::optional<int> _trap_entry_status;
