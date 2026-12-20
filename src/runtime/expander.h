@@ -651,6 +651,24 @@ private:
 	                                                 selection& out) noexcept;
 	bool emit_elements(array_view elements, uint32_t first, uint32_t last, bool as_fields,
 	                   expand_context ctx, tl::arena_array<std::string_view>& out) noexcept;
+	// zsh's per-expansion switches (#351): `${=x}` and `$=x` split as under
+	// shwordsplit, `${~x}` and `$~x` are patterns as under globsubst, and the
+	// doubled `==` and `~~` turn each off. `spec` is the body from the first
+	// switch on - `=~x[1]:-d` - and `braced` says which form it came from. The
+	// rest is expanded as `${...}` or `$...` with the two options, and the
+	// context's pattern reading, set for that one expansion.
+	[[nodiscard, gnu::noinline]] expansion_status expand_switched(
+		std::string_view spec, bool braced, expand_context ctx,
+		tl::arena_array<std::string_view>& out) noexcept;
+	// Where an unbraced `$=x` or `$~x` ends in `text`, its subscript or the
+	// name `$=#x` counts included; `at` is the first switch. Zero when what
+	// follows the switches is not a parameter, and the bytes stay text.
+	[[nodiscard]] size_t switched_unbraced_end(std::string_view text, size_t at,
+	                                           bool double_quoted) const noexcept;
+	// `"${=x}"`: zsh splits inside double quotes too, keeping an empty field at
+	// either end that a separator leaves - `"${=x}"` on ` a ` is three fields.
+	void split_quoted(std::string_view value, expand_context ctx,
+	                  tl::arena_array<std::string_view>& out) noexcept;
 	std::string_view int_to_scratch(int value) noexcept;
 	// A value held still while its operator word is expanded (#271 B-5).
 	std::string_view pin_value(std::string_view value, std::string_view word) noexcept;
