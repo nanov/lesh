@@ -12,6 +12,7 @@
 #include "syntax/parser.h"
 #include "syntax/source_map.h"
 #include "leshtl/argument_stack.h"
+#include "leshtl/insertion_map.h"
 #include "leshtl/name_table.h"
 #include "leshtl/small_string.h"
 #include "leshtl/stable_bytes.h"
@@ -25,6 +26,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 
 namespace lesh::runtime {
 
@@ -279,6 +281,46 @@ public:
 	// `(%)` and `(%%)` (#370), through runtime/prompt_escapes.h.
 	[[nodiscard]] bool expand_prompt(std::string_view text, bool full,
 	                                 lesh::tl::string& out) const override;
+	// lookup_value without listing a hash (#365): its `elements` are left
+	// empty, since listing costs a pass over it the first time after a write.
+	[[nodiscard]] bool peek_value(std::string_view name, parameter_value& out) const;
+
+	// --- associative arrays (#365) ----------------------------------------------
+	//
+	// A HASH IS AN ARRAY WITH KEYS. It takes an Array slot like any Array, and
+	// the slot points at its entries, a tl::insertion_map: so a scalar pays
+	// nothing and an indexed Array pays one pointer test where a hash and it
+	// part ways. Entries iterate in INSERTION ORDER (ADR-0022); zsh's order is
+	// its hash order, which no script can rely on.
+	//
+	// Every reader of a whole Array - `lookup_value`, `variables()` - sees a
+	// hash's VALUES as the elements, with its keys beside them. The listing is
+	// built on the first whole read after a write and kept, so reading one key
+	// never pays for it.
+	//
+	// The writers return false having written nothing, worded through
+	// `report_readonly` as the Array writers are. `set_array` and
+	// `append_array` on a hash take KEY VALUE pairs, zsh's `h=(k v ...)`.
+	// One test of g_hashes_alive while no hash exists, so a script without
+	// one pays no lookup for asking (`f[i]=v` asks before its subscript).
+	[[nodiscard]] bool is_hash(std::string_view name) const {
+		return g_hashes_alive.load(std::memory_order_relaxed) != 0 && find_hash(name);
+	}
+	// `typeset -A name`: `name` becomes an empty hash, whatever it was. A
+	// hash stays as it is. Refused for a readonly or tied name.
+	// `declared` marks a hash this call makes as bash's declared-but-unset
+	// (`declare -A h`), which `declare -p` prints without a value.
+	[[nodiscard]] bool make_hash(std::string_view name, bool declared = false);
+	[[nodiscard]] bool hash_declared_only(std::string_view name) const;
+	// `h[key]=value`, and with `append` `h[key]+=value`.
+	[[nodiscard]] bool set_key(std::string_view name, std::string_view key, std::string_view value,
+	                           bool append = false);
+	// `unset 'h[key]'`. A missing key is no write, and succeeds.
+	[[nodiscard]] bool unset_key(std::string_view name, std::string_view key);
+	[[nodiscard]] bool lookup_key(std::string_view name, std::string_view key,
+	                              std::string_view& out) const override;
+	[[nodiscard]] bool names_hash(std::string_view name) const override { return find_hash(name); }
+	[[nodiscard]] bool lookup_keys(std::string_view name, array_view& out) const override;
 
 	// A NAME'S WHOLE VALUE, put aside and put back - what an assignment that
 	// prefixes a command needs (`f=x cmd` must not destroy an Array `f`).
@@ -286,6 +328,7 @@ public:
 		lesh::tl::small_string name;
 		bool was_set = false;
 		bool was_array = false;
+		bool was_hash = false;  // `bytes` and `ends` hold key, value, key, value...
 		lesh::tl::small_string value;
 		lesh::tl::vector<char> bytes;
 		lesh::tl::vector<uint32_t> ends;
@@ -445,6 +488,12 @@ public:
 		int64_t first = 0;
 		int64_t last = 0;
 		lesh::tl::vector<lesh::tl::string> values;  // the list's fields, or the one value
+		// A hash's (#365): `h[key]=v` on a name that held a hash when the
+		// operand expanded, and `([k]=v ...)`, whose `values` are then key,
+		// value, key, value...
+		bool hash_key = false;
+		bool keyed = false;
+		lesh::tl::string key;
 	};
 	[[nodiscard]] lesh::tl::vector<declaration_operand>& declaration_operands() noexcept {
 		return _declaration_operands;
@@ -541,7 +590,9 @@ public:
 		bool exported = false;
 		bool readonly = false;
 		bool is_array = false;   // `value` is empty and `elements` holds it
+		bool is_hash = false;    // and `keys` holds a hash's keys (#365)
 		array_view elements;
+		array_view keys;
 	};
 	[[nodiscard]] lesh::tl::vector<variable_row> variables() const;
 
@@ -1825,9 +1876,55 @@ private:
 	// the count. Two heap blocks whatever the length; a `tl::vector<char>` rather
 	// than a string, because a moved short string changes address and `_arrays`
 	// relocates as it grows.
+	// A HASH'S entries (#365), and the listing of them `view_of` hands out:
+	// keys and values packed as an Array's elements are, rebuilt on the first
+	// whole read after a write (`fresh` false). The byte totals are kept so a
+	// write that would make a listing past what an end offset holds is refused.
+	struct hash_storage {
+		LESH_TL_CLASS_HEAP
+		hash_storage() noexcept { g_hashes_alive.fetch_add(1, std::memory_order_relaxed); }
+		~hash_storage() { g_hashes_alive.fetch_sub(1, std::memory_order_relaxed); }
+		hash_storage(const hash_storage&) = delete;
+		hash_storage& operator=(const hash_storage&) = delete;
+		lesh::tl::insertion_map map;
+		lesh::tl::vector<char> key_bytes;
+		lesh::tl::vector<uint32_t> key_ends;
+		lesh::tl::vector<char> value_bytes;
+		lesh::tl::vector<uint32_t> value_ends;
+		size_t key_total = 0;
+		size_t value_total = 0;
+		bool fresh = false;
+		// bash's `declare -A h` with nothing assigned, which `declare -p`
+		// prints without `=()`. Cleared by every write.
+		bool declared_only = false;
+		void refresh();
+		void clear() noexcept {
+			map.clear();
+			key_total = value_total = 0;
+			fresh = false;
+		}
+	};
 	struct array_storage {
 		lesh::tl::vector<char> bytes;
 		lesh::tl::vector<uint32_t> ends;
+		// Non-null for a hash, whose `bytes` and `ends` are then unused.
+		hash_storage* hash = nullptr;
+		array_storage() = default;
+		array_storage(array_storage&& other) noexcept
+			: bytes(std::move(other.bytes)), ends(std::move(other.ends)),
+			  hash(std::exchange(other.hash, nullptr)) {}
+		array_storage& operator=(array_storage&& other) noexcept {
+			if (this != &other) {
+				bytes = std::move(other.bytes);
+				ends = std::move(other.ends);
+				delete hash;
+				hash = std::exchange(other.hash, nullptr);
+			}
+			return *this;
+		}
+		array_storage(const array_storage&) = delete;
+		array_storage& operator=(const array_storage&) = delete;
+		~array_storage() { delete hash; }
 	};
 	lesh::tl::vector<array_storage> _arrays;
 	lesh::tl::vector<uint32_t> _free_array_slots;  // released slots, reused last-in first
@@ -1837,10 +1934,31 @@ private:
 	[[nodiscard]] const array_storage& storage_of(const variable& v) const noexcept {
 		return _arrays[v.array_slot - 1];
 	}
+	// A hash's view is its values, listed first if a write made them stale.
 	[[nodiscard]] array_view view_of(const variable& v) const noexcept {
 		const array_storage& a = storage_of(v);
+		if (a.hash != nullptr) [[unlikely]]
+			return hash_values(*a.hash);
 		return {a.bytes.data(), a.ends.data(), static_cast<uint32_t>(a.ends.size())};
 	}
+	[[nodiscard]] static array_view hash_values(hash_storage& h) noexcept;
+	[[nodiscard]] static array_view hash_keys(hash_storage& h) noexcept;
+	[[nodiscard]] bool find_hash(std::string_view name) const;
+	static void drop_hash(array_storage& a) noexcept { delete std::exchange(a.hash, nullptr); }
+	[[nodiscard]] bool holds_hash(const variable& v) const noexcept {
+		return v.array_slot != 0 && storage_of(v).hash != nullptr;
+	}
+	// The entry a key write lands in: a hash, or null with the refusal worded.
+	[[nodiscard]] variable* hash_target(std::string_view name);
+	// `h=(k v ...)` and `h+=(...)` on a hash.
+	[[nodiscard]] bool fill_hash(variable& v, std::span<const std::string_view> pairs, bool append);
+	// One key written; the totals checked first.
+	[[nodiscard]] static bool put_key(hash_storage& h, std::string_view key, std::string_view value,
+	                                  bool append);
+	// lookup_value's body; `Whole` lists a hash. A template so lookup_value
+	// is one function again, as it was before hashes.
+	template <bool Whole>
+	[[nodiscard]] bool read_value(std::string_view name, parameter_value& out) const;
 	// Gives `v` an empty Array of its own, or empties the one it has.
 	array_storage& make_array(variable& v);
 	// Makes `v` a scalar again, its slot back on the free list.

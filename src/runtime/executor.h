@@ -508,7 +508,10 @@ private:
 	// True when `ex` reported an expansion error POSIX makes fatal, having arranged
 	// for a non-interactive shell to stop. `${x?}` and `set -u` on an unset
 	// parameter are the two cases; an interactive shell reports and carries on.
-	bool expansion_failed(const expander& ex) noexcept {
+	// Forced inline: it is asked after every expansion, and one call more
+	// left the inliner putting it out of line, which cost every assignment
+	// (#365).
+	[[gnu::always_inline]] bool expansion_failed(const expander& ex) noexcept {
 		if (!ex.fatal_error())
 			return false;
 		_expansion_error = true;
@@ -759,6 +762,21 @@ private:
 	                                            expander& ex, tl::arena_blocks& blocks,
 	                                            tl::arena_array<std::string_view>& traced);
 	[[nodiscard]] int refuse_extended_prefix(const syntax::tree& t, syntax::node_index n);
+	// `h[key]=v` and `h[key]+=v` on a hash (#365); apply_element_assignment's
+	// arguments. Out of line so the indexed path is the size it was.
+	[[gnu::noinline]] bool apply_key_assignment(const syntax::tree& t, syntax::node_index n,
+	                                            expander& ex, tl::arena_blocks& blocks,
+	                                            tl::arena_array<std::string_view>& traced);
+	// A hash's list, `h=(...)` or `h+=(...)` (#365): the keyed form's pairs,
+	// or else its words as an Array's are. False when reported.
+	[[gnu::noinline]] bool expand_hash_list(const syntax::tree& t, const syntax::node& list,
+	                                        expander& ex, tl::arena_array<std::string_view>& pairs);
+	// A hash's list (#365): `([k]=v ...)`, each element `[key]=value` as
+	// written. `pairs` gets key, value, key, value...: 1 when every element
+	// had that shape, 0 when none did and nothing was expanded, -1 (reported)
+	// when some did and some did not.
+	[[nodiscard]] int expand_keyed_list(const syntax::tree& t, const syntax::node& list,
+	                                    expander& ex, tl::arena_array<std::string_view>& pairs);
 	// Expands the values of an assignment prefix, leaving the names alone, so the
 	// child of a fork is handed text it only has to split and set.
 	//

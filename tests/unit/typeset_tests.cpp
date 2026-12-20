@@ -418,8 +418,9 @@ TEST_F(ExecutorTypeset, IntegerAddsOnAppend) {
 	EXPECT_EQ(capture("integer n=5; n+=3; echo $n; n=n*2; echo $n"), "8\n16\n");
 }
 
+// `-A` is built (#365); its `+A` is not.
 TEST_F(ExecutorTypeset, UnsupportedLettersAreRefused) {
-	EXPECT_EQ(capture("typeset -A m 2>/dev/null; echo $?; typeset -F f 2>/dev/null; echo $?"),
+	EXPECT_EQ(capture("typeset +A m 2>/dev/null; echo $?; typeset -F f 2>/dev/null; echo $?"),
 	          "2\n2\n");
 	EXPECT_EQ(capture("typeset -i 16 h 2>/dev/null; echo $?"), "2\n");
 }

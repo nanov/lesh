@@ -152,6 +152,7 @@ struct typeset_opts {
 	uint8_t off = 0;
 	uint32_t width = 0;
 	bool array = false;        // -a
+	bool assoc = false;        // -A (#365)
 	bool global = false;       // -g
 	bool export_on = false;    // -x
 	bool export_off = false;   // +x
@@ -165,7 +166,7 @@ struct typeset_opts {
 	bool untie = false;        // +T
 	// Any letter that changes a variable, as opposed to one that lists.
 	[[nodiscard]] bool changes() const noexcept {
-		return on != 0 || off != 0 || array || export_on || export_off || readonly_on ||
+		return on != 0 || off != 0 || array || assoc || export_on || export_off || readonly_on ||
 		       readonly_off;
 	}
 };
@@ -303,7 +304,13 @@ char** parse_options(const shell_state& state, std::string_view who, char** argv
 					o.tie = minus;
 					o.untie = !minus;
 					break;
-				case 'A': case 'E': case 'F': case 'h': case 'H': case 't': case 'f':
+				case 'A':
+					if (minus) {
+						o.assoc = true;
+						break;
+					}
+					[[fallthrough]];
+				case 'E': case 'F': case 'h': case 'H': case 't': case 'f':
 					complain(state, who, "%c%c: option not supported", minus ? '-' : '+',
 					         *letter);
 					status = 2;
@@ -337,14 +344,23 @@ void put_quoted(output_sink& out, std::string_view text) {
 		out.put(text);
 		return;
 	}
-	out.put('\'');
+	// Single quotes, each quote inside as `'\\''` - and, as zsh writes it, no
+	// empty `''` left at either end by a quote there: `'a'` is `\''a'\'`.
+	tl::string quoted;
+	quoted.push_back('\'');
 	for (const char c : text) {
 		if (c == '\'')
-			out.put("'\\''");
+			quoted.append("'\\''");
 		else
-			out.put(c);
+			quoted.push_back(c);
 	}
-	out.put('\'');
+	quoted.push_back('\'');
+	std::string_view shown = quoted.view();
+	if (shown.starts_with("''"))
+		shown.remove_prefix(2);
+	if (shown.ends_with("''") && shown.size() >= 2 && text.back() == '\'')
+		shown.remove_suffix(2);
+	out.put(shown);
 }
 
 // What the listings need to know about one variable.
@@ -352,6 +368,9 @@ struct described {
 	std::string_view name;
 	bool assigned = false;
 	bool is_array = false;
+	bool is_hash = false;        // `elements` are the values, `keys` beside them (#365)
+	bool declared_only = false;  // bash's `declare -A h`, nothing assigned
+	array_view keys;
 	bool exported = false;
 	bool readonly = false;
 	uint8_t attrs = 0;
@@ -372,6 +391,9 @@ described describe(const shell_state& state, const shell_state::variable_row& ro
 	d.name = row.name;
 	d.assigned = row.assigned;
 	d.is_array = row.is_array;
+	d.is_hash = row.is_hash;
+	d.keys = row.keys;
+	d.declared_only = row.is_hash && state.hash_declared_only(row.name);
 	d.exported = row.exported;
 	d.readonly = row.readonly;
 	d.elements = row.elements;
@@ -404,6 +426,19 @@ void put_value(output_sink& out, const described& d, int style) {
 		put_quoted(out, d.value);
 		return;
 	}
+	if (d.is_hash) {
+		// zsh's `( [k]=v [k2]=v2 )`, and `( )` for none.
+		out.put("( ");
+		for (uint32_t i = 0; i < d.elements.count; ++i) {
+			out.put('[');
+			put_quoted(out, d.keys[i]);
+			out.put("]=");
+			put_quoted(out, d.elements[i]);
+			out.put(' ');
+		}
+		out.put(')');
+		return;
+	}
 	if (style == 1) {
 		if (d.elements.count == 0) {
 			out.put("()");
@@ -428,8 +463,97 @@ void put_value(output_sink& out, const described& d, int style) {
 	out.put(" )");
 }
 
+// bash's double quotes for a `declare -p` value: `"`, `$`, a backquote and a
+// backslash escaped.
+void put_bash_quoted(output_sink& out, std::string_view text) {
+	out.put('"');
+	for (const char c : text) {
+		if (c == '"' || c == '$' || c == '`' || c == '\\')
+			out.put('\\');
+		out.put(c);
+	}
+	out.put('"');
+}
+
+// A hash key in bash's listing: bare unless a byte in it is special to the
+// shell, and `@` and `*`, which would read back as the whole array.
+void put_bash_key(output_sink& out, std::string_view key) {
+	bool plain = !key.empty() && key != "@" && key != "*" && key[0] != '~' && key[0] != '#';
+	for (const char c : key) {
+		const auto u = static_cast<unsigned char>(c);
+		if (u < 0x20 || u == 0x7f || std::strchr(" \t\n'\"\\|&;()<>!{}*[]?^$`", c) != nullptr)
+			plain = false;
+	}
+	if (plain)
+		out.put(key);
+	else
+		put_bash_quoted(out, key);
+}
+
+// `declare -p` under basharrays (#365): bash's form, `declare -Ar h=([k]="v" )`.
+void put_bash_declaration(output_sink& out, const described& d) {
+	out.put("declare -");
+	bool any = false;
+	const auto letter = [&](char c) {
+		out.put(c);
+		any = true;
+	};
+	if (d.is_hash)
+		letter('A');
+	else if (d.is_array)
+		letter('a');
+	if ((d.attrs & attr::attr_integer) != 0)
+		letter('i');
+	if (d.readonly)
+		letter('r');
+	if (d.exported)
+		letter('x');
+	if ((d.attrs & attr::attr_lower) != 0)
+		letter('l');
+	if ((d.attrs & attr::attr_upper) != 0)
+		letter('u');
+	if (!any)
+		out.put('-');
+	out.put(' ');
+	out.put(d.name);
+	if (!d.assigned || d.declared_only) {
+		out.put('\n');
+		return;
+	}
+	out.put('=');
+	if (d.is_hash) {
+		out.put('(');
+		for (uint32_t i = 0; i < d.elements.count; ++i) {
+			out.put('[');
+			put_bash_key(out, d.keys[i]);
+			out.put("]=");
+			put_bash_quoted(out, d.elements[i]);
+			out.put(' ');
+		}
+		out.put(')');
+	} else if (d.is_array) {
+		out.put('(');
+		for (uint32_t i = 0; i < d.elements.count; ++i) {
+			if (i != 0)
+				out.put(' ');
+			out.put('[');
+			out.put(tl::decimal{i});
+			out.put("]=");
+			put_bash_quoted(out, d.elements[i]);
+		}
+		out.put(')');
+	} else {
+		put_bash_quoted(out, d.value);
+	}
+	out.put('\n');
+}
+
 // `typeset -p`: a declaration that reads back.
 void put_declaration(output_sink& out, const shell_state& state, const described& d, int style) {
+	if (state.opts().on(zsh_opt::opt::basharrays)) [[unlikely]] {
+		put_bash_declaration(out, d);
+		return;
+	}
 	const uint32_t current = state.scope_level();
 	if (current > 0 && d.level >= current)
 		out.put("typeset");
@@ -454,7 +578,9 @@ void put_declaration(output_sink& out, const shell_state& state, const described
 	};
 	if ((d.attrs & attr::attr_integer) != 0)
 		letter('i', 0);
-	if (d.is_array)
+	if (d.is_hash)
+		letter('A', 0);
+	else if (d.is_array)
 		letter('a', 0);
 	if ((d.attrs & attr::attr_left) != 0)
 		letter('L', d.width);
@@ -513,7 +639,9 @@ void put_attribute_words(output_sink& out, const described& d) {
 	};
 	if ((d.attrs & attr::attr_integer) != 0)
 		word("integer");
-	if (d.is_array)
+	if (d.is_hash)
+		word("association");
+	else if (d.is_array)
 		word("array");
 	if (d.level != 0)
 		word("local");
@@ -851,14 +979,30 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 				// Named with its subscript, as zsh names it: `a[2]`, `a[1,3]`.
 				tl::string element{name};
 				element += '[';
-				element += tl::decimal{op->first};
-				if (op->range) {
-					element += ',';
-					element += tl::decimal{op->last};
+				if (op->hash_key) {
+					element += op->key.view();
+				} else {
+					element += tl::decimal{op->first};
+					if (op->range) {
+						element += ',';
+						element += tl::decimal{op->last};
+					}
 				}
 				element += ']';
 				complain(state, who, "%s: can't create local array elements", element.c_str());
 				status = 1;
+				continue;
+			}
+			if (op->hash_key) {
+				// `typeset h[key]=v` on a hash (#365).
+				if (op->list) {
+					complain(state, who, "%.*s: attempt to set slice of associative array",
+					         static_cast<int>(name.size()), name.data());
+					status = 1;
+				} else if (!state.set_key(name, op->key, op->values[0])) {
+					shell_state::report_readonly(who, name);
+					status = 1;
+				}
 				continue;
 			}
 			const tl::vector<std::string_view> with = views_of(op->values);
@@ -903,6 +1047,40 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 		}
 
 		const bool list = op != nullptr && op->list;
+		const bool bash = state.opts().on(zsh_opt::opt::basharrays);
+		// -A (#365): zsh makes whatever the name held an empty hash; bash
+		// keeps a scalar's value as key 0 and refuses an indexed Array.
+		if (o.assoc && !state.is_hash(name)) {
+			if (bash && state.is_array(name)) {
+				complain(state, who, "%.*s: cannot convert indexed to associative array",
+				         static_cast<int>(name.size()), name.data());
+				status = 1;
+				continue;
+			}
+			std::string_view previous;
+			const bool had = bash && !created && state.lookup(name, previous);
+			const tl::string kept{previous};
+			if (!state.make_hash(name, !has_value && !had) ||
+			    (had && !state.set_key(name, "0", kept))) {
+				shell_state::report_readonly(who, name);
+				status = 1;
+				continue;
+			}
+		}
+		// -a on a hash: zsh's empty indexed Array, bash's refusal.
+		if (o.array && state.is_hash(name)) {
+			if (bash) {
+				complain(state, who, "%.*s: cannot convert associative to indexed array",
+				         static_cast<int>(name.size()), name.data());
+				status = 1;
+				continue;
+			}
+			if (!state.unset(name) || !state.set_array(name, {})) {
+				shell_state::report_readonly(who, name);
+				status = 1;
+				continue;
+			}
+		}
 		if (o.array && !state.is_array(name)) {
 			std::string_view previous;
 			const bool had = !created && state.lookup(name, previous) && !previous.empty();
@@ -936,7 +1114,23 @@ builtin_result builtin_typeset(shell_state& state, char** argv) {
 			state.unmark_exported(name);
 		if (has_value) {
 			bool ok = false;
-			if (list) {
+			const bool hash = state.is_hash(name);
+			if (op != nullptr && op->keyed && !hash) {
+				complain(state, who, "%.*s: [key]=value needs an associative array",
+				         static_cast<int>(name.size()), name.data());
+				status = 1;
+				continue;
+			}
+			if (hash && !list) {
+				// bash's `declare -A h=v` is `h[0]=v`; zsh refuses a scalar.
+				if (!bash) {
+					complain(state, who, "%.*s: inconsistent type for assignment",
+					         static_cast<int>(name.size()), name.data());
+					status = 1;
+					continue;
+				}
+				ok = state.set_key(name, "0", op != nullptr ? std::string_view{op->values[0]} : value);
+			} else if (list) {
 				const tl::vector<std::string_view> with = views_of(op->values);
 				ok = state.set_array(name, {with.data(), with.size()});
 			} else if (o.array) {

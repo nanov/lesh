@@ -230,6 +230,7 @@ add_library(lesh_leshtl INTERFACE
 	src/leshtl/hash.h
 	src/leshtl/heap.h
 	src/leshtl/inline_vector.h
+	src/leshtl/insertion_map.h
 	src/leshtl/libcpp_config.h
 	src/leshtl/name_table.h
 	src/leshtl/nul_terminated.h
@@ -801,6 +802,7 @@ add_executable(lesh_tests
 	tests/unit/working_directory_tests.cpp
 	tests/unit/allocation_tests.cpp
 	tests/unit/array_tests.cpp
+	tests/unit/assoc_tests.cpp
 	tests/unit/typeset_tests.cpp
 	tests/unit/emulate_tests.cpp
 	tests/unit/hook_array_tests.cpp

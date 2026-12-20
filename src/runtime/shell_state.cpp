@@ -995,7 +995,7 @@ bool shell_state::assign_array(std::string_view name,
 size_t shell_state::describe_parameter(std::string_view name, char* out,
                                        size_t capacity) const {
 	parameter_value v;
-	if (!lookup_value(name, v))
+	if (!peek_value(name, v))
 		return 0;
 	size_t n = 0;
 	const auto put = [&](std::string_view word) {
@@ -1011,7 +1011,7 @@ size_t shell_state::describe_parameter(std::string_view name, char* out,
 	const bool special_pair = write_hooks::special_tie(name, scalar, array);
 	const bool integer = (attrs & attr_integer) != 0 || name == "OPTIND" || name == "LINENO" ||
 	                     name == "RANDOM" || name == "SECONDS";
-	put(v.is_array ? "array" : integer ? "integer" : "scalar");
+	put(v.is_hash ? "association" : v.is_array ? "array" : integer ? "integer" : "scalar");
 	if (is_local(name))
 		put("local");
 	if ((attrs & attr_left) != 0)
@@ -1124,8 +1124,9 @@ bool shell_state::set_variable(std::string_view name, std::string_view value, co
 		// A scalar write over an Array makes the name a scalar again (#283),
 		// except under ksharrays, where it is a write to `name[0]` (#345).
 		if (it->array_slot != 0) [[unlikely]] {
+			// bash's `h=v` on a hash is `h[0]=v` (#365), as `$h` is `${h[0]}`.
 			if (_options.on(zsh_opt::opt::ksharrays))
-				return set_element(name, 1, value);
+				return holds_hash(*it) ? set_key(name, "0", value) : set_element(name, 1, value);
 			release_array(*it);
 		}
 		// Assigned into the string it has: a value that fits reuses its storage,
@@ -1247,10 +1248,14 @@ tl::vector<shell_state::variable_row> shell_state::variables() const {
 	tl::vector<variable_row> rows;
 	rows.reserve(_vars.size());
 	_vars.for_each([&](std::string_view name, const variable& var) {
-		variable_row row{name, var.value, var.assigned, var.exported, var.readonly, false, {}};
+		variable_row row{name, var.value, var.assigned, var.exported, var.readonly, false, false, {}, {}};
 		if (var.array_slot != 0) {
 			row.is_array = true;
 			row.elements = view_of(var);
+			if (hash_storage* const h = storage_of(var).hash; h != nullptr) [[unlikely]] {
+				row.is_hash = true;
+				row.keys = hash_keys(*h);
+			}
 		}
 		rows.push_back(row);
 	});
@@ -1522,6 +1527,8 @@ std::string_view shell_state::option_flags() const {
 shell_state::array_storage& shell_state::make_array(variable& v) {
 	if (v.array_slot != 0) {
 		array_storage& a = storage_of(v);
+		// A hash that becomes an indexed Array lets its entries go (#365).
+		drop_hash(a);
 		// Emptied, not freed: a reassignment that fits reuses both blocks.
 		a.bytes.clear();
 		a.ends.clear();
@@ -1544,6 +1551,7 @@ shell_state::array_storage& shell_state::make_array(variable& v) {
 
 void shell_state::release_array(variable& v) noexcept {
 	array_storage& a = storage_of(v);
+	drop_hash(a);
 	// A slot keeps its blocks for the next Array to reuse - unless they are big
 	// enough that holding them for a name that may never come back is the cost.
 	constexpr size_t kKeep = 64 * 1024;
@@ -1674,6 +1682,8 @@ bool shell_state::set_array(std::string_view name, std::span<const std::string_v
 	variable* v = array_target(name, created);
 	if (v == nullptr)
 		return false;
+	if (holds_hash(*v)) [[unlikely]]
+		return fill_hash(*v, elements, false);
 	if (fill_array(*v, elements, false)) {
 		if ((v->attrs & attr_unique) != 0) [[unlikely]]
 			make_unique(*v);
@@ -1690,6 +1700,8 @@ bool shell_state::append_array(std::string_view name, std::span<const std::strin
 	variable* v = array_target(name, created);
 	if (v == nullptr)
 		return false;
+	if (holds_hash(*v)) [[unlikely]]
+		return fill_hash(*v, elements, true);
 	if (fill_array(*v, elements, true)) {
 		if ((v->attrs & attr_unique) != 0) [[unlikely]]
 			make_unique(*v);
@@ -1707,6 +1719,11 @@ shell_state::variable* shell_state::element_target(std::string_view name, bool& 
 		return nullptr;
 	if (v->assigned && v->array_slot == 0) {
 		t_refusal = "subscript assignment to a scalar is not supported";
+		return nullptr;
+	}
+	// A hash's subscripts are keys, written through set_key (#365).
+	if (holds_hash(*v)) [[unlikely]] {
+		t_refusal = "attempt to set slice of associative array";
 		return nullptr;
 	}
 	if (v->array_slot == 0) {
@@ -1860,7 +1877,7 @@ bool shell_state::append_element(std::string_view name, int64_t index, std::stri
 
 bool shell_state::clear_element(std::string_view name, int64_t index) {
 	const auto it = _vars.find(name);
-	if (it == nullptr || it->array_slot == 0)
+	if (it == nullptr || it->array_slot == 0 || holds_hash(*it))
 		return true;
 	if (it->readonly)
 		return false;
@@ -1883,8 +1900,10 @@ bool shell_state::is_array(std::string_view name) const {
 
 size_t shell_state::array_length(std::string_view name) const {
 	const auto it = _vars.find(name);
-	return it == nullptr || it->array_slot == 0 ? 0
-	                                                        : storage_of(*it).ends.size();
+	if (it == nullptr || it->array_slot == 0)
+		return 0;
+	const array_storage& a = storage_of(*it);
+	return a.hash != nullptr ? a.hash->map.size() : a.ends.size();
 }
 
 bool shell_state::expand_prompt(std::string_view text, bool full, lesh::tl::string& out) const {
@@ -1893,18 +1912,32 @@ bool shell_state::expand_prompt(std::string_view text, bool full, lesh::tl::stri
 	return true;
 }
 
-bool shell_state::lookup_value(std::string_view name, parameter_value& out) const {
+template <bool Whole>
+[[gnu::always_inline]] inline bool shell_state::read_value(std::string_view name,
+                                                           parameter_value& out) const {
 	// ONE hash lookup for a variable, scalar or Array. The editor's four names
 	// and LINENO are answered by lookup(), and none of them is an Array.
+	const auto array = [&](const variable& v) {
+		out.is_array = true;
+		const array_storage& a = storage_of(v);
+		if (a.hash != nullptr) [[unlikely]] {
+			out.is_hash = true;
+			if constexpr (Whole)
+				out.elements = hash_values(*a.hash);
+			return;
+		}
+		out.is_hash = false;
+		out.elements = {a.bytes.data(), a.ends.data(), static_cast<uint32_t>(a.ends.size())};
+	};
 	if (_editor_console == nullptr) {
 		const auto it = _vars.find(name);
 		if (it != nullptr && it->assigned) {
 			if (it->array_slot != 0) {
-				out.is_array = true;
-				out.elements = view_of(*it);
+				array(*it);
 				return true;
 			}
 			out.is_array = false;
+			out.is_hash = false;
 			out.scalar = it->value;
 			return true;
 		}
@@ -1912,20 +1945,44 @@ bool shell_state::lookup_value(std::string_view name, parameter_value& out) cons
 			return false;
 	}
 	out.is_array = false;
+	out.is_hash = false;
 	if (lookup(name, out.scalar))
 		return true;
 	const auto it = _vars.find(name);
 	if (it == nullptr || !it->assigned || it->array_slot == 0)
 		return false;
-	out.is_array = true;
-	out.elements = view_of(*it);
+	array(*it);
 	return true;
+}
+
+bool shell_state::lookup_value(std::string_view name, parameter_value& out) const {
+	return read_value<true>(name, out);
+}
+
+bool shell_state::peek_value(std::string_view name, parameter_value& out) const {
+	return read_value<false>(name, out);
 }
 
 shell_state::saved_value shell_state::save_value(std::string_view name) const {
 	saved_value saved;
 	saved.name.assign(name);
 	const auto it = _vars.find(name);
+	if (it != nullptr && it->assigned && holds_hash(*it)) [[unlikely]] {
+		saved.was_set = true;
+		saved.was_array = true;
+		saved.was_hash = true;
+		const tl::insertion_map& map = storage_of(*it).hash->map;
+		for (size_t i = 0; i < map.slots(); ++i) {
+			const tl::insertion_map::entry& e = map.at(i);
+			if (!e.live)
+				continue;
+			for (const std::string_view part : {e.key.view(), e.value.view()}) {
+				saved.bytes.append(part.data(), part.size());
+				saved.ends.push_back(static_cast<uint32_t>(saved.bytes.size()));
+			}
+		}
+		return saved;
+	}
 	if (it != nullptr && it->assigned && it->array_slot != 0) {
 		saved.was_set = true;
 		saved.was_array = true;
@@ -1950,6 +2007,18 @@ void shell_state::restore_value(saved_value&& saved) {
 		std::ignore = set(saved.name, saved.value);
 		return;
 	}
+	if (saved.was_hash) [[unlikely]] {
+		if (!make_hash(saved.name))
+			return;
+		const array_view pairs{saved.bytes.data(), saved.ends.data(),
+		                       static_cast<uint32_t>(saved.ends.size())};
+		tl::vector<std::string_view> list;
+		list.reserve(pairs.count);
+		for (uint32_t i = 0; i < pairs.count; ++i)
+			list.push_back(pairs[i]);
+		std::ignore = set_array(saved.name, {list.data(), list.size()});
+		return;
+	}
 	bool created = false;
 	variable* v = array_target(saved.name, created);
 	if (v == nullptr)
@@ -1959,6 +2028,221 @@ void shell_state::restore_value(saved_value&& saved) {
 	a.ends = std::move(saved.ends);
 	v->assigned = true;
 	after_array_write(saved.name, *v);
+}
+
+// --- associative arrays (#365) ------------------------------------------------
+
+void shell_state::hash_storage::refresh() {
+	key_bytes.clear();
+	key_ends.clear();
+	value_bytes.clear();
+	value_ends.clear();
+	key_bytes.reserve(key_total);
+	value_bytes.reserve(value_total);
+	key_ends.reserve(map.size());
+	value_ends.reserve(map.size());
+	for (size_t i = 0; i < map.slots(); ++i) {
+		const tl::insertion_map::entry& e = map.at(i);
+		if (!e.live)
+			continue;
+		key_bytes.append(e.key.data(), e.key.size());
+		key_ends.push_back(static_cast<uint32_t>(key_bytes.size()));
+		value_bytes.append(e.value.data(), e.value.size());
+		value_ends.push_back(static_cast<uint32_t>(value_bytes.size()));
+	}
+	fresh = true;
+}
+
+array_view shell_state::hash_values(hash_storage& h) noexcept {
+	if (!h.fresh)
+		h.refresh();
+	return {h.value_bytes.data(), h.value_ends.data(), static_cast<uint32_t>(h.value_ends.size())};
+}
+
+array_view shell_state::hash_keys(hash_storage& h) noexcept {
+	if (!h.fresh)
+		h.refresh();
+	return {h.key_bytes.data(), h.key_ends.data(), static_cast<uint32_t>(h.key_ends.size())};
+}
+
+bool shell_state::find_hash(std::string_view name) const {
+	const auto it = _vars.find(name);
+	return it != nullptr && holds_hash(*it);
+}
+
+bool shell_state::hash_declared_only(std::string_view name) const {
+	const auto it = _vars.find(name);
+	return it != nullptr && holds_hash(*it) && storage_of(*it).hash->declared_only;
+}
+
+bool shell_state::make_hash(std::string_view name, bool declared) {
+	if (const auto it = _vars.find(name); it != nullptr && holds_hash(*it)) {
+		if (it->readonly)
+			return false;
+		it->assigned = true;
+		return true;
+	}
+	// A side of a tie is a scalar or an indexed Array, never a hash.
+	if (tie_view t; tie_of(name, t)) {
+		t_refusal = "can't change type of a tied parameter";
+		return false;
+	}
+	bool created = false;
+	variable* v = array_target(name, created);
+	if (v == nullptr)
+		return false;
+	array_storage& a = make_array(*v);
+	a.hash = new hash_storage;
+	a.hash->declared_only = declared;
+	v->assigned = true;
+	return true;
+}
+
+shell_state::variable* shell_state::hash_target(std::string_view name) {
+	t_refusal = nullptr;
+	const auto it = _vars.find(name);
+	if (it == nullptr || !holds_hash(*it)) {
+		t_refusal = "not an associative array";
+		return nullptr;
+	}
+	if (it->readonly)
+		return nullptr;
+	return it;
+}
+
+bool shell_state::put_key(hash_storage& h, std::string_view key, std::string_view value,
+                          bool append) {
+	tl::small_string* const at = h.map.find(key);
+	const size_t was = at != nullptr ? at->size() : 0;
+	const size_t now = append ? was + value.size() : value.size();
+	const size_t keys = h.key_total + (at != nullptr ? 0 : key.size());
+	const size_t values = h.value_total - was + now;
+	if (keys > UINT32_MAX || values > UINT32_MAX ||
+	    (at == nullptr && h.map.size() >= kMaxArrayElements)) {
+		t_refusal = "array too large";
+		return false;
+	}
+	tl::small_string* const slot = at != nullptr ? at : h.map.try_emplace(key).first;
+	if (append)
+		slot->append(value);
+	else
+		slot->assign(value);
+	h.key_total = keys;
+	h.value_total = values;
+	h.fresh = false;
+	h.declared_only = false;
+	return true;
+}
+
+bool shell_state::fill_hash(variable& v, std::span<const std::string_view> pairs, bool append) {
+	// zsh refuses an odd list; bash gives the last key an empty value.
+	const bool odd = (pairs.size() & 1) != 0;
+	if (odd && !_options.on(zsh_opt::opt::basharrays)) {
+		t_refusal = "bad set of key/value pairs for associative array";
+		return false;
+	}
+	hash_storage& h = *storage_of(v).hash;
+	if (append) {
+		// The pairs may view this very hash (`h+=(c $h[a])`), whose entries a
+		// write moves: copied first, which costs the new pairs and not the hash.
+		tl::vector<tl::string> held;
+		held.reserve(pairs.size());
+		for (const std::string_view p : pairs)
+			held.emplace_back(p);
+		for (size_t i = 0; i + 1 < held.size(); i += 2)
+			if (!put_key(h, held[i], held[i + 1], false))
+				return false;
+		if (odd && !put_key(h, held.back(), {}, false))
+			return false;
+		v.assigned = true;
+		return true;
+	}
+	// A whole new list goes into a map of its own first, which the old entries
+	// the pairs may view outlive, and which leaves the hash as it was when one
+	// is refused.
+	hash_storage fresh;
+	for (size_t i = 0; i + 1 < pairs.size(); i += 2)
+		if (!put_key(fresh, pairs[i], pairs[i + 1], false))
+			return false;
+	if (odd && !put_key(fresh, pairs.back(), {}, false))
+		return false;
+	h.clear();
+	for (size_t i = 0; i < fresh.map.slots(); ++i) {
+		const tl::insertion_map::entry& e = fresh.map.at(i);
+		if (e.live)
+			std::ignore = put_key(h, e.key, e.value, false);
+	}
+	h.declared_only = false;
+	v.assigned = true;
+	return true;
+}
+
+bool shell_state::set_key(std::string_view name, std::string_view key, std::string_view value,
+                          bool append) {
+	variable* const v = hash_target(name);
+	if (v == nullptr)
+		return false;
+	hash_storage& h = *storage_of(*v).hash;
+	// The key and value may view an entry of this hash (`h[$h[a]]=$h[b]`),
+	// which an insert can move, so a write that inserts copies them first. A
+	// write to a key that is there moves nothing but the bytes it replaces.
+	if (tl::small_string* const at = h.map.find(key); at != nullptr && !append) {
+		const size_t was = at->size();
+		if (h.value_total - was + value.size() > UINT32_MAX) {
+			t_refusal = "array too large";
+			return false;
+		}
+		if (value.data() >= at->data() && value.data() < at->data() + was) {
+			const tl::string held{value};
+			at->assign(held.view());
+		} else {
+			at->assign(value);
+		}
+		h.value_total = h.value_total - was + value.size();
+		h.fresh = false;
+		h.declared_only = false;
+		return true;
+	}
+	const tl::string held_key{key};
+	const tl::string held_value{value};
+	return put_key(h, held_key, held_value, append);
+}
+
+bool shell_state::unset_key(std::string_view name, std::string_view key) {
+	const auto it = _vars.find(name);
+	if (it == nullptr || !holds_hash(*it))
+		return true;
+	if (it->readonly)
+		return false;
+	hash_storage& h = *storage_of(*it).hash;
+	if (const tl::small_string* const at = h.map.find(key); at != nullptr) {
+		h.key_total -= key.size();
+		h.value_total -= at->size();
+		const tl::string held{key};  // the key may view the hash's own storage
+		std::ignore = h.map.erase(held);
+		h.fresh = false;
+	}
+	return true;
+}
+
+bool shell_state::lookup_keys(std::string_view name, array_view& out) const {
+	const auto it = _vars.find(name);
+	if (it == nullptr || !it->assigned || !holds_hash(*it))
+		return false;
+	out = hash_keys(*storage_of(*it).hash);
+	return true;
+}
+
+bool shell_state::lookup_key(std::string_view name, std::string_view key,
+                             std::string_view& out) const {
+	const auto it = _vars.find(name);
+	if (it == nullptr || !it->assigned || !holds_hash(*it))
+		return false;
+	const tl::small_string* const at = storage_of(*it).hash->map.find(key);
+	if (at == nullptr)
+		return false;
+	out = at->view();
+	return true;
 }
 
 char** shell_state::environment_block() {
@@ -2603,7 +2887,7 @@ bool shell_state::change_attributes(std::string_view name, uint8_t on, uint8_t o
 		// An Array takes -U and nothing else.
 		const uint8_t was = v.attrs;
 		v.attrs = static_cast<uint8_t>((v.attrs | (on & attr_unique)) & ~(off & attr_unique));
-		if ((v.attrs & attr_unique) != 0 && (was & attr_unique) == 0) {
+		if ((v.attrs & attr_unique) != 0 && (was & attr_unique) == 0 && !holds_hash(v)) {
 			make_unique(v);
 			after_array_write(name, v);
 		}

@@ -1139,7 +1139,7 @@ expansion_status expander::parse_subscript_flags(std::string_view inner, char& h
 	size_t at = 1;
 	for (; at < inner.size() && inner[at] != ')'; ++at) {
 		const char c = inner[at];
-		if (c == 'r' || c == 'R' || c == 'i' || c == 'I') {
+		if (c == 'r' || c == 'R' || c == 'i' || c == 'I' || c == 'k' || c == 'K') {
 			found = c;
 		} else if (c == 'e') {
 			exact = true;
@@ -1164,14 +1164,18 @@ expansion_status expander::parse_subscript_flags(std::string_view inner, char& h
 		return expansion_status::ok;
 	if (nth < 0) {
 		nth = -nth;
-		found = found == 'r' ? 'R' : found == 'R' ? 'r' : found == 'i' ? 'I' : 'i';
+		found = found == 'r' ? 'R' : found == 'R' ? 'r' : found == 'i' ? 'I'
+		        : found == 'I' ? 'i' : found == 'k' ? 'K' : 'k';
 	}
+	// `(k)` and `(K)` match a hash's keys, as patterns, against the text
+	// (#365), so the text is data; on anything else they are `(r)` and `(R)`.
+	const bool subject = found == 'k' || found == 'K';
 	const bool was_fatal = _fatal_error;
 	pattern = expand_to_value(inner.substr(at + 1),
 	                          expand_context{.split = false,
 	                                         .fields = false,
 	                                         .double_quoted = false,
-	                                         .pattern = !exact,
+	                                         .pattern = !exact && !subject,
 	                                         .literal_values = false,
 	                                         .mode = lex_mode::word_interior});
 	if (_fatal_error && !was_fatal)
@@ -1188,10 +1192,27 @@ expansion_status expander::parse_subscript_flags(std::string_view inner, char& h
 // the end, and one outside 1..count is UNSET; a range clamps to the elements
 // there are and is empty when it runs backwards. A scalar's subscripts select
 // characters, and one out of range is empty but SET.
+bool expander::select_if_hash(std::string_view name, std::string_view subscripts,
+                              bool inside_double_quotes, selection& out,
+                              expansion_status& status) noexcept {
+	if (!_params.names_hash(name))
+		return false;
+	status = select_hash(name, subscripts, inside_double_quotes, out);
+	return true;
+}
+
 expansion_status expander::select_subscripts(std::string_view name, std::string_view subscripts,
                                              bool inside_double_quotes,
                                              selection& out,
                                              const parameter_value* given) noexcept {
+	// A HASH reads its subscripts as keys (#365), so what `name` holds is
+	// asked before they are evaluated: while no hash exists, a load and a
+	// branch.
+	if (given == nullptr && g_hashes_alive.load(std::memory_order_relaxed) != 0) [[unlikely]] {
+		expansion_status status = expansion_status::ok;
+		if (select_if_hash(name, subscripts, inside_double_quotes, out, status))
+			return status;
+	}
 	enum class group_kind : uint8_t { all_fields, all_joined, index, range, search };
 	struct group {
 		group_kind kind;
@@ -1234,6 +1255,9 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 			if (flagged != expansion_status::ok)
 				return flagged;
 			if (g.how != 0) {
+				// `(k)` and `(K)` are `(r)` and `(R)` on what is not a hash.
+				if (g.how == 'k' || g.how == 'K')
+					g.how = g.how == 'k' ? 'r' : 'R';
 				g.kind = group_kind::search;
 				continue;
 			}
@@ -1255,11 +1279,13 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 	// `name` is a variable name, never a special parameter, so the port answers
 	// directly.
 	out = selection{};
+	// Unset, and every subscript of it too - as is a name one of the
+	// subscripts made a hash, which only the next expansion reads as one.
 	parameter_value v;
 	if (given != nullptr)
 		v = *given;
-	else if (!_params.lookup_value(name, v))
-		return expansion_status::ok;  // unset, and every subscript of it too
+	else if (!_params.lookup_value(name, v) || v.is_hash)
+		return expansion_status::ok;
 	std::string_view value = v.scalar;
 	const array_view elements = v.elements;
 	const bool is_array = v.is_array;
@@ -1390,6 +1416,193 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 	out.last = last;
 	out.as_fields = as_fields;
 	return expansion_status::ok;
+}
+
+// What a hash's subscript selects (#365). zsh's rules: a key is looked up as
+// written, `@` and `*` are every value, and the flags search - `(r)` and
+// `(R)` match the values against a pattern, `(i)` and `(I)` the keys, and
+// `(k)` and `(K)` take each KEY as a pattern for the text. The lower-case
+// flags take the first match, in insertion order (ADR-0022), and the
+// upper-case ones every match. `(i)` and `(I)` give keys, the rest values. A
+// search that matches nothing is set and empty.
+expansion_status expander::select_hash(std::string_view name, std::string_view subscripts,
+                                       bool inside_double_quotes, selection& out) noexcept {
+	out = selection{};
+	out.from_array = true;
+	hash_pick& picked = *new (_blocks.take(sizeof(hash_pick), alignof(hash_pick))) hash_pick{};
+	out.picked = &picked;
+	// No subscript at all is the whole hash, as `[*]` is.
+	const uint32_t close =
+		subscripts.empty() ? 0 : syntax::subscript_end(subscripts, 0, inside_double_quotes);
+	LESH_ASSERT(subscripts.empty() || close > 0);
+	const std::string_view inner = subscripts.empty() ? std::string_view{"*"}
+	                                                  : subscripts.substr(1, close - 2);
+	const std::string_view rest = subscripts.substr(close);
+	// Any group after the first reads what the first selected, as the groups
+	// of a nested expansion's words do.
+	const auto then = [&](const parameter_value& given) {
+		const expansion_status s = select_subscripts(name, rest, inside_double_quotes, out, &given);
+		out.from_array = true;
+		return s;
+	};
+	parameter_value v;
+	if (inner == "@" || inner == "*") {
+		if (!_params.lookup_value(name, v))
+			return expansion_status::ok;
+		if (!rest.empty()) {
+			parameter_value given;
+			given.is_array = true;
+			given.elements = v.elements;
+			return then(given);
+		}
+		out.found = true;
+		out.is_array = true;
+		out.elements = picked.values = v.elements;
+		picked.keys = keys_of(name, v);
+		out.last = v.elements.count;
+		out.as_fields = inner == "@";
+		return expansion_status::ok;
+	}
+	char how = 0;
+	bool exact = false;
+	int64_t nth = 1;
+	std::string_view pattern;
+	if (!inner.empty() && inner[0] == '(') {
+		const expansion_status flagged = parse_subscript_flags(inner, how, exact, nth, pattern);
+		if (flagged != expansion_status::ok)
+			return flagged;
+	}
+	if (how == 0) {
+		const bool was_fatal = _fatal_error;
+		const std::string_view key = hash_key(inner, inside_double_quotes);
+		if (_fatal_error && !was_fatal)
+			return expansion_status::expansion_error;
+		std::string_view value;
+		if (!_params.lookup_key(name, key, value))
+			return expansion_status::ok;  // no such key: unset
+		if (!rest.empty()) {
+			parameter_value given;
+			given.scalar = value;
+			return then(given);
+		}
+		out.found = true;
+		out.scalar = picked.value = value;
+		picked.key = key;
+		return expansion_status::ok;
+	}
+	if (!_params.lookup_value(name, v))
+		return expansion_status::ok;
+	const array_view all_keys = keys_of(name, v);
+	const bool every = how == 'R' || how == 'I' || how == 'K';
+	const bool by_key = how == 'i' || how == 'I';
+	const bool key_patterns = how == 'k' || how == 'K';
+	const auto matches = [&](uint32_t i) {
+		if (key_patterns)
+			return exact ? all_keys[i] == pattern : pattern_match(all_keys[i], pattern);
+		const std::string_view subject = by_key ? all_keys[i] : v.elements[i];
+		return exact ? subject == pattern : pattern_match(pattern, subject);
+	};
+	if (!every) {
+		for (uint32_t i = 0; i < v.elements.count; ++i) {
+			if (!matches(i))
+				continue;
+			const std::string_view chosen = by_key ? all_keys[i] : v.elements[i];
+			if (!rest.empty()) {
+				parameter_value given;
+				given.scalar = chosen;
+				return then(given);
+			}
+			out.found = true;
+			out.scalar = chosen;
+			picked.key = all_keys[i];
+			picked.value = v.elements[i];
+			return expansion_status::ok;
+		}
+		// Nothing matched: set and empty, as zsh's searches of a hash are.
+		if (!rest.empty())
+			return then(parameter_value{});
+		out.found = true;
+		return expansion_status::ok;
+	}
+	tl::arena_array<std::string_view> keys{_pool, 8};
+	tl::arena_array<std::string_view> values{_pool, 8};
+	for (uint32_t i = 0; i < v.elements.count; ++i) {
+		if (!matches(i))
+			continue;
+		keys.push(all_keys[i]);
+		values.push(v.elements[i]);
+	}
+	picked.keys = pack_views(keys.data(), keys.size());
+	picked.values = pack_views(values.data(), values.size());
+	out.elements = by_key ? picked.keys : picked.values;
+	if (!rest.empty()) {
+		parameter_value given;
+		given.is_array = true;
+		given.elements = out.elements;
+		return then(given);
+	}
+	out.found = true;
+	out.is_array = true;
+	out.last = out.elements.count;
+	return expansion_status::ok;
+}
+
+array_view expander::keys_of(std::string_view name, const parameter_value& v) const noexcept {
+	array_view keys;
+	if (!_params.lookup_keys(name, keys) || keys.count != v.elements.count)
+		return {};
+	return keys;
+}
+
+array_view expander::pack_views(const std::string_view* views, size_t count) noexcept {
+	size_t total = 0;
+	for (size_t i = 0; i < count; ++i)
+		total += views[i].size();
+	char* const bytes = _blocks.take(total == 0 ? 1 : total, 1);
+	auto* const ends = reinterpret_cast<uint32_t*>(
+		_blocks.take((count == 0 ? 1 : count) * sizeof(uint32_t), alignof(uint32_t)));
+	size_t at = 0;
+	for (size_t i = 0; i < count; ++i) {
+		if (!views[i].empty())
+			std::memcpy(bytes + at, views[i].data(), views[i].size());
+		at += views[i].size();
+		ends[i] = static_cast<uint32_t>(at);
+	}
+	return {bytes, ends, static_cast<uint32_t>(count)};
+}
+
+std::string_view expander::hash_key(std::string_view interior, bool double_quoted) noexcept {
+	// bash's: the word's quotes removed, as any word's are, and never split
+	// or globbed.
+	if (_options.on(zsh_opt::opt::basharrays))
+		return expand_value(interior, value_context::redirection_operand);
+	// zsh's: the text as written, its expansions expanded. A subscript with
+	// none is its own key and costs nothing more.
+	if (interior.find_first_of("\\$`") == std::string_view::npos)
+		return interior;
+	// A backslash before a bracket - or before a quote inside double quotes -
+	// is taken off here; what is left is read as a here-document's body is,
+	// where a quote is a byte and a backslash escapes `$`, a backquote and
+	// itself.
+	char* const text = _blocks.take(interior.size() == 0 ? 1 : interior.size(), 1);
+	size_t n = 0;
+	for (size_t i = 0; i < interior.size(); ++i) {
+		const char c = interior[i];
+		if (c == '\\' && i + 1 < interior.size()) {
+			const char next = interior[i + 1];
+			if (next == '[' || next == ']' || (double_quoted && next == '"')) {
+				text[n++] = next;
+				++i;
+				continue;
+			}
+			text[n++] = c;
+			text[n++] = next;
+			++i;
+			continue;
+		}
+		text[n++] = c;
+	}
+	return expand_value({text, n}, value_context::here_document_body);
 }
 
 expansion_status expander::evaluate_subscript(std::string_view interior, int64_t& first,
@@ -2754,7 +2967,18 @@ expansion_status expander::expand_to_list(std::string_view text, expand_context 
 // operator's word may assign the parameter. `as_fields` is a `[@]`.
 bool expander::fetch_parameter(std::string_view name, std::string_view subscripts,
                                bool double_quoted, word_list& words, bool& is_array,
-                               bool& found, bool& as_fields, expansion_status& status) noexcept {
+                               bool& found, bool& as_fields, expansion_status& status,
+                               hash_half half) noexcept {
+	// A hash's entries as `(k)`, `(v)` or `(kv)` asked (#365).
+	const auto entries = [&](const array_view& keys, const array_view& values, uint32_t first,
+	                         uint32_t last) {
+		for (uint32_t i = first; i < last; ++i) {
+			if (half != hash_half::values)
+				words.push(pin(keys[i]));
+			if (half != hash_half::keys)
+				words.push(pin(values[i]));
+		}
+	};
 	is_array = false;
 	found = false;
 	as_fields = false;
@@ -2782,6 +3006,20 @@ bool expander::fetch_parameter(std::string_view name, std::string_view subscript
 		found = sel.found;
 		if (!sel.found)
 			return true;
+		if (sel.picked != nullptr && half != hash_half::natural) [[unlikely]] {
+			as_fields = sel.as_fields;
+			if (sel.is_array) {
+				is_array = true;
+				entries(sel.picked->keys, sel.picked->values, sel.first, sel.last);
+			} else {
+				is_array = half == hash_half::both;
+				if (half != hash_half::values)
+					words.push(pin(sel.picked->key));
+				if (half != hash_half::keys)
+					words.push(pin(sel.picked->value));
+			}
+			return true;
+		}
 		if (sel.is_array) {
 			is_array = true;
 			as_fields = sel.as_fields;
@@ -2797,7 +3035,10 @@ bool expander::fetch_parameter(std::string_view name, std::string_view subscript
 		if (!_params.lookup_value(name, v))
 			return true;
 		found = true;
-		if (v.is_array) {
+		if (v.is_hash && half != hash_half::natural && half != hash_half::values) [[unlikely]] {
+			is_array = true;
+			entries(keys_of(name, v), v.elements, 0, v.elements.count);
+		} else if (v.is_array) {
 			is_array = true;
 			for (uint32_t i = 0; i < v.elements.count; ++i)
 				words.push(pin(v.elements[i]));
@@ -3699,6 +3940,10 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 	}
 	rest.remove_prefix(at);
 
+	// `(k)` and `(v)` choose a hash's half (#365); on anything else they
+	// change nothing, as in zsh.
+	const hash_half half = f.keys ? (f.values ? hash_half::both : hash_half::keys)
+	                               : f.values ? hash_half::values : hash_half::natural;
 	word_list words{_pool, 8};
 	bool is_array = false;
 	bool found = false;
@@ -3770,7 +4015,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 			                subscript_run(joined, n, false) == joined.size()))) {
 				name = joined.substr(0, n);
 				if (!fetch_parameter(name, joined.substr(n), ctx.double_quoted, words, is_array,
-				                     found, as_fields, status))
+				                     found, as_fields, status, half))
 					return true;
 			}
 			nested = false;
@@ -3822,7 +4067,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 			}
 		}
 		if (!fetch_parameter(name, subscripts, ctx.double_quoted, words, is_array, found,
-		                     as_fields, status))
+		                     as_fields, status, half))
 			return true;
 	}
 	const bool at_flag = f.at || (as_fields && ctx.double_quoted);
@@ -4558,6 +4803,12 @@ bool expander::expand_indices(std::string_view spec, expand_context ctx,
 	uint32_t count = 0;
 	if (_params.lookup_value(spec.substr(0, n), v))
 		count = v.is_array ? v.elements.count : 1;
+	// A hash's indices are its keys (#365).
+	if (v.is_hash) [[unlikely]] {
+		const array_view keys = keys_of(spec.substr(0, n), v);
+		no_content = !emit_elements(keys, 0, keys.count, spec[n + 1] == '@', ctx, out);
+		return true;
+	}
 	// The indices as one packed list, the shape emit_elements lays out: at most
 	// ten digits each, and one byte more for the NUL snprintf writes.
 	constexpr size_t kIndexDigits = 10;  // UINT32_MAX's
