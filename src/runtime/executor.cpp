@@ -6,6 +6,7 @@
 #include "runtime/diagnostic.h"
 #include "runtime/builtins.h"
 #include "runtime/pattern.h"
+#include "runtime/zpattern.h"
 #include "runtime/script_host.h"
 #include "runtime/signals.h"
 #include "leshtl/decimal.h"
@@ -3346,6 +3347,8 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 	// The status of the last body a `;|` went on from, or -1.
 	int tested_on = -1;
 
+	// extendedglob and kshglob, read once for every item.
+	const uint8_t dialect = zsh_opt::pattern_dialect(_state.opts().flags);
 	for (uint32_t i = 1; i < self.children_count; ++i) {
 		const node& item = t[t.child_of(self, i)];
 		// Low 31 bits: pattern count. High bit: the item was closed by `;&`
@@ -3363,6 +3366,16 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 			// subject and pattern that both expand to empty via command
 			// substitution - behind an executor bug rather than the redirection
 			// triage first blamed it on.
+			if (dialect != 0) [[unlikely]] {
+				pattern_captures caps;
+				if (pattern_match_dialect(pattern[0], text, false, dialect, &caps)) {
+					if (caps.wanted())
+						publish_captures(_state, text, caps);
+					matched = true;
+					break;
+				}
+				continue;
+			}
 			if (pattern_match(pattern[0], text, /*period_is_special=*/false)) {
 				matched = true;
 				break;

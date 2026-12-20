@@ -332,6 +332,7 @@ add_library(lesh_runtime STATIC
 	src/runtime/job_report.cpp
 	src/runtime/job_report.h
 	src/runtime/pattern.cpp
+	src/runtime/zpattern.cpp
 	src/runtime/prompt_escapes.cpp
 	src/runtime/prompt_escapes.h
 	src/runtime/pattern.h
@@ -893,6 +894,7 @@ add_executable(lesh_tests
 	tests/unit/expander_tests.cpp
 	tests/unit/fiber_tests.cpp
 	tests/unit/pattern_tests.cpp
+	tests/unit/zpattern_tests.cpp
 	tests/unit/deparse_tests.cpp
 	tests/unit/parser_tests.cpp
 	tests/unit/prompt_builtin_tests.cpp

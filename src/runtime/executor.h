@@ -402,7 +402,7 @@ private:
 	               const tl::arena_array<std::string_view>& items);
 	// zsh's `{ ... } always { ... }`.
 	int run_try_always(const syntax::tree& t, syntax::node_index n);
-	[[nodiscard]] bool condition_match(std::string_view pattern, std::string_view text) const;
+	[[nodiscard]] int condition_match(std::string_view pattern, std::string_view text);
 	// `(( ))` and `for (( ))` (#347).
 	int run_arith_command(const syntax::tree& t, syntax::node_index n);
 	int run_for_arith(const syntax::tree& t, syntax::node_index n);

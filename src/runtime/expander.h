@@ -246,6 +246,16 @@ public:
 	}
 };
 
+struct pattern_captures;
+struct search_pattern;
+
+// zsh's (#b) and (#m) after a successful match of `text`: the groups into
+// `match`, `mbegin` and `mend`, the whole match into MATCH, MBEGIN and MEND -
+// positions in characters, 1-based, `mend` the last character's. A group that
+// took no part is empty, at -1. Nothing when the pattern recorded nothing.
+void publish_captures(parameter_assigner& to, std::string_view text,
+                      const pattern_captures& caps);
+
 // What a caller wants expanded into a single VALUE rather than into a field list.
 //
 // All three suppress field splitting and pathname expansion, and all three differ
@@ -678,6 +688,14 @@ private:
 	                                                  replace_kind kind, expand_context ctx,
 	                                                  tl::arena_array<std::string_view>& out,
 	                                                  bool& nothing) noexcept;
+	// ${x/pat/rep} whose pattern records (#b) or (#m): the replacement is
+	// expanded once per match, after the match is published, as zsh does - so
+	// `${x//(#m)?/<$MATCH>}` sees each match. Built whole and pinned.
+	[[nodiscard]] std::string_view substitute_captured(std::string_view value,
+	                                                   const search_pattern& pattern,
+	                                                   replace_kind kind,
+	                                                   std::string_view replacement,
+	                                                   expand_context ctx) noexcept;
 	// `${@#pat}` and the other trims on each positional parameter (#244): `#`/`##`
 	// trim a prefix, `##`/`%%` the longest match. "${*#pat}" is not one of these:
 	// it trims the joined value, as zsh does.
@@ -949,10 +967,24 @@ private:
 	[[nodiscard]] std::string_view match_operator(std::string_view word, std::string_view pattern,
 	                                              bool prefix, bool longest,
 	                                              const flag_spec& f) noexcept;
+	// The matcher under this expander's options (extendedglob, kshglob), with
+	// what a successful match's (#b) and (#m) recorded published. A pattern
+	// matches all of `text`; a trim returns the length it takes, or no_match;
+	// a span matches text[s, e) and sees the rest for (#s) and (#e).
+	[[nodiscard]] bool pmatch(std::string_view pattern, std::string_view text) noexcept;
+	[[nodiscard]] size_t trim_match(std::string_view pattern, std::string_view text, bool prefix,
+	                                bool longest) noexcept;
+	[[nodiscard]] bool span_match(std::string_view pattern, std::string_view text, size_t s,
+	                              size_t e, bool publish) noexcept;
+	struct lazy_replacement {
+		std::string_view text;
+		expand_context ctx;
+	};
 	[[nodiscard]] std::string_view replace_flagged(std::string_view word,
 	                                               std::string_view pattern,
 	                                               replace_kind kind, std::string_view with,
-	                                               const flag_spec& f) noexcept;
+	                                               const flag_spec& f,
+	                                               const lazy_replacement* lazy = nullptr) noexcept;
 	void emit_flag_words(const word_list& words, bool is_array, bool separate, bool glob,
 	                     expand_context ctx, tl::arena_array<std::string_view>& out,
 	                     bool& no_content) noexcept;

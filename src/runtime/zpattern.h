@@ -1,0 +1,168 @@
+#pragma once
+
+#include "leshtl/vector.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
+
+namespace lesh::runtime {
+
+// zsh's EXTENDED patterns: a second engine beside pattern.cpp's.
+//
+// pattern.cpp's matcher reads POSIX's grammar plus zsh's `(a|b)`, in two tight
+// loops that a `case` or a trim runs hundreds of thousands of times a script.
+// Nothing here touches them. This engine is reached only when a caller says the
+// shell's options allow more (the DIALECT below) AND the pattern uses some of
+// it - `needs_extended` decides that once per pattern - so a pattern without
+// `#`, `^`, `~` or a `(#...)` flag still takes the old loops whatever the
+// options are, and with extendedglob off nothing changes at all.
+//
+// THE GRAMMAR, as zsh's pattern.c compiles it:
+//   x#  x##          zero or more, one or more, of the atom before
+//   x(#cN,M)         between N and M of it (either bound optional)
+//   ^x               anything except x, to the end of the branch
+//   x~y~z            what x matches and neither y nor z does; binds looser
+//                    than everything but `|`
+//   (a|b)  a|b       alternation, inside a group or at the top
+//   <N-M>            a run of digits valued in [N, M] (pattern_numeric)
+//   (#i) (#l) (#I)   case-insensitive, lower matches upper, back to exact
+//   (#b) (#B)        groups after it capture into match/mbegin/mend
+//   (#m) (#M)        the whole match into MATCH/MBEGIN/MEND
+//   (#s) (#e)        the start, the end of the subject
+//   (#aN)            approximate matching: ACCEPTED and matched exactly
+//   (#q...)          a glob qualifier: ignored by the matcher
+//   @( *( +( ?( !(   ksh's forms (pattern_ksh)
+//
+// THE MATCHER is a backtracking walk of a node graph (Spencer's shape: each
+// node knows its successor) with an explicit stack instead of recursion, and a
+// VISITED bit per (node, position): a state that failed once fails again, so
+// `(a#)#`, `(^x)#` and `*~*~*` are polynomial however they nest - the bound
+// pattern.cpp's `*` loop gets from remembering one star. An exclusion or a
+// negation is a SPAN: its main part is run once to collect every end it can
+// reach, each end the exclusions do not also match continues the match.
+
+enum pattern_dialect : uint8_t {
+	pattern_extended = 1u << 0,  // extendedglob
+	pattern_ksh = 1u << 1,       // kshglob
+	pattern_numeric = 1u << 2,   // `<N-M>`, which zsh has unless shglob
+	// `(a|b)` with no other syntax. pattern.cpp's matcher reads a group
+	// itself, but its SEARCH does not, so `${x/(b|c)/X}` asks for this: the
+	// engine then searches. Unless shglob, as zsh has groups.
+	pattern_groups = 1u << 3,
+};
+
+// What (#b) and (#m) recorded on a successful match. Byte offsets into the
+// subject; a group that took no part has begin == end == npos.
+struct pattern_captures {
+	static constexpr unsigned kMax = 9;
+	bool backrefs = false;  // the pattern has a (#b) group
+	bool whole = false;     // the pattern said (#m)
+	unsigned count = 0;     // groups numbered
+	size_t begin[kMax] = {};
+	size_t end[kMax] = {};
+	size_t match_begin = 0;
+	size_t match_end = 0;
+	[[nodiscard]] bool wanted() const noexcept { return backrefs || whole; }
+};
+
+// True when `pattern`, read under `dialect`, uses anything the old matcher does
+// not read. A single pass, and false for every pattern when dialect is zero.
+[[nodiscard]] bool needs_extended(std::string_view pattern, uint8_t dialect) noexcept;
+
+// One compiled pattern, matched against many subjects.
+class extended_pattern {
+public:
+	// False when the pattern is malformed - zsh's "bad pattern": a misplaced
+	// (#c...), an unknown flag. The pattern is then unusable.
+	bool compile(std::string_view pattern, uint8_t dialect) noexcept;
+
+	// text[from, to) entirely. `caps` may be null.
+	[[nodiscard]] bool match(std::string_view text, size_t from, size_t to, bool period_is_special,
+	                         pattern_captures* caps) const noexcept;
+	[[nodiscard]] bool match(std::string_view text) const noexcept {
+		return match(text, 0, text.size(), false, nullptr);
+	}
+
+	// Every END a match starting at `from` can reach, at most `to`: the
+	// shortest and the longest, or no_end when there is none. For a trim and a
+	// search, which want one of the two.
+	static constexpr size_t no_end = static_cast<size_t>(-1);
+	struct ends {
+		size_t shortest = no_end;
+		size_t longest = no_end;
+	};
+	[[nodiscard]] ends match_ends(std::string_view text, size_t from, size_t to) const noexcept;
+
+	[[nodiscard]] bool wants_captures() const noexcept { return _backrefs || _whole; }
+	[[nodiscard]] bool numbered_groups() const noexcept { return _groups != 0; }
+
+	struct node {
+		enum class kind : uint8_t {
+			end, chr, any, bracket, star, num, split, open, close, at_start, at_end, span
+		};
+		kind what = kind::end;
+		uint8_t fold = 0;   // 0 exact, 1 (#i), 2 (#l)
+		uint16_t slot = 0;  // open/close: the capture slot
+		uint32_t next = 0;
+		uint32_t alt = 0;   // split: the second choice; span: the main part
+		char32_t value = 0; // chr
+		uint32_t at = 0;    // bracket: its `[` in the pattern
+		uint64_t low = 0;   // num: the bounds; span: first exclusion, and count
+		uint64_t high = 0;
+	};
+	struct ast;
+
+private:
+	struct context;
+	bool run(context& c, uint32_t start, size_t pos) const noexcept;
+	uint32_t emit(const tl::vector<ast>& tree, uint32_t at, uint32_t next) noexcept;
+
+	std::string_view _pattern;
+	tl::vector<node> _nodes;
+	tl::vector<uint32_t> _exclusions;
+	uint32_t _start = 0;
+	unsigned _groups = 0;
+	bool _backrefs = false;
+	bool _whole = false;
+	bool _too_big = false;
+
+	// Scratch, kept between matches so a directory scan allocates once.
+	mutable tl::vector<uint64_t> _visited;
+	mutable tl::vector<uint64_t> _ends;
+	struct choice {
+		uint32_t node;
+		uint32_t log;
+		size_t pos;
+		size_t low;  // a star's range: positions down to here, or npos
+	};
+	mutable tl::vector<choice> _stack;
+	struct undo {
+		uint32_t slot;
+		size_t value;
+	};
+	mutable tl::vector<undo> _log;
+	mutable size_t _slots[2 * pattern_captures::kMax] = {};
+};
+
+// One-shot conveniences over extended_pattern, for a caller that matches a
+// pattern once. A malformed pattern matches nothing.
+[[nodiscard]] bool extended_match(std::string_view pattern, uint8_t dialect, std::string_view text,
+                                  bool period_is_special, pattern_captures* caps) noexcept;
+
+// The compiled program for `pattern`, from a small cache of the patterns used
+// last - a `case` in a loop and a directory scan compile once - or null when
+// the pattern is malformed. Valid until the next call: hold it across nothing
+// that may match another pattern.
+[[nodiscard]] const extended_pattern* extended_cached(std::string_view pattern,
+                                                      uint8_t dialect) noexcept;
+
+// Shared with pattern.cpp, whose grammar this engine reuses for a bracket
+// expression and a character.
+namespace pattern_detail {
+bool bracket(std::string_view pattern, size_t& at, char32_t c, bool& well_formed) noexcept;
+char32_t read_char(std::string_view s, size_t at, size_t& length) noexcept;
+bool ascii(std::string_view s) noexcept;
+} // namespace pattern_detail
+
+} // namespace lesh::runtime

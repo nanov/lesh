@@ -295,6 +295,13 @@ enum class opt : uint8_t {
 	aliases,              // aliases are expanded
 	localloops,           // a `break` in a function cannot reach its caller's loop
 	posixtraps,           // an EXIT trap set in a function is the shell's, not the call's
+	// Patterns (zpattern.h): zsh's `#` `^` `~` and (#flags), ksh's `@(...)`
+	// family, a trailing `(...)` on a glob read as qualifiers, and an
+	// unterminated `[` or `(` in a glob being an error rather than literal.
+	extendedglob,
+	kshglob,
+	bareglobqual,
+	badpattern,
 	count_,
 };
 inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> kOptNames = {
@@ -307,7 +314,8 @@ inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> 
 	"autocd", "autopushd", "cdablevars", "chasedots", "chaselinks", "pushdignoredups",
 	"pushdminus", "pushdsilent", "pushdtohome", "globdots", "markdirs", "numericglobsort",
 	"errreturn", "printexitvalue", "appendcreate", "braceccl", "rcexpandparam", "rcquotes",
-	"aliases", "localloops", "posixtraps",
+	"aliases", "localloops", "posixtraps", "extendedglob", "kshglob", "bareglobqual",
+	"badpattern",
 };
 static_assert(kOptNames.size() <= 64);
 static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),
@@ -334,6 +342,13 @@ static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),
 	return out;
 }
 
+// The pattern dialect (zpattern.h's bits) these options read patterns in:
+// extendedglob is 1, kshglob 2. Zero in every preset's defaults.
+[[nodiscard]] constexpr uint8_t pattern_dialect(uint64_t bits) noexcept {
+	return static_cast<uint8_t>(((bits >> static_cast<unsigned>(opt::extendedglob)) & 1u) |
+	                            (((bits >> static_cast<unsigned>(opt::kshglob)) & 1u) << 1));
+}
+
 // The word as a value a reader keeps beside it - the expander snapshots it
 // once per construction. Explicit, so a `bool` cannot pass for one.
 struct option_flags {
@@ -341,6 +356,9 @@ struct option_flags {
 	constexpr option_flags() noexcept = default;
 	explicit constexpr option_flags(uint64_t b) noexcept : bits(b) {}
 	[[nodiscard]] constexpr bool on(opt o) const noexcept { return (bits & flag(o)) != 0; }
+	[[nodiscard]] constexpr uint8_t pattern_dialect() const noexcept {
+		return zsh_opt::pattern_dialect(bits);
+	}
 };
 
 // A shell's name, for `emulate NAME`, `--emulate NAME` and argv[0] (D3): the

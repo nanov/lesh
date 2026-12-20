@@ -6,6 +6,7 @@
 #include "runtime/arithmetic.h"
 #include "runtime/glob.h"
 #include "runtime/pattern.h"
+#include "runtime/zpattern.h"
 
 #include "substrate/assert.h"
 #include "substrate/char_utils.h"
@@ -20,6 +21,45 @@
 #include <tuple>
 
 namespace lesh::runtime {
+
+void publish_captures(parameter_assigner& to, std::string_view text,
+                      const pattern_captures& caps) {
+	// Characters before `at`, counting UTF-8 lead bytes.
+	const auto characters = [&](size_t at) {
+		int64_t n = 0;
+		for (size_t i = 0; i < at && i < text.size(); ++i)
+			n += (static_cast<unsigned char>(text[i]) & 0xC0) != 0x80;
+		return n;
+	};
+	const auto number = [](int64_t value, char* buffer) {
+		const auto r = std::to_chars(buffer, buffer + 24, value);
+		return std::string_view(buffer, static_cast<size_t>(r.ptr - buffer));
+	};
+	if (caps.backrefs) {
+		std::string_view parts[pattern_captures::kMax];
+		std::string_view begins[pattern_captures::kMax];
+		std::string_view ends[pattern_captures::kMax];
+		char numbers[2][pattern_captures::kMax][24];
+		for (unsigned g = 0; g < caps.count; ++g) {
+			const bool took_part = caps.begin[g] != static_cast<size_t>(-1);
+			parts[g] = took_part ? text.substr(caps.begin[g], caps.end[g] - caps.begin[g])
+			                     : std::string_view{};
+			begins[g] = number(took_part ? characters(caps.begin[g]) + 1 : -1, numbers[0][g]);
+			ends[g] = number(took_part ? characters(caps.end[g]) : -1, numbers[1][g]);
+		}
+		(void)to.assign_array("match", std::span<const std::string_view>{parts, caps.count});
+		(void)to.assign_array("mbegin", std::span<const std::string_view>{begins, caps.count});
+		(void)to.assign_array("mend", std::span<const std::string_view>{ends, caps.count});
+	}
+	if (caps.whole) {
+		char b[24];
+		char e[24];
+		(void)to.assign_parameter("MATCH", text.substr(caps.match_begin,
+		                                               caps.match_end - caps.match_begin));
+		(void)to.assign_parameter("MBEGIN", number(characters(caps.match_begin) + 1, b));
+		(void)to.assign_parameter("MEND", number(characters(caps.match_end), e));
+	}
+}
 
 using syntax::lex_mode;
 using syntax::lexer;
@@ -494,7 +534,10 @@ void substitute(std::string_view value, const search_pattern& pattern, replace_k
 	const bool ascii = pattern.is_literal || is_ascii_text(value);
 	switch (kind) {
 		case replace_kind::whole:
-			sink(pattern_match(pattern.text, value) ? replacement : value);
+			if (pattern.extended) [[unlikely]]
+				sink(match_longest_at(pattern, value, 0, ascii) == value.size() ? replacement : value);
+			else
+				sink(pattern_match(pattern.text, value) ? replacement : value);
 			return;
 		case replace_kind::prefix: {
 			const size_t n = match_longest_at(pattern, value, 0, ascii);
@@ -1345,13 +1388,13 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 			const auto matches = [&](int64_t at) {
 				if (list) {
 					const std::string_view e = elements[first + static_cast<uint32_t>(at) - 1];
-					return g.exact ? e == g.pattern : pattern_match(g.pattern, e);
+					return g.exact ? e == g.pattern : pmatch(g.pattern, e);
 				}
 				const size_t off =
 					grapheme::advance_characters(value, 0, static_cast<size_t>(at - 1));
 				const std::string_view rest = value.substr(off);
 				return g.exact ? rest.starts_with(g.pattern)
-				               : match_prefix(g.pattern, rest, false) != no_match;
+				               : trim_match(g.pattern, rest, true, false) != no_match;
 			};
 			int64_t found = 0;
 			int64_t wanted = g.a;
@@ -1536,9 +1579,9 @@ expansion_status expander::select_hash(std::string_view name, std::string_view s
 	const bool key_patterns = how == 'k' || how == 'K';
 	const auto matches = [&](uint32_t i) {
 		if (key_patterns)
-			return exact ? all_keys[i] == pattern : pattern_match(all_keys[i], pattern);
+			return exact ? all_keys[i] == pattern : pmatch(all_keys[i], pattern);
 		const std::string_view subject = by_key ? all_keys[i] : v.elements[i];
-		return exact ? subject == pattern : pattern_match(pattern, subject);
+		return exact ? subject == pattern : pmatch(pattern, subject);
 	};
 	if (!every) {
 		for (uint32_t i = 0; i < v.elements.count; ++i) {
@@ -1870,7 +1913,7 @@ std::string_view expander::filter_pattern(std::string_view argument) noexcept {
 // when it does not.
 void expander::expand_filter(std::string_view value, std::string_view argument,
                              expand_context ctx, tl::arena_array<std::string_view>& out) noexcept {
-	if (pattern_match(filter_pattern(argument), value))
+	if (pmatch(filter_pattern(argument), value))
 		return;
 	if (ctx.split)
 		append_unquoted(value, ctx, _options.on(zsh_opt::opt::shwordsplit), out);
@@ -1908,7 +1951,7 @@ bool expander::filter_elements(const selection& sel, std::string_view argument,
 	const std::string_view pat = filter_pattern(argument);
 	if (join) {
 		const std::string_view joined{bytes, at};
-		if (!pattern_match(pat, joined))
+		if (!pmatch(pat, joined))
 			append_value(joined, ctx);
 		_field_started = true;
 		return true;
@@ -1921,7 +1964,7 @@ bool expander::filter_elements(const selection& sel, std::string_view argument,
 		const uint32_t end = ends[i];
 		const std::string_view e{bytes + begin, end - begin};
 		begin = end;
-		if (pattern_match(pat, e))
+		if (pmatch(pat, e))
 			continue;
 		if (!e.empty())
 			std::memmove(bytes + write, e.data(), e.size());
@@ -2398,6 +2441,80 @@ void expander::each_argument(expand_context ctx, tl::arena_array<std::string_vie
 		_field_started = true;
 }
 
+std::string_view expander::substitute_captured(std::string_view value,
+                                               const search_pattern& pattern, replace_kind kind,
+                                               std::string_view replacement,
+                                               expand_context ctx) noexcept {
+	tl::arena_array<char> built{_pool, 64};
+	const auto put = [&](std::string_view piece) {
+		copy_bytes(built.extend(piece.size()), piece.data(), piece.size());
+	};
+	// One match, published, and the replacement it makes.
+	const auto replace = [&](size_t start, size_t end) {
+		pattern_captures caps;
+		if (_assign != nullptr && search_captures(pattern, value, start, end, caps)) {
+			caps.match_begin = start;
+			caps.match_end = end;
+			publish_captures(*_assign, value, caps);
+		}
+		const bool outer_empty_at = _saw_empty_at;
+		const bool outer_other = _saw_other_content;
+		put(expand_to_value(replacement, ctx));
+		_saw_empty_at = outer_empty_at;
+		_saw_other_content = outer_other;
+	};
+	const bool ascii = is_ascii_text(value);
+	switch (kind) {
+		case replace_kind::whole:
+			if (match_longest_at(pattern, value, 0, ascii) == value.size())
+				replace(0, value.size());
+			else
+				put(value);
+			break;
+		case replace_kind::prefix: {
+			const size_t n = match_longest_at(pattern, value, 0, ascii);
+			if (n == no_match) {
+				put(value);
+				break;
+			}
+			replace(0, n);
+			put(value.substr(n));
+			break;
+		}
+		case replace_kind::suffix: {
+			const size_t n = match_longest_suffix(pattern, value, ascii);
+			if (n == no_match) {
+				put(value);
+				break;
+			}
+			put(value.substr(0, value.size() - n));
+			replace(value.size() - n, value.size());
+			break;
+		}
+		case replace_kind::first:
+		case replace_kind::all: {
+			size_t copied = 0;
+			for (size_t at = 0;;) {
+				const match_span m = find_longest(pattern, value, at, ascii);
+				if (m.start == no_match || (m.start == value.size() && !value.empty()))
+					break;
+				if (m.start > copied)
+					put(value.substr(copied, m.start - copied));
+				replace(m.start, m.start + m.length);
+				at = m.start + m.length;
+				copied = at;
+				if (kind == replace_kind::first || at >= value.size())
+					break;
+				if (m.length == 0)
+					at += grapheme::character_length(value, at);
+			}
+			put(value.substr(copied));
+			break;
+		}
+	}
+	return pin(std::string_view{built.data(), built.size()});
+}
+
 // ${@#pat} and its kin (#244), out of line for the reason expand_replacement is:
 // the trim on one parameter keeps the code it had. The pattern is expanded once,
 // as ${x#pat}'s is, and shared by every parameter; what it expands is not content
@@ -2417,8 +2534,7 @@ void expander::each_argument(expand_context ctx, tl::arena_array<std::string_vie
 	_saw_empty_at = outer_empty_at;
 	_saw_other_content = outer_other;
 	each_argument(ctx, out, nothing, [&](std::string_view arg, const auto& into) {
-		const size_t n = prefix ? match_prefix(pat, arg, longest)
-		                        : match_suffix(pat, arg, longest);
+		const size_t n = trim_match(pat, arg, prefix, longest);
 		if (n != no_match && n > 0)
 			arg = prefix ? arg.substr(n) : arg.substr(0, arg.size() - n);
 		into(arg);  // glob-eligible unquoted: each_argument marks it
@@ -2462,13 +2578,41 @@ void expander::each_argument(expand_context ctx, tl::arena_array<std::string_vie
 		                                          .mode = lex_mode::word_interior});
 	expand_context word = brace_ctx(ctx);
 	word.pattern = false;
-	const std::string_view with =
-		is_plain_text(replacement) ? replacement : expand_to_value(replacement, word);
-	_saw_empty_at = outer_empty_at;
-	_saw_other_content = outer_other;
 	char* const scratch =
 		pat.find('\\') != std::string_view::npos ? _blocks.take(pat.size(), 1) : nullptr;
-	const search_pattern search = prepare_search(pat, scratch);
+	const search_pattern search = prepare_search(
+		pat, scratch,
+		static_cast<uint8_t>(_options.pattern_dialect() |
+		                     (_options.on(zsh_opt::opt::shglob) ? 0 : pattern_groups)));
+	// A pattern recording (#b) or (#m) expands its replacement per match.
+	const bool captured = search.extended && !is_plain_text(replacement) && [&] {
+		const extended_pattern* x = extended_cached(search.text, search.dialect);
+		return x != nullptr && x->wants_captures();
+	}();
+	const std::string_view with = captured || is_plain_text(replacement)
+		? replacement
+		: expand_to_value(replacement, word);
+	_saw_empty_at = outer_empty_at;
+	_saw_other_content = outer_other;
+	if (captured) [[unlikely]] {
+		if ((name == "@" || name == "*") && !(name == "*" && ctx.double_quoted)) {
+			each_argument(ctx, out, nothing, [&](std::string_view arg, const auto& into) {
+				into(substitute_captured(arg, search, kind, replacement, word));
+			});
+			return expansion_status::ok;
+		}
+		if (!found) {
+			if (report_unset(name))
+				return expansion_status::parameter_unset;
+			value = {};
+		}
+		const std::string_view built = substitute_captured(value, search, kind, replacement, word);
+		if (ctx.split)
+			append_unquoted(built, ctx, _options.on(zsh_opt::opt::shwordsplit), out);
+		else
+			append_value(built, ctx);
+		return expansion_status::ok;
+	}
 
 	// Each positional parameter on its own - except "${*/...}", which zsh joins
 	// FIRST and substitutes into once, as lesh does for "${*#pat}" too; bash
@@ -3142,6 +3286,46 @@ bool expander::fetch_parameter(std::string_view name, std::string_view subscript
 	return true;
 }
 
+bool expander::pmatch(std::string_view pattern, std::string_view text) noexcept {
+	const uint8_t dialect = _options.pattern_dialect();
+	if (dialect == 0)
+		return pattern_match(pattern, text);
+	pattern_captures caps;
+	const bool matched = pattern_match_dialect(pattern, text, false, dialect, &caps);
+	if (matched && caps.wanted() && _assign != nullptr)
+		publish_captures(*_assign, text, caps);
+	return matched;
+}
+
+size_t expander::trim_match(std::string_view pattern, std::string_view text, bool prefix,
+                            bool longest) noexcept {
+	const uint8_t dialect = _options.pattern_dialect();
+	if (dialect == 0)
+		return prefix ? match_prefix(pattern, text, longest) : match_suffix(pattern, text, longest);
+	pattern_captures caps;
+	const size_t n = match_affix_dialect(pattern, text, prefix, longest, dialect, &caps);
+	if (n != no_match && caps.wanted() && _assign != nullptr)
+		publish_captures(*_assign, text, caps);
+	return n;
+}
+
+bool expander::span_match(std::string_view pattern, std::string_view text, size_t s, size_t e,
+                          bool publish) noexcept {
+	const uint8_t dialect = _options.pattern_dialect();
+	if (dialect == 0 || !needs_extended(pattern, dialect))
+		return pattern_match(pattern, text.substr(s, e - s));
+	const extended_pattern* x = extended_cached(pattern, dialect);
+	if (x == nullptr)
+		return false;
+	if (!publish)
+		return x->match(text, s, e, false, nullptr);
+	pattern_captures caps;
+	const bool matched = x->match(text, s, e, false, &caps);
+	if (matched && caps.wanted() && _assign != nullptr)
+		publish_captures(*_assign, text, caps);
+	return matched;
+}
+
 // `#`, `##`, `%` and `%%` with zsh's match flags. Without `S` the match is
 // anchored, as the plain operators' are; with it, `#` searches from the start
 // for the first position a match begins at - the `I`th such position - and
@@ -3155,8 +3339,7 @@ std::string_view expander::match_operator(std::string_view word, std::string_vie
 	size_t start = no_match;
 	size_t stop = 0;
 	if (!f.substring) {
-		const size_t n = prefix ? match_prefix(pattern, word, longest)
-		                        : match_suffix(pattern, word, longest);
+		const size_t n = trim_match(pattern, word, prefix, longest);
 		if (n != no_match) {
 			start = prefix ? 0 : word.size() - n;
 			stop = prefix ? n : word.size();
@@ -3170,7 +3353,7 @@ std::string_view expander::match_operator(std::string_view word, std::string_vie
 			const size_t s = offset(prefix ? step : chars - step);
 			size_t best = no_match;
 			for (size_t e = s;; e += grapheme::character_length(word, e)) {
-				if (pattern_match(pattern, word.substr(s, e - s))) {
+				if (span_match(pattern, word, s, e, false)) {
 					best = e;
 					if (!longest)
 						break;
@@ -3183,6 +3366,8 @@ std::string_view expander::match_operator(std::string_view word, std::string_vie
 				stop = best;
 			}
 		}
+		if (start != no_match)
+			std::ignore = span_match(pattern, word, start, stop, true);
 	}
 	const bool matched = start != no_match;
 	if (!matched)
@@ -3231,16 +3416,30 @@ std::string_view expander::match_operator(std::string_view word, std::string_vie
 // all of them for `//`.
 std::string_view expander::replace_flagged(std::string_view word, std::string_view pattern,
                                            replace_kind kind, std::string_view with,
-                                           const flag_spec& f) noexcept {
+                                           const flag_spec& f, const lazy_replacement* lazy) noexcept {
 	tl::arena_array<char> built{_pool, 64};
 	const auto put = [&](std::string_view piece) {
 		copy_bytes(built.extend(piece.size()), piece.data(), piece.size());
+	};
+	// The replacement for the match word[s, e): `with`, or under (#b) and (#m)
+	// the replacement expanded now, the match published first.
+	const auto put_with = [&](size_t s, size_t e) {
+		if (lazy == nullptr) {
+			put(with);
+			return;
+		}
+		std::ignore = span_match(pattern, word, s, e, true);
+		const bool outer_empty_at = _saw_empty_at;
+		const bool outer_other = _saw_other_content;
+		put(expand_to_value(lazy->text, lazy->ctx));
+		_saw_empty_at = outer_empty_at;
+		_saw_other_content = outer_other;
 	};
 	// The end of the match at `s` - shortest or longest - or no_match.
 	const auto match_at = [&](size_t s) {
 		size_t best = no_match;
 		for (size_t e = s;; e += grapheme::character_length(word, e)) {
-			if (pattern_match(pattern, word.substr(s, e - s))) {
+			if (span_match(pattern, word, s, e, false)) {
 				best = e;
 				if (f.substring)
 					break;
@@ -3252,12 +3451,18 @@ std::string_view expander::replace_flagged(std::string_view word, std::string_vi
 	};
 	switch (kind) {
 		case replace_kind::whole:
-			return pattern_match(pattern, word) ? with : word;
+			if (lazy != nullptr) {
+				if (!span_match(pattern, word, 0, word.size(), false))
+					return word;
+				put_with(0, word.size());
+				return pin(std::string_view{built.data(), built.size()});
+			}
+			return pmatch(pattern, word) ? with : word;
 		case replace_kind::prefix: {
 			const size_t e = match_at(0);
 			if (e == no_match)
 				return word;
-			put(with);
+			put_with(0, e);
 			put(word.substr(e));
 			return pin(std::string_view{built.data(), built.size()});
 		}
@@ -3266,7 +3471,7 @@ std::string_view expander::replace_flagged(std::string_view word, std::string_vi
 			// the shortest (S) from the last.
 			size_t s = no_match;
 			for (size_t at = 0;; at += grapheme::character_length(word, at)) {
-				if (pattern_match(pattern, word.substr(at))) {
+				if (span_match(pattern, word, at, word.size(), false)) {
 					s = at;
 					if (!f.substring)
 						break;
@@ -3277,7 +3482,7 @@ std::string_view expander::replace_flagged(std::string_view word, std::string_vi
 			if (s == no_match)
 				return word;
 			put(word.substr(0, s));
-			put(with);
+			put_with(s, word.size());
 			return pin(std::string_view{built.data(), built.size()});
 		}
 		case replace_kind::first:
@@ -3301,7 +3506,7 @@ std::string_view expander::replace_flagged(std::string_view word, std::string_vi
 			continue;
 		}
 		put(word.substr(copied, at - copied));
-		put(with);
+		put_with(at, e);
 		replaced = true;
 		copied = e;
 		if (kind == replace_kind::first)
@@ -4504,7 +4709,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 						const std::string_view w = words[i];
 						if (p.op == param_op::filter) {
 							// `(M)` keeps what matches instead.
-							if (pattern_match(pat, w) == f.match)
+							if (pmatch(pat, w) == f.match)
 								words[kept++] = w;
 							continue;
 						}
@@ -4520,11 +4725,21 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 						is_plain_text(p.argument) ? p.argument : filter_pattern(p.argument);
 					expand_context word = brace_ctx(ctx);
 					word.pattern = false;
-					const std::string_view with = is_plain_text(p.replacement)
+					// A pattern recording (#b) or (#m) expands the replacement
+					// once per match instead.
+					const uint8_t dialect = _options.pattern_dialect();
+					const bool captured = dialect != 0 && !is_plain_text(p.replacement) &&
+					                      needs_extended(pat, dialect) && [&] {
+						const extended_pattern* x = extended_cached(pat, dialect);
+						return x != nullptr && x->wants_captures();
+					}();
+					const lazy_replacement lazy{p.replacement, word};
+					const std::string_view with = captured || is_plain_text(p.replacement)
 					                                  ? p.replacement
 					                                  : expand_to_value(p.replacement, word);
 					for (size_t i = 0; i < words.size(); ++i)
-						words[i] = replace_flagged(words[i], pat, p.kind, with, f);
+						words[i] = replace_flagged(words[i], pat, p.kind, with, f,
+						                           captured ? &lazy : nullptr);
 					break;
 				}
 				case param_op::substring: {
@@ -5838,8 +6053,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						                    p.op == param_op::trim_prefix_long;
 						const bool longest = p.op == param_op::trim_prefix_long ||
 						                     p.op == param_op::trim_suffix_long;
-						const size_t n = prefix ? match_prefix(pat, value, longest)
-						                        : match_suffix(pat, value, longest);
+						const size_t n = trim_match(pat, value, prefix, longest);
 						if (n != no_match && n > 0) {
 							result = prefix ? value.substr(n)
 							                : value.substr(0, value.size() - n);

@@ -1,0 +1,914 @@
+#include "runtime/zpattern.h"
+
+#include "substrate/grapheme.h"
+#include "substrate/numeric.h"
+
+#include <cstring>
+#include <tuple>
+
+namespace lesh::runtime {
+
+namespace {
+
+constexpr uint32_t kNone = UINT32_MAX;
+constexpr uint64_t kUnbounded = UINT64_MAX;
+constexpr size_t npos = static_cast<size_t>(-1);
+// Past this many nodes a pattern is refused as a bad one: `x(#c100000)` unrolls.
+constexpr size_t kMaxNodes = size_t{1} << 16;
+// Groups nested deeper than this are refused too: the parser recurses on them.
+constexpr int kMaxDepth = 64;
+
+constexpr char32_t lower(char32_t c) noexcept {
+	return c >= 'A' && c <= 'Z' ? c + 32 : c;
+}
+constexpr char32_t upper(char32_t c) noexcept {
+	return c >= 'a' && c <= 'z' ? c - 32 : c;
+}
+
+} // namespace
+
+struct extended_pattern::ast {
+	enum class kind : uint8_t {
+		empty, seq, alt, chr, any, star, bracket, num, repeat, group, exclude, negate, at_start, at_end
+	};
+	kind what = kind::empty;
+	uint8_t fold = 0;
+	uint8_t group = 0;          // group: its number, 1-based
+	uint32_t first = kNone;     // first child
+	uint32_t sibling = kNone;   // next child of the same parent
+	char32_t value = 0;
+	uint32_t at = 0;
+	uint64_t low = 0;           // num bounds; repeat min and max
+	uint64_t high = 0;
+};
+
+namespace {
+
+using ast = extended_pattern::ast;
+
+// zsh's pattern grammar, read into a tree. See zpattern.h for what it accepts.
+struct parser {
+	std::string_view p;
+	uint8_t dialect;
+	tl::vector<ast>& tree;
+	size_t i = 0;
+	uint8_t fold = 0;
+	bool backrefs = false;
+	bool any_backrefs = false;
+	bool whole = false;
+	unsigned groups = 0;
+	int depth = 0;
+	bool bad = false;
+
+	[[nodiscard]] bool extended() const noexcept { return (dialect & pattern_extended) != 0; }
+	[[nodiscard]] bool ksh() const noexcept { return (dialect & pattern_ksh) != 0; }
+
+	uint32_t add(ast::kind what) {
+		ast a;
+		a.what = what;
+		a.fold = fold;
+		tree.push_back(a);
+		return static_cast<uint32_t>(tree.size() - 1);
+	}
+
+	// Links `kids` under `parent`, in order.
+	void adopt(uint32_t parent, const uint32_t* kids, size_t count) {
+		uint32_t previous = kNone;
+		for (size_t k = 0; k < count; ++k) {
+			if (previous == kNone)
+				tree[parent].first = kids[k];
+			else
+				tree[previous].sibling = kids[k];
+			previous = kids[k];
+		}
+	}
+
+	// zsh's rule for a `~` that excludes: not before the end of a segment,
+	// which is the end, `|`, `)` or another `~` - `foo~` and `(foo~|)` hold a
+	// literal one - though `~/` still excludes.
+	[[nodiscard]] bool at_tilde() const noexcept {
+		if (!extended() || i >= p.size() || p[i] != '~' || i + 1 >= p.size())
+			return false;
+		const char c = p[i + 1];
+		return c == '/' || !(c == '|' || c == ')' || c == '~');
+	}
+
+	uint32_t alternation(bool paren) {
+		tl::vector<uint32_t> kids;
+		kids.push_back(exclusion(paren));
+		while (!bad && i < p.size() && p[i] == '|') {
+			++i;
+			// At the top, each alternative starts from no flags, as zsh's
+			// patcompswitch resets them; inside a group they carry on.
+			if (!paren) {
+				fold = 0;
+				backrefs = false;
+			}
+			kids.push_back(exclusion(paren));
+		}
+		if (kids.size() == 1)
+			return kids[0];
+		const uint32_t a = add(ast::kind::alt);
+		adopt(a, kids.data(), kids.size());
+		return a;
+	}
+
+	uint32_t exclusion(bool paren) {
+		const uint32_t main = branch(paren);
+		if (!at_tilde())
+			return main;
+		tl::vector<uint32_t> kids;
+		kids.push_back(main);
+		while (!bad && at_tilde()) {
+			++i;
+			kids.push_back(branch(paren));
+		}
+		const uint32_t e = add(ast::kind::exclude);
+		adopt(e, kids.data(), kids.size());
+		return e;
+	}
+
+	uint32_t branch(bool paren) {
+		tl::vector<uint32_t> kids;
+		while (!bad && i < p.size()) {
+			const char c = p[i];
+			if (c == '|' || (c == ')' && paren) || at_tilde())
+				break;
+			if (c == '^' && extended()) {
+				// The rest of the branch, negated.
+				++i;
+				const uint32_t rest = branch(paren);
+				const uint32_t n = add(ast::kind::negate);
+				tree[n].first = rest;
+				kids.push_back(n);
+				break;
+			}
+			const uint32_t one = piece(paren);
+			if (one != kNone)
+				kids.push_back(one);
+		}
+		if (kids.size() == 1)
+			return kids[0];
+		const uint32_t s = add(kids.empty() ? ast::kind::empty : ast::kind::seq);
+		adopt(s, kids.data(), kids.size());
+		return s;
+	}
+
+	// `(#cN,M)` at i: its bounds, consumed. False, consuming nothing, when it
+	// is not one.
+	bool counts(uint64_t& low, uint64_t& high) {
+		if (!extended() || p.substr(i, 3) != "(#c")
+			return false;
+		size_t j = i + 3;
+		const auto number = [&](uint64_t& out) {
+			const size_t from = j;
+			uint64_t v = 0;
+			while (j < p.size() && p[j] >= '0' && p[j] <= '9') {
+				v = v > (kUnbounded - 9) / 10 ? kUnbounded - 1 : v * 10 + static_cast<uint64_t>(p[j] - '0');
+				++j;
+			}
+			out = v;
+			return j != from;
+		};
+		const bool has_low = number(low);
+		if (!has_low)
+			low = 0;
+		if (j < p.size() && p[j] == ',') {
+			++j;
+			if (!number(high))
+				high = kUnbounded;
+		} else {
+			if (!has_low) {
+				bad = true;
+				return false;
+			}
+			high = low;
+		}
+		if (j >= p.size() || p[j] != ')' || high < low) {
+			bad = true;
+			return false;
+		}
+		i = j + 1;
+		return true;
+	}
+
+	uint32_t piece(bool paren) {
+		uint32_t atom = this->atom(paren);
+		if (atom == kNone || bad)
+			return atom;
+		const ast::kind k = tree[atom].what;
+		if (k == ast::kind::at_start || k == ast::kind::at_end)
+			return atom;
+		// zsh refuses to repeat a star: `*#` and `*(#c2)` are bad patterns.
+		if (k == ast::kind::star && extended() && i < p.size() &&
+		    (p[i] == '#' || p.substr(i, 3) == "(#c")) {
+			bad = true;
+			return kNone;
+		}
+		uint64_t low = 0, high = 0;
+		if (extended() && i < p.size() && p[i] == '#') {
+			++i;
+			low = 0;
+			if (i < p.size() && p[i] == '#') {
+				++i;
+				low = 1;
+			}
+			high = kUnbounded;
+		} else if (!counts(low, high)) {
+			return atom;
+		}
+		const uint32_t r = add(ast::kind::repeat);
+		tree[r].first = atom;
+		tree[r].low = low;
+		tree[r].high = high;
+		return r;
+	}
+
+	uint32_t literal(char32_t value) {
+		const uint32_t a = add(ast::kind::chr);
+		tree[a].value = value;
+		return a;
+	}
+
+	uint32_t literal_at() {
+		size_t length = 1;
+		const char32_t v = pattern_detail::read_char(p, i, length);
+		i += length;
+		return literal(v);
+	}
+
+	// `(` at i opens a group: its contents, or kNone with nothing consumed
+	// when it never closes - then the `(` is a literal one, as an unclosed `[`
+	// is. `wrap` is ksh's operator before it, or '\0'.
+	uint32_t group(char wrap) {
+		const size_t open = i;
+		const uint8_t saved_fold = fold;
+		const bool saved_backrefs = backrefs;
+		const unsigned saved_groups = groups;
+		const uint8_t number = backrefs && groups < pattern_captures::kMax ? static_cast<uint8_t>(++groups) : 0;
+		if (++depth > kMaxDepth) {
+			bad = true;
+			return kNone;
+		}
+		++i;
+		const uint32_t inner = alternation(true);
+		--depth;
+		fold = saved_fold;
+		backrefs = saved_backrefs;
+		if (bad)
+			return kNone;
+		if (i >= p.size() || p[i] != ')') {
+			i = open;
+			groups = saved_groups;
+			return kNone;
+		}
+		++i;
+		uint32_t g = inner;
+		if (number != 0) {
+			g = add(ast::kind::group);
+			tree[g].first = inner;
+			tree[g].group = number;
+		}
+		if (wrap == '\0' || wrap == '@')
+			return g;
+		if (wrap == '!') {
+			const uint32_t n = add(ast::kind::negate);
+			tree[n].first = g;
+			return n;
+		}
+		const uint32_t r = add(ast::kind::repeat);
+		tree[r].first = g;
+		tree[r].low = wrap == '+' ? 1 : 0;
+		tree[r].high = wrap == '?' ? 1 : kUnbounded;
+		return r;
+	}
+
+	// `(#...)` at i: a flag group. Sets the flags it names and returns kNone,
+	// or returns the zero-width atom for (#s) and (#e).
+	uint32_t flags() {
+		size_t j = i + 2;
+		uint32_t result = kNone;
+		while (j < p.size() && p[j] != ')') {
+			const char c = p[j++];
+			switch (c) {
+				case 'i': fold = 1; break;
+				case 'l': fold = 2; break;
+				case 'I': fold = 0; break;
+				case 'b': backrefs = any_backrefs = true; break;
+				case 'B': backrefs = false; break;
+				case 'm': whole = true; break;
+				case 'M': break;
+				case 'u': case 'U': break;
+				case 's': result = add(ast::kind::at_start); break;
+				case 'e': result = add(ast::kind::at_end); break;
+				case 'a':
+					// Approximate matching is accepted and matched exactly.
+					while (j < p.size() && p[j] >= '0' && p[j] <= '9')
+						++j;
+					break;
+				case 'q':
+					// A glob qualifier: the matcher ignores all of it.
+					while (j < p.size() && p[j] != ')')
+						++j;
+					break;
+				default:
+					// (#c...) with nothing before it, or a flag zsh lacks.
+					bad = true;
+					return kNone;
+			}
+		}
+		if (j >= p.size()) {
+			bad = true;
+			return kNone;
+		}
+		i = j + 1;
+		return result;
+	}
+
+	// `<N-M>` at i: a numeric range, or kNone with nothing consumed.
+	uint32_t numeric() {
+		const uint64_t limit = static_cast<uint64_t>(
+			lesh::policy_for(lesh::numeric_site::numeric_range_bound).high);
+		size_t j = i + 1;
+		const lesh::digit_run low = lesh::scan_digits(p.substr(j), 10, limit);
+		j += low.consumed;
+		if (j >= p.size() || p[j] != '-')
+			return kNone;
+		++j;
+		const lesh::digit_run high = lesh::scan_digits(p.substr(j), 10, limit);
+		j += high.consumed;
+		if (j >= p.size() || p[j] != '>')
+			return kNone;
+		i = j + 1;
+		const uint32_t a = add(ast::kind::num);
+		tree[a].low = low.value;
+		tree[a].high = high.consumed != 0 ? high.value : kUnbounded;
+		return a;
+	}
+
+	uint32_t atom(bool /*paren*/) {
+		const char c = p[i];
+		const bool before_paren = i + 1 < p.size() && p[i + 1] == '(';
+		if (ksh() && before_paren && (c == '@' || c == '*' || c == '+' || c == '?' || c == '!')) {
+			++i;
+			// `@(#I)` is the flag, as zsh reads it: the operator wraps nothing.
+			if (c == '@' && extended() && i + 1 < p.size() && p[i + 1] == '#')
+				return flags();
+			if (const uint32_t g = group(c); g != kNone || bad)
+				return g;
+			--i;
+			// Not a group after all: the operator as itself.
+		}
+		switch (c) {
+			case '\\':
+				if (i + 1 < p.size()) {
+					++i;
+					return literal_at();
+				}
+				++i;
+				return literal('\\');
+			case '?':
+				++i;
+				return add(ast::kind::any);
+			case '*':
+				++i;
+				return add(ast::kind::star);
+			case '[': {
+				size_t past = i;
+				bool well_formed = true;
+				std::ignore = pattern_detail::bracket(p, past, 0, well_formed);
+				if (!well_formed) {
+					++i;
+					return literal('[');
+				}
+				const uint32_t a = add(ast::kind::bracket);
+				tree[a].at = static_cast<uint32_t>(i);
+				i = past;
+				return a;
+			}
+			case '<':
+				if ((dialect & pattern_numeric) != 0) {
+					if (const uint32_t n = numeric(); n != kNone)
+						return n;
+				}
+				break;
+			case '#':
+				// A `#` with nothing to repeat.
+				if (extended()) {
+					bad = true;
+					return kNone;
+				}
+				break;
+			case '(':
+				if (extended() && i + 1 < p.size() && p[i + 1] == '#')
+					return flags();
+				if (const uint32_t g = group('\0'); g != kNone || bad)
+					return g;
+				++i;
+				return literal('(');
+			default:
+				break;
+		}
+		return literal_at();
+	}
+};
+
+} // namespace
+
+// --- the graph ---------------------------------------------------------------
+
+uint32_t extended_pattern::emit(const tl::vector<ast>& tree, uint32_t at, uint32_t next) noexcept {
+	if (_nodes.size() >= kMaxNodes) {
+		_too_big = true;
+		return next;
+	}
+	const ast a = tree[at];
+	const auto add = [&](node::kind what, uint32_t successor) {
+		node n;
+		n.what = what;
+		n.fold = a.fold;
+		n.next = successor;
+		_nodes.push_back(n);
+		return static_cast<uint32_t>(_nodes.size() - 1);
+	};
+	const auto children = [&](tl::vector<uint32_t>& out) {
+		for (uint32_t k = a.first; k != kNone; k = tree[k].sibling)
+			out.push_back(k);
+	};
+	switch (a.what) {
+		case ast::kind::empty:
+			return next;
+		case ast::kind::chr: {
+			const uint32_t n = add(node::kind::chr, next);
+			_nodes[n].value = a.value;
+			return n;
+		}
+		case ast::kind::any: return add(node::kind::any, next);
+		case ast::kind::star: return add(node::kind::star, next);
+		case ast::kind::at_start: return add(node::kind::at_start, next);
+		case ast::kind::at_end: return add(node::kind::at_end, next);
+		case ast::kind::bracket: {
+			const uint32_t n = add(node::kind::bracket, next);
+			_nodes[n].at = a.at;
+			return n;
+		}
+		case ast::kind::num: {
+			const uint32_t n = add(node::kind::num, next);
+			_nodes[n].low = a.low;
+			_nodes[n].high = a.high;
+			return n;
+		}
+		case ast::kind::seq: {
+			tl::vector<uint32_t> kids;
+			children(kids);
+			for (size_t k = kids.size(); k-- > 0;)
+				next = emit(tree, kids[k], next);
+			return next;
+		}
+		case ast::kind::alt: {
+			tl::vector<uint32_t> kids;
+			children(kids);
+			uint32_t start = emit(tree, kids.back(), next);
+			for (size_t k = kids.size() - 1; k-- > 0;) {
+				const uint32_t s = add(node::kind::split, 0);
+				const uint32_t first = emit(tree, kids[k], next);
+				_nodes[s].next = first;
+				_nodes[s].alt = start;
+				start = s;
+			}
+			return start;
+		}
+		case ast::kind::group: {
+			const uint16_t slot = static_cast<uint16_t>(2 * (a.group - 1));
+			const uint32_t close = add(node::kind::close, next);
+			_nodes[close].slot = static_cast<uint16_t>(slot + 1);
+			const uint32_t body = emit(tree, a.first, close);
+			const uint32_t open = add(node::kind::open, body);
+			_nodes[open].slot = slot;
+			return open;
+		}
+		case ast::kind::repeat: {
+			uint32_t tail = next;
+			if (a.high == kUnbounded) {
+				const uint32_t loop = add(node::kind::split, 0);
+				const uint32_t body = emit(tree, a.first, loop);
+				_nodes[loop].next = body;
+				_nodes[loop].alt = next;
+				tail = loop;
+			} else {
+				for (uint64_t k = a.low; k < a.high && !_too_big; ++k) {
+					const uint32_t s = add(node::kind::split, 0);
+					const uint32_t body = emit(tree, a.first, tail);
+					_nodes[s].next = body;
+					_nodes[s].alt = next;
+					tail = s;
+				}
+			}
+			for (uint64_t k = 0; k < a.low && !_too_big; ++k)
+				tail = emit(tree, a.first, tail);
+			return tail;
+		}
+		case ast::kind::exclude:
+		case ast::kind::negate: {
+			tl::vector<uint32_t> kids;
+			children(kids);
+			uint32_t main;
+			size_t from = 1;
+			if (a.what == ast::kind::negate) {
+				node star;
+				star.what = node::kind::star;
+				star.next = 0;
+				_nodes.push_back(star);
+				main = static_cast<uint32_t>(_nodes.size() - 1);
+				from = 0;
+			} else {
+				main = emit(tree, kids[0], 0);
+			}
+			tl::vector<uint32_t> excluded;
+			for (size_t k = from; k < kids.size(); ++k)
+				excluded.push_back(emit(tree, kids[k], 0));
+			const uint32_t span = add(node::kind::span, next);
+			_nodes[span].alt = main;
+			_nodes[span].low = _exclusions.size();
+			_nodes[span].high = excluded.size();
+			for (const uint32_t x : excluded)
+				_exclusions.push_back(x);
+			return span;
+		}
+	}
+	return next;
+}
+
+bool extended_pattern::compile(std::string_view pattern, uint8_t dialect) noexcept {
+	_pattern = pattern;
+	_nodes.clear();
+	_exclusions.clear();
+	_too_big = false;
+	tl::vector<ast> tree;
+	parser ps{pattern, dialect, tree};
+	uint32_t root = kNone;
+	if (!pattern.empty())
+		root = ps.alternation(false);
+	if (ps.bad || (root != kNone && ps.i != pattern.size())) {
+		_nodes.clear();
+		return false;
+	}
+	node end;
+	_nodes.push_back(end);  // node 0: the end of every program
+	_start = root == kNone ? 0 : emit(tree, root, 0);
+	_groups = ps.groups;
+	_backrefs = ps.any_backrefs;
+	_whole = ps.whole;
+	if (_too_big) {
+		_nodes.clear();
+		return false;
+	}
+	return true;
+}
+
+// --- matching ----------------------------------------------------------------
+
+struct extended_pattern::context {
+	std::string_view text;
+	size_t base;     // the first position a state is kept for
+	size_t limit;    // nothing reads at or past this
+	size_t width;    // limit - base + 1
+	size_t visited;  // this context's first word in _visited
+	size_t ends;     // and in _ends, when recording
+	bool record;     // collect every end rather than accept one
+	bool period;
+	bool ascii;
+};
+
+namespace {
+
+struct region {
+	tl::vector<uint64_t>& words;
+	size_t at;
+	size_t saved;
+	region(tl::vector<uint64_t>& w, size_t bits) : words(w), at(w.size()), saved(w.size()) {
+		const size_t count = (bits + 63) / 64;
+		words.resize(at + count);
+		if (count != 0)
+			std::memset(words.data() + at, 0, count * sizeof(uint64_t));
+	}
+	~region() { words.resize(saved); }
+	region(const region&) = delete;
+	region& operator=(const region&) = delete;
+};
+
+} // namespace
+
+bool extended_pattern::run(context& c, uint32_t start, size_t from) const noexcept {
+	const size_t stack_base = _stack.size();
+	const uint32_t log_base = static_cast<uint32_t>(_log.size());
+	const std::string_view text = c.text;
+	const auto rollback = [&](uint32_t to) {
+		while (_log.size() > to) {
+			_slots[_log.back().slot] = _log.back().value;
+			_log.pop_back();
+		}
+	};
+	const auto length_at = [&](size_t pos) -> size_t {
+		if (c.ascii)
+			return 1;
+		size_t length = 1;
+		std::ignore = pattern_detail::read_char(text, pos, length);
+		return length;
+	};
+	const auto value_at = [&](size_t pos, size_t& length) -> char32_t {
+		if (c.ascii) {
+			length = 1;
+			return static_cast<unsigned char>(text[pos]);
+		}
+		return pattern_detail::read_char(text, pos, length);
+	};
+	// A wildcard never takes a leading `.` of a name, when that is the rule.
+	const auto hidden = [&](size_t pos) { return c.period && pos == 0 && !text.empty() && text[0] == '.'; };
+
+	_stack.push_back({start, log_base, from, npos});
+	while (_stack.size() > stack_base) {
+		const choice ch = _stack.back();
+		_stack.pop_back();
+		rollback(ch.log);
+		uint32_t n = ch.node;
+		size_t pos = ch.pos;
+		if (ch.low != npos) {
+			// One position of a star's range; the next lower one waits below.
+			if (pos > ch.low) {
+				const size_t previous = c.ascii ? pos - 1 : grapheme::character_before(text, pos);
+				_stack.push_back({n, ch.log, previous < ch.low ? ch.low : previous, ch.low});
+			}
+			const node& after = _nodes[n];
+			if (after.what == node::kind::chr && after.fold == 0 && after.value < 0x80 &&
+			    (pos >= c.limit || static_cast<unsigned char>(text[pos]) != after.value))
+				continue;
+		}
+		for (;;) {
+			const size_t bit = static_cast<size_t>(n) * c.width + (pos - c.base);
+			uint64_t& word = _visited[c.visited + bit / 64];
+			const uint64_t mask = uint64_t{1} << (bit % 64);
+			if ((word & mask) != 0)
+				break;
+			word |= mask;
+			const node& x = _nodes[n];
+			bool ok = false;
+			switch (x.what) {
+				case node::kind::end:
+					if (c.record) {
+						const size_t e = pos - c.base;
+						_ends[c.ends + e / 64] |= uint64_t{1} << (e % 64);
+						break;
+					}
+					if (pos == c.limit) {
+						_stack.resize(stack_base);
+						return true;
+					}
+					break;
+				case node::kind::chr: {
+					if (pos >= c.limit)
+						break;
+					size_t length = 1;
+					const char32_t v = value_at(pos, length);
+					if (pos + length > c.limit)
+						break;
+					if (x.fold == 0)
+						ok = v == x.value;
+					else if (x.fold == 1)
+						ok = lower(v) == lower(x.value);
+					else
+						ok = v == x.value || (x.value >= 'a' && x.value <= 'z' && v == upper(x.value));
+					pos += length;
+					break;
+				}
+				case node::kind::any: {
+					if (pos >= c.limit || hidden(pos))
+						break;
+					const size_t length = length_at(pos);
+					ok = pos + length <= c.limit;
+					pos += length;
+					break;
+				}
+				case node::kind::bracket: {
+					if (pos >= c.limit || hidden(pos))
+						break;
+					size_t length = 1;
+					const char32_t v = value_at(pos, length);
+					if (pos + length > c.limit)
+						break;
+					size_t past = x.at;
+					bool well_formed = true;
+					ok = pattern_detail::bracket(_pattern, past, v, well_formed);
+					if (x.fold != 0 && lower(v) != upper(v)) {
+						// Either case of the subject, before any negation.
+						const bool negated = x.at + 1 < _pattern.size() &&
+						                     (_pattern[x.at + 1] == '!' || _pattern[x.at + 1] == '^');
+						const char32_t other = lower(v) == v ? upper(v) : lower(v);
+						size_t again = x.at;
+						const bool second = pattern_detail::bracket(_pattern, again, other, well_formed);
+						ok = negated ? ok && second : ok || second;
+					}
+					pos += length;
+					break;
+				}
+				case node::kind::star: {
+					const size_t high = hidden(pos) ? pos : c.limit;
+					if (x.next == 0 && !c.record) {
+						if (high == c.limit) {
+							pos = c.limit;
+							ok = true;
+						}
+						break;
+					}
+					_stack.push_back({x.next, static_cast<uint32_t>(_log.size()), high, pos});
+					break;
+				}
+				case node::kind::num: {
+					size_t run = 0;
+					while (pos + run < c.limit && text[pos + run] >= '0' && text[pos + run] <= '9')
+						++run;
+					uint64_t value = 0;
+					for (size_t length = 1; length <= run; ++length) {
+						const auto d = static_cast<uint64_t>(text[pos + length - 1] - '0');
+						value = value > (kUnbounded - 9) / 10 ? kUnbounded : value * 10 + d;
+						if (value >= x.low && value <= x.high)
+							_stack.push_back({x.next, static_cast<uint32_t>(_log.size()), pos + length, npos});
+					}
+					break;
+				}
+				case node::kind::split:
+					_stack.push_back({x.alt, static_cast<uint32_t>(_log.size()), pos, npos});
+					ok = true;
+					n = x.next;
+					continue;
+				case node::kind::open:
+				case node::kind::close:
+					_log.push_back({x.slot, _slots[x.slot]});
+					_slots[x.slot] = pos;
+					ok = true;
+					break;
+				case node::kind::at_start:
+					ok = pos == 0;
+					break;
+				case node::kind::at_end:
+					ok = pos == text.size();
+					break;
+				case node::kind::span: {
+					// Every end the main part reaches from here...
+					const size_t width = c.limit - pos + 1;
+					region visited(_visited, _nodes.size() * width);
+					region ends(_ends, width);
+					context sub{text, pos, c.limit, width, visited.at, ends.at, true, c.period, c.ascii};
+					std::ignore = run(sub, x.alt, pos);
+					// ...that no exclusion also matches, the longest tried first.
+					for (size_t e = 0; e < width; ++e) {
+						if ((_ends[ends.at + e / 64] & (uint64_t{1} << (e % 64))) == 0)
+							continue;
+						bool excluded = false;
+						for (uint64_t k = 0; k < x.high && !excluded; ++k) {
+							const size_t w = e + 1;
+							region seen(_visited, _nodes.size() * w);
+							context check{text, pos, pos + e, w, seen.at, 0, false, false, c.ascii};
+							excluded = run(check, _exclusions[x.low + k], pos);
+						}
+						if (!excluded)
+							_stack.push_back({x.next, static_cast<uint32_t>(_log.size()), pos + e, npos});
+					}
+					break;
+				}
+			}
+			if (!ok)
+				break;
+			n = x.next;
+		}
+	}
+	rollback(log_base);
+	return false;
+}
+
+bool extended_pattern::match(std::string_view text, size_t from, size_t to, bool period_is_special,
+                             pattern_captures* caps) const noexcept {
+	if (_nodes.empty())
+		return false;
+	for (size_t& s : _slots)
+		s = npos;
+	const size_t width = to - from + 1;
+	region visited(_visited, _nodes.size() * width);
+	const bool ascii = pattern_detail::ascii(text);
+	context c{text, from, to, width, visited.at, 0, false, period_is_special, ascii};
+	const uint32_t log_base = static_cast<uint32_t>(_log.size());
+	const bool matched = run(c, _start, from);
+	_log.resize(log_base);
+	if (matched && caps != nullptr) {
+		caps->backrefs = _backrefs;
+		caps->whole = _whole;
+		caps->count = _groups;
+		for (unsigned g = 0; g < _groups; ++g) {
+			caps->begin[g] = _slots[2 * g];
+			caps->end[g] = _slots[2 * g + 1];
+			if (caps->begin[g] == npos || caps->end[g] == npos)
+				caps->begin[g] = caps->end[g] = npos;
+		}
+		caps->match_begin = from;
+		caps->match_end = to;
+	}
+	return matched;
+}
+
+extended_pattern::ends extended_pattern::match_ends(std::string_view text, size_t from,
+                                                     size_t to) const noexcept {
+	ends out;
+	if (_nodes.empty())
+		return out;
+	const size_t width = to - from + 1;
+	region visited(_visited, _nodes.size() * width);
+	region found(_ends, width);
+	const bool ascii = pattern_detail::ascii(text);
+	context c{text, from, to, width, visited.at, found.at, true, false, ascii};
+	std::ignore = run(c, _start, from);
+	for (size_t e = 0; e < width; ++e) {
+		if ((_ends[found.at + e / 64] & (uint64_t{1} << (e % 64))) == 0)
+			continue;
+		if (out.shortest == no_end)
+			out.shortest = from + e;
+		out.longest = from + e;
+	}
+	return out;
+}
+
+bool needs_extended(std::string_view p, uint8_t dialect) noexcept {
+	if (dialect == 0)
+		return false;
+	const bool extended = (dialect & pattern_extended) != 0;
+	const bool ksh = (dialect & pattern_ksh) != 0;
+	const bool numeric = (dialect & pattern_numeric) != 0;
+	for (size_t i = 0; i < p.size(); ++i) {
+		const char c = p[i];
+		if (c == '\\') {
+			++i;
+			continue;
+		}
+		if (c == '[') {
+			size_t past = i;
+			bool well_formed = true;
+			std::ignore = pattern_detail::bracket(p, past, 0, well_formed);
+			if (well_formed)
+				i = past - 1;
+			continue;
+		}
+		if (extended && (c == '#' || c == '^' || c == '~'))
+			return true;
+		if (numeric && c == '<')
+			return true;
+		if (c == '(' && (dialect & pattern_groups) != 0)
+			return true;
+		if (ksh && i + 1 < p.size() && p[i + 1] == '(' &&
+		    (c == '@' || c == '*' || c == '+' || c == '?' || c == '!'))
+			return true;
+	}
+	return false;
+}
+
+namespace {
+
+// Four programs, the oldest replaced. Each keeps its own copy of the pattern,
+// which the program's brackets are read from.
+struct cache_entry {
+	tl::vector<char> key;
+	uint8_t dialect = 0;
+	bool valid = false;
+	bool live = false;
+	extended_pattern program;
+};
+constexpr size_t kCacheEntries = 4;
+cache_entry g_cache[kCacheEntries];
+size_t g_cache_next = 0;
+
+} // namespace
+
+const extended_pattern* extended_cached(std::string_view pattern, uint8_t dialect) noexcept {
+	for (cache_entry& e : g_cache) {
+		if (e.live && e.dialect == dialect && e.key.size() == pattern.size() &&
+		    (pattern.empty() || std::memcmp(e.key.data(), pattern.data(), pattern.size()) == 0))
+			return e.valid ? &e.program : nullptr;
+	}
+	cache_entry& e = g_cache[g_cache_next];
+	g_cache_next = (g_cache_next + 1) % kCacheEntries;
+	e.key.resize(pattern.size());
+	if (!pattern.empty())
+		std::memcpy(e.key.data(), pattern.data(), pattern.size());
+	e.dialect = dialect;
+	e.live = true;
+	e.valid = e.program.compile(std::string_view(e.key.data(), e.key.size()), dialect);
+	return e.valid ? &e.program : nullptr;
+}
+
+bool extended_match(std::string_view pattern, uint8_t dialect, std::string_view text,
+                    bool period_is_special, pattern_captures* caps) noexcept {
+	extended_pattern compiled;
+	if (!compiled.compile(pattern, dialect))
+		return false;
+	return compiled.match(text, 0, text.size(), period_is_special, caps);
+}
+
+} // namespace lesh::runtime
