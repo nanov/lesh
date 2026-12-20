@@ -176,8 +176,9 @@ TEST_F(HookArrays, IndirectionAndIsSetAndFilter) {
 	          "0\n1 3 b 3 1 0\n");
 }
 
-TEST_F(HookArrays, AnUnbuiltFlagIsABadSubstitution) {
-	EXPECT_NE(capture("a=(x y); echo ${(Q)a}").find("bad substitution"), std::string::npos);
+TEST_F(HookArrays, AFlagZshDoesNotHaveIsAnErrorInFlags) {
+	EXPECT_NE(capture("a=(x y); echo ${(Y)a}").find("error in flags near position 4"),
+	          std::string::npos);
 }
 
 TEST_F(HookArrays, SetDashAAssignsAnArray) {

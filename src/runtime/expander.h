@@ -12,6 +12,7 @@
 #include "syntax/lexer.h"
 
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 namespace lesh::runtime {
@@ -107,6 +108,17 @@ public:
 	// query about options, which is why it belongs on this port rather than
 	// reaching into shell state - the expander must not know what an option is.
 	[[nodiscard]] virtual std::string_view option_flags() const = 0;
+	// zsh's `${(t)name}`: the words describing the parameter's type and
+	// attributes, joined by `-` - `scalar`, `array-local`, `integer-export` -
+	// written into `out`. Zero when `name` is not set, or when the port does
+	// not say. Read only by the flag, so it costs nothing anywhere else.
+	[[nodiscard]] virtual size_t describe_parameter(std::string_view name, char* out,
+	                                                size_t capacity) const {
+		(void)name;
+		(void)out;
+		(void)capacity;
+		return 0;
+	}
 };
 
 // What a command substitution DID. Three answers, not two.
@@ -167,6 +179,15 @@ public:
 	// print nothing: the expander cannot decide that without a status back.
 	[[nodiscard]] virtual bool assign_parameter(std::string_view name,
 	                                            std::string_view value) = 0;
+	// zsh's `${(A)name=word}`: `name` becomes an Array of `elements`. False
+	// when refused, reported by the assigner as assign_parameter's are; the
+	// default refuses quietly, for an assigner that has no Arrays.
+	[[nodiscard]] virtual bool assign_array(std::string_view name,
+	                                        std::span<const std::string_view> elements) {
+		(void)name;
+		(void)elements;
+		return false;
+	}
 };
 
 // What a caller wants expanded into a single VALUE rather than into a field list.
@@ -689,10 +710,13 @@ private:
 	                                          uint32_t depth) noexcept;
 	// Words brace expansion has made for the current word; capped (#283).
 	size_t _brace_words = 0;
+	// `given`, when not null, is the value subscripted instead of `name`'s:
+	// a nested expansion's words (`${${(@)a}[2]}`).
 	[[nodiscard]] expansion_status select_subscripts(std::string_view name,
 	                                                 std::string_view subscripts,
 	                                                 bool inside_double_quotes,
-	                                                 selection& out) noexcept;
+	                                                 selection& out,
+	                                                 const parameter_value* given = nullptr) noexcept;
 	bool emit_elements(array_view elements, uint32_t first, uint32_t last, bool as_fields,
 	                   expand_context ctx, tl::arena_array<std::string_view>& out) noexcept;
 	// zsh's per-expansion switches (#351): `${=x}` and `$=x` split as under
@@ -748,6 +772,48 @@ private:
 	                                  tl::arena_array<std::string_view>& out,
 	                                  expansion_status& status, bool& no_content) noexcept;
 	[[nodiscard]] bool expand_is_set(std::string_view spec) noexcept;
+
+	// zsh's parameter expansion flags. Everything below is reached only from
+	// expand_flagged and from the two forms that share its evaluation - an
+	// operator on a whole Array, and `${:-word}` with no name - so a plain
+	// `$x` pays for none of it. See the comment on expand_flagged.
+	struct flag_spec;
+	using word_list = tl::arena_array<std::string_view>;
+	[[nodiscard, gnu::noinline]] bool expand_with_flags(const flag_spec& f, std::string_view rest,
+	                                                    expand_context ctx,
+	                                                    tl::arena_array<std::string_view>& out,
+	                                                    expansion_status& status,
+	                                                    bool& no_content) noexcept;
+	[[nodiscard]] bool parse_parameter_flags(std::string_view body, flag_spec& f,
+	                                         size_t& at) noexcept;
+	[[nodiscard]] bool flag_argument(std::string_view body, size_t& at, bool dollar_name, bool escapes,
+	                                 std::string_view& arg) noexcept;
+	[[nodiscard]] expansion_status expand_to_list(std::string_view text, expand_context ctx,
+	                                              word_list& words, bool& is_array) noexcept;
+	[[nodiscard]] bool fetch_parameter(std::string_view name, std::string_view subscripts,
+	                                   bool double_quoted, word_list& words, bool& is_array,
+	                                   bool& found, bool& as_fields,
+	                                   expansion_status& status) noexcept;
+	[[nodiscard]] std::string_view pin(std::string_view bytes) noexcept;
+	[[nodiscard]] std::string_view join_words(const word_list& words, std::string_view sep) noexcept;
+	[[nodiscard]] std::string_view match_operator(std::string_view word, std::string_view pattern,
+	                                              bool prefix, bool longest,
+	                                              const flag_spec& f) noexcept;
+	[[nodiscard]] std::string_view replace_flagged(std::string_view word,
+	                                               std::string_view pattern,
+	                                               replace_kind kind, std::string_view with,
+	                                               const flag_spec& f) noexcept;
+	void emit_flag_words(const word_list& words, bool is_array, bool separate, bool glob,
+	                     expand_context ctx, tl::arena_array<std::string_view>& out,
+	                     bool& no_content) noexcept;
+	void emit_positional_elements(size_t first, size_t last, expand_context ctx,
+	                              tl::arena_array<std::string_view>& out) noexcept;
+	// Set while expand_to_list collects a nested level's words: every Array
+	// is laid out one word per element, as `"${(@)a}"` is, whatever the
+	// quoting - the level above decides what to join. And whether what was
+	// collected was an Array.
+	bool _keep_elements = false;
+	bool _list_is_array = false;
 	[[nodiscard]] bool expand_nested(std::string_view pbody, expand_context ctx,
 	                                 tl::arena_array<std::string_view>& out,
 	                                 expansion_status& status, bool& no_content) noexcept;

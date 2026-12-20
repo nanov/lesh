@@ -565,12 +565,15 @@ TEST_F(ExpanderArray, ASubscriptThatRewritesTheArrayIsReadAfterIt) {
 	EXPECT_EQ(expand("echo ${g[$((h=2))]}", false), (strings{"echo", "b"}));
 }
 
-TEST_F(ExpanderArray, AWholeArrayPatternOperatorIsRefused) {
-	set("f", {"abc"});
-	testing::internal::CaptureStderr();
-	(void)expand("echo ${f#a}", false);
-	(void)testing::internal::GetCapturedStderr();
-	EXPECT_TRUE(fatal);
+// zsh's: a pattern operator on a whole Array applies to each element, and
+// inside double quotes without `[@]` to the joined value.
+TEST_F(ExpanderArray, AWholeArrayPatternOperatorAppliesToEachElement) {
+	set("f", {"abc", "axy", "b"});
+	EXPECT_EQ(expand("echo ${f#a} ${f%y} ${f/a/Z} ${f//[bx]/_}", true),
+	          (strings{"echo", "bc", "xy", "b", "abc", "ax", "b", "Zbc", "Zxy", "b", "a_c", "a_y",
+	                   "_"}));
+	EXPECT_EQ(expand("echo \"${f#a}\" \"${f[@]#a}\"", true),
+	          (strings{"echo", "bc axy b", "bc", "xy", "b"}));
 	EXPECT_EQ(expand("echo ${f[1]#a}", false), (strings{"echo", "bc"}));
 }
 

@@ -975,6 +975,61 @@ bool shell_state::assign_parameter(std::string_view name, std::string_view value
 	return true;
 }
 
+bool shell_state::assign_array(std::string_view name,
+                               std::span<const std::string_view> elements) {
+	// `${(A)name=word}`: worded as an array assignment's refusals are.
+	return set_array(name, elements);
+}
+
+// `${(t)name}` (zsh's paramsubst order): the type, then `local`, the
+// justification and case attributes, `readonly`, `tied`, `export`, `unique`
+// and `special`.
+size_t shell_state::describe_parameter(std::string_view name, char* out,
+                                       size_t capacity) const {
+	parameter_value v;
+	if (!lookup_value(name, v))
+		return 0;
+	size_t n = 0;
+	const auto put = [&](std::string_view word) {
+		if (n != 0 && n < capacity)
+			out[n++] = '-';
+		for (const char c : word)
+			if (n < capacity)
+				out[n++] = c;
+	};
+	const uint8_t attrs = attributes(name);
+	std::string_view scalar;
+	std::string_view array;
+	const bool special_pair = write_hooks::special_tie(name, scalar, array);
+	const bool integer = (attrs & attr_integer) != 0 || name == "OPTIND" || name == "LINENO" ||
+	                     name == "RANDOM" || name == "SECONDS";
+	put(v.is_array ? "array" : integer ? "integer" : "scalar");
+	if (is_local(name))
+		put("local");
+	if ((attrs & attr_left) != 0)
+		put("left");
+	if ((attrs & attr_right) != 0)
+		put("right_blanks");
+	if ((attrs & attr_zero) != 0)
+		put("right_zeros");
+	if ((attrs & attr_lower) != 0)
+		put("lower");
+	if ((attrs & attr_upper) != 0)
+		put("upper");
+	if (is_readonly(name))
+		put("readonly");
+	if (special_pair || (attrs & attr_tied) != 0)
+		put("tied");
+	if (is_exported(name))
+		put("export");
+	if ((attrs & attr_unique) != 0)
+		put("unique");
+	if (special_pair || name == "IFS" || name == "HOME" || name == "OPTIND" || name == "LINENO" ||
+	    name == "RANDOM" || name == "SECONDS" || name == "PS1" || name == "OPTARG")
+		put("special");
+	return n;
+}
+
 bool shell_state::set(std::string_view name, std::string_view value) {
 	return set_variable(name, value, nullptr, 1);
 }

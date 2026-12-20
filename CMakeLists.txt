@@ -796,6 +796,7 @@ add_executable(lesh_tests
 	tests/unit/typeset_tests.cpp
 	tests/unit/emulate_tests.cpp
 	tests/unit/hook_array_tests.cpp
+	tests/unit/parameter_flag_tests.cpp
 	tests/unit/conditional_tests.cpp
 	tests/unit/arithmetic_tests.cpp
 	tests/unit/builtin_registry_tests.cpp
