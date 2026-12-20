@@ -39,6 +39,7 @@
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -98,6 +99,27 @@ struct command_kind_memo {
 };
 
 // zsh's buffer stack (#374): one line `push-line` set aside, with its cursor.
+// zsh's default `$WORDCHARS`, and the 256-bit table of word bytes for a
+// value: alphanumerics and the bytes at or above 0x80 always, the value's
+// bytes besides (#374).
+inline constexpr std::string_view kDefaultWordChars = "*?_-.[]~=/&;!#$%^(){}<>";
+
+constexpr std::array<std::uint64_t, 4> word_chars_table(std::string_view chars) noexcept {
+	std::array<std::uint64_t, 4> bits{0, 0, ~std::uint64_t{0}, ~std::uint64_t{0}};
+	const auto set = [&bits](unsigned char c) {
+		bits[c >> 6] |= std::uint64_t{1} << (c & 63);
+	};
+	for (unsigned c = 0; c < 10; ++c)
+		set(static_cast<unsigned char>('0' + c));
+	for (unsigned c = 0; c < 26; ++c) {
+		set(static_cast<unsigned char>('a' + c));
+		set(static_cast<unsigned char>('A' + c));
+	}
+	for (const char c : chars)
+		set(static_cast<unsigned char>(c));
+	return bits;
+}
+
 struct pushed_line {
 	tl::small_string text;
 	std::size_t cursor = 0;
@@ -270,6 +292,13 @@ struct lesh_registry {
 	lesh::tl::vector<lesh::tl::small_string> keymap_ids;
 	// `lesh_keymap_bind`'s scratch for one entry's encoded keys, reused.
 	lesh::tl::small_string key_scratch;
+
+	// zsh's WORD CHARACTERS (#374), one bit per byte: alphanumerics, every
+	// byte at or above 0x80, and `$WORDCHARS`. Pushed by `lesh_word_chars_set`
+	// when the shell's variable changes; the word motions test a bit and never
+	// ask the host. Starts as zsh's default.
+	std::array<std::uint64_t, 4> word_chars =
+		lesh::leshper::word_chars_table(lesh::leshper::kDefaultWordChars);
 
 	// THE COMPLETION SETTINGS (#371), written by `lesh_complete_setting_set`
 	// (`lesh.complete{}`) and read by a field load: the completer through its

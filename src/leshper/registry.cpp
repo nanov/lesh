@@ -241,33 +241,28 @@ std::size_t word_end_next(std::string_view text, std::size_t at, bool big) noexc
 // `iswalnum`: a run of Cyrillic or CJK stays one word, and a typographic symbol
 // that zsh would split on does not split here.
 
-constexpr std::string_view kDefaultWordChars = "*?_-.[]~=/&;!#$%^(){}<>";
+using word_table = std::array<std::uint64_t, 4>;
 
-// `$WORDCHARS`, read once per motion - a lookup in the shell's table, borrowed
-// - and its default when unset. Set and empty is empty, as in zsh.
-std::string_view word_chars_of(const lesh_editor* editor) noexcept {
-	std::string_view value;
-	if (editor->registry != nullptr && editor->registry->host != nullptr
-	    && editor->registry->host->variable("WORDCHARS", value))
-		return value.data() != nullptr ? value : std::string_view{};
-	return kDefaultWordChars;
+constexpr word_table kDefaultWordTable =
+	lesh::leshper::word_chars_table(lesh::leshper::kDefaultWordChars);
+
+// The table `lesh_word_chars_set` last pushed - a field load, never a question
+// to the host - and the default for an editor with no registry.
+const word_table& word_chars_of(const lesh_editor& editor) noexcept {
+	return editor.registry != nullptr ? editor.registry->word_chars : kDefaultWordTable;
 }
 
 // Whether the cluster starting at `at` is a word cluster. Its first byte
 // decides: a cluster's lead code point is the base, and a combining mark after
 // it never changes which side of a word boundary the cluster is on.
-bool shell_word_at(std::string_view text, std::size_t at, std::string_view chars) noexcept {
+bool shell_word_at(std::string_view text, std::size_t at, const word_table& chars) noexcept {
 	const unsigned char c = static_cast<unsigned char>(text[at]);
-	if (c >= 0x80)
-		return true;
-	if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
-		return true;
-	return chars.find(static_cast<char>(c)) != std::string_view::npos;
+	return ((chars[c >> 6] >> (c & 63)) & 1) != 0;
 }
 
 // `backward-word`: back over separators, then back over the word.
 std::size_t shell_word_prev(std::string_view text, std::size_t at,
-                            std::string_view chars) noexcept {
+                            const word_table& chars) noexcept {
 	std::size_t p = snap_back(text, at);
 	while (p > 0) {
 		const std::size_t back = lesh::grapheme::prev_boundary(text, p);
@@ -286,7 +281,7 @@ std::size_t shell_word_prev(std::string_view text, std::size_t at,
 
 // `emacs-forward-word`: forward over separators, then over the word.
 std::size_t shell_word_end_next(std::string_view text, std::size_t at,
-                                std::string_view chars) noexcept {
+                                const word_table& chars) noexcept {
 	const std::size_t size = text.size();
 	std::size_t p = snap_back(text, at);
 	while (p < size && !shell_word_at(text, p, chars))
@@ -1194,10 +1189,10 @@ int32_t lesh_position_move(lesh_editor* editor, size_t from, lesh_motion motion,
 		*out = word_end_next(text, at, true);
 		return LESH_OK;
 	case LESH_MOTION_SHELL_WORD_PREV:
-		*out = shell_word_prev(text, at, word_chars_of(editor));
+		*out = shell_word_prev(text, at, word_chars_of(*editor));
 		return LESH_OK;
 	case LESH_MOTION_SHELL_WORD_END_NEXT:
-		*out = shell_word_end_next(text, at, word_chars_of(editor));
+		*out = shell_word_end_next(text, at, word_chars_of(*editor));
 		return LESH_OK;
 	}
 	return LESH_ERR_INVAL;  // an enumerator from a newer header than this build
@@ -1240,7 +1235,7 @@ int32_t lesh_span_at(lesh_editor* editor, size_t at, lesh_span which,
 		break;
 	case LESH_SPAN_SHELL_WORD: {
 		const std::string_view text{editor->staged};
-		const std::string_view chars = word_chars_of(editor);
+		const word_table& chars = word_chars_of(*editor);
 		const std::size_t p = snap_back(text, at);
 		*start_out = p;
 		*end_out = p;
@@ -1778,6 +1773,15 @@ int32_t lesh_complete_setting_set(lesh_registry* registry, const char* name, siz
 		return LESH_ERR_INVAL;
 	return setting_answer(lesh::leshper::set_completion_setting(
 		registry->completion, view_of(name, name_len), view_of(value, value_len)));
+}
+
+int32_t lesh_word_chars_set(lesh_registry* registry, const char* chars, size_t length) {
+	if (registry == nullptr || (chars == nullptr && length != 0))
+		return LESH_ERR_INVAL;
+	registry->word_chars = chars == nullptr
+		? lesh::leshper::word_chars_table(lesh::leshper::kDefaultWordChars)
+		: lesh::leshper::word_chars_table(std::string_view{chars, length});
+	return LESH_OK;
 }
 
 int32_t lesh_complete_setting_get(lesh_registry* registry, const char* name, size_t name_len,

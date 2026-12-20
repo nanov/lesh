@@ -577,6 +577,7 @@ private:
 	// Nothing until the startup files have run; after that, one integer
 	// compare when neither variable was written.
 	void apply_history_settings();
+	void apply_word_chars();
 	// Opens both stores in `_history_dir`, now.
 	void open_history();
 	// The owed first open (#356), if it is still owed: for whatever needs the
@@ -761,6 +762,9 @@ private:
 	// (empty: none).
 	bool _history_ready = false;
 	std::uint64_t _history_applied = 0;
+	// The WORDCHARS generation the editor was last pushed (#374); none yet, so
+	// the first boundary pushes an inherited value.
+	std::uint64_t _word_chars_applied = UINT64_MAX;
 	tl::small_string _history_dir;
 	// The first open, owed to the idle work (#356); whether any open has run;
 	// whether `_history_dir` is one the user named, for the one warning.
@@ -1187,6 +1191,7 @@ void session::refresh_prompt() {
 	// `lesh.opt.autosuggest = false`, from whichever door, take effect here.
 	apply_editor_settings();
 	apply_history_settings();
+	apply_word_chars();
 	// AND THE VISIT (#251), at the same boundary for the same reason: a `cd`,
 	// a `z`, a sourced script that moved, a bound function that moved - every
 	// way the shell's directory changes ends here.
@@ -1288,6 +1293,24 @@ void session::attach_history_watch() {
 			static_cast<history_recorder*>(userdata)->drain_watch();
 		},
 		_providers.recorder);
+}
+
+// `$WORDCHARS` PUSHED, never pulled (#374): the editor holds a table of word
+// bytes and its motions test a bit of it. The variable's write hook moves a
+// generation, and this boundary - which every command ends at - hands the
+// editor the new table, or zsh's default when the variable is unset.
+void session::apply_word_chars() {
+	const std::uint64_t generation = _state.editor_settings_generation();
+	if (generation == _word_chars_applied) [[likely]]
+		return;
+	_word_chars_applied = generation;
+	lesh_registry& actions = context_of(_loop.editor()).actions();
+	std::string_view chars;
+	if (_state.lookup(std::string_view{"WORDCHARS"}, chars))
+		(void)lesh_word_chars_set(&actions, chars.data() != nullptr ? chars.data() : "",
+		                          chars.size());
+	else
+		(void)lesh_word_chars_set(&actions, nullptr, 0);
 }
 
 void session::apply_history_settings() {

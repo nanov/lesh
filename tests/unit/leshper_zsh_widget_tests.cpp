@@ -30,7 +30,7 @@ using namespace lesh::leshper;
 
 namespace {
 
-// A host with a history (newest first), an optional `$WORDCHARS`, and a
+// A host with a history (newest first) and a
 // completer that offers `candidates` over the whole buffer.
 class widget_host final : public host {
 public:
@@ -66,23 +66,14 @@ public:
 		}
 		return false;
 	}
-	[[nodiscard]] bool variable(std::string_view name, std::string_view& out) const override {
-		++variable_reads;
-		if (name != "WORDCHARS" || !word_chars.has_value())
-			return false;
-		out = *word_chars;
-		return true;
-	}
 
 	std::vector<std::string> history;
-	std::optional<std::string> word_chars;
 	std::vector<pager_candidate> candidates;
 	std::size_t completing_length = 0;
 	std::size_t history_questions = 0;
 	std::vector<std::string> queries;
 	std::vector<bool> fresh;
 	std::string held_query;
-	mutable std::size_t variable_reads = 0;
 };
 
 std::string text_of(const state& s) { return std::string(s.buffer.text()); }
@@ -146,17 +137,42 @@ TEST(LeshperZshWords, BackwardWordUsesTheDefaultWordcharsWhenItIsUnset) {
 	EXPECT_EQ(cursor_of(s), 0u);
 }
 
-TEST(LeshperZshWords, WordcharsIsReadWhenTheActionRunsAndEmptyIsEmpty) {
+TEST(LeshperZshWords, ThePushedWordcharsIsWhatTheNextPressUsesAndEmptyIsEmpty) {
 	widget_host door;
-	door.word_chars = "";
 	state s = with(door, "echo foo/bar");
+	lesh_registry& reg = context_of(s).actions();
+	ASSERT_EQ(lesh_word_chars_set(&reg, "", 0), LESH_OK);
 	run(s, "backward_word");
 	EXPECT_EQ(cursor_of(s), 9u) << "with no $WORDCHARS a slash separates";
-	door.word_chars = "/";
+	ASSERT_EQ(lesh_word_chars_set(&reg, "/", 1), LESH_OK);
 	s.cursor = position::from_byte_offset(12);
 	run(s, "backward_word");
 	EXPECT_EQ(cursor_of(s), 5u) << "a new value is seen at the next press";
-	EXPECT_GT(door.variable_reads, 0u);
+	ASSERT_EQ(lesh_word_chars_set(&reg, "", 0), LESH_OK);
+	ASSERT_EQ(lesh_word_chars_set(&reg, nullptr, 0), LESH_OK);
+	s.cursor = position::from_byte_offset(12);
+	run(s, "backward_word");
+	EXPECT_EQ(cursor_of(s), 5u) << "null is unset: zsh's default, which has `/`";
+}
+
+TEST(LeshperZshWords, TheSetterBuildsOneBitPerByte) {
+	lesh_registry reg;
+	EXPECT_EQ(reg.word_chars, word_chars_table(kDefaultWordChars)) << "starts as zsh's default";
+	ASSERT_EQ(lesh_word_chars_set(&reg, ",", 1), LESH_OK);
+	const auto has = [&reg](unsigned char c) {
+		return ((reg.word_chars[c >> 6] >> (c & 63)) & 1) != 0;
+	};
+	EXPECT_TRUE(has(','));
+	EXPECT_FALSE(has('/')) << "a value replaces the default, it does not add to it";
+	EXPECT_FALSE(has(' '));
+	EXPECT_TRUE(has('a') && has('Z') && has('0') && has('9'));
+	EXPECT_TRUE(has(0x80) && has(0xFF)) << "non-ASCII is always a word byte";
+	EXPECT_FALSE(has('_'));
+	EXPECT_EQ(lesh_word_chars_set(&reg, nullptr, 1), LESH_ERR_INVAL);
+	EXPECT_EQ(lesh_word_chars_set(nullptr, ",", 1), LESH_ERR_INVAL);
+	EXPECT_TRUE(has(',')) << "a refused call writes nothing";
+	ASSERT_EQ(lesh_word_chars_set(&reg, nullptr, 0), LESH_OK);
+	EXPECT_EQ(reg.word_chars, word_chars_table(kDefaultWordChars));
 }
 
 TEST(LeshperZshWords, ACharacterOutsideWordcharsSeparatesAndACountRepeats) {
@@ -168,8 +184,8 @@ TEST(LeshperZshWords, ACharacterOutsideWordcharsSeparatesAndACountRepeats) {
 
 TEST(LeshperZshWords, NonAsciiIsAWordCharacter) {
 	widget_host door;
-	door.word_chars = "";
 	state s = with(door, "x \xD0\xB4\xD0\xB0\xE2\x80\x94y");  // "x да—y"
+	ASSERT_EQ(lesh_word_chars_set(&context_of(s).actions(), "", 0), LESH_OK);
 	run(s, "backward_word");
 	EXPECT_EQ(cursor_of(s), 2u) << "the em dash is non-ASCII and joins the word";
 }

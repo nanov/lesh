@@ -319,8 +319,8 @@ typedef enum lesh_motion {
 	 *
 	 * zsh's words: a cluster is a WORD cluster when its first code point is an
 	 * ASCII letter or digit, any non-ASCII code point (the class rule above), or
-	 * a character of `$WORDCHARS` - read from the host when the motion runs,
-	 * `*?_-.[]~=/&;!#$%^(){}<>` when it is unset. Everything else, blanks and
+	 * a character of `$WORDCHARS` - the table `lesh_word_chars_set` last
+	 * pushed, `*?_-.[]~=/&;!#$%^(){}<>` when it is unset. Everything else, blanks and
 	 * newlines included, separates words.
 	 *
 	 * PREV is `backward-word`: back over separators, then over the word, to its
@@ -745,6 +745,14 @@ int32_t lesh_complete_setting_get(lesh_registry* registry, const char* name, siz
 /* The default value of `name`, as `_get` would copy it out of a fresh registry. */
 int32_t lesh_complete_setting_default(const char* name, size_t name_len, char* out,
                                       size_t capacity, size_t* length_out);
+
+/* zsh's `$WORDCHARS` (#374), PUSHED and never pulled: the host calls this when
+ * the variable is written or unset, and once at startup for an inherited
+ * value, and the word motions (LESH_MOTION_SHELL_WORD_*, LESH_SPAN_SHELL_WORD)
+ * test a bit of the table it builds. `chars` null is "unset": zsh's default,
+ * `*?_-.[]~=/&;!#$%^(){}<>`. Set and empty is empty. Letters, digits and every
+ * byte at or above 0x80 are word characters whatever it says. */
+int32_t lesh_word_chars_set(lesh_registry* registry, const char* chars, size_t length);
 
 /* The half-open byte range of the buffer the candidates replace - what
  * `lesh_pager_open` wants.

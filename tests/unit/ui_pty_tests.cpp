@@ -4242,6 +4242,39 @@ TEST(UiPty, EditCommandLineRunsTheEditorOnTheLineAndTakesBackWhatItWrote) {
 	EXPECT_TRUE(shell.wait_for("visual-10")) << shell.seen();
 }
 
+// `$WORDCHARS` is pushed to the editor when the shell writes it (#374): Alt-b
+// stops where the value says from the next line on, and unset is the default.
+// The `$((7))` makes what the line prints differ from what was typed.
+TEST(UiPty, WordcharsWrittenByTheShellMovesAltBsStop) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+
+	// A digit per round, so each round's line and output are its own.
+	const auto round = [&shell](char digit) {
+		const std::string typed = std::string{"$(("} + digit + "))-ab/cd";
+		shell.type("echo " + typed);
+		EXPECT_TRUE(shell.wait_for_uncoloured(typed)) << shell.seen();
+		shell.type("\x1b" "bX\r");
+	};
+	round('7');
+	EXPECT_TRUE(shell.wait_for("X7-ab/cd"))
+		<< "the default set holds $ ( ) - /: one word" << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+
+	shell.type("WORDCHARS=''\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << shell.seen();
+	round('8');
+	EXPECT_TRUE(shell.wait_for("8-ab/Xcd")) << "empty: the slash separates" << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << shell.seen();
+
+	shell.type("unset WORDCHARS\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 5)) << shell.seen();
+	round('9');
+	EXPECT_TRUE(shell.wait_for("X9-ab/cd")) << "unset is the default again" << shell.seen();
+}
+
 TEST(UiPty, ClearScreenClearsAndRepaintsThePromptAndTheLine) {
 	const scratch_home home{kRc};
 	shell_on_a_pty shell{home};

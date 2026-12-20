@@ -75,9 +75,6 @@ public:
 
 	[[nodiscard]] std::uint32_t classify_command(std::string_view name) const override;
 
-	// The shell's own variable, through `shell_knowledge::variable` (#374).
-	[[nodiscard]] bool variable(std::string_view name, std::string_view& out) const override;
-
 	[[nodiscard]] bool carry_out(const leshper::want_completion& what,
 	                             leshper::completion_candidates& answer) override;
 

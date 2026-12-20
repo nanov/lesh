@@ -98,6 +98,10 @@ bool is_history_setting(std::string_view name) noexcept {
 	return name == "SAVEHIST" || name == "LESH_HISTDIR";
 }
 
+bool is_editor_setting(std::string_view name) noexcept {
+	return name == "WORDCHARS";
+}
+
 namespace {
 struct special_pair {
 	std::string_view scalar;
@@ -123,7 +127,8 @@ bool special_tie(std::string_view name, std::string_view& scalar,
 
 // Whether `name` is one a write must do more than store (#327): the line
 // editor's four (editor_console::variable_named), OPTIND, PATH, FUNCNEST, the
-// history settings (is_count_variable, is_history_setting) and both sides of
+// history settings (is_count_variable, is_history_setting), the editor's
+// WORDCHARS (is_editor_setting, #374) and both sides of
 // zsh's special ties (special_tie, #367). The exact set
 // rather than a looser precheck, and every name added to any of those lists
 // must be added here, or its hook stops running on assignment.
@@ -150,6 +155,7 @@ bool special_tie(std::string_view name, std::string_view& scalar,
 		case 8:
 			return name == "FUNCNEST" || name == "SAVEHIST" || name == "HISTSIZE" ||
 			       name == "MAILPATH" || name == "mailpath";
+		case 9:  return name == "WORDCHARS";
 		case 11: return name == "MODULE_PATH" || name == "module_path";
 		case 12: return name == "LESH_HISTDIR";
 		default: return false;
@@ -162,6 +168,7 @@ namespace {
 
 using write_hooks::has_write_hook;
 using write_hooks::is_count_variable;
+using write_hooks::is_editor_setting;
 using write_hooks::is_history_setting;
 
 } // namespace
@@ -1267,6 +1274,7 @@ bool shell_state::unset(std::string_view name) {
 		if (name == "FUNCNEST")
 			note_function_nest(nullptr);
 		note_history_setting(name, nullptr);
+		note_editor_setting(name);
 		note_write(in_environment(*it));
 		if (it->array_slot != 0)
 			release_array(*it);
@@ -1330,6 +1338,7 @@ bool shell_state::run_assignment_hooks(std::string_view name, std::string_view v
 	if (refuse_history_value(name, value))
 		return false;
 	note_history_setting(name, &value);
+	note_editor_setting(name);
 	return true;
 }
 
@@ -1344,6 +1353,11 @@ bool shell_state::refuse_history_value(std::string_view name, std::string_view v
 	t_refusal_text.append("' is not a non-negative integer");
 	t_refusal = t_refusal_text.c_str();
 	return true;
+}
+
+void shell_state::note_editor_setting(std::string_view name) noexcept {
+	if (is_editor_setting(name))
+		++_editor_settings_generation;
 }
 
 void shell_state::note_history_setting(std::string_view name,
@@ -1573,6 +1587,7 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 			_commands.clear();
 		if (name == "FUNCNEST")
 			note_function_nest(nullptr);
+		note_editor_setting(name);
 	}
 	// A hook's Array (#368): `precmd_functions` and the rest mark their hook
 	// as possibly in use. Past the ten bytes of `_functions` itself.
@@ -2683,8 +2698,10 @@ void shell_state::run_rebinding_hooks(std::string_view name, const std::string_v
 		_commands.clear();
 	else if (name == "FUNCNEST")
 		note_function_nest(value);
-	else
+	else {
 		note_history_setting(name, value);
+		note_editor_setting(name);
+	}
 }
 
 bool shell_state::make_local(std::string_view name) {
