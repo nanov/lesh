@@ -664,6 +664,12 @@ private:
 	[[nodiscard, gnu::noinline]] expansion_status expand_switched(
 		std::string_view spec, bool braced, expand_context ctx,
 		tl::arena_array<std::string_view>& out) noexcept;
+	// An unbraced `$=x` or `$~x` at `text[at]`, the first switch, expanded:
+	// where lexing goes on, or zero when the bytes are text - under
+	// posixidentifiers, or with no parameter after the switches.
+	[[nodiscard, gnu::noinline]] size_t expand_unbraced_switch(
+		std::string_view text, size_t at, expand_context ctx,
+		tl::arena_array<std::string_view>& out, expansion_status& status) noexcept;
 	// Where an unbraced `$=x` or `$~x` ends in `text`, its subscript or the
 	// name `$=#x` counts included; `at` is the first switch. Zero when what
 	// follows the switches is not a parameter, and the bytes stay text.
@@ -673,6 +679,13 @@ private:
 	// either end that a separator leaves - `"${=x}"` on ` a ` is three fields.
 	void split_quoted(std::string_view value, expand_context ctx,
 	                  tl::arena_array<std::string_view>& out) noexcept;
+	// A `${...}` body the parse refused that is one of the forms not opening
+	// with a name: the switches (#351) and the index list (#348). False when
+	// it is none of them, and the caller reports a bad substitution.
+	[[nodiscard, gnu::noinline]] bool expand_unnamed(std::string_view pbody, expand_context ctx,
+	                                                 tl::arena_array<std::string_view>& out,
+	                                                 expansion_status& status,
+	                                                 bool& no_content) noexcept;
 	// bash's `${!a[@]}` and `${!a[*]}` (#348); `spec` is the body after `!`.
 	// False when it is not that shape.
 	[[nodiscard, gnu::noinline]] bool expand_indices(std::string_view spec, expand_context ctx,

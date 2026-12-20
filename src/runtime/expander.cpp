@@ -1762,6 +1762,26 @@ void expander::each_argument(expand_context ctx, tl::arena_array<std::string_vie
 	return expansion_status::ok;
 }
 
+bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
+                              tl::arena_array<std::string_view>& out, expansion_status& status,
+                              bool& no_content) noexcept {
+	// `${=x}`, `${~x}` and their doubles (#351); the inner expansion says
+	// whether there was content.
+	if (pbody.size() > 1 && (pbody[0] == '=' || pbody[0] == '~') &&
+	    pbody.find_first_not_of("=~") != std::string_view::npos) {
+		const expansion_status switched = expand_switched(pbody, true, ctx, out);
+		if (switched != expansion_status::ok)
+			status = switched;
+		no_content = true;
+		return true;
+	}
+	// bash's `${!a[@]}` and `${!a[*]}` (#348), under ksharrays - ksh's array
+	// model, whose ksh93 has them too; zsh refuses them.
+	if (pbody.size() > 4 && pbody[0] == '!' && _options.on(zsh_opt::opt::ksharrays))
+		return expand_indices(pbody.substr(1), ctx, out, no_content);
+	return false;
+}
+
 // `${!a[@]}` and `${!a[*]}` (#348): an Array's indices, 0-based as ksharrays
 // counts them, laid out as the elements of `${a[@]}` and `${a[*]}` would be. A
 // set scalar is element 0, and an unset name has none - bash's answers. False
@@ -1856,6 +1876,20 @@ expansion_status expander::expand_switched(std::string_view spec, bool braced,
 	}
 	_options = outer;
 	return status;
+}
+
+size_t expander::expand_unbraced_switch(std::string_view text, size_t at, expand_context ctx,
+                                        tl::arena_array<std::string_view>& out,
+                                        expansion_status& status) noexcept {
+	if (_options.on(zsh_opt::opt::posixidentifiers))
+		return 0;
+	const size_t e = switched_unbraced_end(text, at, ctx.double_quoted);
+	if (e == 0)
+		return 0;
+	const expansion_status switched = expand_switched(text.substr(at, e - at), false, ctx, out);
+	if (switched != expansion_status::ok)
+		status = switched;
+	return e;
 }
 
 size_t expander::switched_unbraced_end(std::string_view text, size_t at,
@@ -1995,20 +2029,13 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				// switch (#351): `$=x`, `$~x`. Not under posixidentifiers, the
 				// option that keeps `$#x` POSIX's, so the sh, ksh and bash presets
 				// print `$=x` as dash and bash do.
-				if (body.size() == 1 && body[0] == '$') [[unlikely]] {
-					const size_t at = seg.offset + 1;
-					if (at < text.size() && (text[at] == '=' || text[at] == '~') &&
-					    !_options.on(zsh_opt::opt::posixidentifiers)) {
-						const size_t e = switched_unbraced_end(text, at, ctx.double_quoted);
-						if (e != 0) {
-							const expansion_status switched =
-								expand_switched(text.substr(at, e - at), false, ctx, out);
-							if (switched != expansion_status::ok)
-								status = switched;
-							lx.seek(static_cast<uint32_t>(e));
-							segment_is_content = false;
-							break;
-						}
+				if (body.size() == 1 && body[0] == '$' && seg.offset + 1 < text.size() &&
+				    (text[seg.offset + 1] == '=' || text[seg.offset + 1] == '~')) [[unlikely]] {
+					const size_t e = expand_unbraced_switch(text, seg.offset + 1, ctx, out, status);
+					if (e != 0) {
+						lx.seek(static_cast<uint32_t>(e));
+						segment_is_content = false;
+						break;
 					}
 				}
 				// Quoting suppresses pathname expansion: `echo "*.txt"` must print
@@ -2163,30 +2190,16 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					parameter_body(without_continuations(body));
 				parsed_parameter p = parse_parameter(pbody);
 
-				// `${=x}`, `${~x}` and their doubles (#351): the parse refuses a
-				// body that does not open with a name, so the switches cost the
-				// common path nothing.
-				if (p.op == param_op::invalid && pbody.size() > 1 &&
-				    (pbody[0] == '=' || pbody[0] == '~') &&
-				    pbody.find_first_not_of("=~") != std::string_view::npos) [[unlikely]] {
-					const expansion_status switched = expand_switched(pbody, true, ctx, out);
-					if (switched != expansion_status::ok)
-						status = switched;
-					segment_is_content = false;  // the inner expansion says
-					break;
-				}
-				// bash's `${!a[@]}` and `${!a[*]}` (#348), under ksharrays - ksh's
-				// array model, whose ksh93 has them too; zsh refuses them.
-				if (p.op == param_op::invalid && pbody.size() > 4 && pbody[0] == '!' &&
-				    _options.on(zsh_opt::opt::ksharrays)) [[unlikely]] {
+				if (p.op == param_op::invalid) [[unlikely]] {
+					// A body the parse refuses may be one of the forms that do not
+					// open with a name - `${=x}`, `${~x}` (#351), `${!a[@]}` (#348) -
+					// asked out of line, so they cost the common path nothing.
 					bool no_content = false;
-					if (expand_indices(pbody.substr(1), ctx, out, no_content)) {
+					if (expand_unnamed(pbody, ctx, out, status, no_content)) {
 						if (no_content)
 							segment_is_content = false;
 						break;
 					}
-				}
-				if (p.op == param_op::invalid) {
 					// bash's words. Fatal, as it is in dash, bash and zsh alike: the
 					// script asked for something lesh cannot give, and substituting
 					// anything at all would be a guess (#239).
