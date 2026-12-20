@@ -23,6 +23,12 @@ namespace lesh::leshper {
 // What the type buys today is the SHAPE: a turn that changed something visible
 // says so once, rather than the editor calling a renderer it must not know
 // about.
+//
+// EMPTY ON PURPOSE (#374). zsh's `clear-screen` is not a field here nor an
+// alternative of its own: an 11th alternative pushed the variant's destructor
+// out of line in `invoke`, and a field made every move of `effects` copy it -
+// both on every keystroke. It is `lesh_registry::clear_screen_pending`, which
+// the host reads once per turn.
 struct render_request {
 	friend constexpr bool operator==(const render_request&, const render_request&) noexcept {
 		return true;
@@ -206,11 +212,13 @@ struct want_completion {
 // `lesh_history_move` stages the answer in the same ABI call. The generation
 // travels anyway so the pair stays droppable if it ever moves off the loop.
 //
-// `query` (#374) is that prefix field, grown: a walk started with text typed
-// (`lesh_history_query_move`) carries the text, and `index` counts MATCHES for
-// it, in the order the host's `history_source::open_matches` yields them. Empty
-// is the plain walk. BORROWED from the editor's walk for the call, and the same
-// for every question of one walk, so a host that lost its walk can reopen it.
+// `query` (#374) is that prefix field, grown: the FRESH question of a walk
+// started with text typed (`lesh_history_query_move`) carries the text, and
+// from then on `index` counts MATCHES for it, in the order the host's
+// `history_source::open_matches` yields them. Only the fresh question carries
+// it: the host keeps the query beside the cursor it opened, and the editor
+// keeps nothing of it (owner, 2026-12-20). Empty on a fresh question is the
+// plain walk. BORROWED for the call.
 struct want_history {
 	generation computed_against;
 	std::size_t index = 0;
@@ -277,15 +285,6 @@ struct run_shell_function {
 	}
 };
 
-// Clear the terminal and repaint the frame at its top (#374, zsh's
-// `clear-screen`). Raised after the action's writes are committed, so the frame
-// painted on the cleared screen is the one the user is editing.
-struct clear_screen {
-	friend constexpr bool operator==(const clear_screen&, const clear_screen&) noexcept {
-		return true;
-	}
-};
-
 // NOTHING ON THIS CHANNEL ALLOCATES (N-2), and the compiler is what says so.
 //
 // An effect is emitted per turn and, for a timer, per expiry - once a second on a
@@ -310,7 +309,6 @@ static_assert(std::is_trivially_copyable_v<end_of_file>);
 static_assert(std::is_trivially_copyable_v<recursive_edit_request>);
 static_assert(std::is_trivially_copyable_v<arm_timer>);
 static_assert(std::is_trivially_copyable_v<disarm_timer>);
-static_assert(std::is_trivially_copyable_v<clear_screen>);
 static_assert(std::is_trivially_copyable_v<want_completion>);
 static_assert(std::is_trivially_copyable_v<want_history>);
 static_assert(std::is_trivially_copyable_v<want_picker>);
@@ -322,7 +320,7 @@ static_assert(std::is_trivially_copyable_v<want_picker>);
 // and a callback would have to be intercepted to be observed.
 using effect = std::variant<render_request, worker_request, spawn_request, line_accepted,
                             line_cancelled, end_of_file, recursive_edit_request, arm_timer,
-                            disarm_timer, run_shell_function, clear_screen>;
+                            disarm_timer, run_shell_function>;
 
 // EIGHT INLINE, THEN THE HEAP (the reorg cleanup). This was a `std::vector`, and
 // since `step` returns it by value that was one malloc and one free per

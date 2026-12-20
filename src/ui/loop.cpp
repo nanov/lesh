@@ -1697,6 +1697,20 @@ void event_loop::carry_out(const leshper::effects& produced) {
 	// path that runs per effect per keystroke. `effect_index` keeps the labels
 	// spelled as TYPES, so reordering the variant moves the labels with it rather
 	// than silently re-pointing them.
+	//
+	// zsh's `clear-screen` (#374) is a flag on the registry and not an effect,
+	// to keep it off the editor's keystroke path: home, erase, and the frame
+	// painted at the top as a first paint is - from the origin, nothing to diff
+	// against. Not over the picker.
+	if (bool& clear = context_of(_state).actions().clear_screen_pending; clear) {
+		clear = false;
+		if (!_picking) {
+			if (_fds.output >= 0)
+				write_all(_fds.output, "\x1b[H\x1b[2J");
+			_have_previous = false;
+			_needs_render = true;
+		}
+	}
 	for (const leshper::effect& one : produced) {
 		switch (one.index()) {
 			case effect_index<leshper::render_request>:
@@ -1768,18 +1782,6 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				if (_picking)
 					break;
 				run_bound_function(*std::get_if<leshper::run_shell_function>(&one));
-				break;
-
-			case effect_index<leshper::clear_screen>:
-				// zsh's `clear-screen` (#374): home, erase, and the frame painted
-				// at the top as a first paint is - from the origin, nothing to
-				// diff against.
-				if (_picking)
-					break;
-				if (_fds.output >= 0)
-					write_all(_fds.output, "\x1b[H\x1b[2J");
-				_have_previous = false;
-				_needs_render = true;
 				break;
 
 			case effect_index<leshper::recursive_edit_request>:

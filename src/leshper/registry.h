@@ -97,6 +97,12 @@ struct command_kind_memo {
 	std::uint32_t used = 0;
 };
 
+// zsh's buffer stack (#374): one line `push-line` set aside, with its cursor.
+struct pushed_line {
+	tl::small_string text;
+	std::size_t cursor = 0;
+};
+
 } // namespace lesh::leshper
 
 // ---------------------------------------------------------------------------
@@ -269,6 +275,24 @@ struct lesh_registry {
 	// (`lesh.complete{}`) and read by a field load: the completer through its
 	// query, the pager when it opens.
 	lesh::leshper::completion_settings completion;
+
+	// #374's editor memory that no keystroke reads, HERE AND NOT IN `state` on
+	// purpose (owner, 2026-12-20): growing `state::walk` cost the type-x /
+	// backspace bench 4% in cycles at an unchanged instruction count.
+	//
+	// `push-line`'s stack, newest last: what a line BEFORE this one set aside,
+	// popped by `restore_pushed_line` when the host starts a fresh one.
+	lesh::tl::vector<lesh::leshper::pushed_line> pushed;
+	// The walk in `state::walk` is a SEARCH (`lesh_history_search`) and this is
+	// its prefix, or a QUERY walk (`lesh_history_query_move`), whose indices
+	// count the host's matches. Meaningful only while that walk is live; every
+	// call that starts a walk sets both.
+	lesh::tl::small_string search_prefix;
+	bool walk_searching = false;
+	bool walk_querying = false;
+	// `clear-screen` asked for a cleared terminal (#374): the host clears it,
+	// and this, when it carries out the turn's effects, and repaints.
+	bool clear_screen_pending = false;
 };
 
 // The editor, for the duration of one action call.
@@ -322,8 +346,6 @@ struct lesh_editor {
 	bool dismiss_requested = false;
 	// `lesh_overlay_dismiss` (#270), the same requested-not-performed shape.
 	bool overlay_dismiss_requested = false;
-	// `lesh_clear_screen` (#374), the same requested-not-performed shape.
-	bool clear_requested = false;
 
 	// What `lesh_complete` found, this call (#139, #168 Phase B).
 	//

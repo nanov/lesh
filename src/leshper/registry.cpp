@@ -1821,7 +1821,8 @@ int32_t history_step(lesh_editor* editor, int64_t by, int64_t* moved_out, bool q
 
 	lesh::leshper::state& target = *editor->target;
 	lesh::leshper::history_walk& walk = target.walk;
-	lesh::leshper::host& door = *editor->registry->host;
+	lesh_registry& reg = *editor->registry;
+	lesh::leshper::host& door = *reg.host;
 
 	// STILL WALKING, or the line was edited since the last move. An edit is any
 	// generation other than the one the last move left - an undo included - and
@@ -1836,15 +1837,14 @@ int32_t history_step(lesh_editor* editor, int64_t by, int64_t* moved_out, bool q
 			return LESH_OK;
 		walk.active = false;
 		walk.index = 0;
-		walk.querying = false;
+		reg.walk_searching = false;
+		reg.walk_querying = query_mode && !editor->staged.empty();
 	}
-	// THE QUERY IS FIXED FOR THE WALK: the line typed when it started, or
-	// nothing. Asked with every question, so a host that dropped its walk
-	// reopens the same one.
-	const bool querying = live ? walk.querying : query_mode && !editor->staged.empty();
-	const std::string_view query = !querying ? std::string_view{}
-	                               : live    ? std::string_view{walk.draft}
-	                                         : std::string_view{editor->staged};
+	// THE QUERY GOES ONCE, with the question that starts the walk: the host
+	// keeps it beside the match cursor it opens for it, and every later
+	// question is "match N" over that cursor, as a plain walk's is "entry N".
+	const std::string_view query = !live && reg.walk_querying ? std::string_view{editor->staged}
+	                                                          : std::string_view{};
 
 	std::size_t index = walk.index;
 	lesh::leshper::history_entry found{};
@@ -1871,7 +1871,6 @@ int32_t history_step(lesh_editor* editor, int64_t by, int64_t* moved_out, bool q
 			// then recalled gets its edit back on the way down.
 			walk.draft.assign(editor->staged);
 			walk.active = true;
-			walk.querying = querying;
 		}
 	} else {
 		const std::size_t back = static_cast<std::size_t>(-(by + 1)) + 1;
@@ -1899,7 +1898,7 @@ int32_t history_step(lesh_editor* editor, int64_t by, int64_t* moved_out, bool q
 	if (moved_out != nullptr)
 		*moved_out = static_cast<int64_t>(index) - static_cast<int64_t>(walk.index);
 	walk.index = index;
-	walk.searching = false;
+	reg.walk_searching = false;
 	return LESH_OK;
 }
 
@@ -1929,12 +1928,13 @@ int32_t lesh_history_search(lesh_editor* editor, const char* prefix, size_t leng
 
 	lesh::leshper::state& target = *editor->target;
 	lesh::leshper::history_walk& walk = target.walk;
-	lesh::leshper::host& door = *editor->registry->host;
+	lesh_registry& reg = *editor->registry;
+	lesh::leshper::host& door = *reg.host;
 
 	// `lesh_history_move`'s rule for a walk still in progress, word for word -
 	// except that a query walk's indices count matches, not entries, so a
 	// search after one starts a plain walk of its own.
-	const bool live = walk.active && !walk.querying
+	const bool live = walk.active && !reg.walk_querying
 	                  && (editor->history_landed
 	                      || (walk.landed == target.gen && !editor->buffer_written));
 	if (!live) {
@@ -1942,15 +1942,15 @@ int32_t lesh_history_search(lesh_editor* editor, const char* prefix, size_t leng
 			return LESH_OK;
 		walk.active = false;
 		walk.index = 0;
-		walk.searching = false;
-		walk.querying = false;
+		reg.walk_searching = false;
+		reg.walk_querying = false;
 	}
 	// The prefix this search is for. Copied before the walk moves: with
 	// CONTINUE it is the walk's own, and a caller's may be a view of the
 	// buffer the hit is about to replace.
-	if ((flags & LESH_HISTORY_SEARCH_CONTINUE) == 0 || !live || !walk.searching)
-		walk.search.assign(prefix == nullptr ? "" : prefix, length);
-	const std::string_view wanted{walk.search};
+	if ((flags & LESH_HISTORY_SEARCH_CONTINUE) == 0 || !live || !reg.walk_searching)
+		reg.search_prefix.assign(prefix == nullptr ? "" : prefix, length);
+	const std::string_view wanted{reg.search_prefix};
 	const std::string_view current{editor->staged};
 	// zsh's `zlinecmp(entry, prefix) < 0`: an entry must be LONGER than the
 	// prefix it begins with. The draft may equal it - zsh's own test for the
@@ -2015,7 +2015,7 @@ int32_t lesh_history_search(lesh_editor* editor, const char* prefix, size_t leng
 	editor->cursor_written = true;
 	editor->history_landed = true;
 	walk.index = index;
-	walk.searching = true;
+	reg.walk_searching = true;
 	if (moved_out != nullptr)
 		*moved_out = 1;
 	return LESH_OK;
@@ -2039,14 +2039,18 @@ int32_t lesh_overlay_dismiss(lesh_editor* editor) {
 
 int32_t lesh_clear_screen(lesh_editor* editor) {
 	LESH_EDITOR_HANDLE(editor);
-	editor->clear_requested = true;
+	if (editor->registry == nullptr)
+		return LESH_ERR_NOTFOUND;
+	editor->registry->clear_screen_pending = true;
 	return LESH_OK;
 }
 
 int32_t lesh_buffer_push(lesh_editor* editor) {
 	LESH_EDITOR_HANDLE(editor);
+	if (editor->registry == nullptr)
+		return LESH_ERR_NOTFOUND;
 	const std::string_view text{editor->staged};
-	editor->target->pushed.push_back(lesh::leshper::pushed_line{
+	editor->registry->pushed.push_back(lesh::leshper::pushed_line{
 		lesh::tl::small_string{text}, snap_back(text, editor->staged_cursor)});
 	editor->staged.clear();
 	editor->staged_cursor = 0;
@@ -2601,7 +2605,6 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	_handle.dismissed_kind = 0;
 	_handle.dismiss_requested = false;
 	_handle.overlay_dismiss_requested = false;
-	_handle.clear_requested = false;
 	// Cleared per call and not per Tab: an action that did not ask for a
 	// completion must not read the last one's candidates back (#139). It is a
 	// view since #168 Phase B, so clearing it costs nothing and the CAPACITY that
@@ -2731,11 +2734,6 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 		target.marks.dismiss_overlay(target.gen.value());
 		result.produced.push_back(render_request{});
 	}
-
-	// `clear-screen` (#374), after the commit: the frame painted on the cleared
-	// screen is the one the action's writes produced.
-	if (_handle.clear_requested)
-		result.produced.push_back(clear_screen{});
 
 	result.outcome = static_cast<loop_outcome>(_handle.outcome);
 	result.exit_status = _handle.exit_status;

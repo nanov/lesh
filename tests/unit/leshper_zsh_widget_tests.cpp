@@ -47,14 +47,17 @@ public:
 	}
 	// A query walk's entries are the ones CONTAINING the query, in history
 	// order: the host's real order is `UiHistoryQuery*`'s, and what is asserted
-	// here is what the editor asks.
+	// here is what the editor asks. The query comes with the fresh question
+	// only, and is held for the rest of the walk, as `editor_host` holds it.
 	[[nodiscard]] bool carry_out(const want_history& what, history_entry& answer) override {
 		++history_questions;
 		queries.emplace_back(what.query);
 		fresh.push_back(what.fresh);
+		if (what.fresh)
+			held_query.assign(what.query);
 		std::size_t seen = 0;
 		for (const std::string& one : history) {
-			if (!what.query.empty() && one.find(what.query) == std::string::npos)
+			if (!held_query.empty() && one.find(held_query) == std::string::npos)
 				continue;
 			if (++seen == what.index) {
 				answer = history_entry{what.computed_against, one.data(), one.size()};
@@ -78,6 +81,7 @@ public:
 	std::size_t history_questions = 0;
 	std::vector<std::string> queries;
 	std::vector<bool> fresh;
+	std::string held_query;
 	mutable std::size_t variable_reads = 0;
 };
 
@@ -273,8 +277,8 @@ TEST(LeshperZshLines, DeleteCharOrListAtTheEndListsWithoutInserting) {
 TEST(LeshperZshLines, ClearScreenAsksTheHostAndLeavesTheLine) {
 	widget_host door;
 	state s = with(door, "echo hi", 2);
-	const action_result cleared = run(s, "clear_screen");
-	EXPECT_EQ(count_of<clear_screen>(cleared.produced), 1u);
+	run(s, "clear_screen");
+	EXPECT_TRUE(context_of(s).actions().clear_screen_pending);
 	EXPECT_EQ(text_of(s), "echo hi");
 	EXPECT_EQ(cursor_of(s), 2u);
 }
@@ -432,11 +436,11 @@ TEST(LeshperZshStack, PushLineEmptiesTheBufferAndTheHostPutsItBack) {
 	state s = with(door, "echo half done", 6);
 	run(s, "push_line");
 	EXPECT_EQ(text_of(s), "");
-	ASSERT_EQ(s.pushed.size(), 1u);
+	ASSERT_EQ(context_of(s).actions().pushed.size(), 1u);
 	EXPECT_TRUE(restore_pushed_line(s));
 	EXPECT_EQ(text_of(s), "echo half done");
 	EXPECT_EQ(cursor_of(s), 6u) << "the cursor comes back where it was";
-	EXPECT_TRUE(s.pushed.empty());
+	EXPECT_TRUE(context_of(s).actions().pushed.empty());
 	EXPECT_FALSE(restore_pushed_line(s)) << "an empty stack restores nothing";
 }
 
@@ -444,12 +448,12 @@ TEST(LeshperZshStack, PushLineOnAnEmptyLinePushesNothingAndRestoreNeedsAnEmptyBu
 	widget_host door;
 	state s = with(door, "");
 	run(s, "push_line");
-	EXPECT_TRUE(s.pushed.empty());
+	EXPECT_TRUE(context_of(s).actions().pushed.empty());
 	state t = with(door, "first");
 	run(t, "push_line");
 	apply_edit(t, position{}, position{}, "typed meanwhile");
 	EXPECT_FALSE(restore_pushed_line(t)) << "the host clears the line first";
-	EXPECT_EQ(t.pushed.size(), 1u);
+	EXPECT_EQ(context_of(t).actions().pushed.size(), 1u);
 }
 
 TEST(LeshperZshStack, ExecuteAutosuggestionAcceptsTheLine) {
@@ -503,7 +507,7 @@ TEST(LeshperUpSearch, TheArrowsAreTheQueryWalkAndControlPNIsThePlainOne) {
 	EXPECT_EQ(action(*emacs, "<C-p>"), "up_line_or_history");
 }
 
-TEST(LeshperUpSearch, EveryQuestionOfAWalkCarriesTheTextTypedWhenItStarted) {
+TEST(LeshperUpSearch, TheTypedTextGoesOnceWithTheQuestionThatStartsTheWalk) {
 	widget_host door;
 	door.history = {"git status", "ls", "make git", "git commit"};
 	state s = with(door, "git");
@@ -517,8 +521,8 @@ TEST(LeshperUpSearch, EveryQuestionOfAWalkCarriesTheTextTypedWhenItStarted) {
 	EXPECT_EQ(text_of(s), "git") << "the typed text comes back below the newest match";
 	EXPECT_EQ(cursor_of(s), 3u);
 	ASSERT_EQ(door.queries.size(), 3u) << "the draft costs no question";
-	for (const std::string& asked : door.queries)
-		EXPECT_EQ(asked, "git") << "not the entry on screen";
+	EXPECT_EQ(door.queries, (std::vector<std::string>{"git", "", ""}))
+		<< "the host keeps the query; later questions are `match N` alone";
 	EXPECT_EQ(door.fresh, (std::vector<bool>{true, false, false}));
 }
 

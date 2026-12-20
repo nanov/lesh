@@ -425,10 +425,11 @@ void end_picker(state& current) {
 }
 
 bool restore_pushed_line(state& current) {
-	if (current.pushed.empty() || !current.buffer.empty())
+	lesh::tl::vector<pushed_line>& pushed = context_of(current).actions().pushed;
+	if (pushed.empty() || !current.buffer.empty())
 		return false;
-	pushed_line line = std::move(current.pushed.back());
-	current.pushed.pop_back();
+	pushed_line line = std::move(pushed.back());
+	pushed.pop_back();
 	// The pushing call snapped it to a cluster of this same text.
 	const position at = position::from_byte_offset(
 		line.cursor < line.text.size() ? line.cursor : line.text.size());
