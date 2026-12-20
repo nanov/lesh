@@ -92,9 +92,6 @@ public:
 	// outlived its line would answer the next line's Up from an old view.
 	void end_history_walk() noexcept;
 
-	// The query walk's index (#378), for the tests that assert on it.
-	[[nodiscard]] const history_picker& walk_index() const noexcept { return _walk_index; }
-
 	// Entries the held walk has pulled from its cursor. A test instrument: the
 	// cost rule ("an Up step must not walk the whole store") is asserted by it.
 	[[nodiscard]] std::size_t history_entries_walked() const noexcept { return _walked.size(); }
@@ -102,7 +99,7 @@ public:
 	// Ctrl-R's door (#251). A `fresh` question opens the picker's index on the
 	// history as it is NOW and against the logical `$PWD` the shell holds now;
 	// every later question is answered from that index, and `closing` - or the
-	// next `end_history_walk` - lets it go. A source this host does not know is
+	// next `end_history_walk` - ends the session. The index is kept (#378). A source this host does not know is
 	// false, which closes the editor's picker.
 	[[nodiscard]] bool carry_out(const leshper::want_picker& what,
 	                             leshper::picker_rows& answer) override;
@@ -141,12 +138,8 @@ private:
 	// What the held walk matches (#374): the typed text a query walk started
 	// with, or empty for the plain walk.
 	tl::small_string _walk_query;
-	// A query walk's index (#378): Ctrl-R's, opened for the walk and ordered
-	// for its text. Its own object, not `_picker`, so a Ctrl-R opened mid-walk
-	// cannot close the snapshot `_walked` points into; its capacity is kept
-	// across walks, like the picker's.
-	history_picker _walk_index;
-
+	// Ctrl-R's index, which a query walk shares (#378): kept across walks and
+	// pickers, refreshed when either starts.
 	history_picker _picker;
 
 	history::directory_store* _visited = nullptr;

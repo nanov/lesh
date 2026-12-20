@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -460,7 +461,7 @@ TEST(UiHistoryQuery, TheHostReadsPwdOncePerWalk) {
 	EXPECT_FALSE(host.carry_out(lesh::leshper::want_history{.index = 3}, answer));
 	EXPECT_EQ(knowledge.variable_reads, reads) << "a step reads no variable";
 	host.end_history_walk();
-	EXPECT_FALSE(host.walk_index().is_open());
+	EXPECT_FALSE(host.picker().walk_open());
 }
 
 namespace {
@@ -542,38 +543,78 @@ TEST(UiHistoryQuery, AnEmptyLineIsThePlainWalk) {
 
 TEST_F(UiHistoryRecall, AQueryUpOverAHundredThousandRecordsStaysInteractive) {
 	// The owner's cost question, on the real store: 100k records, and a first
-	// Up that opens the index (#378) - a newest prefix hit, a substring-only
-	// hit, and no hit at all. Bounded generously here so a sanitized build
-	// passes; the release numbers are printed: the first walk of a session,
-	// whose index allocates, and the best of five later ones, whose index
-	// reuses its capacity as the host's does.
+	// Up - a newest prefix hit, a substring-only hit, and no hit at all - in
+	// the three states the kept index (#378) can be in: the first walk of a
+	// session, which builds it; a walk after one more command, which folds that
+	// command in; and a walk with nothing new. Bounded generously here so a
+	// sanitized build passes; the release numbers are printed, the later two
+	// as the best of five.
 	const std::string dir = _temp.dir();
 	write_blob(dir, 100'000);
 	store mine;
 	ASSERT_TRUE(open_quietly(mine, dir).log_watched);
 	run_command(mine, "echo needle");
 
-	lesh::ui::history_picker index;
+	const auto first_up = [&](lesh::ui::history_picker& index, std::string_view query) {
+		const auto started = std::chrono::steady_clock::now();
+		index.open_walk(mine, "/tmp", query);
+		std::string_view first;
+		const bool found = index.walk_next(first);
+		const auto took = std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now() - started);
+		index.end_walk();
+		EXPECT_EQ(found, query != "absent") << query;
+		EXPECT_LT(took, std::chrono::seconds{2}) << query;
+		return static_cast<double>(took.count()) / 1000.0;
+	};
+
+	int command = 0;
 	for (const std::string_view query : {std::string_view{"echo"}, std::string_view{"needle"},
 	                                     std::string_view{"absent"}}) {
-		long long first_walk = -1;
-		long long best = -1;
-		for (int round = 0; round < 6; ++round) {
-			const auto started = std::chrono::steady_clock::now();
-			index.open_walk(mine, "/tmp", query);
-			std::string_view first;
-			const bool found = index.walk_next(first);
-			const auto took = std::chrono::duration_cast<std::chrono::microseconds>(
-				std::chrono::steady_clock::now() - started);
-			index.close();
-			EXPECT_EQ(found, query != "absent") << query;
-			EXPECT_LT(took, std::chrono::seconds{2}) << query;
-			if (round == 0)
-				first_walk = took.count();
-			else if (best < 0 || took.count() < best)
-				best = took.count();
+		lesh::ui::history_picker index;
+		const double built = first_up(index, query);
+		double folded = 1e18;
+		double unchanged = 1e18;
+		for (int round = 0; round < 5; ++round) {
+			run_command(mine, "ls round-" + std::to_string(++command));
+			folded = std::min(folded, first_up(index, query));
+			unchanged = std::min(unchanged, first_up(index, query));
 		}
-		std::printf("[ query  ] first Up for `%.*s` over 100k: %lld us first walk, %lld us warm\n",
-		            static_cast<int>(query.size()), query.data(), first_walk, best);
+		EXPECT_EQ(index.builds(), 1u) << "one build a session; a command is folded in";
+		EXPECT_EQ(index.folds(), 5u);
+		std::printf("[ query  ] first Up for `%.*s` over 100k: %.1f us first walk of a session, "
+		            "%.1f us after one new command, %.1f us with nothing new\n",
+		            static_cast<int>(query.size()), query.data(), built, folded, unchanged);
+		if (query == "absent")
+			std::printf("[ query  ] the kept index over %zu entries holds %zu bytes\n",
+			            index.entries(), index.resident_bytes());
 	}
+
+	// And Ctrl-R, which shares the index: its open and first screen, then a
+	// first keystroke.
+	const auto ctrl_r = [&](lesh::ui::history_picker& index) {
+		const auto started = std::chrono::steady_clock::now();
+		index.open(mine, "/tmp");
+		lesh::leshper::picker_rows rows{};
+		index.answer("", lesh::ui::history_picker::global, 0, 20, rows);
+		index.answer("e", lesh::ui::history_picker::global, 0, 20, rows);
+		const auto took = std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now() - started);
+		index.close();
+		EXPECT_GT(rows.total, 0u);
+		return static_cast<double>(took.count()) / 1000.0;
+	};
+	lesh::ui::history_picker index;
+	const double built = ctrl_r(index);
+	double folded = 1e18;
+	double unchanged = 1e18;
+	for (int round = 0; round < 5; ++round) {
+		run_command(mine, "ls round-" + std::to_string(++command));
+		folded = std::min(folded, ctrl_r(index));
+		unchanged = std::min(unchanged, ctrl_r(index));
+	}
+	EXPECT_EQ(index.builds(), 1u);
+	std::printf("[ query  ] Ctrl-R open + first screen + `e` over 100k: %.1f us first of a session, "
+	            "%.1f us after one new command, %.1f us with nothing new\n",
+	            built, folded, unchanged);
 }
