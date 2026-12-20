@@ -336,7 +336,7 @@ const tl::vector<name_entry>& signal_table() {
 } // namespace
 
 signal_state::signal_state() {
-	_entries.resize(kMaxSignal);
+	_entries.resize(kTrapConditions);
 	// ISSUE #37. Which signals arrived already ignored has to be captured HERE, and
 	// nowhere later: install() is the only thing that changes a disposition, and it
 	// is reachable only through set_trap / set_ignore / reset, which need a running
@@ -413,6 +413,18 @@ std::string_view signal_state::signal_name(int signo) {
 	return {};
 }
 
+int signal_state::trap_condition_number(std::string_view name) {
+	if (name == "ZERR" || name == "ERR")
+		return kZerrTrap;
+	return signal_number(name);
+}
+
+std::string_view signal_state::trap_condition_name(int signo) const {
+	if (signo == kZerrTrap)
+		return _err_spelling ? "ERR" : "ZERR";
+	return signal_name(signo);
+}
+
 void signal_state::install(int signo) {
 	if (signo == kExitTrap || signo <= 0 || signo >= kMaxSignal)
 		return;  // EXIT is not a real signal; there is nothing to install
@@ -444,8 +456,9 @@ void signal_state::install(int signo) {
 	}
 	sigemptyset(&sa.sa_mask);
 	// SA_RESTART so a signal with a handler does not turn every blocking read
-	// into EINTR that callers would have to retry by hand.
-	sa.sa_flags = SA_RESTART;
+	// into EINTR that callers would have to retry by hand - except while `wait`
+	// blocks, which a trapped signal must interrupt (set_restart).
+	sa.sa_flags = _restart_off && effective == disposition::handler ? 0 : SA_RESTART;
 	sigaction(signo, &sa, nullptr);
 }
 
@@ -536,21 +549,49 @@ bool signal_state::cannot_be_trapped(int signo) const {
 }
 
 void signal_state::set_trap(int signo, std::string_view command) {
-	if (signo < 0 || signo >= kMaxSignal || cannot_be_trapped(signo))
+	if (signo < 0 || signo >= kTrapConditions || cannot_be_trapped(signo))
 		return;
 	_entries[signo].how = disposition::handler;
 	_entries[signo].command.assign(command);
+	_entries[signo].function = false;
+	_entries[signo].level = 0;
 	install(signo);
+}
+
+void signal_state::set_function_trap(int signo) {
+	if (signo < 0 || signo >= kTrapConditions || cannot_be_trapped(signo))
+		return;
+	_entries[signo].how = disposition::handler;
+	_entries[signo].command.clear();
+	_entries[signo].function = true;
+	_entries[signo].level = 0;
+	install(signo);
+}
+
+bool signal_state::any_signal_handler() const {
+	for (int signo = 1; signo < kMaxSignal; ++signo)
+		if (_entries[signo].how == disposition::handler)
+			return true;
+	return false;
+}
+
+void signal_state::set_restart(bool on) {
+	_restart_off = !on;
+	for (int signo = 1; signo < kMaxSignal; ++signo)
+		if (_entries[signo].how == disposition::handler)
+			install(signo);
 }
 
 void signal_state::set_ignore(int signo) {
 	// `trap '' SIG` asks for the state such a signal is already in, so refusing it
 	// changes no behaviour - only what `trap` lists afterwards, which is the point:
 	// the listing must not name a disposition this shell set, because it did not.
-	if (signo < 0 || signo >= kMaxSignal || cannot_be_trapped(signo))
+	if (signo < 0 || signo >= kTrapConditions || cannot_be_trapped(signo))
 		return;
 	_entries[signo].how = disposition::ignore;
 	_entries[signo].command.clear();
+	_entries[signo].function = false;
+	_entries[signo].level = 0;
 	install(signo);
 }
 
@@ -559,21 +600,23 @@ void signal_state::reset(int signo) {
 	// script whose parent ignored SIGINT restored the default action, so the next
 	// `kill -s INT $$` - or a keyboard interrupt aimed at the parent's whole
 	// process group - terminated a shell POSIX says must survive.
-	if (signo < 0 || signo >= kMaxSignal || cannot_be_trapped(signo))
+	if (signo < 0 || signo >= kTrapConditions || cannot_be_trapped(signo))
 		return;
 	_entries[signo].how = disposition::default_action;
 	_entries[signo].command.clear();
+	_entries[signo].function = false;
+	_entries[signo].level = 0;
 	install(signo);
 }
 
 disposition signal_state::disposition_of(int signo) const {
-	if (signo < 0 || signo >= kMaxSignal)
+	if (signo < 0 || signo >= kTrapConditions)
 		return disposition::default_action;
 	return _entries[signo].how;
 }
 
 std::string_view signal_state::trap_command(int signo) const {
-	if (signo < 0 || signo >= kMaxSignal)
+	if (signo < 0 || signo >= kTrapConditions)
 		return {};
 	return _entries[signo].command;
 }

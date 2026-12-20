@@ -314,6 +314,20 @@ private:
 	[[nodiscard]] bool run_autocd(const char* name, int& status);
 	int run_anonymous_function(const syntax::tree& t, syntax::node_index n);
 	[[nodiscard]] bool zsh_command_failed(int status);
+	// A command of a list failed: zsh's ZERR trap, then errexit, printexitvalue
+	// and errreturn, all out of line. True to end the list, with `$?`.
+	[[nodiscard]] bool command_failed(int status);
+	// Runs the ZERR trap for a command that failed with `status`.
+	void run_zerr_trap(int status);
+	// ZERR for a `return` with a failing status, as the unwind leaves a list.
+	void zerr_on_return(int status);
+	// zsh's TRAPxxx for `signo`, called by name with the condition's number;
+	// its status.
+	int call_trap_function(int signo);
+	// The EXIT trap the call that just returned set, if it set one (zsh's
+	// endtrapscope). `status` is the call's, and a `return` in the trap
+	// replaces it.
+	void run_function_exit_trap(int& status);
 	[[nodiscard]] uint32_t noglob_modifier(const syntax::tree& t, const syntax::node& self) const;
 	// `exec -c -l -a NAME` (zsh, bash).
 	struct exec_options {
@@ -459,7 +473,7 @@ private:
 	bool substitute_prompt(std::string_view text, lesh::tl::string& out) override;
 	[[nodiscard]] std::size_t live_jobs() const override;
 	// One hook function by name, through `eval`'s door with every word quoted.
-	void call_hook_function(std::string_view name, std::span<const std::string_view> args);
+	int call_hook_function(std::string_view name, std::span<const std::string_view> args);
 	// `zshexit`, on the main shell's way out after the EXIT trap (#368).
 	void run_zshexit(int status);
 	// `autoload` (#347).
@@ -935,6 +949,8 @@ private:
 	pid_t reap(pid_t pid, int flags, int* status) noexcept {
 		return _state.cooperation().wait_child(pid, flags, status);
 	}
+	// `wait`'s reap, which a trapped signal interrupts. See the definition.
+	pid_t reap_for_wait(pid_t pid, int* status, int& signo);
 
 	// True when this shell has RECEIVED a keyboard interrupt it has not yet acted
 	// on, and acting on it means abandoning the command (#52's interactive
@@ -1174,7 +1190,14 @@ private:
 	// `if` bodies and loop bodies - `set -e; { false && echo a; }` does not exit -
 	// but NOT across a subshell or a function call, which are commands of their own
 	// and do exit. Verified against both dash and bash.
-	bool _status_tested = false;
+	//
+	// A BYTE OF TWO BITS: kTested is that exemption; kZerrDone says the ZERR
+	// trap already ran for this status (zsh's donetrap), so the brace group, the
+	// `if`, the loop or the function call it travels out of does not fail again.
+	// That one bit, alone, does cross a function call.
+	uint8_t _status_tested = 0;
+	static constexpr uint8_t kTested = 1;
+	static constexpr uint8_t kZerrDone = 2;
 	// Set when the expansion of the command being run failed fatally. Cleared at
 	// the start of every simple command, so it answers about THIS command and not
 	// about one three constructs ago.
@@ -1239,6 +1262,7 @@ private:
 	// Signals whose trap body is running: a trap does not interrupt itself. See
 	// run_pending_traps.
 	std::bitset<kMaxSignal> _trap_running;
+
 	// Measured per level, release / debug: `eval` 1,552 / 11,488 bytes, `eval`
 	// inside a loop, a group, a `for` and a `case` 3,632 / 28,800, and a dot
 	// script that sources itself 5,904 / 18,176. zsh stops near 1,000, which on
@@ -1273,6 +1297,14 @@ private:
 	tl::vector<pid_t> _disowned;
 	// The digits coprocess_target puts in place of `p`.
 	char _coprocess_digits[12] = {};
+	// Last, so no member a command reads moves: read only once a command has
+	// failed or a call has returned with an EXIT trap of its own.
+	// The function depth errexit fired at: of the EXIT traps calls set, only
+	// that call's runs on the way out, as in zsh.
+	int _errexit_depth = -1;
+	// The ZERR trap's body is running, and does not run again for its own
+	// failures (_trap_running's, for the one condition that is not a signal).
+	bool _zerr_running = false;
 };
 
 } // namespace lesh::runtime

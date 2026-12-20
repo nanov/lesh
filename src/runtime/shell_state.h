@@ -418,7 +418,9 @@ public:
 	// it was entered with back, and a trap it set under localtraps is put back.
 	// `restore_options` puts them back whatever localoptions says, which is
 	// what leaving a sticky emulation does.
-	void leave_function_scope(bool restore_options = false) noexcept;
+	// True when the return had something to put back - options or traps - so
+	// the caller asks take_function_exit_trap only then.
+	bool leave_function_scope(bool restore_options = false) noexcept;
 	// How many function calls deep the shell is, zsh's `locallevel`.
 	[[nodiscard]] uint32_t scope_level() const noexcept {
 		return static_cast<uint32_t>(_scope_marks.size());
@@ -1429,6 +1431,29 @@ public:
 	// is nothing to report and nothing to return.
 	void unset_function(std::string_view name);
 
+	// --- traps and zsh's TRAPxxx functions -------------------------------------
+	//
+	// THE ONE DOOR FOR A TRAP CHANGE: `trap`, a TRAPxxx function's definition and
+	// its removal all come through here, so LOCAL_TRAPS, the function a `trap`
+	// replaces and the call a zsh EXIT trap belongs to are decided in one place.
+	enum class trap_change : uint8_t { reset, ignore, command };
+	void change_trap(int signo, trap_change what, std::string_view command = {});
+	// zsh's TRAPxxx: the condition a function of this name is the trap for, -1
+	// for a name that is not one: TRAPZERR, TRAPEXIT, TRAPINT and the rest.
+	[[nodiscard]] static int trap_function_condition(std::string_view name) noexcept;
+	// `TRAP` and the condition's name: the function a function trap calls.
+	[[nodiscard]] lesh::tl::string trap_function_name(int signo) const;
+	// zsh's endtrapscope: an EXIT trap the returning call set is taken by the
+	// return, after the call's other traps are put back, for the executor to run
+	// - a command, or the TRAPEXIT function it had, no longer in the table.
+	struct taken_exit_trap {
+		bool function = false;
+		lesh::tl::string command;
+		function_definition definition;
+	};
+	// True once, after a return took one.
+	[[nodiscard]] bool take_function_exit_trap(taken_exit_trap& out) noexcept;
+
 	// Every function's name, sorted, for the completer's enumeration read
 	// (#139, spec 6.9). Sorted for the same reason `aliases()` and `variables()`
 	// are: the map is unordered and a stable order is what makes a listing
@@ -2391,7 +2416,16 @@ private:
 		int signo;
 		disposition how;
 		lesh::tl::string command;
+		// EXIT's call level (signal_state::exit_level), and the TRAPxxx
+		// function when the trap was one.
+		uint32_t exit_level = 0;
+		bool function = false;
+		function_definition definition;
 	};
+	// A function's TRAPxxx removed from the table, no trap change made.
+	void erase_trap_function(int signo) noexcept;
+	// Puts a saved trap back, function and all.
+	void put_saved_trap(saved_trap& t);
 	lesh::tl::vector<option_snapshot> _option_snapshots;
 	lesh::tl::vector<saved_trap> _saved_traps;
 	uint32_t _options_saved_through = 0;
@@ -2429,6 +2463,11 @@ private:
 	// instructions an iteration in address arithmetic. The table's own fields
 	// come before its inline storage, so they stay within reach.
 	lesh::tl::name_table<variable, 2> _vars;
+
+	// AFTER the table, for the reason it is last: only a function's return
+	// with an EXIT trap of its own reads these. See take_function_exit_trap.
+	taken_exit_trap _taken_exit;
+	bool _exit_taken = false;
 };
 
 } // namespace lesh::runtime

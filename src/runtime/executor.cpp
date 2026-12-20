@@ -1855,8 +1855,8 @@ bool tree_walking_executor::run_hook(shell_state::hook_function which,
 	return false;
 }
 
-void tree_walking_executor::call_hook_function(std::string_view name,
-                                               std::span<const std::string_view> args) {
+int tree_walking_executor::call_hook_function(std::string_view name,
+                                              std::span<const std::string_view> args) {
 	// BY NAME, QUOTED, so nothing in the line is expanded twice and no alias
 	// stands in for the function.
 	tl::string line;
@@ -1875,7 +1875,7 @@ void tree_walking_executor::call_hook_function(std::string_view name,
 		line += ' ';
 		quoted(arg);
 	}
-	(void)run_source(line);
+	return run_source(line);
 }
 
 void tree_walking_executor::run_zshexit(int status) {
@@ -2279,6 +2279,12 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 			// from simply being run_parsed.
 			if (kind == source_kind::nested) {
 				status = _state.last_status();
+				// zsh takes ZERR for a `return` with a failing status, in the
+				// function, before its traps are put back.
+				if (status != 0) [[unlikely]] {
+					zerr_on_return(status);
+					status = _state.last_status();
+				}
 				break;
 			}
 			_flow = control_flow::normal;
@@ -2303,20 +2309,146 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 			_input_ended = true;
 			break;
 		}
-		if (errexit_fires(status)) {
-			_exit_requested = true;
-			break;
-		}
-		// zsh's printexitvalue and errreturn: one test of the status and the
-		// option word, the rest out of line.
-		if (status != 0 && (_state.opts().flags & (zsh_opt::flag(zsh_opt::opt::printexitvalue) |
-		                                           zsh_opt::flag(zsh_opt::opt::errreturn))) != 0)
-		    [[unlikely]] {
-			if (zsh_command_failed(status))
+		// ZERR, errexit, printexitvalue and errreturn: one test of the status,
+		// the rest out of line. By value, so `status` stays in a register: the
+		// list ends with `$?`, which is this status unless a trap's `return` or
+		// `exit` replaced it.
+		if (status != 0) [[unlikely]] {
+			if (command_failed(status)) {
+				status = _state.last_status();
 				break;
+			}
 		}
 	}
 	return status;
+}
+
+[[gnu::cold, gnu::noinline]] bool tree_walking_executor::command_failed(int status) {
+	// zsh's ZERR, bash's ERR: where errexit would look, whatever errexit says,
+	// and before it. Not from inside its own body.
+	uint8_t done = 0;
+	if (!_status_tested && _errexit_suppressed == 0 &&
+	    _state.signals().disposition_of(kZerrTrap) == disposition::handler &&
+	    !_zerr_running) {
+		run_zerr_trap(status);
+		// What the body's commands left is theirs; this status is still this
+		// command's. Marked done once errexit and errreturn have had it.
+		_status_tested = 0;
+		done = kZerrDone;
+		if (_exit_requested || _flow != control_flow::normal) {
+			_status_tested = done;
+			return true;
+		}
+	}
+	bool ends = false;
+	if (errexit_fires(status)) {
+		ends = _exit_requested = true;
+		_errexit_depth = _function_depth;
+	} else if ((_state.opts().flags & (zsh_opt::flag(zsh_opt::opt::printexitvalue) |
+	                                 zsh_opt::flag(zsh_opt::opt::errreturn))) != 0)
+		ends = zsh_command_failed(status);
+	_status_tested |= done;
+	return ends;
+}
+
+[[gnu::cold, gnu::noinline]] void tree_walking_executor::zerr_on_return(int status) {
+	if (_status_tested != 0 || _errexit_suppressed != 0 ||
+	    _state.signals().disposition_of(kZerrTrap) != disposition::handler ||
+	    _zerr_running)
+		return;
+	// The trap body runs as commands do, not inside the unwind it interrupts.
+	_flow = control_flow::normal;
+	run_zerr_trap(status);
+	_status_tested = 0;
+	if (_flow == control_flow::normal) {
+		_flow = control_flow::return_from;
+		_state.set_last_status(status);
+		// And errexit here too, as zsh's: the call site will not look again.
+		if (errexit_fires(status)) {
+			_exit_requested = true;
+			_errexit_depth = _function_depth;
+		}
+	}
+	_status_tested = kZerrDone;
+}
+
+[[gnu::cold, gnu::noinline]] void tree_walking_executor::run_zerr_trap(int status) {
+	const std::optional<int> outer = _state.trap_entry_status();
+	_state.set_trap_entry_status(status);
+	_zerr_running = true;
+	const bool function = _state.signals().is_function_trap(kZerrTrap);
+	const int in_trap = function ? call_trap_function(kZerrTrap)
+	                             : run_source(tl::string{_state.signals().trap_command(kZerrTrap)});
+	_zerr_running = false;
+	_state.set_trap_entry_status(outer);
+	if (_exit_requested || _flow == control_flow::interrupted)
+		return;
+	// `return` in a trap returns from the function the command failed in,
+	// with the trap's status - and the call site does not fail again for it.
+	if (_flow == control_flow::return_from)
+		return;
+	// A TRAPZERR that returns non-zero is an interrupt, with its status.
+	if (function && in_trap != 0) {
+		_state.set_last_status(in_trap);
+		if (_state.interactive())
+			abandon_line(in_trap);
+		else
+			_exit_requested = true;
+		return;
+	}
+	_state.set_last_status(status);
+}
+
+[[gnu::cold, gnu::noinline]] int tree_walking_executor::call_trap_function(int signo) {
+	const tl::string name = _state.trap_function_name(signo);
+	char digits[16];
+	const auto end = std::to_chars(digits, digits + sizeof digits, signo).ptr;
+	const std::string_view arg{digits, static_cast<size_t>(end - digits)};
+	return call_hook_function(name.view(), std::span<const std::string_view>{&arg, 1});
+}
+
+[[gnu::cold, gnu::noinline]] void tree_walking_executor::run_function_exit_trap(int& status) {
+	shell_state::taken_exit_trap taken;
+	if (!_state.take_function_exit_trap(taken))
+		return;
+	// `exit` runs it on the way out of each call; errexit runs only the one of
+	// the call it fired in, as zsh's does.
+	if (_exit_requested && !_exit_called && _errexit_depth != _function_depth + 1) {
+		if (taken.function && taken.definition.last_reference())
+			_state.forget_source(taken.definition.tree->source());
+		return;
+	}
+	const bool exiting = std::exchange(_exit_requested, false);
+	const std::optional<int> outer = _state.trap_entry_status();
+	_state.set_last_status(status);
+	_state.set_trap_entry_status(status);
+	int in_trap = 0;
+	if (taken.function) {
+		tl::arena_array<char*> argv{_pool, 3};
+		char name[] = "TRAPEXIT";
+		char zero[] = "0";
+		argv.push(name);
+		argv.push(zero);
+		argv.push(nullptr);
+		const shell_state::command_origin caller = _state.command_origin_now();
+		(void)try_run_function(*taken.definition.tree, argv, in_trap, &taken.definition);
+		// The table let go of TRAPEXIT when it was taken, so its body goes with
+		// `taken`, and nothing may point into it after (#234).
+		if (taken.definition.last_reference()) {
+			_state.forget_source(taken.definition.tree->source());
+			_state.restore_command_origin(caller);
+		}
+	} else {
+		in_trap = run_source(taken.command);
+	}
+	_state.set_trap_entry_status(outer);
+	if (_exit_requested)
+		status = in_trap;
+	else if (_flow == control_flow::return_from)
+		status = _state.last_status();
+	else
+		_state.set_last_status(status);
+	_exit_requested = _exit_requested || exiting;
 }
 
 // zsh's printexitvalue, for the commands a shell reads from its standard
@@ -2366,8 +2498,9 @@ void tree_walking_executor::run_pending_traps() {
 		}
 		if (_state.signals().disposition_of(signo) != disposition::handler)
 			continue;
+		const bool function = _state.signals().is_function_trap(signo);
 		const tl::string command{_state.signals().trap_command(signo)};
-		if (command.empty())
+		if (command.empty() && !function)
 			continue;
 		// A TRAP DOES NOT INTERRUPT ITSELF. A signal that arrives while its own trap
 		// body runs waits until that body is done, and then the body runs again -
@@ -2388,9 +2521,16 @@ void tree_walking_executor::run_pending_traps() {
 		const std::optional<int> outer = _state.trap_entry_status();
 		_state.set_trap_entry_status(saved);
 		_trap_running.set(static_cast<size_t>(signo));
-		const int in_trap = run_source(command);
+		const int in_trap = function ? call_trap_function(signo) : run_source(command);
 		_trap_running.reset(static_cast<size_t>(signo));
 		_state.set_trap_entry_status(outer);
+		// zsh: a TRAPxxx that returns non-zero is an interrupt.
+		if (function && in_trap != 0 && !_exit_requested && _flow == control_flow::normal) {
+			if (_state.interactive())
+				abandon_line(saved);
+			else
+				_exit_requested = true;
+		}
 		// An `exit` in the trap BODY decides the shell's status, and lesh threw that
 		// status away: `trap '(exit 2); exit 3' INT; kill -INT $$` exited 0, the
 		// status of the `kill` the trap interrupted (exit-p.tst:83). Only when the
@@ -2436,8 +2576,9 @@ bool tree_walking_executor::run_exit_trap(int& status) {
 	_exit_trap_ran = true;
 	if (_state.signals().disposition_of(kExitTrap) != disposition::handler)
 		return false;
+	const bool function = _state.signals().is_function_trap(kExitTrap);
 	const tl::string command{_state.signals().trap_command(kExitTrap)};
-	if (command.empty())
+	if (command.empty() && !function)
 		return false;
 
 	// The shell is ALREADY on its way out when this runs after an `exit`, and
@@ -2455,7 +2596,7 @@ bool tree_walking_executor::run_exit_trap(int& status) {
 	// `trap exit EXIT; (exit 2); exit` exits 2 (exit-p.tst).
 	const std::optional<int> outer = _state.trap_entry_status();
 	_state.set_trap_entry_status(_state.last_status());
-	const int in_trap = run_source(command);
+	const int in_trap = function ? call_trap_function(kExitTrap) : run_source(command);
 	_state.set_trap_entry_status(outer);
 	const bool exited_here = _exit_requested;
 	_exit_requested = already_exiting || exited_here;
@@ -2716,6 +2857,9 @@ int tree_walking_executor::run_loop(const tree& t, node_index n, bool until) {
 		// `set -e; while true; do false; done` must exit the shell, and breaking out
 		// of the body's list without exiting is what made it loop forever.
 		int cond = 0;
+		// The loop's status is its body's, and so is what `set -e` and ZERR make
+		// of it: `false && true` as the last body does not fail the loop.
+		const uint8_t body_tested = _status_tested;
 		{
 			const errexit_suppression quiet{*this};
 			cond = run_node(t, t.child_of(self, 0));
@@ -2734,8 +2878,10 @@ int tree_walking_executor::run_loop(const tree& t, node_index n, bool until) {
 				return status;
 		}
 		const bool keep_going = until ? (cond != 0) : (cond == 0);
-		if (!keep_going)
+		if (!keep_going) {
+			_status_tested = status != 0 ? body_tested : 0;
 			break;
+		}
 
 		status = run_node(t, t.child_of(self, 1));
 		if (_exit_requested)
@@ -4005,7 +4151,7 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 		report_zsh({}, "`%s' active at end of function scope",
 		           _flow == control_flow::break_loop ? "break" : "continue");
 	}
-	_state.leave_function_scope(sticky);
+	const bool restored = _state.leave_function_scope(sticky);
 	if (sticky) [[unlikely]]
 		_state.set_current_sticky(caller_sticky);
 	if (caller_trace == 0) [[unlikely]]
@@ -4035,9 +4181,14 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 		_state.forget_source(target.tree->source());
 		_state.restore_command_origin(caller);
 	}
+	// zsh's endtrapscope: an EXIT trap this call set runs now, in the caller,
+	// so a `return` in it returns from the caller.
+	if (restored) [[unlikely]]
+		run_function_exit_trap(status);
 	// A function CALL is a command in its own right, so `set -e; f` exits when the
-	// body's last list short-circuited. The exemption stops at the call boundary.
-	_status_tested = false;
+	// body's last list short-circuited. The exemption stops at the call boundary;
+	// a ZERR trap that ran for the body's last command does not.
+	_status_tested &= kZerrDone;
 	return true;
 }
 
@@ -6398,9 +6549,14 @@ int tree_walking_executor::run_wait(char* const* argv) {
 		// `_background`, so it could never be waited for again. `&` children are
 		// also the one child set that never receives the terminal (#158 decision 3),
 		// so nothing here can be the stop-and-return-to-a-prompt case #161 is about.
-		for (const pid_t pid : _background) {
+		for (size_t k = 0; k < _background.size(); ++k) {
 			int wait_status = 0;
-			(void)reap(pid, 0, &wait_status);
+			int signo = 0;
+			if (reap_for_wait(_background[k], &wait_status, signo) == 0 && signo != 0) {
+				// The children already reaped are gone; the rest stay waitable.
+				_background.erase(_background.begin(), _background.begin() + static_cast<ptrdiff_t>(k));
+				return 128 + signo;
+			}
 		}
 		_background.clear();
 		_background_pipelines.clear();
@@ -6438,8 +6594,12 @@ int tree_walking_executor::run_wait(char* const* argv) {
 			continue;
 		}
 		int wait_status = 0;
+		int signo = 0;
 		// No WUNTRACED, for the reason given at the no-operand form above.
-		if (reap(target, 0, &wait_status) > 0) {
+		const pid_t reaped = reap_for_wait(target, &wait_status, signo);
+		if (reaped == 0 && signo != 0)
+			return 128 + signo;  // still a child, still waitable
+		if (reaped > 0) {
 			status = status_from_wait(wait_status);
 		} else {
 			// POSIX DEFINES the answer for a pid that is not a child: status 127.
@@ -6451,6 +6611,39 @@ int tree_walking_executor::run_wait(char* const* argv) {
 		tl::erase(_disowned, target);
 	}
 	return status;
+}
+
+// POSIX XCU 2.11: a signal with a trap that arrives while `wait` blocks makes
+// it return at once, with a status above 128, and the trap runs after it. The
+// handlers lose SA_RESTART for the wait so the waitpid sees the EINTR. 0 with
+// `signo` set when that is what ended it; the child is not reaped then.
+// SIGCHLD is not one: a CHLD trap fires for the very exit being waited for,
+// and bash, zsh and dash all report that child's status.
+[[gnu::noinline]] pid_t tree_walking_executor::reap_for_wait(pid_t pid, int* status, int& signo) {
+	signal_state& sigs = _state.signals();
+	if (!sigs.any_signal_handler())
+		return reap(pid, 0, status);
+	const auto trapped_arrival = [&sigs]() {
+		if (sigs.any_pending())
+			for (int s = 1; s < kMaxSignal; ++s)
+				if (s != SIGCHLD && sigs.pending(s) && sigs.disposition_of(s) == disposition::handler)
+					return s;
+		return 0;
+	};
+	sigs.set_restart(false);
+	pid_t got = 0;
+	for (;;) {
+		if ((signo = trapped_arrival()) != 0) {
+			got = 0;
+			break;
+		}
+		got = reap(pid, 0, status);
+		if (got == -1 && errno == EINTR)
+			continue;
+		break;
+	}
+	sigs.set_restart(true);
+	return got;
 }
 
 // `wait` on any stage of `a | b &` waits for EVERY stage (#307), as dash waits
@@ -7483,6 +7676,10 @@ int tree_walking_executor::read_capture_file(const tree& inner, node_index redir
 bool tree_walking_executor::capture_without_fork(const tree& inner, tl::arena_array<char>& out) {
 	// LESH_SPAWN=fork is the bisect switch for every lane that skips a fork.
 	if (!_state.spawns_without_fork())
+		return false;
+	// A subshell keeps zsh's ZERR trap, and a body that fails runs it there:
+	// `x=$(false)` captures what the trap printed.
+	if (_state.signals().disposition_of(kZerrTrap) == disposition::handler) [[unlikely]]
 		return false;
 	// `$(<file)` (#296), when expanding its operand leaves nothing behind. Any
 	// other operand is the forked child's to expand, and the child reads too.

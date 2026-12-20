@@ -596,6 +596,17 @@ bool shell_state::find_alias(std::string_view name, std::string_view& value) con
 void shell_state::define_function(std::string_view name, const syntax::tree& t,
                                   syntax::node_index body, uint32_t sticky) {
 	_hook_functions |= hook_bit(name);
+	// zsh's TRAPxxx: the definition is the trap, saved first as `trap` saves -
+	// unless it is an autoload stub's loading, which changes no trap.
+	int trap_signo = name.starts_with("TRAP") ? trap_function_condition(name) : -1;
+	if (trap_signo >= 0) [[unlikely]] {
+		const function_definition* stub = _functions.find(name);
+		if (stub != nullptr && (stub->flags & function_undefined) != 0 &&
+		    _signals.is_function_trap(trap_signo))
+			trap_signo = -1;
+		else
+			note_trap_change(trap_signo);
+	}
 	function_definition fresh{syntax::owned_subtree::copy(t, body, lines_over(t.source()))};
 	fresh.sticky = static_cast<uint16_t>(sticky);
 	_function_listing.fresh = false;
@@ -603,6 +614,11 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
 	if (!made) {
 		drop_function(*entry);
 		*entry = std::move(fresh);
+	}
+	if (trap_signo >= 0) [[unlikely]] {
+		_signals.set_function_trap(trap_signo);
+		if (trap_signo == kExitTrap && !_options.on(zsh_opt::opt::posixtraps))
+			_signals.set_exit_level(scope_level());
 	}
 }
 
@@ -714,11 +730,20 @@ shell_state::lookup_function(std::string_view name) const {
 }
 
 void shell_state::unset_function(std::string_view name) {
-	if (function_definition* const found = _functions.find(name)) {
+	if (function_definition* found = _functions.find(name)) {
+		// A TRAPxxx going takes its trap with it, saved first as `trap` saves.
+		const int trap_signo = name.starts_with("TRAP") ? trap_function_condition(name) : -1;
+		const bool trap = trap_signo >= 0 && _signals.is_function_trap(trap_signo);
+		if (trap) [[unlikely]] {
+			note_trap_change(trap_signo);
+			found = _functions.find(name);
+		}
 		_function_listing.fresh = false;
 		drop_function(*found);
 		_functions.erase(found);
 		_hook_functions &= static_cast<std::uint8_t>(~hook_bit(name));
+		if (trap) [[unlikely]]
+			_signals.reset(trap_signo);
 	}
 }
 
@@ -3450,9 +3475,10 @@ bool shell_state::make_local_one(std::string_view name) {
 	return true;
 }
 
-void shell_state::leave_function_scope(bool restore_options) noexcept {
+bool shell_state::leave_function_scope(bool restore_options) noexcept {
 	const auto level = static_cast<uint32_t>(_scope_marks.size());
-	if (_restore_through >= level) [[unlikely]]
+	const bool restored = _restore_through >= level;
+	if (restored) [[unlikely]]
 		restore_call(level, restore_options);
 	const uint32_t mark = _scope_marks.back();
 	_scope_marks.pop_back();
@@ -3515,6 +3541,7 @@ void shell_state::leave_function_scope(bool restore_options) noexcept {
 		else
 			sync_scalar_from_array(t, *partner);
 	}
+	return restored;
 }
 
 uint32_t shell_state::binding_level(std::string_view name) const noexcept {
@@ -3661,8 +3688,68 @@ void shell_state::restore_call(uint32_t level, bool restore_options) noexcept {
 			--top.highest;
 		_options_saved_through = _option_snapshots.empty() ? 0 : _option_snapshots.back().highest;
 	}
+	// zsh's endtrapscope: an EXIT trap this call set goes with it, to run once
+	// the traps the call changed are back.
+	if (_signals.exit_level() == level && _signals.disposition_of(kExitTrap) == disposition::handler) {
+		_taken_exit.function = _signals.is_function_trap(kExitTrap);
+		_taken_exit.command.assign(_signals.trap_command(kExitTrap));
+		_taken_exit.definition = {};
+		if (_taken_exit.function) {
+			if (const function_definition* def = lookup_function("TRAPEXIT"))
+				_taken_exit.definition = *def;
+			erase_trap_function(kExitTrap);
+		}
+		_signals.reset(kExitTrap);
+		_exit_taken = true;
+	}
 	while (!_saved_traps.empty() && _saved_traps.back().level == level) {
-		saved_trap& t = _saved_traps.back();
+		put_saved_trap(_saved_traps.back());
+		_saved_traps.pop_back();
+	}
+	const uint32_t traps = _saved_traps.empty() ? 0 : _saved_traps.back().level;
+	_restore_through = std::max(_options_saved_through, traps);
+}
+
+// zsh's dosavetrap rule: under LOCAL_TRAPS for any condition, and for EXIT
+// whenever POSIX_TRAPS is off - a native EXIT trap set in a function is that
+// call's, localtraps or not.
+void shell_state::note_trap_change(int signo) {
+	const auto level = static_cast<uint32_t>(_scope_marks.size());
+	if (level == 0)
+		return;
+	const bool saves = signo == kExitTrap ? !_options.on(zsh_opt::opt::posixtraps)
+	                                      : _options.on(zsh_opt::opt::localtraps);
+	if (!saves)
+		return;
+	for (size_t i = _saved_traps.size(); i-- > 0 && _saved_traps[i].level == level;)
+		if (_saved_traps[i].signo == signo)
+			return;
+	saved_trap t{level, signo, _signals.disposition_of(signo),
+	             tl::string{_signals.trap_command(signo)}, 0, false, {}};
+	if (signo == kExitTrap)
+		t.exit_level = _signals.exit_level();
+	if (_signals.is_function_trap(signo)) {
+		t.function = true;
+		if (const function_definition* def = lookup_function(trap_function_name(signo).view()))
+			t.definition = *def;
+	}
+	_saved_traps.push_back(std::move(t));
+	_restore_through = std::max(_restore_through, level);
+}
+
+void shell_state::put_saved_trap(saved_trap& t) {
+	if (_signals.is_function_trap(t.signo))
+		erase_trap_function(t.signo);
+	if (t.function && t.definition.owner != nullptr) {
+		const tl::string name = trap_function_name(t.signo);
+		_function_listing.fresh = false;
+		const auto [entry, made] = _functions.try_emplace(name.view(), t.definition);
+		if (!made) {
+			drop_function(*entry);
+			*entry = t.definition;
+		}
+		_signals.set_function_trap(t.signo);
+	} else {
 		switch (t.how) {
 		case disposition::handler:
 			_signals.set_trap(t.signo, t.command);
@@ -3674,22 +3761,66 @@ void shell_state::restore_call(uint32_t level, bool restore_options) noexcept {
 			_signals.reset(t.signo);
 			break;
 		}
-		_saved_traps.pop_back();
 	}
-	const uint32_t traps = _saved_traps.empty() ? 0 : _saved_traps.back().level;
-	_restore_through = std::max(_options_saved_through, traps);
+	if (t.signo == kExitTrap)
+		_signals.set_exit_level(t.exit_level);
 }
 
-void shell_state::note_trap_change(int signo) {
-	const auto level = static_cast<uint32_t>(_scope_marks.size());
-	if (level == 0 || !_options.on(zsh_opt::opt::localtraps))
+void shell_state::change_trap(int signo, trap_change what, std::string_view command) {
+	note_trap_change(signo);
+	if (_signals.is_function_trap(signo))
+		erase_trap_function(signo);
+	switch (what) {
+	case trap_change::reset:
+		_signals.reset(signo);
 		return;
-	for (size_t i = _saved_traps.size(); i-- > 0 && _saved_traps[i].level == level;)
-		if (_saved_traps[i].signo == signo)
-			return;
-	_saved_traps.push_back({level, signo, _signals.disposition_of(signo),
-	                        tl::string{_signals.trap_command(signo)}});
-	_restore_through = std::max(_restore_through, level);
+	case trap_change::ignore:
+		_signals.set_ignore(signo);
+		return;
+	case trap_change::command:
+		_signals.set_trap(signo, command);
+		break;
+	}
+	if (signo == kExitTrap && !_options.on(zsh_opt::opt::posixtraps))
+		_signals.set_exit_level(scope_level());
+}
+
+int shell_state::trap_function_condition(std::string_view name) noexcept {
+	if (name.size() <= 4 || name.substr(0, 4) != "TRAP")
+		return -1;
+	const std::string_view condition = name.substr(4);
+	// A number or a SIG prefix names nothing here: TRAPINT, not TRAP2.
+	if ((condition[0] >= '0' && condition[0] <= '9') || condition.starts_with("SIG"))
+		return -1;
+	return signal_state::trap_condition_number(condition);
+}
+
+tl::string shell_state::trap_function_name(int signo) const {
+	tl::string name{"TRAP"};
+	if (signo == kZerrTrap)
+		name.append("ZERR");
+	else
+		name.append(_signals.trap_condition_name(signo));
+	return name;
+}
+
+void shell_state::erase_trap_function(int signo) noexcept {
+	const tl::string name = trap_function_name(signo);
+	if (function_definition* const found = _functions.find(name.view())) {
+		_function_listing.fresh = false;
+		drop_function(*found);
+		_functions.erase(found);
+	}
+}
+
+bool shell_state::take_function_exit_trap(taken_exit_trap& out) noexcept {
+	if (!_exit_taken)
+		return false;
+	_exit_taken = false;
+	out.function = _taken_exit.function;
+	out.command = std::move(_taken_exit.command);
+	out.definition = std::move(_taken_exit.definition);
+	return true;
 }
 
 } // namespace lesh::runtime

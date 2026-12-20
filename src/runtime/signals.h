@@ -43,6 +43,18 @@ inline constexpr int kMaxSignal = _NSIG;
 inline constexpr int kMaxSignal = 65;
 #endif
 
+// zsh's ZERR, bash's ERR: a condition that is not a signal, taken after a
+// command fails where errexit would look at it. Numbered past every real
+// signal, as zsh numbers it (SIGZERR is SIGCOUNT+1, which is NSIG), so one
+// table holds every condition; no handler is ever installed for it, and no
+// delivery can name it, so g_pending stays sized by the real signals.
+//
+// NOT DEBUG, YET: its check sits before every command, and it waits for a way
+// to cost the command path nothing. Until then `trap ... DEBUG` is refused as
+// it was, rather than accepted and never run.
+inline constexpr int kZerrTrap = kMaxSignal;
+inline constexpr int kTrapConditions = kMaxSignal + 1;
+
 enum class disposition {
 	default_action,  // whatever the signal normally does
 	ignore,          // trap '' SIG
@@ -58,6 +70,27 @@ public:
 	void set_trap(int signo, std::string_view command);
 	void set_ignore(int signo);
 	void reset(int signo);
+	// zsh's TRAPxxx function as the trap for `signo`: a handler whose action is
+	// calling the function `TRAP` + its name. The function table is the state's;
+	// this only records that the trap is one.
+	void set_function_trap(int signo);
+	[[nodiscard]] bool is_function_trap(int signo) const {
+		return signo >= 0 && signo < kTrapConditions && _entries[signo].function;
+	}
+	// The function depth a native zsh EXIT trap was set at, 0 for the shell's
+	// own: zsh runs an EXIT trap set inside a function when that function
+	// returns, unless POSIX_TRAPS was on when it was set.
+	[[nodiscard]] uint32_t exit_level() const noexcept { return _entries[kExitTrap].level; }
+	void set_exit_level(uint32_t level) noexcept { _entries[kExitTrap].level = level; }
+	// Whether ZERR was last set under bash's spelling, `ERR`, which is the name
+	// `trap` lists it under then.
+	void set_err_spelling(bool err) noexcept { _err_spelling = err; }
+	// Whether any real signal has a trap with an action: what lets `wait` return
+	// early for one (POSIX XCU 2.11).
+	[[nodiscard]] bool any_signal_handler() const;
+	// SA_RESTART on every signal with a handler, or off: `wait` takes it off so a
+	// trapped signal interrupts the waitpid it blocks in, and puts it back.
+	void set_restart(bool on);
 
 	[[nodiscard]] disposition disposition_of(int signo) const;
 	// Whether any trap, EXIT included, has a command to run: the one thing that
@@ -218,6 +251,10 @@ public:
 	// rather than from a list typed by hand - see signals.cpp, which is where the
 	// bug was that made SIGURG unreachable.
 	[[nodiscard]] static std::string_view signal_name(int signo);
+	// `trap`'s conditions: every signal_number name, and ZERR and ERR.
+	[[nodiscard]] static int trap_condition_number(std::string_view name);
+	// The name `trap` lists `signo` under.
+	[[nodiscard]] std::string_view trap_condition_name(int signo) const;
 
 private:
 	void install(int signo);
@@ -241,6 +278,10 @@ private:
 		// SIG_IGN it inherited and survive. `how` is default_action in both cases and
 		// cannot tell them apart; this is what does.
 		bool inherited_ignore_stands = false;
+		// A TRAPxxx function's trap: see set_function_trap.
+		bool function = false;
+		// EXIT only: see exit_level.
+		uint32_t level = 0;
 	};
 	// True when the interactive defaults are installed: see
 	// drop_interactive_defaults for why this is not _interactive.
@@ -253,6 +294,8 @@ private:
 	lesh::tl::vector<entry> _entries;
 	bool _interactive = false;
 	bool _interactive_defaults = false;
+	bool _err_spelling = false;
+	bool _restart_off = false;
 };
 
 // Set by the installed handler, checked by the executor. Free functions with
