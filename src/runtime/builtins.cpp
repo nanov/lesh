@@ -1248,6 +1248,26 @@ builtin_result builtin_test(shell_state& state, char** argv) {
 
 builtin_result builtin_colon(shell_state&, char**) { return {0}; }
 
+// zsh reads `exit`'s and `return`'s operand as arithmetic: `exit $?+8`. In the
+// zsh and lesh presets only, and only once it is not a plain number, so the
+// POSIX presets keep their `not a number` at status 2. An expression that fails
+// is reported and counts as 0, which is the status zsh then leaves with.
+[[nodiscard]] int zsh_status_operand(shell_state& state, const char* operand) {
+	arithmetic_result r;
+	evaluate_into(operand, state, static_cast<uint8_t>(state.arithmetic_mode() | arith_blank_zero), r);
+	if (!r.ok) {
+		if (!r.assignment_refused)
+			report_zsh({}, "%s", r.zsh_error != nullptr ? r.zsh_error : "bad math expression");
+		return 0;
+	}
+	return static_cast<int>(r.value);
+}
+
+[[nodiscard]] bool zsh_reads_status_as_math(const shell_state& state) {
+	const emulation shell = state.current_emulation().shell;
+	return shell == emulation::zsh || shell == emulation::lesh;
+}
+
 builtin_result builtin_exit(shell_state& state, char** argv) {
 	const size_t operand = first_operand(argv);
 	// POSIX: with no operand, exit with the status of the last command - except
@@ -1271,8 +1291,11 @@ builtin_result builtin_exit(shell_state& state, char** argv) {
 	// is how `return 99999999999999999999` came to report -1: a number too large to
 	// be an int is refused here, and a number that fits is passed through whole.
 	const numeric_result parsed = parse_integer(argv[operand], numeric_site::exit_status);
-	if (parsed.status != numeric_parse::ok)
+	if (parsed.status != numeric_parse::ok) {
+		if (zsh_reads_status_as_math(state))
+			return {zsh_status_operand(state, argv[operand]), control_flow::exit_shell};
 		return {report_bad_number("exit", argv[operand], parsed.status)};
+	}
 	return {static_cast<int>(parsed.value), control_flow::exit_shell};
 }
 
@@ -3824,8 +3847,11 @@ builtin_result builtin_return(shell_state& state, char** argv) {
 	// mask both, dash and zsh mask neither, and masking only the negative half
 	// would agree with nobody.
 	const numeric_result parsed = parse_integer(argv[operand], numeric_site::return_status);
-	if (parsed.status != numeric_parse::ok)
+	if (parsed.status != numeric_parse::ok) {
+		if (zsh_reads_status_as_math(state))
+			return {zsh_status_operand(state, argv[operand]), control_flow::return_from};
 		return {report_bad_number("return", argv[operand], parsed.status)};
+	}
 	return {static_cast<int>(parsed.value), control_flow::return_from};
 }
 

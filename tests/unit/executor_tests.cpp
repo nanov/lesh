@@ -2168,6 +2168,8 @@ TEST_F(ExecutorTest, ARedirectionTargetFdTooLargeToBeOneIsRefused) {
 TEST_F(ExecutorTest, ExitRefusesAnOperandThatIsNotANumber) {
 	// The worst of the four: a script's exit status is what its caller branches on,
 	// and std::atoi answered 0 for `notanumber`, so the shell reported SUCCESS.
+	// POSIX's answer: zsh reads the operand as arithmetic (see below).
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(run("( exit notanumber ) 2>/dev/null"), 2);
 	EXPECT_EQ(run("( exit 3x ) 2>/dev/null"), 2) << "atoi truncated `3x` to 3";
 	EXPECT_EQ(run("( exit 99999999999999999999 ) 2>/dev/null"), 2);
@@ -2327,8 +2329,20 @@ TEST_F(ExecutorTest, ShiftTakesItsOperandAfterASeparator) {
 }
 
 TEST_F(ExecutorTest, ReturnRefusesAnOperandThatIsNotANumber) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	EXPECT_EQ(run("( f() { return notanumber; }; f ) 2>/dev/null"), 2);
 	EXPECT_EQ(run("( f() { return 99999999999999999999; }; f ) 2>/dev/null"), 2);
+}
+
+TEST_F(ExecutorTest, ZshReadsExitAndReturnOperandsAsArithmetic) {
+	// C03traps' `exit $?+8`: in the zsh and lesh presets the operand is a math
+	// expression once it is not a plain number. A bad one is reported and the
+	// status is 0, as zsh's.
+	EXPECT_EQ(run("( exit 7+8 )"), 15);
+	EXPECT_EQ(run("x=5; ( exit x+1 )"), 6);
+	EXPECT_EQ(capture("f() { return 2+4; }; f; echo $?"), "6\n");
+	EXPECT_EQ(run("( exit notanumber )"), 0) << "an unset name is 0";
+	EXPECT_EQ(run("( exit 3x ) 2>/dev/null"), 0);
 }
 
 TEST_F(ExecutorTest, AReturnStatusThatFitsIsPassedThroughUnchanged) {
