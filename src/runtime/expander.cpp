@@ -2908,7 +2908,9 @@ std::string_view expander::expand_value(std::string_view text,
 			ctx.double_quoted = false;
 			ctx.mode = lex_mode::assignment_interior;
 			// And zsh's `=cmd` in the same places (#342).
-			if (!text.empty() && _runner != nullptr && _options.on(zsh_opt::opt::equals) &&
+			// A memchr first: most values hold no `=` at all.
+			if (!text.empty() && std::memchr(text.data(), '=', text.size()) != nullptr &&
+			    _runner != nullptr && _options.on(zsh_opt::opt::equals) &&
 			    (text[0] == '=' || text.find(":=") != std::string_view::npos)) [[unlikely]]
 				return equals_value(text);
 			break;

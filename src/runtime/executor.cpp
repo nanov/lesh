@@ -384,7 +384,8 @@ int report_exec_failure(const char* name, int failure) {
 // command, a function and a pipeline stage. lesh answered 1, which is also what a
 // command that RAN and failed reports - and a redirection error means the command
 // never ran at all, so the two deserve different numbers.
-constexpr int kRedirectionError = 2;
+// redirection_error_status() answers it, or 1 after a nomatch failure (#338).
+[[maybe_unused]] constexpr int kRedirectionError = 2;
 // The status dash reports for `set -u` on an unset parameter and for `${x?}`.
 constexpr int kExpansionError = 2;
 // The status `.` reports when the script cannot be found or read. dash answers 2,
