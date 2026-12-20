@@ -1368,6 +1368,26 @@ static builtin_result unset_by_pattern(shell_state& state, char** operands, bool
 	return {status};
 }
 
+static builtin_result builtin_builtin(shell_state&, char** argv) {
+	if (argv[1] == nullptr)
+		return {0};
+	report("builtin: no such builtin: %s", argv[1]);
+	return {1};
+}
+
+static builtin_result builtin_unfunction(shell_state& state, char** argv) {
+	int status = 0;
+	for (size_t i = 1; argv[i] != nullptr; ++i) {
+		if (!state.has_function(argv[i])) {
+			report("unfunction: no such hash table element: %s", argv[i]);
+			status = 1;
+			continue;
+		}
+		state.unset_function(argv[i]);
+	}
+	return {status};
+}
+
 builtin_result builtin_unset(shell_state& state, char** argv) {
 	const auto parsed = args::parse(kUnset, argv);
 	if (parsed.err)
@@ -3589,6 +3609,7 @@ constexpr entry kBuiltins[] = {
 	{"continue", builtin_continue},
 	{"return", builtin_return}, {"shift", builtin_shift},
 	{"alias", builtin_alias}, {"unalias", builtin_unalias, kUnalias.view()},
+	{"unfunction", builtin_unfunction}, {"builtin", builtin_builtin},
 	{"bind", builtin_bind, kBind.view()}, {"prompt", builtin_prompt, kPrompt.view()},
 	{"leshper", builtin_leshper},
 	{"read", builtin_read, kRead.view()}, {"times", builtin_times},
@@ -3683,8 +3704,8 @@ static_assert(every_builtin_has_help(),
 // and at most one string compare however many rows there are, and adding a
 // builtin is still one registry row: the index rebuilds itself.
 //
-// The key is the name packed into one 64-bit word (no name is longer than eight
-// bytes, and the static_assert says so), hashed by multiply-shift with a seed
+// The key is the name packed into one 64-bit word (a name longer than eight
+// bytes folds its tail in), hashed by multiply-shift with a seed
 // searched for at compile time until no two names share a slot. A name longer
 // than any builtin is refused before it is hashed.
 
@@ -3697,12 +3718,13 @@ constexpr std::size_t kLongestBuiltinName = [] {
 		longest = std::max(longest, d.name.size());
 	return longest;
 }();
-static_assert(kLongestBuiltinName <= 8, "the name index packs a builtin name into 64 bits");
 
 constexpr std::uint64_t name_word(std::string_view name) noexcept {
 	std::uint64_t word = 0;
+	// A name past eight bytes folds its tail into the word; the lookup compares
+	// the whole name, so a fold that collides with another name only misses.
 	for (std::size_t i = 0; i < name.size(); ++i)
-		word |= std::uint64_t{static_cast<unsigned char>(name[i])} << (8 * i);
+		word ^= std::uint64_t{static_cast<unsigned char>(name[i])} << (8 * (i % 8));
 	return word;
 }
 
@@ -3732,7 +3754,10 @@ constexpr name_seed find_name_seed() {
 			for (const auto& d : kBuiltinRegistry) {
 				const std::size_t slot = name_slot(name_word(d.name), seed, bits);
 				const std::uint64_t bit = std::uint64_t{1} << (slot % 64);
-				perfect = perfect && (taken[slot / 64] & bit) == 0;
+				if ((taken[slot / 64] & bit) != 0) {
+					perfect = false;
+					break;
+				}
 				taken[slot / 64] |= bit;
 			}
 			if (perfect)
