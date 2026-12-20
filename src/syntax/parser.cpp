@@ -1866,10 +1866,18 @@ private:
 		return _tree.add_node(n);
 	}
 
+	// A subshell, or zsh's anonymous function. Out of line: this is the frame
+	// every level of nesting pays for (ParserStack's budget).
+	[[gnu::noinline]] node_index parse_paren_command() noexcept {
+		if (_zsh_grammar && at_anonymous_function()) [[unlikely]]
+			return parse_anonymous_function(_index, 2);
+		return attach_trailing_redirects(parse_subshell());
+	}
+
 	// `()` in command position, the two together: zsh's anonymous function.
 	// `( )` is an empty subshell, as zsh's lexer tells them. zsh takes any
 	// command for its body.
-	[[nodiscard]] bool at_anonymous_function() noexcept {
+	[[nodiscard, gnu::noinline]] bool at_anonymous_function() noexcept {
 		token after[1];
 		probe_ahead(after, 1);
 		return after[0].kind == token_kind::rparen &&
@@ -1878,7 +1886,7 @@ private:
 
 	// zsh's anonymous function: `skip` tokens (`(` and `)`), the body, then
 	// the words and redirections of its call, read as a simple command's.
-	node_index parse_anonymous_function(uint32_t first, int skip) noexcept {
+	[[gnu::noinline]] node_index parse_anonymous_function(uint32_t first, int skip) noexcept {
 		const uint32_t mark = mark_scratch();
 		for (int i = 0; i < skip; ++i)
 			advance();
@@ -2037,11 +2045,8 @@ private:
 		if (guard.too_deep())
 			return too_deep_node();
 		substitute_word();
-		if (peek().kind == token_kind::lparen) {
-			if (_zsh_grammar && at_anonymous_function()) [[unlikely]]
-				return parse_anonymous_function(_index, 2);
-			return attach_trailing_redirects(parse_subshell());
-		}
+		if (peek().kind == token_kind::lparen)
+			return parse_paren_command();
 		if (peek().kind == token_kind::arith_command) {
 			node n;
 			n.kind = node_kind::arith_command;
