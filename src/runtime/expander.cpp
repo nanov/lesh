@@ -1209,9 +1209,10 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 	// asked before they are evaluated: while no hash exists, a load and a
 	// branch.
 	// `$functions` (shell_state::functions_parameter) is a hash no storage
-	// counts, so a name of its length asks too.
+	// counts, so a name of its length asks too, and so does `$options`.
 	if (given == nullptr &&
-	    (g_hashes_alive.load(std::memory_order_relaxed) != 0 || name.size() == 9)) [[unlikely]] {
+	    (g_hashes_alive.load(std::memory_order_relaxed) != 0 ||
+	     ((name.size() - 7) & ~size_t{2}) == 0)) [[unlikely]] {  // 7 or 9
 		expansion_status status = expansion_status::ok;
 		if (select_if_hash(name, subscripts, inside_double_quotes, out, status))
 			return status;
@@ -6240,6 +6241,11 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 		                       _options.on(zsh_opt::opt::cshnullglob);
 		const bool report_unmatched =
 			!null_glob && _vars != nullptr && _options.on(zsh_opt::opt::nomatch);
+		// zsh's options that change the walk, as glob.h's flags.
+		const auto glob_walk = static_cast<uint8_t>(
+			(_options.on(zsh_opt::opt::globdots) ? glob_dots : 0) |
+			(_options.on(zsh_opt::opt::markdirs) ? glob_mark_dirs : 0) |
+			(_options.on(zsh_opt::opt::numericglobsort) ? glob_numeric_sort : 0));
 		for (size_t i = before_fields; i < out.size(); ++i) {
 			// The walk reads the escaped form and falls back to the field: `a\*b*`
 			// matches the file literally called `a*b` and nothing else, and `echo
@@ -6248,7 +6254,7 @@ expansion_status expander::expand_one(std::string_view text, expand_context ctx,
 				own_patterns ? out[i] : pattern_fields[i - before_fields];
 			const size_t mark = globbed.size();
 			if (expand_pathnames(_blocks, pattern, out[i], globbed,
-			                     !(null_glob || report_unmatched))) {
+			                     !(null_glob || report_unmatched), glob_walk)) {
 				any = true;
 				++_patterns;
 				if (globbed.size() != mark)
@@ -6442,6 +6448,47 @@ expansion_status expander::expand_braces(std::string_view text, expand_context c
 						return s;
 					from = marks[j].at + 1;
 				}
+			}
+			return expansion_status::ok;
+		}
+
+		// zsh's braceccl: a group with no comma and no range is its characters,
+		// each once, in byte order, `a-e` a run of them.
+		if (dot_count == 0 && !inner_braces && close_at > open_at + 1 &&
+		    _options.on(zsh_opt::opt::braceccl)) [[unlikely]] {
+			const expand_context value_ctx{.split = false,
+			                               .fields = false,
+			                               .double_quoted = false,
+			                               .mode = lex_mode::word_interior};
+			const std::string_view inside =
+				expand_to_value(text.substr(open_at + 1, close_at - open_at - 1), value_ctx);
+			if (_fatal_error)
+				return expansion_status::expansion_error;
+			bool present[256] = {};
+			for (size_t i = 0; i < inside.size(); ++i) {
+				const auto from = static_cast<unsigned char>(inside[i]);
+				if (i + 2 < inside.size() && inside[i + 1] == '-') {
+					const auto to = static_cast<unsigned char>(inside[i + 2]);
+					for (unsigned c = std::min(from, to); c <= std::max(from, to); ++c)
+						present[c] = true;
+					i += 2;
+					continue;
+				}
+				present[from] = true;
+			}
+			for (unsigned c = 0; c < 256; ++c) {
+				if (!present[c])
+					continue;
+				// Re-read as word text, so anything but a letter or digit is
+				// escaped to stay itself.
+				const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+				                   (c >= '0' && c <= '9');
+				const char escaped[2] = {'\\', static_cast<char>(c)};
+				const std::string_view middle =
+					plain ? std::string_view{escaped + 1, 1} : std::string_view{escaped, 2};
+				const expansion_status s = brace_word(prefix, middle, suffix, ctx, out, depth);
+				if (s != expansion_status::ok && _fatal_error)
+					return s;
 			}
 			return expansion_status::ok;
 		}

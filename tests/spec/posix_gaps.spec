@@ -1974,13 +1974,13 @@ n.sh:3:1: nosuchcmd: not found (via alias a → b)
 
 --- a builtin's diagnostic is positioned the same way [divergence: dash prints `n.sh: 2: cd: can't cd to /nosuchdir`; the shape is the same and the column is lesh's]
 printf 'echo one\ncd /nosuchdir\n' >n.sh
-"$TESTEE" n.sh 2>&1 >/dev/null
+"$TESTEE" --emulate sh n.sh 2>&1 >/dev/null
 === expect [status: 2]
 n.sh:2:1: cd: /nosuchdir: No such file or directory
 
 --- a redirection failure is positioned at the command that carried it [divergence: dash prints `n.sh: 2: cannot create /nosuch/dir/f: Directory nonexistent`; the column is lesh's, and it names the COMMAND rather than the operator, because that is the word the reader is looking for]
 printf 'echo one\n: >/nosuch/dir/f\n' >n.sh
-"$TESTEE" n.sh 2>&1 >/dev/null
+"$TESTEE" --emulate sh n.sh 2>&1 >/dev/null
 === expect [status: 2]
 n.sh:2:1: /nosuch/dir/f: No such file or directory
 

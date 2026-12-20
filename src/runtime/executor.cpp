@@ -830,7 +830,13 @@ bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view ta
 			opened = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
 			break;
 		case token_kind::dgreat:
-			opened = open(path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+			// zsh's noclobber covers `>>` too: it appends to a file that exists
+			// and creates none, unless appendcreate - which sh and ksh have on.
+			opened = open(path,
+			              _state.opts().no_clobber && !_state.opts().on(zsh_opt::opt::appendcreate)
+			                  ? O_WRONLY | O_APPEND
+			                  : O_WRONLY | O_CREAT | O_APPEND,
+			              0666);
 			break;
 		case token_kind::less_great:
 			opened = open(path, O_RDWR | O_CREAT, 0666);
@@ -902,7 +908,10 @@ bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view ta
 	}
 
 	if (opened == -1) {
-		report("%s: %s", path, std::strerror(errno));
+		if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
+			report_zsh_errno({}, errno, target);
+		else
+			report("%s: %s", path, std::strerror(errno));
 		return false;
 	}
 	if (opened != fd) {
@@ -2298,8 +2307,38 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 			_exit_requested = true;
 			break;
 		}
+		// zsh's printexitvalue and errreturn: one test of the status and the
+		// option word, the rest out of line.
+		if (status != 0 && (_state.opts().flags & (zsh_opt::flag(zsh_opt::opt::printexitvalue) |
+		                                           zsh_opt::flag(zsh_opt::opt::errreturn))) != 0)
+		    [[unlikely]] {
+			if (zsh_command_failed(status))
+				break;
+		}
 	}
 	return status;
+}
+
+// zsh's printexitvalue, for the commands a shell reads from its standard
+// input outside every function and subshell. PARTIAL: zsh says it of every
+// pipeline, `false` in `false || true` too; this, of each command of a list.
+// Then errreturn: an implicit `return` - which outside every function ends a
+// script as errexit would, and leaves a prompt alone. True to end the list.
+[[gnu::cold, gnu::noinline]] bool tree_walking_executor::zsh_command_failed(int status) {
+	if (_state.opts().on(zsh_opt::opt::printexitvalue) && _function_depth == 0 &&
+	    _state.reads_commands_from_stdin() && !_state.in_subshell())
+		std::fprintf(stderr, "zsh: exit %d\n", status);
+	if (!errreturn_fires(status))
+		return false;
+	if (_function_depth > 0) {
+		_flow = control_flow::return_from;
+		return true;
+	}
+	if (!_state.interactive()) {
+		_exit_requested = true;
+		return true;
+	}
+	return false;
 }
 
 // Runs any traps whose signals have arrived.
@@ -3693,6 +3732,29 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 	return _state.opts().on(zsh_opt::opt::errorabort);
 }
 
+// zsh's autocd, as zsh's execcmd decides it: only with the shell reading its
+// commands from a terminal, only when the name is no command on $PATH, and
+// only when it names a directory. Then it is `cd -- name`, and cd says why
+// if that fails.
+[[gnu::noinline]] bool tree_walking_executor::run_autocd(const char* name, int& status) {
+	if (!_state.interactive())
+		return false;
+	if (std::strchr(name, '/') == nullptr &&
+	    _state.commands().remember(name, _state.search_path(), false) != nullptr)
+		return false;
+	struct stat info{};
+	if (::stat(name, &info) != 0 || !S_ISDIR(info.st_mode))
+		return false;
+	char cd[] = "cd";
+	char dashes[] = "--";
+	tl::string operand{name};
+	char* cd_argv[] = {cd, dashes, operand.data(), nullptr};
+	builtin_result result{};
+	(void)try_run_builtin(_state, cd_argv, result, false);
+	status = result.status;
+	return true;
+}
+
 [[gnu::noinline]] bool tree_walking_executor::run_dot_script(std::string_view operand, int& status) {
 	tl::string path;
 	if (operand.find('/') != std::string_view::npos) {
@@ -3753,10 +3815,60 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 	return true;
 }
 
+// zsh's anonymous function: defined as `(anon)`, called at once with the
+// words after it - its redirections around the call - and gone again. The
+// call holds its own reference to the body, so a nested one replacing the
+// name leaves this one running.
+[[gnu::noinline]] int tree_walking_executor::run_anonymous_function(const tree& t, node_index n) {
+	const node& self = t[n];
+	static constexpr std::string_view kName{"(anon)"};
+	_state.define_function(kName, t, t.child_of(self, 0), _state.current_sticky());
+	tl::arena_blocks blocks{_pool};
+	tl::arena_array<char*> argv{_pool, 8};
+	char name[] = "(anon)";
+	argv.push(name);
+	tl::arena_array<saved_fd> saved{_pool, 4};
+	bool redirected = false;
+	if (self.children_count > 1) {
+		const node_index call = t.child_of(self, 1);
+		tl::arena_array<char*> words{_pool, 8};
+		_expansion_error = false;
+		_no_match = false;
+		(void)build_argv(t, call, words, blocks, nullptr);
+		if (_expansion_error) {
+			_state.unset_function(kName);
+			return _no_match ? 1 : kExpansionError;
+		}
+		for (char* word : words)
+			if (word != nullptr)
+				argv.push(word);
+		redirected = has_redirections(t, call);
+		if (redirected) {
+			flush_command_streams();
+			if (!apply_redirections(t, call, &saved)) {
+				restore_fds(saved);
+				_state.unset_function(kName);
+				return redirection_error_status();
+			}
+		}
+	}
+	argv.push(nullptr);
+	int status = 0;
+	(void)try_run_function(t, argv, status, nullptr);
+	if (redirected) {
+		flush_command_streams();
+		restore_fds(saved);
+	}
+	_state.unset_function(kName);
+	return status;
+}
+
 int tree_walking_executor::run_function_definition(const tree& t, node_index n) {
 	const node& self = t[n];
 	if (self.children_count == 0)
 		return 0;
+	if ((self.aux & syntax::kFunctionAnonymous) != 0) [[unlikely]]
+		return run_anonymous_function(t, n);
 	const uint32_t first_name = self.aux & syntax::kFunctionNameMask;
 	// zsh's several names (`function a b`, `a b ()`): the words from the first
 	// up to the `(` or the body's opening keyword, each defined.
@@ -3836,7 +3948,19 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 	// body must leave the caller's own count intact, or the loop it returns into
 	// would think it was outermost.
 	const int caller_loops = _loop_depth;
-	_loop_depth = 0;
+	const int caller_hidden = _hidden_loops;
+	// zsh's nolocalloops, outside the sh and bash presets: the callers' loops
+	// stay this body's, so its `break` breaks them. Under localloops they are
+	// hidden, and a `break` that reaches one stops at the end of the call.
+	const emulation shell = _state.current_emulation().shell;
+	const bool zsh_loops = shell != emulation::sh && shell != emulation::bash;
+	const bool local_loops = !zsh_loops || _state.opts().on(zsh_opt::opt::localloops);
+	if (local_loops) {
+		_hidden_loops = zsh_loops ? caller_hidden + caller_loops : 0;
+		_loop_depth = 0;
+	}
+	const uint32_t caller_floor = _errreturn_floor;
+	_errreturn_floor = _errexit_suppressed;
 	// A call is a SCOPE for `local` (#285): whatever the body hid is put back
 	// when it returns, by however the body ended.
 	_state.enter_function_scope();
@@ -3874,6 +3998,13 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 		const argzero_guard zero{_state, argv[0]};
 		status = run_node(*target.tree, target.body);
 	}
+	// Said where the caller is, as zsh says it.
+	if (local_loops && _hidden_loops > 0 &&
+	    (_flow == control_flow::break_loop || _flow == control_flow::continue_loop)) [[unlikely]] {
+		_state.restore_command_origin(caller);
+		report_zsh({}, "`%s' active at end of function scope",
+		           _flow == control_flow::break_loop ? "break" : "continue");
+	}
 	_state.leave_function_scope(sticky);
 	if (sticky) [[unlikely]]
 		_state.set_current_sticky(caller_sticky);
@@ -3881,6 +4012,8 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 		_state.mutable_opts().trace = false;
 	_state.leave_optind_frame(optind);
 	_loop_depth = caller_loops;
+	_hidden_loops = caller_hidden;
+	_errreturn_floor = caller_floor;
 	--_function_depth;
 
 	// `return` unwinds to here and no further. The control_flow machinery has been
@@ -3888,8 +4021,10 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 	if (_flow == control_flow::return_from)
 		_flow = control_flow::normal;
 	// And so does a `break n` whose level outlived the loops inside the body: with
-	// no loop here to consume it, it would break the CALLER's loop.
-	if (_flow == control_flow::break_loop || _flow == control_flow::continue_loop)
+	// no loop here to consume it, it would break the CALLER's loop - which is
+	// what zsh's nolocalloops does, so there it travels on.
+	if (local_loops &&
+	    (_flow == control_flow::break_loop || _flow == control_flow::continue_loop))
 		_flow = control_flow::normal;
 
 	_state.pop_positional();
@@ -4652,11 +4787,12 @@ bool tree_walking_executor::redirections_fit_spawn(const tree& t, node_index com
 		switch (op) {
 			case token_kind::less:
 			case token_kind::tless:
-			case token_kind::dgreat:
 			case token_kind::clobber:
 				break;
+			case token_kind::dgreat:
 			case token_kind::great:
-				// noclobber's O_EXCL-then-stat dance stays where it has always run.
+				// noclobber's O_EXCL-then-stat dance, and its `>>` that creates no
+				// file, stay where they have always run.
 				if (_state.opts().no_clobber)
 					return false;
 				break;
@@ -6010,7 +6146,7 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 		std::printf(verbose ? "%.*s is a shell keyword\n" : "%.*s\n", width, name.data());
 		return 0;
 	}
-	if (std::string_view value; _state.lookup_alias(name, value)) {
+	if (std::string_view value; _state.find_alias(name, value)) {
 		if (verbose) {
 			std::printf("%.*s is an alias for %.*s\n", width, name.data(),
 			            static_cast<int>(value.size()), value.data());
@@ -6654,7 +6790,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			}
 		} else if ((result.flow == control_flow::break_loop ||
 		            result.flow == control_flow::continue_loop) &&
-		           _loop_depth == 0) {
+		           _loop_depth == 0 && _hidden_loops == 0) {
 			// A `break` or `continue` with NO ENCLOSING LOOP. POSIX leaves it
 			// unspecified, and dash makes it a silent no-op that the commands after it
 			// carry on from: `break; echo x` prints x, and so does `{ break; echo x; }`
@@ -6706,6 +6842,14 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// run of the same name searches nothing. Not for `command -p`, whose search
 	// is the standard path's, and not when a prefix assigns PATH - that child
 	// searches a value the table was not filled under, and misses by itself.
+	// zsh's autocd: at an interactive shell, a one-word command that names no
+	// command but a directory is `cd` to it. One bit test when it is off.
+	if (_state.opts().on(zsh_opt::opt::autocd)) [[unlikely]] {
+		int status = 0;
+		if (!cmd.present && assignments.empty() && argv[1] == nullptr &&
+		    !has_redirections(t, n) && run_autocd(argv[0], status))
+			return status;
+	}
 	if (!cmd.standard_path && std::strchr(argv[0], '/') == nullptr &&
 	    !assigns_path(expanded))
 		(void)_state.commands().remember(argv[0], _state.search_path(), true);
@@ -7286,7 +7430,11 @@ int tree_walking_executor::read_capture_file(const tree& inner, node_index redir
 
 	int fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd == -1) {
-		report("%s: %s", path, std::strerror(errno));
+		// In the words a redirection's open says it, as the forked lane does.
+		if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
+			report_zsh_errno({}, errno, expanded);
+		else
+			report("%s: %s", path, std::strerror(errno));
 		return 1;
 	}
 	if (fd <= STDERR_FILENO) {

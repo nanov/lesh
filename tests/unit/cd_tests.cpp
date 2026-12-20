@@ -41,6 +41,8 @@ protected:
 	std::string root;   // the PHYSICAL pathname of the scratch tree
 
 	void SetUp() override {
+		// POSIX's cd, which fails at 2: the lesh preset's is zsh's, at 1.
+		state.install_emulation({lesh::runtime::emulation::sh, true});
 		_origin = std::filesystem::current_path();
 		// scratch.dir() is already canonical (see temp_path.h) - comparing a -P
 		// result against the name the directory was CREATED under, before that

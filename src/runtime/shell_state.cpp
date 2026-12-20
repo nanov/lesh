@@ -543,7 +543,7 @@ bool shell_state::alias_is_global(std::string_view name) const noexcept {
 }
 
 bool shell_state::lookup_global_alias(std::string_view name, std::string_view& value) const {
-	if (_global_aliases == 0)
+	if (!has_global_aliases())
 		return false;
 	const alias_entry* const found = _aliases.find(name);
 	if (found == nullptr || !found->global)
@@ -575,6 +575,10 @@ tl::vector<std::string_view> shell_state::function_names() const {
 }
 
 bool shell_state::lookup_alias(std::string_view name, std::string_view& value) const {
+	return _options.on(zsh_opt::opt::aliases) && find_alias(name, value);
+}
+
+bool shell_state::find_alias(std::string_view name, std::string_view& value) const {
 	const alias_entry* const found = _aliases.find(name);
 	if (found == nullptr)
 		return false;
@@ -606,10 +610,36 @@ bool shell_state::set_function_flags(std::string_view name, uint16_t set, uint16
 }
 
 bool shell_state::functions_parameter_live() const {
+	return computed_parameter_live("functions");
+}
+
+bool shell_state::computed_hash_named(std::string_view name) const {
+	return functions_parameter(name) || options_parameter(name);
+}
+
+bool shell_state::computed_parameter_live(std::string_view name) const {
 	const emulation e = _emulation.shell;
 	return (e == emulation::zsh || e == emulation::lesh || e == emulation::ksh ||
 	        e == emulation::csh) &&
-	       _vars.find("functions") == nullptr;
+	       _vars.find(name) == nullptr;
+}
+
+// Built at every read: an option write is far more common than a read of
+// this, and keeping it fresh would cost every write.
+const shell_state::function_listing& shell_state::options_listing() const {
+	function_listing& l = _option_listing;
+	l.keys.clear();
+	l.key_ends.clear();
+	l.values.clear();
+	l.value_ends.clear();
+	for (size_t row = 0; row < zsh_opt::kRowCount; ++row) {
+		const std::string_view name = zsh_opt::at(row).name;
+		l.keys.append(name);
+		l.key_ends.push_back(static_cast<uint32_t>(l.keys.size()));
+		l.values.append(query_option(*this, name) == option_query::on ? "on" : "off");
+		l.value_ends.push_back(static_cast<uint32_t>(l.values.size()));
+	}
+	return l;
 }
 
 const shell_state::function_listing& shell_state::functions_listing() const {
@@ -2207,8 +2237,8 @@ template <bool Whole>
 			return true;
 		}
 		if (name != "LINENO") {
-			if (functions_parameter(name)) [[unlikely]] {
-				const function_listing& l = functions_listing();
+			if (computed_hash(name)) [[unlikely]] {
+				const function_listing& l = computed_listing(name);
 				out.is_array = true;
 				out.is_hash = true;
 				out.elements = {l.values.data(), l.value_ends.data(),
@@ -2223,8 +2253,8 @@ template <bool Whole>
 	if (lookup(name, out.scalar))
 		return true;
 	const auto it = _vars.find(name);
-	if (it == nullptr && functions_parameter(name)) [[unlikely]] {
-		const function_listing& l = functions_listing();
+	if (it == nullptr && computed_hash(name)) [[unlikely]] {
+		const function_listing& l = computed_listing(name);
 		out.is_array = true;
 		out.is_hash = true;
 		out.elements = {l.values.data(), l.value_ends.data(),
@@ -2463,6 +2493,15 @@ bool shell_state::set_key(std::string_view name, std::string_view key, std::stri
                           bool append) {
 	if (functions_parameter(name)) [[unlikely]]
 		return set_function_text(key, value, append);
+	if (options_parameter(name)) [[unlikely]] {
+		if (value != "on" && value != "off") {
+			report("invalid value: %.*s", static_cast<int>(value.size()), value.data());
+			return false;
+		}
+		if (!set_option_word(*this, key, value == "on"))
+			report("no such option: %.*s", static_cast<int>(key.size()), key.data());
+		return true;
+	}
 	variable* const v = hash_target(name);
 	if (v == nullptr)
 		return false;
@@ -2515,8 +2554,8 @@ bool shell_state::unset_key(std::string_view name, std::string_view key) {
 
 bool shell_state::lookup_keys(std::string_view name, array_view& out) const {
 	const auto it = _vars.find(name);
-	if (it == nullptr && functions_parameter(name)) [[unlikely]] {
-		const function_listing& l = functions_listing();
+	if (it == nullptr && computed_hash(name)) [[unlikely]] {
+		const function_listing& l = computed_listing(name);
 		out = {l.keys.data(), l.key_ends.data(), static_cast<uint32_t>(l.key_ends.size())};
 		return true;
 	}
@@ -2529,6 +2568,13 @@ bool shell_state::lookup_keys(std::string_view name, array_view& out) const {
 bool shell_state::lookup_key(std::string_view name, std::string_view key,
                              std::string_view& out) const {
 	const auto it = _vars.find(name);
+	if (it == nullptr && options_parameter(name)) [[unlikely]] {
+		const option_query q = query_option(*this, key);
+		if (q == option_query::unknown)
+			return false;
+		out = q == option_query::on ? "on" : "off";
+		return true;
+	}
 	if (it == nullptr && functions_parameter(name)) [[unlikely]] {
 		if (_functions.find(key) == nullptr)
 			return false;

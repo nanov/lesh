@@ -4,6 +4,7 @@
 #include "leshtl/arena_array.h"
 #include "leshtl/arena_blocks.h"
 
+#include <cstdint>
 #include <string_view>
 
 namespace lesh::runtime {
@@ -37,10 +38,18 @@ namespace lesh::runtime {
 //
 // `keep_unmatched` false appends NOTHING when nothing matched, for zsh's
 // nullglob and nomatch (#338); the caller tells by the size of `out`.
+//
+// `flags` are zsh's options that change the walk, glob_flag below; zero is
+// POSIX's walk.
+enum glob_flag : uint8_t {
+	glob_dots = 1u << 0,          // globdots: `*` matches a leading `.`
+	glob_mark_dirs = 1u << 1,     // markdirs: a directory gets a trailing `/`
+	glob_numeric_sort = 1u << 2,  // numericglobsort: digit runs sort by value
+};
 [[nodiscard]] bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
                                     std::string_view quote_removed,
                                     tl::arena_array<std::string_view>& out,
-                                    bool keep_unmatched = true);
+                                    bool keep_unmatched = true, uint8_t flags = 0);
 
 [[nodiscard]] inline bool expand_pathnames(tl::arena_blocks& blocks, std::string_view word,
                                            tl::arena_array<std::string_view>& out) {

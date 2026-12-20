@@ -1400,6 +1400,14 @@ option_change apply_zsh_option(shell_state& state, std::string_view word, bool e
 	return option_change::applied;
 }
 
+} // namespace
+
+bool set_option_word(shell_state& state, std::string_view word, bool enable) {
+	return apply_zsh_option(state, word, enable) == option_change::applied;
+}
+
+namespace {
+
 // `setopt` with no operand. zsh lists the options that differ from the
 // defaults of the emulation in force, sorted by name, a default-on one as
 // `noNAME`; every row is listed exactly so, lesh's own table's included
@@ -1458,16 +1466,60 @@ void list_set_options(const shell_state& state, output_sink& out) {
 	}
 }
 
+// The listing under kshoptionprint, for `setopt` and `unsetopt` alike: every
+// option, sorted by name, `noNAME` where the emulation in force has it on,
+// then `on` where it differs from that default - `noaliases             off`.
+void list_options_ksh(const shell_state& state, output_sink& out) {
+	struct line {
+		std::string_view key;
+		bool negated;
+		bool set;
+		[[nodiscard]] bool operator<(const line& other) const noexcept { return key < other.key; }
+	};
+	tl::vector<line> lines;
+	for (const auto& row : shell_state::option_table()) {
+		if (row.name.empty() || zsh_option_row(row.name) >= 0 ||
+		    (row.name.starts_with("no") && zsh_option_row(row.name.substr(2)) >= 0))
+			continue;
+		lines.push_back({row.name, false, state.opts().*row.field});
+	}
+	const emulation current = state.current_emulation().shell;
+	for (size_t i = 0; i < zsh_opt::kRowCount; ++i) {
+		const zsh_option& o = zsh_opt::at(i);
+		if (const state_option which = state_option_named(o.name); which != state_option::none) {
+			lines.push_back({o.name, false, state_option_on(state, which)});
+			continue;
+		}
+		const bool by_default = o.on_in(current);
+		lines.push_back({o.name, by_default, state.zsh_option_on(i) != by_default});
+	}
+	std::sort(lines.begin(), lines.end());
+	for (const line& one : lines) {
+		const size_t width = one.key.size() + (one.negated ? 2 : 0);
+		if (one.negated)
+			out.put("no");
+		out.put(one.key);
+		for (size_t pad = width; pad < 22; ++pad)
+			out.put(' ');
+		out.put(one.set ? "on\n" : "off\n");
+	}
+}
+
 builtin_result run_setopt(shell_state& state, char** argv, bool enable) {
 	const std::string_view who{argv[0]};
 	char** word = argv + 1;
 	if (*word != nullptr && std::strcmp(*word, "--") == 0)
 		++word;
 	if (*word == nullptr) {
-		if (!enable)
+		static constexpr auto kKshOptionPrint = static_cast<size_t>(zsh_opt::row("kshoptionprint"));
+		const bool ksh = state.zsh_option_on(kKshOptionPrint);
+		if (!enable && !ksh)
 			return {0};
 		output_sink out{state.captured_output()};
-		list_set_options(state, out);
+		if (ksh)
+			list_options_ksh(state, out);
+		else
+			list_set_options(state, out);
 		return {0};
 	}
 	int status = 0;

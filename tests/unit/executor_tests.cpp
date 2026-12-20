@@ -1920,6 +1920,8 @@ TEST_F(ExecutorTest, AFunctionCallIsABoundaryForBreakAndContinue) {
 	// dash: the loops the CALLER is inside are not loops the body is inside, so a
 	// break in a function called from a loop does not break that loop. lesh broke
 	// it, which is zsh's dynamic answer rather than the POSIX floor's (ADR-0001).
+	// The sh preset's; the lesh preset's is zsh's, below.
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(capture("f() { break; }; for i in 1 2; do f; echo in; done; echo out"),
 	          "in\nin\nout\n");
 	EXPECT_EQ(capture("f() { continue; }; for i in 1 2; do f; echo in; done; echo out"),
@@ -1932,6 +1934,17 @@ TEST_F(ExecutorTest, AFunctionCallIsABoundaryForBreakAndContinue) {
 	// A loop INSIDE the function is a loop the body is inside, so break works there.
 	EXPECT_EQ(capture("f() { for i in 1 2; do break; echo no; done; echo in f; }; f"),
 	          "in f\n");
+}
+
+TEST_F(ExecutorTest, ZshBreaksTheCallersLoopUnlessLocalloops) {
+	// zsh's nolocalloops, the lesh preset's: the callers' loops are the body's.
+	EXPECT_EQ(capture("f() { break; }; for i in 1 2; do f; echo in; done; echo out"), "out\n");
+	EXPECT_EQ(capture("f() { continue; }; for i in 1 2; do f; echo in; done; echo out"), "out\n");
+	// localloops hides them, and a break that reached one stops at the end of
+	// the call, with zsh's warning.
+	EXPECT_EQ(capture("setopt localloops; f() { break; echo no; }; "
+	                  "for i in 1 2; do f 2>/dev/null; echo in; done; echo out"),
+	          "in\nin\nout\n");
 }
 
 TEST_F(ExecutorTest, BreakStopsAtTheOutermostLoopRatherThanEscapingIt) {

@@ -817,7 +817,8 @@ builtin_result builtin_zle(shell_state& state, char** argv);
 // `print` (#294), zsh's, defined in builtin_print.cpp.
 builtin_result builtin_print(shell_state& state, char** argv);
 // zsh's `echo`, which `echo` is when bsdecho is off (#341); same file.
-builtin_result zsh_echo(shell_state& state, char** argv);
+// `bsd` is zsh's echo under its own bsdecho: escapes only after -e.
+builtin_result zsh_echo(shell_state& state, char** argv, bool bsd = false);
 
 // `typeset`, `declare`, `local`, `integer`, `setopt` and `unsetopt` (#285),
 // defined in builtin_typeset.cpp.
@@ -826,6 +827,9 @@ builtin_result builtin_setopt(shell_state& state, char** argv);
 // Whether the option `word` names is on, as `[[ -o word ]]` asks (#320).
 enum class option_query { off, on, unknown };
 [[nodiscard]] option_query query_option(const shell_state& state, std::string_view word);
+// `set -o word` as zsh reads it, any option `setopt` names: false when there
+// is no such option or it may not change.
+[[nodiscard]] bool set_option_word(shell_state& state, std::string_view word, bool enable);
 // The option row (zsh_opt::at) a word names as `setopt` and `emulate -o` read
 // it - zsh's spelling rules, an alias resolved, a `no` turning it around in
 // `enable` - or -1. The command line's `-o NAME` falls back to it (#329).

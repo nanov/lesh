@@ -421,7 +421,7 @@ builtin_result builtin_whence(shell_state& state, char** argv) {
 	const auto answer = [&](std::string_view name) -> bool {
 		bool found = false;
 		if (!path_only) {
-			if (std::string_view value; state.lookup_alias(name, value)) {
+			if (std::string_view value; state.find_alias(name, value)) {
 				found = true;
 				if (mode == 'v') line(name, " is an alias for ", value);
 				else if (mode == 'c') line(name, ": aliased to ", value);

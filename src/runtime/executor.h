@@ -310,6 +310,10 @@ private:
 	command_prefix take_command_prefix(tl::arena_array<char*>& argv);
 	void take_zsh_modifiers(tl::arena_array<char*>& argv, command_prefix& opts);
 	bool dot_not_found(std::string_view operand, int error, int& status);
+	// zsh's autocd: whether `name` was taken as `cd name`, and its status.
+	[[nodiscard]] bool run_autocd(const char* name, int& status);
+	int run_anonymous_function(const syntax::tree& t, syntax::node_index n);
+	[[nodiscard]] bool zsh_command_failed(int status);
 	[[nodiscard]] uint32_t noglob_modifier(const syntax::tree& t, const syntax::node& self) const;
 	// `exec -c -l -a NAME` (zsh, bash).
 	struct exec_options {
@@ -627,6 +631,11 @@ private:
 	[[nodiscard]] bool errexit_fires(int status) const noexcept {
 		return status != 0 && _state.opts().exit_on_error &&
 		       _errexit_suppressed == 0 && !_status_tested;
+	}
+	// zsh's errreturn: the same test, against the call's own conditions only.
+	[[nodiscard]] bool errreturn_fires(int status) const noexcept {
+		return status != 0 && _state.opts().on(zsh_opt::opt::errreturn) &&
+		       _errexit_suppressed == _errreturn_floor && !_status_tested;
 	}
 
 	// Suppresses `set -e` for the duration of a scope. RAII rather than
@@ -1156,6 +1165,9 @@ private:
 	// the suppression covers the whole subtree - a command nested three deep inside
 	// an `if` condition must not exit the shell either.
 	uint32_t _errexit_suppressed = 0;
+	// zsh's errreturn is suppressed only by conditions inside the function
+	// running: the count a call was entered with is its floor.
+	uint32_t _errreturn_floor = 0;
 	// True when the status just returned came from a construct whose LAST command
 	// never ran: a short-circuited and-or list, or a `!` pipeline. POSIX exempts
 	// those from `set -e`, and the exemption travels outward through brace groups,
@@ -1203,8 +1215,14 @@ private:
 	// parent is running is untouched because the parent never sees the flow.
 	//
 	// A FUNCTION CALL resets it - see try_run_function - and `.` and `eval` do
-	// not, which is dash's answer for all three.
+	// not, which is dash's answer for all three. zsh's (nolocalloops) does not
+	// reset it, outside the sh and bash presets: a `break` in a function
+	// breaks the caller's loop.
 	int _loop_depth = 0;
+	// Under zsh's localloops, the loops the callers are running, which a
+	// `break` in the function sees, and which stop it at the function's end
+	// with zsh's warning.
+	int _hidden_loops = 0;
 
 	// Guards runaway recursion: shell functions running in this process, compared
 	// against FUNCNEST (shell_state::function_nest_limit). A function that calls

@@ -528,7 +528,7 @@ builtin_result type(shell_state& state, char** argv) {
 		const std::string_view name{*at};
 		bool found = false;
 		if (!o.force_path) {
-			if (std::string_view value; state.lookup_alias(name, value)) {
+			if (std::string_view value; state.find_alias(name, value)) {
 				found = true;
 				if (!o.path && !o.kind)
 					std::printf("%.*s is aliased to `%.*s'\n", static_cast<int>(name.size()),

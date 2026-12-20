@@ -271,6 +271,29 @@ enum class opt : uint8_t {
 	// prints bash's `declare` form.
 	basharrays,
 	zsharithmetic,        // floating point, `#c`, `[#16]`: zsh's arithmetic
+	// The directory options, read by `cd`, `pushd` and `popd` and, for
+	// autocd, by the executor once a one-word command has found no command.
+	autocd,               // an interactive one-word command naming a directory is `cd` to it
+	autopushd,            // `cd` pushes the directory it leaves, as pushd does
+	cdablevars,           // `cd name` failing tries `cd $name` when that is absolute
+	chasedots,            // a `..` in cd's operand is resolved physically
+	chaselinks,           // `cd` is `cd -P` unless -L is given
+	pushdignoredups,      // pushing a directory removes an older copy of it
+	pushdminus,           // pushd's and popd's `+N` and `-N` trade meanings
+	pushdsilent,          // pushd and popd never print the stack
+	pushdtohome,          // `pushd` without an operand is `pushd $HOME`
+	// Pathname expansion's, read once a word has proved to be a pattern.
+	globdots,             // `*` matches a leading `.`
+	markdirs,             // a matched directory gets a trailing `/`
+	numericglobsort,      // runs of digits in matches sort by value
+	errreturn,            // a failing command returns from its function
+	printexitvalue,       // a failing pipeline at the top of stdin input says `zsh: exit N`
+	appendcreate,         // under noclobber, `>>` may still create its file
+	braceccl,             // `{abc}` is a brace expansion of its characters
+	rcexpandparam,        // `a${arr}b` is a word per element
+	rcquotes,             // `''` inside single quotes is one quote
+	aliases,              // aliases are expanded
+	localloops,           // a `break` in a function cannot reach its caller's loop
 	count_,
 };
 inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> kOptNames = {
@@ -280,13 +303,17 @@ inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> 
 	"rematcherrorstatus", "errorabort", "zshdiagnostics", "functionargzero",
 	"bsdecho", "octalzeroes", "cprecedences", "nomatch", "nullglob",
 	"cshnullglob", "equals", "shortloops", "shortrepeat", "basharrays", "zsharithmetic",
+	"autocd", "autopushd", "cdablevars", "chasedots", "chaselinks", "pushdignoredups",
+	"pushdminus", "pushdsilent", "pushdtohome", "globdots", "markdirs", "numericglobsort",
+	"errreturn", "printexitvalue", "appendcreate", "braceccl", "rcexpandparam", "rcquotes",
+	"aliases", "localloops",
 };
-static_assert(kOptNames.size() <= 32);
+static_assert(kOptNames.size() <= 64);
 static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),
                           [](std::string_view n) { return row(n) >= 0; }));
 
-[[nodiscard]] constexpr uint32_t flag(opt o) noexcept {
-	return uint32_t{1} << static_cast<unsigned>(o);
+[[nodiscard]] constexpr uint64_t flag(opt o) noexcept {
+	return uint64_t{1} << static_cast<unsigned>(o);
 }
 
 // A subscript as written, as the 1-based index every array reader takes
@@ -298,20 +325,20 @@ static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),
 }
 
 // The word a preset gives the options lesh reads.
-[[nodiscard]] constexpr uint32_t preset_flags(emulation e) noexcept {
-	uint32_t out = 0;
+[[nodiscard]] constexpr uint64_t preset_flags(emulation e) noexcept {
+	uint64_t out = 0;
 	for (size_t i = 0; i < kOptNames.size(); ++i)
 		if (at(static_cast<size_t>(row(kOptNames[i]))).on_in(e))
-			out |= uint32_t{1} << i;
+			out |= uint64_t{1} << i;
 	return out;
 }
 
 // The word as a value a reader keeps beside it - the expander snapshots it
 // once per construction. Explicit, so a `bool` cannot pass for one.
 struct option_flags {
-	uint32_t bits = preset_flags(emulation::lesh);
+	uint64_t bits = preset_flags(emulation::lesh);
 	constexpr option_flags() noexcept = default;
-	explicit constexpr option_flags(uint32_t b) noexcept : bits(b) {}
+	explicit constexpr option_flags(uint64_t b) noexcept : bits(b) {}
 	[[nodiscard]] constexpr bool on(opt o) const noexcept { return (bits & flag(o)) != 0; }
 };
 

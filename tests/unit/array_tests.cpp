@@ -389,7 +389,7 @@ protected:
 	// `zsh` false is what lesh's scripts did before #329, and what spec_zsh
 	// still runs lesh as: the lesh preset with shwordsplit and globsubst on.
 	strings expand(std::string_view src, bool zsh) {
-		uint32_t flags = zsh_opt::preset_flags(emulation::lesh);
+		uint64_t flags = zsh_opt::preset_flags(emulation::lesh);
 		if (!zsh)
 			flags |= zsh_opt::flag(zsh_opt::opt::shwordsplit) | zsh_opt::flag(zsh_opt::opt::globsubst);
 		return expand(src, zsh_opt::option_flags{flags});

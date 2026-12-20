@@ -1873,6 +1873,11 @@ private:
 		_plain_word_position = false;
 		parse_error defect = parse_error::none;
 		uint32_t name_token = _index;
+		// `function { body } args`: zsh's anonymous function.
+		if (_zsh_grammar && peek_reserved() == reserved::kw_lbrace) [[unlikely]] {
+			_scratch.truncate(mark);
+			return parse_anonymous_function(first, 0);
+		}
 		if (peek().kind == token_kind::word && peek_reserved() == reserved::none)
 			name_token = advance();
 		else
@@ -1897,6 +1902,57 @@ private:
 		n.first_token = first;
 		n.last_token = _index > first ? _index - 1 : first;
 		n.aux = name_token;
+		commit_children(n, mark);
+		return _tree.add_node(n);
+	}
+
+	// A subshell, or zsh's anonymous function. Out of line: this is the frame
+	// every level of nesting pays for (ParserStack's budget).
+	[[gnu::noinline]] node_index parse_paren_command() noexcept {
+		if (_zsh_grammar && at_anonymous_function()) [[unlikely]]
+			return parse_anonymous_function(_index, 2);
+		return attach_trailing_redirects(parse_subshell());
+	}
+
+	// `()` in command position, the two together: zsh's anonymous function.
+	// `( )` is an empty subshell, as zsh's lexer tells them. zsh takes any
+	// command for its body.
+	[[nodiscard, gnu::noinline]] bool at_anonymous_function() noexcept {
+		token after[1];
+		probe_ahead(after, 1);
+		return after[0].kind == token_kind::rparen &&
+		       (after[0].flags & flag_preceded_by_blank) == 0;
+	}
+
+	// zsh's anonymous function: `skip` tokens (`(` and `)`), the body, then
+	// the words and redirections of its call, read as a simple command's.
+	[[gnu::noinline]] node_index parse_anonymous_function(uint32_t first, int skip) noexcept {
+		const uint32_t mark = mark_scratch();
+		for (int i = 0; i < skip; ++i)
+			advance();
+		skip_newlines();
+		_scratch.push(parse_command_or_compound());
+		// Any word is an argument but one that closes the construct around.
+		bool argument = peek().kind == token_kind::word;
+		if (argument) {
+			switch (peek_reserved()) {
+				case reserved::kw_then: case reserved::kw_elif: case reserved::kw_else:
+				case reserved::kw_fi: case reserved::kw_do: case reserved::kw_done:
+				case reserved::kw_esac: case reserved::kw_rbrace:
+					argument = false;
+					break;
+				default:
+					argument = peek_reserved() != reserved::kw_end;
+					break;
+			}
+		}
+		if (argument || peek().kind == token_kind::io_number || is_redirect_operator(peek().kind))
+			_scratch.push(parse_command(false));
+		node n;
+		n.kind = node_kind::function_definition;
+		n.first_token = first;
+		n.last_token = _index > first ? _index - 1 : first;
+		n.aux = first | kFunctionAnonymous;
 		commit_children(n, mark);
 		return _tree.add_node(n);
 	}
@@ -2035,7 +2091,7 @@ private:
 		if (_brace_words && (peek().flags & flag_brace) != 0 && peek().length > 1) [[unlikely]]
 			split_opening_brace();
 		if (peek().kind == token_kind::lparen)
-			return attach_trailing_redirects(parse_subshell());
+			return parse_paren_command();
 		if (peek().kind == token_kind::arith_command) {
 			node n;
 			n.kind = node_kind::arith_command;

@@ -719,6 +719,24 @@ private:
 	}
 
 	void definition(const node& self) {
+		if ((self.aux & kFunctionAnonymous) != 0) [[unlikely]] {
+			_out.append("() {");
+			++_indent;
+			newline();
+			node_index redirected = no_node;
+			if (self.children_count > 0)
+				redirected = function_body(child(self, 0));
+			--_indent;
+			newline();
+			_out.push_back('}');
+			if (redirected != no_node)
+				trailing_redirects(redirected);
+			if (self.children_count > 1) {
+				_out.push_back(' ');
+				simple(at(child(self, 1)));
+			}
+			return;
+		}
 		const uint32_t first = self.aux & kFunctionNameMask;
 		const uint32_t last = (self.aux & kFunctionSeveralNames) != 0 ? last_plain_name(first) : first;
 		for (uint32_t i = first; i <= last; ++i) {
