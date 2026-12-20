@@ -93,6 +93,50 @@ void note_shell_started() noexcept {
 // keyword's; the report goes to standard error afterwards. The shell's own CPU
 // time is counted with its children's, so a builtin or a function reports
 // what it cost - zsh reports nothing for one, bash counts the shell too.
+namespace {
+// Whether zsh's `time` has nothing to say about `n` (#379): zsh times a job,
+// and a builtin, a function, a brace group or any other compound command run
+// in the shell itself is no job. A subshell and a pipeline are, and so is a
+// simple command that is neither a builtin nor a function - or whose name
+// only expansion can tell.
+bool runs_in_shell(const shell_state& state, const tree& t, node_index n) noexcept {
+	const node& self = t[n];
+	switch (self.kind) {
+		case node_kind::subshell:
+		case node_kind::pipeline:
+			return false;
+		case node_kind::negation:
+			return self.children_count != 0 && runs_in_shell(state, t, t.child_of(self, 0));
+		case node_kind::simple_command:
+			break;
+		default:
+			return true;
+	}
+	bool modified = false;
+	for (uint32_t i = 0; i < self.children_count; ++i) {
+		const node& w = t[t.child_of(self, i)];
+		if (w.kind != node_kind::word)
+			continue;
+		const syntax::token& first = t.token_at(w.first_token);
+		if (w.first_token != w.last_token || (first.flags & syntax::flag_literal) == 0)
+			return false;
+		const std::string_view name = t.text_of_token(first);
+		// The precommand modifiers that still run a command: what follows
+		// them decides.
+		if (name == "command" || name == "noglob" || name == "nocorrect" || name == "exec" ||
+		    name == "-") {
+			modified = true;
+			continue;
+		}
+		if (!modified && state.lookup_function(name) != nullptr)
+			return true;
+		return classify_builtin(state, name) != builtin_kind::none;
+	}
+	// Only assignments and redirections: nothing is run.
+	return true;
+}
+} // namespace
+
 int tree_walking_executor::run_timed(const tree& t, node_index n) {
 	const node& self = t[n];
 	const bool bash = _state.current_emulation().shell == emulation::bash;
@@ -100,6 +144,9 @@ int tree_walking_executor::run_timed(const tree& t, node_index n) {
 		report_shell_times();
 		return 0;
 	}
+	if (!bash && _state.current_emulation().shell != emulation::sh &&
+	    runs_in_shell(_state, t, t.child_of(self, 0)))
+		return run_node(t, t.child_of(self, 0));
 	rusage self_before{};
 	rusage children_before{};
 	::getrusage(RUSAGE_SELF, &self_before);

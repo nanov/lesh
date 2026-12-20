@@ -582,6 +582,17 @@ struct redirection_substitution {
 	int status;
 };
 
+// How a both-descriptor operator opens its file: `&>` as `>`, `&>>` as `>>`,
+// and zsh's `&>|` and `&>>|` (#379) as `>|` and `>>|`.
+token_kind both_as(token_kind op) noexcept {
+	switch (op) {
+		case token_kind::amp_dgreat: return token_kind::dgreat;
+		case token_kind::amp_clobber: return token_kind::clobber;
+		case token_kind::amp_dgreat_clobber: return token_kind::dgreat_clobber;
+		default: return token_kind::great;
+	}
+}
+
 // A redirection's default fd when none was written: `>` means 1, `<` means 0.
 int default_fd_for(token_kind op) noexcept {
 	switch (op) {
@@ -692,11 +703,11 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	// `&>file`, `&>>file`, and zsh's and bash's `>&file` naming no descriptor:
 	// standard output to the file, and standard error with it.
 	if (op_token.kind == token_kind::amp_great || op_token.kind == token_kind::amp_dgreat ||
+	    op_token.kind == token_kind::amp_clobber ||
+	    op_token.kind == token_kind::amp_dgreat_clobber ||
 	    (op_token.kind == token_kind::great_and && self.aux == 0xFFFFFFFFu &&
 	     names_a_file(fields[0]))) [[unlikely]]
-		return redirect_both(op_token.kind == token_kind::amp_dgreat ? token_kind::dgreat
-		                                                            : token_kind::great,
-		                     fields[0], restore, walk);
+		return redirect_both(both_as(op_token.kind), fields[0], restore, walk);
 
 	const int fd = self.aux == 0xFFFFFFFFu ? default_fd_for(op_token.kind)
 	                                       : static_cast<int>(self.aux);
@@ -837,6 +848,11 @@ bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view ta
 			                  ? O_WRONLY | O_APPEND
 			                  : O_WRONLY | O_CREAT | O_APPEND,
 			              0666);
+			break;
+		case token_kind::dgreat_clobber:
+			// zsh's `>>|` and `>>!`: append, creating the file whatever
+			// noclobber and appendcreate say.
+			opened = open(path, O_WRONLY | O_CREAT | O_APPEND, 0666);
 			break;
 		case token_kind::less_great:
 			opened = open(path, O_RDWR | O_CREAT, 0666);
@@ -1213,6 +1229,7 @@ tree_walking_executor::target_kind tree_walking_executor::kind_of(token_kind op,
                                                                   std::string_view target) noexcept {
 	switch (op) {
 		case token_kind::great: case token_kind::dgreat: case token_kind::clobber:
+		case token_kind::dgreat_clobber:
 			return target_kind::output;
 		case token_kind::great_and:
 			return target == "-" ? target_kind::other : target_kind::output;
@@ -6773,6 +6790,16 @@ int tree_walking_executor::run_wait(char* const* argv) {
 		    job != _background_pipelines.end()) {
 			status = wait_background_pipeline(*job);
 			_background_pipelines.erase(job);
+			continue;
+		}
+		// zsh's disowned job (`&|`, `&!`) is no job of this shell's to wait
+		// for, though it is still a child: it is reaped with the next job.
+		if (!_disowned.empty() && std::ranges::find(_disowned, target) != _disowned.end()) [[unlikely]] {
+			if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
+				report_zsh("wait", "pid %d is not a child of this shell", static_cast<int>(target));
+			else
+				report("wait: pid %d is not a child of this shell", static_cast<int>(target));
+			status = 127;
 			continue;
 		}
 		int wait_status = 0;

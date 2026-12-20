@@ -124,6 +124,9 @@ void put_unquoted(tl::string& out, std::string_view text) {
 		case token_kind::clobber: return ">|";
 		case token_kind::amp_great: return "&>";
 		case token_kind::amp_dgreat: return "&>>";
+		case token_kind::dgreat_clobber: return ">>|";
+		case token_kind::amp_clobber: return "&>|";
+		case token_kind::amp_dgreat_clobber: return "&>>|";
 		case token_kind::tless: return "<<<";
 		case token_kind::dless: return "<<";
 		case token_kind::dless_dash: return "<<-";

@@ -182,6 +182,8 @@ constexpr bool is_redirect_operator(token_kind k) noexcept {
 		case token_kind::less_and:
 		case token_kind::great_and: case token_kind::less_great: case token_kind::clobber:
 		case token_kind::amp_great: case token_kind::amp_dgreat:
+		case token_kind::dgreat_clobber: case token_kind::amp_clobber:
+		case token_kind::amp_dgreat_clobber:
 			return true;
 		default:
 			return false;

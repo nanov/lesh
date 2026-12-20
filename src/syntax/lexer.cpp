@@ -948,8 +948,17 @@ token lexer::lex_operator() noexcept {
 			return emit(token_kind::pipe, at1);
 		case '&':
 			if (c1 == '&') return emit(token_kind::and_if, at2);
-			if (c1 == '>' && _amp_redirects) [[unlikely]]
-				return c2 == '>' ? emit(token_kind::amp_dgreat, at3) : emit(token_kind::amp_great, at2);
+			if (c1 == '>' && _amp_redirects) [[unlikely]] {
+				if (c2 == '>') {
+					// zsh's `&>>|` and `&>>!`: append whatever noclobber says.
+					if (_zsh_operators && (char_at(at3) == '|' || char_at(at3) == '!'))
+						return emit(token_kind::amp_dgreat_clobber, past_continuations(at3 + 1));
+					return emit(token_kind::amp_dgreat, at3);
+				}
+				if (_zsh_operators && (c2 == '|' || c2 == '!'))
+					return emit(token_kind::amp_clobber, at3);
+				return emit(token_kind::amp_great, at2);
+			}
 			if ((c1 == '|' || c1 == '!') && _zsh_operators) [[unlikely]]
 				return emit(token_kind::amp, at2);
 			return emit(token_kind::amp, at1);
@@ -973,6 +982,24 @@ token lexer::lex_operator() noexcept {
 			if (c1 == '>') return emit(token_kind::less_great, at2);
 			return emit(token_kind::less, at1);
 		case '>':
+			// zsh's clobbering and both-descriptor spellings (#379): `>!` is
+			// `>|`; `>>|` and `>>!` append and may create under noclobber;
+			// `>&|` `>&!` are `&>|`; `>>&` is `&>>`, and `>>&|` `>>&!` are
+			// `&>>|`. Only in zsh's grammar: sh and bash read `>!x` as a file
+			// named `!x`, and `>&|` as `>&` then a pipe.
+			if (_zsh_operators) [[unlikely]] {
+				const char c3 = char_at(at3);
+				if (c1 == '!') return emit(token_kind::clobber, at2);
+				if (c1 == '>' && (c2 == '|' || c2 == '!'))
+					return emit(token_kind::dgreat_clobber, at3);
+				if (c1 == '>' && c2 == '&') {
+					if (c3 == '|' || c3 == '!')
+						return emit(token_kind::amp_dgreat_clobber, past_continuations(at3 + 1));
+					return emit(token_kind::amp_dgreat, at3);
+				}
+				if (c1 == '&' && (c2 == '|' || c2 == '!'))
+					return emit(token_kind::amp_clobber, at3);
+			}
 			if (c1 == '>') return emit(token_kind::dgreat, at2);
 			if (c1 == '&') return emit(token_kind::great_and, at2);
 			if (c1 == '|') return emit(token_kind::clobber, at2);

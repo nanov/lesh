@@ -67,6 +67,13 @@ enum class token_kind : uint16_t {
 	// POSIX reads `&` then `>`.
 	amp_great,
 	amp_dgreat,
+	// zsh's clobbering forms (#379), lexed only in zsh's grammar: `>>|` and
+	// `>>!` append and create whatever noclobber says; `>&|`, `>&!`, `&>|` and
+	// `&>!` are `&>` past noclobber, and `>>&|`, `&>>|` and their `!`
+	// spellings are `&>>` so. (`>!` is `>|`, and `>>&` is `&>>`.)
+	dgreat_clobber,
+	amp_clobber,
+	amp_dgreat_clobber,
 
 	// --- word interior -------------------------------------------------------
 	// Emitted only in lex_mode::word_interior. A word is not one rich token (see
