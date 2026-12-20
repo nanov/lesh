@@ -112,6 +112,16 @@ TEST_F(PrintTest, BackslashCEndsEverythingAfterTheSeparator) {
 	EXPECT_EQ(capture("print -r 'a\\c'"), "a\\c\n");
 }
 
+// `-u FD` writes to that descriptor, the number in the word or the next one,
+// and a descriptor past 2 the command opened works as well as 1 and 2.
+TEST_F(PrintTest, DashUWritesToTheDescriptorItNames) {
+	EXPECT_EQ(capture("print -u1 a b; print -u 1 c"), "a b\nc\n");
+	EXPECT_EQ(capture("print -u2 a 2>/dev/null; print -u 3 x 3>&1"), "x\n");
+	int status = -1;
+	EXPECT_EQ(capture("print -u 2>/dev/null", &status), "");
+	EXPECT_EQ(status, 1);
+}
+
 TEST_F(PrintTest, RefusedOptionsPrintNothingAndFailWithTwo) {
 	int status = -1;
 	for (const char* letter : {"P", "z", "s", "f", "a", "c", "C", "o", "O", "i", "m", "R",
