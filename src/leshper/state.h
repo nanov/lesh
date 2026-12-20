@@ -542,6 +542,11 @@ struct history_walk {
 	std::size_t index = 0;
 	tl::small_string draft;
 	generation landed;
+	// The prefix the last move searched for, when the last move was a search
+	// (#374's `lesh_history_search`): what LESH_HISTORY_SEARCH_CONTINUE
+	// searches for again.
+	bool searching = false;
+	tl::small_string search;
 
 	// A fresh line. Keeps the draft's capacity, so the next walk's first Up
 	// costs no heap for a line no longer than this one.
@@ -549,7 +554,16 @@ struct history_walk {
 		active = false;
 		index = 0;
 		draft.clear();
+		searching = false;
+		search.clear();
 	}
+};
+
+// zsh's buffer stack (#374): what `push-line` set aside, newest last, each
+// line with its cursor. The host pops one when a fresh line starts.
+struct pushed_line {
+	tl::small_string text;
+	std::size_t cursor = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -688,6 +702,10 @@ struct state {
 	// environment, not input - the buffer a recall produced is compared, the
 	// walk that produced it is not.
 	history_walk walk;
+
+	// `push-line`'s stack (#374). Out of `operator==` for `walk`'s reason: it is
+	// what a line BEFORE this one left, not this line's input.
+	tl::vector<pushed_line> pushed;
 
 	// Ctrl-R's picker (#251). Its input half is in `operator==`; see the type.
 	picker_state picker;

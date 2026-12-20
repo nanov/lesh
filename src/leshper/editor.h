@@ -63,6 +63,11 @@ void apply_edit(state& current, position from, position to, std::string_view wit
 // asks the host its `closing` question, so the snapshot goes with it.
 void end_picker(state& current);
 
+// Pops `push-line`'s stack (#374) into an EMPTY buffer, cursor where it was
+// pushed from, as one edit. The host calls it when a fresh line starts. False,
+// changing nothing, when the stack is empty or the buffer is not.
+bool restore_pushed_line(state& current);
+
 // One turn of the state machine (A-2).
 //
 // The whole editor is this function: an event goes in, the state is advanced in

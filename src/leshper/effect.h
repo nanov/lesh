@@ -269,6 +269,15 @@ struct run_shell_function {
 	}
 };
 
+// Clear the terminal and repaint the frame at its top (#374, zsh's
+// `clear-screen`). Raised after the action's writes are committed, so the frame
+// painted on the cleared screen is the one the user is editing.
+struct clear_screen {
+	friend constexpr bool operator==(const clear_screen&, const clear_screen&) noexcept {
+		return true;
+	}
+};
+
 // NOTHING ON THIS CHANNEL ALLOCATES (N-2), and the compiler is what says so.
 //
 // An effect is emitted per turn and, for a timer, per expiry - once a second on a
@@ -293,6 +302,7 @@ static_assert(std::is_trivially_copyable_v<end_of_file>);
 static_assert(std::is_trivially_copyable_v<recursive_edit_request>);
 static_assert(std::is_trivially_copyable_v<arm_timer>);
 static_assert(std::is_trivially_copyable_v<disarm_timer>);
+static_assert(std::is_trivially_copyable_v<clear_screen>);
 static_assert(std::is_trivially_copyable_v<want_completion>);
 static_assert(std::is_trivially_copyable_v<want_history>);
 static_assert(std::is_trivially_copyable_v<want_picker>);
@@ -304,7 +314,7 @@ static_assert(std::is_trivially_copyable_v<want_picker>);
 // and a callback would have to be intercepted to be observed.
 using effect = std::variant<render_request, worker_request, spawn_request, line_accepted,
                             line_cancelled, end_of_file, recursive_edit_request, arm_timer,
-                            disarm_timer, run_shell_function>;
+                            disarm_timer, run_shell_function, clear_screen>;
 
 // EIGHT INLINE, THEN THE HEAP (the reorg cleanup). This was a `std::vector`, and
 // since `step` returns it by value that was one malloc and one free per

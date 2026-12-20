@@ -121,6 +121,15 @@ public:
 		(void)answer;
 		return false;
 	}
+
+	// A shell variable's value, borrowed until the host next runs code (#374):
+	// `$WORDCHARS` for zsh's word motions, read once per motion. False when it
+	// is unset - and from a host with no shell, which has no variables.
+	[[nodiscard]] virtual bool variable(std::string_view name, std::string_view& out) const {
+		(void)name;
+		(void)out;
+		return false;
+	}
 };
 
 } // namespace lesh::leshper

@@ -322,6 +322,8 @@ struct lesh_editor {
 	bool dismiss_requested = false;
 	// `lesh_overlay_dismiss` (#270), the same requested-not-performed shape.
 	bool overlay_dismiss_requested = false;
+	// `lesh_clear_screen` (#374), the same requested-not-performed shape.
+	bool clear_requested = false;
 
 	// What `lesh_complete` found, this call (#139, #168 Phase B).
 	//
