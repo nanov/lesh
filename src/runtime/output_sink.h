@@ -54,7 +54,7 @@ public:
 	template <class T>
 	[[nodiscard]] bool format(const char* spec, const int* stars, int count, T value) {
 		if (_into == nullptr) {
-			if (could_overflow(spec, stars, count) && write_into(nullptr, 0, spec, stars, count, value) < 0)
+			if (could_overflow(spec, stars, count) && write_into(nullptr, 0, spec, stars, count, value) < 0) [[unlikely]]
 				return false;
 			return emit(stdout, spec, stars, count, value) >= 0 || std::ferror(stdout) != 0;
 		}
@@ -77,8 +77,10 @@ public:
 private:
 	// A width or precision of nine digits or more, written or starred. The
 	// conversion's own text adds a few hundred bytes at most (a `%f` of 1e308),
-	// so below this nothing can reach INT_MAX.
-	static bool could_overflow(const char* spec, const int* stars, int count) noexcept {
+	// so below this nothing can reach INT_MAX. Out of line and out of the hot
+	// text: inlined into printf's directive loop it moved `%s` and `%5s|%d`,
+	// which never call it, by about 1% (#380).
+	__attribute__((noinline, cold)) static bool could_overflow(const char* spec, const int* stars, int count) noexcept {
 		constexpr int kLarge = 100000000;
 		for (int i = 0; i < count; ++i)
 			if (stars[i] >= kLarge || stars[i] <= -kLarge)
