@@ -2720,7 +2720,7 @@ int tree_walking_executor::run_eval_builtin(std::string_view source) {
 }
 
 int tree_walking_executor::run_source(std::string_view source, bool echo_as_read,
-                                      std::string_view file) {
+                                      std::string_view file, bool claim_last) {
 	// BOUNDED, like function calls (#271 follow-up): `e='eval "$e"'; eval "$e"` and
 	// a file that sources itself recursed here until SIGSEGV. zsh stops both near
 	// 1,000 levels with these words, fails that one `eval` or `.` with status 1 and
@@ -2788,6 +2788,12 @@ int tree_walking_executor::run_source(std::string_view source, bool echo_as_read
 		// and skipping it would swallow the diagnostic that ends the shell.
 		if (!parsed.has_errors() && parsed.holds_no_command())
 			continue;
+		// The LAST unit of a forked `$( )` body ends the child, so its last command
+		// may become the child (#289). `at` reaches the end only when nothing
+		// executable is left; a trailing comment keeps it short, and that body
+		// forks as before.
+		if (claim_last && at >= source.size())
+			claim_last_command(parsed, parsed.root());
 		// And everything else is run_parsed's, which is the point of #74. The
 		// syntax-error exit, `set -n`, pending traps, the interrupt unwind and
 		// `set -e` all live there and are now reached by both readers instead of by
@@ -3043,7 +3049,8 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 // Found here by walking the body's tail - the last command of a list, the right
 // operand of `&&`/`||`, the body of a brace group, and a nested `( )` - and
 // nothing else: a loop runs its body again, and `!` and a pipeline have work
-// after it. The answer is a NODE, so a function body, an `eval` or a trap
+// after it. A forked `$( )` body claims the last command of its last line
+// (#289), so `x=$(a; b)` forks once rather than twice. The answer is a NODE, so a function body, an `eval` or a trap
 // action, which are other trees or other nodes, can never match it.
 //
 // An `if` or a `case` is claimed WHOLE (#307): which branch is last is known
@@ -3064,7 +3071,7 @@ void tree_walking_executor::claim_last_command(const tree& t, node_index body) n
 			break;
 		if (self.children_count == 0)
 			n = syntax::no_node;
-		else if (self.kind == node_kind::compound_list)
+		else if (self.kind == node_kind::compound_list || self.kind == node_kind::program)
 			n = t.child_of(self, self.children_count - 1);
 		else if (self.kind == node_kind::and_or)
 			n = t.child_of(self, 1);
@@ -5424,7 +5431,8 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	if (!cmd.standard_path && std::strchr(argv[0], '/') == nullptr &&
 	    !assigns_path(expanded))
 		(void)_state.commands().remember(argv[0], _state.search_path(), true);
-	// The last command of a `( )`, a `&` or a compound pipeline stage REPLACES
+	// The last command of a `( )`, a `&`, a forked `$( )` or a compound pipeline
+	// stage REPLACES
 	// that child instead of forking from it (#306), in both spawn lanes: it is
 	// what makes `$!` the command's own pid. Its redirections are applied by
 	// become_command, here, as the forked child applied them.
@@ -6311,13 +6319,20 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 		//
 		// `$(<file)` whose operand had an effect (#296) is read here, after the
 		// effect happened in this child; run as a command it would read nothing.
+		//
+		// THE BODY'S LAST COMMAND BECOMES THIS CHILD (#289), as `( )`'s does
+		// (#306): `x=$(cd d; make)` forked a subshell that forked `make`, and now
+		// `make` replaces the subshell. The same exclusions hold, checked where the
+		// command is reached - a trap set in the body, a function, a builtin, a
+		// loop - and the status and signals the parent reaps are the command's
+		// either way. run_source claims it once it has parsed the last line.
 		int status = 0;
 		if (const node_index redirect = lone_input_redirection(inner);
 		    redirect != syntax::no_node) {
 			_state.set_command_origin(inner, inner.span_of(inner[redirect]).offset);
 			status = read_capture_file(inner, redirect, nullptr);
 		} else {
-			status = run_source(code, /*echo_as_read=*/false);
+			status = run_source(code, /*echo_as_read=*/false, {}, /*claim_last=*/true);
 		}
 		// The EXIT trap is the child's own - enter_subshell() cleared the parent's
 		// above - and it runs on the way out of the substitution: `x=$(trap "echo T"

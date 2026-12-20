@@ -4024,6 +4024,8 @@ TEST(UiPtyExecution, ControlCInACommandSubstitutionAbandonsTheLineInBothModes) {
 		};
 
 		interrupt("x=$(sleep 5); echo $((1 + 1))-ran-anyway");
+		// The forked fallback, whose `sleep` replaces the child (#289).
+		interrupt("x=$(:; sleep 5); echo $((1 + 1))-ran-anyway");
 		interrupt("echo \"[$(sleep 5)]-$((1 + 1))\" \"$(echo second-$((1 + 1)) >&2)\"");
 		interrupt("f() { x=$(sleep 5); echo in-f-$((1 + 1)); }; f; echo next-$((1 + 1))");
 		EXPECT_EQ(shell.count_of("2-ran-anyway"), 0u)
@@ -4109,6 +4111,13 @@ TEST(UiPtyExecution, ControlZInACommandSubstitutionStopsNothingInBothModes) {
 		EXPECT_TRUE(shell.wait_for("after-st=0-2", 1, std::chrono::seconds{4}))
 			<< mode_name(execution) << ": saw: " << shell.seen();
 		EXPECT_TRUE(shell.wait_for(kPrompt, 2)) << mode_name(execution);
+		// And the forked fallback, whose `sleep` replaces the child (#289).
+		shell.type("x=$(:; sleep 1); echo after-fb=$?-$((1 + 1))\r");
+		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("\x1a");   // Ctrl-Z
+		EXPECT_TRUE(shell.wait_for("after-fb=0-2", 1, std::chrono::seconds{4}))
+			<< mode_name(execution) << ": saw: " << shell.seen();
+		EXPECT_TRUE(shell.wait_for(kPrompt, 3)) << mode_name(execution);
 		EXPECT_EQ(shell.count_of("stopped"), 0u)
 			<< mode_name(execution) << ": saw: " << shell.seen();
 		shell.type("echo alive-$((1 + 1))\r");

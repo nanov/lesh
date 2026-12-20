@@ -846,6 +846,90 @@ TEST_F(ExecutorSpawnEquivalence, CaptureReadsTheShellsStdin) {
 	          "[line1]\n[line1]\n");
 }
 
+// --- #289: a forked `$( )` body's last command becomes the child ---
+//
+// A body no in-process or spawn lane takes forks a subshell, and its last
+// command replaced that subshell rather than forking again, as `( )`'s does
+// (#306): the command's parent is the shell. `:` first keeps every body off the
+// one-command lanes.
+TEST_F(ExecutorSpawnEquivalence, TheLastCommandOfAForkedCaptureIsTheChild) {
+	EXPECT_EQ(run(R"sh(same() { [ "$1" = "$2" ] && echo same || echo differs; }
+same "$(: ; /bin/sh -c 'echo $PPID')" $$
+same "$(: ; true && /bin/sh -c 'echo $PPID')" $$
+same "$(: ; { :; /bin/sh -c 'echo $PPID'; })" $$
+same "$(: ; if true; then /bin/sh -c 'echo $PPID'; fi)" $$
+same "$(: ; case a in a) /bin/sh -c 'echo $PPID';; esac)" $$
+same "$(: ; ( /bin/sh -c 'echo $PPID' ))" $$
+same "$(:
+/bin/sh -c 'echo $PPID'
+)" $$
+same "$(x=1; /bin/sh -c 'echo $PPID' 2>/dev/null)" $$
+same "$(: ; /bin/sh -c 'echo $PPID' <<EOF
+here
+EOF
+)" $$
+)sh")
+	              .out,
+	          "same\nsame\nsame\nsame\nsame\nsame\nsame\nsame\nsame\n");
+}
+
+// What `( )` keeps forking for, a `$( )` keeps forking for: a trap set in the
+// body, work after the command, a function, a loop, a background job the body
+// waits for, and a command that is not on the last line.
+TEST_F(ExecutorSpawnEquivalence, AForkedCaptureKeepsItsExclusions) {
+	EXPECT_EQ(run(R"sh(same() { [ "$1" = "$2" ] && echo same || echo differs; }
+same "$(trap ': ' EXIT; /bin/sh -c 'echo $PPID')" $$
+same "$(trap ': ' USR1; : ; /bin/sh -c 'echo $PPID')" $$
+same "$(: ; /bin/sh -c 'echo $PPID'; :)" $$
+same "$(: ; /bin/sh -c 'echo $PPID' || :)" $$
+f() { /bin/sh -c 'echo $PPID'; }
+same "$(: ; f)" $$
+same "$(: ; for i in 1; do /bin/sh -c 'echo $PPID'; done)" $$
+same "$(: ; ! /bin/sh -c 'echo $PPID')" $$
+same "$(: ; /bin/sh -c 'echo $PPID' | /bin/cat)" $$
+same "$(: ; /bin/sh -c 'echo $PPID' &
+wait)" $$
+same "$(/bin/sh -c 'echo $PPID'
+:)" $$
+same "$(: ; eval "/bin/sh -c 'echo \$PPID'")" $$
+same "$(trap '' INT; : ; /bin/sh -c 'echo $PPID')" $$
+)sh")
+	              .out,
+	          "differs\ndiffers\ndiffers\ndiffers\ndiffers\ndiffers\ndiffers\ndiffers\ndiffers\n"
+	          "differs\ndiffers\nsame\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, AReplacedCaptureKeepsItsStatusTrapsAndSignals) {
+	EXPECT_EQ(run(R"sh(x=$(: ; /bin/sh -c 'echo a; exit 7'); echo "[$x] $?"
+x=$(: ; /bin/sh -c 'kill -TERM $$'); echo $?
+x=$(: ; ( /bin/sh -c 'kill -KILL $$' )); echo $?
+x=$(: ; no_such_command_289); echo $?
+x=$(: ; /bin/echo f >/no/such/dir/f); echo $?
+x=$(set -e; : ; /usr/bin/false); echo $?
+x=$(trap 'echo T' EXIT; : ; /bin/echo body); echo "[$x]"
+trap 'echo T' TERM; x=$(: ; /bin/sh -c 'kill -TERM $$; echo s'); echo "[$x] $?"; trap - TERM
+trap '' TERM; x=$(: ; /bin/sh -c 'kill -TERM $$; echo s'); echo "[$x] $?"; trap - TERM
+x=$(: ; /bin/sh -c 'kill -PIPE $$; echo s'); echo "[$x] $?"
+x=$(: ; /bin/echo "[$(: ; /bin/echo in)]"); echo "$x"
+x=$(: ; /bin/sh -c "exit $(: ; /bin/sh -c 'echo 4')"); echo $?
+x=$(: ; /bin/sh -c 'echo $$ >p' & wait $!; echo $!); [ "$x" = "$(cat p)" ] && echo bang
+y=1; x=$(y=2; /bin/sh -c 'exit 3'); echo "$y $?"
+)sh")
+	              .out,
+	          "[a] 7\n143\n137\nscript.sh:1:5: no_such_command_289: not found\n127\n"
+	          "script.sh:1:5: /no/such/dir/f: No such file or directory\n2\n1\n[body\nT]\n"
+	          "[] 143\n[s] 0\n[] 141\n[in]\n4\nbang\n1 3\n");
+}
+
+TEST_F(ExecutorSpawnEquivalence, AReplacedCaptureInAnInteractiveShell) {
+	EXPECT_EQ(run("x=$(: ; /bin/sh -c 'kill -INT $$'); echo $?\n"
+	              "x=$(: ; /bin/sh -c 'kill -QUIT $$'); echo $?\n"
+	              "x=$(: ; /bin/sh -c 'echo $PPID'); [ \"$x\" = $$ ] && echo same\n",
+	              "", "-i")
+	              .out,
+	          "130\n131\nsame\n");
+}
+
 // --- #291: a `$( )` of one state-pure builtin runs it in this process ---
 
 TEST_F(ExecutorSpawnLane, ACaptureOfAPureBuiltinRunsInProcess) {
