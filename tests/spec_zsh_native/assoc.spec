@@ -1,6 +1,6 @@
 # Associative arrays (#365) in the lesh preset, against `zsh -f`. lesh lists a
 # hash in insertion order and zsh in its hash order, which no script can rely
-# on (ADR-0021), so a case that lists more than one entry sorts: `(o)` on the
+# on (ADR-0022), so a case that lists more than one entry sorts: `(o)` on the
 # keys or values, or `| sort` on lines. A case with one entry needs neither.
 
 --- typeset -A, a key write and a key read

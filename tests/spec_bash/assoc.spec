@@ -1,5 +1,5 @@
 # Associative arrays (#365) in lesh's bash preset, against bash 5.3. lesh
-# lists a hash in insertion order and bash in its hash order (ADR-0021), so a
+# lists a hash in insertion order and bash in its hash order (ADR-0022), so a
 # case that lists more than one entry sorts its lines, and a `declare -p` case
 # has one entry. The preset turns on basharrays: a subscript's quotes are
 # removed, an odd list gives its last key an empty value, an indexed and an

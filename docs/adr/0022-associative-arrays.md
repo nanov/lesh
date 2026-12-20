@@ -1,4 +1,4 @@
-# ADR-0021: Associative arrays
+# ADR-0022: Associative arrays
 
 **Status:** Accepted
 **Date:** 2026-12-20
@@ -45,11 +45,15 @@ keeps a listing, packed keys and packed values, rebuilt on the first whole
 read after a write. A key's read must never pay for that, so it has a port
 call of its own, `lookup_key`.
 
-`select_subscripts` asks the port whether the name holds a hash before it
-evaluates anything, because a hash's subscript is a key and an indexed
-Array's is arithmetic. The shell answers from a count of the hashes that
-exist, so while there are none it looks nothing up. When there are some and
-the name is not one, the subscript costs one lookup more.
+`select_subscripts` asks whether the name holds a hash before it evaluates
+anything, because a hash's subscript is a key and an indexed Array's is
+arithmetic. It asks `g_hashes_alive` first: a process-wide count that a
+hash's storage keeps itself, constructor and destructor, read with one load
+and a branch. Only when it is not zero does it ask the port, a virtual
+call and a lookup, and a subscript of an Array then costs that lookup more.
+`h[k]=v` asks the same way in the executor. Several shells in one process
+share the count, which can cost a shell with no hash a lookup it did not
+need, never a wrong answer.
 
 **Writers.** `h[k]=v` and `h[k]+=v` in the executor, `typeset h[k]=v`, and
 `unset 'h[k]'` in the builtin. `h=(k v ...)`, `h+=(...)` and the
@@ -113,29 +117,37 @@ and stays under ksharrays with the index list it extends (#348).
 ## Performance
 
 Release, `/usr/bin/time -l` instructions retired, median of 5 runs, against a
-release build of 7d40608 in the same environment.
+release build of 686e66e in the same environment.
 
 | case | before | after | change |
 |---|---:|---:|---:|
-| #322 loop, `[ $i -lt 1000000 ]` and `i=$((i+1))` | 6,821,420,923 | 6,817,689,514 | -0.05% |
-| `lesh -c true` | 22,446,667 | 22,507,047 | +0.27% |
-| a function called 1M times | 8,287,740,255 | 8,293,186,636 | +0.07% |
-| 300k of `s=${a[i%4+1]}; a[2]=$i` | 2,745,987,099 | 2,760,183,150 | +0.52% |
-| 300k of `s=${a[2]}` | 1,704,722,469 | 1,711,454,879 | +0.40% |
-| 300k of `a[2]=$i` | 1,607,096,187 | 1,613,685,274 | +0.41% |
-| 300k of `(( i++ ))` with an Array set | 891,565,115 | 894,068,780 | +0.28% |
+| #322 loop, `[ $i -lt 1000000 ]` and `i=$((i+1))` | 6,806,392,116 | 6,803,468,615 | -0.04% |
+| `lesh -c true` | 22,800,267 | 22,236,897 | -2.47% |
+| a function called 1M times | 8,297,614,661 | 8,292,410,919 | -0.06% |
+| 300k of `s=${a[i%4+1]}; a[2]=$i` | 2,746,703,148 | 2,756,462,359 | +0.36% |
+| 300k of `s=${a[2]}` | 1,705,097,532 | 1,711,848,206 | +0.40% |
+| 300k of `a[2]=$i` | 1,605,675,767 | 1,610,630,423 | +0.31% |
+| 300k of `(( i++ ))` with an Array set | 893,881,298 | 889,740,694 | -0.46% |
 
-A scalar pays nothing that the noise shows. A subscript of an indexed Array
-pays about 20 instructions: the port call that asks for a hash, and the
-inliner's choices around the new branches. Cycles did not move.
+A script with no subscript pays nothing that the noise shows. A subscript of
+an indexed Array pays about 20 instructions. The check itself is not most of
+that: with the check in place but `select_hash` made unreachable, `s=${a[2]}`
+measured +0.14%, and with no check at all +0.11%. The rest follows the hash
+code being reachable at all, through the optimizer's choices across the
+expander, and moved by no placement of the check tried (in the function, in
+an inline wrapper at every caller, behind a `preserve_most` call). Cycles
+did not move.
 
 Three things cost more than that on the way here, and each would come back
-if undone. Members added to `expander` grew the object every command builds,
-about 20 instructions a command, so what a hash's subscript selected is
-taken from the expander's blocks and pointed at from `selection`. Reading a
-hash before every subscript's evaluation added a zeroed `parameter_value`
-and a second branch to the indexed path. `_live_hashes` sits after `_vars`,
-for the reason `_vars` is last.
+if undone:
+- Members added to `expander` grew the object every command builds, about
+  20 instructions a command. So what a hash's subscript selected is taken
+  from the expander's blocks and pointed at from `selection`.
+- Reading the name before every subscript's evaluation added a zeroed
+  `parameter_value` and a second branch to the indexed path.
+- The count kept in `parameter_source`, whose eight more bytes moved every
+  `shell_state` member, cost a plain scalar expansion about 0.5%. It is a
+  global for that reason.
 
 100,000 keys written (`h[k$i]=$i`), then each read back in `$(( ))`, in one
 script:
