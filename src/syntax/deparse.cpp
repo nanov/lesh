@@ -295,7 +295,8 @@ private:
 		if (self.kind == node_kind::async_list) {
 			if (self.children_count > 0)
 				and_or(child(self, 0));
-			_out.append(" &");
+			// zsh prints `&!` as `&|`.
+			_out.append((self.aux & kAsyncDisown) != 0 ? " &|" : " &");
 			return;
 		}
 		and_or(n);
@@ -323,6 +324,26 @@ private:
 				_out.push_back(' ');
 				pipeline(child(self, 0));
 			}
+			return;
+		}
+		if (self.kind == node_kind::timed_pipeline) {
+			_out.append("time");
+			if ((self.aux & kTimePosix) != 0)
+				_out.append(" -p");
+			if (self.children_count > 0) {
+				_out.push_back(' ');
+				pipeline(child(self, 0));
+			}
+			return;
+		}
+		if (self.kind == node_kind::coproc) {
+			_out.append("coproc ");
+			if (self.aux != kCoprocUnnamed) {
+				word(self.aux);
+				_out.push_back(' ');
+			}
+			if (self.children_count > 0)
+				pipeline(child(self, 0));
 			return;
 		}
 		if (self.kind != node_kind::pipeline) {
@@ -365,7 +386,8 @@ private:
 			case node_kind::conditional: conditional(self); return;
 			case node_kind::arith_command: word(self.first_token); return;
 			case node_kind::function_definition: definition(self); return;
-			case node_kind::negation: case node_kind::pipeline: pipeline(n); return;
+			case node_kind::negation: case node_kind::pipeline:
+			case node_kind::timed_pipeline: case node_kind::coproc: pipeline(n); return;
 			case node_kind::and_or: and_or(n); return;
 			case node_kind::async_list: item(n, true); return;
 			case node_kind::compound_list: case node_kind::program: list(n); return;
@@ -449,6 +471,11 @@ private:
 		if (_t.token_at(op_token).kind == token_kind::io_number)
 			++op_token;
 		const token_kind op = _t.token_at(op_token).kind;
+		// `|&`'s own `2>&1`, which zsh prints so.
+		if (op == token_kind::pipe_amp) {
+			_out.append(" 2>&1");
+			return;
+		}
 		uint32_t fd = 0xFFFFFFFFu;
 		if (r.kind == node_kind::here_doc)
 			fd = _t.here_doc_at(r.aux).fd;
