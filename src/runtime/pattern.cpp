@@ -4,6 +4,8 @@
 
 #include "substrate/grapheme.h"
 
+#include "leshtl/string.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -12,6 +14,12 @@
 namespace lesh::runtime {
 
 namespace {
+
+// zsh's group, `(a|b)`, in a pattern: see match_groups below. Reached only
+// where a matcher meets an unescaped `(` it cannot take as a literal, so a
+// pattern without one pays a compare on a mismatch and nothing else.
+[[gnu::cold, gnu::noinline]] bool match_groups(std::string_view pattern, std::string_view text,
+                                               bool period_is_special) noexcept;
 
 // CHARACTERS, NOT BYTES (#238). `?` takes one character, a bracket expression
 // matches one, and `*` and the trims stop only between two. A character is
@@ -253,6 +261,8 @@ byte_element read_byte_element(std::string_view pattern, size_t& at, unsigned ch
 			}
 		}
 
+		if (p < pattern.size() && pattern[p] == '(') [[unlikely]]
+			return match_groups(pattern, text, period_is_special);
 		// No match at this position: back up to the last '*' and let it swallow one
 		// more character.
 		if (star_p != std::string_view::npos) {
@@ -266,6 +276,8 @@ byte_element read_byte_element(std::string_view pattern, size_t& at, unsigned ch
 	// Trailing '*'s can match the empty string.
 	while (p < pattern.size() && pattern[p] == '*')
 		++p;
+	if (p < pattern.size() && pattern[p] == '(') [[unlikely]]
+		return match_groups(pattern, text, period_is_special);
 	return p == pattern.size();
 }
 
@@ -457,6 +469,8 @@ bool match_characters(std::string_view pattern, std::string_view text, size_t en
 			}
 		}
 
+		if (p < pattern.size() && pattern[p] == '(' && end == text.size()) [[unlikely]]
+			return match_groups(pattern, text, period_is_special);
 		if (star_p != std::string_view::npos) {
 			p = star_p + 1;
 			star_t += read_character(text, star_t).length;
@@ -468,6 +482,8 @@ bool match_characters(std::string_view pattern, std::string_view text, size_t en
 
 	while (p < pattern.size() && pattern[p] == '*')
 		++p;
+	if (p < pattern.size() && pattern[p] == '(' && end == text.size()) [[unlikely]]
+		return match_groups(pattern, text, period_is_special);
 	return p == pattern.size();
 }
 
@@ -514,6 +530,114 @@ bool pattern_match(std::string_view pattern, std::string_view text,
 		return match_bytes(pattern, text, period_is_special);
 	return match_characters(pattern, text, text.size(), period_is_special);
 }
+
+namespace {
+
+// The bracket expression opening at `at`, skipped: where it ends, or `at` + 1
+// when it is not one (a lone `[` is a literal).
+size_t past_bracket(std::string_view pattern, size_t at) noexcept {
+	size_t i = at + 1;
+	if (i < pattern.size() && (pattern[i] == '!' || pattern[i] == '^'))
+		++i;
+	if (i < pattern.size() && pattern[i] == ']')
+		++i;
+	for (; i < pattern.size(); ++i) {
+		if (pattern[i] == '[' && i + 1 < pattern.size() && pattern[i + 1] == ':') {
+			const size_t close = pattern.find(":]", i + 2);
+			if (close == std::string_view::npos)
+				return at + 1;
+			i = close + 1;
+			continue;
+		}
+		if (pattern[i] == ']')
+			return i + 1;
+	}
+	return at + 1;
+}
+
+// zsh's groups, matched by trying each alternative of the first one in place
+// of the group and matching what that makes, which may hold more groups. A
+// group that never closes is a literal `(`, as an unclosed `[` is. Bounded:
+// groups nested past kMaxGroupDepth are literal.
+constexpr int kMaxGroupDepth = 32;
+
+bool match_groups_at(std::string_view pattern, std::string_view text, bool period_is_special,
+                     int depth) noexcept {
+	size_t open = std::string_view::npos;
+	for (size_t i = 0; i < pattern.size(); ++i) {
+		if (pattern[i] == '\\') {
+			++i;
+		} else if (pattern[i] == '[') {
+			i = past_bracket(pattern, i) - 1;
+		} else if (pattern[i] == '(') {
+			open = i;
+			break;
+		}
+	}
+	size_t close = std::string_view::npos;
+	int nesting = 0;
+	for (size_t i = open == std::string_view::npos ? pattern.size() : open; i < pattern.size(); ++i) {
+		if (pattern[i] == '\\') {
+			++i;
+		} else if (pattern[i] == '[') {
+			i = past_bracket(pattern, i) - 1;
+		} else if (pattern[i] == '(') {
+			++nesting;
+		} else if (pattern[i] == ')' && --nesting == 0) {
+			close = i;
+			break;
+		}
+	}
+	if (open == std::string_view::npos)
+		return pattern_match(pattern, text, period_is_special);
+	if (close == std::string_view::npos || depth >= kMaxGroupDepth) {
+		// No group: a `(` that never closes is literal, escaped so the matcher
+		// takes it as one.
+		tl::string literal;
+		for (size_t i = 0; i < pattern.size(); ++i) {
+			if (pattern[i] == '(' && (i == 0 || pattern[i - 1] != '\\'))
+				literal += '\\';
+			literal += pattern[i];
+		}
+		return literal == pattern ? false : pattern_match(literal, text, period_is_special);
+	}
+	const std::string_view before = pattern.substr(0, open);
+	const std::string_view after = pattern.substr(close + 1);
+	size_t from = open + 1;
+	nesting = 0;
+	tl::string candidate;
+	for (size_t i = open + 1; i <= close; ++i) {
+		const char c = i == close ? '|' : pattern[i];
+		if (c == '\\' && i + 1 < close) {
+			++i;
+			continue;
+		}
+		if (c == '[') {
+			i = past_bracket(pattern, i) - 1;
+			continue;
+		}
+		if (c == '(')
+			++nesting;
+		else if (c == ')')
+			--nesting;
+		if (c != '|' || (nesting != 0 && i != close))
+			continue;
+		candidate.assign(before);
+		candidate.append(pattern.substr(from, i - from));
+		candidate.append(after);
+		if (match_groups_at(candidate, text, period_is_special, depth + 1))
+			return true;
+		from = i + 1;
+	}
+	return false;
+}
+
+bool match_groups(std::string_view pattern, std::string_view text,
+                  bool period_is_special) noexcept {
+	return match_groups_at(pattern, text, period_is_special, 0);
+}
+
+} // namespace
 
 prepared_pattern prepare_pattern(std::string_view pattern) noexcept {
 	return {pattern, is_ascii(pattern)};

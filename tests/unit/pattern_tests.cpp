@@ -880,3 +880,20 @@ TEST(PatternUtf8, SearchingStepsWholeCharacters) {
 	EXPECT_EQ(search("?", "a\xE9" "b", 1).length, 1u);
 	EXPECT_EQ(search("a?", "a\xE9" "b").length, 2u);
 }
+
+// zsh's groups (A01grammar): `(a|b)` tries each alternative in its place.
+TEST(Pattern, AGroupMatchesAnyOfItsAlternatives) {
+	EXPECT_TRUE(pattern_match("(no|grumph)", "grumph"));
+	EXPECT_TRUE(pattern_match("gr(u|a)mph", "gramph"));
+	EXPECT_FALSE(pattern_match("gr(u|a)mph", "grimph"));
+	EXPECT_TRUE(pattern_match("(no|(grumph))", "grumph"));
+	EXPECT_TRUE(pattern_match("*(x|y)", "abcy"));
+	EXPECT_TRUE(pattern_match("(spurble|)", ""));
+	EXPECT_TRUE(pattern_match("([ab]|c)d", "bd"));
+}
+
+TEST(Pattern, AGroupThatNeverClosesIsLiteral) {
+	EXPECT_TRUE(pattern_match("a(b", "a(b"));
+	EXPECT_FALSE(pattern_match("a(b", "ab"));
+	EXPECT_TRUE(pattern_match("\\(a|b\\)", "(a|b)"));
+}
