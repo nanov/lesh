@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <thread>
@@ -4189,6 +4190,73 @@ TEST(UiPtyExecution, ACommandSubstitutionInTheRcFileReadsTheTerminalInBothModes)
 			<< mode_name(execution) << ": saw: " << shell.seen();
 		EXPECT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
 	}
+}
+
+// ===========================================================================
+// #374's two host actions: `edit-command-line` and `clear-screen`
+// ===========================================================================
+
+TEST(UiPty, EditCommandLineRunsTheEditorOnTheLineAndTakesBackWhatItWrote) {
+	// The "editor" reads the line it was handed and writes a longer one back,
+	// with arithmetic in it so the line on screen and what it prints differ.
+	const scratch_home home{kRc};
+	const std::string editor = home.path() + "/editor.sh";
+	{
+		std::ofstream script{editor};
+		script << "#!/bin/sh\n"
+		          "read line < \"$1\"\n"
+		          "printf '%s; echo edited-$((40 + 2))\\n\\n' \"$line\" > \"$1\"\n";
+	}
+	ASSERT_EQ(::chmod(editor.c_str(), 0755), 0);
+	{
+		std::ofstream rc{home.path() + "/.leshrc", std::ios::app};
+		rc << "unset VISUAL\nEDITOR='" << editor << "'\n";
+	}
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+
+	shell.type("echo before-$((1 + 1))");
+	ASSERT_TRUE(shell.wait_for_uncoloured("before-$((1 + 1))"));
+	shell.type("\x18\x05");   // Ctrl-X Ctrl-E
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo edited-$((40 + 2))")) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	// The trailing newlines went; the line runs once, as one line.
+	shell.type("\r");
+	EXPECT_TRUE(shell.wait_for("before-2")) << shell.seen();
+	EXPECT_TRUE(shell.wait_for("edited-42")) << shell.seen();
+
+	// Alt-e is the same action, and `$VISUAL` wins over `$EDITOR`.
+	const std::string visual = home.path() + "/visual.sh";
+	{
+		std::ofstream script{visual};
+		script << "#!/bin/sh\nprintf 'echo visual-$((5 + 5))\\n' > \"$1\"\n";
+	}
+	ASSERT_EQ(::chmod(visual.c_str(), 0755), 0);
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << shell.seen();
+	shell.type("VISUAL='" + visual + "'\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << shell.seen();
+	shell.type("dropped\x1b" "e");
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo visual-$((5 + 5))")) << shell.seen();
+	shell.type("\r");
+	EXPECT_TRUE(shell.wait_for("visual-10")) << shell.seen();
+}
+
+TEST(UiPty, ClearScreenClearsAndRepaintsThePromptAndTheLine) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+
+	shell.type("echo kept-$((1 + 1))");
+	ASSERT_TRUE(shell.wait_for_uncoloured("kept-$((1 + 1))"));
+	shell.type("\x0c");   // Ctrl-L
+	EXPECT_TRUE(shell.wait_for("\x1b[H\x1b[2J")) << shell.seen();
+	// The prompt and the line are painted again on the cleared screen.
+	EXPECT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+	EXPECT_TRUE(shell.wait_for_uncoloured("kept-$((1 + 1))", 2)) << shell.seen();
+	shell.type("\r");
+	EXPECT_TRUE(shell.wait_for("kept-2")) << shell.seen();
 }
 
 TEST(UiPty, AFunctionThatDoesNotExistIsReportedWhenTheKeyIsPressed) {

@@ -120,6 +120,10 @@ std::uint32_t editor_host::classify_command(std::string_view name) const {
 	return static_cast<std::uint32_t>(classify_command_name(*_knowledge, name, _directories));
 }
 
+bool editor_host::variable(std::string_view name, std::string_view& out) const {
+	return _knowledge != nullptr && _knowledge->variable(name, out);
+}
+
 bool editor_host::carry_out(const leshper::want_completion& what,
                             leshper::completion_candidates& answer) {
 	if (_completion == nullptr)

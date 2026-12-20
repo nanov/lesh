@@ -1738,6 +1738,9 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				if (_options.manage_terminal || _fds.output >= 0)
 					write_all(_fds.output, "^C\r\n");
 				apply_edit(_state, leshper::position{}, _state.buffer.end_position(), "");
+				// A line `push-line` set aside comes back now (#374), as zsh
+				// pops its buffer stack at the next prompt.
+				leshper::restore_pushed_line(_state);
 				// The history goes with the line, as at accept (#173), and the
 				// history WALK with it (#253).
 				_state.undo.reset();
@@ -1765,6 +1768,18 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				if (_picking)
 					break;
 				run_bound_function(*std::get_if<leshper::run_shell_function>(&one));
+				break;
+
+			case effect_index<leshper::clear_screen>:
+				// zsh's `clear-screen` (#374): home, erase, and the frame painted
+				// at the top as a first paint is - from the origin, nothing to
+				// diff against.
+				if (_picking)
+					break;
+				if (_fds.output >= 0)
+					write_all(_fds.output, "\x1b[H\x1b[2J");
+				_have_previous = false;
+				_needs_render = true;
 				break;
 
 			case effect_index<leshper::recursive_edit_request>:
@@ -2602,6 +2617,10 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	// typing cost no heap.
 	if (!_state.buffer.text().empty())
 		apply_edit(_state, leshper::position{}, _state.buffer.end_position(), "");
+	// And a line `push-line` set aside takes its place (#374): zsh's buffer
+	// stack, popped at the next prompt. Before the undo reset, so Ctrl-_ on
+	// the restored line does not empty it again.
+	leshper::restore_pushed_line(_state);
 	_state.undo.reset();
 	// And so is the history walk (#253): the next Up starts from the newest
 	// entry with an empty draft, whatever this line recalled.
