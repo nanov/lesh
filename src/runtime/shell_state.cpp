@@ -37,6 +37,9 @@
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#else
+#include <cerrno>
+#include <sys/auxv.h>
 #endif
 
 extern char** environ;
@@ -46,8 +49,16 @@ namespace lesh::runtime {
 namespace {
 
 // This process's own executable path. There is no portable call for it: macOS has
-// _NSGetExecutablePath, Linux has /proc/self/exe. Both are one line, and the
-// alternative - trusting argv[0] - is wrong the moment the shell is found on PATH.
+// _NSGetExecutablePath, Linux has /proc/self/exe. The alternative - trusting
+// argv[0] - is wrong the moment the shell is found on PATH.
+//
+// macOS answers the path exec was given, a symlink's own name kept, so a lesh
+// started as `sh` re-execs a script without a shebang as `sh`, in the sh preset.
+// /proc/self/exe is the resolved file, and on Linux the same script ran in the
+// lesh preset (#380). Linux keeps the given path too: AT_EXECFN, which for a
+// shebang start names the script, where argv[0] is the interpreter as the
+// shebang wrote it. Each is taken only when it is this image, made absolute
+// against the directory the shell started in; /proc/self/exe otherwise.
 tl::string resolve_own_path() {
 	// PATH_MAX on the stack: a longer path is one no exec could have named.
 	char buffer[PATH_MAX];
@@ -57,6 +68,26 @@ tl::string resolve_own_path() {
 		return {};
 	return tl::string{std::string_view{buffer}};
 #else
+	struct stat self{};
+	if (::stat("/proc/self/exe", &self) == 0) {
+		const char* given[] = {reinterpret_cast<const char*>(::getauxval(AT_EXECFN)),
+		                       program_invocation_name};
+		for (const char* path : given) {
+			struct stat st{};
+			if (path == nullptr || std::strchr(path, '/') == nullptr || ::stat(path, &st) != 0 ||
+			    st.st_dev != self.st_dev || st.st_ino != self.st_ino)
+				continue;
+			tl::string own;
+			if (path[0] != '/') {
+				if (::getcwd(buffer, sizeof buffer) == nullptr)
+					continue;
+				own.assign(std::string_view{buffer});
+				own.push_back('/');
+			}
+			own.append(std::string_view{path});
+			return own;
+		}
+	}
 	const ssize_t got = readlink("/proc/self/exe", buffer, sizeof buffer - 1);
 	if (got <= 0)
 		return {};

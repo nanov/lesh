@@ -34,18 +34,22 @@ bool same_image(const struct stat& st, const image_identity& self) noexcept {
 	return self.known && S_ISREG(st.st_mode) && st.st_dev == self.dev && st.st_ino == self.ino;
 }
 
-// The executable path the new image would report: `_NSGetExecutablePath` on
-// macOS answers the path exec was given, `/proc/self/exe` on Linux the
-// resolved one.
+// The executable path the new image would report: the path exec was given, on
+// both kernels (shell_state's resolve_own_path) - on Linux made absolute
+// against the directory it starts in, which is this one.
 void own_path_for(const char* exec_path, tl::string& into) {
 #if defined(__APPLE__)
 	into.assign(std::string_view{exec_path});
 #else
-	char resolved[PATH_MAX];
-	if (::realpath(exec_path, resolved) != nullptr)
-		into.assign(std::string_view{resolved});
-	else
-		into.assign(std::string_view{exec_path});
+	into.clear();
+	if (exec_path[0] != '/') {
+		char cwd[PATH_MAX];
+		if (::getcwd(cwd, sizeof cwd) != nullptr) {
+			into.assign(std::string_view{cwd});
+			into.push_back('/');
+		}
+	}
+	into.append(std::string_view{exec_path});
 #endif
 }
 
