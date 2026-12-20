@@ -1,6 +1,6 @@
 # ADR-0023: The interaction framework - panels on Neovim's floating-window model
 
-**Status:** Proposed
+**Status:** Accepted (owner, 2026-12-21)
 **Date:** 2026-12-21
 
 Issue #381 (epic). Owner decisions and ordering are in its comments. Builds on
@@ -235,11 +235,67 @@ both data in `src/leshper/theme.h` and both free of shell vocabulary:
 
   Each role falls back to its parent (`panel.border.focus` ->
   `panel.border` -> `panel`), as cpp-tui's `Color::resolve(fallback)` does, so
-  a theme that sets only `panel` is complete. `panel.selection` falls back to
-  reverse video, which needs no colour. The existing `overlay` row, whose
+  a theme that sets only `panel` is complete. The existing `overlay` row, whose
   border `layout.cpp` derives by dimming, and the pager's and picker's
   hard-coded `pager_pens`/`picker_pens` become aliases of these roles, so no
   theme a user wrote breaks.
+
+  **Panels take their colours from the shell's theme** (owner, B11). Two
+  rules make that true.
+
+  First, **a panel role that has a meaning lesh already themes is an ALIAS of
+  that role**, not a pen of its own. The alias is resolved by name when
+  `style_table::sync` runs, so a user theme that recolours `comment` recolours
+  every panel border with it:
+
+  | Panel role | Default: alias of | Default colour |
+  |---|---|---|
+  | `panel.kind.command` | `command.builtin` | palette 2 |
+  | `panel.kind.variable` | `expansion.parameter` | palette 6 |
+  | `panel.kind.option`, `panel.mode` | `keyword` | palette 5 |
+  | `panel.kind.file`, `.directory`, `.executable`, `.symlink` | the FILE palette (`LS_COLORS`, #229) | the user's `di`/`ex`/`ln`/`fi` |
+  | `panel.border`, `panel.detail`, `panel.hint`, `panel.number`, `panel.header`, `panel.footer`, `panel.scrollbar` | `comment` | palette 8 |
+  | `panel.scale.1` / `.3` / `.5` | `command.builtin` / `string.single` / `command.unknown` | palette 2 / 3 / 1 |
+  | `panel.match` | none: bold + underline, today's picker pen | no colour |
+
+  Second, **the two pens with no existing role use ANSI palette slots**, which
+  every terminal colour scheme defines, so a panel follows the terminal's
+  scheme without asking the terminal anything (no OSC 11, #97 kept):
+  - `panel` (the background) is **palette 8** (bright black) behind the
+    default foreground. Schemes make slot 8 a grey that differs from the
+    background in both dark and light variants, because it is where they put
+    comments and the autosuggestion (`suggestion` already uses it). Palette 0
+    was rejected: on a light scheme it is black under a dark default
+    foreground, which is unreadable. Where a scheme makes slot 8 equal to its
+    background (Solarized Dark's `base03`), the band vanishes and the panel
+    reads as unbackgrounded. That degrades harmlessly.
+  - `panel.selection` is **reverse video** over the panel pen: an attribute,
+    not a colour. The band is then the terminal's own foreground colour,
+    under slot-8 text, full width. It reads on every scheme, and it is the
+    one pen that survives `NO_COLOR`.
+
+  A user lesh theme (`lesh.theme.set`, `LESH_COLOR_*`) overrides any of these,
+  aliases included. A panel's own `styles` map overrides that. There are no
+  hard-coded 256-colour or truecolour values in the default.
+
+  **Degradation.**
+  - **`NO_COLOR`, or a `TERM` of `dumb`/unset.** The blitter is `monochrome`
+    (`blit.cpp`'s `resolved` drops every fg and bg) and keeps attributes. A
+    panel loses its background and its colours and keeps everything that
+    carries meaning: the reverse-video selection, the bold-underline match,
+    the kind letters, the border glyphs and the `>` marker. That is why the
+    selection and the match are attributes and not colours.
+  - **8-colour terminals.** lesh has no 8-colour tier. #97's floor is 256,
+    and `color_depth` is monochrome, 256 or truecolour. Palette indices are
+    emitted as `38;5;n`/`48;5;n`. The default uses only slots 1-8, and most
+    terminals that show 8 colours accept `38;5;n` for n < 16. On one that
+    accepts only `30-37`, the colours are lost but the attributes remain,
+    which is the `NO_COLOR` picture.
+
+  Follow-up, not decided here: the blitter could emit indices 0-15 as the
+  legacy `30-37`/`90-97` (and `40-47`/`100-107`) codes, which every colour
+  terminal accepts. That would close the 8-colour gap for the whole editor,
+  not only for panels.
 - **Chrome.** A new `panel_chrome` struct beside `default_theme`, holding the
   non-colour half:
   - the border style (`none` \| `single` \| `rounded` \| `double` \| `heavy` \|
@@ -626,8 +682,7 @@ lesh.panels.directories{ height = 10 }             -- zi
 lesh.keymap.set("history_up", "<C-o>", "panel_view_next")    -- rebinding; the hint follows
 lesh.theme.set{
   chrome = { border = "none", scrollbar = false, padding = { 0, 1 } },  -- all panels
-  ["panel"] = lesh.styles.bg(lesh.styles.fg(236)), ["panel.selection"] = lesh.styles.bg(lesh.styles.fg(239)),
-  ["panel.scale.1"] = lesh.styles.fg(2), ["panel.scale.5"] = lesh.styles.fg(1),
+  comment = lesh.styles.fg(8),     -- borders, details and hints follow `comment`
 }
 lesh.panels.overlay{ border = "rounded" }          -- a per-panel chrome override
 ```
@@ -645,7 +700,7 @@ append-at-the-end rule), recorded from the `before_prompt` duration the
 session already measures. The picker index then needs per-entry `when`,
 `exit_code` and `duration_ms` arrays for the occurrence it ranks. At 100k
 entries that is about 1.6 MB, measured against `resident_bytes()`. atuin's
-`host` filter needs a hostname field (question B8).
+`host` filter would need a hostname field, which B8 declined.
 
 ### 7. Migration
 
@@ -683,12 +738,12 @@ step ships alone and is guarded so that the existing picture does not move:
    `UiDirectoryPicker*` and `UiPty` Ctrl-R/`zi` case unchanged, and
    `AllocationTest.ACtrlRKeystrokeOnAWarmPickerNeverReachesTheHeap`.
 5. **The atuin Up panel** (`history_up`): the in-panel input, tabs, columns,
-   numbers and mode footer, plus the `duration_ms` field if B8 is approved.
+   numbers and mode footer, plus the `duration_ms` field (B8).
    The `above` placement lands here as its option. Guards: grids; `UiPty` for
    Up with `c` opening prefilled, Alt-3 picking, Ctrl-O switching tabs, Tab
    editing, Enter running, and a resize with the cursor in the panel;
    `UiHistoryPicker*` for the per-entry metadata. The walk (#378) stays the
-   default until B1 is decided.
+   default (B1).
 6. **The overlay and autosuggest**: `lesh_emit_overlay` becomes
    `lesh_emit_panel` on the `overlay` float, and the autosuggester's candidate
    view becomes the `suggestions` float. Guard: the existing #270 tests
@@ -748,7 +803,30 @@ fits later without rework:
 `view` runs only when the model changed, and on `resize`. Layout and diff stay
 in C++, and the repaint stays allocation-free on lesh's side.
 
-## Open questions for the owner
+## Owner decisions (2026-12-21)
+
+The questions below were put to the owner. The answers:
+
+- **B1, B3 and B8 decided as recommended.**
+  - B1: the walk stays the default, and `history_up` is the opt-in panel.
+  - B3: the popup opens above when the prompt is near the screen bottom (a
+    scroll), otherwise below; the prompt never moves mid-screen.
+  - B8: `duration_ms` is appended to `Record`, with no hostname and no host
+    filter.
+- **B11 decided differently from the recommendation.** Panel colours come
+  from the shell's theme. Panel roles alias lesh's existing theme roles, and
+  the background and selection use ANSI palette slots (8, and reverse video),
+  with no hard-coded 236/239. Section 1, "Panels take their colours from the
+  shell's theme", is the decision, including how it degrades under
+  `NO_COLOR` and on 8-colour terminals. The default chrome stays as
+  recommended: `border = "none"` and no scrollbar for the popup and the bands,
+  and `rounded` for the overlay through its per-panel override.
+- **Everything else is accepted as recommended**, unless the owner objects
+  later: B2, B4-B7, B9, B10, B12-B14 and E1-E5.
+
+The questions are kept below as the record of what was decided.
+
+## Questions put to the owner
 
 ### The built-ins
 
@@ -796,9 +874,9 @@ B10. **`above` close.** When an `above` panel (not the popup reserve) closes,
      the edit line returns to the frame's origin or stays where it is.
      *Recommend:* use the popup's rule: keep the rows until the line ends, and
      collapse them at accept.
-B11. **What the shipped default theme picks.** Border is a theme value like
-     any other, and the default theme needs one. *Recommend* the reference
-     look:
+B11. **What the shipped default theme picks.** *(Decided otherwise: see
+     "Owner decisions".)* Border is a theme value like any other, and the
+     default theme needs one. *Recommend* the reference look:
      - `border = "none"`, no scrollbar, one cell of horizontal padding;
      - a `panel` background of 256-colour 236 and a `panel.selection` band of
        239.
@@ -854,7 +932,7 @@ E5. **Built-ins rewritten on the Elm loop.** *Recommend:* only once an Elm
   Every frame computation already reads the cursor from the surface, but a
   `UiPty` resize case with the cursor in a panel is required before step 5
   ships `history_up`.
-- The history store gains a field (if B8 is approved), and the picker
+- The history store gains a field (B8), and the picker
   index gains per-entry metadata, both measured against `resident_bytes()`.
 - Rejected: an alt-screen mode (the owner: inline in scrollback), a
   retained widget tree with per-frame allocation (cpp-tui's model), a second
