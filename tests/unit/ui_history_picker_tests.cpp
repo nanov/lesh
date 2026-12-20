@@ -349,6 +349,130 @@ TEST_F(UiHistoryPickerStore, ASiblingsCommandMidSearchWaitsForTheNextOpen) {
 	EXPECT_EQ(raw.total, 2u) << "the next Ctrl-R sees it";
 }
 
+// ===========================================================================
+// The kept index (#378): built once, this session's commands folded in
+// ===========================================================================
+
+namespace {
+
+strings walk_of(history_picker& index, const store& storage, std::string_view pwd,
+                std::string_view query) {
+	index.open_walk(storage, pwd, query);
+	strings out;
+	std::string_view one;
+	while (index.walk_next(one))
+		out.emplace_back(one);
+	index.end_walk();
+	return out;
+}
+
+} // namespace
+
+TEST_F(UiHistoryPickerStore, AFoldedCommandRanksFirstAndRetiresItsOlderCopy) {
+	store mine;
+	mine.set_automatic_vacuum(false);
+	(void)mine.open(_temp.dir());
+	run(mine, "git a", "/a");
+	run(mine, "git b", "/b");
+
+	history_picker index;
+	EXPECT_EQ(walk_of(index, mine, "/a", "git"), (strings{"git a", "git b"}));
+
+	// `git a` again, elsewhere: on top, with its new directory, and once.
+	run(mine, "git a", "/b");
+	EXPECT_EQ(walk_of(index, mine, "/a", "git"), (strings{"git a", "git b"}))
+		<< "neither ran in /a now: the rank order alone";
+	EXPECT_EQ(walk_of(index, mine, "/b", "git"), (strings{"git a", "git b"}));
+	run(mine, "git b", "/a");
+	EXPECT_EQ(walk_of(index, mine, "/b", "git"), (strings{"git a", "git b"}));
+	EXPECT_EQ(walk_of(index, mine, "/a", "git"), (strings{"git b", "git a"}));
+	EXPECT_EQ(index.builds(), 1u);
+	EXPECT_EQ(index.folds(), 2u);
+
+	// Ctrl-R reads the same kept index, retired copies left out.
+	index.open(mine, "/a");
+	const answer_of all = ask(index, "", history_picker::global);
+	EXPECT_EQ(texts(all), (strings{"git b", "git a"}));
+	EXPECT_EQ(texts(ask(index, "", history_picker::session)), (strings{"git b", "git a"}));
+	EXPECT_EQ(texts(ask(index, "", history_picker::directory)), (strings{"git b"}));
+	EXPECT_EQ(texts(ask(index, "a", history_picker::global)), (strings{"git a"}));
+	EXPECT_EQ(index.builds(), 1u);
+}
+
+TEST_F(UiHistoryPickerStore, ASiblingsCommandOrAnEphemeralOneLeavingRebuilds) {
+	store sibling;
+	sibling.set_automatic_vacuum(false);
+	(void)sibling.open(_temp.dir());
+	store mine;
+	mine.set_automatic_vacuum(false);
+	(void)mine.open(_temp.dir());
+	run(mine, "git mine", "/");
+
+	history_picker index;
+	EXPECT_EQ(walk_of(index, mine, "/", "git"), (strings{"git mine"}));
+	EXPECT_EQ(index.builds(), 1u);
+
+	run(sibling, "git theirs", "/");
+	ASSERT_TRUE(drain_until(mine, [&] {
+		history_picker probe;
+		probe.open(mine, {});
+		return probe.entries() == 2;
+	}));
+	EXPECT_EQ(walk_of(index, mine, "/", "git"), (strings{"git mine", "git theirs"}))
+		<< "another session's command is not folded: the order below ours moved";
+	EXPECT_EQ(index.builds(), 2u);
+
+	run(mine, " git secret", "/");
+	EXPECT_EQ(walk_of(index, mine, "/", "git"),
+	          (strings{"git mine", "git theirs", " git secret"}));
+	EXPECT_EQ(index.builds(), 2u) << "an ephemeral command is folded like any other";
+	run(mine, "ls", "/");
+	EXPECT_EQ(walk_of(index, mine, "/", "git"), (strings{"git mine", "git theirs"}))
+		<< "and leaves at the next command, which the kept index cannot fold";
+	EXPECT_EQ(index.builds(), 3u);
+}
+
+TEST(UiHistoryPickerKept, ASourceThatCannotSayRebuildsForEveryWalk) {
+	vector_history_source history = source_of({"git a"});
+	history_picker index;
+	index.open_walk(history, {}, "git");
+	history.append("git b");
+	index.open_walk(history, {}, "git");
+	std::string_view first;
+	ASSERT_TRUE(index.walk_next(first));
+	EXPECT_EQ(first, "git b");
+	EXPECT_EQ(index.builds(), 2u);
+}
+
+TEST_F(UiHistoryPickerStore, ACtrlRThatRefreshesTheIndexEndsAQueryWalkWhichReopens) {
+	store mine;
+	mine.set_automatic_vacuum(false);
+	(void)mine.open(_temp.dir());
+	run(mine, "git a", "/");
+	run(mine, "git b", "/");
+
+	lesh::ui::editor_host host;
+	host.set_history(&mine);
+	lesh::leshper::history_entry entry{};
+	ASSERT_TRUE(host.carry_out(
+		lesh::leshper::want_history{.index = 1, .fresh = true, .query = "git"}, entry));
+	EXPECT_EQ(std::string_view(entry.text, entry.length), "git b");
+
+	run(mine, "git c", "/");
+	lesh::leshper::picker_rows raw{};
+	ASSERT_TRUE(host.carry_out(
+		lesh::leshper::want_picker{.source = LESH_PICKER_HISTORY, .count = 10, .fresh = true}, raw));
+	EXPECT_EQ(raw.total, 3u);
+	EXPECT_FALSE(host.picker().walk_open()) << "the fold moved the walk's texts";
+
+	ASSERT_TRUE(host.carry_out(lesh::leshper::want_history{.index = 2}, entry));
+	EXPECT_EQ(std::string_view(entry.text, entry.length), "git b")
+		<< "the walk reopened for the same query, over the refreshed index";
+	EXPECT_EQ(host.picker().builds(), 1u);
+	EXPECT_TRUE(host.picker().is_open())
+		<< "the walk's refresh changed nothing, so the picker's session stands";
+}
+
 TEST(UiHistoryPickerHost, TheDirectoryIsTheShellsLogicalPwd) {
 	lesh::testing::fake_knowledge knowledge;
 	knowledge.set_variable("PWD", "/a");

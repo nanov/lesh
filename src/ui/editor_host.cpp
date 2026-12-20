@@ -156,16 +156,26 @@ bool editor_host::carry_out(const leshper::want_history& what, leshper::history_
 	// is the same walk, queried the same way.
 	if (what.fresh)
 		_walk_query.assign(what.query);
-	if (what.fresh || !_walk) {
-		_walk = _walk_query.empty() ? _history->open_cursor()
-		                            : _history->open_matches(std::string_view{_walk_query});
+	// A query walk is also over when a Ctrl-R refreshed the index under it: its
+	// texts may have moved, so it is reopened, and `_walked` with it.
+	const bool held = _walk_query.empty() ? _walk != nullptr : _picker.walk_open();
+	if (what.fresh || !held) {
 		_walked.clear();
+		_walk.reset();
+		_picker.end_walk();
+		// Up with text (#378) walks Ctrl-R's kept index, ordered for the query
+		// and against the logical `$PWD` read here, once per walk.
+		if (_walk_query.empty())
+			_walk = _history->open_cursor();
+		else
+			_picker.open_walk(*_history, logical_pwd(), std::string_view{_walk_query});
 	}
 	// PULL ONLY WHAT THE INDEX NEEDS. An Up asks for one more than it has; a
 	// Down asks for one it already holds and pulls nothing.
 	std::string_view entry;
 	while (_walked.size() < what.index) {
-		if (!_walk || !_walk->next(entry))
+		const bool more = _walk ? _walk->next(entry) : _picker.walk_next(entry);
+		if (!more)
 			return false;
 		_walked.push_back(entry);
 	}
@@ -176,10 +186,20 @@ bool editor_host::carry_out(const leshper::want_history& what, leshper::history_
 	return true;
 }
 
+std::string_view editor_host::logical_pwd() const {
+	std::string_view pwd;
+	if (_knowledge == nullptr || !_knowledge->variable("PWD", pwd))
+		return {};
+	return pwd;
+}
+
 void editor_host::end_history_walk() noexcept {
 	_walk.reset();
 	_walked.clear();
-	// And a picker's snapshot, for the same reason: a line ended under it.
+	// And the picker's sessions, for the same reason: a line ended under them.
+	// The index itself is kept (#378) - it borrows nothing from the history -
+	// and the next walk or Ctrl-R refreshes it.
+	_picker.end_walk();
 	_picker.close();
 }
 
@@ -192,15 +212,14 @@ bool editor_host::carry_out(const leshper::want_picker& what, leshper::picker_ro
 		_picker.close();
 		return true;
 	}
-	// A NEW PICKER TAKES A NEW SNAPSHOT, and only a new one does - the rule Up's
-	// walk follows. A question that finds none held (the line ended under an
-	// open picker) opens one rather than answering nothing.
-	if (what.fresh || !_picker.is_open()) {
-		std::string_view pwd;
-		if (_knowledge == nullptr || !_knowledge->variable("PWD", pwd))
-			pwd = {};
-		_picker.open(*_history, pwd);
-	}
+	// A NEW PICKER SEES THE HISTORY AS IT IS NOW, and only a new one does - the
+	// rule Up's walk follows. Its open refreshes the kept index (#378): nothing
+	// when nothing changed, this session's new commands folded in, a rebuild
+	// otherwise. A question that finds none held (the line ended under an open
+	// picker, or a query walk's refresh changed the index) opens one rather than
+	// answering nothing.
+	if (what.fresh || !_picker.is_open())
+		_picker.open(*_history, logical_pwd());
 	_picker.answer(std::string_view{what.query == nullptr ? "" : what.query, what.query_length},
 	               what.filter, what.first, what.count, answer);
 	answer.computed_against = what.computed_against;

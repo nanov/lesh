@@ -4678,6 +4678,35 @@ TEST(UiPty, UpWithTextRecallsAPrefixMatchFirstAndThenASubstringMatch) {
 	ASSERT_TRUE(shell.wait_for(kPrompt, 5)) << shell.seen();
 }
 
+TEST(UiPty, UpWithTextRecallsAMatchRunInThisDirectoryBeforeANewerOneRunElsewhere) {
+	// #378, owner 2026-12-20: within a tier, the lines run in the logical $PWD
+	// come first. `mark-there` is the newer match, so without the directory
+	// tier Up would have recalled it.
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("mkdir -p \"$HOME/d1\" \"$HOME/d2\"; cd \"$HOME/d1\"\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2));
+	shell.type("echo mark-here-$((1+1))\r");
+	ASSERT_TRUE(shell.wait_for("mark-here-2"));
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3));
+	shell.type("cd \"$HOME/d2\"\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 4));
+	shell.type("echo mark-there-$((3+3))\r");
+	ASSERT_TRUE(shell.wait_for("mark-there-6"));
+	ASSERT_TRUE(shell.wait_for(kPrompt, 5));
+	shell.type("cd \"$HOME/d1\"\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 6));
+
+	shell.type("echo mark");
+	ASSERT_TRUE(shell.wait_for_uncoloured("echo mark"));
+	shell.type("\x1b[A\r");
+	EXPECT_TRUE(shell.wait_for("mark-here-2", 2)) << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 7)) << shell.seen();
+	EXPECT_EQ(shell.count_of("mark-there-6"), 1u) << shell.seen();
+}
+
 TEST(UiPty, ControlDInTheMiddleOfALineDeletesTheCharacterUnderTheCursor) {
 	const scratch_home home{kRc};
 	shell_on_a_pty shell{home};

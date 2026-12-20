@@ -652,9 +652,9 @@ int32_t down_line_or_history(lesh_editor* editor, const lesh_invocation* how, vo
 // lesh's own Up and Down (#374, owner 2026-12-20), bound by default: the line
 // half as above, and the history half queried by what was typed. On an empty
 // line it is the plain walk; with text it walks the host's matches for it -
-// today the entries that begin with it, then those that contain it, newest
-// first and each once (`history_source::open_matches`, which is where lesh's
-// store will plug in its own ranking). zsh's `up-line-or-history` and
+// the entries that begin with it, then those that contain it, each once, in
+// Ctrl-R's rank order with the current directory's first (#378,
+// `ui::history_picker::open_walk`). zsh's `up-line-or-history` and
 // `up-line-or-beginning-search` stay as they were for a .zshrc that binds them.
 int32_t up_line_or_search(lesh_editor* editor, const lesh_invocation* how, void*) {
 	return line_or_history(editor, how, 1, lesh_history_query_move);

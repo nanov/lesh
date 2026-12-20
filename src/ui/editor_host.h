@@ -99,7 +99,7 @@ public:
 	// Ctrl-R's door (#251). A `fresh` question opens the picker's index on the
 	// history as it is NOW and against the logical `$PWD` the shell holds now;
 	// every later question is answered from that index, and `closing` - or the
-	// next `end_history_walk` - lets it go. A source this host does not know is
+	// next `end_history_walk` - ends the session. The index is kept (#378). A source this host does not know is
 	// false, which closes the editor's picker.
 	[[nodiscard]] bool carry_out(const leshper::want_picker& what,
 	                             leshper::picker_rows& answer) override;
@@ -117,6 +117,9 @@ public:
 
 private:
 	bool answer_directories(const leshper::want_picker& what, leshper::picker_rows& answer);
+	// The shell's logical `$PWD`, or empty: what an index's directory tier is
+	// compared against. Read when an index opens, never per keystroke.
+	[[nodiscard]] std::string_view logical_pwd() const;
 
 	const shell_knowledge* _knowledge;
 	const completer* _completion;
@@ -135,7 +138,8 @@ private:
 	// What the held walk matches (#374): the typed text a query walk started
 	// with, or empty for the plain walk.
 	tl::small_string _walk_query;
-
+	// Ctrl-R's index, which a query walk shares (#378): kept across walks and
+	// pickers, refreshed when either starts.
 	history_picker _picker;
 
 	history::directory_store* _visited = nullptr;
