@@ -328,6 +328,9 @@ add_library(lesh_runtime STATIC
 	src/runtime/glob.h
 	src/runtime/history_store.cpp
 	src/runtime/history_store.h
+	src/runtime/job_keywords.cpp
+	src/runtime/job_report.cpp
+	src/runtime/job_report.h
 	src/runtime/pattern.cpp
 	src/runtime/prompt_escapes.cpp
 	src/runtime/prompt_escapes.h
@@ -816,6 +819,7 @@ add_executable(lesh_tests
 	tests/unit/cd_tests.cpp
 	tests/unit/cooperation_tests.cpp
 	tests/unit/arena_tests.cpp
+	tests/unit/job_report_tests.cpp
 	tests/unit/lexer_tests.cpp
 	tests/unit/leshper_selection_tests.cpp
 	tests/unit/ui_highlight_tests.cpp

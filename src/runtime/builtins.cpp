@@ -2176,7 +2176,7 @@ builtin_result builtin_kill(shell_state&, char** argv) {
 // the read goes on as before.
 enum class byte_read { byte, end, interrupted };
 
-byte_read read_byte(shell_state& state, char& c) {
+byte_read read_byte(shell_state& state, int fd, char& c) {
 	cooperation& host = state.cooperation();
 	const auto interrupted = [&state] {
 		return state.signals().pending(SIGINT) && state.signals().interrupts_command(SIGINT);
@@ -2184,10 +2184,10 @@ byte_read read_byte(shell_state& state, char& c) {
 	for (;;) {
 		if (interrupted())
 			return byte_read::interrupted;
-		host.await_readable(STDIN_FILENO);
+		host.await_readable(fd);
 		if (interrupted())
 			return byte_read::interrupted;
-		const ssize_t n = ::read(STDIN_FILENO, &c, 1);
+		const ssize_t n = ::read(fd, &c, 1);
 		if (n == 1)
 			return byte_read::byte;
 		if (n == 0 || errno != EINTR)
@@ -2211,14 +2211,14 @@ struct input_line {
 };
 
 // Into `line`, emptied first: the caller's buffers, kept between reads (#350).
-void read_input_line(shell_state& state, char delimiter, bool raw, input_line& line) {
+void read_input_line(shell_state& state, int fd, char delimiter, bool raw, input_line& line) {
 	line.text.clear();
 	line.escaped.clear();
 	line.at_eof = false;
 	line.interrupted = false;
 	for (;;) {
 		char c = '\0';
-		if (const byte_read got = read_byte(state, c); got != byte_read::byte) {
+		if (const byte_read got = read_byte(state, fd, c); got != byte_read::byte) {
 			line.at_eof = true;
 			line.interrupted = got == byte_read::interrupted;
 			break;
@@ -2227,7 +2227,7 @@ void read_input_line(shell_state& state, char delimiter, bool raw, input_line& l
 			break;
 		if (!raw && c == '\\') {
 			char next = '\0';
-			if (const byte_read got = read_byte(state, next); got != byte_read::byte) {
+			if (const byte_read got = read_byte(state, fd, next); got != byte_read::byte) {
 				// "orphan backslash is ignored": a trailing backslash at end of input
 				// contributes nothing rather than being kept as a literal.
 				line.at_eof = true;
@@ -2315,13 +2315,19 @@ read_scratch& shared_read_scratch() {
 struct read_opts {
 	bool raw = false;                 // -r
 	std::string_view delimiter{"\n"}; // -d
+	std::string_view fd;              // -u: ksh's, bash's and zsh's descriptor
+	bool coprocess = false;           // -p: zsh's coprocess
 };
 
 constexpr auto kRead = args::spec<read_opts>(
 	args::option{'r', args::field<&read_opts::raw>}
 		.help("do not treat a backslash as an escape"),
 	args::option{'d', args::field<&read_opts::delimiter>, args::value("DELIM")}
-		.help("read up to DELIM's first byte rather than to a newline"));
+		.help("read up to DELIM's first byte rather than to a newline"),
+	args::option{'u', args::field<&read_opts::fd>, args::value("FD")}
+		.help("read from descriptor FD rather than standard input"),
+	args::option{'p', args::field<&read_opts::coprocess>}
+		.help("read from the coprocess (zsh)"));
 
 builtin_result builtin_read(shell_state& state, char** argv) {
 	// POSIX: reads ONE line, splits it on IFS, and assigns to the named variables
@@ -2336,6 +2342,28 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 	// did. An EMPTY one means NUL, as it does in bash.
 	const char delimiter = parsed.opts.delimiter.empty() ? '\0' : parsed.opts.delimiter.front();
 	size_t first = static_cast<size_t>(parsed.rest - argv);
+	int fd = STDIN_FILENO;
+	if (!parsed.opts.fd.empty()) [[unlikely]] {
+		const numeric_result n = parse_integer(parsed.opts.fd, numeric_site::print_descriptor);
+		if (n.status != numeric_parse::ok) {
+			report("read: %.*s: invalid file descriptor specification",
+			       static_cast<int>(parsed.opts.fd.size()), parsed.opts.fd.data());
+			return {1};
+		}
+		fd = static_cast<int>(n.value);
+	}
+	if (parsed.opts.coprocess) [[unlikely]] {
+		// bash's `-p` is a prompt, which lesh's `read` does not print.
+		if (state.current_emulation().shell == emulation::bash) {
+			report("read: -p: option not supported");
+			return {2};
+		}
+		fd = state.coprocess().read;
+		if (fd < 0) {
+			report("read: -p: no coprocess");
+			return {1};
+		}
+	}
 
 	read_scratch* scratch = &shared_read_scratch();
 	read_scratch own;
@@ -2346,7 +2374,7 @@ builtin_result builtin_read(shell_state& state, char** argv) {
 		read_scratch* held;
 		~release_scratch() { held->busy = false; }
 	} const release{{}, scratch};
-	read_input_line(state, delimiter, raw, scratch->line);
+	read_input_line(state, fd, delimiter, raw, scratch->line);
 	const input_line& line = scratch->line;
 	// INTERRUPTED: nothing assigned, 130, and the SIGINT left pending for the
 	// boundary, which abandons the rest of the line (#242). bash leaves the

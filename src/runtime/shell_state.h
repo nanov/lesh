@@ -1495,6 +1495,15 @@ public:
 	void set_tty_fd(int fd) noexcept { _tty_fd = fd; }
 	[[nodiscard]] int tty_fd() const noexcept { return _tty_fd; }
 
+	// The shell's ends of the last `coproc`'s pipes, -1 when none is running:
+	// the one zsh's `>&p`, `print -p` and `read -p` write and read. Owned by
+	// the executor, which closes them when the next coproc starts.
+	struct coprocess_fds {
+		int read = -1;   // the coprocess's standard output
+		int write = -1;  // its standard input
+	};
+	[[nodiscard]] coprocess_fds& coprocess() noexcept { return _coprocess; }
+
 	// Whether a child this shell forks gets a process group of its own (#237,
 	// #304).
 	//
@@ -2162,6 +2171,7 @@ private:
 	// Non-owning; see set_tty_fd. -1 in every non-interactive shell and in every
 	// detached subshell, which is what makes the terminal handoff opt-in.
 	int _tty_fd = -1;
+	coprocess_fds _coprocess;
 	// See set_forms_process_groups. True only under the interactive session's job
 	// control, and never inside a command substitution.
 	bool _forms_process_groups = false;

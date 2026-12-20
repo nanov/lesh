@@ -636,6 +636,8 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	// The operator sits immediately before the target word. `aux` holds the
 	// explicit fd, or the sentinel when none was written.
 	const token& op_token = syntax::redirect_operator(t, self);
+	if (op_token.kind == token_kind::pipe_amp) [[unlikely]]
+		return join_stderr_to_pipe(restore, walk);
 	const std::string_view target_text =
 		t.text_of_token(t.token_at(self.last_token));
 
@@ -681,6 +683,22 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	}
 	if (fields.empty())
 		fields.push(std::string_view{});
+	// zsh's `>&p` and `<&p`: the coprocess's input and output.
+	tl::decimal coprocess_fd{0};
+	if (fields[0] == "p" && (op_token.kind == token_kind::great_and ||
+	                         op_token.kind == token_kind::less_and)) [[unlikely]] {
+		const emulation shell = _state.current_emulation().shell;
+		const int fd = op_token.kind == token_kind::great_and ? _state.coprocess().write
+		                                                      : _state.coprocess().read;
+		if (shell != emulation::sh && shell != emulation::bash) {
+			if (fd < 0) {
+				report("p: bad file descriptor");
+				return false;
+			}
+			coprocess_fd = tl::decimal{fd};
+			fields[0] = coprocess_fd;
+		}
+	}
 
 	// `&>file`, `&>>file`, and zsh's and bash's `>&file` naming no descriptor:
 	// standard output to the file, and standard error with it.
@@ -720,6 +738,22 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 			return false;
 	}
 	return true;
+}
+
+// `|&`'s `2>&1`, which has no target word to expand: standard error onto
+// whatever standard output is once the command's own redirections are done.
+[[gnu::noinline]] bool tree_walking_executor::join_stderr_to_pipe(
+	tl::arena_array<saved_fd>* restore, redirect_walk& walk) {
+	if (walk.highest < STDERR_FILENO)
+		walk.highest = STDERR_FILENO;
+	if (!save_once(STDERR_FILENO, restore, walk))
+		return false;
+	bool joining = false;
+	if (!before_target(walk, STDERR_FILENO, target_kind::output, joining))
+		return false;
+	if (!open_onto(token_kind::great_and, STDERR_FILENO, "1"))
+		return false;
+	return after_target(walk, STDERR_FILENO, target_kind::output, joining);
 }
 
 // Whether `>&target` names a file rather than a descriptor: zsh's and bash's
@@ -2455,6 +2489,8 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 		case node_kind::subshell:      return run_subshell(t, n);
 		case node_kind::function_definition: return run_function_definition(t, n);
 		case node_kind::async_list:          return run_async(t, n);
+		case node_kind::timed_pipeline:      return run_timed(t, n);
+		case node_kind::coproc:              return run_coproc(t, n);
 		case node_kind::error:
 			report("syntax error near '%.*s'",
 			       static_cast<int>(t.text_of(t[n]).size()), t.text_of(t[n]).data());
@@ -3938,8 +3974,15 @@ int tree_walking_executor::run_async(const tree& t, node_index n) {
 	// between the shell and the pipeline would be `$!`, and `kill $!` would
 	// reach neither stage. Anything else - `a | b && c &`, `! a | b &` - is a
 	// list with work after the pipeline, and runs in a subshell of its own.
-	if (t[t.child_of(t[n], 0)].kind == node_kind::pipeline)
-		return run_pipeline(t, t.child_of(t[n], 0), /*background=*/true);
+	if (!_disowned.empty()) [[unlikely]]
+		reap_disowned();
+	const bool disown = (t[n].aux & syntax::kAsyncDisown) != 0;
+	if (t[t.child_of(t[n], 0)].kind == node_kind::pipeline) {
+		const int status = run_pipeline(t, t.child_of(t[n], 0), /*background=*/true);
+		if (disown && !_background_pipelines.empty()) [[unlikely]]
+			disown_last_job(0, /*pipeline=*/true);
+		return status;
+	}
 
 	std::fflush(nullptr);
 	const pid_t pid = fork();
@@ -3970,7 +4013,10 @@ int tree_walking_executor::run_async(const tree& t, node_index n) {
 
 	place_in_group(pid, pid);
 	// Remembered so `wait` can reap it, and so it is not left as a zombie.
-	_background.push_back(pid);
+	if (disown) [[unlikely]]
+		disown_last_job(pid, /*pipeline=*/false);
+	else
+		_background.push_back(pid);
 	// `!` is not a NAME, so nothing can have made it readonly and the refusal path
 	// is unreachable here.
 	std::ignore = _state.set("!", tl::decimal(pid));
@@ -6261,6 +6307,7 @@ int tree_walking_executor::run_wait(char* const* argv) {
 			status = 127;
 		}
 		tl::erase(_background, target);
+		tl::erase(_disowned, target);
 	}
 	return status;
 }
