@@ -3,6 +3,7 @@
 #include "ui/editor_host.h"
 #include "ui/history/blob.h"
 #include "ui/history/locking.h"
+#include "ui/history_picker.h"
 #include "ui/history_search.h"
 #include "leshper/editor.h"
 #include "leshper/effect.h"
@@ -12,6 +13,7 @@
 #include "leshper/state.h"
 
 #include "temp_path.h"
+#include "ui_fakes.h"
 
 #include <gtest/gtest.h>
 
@@ -311,25 +313,154 @@ TEST(UiHistoryRecallDefault, AnyHistorySourceGetsACopiedCursorWithoutConsecutive
 }
 
 // ===========================================================================
-// Up with text typed (#374): `history_source::open_matches` and the walk over it
+// Up with text typed (#374): ranked by Ctrl-R's index since #378
 // ===========================================================================
+
+namespace {
+
+// A source whose records say where they ran, which a vector cannot: the
+// directory tier needs a `cwd`. Newest first, as the store yields them.
+class placed_source final : public lesh::ui::history_source {
+public:
+	struct record {
+		std::string text;
+		std::string cwd;
+	};
+	explicit placed_source(std::vector<record> newest_first) : _records(std::move(newest_first)) {}
+
+	void for_each_newest_first(lesh::tl::function_ref<bool(std::string_view)> fn) const override {
+		for (const record& one : _records)
+			if (!fn(one.text))
+				return;
+	}
+
+	[[nodiscard]] lesh::tl::unique<lesh::ui::history_cursor> open_cursor() const override {
+		return lesh::tl::make_unique<cursor>(_records);
+	}
+
+private:
+	class cursor final : public lesh::ui::history_cursor {
+	public:
+		explicit cursor(const std::vector<record>& records) : _records(records) {}
+		bool next(std::string_view& entry) override {
+			item one;
+			if (!next_item(one))
+				return false;
+			entry = one.text;
+			return true;
+		}
+		bool next_item(item& entry) override {
+			if (_at >= _records.size())
+				return false;
+			entry = item{_records[_at].text, _records[_at].cwd, false};
+			++_at;
+			return true;
+		}
+
+	private:
+		const std::vector<record>& _records;
+		std::size_t _at = 0;
+	};
+
+	std::vector<record> _records;
+};
+
+[[nodiscard]] std::vector<std::string> query_order(const lesh::ui::history_source& source,
+                                                   std::string_view pwd, std::string_view query) {
+	lesh::ui::history_picker index;
+	index.open_walk(source, pwd, query);
+	std::vector<std::string> out;
+	std::string_view one;
+	while (index.walk_next(one))
+		out.emplace_back(one);
+	return out;
+}
+
+using strings = std::vector<std::string>;
+
+} // namespace
 
 TEST(UiHistoryQuery, PrefixMatchesNewestFirstThenSubstringMatchesNewestFirst) {
 	// Append order, oldest first.
 	lesh::ui::vector_history_source source{
 		std::vector<std::string>{"git status", "ls git", "git commit", "echo git", "gitk", "make"}};
-	const lesh::tl::unique<lesh::ui::history_cursor> matches = source.open_matches("git");
-	EXPECT_EQ(drain_cursor(*matches), (std::vector<std::string>{"gitk", "git commit", "git status",
-	                                                            "echo git", "ls git"}));
+	EXPECT_EQ(query_order(source, {}, "git"),
+	          (strings{"gitk", "git commit", "git status", "echo git", "ls git"}));
+}
+
+TEST(UiHistoryQuery, WithinEachTierTheCurrentDirectoryComesFirst) {
+	// Owner, #378: prefix tier then substring tier, and inside each the
+	// entries run in the logical $PWD before the rest, each in rank order.
+	const placed_source source{{{"git push", "/b"},
+	                            {"ls git", "/a"},
+	                            {"git log", "/b"},
+	                            {"echo git", "/b"},
+	                            {"git status", "/a"},
+	                            {"gitk", "/b"},
+	                            {"cat git.txt", "/a"},
+	                            {"make", "/a"}}};
+	EXPECT_EQ(query_order(source, "/a", "git"),
+	          (strings{"git status", "git push", "git log", "gitk", "ls git", "cat git.txt",
+	                   "echo git"}));
+	EXPECT_EQ(query_order(source, "/elsewhere", "git"),
+	          (strings{"git push", "git log", "git status", "gitk", "ls git", "echo git",
+	                   "cat git.txt"}))
+		<< "no entry ran here: the tiers alone, in rank order";
+	EXPECT_EQ(query_order(source, {}, "git"), query_order(source, "/elsewhere", "git"))
+		<< "an unknown $PWD is no directory tier";
+}
+
+TEST(UiHistoryQuery, TheQueryIsOneStringSpacesAndAll) {
+	const placed_source source{{{"git commit -m x", "/"}, {"commit git", "/"}, {"git  commit", "/"}}};
+	EXPECT_EQ(query_order(source, "/", "git c"), (strings{"git commit -m x"}))
+		<< "not Ctrl-R's words: `commit git` has both, and neither begins with nor contains `git c`";
 }
 
 TEST(UiHistoryQuery, EachTextOnceAndNeverTheQueryItself) {
 	lesh::ui::vector_history_source source{
 		std::vector<std::string>{"git a", "ls git", "git", "git a", "ls git", "git b"}};
-	const lesh::tl::unique<lesh::ui::history_cursor> matches = source.open_matches("git");
-	EXPECT_EQ(drain_cursor(*matches), (std::vector<std::string>{"git b", "git a", "ls git"}));
-	const lesh::tl::unique<lesh::ui::history_cursor> none = source.open_matches("zzz");
-	EXPECT_TRUE(drain_cursor(*none).empty());
+	EXPECT_EQ(query_order(source, {}, "git"), (strings{"git b", "git a", "ls git"}));
+	EXPECT_TRUE(query_order(source, {}, "zzz").empty());
+}
+
+TEST(UiHistoryQuery, ARepeatIsKeptAtItsBestTier) {
+	// The newer `git a` ran elsewhere, the older one here: the line is shown
+	// once, in the directory tier, ahead of `git b`.
+	const placed_source source{{{"git b", "/b"}, {"git a", "/b"}, {"git a", "/a"}}};
+	EXPECT_EQ(query_order(source, "/a", "git"), (strings{"git a", "git b"}));
+}
+
+TEST(UiHistoryQuery, SmartCaseOverTheWholeQuery) {
+	// Ctrl-R's rule, for one string: all lowercase folds case, an uppercase
+	// letter anywhere makes the match exact.
+	lesh::ui::vector_history_source source{
+		std::vector<std::string>{"GIT", "echo Git", "git log", "Git Log", "make GIT"}};
+	EXPECT_EQ(query_order(source, {}, "git"),
+	          (strings{"Git Log", "git log", "GIT", "make GIT", "echo Git"}));
+	EXPECT_EQ(query_order(source, {}, "Git"), (strings{"Git Log", "echo Git"}));
+	EXPECT_EQ(query_order(source, {}, "GIT"), (strings{"make GIT"}))
+		<< "`GIT` is the typed text itself, never shown";
+	EXPECT_EQ(query_order(source, {}, "git l"), (strings{"Git Log", "git log"}));
+}
+
+TEST(UiHistoryQuery, TheHostReadsPwdOncePerWalk) {
+	lesh::testing::fake_knowledge knowledge;
+	knowledge.set_variable("PWD", "/a");
+	lesh::ui::editor_host host{&knowledge};
+	const placed_source source{{{"git b", "/b"}, {"git a", "/a"}}};
+	host.set_history(&source);
+	lesh::leshper::history_entry answer{};
+	ASSERT_TRUE(host.carry_out(
+		lesh::leshper::want_history{.index = 1, .fresh = true, .query = "git"}, answer));
+	EXPECT_EQ(std::string_view(answer.text, answer.length), "git a") << "the directory tier first";
+	const int reads = knowledge.variable_reads;
+	EXPECT_GE(reads, 1);
+	ASSERT_TRUE(host.carry_out(lesh::leshper::want_history{.index = 2}, answer));
+	EXPECT_EQ(std::string_view(answer.text, answer.length), "git b");
+	EXPECT_FALSE(host.carry_out(lesh::leshper::want_history{.index = 3}, answer));
+	EXPECT_EQ(knowledge.variable_reads, reads) << "a step reads no variable";
+	host.end_history_walk();
+	EXPECT_FALSE(host.walk_index().is_open());
 }
 
 namespace {
@@ -410,28 +541,39 @@ TEST(UiHistoryQuery, AnEmptyLineIsThePlainWalk) {
 }
 
 TEST_F(UiHistoryRecall, AQueryUpOverAHundredThousandRecordsStaysInteractive) {
-	// The owner's cost question, on the real store: 100k records, and the
-	// worst Up there is - nothing begins with the text and nothing contains
-	// it, so the walk reads every record once. Bounded generously here so a
-	// sanitized build passes; the release number is printed.
+	// The owner's cost question, on the real store: 100k records, and a first
+	// Up that opens the index (#378) - a newest prefix hit, a substring-only
+	// hit, and no hit at all. Bounded generously here so a sanitized build
+	// passes; the release numbers are printed: the first walk of a session,
+	// whose index allocates, and the best of five later ones, whose index
+	// reuses its capacity as the host's does.
 	const std::string dir = _temp.dir();
 	write_blob(dir, 100'000);
 	store mine;
 	ASSERT_TRUE(open_quietly(mine, dir).log_watched);
 	run_command(mine, "echo needle");
 
+	lesh::ui::history_picker index;
 	for (const std::string_view query : {std::string_view{"echo"}, std::string_view{"needle"},
 	                                     std::string_view{"absent"}}) {
-		const auto started = std::chrono::steady_clock::now();
-		const lesh::tl::unique<lesh::ui::history_cursor> matches = mine.open_matches(query);
-		std::string_view first;
-		const bool found = matches->next(first);
-		const auto took = std::chrono::duration_cast<std::chrono::microseconds>(
-			std::chrono::steady_clock::now() - started);
-		std::printf("[ query  ] first Up for `%.*s` over 100k: %lld us (%s)\n",
-		            static_cast<int>(query.size()), query.data(),
-		            static_cast<long long>(took.count()), found ? "found" : "none");
-		EXPECT_EQ(found, query != "absent") << query;
-		EXPECT_LT(took, std::chrono::seconds{2}) << query;
+		long long first_walk = -1;
+		long long best = -1;
+		for (int round = 0; round < 6; ++round) {
+			const auto started = std::chrono::steady_clock::now();
+			index.open_walk(mine, "/tmp", query);
+			std::string_view first;
+			const bool found = index.walk_next(first);
+			const auto took = std::chrono::duration_cast<std::chrono::microseconds>(
+				std::chrono::steady_clock::now() - started);
+			index.close();
+			EXPECT_EQ(found, query != "absent") << query;
+			EXPECT_LT(took, std::chrono::seconds{2}) << query;
+			if (round == 0)
+				first_walk = took.count();
+			else if (best < 0 || took.count() < best)
+				best = took.count();
+		}
+		std::printf("[ query  ] first Up for `%.*s` over 100k: %lld us first walk, %lld us warm\n",
+		            static_cast<int>(query.size()), query.data(), first_walk, best);
 	}
 }

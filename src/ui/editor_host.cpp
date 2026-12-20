@@ -156,16 +156,23 @@ bool editor_host::carry_out(const leshper::want_history& what, leshper::history_
 	// is the same walk, queried the same way.
 	if (what.fresh)
 		_walk_query.assign(what.query);
-	if (what.fresh || !_walk) {
-		_walk = _walk_query.empty() ? _history->open_cursor()
-		                            : _history->open_matches(std::string_view{_walk_query});
+	if (what.fresh || (!_walk && !_walk_index.is_open())) {
 		_walked.clear();
+		_walk.reset();
+		_walk_index.close();
+		// Up with text (#378) walks Ctrl-R's index, ordered for the query and
+		// against the logical `$PWD` read here, once per walk.
+		if (_walk_query.empty())
+			_walk = _history->open_cursor();
+		else
+			_walk_index.open_walk(*_history, logical_pwd(), std::string_view{_walk_query});
 	}
 	// PULL ONLY WHAT THE INDEX NEEDS. An Up asks for one more than it has; a
 	// Down asks for one it already holds and pulls nothing.
 	std::string_view entry;
 	while (_walked.size() < what.index) {
-		if (!_walk || !_walk->next(entry))
+		const bool more = _walk ? _walk->next(entry) : _walk_index.walk_next(entry);
+		if (!more)
 			return false;
 		_walked.push_back(entry);
 	}
@@ -176,9 +183,17 @@ bool editor_host::carry_out(const leshper::want_history& what, leshper::history_
 	return true;
 }
 
+std::string_view editor_host::logical_pwd() const {
+	std::string_view pwd;
+	if (_knowledge == nullptr || !_knowledge->variable("PWD", pwd))
+		return {};
+	return pwd;
+}
+
 void editor_host::end_history_walk() noexcept {
 	_walk.reset();
 	_walked.clear();
+	_walk_index.close();
 	// And a picker's snapshot, for the same reason: a line ended under it.
 	_picker.close();
 }
@@ -195,12 +210,8 @@ bool editor_host::carry_out(const leshper::want_picker& what, leshper::picker_ro
 	// A NEW PICKER TAKES A NEW SNAPSHOT, and only a new one does - the rule Up's
 	// walk follows. A question that finds none held (the line ended under an
 	// open picker) opens one rather than answering nothing.
-	if (what.fresh || !_picker.is_open()) {
-		std::string_view pwd;
-		if (_knowledge == nullptr || !_knowledge->variable("PWD", pwd))
-			pwd = {};
-		_picker.open(*_history, pwd);
-	}
+	if (what.fresh || !_picker.is_open())
+		_picker.open(*_history, logical_pwd());
 	_picker.answer(std::string_view{what.query == nullptr ? "" : what.query, what.query_length},
 	               what.filter, what.first, what.count, answer);
 	answer.computed_against = what.computed_against;

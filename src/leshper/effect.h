@@ -214,8 +214,8 @@ struct want_completion {
 //
 // `query` (#374) is that prefix field, grown: the FRESH question of a walk
 // started with text typed (`lesh_history_query_move`) carries the text, and
-// from then on `index` counts MATCHES for it, in the order the host's
-// `history_source::open_matches` yields them. Only the fresh question carries
+// from then on `index` counts MATCHES for it, in the order the host yields
+// them (`ui::history_picker::open_walk`, #378). Only the fresh question carries
 // it: the host keeps the query beside the cursor it opened, and the editor
 // keeps nothing of it (owner, 2026-12-20). Empty on a fresh question is the
 // plain walk. BORROWED for the call.
