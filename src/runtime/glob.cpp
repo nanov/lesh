@@ -156,8 +156,13 @@ bool expand_pathnames(tl::arena_blocks& blocks, std::string_view pattern,
 			at, slash == std::string_view::npos ? std::string_view::npos : slash - at);
 		const bool is_last = slash == std::string_view::npos;
 		const size_t next_at = is_last ? pattern.size() : run_end(slash);
+		// Always a view INTO the word, empty at its end for the last component:
+		// a default `std::string_view{}` has a null data(), and every path below
+		// copies the separators with memcpy, which glibc declares nonnull even
+		// for a size of zero - UBSan on Linux stopped the gate here (#364).
+		const size_t separators_at = is_last ? pattern.size() : slash;
 		const std::string_view separators =
-			is_last ? std::string_view{} : pattern.substr(slash, next_at - slash);
+			pattern.substr(separators_at, next_at - separators_at);
 		const bool final_step = next_at == pattern.size();
 		path_list& into = final_step ? out : *next;
 		if (!final_step)

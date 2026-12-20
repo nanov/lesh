@@ -322,6 +322,33 @@ TEST(Pattern, AGlobKeepsTheWordsOwnSlashes) {
 	}
 }
 
+// #364: the last component has no separators after it, and the walk copied that
+// empty run from a default string_view, whose data() is null. glibc declares
+// memcpy's pointers nonnull even for a size of zero, so Linux's UBSan stopped the
+// gate; macOS's libc carries no such attribute and never reported it. Both ways
+// the last component is reached - scanned, and literal after a scan - so the
+// sanitized Linux gate runs each copy.
+TEST(Pattern, AGlobsLastComponentEndsWithNoSeparators) {
+	lesh::testing::temp_path scratch;
+	ASSERT_EQ(::mkdir(scratch.file("d").c_str(), 0755), 0);
+	{
+		std::ofstream touch(scratch.file("d/e"));
+		ASSERT_TRUE(touch.good());
+	}
+	lesh::tl::buffer_pool pool{1024 * 32};
+	lesh::tl::arena_blocks blocks{pool};
+	const std::pair<const char*, const char*> cases[] = {
+		{"d/*", "d/e"}, {"[d]/e", "d/e"}, {"*/e", "d/e"},
+	};
+	for (const auto& [pattern, want] : cases) {
+		lesh::tl::arena_array<std::string_view> out{pool, 8};
+		EXPECT_TRUE(expand_pathnames(blocks, scratch.file(pattern), out));
+		ASSERT_EQ(out.size(), 1u) << pattern;
+		EXPECT_EQ(out[0], scratch.file(want)) << pattern;
+		EXPECT_EQ(out[0].data()[out[0].size()], '\0') << pattern;
+	}
+}
+
 TEST(Pattern, ALiteralComponentPastAnUnsearchableDirectoryIsNotConfirmed) {
 	// Root bypasses directory search permission entirely, so this would pass for
 	// the wrong reason - the walk would never even attempt the check this test
