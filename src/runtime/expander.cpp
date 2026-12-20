@@ -2113,7 +2113,8 @@ bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
 			status = expansion_status::expansion_error;
 		return true;
 	}
-	if (pbody.size() > 1 && pbody[0] == '$')
+	// Braced only: zsh refuses `${$x}`.
+	if (pbody.size() > 2 && pbody[0] == '$' && pbody[1] == '{')
 		return expand_nested(pbody, ctx, out, status, no_content);
 	return false;
 }
