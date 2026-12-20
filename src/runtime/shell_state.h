@@ -72,6 +72,10 @@ namespace write_hooks {
 // mailpath. True for either side, with both names given back.
 [[nodiscard]] bool special_tie(std::string_view name, std::string_view& scalar,
                                std::string_view& array) noexcept;
+// zsh's prompt pairs: PS1 and PROMPT, PS2 and PROMPT2, PS3 and PROMPT3, PS4
+// and PROMPT4, RPS1 and RPROMPT, RPS2 and RPROMPT2 - one parameter under two
+// names. True for either name, with the other given back.
+[[nodiscard]] bool prompt_partner(std::string_view name, std::string_view& partner) noexcept;
 // The one test set_variable makes of every name: true for each name of
 // editor_console::variable_named, is_count_variable, is_history_setting,
 // is_editor_setting, is_terminal_setting, special_tie, and OPTIND, PATH and
@@ -1994,6 +1998,9 @@ private:
 	[[nodiscard]] write_outcome write_slow(variable& v, std::string_view name,
 	                                       std::string_view value, const origin* where,
 	                                       bool hooked);
+	// Both names of a prompt pair, written as one (see prompt_partner).
+	[[nodiscard]] write_outcome write_prompt_pair(std::string_view name, std::string_view value,
+	                                              const origin* where, std::string_view partner);
 	[[nodiscard]] write_outcome create_tied(std::string_view name, std::string_view value,
 	                                        const origin* where, bool exported);
 	// After any Array write: the scalar follows when `v` is tied.

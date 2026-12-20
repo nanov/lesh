@@ -113,13 +113,15 @@ void shell_prompt_source::right(tl::small_string& into) const {
 }
 
 bool shell_prompt_source::chosen() const {
-	std::string_view value;
-	if (_state->lookup(std::string_view{"PROMPT"}, value)
-	    || _state->lookup(std::string_view{"PROMPT2"}, value))
-		return true;
-	if (_state->lookup(std::string_view{"PS1"}, value) && value != kPosixPrompt)
-		return true;
-	return _state->lookup(std::string_view{"PS2"}, value) && value != kPosixContinuation;
+	// PROMPT is PS1 by another name where zsh ties them (prompt_partner), so a
+	// set PROMPT is a choice only when it is not the seeded `$ `: what the
+	// prompt reads - PROMPT, else PS1 - is what is compared, through either.
+	const auto differs = [this](std::string_view zsh, std::string_view posix,
+	                            std::string_view seeded) {
+		std::string_view value;
+		return (_state->lookup(zsh, value) || _state->lookup(posix, value)) && value != seeded;
+	};
+	return differs("PROMPT", "PS1", kPosixPrompt) || differs("PROMPT2", "PS2", kPosixContinuation);
 }
 
 void history_store_source::for_each_newest_first(

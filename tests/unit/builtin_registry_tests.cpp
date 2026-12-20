@@ -867,8 +867,9 @@ namespace {
 // by hand answer.
 bool hooked_by_a_list(std::string_view name) {
 	editor_console::variable which{};
-	std::string_view scalar, array;
+	std::string_view scalar, array, partner;
 	return editor_console::variable_named(name, which) ||
+	       write_hooks::prompt_partner(name, partner) ||
 	       write_hooks::is_count_variable(name) || write_hooks::is_history_setting(name) ||
 	       write_hooks::is_editor_setting(name) || write_hooks::is_terminal_setting(name) ||
 	       write_hooks::special_tie(name, scalar, array) || name == "OPTIND" ||
@@ -881,10 +882,12 @@ TEST(WriteHooks, ThePrecheckAcceptsExactlyTheNamesTheHookListsHold) {
 	                                      "PATH",     "FUNCNEST", "path",         "FPATH",
 	                                      "fpath",    "CDPATH",   "cdpath",       "MANPATH",
 	                                      "manpath",  "MAILPATH", "mailpath",     "MODULE_PATH",
-	                                      "module_path", "WORDCHARS", "TERM", "COLORTERM", "NO_COLOR"};
+	                                      "module_path", "WORDCHARS", "TERM", "COLORTERM", "NO_COLOR",
+	                                      "PS1", "PS2", "PS3", "PS4", "PROMPT", "PROMPT2",
+	                                      "PROMPT3", "PROMPT4", "RPS1", "RPS2", "RPROMPT", "RPROMPT2"};
 	std::vector<std::string> candidates = hooked;
 	for (const std::string_view other :
-	     {"IFS", "HOME", "PWD", "OLDPWD", "PS1", "PS2", "PS4", "LINENO", "RANDOM", "SECONDS",
+	     {"IFS", "HOME", "PWD", "OLDPWD", "PS0", "PS5", "LINENO", "RANDOM", "SECONDS",
 	      "HISTFILE", "CDPATH", "ENV", "MAIL", "OPTARG", "REPLY", "TERM", "LANG", "LC_ALL",
 	      "SHLVL", "_", "x", "i", "Path", "buffer", "Cursor", ""})
 		candidates.emplace_back(other);
