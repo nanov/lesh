@@ -573,8 +573,8 @@ void expander::append(std::string_view bytes) noexcept {
 	// whole of `s` every time.
 	if (!bytes.empty()) {
 		if (_field_escaped)
-			std::memcpy(_pattern->extend(bytes.size()), bytes.data(), bytes.size());
-		std::memcpy(_current->extend(bytes.size()), bytes.data(), bytes.size());
+			copy_bytes(_pattern->extend(bytes.size()), bytes.data(), bytes.size());
+		copy_bytes(_current->extend(bytes.size()), bytes.data(), bytes.size());
 	}
 	// Content, so any separator run is over even when `bytes` is empty: `''` after
 	// a separator starts a field, which is what makes `bracket ''$b''` two fields
@@ -862,7 +862,7 @@ bool expander::finish_field(tl::arena_array<std::string_view>& out, bool even_if
 	// rather than copy it again (#326).
 	char* block = _blocks.take(n + 1, 1);
 	if (n > 0)
-		std::memcpy(block, _current->data(), n);
+		copy_bytes(block, _current->data(), n);
 	block[n] = '\0';
 	out.push(std::string_view(block, n));
 	_current->truncate(0);
@@ -882,7 +882,7 @@ bool expander::finish_field(tl::arena_array<std::string_view>& out, bool even_if
 		} else {
 			const size_t m = _pattern->size();
 			char* escaped = _blocks.take(m);
-			std::memcpy(escaped, _pattern->data(), m);
+			copy_bytes(escaped, _pattern->data(), m);
 			_pattern_fields->push(std::string_view(escaped, m));
 			_pattern->truncate(0);
 		}
@@ -937,7 +937,7 @@ bool expander::lookup_parameter(std::string_view name, std::string_view& out,
 		}
 		char* block = _blocks.take(joined.size() == 0 ? 1 : joined.size(), 1);
 		if (joined.size() > 0)
-			std::memcpy(block, joined.data(), joined.size());
+			copy_bytes(block, joined.data(), joined.size());
 		out = std::string_view(block, joined.size());
 		return true;
 	}
@@ -1577,7 +1577,7 @@ array_view expander::pack_views(const std::string_view* views, size_t count) noe
 	size_t at = 0;
 	for (size_t i = 0; i < count; ++i) {
 		if (!views[i].empty())
-			std::memcpy(bytes + at, views[i].data(), views[i].size());
+			copy_bytes(bytes + at, views[i].data(), views[i].size());
 		at += views[i].size();
 		ends[i] = static_cast<uint32_t>(at);
 	}
@@ -1868,7 +1868,7 @@ bool expander::filter_elements(const selection& sel, std::string_view argument,
 		if (i > 0 && joiners != 0)
 			bytes[at++] = sep[0];
 		const std::string_view e = sel.elements[sel.first + i];
-		std::memcpy(bytes + at, e.data(), e.size());
+		copy_bytes(bytes + at, e.data(), e.size());
 		at += e.size();
 		ends[i] = static_cast<uint32_t>(at);
 	}
@@ -1890,7 +1890,8 @@ bool expander::filter_elements(const selection& sel, std::string_view argument,
 		begin = end;
 		if (pattern_match(pat, e))
 			continue;
-		std::memmove(bytes + write, e.data(), e.size());
+		if (!e.empty())
+			std::memmove(bytes + write, e.data(), e.size());
 		write += e.size();
 		ends[kept++] = static_cast<uint32_t>(write);
 	}
@@ -2576,7 +2577,7 @@ bool expander::indirect_target(std::string_view name, std::string_view& target) 
 	}
 	// Pinned: expanding the rebuilt text may write the variable that holds it.
 	char* const copy = _blocks.take(value.size(), 1);
-	std::memcpy(copy, value.data(), value.size());
+	copy_bytes(copy, value.data(), value.size());
 	target = {copy, value.size()};
 	return true;
 }
@@ -2589,11 +2590,11 @@ expansion_status expander::expand_rebuilt(std::string_view prefix, std::string_v
 	block[0] = '$';
 	block[1] = '{';
 	size_t w = 2;
-	std::memcpy(block + w, prefix.data(), prefix.size());
+	copy_bytes(block + w, prefix.data(), prefix.size());
 	w += prefix.size();
-	std::memcpy(block + w, target.data(), target.size());
+	copy_bytes(block + w, target.data(), target.size());
 	w += target.size();
-	std::memcpy(block + w, rest.data(), rest.size());
+	copy_bytes(block + w, rest.data(), rest.size());
 	block[n - 1] = '}';
 	return expand_text(std::string_view{block, n}, ctx, out);
 }
@@ -2737,7 +2738,7 @@ bool is_printable(unsigned char c) noexcept {
 std::string_view expander::pin(std::string_view bytes) noexcept {
 	char* const block = _blocks.take(bytes.empty() ? 1 : bytes.size(), 1);
 	if (!bytes.empty())
-		std::memcpy(block, bytes.data(), bytes.size());
+		copy_bytes(block, bytes.data(), bytes.size());
 	return {block, bytes.size()};
 }
 
@@ -2751,10 +2752,10 @@ std::string_view expander::join_words(const word_list& words, std::string_view s
 	size_t at = 0;
 	for (size_t i = 0; i < words.size(); ++i) {
 		if (i > 0) {
-			std::memcpy(block + at, sep.data(), sep.size());
+			copy_bytes(block + at, sep.data(), sep.size());
 			at += sep.size();
 		}
-		std::memcpy(block + at, words[i].data(), words[i].size());
+		copy_bytes(block + at, words[i].data(), words[i].size());
 		at += words[i].size();
 	}
 	return {block, at};
@@ -3156,8 +3157,8 @@ std::string_view expander::match_operator(std::string_view word, std::string_vie
 		if (!first_piece)
 			built.push(' ');
 		first_piece = false;
-		std::memcpy(built.extend(a.size()), a.data(), a.size());
-		std::memcpy(built.extend(b.size()), b.data(), b.size());
+		copy_bytes(built.extend(a.size()), a.data(), a.size());
+		copy_bytes(built.extend(b.size()), b.data(), b.size());
 	};
 	const auto add_number = [&](size_t n) {
 		char digits[24];
@@ -3188,7 +3189,7 @@ std::string_view expander::replace_flagged(std::string_view word, std::string_vi
                                            const flag_spec& f) noexcept {
 	tl::arena_array<char> built{_pool, 64};
 	const auto put = [&](std::string_view piece) {
-		std::memcpy(built.extend(piece.size()), piece.data(), piece.size());
+		copy_bytes(built.extend(piece.size()), piece.data(), piece.size());
 	};
 	// The end of the match at `s` - shortest or longest - or no_match.
 	const auto match_at = [&](size_t s) {
@@ -3529,7 +3530,7 @@ void dollar_escape(unsigned char c, bool control, tl::arena_array<char>& out) {
 		n = std::snprintf(buf, sizeof(buf), "\\C-%c", c == 0x7f ? '?' : static_cast<char>(c + '@'));
 	else
 		n = std::snprintf(buf, sizeof(buf), "\\%03o", c);
-	std::memcpy(out.extend(static_cast<size_t>(n)), buf, static_cast<size_t>(n));
+	copy_bytes(out.extend(static_cast<size_t>(n)), buf, static_cast<size_t>(n));
 }
 
 // zsh's `(q)`: a backslash before every byte the shell reads specially, and
@@ -3623,10 +3624,10 @@ void quote_minimal(std::string_view w, bool extended, tl::arena_array<char>& out
 			special = special || is_shell_special(c) || !is_printable(static_cast<unsigned char>(c));
 		if (special) {
 			out.push('\'');
-			std::memcpy(out.extend(run.size()), run.data(), run.size());
+			copy_bytes(out.extend(run.size()), run.data(), run.size());
 			out.push('\'');
 		} else {
-			std::memcpy(out.extend(run.size()), run.data(), run.size());
+			copy_bytes(out.extend(run.size()), run.data(), run.size());
 		}
 		if (quote == std::string_view::npos)
 			break;
@@ -3653,7 +3654,7 @@ bool remove_quotes(std::string_view w, tl::arena_array<char>& out, char& unmatch
 				return false;
 			}
 			const std::string_view in = w.substr(i + 1, close - i - 1);
-			std::memcpy(out.extend(in.size()), in.data(), in.size());
+			copy_bytes(out.extend(in.size()), in.data(), in.size());
 			i = close;
 			continue;
 		}
@@ -3706,7 +3707,7 @@ void make_visible(std::string_view w, tl::arena_array<char>& out) {
 		if (c >= 0x80) {
 			const size_t n = grapheme::character_length(w, i);
 			if (n > 1) {
-				std::memcpy(out.extend(n), w.data() + i, n);
+				copy_bytes(out.extend(n), w.data() + i, n);
 				i += n;
 				continue;
 			}
@@ -3815,7 +3816,7 @@ void process_escapes(std::string_view w, std::string_view options, tl::arena_arr
 					utf8[n++] = static_cast<char>(0x80 | ((value >> 6) & 0x3f));
 					utf8[n++] = static_cast<char>(0x80 | (value & 0x3f));
 				}
-				std::memcpy(out.extend(n), utf8, n);
+				copy_bytes(out.extend(n), utf8, n);
 				break;
 			}
 			default:
@@ -4232,7 +4233,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 			_blocks.take((words.size() == 0 ? 1 : words.size()) * sizeof(uint32_t), alignof(uint32_t)));
 		size_t w_at = 0;
 		for (size_t i = 0; i < words.size(); ++i) {
-			std::memcpy(bytes + w_at, words[i].data(), words[i].size());
+			copy_bytes(bytes + w_at, words[i].data(), words[i].size());
 			w_at += words[i].size();
 			ends[i] = static_cast<uint32_t>(w_at);
 		}
@@ -4321,7 +4322,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 		} else {
 			char* const block = _blocks.take(after.size() + 1, 1);
 			block[0] = 'x';
-			std::memcpy(block + 1, after.data(), after.size());
+			copy_bytes(block + 1, after.data(), after.size());
 			p = parse_parameter(std::string_view{block, after.size() + 1});
 			if (!p.subscripts.empty())
 				p.op = param_op::invalid;
@@ -4334,7 +4335,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 			char* const block = _blocks.take(rest.size() + 3, 1);
 			block[0] = '$';
 			block[1] = '{';
-			std::memcpy(block + 2, rest.data(), rest.size());
+			copy_bytes(block + 2, rest.data(), rest.size());
 			block[rest.size() + 2] = '}';
 			words.truncate(0);
 			const expansion_status s =
@@ -4774,7 +4775,7 @@ operated:
 				b.push('~');
 				w.remove_prefix(home.size());
 			}
-			std::memcpy(b.extend(w.size()), w.data(), w.size());
+			copy_bytes(b.extend(w.size()), w.data(), w.size());
 		});
 	}
 	// 16: visible.
@@ -4888,27 +4889,27 @@ operated:
 						b.push(fill.empty() ? ' ' : fill[fill.size() - 1 - from_word % fill.size()]);
 					}
 					const std::string_view shown = first.substr(first.size() - first_n);
-					std::memcpy(b.extend(shown.size()), shown.data(), shown.size());
+					copy_bytes(b.extend(shown.size()), shown.data(), shown.size());
 				}
-				std::memcpy(b.extend(left_part.size()), left_part.data(), left_part.size());
+				copy_bytes(b.extend(left_part.size()), left_part.data(), left_part.size());
 			} else {
-				std::memcpy(b.extend(left_part.size()), left_part.data(), left_part.size());
+				copy_bytes(b.extend(left_part.size()), left_part.data(), left_part.size());
 			}
 			if (f.right.on) {
 				if (right_chars >= right_width) {
 					right_part = right_part.substr(0, grapheme::advance_characters(right_part, 0, right_width));
-					std::memcpy(b.extend(right_part.size()), right_part.data(), right_part.size());
+					copy_bytes(b.extend(right_part.size()), right_part.data(), right_part.size());
 				} else {
-					std::memcpy(b.extend(right_part.size()), right_part.data(), right_part.size());
+					copy_bytes(b.extend(right_part.size()), right_part.data(), right_part.size());
 					const size_t pad = right_width - right_chars;
 					const std::string_view first = f.right.has_first ? f.right.first : std::string_view{};
 					const size_t first_n = first.size() < pad ? first.size() : pad;
-					std::memcpy(b.extend(first_n), first.data(), first_n);
+					copy_bytes(b.extend(first_n), first.data(), first_n);
 					for (size_t k = 0; k < pad - first_n; ++k)
 						b.push(fill_char(f.right.fill, k));
 				}
 			} else {
-				std::memcpy(b.extend(right_part.size()), right_part.data(), right_part.size());
+				copy_bytes(b.extend(right_part.size()), right_part.data(), right_part.size());
 			}
 		});
 	}
@@ -5013,7 +5014,7 @@ expansion_status expander::expand_switched(std::string_view spec, bool braced,
 	size_t w = 1;
 	if (braced)
 		block[w++] = '{';
-	std::memcpy(block + w, rest.data(), rest.size());
+	copy_bytes(block + w, rest.data(), rest.size());
 	if (braced)
 		block[n - 1] = '}';
 	const std::string_view inner{block, n};
@@ -5134,7 +5135,7 @@ std::string_view expander::int_to_scratch(int value) noexcept {
 	const int n = std::snprintf(digits, sizeof(digits), "%d", value);
 	const size_t len = n > 0 ? static_cast<size_t>(n) : 0;
 	char* block = _blocks.take(len == 0 ? 1 : len, 1);
-	std::memcpy(block, digits, len);
+	copy_bytes(block, digits, len);
 	return {block, len};
 }
 
@@ -5150,7 +5151,7 @@ std::string_view expander::pin_value(std::string_view value,
 	if (value.empty() || is_plain_text(word))
 		return value;
 	char* block = _blocks.take(value.size(), 1);
-	std::memcpy(block, value.data(), value.size());
+	copy_bytes(block, value.data(), value.size());
 	return {block, value.size()};
 }
 
@@ -5929,7 +5930,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						// drop the byte and keep the rest (#273 B-17), before the newline
 						// strip, so `a\n\0` loses its newline too. Compacted in place: the
 						// capture is this frame's own.
-						if (std::memchr(result.data(), '\0', result.size()) != nullptr) {
+						if (!result.empty() && std::memchr(result.data(), '\0', result.size()) != nullptr) {
 							char* const bytes = captured.data();
 							size_t kept = 0;
 							for (size_t at = 0; at < result.size(); ++at)
@@ -6117,7 +6118,7 @@ std::string_view expander::expand_to_value(std::string_view text,
 	const size_t n = accumulator.size();
 	char* block = _blocks.take(n == 0 ? 1 : n, 1);
 	if (n > 0)
-		std::memcpy(block, accumulator.data(), n);
+		copy_bytes(block, accumulator.data(), n);
 
 	_current = outer_current;
 	_field_started = outer_started;
@@ -6237,7 +6238,7 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 std::string_view expander::own_field(std::string_view bytes) noexcept {
 	char* block = _blocks.take(bytes.size() + 1, 1);
 	if (!bytes.empty())
-		std::memcpy(block, bytes.data(), bytes.size());
+		copy_bytes(block, bytes.data(), bytes.size());
 	block[bytes.size()] = '\0';
 	return {block, bytes.size()};
 }
@@ -6473,9 +6474,9 @@ expansion_status expander::brace_word(std::string_view prefix, std::string_view 
 		return expansion_status::ok;
 	}
 	char* block = _blocks.take(n, 1);
-	std::memcpy(block, prefix.data(), prefix.size());
-	std::memcpy(block + prefix.size(), middle.data(), middle.size());
-	std::memcpy(block + prefix.size() + middle.size(), suffix.data(), suffix.size());
+	copy_bytes(block, prefix.data(), prefix.size());
+	copy_bytes(block + prefix.size(), middle.data(), middle.size());
+	copy_bytes(block + prefix.size() + middle.size(), suffix.data(), suffix.size());
 	return expand_braces(std::string_view{block, n}, ctx, out, depth + 1);
 }
 

@@ -339,7 +339,7 @@ std::string_view expander::modify_word(const modifier_step& step, std::string_vi
 	tl::arena_array<char> built{_pool, value.size() + 16};
 	const auto put = [&built](std::string_view bytes) {
 		if (!bytes.empty())
-			std::memcpy(built.extend(bytes.size()), bytes.data(), bytes.size());
+			copy_bytes(built.extend(bytes.size()), bytes.data(), bytes.size());
 	};
 	if (step.has_separator && !step.separator.empty()) {
 		size_t at = 0;
@@ -425,11 +425,11 @@ std::string_view expander::modify_one(const modifier_step& step, std::string_vie
 				// made absolute before the links are resolved.
 				tl::arena_array<char> whole{_pool, pwd.size() + value.size() + 2};
 				if (!value.starts_with('/')) {
-					std::memcpy(whole.extend(pwd.size()), pwd.data(), pwd.size());
+					copy_bytes(whole.extend(pwd.size()), pwd.data(), pwd.size());
 					whole.push('/');
 				}
 				if (!value.empty())
-					std::memcpy(whole.extend(value.size()), value.data(), value.size());
+					copy_bytes(whole.extend(value.size()), value.data(), value.size());
 				modifier::resolve_links({whole.data(), whole.size()}, built);
 				break;
 			}
@@ -480,8 +480,8 @@ std::string_view expander::modify_one(const modifier_step& step, std::string_vie
 	char* const block = _blocks.take(n, 1);
 	block[0] = '$';
 	block[1] = '{';
-	std::memcpy(block + 2, name.data(), name.size());
-	std::memcpy(block + 2 + name.size(), tail.data(), tail.size());
+	copy_bytes(block + 2, name.data(), name.size());
+	copy_bytes(block + 2 + name.size(), tail.data(), tail.size());
 	block[n - 1] = '}';
 	const expansion_status s = expand_text({block, n}, ctx, out);
 	if (s != expansion_status::ok)

@@ -13,10 +13,20 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <string_view>
 
 namespace lesh::runtime {
+
+// The expander's memcpy. An empty run copies nothing and passes no pointer:
+// an empty view's data() may be null - a default string_view, or an empty
+// arena_array's extend(0) - and glibc declares memcpy's pointers nonnull even
+// for a size of zero, so Linux's UBSan stops on it where macOS's libc does not.
+[[gnu::always_inline]] inline void copy_bytes(void* to, const void* from, size_t n) noexcept {
+	if (n != 0)
+		std::memcpy(to, from, n);
+}
 
 // Which occurrences ${x/pat/rep} replaces (#240).
 enum class replace_kind : uint8_t {
