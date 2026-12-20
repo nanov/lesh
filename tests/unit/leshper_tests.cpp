@@ -1225,6 +1225,88 @@ TEST(LeshperDecodeKitty, TheQueryAnswersAreNotedAndNeverTyped) {
 	EXPECT_EQ(split.decoder.take_reports(), terminal_report::keyboard_flags);
 }
 
+// ---------------------------------------------------------------------------
+// Back to legacy bytes (#264): the keys an accept left, for the command.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Decodes `bytes` and spells every key back as a legacy terminal would; a key
+// with no legacy form is a `?` in the answer, so a test sees the drop.
+std::string legacy_of(std::string_view bytes) {
+	driver d;
+	d.feed(bytes);
+	lesh::tl::small_string out;
+	for (const event& one : d.events) {
+		const auto* key = std::get_if<key_event>(&one);
+		if (key == nullptr || !append_legacy_bytes(*key, out))
+			out.push_back('?');
+	}
+	return std::string{std::string_view{out}};
+}
+
+std::string legacy_of(const key_event& key) {
+	lesh::tl::small_string out;
+	if (!append_legacy_bytes(key, out))
+		return "?";
+	return std::string{std::string_view{out}};
+}
+
+} // namespace
+
+TEST(LeshperLegacyBytes, KittyTextAndControlsGoBackAsTheBytesTheyStandFor) {
+	// Ctrl-A, Ctrl-W, Escape, Enter, Tab and Backspace in their CSI-u forms,
+	// and text, which the protocol already sends as text.
+	EXPECT_EQ(legacy_of("\x1B[97;5u\x1B[119;5u\x1B[27u\x1B[13u\x1B[9u\x1B[127u"),
+	          "\x01\x17\x1B\r\t\x7F");
+	EXPECT_EQ(legacy_of("h\xC3\xA9llo \xF0\x9F\x98\x80\r"), "h\xC3\xA9llo \xF0\x9F\x98\x80\r");
+}
+
+TEST(LeshperLegacyBytes, ChordsTheProtocolKeptApartFoldToTheirLegacyByte) {
+	// Ctrl-I, Ctrl-M, Ctrl-[, Ctrl-Shift-G, Shift-Enter, Ctrl-Backspace: what a
+	// legacy terminal could not tell apart goes back as the byte it would send.
+	EXPECT_EQ(legacy_of("\x1B[105;5u\x1B[109;5u\x1B[91;5u\x1B[103;6u\x1B[13;2u\x1B[127;5u"),
+	          "\t\r\x1B\x07\r\x7F");
+	// Ctrl-1 and Ctrl-; have no control spelling: a legacy terminal sends the
+	// key itself.
+	EXPECT_EQ(legacy_of("\x1B[49;5u\x1B[59;5u"), "1;");
+}
+
+TEST(LeshperLegacyBytes, AltIsTheEscapePrefix) {
+	// Alt-a, Ctrl-Alt-a, and Alt-Shift-. with flag 4's shifted key.
+	EXPECT_EQ(legacy_of("\x1B[97;3u\x1B[97;7u\x1B[46:62;4u"), "\x1B" "a\x1B\x01\x1B>");
+}
+
+TEST(LeshperLegacyBytes, NamedKeysUseXtermsNormalCursorSpellings) {
+	EXPECT_EQ(legacy_of(key_event::of(named_key::up)), "\x1B[A");
+	EXPECT_EQ(legacy_of(key_event::of(named_key::right, {.ctrl = true})), "\x1B[1;5C");
+	EXPECT_EQ(legacy_of(key_event::of(named_key::home, {.shift = true, .alt = true})),
+	          "\x1B[1;4H");
+	EXPECT_EQ(legacy_of(key_event::of(named_key::f1)), "\x1BOP");
+	EXPECT_EQ(legacy_of(key_event::of(named_key::f4, {.shift = true})), "\x1B[1;2S");
+	EXPECT_EQ(legacy_of(key_event::of(named_key::delete_forward)), "\x1B[3~");
+	EXPECT_EQ(legacy_of(key_event::of(named_key::delete_forward, {.ctrl = true})), "\x1B[3;5~");
+	EXPECT_EQ(legacy_of(key_event::of(named_key::f12)), "\x1B[24~");
+	EXPECT_EQ(legacy_of(key_event::of(named_key::backspace)), "\x08");
+	EXPECT_EQ(legacy_of(key_event::of(char32_t{0x09}, {.shift = true})), "\x1B[Z");
+	// An application-mode arrow goes back in the mode a command starts in.
+	EXPECT_EQ(legacy_of("\x1BOA"), "\x1B[A");
+}
+
+TEST(LeshperLegacyBytes, WhatALegacyTerminalSentGoesBackUnchanged) {
+	// The identity, for every spelling the floor reads in its CSI form.
+	constexpr std::string_view sent =
+	    "ls -la\r\x01\x05\x17\x7F\x1B[A\x1B[1;5C\x1B[3~\x1B[5;2~\x1BOP\x1B[15~\x1B" "b\t";
+	EXPECT_EQ(legacy_of(sent), std::string{sent});
+}
+
+TEST(LeshperLegacyBytes, ANonScalarHasNoLegacyFormAndAppendsNothing) {
+	lesh::tl::small_string out{"x"};
+	EXPECT_FALSE(append_legacy_bytes(key_event::of(char32_t{0xD800}), out));
+	EXPECT_FALSE(append_legacy_bytes(key_event::of(char32_t{0x110000}), out));
+	EXPECT_EQ(std::string_view{out}, "x");
+}
+
 TEST(LeshperKeymap, ALegacySpellingDropsWhatLegacyBytesCouldNotCarry) {
 	EXPECT_EQ(legacy_spelling(key_event::of(0x07, {.shift = true})), key_event::of(0x07));
 	EXPECT_EQ(legacy_spelling(key_event::of(0x09, {.ctrl = true})), key_event::of(0x09));

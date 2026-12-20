@@ -638,6 +638,12 @@ event_loop::event_loop(loop_fds fds, loop_options options)
 	_accepted.reserve(256);
 
 	install_fork_child_detection();
+
+	// ASKED ONCE (#264), and of the kernel only where it has an opinion: macOS
+	// answers without a syscall. A loop that does not own a terminal pushes
+	// nothing back and reads as it always has, unless a test asks.
+	_per_byte_reads = _options.per_byte_reads
+	                  || (_options.manage_terminal && !input_push_back_permitted());
 }
 
 event_loop::~event_loop() {
@@ -1236,6 +1242,19 @@ void event_loop::drain_tty(leshper::input_instant now, turn_result& result) {
 	++result.topics_drained;
 	_read_buffer.clear();
 
+	// THE OTHER WAY TO READ (#264), where the kernel will not take keys back.
+	// A branch on one bool; the bulk path below is untouched by it.
+	if (_per_byte_reads) {
+		const std::size_t from = _events.size();
+		const bool hangup = read_tty_by_byte(now);
+		after_tty_feed(from);
+		if (hangup) {
+			_events.push_back(leshper::signal_event{SIGHUP});
+			_exiting = true;
+		}
+		return;
+	}
+
 	bool hangup = false;
 	for (;;) {
 		char chunk[4096];
@@ -1279,16 +1298,74 @@ void event_loop::drain_tty(leshper::input_instant now, turn_result& result) {
 	if (!_read_buffer.empty()) {
 		const std::size_t from = _events.size();
 		_decoder.feed(_read_buffer, now, _events);
-		// Zero on every keystroke but the query's answers: one load.
-		if (const unsigned reports = _decoder.take_reports(); reports != 0)
-			note_terminal_reports(reports);
-		if (_terminal.keyboard_pushed())
-			interrupt_from_keys(_events, from);
+		after_tty_feed(from);
 	}
 
 	if (hangup) {
 		_events.push_back(leshper::signal_event{SIGHUP});
 		_exiting = true;
+	}
+}
+
+void event_loop::after_tty_feed(std::size_t from) {
+	// Zero on every keystroke but the query's answers: one load.
+	if (const unsigned reports = _decoder.take_reports(); reports != 0)
+		note_terminal_reports(reports);
+	if (_terminal.keyboard_pushed())
+		interrupt_from_keys(_events, from);
+}
+
+bool event_loop::read_tty_by_byte(leshper::input_instant now) {
+	// WHAT BASH'S READLINE AND ZLE DO (#264): a byte per read while editing, so
+	// the bytes after the Enter that starts a command are still in the kernel
+	// when the command reads the terminal. Fed to the decoder as they come,
+	// because whether the next read may take a chunk depends on whether this
+	// one opened a paste.
+	//
+	// A PASTE IS READ IN CHUNKS, as on the bulk path: its payload is text for
+	// the buffer, and a paste of a kilobyte is not a thousand syscalls. The
+	// chunk that holds the closing marker may hold keys after it, and those are
+	// read with it - a terminal writes a paste whole, so a key typed after one
+	// is a later write in practice.
+	//
+	// WHAT THIS CANNOT DO, AND THE PUSH-BACK CAN: under the kitty protocol the
+	// bytes left in the kernel were sent while the flags were pushed, so the
+	// command reads them in the protocol's encoding (Ctrl-A as `CSI 97;5u`).
+	// Re-encoding needs the bytes in hand, and leaving them unread is the point.
+	// Text and Enter are the same bytes either way. Nor does it cover the keys
+	// `settle_keyboard_query` reads at the first accept of a session, while the
+	// answer to the query may still be on its way: those wait for the prompt.
+	std::size_t total = 0;
+	for (;;) {
+		const bool chunked = _decoder.pasting();
+		char chunk[4096];
+		const ssize_t n = ::read(_fds.input, chunk, chunked ? sizeof(chunk) : 1);
+		if (n > 0) {
+			total += static_cast<std::size_t>(n);
+			_decoder.feed(std::string_view{chunk, static_cast<std::size_t>(n)}, now, _events);
+			// THE STOP. A CR or LF may be the accept, and whatever follows it
+			// is the command's if it is. If it was not - a continuation line, a
+			// menu's Enter - the next turn's poll finds the rest at once.
+			if (!chunked && (chunk[0] == '\r' || chunk[0] == '\n'))
+				return false;
+			if (total >= _options.readahead_limit)
+				return false;
+			struct pollfd again{};
+			again.fd = _fds.input;
+			again.events = POLLIN;
+			if (ready_now(&again, 1, 0) == 1 && (again.revents & kReadable) != 0)
+				continue;
+			return false;
+		}
+		if (n == 0)
+			return true;   // a hangup, as on the bulk path
+		if (errno == EINTR)
+			continue;
+		if (errno == EAGAIN || errno == EWOULDBLOCK)
+			return false;
+		LESH_LOG(log::level::error, log::category::loop, "tty read failed: %s",
+		         std::strerror(errno));
+		return true;
 	}
 }
 
@@ -2359,8 +2436,13 @@ void event_loop::quiesce() {
 		_sched.park_group(group_index(fiber_group::idle));
 		if (_options.manage_terminal) {
 			settle_keyboard_query();
+			if (_keys_owed)
+				gather_keys_for_command(clock::now());
 			_terminal.leave_raw();
+			if (!_for_command.empty())
+				push_keys_to_command();
 		}
+		_keys_owed = false;
 		_decoder.reset();
 	}
 	// IDEMPOTENT: a second call finds the bit up and does nothing. Nothing nests -
@@ -2451,6 +2533,10 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 		write_all(_fds.output, "\r\n");
 	_have_previous = false;
 
+	// THE KEYS TYPED AFTER THIS ENTER ARE THE COMMAND'S (#264), as they are in
+	// bash, zsh and fish - `quiesce` hands them back to the terminal.
+	take_keys_for_command();
+
 	// PARK, THEN RESTORE, THEN CALL. In that order, and the order is the whole of
 	// quiesce: the fork happens inside `execute`, on this thread, so the emitters
 	// have to be parked and the terminal handed back BEFORE the call is made.
@@ -2515,6 +2601,134 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 	_needs_render = true;
 	render();
 	return status;
+}
+
+namespace {
+
+[[nodiscard]] bool is_typed(const leshper::event& one) noexcept {
+	return std::holds_alternative<leshper::key_event>(one)
+	       || std::holds_alternative<leshper::paste_event>(one);
+}
+
+// Moves the typed events of `from[begin..]` onto `into`, keeping the rest in
+// order. Compacted in place, so nothing before `begin` moves.
+void take_typed(tl::vector<leshper::event>& from, std::size_t begin,
+                tl::vector<leshper::event>& into) {
+	if (begin >= from.size())
+		return;
+	auto keep = from.begin() + static_cast<std::ptrdiff_t>(begin);
+	for (auto at = keep; at != from.end(); ++at) {
+		if (is_typed(*at))
+			into.push_back(std::move(*at));
+		else
+			*keep++ = std::move(*at);
+	}
+	from.erase(keep, from.end());
+}
+
+} // namespace
+
+void event_loop::take_keys_for_command() {
+	// ONLY WHERE THERE IS A KERNEL QUEUE TO PUT THEM ON, only from the outer walk
+	// (a pick's own walk keeps its keys, #251), and only for a line that runs
+	// something: a blank line's Enter starts no command, and its type-ahead is
+	// the next prompt's exactly as before.
+	if (!_options.manage_terminal || _per_byte_reads || _walk_depth != 1 || _picking)
+		return;
+	if (std::all_of(_accepted.begin(), _accepted.end(),
+	                [](char c) { return c == ' ' || c == '\t' || c == '\n'; }))
+		return;
+	_keys_owed = true;
+	// THE TAIL OF THE WALK, keys and pastes only: a signal, a resize, a worker's
+	// answer stay where they are and are walked after the command, as before.
+	// The event being handled, at `_walk_at`, does not move.
+	take_typed(_carried_events, _walk_at + 1, _for_command);
+}
+
+void event_loop::gather_keys_for_command(leshper::input_instant now) {
+	// What the keyboard settle read while the answer was outstanding was typed
+	// after the Enter too.
+	take_typed(_typeahead, 0, _for_command);
+	// NOTHING LEFT OVER IS THE COMMON ACCEPT, and it costs nothing more: no
+	// syscall below runs unless a key is already waiting to go back.
+	if (_for_command.empty())
+		return;
+	// No kernel queue to put them on: they are the next prompt's, as before.
+	if (!_terminal.is_terminal()) {
+		_typeahead.insert(_typeahead.begin(), std::make_move_iterator(_for_command.begin()),
+		                  std::make_move_iterator(_for_command.end()));
+		_for_command.clear();
+		return;
+	}
+	// THE KERNEL'S QUEUE, DRAINED FIRST. TIOCSTI appends, so a byte that is
+	// already queued - the end of a paste past the read-ahead cap, a key typed
+	// since the turn's read - would be read by the command BEFORE the keys that
+	// were typed ahead of it. Taking it here, while the terminal is still raw
+	// and still speaks the protocol it was read in, keeps the order.
+	std::size_t total = 0;
+	while (total < _options.readahead_limit) {
+		struct pollfd more{};
+		more.fd = _fds.input;
+		more.events = POLLIN;
+		if (ready_now(&more, 1, 0) != 1 || (more.revents & kReadable) == 0)
+			break;
+		char chunk[4096];
+		const ssize_t n = ::read(_fds.input, chunk, sizeof(chunk));
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		total += static_cast<std::size_t>(n);
+		const std::size_t from = _for_command.size();
+		_decoder.feed(std::string_view{chunk, static_cast<std::size_t>(n)}, now, _for_command);
+		if (const unsigned reports = _decoder.take_reports(); reports != 0)
+			note_terminal_reports(reports);
+		if (_terminal.keyboard_pushed())
+			interrupt_from_keys(_for_command, from);
+	}
+}
+
+void event_loop::push_keys_to_command() {
+	// ONE EVENT AT A TIME, in the order typed, each as a legacy terminal would
+	// have sent it (`append_legacy_bytes`): the command reads a cooked terminal
+	// with the protocol popped, and a key it was never going to see from a
+	// legacy terminal - Ctrl-; under the protocol - is dropped. A completed
+	// bracketed paste goes back as its text, unbracketed: paste mode is off for
+	// the command, and that is what it would have read had the paste arrived a
+	// moment later. A paste still open at the accept is dropped with the
+	// decoder's other held bytes, as it always was.
+	//
+	// THE QUEUE IS THE KERNEL'S, and so is its size: macOS holds about a
+	// kilobyte of canonical input, and a push past that is lost there exactly as
+	// typing past it would be.
+	std::size_t at = 0;
+	for (; at < _for_command.size(); ++at) {
+		_push_bytes.clear();
+		if (const auto* key = std::get_if<leshper::key_event>(&_for_command[at]))
+			(void)leshper::append_legacy_bytes(*key, _push_bytes);
+		else if (const auto* paste = std::get_if<leshper::paste_event>(&_for_command[at]))
+			_push_bytes.append(std::string_view{paste->text});
+		if (_push_bytes.empty())
+			continue;
+		const terminal::push_back_result pushed = _terminal.push_back_input(_push_bytes);
+		if (pushed.refused) {
+			// REFUSED, AND FOR GOOD: the rest of the session reads per byte,
+			// and these keys - all of this one's if none of it went back - wait
+			// for the next prompt, which is where they went before #264.
+			LESH_LOG(log::level::info, log::category::loop,
+			         "TIOCSTI refused (%s): reading the terminal per byte from here",
+			         std::strerror(errno));
+			_per_byte_reads = true;
+			if (pushed.pushed != 0)
+				++at;
+			break;
+		}
+	}
+	if (at < _for_command.size())
+		_typeahead.insert(_typeahead.begin(),
+		                  std::make_move_iterator(_for_command.begin() + static_cast<std::ptrdiff_t>(at)),
+		                  std::make_move_iterator(_for_command.end()));
+	_for_command.clear();
 }
 
 void event_loop::start_line_mode() {

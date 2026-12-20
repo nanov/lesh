@@ -202,6 +202,10 @@ public:
 	// True while any input is held back undelivered.
 	[[nodiscard]] bool holding() const noexcept { return !_held.empty() || _pasting; }
 
+	// True between a paste's opening marker and its closing one (#264): the
+	// loop's per-byte reads go back to chunks for the payload.
+	[[nodiscard]] bool pasting() const noexcept { return _pasting; }
+
 	// The reports seen since the last call, as `terminal_report` bits, and
 	// cleared by it. Zero is the ordinary answer and costs one load.
 	[[nodiscard]] unsigned take_reports() noexcept { return std::exchange(_reports, 0u); }

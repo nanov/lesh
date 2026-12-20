@@ -1,6 +1,10 @@
 #include "ui/tty.h"
 
+#include "substrate/numeric.h"
+
 #include <cerrno>
+#include <cstring>
+#include <fcntl.h>
 #include <cstdlib>
 #include <csignal>
 #include <poll.h>
@@ -251,6 +255,48 @@ bool write_all(int fd, std::string_view bytes) noexcept {
 	return true;
 }
 
+bool input_push_back_permitted() noexcept {
+#if defined(__linux__)
+	// Reads a small /proc file whole; -1 when it is not there.
+	const auto read_file = [](const char* path, char* into, std::size_t capacity) noexcept {
+		const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			return ssize_t{-1};
+		ssize_t total = 0;
+		for (;;) {
+			const ssize_t n = ::read(fd, into + total, capacity - 1 - static_cast<std::size_t>(total));
+			if (n > 0) {
+				total += n;
+				if (static_cast<std::size_t>(total) + 1 < capacity)
+					continue;
+			} else if (n < 0 && errno == EINTR) {
+				continue;
+			}
+			break;
+		}
+		::close(fd);
+		into[total] = '\0';
+		return total;
+	};
+	char text[4096];
+	if (read_file("/proc/sys/dev/tty/legacy_tiocsti", text, sizeof(text)) <= 0 || text[0] != '0')
+		return true;
+	// `CapEff:\t<hex>`; CAP_SYS_ADMIN is bit 21.
+	if (read_file("/proc/self/status", text, sizeof(text)) <= 0)
+		return false;
+	const char* at = std::strstr(text, "CapEff:");
+	if (at == nullptr)
+		return false;
+	std::string_view field{at + 7};
+	while (!field.empty() && (field.front() == '\t' || field.front() == ' '))
+		field.remove_prefix(1);
+	const digit_run effective = scan_digits(field, 16, UINT64_MAX);
+	return (effective.value & (std::uint64_t{1} << 21)) != 0;
+#else
+	return true;
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // terminal
 // ---------------------------------------------------------------------------
@@ -258,6 +304,23 @@ bool write_all(int fd, std::string_view bytes) noexcept {
 terminal::~terminal() {
 	if (_raw)
 		leave_raw();
+}
+
+terminal::push_back_result terminal::push_back_input(std::string_view bytes) noexcept {
+	push_back_result result;
+	while (result.pushed < bytes.size()) {
+		// `TIOCSTI` takes one byte and nothing else; there is no bulk form.
+		char one = bytes[result.pushed];
+		if (::ioctl(_fd, TIOCSTI, &one) == 0) {
+			++result.pushed;
+			continue;
+		}
+		if (errno == EINTR)
+			continue;
+		result.refused = true;
+		break;
+	}
+	return result;
 }
 
 bool terminal::is_terminal() const noexcept { return _fd >= 0 && isatty(_fd) == 1; }

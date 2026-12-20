@@ -1,4 +1,5 @@
 #include "ui/history/store.h"
+#include "ui/tty.h"
 
 #include "temp_path.h"
 
@@ -64,6 +65,17 @@
 // a signal nothing can catch, and a test that claimed otherwise would be lying.
 
 namespace {
+
+// `$LESH_TYPEAHEAD` for the next shell a test starts (#264), or null for unset.
+// Set through `typeahead_scope`, never directly.
+const char* g_typeahead = nullptr;
+
+struct typeahead_scope {
+	explicit typeahead_scope(const char* value) noexcept { g_typeahead = value; }
+	~typeahead_scope() { g_typeahead = nullptr; }
+	typeahead_scope(const typeahead_scope&) = delete;
+	typeahead_scope& operator=(const typeahead_scope&) = delete;
+};
 
 // The prompt the rc file sets, distinctive enough that nothing else in this file
 // could produce it by accident - and with NO trailing space, because the blitter
@@ -168,6 +180,12 @@ public:
 				::setenv("LESH_EXECUTION", execution, 1);
 			else
 				::unsetenv("LESH_EXECUTION");
+			// And how type-ahead is read (#264), by the same rule: only a test
+			// that asks for the per-byte reads gets them.
+			if (g_typeahead != nullptr)
+				::setenv("LESH_TYPEAHEAD", g_typeahead, 1);
+			else
+				::unsetenv("LESH_TYPEAHEAD");
 			// AND `$PWD`, so the shell's LOGICAL working directory is its physical
 			// one. `shell_state::logical_working_directory` prefers an inherited
 			// `$PWD` whenever it still names the current directory, and whatever
@@ -5111,6 +5129,87 @@ TEST(UiPty, ALegacyTerminalIsAskedOnceAndNeverPushed) {
 	EXPECT_EQ(shell.count_of(kKittyQuery), 1u);
 	EXPECT_EQ(shell.count_of(kKittyPush), 0u) << shell.seen();
 	EXPECT_EQ(shell.count_of(kKittyPop), 0u) << shell.seen();
+}
+
+// ===========================================================================
+// TYPE-AHEAD AFTER THE ENTER THAT STARTS A COMMAND (#264)
+// ===========================================================================
+//
+// `cat -n⏎hello⏎` in ONE write, as a paste or `tmux send-keys` delivers it:
+// bash, zsh and fish all give `hello` to cat, and so must lesh - whether it
+// pushes the keys it already read back onto the terminal (the default on
+// macOS) or never reads past the Enter (`LESH_TYPEAHEAD=bytes`, what a kernel
+// that refuses TIOCSTI gets). `cat -n` because its `1<TAB>` is a mark only the
+// command can write: the terminal's own echo of the pushed-back line is
+// `hello` too.
+
+namespace {
+
+void expect_typeahead_reaches_the_command(const char* execution) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home, "xterm-256color", execution};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kKittyQuery));
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type(kLegacyAnswer);
+
+	shell.type("cat -n\rhello\r");
+	// macOS's cat writes at end of input, so the Ctrl-D comes first - after a
+	// pause, so that it is typed to cat rather than ahead with the rest.
+	std::this_thread::sleep_for(std::chrono::milliseconds{300});
+	shell.type("\x04");
+	EXPECT_TRUE(shell.wait_for("1\thello")) << "cat never read it; saw: " << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+
+	// AND THE NEXT PROMPT IS EMPTY: nothing typed for cat ran as a command.
+	shell.type("echo next$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("next2")) << shell.seen();
+	EXPECT_EQ(shell.count_of("not found"), 0u) << "hello ran at the prompt: " << shell.seen();
+}
+
+} // namespace
+
+TEST(UiPtyExecution, TypeAheadAfterEnterReachesTheCommandInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		SCOPED_TRACE(mode_name(execution));
+		expect_typeahead_reaches_the_command(execution);
+	}
+}
+
+TEST(UiPtyExecution, TypeAheadReachesTheCommandWithPerByteReadsInBothModes) {
+	const typeahead_scope per_byte{"bytes"};
+	for (const char* execution : kExecutionModes) {
+		SCOPED_TRACE(mode_name(execution));
+		expect_typeahead_reaches_the_command(execution);
+	}
+}
+
+TEST(UiPtyExecution, KittyTypeAheadReachesTheCommandAsLegacyBytesInBothModes) {
+	// The keys after the Enter were read under the protocol - Ctrl-A as
+	// `CSI 97;5u`, the second Enter as `CSI 13u` - and cat reads a terminal with
+	// the protocol popped, so they go back as U+0001 and CR. The terminal's echo
+	// spells the control as `^A`; only cat writes the byte itself.
+	//
+	// PUSH-BACK ONLY: a kernel that refuses TIOCSTI gets the per-byte reads,
+	// which leave these bytes unread and so cannot re-encode them.
+	if (!lesh::ui::input_push_back_permitted())
+		GTEST_SKIP() << "TIOCSTI is refused here; the per-byte reads cannot re-encode";
+	for (const char* execution : kExecutionModes) {
+		SCOPED_TRACE(mode_name(execution));
+		const scratch_home home{kRc};
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive());
+		ASSERT_TRUE(reach_a_kitty_prompt(shell)) << shell.seen();
+
+		shell.type("cat -n\r\x1b[97;5ux\x1b[13u");
+		std::this_thread::sleep_for(std::chrono::milliseconds{300});
+		shell.type("\x04");
+		EXPECT_TRUE(shell.wait_for("1\t\x01x")) << "saw: " << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+		shell.type("echo next$((1 + 1))\r");
+		ASSERT_TRUE(shell.wait_for("next2")) << shell.seen();
+		EXPECT_EQ(shell.count_of("not found"), 0u) << shell.seen();
+	}
 }
 
 // #281: init.lua runs before the first prompt asks, so a Ctrl+Shift+letter

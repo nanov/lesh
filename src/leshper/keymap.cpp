@@ -1,6 +1,7 @@
 #include "leshper/keymap.h"
 
 #include "substrate/assert.h"
+#include "leshtl/decimal.h"
 #include "leshtl/heap.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -1067,6 +1068,87 @@ key_event legacy_spelling(const key_event& key) noexcept {
 	if (key.named)
 		return key;
 	return key_event::of(key.codepoint, key_modifiers{.alt = key.modifiers.alt});
+}
+
+namespace {
+
+// `CSI` + the key's number, or nothing for the vestigial 1 of an unmodified
+// letter form, + `; m` when modified + the final byte.
+void append_csi_key(unsigned number, unsigned modifier, char final_byte, tl::small_string& out) {
+	out.append("\x1b[");
+	if (number != 1 || modifier > 1 || final_byte == '~')
+		out += tl::decimal{number};
+	if (modifier > 1) {
+		out.push_back(';');
+		out += tl::decimal{modifier};
+	}
+	out.push_back(final_byte);
+}
+
+} // namespace
+
+bool append_legacy_bytes(const key_event& key, tl::small_string& out) {
+	const key_modifiers mods = key.modifiers;
+	if (key.named) {
+		if (key.key == named_key::backspace) {
+			// The BS key: one byte, Alt as its ESC prefix, the rest unspellable.
+			if (mods.alt)
+				out.push_back('\x1b');
+			out.push_back('\x08');
+			return true;
+		}
+		// xterm's parameter, one more than the bit-set the decoder reads.
+		const unsigned modifier = 1 + (mods.shift ? 1u : 0u) + (mods.alt ? 2u : 0u)
+		                          + (mods.ctrl ? 4u : 0u);
+		char final_byte = '~';
+		unsigned number = 1;
+		switch (key.key) {
+		case named_key::backspace: break;   // answered above
+		case named_key::up: final_byte = 'A'; break;
+		case named_key::down: final_byte = 'B'; break;
+		case named_key::right: final_byte = 'C'; break;
+		case named_key::left: final_byte = 'D'; break;
+		case named_key::home: final_byte = 'H'; break;
+		case named_key::end: final_byte = 'F'; break;
+		case named_key::f1: final_byte = 'P'; break;
+		case named_key::f2: final_byte = 'Q'; break;
+		case named_key::f3: final_byte = 'R'; break;
+		case named_key::f4: final_byte = 'S'; break;
+		case named_key::insert: number = 2; break;
+		case named_key::delete_forward: number = 3; break;
+		case named_key::page_up: number = 5; break;
+		case named_key::page_down: number = 6; break;
+		case named_key::f5: number = 15; break;
+		case named_key::f6: number = 17; break;
+		case named_key::f7: number = 18; break;
+		case named_key::f8: number = 19; break;
+		case named_key::f9: number = 20; break;
+		case named_key::f10: number = 21; break;
+		case named_key::f11: number = 23; break;
+		case named_key::f12: number = 24; break;
+		}
+		if (modifier == 1 && final_byte >= 'P' && final_byte <= 'S') {
+			out.append("\x1bO");
+			out.push_back(final_byte);
+		} else {
+			append_csi_key(number, modifier, final_byte, out);
+		}
+		return true;
+	}
+
+	if (key.codepoint > 0x10FFFF || (key.codepoint >= 0xD800 && key.codepoint <= 0xDFFF))
+		return false;
+	if (key.codepoint == 0x09 && mods.shift && !mods.ctrl) {
+		if (mods.alt)
+			out.push_back('\x1b');
+		out.append("\x1b[Z");
+		return true;
+	}
+	const key_event folded = legacy_spelling(key);
+	if (folded.modifiers.alt)
+		out.push_back('\x1b');
+	encode_utf8(folded.codepoint, out);
+	return true;
 }
 
 namespace {
