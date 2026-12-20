@@ -585,12 +585,20 @@ void shell_state::define_function(std::string_view name, const syntax::tree& t,
                                   syntax::node_index body, uint32_t sticky) {
 	_hook_functions |= hook_bit(name);
 	function_definition fresh{syntax::owned_subtree::copy(t, body, lines_over(t.source()))};
-	fresh.sticky = sticky;
+	fresh.sticky = static_cast<uint16_t>(sticky);
 	const auto [entry, made] = _functions.try_emplace(name, std::move(fresh));
 	if (!made) {
 		drop_function(*entry);
 		*entry = std::move(fresh);
 	}
+}
+
+bool shell_state::set_function_flags(std::string_view name, uint16_t set, uint16_t clear) {
+	function_definition* const found = _functions.find(name);
+	if (found == nullptr)
+		return false;
+	found->flags = static_cast<uint16_t>((found->flags & ~clear) | set);
+	return true;
 }
 
 const shell_state::function_definition*

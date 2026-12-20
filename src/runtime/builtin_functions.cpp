@@ -1,0 +1,505 @@
+// zsh's `functions`, the `-f` forms of `typeset` and `declare`, and `whence`
+// and `which`: everything that prints a shell function back as text. The text
+// is syntax::deparse_function's; this file decides which functions, which
+// flags and where the bytes go.
+
+#include "runtime/builtins.h"
+#include "runtime/command_hash.h"
+#include "runtime/diagnostic.h"
+#include "runtime/output_sink.h"
+#include "runtime/pattern.h"
+#include "runtime/shell_state.h"
+#include "syntax/deparse.h"
+#include "syntax/parser.h"
+
+#include "leshtl/nul_terminated.h"
+#include "leshtl/string.h"
+#include "leshtl/vector.h"
+
+#include <cstdio>
+#include <cstring>
+#include <string_view>
+
+namespace lesh::runtime {
+
+namespace {
+
+void complain(const shell_state& state, std::string_view who, const char* fmt, std::string_view arg) {
+	if (state.opts().on(zsh_opt::opt::zshdiagnostics)) {
+		write_zsh_prefix(stderr, who);
+		std::fprintf(stderr, fmt, static_cast<int>(arg.size()), arg.data());
+	} else {
+		write_diagnostic_prefix(stderr);
+		std::fprintf(stderr, "%.*s: ", static_cast<int>(who.size()), who.data());
+		std::fprintf(stderr, fmt, static_cast<int>(arg.size()), arg.data());
+		write_alias_chain(stderr);
+	}
+	std::fputc('\n', stderr);
+}
+
+void put_definition(output_sink& out, std::string_view name,
+                    const shell_state::function_definition& def, uint32_t indent_spaces) {
+	tl::string text;
+	syntax::deparse_options o;
+	o.indent_spaces = indent_spaces;
+	o.undefined = (def.flags & shell_state::function_undefined) != 0;
+	o.traced = (def.flags & (shell_state::function_traced | shell_state::function_traced_local)) != 0;
+	syntax::deparse_function(text, name, *def.tree, def.body, o);
+	out.put(text.view());
+}
+
+// What a listing of every function prints, in name order: the whole text, or
+// with `names_only` the names. `want` limits it to the functions with one of
+// those flags; `pattern` to the names it matches.
+int list_all(const shell_state& state, output_sink& out, bool names_only, uint16_t want,
+             const tl::vector<std::string_view>* patterns, uint32_t indent_spaces) {
+	const tl::vector<std::string_view> names = state.function_names();
+	int status = patterns != nullptr ? 1 : 0;
+	for (const std::string_view name : names) {
+		const shell_state::function_definition* def = state.lookup_function(name);
+		if (def == nullptr || (want != 0 && (def->flags & want) == 0))
+			continue;
+		if (patterns != nullptr) {
+			bool matched = false;
+			for (const std::string_view p : *patterns)
+				matched = matched || pattern_match(p, name);
+			if (!matched)
+				continue;
+			status = 0;
+		}
+		if (names_only) {
+			out.put(name);
+			out.put('\n');
+		} else {
+			put_definition(out, name, *def, indent_spaces);
+		}
+	}
+	return status;
+}
+
+[[nodiscard]] bool parse_count(std::string_view text, uint32_t& value) {
+	if (text.empty() || text.size() > 4)
+		return false;
+	value = 0;
+	for (const char c : text) {
+		if (c < '0' || c > '9')
+			return false;
+		value = value * 10 + static_cast<uint32_t>(c - '0');
+	}
+	return true;
+}
+
+} // namespace
+
+void write_function_text(tl::string& out, const shell_state& state, std::string_view name) {
+	const shell_state::function_definition* def = state.lookup_function(name);
+	if (def == nullptr)
+		return;
+	syntax::deparse_options o;
+	o.undefined = (def->flags & shell_state::function_undefined) != 0;
+	o.traced = (def->flags & (shell_state::function_traced | shell_state::function_traced_local)) != 0;
+	syntax::deparse_function(out, name, *def->tree, def->body, o);
+}
+
+void write_function_body(tl::string& out, const shell_state& state, std::string_view name) {
+	const shell_state::function_definition* def = state.lookup_function(name);
+	if (def == nullptr)
+		return;
+	syntax::deparse_body(out, *def->tree, def->body, 1);
+}
+
+// `functions [{+|-}tTuUkzWm] [-x N] [name...]`, `functions -c old new`,
+// `functions -M` (math functions: listing only, which is empty).
+//
+// `run(self, text)` runs shell text in this shell: `-u`/`-U` with names are
+// `autoload`, and `-c` loads an autoload stub before it copies it.
+int run_functions(shell_state& state, char** argv, source_runner run, void* self) {
+	const std::string_view who{"functions"};
+	uint16_t set = 0;
+	uint16_t clear = 0;
+	uint16_t want = 0;
+	bool plus = false;     // a `+` word: names only
+	bool match = false;    // -m
+	bool copy = false;     // -c
+	bool math = false;     // -M
+	bool autoload_u = false, autoload_upper = false, autoload_z = false, autoload_k = false;
+	uint32_t indent_spaces = 0;
+	size_t i = 1;
+	for (; argv[i] != nullptr; ++i) {
+		const std::string_view word{argv[i]};
+		if (word == "--") {
+			++i;
+			break;
+		}
+		if (word.size() < 1 || (word[0] != '-' && word[0] != '+'))
+			break;
+		const bool minus = word[0] == '-';
+		if (word.size() == 1) {
+			if (!minus)
+				plus = true;
+			else
+				++i;
+			if (minus)
+				break;
+			continue;
+		}
+		// `+m` alone still prints the text, as zsh's does.
+		if (!minus && word != "+m")
+			plus = true;
+		for (size_t k = 1; k < word.size(); ++k) {
+			switch (const char c = word[k]) {
+				case 't':
+					if (minus) set |= shell_state::function_traced;
+					else clear |= shell_state::function_traced;
+					want |= shell_state::function_traced;
+					break;
+				case 'T':
+					if (minus) set |= shell_state::function_traced_local;
+					else clear |= shell_state::function_traced_local;
+					want |= shell_state::function_traced_local;
+					break;
+				case 'u': autoload_u = true; want |= shell_state::function_undefined; break;
+				case 'U': autoload_upper = true; want |= shell_state::function_undefined; break;
+				case 'z': autoload_z = true; break;
+				case 'k': autoload_k = true; break;
+				case 'W': break;
+				case 'm': match = true; break;
+				case 'c': copy = true; break;
+				case 'M': math = true; break;
+				case 'x': {
+					std::string_view count = word.substr(k + 1);
+					if (count.empty() && argv[i + 1] != nullptr)
+						count = argv[++i];
+					if (!parse_count(count, indent_spaces)) {
+						complain(state, who, "-x: %.*s: invalid indent", count);
+						return 1;
+					}
+					k = word.size();
+					break;
+				}
+				default: {
+					const char bad[2] = {c, '\0'};
+					complain(state, who, "bad option: %.*s", std::string_view{bad, 1});
+					return 1;
+				}
+			}
+		}
+	}
+	char** operands = argv + i;
+	output_sink out{state.captured_output()};
+
+	if (math) {
+		if (*operands == nullptr)
+			return 0;
+		complain(state, who, "-M: %.*s: math functions are not supported", operands[0]);
+		return 1;
+	}
+
+	if (copy) {
+		if (operands[0] == nullptr || operands[1] == nullptr || operands[2] != nullptr) {
+			complain(state, who, "-c: %.*s", std::string_view{"two arguments expected"});
+			return 1;
+		}
+		const std::string_view from{operands[0]};
+		const shell_state::function_definition* def = state.lookup_function(from);
+		if (def == nullptr) {
+			complain(state, who, "no such function: %.*s", from);
+			return 1;
+		}
+		if ((def->flags & shell_state::function_undefined) != 0) {
+			// zsh loads it first, so the copy is the real body.
+			tl::string load{"builtin autoload +X "};
+			load.append(from);
+			if (run(self, load) != 0)
+				return 1;
+			def = state.lookup_function(from);
+			if (def == nullptr)
+				return 1;
+		}
+		const shell_state::function_definition source = *def;
+		state.define_function(operands[1], *source.tree, source.body, source.sticky);
+		return 0;
+	}
+
+	// Marking names for autoload is `autoload` itself.
+	if ((autoload_u || autoload_upper) && *operands != nullptr && !match) {
+		tl::string text{"builtin autoload"};
+		text.append(autoload_upper ? " -U" : " -u");
+		if (autoload_z)
+			text.append("z");
+		if (autoload_k)
+			text.append("k");
+		for (char** at = operands; *at != nullptr; ++at) {
+			text.push_back(' ');
+			text.append(*at);
+		}
+		return run(self, text);
+	}
+
+	tl::vector<std::string_view> patterns;
+	if (match)
+		for (char** at = operands; *at != nullptr; ++at)
+			patterns.push_back(*at);
+
+	// Flags with names: set or clear them, print nothing.
+	if ((set | clear) != 0 && *operands != nullptr) {
+		int status = 0;
+		if (match) {
+			for (const std::string_view name : state.function_names())
+				for (const std::string_view p : patterns)
+					if (pattern_match(p, name)) {
+						state.set_function_flags(name, set, clear);
+						break;
+					}
+			return 0;
+		}
+		for (char** at = operands; *at != nullptr; ++at)
+			if (!state.set_function_flags(*at, set, clear)) {
+				complain(state, who, "no such function: %.*s", std::string_view{*at});
+				status = 1;
+			}
+		return status;
+	}
+
+	if (*operands == nullptr || match) {
+		// `functions +t` lists the traced names, `functions -t` lists nothing:
+		// zsh's listing filter is the `+` form only.
+		const uint16_t filter = plus ? want : static_cast<uint16_t>(want & shell_state::function_undefined);
+		if (!plus && (set | clear) != 0)
+			return 0;
+		return list_all(state, out, plus, filter, match ? &patterns : nullptr, indent_spaces);
+	}
+
+	int status = 0;
+	for (char** at = operands; *at != nullptr; ++at) {
+		const std::string_view name{*at};
+		const shell_state::function_definition* def = state.lookup_function(name);
+		if (def == nullptr) {
+			status = 1;
+			continue;
+		}
+		if (plus) {
+			out.put(name);
+			out.put('\n');
+		} else {
+			put_definition(out, name, *def, indent_spaces);
+		}
+	}
+	return status;
+}
+
+// `typeset -f`, `typeset +f`, `declare -f`, `declare -F`: the function
+// listings of the declaration builtins. Every option word is read for the
+// letters that matter here; the rest are taken as zsh takes them, as
+// attributes a function does not have.
+builtin_result typeset_functions(shell_state& state, char** argv) {
+	bool names_only = false;
+	bool declare_lines = false;  // bash's `declare -F`
+	bool match = false;
+	uint16_t set = 0, clear = 0;
+	size_t i = 1;
+	for (; argv[i] != nullptr; ++i) {
+		const std::string_view word{argv[i]};
+		if (word == "--") {
+			++i;
+			break;
+		}
+		if (word.size() < 2 || (word[0] != '-' && word[0] != '+'))
+			break;
+		const bool minus = word[0] == '-';
+		for (size_t k = 1; k < word.size(); ++k) {
+			switch (word[k]) {
+				case 'f': names_only = names_only || !minus; break;
+				case 'F': declare_lines = true; break;
+				case 'm': match = true; break;
+				case 't':
+					if (minus) set |= shell_state::function_traced;
+					else clear |= shell_state::function_traced;
+					break;
+				default: break;
+			}
+		}
+	}
+	char** operands = argv + i;
+	output_sink out{state.captured_output()};
+	if ((set | clear) != 0 && *operands != nullptr) {
+		int status = 0;
+		for (char** at = operands; *at != nullptr; ++at)
+			if (!state.set_function_flags(*at, set, clear))
+				status = 1;
+		return {status, control_flow::normal, 1, failure_kind::operational};
+	}
+	const auto put_one = [&](std::string_view name, const shell_state::function_definition& def) {
+		if (declare_lines) {
+			out.put("declare -f ");
+			out.put(name);
+			out.put('\n');
+		} else if (names_only) {
+			out.put(name);
+			out.put('\n');
+		} else {
+			put_definition(out, name, def, 0);
+		}
+	};
+	if (*operands == nullptr || match) {
+		int status = match ? 1 : 0;
+		for (const std::string_view name : state.function_names()) {
+			bool matched = !match;
+			for (char** at = operands; match && *at != nullptr; ++at)
+				matched = matched || pattern_match(*at, name);
+			if (!matched)
+				continue;
+			status = 0;
+			put_one(name, *state.lookup_function(name));
+		}
+		return {status, control_flow::normal, 1, failure_kind::operational};
+	}
+	int status = 0;
+	for (char** at = operands; *at != nullptr; ++at) {
+		const shell_state::function_definition* def = state.lookup_function(*at);
+		if (def == nullptr) {
+			status = 1;
+			continue;
+		}
+		put_one(*at, *def);
+	}
+	return {status, control_flow::normal, 1, failure_kind::operational};
+}
+
+// zsh's `whence [-vcwfpamsSx N] name...` and `which` (`whence -c`): what each
+// name runs as, in the command search's order - alias, reserved word,
+// function, builtin, file - the first answer only unless `-a`.
+builtin_result builtin_whence(shell_state& state, char** argv) {
+	const std::string_view who{argv[0]};
+	char mode = who == "which" ? 'c' : '\0';  // v, c or w; '\0' plain
+	bool bodies = false;  // -f
+	bool path_only = false;  // -p
+	bool all = false;
+	bool match = false;
+	uint32_t indent_spaces = 0;
+	size_t i = 1;
+	for (; argv[i] != nullptr; ++i) {
+		const std::string_view word{argv[i]};
+		if (word == "--") {
+			++i;
+			break;
+		}
+		if (word.size() < 2 || word[0] != '-')
+			break;
+		for (size_t k = 1; k < word.size(); ++k) {
+			switch (const char c = word[k]) {
+				case 'v': case 'c': case 'w': mode = c; break;
+				case 'f': bodies = true; break;
+				case 'p': path_only = true; break;
+				case 'a': all = true; break;
+				case 'm': match = true; break;
+				case 's': case 'S': break;
+				case 'x': {
+					std::string_view count = word.substr(k + 1);
+					if (count.empty() && argv[i + 1] != nullptr)
+						count = argv[++i];
+					if (!parse_count(count, indent_spaces)) {
+						complain(state, who, "-x: %.*s: invalid indent", count);
+						return {1};
+					}
+					k = word.size();
+					break;
+				}
+				default: {
+					const char bad[2] = {c, '\0'};
+					complain(state, who, "bad option: -%.*s", std::string_view{bad, 1});
+					return {1};
+				}
+			}
+		}
+	}
+	output_sink out{state.captured_output()};
+	const auto line = [&](std::string_view name, std::string_view middle, std::string_view rest) {
+		out.put(name);
+		out.put(middle);
+		out.put(rest);
+		out.put('\n');
+	};
+	// One name: every answer it has (or the first), status 0 when any.
+	const auto answer = [&](std::string_view name) -> bool {
+		bool found = false;
+		if (!path_only) {
+			if (std::string_view value; state.lookup_alias(name, value)) {
+				found = true;
+				if (mode == 'v') line(name, " is an alias for ", value);
+				else if (mode == 'c') line(name, ": aliased to ", value);
+				else if (mode == 'w') line(name, ": alias", {});
+				else line(value, {}, {});
+			}
+			if ((!found || all) && syntax::is_reserved_word(name)) {
+				found = true;
+				if (mode == 'v') line(name, " is a reserved word", {});
+				else if (mode == 'c') line(name, ": shell reserved word", {});
+				else if (mode == 'w') line(name, ": reserved", {});
+				else line(name, {}, {});
+			}
+			if (!found || all) {
+				if (const shell_state::function_definition* def = state.lookup_function(name)) {
+					found = true;
+					if (mode == 'v')
+						line(name, (def->flags & shell_state::function_undefined) != 0
+						               ? " is an autoload shell function"
+						               : " is a shell function", {});
+					else if (mode == 'w') line(name, ": function", {});
+					else if (mode == 'c' || bodies) put_definition(out, name, *def, indent_spaces);
+					else line(name, {}, {});
+				}
+			}
+			if ((!found || all) && classify_builtin(state, name) != builtin_kind::none) {
+				found = true;
+				if (mode == 'v') line(name, " is a shell builtin", {});
+				else if (mode == 'c') line(name, ": shell built-in command", {});
+				else if (mode == 'w') line(name, ": builtin", {});
+				else line(name, {}, {});
+			}
+		}
+		if (!found || all || path_only) {
+			const auto say = [&](const char* path) {
+				found = true;
+				if (mode == 'v') line(name, " is ", path);
+				else if (mode == 'w') line(name, ": command", {});
+				else line(path, {}, {});
+			};
+			if (name.find('/') != std::string_view::npos) {
+				const tl::nul_terminated given{name};
+				if (is_executable_file(given.c_str()))
+					say(given.c_str());
+			} else {
+				const std::string_view path = state.search_path();
+				for_each_on_path(name, path, [&](const char* hit) {
+					say(hit);
+					return all;
+				});
+			}
+		}
+		if (!found) {
+			if (mode == 'v' || mode == 'c') line(name, " not found", {});
+			else if (mode == 'w') line(name, ": none", {});
+		}
+		return found;
+	};
+	int status = 0;
+	for (char** at = argv + i; *at != nullptr; ++at) {
+		if (match) {
+			bool any = false;
+			for (const std::string_view name : state.function_names())
+				if (pattern_match(*at, name)) {
+					any = true;
+					answer(name);
+				}
+			if (!any)
+				status = 1;
+			continue;
+		}
+		if (!answer(*at))
+			status = 1;
+	}
+	return {status, control_flow::normal, 1, failure_kind::operational};
+}
+
+} // namespace lesh::runtime

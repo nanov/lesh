@@ -216,7 +216,7 @@ struct builtin_descriptor {
 // `getopts` is regular and not special: POSIX 2.14 lists it nowhere in the
 // special set, so its failure must not exit a non-interactive shell - `getopts`
 // with too few operands has to report and carry on, the way dash does.
-constexpr std::array<builtin_descriptor, 55> kBuiltinRegistry = {{
+constexpr std::array<builtin_descriptor, 58> kBuiltinRegistry = {{
 	// POSIX XCU 2.14, the special builtins. The list is closed and the membership
 	// matters: a failure in one of these exits a non-interactive shell, and
 	// assignments preceding one persist.
@@ -359,6 +359,17 @@ constexpr std::array<builtin_descriptor, 55> kBuiltinRegistry = {{
 	// function is parsing and running its file.
 	{"autoload", builtin_kind::regular, builtin_home::executor, builtin_report::name,
 	 "autoload [-UzktTdw] [+X] name..."},
+	// zsh's `functions` (printing a function back as text, its flags, `-c`),
+	// the executor's for `autoload`'s reason; `whence` and `which` describe a
+	// name as zsh does. Each by name: no `/usr/bin/` wrapper could see this
+	// shell's functions. (`/usr/bin/which` exists and is shadowed on purpose,
+	// as zsh shadows it.)
+	{"functions", builtin_kind::regular, builtin_home::executor, builtin_report::name,
+	 "functions [{+|-}tTuUkzm] [-x num] [name...] | functions -c old new"},
+	{"whence", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "whence [-vcwfpamsS] [-x num] name..."},
+	{"which", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "which [-apmsS] [-x num] name..."},
 	{"emulate", builtin_kind::regular, builtin_home::executor, builtin_report::name,
 	 "emulate [-lLR] [{zsh|sh|ksh|csh} [-o|+o option]... [-c arg]]"},
 	{"integer", builtin_kind::regular, builtin_home::table, builtin_report::name,
@@ -823,6 +834,20 @@ using source_runner = int (*)(void* self, std::string_view source);
 // executor's `eval`, which `-c` runs its argument with.
 [[nodiscard]] int run_emulate(shell_state& state, char** argv, source_runner run, void* self);
 
+// Printing functions back as text, builtin_functions.cpp. `functions` is the
+// executor's for `autoload`'s reason: `-c` and `-u NAME` load or mark
+// autoloads, which is running shell text - `run(self, text)`.
+[[nodiscard]] int run_functions(shell_state& state, char** argv, source_runner run, void* self);
+// `typeset -f`/`+f`, `declare -f`/`-F`: builtin_typeset hands an option list
+// with an `f` or `F` in it here.
+builtin_result typeset_functions(shell_state& state, char** argv);
+// zsh's `whence` and `which`.
+builtin_result builtin_whence(shell_state& state, char** argv);
+// `name () { ... }` for `name`'s definition, appended; nothing when there is
+// none. The body's list alone, a tab before each line, is `$functions[name]`.
+void write_function_text(tl::string& out, const shell_state& state, std::string_view name);
+void write_function_body(tl::string& out, const shell_state& state, std::string_view name);
+
 // ---------------------------------------------------------------------------
 // The visited directories (#251).
 // ---------------------------------------------------------------------------
@@ -1015,6 +1040,7 @@ enum class executor_builtin : std::uint8_t {
 	fc,
 	emulate,
 	autoload,
+	functions,
 };
 
 // THE COMMAND SEARCH'S ONE LOOKUP (#326). Everything the dispatch asks of a

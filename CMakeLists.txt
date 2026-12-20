@@ -308,6 +308,7 @@ add_library(lesh_runtime STATIC
 	src/runtime/builtin_bindkey.cpp
 	src/runtime/builtin_print.cpp
 	src/runtime/builtin_printf.cpp
+	src/runtime/builtin_functions.cpp
 	src/runtime/builtin_typeset.cpp
 	src/runtime/builtins.cpp
 	src/runtime/builtins.h

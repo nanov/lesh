@@ -1273,12 +1273,14 @@ public:
 		explicit function_definition(syntax::owned_subtree* adopted) noexcept
 			: owner(adopted), tree(&adopted->tree()), body(adopted->root()) {}
 		function_definition(const function_definition& other) noexcept
-			: owner(other.owner), tree(other.tree), body(other.body), sticky(other.sticky) {
+			: owner(other.owner), tree(other.tree), body(other.body), sticky(other.sticky),
+			  flags(other.flags) {
 			if (owner != nullptr)
 				owner->retain();
 		}
 		function_definition(function_definition&& other) noexcept
-			: owner(other.owner), tree(other.tree), body(other.body), sticky(other.sticky) {
+			: owner(other.owner), tree(other.tree), body(other.body), sticky(other.sticky),
+			  flags(other.flags) {
 			other.owner = nullptr;
 		}
 		function_definition& operator=(function_definition other) noexcept {
@@ -1286,6 +1288,7 @@ public:
 			tree = other.tree;
 			body = other.body;
 			sticky = other.sticky;
+			flags = other.flags;
 			return *this;
 		}
 		~function_definition() {
@@ -1301,10 +1304,23 @@ public:
 		syntax::owned_subtree* owner = nullptr;
 		const syntax::tree* tree = nullptr;
 		syntax::node_index body = syntax::no_node;
-		// The sticky emulation it was defined under (#286), 0 for none. In the
-		// padding after `body`: a definition is the size it was.
-		uint32_t sticky = 0;
+		// The sticky emulation it was defined under (#286), 0 for none, and
+		// zsh's function flags (function_flag). Both in the padding after
+		// `body`: a definition is the size it was, and a call tests the two
+		// with one load.
+		uint16_t sticky = 0;
+		uint16_t flags = 0;
 	};
+	// zsh's per-function flags (`functions -t`, `autoload`), kept beside the
+	// sticky emulation so a call that has neither pays one test for both.
+	enum function_flag : uint16_t {
+		function_traced = 1u << 0,        // `functions -t`: runs under xtrace
+		function_traced_local = 1u << 1,  // `functions -T`: the same, zsh's local form
+		function_undefined = 1u << 2,     // an autoload stub not loaded yet
+	};
+	// Sets and clears `function_flag` bits on `name`'s definition; false when
+	// there is no such function.
+	bool set_function_flags(std::string_view name, uint16_t set, uint16_t clear);
 	static_assert(sizeof(function_definition) == 3 * sizeof(void*));
 
 	// A redefinition replaces the previous body, which is what POSIX requires and
