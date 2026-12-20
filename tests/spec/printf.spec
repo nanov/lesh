@@ -154,5 +154,14 @@ set -- a 'b c' ''; printf '[%s]' "$@"; echo
 --- a closed standard output is an I/O error
 printf '%s\n' a >&-; echo "st=$?"
 
+# A refusal writes nothing of the conversion (#380). glibc's fprintf streamed two
+# gigabytes of blanks before reporting the overflow, and the runner holding them
+# was killed; every output here is counted rather than captured, so a regression
+# is a wrong number or a timeout, never an unbounded read.
 --- a width past INT_MAX is refused
-printf '%*s\n' 2147483648 x; echo "st=$?"
+printf '%*s\n' 2147483648 x >/dev/null; echo "st=$?"
+n=$(printf 'a%*s\n' 2147483648 x | wc -c); echo "bytes=$((n))"
+
+--- a negative width that cannot be negated, and a precision past INT_MAX, are refused
+n=$(printf '%*s\n' -2147483648 x | wc -c); echo "bytes=$((n))"
+n=$(printf '%+.2147483647d\n' 5 | wc -c); echo "bytes=$((n))"
