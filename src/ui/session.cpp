@@ -23,6 +23,8 @@
 #include "runtime/builtins.h"
 #include "runtime/diagnostic.h"
 #include "runtime/executor.h"
+#include "runtime/prompt_escapes.h"
+#include "runtime/zsh_options.h"
 #include "runtime/history_store.h"
 #include "runtime/shell_state.h"
 #include "substrate/read_file.h"
@@ -86,14 +88,38 @@ bool shell_syntax_layer::line_is_complete(std::string_view line) const {
 	return !parsed.incomplete();
 }
 
+void shell_prompt_source::expand(std::string_view zsh_name, std::string_view posix_name,
+                                 tl::small_string& into) const {
+	std::string_view text;
+	if (!_state->lookup(zsh_name, text) && !_state->lookup(posix_name, text)) {
+		into.clear();
+		return;
+	}
+	_scratch.clear();
+	runtime::expand_prompt(*_state, text, runtime::prompt_expansion::full, _scratch);
+	into.assign(_scratch.view());
+}
+
 void shell_prompt_source::left(tl::small_string& into) const {
-	std::string_view value;
-	into.assign(_state->lookup(std::string_view{"PS1"}, value) ? value : kPosixPrompt);
+	expand("PROMPT", "PS1", into);
 }
 
 void shell_prompt_source::continuation(tl::small_string& into) const {
+	expand("PROMPT2", "PS2", into);
+}
+
+void shell_prompt_source::right(tl::small_string& into) const {
+	expand("RPROMPT", "RPS1", into);
+}
+
+bool shell_prompt_source::chosen() const {
 	std::string_view value;
-	into.assign(_state->lookup(std::string_view{"PS2"}, value) ? value : kPosixContinuation);
+	if (_state->lookup(std::string_view{"PROMPT"}, value)
+	    || _state->lookup(std::string_view{"PROMPT2"}, value))
+		return true;
+	if (_state->lookup(std::string_view{"PS1"}, value) && value != kPosixPrompt)
+		return true;
+	return _state->lookup(std::string_view{"PS2"}, value) && value != kPosixContinuation;
 }
 
 void history_store_source::for_each_newest_first(
@@ -715,6 +741,7 @@ private:
 	tl::small_string _accept_scratch;
 	tl::small_string _prompt_left_scratch;
 	tl::small_string _prompt_continuation_scratch;
+	tl::small_string _prompt_right_scratch;
 
 	// Whether the engine is the surface the loop is showing - the precedence rule's
 	// answer, cached rather than re-asked. `refresh_prompt` is the only writer and
@@ -1167,54 +1194,48 @@ void session::refresh_prompt() {
 	// every prompt waited ~1.8 ms for 27 directories nobody had asked about yet.
 	_directories.owe_warm();
 	_loop.owe_idle_work();
-	fill_prompt_facts();
-	_prompt_engine.render_full(_prompt_facts.view());
-
-	// The stub's bytes, read whether or not they are used: the rule below is a
-	// question ABOUT them, so they have to be in hand before it can be asked.
-	if (_providers.prompt != nullptr) {
-		_providers.prompt->left(_prompt_left_scratch);
-		_providers.prompt->continuation(_prompt_continuation_scratch);
-	}
-
-	// THE PRECEDENCE RULE, TURNED ROUND BY THE OWNER'S RULING ON #157. This is
-	// §6.10's supersession arriving: `PS1`/`PS2` were always "a transitional stub
-	// ... the native prompt supersedes them", and the ruling is that it does so
-	// now. The ENGINE renders unless the user expressed a `$PS1` preference.
+	// THE PRECEDENCE RULE, ADR-0021 (#370), which turned #157's round once more.
+	// The ENGINE renders unless the user chose a prompt of zsh's: an explicit
+	// engine configuration - `lesh.prompt` in init.lua, the `prompt` builtin -
+	// outranks a `PROMPT` a .zshrc-style rc set, and a `PROMPT` or a `$PS1` the
+	// user changed outranks the engine's built-in default.
 	//
 	// AN UNTOUCHED `$PS1` IS NOT A PREFERENCE. `shell_state`'s constructor seeds
 	// `PS1='$ '` and `PS2='> '` because POSIX says those are the defaults, so
-	// every session starts holding bytes nobody typed. Reading them back as a
-	// choice would mean no shell ever gets the native prompt, and the flip would
-	// have shipped as a no-op. So the stub wins only when what it produces DIFFERS
-	// from those defaults - which is exactly the set of users who set the variable
-	// - and a null provider (no shell behind the editor at all) is the engine's
-	// too.
+	// every session starts holding bytes nobody typed; `chosen` is false for
+	// exactly those. `PS1='$ '` TYPED DELIBERATELY reads the same way, which is
+	// #157's accepted imprecision and still the cheaper side of it.
 	//
-	// BOTH SURFACES TOGETHER, never one each. A shell whose `$PS1` was set but
-	// whose `$PS2` was not would otherwise paint a user prompt and a native
-	// continuation: two prompts arguing, from one line to the next, about which
-	// shell this is. One question, one answer, both surfaces.
+	// BOTH LEFT SURFACES TOGETHER, never one each: a user prompt and a native
+	// continuation would be two prompts arguing about which shell this is.
 	//
-	// `PS1='$ '` TYPED DELIBERATELY READS AS "NO PREFERENCE", and that is accepted
-	// imprecision rather than an oversight. Telling it from the seeded value needs
-	// `shell_state` to remember whether an assignment ever happened - a bit on
-	// every variable, carried forever, to be more precise about a mechanism that
-	// is documented to be dropped. The user who wanted a bare `$ ` and got the
-	// native prompt has one `PS1='$ '`-shaped complaint and several ways to say it
-	// (`PS1='$ '` with any other byte, or the prompt console); the design debt of
-	// the alternative would outlive the feature it serves.
+	// ASKED BEFORE EITHER IS RENDERED, so the one not shown costs nothing - a
+	// PROMPT_SUBST `$( )` in a `PROMPT` the engine outranks never forks.
 	_engine_owns_prompt = _providers.prompt == nullptr || _prompt_engine.configured()
-	                      || (_prompt_left_scratch == kPosixPrompt
-	                          && _prompt_continuation_scratch == kPosixContinuation);
+	                      || !_providers.prompt->chosen();
 
 	if (_engine_owns_prompt) {
+		fill_prompt_facts();
+		_prompt_engine.render_full(_prompt_facts.view());
 		_loop.options().prompt = _prompt_engine.output(ui::prompt::surface_id::left);
 		_loop.options().continuation = _prompt_engine.output(ui::prompt::surface_id::continuation);
 	} else {
+		_providers.prompt->left(_prompt_left_scratch);
+		_providers.prompt->continuation(_prompt_continuation_scratch);
 		_loop.options().prompt = _prompt_left_scratch;
 		_loop.options().continuation = _prompt_continuation_scratch;
 	}
+
+	// THE RIGHT PROMPT IS ITS OWN SURFACE: the engine has none (#156's), so a
+	// `RPROMPT` shows beside whichever left prompt won. TRANSIENT_RPROMPT takes
+	// it off a line once the line is accepted.
+	if (_providers.prompt != nullptr)
+		_providers.prompt->right(_prompt_right_scratch);
+	else
+		_prompt_right_scratch.clear();
+	_loop.options().right_prompt = _prompt_right_scratch;
+	_loop.options().transient_right_prompt =
+		_state.zsh_option_on(static_cast<std::size_t>(runtime::zsh_opt::row("transientrprompt")));
 
 	reconcile_prompt_timer();
 }
@@ -1415,8 +1436,12 @@ void session::reconcile_prompt_timer() {
 	// arithmetic.
 	leshper::registry& actions = context_of(_loop.editor()).actions();
 
+	// A zsh prompt has no tick (#370): the engine's wake is for the engine's
+	// surfaces, and they are not on the screen.
 	const std::uint64_t desired =
-		ui::prompt::timer_interval_ms(_prompt_engine.next_wake(), _prompt_facts.tick);
+		_engine_owns_prompt
+			? ui::prompt::timer_interval_ms(_prompt_engine.next_wake(), _prompt_facts.tick)
+			: 0;
 
 	// UNCHANGED CADENCE LEAVES THE TIMER ALONE, and this is the load-bearing
 	// branch rather than an optimisation: the loop rearms a timer from the moment
@@ -1485,6 +1510,9 @@ std::int32_t session::execute(std::string_view line) {
 				pwd = {};
 			recorded = _providers.recorder->add(line, pwd) != history::add_status::rejected;
 		}
+		// %h's number (#370): one more event, as this session counts them.
+		if (recorded)
+			_state.set_history_event(_state.history_event() + 1);
 
 		// AROUND `run_input` AND NOTHING ELSE, on the monotonic clock. Wall time is
 		// what a user means by "how long did that take", and it is measured here

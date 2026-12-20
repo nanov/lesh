@@ -726,6 +726,40 @@ TEST(UiPty, AnRcTemplateSetsThePromptAndBarePromptPrintsItBack) {
 		<< "the template did not come back; saw: " << shell.seen();
 }
 
+TEST(UiPty, AZshPromptAndRightPromptFromTheRcArePainted) {
+	// #370 END TO END: a .zshrc-style `PROMPT` and `RPROMPT` in the startup
+	// file, through the real binary's prompt expansion and layout. The colour
+	// escapes are the blitter's to re-encode, so the wait is on the text.
+	const scratch_home home{"PROMPT='%F{cyan}zp%(?..[%?])%#%f '\nRPROMPT='<%j>'\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for_uncoloured("zp%")) << "saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for_uncoloured("<0>")) << "saw: " << shell.seen();
+
+	// The status reaches the next prompt through the ternary.
+	shell.type("false\r");
+	EXPECT_TRUE(shell.wait_for_uncoloured("zp[1]%")) << "saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for_uncoloured("<0>", 2)) << "saw: " << shell.seen();
+	// PROMPT is a variable like any other: setting it at the prompt is the
+	// next prompt.
+	shell.type("PROMPT='again%% '\r");
+	EXPECT_TRUE(shell.wait_for_uncoloured("again%")) << "saw: " << shell.seen();
+}
+
+TEST(UiPty, AnExplicitLeshPromptOutranksAZshPrompt) {
+	// ADR-0021's rule: init.lua's `lesh.prompt` is an explicit choice of the
+	// native engine, and a `PROMPT` the rc also sets is the fallback it beats.
+	const scratch_home home{"PROMPT='zsh-lost%# '\n"};
+	home.write_config("init.lua", "lesh.prompt.set('engine-won> ')\n");
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for_uncoloured("engine-won>")) << "saw: " << shell.seen();
+	shell.type("echo ran-$((1 + 1))\r");
+	ASSERT_TRUE(shell.wait_for("ran-2")) << "saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for_uncoloured("engine-won>", 2)) << "saw: " << shell.seen();
+	EXPECT_EQ(shell.uncoloured().find("zsh-lost"), std::string::npos) << shell.seen();
+}
+
 TEST(UiPty, AnIncompleteLineGetsTheContinuationPromptRatherThanRunning) {
 	// F-35, end to end: Enter asks the syntax layer, and an unterminated quote is
 	// a continuation and not a syntax error.

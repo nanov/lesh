@@ -46,6 +46,7 @@
 #include "ui/completion.h"
 #include "ui/history_search.h"
 #include "leshtl/small_string.h"
+#include "leshtl/string.h"
 
 #include <string_view>
 
@@ -141,6 +142,13 @@ public:
 	// F-40's left prompt, and the continuation an incomplete line gets.
 	virtual void left(tl::small_string& into) const = 0;
 	virtual void continuation(tl::small_string& into) const = 0;
+	// The right prompt (#370), drawn at the right edge of the line the input
+	// starts on. Empty - the default - is none.
+	virtual void right(tl::small_string& into) const { into.clear(); }
+	// Whether the user chose THIS prompt over the native engine's (ADR-0021).
+	// Asked before `left` is rendered, so a prompt that is not going to be
+	// shown never runs its `$( )`. A fixed pair is always a choice.
+	[[nodiscard]] virtual bool chosen() const { return true; }
 };
 
 // The POSIX defaults `shell_state`'s constructor sets. NAMED, because since
@@ -151,25 +159,21 @@ public:
 inline constexpr std::string_view kPosixPrompt = "$ ";
 inline constexpr std::string_view kPosixContinuation = "> ";
 
-// `$PS1` and `$PS2`, AS LITERAL BYTES - and, since #157, AS THE OPT-OUT.
+// zsh's `PROMPT`/`PS1`, `PROMPT2`/`PS2` and `RPROMPT`/`RPS1`, through zsh's
+// prompt expansion (#370, runtime/prompt_escapes.h): `%` escapes, and
+// PROMPT_SUBST, PROMPT_PERCENT and PROMPT_BANG as the shell's options say.
 //
-// NOT WHAT AN INTERACTIVE SHELL SHOWS BY DEFAULT, not any more. §6.10 called
-// `PS1`/`PS2` a transitional stub that the native prompt supersedes, and the
-// owner's ruling on #157 is that the supersession has arrived: a fresh shell
-// paints the native prompt, and this class is what a user who set `$PS1` to
-// something of their own keeps getting. The precedence rule itself lives at the
-// ui layer (`session::refresh_prompt` in session.cpp), which is the only side
-// that can see both the engine and the variables.
+// THE OPT-OUT FROM THE NATIVE PROMPT, as it has been since #157: a fresh shell
+// paints the engine's prompt, and this is what a user who set a prompt variable
+// gets instead. ADR-0021 is the rule, and `chosen` is its question: `PROMPT` or
+// `PROMPT2` assigned, or `PS1`/`PS2` holding something other than the POSIX
+// `$ `/`> ` every `shell_state` is born with. `session::refresh_prompt` asks
+// it, and an explicit `lesh.prompt` configuration outranks it there.
 //
-// NO EXPANSION, and it is a decision rather than an omission. #94 put "PS1
-// expansion, and the owner's caching and pre-compilation ambitions" lesh-side
-// BEHIND this interface, which means it is a change to this class and to nothing
-// else when it lands. Until then `PS1='$ '` prints `$ ` and `PS1='\w$ '` prints
-// `\w$ ` - the bytes the variable holds, unaltered - so nobody can come to
-// depend on a half-implemented expansion vocabulary that the real one would then
-// have to keep. That decision is UNCHANGED by the flip above, and outlives it:
-// an expansion vocabulary is exactly what one does not build for a mechanism
-// that is now the fallback and is documented to be dropped.
+// TWO NAMES, ONE PROMPT. zsh's `PROMPT` and `PS1` are one parameter; lesh's are
+// two variables, and this reads `PROMPT` when it is set and `PS1` when not -
+// the same for `PROMPT2`/`PS2` and `RPROMPT`/`RPS1`. The difference shows only
+// to a user who sets both to different values.
 class shell_prompt_source final : public prompt_source {
 public:
 	explicit shell_prompt_source(const runtime::shell_state& state) noexcept
@@ -177,9 +181,17 @@ public:
 
 	void left(tl::small_string& into) const override;
 	void continuation(tl::small_string& into) const override;
+	void right(tl::small_string& into) const override;
+	[[nodiscard]] bool chosen() const override;
 
 private:
+	// `zsh_name` when set, else `posix_name`, expanded into `into`.
+	void expand(std::string_view zsh_name, std::string_view posix_name,
+	            tl::small_string& into) const;
+
 	const runtime::shell_state* _state;
+	// The render's own buffer, kept so a warm prompt allocates nothing.
+	mutable tl::string _scratch;
 };
 
 // A fixed pair, for `vared` and for the tests.
