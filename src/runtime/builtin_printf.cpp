@@ -197,6 +197,25 @@ arith_value evaluate_operand(engine& e, const char* text) {
 	return arith_value{r.value};
 }
 
+// zsh's commonest operand, a plain decimal - digits, a leading `-` at most, no
+// leading zero - read without the evaluator, which would answer the same.
+bool plain_decimal(const char* text, int64_t& value) noexcept {
+	const bool negative = *text == '-';
+	const std::string_view digits{text + (negative ? 1 : 0)};
+	if (digits.empty() || (digits[0] == '0' && digits.size() > 1))
+		return false;
+	const digit_run run = scan_digits(digits, 10, INT64_MAX);
+	if (run.consumed != digits.size() || run.overflowed)
+		return false;
+	value = negative ? -static_cast<int64_t>(run.value) : static_cast<int64_t>(run.value);
+	return true;
+}
+
+int64_t zsh_integer(engine& e, const char* text) {
+	int64_t value = 0;
+	return plain_decimal(text, value) ? value : evaluate_operand(e, text).as_integer();
+}
+
 // %d and %i, and every `*`: strtoimax, clamped to intmax_t on overflow.
 intmax_t signed_of(engine& e, const char* text) {
 	if (text == nullptr)
@@ -204,7 +223,7 @@ intmax_t signed_of(engine& e, const char* text) {
 	if (quoted_character(text))
 		return character_code(e, text + 1);
 	if (e.zsh)
-		return evaluate_operand(e, text).as_integer();
+		return zsh_integer(e, text);
 	const c_integer n = scan_c_integer(text, numeric_site::printf_argument);
 	const uint64_t limit = numeric_limit(policy_for(numeric_site::printf_argument), n.negative);
 	const bool out_of_range = n.overflowed || n.magnitude > limit;
@@ -226,7 +245,7 @@ uintmax_t unsigned_of(engine& e, const char* text) {
 	if (quoted_character(text))
 		return character_code(e, text + 1);
 	if (e.zsh)
-		return static_cast<uintmax_t>(evaluate_operand(e, text).as_integer());
+		return static_cast<uintmax_t>(zsh_integer(e, text));
 	const c_integer n = scan_c_integer(text, numeric_site::printf_argument);
 	uintmax_t value = 0;
 	if (n.overflowed)
@@ -353,11 +372,47 @@ scratch& buffers() {
 	return s;
 }
 
+// ONE CONVERSION'S C SPEC, built as the format is read: a fixed buffer, since
+// a spec is a handful of bytes and this is printf's hot loop. One longer than
+// the buffer - a run of flags no format needs - is refused as a directive.
+class spec_buffer {
+public:
+	void assign(char c) noexcept {
+		_size = 1;
+		_text[0] = c;
+		_text[1] = '\0';
+	}
+	void append(std::string_view text) noexcept {
+		if (_size + text.size() >= sizeof(_text)) {
+			_overflowed = true;
+			return;
+		}
+		std::memcpy(_text + _size, text.data(), text.size());
+		_size += text.size();
+		_text[_size] = '\0';
+	}
+	void push_back(char c) noexcept { append(std::string_view{&c, 1}); }
+	void resize(size_t size) noexcept {
+		_size = size;
+		_text[_size] = '\0';
+	}
+	[[nodiscard]] char back() const noexcept { return _text[_size - 1]; }
+	[[nodiscard]] char* data() noexcept { return _text; }
+	[[nodiscard]] size_t size() const noexcept { return _size; }
+	[[nodiscard]] const char* c_str() const noexcept { return _text; }
+	[[nodiscard]] bool overflowed() const noexcept { return _overflowed; }
+
+private:
+	char _text[64];
+	size_t _size = 0;
+	bool _overflowed = false;
+};
+
 // %b with its flags, width and precision. The C library cannot format bytes that
 // may hold a NUL, so this is dash's trick: format a run of `X`s of the same
 // length, then lay the real bytes over the run. The run is the only `X` in the
 // result - padding is spaces or zeros - so the first one found is where it is.
-[[nodiscard]] bool put_b(sink& out, tl::small_string& spec, const int* stars, int count,
+[[nodiscard]] bool put_b(sink& out, spec_buffer& spec, const int* stars, int count,
                          std::string_view bytes) {
 	if (spec.size() == 2) {   // a bare `%b`: nothing to pad or cut
 		out.put(bytes);
@@ -394,9 +449,10 @@ enum class pass {
 // `$`. Zero when `f` has none. The number saturates, so an absurd one is simply
 // out of range.
 size_t argument_number(const char*& f) noexcept {
-	const digit_run run = scan_digits(std::string_view{f}, 10, UINT32_MAX);
-	if (run.consumed == 0 || f[run.consumed] != '$')
-		return 0;
+	const size_t digits = std::strspn(f, "0123456789");
+	if (digits == 0 || f[digits] != '$')
+		return 0;   // a width, not an argument number: the common case
+	const digit_run run = scan_digits(std::string_view{f, digits}, 10, UINT32_MAX);
 	f += run.consumed + 1;
 	return static_cast<size_t>(run.value);
 }
@@ -408,7 +464,8 @@ bool star_argument(engine& e, const char*& f, const char*& text, bool& present) 
 	present = true;
 	if (e.zsh) {
 		const char* at = f;
-		const digit_run run = scan_digits(std::string_view{at}, 10, UINT32_MAX);
+		const digit_run run =
+			scan_digits(std::string_view{at, std::strspn(at, "0123456789")}, 10, UINT32_MAX);
 		if (run.consumed != 0 && at[run.consumed] == '$') {
 			f += run.consumed + 1;
 			const size_t n = static_cast<size_t>(run.value);
@@ -433,7 +490,7 @@ bool star_argument(engine& e, const char*& f, const char*& text, bool& present) 
 
 // ONE PASS OVER THE FORMAT, consuming arguments as its conversions ask.
 pass run_format(engine& e, const char* format, sink& out) {
-	tl::small_string spec;   // one conversion: short enough for the inline buffer
+	spec_buffer spec;
 	// `j` before the conversion letter, for an intmax_t argument.
 	const auto widen = [&spec] {
 		const char letter = spec.back();
@@ -478,6 +535,15 @@ pass run_format(engine& e, const char* format, sink& out) {
 			++f;
 			continue;
 		}
+		// A bare `%s`, the commonest directive there is: the argument as it
+		// stands, with no spec to build and no trip through the C library.
+		if (*f == 's') {
+			++f;
+			const char* text = e.take();
+			if (text != nullptr)
+				out.put(text);
+			continue;
+		}
 
 		// zsh's `N$`, then flags, then a width or `*`, then `.` and a precision or
 		// `*` - each `*` consuming an argument as it is met, before the conversion
@@ -496,7 +562,7 @@ pass run_format(engine& e, const char* format, sink& out) {
 				f = at;
 			}
 		}
-		spec.assign(std::string_view{"%"});
+		spec.assign('%');
 		const size_t flags = std::strspn(f, e.zsh ? "#-+ 0'" : "#-+ 0");
 		spec.append(std::string_view{f, flags});
 		f += flags;
@@ -546,6 +612,10 @@ pass run_format(engine& e, const char* format, sink& out) {
 		}
 		++f;
 		spec.push_back(conversion);
+		if (spec.overflowed() || spec.size() > 48) {   // room left for widen's `j`
+			warn(e, true, "%.*s: invalid directive", static_cast<int>(f - start), start);
+			return pass::failed;
+		}
 		const auto argument = [&e, position]() -> const char* {
 			if (position == 0)
 				return e.take();
@@ -659,11 +729,21 @@ pass run_format(engine& e, const char* format, sink& out) {
 	return pass::done;
 }
 
-// A format that could hold a `%n`, which makes each pass write into a string
-// first so the directive can count it. Conservative: any `n` after a `%`.
+// A format that holds a `%n`, which makes each pass write into a string first
+// so the directive can count it. Not every `n` after a `%`: a `\n` is in
+// nearly every format, and would send every pass through the copy.
 bool may_count(const char* format) noexcept {
-	const char* percent = std::strchr(format, '%');
-	return percent != nullptr && std::strchr(percent, 'n') != nullptr;
+	for (const char* f = std::strchr(format, '%'); f != nullptr; f = std::strchr(f, '%')) {
+		++f;
+		if (*f == '%') {
+			++f;
+			continue;
+		}
+		f += std::strspn(f, "0123456789$#-+ '.*lLh");
+		if (*f == 'n')
+			return true;
+	}
+	return false;
 }
 
 } // namespace
