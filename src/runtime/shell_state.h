@@ -150,6 +150,10 @@ public:
 		return read_number(name, ignored);
 	}
 	[[nodiscard]] int64_t read_number(std::string_view name, bool& is_set) const override;
+	[[nodiscard]] uint8_t arithmetic_mode() const noexcept override {
+		return (_options.on(zsh_opt::opt::octalzeroes) ? arith_octal_zeroes : 0) |
+		       arith_c_precedences;
+	}
 	bool set(std::string_view name, int64_t value) override;
 	[[nodiscard]] bool defined(std::string_view name) const override {
 		std::string_view ignored;

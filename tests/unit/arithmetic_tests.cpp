@@ -15,6 +15,8 @@ public:
 	std::map<std::string, int64_t> values;
 	// Names that refuse a write, standing in for a readonly variable.
 	std::set<std::string> refusing;
+	uint8_t mode = arith_octal_zeroes | arith_c_precedences;
+	uint8_t arithmetic_mode() const noexcept override { return mode; }
 	int64_t get(std::string_view name) const override {
 		const auto it = values.find(std::string(name));
 		return it == values.end() ? 0 : it->second;
@@ -57,6 +59,15 @@ TEST_F(ArithmeticTest, BasesFollowC) {
 	EXPECT_EQ(eval("0X1F"), 31);
 	EXPECT_EQ(eval("010"), 8) << "a leading zero is octal";
 	EXPECT_EQ(eval("10"), 10);
+}
+
+// Without octalzeroes, zsh's default, a leading zero is decimal (#339).
+TEST_F(ArithmeticTest, LeadingZeroIsDecimalWithoutOctalZeroes) {
+	vars.mode = arith_c_precedences;
+	EXPECT_EQ(eval("010"), 10);
+	EXPECT_EQ(eval("-010 + 08"), -2);
+	EXPECT_EQ(eval("0x10"), 16) << "hex is unaffected";
+	EXPECT_EQ(eval("0"), 0);
 }
 
 TEST_F(ArithmeticTest, PrecedenceIsCs) {

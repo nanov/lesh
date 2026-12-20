@@ -243,7 +243,8 @@ struct assignment_token {
 class evaluator {
 public:
 	evaluator(std::string_view text, arithmetic_variables& vars) noexcept
-		: _p(text.data()), _end(text.data() + text.size()), _vars(vars) {}
+		: _p(text.data()), _end(text.data() + text.size()), _vars(vars),
+		  _mode(vars.arithmetic_mode()) {}
 
 	arithmetic_result run() noexcept {
 		const int64_t value = parse_comma();
@@ -259,6 +260,7 @@ private:
 	const char* _p;
 	const char* _end;
 	arithmetic_variables& _vars;
+	uint8_t _mode;
 	bool _failed = false;
 	bool _refused = false;
 	// False while parsing an operand a short-circuit skipped. See the note above
@@ -657,11 +659,13 @@ private:
 
 	int64_t parse_number() noexcept {
 		// C bases, as POSIX requires: 0x hex, leading 0 octal, otherwise decimal.
+		// Without octalzeroes a leading 0 is decimal, as in zsh (#339).
 		uint64_t base = 10;
 		if (peek() == '0' && (peek(1) == 'x' || peek(1) == 'X')) {
 			base = 16;
 			_p += 2;
-		} else if (peek() == '0' && peek(1) >= '0' && peek(1) <= '7') {
+		} else if (peek() == '0' && peek(1) >= '0' && peek(1) <= '7' &&
+		           (_mode & arith_octal_zeroes) != 0) {
 			base = 8;
 			++_p;
 		}

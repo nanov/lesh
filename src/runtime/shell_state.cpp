@@ -836,6 +836,19 @@ tl::string shell_state::logical_working_directory() const {
 	return here;
 }
 
+namespace {
+// Whether parse_integer's C bases read `text` as octal: blanks, a sign, then a
+// `0` and an octal digit.
+bool reads_as_octal(std::string_view text) noexcept {
+	size_t at = 0;
+	while (at < text.size() && (text[at] == ' ' || text[at] == '\t' || text[at] == '\n'))
+		++at;
+	if (at < text.size() && (text[at] == '-' || text[at] == '+'))
+		++at;
+	return at + 1 < text.size() && text[at] == '0' && text[at + 1] >= '0' && text[at + 1] <= '7';
+}
+} // namespace
+
 int64_t shell_state::read_number(std::string_view name, bool& is_set) const {
 	std::string_view text;
 	is_set = lookup(name, text);
@@ -870,7 +883,13 @@ int64_t shell_state::read_number(std::string_view name, bool& is_set) const {
 	//
 	// numeric_result::value is zero for the first and the clamped bound for the
 	// second, so neither needs a branch here.
-	return parse_integer(text, numeric_site::variable_as_number).value;
+	const numeric_result r = parse_integer(text, numeric_site::variable_as_number);
+	// Without octalzeroes a value's leading 0 is decimal too, as a literal's is
+	// (#339): x=010 is ten. Only a value that read as octal is read again.
+	if (!_options.on(zsh_opt::opt::octalzeroes) && r.status == numeric_parse::ok &&
+	    reads_as_octal(text)) [[unlikely]]
+		return parse_integer(text, numeric_site::test_operand).value;
+	return r.value;
 }
 
 bool shell_state::set(std::string_view name, int64_t value) {

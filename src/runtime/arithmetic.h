@@ -16,10 +16,26 @@ namespace lesh::runtime {
 // Reading and writing variables during evaluation. Arithmetic both reads
 // (`$((i + 1))`) and ASSIGNS (`$((i = 3))`, `$((i += 1))`), which is why this is
 // its own port rather than the expander's read-only parameter_source.
+// zsh's options that change what an expression MEANS, as the port reports
+// them. Both are on for a port that says nothing, which is C's reading and
+// POSIX's: the sh and bash presets set both, the lesh and zsh presets neither.
+enum arithmetic_mode : uint8_t {
+	// A leading `0` makes a constant octal (#339). Off, `010` is ten.
+	arith_octal_zeroes = 1u << 0,
+	// C's precedence table (#340). Off, zsh's own, which binds the shifts and
+	// the bitwise operators tighter than `**` and `*`, and `**` looser than
+	// them; see arithmetic.cpp.
+	arith_c_precedences = 1u << 1,
+};
+
 class arithmetic_variables {
 public:
 	virtual ~arithmetic_variables() = default;
 	LESH_TL_CLASS_HEAP
+	// Read once per evaluation.
+	[[nodiscard]] virtual uint8_t arithmetic_mode() const noexcept {
+		return arith_octal_zeroes | arith_c_precedences;
+	}
 	// An unset or non-numeric variable evaluates to 0 rather than erroring, which
 	// is what makes `i=$((i+1))` work without initialising i first.
 	[[nodiscard]] virtual int64_t get(std::string_view name) const = 0;
