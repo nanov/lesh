@@ -314,6 +314,7 @@ TEST_F(ExecutorTest, WaitOnANonChildReportsTheStatusPosixDefines) {
 }
 
 TEST_F(ExecutorTest, AFileDescriptorTooLargeToBeOneIsRefusedLikeAnyOtherBadFd) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// ISSUE #62. The `>&n` parser accumulated into an unbounded `int`, so
 	// `>&99999999999999999999` overflowed it - undefined behaviour, and an abort
 	// under the debug preset's UBSan.
@@ -413,6 +414,7 @@ TEST_F(ExecutorTest, AnInterruptNoticedInALoopConditionLeavesTheStatusAt130) {
 }
 
 TEST_F(ExecutorTest, ExecRedirectionFailureIsFatalToANonInteractiveShell) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// A redirection error on a SPECIAL builtin kills a non-interactive shell.
 	// dash exits 2 here, for both a missing file and a closed fd.
 	EXPECT_EQ(run("exec </nonexistent/file/xyz; exit 42"), 2);
@@ -517,12 +519,14 @@ TEST_F(ExecutorTest, APrefixAssignmentAlwaysReachedABuiltinOutsideAStage) {
 // ctest on Linux does - its LastTest.log is fd 3 in the test (#246).
 
 TEST_F(ExecutorTest, ARedirectionOnAGroupingClosesTheFdItOpened) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// The bug in one line: `3>&2` opens fd 3 for the group, the group ends, and
 	// `>&3` afterwards must fail. It printed `foo` and reported success.
 	EXPECT_EQ(run("exec 3>&-; { :; } 3>&2; /bin/echo foo >&3"), 2);
 }
 
 TEST_F(ExecutorTest, ARedirectionOnALoopClosesTheFdItOpened) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// Loops reach the same save/restore path through the synthesised brace group,
 	// so they leaked identically.
 	EXPECT_EQ(run("exec 3>&-; for i in 1; do :; done 3>&2; /bin/echo x >&3"), 2);
@@ -530,10 +534,12 @@ TEST_F(ExecutorTest, ARedirectionOnALoopClosesTheFdItOpened) {
 }
 
 TEST_F(ExecutorTest, ARedirectionOnAFunctionCallClosesTheFdItOpened) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	EXPECT_EQ(run("exec 3>&-; f() { :; }; f 3>&2; /bin/echo x >&3"), 2);
 }
 
 TEST_F(ExecutorTest, ARedirectionOnABuiltinClosesTheFdItOpened) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	EXPECT_EQ(run("exec 3>&-; cd . 3>&2; /bin/echo x >&3"), 2);
 }
 
@@ -565,6 +571,7 @@ TEST_F(ExecutorTest, TheSavedCopyIsOutOfReachOfALaterRedirection) {
 }
 
 TEST_F(ExecutorTest, ARedirectionFailureReportsTwo) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// dash answers 2 in every position; lesh answered 1, which is also what a
 	// command that ran and failed reports.
 	EXPECT_EQ(run("/bin/echo x < /_lesh_no_such_file_"), 2);
@@ -575,6 +582,7 @@ TEST_F(ExecutorTest, ARedirectionFailureReportsTwo) {
 }
 
 TEST_F(ExecutorTest, ARedirectionToAnFdTheSystemCannotHaveFails) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// The file opens, but dup2 onto INT_MAX cannot succeed on any system: the
 	// redirection did not happen, and output aimed at that fd must not quietly
 	// go to wherever the command's fd already pointed. bash reports `Bad file
@@ -641,6 +649,7 @@ TEST_F(ExecutorTest, AForkThatFailsIsReportedAndFailsTheConstruct) {
 }
 
 TEST_F(ExecutorTest, ARedirectionFailureOnASpecialBuiltinExitsANonInteractiveShell) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// POSIX 2.8.1, and dash agrees: `: </missing` exits 2 without reaching the
 	// next command, while the same redirection on a regular builtin does not.
 	EXPECT_EQ(run(": < /_lesh_no_such_file_; exit 42"), 2);
@@ -659,6 +668,7 @@ TEST_F(ExecutorTest, ClosingAnFdThatWasNeverOpenIsNotAnError) {
 }
 
 TEST_F(ExecutorTest, ClosingStdoutMakesABuiltinThatWritesFail) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// dash reports `echo: I/O error` and 1. lesh reported success AND printed the
 	// bytes later, because a failed flush leaves them in the stdio buffer and the
 	// next flush ran after restore_fds had put the shell's own fd 1 back.
@@ -703,6 +713,7 @@ TEST_F(ExecutorTest, ASilentBuiltinsDiagnosticKeepsItsPlaceAmongWrittenOutput) {
 }
 
 TEST_F(ExecutorTest, ASilentBuiltinWithARedirectionStillTakesTheFullPath) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// `: >file` must still create the file, and a silent builtin on a closed
 	// stdout is not an error: it wrote nothing to fail.
 	const std::string path = scratch.file("silent_redirect.txt");
@@ -719,6 +730,7 @@ TEST_F(ExecutorTest, ASilentBuiltinWithARedirectionStillTakesTheFullPath) {
 }
 
 TEST_F(ExecutorTest, ACommandThatIsOnlyRedirectionsStillPerformsThem) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// POSIX 2.9.1: no command name does not mean no redirections. lesh dropped
 	// them entirely, so `>file` never created the file and `<missing` never failed.
 	const std::string path = scratch.file("bare_redirect.txt");
@@ -759,6 +771,7 @@ TEST_F(ExecutorTest, ASubstitutionInAWordAheadOfABareRedirectionAlreadyWorked) {
 }
 
 TEST_F(ExecutorTest, ABareRedirectionWithNoSubstitutionIsZero) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	const std::string path = scratch.file("bare_redirect_no_sub.txt");
 	std::remove(path.c_str());
 	EXPECT_EQ(run("> " + path), 0);
@@ -766,6 +779,7 @@ TEST_F(ExecutorTest, ABareRedirectionWithNoSubstitutionIsZero) {
 }
 
 TEST_F(ExecutorTest, ABareRedirectionReportsItsOperandsSubstitutionStatus) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	const std::string path = scratch.file("bare_redirect_operand_sub.txt");
 	std::remove(path.c_str());
 	EXPECT_EQ(run("> " + path + "$(exit 17)"), 17);
@@ -927,6 +941,7 @@ TEST_F(ExecutorTest, AHereStringUnderTheShPreset) {
 // alike, and with no writer process for either. A TMPDIR that cannot hold it
 // fails the redirection; a short text never needs it.
 TEST_F(ExecutorTest, ATextLargerThanAPipeGoesThroughAFile) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	const int before = lowest_free_fd();
 	const std::string tmp = scratch.file("tmp");
 	ASSERT_EQ(::mkdir(tmp.c_str(), 0700), 0);
@@ -947,6 +962,7 @@ TEST_F(ExecutorTest, ATextLargerThanAPipeGoesThroughAFile) {
 }
 
 TEST_F(ExecutorTest, DuplicatingADescriptorChecksItsAccessMode) {
+	state.install_emulation({emulation::sh, true});  // POSIX's answer
 	// POSIX 2.7.5/2.7.6: `>&n` requires n open for output and `<&n` for input.
 	// dup2 cannot tell, so `3</dev/null >&3` aimed a read-only fd at stdout and
 	// succeeded - in lesh and in dash, which fails redir-p.tst for it.

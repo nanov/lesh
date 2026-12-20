@@ -166,12 +166,31 @@ bool special_tie(std::string_view name, std::string_view& scalar,
 	return false;
 }
 
+bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
+	static constexpr std::array<std::pair<std::string_view, std::string_view>, 6> kPairs = {{
+		{"PS1", "PROMPT"}, {"PS2", "PROMPT2"}, {"PS3", "PROMPT3"},
+		{"PS4", "PROMPT4"}, {"RPS1", "RPROMPT"}, {"RPS2", "RPROMPT2"},
+	}};
+	for (const auto& [posix, zsh] : kPairs) {
+		if (name == posix) {
+			partner = zsh;
+			return true;
+		}
+		if (name == zsh) {
+			partner = posix;
+			return true;
+		}
+	}
+	return false;
+}
+
 // Whether `name` is one a write must do more than store (#327): the line
 // editor's four (editor_console::variable_named), OPTIND, PATH, FUNCNEST, the
 // history settings (is_count_variable, is_history_setting), the editor's
 // WORDCHARS (is_editor_setting, #374), the colour variables
-// (is_terminal_setting, #377) and both sides of
-// zsh's special ties (special_tie, #367). The exact set
+// (is_terminal_setting, #377), both sides of
+// zsh's special ties (special_tie, #367) and both names of a prompt
+// (prompt_partner). The exact set
 // rather than a looser precheck, and every name added to any of those lists
 // must be added here, or its hook stops running on assignment.
 //
@@ -186,17 +205,22 @@ bool special_tie(std::string_view name, std::string_view& scalar,
 // #322 loop 0.3% (#367).
 [[gnu::always_inline]] bool has_write_hook(std::string_view name) noexcept {
 	switch (name.size()) {
-		case 4:  return name == "PATH" || name == "path" || name == "TERM";
+		case 3:  return name[0] == 'P' && name[1] == 'S' && name[2] >= '1' && name[2] <= '4';
+		case 4:
+			return name == "PATH" || name == "path" || name == "TERM" || name == "RPS1" ||
+			       name == "RPS2";
 		case 5:  return name == "FPATH" || name == "fpath";
 		case 6:
 			return name == "OPTIND" || name == "BUFFER" || name == "CURSOR" ||
-			       name == "CDPATH" || name == "cdpath";
+			       name == "CDPATH" || name == "cdpath" || name == "PROMPT";
 		case 7:
 			return name == "LBUFFER" || name == "RBUFFER" || name == "MANPATH" ||
-			       name == "manpath";
+			       name == "manpath" || name == "PROMPT2" || name == "PROMPT3" ||
+			       name == "PROMPT4" || name == "RPROMPT";
 		case 8:
 			return name == "FUNCNEST" || name == "SAVEHIST" || name == "HISTSIZE" ||
-			       name == "MAILPATH" || name == "mailpath" || name == "NO_COLOR";
+			       name == "MAILPATH" || name == "mailpath" || name == "NO_COLOR" ||
+			       name == "RPROMPT2";
 		case 9:  return name == "WORDCHARS" || name == "COLORTERM";
 		case 11: return name == "MODULE_PATH" || name == "module_path";
 		case 12: return name == "LESH_HISTDIR";
@@ -299,6 +323,24 @@ shell_state::shell_state() {
 	_vars.insert_or_assign("PS1", variable{"$ ", false});
 	_vars.insert_or_assign("PS2", variable{"> ", false});
 	_vars.insert_or_assign("PS4", variable{"+ ", false});
+	// zsh's PROMPT, PROMPT2 and PROMPT4 are PS1, PS2 and PS4 by other names
+	// (prompt_partner), which the sh, ksh and bash presets take away again. An
+	// inherited PROMPT names the prompt, as it does in zsh.
+	for (const std::string_view posix : {std::string_view{"PS1"}, std::string_view{"PS2"},
+	                                     std::string_view{"PS4"}}) {
+		std::string_view zsh;
+		(void)write_hooks::prompt_partner(posix, zsh);
+		if (const variable* inherited = _vars.find(zsh); inherited != nullptr) {
+			const tl::string text{inherited->value.view()};
+			_vars.insert_or_assign(posix, variable{text.view(), false});
+		} else {
+			const tl::string text{_vars.find(posix)->value.view()};
+			_vars.try_emplace(zsh, text.view(), false);
+		}
+	}
+	// zsh's null commands, which the sh, ksh and bash presets take away again.
+	_vars.try_emplace("NULLCMD", std::string_view{"cat"}, false);
+	_vars.try_emplace("READNULLCMD", std::string_view{"more"}, false);
 
 	// PWD, which #42 left to #46's author and #51 closed. POSIX 2.5.3 makes setting
 	// it the SHELL's job at initialization: from the environment only when the
@@ -3099,6 +3141,9 @@ bool shell_state::tie_for(std::string_view name, const variable* v, bool hooked,
 [[gnu::noinline]] shell_state::write_outcome
 shell_state::write_slow(variable& v, std::string_view name, std::string_view value,
                         const origin* where, bool hooked) {
+	if (std::string_view partner;
+	    hooked && _special_ties && write_hooks::prompt_partner(name, partner)) [[unlikely]]
+		return write_prompt_pair(name, value, where, partner);
 	if (tie_view t; tie_for(name, &v, hooked, t)) {
 		if (where != nullptr)
 			v.where = *where;
@@ -3111,10 +3156,47 @@ shell_state::write_slow(variable& v, std::string_view name, std::string_view val
 	return set_with_attributes(v, name, value) ? write_outcome::written : write_outcome::refused;
 }
 
+// zsh's prompt pairs are one parameter (prompt_partner): a write to either
+// name is a write to both. Each name keeps its own export flag, and an unset
+// of one leaves the other, as in zsh. The partner is written first: making
+// either may move the table, so neither is held across the other's write.
+[[gnu::noinline]] shell_state::write_outcome
+shell_state::write_prompt_pair(std::string_view name, std::string_view value,
+                               const origin* where, std::string_view partner) {
+	const tl::string text{value};
+	for (const std::string_view one : {partner, name}) {
+		variable* v = _vars.find(one);
+		if (v == nullptr) {
+			v = _vars.try_emplace(one, std::string_view{}, _options.all_export).first;
+		} else if (v->readonly) {
+			if (one == partner)
+				continue;
+			return write_outcome::refused;
+		}
+		if (one == name && where != nullptr)
+			v->where = *where;
+		if ((v->attrs & kValueAttributes) != 0) {
+			if (!set_with_attributes(*v, one, text.view()) && one == name)
+				return write_outcome::refused;
+			continue;
+		}
+		const bool unchanged = in_environment(*v) && v->value == text.view();
+		if (v->array_slot != 0)
+			release_array(*v);
+		v->value = text.view();
+		v->exported = v->exported || _options.all_export;
+		v->assigned = true;
+		note_write(v->exported && !unchanged);
+	}
+	return write_outcome::written;
+}
+
 // A special tie's side made again after an unset.
 [[gnu::noinline]] shell_state::write_outcome
 shell_state::create_tied(std::string_view name, std::string_view value, const origin* where,
                          bool exported) {
+	if (std::string_view partner; _special_ties && write_hooks::prompt_partner(name, partner))
+		return write_prompt_pair(name, value, where, partner);
 	tie_view t;
 	if (!tie_for(name, nullptr, true, t))
 		return write_outcome::plain;
@@ -3323,6 +3405,18 @@ void shell_state::untie_specials() noexcept {
 	if (!_special_ties)
 		return;
 	_special_ties = false;
+	for (const std::string_view name : {"NULLCMD", "READNULLCMD", "PROMPT", "PROMPT2", "PROMPT4"})
+		if (const auto v = _vars.find(name); v != nullptr && !v->exported)
+			erase_variable(v);
+	// An inherited PROMPT is a plain variable there, and named no prompt.
+	for (const auto& [posix, seeded] : {std::pair<std::string_view, std::string_view>{"PS1", "$ "},
+	                                    {"PS2", "> "}, {"PS4", "+ "}}) {
+		std::string_view zsh;
+		(void)write_hooks::prompt_partner(posix, zsh);
+		if (const auto v = _vars.find(zsh); v != nullptr && v->exported)
+			if (const auto p = _vars.find(posix); p != nullptr)
+				p->value = seeded;
+	}
 	// The arrays tie_specials made: under sh, ksh and bash they are no names.
 	for (const auto& p : write_hooks::kSpecialTies) {
 		if (const auto av = _vars.find(p.array); av != nullptr && av->array_slot != 0) {
@@ -3487,6 +3581,10 @@ bool shell_state::make_local(std::string_view name) {
 	// makes PATH empty.
 	if (!made || !has_write_hook(name)) [[likely]]
 		return made;
+	if (std::string_view partner; _special_ties && write_hooks::prompt_partner(name, partner)) {
+		(void)make_local_one(partner);
+		return made;
+	}
 	tie_view t;
 	if (!tie_for(name, nullptr, true, t))
 		return made;

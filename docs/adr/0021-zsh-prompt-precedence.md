@@ -53,10 +53,22 @@ with zsh, which the user may not have written with lesh in mind. A user who
 wants the zsh prompt in lesh removes the `lesh.prompt` call; a user who wants
 the engine does not have to edit a file zsh also reads.
 
-**`PROMPT` and `PS1` are two variables.** In zsh they are one parameter. lesh
-reads `PROMPT` when it is set and `PS1` when not (and the same for the other
-pairs). Tying them in the variable table would touch every write path; the
-difference shows only to a user who sets both to different values.
+**`PROMPT` and `PS1` are one parameter** (amended by #379). In zsh,
+`PROMPT`/`PS1`, `PROMPT2`/`PS2`, `PROMPT3`/`PS3`, `PROMPT4`/`PS4`,
+`RPROMPT`/`RPS1` and `RPROMPT2`/`RPS2` are pairs of names for one value, and
+lesh now stores both names and writes both on every write
+(`write_hooks::prompt_partner`, reached through `has_write_hook`, so a read
+costs nothing and only a write to one of these twelve names does more than
+store). `local` of one name makes both local. Unsetting one name leaves the
+other, as in zsh. The startup seeding copies `PS1`, `PS2` and `PS4` into
+`PROMPT`, `PROMPT2` and `PROMPT4`, or copies an inherited `PROMPT` into
+`PS1`. Under the sh, ksh and bash presets the pairs are not tied and the zsh
+names are not seeded: only `PS1`, `PS2` and `PS4` exist.
+
+Rule 2's "chose" therefore compares values: the prompt reads `PROMPT`, else
+`PS1`, and that value differing from `$ ` (or `PROMPT2`, else `PS2`, differing
+from `> `) is the choice. A set `PROMPT` alone no longer counts, because the
+seeding sets it.
 
 **Bytes.** Colours and attributes are written as xterm SGR, independent of
 `$TERM`: `%b` is `ESC[22m` where zsh writes terminfo's `sgr0` and replays the
@@ -73,7 +85,8 @@ column before it. It stays in the scrollback after Enter unless
 
 - `PS1='$ '` typed deliberately still reads as "no choice" (#157's accepted
   imprecision), and so does an inherited `PS1`, which the seeding overrides.
-  An exported `PROMPT` in the environment does count as a choice.
+  An exported `PROMPT` in the environment counts as a choice unless it is
+  `$ `: it becomes `PS1` too.
 - Under `emulate sh` PROMPT_PERCENT is off and PROMPT_SUBST on, so a `PS1`
   gets POSIX's parameter expansion and no `%` escapes, as zsh's sh emulation
   gives it.

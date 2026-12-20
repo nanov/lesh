@@ -14,6 +14,10 @@ namespace {
 
 constexpr bool is_blank(char c) noexcept { return c == ' ' || c == '\t'; }
 constexpr bool is_digit(char c) noexcept { return c >= '0' && c <= '9'; }
+constexpr bool is_name_start(char c) noexcept {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+constexpr bool is_name_char(char c) noexcept { return is_name_start(c) || is_digit(c); }
 
 // What a word byte tells the flags, read with ONE table load per byte (#283).
 // A `byte_expands` byte means expansion or quote removal has work to do, and
@@ -951,8 +955,17 @@ token lexer::lex_operator() noexcept {
 			return emit(token_kind::pipe, at1);
 		case '&':
 			if (c1 == '&') return emit(token_kind::and_if, at2);
-			if (c1 == '>' && _amp_redirects) [[unlikely]]
-				return c2 == '>' ? emit(token_kind::amp_dgreat, at3) : emit(token_kind::amp_great, at2);
+			if (c1 == '>' && _amp_redirects) [[unlikely]] {
+				if (c2 == '>') {
+					// zsh's `&>>|` and `&>>!`: append whatever noclobber says.
+					if (_zsh_operators && (char_at(at3) == '|' || char_at(at3) == '!'))
+						return emit(token_kind::amp_dgreat_clobber, past_continuations(at3 + 1));
+					return emit(token_kind::amp_dgreat, at3);
+				}
+				if (_zsh_operators && (c2 == '|' || c2 == '!'))
+					return emit(token_kind::amp_clobber, at3);
+				return emit(token_kind::amp_great, at2);
+			}
 			if ((c1 == '|' || c1 == '!') && _zsh_operators) [[unlikely]]
 				return emit(token_kind::amp, at2);
 			return emit(token_kind::amp, at1);
@@ -976,6 +989,24 @@ token lexer::lex_operator() noexcept {
 			if (c1 == '>') return emit(token_kind::less_great, at2);
 			return emit(token_kind::less, at1);
 		case '>':
+			// zsh's clobbering and both-descriptor spellings (#379): `>!` is
+			// `>|`; `>>|` and `>>!` append and may create under noclobber;
+			// `>&|` `>&!` are `&>|`; `>>&` is `&>>`, and `>>&|` `>>&!` are
+			// `&>>|`. Only in zsh's grammar: sh and bash read `>!x` as a file
+			// named `!x`, and `>&|` as `>&` then a pipe.
+			if (_zsh_operators) [[unlikely]] {
+				const char c3 = char_at(at3);
+				if (c1 == '!') return emit(token_kind::clobber, at2);
+				if (c1 == '>' && (c2 == '|' || c2 == '!'))
+					return emit(token_kind::dgreat_clobber, at3);
+				if (c1 == '>' && c2 == '&') {
+					if (c3 == '|' || c3 == '!')
+						return emit(token_kind::amp_dgreat_clobber, past_continuations(at3 + 1));
+					return emit(token_kind::amp_dgreat, at3);
+				}
+				if (c1 == '&' && (c2 == '|' || c2 == '!'))
+					return emit(token_kind::amp_clobber, at3);
+			}
 			if (c1 == '>') return emit(token_kind::dgreat, at2);
 			if (c1 == '&') return emit(token_kind::great_and, at2);
 			if (c1 == '|') return emit(token_kind::clobber, at2);
@@ -1673,6 +1704,29 @@ token lexer::next(lex_mode mode) noexcept {
 				t.flags |= flag_preceded_by_blank;
 			_position = ahead;
 			return t;
+		}
+	}
+
+	// zsh's and bash's `{name}>file`: a brace-wrapped identifier right before a
+	// redirection operator names a VARIABLE the shell puts a fresh descriptor
+	// in. Not in sh, where dash reads a word `{name}`.
+	if (mode == lex_mode::command && c == '{' && _amp_redirects) [[unlikely]] {
+		uint32_t ahead = _position + 1;
+		if (ahead < _source.size() && (is_name_start(_source[ahead]))) {
+			while (ahead < _source.size() && is_name_char(_source[ahead]))
+				++ahead;
+			if (ahead + 1 < _source.size() && _source[ahead] == '}' &&
+			    (_source[ahead + 1] == '<' || _source[ahead + 1] == '>')) {
+				token t;
+				t.kind = token_kind::io_varname;
+				t.offset = _position;
+				t.length = ahead + 1 - _position;
+				t.flags |= flag_literal;
+				if (skipped)
+					t.flags |= flag_preceded_by_blank;
+				_position = ahead + 1;
+				return t;
+			}
 		}
 	}
 

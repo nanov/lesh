@@ -72,6 +72,10 @@ namespace write_hooks {
 // mailpath. True for either side, with both names given back.
 [[nodiscard]] bool special_tie(std::string_view name, std::string_view& scalar,
                                std::string_view& array) noexcept;
+// zsh's prompt pairs: PS1 and PROMPT, PS2 and PROMPT2, PS3 and PROMPT3, PS4
+// and PROMPT4, RPS1 and RPROMPT, RPS2 and RPROMPT2 - one parameter under two
+// names. True for either name, with the other given back.
+[[nodiscard]] bool prompt_partner(std::string_view name, std::string_view& partner) noexcept;
 // The one test set_variable makes of every name: true for each name of
 // editor_console::variable_named, is_count_variable, is_history_setting,
 // is_editor_setting, is_terminal_setting, special_tie, and OPTIND, PATH and
@@ -884,6 +888,14 @@ public:
 	void set_zsh_frame(zsh_frame frame) noexcept { _zsh_frame = frame; }
 	[[nodiscard]] std::string_view origin_file() const noexcept {
 		return _origin_file.empty() ? std::string_view{_script_name} : _origin_file;
+	}
+	// zsh's name for `-c` text in a diagnostic: the shell's own, whatever $0
+	// is - `zsh:1:`. lesh's is the last component of argv[0].
+	void set_command_string_name(std::string_view name) { _command_string_name.assign(name); }
+	[[nodiscard]] std::string_view zsh_origin_file() const noexcept {
+		return _origin_file.empty() && !_command_string_name.empty()
+		           ? std::string_view{_command_string_name}
+		           : origin_file();
 	}
 
 	// Where the running command sits in the text the user typed, as 1-based line
@@ -1986,6 +1998,9 @@ private:
 	[[nodiscard]] write_outcome write_slow(variable& v, std::string_view name,
 	                                       std::string_view value, const origin* where,
 	                                       bool hooked);
+	// Both names of a prompt pair, written as one (see prompt_partner).
+	[[nodiscard]] write_outcome write_prompt_pair(std::string_view name, std::string_view value,
+	                                              const origin* where, std::string_view partner);
 	[[nodiscard]] write_outcome create_tied(std::string_view name, std::string_view value,
 	                                        const origin* where, bool exported);
 	// After any Array write: the scalar follows when `v` is tied.
@@ -2244,6 +2259,7 @@ private:
 	// this literal is never what a running shell reports. It WAS, for every
 	// invocation that named no command_file, which is issue #43.
 	lesh::tl::string _script_name{std::string_view{"lesh"}};
+	lesh::tl::string _command_string_name;
 	std::string_view _argzero;
 	// Where the running command begins. See set_command_origin.
 	const syntax::tree* _origin = nullptr;

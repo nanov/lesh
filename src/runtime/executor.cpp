@@ -583,6 +583,17 @@ struct redirection_substitution {
 	int status;
 };
 
+// How a both-descriptor operator opens its file: `&>` as `>`, `&>>` as `>>`,
+// and zsh's `&>|` and `&>>|` (#379) as `>|` and `>>|`.
+token_kind both_as(token_kind op) noexcept {
+	switch (op) {
+		case token_kind::amp_dgreat: return token_kind::dgreat;
+		case token_kind::amp_clobber: return token_kind::clobber;
+		case token_kind::amp_dgreat_clobber: return token_kind::dgreat_clobber;
+		default: return token_kind::great;
+	}
+}
+
 // A redirection's default fd when none was written: `>` means 1, `<` means 0.
 int default_fd_for(token_kind op) noexcept {
 	switch (op) {
@@ -693,12 +704,23 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	// `&>file`, `&>>file`, and zsh's and bash's `>&file` naming no descriptor:
 	// standard output to the file, and standard error with it.
 	if (op_token.kind == token_kind::amp_great || op_token.kind == token_kind::amp_dgreat ||
+	    op_token.kind == token_kind::amp_clobber ||
+	    op_token.kind == token_kind::amp_dgreat_clobber ||
 	    (op_token.kind == token_kind::great_and && self.aux == 0xFFFFFFFFu &&
 	     names_a_file(fields[0]))) [[unlikely]]
-		return redirect_both(op_token.kind == token_kind::amp_dgreat ? token_kind::dgreat
-		                                                            : token_kind::great,
-		                     fields[0], restore, walk);
+		return redirect_both(both_as(op_token.kind), fields[0], restore, walk);
 
+	if (self.aux == syntax::kVariableFd) [[unlikely]] {
+		if ((op_token.kind == token_kind::great_and || op_token.kind == token_kind::less_and) &&
+		    fields[0] == "-")
+			return close_variable_fd(t, self);
+		const int fd = variable_fd(t, self);
+		if (fd < 0)
+			return false;
+		if (!open_onto(op_token.kind, fd, fields[0]))
+			return false;
+		return variable_fd_opened(t, self, fd);
+	}
 	const int fd = self.aux == 0xFFFFFFFFu ? default_fd_for(op_token.kind)
 	                                       : static_cast<int>(self.aux);
 	if (fd > walk.highest)
@@ -729,6 +751,104 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	}
 	return true;
 }
+
+namespace {
+// The name in a `{name}` prefix token.
+std::string_view variable_fd_name(const tree& t, const node& r) noexcept {
+	const std::string_view text = t.text_of_token(t.token_at(r.first_token));
+	return text.size() >= 2 ? text.substr(1, text.size() - 2) : text;
+}
+// A descriptor a `{name}` prefix recorded, when `value` is exactly one.
+int recorded_fd(std::string_view value) noexcept {
+	if (value.empty() || value[0] < '0' || value[0] > '9')
+		return -1;
+	const numeric_result n = parse_integer(value, numeric_site::redirection_target_fd);
+	return n.status == numeric_parse::ok ? static_cast<int>(n.value) : -1;
+}
+} // namespace
+
+// zsh's words where zsh words them, the shell's own prefix otherwise.
+#define VFD_REPORT(...)                                        \
+	do {                                                       \
+		if (_state.opts().on(zsh_opt::opt::zshdiagnostics))    \
+			report_zsh({}, __VA_ARGS__);                       \
+		else                                                   \
+			report(__VA_ARGS__);                               \
+	} while (false)
+
+int tree_walking_executor::variable_fd(const tree& t, const node& r) {
+	const std::string_view name = variable_fd_name(t, r);
+	if (_state.is_readonly(name)) {
+		VFD_REPORT("can't allocate file descriptor to readonly parameter %.*s",
+		       static_cast<int>(name.size()), name.data());
+		return -1;
+	}
+	// zsh's noclobber: a name still holding a descriptor a `{name}` opened
+	// is not overwritten - the descriptor would be lost, and stay open.
+	std::string_view held;
+	if (_state.opts().no_clobber &&
+	    _state.current_emulation().shell != emulation::bash && _state.lookup(name, held)) {
+		const int fd = recorded_fd(held);
+		if (fd >= 10 && fd < 74 && (_variable_fds & (uint64_t{1} << (fd - 10))) != 0 &&
+		    fcntl(fd, F_GETFD) != -1) {
+			VFD_REPORT("can't clobber parameter %.*s containing file descriptor %d",
+			       static_cast<int>(name.size()), name.data(), fd);
+			return -1;
+		}
+	}
+	for (int fd = 10;; ++fd) {
+		if (fcntl(fd, F_GETFD) == -1 && errno == EBADF)
+			return fd;
+		if (fd >= 65535) {
+			report("%.*s: %s", static_cast<int>(name.size()), name.data(), std::strerror(EMFILE));
+			return -1;
+		}
+	}
+}
+
+bool tree_walking_executor::variable_fd_opened(const tree& t, const node& r, int fd) {
+	char digits[12];
+	const int n = std::snprintf(digits, sizeof digits, "%d", fd);
+	if (fd >= 10 && fd < 74)
+		_variable_fds |= uint64_t{1} << (fd - 10);
+	if (!_state.assign_parameter(variable_fd_name(t, r), {digits, static_cast<size_t>(n)})) {
+		close(fd);
+		return false;
+	}
+	return true;
+}
+
+bool tree_walking_executor::close_variable_fd(const tree& t, const node& r) {
+	const std::string_view name = variable_fd_name(t, r);
+	if (_state.is_readonly(name)) {
+		VFD_REPORT("can't close file descriptor from readonly parameter %.*s",
+		       static_cast<int>(name.size()), name.data());
+		return false;
+	}
+	std::string_view held;
+	const int fd = _state.lookup(name, held) ? recorded_fd(held) : -1;
+	if (fd < 0) {
+		VFD_REPORT("parameter %.*s does not contain a file descriptor",
+		       static_cast<int>(name.size()), name.data());
+		return false;
+	}
+	if (fd >= 10 && fd < 74)
+		_variable_fds &= ~(uint64_t{1} << (fd - 10));
+	if (close(fd) == -1) {
+		const int error = errno;
+		if (_state.opts().on(zsh_opt::opt::zshdiagnostics)) {
+			char what[48];
+			std::snprintf(what, sizeof what, "failed to close file descriptor %d", fd);
+			report_zsh_reason({}, what, error);
+		} else {
+			report("%d: %s", fd, std::strerror(error));
+		}
+		return false;
+	}
+	return true;
+}
+
+#undef VFD_REPORT
 
 // zsh's `p` after `>&` or `<&`, replaced by the coprocess's descriptor,
 // written where the view outlives this call. bash and sh name a file `p`.
@@ -820,6 +940,10 @@ bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view ta
 					struct stat st{};
 					if (stat(path, &st) == 0 && !S_ISREG(st.st_mode))
 						opened = open(path, O_WRONLY);
+					// zsh's clobberempty: an empty regular file may be overwritten.
+					else if (st.st_size == 0 && S_ISREG(st.st_mode) &&
+					         _state.opts().on(zsh_opt::opt::clobberempty)) [[unlikely]]
+						opened = open(path, O_WRONLY | O_TRUNC);
 					else
 						errno = EEXIST;
 				}
@@ -838,6 +962,11 @@ bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view ta
 			                  ? O_WRONLY | O_APPEND
 			                  : O_WRONLY | O_CREAT | O_APPEND,
 			              0666);
+			break;
+		case token_kind::dgreat_clobber:
+			// zsh's `>>|` and `>>!`: append, creating the file whatever
+			// noclobber and appendcreate say.
+			opened = open(path, O_WRONLY | O_CREAT | O_APPEND, 0666);
 			break;
 		case token_kind::less_great:
 			opened = open(path, O_RDWR | O_CREAT, 0666);
@@ -1016,6 +1145,10 @@ bool tree_walking_executor::apply_here_doc(const tree& t, node_index n,
 	// `{ cat <&5; ...; } <<A 3<<B 4<<C 5<<D` see only the last body - redir-p.tst's
 	// 'here-document with non-default file descriptor' and 'multiple
 	// here-documents on single command'.
+	if (body.fd == syntax::kVariableFd) [[unlikely]] {
+		const int fd = variable_fd(t, t[n]);
+		return fd >= 0 && feed_input(fd, text, nullptr, walk) && variable_fd_opened(t, t[n], fd);
+	}
 	const int fd = body.fd == 0 ? STDIN_FILENO : static_cast<int>(body.fd);
 
 	return feed_input(fd, text, restore, walk);
@@ -1038,6 +1171,11 @@ bool tree_walking_executor::apply_here_string(const tree& t, node_index n,
 	char* const line = blocks.take(value.size() + 1, 1);
 	std::memcpy(line, value.data(), value.size());
 	line[value.size()] = '\n';
+	if (self.aux == syntax::kVariableFd) [[unlikely]] {
+		const int fd = variable_fd(t, self);
+		return fd >= 0 && feed_input(fd, {line, value.size() + 1}, nullptr, walk) &&
+		       variable_fd_opened(t, self, fd);
+	}
 	const int fd = self.aux == 0xFFFFFFFFu ? STDIN_FILENO : static_cast<int>(self.aux);
 	return feed_input(fd, {line, value.size() + 1}, restore, walk);
 }
@@ -1214,6 +1352,7 @@ tree_walking_executor::target_kind tree_walking_executor::kind_of(token_kind op,
                                                                   std::string_view target) noexcept {
 	switch (op) {
 		case token_kind::great: case token_kind::dgreat: case token_kind::clobber:
+		case token_kind::dgreat_clobber:
 			return target_kind::output;
 		case token_kind::great_and:
 			return target == "-" ? target_kind::other : target_kind::output;
@@ -1586,6 +1725,53 @@ bool tree_walking_executor::has_redirections(const tree& t, node_index command) 
 	return false;
 }
 
+// zsh's null command: in the zsh and lesh presets, without shnullcmd, a
+// command of nothing but redirections - no word, no assignment - runs
+// $NULLCMD (`cat`) on them, or $READNULLCMD (`more`) when its one
+// redirection is a `<`.
+[[gnu::noinline]] bool tree_walking_executor::wants_null_command(const tree& t,
+                                                                node_index n) const noexcept {
+	const emulation shell = _state.current_emulation().shell;
+	if ((shell != emulation::zsh && shell != emulation::lesh) ||
+	    _state.opts().on(zsh_opt::opt::shnullcmd))
+		return false;
+	const node& self = t[n];
+	for (uint32_t i = 0; i < self.children_count; ++i) {
+		const node_kind kind = t[t.child_of(self, i)].kind;
+		if (kind != node_kind::redirect && kind != node_kind::here_doc)
+			return false;
+	}
+	return true;
+}
+
+// Puts the null command's name in argv, or reports zsh's error when there is
+// none to run.
+bool tree_walking_executor::push_null_command(const tree& t, node_index n,
+                                              tl::arena_array<char*>& argv,
+                                              tl::arena_blocks& blocks) {
+	const node& self = t[n];
+	std::string_view name;
+	const bool has = _state.lookup("NULLCMD", name) && !name.empty();
+	if (!has) {
+		report_zsh({}, "redirection with no command");
+		return false;
+	}
+	if (self.children_count == 1) {
+		const node& r = t[t.child_of(self, 0)];
+		std::string_view reader;
+		if (r.kind == node_kind::redirect &&
+		    syntax::redirect_operator(t, r).kind == token_kind::less &&
+		    _state.lookup("READNULLCMD", reader) && !reader.empty())
+			name = reader;
+	}
+	char* const word = blocks.take(name.size() + 1, 1);
+	std::memcpy(word, name.data(), name.size());
+	word[name.size()] = '\0';
+	argv.push(word);
+	argv.push(nullptr);
+	return true;
+}
+
 // A command that is nothing but redirections - `>file`, `<&3`, `<<END`.
 //
 // POSIX 2.9.1: with no command name the redirections are still performed, and
@@ -1690,14 +1876,36 @@ int tree_walking_executor::run_redirections_only(const tree& t, node_index n) {
 // buffer away, since fpurge is BSD-only. fd 1 is put back afterwards so that
 // `{ echo x; echo y; } >&-` fails twice, the way dash does, rather than quietly
 // succeeding once fd 1 has become /dev/null.
-bool tree_walking_executor::drop_unwritable_output(const char* name) {
+int tree_walking_executor::drop_unwritable_output(const char* name, const tree& t,
+                                                  node_index n) {
 	if (std::ferror(stdout) == 0)
-		return false;
-	report("%s: I/O error", name);
+		return 0;
+	const int error = errno == 0 ? EBADF : errno;
+	// zsh keeps the builtin's status and says nothing when the command closed
+	// its own output with `>&-`; output an earlier `exec >&-` closed is a
+	// `write error`.
+	const emulation shell = _state.current_emulation().shell;
+	if (shell != emulation::sh && shell != emulation::bash) {
+		bool closed_here = false;
+		const node& self = t[n];
+		for (uint32_t i = 0; i < self.children_count; ++i) {
+			const node& r = t[t.child_of(self, i)];
+			if (r.kind != node_kind::redirect ||
+			    syntax::redirect_operator(t, r).kind != token_kind::great_and)
+				continue;
+			const int fd = r.aux == 0xFFFFFFFFu ? STDOUT_FILENO : static_cast<int>(r.aux);
+			if (fd == STDOUT_FILENO)
+				closed_here = t.text_of_token(t.token_at(r.last_token)) == "-";
+		}
+		if (!closed_here)
+			report_zsh_reason({}, "write error", error);
+	} else {
+		report("%s: I/O error", name);
+	}
 	std::clearerr(stdout);
 	tl::arena_array<saved_fd> displaced{_pool, 1};
 	if (!save_fd(STDOUT_FILENO, &displaced))
-		return true;
+		return error;
 	const int null_fd = open("/dev/null", O_WRONLY);
 	if (null_fd != -1) {
 		// open(2) hands back the lowest free descriptor, which IS fd 1 when the
@@ -1711,7 +1919,7 @@ bool tree_walking_executor::drop_unwritable_output(const char* name) {
 		std::clearerr(stdout);
 	}
 	restore_fds(displaced);
-	return true;
+	return error;
 }
 
 void tree_walking_executor::restore_fds(tl::arena_array<saved_fd>& saved) {
@@ -3894,6 +4102,12 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 	report_zsh(".", "%c%s: %.*s", first, first == '\0' ? "" : reason + 1,
 	           static_cast<int>(operand.size()), operand.data());
 	status = 127;
+	// posixbuiltins makes `.` POSIX's special builtin: not finding the script
+	// ends a script, with status 1.
+	if (_state.opts().on(zsh_opt::opt::posixbuiltins)) {
+		status = 1;
+		return false;
+	}
 	return _state.opts().on(zsh_opt::opt::errorabort);
 }
 
@@ -4920,6 +5134,9 @@ bool tree_walking_executor::redirections_fit_spawn(const tree& t, node_index com
 		} else if (r.kind != node_kind::redirect) {
 			continue;
 		}
+		// `{name}>file` sets a variable and keeps its descriptor in the shell.
+		if ((here_doc ? t.here_doc_at(r.aux).fd : r.aux) == syntax::kVariableFd) [[unlikely]]
+			return false;
 		if (multios) {
 			const token_kind op = here_doc ? token_kind::tless : syntax::redirect_operator(t, r).kind;
 			const token& word = t.token_at(r.last_token);
@@ -6141,9 +6358,9 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 		// `exec <missing` and `exec >&3` on a closed fd, and survives with status 2
 		// under `command exec`. The EXIT trap still runs, which is why this sets
 		// the flag rather than calling _exit.
-		if (fatal)
+		if (fatal && special_builtins_fatal())
 			_exit_requested = true;
-		return 2;
+		return redirection_error_status();
 	}
 	// The writers of `exec >a >b` belong to the shell from here on: its fds hold
 	// their pipes for as long as it runs, so nothing waits for them.
@@ -6176,8 +6393,14 @@ void tree_walking_executor::trace_command(const tl::arena_array<std::string_view
 		// Unless `command exec` demoted it, and then they are restored like any
 		// regular builtin's: `x=1 command exec; echo $x` prints nothing in dash
 		// where `x=1 exec; echo $x` prints 1.
+		//
+		// zsh without posixbuiltins keeps them only when exec redirected
+		// nothing: `x=1 exec >log` leaves x as it was (A04redirect:625).
+		const bool keep = !demoted && (special_builtins_fatal() ||
+		                               _state.current_emulation().shell == emulation::sh ||
+		                               !has_redirections(t, n));
 		const size_t restore_vars = _prefix_saves.size();
-		const bool refused = !apply_prefix(assignments, !demoted);
+		const bool refused = !apply_prefix(assignments, keep);
 		restore_prefix(restore_vars);
 		return refused ? assignment_error() : 0;
 	}
@@ -6646,7 +6869,7 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 		// the same position reports 2 and carries on. `command eval ...` demotes it,
 		// which is what cmd.present records.
 		status = redirection_error_status();
-		if (special && !cmd.present && !_state.interactive())
+		if (special && !cmd.present && !_state.interactive() && special_builtins_fatal())
 			_exit_requested = true;
 	} else if (refused) {
 		// Reported by apply_prefix; the status and the shell's fate are decided
@@ -6794,6 +7017,16 @@ int tree_walking_executor::run_wait(char* const* argv) {
 			_background_pipelines.erase(job);
 			continue;
 		}
+		// zsh's disowned job (`&|`, `&!`) is no job of this shell's to wait
+		// for, though it is still a child: it is reaped with the next job.
+		if (!_disowned.empty() && std::ranges::find(_disowned, target) != _disowned.end()) [[unlikely]] {
+			if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
+				report_zsh("wait", "pid %d is not a child of this shell", static_cast<int>(target));
+			else
+				report("wait: pid %d is not a child of this shell", static_cast<int>(target));
+			status = 127;
+			continue;
+		}
 		int wait_status = 0;
 		int signo = 0;
 		// No WUNTRACED, for the reason given at the no-operand form above.
@@ -6892,7 +7125,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	tl::arena_array<std::string_view> assignments{_pool, 4};
 	_expansion_error = false;
 	_no_match = false;
-	const bool has_command = build_argv(t, n, argv, blocks, &assignments);
+	bool has_command = build_argv(t, n, argv, blocks, &assignments);
 	// An expansion that failed fatally - `set -u` on an unset parameter, or
 	// `${x?}` - must not go on to run anything. build_argv has already arranged
 	// for a non-interactive shell to stop; all that is left is the status, which
@@ -6900,12 +7133,20 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	if (_expansion_error)
 		return _no_match ? 1 : kExpansionError;
 
+	const bool redirected_only = !has_command && has_redirections(t, n);
+	// zsh's `>file` and `<file` with no command run $NULLCMD and $READNULLCMD.
+	if (redirected_only && wants_null_command(t, n)) [[unlikely]] {
+		if (!push_null_command(t, n, argv, blocks))
+			return abort_to_eval();
+		has_command = true;
+	}
+
 	if (!has_command) {
 		// The redirections come first, and only their success lets the assignments
 		// through: dash leaves x UNSET after `x=1 </missing` and sets it after
 		// `x=1 </dev/null`. Forking is skipped when there is nothing to redirect,
 		// because a bare `x=1` is the most common command in any script.
-		if (has_redirections(t, n)) {
+		if (redirected_only) {
 			const int status = run_redirections_only(t, n);
 			if (status != 0)
 				return status;
@@ -7162,13 +7403,20 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 			// dash, which exits 2 for `: </missing` and reports 2 and continues for
 			// `echo x </missing`. `command : </missing` is demoted to regular and
 			// survives, which is what bypass_functions records.
-			if (!cmd.present && !_state.interactive() && builtin.kind == builtin_kind::special)
+			if (!cmd.present && !_state.interactive() && builtin.kind == builtin_kind::special &&
+			    special_builtins_fatal())
 				_exit_requested = true;
 		}
 		if (stdio) {
 			flush_command_streams();
-			if (ok && drop_unwritable_output(argv[0]))
-				result.status = 1;
+			// zsh keeps the builtin's status for a closed descriptor and fails
+			// it for any other write error, a broken pipe above all.
+			if (const int error = ok ? drop_unwritable_output(argv[0], t, n) : 0; error != 0)
+				result.status = _state.current_emulation().shell == emulation::sh ||
+				                        _state.current_emulation().shell == emulation::bash ||
+				                        error != EBADF
+				                    ? 1
+				                    : result.status;
 		}
 		restore_fds(saved);
 		restore_prefix(restore_vars);
