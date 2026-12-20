@@ -108,6 +108,12 @@ void history_picker::close() noexcept {
 	_own_prefix = 0;
 	_here.clear();
 	_depth = 0;
+	_walk_query.clear();
+	_walk_hits.clear();
+	_walk_tiers.clear();
+	_walk_order.clear();
+	_walk_at = 0;
+	_walk_seen.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -178,6 +184,21 @@ void history_picker::parse(std::string_view query) {
 			_anchor = _words.size();
 		_words.push_back(one);
 	}
+}
+
+// The whole query as one word, spaces and all: Up's text is a line's start,
+// not a set of words. Smart case over all of it.
+void history_picker::parse_whole(std::string_view query) {
+	_query_lowered.resize(query.size());
+	lower_into(query, _query_lowered.data());
+	_words.clear();
+	_anchor = 0;
+	word one;
+	one.raw = query;
+	one.lowered = std::string_view{_query_lowered};
+	one.sensitive = std::any_of(query.begin(), query.end(),
+	                            [](char byte) { return byte >= 'A' && byte <= 'Z'; });
+	_words.push_back(one);
 }
 
 // Words before `from_word` are already known to match (the parent level's), and
@@ -287,6 +308,63 @@ const history_picker::level& history_picker::level_for(std::string_view query) {
 	}
 	++_depth;
 	return made;
+}
+
+// ---------------------------------------------------------------------------
+// Up with text (#378)
+// ---------------------------------------------------------------------------
+
+void history_picker::open_walk(const history_source& source, std::string_view pwd,
+                               std::string_view query) {
+	open(source, pwd);
+	_walk_query.assign(query);
+	// A NUL is the arena's separator: a query holding one could match across
+	// two entries, and no command line holds one.
+	if (_entries.empty() || query.empty() || query.find('\0') != std::string_view::npos)
+		return;
+	parse_whole(query);
+	scan_range(0, static_cast<std::uint32_t>(_entries.size()), _walk_hits);
+
+	// The tier of each hit: 0 begins with the text and ran here, 1 begins with
+	// it, 2 contains it and ran here, 3 contains it. `_here` and the hits are
+	// both in arena order, so "ran here" is a merge, not a search.
+	const word& whole = _words.front();
+	std::size_t counts[4] = {};
+	std::size_t here = 0;
+	_walk_tiers.resize(_walk_hits.size());
+	for (std::size_t at = 0; at < _walk_hits.size(); ++at) {
+		const std::uint32_t index = _walk_hits[at];
+		const entry& one = _entries[index];
+		const bool prefix = whole.sensitive
+			? std::string_view{one.text, one.length}.starts_with(whole.raw)
+			: std::string_view{_arena.data() + one.lowered, one.length}.starts_with(whole.lowered);
+		while (here < _here.size() && _here[here] < index)
+			++here;
+		const bool in_pwd = here < _here.size() && _here[here] == index;
+		const auto tier = static_cast<std::uint8_t>((prefix ? 0 : 2) + (in_pwd ? 0 : 1));
+		_walk_tiers[at] = tier;
+		++counts[tier];
+	}
+	// Each tier keeps the arena's order: a counting sort, stable by construction.
+	std::size_t starts[4] = {0, counts[0], counts[0] + counts[1], counts[0] + counts[1] + counts[2]};
+	_walk_order.resize(_walk_hits.size());
+	for (std::size_t at = 0; at < _walk_hits.size(); ++at)
+		_walk_order[starts[_walk_tiers[at]]++] = _walk_hits[at];
+}
+
+bool history_picker::walk_next(std::string_view& text) {
+	const std::string_view query{_walk_query};
+	while (_walk_at < _walk_order.size()) {
+		const entry& one = _entries[_walk_order[_walk_at++]];
+		const std::string_view candidate{one.text, one.length};
+		// The store gives each line once already (#248); a provider that does
+		// not is deduped here, at its first - its best-tiered - place.
+		if (candidate == query || !_walk_seen.try_emplace(candidate).second)
+			continue;
+		text = candidate;
+		return true;
+	}
+	return false;
 }
 
 // ---------------------------------------------------------------------------

@@ -39,11 +39,23 @@
 // every entry one at a time, and a scan of the arena for the query's longest
 // word is cheaper - so that is what runs; the answer is the same set.
 //
+// UP WITH TEXT IS THE SAME INDEX (#378). `open_walk` answers Up/Down's query
+// walk from it: the typed text as ONE string - spaces and all, not words, since
+// a walk recalls lines that continue what was typed - in four tiers, the
+// entries that begin with it run in the logical `$PWD`, then those that begin
+// with it elsewhere, then the ones that only contain it, here and then
+// elsewhere (owner, #378: atuin's directory tier). Within a tier the arena's
+// order, which is the rank order, so no tier sorts. Smart case as for a word:
+// an uppercase letter anywhere makes the whole of it case-sensitive. The scan
+// is the arena scan a word gets; what is DEDUPED is decided per step, so a
+// walk that stops at its first hit pays for one text in the table.
+//
 // ADR-0007: every member is a standard container or a `unique_ptr`.
 
 #include "leshper/event.h"
 #include "leshper/state.h"
 #include "ui/history_search.h"
+#include "leshtl/name_table.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
 
@@ -77,6 +89,17 @@ public:
 	// `answer` is into this object and valid until the next `answer` or `close`.
 	void answer(std::string_view query, std::uint32_t which, std::size_t first,
 	            std::size_t count, leshper::picker_rows& answer);
+
+	// --- Up with text (#378) ---------------------------------------------------
+
+	// Opens the index on `source` against `pwd` and orders the matches of
+	// `query` for a walk (the header's tiers). Called once per walk, when it
+	// starts; `close` ends it, keeping every buffer's capacity like the picker's.
+	void open_walk(const history_source& source, std::string_view pwd, std::string_view query);
+
+	// The walk's next text, older in the order than the last; false past the
+	// end. Each text once, never the query itself. Valid until `close`.
+	[[nodiscard]] bool walk_next(std::string_view& text);
 
 	// --- Instruments -------------------------------------------------------
 
@@ -113,6 +136,7 @@ private:
 	};
 
 	void parse(std::string_view query);
+	void parse_whole(std::string_view query);
 	[[nodiscard]] bool entry_matches(std::uint32_t index, std::size_t from_word = 0,
 	                                 std::size_t known = SIZE_MAX);
 	void scan_range(std::uint32_t from, std::uint32_t to, tl::vector<std::uint32_t>& into);
@@ -140,6 +164,15 @@ private:
 	tl::small_string _query_lowered;
 	tl::vector<word> _words;
 	std::size_t _anchor = 0;  // the word the arena scan looks for
+
+	// The query walk: its typed text, the matches in tier order, how far the
+	// walk has read them, and the texts it has given, for the dedupe.
+	tl::small_string _walk_query;
+	tl::vector<std::uint32_t> _walk_hits;
+	tl::vector<std::uint8_t> _walk_tiers;
+	tl::vector<std::uint32_t> _walk_order;
+	std::size_t _walk_at = 0;
+	tl::name_table<bool> _walk_seen;
 
 	tl::vector<leshper::picker_span> _spans;
 	tl::vector<leshper::picker_row_view> _rows;
