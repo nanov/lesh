@@ -789,9 +789,6 @@ private:
 	// (empty: none).
 	bool _history_ready = false;
 	std::uint64_t _history_applied = 0;
-	// The WORDCHARS generation the editor was last pushed (#374); none yet, so
-	// the first boundary pushes an inherited value.
-	std::uint64_t _word_chars_applied = UINT64_MAX;
 	tl::small_string _history_dir;
 	// The first open, owed to the idle work (#356); whether any open has run;
 	// whether `_history_dir` is one the user named, for the one warning.
@@ -1320,11 +1317,15 @@ void session::attach_history_watch() {
 // bytes and its motions test a bit of it. The variable's write hook moves a
 // generation, and this boundary - which every command ends at - hands the
 // editor the new table, or zsh's default when the variable is unset.
+//
+// The generation the table answers for is the shell's (`word_chars_settled`),
+// not this session's, because `lesh.opt.wordchars` writes the table too and
+// settles it: a `$WORDCHARS` write made before that is not pushed over it (#375).
 void session::apply_word_chars() {
 	const std::uint64_t generation = _state.editor_settings_generation();
-	if (generation == _word_chars_applied) [[likely]]
+	if (generation == _state.word_chars_settled()) [[likely]]
 		return;
-	_word_chars_applied = generation;
+	_state.settle_word_chars(generation);
 	lesh_registry& actions = context_of(_loop.editor()).actions();
 	std::string_view chars;
 	if (_state.lookup(std::string_view{"WORDCHARS"}, chars))

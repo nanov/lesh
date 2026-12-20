@@ -935,6 +935,80 @@ int api_complete_get(lua_State* L) {
 	return 1;
 }
 
+// --- The word characters (#375) ----------------------------------------------
+//
+// `wordchars_set(text)` -> nil, or why not: "type" (not a string) or "value"
+// (a NUL byte, which no `$WORDCHARS` can hold). It writes the editor's table
+// through `lesh_word_chars_set`, the setter the session pushes `$WORDCHARS`
+// through, and settles the shell's word-chars generation at the present one:
+// a `$WORDCHARS` written before this is not pushed over it at the next
+// boundary, and one written after it is (shell_state::word_chars_settled).
+//
+// THE THREE PHASES (#361): check the argument; write through the verb and
+// settle, neither of which raises, after remembering the old table for a
+// reload's rollback; push nil. The prelude raises from the answer. No registry
+// (a script, or `lesh --check`) checks and applies nothing.
+
+// What a reload rolls back to: the table as its getter spells it, and the
+// generation it answered for.
+struct word_chars_snapshot {
+	char text[128] = {};
+	size_t length = 0;
+	std::uint64_t settled = 0;
+};
+
+void remember_word_chars(journal& j, lesh_registry* reg, ::lesh::runtime::shell_state& state) {
+	word_chars_snapshot was;
+	if (lesh_word_chars_get(reg, was.text, sizeof was.text, &was.length) != LESH_OK)
+		return;
+	was.settled = state.word_chars_settled();
+	j.undo([reg, &state, was] {
+		(void)lesh_word_chars_set(reg, was.text, was.length);
+		state.settle_word_chars(was.settled);
+	});
+}
+
+int api_wordchars_set(lua_State* L) {
+	// Phase 1: read and check.
+	if (lua_type(L, 1) != LUA_TSTRING) {
+		lua_pushliteral(L, "type");
+		return 1;
+	}
+	size_t length = 0;
+	const char* const chars = lua_tolstring(L, 1, &length);
+	if (std::memchr(chars, '\0', length) != nullptr) {
+		lua_pushliteral(L, "value");
+		return 1;
+	}
+
+	// Phase 2: apply. Nothing below raises.
+	if (check_counts* const counts = check_of(L); counts != nullptr)
+		++counts->options;
+	if (lesh_registry* const reg = registry_of(L); reg != nullptr) {
+		::lesh::runtime::shell_state& state = bindings_of(L).shell();
+		if (journal* const j = journal_of(L); j != nullptr)
+			remember_word_chars(*j, reg, state);
+		(void)lesh_word_chars_set(reg, chars, length);
+		state.settle_word_chars(state.editor_settings_generation());
+	}
+
+	// Phase 3: answer.
+	lua_pushnil(L);
+	return 1;
+}
+
+// `wordchars_get()` -> the word characters the editor's table holds besides
+// letters, digits and non-ASCII bytes, in byte order; zsh's default without a
+// registry.
+int api_wordchars_get(lua_State* L) {
+	char text[128];
+	size_t length = 0;
+	if (lesh_word_chars_get(registry_of(L), text, sizeof text, &length) != LESH_OK)
+		length = 0;
+	lua_pushlstring(L, text, length);
+	return 1;
+}
+
 // `style_check(map)`: nil when every value is a style the theme's grammar
 // accepts, else the first key (in `next` order) whose value is not.
 int api_style_check(lua_State* L) {
@@ -1774,6 +1848,8 @@ constexpr luaL_Reg kVerbs[] = {
 	{"style_check", api_style_check},
 	{"complete_set", api_complete_set},
 	{"complete_get", api_complete_get},
+	{"wordchars_set", api_wordchars_set},
+	{"wordchars_get", api_wordchars_get},
 	{"keyboard_protocol", api_keyboard_protocol},
 	{"keyboard_defer", api_keyboard_defer},
 	{"run", api_run},

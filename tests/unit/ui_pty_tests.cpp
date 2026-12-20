@@ -4309,6 +4309,52 @@ TEST(UiPty, WordcharsWrittenByTheShellMovesAltBsStop) {
 	EXPECT_TRUE(shell.wait_for("X9-ab/cd")) << "unset is the default again" << shell.seen();
 }
 
+// `lesh.opt.wordchars` writes the same table (#375), and between it and
+// `$WORDCHARS` the later write wins - in either order, within one command line.
+// `setwc` is the Lua door at command time.
+TEST(UiPty, WordcharsFromLuaAndFromTheVariableTheLaterWins) {
+	const scratch_home home{""};
+	home.write_config("init.lua",
+	                  "lesh.var.PS1 = 'lesh-test>'\n"
+	                  "lesh.opt.wordchars = ''\n"
+	                  "lesh.builtin('setwc', function(argv)\n"
+	                  "  lesh.opt.wordchars = argv[2] or ''\n"
+	                  "  return 0\n"
+	                  "end)\n");
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+
+	const auto round = [&shell](char digit) {
+		const std::string typed = std::string{"$(("} + digit + "))-ab/cd";
+		shell.type("echo " + typed);
+		EXPECT_TRUE(shell.wait_for_uncoloured(typed)) << shell.seen();
+		shell.type("\x1b" "bX\r");
+	};
+	round('6');
+	EXPECT_TRUE(shell.wait_for("6-ab/Xcd")) << "init.lua's empty set: the slash separates"
+	                                        << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << shell.seen();
+
+	shell.type("WORDCHARS=''; setwc /\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 3)) << shell.seen();
+	round('7');
+	EXPECT_TRUE(shell.wait_for("7-Xab/cd")) << "Lua wrote last: the slash joins, the dash separates"
+	                                        << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 4)) << shell.seen();
+
+	shell.type("setwc /; WORDCHARS=''\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 5)) << shell.seen();
+	round('8');
+	EXPECT_TRUE(shell.wait_for("8-ab/Xcd")) << "the variable wrote last: empty" << shell.seen();
+	ASSERT_TRUE(shell.wait_for(kPrompt, 6)) << shell.seen();
+
+	shell.type("setwc /; unset WORDCHARS\r");
+	ASSERT_TRUE(shell.wait_for(kPrompt, 7)) << shell.seen();
+	round('9');
+	EXPECT_TRUE(shell.wait_for("X9-ab/cd")) << "an unset is a write: the default" << shell.seen();
+}
+
 TEST(UiPty, ClearScreenClearsAndRepaintsThePromptAndTheLine) {
 	const scratch_home home{kRc};
 	shell_on_a_pty shell{home};

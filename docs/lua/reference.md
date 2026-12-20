@@ -211,6 +211,7 @@ compiled out.
 | read | `lesh.opt.NAME -> boolean` or `nil` | config | warns for an unknown name and returns nil | available |
 | write | `lesh.opt.NAME = boolean` | config, one crossing | raises for a non-boolean; warns for an unknown name and skips it | available |
 | table form | `lesh.opt{ NAME = boolean, ... }` | config, one crossing | raises for any non-boolean before anything applies; warns per unknown name and applies the rest | available |
+| word characters | `lesh.opt.wordchars = string`, `lesh.opt{ wordchars = string }`, `lesh.opt.wordchars -> string` | config, one crossing; nothing per keystroke | raises for a non-string or a NUL byte before anything applies | available |
 
 Names are `set -o` long names (`noclobber`, `pipefail`, `errexit`, `leshnici`,
 ...). Writes go through the same table `set -o` uses, so the two always agree.
@@ -256,6 +257,37 @@ lesh.opt{ vi = true, autosuggest = false }   -- one crossing
 ```sh
 set -o vi +o autosuggest                     # the same two writes
 ```
+
+### Word characters
+
+`wordchars` is zsh's `$WORDCHARS`: the characters the shell-word motions
+(`backward-word`, `emacs-forward-word`, `kill-word` and the rest) count as part
+of a word, besides letters, digits and non-ASCII characters, which always count.
+It is not a `set -o` option and takes a string. zsh's default is
+`*?_-.[]~=/&;!#$%^(){}<>`; an empty string leaves only the characters that
+always count.
+
+```lua
+lesh.opt.wordchars = "*?_-."                 -- `/` now ends a word
+lesh.opt{ wordchars = "", vi = true }        -- one crossing for both
+```
+
+A write goes straight into the editor's table, through the same setter the
+shell uses when it pushes `$WORDCHARS`. Reading it back gives the current set
+in byte order, without the letters and digits: after the first line above,
+`lesh.opt.wordchars` is `*-.?_`. Assigning what you read back builds the same
+table. A script has no editor: there a write is checked and changes nothing,
+and a read gives the default.
+
+The two doors write the same table, and the later write wins. A `$WORDCHARS`
+assignment or `unset` takes effect at the next command boundary. A
+`lesh.opt.wordchars` write takes effect at once and cancels a `$WORDCHARS`
+write that is still waiting for its boundary. So `WORDCHARS=''; setwc /`, where
+`setwc` is a `lesh.builtin` that writes `lesh.opt.wordchars`, leaves `/`, and
+`setwc /; WORDCHARS=''` leaves the empty set. init.lua runs before the rc, so a
+`WORDCHARS=` in `.leshrc` wins over init.lua, and init.lua wins over a value
+inherited from the environment. The Lua door does not change the variable:
+`echo $WORDCHARS` still shows whatever the shell last assigned.
 
 ## `lesh.complete` — completion settings
 

@@ -96,6 +96,7 @@ local function closest_option(name)
 			option_names[#option_names + 1] = s
 			i = i + 1
 		end
+		option_names[#option_names + 1] = "wordchars"
 	end
 	local best, best_d = nil, 3
 	for _, candidate in next, option_names do
@@ -128,11 +129,36 @@ end
 local one = {}
 
 -- --- lesh.opt ------------------------------------------------------------------
+--
+-- `wordchars` (#375) is the one field that is not a `set -o` option: zsh's
+-- `$WORDCHARS`, the editor's word characters, a string. A write goes straight
+-- to the editor's table; `api.wordchars_set` says which door wrote last.
+
+local function wordchars_problem(value)
+	if type(value) ~= "string" then
+		return "lesh.opt: wordchars: value must be a string, not " .. type(value)
+	end
+	if find(value, "\0", 1, true) ~= nil then
+		return "lesh.opt: wordchars: a NUL byte cannot be a word character"
+	end
+	return nil
+end
+
+local function set_wordchars(value)
+	local why = api.wordchars_set(value)
+	if why ~= nil then
+		return "lesh.opt: wordchars: bad " .. why
+	end
+	return nil
+end
 
 local opt = setmetatable({}, {
 	__index = function(_, name)
 		if type(name) ~= "string" then
 			error("lesh.opt: option name must be a string, not " .. type(name), 2)
+		end
+		if name == "wordchars" then
+			return api.wordchars_get()
 		end
 		local value = api.option_get(name)
 		if value == nil then
@@ -144,6 +170,13 @@ local opt = setmetatable({}, {
 	__newindex = function(_, name, value)
 		if type(name) ~= "string" then
 			error("lesh.opt: option name must be a string, not " .. type(name), 2)
+		end
+		if name == "wordchars" then
+			local why = wordchars_problem(value) or set_wordchars(value)
+			if why ~= nil then
+				error(why, 2)
+			end
+			return
 		end
 		if type(value) ~= "boolean" then
 			error("lesh.opt: " .. name .. ": value must be a boolean, not " .. type(value), 2)
@@ -160,13 +193,35 @@ local opt = setmetatable({}, {
 		if type(map) ~= "table" then
 			error("lesh.opt: expected a table, not " .. type(map), 2)
 		end
+		local wordchars = nil
 		for k, v in next, map do
 			if type(k) ~= "string" then
 				error("lesh.opt: option names must be strings, not " .. type(k), 2)
 			end
-			if type(v) ~= "boolean" then
+			if k == "wordchars" then
+				local why = wordchars_problem(v)
+				if why ~= nil then
+					error(why, 2)
+				end
+				wordchars = v
+			elseif type(v) ~= "boolean" then
 				error("lesh.opt: " .. k .. ": value must be a boolean, not " .. type(v), 2)
 			end
+		end
+		if wordchars ~= nil then
+			local why = set_wordchars(wordchars)
+			if why ~= nil then
+				error(why, 2)
+			end
+			-- The options without it: `option_set` takes booleans only. A copy,
+			-- at config time, and only for a table that holds `wordchars`.
+			local rest = {}
+			for k, v in next, map do
+				if k ~= "wordchars" then
+					rest[k] = v
+				end
+			end
+			map = rest
 		end
 		local file, line = caller(1)
 		local failed, failures = api.option_set(map, file, line)

@@ -986,6 +986,14 @@ public:
 	[[nodiscard]] std::uint64_t editor_settings_generation() const noexcept {
 		return _editor_settings_generation;
 	}
+	// The generation the editor's word table already answers for (#375). The
+	// session pushes `$WORDCHARS` only when the generation above has moved past
+	// it; `lesh.opt.wordchars`, which writes the table itself, settles it at the
+	// present one. So of the two doors the later write wins: a `$WORDCHARS`
+	// write before the Lua one is not pushed over it, one after it is. Starts
+	// at "none", so the first boundary pushes an inherited value.
+	[[nodiscard]] std::uint64_t word_chars_settled() const noexcept { return _word_chars_settled; }
+	void settle_word_chars(std::uint64_t generation) noexcept { _word_chars_settled = generation; }
 
 	// getopts' own write of OPTIND. The one path that does NOT clear the offset,
 	// since getopts is reporting the position it just reached rather than asking to
@@ -2229,6 +2237,7 @@ private:
 	std::uint64_t _save_history = 0;
 	std::uint64_t _history_settings_generation = 0;
 	std::uint64_t _editor_settings_generation = 0;
+	std::uint64_t _word_chars_settled = UINT64_MAX;
 	void note_editor_setting(std::string_view name) noexcept;
 	// The history variables' hooks (#262). `refuse_history_value` answers
 	// whether `value` may be assigned to `name`, wording the refusal when not;

@@ -754,6 +754,15 @@ int32_t lesh_complete_setting_default(const char* name, size_t name_len, char* o
  * byte at or above 0x80 are word characters whatever it says. */
 int32_t lesh_word_chars_set(lesh_registry* registry, const char* chars, size_t length);
 
+/* The word characters the table holds now, besides the letters, digits and
+ * bytes at or above 0x80 it always holds (#375): every other byte below 0x80
+ * that is set, in byte order. Not the text that was pushed - a set, so
+ * `*?_-.` reads back as `*-.?_`, and handing it back to the setter builds the
+ * same table. A null registry answers zsh's default. LESH_ERR_TOOSMALL with
+ * `*length_out` set when it does not fit (it never needs more than 128 bytes). */
+int32_t lesh_word_chars_get(lesh_registry* registry, char* out, size_t capacity,
+                            size_t* length_out);
+
 /* The half-open byte range of the buffer the candidates replace - what
  * `lesh_pager_open` wants.
  *

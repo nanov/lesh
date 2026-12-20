@@ -595,6 +595,85 @@ TEST_F(LuaComplete, TheTableIsNotKept) {
 	EXPECT_EQ(context_of(s).actions().completion.menu, complete_menu::list);
 }
 
+// --- the word characters (#375) --------------------------------------------------
+
+using LuaWordchars = lua_keys;
+
+TEST_F(LuaWordchars, TheDefaultIsZshsAndReadsBackInByteOrder) {
+	EXPECT_EQ(context_of(s).actions().word_chars, word_chars_table(kDefaultWordChars));
+	EXPECT_TRUE(run("assert(lesh.opt.wordchars == '!#$%&()*-./;<=>?[]^_{}~', lesh.opt.wordchars)"))
+		<< lua.last_error();
+}
+
+TEST_F(LuaWordchars, TheSingleFormWritesTheEditorsTableAndReadsTheSetBack) {
+	ASSERT_TRUE(run("lesh.opt.wordchars = '*?_-.'")) << lua.last_error();
+	EXPECT_EQ(context_of(s).actions().word_chars, word_chars_table("*?_-."));
+	// A set: byte order, and the letters and digits it always holds are not
+	// spelled. What reads back writes the same table.
+	EXPECT_TRUE(run("assert(lesh.opt.wordchars == '*-.?_', lesh.opt.wordchars)\n"
+	                "lesh.opt.wordchars = 'ab/9'\n"
+	                "assert(lesh.opt.wordchars == '/', lesh.opt.wordchars)\n"
+	                "lesh.opt.wordchars = ''\n"
+	                "assert(lesh.opt.wordchars == '')\n"
+	                "assert(rawget(lesh.opt, 'wordchars') == nil)"))
+		<< lua.last_error();
+	EXPECT_EQ(context_of(s).actions().word_chars, word_chars_table(""));
+	// The shell variable is the other door, and this one does not write it.
+	EXPECT_EQ(var("WORDCHARS"), "<unset>");
+}
+
+TEST_F(LuaWordchars, TheTableFormSetsItBesideTheOptions) {
+	ASSERT_TRUE(run("lesh.opt{ wordchars = '/', pipefail = true }")) << lua.last_error();
+	EXPECT_EQ(context_of(s).actions().word_chars, word_chars_table("/"));
+	EXPECT_TRUE(run("assert(lesh.opt.pipefail == true)")) << lua.last_error();
+	ASSERT_TRUE(run("lesh.opt{ wordchars = '-' }")) << lua.last_error();
+	EXPECT_EQ(context_of(s).actions().word_chars, word_chars_table("-"));
+}
+
+TEST_F(LuaWordchars, ABadValueRaisesAtConfigTimeAndAppliesNothing) {
+	EXPECT_FALSE(run("lesh.opt{ pipefail = true, wordchars = 3 }"));
+	EXPECT_NE(lua.last_error().find("t:1: lesh.opt: wordchars: value must be a string, not number"),
+	          std::string::npos)
+		<< lua.last_error();
+	EXPECT_TRUE(run("assert(lesh.opt.pipefail == false)")) << lua.last_error();
+	EXPECT_FALSE(run("lesh.opt.wordchars = true"));
+	EXPECT_NE(lua.last_error().find("lesh.opt: wordchars: value must be a string, not boolean"),
+	          std::string::npos)
+		<< lua.last_error();
+	EXPECT_FALSE(run("lesh.opt.wordchars = 'a\\0b'"));
+	EXPECT_NE(lua.last_error().find("lesh.opt: wordchars: a NUL byte cannot be a word character"),
+	          std::string::npos)
+		<< lua.last_error();
+	// The C side checks again: phase 1 refuses before anything is written.
+	EXPECT_TRUE(run("assert(lesh.api.wordchars_set(3) == 'type')\n"
+	                "assert(lesh.api.wordchars_set('\\0') == 'value')"))
+		<< lua.last_error();
+	EXPECT_EQ(context_of(s).actions().word_chars, word_chars_table(kDefaultWordChars));
+}
+
+// THE LATER WRITE WINS between the two doors (#375). A `$WORDCHARS` write
+// moves the shell's editor-settings generation, and the session pushes the
+// variable at the next boundary when that generation is past the one the table
+// is settled at. The Lua door writes the table and settles it at the present
+// generation, so a variable write before it is not pushed over it, and one
+// after it is.
+TEST_F(LuaWordchars, TheLuaDoorSettlesWhatAnEarlierVariableWriteOwed) {
+	ASSERT_TRUE(run("lesh.var.WORDCHARS = '%'")) << lua.last_error();
+	EXPECT_NE(shell.editor_settings_generation(), shell.word_chars_settled())
+		<< "a variable write is owed to the editor";
+	ASSERT_TRUE(run("lesh.opt.wordchars = '/'")) << lua.last_error();
+	EXPECT_EQ(shell.editor_settings_generation(), shell.word_chars_settled())
+		<< "the Lua write is later: the boundary pushes nothing over it";
+	EXPECT_EQ(context_of(s).actions().word_chars, word_chars_table("/"));
+
+	ASSERT_TRUE(run("lesh.var.WORDCHARS = '%'")) << lua.last_error();
+	EXPECT_NE(shell.editor_settings_generation(), shell.word_chars_settled())
+		<< "the variable write is later: the boundary pushes it";
+	ASSERT_TRUE(shell.unset("WORDCHARS"));
+	EXPECT_NE(shell.editor_settings_generation(), shell.word_chars_settled())
+		<< "an unset is a write too";
+}
+
 // --- no blocking primitives -----------------------------------------------------
 
 using LuaBlocking = lua_keys;
