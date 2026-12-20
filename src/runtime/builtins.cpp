@@ -3856,6 +3856,24 @@ constexpr bool index_finds_every_name() {
 }
 static_assert(index_finds_every_name(), "the name index lost a kBuiltinRegistry row");
 
+// zsh's `unfunction` is a builtin only where zsh's grammar is: under the sh
+// and bash presets the name is not found, as dash and bash have it. `builtin`
+// stays in every preset; bash has it.
+constexpr const builtin_descriptor* kUnfunction = find_core("unfunction");
+static_assert(kUnfunction != nullptr);
+
+// find_core as `state`'s preset sees the table. One compare on a found row.
+[[nodiscard]] const builtin_descriptor* find_core(const shell_state& state,
+                                                  std::string_view name) noexcept {
+	const builtin_descriptor* core = find_core(name);
+	if (core == kUnfunction) [[unlikely]] {
+		const emulation shell = state.current_emulation().shell;
+		if (shell == emulation::sh || shell == emulation::bash)
+			return nullptr;
+	}
+	return core;
+}
+
 // `help` writes to standard output through stdio, as every other builtin here
 // does, so its text interleaves with theirs in the order it was written.
 void write_stdout(void*, std::string_view text) {
@@ -4141,7 +4159,7 @@ namespace {
 builtin_lookup find_builtin(const shell_state& state, std::string_view name) noexcept {
 	builtin_lookup found;
 	// The core first, for the reason classify_builtin's overload below gives.
-	if (const builtin_descriptor* core = find_core(name); core != nullptr) {
+	if (const builtin_descriptor* core = find_core(state, name); core != nullptr) {
 		const auto row = static_cast<std::size_t>(core - kBuiltinRegistry.data());
 		found.kind = core->kind;
 		found.output = core->output;
@@ -4160,8 +4178,8 @@ builtin_kind classify_builtin(const shell_state& state, std::string_view name) n
 	// The CORE first, always: `set_extension_builtins` has already refused any
 	// name that could reach this line twice, so the order is a statement rather
 	// than a tie-break - and it stays correct if the guard is ever weakened.
-	if (const builtin_kind core = classify_builtin(name); core != builtin_kind::none)
-		return core;
+	if (const builtin_descriptor* core = find_core(state, name); core != nullptr)
+		return core->kind;
 	// Regular, never special. POSIX 2.14's set is closed and a failing `ls` must
 	// not end a script that turned the option on.
 	return find_extension(state, name) != nullptr ? builtin_kind::regular
@@ -4169,7 +4187,8 @@ builtin_kind classify_builtin(const shell_state& state, std::string_view name) n
 }
 
 bool builtin_has_handler(const shell_state& state, std::string_view name) noexcept {
-	return find_handler(name) != nullptr || find_extension(state, name) != nullptr;
+	return (find_handler(name) != nullptr && find_core(state, name) != nullptr) ||
+	       find_extension(state, name) != nullptr;
 }
 
 builtin_home builtin_home_of(std::string_view name) noexcept {

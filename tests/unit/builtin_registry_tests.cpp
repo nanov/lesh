@@ -522,6 +522,22 @@ TEST_F(BuiltinRegistryTest, CommandDescribesEveryCategoryOfName) {
 	EXPECT_EQ(capture("alias abc=xyz; command -V abc"), "abc is an alias for xyz\n");
 }
 
+// `unfunction` is zsh's, and a builtin only where zsh's grammar is: the sh
+// and bash presets do not find it, as dash and bash do not. `builtin` is
+// bash's too and stays in every preset.
+TEST_F(BuiltinRegistryTest, UnfunctionIsABuiltinOnlyInZshsGrammar) {
+	EXPECT_EQ(classify_builtin(state, "unfunction"), builtin_kind::regular);
+	EXPECT_EQ(capture("command -v unfunction"), "unfunction\n");
+	for (const emulation shell : {emulation::sh, emulation::bash}) {
+		state.install_emulation({shell, true});
+		EXPECT_EQ(classify_builtin(state, "unfunction"), builtin_kind::none);
+		EXPECT_EQ(find_builtin(state, "unfunction").handler, builtin_lookup::kNoHandler);
+		EXPECT_FALSE(builtin_has_handler(state, "unfunction"));
+		EXPECT_EQ(capture("command -v unfunction"), "");
+		EXPECT_EQ(classify_builtin(state, "builtin"), builtin_kind::regular);
+	}
+}
+
 TEST_F(BuiltinRegistryTest, CommandDescribesAUtilityByPathnameAndTheRestByName) {
 	// The builtin_report split: a REGULAR built-in utility is written as the
 	// pathname the search finds and a must-be-built-in one as its own name.
