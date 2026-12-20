@@ -53,9 +53,10 @@ TEST_F(ExpanderFlags, JoinAndSplit) {
 	set("s", "a::b:");
 	EXPECT_EQ(expand("echo ${(j:,:)a} \"${(j.-.)a}\" ${(s.:.)s}"),
 	          (strings{"echo", "x,,y", "x--y", "a", "b"}));
-	// Inside double quotes a split drops its empty words unless `(@)` keeps them.
+	// Inside double quotes a split drops its inner empty words unless `(@)`
+	// keeps them; the first and the last stay.
 	EXPECT_EQ(expand("echo \"${(s.:.)s}\" \"${(@s.:.)s}\""),
-	          (strings{"echo", "a", "b", "a", "", "b", ""}));
+	          (strings{"echo", "a", "b", "", "a", "", "b", ""}));
 	// `(s..)` splits into characters; `(f)` at newlines; `(F)` joins with them.
 	set("n", "1\n2");
 	EXPECT_EQ(expand("echo ${(s..)n} ${(f)n} ${(F)a}"),
