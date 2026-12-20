@@ -3286,10 +3286,8 @@ bool expander::fetch_parameter(std::string_view name, std::string_view subscript
 	return true;
 }
 
-bool expander::pmatch(std::string_view pattern, std::string_view text) noexcept {
-	const uint8_t dialect = _options.pattern_dialect();
-	if (dialect == 0)
-		return pattern_match(pattern, text);
+bool expander::pmatch_dialect(std::string_view pattern, std::string_view text,
+                              uint8_t dialect) noexcept {
 	pattern_captures caps;
 	const bool matched = pattern_match_dialect(pattern, text, false, dialect, &caps);
 	if (matched && caps.wanted() && _assign != nullptr)
@@ -3297,11 +3295,8 @@ bool expander::pmatch(std::string_view pattern, std::string_view text) noexcept 
 	return matched;
 }
 
-size_t expander::trim_match(std::string_view pattern, std::string_view text, bool prefix,
-                            bool longest) noexcept {
-	const uint8_t dialect = _options.pattern_dialect();
-	if (dialect == 0)
-		return prefix ? match_prefix(pattern, text, longest) : match_suffix(pattern, text, longest);
+size_t expander::trim_match_dialect(std::string_view pattern, std::string_view text, bool prefix,
+                                    bool longest, uint8_t dialect) noexcept {
 	pattern_captures caps;
 	const size_t n = match_affix_dialect(pattern, text, prefix, longest, dialect, &caps);
 	if (n != no_match && caps.wanted() && _assign != nullptr)

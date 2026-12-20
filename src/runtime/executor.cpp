@@ -3344,18 +3344,29 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 	const std::string_view text = subject.empty() ? std::string_view{} : subject[0];
 	// The last thing a forked child runs (#307): so is the last body it runs.
 	const bool last = is_claimed(t, n);
+	// Under extendedglob or kshglob the items are tested by the matcher's
+	// dialect: a second copy of the loop, so the plain one is unchanged.
+	if ((_state.opts().flags & zsh_opt::kPatternOptions) != 0) [[unlikely]]
+		return run_case_items<true>(t, self, ex, text, last);
+	return run_case_items<false>(t, self, ex, text, last);
+}
+
+template <bool Dialect>
+int tree_walking_executor::run_case_items(const tree& t, const node& self, expander& ex,
+                                          std::string_view text, bool last) {
 	// The status of the last body a `;|` went on from, or -1.
 	int tested_on = -1;
 
-	// extendedglob and kshglob, read once for every item.
-	const uint8_t dialect = zsh_opt::pattern_dialect(_state.opts().flags);
 	for (uint32_t i = 1; i < self.children_count; ++i) {
 		const node& item = t[t.child_of(self, i)];
 		// Low 31 bits: pattern count. High bit: the item was closed by `;&`
 		// (POSIX.1-2024) rather than `;;` or `esac` - see case_item in ast.h.
 		const uint32_t pattern_count = item.aux & syntax::kCasePatternMask;
 		bool matched = false;
-		for (uint32_t p = 0; p < pattern_count; ++p) {
+		if constexpr (Dialect)
+			matched = case_item_matches(t, item, pattern_count, ex, text,
+			                            zsh_opt::pattern_dialect(_state.opts().flags));
+		else for (uint32_t p = 0; p < pattern_count; ++p) {
 			tl::arena_array<std::string_view> pattern{_pool, 2};
 			ex.expand_word(t, t.child_of(item, p), pattern);
 			// pattern is never empty here: since #54 a pattern word is ONE VALUE
@@ -3366,16 +3377,6 @@ int tree_walking_executor::run_case(const tree& t, node_index n) {
 			// subject and pattern that both expand to empty via command
 			// substitution - behind an executor bug rather than the redirection
 			// triage first blamed it on.
-			if (dialect != 0) [[unlikely]] {
-				pattern_captures caps;
-				if (pattern_match_dialect(pattern[0], text, false, dialect, &caps)) {
-					if (caps.wanted())
-						publish_captures(_state, text, caps);
-					matched = true;
-					break;
-				}
-				continue;
-			}
 			if (pattern_match(pattern[0], text, /*period_is_special=*/false)) {
 				matched = true;
 				break;
@@ -8242,6 +8243,22 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	if (interrupted_at_the_keyboard())
 		return substitution_result::interrupted;
 	return substitution_result::ok;
+}
+
+bool tree_walking_executor::case_item_matches(const tree& t, const node& item, uint32_t count,
+                                              expander& ex, std::string_view text,
+                                              uint8_t dialect) {
+	for (uint32_t p = 0; p < count; ++p) {
+		tl::arena_array<std::string_view> pattern{_pool, 2};
+		ex.expand_word(t, t.child_of(item, p), pattern);
+		pattern_captures caps;
+		if (!pattern_match_dialect(pattern[0], text, false, dialect, &caps))
+			continue;
+		if (caps.wanted())
+			publish_captures(_state, text, caps);
+		return true;
+	}
+	return false;
 }
 
 } // namespace lesh::runtime

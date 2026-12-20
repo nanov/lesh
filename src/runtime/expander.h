@@ -2,6 +2,7 @@
 
 #include "runtime/arithmetic.h"
 #include "leshtl/heap.h"
+#include "runtime/pattern.h"
 #include "runtime/zsh_options.h"
 
 #include "leshtl/arena.h"
@@ -971,9 +972,28 @@ private:
 	// what a successful match's (#b) and (#m) recorded published. A pattern
 	// matches all of `text`; a trim returns the length it takes, or no_match;
 	// a span matches text[s, e) and sees the rest for (#s) and (#e).
-	[[nodiscard]] bool pmatch(std::string_view pattern, std::string_view text) noexcept;
+	//
+	// Inline, with the dialect's work out of line and cold: a call site in a
+	// hot expansion keeps the plain matcher's cost and frame.
+	[[nodiscard]] bool pmatch(std::string_view pattern, std::string_view text) noexcept {
+		const uint8_t dialect = _options.pattern_dialect();
+		if (dialect != 0) [[unlikely]]
+			return pmatch_dialect(pattern, text, dialect);
+		return pattern_match(pattern, text);
+	}
 	[[nodiscard]] size_t trim_match(std::string_view pattern, std::string_view text, bool prefix,
-	                                bool longest) noexcept;
+	                                bool longest) noexcept {
+		const uint8_t dialect = _options.pattern_dialect();
+		if (dialect != 0) [[unlikely]]
+			return trim_match_dialect(pattern, text, prefix, longest, dialect);
+		return prefix ? match_prefix(pattern, text, longest) : match_suffix(pattern, text, longest);
+	}
+	[[gnu::noinline, gnu::cold]] bool pmatch_dialect(std::string_view pattern,
+	                                                 std::string_view text,
+	                                                 uint8_t dialect) noexcept;
+	[[gnu::noinline, gnu::cold]] size_t trim_match_dialect(std::string_view pattern,
+	                                                       std::string_view text, bool prefix,
+	                                                       bool longest, uint8_t dialect) noexcept;
 	[[nodiscard]] bool span_match(std::string_view pattern, std::string_view text, size_t s,
 	                              size_t e, bool publish) noexcept;
 	struct lazy_replacement {

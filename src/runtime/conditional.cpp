@@ -397,7 +397,14 @@ int tree_walking_executor::condition_match(std::string_view pattern, std::string
 	uint8_t dialect = zsh_opt::pattern_dialect(_state.opts().flags);
 	if (pattern.find('<') != std::string_view::npos && !_state.opts().on(zsh_opt::opt::shglob))
 		dialect |= pattern_numeric;
-	if (dialect != 0 && needs_extended(pattern, dialect)) [[unlikely]] {
+	if (dialect != 0) [[unlikely]]
+		return condition_match_dialect(pattern, text, dialect);
+	return pattern_match(pattern, text) ? 0 : 1;
+}
+
+int tree_walking_executor::condition_match_dialect(std::string_view pattern, std::string_view text,
+                                                   uint8_t dialect) {
+	if (needs_extended(pattern, dialect)) {
 		const extended_pattern* x = extended_cached(pattern, dialect);
 		if (x == nullptr) {
 			report("bad pattern: %.*s", static_cast<int>(pattern.size()), pattern.data());
