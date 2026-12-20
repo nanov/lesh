@@ -737,6 +737,19 @@ void keymap_registry::install_defaults() {
 	// Alt-x arrives from the decoder as a modified key, not as Escape then x, so
 	// the meta prefix is untouched.
 	bind_notation(*emacs_map, "<Esc>", "dismiss_overlay");
+	// #374: the keys zsh 5.9's emacs keymap and fish 4 both give these, none of
+	// which had a lesh binding. `<A-f>` stays #140's accept-or-forward-word;
+	// `<A-b>` is its backward half. `<C-x><C-e>` and `<A-e>` reach
+	// `edit_command_line`, which needs a shell and is bound by the session.
+	bind_notation(*emacs_map, "<Del>", "delete_char");
+	bind_notation(*emacs_map, "<A-b>", "backward_word");
+	bind_notation(*emacs_map, "<A-d>", "kill_word");
+	bind_notation(*emacs_map, "<C-l>", "clear_screen");
+	bind_notation(*emacs_map, "<C-t>", "transpose_chars");
+	bind_notation(*emacs_map, "<A-c>", "capitalize_word");
+	bind_notation(*emacs_map, "<A-u>", "up_case_word");
+	bind_notation(*emacs_map, "<A-l>", "down_case_word");
+	bind_notation(*emacs_map, "<A-q>", "push_line");
 
 	// --- vi_insert ---------------------------------------------------------
 	//
@@ -761,6 +774,11 @@ void keymap_registry::install_defaults() {
 	// #253: zsh's `viins` binds the arrows to `up-line-or-history` too.
 	bind_notation(*insert_map, "<Up>", "up_line_or_history");
 	bind_notation(*insert_map, "<Down>", "down_line_or_history");
+	// #374: Delete deletes forward, and zsh's `viins` binds `^L` to
+	// `clear-screen` as its emacs map does. The Alt keys stay emacs's: in
+	// insert mode a quick Escape-then-letter is a vi command.
+	bind_notation(*insert_map, "<Del>", "delete_char");
+	bind_notation(*insert_map, "<C-l>", "clear_screen");
 	// The same six as emacs (#140: "same four, same two"). Insert mode is where
 	// a suggestion is being typed into, so it is the mode the table matters most
 	// in - and the four emacs keys are what a vi user's fingers reach for there
@@ -813,6 +831,8 @@ void keymap_registry::install_defaults() {
 	bind_notation(*command_map, "<C-r>", "redo");
 	bind_notation(*command_map, "<Home>", "beginning_of_line");
 	bind_notation(*command_map, "<End>", "end_of_line");
+	// #374: zsh's `vicmd` `^L` is `clear-screen` too.
+	bind_notation(*command_map, "<C-l>", "clear_screen");
 
 	// #140's vi row, and it is deliberately the SHORT one: the two partial
 	// accepts zsh-autosuggestions binds, and no whole-line accept at all.
