@@ -318,7 +318,7 @@ TEST_F(ExecutorSpawnEquivalence, Redirections) {
 	              "no_such_command_290 2>/dev/null; echo $?\n")
 	              .out,
 	          "one\ntwo\nerr\nthree\necho: fflush: Bad file descriptor\n1\n"
-	          "script.sh:5:1: /no/such: No such file or directory\n2\n127\n");
+	          "script.sh:5: no such file or directory: /no/such\n2\n127\n");
 }
 
 TEST_F(ExecutorSpawnEquivalence, Multios) {
@@ -336,7 +336,7 @@ TEST_F(ExecutorSpawnEquivalence, FallbackShapesStillAgree) {
 	              "set -C; /bin/echo a >f; /bin/echo b >f; echo $?; set +C\n"
 	              "/bin/cat <<EOF\nhere\nEOF\n")
 	              .out,
-	          "[]\nscript.sh:2:9: f: File exists\nscript.sh:2:25: f: File exists\n2\nhere\n");
+	          "[]\nscript.sh:2: file exists: f\nscript.sh:2: file exists: f\n2\nhere\n");
 }
 
 TEST_F(ExecutorSpawnEquivalence, HereStrings) {
@@ -809,7 +809,7 @@ TEST_F(ExecutorSpawnEquivalence, CaptureOfOneCommand) {
 	              "readonly R=1; x=$(R=2 /bin/echo r); echo \"[$x] $?\"\n")
 	              .out,
 	          "[a] 0\nscript.sh:1:1: no_such_command_291: not found\n[] 127\n143\nhi\n[]\n"
-	          "script.sh:1:1: /no/such: No such file or directory\n[] 2\n[a]\n[] f\n"
+	          "script.sh:1: no such file or directory: /no/such\n[] 2\n[a]\n[] f\n"
 	          "script.sh:1: read-only variable: R\n[] 1\n");  // the lesh preset: zsh's (#329)
 }
 
@@ -917,7 +917,7 @@ y=1; x=$(y=2; /bin/sh -c 'exit 3'); echo "$y $?"
 )sh")
 	              .out,
 	          "[a] 7\n143\n137\nscript.sh:1:5: no_such_command_289: not found\n127\n"
-	          "script.sh:1:5: /no/such/dir/f: No such file or directory\n2\n1\n[body\nT]\n"
+	          "script.sh:1: no such file or directory: /no/such/dir/f\n2\n1\n[body\nT]\n"
 	          "[] 143\n[s] 0\n[] 141\n[in]\n4\nbang\n1 3\n");
 }
 
@@ -1016,8 +1016,8 @@ printf '[%s]' *; echo
 	          "1\n2\n"
 	          "[*.txt][7][a b][d][e1][e4s][oub][out.a][out.txt][out.txtn][p][q][r][u1][u2][x]"
 	          "[z.txtc]\n"
-	          "script.sh:10:1: : No such file or directory\n2\n"
-	          "script.sh:11:1: : No such file or directory\n2\n");
+	          "script.sh:10: no such file or directory: \n2\n"
+	          "script.sh:11: no such file or directory: \n2\n");
 }
 
 TEST_F(ExecutorSpawnEquivalence, OperandsWithEffectsKeepTheirLane) {
@@ -1124,7 +1124,7 @@ echo "$(<f)$(<nn)"
 )X")
 	              .out,
 	          "[a\nb] 0\n[no newline] 0\n300000\n"
-	          "script.sh:1:1: nosuch: No such file or directory\n[] 1\n"
+	          "script.sh:1: no such file or directory: nosuch\n[] 1\n"
 	          "script.sh:1:1: adir: Is a directory\n[] 1\n"
 	          "[a\nb] 0\n[no newline] []\n[a] [no newline]\na\nbno newline\n");
 }

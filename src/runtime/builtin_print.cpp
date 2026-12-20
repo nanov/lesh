@@ -223,7 +223,7 @@ bool put_decoded(output_sink& sink, const char* text, bool echo = false) {
 // `-E`, clustered, in words made only of those letters: any other word ends
 // them and is printed, `-x` and `--` included. A lone `-` ends them and is
 // consumed. Escapes are read unless -E came without -e: zsh tests -e first.
-builtin_result zsh_echo(shell_state& state, char** argv) {
+builtin_result zsh_echo(shell_state& state, char** argv, bool bsd) {
 	char** operand = argv + 1;
 	bool newline = true, e = false, big_e = false;
 	for (; *operand != nullptr; ++operand) {
@@ -242,7 +242,7 @@ builtin_result zsh_echo(shell_state& state, char** argv) {
 			big_e = big_e || *letter == 'E';
 		}
 	}
-	const bool decode = e || !big_e;
+	const bool decode = e || (!big_e && !bsd);
 	output_sink out{state.captured_output()};
 	for (char** a = operand; *a != nullptr; ++a) {
 		if (a != operand)

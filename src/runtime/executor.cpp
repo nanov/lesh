@@ -791,7 +791,13 @@ bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view ta
 			opened = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
 			break;
 		case token_kind::dgreat:
-			opened = open(path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+			// zsh's noclobber covers `>>` too: it appends to a file that exists
+			// and creates none, unless appendcreate - which sh and ksh have on.
+			opened = open(path,
+			              _state.opts().no_clobber && !_state.opts().on(zsh_opt::opt::appendcreate)
+			                  ? O_WRONLY | O_APPEND
+			                  : O_WRONLY | O_CREAT | O_APPEND,
+			              0666);
 			break;
 		case token_kind::less_great:
 			opened = open(path, O_RDWR | O_CREAT, 0666);
@@ -863,7 +869,10 @@ bool tree_walking_executor::open_onto(token_kind op, int fd, std::string_view ta
 	}
 
 	if (opened == -1) {
-		report("%s: %s", path, std::strerror(errno));
+		if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
+			report_zsh_errno({}, errno, target);
+		else
+			report("%s: %s", path, std::strerror(errno));
 		return false;
 	}
 	if (opened != fd) {
@@ -2179,6 +2188,14 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 		status = run_node(t, t.child_of(self, i));
 		_pool.reset(mark);
 		_state.set_last_status(status);
+		// zsh's printexitvalue, for the commands a shell reads from its standard
+		// input outside every function and subshell. PARTIAL: zsh says it of
+		// every pipeline, `false` in `false || true` too; this, of each command
+		// of a list.
+		if (status != 0 && _state.opts().on(zsh_opt::opt::printexitvalue)) [[unlikely]] {
+			if (_function_depth == 0 && _state.reads_commands_from_stdin() && !_state.in_subshell())
+				std::fprintf(stderr, "zsh: exit %d\n", status);
+		}
 		run_pending_traps();
 		// THE COMMAND BOUNDARY (#199, step 1a of #145). One call per command, here
 		// because this is THE command loop - the shell's own input, an `eval`, a
@@ -2258,6 +2275,18 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 		if (errexit_fires(status)) {
 			_exit_requested = true;
 			break;
+		}
+		// zsh's errreturn: an implicit `return` - which outside every function
+		// ends a script as errexit would, and leaves a prompt alone.
+		if (errreturn_fires(status)) [[unlikely]] {
+			if (_function_depth > 0) {
+				_flow = control_flow::return_from;
+				break;
+			}
+			if (!_state.interactive()) {
+				_exit_requested = true;
+				break;
+			}
 		}
 	}
 	return status;
@@ -3819,6 +3848,8 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 	// would think it was outermost.
 	const int caller_loops = _loop_depth;
 	_loop_depth = 0;
+	const uint32_t caller_floor = _errreturn_floor;
+	_errreturn_floor = _errexit_suppressed;
 	// A call is a SCOPE for `local` (#285): whatever the body hid is put back
 	// when it returns, by however the body ended.
 	_state.enter_function_scope();
@@ -3863,6 +3894,7 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 		_state.mutable_opts().trace = false;
 	_state.leave_optind_frame(optind);
 	_loop_depth = caller_loops;
+	_errreturn_floor = caller_floor;
 	--_function_depth;
 
 	// `return` unwinds to here and no further. The control_flow machinery has been
@@ -4624,11 +4656,12 @@ bool tree_walking_executor::redirections_fit_spawn(const tree& t, node_index com
 		switch (op) {
 			case token_kind::less:
 			case token_kind::tless:
-			case token_kind::dgreat:
 			case token_kind::clobber:
 				break;
+			case token_kind::dgreat:
 			case token_kind::great:
-				// noclobber's O_EXCL-then-stat dance stays where it has always run.
+				// noclobber's O_EXCL-then-stat dance, and its `>>` that creates no
+				// file, stay where they have always run.
 				if (_state.opts().no_clobber)
 					return false;
 				break;
@@ -5982,7 +6015,7 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 		std::printf(verbose ? "%.*s is a shell keyword\n" : "%.*s\n", width, name.data());
 		return 0;
 	}
-	if (std::string_view value; _state.lookup_alias(name, value)) {
+	if (std::string_view value; _state.find_alias(name, value)) {
 		if (verbose) {
 			std::printf("%.*s is an alias for %.*s\n", width, name.data(),
 			            static_cast<int>(value.size()), value.data());
@@ -7265,7 +7298,11 @@ int tree_walking_executor::read_capture_file(const tree& inner, node_index redir
 
 	int fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd == -1) {
-		report("%s: %s", path, std::strerror(errno));
+		// In the words a redirection's open says it, as the forked lane does.
+		if (_state.opts().on(zsh_opt::opt::zshdiagnostics))
+			report_zsh_errno({}, errno, expanded);
+		else
+			report("%s: %s", path, std::strerror(errno));
 		return 1;
 	}
 	if (fd <= STDERR_FILENO) {

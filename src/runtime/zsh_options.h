@@ -286,6 +286,13 @@ enum class opt : uint8_t {
 	globdots,             // `*` matches a leading `.`
 	markdirs,             // a matched directory gets a trailing `/`
 	numericglobsort,      // runs of digits in matches sort by value
+	errreturn,            // a failing command returns from its function
+	printexitvalue,       // a failing pipeline at the top of stdin input says `zsh: exit N`
+	appendcreate,         // under noclobber, `>>` may still create its file
+	braceccl,             // `{abc}` is a brace expansion of its characters
+	rcexpandparam,        // `a${arr}b` is a word per element
+	rcquotes,             // `''` inside single quotes is one quote
+	aliases,              // aliases are expanded
 	count_,
 };
 inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> kOptNames = {
@@ -297,6 +304,8 @@ inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> 
 	"cshnullglob", "equals", "shortloops", "shortrepeat", "basharrays", "zsharithmetic",
 	"autocd", "autopushd", "cdablevars", "chasedots", "chaselinks", "pushdignoredups",
 	"pushdminus", "pushdsilent", "pushdtohome", "globdots", "markdirs", "numericglobsort",
+	"errreturn", "printexitvalue", "appendcreate", "braceccl", "rcexpandparam", "rcquotes",
+	"aliases",
 };
 static_assert(kOptNames.size() <= 64);
 static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),

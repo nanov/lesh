@@ -2859,9 +2859,9 @@ TEST_F(AllocationTest, ExpandingAnArrayNeverFallsBackToTheHeap) {
 		// (shwordsplit, globsubst) - not the sh preset, whose ksharrays makes
 		// `$f[2,3]` a glob that reads a directory.
 		namespace zo = runtime::zsh_opt;
-		const uint32_t lesh = zo::preset_flags(runtime::emulation::lesh);
-		const uint32_t split = zo::flag(zo::opt::shwordsplit) | zo::flag(zo::opt::globsubst);
-		for (const uint32_t flags : {lesh, lesh | split}) {
+		const uint64_t lesh = zo::preset_flags(runtime::emulation::lesh);
+		const uint64_t split = zo::flag(zo::opt::shwordsplit) | zo::flag(zo::opt::globsubst);
+		for (const uint64_t flags : {lesh, lesh | split}) {
 			tl::buffer_pool fresh{BUFFER_POOL_SIZE};
 			const syntax::tree t = syntax::parse(fresh, src);
 			const syntax::node_index cmd = t.child_of(t[t.root()], 0);

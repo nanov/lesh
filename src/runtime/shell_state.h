@@ -325,7 +325,7 @@ public:
 	// one pays no lookup for asking (`f[i]=v` asks before its subscript).
 	[[nodiscard]] bool is_hash(std::string_view name) const {
 		return (g_hashes_alive.load(std::memory_order_relaxed) != 0 && find_hash(name)) ||
-		       functions_parameter(name);
+		       computed_hash(name);
 	}
 	// zsh's `$functions` (zsh/parameter): a hash COMPUTED from the function
 	// table, never stored. Its keys are the functions' names, a value is the
@@ -337,6 +337,15 @@ public:
 	// compare.
 	[[nodiscard]] bool functions_parameter(std::string_view name) const {
 		return name.size() == 9 && name == "functions" && functions_parameter_live();
+	}
+	// zsh's `$options` (zsh/parameter), the same way: every option's name to
+	// `on` or `off`, as `[[ -o ]]` reads it, computed at each read. Writing a
+	// key sets that option.
+	[[nodiscard]] bool options_parameter(std::string_view name) const {
+		return name.size() == 7 && name == "options" && computed_parameter_live(name);
+	}
+	[[nodiscard]] bool computed_hash(std::string_view name) const {
+		return functions_parameter(name) || options_parameter(name);
 	}
 	// `typeset -A name`: `name` becomes an empty hash, whatever it was. A
 	// hash stays as it is. Refused for a readonly or tied name.
@@ -352,7 +361,7 @@ public:
 	[[nodiscard]] bool lookup_key(std::string_view name, std::string_view key,
 	                              std::string_view& out) const override;
 	[[nodiscard]] bool names_hash(std::string_view name) const override {
-		return find_hash(name) || functions_parameter(name);
+		return find_hash(name) || computed_hash(name);
 	}
 	[[nodiscard]] bool lookup_keys(std::string_view name, array_view& out) const override;
 
@@ -1223,8 +1232,13 @@ public:
 	bool unset_alias(std::string_view name);
 	// `unalias -a`.
 	void clear_aliases() noexcept;
+	// The parser's lookups answer nothing under zsh's noaliases; `find_alias`
+	// is the table itself, for `alias`, `type` and `whence`.
 	[[nodiscard]] bool lookup_alias(std::string_view name, std::string_view& value) const override;
-	[[nodiscard]] bool has_global_aliases() const noexcept override { return _global_aliases != 0; }
+	[[nodiscard]] bool find_alias(std::string_view name, std::string_view& value) const;
+	[[nodiscard]] bool has_global_aliases() const noexcept override {
+		return _global_aliases != 0 && _options.on(zsh_opt::opt::aliases);
+	}
 	[[nodiscard]] uint8_t grammar_options() const noexcept override {
 		uint8_t g = 0;
 		if (!_options.on(zsh_opt::opt::ignorebraces) && !_options.on(zsh_opt::opt::ignoreclosebraces))
@@ -2022,6 +2036,7 @@ private:
 	[[nodiscard]] static array_view hash_keys(hash_storage& h) noexcept;
 	[[nodiscard]] bool find_hash(std::string_view name) const;
 	[[nodiscard]] bool functions_parameter_live() const;
+	[[nodiscard]] bool computed_parameter_live(std::string_view name) const;
 	// `$functions`' listing: names sorted, values beside them, built on the
 	// first read after the function table changed.
 	struct function_listing {
@@ -2032,6 +2047,11 @@ private:
 		bool fresh = false;
 	};
 	const function_listing& functions_listing() const;
+	const function_listing& options_listing() const;
+	// The listing a computed_hash name reads.
+	const function_listing& computed_listing(std::string_view name) const {
+		return name.size() == 7 ? options_listing() : functions_listing();
+	}
 	bool set_function_text(std::string_view name, std::string_view body, bool append);
 	static void drop_hash(array_storage& a) noexcept { delete std::exchange(a.hash, nullptr); }
 	[[nodiscard]] bool holds_hash(const variable& v) const noexcept {
@@ -2346,6 +2366,7 @@ private:
 	uint32_t _sticky = 0;
 	lesh::tl::vector<sticky_emulation> _stickies;
 	mutable function_listing _function_listing;
+	mutable function_listing _option_listing;
 
 	// The positional parameters, one frame per function call in progress (#350
 	// stage 3). Its inline block, offsets and frames mean a start with short

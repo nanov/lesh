@@ -87,6 +87,11 @@ builtin_result builtin_echo(shell_state& state, char** argv) {
 	// for the same reason - `echo --` prints `--`, as it does in dash.
 	if (!state.opts().on(zsh_opt::opt::bsdecho))
 		return zsh_echo(state, argv);
+	// `setopt bsdecho` outside the sh and bash presets is zsh's: its echo,
+	// with escapes only after -e.
+	if (const emulation shell = state.current_emulation().shell;
+	    shell != emulation::sh && shell != emulation::bash) [[unlikely]]
+		return zsh_echo(state, argv, true);
 	size_t first = 1;
 	bool newline = true;
 	if (argv[1] != nullptr && std::strcmp(argv[1], "-n") == 0) {
@@ -2900,7 +2905,7 @@ builtin_result builtin_alias(shell_state& state, char** argv) {
 		if (const size_t eq = arg.find('=', 1); eq != std::string_view::npos) {
 			state.set_alias(arg.substr(0, eq), arg.substr(eq + 1));
 			state.set_alias_global(arg.substr(0, eq), which == kind::global);
-		} else if (std::string_view value; state.lookup_alias(arg, value)) {
+		} else if (std::string_view value; state.find_alias(arg, value)) {
 			print_alias(arg, value);
 		} else {
 			report("alias: %.*s: not found",

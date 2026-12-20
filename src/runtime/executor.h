@@ -614,6 +614,11 @@ private:
 		return status != 0 && _state.opts().exit_on_error &&
 		       _errexit_suppressed == 0 && !_status_tested;
 	}
+	// zsh's errreturn: the same test, against the call's own conditions only.
+	[[nodiscard]] bool errreturn_fires(int status) const noexcept {
+		return status != 0 && _state.opts().on(zsh_opt::opt::errreturn) &&
+		       _errexit_suppressed == _errreturn_floor && !_status_tested;
+	}
 
 	// Suppresses `set -e` for the duration of a scope. RAII rather than
 	// increment/decrement by hand, so an early return cannot leave the count
@@ -1142,6 +1147,9 @@ private:
 	// the suppression covers the whole subtree - a command nested three deep inside
 	// an `if` condition must not exit the shell either.
 	uint32_t _errexit_suppressed = 0;
+	// zsh's errreturn is suppressed only by conditions inside the function
+	// running: the count a call was entered with is its floor.
+	uint32_t _errreturn_floor = 0;
 	// True when the status just returned came from a construct whose LAST command
 	// never ran: a short-circuited and-or list, or a `!` pipeline. POSIX exempts
 	// those from `set -e`, and the exemption travels outward through brace groups,
