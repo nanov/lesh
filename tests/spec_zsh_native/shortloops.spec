@@ -4,8 +4,9 @@
 # shortloops, on in the lesh preset, a body may be one sublist: after a
 # `for` list's separator, after a `for x (...)` or `repeat N`, and after an
 # if's or a loop's test once a `[[ ]]` or `(( ))` closes it. Off, each short
-# form is a parse error, as spec_zsh's cases run them. sh's and bash's
-# presets keep POSIX's grammar.
+# form is a parse error, as spec_zsh's cases run them. Every other preset
+# takes the forms too, but sh's, which keeps POSIX's grammar until
+# shortloops or shortrepeat is set; the short bodies follow the option alone.
 
 --- for with a parenthesised list, a brace body or a do-group
 for x (a b) { echo $x }
@@ -62,3 +63,6 @@ setopt noshortloops
 (eval 'i=0; while (( i++ < 1 )) echo $i') 2>/dev/null || echo refused
 for x (a b) { echo $x }; setopt shortrepeat
 repeat 2 echo x
+
+--- the sh emulation takes the short forms once shortloops is set
+emulate sh -c 'setopt shortloops; eval "for x in a b; echo \$x"; eval "repeat 2 echo r"'

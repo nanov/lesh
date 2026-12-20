@@ -1017,14 +1017,16 @@ public:
 			g |= close_brace_ends_command;
 		if (!_options.on(zsh_opt::opt::shglob))
 			g |= groups_in_words;
-		// zsh's grammar, which its own sh, ksh and bash emulations keep but
-		// lesh's presets for those shells do not (#344).
-		if (_emulation.shell == emulation::lesh || _emulation.shell == emulation::zsh ||
-		    _emulation.shell == emulation::csh)
+		// zsh's loop grammar (#344), which zsh keeps under every emulation. The
+		// sh preset alone refuses it, as dash does, unless shortloops or
+		// shortrepeat asks for the short forms, which need the rest.
+		const bool short_loops_on = _options.on(zsh_opt::opt::shortloops);
+		const bool short_repeat_on = short_loops_on || _options.on(zsh_opt::opt::shortrepeat);
+		if (_emulation.shell != emulation::sh || short_repeat_on)
 			g |= zsh_loop_forms;
-		if (_options.on(zsh_opt::opt::shortloops))
-			g |= short_loops | short_repeat;
-		else if (_options.on(zsh_opt::opt::shortrepeat))
+		if (short_loops_on)
+			g |= short_loops;
+		if (short_repeat_on)
 			g |= short_repeat;
 		return g;
 	}

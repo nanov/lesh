@@ -448,6 +448,8 @@ private:
 	// True for words that close or continue a construct, so a command list stops
 	// rather than swallowing them as arguments.
 	[[nodiscard]] bool at_list_terminator() const noexcept {
+		if (_condition_depth == _depth && ends_condition()) [[unlikely]]
+			return true;
 		switch (peek_reserved()) {
 			case reserved::kw_then: case reserved::kw_elif: case reserved::kw_else:
 			case reserved::kw_fi:   case reserved::kw_do:   case reserved::kw_done:
@@ -600,13 +602,11 @@ private:
 	// of every compound command, and what `program` is - so one walker handles all.
 	// `empty_is_valid` for a case item's list, the one POSIX makes optional - where
 	// a stray separator has no require_list to speak for it.
-	// `condition` is an if's or a loop's test under zsh_loop_forms (#344): it
-	// ends, as zsh's does, after a `[[ ]]` or `(( ))` that no separator follows,
-	// so `if [[ -n $x ]] { ... }` and `while (( i < 3 )) cmd` find their body.
-	node_index parse_compound_list(bool empty_is_valid = false, bool condition = false) noexcept {
+	// An if's or a loop's test under zsh_loop_forms (#344) is a list read at
+	// _condition_depth: see parse_condition.
+	node_index parse_compound_list(bool empty_is_valid = false) noexcept {
 		const uint32_t first = _index;
 		const uint32_t mark = mark_scratch();
-		condition = condition && _zsh_loops;
 
 		// `)` closes a subshell or a case pattern, and `;;` or `;&` ends a case
 		// item. All three end a compound list without being reserved words, and
@@ -627,9 +627,6 @@ private:
 				advance();
 				continue;
 			}
-			// No separator since the last item, which closed the test.
-			if (condition && after_item && closes_condition(_scratch[_scratch.size() - 1])) [[unlikely]]
-				break;
 			// The word here is in COMMAND POSITION, so an alias has to be substituted
 			// before the word is tested for CLOSING the list: `alias d='do echo'` and
 			// `alias dn='done | cat -'` are how alias-p.tst spells a loop, and the
@@ -665,6 +662,34 @@ private:
 		return _tree.add_node(n);
 	}
 
+	enum class zsh_if_step : uint8_t { none, next_condition, closed };
+
+	// zsh's if forms (#344), after a test: `if [[ c ]] { ... } elif [[ d ]]
+	// { ... } else { ... }`, with no `fi` and no separator before `elif` or
+	// `else`, and under shortloops `if [[ c ]] command`, which takes neither.
+	// Out of line, so parse_if's frame stays its own.
+	[[gnu::noinline]] zsh_if_step zsh_if_body(uint32_t& pairs, parse_error& defect) noexcept {
+		if (peek_reserved() == reserved::kw_lbrace) {
+			_scratch.push(parse_brace_group());
+			++pairs;
+			if (accept(reserved::kw_elif))
+				return zsh_if_step::next_condition;
+			if (accept(reserved::kw_else)) {
+				if (peek_reserved() == reserved::kw_lbrace)
+					_scratch.push(parse_brace_group());
+				else
+					record_missing(defect, parse_error::missing_terminator);
+			}
+			return zsh_if_step::closed;
+		}
+		if (_short_loops && peek_reserved() != reserved::kw_then && starts_short_body()) {
+			_scratch.push(parse_and_or());
+			++pairs;
+			return zsh_if_step::closed;
+		}
+		return zsh_if_step::none;
+	}
+
 	node_index parse_if() noexcept {
 		const uint32_t first = _index;
 		const uint32_t mark = mark_scratch();
@@ -678,30 +703,15 @@ private:
 			// three lists is a required `compound_list` and an empty one is a syntax
 			// error - the condition of the `if` and of each `elif`, each body, and the
 			// `else` part below (#58).
-			_scratch.push(require_list(parse_compound_list(false, true), defect));  // condition
-			// zsh's forms (#344): `if [[ c ]] { ... } elif [[ d ]] { ... } else
-			// { ... }`, with no `fi` and no separator before `elif` or `else`, and
-			// under shortloops `if [[ c ]] command`, which takes neither.
-			if (_zsh_loops && peek_reserved() == reserved::kw_lbrace) [[unlikely]] {
-				_scratch.push(parse_brace_group());
-				++pairs;
-				if (accept(reserved::kw_elif))
+			_scratch.push(require_list(parse_condition(), defect));  // condition
+			if (_zsh_loops) [[unlikely]] {
+				const zsh_if_step step = zsh_if_body(pairs, defect);
+				if (step == zsh_if_step::next_condition)
 					continue;
-				if (accept(reserved::kw_else)) {
-					if (peek_reserved() == reserved::kw_lbrace)
-						_scratch.push(parse_brace_group());
-					else
-						record_missing(defect, parse_error::missing_terminator);
+				if (step == zsh_if_step::closed) {
+					closed_by_zsh_form = true;
+					break;
 				}
-				closed_by_zsh_form = true;
-				break;
-			}
-			if (_short_loops && peek_reserved() != reserved::kw_then && starts_short_body())
-				[[unlikely]] {
-				_scratch.push(parse_and_or());
-				++pairs;
-				closed_by_zsh_form = true;
-				break;
 			}
 			if (!require(reserved::kw_then, defect))
 				break;
@@ -740,7 +750,7 @@ private:
 		// condition reaches the ceiling in 40 seconds with a no-op body and about 100
 		// with `echo x`, and then returns 0 - so the ceiling turns an unbounded hang
 		// into a long one that reports SUCCESS for input dash refuses (#58).
-		_scratch.push(require_list(parse_compound_list(false, true), defect));  // condition
+		_scratch.push(require_list(parse_condition(), defect));  // condition
 		if (_zsh_loops) [[unlikely]] {
 			zsh_body(defect, _short_loops);
 		} else {
@@ -817,14 +827,8 @@ private:
 
 		// zsh's `for x (a b) body` (#344): the words in parentheses, newlines
 		// allowed among them, and then the body with no separator needed.
-		if (_zsh_loops && peek().kind == token_kind::lparen) [[unlikely]] {
-			read_parenthesised_words(defect);
-			if (peek().kind == token_kind::semi)
-				advance();
-			skip_newlines();
-			zsh_body(defect, _short_loops);
-			return finish_for(first, mark, defect, name_token, true);
-		}
+		if (_zsh_loops && peek().kind == token_kind::lparen) [[unlikely]]
+			return parse_for_parenthesised(first, mark, defect, name_token);
 
 		// POSIX puts a `linebreak` between the name and `in`, so `for i<newline>in a b`
 		// is one loop. Without this the `in` was read as the first word of the BODY,
@@ -886,8 +890,19 @@ private:
 		return finish_for(first, mark, defect, name_token, has_in);
 	}
 
-	node_index finish_for(uint32_t first, uint32_t mark, parse_error defect, uint32_t name_token,
-	                      bool has_in) noexcept {
+	[[gnu::noinline]] node_index parse_for_parenthesised(uint32_t first, uint32_t mark,
+	                                                     parse_error defect,
+	                                                     uint32_t name_token) noexcept {
+		read_parenthesised_words(defect);
+		if (peek().kind == token_kind::semi)
+			advance();
+		skip_newlines();
+		zsh_body(defect, _short_loops);
+		return finish_for(first, mark, defect, name_token, true);
+	}
+
+	[[gnu::noinline]] node_index finish_for(uint32_t first, uint32_t mark, parse_error defect,
+	                                        uint32_t name_token, bool has_in) noexcept {
 		node n;
 		n.kind = node_kind::for_loop;
 		n.error = defect;
@@ -913,9 +928,29 @@ private:
 		require(token_kind::rparen, defect);
 	}
 
-	[[nodiscard]] bool closes_condition(node_index item) const noexcept {
-		const node_kind k = _tree[item].kind;
-		return k == node_kind::conditional || k == node_kind::arith_command;
+	// The test of an if, while or until (#344). Under zsh_loop_forms it ends, as
+	// zsh's does, after a `[[ ]]` or `(( ))` that no separator follows, so
+	// `if [[ -n $x ]] { ... }` and `while (( i < 3 )) cmd` find their body. The
+	// list knows it is one by its depth, a member rather than a parameter, so
+	// parse_compound_list's frame - on every level of the recursion - does not
+	// grow for it (ParserStack).
+	[[gnu::noinline]] node_index parse_condition() noexcept {
+		const uint32_t saved = _condition_depth;
+		_condition_depth = _zsh_loops ? _depth : kNoCondition;
+		const node_index list = parse_compound_list();
+		_condition_depth = saved;
+		return list;
+	}
+
+	// In a test, the token just read closed a `[[ ]]` or an `(( ))` and no
+	// separator followed it, so the test is over. Asked by at_list_terminator,
+	// which parse_compound_list already calls, so its frame does not grow.
+	[[gnu::noinline]] bool ends_condition() const noexcept {
+		if (_index == 0)
+			return false;
+		const token& last = _tree.token_at(_index - 1);
+		return last.kind == token_kind::arith_command ||
+		       (last.kind == token_kind::word && text_of_token(_index - 1) == "]]");
 	}
 
 	// Whether a short body (#344) can begin here: something that starts a
@@ -931,7 +966,7 @@ private:
 	// A zsh loop's body (#344): a do-group, a brace group, or - when `short_ok`
 	// - one sublist. Pushed onto the scratch; a missing one is the construct's
 	// defect.
-	void zsh_body(parse_error& defect, bool short_ok) noexcept {
+	[[gnu::noinline]] void zsh_body(parse_error& defect, bool short_ok) noexcept {
 		if (accept(reserved::kw_do)) {
 			_scratch.push(require_list(parse_compound_list(), defect));
 			require(reserved::kw_done, defect);
@@ -2553,6 +2588,10 @@ private:
 	bool _short_repeat = false;
 	// How many `foreach` lists are open: only inside one is `end` reserved.
 	uint32_t _foreach_depth = 0;
+	// The _depth whose compound list is an if's or a loop's test (#344), or
+	// none. See parse_condition.
+	static constexpr uint32_t kNoCondition = 0xFFFFFFFFu;
+	uint32_t _condition_depth = kNoCondition;
 	// The word about to be drawn stands where the grammar accepts NO reserved word,
 	// so the alias table applies to it even if it spells one. POSIX 2.4 recognises a
 	// reserved word only where one can appear, and the `for` NAME is the position

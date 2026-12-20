@@ -2209,7 +2209,8 @@ TEST_F(ExecutorTest, EqualsFollowsTheOption) {
 }
 
 // zsh's loop forms and shortloops (#344), which the grammar reads through
-// the state: the lesh preset takes both, the sh preset neither.
+// the state: the lesh and bash presets take the forms, the sh preset only under
+// shortloops.
 TEST_F(ExecutorTest, ShortLoopsFollowTheOption) {
 	const std::string path = scratch.file("shortloops.txt");
 	const auto output = [&](std::string_view src) {
@@ -2226,6 +2227,11 @@ TEST_F(ExecutorTest, ShortLoopsFollowTheOption) {
 	EXPECT_EQ(output("foreach x (c)\necho $x\nend"), "c\n");
 	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(output("for x in a; { echo $x; }"), "") << "a syntax error runs nothing";
+	EXPECT_EQ(output("setopt shortloops"), "");
+	EXPECT_EQ(output("for x in a; echo $x; repeat 1 { echo r; }"), "a\nr\n")
+		<< "shortloops brings the forms to the sh preset";
+	state.install_emulation({emulation::bash, true});
+	EXPECT_EQ(output("for x in b; { echo $x; }"), "b\n");
 }
 
 // functionargzero (#343): `$0` in a call is the function's name in the lesh

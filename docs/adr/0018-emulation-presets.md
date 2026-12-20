@@ -121,9 +121,12 @@ lesh preset; a unit test asserting POSIX's answer installs sh.
   (with `shortrepeat`) are each read from the word, so the lesh preset behaves
   as `zsh -f` does and the sh and bash presets as before. zsh's alternate loop
   forms (`for x (a b)`, a brace body, `repeat`, `foreach ... end`) are its
-  grammar rather than an option. The lesh, zsh and csh presets parse them, and
-  sh, ksh and bash keep POSIX's grammar, where zsh's own sh emulation would
-  still take a brace body. Before these, `shwordsplit` and `globsubst` were
+  grammar rather than an option, and zsh takes them under every emulation;
+  real bash and ksh take a for loop's brace body too. Every preset parses
+  them except sh's, which refuses them as dash does. That is the one place
+  the sh preset parts from `zsh -c 'emulate sh'` on grammar: setting
+  shortloops or shortrepeat there brings the forms back with the short
+  bodies, which follow the option bit in any preset, as zsh's do. Before these, `shwordsplit` and `globsubst` were
   built for every expansion (#336, #337):
   without them an unquoted scalar, an operator's result and each positional
   parameter are one field, an empty one none, and a value is never a pattern,
