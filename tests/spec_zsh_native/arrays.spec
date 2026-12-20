@@ -68,3 +68,51 @@ a[1]
 set -u; echo $#nosuch
 echo not reached
 === expect [status: 2] [stderr]
+
+# --- slices (#348) ----------------------------------------------------------
+# `${f[@]:offset:length}` counts the offset from 0 whatever ksharrays says; a
+# name without a subscript is the whole array here, so `${f:1:2}` slices it too.
+
+--- a slice takes elements from a 0-based offset
+n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
+f=(a b c d e); n "${f[@]:1:2}"; n "${f[@]:0:2}"; n "${f[@]:2}"; n "${f[@]:1:100}"; n "${f[@]:0:0}"
+
+--- a negative offset counts from the end and clamps to the start
+n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
+f=(a b c d e); n "${f[@]: -2}"; n "${f[@]: -2:1}"; n "${f[@]: -9}"; n "${f[@]: -9:2}"
+
+--- a negative length counts from the end
+n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
+f=(a b c d e); n "${f[@]:1:-1}"; n "${f[@]:1:-4}"; n "${f[@]:0:-5}"
+
+--- a negative length that ends before the offset is an error [divergence: zsh exits 1; 2 in lesh, as for every expansion error]
+f=(a b c d e); echo "${f[@]:3:-3}"
+echo not reached
+=== expect [status: 2] [stderr]
+
+--- past the end is nothing, even inside quotes
+n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
+f=(a b c); n "${f[@]:5}"; n "${f[@]:3}"; n "x${f[@]:5}y"; n "${f[*]:5}"; e=(); n "${e[@]:0}"
+
+--- `[*]` and a name without a subscript join inside quotes
+n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
+f=(a b c d e); n "${f[*]:1:2}"; n "${f:1:2}"; n ${f:1:2}; IFS=-; n "${f[*]:1:2}"; x=${f[@]:1:2}; n "$x"
+
+--- unquoted, an element is one field and an empty one none
+n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
+f=("x y" "" z w); n ${f[@]:0:3}; n "${f[@]:0:3}"; n ${f:0:3}; n x${f[@]:1:2}y
+
+--- an empty element at either end still makes the field the text beside it starts
+n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
+f=("" z) g=(a "") h=("" ""); n x${f[@]}y; n ${g[@]}y; n x${h[@]}y; n ${h[@]}; n ""${f[@]}
+
+--- the operands are arithmetic
+n(){ echo "argc=$#"; printf '<%s>' "$@"; echo; }
+f=(a b c d e); i=1; n "${f[@]:$i:2}"; n "${f[@]:$((i+1))}"; n "${f[@]:(1)}"; n "${f[@]: i}"
+
+--- a slice of a range, and a substring of an element
+f=(a b c d e) g=(abc def); echo "${f[2,4]:1}|${f[2]:0:1}|${g[2]:1}|${g[-1]: -2:1}"
+
+--- a slice in a list, a loop and the positional parameters
+f=(a b c d e); g=("${f[@]:1:3}" "${f[@]:0:1}"); echo ${#g} $g
+for x in "${f[@]: -2}"; do echo $x; done; set -- "${f[@]:3}"; echo $# $1

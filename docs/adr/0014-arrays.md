@@ -94,12 +94,16 @@ space.
   divergence.
 - Without `set -o zsh`, `$s[1]`, `$#s` and `$nosuch[1]` keep their POSIX meaning.
   A script that wants zsh's reading turns the option on.
-- The whole-array pattern, substring and replacement operators (`${f#a}`,
-  `${f:1:2}`), parameter flags (`${(@)f}`), `${f[9]=x}`, `f[i]+=(...)`, Maps,
-  KSH_ARRAYS, and array elements inside `$(( ))` are not built. Each one is
-  refused, never answered with a guess. `local` and `typeset`, with array
-  operands, came with #285 (ADR-0015); KSH_ARRAYS with #345 (ADR-0018), and
-  with it `$((f))` reading an Array's first element under that option.
+- The whole-array pattern and replacement operators (`${f#a}`, `${f/a/b}`),
+  parameter flags (`${(@)f}`), `${f[9]=x}`, `f[i]+=(...)`, Maps, and array
+  elements inside `$(( ))` are not built. Each one is refused, never answered
+  with a guess. `local` and `typeset`, with array operands, came with #285
+  (ADR-0015); KSH_ARRAYS with #345 (ADR-0018), and with it `$((f))` reading an
+  Array's first element under that option. Slices came with #348:
+  `${f[@]:i:n}`, and `${f:i:n}` without ksharrays, take elements from a
+  0-based offset in zsh's rules (a negative offset clamps, a negative length
+  counts from the end); and under ksharrays `${!f[@]}` and `${!f[*]}` list the
+  indices, as bash and ksh93 do.
 - Outside braces a subscript cannot hold a blank or an operator byte, because the
   word ends there: `$d[ i ]` and `$d[(1+1)]` need `${d[ i ]}`.
 - Two differential suites test the zsh side: `spec_zsh` (option off, against

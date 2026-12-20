@@ -1845,7 +1845,7 @@ TEST_F(SubstringTest, AnUnsupportedModifierIsABadSubstitution) {
 	params.args = {"a"};
 	for (const char* form :
 	     {"${x^^}", "${x^}", "${x,,}", "${x,}", "${x~}",
-	      "${x@Q}", "${!y}", "${x!}", "${x.y}", "${x;}", "${x }", "${ x}", "${=x}",
+	      "${x@Q}", "${!y}", "${x!}", "${x.y}", "${x;}", "${x }", "${ x}", "${=}",
 	      "${(U)x}", "${#x:1}", "${1[1]}", "${1a}", "${}", "${x*}"}) {
 		const std::string src = std::string("echo ") + form;
 		EXPECT_TRUE(refused(src)) << form;
@@ -1868,6 +1868,43 @@ TEST_F(SubstringTest, TheOperatorsAroundItAreUntouched) {
 // says why not.
 
 namespace {
+
+// zsh's per-expansion switches (#351), in the lesh preset: `=` splits as
+// shwordsplit would, `~` makes the value a pattern as globsubst would, and a
+// doubled one turns its option off.
+TEST_F(SubstringTest, TheEqualsSwitchSplitsOneExpansion) {
+	params.vars["v"] = "a b  c";
+	params.args = {"x y", "", "z"};
+	EXPECT_EQ(e("echo ${=v} $=v $v"), (fields_t{"echo", "a", "b", "c", "a", "b", "c", "a b  c"}));
+	EXPECT_EQ(e("echo p${=v}q"), (fields_t{"echo", "pa", "b", "cq"}));
+	EXPECT_EQ(e("echo ${=u:-1 2} ${=v:+3 4}"), (fields_t{"echo", "1", "2", "3", "4"}));
+	EXPECT_EQ(e("echo ${=1} $=@"), (fields_t{"echo", "x", "y", "x", "y", "z"}));
+	EXPECT_EQ(e("echo ${=v#a} ${=#v}"), (fields_t{"echo", "b", "c", "6"}));
+	// Inside double quotes it still splits, and a separator at either end
+	// leaves an empty field there.
+	params.vars["w"] = " a b ";
+	EXPECT_EQ(e("echo \"${=w}\" \"x$=v\""), (fields_t{"echo", "", "a", "b", "", "xa", "b", "c"}));
+	EXPECT_EQ(e("echo \"${=u}\""), (fields_t{"echo", ""}));
+	// The doubled switch turns shwordsplit off for the one expansion.
+	install_sh();
+	EXPECT_EQ(e("echo ${==v} $v"), (fields_t{"echo", "a b  c", "a", "b", "c"}));
+}
+
+TEST_F(SubstringTest, TheTildeSwitchMakesTheValueAPattern) {
+	params.vars["p"] = "x*";
+	params.vars["s"] = "xyz";
+	EXPECT_EQ(e("echo ${s##${~p}} ${s#$~p} ${s##$p}"), (fields_t{"echo", "yz", "xyz"}));
+	EXPECT_EQ(patterns("case a in ${~p}|$~p|$p|\"$~p\") ;; esac"),
+	          (fields_t{"x*", "x*", "x\\*", "x\\*"}));
+	install_sh();  // globsubst off for one expansion: data again
+	EXPECT_EQ(patterns("case a in ${~~p}|$p) ;; esac"), (fields_t{"x\\*", "x*"}));
+}
+
+TEST_F(SubstringTest, AnUnbracedSwitchIsTextWherePosixIdentifiersIs) {
+	params.vars["v"] = "a b";
+	install_sh();
+	EXPECT_EQ(e("echo $=v $~v $="), (fields_t{"echo", "$=v", "$~v", "$="}));
+}
 
 class PatternSubstitutionTest : public SubstringTest {};
 

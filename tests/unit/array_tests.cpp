@@ -574,6 +574,34 @@ TEST_F(ExpanderArray, AWholeArrayPatternOperatorIsRefused) {
 	EXPECT_EQ(expand("echo ${f[1]#a}", false), (strings{"echo", "bc"}));
 }
 
+// Slices (#348): the offset counts from 0 with or without ksharrays, a negative
+// one from the end and clamped, a negative length from the end.
+TEST_F(ExpanderArray, ASliceTakesElementsFromAZeroBasedOffset) {
+	set("f", {"a", "b", "c", "d", "e"});
+	EXPECT_EQ(expand("echo \"${f[@]:1:2}\" ${f[@]: -2} ${f:3} ${f[@]:1:-3} x${f[@]:9}x", true),
+	          (strings{"echo", "b", "c", "d", "e", "d", "e", "b", "xx"}));
+	EXPECT_EQ(expand("echo \"${f[*]:1:2}\" \"${f:0:2}\" ${f[@]: -9:1} ${f[2,4]:1}", true),
+	          (strings{"echo", "b c", "a b", "a", "c", "d"}));
+	const zsh_opt::option_flags ksh{zsh_opt::preset_flags(emulation::bash)};
+	EXPECT_EQ(expand("echo \"${f[@]:1:2}\" ${f:1}x", ksh), (strings{"echo", "b", "c", "x"}));
+	testing::internal::CaptureStderr();
+	(void)expand("echo ${f[@]:3:-3}", true);
+	EXPECT_NE(testing::internal::GetCapturedStderr().find("2 < 3"), std::string::npos);
+	EXPECT_TRUE(fatal);
+}
+
+TEST_F(ExpanderArray, TheIndicesAreListedUnderKshArrays) {
+	set("f", {"x", "y", "z"});
+	ASSERT_TRUE(state.set("s", "v"));
+	const zsh_opt::option_flags bash{zsh_opt::preset_flags(emulation::bash)};
+	EXPECT_EQ(expand("echo \"${!f[@]}\" \"${!f[*]}\" ${!s[@]} ${!u[@]}", bash),
+	          (strings{"echo", "0", "1", "2", "0 1 2", "0"}));
+	testing::internal::CaptureStderr();
+	(void)expand("echo ${!f[@]}", true);
+	(void)testing::internal::GetCapturedStderr();
+	EXPECT_TRUE(fatal) << "zsh refuses it";
+}
+
 TEST_F(ExpanderArray, AnAbsentDefaultCannotAssignThroughASubscript) {
 	set("f", {"a"});
 	testing::internal::CaptureStderr();

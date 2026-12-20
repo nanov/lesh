@@ -967,15 +967,17 @@ bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last,
 	const bool glob_subst = _options.on(zsh_opt::opt::globsubst);
 	if (!_options.on(zsh_opt::opt::shwordsplit)) {
 		// zsh's own reading: an element is one field, whatever it holds, and an
-		// empty one is nothing. Without globsubst its bytes are QUOTED, so a
-		// `*` in one is data to a glob the rest of the word may still be.
-		bool emitted = false;
+		// empty one is nothing - unless text beside it makes the field: the
+		// first element joins what comes before it and the last what follows,
+		// so `x${f[@]}y` on ("" z) is `x` and `zy` (#348). Without globsubst
+		// its bytes are QUOTED, so a `*` in one is data to a glob the rest of
+		// the word may still be.
 		for (uint32_t i = first; i < last; ++i) {
 			const std::string_view e = elements[i];
+			if (i > first)
+				finish_field(out);  // only a field something started
 			if (e.empty())
 				continue;
-			if (emitted)
-				finish_field(out);
 			if (glob_subst) {
 				if (has_pattern_characters(e))
 					_field_globbable = true;
@@ -983,7 +985,6 @@ bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last,
 			} else {
 				append_quoted(e, ctx);
 			}
-			emitted = true;
 		}
 		return true;
 	}
@@ -1193,7 +1194,8 @@ expander::unbraced_tail expander::take_unbraced_tail(std::string_view text, size
 expander::array_step expander::expand_array_parameter(
 	std::string_view name, param_op op, bool colon, std::string_view argument,
 	std::string_view subscripts, std::string_view text, size_t end, std::string_view body,
-	expand_context ctx, tl::arena_array<std::string_view>& out) noexcept {
+	const substring_bounds& bounds, expand_context ctx,
+	tl::arena_array<std::string_view>& out) noexcept {
 	array_step step;
 	step.name = name;
 	step.op = op;
@@ -1282,9 +1284,23 @@ expander::array_step expander::expand_array_parameter(
 		append(std::string_view(digits, written > 0 ? static_cast<size_t>(written) : 0));
 		return step;
 	}
+	if (op == param_op::substring) {
+		// A slice of the elements (#348): `${a[@]:1:2}`, `${a:1:2}` without
+		// ksharrays, `${a[2,4]:1}`. The offset counts from 0 whatever ksharrays
+		// says, in zsh and bash alike; the bounds follow slice_characters.
+		uint32_t first = 0;
+		uint32_t last = 0;
+		if (!slice_elements(sel.last - sel.first, bounds, first, last)) {
+			step.status = expansion_status::expansion_error;
+			return step;
+		}
+		step.no_content =
+			!emit_elements(sel.elements, sel.first + first, sel.first + last, sel.as_fields, ctx, out);
+		return step;
+	}
 	if (op != param_op::use_default && op != param_op::assign_default &&
 	    op != param_op::error_if_unset && op != param_op::use_alternate) {
-		// The pattern operators, the substring and the replacement are not
+		// The pattern operators and the replacement are not
 		// built for a whole Array: a refusal, never a guessed value.
 		report("%.*s: bad substitution", static_cast<int>(body.size()), body.data());
 		step.status = expansion_status::expansion_error;
@@ -1531,6 +1547,37 @@ bool expander::slice_characters(std::string_view value, const substring_bounds& 
 	return true;
 }
 
+// The run of a list of `n` elements a slice selects (#348), [first, last) and
+// 0-based: zsh's rules, which slice_characters follows - a negative offset
+// counts from the end and clamps to the start, a negative length counts from
+// the end and is an error when it ends before the offset.
+bool expander::slice_elements(uint32_t n, const substring_bounds& b, uint32_t& first,
+                              uint32_t& last) noexcept {
+	const auto size = static_cast<int64_t>(n);
+	int64_t start = b.offset;
+	if (start < 0)
+		start = start + size < 0 ? 0 : start + size;
+	int64_t end = size;
+	if (b.has_length) {
+		if (b.length >= 0) {
+			end = start >= size || b.length > size - start ? size : start + b.length;
+		} else {
+			end = size + b.length;
+			if (end < start) {
+				report_substring_order(end, start);
+				return false;
+			}
+		}
+	}
+	if (start > size)
+		start = size;
+	if (end < start)
+		end = start;
+	first = static_cast<uint32_t>(start);
+	last = static_cast<uint32_t>(end);
+	return true;
+}
+
 // The list `${@:...}` slices is the positional parameters, with `$0` in front of
 // them only when the offset is ZERO - in zsh and bash alike, so `${@:0:2}` is `$0
 // $1` while `${@: -2}` counts back from the last argument and never reaches `$0`.
@@ -1715,6 +1762,204 @@ void expander::each_argument(expand_context ctx, tl::arena_array<std::string_vie
 	return expansion_status::ok;
 }
 
+bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
+                              tl::arena_array<std::string_view>& out, expansion_status& status,
+                              bool& no_content) noexcept {
+	// `${=x}`, `${~x}` and their doubles (#351); the inner expansion says
+	// whether there was content.
+	if (pbody.size() > 1 && (pbody[0] == '=' || pbody[0] == '~') &&
+	    pbody.find_first_not_of("=~") != std::string_view::npos) {
+		const expansion_status switched = expand_switched(pbody, true, ctx, out);
+		if (switched != expansion_status::ok)
+			status = switched;
+		no_content = true;
+		return true;
+	}
+	// bash's `${!a[@]}` and `${!a[*]}` (#348), under ksharrays - ksh's array
+	// model, whose ksh93 has them too; zsh refuses them.
+	if (pbody.size() > 4 && pbody[0] == '!' && _options.on(zsh_opt::opt::ksharrays))
+		return expand_indices(pbody.substr(1), ctx, out, no_content);
+	return false;
+}
+
+// `${!a[@]}` and `${!a[*]}` (#348): an Array's indices, 0-based as ksharrays
+// counts them, laid out as the elements of `${a[@]}` and `${a[*]}` would be. A
+// set scalar is element 0, and an unset name has none - bash's answers. False
+// when `spec` is not a name and `[@]` or `[*]`, which stays a bad substitution.
+bool expander::expand_indices(std::string_view spec, expand_context ctx,
+                              tl::arena_array<std::string_view>& out, bool& no_content) noexcept {
+	if (spec.size() < 4 || !(spec.ends_with("[@]") || spec.ends_with("[*]")))
+		return false;
+	const size_t n = spec.size() - 3;
+	if (!is_assignable_name(spec.substr(0, n)))
+		return false;
+	parameter_value v;
+	uint32_t count = 0;
+	if (_params.lookup_value(spec.substr(0, n), v))
+		count = v.is_array ? v.elements.count : 1;
+	// The indices as one packed list, the shape emit_elements lays out: at most
+	// ten digits each, and one byte more for the NUL snprintf writes.
+	constexpr size_t kIndexDigits = 10;  // UINT32_MAX's
+	char* const text = _blocks.take(size_t{count} * kIndexDigits + 1, 1);
+	auto* const ends = reinterpret_cast<uint32_t*>(
+		_blocks.take((count == 0 ? 1 : count) * sizeof(uint32_t), alignof(uint32_t)));
+	size_t at = 0;
+	for (uint32_t i = 0; i < count; ++i) {
+		at += static_cast<size_t>(std::snprintf(text + at, kIndexDigits + 1, "%u", i));
+		ends[i] = static_cast<uint32_t>(at);
+	}
+	const array_view indices{text, ends, count};
+	no_content = !emit_elements(indices, 0, count, spec[n + 1] == '@', ctx, out);
+	return true;
+}
+
+// zsh's switches (#351). Each one, read left to right, sets its option for this
+// expansion, on when single and off when doubled - `${==x}` does not split under
+// shwordsplit, `${~~x}` is data under globsubst - and the rest is an ordinary
+// `${...}` or `$...`, expanded again with the options set. Everything inside it
+// sees them, as in zsh: the default word of `${=u:-a $w}` splits, `$w`
+// included.
+//
+// `~` also reaches the pattern roles, which decided at the top of the word that
+// a value is data (literal_values): `[[ x == ${~p} ]]`, a `case` pattern and
+// `${x#${~p}}` match against p's pattern.
+//
+// Inside double quotes `=` still splits, where a field list is being made: one
+// value, then split_quoted. A quoted `~` is data, as in zsh.
+expansion_status expander::expand_switched(std::string_view spec, bool braced,
+                                           expand_context ctx,
+                                           tl::arena_array<std::string_view>& out) noexcept {
+	int split = -1;
+	int glob = -1;
+	size_t at = 0;
+	while (at < spec.size() && (spec[at] == '=' || spec[at] == '~')) {
+		const char c = spec[at];
+		const bool doubled = at + 1 < spec.size() && spec[at + 1] == c;
+		(c == '=' ? split : glob) = doubled ? 0 : 1;
+		at += doubled ? 2 : 1;
+	}
+	const std::string_view rest = spec.substr(at);
+	const size_t n = rest.size() + (braced ? 3 : 1);
+	char* const block = _blocks.take(n, 1);
+	block[0] = '$';
+	size_t w = 1;
+	if (braced)
+		block[w++] = '{';
+	std::memcpy(block + w, rest.data(), rest.size());
+	if (braced)
+		block[n - 1] = '}';
+	const std::string_view inner{block, n};
+
+	const zsh_opt::option_flags outer = _options;
+	const auto set = [this](zsh_opt::opt o, int to) {
+		if (to == 1)
+			_options.bits |= zsh_opt::flag(o);
+		else if (to == 0)
+			_options.bits &= ~zsh_opt::flag(o);
+	};
+	set(zsh_opt::opt::shwordsplit, split);
+	set(zsh_opt::opt::globsubst, glob);
+	if (glob >= 0)
+		ctx.literal_values = glob == 0 && ctx.pattern;
+
+	expansion_status status = expansion_status::ok;
+	if (split == 1 && ctx.double_quoted && ctx.fields) {
+		const bool was_fatal = _fatal_error;
+		const std::string_view value = expand_to_value(inner, ctx);
+		if (_fatal_error && !was_fatal)
+			status = expansion_status::expansion_error;
+		else
+			split_quoted(value, ctx, out);
+		_saw_other_content = true;
+	} else {
+		status = expand_text(inner, ctx, out);
+	}
+	_options = outer;
+	return status;
+}
+
+size_t expander::expand_unbraced_switch(std::string_view text, size_t at, expand_context ctx,
+                                        tl::arena_array<std::string_view>& out,
+                                        expansion_status& status) noexcept {
+	if (_options.on(zsh_opt::opt::posixidentifiers))
+		return 0;
+	const size_t e = switched_unbraced_end(text, at, ctx.double_quoted);
+	if (e == 0)
+		return 0;
+	const expansion_status switched = expand_switched(text.substr(at, e - at), false, ctx, out);
+	if (switched != expansion_status::ok)
+		status = switched;
+	return e;
+}
+
+size_t expander::switched_unbraced_end(std::string_view text, size_t at,
+                                       bool double_quoted) const noexcept {
+	while (at < text.size() && (text[at] == '=' || text[at] == '~'))
+		++at;
+	if (at >= text.size())
+		return 0;
+	const size_t name_at = at;
+	const auto c = static_cast<unsigned char>(text[at]);
+	if (lesh::string_utils::is_valid_var_name_first_char(c)) {
+		++at;
+		while (at < text.size() && lesh::string_utils::is_valid_var_name_non_first_char(
+		                               static_cast<unsigned char>(text[at])))
+			++at;
+	} else if ((c >= '0' && c <= '9') || c == '?' || c == '#' || c == '$' || c == '!' ||
+	           c == '@' || c == '*' || c == '-') {
+		++at;
+	} else {
+		return 0;
+	}
+	// What the unbraced form takes after the name: a subscript, or the name
+	// `$=#x` counts. The inner expansion reads it as `$x[1]` and `$#x` read it.
+	const std::string_view name = text.substr(name_at, at - name_at);
+	if (at < text.size() && text[at] == '[' && is_assignable_name(name) &&
+	    !_options.on(zsh_opt::opt::ksharrays)) {
+		const uint32_t close =
+			syntax::subscript_end(text, static_cast<uint32_t>(at), double_quoted);
+		if (close > at)
+			at = close;
+	} else if (name == "#" && at < text.size() &&
+	           lesh::string_utils::is_valid_var_name_first_char(
+	               static_cast<unsigned char>(text[at]))) {
+		++at;
+		while (at < text.size() && lesh::string_utils::is_valid_var_name_non_first_char(
+		                               static_cast<unsigned char>(text[at])))
+			++at;
+	}
+	return at;
+}
+
+// zsh's splitting of a quoted `${=x}`: separators as POSIX shapes them - IFS
+// white space, at most one other IFS byte, more white space - but one at
+// either end leaves an empty field there, so ` a ` is ``, `a`, `` and `` is
+// one empty field. The first piece joins the text before it in the quotes.
+void expander::split_quoted(std::string_view value, expand_context ctx,
+                            tl::arena_array<std::string_view>& out) noexcept {
+	const std::string_view ifs = _params.ifs();
+	size_t at = 0;
+	size_t start = 0;
+	for (bool first = true;; first = false) {
+		while (at < value.size() && !is_ifs(value[at], ifs))
+			++at;
+		if (!first)
+			finish_field(out, /*even_if_empty=*/true);
+		append_value(value.substr(start, at - start), ctx);
+		_field_started = true;
+		if (at >= value.size())
+			return;
+		while (at < value.size() && is_ifs_whitespace(value[at], ifs))
+			++at;
+		if (at < value.size() && !is_ifs_whitespace(value[at], ifs) && is_ifs(value[at], ifs)) {
+			++at;
+			while (at < value.size() && is_ifs_whitespace(value[at], ifs))
+				++at;
+		}
+		start = at;
+	}
+}
+
 // Formats an integer into arena storage so the returned view outlives the call.
 std::string_view expander::int_to_scratch(int value) noexcept {
 	char digits[24];
@@ -1780,6 +2025,19 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 
 		switch (seg.kind) {
 			case token_kind::seg_literal: {
+				// The lexer's lone `$`, which before `=` or `~` may be zsh's unbraced
+				// switch (#351): `$=x`, `$~x`. Not under posixidentifiers, the
+				// option that keeps `$#x` POSIX's, so the sh, ksh and bash presets
+				// print `$=x` as dash and bash do.
+				if (body.size() == 1 && body[0] == '$' && seg.offset + 1 < text.size() &&
+				    (text[seg.offset + 1] == '=' || text[seg.offset + 1] == '~')) [[unlikely]] {
+					const size_t e = expand_unbraced_switch(text, seg.offset + 1, ctx, out, status);
+					if (e != 0) {
+						lx.seek(static_cast<uint32_t>(e));
+						segment_is_content = false;
+						break;
+					}
+				}
 				// Quoting suppresses pathname expansion: `echo "*.txt"` must print
 				// *.txt, not a filename. So a field is only glob-eligible when a
 				// metacharacter arrived from unquoted text.
@@ -1932,7 +2190,16 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					parameter_body(without_continuations(body));
 				parsed_parameter p = parse_parameter(pbody);
 
-				if (p.op == param_op::invalid) {
+				if (p.op == param_op::invalid) [[unlikely]] {
+					// A body the parse refuses may be one of the forms that do not
+					// open with a name - `${=x}`, `${~x}` (#351), `${!a[@]}` (#348) -
+					// asked out of line, so they cost the common path nothing.
+					bool no_content = false;
+					if (expand_unnamed(pbody, ctx, out, status, no_content)) {
+						if (no_content)
+							segment_is_content = false;
+						break;
+					}
 					// bash's words. Fatal, as it is in dash, bash and zsh alike: the
 					// script asked for something lesh cannot give, and substituting
 					// anything at all would be a guess (#239).
@@ -2055,7 +2322,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				}
 				if (slow) [[unlikely]] {
 					const array_step step = expand_array_parameter(
-						p.name, p.op, p.colon, p.argument, p.subscripts, text, end, body, ctx, out);
+						p.name, p.op, p.colon, p.argument, p.subscripts, text, end, body, bounds, ctx, out);
 					if (step.resume != 0)
 						lx.seek(step.resume);
 					if (step.handled) {

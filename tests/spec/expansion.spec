@@ -790,3 +790,6 @@ cat <<-'E'
 	q\
 	r
 	E
+
+--- a dollar before = or ~ is text: zsh's switches are not POSIX (#351)
+v='a b'; set -- x; echo $=v $~v "$=v" $=1 $==v
