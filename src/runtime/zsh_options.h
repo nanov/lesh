@@ -18,7 +18,7 @@
 // shell_state (ADR-0015). zsh's alternative spellings (`dotglob`, ...) are
 // not rows: setopt resolves them first.
 //
-// lesh adds two presets to zsh's four, bash and lesh, and six options of its
+// lesh adds two presets to zsh's four, bash and lesh, and seven options of its
 // own (kLeshTable): every behavioural difference between the presets is an
 // option, and a preset only sets options (ADR-0018).
 //
@@ -181,8 +181,8 @@ static_assert(std::all_of(kTable.begin(), kTable.end(), [](const zsh_option& o) 
 //   rematcherrorstatus   a `=~` regex that does not compile is status 2, not 1
 //   rematchquoteliteral  a quoted byte in a `=~` operand matches itself
 //   zshdiagnostics       diagnostics in zsh's form, `(eval):1: ...`
-inline constexpr std::array<zsh_option, 6> kLeshTable = {{
-	{"errorabort", Z|K|C|B|L|E}, {"lastpipe", Z|K|C|L|E},
+inline constexpr std::array<zsh_option, 7> kLeshTable = {{
+	{"basharrays", B|E}, {"errorabort", Z|K|C|B|L|E}, {"lastpipe", Z|K|C|L|E},
 	{"newerthanmissing", S|K|B|E}, {"rematcherrorstatus", B|E},
 	{"rematchquoteliteral", B|E}, {"zshdiagnostics", Z|K|C|L|E},
 }};
@@ -263,6 +263,11 @@ enum class opt : uint8_t {
 	equals,               // `=cmd` is the command's pathname (#342)
 	shortloops,           // a loop's or an if's body may be one sublist (#344)
 	shortrepeat,          // `repeat N command`, without the rest (#344)
+	// bash's associative arrays (#365): a hash subscript's quotes are removed,
+	// an odd `(k v ...)` list gives its last key an empty value, a conversion
+	// between an indexed and an associative array is refused, and `typeset -p`
+	// prints bash's `declare` form.
+	basharrays,
 	count_,
 };
 inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> kOptNames = {
@@ -271,7 +276,7 @@ inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> 
 	"localpatterns", "lastpipe", "rematchquoteliteral", "newerthanmissing",
 	"rematcherrorstatus", "errorabort", "zshdiagnostics", "functionargzero",
 	"bsdecho", "octalzeroes", "cprecedences", "nomatch", "nullglob",
-	"cshnullglob", "equals", "shortloops", "shortrepeat",
+	"cshnullglob", "equals", "shortloops", "shortrepeat", "basharrays",
 };
 static_assert(kOptNames.size() <= 32);
 static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),

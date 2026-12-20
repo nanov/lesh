@@ -1438,6 +1438,14 @@ builtin_result builtin_unset(shell_state& state, char** argv) {
 			const std::string_view operand{argv[i]};
 			const auto open = static_cast<size_t>(bracket - argv[i]);
 			const std::string_view name = operand.substr(0, open);
+			// A hash's subscript is its key, as written (#365): `unset 'h[a b]'`.
+			if (operand.back() == ']' && is_name(name) && state.is_hash(name)) [[unlikely]] {
+				if (!state.unset_key(name, operand.substr(open + 1, operand.size() - open - 2))) {
+					shell_state::report_readonly("unset", name);
+					status = 2;
+				}
+				continue;
+			}
 			if (operand.back() == ']' && is_name(name) && state.is_array(name)) {
 				const arithmetic_result r =
 					evaluate(operand.substr(open + 1, operand.size() - open - 2), state);

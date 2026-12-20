@@ -48,12 +48,13 @@ opts() { setopt | grep -xE '(no)?(shwordsplit|banghist|localoptions|localtraps)'
 emulate zsh; f() { emulate -L sh; opts; emulate; }; f; opts; emulate
 
 --- emulate -l lists what the emulation would set
-zshrows() { grep -vxE '(no)?(errorabort|lastpipe|newerthanmissing|rematcherrorstatus|rematchquoteliteral|zshdiagnostics)'; }
+zshrows() { grep -vxE '(no)?(basharrays|errorabort|lastpipe|newerthanmissing|rematcherrorstatus|rematchquoteliteral|zshdiagnostics)'; }
 emulate -l sh | head -5; emulate -l sh | zshrows | wc -l; emulate -lR ksh | zshrows | wc -l; emulate -lL zsh | grep local
 
---- emulate -l lists lesh's own options too [divergence: zsh has none of the six; lesh's options are rows like zsh's and every preset sets them (#329)]
-emulate -l sh | grep -xE '(no)?(errorabort|lastpipe|newerthanmissing|rematcherrorstatus|rematchquoteliteral|zshdiagnostics)'
+--- emulate -l lists lesh's own options too [divergence: zsh has none of the seven; lesh's options are rows like zsh's and every preset sets them (#329)]
+emulate -l sh | grep -xE '(no)?(basharrays|errorabort|lastpipe|newerthanmissing|rematcherrorstatus|rematchquoteliteral|zshdiagnostics)'
 === expect
+nobasharrays
 noerrorabort
 nolastpipe
 newerthanmissing

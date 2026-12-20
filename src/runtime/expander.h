@@ -57,11 +57,15 @@ struct array_view {
 	}
 };
 
-// One parameter's value: a scalar, or an Array's elements.
+// One parameter's value: a scalar, or an Array's elements. An associative
+// array (#365) is an Array whose `elements` are its values, so every reader of
+// a whole Array reads a hash's values, and `is_hash` says it is one; its keys,
+// in the same order, are `parameter_source::lookup_keys`'s.
 struct parameter_value {
 	std::string_view scalar;
 	array_view elements;
 	bool is_array = false;
+	bool is_hash = false;
 };
 
 // What the expander needs from shell state, as a port - so it does not depend on
@@ -91,6 +95,28 @@ public:
 	                                         lesh::tl::string& out) const {
 		(void)text;
 		(void)full;
+		(void)out;
+		return false;
+	}
+	// Whether `name` holds a hash (#365), asked before a subscript is
+	// evaluated: a hash's subscript is a key, an Array's arithmetic.
+	[[nodiscard]] virtual bool names_hash(std::string_view name) const {
+		(void)name;
+		return false;
+	}
+	// A hash's keys, in the order lookup_value lists its values (#365).
+	// False when `name` is not a hash. Valid until the next write.
+	[[nodiscard]] virtual bool lookup_keys(std::string_view name, array_view& out) const {
+		(void)name;
+		(void)out;
+		return false;
+	}
+	// One key of a hash (#365). False when `name` is not a hash or has no
+	// such key. The view lives until the next write to any variable.
+	[[nodiscard]] virtual bool lookup_key(std::string_view name, std::string_view key,
+	                                      std::string_view& out) const {
+		(void)name;
+		(void)key;
 		(void)out;
 		return false;
 	}
@@ -317,6 +343,13 @@ public:
 	// reported here and makes fatal_error() true.
 	[[nodiscard]] expansion_status evaluate_subscript(std::string_view interior, int64_t& first,
 	                                                  int64_t& last, bool& range) noexcept;
+	// The interior of one `[...]` on a HASH (#365): the key, never arithmetic.
+	// zsh's reading keeps quotes as part of the key and takes a backslash off
+	// only before a bracket or a backslash - `h['a b']` names the key `'a b'`;
+	// under basharrays it is bash's, quotes removed. `double_quoted` is a
+	// subscript inside double quotes, where `\"` is a quote. A refusal is
+	// reported here and makes fatal_error() true.
+	[[nodiscard]] std::string_view hash_key(std::string_view interior, bool double_quoted) noexcept;
 
 	// True when an expansion reported an error POSIX makes FATAL to a
 	// non-interactive shell: `${x?message}` fired, or `set -u` met an unset
@@ -664,6 +697,18 @@ private:
 		std::string_view subscripts, std::string_view text, size_t end, std::string_view body,
 		const substring_bounds& bounds, expand_context ctx,
 		tl::arena_array<std::string_view>& out, std::string_view replacement = {}) noexcept;
+	// What a hash's subscript selected (#365): the entries' keys and values,
+	// parallel to the selection's `elements`, or the one entry's key and
+	// value beside its `scalar`. The selection's own values are the hash's
+	// values, or its keys for `(i)` and `(I)`. Taken from the expander's
+	// blocks and pointed at, so neither `selection` nor the expander - made
+	// for every command - grows by its size.
+	struct hash_pick {
+		array_view keys;
+		array_view values;
+		std::string_view key;
+		std::string_view value;
+	};
 	// Elements [first, last) of an Array, laid out as the context asks (#283):
 	// `as_fields` is the `[@]` reading, a field each inside double quotes, and
 	// otherwise they are joined by IFS's first character wherever one value is
@@ -683,6 +728,9 @@ private:
 		bool is_array = false;
 		bool as_fields = false;
 		bool from_array = false;
+		// What a HASH's subscript selected (#365), for the `(k)` and `(v)`
+		// flags; null for anything else.
+		hash_pick* picked = nullptr;
 	};
 	// `subscripts` is one or more `[...]` groups after `name`. Every group is
 	// evaluated before the name is read, since a subscript may assign to it.
@@ -730,6 +778,17 @@ private:
 	                                                 bool inside_double_quotes,
 	                                                 selection& out,
 	                                                 const parameter_value* given = nullptr) noexcept;
+	// select_subscripts on a hash (#365): the first group is a key, `@` or
+	// `*`, or a search; any after it read the result as an Array's would.
+	[[nodiscard, gnu::noinline]] expansion_status select_hash(std::string_view name,
+	                                                          std::string_view subscripts,
+	                                                          bool inside_double_quotes,
+	                                                          selection& out) noexcept;
+	// The keys of the hash `name`, whose values `v` was just read: as many
+	// as its elements, or none.
+	[[nodiscard]] array_view keys_of(std::string_view name, const parameter_value& v) const noexcept;
+	// `count` views packed into this expander's blocks, as an Array's are.
+	[[nodiscard]] array_view pack_views(const std::string_view* views, size_t count) noexcept;
 	bool emit_elements(array_view elements, uint32_t first, uint32_t last, bool as_fields,
 	                   expand_context ctx, tl::arena_array<std::string_view>& out) noexcept;
 	// zsh's per-expansion switches (#351): `${=x}` and `$=x` split as under
@@ -771,6 +830,10 @@ private:
 	[[nodiscard]] expansion_status parse_subscript_flags(std::string_view inner, char& how,
 	                                                     bool& exact, int64_t& nth,
 	                                                     std::string_view& pattern) noexcept;
+	// What `(k)`, `(v)` and `(kv)` ask of a hash (#365): its keys, its
+	// values, or both, a key before its value. `natural` is neither flag:
+	// the values, or the keys a `(i)` or `(I)` found.
+	enum class hash_half : uint8_t { natural, keys, values, both };
 	// `${x:#pat}` (#368): its pattern, and the scalar and Array halves.
 	[[nodiscard]] std::string_view filter_pattern(std::string_view argument) noexcept;
 	[[gnu::noinline]] void expand_filter(std::string_view value, std::string_view argument,
@@ -806,7 +869,8 @@ private:
 	[[nodiscard]] bool fetch_parameter(std::string_view name, std::string_view subscripts,
 	                                   bool double_quoted, word_list& words, bool& is_array,
 	                                   bool& found, bool& as_fields,
-	                                   expansion_status& status) noexcept;
+	                                   expansion_status& status,
+	                                   hash_half half = hash_half::natural) noexcept;
 	[[nodiscard]] std::string_view pin(std::string_view bytes) noexcept;
 	[[nodiscard]] std::string_view join_words(const word_list& words, std::string_view sep) noexcept;
 	[[nodiscard]] std::string_view match_operator(std::string_view word, std::string_view pattern,
