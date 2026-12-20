@@ -1263,7 +1263,7 @@ bool shell_state::unset(std::string_view name) {
 		const bool hooked = has_write_hook(name);
 		const bool tied = (hooked || (it->attrs & attr_tied) != 0) && tie_for(name, it, hooked, t);
 		if (name == "OPTIND")
-			_getopts_offset = 0;  // same restart as an assignment; see set()
+			_getopts_offset = 0, ++_optind_writes;  // same restart as an assignment; see set()
 		if (name == "FUNCNEST")
 			note_function_nest(nullptr);
 		note_history_setting(name, nullptr);
@@ -1290,7 +1290,7 @@ bool shell_state::unset(std::string_view name) {
 		return true;
 	}
 	if (name == "OPTIND")
-		_getopts_offset = 0;
+		_getopts_offset = 0, ++_optind_writes;
 	return true;
 }
 
@@ -1319,7 +1319,7 @@ bool shell_state::run_assignment_hooks(std::string_view name, std::string_view v
 	// assignment funnels through set_variable, so the hook cannot be bypassed by
 	// `export OPTIND=1`, `${OPTIND=1}`, or a `read OPTIND`.
 	if (name == "OPTIND")
-		_getopts_offset = 0;
+		_getopts_offset = 0, ++_optind_writes;
 	// POSIX: ANY assignment to PATH forgets every remembered command, even one
 	// that leaves the value unchanged - `PATH="$PATH"` is the documented way to
 	// make the shell see a newly installed command (yash simple-p.tst:249).
@@ -1368,26 +1368,42 @@ bool shell_state::set_optind(size_t index, size_t offset) {
 }
 
 void shell_state::enter_optind_frame(optind_frame& frame) {
+	// OPTIND is 1 with no offset while no write has happened since the shell
+	// last saw it so - at startup, and in a script that never runs getopts:
+	// then a call costs two compares here and two on return.
+	if (_optind_writes == _optind_one && _getopts_offset == 0) [[likely]] {
+		frame.saved = frame.one = true;
+		frame.writes = _optind_writes;
+		return;
+	}
 	std::string_view value;
 	if (!lookup("OPTIND", value))
 		return;
 	frame.saved = true;
 	frame.offset = _getopts_offset;
 	frame.value = value;
-	if (value == "1" && _getopts_offset == 0)
-		return;
-	(void)set("OPTIND", std::string_view{"1"});
+	if (value != "1" || _getopts_offset != 0)
+		(void)set("OPTIND", std::string_view{"1"});
+	_optind_one = frame.writes = _optind_writes;
 }
 
 void shell_state::leave_optind_frame(optind_frame& frame) {
 	if (!frame.saved)
 		return;
-	std::string_view value;
-	const std::string_view caller = frame.value.view();
-	if (lookup("OPTIND", value) && value == caller && _getopts_offset == frame.offset)
+	const bool untouched = _optind_writes == frame.writes && _getopts_offset == 0;
+	if (untouched && frame.one)
 		return;
-	(void)set("OPTIND", caller);
-	_getopts_offset = frame.offset;
+	const std::string_view caller = frame.one ? std::string_view{"1"} : frame.value.view();
+	if (!untouched || caller != "1" || frame.offset != 0) {
+		std::string_view value;
+		if (!untouched && lookup("OPTIND", value) && value == caller &&
+		    _getopts_offset == frame.offset)
+			return;
+		(void)set("OPTIND", caller);
+		_getopts_offset = frame.offset;
+		if (caller == "1" && frame.offset == 0)
+			_optind_one = _optind_writes;
+	}
 }
 
 bool shell_state::is_exported(std::string_view name) const {
@@ -1552,7 +1568,7 @@ shell_state::variable* shell_state::array_target(std::string_view name, bool& cr
 	// The hooks every write runs, after the readonly test as set_variable's are.
 	if (hooked) [[unlikely]] {
 		if (name == "OPTIND")
-			_getopts_offset = 0;
+			_getopts_offset = 0, ++_optind_writes;
 		if (name == "PATH")
 			_commands.clear();
 		if (name == "FUNCNEST")
@@ -2662,7 +2678,7 @@ bool shell_state::append_scalar(std::string_view name, std::string_view value) {
 
 void shell_state::run_rebinding_hooks(std::string_view name, const std::string_view* value) noexcept {
 	if (name == "OPTIND")
-		_getopts_offset = 0;
+		_getopts_offset = 0, ++_optind_writes;
 	else if (name == "PATH")
 		_commands.clear();
 	else if (name == "FUNCNEST")
