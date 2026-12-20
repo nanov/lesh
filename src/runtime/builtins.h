@@ -338,6 +338,14 @@ constexpr std::array<builtin_descriptor, 53> kBuiltinRegistry = {{
 	{"umask", builtin_kind::regular, builtin_home::table, builtin_report::name,
 	 "umask [-p] [-S] [mode]"},
 	{"unalias", builtin_kind::regular, builtin_home::table},
+	// zsh's `unfunction name...`: `unset -f`, but a name with no function is
+	// an error, as zsh reports it.
+	{"unfunction", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "unfunction name..."},
+	// zsh's and bash's `builtin name args`: the executor strips it when `name`
+	// is a builtin, so the handler is reached only to refuse a name that is not.
+	{"builtin", builtin_kind::regular, builtin_home::table, builtin_report::name,
+	 "builtin name [arg...]"},
 	// zsh's declaration builtins and option switches (#285), reported by name
 	// for `print`'s reason: each exists to change the shell it runs in, and no
 	// sh script can have meant anything else by these names. Regular, as in

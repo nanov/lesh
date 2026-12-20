@@ -71,7 +71,7 @@ echo $(
 echo three
 
 --- a syntax error stops a script read from a file
-d=$(mktemp -d); printf 'echo one\necho "two\necho three\n' > $d/s; "$TESTEE" $d/s; echo "status=$?"
+d=$(mktemp -d); printf 'echo one\necho "two\necho three\n' > $d/s; ln -s "$TESTEE" $d/sh; $d/sh $d/s; echo "status=$?"
 
 # MALFORMED NESTING THE WORD SCAN CANNOT SEE (#48). Everything above is refused by
 # the parser, because the defect is on a word and `has_errors()` finds it. These
@@ -430,3 +430,19 @@ echo one\
 --- an unterminated here-document is incomplete without being an error
 cat <<EOF
 body
+
+# ZSH'S GRAMMAR STAYS OUT OF THE SH PRESET (A01grammar). `&>` is a background
+# job and then a redirection, `;|` is no case terminator, `exec` takes no
+# options and `noglob`, `builtin` and `-` are command names.
+
+--- &> is & then >
+echo a &>/dev/null; wait; echo b
+
+--- ;| ends no case item
+eval 'case x in x) echo x ;| esac' 2>/dev/null; echo "st=$?"
+
+--- exec has no options
+(exec -a x /bin/echo hi) 2>/dev/null; echo "st=$?"
+
+--- noglob is a command name
+noglob echo x 2>/dev/null; echo "st=$?"

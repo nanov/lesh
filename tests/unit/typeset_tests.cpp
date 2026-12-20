@@ -458,7 +458,8 @@ TEST_F(ExecutorTypeset, AFunctionNamedLocalGetsTheNamesAndNoStaleOperands) {
 }
 
 TEST_F(ExecutorTypeset, OnlyTheDeclarationBuiltinsTakeAList) {
-	EXPECT_EQ(run("echo f=(a b) 2>/dev/null"), 2);
+	// zsh's parse error: status 1, where the sh preset's is POSIX's 2.
+	EXPECT_EQ(run("echo f=(a b) 2>/dev/null"), 1);
 }
 
 // --- under `set -o zsh`: readonly, and the options lesh records (#285 follow-up)

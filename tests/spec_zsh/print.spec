@@ -231,7 +231,7 @@ print -z a; echo "st=$?"
 st=2
 
 --- -u writes to the descriptor it names (#368)
-print -u1 a; print -u2 b 2>/dev/null; print -u 2 c 2>&1; echo "st=$?"
+print -u1 a; print -u2 b 2>/dev/null; print -u 2 c 2>&1; print -u 3 d 3>&1; echo "st=$?"
 
 --- -f is refused [divergence: not implemented (#294's scope); zsh formats as printf does]
 print -f '%s\n' a; echo "st=$?"

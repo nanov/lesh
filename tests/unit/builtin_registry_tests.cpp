@@ -522,12 +522,32 @@ TEST_F(BuiltinRegistryTest, CommandDescribesEveryCategoryOfName) {
 	EXPECT_EQ(capture("alias abc=xyz; command -V abc"), "abc is an alias for xyz\n");
 }
 
+// `unfunction` is zsh's, and a builtin only where zsh's grammar is: the sh
+// and bash presets do not find it, as dash and bash do not. `builtin` is
+// bash's too and stays in every preset.
+TEST_F(BuiltinRegistryTest, UnfunctionIsABuiltinOnlyInZshsGrammar) {
+	EXPECT_EQ(classify_builtin(state, "unfunction"), builtin_kind::regular);
+	EXPECT_EQ(capture("command -v unfunction"), "unfunction\n");
+	for (const emulation shell : {emulation::sh, emulation::bash}) {
+		state.install_emulation({shell, true});
+		EXPECT_EQ(classify_builtin(state, "unfunction"), builtin_kind::none);
+		EXPECT_EQ(find_builtin(state, "unfunction").handler, builtin_lookup::kNoHandler);
+		EXPECT_FALSE(builtin_has_handler(state, "unfunction"));
+		EXPECT_EQ(capture("command -v unfunction"), "");
+		EXPECT_EQ(classify_builtin(state, "builtin"), builtin_kind::regular);
+	}
+}
+
 TEST_F(BuiltinRegistryTest, CommandDescribesAUtilityByPathnameAndTheRestByName) {
 	// The builtin_report split: a REGULAR built-in utility is written as the
 	// pathname the search finds and a must-be-built-in one as its own name.
 	// PATH is pinned to /bin because the pathname is whatever the search reaches
 	// first: a usrmerge Linux has the same file at /usr/bin/echo, and its default
-	// PATH lists /usr/bin before /bin (#246).
+	// PATH lists /usr/bin before /bin (#246). POSIX's answer, so the sh preset's:
+	// zsh and bash name every builtin by its name (A01grammar).
+	EXPECT_EQ(capture("PATH=/bin; command -v echo"), "echo\n");
+	EXPECT_EQ(capture("PATH=/bin; command -pV echo"), "echo is a shell builtin\n");
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(capture("PATH=/bin; command -v echo"), "/bin/echo\n");
 	// The -V line repeats the pathname because command-p.tst greps the -V output for
 	// the whole of the -v output.

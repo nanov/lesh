@@ -5469,6 +5469,10 @@ void declaration_scan::note_expanded_word(std::string_view field) noexcept {
 		_after_command = true;
 		return;
 	}
+	// zsh's `noglob` precommand modifier names no utility either; the
+	// executor drops it from argv.
+	if (field == "noglob")
+		return;
 	if (_after_command && !field.empty() && field[0] == '-')
 		return;  // an option of that `command`, not the utility's name
 	_state = state::other;
@@ -5576,7 +5580,7 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 	// zsh's `=cmd` (#342), on any word but a pattern: an unquoted `=` first and
 	// something after it. A word with a brace group gets it per word, in
 	// expand_braces, unless ignorebraces leaves the braces as text.
-	if (text[0] == '=' && text.size() > 1) [[unlikely]] {
+	if (text.size() > 1 && text[0] == '=') [[unlikely]] {
 		const auto role = n.kind == syntax::node_kind::word ? static_cast<syntax::word_role>(n.aux)
 		                                                     : syntax::word_role::ordinary;
 		if (_options.on(zsh_opt::opt::equals) && _runner != nullptr &&

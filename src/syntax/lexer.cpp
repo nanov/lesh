@@ -939,7 +939,11 @@ token lexer::lex_operator() noexcept {
 
 	switch (c) {
 		case '|': return c1 == '|' ? emit(token_kind::or_if, at2) : emit(token_kind::pipe, at1);
-		case '&': return c1 == '&' ? emit(token_kind::and_if, at2) : emit(token_kind::amp, at1);
+		case '&':
+			if (c1 == '&') return emit(token_kind::and_if, at2);
+			if (c1 == '>' && _amp_redirects) [[unlikely]]
+				return c2 == '>' ? emit(token_kind::amp_dgreat, at3) : emit(token_kind::amp_great, at2);
+			return emit(token_kind::amp, at1);
 		// `;&` is its own token rather than `semi` followed by `amp`: a lexer that
 		// owns no memory and mutates nothing cannot glue two tokens back together
 		// downstream, so a two-character operator has to be recognised HERE or not
@@ -948,6 +952,7 @@ token lexer::lex_operator() noexcept {
 		case ';':
 			if (c1 == ';') return emit(token_kind::dsemi, at2);
 			if (c1 == '&') return emit(token_kind::semi_and, at2);
+			if (c1 == '|') return emit(token_kind::semi_pipe, at2);
 			return emit(token_kind::semi, at1);
 		case '(': return emit(token_kind::lparen, at1);
 		case ')': return emit(token_kind::rparen, at1);
@@ -982,9 +987,9 @@ token lexer::lex_word(lex_mode mode) noexcept {
 	// In a here-document delimiter, quoting still delimits (it decides whether the
 	// body is expanded) but nothing else is special.
 	const bool operators_terminate = (mode != lex_mode::here_doc_delimiter);
-	const bool conditional = mode == lex_mode::conditional ||
-	                         mode == lex_mode::conditional_operand ||
-	                         mode == lex_mode::conditional_regex;
+	// The three conditional modes and case_pattern, which lex_mode keeps last
+	// and together so this is one range test.
+	const bool conditional = mode >= lex_mode::conditional;
 	const bool regex = mode == lex_mode::conditional_regex;
 	int groups = 0;  // open `(` of a conditional's word
 
@@ -1673,10 +1678,13 @@ token lexer::next(lex_mode mode) noexcept {
 	// rather than the operator; every other terminator is the operator it always
 	// is (ADR-0017).
 	const bool regex = mode == lex_mode::conditional_regex;
+	// A case pattern (zsh's) is read as an operand is: a `(` begins a word.
+	// Its `||` is the parser's to split - the lexer stays as it was for every
+	// other mode, with lex_word and lex_operator at one call site each.
 	const bool operator_here =
 		is_word_terminator(c) &&
 		(mode == lex_mode::command || mode == lex_mode::conditional ||
-		 ((mode == lex_mode::conditional_operand || regex) && c != '(' &&
+		 ((mode >= lex_mode::conditional_operand) && c != '(' &&
 		  !(regex && c == '|' && peek(1) != '|') &&
 		  !(c == '<' && scan_numeric_range(_position) != 0)));
 	token t = operator_here ? lex_operator() : lex_word(mode);

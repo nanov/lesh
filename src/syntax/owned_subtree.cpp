@@ -115,11 +115,14 @@ private:
 		// as it is. See node_kind.
 		switch (n.kind) {
 			case node_kind::and_or:
-			case node_kind::function_definition:
 				out.aux = n.aux - _token_base;
 				break;
+			case node_kind::function_definition:
+				out.aux = ((n.aux & kFunctionNameMask) - _token_base) |
+				          (n.aux & kFunctionSeveralNames);
+				break;
 			case node_kind::for_loop:
-				out.aux = ((n.aux & 0x7FFFFFFFu) - _token_base) | (n.aux & 0x80000000u);
+				out.aux = ((n.aux & for_name_mask) - _token_base) | (n.aux & ~for_name_mask);
 				break;
 			case node_kind::here_doc: {
 				here_doc_body body = _from.here_doc_at(n.aux);

@@ -2010,13 +2010,13 @@ printf 'echo one\n. ./dot.sh\n' >n.sh
 
 --- a syntax error names the line and column of the defect [divergence: dash prints `n.sh: 2: Syntax error: ";;" unexpected`; lesh reports the column, and reports the byte the lexer recorded rather than the token that follows it]
 printf 'echo one\necho ;;\n' >n.sh
-"$TESTEE" n.sh 2>&1 >/dev/null
+ln -s "$TESTEE" sh; ./sh n.sh 2>&1 >/dev/null
 === expect [status: 2]
 n.sh:2:6: syntax error
 
 --- an unterminated quote is reported where the quote was opened [divergence: dash prints `n.sh: 2: Syntax error: Unterminated quoted string` with no column; lesh points at the opening quote itself]
 printf 'echo one\necho "abc\n' >n.sh
-"$TESTEE" n.sh 2>&1 >/dev/null
+ln -s "$TESTEE" sh; ./sh n.sh 2>&1 >/dev/null
 === expect [status: 2]
 n.sh:2:6: syntax error: unterminated quoted string
 

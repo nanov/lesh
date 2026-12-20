@@ -1369,6 +1369,26 @@ static builtin_result unset_by_pattern(shell_state& state, char** operands, bool
 	return {status};
 }
 
+static builtin_result builtin_builtin(shell_state&, char** argv) {
+	if (argv[1] == nullptr)
+		return {0};
+	report("builtin: no such builtin: %s", argv[1]);
+	return {1};
+}
+
+static builtin_result builtin_unfunction(shell_state& state, char** argv) {
+	int status = 0;
+	for (size_t i = 1; argv[i] != nullptr; ++i) {
+		if (!state.has_function(argv[i])) {
+			report("unfunction: no such hash table element: %s", argv[i]);
+			status = 1;
+			continue;
+		}
+		state.unset_function(argv[i]);
+	}
+	return {status};
+}
+
 builtin_result builtin_unset(shell_state& state, char** argv) {
 	const auto parsed = args::parse(kUnset, argv);
 	if (parsed.err)
@@ -3602,6 +3622,7 @@ constexpr entry kBuiltins[] = {
 	{"continue", builtin_continue},
 	{"return", builtin_return}, {"shift", builtin_shift},
 	{"alias", builtin_alias}, {"unalias", builtin_unalias, kUnalias.view()},
+	{"unfunction", builtin_unfunction}, {"builtin", builtin_builtin},
 	{"bind", builtin_bind, kBind.view()}, {"prompt", builtin_prompt, kPrompt.view()},
 	{"leshper", builtin_leshper}, {"bindkey", builtin_bindkey}, {"zle", builtin_zle},
 	{"read", builtin_read, kRead.view()}, {"times", builtin_times},
@@ -3696,8 +3717,8 @@ static_assert(every_builtin_has_help(),
 // and at most one string compare however many rows there are, and adding a
 // builtin is still one registry row: the index rebuilds itself.
 //
-// The key is the name packed into one 64-bit word (no name is longer than eight
-// bytes, and the static_assert says so), hashed by multiply-shift with a seed
+// The key is the name packed into one 64-bit word (a name longer than eight
+// bytes folds its tail in), hashed by multiply-shift with a seed
 // searched for at compile time until no two names share a slot. A name longer
 // than any builtin is refused before it is hashed.
 
@@ -3710,12 +3731,13 @@ constexpr std::size_t kLongestBuiltinName = [] {
 		longest = std::max(longest, d.name.size());
 	return longest;
 }();
-static_assert(kLongestBuiltinName <= 8, "the name index packs a builtin name into 64 bits");
 
 constexpr std::uint64_t name_word(std::string_view name) noexcept {
 	std::uint64_t word = 0;
+	// A name past eight bytes folds its tail into the word; the lookup compares
+	// the whole name, so a fold that collides with another name only misses.
 	for (std::size_t i = 0; i < name.size(); ++i)
-		word |= std::uint64_t{static_cast<unsigned char>(name[i])} << (8 * i);
+		word ^= std::uint64_t{static_cast<unsigned char>(name[i])} << (8 * (i % 8));
 	return word;
 }
 
@@ -3745,7 +3767,10 @@ constexpr name_seed find_name_seed() {
 			for (const auto& d : kBuiltinRegistry) {
 				const std::size_t slot = name_slot(name_word(d.name), seed, bits);
 				const std::uint64_t bit = std::uint64_t{1} << (slot % 64);
-				perfect = perfect && (taken[slot / 64] & bit) == 0;
+				if ((taken[slot / 64] & bit) != 0) {
+					perfect = false;
+					break;
+				}
 				taken[slot / 64] |= bit;
 			}
 			if (perfect)
@@ -3843,6 +3868,24 @@ constexpr bool index_finds_every_name() {
 	return true;
 }
 static_assert(index_finds_every_name(), "the name index lost a kBuiltinRegistry row");
+
+// zsh's `unfunction` is a builtin only where zsh's grammar is: under the sh
+// and bash presets the name is not found, as dash and bash have it. `builtin`
+// stays in every preset; bash has it.
+constexpr const builtin_descriptor* kUnfunction = find_core("unfunction");
+static_assert(kUnfunction != nullptr);
+
+// find_core as `state`'s preset sees the table. One compare on a found row.
+[[nodiscard]] const builtin_descriptor* find_core(const shell_state& state,
+                                                  std::string_view name) noexcept {
+	const builtin_descriptor* core = find_core(name);
+	if (core == kUnfunction) [[unlikely]] {
+		const emulation shell = state.current_emulation().shell;
+		if (shell == emulation::sh || shell == emulation::bash)
+			return nullptr;
+	}
+	return core;
+}
 
 // `help` writes to standard output through stdio, as every other builtin here
 // does, so its text interleaves with theirs in the order it was written.
@@ -4129,7 +4172,7 @@ namespace {
 builtin_lookup find_builtin(const shell_state& state, std::string_view name) noexcept {
 	builtin_lookup found;
 	// The core first, for the reason classify_builtin's overload below gives.
-	if (const builtin_descriptor* core = find_core(name); core != nullptr) {
+	if (const builtin_descriptor* core = find_core(state, name); core != nullptr) {
 		const auto row = static_cast<std::size_t>(core - kBuiltinRegistry.data());
 		found.kind = core->kind;
 		found.output = core->output;
@@ -4148,8 +4191,8 @@ builtin_kind classify_builtin(const shell_state& state, std::string_view name) n
 	// The CORE first, always: `set_extension_builtins` has already refused any
 	// name that could reach this line twice, so the order is a statement rather
 	// than a tie-break - and it stays correct if the guard is ever weakened.
-	if (const builtin_kind core = classify_builtin(name); core != builtin_kind::none)
-		return core;
+	if (const builtin_descriptor* core = find_core(state, name); core != nullptr)
+		return core->kind;
 	// Regular, never special. POSIX 2.14's set is closed and a failing `ls` must
 	// not end a script that turned the option on.
 	return find_extension(state, name) != nullptr ? builtin_kind::regular
@@ -4157,7 +4200,8 @@ builtin_kind classify_builtin(const shell_state& state, std::string_view name) n
 }
 
 bool builtin_has_handler(const shell_state& state, std::string_view name) noexcept {
-	return find_handler(name) != nullptr || find_extension(state, name) != nullptr;
+	return (find_handler(name) != nullptr && find_core(state, name) != nullptr) ||
+	       find_extension(state, name) != nullptr;
 }
 
 builtin_home builtin_home_of(std::string_view name) noexcept {

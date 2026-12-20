@@ -368,9 +368,12 @@ public:
 
 	// The expression of a `(( ))` or `for (( ))` (#347), expanded and evaluated
 	// as `$(( ))`'s interior is. A refusal is reported here.
+	// `blank_is_zero`: an expression that EXPANDED to nothing is zero, as zsh
+	// has it for a `for (( ))` clause: `for (( $(true); ; ))`.
 	[[nodiscard]] expansion_status evaluate_arithmetic_command(std::string_view text,
-	                                                           int64_t& value) noexcept {
-		return evaluate_arithmetic(text, value);
+	                                                           int64_t& value,
+	                                                           bool blank_is_zero = false) noexcept {
+		return evaluate_arithmetic(text, value, blank_is_zero);
 	}
 
 private:

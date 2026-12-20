@@ -1939,3 +1939,98 @@ TEST_F(ParserTest, AHereDocInsideACommandSubstitutionJoinsTheSameWay) {
 	EXPECT_FALSE(t.has_errors());
 	EXPECT_EQ(t[t.root()].children_count, 2u);
 }
+
+// --- zsh's grammar (A01grammar) ----------------------------------------------
+
+namespace {
+
+// The grammar a preset asks for, as the parser's one channel gives it.
+class zsh_grammar_source final : public alias_source {
+public:
+	explicit zsh_grammar_source(uint8_t bits) : _bits(bits) {}
+	bool lookup_alias(std::string_view, std::string_view&) const override { return false; }
+	[[nodiscard]] uint8_t grammar_options() const noexcept override { return _bits; }
+private:
+	uint8_t _bits;
+};
+
+constexpr uint8_t kZshBits = alias_source::close_brace_ends_command |
+                             alias_source::groups_in_words | alias_source::zsh_loop_forms |
+                             alias_source::short_loops | alias_source::zsh_grammar |
+                             alias_source::amp_redirects;
+
+bool holds_kind(const tree& t, node_kind kind) {
+	for (node_index n = 0; n < t.node_count(); ++n)
+		if (t[n].kind == kind)
+			return true;
+	return false;
+}
+
+// The aux of the first node of `kind`, or 0.
+uint32_t aux_of_first(const tree& t, node_kind kind) {
+	for (node_index n = 0; n < t.node_count(); ++n)
+		if (t[n].kind == kind)
+			return t[n].aux;
+	return 0;
+}
+
+} // namespace
+
+TEST_F(ParserTest, AlwaysWrapsTheBraceGroupInZshGrammarOnly) {
+	const zsh_grammar_source zsh{kZshBits};
+	const tree t = parse(pool, "{ echo a } always { echo b }", &zsh);
+	EXPECT_FALSE(t.has_errors());
+	EXPECT_TRUE(holds_kind(t, node_kind::try_always));
+	const zsh_grammar_source sh{0};
+	const tree posix = parse(pool, "{ echo a; } always { echo b; }", &sh);
+	EXPECT_FALSE(holds_kind(posix, node_kind::try_always));
+}
+
+TEST_F(ParserTest, ZshForTakesSeveralNamesAndSelectIsAForLoop) {
+	const zsh_grammar_source zsh{kZshBits};
+	const tree t = parse(pool, "for k v in a 1 b 2; do echo $k; done", &zsh);
+	ASSERT_FALSE(t.has_errors());
+	EXPECT_NE(aux_of_first(t, node_kind::for_loop) & for_several_names, 0u);
+	const tree s = parse(pool, "select w in a b; do echo $w; done", &zsh);
+	ASSERT_FALSE(s.has_errors());
+	EXPECT_NE(aux_of_first(s, node_kind::for_loop) & for_select, 0u);
+}
+
+TEST_F(ParserTest, SemiPipeEndsACaseItemInZshGrammarAndIsAnErrorElsewhere) {
+	const zsh_grammar_source zsh{kZshBits};
+	const tree t = parse(pool, "case x in x) echo a ;| *) echo b ;; esac", &zsh);
+	EXPECT_FALSE(t.has_errors());
+	EXPECT_NE(aux_of_first(t, node_kind::case_item) & kCaseTestsOn, 0u);
+	const zsh_grammar_source sh{0};
+	EXPECT_TRUE(parse(pool, "case x in x) echo a ;| esac", &sh).has_errors());
+}
+
+TEST_F(ParserTest, ZshCaseTakesBracesAndParenthesisedPatternsWithBlanks) {
+	const zsh_grammar_source zsh{kZshBits};
+	EXPECT_FALSE(parse(pool, "case x { x) echo a ;; }", &zsh).has_errors());
+	EXPECT_FALSE(parse(pool, "case g in ( no | (g) ) echo a ;; esac", &zsh).has_errors());
+	EXPECT_FALSE(parse(pool, "case g in (spurble|) echo a ;; esac", &zsh).has_errors());
+}
+
+TEST_F(ParserTest, SeveralFunctionNamesShareOneDefinition) {
+	const zsh_grammar_source zsh{kZshBits};
+	for (const char* src : {"function a b { echo x; }", "a b () { echo x; }"}) {
+		const tree t = parse(pool, src, &zsh);
+		ASSERT_FALSE(t.has_errors()) << src;
+		EXPECT_NE(aux_of_first(t, node_kind::function_definition) & kFunctionSeveralNames, 0u)
+			<< src;
+	}
+}
+
+TEST_F(ParserTest, AmpRedirectsAreOneOperatorOnlyWhenAsked) {
+	const zsh_grammar_source zsh{kZshBits};
+	const tree t = parse(pool, "echo a &>f", &zsh);
+	bool amp = false;
+	for (uint32_t i = 0; i < t.token_count(); ++i)
+		amp = amp || t.token_at(i).kind == token_kind::amp_great;
+	EXPECT_TRUE(amp);
+	const zsh_grammar_source sh{0};
+	const tree posix = parse(pool, "echo a &>f", &sh);
+	for (uint32_t i = 0; i < posix.token_count(); ++i)
+		EXPECT_NE(posix.token_at(i).kind, token_kind::amp_great);
+}
