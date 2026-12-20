@@ -438,6 +438,15 @@ parsed_parameter parse_parameter(std::string_view body) noexcept {
 			return out;
 		}
 		if (next != '-' && next != '=' && next != '?' && next != '+') {
+			// zsh's `${x::=w}`, `${a:|b}`, `${a:*b}`, `${a:^b}` and `${a:^^b}`:
+			// no name-first parse takes them, so they reach the flagged
+			// evaluation through the refusal (see expand_unnamed). Arithmetic
+			// could not start with any of them, so no substring is lost.
+			if ((next == ':' && at + 2 < body.size() && body[at + 2] == '=') || next == '|' ||
+			    next == '*' || next == '^') [[unlikely]] {
+				out.op = param_op::invalid;
+				return out;
+			}
 			parse_substring(body.substr(at + 1), out);
 			return out;
 		}
@@ -1781,7 +1790,7 @@ expander::array_step expander::expand_array_parameter(
 		bool nothing = false;
 		if (!expand_with_flags(flag_spec{}, parameter_body(without_continuations(body)), ctx, out,
 		                       step.status, nothing)) {
-			report("%.*s: bad substitution", static_cast<int>(body.size()), body.data());
+			bad_substitution(body);
 			step.status = expansion_status::expansion_error;
 			_fatal_error = true;
 		}
@@ -1896,16 +1905,10 @@ bool expander::filter_elements(const selection& sel, std::string_view argument,
 bool expander::report_unset(std::string_view name, bool arithmetic) noexcept {
 	if (!_unset_is_error)
 		return false;
-	// A name arithmetic read: zsh's prefix and status 1.
-	if (arithmetic && _options.on(zsh_opt::opt::zshdiagnostics)) {
-		report_zsh({}, "%.*s: parameter not set", static_cast<int>(name.size()), name.data());
-		_zsh_error = true;
-		_fatal_error = true;
-		return true;
-	}
-	report("%.*s: parameter not set",
-	       static_cast<int>(name.size()), name.data());
-	_fatal_error = true;
+	// zsh's prefix and its error abort, status 1, for a name arithmetic read
+	// and an expansion alike.
+	(void)arithmetic;
+	fail("%.*s: parameter not set", static_cast<int>(name.size()), name.data());
 	return true;
 }
 
@@ -2512,6 +2515,16 @@ bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
 	    ((pbody[0] == '$' && (pbody[1] == '{' || pbody[1] == '(')) || pbody[0] == '"' ||
 	     pbody[0] == '#'))
 		return expand_with_flags(flag_spec{}, pbody, ctx, out, status, no_content);
+	// A name, its subscripts, and one of zsh's operators no name-first parse
+	// takes: `::=`, `:|`, `:*`, `:^`, `:^^` (see parse_parameter).
+	if (zsh_forms) {
+		const size_t n = parameter_name_length(pbody);
+		size_t at = n;
+		if (n != 0 && at < pbody.size() && pbody[at] == '[')
+			at = subscript_run(pbody, at, false);
+		if (n != 0 && at != std::string_view::npos && at + 1 < pbody.size() && pbody[at] == ':')
+			return expand_with_flags(flag_spec{}, pbody, ctx, out, status, no_content);
+	}
 	return false;
 }
 
@@ -3378,13 +3391,118 @@ bool expander::expand_flagged(std::string_view pbody, expand_context ctx,
 			return true;  // an argument's arithmetic, reported
 		}
 		// zsh's words, the position 1-based in `${...}` as written.
-		report("error in flags near position %zu in '${%.*s}'", at + 3,
+		fail("error in flags near position %zu in '${%.*s}'", at + 3,
 		       static_cast<int>(pbody.size()), pbody.data());
 		status = expansion_status::expansion_error;
 		_fatal_error = true;
 		return true;
 	}
 	return expand_with_flags(f, pbody.substr(at + 1), ctx, out, status, no_content);
+}
+
+void expander::fail(const char* fmt, ...) noexcept {
+	std::va_list args;
+	va_start(args, fmt);
+	if (_options.on(zsh_opt::opt::zshdiagnostics)) {
+		write_zsh_prefix(stderr, {});
+		std::vfprintf(stderr, fmt, args);
+		std::fputc('\n', stderr);
+		_zsh_error = true;
+	} else {
+		vreport(fmt, args);
+	}
+	va_end(args);
+	_fatal_error = true;
+}
+
+// `${x?message}` fired. zsh exits a script for it even from inside an
+// `eval`, status 1; an interactive shell abandons the line.
+void expander::report_unset_message(std::string_view name, std::string_view message) noexcept {
+	fail("%.*s: %.*s", static_cast<int>(name.size()), name.data(), static_cast<int>(message.size()),
+	     message.data());
+	_zsh_exit = _zsh_error;
+}
+
+// bash's `${x^}: bad substitution`, or zsh's bare `bad substitution`.
+void expander::bad_substitution(std::string_view body) noexcept {
+	if (_options.on(zsh_opt::opt::zshdiagnostics))
+		fail("bad substitution");
+	else
+		fail("%.*s: bad substitution", static_cast<int>(body.size()), body.data());
+}
+
+// zsh's operators on two Arrays (zshexpn): `${a:|b}` the words of `a` not in
+// the Array `b`, `${a:*b}` those in it, `${a:^b}` the two zipped up to the
+// shorter's end and `${a:^^b}` up to the longer's, the shorter repeated. `b`
+// is a NAME, never expanded: an Array's elements, and for the two set
+// operators nothing for anything else; a zip takes a scalar as one word.
+// `words` holds `a`'s words, joined already when they are in double quotes.
+bool expander::combine_arrays(std::string_view spec, std::string_view name, bool found,
+                              word_list& words, bool& is_array, expansion_status& status) noexcept {
+	const char op = spec[0];
+	const bool repeat = op == '^' && spec.size() > 1 && spec[1] == '^';
+	const std::string_view other_name = spec.substr(repeat ? 2 : 1);
+	bool identifier = true;
+	for (const char c : other_name)
+		identifier = identifier && lesh::string_utils::is_valid_var_name_non_first_char(
+		                               static_cast<unsigned char>(c));
+	if (!identifier) {
+		fail("not an identifier: %.*s", static_cast<int>(other_name.size()), other_name.data());
+		status = expansion_status::expansion_error;
+		return false;
+	}
+	if (!found) {
+		if (!name.empty() && report_unset(name)) {
+			status = expansion_status::parameter_unset;
+			return false;
+		}
+		words.truncate(0);
+	}
+	word_list other{_pool, 8};
+	bool other_array = false;
+	bool other_found = false;
+	bool as_fields = false;
+	if (!fetch_parameter(other_name, {}, false, other, other_array, other_found, as_fields, status))
+		return false;
+	if (!other_found && op == '^' && report_unset(other_name)) {
+		status = expansion_status::parameter_unset;
+		return false;
+	}
+	if (op != '^') {
+		if (!other_array)
+			other.truncate(0);
+		size_t kept = 0;
+		for (size_t i = 0; i < words.size(); ++i) {
+			bool in_other = false;
+			for (size_t j = 0; j < other.size() && !in_other; ++j)
+				in_other = other[j] == words[i];
+			if (in_other == (op == '*'))
+				words[kept++] = words[i];
+		}
+		words.truncate(kept);
+		return true;
+	}
+	const size_t a = words.size();
+	const size_t b = other.size();
+	size_t pairs = a < b ? a : b;
+	if (repeat && a != 0 && b != 0)
+		pairs = a > b ? a : b;
+	word_list zipped{_pool, 2 * pairs + 1};
+	if (repeat && (a == 0 || b == 0)) {
+		// `:^^` with one side empty is the other side.
+		for (const std::string_view w : a == 0 ? other : words)
+			zipped.push(w);
+	} else {
+		for (size_t i = 0; i < pairs; ++i) {
+			zipped.push(words[i % a]);
+			zipped.push(other[i % b]);
+		}
+	}
+	words.truncate(0);
+	for (const std::string_view w : zipped)
+		words.push(w);
+	is_array = true;
+	return true;
 }
 
 namespace {
@@ -4182,8 +4300,18 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 		joined = true;
 	}
 
-	// 7: the operator, on each word.
+	// 7: the operator, on each word - or zsh's operators on two whole
+	// Arrays, out of line.
 	if (!after.empty()) {
+		if (after[0] == ':' && after.size() > 1 &&
+		    (after[1] == '|' || after[1] == '*' || after[1] == '^')) [[unlikely]] {
+			if (!combine_arrays(after.substr(1), name, found, words, is_array, status))
+				return true;
+			// A zip's words stay apart inside double quotes, as a split's do.
+			if (after[1] == '^')
+				operand_split = true;
+			goto operated;
+		}
 		parsed_parameter p;
 		bool always_assign = false;
 		if (after.starts_with("::=")) {
@@ -4305,8 +4433,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 								? (p.colon ? std::string_view{"parameter not set or null"}
 								           : std::string_view{"parameter not set"})
 								: expand_to_value(p.argument, brace_ctx(ctx));
-						report("%.*s: %.*s", static_cast<int>(name.size()), name.data(),
-						       static_cast<int>(message.size()), message.data());
+						report_unset_message(name, message);
 						status = expansion_status::parameter_unset;
 						_fatal_error = true;
 						return true;
@@ -4430,6 +4557,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 			}
 		}
 	}
+operated:
 
 	// 9: the length - of the words, or with `(c)` of their characters as if
 	// joined by blanks, or with `(w)`/`(W)` of the words a split makes.
@@ -4603,7 +4731,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 				char unmatched = 0;
 				if (!remove_quotes(words[i], built, unmatched)) {
 					if (f.report_errors) {
-						report("unmatched %c", unmatched);
+						fail("unmatched %c", unmatched);
 						status = expansion_status::expansion_error;
 						_fatal_error = true;
 						return true;
@@ -4800,7 +4928,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 	std::string_view name, bool found, std::string_view body, expand_context ctx,
 	tl::arena_array<std::string_view>& out, bool& nothing) noexcept {
 	if (!modifiers_on()) {
-		report("%.*s: bad substitution", static_cast<int>(body.size()), body.data());
+		bad_substitution(body);
 		_fatal_error = true;
 		return expansion_status::expansion_error;
 	}
@@ -4809,7 +4937,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 	expansion_status status = expansion_status::ok;
 	if (!expand_with_flags(flag_spec{}, parameter_body(without_continuations(body)), ctx, out, status,
 	                       nothing)) {
-		report("%.*s: bad substitution", static_cast<int>(body.size()), body.data());
+		bad_substitution(body);
 		_fatal_error = true;
 		return expansion_status::expansion_error;
 	}
@@ -5262,8 +5390,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					// bash's words. Fatal, as it is in dash, bash and zsh alike: the
 					// script asked for something lesh cannot give, and substituting
 					// anything at all would be a guess (#239).
-					report("%.*s: bad substitution", static_cast<int>(body.size()),
-					       body.data());
+					bad_substitution(body);
 					status = expansion_status::expansion_error;
 					_fatal_error = true;
 					break;
@@ -5545,9 +5672,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							const std::string_view message =
 								p.argument.empty() ? fallback
 								                   : expand_to_value(p.argument, brace_ctx(ctx));
-							report("%.*s: %.*s",
-							       static_cast<int>(p.name.size()), p.name.data(),
-							       static_cast<int>(message.size()), message.data());
+							report_unset_message(p.name, message);
 							// Fatal to a non-interactive shell, whatever `set -u` says:
 							// `${x?}` is the caller ASKING for the shell to stop. Until
 							// this was recorded the message was printed and the command

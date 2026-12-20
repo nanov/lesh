@@ -113,12 +113,10 @@ set -- a/x b/y c/z; printf '<%s>' "${*:1:2}" "${@:2:2:u}" "${(j:-:)@:2}" ${(@)@:
 --- a slice's operands are evaluated once when modifiers follow
 x=abc; i=0; print ${x:$((i++)):h} $i ${x:1:1:u}
 
---- nested: an unbraced inner expansion is refused [divergence: zsh exits 1; a bad substitution is 2 in lesh, as in dash]
+--- nested: an unbraced inner expansion is refused
 x=abc; echo ${$x}
 echo not reached
-=== expect [status: 2] [stderr]
 
---- nested: a name after the inner expansion is refused [divergence: zsh exits 1; a bad substitution is 2 in lesh, as in dash]
+--- nested: a name after the inner expansion is refused
 x=abc; echo ${${x}x}
 echo not reached
-=== expect [status: 2] [stderr]

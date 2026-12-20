@@ -202,10 +202,9 @@ f=(a b c); h=("$f[@]" d); k=($f[2,3] "x y"); echo ${#h} ${#k} $k[3]
 --- an element can feed arithmetic through the expansion
 f=(3 4); echo $(( $f[1] + $f[2] ))
 
---- a set -u read of an element outside the array is fatal [divergence: zsh exits 1; an unset parameter under set -u is 2 in lesh, as in dash]
+--- a set -u read of an element outside the array is fatal
 set -u; f=(a); echo "<$f[5]>"
 echo not reached
-=== expect [status: 2] [stderr]
 
 --- an empty subscript is an error
 f=(a); echo $f[]

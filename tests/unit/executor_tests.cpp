@@ -2566,12 +2566,15 @@ TEST_F(ExecutorTest, SubstringSlicesTheScriptsArguments) {
 
 TEST_F(ExecutorTest, ASubstringThatCannotBeTakenIsFatal) {
 	EXPECT_EQ(run("x=abc; echo ${x:1:-9}; exit 42"), 1) << "zsh's error, zsh's status (#372)";
-	EXPECT_EQ(run("x=abc; echo ${x^^}; exit 42"), 2) << "an unsupported modifier";
-	EXPECT_EQ(run("x=abc; echo ${x:}; exit 42"), 2);
-	EXPECT_EQ(run("set -u; echo ${unset:1}; exit 42"), 2);
+	EXPECT_EQ(run("x=abc; echo ${x^^}; exit 42"), 1) << "an unsupported form: zsh's error abort";
+	EXPECT_EQ(run("x=abc; echo ${x:}; exit 42"), 1);
+	EXPECT_EQ(run("set -u; echo ${unset:1}; exit 42"), 1);
 	EXPECT_EQ(run("set -u; x=abc; echo ${x:1+unset}; exit 42"), 1)
 		<< "a name arithmetic reads is zsh's error and status";
 	EXPECT_EQ(run("x=abc; echo ${x:1:1} > /dev/null; exit 42"), 42) << "the control";
+	state.install_emulation({emulation::sh, true});  // POSIX's status
+	EXPECT_EQ(run("x=abc; echo ${x^^}; exit 42"), 2);
+	EXPECT_EQ(run("set -u; echo ${unset:1}; exit 42"), 2);
 }
 
 // ${x/pat/rep} (#240), end to end: the positional parameters per element, the
@@ -2597,8 +2600,8 @@ TEST_F(ExecutorTest, PatternSubstitutionRunsEndToEnd) {
 }
 
 TEST_F(ExecutorTest, PatternSubstitutionOfAnUnsetParameterUnderSetU) {
-	EXPECT_EQ(run("set -u; echo \"${unset/a/b}\"; exit 42"), 2);
-	EXPECT_EQ(run("set -u; echo \"${unset/#/b}\"; exit 42"), 2);
+	EXPECT_EQ(run("set -u; echo \"${unset/a/b}\"; exit 42"), 1) << "zsh's status";
+	EXPECT_EQ(run("set -u; echo \"${unset/#/b}\"; exit 42"), 1);
 	EXPECT_EQ(run("set -u; x=; echo \"${x/#/b}\" > /dev/null; exit 42"), 42) << "set but empty";
 }
 

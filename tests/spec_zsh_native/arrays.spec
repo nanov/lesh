@@ -62,10 +62,9 @@ for i in 1 2 3; do printf '\r%s\n\r%s\033[1A' ${f[i][1,2]} ${f[i][3,4]}; echo " 
 --- a positional parameter takes no unbraced subscript, so the word is a pattern (nomatch, #338)
 set -- a b; eval 'echo $1[1]'; echo "st=$?"
 
---- a set -u count of an unset name is fatal [divergence: zsh exits 1; 2 in lesh, as in dash]
+--- a set -u count of an unset name is fatal
 set -u; echo $#nosuch
 echo not reached
-=== expect [status: 2] [stderr]
 
 # --- slices (#348) ----------------------------------------------------------
 # `${f[@]:offset:length}` counts the offset from 0 whatever ksharrays says; a

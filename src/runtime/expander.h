@@ -376,6 +376,7 @@ public:
 	// A failure zsh makes its error abort, status 1: nomatch, or an `=cmd`
 	// naming no command (#342).
 	[[nodiscard]] bool zsh_error() const noexcept { return _zsh_error; }
+	[[nodiscard]] bool zsh_exit() const noexcept { return _zsh_exit; }
 
 	// build_argv's mode (#326): every field expand_word hands out is then a
 	// NUL-terminated copy in this expander's blocks - a literal word included,
@@ -589,6 +590,9 @@ private:
 	bool _fatal_error = false;
 	bool _unmatched_glob = false;
 	bool _zsh_error = false;
+	// The zsh error was `${x?}`'s, which exits a script rather than abort to
+	// the nearest `eval`.
+	bool _zsh_exit = false;
 	// Patterns walked and patterns that matched, for cshnullglob.
 	uint32_t _patterns = 0;
 	uint32_t _patterns_matched = 0;
@@ -892,6 +896,17 @@ private:
 	                                                    bool& no_content) noexcept;
 	[[nodiscard]] bool parse_parameter_flags(std::string_view body, flag_spec& f,
 	                                         size_t& at) noexcept;
+	// zsh's `${a:|b}`, `${a:*b}`, `${a:^b}` and `${a:^^b}` on the words of
+	// `a`; `spec` is what follows the colon. False when it failed, reported.
+	[[nodiscard, gnu::cold]] bool combine_arrays(std::string_view spec, std::string_view name,
+	                                             bool found, word_list& words, bool& is_array,
+	                                             expansion_status& status) noexcept;
+	// An expansion error, worded and handled as the emulation's shell does:
+	// zsh's prefix and its error abort, status 1, under zshdiagnostics, else
+	// POSIX's fatal expansion error. Either way fatal_error() is true after.
+	[[gnu::cold]] void fail(const char* fmt, ...) noexcept __attribute__((format(printf, 2, 3)));
+	[[gnu::cold]] void bad_substitution(std::string_view body) noexcept;
+	[[gnu::cold]] void report_unset_message(std::string_view name, std::string_view message) noexcept;
 	[[nodiscard]] bool flag_argument(std::string_view body, size_t& at, bool dollar_name, bool escapes,
 	                                 std::string_view& arg) noexcept;
 	[[nodiscard]] expansion_status expand_to_list(std::string_view text, expand_context ctx,
