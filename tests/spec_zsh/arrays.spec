@@ -217,15 +217,11 @@ f=(a); echo $f[1x]
 echo not reached
 === expect [status: 2] [stderr]
 
---- a whole-array pattern operator is refused [divergence: zsh trims each element; lesh has not built the whole-array operators and refuses rather than guess]
+--- a whole-array pattern operator trims each element
 f=(abc abd); echo ${f#a}
-echo not reached
-=== expect [status: 2] [stderr]
 
---- a parameter flag is refused [divergence: zsh's `(@)` and the other flags are out of scope]
-f=(a b); echo "${(@)f}"
-echo not reached
-=== expect [status: 2] [stderr]
+--- a parameter flag
+f=(a b); printf '<%s>' "${(@)f}" "${(j:,:)f}"; echo
 
 # ksharrays and posixidentifiers are off here, as in zsh (#329): these were
 # divergences while lesh's scripts kept an unbraced subscript for an Array.

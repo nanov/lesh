@@ -1,0 +1,126 @@
+# zsh's parameter expansion flags, `${(flags)name}`, in the lesh preset,
+# against `zsh -f`: the flags, the order zshexpn's Rules apply them in, and
+# what double quotes and `(@)` do to the words.
+
+--- (j) joins and (s) splits on a string
+a=(x '' y); s='a::b:'; print -rl -- ${(j:,:)a} ${(s.:.)s}
+
+--- inside double quotes an Array joins unless (@)
+a=(b a c); print -rl -- "${(o)a}" "${(@o)a}"
+
+--- a split inside double quotes drops its empty words unless (@)
+s='a::b:'; print -rl -- "${(s.:.)s}" -- "${(@s.:.)s}"
+
+--- (j) and (s) together: join first, then split
+a=(ax1 bx1); print -rl -- ${(s/x/)a} -- ${(j/x/s/x/)a} -- ${(s/x/)a%%1*}
+
+--- a split forces a join by the first character of IFS
+a=(she sells z shells); (IFS=+; print ${(s.s.)a})
+
+--- (@) splits each element without joining
+set -- one:two buckle:shoe; print -rl -- ${(s.:.)@} -- ${(@s.:.)@}
+
+--- (f) splits at newlines, (F) joins with them
+s=$'1\n2\n3'; a=(x y); print -rl -- ${(f)s} "${(F)a}"
+
+--- (f) on a quoted command substitution
+print -rl -- ${(f)"$(print 'a b\nc')"}
+
+--- (o) (O) (n) (a) sort
+a=(b10 c a2 b9 a10); print -- ${(o)a} / ${(O)a} / ${(on)a} / ${(Oa)a}
+
+--- (-) sorts signed numbers
+a=(a-6 a117 a-17 b6 b-2); print -- ${(-)a} / ${(O-)a}
+
+--- (u) keeps the first of equal words
+print -- ${(u)=:-a b a c b}
+
+--- (L) (U) (C) change case
+s='hello wORLD foo-bar'; print -- ${(L)s} / ${(U)s} / ${(C)s}
+
+--- (q) and its doubles quote
+s="it's \$x \"y\""; print -r -- ${(q)s} / ${(qq)s} / ${(qqq)s} / ${(qqqq)s} / ${(q-)s}
+
+--- (q) of an empty word is two quotes, and of an unprintable byte $'..'
+print -r -- ${(q):-} ${(q)${:-$'a\tb'}} ${(q+):-two words}
+
+--- (Q) removes one level of quotes
+s="'a b' \"c\\\$d\" e\\ f X\$'\\x41'"; print -r -- ${(Q)s}
+
+--- (b) escapes pattern characters only
+s='a*b?[c] d'; print -r -- ${(b)s}
+
+--- (V) makes control characters visible
+s=$'a\x01b\x7fc\td'; print -r -- ${(V)s}
+
+--- (g) processes escape sequences
+s='a\tb\x41é'; print -r -- ${(g::)s}
+
+--- (#) evaluates each word as a character code
+print -- ${(#):-65} ${(#)=:-97 98}
+
+--- (D) abbreviates the home directory
+HOME=/home/u; s=/home/u/x; print -- ${(D)s}
+
+--- (t) names the type
+a=(x); s=y; integer i=1; f() { local l; print -- ${(t)l}; }; print -- ${(t)a} ${(t)s} ${(t)i} x${(t)nosuch}x; f
+
+--- (c) (w) (W) count
+a=(characters in an array); s='colon::bolon::solon'; print -- ${(c)#a} ${(w)#a} ${(ws.:.)#s} ${(Ws.:.)#s}
+
+--- (l) and (r) pad and truncate
+w=obfuscatory; print -r -- "!${(l.16.)w}!" "+${(r.16.)w}+" ${(l:5:)w} ${(r:5:)w}
+
+--- (l) and (r) with a fill and a first string, and both together
+a=(resulting words padded); print -r -- ${(l.6..X..A.r.6..Y..B.)a} / ${(r.5..!..?.)a}
+
+--- (p) reads escapes and a $name in the arguments
+sep=: val=a:b:c; print -- ${(ps.$sep.)val} / ${(pj.\t.)=:-x y}
+
+--- (S) searches for a substring
+s='where is the white windmill'; print -- ${(S)s#h*e} / ${(S)s##h*e} / ${(S)s%h*e} / ${(S)s%%h*e}
+
+--- (M) (R) (B) (E) (N) say what a match gives back
+s=aXbXc; print -- "${(SBEMNR)s#X}" / ${(M)s#a} / ${(SBE)s%X*}
+
+--- (I) takes the nth match
+s='aXbXcX'; print -- ${(SI:2:)s#X*} ${(SI:2:)s%X*} ${(I:2:)s/X/_} ${(I:2:)s//X/_}
+
+--- (S) on a replacement takes the shortest match
+s=abab; print -- ${s/*b/_} ${(S)s/*b/_} ${(S)s//*b/_}
+
+--- (M) keeps the elements a filter matches
+a=(apple banana cherry); print -- ${(M)a:#*an*} / ${a:#*an*}
+
+--- (e) re-evaluates, a command substitution splitting unquoted
+x='$(print hi there)'; print -rl -- ${(e)x} -- "${(e)x}"
+
+--- (P) with a nested expansion and nested subscripts
+a=(bar baz); n=a; print -- ${(P)n} "${(@)${a}[1]}" ${(j:-:)${(P)n}}
+
+--- (A) assigns an Array, split by =
+print -rl -- ${(A)=b=one two} ${(t)b} ${#b}
+
+--- (A) without = assigns one element
+print -rl -- ${(A)b=one two} ${#b}
+
+--- (z) splits as the lexer would
+c="foo=(1 2) && echo 'a b' \$(x y)|wc"; print -rl -- ${(z)c}
+
+--- (Z) keeps or drops comments, and reads a newline as a blank
+l=$'one # two\nthree'; print -rl -- ${(Z+c+)l} -- ${(Z+C+)l} -- ${(Z+n+)l}
+
+--- (k) and (v) on an ordinary Array are the values
+a=(x y); print -- ${(k)a} ${(v)a}
+
+--- a pattern operator on a whole Array applies to each element
+a=(xa xb ''); print -rl -- ${a#x} -- "${a#x}" -- "${a[@]/x/y}" -- ${(j:,:)a#x}
+
+--- ${:-word} has no name
+print -rl -- ${:-a b} x${(U):-q}y
+
+--- shwordsplit splits the result, keeping its edges apart
+setopt shwordsplit; f() { print $#: "$@" }; foo2='bar bar'; f x${:- foo }y; f x${:- $foo2 }y
+
+--- an unknown flag is an error in flags
+(print ${(Y)a}); print after

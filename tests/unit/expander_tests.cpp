@@ -1846,7 +1846,7 @@ TEST_F(SubstringTest, AnUnsupportedModifierIsABadSubstitution) {
 	for (const char* form :
 	     {"${x^^}", "${x^}", "${x,,}", "${x,}", "${x~}",
 	      "${x@Q}", "${!y}", "${x!}", "${x.y}", "${x;}", "${x }", "${ x}", "${=}",
-	      "${(U)x}", "${#x:1}", "${1[1]}", "${1a}", "${}", "${x*}"}) {
+	      "${#x:1}", "${1[1]}", "${1a}", "${}", "${x*}"}) {
 		const std::string src = std::string("echo ") + form;
 		EXPECT_TRUE(refused(src)) << form;
 	}

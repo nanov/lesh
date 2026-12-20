@@ -269,7 +269,9 @@ TEST_F(GetoptsTest, TheStateIsSharedWithAFunctionRatherThanRestartedPerCall) {
 	// `OPTIND=1` - which is exactly what the yash suite's own testcase() does.
 	// bash and ksh agree; dash and zsh reset their internal index on function
 	// entry while leaving the OPTIND variable alone, so inside a dash function the
-	// variable and the parse disagree about where they are.
+	// variable and the parse disagree about where they are. POSIX's answer, so
+	// the sh preset: posixbuiltins is what keeps the one index.
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(capture("f() { getopts ab o; echo \"f:$o\"; }; set -- -a -b; "
 	                  "getopts ab o; echo \"main:$o\"; f -a -b; echo \"OPTIND=$OPTIND\""),
 	          "main:a\nf:b\nOPTIND=3\n");
@@ -285,4 +287,20 @@ TEST_F(GetoptsTest, ArgumentsThatChangeUnderASavedOffsetRestartTheWord) {
 	// passes. Starting the word over is the only answer that stays in bounds.
 	EXPECT_EQ(capture("getopts abc o -abc; getopts abc o -a; echo \"[$o][$OPTIND]\""),
 	          "[a][2]\n");
+}
+
+TEST_F(GetoptsTest, InZshACallStartsItsOwnParseAndTheCallersComesBack) {
+	// zsh's answer without posixbuiltins: OPTIND 1 and no offset on entry, the
+	// caller's index and offset back on return. add-zsh-hook leans on it - its
+	// second call with an option would otherwise start past the option.
+	EXPECT_EQ(capture("OPTIND=5; f() { echo $OPTIND; OPTIND=3; }; f; echo $OPTIND"), "1\n5\n");
+	EXPECT_EQ(capture("OPTIND=1; h() { local o; while getopts ab: o; do echo \"$o$OPTARG\"; done; "
+	                  "echo end $OPTIND; }; h -a -b x; h -a"),
+	          "a\nbx\nend 4\na\nend 2\n");
+	// The offset inside `-ab` survives a call between two of its letters.
+	EXPECT_EQ(capture("OPTIND=1; set -- -ab; getopts ab o; echo $o; h() { getopts xy o -y; echo $o; }; "
+	                  "h; getopts ab o; echo $o"),
+	          "a\ny\nb\n");
+	// A `local OPTIND` is gone before the caller's index comes back.
+	EXPECT_EQ(capture("OPTIND=4; f() { local OPTIND=9; }; f; echo $OPTIND"), "4\n");
 }

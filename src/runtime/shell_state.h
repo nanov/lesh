@@ -222,6 +222,10 @@ public:
 	[[nodiscard]] origin option_origin(std::string_view name) const;
 
 	bool assign_parameter(std::string_view name, std::string_view value) override;
+	bool assign_array(std::string_view name,
+	                  std::span<const std::string_view> elements) override;
+	size_t describe_parameter(std::string_view name, char* out,
+	                          size_t capacity) const override;
 	[[nodiscard]] bool unset(std::string_view name);
 	[[nodiscard]] bool is_exported(std::string_view name) const;
 
@@ -873,6 +877,22 @@ public:
 	// False when OPTIND is readonly, which POSIX XBD 8.1 lets getopts fail over
 	// rather than ignore - and dash does fail, so the offset is left alone too.
 	[[nodiscard]] bool set_optind(size_t index, size_t offset);
+
+	// zsh's getopts frame: a function call starts its own parse, OPTIND 1 and
+	// no offset, and the caller's comes back on return - unless posixbuiltins
+	// is set, as it is in the sh, ksh and bash presets, where OPTIND is one
+	// global as POSIX has it. An OPTIND unset at the call is left alone, as zsh
+	// leaves it. A call that finds 1 and no offset and leaves them so writes
+	// nothing, which is every call of a script that never runs getopts.
+	struct optind_frame {
+		tl::small_string value;
+		size_t offset = 0;
+		uint32_t writes = 0;  // _optind_writes when the call's OPTIND was 1
+		bool saved = false;
+		bool one = false;  // the caller's was 1 with no offset
+	};
+	void enter_optind_frame(optind_frame& frame);
+	void leave_optind_frame(optind_frame& frame);
 
 	// --- options --------------------------------------------------------------
 
@@ -1920,6 +1940,10 @@ private:
 	int _last_status = 0;
 	std::optional<int> _trap_entry_status;
 	size_t _getopts_offset = 0;
+	// Every write, unset and rebinding of OPTIND counts here; `_optind_one` is
+	// the count at which OPTIND was last known to be 1 (startup's is 0).
+	uint32_t _optind_writes = 0;
+	uint32_t _optind_one = 0;
 	// FUNCNEST, as a number. See function_nest_limit.
 	int _function_nest_limit = kDefaultFunctionNest;
 	void note_function_nest(const std::string_view* value) noexcept;

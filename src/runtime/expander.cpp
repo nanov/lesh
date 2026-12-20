@@ -940,8 +940,93 @@ bool expander::lookup_parameter(std::string_view name, std::string_view& out,
 	return true;
 }
 
+// What `${(flags)...}` asked for; see expand_flagged.
+struct expander::flag_spec {
+	struct pad {
+		bool on = false;
+		int64_t width = 0;
+		std::string_view fill;   // repeated; empty means a blank
+		std::string_view first;  // once, beside the word
+		bool has_first = false;
+	};
+	// What the value is.
+	bool indirect = false;  // P
+	bool at = false;        // @
+	uint8_t array = 0;      // A, AA
+	bool type = false;      // t
+	bool keys = false;      // k
+	bool values = false;    // v
+	// What a `#`, `%`, `/` or `:#` operator gives back, and how it searches.
+	bool match = false;      // M
+	bool begin = false;      // B
+	bool end = false;        // E
+	bool length = false;     // N
+	bool rest = false;       // R
+	bool substring = false;  // S
+	int64_t nth = 1;         // I:expr:
+	bool report_errors = false;  // X
+	// `${(c)#a}`, `${(w)#a}`, `${(W)#a}`.
+	bool count_chars = false;
+	bool count_words = false;
+	bool count_empty_words = false;
+	bool char_eval = false;  // (#)
+	// Joining and splitting.
+	bool has_join = false;
+	std::string_view join;
+	bool has_split = false;
+	std::string_view split;
+	bool lex = false;              // z, Z:opts:
+	bool lex_keep_comments = false;   // Z:c:
+	bool lex_strip_comments = false;  // Z:C:
+	bool lex_newline_blank = false;   // Z:n:
+	// Transformations, in the Rules' order.
+	char case_mode = 0;  // L, U, C
+	bool escapes = false;  // g:opts:
+	std::string_view escape_options;
+	uint8_t percent = 0;  // %
+	uint8_t quote = 0;    // q, qq, qqq, qqqq
+	char quote_style = 0; // q- or q+
+	uint8_t unquote = 0;  // Q
+	bool pattern_quote = false;  // b
+	bool directories = false;    // D
+	bool visible = false;        // V
+	bool unique = false;         // u
+	bool sort = false;           // o
+	bool sort_descending = false;  // O
+	bool sort_index = false;       // a
+	bool sort_fold = false;        // i
+	bool sort_numeric = false;     // n
+	bool sort_signed = false;      // -
+	bool eval = false;             // e
+	pad left;   // l:expr::fill::first:
+	pad right;  // r:expr::fill::first:
+};
+
 bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last, bool as_fields,
                              expand_context ctx, tl::arena_array<std::string_view>& out) noexcept {
+	if (_keep_elements && ctx.fields && (as_fields || !ctx.double_quoted)) [[unlikely]] {
+		// A nested level being collected (expand_to_list): a word per element.
+		// Unquoted, an empty one is none and shwordsplit splits each.
+		_list_is_array = true;
+		const bool split = !ctx.double_quoted && _options.on(zsh_opt::opt::shwordsplit);
+		bool any = false;
+		for (uint32_t i = first; i < last; ++i) {
+			const std::string_view e = elements[i];
+			if (!ctx.double_quoted && e.empty())
+				continue;
+			if (any)
+				finish_field(out, true);
+			any = true;
+			if (split)
+				append_split(e, out);
+			else
+				append_value(e, ctx);
+			_field_started = true;
+		}
+		if (!any)
+			_saw_empty_at = true;
+		return any;
+	}
 	if (ctx.double_quoted && ctx.fields && as_fields) {
 		// "$f[@]": "$@"'s layout. No elements is no field at all, not even the
 		// one the quotes would start - the enclosing seg_double_quoted reads this.
@@ -1077,7 +1162,8 @@ expansion_status expander::parse_subscript_flags(std::string_view inner, char& h
 // characters, and one out of range is empty but SET.
 expansion_status expander::select_subscripts(std::string_view name, std::string_view subscripts,
                                              bool inside_double_quotes,
-                                             selection& out) noexcept {
+                                             selection& out,
+                                             const parameter_value* given) noexcept {
 	enum class group_kind : uint8_t { all_fields, all_joined, index, range, search };
 	struct group {
 		group_kind kind;
@@ -1142,7 +1228,9 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 	// directly.
 	out = selection{};
 	parameter_value v;
-	if (!_params.lookup_value(name, v))
+	if (given != nullptr)
+		v = *given;
+	else if (!_params.lookup_value(name, v))
 		return expansion_status::ok;  // unset, and every subscript of it too
 	std::string_view value = v.scalar;
 	const array_view elements = v.elements;
@@ -1434,11 +1522,17 @@ expander::array_step expander::expand_array_parameter(
 	}
 	if (op != param_op::use_default && op != param_op::assign_default &&
 	    op != param_op::error_if_unset && op != param_op::use_alternate) {
-		// The pattern operators and the replacement are not
-		// built for a whole Array: a refusal, never a guessed value.
-		report("%.*s: bad substitution", static_cast<int>(body.size()), body.data());
-		step.status = expansion_status::expansion_error;
-		_fatal_error = true;
+		// The pattern operators and the replacement on a whole Array: zsh's,
+		// each element on its own, evaluated as a flagged expansion with no
+		// flags.
+		bool nothing = false;
+		if (!expand_with_flags(flag_spec{}, parameter_body(without_continuations(body)), ctx, out,
+		                       step.status, nothing)) {
+			report("%.*s: bad substitution", static_cast<int>(body.size()), body.data());
+			step.status = expansion_status::expansion_error;
+			_fatal_error = true;
+		}
+		step.no_content = nothing;
 		return step;
 	}
 	// What the colon forms make of an Array: absent when its elements join to
@@ -2091,8 +2185,12 @@ bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
                               bool& no_content) noexcept {
 	// `${=x}`, `${~x}` and their doubles (#351); the inner expansion says
 	// whether there was content.
+	// `${=:-word}` has no name: the flagged path, as `${:-word}` below.
 	if (pbody.size() > 1 && (pbody[0] == '=' || pbody[0] == '~') &&
 	    pbody.find_first_not_of("=~") != std::string_view::npos) {
+		if (pbody[pbody.find_first_not_of("=~")] == ':' &&
+		    !_options.on(zsh_opt::opt::posixidentifiers)) [[unlikely]]
+			return expand_with_flags(flag_spec{}, pbody, ctx, out, status, no_content);
 		const expansion_status switched = expand_switched(pbody, true, ctx, out);
 		if (switched != expansion_status::ok)
 			status = switched;
@@ -2104,8 +2202,16 @@ bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
 	if (pbody.size() > 4 && pbody[0] == '!' && _options.on(zsh_opt::opt::ksharrays))
 		return expand_indices(pbody.substr(1), ctx, out, no_content);
 	// zsh's own (#368): flags, `${+name}`, and a nested expansion of a name.
-	if (pbody.size() > 2 && pbody[0] == '(')
+	// Neither is the sh, ksh or bash presets': there both stay a bad
+	// substitution, as in dash and bash (posixidentifiers is the option the
+	// three presets set and zsh's does not).
+	const bool zsh_forms = !_options.on(zsh_opt::opt::posixidentifiers);
+	if (pbody.size() > 2 && pbody[0] == '(' && zsh_forms)
 		return expand_flagged(pbody, ctx, out, status, no_content);
+	// zsh's `${:-word}` and its kin: no name, so unset - evaluated as a
+	// flagged expansion with no flags.
+	if (pbody.size() > 1 && pbody[0] == ':' && zsh_forms)
+		return expand_with_flags(flag_spec{}, pbody, ctx, out, status, no_content);
 	if (pbody.size() > 1 && pbody[0] == '+') {
 		if (!expand_is_set(pbody.substr(1)))
 			return false;
@@ -2189,97 +2295,2133 @@ expansion_status expander::expand_rebuilt(std::string_view prefix, std::string_v
 	return expand_text(std::string_view{block, n}, ctx, out);
 }
 
-// `${(flags)rest}` (#368). THE FRAME: every flag is read here, into the one
-// struct below, before anything is expanded - zsh's order - and a flag lesh
-// has not built is refused as a bad substitution rather than ignored. A later
-// flag is a field and a case.
+// zsh's parameter expansion flags: `${(flags)rest}`.
 //
-// Built: `P`, name indirection. Its name binds the subscripts written after
-// it, before the indirection - `${(P)x[2]}` names whatever `${x[2]}` holds -
-// and the operators after that apply to the target, as zsh applies them; the
-// switches zsh reads after the flags (`#`, `+`, `=`, `~`, `^`) as well.
-bool expander::expand_flagged(std::string_view pbody, expand_context ctx,
-                              tl::arena_array<std::string_view>& out, expansion_status& status,
-                              bool& no_content) noexcept {
-	struct parameter_flags {
-		bool indirect = false;  // P
+// THE SHAPE. A flagged expansion is evaluated as zsh's "Rules" (zshexpn) lay
+// it out, on a list of words and a bit saying whether the list is an Array:
+// the value is fetched (subscripts and `(P)` included), joined if it sits in
+// double quotes without `(@)`, put through its operator one word at a time,
+// counted, joined and split again, transformed, and only then laid out as
+// fields. Every step is a test of one field of flag_spec, so a flag is one
+// field and one case in the parser, and its step sits where the Rules put it.
+//
+// A NESTED level is collected the same way: expand_to_list sets
+// _keep_elements, under which every Array - a flagged level's words, a plain
+// `${a}`, `$@` - is laid out one word per element and _list_is_array says
+// whether it was one. The level above then decides what to join, as zsh's
+// "flags are not propagated up" has it.
+//
+// None of this is reached by a plain `$x`, `${x}` or `${x#y}`: the parse sends
+// only a body that opens with `(` here, and the two other forms that share the
+// evaluation - an operator on a whole Array, `${:-word}` - arrive from paths
+// that refused them before.
+
+namespace {
+
+constexpr char closing_delimiter(char open) noexcept {
+	switch (open) {
+		case '(': return ')';
+		case '[': return ']';
+		case '{': return '}';
+		case '<': return '>';
+		default: return open;
+	}
+}
+
+bool is_word_alnum(unsigned char c) noexcept {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+	       c >= 0x80;
+}
+
+char ascii_lower(char c) noexcept {
+	return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+char ascii_upper(char c) noexcept {
+	return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
+}
+
+bool is_digit(char c) noexcept {
+	return c >= '0' && c <= '9';
+}
+
+// zsh's `(n)` order: where both strings have a run of digits at the first
+// difference, the runs compare as numbers, and of two equal numbers the one
+// with more leading zeros sorts first. `signed_numbers` is `(-)`: a `-` before
+// a run makes it negative. Byte order everywhere else, case-folded under (i).
+int compare_numeric(std::string_view a, std::string_view b, bool fold,
+                    bool signed_numbers) noexcept {
+	size_t i = 0;
+	size_t j = 0;
+	while (i < a.size() && j < b.size()) {
+		const bool neg_a = signed_numbers && a[i] == '-' && i + 1 < a.size() && is_digit(a[i + 1]);
+		const bool neg_b = signed_numbers && b[j] == '-' && j + 1 < b.size() && is_digit(b[j + 1]);
+		if ((is_digit(a[i]) || neg_a) && (is_digit(b[j]) || neg_b)) {
+			const size_t sa = i + (neg_a ? 1 : 0);
+			const size_t sb = j + (neg_b ? 1 : 0);
+			size_t ea = sa;
+			while (ea < a.size() && is_digit(a[ea]))
+				++ea;
+			size_t eb = sb;
+			while (eb < b.size() && is_digit(b[eb]))
+				++eb;
+			size_t za = sa;
+			while (za + 1 < ea && a[za] == '0')
+				++za;
+			size_t zb = sb;
+			while (zb + 1 < eb && b[zb] == '0')
+				++zb;
+			int magnitude = 0;
+			if (ea - za != eb - zb)
+				magnitude = ea - za < eb - zb ? -1 : 1;
+			else
+				magnitude = a.substr(za, ea - za).compare(b.substr(zb, eb - zb));
+			if (magnitude > 0)
+				magnitude = 1;
+			else if (magnitude < 0)
+				magnitude = -1;
+			int order = 0;
+			if (neg_a != neg_b)
+				order = neg_a ? -1 : 1;
+			else
+				order = neg_a ? -magnitude : magnitude;
+			if (order != 0)
+				return order;
+			// Equal numbers: more leading zeros first.
+			if (za - sa != zb - sb)
+				return za - sa > zb - sb ? -1 : 1;
+			i = ea;
+			j = eb;
+			continue;
+		}
+		const char ca = fold ? ascii_lower(a[i]) : a[i];
+		const char cb = fold ? ascii_lower(b[j]) : b[j];
+		if (ca != cb)
+			return static_cast<unsigned char>(ca) < static_cast<unsigned char>(cb) ? -1 : 1;
+		++i;
+		++j;
+	}
+	if (i < a.size())
+		return 1;
+	if (j < b.size())
+		return -1;
+	return 0;
+}
+
+int compare_folded(std::string_view a, std::string_view b) noexcept {
+	const size_t n = a.size() < b.size() ? a.size() : b.size();
+	for (size_t k = 0; k < n; ++k) {
+		const char ca = ascii_lower(a[k]);
+		const char cb = ascii_lower(b[k]);
+		if (ca != cb)
+			return static_cast<unsigned char>(ca) < static_cast<unsigned char>(cb) ? -1 : 1;
+	}
+	return a.size() == b.size() ? 0 : (a.size() < b.size() ? -1 : 1);
+}
+
+// The bytes the shell gives a meaning to, which `(q)` escapes. zsh's
+// SPECCHARS, plus `!`.
+bool is_shell_special(char c) noexcept {
+	return std::string_view{"#$^*()=|{}[]`<>?~;&\n\t \\'\"!"}.find(c) != std::string_view::npos;
+}
+
+bool is_printable(unsigned char c) noexcept {
+	return c >= 0x20 && c != 0x7f;
+}
+
+}  // namespace
+
+std::string_view expander::pin(std::string_view bytes) noexcept {
+	char* const block = _blocks.take(bytes.empty() ? 1 : bytes.size(), 1);
+	if (!bytes.empty())
+		std::memcpy(block, bytes.data(), bytes.size());
+	return {block, bytes.size()};
+}
+
+std::string_view expander::join_words(const word_list& words, std::string_view sep) noexcept {
+	if (words.size() == 1)
+		return words[0];
+	size_t total = 0;
+	for (const std::string_view w : words)
+		total += w.size() + sep.size();
+	char* const block = _blocks.take(total == 0 ? 1 : total, 1);
+	size_t at = 0;
+	for (size_t i = 0; i < words.size(); ++i) {
+		if (i > 0) {
+			std::memcpy(block + at, sep.data(), sep.size());
+			at += sep.size();
+		}
+		std::memcpy(block + at, words[i].data(), words[i].size());
+		at += words[i].size();
+	}
+	return {block, at};
+}
+
+// One delimited argument of a flag, `at` on its opening delimiter and left
+// past its closing one. Any byte delimits, and the four brackets pair. A
+// string argument (`escapes`) has print's escapes read in it, as zsh reads
+// them with or without `p`; `p` before it (`dollar_name`) also takes a lone
+// `$name` as that parameter's value.
+bool expander::flag_argument(std::string_view body, size_t& at, bool dollar_name, bool escapes,
+                             std::string_view& arg) noexcept {
+	if (at >= body.size())
+		return false;
+	const char close = closing_delimiter(body[at]);
+	const size_t end = body.find(close, at + 1);
+	if (end == std::string_view::npos)
+		return false;
+	arg = body.substr(at + 1, end - at - 1);
+	at = end + 1;
+	if (!escapes)
+		return true;
+	if (dollar_name && arg.size() > 1 && arg[0] == '$' &&
+	    parameter_name_length(arg.substr(1)) == arg.size() - 1) {
+		std::string_view value;
+		bool is_array = false;
+		if (!lookup_parameter(arg.substr(1), value, is_array))
+			value = {};
+		arg = pin(value);
+		return true;
+	}
+	if (arg.find('\\') == std::string_view::npos)
+		return true;
+	char* const block = _blocks.take(arg.size(), 1);
+	size_t n = 0;
+	for (size_t i = 0; i < arg.size();) {
+		const syntax::ansi_c_step step = syntax::decode_ansi_c_escape(arg, i);
+		if (step.truncates)
+			break;
+		for (uint8_t k = 0; k < step.count; ++k)
+			block[n++] = static_cast<char>(step.bytes[k]);
+		i += step.consumed;
+	}
+	arg = {block, n};
+	return true;
+}
+
+// Reads the flags of `${(flags)...}` into `f`, leaving `at` on the closing
+// parenthesis. False for a letter zsh does not have, or an argument that does
+// not close - a bad substitution.
+bool expander::parse_parameter_flags(std::string_view body, flag_spec& f, size_t& at) noexcept {
+	bool print_escapes = false;  // p
+	const auto arithmetic = [&](std::string_view expr, int64_t& value) {
+		return evaluate_arithmetic(expr, value) == expansion_status::ok;
 	};
-	parameter_flags flags;
-	size_t at = 1;
-	for (; at < pbody.size() && pbody[at] != ')'; ++at) {
-		const char c = pbody[at];
+	at = 1;
+	while (at < body.size() && body[at] != ')') {
+		const char c = body[at++];
 		switch (c) {
-			case 'P':
-				flags.indirect = true;
+			case 'P': f.indirect = true; break;
+			case '@': f.at = true; break;
+			case 'A': f.array = static_cast<uint8_t>(f.array + 1); break;
+			case 't': f.type = true; break;
+			case 'k': f.keys = true; break;
+			case 'v': f.values = true; break;
+			case 'M': f.match = true; break;
+			case 'B': f.begin = true; break;
+			case 'E': f.end = true; break;
+			case 'N': f.length = true; break;
+			case 'R': f.rest = true; break;
+			case 'S': f.substring = true; break;
+			case 'X': f.report_errors = true; break;
+			case 'c': f.count_chars = true; break;
+			case 'w': f.count_words = true; break;
+			case 'W': f.count_empty_words = true; break;
+			case '#': f.char_eval = true; break;
+			case 'L': case 'U': case 'C': f.case_mode = c; break;
+			case '%': f.percent = static_cast<uint8_t>(f.percent + 1); break;
+			case 'q':
+				if (at < body.size() && (body[at] == '-' || body[at] == '+')) {
+					f.quote_style = body[at++];
+					f.quote = 1;
+				} else {
+					f.quote = static_cast<uint8_t>(f.quote + 1);
+				}
 				break;
+			case 'Q': f.unquote = static_cast<uint8_t>(f.unquote + 1); break;
+			case 'b': f.pattern_quote = true; break;
+			case 'D': f.directories = true; break;
+			case 'V': f.visible = true; break;
+			case 'u': f.unique = true; break;
+			case 'o': f.sort = true; break;
+			case 'O': f.sort = true; f.sort_descending = true; break;
+			case 'a': f.sort = true; f.sort_index = true; break;
+			case 'i': f.sort = true; f.sort_fold = true; break;
+			case 'n': f.sort = true; f.sort_numeric = true; break;
+			case '-': f.sort = true; f.sort_numeric = true; f.sort_signed = true; break;
+			case 'e': f.eval = true; break;
+			case 'm': break;  // widths: every character is one wide here
+			case 'p': print_escapes = true; break;
+			case '~': break;  // pattern arguments: not built, read as text
+			case 'z': f.lex = true; break;
+			case 'f': f.has_split = true; f.split = "\n"; break;
+			case 'F': f.has_join = true; f.join = "\n"; break;
+			case '0': f.has_split = true; f.split = std::string_view{"\0", 1}; break;
+			case 'j':
+				if (!flag_argument(body, at, print_escapes, true, f.join))
+					return false;
+				f.has_join = true;
+				break;
+			case 's':
+				if (!flag_argument(body, at, print_escapes, true, f.split))
+					return false;
+				f.has_split = true;
+				break;
+			case 'g':
+				if (!flag_argument(body, at, false, false, f.escape_options))
+					return false;
+				f.escapes = true;
+				break;
+			case 'Z': {
+				std::string_view options;
+				if (!flag_argument(body, at, false, false, options))
+					return false;
+				f.lex = true;
+				for (size_t k = 0; k < options.size(); ++k) {
+					const char o = options[k];
+					if (o == 'c') {
+						f.lex_keep_comments = true;
+					} else if (o == 'C') {
+						f.lex_strip_comments = true;
+					} else if (o == 'n') {
+						f.lex_newline_blank = true;
+					} else {
+						at = static_cast<size_t>(options.data() - body.data()) + k;
+						return false;
+					}
+				}
+				break;
+			}
+			case '_': {
+				std::string_view reserved;
+				if (!flag_argument(body, at, false, false, reserved) || !reserved.empty())
+					return false;
+				break;
+			}
+			case 'I': {
+				std::string_view expr;
+				if (!flag_argument(body, at, false, false, expr) || !arithmetic(expr, f.nth))
+					return false;
+				break;
+			}
+			case 'l':
+			case 'r': {
+				flag_spec::pad& p = c == 'l' ? f.left : f.right;
+				if (at >= body.size())
+					return false;
+				const char open = body[at];
+				std::string_view expr;
+				if (!flag_argument(body, at, false, false, expr) || !arithmetic(expr, p.width))
+					return false;
+				p.on = true;
+				p.fill = {};
+				p.has_first = false;
+				if (at < body.size() && body[at] == open) {
+					if (!flag_argument(body, at, print_escapes, true, p.fill))
+						return false;
+					if (p.fill.empty())
+						p.fill = pin(_params.ifs().substr(0, 1));
+					if (at < body.size() && body[at] == open) {
+						if (!flag_argument(body, at, print_escapes, true, p.first))
+							return false;
+						if (p.first.empty())
+							p.first = pin(_params.ifs().substr(0, 1));
+						p.has_first = true;
+					}
+				}
+				break;
+			}
 			default:
-				// Unbuilt: a bad substitution. A flag with a delimited argument
-				// reads it here when it is built, and moves `at` past it.
+				--at;  // the letter itself, for the message
 				return false;
 		}
 	}
-	if (at >= pbody.size())
-		return false;
-	std::string_view rest = pbody.substr(at + 1);
-	no_content = true;
-	if (!flags.indirect) {
-		status = expand_rebuilt({}, {}, rest, ctx, out);
+	return at < body.size();
+}
+
+// The words a nested level gives, laid out as the Rules want them: each Array
+// element one word, a scalar one word, an empty Array none. `ctx` is the
+// level's own - double quotes join an Array without `(@)` there, as they
+// would at the top - and unquoted, what an unquoted expansion splits still
+// splits: a command substitution, and a parameter under shwordsplit.
+expansion_status expander::expand_to_list(std::string_view text, expand_context ctx,
+                                          word_list& words, bool& is_array) noexcept {
+	tl::arena_array<char>* const outer_current = _current;
+	const bool outer_started = _field_started;
+	const bool outer_globbable = _field_globbable;
+	tl::arena_array<char>* const outer_pattern = _pattern;
+	tl::arena_array<std::string_view>* const outer_pattern_fields = _pattern_fields;
+	const bool outer_escaped = _field_escaped;
+	const split_run outer_run = _run;
+	const bool outer_run_closed = _run_closed_a_field;
+	const bool outer_empty_at = _saw_empty_at;
+	const bool outer_other = _saw_other_content;
+	const bool outer_keep = _keep_elements;
+	const bool outer_is_array = _list_is_array;
+
+	tl::arena_array<char> accumulator{_pool, 64};
+	_current = &accumulator;
+	_field_started = false;
+	_field_globbable = false;
+	_pattern = nullptr;
+	_pattern_fields = nullptr;
+	_field_escaped = false;
+	_run = split_run::none;
+	_run_closed_a_field = false;
+	_saw_empty_at = false;
+	_saw_other_content = false;
+	_keep_elements = true;
+	_list_is_array = false;
+
+	ctx.fields = true;
+	ctx.split = !ctx.double_quoted;
+	ctx.pattern = false;
+	ctx.literal_values = false;
+	ctx.regex = false;
+	const size_t before = words.size();
+	const expansion_status status = expand_text(text, ctx, words);
+	if (_field_started)
+		finish_field(words, true);
+	else if (words.size() == before && !_saw_empty_at)
+		words.push(std::string_view{});
+	is_array = _list_is_array || words.size() - before != 1;
+
+	_current = outer_current;
+	_field_started = outer_started;
+	_field_globbable = outer_globbable;
+	_pattern = outer_pattern;
+	_pattern_fields = outer_pattern_fields;
+	_field_escaped = outer_escaped;
+	_run = outer_run;
+	_run_closed_a_field = outer_run_closed;
+	_saw_empty_at = outer_empty_at;
+	_saw_other_content = outer_other;
+	_keep_elements = outer_keep;
+	_list_is_array = outer_is_array;
+	return status;
+}
+
+// A parameter's value as words, copied out of the table: expanding an
+// operator's word may assign the parameter. `as_fields` is a `[@]`.
+bool expander::fetch_parameter(std::string_view name, std::string_view subscripts,
+                               bool double_quoted, word_list& words, bool& is_array,
+                               bool& found, bool& as_fields, expansion_status& status) noexcept {
+	is_array = false;
+	found = false;
+	as_fields = false;
+	if (name.empty())
+		return true;
+	if (name == "@" || name == "*") {
+		found = true;
+		is_array = true;
+		as_fields = name == "@";
+		const size_t count = _params.positional_count();
+		for (size_t i = 1; i <= count; ++i) {
+			std::string_view arg;
+			if (_params.positional_at(i, arg))
+				words.push(pin(arg));
+		}
 		return true;
 	}
-	// The switches, then the name and the subscripts it binds.
-	size_t name_at = 0;
-	while (name_at < rest.size() && std::strchr("#+=~^", rest[name_at]) != nullptr)
-		++name_at;
-	const std::string_view prefix = rest.substr(0, name_at);
-	rest.remove_prefix(name_at);
-	if (rest.empty())
-		return false;
-	if (rest[0] == '$' || rest[0] == '(') {
-		// `${(P)${name}}` and friends: not built.
-		return false;
+	if (!subscripts.empty()) {
+		selection sel;
+		const expansion_status selected = select_subscripts(name, subscripts, double_quoted, sel);
+		if (selected != expansion_status::ok) {
+			status = selected;
+			return false;
+		}
+		found = sel.found;
+		if (!sel.found)
+			return true;
+		if (sel.is_array) {
+			is_array = true;
+			as_fields = sel.as_fields;
+			for (uint32_t i = sel.first; i < sel.last; ++i)
+				words.push(pin(sel.elements[i]));
+		} else {
+			words.push(pin(sel.scalar));
+		}
+		return true;
 	}
-	const size_t n = parameter_name_length(rest);
-	if (n == 0)
-		return false;
-	std::string_view name = rest.substr(0, n);
-	size_t end = n;
-	std::string_view target;
-	bool named = false;
-	if (n < rest.size() && rest[n] == '[' && is_assignable_name(name)) {
-		end = subscript_run(rest, n, ctx.double_quoted);
+	if (is_assignable_name(name)) {
+		parameter_value v;
+		if (!_params.lookup_value(name, v))
+			return true;
+		found = true;
+		if (v.is_array) {
+			is_array = true;
+			for (uint32_t i = 0; i < v.elements.count; ++i)
+				words.push(pin(v.elements[i]));
+		} else {
+			words.push(pin(v.scalar));
+		}
+		return true;
+	}
+	std::string_view value;
+	bool array = false;
+	found = lookup_parameter(name, value, array);
+	if (found)
+		words.push(pin(value));
+	return true;
+}
+
+// `#`, `##`, `%` and `%%` with zsh's match flags. Without `S` the match is
+// anchored, as the plain operators' are; with it, `#` searches from the start
+// for the first position a match begins at - the `I`th such position - and
+// `%` from the end, the shorter forms taking the shortest match there and the
+// doubled ones the longest. What comes back is the rest by default, and with
+// `M`, `R`, `B`, `E` and `N` those pieces in that order, a blank between:
+// the match, the rest, 1-based begin and end-plus-one, the match's length.
+std::string_view expander::match_operator(std::string_view word, std::string_view pattern,
+                                          bool prefix, bool longest,
+                                          const flag_spec& f) noexcept {
+	size_t start = no_match;
+	size_t stop = 0;
+	if (!f.substring) {
+		const size_t n = prefix ? match_prefix(pattern, word, longest)
+		                        : match_suffix(pattern, word, longest);
+		if (n != no_match) {
+			start = prefix ? 0 : word.size() - n;
+			stop = prefix ? n : word.size();
+		}
+	} else {
+		// The character boundaries, then the starts in search order.
+		const size_t chars = grapheme::characters(word);
+		const auto offset = [&](size_t k) { return grapheme::advance_characters(word, 0, k); };
+		int64_t wanted = f.nth < 1 ? 1 : f.nth;
+		for (size_t step = 0; step <= chars && start == no_match; ++step) {
+			const size_t s = offset(prefix ? step : chars - step);
+			size_t best = no_match;
+			for (size_t e = s;; e += grapheme::character_length(word, e)) {
+				if (pattern_match(pattern, word.substr(s, e - s))) {
+					best = e;
+					if (!longest)
+						break;
+				}
+				if (e >= word.size())
+					break;
+			}
+			if (best != no_match && --wanted == 0) {
+				start = s;
+				stop = best;
+			}
+		}
+	}
+	const bool matched = start != no_match;
+	if (!matched)
+		start = stop = 0;
+	const bool want_rest = f.rest || !(f.match || f.begin || f.end || f.length);
+	if (want_rest && !f.match && !f.begin && !f.end && !f.length) {
+		if (!matched)
+			return word;
+		if (start == 0)
+			return word.substr(stop);
+		if (stop == word.size())
+			return word.substr(0, start);
+	}
+	tl::arena_array<char> built{_pool, 64};
+	bool first_piece = true;
+	const auto add = [&](std::string_view a, std::string_view b = {}) {
+		if (!first_piece)
+			built.push(' ');
+		first_piece = false;
+		std::memcpy(built.extend(a.size()), a.data(), a.size());
+		std::memcpy(built.extend(b.size()), b.data(), b.size());
+	};
+	const auto add_number = [&](size_t n) {
+		char digits[24];
+		const int k = std::snprintf(digits, sizeof(digits), "%zu", n);
+		add(std::string_view{digits, k > 0 ? static_cast<size_t>(k) : 0});
+	};
+	if (f.match)
+		add(word.substr(start, stop - start));
+	if (want_rest)
+		add(word.substr(0, start), word.substr(stop));
+	const size_t b = grapheme::characters(word.substr(0, start));
+	const size_t e = grapheme::characters(word.substr(0, stop));
+	if (f.begin)
+		add_number(b + 1);
+	if (f.end)
+		add_number(e + 1);
+	if (f.length)
+		add_number(e - b);
+	return pin(std::string_view{built.data(), built.size()});
+}
+
+// `${x/pat/rep}` and its forms under `S` and `I`: `S` takes the shortest
+// match at a position instead of the longest, and `I:n:` starts at the nth
+// position a match begins at - the only match replaced for `/`, the first of
+// all of them for `//`.
+std::string_view expander::replace_flagged(std::string_view word, std::string_view pattern,
+                                           replace_kind kind, std::string_view with,
+                                           const flag_spec& f) noexcept {
+	tl::arena_array<char> built{_pool, 64};
+	const auto put = [&](std::string_view piece) {
+		std::memcpy(built.extend(piece.size()), piece.data(), piece.size());
+	};
+	// The end of the match at `s` - shortest or longest - or no_match.
+	const auto match_at = [&](size_t s) {
+		size_t best = no_match;
+		for (size_t e = s;; e += grapheme::character_length(word, e)) {
+			if (pattern_match(pattern, word.substr(s, e - s))) {
+				best = e;
+				if (f.substring)
+					break;
+			}
+			if (e >= word.size())
+				break;
+		}
+		return best;
+	};
+	switch (kind) {
+		case replace_kind::whole:
+			return pattern_match(pattern, word) ? with : word;
+		case replace_kind::prefix: {
+			const size_t e = match_at(0);
+			if (e == no_match)
+				return word;
+			put(with);
+			put(word.substr(e));
+			return pin(std::string_view{built.data(), built.size()});
+		}
+		case replace_kind::suffix: {
+			// Ends at the end: the longest from the first start that matches,
+			// the shortest (S) from the last.
+			size_t s = no_match;
+			for (size_t at = 0;; at += grapheme::character_length(word, at)) {
+				if (pattern_match(pattern, word.substr(at))) {
+					s = at;
+					if (!f.substring)
+						break;
+				}
+				if (at >= word.size())
+					break;
+			}
+			if (s == no_match)
+				return word;
+			put(word.substr(0, s));
+			put(with);
+			return pin(std::string_view{built.data(), built.size()});
+		}
+		case replace_kind::first:
+		case replace_kind::all:
+			break;
+	}
+	int64_t skip = f.nth < 1 ? 0 : f.nth - 1;
+	size_t copied = 0;
+	bool replaced = false;
+	for (size_t at = 0; at <= word.size();) {
+		const size_t e = match_at(at);
+		if (e == no_match || (at == word.size() && !word.empty())) {
+			if (at >= word.size())
+				break;
+			at += grapheme::character_length(word, at);
+			continue;
+		}
+		if (skip > 0) {
+			--skip;
+			at = e > at ? e : at + grapheme::character_length(word, at);
+			continue;
+		}
+		put(word.substr(copied, at - copied));
+		put(with);
+		replaced = true;
+		copied = e;
+		if (kind == replace_kind::first)
+			break;
+		if (e == at) {
+			if (at >= word.size())
+				break;
+			const size_t next = at + grapheme::character_length(word, at);
+			put(word.substr(at, next - at));
+			copied = next;
+			at = next;
+		} else {
+			at = e;
+		}
+	}
+	if (!replaced)
+		return word;
+	put(word.substr(copied));
+	return pin(std::string_view{built.data(), built.size()});
+}
+
+// The positional parameters first..last-1 for a nested level: one word each,
+// split under shwordsplit when unquoted.
+void expander::emit_positional_elements(size_t first, size_t last, expand_context ctx,
+                                        tl::arena_array<std::string_view>& out) noexcept {
+	_list_is_array = true;
+	if (first >= last) {
+		_saw_empty_at = true;
+		return;
+	}
+	const bool split = !ctx.double_quoted && _options.on(zsh_opt::opt::shwordsplit);
+	for (size_t i = first; i < last; ++i) {
+		std::string_view arg;
+		if (i == 0)
+			arg = _params.script_name_value();
+		else if (!_params.positional_at(i, arg))
+			continue;
+		if (i > first)
+			finish_field(out, true);
+		if (split)
+			append_split(arg, out);
+		else
+			append_value(arg, ctx);
+		_field_started = true;
+	}
+}
+
+// The words of a flagged level, laid out where the expansion sits. `separate`
+// keeps them apart inside double quotes - `(@)`, or a split - and `glob`
+// makes them patterns, as globsubst or `~` would.
+void expander::emit_flag_words(const word_list& words, bool is_array, bool separate, bool glob,
+                               expand_context ctx, tl::arena_array<std::string_view>& out,
+                               bool& no_content) noexcept {
+	if (_keep_elements && ctx.fields) {
+		// A nested level: the level above reads the words. Unquoted, an empty
+		// one is gone already (Rule 24 applies at every level).
+		_list_is_array = is_array || words.size() != 1;
+		size_t emitted = 0;
+		for (const std::string_view w : words) {
+			if (!ctx.double_quoted && w.empty() && words.size() != 1)
+				continue;
+			if (emitted++ > 0)
+				finish_field(out, true);
+			append_value(w, ctx);
+			_field_started = true;
+		}
+		if (emitted == 0) {
+			_saw_empty_at = true;
+			no_content = true;
+		}
+		return;
+	}
+	const std::string_view ifs = _params.ifs();
+	const std::string_view joiner = ifs.substr(0, ifs.empty() ? 0 : 1);
+	if (!ctx.fields || (!ctx.split && !ctx.double_quoted) || (ctx.double_quoted && !separate)) {
+		// One value - an assignment, a pattern, double quotes - joined by
+		// IFS's first character (Rule 23).
+		const std::string_view joined = words.size() == 0 ? std::string_view{} : join_words(words, joiner);
+		if (glob && !ctx.double_quoted) {
+			if (has_pattern_characters(joined))
+				_field_globbable = true;
+			append(joined);
+		} else {
+			append_value(joined, ctx);
+		}
+		_field_started = true;
+		return;
+	}
+	if (ctx.double_quoted) {
+		// "$@"'s layout.
+		if (words.size() == 0) {
+			_saw_empty_at = true;
+			no_content = true;
+			return;
+		}
+		for (size_t i = 0; i < words.size(); ++i) {
+			if (i > 0)
+				finish_field(out);
+			append_value(words[i], ctx);
+		}
+		_field_started = true;
+		return;
+	}
+	// Unquoted: a field per word, an empty one none, the first joining what
+	// comes before it and the last what follows - an Array's layout.
+	for (size_t i = 0; i < words.size(); ++i) {
+		const std::string_view w = words[i];
+		if (i > 0)
+			finish_field(out);
+		if (w.empty())
+			continue;
+		if (glob) {
+			if (has_pattern_characters(w))
+				_field_globbable = true;
+			append(w);
+		} else {
+			append_quoted(w, ctx);
+		}
+	}
+	if (words.size() == 0)
+		no_content = true;
+}
+
+// `${(flags)rest}`: the flags read, then the evaluation.
+bool expander::expand_flagged(std::string_view pbody, expand_context ctx,
+                              tl::arena_array<std::string_view>& out, expansion_status& status,
+                              bool& no_content) noexcept {
+	flag_spec f;
+	size_t at = 0;
+	if (!parse_parameter_flags(pbody, f, at)) {
+		if (_fatal_error) {
+			status = expansion_status::expansion_error;
+			return true;  // an argument's arithmetic, reported
+		}
+		// zsh's words, the position 1-based in `${...}` as written.
+		report("error in flags near position %zu in '${%.*s}'", at + 3,
+		       static_cast<int>(pbody.size()), pbody.data());
+		status = expansion_status::expansion_error;
+		_fatal_error = true;
+		return true;
+	}
+	return expand_with_flags(f, pbody.substr(at + 1), ctx, out, status, no_content);
+}
+
+namespace {
+
+// How `$'...'` spells a byte it cannot show: the C escapes zsh names, else
+// octal. `control` is `(q+)`'s spelling, `\C-x`, for all but tab and newline.
+void dollar_escape(unsigned char c, bool control, tl::arena_array<char>& out) {
+	const char* named = nullptr;
+	switch (c) {
+		case '\n': named = "\\n"; break;
+		case '\t': named = "\\t"; break;
+		case '\a': named = control ? nullptr : "\\a"; break;
+		case '\b': named = control ? nullptr : "\\b"; break;
+		case '\f': named = control ? nullptr : "\\f"; break;
+		case '\r': named = control ? nullptr : "\\r"; break;
+		case '\v': named = control ? nullptr : "\\v"; break;
+		default: break;
+	}
+	char buf[8];
+	int n = 0;
+	if (named != nullptr)
+		n = std::snprintf(buf, sizeof(buf), "%s", named);
+	else if (control && (c < 0x20 || c == 0x7f))
+		n = std::snprintf(buf, sizeof(buf), "\\C-%c", c == 0x7f ? '?' : static_cast<char>(c + '@'));
+	else
+		n = std::snprintf(buf, sizeof(buf), "\\%03o", c);
+	std::memcpy(out.extend(static_cast<size_t>(n)), buf, static_cast<size_t>(n));
+}
+
+// zsh's `(q)`: a backslash before every byte the shell reads specially, and
+// `$'\NNN'` for one it cannot show. An empty word is `''`.
+void quote_backslashes(std::string_view w, tl::arena_array<char>& out) {
+	if (w.empty()) {
+		out.push('\'');
+		out.push('\'');
+		return;
+	}
+	for (size_t i = 0; i < w.size(); ++i) {
+		const auto c = static_cast<unsigned char>(w[i]);
+		if (!is_printable(c)) {
+			out.push('$');
+			out.push('\'');
+			dollar_escape(c, false, out);
+			out.push('\'');
+			continue;
+		}
+		if (is_shell_special(static_cast<char>(c)) || (i == 0 && c == '='))
+			out.push('\\');
+		out.push(static_cast<char>(c));
+	}
+}
+
+void quote_single(std::string_view w, tl::arena_array<char>& out) {
+	out.push('\'');
+	for (const char c : w) {
+		if (c == '\'') {
+			for (const char k : std::string_view{"'\\''"})
+				out.push(k);
+		} else {
+			out.push(c);
+		}
+	}
+	out.push('\'');
+}
+
+void quote_double(std::string_view w, tl::arena_array<char>& out) {
+	out.push('"');
+	for (const char c : w) {
+		if (c == '"' || c == '$' || c == '`' || c == '\\')
+			out.push('\\');
+		out.push(c);
+	}
+	out.push('"');
+}
+
+void quote_dollar(std::string_view w, bool control, tl::arena_array<char>& out) {
+	out.push('$');
+	out.push('\'');
+	for (const char ch : w) {
+		const auto c = static_cast<unsigned char>(ch);
+		if (c == '\\' || c == '\'') {
+			out.push('\\');
+			out.push(ch);
+		} else if (!is_printable(c)) {
+			dollar_escape(c, control, out);
+		} else {
+			out.push(ch);
+		}
+	}
+	out.push('\'');
+}
+
+// `(q-)` and `(q+)`: quotes only where needed. Each run between single quotes
+// is quoted when it holds a special byte, and each `'` is `\'` - the most
+// readable spelling, as zsh's own. `(q+)` spells an unprintable byte as
+// `$'...'` instead.
+void quote_minimal(std::string_view w, bool extended, tl::arena_array<char>& out) {
+	if (w.empty()) {
+		out.push('\'');
+		out.push('\'');
+		return;
+	}
+	if (extended) {
+		for (const char c : w) {
+			if (!is_printable(static_cast<unsigned char>(c)) &&
+			    static_cast<unsigned char>(c) < 0x80) {
+				quote_dollar(w, true, out);
+				return;
+			}
+		}
+	}
+	size_t at = 0;
+	for (;;) {
+		const size_t quote = w.find('\'', at);
+		const std::string_view run = w.substr(at, quote == std::string_view::npos ? w.npos : quote - at);
+		bool special = false;
+		for (const char c : run)
+			special = special || is_shell_special(c) || !is_printable(static_cast<unsigned char>(c));
+		if (special) {
+			out.push('\'');
+			std::memcpy(out.extend(run.size()), run.data(), run.size());
+			out.push('\'');
+		} else {
+			std::memcpy(out.extend(run.size()), run.data(), run.size());
+		}
+		if (quote == std::string_view::npos)
+			break;
+		out.push('\\');
+		out.push('\'');
+		at = quote + 1;
+	}
+}
+
+// `(Q)`: one level of quoting removed - '...', "...", $'...' and backslashes.
+// False when a quote does not close, which `(X)` reports.
+bool remove_quotes(std::string_view w, tl::arena_array<char>& out, char& unmatched) {
+	for (size_t i = 0; i < w.size(); ++i) {
+		const char c = w[i];
+		if (c == '\\') {
+			if (i + 1 < w.size())
+				out.push(w[++i]);
+			continue;
+		}
+		if (c == '\'') {
+			const size_t close = w.find('\'', i + 1);
+			if (close == std::string_view::npos) {
+				unmatched = '\'';
+				return false;
+			}
+			const std::string_view in = w.substr(i + 1, close - i - 1);
+			std::memcpy(out.extend(in.size()), in.data(), in.size());
+			i = close;
+			continue;
+		}
+		if (c == '$' && i + 1 < w.size() && w[i + 1] == '\'') {
+			size_t j = i + 2;
+			while (j < w.size() && w[j] != '\'')
+				j += w[j] == '\\' && j + 1 < w.size() ? 2 : 1;
+			if (j >= w.size()) {
+				unmatched = '\'';
+				return false;
+			}
+			const std::string_view in = w.substr(i + 2, j - i - 2);
+			for (size_t k = 0; k < in.size();) {
+				const syntax::ansi_c_step step = syntax::decode_ansi_c_escape(in, k);
+				if (step.truncates)
+					break;
+				for (uint8_t b = 0; b < step.count; ++b)
+					out.push(static_cast<char>(step.bytes[b]));
+				k += step.consumed;
+			}
+			i = j;
+			continue;
+		}
+		if (c == '"') {
+			size_t j = i + 1;
+			for (; j < w.size() && w[j] != '"'; ++j) {
+				if (w[j] == '\\' && j + 1 < w.size() &&
+				    std::string_view{"$`\"\\\n"}.find(w[j + 1]) != std::string_view::npos)
+					++j;
+				out.push(w[j]);
+			}
+			if (j >= w.size()) {
+				unmatched = '"';
+				return false;
+			}
+			i = j;
+			continue;
+		}
+		out.push(c);
+	}
+	return true;
+}
+
+// `(V)`: control bytes as `^X`, DEL as `^?`, a newline and a tab as `\n` and
+// `\t`, and a byte of the upper half that is not UTF-8 as `\M-` and the byte
+// below it.
+void make_visible(std::string_view w, tl::arena_array<char>& out) {
+	for (size_t i = 0; i < w.size();) {
+		const auto c = static_cast<unsigned char>(w[i]);
+		if (c >= 0x80) {
+			const size_t n = grapheme::character_length(w, i);
+			if (n > 1) {
+				std::memcpy(out.extend(n), w.data() + i, n);
+				i += n;
+				continue;
+			}
+			out.push('\\');
+			out.push('M');
+			out.push('-');
+			const auto low = static_cast<unsigned char>(c & 0x7f);
+			if (low < 0x20 || low == 0x7f) {
+				out.push('^');
+				out.push(low == 0x7f ? '?' : static_cast<char>(low + '@'));
+			} else {
+				out.push(static_cast<char>(low));
+			}
+			++i;
+			continue;
+		}
+		if (c == '\n') {
+			out.push('\\');
+			out.push('n');
+		} else if (c == '\t') {
+			out.push('\\');
+			out.push('t');
+		} else if (c < 0x20) {
+			out.push('^');
+			out.push(static_cast<char>(c + '@'));
+		} else if (c == 0x7f) {
+			out.push('^');
+			out.push('?');
+		} else {
+			out.push(static_cast<char>(c));
+		}
+		++i;
+	}
+}
+
+// The escapes of `(g)`: echo's, or with `o` octal without a leading zero,
+// with `c` also `^X`, with `e` also `\M-x` and `\C-x`, as print reads them.
+void process_escapes(std::string_view w, std::string_view options, tl::arena_array<char>& out) {
+	const bool octal_bare = options.find('o') != std::string_view::npos;
+	const bool control = options.find('c') != std::string_view::npos;
+	const bool emacs = options.find('e') != std::string_view::npos;
+	for (size_t i = 0; i < w.size(); ++i) {
+		const char c = w[i];
+		if (control && c == '^' && i + 1 < w.size()) {
+			const char n = w[++i];
+			out.push(n == '?' ? '\x7f' : static_cast<char>(n & 0x1f));
+			continue;
+		}
+		if (c != '\\' || i + 1 >= w.size()) {
+			out.push(c);
+			continue;
+		}
+		const char e = w[++i];
+		if (emacs && (e == 'M' || e == 'C') && i + 1 < w.size() && w[i + 1] == '-' &&
+		    i + 2 < w.size()) {
+			i += 2;
+			unsigned char v = static_cast<unsigned char>(w[i]);
+			if (w[i] == '\\' && i + 1 < w.size()) {
+				// one nested octal escape: \C-\130
+				const digit_run run = scan_digits(w.substr(i + 1, 3), 8, UINT64_MAX);
+				v = static_cast<unsigned char>(run.value);
+				i += run.consumed;
+			}
+			if (e == 'M')
+				v = static_cast<unsigned char>(v | 0x80);
+			else
+				v = v == '?' ? 0x7f : static_cast<unsigned char>(v & 0x1f);
+			out.push(static_cast<char>(v));
+			continue;
+		}
+		switch (e) {
+			case 'a': out.push('\a'); break;
+			case 'b': out.push('\b'); break;
+			case 'e': case 'E': out.push('\x1b'); break;
+			case 'f': out.push('\f'); break;
+			case 'n': out.push('\n'); break;
+			case 'r': out.push('\r'); break;
+			case 't': out.push('\t'); break;
+			case 'v': out.push('\v'); break;
+			case '\\': out.push('\\'); break;
+			case 'x': {
+				const digit_run run = scan_digits(w.substr(i + 1, 2), 16, UINT64_MAX);
+				i += run.consumed;
+				out.push(static_cast<char>(run.value));
+				break;
+			}
+			case 'u':
+			case 'U': {
+				const digit_run run = scan_digits(w.substr(i + 1, e == 'u' ? 4 : 8), 16, UINT64_MAX);
+				i += run.consumed;
+				const auto value = static_cast<uint32_t>(run.value);
+				char utf8[4];
+				size_t n = 0;
+				if (value < 0x80) {
+					utf8[n++] = static_cast<char>(value);
+				} else if (value < 0x800) {
+					utf8[n++] = static_cast<char>(0xc0 | (value >> 6));
+					utf8[n++] = static_cast<char>(0x80 | (value & 0x3f));
+				} else if (value < 0x10000) {
+					utf8[n++] = static_cast<char>(0xe0 | (value >> 12));
+					utf8[n++] = static_cast<char>(0x80 | ((value >> 6) & 0x3f));
+					utf8[n++] = static_cast<char>(0x80 | (value & 0x3f));
+				} else {
+					utf8[n++] = static_cast<char>(0xf0 | (value >> 18));
+					utf8[n++] = static_cast<char>(0x80 | ((value >> 12) & 0x3f));
+					utf8[n++] = static_cast<char>(0x80 | ((value >> 6) & 0x3f));
+					utf8[n++] = static_cast<char>(0x80 | (value & 0x3f));
+				}
+				std::memcpy(out.extend(n), utf8, n);
+				break;
+			}
+			default:
+				if (e >= '0' && e <= '7' && (octal_bare || e == '0')) {
+					const size_t k = e == '0' && !octal_bare ? i + 1 : i;
+					const digit_run run = scan_digits(w.substr(k, 3), 8, UINT64_MAX);
+					i = k + run.consumed - 1;
+					out.push(static_cast<char>(run.value));
+					break;
+				}
+				out.push('\\');
+				out.push(e);
+				break;
+		}
+	}
+}
+
+// Field splitting on IFS, the `=` switch's and shwordsplit's: white space
+// runs collapse and do not start or end a word, another IFS byte ends one.
+// `edges`: a separator at either end is an empty word there, so that text
+// beside an unquoted expansion stays apart from it - `x${=:- a }y` is three.
+void split_on_ifs(std::string_view w, std::string_view ifs, auto&& push, bool edges = false) {
+	const auto white = [&](char c) { return (c == ' ' || c == '\t' || c == '\n') && ifs.find(c) != std::string_view::npos; };
+	size_t at = 0;
+	if (edges && !w.empty() && ifs.find(w[0]) != std::string_view::npos)
+		push(std::string_view{});
+	const bool trailing = edges && !w.empty() && ifs.find(w.back()) != std::string_view::npos;
+	struct pusher_end {
+		bool on;
+		decltype(push)& p;
+		~pusher_end() {
+			if (on)
+				p(std::string_view{});
+		}
+	} end_guard{trailing, push};
+	while (at < w.size() && white(w[at]))
+		++at;
+	while (at < w.size()) {
+		size_t end = at;
+		while (end < w.size() && ifs.find(w[end]) == std::string_view::npos)
+			++end;
+		push(w.substr(at, end - at));
+		at = end;
+		while (at < w.size() && white(w[at]))
+			++at;
+		if (at < w.size() && ifs.find(w[at]) != std::string_view::npos) {
+			++at;
+			while (at < w.size() && white(w[at]))
+				++at;
+		}
+	}
+}
+
+// One past the construct opening at `at` - a quoted run, `$(...)`, `${...}`,
+// or a parenthesised group - or the end of `text` when it does not close,
+// which is how zsh's `(z)` treats a construct it cannot finish: the rest of
+// the text is the word.
+size_t lex_construct_end(std::string_view text, size_t at) noexcept {
+	const char c = text[at];
+	if (c == '\\')
+		return at + 2 < text.size() ? at + 2 : text.size();
+	if (c == '\'') {
+		const size_t close = text.find('\'', at + 1);
+		return close == std::string_view::npos ? text.size() : close + 1;
+	}
+	if (c == '"' || c == '`') {
+		for (size_t i = at + 1; i < text.size(); ++i) {
+			if (text[i] == '\\')
+				++i;
+			else if (text[i] == c)
+				return i + 1;
+		}
+		return text.size();
+	}
+	// `$(`, `${`, `$((`, `$[` or a bare `(`: balanced, quotes skipped.
+	size_t i = at;
+	if (c == '$')
+		++i;
+	const char open = text[i];
+	const char close = open == '{' ? '}' : open == '[' ? ']' : ')';
+	int depth = 0;
+	for (; i < text.size(); ++i) {
+		const char k = text[i];
+		if (k == '\\' || k == '\'' || k == '"' || k == '`') {
+			i = lex_construct_end(text, i) - 1;
+			continue;
+		}
+		if (k == open)
+			++depth;
+		else if (k == close && --depth == 0)
+			return i + 1;
+	}
+	return text.size();
+}
+
+// zsh's `(z)`: `text` split as the shell's lexer would split a command line,
+// quoting kept. Operators are words of their own, an unquoted newline is a
+// `;` (a blank under `Z:n:`), a comment is text unless `Z:c:` keeps it as one
+// word or `Z:C:` drops it, `((...))` in command position is one word, and a
+// construct that does not close takes the rest of the text with it.
+void lex_words(std::string_view text, bool keep_comments, bool strip_comments,
+               bool newline_blank, auto&& push) {
+	constexpr std::string_view operators[] = {
+		"&>>", "&>|", "&>!", ">>|", ">>!", "<<<", "<<-", ";;", ";&", ";|", "&&", "||", "|&",
+		"&!", "&|", ">>", "<<", "<&", ">&", ">|", ">!", "<>", "&>", ";", "&", "|", "<", ">",
+		"(", ")"};
+	const auto is_blank = [&](char c) { return c == ' ' || c == '\t' || (newline_blank && c == '\n'); };
+	const auto ends_word = [](char c) {
+		return c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '&' || c == '|' ||
+		       c == '<' || c == '>' || c == '(' || c == ')';
+	};
+	bool command_start = true;
+	std::string_view last;
+	size_t at = 0;
+	while (at < text.size()) {
+		const char c = text[at];
+		if (is_blank(c)) {
+			++at;
+			continue;
+		}
+		if (c == '\n') {
+			push(std::string_view{";"});
+			last = ";";
+			command_start = true;
+			++at;
+			continue;
+		}
+		if (c == '#' && (keep_comments || strip_comments)) {
+			size_t end = text.find('\n', at);
+			if (end == std::string_view::npos)
+				end = text.size();
+			if (keep_comments)
+				push(text.substr(at, end - at));
+			at = end;
+			continue;
+		}
+		if (c == '(' && at + 1 < text.size() && text[at + 1] == '(' &&
+		    (command_start || last == "for")) {
+			// Arithmetic: `((` closed by `))` at depth zero.
+			// One that does not close is arithmetic to the end of the text; one
+			// whose first `)` back to depth one is not `))` is a subshell.
+			int depth = 0;
+			size_t close = std::string_view::npos;
+			bool arithmetic = true;
+			for (size_t i = at; i < text.size(); ++i) {
+				if (text[i] == '(') {
+					++depth;
+				} else if (text[i] == ')' && --depth == 1) {
+					if (i + 1 < text.size() && text[i + 1] == ')')
+						close = i + 2;
+					else
+						arithmetic = false;
+					break;
+				}
+			}
+			if (arithmetic && last == "for" && close != std::string_view::npos) {
+				// `for ((a; b; c))`: the three parts, each with its `;`.
+				push(std::string_view{"(("});
+				size_t from = at + 2;
+				const size_t inner_end = close - 2;
+				while (from < inner_end) {
+					while (from < inner_end && is_blank(text[from]))
+						++from;
+					size_t semi = text.find(';', from);
+					if (semi == std::string_view::npos || semi >= inner_end)
+						semi = inner_end - 1;
+					push(text.substr(from, semi + 1 - from));
+					from = semi + 1;
+				}
+				push(std::string_view{"))"});
+				last = "))";
+				command_start = false;
+				at = close;
+				continue;
+			}
+			if (arithmetic) {
+				const size_t end = close == std::string_view::npos ? text.size() : close;
+				push(text.substr(at, end - at));
+				last = text.substr(at, end - at);
+				command_start = false;
+				at = end;
+				continue;
+			}
+		}
+		std::string_view op;
+		for (const std::string_view o : operators) {
+			if (text.substr(at).starts_with(o)) {
+				op = o;
+				break;
+			}
+		}
+		if (!op.empty()) {
+			push(op);
+			last = op;
+			command_start = op != ")" && op != "<" && op != ">" && op != ">>" && op != "<<" &&
+			                op != "<<<" && op != "<&" && op != ">&" && op != ">|" && op != "<>";
+			at += op.size();
+			continue;
+		}
+		// A word.
+		const size_t start = at;
+		bool array_open = false;
+		while (at < text.size()) {
+			const char k = text[at];
+			if (k == '\\' || k == '\'' || k == '"' || k == '`' ||
+			    (k == '$' && at + 1 < text.size() &&
+			     (text[at + 1] == '(' || text[at + 1] == '{' || text[at + 1] == '['))) {
+				at = lex_construct_end(text, at);
+				continue;
+			}
+			if (k == '(' && at > start) {
+				// `name=(`: an Array assignment opens; its elements are words.
+				const size_t name_n = parameter_name_length(text.substr(start));
+				const bool plus = at - start >= 2 && text[at - 2] == '+';
+				if (text[at - 1] == '=' && name_n != 0 && name_n + 1 + (plus ? 1 : 0) == at - start) {
+					++at;
+					array_open = true;
+					break;
+				}
+				// Anything else: a glob group, inside the word.
+				at = lex_construct_end(text, at);
+				continue;
+			}
+			if (ends_word(k))
+				break;
+			++at;
+		}
+		push(text.substr(start, at - start));
+		last = text.substr(start, at - start);
+		command_start = array_open ? false : (command_start && last.find('=') != std::string_view::npos);
+	}
+}
+
+}  // namespace
+
+// THE EVALUATION. `rest` is what follows the flags: the switches, the
+// operand - a name with its subscripts, or a nested `${...}`, `$(...)` or
+// `"..."` - and the operator. Each numbered step is zshexpn's Rule of that
+// number.
+bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expand_context ctx,
+                                 tl::arena_array<std::string_view>& out, expansion_status& status,
+                                 bool& no_content) noexcept {
+	// The switches zsh reads after the flags.
+	bool length = false;
+	bool set_test = false;
+	int split_switch = -1;
+	int glob_switch = -1;
+	bool operand_split = false;  // `=` split a `:-` or `:+` word as it expanded
+	size_t at = 0;
+	while (at < rest.size()) {
+		const char c = rest[at];
+		if (c == '#' && at + 1 < rest.size()) {
+			length = true;
+			++at;
+		} else if (c == '+' && at + 1 < rest.size()) {
+			set_test = true;
+			++at;
+		} else if (c == '=' || c == '~' || c == '^') {
+			const bool doubled = at + 1 < rest.size() && rest[at + 1] == c;
+			if (c == '=')
+				split_switch = doubled ? 0 : 1;
+			else if (c == '~')
+				glob_switch = doubled ? 0 : 1;
+			at += doubled ? 2 : 1;
+		} else {
+			break;
+		}
+	}
+	rest.remove_prefix(at);
+
+	word_list words{_pool, 8};
+	bool is_array = false;
+	bool found = false;
+	bool as_fields = false;
+	std::string_view name;   // for an assignment and messages
+	std::string_view after;  // the operator, and nested subscripts
+	bool nested = false;
+
+	// 1, 3, 4: the value, with its subscripts and `(P)`.
+	if (!rest.empty() && (rest[0] == '"' || rest[0] == '`' ||
+	                      (rest[0] == '$' && rest.size() > 1 &&
+	                       (rest[1] == '{' || rest[1] == '(' || rest[1] == '\'')))) {
+		lexer lx{rest};
+		const token seg = lx.next(lex_mode::word_interior);
+		if (seg.offset != 0 || seg.error != token_error::none)
+			return false;
+		const std::string_view operand = rest.substr(0, seg.length);
+		after = rest.substr(seg.length);
+		nested = true;
+		found = true;
+		expand_context inner = ctx;
+		inner.in_braces = false;
+		switch (seg.kind) {
+			case token_kind::seg_parameter: {
+				const expansion_status s = expand_to_list(operand, inner, words, is_array);
+				if (s != expansion_status::ok) {
+					status = s;
+					return true;
+				}
+				break;
+			}
+			case token_kind::seg_command_sub: {
+				// A command substitution splits unless quoted, at this level too.
+				inner.split = false;
+				inner.fields = false;
+				const std::string_view value = expand_to_value(operand, inner);
+				if (ctx.double_quoted) {
+					words.push(value);
+				} else {
+					split_on_ifs(value, _params.ifs(), [&](std::string_view w) { words.push(w); });
+					is_array = true;
+				}
+				if (_fatal_error) {
+					status = expansion_status::expansion_error;
+					return true;
+				}
+				break;
+			}
+			case token_kind::seg_arithmetic:
+			case token_kind::seg_double_quoted:
+			case token_kind::seg_dollar_single_quoted: {
+				inner.split = false;
+				inner.fields = false;
+				words.push(expand_to_value(operand, inner));
+				break;
+			}
+			default:
+				return false;
+		}
+		if (f.indirect) {
+			// Rule 25: the value names the parameter.
+			const std::string_view joined = pin(join_words(words, " "));
+			words.truncate(0);
+			is_array = false;
+			found = false;
+			const size_t n = joined.empty() ? 0 : parameter_name_length(joined);
+			if (n != 0 && (n == joined.size() ||
+			               (is_assignable_name(joined.substr(0, n)) &&
+			                subscript_run(joined, n, false) == joined.size()))) {
+				name = joined.substr(0, n);
+				if (!fetch_parameter(name, joined.substr(n), ctx.double_quoted, words, is_array,
+				                     found, as_fields, status))
+					return true;
+			}
+			nested = false;
+		}
+	} else {
+		const size_t n = rest.empty() ? 0 : parameter_name_length(rest);
+		name = rest.substr(0, n);
+		size_t end = n;
+		if (n < rest.size() && rest[n] == '[' && is_assignable_name(name)) {
+			end = subscript_run(rest, n, ctx.double_quoted);
+			if (end == std::string_view::npos)
+				return false;
+		}
+		std::string_view subscripts = rest.substr(n, end - n);
+		after = rest.substr(end);
+		if (f.indirect) {
+			// `${(P)x[2]}` names whatever `${x[2]}` holds; the operators after
+			// it apply to the target.
+			std::string_view target;
+			bool named = false;
+			if (!subscripts.empty()) {
+				word_list held{_pool, 2};
+				bool held_array = false;
+				bool held_found = false;
+				bool held_fields = false;
+				if (!fetch_parameter(name, subscripts, ctx.double_quoted, held, held_array,
+				                     held_found, held_fields, status))
+					return true;
+				if (held_found && !held_array && held.size() == 1) {
+					const std::string_view v = held[0];
+					const size_t k = v.empty() ? 0 : parameter_name_length(v);
+					if (k != 0 && (k == v.size() || (is_assignable_name(v.substr(0, k)) &&
+					                                 subscript_run(v, k, false) == v.size() &&
+					                                 v.find_first_of("$`") == std::string_view::npos))) {
+						target = v;
+						named = true;
+					}
+				}
+			} else {
+				named = indirect_target(name, target);
+			}
+			if (!named) {
+				name = {};
+				subscripts = {};
+			} else {
+				const size_t k = parameter_name_length(target);
+				name = target.substr(0, k);
+				subscripts = target.substr(k);
+			}
+		}
+		if (!fetch_parameter(name, subscripts, ctx.double_quoted, words, is_array, found,
+		                     as_fields, status))
+			return true;
+	}
+	const bool at_flag = f.at || (as_fields && ctx.double_quoted);
+
+	// Nested subscripts: `${${(@)a}[2]}`, on the words as they are.
+	if (nested && !after.empty() && after[0] == '[') {
+		const size_t end = subscript_run(after, 0, ctx.double_quoted);
 		if (end == std::string_view::npos)
 			return false;
+		// Packed as an Array's elements are, so select_subscripts reads them.
+		size_t total = 0;
+		for (const std::string_view w : words)
+			total += w.size();
+		char* const bytes = _blocks.take(total == 0 ? 1 : total, 1);
+		auto* const ends = reinterpret_cast<uint32_t*>(
+			_blocks.take((words.size() == 0 ? 1 : words.size()) * sizeof(uint32_t), alignof(uint32_t)));
+		size_t w_at = 0;
+		for (size_t i = 0; i < words.size(); ++i) {
+			std::memcpy(bytes + w_at, words[i].data(), words[i].size());
+			w_at += words[i].size();
+			ends[i] = static_cast<uint32_t>(w_at);
+		}
+		parameter_value given;
+		given.is_array = is_array;
+		if (is_array)
+			given.elements = array_view{bytes, ends, static_cast<uint32_t>(words.size())};
+		else
+			given.scalar = words.size() == 0 ? std::string_view{} : words[0];
 		selection sel;
 		const expansion_status selected =
-			select_subscripts(name, rest.substr(n, end - n), ctx.double_quoted, sel);
+			select_subscripts("", after.substr(0, end), ctx.double_quoted, sel, &given);
 		if (selected != expansion_status::ok) {
 			status = selected;
 			return true;
 		}
-		if (sel.found && !sel.is_array) {
-			// The selection is the name, so it is held as a variable's value is.
-			const size_t k = sel.scalar.empty() ? 0 : parameter_name_length(sel.scalar);
-			if (k != 0 && (k == sel.scalar.size() ||
-			               (is_assignable_name(sel.scalar.substr(0, k)) &&
-			                subscript_run(sel.scalar, k, false) == sel.scalar.size() &&
-			                sel.scalar.find_first_of("$`") == std::string_view::npos))) {
-				char* const copy = _blocks.take(sel.scalar.size(), 1);
-				std::memcpy(copy, sel.scalar.data(), sel.scalar.size());
-				target = {copy, sel.scalar.size()};
-				named = true;
+		after.remove_prefix(end);
+		words.truncate(0);
+		is_array = sel.is_array;
+		found = sel.found;
+		if (sel.found) {
+			if (sel.is_array) {
+				for (uint32_t i = sel.first; i < sel.last; ++i)
+					words.push(sel.elements[i]);
+			} else {
+				words.push(sel.scalar);
 			}
 		}
-	} else {
-		named = indirect_target(name, target);
 	}
-	if (!named) {
-		// Nothing to name: zsh substitutes nothing, and `${(P)+x}` and
-		// `${(P)#x}` count nothing.
-		if (prefix.find_first_of("#+") != std::string_view::npos)
-			append("0");
+
+	if (f.type) {
+		char buffer[128];
+		const size_t n = name.empty() || !found ? 0 : _params.describe_parameter(name, buffer, sizeof buffer);
+		words.truncate(0);
+		words.push(pin(std::string_view{buffer, n}));
+		is_array = false;
+		found = true;
+	}
+	if (f.array != 0 && after.empty())
+		is_array = true;
+
+	if (set_test) {
+		words.truncate(0);
+		words.push(found ? std::string_view{"1"} : std::string_view{"0"});
+		is_array = false;
+		after = {};
+	}
+	if (!found && after.empty() && report_unset(name.empty() ? std::string_view{"?"} : name)) {
+		status = expansion_status::parameter_unset;
 		return true;
 	}
-	status = expand_rebuilt(prefix, target, rest.substr(end), ctx, out);
+	if (!found && words.size() == 0)
+		words.push(std::string_view{});
+
+	const std::string_view ifs = _params.ifs();
+	const std::string_view ifs_first = ifs.substr(0, ifs.empty() ? 0 : 1);
+
+	// 5: double-quoted joining - by `(j)`'s string when there is one.
+	bool joined = false;
+	if (ctx.double_quoted && !at_flag && !length && is_array) {
+		const std::string_view w = join_words(words, f.has_join ? f.join : ifs_first);
+		words.truncate(0);
+		words.push(w);
+		is_array = false;
+		joined = true;
+	}
+
+	// 7: the operator, on each word.
+	if (!after.empty()) {
+		parsed_parameter p;
+		bool always_assign = false;
+		if (after.starts_with("::=")) {
+			p.op = param_op::assign_default;
+			p.argument = after.substr(3);
+			always_assign = true;
+		} else {
+			char* const block = _blocks.take(after.size() + 1, 1);
+			block[0] = 'x';
+			std::memcpy(block + 1, after.data(), after.size());
+			p = parse_parameter(std::string_view{block, after.size() + 1});
+			if (!p.subscripts.empty())
+				p.op = param_op::invalid;
+		}
+		if (p.op == param_op::invalid || p.op == param_op::length || p.op == param_op::none) {
+			// Not one this evaluation builds - a modifier: the plain path's, on a
+			// name, else a bad substitution.
+			if (nested || name.empty() || f.indirect)
+				return false;
+			char* const block = _blocks.take(rest.size() + 3, 1);
+			block[0] = '$';
+			block[1] = '{';
+			std::memcpy(block + 2, rest.data(), rest.size());
+			block[rest.size() + 2] = '}';
+			words.truncate(0);
+			const expansion_status s =
+				expand_to_list(std::string_view{block, rest.size() + 3}, ctx, words, is_array);
+			if (s != expansion_status::ok) {
+				status = s;
+				return true;
+			}
+		} else {
+			bool absent = !found;
+			if (!absent && p.colon) {
+				absent = true;
+				for (const std::string_view w : words)
+					absent = absent && w.empty();
+				absent = absent && words.size() <= 1;
+			}
+			// `split_words`: the word split as it is expanded, as shwordsplit
+			// splits one - what `(A)` with `=` assigns, quoted parts whole.
+			const auto argument_words = [&](std::string_view text, word_list& into, bool& array,
+			                                bool split_words = false) {
+				expand_context arg = brace_ctx(ctx);
+				const zsh_opt::option_flags outer = _options;
+				if (split_words) {
+					arg.double_quoted = false;
+					arg.substituted = true;
+					_options.bits |= zsh_opt::flag(zsh_opt::opt::shwordsplit);
+				}
+				const expansion_status s = expand_to_list(text, arg, into, array);
+				_options = outer;
+				if (s != expansion_status::ok)
+					status = s;
+				return s == expansion_status::ok;
+			};
+			switch (p.op) {
+				// Under `=` zsh splits the word as shwordsplit would, quoted parts
+				// whole, inside double quotes too, and the words stay apart.
+				case param_op::use_default:
+					if (absent) {
+						words.truncate(0);
+						if (!argument_words(p.argument, words, is_array, split_switch == 1))
+							return true;
+						if (split_switch == 1) {
+							split_switch = 0;
+							operand_split = is_array = true;
+						}
+					}
+					break;
+				case param_op::use_alternate:
+					words.truncate(0);
+					is_array = false;
+					if (!absent) {
+						if (!argument_words(p.argument, words, is_array, split_switch == 1))
+							return true;
+						if (split_switch == 1) {
+							split_switch = 0;
+							operand_split = is_array = true;
+						}
+					} else {
+						words.push(std::string_view{});
+					}
+					break;
+				case param_op::assign_default:
+					if (absent || always_assign) {
+						if (!is_assignable_name(name) || nested) {
+							report("%.*s: bad variable name", static_cast<int>(name.size()),
+							       name.data());
+							status = expansion_status::expansion_error;
+							_fatal_error = true;
+							return true;
+						}
+						words.truncate(0);
+						if (!argument_words(p.argument, words, is_array, f.array != 0 && split_switch == 1))
+							return true;
+						if (f.array != 0) {
+							if (split_switch == 1)
+								split_switch = 0;  // split already, as it was assigned
+							if (_assign == nullptr ||
+							    !_assign->assign_array(name, std::span<const std::string_view>{
+							                                     words.data(), words.size()}))
+								_fatal_error = _assign != nullptr;
+							is_array = true;
+						} else {
+							const std::string_view v = join_words(words, " ");
+							words.truncate(0);
+							words.push(v);
+							is_array = false;
+							if (_assign != nullptr && !_assign->assign_parameter(name, v))
+								_fatal_error = true;
+						}
+					}
+					break;
+				case param_op::error_if_unset:
+					if (absent) {
+						const std::string_view message =
+							p.argument.empty()
+								? (p.colon ? std::string_view{"parameter not set or null"}
+								           : std::string_view{"parameter not set"})
+								: expand_to_value(p.argument, brace_ctx(ctx));
+						report("%.*s: %.*s", static_cast<int>(name.size()), name.data(),
+						       static_cast<int>(message.size()), message.data());
+						status = expansion_status::parameter_unset;
+						_fatal_error = true;
+						return true;
+					}
+					break;
+				case param_op::trim_prefix_short:
+				case param_op::trim_prefix_long:
+				case param_op::trim_suffix_short:
+				case param_op::trim_suffix_long:
+				case param_op::filter: {
+					const std::string_view pat = filter_pattern(p.argument);
+					const bool prefix = p.op == param_op::trim_prefix_short ||
+					                    p.op == param_op::trim_prefix_long;
+					const bool longest = p.op == param_op::trim_prefix_long ||
+					                     p.op == param_op::trim_suffix_long;
+					size_t kept = 0;
+					for (size_t i = 0; i < words.size(); ++i) {
+						const std::string_view w = words[i];
+						if (p.op == param_op::filter) {
+							// `(M)` keeps what matches instead.
+							if (pattern_match(pat, w) == f.match)
+								words[kept++] = w;
+							continue;
+						}
+						words[kept++] = match_operator(w, pat, prefix, longest, f);
+					}
+					words.truncate(kept);
+					if (p.op == param_op::filter && !is_array && kept == 0)
+						words.push(std::string_view{});
+					break;
+				}
+				case param_op::replace: {
+					const std::string_view pat =
+						is_plain_text(p.argument) ? p.argument : filter_pattern(p.argument);
+					expand_context word = brace_ctx(ctx);
+					word.pattern = false;
+					const std::string_view with = is_plain_text(p.replacement)
+					                                  ? p.replacement
+					                                  : expand_to_value(p.replacement, word);
+					for (size_t i = 0; i < words.size(); ++i)
+						words[i] = replace_flagged(words[i], pat, p.kind, with, f);
+					break;
+				}
+				case param_op::substring: {
+					substring_bounds bounds;
+					const expansion_status evaluated =
+						evaluate_substring(p.argument, p.length, p.has_length, bounds);
+					if (evaluated != expansion_status::ok) {
+						status = evaluated;
+						return true;
+					}
+					if (is_array) {
+						uint32_t first = 0;
+						uint32_t last = 0;
+						if (!slice_elements(static_cast<uint32_t>(words.size()), bounds, first, last)) {
+							status = expansion_status::expansion_error;
+							return true;
+						}
+						size_t kept = 0;
+						for (uint32_t i = first; i < last; ++i)
+							words[kept++] = words[i];
+						words.truncate(kept);
+					} else {
+						std::string_view sliced;
+						if (!slice_characters(words.size() == 0 ? std::string_view{} : words[0], bounds,
+						                      sliced)) {
+							status = expansion_status::expansion_error;
+							return true;
+						}
+						words.truncate(0);
+						words.push(sliced);
+					}
+					break;
+				}
+				case param_op::none:
+				case param_op::length:
+				case param_op::invalid:
+					break;
+			}
+		}
+	}
+
+	// 9: the length - of the words, or with `(c)` of their characters as if
+	// joined by blanks, or with `(w)`/`(W)` of the words a split makes.
+	if (length) {
+		size_t n = 0;
+		if (f.count_words || f.count_empty_words) {
+			for (const std::string_view w : words) {
+				if (f.has_split) {
+					size_t from = 0;
+					for (;;) {
+						const size_t hit = f.split.empty() ? (from < w.size() ? from + 1 : w.npos)
+						                                   : w.find(f.split, from);
+						const size_t piece_end = hit == w.npos ? w.size() : hit;
+						if (f.count_empty_words || piece_end > from)
+							++n;
+						if (hit == w.npos)
+							break;
+						from = hit + (f.split.empty() ? 0 : f.split.size());
+					}
+				} else {
+					split_on_ifs(w, ifs, [&](std::string_view piece) {
+						if (f.count_empty_words || !piece.empty())
+							++n;
+					});
+				}
+			}
+		} else if (is_array && !f.count_chars) {
+			n = words.size();
+		} else {
+			for (size_t i = 0; i < words.size(); ++i)
+				n += grapheme::characters(words[i]) + (i > 0 ? 1 : 0);
+		}
+		char digits[24];
+		const int k = std::snprintf(digits, sizeof(digits), "%zu", n);
+		words.truncate(0);
+		words.push(pin(std::string_view{digits, k > 0 ? static_cast<size_t>(k) : 0}));
+		is_array = false;
+	}
+
+	// 10: forced joining - `(j)`, or a split to come without `(@)`.
+	const bool splitting = f.has_split || split_switch == 1;
+	if (!joined && is_array && (f.has_join || (splitting && !f.at))) {
+		const std::string_view w = join_words(words, f.has_join ? f.join : ifs_first);
+		words.truncate(0);
+		words.push(w);
+		is_array = false;
+	}
+
+	// 11: splitting - on `(s)`'s string, on IFS for `=`, or under shwordsplit
+	// unquoted.
+	bool split_done = operand_split;
+	const bool shell_split = !f.has_split && split_switch != 0 && !ctx.double_quoted &&
+	                         (split_switch == 1 || _options.on(zsh_opt::opt::shwordsplit));
+	if (f.has_split || shell_split) {
+		word_list split{_pool, 16};
+		for (const std::string_view w : words) {
+			if (!f.has_split) {
+				split_on_ifs(w, ifs, [&](std::string_view piece) { split.push(piece); }, true);
+				continue;
+			}
+			if (f.split.empty()) {
+				for (size_t i = 0; i < w.size();) {
+					const size_t n = grapheme::character_length(w, i);
+					split.push(w.substr(i, n));
+					i += n;
+				}
+				continue;
+			}
+			size_t from = 0;
+			for (;;) {
+				const size_t hit = w.find(f.split, from);
+				split.push(w.substr(from, hit == w.npos ? w.npos : hit - from));
+				if (hit == w.npos)
+					break;
+				from = hit + f.split.size();
+			}
+		}
+		words.truncate(0);
+		for (size_t i = 0; i < split.size(); ++i) {
+			// Inside double quotes without `(@)`, a split drops its empty words -
+			// all but the first and the last, which zsh keeps.
+			if (f.has_split && ctx.double_quoted && !f.at && split[i].empty() && i != 0 &&
+			    i + 1 != split.size())
+				continue;
+			words.push(split[i]);
+		}
+		is_array = true;
+		split_done = true;
+	}
+
+	// 8: `(#)`, each word evaluated and taken as a character code - after the
+	// split, as zsh does it: `${(#)=:-97 98}` is `a b`.
+	if (f.char_eval) {
+		for (size_t i = 0; i < words.size(); ++i) {
+			int64_t code = 0;
+			if (evaluate_arithmetic(words[i], code) != expansion_status::ok) {
+				status = expansion_status::expansion_error;
+				return true;
+			}
+			char utf8[4];
+			size_t n = 0;
+			const auto v = static_cast<uint32_t>(code);
+			if (v < 0x80) {
+				utf8[n++] = static_cast<char>(v);
+			} else if (v < 0x800) {
+				utf8[n++] = static_cast<char>(0xc0 | (v >> 6));
+				utf8[n++] = static_cast<char>(0x80 | (v & 0x3f));
+			} else if (v < 0x10000) {
+				utf8[n++] = static_cast<char>(0xe0 | (v >> 12));
+				utf8[n++] = static_cast<char>(0x80 | ((v >> 6) & 0x3f));
+				utf8[n++] = static_cast<char>(0x80 | (v & 0x3f));
+			} else {
+				utf8[n++] = static_cast<char>(0xf0 | ((v >> 18) & 0x07));
+				utf8[n++] = static_cast<char>(0x80 | ((v >> 12) & 0x3f));
+				utf8[n++] = static_cast<char>(0x80 | ((v >> 6) & 0x3f));
+				utf8[n++] = static_cast<char>(0x80 | (v & 0x3f));
+			}
+			words[i] = pin(std::string_view{utf8, n});
+		}
+	}
+
+	// The transformations that rewrite each word.
+	const auto rewrite = [&](auto&& each) {
+		for (size_t i = 0; i < words.size(); ++i) {
+			tl::arena_array<char> built{_pool, 64};
+			each(words[i], built);
+			words[i] = pin(std::string_view{built.data(), built.size()});
+		}
+	};
+	// 12: case.
+	if (f.case_mode != 0) {
+		rewrite([&](std::string_view w, tl::arena_array<char>& b) {
+			bool in_word = false;
+			for (const char c : w) {
+				char o = c;
+				if (f.case_mode == 'L')
+					o = ascii_lower(c);
+				else if (f.case_mode == 'U')
+					o = ascii_upper(c);
+				else
+					o = in_word ? ascii_lower(c) : ascii_upper(c);
+				in_word = is_word_alnum(static_cast<unsigned char>(c));
+				b.push(o);
+			}
+		});
+	}
+	// 13: escapes, then prompt sequences (only `%%` is built).
+	if (f.escapes)
+		rewrite([&](std::string_view w, tl::arena_array<char>& b) { process_escapes(w, f.escape_options, b); });
+	if (f.percent != 0) {
+		rewrite([&](std::string_view w, tl::arena_array<char>& b) {
+			for (size_t i = 0; i < w.size(); ++i) {
+				if (w[i] == '%' && i + 1 < w.size() && w[i + 1] == '%')
+					++i;
+				b.push(w[i]);
+			}
+		});
+	}
+	// 14: quoting and unquoting.
+	if (f.unquote != 0) {
+		for (uint8_t level = 0; level < f.unquote; ++level) {
+			for (size_t i = 0; i < words.size(); ++i) {
+				tl::arena_array<char> built{_pool, 64};
+				char unmatched = 0;
+				if (!remove_quotes(words[i], built, unmatched)) {
+					if (f.report_errors) {
+						report("unmatched %c", unmatched);
+						status = expansion_status::expansion_error;
+						_fatal_error = true;
+						return true;
+					}
+					continue;
+				}
+				words[i] = pin(std::string_view{built.data(), built.size()});
+			}
+		}
+	}
+	if (f.pattern_quote) {
+		rewrite([&](std::string_view w, tl::arena_array<char>& b) {
+			for (const char c : w) {
+				if (std::string_view{"*?[]<>()|^#~\\"}.find(c) != std::string_view::npos)
+					b.push('\\');
+				b.push(c);
+			}
+		});
+	}
+	if (f.quote != 0) {
+		rewrite([&](std::string_view w, tl::arena_array<char>& b) {
+			if (f.quote_style != 0)
+				quote_minimal(w, f.quote_style == '+', b);
+			else if (f.quote == 1)
+				quote_backslashes(w, b);
+			else if (f.quote == 2)
+				quote_single(w, b);
+			else if (f.quote == 3)
+				quote_double(w, b);
+			else
+				quote_dollar(w, false, b);
+		});
+	}
+	// 15: a directory as `~`.
+	if (f.directories) {
+		const std::string_view home = _params.home_directory();
+		rewrite([&](std::string_view w, tl::arena_array<char>& b) {
+			if (!home.empty() && home != "/" && w.starts_with(home) &&
+			    (w.size() == home.size() || w[home.size()] == '/')) {
+				b.push('~');
+				w.remove_prefix(home.size());
+			}
+			std::memcpy(b.extend(w.size()), w.data(), w.size());
+		});
+	}
+	// 16: visible.
+	if (f.visible)
+		rewrite([&](std::string_view w, tl::arena_array<char>& b) { make_visible(w, b); });
+	// 17: lexical splitting.
+	if (f.lex) {
+		word_list lexed{_pool, 16};
+		for (const std::string_view w : words)
+			lex_words(w, f.lex_keep_comments, f.lex_strip_comments, f.lex_newline_blank,
+			          [&](std::string_view piece) { lexed.push(piece); });
+		words.truncate(0);
+		for (const std::string_view w : lexed)
+			words.push(w);
+		is_array = true;
+		split_done = true;
+	}
+	// 18: unique - the first of equal words kept.
+	if (f.unique && words.size() > 1) {
+		size_t kept = 0;
+		for (size_t i = 0; i < words.size(); ++i) {
+			bool seen = false;
+			for (size_t j = 0; j < kept && !seen; ++j)
+				seen = words[j] == words[i];
+			if (!seen)
+				words[kept++] = words[i];
+		}
+		words.truncate(kept);
+	}
+	// 19: ordering. Byte order - zsh's under LANG=C - and words that compare
+	// equal keep their order, as zsh's do: std::sort over (word, index)
+	// pairs, the index breaking ties, so the order is total and nothing
+	// allocates (std::stable_sort would, and the release link has no
+	// operator new for it).
+	if (f.sort && is_array && words.size() > 1) {
+		if (f.sort_index) {
+			if (f.sort_descending)
+				std::reverse(words.begin(), words.end());
+		} else {
+			struct ranked {
+				std::string_view word;
+				size_t index;
+			};
+			tl::arena_array<ranked> order{_pool, words.size()};
+			for (size_t i = 0; i < words.size(); ++i)
+				order.push(ranked{words[i], i});
+			const bool numeric = f.sort_numeric;
+			const bool fold = f.sort_fold;
+			const bool signed_numbers = f.sort_signed;
+			const bool descending = f.sort_descending;
+			std::sort(order.begin(), order.end(), [&](const ranked& a, const ranked& b) {
+				int c = numeric ? compare_numeric(a.word, b.word, fold, signed_numbers)
+				        : fold  ? compare_folded(a.word, b.word)
+				                : a.word.compare(b.word);
+				if (c == 0)
+					return a.index < b.index;
+				return descending ? c > 0 : c < 0;
+			});
+			for (size_t i = 0; i < words.size(); ++i)
+				words[i] = order[i].word;
+		}
+	}
+	// 21: re-evaluation - parameters, commands and arithmetic in each word,
+	// whose quotes stay; unquoted, what a command substitution gives splits.
+	if (f.eval) {
+		word_list evaluated{_pool, 8};
+		for (const std::string_view w : words) {
+			expand_context e = ctx;
+			e.mode = lex_mode::here_doc_body;
+			e.in_braces = false;
+			bool array = false;
+			const expansion_status s = expand_to_list(w, e, evaluated, array);
+			if (s != expansion_status::ok) {
+				status = s;
+				return true;
+			}
+		}
+		words.truncate(0);
+		for (const std::string_view w : evaluated)
+			words.push(w);
+		if (words.size() != 1)
+			is_array = true;
+	}
+	// 22: padding.
+	if (f.left.on || f.right.on) {
+		const auto fill_char = [](std::string_view fill, size_t k) {
+			return fill.empty() ? ' ' : fill[k % fill.size()];
+		};
+		rewrite([&](std::string_view w, tl::arena_array<char>& b) {
+			const size_t chars = grapheme::characters(w);
+			const auto offset = [&](size_t k) { return grapheme::advance_characters(w, 0, k); };
+			size_t left_width = f.left.on ? static_cast<size_t>(f.left.width < 0 ? 0 : f.left.width) : 0;
+			size_t right_width = f.right.on ? static_cast<size_t>(f.right.width < 0 ? 0 : f.right.width) : 0;
+			// Both: the left takes the first half of the word, the right the rest.
+			const size_t left_chars = f.left.on && f.right.on ? chars / 2 : (f.left.on ? chars : 0);
+			std::string_view left_part = w.substr(0, offset(left_chars));
+			std::string_view right_part = w.substr(left_part.size());
+			const size_t right_chars = chars - left_chars;
+			if (f.left.on) {
+				if (left_chars >= left_width) {
+					left_part = left_part.substr(grapheme::advance_characters(left_part, 0, left_chars - left_width));
+				} else {
+					const size_t pad = left_width - left_chars;
+					// `first` beside the word, then `fill` repeated outwards.
+					const std::string_view first = f.left.has_first ? f.left.first : std::string_view{};
+					const size_t first_n = first.size() < pad ? first.size() : pad;
+					const size_t fill_n = pad - first_n;
+					const std::string_view fill = f.left.fill;
+					for (size_t k = 0; k < fill_n; ++k) {
+						const size_t from_word = fill_n - 1 - k;
+						b.push(fill.empty() ? ' ' : fill[fill.size() - 1 - from_word % fill.size()]);
+					}
+					const std::string_view shown = first.substr(first.size() - first_n);
+					std::memcpy(b.extend(shown.size()), shown.data(), shown.size());
+				}
+				std::memcpy(b.extend(left_part.size()), left_part.data(), left_part.size());
+			} else {
+				std::memcpy(b.extend(left_part.size()), left_part.data(), left_part.size());
+			}
+			if (f.right.on) {
+				if (right_chars >= right_width) {
+					right_part = right_part.substr(0, grapheme::advance_characters(right_part, 0, right_width));
+					std::memcpy(b.extend(right_part.size()), right_part.data(), right_part.size());
+				} else {
+					std::memcpy(b.extend(right_part.size()), right_part.data(), right_part.size());
+					const size_t pad = right_width - right_chars;
+					const std::string_view first = f.right.has_first ? f.right.first : std::string_view{};
+					const size_t first_n = first.size() < pad ? first.size() : pad;
+					std::memcpy(b.extend(first_n), first.data(), first_n);
+					for (size_t k = 0; k < pad - first_n; ++k)
+						b.push(fill_char(f.right.fill, k));
+				}
+			} else {
+				std::memcpy(b.extend(right_part.size()), right_part.data(), right_part.size());
+			}
+		});
+	}
+
+	const bool glob = glob_switch == 1 || (glob_switch != 0 && _options.on(zsh_opt::opt::globsubst));
+	const bool separate = at_flag || split_done || (f.eval && words.size() != 1 && !ctx.double_quoted);
+	if (f.quote != 0 && !ctx.double_quoted) {
+		// A quoted empty word is `''`, which is content.
+	}
+	emit_flag_words(words, is_array, separate, glob, ctx, out, no_content);
+	if (_fatal_error && status == expansion_status::ok)
+		status = expansion_status::expansion_error;
 	return true;
 }
 
@@ -2778,6 +4920,13 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						}
 						return _params.positional_at(i, arg);
 					};
+					if (_keep_elements && ctx.fields && (p.name == "@" || !ctx.double_quoted)) [[unlikely]] {
+						// A nested level being collected: a word per argument.
+						emit_positional_elements(first, last, ctx, out);
+						if (first >= last)
+							segment_is_content = false;
+						break;
+					}
 					if (ctx.double_quoted && ctx.fields && p.name == "@" && first == last) {
 						// Nothing at all - not even the field the quotes would start.
 						// The enclosing seg_double_quoted reads this.

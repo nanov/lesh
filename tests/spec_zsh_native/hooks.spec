@@ -56,7 +56,7 @@ fpath=($(command zsh -fc 'print -r -- $fpath')); autoload -Uz add-zsh-hook
 foo() { echo foo; }; add-zsh-hook chpwd foo; cd /; add-zsh-hook -d chpwd foo
 echo ${+chpwd_functions}; cd /; echo end
 
---- a second add-zsh-hook with an option in one shell [xfail: zsh resets OPTIND on function entry without posixbuiltins and restores it on return; lesh does not, so the second call's getopts starts past its -d]
+--- a second add-zsh-hook with an option in one shell
 fpath=($(command zsh -fc 'print -r -- $fpath')); autoload -Uz add-zsh-hook
 add-zsh-hook chpwd a; add-zsh-hook chpwd b; add-zsh-hook -d chpwd a; add-zsh-hook -d chpwd b
 echo ${+chpwd_functions}
@@ -76,3 +76,11 @@ add-zsh-hook zshexit bye; bye() { echo bye; }; echo hi
 
 --- under emulate sh the Arrays are still the hooks, as in zsh
 emulate sh; chpwd_functions=(f); f() { echo f; }; cd /
+
+--- add-zsh-hook -L lists one hook's Array
+fpath=($(command zsh -fc 'print -r -- $fpath')); autoload -Uz add-zsh-hook
+foo() { :; }; bar() { :; }; add-zsh-hook chpwd foo; add-zsh-hook chpwd bar; add-zsh-hook precmd bar
+add-zsh-hook -L chpwd; echo "st=$?"; add-zsh-hook -L | sort
+
+--- typeset -m reads zsh's (a|b) groups
+ab=1 cd=2 ce=3; typeset -m '(ab|zz)'; typeset -m 'c(d|x)'; typeset -m 'c(e)'
