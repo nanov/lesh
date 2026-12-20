@@ -541,9 +541,9 @@ TEST_F(LeshniciUtilitiesTest, LsFillsColumnsDownwardsAndRowsAcross) {
 	// single most visible difference between them and the one a hand-rolled
 	// layout gets backwards.
 	//
-	// THE COUNTS ARE GNU coreutils 9.11's, MEASURED (#219). This case asserted two
-	// columns for both until the column solver was ported whole: eight columns
-	// hold `a  b  c` across, because the LAST column carries no gutter and the
+	// THE COUNTS ARE GNU coreutils', 9.11 and 9.12 alike (#219, #266). This case
+	// asserted two columns for both until the column solver was ported whole: eight
+	// columns hold `a  b  c` across, because the LAST column carries no gutter and the
 	// candidate ceiling rounds up for exactly that reason. `/bin/ls -x -w 8` over
 	// these four names answers `a  b  c` then `d`, and now so does this.
 	EXPECT_EQ(capture("COLUMNS=8; ls -C " + data), "a  c\nb  d\n");
@@ -556,6 +556,71 @@ TEST_F(LeshniciUtilitiesTest, LsMinusMWrapsTheCommaListAtTheLineWidth) {
 	// The wrap is decided BEFORE the comma is written, so a line never ends in a
 	// bare comma-space; coreutils' `print_with_separator` is where that lives.
 	EXPECT_EQ(capture("COLUMNS=8; ls -m " + data), "a, b, c,\nd\n");
+	// ONLY A NAME THAT IS NOT THE LAST PAYS FOR ITS COMMA, and the line may be
+	// filled exactly: coreutils 9.12 (#266). 9.11 wrapped the `d` at ten.
+	EXPECT_EQ(capture("ls -m -w 10 " + data), "a, b, c, d\n");
+	EXPECT_EQ(capture("ls -m -w 9 " + data), "a, b, c,\nd\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsMinusMQuotesACommaInTheStylesThatCan) {
+	write_file("a,b", "");
+	write_file("c", "");
+	// 9.12 (#266): under `-m` a comma in a name is a reason to quote it, in the
+	// styles that have a way to - so `a,b` cannot read as two names. Literal has
+	// none and leaves it be; gls 9.12's bytes.
+	EXPECT_EQ(capture("ls -m --quoting-style=shell " + data), "'a,b', c\n");
+	EXPECT_EQ(capture("ls -m -b " + data), "a\\,b, c\n");
+	EXPECT_EQ(capture("ls -m -N " + data), "a,b, c\n");
+	EXPECT_EQ(capture("ls -1 --quoting-style=shell " + data), "a,b\nc\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsWritesANewlineInANameAsAQuestionMarkWhereItWouldSeparate) {
+	write_file("n\nl", "");
+	write_file("z", "");
+	// coreutils 9.12's `qmark_newline` (#266): into a PIPE too, where `-q` is
+	// off, a newline that would read as the line separator is a `?` - in the
+	// partial styles, which are the ones that would otherwise write it raw.
+	EXPECT_EQ(capture("ls " + data), "n?l\nz\n");
+	EXPECT_EQ(capture("ls -C -w 20 " + data), "n?l  z\n");
+	EXPECT_EQ(capture("ls --quoting-style=shell " + data), "'n?l'\nz\n");
+	EXPECT_EQ(capture("ls -m " + data), "n?l, z\n");
+	// Not where nothing separates by newline, and not when asked for raw bytes.
+	EXPECT_EQ(capture("ls -m -w 0 " + data), "n\nl, z\n");
+	EXPECT_EQ(capture("ls -C -w 0 " + data), "n\nl  z\n");
+	EXPECT_EQ(capture("ls --show-control-chars " + data), "n\nl\nz\n");
+	EXPECT_EQ(capture("ls --zero " + data), std::string("n\nl\0z\0", 6));
+	// The escaping styles never wrote it raw in the first place.
+	EXPECT_EQ(capture("ls -b " + data), "n\\nl\nz\n");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsFitsColumnsWithCoreutils912sArithmetic) {
+	// #266's own fixture: thirty-four names at thirty columns are FOUR columns in
+	// 9.12, three in 9.11. The final column counts one cell and the line may be
+	// filled exactly. gls 9.12's bytes.
+	for (const std::string_view name : {"a", "bb", "big", "ccc"})
+		write_file(name, "");
+	for (int i = 1; i <= 30; ++i)
+		write_file("file" + std::to_string(i), "");
+	const std::string listing = capture("ls -C -w 30 " + data);
+	EXPECT_EQ(listing.substr(0, listing.find('\n')), "a\tfile14\tfile22\tfile30");
+}
+
+TEST_F(LeshniciUtilitiesTest, LsDecodesTheWidthAsCoreutilsDoes) {
+	for (const std::string_view name : {"a", "b", "c", "d"})
+		write_file(name, "");
+	// xstrtoumax with base 0 (#266): C's bases and leading blanks are widths,
+	// and a width too large to hold - overflow included - is NO LIMIT, the one
+	// line `-w 0` writes, rather than a refusal.
+	EXPECT_EQ(capture("ls -C -w 0x8 " + data), "a  c\nb  d\n");
+	EXPECT_EQ(capture("ls -C -w 010 " + data), "a  c\nb  d\n");
+	EXPECT_EQ(capture("ls -C -w ' 8' " + data), "a  c\nb  d\n");
+	EXPECT_EQ(capture("ls -C -w 99999999999999999999 " + data), "a  b  c  d\n");
+	EXPECT_EQ(capture("ls -C -w 9223372036854775808 " + data), "a  b  c  d\n");
+	EXPECT_EQ(capture("COLUMNS=0x8; ls -C " + data), "a  c\nb  d\n");
+	EXPECT_EQ(run("ls -w 08 " + data + " 2>/dev/null"), 2) << "8 is not an octal digit";
+	EXPECT_EQ(run("ls -w '8 ' " + data + " 2>/dev/null"), 2) << "trailing blanks are not";
+	EXPECT_EQ(run("ls -w 12k " + data + " 2>/dev/null"), 2);
+	EXPECT_EQ(run("ls -w -0 " + data + " 2>/dev/null"), 2);
 }
 
 TEST_F(LeshniciUtilitiesTest, LsMeasuresItsColumnsAgainstColumnsAndFallsBackToEighty) {
@@ -569,8 +634,8 @@ TEST_F(LeshniciUtilitiesTest, LsMeasuresItsColumnsAgainstColumnsAndFallsBackToEi
 	// FOUR COLUMNS STILL HOLD TWO NAMES, which is not the arithmetic it looks
 	// like: the final column is not padded, so `a  c` is exactly four cells wide.
 	// #180 divided the width by the three-cell minimum and truncated, and answered
-	// one column here where GNU coreutils 9.11 answers two - measured on this
-	// machine with `ls -C -w 4`, and now reproduced (#219).
+	// one column here where GNU coreutils 9.11 and 9.12 answer two - measured on
+	// this machine with `ls -C -w 4`, and now reproduced (#219).
 	EXPECT_EQ(capture("COLUMNS=4; ls -C " + data), "a  c\nb  d\n");
 	// Junk is ignored rather than diagnosed: 80 is a better answer than a
 	// complaint on every `ls` of a session whose COLUMNS is wrong.
@@ -1024,7 +1089,8 @@ TEST_F(LeshniciUtilitiesTest, LsMinusWBeatsColumnsAndZeroMeansNoLimitAtAll) {
 	EXPECT_EQ(capture("COLUMNS=4; ls -x -w 0 " + data), "a  b  c  d\n");
 	// `-m` has the same sentinel and simply never wraps.
 	EXPECT_EQ(capture("COLUMNS=4; ls -m -w 0 " + data), "a, b, c, d\n");
-	EXPECT_EQ(capture("COLUMNS=4; ls -m " + data), "a,\nb,\nc,\nd\n");
+	// The LAST name pays no comma, so at four cells `c, d` is one line (9.12).
+	EXPECT_EQ(capture("COLUMNS=4; ls -m " + data), "a,\nb,\nc, d\n");
 
 	EXPECT_EQ(run("ls -w abc " + data + " 2>/dev/null"), 2);
 	EXPECT_EQ(run("ls -w -1 " + data + " 2>/dev/null"), 2) << "a width is not a signed number";
@@ -1035,34 +1101,34 @@ TEST_F(LeshniciUtilitiesTest, LsPadsWithTabsWhereATabIsShorterThanTheSpaces) {
 		write_file(name, "");
 	// THE DEFAULT TAB STOP IS 8 and these columns land between the stops, so the
 	// listing is all spaces - which is what makes the `-T 4` line below evidence
-	// of anything at all. Both strings are GNU coreutils 9.11's own bytes,
-	// measured on this fixture.
-	EXPECT_EQ(capture("ls -C -w 40 " + data),
+	// of anything at all. Every string here is GNU coreutils 9.12's own bytes,
+	// measured on this fixture (#266: at 40, 9.12 fits all eight on one line).
+	EXPECT_EQ(capture("ls -C -w 38 " + data),
 	          "aaa   cc       ee    g\n"
 	          "bbbb  ddddddd  ffff  hh\n");
 	// AT FOUR, TWO OF THE GAPS CROSS A STOP and become a tab. coreutils' `indent`
 	// emits a tab exactly where one lands no further than the target and a space
 	// otherwise, so a gap becomes a tab THEN spaces - never spaces then a tab.
-	EXPECT_EQ(capture("ls -C -w 40 -T 4 " + data),
+	EXPECT_EQ(capture("ls -C -w 38 -T 4 " + data),
 	          "aaa   cc\t   ee\t g\n"
 	          "bbbb  ddddddd  ffff  hh\n");
 	// AT TWO nearly every gap crosses one, which is the same algorithm read from
 	// the other end.
-	EXPECT_EQ(capture("ls -C -w 40 -T 2 " + data),
+	EXPECT_EQ(capture("ls -C -w 38 -T 2 " + data),
 	          "aaa\t\tcc\t\t\t ee\t\t g\n"
 	          "bbbb\tddddddd  ffff  hh\n");
 	// `-T 0` IS ALL SPACES, which is a real answer and not a refusal: a person
 	// whose terminal has no tab stops asks for it. At this width the eight-column
 	// default writes none either, so the two agree - which is the point.
-	const std::string spaced = capture("ls -C -w 40 " + data);
-	const std::string tabbed = capture("ls -C -w 40 -T 4 " + data);
-	EXPECT_EQ(capture("ls -C -w 40 -T 0 " + data), spaced);
+	const std::string spaced = capture("ls -C -w 38 " + data);
+	const std::string tabbed = capture("ls -C -w 38 -T 4 " + data);
+	EXPECT_EQ(capture("ls -C -w 38 -T 0 " + data), spaced);
 	// `$TABSIZE` is the shell's own variable, read where `$COLUMNS` is, and the
 	// flag beats it. The two references above are taken FIRST because an
 	// assignment in front of a command is the shell's own and outlives it.
-	EXPECT_EQ(capture("TABSIZE=4; ls -C -w 40 " + data), tabbed);
-	EXPECT_EQ(capture("ls -C -w 40 -T 8 " + data), spaced) << "the flag beats the variable";
-	EXPECT_EQ(capture("TABSIZE=nonsense; ls -C -w 40 " + data), spaced) << "junk falls back to 8";
+	EXPECT_EQ(capture("TABSIZE=4; ls -C -w 38 " + data), tabbed);
+	EXPECT_EQ(capture("ls -C -w 38 -T 8 " + data), spaced) << "the flag beats the variable";
+	EXPECT_EQ(capture("TABSIZE=nonsense; ls -C -w 38 " + data), spaced) << "junk falls back to 8";
 	EXPECT_EQ(run("ls -T abc " + data + " 2>/dev/null"), 2);
 }
 
@@ -3118,6 +3184,17 @@ TEST_F(LeshniciUtilitiesTest, LsPlusFormatTakesNstrftimesFlagsOnN) {
 	EXPECT_EQ(cell("%_12N"), "5           ");
 	EXPECT_EQ(cell("%^N"), "500000000");
 	EXPECT_EQ(cell("%#N"), "500000000");
+	// A CONVERSION WITH NO LETTER IS TEXT (#266), nstrftime's `bad_format`: the
+	// flags, width and modifiers before another `%` or the end are written as
+	// typed. macOS strftime swallowed `%_` and the digits after it.
+	EXPECT_EQ(cell("%_%N"), "%_500000000");
+	EXPECT_EQ(cell("%_5%N"), "%_5500000000");
+	EXPECT_EQ(cell("%E%N"), "%E500000000");
+	EXPECT_EQ(cell("%::%N"), "%::500000000");
+	EXPECT_EQ(cell("x%_"), "x%_");
+	EXPECT_EQ(cell("%%_"), "%_");
+	EXPECT_EQ(cell("%%"), "%");
+	EXPECT_EQ(cell("%:q"), "%:q");
 }
 
 TEST_F(LeshniciUtilitiesTest, LsTimeStyleTheVariableSpeaksOnlyWhenNoFlagDid) {

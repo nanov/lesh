@@ -106,7 +106,8 @@ enum class numeric_site : uint8_t {
 	csi_parameter,                // `ESC [ 1 ; 5 C`                  decode.cpp
 	editor_repeat_count,          // `3dd` at the prompt                  vi.cpp
 	option_argument,              // `-n 5` for any utility              args.cpp
-	terminal_columns,             // `$COLUMNS` read by `ls -C`            ls.cpp
+	terminal_columns,             // `$TABSIZE` read by `ls`               ls.cpp
+	line_length,                  // `ls -w 0x50`, `$COLUMNS`             ls.cpp
 	follow_pid,                   // `tail -f --pid=123`                 tail.cpp
 	follow_unchanged_stats,       // `tail --max-unchanged-stats=5`      tail.cpp
 	substring_operand,            // `${x:3:5}`                     expander.cpp
@@ -208,6 +209,11 @@ inline constexpr numeric_policy kNumericPolicies[] = {
 	// the ordinary way this arrives wrong, so refusing rather than clamping is
 	// what the caller wants, and `not_a_number` is what tells it so.
 	{numeric_site::terminal_columns,           0,              kNumericIntMax, false, numeric_blanks::none},
+	// coreutils' `decode_line_length` (#266): xstrtoumax with base 0 - leading
+	// whitespace, a sign the caller refuses if it is `-`, C's bases. A value past
+	// PTRDIFF_MAX, overflow included, is NO LIMIT rather than an error, which is
+	// the caller's: it reads `overflowed` and the magnitude itself.
+	{numeric_site::line_length,                0,              INT64_MAX,      true,  numeric_blanks::c_space,    true},
 	// `tail --pid` and `--max-unchanged-stats` (#179): tail.c's `xdectoumax` with
 	// no suffixes - plain decimal, no sign, no blanks. A pid is an `int`; the
 	// stat count is a counter that only has to fit, so the representation is the

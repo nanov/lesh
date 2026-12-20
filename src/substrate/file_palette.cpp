@@ -12,8 +12,8 @@
 // members, and the environment arrives as arguments instead of `state.lookup`
 // (see the header on why that constraint is load-bearing). Every behavioural
 // claim in the comments was MEASURED on those tickets against GNU coreutils
-// 9.11 and apple file_cmds' /bin/ls, byte for byte; nothing here re-measures,
-// because nothing here re-decides.
+// 9.11 (re-measured against 9.12 for #266) and apple file_cmds' /bin/ls, byte
+// for byte; nothing here re-measures, because nothing here re-decides.
 
 namespace lesh::file_palette {
 
@@ -379,7 +379,8 @@ void parse_lscolors(palette& p, std::string_view text) {
 	}
 }
 
-// dircolors' TERM database (dircolors.hin, coreutils 9.11), the patterns
+// dircolors' TERM database (dircolors.hin, coreutils 9.11; gls 9.12 agrees on
+// every pattern and on a dozen terminals outside it, #266), the patterns
 // `known_term_type` fnmatches TERM against. This is the GATE on the DEFAULT
 // palette only: with LS_COLORS unset, colour survives only where COLORTERM is
 // set non-empty or TERM names a terminal this list believes in - so

@@ -10,8 +10,9 @@
 
 // `ls`'s quoting styles (#222, #181's ticket 4/7): gnulib quotearg's
 // `quotearg_buffer_restyled`, ported whole for the styles `ls` actually emits
-// and MEASURED against the GNU coreutils 9.11 on this machine's PATH, byte for
-// byte over an `od -c` differential (names with spaces, quotes, newlines, tabs,
+// and MEASURED against the GNU coreutils 9.11 on this machine's PATH (and again
+// against 9.12 for #266, whose `-m` comma and newline rules live in ls.cpp),
+// byte for byte over an `od -c` differential (names with spaces, quotes, newlines, tabs,
 // every shell special, and bytes >= 0x80 under both `LC_ALL=C` and
 // `LC_ALL=en_US.UTF-8`).
 //
