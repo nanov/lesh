@@ -209,10 +209,8 @@ print -n1 a; echo "st=$?"
 === expect [stderr]
 st=2
 
---- -P is refused [divergence: not implemented (#294's scope); zsh expands prompt sequences]
+--- -P expands prompt sequences (#370)
 print -P '%%'; echo "st=$?"
-=== expect [stderr]
-st=2
 
 --- -R is refused [divergence: not implemented (#294's scope); zsh prints as BSD echo does]
 print -R 'a\tb'; echo "st=$?"
@@ -287,8 +285,8 @@ print -p a; echo "st=$?"
 === expect [stderr]
 st=2
 
---- a refused option prints nothing at all [divergence: not implemented (#294's scope); zsh honours -P]
-print -lP a b; echo "st=$?"
+--- a refused option prints nothing at all [divergence: not implemented (#294's scope); zsh honours -R]
+print -lR a b; echo "st=$?"
 === expect [stderr]
 st=2
 

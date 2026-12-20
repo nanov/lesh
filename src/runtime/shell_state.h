@@ -274,6 +274,9 @@ public:
 	// The element count, or zero for a name that is not an Array.
 	[[nodiscard]] size_t array_length(std::string_view name) const;
 	[[nodiscard]] bool lookup_value(std::string_view name, parameter_value& out) const override;
+	// `(%)` and `(%%)` (#370), through runtime/prompt_escapes.h.
+	[[nodiscard]] bool expand_prompt(std::string_view text, bool full,
+	                                 lesh::tl::string& out) const override;
 
 	// A NAME'S WHOLE VALUE, put aside and put back - what an assignment that
 	// prefixes a command needs (`f=x cmd` must not destroy an Array `f`).
@@ -1639,10 +1642,31 @@ public:
 	public:
 		// True when the shell is leaving from inside a hook: `exit`, or errexit.
 		virtual bool run_hook(hook_function which, std::span<const std::string_view> args) = 0;
+		// PROMPT_SUBST (#370): `text` with its parameters, command
+		// substitutions and arithmetic expanded as a here-document body is,
+		// into `out`. False when the expansion failed. `$?` is the same after.
+		virtual bool substitute_prompt(std::string_view text, lesh::tl::string& out) {
+			(void)text;
+			(void)out;
+			return false;
+		}
+		// zsh's %j (#370): background jobs that have not exited.
+		[[nodiscard]] virtual std::size_t live_jobs() const { return 0; }
 
 	protected:
 		~hook_runner() = default;
 	};
+	// The two prompt questions, through the runner when there is one.
+	bool substitute_prompt(std::string_view text, lesh::tl::string& out) const {
+		return _hook_runner != nullptr && _hook_runner->substitute_prompt(text, out);
+	}
+	[[nodiscard]] std::size_t live_jobs() const {
+		return _hook_runner != nullptr ? _hook_runner->live_jobs() : 0;
+	}
+	// %h's number (#370): the event the next line will be, as the session
+	// counts them. Zero in a script, as zsh's is.
+	[[nodiscard]] std::uint64_t history_event() const noexcept { return _history_event; }
+	void set_history_event(std::uint64_t event) noexcept { _history_event = event; }
 	[[nodiscard]] hook_runner* exchange_hook_runner(hook_runner* runner) noexcept {
 		hook_runner* const was = _hook_runner;
 		_hook_runner = runner;
@@ -2027,6 +2051,7 @@ private:
 	std::uint8_t _hook_arrays = 0;
 	bool _in_subshell = false;
 	hook_runner* _hook_runner = nullptr;
+	std::uint64_t _history_event = 0;
 	// Backing store for option_flags(). Rebuilt on demand and mutable because
 	// parameter_source::option_flags() is const, for the same reason
 	// environment_block() owns its strings: the returned view must outlive the call.

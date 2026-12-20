@@ -18,7 +18,10 @@
 //
 // -u N writes to descriptor N (#368), which add-zsh-hook's usage needs.
 //
-// THE REST OF ZSH'S LETTERS ARE REFUSED, NOT HALF-DONE. -P, -z, -s, -f, -a,
+// -P is zsh's prompt expansion (#370), runtime/prompt_escapes.h's, run on each
+// argument after its escapes are decoded.
+//
+// THE REST OF ZSH'S LETTERS ARE REFUSED, NOT HALF-DONE. -z, -s, -f, -a,
 // -c, -C, -o, -O, -i, -m, -R, -b, -D, -v, -x, -X, -S and -p are real options in
 // zsh: each says it is not supported here, status 2, and nothing is printed. A
 // letter zsh does not know either is `Illegal option`, status 2 as every lesh
@@ -46,6 +49,7 @@
 #include "runtime/diagnostic.h"
 #include "runtime/escape.h"
 #include "runtime/output_sink.h"
+#include "runtime/prompt_escapes.h"
 #include "substrate/numeric.h"
 
 #include <cerrno>
@@ -62,13 +66,14 @@ namespace {
 constexpr int kUsage = 2;
 
 // zsh's options this builtin knows and refuses.
-constexpr std::string_view kNotSupported = "PzsfacCoOimRbDvxXSp";
+constexpr std::string_view kNotSupported = "zsfacCoOimRbDvxXSp";
 
 struct print_opts {
 	bool raw = false;          // -r: no escapes
 	bool lines = false;        // -l: one argument per line
 	bool no_newline = false;   // -n: no terminator
 	bool nul = false;          // -N: NUL-separated and NUL-terminated
+	bool prompt = false;       // -P: prompt expansion (#370)
 	int fd = 1;                // -u N: to descriptor N (#368)
 };
 
@@ -272,6 +277,7 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 				case 'l': o.lines = true; break;
 				case 'n': o.no_newline = true; break;
 				case 'N': o.nul = true; break;
+				case 'P': o.prompt = true; break;
 				case 'u': {
 					// `-u N`, `-uN`: the descriptor, the rest of this word or the
 					// next one, as zsh reads it.
@@ -304,10 +310,29 @@ builtin_result builtin_print(shell_state& state, char** argv) {
 	output_sink out{o.fd != 1 ? &other : state.captured_output()};
 	const char separator = o.lines ? '\n' : o.nul ? '\0' : ' ';
 	bool terminate = !o.no_newline;
+	// -P EXPANDS WHAT THE ESCAPES LEFT, as zsh's does: `print -P '\x25n'` is
+	// the user name. Into a string first, then through runtime/prompt_escapes.h.
+	tl::string decoded;
+	tl::string expanded;
 	for (char** a = operand; *a != nullptr; ++a) {
 		if (a != operand)
 			out.put(separator);
-		if (o.raw) {
+		if (o.prompt) {
+			decoded.clear();
+			output_sink into{&decoded};
+			bool more = true;
+			if (o.raw)
+				into.put(*a);
+			else
+				more = put_decoded(into, *a);
+			expanded.clear();
+			expand_prompt(state, decoded.view(), prompt_expansion::full, expanded);
+			out.put(expanded.view());
+			if (!more) {
+				terminate = false;
+				break;
+			}
+		} else if (o.raw) {
 			out.put(*a);
 		} else if (!put_decoded(out, *a)) {
 			terminate = false;   // `\c`: nothing more, not even the terminator
