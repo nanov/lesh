@@ -1140,7 +1140,8 @@ bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last,
 // read. A parameter's value in it is a pattern whatever globsubst says: zsh's
 // `a=(x '*'); f='*'; ${a[(i)$f]}` is 1.
 expansion_status expander::parse_subscript_flags(std::string_view inner, char& how, bool& exact,
-                                                 int64_t& nth, std::string_view& pattern) noexcept {
+                                                 int64_t& nth, std::string_view& pattern,
+                                                 int64_t* begin) noexcept {
 	how = 0;
 	exact = false;
 	nth = 1;
@@ -1164,6 +1165,16 @@ expansion_status expander::parse_subscript_flags(std::string_view inner, char& h
 			if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size())
 				return expansion_status::ok;
 			nth = count == 0 ? 1 : count;
+			at = close;
+		} else if (c == 'b' && begin != nullptr && at + 1 < inner.size()) {
+			// `(b:expr:)`: where the search starts, arithmetic.
+			const char delimiter = inner[at + 1];
+			const size_t close = inner.find(delimiter, at + 2);
+			if (close == std::string_view::npos)
+				return expansion_status::ok;
+			if (evaluate_arithmetic(inner.substr(at + 2, close - at - 2), *begin) !=
+			    expansion_status::ok)
+				return expansion_status::expansion_error;
 			at = close;
 		} else {
 			return expansion_status::ok;
@@ -1264,7 +1275,7 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 		}
 		if (!inner.empty() && inner[0] == '(') [[unlikely]] {
 			const expansion_status flagged = parse_subscript_flags(inner, g.how, g.exact, g.a,
-			                                                       g.pattern);
+			                                                       g.pattern, &g.b);
 			if (flagged != expansion_status::ok)
 				return flagged;
 			if (g.how != 0) {
@@ -1340,8 +1351,18 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 			};
 			int64_t found = 0;
 			int64_t wanted = g.a;
-			for (int64_t step = 0; step < positions && found == 0; ++step) {
-				const int64_t at = backwards ? positions - step : step + 1;
+			// `(b:i:)` starts the search at position i, either way.
+			int64_t lo = 1;
+			int64_t hi = positions;
+			if (g.b != 0) [[unlikely]] {
+				const int64_t b = from_end(g.b, n);
+				if (backwards)
+					hi = b < hi ? b : hi;
+				else
+					lo = b > lo ? b : lo;
+			}
+			for (int64_t at = backwards ? hi : lo; found == 0 && at >= lo && at <= hi;
+			     at += backwards ? -1 : 1) {
 				if (matches(at) && --wanted == 0)
 					found = at;
 			}
@@ -1643,6 +1664,14 @@ expander::unbraced_tail expander::take_unbraced_tail(std::string_view text, size
 			syntax::subscript_end(text, static_cast<uint32_t>(end), double_quoted);
 		if (close > end && is_assignable_name(name) && !_options.on(zsh_opt::opt::ksharrays))
 			out.resume = close;
+		return out;
+	}
+	// zsh's `$#*` and `$#@` count the positional parameters: `$(( $#*3 ))` is
+	// `${#*}3`. Not `$#-`, which zsh reads the same way, `$(( $#-1 ))` being
+	// the length of `$-` and a 1 - lesh keeps the count there.
+	if ((text[end] == '*' || text[end] == '@') && !_options.on(zsh_opt::opt::posixidentifiers)) {
+		out.counted = text.substr(end, 1);
+		out.resume = static_cast<uint32_t>(end + 1);
 		return out;
 	}
 	if (!lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(text[end])))
@@ -2564,8 +2593,20 @@ bool expander::indirect_target(std::string_view name, std::string_view& target) 
 		return false;
 	std::string_view value;
 	bool is_array = false;
-	if (!lookup_parameter(name, value, is_array) || is_array)
+	if (!lookup_parameter(name, value, is_array))
 		return false;
+	if (is_array) [[unlikely]] {
+		// zsh names the first element's parameter, and refuses an Array of
+		// more than one in a nested level.
+		parameter_value v;
+		if (!_params.lookup_value(name, v) || !v.is_array || v.is_hash || v.elements.count == 0)
+			return false;
+		if (v.elements.count > 1 && _keep_elements) {
+			fail("parameter name reference used with array");
+			return false;
+		}
+		value = v.elements[0];
+	}
 	const size_t n = value.empty() ? 0 : parameter_name_length(value);
 	if (n == 0)
 		return false;
@@ -4203,6 +4244,10 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 				}
 			} else {
 				named = indirect_target(name, target);
+				if (_fatal_error) [[unlikely]] {
+					status = expansion_status::expansion_error;
+					return true;
+				}
 			}
 			if (!named) {
 				name = {};
@@ -5052,6 +5097,17 @@ size_t expander::expand_unbraced_switch(std::string_view text, size_t at, expand
                                         expansion_status& status) noexcept {
 	if (_options.on(zsh_opt::opt::posixidentifiers))
 		return 0;
+	if (text[at] == '+') {
+		// zsh's unbraced `$+name` and `$+name[sub]`: `${+name...}`.
+		if (at + 1 >= text.size() || text[at + 1] == '=' || text[at + 1] == '~')
+			return 0;
+		const size_t e = switched_unbraced_end(text, at + 1, ctx.double_quoted);
+		if (e == 0 || !expand_is_set(text.substr(at + 1, e - at - 1)))
+			return 0;
+		if (_fatal_error)
+			status = expansion_status::expansion_error;
+		return e;
+	}
 	const size_t e = switched_unbraced_end(text, at, ctx.double_quoted);
 	if (e == 0)
 		return 0;
@@ -5218,11 +5274,12 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				// option that keeps `$#x` POSIX's, so the sh, ksh and bash presets
 				// print `$=x` as dash and bash do.
 				if (body.size() == 1 && body[0] == '$' && seg.offset + 1 < text.size() &&
-				    (text[seg.offset + 1] == '=' || text[seg.offset + 1] == '~')) [[unlikely]] {
+				    (text[seg.offset + 1] == '=' || text[seg.offset + 1] == '~' ||
+				     text[seg.offset + 1] == '+')) [[unlikely]] {
 					const size_t e = expand_unbraced_switch(text, seg.offset + 1, ctx, out, status);
 					if (e != 0) {
 						lx.seek(static_cast<uint32_t>(e));
-						segment_is_content = false;
+						segment_is_content = text[seg.offset + 1] == '+';
 						break;
 					}
 				}

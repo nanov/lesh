@@ -873,7 +873,8 @@ private:
 	                                                 bool& no_content) noexcept;
 	[[nodiscard]] expansion_status parse_subscript_flags(std::string_view inner, char& how,
 	                                                     bool& exact, int64_t& nth,
-	                                                     std::string_view& pattern) noexcept;
+	                                                     std::string_view& pattern,
+	                                                     int64_t* begin = nullptr) noexcept;
 	// What `(k)`, `(v)` and `(kv)` ask of a hash (#365): its keys, its
 	// values, or both, a key before its value. `natural` is neither flag:
 	// the values, or the keys a `(i)` or `(I)` found.

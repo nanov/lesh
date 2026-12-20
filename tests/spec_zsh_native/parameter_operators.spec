@@ -45,3 +45,17 @@ f() { eval 'print ${unsetvar?gone}'; print not reached; }; (f); print $?
 
 --- nounset is the error abort, status 1
 (set -u; eval 'print $nope'; print in $?); print $?
+
+--- an unbraced $+name, with a subscript, and $+ alone
+foo=1; a=(x); print $+foo $+nope $+a[1] $+a[3] "$+foo" "$+nope" $+1 x$+fooy $+ "$+"
+
+--- $#* and $#@ count the positional parameters, unbraced too
+set -- a b c; print $(( $#*2 )) $#* $#@ "$#*" $#
+
+--- the (b:i:) subscript flag starts a search at position i
+a=(sping spang spong bumble); print ${a[(i)spong]} ${a[(ib.4.)spong]} ${a[(ib.10.)spong]} ${a[(Ib.2.)sp*]} ${a[(rb:2:)sp*]} ${a[(ib:-2:)*]}
+s=thrimblewuddlefrong; print ${s[(ib.3.)w]} ${s[(ib.10.)w]} ${s[(ib.30.)w]} ${s[(Ib.10.)w]} ${s[(rb.10.)?]}
+
+--- (P) of an Array names its first element's parameter, nested refuses more than one
+s1=foo; s2=bar; v=(s1); print ${(P)v} ${${(P)v}[1,2]}; v=(s1 s2); print ${(P)v}; v=(); print x${(P)v}x
+f() { eval 'print ${${(P)v}[1,3]}'; print $?; }; v=(s1 s2); f
