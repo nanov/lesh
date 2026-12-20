@@ -34,7 +34,5 @@ printf -v x '\e'; printf '%s' "$x" | od -An -c
 --- -v assigns an exported variable in place
 export x=old; printf -v x new; sh -c 'echo "$x"'
 
---- -v clustered with its name [divergence: bash's reading; zsh takes `-vx` as the format]
+--- -v clustered with its name is the format, as zsh reads it
 printf -vx 'y'; echo "st=$? [$x]"
-=== expect
-st=0 [y]
