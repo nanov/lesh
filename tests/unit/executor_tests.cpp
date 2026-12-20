@@ -2208,6 +2208,26 @@ TEST_F(ExecutorTest, EqualsFollowsTheOption) {
 	EXPECT_EQ(capture("echo =sh; x==sh; echo $x"), "=sh\n=sh\n");
 }
 
+// zsh's loop forms and shortloops (#344), which the grammar reads through
+// the state: the lesh preset takes both, the sh preset neither.
+TEST_F(ExecutorTest, ShortLoopsFollowTheOption) {
+	const std::string path = scratch.file("shortloops.txt");
+	const auto output = [&](std::string_view src) {
+		std::remove(path.c_str());
+		const std::string source = "{ " + std::string{src} + "\n} >" + path + " 2>&1";
+		tree_walking_executor ex{pool, state};
+		const auto parsed = parse(pool, source, &state);
+		(void)ex.run(parsed);
+		std::ifstream in{path};
+		return std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+	};
+	EXPECT_EQ(output("for x (a b) echo $x; repeat 2 { echo r }; i=0; while ((i++<1)) echo w"),
+	          "a\nb\nr\nr\nw\n");
+	EXPECT_EQ(output("foreach x (c)\necho $x\nend"), "c\n");
+	state.install_emulation({emulation::sh, true});
+	EXPECT_EQ(output("for x in a; { echo $x; }"), "") << "a syntax error runs nothing";
+}
+
 // functionargzero (#343): `$0` in a call is the function's name in the lesh
 // preset, the shell's own name in sh's, and the caller's comes back.
 TEST_F(ExecutorTest, FunctionArgzeroFollowsTheOption) {

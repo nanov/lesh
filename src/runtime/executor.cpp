@@ -2052,6 +2052,7 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 		case node_kind::for_loop:      return run_for(t, n);
 		case node_kind::arith_command: return run_arith_command(t, n);
 		case node_kind::for_arith:     return run_for_arith(t, n);
+		case node_kind::repeat_loop:   return run_repeat(t, n);
 		case node_kind::case_clause:   return run_case(t, n);
 		case node_kind::conditional:   return run_conditional(t, n);
 		case node_kind::brace_group: {
@@ -2483,6 +2484,43 @@ int tree_walking_executor::run_for_arith(const tree& t, node_index n) {
 		}
 		if (arith_clause(step, 0) == 2)
 			return 2;
+	}
+	return status;
+}
+
+// zsh's `repeat word body` (#344): the word expanded and evaluated as
+// arithmetic, and the body run that many times - none for zero, a negative
+// count or an unset name. Status 0 when it never ran.
+int tree_walking_executor::run_repeat(const tree& t, node_index n) {
+	const node& self = t[n];
+	if (self.children_count < 2)
+		return 0;
+	expander ex = make_expander();
+	tl::arena_array<std::string_view> fields{_pool, 2};
+	ex.expand_word(t, t.child_of(self, 0), fields);
+	if (expansion_failed(ex))
+		return ex.zsh_error() ? 1 : kExpansionError;
+	tl::string text;
+	for (size_t i = 0; i < fields.size(); ++i) {
+		if (i != 0)
+			text += ' ';
+		text.append(fields[i]);
+	}
+	int64_t count = 0;
+	if (std::string_view{text}.find_first_not_of(" \t\n") != std::string_view::npos &&
+	    ex.evaluate_arithmetic_command(text, count) != expansion_status::ok)
+		return 1;
+	const loop_scope inside{*this};
+	int status = 0;
+	for (int64_t i = 0; i < count && static_cast<uint64_t>(i) < kMaxLoopIterations; ++i) {
+		status = run_node(t, t.child_of(self, 1));
+		if (_exit_requested)
+			return status;
+		if (_flow != control_flow::normal) {
+			bool should_break = false;
+			if (!consume_loop_flow(should_break) || should_break || _flow != control_flow::normal)
+				return status;
+		}
 	}
 	return status;
 }

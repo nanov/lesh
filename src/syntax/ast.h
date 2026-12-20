@@ -105,6 +105,9 @@ enum class node_kind : uint16_t {
 	// `for (( init; test; step )) do-group`. Its first token is `for` and the
 	// arith_command token is the one after it; children: [body].
 	for_arith,
+	// zsh's `repeat word body` (#344). Its first token is `repeat`; children:
+	// [word, body]. The word is expanded and evaluated as arithmetic.
+	repeat_loop,
 };
 
 // What a conditional's test is (#320). Resolved by the parser from the
@@ -257,6 +260,7 @@ enum class parse_error : uint16_t {
 		case node_kind::until_loop:  return "unterminated until loop";
 		case node_kind::for_loop:
 		case node_kind::for_arith:   return "unterminated for loop";
+		case node_kind::repeat_loop: return "unterminated repeat loop";
 		case node_kind::case_clause: return "unterminated case command";
 		case node_kind::case_item:   return "unterminated case pattern list";
 		case node_kind::subshell:    return "unterminated subshell";
@@ -286,6 +290,7 @@ enum class parse_error : uint16_t {
 		case node_kind::until_loop:  return "until loop with an empty condition or body";
 		case node_kind::for_loop:    return "for loop with no variable name or an empty body";
 		case node_kind::for_arith:   return "for loop with an empty body";
+		case node_kind::repeat_loop: return "repeat loop with no count or an empty body";
 		case node_kind::subshell:    return "empty subshell";
 		case node_kind::brace_group: return "empty brace group";
 		// `case; echo x` and `case a in ) ...` (#272): the subject and a pattern

@@ -261,6 +261,8 @@ enum class opt : uint8_t {
 	nullglob,             // an unmatched glob is removed (#338)
 	cshnullglob,          // removed, and a command none of whose globs matched fails
 	equals,               // `=cmd` is the command's pathname (#342)
+	shortloops,           // a loop's or an if's body may be one sublist (#344)
+	shortrepeat,          // `repeat N command`, without the rest (#344)
 	count_,
 };
 inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> kOptNames = {
@@ -269,7 +271,7 @@ inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> 
 	"localpatterns", "lastpipe", "rematchquoteliteral", "newerthanmissing",
 	"rematcherrorstatus", "errorabort", "zshdiagnostics", "functionargzero",
 	"bsdecho", "octalzeroes", "cprecedences", "nomatch", "nullglob",
-	"cshnullglob", "equals",
+	"cshnullglob", "equals", "shortloops", "shortrepeat",
 };
 static_assert(kOptNames.size() <= 32);
 static_assert(std::all_of(kOptNames.begin(), kOptNames.end(),

@@ -356,6 +356,7 @@ private:
 	// `(( ))` and `for (( ))` (#347).
 	int run_arith_command(const syntax::tree& t, syntax::node_index n);
 	int run_for_arith(const syntax::tree& t, syntax::node_index n);
+	int run_repeat(const syntax::tree& t, syntax::node_index n);
 	// One clause of an arithmetic command: 0 for non-zero, 1 for zero, 2 for
 	// an expression the evaluator refused. A blank clause is `empty_status`.
 	int arith_clause(std::string_view text, int empty_status);

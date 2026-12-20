@@ -1017,6 +1017,15 @@ public:
 			g |= close_brace_ends_command;
 		if (!_options.on(zsh_opt::opt::shglob))
 			g |= groups_in_words;
+		// zsh's grammar, which its own sh, ksh and bash emulations keep but
+		// lesh's presets for those shells do not (#344).
+		if (_emulation.shell == emulation::lesh || _emulation.shell == emulation::zsh ||
+		    _emulation.shell == emulation::csh)
+			g |= zsh_loop_forms;
+		if (_options.on(zsh_opt::opt::shortloops))
+			g |= short_loops | short_repeat;
+		else if (_options.on(zsh_opt::opt::shortrepeat))
+			g |= short_repeat;
 		return g;
 	}
 	[[nodiscard]] bool lookup_global_alias(std::string_view name,

@@ -52,6 +52,14 @@ public:
 		// zsh's parenthesised group INSIDE a word, `*(N)` and `*~(.)#`: not
 		// shglob. See lexer::allow_word_groups.
 		groups_in_words = 1u << 1,
+		// zsh's alternate loop forms (#344): `for x (a b)`, a brace group for a
+		// loop's or an if's body, `repeat`, `foreach ... end`. The lesh and zsh
+		// presets; sh's, bash's and ksh's keep POSIX's grammar.
+		zsh_loop_forms = 1u << 2,
+		// zsh's shortloops: a loop's or an if's body may be one sublist.
+		short_loops = 1u << 3,
+		// shortrepeat, or shortloops: `repeat N command`.
+		short_repeat = 1u << 4,
 	};
 	[[nodiscard]] virtual uint8_t grammar_options() const noexcept { return 0; }
 };
