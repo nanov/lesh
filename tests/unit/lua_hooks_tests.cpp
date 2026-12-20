@@ -15,8 +15,12 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdio>
 #include <string>
 #include <string_view>
+
+#include <fcntl.h>
+#include <unistd.h>
 
 // #260: hooks, Lua builtins, prompt modules and typed prompts - in process,
 // against a real shell state, executor and prompt engine. When the session
@@ -98,6 +102,28 @@ TEST_F(LuaHooks, NothingSubscribedIsAFlagCheck) {
 	ASSERT_TRUE(run("lesh.on('preexec', function() end)")) << lua.last_error();
 	EXPECT_TRUE(shell.hooked(LESH_HOOK_PREEXEC));
 	EXPECT_FALSE(shell.hooked(LESH_HOOK_PRECMD));
+}
+
+// THE STDIO CONTRACT (#316): what a handler writes with `io.write` or `print`
+// is flushed when it returns to the shell, not when some later command happens
+// to flush stdio. Read from a pipe standing in for fd 1, without a flush here.
+TEST_F(LuaHooks, WhatAHandlerWritesIsOnItsWayWhenItReturns) {
+	ASSERT_TRUE(run("lesh.on('preexec', function(ev) io.write('w:', ev.line); print('', 'p') end)"))
+		<< lua.last_error();
+	std::fflush(stdout);
+	int fds[2] = {-1, -1};
+	ASSERT_EQ(::pipe(fds), 0);
+	const int saved = ::dup(STDOUT_FILENO);
+	::dup2(fds[1], STDOUT_FILENO);
+	fire_preexec("ls");
+	::dup2(saved, STDOUT_FILENO);
+	::close(saved);
+	::close(fds[1]);
+	(void)::fcntl(fds[0], F_SETFL, O_NONBLOCK);
+	char got[64] = {};
+	const ssize_t n = ::read(fds[0], got, sizeof got - 1);
+	::close(fds[0]);
+	EXPECT_EQ(std::string(got, n > 0 ? static_cast<size_t>(n) : 0), "w:ls\tp\n");
 }
 
 TEST_F(LuaHooks, EachEventCarriesItsFields) {

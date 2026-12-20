@@ -24,4 +24,12 @@ class runtime;
 // Opens every library above into `L`. `path` is what `package.path` reads.
 void open_libraries(lua_State* L, runtime& self, const char* path);
 
+// THE STDIO CONTRACT (#316): `print`, `io.write` and `io.stdout:write` are C
+// stdio's, buffered, and flushed when Lua returns to the shell - at the end of
+// every entry (`entered`): a hook, a builtin, a prompt module, a task's slice,
+// a config load. Output written at a prompt therefore reaches the terminal at
+// once, not at the next command that happens to flush. Nothing written,
+// nothing done.
+void flush_lua_stdout() noexcept;
+
 } // namespace lesh::lua

@@ -371,6 +371,12 @@ int read_formats(lua_State* L, std::FILE* f, int first) {
 	return n - first;
 }
 
+// LUA'S STDOUT IS FLUSHED WHEN LUA RETURNS TO THE SHELL (#316): set by every
+// write to stdout here and by `print`, taken by each entry's way out
+// (`entered`), which flushes only then. An entry that wrote nothing pays one
+// load.
+bool g_stdout_pending = false;
+
 bool write_values(lua_State* L, std::FILE* f, int first) {
 	bool ok = true;
 	for (int i = first, top = lua_gettop(L); i <= top; ++i) {
@@ -378,7 +384,33 @@ bool write_values(lua_State* L, std::FILE* f, int first) {
 		const char* const s = luaL_checklstring(L, i, &length);
 		ok = ok && std::fwrite(s, 1, length, f) == length;
 	}
+	if (f == stdout)
+		g_stdout_pending = true;
 	return ok;
+}
+
+// `print`, as LuaJIT's (lib_base.c): each argument through the global
+// `tostring`, tab-separated, a newline after. lesh's own so that it marks
+// stdout pending like `io.write`.
+int base_print(lua_State* L) {
+	const int n = lua_gettop(L);
+	lua_getglobal(L, "tostring");
+	for (int i = 1; i <= n; ++i) {
+		lua_pushvalue(L, -1);
+		lua_pushvalue(L, i);
+		lua_call(L, 1, 1);
+		std::size_t length = 0;
+		const char* const s = lua_tolstring(L, -1, &length);
+		if (s == nullptr)
+			return luaL_error(L, "'tostring' must return a string to 'print'");
+		if (i > 1)
+			std::fwrite("\t", 1, 1, stdout);
+		std::fwrite(s, 1, length, stdout);
+		lua_pop(L, 1);
+	}
+	std::fwrite("\n", 1, 1, stdout);
+	g_stdout_pending = true;
+	return 0;
 }
 
 int close_handle(lua_State* L, file_handle* h) {
@@ -682,6 +714,13 @@ void open_package(lua_State* L, runtime& self, const char* path) {
 
 } // namespace
 
+void flush_lua_stdout() noexcept {
+	if (!g_stdout_pending)
+		return;
+	g_stdout_pending = false;
+	std::fflush(stdout);
+}
+
 void open_libraries(lua_State* L, runtime& self, const char* path) {
 	static constexpr luaL_Reg kLuaJit[] = {
 		{"", luaopen_base},
@@ -698,6 +737,8 @@ void open_libraries(lua_State* L, runtime& self, const char* path) {
 		lua_pushstring(L, lib.name);
 		lua_call(L, 1, 0);
 	}
+	lua_pushcfunction(L, base_print);
+	lua_setglobal(L, "print");
 	open_package(L, self, path);
 	open_io(L);
 	open_os(L);

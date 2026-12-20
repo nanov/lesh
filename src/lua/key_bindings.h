@@ -44,6 +44,7 @@
 
 #include "lua/context.h"
 #include "lua/run.h"
+#include "lua/stdlib.h"
 #include "leshtl/clock.h"
 #include "leshtl/small_string.h"
 #include "leshtl/vector.h"
@@ -333,7 +334,10 @@ public:
 		: _hub(hub), _outer(hub._context) {
 		hub._context = hub.nested(kind, scope);
 	}
-	~entered() { _hub._context = _outer; }
+	~entered() {
+		_hub._context = _outer;
+		flush_lua_stdout();
+	}
 	entered(const entered&) = delete;
 	entered& operator=(const entered&) = delete;
 
