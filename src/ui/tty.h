@@ -240,6 +240,17 @@ void give_back_process_group(int fd, pid_t original) noexcept;
 // that has gone away, which the loop treats the way it treats EOF on input.
 bool write_all(int fd, std::string_view bytes) noexcept;
 
+// Whether `terminal::push_back_input` can be expected to work (#264), asked once
+// when the loop is built and consuming no input.
+//
+// LINUX reads `/proc/sys/dev/tty/legacy_tiocsti`: absent is a kernel older than
+// 6.2, where TIOCSTI is always allowed; `0` refuses it to everyone without
+// CAP_SYS_ADMIN, which `/proc/self/status`'s `CapEff` answers. ELSEWHERE the
+// answer is yes - macOS and the BSDs allow it on the caller's own controlling
+// terminal - and a push the kernel refuses all the same switches the loop to
+// per-byte reads at that point.
+[[nodiscard]] bool input_push_back_permitted() noexcept;
+
 // ---------------------------------------------------------------------------
 // The modes.
 // ---------------------------------------------------------------------------
@@ -294,6 +305,23 @@ public:
 	// gives after SIGHUP - answers false; fish redirects at that point and so does
 	// the caller here, by treating false as "the terminal is gone".
 	bool leave_raw() noexcept;
+
+	// Puts `bytes` back on the terminal's INPUT queue, one `TIOCSTI` per byte
+	// (#264), as though typed: the line discipline sees them, so they are echoed
+	// and cooked by whatever modes are in force. Called after `leave_raw`, with
+	// the keys a line accept left behind, so the command reads them as bash's and
+	// zsh's children do. They go to the END of the queue - anything the kernel
+	// already holds is read first - which is why the loop drains the queue before
+	// it pushes.
+	//
+	// Answers how many bytes went back. Short of `bytes.size()` with `refused`
+	// set is the kernel saying no - EPERM from Linux 6.2's `legacy_tiocsti=0`,
+	// EIO, EACCES when the terminal is not ours - and the caller stops asking.
+	struct push_back_result {
+		std::size_t pushed = 0;
+		bool refused = false;
+	};
+	push_back_result push_back_input(std::string_view bytes) noexcept;
 
 	// `tcsetpgrp(fd, getpgrp())` through `set_foreground_pgrp`. The read-entry
 	// reclaim of fish #9181, unconditional by design.

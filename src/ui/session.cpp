@@ -794,6 +794,13 @@ loop_options options_for(const provider_bundle& providers, bool manage_terminal)
 	if (const char* how = std::getenv("LESH_EXECUTION");
 	    how != nullptr && std::string_view{how} == "inline")
 		options.execution = execution_mode::inline_;
+	// HOW TYPE-AHEAD REACHES A COMMAND (#264). Unset, the loop reads in chunks
+	// and pushes back what an accept left, where the kernel allows it; `bytes`
+	// reads the terminal a byte at a time instead, which is what a kernel that
+	// refuses TIOCSTI gets anyway - and how the pty tests reach that path here.
+	if (const char* how = std::getenv("LESH_TYPEAHEAD");
+	    how != nullptr && std::string_view{how} == "bytes")
+		options.per_byte_reads = true;
 	return options;
 }
 

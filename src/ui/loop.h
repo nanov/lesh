@@ -481,6 +481,13 @@ struct loop_options {
 	// edit and one repaint while a typed character paints now. The cap keeps a
 	// process piping a gigabyte into the editor from being read in one turn.
 	std::size_t readahead_limit = 64 * 1024;
+
+	// TYPE-AHEAD AFTER AN ACCEPT (#264): read the terminal one byte at a time
+	// outside a paste and stop after CR or LF, so the keys after Enter stay in
+	// the kernel for the command - what Linux gets when TIOCSTI is refused.
+	// `LESH_TYPEAHEAD=bytes` sets it at the wiring site, which is how the pty
+	// tests reach it on a machine whose kernel would push back.
+	bool per_byte_reads = false;
 };
 
 // WHERE THE SESSION IS, AND WHICH FIBERS MAY RUN (#202; #145's grilling record).
@@ -1116,6 +1123,16 @@ private:
 	bool interrupt_lua_runs();
 
 	void drain_tty(leshper::input_instant now, turn_result& result);
+	// #264's per-byte reads: one byte at a time outside a bracketed paste, and
+	// the drain ends after a CR or LF, so what follows an accept stays in the
+	// kernel for the command.
+	[[nodiscard]] bool read_tty_by_byte(leshper::input_instant now);
+	void after_tty_feed(std::size_t from);
+	// #264's push-back, around `leave_raw`: what the accept left, gathered while
+	// the terminal is still raw, and put back on its input queue once it is not.
+	void take_keys_for_command();
+	void gather_keys_for_command(leshper::input_instant now);
+	void push_keys_to_command();
 	// #278's three. The decoder's reports handed to the terminal; a command about
 	// to be handed a terminal whose answer is still in flight waits for it, for
 	// what is left of the bound; and Ctrl-C, which the protocol delivers as a key
@@ -1561,6 +1578,18 @@ private:
 	// that reads the terminal - at a prompt, or a pick's - walks them before
 	// anything it reads, and a turn during an ordinary command leaves them be.
 	tl::vector<leshper::event> _typeahead;
+	// THE KEYS AN ACCEPT LEFT BEHIND, FOR THE COMMAND (#264). Taken from the walk
+	// at the accept, joined by whatever the keyboard settle and a last drain of
+	// the kernel read, re-encoded to legacy bytes and pushed back on the
+	// terminal's input queue with TIOCSTI once it is cooked. Empty between
+	// accepts; `_keys_owed` says the accept that is quiescing asked for it.
+	tl::vector<leshper::event> _for_command;
+	tl::small_string _push_bytes;
+	bool _keys_owed = false;
+	// READ THE TERMINAL ONE BYTE AT A TIME (#264) instead of pushing back:
+	// `loop_options::per_byte_reads`, a kernel that refuses TIOCSTI at startup
+	// (`input_push_back_permitted`), or one that refused a push since.
+	bool _per_byte_reads = false;
 	// A registry drain in progress; a nested turn leaves the queue to it.
 	bool _carrying_registry = false;
 	std::size_t _applied = 0;
