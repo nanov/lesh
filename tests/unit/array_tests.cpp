@@ -735,8 +735,25 @@ TEST(ShellStateArray, AWriteBeforeTheStartIsRefusedAndChangesNothing) {
 	EXPECT_FALSE(state.is_array("g")) << "a refused write created the name";
 }
 
-TEST(ShellStateArray, AScalarRefusesAnElementWrite) {
+TEST(ShellStateArray, AnElementWriteToAScalarWritesItsCharacters) {
 	shell_state state;
+	ASSERT_TRUE(state.set("s", "abc"));
+	EXPECT_TRUE(state.set_element("s", 2, "X"));
+	std::string_view value;
+	ASSERT_TRUE(state.lookup("s", value));
+	EXPECT_EQ(value, "aXc");
+	EXPECT_TRUE(state.append_element("s", 1, "Y"));
+	ASSERT_TRUE(state.lookup("s", value));
+	EXPECT_EQ(value, "aYXc");
+	const std::string_view z[] = {"Z"};
+	EXPECT_TRUE(state.splice("s", 3, 1, z)) << "zsh's `x[3,1]=Z`";
+	ASSERT_TRUE(state.lookup("s", value));
+	EXPECT_EQ(value, "aYZYXc");
+}
+
+TEST(ShellStateArray, UnderBasharraysAScalarRefusesAnElementWrite) {
+	shell_state state;
+	state.install_emulation({emulation::bash, true});
 	ASSERT_TRUE(state.set("s", "abc"));
 	EXPECT_FALSE(state.set_element("s", 1, "X"));
 	std::string_view value;

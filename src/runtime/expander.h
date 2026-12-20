@@ -13,10 +13,20 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <string_view>
 
 namespace lesh::runtime {
+
+// The expander's memcpy. An empty run copies nothing and passes no pointer:
+// an empty view's data() may be null - a default string_view, or an empty
+// arena_array's extend(0) - and glibc declares memcpy's pointers nonnull even
+// for a size of zero, so Linux's UBSan stops on it where macOS's libc does not.
+[[gnu::always_inline]] inline void copy_bytes(void* to, const void* from, size_t n) noexcept {
+	if (n != 0)
+		std::memcpy(to, from, n);
+}
 
 // Which occurrences ${x/pat/rep} replaces (#240).
 enum class replace_kind : uint8_t {
@@ -376,6 +386,7 @@ public:
 	// A failure zsh makes its error abort, status 1: nomatch, or an `=cmd`
 	// naming no command (#342).
 	[[nodiscard]] bool zsh_error() const noexcept { return _zsh_error; }
+	[[nodiscard]] bool zsh_exit() const noexcept { return _zsh_exit; }
 
 	// build_argv's mode (#326): every field expand_word hands out is then a
 	// NUL-terminated copy in this expander's blocks - a literal word included,
@@ -589,6 +600,9 @@ private:
 	bool _fatal_error = false;
 	bool _unmatched_glob = false;
 	bool _zsh_error = false;
+	// The zsh error was `${x?}`'s, which exits a script rather than abort to
+	// the nearest `eval`.
+	bool _zsh_exit = false;
 	// Patterns walked and patterns that matched, for cshnullglob.
 	uint32_t _patterns = 0;
 	uint32_t _patterns_matched = 0;
@@ -845,6 +859,23 @@ private:
 	// either end that a separator leaves - `"${=x}"` on ` a ` is three fields.
 	void split_quoted(std::string_view value, expand_context ctx,
 	                  tl::arena_array<std::string_view>& out) noexcept;
+	// zsh's `${^name}` and rcexpandparam: each element of the parameter's
+	// value, in a word of its own with the text around it. `elements` is the
+	// parameter's spec (`name`, `name[sub]`, `(flags)name`), `end` where the
+	// segment stops in `text`; the rest of `text` is consumed. Out of line.
+	[[gnu::noinline, gnu::cold]] void expand_rc(std::string_view text, size_t end,
+	                                            std::string_view elements, expand_context ctx,
+	                                            tl::arena_array<std::string_view>& out,
+	                                            expansion_status& status) noexcept;
+	[[nodiscard, gnu::noinline, gnu::cold]] bool expand_rc_option(
+		std::string_view text, size_t at, size_t length, std::string_view body,
+		std::string_view pbody, expand_context ctx, tl::arena_array<std::string_view>& out,
+		expansion_status& status) noexcept;
+	// Expands `text` to finished fields in `out` with the caller's field put
+	// aside, as expand_to_value does for one value.
+	void expand_isolated(std::string_view text, expand_context ctx,
+	                     tl::arena_array<std::string_view>& out,
+	                     expansion_status& status) noexcept;
 	// A `${...}` body the parse refused that is one of the forms not opening
 	// with a name: the switches (#351) and the index list (#348). False when
 	// it is none of them, and the caller reports a bad substitution.
@@ -859,7 +890,8 @@ private:
 	                                                 bool& no_content) noexcept;
 	[[nodiscard]] expansion_status parse_subscript_flags(std::string_view inner, char& how,
 	                                                     bool& exact, int64_t& nth,
-	                                                     std::string_view& pattern) noexcept;
+	                                                     std::string_view& pattern,
+	                                                     int64_t* begin = nullptr) noexcept;
 	// What `(k)`, `(v)` and `(kv)` ask of a hash (#365): its keys, its
 	// values, or both, a key before its value. `natural` is neither flag:
 	// the values, or the keys a `(i)` or `(I)` found.
@@ -892,6 +924,17 @@ private:
 	                                                    bool& no_content) noexcept;
 	[[nodiscard]] bool parse_parameter_flags(std::string_view body, flag_spec& f,
 	                                         size_t& at) noexcept;
+	// zsh's `${a:|b}`, `${a:*b}`, `${a:^b}` and `${a:^^b}` on the words of
+	// `a`; `spec` is what follows the colon. False when it failed, reported.
+	[[nodiscard, gnu::cold]] bool combine_arrays(std::string_view spec, std::string_view name,
+	                                             bool found, word_list& words, bool& is_array,
+	                                             expansion_status& status) noexcept;
+	// An expansion error, worded and handled as the emulation's shell does:
+	// zsh's prefix and its error abort, status 1, under zshdiagnostics, else
+	// POSIX's fatal expansion error. Either way fatal_error() is true after.
+	[[gnu::cold]] void fail(const char* fmt, ...) noexcept __attribute__((format(printf, 2, 3)));
+	[[gnu::cold]] void bad_substitution(std::string_view body) noexcept;
+	[[gnu::cold]] void report_unset_message(std::string_view name, std::string_view message) noexcept;
 	[[nodiscard]] bool flag_argument(std::string_view body, size_t& at, bool dollar_name, bool escapes,
 	                                 std::string_view& arg) noexcept;
 	[[nodiscard]] expansion_status expand_to_list(std::string_view text, expand_context ctx,
@@ -966,6 +1009,10 @@ private:
 	size_t _pattern_first_field = 0;
 	// Whether _pattern holds this field. False means "the field IS its pattern".
 	bool _field_escaped = false;
+	// Whether an rc expansion (`${^a}`) took place in the text just expanded.
+	bool _rc_used = false;
+	// Set while a `${^^a}` expands its parameter, which rcexpandparam leaves alone.
+	bool _rc_off = false;
 
 	// Whether the text just expanded held a `"$@"` with no positional parameters,
 	// and whether it held anything else. POSIX: `"$@"` with nothing to expand

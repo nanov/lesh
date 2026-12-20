@@ -202,10 +202,9 @@ f=(a b c); h=("$f[@]" d); k=($f[2,3] "x y"); echo ${#h} ${#k} $k[3]
 --- an element can feed arithmetic through the expansion
 f=(3 4); echo $(( $f[1] + $f[2] ))
 
---- a set -u read of an element outside the array is fatal [divergence: zsh exits 1; an unset parameter under set -u is 2 in lesh, as in dash]
+--- a set -u read of an element outside the array is fatal
 set -u; f=(a); echo "<$f[5]>"
 echo not reached
-=== expect [status: 2] [stderr]
 
 --- an empty subscript is an error
 f=(a); echo $f[]
@@ -284,10 +283,9 @@ echo not reached
 f=(a); readonly f; f[1]=x
 echo not reached
 
---- an element write to a scalar is refused [divergence: zsh assigns the scalar's characters; lesh has not built that and refuses]
+--- an element write to a scalar writes its characters
 s=abc; s[1]=X
-echo not reached
-=== expect [status: 2] [stderr]
+echo $s
 
 --- an element write cannot prefix a command [divergence: zsh makes it temporary for the command; lesh refuses, as the owner decided]
 f=(a b); f[1]=x true

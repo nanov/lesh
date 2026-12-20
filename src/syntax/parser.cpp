@@ -3133,6 +3133,7 @@ private:
 		const uint32_t mark = mark_scratch();
 		parse_error defect = parse_error::none;
 		advance();  // `(`
+		uint32_t bracket = 0;
 		for (;;) {
 			const token_kind k = peek().kind;
 			if (k == token_kind::rparen) {
@@ -3148,6 +3149,8 @@ private:
 				continue;
 			}
 			if (k == token_kind::word) {
+				if (text_of_token(_index).starts_with('[')) [[unlikely]]
+					bracket = extended_bracket;
 				_scratch.push(word_node(advance(), node_kind::word));
 				continue;
 			}
@@ -3158,7 +3161,7 @@ private:
 		n.error = defect;
 		n.first_token = head;
 		n.last_token = _index > head ? _index - 1 : head;
-		n.aux = flags | extended_list;
+		n.aux = flags | extended_list | bracket;
 		if (_tree.token_at(head).is_error() && n.error == parse_error::none)
 			n.error = parse_error::unterminated_word;
 		commit_children(n, mark);

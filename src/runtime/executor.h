@@ -541,7 +541,7 @@ private:
 			return false;
 		_expansion_error = true;
 		if (ex.zsh_error()) [[unlikely]] {
-			no_match_failed();
+			zsh_expansion_failed(ex.zsh_exit());
 			return true;
 		}
 		if (!_state.interactive())
@@ -586,6 +586,17 @@ private:
 	// errorabort, as for a refused readonly write, and otherwise the fatal
 	// expansion error POSIX makes of any other. `_no_match` makes the command's
 	// status 1, zsh's, rather than 2.
+	// zsh's error abort for an expansion, or for `${x?}` (`exit_script`) the
+	// exit zsh makes of it in a script, status 1, which no `eval` contains.
+	[[gnu::cold]] void zsh_expansion_failed(bool exit_script) noexcept {
+		if (exit_script && !_state.interactive()) {
+			_no_match = true;
+			_exit_requested = true;
+			_state.set_last_status(1);
+			return;
+		}
+		no_match_failed();
+	}
 	[[gnu::cold]] void no_match_failed() noexcept {
 		_no_match = true;
 		if (_state.opts().on(zsh_opt::opt::errorabort))
@@ -807,6 +818,14 @@ private:
 	// when some did and some did not.
 	[[nodiscard]] int expand_keyed_list(const syntax::tree& t, const syntax::node& list,
 	                                    expander& ex, tl::arena_array<std::string_view>& pairs);
+	// `name=(... [k]=v [k]+=v ...)`, a list with an element of that shape in
+	// it, on an Array or a hash; `elements` gets what an Array landed as, for
+	// the trace. False when refused, reported.
+	[[gnu::noinline, gnu::cold]] bool apply_keyed_list(const syntax::tree& t,
+	                                                   const syntax::node& list,
+	                                                   std::string_view name, bool append,
+	                                                   expander& ex, tl::arena_blocks& blocks,
+	                                                   tl::arena_array<std::string_view>& elements);
 	// Expands the values of an assignment prefix, leaving the names alone, so the
 	// child of a fork is handed text it only has to split and set.
 	//

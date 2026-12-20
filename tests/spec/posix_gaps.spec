@@ -1986,7 +1986,7 @@ n.sh:2:1: /nosuch/dir/f: No such file or directory
 
 --- an expansion error is positioned at the command being expanded [divergence: dash prints `n.sh: 3: NOPE: parameter not set`; the column is lesh's]
 printf 'echo one\nset -u\necho $NOPE\n' >n.sh
-"$TESTEE" n.sh 2>&1 >/dev/null
+"$TESTEE" --emulate sh n.sh 2>&1 >/dev/null
 === expect [status: 2]
 n.sh:3:1: NOPE: parameter not set
 

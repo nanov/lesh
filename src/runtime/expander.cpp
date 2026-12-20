@@ -438,6 +438,15 @@ parsed_parameter parse_parameter(std::string_view body) noexcept {
 			return out;
 		}
 		if (next != '-' && next != '=' && next != '?' && next != '+') {
+			// zsh's `${x::=w}`, `${a:|b}`, `${a:*b}`, `${a:^b}` and `${a:^^b}`:
+			// no name-first parse takes them, so they reach the flagged
+			// evaluation through the refusal (see expand_unnamed). Arithmetic
+			// could not start with any of them, so no substring is lost.
+			if ((next == ':' && at + 2 < body.size() && body[at + 2] == '=') || next == '|' ||
+			    next == '*' || next == '^') [[unlikely]] {
+				out.op = param_op::invalid;
+				return out;
+			}
 			parse_substring(body.substr(at + 1), out);
 			return out;
 		}
@@ -564,8 +573,8 @@ void expander::append(std::string_view bytes) noexcept {
 	// whole of `s` every time.
 	if (!bytes.empty()) {
 		if (_field_escaped)
-			std::memcpy(_pattern->extend(bytes.size()), bytes.data(), bytes.size());
-		std::memcpy(_current->extend(bytes.size()), bytes.data(), bytes.size());
+			copy_bytes(_pattern->extend(bytes.size()), bytes.data(), bytes.size());
+		copy_bytes(_current->extend(bytes.size()), bytes.data(), bytes.size());
 	}
 	// Content, so any separator run is over even when `bytes` is empty: `''` after
 	// a separator starts a field, which is what makes `bracket ''$b''` two fields
@@ -853,7 +862,7 @@ bool expander::finish_field(tl::arena_array<std::string_view>& out, bool even_if
 	// rather than copy it again (#326).
 	char* block = _blocks.take(n + 1, 1);
 	if (n > 0)
-		std::memcpy(block, _current->data(), n);
+		copy_bytes(block, _current->data(), n);
 	block[n] = '\0';
 	out.push(std::string_view(block, n));
 	_current->truncate(0);
@@ -873,7 +882,7 @@ bool expander::finish_field(tl::arena_array<std::string_view>& out, bool even_if
 		} else {
 			const size_t m = _pattern->size();
 			char* escaped = _blocks.take(m);
-			std::memcpy(escaped, _pattern->data(), m);
+			copy_bytes(escaped, _pattern->data(), m);
 			_pattern_fields->push(std::string_view(escaped, m));
 			_pattern->truncate(0);
 		}
@@ -928,7 +937,7 @@ bool expander::lookup_parameter(std::string_view name, std::string_view& out,
 		}
 		char* block = _blocks.take(joined.size() == 0 ? 1 : joined.size(), 1);
 		if (joined.size() > 0)
-			std::memcpy(block, joined.data(), joined.size());
+			copy_bytes(block, joined.data(), joined.size());
 		out = std::string_view(block, joined.size());
 		return true;
 	}
@@ -1131,7 +1140,8 @@ bool expander::emit_elements(array_view elements, uint32_t first, uint32_t last,
 // read. A parameter's value in it is a pattern whatever globsubst says: zsh's
 // `a=(x '*'); f='*'; ${a[(i)$f]}` is 1.
 expansion_status expander::parse_subscript_flags(std::string_view inner, char& how, bool& exact,
-                                                 int64_t& nth, std::string_view& pattern) noexcept {
+                                                 int64_t& nth, std::string_view& pattern,
+                                                 int64_t* begin) noexcept {
 	how = 0;
 	exact = false;
 	nth = 1;
@@ -1156,6 +1166,16 @@ expansion_status expander::parse_subscript_flags(std::string_view inner, char& h
 				return expansion_status::ok;
 			nth = count == 0 ? 1 : count;
 			at = close;
+		} else if (c == 'b' && begin != nullptr && at + 1 < inner.size()) {
+			// `(b:expr:)`: where the search starts, arithmetic.
+			const char delimiter = inner[at + 1];
+			const size_t close = inner.find(delimiter, at + 2);
+			if (close == std::string_view::npos)
+				return expansion_status::ok;
+			if (evaluate_arithmetic(inner.substr(at + 2, close - at - 2), *begin) !=
+			    expansion_status::ok)
+				return expansion_status::expansion_error;
+			at = close;
 		} else {
 			return expansion_status::ok;
 		}
@@ -1171,6 +1191,9 @@ expansion_status expander::parse_subscript_flags(std::string_view inner, char& h
 	// (#365), so the text is data; on anything else they are `(r)` and `(R)`.
 	const bool subject = found == 'k' || found == 'K';
 	const bool was_fatal = _fatal_error;
+	// The pattern is not content of the quotes around the expansion: a
+	// search that finds nothing in `"${(@)h[(I)x]}"` is no field at all.
+	const bool outer_other = _saw_other_content;
 	pattern = expand_to_value(inner.substr(at + 1),
 	                          expand_context{.split = false,
 	                                         .fields = false,
@@ -1178,6 +1201,7 @@ expansion_status expander::parse_subscript_flags(std::string_view inner, char& h
 	                                         .pattern = !exact && !subject,
 	                                         .literal_values = false,
 	                                         .mode = lex_mode::word_interior});
+	_saw_other_content = outer_other;
 	if (_fatal_error && !was_fatal)
 		return expansion_status::expansion_error;
 	how = found;
@@ -1255,7 +1279,7 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 		}
 		if (!inner.empty() && inner[0] == '(') [[unlikely]] {
 			const expansion_status flagged = parse_subscript_flags(inner, g.how, g.exact, g.a,
-			                                                       g.pattern);
+			                                                       g.pattern, &g.b);
 			if (flagged != expansion_status::ok)
 				return flagged;
 			if (g.how != 0) {
@@ -1331,8 +1355,18 @@ expansion_status expander::select_subscripts(std::string_view name, std::string_
 			};
 			int64_t found = 0;
 			int64_t wanted = g.a;
-			for (int64_t step = 0; step < positions && found == 0; ++step) {
-				const int64_t at = backwards ? positions - step : step + 1;
+			// `(b:i:)` starts the search at position i, either way.
+			int64_t lo = 1;
+			int64_t hi = positions;
+			if (g.b != 0) [[unlikely]] {
+				const int64_t b = from_end(g.b, n);
+				if (backwards)
+					hi = b < hi ? b : hi;
+				else
+					lo = b > lo ? b : lo;
+			}
+			for (int64_t at = backwards ? hi : lo; found == 0 && at >= lo && at <= hi;
+			     at += backwards ? -1 : 1) {
 				if (matches(at) && --wanted == 0)
 					found = at;
 			}
@@ -1568,7 +1602,7 @@ array_view expander::pack_views(const std::string_view* views, size_t count) noe
 	size_t at = 0;
 	for (size_t i = 0; i < count; ++i) {
 		if (!views[i].empty())
-			std::memcpy(bytes + at, views[i].data(), views[i].size());
+			copy_bytes(bytes + at, views[i].data(), views[i].size());
 		at += views[i].size();
 		ends[i] = static_cast<uint32_t>(at);
 	}
@@ -1634,6 +1668,14 @@ expander::unbraced_tail expander::take_unbraced_tail(std::string_view text, size
 			syntax::subscript_end(text, static_cast<uint32_t>(end), double_quoted);
 		if (close > end && is_assignable_name(name) && !_options.on(zsh_opt::opt::ksharrays))
 			out.resume = close;
+		return out;
+	}
+	// zsh's `$#*` and `$#@` count the positional parameters: `$(( $#*3 ))` is
+	// `${#*}3`. Not `$#-`, which zsh reads the same way, `$(( $#-1 ))` being
+	// the length of `$-` and a 1 - lesh keeps the count there.
+	if ((text[end] == '*' || text[end] == '@') && !_options.on(zsh_opt::opt::posixidentifiers)) {
+		out.counted = text.substr(end, 1);
+		out.resume = static_cast<uint32_t>(end + 1);
 		return out;
 	}
 	if (!lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(text[end])))
@@ -1781,7 +1823,7 @@ expander::array_step expander::expand_array_parameter(
 		bool nothing = false;
 		if (!expand_with_flags(flag_spec{}, parameter_body(without_continuations(body)), ctx, out,
 		                       step.status, nothing)) {
-			report("%.*s: bad substitution", static_cast<int>(body.size()), body.data());
+			bad_substitution(body);
 			step.status = expansion_status::expansion_error;
 			_fatal_error = true;
 		}
@@ -1859,7 +1901,7 @@ bool expander::filter_elements(const selection& sel, std::string_view argument,
 		if (i > 0 && joiners != 0)
 			bytes[at++] = sep[0];
 		const std::string_view e = sel.elements[sel.first + i];
-		std::memcpy(bytes + at, e.data(), e.size());
+		copy_bytes(bytes + at, e.data(), e.size());
 		at += e.size();
 		ends[i] = static_cast<uint32_t>(at);
 	}
@@ -1881,7 +1923,8 @@ bool expander::filter_elements(const selection& sel, std::string_view argument,
 		begin = end;
 		if (pattern_match(pat, e))
 			continue;
-		std::memmove(bytes + write, e.data(), e.size());
+		if (!e.empty())
+			std::memmove(bytes + write, e.data(), e.size());
 		write += e.size();
 		ends[kept++] = static_cast<uint32_t>(write);
 	}
@@ -1896,16 +1939,10 @@ bool expander::filter_elements(const selection& sel, std::string_view argument,
 bool expander::report_unset(std::string_view name, bool arithmetic) noexcept {
 	if (!_unset_is_error)
 		return false;
-	// A name arithmetic read: zsh's prefix and status 1.
-	if (arithmetic && _options.on(zsh_opt::opt::zshdiagnostics)) {
-		report_zsh({}, "%.*s: parameter not set", static_cast<int>(name.size()), name.data());
-		_zsh_error = true;
-		_fatal_error = true;
-		return true;
-	}
-	report("%.*s: parameter not set",
-	       static_cast<int>(name.size()), name.data());
-	_fatal_error = true;
+	// zsh's prefix and its error abort, status 1, for a name arithmetic read
+	// and an expansion alike.
+	(void)arithmetic;
+	fail("%.*s: parameter not set", static_cast<int>(name.size()), name.data());
 	return true;
 }
 
@@ -2512,6 +2549,16 @@ bool expander::expand_unnamed(std::string_view pbody, expand_context ctx,
 	    ((pbody[0] == '$' && (pbody[1] == '{' || pbody[1] == '(')) || pbody[0] == '"' ||
 	     pbody[0] == '#'))
 		return expand_with_flags(flag_spec{}, pbody, ctx, out, status, no_content);
+	// A name, its subscripts, and one of zsh's operators no name-first parse
+	// takes: `::=`, `:|`, `:*`, `:^`, `:^^` (see parse_parameter).
+	if (zsh_forms && !pbody.empty()) {
+		const size_t n = parameter_name_length(pbody);
+		size_t at = n;
+		if (n != 0 && at < pbody.size() && pbody[at] == '[')
+			at = subscript_run(pbody, at, false);
+		if (n != 0 && at != std::string_view::npos && at + 1 < pbody.size() && pbody[at] == ':')
+			return expand_with_flags(flag_spec{}, pbody, ctx, out, status, no_content);
+	}
 	return false;
 }
 
@@ -2550,8 +2597,20 @@ bool expander::indirect_target(std::string_view name, std::string_view& target) 
 		return false;
 	std::string_view value;
 	bool is_array = false;
-	if (!lookup_parameter(name, value, is_array) || is_array)
+	if (!lookup_parameter(name, value, is_array))
 		return false;
+	if (is_array) [[unlikely]] {
+		// zsh names the first element's parameter, and refuses an Array of
+		// more than one in a nested level.
+		parameter_value v;
+		if (!_params.lookup_value(name, v) || !v.is_array || v.is_hash || v.elements.count == 0)
+			return false;
+		if (v.elements.count > 1 && _keep_elements) {
+			fail("parameter name reference used with array");
+			return false;
+		}
+		value = v.elements[0];
+	}
 	const size_t n = value.empty() ? 0 : parameter_name_length(value);
 	if (n == 0)
 		return false;
@@ -2563,7 +2622,7 @@ bool expander::indirect_target(std::string_view name, std::string_view& target) 
 	}
 	// Pinned: expanding the rebuilt text may write the variable that holds it.
 	char* const copy = _blocks.take(value.size(), 1);
-	std::memcpy(copy, value.data(), value.size());
+	copy_bytes(copy, value.data(), value.size());
 	target = {copy, value.size()};
 	return true;
 }
@@ -2576,11 +2635,11 @@ expansion_status expander::expand_rebuilt(std::string_view prefix, std::string_v
 	block[0] = '$';
 	block[1] = '{';
 	size_t w = 2;
-	std::memcpy(block + w, prefix.data(), prefix.size());
+	copy_bytes(block + w, prefix.data(), prefix.size());
 	w += prefix.size();
-	std::memcpy(block + w, target.data(), target.size());
+	copy_bytes(block + w, target.data(), target.size());
 	w += target.size();
-	std::memcpy(block + w, rest.data(), rest.size());
+	copy_bytes(block + w, rest.data(), rest.size());
 	block[n - 1] = '}';
 	return expand_text(std::string_view{block, n}, ctx, out);
 }
@@ -2724,7 +2783,7 @@ bool is_printable(unsigned char c) noexcept {
 std::string_view expander::pin(std::string_view bytes) noexcept {
 	char* const block = _blocks.take(bytes.empty() ? 1 : bytes.size(), 1);
 	if (!bytes.empty())
-		std::memcpy(block, bytes.data(), bytes.size());
+		copy_bytes(block, bytes.data(), bytes.size());
 	return {block, bytes.size()};
 }
 
@@ -2738,10 +2797,10 @@ std::string_view expander::join_words(const word_list& words, std::string_view s
 	size_t at = 0;
 	for (size_t i = 0; i < words.size(); ++i) {
 		if (i > 0) {
-			std::memcpy(block + at, sep.data(), sep.size());
+			copy_bytes(block + at, sep.data(), sep.size());
 			at += sep.size();
 		}
-		std::memcpy(block + at, words[i].data(), words[i].size());
+		copy_bytes(block + at, words[i].data(), words[i].size());
 		at += words[i].size();
 	}
 	return {block, at};
@@ -3143,8 +3202,8 @@ std::string_view expander::match_operator(std::string_view word, std::string_vie
 		if (!first_piece)
 			built.push(' ');
 		first_piece = false;
-		std::memcpy(built.extend(a.size()), a.data(), a.size());
-		std::memcpy(built.extend(b.size()), b.data(), b.size());
+		copy_bytes(built.extend(a.size()), a.data(), a.size());
+		copy_bytes(built.extend(b.size()), b.data(), b.size());
 	};
 	const auto add_number = [&](size_t n) {
 		char digits[24];
@@ -3175,7 +3234,7 @@ std::string_view expander::replace_flagged(std::string_view word, std::string_vi
                                            const flag_spec& f) noexcept {
 	tl::arena_array<char> built{_pool, 64};
 	const auto put = [&](std::string_view piece) {
-		std::memcpy(built.extend(piece.size()), piece.data(), piece.size());
+		copy_bytes(built.extend(piece.size()), piece.data(), piece.size());
 	};
 	// The end of the match at `s` - shortest or longest - or no_match.
 	const auto match_at = [&](size_t s) {
@@ -3378,13 +3437,118 @@ bool expander::expand_flagged(std::string_view pbody, expand_context ctx,
 			return true;  // an argument's arithmetic, reported
 		}
 		// zsh's words, the position 1-based in `${...}` as written.
-		report("error in flags near position %zu in '${%.*s}'", at + 3,
+		fail("error in flags near position %zu in '${%.*s}'", at + 3,
 		       static_cast<int>(pbody.size()), pbody.data());
 		status = expansion_status::expansion_error;
 		_fatal_error = true;
 		return true;
 	}
 	return expand_with_flags(f, pbody.substr(at + 1), ctx, out, status, no_content);
+}
+
+void expander::fail(const char* fmt, ...) noexcept {
+	std::va_list args;
+	va_start(args, fmt);
+	if (_options.on(zsh_opt::opt::zshdiagnostics)) {
+		write_zsh_prefix(stderr, {});
+		std::vfprintf(stderr, fmt, args);
+		std::fputc('\n', stderr);
+		_zsh_error = true;
+	} else {
+		vreport(fmt, args);
+	}
+	va_end(args);
+	_fatal_error = true;
+}
+
+// `${x?message}` fired. zsh exits a script for it even from inside an
+// `eval`, status 1; an interactive shell abandons the line.
+void expander::report_unset_message(std::string_view name, std::string_view message) noexcept {
+	fail("%.*s: %.*s", static_cast<int>(name.size()), name.data(), static_cast<int>(message.size()),
+	     message.data());
+	_zsh_exit = _zsh_error;
+}
+
+// bash's `${x^}: bad substitution`, or zsh's bare `bad substitution`.
+void expander::bad_substitution(std::string_view body) noexcept {
+	if (_options.on(zsh_opt::opt::zshdiagnostics))
+		fail("bad substitution");
+	else
+		fail("%.*s: bad substitution", static_cast<int>(body.size()), body.data());
+}
+
+// zsh's operators on two Arrays (zshexpn): `${a:|b}` the words of `a` not in
+// the Array `b`, `${a:*b}` those in it, `${a:^b}` the two zipped up to the
+// shorter's end and `${a:^^b}` up to the longer's, the shorter repeated. `b`
+// is a NAME, never expanded: an Array's elements, and for the two set
+// operators nothing for anything else; a zip takes a scalar as one word.
+// `words` holds `a`'s words, joined already when they are in double quotes.
+bool expander::combine_arrays(std::string_view spec, std::string_view name, bool found,
+                              word_list& words, bool& is_array, expansion_status& status) noexcept {
+	const char op = spec[0];
+	const bool repeat = op == '^' && spec.size() > 1 && spec[1] == '^';
+	const std::string_view other_name = spec.substr(repeat ? 2 : 1);
+	bool identifier = true;
+	for (const char c : other_name)
+		identifier = identifier && lesh::string_utils::is_valid_var_name_non_first_char(
+		                               static_cast<unsigned char>(c));
+	if (!identifier) {
+		fail("not an identifier: %.*s", static_cast<int>(other_name.size()), other_name.data());
+		status = expansion_status::expansion_error;
+		return false;
+	}
+	if (!found) {
+		if (!name.empty() && report_unset(name)) {
+			status = expansion_status::parameter_unset;
+			return false;
+		}
+		words.truncate(0);
+	}
+	word_list other{_pool, 8};
+	bool other_array = false;
+	bool other_found = false;
+	bool as_fields = false;
+	if (!fetch_parameter(other_name, {}, false, other, other_array, other_found, as_fields, status))
+		return false;
+	if (!other_found && op == '^' && report_unset(other_name)) {
+		status = expansion_status::parameter_unset;
+		return false;
+	}
+	if (op != '^') {
+		if (!other_array)
+			other.truncate(0);
+		size_t kept = 0;
+		for (size_t i = 0; i < words.size(); ++i) {
+			bool in_other = false;
+			for (size_t j = 0; j < other.size() && !in_other; ++j)
+				in_other = other[j] == words[i];
+			if (in_other == (op == '*'))
+				words[kept++] = words[i];
+		}
+		words.truncate(kept);
+		return true;
+	}
+	const size_t a = words.size();
+	const size_t b = other.size();
+	size_t pairs = a < b ? a : b;
+	if (repeat && a != 0 && b != 0)
+		pairs = a > b ? a : b;
+	word_list zipped{_pool, 2 * pairs + 1};
+	if (repeat && (a == 0 || b == 0)) {
+		// `:^^` with one side empty is the other side.
+		for (const std::string_view w : a == 0 ? other : words)
+			zipped.push(w);
+	} else {
+		for (size_t i = 0; i < pairs; ++i) {
+			zipped.push(words[i % a]);
+			zipped.push(other[i % b]);
+		}
+	}
+	words.truncate(0);
+	for (const std::string_view w : zipped)
+		words.push(w);
+	is_array = true;
+	return true;
 }
 
 namespace {
@@ -3411,7 +3575,7 @@ void dollar_escape(unsigned char c, bool control, tl::arena_array<char>& out) {
 		n = std::snprintf(buf, sizeof(buf), "\\C-%c", c == 0x7f ? '?' : static_cast<char>(c + '@'));
 	else
 		n = std::snprintf(buf, sizeof(buf), "\\%03o", c);
-	std::memcpy(out.extend(static_cast<size_t>(n)), buf, static_cast<size_t>(n));
+	copy_bytes(out.extend(static_cast<size_t>(n)), buf, static_cast<size_t>(n));
 }
 
 // zsh's `(q)`: a backslash before every byte the shell reads specially, and
@@ -3505,10 +3669,10 @@ void quote_minimal(std::string_view w, bool extended, tl::arena_array<char>& out
 			special = special || is_shell_special(c) || !is_printable(static_cast<unsigned char>(c));
 		if (special) {
 			out.push('\'');
-			std::memcpy(out.extend(run.size()), run.data(), run.size());
+			copy_bytes(out.extend(run.size()), run.data(), run.size());
 			out.push('\'');
 		} else {
-			std::memcpy(out.extend(run.size()), run.data(), run.size());
+			copy_bytes(out.extend(run.size()), run.data(), run.size());
 		}
 		if (quote == std::string_view::npos)
 			break;
@@ -3535,7 +3699,7 @@ bool remove_quotes(std::string_view w, tl::arena_array<char>& out, char& unmatch
 				return false;
 			}
 			const std::string_view in = w.substr(i + 1, close - i - 1);
-			std::memcpy(out.extend(in.size()), in.data(), in.size());
+			copy_bytes(out.extend(in.size()), in.data(), in.size());
 			i = close;
 			continue;
 		}
@@ -3588,7 +3752,7 @@ void make_visible(std::string_view w, tl::arena_array<char>& out) {
 		if (c >= 0x80) {
 			const size_t n = grapheme::character_length(w, i);
 			if (n > 1) {
-				std::memcpy(out.extend(n), w.data() + i, n);
+				copy_bytes(out.extend(n), w.data() + i, n);
 				i += n;
 				continue;
 			}
@@ -3697,7 +3861,7 @@ void process_escapes(std::string_view w, std::string_view options, tl::arena_arr
 					utf8[n++] = static_cast<char>(0x80 | ((value >> 6) & 0x3f));
 					utf8[n++] = static_cast<char>(0x80 | (value & 0x3f));
 				}
-				std::memcpy(out.extend(n), utf8, n);
+				copy_bytes(out.extend(n), utf8, n);
 				break;
 			}
 			default:
@@ -4084,6 +4248,10 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 				}
 			} else {
 				named = indirect_target(name, target);
+				if (_fatal_error) [[unlikely]] {
+					status = expansion_status::expansion_error;
+					return true;
+				}
 			}
 			if (!named) {
 				name = {};
@@ -4114,7 +4282,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 			_blocks.take((words.size() == 0 ? 1 : words.size()) * sizeof(uint32_t), alignof(uint32_t)));
 		size_t w_at = 0;
 		for (size_t i = 0; i < words.size(); ++i) {
-			std::memcpy(bytes + w_at, words[i].data(), words[i].size());
+			copy_bytes(bytes + w_at, words[i].data(), words[i].size());
 			w_at += words[i].size();
 			ends[i] = static_cast<uint32_t>(w_at);
 		}
@@ -4182,8 +4350,18 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 		joined = true;
 	}
 
-	// 7: the operator, on each word.
+	// 7: the operator, on each word - or zsh's operators on two whole
+	// Arrays, out of line.
 	if (!after.empty()) {
+		if (after[0] == ':' && after.size() > 1 &&
+		    (after[1] == '|' || after[1] == '*' || after[1] == '^')) [[unlikely]] {
+			if (!combine_arrays(after.substr(1), name, found, words, is_array, status))
+				return true;
+			// A zip's words stay apart inside double quotes, as a split's do.
+			if (after[1] == '^')
+				operand_split = true;
+			goto operated;
+		}
 		parsed_parameter p;
 		bool always_assign = false;
 		if (after.starts_with("::=")) {
@@ -4193,7 +4371,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 		} else {
 			char* const block = _blocks.take(after.size() + 1, 1);
 			block[0] = 'x';
-			std::memcpy(block + 1, after.data(), after.size());
+			copy_bytes(block + 1, after.data(), after.size());
 			p = parse_parameter(std::string_view{block, after.size() + 1});
 			if (!p.subscripts.empty())
 				p.op = param_op::invalid;
@@ -4206,7 +4384,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 			char* const block = _blocks.take(rest.size() + 3, 1);
 			block[0] = '$';
 			block[1] = '{';
-			std::memcpy(block + 2, rest.data(), rest.size());
+			copy_bytes(block + 2, rest.data(), rest.size());
 			block[rest.size() + 2] = '}';
 			words.truncate(0);
 			const expansion_status s =
@@ -4305,8 +4483,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 								? (p.colon ? std::string_view{"parameter not set or null"}
 								           : std::string_view{"parameter not set"})
 								: expand_to_value(p.argument, brace_ctx(ctx));
-						report("%.*s: %.*s", static_cast<int>(name.size()), name.data(),
-						       static_cast<int>(message.size()), message.data());
+						report_unset_message(name, message);
 						status = expansion_status::parameter_unset;
 						_fatal_error = true;
 						return true;
@@ -4430,6 +4607,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 			}
 		}
 	}
+operated:
 
 	// 9: the length - of the words, or with `(c)` of their characters as if
 	// joined by blanks, or with `(w)`/`(W)` of the words a split makes.
@@ -4603,7 +4781,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 				char unmatched = 0;
 				if (!remove_quotes(words[i], built, unmatched)) {
 					if (f.report_errors) {
-						report("unmatched %c", unmatched);
+						fail("unmatched %c", unmatched);
 						status = expansion_status::expansion_error;
 						_fatal_error = true;
 						return true;
@@ -4646,7 +4824,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 				b.push('~');
 				w.remove_prefix(home.size());
 			}
-			std::memcpy(b.extend(w.size()), w.data(), w.size());
+			copy_bytes(b.extend(w.size()), w.data(), w.size());
 		});
 	}
 	// 16: visible.
@@ -4760,27 +4938,27 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 						b.push(fill.empty() ? ' ' : fill[fill.size() - 1 - from_word % fill.size()]);
 					}
 					const std::string_view shown = first.substr(first.size() - first_n);
-					std::memcpy(b.extend(shown.size()), shown.data(), shown.size());
+					copy_bytes(b.extend(shown.size()), shown.data(), shown.size());
 				}
-				std::memcpy(b.extend(left_part.size()), left_part.data(), left_part.size());
+				copy_bytes(b.extend(left_part.size()), left_part.data(), left_part.size());
 			} else {
-				std::memcpy(b.extend(left_part.size()), left_part.data(), left_part.size());
+				copy_bytes(b.extend(left_part.size()), left_part.data(), left_part.size());
 			}
 			if (f.right.on) {
 				if (right_chars >= right_width) {
 					right_part = right_part.substr(0, grapheme::advance_characters(right_part, 0, right_width));
-					std::memcpy(b.extend(right_part.size()), right_part.data(), right_part.size());
+					copy_bytes(b.extend(right_part.size()), right_part.data(), right_part.size());
 				} else {
-					std::memcpy(b.extend(right_part.size()), right_part.data(), right_part.size());
+					copy_bytes(b.extend(right_part.size()), right_part.data(), right_part.size());
 					const size_t pad = right_width - right_chars;
 					const std::string_view first = f.right.has_first ? f.right.first : std::string_view{};
 					const size_t first_n = first.size() < pad ? first.size() : pad;
-					std::memcpy(b.extend(first_n), first.data(), first_n);
+					copy_bytes(b.extend(first_n), first.data(), first_n);
 					for (size_t k = 0; k < pad - first_n; ++k)
 						b.push(fill_char(f.right.fill, k));
 				}
 			} else {
-				std::memcpy(b.extend(right_part.size()), right_part.data(), right_part.size());
+				copy_bytes(b.extend(right_part.size()), right_part.data(), right_part.size());
 			}
 		});
 	}
@@ -4800,7 +4978,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 	std::string_view name, bool found, std::string_view body, expand_context ctx,
 	tl::arena_array<std::string_view>& out, bool& nothing) noexcept {
 	if (!modifiers_on()) {
-		report("%.*s: bad substitution", static_cast<int>(body.size()), body.data());
+		bad_substitution(body);
 		_fatal_error = true;
 		return expansion_status::expansion_error;
 	}
@@ -4809,7 +4987,7 @@ bool expander::expand_with_flags(const flag_spec& f, std::string_view rest, expa
 	expansion_status status = expansion_status::ok;
 	if (!expand_with_flags(flag_spec{}, parameter_body(without_continuations(body)), ctx, out, status,
 	                       nothing)) {
-		report("%.*s: bad substitution", static_cast<int>(body.size()), body.data());
+		bad_substitution(body);
 		_fatal_error = true;
 		return expansion_status::expansion_error;
 	}
@@ -4885,7 +5063,7 @@ expansion_status expander::expand_switched(std::string_view spec, bool braced,
 	size_t w = 1;
 	if (braced)
 		block[w++] = '{';
-	std::memcpy(block + w, rest.data(), rest.size());
+	copy_bytes(block + w, rest.data(), rest.size());
 	if (braced)
 		block[n - 1] = '}';
 	const std::string_view inner{block, n};
@@ -4923,6 +5101,17 @@ size_t expander::expand_unbraced_switch(std::string_view text, size_t at, expand
                                         expansion_status& status) noexcept {
 	if (_options.on(zsh_opt::opt::posixidentifiers))
 		return 0;
+	if (text[at] == '+') {
+		// zsh's unbraced `$+name` and `$+name[sub]`: `${+name...}`.
+		if (at + 1 >= text.size() || text[at + 1] == '=' || text[at + 1] == '~')
+			return 0;
+		const size_t e = switched_unbraced_end(text, at + 1, ctx.double_quoted);
+		if (e == 0 || !expand_is_set(text.substr(at + 1, e - at - 1)))
+			return 0;
+		if (_fatal_error)
+			status = expansion_status::expansion_error;
+		return e;
+	}
 	const size_t e = switched_unbraced_end(text, at, ctx.double_quoted);
 	if (e == 0)
 		return 0;
@@ -5006,7 +5195,7 @@ std::string_view expander::int_to_scratch(int value) noexcept {
 	const int n = std::snprintf(digits, sizeof(digits), "%d", value);
 	const size_t len = n > 0 ? static_cast<size_t>(n) : 0;
 	char* block = _blocks.take(len == 0 ? 1 : len, 1);
-	std::memcpy(block, digits, len);
+	copy_bytes(block, digits, len);
 	return {block, len};
 }
 
@@ -5022,7 +5211,7 @@ std::string_view expander::pin_value(std::string_view value,
 	if (value.empty() || is_plain_text(word))
 		return value;
 	char* block = _blocks.take(value.size(), 1);
-	std::memcpy(block, value.data(), value.size());
+	copy_bytes(block, value.data(), value.size());
 	return {block, value.size()};
 }
 
@@ -5089,11 +5278,12 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 				// option that keeps `$#x` POSIX's, so the sh, ksh and bash presets
 				// print `$=x` as dash and bash do.
 				if (body.size() == 1 && body[0] == '$' && seg.offset + 1 < text.size() &&
-				    (text[seg.offset + 1] == '=' || text[seg.offset + 1] == '~')) [[unlikely]] {
+				    (text[seg.offset + 1] == '=' || text[seg.offset + 1] == '~' ||
+				     text[seg.offset + 1] == '+')) [[unlikely]] {
 					const size_t e = expand_unbraced_switch(text, seg.offset + 1, ctx, out, status);
 					if (e != 0) {
 						lx.seek(static_cast<uint32_t>(e));
-						segment_is_content = false;
+						segment_is_content = text[seg.offset + 1] == '+';
 						break;
 					}
 				}
@@ -5247,9 +5437,44 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 			case token_kind::seg_parameter: {
 				const std::string_view pbody =
 					parameter_body(without_continuations(body));
+				if (_options.on(zsh_opt::opt::rcexpandparam)) [[unlikely]] {
+					if (expand_rc_option(text, seg.offset, seg.length, body, pbody, ctx, out,
+					                     status)) {
+						lx.seek(static_cast<uint32_t>(text.size()));
+						segment_is_content = false;
+						break;
+					}
+				}
 				parsed_parameter p = parse_parameter(pbody);
 
 				if (p.op == param_op::invalid) [[unlikely]] {
+					// zsh's `${^a}`: an element per word; `${^^a}` turns
+					// rcexpandparam off for the one expansion, and in quotes
+					// neither does anything.
+					if (pbody.size() > 1 && pbody[0] == '^' &&
+					    !_options.on(zsh_opt::opt::posixidentifiers)) {
+						if (pbody[1] != '^' && ctx.fields && !ctx.double_quoted) {
+							expand_rc(text, seg.offset + seg.length, pbody.substr(1), ctx, out,
+							          status);
+							lx.seek(static_cast<uint32_t>(text.size()));
+							segment_is_content = false;
+							break;
+						}
+						const std::string_view spec = pbody.substr(pbody[1] == '^' ? 2 : 1);
+						char* const plain = _blocks.take(spec.size() + 3, 1);
+						plain[0] = '$';
+						plain[1] = '{';
+						copy_bytes(plain + 2, spec.data(), spec.size());
+						plain[spec.size() + 2] = '}';
+						const bool was_off = _rc_off;
+						_rc_off = pbody[1] == '^';
+						const expansion_status s =
+							expand_text(std::string_view{plain, spec.size() + 3}, ctx, out);
+						_rc_off = was_off;
+						if (s != expansion_status::ok)
+							status = s;
+						break;
+					}
 					// A body the parse refuses may be one of the forms that do not
 					// open with a name - `${=x}`, `${~x}` (#351), `${!a[@]}` (#348) -
 					// asked out of line, so they cost the common path nothing.
@@ -5262,8 +5487,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 					// bash's words. Fatal, as it is in dash, bash and zsh alike: the
 					// script asked for something lesh cannot give, and substituting
 					// anything at all would be a guess (#239).
-					report("%.*s: bad substitution", static_cast<int>(body.size()),
-					       body.data());
+					bad_substitution(body);
 					status = expansion_status::expansion_error;
 					_fatal_error = true;
 					break;
@@ -5545,9 +5769,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 							const std::string_view message =
 								p.argument.empty() ? fallback
 								                   : expand_to_value(p.argument, brace_ctx(ctx));
-							report("%.*s: %.*s",
-							       static_cast<int>(p.name.size()), p.name.data(),
-							       static_cast<int>(message.size()), message.data());
+							report_unset_message(p.name, message);
 							// Fatal to a non-interactive shell, whatever `set -u` says:
 							// `${x?}` is the caller ASKING for the shell to stop. Until
 							// this was recorded the message was printed and the command
@@ -5804,7 +6026,7 @@ expansion_status expander::expand_text(std::string_view text, expand_context ctx
 						// drop the byte and keep the rest (#273 B-17), before the newline
 						// strip, so `a\n\0` loses its newline too. Compacted in place: the
 						// capture is this frame's own.
-						if (std::memchr(result.data(), '\0', result.size()) != nullptr) {
+						if (!result.empty() && std::memchr(result.data(), '\0', result.size()) != nullptr) {
 							char* const bytes = captured.data();
 							size_t kept = 0;
 							for (size_t at = 0; at < result.size(); ++at)
@@ -5952,6 +6174,144 @@ std::string_view expander::expand_value(std::string_view text,
 	return expand_to_value(text, ctx);
 }
 
+// Under rcexpandparam, a named parameter, braced or not and with its
+// subscripts, goes to expand_rc. False for anything else - `$1`, `${#x}`,
+// `${^x}`, a quoted one - which goes its usual way.
+bool expander::expand_rc_option(std::string_view text, size_t at, size_t length,
+                                std::string_view body, std::string_view pbody, expand_context ctx,
+                                tl::arena_array<std::string_view>& out,
+                                expansion_status& status) noexcept {
+	if (!ctx.fields || ctx.double_quoted || _rc_off)
+		return false;
+	std::string_view spec;
+	size_t end = at + length;
+	if (body.size() > 1 && body[1] == '{') {
+		if (pbody.empty() || (pbody[0] != '(' && !lesh::string_utils::is_valid_var_name_first_char(
+		                                            static_cast<unsigned char>(pbody[0]))))
+			return false;
+		spec = pbody;
+	} else {
+		if (body.size() < 2 ||
+		    !lesh::string_utils::is_valid_var_name_first_char(static_cast<unsigned char>(body[1])))
+			return false;
+		// Unbraced, the spec runs on past the segment: `$a[2,3]`.
+		end = switched_unbraced_end(text, at + 1, false);
+		if (end <= at + 1)
+			return false;
+		spec = text.substr(at + 1, end - at - 1);
+	}
+	expand_rc(text, end, spec, ctx, out, status);
+	return true;
+}
+
+void expander::expand_isolated(std::string_view text, expand_context ctx,
+                               tl::arena_array<std::string_view>& out,
+                               expansion_status& status) noexcept {
+	tl::arena_array<char>* const outer_current = _current;
+	const bool outer_started = _field_started;
+	const bool outer_globbable = _field_globbable;
+	tl::arena_array<char>* const outer_pattern = _pattern;
+	tl::arena_array<std::string_view>* const outer_pattern_fields = _pattern_fields;
+	const bool outer_escaped = _field_escaped;
+	const split_run outer_run = _run;
+	const bool outer_run_closed = _run_closed_a_field;
+
+	tl::arena_array<char> accumulator{_pool, 64};
+	_current = &accumulator;
+	_field_started = false;
+	_field_globbable = false;
+	_pattern = nullptr;
+	_pattern_fields = nullptr;
+	_field_escaped = false;
+	_run = split_run::none;
+	_run_closed_a_field = false;
+
+	const expansion_status s = expand_text(text, ctx, out);
+	if (s != expansion_status::ok)
+		status = s;
+	std::ignore = finish_field(out);
+	const bool globbable = _field_globbable;
+
+	_current = outer_current;
+	_field_started = outer_started;
+	_field_globbable = outer_globbable || globbable;
+	_pattern = outer_pattern;
+	_pattern_fields = outer_pattern_fields;
+	_field_escaped = outer_escaped;
+	_run = outer_run;
+	_run_closed_a_field = outer_run_closed;
+}
+
+// zsh's rule: every element takes the field being built before it and the
+// first field of what follows, and the rest of what follows stands alone -
+// unless what follows is itself rc-expanded, and then the two multiply.
+// An empty element list takes the whole word with it.
+void expander::expand_rc(std::string_view text, size_t end, std::string_view elements,
+                         expand_context ctx, tl::arena_array<std::string_view>& out,
+                         expansion_status& status) noexcept {
+	// The elements, empty ones kept: `"${(@)spec}"`, the flags joined.
+	const bool flagged = !elements.empty() && elements[0] == '(';
+	const std::string_view open = flagged ? "\"${(@" : "\"${(@)";
+	const std::string_view spec = flagged ? elements.substr(1) : elements;
+	const size_t n = open.size() + spec.size() + 2;
+	char* const quoted = _blocks.take(n, 1);
+	copy_bytes(quoted, open.data(), open.size());
+	copy_bytes(quoted + open.size(), spec.data(), spec.size());
+	quoted[n - 2] = '}';
+	quoted[n - 1] = '"';
+	tl::arena_array<std::string_view> values{_pool, 8};
+	expand_isolated(std::string_view{quoted, n}, ctx, values, status);
+	if (_fatal_error)
+		return;
+
+	const std::string_view rest = text.substr(end);
+	tl::arena_array<std::string_view> after{_pool, 4};
+	_rc_used = false;
+	if (!rest.empty())
+		expand_isolated(rest, ctx, after, status);
+	const bool multiply = _rc_used;
+	_rc_used = true;
+
+	if (values.empty()) {
+		_current->truncate(0);
+		if (_pattern != nullptr)
+			_pattern->truncate(0);
+		_field_started = false;
+		_field_escaped = false;
+		return;
+	}
+	const size_t p = _current->size();
+	char* const prefix = _blocks.take(p == 0 ? 1 : p, 1);
+	copy_bytes(prefix, _current->data(), p);
+	const std::string_view before{prefix, p};
+	if (_pattern != nullptr)
+		_pattern->truncate(0);
+	_field_escaped = false;
+	const auto emit = [&](std::string_view head, std::string_view value, std::string_view tail) {
+		_current->truncate(0);
+		if (head.size() + value.size() + tail.size() == 0)
+			return;
+		copy_bytes(_current->extend(head.size()), head.data(), head.size());
+		copy_bytes(_current->extend(value.size()), value.data(), value.size());
+		copy_bytes(_current->extend(tail.size()), tail.data(), tail.size());
+		_field_started = true;
+		std::ignore = finish_field(out);
+	};
+	if (multiply && !after.empty()) {
+		for (const std::string_view v : values)
+			for (const std::string_view a : after)
+				emit(before, v, a);
+	} else {
+		const std::string_view first = after.empty() ? std::string_view{} : after[0];
+		for (const std::string_view v : values)
+			emit(before, v, first);
+		for (size_t i = 1; i < after.size(); ++i)
+			emit({}, after[i], {});
+	}
+	_current->truncate(0);
+	_field_started = false;
+}
+
 std::string_view expander::expand_to_value(std::string_view text,
                                            expand_context ctx) noexcept {
 	// A value is one string, so field splitting and `"$@"`'s field list are both
@@ -5992,7 +6352,7 @@ std::string_view expander::expand_to_value(std::string_view text,
 	const size_t n = accumulator.size();
 	char* block = _blocks.take(n == 0 ? 1 : n, 1);
 	if (n > 0)
-		std::memcpy(block, accumulator.data(), n);
+		copy_bytes(block, accumulator.data(), n);
 
 	_current = outer_current;
 	_field_started = outer_started;
@@ -6112,7 +6472,7 @@ expansion_status expander::expand_word(const syntax::tree& t, syntax::node_index
 std::string_view expander::own_field(std::string_view bytes) noexcept {
 	char* block = _blocks.take(bytes.size() + 1, 1);
 	if (!bytes.empty())
-		std::memcpy(block, bytes.data(), bytes.size());
+		copy_bytes(block, bytes.data(), bytes.size());
 	block[bytes.size()] = '\0';
 	return {block, bytes.size()};
 }
@@ -6348,9 +6708,9 @@ expansion_status expander::brace_word(std::string_view prefix, std::string_view 
 		return expansion_status::ok;
 	}
 	char* block = _blocks.take(n, 1);
-	std::memcpy(block, prefix.data(), prefix.size());
-	std::memcpy(block + prefix.size(), middle.data(), middle.size());
-	std::memcpy(block + prefix.size() + middle.size(), suffix.data(), suffix.size());
+	copy_bytes(block, prefix.data(), prefix.size());
+	copy_bytes(block + prefix.size(), middle.data(), middle.size());
+	copy_bytes(block + prefix.size() + middle.size(), suffix.data(), suffix.size());
 	return expand_braces(std::string_view{block, n}, ctx, out, depth + 1);
 }
 

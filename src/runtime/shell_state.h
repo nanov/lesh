@@ -282,9 +282,11 @@ public:
 	                                std::span<const std::string_view> elements);
 	// ELEMENT WRITES (#283 step 4). An index is 1-based and a negative one counts
 	// back from the end; one that lands at 0 or before the start is refused,
-	// where zsh would prepend. A write past the end fills the gap with empty
-	// elements. An unset name becomes an Array; a scalar is refused, since
-	// assigning a scalar's characters is not built.
+	// where zsh would prepend (the owner's decision, tests/spec_zsh/arrays.spec).
+	// A write past the end fills the gap with empty elements. An unset name
+	// becomes an Array.
+	// A scalar's subscripts are its characters, as zsh's (`x[2]=Z`); under
+	// basharrays it is refused.
 	//
 	// `f[i]=v`.
 	[[nodiscard]] bool set_element(std::string_view name, int64_t index, std::string_view value);
@@ -2113,6 +2115,11 @@ private:
 	// The entry an element write lands in, an Array whatever it was: null, with
 	// the refusal worded, for a readonly name or a scalar.
 	[[nodiscard]] variable* element_target(std::string_view name, bool& created);
+	// A write to a scalar's characters, zsh's `x[2]=Z` (see splice).
+	[[nodiscard]] bool splice_scalar(std::string_view name, std::string_view value, int64_t first,
+	                                 int64_t last, std::string_view with, bool append);
+	[[nodiscard]] bool write_scalar_characters(std::string_view name, int64_t first, int64_t last,
+	                                           std::span<const std::string_view> with, bool append);
 	// Elements [first, last) of `a`, 0-based, replaced by `with`; a `first` past
 	// the end pads with empty elements first. The one primitive every element
 	// write is, so a same-size replace moves no byte it does not have to.

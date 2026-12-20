@@ -1024,9 +1024,9 @@ TEST_F(ExecutorSpawnEquivalence, OperandsWithEffectsKeepTheirLane) {
 	EXPECT_EQ(run("/bin/echo a >${x:=f1}; echo \"[$x]\"; /bin/cat f1\n"
 	              "/bin/echo b >${y?unset}; echo $?\n")
 	              .out,
-	          "[]\na\nscript.sh:2:1: y: unset\n2\n");
+	          "[]\na\nscript.sh:2: y: unset\n1\n");
 	EXPECT_EQ(run("set -u; /bin/echo a >${o:-f}; echo $?; /bin/echo b >$o; echo $?\n").out,
-	          "0\nscript.sh:1:40: o: parameter not set\n2\n");
+	          "0\nscript.sh:1: o: parameter not set\n1\n");
 }
 
 TEST_F(ExecutorSpawnEquivalence, CaptureWithValueOperators) {

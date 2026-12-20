@@ -5,6 +5,7 @@
 #include "runtime/prompt_escapes.h"
 #include "syntax/deparse.h"
 #include "syntax/parser.h"
+#include "substrate/grapheme.h"
 #include "substrate/numeric.h"
 #include "leshtl/decimal.h"
 #include "leshtl/nul_terminated.h"
@@ -69,6 +70,8 @@ tl::string resolve_own_path() {
 // Thread-local because diagnostics are per thread; static storage because the
 // reporter is static.
 thread_local const char* t_refusal = nullptr;
+// element_target's refusal of a scalar, compared by address.
+constexpr const char* kScalarRefusal = "subscript assignment to a scalar is not supported";
 // A refusal that names the value (#262), worded into storage that outlives the
 // call so `report_readonly` can print it.
 thread_local tl::string t_refusal_text;
@@ -2021,7 +2024,7 @@ shell_state::variable* shell_state::element_target(std::string_view name, bool& 
 	if (v == nullptr)
 		return nullptr;
 	if (v->assigned && v->array_slot == 0) {
-		t_refusal = "subscript assignment to a scalar is not supported";
+		t_refusal = kScalarRefusal;
 		return nullptr;
 	}
 	// A hash's subscripts are keys, written through set_key (#365).
@@ -2133,12 +2136,53 @@ bool write_position(int64_t index, size_t count, size_t& out) noexcept {
 
 } // namespace
 
+// zsh's write to a scalar's characters: the text before character `first`,
+// then `with`, then the text from character `last` on - each clamped to the
+// value, so `x[-10]=P` prepends, `x[10]=y` appends, and `x[3,1]=Z` on `abc` is
+// `abZbc`, as zsh has them. `append` puts `with` after character `first`
+// instead of in its place. Out of line: the Array write never comes here.
+[[gnu::noinline, gnu::cold]] bool shell_state::splice_scalar(std::string_view name,
+                                                            std::string_view value, int64_t first,
+                                                            int64_t last, std::string_view with,
+                                                            bool append) {
+	const auto n = static_cast<int64_t>(grapheme::characters(value));
+	const int64_t start = first < 0 ? n + 1 + first : first;
+	const int64_t stop = last < 0 ? n + 1 + last : last;
+	if (first == 0) {
+		t_refusal = "assignment to invalid subscript range";
+		return false;
+	}
+	const auto at = [&](int64_t chars) {
+		chars = chars < 0 ? 0 : chars > n ? n : chars;
+		return grapheme::advance_characters(value, 0, static_cast<size_t>(chars));
+	};
+	const size_t tail = append ? at(start) : at(stop);
+	tl::string out{value.substr(0, append ? tail : at(start - 1))};
+	out.append(with);
+	out.append(value.substr(tail));
+	return set(name, out.view());
+}
+
+// The write element_target refused because the name is a scalar, done to its
+// characters where zsh does that: one value, and not under basharrays.
+[[gnu::noinline, gnu::cold]] bool shell_state::write_scalar_characters(
+	std::string_view name, int64_t first, int64_t last, std::span<const std::string_view> with,
+	bool append) {
+	std::string_view scalar;
+	if (t_refusal != kScalarRefusal || with.size() != 1 ||
+	    opts().on(zsh_opt::opt::basharrays) || !lookup(name, scalar))
+		return false;
+	t_refusal = nullptr;
+	const tl::string held{scalar};
+	return splice_scalar(name, held.view(), first, last, with[0], append);
+}
+
 bool shell_state::splice(std::string_view name, int64_t first, int64_t last,
                          std::span<const std::string_view> with) {
 	bool created = false;
 	variable* v = element_target(name, created);
 	if (v == nullptr)
-		return false;
+		return write_scalar_characters(name, first, last, with, false);
 	array_storage& a = storage_of(*v);
 	const size_t count = a.ends.size();
 	size_t from = 0;
@@ -2168,7 +2212,12 @@ bool shell_state::set_element(std::string_view name, int64_t index, std::string_
 bool shell_state::append_element(std::string_view name, int64_t index, std::string_view value) {
 	parameter_value now;
 	tl::string joined;
-	if (lookup_value(name, now) && now.is_array) {
+	const bool set = lookup_value(name, now);
+	if (set && !now.is_array && !now.is_hash && !opts().on(zsh_opt::opt::basharrays)) [[unlikely]] {
+		const tl::string held{now.scalar};
+		return splice_scalar(name, held.view(), index, index, value, true);
+	}
+	if (set && now.is_array) {
 		const int64_t count = now.elements.count;
 		const int64_t i = index < 0 ? count + 1 + index : index;
 		if (i >= 1 && i <= count)

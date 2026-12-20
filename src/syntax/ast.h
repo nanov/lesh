@@ -211,6 +211,9 @@ enum extended_assignment_flags : uint32_t {
 	// f=(a b)`, `typeset f[2]=x`. Read after the command name, as zsh reads
 	// them, and handed to the builtin rather than assigned before it runs.
 	extended_operand = 1u << 3,
+	// A word of the list opens with `[`, so it may be zsh's `[key]=value`: the
+	// executor looks closer only then, and a list without one pays a bit test.
+	extended_bracket = 1u << 4,
 };
 
 // Whether a command word, as written, names a declaration builtin whose
