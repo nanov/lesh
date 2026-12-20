@@ -121,6 +121,15 @@ public:
 		(void)answer;
 		return false;
 	}
+
+	// A window of a panel's rows (ADR-0023, #381): `want_picker`'s door for
+	// every panel with a source. False when the host has no such source, which
+	// closes the panel; NOT PURE, and the default is "no such source".
+	[[nodiscard]] virtual bool carry_out(const want_panel& what, panel_rows& answer) {
+		(void)what;
+		(void)answer;
+		return false;
+	}
 };
 
 } // namespace lesh::leshper

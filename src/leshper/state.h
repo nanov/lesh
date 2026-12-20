@@ -3,6 +3,7 @@
 #include "leshper/completion_settings.h"
 #include "leshper/decoration.h"
 #include "leshper/kill_store.h"
+#include "leshper/panel_state.h"
 #include "leshper/proposal.h"
 #include "leshper/text.h"
 #include "leshper/undo.h"
@@ -692,6 +693,10 @@ struct state {
 	// Ctrl-R's picker (#251). Its input half is in `operator==`; see the type.
 	picker_state picker;
 
+	// The open panels (ADR-0023, #381): the input half compared, the host's
+	// row windows not - the picker's split, see the type.
+	panel_set panels;
+
 	// The one kill store (#99 answer 3, spec §6.5): emacs's kill ring and vi's
 	// unnamed register, keyed, with the unnamed key as the default.
 	//
@@ -843,7 +848,7 @@ struct state {
 	friend bool operator==(const state& a, const state& b) noexcept {
 		return a.buffer == b.buffer && a.cursor == b.cursor && a._selected == b._selected
 		    && a.keymaps == b.keymaps && a.pending == b.pending
-		    && a.pager == b.pager && a.picker == b.picker && a.gen == b.gen && a.undo == b.undo
+		    && a.pager == b.pager && a.picker == b.picker && a.panels == b.panels && a.gen == b.gen && a.undo == b.undo
 		    && a.kills == b.kills && a.repeat == b.repeat
 		    && a.columns == b.columns && a.rows == b.rows;
 	}

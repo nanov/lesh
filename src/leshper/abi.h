@@ -925,6 +925,133 @@ int32_t lesh_picker_status(lesh_editor* editor, int32_t* open_out, uint32_t* sou
 int32_t lesh_picker_query(lesh_editor* editor, char* out, size_t capacity, size_t* length_out);
 
 /* ------------------------------------------------------------------------- */
+/* Panels (ADR-0023, #381)                                                    */
+/*                                                                            */
+/* One primitive for everything that is not the edit line: a window config    */
+/* (data) over a component tree (data), placed below or above the line or     */
+/* floating at an anchor, driven by a keymap layer of its own. A definition is */
+/* config time, on the registry; opening one and the verbs a key runs inside  */
+/* it are per keystroke, on the editor, and act on the FOCUSED panel (or the   */
+/* last one opened when none is focusable). Rows come from the host through   */
+/* `want_panel`, the picker's lane. The pager, picker and overlay verbs above  */
+/* are unchanged.                                                              */
+/* ------------------------------------------------------------------------- */
+
+#define LESH_PANEL_BELOW 0u
+#define LESH_PANEL_ABOVE 1u
+#define LESH_PANEL_FLOAT 2u
+
+/* What a float's `row`/`col` are offsets from. */
+#define LESH_PANEL_RELATIVE_CURSOR 0u
+#define LESH_PANEL_RELATIVE_WORD_START 1u
+#define LESH_PANEL_RELATIVE_LINE 2u
+#define LESH_PANEL_RELATIVE_PROMPT 3u
+
+/* Which corner of a float sits on the anchor point. */
+#define LESH_PANEL_ANCHOR_NW 0u
+#define LESH_PANEL_ANCHOR_NE 1u
+#define LESH_PANEL_ANCHOR_SW 2u
+#define LESH_PANEL_ANCHOR_SE 3u
+
+/* The border: THEME keeps the theme's chrome; the rest override it. */
+#define LESH_PANEL_BORDER_THEME 0u
+#define LESH_PANEL_BORDER_NONE 1u
+#define LESH_PANEL_BORDER_SINGLE 2u
+#define LESH_PANEL_BORDER_ROUNDED 3u
+#define LESH_PANEL_BORDER_DOUBLE 4u
+#define LESH_PANEL_BORDER_HEAVY 5u
+
+/* `flags` bits. */
+#define LESH_PANEL_SHRINK (1u << 0)    /* as tall as the content, up to the constraint */
+#define LESH_PANEL_FOCUSABLE (1u << 1) /* takes the keymap layer */
+#define LESH_PANEL_MODAL (1u << 2)     /* the layer is opaque */
+#define LESH_PANEL_TRANSIENT (1u << 3) /* erased before an accepted line runs */
+
+/* Cells, or a fraction of the screen in thousandths; both zero is unset. */
+typedef struct lesh_panel_extent {
+	uint16_t cells;
+	uint16_t permille;
+} lesh_panel_extent;
+
+/* `size` FIRST, so the struct grows at the end and an old caller keeps working:
+ * fields past `size` bytes read as zero. */
+typedef struct lesh_panel_config {
+	uint32_t size;
+	uint32_t placement;
+	uint32_t relative;
+	uint32_t anchor;
+	int32_t row;
+	int32_t col;
+	lesh_panel_extent height, min_height, max_height;
+	lesh_panel_extent width, min_width, max_width;
+	uint32_t flags;
+	int32_t zindex;
+	uint32_t border;
+	uint32_t source;          /* what the rows are; 0 is a static panel */
+	const char* keys;         /* the keymap pushed while focused; NULL for none */
+	size_t keys_length;
+} lesh_panel_config;
+
+/* Defines (or redefines, keeping its id) the panel `name`. Config time. Key
+ * hints for its header are derived here from its keymap's bindings, so a
+ * rebinding is seen by defining again. LESH_ERR_INVAL for an empty name, a
+ * NULL config or a value outside its constants. */
+int32_t lesh_panel_define(lesh_registry* registry, const char* name, size_t name_length,
+                          const lesh_panel_config* config, uint32_t* id_out);
+
+/* Opens panel `panel` with `query` as its initial query (may be empty). A
+ * focusable panel takes focus and pushes its keymap. A panel with a source asks
+ * the host for a FRESH window. LESH_ERR_REFUSED when four panels are open,
+ * LESH_ERR_INVAL for an unknown id, LESH_ERR_NOTFOUND when the host has no
+ * such source (nothing is opened then). Opening an open panel re-opens it. */
+int32_t lesh_panel_open(lesh_editor* editor, uint32_t panel, const char* query, size_t length);
+
+/* Closes the focused panel; focus goes back to the last focusable one still
+ * open, or to the line. LESH_OK when none is open. */
+int32_t lesh_panel_close(lesh_editor* editor);
+
+#define LESH_PANEL_BY_ROW 0u
+#define LESH_PANEL_BY_PAGE 1u
+
+/* Moves the selection `by` rows (or pages), clamped at both ends; a selection
+ * leaving the window asks the host for the window it is in. */
+int32_t lesh_panel_move(lesh_editor* editor, int64_t by, uint32_t axis);
+
+/* One edit of the panel's query, with `lesh_picker_edit`'s LESH_PICKER_* ops.
+ * A change of the text re-asks the host and puts the selection on row 0. */
+int32_t lesh_panel_edit(lesh_editor* editor, uint32_t op, const char* bytes, size_t length);
+
+#define LESH_PANEL_VIEW_NEXT 0xFFFFFFFFu
+
+/* Shows view `index` (atuin's tabs), or the next one, wrapping. */
+int32_t lesh_panel_view(lesh_editor* editor, uint32_t index);
+
+/* The source's next filter, wrapping; the selection goes back to row 0. */
+int32_t lesh_panel_cycle_filter(lesh_editor* editor);
+
+#define LESH_PANEL_ACCEPT_EDIT 0u /* the selection replaces the line */
+#define LESH_PANEL_ACCEPT_RUN 1u  /* ... and the line is accepted */
+
+/* Stages the selected row's value as the WHOLE line (one undo entry), closes the
+ * panel and tells the host which row was taken. LESH_ERR_NOTFOUND - and the
+ * panel stays - when nothing is selected. */
+int32_t lesh_panel_accept(lesh_editor* editor, uint32_t how);
+
+/* Quick pick: row `n` (1-9) counted from the input, then an EDIT accept. */
+int32_t lesh_panel_pick(lesh_editor* editor, uint32_t n);
+
+/* What is focused: open, which definition, view, filter, how many rows, which
+ * is selected. Any out pointer may be NULL. */
+int32_t lesh_panel_status(lesh_editor* editor, int32_t* open_out, uint32_t* panel_out,
+                          uint32_t* view_out, uint32_t* filter_out, size_t* total_out,
+                          size_t* selected_out);
+
+/* Cell `column` of the selected row, copied out under `lesh_buffer_get`'s
+ * protocol. LESH_ERR_NOTFOUND when nothing is selected. */
+int32_t lesh_panel_selected(lesh_editor* editor, uint32_t column, char* out, size_t capacity,
+                            size_t* length_out);
+
+/* ------------------------------------------------------------------------- */
 /* Modes and the keymap stack (#117 decision 5, #119)                         */
 /*                                                                            */
 /* THE DECISION #118 LEFT OPEN, and it is decided here. The actions that enter */

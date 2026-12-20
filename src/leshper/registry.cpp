@@ -3,6 +3,7 @@
 #include "leshper/editor.h"
 #include "leshper/keymap.h"
 #include "leshper/pager.h"
+#include "leshper/theme.h"
 #include "substrate/assert.h"
 #include "substrate/char_utils.h"
 #include "substrate/grapheme.h"
@@ -664,6 +665,266 @@ void close_picker(lesh_editor* editor, bool accepted = false) {
 	target.picker.end();
 }
 
+
+// One LESH_PICKER_* edit of a query line and its cursor (#251; the panels'
+// query since ADR-0023 generalised it). `changed` says the TEXT moved, which is
+// what asks the host again; a cursor move alone does not. LESH_OK for an edit
+// with nothing to do.
+int32_t edit_query(lesh::tl::small_string& query, std::size_t& cursor, std::uint32_t op,
+                   const char* bytes, std::size_t length, bool& changed) {
+	changed = false;
+	const std::size_t at = snap_back(query, cursor);
+	switch (op) {
+		case LESH_PICKER_INSERT:
+			if (length == 0)
+				return LESH_OK;
+			query.insert(at, bytes, length);
+			cursor = at + length;
+			changed = true;
+			return LESH_OK;
+		case LESH_PICKER_DELETE_BACKWARD: {
+			if (at == 0)
+				return LESH_OK;
+			const std::size_t from = lesh::grapheme::prev_boundary(query, at);
+			query.erase(from, at - from);
+			cursor = from;
+			changed = true;
+			return LESH_OK;
+		}
+		case LESH_PICKER_DELETE_FORWARD: {
+			if (at >= query.size())
+				return LESH_OK;
+			const std::size_t to = lesh::grapheme::next_boundary(query, at);
+			query.erase(at, to - at);
+			cursor = at;
+			changed = true;
+			return LESH_OK;
+		}
+		case LESH_PICKER_KILL_WORD_BACKWARD: {
+			const std::size_t from = prev_word_of(query, at);
+			if (from == at)
+				return LESH_OK;
+			query.erase(from, at - from);
+			cursor = from;
+			changed = true;
+			return LESH_OK;
+		}
+		case LESH_PICKER_KILL_TO_START:
+			if (at == 0)
+				return LESH_OK;
+			query.erase(0, at);
+			cursor = 0;
+			changed = true;
+			return LESH_OK;
+		case LESH_PICKER_KILL_TO_END:
+			if (at >= query.size())
+				return LESH_OK;
+			query.erase(at);
+			cursor = at;
+			changed = true;
+			return LESH_OK;
+		case LESH_PICKER_CURSOR_LEFT:
+			cursor = at == 0 ? 0 : lesh::grapheme::prev_boundary(query, at);
+			return LESH_OK;
+		case LESH_PICKER_CURSOR_RIGHT:
+			cursor = at >= query.size() ? at : lesh::grapheme::next_boundary(query, at);
+			return LESH_OK;
+		case LESH_PICKER_CURSOR_START:
+			cursor = 0;
+			return LESH_OK;
+		case LESH_PICKER_CURSOR_END:
+			cursor = query.size();
+			return LESH_OK;
+		default:
+			return LESH_ERR_INVAL;
+	}
+}
+
+// --- The panels' helpers (ADR-0023, #381) ------------------------------------
+
+using lesh::leshper::panel_definition;
+using lesh::leshper::panel_set;
+using lesh::leshper::panel_slot_state;
+using lesh::leshper::panel_window;
+
+// The panel a per-keystroke verb acts on: the focused one, else the last
+// opened. Null when none is open.
+panel_slot_state* acting_panel(lesh::leshper::state& target) noexcept {
+	panel_set& set = target.panels;
+	if (panel_slot_state* focused = set.focused())
+		return focused;
+	return set.open.empty() ? nullptr : &set.open.back();
+}
+
+const panel_definition* definition_of(const lesh_editor* editor,
+                                      const panel_slot_state& slot) noexcept {
+	return editor->registry == nullptr ? nullptr : editor->registry->panels.find(slot.definition);
+}
+
+// The source a panel's ACTIVE view reads: the view's own, else the panel's.
+std::uint32_t source_of(const panel_definition& def, const panel_slot_state& slot) noexcept {
+	if (slot.view < def.views.size() && def.views[slot.view].source != 0)
+		return def.views[slot.view].source;
+	return def.config.source;
+}
+
+// The rows of list a panel shows at the state's terminal size: the window the
+// host is asked for. Ten at an unknown size, the picker's answer.
+std::size_t panel_window_rows(const lesh::leshper::state& target, const panel_definition& def) {
+	if (target.rows == 0)
+		return 10;
+	const bool band = def.config.placement != lesh::leshper::panel_placement::floating;
+	const std::uint16_t room = band ? static_cast<std::uint16_t>(target.rows - 1) : target.rows;
+	const std::uint16_t most =
+		lesh::leshper::resolve_axis(def.config.height, target.rows, room, 0xFFFFu, false);
+	const std::uint16_t rows =
+		lesh::leshper::panel_list_rows(def, lesh::leshper::default_panel_chrome, most);
+	return rows == 0 ? 1 : rows;
+}
+
+// Asks the host for the window the selection is in and copies it into the
+// panel's window, `ask_picker`'s rule: reused rows, the selection clamped.
+bool ask_panel(lesh_editor* editor, panel_slot_state& slot, bool fresh) {
+	lesh::leshper::state& target = *editor->target;
+	const panel_definition* def = definition_of(editor, slot);
+	if (def == nullptr || editor->registry->host == nullptr)
+		return false;
+	const std::size_t count = panel_window_rows(target, *def);
+	if (slot.selected < slot.first)
+		slot.first = slot.selected;
+	else if (slot.selected >= slot.first + count)
+		slot.first = slot.selected - count + 1;
+
+	const lesh::leshper::want_panel asked{
+		.computed_against = target.gen,
+		.panel = slot.definition,
+		.source = source_of(*def, slot),
+		.view = slot.view,
+		.filter = slot.filter,
+		.query = slot.query.data(),
+		.query_length = slot.query.size(),
+		.first = slot.first,
+		.count = count,
+		.selected = slot.selected,
+		.fresh = fresh,
+		.closing = false,
+		.accepted = false,
+	};
+	lesh::leshper::panel_rows answer{};
+	if (!editor->registry->host->carry_out(asked, answer))
+		return false;
+
+	panel_window& window = target.panels.window_of(slot);
+	window.begin();
+	window.label.assign(answer.label == nullptr
+	                        ? std::string_view{}
+	                        : std::string_view{answer.label, answer.label_length});
+	window.filter = answer.filter;
+	window.first = slot.first;
+	window.total = answer.total;
+	slot.filter = answer.filter;
+	for (std::size_t r = 0; r < answer.row_count; ++r) {
+		const lesh::leshper::panel_row_view& row = answer.rows[r];
+		window.add_row(row.group, row.kind, row.header);
+		for (std::size_t c = 0; c < row.cell_count; ++c) {
+			const lesh::leshper::panel_cell_view& cell = row.cells[c];
+			(void)window.add_cell(cell.text == nullptr ? std::string_view{}
+			                                           : std::string_view{cell.text, cell.length},
+			                      cell.style_id);
+			for (std::size_t s = 0; s < cell.span_count; ++s)
+				window.add_span(cell.spans[s].start, cell.spans[s].end);
+		}
+	}
+	if (window.total == 0) {
+		slot.selected = 0;
+		slot.first = 0;
+		window.first = 0;
+	} else if (slot.selected >= window.total) {
+		slot.selected = window.total - 1;
+	}
+	++target.panels.revision;
+	return true;
+}
+
+// Removes the last `name` layer from the keymap stack (never the base): a
+// panel's layer may sit under a later panel's.
+void drop_layer(lesh::leshper::keymap_stack& keymaps, std::string_view name) {
+	if (name.empty())
+		return;
+	for (std::size_t i = keymaps.layers.size(); i > 1; --i) {
+		if (std::string_view{keymaps.layers[i - 1]} == name) {
+			keymaps.layers.erase(keymaps.layers.begin() + static_cast<std::ptrdiff_t>(i - 1));
+			keymaps.clear_hold();
+			return;
+		}
+	}
+}
+
+// Closes open panel `index`: its layer, the host's snapshot, its window, and
+// focus back to the last focusable panel still open.
+void close_panel_at(lesh_editor* editor, std::size_t index, bool accepted = false) {
+	lesh::leshper::state& target = *editor->target;
+	panel_set& set = target.panels;
+	if (index >= set.open.size())
+		return;
+	panel_slot_state& slot = set.open[index];
+	const panel_definition* def = definition_of(editor, slot);
+	const bool was_focused = slot.focused;
+	if (was_focused && def != nullptr)
+		drop_layer(target.keymaps, def->config.keys);
+	if (def != nullptr && source_of(*def, slot) != 0 && editor->registry->host != nullptr) {
+		lesh::leshper::want_panel closing{};
+		closing.computed_against = target.gen;
+		closing.panel = slot.definition;
+		closing.source = source_of(*def, slot);
+		closing.view = slot.view;
+		closing.closing = true;
+		closing.accepted = accepted;
+		closing.selected = slot.selected;
+		lesh::leshper::panel_rows ignored{};
+		(void)editor->registry->host->carry_out(closing, ignored);
+	}
+	set.windows[slot.window].begin();
+	set.windows_used = static_cast<std::uint8_t>(set.windows_used & ~(1u << slot.window));
+	set.open.erase(set.open.begin() + static_cast<std::ptrdiff_t>(index));
+	if (was_focused) {
+		for (std::size_t i = set.open.size(); i > 0; --i) {
+			const panel_definition* other = definition_of(editor, set.open[i - 1]);
+			if (other != nullptr && other->config.focusable) {
+				set.open[i - 1].focused = true;
+				break;
+			}
+		}
+	}
+	++set.revision;
+}
+
+// The index of `slot` in the open list.
+std::size_t index_of(const panel_set& set, const panel_slot_state& slot) noexcept {
+	return static_cast<std::size_t>(&slot - set.open.data());
+}
+
+// The column an accept takes: the first list node's `value_column`.
+std::uint16_t value_column_of(const panel_definition& def, const panel_slot_state& slot) noexcept {
+	if (slot.view >= def.views.size())
+		return 0;
+	for (const lesh::leshper::panel_node& node : def.views[slot.view].tree.nodes())
+		if (node.kind == lesh::leshper::panel_component::list)
+			return node.value_column;
+	return 0;
+}
+
+// The selected row's cell `column`, or null.
+const lesh::leshper::panel_cell* selected_cell(const lesh::leshper::state& target,
+                                               const panel_slot_state& slot,
+                                               std::size_t column) noexcept {
+	const panel_window& window = target.panels.window_of(slot);
+	if (slot.selected < window.first || slot.selected - window.first >= window.row_count())
+		return nullptr;
+	const lesh::leshper::panel_row& row = window.row(slot.selected - window.first);
+	return row.header ? nullptr : window.cell(row, column);
+}
+
 // The query changed: back to the best row, and the window with it.
 int32_t requery(lesh_editor* editor) {
 	lesh::leshper::picker_state& picker = editor->target->picker;
@@ -871,6 +1132,16 @@ int32_t lesh_style_intern(lesh_registry* registry, const char* name, uint32_t* o
 			*out = static_cast<std::uint32_t>(i);
 			return LESH_OK;
 		}
+	}
+	// AN ALIAS'S TARGET FIRST (ADR-0023 B11): `style_table::sync` resolves an
+	// alias to an id below it, so `panel.border` interns `comment` if nobody
+	// has yet. One level: no target is itself an alias.
+	if (const std::string_view target = lesh::leshper::find_theme_alias(given); !target.empty()) {
+		bool interned = false;
+		for (std::size_t i = 1; i < registry->styles.size() && !interned; ++i)
+			interned = registry->styles[i] == target;
+		if (!interned)
+			registry->styles.emplace_back(target);
 	}
 	registry->styles.emplace_back(given);
 	*out = static_cast<std::uint32_t>(registry->styles.size() - 1);
@@ -2357,66 +2628,12 @@ int32_t lesh_picker_edit(lesh_editor* editor, uint32_t op, const char* bytes, si
 	if (!picker.active)
 		return LESH_ERR_NOTFOUND;
 
-	lesh::tl::small_string& query = picker.query;
-	const std::size_t at = snap_back(query, picker.cursor);
-	switch (op) {
-		case LESH_PICKER_INSERT:
-			if (length == 0)
-				return LESH_OK;
-			query.insert(at, bytes, length);
-			picker.cursor = at + length;
-			return requery(editor);
-		case LESH_PICKER_DELETE_BACKWARD: {
-			if (at == 0)
-				return LESH_OK;
-			const std::size_t from = lesh::grapheme::prev_boundary(query, at);
-			query.erase(from, at - from);
-			picker.cursor = from;
-			return requery(editor);
-		}
-		case LESH_PICKER_DELETE_FORWARD: {
-			if (at >= query.size())
-				return LESH_OK;
-			const std::size_t to = lesh::grapheme::next_boundary(query, at);
-			query.erase(at, to - at);
-			picker.cursor = at;
-			return requery(editor);
-		}
-		case LESH_PICKER_KILL_WORD_BACKWARD: {
-			const std::size_t from = prev_word_of(query, at);
-			if (from == at)
-				return LESH_OK;
-			query.erase(from, at - from);
-			picker.cursor = from;
-			return requery(editor);
-		}
-		case LESH_PICKER_KILL_TO_START:
-			if (at == 0)
-				return LESH_OK;
-			query.erase(0, at);
-			picker.cursor = 0;
-			return requery(editor);
-		case LESH_PICKER_KILL_TO_END:
-			if (at >= query.size())
-				return LESH_OK;
-			query.erase(at);
-			picker.cursor = at;
-			return requery(editor);
-		case LESH_PICKER_CURSOR_LEFT:
-			picker.cursor = at == 0 ? 0 : lesh::grapheme::prev_boundary(query, at);
-			break;
-		case LESH_PICKER_CURSOR_RIGHT:
-			picker.cursor = at >= query.size() ? at : lesh::grapheme::next_boundary(query, at);
-			break;
-		case LESH_PICKER_CURSOR_START:
-			picker.cursor = 0;
-			break;
-		case LESH_PICKER_CURSOR_END:
-			picker.cursor = query.size();
-			break;
-		default:
-			return LESH_ERR_INVAL;
-	}
+	bool changed = false;
+	const int32_t status = edit_query(picker.query, picker.cursor, op, bytes, length, changed);
+	if (status != LESH_OK)
+		return status;
+	if (changed)
+		return requery(editor);
 	++picker.revision;
 	return LESH_OK;
 }
@@ -2508,6 +2725,327 @@ int32_t lesh_picker_status(lesh_editor* editor, int32_t* open_out, uint32_t* sou
 int32_t lesh_picker_query(lesh_editor* editor, char* out, size_t capacity, size_t* length_out) {
 	LESH_EDITOR_HANDLE(editor);
 	return copy_out(editor->target->picker.query, out, capacity, length_out);
+}
+
+// --- Panels (ADR-0023, #381) -------------------------------------------------
+//
+// THE PICKER'S SHAPE, GENERALISED: written through to the state, the host asked
+// inside the call, the one buffer write (the accept) staged.
+
+int32_t lesh_panel_define(lesh_registry* registry, const char* name, size_t name_length,
+                          const lesh_panel_config* config, uint32_t* id_out) {
+	if (registry == nullptr || name == nullptr || name_length == 0 || config == nullptr)
+		return LESH_ERR_INVAL;
+	// Fields past `size` read as zero: the struct grows at the end.
+	lesh_panel_config given{};
+	std::memcpy(&given, config, std::min<std::size_t>(config->size, sizeof(given)));
+	if (given.placement > LESH_PANEL_FLOAT || given.relative > LESH_PANEL_RELATIVE_PROMPT
+	    || given.anchor > LESH_PANEL_ANCHOR_SE || given.border > LESH_PANEL_BORDER_HEAVY
+	    || (given.keys == nullptr && given.keys_length != 0))
+		return LESH_ERR_INVAL;
+
+	using namespace lesh::leshper;
+	const auto extent = [](lesh_panel_extent e) { return panel_extent{e.cells, e.permille}; };
+	panel_config made;
+	made.placement = static_cast<panel_placement>(given.placement);
+	made.relative = static_cast<panel_relative>(given.relative);
+	made.anchor = static_cast<panel_anchor>(given.anchor);
+	made.row = static_cast<std::int16_t>(std::clamp<std::int32_t>(given.row, INT16_MIN, INT16_MAX));
+	made.column = static_cast<std::int16_t>(std::clamp<std::int32_t>(given.col, INT16_MIN, INT16_MAX));
+	made.height = panel_axis{extent(given.height), extent(given.min_height), extent(given.max_height)};
+	made.width = panel_axis{extent(given.width), extent(given.min_width), extent(given.max_width)};
+	made.shrink = (given.flags & LESH_PANEL_SHRINK) != 0;
+	made.focusable = (given.flags & LESH_PANEL_FOCUSABLE) != 0;
+	made.modal = (given.flags & LESH_PANEL_MODAL) != 0;
+	made.transient = (given.flags & LESH_PANEL_TRANSIENT) != 0;
+	made.zindex = static_cast<std::int16_t>(std::clamp<std::int32_t>(given.zindex, INT16_MIN, INT16_MAX));
+	if (given.border != LESH_PANEL_BORDER_THEME) {
+		made.chrome.set |= panel_chrome_override::border;
+		made.chrome.values.border = static_cast<border_style>(given.border - LESH_PANEL_BORDER_NONE);
+	}
+	made.source = given.source;
+	if (given.keys != nullptr)
+		made.keys.assign(given.keys, given.keys_length);
+
+	// The role names, interned once, so a paint resolves the pens by id.
+	panel_registry& panels = registry->panels;
+	if (!panels.roles_interned) {
+		for (std::size_t r = 0; r < panel_role_count; ++r) {
+			// The names are literals, so their bytes end in a NUL.
+			(void)lesh_style_intern(registry, panel_roles[r].name.data(), &panels.role_ids[r]);
+		}
+		panels.roles_interned = true;
+	}
+
+	const std::uint32_t id = panels.define(std::string_view{name, name_length}, made);
+	panel_definition& def = *panels.find(id);
+	// FALL-THROUGH IS THE KEYMAP'S `opaque` (ADR-0023 section 4): a modal panel
+	// swallows unbound keys. Only ever SET here - a shared map (the pager's)
+	// keeps the opacity its own table gave it.
+	if (registry->keymaps != nullptr && !def.config.keys.empty()) {
+		if (keymap* map = registry->keymaps->find(def.config.keys)) {
+			if (def.config.modal)
+				map->opaque = true;
+			derive_hints(*map, def.hints);
+		}
+	}
+	if (id_out != nullptr)
+		*id_out = id;
+	return LESH_OK;
+}
+
+int32_t lesh_panel_open(lesh_editor* editor, uint32_t panel, const char* query, size_t length) {
+	LESH_EDITOR_HANDLE(editor);
+	if (query == nullptr && length != 0)
+		return LESH_ERR_INVAL;
+	if (editor->registry == nullptr)
+		return LESH_ERR_NOTFOUND;
+	const panel_definition* def = editor->registry->panels.find(panel);
+	if (def == nullptr)
+		return LESH_ERR_INVAL;
+	lesh::leshper::state& target = *editor->target;
+	panel_set& set = target.panels;
+	// RE-OPENING closes the open one first, so a definition is open once.
+	for (std::size_t i = 0; i < set.open.size(); ++i) {
+		if (set.open[i].definition == panel) {
+			close_panel_at(editor, i);
+			break;
+		}
+	}
+	if (set.open.size() >= panel_set::most)
+		return LESH_ERR_REFUSED;
+	if (set.windows.size() < panel_set::most)
+		set.windows.resize(panel_set::most);
+	std::uint8_t window = 0;
+	while ((set.windows_used & (1u << window)) != 0)
+		++window;
+
+	panel_slot_state& slot = set.open.emplace_back();
+	slot.definition = panel;
+	slot.query.assign(query == nullptr ? "" : query, length);
+	slot.query_cursor = slot.query.size();
+	slot.replace_from = position{};
+	slot.replace_to = position::from_byte_offset(editor->staged.size());
+	slot.window = window;
+	set.windows_used = static_cast<std::uint8_t>(set.windows_used | (1u << window));
+	set.windows[window].begin();
+	if (def->config.focusable) {
+		for (panel_slot_state& other : set.open)
+			other.focused = false;
+		slot.focused = true;
+		if (!def->config.keys.empty())
+			target.keymaps.push(def->config.keys);
+	}
+	++set.revision;
+	if (source_of(*def, slot) != 0 && !ask_panel(editor, slot, true)) {
+		close_panel_at(editor, set.open.size() - 1);
+		return LESH_ERR_NOTFOUND;
+	}
+	return LESH_OK;
+}
+
+int32_t lesh_panel_close(lesh_editor* editor) {
+	LESH_EDITOR_HANDLE(editor);
+	lesh::leshper::state& target = *editor->target;
+	if (panel_slot_state* slot = acting_panel(target))
+		close_panel_at(editor, index_of(target.panels, *slot));
+	return LESH_OK;
+}
+
+int32_t lesh_panel_move(lesh_editor* editor, int64_t by, uint32_t axis) {
+	LESH_EDITOR_HANDLE(editor);
+	if (axis != LESH_PANEL_BY_ROW && axis != LESH_PANEL_BY_PAGE)
+		return LESH_ERR_INVAL;
+	lesh::leshper::state& target = *editor->target;
+	panel_slot_state* slot = acting_panel(target);
+	if (slot == nullptr)
+		return LESH_ERR_NOTFOUND;
+	const panel_definition* def = definition_of(editor, *slot);
+	const panel_window& window = target.panels.window_of(*slot);
+	if (def == nullptr || window.total == 0 || by == 0)
+		return LESH_OK;
+	if (axis == LESH_PANEL_BY_PAGE) {
+		const auto page = static_cast<std::int64_t>(panel_window_rows(target, *def));
+		by = by > INT64_MAX / page ? INT64_MAX : by < INT64_MIN / page ? INT64_MIN : by * page;
+	}
+	// CLAMPED, the picker's rule: the far end of a list is not the near one.
+	const std::size_t last = window.total - 1;
+	std::size_t to = slot->selected;
+	if (by > 0)
+		to = static_cast<std::uint64_t>(by) >= last - to ? last : to + static_cast<std::size_t>(by);
+	else
+		to = static_cast<std::uint64_t>(-(by + 1)) + 1 >= to
+		         ? 0
+		         : to - (static_cast<std::size_t>(-(by + 1)) + 1);
+	if (to == slot->selected)
+		return LESH_OK;
+	slot->selected = to;
+	++target.panels.revision;
+	// Inside the window is a repaint; outside it is a question.
+	if (to >= window.first && to - window.first < window.row_count())
+		return LESH_OK;
+	if (source_of(*def, *slot) == 0)
+		return LESH_OK;
+	if (!ask_panel(editor, *slot, false)) {
+		close_panel_at(editor, index_of(target.panels, *slot));
+		return LESH_ERR_NOTFOUND;
+	}
+	return LESH_OK;
+}
+
+int32_t lesh_panel_edit(lesh_editor* editor, uint32_t op, const char* bytes, size_t length) {
+	LESH_EDITOR_HANDLE(editor);
+	if (bytes == nullptr && length != 0)
+		return LESH_ERR_INVAL;
+	lesh::leshper::state& target = *editor->target;
+	panel_slot_state* slot = acting_panel(target);
+	if (slot == nullptr)
+		return LESH_ERR_NOTFOUND;
+	bool changed = false;
+	const int32_t status = edit_query(slot->query, slot->query_cursor, op, bytes, length, changed);
+	if (status != LESH_OK)
+		return status;
+	++target.panels.revision;
+	if (!changed)
+		return LESH_OK;
+	slot->selected = 0;
+	slot->first = 0;
+	const panel_definition* def = definition_of(editor, *slot);
+	if (def == nullptr || source_of(*def, *slot) == 0)
+		return LESH_OK;
+	if (!ask_panel(editor, *slot, false)) {
+		close_panel_at(editor, index_of(target.panels, *slot));
+		return LESH_ERR_NOTFOUND;
+	}
+	return LESH_OK;
+}
+
+int32_t lesh_panel_view(lesh_editor* editor, uint32_t index) {
+	LESH_EDITOR_HANDLE(editor);
+	lesh::leshper::state& target = *editor->target;
+	panel_slot_state* slot = acting_panel(target);
+	if (slot == nullptr)
+		return LESH_ERR_NOTFOUND;
+	const panel_definition* def = definition_of(editor, *slot);
+	if (def == nullptr || def->views.empty())
+		return LESH_ERR_NOTFOUND;
+	const std::size_t views = def->views.size();
+	if (index == LESH_PANEL_VIEW_NEXT)
+		index = static_cast<uint32_t>((slot->view + 1u) % views);
+	else if (index >= views)
+		return LESH_ERR_INVAL;
+	slot->view = static_cast<std::uint16_t>(index);
+	++target.panels.revision;
+	if (source_of(*def, *slot) == 0)
+		return LESH_OK;
+	if (!ask_panel(editor, *slot, false)) {
+		close_panel_at(editor, index_of(target.panels, *slot));
+		return LESH_ERR_NOTFOUND;
+	}
+	return LESH_OK;
+}
+
+int32_t lesh_panel_cycle_filter(lesh_editor* editor) {
+	LESH_EDITOR_HANDLE(editor);
+	lesh::leshper::state& target = *editor->target;
+	panel_slot_state* slot = acting_panel(target);
+	if (slot == nullptr)
+		return LESH_ERR_NOTFOUND;
+	const panel_definition* def = definition_of(editor, *slot);
+	if (def == nullptr || source_of(*def, *slot) == 0)
+		return LESH_OK;
+	++slot->filter;   // the host wraps it into the source's range
+	slot->selected = 0;
+	slot->first = 0;
+	if (!ask_panel(editor, *slot, false)) {
+		close_panel_at(editor, index_of(target.panels, *slot));
+		return LESH_ERR_NOTFOUND;
+	}
+	return LESH_OK;
+}
+
+int32_t lesh_panel_accept(lesh_editor* editor, uint32_t how) {
+	LESH_EDITOR_HANDLE(editor);
+	if (how != LESH_PANEL_ACCEPT_EDIT && how != LESH_PANEL_ACCEPT_RUN)
+		return LESH_ERR_INVAL;
+	lesh::leshper::state& target = *editor->target;
+	panel_slot_state* slot = acting_panel(target);
+	if (slot == nullptr)
+		return LESH_ERR_NOTFOUND;
+	const panel_definition* def = definition_of(editor, *slot);
+	if (def == nullptr)
+		return LESH_ERR_NOTFOUND;
+	const lesh::leshper::panel_cell* cell = selected_cell(target, *slot, value_column_of(*def, *slot));
+	if (cell == nullptr)
+		return LESH_ERR_NOTFOUND;
+	// THE SPAN THE OPEN NAMED (the whole line), cursor after the value.
+	const std::string_view text{editor->staged};
+	std::size_t begin = snap_back(text, slot->replace_from.byte_offset());
+	std::size_t end = snap_forward(text, slot->replace_to.byte_offset());
+	if (end < begin)
+		std::swap(begin, end);
+	editor->staged.replace(begin, end - begin, cell->text);
+	editor->staged_cursor = begin + cell->text.size();
+	editor->buffer_written = true;
+	editor->cursor_written = true;
+	close_panel_at(editor, index_of(target.panels, *slot), true);
+	if (how == LESH_PANEL_ACCEPT_RUN) {
+		lesh_invocation none{};
+		return lesh_action_invoke(editor, "accept_line", &none);
+	}
+	return LESH_OK;
+}
+
+int32_t lesh_panel_pick(lesh_editor* editor, uint32_t n) {
+	LESH_EDITOR_HANDLE(editor);
+	if (n < 1 || n > 9)
+		return LESH_ERR_INVAL;
+	lesh::leshper::state& target = *editor->target;
+	panel_slot_state* slot = acting_panel(target);
+	if (slot == nullptr)
+		return LESH_ERR_NOTFOUND;
+	const panel_window& window = target.panels.window_of(*slot);
+	const std::size_t row = window.first + (n - 1);
+	if (row >= window.total || n - 1 >= window.row_count())
+		return LESH_ERR_NOTFOUND;
+	slot->selected = row;
+	return lesh_panel_accept(editor, LESH_PANEL_ACCEPT_EDIT);
+}
+
+int32_t lesh_panel_status(lesh_editor* editor, int32_t* open_out, uint32_t* panel_out,
+                          uint32_t* view_out, uint32_t* filter_out, size_t* total_out,
+                          size_t* selected_out) {
+	LESH_EDITOR_HANDLE(editor);
+	lesh::leshper::state& target = *editor->target;
+	const panel_slot_state* slot = acting_panel(target);
+	if (open_out != nullptr)
+		*open_out = slot == nullptr ? 0 : 1;
+	if (panel_out != nullptr)
+		*panel_out = slot == nullptr ? 0 : slot->definition;
+	if (view_out != nullptr)
+		*view_out = slot == nullptr ? 0 : slot->view;
+	if (filter_out != nullptr)
+		*filter_out = slot == nullptr ? 0 : slot->filter;
+	if (total_out != nullptr)
+		*total_out = slot == nullptr ? 0 : target.panels.window_of(*slot).total;
+	if (selected_out != nullptr)
+		*selected_out = slot == nullptr ? 0 : slot->selected;
+	return LESH_OK;
+}
+
+int32_t lesh_panel_selected(lesh_editor* editor, uint32_t column, char* out, size_t capacity,
+                            size_t* length_out) {
+	LESH_EDITOR_HANDLE(editor);
+	lesh::leshper::state& target = *editor->target;
+	const panel_slot_state* slot = acting_panel(target);
+	const lesh::leshper::panel_cell* cell =
+		slot == nullptr ? nullptr : selected_cell(target, *slot, column);
+	if (cell == nullptr) {
+		if (length_out != nullptr)
+			*length_out = 0;
+		return LESH_ERR_NOTFOUND;
+	}
+	return copy_out(cell->text, out, capacity, length_out);
 }
 
 } // extern "C"
@@ -2611,6 +3149,8 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	// The picker's, the same rule with one integer (#251): its query is not the
 	// buffer, so a typed character moves neither half of the rule below.
 	const std::uint64_t picker_revision_before = target.picker.revision;
+	// And the panels' (ADR-0023), the same one integer.
+	const std::uint64_t panels_revision_before = target.panels.revision;
 
 	// The handle is a member, reused: dispatch happens once per keystroke and
 	// N-2 wants the hot path free of allocation the loop did not have to do.
@@ -2806,7 +3346,8 @@ action_result loop_harness::invoke(state& target, std::string_view name,
 	                           || target.pager.selected != pager_selected_before
 	                           || target.pager.scroll_row != pager_scroll_before
 	                           || target.pager.candidates.size() != pager_count_before
-	                           || target.picker.revision != picker_revision_before;
+	                           || target.picker.revision != picker_revision_before
+	                           || target.panels.revision != panels_revision_before;
 	if (target.gen != before || result.cursor_moved || pager_changed) {
 		result.produced.push_back(render_request{});
 		if (target.gen != before)

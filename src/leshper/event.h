@@ -314,6 +314,36 @@ struct picker_rows {
 	std::size_t row_count = 0;
 };
 
+// The HOST's answer to `want_panel` (ADR-0023, #381), borrowed like
+// `picker_rows`: one row is cells, a cell is bytes the formatter already made,
+// a style id and its match spans. The asking call copies it into the panel's
+// window - snapping and merging the spans - before it returns.
+struct panel_cell_view {
+	const char* text = nullptr;
+	std::size_t length = 0;
+	std::uint32_t style_id = 0;
+	const panel_span* spans = nullptr;
+	std::size_t span_count = 0;
+};
+
+struct panel_row_view {
+	const panel_cell_view* cells = nullptr;
+	std::size_t cell_count = 0;
+	std::uint8_t group = 0;
+	std::uint8_t kind = 0;
+	bool header = false;
+};
+
+struct panel_rows {
+	generation computed_against;
+	std::uint32_t filter = 0;
+	const char* label = nullptr;
+	std::size_t label_length = 0;
+	std::size_t total = 0;
+	const panel_row_view* rows = nullptr;
+	std::size_t row_count = 0;
+};
+
 // NOTHING THE HOST CONSTRUCTS PER TURN ALLOCATES (N-2), and the compiler says so.
 //
 // TWO EXCEPTIONS, both of them text the user produced and neither of them a
@@ -330,6 +360,7 @@ static_assert(std::is_trivially_copyable_v<timer_fired>);
 static_assert(std::is_trivially_copyable_v<completion_candidates>);
 static_assert(std::is_trivially_copyable_v<history_entry>);
 static_assert(std::is_trivially_copyable_v<picker_rows>);
+static_assert(std::is_trivially_copyable_v<panel_rows>);
 
 // The only way into the editor (A-9).
 //

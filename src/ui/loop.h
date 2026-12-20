@@ -1392,6 +1392,8 @@ private:
 	// registry's intern table on the render path, where it costs a size
 	// comparison once the names have stopped arriving.
 	leshper::style_table _theme;
+	// The panel roles' pens, resolved per paint while a panel is open.
+	leshper::panel_pens _panel_pens;
 
 	// THE USER'S OVERRIDES, RIDING THE SAME INCREMENTAL INDEX AS `sync` (#216).
 	//

@@ -264,6 +264,26 @@ struct want_picker {
 	bool accepted = false;
 };
 
+// Ask the HOST for a window of a PANEL's rows (ADR-0023, #381): `want_picker`
+// generalised. The same split and the same lane (sync, carried out inside the
+// call that asked); it adds the panel's definition id and active view, so one
+// host answers many panels, and `selected` for a closing-by-accept.
+struct want_panel {
+	generation computed_against;
+	std::uint32_t panel = 0;
+	std::uint32_t source = 0;
+	std::uint32_t view = 0;
+	std::uint32_t filter = 0;
+	const char* query = nullptr;
+	std::size_t query_length = 0;
+	std::size_t first = 0;
+	std::size_t count = 0;
+	std::size_t selected = 0;
+	bool fresh = false;
+	bool closing = false;
+	bool accepted = false;
+};
+
 // Run a shell function with the terminal, mid-edit (#186).
 //
 // `bind -x KEY FUNCTION`'s whole effect. The editor knows nothing about shell
@@ -312,6 +332,7 @@ static_assert(std::is_trivially_copyable_v<disarm_timer>);
 static_assert(std::is_trivially_copyable_v<want_completion>);
 static_assert(std::is_trivially_copyable_v<want_history>);
 static_assert(std::is_trivially_copyable_v<want_picker>);
+static_assert(std::is_trivially_copyable_v<want_panel>);
 
 // What one turn of the state machine emits (A-2).
 //
