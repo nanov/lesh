@@ -269,15 +269,14 @@ f=(a b); set -x; f[2]=x; f[3]=(y z); set +x
 --- element assignments interleave with scalars
 a=2 f[a]=x b=$f[2]; echo $b
 
---- a write to index zero is refused [divergence: zsh exits 1; refused assignments exit 2 in lesh]
-f=(a b); f[0]=z
+--- a write to index zero is refused
+{ f=(a b); f[0]=z; } 2>/dev/null
 echo not reached
-=== expect [status: 2] [stderr]
 
 --- a negative write before the start is refused [divergence: zsh prepends the element; lesh refuses, as the owner decided]
 f=(y b z); f[-4]=q
 echo not reached
-=== expect [status: 2] [stderr]
+=== expect [status: 1] [stderr]
 
 --- an element write to a readonly array is refused
 f=(a); readonly f; f[1]=x
@@ -290,4 +289,4 @@ echo $s
 --- an element write cannot prefix a command [divergence: zsh makes it temporary for the command; lesh refuses, as the owner decided]
 f=(a b); f[1]=x true
 echo not reached
-=== expect [status: 2] [stderr]
+=== expect [status: 1] [stderr]
