@@ -145,7 +145,7 @@ int lesh_index(lua_State* L) {
 	           || key == "action" || key == "theme" || key == "run" || key == "on"
 	           || key == "builtin" || key == "prompt" || key == "styles" || key == "timer"
 	           || key == "sleep" || key == "async" || key == "job" || key == "reactor" || key == "jit"
-	           || key == "complete" || key == "banner" || key == "panels" || key == "terminal"
+	           || key == "now" || key == "complete" || key == "banner" || key == "panels" || key == "terminal"
 	           || key == "hooks" || key == "lazy" || key == "color" || key == "ui") {
 		push_prelude(L, self);
 		lua_pushvalue(L, 2);

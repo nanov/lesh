@@ -376,6 +376,11 @@ int32_t lesh_push_input(lesh_editor* editor, const char* bytes, size_t length);
 #define LESH_EVENT_BUFFER_CHANGED 0x1u
 #define LESH_EVENT_CURSOR_MOVED 0x2u
 #define LESH_EVENT_SELECTION_CHANGED 0x4u
+/* A rerun the reactor asked for (#424): lesh_request_wake_in or
+ * lesh_reactor_wake. Never part of a registration mask - a reactor is not
+ * subscribed to time, it asks for it - so lesh_reactor_register still refuses
+ * this bit; it is only ever the event kind of a request. */
+#define LESH_EVENT_TIMER 0x8u
 
 /* A reactor's compute, run on a worker against a token it did not mint.
  *
@@ -424,6 +429,26 @@ int32_t lesh_reactor_priority(lesh_registry* registry, const char* name, uint64_
 int32_t lesh_reactor_restore(lesh_registry* registry, const char* name, uint32_t event_mask,
                              lesh_reactor_fn fn, void* userdata, uint64_t priority);
 
+/* A reactor's PAINT priority (#424): where its layer of spans sits among the
+ * others. Layers paint in ascending order of (paint priority, registration
+ * order), so a higher paint priority paints above, and on equal paint priority
+ * the later registration does - the default, every reactor's 0, is plain
+ * registration order. The same order picks the overlay shown (see
+ * lesh_emit_overlay). A registration starts at 0; registering the name again
+ * resets it. LESH_ERR_NOTFOUND when no reactor has the name. */
+int32_t lesh_reactor_set_paint_priority(lesh_registry* registry, const char* name,
+                                        int32_t paint_priority);
+int32_t lesh_reactor_paint_priority(lesh_registry* registry, const char* name, int32_t* out);
+
+/* Asks the host to run reactor `name` again on the current line, with event kind
+ * LESH_EVENT_TIMER, at its next opportunity (#424) - from a timer callback or
+ * anything else on the loop thread that wants a reactor to look again without
+ * the buffer having changed. Equivalent to the reactor's own
+ * lesh_request_wake_in at the current tick. Wakes asked for while a command
+ * runs wait for the next prompt; a line accepted or cancelled drops them.
+ * LESH_ERR_NOTFOUND when no reactor has the name. */
+int32_t lesh_reactor_wake(lesh_registry* registry, const char* name);
+
 /* --- The request token ---------------------------------------------------- */
 
 int32_t lesh_request_buffer_length(const lesh_request* request, size_t* out);
@@ -434,6 +459,28 @@ int32_t lesh_request_selection(const lesh_request* request,
                                size_t* start_out, size_t* end_out, int32_t* active_out);
 int32_t lesh_request_generation(const lesh_request* request, uint64_t* out);
 int32_t lesh_request_event_kind(const lesh_request* request, uint32_t* out);
+
+/* The virtual clock the request was taken at, in 10 ms ticks (#424): the same
+ * clock lesh_prompt_tick reads (spec 6.10), ticks of the monotonic clock. An
+ * animation derives its frame from this - `frame = tick / cadence % n` - and
+ * stores nothing, so two animations stay in phase. Zero from a host that keeps
+ * no clock (a test harness dispatching on its own stack). */
+int32_t lesh_request_tick(const lesh_request* request, uint64_t* out);
+
+/* Asks to be run again on the same line in `ticks` ticks, counted from the
+ * request's tick, with event kind LESH_EVENT_TIMER (#424). Zero means the next
+ * tick, not "never". Asking twice in one compute keeps the SMALLEST request,
+ * as lesh_prompt_wake_in does.
+ *
+ * ONE PENDING RERUN PER REACTOR, replaced by whatever the reactor's next
+ * completed compute asks: a reactor still animating asks again, one that is
+ * done does not ask and is not run again. Any other event - a keystroke - runs
+ * the reactor as it always does and drops the pending rerun, since that compute
+ * asks afresh. A superseded compute's request is dropped with its batch. The
+ * host keeps ONE deadline for all reactors' reruns, so a reactor that never asks
+ * costs no wakeup. Reruns wait while a command runs, and a line accepted or
+ * cancelled drops them. */
+int32_t lesh_request_wake_in(lesh_request* request, uint64_t ticks);
 
 /* The cooperative cancellation poll. `*out` is 1 once a newer request has
  * superseded this one; a long compute checks it and returns
@@ -546,10 +593,11 @@ int32_t lesh_propose(lesh_request* request, uint32_t kind, const char* bytes, si
  * again takes the box off the screen without anyone clearing it.
  *
  * ONE ON SCREEN. Each reactor's latest batch holds at most one overlay; when
- * more than one reactor holds one, the reactor REGISTERED MOST RECENTLY wins.
- * It is the decorations' "later wins" rule with registration order as "later",
- * which is what lets a binding override a built-in's box by registering a
- * reactor of its own. Boxes are never merged.
+ * more than one reactor holds one, the reactor REGISTERED MOST RECENTLY wins
+ * (among those of the highest paint priority, lesh_reactor_set_paint_priority,
+ * when any was set). It is the decorations' "later wins" rule with registration
+ * order as "later", which is what lets a binding override a built-in's box by
+ * registering a reactor of its own. Boxes are never merged.
  *
  * PLACEMENT is the editor's, and the box never scrolls the terminal to make
  * room for itself above the prompt: below the anchor's row when the whole box

@@ -861,3 +861,236 @@ TEST(UiReactorFiber, TheLeshLogoShowsOverTheRealLoopAndOneMoreKeyTakesItAway) {
 	ASSERT_TRUE(d.turn_until([&] { return !d.loop.scheduler().runnable(); }));
 	EXPECT_EQ(visible_overlay(d.loop.editor()), nullptr) << "the reactor's answer brought it back";
 }
+
+// ===========================================================================
+// Reruns: `lesh_request_wake_in` and `lesh_reactor_wake` (#424)
+// ===========================================================================
+
+namespace {
+
+// A reactor that asks to run again `frames_left` more times, `ask_ticks` out,
+// and records what every compute was told.
+struct animator {
+	std::size_t frames_left = 0;
+	std::uint64_t ask_ticks = 1;
+	std::vector<std::uint32_t> kinds;
+	std::vector<std::uint64_t> ticks;
+};
+
+std::int32_t animate(lesh_request* request, void* userdata) {
+	auto& self = *static_cast<animator*>(userdata);
+	std::uint32_t kind = 0;
+	lesh_request_event_kind(request, &kind);
+	self.kinds.push_back(kind);
+	std::uint64_t tick = 0;
+	lesh_request_tick(request, &tick);
+	self.ticks.push_back(tick);
+	std::size_t length = 0;
+	lesh_request_buffer_length(request, &length);
+	if (length > 0)
+		lesh_emit_span(request, 0, length, LESH_STYLE_NONE + 1);
+	// An empty line is not animated: what the line's end leaves behind asks for
+	// nothing, so a test can tell a rerun for the dead line from one it caused.
+	if (self.frames_left > 0 && length > 0) {
+		--self.frames_left;
+		lesh_request_wake_in(request, self.ask_ticks);
+	}
+	return LESH_OK;
+}
+
+// Turns that WAIT for the loop's own deadline, capped so a test that would
+// otherwise block for ever on a fake terminal fails instead.
+template <typename Predicate>
+bool turn_waiting_until(event_loop& loop, Predicate predicate, int budget = 100) {
+	for (int i = 0; i < budget; ++i) {
+		if (predicate())
+			return true;
+		int timeout = loop.poll_timeout_ms();
+		if (timeout < 0 || timeout > 50)
+			timeout = 50;
+		loop.turn(timeout);
+	}
+	return predicate();
+}
+
+// A reactor that paints the whole line in one style after `units` polls.
+struct painter {
+	std::uint32_t style = 0;
+	std::size_t units = 1;
+	std::size_t finished = 0;
+};
+
+std::int32_t paint_after_a_walk(lesh_request* request, void* userdata) {
+	auto& self = *static_cast<painter*>(userdata);
+	for (std::size_t unit = 0; unit < self.units; ++unit) {
+		std::int32_t superseded = 0;
+		lesh_request_superseded(request, &superseded);
+		if (superseded != 0)
+			return LESH_ERR_SUPERSEDED;
+	}
+	std::size_t length = 0;
+	lesh_request_buffer_length(request, &length);
+	lesh_emit_span(request, 0, length, self.style);
+	++self.finished;
+	return LESH_OK;
+}
+
+} // namespace
+
+TEST(UiReactorFiber, AReactorThatAsksAgainRunsAgainOnTheSameLineWithTheTimerEvent) {
+	animator anim;
+	anim.frames_left = 3;
+	driven d;
+	ASSERT_EQ(lesh_reactor_register(&d.reg, "anim", LESH_EVENT_BUFFER_CHANGED, &animate, &anim),
+	          LESH_OK);
+	d.start();
+
+	d.tty.type("a");
+	d.loop.turn(0);
+	ASSERT_EQ(anim.kinds.size(), 1u);
+	EXPECT_EQ(anim.kinds[0] & LESH_EVENT_BUFFER_CHANGED, LESH_EVENT_BUFFER_CHANGED);
+	EXPECT_NE(anim.ticks[0], 0u) << "the loop stamps the virtual clock on every request";
+	EXPECT_NE(d.loop.reactor_wake_deadline(), 0u);
+	EXPECT_GE(d.loop.poll_timeout_ms(), 0) << "a pending rerun is a deadline the poll waits on";
+
+	ASSERT_TRUE(turn_waiting_until(d.loop, [&] { return anim.kinds.size() == 4u; }));
+	EXPECT_EQ(d.loop.reactor_reruns("anim"), 3u);
+	for (std::size_t i = 1; i < anim.kinds.size(); ++i) {
+		EXPECT_EQ(anim.kinds[i], LESH_EVENT_TIMER) << "rerun " << i;
+		EXPECT_GT(anim.ticks[i], anim.ticks[i - 1]) << "a rerun runs on a later tick";
+	}
+
+	// It stopped asking, and a reactor that asks nothing costs no wakeup.
+	ASSERT_TRUE(d.turn_until([&] { return !d.loop.scheduler().runnable(); }));
+	EXPECT_EQ(d.loop.reactor_wake_deadline(), 0u);
+	EXPECT_EQ(d.loop.reactor_wake_at("anim"), 0u);
+	EXPECT_EQ(d.loop.poll_timeout_ms(), -1);
+	EXPECT_EQ(buffer_of(d.loop), "a") << "the same line throughout";
+}
+
+TEST(UiReactorFiber, AKeystrokeReplacesThePendingRerunAndTheNextComputeAsksAfresh) {
+	animator anim;
+	anim.frames_left = 1;
+	anim.ask_ticks = 1000;  // ten seconds: the keystroke must come first
+	driven d;
+	ASSERT_EQ(lesh_reactor_register(&d.reg, "anim", LESH_EVENT_BUFFER_CHANGED, &animate, &anim),
+	          LESH_OK);
+	d.start();
+
+	d.tty.type("a");
+	d.loop.turn(0);
+	ASSERT_NE(d.loop.reactor_wake_at("anim"), 0u);
+	ASSERT_NE(d.loop.reactor_wake_deadline(), 0u);
+
+	// The compute the keystroke starts asks nothing, and nothing is left pending.
+	d.tty.type("b");
+	ASSERT_TRUE(d.turn_until(
+		[&] { return anim.kinds.size() == 2u && !d.loop.scheduler().runnable(); }));
+	EXPECT_EQ(anim.kinds[1] & LESH_EVENT_BUFFER_CHANGED, LESH_EVENT_BUFFER_CHANGED);
+	EXPECT_EQ(d.loop.reactor_wake_at("anim"), 0u);
+	EXPECT_EQ(d.loop.reactor_wake_deadline(), 0u);
+	EXPECT_EQ(d.loop.poll_timeout_ms(), -1);
+	EXPECT_EQ(d.loop.reactor_reruns("anim"), 0u);
+}
+
+TEST(UiReactorFiber, AcceptDropsThePendingRerunAndAWakeDuringTheCommandWaitsForThePrompt) {
+	fake_shell shell;
+	animator anim;
+	anim.frames_left = 100;
+	driven d;
+	d.loop.attach_shell(shell);
+	ASSERT_EQ(lesh_reactor_register(&d.reg, "anim", LESH_EVENT_BUFFER_CHANGED, &animate, &anim),
+	          LESH_OK);
+	d.start();
+
+	d.tty.type("echo");
+	d.loop.turn(0);
+	ASSERT_NE(d.loop.reactor_wake_deadline(), 0u);
+
+	// The poll timeout is not asked here: inside `execute` the execution fiber
+	// is the one running, and that alone makes it zero.
+	std::uint64_t deadline_during = 1;
+	std::uint64_t deadline_after_wake = 1;
+	std::size_t computes_during = 0;
+	shell.on_execute = [&] {
+		deadline_during = d.loop.reactor_wake_deadline();
+		computes_during = anim.kinds.size();
+		EXPECT_EQ(lesh_reactor_wake(&d.reg, "anim"), LESH_OK);
+		deadline_after_wake = d.loop.reactor_wake_deadline();
+	};
+	const std::size_t computes_before = anim.kinds.size();
+	ASSERT_TRUE(d.loop.accept_current_line().has_value());
+
+	EXPECT_EQ(deadline_during, 0u) << "the dead line's rerun outlived its accept";
+	EXPECT_EQ(deadline_after_wake, 0u) << "a wake during a command was taken before the prompt";
+	EXPECT_EQ(d.loop.reactor_reruns("anim"), 0u);
+	EXPECT_EQ(computes_during, computes_before);
+
+	// At the prompt the wake asked during the command runs, once, on the new
+	// (empty) line - and the dead line's animation never comes back.
+	ASSERT_TRUE(turn_waiting_until(d.loop, [&] { return d.loop.reactor_reruns("anim") == 1u; }));
+	EXPECT_EQ(anim.kinds.back(), LESH_EVENT_TIMER);
+	for (int i = 0; i < 3; ++i) {
+		::usleep(20000);
+		d.loop.turn(0);
+	}
+	EXPECT_EQ(d.loop.reactor_reruns("anim"), 1u);
+	EXPECT_EQ(d.loop.reactor_wake_deadline(), 0u);
+}
+
+TEST(UiReactorFiber, AWakeRunsAReactorThatAskedNothingOnceWithTheTimerEvent) {
+	animator anim;
+	driven d;
+	ASSERT_EQ(lesh_reactor_register(&d.reg, "anim", LESH_EVENT_BUFFER_CHANGED, &animate, &anim),
+	          LESH_OK);
+	d.start();
+	d.tty.type("x");
+	ASSERT_TRUE(d.turn_until(
+		[&] { return anim.kinds.size() == 1u && !d.loop.scheduler().runnable(); }));
+	EXPECT_EQ(d.loop.poll_timeout_ms(), -1);
+
+	EXPECT_EQ(lesh_reactor_wake(&d.reg, "anim"), LESH_OK);
+	EXPECT_EQ(lesh_reactor_wake(&d.reg, "anim"), LESH_OK) << "twice before the loop looks";
+	EXPECT_EQ(d.loop.poll_timeout_ms(), 0) << "a wake not yet taken is work for this turn";
+	d.loop.turn(0);
+	ASSERT_EQ(anim.kinds.size(), 2u) << "two wakes are one rerun";
+	EXPECT_EQ(anim.kinds[1], LESH_EVENT_TIMER);
+	EXPECT_EQ(d.loop.reactor_reruns("anim"), 1u);
+	ASSERT_TRUE(d.turn_until([&] { return !d.loop.scheduler().runnable(); }));
+	EXPECT_EQ(d.loop.poll_timeout_ms(), -1);
+
+	EXPECT_EQ(lesh_reactor_wake(&d.reg, "nobody"), LESH_ERR_NOTFOUND);
+}
+
+TEST(UiReactorFiber, TheLaterRegistrationsSpanWinsWhicheverBatchLandsFirst) {
+	// #424's paint order through the real loop. The early registration walks
+	// longer, so its batch lands LAST - and the late registration's span is
+	// still the one painted, because layers are ranked, not stacked by arrival.
+	painter early{1, 12};
+	painter late{2, 1};
+	driven d;
+	ASSERT_EQ(lesh_reactor_register(&d.reg, "early_paint", LESH_EVENT_BUFFER_CHANGED,
+	                                &paint_after_a_walk, &early),
+	          LESH_OK);
+	ASSERT_EQ(lesh_reactor_register(&d.reg, "late_paint", LESH_EVENT_BUFFER_CHANGED,
+	                                &paint_after_a_walk, &late),
+	          LESH_OK);
+	d.start();
+
+	d.tty.type("q");
+	ASSERT_TRUE(d.turn_until([&] { return early.finished == 1u && late.finished == 1u; }));
+	ASSERT_EQ(d.loop.editor().marks.spans().size(), 1u);
+	EXPECT_EQ(d.loop.editor().marks.spans()[0].style_id, 2u)
+		<< "the earlier registration's late batch painted over the later one";
+
+	// A paint priority puts the early one above, whatever the order of arrival.
+	ASSERT_EQ(lesh_reactor_set_paint_priority(&d.reg, "early_paint", 1), LESH_OK);
+	std::int32_t read_back = 0;
+	ASSERT_EQ(lesh_reactor_paint_priority(&d.reg, "early_paint", &read_back), LESH_OK);
+	EXPECT_EQ(read_back, 1);
+	d.tty.type("r");
+	ASSERT_TRUE(d.turn_until([&] { return early.finished == 2u && late.finished == 2u; }));
+	ASSERT_EQ(d.loop.editor().marks.spans().size(), 1u);
+	EXPECT_EQ(d.loop.editor().marks.spans()[0].style_id, 1u);
+	EXPECT_EQ(lesh_reactor_set_paint_priority(&d.reg, "nobody", 1), LESH_ERR_NOTFOUND);
+}

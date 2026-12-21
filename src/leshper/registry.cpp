@@ -1349,6 +1349,45 @@ int32_t lesh_reactor_unregister(lesh_registry* registry, const char* name) {
 	return LESH_OK;
 }
 
+int32_t lesh_reactor_set_paint_priority(lesh_registry* registry, const char* name,
+                                        int32_t paint_priority) {
+	if (registry == nullptr || name == nullptr)
+		return LESH_ERR_INVAL;
+	const auto found = registry->reactors.find(std::string_view{name});
+	if (found == nullptr)
+		return LESH_ERR_NOTFOUND;
+	if (found->paint_priority != paint_priority) {
+		found->paint_priority = paint_priority;
+		// A HOST'S CACHED TABLE carries the rank on to every batch, so the
+		// change is news to it exactly as a registration is.
+		++registry->reactors_generation;
+	}
+	return LESH_OK;
+}
+
+int32_t lesh_reactor_paint_priority(lesh_registry* registry, const char* name, int32_t* out) {
+	if (registry == nullptr || name == nullptr || out == nullptr)
+		return LESH_ERR_INVAL;
+	const auto found = registry->reactors.find(std::string_view{name});
+	if (found == nullptr)
+		return LESH_ERR_NOTFOUND;
+	*out = found->paint_priority;
+	return LESH_OK;
+}
+
+int32_t lesh_reactor_wake(lesh_registry* registry, const char* name) {
+	if (registry == nullptr || name == nullptr)
+		return LESH_ERR_INVAL;
+	const auto found = registry->reactors.find(std::string_view{name});
+	if (found == nullptr)
+		return LESH_ERR_NOTFOUND;
+	// A FLAG AND A COUNTER, NOT A QUEUE (#424). Waking twice before the host
+	// looks is one rerun, as two keystrokes before a compute are one compute.
+	found->wake = true;
+	++registry->reactor_wakes;
+	return LESH_OK;
+}
+
 int32_t lesh_reactor_lookup(lesh_registry* registry, const char* name, lesh_reactor_fn* fn_out,
                             void** userdata_out, uint32_t* event_mask_out) {
 	if (registry == nullptr || name == nullptr || fn_out == nullptr || userdata_out == nullptr
@@ -2051,6 +2090,24 @@ int32_t lesh_request_event_kind(const lesh_request* request, uint32_t* out) {
 	if (out == nullptr)
 		return LESH_ERR_INVAL;
 	*out = request->event_kind;
+	return LESH_OK;
+}
+
+int32_t lesh_request_tick(const lesh_request* request, uint64_t* out) {
+	LESH_REQUEST_HANDLE(request);
+	if (out == nullptr)
+		return LESH_ERR_INVAL;
+	*out = request->tick;
+	return LESH_OK;
+}
+
+int32_t lesh_request_wake_in(lesh_request* request, uint64_t ticks) {
+	LESH_REQUEST_HANDLE(request);
+	// ZERO IS THE NEXT TICK (`lesh_prompt_wake_in`'s rule), so the stored value
+	// is never zero for a request that was made, and zero stays "none".
+	const std::uint64_t asked = ticks == 0 ? 1 : ticks;
+	if (request->wake_in != nullptr && (*request->wake_in == 0 || asked < *request->wake_in))
+		*request->wake_in = asked;
 	return LESH_OK;
 }
 
@@ -4106,7 +4163,8 @@ tl::vector<reactor_batch> loop_harness::react(const state& target, std::uint32_t
 		token.texts = &batch.texts;
 		token.proposals = &batch.proposals;
 		token.overlay = &batch.overlay;
-		batch.priority = entry.priority;
+		token.wake_in = &batch.wake_in;
+		batch.priority = entry.rank();
 		token.call_token = ++_registry->calls;
 
 		batch.status = entry.fn(&token, entry.userdata);

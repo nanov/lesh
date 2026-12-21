@@ -15,6 +15,7 @@
 #include "leshtl/vector.h"
 #include "leshtl/decimal.h"
 #include "ui/rex/save_under.h"
+#include "ui/virtual_clock.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -343,10 +344,20 @@ struct reactor_lane {
 	tl::small_string name;
 	lesh_reactor_fn fn = nullptr;
 	void* userdata = nullptr;
-	// The reactor's registration order, which ranks its overlay (#270).
-	// Refreshed from the registry with `fn` and stamped on every batch.
+	// The reactor's rank (#270, #424: paint priority, then registration order),
+	// which orders its layer and ranks its overlay. Refreshed from the registry
+	// with `fn` and stamped on every batch.
 	std::uint64_t priority = 0;
+	// Whether this reactor's tokens carry the shell's host (#151), copied from
+	// its dispatch entry so a rerun stamps what a keystroke's send would.
+	bool host_stamped = false;
 	fiber::fiber* self = nullptr;
+
+	// THE PENDING RERUN (#424): the virtual-clock tick it is due at, 0 for none.
+	// Written when a compute that asked completes, cleared by every send - the
+	// compute that send starts asks afresh - and by the line's end.
+	std::uint64_t wake_at = 0;
+	std::size_t reruns = 0;
 
 	// WHAT THE HOST WRITES and WHAT THE FIBER READS. Swapped at every `recv`, so
 	// both keep their capacity for the life of the session.
@@ -1141,6 +1152,18 @@ int event_loop::poll_timeout_ms() const noexcept {
 		if (const lua::jobs* const jobs = lua_jobs(); jobs != nullptr && jobs->owed())
 			return 0;
 	}
+	// THE REACTORS' RERUNS (#424), at the prompt only, as a timer: ONE deadline
+	// for all of them, and none at all - not a comparison more - when no reactor
+	// asked. A `lesh_reactor_wake` not yet taken is work for this turn.
+	if (_phase == phase::editing && !_picking) {
+		if (_registry != nullptr && _registry->reactor_wakes != _reactor_wakes_seen)
+			return 0;
+		if (_reactor_wake_next != 0) {
+			const clock::time_point due = instant_of_tick(_reactor_wake_next);
+			if (!soonest.has_value() || due < *soonest)
+				soonest = due;
+		}
+	}
 	// A JOB'S DEADLINE (#261), in every phase, as a run's is.
 	if (const lua::jobs* const jobs = lua_jobs(); jobs != nullptr && jobs->active() != 0)
 		if (const auto due = jobs->deadline(); due.has_value() && (!soonest || *due < *soonest))
@@ -1385,6 +1408,10 @@ turn_result event_loop::turn(int timeout_ms) {
 	// first turn after `resume_after_execution` fires whatever is due.
 	if (_phase != phase::executing)
 		fire_timers(now, result);
+	// AND THE REACTORS' RERUNS (#424), at the prompt only. A send here wakes the
+	// fiber, and the trailing slice below runs it: the frame lands in this turn.
+	if (_phase == phase::editing && !_picking)
+		fire_reactor_wakes(now);
 	// LAST, AND IT PRODUCES NO EVENT. Everything above turns a descriptor into
 	// something the editor sees; the watch turns one into a fact about a file the
 	// editor has never heard of. Last because it is the least urgent thing in a
@@ -2052,6 +2079,8 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				// The same rule accept follows, on both halves of what was applied.
 				_state.marks.clear();
 				_state.proposals.clear();
+				// And the reruns asked for the dead line (#424).
+				cancel_reactor_wakes();
 				_have_previous = false;
 				_needs_render = true;
 				finish_cancelled_line();
@@ -2142,6 +2171,7 @@ void event_loop::refresh_dispatch_table() {
 			continue;
 		each->fn = nullptr;
 		each->userdata = nullptr;
+		each->wake_at = 0;
 		each->superseded.store(true, std::memory_order_relaxed);
 		const bool painted = _state.marks.forget(each->name);
 		tl::vector<leshper::proposal> none;
@@ -2163,10 +2193,11 @@ void event_loop::refresh_dispatch_table() {
 		reactor_lane& lane = lane_for(name);
 		lane.fn = entry.fn;
 		lane.userdata = entry.userdata;
-		lane.priority = entry.priority;
+		lane.priority = entry.rank();
+		lane.host_stamped = name == _options.host_stamped_reactor;
 		_dispatch_table.push_back(reactor_dispatch{
 			std::string_view{name}, entry.fn, entry.userdata, entry.event_mask,
-			name == _options.host_stamped_reactor, &lane});
+			lane.host_stamped, &lane});
 	}
 	_dispatch_built_from = _registry;
 	_dispatch_generation = _registry->reactors_generation;
@@ -2174,9 +2205,7 @@ void event_loop::refresh_dispatch_table() {
 	_dispatch_valid = true;
 }
 
-void event_loop::notify_reactors(std::uint32_t kinds) {
-	if (_registry == nullptr)
-		return;
+void event_loop::ensure_dispatch_table() {
 	// THE STALENESS CHECK IS THE STEADY STATE. Two scalar comparisons and one
 	// short string comparison, against a map walk plus a string comparison per
 	// entry - and the rebuild below runs only when a binding registers a reactor
@@ -2185,7 +2214,47 @@ void event_loop::notify_reactors(std::uint32_t kinds) {
 	    || _dispatch_generation != _registry->reactors_generation
 	    || _dispatch_host_stamped_reactor != _options.host_stamped_reactor)
 		refresh_dispatch_table();
+}
 
+void event_loop::send_to_lane(reactor_lane& lane, std::uint32_t kinds, bool host_stamped,
+                              std::uint64_t tick) {
+	// INTO THE LANE'S OWN STORAGE, so the fan-out allocates nothing warm:
+	// `take_snapshot` assigns into the buffer the last keystroke grew.
+	take_snapshot(lane.arriving, _state, kinds);
+	lane.arriving.tick = tick;
+	// THE STAMP (#151). Not the snapshot-taker's and not the reactor's: the loop
+	// serves one shell, and this is that shell's door, on every token it mints
+	// for the reactor that reads shell state. Every other reactor is state-free
+	// and gets the honest null `take_snapshot` just wrote.
+	if (host_stamped)
+		lane.arriving.host = _shell_host;
+	// A SEND ENDS THE PENDING RERUN (#424): the compute it starts sees the line
+	// as it is now and asks again if it is still animating. The one deadline is
+	// recomputed only when a rerun was really pending, so a keystroke to a
+	// reactor that is not animating pays one compare for reruns and no walk.
+	if (lane.wake_at != 0) {
+		lane.wake_at = 0;
+		recompute_reactor_wake();
+	}
+
+	// AND THE SEND IS THE CANCELLATION. `slot::send` bumps the counter that
+	// supersedes every outstanding token; the flag beside it is that counter as
+	// the ABI's poll can read it (see `reactor_lane::superseded`). A reactor
+	// mid-walk sees it at its next poll, abandons, and loops back to `recv`;
+	// a reactor parked on `recv` is woken by the send itself.
+	lane.superseded.store(true, std::memory_order_relaxed);
+	lane.inbox.send(kinds);
+}
+
+void event_loop::notify_reactors(std::uint32_t kinds) {
+	if (_registry == nullptr)
+		return;
+	ensure_dispatch_table();
+
+	// ONE CLOCK READ PER FAN-OUT, not per reactor, and none when nobody is
+	// served: every reactor told about this keystroke was told at one tick.
+	std::uint64_t tick = 0;
+	bool ticked = false;
 	for (const reactor_dispatch& one : _dispatch_table) {
 		const std::uint32_t served = one.event_mask & kinds;
 		if (served == 0)
@@ -2194,25 +2263,97 @@ void event_loop::notify_reactors(std::uint32_t kinds) {
 		reactor_lane& lane = *one.lane;
 		if (lane.fn == nullptr)
 			continue;
-
-		// INTO THE LANE'S OWN STORAGE, so the fan-out allocates nothing warm:
-		// `take_snapshot` assigns into the buffer the last keystroke grew.
-		take_snapshot(lane.arriving, _state, served);
-		// THE STAMP (#151). Not the snapshot-taker's and not the reactor's: the loop
-		// serves one shell, and this is that shell's door, on every token it mints
-		// for the reactor that reads shell state. Every other reactor is state-free
-		// and gets the honest null `take_snapshot` just wrote.
-		if (one.host_stamped)
-			lane.arriving.host = _shell_host;
-
-		// AND THE SEND IS THE CANCELLATION. `slot::send` bumps the counter that
-		// supersedes every outstanding token; the flag beside it is that counter as
-		// the ABI's poll can read it (see `reactor_lane::superseded`). A reactor
-		// mid-walk sees it at its next poll, abandons, and loops back to `recv`;
-		// a reactor parked on `recv` is woken by the send itself.
-		lane.superseded.store(true, std::memory_order_relaxed);
-		lane.inbox.send(served);
+		if (!ticked) {
+			tick = tick_now();
+			ticked = true;
+		}
+		send_to_lane(lane, served, one.host_stamped, tick);
 	}
+}
+
+// ---------------------------------------------------------------------------
+// The reactors' reruns (#424)
+// ---------------------------------------------------------------------------
+//
+// THE PROMPT ENGINE'S TIMER MODEL, MIRRORED (spec §6.10, `lesh_prompt_wake_in`).
+// One virtual clock in 10 ms ticks (`ui/virtual_clock.h`), requests in ticks,
+// ONE deadline over every pending request, and that deadline is the only thing
+// the poll timeout hears - so nothing runs every 10 ms and a line no reactor is
+// animating costs no wakeup. Not the prompt's own timer: that one dispatches an
+// action through the editor, and a rerun is a send into a reactor's slot.
+
+void event_loop::schedule_rerun(reactor_lane& lane, std::uint64_t tick) noexcept {
+	lane.wake_at = tick;
+	if (_reactor_wake_next == 0 || tick < _reactor_wake_next)
+		_reactor_wake_next = tick;
+}
+
+void event_loop::fire_reactor_wakes(leshper::input_instant now) {
+	if (_registry == nullptr)
+		return;
+	const std::uint64_t tick = tick_of(now);
+	// `lesh_reactor_wake` FIRST: each is a rerun due now, in the same list the
+	// reactors' own requests are in.
+	if (_registry->reactor_wakes != _reactor_wakes_seen) {
+		_reactor_wakes_seen = _registry->reactor_wakes;
+		ensure_dispatch_table();
+		for (const reactor_dispatch& one : _dispatch_table) {
+			lesh_registry::reactor_entry* const entry = _registry->reactors.find(one.name);
+			if (entry == nullptr || !entry->wake)
+				continue;
+			entry->wake = false;
+			if (one.lane != nullptr && one.lane->fn != nullptr)
+				schedule_rerun(*one.lane, tick);
+		}
+	}
+	// PAST-DUE IS DUE ONCE: a rerun the loop was too busy to run on time runs
+	// at the next opportunity, and is never run twice for the ticks it missed.
+	if (_reactor_wake_next == 0 || _reactor_wake_next > tick)
+		return;
+	for (const tl::unique<reactor_lane>& each : _lanes) {
+		reactor_lane& lane = *each;
+		if (lane.wake_at == 0 || lane.wake_at > tick || lane.fn == nullptr)
+			continue;
+		++lane.reruns;
+		LESH_LOG(log::level::debug, log::category::reactor, "rerun %s tick=%llu",
+		         lane.name.c_str(), static_cast<unsigned long long>(tick));
+		send_to_lane(lane, LESH_EVENT_TIMER, lane.host_stamped, tick);
+	}
+	// AND ONCE MORE AT THE END, whatever was sent: a deadline that came and
+	// found nothing due (its lane unregistered, say) must not stay, or the poll
+	// would never block again.
+	recompute_reactor_wake();
+}
+
+void event_loop::recompute_reactor_wake() noexcept {
+	// A WALK OVER THE LANES, one per reactor: run only when the deadline came,
+	// never per keystroke.
+	std::uint64_t next = 0;
+	for (const tl::unique<reactor_lane>& each : _lanes)
+		if (each->wake_at != 0 && (next == 0 || each->wake_at < next))
+			next = each->wake_at;
+	_reactor_wake_next = next;
+}
+
+void event_loop::cancel_reactor_wakes() noexcept {
+	for (const tl::unique<reactor_lane>& each : _lanes)
+		each->wake_at = 0;
+	_reactor_wake_next = 0;
+	if (_registry != nullptr && _registry->reactor_wakes != _reactor_wakes_seen) {
+		_reactor_wakes_seen = _registry->reactor_wakes;
+		for (auto&& [name, entry] : _registry->reactors)
+			entry.wake = false;
+	}
+}
+
+std::uint64_t event_loop::reactor_wake_at(std::string_view reactor) const noexcept {
+	const reactor_lane* const lane = lane_named(reactor);
+	return lane == nullptr ? 0 : lane->wake_at;
+}
+
+std::size_t event_loop::reactor_reruns(std::string_view reactor) const noexcept {
+	const reactor_lane* const lane = lane_named(reactor);
+	return lane == nullptr ? 0 : lane->reruns;
 }
 
 // ---------------------------------------------------------------------------
@@ -2315,6 +2456,21 @@ void event_loop::reactor_body(fiber::scheduler& on, void* userdata) {
 		                 reactor_cooperation{&event_loop::reactor_yield, &lane});
 		lane.batch.priority = lane.priority;
 		lane.owner->apply_reactor_batch(lane);
+		// THE RERUN IT ASKED FOR (#424), unless the compute was superseded: a
+		// send has replaced it, and the compute that send starts asks for itself.
+		// A batch dropped as stale still counts - the rerun sees the line as it
+		// is then, which is what a reactor that animates wants.
+		if (lane.batch.wake_in != 0 && lane.fn != nullptr
+		    && !lane.superseded.load(std::memory_order_relaxed)
+		    && lane.batch.status != LESH_ERR_SUPERSEDED)
+		{
+			// PAST-DUE CLAMPS TO ONE TICK, as the prompt's `timer_interval_ms`
+			// does: a compute that outlasted its own request is run again at
+			// the next tick, not at once - an animation never spins the loop.
+			const std::uint64_t asked = lane.computing.tick + lane.batch.wake_in;
+			const std::uint64_t floor = tick_now() + 1;
+			lane.owner->schedule_rerun(lane, asked > floor ? asked : floor);
+		}
 	}
 }
 
@@ -2993,6 +3149,9 @@ void event_loop::quiesce() {
 		// line, and the next line's first send is waiting for them at the resume.
 		for (const tl::unique<reactor_lane>& each : _lanes)
 			each->superseded.store(true, std::memory_order_relaxed);
+		// And every rerun asked for the line (#424): an animation is the line's,
+		// and a command's output is no place for its frames.
+		cancel_reactor_wakes();
 		// ONE OF THE TWO PHASE WRITES, and the derivation runs one way only: the
 		// group bit is written FROM the phase and never independently.
 		_phase = phase::executing;

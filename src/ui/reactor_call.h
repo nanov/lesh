@@ -41,6 +41,10 @@ struct request_snapshot {
 	bool selection_active = false;
 	leshper::generation computed_against;
 	std::uint32_t event_kind = 0;
+	// The virtual clock at the notification (#424, `ui/virtual_clock.h`): what
+	// `lesh_request_tick` answers. Not taken by `take_snapshot`, which reads no
+	// clock - the host stamps it once per fan-out. Zero is "no clock".
+	std::uint64_t tick = 0;
 
 	// What the shell knows (#135), for the reactor that asks - today only the
 	// highlighter, and only for `command_kind`. NOT copied and not owned: a

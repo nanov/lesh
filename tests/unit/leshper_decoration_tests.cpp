@@ -157,6 +157,52 @@ TEST(LeshperDecorationNormalize, ALaterLayerPaintsOverAnEarlierOne) {
 	EXPECT_EQ(marks.spans()[1], span(2, 4, 2));
 }
 
+TEST(LeshperDecorationNormalize, TheHigherRankPaintsAboveWhicheverLayerArrivedFirst) {
+	// #424: "later" for layers is rank (paint priority, then registration order),
+	// not application order. The higher-ranked layer arrives FIRST here and still
+	// paints over the lower one, on both the first application and a re-apply.
+	decorations marks;
+	lesh::tl::vector<virtual_text> none;
+	overlay_decoration no_box;
+	lesh::tl::vector<decoration_span> high{span(2, 4, 2)};
+	marks.apply("user", high, none, no_box, 2);
+	lesh::tl::vector<decoration_span> low{span(0, 6, 1)};
+	marks.apply("highlighter", low, none, no_box, 1);
+
+	ASSERT_EQ(marks.spans().size(), 3u);
+	EXPECT_EQ(marks.spans()[1], span(2, 4, 2)) << "the lower rank painted over the higher";
+	ASSERT_EQ(marks.layers().size(), 2u);
+	EXPECT_EQ(marks.layers()[0].reactor, "highlighter");
+	EXPECT_EQ(marks.layers()[1].reactor, "user");
+
+	// The low layer answering again changes nothing about the order.
+	lesh::tl::vector<decoration_span> again{span(0, 6, 1)};
+	marks.apply("highlighter", again, none, no_box, 1);
+	ASSERT_EQ(marks.spans().size(), 3u);
+	EXPECT_EQ(marks.spans()[1], span(2, 4, 2));
+}
+
+TEST(LeshperDecorationNormalize, ARerankedLayerMovesAndNestingStillResolvesWithinIt) {
+	// A layer whose rank changes (a paint priority set) moves to where it now
+	// paints; within a layer the later, inner span still wins.
+	decorations marks;
+	lesh::tl::vector<virtual_text> none;
+	overlay_decoration no_box;
+	lesh::tl::vector<decoration_span> a{span(0, 6, 1), span(1, 2, 3)};
+	marks.apply("a", a, none, no_box, 5);
+	lesh::tl::vector<decoration_span> b{span(0, 6, 2)};
+	marks.apply("b", b, none, no_box, 3);
+	ASSERT_EQ(marks.spans().size(), 3u);
+	EXPECT_EQ(marks.spans()[0], span(0, 1, 1)) << "a ranks above b";
+	EXPECT_EQ(marks.spans()[1], span(1, 2, 3)) << "and its inner span wins inside it";
+
+	lesh::tl::vector<decoration_span> b_up{span(0, 6, 2)};
+	marks.apply("b", b_up, none, no_box, 9);
+	ASSERT_EQ(marks.spans().size(), 1u);
+	EXPECT_EQ(marks.spans()[0], span(0, 6, 2)) << "b now ranks above a and covers it";
+	EXPECT_EQ(marks.layers().back().reactor, "b");
+}
+
 TEST(LeshperDecorationNormalize, AReactorsNewBatchReplacesItsOwnAndNobodyElses) {
 	decorations marks;
 	lesh::tl::vector<virtual_text> none;

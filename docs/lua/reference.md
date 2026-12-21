@@ -1229,7 +1229,7 @@ same two methods (ADR-0024):
 | subscription | `lesh.on` | unsubscribes | still subscribed |
 | timer | `lesh.timer` | stops it | still armed |
 | builtin | `lesh.builtin` | unregisters it; a shipped one comes back | still this registration |
-| reactor | `lesh.reactor` | unregisters it | still this registration |
+| reactor | `lesh.reactor` | unregisters it | still this registration (and `:wake()`, see [`lesh.reactor`](#leshreactor-and-leshcomplete)) |
 | job | `lesh.job` | `SIGTERM`, then `SIGKILL`; `on_exit` runs | not over |
 
 `:close()` is a no-op the second time and never raises; `:alive()` never
@@ -1453,12 +1453,25 @@ shell code, pass `{ "sh", "-c", code }` and accept what that means.
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
-| `reactor` | `lesh.reactor{ name, events = { "buffer_changed", ... }, run = function(req) } -> handle` or `nil, err` | config to register; `run` is key, on the reactor's own fiber | raises for a bad name, an unknown or empty event list, or a non-function `run`; an unknown field warns; `nil, "no line editor"` without one | available |
+| `reactor` | `lesh.reactor{ name, events = { "buffer_changed", ... }, run = function(req)[, priority = n] } -> handle` or `nil, err` | config to register; `run` is key, on the reactor's own fiber | raises for a bad name, an unknown or empty event list, a non-function `run`, or a `priority` that is not an integer; an unknown field warns; `nil, "no line editor"` without one | available; `priority` since #424 |
+| `now` | `lesh.now() -> ms`, the monotonic clock in milliseconds | none; allocates nothing, usable in a reactor | none | available (#424) |
 | `complete.provider` | `lesh.complete.provider(name, fn(req))` | config to register; `fn` is key | raises for a bad name | [#308]: the C door it opens for Lua is not designed yet. The completion settings share the table; see [`lesh.complete`](#leshcomplete--completion-settings) |
 
 The events are `buffer_changed`, `cursor_moved` and `selection_changed`.
+A reactor that asked to run again (`req:again`, `handle:wake()`) also gets
+`timer`, which cannot be subscribed to.
 Registering a name again replaces the reactor; the earlier handle is then not
 alive and closing it does nothing. `handle:close()` unregisters the reactor.
+`handle:wake()` runs it once more on the current line with the `timer` event,
+as soon as the loop is free: from a `lesh.timer` callback, say. It answers
+`true`, or `nil, "closed"` when the handle no longer names the reactor.
+
+Spans from several reactors paint in layers. A reactor with a higher
+`priority` paints above one with a lower; on equal priority the reactor
+registered later paints above. The default is 0, so without `priority` the
+order is registration order, whichever reactor answers first. Inside one
+reactor's layer the span emitted later wins, so a nested span shows inside the
+one around it. The same order picks which reactor's overlay is shown.
 Each reactor runs on its own
 fiber with its own Lua thread. `req` is live only while `run` runs; kept and
 used later, it raises. `lesh.run`, `lesh.job` and `lesh.cmd` raise in a
@@ -1483,11 +1496,48 @@ with `debug.sethook` is in place, the check is off.
 | `req:len()`, `req:cursor()`, `req:text()`, `req:sub(i[, j])` | The buffer snapshot, as `buf` reads it. |
 | `req:selection()` | `i, j` of the active selection, or `nil`. |
 | `req:generation()`, `req:event()` | The snapshot's generation; the event's name. |
+| `req:tick()` | The virtual clock the request was taken at, in 10 ms ticks: `math.floor(lesh.now() / 10)` at that moment, and the clock the prompt animates on. Derive a frame from it rather than counting runs. |
+| `req:again(ms)` | Runs the reactor again on this line after `ms` milliseconds, rounded up to the 10 ms tick; `0` is the next tick. One rerun is pending per reactor: the next run's `again` replaces it, and a run that does not ask ends the animation. A keystroke runs the reactor as usual and drops the pending rerun. Reruns wait while a command runs; accepting or cancelling the line drops them. Raises for a negative or non-number `ms`. |
 | `req:superseded()` | `true` once a newer request replaced this one. Each call also lets the loop run, so call it inside long loops and return when it says `true`. |
 | `req:command_kind(name)` | `"external"`, `"builtin"`, `"function"`, `"alias"` or `nil`, by the shell's lookup. |
 | `req:span(i, j, style)` | Highlights bytes `i..j` with a style name (a theme slot such as `"comment"`). Each name is looked up once and cached, so a repeated emit allocates nothing. |
 | `req:virtual_text(i, text[, style])` | Shows `text` before byte `i`, outside the buffer. |
 | `req:overlay(i, text[, style])` | A box anchored at byte `i`. |
+
+A rainbow word: each `rainbow` typed on the line cycles through six colours
+for a second and a half, then stays plain. The colours are built once, at
+config time. The frame comes from the tick and the tick the word first
+appeared at, so two words started apart stay out of step and a rerun that
+runs late does not slow the cycle. When no word is still animating, `run`
+stops asking and the reactor costs nothing until the next keystroke.
+
+```lua
+local S = lesh.styles
+local wheel = { S.hex(0xff5555), S.hex(0xffaa33), S.hex(0xf1fa8c),
+                S.hex(0x50fa7b), S.hex(0x8be9fd), S.hex(0xbd93f9) }
+local LIFE = 150   -- ticks: 1.5 s
+local born = {}    -- a word's first byte -> the tick it appeared
+
+lesh.reactor{
+  name = "rainbow", events = { "buffer_changed" }, priority = 10,
+  run = function(req)
+    local now, seen, animating = req:tick(), {}, false
+    for i, j in req:text():gmatch("()rainbow()") do
+      local start = born[i] or now
+      seen[i] = start
+      local age = now - start
+      if age < LIFE then
+        animating = true
+        for k = i, j - 1 do
+          req:span(k, k, wheel[(math.floor(age / 3) + k) % #wheel + 1])
+        end
+      end
+    end
+    born = seen
+    if animating then req:again(30) end
+  end,
+}
+```
 
 ## `lesh.jit` — compile one function
 
@@ -1535,6 +1585,7 @@ loops.
 | `action_origin` | `lesh.api.action_origin(name) -> file, line`, nothing for an action Lua did not register | config | raises for a non-string | available |
 | `hook_list` | `lesh.api.hook_list()`, what `lesh.hooks.list` returns | config | none | available |
 | `builtin_register`, `reactor_register` | `lesh.api.builtin_register(name, fn, file, line) -> generation` or `nil, "refused"`; `lesh.api.reactor_register(...) -> generation` or `nil, err` | config | as `lesh.builtin`, `lesh.reactor` | available |
+| `reactor_wake`, `now` | `lesh.api.reactor_wake(name, generation) -> true` or `nil, "notfound"`, what a reactor handle's `:wake` calls; `lesh.api.now`, which is `lesh.now` | config | `reactor_wake` raises for a wrong argument type | available (#424) |
 | `handle_close`, `handle_alive` | `lesh.api.handle_close(kind, key, generation) -> true` or `nil, "notfound"`; `lesh.api.handle_alive(kind, key, generation) -> boolean`. `kind` is 1 a hook, 2 a timer (`key` the id, no generation), 3 a builtin, 4 a reactor (`key` the name). What every handle's `:close` and `:alive` call. | config | `handle_close` raises for an unknown kind or a wrong key type; `handle_alive` never raises | available |
 | `lazy_register` | `lesh.api.lazy_register(module, flat_keys, commands, event_ids, file, line) -> nil` or the refused command name, what `lesh.lazy` calls after checking | config | raises for a non-table list | available |
 | `config_time` | `lesh.api.config_time() -> boolean`, whether a config is loading | config | none | available |

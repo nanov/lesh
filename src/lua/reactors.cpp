@@ -274,10 +274,41 @@ int req_event(lua_State* L) {
 	case LESH_EVENT_SELECTION_CHANGED:
 		lua_pushliteral(L, "selection_changed");
 		break;
+	case LESH_EVENT_TIMER:
+		lua_pushliteral(L, "timer");
+		break;
 	default:
 		lua_pushliteral(L, "buffer_changed");
 	}
 	return 1;
+}
+
+// `req:tick()` (#424): the virtual clock the request was taken at, in 10 ms
+// ticks - the prompt's clock. An animation's frame is a function of it.
+int req_tick(lua_State* L) {
+	auto& r = live(L);
+	std::uint64_t tick = 0;
+	(void)lesh_request_tick(r.request, &tick);
+	lua_pushnumber(L, static_cast<lua_Number>(tick));
+	return 1;
+}
+
+// `req:again(ms)` (#424): run again on this line in `ms` milliseconds, rounded
+// UP to the 10 ms tick; 0 is the next tick. The smallest request in a run wins.
+int req_again(lua_State* L) {
+	auto& r = live(L);
+	if (lua_type(L, 2) != LUA_TNUMBER)
+		luaL_error(L, "bad argument #1: milliseconds expected, got %s", luaL_typename(L, 2));
+	const lua_Number ms = lua_tonumber(L, 2);
+	if (!(ms >= 0))
+		luaL_error(L, "bad argument #1: milliseconds must be 0 or more");
+	// A day is far past any animation, and keeps the conversion in range.
+	constexpr lua_Number kMaxMs = 86400000.0;
+	const lua_Number clamped = ms > kMaxMs ? kMaxMs : ms;
+	const auto whole = static_cast<std::uint64_t>(clamped);
+	const std::uint64_t ms_up = whole + (static_cast<lua_Number>(whole) < clamped ? 1 : 0);
+	(void)lesh_request_wake_in(r.request, (ms_up + 9) / 10);
+	return 0;
 }
 
 // THE POLL IS THE YIELD (#202): this call may park the reactor's fiber, with
@@ -471,7 +502,7 @@ std::uint32_t reactors::literal(lua_State* L, int at, lesh_registry* registry) {
 bool reactors::running() noexcept { return g_running != nullptr; }
 
 std::int32_t reactors::add(lua_State* L, std::string_view name, std::uint32_t mask,
-                           std::uint32_t& generation) noexcept {
+                           std::int32_t paint_priority, std::uint32_t& generation) noexcept {
 	const no_raise phase_two;
 	if (_tasks.registry() == nullptr)
 		return LESH_ERR_NOTFOUND;
@@ -501,6 +532,8 @@ std::int32_t reactors::add(lua_State* L, std::string_view name, std::uint32_t ma
 				{"selection", req_selection},
 				{"generation", req_generation},
 				{"event", req_event},
+				{"tick", req_tick},
+				{"again", req_again},
 				{"superseded", req_superseded},
 				{"command_kind", req_command_kind},
 				{"span", req_span},
@@ -546,9 +579,23 @@ std::int32_t reactors::add(lua_State* L, std::string_view name, std::uint32_t ma
 	const std::int32_t rc = lesh_reactor_register(_tasks.registry(), found->name.c_str(), mask, &compute, found);
 	if (rc != LESH_OK)
 		return LESH_ERR_REFUSED;
+	if (paint_priority != 0)
+		(void)lesh_reactor_set_paint_priority(_tasks.registry(), found->name.c_str(), paint_priority);
 	found->live = true;
 	generation = ++found->generation;
 	return LESH_OK;
+}
+
+std::int32_t reactors::wake(std::string_view name, std::uint32_t generation) noexcept {
+	for (const tl::unique<record>& each : _records) {
+		record& r = *each;
+		if (r.name != name)
+			continue;
+		if (!r.live || r.generation != generation || _tasks.registry() == nullptr)
+			return LESH_ERR_NOTFOUND;
+		return lesh_reactor_wake(_tasks.registry(), r.name.c_str());
+	}
+	return LESH_ERR_NOTFOUND;
 }
 
 std::int32_t reactors::remove(std::string_view name, std::uint32_t generation) noexcept {

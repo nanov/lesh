@@ -161,6 +161,21 @@ struct lesh_registry {
 		// re-registration is a new one. Whose overlay wins is decided by it -
 		// see `lesh_emit_overlay`.
 		std::uint64_t priority = 0;
+		// The paint priority (#424, `lesh_reactor_set_paint_priority`): 0 unless
+		// a binding placed the layer above or below. Ranks before `priority`.
+		std::int32_t paint_priority = 0;
+		// `lesh_reactor_wake` was called and the host has not taken it yet.
+		bool wake = false;
+
+		// THE ONE ORDER the decorations are painted in and the overlay is picked
+		// by (#424): paint priority, then registration order, folded into one
+		// integer so a batch carries a single number. The paint priority is
+		// biased into the top half so a negative one sorts below 0; registration
+		// order keeps the bottom half, which four billion registrations fill.
+		[[nodiscard]] std::uint64_t rank() const noexcept {
+			const auto biased = static_cast<std::uint32_t>(paint_priority) ^ 0x80000000u;
+			return (static_cast<std::uint64_t>(biased) << 32) | (priority & 0xffffffffu);
+		}
 	};
 
 	// Looked up by `std::string_view` and listed in name order (#350 stage 6b:
@@ -180,6 +195,11 @@ struct lesh_registry {
 	// How many reactor registrations there have been, ever: the source of
 	// `reactor_entry::priority`.
 	std::uint64_t reactor_registrations = 0;
+
+	// Bumped by every `lesh_reactor_wake` (#424). The host compares it with the
+	// value it last took, one integer per turn, and walks `reactors` for the
+	// `wake` flags only when it moved.
+	std::uint64_t reactor_wakes = 0;
 
 	// THE TIMER TABLE IS THE HOST'S NOW (#168). What was here was a declaration -
 	// `{id, interval_ms, action}` - which the driver walked on every turn to diff
@@ -529,6 +549,12 @@ struct lesh_request {
 	lesh::tl::vector<lesh::leshper::proposal>* proposals = nullptr;
 	lesh::leshper::overlay_decoration* overlay = nullptr;  // #270
 
+	// The virtual clock the snapshot was taken at, in 10 ms ticks, and where
+	// `lesh_request_wake_in` records its request (#424): 0 is none, otherwise the
+	// ticks asked for, at least 1. Null from a minter that serves no reruns.
+	std::uint64_t tick = 0;
+	std::uint64_t* wake_in = nullptr;
+
 	std::uint64_t call_token = 0;
 
 	[[nodiscard]] bool live() const noexcept { return call_token != 0; }
@@ -609,9 +635,13 @@ struct reactor_batch {
 	// The batch's overlay (#270): empty text is none. One, not a list - see
 	// `lesh_emit_overlay`.
 	overlay_decoration overlay;
-	// The emitting reactor's registration order, stamped by whoever minted the
-	// token, so the applier can rank overlays without reaching the registry.
+	// The emitting reactor's rank (`reactor_entry::rank`: paint priority, then
+	// registration order), stamped by whoever minted the token, so the applier
+	// can order layers and rank overlays without reaching the registry.
 	std::uint64_t priority = 0;
+	// The rerun the compute asked for, in ticks from its snapshot's (#424):
+	// 0 is none. Read by the host that minted the token; the harness ignores it.
+	std::uint64_t wake_in = 0;
 };
 
 // ---------------------------------------------------------------------------

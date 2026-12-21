@@ -1683,8 +1683,27 @@ end
 
 local reactor_events = { buffer_changed = 1, cursor_moved = 2, selection_changed = 4 }
 local reactor_event_names = sorted_keys(reactor_events)
-local reactor_fields = { name = true, events = true, run = true }
+local reactor_fields = { name = true, events = true, run = true, priority = true }
 local reactor_field_names = sorted_keys(reactor_fields)
+
+-- A reactor's handle (#424): the shared handle's two methods and `wake`, which
+-- runs the reactor again on the current line with `req:event() == "timer"` -
+-- for a lesh.timer callback that wants a reactor to look again. `nil,
+-- "closed"` on a closed handle, like every verb on one.
+local reactor_wake = api.reactor_wake
+local reactor_meta = {
+	__index = {
+		close = handle_meta.__index.close,
+		alive = handle_meta.__index.alive,
+		wake = function(self)
+			local name = rawget(self, "name")
+			if name == nil or reactor_wake(name, rawget(self, "generation")) == nil then
+				return nil, "closed"
+			end
+			return true
+		end,
+	},
+}
 
 -- A packed style's three parts, or nil when the number is not a style: how a
 -- reactor's C side reads `req:span(i, j, S.cyan)` (#310). Set with lesh.styles.
@@ -1716,17 +1735,25 @@ local function reactor(spec)
 			seen[bit], mask = true, mask + bit
 		end
 	end
+	-- Where the reactor's spans paint among the others' (#424): higher above,
+	-- and on a tie the later registration above. 0 when absent.
+	local priority = spec.priority
+	if priority ~= nil and (type(priority) ~= "number" or priority ~= math.floor(priority)
+		or priority < -2147483648 or priority > 2147483647) then
+		error("lesh.reactor: " .. name .. ": priority must be an integer, not " .. tostring(priority), 2)
+	end
 	local file, line = caller(1)
 	for k in next, spec do
 		if not reactor_fields[k] then
 			unknown(file, line, "lesh.reactor field", k, reactor_field_names)
 		end
 	end
-	local generation, err = api.reactor_register(name, mask, run, file, line, reactor_style_parts)
+	local generation, err = api.reactor_register(name, mask, run, file, line, reactor_style_parts,
+		priority or 0)
 	if generation == nil then
 		return nil, err
 	end
-	return setmetatable({ kind = 4, name = name, generation = generation }, handle_meta)
+	return setmetatable({ kind = 4, name = name, generation = generation }, reactor_meta)
 end
 
 -- --- lesh.builtin (#260) ------------------------------------------------------------
@@ -2739,5 +2766,5 @@ return {
 	theme = theme, color = color, ui = ui, run = run, on = on, hooks = hooks, builtin = builtin, styles = styles, prompt = prompt,
 	timer = timer, sleep = api.sleep, async = api.async, job = job, reactor = reactor, lazy = lazy,
 	complete = complete, banner = banner, panels = panels, terminal = terminal,
-	jit = api.jit,
+	jit = api.jit, now = api.now,
 }

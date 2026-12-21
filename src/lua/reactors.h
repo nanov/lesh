@@ -51,8 +51,12 @@ public:
 	// raises nothing. LESH_OK, LESH_ERR_NOTFOUND with no line editor, or
 	// LESH_ERR_REFUSED when the registry would not take it.
 	// `generation` names this registration for the handle (#316).
+	// `paint_priority` is `lesh.reactor{ priority = }` (#424), 0 when absent.
 	std::int32_t add(lua_State* L, std::string_view name, std::uint32_t mask,
-	                 std::uint32_t& generation) noexcept;
+	                 std::int32_t paint_priority, std::uint32_t& generation) noexcept;
+	// A reactor handle's `wake` (#424): `lesh_reactor_wake` if `generation` is
+	// still `name`'s registration, LESH_ERR_NOTFOUND otherwise.
+	std::int32_t wake(std::string_view name, std::uint32_t generation) noexcept;
 	// A reactor handle's `close` (#316): unregisters `name` if `generation` is
 	// still its registration. LESH_ERR_NOTFOUND otherwise, changing nothing.
 	std::int32_t remove(std::string_view name, std::uint32_t generation) noexcept;

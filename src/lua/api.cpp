@@ -3,6 +3,7 @@
 #include "leshtl/vector.h"
 
 #include "leshper/abi.h"
+#include "leshtl/clock.h"
 #include "leshper/banner.h"
 #include "leshper/chrome_setting.h"
 #include "leshper/color_math.h"
@@ -26,6 +27,7 @@
 #include "runtime/abi.h"
 #include "runtime/shell_state.h"
 
+#include <chrono>
 #include <optional>
 #include <string_view>
 
@@ -1989,8 +1991,12 @@ int api_reactor_register(lua_State* L) {
 	luaL_checktype(L, 3, LUA_TFUNCTION);
 	if (check_counts* const counts = check_of(L); counts != nullptr)
 		++counts->reactors;
+	// `priority` (#424), checked by the prelude: an integer in int32's range.
+	const auto paint_priority =
+		lua_type(L, 7) == LUA_TNUMBER ? static_cast<int32_t>(lua_tointeger(L, 7)) : 0;
 	uint32_t generation = 0;
-	const int32_t rc = bindings_of(L).lua_reactors()->add(L, std::string_view{name, n}, mask, generation);
+	const int32_t rc = bindings_of(L).lua_reactors()->add(L, std::string_view{name, n}, mask,
+	                                                      paint_priority, generation);
 	if (rc != LESH_OK) {
 		lua_pushnil(L);
 		if (rc == LESH_ERR_NOTFOUND)
@@ -2000,6 +2006,32 @@ int api_reactor_register(lua_State* L) {
 		return 2;
 	}
 	lua_pushinteger(L, generation);
+	return 1;
+}
+
+// `reactor_wake(name, generation) -> true` or `nil, "notfound"` (#424): a
+// reactor handle's `wake`.
+int api_reactor_wake(lua_State* L) {
+	size_t n = 0;
+	const char* const name = luaL_checklstring(L, 1, &n);
+	const auto generation = static_cast<uint32_t>(luaL_checkinteger(L, 2));
+	reactors* const own = bindings_of(L).lua_reactors();
+	if (own == nullptr || own->wake(std::string_view{name, n}, generation) != LESH_OK) {
+		lua_pushnil(L);
+		lua_pushliteral(L, "notfound");
+		return 2;
+	}
+	lua_pushboolean(L, 1);
+	return 1;
+}
+
+// `now() -> ms` (#424): the monotonic clock in milliseconds, the clock the
+// virtual tick is cut from - `req:tick()` is `lesh.now() // 10` at the moment
+// the request was taken. A number, no allocation, usable anywhere.
+int api_now(lua_State* L) {
+	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+		tl::steady_clock::now().time_since_epoch()).count();
+	lua_pushnumber(L, static_cast<lua_Number>(ms));
 	return 1;
 }
 
@@ -2614,6 +2646,8 @@ constexpr luaL_Reg kVerbs[] = {
 	{"async", api_async},
 	{"job", api_job},
 	{"reactor_register", api_reactor_register},
+	{"reactor_wake", api_reactor_wake},
+	{"now", api_now},
 	{"jit", api_jit},
 	{"option_get", api_option_get}, {"option_set", api_option_set},
 	{"option_name", api_option_name}, {"var_get", api_var_get},
