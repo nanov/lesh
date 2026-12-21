@@ -2088,6 +2088,15 @@ std::size_t tree_walking_executor::live_jobs() const {
 	return live;
 }
 
+void tree_walking_executor::background_pids(tl::vector<pid_t>& out) const {
+	for (const pid_t pid : _background) {
+		siginfo_t info{};
+		if (::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0
+		    && info.si_pid == 0)
+			out.push_back(pid);
+	}
+}
+
 bool tree_walking_executor::run_hook(shell_state::hook_function which,
                                      std::span<const std::string_view> args) {
 	const std::string_view name = shell_state::hook_name(which);

@@ -1925,6 +1925,9 @@ public:
 		}
 		// zsh's %j (#370): background jobs that have not exited.
 		[[nodiscard]] virtual std::size_t live_jobs() const { return 0; }
+		// Those jobs' process ids, appended (#308: what `kill`, `wait` and
+		// `fg` complete to). Asks the kernel as `live_jobs` does: reaps nothing.
+		virtual void background_pids(lesh::tl::vector<pid_t>& out) const { (void)out; }
 
 	protected:
 		~hook_runner() = default;
@@ -1935,6 +1938,10 @@ public:
 	}
 	[[nodiscard]] std::size_t live_jobs() const {
 		return _hook_runner != nullptr ? _hook_runner->live_jobs() : 0;
+	}
+	void background_pids(lesh::tl::vector<pid_t>& out) const {
+		if (_hook_runner != nullptr)
+			_hook_runner->background_pids(out);
 	}
 	// %h's number (#370): the event the next line will be, as the session
 	// counts them. Zero in a script, as zsh's is.
