@@ -518,6 +518,15 @@ void input_decoder::expire_to(input_instant now, event_sink out) {
 	_deadline.reset();
 	if (_held.empty() || _held.front() != escape_byte)
 		return;
+	// A REPORT CUT IN TWO (#396) waits `report_timeout` more, once: `ESC [`
+	// and a private marker is never a key.
+	if (!_report_waited && _held.size() >= 3 && _held[1] == '['
+	    && static_cast<unsigned char>(_held[2]) >= '<' && static_cast<unsigned char>(_held[2]) <= '?') {
+		_report_waited = true;
+		_deadline = now + report_timeout;
+		return;
+	}
+	_report_waited = false;
 
 	// The prefix waited out its timeout with nothing to complete it, so the ESC
 	// was the Escape key. Whatever followed - the `[` of a CSI the terminal never
@@ -536,6 +545,7 @@ void input_decoder::reset() noexcept {
 	_paste.clear();
 	_pasting = false;
 	_deadline.reset();
+	_report_waited = false;
 }
 
 void input_decoder::arm(input_instant now) noexcept {
@@ -544,6 +554,7 @@ void input_decoder::arm(input_instant now) noexcept {
 	// (F-6's payload may take many reads, and a timeout would cut it in half).
 	if (_pasting || _held.empty() || _held.front() != escape_byte) {
 		_deadline.reset();
+		_report_waited = false;
 		return;
 	}
 	// Anchored to when the ESC first arrived, not to the latest feed: bytes
@@ -562,6 +573,12 @@ void input_decoder::drain(event_sink out) {
 		at += taken;
 	}
 	_held.erase(0, at);
+	// Something completed, so what is held now is a new prefix and its wait
+	// starts at this feed, not at the last one's ESC.
+	if (at != 0) {
+		_deadline.reset();
+		_report_waited = false;
+	}
 }
 
 size_t input_decoder::consume_one(std::string_view rest, event_sink out) {
