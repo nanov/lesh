@@ -534,6 +534,218 @@ changes what is shown (#411):
   out again with bracketed paste off before every command and on exit, so a
   command never starts with the screen frozen.
 
+## `lesh.sound` — simple tones
+
+```lua
+local sound = require("lesh.sound")   -- or lesh.sound: the same table
+sound.note{ "C4", dur = 0.3, wave = "sine", vel = 0.8 }
+```
+
+| Name | Signature | Cost | Errors | Status |
+|---|---|---|---|---|
+| `note` | `note{ NOTE, dur =, wave =, vel = } -> boolean`, or `note(NOTE, dur, wave, vel)` | any context, an enqueue | raises for a bad note, a `dur` not above 0 or over 60, an unknown wave, a `vel` outside 0..1, or an unknown field | available (#416) |
+| `tone` | `tone(hz, dur, wave, vel) -> boolean` | as `note` | raises for a frequency outside 1..22000 Hz, and as `note` | available |
+| `tune` | `tune(TUNE, { tempo =, wave =, vel = }) -> boolean` | as `note`; every note is scheduled on the audio side | raises for a bad word in the tune (naming it) or an unknown option | available |
+| `note_on` | `note_on{ NOTE, wave =, vel = } -> handle` or `false`; also `note_on(NOTE, wave, vel)` | as `note` | as `note` | available |
+| `note_off` | `note_off(handle) -> boolean` | as `note` | raises for a value that is not a handle | available |
+| `stop` | `stop() -> boolean`; `stop(handle) -> boolean` | as `note` | raises for a value that is not a handle | available |
+| `play` | `play(path) -> handle`, `false`, or `nil, why` | reads and parses the file on the shell's side, then an enqueue | raises for a path that is not a string | available (#416 phase 2) |
+| `soundfont` | `soundfont(path) -> boolean`; `soundfont() -> path` or `nil` | reads the whole `.sf2` once | raises for a path that is not a string; a file that cannot be loaded warns and answers `false` | available (#416 phase 2) |
+| `volume` | `volume(level) -> boolean`; `volume() -> number` | as `note` | raises for a level outside 0..1 | available |
+| `available` | `available() -> boolean` | the first call detects the device | never | available |
+
+Each call answers `true` when it went through and `false` when there is no
+sound: `lesh.opt.sound` is off, there is no audio device (an ssh session, a
+sandbox, a machine with none), or this process is a forked child of a shell
+that has already played. A malformed call raises at the caller's line, whether
+or not there is sound. `note_on` answers a handle, a small integer, for
+`note_off`. Nothing waits: a call puts a command on a queue the audio device's
+own thread reads, and returns.
+
+**Notes.** A note is a name, a letter `A` to `G` in either case, any number of
+`#` or `b`, and an octave from `-1` to `9` (`C4` is middle C, MIDI 60; `A4` is
+440 Hz): `"C4"`, `"A#3"`, `"Bb2"`. It can also be a MIDI number, `60` or
+`"60"`, or a frequency, `"440hz"`. `tone` takes Hz as a number.
+
+**Waves.** `"sine"` (the default), `"square"`, `"triangle"`, `"saw"` and
+`"noise"` (white). `vel` scales the note from 0 to 1 (default 0.8); `dur` is in
+seconds (default 0.3).
+
+**Tunes.** Words separated by blanks: a note, optionally `:beats` (`E4:2`,
+`G4:0.5`), or a rest, `r`, `-` or `_`, also with optional beats. One beat is
+`60 / tempo` seconds (default tempo 120), and each note sounds for 90% of its
+beats, so repeated notes are heard as two. Up to 256 words.
+
+```lua
+sound.tune("E4 E4 F4 G4 G4 F4 E4 D4 C4 C4 D4 E4 E4:1.5 D4:0.5 D4:2", { tempo = 160 })
+```
+
+**Voices.** Sixteen notes sound at once. A seventeenth takes the voice of the
+oldest. Each note has a 5 ms attack and a 40 ms release, so nothing clicks.
+`note_off` releases a held note; one that has already ended, or whose voice
+was taken, is ignored. `stop()` releases every voice and drops every note a
+tune has not started yet. `volume` is the master volume, 1 by default.
+
+**Where it can be called.** Anywhere: init.lua, a key binding, a hook, a timer
+and a reactor's slice (ADR-0024 refuses there only what forks or waits).
+
+**When the device opens.** Requiring the module builds its table and nothing
+else. The first call to anything that answers whether there is sound
+(`available`, a note, `lesh.opt.sound`) loads the system's audio library once
+(CoreAudio on macOS; PulseAudio, then ALSA, on Linux) and looks for a default
+output device: that is the one-time detection, a few milliseconds. The first
+note opens the device, in shared mode, so other programs keep playing. After
+10 s with nothing sounding the device closes, and the next note opens it again.
+A session that never plays loads and opens nothing.
+
+**Forks.** A subshell, `cmd &` and a builtin in a pipeline are forked copies
+of the shell. If the shell has already played, such a copy cannot use the audio
+library (macOS's frameworks refuse after a fork), so `sound` and `lesh.sound`
+answer false there and do nothing. A lesh script the shell would have run in
+place is exec'd instead once the shell has played, so a script plays as usual.
+
+### The `sound` option
+
+`setopt sound`, `set -o sound` and `lesh.opt.sound` are one option, on by
+default. It reads as on only where it is on AND the platform can play, so on a
+machine with no audio device `lesh.opt.sound` reads false, and so does
+`[[ -o sound ]]`. Turning it on there is refused and leaves it off, with one
+warning:
+
+```
+setopt: sound: no audio device
+```
+
+`setopt` then returns 1, and `lesh.opt.sound = true` warns at its line. `set
+-o sound` warns and keeps going (a script should not stop for want of
+speakers). Turning it off is always allowed and makes every call a no-op that
+answers false. `set -o` and `setopt` with no operand list what is held, and
+detect nothing; once a read has found no device, what is held is off too.
+
+### The `sound` builtin
+
+The same engine, from scripts, the rc and `bind -x` functions:
+
+```sh
+sound note NOTE [SECONDS [WAVE [VELOCITY]]]   # sound note C4 0.5 triangle
+sound tone HZ [SECONDS [WAVE [VELOCITY]]]     # sound tone 440 0.2
+sound tune TUNE [TEMPO [WAVE [VELOCITY]]]     # sound tune 'C4 E4 G4 C5:2' 140
+sound on NOTE [WAVE [VELOCITY]]               # prints a handle
+sound off HANDLE
+sound stop [HANDLE]                           # everything, or one note or file
+sound play PATH                               # prints a handle
+sound font [PATH]                             # no PATH: prints the loaded one
+sound volume [LEVEL]                          # no LEVEL: prints the volume
+sound available
+```
+
+It returns 0 when the call went through, 1 (silently) when there is no sound,
+and 2 with a message for a malformed call. A file `sound play` or `sound font`
+cannot use is a malformed call: 2, and the reason.
+
+### Files, songs and SoundFonts
+
+`play` takes a file and picks how to play it from the extension, in any case:
+
+| Extension | What plays it |
+|---|---|
+| `.wav`, `.flac`, `.mp3` | miniaudio's decoders, resampled to the device |
+| `.mid`, `.midi` | a Standard MIDI File, type 0 or 1, through the loaded SoundFont |
+| `.abc` | the first tune in an ABC file (the subset below), through the loaded SoundFont |
+
+`play` answers a handle for `stop(handle)`. It answers `false` when there is no
+sound, and `nil` plus the reason when the file cannot be played (an unknown
+extension, a file that cannot be read or decoded, a song with no notes, eight
+files already playing). The file is read and parsed before `play` returns; the
+playing happens on the audio device's thread. `stop()` stops every file as well
+as every note.
+
+**SoundFonts.** `soundfont(path)` loads an `.sf2` and keeps it for the session.
+MIDI and ABC songs started after it play through it: program changes choose
+the instrument, and channel 10 plays General MIDI drums (bank 128). Loading
+another replaces it; songs already playing finish with the one they started
+with. A file that cannot be read, or is not a SoundFont, leaves the loaded one
+in place, warns once and answers `false`. Without a SoundFont, songs play on
+the built-in synth: a triangle wave for every channel, short bursts of noise
+for the drums, and no instruments.
+
+A large SoundFont is read whole into memory once, when `soundfont` is called,
+so call it from init.lua or when you first need it, not on every key.
+
+Keep songs and SoundFonts outside the repository you are working in, for
+example:
+
+```lua
+local sound = require("lesh.sound")
+sound.soundfont(os.getenv("HOME") .. "/.config/lesh/sf/piano.sf2")
+lesh.keymap.set("emacs", "<M-m>", function()
+  sound.play(os.getenv("HOME") .. "/.config/lesh/songs/waltz.mid")
+end)
+```
+
+```sh
+sound font ~/.config/lesh/sf/piano.sf2
+h=$(sound play ~/.config/lesh/songs/reel.abc)
+sound stop "$h"
+```
+
+**The ABC subset.** Enough for single-voice tunes:
+
+- Header fields: `X:` starts a tune, `M:` meter (`4/4`, `C`, `C|`), `L:` the
+  unit note length (default 1/8, or 1/16 under a meter below 3/4), `Q:` tempo
+  (`1/4=120`, or a bare `120` for quarters; default a quarter at 120), `K:` key
+  (`G`, `Dm`, `F#m`, `Bb`, modes such as `Ador` or `Emix`, `none`). `K:` ends
+  the header. `M:`, `L:`, `Q:` and `K:` also work later, on their own line or
+  inline as `[K:D]`. Every other field (`T:`, `C:`, `w:` ...) is skipped.
+- Notes: `C` to `B` is the octave from middle C, `c` to `b` the octave above;
+  each `,` lowers an octave and each `'` raises one. `^` sharp, `^^` double
+  sharp, `_` flat, `__` double flat, `=` natural. An accidental lasts until the
+  bar line; otherwise the key signature applies.
+- Lengths multiply `L:`: `C2`, `C3/2`, `C/2`, `C/` (half), `C//` (quarter).
+  `C>D` and `C<D` are broken rhythm.
+- Rests: `z` and `x` take a length; `Z` and `Z4` rest whole bars.
+- Ties: `C2-C2` is one note. Chords: `[CEG]`, with the length after `]` or on
+  the first note. Tuplets: `(2`, `(3`, `(4`.
+- Bars `|`, `||`, `|]`, `[|`; repeats `|:` ... `:|`, `::`; first and second
+  endings `|1` ... `:|2`, or `[1` ... `[2`.
+- Skipped: `%` comments, `"Am"` chord symbols and annotations, `!trill!` and
+  `+...+` decorations, the one-letter decorations `.~HLMOPSTuv`, `{g}` grace
+  notes and slurs.
+- Not read: more than one voice (`V:` is ignored, so the voices would play one
+  after the other), nested repeats, third and later endings, and any tune
+  after the first.
+
+### Keys that play
+
+A key binds to a Lua function, or (`bind -x`) to a shell function that calls
+the builtin. There is no widget per note: widgets take no arguments.
+
+A tiny piano: Alt-P turns it on and off, and while it is on `a s d f g h j k`
+play C4 to C5 instead of typing.
+
+```lua
+local sound = require("lesh.sound")
+local piano = false
+local keys = { a = "C4", s = "D4", d = "E4", f = "F4", g = "G4", h = "A4", j = "B4", k = "C5" }
+lesh.keymap.set("emacs", "<M-p>", function() piano = not piano end)
+for key, note in pairs(keys) do
+  lesh.keymap.set("emacs", key, function(buf)
+    if piano then
+      sound.note{ note, dur = 0.4, wave = "triangle" }
+    else
+      buf:insert(key)
+    end
+  end)
+end
+```
+
+The same from the rc, one note per key:
+
+```sh
+_note_c4() { sound note C4 0.4 triangle; }
+bind -x '<M-a>' _note_c4
+```
+
 ## `lesh.var` — shell variables
 
 | Name | Signature | Cost | Errors | Status |

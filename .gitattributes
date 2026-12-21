@@ -5,3 +5,5 @@ third_party/luajit/** -text
 third_party/zsh-tests/** -text
 # Rex screen captures (#406) are kept byte for byte: format vt ends rows with CRLF.
 tests/fixtures/rex/** -text
+# Vendored TinySoundFont (#416) is kept byte for byte: upstream ships CRLF headers.
+third_party/tinysoundfont/** -text

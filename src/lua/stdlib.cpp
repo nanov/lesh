@@ -1,5 +1,6 @@
 #include "lua/stdlib.h"
 #include "lua/runtime.h"
+#include "lua/sound.h"
 #include "leshtl/small_string.h"
 
 extern "C" {
@@ -740,6 +741,7 @@ void open_libraries(lua_State* L, runtime& self, const char* path) {
 	lua_pushcfunction(L, base_print);
 	lua_setglobal(L, "print");
 	open_package(L, self, path);
+	preload_sound(L, self);
 	open_io(L);
 	open_os(L);
 	// `package.loaded.io` and `.os`, as their luaL_register would have it.

@@ -86,6 +86,7 @@ enum class category : uint8_t {
 	exec,       // the shell's own execution path
 	parse,      // the lexer and the parser
 	event,      // every loop input; the replay file's whole content
+	sound,      // the audio device: detection, open, close (#416)
 	count_,     // must stay last
 };
 
@@ -94,7 +95,7 @@ inline constexpr const char* kLevelNames[] = {
 };
 inline constexpr const char* kCategoryNames[] = {
 	"loop", "dispatch", "reactor", "provider", "spawn", "worker",
-	"render", "history", "exec", "parse", "event",
+	"render", "history", "exec", "parse", "event", "sound",
 };
 
 static_assert(std::size(kLevelNames) == static_cast<size_t>(level::count_),
@@ -118,7 +119,7 @@ static_assert(std::size(kCategoryNames) == static_cast<size_t>(category::count_)
 // The gate: one word, one relaxed load.
 // ---------------------------------------------------------------------------
 
-// Five real levels (`off` is the absence of one) times eleven categories is 55
+// Five real levels (`off` is the absence of one) times twelve categories is 60
 // bits, and bit 63 says the structured sink is open. Both fit in one `uint64_t`,
 // which is the entire reason the check is a load and a test instead of an
 // indexed read out of a table that may not be in cache.

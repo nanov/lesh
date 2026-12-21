@@ -9,6 +9,7 @@
 #include "lua/prelude.h"
 #include "lua/protected.h"
 #include "lua/runtime.h"
+#include "lua/sound.h"
 #include "runtime/abi.h"
 #include "runtime/executor.h"
 #include "runtime/shell_state.h"
@@ -150,6 +151,9 @@ int lesh_index(lua_State* L) {
 		lua_pushvalue(L, 2);
 		lua_rawget(L, -2);
 		lua_remove(L, -2);
+	} else if (key == "sound") {
+		// `require("lesh.sound")` under its alias (#416): the same table.
+		push_sound(L);
 	} else if (key == "version") {
 		lua_createtable(L, 0, 3);
 		lua_pushliteral(L, LESH_VERSION);

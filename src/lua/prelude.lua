@@ -110,7 +110,12 @@ local function closest_option(name)
 	return best
 end
 
-local function unknown_option(file, line, name)
+local function unknown_option(file, line, name, why)
+	-- #416: `sound` turned on where there is no audio device stays off.
+	if why == "refused" then
+		warn(file, line, name .. ": no audio device")
+		return
+	end
 	local near = closest_option(name)
 	warn(file, line, "unknown option '" .. name .. "'"
 		.. (near and (" (did you mean '" .. near .. "'?)") or ""))
@@ -119,7 +124,9 @@ end
 -- A failed write: an option zsh will not change (`interactive`, ...), or one
 -- that does not exist.
 local function option_failed(file, line, name, why)
-	if why == "refused" then
+	if why == "refused" and name == "sound" then
+		unknown_option(file, line, name, why)
+	elseif why == "refused" then
 		warn(file, line, "can't change option '" .. name .. "'")
 	else
 		unknown_option(file, line, name)

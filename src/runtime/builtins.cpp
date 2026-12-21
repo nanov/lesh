@@ -1931,6 +1931,13 @@ builtin_result builtin_set(shell_state& state, char** argv) {
 				       static_cast<int>(scan.name.size()), scan.name.data());
 				return {2};
 			}
+			// #416: `set -o sound` where there is no audio device leaves it off,
+			// with one line, and is not an error: `set` is a special builtin,
+			// and a script must not end because the machine has no speakers.
+			if (scan.sound && state.sound_refused(true)) {
+				report("set: sound: no audio device");
+				scan.sound = false;
+			}
 			state.mutable_opts() = scan;
 		}
 		cur += step.consumed;
@@ -4165,6 +4172,7 @@ constexpr entry kBuiltins[] = {
 	{"float", builtin_typeset}, {"let", builtin_let},
 	{"setopt", builtin_setopt}, {"unsetopt", builtin_unsetopt},
 	{"whence", builtin_whence}, {"which", builtin_whence},
+	{"sound", builtin_sound},
 };
 
 constexpr bool has_handler(std::string_view name) {
