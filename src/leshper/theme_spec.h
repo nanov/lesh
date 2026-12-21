@@ -9,6 +9,7 @@
 //   item    := colour | colour? '+' colour | modifier
 //   colour  := a style_grammar colour | call
 //   call    := ('darken'|'lighten'|'saturate'|'desaturate') '(' source ',' amount ')'
+//            | 'elevate' '(' source ',' ['-'] amount ')'
 //            | ('mix'|'alpha') '(' source ',' source ',' amount ')'
 //   source  := 'fg' | 'bg'                 the terminal's own colours
 //            | <role> '.fg' | <role> '.bg' another role's resolved colour
@@ -20,7 +21,9 @@
 // then that lightened: A DERIVED COLOUR THAT CANNOT BE EVALUATED YET LEAVES
 // THE COLOUR THE ITEMS BEFORE IT SET, which is the last-colour-wins rule read
 // as a fallback. `mix(a,b,t)` is OKLab interpolation, `alpha(fg,bg,t)` fg at
-// opacity t over bg (`color_math.h`).
+// opacity t over bg, `elevate(bg,0.06)` six points away from the background
+// on a dark or a light terminal alike and `elevate(bg,-0.06)` six points
+// into it (`color_math.h`).
 //
 // WHEN IT IS EVALUATED: when the theme changes (`style_table::bind_spec`,
 // `set_terminal`), never at paint. The paint path reads the stored pen.
