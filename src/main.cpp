@@ -486,6 +486,14 @@ int start_shell(int argc, char** argv, const char* own_path) {
 	// line chose, as in bash and zsh; a script has neither on, as theirs do.
 	if (interactive && !inv.editing_mode_named)
 		state.mutable_opts().emacs = true;
+	// THE DIRECTORY OPTIONS (#415): an interactive shell in the lesh preset
+	// starts with autocd, autopushd, pushdignoredups and pushdminus on, the
+	// .zshrc lines nearly everyone writes. A script, `-c` and every other
+	// preset keep zsh's defaults, all four off, so no corpus sees them. Set
+	// before init.lua and the rc, which may turn any of them off, and not over
+	// one the command line named.
+	if (interactive && state.current_emulation().shell == lesh::runtime::emulation::lesh)
+		lesh::runtime::apply_interactive_defaults(state, inv.zsh_options);
 	// `leshper import` (#251), in both modes for the same reason: what it writes
 	// is lesh's history file, and a script may write it as well as a prompt.
 	// The data directory is the one an interactive session's store opens.

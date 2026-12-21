@@ -7319,7 +7319,7 @@ bool tree_walking_executor::search_path_for(std::string_view name, bool standard
 			// form omits the keyword because the `alias` builtin is the context
 			// there; dash prints both exactly this way.
 			std::fputs("alias ", stdout);
-			print_alias(name, value);
+			print_alias(_state, name, value);
 		}
 		return 0;
 	}

@@ -199,6 +199,20 @@ TEST_F(LuaReload, TheSameStateRequireIsCached) {
 
 // --- a reload that raises -------------------------------------------------------------
 
+// #415: a setopt name, written in any of zsh's spellings, is undone too.
+TEST_F(LuaReload, ARaiseUndoesAZshOptionWrittenInZshsSpelling) {
+	using lesh::runtime::zsh_opt::opt;
+	start("lesh.opt.auto_cd = true\n");
+	ASSERT_TRUE(shell.opts().on(opt::autocd));
+	EXPECT_EQ(reload("lesh.opt.NO_AUTO_CD = true\n"
+	                 "lesh.opt{ extended_glob = true, nonomatch = true }\n"
+	                 "error('boom')\n"),
+	          2);
+	EXPECT_TRUE(shell.opts().on(opt::autocd));
+	EXPECT_FALSE(shell.opts().on(opt::extendedglob));
+	EXPECT_TRUE(shell.opts().on(opt::nomatch));
+}
+
 TEST_F(LuaReload, ARaiseReportsFileAndLineAndKeepsTheShellTables) {
 	(void)executor.run_input("export EXPORTED=before");
 	start("lesh.opt.noclobber = true\n"

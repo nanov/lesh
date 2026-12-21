@@ -32,3 +32,14 @@ alias -g G=echo; alias G=echo; eval 'echo G'
 
 --- unalias forgets a global alias
 alias -g G=echo; unalias G; eval 'echo G'
+
+# The listing (#415): zsh quotes a value only when it must, and an empty one
+# as ''. Each `alias NAME` line is compared on its own; the full listing would
+# show zsh's own run-help and which-command.
+
+--- alias quotes a value only when it must
+alias xd=ls md='mkdir -p' e='' q="it's" c='a,b' p='a=b' g='x*' sq="'" u='a.b/c-d_e+f@g%h:i'
+alias xd md e q c p g sq u
+
+--- command -v writes the same quoting
+alias xd=ls md='mkdir -p'; command -v xd; command -v md

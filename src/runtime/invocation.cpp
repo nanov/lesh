@@ -239,4 +239,16 @@ invocation parse_invocation(int argc, char** argv) {
 	return inv;
 }
 
+void apply_interactive_defaults(shell_state& state,
+                                const lesh::tl::vector<std::pair<uint16_t, bool>>& named) {
+	for (const std::string_view name : kInteractiveDefaults) {
+		const int row = zsh_opt::row(name);
+		bool chosen = false;
+		for (const auto& entry : named)
+			chosen = chosen || static_cast<int>(entry.first) == row;
+		if (!chosen)
+			state.set_zsh_option(static_cast<size_t>(row), true);
+	}
+}
+
 } // namespace lesh::runtime

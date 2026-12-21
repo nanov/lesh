@@ -1954,6 +1954,33 @@ TEST(UiPty, AnExtensionBuiltinIsRunnableInAnInteractiveShellWithNoPath) {
 		<< shell.seen();
 }
 
+// #415: an interactive lesh-preset shell starts with the four directory
+// options on, and `setopt` lists them; the same binary as `-c` has them off.
+// `$((1+1))` keeps the echo of the typed line from matching.
+TEST(UiPty, TheDirectoryOptionsAreOnInAnInteractiveShellAndOffInAScript) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("echo on-$((1+1))-$(setopt | grep -cx -e autocd -e autopushd -e pushdignoredups "
+	           "-e pushdminus)\r");
+	EXPECT_TRUE(shell.wait_for("on-2-4")) << "saw: " << shell.seen();
+	shell.type(std::string{"echo off-$((1+1))-$('"} + LESH_BINARY +
+	           "' -c setopt | grep -cx -e autocd -e autopushd -e pushdignoredups -e pushdminus)\r");
+	EXPECT_TRUE(shell.wait_for("off-2-0")) << "saw: " << shell.seen();
+}
+
+// The rc runs after the defaults are applied, so what it says wins.
+TEST(UiPty, AnRcThatTurnsADirectoryOptionOffWins) {
+	const scratch_home home{std::string{kRc} + "unsetopt auto_cd PUSHD_MINUS\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.alive());
+	ASSERT_TRUE(shell.wait_for(kPrompt));
+	shell.type("echo rc-$((1+1))-$(setopt | grep -cx -e autocd -e autopushd -e pushdignoredups "
+	           "-e pushdminus)\r");
+	EXPECT_TRUE(shell.wait_for("rc-2-2")) << "saw: " << shell.seen();
+}
+
 // #216, the palette unification's second stage, end to end. The unit tests drive
 // the overlay over a fake knowledge; only a real shell on a real pty can say that
 // a variable assigned in `~/.leshrc` reaches the pen the terminal is sent - which

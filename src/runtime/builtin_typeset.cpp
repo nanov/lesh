@@ -1347,8 +1347,17 @@ int zsh_option_row(std::string_view name) noexcept { return zsh_opt::row(name); 
 bool apply_lesh_option(shell_state::options& opts, std::string_view name, bool enable) {
 	if (shell_state::apply_option_name(opts, name, enable))
 		return true;
-	if (shell_state::apply_option_name(opts, tl::concat("no", name), !enable))
-		return true;
+	// `no` and the name on the stack: lesh.opt's write lands here for every
+	// name (#415), and a crossing allocates nothing. Every option name is
+	// short; a longer word is no option.
+	char negated[64];
+	if (name.size() + 2 <= sizeof negated) {
+		negated[0] = 'n';
+		negated[1] = 'o';
+		std::memcpy(negated + 2, name.data(), name.size());
+		if (shell_state::apply_option_name(opts, {negated, name.size() + 2}, !enable))
+			return true;
+	}
 	return name.size() > 2 && name.starts_with("no") &&
 	       shell_state::apply_option_name(opts, name.substr(2), !enable);
 }
@@ -1490,8 +1499,6 @@ option_query query_option(const shell_state& state, std::string_view word) {
 
 namespace {
 
-enum class option_change { applied, unknown, refused };
-
 // One zsh option word: an alias resolved and a state option judged first,
 // then lesh's own option when it has one and a recorded one otherwise, the
 // name before the name without its `no`, as zsh looks them up.
@@ -1528,6 +1535,10 @@ option_change apply_zsh_option(shell_state& state, std::string_view word, bool e
 
 bool set_option_word(shell_state& state, std::string_view word, bool enable) {
 	return apply_zsh_option(state, word, enable) == option_change::applied;
+}
+
+option_change change_option_word(shell_state& state, std::string_view word, bool enable) {
+	return apply_zsh_option(state, word, enable);
 }
 
 namespace {

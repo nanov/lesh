@@ -154,6 +154,12 @@ int32_t lesh_option_get(lesh_shell* shell, const char* name, size_t name_len, in
 			return LESH_OK;
 		}
 	}
+	// Every other option `setopt` names, by zsh's rules (#415).
+	switch (query_option(state_of(shell), wanted)) {
+	case option_query::on: *enable_out = 1; return LESH_OK;
+	case option_query::off: *enable_out = 0; return LESH_OK;
+	case option_query::unknown: break;
+	}
 	return LESH_ERR_NOTFOUND;
 }
 
@@ -168,9 +174,19 @@ int32_t lesh_option_set(lesh_shell* shell, const char* const* names, const size_
 	int32_t failed = 0;
 	for (size_t i = 0; i < count; ++i) {
 		const std::string_view name = entry(names, name_lens, i);
-		const bool known = !name.empty() && state.set_option(name, enable[i] != 0, where);
-		status[i] = known ? LESH_OK : LESH_ERR_NOTFOUND;
-		failed += known ? 0 : 1;
+		int32_t rc = LESH_ERR_NOTFOUND;
+		if (name.empty())
+			rc = LESH_ERR_NOTFOUND;
+		else if (state.set_option(name, enable[i] != 0, where))
+			rc = LESH_OK;
+		else
+			switch (change_option_word(state, name, enable[i] != 0)) {
+			case option_change::applied: rc = LESH_OK; break;
+			case option_change::refused: rc = LESH_ERR_REFUSED; break;
+			case option_change::unknown: break;
+			}
+		status[i] = rc;
+		failed += rc == LESH_OK ? 0 : 1;
 	}
 	return failed;
 }
@@ -180,11 +196,23 @@ int32_t lesh_option_name(lesh_shell* shell, size_t index, char* out, size_t capa
 	++g_crossings;
 	if (shell == nullptr || (out == nullptr && capacity != 0))
 		return LESH_ERR_INVAL;
-	for (const auto& row : shell_state::option_table()) {
+	const auto& table = shell_state::option_table();
+	for (const auto& row : table) {
 		if (row.name.empty())
 			continue;
 		if (index-- == 0)
 			return copy_out(row.name, out, capacity, length_out);
+	}
+	// Then every row `setopt` knows (#415), but one `set -o` already spelled.
+	for (size_t r = 0; r < zsh_opt::kRowCount; ++r) {
+		const std::string_view name = zsh_opt::at(r).name;
+		bool listed = false;
+		for (const auto& row : table)
+			listed = listed || row.name == name;
+		if (listed)
+			continue;
+		if (index-- == 0)
+			return copy_out(name, out, capacity, length_out);
 	}
 	return LESH_ERR_NOTFOUND;
 }

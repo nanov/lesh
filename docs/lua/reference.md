@@ -221,22 +221,70 @@ Not there: `os.setlocale` (the shell owns the locale), `os.tmpname`,
 lesh loads no native code (ADR-0019, "Exported symbols"). `jit.profile` is
 compiled out.
 
-## `lesh.opt` — `set -o` options
+## `lesh.opt` — shell options
 
 | Name | Signature | Cost | Errors | Status |
 |---|---|---|---|---|
 | read | `lesh.opt.NAME -> boolean` or `nil` | config | warns for an unknown name and returns nil | available |
-| write | `lesh.opt.NAME = boolean` | config, one crossing | raises for a non-boolean; warns for an unknown name and skips it | available |
-| table form | `lesh.opt{ NAME = boolean, ... }` | config, one crossing | raises for any non-boolean before anything applies; warns per unknown name and applies the rest | available |
+| write | `lesh.opt.NAME = boolean` | config, one crossing | raises for a non-boolean; warns for an unknown name, or one zsh will not change, and skips it | available |
+| table form | `lesh.opt{ NAME = boolean, ... }` | config, one crossing | raises for any non-boolean before anything applies; warns per unknown or unchangeable name and applies the rest | available |
 | word characters | `lesh.opt.wordchars = string`, `lesh.opt{ wordchars = string }`, `lesh.opt.wordchars -> string` | config, one crossing; nothing per keystroke | raises for a non-string or a NUL byte before anything applies | available |
 
-Names are `set -o` long names (`noclobber`, `pipefail`, `errexit`, `leshnici`,
-...). Writes go through the same table `set -o` uses, so the two always agree.
-The warning is one line, with a guess only when a name is close:
+Every option `set -o` or `setopt` names is a `lesh.opt` name: the `set -o`
+long names (`noclobber`, `pipefail`, `errexit`, `leshnici`, ...) and every zsh
+option (`autocd`, `extendedglob`, `pushdminus`, ...). Writes go through the
+same tables `set -o` and `setopt` use, so a write through one door is what
+the others read. Two `set -o` names mean something else to `setopt`, and
+`lesh.opt` takes `set -o`'s: `monitor` is POSIX's inert `-m` flag (`setopt`
+reports whether lesh does job control), and `nolog` is POSIX's inert flag
+(`setopt` reads it as zsh's alias for `histnofunctions`).
+
+Names follow zsh's rules. Case and underscores do not count, so `auto_cd`,
+`AUTO_CD` and `autocd` are one option. A `no` in front turns the option
+around: `lesh.opt.noautocd = true` turns `autocd` off, and
+`lesh.opt.noautocd` reads `true` when it is off. A word that is itself an
+option keeps its meaning, as in zsh: `nomatch` and `notify` are options, and
+`nonomatch = true` turns `nomatch` off. zsh's alternative names resolve too
+(`dot_glob` is `globdots`). A `set -o` name spelled exactly is looked up
+first, so `noclobber` is `set -o noclobber`, the same option as zsh's
+`clobber` turned around.
+
+zsh refuses to change the options that describe the shell (`interactive`,
+`shinstdin`, `singlecommand`, `zle`), and so does `lesh.opt`; reading them
+works.
+
+The warning is one line, with a guess only when a name is close. The guess
+comes from every name above, compared with case and underscores ignored:
 
 ```
 lesh: init.lua:9: unknown option 'noclober' (did you mean 'noclobber'?)
+lesh: init.lua:10: can't change option 'interactive'
 ```
+
+```lua
+lesh.opt{ extended_glob = true, auto_cd = false }   -- zsh's spellings
+lesh.opt.nopushdminus = true                         -- pushdminus off
+```
+
+### The interactive defaults
+
+An interactive shell in the lesh preset starts with four of zsh's directory
+options on, the lines most `.zshrc` files have:
+
+| Option | Effect |
+|---|---|
+| `autocd` | A command that is only a directory name is `cd` to it. |
+| `autopushd` | `cd` pushes the directory it leaves onto the directory stack. |
+| `pushdignoredups` | After a `cd`, `pushd` or `popd`, the first stack entry naming the new directory leaves the stack, so moving back and forth does not pile up copies. |
+| `pushdminus` | `+N` and `-N` trade meanings in `cd`, `pushd` and `popd`: `cd -1` is the most recent directory. |
+
+They are set before init.lua and the rc run, so either can turn one off
+(`lesh.opt.autocd = false`, or `unsetopt autocd` in `.leshrc`), and the later
+write wins. One named on the command line (`lesh +o autocd`) is left as given.
+A script, `lesh -c`, and the zsh, sh, ksh, csh and bash presets keep zsh's
+defaults, all four off. `setopt` with no operand lists them while they are
+on. `emulate lesh` (or `emulate zsh`) at the prompt resets `autocd`,
+`pushdignoredups` and `pushdminus` to zsh's off, as zsh's `emulate` does.
 
 ### The editor's settings
 

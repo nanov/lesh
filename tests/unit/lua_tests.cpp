@@ -2,6 +2,7 @@
 #include "lua/locations.h"
 #include "lua/runtime.h"
 #include "runtime/abi.h"
+#include "runtime/builtins.h"
 #include "runtime/executor.h"
 #include "runtime/shell_state.h"
 
@@ -18,6 +19,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 // The extension runtime (#258, ADR-0012): the lazy `lua_State`, init.lua, the
 // bytecode cache and the first `lesh` bindings. In-process, against a real
@@ -795,6 +797,104 @@ TEST_F(LuaConfig, TheOptionTableFormRaisesForAWrongTypeBeforeApplyingAnything) {
 	EXPECT_FALSE(state.opts().no_clobber) << "an entry applied before the type error";
 	EXPECT_FALSE(run("lesh.opt(true)"));
 	EXPECT_NE(lua.last_error().find("expected a table"), std::string::npos) << lua.last_error();
+}
+
+// #415: every option `setopt` names, by zsh's rules - case and underscores do
+// not count, and `no` turns an option around unless the whole word is one.
+TEST_F(LuaConfig, OptTakesEverySetoptNameByZshsRules) {
+	using lesh::runtime::zsh_opt::opt;
+	EXPECT_TRUE(run("assert(lesh.opt.autocd == false)\n"
+	                "lesh.opt.auto_cd = true\n"
+	                "assert(lesh.opt.AUTOCD == true and lesh.opt.Auto_CD == true)\n"
+	                "assert(lesh.opt.noautocd == false and lesh.opt.NO_AUTO_CD == false)"))
+		<< lua.last_error();
+	EXPECT_TRUE(state.opts().on(opt::autocd));
+	EXPECT_TRUE(run("lesh.opt.noautocd = true\nassert(lesh.opt.autocd == false)")) << lua.last_error();
+	EXPECT_FALSE(state.opts().on(opt::autocd));
+	// `nomatch` and `notify` are options themselves; `nonomatch` is nomatch off.
+	EXPECT_TRUE(run("assert(lesh.opt.nomatch == true and lesh.opt.notify == true)\n"
+	                "lesh.opt{ extended_glob = true, NO_NOMATCH = true, nonotify = true }\n"
+	                "assert(lesh.opt.nomatch == false and lesh.opt.nonomatch == true)"))
+		<< lua.last_error();
+	EXPECT_TRUE(state.opts().on(opt::extendedglob));
+	EXPECT_FALSE(state.opts().on(opt::nomatch));
+	EXPECT_FALSE(state.opts().notify);
+	// zsh's `clobber` is lesh's `noclobber` turned around; an alias resolves.
+	EXPECT_TRUE(run("lesh.opt.clobber = false\nassert(lesh.opt.noclobber == true)\n"
+	                "lesh.opt.dot_glob = true\nassert(lesh.opt.globdots == true)"))
+		<< lua.last_error();
+	EXPECT_TRUE(state.opts().no_clobber);
+	EXPECT_TRUE(state.opts().on(opt::globdots));
+}
+
+TEST_F(LuaConfig, AnOptionZshWillNotChangeWarnsAndChangesNothing) {
+	bool ok = false;
+	const std::string err = stderr_of("lesh.opt.interactive = true\n"
+	                                  "assert(lesh.opt.interactive == false)",
+	                                  &ok);
+	EXPECT_TRUE(ok) << lua.last_error();
+	EXPECT_EQ(err, "lesh: t:1: can't change option 'interactive'\n");
+}
+
+TEST_F(LuaConfig, TheGuessForAnUnknownOptionComesFromEverySetoptName) {
+	EXPECT_EQ(stderr_of("lesh.opt.auto_pushdd = true"),
+	          "lesh: t:1: unknown option 'auto_pushdd' (did you mean 'autopushd'?)\n");
+}
+
+// THE STANDING RULE (#415, owner 2026-12-21): every option `setopt` or
+// `set -o` names is `lesh.opt`'s too. Walks both tables, so a new row cannot
+// land without its Lua side: each name reads a boolean, writes its opposite
+// through the single form and back through the table form, and `[[ -o ]]`'s
+// lookup - setopt's - agrees each time, as does its `no` form.
+TEST_F(LuaConfig, EveryOptionRoundTripsThroughLeshOpt) {
+	namespace zo = lesh::runtime::zsh_opt;
+	std::vector<std::string> names;
+	for (const auto& row : lesh::runtime::shell_state::option_table())
+		if (!row.name.empty())
+			names.emplace_back(row.name);
+	for (size_t r = 0; r < zo::kRowCount; ++r)
+		names.emplace_back(zo::at(r).name);
+	const auto setopt_view = [&](const std::string& name) {
+		return lesh::runtime::query_option(state, name);
+	};
+	using lesh::runtime::option_query;
+	for (const std::string& name : names) {
+		SCOPED_TRACE(name);
+		const option_query before = setopt_view(name);
+		ASSERT_NE(before, option_query::unknown);
+		const bool was = before == option_query::on;
+		const std::string lit = "'" + name + "'";
+		const std::string wrote = was ? "false" : "true";
+		ASSERT_EQ(stderr_of("assert(lesh.opt[" + lit + "] == " + (was ? "true" : "false") + ")\n"
+		                    "assert(lesh.opt['no' .. " + lit + "] == not lesh.opt[" + lit + "])"),
+		          "")
+			<< lua.last_error();
+		// The state options say what is true of the shell; zsh will not
+		// change them, and neither does lesh.opt.
+		if (name == "interactive" || name == "shinstdin" || name == "singlecommand" ||
+		    name == "zle") {
+			EXPECT_NE(stderr_of("lesh.opt[" + lit + "] = " + wrote), "");
+			EXPECT_EQ(setopt_view(name), before);
+			continue;
+		}
+		// Two `set -o` rows are POSIX's inert flags while setopt's word of the
+		// same spelling is another thing: `set -o monitor` is the -m flag where
+		// setopt's `monitor` is whether lesh does job control, and `set -o
+		// nolog` is its own flag where setopt's `nolog` is zsh's alias for
+		// histnofunctions. lesh.opt takes `set -o`'s, which is looked up first.
+		const bool set_o_only = name == "monitor" || name == "nolog";
+		ASSERT_EQ(stderr_of("lesh.opt[" + lit + "] = " + wrote + "\n"
+		                    "assert(lesh.opt[" + lit + "] == " + wrote + ")"),
+		          "")
+			<< lua.last_error();
+		if (!set_o_only)
+			EXPECT_EQ(setopt_view(name), was ? option_query::off : option_query::on);
+		ASSERT_EQ(stderr_of("lesh.opt{ [" + lit + "] = " + (was ? "true" : "false") + " }\n"
+		                    "assert(lesh.opt[" + lit + "] == " + (was ? "true" : "false") + ")"),
+		          "")
+			<< lua.last_error();
+		EXPECT_EQ(setopt_view(name), before);
+	}
 }
 
 TEST_F(LuaConfig, AliasWritesStraightIntoTheAliasTable) {
