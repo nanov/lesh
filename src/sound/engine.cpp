@@ -1,6 +1,7 @@
 #include "sound/engine.h"
 
 #include "leshtl/heap.h"
+#include "leshtl/nul_terminated.h"
 #include "leshtl/small_string.h"
 #include "sound/libc_shim.h"
 #include "sound/mixer.h"
@@ -16,6 +17,7 @@
 #include <new>
 
 #include <pthread.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -70,9 +72,11 @@ constexpr uint32_t kMaxLive = mixer::kPlayers;
 // The SoundFont `soundfont()` loaded: the master every song copies. Made on
 // the first load and kept until shutdown.
 struct font_state {
-	tsf* font = nullptr;
 	tl::small_string path;
+	tsf* font = nullptr;  // null until the first song that needs it loads it
+	bool tried = false;   // that load was attempted, for `path`
 };
+uint32_t g_font_loads = 0;
 font_state* g_font = nullptr;
 
 // Not the process that opened it: a forked child. Checked FIRST by every
@@ -379,10 +383,20 @@ float volume() noexcept { return g_volume; }
 
 // --- files and songs (#416 phase 2) -------------------------------------------
 
-uint32_t play(std::string_view path, const char*& why) noexcept {
+uint32_t play(std::string_view path, const char*& why, const char*& font_why) noexcept {
 	why = nullptr;
+	font_why = nullptr;
 	if (!detect())
 		return 0;
+	// The SoundFont `load_soundfont` named, read on the first song that needs
+	// it: here, on the shell's side and before the lock (a 30 MB file is ~20
+	// ms). Tried once per path; a failure is reported once and songs play on
+	// the synth.
+	if (g_font != nullptr && !g_font->tried && needs_font(path)) {
+		g_font->tried = true;
+		++g_font_loads;
+		g_font->font = load_font(g_font->path.view(), font_why);
+	}
 	engine& e = *g_engine;
 	pthread_mutex_lock(&e.lock);
 	reclaim(e);
@@ -428,32 +442,55 @@ bool stop(uint32_t handle) noexcept {
 
 bool load_soundfont(std::string_view path, const char*& why) noexcept {
 	why = nullptr;
-	if (!detect())
+	if (foreign_process())
 		return false;
-	tsf* const loaded = load_font(path, why);
-	if (loaded == nullptr)
+	// A stat, no read: this is what init.lua calls, every start.
+	struct ::stat st {};
+	if (::stat(tl::nul_terminated{path}.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+		why = "cannot read the file";
 		return false;
+	}
 	if (g_font == nullptr)
 		g_font = tl::make<font_state>();
-	// Songs playing keep their copies, which share the old samples until they
-	// end. tsf counts the sharers in a plain int, and the idle helper may close
-	// a copy, so the master is closed under the same lock.
-	engine& e = *g_engine;
-	pthread_mutex_lock(&e.lock);
-	close_font(g_font->font);
-	g_font->font = loaded;
-	pthread_mutex_unlock(&e.lock);
+	if (g_font->font != nullptr) {
+		// Songs playing keep their copies, which share the old samples until
+		// they end. tsf counts the sharers in a plain int, and the idle helper
+		// may close a copy, so the master is closed under the same lock.
+		if (g_engine != nullptr)
+			pthread_mutex_lock(&g_engine->lock);
+		close_font(g_font->font);
+		if (g_engine != nullptr)
+			pthread_mutex_unlock(&g_engine->lock);
+	}
+	g_font->font = nullptr;
+	g_font->tried = false;
 	g_font->path = tl::small_string{path};
 	return true;
 }
 
 std::string_view soundfont() noexcept {
-	return g_font != nullptr && g_font->font != nullptr ? g_font->path.view() : std::string_view{};
+	return g_font != nullptr ? g_font->path.view() : std::string_view{};
 }
 
-void shutdown() noexcept {
-	if (foreign_process() || g_engine == nullptr)
+namespace {
+
+void free_font() noexcept {
+	if (g_font == nullptr)
 		return;
+	close_font(g_font->font);
+	tl::destroy(g_font);
+	g_font = nullptr;
+}
+
+} // namespace
+
+void shutdown() noexcept {
+	if (foreign_process())
+		return;
+	if (g_engine == nullptr) {
+		free_font();  // named, never loaded: no engine to stop first
+		return;
+	}
 	engine& e = *g_engine;
 	pthread_mutex_lock(&e.lock);
 	e.helper_quit = true;
@@ -468,11 +505,7 @@ void shutdown() noexcept {
 	pthread_cond_destroy(&e.wake);
 	tl::destroy(g_engine);
 	g_engine = nullptr;
-	if (g_font != nullptr) {
-		close_font(g_font->font);
-		tl::destroy(g_font);
-		g_font = nullptr;
-	}
+	free_font();
 }
 
 statistics stats() noexcept {
@@ -480,8 +513,10 @@ statistics stats() noexcept {
 	s.touched = touched();
 	s.unavailable = g_unavailable;
 	s.opens = g_opens;
+	s.font_loads = g_font_loads;
 	s.closes = g_closes;
 	s.dropped = g_dropped;
+	s.live = g_live;
 	if (g_engine != nullptr && !foreign_process()) {
 		engine& e = *g_engine;
 		pthread_mutex_lock(&e.lock);
@@ -506,7 +541,7 @@ void select(backend b) noexcept {
 	g_owner = 0;
 	g_unavailable = false;
 	g_volume = 1.0f;
-	g_dropped = g_opens = g_closes = 0;
+	g_dropped = g_opens = g_closes = g_font_loads = 0;
 }
 
 void set_idle_seconds(double seconds) noexcept { g_idle_seconds = seconds; }

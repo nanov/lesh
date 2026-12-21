@@ -90,8 +90,41 @@ The owner settled the next step: `play(path)` for `.wav`, `.flac`, `.mp3`,
   closes the device. The callback still allocates nothing, takes no lock and
   logs nothing.
 - **At most eight files play at once.** The ninth `play` answers why.
-- **The SoundFont is loaded once and kept** until it is replaced or the shell
-  exits. Song copies share its samples; tsf counts the sharers in a plain
+- **The SoundFont is named, then loaded on first use** (owner, 2026-12-21:
+  "absolutely lazy"). `soundfont(path)` costs a stat, so init.lua can name a
+  31 MB GeneralUser GS every start for free; the first song that needs it
+  reads and parses it on the shell's side, and it is kept until it is
+  replaced or the shell exits. A file that is not a SoundFont warns at that
+  song and songs play on the synth. Song copies share its samples; tsf counts the sharers in a plain
   `int`, so the master is closed under the engine's lock, as the copies are.
 - Without a SoundFont, songs play on the phase-1 synth: a triangle per
   channel and noise for the drums.
+
+## Addendum: no new imports at exec (#416, owner 2026-12-21)
+
+Measured after phase 2: `lesh -c true` cost 24.5M instructions against 22.5M
+before sound, and `lesh --version` the same +1.5M, though neither runs any
+sound code. dyld binds every libSystem function a binary names at exec,
+called or not, and the vendored libraries and the engine named 34 that lesh
+did not (threads, dlopen, a little math and stdio): about 60-80 thousand
+instructions each.
+
+So startup pays nothing for sound now. On macOS every sound source is built
+with `src/sound/libc_shim.h` forced in first, which renames those functions
+to wrappers (`libc_shim.c`):
+
+- Threads, dlopen and stdio go through one table that `detect()` fills, once,
+  on the shell's thread, before anything touches miniaudio. It is filled with
+  `dlsym(RTLD_DEFAULT, ...)`; `dlsym` itself is found without importing it, by
+  reading the export trie of libdyld, the image `_NSGetExecutablePath` (which
+  lesh imports for its own path) lives in. If that fails, sound is
+  unavailable, as with no device.
+- The math is computed from `pow` and `exp`, which lesh imports anyway, in
+  wrappers kept out of line so that LTO cannot fold `pow(2, x)` back into
+  `exp2` or `pow(10, x)` into `__exp10`.
+- The vendored C is built without `_FORTIFY_SOURCE`, whose checked `memset`
+  is an import of its own.
+
+`tools/dynamic_surface.py` holds it: 209 libSystem imports, the baseline from
+before sound. Linux is unchanged; it links libdl and libpthread, and
+`dynamic_surface` is macOS's check.

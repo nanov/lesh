@@ -550,7 +550,7 @@ sound.note{ "C4", dur = 0.3, wave = "sine", vel = 0.8 }
 | `note_off` | `note_off(handle) -> boolean` | as `note` | raises for a value that is not a handle | available |
 | `stop` | `stop() -> boolean`; `stop(handle) -> boolean` | as `note` | raises for a value that is not a handle | available |
 | `play` | `play(path) -> handle`, `false`, or `nil, why` | reads and parses the file on the shell's side, then an enqueue | raises for a path that is not a string | available (#416 phase 2) |
-| `soundfont` | `soundfont(path) -> boolean`; `soundfont() -> path` or `nil` | reads the whole `.sf2` once | raises for a path that is not a string; a file that cannot be loaded warns and answers `false` | available (#416 phase 2) |
+| `soundfont` | `soundfont(path) -> boolean`; `soundfont() -> path` or `nil` | a stat: nothing is read until a song needs it, so it is safe in init.lua | raises for a path that is not a string; a path with no file behind it warns and answers `false` | available (#416 phase 2) |
 | `volume` | `volume(level) -> boolean`; `volume() -> number` | as `note` | raises for a level outside 0..1 | available |
 | `available` | `available() -> boolean` | the first call detects the device | never | available |
 
@@ -634,14 +634,15 @@ sound on NOTE [WAVE [VELOCITY]]               # prints a handle
 sound off HANDLE
 sound stop [HANDLE]                           # everything, or one note or file
 sound play PATH                               # prints a handle
-sound font [PATH]                             # no PATH: prints the loaded one
+sound font [PATH]                             # no PATH: prints the one named
 sound volume [LEVEL]                          # no LEVEL: prints the volume
 sound available
 ```
 
 It returns 0 when the call went through, 1 (silently) when there is no sound,
-and 2 with a message for a malformed call. A file `sound play` or `sound font`
-cannot use is a malformed call: 2, and the reason.
+and 2 with a message for a malformed call. A file `sound play` cannot use, or
+a `sound font` path with no file behind it, is a malformed call: 2, and the
+reason.
 
 ### Files, songs and SoundFonts
 
@@ -660,17 +661,19 @@ files already playing). The file is read and parsed before `play` returns; the
 playing happens on the audio device's thread. `stop()` stops every file as well
 as every note.
 
-**SoundFonts.** `soundfont(path)` loads an `.sf2` and keeps it for the session.
-MIDI and ABC songs started after it play through it: program changes choose
-the instrument, and channel 10 plays General MIDI drums (bank 128). Loading
-another replaces it; songs already playing finish with the one they started
-with. A file that cannot be read, or is not a SoundFont, leaves the loaded one
-in place, warns once and answers `false`. Without a SoundFont, songs play on
-the built-in synth: a triangle wave for every channel, short bursts of noise
-for the drums, and no instruments.
-
-A large SoundFont is read whole into memory once, when `soundfont` is called,
-so call it from init.lua or when you first need it, not on every key.
+**SoundFonts.** `soundfont(path)` names the `.sf2` that MIDI and ABC songs
+play through: program changes choose the instrument, and channel 10 plays
+General MIDI drums (bank 128). Naming it costs a `stat` and nothing else: it
+does not read the file, and does not even look for an audio device, so it
+belongs in init.lua. The first song that needs it reads and parses the whole
+file, once, before `play` returns (about 20 ms for 30 MB), and the session
+keeps it. A path with no file behind it is refused at once: `false` and a
+warning. A file that turns out not to be a SoundFont is found out by that
+first song, which warns once and plays on the synth, as every song after it
+does; `soundfont()` still answers the path you named. Naming another replaces
+it, loaded or not; songs already playing finish with the one they started
+with. Without a SoundFont, songs play on the built-in synth: a triangle wave
+for every channel, short bursts of noise for the drums, and no instruments.
 
 Keep songs and SoundFonts outside the repository you are working in, for
 example:
@@ -684,10 +687,13 @@ end)
 ```
 
 ```sh
-sound font ~/.config/lesh/sf/piano.sf2
-h=$(sound play ~/.config/lesh/songs/reel.abc)
-sound stop "$h"
+sound font ~/.config/lesh/sf/piano.sf2      # in the rc: reads nothing
+sound play ~/.config/lesh/songs/reel.abc    # prints its handle
+sound stop                                  # or: sound stop HANDLE
 ```
+
+Do not capture the handle with `$( )`: that runs `sound` in a forked child,
+which cannot play (see Forks above), and the song would stop with it.
 
 **The ABC subset.** Enough for single-voice tunes:
 

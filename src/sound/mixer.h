@@ -58,6 +58,8 @@ struct player {
 // allocated. Null with `why` when it cannot. The handle is the caller's.
 [[nodiscard]] player* open_player(std::string_view path, uint32_t rate, tsf* font,
                                   const char*& why) noexcept;
+// True for a song - .mid, .midi, .abc - which plays through a SoundFont.
+[[nodiscard]] bool needs_font(std::string_view path) noexcept;
 // Frees a player - the shell's, or one the audio side handed back. Null is fine.
 void free_player(player* p) noexcept;
 

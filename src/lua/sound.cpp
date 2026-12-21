@@ -243,6 +243,19 @@ int l_stop(lua_State* L) {
 	return 1;
 }
 
+// One warning, at the caller's line, through the shell's report.
+void warn_at_caller(lua_State* L, const char* who, const char* subject, std::size_t subject_length,
+                    const char* why) {
+	luaL_where(L, 1);
+	lua_pushlstring(L, subject, subject_length);
+	lua_pushfstring(L, "%s%s: %s: %s", lua_tostring(L, -2), who, lua_tostring(L, -1), why);
+	std::size_t n = 0;
+	const char* const text = lua_tolstring(L, -1, &n);
+	auto* const self = static_cast<runtime*>(lua_touserdata(L, lua_upvalueindex(1)));
+	(void)lesh_report(lesh::runtime::abi_handle(self->shell()), text, n);
+	lua_pop(L, 3);
+}
+
 const char* check_path(lua_State* L, const char* who, std::size_t& length) {
 	if (lua_type(L, 1) != LUA_TSTRING)
 		luaL_error(L, "%s: expected a path, not %s", who, luaL_typename(L, 1));
@@ -259,7 +272,12 @@ int l_play(lua_State* L) {
 		return 1;
 	}
 	const char* why = nullptr;
-	const uint32_t handle = sound::play({path, length}, why);
+	const char* font_why = nullptr;
+	const uint32_t handle = sound::play({path, length}, why, font_why);
+	if (font_why != nullptr) {
+		const std::string_view font = sound::soundfont();
+		warn_at_caller(L, "lesh.sound.play", font.data(), font.size(), font_why);
+	}
 	if (handle != 0) {
 		lua_pushinteger(L, static_cast<lua_Integer>(handle));
 		return 1;
@@ -273,8 +291,9 @@ int l_play(lua_State* L) {
 	return 2;
 }
 
-// soundfont(path) -> true, or false with one warning; soundfont() -> the
-// loaded one's path, or nil.
+// soundfont(path) -> true, or false with one warning when there is no such
+// file; soundfont() -> the path named, or nil. Reads nothing: the first song
+// that needs the font loads it (play), so init.lua can call this every start.
 int l_soundfont(lua_State* L) {
 	if (lua_isnoneornil(L, 1)) {
 		const std::string_view path = sound::soundfont();
@@ -287,7 +306,10 @@ int l_soundfont(lua_State* L) {
 	constexpr const char* who = "lesh.sound.soundfont";
 	std::size_t length = 0;
 	const char* const path = check_path(L, who, length);
-	if (!enabled(L)) {
+	// The held option, not the detected one: detection loads the platform's
+	// audio library, which this call must not.
+	auto* const self = static_cast<runtime*>(lua_touserdata(L, lua_upvalueindex(1)));
+	if (!self->shell().opts().sound) {
 		lua_pushboolean(L, 0);
 		return 1;
 	}
@@ -296,15 +318,8 @@ int l_soundfont(lua_State* L) {
 		lua_pushboolean(L, 1);
 		return 1;
 	}
-	if (why != nullptr) {
-		luaL_where(L, 1);
-		lua_pushfstring(L, "%s%s: %s: %s", lua_tostring(L, -1), who, path, why);
-		std::size_t n = 0;
-		const char* const text = lua_tolstring(L, -1, &n);
-		auto* const self = static_cast<runtime*>(lua_touserdata(L, lua_upvalueindex(1)));
-		(void)lesh_report(lesh::runtime::abi_handle(self->shell()), text, n);
-		lua_pop(L, 2);
-	}
+	if (why != nullptr)
+		warn_at_caller(L, who, path, length, why);
 	lua_pushboolean(L, 0);
 	return 1;
 }

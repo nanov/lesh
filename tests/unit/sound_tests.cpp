@@ -1172,13 +1172,18 @@ protected:
 		write_file(path, bytes);
 		return path;
 	}
+	// `play` without the SoundFont's answer, for the cases that have none.
+	static uint32_t play_file(const std::string& path, const char*& why) {
+		const char* font_why = nullptr;
+		return sound::play(path, why, font_why);
+	}
 };
 
 } // namespace
 
 TEST_F(SoundPlay, AFilePlaysToItsEnd) {
 	const char* why = nullptr;
-	const uint32_t h = sound::play(file("t.abc", "X:1\nL:1/4\nQ:1/4=600\nK:C\nCDEF\n"), why);
+	const uint32_t h = play_file(file("t.abc", "X:1\nL:1/4\nQ:1/4=600\nK:C\nCDEF\n"), why);
 	ASSERT_GE(h, 1u) << (why ? why : "");
 	EXPECT_TRUE(eventually([] { return sound::stats().playing == 1; }));
 	EXPECT_TRUE(eventually([] { return sound::stats().playing == 0; }));
@@ -1189,43 +1194,82 @@ TEST_F(SoundPlay, EightAtOnceAndStopFreesThem) {
 	const char* why = nullptr;
 	std::vector<uint32_t> handles;
 	for (int i = 0; i < 8; ++i)
-		handles.push_back(sound::play(path, why));
+		handles.push_back(play_file(path, why));
 	for (const uint32_t h : handles)
 		EXPECT_GE(h, 1u);
-	EXPECT_EQ(sound::play(path, why), 0u);
+	EXPECT_EQ(play_file(path, why), 0u);
 	ASSERT_NE(why, nullptr);
 	EXPECT_NE(std::string{why}.find("too many"), std::string::npos);
+	// All eight on the audio side first: a callback that ran between two of
+	// the plays above has already reported seven.
+	EXPECT_TRUE(eventually([] { return sound::stats().playing == 8; }));
 	EXPECT_TRUE(sound::stop(handles[0]));
 	EXPECT_TRUE(eventually([] { return sound::stats().playing == 7; }));
-	EXPECT_GE(sound::play(path, why), 1u);  // the stopped one's place
+	EXPECT_EQ(sound::stats().live, 7u);
+	EXPECT_GE(play_file(path, why), 1u) << (why ? why : "");  // the stopped one's place
 	EXPECT_TRUE(sound::stop());
 	EXPECT_TRUE(eventually([] { return sound::stats().playing == 0; }));
-	EXPECT_GE(sound::play(path, why), 1u);
+	EXPECT_GE(play_file(path, why), 1u);
 }
 
-TEST_F(SoundPlay, ASoundFontIsLoadedOnceAndKept) {
+TEST_F(SoundPlay, NamingASoundFontReadsNothingUntilASongNeedsIt) {
 	const char* why = nullptr;
+	const char* font_why = nullptr;
 	EXPECT_TRUE(sound::soundfont().empty());
-	const std::string path = file("sine.sf2", sf2_file());
+	// A file that is not a SoundFont yet: had naming it read it, it would
+	// have been refused here.
+	const std::string path = file("sine.sf2", "not yet");
 	ASSERT_TRUE(sound::load_soundfont(path, why)) << why;
 	EXPECT_EQ(sound::soundfont(), path);
-	EXPECT_FALSE(sound::load_soundfont(file("junk.sf2", "nope"), why));
-	EXPECT_NE(why, nullptr);
-	EXPECT_EQ(sound::soundfont(), path);  // a failed load keeps the one before
-	EXPECT_GE(sound::play(file("t.mid", c_major_scale()), why), 1u);
-	EXPECT_TRUE(eventually([] { return sound::stats().playing == 1; }));
-	ASSERT_TRUE(sound::load_soundfont(path, why));  // replaced under a song playing
+	EXPECT_FALSE(sound::stats().touched);  // not even detection
+	EXPECT_EQ(sound::stats().font_loads, 0u);
+	write_file(path, sf2_file());
+	// An audio file needs no SoundFont.
+	EXPECT_GE(sound::play(file("t.wav", wav_file(440, 0.05)), why, font_why), 1u);
+	EXPECT_EQ(sound::stats().font_loads, 0u);
+	// The first song reads it, and finds a SoundFont there now.
+	EXPECT_GE(sound::play(file("t.mid", c_major_scale()), why, font_why), 1u) << why;
+	EXPECT_EQ(font_why, nullptr);
+	EXPECT_EQ(sound::stats().font_loads, 1u);
+	EXPECT_GE(sound::play(file("t.abc", kTwinkle), why, font_why), 1u);
+	EXPECT_EQ(sound::stats().font_loads, 1u);  // loaded once, kept
+	ASSERT_TRUE(sound::load_soundfont(path, why));  // replaced under songs playing
+	EXPECT_EQ(sound::stats().font_loads, 1u);
 	EXPECT_TRUE(sound::stop());
 	EXPECT_TRUE(eventually([] { return sound::stats().playing == 0; }));
+}
+
+TEST_F(SoundPlay, AFontThatWillNotLoadWarnsOnceAndSongsPlayOnTheSynth) {
+	const char* why = nullptr;
+	const char* font_why = nullptr;
+	const std::string path = file("junk.sf2", "nope");
+	ASSERT_TRUE(sound::load_soundfont(path, why));
+	EXPECT_GE(sound::play(file("t.mid", c_major_scale()), why, font_why), 1u);
+	ASSERT_NE(font_why, nullptr);
+	EXPECT_NE(std::string{font_why}.find("not a SoundFont"), std::string::npos);
+	EXPECT_GE(sound::play(file("u.mid", c_major_scale()), why, font_why), 1u);
+	EXPECT_EQ(font_why, nullptr);  // once
+	EXPECT_EQ(sound::stats().font_loads, 1u);
+	EXPECT_EQ(sound::soundfont(), path);  // still the one named
+	EXPECT_TRUE(sound::stop());
+}
+
+TEST_F(SoundPlay, NoSuchSoundFontIsRefusedAtOnce) {
+	const char* why = nullptr;
+	EXPECT_FALSE(sound::load_soundfont(scratch.file("missing.sf2"), why));
+	ASSERT_NE(why, nullptr);
+	EXPECT_NE(std::string{why}.find("cannot read"), std::string::npos);
+	EXPECT_FALSE(sound::load_soundfont(scratch.dir(), why));  // a directory
+	EXPECT_TRUE(sound::soundfont().empty());
 }
 
 TEST_F(SoundPlay, NoDeviceIsSilent) {
 	sound::testing::select(sound::testing::backend::none);
 	const char* why = "unset";
-	EXPECT_EQ(sound::play(file("t.abc", kTwinkle), why), 0u);
+	EXPECT_EQ(play_file(file("t.abc", kTwinkle), why), 0u);
 	EXPECT_EQ(why, nullptr);
-	EXPECT_FALSE(sound::load_soundfont(file("sine.sf2", sf2_file()), why));
-	EXPECT_EQ(why, nullptr);
+	// Naming a SoundFont needs no device: it is a path and a stat.
+	EXPECT_TRUE(sound::load_soundfont(file("sine.sf2", sf2_file()), why));
 	EXPECT_FALSE(sound::stop(1));
 }
 
@@ -1245,8 +1289,13 @@ TEST_F(SoundShell, PlayStopAndFont) {
 	EXPECT_EQ(run("sound stop " + out.substr(0, out.size() - 1)), 0);
 	EXPECT_EQ(run("sound play " + scratch.file("x.ogg"), nullptr, &err), 2);
 	EXPECT_NE(err.find("unsupported file type"), std::string::npos);
-	EXPECT_EQ(run("sound font " + song, nullptr, &err), 2);
+	// Named, not read: the next song finds it is not a SoundFont, warns and
+	// plays on the synth.
+	EXPECT_EQ(run("sound font " + song), 0);
+	EXPECT_EQ(run("sound play " + song, nullptr, &err), 0);
 	EXPECT_NE(err.find("not a SoundFont"), std::string::npos);
+	EXPECT_EQ(run("sound font " + scratch.file("missing.sf2"), nullptr, &err), 2);
+	EXPECT_NE(err.find("cannot read"), std::string::npos);
 	EXPECT_EQ(run("sound play"), 2);
 	EXPECT_EQ(run("sound stop x"), 2);
 	EXPECT_EQ(run("unsetopt sound; sound play " + song), 1);
@@ -1263,7 +1312,9 @@ TEST_F(SoundLua, PlayStopAndSoundfont) {
 	                "assert(s.soundfont() == nil)\n"
 	                "assert(s.soundfont('" + font + "') == true)\n"
 	                "assert(s.soundfont() == '" + font + "')\n"
-	                "assert(s.soundfont('" + junk + "') == false)\n"
+	                "assert(s.soundfont('" + junk + "') == true)\n"
+	                "assert(s.soundfont('" + scratch.file("missing.sf2") + "') == false)\n"
+	                "assert(s.soundfont() == '" + junk + "')\n"
 	                "local h = s.play('" + song + "')\n"
 	                "assert(type(h) == 'number' and h >= 1, tostring(h))\n"
 	                "assert(s.stop(h) == true)\n"
