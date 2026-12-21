@@ -740,6 +740,32 @@ void paint_overlay(surface& screen, cluster_pool& pool, const layout_input& in,
 	}
 }
 
+// The picker's rows into its panel window and its selection into a slot
+// (`picker_scratch`): assigned into what the scratch holds, so a warm paint
+// reaches no heap.
+void fill_picker(picker_scratch& scratch, const picker_state& picker) {
+	panel_window& window = scratch.window;
+	window.begin();
+	window.label.assign(picker.label);
+	window.first = picker.first;
+	window.total = picker.total;
+	window.filter = picker.filter;
+	const std::size_t rows = std::min(picker.row_count, picker.rows.size());
+	for (std::size_t r = 0; r < rows; ++r) {
+		const picker_row& one = picker.rows[r];
+		window.add_row();
+		(void)window.add_cell(one.text);
+		const std::size_t last =
+			std::min<std::size_t>(static_cast<std::size_t>(one.first_span) + one.span_count,
+			                      picker.spans.size());
+		for (std::size_t s = one.first_span; s < last; ++s)
+			window.add_span(picker.spans[s].start, picker.spans[s].end);
+	}
+	scratch.slot.selected = picker.selected;
+	scratch.slot.first = picker.first;
+	scratch.slot.filter = picker.filter;
+}
+
 // A panel's paint context from its layout input.
 panel_paint paint_of(const layout_input& in, const layout_input::panel_input& one) {
 	panel_paint paint;
@@ -951,8 +977,29 @@ void lay_out(cluster_pool& pool, const layout_input& in, layout& made) {
 	{
 		surface& page = made.panels[0];
 		if (in.picker != nullptr && in.picker->active) {
-			render_picker(page, pool, *in.picker, in.columns, pager_row_budget(in.rows),
-			              in.picker_pen, in.width);
+			// THE PICKER IS ITS PANEL (step 4): `history` or `directories`, a
+			// band as tall as its header and the rows its window holds, held to
+			// the band's half of the screen by the definition's height.
+			fill_picker(made.picker, *in.picker);
+			panel_paint paint;
+			paint.definition =
+				in.picker_definition != nullptr ? in.picker_definition : &default_picker_panel();
+			paint.slot = &made.picker.slot;
+			paint.window = &made.picker.window;
+			paint.pens = in.panel_pen;
+			paint.chrome = in.chrome;
+			paint.theme = in.theme;
+			paint.ascii = in.ascii;
+			paint.focused = true;
+			paint.width = in.width;
+			const panel_chrome& theme = in.chrome == nullptr ? default_panel_chrome : *in.chrome;
+			const int content = panel_chrome_size(*paint.definition, theme).rows
+			                    + static_cast<int>(made.picker.window.row_count());
+			const std::uint16_t height =
+				band_rows(paint.definition->config, in.rows, static_cast<std::uint16_t>(in.rows - 1),
+				          static_cast<std::uint16_t>(std::min(content, 0xFFFF)));
+			if (height != 0)
+				render_panel(page, pool, paint, height, in.columns);
 		} else if (in.pager != nullptr && in.pager->showing()
 		           && in.pager->menu != complete_menu::popup) {
 			const pager_grid grid =

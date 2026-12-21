@@ -332,6 +332,10 @@ std::string_view panel_action_hint(std::string_view action) noexcept {
 		{"panel_close", "exit"},          {"panel_accept", "edit"},
 		{"panel_accept_line", "run"},     {"panel_view_next", "view"},
 		{"panel_cycle_filter", "filter"},
+		// The picker keymaps' (#251), so a `history` header that shows hints
+		// follows a rebinding of them as it does of the panel actions.
+		{"picker_cancel", "exit"},        {"picker_accept", "edit"},
+		{"picker_accept_line", "run"},    {"picker_cycle_filter", "filter"},
 	};
 	for (const row& one : hints)
 		if (one.action == action)
@@ -375,6 +379,26 @@ std::uint32_t panel_registry::id_of(std::string_view name) const noexcept {
 		if (std::string_view{_defs[i].name} == name)
 			return static_cast<std::uint32_t>(i + 1);
 	return 0;
+}
+
+void make_picker_panel(panel_definition& def) {
+	def.config.background = false;
+	def.views.clear();
+	panel_node list;
+	list.kind = panel_component::list;
+	list.one_line = true;
+	(void)def.views.emplace_back().tree.add(list);
+	def.slots = {};
+	def.slots[static_cast<std::size_t>(panel_slot::header_left)].kind = panel_slot_kind::status;
+}
+
+const panel_definition& default_picker_panel() {
+	static const panel_definition made = [] {
+		panel_definition def;
+		make_picker_panel(def);
+		return def;
+	}();
+	return made;
 }
 
 // ===========================================================================
@@ -704,10 +728,33 @@ struct painter {
 		(void)clip_write(into, pool, clips.top(), row, column, text, pen, width());
 	}
 
+	// One slice of a cell, all of it matched or none of it. With `newline`
+	// set the row is one line whatever the slice holds (`one_line`, the
+	// picker's rule): a newline is a `↵` in `newline` and a tab a space.
+	std::uint16_t slice(std::uint16_t row, std::uint16_t at, std::string_view text,
+	                    const style& pen, const style* newline) {
+		if (newline == nullptr)
+			return clip_write(into, pool, clips.top(), row, at, text, pen, width());
+		while (!text.empty()) {
+			std::size_t stop = 0;
+			while (stop < text.size() && text[stop] != '\n' && text[stop] != '\t')
+				++stop;
+			if (stop > 0)
+				at = clip_write(into, pool, clips.top(), row, at, text.substr(0, stop), pen, width());
+			if (stop == text.size())
+				break;
+			at = text[stop] == '\n'
+			         ? clip_write(into, pool, clips.top(), row, at, "↵", *newline, width())
+			         : clip_write(into, pool, clips.top(), row, at, " ", pen, width());
+			text.remove_prefix(stop + 1);
+		}
+		return at;
+	}
+
 	// `text` in `[column, column + room)`, aligned, its spans in the match pen.
 	void cell_text(std::uint16_t row, std::uint16_t column, std::uint16_t room,
 	               std::string_view text, const panel_span* spans, std::size_t span_count,
-	               panel_align align, const style& pen) {
+	               panel_align align, const style& pen, const style* newline = nullptr) {
 		if (room == 0)
 			return;
 		const int wide = width_of(text, width());
@@ -727,15 +774,13 @@ struct painter {
 			const std::size_t begin = std::min<std::size_t>(spans[s].start, text.size());
 			const std::size_t end = std::min<std::size_t>(spans[s].end, text.size());
 			if (begin > from)
-				at = clip_write(into, pool, clips.top(), row, at, text.substr(from, begin - from),
-				                pen, width());
+				at = slice(row, at, text.substr(from, begin - from), pen, newline);
 			if (end > begin)
-				at = clip_write(into, pool, clips.top(), row, at, text.substr(begin, end - begin),
-				                matched, width());
+				at = slice(row, at, text.substr(begin, end - begin), matched, newline);
 			from = std::max(from, end);
 		}
 		if (from < text.size())
-			(void)clip_write(into, pool, clips.top(), row, at, text.substr(from), pen, width());
+			(void)slice(row, at, text.substr(from), pen, newline);
 		clips.pop();
 	}
 
@@ -779,9 +824,23 @@ struct painter {
 				scratch.assign(text, length > 0 ? static_cast<std::size_t>(length) : 0);
 				return scratch;
 			}
-			case panel_slot_kind::tabs: break;
+			case panel_slot_kind::tabs:
+			case panel_slot_kind::status: break;
 		}
 		return {};
+	}
+
+	// THE PICKER'S HEADER (#251): the label, then `  N/T` or `  no matches`,
+	// the second half formatted into `where` - every keystroke's repaint, so
+	// a stack buffer and two writes, never a string.
+	std::string_view status_suffix(char (&where)[64]) const {
+		const std::size_t total = paint.window == nullptr ? 0 : paint.window->total;
+		const std::size_t at = paint.slot == nullptr ? 0 : paint.slot->selected + 1;
+		const int length = total == 0 ? std::snprintf(where, sizeof(where), "  no matches")
+		                              : std::snprintf(where, sizeof(where), "  %zu/%zu", at, total);
+		return std::string_view{where, length > 0 ? std::min<std::size_t>(static_cast<std::size_t>(length),
+		                                                                   sizeof(where) - 1)
+		                                          : 0};
 	}
 
 	[[nodiscard]] static panel_role slot_role(panel_slot_kind kind, bool header) noexcept {
@@ -790,6 +849,7 @@ struct painter {
 			case panel_slot_kind::hints: return panel_role::hint;
 			case panel_slot_kind::position: return panel_role::number;
 			case panel_slot_kind::tabs: return panel_role::tab;
+			case panel_slot_kind::status: return panel_role::header;
 			case panel_slot_kind::literal:
 			case panel_slot_kind::none: break;
 		}
@@ -826,6 +886,23 @@ struct painter {
 				continue;
 			if (spec.kind == panel_slot_kind::tabs) {
 				tabs(row, left, right);
+				continue;
+			}
+			if (spec.kind == panel_slot_kind::status) {
+				const std::string_view label =
+					paint.window == nullptr ? std::string_view{} : std::string_view{paint.window->label};
+				char where[64];
+				const std::string_view suffix = status_suffix(where);
+				const int wide = width_of(label, width()) + width_of(suffix, width());
+				int at = left;
+				if (i == 1)
+					at = left + std::max(0, (room - wide) / 2);
+				else if (i == 2)
+					at = std::max<int>(left, right - wide);
+				const style pen = on(panel_role::header, base());
+				const std::uint16_t after =
+					clip_write(into, pool, clips.top(), row, clamp_u16(at), label, pen, width());
+				write(row, after, suffix, pen);
 				continue;
 			}
 			tl::small_string scratch;
@@ -936,8 +1013,13 @@ struct painter {
 				if (one != nullptr) {
 					const panel_role role = columns == nullptr ? panel_role::panel : columns[c].role;
 					const panel_align align = columns == nullptr ? panel_align::left : columns[c].align;
+					const style pen = cell_pen(one->style_id, role, row_pen);
+					// A one-line row's `↵` is dim, except on the selection bar.
+					style newline = pen;
+					if (!is_selected)
+						newline.attrs = newline.attrs | attribute::dim;
 					cell_text(line, at, widths[c], one->text, window->spans_of(*one), one->span_count,
-					          align, cell_pen(one->style_id, role, row_pen));
+					          align, pen, node.one_line ? &newline : nullptr);
 				}
 				at = clamp_u16(at + widths[c] + 1);
 			}
@@ -1090,6 +1172,14 @@ panel_pens pens_for(const panel_paint& paint) {
 		for (std::size_t r = 0; r < panel_role_count; ++r)
 			if (const std::uint32_t id = paint.definition->config.styles[r]; id != 0)
 				pens.pen[r] = paint.theme->over(id, pens.pen[r]);
+	// No background: every role wearing the panel's goes back to the
+	// terminal's, so a role that fell back to `panel` loses it too.
+	if (paint.definition != nullptr && !paint.definition->config.background) {
+		const color under = pens[panel_role::panel].bg;
+		for (style& one : pens.pen)
+			if (one.bg == under)
+				one.bg = color::of_default();
+	}
 	return pens;
 }
 

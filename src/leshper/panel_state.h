@@ -157,6 +157,28 @@ private:
 	tl::vector<panel_span> _spans;
 };
 
+// AN OPEN'S OPTION SET (ADR-0023 section 6): what one action opening a panel
+// sets for that open, over the definition's defaults. A typed struct read by
+// field load, `completion_settings`' pattern; the open copies it into the
+// panel's state, so a later key reads one struct.
+//
+// STEP 4 HOLDS WHAT CTRL-R USES (#381): ten rows (B9), the query on the edit
+// line (B7) and the source's first filter, which for history is global. The
+// in-panel query, columns, reverse, numbers and the initial-query modes are
+// step 5's, with `history_up`.
+struct panel_options {
+	// Rows of list the panel shows at most; the band is also held to half the
+	// screen, so a short terminal shows fewer.
+	std::uint16_t height = 10;
+	// The query on the edit line, where the terminal cursor stays. False - the
+	// query inside the panel - is refused at the open until step 5.
+	bool input_on_line = true;
+	// The filter the list opens on; the host wraps it into its source's range.
+	std::uint32_t filter = 0;
+
+	friend bool operator==(const panel_options&, const panel_options&) noexcept = default;
+};
+
 // One open panel, the input half.
 struct panel_slot_state {
 	// The definition's id in the panel registry (panel.h), never 0.

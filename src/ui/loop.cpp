@@ -2193,10 +2193,12 @@ void event_loop::render() {
 	// being open, so a plain repaint pays one emptiness test.
 	// The completion popup (#381) is drawn by the panel core too, with the same
 	// pens, and without a definition in the registry.
+	// So is an open picker (#381 step 4): its definition is the registry's
+	// `history` or `directories`.
 	const bool popup = in.pager != nullptr && in.pager->showing()
 	                   && in.pager->menu == leshper::complete_menu::popup;
-	if ((!_state.panels.open.empty() || popup) && _registry != nullptr) {
-		if (!_state.panels.open.empty())
+	if ((!_state.panels.open.empty() || popup || _state.picker.active) && _registry != nullptr) {
+		if (!_state.panels.open.empty() || _state.picker.active)
 			leshper::attach_panels(in, _state, _registry->panels);
 		if (_registry->panels.roles_interned) {
 			leshper::resolve_panel_pens(_theme, _registry->panels.role_ids, _panel_pens);

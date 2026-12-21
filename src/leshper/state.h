@@ -585,7 +585,15 @@ struct history_walk {
 };
 
 // ---------------------------------------------------------------------------
-// The picker (#251): Ctrl-R's history search, and the list `zi` will reuse.
+// The picker (#251): Ctrl-R's history search and `zi`'s directory list.
+//
+// THE STATE OF THE TWO PICKER PANELS (ADR-0023 step 4, #381). Ctrl-R opens the
+// `history` panel and `zi` the `directories` panel; both are definitions in the
+// panel registry, drawn by the panel core and driven by the panel verbs. Their
+// slot is HERE rather than in `state::panels` because their rows come through
+// `want_picker` - one text per row, the host's #251 lane - and this is the
+// state that lane fills. `definition` says which of the two is open, `options`
+// the option set it was opened with. The split below is the panel slot's.
 //
 // A QUERY THE EDITOR OWNS OVER ROWS THE HOST OWNS. The user types into
 // `query` - a line of its own, not the buffer, so the command line being typed
@@ -624,6 +632,10 @@ struct picker_row {
 
 struct picker_state {
 	bool active = false;
+	// The panel definition this picker is (`history`, `directories`); 0 for
+	// none, which draws as either - the two look the same.
+	std::uint32_t definition = 0;
+	panel_options options;
 	std::uint32_t source = 0;
 	std::uint32_t filter = 0;
 	tl::small_string query;
@@ -659,6 +671,8 @@ struct picker_state {
 	// what this one grew.
 	void end() noexcept {
 		active = false;
+		definition = 0;
+		options = panel_options{};
 		source = 0;
 		filter = 0;
 		query.clear();
@@ -676,8 +690,9 @@ struct picker_state {
 	// compared; the rows are the host's snapshot - environment, like `walk`'s
 	// index - and are not.
 	friend bool operator==(const picker_state& a, const picker_state& b) noexcept {
-		return a.active == b.active && a.source == b.source && a.filter == b.filter
-		    && a.query == b.query && a.cursor == b.cursor;
+		return a.active == b.active && a.definition == b.definition && a.options == b.options
+		    && a.source == b.source && a.filter == b.filter && a.query == b.query
+		    && a.cursor == b.cursor;
 	}
 };
 
