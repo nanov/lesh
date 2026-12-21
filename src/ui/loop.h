@@ -1010,6 +1010,10 @@ public:
 	void note_terminal_colors() noexcept;
 	// The terminal's query writes so far: the startup batch, a later palette.
 	[[nodiscard]] unsigned terminal_query_writes() const noexcept { return _terminal.query_writes(); }
+	// Reads the next OSC 10/11 answer as colours, as after the loop's own
+	// query: what lets a test over a pipe, where no query is written, feed
+	// the answer through the decoder the real one takes.
+	void expect_terminal_colors() noexcept { _decoder.expect_colors(); }
 
 	// --- Idle work (#356) ----------------------------------------------------
 	//
@@ -1505,7 +1509,7 @@ private:
 	bool _chrome_seen_valid = false;
 	std::size_t _chrome_parses = 0;
 	// The menu below the line's (`menu`, `menu.selection`, `menu.header`).
-	std::array<std::uint32_t, 3> _menu_ids{};
+	std::array<std::uint32_t, 4> _menu_ids{};
 	leshper::pager_pens _menu_pens{};
 	std::uint64_t _menu_pens_generation = ~std::uint64_t{0};
 	std::array<std::uint64_t, leshper::ui_component_count> _component_pens_generation = [] {
@@ -1527,11 +1531,10 @@ private:
 	// deriving it per repaint would be a string built per id per frame - the exact
 	// term the repaint pin in allocation_tests.cpp exists to keep out.
 	//
-	// `base`/`has_base` are `find_default_style`'s answer, captured at the same
-	// moment. They are what an `unset` restores TO, and the pair is not
-	// collapsible: a name the default table has no row for - a plugin's
-	// `rainbow.sparkle` - restores to "the table has no opinion" (`unbind`), which
-	// is theme.h's degradation and not a pen.
+	// An `unset` restores the catalogue's default (`style_table::restore`): the
+	// role's pen or link and its adaptive spec, or for a name the catalogue has
+	// no row for - a plugin's `rainbow.sparkle` - "the table has no opinion",
+	// which is theme.h's degradation and not a pen.
 	//
 	// `last`/`present` are the change detector. The value is copied only when it
 	// CHANGES; while it is held constant - which is every repaint of an ordinary
@@ -1547,8 +1550,6 @@ private:
 	// the only one available on a path with no place to put a diagnostic.
 	struct theme_override {
 		tl::small_string name;
-		leshper::style base{};
-		bool has_base = false;
 		tl::small_string last;
 		bool present = false;
 		// A literal pen's row (#310): no name, never overridden.

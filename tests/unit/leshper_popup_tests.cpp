@@ -83,10 +83,9 @@ std::vector<offered> g_commands() {
 	};
 }
 
-// THE POPUP AS IT WAS BEFORE ITS ROUNDED DEFAULT (#381 follow-up): no border,
-// one cell of padding each side. The placement, column and pen tests below
-// were written against it and assert rules a border does not change; the
-// bordered default has tests of its own (`LeshperPopupChrome`).
+// THE FLAT POPUP: no border, one cell of padding each side - the default again
+// since the owner's 2026-12-21 call, spelled out so the placement, column and
+// pen tests below do not lean on it. The border tests are `LeshperPopupChrome`.
 const panel_chrome& flat_popup() {
 	static const panel_chrome made = [] {
 		panel_chrome chrome;
@@ -347,6 +346,36 @@ TEST(LeshperPopupPens, MatchedLettersWearTheMatchPenAndTheSelectionIsABand) {
 	EXPECT_EQ(screen.at(2, 5).pen, layer_pen(pens[panel_role::kind_command], pens[panel_role::panel]));
 	// The quiet roles are readable on the panel (B11).
 	EXPECT_NE(screen.at(2, 23).pen.fg, screen.at(2, 23).pen.bg);
+}
+
+TEST(LeshperPopupPens, TheSelectedRowsTextAndExtraWearTheirOwnRoles) {
+	// `ui.menu.selection.text` and `.extra` (owner, 2026-12-21): a band with a
+	// colour keeps it under the label, whose pen would otherwise lay the
+	// panel's background back over it, and the quiet columns get their own.
+	panel_pens pens = default_panel_pens();
+	pens[panel_role::panel] = style{color::of_default(), color::of_rgb(0x2c, 0x2c, 0x3d)};
+	pens[panel_role::selection] = style{color::of_default(), color::of_rgb(0x39, 0x43, 0x69), attribute::bold};
+	pens[panel_role::selection_text] = style{color::of_rgb(0xff, 0xff, 0xff)};
+	pens[panel_role::selection_extra] = style{color::of_rgb(0xa5, 0xaf, 0xd0)};
+	pens[panel_role::detail] = style{color::of_rgb(0x88, 0x8d, 0xa6)};
+	framed f;
+	state s = popup_state("echo g", 5, g_commands());
+	s.pager.selected = 1;
+	layout_input in = input_for(s, "$ ");
+	in.component_pen[static_cast<std::size_t>(ui_component::popup)] = &pens;
+	in.frame_top = 5;
+	in.popup_look = wide();
+	lay_out(f.pool, in, f.made);
+	const surface& screen = f.made.screen;
+	const style band = layer_pen(pens[panel_role::selection], pens[panel_role::panel]);
+	// Row 2 is selected: "c gbuiltin  builtin", the label from column 7 and
+	// the description right-aligned to column 23.
+	EXPECT_EQ(screen.at(2, 8).pen, layer_pen(pens[panel_role::selection_text], band)) << dump(rows_of(f.pool, screen));
+	EXPECT_EQ(screen.at(2, 8).pen.bg, color::of_rgb(0x39, 0x43, 0x69)) << "the band's colour under the label";
+	EXPECT_EQ(screen.at(2, 20).pen, layer_pen(pens[panel_role::selection_extra], band));
+	// Row 3 is not: the label in the panel pen, the description in detail's.
+	EXPECT_EQ(screen.at(3, 8).pen, pens[panel_role::panel]);
+	EXPECT_EQ(screen.at(3, 20).pen, layer_pen(pens[panel_role::detail], pens[panel_role::panel]));
 }
 
 TEST(LeshperPopupPens, OpenOnNothingDrawsNoBand) {
@@ -708,8 +737,9 @@ TEST(LeshperPopupSettings, TheColumnsAndTheWidthParseAndSpellBack) {
 }
 
 // ---------------------------------------------------------------------------
-// THE POPUP'S CHROME (#381 follow-up). Its default is a rounded border with one
-// cell of padding left and right; `LESH_UI_CHROME` (every floating UI) and
+// THE POPUP'S CHROME (#381 follow-up). Its default is a flat card, no border
+// and one cell of padding left and right (owner, 2026-12-21); the cases about
+// borders set one. `LESH_UI_CHROME` (every floating UI) and
 // `LESH_POPUP_CHROME` (this one) change it, in that order. Each case parses the
 // variables' text, as the loop does, and asserts the cells.
 // ---------------------------------------------------------------------------

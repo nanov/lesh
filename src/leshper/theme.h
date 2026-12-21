@@ -268,6 +268,7 @@ public:
 		grow(id);
 		_pens[id].pen = pen;
 		_pens[id].known = true;
+		_pens[id].adaptive = false;
 		drop_derived(id);
 		settle();
 	}
@@ -282,6 +283,7 @@ public:
 		grow(id);
 		_pens[id].pen = parsed.value;
 		_pens[id].known = true;
+		_pens[id].adaptive = false;
 		if (parsed.fg_expr.empty() && parsed.bg_expr.empty()) {
 			drop_derived(id);
 		} else {
@@ -306,6 +308,25 @@ public:
 			return;
 		_pens[id].pen = style{};
 		_pens[id].known = false;
+		_pens[id].adaptive = false;
+		drop_derived(id);
+		settle();
+	}
+
+	// Back to the catalogue's default for a catalogue role - its pen or its
+	// link, and its adaptive spec - and `unbind` for any other.
+	void restore(std::uint32_t id) noexcept {
+		if (id >= _pens.size())
+			return;
+		entry& one = _pens[id];
+		if (one.row == no_role_row) {
+			unbind(id);
+			return;
+		}
+		const role_row& row = role_rows[one.row];
+		one.pen = row.own ? row.pen : style{};
+		one.known = row.own;
+		one.adaptive = !row.adaptive.empty();
 		drop_derived(id);
 		settle();
 	}
@@ -342,6 +363,9 @@ public:
 			}
 			if (_row_ids[at] == 0)
 				_row_ids[at] = static_cast<std::uint32_t>(id);
+			row.row = at;
+			row.adaptive = !role_rows[at].adaptive.empty();
+			_has_adaptive = _has_adaptive || row.adaptive;
 			if (role_rows[at].own) {
 				row.pen = role_rows[at].pen;
 				row.known = true;
@@ -366,7 +390,7 @@ public:
 		if (colors == _terminal)
 			return;
 		_terminal = colors;
-		if (!_derived.empty())
+		if (!_derived.empty() || _has_adaptive)
 			settle();
 	}
 	[[nodiscard]] const terminal_colors& terminal() const noexcept { return _terminal; }
@@ -400,11 +424,7 @@ public:
 			return true;
 		}
 		const std::uint16_t at = find_role(name);
-		if (const style* pen = at == no_role_row ? nullptr : default_pen_of(at)) {
-			out = *pen;
-			return true;
-		}
-		return false;
+		return at != no_role_row && const_cast<style_table*>(this)->catalogue_pen(at, out);
 	}
 
 	void clear() noexcept {
@@ -414,6 +434,7 @@ public:
 		_plugin_ids.clear();
 		_row_ids.fill(0);
 		_synced = 0;
+		_has_adaptive = false;
 	}
 
 	[[nodiscard]] std::size_t size() const noexcept { return _pens.size(); }
@@ -448,6 +469,10 @@ private:
 		bool resolved_known = false;
 		// The resolution pass's mark: 0 not yet, 1 in progress, 2 done.
 		std::uint8_t mark = 0;
+		// The catalogue row (`theme_roles.h`) this id names, and whether its
+		// adaptive spec still applies: true until someone sets the role.
+		bool adaptive = false;
+		std::uint16_t row = no_role_row;
 	};
 
 	struct derived_spec {
@@ -502,7 +527,9 @@ private:
 		if (one.mark != 0)
 			return;
 		one.mark = 1;
-		if (one.known) {
+		if (one.adaptive && adaptive_pen(one.row, one.resolved)) {
+			one.resolved_known = true;
+		} else if (one.known) {
 			style pen = one.pen;
 			if (one.derived != 0) {
 				const derived_spec& spec = _derived[one.derived - 1];
@@ -540,13 +567,63 @@ private:
 			pen = target.resolved;
 		} else {
 			const std::uint16_t at = find_role(role);
-			const style* found = at == no_role_row ? nullptr : default_pen_of(at);
-			if (found == nullptr)
+			if (at == no_role_row || !catalogue_pen(at, pen))
 				return false;
-			pen = *found;
 		}
 		out = background ? pen.bg : pen.fg;
 		return true;
+	}
+
+	// The adaptive defaults apply on a truecolor terminal that answered both
+	// of its colours; anywhere else the palette pens are the look.
+	[[nodiscard]] bool adaptive_ready() const noexcept {
+		return _terminal.truecolor && _terminal.fg_known && _terminal.bg_known;
+	}
+
+	// Catalogue row `row`'s adaptive spec evaluated into `out`: false when it
+	// has none, the terminal is not ready, or a colour it reads is unknown -
+	// all or nothing, so a half-adapted pen never shows.
+	bool adaptive_pen(std::uint16_t row, style& out) {
+		if (row == no_role_row || role_rows[row].adaptive.empty() || !adaptive_ready()
+		    || _adaptive_depth > 8)
+			return false;
+		const theme_spec_parse parsed = parse_theme_spec(role_rows[row].adaptive);
+		if (!parsed.ok)
+			return false;
+		++_adaptive_depth;
+		const auto lookup = [this](std::string_view role, bool background, color& value) {
+			return reference(role, background, value);
+		};
+		style pen = parsed.value;
+		rgb value;
+		bool good = true;
+		if (!parsed.fg_expr.empty()) {
+			good = eval_color_expr(parsed.fg_expr, _terminal, lookup, value);
+			pen.fg = stored_color(value, _terminal);
+		}
+		if (good && !parsed.bg_expr.empty()) {
+			good = eval_color_expr(parsed.bg_expr, _terminal, lookup, value);
+			pen.bg = stored_color(value, _terminal);
+		}
+		--_adaptive_depth;
+		if (good)
+			out = pen;
+		return good;
+	}
+
+	// A catalogue role nobody interned, as its default resolves: the adaptive
+	// spec when it applies, its own pen, or its link's.
+	bool catalogue_pen(std::uint16_t row, style& out) {
+		for (std::size_t hops = 0; row != no_role_row && hops <= role_row_count; ++hops) {
+			if (adaptive_pen(row, out))
+				return true;
+			if (role_rows[row].own) {
+				out = role_rows[row].pen;
+				return true;
+			}
+			row = role_rows[row].link;
+		}
+		return false;
 	}
 
 	tl::vector<entry> _pens;
@@ -559,6 +636,10 @@ private:
 	tl::vector<tl::small_string> _plugin_names;
 	tl::vector<std::uint32_t> _plugin_ids;
 	terminal_colors _terminal{};
+	// Whether any interned row has an adaptive spec: the terminal's colours
+	// changing re-resolves then.
+	bool _has_adaptive = false;
+	std::uint32_t _adaptive_depth = 0;
 	std::size_t _synced = 0;
 	std::uint64_t _generation = 0;
 	std::uint32_t _batch = 0;

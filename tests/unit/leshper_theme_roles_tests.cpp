@@ -352,3 +352,166 @@ TEST(LeshperThemeRoles, ThePerfectHashAgainstTheScanItReplaced) {
 	            std::chrono::duration<double, std::nano>(t2 - t1).count() / lookups, sink % 2);
 	SUCCEED();
 }
+
+// --- elevate and the adaptive default (owner, 2026-12-21) -------------------------
+
+namespace {
+
+terminal_colors light_terminal() {
+	terminal_colors t;
+	t.bg_known = true;
+	t.bg = {0xfa, 0xfa, 0xfa};
+	t.fg_known = true;
+	t.fg = {0x38, 0x3a, 0x42};
+	return t;
+}
+
+double lightness(rgb c) { return to_oklab(c).l; }
+
+rgb rgb_of_color(color c) {
+	EXPECT_EQ(c.kind, color_kind::truecolor);
+	return {c.r, c.g, c.b};
+}
+
+} // namespace
+
+TEST(LeshperColorMath, ElevateMovesAwayFromTheColourAndANegativeAmountSinks) {
+	const rgb dark{0x1e, 0x1e, 0x2e};
+	const rgb light{0xfa, 0xfa, 0xfa};
+	// Golden values from the same Python, with Okhsl's toe.
+	EXPECT_EQ(hex(elevate(dark, 0.06)), "#2c2c3d");
+	EXPECT_EQ(hex(elevate(light, 0.06)), "#e9e9e9");
+	EXPECT_GT(lightness(elevate(dark, 0.06)), lightness(dark)) << "a dark colour is lifted";
+	EXPECT_LT(lightness(elevate(light, 0.06)), lightness(light)) << "a light one is lowered";
+	EXPECT_LT(lightness(elevate(dark, -0.06)), lightness(dark)) << "a negative amount sinks a dark one";
+	EXPECT_GT(lightness(elevate({0xe0, 0xe0, 0xe0}, -0.06)), lightness({0xe0, 0xe0, 0xe0}))
+		<< "and lifts a light one";
+	// The toe is why: `lighten` barely moves black, `elevate` makes a step a
+	// black terminal shows.
+	EXPECT_EQ(hex(lighten({0, 0, 0}, 0.06)), "#010101");
+	EXPECT_EQ(hex(elevate({0, 0, 0}, 0.06)), "#0b0b0b");
+	EXPECT_EQ(hex(elevate(dark, 0)), hex(dark)) << "the round trip is exact";
+}
+
+TEST(LeshperThemeSpec, ElevateTakesASignedAmountAndNothingElseDoes) {
+	for (const std::string_view good :
+	     {"+elevate(bg,0.06)", "+elevate(bg,-0.06)", "+elevate(bg,-6%)", "+elevate(bg,-1)",
+	      "+elevate(ui.float.bg,0.04)", "mix(fg,elevate(bg,-0.1),0.5)"})
+		EXPECT_TRUE(parse_theme_spec(good).ok) << good;
+	for (const std::string_view bad :
+	     {"+elevate(bg,-1.5)", "+elevate(bg,-)", "+elevate(bg)", "+darken(bg,-0.1)", "+lighten(bg,-0.1)",
+	      "+mix(bg,fg,-0.1)", "+elevate(bg,--0.1)"})
+		EXPECT_FALSE(parse_theme_spec(bad).ok) << bad;
+
+	registry reg;
+	const std::uint32_t floating = intern(reg, "ui.float");
+	style_table table;
+	table.sync(reg.styles);
+	table.set_terminal(dark_terminal());
+	ASSERT_TRUE(table.bind_spec(floating, "+elevate(bg,-0.06)"));
+	EXPECT_EQ(hex(table.over(floating, style{}).bg), hex(elevate({0x1e, 0x1e, 0x2e}, -0.06)));
+	EXPECT_LT(lightness(rgb_of_color(table.over(floating, style{}).bg)), lightness({0x1e, 0x1e, 0x2e}))
+		<< "the one-line flip: the card sinks below the background";
+}
+
+TEST(LeshperThemeRoles, EveryAdaptiveDefaultParsesAndDerives) {
+	std::size_t adaptive = 0;
+	for (const role_row& row : role_rows) {
+		if (row.adaptive.empty())
+			continue;
+		++adaptive;
+		const theme_spec_parse parsed = parse_theme_spec(row.adaptive);
+		EXPECT_TRUE(parsed.ok) << row.name << ": " << row.adaptive;
+		EXPECT_FALSE(parsed.fg_expr.empty() && parsed.bg_expr.empty()) << row.name;
+		// No palette slot: the default asks no OSC 4.
+		for (const std::string_view expr : {parsed.fg_expr, parsed.bg_expr})
+			EXPECT_FALSE(reads_palette(expr, [](std::string_view, bool, color&) { return false; })) << row.name;
+	}
+	EXPECT_EQ(adaptive, 8u);
+	// The two roles of the selected row, and their component links.
+	EXPECT_EQ(find_theme_alias("ui.menu.selection.text"), "ui.menu.selection");
+	EXPECT_EQ(find_theme_alias("ui.menu.selection.extra"), "ui.menu.extra");
+	EXPECT_EQ(find_theme_alias("panel.selection.text"), "ui.menu.selection.text");
+	EXPECT_EQ(find_theme_alias("popup.selection.extra"), "panel.selection.extra");
+	EXPECT_EQ(find_theme_alias("menu.selection.text"), "ui.menu.selection.text");
+}
+
+TEST(LeshperThemeAdaptive, TodaysPensUntilATruecolorTerminalAnswersItsColours) {
+	registry reg;
+	const std::uint32_t floating = intern(reg, "popup");
+	const std::uint32_t selection = intern(reg, "popup.selection");
+	const std::uint32_t match = intern(reg, "popup.match");
+	style_table table;
+	table.sync(reg.styles);
+	const auto todays = [&](const char* why) {
+		EXPECT_EQ(table.over(floating, style{}).bg, color::of_index(8)) << why;
+		EXPECT_TRUE(has(table.over(selection, style{}).attrs, attribute::reverse)) << why;
+		EXPECT_TRUE(has(table.over(match, style{}).attrs, attribute::underline)) << why;
+	};
+	todays("no reply yet");
+	terminal_colors only_bg = dark_terminal();
+	only_bg.fg_known = false;
+	table.set_terminal(only_bg);
+	todays("one colour of two");
+	terminal_colors indexed = dark_terminal();
+	indexed.truecolor = false;
+	table.set_terminal(indexed);
+	todays("256 colours");
+
+	table.set_terminal(dark_terminal());
+	EXPECT_EQ(hex(table.over(floating, style{}).bg), hex(elevate({0x1e, 0x1e, 0x2e}, 0.06)));
+	const style selected = table.over(selection, style{});
+	EXPECT_FALSE(has(selected.attrs, attribute::reverse)) << "a colour band, not reverse video";
+	EXPECT_TRUE(has(selected.attrs, attribute::bold));
+	EXPECT_EQ(selected.bg.kind, color_kind::truecolor);
+	const style matched = table.over(match, style{});
+	EXPECT_TRUE(has(matched.attrs, attribute::bold));
+	EXPECT_FALSE(has(matched.attrs, attribute::underline));
+	EXPECT_EQ(matched.fg.kind, color_kind::truecolor);
+
+	table.set_terminal(light_terminal());
+	EXPECT_LT(lightness(rgb_of_color(table.over(floating, style{}).bg)), lightness({0xfa, 0xfa, 0xfa}))
+		<< "on a light terminal the card is a shade darker";
+}
+
+TEST(LeshperThemeAdaptive, ASetRoleWinsItsDependentsFollowAndUnsettingBringsItBack) {
+	registry reg;
+	const std::uint32_t floating = intern(reg, "ui.float");
+	const std::uint32_t selection = intern(reg, "ui.menu.selection");
+	style_table table;
+	table.sync(reg.styles);
+	table.set_terminal(dark_terminal());
+	const style adapted = table.over(selection, style{});
+	ASSERT_TRUE(table.bind_spec(floating, "+#402020"));
+	EXPECT_EQ(hex(table.over(floating, style{}).bg), "#402020");
+	EXPECT_NE(table.over(selection, style{}).bg, adapted.bg) << "the selection is mixed from the float";
+	ASSERT_TRUE(table.bind_spec(selection, "reverse"));
+	EXPECT_TRUE(has(table.over(selection, style{}).attrs, attribute::reverse)) << "a set role is the user's";
+	table.restore(floating);
+	table.restore(selection);
+	EXPECT_EQ(table.over(selection, style{}), adapted) << "unset: the adaptive default again";
+}
+
+// The hard rule, for the default theme: the reply resolves once, reads never.
+TEST(LeshperThemeAdaptive, TheReplyResolvesTheDefaultOnceAndReadsNothing) {
+	registry reg;
+	std::array<std::uint32_t, panel_role_count> ids{};
+	for (std::size_t r = 0; r < panel_role_count; ++r)
+		ids[r] = intern(reg, std::string{role_rows[role_row_of(ui_component::popup, static_cast<panel_role>(r))].name}.c_str());
+	style_table table;
+	table.sync(reg.styles);
+	const std::uint64_t before = table.resolutions();
+	table.set_terminal(dark_terminal());
+	EXPECT_EQ(table.resolutions(), before + 1) << "the reply";
+	panel_pens pens;
+	for (int key = 0; key < 1000; ++key) {
+		table.sync(reg.styles);
+		resolve_panel_pens(table, ids, pens);
+	}
+	EXPECT_EQ(table.resolutions(), before + 1);
+	EXPECT_EQ(pens[panel_role::panel].bg.kind, color_kind::truecolor);
+	table.set_terminal(dark_terminal());
+	EXPECT_EQ(table.resolutions(), before + 1) << "the same reply again";
+	table.set_terminal(light_terminal());
+	EXPECT_EQ(table.resolutions(), before + 2) << "a new scheme, once";
+}

@@ -293,6 +293,16 @@ void render_pager(surface& page, cluster_pool& pool, const pager_state& pager,
 			// dozen bytes; nothing here allocates, which is what the
 			// every-keystroke repaint of a narrowing menu requires.
 			style name_pen = pen;
+			if (is_selected) {
+				// `selected_text` over the band: its colours where it has
+				// any, its attributes added.
+				const style& text = pens.selected_text;
+				if (text.fg.kind != color_kind::terminal_default)
+					name_pen.fg = text.fg;
+				if (text.bg.kind != color_kind::terminal_default)
+					name_pen.bg = text.bg;
+				name_pen.attrs |= text.attrs;
+			}
 			if (!is_selected && colors != nullptr) {
 				const std::string_view seq =
 					pager_file_sequence(*colors, one.kind, one.text);

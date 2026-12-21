@@ -653,6 +653,23 @@ TEST(LeshperPagerRender, TheSelectedEntryCarriesItsPenAcrossTheWholeColumn) {
 	EXPECT_EQ(page.at(0, 6).pen, style{}) << "the unselected entry keeps the plain pen";
 }
 
+TEST(LeshperPagerRender, TheSelectedNameWearsTheSelectionTextOverTheBar) {
+	// `menu.selection.text` (owner, 2026-12-21): over the bar, the name only.
+	cluster_pool pool;
+	state s = sized_state(20, 10);
+	feed what = words({"aa", "bbbb"});
+	ASSERT_EQ(fill(s, what), LESH_PAGER_OPENED);
+	pager_pens pens;
+	pens.selected = style{color::of_default(), color::of_rgb(0x39, 0x43, 0x69), attribute::bold};
+	pens.selected_text = style{color::of_rgb(0xff, 0xff, 0xff)};
+	const surface page = render_pager(pool, s.pager, grid_of(s), pens);
+	const style name{color::of_rgb(0xff, 0xff, 0xff), color::of_rgb(0x39, 0x43, 0x69), attribute::bold};
+	EXPECT_EQ(page.at(0, 0).pen, name);
+	EXPECT_EQ(page.at(0, 1).pen, name);
+	EXPECT_EQ(page.at(0, 3).pen, pens.selected) << "the bar past the name";
+	EXPECT_EQ(page.at(0, 6).pen, style{}) << "the unselected entry keeps the plain pen";
+}
+
 TEST(LeshperPagerRender, ThePictureIsTheColumnsItDrewAndNotTheTerminal) {
 	// A-6: the surface is the PAGER's, so its width is its own content's. What
 	// centres or pads it is the compositor's business, and layout.cpp

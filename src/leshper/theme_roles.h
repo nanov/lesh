@@ -8,7 +8,8 @@
 //
 //   ui.*        THE GENERIC LAYER (Neovim's Pmenu / NormalFloat family). The
 //               defaults live here: the float's palette-8 background, the dim
-//               quiet text, the reverse selection, the bold+underline match.
+//               quiet text, the reverse selection, the bold+underline match -
+//               the palette look, until the adaptive defaults below apply.
 //   panel.*     every panel's roles, as they were before this layer existed.
 //               Each LINKS to its `ui.*` role, so a theme that set `panel.*`
 //               keeps working and one that sets `ui.*` reaches every panel.
@@ -16,6 +17,20 @@
 //   history.*,  popup, the history panel, the directories panel. Generated:
 //   dirs.*      `<component><suffix>` for every panel role's suffix, linked
 //               to `panel<suffix>`. `menu.*` is the menu below the line.
+//
+// THE ADAPTIVE DEFAULTS (owner, 2026-12-21): the floats look like a card a
+// shade off the terminal's own background, with depth from colour rather than
+// lines. A row's `adaptive` is a theme spec (`theme_spec.h`) made from the
+// terminal's colours, the OSC 10/11 answer; it replaces the row's default pen
+// while ALL of these hold:
+//   - the terminal answered both colours,
+//   - it draws truecolor (at 256 colours, or under NO_COLOR, the palette pens
+//     below are the look, exactly as before),
+//   - every colour the spec reads is known,
+//   - and nobody set the role (an explicit pen, a link's or a spec, wins).
+// The accent is lesh's own blue, #4c7dff, pulled toward the terminal's
+// foreground so it reads on a dark and on a light background alike: no
+// palette slot is read, so the default asks no OSC 4.
 //
 // A LINK IS NOT A COPY. A role with no pen of its own wears its link's, and
 // follows it when the link is recoloured; an explicit pen on the role wins;
@@ -37,10 +52,12 @@
 
 namespace lesh::leshper {
 
-// One row of a default table: a name and its pen.
+// One row of a default table: a name, its pen, and the adaptive spec that
+// replaces the pen once the terminal's colours are known (empty for none).
 struct theme_entry {
 	std::string_view name;
 	style pen;
+	std::string_view adaptive{};
 };
 
 // The syntax vocabulary's defaults (#124, #133, #270). MINIMAL on purpose:
@@ -67,7 +84,7 @@ inline constexpr theme_entry default_theme[] = {
 	{"error.syntax", style{color::of_index(1), color::of_default(), attribute::undercurl}},
 	// #133's: unobtrusive, zsh-autosuggestions' `fg=8` and fish's `brblack`.
 	// `ui.ghost` links here, so the generic name and today's both work.
-	{"suggestion", style{color::of_index(8)}},
+	{"suggestion", style{color::of_index(8)}, "mix(fg,bg,0.55)"},
 	// #270's overlay box: the terminal's default, so the box reads as output.
 	{"overlay", style{}},
 };
@@ -82,13 +99,16 @@ inline constexpr theme_entry default_theme[] = {
 // The path roles (owner, amending B11): a file kind's colour is the theme's
 // `path.*`, ls's own defaults as palette slots; `LS_COLORS` is the opt-in.
 inline constexpr theme_entry default_panel_theme[] = {
-	{"ui.float", style{color::of_default(), color::of_index(8)}},
+	{"ui.float", style{color::of_default(), color::of_index(8)}, "+elevate(bg,0.06)"},
 	{"ui.float.border", style{color::of_default(), color::of_default(), attribute::dim}},
 	{"ui.float.footer", style{color::of_default(), color::of_default(), attribute::dim}},
-	{"ui.menu.selection", style{color::of_default(), color::of_default(), attribute::reverse}},
-	{"ui.menu.extra", style{color::of_default(), color::of_default(), attribute::dim}},
+	{"ui.menu.selection", style{color::of_default(), color::of_default(), attribute::reverse},
+	 "bold.+elevate(mix(ui.float.bg,#4c7dff,0.22),0.02)"},
+	{"ui.menu.extra", style{color::of_default(), color::of_default(), attribute::dim},
+	 "mix(fg,ui.float.bg,0.4)"},
 	{"ui.menu.match",
-	 style{color::of_default(), color::of_default(), attribute::bold | attribute::underline}},
+	 style{color::of_default(), color::of_default(), attribute::bold | attribute::underline},
+	 "bold.mix(#4c7dff,fg,0.35)"},
 	{"ui.scrollbar.gutter", style{color::of_default(), color::of_default(), attribute::dim}},
 	{"ui.hint", style{color::of_default(), color::of_default(), attribute::dim}},
 	{"ui.number", style{color::of_default(), color::of_default(), attribute::dim}},
@@ -109,6 +129,9 @@ inline constexpr theme_entry default_panel_theme[] = {
 struct theme_alias {
 	std::string_view name;
 	std::string_view target;
+	// As `theme_entry::adaptive`: replaces the link once the terminal's
+	// colours are known.
+	std::string_view adaptive{};
 };
 
 inline constexpr theme_alias default_theme_aliases[] = {
@@ -116,7 +139,10 @@ inline constexpr theme_alias default_theme_aliases[] = {
 	{"ui.float.title", "ui.header"},
 	{"ui.menu", "ui.float"},
 	{"ui.menu.kind", "ui.menu.extra"},
-	{"ui.scrollbar.thumb", "ui.scrollbar.gutter"},
+	// The selected row's text and its description and source columns.
+	{"ui.menu.selection.text", "ui.menu.selection"},
+	{"ui.menu.selection.extra", "ui.menu.extra", "mix(fg,ui.menu.selection.bg,0.25)"},
+	{"ui.scrollbar.thumb", "ui.scrollbar.gutter", "mix(fg,ui.float.bg,0.6)"},
 	{"ui.ghost", "suggestion"},
 	// The panel family onto the generic layer.
 	{"panel", "ui.menu"},
@@ -126,10 +152,13 @@ inline constexpr theme_alias default_theme_aliases[] = {
 	{"panel.footer", "ui.float.footer"},
 	{"panel.hint", "ui.hint"},
 	{"panel.selection", "ui.menu.selection"},
+	{"panel.selection.text", "ui.menu.selection.text"},
+	{"panel.selection.extra", "ui.menu.selection.extra"},
 	{"panel.match", "ui.menu.match"},
 	{"panel.number", "ui.number"},
 	{"panel.detail", "ui.menu.extra"},
-	{"panel.doc", "ui.float"},
+	// The doc box a shade above the float it sits beside.
+	{"panel.doc", "ui.float", "+elevate(ui.float.bg,0.04)"},
 	{"panel.scrollbar", "ui.scrollbar.gutter"},
 	{"panel.scrollbar.thumb", "ui.scrollbar.thumb"},
 	// What a panel role means that lesh already themes.
@@ -146,6 +175,7 @@ inline constexpr theme_alias default_theme_aliases[] = {
 	{"panel.scale.5", "command.unknown"},
 	// The menu below the line.
 	{"menu.selection", "ui.menu.selection"},
+	{"menu.selection.text", "ui.menu.selection.text"},
 	{"menu.header", "ui.header"},
 };
 
@@ -166,10 +196,12 @@ enum class panel_role : std::uint8_t {
 	tab,
 	tab_active,
 	selection,
+	selection_text,
 	marker,
 	match,
 	number,
 	detail,
+	selection_extra,
 	kind_command,
 	kind_file,
 	kind_directory,
@@ -212,10 +244,12 @@ inline constexpr std::array<panel_role_info, panel_role_count> panel_roles{{
 	{"panel.tab", panel_role::header},
 	{"panel.tab.active", panel_role::tab},
 	{"panel.selection", panel_role::panel},
+	{"panel.selection.text", panel_role::selection},
 	{"panel.marker", panel_role::panel},
 	{"panel.match", panel_role::panel},
 	{"panel.number", panel_role::panel},
 	{"panel.detail", panel_role::panel},
+	{"panel.selection.extra", panel_role::detail},
 	{"panel.kind.command", panel_role::detail},
 	{"panel.kind.file", panel_role::detail},
 	{"panel.kind.directory", panel_role::detail},
@@ -308,6 +342,7 @@ struct role_row {
 	style pen{};
 	bool own = false;
 	std::uint16_t link = no_role_row;
+	std::string_view adaptive{};
 };
 
 inline constexpr std::size_t role_row_count =
@@ -347,9 +382,9 @@ inline constexpr std::array<role_row, role_row_count> role_rows = [] {
 	std::array<role_row, role_row_count> rows{};
 	std::size_t at = 0;
 	for (const theme_entry& one : default_theme)
-		rows[at++] = role_row{one.name, one.pen, true};
+		rows[at++] = role_row{one.name, one.pen, true, no_role_row, one.adaptive};
 	for (const theme_entry& one : default_panel_theme)
-		rows[at++] = role_row{one.name, one.pen, true};
+		rows[at++] = role_row{one.name, one.pen, true, no_role_row, one.adaptive};
 	for (const theme_alias& one : default_theme_aliases) {
 		bool panel = false;
 		for (const panel_role_info& role : panel_roles)
@@ -363,8 +398,11 @@ inline constexpr std::array<role_row, role_row_count> role_rows = [] {
 		for (std::size_t r = 0; r < panel_role_count; ++r)
 			rows[at++] = role_row{generated_name(c, r)};
 	// The links, by row.
-	for (const theme_alias& one : default_theme_aliases)
-		rows[find_in(rows, at, one.name)].link = find_in(rows, at, one.target);
+	for (const theme_alias& one : default_theme_aliases) {
+		role_row& row = rows[find_in(rows, at, one.name)];
+		row.link = find_in(rows, at, one.target);
+		row.adaptive = one.adaptive;
+	}
 	for (std::size_t c = 1; c < ui_component_count; ++c)
 		for (std::size_t r = 0; r < panel_role_count; ++r)
 			rows[panel_base + c * panel_role_count + r].link = static_cast<std::uint16_t>(panel_base + r);

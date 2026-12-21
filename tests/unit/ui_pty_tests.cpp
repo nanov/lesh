@@ -7332,6 +7332,38 @@ TEST(UiPtyColors, ATerminalThatAnswersFeedsADerivedColour) {
 	EXPECT_EQ(shell.count_of(kPaletteSlotOne), 0u);
 }
 
+// THE ADAPTIVE DEFAULT on the real binary (owner, 2026-12-21): a terminal
+// that answers its colours gets the popup as a card a shade off its own
+// background - lighter on a dark scheme, darker on a light one - and the
+// selected row as a tinted band in bold rather than reverse video.
+TEST(UiPtyColors, TheDefaultPopupIsACardOffTheTerminalsOwnBackground) {
+	struct scheme {
+		std::string_view name;
+		std::string_view reply;
+		std::string_view card;
+	};
+	for (const scheme& one :
+	     {scheme{"dark", "\x1b]10;rgb:cdcd/d6d6/f4f4\a\x1b]11;rgb:1e1e/1e1e/2e2e\a", "48;2;44;44;61"},
+	      scheme{"light", "\x1b]10;rgb:3838/3a3a/4242\a\x1b]11;rgb:fafa/fafa/fafa\a", "48;2;233;233;233"}}) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua", "lesh.complete{ menu = 'popup' }\n");
+		with_al_files(home);
+		shell_on_a_pty shell{home};
+		ASSERT_TRUE(shell.wait_for(kKittyQuery)) << one.name << ": " << shell.seen();
+		shell.type(std::string{one.reply} + "\x1b[?62;22c");
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << one.name << ": " << shell.seen();
+		shell.type("cd \"$HOME\"\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, 2)) << one.name;
+		ASSERT_TRUE(shell.wait_for(kPositionQuery, 2)) << one.name << ": " << shell.seen();
+		shell.type("\x1b[?5;1R");
+		shell.type("cat al\t");
+		EXPECT_TRUE(shell.wait_for_uncoloured("f alpha.txt")) << one.name << ": " << shell.seen();
+		EXPECT_TRUE(shell.wait_for(one.card)) << one.name << ": the card: " << shell.seen();
+		EXPECT_EQ(shell.seen().find("48;5;8"), std::string::npos) << one.name << ": palette 8: " << shell.seen();
+		EXPECT_EQ(shell.count_of(kPaletteSlotOne), 0u) << one.name << ": the default asks no palette";
+	}
+}
+
 TEST(UiPtyColors, AThemeDerivedFromASlotAsksThePaletteOnce) {
 	// The palette is asked when a pen in use derives from a slot: here the
 	// builtin's, known once the first line has highlighted one, so the ask
