@@ -7157,8 +7157,10 @@ tree_walking_executor::take_command_prefix(tl::arena_array<char*>& argv) {
 	// A loop, not one test: `command command echo hi` is two prefixes, and each
 	// one demotes what follows it.
 	// strcmp, not a string_view: it stops at the first byte that differs, where
-	// the view measured every command name to the end first.
-	while (argv.size() > 1 && std::strcmp(argv[0], "command") == 0) {
+	// the view measured every command name to the end first. And only past a
+	// first `c` (#402): almost every command is not `command`, and the first
+	// byte answers that without a library call.
+	while (argv.size() > 1 && argv[0][0] == 'c' && std::strcmp(argv[0], "command") == 0) {
 		// A FUNCTION named `command` shadows the builtin: POSIX's search order puts
 		// functions ahead of regular builtins, and `command` is regular. Stripping
 		// the prefix regardless made `command() { echo F; }; command XXX` try to run
