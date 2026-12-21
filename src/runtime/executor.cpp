@@ -674,7 +674,18 @@ bool tree_walking_executor::apply_redirection(const tree& t, node_index n,
 	const bool globbed = !braced && self.children_count == 1 && may_fail_to_match(target_text) &&
 	                     (op_token.kind == token_kind::great || op_token.kind == token_kind::dgreat ||
 	                      op_token.kind == token_kind::clobber || op_token.kind == token_kind::less);
-	if (braced) [[unlikely]] {
+	// `cat < <(ls)` (#400): the target node's expansion, which reads the token's
+	// flag, rather than its text through expand_value.
+	const bool process_sub =
+		(t.token_at(self.last_token).flags & syntax::flag_process_sub) != 0 && self.children_count == 1;
+	if (process_sub && !_started_operands.empty()) [[unlikely]] {
+		for (const started_operand& started : _started_operands)
+			if (started.redirect == &self)
+				fields.push(started.text.view());
+	}
+	if (!fields.empty()) [[unlikely]] {
+		// Started before the fork: the operand as the shell expanded it.
+	} else if (braced || process_sub) [[unlikely]] {
 		(void)ex.expand_word(t, t.child_of(self, 0), fields);
 	} else if (globbed) [[unlikely]] {
 		(void)ex.expand_globbed_target(target_text, fields);
@@ -1717,6 +1728,54 @@ void tree_walking_executor::fork_command_from_writers() {
 	_exit(WIFEXITED(status) ? WEXITSTATUS(status) : 1);
 }
 
+tree_walking_executor::spawned tree_walking_executor::spawn_with_process_subs(
+	tl::arena_array<char*>& argv, const spawn_context& ctx,
+	const tl::arena_array<std::string_view>* assignments, const tree* t, node_index command,
+	bool standard_path) {
+	const size_t first = first_unhanded_process_sub();
+	if (t != nullptr && t->has_process_subs() && !start_operand_process_subs(*t, command)) {
+		_started_operands.clear();
+		return {.pid = 0, .status = 1};
+	}
+	inherit_process_subs(first);
+	const spawned child = spawn_command(argv, ctx, assignments, t, command, standard_path);
+	// The command has its fds; the shell's copies go now, so a reader of
+	// `>(...)` sees the end when the command closes its own.
+	close_process_sub_fds(first);
+	_started_operands.clear();
+	return child;
+}
+
+bool tree_walking_executor::start_operand_process_subs(const tree& t, node_index command) {
+	const node& self = t[command];
+	const size_t mark = _process_subs.size();
+	_started_operands.clear();
+	if (!has_redirections(t, command))
+		return true;
+	for (uint32_t i = 0; i < self.children_count; ++i) {
+		const node& r = t[t.child_of(self, i)];
+		if (r.kind != node_kind::redirect || r.children_count != 1 ||
+		    (t.token_at(r.last_token).flags & syntax::flag_process_sub) == 0)
+			continue;
+		expander ex = make_expander();
+		tl::arena_array<std::string_view> fields{_pool, 2};
+		(void)ex.expand_word(t, t.child_of(r, 0), fields);
+		if (expansion_failed(ex))
+			return false;
+		started_operand started{&r, {}};
+		if (!fields.empty())
+			started.text.append(fields[0]);
+		_started_operands.push_back(std::move(started));
+	}
+	// zsh expands an external command's operand in the forked child, so it
+	// never waits for that `>(...)`: `/bin/echo x > >(sleep 1; cat); echo y`
+	// prints y first. Its `=(...)` file is the shell's to remove, which zsh's
+	// child, replaced by the command, never does.
+	for (size_t i = mark; i < _process_subs.size(); ++i)
+		_process_subs[i].waited = false;
+	return true;
+}
+
 bool tree_walking_executor::has_redirections(const tree& t, node_index command) noexcept {
 	const node& self = t[command];
 	for (uint32_t i = 0; i < self.children_count; ++i) {
@@ -2428,6 +2487,15 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 	char* const mark = _pool.at();
 	// And says so, for the debug build's check of that last sentence (#326).
 	const tl::rewind_scope rewinds{_pool};
+	// PROCESS SUBSTITUTIONS (#400) end with the command of the list that
+	// started them: closed, zsh's `>(...)` waited for, `=(...)` files removed.
+	// Here rather than per simple command, whose function is the hottest in
+	// the shell; a `for` finishes its list's, a redirected compound command
+	// its redirections', and an outer command's - a function's arguments -
+	// sit below the mark. Only a tree with one in it can start one: a
+	// function body, an `eval` and a `.` script are trees of their own.
+	const size_t process_subs_mark = _process_subs.size();
+	const bool may_start_process_subs = t.has_process_subs();
 	for (uint32_t i = 0; i < self.children_count; ++i) {
 		// `set -n`: read and parse, execute nothing. POSIX says the option is
 		// ignored by an INTERACTIVE shell, or a typo would end the session.
@@ -2438,6 +2506,8 @@ int tree_walking_executor::run_command_list(const tree& t, node_index list,
 		if (_state.opts().no_exec && !_state.interactive())
 			break;
 		status = run_node(t, t.child_of(self, i));
+		if (may_start_process_subs && process_subs_since(process_subs_mark)) [[unlikely]]
+			finish_process_subs(process_subs_mark);
 		_pool.reset(mark);
 		_state.set_last_status(status);
 		run_pending_traps();
@@ -2867,6 +2937,8 @@ int tree_walking_executor::run_node(const tree& t, node_index n) {
 			// command inside flushes what it wrote itself.
 			if (!has_redirections(t, n))
 				return run_node(t, t.child_of(t[n], 0));
+			// `done < <(cmd)` (#400): finished once the body is over.
+			const process_sub_scope process_subs{*this};
 			tl::arena_array<saved_fd> saved{_pool, 4};
 			flush_command_streams();
 			if (!apply_redirections(t, n, &saved)) {
@@ -3097,6 +3169,7 @@ int tree_walking_executor::run_loop(const tree& t, node_index n, bool until) {
 		}
 
 		status = run_node(t, t.child_of(self, 1));
+		inside.end_iteration(t);
 		if (_exit_requested)
 			return status;
 		if (_flow != control_flow::normal) {
@@ -3116,6 +3189,8 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 	const node& self = t[n];
 	if (self.children_count == 0)
 		return 0;
+	// `for f in <(ls)` (#400): its list's substitutions last the loop.
+	const process_sub_scope process_subs{*this};
 
 	const bool has_in = (self.aux & syntax::for_has_in) != 0;
 	const uint32_t name_token = self.aux & syntax::for_name_mask;
@@ -3154,8 +3229,13 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 			items.push(std::string_view{copy, arg.size()});
 		}
 	} else {
+		const size_t process_subs_mark = _process_subs.size();
 		for (uint32_t i = 0; i < word_count; ++i)
 			ex.expand_word(t, t.child_of(self, i), items);
+		// `for f in <(ls); do cat $f; done`: the body's commands hold the fd
+		// (#400).
+		if (process_subs_since(process_subs_mark)) [[unlikely]]
+			inherit_process_subs(process_subs_mark);
 		// The word list is the loop's whole input, so a fatal expansion here means
 		// there is nothing to iterate and nothing to decide from. It was REPORTED
 		// and then ignored: `sh -u -c 'for i in $nope; do echo x; done; echo reached'`
@@ -3184,6 +3264,7 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 			return assignment_error();
 		}
 		status = run_node(t, t.child_of(self, word_count));
+		inside.end_iteration(t);
 		if (_exit_requested)
 			return status;
 		if (_flow != control_flow::normal) {
@@ -3228,6 +3309,7 @@ int tree_walking_executor::run_for(const tree& t, node_index n) {
 			}
 		}
 		status = run_node(t, t.child_of(self, self.children_count - 1));
+		inside.end_iteration(t);
 		if (_exit_requested)
 			return status;
 		if (_flow != control_flow::normal) {
@@ -3338,6 +3420,7 @@ bool read_select_line(tl::string& line) {
 			return assignment_error();
 		}
 		status = run_node(t, t.child_of(self, self.children_count - 1));
+		inside.end_iteration(t);
 		if (_exit_requested)
 			return status;
 		if (_flow != control_flow::normal) {
@@ -3483,6 +3566,7 @@ int tree_walking_executor::run_for_arith(const tree& t, node_index n) {
 		if (cond != 0)
 			break;
 		status = run_node(t, t.child_of(self, 0));
+		inside.end_iteration(t);
 		if (_exit_requested)
 			return status;
 		if (_flow != control_flow::normal) {
@@ -3523,6 +3607,7 @@ int tree_walking_executor::run_repeat(const tree& t, node_index n) {
 	int status = 0;
 	for (int64_t i = 0; i < count && static_cast<uint64_t>(i) < kMaxLoopIterations; ++i) {
 		status = run_node(t, t.child_of(self, 1));
+		inside.end_iteration(t);
 		if (_exit_requested)
 			return status;
 		if (_flow != control_flow::normal) {
@@ -4235,7 +4320,11 @@ bool tree_walking_executor::search_path_for_dot(std::string_view name,
 		tl::arena_array<char*> words{_pool, 8};
 		_expansion_error = false;
 		_no_match = false;
+		const size_t process_subs_mark = _process_subs.size();
 		(void)build_argv(t, call, words, blocks, nullptr);
+		// `() { cat $1 } <(ls)`: the body's commands hold the fd (#400).
+		if (process_subs_since(process_subs_mark)) [[unlikely]]
+			inherit_process_subs(process_subs_mark);
 		if (_expansion_error) {
 			_state.unset_function(kName);
 			return _no_match ? 1 : kExpansionError;
@@ -4377,6 +4466,10 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 	// until the call is done with it. An increment, not an allocation.
 	const shell_state::function_definition target = *found;
 	const shell_state::command_origin caller = _state.command_origin_now();
+	// `f <(ls)`: the body's commands hold the fd (#400), and the list that
+	// called f finishes it once f is over.
+	if (!_process_subs.empty()) [[unlikely]]
+		inherit_process_subs(first_unhanded_process_sub());
 
 	// zsh's FUNCNEST (#269), and zsh's words. The depth is this PROCESS's, and a
 	// subshell is a fork that inherits it, so `f() { x=$(f); }` stops at the limit
@@ -4561,7 +4654,11 @@ void tree_walking_executor::claim_last_command(const tree& t, node_index body) n
 // run - EXIT after the command, any other one when its signal arrives - so the
 // command forks as before. dash's `have_traps()` is the same test.
 bool tree_walking_executor::may_replace_child(const tree& t, node_index n) const {
-	return is_claimed(t, n) && !_state.signals().any_handler();
+	// Not while a process substitution is pending (#400): the child that
+	// became the command could not wait for a `>(...)` or remove an `=(...)`
+	// file after it. One an operand of the command's own redirections names is
+	// not started yet, and is the child's, as in zsh.
+	return is_claimed(t, n) && !_state.signals().any_handler() && _process_subs.empty();
 }
 
 namespace {
@@ -4924,6 +5021,18 @@ tree_walking_executor::spawn(tl::arena_array<char*>& argv, const spawn_context& 
                              const tl::arena_array<std::string_view>* assignments,
                              const tree* t, node_index command,
                              bool standard_path) {
+	// A process substitution pending, or one a redirection names (#400): see
+	// spawn_with_process_subs. One test for every other command.
+	if (!_process_subs.empty() || (t != nullptr && t->has_process_subs())) [[unlikely]]
+		return spawn_with_process_subs(argv, ctx, assignments, t, command, standard_path);
+	return spawn_command(argv, ctx, assignments, t, command, standard_path);
+}
+
+tree_walking_executor::spawned
+tree_walking_executor::spawn_command(tl::arena_array<char*>& argv, const spawn_context& ctx,
+                                     const tl::arena_array<std::string_view>* assignments,
+                                     const tree* t, node_index command,
+                                     bool standard_path) {
 	// Built-ins run in this process, so their output sits in our stdout buffer.
 	// Flush before forking or the child inherits a copy and prints it again.
 	std::fflush(nullptr);
@@ -5258,7 +5367,16 @@ bool tree_walking_executor::redirections_fit_spawn(const tree& t, node_index com
 		// so an unquoted `$out` holding a space or a `*` names the file it names
 		// in both lanes, and an empty one fails the open in both.
 		const std::string_view target = t.text_of_token(t.token_at(r.last_token));
-		if (!expands_without_effects(target, _state.opts().error_on_unset) ||
+		// A PROCESS SUBSTITUTION as the operand (#400) takes the fork lane. The
+		// shell started it before the fork (start_operand_process_subs) and the
+		// child opens the `/dev/fd/N` it expanded to; the spawn lane would need
+		// that text threaded into its file actions, for a shape rare enough
+		// that the fork costs nothing measurable. A substitution among the
+		// command's WORDS keeps the lane: it is started with the rest of argv,
+		// and the command holds its fd across `posix_spawn` as across exec,
+		// close-on-exec cleared for just that command (inherit_process_subs).
+		if ((t.token_at(r.last_token).flags & syntax::flag_process_sub) != 0 ||
+		    !expands_without_effects(target, _state.opts().error_on_unset) ||
 		    may_fail_to_match(target))
 			return false;
 		const token_kind op = syntax::redirect_operator(t, r).kind;
@@ -5681,6 +5799,22 @@ bool is_plain_assignment_value(std::string_view value) noexcept {
 }
 
 } // namespace
+
+tree_walking_executor::assignment_parts
+tree_walking_executor::expand_assignment_parts_of(const tree& t, node_index word,
+                                                 tl::arena_blocks& blocks) {
+	const std::string_view text = t.text_of(t[word]);
+	assignment_parts parts = expand_assignment_parts(text, blocks);
+	if (!parts.valid || (t.token_at(t[word].first_token).flags & syntax::flag_process_sub) == 0)
+		return parts;
+	// The value again, this time with its substitution started: the pass
+	// above found its bytes plain, and expanded nothing.
+	expander ex = make_expander();
+	parts.value = ex.expand_assignment_with_process_subs(text.substr(text.find('=') + 1));
+	(void)expansion_failed(ex);
+	ex.hand_blocks_to(blocks);
+	return parts;
+}
 
 tree_walking_executor::assignment_parts
 tree_walking_executor::expand_assignment_parts(std::string_view text, tl::arena_blocks& blocks) {
@@ -6494,7 +6628,9 @@ int tree_walking_executor::apply_assignments_in_order(const tree& t, node_index 
 					continue;
 				}
 			}
-			const assignment_parts parts = expand_assignment_parts(t.text_of(t[child]), blocks);
+			const assignment_parts parts = t.has_process_subs()
+				? expand_assignment_parts_of(t, child, blocks)
+				: expand_assignment_parts(t.text_of(t[child]), blocks);
 			// Checked BEFORE the assignment lands: dash leaves x unset after
 			// `sh -u -c 'x=${y}'` rather than assigning the empty string it never
 			// managed to expand.
@@ -7950,6 +8086,7 @@ int tree_walking_executor::run_simple_command(const tree& t, node_index n) {
 	// that child instead of forking from it (#306), in both spawn lanes: it is
 	// what makes `$!` the command's own pid. Its redirections are applied by
 	// become_command, here, as the forked child applied them.
+	// Not with a process substitution pending (#400): see may_replace_child.
 	if (may_replace_child(t, n)) {
 		std::fflush(nullptr);
 		become_command(argv, plan_exec(argv[0], &expanded, cmd.standard_path), &expanded, &t, n,
@@ -8021,6 +8158,7 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 	tl::arena_array<char*> argv{_pool, 8};
 	const operand_scope operands_of_this_command{_state, argv};
 	tl::arena_array<std::string_view> assignments{_pool, 4};
+	const process_sub_scope process_subs{*this};
 	_expansion_error = false;
 	_no_match = false;
 	const bool has_command = build_argv(t, stage, argv, blocks, &assignments);
@@ -8131,6 +8269,18 @@ int tree_walking_executor::run_pipeline_stage(const tree& t, node_index stage) {
 	tl::arena_array<std::string_view> expanded{_pool, 4};
 	if (!expand_prefix(assignments, expanded, blocks))
 		return kExpansionError;
+	// With a process substitution the stage forks the command and outlives it
+	// (#400), to wait for a `>(...)` and remove an `=(...)` file after it, as
+	// run_simple_command does where it would have become the command.
+	if (!_process_subs.empty()) [[unlikely]] {
+		const spawned child = spawn(argv, {.group = getpgrp(), .in_shells_group = true}, &expanded,
+		                            &t, stage, cmd.standard_path);
+		if (child.pid <= 0)
+			return child.pid == 0 ? child.status : 1;
+		int wait_status = 0;
+		(void)reap(child.pid, 0, &wait_status);
+		return status_from_wait(wait_status);
+	}
 	become_command(argv, plan_exec(argv[0], &expanded, cmd.standard_path), &expanded, &t, stage,
 	               cmd.standard_path);
 }
@@ -8512,7 +8662,19 @@ int tree_walking_executor::read_capture_file(const tree& inner, node_index redir
 	const std::string_view operand =
 		inner.text_of_token(inner.token_at(inner[redirect].last_token));
 	expander ex = make_expander();
-	const std::string_view expanded = ex.expand_value(operand, value_context::redirection_operand);
+	// `$(< <(cmd))` (#400): the node's expansion, which starts the
+	// substitution; it reads from the fd until the scope's end.
+	const process_sub_scope process_subs{*this};
+	std::string_view expanded;
+	if ((inner.token_at(inner[redirect].last_token).flags & syntax::flag_process_sub) != 0 &&
+	    inner[redirect].children_count == 1) [[unlikely]] {
+		tl::arena_array<std::string_view> fields{_pool, 1};
+		(void)ex.expand_word(inner, inner.child_of(inner[redirect], 0), fields);
+		if (!fields.empty())
+			expanded = fields[0];
+	} else {
+		expanded = ex.expand_value(operand, value_context::redirection_operand);
+	}
 	if (expansion_failed(ex))
 		return kExpansionError;
 	tl::arena_blocks blocks{_pool};
@@ -8585,7 +8747,8 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, tl::arena_ar
 	if (const node_index redirect = lone_input_redirection(inner); redirect != syntax::no_node) {
 		const std::string_view operand =
 			inner.text_of_token(inner.token_at(inner[redirect].last_token));
-		if (!expands_without_effects(operand, _state.opts().error_on_unset) ||
+		if ((inner.token_at(inner[redirect].last_token).flags & syntax::flag_process_sub) != 0 ||
+		    !expands_without_effects(operand, _state.opts().error_on_unset) ||
 		    may_fail_to_match(operand))
 			return false;
 		const origin_guard origin{_state};
@@ -8620,7 +8783,9 @@ bool tree_walking_executor::capture_without_fork(const tree& inner, tl::arena_ar
 		switch (child.kind) {
 			case node_kind::word:
 			case node_kind::assignment:
-				if (!expands_without_effects(inner.text_of(child), nounset) ||
+				// A process substitution is a child of the subshell's (#400).
+				if ((inner.token_at(child.first_token).flags & syntax::flag_process_sub) != 0 ||
+				    !expands_without_effects(inner.text_of(child), nounset) ||
 				    may_fail_to_match(inner.text_of(child)))
 					return false;
 				break;
@@ -8857,6 +9022,9 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 		// Ctrl-Z in `x=$(sleep 3)` stops nothing in either, and the substitution
 		// finishes its three seconds.
 		_state.set_forms_process_groups(false);
+		// A `>(...)` this command has not handed over yet must not wait on a
+		// writer that lives as long as this child does (#400).
+		drop_unhanded_process_subs();
 		close(pipe_fds[0]);
 		dup2(pipe_fds[1], STDOUT_FILENO);
 		close(pipe_fds[1]);
@@ -8946,6 +9114,205 @@ substitution_result tree_walking_executor::capture(std::string_view code,
 	if (interrupted_at_the_keyboard())
 		return substitution_result::interrupted;
 	return substitution_result::ok;
+}
+
+// PROCESS SUBSTITUTION (#400), zsh's and bash's.
+//
+// `<(cmd)` runs cmd with its standard output on a pipe and expands to the
+// pipe's read end as `/dev/fd/N`; `>(cmd)` gives cmd the read end on its
+// standard input and the word the write end. zsh's `=(cmd)` runs cmd to the
+// end with its output in a temporary file and expands to the file's name.
+//
+// THE SHELL'S END IS ABOVE 9 AND CLOSE-ON-EXEC, as zsh keeps it: a descriptor
+// a script names (`3>file`) never collides with it, and nothing the shell forks
+// before the command starts - a second substitution, a `$( )` - keeps a pipe
+// whose other end is waiting to see it closed. The command it belongs to then
+// gets it (inherit_process_subs): an external command holds it across exec on
+// either lane, a builtin reads it in this process, and a function's or a `for`
+// body's commands inherit it too. After an external command starts the shell
+// closes its copy; after any other command, when the command is over
+// (process_sub_scope).
+//
+// WAITING is the two shells' difference, and each preset keeps its shell's.
+// zsh waits for a `>(...)` child once the command is over, so `echo x >
+// >(sleep 1; cat); echo after` prints x first, and never for a `<(...)` one.
+// bash waits for neither, and sets `$!` to the last one's pid, which `wait $!`
+// then reaps. An external command's REDIRECTION to a `>(...)` is not waited
+// for in zsh either - its child expands the operand and execs - and the shell
+// that starts it here for that command does not wait for it. A child nobody waits for is reaped once it has ended, at the end
+// of the next command that ran a substitution or started a job.
+//
+// The body is parsed HERE, before the fork, for capture's reason (#57): a body
+// that will not parse is the input's fault and fails the command.
+substitution_result tree_walking_executor::start_process_sub(std::string_view whole,
+                                                             tl::string& path) {
+	if (whole.size() < 3 || whole.back() != ')')
+		return substitution_result::malformed;
+	const char kind = whole[0];
+	const std::string_view code = whole.substr(2, whole.size() - 3);
+	{
+		tl::buffer_pool inner_pool{BUFFER_POOL_SIZE};
+		const shell_state::alias_hold hold{_state};
+		const tree inner = syntax::parse(inner_pool, code, &_state);
+		if (inner.has_errors()) {
+			const origin_guard origin{_state};
+			report_syntax_error(_state, inner);
+			return substitution_result::malformed;
+		}
+	}
+	if (interrupted_at_the_keyboard())
+		return substitution_result::interrupted;
+
+	// `=(...)`'s file, named after $TMPPREFIX as zsh's is, or `lesh` in
+	// $TMPDIR. Unlinked once the command is over, so it has to keep its name.
+	tl::string file;
+	int ends[2] = {-1, -1};
+	if (kind == '=') {
+		std::string_view prefix;
+		tl::string fallback;
+		if (!_state.lookup("TMPPREFIX", prefix) || prefix.empty()) {
+			std::string_view dir;
+			if (!_state.lookup("TMPDIR", dir) || dir.empty())
+				dir = "/tmp";
+			fallback.assign(dir);
+			if (fallback.back() != '/')
+				fallback.append("/");
+			fallback.append("lesh");
+			prefix = fallback.view();
+		}
+		file.assign(prefix);
+		file.append("XXXXXX");
+		ends[1] = ::mkstemp(file.data());
+		if (ends[1] == -1) {
+			report("process substitution: %s: %s", file.c_str(), std::strerror(errno));
+			return substitution_result::unavailable;
+		}
+	} else if (::pipe(ends) == -1) {
+		report("pipe: %s", std::strerror(errno));
+		return substitution_result::unavailable;
+	}
+	// The child's end: its stdout for `<(` and `=(`, its stdin for `>(`.
+	const int child_end = kind == '>' ? ends[0] : ends[1];
+	const int target = kind == '>' ? STDIN_FILENO : STDOUT_FILENO;
+	const int shell_end = kind == '=' ? -1 : kind == '>' ? ends[1] : ends[0];
+
+	std::fflush(nullptr);
+	const pid_t pid = fork();
+	if (pid == -1) {
+		report("fork: %s", std::strerror(errno));
+		::close(child_end);
+		if (shell_end >= 0)
+			::close(shell_end);
+		if (!file.empty())
+			(void)::unlink(file.c_str());
+		return substitution_result::unavailable;
+	}
+	if (pid == 0) {
+		// A subshell, in the shell's own group as a `$( )` is (#237), holding
+		// none of the fds its siblings in this command are about to hand over.
+		drop_unhanded_process_subs();
+		_state.set_forms_process_groups(false);
+		if (shell_end >= 0)
+			::close(shell_end);
+		::dup2(child_end, target);
+		::close(child_end);
+		_state.enter_subshell();
+		_exit_trap_ran = false;
+		int status = run_source(code, /*echo_as_read=*/false, {}, /*claim_last=*/true);
+		int from_trap = 0;
+		if (run_exit_trap(from_trap))
+			status = from_trap;
+		std::fflush(nullptr);
+		_exit(status);
+	}
+	::close(child_end);
+
+	if (kind == '=') {
+		// The file is whole once its writer has ended. Its status is not the
+		// command's: zsh's `echo =(exit 3); echo $?` prints 0.
+		int wait_status = 0;
+		(void)reap(pid, 0, &wait_status);
+		if (interrupted_at_the_keyboard()) {
+			(void)::unlink(file.c_str());
+			return substitution_result::interrupted;
+		}
+		path = file;
+		_process_subs.push_back(process_sub{.file = std::move(file)});
+		return substitution_result::ok;
+	}
+
+	const int fd = ::fcntl(shell_end, F_DUPFD_CLOEXEC, 10);
+	::close(shell_end);
+	if (fd == -1) {
+		report("process substitution: %s", std::strerror(errno));
+		_disowned.push_back(pid);
+		return substitution_result::unavailable;
+	}
+	const bool bash = _state.current_emulation().shell == emulation::bash;
+	if (bash) {
+		// The one `$!` names stays unreaped for `wait`; the one before it is
+		// reaped with the rest.
+		if (_process_sub_bang != 0)
+			_disowned.push_back(_process_sub_bang);
+		_process_sub_bang = pid;
+		std::ignore = _state.set("!", tl::decimal(pid));
+	}
+	_process_subs.push_back(process_sub{.fd = fd, .pid = pid, .waited = !bash && kind == '>'});
+	path.assign("/dev/fd/");
+	path.append(tl::decimal(fd).view());
+	return substitution_result::ok;
+}
+
+void tree_walking_executor::inherit_process_subs(size_t mark) noexcept {
+	for (size_t i = mark; i < _process_subs.size(); ++i) {
+		process_sub& sub = _process_subs[i];
+		if (sub.fd >= 0 && !sub.inherited)
+			(void)::fcntl(sub.fd, F_SETFD, 0);
+		sub.inherited = true;
+	}
+}
+
+void tree_walking_executor::close_process_sub_fds(size_t mark) noexcept {
+	for (size_t i = mark; i < _process_subs.size(); ++i) {
+		process_sub& sub = _process_subs[i];
+		if (sub.fd >= 0)
+			::close(sub.fd);
+		sub.fd = -1;
+	}
+}
+
+void tree_walking_executor::finish_process_subs(size_t mark) noexcept {
+	// A child that dropped what its parent's command had started has nothing
+	// of it to finish.
+	if (mark >= _process_subs.size())
+		return;
+	// Closed first: a `>(...)` reader ends when it sees its writers gone.
+	close_process_sub_fds(mark);
+	for (size_t i = mark; i < _process_subs.size(); ++i) {
+		process_sub& sub = _process_subs[i];
+		if (sub.waited) {
+			int wait_status = 0;
+			while (reap(sub.pid, 0, &wait_status) == -1 && errno == EINTR) {
+			}
+		} else if (sub.pid > 0 && sub.pid != _process_sub_bang) {
+			_disowned.push_back(sub.pid);
+		}
+		if (!sub.file.empty())
+			(void)::unlink(sub.file.c_str());
+	}
+	_process_subs.truncate(mark);
+	if (!_disowned.empty())
+		reap_disowned();
+}
+
+void tree_walking_executor::drop_unhanded_process_subs() noexcept {
+	// Those not yet handed over are the newest: the command now expanding
+	// started them, and every one before them belongs to a command running.
+	while (!_process_subs.empty() && !_process_subs.back().inherited) {
+		if (_process_subs.back().fd >= 0)
+			::close(_process_subs.back().fd);
+		_process_subs.pop_back();
+	}
 }
 
 bool tree_walking_executor::case_item_matches(const tree& t, const node& item, uint32_t count,

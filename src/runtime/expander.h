@@ -230,6 +230,14 @@ public:
 	// `whence -p` finds it - a builtin, alias or function does not count - or
 	// `name` itself when it holds a `/` and names an executable. False for none.
 	[[nodiscard]] virtual bool command_path(std::string_view, tl::string&) { return false; }
+	// A process substitution (#400): `<(...)`, `>(...)` or `=(...)`, `whole` as
+	// written with its opener and `)`. Started, and the pathname it expands to
+	// written into `out` - `/dev/fd/N`, or the temporary file `=(...)` filled.
+	// The port's owner keeps what it started until the command is over.
+	[[nodiscard]] virtual substitution_result process_substitution(std::string_view,
+	                                                               tl::string&) {
+		return substitution_result::unavailable;
+	}
 };
 
 // Assigning to a parameter from ${x=default}. Separate from arithmetic's port
@@ -476,6 +484,10 @@ public:
 	// apply - see value_context, which exists because they are not all the same.
 	[[nodiscard]] std::string_view expand_value(std::string_view text,
 	                                            value_context context) noexcept;
+	// An assignment's value that holds a process substitution (#400), zsh's
+	// `x=<(ls)`: value_context::assignment's rules, with `<(...)` started.
+	[[nodiscard]] std::string_view expand_assignment_with_process_subs(
+		std::string_view text) noexcept;
 
 	// The expression of a `(( ))` or `for (( ))` (#347), expanded and evaluated
 	// as `$(( ))`'s interior is. A refusal is reported here.
@@ -536,6 +548,10 @@ private:
 		// The text is a bash `=~` operand: a QUOTED byte is escaped for regcomp
 		// rather than only having its quotes removed (#320).
 		bool regex = false;
+		// The word holds a process substitution (#400), the lexer's flag_process_sub
+		// on its token: only then is `<(...)` a segment rather than bytes, so the
+		// inner text of `$(( a<(b) ))` and every other word read as they did.
+		bool process_subs = false;
 		// How the text is LEXED, which is a third thing again: a single quote is an
 		// ordinary byte inside double quotes and in a here-document body, and a
 		// tilde is eligible only where a word begins.

@@ -1156,3 +1156,48 @@ echo "$(<f)$(<nn)"
 	          "script.sh:1:1: adir: Is a directory\n[] 1\n"
 	          "[a\nb] 0\n[no newline] []\n[a] [no newline]\na\nbno newline\n");
 }
+
+// #400: a process substitution among a command's WORDS is started by the
+// shell before either lane, so the command keeps the spawn lane and holds the
+// fd across `posix_spawn` as it would across exec; one as a redirection's
+// OPERAND is expanded in the forked child, as `$( )` there is.
+TEST_F(ExecutorSpawnLane, AProcessSubstitutionAmongTheWordsKeepsTheLane) {
+	const auto run_parsed = [this](std::string_view src) {
+		const std::string source{src};
+		tree_walking_executor ex{pool, state};
+		const auto parsed = parse(pool, source, &state);
+		last_status = ex.run(parsed);
+		return ex.spawned_without_fork();
+	};
+	const int before = lowest_free_fd();
+	EXPECT_EQ(run_parsed("/bin/cat <(echo a) >/dev/null"), 1u);
+	EXPECT_EQ(last_status, 0);
+	EXPECT_EQ(run_parsed("/bin/cat < <(echo a) >/dev/null"), 0u);
+	EXPECT_EQ(last_status, 0);
+	EXPECT_EQ(run_parsed("x=$(/bin/cat <(echo a)); y=$(< <(echo b))"), 0u);
+	EXPECT_EQ(value_of("x"), "a");
+	EXPECT_EQ(value_of("y"), "b");
+	EXPECT_EQ(lowest_free_fd(), before);
+}
+
+TEST_F(ExecutorSpawnEquivalence, ProcessSubstitution) {
+	EXPECT_EQ(run(R"X(/bin/cat <(echo a) <(/bin/echo b)
+/usr/bin/wc -c < <(echo hi) | tr -d ' '
+x=$(/bin/cat <(echo in)); echo $x
+/bin/cat =(echo file)
+f() { /bin/cat $1; }; f <(echo fn)
+)X")
+	              .out,
+	          "a\nb\n3\nin\nfile\nfn\n");
+	// bash's `$!` and `wait`.
+	EXPECT_EQ(run("/usr/bin/true <(exit 4); wait $!; echo $?\n", "", "--emulate bash").out,
+	          "4\n");
+}
+
+// A substitution's child holds none of the fds its siblings in the same
+// command are about to hand over: the second `<(...)`'s body, a builtin that
+// never execs, sees only its own pipe and the standard three.
+TEST_F(ExecutorSpawnEquivalence, ASubstitutionsChildHoldsNoSiblingsFd) {
+	EXPECT_EQ(run("/bin/cat <(true) <(echo /dev/fd/<10->(N)) <(true); echo end\n").out,
+	          "\nend\n");
+}
