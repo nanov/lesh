@@ -619,7 +619,16 @@ size_t input_decoder::consume_csi(std::string_view rest, event_sink out) {
 	const size_t consumed = at + 1;
 	const csi_parameters parameters = parse_parameters(rest.substr(2, parameters_end - 2));
 	if (parameters.private_use) {
-		note_report(rest, final_byte);
+		note_report(rest, final_byte, parameters.first);
+		return consumed;
+	}
+
+	// A PLAIN POSITION REPORT (#381): only while one is awaited, and never at
+	// row 1, where it reads exactly as a modified F3 and the key wins.
+	if (final_byte == 'R' && _awaiting_position && parameters.has_first && parameters.first > 1) {
+		_awaiting_position = false;
+		_position_row = parameters.first;
+		_reports |= terminal_report::cursor_position;
 		return consumed;
 	}
 
@@ -661,7 +670,8 @@ size_t input_decoder::consume_csi(std::string_view rest, event_sink out) {
 	return consumed;
 }
 
-void input_decoder::note_report(std::string_view rest, unsigned char final_byte) noexcept {
+void input_decoder::note_report(std::string_view rest, unsigned char final_byte,
+                                unsigned row) noexcept {
 	// `?` straight after the `[`: the DEC private form both answers use. DA2's
 	// `CSI > ... c` is a different question, and nobody asked it.
 	if (byte_at(rest, 2) != '?')
@@ -670,6 +680,14 @@ void input_decoder::note_report(std::string_view rest, unsigned char final_byte)
 		_reports |= terminal_report::keyboard_flags;
 	else if (final_byte == 'c')
 		_reports |= terminal_report::primary_attributes;
+	else if (final_byte == 'R' && row > 0) {
+		// DECXCPR, `CSI ? row ; column R`: unambiguous, so taken whenever it
+		// comes - a late answer to a query the loop has stopped waiting for
+		// still names the row the frame was on.
+		_awaiting_position = false;
+		_position_row = row;
+		_reports |= terminal_report::cursor_position;
+	}
 }
 
 size_t input_decoder::consume_ss3(std::string_view rest, event_sink out) {

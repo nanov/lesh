@@ -148,6 +148,18 @@ inline constexpr theme_entry default_theme[] = {
 inline constexpr theme_entry default_panel_theme[] = {
 	{"panel", style{color::of_default(), color::of_index(8)}},
 	{"panel.selection", style{color::of_default(), color::of_default(), attribute::reverse}},
+	// THE QUIET TEXT ON THE PANEL: the default foreground, dimmed. Not an
+	// alias of `comment`, which is palette 8 - the panel's own background -
+	// and so drew it invisible (#381, the gap steps 1-2 shipped with). Dim is
+	// an attribute, so it reads wherever the background does and survives
+	// `NO_COLOR`, as the selection and the match do.
+	{"panel.border", style{color::of_default(), color::of_default(), attribute::dim}},
+	{"panel.detail", style{color::of_default(), color::of_default(), attribute::dim}},
+	{"panel.hint", style{color::of_default(), color::of_default(), attribute::dim}},
+	{"panel.number", style{color::of_default(), color::of_default(), attribute::dim}},
+	{"panel.header", style{color::of_default(), color::of_default(), attribute::dim}},
+	{"panel.footer", style{color::of_default(), color::of_default(), attribute::dim}},
+	{"panel.scrollbar", style{color::of_default(), color::of_default(), attribute::dim}},
 	{"panel.match",
 	 style{color::of_default(), color::of_default(), attribute::bold | attribute::underline}},
 	{"path.directory", style{color::of_index(4), color::of_default(), attribute::bold}},
@@ -158,7 +170,7 @@ inline constexpr theme_entry default_panel_theme[] = {
 
 // A PANEL ROLE THAT MEANS SOMETHING LESH ALREADY THEMES IS AN ALIAS of that
 // role, not a pen of its own (ADR-0023 B11), so a user theme that recolours
-// `comment` recolours every panel border with it. `style_table::sync` resolves
+// `keyword` recolours the option kind and the mode label with it. `style_table::sync` resolves
 // the alias by name; an explicit pen for the role (`LESH_COLOR_PANEL_BORDER`,
 // `lesh.theme.set`) wins over it, and unbinding that pen goes back to the alias.
 struct theme_alias {
@@ -175,13 +187,6 @@ inline constexpr theme_alias default_theme_aliases[] = {
 	{"panel.kind.directory", "path.directory"},
 	{"panel.kind.executable", "path.executable"},
 	{"panel.kind.symlink", "path.link"},
-	{"panel.border", "comment"},
-	{"panel.detail", "comment"},
-	{"panel.hint", "comment"},
-	{"panel.number", "comment"},
-	{"panel.header", "comment"},
-	{"panel.footer", "comment"},
-	{"panel.scrollbar", "comment"},
 	{"panel.scale.1", "command.builtin"},
 	{"panel.scale.3", "string.single"},
 	{"panel.scale.5", "command.unknown"},

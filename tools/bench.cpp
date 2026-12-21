@@ -552,6 +552,56 @@ void bench_editor() {
 	}
 }
 
+// A KEY IN AN OPEN MENU (#381): Down then Up, alternating, each one `step` and
+// one `render` through the loop, over twelve candidates on an 80x40 screen.
+// Once with the menu below the line, once with the completion popup, so the
+// two compare like with like.
+void bench_menu(std::string_view only) {
+	std::printf("\nmenu key (step + render, ns per key, median of 5)\n");
+	const auto menu_row = [](const char* name, leshper::complete_menu menu) {
+		driven_loop driver;
+		ui::event_loop loop{driver.fds(), driver.options};
+		loop.enter_read();
+		leshper::state& s = loop.editor();
+		s.columns = 80;
+		s.rows = 40;
+		leshper::apply_edit(s, leshper::position{}, leshper::position{}, "git ch");
+		for (const char* one : {"checkout", "cherry", "cherry-pick", "check-attr", "check-ignore",
+		                        "check-mailmap", "check-ref-format", "checkout-index", "chmod",
+		                        "chown", "chroot", "chsh"}) {
+			leshper::pager_candidate made;
+			made.text.assign(one);
+			made.kind = leshper::pager_kind::word;
+			made.origin = static_cast<std::uint8_t>(leshper::pager_origin::command);
+			made.first_span = static_cast<std::uint32_t>(s.pager.spans.size());
+			made.span_count = 1;
+			s.pager.spans.push_back(leshper::panel_span{0, 2});
+			s.pager.candidates.push_back(made);
+		}
+		s.pager.open = true;
+		s.pager.menu = menu;
+		s.pager.replace_from = leshper::position::from_byte_offset(4);
+		s.pager.replace_to = s.buffer.end_position();
+		s.keymaps.push(leshper::keymap_registry::pager);
+		bool down = true;
+		const auto one = [&] {
+			(void)leshper::step(s, leshper::event{leshper::key_event::of(
+				down ? leshper::named_key::down : leshper::named_key::up)});
+			down = !down;
+			loop.render();
+		};
+		for (int i = 0; i < 100; ++i)
+			one();
+		std::printf("  %-40s %12.1f ns\n", name, median_ns(20000, one));
+	};
+	// `lesh_bench menu below` or `menu popup` runs one row, for a process-wide
+	// instruction count of one menu.
+	if (only != "popup")
+		menu_row("menu below (Down/Up + render)", leshper::complete_menu::select);
+	if (only != "below")
+		menu_row("popup (Down/Up + render)", leshper::complete_menu::popup);
+}
+
 // ONE TAB'S COMPLETER (#371). `shell_completer::complete` over a warm
 // `directory_cache`, which is what a session's Tab calls before the pager sees
 // anything: the token is classified, the listing is searched and the
@@ -956,6 +1006,11 @@ int main(int argc, char** argv) {
 	// `lesh_bench typeahead [bytes]` runs the terminal read path alone (#264).
 	if (argc > 1 && std::string_view{argv[1]} == "typeahead") {
 		bench_typeahead(argc > 2 && std::string_view{argv[2]} == "bytes");
+		return 0;
+	}
+	// `lesh_bench menu` runs the menu-key rows alone (#381).
+	if (argc > 1 && std::string_view{argv[1]} == "menu") {
+		bench_menu(argc > 2 ? std::string_view{argv[2]} : std::string_view{});
 		return 0;
 	}
 	// `lesh_bench completion` runs the completion rows alone (#371).

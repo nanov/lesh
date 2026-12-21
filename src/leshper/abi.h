@@ -787,6 +787,18 @@ int32_t lesh_completion_range(lesh_editor* editor, size_t* from_out, size_t* to_
 int32_t lesh_completion_candidate(lesh_editor* editor, size_t index, char* out,
                                   size_t capacity, size_t* length_out, uint32_t* kind_out);
 
+/* The MATCH SPANS of the `index`-th candidate (#381, ADR-0023 B14): half-open
+ * byte ranges of its text that the typed word matched - one span for a prefix
+ * or a substring, one per matched byte for the fuzzy stage. Copied as
+ * `start, end` pairs into `pairs_out`, at most `capacity` pairs;
+ * `*count_out` is how many there are whether or not they fit.
+ *
+ * The completer records spans only for the completion popup
+ * (`lesh.complete{ menu = "popup" }`). LESH_ERR_NOTFOUND when this answer has
+ * none at all, so a caller can stop asking after the first candidate. */
+int32_t lesh_completion_spans(lesh_editor* editor, size_t index, uint32_t* pairs_out,
+                              size_t capacity, size_t* count_out);
+
 /* ------------------------------------------------------------------------- */
 /* History navigation, from the ACTION side (#253)                            */
 /*                                                                            */
@@ -1299,6 +1311,19 @@ int32_t lesh_last_change_replayable(lesh_editor* editor, int32_t* out);
 #define LESH_PAGER_GROUP_DIRECTORIES 6u
 #define LESH_PAGER_GROUP_FILES 7u
 
+/* WHERE A NAME CAME FROM (#381), in bits 16-23 of the same `kind` word. The
+ * completer sets it whatever the settings; the completion popup reads it for
+ * its kind letter (`c` for a command, `v` for a variable) and its detail
+ * (`builtin`, `function`, `alias`). Zero is unknown, so every kind written
+ * before #381 means what it meant. */
+#define LESH_PAGER_ORIGIN_SHIFT 16u
+#define LESH_PAGER_ORIGIN_NONE 0u
+#define LESH_PAGER_ORIGIN_COMMAND 1u   /* an external command on `$PATH` */
+#define LESH_PAGER_ORIGIN_BUILTIN 2u
+#define LESH_PAGER_ORIGIN_FUNCTION 3u
+#define LESH_PAGER_ORIGIN_ALIAS 4u
+#define LESH_PAGER_ORIGIN_VARIABLE 5u
+
 /* What `lesh_pager_commit` did. */
 #define LESH_PAGER_NOTHING 0u   /* no candidates; nothing changed */
 #define LESH_PAGER_INSERTED 1u  /* F-30: the span grew, the pager stayed closed */
@@ -1375,6 +1400,28 @@ int32_t lesh_pager_move(lesh_editor* editor, int64_t by, uint32_t axis);
  * write `alpha.txt ` into the buffer - text nobody typed. This verb is the
  * refresh half of "typing narrows the menu because the token grew". */
 int32_t lesh_pager_show(lesh_editor* editor);
+
+/* A MATCH SPAN on the candidate added last (#381): bytes `[start, end)` of its
+ * text, drawn in the popup's `panel.match` pen. Spans are added in order and
+ * touching ones merge. LESH_ERR_NOTFOUND before any candidate is added,
+ * LESH_ERR_INVAL for an empty or reversed range. */
+int32_t lesh_pager_span(lesh_editor* editor, size_t start, size_t end);
+
+/* Whether the user MOVED the selection since the pager opened or was last
+ * re-listed (#381, ADR-0023 B6): the completion popup's Enter accepts only
+ * then, and runs the line otherwise. `*moved_out` is 1 or 0.
+ * LESH_ERR_NOTFOUND when the pager is not showing. */
+int32_t lesh_pager_moved(lesh_editor* editor, int32_t* moved_out);
+
+/* Which menu the showing pager is (#381): one of the LESH_PAGER_MENU_*
+ * constants, numbered as `lesh.complete{ menu }`'s values. A pager a client
+ * other than completion filled is always SELECT. LESH_ERR_NOTFOUND when the
+ * pager is not showing. */
+#define LESH_PAGER_MENU_SELECT 0u
+#define LESH_PAGER_MENU_CYCLE 1u
+#define LESH_PAGER_MENU_LIST 2u
+#define LESH_PAGER_MENU_POPUP 3u
+int32_t lesh_pager_menu(lesh_editor* editor, uint32_t* menu_out);
 
 /* RETIRED (#230, with F-29): the filter these two verbs fed no longer exists -
  * a printable typed over an open pager edits the BUFFER through the ordinary

@@ -194,7 +194,7 @@ Resolved:
 - **Q-2** Selection semantics → [#96](https://github.com/nanov/lesh/issues/96): anchor + active flag, the cursor is the head; shape is the mode's projection — architecture spec §6.3
 - **Q-1** Vi depth at v1 → [#99](https://github.com/nanov/lesh/issues/99): zle's repertoire + counts + text objects, one keyed kill store, minimal `.` — architecture spec §6.5
 
-- **Q-4** Terminal floor → [#97](https://github.com/nanov/lesh/issues/97): ANSI + 256 colors + bracketed paste required, truecolor opportunistic, never terminfo, no startup queries that are waited for (#278 sends one and does not wait) — architecture spec §7
+- **Q-4** Terminal floor → [#97](https://github.com/nanov/lesh/issues/97): ANSI + 256 colors + bracketed paste required, truecolor opportunistic, never terminfo, no startup queries that are waited for (#278 sends one and does not wait; with `menu = "popup"`, #381 sends DECXCPR once per prompt and does not wait, ADR-0023 B15) — architecture spec §7
 - The NG-4 language-neutral action/reactor ABI → [#93](https://github.com/nanov/lesh/issues/93): one C-shaped registry, results only through a generation-bound request token — ADR-0008, architecture spec §6.1
 - The A-5/A-13 provider interfaces and their failure contracts → [#94](https://github.com/nanov/lesh/issues/94): four providers, syntax layer sealed, user overrides run as killable spawned children — architecture spec §6.2
 

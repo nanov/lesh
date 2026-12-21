@@ -613,7 +613,7 @@ TEST_F(LuaComplete, ABadValueRaisesNamingTheKeyAndTheValuesItTakes) {
 	          std::string::npos)
 		<< lua.last_error();
 	EXPECT_FALSE(run("lesh.complete.menu = 3"));
-	EXPECT_NE(lua.last_error().find("lesh.complete: menu: expected 'select', 'cycle' or 'list', "
+	EXPECT_NE(lua.last_error().find("lesh.complete: menu: expected 'select', 'cycle', 'list', 'below' or 'popup', "
 	                                "not number"),
 	          std::string::npos)
 		<< lua.last_error();

@@ -1243,6 +1243,53 @@ TEST(LeshperDecodeKitty, TheQueryAnswersAreNotedAndNeverTyped) {
 	EXPECT_EQ(split.decoder.take_reports(), terminal_report::keyboard_flags);
 }
 
+// #381, ADR-0023 B15: the answer to DECXCPR (`CSI ? 6 n`), the frame's row.
+TEST(LeshperDecodePosition, TheDecPrivateAnswerIsNotedWheneverItComes) {
+	driver d;
+	d.feed("a" "\x1B[?24;1R" "b");
+	EXPECT_EQ(d.seen(), (lines{"U+0061", "U+0062"})) << "the typeahead around it is typed";
+	EXPECT_EQ(d.decoder.take_reports(), terminal_report::cursor_position);
+	EXPECT_EQ(d.decoder.take_position(), 24u);
+	EXPECT_EQ(d.decoder.take_position(), 0u) << "taken once";
+	// With a page number, xterm's full form.
+	d.feed("\x1B[?7;12;1R");
+	EXPECT_EQ(d.decoder.take_position(), 7u);
+}
+
+TEST(LeshperDecodePosition, ASplitAnswerIsOneAnswer) {
+	static constexpr std::string_view answer = "\x1B[?24;80R";
+	for (size_t at = 1; at < answer.size(); ++at) {
+		driver d;
+		d.decoder.expect_position();
+		d.feed(answer.substr(0, at));
+		d.feed(answer.substr(at));
+		EXPECT_TRUE(d.events.empty()) << "split after " << at;
+		EXPECT_EQ(d.decoder.take_position(), 24u) << "split after " << at;
+		EXPECT_FALSE(d.decoder.awaiting_position());
+	}
+}
+
+TEST(LeshperDecodePosition, APlainAnswerIsReadOnlyWhileAwaitedAndNeverAtRowOne) {
+	// Awaited, row above 1: the answer, and the wait is over.
+	driver d;
+	d.decoder.expect_position();
+	d.feed("\x1B[12;5R");
+	EXPECT_TRUE(d.events.empty());
+	EXPECT_EQ(d.decoder.take_position(), 12u);
+	EXPECT_FALSE(d.decoder.awaiting_position());
+	// Not awaited: the same bytes are dropped, as any report the floor does
+	// not read, and they name no row.
+	d.feed("\x1B[12;5R");
+	EXPECT_EQ(d.decoder.take_position(), 0u);
+	// Row 1 is Shift-F3's spelling too: the key wins, even while awaited.
+	driver f3;
+	f3.decoder.expect_position();
+	f3.feed("\x1B[1;2R");
+	EXPECT_EQ(f3.events.size(), 1u);
+	EXPECT_EQ(f3.decoder.take_position(), 0u);
+	EXPECT_TRUE(f3.decoder.awaiting_position());
+}
+
 // ---------------------------------------------------------------------------
 // Back to legacy bytes (#264): the keys an accept left, for the command.
 // ---------------------------------------------------------------------------

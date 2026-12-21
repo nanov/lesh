@@ -110,10 +110,19 @@ struct completion_result {
 	// Sorted by text, de-duplicated by text.
 	tl::vector<candidate> candidates;
 
+	// THE MATCH SPANS (#381, ADR-0023 B14), each candidate's `first_span` /
+	// `span_count` a run of this vector. Recorded only for the completion
+	// popup, which draws the matched letters; every other menu leaves it empty
+	// and `has_spans` false, and pays nothing.
+	tl::vector<leshper::panel_span> spans;
+	bool has_spans = false;
+
 	void clear() noexcept {
 		replace_from = 0;
 		replace_to = 0;
 		candidates.clear();
+		spans.clear();
+		has_spans = false;
 	}
 };
 
@@ -145,6 +154,14 @@ struct name_matcher {
 	match_stage stage = match_stage::prefix;
 
 	[[nodiscard]] bool operator()(std::string_view name) const noexcept;
+
+	// THE SECOND ENTRY POINT (#381, ADR-0023 B14): the same test, and where it
+	// matched, appended to `out` as half-open byte spans of `name` - `[0, n)`
+	// for a prefix, `[at, at + n)` for a substring, and for the subsequence
+	// stage one span per matched byte, found by the same greedy leftmost walk,
+	// with touching spans merged. False, and nothing appended, when `name`
+	// does not match. The order the candidates are offered in is not touched.
+	bool positions(std::string_view name, tl::vector<leshper::panel_span>& out) const;
 };
 
 // Whether `typed` matches without case under `mode`: always, never, or (smart)

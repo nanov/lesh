@@ -141,6 +141,11 @@ bool editor_host::carry_out(const leshper::want_completion& what,
 	answer.count = _answer.candidates.size();
 	answer.replace_from = _answer.replace_from;
 	answer.replace_to = _answer.replace_to;
+	// A popup's answer carries its spans; an empty vector's `data()` may be
+	// null, so the flag says whether there are any to ask for.
+	static constexpr leshper::panel_span none{};
+	answer.spans = !_answer.has_spans ? nullptr
+	                                  : _answer.spans.empty() ? &none : _answer.spans.data();
 	return true;
 }
 

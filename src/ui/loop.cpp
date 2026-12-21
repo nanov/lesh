@@ -813,6 +813,12 @@ void event_loop::enter_read() {
 	// builtin and the hub have ONE writer between them; the loop only READS it.
 	if (_signals != nullptr)
 		_resizes_seen = _signals->resize_count();
+	// The first prompt's frame row (#381, B15); `start_line_mode` asks for
+	// every prompt after it.
+	_frame_top = leshper::no_frame_top;
+	_position_asked = false;
+	_ask_position = _options.manage_terminal && _registry != nullptr
+	                && _registry->completion.menu == leshper::complete_menu::popup;
 	refresh_size_from_terminal();
 	_needs_render = true;
 }
@@ -1352,12 +1358,25 @@ bool event_loop::read_tty_by_byte(leshper::input_instant now) {
 	}
 }
 
+void event_loop::note_position(unsigned row) noexcept {
+	// A late answer to a question this prompt did not ask, or one asked before
+	// the screen changed under it (a resize, a fresh paint), names nothing.
+	if (!_position_asked || row == 0)
+		return;
+	_position_asked = false;
+	const int top = static_cast<int>(row) - 1 - _position_cursor_row;
+	_frame_top = static_cast<std::uint16_t>(
+		std::max(0, std::min<int>(top, _state.rows - _rows_since_ask)));
+}
+
 void event_loop::note_terminal_reports(unsigned reports) noexcept {
 	const bool was_unknown = _terminal.keyboard() == terminal::keyboard_protocol::unknown;
 	if ((reports & leshper::terminal_report::keyboard_flags) != 0)
 		_terminal.keyboard_flags_reported();
 	if ((reports & leshper::terminal_report::primary_attributes) != 0)
 		_terminal.primary_attributes_reported();
+	if ((reports & leshper::terminal_report::cursor_position) != 0)
+		note_position(_decoder.take_position());
 	// THE ANSWER IS IN (#281): a Ctrl+Shift+letter binding init.lua made before
 	// it held its warning, and it is printed now if the answer is legacy - with
 	// the prompt up, so the frame is drawn again below it.
@@ -1462,6 +1481,8 @@ void event_loop::drain_signal_topic(turn_result& result) {
 				_resizes_seen = resizes;
 				const terminal_size size = _terminal.size();
 				_events.push_back(leshper::resize_event{size.columns, size.rows});
+				_frame_top = leshper::no_frame_top;
+				_position_asked = false;
 			}
 			if (std::find(_signal_numbers.begin(), _signal_numbers.end(), SIGINT)
 			    != _signal_numbers.end())
@@ -1485,6 +1506,9 @@ void event_loop::drain_signal_topic(turn_result& result) {
 		_resizes_seen = resizes;
 		const terminal_size size = _terminal.size();
 		_events.push_back(leshper::resize_event{size.columns, size.rows});
+		// A reflow moves the frame's rows: its screen row is not known now.
+		_frame_top = leshper::no_frame_top;
+		_position_asked = false;
 	}
 
 	for (int signo : _signal_numbers) {
@@ -1725,6 +1749,7 @@ void event_loop::carry_out(const leshper::effects& produced) {
 				// `finish_cancelled_line` is how they are asked for - the loop still
 				// does not own exit statuses, it owns the handoff.
 				retire_overlay();
+				retire_reserve();
 				if (_options.manage_terminal || _fds.output >= 0)
 					write_all(_fds.output, "^C\r\n");
 				apply_edit(_state, leshper::position{}, _state.buffer.end_position(), "");
@@ -2166,13 +2191,20 @@ void event_loop::render() {
 	// THE PANELS (ADR-0023, #381): the state's open ones with the registry's
 	// definitions, and their pens resolved through the same theme. Gated on one
 	// being open, so a plain repaint pays one emptiness test.
-	if (!_state.panels.open.empty() && _registry != nullptr) {
-		leshper::attach_panels(in, _state, _registry->panels);
+	// The completion popup (#381) is drawn by the panel core too, with the same
+	// pens, and without a definition in the registry.
+	const bool popup = in.pager != nullptr && in.pager->showing()
+	                   && in.pager->menu == leshper::complete_menu::popup;
+	if ((!_state.panels.open.empty() || popup) && _registry != nullptr) {
+		if (!_state.panels.open.empty())
+			leshper::attach_panels(in, _state, _registry->panels);
 		if (_registry->panels.roles_interned) {
 			leshper::resolve_panel_pens(_theme, _registry->panels.role_ids, _panel_pens);
 			in.panel_pen = &_panel_pens;
 		}
 	}
+	in.reserve_rows = _line_reserve;
+	in.frame_top = _frame_top;
 
 	// THE FILE PALETTE, RESOLVED PER PAINT AND HANDED DOWN (#229). This is the
 	// one place the two sides can meet: the pager colours by `(kind, name)`
@@ -2225,6 +2257,11 @@ void event_loop::render() {
 	// previous one. A repaint the size of the last two allocates nothing.
 	lay_out(_pool, in, _next);
 	const leshper::layout& desired = _next;
+	const std::uint16_t reserve_grew =
+		desired.reserve_rows > _line_reserve
+			? static_cast<std::uint16_t>(desired.reserve_rows - _line_reserve)
+			: 0;
+	_line_reserve = desired.reserve_rows;
 
 	_out.clear();
 	if (_have_previous && can_diff(_previous, desired)) {
@@ -2243,7 +2280,31 @@ void event_loop::render() {
 		// what lets it create them with `\n` - a deliberate scroll when the frame
 		// sits on the screen's last row - instead of an ESC[B that clamps there
 		// and paints the menu over the input line.
-		const replaced_frame frame = frame_top_above_cursor();
+		replaced_frame frame = frame_top_above_cursor();
+		// A RESERVE MADE THIS PAINT (#381, B15): the screen scrolls by its rows
+		// BEFORE the frame is painted, so the prompt keeps its screen row and the
+		// rows the popup takes above it are the scrolled-up output's, which goes
+		// into the scrollback rather than under the popup. Down to the screen's
+		// last row, a newline per row, and back up: the cursor ends on the row it
+		// started on, now that many rows further from the frame's top.
+		if (reserve_grew > 0 && _frame_top != leshper::no_frame_top) {
+			const int cursor = _frame_top + _previous.screen.cursor().row;
+			const int below = std::max(0, static_cast<int>(_state.rows) - 1 - cursor);
+			char move[16];
+			if (below > 0) {
+				const int n = std::snprintf(move, sizeof move, "\x1b[%dB", below);
+				_out.append(std::string_view{move, static_cast<std::size_t>(n)});
+			}
+			for (std::uint16_t i = 0; i < reserve_grew; ++i)
+				_out.push_back('\n');
+			if (below > 0) {
+				const int n = std::snprintf(move, sizeof move, "\x1b[%dA", below);
+				_out.append(std::string_view{move, static_cast<std::size_t>(n)});
+			}
+			frame.top.row = static_cast<std::uint16_t>(frame.top.row + reserve_grew);
+			frame.rows = static_cast<std::uint16_t>(frame.rows + reserve_grew);
+			_frame_top = static_cast<std::uint16_t>(std::max(0, _frame_top - reserve_grew));
+		}
 		LESH_LOG(log::level::debug, log::category::render,
 		         "repaint: the frame's top is %u row(s) up, %u row(s) shown (%s)",
 		         static_cast<unsigned>(frame.top.row), static_cast<unsigned>(frame.rows),
@@ -2252,6 +2313,9 @@ void event_loop::render() {
 	} else {
 		// The first paint of a read: the cursor IS at the surface's origin,
 		// because the shell has just written the newline that put it there.
+		// Wherever that is on screen, nothing known about the last frame holds.
+		_frame_top = leshper::no_frame_top;
+		_position_asked = false;
 		_blitter.paint_into(desired.screen, _out);
 	}
 
@@ -2262,6 +2326,28 @@ void event_loop::render() {
 			LESH_LOG(log::level::error, log::category::render, "terminal write failed: %s",
 			         std::strerror(errno));
 			_exiting = true;
+		}
+	}
+
+	// THE FRAME'S SCREEN ROW, KEPT (#381): a frame that grew past the screen's
+	// bottom scrolled it, which moved its top up. An answer still awaited
+	// learns the same from the tallest frame painted since it was asked.
+	if (_frame_top != leshper::no_frame_top)
+		_frame_top = static_cast<std::uint16_t>(
+			std::max(0, std::min<int>(_frame_top, _state.rows - desired.screen.rows())));
+	if (_position_asked)
+		_rows_since_ask = std::max(_rows_since_ask, desired.screen.rows());
+	// AND ASKED, once per prompt, after its first paint so the answer names the
+	// row the cursor is on in a frame that is on screen. Never waited for: the
+	// answer arrives as input, and a terminal that never answers leaves the
+	// row unknown, which is the popup opening below.
+	if (_ask_position && _fds.output >= 0) {
+		_ask_position = false;
+		if (write_all(_fds.output, "\x1b[?6n")) {
+			_decoder.expect_position();
+			_position_asked = true;
+			_position_cursor_row = desired.screen.cursor().row;
+			_rows_since_ask = desired.screen.rows();
 		}
 	}
 
@@ -2418,6 +2504,9 @@ event_loop::replaced_frame event_loop::frame_top_above_cursor() {
 	was.width = _previous_input.width;
 	was.prompt_pen = _previous_input.prompt_pen;
 	was.text_pen = _previous_input.text_pen;
+	// The reserve is rows above the edit line, so the cursor sits that much
+	// lower in the frame (#381).
+	was.reserve_rows = _previous.reserve_rows;
 	was.columns = _state.columns;
 	was.rows = _state.rows;
 	// THE ROW COUNT DELIBERATELY UNDER-COUNTS THE PAGER (#231): `was` carries no
@@ -2543,7 +2632,17 @@ void event_loop::retire_right_prompt() {
 	_right_prompt_retired = false;
 }
 
+void event_loop::retire_reserve() {
+	if (_line_reserve == 0)
+		return;
+	_line_reserve = 0;
+	if (!_have_previous || _fds.output < 0)
+		return;
+	render();
+}
+
 std::optional<std::int32_t> event_loop::accept_current_line() {
+	_position_asked = false;
 	_accepted.assign(_state.buffer.text());
 
 	// A LINE ACCEPTED WITH NO FRAME ON SCREEN gets one first (#186 step 2). A
@@ -2555,6 +2654,7 @@ std::optional<std::int32_t> event_loop::accept_current_line() {
 		render();
 	retire_overlay();
 	retire_right_prompt();
+	retire_reserve();
 
 	// The cursor is left wherever the layout put it; the command's output has to
 	// start on a fresh row below the edit line (F-39 scrolls output above the
@@ -2766,6 +2866,13 @@ void event_loop::push_keys_to_command() {
 }
 
 void event_loop::start_line_mode() {
+	// THE FRAME'S ROW (#381, B15) is asked at each prompt's first paint, and
+	// only when the completion popup is the menu: with any other menu nothing
+	// reads it, and nothing is sent. Every new line comes through here.
+	_frame_top = leshper::no_frame_top;
+	_position_asked = false;
+	_ask_position = _options.manage_terminal && _registry != nullptr
+	                && _registry->completion.menu == leshper::complete_menu::popup;
 	if (!_options.line_mode.empty() && _state.keymaps.mode() != _options.line_mode)
 		_state.keymaps.set_mode(_options.line_mode);
 }

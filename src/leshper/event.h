@@ -271,6 +271,10 @@ struct completion_candidates {
 	// in the buffer. `lesh_completion_range` hands these two out unchanged.
 	std::size_t replace_from = 0;
 	std::size_t replace_to = 0;
+	// The candidates' match spans (#381), each candidate's `first_span` /
+	// `span_count` a run of it. Null when the completer recorded none - every
+	// menu but the popup - which `lesh_completion_spans` answers NOTFOUND.
+	const panel_span* spans = nullptr;
 };
 
 // The HOST's answer to `want_history` (#253).

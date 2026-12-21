@@ -353,12 +353,41 @@ void pager_move(pager_state& pager, std::int64_t by) {
 	pager.selected = static_cast<std::size_t>(at);
 }
 
+std::uint16_t popup_row_budget(std::uint16_t rows) noexcept {
+	if (rows <= 1)
+		return 0;
+	return std::min<std::uint16_t>(popup_rows_default, static_cast<std::uint16_t>(rows - 1));
+}
+
+pager_grid measure_popup(const pager_state& pager, std::uint16_t rows) noexcept {
+	pager_grid grid;
+	grid.count = pager.candidates.size();
+	const std::uint16_t budget = popup_row_budget(rows);
+	if (grid.count == 0 || budget == 0)
+		return grid;
+	grid.columns = 1;
+	grid.rows = clamp_u16(grid.count);
+	grid.visible_rows = std::min(grid.rows, budget);
+	const std::uint16_t furthest = static_cast<std::uint16_t>(grid.rows - grid.visible_rows);
+	std::uint16_t first = std::min(pager.scroll_row, furthest);
+	const std::uint16_t selected = clamp_u16(pager.unselected ? 0 : pager.selected);
+	if (selected < first)
+		first = selected;
+	else if (selected >= static_cast<std::uint16_t>(first + grid.visible_rows))
+		first = static_cast<std::uint16_t>(selected - grid.visible_rows + 1);
+	grid.first_row = first;
+	return grid;
+}
+
 void pager_reveal(pager_state& pager, const pager_grid& grid) {
 	if (grid.columns == 0 || grid.visible_rows == 0 || grid.count == 0) {
 		pager.scroll_row = 0;
 		return;
 	}
-	const std::uint16_t selected_row = clamp_u16(row_of(pager, grid.columns, pager.selected));
+	// The popup lists one candidate per row and draws no header rows.
+	const std::uint16_t selected_row =
+		pager.menu == complete_menu::popup ? clamp_u16(pager.selected)
+		                                   : clamp_u16(row_of(pager, grid.columns, pager.selected));
 	const std::uint16_t furthest =
 		grid.rows > grid.visible_rows
 			? static_cast<std::uint16_t>(grid.rows - grid.visible_rows)

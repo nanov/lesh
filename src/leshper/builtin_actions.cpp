@@ -493,6 +493,21 @@ fallthrough to_vi_word_end{"accept_autosuggestion_word", "vi_word_end"};
 // With `list_only` the set is SHOWN (`lesh_pager_show`) rather than committed:
 // F-30's insert branch is not taken, which is what `delete_char_or_list` wants
 // of zsh's `list-choices` (#374).
+// Candidate `index`'s match spans (#381) onto the candidate just added. False
+// once the answer has none, so a menu that is not the popup asks once per Tab
+// and not once per candidate. pager_actions.cpp has the same eight lines for
+// its re-list: each file sees abi.h and nothing else.
+bool copy_completion_spans(lesh_editor* editor, size_t index) {
+	constexpr size_t kMostSpans = 32;
+	uint32_t pairs[2 * kMostSpans];
+	size_t count = 0;
+	if (lesh_completion_spans(editor, index, pairs, kMostSpans, &count) != LESH_OK)
+		return false;
+	for (size_t i = 0; i < count && i < kMostSpans; ++i)
+		(void)lesh_pager_span(editor, pairs[2 * i], pairs[2 * i + 1]);
+	return true;
+}
+
 int32_t offer_completion(lesh_editor* editor, uint32_t* outcome, bool list_only = false) {
 	size_t count = 0;
 	int32_t status = lesh_complete(editor, &count);
@@ -512,6 +527,7 @@ int32_t offer_completion(lesh_editor* editor, uint32_t* outcome, bool list_only 
 	if (status != LESH_OK)
 		return status;
 
+	bool spans = true;
 	char text[kCandidateBytes];
 	for (size_t index = 0; index < count; ++index) {
 		size_t length = 0;
@@ -525,7 +541,8 @@ int32_t offer_completion(lesh_editor* editor, uint32_t* outcome, bool list_only 
 			continue;
 		if (length > sizeof(text))
 			continue;
-		(void)lesh_pager_add(editor, text, length, kind);
+		if (lesh_pager_add(editor, text, length, kind) == LESH_OK && spans)
+			spans = copy_completion_spans(editor, index);
 	}
 	// COMMIT EVEN WITH NOTHING ADDED. An empty commit closes whatever the pager
 	// held and answers NOTHING, which is what Tab on an unmatched prefix should

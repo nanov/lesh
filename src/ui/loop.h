@@ -960,6 +960,10 @@ public:
 	void retire_overlay();
 	// The same for the right prompt, under TRANSIENT_RPROMPT (#370).
 	void retire_right_prompt();
+	// And the completion popup's reserve (#381, ADR-0023 B10): the line is
+	// repainted at the frame's top with the reserve rows erased, so no blank
+	// rows go into the scrollback. One repaint, and only when a reserve was made.
+	void retire_reserve();
 	// Forgets `previous`, so the next render repaints everything.
 	void invalidate() noexcept { _have_previous = false; }
 	// What the terminal can show (#377), recomputed by the session at a
@@ -1346,6 +1350,21 @@ private:
 	bool _have_previous = false;
 	// True for the one repaint `retire_right_prompt` makes.
 	bool _right_prompt_retired = false;
+	// The reserve this line made for the completion popup (#381), handed back
+	// to every layout until the line ends.
+	std::uint16_t _line_reserve = 0;
+	// THE FRAME'S SCREEN ROW (#381, ADR-0023 B15): asked once per prompt with
+	// DECXCPR when `menu = "popup"`, and only then. `_frame_top` is the row of
+	// the frame's top, `no_frame_top` until an answer arrives. The answer names
+	// the row the cursor was on when the query was written, so the cursor's
+	// frame row then is kept, with the tallest frame painted since: a frame
+	// that grew past the bottom scrolled the screen.
+	bool _ask_position = false;
+	bool _position_asked = false;
+	std::uint16_t _position_cursor_row = 0;
+	std::uint16_t _rows_since_ask = 0;
+	std::uint16_t _frame_top = leshper::no_frame_top;
+	void note_position(unsigned row) noexcept;
 
 	// THE PREVIOUS FRAME'S INPUT, kept beside the previous frame itself (#185).
 	//

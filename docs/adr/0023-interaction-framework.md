@@ -251,8 +251,8 @@ both data in `src/leshper/theme.h` and both free of shell vocabulary:
 
   First, **a panel role that has a meaning lesh already themes is an ALIAS of
   that role**, not a pen of its own. The alias is resolved by name when
-  `style_table::sync` runs, so a user theme that recolours `comment` recolours
-  every panel border with it:
+  `style_table::sync` runs, so a user theme that recolours `keyword` recolours
+  the option kind and the mode label with it:
 
   | Panel role | Default: alias of | Default colour |
   |---|---|---|
@@ -260,9 +260,17 @@ both data in `src/leshper/theme.h` and both free of shell vocabulary:
   | `panel.kind.variable` | `expansion.parameter` | palette 6 |
   | `panel.kind.option`, `panel.mode` | `keyword` | palette 5 |
   | `panel.kind.file`, `.directory`, `.executable`, `.symlink` | `path.file`, `path.directory`, `path.executable`, `path.link` (owner amendment, below) | none / palette 4 / 2 / 6, bold as ls's `di`/`ex`/`ln` defaults |
-  | `panel.border`, `panel.detail`, `panel.hint`, `panel.number`, `panel.header`, `panel.footer`, `panel.scrollbar` | `comment` | palette 8 |
   | `panel.scale.1` / `.3` / `.5` | `command.builtin` / `string.single` / `command.unknown` | palette 2 / 3 / 1 |
   | `panel.match` | none: bold + underline, today's picker pen | no colour |
+
+  **The quiet roles are not `comment`** (amended in step 3). `panel.border`,
+  `panel.detail`, `panel.hint`, `panel.number`, `panel.header`, `panel.footer`
+  and `panel.scrollbar` were first aliases of `comment`. `comment` is palette 8,
+  which is also the `panel` background below, so those roles drew text the
+  colour of the band they sat on: invisible. Each is now a pen of its own, the
+  default foreground with the `dim` attribute. Dim is an attribute, so it reads
+  wherever the background does and survives `NO_COLOR`. A user theme still
+  overrides each role by name.
 
   **File kinds do not default to `LS_COLORS`** (owner amendment,
   2026-12-21). The theme gains the roles `path.directory`, `path.file`,
@@ -694,6 +702,49 @@ What the popup needs from completion that it lacks today:
   is appended to, never reordered.
 - The **doc** source, which is #308's provider registry.
 
+**As built in step 3** (amended). Where the step settled something this
+section left open:
+
+- **`menu` values.** `menu` already had `select`, `cycle` and `list`, all
+  three drawn below the line. `popup` is a fourth value, and `below` is
+  accepted as another spelling of `select`, the default (B2). It reads back
+  as `select`.
+- **Match positions** come from `name_matcher::positions`, run after the
+  sort and only for the popup. The candidate order does not change. They
+  travel as `pager_candidate::first_span`/`span_count` into a span vector
+  on the completion answer and on `pager_state`
+  (`lesh_completion_spans`, `lesh_pager_span`).
+- **Kind and detail.** Each candidate carries where its name came from
+  (`LESH_PAGER_ORIGIN_*`, bits 16-23 of the kind word). The kind letter
+  reads that first and the file kind second: `c` for any command name,
+  `v`, `d`, `f`, `x` for an executable path, `l` for a link. The only
+  detail the completer has is the origin (`builtin`, `function`,
+  `alias`). Options and branches wait for sources that produce them.
+- **Keys** are the `pager` layer's, which is unrenamed. Up and Down move.
+  Tab moves on, or takes the candidate when only one is left. Enter takes
+  the selection only after a move and runs the line otherwise (B6). Esc
+  closes. Typing re-lists, and a re-list forgets the move. "Esc closes
+  until the next word" needs nothing more without `auto`, which is not
+  built.
+- **The selection band** covers the list area. The popup's one-cell
+  padding keeps the panel pen.
+- **Placement** (B3 as the owner settled it with B15). The layout takes
+  the frame's screen row as `layout_input::frame_top`, and with it known
+  the popup goes by the space on screen on each side of the word, using
+  its own height (the candidate count, at most 10):
+  1. below, when the rows under the word hold it;
+  2. else above, when the rows above the word hold it. The frame's own
+     rows come first, and the rest is a reserve. The loop makes the reserve
+     by scrolling the screen that many rows before it paints, so the
+     prompt keeps its screen row and the scrolled output goes into the
+     scrollback;
+  3. else the side with more rows, the popup shrunk to them.
+
+  Nothing scrolls to make room when either side fits. With the row
+  unknown, the popup opens above only into rows the frame owns, and below
+  otherwise. The reserve collapses at accept and at Ctrl-C.
+- **The row comes from the terminal** (B15). See the decision below.
+
 **Illustrative sketch only** (the field names are this ADR's proposal):
 
 ```lua
@@ -717,7 +768,7 @@ lesh.keymap.set("emacs", "<Up>", "history_up")        -- opt-in; Up's default st
 lesh.keymap.set("history", "<C-o>", "panel_view_next")  -- the panel's layer; the hint follows
 lesh.theme.set{
   chrome = { border = "none", scrollbar = false, padding = { 0, 1 } },  -- all panels
-  comment = lesh.styles.fg(8),     -- borders, details and hints follow `comment`
+  ["panel.detail"] = lesh.styles.fg(7),  -- one quiet role, recoloured by name
 }
 lesh.panels.overlay{ border = "rounded" }          -- a per-panel chrome override
 ```
@@ -861,6 +912,10 @@ in C++, and the repaint stays allocation-free on lesh's side.
 
 The questions below were put to the owner. The answers:
 
+- **B15 (2026-12-21): ask the terminal once per prompt** with DECXCPR,
+  only while `menu = "popup"`, never waited for. B3 is then placed by
+  space: below if it fits, else above if it fits, else the larger side,
+  shrunk. This relaxes #97 for that one query.
 - **B1, B3 and B8 decided as recommended.**
   - B1: the walk stays Up's default, and binding Up to the `history_up` action
     is the opt-in.
@@ -960,6 +1015,28 @@ B14. **Fuzzy matching for the popup.** Today fuzzy is a greedy, unscored
      best positions and ranking) is a separate ticket, measured with
      `lesh_completion_bench`, because it changes the order Tab has always
      produced.
+B15. **Where does the frame's screen row come from?** (Raised in step 3.)
+     **Decided: ask the terminal once per prompt.** After a prompt's first
+     paint the loop sends DECXCPR (`CSI ? 6 n`) and reads the answer
+     `CSI ? row ; column R` asynchronously. Some terminals drop the `?`,
+     so a plain `CSI row ; column R` is also read, but only while an
+     answer is awaited and only with a row above 1: `CSI 1 ; m R` is a
+     modified F3, and the key wins. Losing row 1 costs nothing, because
+     the popup goes below there anyway. Nothing waits for the answer and
+     the first paint never stalls. With no answer the row stays unknown,
+     which degrades to below. A resize or a fresh paint forgets the row.
+     **The query is sent only while `menu = "popup"`**, so the default
+     menu sends nothing. **This relaxes #97's "no queries" for this one
+     query only.** The options that were weighed:
+     - a DECXCPR query (`CSI ?6n`) once per prompt, answered asynchronously.
+       The `?` form avoids the clash between plain CPR and a modified F3,
+       which both arrive as `CSI 1;nR`. The cost is #97's rule against
+       querying the terminal, plus handling terminals that never answer;
+     - tracking the row from what lesh writes (clear screen, output line
+       counts). This is fragile under other programs' output;
+     - accepting "below, scrolling at the bottom" as the popup's
+       behaviour.
+     The layout takes the row as `layout_input::frame_top`.
 
 ### The Lua door and the Elm loop (last)
 
