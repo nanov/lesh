@@ -220,9 +220,11 @@ TEST_F(ExecutorSpawnLane, AMultioForks) {
 	EXPECT_EQ(spawned("/bin/echo hi >" + a + " >" + b), 1u);
 }
 
-TEST_F(ExecutorSpawnLane, PipelineStagesFork) {
-	// A stage expands its words in its own process (#50) and execs in place.
-	EXPECT_EQ(spawned("/usr/bin/true | /usr/bin/true"), 0u);
+TEST_F(ExecutorSpawnLane, PipelineStagesSpawn) {
+	// Never-fork phase 1: a pipeline of externals spawns every stage. One whose
+	// stage could not be told apart from its fork (#50) forks them all.
+	EXPECT_EQ(spawned("/usr/bin/true | /usr/bin/true"), 2u);
+	EXPECT_EQ(spawned("/bin/echo $(/usr/bin/true) | /usr/bin/true"), 0u);
 }
 
 namespace {
@@ -761,9 +763,9 @@ TEST_F(ExecutorSpawnLane, ACaptureWithAHereDocumentOrAHereStringSpawns) {
 }
 
 TEST_F(ExecutorSpawnLane, ACaptureTheSubshellCouldBeToldApartFromForks) {
-	// Two commands, a pipeline, a negation, a compound command, an async list.
+	// Two commands, a negation, a compound command, an async list. A pipeline
+	// is the pipeline lane's (never-fork phase 1).
 	EXPECT_EQ(spawned("x=$(/usr/bin/true; /usr/bin/true)"), 0u);
-	EXPECT_EQ(spawned("x=$(/usr/bin/true | /usr/bin/true)"), 0u);
 	EXPECT_EQ(spawned("x=$(! /usr/bin/true)"), 0u);
 	EXPECT_EQ(spawned("x=$({ /usr/bin/true; })"), 0u);
 	EXPECT_EQ(spawned("x=$(/usr/bin/true &)"), 0u);

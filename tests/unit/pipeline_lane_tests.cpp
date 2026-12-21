@@ -1,0 +1,298 @@
+// The pipeline lane (never-fork phase 1, docs/research/never-fork.md section 8):
+// a pipeline of external commands and #291-pure builtins runs with no fork -
+// externals spawned with their pipe ends on fds 0 and 1, a pure builtin run in
+// the shell and fed to the next stage as a here-string is.
+//
+// `ExecutorPipelineLane` runs in this process and pins WHICH shapes take the
+// lane, by the executor's own count. `ExecutorPipelineEquivalence` runs the real
+// binary twice per script - as it is and under `LESH_SPAWN=fork` - in the lesh,
+// sh and bash presets, and asserts the same stdout, the same stderr and the
+// same status.
+
+#include "runtime/executor.h"
+
+#include "runtime/shell_state.h"
+#include "syntax/parser.h"
+
+#include "interactive_signal_guard.h"
+#include "temp_path.h"
+
+#include <gtest/gtest.h>
+
+#include <csignal>
+#include <cstdio>
+#include <fcntl.h>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+using namespace lesh::runtime;
+using namespace lesh::syntax;
+
+namespace {
+
+class ExecutorPipelineLane : public ::testing::Test {
+protected:
+	lesh::tl::buffer_pool pool{1024 * 64};
+	shell_state state;
+	lesh::testing::temp_path scratch;
+
+	// Runs `src` and answers how many pipelines took the lane.
+	uint64_t laned(std::string_view src) {
+		const std::string source{src};
+		tree_walking_executor ex{pool, state};
+		const auto parsed = parse(pool, source);
+		last_status = ex.run(parsed);
+		return ex.pipelines_without_fork();
+	}
+
+	std::string_view value_of(std::string_view name) const {
+		std::string_view v;
+		return state.lookup(name, v) ? v : std::string_view{"<unset>"};
+	}
+
+	int last_status = 0;
+};
+
+int lowest_free_fd() {
+	const int fd = ::open("/dev/null", O_RDONLY);
+	::close(fd);
+	return fd;
+}
+
+} // namespace
+
+TEST_F(ExecutorPipelineLane, ExternalsAndPureBuiltinsTakeIt) {
+	const int before = lowest_free_fd();
+	EXPECT_EQ(laned("/usr/bin/true | /usr/bin/true"), 1u);
+	EXPECT_EQ(laned("echo a | /usr/bin/grep -q a"), 1u);
+	EXPECT_EQ(last_status, 0);
+	EXPECT_EQ(laned("printf '%s\\n' a b | /usr/bin/grep -q c"), 1u);
+	EXPECT_EQ(last_status, 1);
+	EXPECT_EQ(laned("/bin/echo a | : | test -n x | [ a = a ] | pwd >/dev/null"), 0u)
+		<< "a pure stage with a redirection is the fork's";
+	EXPECT_EQ(laned("/bin/echo a | : | test -n x | [ a = a ] | /usr/bin/true"), 1u);
+	EXPECT_EQ(laned("o=" + scratch.file("o") + "; /bin/echo a | /usr/bin/tr a b 2>/dev/null >$o"), 1u);
+	EXPECT_EQ(lowest_free_fd(), before);
+	std::ifstream in{scratch.file("o")};
+	EXPECT_EQ(std::string(std::istreambuf_iterator<char>{in}, {}), "b\n");
+}
+
+TEST_F(ExecutorPipelineLane, AWholeCaptureBodyTakesIt) {
+	EXPECT_EQ(laned("x=$(echo a | /usr/bin/tr a b)"), 1u);
+	EXPECT_EQ(value_of("x"), "b");
+	EXPECT_EQ(laned("x=$(/bin/echo a | echo z)"), 1u);
+	EXPECT_EQ(value_of("x"), "z");
+	EXPECT_EQ(laned("x=$(printf '%s\\n' a b c | /usr/bin/grep b | /usr/bin/cut -c1)"), 1u);
+	EXPECT_EQ(value_of("x"), "b");
+	EXPECT_EQ(laned("x=$(/usr/bin/false | /usr/bin/true); y=$?"), 1u);
+	EXPECT_EQ(value_of("y"), "0");
+	EXPECT_EQ(laned("set -o pipefail; x=$(/usr/bin/false | /usr/bin/true); y=$?; set +o pipefail"), 1u);
+	EXPECT_EQ(value_of("y"), "1");
+	// Not the whole body.
+	EXPECT_EQ(laned("x=$(echo a | /usr/bin/tr a b; :)"), 0u);
+	EXPECT_EQ(value_of("x"), "b");
+}
+
+TEST_F(ExecutorPipelineLane, APureStageOverTheCapIsFedByAWriter) {
+	// Owner decision 1: 64 KiB in the shell, beyond it today's process.
+	EXPECT_EQ(laned("x=$(printf '%060000d' 0 | /usr/bin/wc -c)"), 1u);
+	EXPECT_EQ(std::stoi(std::string{value_of("x")}), 60000);
+	EXPECT_EQ(laned("x=$(printf '%070000d' 0 | /usr/bin/wc -c)"), 1u);
+	EXPECT_EQ(std::stoi(std::string{value_of("x")}), 70000);
+	EXPECT_EQ(laned("x=$(printf '%070000d' 0 | /usr/bin/head -c 1)"), 1u);
+	EXPECT_EQ(value_of("x"), "0");
+}
+
+TEST_F(ExecutorPipelineLane, ShapesThatKeepTheirFork) {
+	// A function, a compound stage, a builtin off the pure list, a stage with
+	// no command name.
+	EXPECT_EQ(laned("f() { :; }; f | /usr/bin/true"), 0u);
+	EXPECT_EQ(laned("{ :; } | /usr/bin/true"), 0u);
+	EXPECT_EQ(laned("cd . | /usr/bin/true"), 0u);
+	EXPECT_EQ(laned("/usr/bin/true | read v"), 0u);
+	EXPECT_EQ(laned("a=1 | /usr/bin/true"), 0u);
+	EXPECT_EQ(laned("printf -v v x | /usr/bin/true"), 0u);
+	EXPECT_EQ(laned("test -t 1 | /usr/bin/true"), 0u);
+	// Words whose expansion would leave something behind (#50, #303).
+	// In a first stage: under lastpipe (#399) the last one's words are the
+	// shell's to expand in either lane.
+	EXPECT_EQ(laned("/bin/echo ${y=1} | /usr/bin/true"), 0u);
+	EXPECT_EQ(value_of("y"), "<unset>");
+	EXPECT_EQ(laned("/bin/echo $(/usr/bin/true) | /usr/bin/true"), 0u);
+	EXPECT_EQ(laned("/bin/echo $((1)) | /usr/bin/true"), 0u);
+	EXPECT_EQ(laned("set -u; /bin/echo $HOME | /usr/bin/true; set +u"), 0u);
+	EXPECT_EQ(laned("set -u; /bin/echo home | /usr/bin/true; set +u"), 1u);
+	EXPECT_EQ(laned("readonly r=1; r=2 /usr/bin/true 2>/dev/null | /usr/bin/true"), 0u);
+	// `set -x`, the switch, a terminal, a background pipeline.
+	EXPECT_EQ(laned("set -x; /usr/bin/true | /usr/bin/true 2>/dev/null; set +x"), 0u);
+	EXPECT_EQ(laned("/usr/bin/true | /usr/bin/true &\nwait"), 0u);
+	const int fd = ::open("/dev/null", O_RDWR);
+	state.set_tty_fd(fd);
+	EXPECT_EQ(laned("/usr/bin/true | /usr/bin/true"), 0u);
+	state.set_tty_fd(-1);
+	::close(fd);
+	state.set_spawns_without_fork(false);
+	EXPECT_EQ(laned("/usr/bin/true | /usr/bin/true"), 0u);
+	EXPECT_EQ(laned("x=$(/usr/bin/true | /usr/bin/true)"), 0u);
+}
+
+TEST_F(ExecutorPipelineLane, MultiosOnAStagePipeKeepsTheFork) {
+	// `echo hi >a | cat` writes both under multios (#353); the shell's spawn
+	// knows no stage pipes. fd 2, and the ends that are not pipes, are free.
+	const std::string a = scratch.file("a");
+	EXPECT_EQ(laned("/bin/echo hi >" + a + " | /usr/bin/true"), 0u);
+	EXPECT_EQ(laned("/bin/echo hi | /bin/cat <" + a + " >/dev/null"), 0u);
+	EXPECT_EQ(laned("/bin/echo hi 2>/dev/null | /usr/bin/true"), 1u);
+	EXPECT_EQ(laned("/bin/cat <" + a + " | /bin/cat >/dev/null"), 1u);
+	state.install_emulation({emulation::sh, true});
+	EXPECT_EQ(laned("/bin/echo hi >" + a + " | /usr/bin/true"), 1u);
+}
+
+namespace {
+
+struct outcome {
+	std::string out;
+	std::string err;
+	int status = -1;
+};
+
+class ExecutorPipelineEquivalence : public ::testing::Test {
+protected:
+	lesh::testing::temp_path scratch;
+	lesh::testing::saved_disposition _int{SIGINT}, _quit{SIGQUIT}, _term{SIGTERM},
+		_pipe{SIGPIPE}, _usr1{SIGUSR1};
+	void SetUp() override {
+		for (const int signo : {SIGINT, SIGQUIT, SIGTERM, SIGPIPE, SIGUSR1})
+			(void)std::signal(signo, SIG_DFL);
+	}
+
+	outcome run_in(const std::string& script, bool fork_lane, const std::string& options) const {
+		const std::string path = scratch.file("script.sh");
+		std::ofstream{path} << script;
+		const std::string err = scratch.file("stderr");
+		const std::string command = "cd '" + scratch.dir() + "' && " +
+		                            (fork_lane ? "LESH_SPAWN=fork " : "") + "'" LESH_BINARY "' " +
+		                            options + " script.sh 2>'" + err + "' </dev/null";
+		outcome result;
+		std::FILE* pipe = ::popen(command.c_str(), "r");
+		if (pipe == nullptr)
+			return result;
+		char chunk[4096];
+		std::size_t got = 0;
+		while ((got = std::fread(chunk, 1, sizeof(chunk), pipe)) > 0)
+			result.out.append(chunk, got);
+		const int raw = ::pclose(pipe);
+		result.status = WIFEXITED(raw) ? WEXITSTATUS(raw) : 128 + WTERMSIG(raw);
+		std::ifstream in{err};
+		result.err.assign(std::istreambuf_iterator<char>{in}, {});
+		return result;
+	}
+
+	// Both lanes in the lesh, sh and bash presets, asserted equal; the lesh
+	// preset's spawn-lane answer returned.
+	outcome run(const std::string& script) const {
+		outcome first;
+		for (const char* options : {"", "--emulate sh", "--emulate bash"}) {
+			const outcome forked = run_in(script, true, options);
+			const outcome spawned = run_in(script, false, options);
+			EXPECT_EQ(forked.out, spawned.out) << options << ": " << script;
+			EXPECT_EQ(forked.err, spawned.err) << options << ": " << script;
+			EXPECT_EQ(forked.status, spawned.status) << options << ": " << script;
+			if (*options == '\0')
+				first = spawned;
+		}
+		return first;
+	}
+};
+
+} // namespace
+
+TEST_F(ExecutorPipelineEquivalence, TheYardstickShapes) {
+	EXPECT_EQ(run("s=abc; x=$(echo \"$s\" | sed 's/a/b/'); echo \"$x\"\n").out, "bbc\n");
+	EXPECT_EQ(run("x=$(printf '%s\\n' a b c | grep b | cut -c1); echo $x\n").out, "b\n");
+	EXPECT_EQ(run("printf 'x\\ny\\nx\\n' >f; cat f | grep x | wc -l | tr -d ' '\n").out, "2\n");
+	EXPECT_EQ(run("x=$(echo a | grep a); echo \"[$x] $?\"\necho a | grep -q a; echo $?\n"
+	              "/bin/echo a | grep -q a; echo $?\n")
+	              .out,
+	          "[a] 0\n0\n0\n");
+	EXPECT_EQ(run("/bin/echo abc | tr a x | cat; echo $?\n").out, "xbc\n0\n");
+}
+
+TEST_F(ExecutorPipelineEquivalence, StatusAndPipefail) {
+	EXPECT_EQ(run("false | true; echo $?\ntrue | false; echo $?\n"
+	              "/usr/bin/false | /usr/bin/true; echo $?\n/usr/bin/true | /usr/bin/false; echo $?\n"
+	              "set -o pipefail\n/usr/bin/false | /usr/bin/true; echo $?\n"
+	              "/bin/sh -c 'exit 3' | /bin/sh -c 'exit 4' | cat; echo $?\n"
+	              "test 1 = 2 | cat; echo $?\n: | /bin/sh -c 'exit 5' | true; echo $?\n")
+	              .out,
+	          "0\n1\n0\n1\n1\n4\n1\n5\n");
+	EXPECT_EQ(run("set -e\n/usr/bin/false | /usr/bin/false\necho not reached\n").status, 1);
+	EXPECT_EQ(run("/bin/echo a | cat\nexit 3\n").status, 3);
+	EXPECT_EQ(run("/usr/bin/false; echo $? | cat\n").out, "1\n");
+}
+
+TEST_F(ExecutorPipelineEquivalence, CommandsThatCannotRun) {
+	::mkdir(scratch.file("dir").c_str(), 0755);
+	run("nosuch_399 | cat; echo $?\necho x | nosuch_399; echo $?\n"
+	    "echo x | ./dir; echo $?\nx=$(nosuch_399 | cat); echo \"[$x] $?\"\n"
+	    "echo \"[$(nosuch_399 2>&1 | cat)]\"\ncat </no/such | cat; echo $?\n"
+	    "echo a | cat </no/such; echo $?\n");
+}
+
+TEST_F(ExecutorPipelineEquivalence, RedirectionsAndHereInput) {
+	EXPECT_EQ(run("printf 'abc\\n' >in\necho a | cat >out; cat out\n"
+	              "cat <in | tr a b\n/bin/echo e 2>/dev/null | cat\n"
+	              "/bin/sh -c 'echo to-err >&2' 2>&1 | tr a-z A-Z\n"
+	              "cat <<< hi | tr h H\ncat <<EOF | tr a A\nabc $HOME\nEOF\n"
+	              "o=out2; /bin/echo q | cat >\"$o\"; cat out2\n")
+	              .out.substr(0, 5),
+	          "a\nbbc");
+}
+
+TEST_F(ExecutorPipelineEquivalence, Multios) {
+	EXPECT_EQ(run("/bin/echo hi >m | cat; cat m\necho a >m2 | cat; cat m2\n").err, "");
+}
+
+TEST_F(ExecutorPipelineEquivalence, WordsPrefixesAndGlobs) {
+	run("x='a  b'; /bin/echo $x \"$x\" | cat\ntouch g1 g2; echo g* | cat\n"
+	    "FOO=bar /usr/bin/env | grep '^FOO='\nset -- p q; /bin/echo \"$@\" $# | cat\n"
+	    "echo ${u:-dflt} ${#HOME} | cat\ncd /tmp && pwd | cat\nprint -r -- pr 2>/dev/null | cat\n");
+}
+
+TEST_F(ExecutorPipelineEquivalence, PureStagesAndTheCap) {
+	EXPECT_EQ(run("printf '%060000d\\n' 0 | wc -c | tr -d ' '\n"
+	              "printf '%070000d\\n' 0 | wc -c | tr -d ' '\n"
+	              "x=$(printf '%070000d' 0 | wc -c); echo $x\n"
+	              "printf '%d\\n' notanumber | cat; echo $?\n: | :; echo $?\n"
+	              "echo a | echo b\nx=$(/bin/echo a | echo b); echo $x\n")
+	              .out.substr(0, 12),
+	          "60001\n70001\n");
+}
+
+TEST_F(ExecutorPipelineEquivalence, EarlyReadersAndSignals) {
+	EXPECT_EQ(run("yes | head -1; echo $?\nset -o pipefail; yes | head -1; echo $?\n").out,
+	          "y\n0\ny\n141\n");
+	EXPECT_EQ(run("/bin/sh -c 'kill -TERM $$' | cat; echo $?\n"
+	              "/bin/echo a | /bin/sh -c 'kill -TERM $$'; echo $?\n")
+	              .out,
+	          "0\n143\n");
+	EXPECT_EQ(run("trap '' PIPE; yes | head -1 >/dev/null; echo $?\n").out, "0\n");
+	run("trap 'echo T' EXIT; /bin/echo a | cat\n");
+}
+
+TEST_F(ExecutorPipelineEquivalence, StdinAndTheLastStage) {
+	EXPECT_EQ(run("cat | wc -c | tr -d ' '\n").out, "0\n");
+	run("/bin/echo q | read v; echo \"[$v]\"\n/bin/echo q | while read l; do echo \"<$l>\"; done\n");
+}
+
+TEST_F(ExecutorPipelineEquivalence, ShellsWhereTheLaneStepsAside) {
+	run("set -x; /bin/echo a | cat\n");
+	run("f() { echo f; }; f | cat; /bin/echo a | f\n");
+	run("command_not_found_handler() { echo cnf \"$1\"; return 3; }\nnosuch_399 | cat; echo $?\n");
+	run("rm -f nc; set -C; /bin/echo a >nc | cat; /bin/echo b >nc | cat; echo $?\n");
+}

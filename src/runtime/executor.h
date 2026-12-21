@@ -187,6 +187,8 @@ public:
 	// How many `$( )` bodies ran in this process: a builtin (#291), or the read
 	// of `$(<file)` (#296).
 	[[nodiscard]] uint64_t captured_in_process() const noexcept { return _captured_in_process; }
+	// How many pipelines ran on the pipeline lane, with no fork (never-fork phase 1).
+	[[nodiscard]] uint64_t pipelines_without_fork() const noexcept { return _pipelines_without_fork; }
 
 private:
 	// Where a spawned process sends its output and takes its input, and which
@@ -399,6 +401,14 @@ private:
 	// itself, and running it there with the pipe on fd 0.
 	[[nodiscard]] bool last_stage_in_shell(const syntax::tree& t, syntax::node_index stage) const;
 	int run_last_stage_in_shell(const syntax::tree& t, syntax::node_index stage, int input_fd);
+	// The pipeline lane (never-fork phase 1): a pipeline of externals and pure
+	// builtins run with no fork, at top level or as a whole `$( )` body
+	// (`capture`). kLaneRefused, having done nothing, when the fork path must run.
+	static constexpr int kLaneRefused = -1;
+	int run_pipeline_without_fork(const syntax::tree& t, syntax::node_index n,
+	                              tl::arena_array<char>* capture);
+	[[nodiscard]] bool stage_fits_lane(const syntax::tree& t, syntax::node_index stage, uint32_t i,
+	                                   uint32_t count) const;
 	int run_and_or(const syntax::tree& t, syntax::node_index n);
 	int run_compound_list(const syntax::tree& t, syntax::node_index n);
 	int run_if(const syntax::tree& t, syntax::node_index n);
@@ -1340,6 +1350,8 @@ private:
 	uint64_t _spawned_without_fork = 0;
 	// See captured_in_process.
 	uint64_t _captured_in_process = 0;
+	// See pipelines_without_fork.
+	uint64_t _pipelines_without_fork = 0;
 	// Multio writers started by redirections applied with nowhere to restore to
 	// - in a forked child, on its way to an exec or an _exit - with the highest
 	// fd those redirections named (#353). See finish_orphan_writers.
