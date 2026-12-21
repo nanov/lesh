@@ -251,8 +251,8 @@ both data in `src/leshper/theme.h` and both free of shell vocabulary:
 
   First, **a panel role that has a meaning lesh already themes is an ALIAS of
   that role**, not a pen of its own. The alias is resolved by name when
-  `style_table::sync` runs, so a user theme that recolours `comment` recolours
-  every panel border with it:
+  `style_table::sync` runs, so a user theme that recolours `keyword` recolours
+  the option kind and the mode label with it:
 
   | Panel role | Default: alias of | Default colour |
   |---|---|---|
@@ -260,9 +260,17 @@ both data in `src/leshper/theme.h` and both free of shell vocabulary:
   | `panel.kind.variable` | `expansion.parameter` | palette 6 |
   | `panel.kind.option`, `panel.mode` | `keyword` | palette 5 |
   | `panel.kind.file`, `.directory`, `.executable`, `.symlink` | `path.file`, `path.directory`, `path.executable`, `path.link` (owner amendment, below) | none / palette 4 / 2 / 6, bold as ls's `di`/`ex`/`ln` defaults |
-  | `panel.border`, `panel.detail`, `panel.hint`, `panel.number`, `panel.header`, `panel.footer`, `panel.scrollbar` | `comment` | palette 8 |
   | `panel.scale.1` / `.3` / `.5` | `command.builtin` / `string.single` / `command.unknown` | palette 2 / 3 / 1 |
   | `panel.match` | none: bold + underline, today's picker pen | no colour |
+
+  **The quiet roles are not `comment`** (amended in step 3). `panel.border`,
+  `panel.detail`, `panel.hint`, `panel.number`, `panel.header`, `panel.footer`
+  and `panel.scrollbar` were first aliases of `comment`. `comment` is palette 8,
+  which is also the `panel` background below, so those roles drew text the
+  colour of the band they sat on: invisible. Each is now a pen of its own, the
+  default foreground with the `dim` attribute. Dim is an attribute, so it reads
+  wherever the background does and survives `NO_COLOR`. A user theme still
+  overrides each role by name.
 
   **File kinds do not default to `LS_COLORS`** (owner amendment,
   2026-12-21). The theme gains the roles `path.directory`, `path.file`,
@@ -717,7 +725,7 @@ lesh.keymap.set("emacs", "<Up>", "history_up")        -- opt-in; Up's default st
 lesh.keymap.set("history", "<C-o>", "panel_view_next")  -- the panel's layer; the hint follows
 lesh.theme.set{
   chrome = { border = "none", scrollbar = false, padding = { 0, 1 } },  -- all panels
-  comment = lesh.styles.fg(8),     -- borders, details and hints follow `comment`
+  ["panel.detail"] = lesh.styles.fg(7),  -- one quiet role, recoloured by name
 }
 lesh.panels.overlay{ border = "rounded" }          -- a per-panel chrome override
 ```

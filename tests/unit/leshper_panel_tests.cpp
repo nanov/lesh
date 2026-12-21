@@ -414,23 +414,40 @@ TEST(LeshperPanelChrome, TheShadowIsAOneCellOffset) {
 
 TEST(LeshperPanelTheme, RolesAliasTheShellThemeAndFollowIt) {
 	registry reg;
-	std::uint32_t border = 0;
-	ASSERT_EQ(lesh_style_intern(&reg, "panel.border", &border), LESH_OK);
-	std::uint32_t comment = 0;
-	ASSERT_EQ(lesh_style_intern(&reg, "comment", &comment), LESH_OK);
-	EXPECT_LT(comment, border) << "the alias's target was interned first";
+	std::uint32_t option = 0;
+	ASSERT_EQ(lesh_style_intern(&reg, "panel.kind.option", &option), LESH_OK);
+	std::uint32_t keyword = 0;
+	ASSERT_EQ(lesh_style_intern(&reg, "keyword", &keyword), LESH_OK);
+	EXPECT_LT(keyword, option) << "the alias's target was interned first";
 	style_table table;
 	table.sync(reg.styles);
-	EXPECT_EQ(table.over(border, style{}).fg, color::of_index(8)) << "comment's palette 8";
+	EXPECT_EQ(table.over(option, style{}).fg, color::of_index(5)) << "keyword's palette 5";
 
-	// A user theme that recolours `comment` recolours the border with it.
-	table.bind(comment, style{color::of_index(4)});
-	EXPECT_EQ(table.over(border, style{}).fg, color::of_index(4));
+	// A user theme that recolours `keyword` recolours the option kind with it.
+	table.bind(keyword, style{color::of_index(4)});
+	EXPECT_EQ(table.over(option, style{}).fg, color::of_index(4));
 	// An explicit pen for the role wins; unbinding it goes back to the alias.
-	table.bind(border, style{color::of_index(5)});
-	EXPECT_EQ(table.over(border, style{}).fg, color::of_index(5));
-	table.unbind(border);
-	EXPECT_EQ(table.over(border, style{}).fg, color::of_index(4));
+	table.bind(option, style{color::of_index(3)});
+	EXPECT_EQ(table.over(option, style{}).fg, color::of_index(3));
+	table.unbind(option);
+	EXPECT_EQ(table.over(option, style{}).fg, color::of_index(4));
+}
+
+// The gap steps 1-2 shipped with: the quiet roles were `comment`'s palette 8,
+// the panel's own background, so a detail, a hint, a number and a border were
+// drawn invisible. Each is the default foreground dimmed, which reads on any
+// background, and none of them shares a colour with the panel.
+TEST(LeshperPanelTheme, TheQuietRolesAreReadableOnThePanel) {
+	const panel_pens& pens = default_panel_pens();
+	const style background = pens[panel_role::panel];
+	for (const panel_role role : {panel_role::border, panel_role::detail, panel_role::hint,
+	                              panel_role::number, panel_role::header, panel_role::footer,
+	                              panel_role::scrollbar, panel_role::title}) {
+		const style pen = layer_pen(pens[role], background);
+		EXPECT_EQ(pen.fg.kind, color_kind::terminal_default) << panel_roles[static_cast<std::size_t>(role)].name;
+		EXPECT_NE(pen.fg, pen.bg) << panel_roles[static_cast<std::size_t>(role)].name;
+		EXPECT_TRUE(has(pen.attrs, attribute::dim)) << panel_roles[static_cast<std::size_t>(role)].name;
+	}
 }
 
 TEST(LeshperPanelTheme, FileKindsAliasThePathRoles) {
@@ -461,7 +478,8 @@ TEST(LeshperPanelTheme, ResolvingAThemeSeesAnOverrideOfTheBackground) {
 	panel_pens pens;
 	resolve_panel_pens(table, ids, pens);
 	EXPECT_EQ(pens[panel_role::panel].bg, color::of_index(0));
-	EXPECT_EQ(pens[panel_role::detail].fg, color::of_index(8)) << "still comment's";
+	EXPECT_EQ(pens[panel_role::detail], find_default_style("panel.detail")->pen)
+		<< "still the default's";
 }
 
 // --- Placement in the frame --------------------------------------------------
