@@ -30,6 +30,7 @@
 #include <poll.h>
 #include <sstream>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <string>
 #include <termios.h>
 #include <thread>
@@ -2245,6 +2246,67 @@ TEST(UiLoopTerminal, FatalRestoreHandlersAreInstalledOnlyOverTheDefault) {
 
 	// Installed twice, nothing is at SIG_DFL any more, so nothing is taken.
 	EXPECT_EQ(install_fatal_restore_handlers(), 0);
+}
+
+// #396: the keys an accept left go back on the terminal for the command, and a
+// key the user typed on after them - landing on the queue between the drain and
+// the push - is read after them, not before. TIOCSTI appends, so without the
+// count after the push the queue read `Xab`: the flaky popup case's `b`, Tab,
+// Ctrl-Y and Enter ahead of the `cat al` Tab still in hand.
+TEST(UiLoopTerminal, AKeyTypedBetweenTheDrainAndThePushIsReadAfterTheKeysInHand) {
+	if (!input_push_back_permitted())
+		GTEST_SKIP() << "TIOCSTI is refused here";
+	pty_pair pty;
+	ASSERT_TRUE(pty.ok());
+	// Raw, as the editor leaves it until the push is done.
+	struct termios raw{};
+	ASSERT_EQ(::tcgetattr(pty.slave(), &raw), 0);
+	raw.c_lflag &= static_cast<tcflag_t>(~(ICANON | ECHO | IEXTEN));
+	raw.c_cc[VMIN] = 1;
+	raw.c_cc[VTIME] = 0;
+	ASSERT_EQ(::tcsetattr(pty.slave(), TCSANOW, &raw), 0);
+
+	// TIOCSTI answers only on the caller's CONTROLLING terminal, so the push
+	// runs in a child that makes the pty its own; the queue comes back on a pipe.
+	int result[2];
+	ASSERT_EQ(::pipe(result), 0);
+	const pid_t child = ::fork();
+	ASSERT_GE(child, 0);
+	if (child == 0) {
+		::close(result[0]);
+		if (::setsid() < 0 || ::ioctl(pty.slave(), TIOCSCTTY, 0) != 0)
+			::_exit(2);
+		event_loop loop{loop_fds{pty.slave(), -1}, pipe_options()};
+		lesh::tl::vector<event> keys;
+		keys.push_back(key_event::of(U'a'));
+		keys.push_back(key_event::of(U'b'));
+		int master = pty.master();
+		loop.push_for_command(
+			std::move(keys), [](void* fd) { (void)::write(*static_cast<int*>(fd), "X", 1); },
+			&master);
+		char queued[16];
+		std::size_t got = 0;
+		for (int waited = 0; got < 3 && waited < 100; ++waited) {
+			struct pollfd ready{pty.slave(), POLLIN, 0};
+			if (::poll(&ready, 1, 10) != 1)
+				continue;
+			const ssize_t n = ::read(pty.slave(), queued + got, sizeof queued - got);
+			if (n > 0)
+				got += static_cast<std::size_t>(n);
+		}
+		(void)::write(result[1], queued, got);
+		::_exit(0);
+	}
+	::close(result[1]);
+	std::string queued;
+	char chunk[16];
+	for (ssize_t n; (n = ::read(result[0], chunk, sizeof chunk)) > 0;)
+		queued.append(chunk, static_cast<std::size_t>(n));
+	::close(result[0]);
+	int status = 0;
+	ASSERT_EQ(::waitpid(child, &status, 0), child);
+	ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << "the child could not take the pty";
+	EXPECT_EQ(queued, "abX");
 }
 
 // ===========================================================================

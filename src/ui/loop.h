@@ -1059,6 +1059,11 @@ public:
 	// `turn` answer -1 with EBADF instead - which is what a terminal that has gone
 	// away looks like from here. Zero, the default, is every shell.
 	void fail_next_polls(int n) noexcept { _fail_polls = n; }
+	// THE ONLY WAY A TEST CAN TYPE BETWEEN THE DRAIN AND THE PUSH (#396): puts
+	// `keys` where an accept leaves them and pushes them back on the terminal,
+	// calling `between` first - where a key the user typed on would land.
+	void push_for_command(tl::vector<leshper::event> keys, void (*between)(void*) = nullptr,
+	                      void* data = nullptr);
 	// Slices the execution fiber has been given, and waits outstanding right now -
 	// a child's or a descriptor's, because since #211 §1.1 there is one table and
 	// it does not distinguish. Both are counters a test reads; neither decides
@@ -1150,10 +1155,12 @@ private:
 	// kernel for the command.
 	[[nodiscard]] bool read_tty_by_byte(leshper::input_instant now);
 	void after_tty_feed(std::size_t from);
-	// #264's push-back, around `leave_raw`: what the accept left, gathered while
-	// the terminal is still raw, and put back on its input queue once it is not.
+	// #264's push-back, before `leave_raw`: what the accept left, gathered and
+	// put back on the input queue while the terminal is still raw, so a key
+	// that slips in between can be counted and put behind them (#396).
 	void take_keys_for_command();
 	void gather_keys_for_command(leshper::input_instant now);
+	void read_queued_keys(leshper::input_instant now);
 	void push_keys_to_command();
 	// #278's three. The decoder's reports handed to the terminal; a command about
 	// to be handed a terminal whose answer is still in flight waits for it, for
@@ -1651,10 +1658,11 @@ private:
 	// THE KEYS AN ACCEPT LEFT BEHIND, FOR THE COMMAND (#264). Taken from the walk
 	// at the accept, joined by whatever the keyboard settle and a last drain of
 	// the kernel read, re-encoded to legacy bytes and pushed back on the
-	// terminal's input queue with TIOCSTI once it is cooked. Empty between
+	// terminal's input queue with TIOCSTI before it is cooked. Empty between
 	// accepts; `_keys_owed` says the accept that is quiescing asked for it.
 	tl::vector<leshper::event> _for_command;
 	tl::small_string _push_bytes;
+	tl::small_string _push_one;
 	bool _keys_owed = false;
 	// READ THE TERMINAL ONE BYTE AT A TIME (#264) instead of pushing back:
 	// `loop_options::per_byte_reads`, a kernel that refuses TIOCSTI at startup
@@ -1722,6 +1730,8 @@ private:
 	bool _poll_failed = false;
 	// Polls a test has asked to fail; see `fail_next_polls`.
 	int _fail_polls = 0;
+	void (*_push_interloper)(void*) = nullptr;
+	void* _push_interloper_data = nullptr;
 
 	bool _exiting = false;
 	std::int32_t _exit_status = 0;

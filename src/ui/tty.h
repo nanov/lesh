@@ -308,11 +308,12 @@ public:
 
 	// Puts `bytes` back on the terminal's INPUT queue, one `TIOCSTI` per byte
 	// (#264), as though typed: the line discipline sees them, so they are echoed
-	// and cooked by whatever modes are in force. Called after `leave_raw`, with
-	// the keys a line accept left behind, so the command reads them as bash's and
-	// zsh's children do. They go to the END of the queue - anything the kernel
-	// already holds is read first - which is why the loop drains the queue before
-	// it pushes.
+	// and cooked by whatever modes are in force. Called while the terminal is
+	// still raw, with the keys a line accept left behind, so the command reads
+	// them as bash's and zsh's children do: `leave_raw` turns ICANON on, and the
+	// kernel cooks and echoes what is queued then (PENDIN). They go to the END of
+	// the queue - anything the kernel already holds is read first - which is why
+	// the loop drains the queue before it pushes and counts it after (#396).
 	//
 	// Answers how many bytes went back. Short of `bytes.size()` with `refused`
 	// set is the kernel saying no - EPERM from Linux 6.2's `legacy_tiocsti=0`,
@@ -322,6 +323,11 @@ public:
 		bool refused = false;
 	};
 	push_back_result push_back_input(std::string_view bytes) noexcept;
+
+	// How many bytes a read would get now (`FIONREAD`), or -1 when the kernel
+	// will not say. In raw mode that is the whole input queue, which is what
+	// lets the loop tell whether a key slipped in ahead of a push (#396).
+	[[nodiscard]] int queued_input() const noexcept;
 
 	// `tcsetpgrp(fd, getpgrp())` through `set_foreground_pgrp`. The read-entry
 	// reclaim of fish #9181, unconditional by design.
