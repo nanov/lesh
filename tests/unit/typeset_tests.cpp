@@ -625,15 +625,15 @@ TEST_F(ExecutorTypeset, PosixReadonlyIsGlobalAndListsAsReadonly) {
 TEST_F(ExecutorTypeset, SetoptRecordsTheZshOptionsLeshDoesNotImplement) {
 	EXPECT_EQ(run("setopt cbases TYPESET_SILENT posix_builtins nonomatch"), 0);
 	EXPECT_EQ(capture("setopt"),
-	          "autosuggest\ncbases\nhighlight\nnonomatch\nposixbuiltins\ntypesetsilent\n");
+	          "autosuggest\ncbases\nhighlight\nnonomatch\nposixbuiltins\nsound\ntypesetsilent\n");
 	// Not shown by `set -o`, which lists the options lesh implements.
 	EXPECT_EQ(capture("set -o").find("cbases"), std::string::npos);
 	EXPECT_EQ(run("unsetopt cbases; setopt nomatch notypesetsilent"), 0);
-	EXPECT_EQ(capture("setopt"), "autosuggest\nhighlight\nposixbuiltins\n");
+	EXPECT_EQ(capture("setopt"), "autosuggest\nhighlight\nposixbuiltins\nsound\n");
 	// An option lesh implements keeps its real behaviour.
 	EXPECT_EQ(run("setopt noglob"), 0);
 	EXPECT_TRUE(state.opts().no_glob);
-	EXPECT_EQ(capture("setopt"), "autosuggest\nnoglob\nhighlight\nposixbuiltins\n");
+	EXPECT_EQ(capture("setopt"), "autosuggest\nnoglob\nhighlight\nposixbuiltins\nsound\n");
 	// A name zsh does not have is still refused. `set -o` takes zsh's names
 	// as zsh's does, but lists none of the recorded ones.
 	EXPECT_EQ(run("setopt nosuchoption 2>/dev/null"), 1);
@@ -657,13 +657,13 @@ TEST_F(ExecutorTypeset, SetoptRefusesToChangeAStateOption) {
 	          "1\n0\n1\n0\n1\n0\n1\n0\n1\n0\n");
 	EXPECT_FALSE(state.opts().monitor);
 	// Nothing was recorded: the listing says what is true of the shell.
-	EXPECT_EQ(capture("setopt"), "autosuggest\nhighlight\n");
+	EXPECT_EQ(capture("setopt"), "autosuggest\nhighlight\nsound\n");
 }
 
 TEST_F(ExecutorTypeset, SetoptListsTheStateOptionsFromTheShell) {
 	state.set_interactive(true);
 	state.set_reads_commands_from_stdin(true);
-	EXPECT_EQ(capture("setopt"), "autosuggest\nhighlight\ninteractive\nshinstdin\n");
+	EXPECT_EQ(capture("setopt"), "autosuggest\nhighlight\ninteractive\nshinstdin\nsound\n");
 	// What is already true can be set; turning it off is refused, and so is
 	// turning off `exec` at a prompt.
 	EXPECT_EQ(run("setopt interactive stdin"), 0);
@@ -672,19 +672,19 @@ TEST_F(ExecutorTypeset, SetoptListsTheStateOptionsFromTheShell) {
 	EXPECT_FALSE(state.opts().no_exec);
 	state.set_forms_process_groups(true);
 	EXPECT_EQ(run("setopt monitor"), 0);
-	EXPECT_EQ(capture("setopt"), "autosuggest\nhighlight\ninteractive\nmonitor\nshinstdin\n");
+	EXPECT_EQ(capture("setopt"), "autosuggest\nhighlight\ninteractive\nmonitor\nshinstdin\nsound\n");
 	state.set_forms_process_groups(false);
 	state.set_interactive(false);
 }
 
 TEST_F(ExecutorTypeset, SetoptTakesZshsAlternativeNames) {
 	EXPECT_EQ(run("setopt dotglob braceexpand hash_all TRACKALL nolog"), 0);
-	EXPECT_EQ(capture("setopt"), "autosuggest\nglobdots\nhighlight\nhistnofunctions\n");
+	EXPECT_EQ(capture("setopt"), "autosuggest\nglobdots\nhighlight\nhistnofunctions\nsound\n");
 	EXPECT_EQ(run("unsetopt braceexpand; setopt nodotglob log"), 0);
-	EXPECT_EQ(capture("setopt"), "autosuggest\nhighlight\nignorebraces\n");
+	EXPECT_EQ(capture("setopt"), "autosuggest\nhighlight\nignorebraces\nsound\n");
 	EXPECT_EQ(run("setopt no_brace_expand physical mail_warn prompt_vars histappend histexpand"), 0);
 	EXPECT_EQ(capture("setopt"),
-	          "autosuggest\nchaselinks\nhighlight\nignorebraces\nmailwarning\npromptsubst\n");
+	          "autosuggest\nchaselinks\nhighlight\nignorebraces\nmailwarning\npromptsubst\nsound\n");
 }
 
 // #327's invalidation edges, end to end: splitting reads the cached IFS entry.

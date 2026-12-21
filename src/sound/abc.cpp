@@ -32,6 +32,7 @@
 // after the first in the file.
 
 #include "sound/song.h"
+#include "substrate/numeric.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -104,11 +105,11 @@ struct reader {
 
 bool digit(char c) { return c >= '0' && c <= '9'; }
 
+// The digits at `i`, clamped at 100000; `i` moves past them.
 int64_t read_int(std::string_view s, std::size_t& i) {
-	int64_t n = 0;
-	while (i < s.size() && digit(s[i]) && n < 100000)
-		n = n * 10 + (s[i++] - '0');
-	return n;
+	const digit_run run = scan_digits(s.substr(std::min(i, s.size())), 10, 100000);
+	i += run.consumed;
+	return static_cast<int64_t>(run.value);
 }
 
 // `3/4`, `C`, `C|`, `none`: the meter as a fraction of a whole note.

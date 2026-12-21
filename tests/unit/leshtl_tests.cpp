@@ -1024,6 +1024,8 @@ constexpr std::string_view kMigrated[] = {
 	// interfaces included. The one generated file under src/ui/ is exempt below.
 	"src/runtime/",
 	"src/ui/",
+	// lesh's sound (#416), clean from its first commit.
+	"src/sound/",
 	// Clean on 2026-12-19, #350 stage 6a.
 	"src/main.cpp",
 	// The three operators FlatBuffers names, over tl::alloc (#350 stage 6d).
