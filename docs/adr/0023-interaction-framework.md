@@ -702,6 +702,41 @@ What the popup needs from completion that it lacks today:
   is appended to, never reordered.
 - The **doc** source, which is #308's provider registry.
 
+**As built in step 3** (amended). Where the step settled something this
+section left open:
+
+- **`menu` values.** `menu` already had `select`, `cycle` and `list`, all
+  three drawn below the line. `popup` is a fourth value, and `below` is
+  accepted as another spelling of `select`, the default (B2). It reads back
+  as `select`.
+- **Match positions** come from `name_matcher::positions`, run after the
+  sort and only for the popup. The candidate order does not change. They
+  travel as `pager_candidate::first_span`/`span_count` into a span vector
+  on the completion answer and on `pager_state`
+  (`lesh_completion_spans`, `lesh_pager_span`).
+- **Kind and detail.** Each candidate carries where its name came from
+  (`LESH_PAGER_ORIGIN_*`, bits 16-23 of the kind word). The kind letter
+  reads that first and the file kind second: `c` for any command name,
+  `v`, `d`, `f`, `x` for an executable path, `l` for a link. The only
+  detail the completer has is the origin (`builtin`, `function`,
+  `alias`). Options and branches wait for sources that produce them.
+- **Keys** are the `pager` layer's, which is unrenamed. Up and Down move.
+  Tab moves on, or takes the candidate when only one is left. Enter takes
+  the selection only after a move and runs the line otherwise (B6). Esc
+  closes. Typing re-lists, and a re-list forgets the move. "Esc closes
+  until the next word" needs nothing more without `auto`, which is not
+  built.
+- **The selection band** covers the list area. The popup's one-cell
+  padding keeps the panel pen.
+- **Placement.** The layout takes the frame's screen row as an input
+  (`layout_input::frame_top`) and makes the reserve from it. **The loop
+  does not know that row**: lesh sends no cursor-position query (#97). So
+  in the shell itself the popup opens above only into rows the frame
+  already owns, and below everywhere else, scrolling at the bottom of the
+  screen as the below menu does. The reserve, its collapse at accept and
+  Ctrl-C, and the above-at-bottom rule are built and covered by the cell
+  grids. They take effect once something supplies the row (question B15).
+
 **Illustrative sketch only** (the field names are this ADR's proposal):
 
 ```lua
@@ -968,6 +1003,18 @@ B14. **Fuzzy matching for the popup.** Today fuzzy is a greedy, unscored
      best positions and ranking) is a separate ticket, measured with
      `lesh_completion_bench`, because it changes the order Tab has always
      produced.
+B15. **Where does the frame's screen row come from?** (Open, raised in
+     step 3.) B3's "near the bottom" is a question about the screen row
+     of the prompt, and the loop has never known it. Options:
+     - a DECXCPR query (`CSI ?6n`) once per prompt, answered asynchronously.
+       The `?` form avoids the clash between plain CPR and a modified F3,
+       which both arrive as `CSI 1;nR`. The cost is #97's rule against
+       querying the terminal, plus handling terminals that never answer;
+     - tracking the row from what lesh writes (clear screen, output line
+       counts). This is fragile under other programs' output;
+     - accepting "below, scrolling at the bottom" as the popup's
+       behaviour.
+     The layout already takes the row as `layout_input::frame_top`.
 
 ### The Lua door and the Elm loop (last)
 

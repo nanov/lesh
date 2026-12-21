@@ -3348,6 +3348,66 @@ TEST(UiPtyCompletion, SmartCaseAndTheSelectMenuFromInitLua) {
 		<< "saw: " << shell.seen();
 }
 
+// #381: the completion popup on the real binary, in both execution modes. Each
+// step speaks by running: `cat` prints the file the popup picked, and Enter on
+// a popup nobody moved runs the line as typed (B6), which `cat` answers with
+// an error about `al`.
+TEST(UiPtyCompletion, ThePopupOpensMovesFiltersAndKeepsEntersRuleInBothModes) {
+	for (const char* execution : kExecutionModes) {
+		const scratch_home home{kRc};
+		home.write_config("init.lua", "lesh.complete{ menu = 'popup' }\n");
+		{
+			std::ofstream album{home.path() + "/album.txt"};
+			album << "content-of-album\n";
+			std::ofstream alpha{home.path() + "/alpha.txt"};
+			alpha << "content-of-alpha\n";
+		}
+		shell_on_a_pty shell{home, "xterm-256color", execution};
+		ASSERT_TRUE(shell.alive()) << mode_name(execution);
+		ASSERT_TRUE(shell.wait_for(kPrompt)) << mode_name(execution);
+		shell.type("cd \"$HOME\"\r");
+		std::size_t prompts = 2;
+		ASSERT_TRUE(shell.wait_for(kPrompt, prompts)) << mode_name(execution);
+
+		const auto open_popup = [&] {
+			shell.type("cat al");
+			EXPECT_TRUE(shell.wait_for_uncoloured("cat al")) << mode_name(execution);
+			shell.type("\t");
+			// The kind letter beside each label: a popup, not the below menu.
+			EXPECT_TRUE(shell.wait_for_uncoloured("f album.txt"))
+				<< mode_name(execution) << ": no popup; saw: " << shell.seen();
+			EXPECT_TRUE(shell.wait_for_uncoloured("f alpha.txt"))
+				<< mode_name(execution) << ": half a popup; saw: " << shell.seen();
+		};
+		const auto ran = [&](const std::string& expect) {
+			++prompts;
+			EXPECT_TRUE(shell.wait_for(expect))
+				<< mode_name(execution) << ": wanted `" << expect << "`; saw: " << shell.seen();
+			EXPECT_TRUE(shell.wait_for(kPrompt, prompts))
+				<< mode_name(execution) << ": no prompt; saw: " << shell.seen();
+		};
+
+		// Enter before any move: the line runs as typed.
+		open_popup();
+		shell.type("\r");
+		ran("al: No such file");
+
+		// Down, then Enter takes `alpha.txt`; the second Enter runs it.
+		open_popup();
+		shell.type("\x1b[B");
+		shell.type("\r");
+		shell.type("\r");
+		ran("content-of-alpha");
+
+		// Typing narrows it to one, and Tab takes the one.
+		open_popup();
+		shell.type("b");
+		shell.type("\t");
+		shell.type("\r");
+		ran("content-of-album");
+	}
+}
+
 // A bad value is a config-time error with the key in it, and the shell comes
 // up with the defaults.
 TEST(UiPtyCompletion, ABadCompletionSettingIsReportedAtStartup) {
