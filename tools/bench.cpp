@@ -148,7 +148,17 @@ struct driven_loop {
 	driven_loop() {
 		std::ignore = ::pipe(_in);
 		::fcntl(_in[0], F_SETFL, O_NONBLOCK);
-		_null = ::open("/dev/null", O_WRONLY);
+		// `LESH_BENCH_BYTES=1` sends the frames to an unlinked temp file instead
+		// of /dev/null (#395), so a row can report the bytes it wrote per op. A
+		// separate pass: the timed rows keep /dev/null and stay comparable.
+		if (counting_bytes()) {
+			char name[] = "/tmp/lesh_bench_bytes.XXXXXX";
+			_null = ::mkstemp(name);
+			if (_null >= 0)
+				::unlink(name);
+		} else {
+			_null = ::open("/dev/null", O_WRONLY);
+		}
 		options.manage_terminal = false;
 		options.prompt = "> ";
 	}
@@ -163,6 +173,18 @@ struct driven_loop {
 	[[nodiscard]] ui::loop_fds fds() const { return ui::loop_fds{_in[0], _null}; }
 	void type(std::string_view bytes) const {
 		std::ignore = ::write(_in[1], bytes.data(), bytes.size());
+	}
+
+	[[nodiscard]] static bool counting_bytes() {
+		static const bool on = std::getenv("LESH_BENCH_BYTES") != nullptr;
+		return on;
+	}
+	// Bytes the loop has written so far; zero unless `counting_bytes`.
+	[[nodiscard]] long long written() const {
+		struct stat st {};
+		if (!counting_bytes() || ::fstat(_null, &st) != 0)
+			return 0;
+		return static_cast<long long>(st.st_size);
 	}
 
 	ui::loop_options options;
@@ -495,6 +517,19 @@ double median_ns(std::size_t iterations, F&& body) {
 	return rounds[2];
 }
 
+// Under `LESH_BENCH_BYTES`, what `one` writes per call over 1000 calls: the
+// frame bytes a row costs the terminal, printed under the row's timing.
+template <typename F>
+void report_bytes(const driven_loop& driver, F&& one) {
+	if (!driven_loop::counting_bytes())
+		return;
+	const long long before = driver.written();
+	for (int i = 0; i < 1000; ++i)
+		one();
+	std::printf("  %-40s %12.1f bytes/op\n", "",
+	            static_cast<double>(driver.written() - before) / 1000.0);
+}
+
 void bench_editor() {
 	std::printf("\neditor (ns per op, median of 5)\n");
 	const std::string line(60, 'x');
@@ -533,6 +568,7 @@ void bench_editor() {
 		for (int i = 0; i < 100; ++i)
 			one();
 		std::printf("  %-40s %12.1f ns\n", name, median_ns(iterations, one));
+		report_bytes(driver, one);
 	};
 	render_row("render (edit + render, 60 bytes)", 60, 20000);
 	render_row("long redraw (edit + render, 2000 bytes)", 2000, 5000);
@@ -594,6 +630,7 @@ void bench_menu(std::string_view only) {
 		for (int i = 0; i < 100; ++i)
 			one();
 		std::printf("  %-40s %12.1f ns\n", name, median_ns(20000, one));
+		report_bytes(driver, one);
 	};
 	// `lesh_bench menu below` or `menu popup` runs one row, for a process-wide
 	// instruction count of one menu.
@@ -637,6 +674,7 @@ void bench_picker(std::string_view only) {
 		for (int i = 0; i < 20; ++i)
 			timed();
 		std::printf("  %-40s %12.1f ns\n", name, median_ns(iterations, timed));
+		report_bytes(driver, timed);
 	};
 	const auto press = [](leshper::state& s, char32_t key) {
 		(void)leshper::step(s, leshper::event{leshper::key_event::of(key)});
