@@ -799,11 +799,16 @@ void event_loop::settle_save_under() {
 		_out.clear();
 		(void)_save_under->paint(nullptr, 0, _blitter, _pool, _out);
 	}
-	if (!_save_under->closing()) {
-		// Only a snapshot in flight, for a prompt that is ending: dropped.
-		if (_save_under->busy()) {
+	// Only a snapshot in flight, for a prompt that is ending, is dropped. So is
+	// a verification asked for from a fiber's stack (a bound function's frame
+	// erase on the execution fiber): the scheduler is driven from the host
+	// only, so the rows go back without it.
+	if (!_save_under->closing() || _sched.current() != nullptr) {
+		if (_save_under->busy() || _save_under->closing()) {
 			_out.clear();
 			_save_under->abandon(_out);
+			if (!_out.empty() && _fds.output >= 0)
+				(void)write_all(_fds.output, _out);
 		}
 		return;
 	}
