@@ -117,6 +117,9 @@ cd /nonexistent 2>/dev/null; echo "status=$?"
 --- an illegal cd option is status 2
 cd -x 2>/dev/null; echo "status=$?"
 
+--- cd -1 is an illegal option and cd +1 a pathname, not a stack entry (#415)
+d=$(mktemp -d); cd -P "$d"; d=$PWD; mkdir a +1; cd a; cd ..; cd -1 2>/dev/null; echo "status=$? ${PWD#$d}"; cd +1; echo "status=$? ${PWD#$d}"
+
 --- cd - prints where it went and swaps OLDPWD
 d=$(mktemp -d); cd -P "$d"; d=$PWD; mkdir -p a b; cd a; cd ../b; cd - > "$d/printed"; read line < "$d/printed"; echo "printed=${line#$d} pwd=${PWD#$d} oldpwd=${OLDPWD#$d}"
 

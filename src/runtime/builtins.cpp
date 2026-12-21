@@ -366,28 +366,103 @@ bool search_cdpath(const shell_state& state, std::string_view operand,
 	return true;
 }
 
-// zsh's pushdignoredups, then the push: an older copy of `dir` leaves the
-// stack before `dir` goes on top of it.
+// A pushd, popd or dirs diagnostic: `popd: message`, or zsh's
+// `(eval):popd:3: message` under zshdiagnostics.
+__attribute__((format(printf, 3, 4)))
+void stack_complain(const shell_state& state, std::string_view who, const char* fmt, ...) {
+	std::va_list args;
+	va_start(args, fmt);
+	if (state.opts().on(zsh_opt::opt::zshdiagnostics))
+		write_zsh_prefix(stderr, who);
+	else {
+		write_diagnostic_prefix(stderr);
+		std::fprintf(stderr, "%.*s: ", static_cast<int>(who.size()), who.data());
+	}
+	std::vfprintf(stderr, fmt, args);
+	va_end(args);
+	std::fputc('\n', stderr);
+}
+
+// `+N` counts from the top (0 is the working directory), `-N` from the bottom.
+// The index into the WHOLE stack, top included, or -1 when `arg` is not one or
+// is out of range; `is_index` says whether it was spelled as one at all.
+// zsh's pushdminus trades the two.
+long stack_index(const shell_state& state, std::string_view arg, size_t whole, bool& is_index) {
+	is_index = arg.size() >= 2 && (arg[0] == '+' || arg[0] == '-') &&
+	           arg.find_first_not_of("0123456789", 1) == std::string_view::npos;
+	if (!is_index)
+		return -1;
+	const numeric_result parsed = parse_integer(arg.substr(1), numeric_site::dir_stack_index);
+	if (parsed.status != numeric_parse::ok || static_cast<uint64_t>(parsed.value) >= whole)
+		return -1;
+	const auto n = static_cast<size_t>(parsed.value);
+	const bool from_top = (arg[0] == '+') != state.opts().on(zsh_opt::opt::pushdminus);
+	return from_top ? static_cast<long>(n) : static_cast<long>(whole - 1 - n);
+}
+
+// The push itself: `dir` goes on top of the stack.
 void push_directory(shell_state& state, const tl::string& dir) {
 	auto& stack = state.directory_stack();
-	if (state.opts().on(zsh_opt::opt::pushdignoredups)) [[unlikely]] {
-		for (size_t k = 0; k < stack.size(); ++k) {
-			if (stack[k] == dir) {
-				stack.erase(stack.begin() + static_cast<std::ptrdiff_t>(k));
-				break;
-			}
+	stack.insert(stack.begin(), dir);
+}
+
+// zsh's pushdignoredups, as its cd_new_pwd applies it after every move cd,
+// pushd and popd make, once the stack has settled: the first entry naming the
+// new working directory leaves the stack. Only that one - a stack that held
+// copies before the option was set keeps the rest, as zsh's does.
+void drop_pwd_copy(shell_state& state, std::string_view pwd) {
+	if (!state.opts().on(zsh_opt::opt::pushdignoredups)) [[likely]]
+		return;
+	auto& stack = state.directory_stack();
+	for (size_t k = 0; k < stack.size(); ++k) {
+		if (stack[k] == pwd) {
+			stack.erase(stack.begin() + static_cast<std::ptrdiff_t>(k));
+			return;
 		}
 	}
-	stack.insert(stack.begin(), dir);
+}
+
+// The same for pushd and popd, which read the new directory back.
+void drop_pwd_copy(shell_state& state) {
+	if (state.opts().on(zsh_opt::opt::pushdignoredups)) [[unlikely]]
+		drop_pwd_copy(state, state.logical_working_directory());
+}
+
+// A word cd takes as a stack entry, `+N` or `-N`, unless posixcd.
+bool is_stack_word(const char* word) noexcept {
+	return (word[0] == '+' || word[0] == '-') && word[1] != '\0' &&
+	       std::strspn(word + 1, "0123456789") == std::strlen(word + 1);
 }
 
 // `cd` itself. `stack_move` is pushd's and popd's own move, which autopushd
 // leaves alone: they keep the stack themselves.
 builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
+	// zsh's `cd +N` and `cd -N` (#415): an entry of the directory stack, unless
+	// posixcd (on in the sh, ksh and bash presets), where `+1` is a pathname
+	// and `-1` an option as POSIX has it. A `-N` among the option words ends
+	// them, as zsh's parse skips an invalid option: it is hidden from the
+	// parser for the one call, and then it is the operand.
+	const bool stack_words = !stack_move && !state.opts().on(zsh_opt::opt::posixcd);
+	char** stack_word = nullptr;
+	if (stack_words) {
+		for (char** w = argv + 1; *w != nullptr && (*w)[0] == '-' && (*w)[1] != '\0'; ++w) {
+			if (std::strcmp(*w, "--") == 0)
+				break;
+			if (is_stack_word(*w)) {
+				stack_word = w;
+				break;
+			}
+		}
+	}
+	char* const hidden = stack_word != nullptr ? *stack_word : nullptr;
+	if (stack_word != nullptr)
+		*stack_word = nullptr;
 	// cd-p.tst's 'the last option wins' is `cd -P -L -PL`, whose answer is -L; the
 	// table is shared in shape with `pwd`, which has the same pair and the same
 	// tie-break, and differs only by the row for -e.
 	const auto parsed = args::parse(kCd, argv);
+	if (stack_word != nullptr)
+		*stack_word = hidden;
 	if (parsed.err)
 		return {report_option_error("cd", parsed.err)};
 	// zsh words a failed cd as it words every failed call, and answers 1.
@@ -421,7 +496,23 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 	tl::string operand;       // what the user asked for, for the diagnostic
 	tl::string curpath;       // POSIX's curpath, which may come from CDPATH
 	bool announce = false;     // POSIX: some forms WRITE the new directory
-	if (argv[at] == nullptr) {
+	long from_stack = -1;      // `cd ±N`: the entry, the working directory being 0
+	if (argv[at] != nullptr && stack_words && is_stack_word(argv[at])) [[unlikely]] {
+		// pushd's own index, pushdminus and all; zsh's words when there is no
+		// such entry, and its 1.
+		bool is_index = false;
+		const auto& stack = state.directory_stack();
+		from_stack = stack_index(state, argv[at], stack.size() + 1, is_index);
+		if (from_stack < 0) {
+			stack_complain(state, "cd", "no such entry in dir stack");
+			return {1};
+		}
+		operand = from_stack == 0 ? state.logical_working_directory()
+		                          : stack[static_cast<size_t>(from_stack - 1)];
+		curpath = operand;
+		// zsh writes where the entry took it, at a prompt only.
+		announce = state.interactive();
+	} else if (argv[at] == nullptr) {
 		std::string_view home;
 		if (!state.lookup("HOME", home) || home.empty()) {
 			report("cd: HOME not set");
@@ -555,8 +646,26 @@ builtin_result cd_to(shell_state& state, char** argv, bool stack_move) {
 	if (status == 0 && pwd_unknown && require_pwd)
 		status = 1;
 	// zsh's autopushd: a cd pushes the directory it left, as pushd would.
-	if (!stack_move && !previous_pwd.empty() && state.opts().on(zsh_opt::opt::autopushd)) [[unlikely]]
+	const bool auto_push = state.opts().on(zsh_opt::opt::autopushd);
+	if (from_stack >= 0) [[unlikely]] {
+		// `cd ±N` takes its entry out of the stack. zsh's bin_cd puts the old
+		// directory on top first and, without autopushd, takes the top off
+		// again afterwards: for `+0`, whose entry IS that old directory, what
+		// leaves is the entry below it.
+		auto& stack = state.directory_stack();
+		if (from_stack > 0)
+			stack.erase(stack.begin() + (from_stack - 1));
+		if (auto_push) {
+			if (from_stack > 0 && !previous_pwd.empty())
+				push_directory(state, previous_pwd);
+		} else if (from_stack == 0 && !stack.empty()) {
+			stack.erase(stack.begin());
+		}
+	} else if (!stack_move && !previous_pwd.empty() && auto_push) [[unlikely]] {
 		push_directory(state, previous_pwd);
+	}
+	if (!stack_move)
+		drop_pwd_copy(state, next_pwd);
 	// `chpwd` and `chpwd_functions` (#368), in every shell and not only at a
 	// prompt, as zsh runs them from cd itself - `cd .` included, `cd -q` not.
 	// Their status is not cd's, unless the shell is leaving from inside one.
@@ -1005,23 +1114,6 @@ builtin_result change_directory(shell_state& state, const tl::string& dir) {
 	return {cd_to(state, argv, true).status != 0 ? 1 : 0};
 }
 
-// A pushd, popd or dirs diagnostic: `popd: message`, or zsh's
-// `(eval):popd:3: message` under zshdiagnostics.
-__attribute__((format(printf, 3, 4)))
-void stack_complain(const shell_state& state, std::string_view who, const char* fmt, ...) {
-	std::va_list args;
-	va_start(args, fmt);
-	if (state.opts().on(zsh_opt::opt::zshdiagnostics))
-		write_zsh_prefix(stderr, who);
-	else {
-		write_diagnostic_prefix(stderr);
-		std::fprintf(stderr, "%.*s: ", static_cast<int>(who.size()), who.data());
-	}
-	std::vfprintf(stderr, fmt, args);
-	va_end(args);
-	std::fputc('\n', stderr);
-}
-
 // Whether pushd and popd print the stack after a move: interactively, unless
 // pushdsilent.
 bool stack_announced(const shell_state& state) noexcept {
@@ -1049,23 +1141,6 @@ void put_directory(output_sink& out, std::string_view dir, const shell_state& st
 		return;
 	}
 	out.put(dir);
-}
-
-// `+N` counts from the top (0 is the working directory), `-N` from the bottom.
-// The index into the WHOLE stack, top included, or -1 when `arg` is not one or
-// is out of range; `is_index` says whether it was spelled as one at all.
-// zsh's pushdminus trades the two.
-long stack_index(const shell_state& state, std::string_view arg, size_t whole, bool& is_index) {
-	is_index = arg.size() >= 2 && (arg[0] == '+' || arg[0] == '-') &&
-	           arg.find_first_not_of("0123456789", 1) == std::string_view::npos;
-	if (!is_index)
-		return -1;
-	const numeric_result parsed = parse_integer(arg.substr(1), numeric_site::dir_stack_index);
-	if (parsed.status != numeric_parse::ok || static_cast<uint64_t>(parsed.value) >= whole)
-		return -1;
-	const auto n = static_cast<size_t>(parsed.value);
-	const bool from_top = (arg[0] == '+') != state.opts().on(zsh_opt::opt::pushdminus);
-	return from_top ? static_cast<long>(n) : static_cast<long>(whole - 1 - n);
 }
 
 void print_stack(shell_state& state, bool full) {
@@ -1165,8 +1240,10 @@ builtin_result builtin_pushd(shell_state& state, char** argv) {
 			stack_complain(state, "pushd", "%s: no such entry in dir stack", argv[i]);
 			return {1};
 		}
-		if (rotate == 0)
+		if (rotate == 0) {
+			drop_pwd_copy(state);
 			return {0};
+		}
 		// `+N`: rotate so entry N is on top; the ones above it go to the bottom.
 		tl::vector<tl::string> whole;
 		whole.reserve(stack.size() + 1);
@@ -1181,6 +1258,7 @@ builtin_result builtin_pushd(shell_state& state, char** argv) {
 		stack.clear();
 		for (size_t k = 1; k < whole.size(); ++k)
 			stack.push_back(std::move(whole[k]));
+		drop_pwd_copy(state);
 		if (stack_announced(state))
 			print_stack(state, false);
 		return moved_directory(state);
@@ -1194,6 +1272,7 @@ builtin_result builtin_pushd(shell_state& state, char** argv) {
 		return moved;
 	}
 	push_directory(state, here);
+	drop_pwd_copy(state);
 	if (stack_announced(state))
 		print_stack(state, false);
 	return moved_directory(state);
@@ -1218,6 +1297,7 @@ builtin_result builtin_popd(shell_state& state, char** argv) {
 		if (at > 0) {
 			// Removing an entry below the top does not move.
 			stack.erase(stack.begin() + (at - 1));
+			drop_pwd_copy(state);
 			if (stack_announced(state))
 				print_stack(state, false);
 			return {0};
@@ -1228,6 +1308,7 @@ builtin_result builtin_popd(shell_state& state, char** argv) {
 	if (moved.status != 0)
 		return moved;
 	stack.erase(stack.begin());
+	drop_pwd_copy(state);
 	if (stack_announced(state))
 		print_stack(state, false);
 	return moved_directory(state);

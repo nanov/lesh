@@ -282,6 +282,7 @@ enum class opt : uint8_t {
 	pushdminus,           // pushd's and popd's `+N` and `-N` trade meanings
 	pushdsilent,          // pushd and popd never print the stack
 	pushdtohome,          // `pushd` without an operand is `pushd $HOME`
+	posixcd,              // `cd +N` and `cd -N` are not stack entries (#415)
 	// Pathname expansion's, read once a word has proved to be a pattern.
 	globdots,             // `*` matches a leading `.`
 	markdirs,             // a matched directory gets a trailing `/`
@@ -316,7 +317,7 @@ inline constexpr std::array<std::string_view, static_cast<size_t>(opt::count_)> 
 	"bsdecho", "octalzeroes", "cprecedences", "nomatch", "nullglob",
 	"cshnullglob", "equals", "shortloops", "shortrepeat", "basharrays", "zsharithmetic",
 	"autocd", "autopushd", "cdablevars", "chasedots", "chaselinks", "pushdignoredups",
-	"pushdminus", "pushdsilent", "pushdtohome", "globdots", "markdirs", "numericglobsort",
+	"pushdminus", "pushdsilent", "pushdtohome", "posixcd", "globdots", "markdirs", "numericglobsort",
 	"errreturn", "printexitvalue", "appendcreate", "braceccl", "rcexpandparam", "rcquotes",
 	"aliases", "localloops", "posixtraps", "extendedglob", "kshglob", "bareglobqual",
 	"badpattern", "clobberempty", "shnullcmd", "kshzerosubscript", "globassign",
