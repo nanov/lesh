@@ -4305,6 +4305,42 @@ int tree_walking_executor::run_function_definition(const tree& t, node_index n) 
 	return 0;
 }
 
+// A call to a function with a sticky emulation or a flag, or made inside a
+// `functions -T` trace. `functions -t` (zsh's PM_TAGGED) runs the body under
+// xtrace; `-T` (PM_TAGGED_LOCAL) traces the body and the anonymous functions
+// in it, and no named function it calls that is not traced itself, which
+// `_local_trace` says. Out of line: most calls have none of it.
+[[gnu::cold, gnu::noinline]] void tree_walking_executor::enter_flagged_function(
+	const shell_state::function_definition& target, const char* name, uint32_t& caller_sticky,
+	bool& sticky, int& caller_trace) {
+	if (target.sticky != 0) {
+		caller_sticky = _state.current_sticky();
+		sticky = target.sticky != caller_sticky;
+		if (sticky)
+			_state.install_sticky(target.sticky);
+	}
+	if ((target.flags & (shell_state::function_traced | shell_state::function_traced_local)) != 0) {
+		if (!_state.opts().trace) {
+			caller_trace = 0;
+			_state.mutable_opts().trace = true;
+		}
+		_local_trace = (target.flags & shell_state::function_traced_local) != 0;
+	} else if (_local_trace && std::string_view{name} != "(anon)") {
+		caller_trace = 1;
+		_state.mutable_opts().trace = false;
+		_local_trace = false;
+	}
+}
+
+// One more than the line a traced call of a function whose body is not `{ }`
+// reports - its caller's, as zsh's `+f:4> g` - and 0 for a `{ }` body.
+[[gnu::cold, gnu::noinline]] uint32_t tree_walking_executor::traced_fixed_line(
+	const shell_state::function_definition& target) const {
+	if ((*target.tree)[target.body].kind == node_kind::brace_group)
+		return 0;
+	return _state.zsh_frame_now().relative(_state.where().line) + 1;
+}
+
 bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>& argv,
                                              int& status,
                                              const shell_state::function_definition* known) {
@@ -4408,34 +4444,14 @@ bool tree_walking_executor::try_run_function(const tree&, tl::arena_array<char*>
 	// itself; `_local_trace` says the trace is that one.
 	int caller_trace = -1;
 	const bool caller_local = _local_trace;
-	if ((target.sticky | target.flags) != 0) [[unlikely]] {
-		if (target.sticky != 0) {
-			caller_sticky = _state.current_sticky();
-			sticky = target.sticky != caller_sticky;
-			if (sticky)
-				_state.install_sticky(target.sticky);
-		}
-		if ((target.flags & (shell_state::function_traced | shell_state::function_traced_local)) !=
-		    0) {
-			if (!_state.opts().trace) {
-				caller_trace = 0;
-				_state.mutable_opts().trace = true;
-			}
-			_local_trace = (target.flags & shell_state::function_traced_local) != 0;
-		}
-	} else if (_local_trace && std::string_view{argv[0]} != "(anon)") [[unlikely]] {
-		caller_trace = 1;
-		_state.mutable_opts().trace = false;
-		_local_trace = false;
-	}
+	if (((target.sticky | target.flags) != 0) | caller_local) [[unlikely]]
+		enter_flagged_function(target, argv[0], caller_sticky, sticky, caller_trace);
 	{
 		// zsh names the function and counts lines from its definition - except
 		// for a body that is not `{ }`, which reports its caller's line.
 		shell_state::zsh_frame named{argv[0], target.tree->first_line()};
-		if (_state.opts().trace &&
-		    (*target.tree)[target.body].kind != node_kind::brace_group) [[unlikely]] {
-			named.fixed_line = _state.zsh_frame_now().relative(_state.where().line) + 1;
-		}
+		if (_state.opts().trace) [[unlikely]]
+			named.fixed_line = traced_fixed_line(target);
 		const zsh_frame_guard frame{_state, named};
 		const argzero_guard zero{_state, argv[0]};
 		status = run_node(*target.tree, target.body);
@@ -5724,12 +5740,6 @@ std::string_view tree_walking_executor::expand_assignment(std::string_view text,
 //
 // Handed the name and the value apart (#326): joining them to `NAME=value` only
 // to find the `=` again was a copy and a scan per assignment.
-// zsh's `2=x` and `3+=y`: a positional parameter by its number (#395). Only
-// zsh's grammar reads such a word as an assignment.
-bool tree_walking_executor::is_positional_name(std::string_view name) noexcept {
-	return !name.empty() && name[0] >= '1' && name[0] <= '9';
-}
-
 [[gnu::cold]] bool tree_walking_executor::assign_positional(std::string_view name,
                                                             std::string_view value, bool append) {
 	const numeric_result parsed = parse_integer(name, numeric_site::positional_parameter_index);
@@ -6468,9 +6478,7 @@ int tree_walking_executor::apply_assignments_in_order(const tree& t, node_index 
 		const node_index child = t.child_of(self, i);
 		const node_kind kind = t[child].kind;
 		if (kind == node_kind::assignment) {
-			static constexpr int kGlobAssign = zsh_opt::row("globassign");
-			static_assert(kGlobAssign >= 0);
-			if (_state.zsh_option_on(static_cast<size_t>(kGlobAssign))) [[unlikely]] {
+			if (_state.opts().on(zsh_opt::opt::globassign)) [[unlikely]] {
 				if (const int globbed = glob_assignment(t.text_of(t[child]), blocks, traced);
 				    globbed >= 0) {
 					if (globbed != 0)

@@ -473,6 +473,9 @@ private:
 	// could have changed the table (#326); nullptr looks it up here.
 	bool try_run_function(const syntax::tree& t, tl::arena_array<char*>& argv, int& status,
 	                      const shell_state::function_definition* known = nullptr);
+	void enter_flagged_function(const shell_state::function_definition& target, const char* name,
+	                            uint32_t& caller_sticky, bool& sticky, int& caller_trace);
+	[[nodiscard]] uint32_t traced_fixed_line(const shell_state::function_definition& target) const;
 	bool consume_loop_flow(bool& should_break);
 	// Parses and runs source in this environment. Used by `eval`, `.` and a trap
 	// body.
@@ -854,7 +857,11 @@ private:
 	                                          std::string_view head, std::string_view name,
 	                                          size_t eq, expander& ex, tl::arena_blocks& blocks,
 	                                          tl::arena_array<std::string_view>& traced);
-	[[nodiscard]] static bool is_positional_name(std::string_view name) noexcept;
+	// zsh's `2=x` and `3+=y`: a positional parameter by its number (#395). Only
+	// zsh's grammar reads such a word as an assignment.
+	[[nodiscard]] static bool is_positional_name(std::string_view name) noexcept {
+		return !name.empty() && static_cast<unsigned char>(name[0] - '1') < 9;
+	}
 	[[nodiscard]] bool assign_positional(std::string_view name, std::string_view value,
 	                                     bool append);
 	[[nodiscard]] std::string_view traced_list(std::string_view head,
