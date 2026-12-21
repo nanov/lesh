@@ -721,9 +721,11 @@ section left open:
   detail the completer has is the origin (`builtin`, `function`,
   `alias`). Options and branches wait for sources that produce them.
 - **Keys** are the `pager` layer's, which is unrenamed. Up and Down move.
-  Tab moves on, or takes the candidate when only one is left. Enter takes
-  the selection only after a move and runs the line otherwise (B6). Esc
-  closes. Typing re-lists, and a re-list forgets the move. "Esc closes
+  Tab and Shift-Tab move, wrapping, and count as a move; with one candidate
+  no popup opens, because the completion inserts it. Enter takes
+  the selection by the `enter` setting (B6). Esc and Ctrl-E abort and leave
+  the line as it was; Ctrl-Y takes the highlighted row (Tab never accepts). Typing re-lists, and
+  a re-list forgets the move and follows `preselect`. "Esc closes
   until the next word" needs nothing more without `auto`, which is not
   built.
 - **The selection band** covers the list area. The popup's one-cell
@@ -973,9 +975,17 @@ B6. **Popup as-you-type details.** *Recommend:*
     - `auto = false` by default (owner: Tab);
     - with `auto = true`, open after 2 typed characters of a word, with no
       timer (the async lane is the debounce);
-    - Enter accepts only when the user moved the selection; otherwise Enter
-      runs the line (cmp's `select = false`), so a habitual Enter never
-      inserts an unseen candidate;
+    - two options (owner, 2026-12-21). `preselect` (default true) says
+      whether the first row is highlighted on open; false is cmp's
+      `select = false`: Down or Tab highlights the first entry, Up the last,
+      and a typed re-list goes back to nothing. `enter` (default `moved`):
+      `moved` inserts only after the user moved the highlight, `accept`
+      inserts the highlighted row if any, `line` always runs the line. With
+      nothing highlighted Enter runs the line in every mode, so a habitual
+      Enter never inserts an unseen candidate;
+    - abort: Esc and Ctrl-E close the popup and leave the line as it was
+      when it opened (the popup writes nothing while moving); Ctrl-Y takes
+      the highlighted row; an inserted candidate is undone in one step;
     - Tab accepts or cycles, and Esc closes until the next word.
 B7. **Where the history query lives.** On the edit line (today's Ctrl-R) or in
     the panel (atuin). *Recommend:* an action option; `history_up` defaults to

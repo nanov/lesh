@@ -826,14 +826,14 @@ bool setting_value(lua_State* L, int index, const char*& bytes, size_t& length) 
 // What a reload rolls back to: every setting's value, by name, in fixed
 // storage (the longest value is `insensitive`).
 struct completion_snapshot {
-	static constexpr size_t kSettings = 6;
+	static constexpr size_t kSettings = 8;
 	static constexpr size_t kLongest = 16;
 	char values[kSettings][kLongest] = {};
 	size_t lengths[kSettings] = {};
 };
 
 constexpr const char* kCompletionSettingNames[completion_snapshot::kSettings] = {
-	"case", "fuzzy", "menu", "colors", "groups", "dirs_first",
+	"case", "fuzzy", "menu", "colors", "groups", "dirs_first", "preselect", "enter",
 };
 
 void remember_completion(journal& j, lesh_registry* reg) {

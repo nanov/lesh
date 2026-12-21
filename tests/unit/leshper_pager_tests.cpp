@@ -303,7 +303,7 @@ TEST(LeshperPagerKeymap, ThePagerActionsAreAllRegistered) {
 	state s;
 	registry& reg = context_of(s).actions();
 	for (const char* name : {"pager_next", "pager_previous", "pager_next_row",
-	                         "pager_previous_row", "pager_accept", "pager_close",
+	                         "pager_previous_row", "pager_accept", "pager_close", "pager_confirm",
 	                         "pager_self_insert", "pager_backspace",
 	                         "pager_show_completions", "pager_show_history_matches",
 	                         "pager_show_suggestions"}) {

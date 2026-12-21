@@ -1605,7 +1605,7 @@ TEST_F(AllocationTest, AKeyInTheCompletionPopupAllocatesNothing) {
 	for (int i = 0; i < 14; ++i)
 		key(named_key::up);
 	ASSERT_TRUE(s.pager.open);
-	ASSERT_TRUE(s.pager.moved) << "the keys did not reach the popup";
+	ASSERT_FALSE(s.pager.unselected) << "the keys did not reach the popup";
 	ASSERT_NE(reused.popup_rect.rows, 0u) << "no popup was drawn; nothing is measured";
 
 	const size_t counted = mallocs_during([&] {

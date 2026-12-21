@@ -731,6 +731,8 @@ int32_t lesh_complete(lesh_editor* editor, size_t* count_out);
  *   colors      ls | none                                (ls)
  *   groups      true | false                             (false)
  *   dirs_first  true | false                             (false)
+ *   preselect   true | false                             (true)
+ *   enter       moved | accept | line                    (moved)
  *
  * `_check` is pure: LESH_OK for a value the setting takes, LESH_ERR_NOTFOUND
  * for a name that is no setting, LESH_ERR_INVAL for a value it does not take.
@@ -1407,11 +1409,15 @@ int32_t lesh_pager_show(lesh_editor* editor);
  * LESH_ERR_INVAL for an empty or reversed range. */
 int32_t lesh_pager_span(lesh_editor* editor, size_t start, size_t end);
 
-/* Whether the user MOVED the selection since the pager opened or was last
- * re-listed (#381, ADR-0023 B6): the completion popup's Enter accepts only
- * then, and runs the line otherwise. `*moved_out` is 1 or 0.
+/* Whether the user MOVED the highlight since the pager opened or was last
+ * re-listed (#381, ADR-0023 B6). `*moved_out` is 1 or 0.
  * LESH_ERR_NOTFOUND when the pager is not showing. */
 int32_t lesh_pager_moved(lesh_editor* editor, int32_t* moved_out);
+
+/* The popup's Enter rule (#381): 0 `moved`, 1 `accept`, 2 `line`, as the
+ * `enter` completion setting held when the pager opened. LESH_ERR_NOTFOUND
+ * when the pager is not showing. */
+int32_t lesh_pager_enter(lesh_editor* editor, uint32_t* enter_out);
 
 /* Which menu the showing pager is (#381): one of the LESH_PAGER_MENU_*
  * constants, numbered as `lesh.complete{ menu }`'s values. A pager a client

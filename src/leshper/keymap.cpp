@@ -982,6 +982,10 @@ void keymap_registry::install_defaults() {
 	bind_notation(*pager_map, "<C-j>", "pager_accept");
 	bind_notation(*pager_map, "<Esc>", "pager_close");
 	bind_notation(*pager_map, "<C-g>", "pager_close");
+	// nvim-cmp's abort and confirm (#381): Ctrl-E closes the popup with the line
+	// as it was, Ctrl-Y takes the highlighted row whatever Enter would do.
+	bind_notation(*pager_map, "<C-e>", "pager_close");
+	bind_notation(*pager_map, "<C-y>", "pager_confirm");
 	// Three spellings of Backspace, the same three every other default table
 	// carries. An ordinary buffer backspace plus the re-run since #230 - the
 	// filter-drop it used to mean went with the filter.

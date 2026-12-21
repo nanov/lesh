@@ -63,13 +63,11 @@ bool is_popup(lesh_editor* editor) {
 	return lesh_pager_menu(editor, &menu) == LESH_OK && menu == LESH_PAGER_MENU_POPUP;
 }
 
-// Tab in the completion popup (#381) moves on, or takes the only candidate:
-// moving on a list of one goes nowhere, and Tab is how a completion finishes.
+// Tab moves on, wrapping, in every menu. In the completion popup (#381) it is
+// a move like Down: from nothing highlighted it picks the first entry, and it
+// counts for `enter = "moved"`. A lone candidate never opens a popup, because
+// F-30 inserts it directly.
 int32_t pager_next(lesh_editor* editor, const lesh_invocation* how, void*) {
-	size_t count = 0;
-	if (is_popup(editor) && lesh_pager_status(editor, nullptr, &count, nullptr) == LESH_OK
-	    && count == 1)
-		return lesh_pager_accept(editor);
 	return move_by(editor, how, 1, LESH_PAGER_BY_CANDIDATE);
 }
 
@@ -92,12 +90,20 @@ int32_t pager_previous_row(lesh_editor* editor, const lesh_invocation* how, void
 // F-30's common-prefix insertion also reads it. Two copies of the trailing-byte
 // rule would be two answers to "does a directory get a slash".
 int32_t pager_accept(lesh_editor* editor, const lesh_invocation* how, void*) {
-	// THE POPUP'S ENTER (#381, ADR-0023 B6): it takes the selection only after
-	// the user moved it. Before that the popup is something that appeared, not
-	// something chosen from, and Enter runs the line.
-	int32_t moved = 1;
-	if (is_popup(editor) && lesh_pager_moved(editor, &moved) == LESH_OK && moved == 0)
-		return give_the_key_back(editor, how);
+	// THE POPUP'S ENTER (#381, ADR-0023 B6), by the `enter` setting: `line`
+	// never takes the row, `moved` takes it only after a move, `accept` takes
+	// whatever is highlighted. With nothing highlighted Accept finds nothing
+	// below and Enter is the line's in every mode.
+	if (is_popup(editor)) {
+		uint32_t rule = 0;
+		int32_t moved = 1;
+		if (lesh_pager_enter(editor, &rule) == LESH_OK) {
+			if (rule == 2)
+				return give_the_key_back(editor, how);
+			if (rule == 0 && lesh_pager_moved(editor, &moved) == LESH_OK && moved == 0)
+				return give_the_key_back(editor, how);
+		}
+	}
 	const int32_t status = lesh_pager_accept(editor);
 	if (status != LESH_ERR_NOTFOUND)
 		return status;
@@ -109,6 +115,13 @@ int32_t pager_accept(lesh_editor* editor, const lesh_invocation* how, void*) {
 	    && selected == SIZE_MAX)
 		return give_the_key_back(editor, how);
 	return LESH_OK;
+}
+
+// Ctrl-Y (#381): takes the highlighted row whatever `enter` says, and does
+// nothing when none is highlighted.
+int32_t pager_confirm(lesh_editor* editor, const lesh_invocation*, void*) {
+	const int32_t status = lesh_pager_accept(editor);
+	return status == LESH_ERR_NOTFOUND ? LESH_OK : status;
 }
 
 int32_t pager_close(lesh_editor* editor, const lesh_invocation*, void*) {
@@ -444,6 +457,7 @@ constexpr builtin builtins[] = {
 	{"pager_previous_row", pager_previous_row},
 	{"pager_accept", pager_accept},
 	{"pager_close", pager_close},
+	{"pager_confirm", pager_confirm},
 	{"pager_self_insert", pager_self_insert},
 	{"pager_backspace", pager_backspace},
 	{"pager_show_completions", pager_show_completions},
