@@ -19,6 +19,8 @@
 #include "fiber/scheduler.h"
 #include "leshnici/leshnici.h"
 #include "leshper/abi.h"
+#include "leshper/blit.h"
+#include "leshper/surface.h"
 #include "leshper/registry.h"
 #include "leshper/editor.h"
 #include "leshper/keymap.h"
@@ -593,6 +595,57 @@ void bench_editor() {
 // one `render` through the loop, over twelve candidates on an 80x40 screen.
 // Once with the menu below the line, once with the completion popup, so the
 // two compare like with like.
+// THE BLITTER ALONE (#395): a twelve-row popup-shaped frame - a reverse,
+// coloured selection, bold underlined match text, a dimmed description - with
+// the selection moving down one row and back, as `update` sees a menu key; and
+// the whole frame painted, as an open does. No layout and no write, so the
+// rows price the diff and the SGR switches and nothing else.
+void bench_blit() {
+	std::printf("\nblitter (popup-shaped 40x12 frame, ns per op, median of 5)\n");
+	using leshper::attribute;
+	using leshper::color;
+	using leshper::style;
+	leshper::cluster_pool pool;
+	const auto frame = [&](std::uint16_t selected) {
+		leshper::surface made{40, 12};
+		const style frame_pen{color::of_index(2), color::of_index(8), attribute::none};
+		const style hit{color::of_default(), color::of_default(),
+		                attribute::bold | attribute::underline};
+		const style tail{color::of_index(244), color::of_default(), attribute::dim};
+		for (std::uint16_t row = 0; row < 12; ++row) {
+			const bool on = row == selected;
+			const style sel{color::of_index(2), on ? color::of_index(8) : color::of_default(),
+			                on ? attribute::reverse : attribute::none};
+			std::uint16_t at = made.write(pool, row, 0, " c", sel);
+			at = static_cast<std::uint16_t>(at + made.write(pool, row, at, " ", frame_pen));
+			at = static_cast<std::uint16_t>(at + made.write(pool, row, at, "ch", hit));
+			at = static_cast<std::uint16_t>(at + made.write(pool, row, at, "eckout", style{}));
+			(void)made.write(pool, row, static_cast<std::uint16_t>(at + 4), "switch branches", tail);
+		}
+		return made;
+	};
+	const leshper::surface first = frame(0);
+	const leshper::surface second = frame(1);
+	const leshper::blitter blit{pool};
+	tl::small_string out;
+	bool down = true;
+	const auto move = [&] {
+		out.clear();
+		blit.update_into(down ? first : second, down ? second : first, out);
+		down = !down;
+		benchmark_sink += static_cast<int>(out.size());
+	};
+	std::printf("  %-40s %12.1f ns  (%zu bytes)\n", "update (selection moves)",
+	            median_ns(200000, move), out.size());
+	const auto paint = [&] {
+		out.clear();
+		blit.paint_into(first, out);
+		benchmark_sink += static_cast<int>(out.size());
+	};
+	std::printf("  %-40s %12.1f ns  (%zu bytes)\n", "paint (whole frame)", median_ns(50000, paint),
+	            out.size());
+}
+
 void bench_menu(std::string_view only) {
 	std::printf("\nmenu key (step + render, ns per key, median of 5)\n");
 	const auto menu_row = [](const char* name, leshper::complete_menu menu) {
@@ -1167,6 +1220,11 @@ int main(int argc, char** argv) {
 	// `lesh_bench typeahead [bytes]` runs the terminal read path alone (#264).
 	if (argc > 1 && std::string_view{argv[1]} == "typeahead") {
 		bench_typeahead(argc > 2 && std::string_view{argv[2]} == "bytes");
+		return 0;
+	}
+	// `lesh_bench blit` runs the blitter rows alone (#395).
+	if (argc > 1 && std::string_view{argv[1]} == "blit") {
+		bench_blit();
 		return 0;
 	}
 	// `lesh_bench menu` runs the menu-key rows alone (#381).
