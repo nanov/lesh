@@ -1111,7 +1111,8 @@ The questions below were put to the owner. The answers:
   comes back exactly when it closes. Nothing scrolls. This needs a terminal
   that can be read back, and today that is Rex: lesh reads the rows above the
   prompt once per prompt (GHOSTSNP, falling back to `format vt`), paints the
-  popup at absolute rows inside `?2026` with DECSC/DECRC, and on close reads
+  popup at absolute rows with DECSC/DECRC, as a frame of its own (inside
+  `?2026` when the terminal takes it, #411), and on close reads
   the screen again to find the popup before restoring: in place, `k` rows
   higher if output scrolled meanwhile, or not at all if it is gone. A resize
   drops the saved rows. There is **no setting**: detection is automatic (the
@@ -1120,6 +1121,22 @@ The questions below were put to the owner. The answers:
   failure turns the path off for the session and leaves the placement above.
   The only switch is internal, for tests (`event_loop::install_save_under`).
   The code is `src/ui/rex/`.
+- **Every frame is one synchronized update (#411).** When the terminal says
+  it supports mode 2026, each frame lesh writes is wrapped in `CSI ? 2026 h`
+  ... `CSI ? 2026 l`: the editor's redraw with its highlight, autosuggestion,
+  menu, popup, panels and pickers, the clear-screen together with the prompt
+  painted on it, the erase before a bound function or a picker's command, and
+  each of the save-under's paints. The support comes from a DECRQM
+  `CSI ? 2026 $ p` in the startup query batch, ahead of the kitty query and
+  DA1, and its DECRPM answer is read asynchronously like the others: 1 or 2
+  turns the bracket on, 0, 4 or no answer leaves it off. Both markers go in
+  the frame's own buffer and the same `write(2)`, and a frame with nothing in
+  it writes neither. The one flag and the one helper are
+  `leshper::synchronized_output`, owned by `ui::terminal` so the mode manager
+  (#410) can take it over. The end marker also goes out with bracketed paste
+  off whenever the terminal is handed to a command and on the exit and
+  fatal-signal restore, so a frame cut short by a failed write never leaves
+  the screen frozen.
 - **B1, B3 and B8 decided as recommended.**
   - B1: the walk stays Up's default, and binding Up to the `history_up` action
     is the opt-in.
