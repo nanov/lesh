@@ -765,6 +765,19 @@ picture as before:
   on it first. The `lesh_picker_*` verbs wrap the panel verbs.
   `lesh_picker_open` opens `directories` over the caller's source, so it
   keeps the `picker` keymap its ABI comment promised.
+- **A built-in is never redefined** (owner, 2026-12-21).
+  `lesh_panel_define` on `history` or `directories` answers
+  `LESH_ERR_REFUSED`. Built-ins are configured through their option sets
+  (`lesh.panels.history{...}`), and a definition from the ABI would drop
+  the picker's look and lane. Step 5 decides whether the lane moves to
+  `want_panel`.
+- **The plain one-line list is painted directly.** A list of one-line rows
+  in one column, under a status header, with no frame, padding, scrollbar,
+  shadow or marker, is the picker's shape and is drawn every Ctrl-R
+  keystroke. `render_panel` paints it with the four pens it uses, reads the
+  chrome's fields in place, and writes each slice straight to the surface.
+  The oracle test holds it to #251's picture cell for cell, and the Ctrl-R
+  repaint costs what `render_picker`'s did (within 1% on the bench).
 - **No panel background** (`panel_config::background = false`). B11's
   `panel` pen has a background the picker never had, so a picker definition
   sends every role wearing it back to the terminal's. The list is

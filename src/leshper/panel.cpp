@@ -696,15 +696,16 @@ bool slots_used(const panel_definition& def, std::size_t from) noexcept {
 	return false;
 }
 
-chrome_box chrome_of(const panel_definition& def, const panel_chrome& chrome) noexcept {
+chrome_box chrome_of(const panel_definition& def, border_style border,
+                     const std::array<std::uint8_t, 4>& padding) noexcept {
 	chrome_box box;
-	const bool framed = chrome.border != border_style::none;
+	const bool framed = border != border_style::none;
 	const bool header = slots_used(def, 0);
 	const bool footer = slots_used(def, 3);
-	box.top = static_cast<std::uint16_t>((framed ? 1 : 0) + chrome.padding[0]);
-	box.right = static_cast<std::uint16_t>((framed ? 1 : 0) + chrome.padding[1]);
-	box.bottom = static_cast<std::uint16_t>((framed ? 1 : 0) + chrome.padding[2]);
-	box.left = static_cast<std::uint16_t>((framed ? 1 : 0) + chrome.padding[3]);
+	box.top = static_cast<std::uint16_t>((framed ? 1 : 0) + padding[0]);
+	box.right = static_cast<std::uint16_t>((framed ? 1 : 0) + padding[1]);
+	box.bottom = static_cast<std::uint16_t>((framed ? 1 : 0) + padding[2]);
+	box.left = static_cast<std::uint16_t>((framed ? 1 : 0) + padding[3]);
 	// Unframed, a header or footer is a row of its own (ADR-0023: "drawn in
 	// the border, or as rows when border = none").
 	if (!framed && header) {
@@ -716,6 +717,69 @@ chrome_box chrome_of(const panel_definition& def, const panel_chrome& chrome) no
 		box.footer_row = true;
 	}
 	return box;
+}
+
+chrome_box chrome_of(const panel_definition& def, const panel_chrome& chrome) noexcept {
+	return chrome_of(def, chrome.border, chrome.padding);
+}
+
+// The chrome fields that size and shape a panel, read from the theme's chrome
+// and the definition's override where they are - `resolve_chrome` without the
+// copy of every glyph, for the paths that run each paint.
+struct chrome_fields {
+	border_style border = border_style::none;
+	std::array<std::uint8_t, 4> padding{};
+	bool scrollbar = false;
+	bool shadow = false;
+	glyph_pair marker{};
+};
+
+chrome_fields chrome_fields_of(const panel_chrome& theme, const panel_chrome_override& over) noexcept {
+	chrome_fields out{theme.border, theme.padding, theme.scrollbar, theme.shadow, theme.marker};
+	const panel_chrome& v = over.values;
+	if ((over.set & panel_chrome_override::border) != 0)
+		out.border = v.border;
+	if ((over.set & panel_chrome_override::padding) != 0)
+		out.padding = v.padding;
+	if ((over.set & panel_chrome_override::scrollbar) != 0)
+		out.scrollbar = v.scrollbar;
+	if ((over.set & panel_chrome_override::marker) != 0)
+		out.marker = v.marker;
+	if ((over.set & panel_chrome_override::shadow) != 0)
+		out.shadow = v.shadow;
+	return out;
+}
+
+// Decimal `v` at `out`; answers the end. No printf: this is every Ctrl-R
+// repaint's header, and a format string's parse was a measurable share of it.
+char* put_decimal(char* out, std::size_t v) noexcept {
+	char digits[24];
+	int n = 0;
+	do {
+		digits[n++] = static_cast<char>('0' + v % 10);
+		v /= 10;
+	} while (v != 0);
+	while (n > 0)
+		*out++ = digits[--n];
+	return out;
+}
+
+// The status slot's suffix: "  no matches", or "  N/T" with N the selection.
+std::string_view status_text(char (&where)[64], const panel_paint& paint) noexcept {
+	const std::size_t total = paint.window == nullptr ? 0 : paint.window->total;
+	if (total == 0) {
+		constexpr std::string_view none = "  no matches";
+		std::memcpy(where, none.data(), none.size());
+		return std::string_view{where, none.size()};
+	}
+	const std::size_t at = paint.slot == nullptr ? 0 : paint.slot->selected + 1;
+	char* end = where;
+	*end++ = ' ';
+	*end++ = ' ';
+	end = put_decimal(end, at);
+	*end++ = '/';
+	end = put_decimal(end, total);
+	return std::string_view{where, static_cast<std::size_t>(end - where)};
 }
 
 const panel_view_def* view_of(const panel_paint& paint) noexcept {
@@ -860,15 +924,7 @@ struct painter {
 	// THE PICKER'S HEADER (#251): the label, then `  N/T` or `  no matches`,
 	// the second half formatted into `where` - every keystroke's repaint, so
 	// a stack buffer and two writes, never a string.
-	std::string_view status_suffix(char (&where)[64]) const {
-		const std::size_t total = paint.window == nullptr ? 0 : paint.window->total;
-		const std::size_t at = paint.slot == nullptr ? 0 : paint.slot->selected + 1;
-		const int length = total == 0 ? std::snprintf(where, sizeof(where), "  no matches")
-		                              : std::snprintf(where, sizeof(where), "  %zu/%zu", at, total);
-		return std::string_view{where, length > 0 ? std::min<std::size_t>(static_cast<std::size_t>(length),
-		                                                                   sizeof(where) - 1)
-		                                          : 0};
-	}
+	std::string_view status_suffix(char (&where)[64]) const { return status_text(where, paint); }
 
 	[[nodiscard]] static panel_role slot_role(panel_slot_kind kind, bool header) noexcept {
 		switch (kind) {
@@ -1303,6 +1359,138 @@ panel_size natural_of(const panel_paint& paint, const panel_tree& tree, const pa
 	return out;
 }
 
+// ---------------------------------------------------------------------------
+// THE PLAIN ONE-LINE LIST (ADR-0023 step 4): the picker's shape - one list of
+// one-line rows, one column, under a status header, with no frame, padding,
+// scrollbar, shadow or marker. Drawn every keystroke of a Ctrl-R, so it is
+// painted directly: the four pens it uses rather than every role's, the
+// chrome's few fields read where they are rather than the whole chrome copied,
+// and each slice straight onto the surface, whose right edge is the clip.
+// Cell for cell what the general painter draws for the same panel - the
+// oracle test in leshper_picker_tests.cpp holds both to #251's picture.
+// ---------------------------------------------------------------------------
+
+// One role's pen as `pens_for` resolves it: the theme's, the definition's own
+// style over it, and back to the terminal's background when the panel has
+// none and the role wears the panel's. `under` is the panel role's background
+// before that last step.
+style role_pen(const panel_paint& paint, panel_role role, bool clear, const color& under) {
+	const panel_pens& from = paint.pens == nullptr ? default_panel_pens() : *paint.pens;
+	style pen = from[role];
+	if (paint.theme != nullptr)
+		if (const std::uint32_t id = paint.definition->config.styles[static_cast<std::size_t>(role)];
+		    id != 0)
+			pen = paint.theme->over(id, pen);
+	if (clear && pen.bg == under)
+		pen.bg = color::of_default();
+	return pen;
+}
+
+bool is_plain_list(const panel_paint& paint) noexcept {
+	const panel_definition& def = *paint.definition;
+	if (paint.window == nullptr || def.views.empty())
+		return false;
+	const panel_view_def* view = view_of(paint);
+	if (view == nullptr || view->tree.nodes().size() != 1)
+		return false;
+	const panel_node& list = view->tree.nodes()[0];
+	if (list.kind != panel_component::list || !list.one_line || list.column_count != 0
+	    || list.numbers || list.kinds || list.multi_column || list.bottom)
+		return false;
+	if (def.slots[0].kind != panel_slot_kind::status)
+		return false;
+	for (std::size_t i = 1; i < def.slots.size(); ++i)
+		if (def.slots[i].kind != panel_slot_kind::none)
+			return false;
+	const chrome_fields fields = chrome_fields_of(
+		paint.chrome == nullptr ? default_panel_chrome : *paint.chrome, def.config.chrome);
+	return fields.border == border_style::none && fields.padding == std::array<std::uint8_t, 4>{}
+	       && !fields.scrollbar && !fields.shadow && fields.marker.pick(paint.ascii).empty();
+}
+
+void paint_plain_list(surface& into, cluster_pool& pool, const panel_paint& paint,
+                      std::uint16_t rows, std::uint16_t columns) {
+	const panel_definition& def = *paint.definition;
+	const panel_window& window = *paint.window;
+	const grapheme::width_policy& width = paint.width;
+	const bool clear = !def.config.background;
+	const color under = role_pen(paint, panel_role::panel, false, color{}).bg;
+	const style own = role_pen(paint, panel_role::panel, clear, under);
+	const style base = own;
+	if (!(base == blank_cell.pen))
+		for (std::uint16_t r = 0; r < rows; ++r)
+			clip_fill(into, rect{0, 0, rows, columns}, r, 0, columns, base);
+
+	const style header = layer_pen(role_pen(paint, panel_role::header, clear, under), base);
+	char where[64];
+	const std::string_view suffix = status_text(where, paint);
+	const std::uint16_t after = into.write(pool, 0, 0, window.label, header, width);
+	(void)into.write(pool, 0, after, suffix, header, width);
+
+	const std::size_t shown = std::min<std::size_t>(window.row_count(), rows - 1u);
+	if (shown == 0)
+		return;
+	const style selection = layer_pen(role_pen(paint, panel_role::selection, clear, under), base);
+	const style match = role_pen(paint, panel_role::match, clear, under);
+	const std::size_t selected =
+		paint.slot == nullptr ? static_cast<std::size_t>(-1) : paint.slot->selected;
+	for (std::size_t r = 0; r < shown; ++r) {
+		const auto line = static_cast<std::uint16_t>(1 + r);
+		const panel_row& row = window.row(r);
+		const panel_cell* cell = window.cell(row, 0);
+		if (row.header) {
+			if (cell != nullptr)
+				(void)into.write(pool, line, 0, cell->text, header, width);
+			continue;
+		}
+		const bool is_selected = window.first + r == selected;
+		const style& row_pen = is_selected ? selection : base;
+		if (is_selected)
+			clip_fill(into, rect{0, 0, rows, columns}, line, 0, columns, row_pen);
+		if (cell == nullptr)
+			continue;
+		style mine = own;
+		if (cell->style_id != 0 && paint.theme != nullptr)
+			mine = paint.theme->over(cell->style_id, mine);
+		const style pen = layer_pen(mine, row_pen);
+		style newline = pen;
+		if (!is_selected)
+			newline.attrs = newline.attrs | attribute::dim;
+		const style matched = layer_pen(match, pen);
+
+		// One line whatever the slice holds: a newline is a `↵`, a tab a space.
+		std::uint16_t at = 0;
+		const auto slice = [&](std::string_view text, const style& with) {
+			while (!text.empty() && at < columns) {
+				std::size_t stop = 0;
+				while (stop < text.size() && text[stop] != '\n' && text[stop] != '\t')
+					++stop;
+				if (stop > 0)
+					at = into.write(pool, line, at, text.substr(0, stop), with, width);
+				if (stop == text.size())
+					break;
+				at = text[stop] == '\n' ? into.write(pool, line, at, "↵", newline, width)
+				                        : into.write(pool, line, at, " ", with, width);
+				text.remove_prefix(stop + 1);
+			}
+		};
+		const std::string_view text{cell->text};
+		const panel_span* spans = window.spans_of(*cell);
+		std::size_t from = 0;
+		for (std::size_t s = 0; s < cell->span_count && at < columns; ++s) {
+			const std::size_t begin = std::min<std::size_t>(spans[s].start, text.size());
+			const std::size_t end = std::min<std::size_t>(spans[s].end, text.size());
+			if (begin > from)
+				slice(text.substr(from, begin - from), pen);
+			if (end > begin)
+				slice(text.substr(begin, end - begin), matched);
+			from = std::max(from, end);
+		}
+		if (from < text.size() && at < columns)
+			slice(text.substr(from), pen);
+	}
+}
+
 } // namespace
 
 panel_size measure_panel(const panel_paint& paint, std::uint16_t max_columns) {
@@ -1321,9 +1509,10 @@ panel_size measure_panel(const panel_paint& paint, std::uint16_t max_columns) {
 
 panel_size panel_chrome_size(const panel_definition& definition,
                              const panel_chrome& theme) noexcept {
-	const panel_chrome resolved = resolve_chrome(theme, definition.config.chrome);
-	const chrome_box box = chrome_of(definition, resolved);
-	const int shadow = resolved.shadow ? 1 : 0;
+	// The fields alone, not the whole chrome: the layout asks every paint.
+	const chrome_fields fields = chrome_fields_of(theme, definition.config.chrome);
+	const chrome_box box = chrome_of(definition, fields.border, fields.padding);
+	const int shadow = fields.shadow ? 1 : 0;
 	return panel_size{clamp_u16(box.top + box.bottom + shadow),
 	                  clamp_u16(box.left + box.right + shadow)};
 }
@@ -1342,6 +1531,10 @@ void render_panel(surface& into, cluster_pool& pool, const panel_paint& paint, s
 	into.resize(columns, rows);
 	if (paint.definition == nullptr || rows == 0 || columns == 0)
 		return;
+	if (is_plain_list(paint)) {
+		paint_plain_list(into, pool, paint, rows, columns);
+		return;
+	}
 	static const panel_tree no_tree;
 	const panel_view_def* view = view_of(paint);
 	painter p{into, pool, paint, view == nullptr ? no_tree : view->tree, pens_for(paint),
