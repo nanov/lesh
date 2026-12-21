@@ -129,7 +129,7 @@ def main():
                    help="NAME=VALUE that switches the phase's lane off")
     p.add_argument("--iterations", type=int, default=300)
     p.add_argument("--runs", type=int, default=5)
-    p.add_argument("--spare", type=int, default=64, help="processes allowed above the current count")
+    p.add_argument("--spare", type=int, default=256, help="processes allowed above the current count")
     p.add_argument("--check-only", action="store_true")
     args = p.parse_args()
     for path in (args.lesh, args.zsh):
