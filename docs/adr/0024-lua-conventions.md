@@ -1,6 +1,6 @@
 # ADR-0024: Lua conventions - one context, one handle shape, one dispatch path
 
-**Status:** Proposed (the API-visible names are the owner's to approve, #316)
+**Status:** Accepted (owner, 2026-12-21)
 **Date:** 2026-12-21
 
 Issue #316, the cleanup the Fable review of the LuaJIT step asked for. Builds
@@ -209,6 +209,16 @@ change does not collide with work in progress there.
    async providers on the reactor-fiber lane.
 4. **Reload token.** Section 6: `save`/`restore`/`discard` per registry, which
    the panel verbs adopt from their first version.
+
+## Owner decisions (2026-12-21)
+
+- **The handle API is a clean break.** `:close()` and `:alive()` everywhere,
+  with no aliases for `:off`, `:stop` or `:running`.
+- **LuaJIT is built with `LUAJIT_ENABLE_LUA52COMPAT`.** `table.pack`,
+  `table.unpack`, `__pairs`, `__ipairs` and `__len` on tables, the 5.2 `load`
+  and `xpcall`, and `coroutine.running()` answering the main coroutine and
+  `true` on the main thread. Measured on the release binary: hook, key and
+  reactor rows within noise, 224 bytes, no new import.
 
 ## Consequences
 

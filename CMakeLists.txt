@@ -494,13 +494,19 @@ set_source_files_properties(src/fiber/minicoro.cpp PROPERTIES COMPILE_OPTIONS "-
 # library loader is `dlopen`, `dlsym`, `dlclose` and `dlerror`, and lesh's Lua
 # reaches C through `lua_CFunction`s (ADR-0013), loads no native code (the
 # binary exports nothing, #356) and has no use for `ffi`.
+#
+# LUA 5.2 COMPATIBILITY ON (#316, owner 2026-12-21; ADR-0024): `table.pack`,
+# `table.unpack`, `__pairs`/`__ipairs`/`__len` on tables, the 5.2 `load` and
+# `xpcall`, and `coroutine.running()` answering the main coroutine and `true`
+# on the main thread instead of nil. Measured at no runtime cost (hook, key and
+# reactor rows within noise), 224 bytes of binary and no new import.
 find_program(LESH_MAKE NAMES gmake make REQUIRED)
 set(LUAJIT_BUILD_DIR "${CMAKE_BINARY_DIR}/luajit")
 set(LUAJIT_LIBRARY "${LUAJIT_BUILD_DIR}/src/libluajit.a")
 file(GLOB_RECURSE LUAJIT_VENDORED CONFIGURE_DEPENDS
 	"${PROJECT_SOURCE_DIR}/third_party/luajit/src/*"
 	"${PROJECT_SOURCE_DIR}/third_party/luajit/dynasm/*")
-set(LUAJIT_XCFLAGS "-DLUAJIT_DISABLE_PROFILE -DLUAJIT_DISABLE_FFI")
+set(LUAJIT_XCFLAGS "-DLUAJIT_DISABLE_PROFILE -DLUAJIT_DISABLE_FFI -DLUAJIT_ENABLE_LUA52COMPAT")
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
 	string(APPEND LUAJIT_XCFLAGS " -DLUA_USE_APICHECK -DLUA_USE_ASSERT")
 endif()

@@ -652,6 +652,21 @@ TEST_F(LuaBindings, VersionNamesLeshLuaJitAndTheApiLevel) {
 		<< lua.last_error();
 }
 
+// LUA 5.2 COMPATIBILITY IS ON (#316, owner 2026-12-21): the 5.2 table
+// functions and metamethods a library may reach for are there.
+TEST_F(LuaBindings, TheLua52CompatibilityLayerIsOn) {
+	EXPECT_TRUE(run("local t = table.pack(1, nil, 3)\n"
+	                "assert(t.n == 3 and select('#', table.unpack(t, 1, t.n)) == 3)\n"
+	                "local seen = 0\n"
+	                "for _ in pairs(setmetatable({}, { __pairs = function(s) return function(_, k)\n"
+	                "  if not k then return 1, 1 end end, s, nil end })) do seen = seen + 1 end\n"
+	                "assert(seen == 1, '__pairs')\n"
+	                "assert(#setmetatable({}, { __len = function() return 7 end }) == 7, '__len')\n"
+	                "local co, main = coroutine.running()\n"
+	                "assert(co ~= nil and main == true, 'running on the main thread')"))
+		<< lua.last_error();
+}
+
 // --- #276: the table forms, lesh.alias, warnings, lesh.api -----------------
 
 // Runs `code` with stderr captured, and returns what it wrote.

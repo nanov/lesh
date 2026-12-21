@@ -186,7 +186,10 @@ finds a function and not nil:
 ## Standard libraries
 
 LuaJIT's `string`, `table`, `math`, `coroutine`, `debug`, `bit` and `jit`
-are there as LuaJIT ships them, with the base functions. `os`, `io`,
+are there as LuaJIT ships them, with the base functions, built with Lua 5.2
+compatibility (#316): `table.pack`, `table.unpack`, `__pairs`, `__ipairs` and
+`__len` on tables, the 5.2 `load` and `xpcall`, and `coroutine.running()`
+answering the main coroutine and `true` on the main thread. `os`, `io`,
 `package` and `require` are lesh's own (#362): LuaJIT's versions import C
 functions lesh has no other use for, such as `popen`, `system`, `mktime` and
 `dlopen`, and every import costs every `lesh` launch, whether Lua runs or not.
