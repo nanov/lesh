@@ -1502,3 +1502,142 @@ TEST(UiCompleteAbi, TheSettingVerbsCheckSetAndGet) {
 	EXPECT_EQ(lesh_complete_setting_get(&reg, "nope", 4, out, sizeof out, &length),
 	          LESH_ERR_NOTFOUND);
 }
+
+TEST(UiCompleteAbi, BelowAndPopupAreMenuSpellings) {
+	registry reg;
+	char out[16];
+	std::size_t length = 0;
+	EXPECT_EQ(lesh_complete_setting_set(&reg, "menu", 4, "popup", 5), LESH_OK);
+	EXPECT_EQ(reg.completion.menu, complete_menu::popup);
+	ASSERT_EQ(lesh_complete_setting_get(&reg, "menu", 4, out, sizeof out, &length), LESH_OK);
+	EXPECT_EQ(std::string_view(out, length), "popup");
+	// `below` is the select menu, the default, and reads back as its own name.
+	EXPECT_EQ(lesh_complete_setting_set(&reg, "menu", 4, "below", 5), LESH_OK);
+	EXPECT_EQ(reg.completion.menu, complete_menu::select);
+	EXPECT_EQ(reg.completion, completion_settings{});
+}
+
+// ---------------------------------------------------------------------------
+// #381, ADR-0023 B14: where each name matched, for the completion popup.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+using span_list = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
+
+span_list spans_of(const lesh::tl::vector<panel_span>& spans, std::uint32_t first = 0,
+                   std::uint32_t count = 0xFFFFFFFFu) {
+	span_list out;
+	for (std::uint32_t i = first; i < spans.size() && i - first < count; ++i)
+		out.emplace_back(spans[i].start, spans[i].end);
+	return out;
+}
+
+completion_settings popup_settings() {
+	completion_settings settings;
+	settings.menu = complete_menu::popup;
+	return settings;
+}
+
+} // namespace
+
+TEST(UiCompleteSpans, EachStageSaysWhereItMatched) {
+	lesh::tl::vector<panel_span> out;
+	name_matcher match{"Do", true, match_stage::prefix};
+	EXPECT_TRUE(match.positions("docs.txt", out));
+	EXPECT_EQ(spans_of(out), (span_list{{0, 2}}));
+
+	out.clear();
+	match = name_matcher{"note", false, match_stage::substring};
+	EXPECT_TRUE(match.positions("my-notes.txt", out));
+	EXPECT_EQ(spans_of(out), (span_list{{3, 7}}));
+
+	// The fuzzy stage: one span per matched byte by the greedy leftmost walk,
+	// touching bytes merged.
+	out.clear();
+	match = name_matcher{"gco", false, match_stage::subsequence};
+	EXPECT_TRUE(match.positions("git-checkout", out));
+	EXPECT_EQ(spans_of(out), (span_list{{0, 1}, {4, 5}, {9, 10}}));
+	out.clear();
+	match = name_matcher{"che", false, match_stage::subsequence};
+	EXPECT_TRUE(match.positions("git-checkout", out));
+	EXPECT_EQ(spans_of(out), (span_list{{4, 7}})) << "touching bytes are one span";
+
+	// No match appends nothing, and the answer is the bool test's.
+	out.clear();
+	match = name_matcher{"xyz", false, match_stage::subsequence};
+	EXPECT_FALSE(match.positions("git-checkout", out));
+	EXPECT_TRUE(out.empty());
+	match.stage = match_stage::prefix;
+	EXPECT_FALSE(match.positions("git", out));
+	EXPECT_TRUE(out.empty());
+}
+
+TEST(UiCompleteSpans, OnlyThePopupRecordsThemAndTheOrderIsUnchanged) {
+	complete_fixture fixture;
+	with_doc_files(fixture);
+	const completion_result below = run_with(fixture, completion_settings{}, "ls do");
+	EXPECT_FALSE(below.has_spans);
+	EXPECT_TRUE(below.spans.empty());
+
+	const completion_result popup = run_with(fixture, popup_settings(), "ls do");
+	EXPECT_TRUE(popup.has_spans);
+	ASSERT_EQ(texts_of(popup), texts_of(below)) << "the spans change no order";
+	for (const candidate& one : popup.candidates)
+		EXPECT_EQ(spans_of(popup.spans, one.first_span, one.span_count), (span_list{{0, 2}}))
+			<< one.text;
+}
+
+TEST(UiCompleteSpans, TheFuzzyFallbackHighlightsOnlyTheMatchedLetters) {
+	complete_fixture fixture;
+	fixture.directories.file("", "git-checkout");
+	fixture.directories.file("", "grep");
+	const completion_result result = run_with(fixture, popup_settings(), "ls gco");
+	ASSERT_EQ(texts_of(result), (std::vector<std::string>{"git-checkout"}));
+	const candidate& one = result.candidates[0];
+	EXPECT_EQ(spans_of(result.spans, one.first_span, one.span_count),
+	          (span_list{{0, 1}, {4, 5}, {9, 10}}));
+}
+
+TEST(UiCompleteSpans, EveryNameSaysWhichTableItCameFrom) {
+	complete_fixture fixture;
+	fixture.names.define(name_domain::builtin, {"gbuiltin"});
+	fixture.names.define(name_domain::function, {"gfunc"});
+	fixture.names.define(name_domain::alias, {"galias"});
+	fixture.names.define(name_domain::path_directory, {"/bin"});
+	fixture.names.define(name_domain::variable, {"GOPATH"});
+	fixture.directories.file("/bin", "gawk", true);
+	const completion_result commands = run_with(fixture, completion_settings{}, "g");
+	ASSERT_EQ(texts_of(commands), (std::vector<std::string>{"galias", "gawk", "gbuiltin", "gfunc"}));
+	EXPECT_EQ(commands.candidates[0].origin, static_cast<std::uint8_t>(pager_origin::alias));
+	EXPECT_EQ(commands.candidates[1].origin, static_cast<std::uint8_t>(pager_origin::command));
+	EXPECT_EQ(commands.candidates[2].origin, static_cast<std::uint8_t>(pager_origin::builtin));
+	EXPECT_EQ(commands.candidates[3].origin, static_cast<std::uint8_t>(pager_origin::function));
+	const completion_result variables = run_with(fixture, completion_settings{}, "echo $GO");
+	ASSERT_EQ(variables.candidates.size(), 1u);
+	EXPECT_EQ(variables.candidates[0].origin, static_cast<std::uint8_t>(pager_origin::variable));
+}
+
+TEST(UiCompleteSpans, TabCarriesSpansAndOriginsIntoThePager) {
+	action_fixture fixture;
+	fixture.names.define(name_domain::builtin, {"gbuiltin"});
+	fixture.names.define(name_domain::function, {"gfunc"});
+	fixture.reg.completion.menu = complete_menu::popup;
+	lesh::leshper::state s = action_fixture::line("g");
+	ASSERT_EQ(fixture.tab(s).status, LESH_OK);
+	ASSERT_TRUE(s.pager.open);
+	ASSERT_EQ(s.pager.candidates.size(), 2u);
+	for (const pager_candidate& one : s.pager.candidates)
+		EXPECT_EQ(spans_of(s.pager.spans, one.first_span, one.span_count), (span_list{{0, 1}}))
+			<< one.text;
+	EXPECT_EQ(s.pager.candidates[0].origin, static_cast<std::uint8_t>(pager_origin::builtin));
+	EXPECT_EQ(s.pager.candidates[1].origin, static_cast<std::uint8_t>(pager_origin::function));
+
+	// The below menu carries the origins and no spans.
+	fixture.reg.completion.menu = complete_menu::select;
+	lesh::leshper::state below = action_fixture::line("g");
+	ASSERT_EQ(fixture.tab(below).status, LESH_OK);
+	ASSERT_TRUE(below.pager.open);
+	EXPECT_TRUE(below.pager.spans.empty());
+	EXPECT_EQ(below.pager.candidates[1].origin, static_cast<std::uint8_t>(pager_origin::function));
+}

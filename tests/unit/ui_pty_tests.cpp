@@ -3352,12 +3352,12 @@ TEST(UiPtyCompletion, SmartCaseAndTheSelectMenuFromInitLua) {
 // up with the defaults.
 TEST(UiPtyCompletion, ABadCompletionSettingIsReportedAtStartup) {
 	const scratch_home home{kRc};
-	home.write_config("init.lua", "lesh.complete{ menu = 'popup' }\n");
+	home.write_config("init.lua", "lesh.complete{ menu = 'grid' }\n");
 	shell_on_a_pty shell{home};
 	ASSERT_TRUE(shell.alive());
 	ASSERT_TRUE(shell.wait_for(kPrompt)) << "no prompt; saw: " << shell.seen();
 	EXPECT_TRUE(shell.wait_for(
-		"init.lua:1: lesh.complete: menu: expected 'select', 'cycle' or 'list', not 'popup'", 1,
+		"init.lua:1: lesh.complete: menu: expected 'select', 'cycle', 'list', 'below' or 'popup', not 'grid'", 1,
 		std::chrono::milliseconds{0}))
 		<< "saw: " << shell.seen();
 }

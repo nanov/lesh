@@ -438,8 +438,28 @@ struct pager_candidate {
 	// none. Set by a completer only while `groups` is on, and the list arrives
 	// sorted by it, so a group is one contiguous run.
 	std::uint8_t group = 0;
+	// Which table the name came from (#381), a `pager_origin`: what the
+	// popup's kind letter and detail say. Set by the completer whatever the
+	// settings, because it costs a byte of padding and no sort.
+	std::uint8_t origin = 0;
+	// The candidate's match spans (#381, ADR-0023 B14): a run of the owner's
+	// span vector - `pager_state::spans` here, `completion_result::spans` in
+	// the completer. Filled only for the popup.
+	std::uint16_t span_count = 0;
+	std::uint32_t first_span = 0;
 
 	friend bool operator==(const pager_candidate&, const pager_candidate&) noexcept = default;
+};
+
+// Where a candidate's name came from (#381): numbered as the ABI's
+// LESH_PAGER_ORIGIN_* constants, appended to and never reordered.
+enum class pager_origin : std::uint8_t {
+	none = 0,
+	command = 1,   // an external command on `$PATH`
+	builtin = 2,
+	function = 3,
+	alias = 4,
+	variable = 5,
 };
 
 // The pager's whole state (F-28: candidates, selection, scroll).
@@ -484,6 +504,15 @@ struct pager_state {
 	// re-listed after typing, until a Tab picks the first entry.
 	bool unselected = false;
 
+	// THE POPUP'S ENTER RULE (#381, ADR-0023 B6): set by the first move. An
+	// Enter on a popup nobody moved in runs the line, so a habitual Enter
+	// never inserts a candidate the user did not pick.
+	bool moved = false;
+
+	// The candidates' match spans, each candidate a run of it (`first_span`,
+	// `span_count`). Empty unless the popup asked for them.
+	tl::vector<panel_span> spans;
+
 	// How the selection behaves, copied from the completion settings when a
 	// COMPLETION fills the pager; every other client gets `select`.
 	complete_menu menu = complete_menu::select;
@@ -502,6 +531,8 @@ struct pager_state {
 		scroll_row = 0;
 		open = false;
 		unselected = false;
+		moved = false;
+		spans.clear();
 		menu = complete_menu::select;
 		replace_from = position{};
 		replace_to = position{};

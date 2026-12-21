@@ -136,6 +136,21 @@ int32_t pager_close(lesh_editor* editor, const lesh_invocation*, void*) {
 // memoized per call (completion.cpp). The pager's own keys - cycling, accept,
 // close - never come through here and pay nothing, and the paint path is
 // untouched: `render_pager` allocates nothing new for a shorter list.
+// Candidate `index`'s match spans (#381) onto the candidate just added. False
+// once the answer has none, so a menu that is not the popup asks once per Tab
+// and not once per candidate. builtin_actions.cpp has the same eight lines for
+// `offer_completion`: each file sees abi.h and nothing else.
+bool copy_completion_spans(lesh_editor* editor, size_t index) {
+	constexpr size_t kMostSpans = 32;
+	uint32_t pairs[2 * kMostSpans];
+	size_t count = 0;
+	if (lesh_completion_spans(editor, index, pairs, kMostSpans, &count) != LESH_OK)
+		return false;
+	for (size_t i = 0; i < count && i < kMostSpans; ++i)
+		(void)lesh_pager_span(editor, pairs[2 * i], pairs[2 * i + 1]);
+	return true;
+}
+
 int32_t relist_completions(lesh_editor* editor) {
 	size_t count = 0;
 	int32_t status = lesh_complete(editor, &count);
@@ -151,6 +166,7 @@ int32_t relist_completions(lesh_editor* editor) {
 	status = lesh_pager_open(editor, from, to);
 	if (status != LESH_OK)
 		return status;
+	bool spans = true;
 	char candidate[kCandidateBytes];
 	for (size_t index = 0; index < count; ++index) {
 		size_t length = 0;
@@ -162,7 +178,8 @@ int32_t relist_completions(lesh_editor* editor) {
 			continue;
 		if (length > sizeof(candidate))
 			continue;
-		(void)lesh_pager_add(editor, candidate, length, kind);
+		if (lesh_pager_add(editor, candidate, length, kind) == LESH_OK && spans)
+			spans = copy_completion_spans(editor, index);
 	}
 	return lesh_pager_show(editor);
 }

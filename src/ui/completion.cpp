@@ -164,10 +164,12 @@ private:
 // therefore what the pager shows AND what it inserts, which is pager.h's own
 // one-spelling rule honoured rather than worked around.
 void add_candidate(std::string_view name, leshper::pager_kind kind, tl::vector<candidate>& into,
-                   std::uint8_t group = 0) {
+                   std::uint8_t group = 0,
+                   leshper::pager_origin origin = leshper::pager_origin::none) {
 	candidate one;
 	one.kind = kind;
 	one.group = group;
+	one.origin = static_cast<std::uint8_t>(origin);
 	if (needs_quoting(name))
 		quote_into(name, one.text);
 	else
@@ -233,6 +235,17 @@ void tidy(tl::vector<candidate>& candidates, const leshper::completion_settings&
 		case name_domain::alias: return LESH_PAGER_GROUP_ALIASES;
 		case name_domain::variable: return LESH_PAGER_GROUP_VARIABLES;
 		default: return LESH_PAGER_GROUP_NONE;
+	}
+}
+
+// The table a name of `which` came from, whatever the settings (#381).
+[[nodiscard]] leshper::pager_origin domain_origin(name_domain which) noexcept {
+	switch (which) {
+		case name_domain::builtin: return leshper::pager_origin::builtin;
+		case name_domain::function: return leshper::pager_origin::function;
+		case name_domain::alias: return leshper::pager_origin::alias;
+		case name_domain::variable: return leshper::pager_origin::variable;
+		default: return leshper::pager_origin::none;
 	}
 }
 
@@ -476,6 +489,60 @@ bool name_matcher::operator()(std::string_view name) const noexcept {
 	return false;
 }
 
+bool name_matcher::positions(std::string_view name, tl::vector<leshper::panel_span>& out) const {
+	const auto same = [this](char a, char b) { return fold_case ? fold(a) == fold(b) : a == b; };
+	const auto put = [&out](std::size_t from, std::size_t to) {
+		if (to <= from)
+			return;
+		out.push_back(leshper::panel_span{static_cast<std::uint32_t>(from),
+		                                  static_cast<std::uint32_t>(to)});
+	};
+	switch (stage) {
+		case match_stage::prefix:
+		case match_stage::substring: {
+			// The same tests `operator()` makes, keeping where the substring sat.
+			if (stage == match_stage::prefix) {
+				if (!(*this)(name))
+					return false;
+				put(0, typed.size());
+				return true;
+			}
+			if (typed.empty())
+				return true;
+			for (std::size_t at = 0; at + typed.size() <= name.size(); ++at) {
+				std::size_t k = 0;
+				while (k < typed.size() && same(name[at + k], typed[k]))
+					++k;
+				if (k == typed.size()) {
+					put(at, at + typed.size());
+					return true;
+				}
+			}
+			return false;
+		}
+		case match_stage::subsequence: {
+			// Checked first, so a name that does not match leaves `out` alone.
+			if (!(*this)(name))
+				return false;
+			// `mark` keeps a span of the candidate before from being extended
+			// into this one: only a span this call wrote merges.
+			const std::size_t mark = out.size();
+			std::size_t k = 0;
+			for (std::size_t at = 0; at < name.size() && k < typed.size(); ++at) {
+				if (!same(name[at], typed[k]))
+					continue;
+				++k;
+				if (out.size() > mark && out.back().end == at)
+					out.back().end = static_cast<std::uint32_t>(at + 1);
+				else
+					put(at, at + 1);
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
 // ---------------------------------------------------------------------------
 // C-6: the token under the cursor
 // ---------------------------------------------------------------------------
@@ -681,6 +748,20 @@ void shell_completer::complete(const completion_query& query, completion_result&
 	}
 
 	tidy(into.candidates, settings);
+
+	// WHERE EACH NAME MATCHED (#381), for the popup alone: the stage that found
+	// the set, run once more per candidate after the sort, so the spans index
+	// the candidates as offered. Against the candidate's TEXT, which is the
+	// name as inserted: a name that needed quoting may not match its own
+	// escaped spelling, and is then drawn with no highlight.
+	if (settings.menu != leshper::complete_menu::popup)
+		return;
+	into.has_spans = true;
+	for (candidate& one : into.candidates) {
+		one.first_span = static_cast<std::uint32_t>(into.spans.size());
+		(void)pass.match.positions(one.text, into.spans);
+		one.span_count = static_cast<std::uint16_t>(into.spans.size() - one.first_span);
+	}
 }
 
 void shell_completer::gather_names(name_domain which, leshper::pager_kind kind,
@@ -695,7 +776,7 @@ void shell_completer::gather_names(name_domain which, leshper::pager_kind kind,
 	const std::uint8_t group = pass.groups ? domain_group(which) : std::uint8_t{0};
 	for (const tl::small_string& name : scratch) {
 		if (pass.match(name))
-			add_candidate(name, kind, out, group);
+			add_candidate(name, kind, out, group, domain_origin(which));
 	}
 }
 
@@ -747,7 +828,8 @@ void shell_completer::gather_commands(const gather_pass& pass, tl::vector<candid
 				continue;
 			if (!pass.match(one.name))
 				continue;
-			add_candidate(one.name, leshper::pager_kind::executable, out, group);
+			add_candidate(one.name, leshper::pager_kind::executable, out, group,
+			              leshper::pager_origin::command);
 		}
 	}
 }
@@ -858,7 +940,8 @@ void shell_completer::gather_cached_commands(const gather_pass& pass,
 			const std::uint8_t kind = listing->kind_of(one);
 			if ((kind & entry_directory) != 0 || (kind & entry_executable) == 0)
 				return;
-			add_candidate(listing->name(one), leshper::pager_kind::executable, out, group);
+			add_candidate(listing->name(one), leshper::pager_kind::executable, out, group,
+			              leshper::pager_origin::command);
 		});
 	}
 }

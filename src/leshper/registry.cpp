@@ -492,6 +492,11 @@ static_assert(static_cast<std::uint32_t>(pager_kind::directory) == LESH_PAGER_DI
 static_assert(static_cast<std::uint32_t>(pager_kind::executable) == LESH_PAGER_EXECUTABLE);
 static_assert(static_cast<std::uint32_t>(pager_kind::symlink) == LESH_PAGER_SYMLINK);
 static_assert(static_cast<std::uint32_t>(pager_kind::file) == LESH_PAGER_FILE);
+static_assert(static_cast<std::uint32_t>(lesh::leshper::pager_origin::command) == LESH_PAGER_ORIGIN_COMMAND);
+static_assert(static_cast<std::uint32_t>(lesh::leshper::pager_origin::builtin) == LESH_PAGER_ORIGIN_BUILTIN);
+static_assert(static_cast<std::uint32_t>(lesh::leshper::pager_origin::function) == LESH_PAGER_ORIGIN_FUNCTION);
+static_assert(static_cast<std::uint32_t>(lesh::leshper::pager_origin::alias) == LESH_PAGER_ORIGIN_ALIAS);
+static_assert(static_cast<std::uint32_t>(lesh::leshper::pager_origin::variable) == LESH_PAGER_ORIGIN_VARIABLE);
 
 // The keymap `commit` pushes and `close` pops, by the ONE name that is its
 // identity (#117 decision 3). Reached through keymap.h rather than spelled again
@@ -500,10 +505,12 @@ static_assert(static_cast<std::uint32_t>(pager_kind::file) == LESH_PAGER_FILE);
 // without a keymap and could not be closed.
 constexpr std::string_view pager_keymap_name = lesh::leshper::keymap_registry::pager;
 
-// The low byte is the kind, bits 8-15 the group (#371), nothing above.
+// The low byte is the kind, bits 8-15 the group (#371), bits 16-23 the origin
+// (#381), nothing above.
 bool kind_is_known(std::uint32_t kind) noexcept {
 	return (kind & 0xFFu) <= LESH_PAGER_FILE
-	       && (kind >> LESH_PAGER_GROUP_SHIFT) <= LESH_PAGER_GROUP_FILES;
+	       && ((kind >> LESH_PAGER_GROUP_SHIFT) & 0xFFu) <= LESH_PAGER_GROUP_FILES
+	       && (kind >> LESH_PAGER_ORIGIN_SHIFT) <= LESH_PAGER_ORIGIN_VARIABLE;
 }
 
 // The grid the CURRENT terminal size implies. The row question a binding cannot
@@ -2022,8 +2029,29 @@ int32_t lesh_completion_candidate(lesh_editor* editor, size_t index, char* out,
 	// was about to add and can ask again with a bigger buffer.
 	if (kind_out != nullptr)
 		*kind_out = static_cast<std::uint32_t>(one.kind)
-		            | (static_cast<std::uint32_t>(one.group) << LESH_PAGER_GROUP_SHIFT);
+		            | (static_cast<std::uint32_t>(one.group) << LESH_PAGER_GROUP_SHIFT)
+		            | (static_cast<std::uint32_t>(one.origin) << LESH_PAGER_ORIGIN_SHIFT);
 	return copy_out(one.text, out, capacity, length_out);
+}
+
+int32_t lesh_completion_spans(lesh_editor* editor, size_t index, uint32_t* pairs_out,
+                              size_t capacity, size_t* count_out) {
+	LESH_EDITOR_HANDLE(editor);
+	if (count_out == nullptr || (pairs_out == nullptr && capacity != 0))
+		return LESH_ERR_INVAL;
+	*count_out = 0;
+	if (!editor->completion_ran || editor->completion.spans == nullptr
+	    || index >= editor->completion.count || editor->completion.items == nullptr)
+		return LESH_ERR_NOTFOUND;
+	const lesh::leshper::pager_candidate& one = editor->completion.items[index];
+	*count_out = one.span_count;
+	const std::size_t copied = std::min<std::size_t>(one.span_count, capacity);
+	for (std::size_t i = 0; i < copied; ++i) {
+		const lesh::leshper::panel_span& span = editor->completion.spans[one.first_span + i];
+		pairs_out[2 * i] = span.start;
+		pairs_out[2 * i + 1] = span.end;
+	}
+	return LESH_OK;
 }
 
 // --- The completion settings (#371) -----------------------------------------
@@ -2389,7 +2417,45 @@ int32_t lesh_pager_add(lesh_editor* editor, const char* bytes, size_t length,
 	one.text.assign(bytes == nullptr ? "" : bytes, length);
 	one.kind = static_cast<pager_kind>(kind & 0xFFu);
 	one.group = static_cast<std::uint8_t>(kind >> LESH_PAGER_GROUP_SHIFT);
-	editor->target->pager.candidates.push_back(std::move(one));
+	one.origin = static_cast<std::uint8_t>(kind >> LESH_PAGER_ORIGIN_SHIFT);
+	pager_state& pager = editor->target->pager;
+	one.first_span = static_cast<std::uint32_t>(pager.spans.size());
+	pager.candidates.push_back(std::move(one));
+	return LESH_OK;
+}
+
+int32_t lesh_pager_span(lesh_editor* editor, size_t start, size_t end) {
+	LESH_EDITOR_HANDLE(editor);
+	pager_state& pager = editor->target->pager;
+	if (pager.candidates.empty())
+		return LESH_ERR_NOTFOUND;
+	if (end <= start)
+		return LESH_ERR_INVAL;
+	pager_candidate& last = pager.candidates.back();
+	const std::size_t length = last.text.size();
+	if (start >= length)
+		return LESH_OK;
+	const auto to = static_cast<std::uint32_t>(std::min(end, length));
+	// Touching or overlapping the span before it on the SAME candidate: one
+	// run, so the renderer draws one stretch in the match pen.
+	if (last.span_count > 0 && start <= pager.spans.back().end) {
+		pager.spans.back().end = std::max(pager.spans.back().end, to);
+		return LESH_OK;
+	}
+	if (last.span_count == 0xFFFFu)
+		return LESH_OK;
+	pager.spans.push_back(lesh::leshper::panel_span{static_cast<std::uint32_t>(start), to});
+	++last.span_count;
+	return LESH_OK;
+}
+
+int32_t lesh_pager_moved(lesh_editor* editor, int32_t* moved_out) {
+	LESH_EDITOR_HANDLE(editor);
+	const pager_state& pager = editor->target->pager;
+	if (!pager.showing())
+		return LESH_ERR_NOTFOUND;
+	if (moved_out != nullptr)
+		*moved_out = pager.moved ? 1 : 0;
 	return LESH_OK;
 }
 

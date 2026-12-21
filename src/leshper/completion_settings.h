@@ -33,6 +33,10 @@ enum class complete_menu : std::uint8_t {
 	select = 0,  // a navigable menu, the first entry selected (zsh `menu select`)
 	cycle = 1,   // each Tab writes the next entry into the line (zsh `menu_complete`)
 	list = 2,    // the list only, nothing selected; the next key closes it (bash)
+	// A small float at the word being completed, nvim-cmp's and blink's look
+	// (#381, ADR-0023 step 3). The three above are the menu BELOW the line, so
+	// `below` is accepted as a spelling of `select`, the default.
+	popup = 3,
 };
 
 // What paints a file-shaped candidate's name.
@@ -96,8 +100,10 @@ inline constexpr std::string_view completion_setting_names[] = {
 		return setting_status::ok;
 	}
 	if (name == "menu") {
-		if (value == "select")
+		if (value == "select" || value == "below")
 			into.menu = complete_menu::select;
+		else if (value == "popup")
+			into.menu = complete_menu::popup;
 		else if (value == "cycle")
 			into.menu = complete_menu::cycle;
 		else if (value == "list")
@@ -141,6 +147,7 @@ inline constexpr std::string_view completion_setting_names[] = {
 			case complete_menu::select: return "select";
 			case complete_menu::cycle: return "cycle";
 			case complete_menu::list: return "list";
+			case complete_menu::popup: return "popup";
 		}
 	}
 	if (name == "colors")
@@ -159,7 +166,7 @@ inline constexpr std::string_view completion_setting_names[] = {
 	if (name == "case")
 		return "'sensitive', 'insensitive' or 'smart'";
 	if (name == "menu")
-		return "'select', 'cycle' or 'list'";
+		return "'select', 'cycle', 'list', 'below' or 'popup'";
 	if (name == "colors")
 		return "'ls' or 'none'";
 	if (name == "fuzzy" || name == "groups" || name == "dirs_first")
