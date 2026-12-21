@@ -370,6 +370,9 @@ public:
 			settle();
 	}
 	[[nodiscard]] const terminal_colors& terminal() const noexcept { return _terminal; }
+	// A derived colour reads a palette slot (0-15), whose RGB only the
+	// terminal's OSC 4 answer gives: the loop asks for the palette then.
+	[[nodiscard]] bool wants_palette() const noexcept { return _wants_palette; }
 
 	// A BATCH holds the resolution until it ends, so the loop's pass over the
 	// variables resolves once however many rows it binds.
@@ -479,6 +482,19 @@ private:
 			one.mark = 0;
 		for (std::size_t id = 1; id < _pens.size(); ++id)
 			resolve(static_cast<std::uint32_t>(id));
+		// WHETHER THE TERMINAL'S PALETTE IS NEEDED, answered here with the
+		// rest, so the loop's question is a load.
+		_wants_palette = false;
+		const auto lookup = [this](std::string_view role, bool background, color& out) {
+			return reference(role, background, out);
+		};
+		for (std::size_t id = 1; id < _pens.size() && !_wants_palette; ++id) {
+			const entry& one = _pens[id];
+			if (!one.known || one.derived == 0)
+				continue;
+			const derived_spec& spec = _derived[one.derived - 1];
+			_wants_palette = reads_palette(spec.fg, lookup) || reads_palette(spec.bg, lookup);
+		}
 	}
 
 	void resolve(std::uint32_t id) {
@@ -535,6 +551,7 @@ private:
 
 	tl::vector<entry> _pens;
 	tl::vector<derived_spec> _derived;
+	bool _wants_palette = false;
 	// The interned id of each catalogue row, 0 for one never interned: a
 	// reference by name is the perfect hash and one load.
 	std::array<std::uint32_t, role_row_count> _row_ids{};

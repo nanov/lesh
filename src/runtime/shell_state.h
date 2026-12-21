@@ -67,6 +67,10 @@ namespace write_hooks {
 // TERM, COLORTERM and NO_COLOR (#377): a write bumps the terminal settings'
 // generation.
 [[nodiscard]] bool is_terminal_setting(std::string_view name) noexcept;
+// The UI's styling (#381 follow-up): every LESH_COLOR_<ROLE> and the four
+// LESH_<SCOPE>_CHROME. A write bumps the UI settings' generation, so the line
+// editor reads them again only when one of them moved.
+[[nodiscard]] bool is_ui_setting(std::string_view name) noexcept;
 // zsh's special ties (#367): PATH and path, FPATH and fpath, CDPATH and
 // cdpath, MANPATH and manpath, MODULE_PATH and module_path, MAILPATH and
 // mailpath. True for either side, with both names given back.
@@ -1052,6 +1056,20 @@ public:
 	[[nodiscard]] std::uint64_t terminal_settings_generation() const noexcept {
 		return _terminal_settings_generation;
 	}
+	// Bumped by every write or unset of a UI setting (`is_ui_setting`): the
+	// line editor re-reads the theme and chrome variables when this moves,
+	// and not at a paint that follows none.
+	[[nodiscard]] std::uint64_t ui_settings_generation() const noexcept {
+		return _ui_settings_generation;
+	}
+	// THE UI SETTINGS' VALIDATOR (#381 follow-up), installed by the line
+	// editor's host, which owns the grammars (`theme_spec.h`, `chrome_setting.h`)
+	// this layer cannot name. Null, or why `value` may not be assigned to
+	// `name`; a refused value is reported as a bad SAVEHIST is, and the
+	// variable keeps what it had. With none installed (a script), any value is
+	// taken and the editor that later reads it falls back.
+	using ui_setting_check = const char* (*)(std::string_view name, std::string_view value);
+	void set_ui_setting_check(ui_setting_check check) noexcept { _ui_setting_check = check; }
 	void settle_word_chars(std::uint64_t generation) noexcept { _word_chars_settled = generation; }
 
 	// getopts' own write of OPTIND. The one path that does NOT clear the offset,
@@ -2369,6 +2387,8 @@ private:
 	std::uint64_t _editor_settings_generation = 0;
 	std::uint64_t _word_chars_settled = UINT64_MAX;
 	std::uint64_t _terminal_settings_generation = 0;
+	std::uint64_t _ui_settings_generation = 0;
+	ui_setting_check _ui_setting_check = nullptr;
 	void note_editor_setting(std::string_view name) noexcept;
 	// The history variables' hooks (#262). `refuse_history_value` answers
 	// whether `value` may be assigned to `name`, wording the refusal when not;

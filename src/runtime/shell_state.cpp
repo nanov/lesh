@@ -158,6 +158,14 @@ bool is_terminal_setting(std::string_view name) noexcept {
 	return name == "TERM" || name == "COLORTERM" || name == "NO_COLOR";
 }
 
+bool is_ui_setting(std::string_view name) noexcept {
+	constexpr std::string_view color = "LESH_COLOR_";
+	if (name.size() > color.size() && name.substr(0, color.size()) == color)
+		return true;
+	return name == "LESH_UI_CHROME" || name == "LESH_POPUP_CHROME" || name == "LESH_HISTORY_CHROME"
+	       || name == "LESH_DIRS_CHROME";
+}
+
 namespace {
 struct special_pair {
 	std::string_view scalar;
@@ -238,8 +246,10 @@ bool prompt_partner(std::string_view name, std::string_view& partner) noexcept {
 			       name == "RPROMPT2";
 		case 9:  return name == "WORDCHARS" || name == "COLORTERM";
 		case 11: return name == "MODULE_PATH" || name == "module_path";
-		case 12: return name == "LESH_HISTDIR";
-		default: return false;
+		case 12: return name == "LESH_HISTDIR" || is_ui_setting(name);
+		// Past twelve bytes only the UI's settings are hooked: one byte read
+		// first, so a long name that is not one pays nothing more.
+		default: return name.size() > 12 && name[0] == 'L' && is_ui_setting(name);
 	}
 }
 
@@ -252,6 +262,7 @@ using write_hooks::is_count_variable;
 using write_hooks::is_editor_setting;
 using write_hooks::is_history_setting;
 using write_hooks::is_terminal_setting;
+using write_hooks::is_ui_setting;
 
 } // namespace
 
@@ -1805,6 +1816,16 @@ bool shell_state::run_assignment_hooks(std::string_view name, std::string_view v
 		note_function_nest(&value);
 	if (refuse_history_value(name, value))
 		return false;
+	if (_ui_setting_check != nullptr && is_ui_setting(name)) [[unlikely]] {
+		if (const char* const why = _ui_setting_check(name, value); why != nullptr) {
+			t_refusal_text.assign("'");
+			t_refusal_text.append(value);
+			t_refusal_text.append("': ");
+			t_refusal_text.append(std::string_view{why});
+			t_refusal = t_refusal_text.c_str();
+			return false;
+		}
+	}
 	note_history_setting(name, &value);
 	note_editor_setting(name);
 	return true;
@@ -1828,6 +1849,8 @@ void shell_state::note_editor_setting(std::string_view name) noexcept {
 		++_editor_settings_generation;
 	else if (is_terminal_setting(name))
 		++_terminal_settings_generation;
+	else if (is_ui_setting(name))
+		++_ui_settings_generation;
 }
 
 void shell_state::note_history_setting(std::string_view name,

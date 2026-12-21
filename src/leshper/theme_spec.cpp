@@ -220,6 +220,26 @@ bool eval_source(std::string_view src, const terminal_colors& term, color_lookup
 	return style_grammar_detail::parse_color(src, c) && rgb_of(c, false, term, out);
 }
 
+bool source_reads_palette(std::string_view src, color_lookup lookup, int depth) {
+	if (depth > 8 || src == "fg" || src == "bg")
+		return false;
+	std::string_view role;
+	bool background = false;
+	if (split_reference(src, role, background)) {
+		color c;
+		return lookup(role, background, c) && c.kind == color_kind::indexed && c.index < 16;
+	}
+	call_parts call;
+	if (split_call(src, call)) {
+		for (std::size_t i = 0; i + 1 < call.count; ++i)
+			if (source_reads_palette(call.args[i], lookup, depth + 1))
+				return true;
+		return false;
+	}
+	color c;
+	return style_grammar_detail::parse_color(src, c) && c.kind == color_kind::indexed && c.index < 16;
+}
+
 void visit_references(std::string_view src, tl::function_ref<void(std::string_view)> visit, int depth) {
 	if (depth > 8)
 		return;
@@ -312,6 +332,10 @@ bool rgb_of(const color& c, bool background, const terminal_colors& term, rgb& o
 		return true;
 	}
 	return false;
+}
+
+bool reads_palette(std::string_view expr, color_lookup lookup) {
+	return !expr.empty() && source_reads_palette(expr, lookup, 0);
 }
 
 bool eval_color_expr(std::string_view expr, const terminal_colors& term, color_lookup lookup, rgb& out) {

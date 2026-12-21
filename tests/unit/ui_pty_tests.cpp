@@ -3456,6 +3456,9 @@ constexpr std::string_view kPositionQuery = "\x1b[?6n";
 // Two candidates, the cursor on the screen's last row (frame row 0): two
 // newlines scroll the screen, and the paint climbs two rows to the reserve.
 constexpr std::string_view kReserveOfTwo = "\r\n\r\n\r\x1b[2A";   // the pty maps \n to \r\n
+// The same two in the popup's default box (#381 follow-up): its rounded
+// border's top and bottom rows are reserved with the list's.
+constexpr std::string_view kReserveOfFour = "\r\n\r\n\r\n\r\n\r\x1b[4A";
 
 void with_al_files(const scratch_home& home) {
 	std::ofstream album{home.path() + "/album.txt"};
@@ -3483,7 +3486,7 @@ TEST(UiPtyCompletion, AtTheScreensBottomThePopupOpensAboveAndThePromptKeepsItsRo
 		shell.type("cat al");
 		ASSERT_TRUE(shell.wait_for_uncoloured("cat al")) << mode_name(execution);
 		shell.type("\t");
-		EXPECT_TRUE(shell.wait_for(kReserveOfTwo))
+		EXPECT_TRUE(shell.wait_for(kReserveOfFour))
 			<< mode_name(execution) << ": no reserve made; saw: " << shell.seen();
 		EXPECT_TRUE(shell.wait_for_uncoloured("f alpha.txt"))
 			<< mode_name(execution) << ": no popup; saw: " << shell.seen();
@@ -3507,6 +3510,12 @@ TEST(UiPtyCompletion, MidScreenThePopupOpensBelowAndNothingScrolls) {
 	shell.type("cat al\t");
 	EXPECT_TRUE(shell.wait_for_uncoloured("f alpha.txt")) << "saw: " << shell.seen();
 	EXPECT_EQ(shell.seen().find(kReserveOfTwo), std::string::npos) << "saw: " << shell.seen();
+	EXPECT_EQ(shell.seen().find(kReserveOfFour), std::string::npos) << "saw: " << shell.seen();
+	// THE DEFAULT BOX (#381 follow-up): rounded, one cell of padding each side,
+	// drawn by the real binary.
+	EXPECT_TRUE(shell.wait_for_uncoloured("╭─")) << "saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for_uncoloured("│ f alpha.txt │")) << "saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for_uncoloured("─╯")) << "saw: " << shell.seen();
 }
 
 TEST(UiPtyCompletion, AnAnswerSplitAcrossReadsWithTypeaheadAroundItIsOneAnswer) {
@@ -3527,7 +3536,7 @@ TEST(UiPtyCompletion, AnAnswerSplitAcrossReadsWithTypeaheadAroundItIsOneAnswer) 
 	ASSERT_TRUE(shell.wait_for_uncoloured("cat al")) << "the typeahead was lost; saw: "
 	                                                 << shell.seen();
 	shell.type("\t");
-	EXPECT_TRUE(shell.wait_for(kReserveOfTwo)) << "the answer was not read; saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for(kReserveOfFour)) << "the answer was not read; saw: " << shell.seen();
 	EXPECT_TRUE(shell.wait_for_uncoloured("f album.txt")) << "saw: " << shell.seen();
 	EXPECT_EQ(shell.seen().find("4;1R"), std::string::npos) << "the answer was typed";
 }
@@ -6751,4 +6760,127 @@ TEST(UiPtyBindkey, BindkeyMinusVIsViModeAndTheListingSaysSo) {
 
 	shell.type("bindkey -lL main\r");
 	EXPECT_TRUE(shell.wait_for("bindkey -A viins main\r\n")) << "saw: " << shell.seen();
+}
+
+// ---------------------------------------------------------------------------
+// THE POPUP'S CHROME THROUGH BOTH DOORS (#381 follow-up): `.leshrc` sets the
+// variable, `init.lua` sets it through `lesh.complete`, and the real binary
+// draws the box each one names. A bad value is refused at the assignment with
+// a message, and the box stays the default.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+[[nodiscard]] bool popup_box(shell_on_a_pty& shell) {
+	if (!shell.wait_for(kPrompt))
+		return false;
+	shell.type("cd \"$HOME\"\r");
+	if (!shell.wait_for(kPrompt, 2) || !shell.wait_for(kPositionQuery, 2))
+		return false;
+	shell.type("\x1b[?5;1R");
+	shell.type("cat al\t");
+	return shell.wait_for_uncoloured("f alpha.txt");
+}
+
+} // namespace
+
+TEST(UiPtyCompletion, TheChromeVariableFromLeshrcDrawsItsBorder) {
+	const scratch_home home{"PS1='lesh-test>'\nLESH_POPUP_CHROME='border=double'\n"};
+	home.write_config("init.lua", "lesh.complete{ menu = 'popup' }\n");
+	with_al_files(home);
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(popup_box(shell)) << "saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for_uncoloured("╔═")) << "saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for_uncoloured("║ f alpha.txt ║")) << "saw: " << shell.seen();
+}
+
+TEST(UiPtyCompletion, TheChromeFromInitLuaWritesTheSameVariable) {
+	const scratch_home home{kRc};
+	home.write_config("init.lua",
+	                  "lesh.complete{ menu = 'popup', popup = { chrome = { border = 'heavy' } } }\n"
+	                  "assert(lesh.var.LESH_POPUP_CHROME == 'border=heavy', lesh.var.LESH_POPUP_CHROME)\n");
+	with_al_files(home);
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(popup_box(shell)) << "saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for_uncoloured("┏━")) << "saw: " << shell.seen();
+	EXPECT_EQ(shell.seen().find("assert"), std::string::npos) << "saw: " << shell.seen();
+}
+
+TEST(UiPtyCompletion, ABadUiValueIsRefusedWithAMessage) {
+	const scratch_home home{"PS1='lesh-test>'\nLESH_POPUP_CHROME='border=dotted'\n"
+	                        "LESH_COLOR_UI_FLOAT='lighten(bg'\n"};
+	home.write_config("init.lua", "lesh.complete{ menu = 'popup' }\n");
+	with_al_files(home);
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(popup_box(shell)) << "saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for_uncoloured("LESH_POPUP_CHROME: 'border=dotted': at byte 1: border:"))
+		<< "saw: " << shell.seen();
+	EXPECT_TRUE(shell.wait_for_uncoloured("LESH_COLOR_UI_FLOAT: 'lighten(bg': not a style (at byte 1)"))
+		<< "saw: " << shell.seen();
+	// Refused, so the default box.
+	EXPECT_TRUE(shell.wait_for_uncoloured("╭─")) << "saw: " << shell.seen();
+	shell.type("\x1b");
+	shell.type("\x15" "echo \"[${LESH_POPUP_CHROME-unset}]\"\r");
+	EXPECT_TRUE(shell.wait_for_uncoloured("[unset]")) << "saw: " << shell.seen();
+}
+
+// ---------------------------------------------------------------------------
+// THE TERMINAL'S COLOURS (#381 follow-up, owner 2026-12-21): OSC 10 and 11 in
+// the startup query's own write, once a session whatever the theme; the
+// palette's OSC 4 only when the theme derives from a slot. Spelled out here,
+// as the keyboard query's bytes are above.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr std::string_view kStartupBatch = "\x1b]10;?\a\x1b]11;?\a\x1b[?u\x1b[c";
+constexpr std::string_view kPaletteSlotOne = "\x1b]4;1;?\a";
+
+} // namespace
+
+TEST(UiPtyColors, OneColourQueryASessionInTheStartupWriteWhateverTheTheme) {
+	const scratch_home home{kRc};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	for (int i = 0; i < 4; ++i) {
+		shell.type("echo round$((" + std::to_string(i) + " + 1))\r");
+		ASSERT_TRUE(shell.wait_for("round" + std::to_string(i + 1))) << shell.seen();
+		ASSERT_TRUE(shell.wait_for(kPrompt, static_cast<std::size_t>(i) + 2)) << shell.seen();
+	}
+	EXPECT_EQ(shell.count_of(kStartupBatch), 1u) << "five prompts, one query: " << shell.seen();
+	EXPECT_EQ(shell.count_of("\x1b]10;?"), 1u);
+	EXPECT_EQ(shell.count_of(kPaletteSlotOne), 0u) << "a plain theme asks no palette";
+}
+
+TEST(UiPtyColors, ATerminalThatAnswersFeedsADerivedColour) {
+	// `bg` lightened, at a truecolor terminal that says its background.
+	const scratch_home home{"PS1='lesh-test>'\nLESH_COLOR_COMMAND_BUILTIN='lighten(bg,0.12)'\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.wait_for(kKittyQuery)) << shell.seen();
+	shell.type("\x1b]11;rgb:1e1e/1e1e/2e2e\a\x1b[?62;22c");
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	shell.type("true");
+	EXPECT_TRUE(shell.wait_for("38;2;60;60;78")) << "the derived pen: " << shell.seen();
+	EXPECT_EQ(shell.count_of(kPaletteSlotOne), 0u);
+}
+
+TEST(UiPtyColors, AThemeDerivedFromASlotAsksThePaletteOnce) {
+	// The palette is asked when a pen in use derives from a slot: here the
+	// builtin's, known once the first line has highlighted one, so the ask
+	// comes at the next prompt with a DA1 of its own - and never again.
+	const scratch_home home{"PS1='lesh-test>'\nLESH_COLOR_COMMAND_BUILTIN='lighten(1,0.1)'\n"};
+	shell_on_a_pty shell{home};
+	ASSERT_TRUE(shell.wait_for(kPrompt)) << shell.seen();
+	for (int i = 0; i < 3; ++i) {
+		shell.type("true\r");
+		ASSERT_TRUE(shell.wait_for(kPrompt, static_cast<std::size_t>(i) + 2)) << shell.seen();
+	}
+	EXPECT_EQ(shell.count_of(kPaletteSlotOne), 1u) << shell.seen();
+	const std::string wire = shell.seen();
+	const std::size_t palette = wire.find("\x1b]4;0;?\a");
+	ASSERT_NE(palette, std::string::npos) << wire;
+	EXPECT_NE(wire.find("\x1b]4;15;?\a\x1b[", palette), std::string::npos)
+		<< "the sixteen slots, then a DA1 (alone, or the keyboard query's): " << wire;
+	EXPECT_EQ(shell.count_of(kStartupBatch) + shell.count_of("\x1b]11;?\a\x1b]4;0;?"), 1u)
+		<< "OSC 10 and 11 still once: " << wire;
 }

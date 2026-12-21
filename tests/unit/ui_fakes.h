@@ -28,6 +28,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <map>
@@ -60,11 +61,23 @@ public:
 	// legal no-styling. Collapsing the two here would make the case untestable.
 	void set_variable(std::string name, std::string value) {
 		_variables.insert_or_assign(std::move(name), std::move(value));
+		++settings_generation;
 	}
 	void unset_variable(std::string_view name) {
 		if (const auto found = _variables.find(name); found != _variables.end())
 			_variables.erase(found);
+		++settings_generation;
 	}
+
+	// The shell's UI-settings generation (#381 follow-up). Off by default, so
+	// the loop scans every repaint as it does for a shell that cannot say;
+	// on, it is bumped by every assignment here, as the shell's write hook does.
+	[[nodiscard]] bool ui_settings_generation(std::uint64_t& out) const override {
+		out = settings_generation;
+		return generation_known;
+	}
+	bool generation_known = false;
+	std::uint64_t settings_generation = 0;
 
 	[[nodiscard]] ui::command_kind classify(std::string_view name) const override {
 		asked.push_back(std::string{name});

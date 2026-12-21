@@ -87,6 +87,7 @@
 #include "leshtl/clock.h"
 #include "leshper/decode.h"
 #include "leshper/editor.h"
+#include "leshper/chrome_setting.h"
 #include "leshper/layout.h"
 #include "leshper/host.h"
 #include "leshper/registry.h"
@@ -653,6 +654,15 @@ public:
 	// thing as `watch_drains` and `applied_batches` above: what the loop DID,
 	// exposed so a test can assert it did it once.
 	[[nodiscard]] std::size_t theme_specs_parsed() const noexcept { return _theme_parses; }
+	// How many times the theme was RESOLVED (links followed, derived colours
+	// evaluated), and the chrome variables parsed: the instruments for "once
+	// per change, never per key" (#381 follow-up).
+	[[nodiscard]] std::uint64_t theme_resolutions() const noexcept { return _theme.resolutions(); }
+	[[nodiscard]] std::size_t chrome_specs_parsed() const noexcept { return _chrome_parses; }
+	// The chrome a component wears now, as the last paint made it.
+	[[nodiscard]] const leshper::panel_chrome& component_chrome(leshper::ui_component c) const noexcept {
+		return _component_chrome[static_cast<std::size_t>(c)];
+	}
 
 	void attach_signals(signal_hub& hub) noexcept;
 
@@ -973,7 +983,13 @@ public:
 	void set_capabilities(leshper::terminal_capabilities caps) noexcept {
 		_options.capabilities = caps;
 		_blitter.set_capabilities(caps);
+		// A derived colour is stored as truecolor or quantized once, by depth.
+		note_terminal_colors();
 	}
+	// The terminal's colours and depth into the theme (#381 follow-up).
+	void note_terminal_colors() noexcept;
+	// The terminal's query writes so far: the startup batch, a later palette.
+	[[nodiscard]] unsigned terminal_query_writes() const noexcept { return _terminal.query_writes(); }
 
 	// --- Idle work (#356) ----------------------------------------------------
 	//
@@ -1326,7 +1342,13 @@ private:
 	// the same argument `style_table::sync` is given, and this runs directly after
 	// it so that a name interned this frame has its default in place before its
 	// override is asked about.
+	// The theme caught up: synced with the registry, the variables bound, and
+	// again while a spec named a role nobody had interned.
+	void refresh_theme();
 	void apply_theme_overrides(const tl::vector<tl::small_string>& names);
+	// `LESH_UI_CHROME` and the components' `LESH_<SCOPE>_CHROME`, into
+	// `_component_chrome` when one changed.
+	void apply_chrome_settings();
 
 	loop_fds _fds;
 	loop_options _options;
@@ -1403,8 +1425,37 @@ private:
 	// registry's intern table on the render path, where it costs a size
 	// comparison once the names have stopped arriving.
 	leshper::style_table _theme;
-	// The panel roles' pens, resolved per paint while a panel is open.
-	leshper::panel_pens _panel_pens;
+	// Each component's pens (`panel.*`, `popup.*`, `history.*`, `dirs.*`),
+	// resolved when the theme's generation moves and never otherwise.
+	std::array<leshper::panel_pens, leshper::ui_component_count> _component_pens{};
+	// The shell's count of UI setting writes the theme pass last saw (see
+	// `shell_knowledge::ui_settings_generation`), and how many ids it read.
+	std::uint64_t _theme_seen = 0;
+	bool _theme_seen_valid = false;
+	std::size_t _theme_scanned = 0;
+	// THE CHROME: each scope's variable as last parsed, and each component's
+	// chrome made from them. Never moved: a chrome's glyph views point into
+	// its scope's setting.
+	struct chrome_row {
+		tl::small_string last;
+		bool present = false;
+		leshper::chrome_setting setting;
+	};
+	std::array<chrome_row, leshper::ui_component_count> _chrome_rows{};
+	std::array<leshper::panel_chrome, leshper::ui_component_count> _component_chrome{};
+	bool _chrome_made = false;
+	std::uint64_t _chrome_seen = 0;
+	bool _chrome_seen_valid = false;
+	std::size_t _chrome_parses = 0;
+	// The menu below the line's (`menu`, `menu.selection`, `menu.header`).
+	std::array<std::uint32_t, 3> _menu_ids{};
+	leshper::pager_pens _menu_pens{};
+	std::uint64_t _menu_pens_generation = ~std::uint64_t{0};
+	std::array<std::uint64_t, leshper::ui_component_count> _component_pens_generation = [] {
+		std::array<std::uint64_t, leshper::ui_component_count> never{};
+		never.fill(~std::uint64_t{0});
+		return never;
+	}();
 
 	// THE USER'S OVERRIDES, RIDING THE SAME INCREMENTAL INDEX AS `sync` (#216).
 	//

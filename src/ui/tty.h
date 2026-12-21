@@ -361,6 +361,15 @@ public:
 	// The decoder saw the DA1 answer: the query is settled either way.
 	void primary_attributes_reported() noexcept;
 
+	// THE PALETTE QUERY (#381 follow-up): OSC 4 for the sixteen slots, once a
+	// session, when the theme derives from one. Before the first `enter_raw`
+	// it rides the startup write; after it, the next `enter_raw` writes it with
+	// a DA1 of its own. True when that write is now owed.
+	bool request_palette_query() noexcept;
+	// The startup batch and every later palette write, counted: the tests'
+	// proof that the query is one write a session.
+	[[nodiscard]] unsigned query_writes() const noexcept { return _query_writes; }
+
 	// What the terminal reported - #259's bind-time question.
 	[[nodiscard]] keyboard_protocol keyboard() const noexcept { return _keyboard; }
 	// Asked and not yet settled by the DA1 sentinel.
@@ -383,6 +392,9 @@ private:
 	bool _keyboard_queried = false;
 	bool _keyboard_settled = false;
 	bool _keyboard_pushed = false;
+	bool _palette_wanted = false;
+	bool _palette_queried = false;
+	unsigned _query_writes = 0;
 	// The modes at the first `enter_raw`: what the world gets back.
 	struct termios _original{};
 };
@@ -453,5 +465,22 @@ inline constexpr std::string_view kBracketedPasteOff = "\x1b[?2004l";
 inline constexpr std::string_view kKeyboardProtocolPush = "\x1b[>5u";
 inline constexpr std::string_view kKeyboardProtocolPop = "\x1b[<u";
 inline constexpr std::string_view kKeyboardProtocolQuery = "\x1b[?u\x1b[c";
+// THE TERMINAL'S COLOURS (#381 follow-up, owner 2026-12-21): its foreground
+// (OSC 10) and background (OSC 11), asked ONCE A SESSION, in the same write as
+// the keyboard query and ahead of it, so both answers come before its DA1
+// sentinel - no extra syscall. Stored when they arrive; derived colours, the
+// light/dark question and later `lesh.term.caps` (#410) read them. A terminal
+// that answers neither leaves every derived colour at its fallback.
+// BEL-terminated, as most tools ask: xterm answers in the terminator it was
+// asked with, and every terminal that answers takes BEL.
+inline constexpr std::string_view kColorQuery = "\x1b]10;?\a\x1b]11;?\a";
+// The sixteen palette slots (OSC 4): many bytes, so asked only when the theme
+// derives from a slot - in the startup write when it already does, or later,
+// once, with a DA1 of its own to close it.
+inline constexpr std::string_view kPaletteQuery =
+	"\x1b]4;0;?\a\x1b]4;1;?\a\x1b]4;2;?\a\x1b]4;3;?\a\x1b]4;4;?\a\x1b]4;5;?\a\x1b]4;6;?\a\x1b]4;7;?\a"
+	"\x1b]4;8;?\a\x1b]4;9;?\a\x1b]4;10;?\a\x1b]4;11;?\a\x1b]4;12;?\a\x1b]4;13;?\a\x1b]4;14;?\a"
+	"\x1b]4;15;?\a";
+inline constexpr std::string_view kPrimaryAttributesQuery = "\x1b[c";
 
 } // namespace lesh::ui

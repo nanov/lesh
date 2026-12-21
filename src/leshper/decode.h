@@ -1,6 +1,7 @@
 #pragma once
 
 #include "leshper/event.h"
+#include "leshper/theme_spec.h"
 #include "leshtl/small_string.h"
 #include "leshtl/function_ref.h"
 
@@ -44,6 +45,11 @@ inline constexpr unsigned primary_attributes = 1u << 1;
 // plain `CSI row ; column R` some terminals send instead, accepted only while
 // a query is outstanding. `input_decoder::take_position` has the row.
 inline constexpr unsigned cursor_position = 1u << 2;
+// `OSC 10 ; rgb:... ST`, `OSC 11 ; ...` and `OSC 4 ; n ; ...` (#381 follow-up):
+// the terminal's foreground, background and palette, asked for once beside
+// the keyboard query and read only while that query is outstanding.
+// `input_decoder::colors` has what arrived.
+inline constexpr unsigned colors = 1u << 3;
 } // namespace terminal_report
 
 // Shared with #259's key codes (`key_codes.cpp`), which fold a Ctrl chord the
@@ -225,6 +231,12 @@ public:
 	[[nodiscard]] bool awaiting_position() const noexcept { return _awaiting_position; }
 	[[nodiscard]] unsigned take_position() noexcept { return std::exchange(_position_row, 0u); }
 
+	// THE TERMINAL'S COLOURS (#381 follow-up). `expect_colors` when the OSC
+	// queries go out; an `ESC ]` is then a reply rather than Alt-], until the
+	// DA1 answer that follows them. `colors` is everything answered so far.
+	void expect_colors() noexcept { _awaiting_colors = true; }
+	[[nodiscard]] const terminal_colors& colors() const noexcept { return _colors; }
+
 	// Drops everything held. For the loop's use when the terminal is handed to a
 	// child and taken back (#98), where the bytes in flight belonged to the child.
 	void reset() noexcept;
@@ -240,6 +252,7 @@ private:
 	size_t consume_csi(std::string_view rest, event_sink out);
 	size_t consume_ss3(std::string_view rest, event_sink out);
 	size_t consume_paste(std::string_view rest, event_sink out);
+	size_t consume_osc(std::string_view rest);
 	void note_report(std::string_view rest, unsigned char final_byte, unsigned row) noexcept;
 
 	std::chrono::milliseconds _escape_timeout;
@@ -259,6 +272,8 @@ private:
 	unsigned _reports = 0;
 	bool _awaiting_position = false;
 	unsigned _position_row = 0;   // 1-based; 0 is none
+	bool _awaiting_colors = false;
+	terminal_colors _colors{};
 };
 
 // Replaces malformed UTF-8 with U+FFFD, taking ownership (N-4).

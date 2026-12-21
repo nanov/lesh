@@ -1243,6 +1243,49 @@ TEST(LeshperDecodeKitty, TheQueryAnswersAreNotedAndNeverTyped) {
 	EXPECT_EQ(split.decoder.take_reports(), terminal_report::keyboard_flags);
 }
 
+// #381 follow-up: the terminal's colours, OSC 10, 11 and 4, answered before the
+// DA1 that closes the keyboard query. Read only while that query is out.
+TEST(LeshperDecodeColors, TheAnswersAreNotedAndNeverTyped) {
+	driver d;
+	d.decoder.expect_colors();
+	d.feed("\x1B]10;rgb:cdcd/d6d6/f4f4\x1B\\" "a" "\x1B]11;rgb:1e/1e/2e\x07"
+	       "\x1B]4;1;rgb:f3f3/8b8b/a8a8\x07" "\x1B]4;12;rgb:8/8/8\x07");
+	EXPECT_EQ(d.seen(), (lines{"U+0061"}));
+	EXPECT_EQ(d.decoder.take_reports(), terminal_report::colors);
+	const terminal_colors& c = d.decoder.colors();
+	ASSERT_TRUE(c.fg_known && c.bg_known);
+	EXPECT_EQ(c.fg, (rgb{0xcd, 0xd6, 0xf4})) << "four digits are the top byte";
+	EXPECT_EQ(c.bg, (rgb{0x1e, 0x1e, 0x2e})) << "two digits are the byte";
+	EXPECT_EQ(c.ansi_known, (1u << 1) | (1u << 12));
+	EXPECT_EQ(c.ansi[1], (rgb{0xf3, 0x8b, 0xa8}));
+	EXPECT_EQ(c.ansi[12], (rgb{0x88, 0x88, 0x88})) << "one digit scales to the byte";
+
+	// Split across reads, the answer waits and is read whole.
+	driver split;
+	split.decoder.expect_colors();
+	split.feed("\x1B]11;rgb:00");
+	split.feed("00/0000/ff");
+	split.feed("ff\x07");
+	EXPECT_TRUE(split.events.empty());
+	EXPECT_EQ(split.decoder.colors().bg, (rgb{0, 0, 0xff}));
+
+	// After DA1, `ESC ]` is Alt-] again: nothing was asked.
+	driver after;
+	after.decoder.expect_colors();
+	after.feed("\x1B[?62;22c");
+	after.feed("\x1B]");
+	EXPECT_EQ(after.seen(), (lines{"M-U+005D"}));
+	EXPECT_FALSE(after.decoder.colors().bg_known);
+
+	// A garbled answer is consumed and changes nothing.
+	driver bad;
+	bad.decoder.expect_colors();
+	bad.feed("\x1B]11;rgb:zz/00/00\x07" "b");
+	EXPECT_EQ(bad.seen(), (lines{"U+0062"}));
+	EXPECT_FALSE(bad.decoder.colors().bg_known);
+	EXPECT_EQ(bad.decoder.take_reports(), 0u);
+}
+
 // #381, ADR-0023 B15: the answer to DECXCPR (`CSI ? 6 n`), the frame's row.
 TEST(LeshperDecodePosition, TheDecPrivateAnswerIsNotedWheneverItComes) {
 	driver d;

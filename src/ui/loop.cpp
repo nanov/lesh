@@ -676,7 +676,10 @@ event_loop::~event_loop() {
 	drain_emitters();
 }
 
-void event_loop::attach_registry(leshper::registry& reg) noexcept { _registry = &reg; }
+void event_loop::attach_registry(leshper::registry& reg) noexcept {
+	_registry = &reg;
+	note_terminal_colors();
+}
 
 void event_loop::attach_shell(shell_side& shell, const leshper::host* host,
                              shell_executing_flag* executing,
@@ -685,6 +688,8 @@ void event_loop::attach_shell(shell_side& shell, const leshper::host* host,
 	_shell_host = host;
 	_executing = executing != nullptr ? executing : &_own_executing;
 	_shell_knowledge = knowledge;
+	_theme_seen_valid = false;
+	_chrome_seen_valid = false;
 }
 
 void event_loop::attach_signals(signal_hub& hub) noexcept {
@@ -799,8 +804,21 @@ void event_loop::enter_read() {
 		// the moment it hears yes. A terminal that never answers costs this one
 		// write and nothing else. The bound is only for a command accepted before
 		// the answer is in - see `settle_keyboard_query`.
+		//
+		// THE TERMINAL'S COLOURS (#381 follow-up) ride the same write: OSC 10
+		// and 11 always, the palette's OSC 4 only when the theme derives from
+		// a slot - decided here, from the theme as the startup files left it,
+		// and asked once a session at most. Never waited for either.
+		if (_registry != nullptr) {
+			refresh_theme();
+			if (_theme.wants_palette())
+				(void)_terminal.request_palette_query();
+		}
+		const unsigned queried = _terminal.query_writes();
 		const bool asking = _terminal.request_keyboard_query();
 		_terminal.enter_raw();
+		if (_terminal.query_writes() != queried)
+			_decoder.expect_colors();
 		if (asking)
 			_keyboard_query_deadline = clock::now() + kKeyboardQueryBound;
 	}
@@ -1370,6 +1388,17 @@ void event_loop::note_position(unsigned row) noexcept {
 		std::max(0, std::min<int>(top, _state.rows - _rows_since_ask)));
 }
 
+void event_loop::note_terminal_colors() noexcept {
+	leshper::terminal_colors colors = _decoder.colors();
+	colors.truecolor = _options.capabilities.colors == leshper::color_depth::truecolor;
+	const std::uint64_t before = _theme.generation();
+	_theme.set_terminal(colors);
+	if (_registry != nullptr)
+		_registry->terminal_colors = colors;
+	if (_theme.generation() != before)
+		repaint_all();
+}
+
 void event_loop::note_terminal_reports(unsigned reports) noexcept {
 	const bool was_unknown = _terminal.keyboard() == terminal::keyboard_protocol::unknown;
 	if ((reports & leshper::terminal_report::keyboard_flags) != 0)
@@ -1378,6 +1407,10 @@ void event_loop::note_terminal_reports(unsigned reports) noexcept {
 		_terminal.primary_attributes_reported();
 	if ((reports & leshper::terminal_report::cursor_position) != 0)
 		note_position(_decoder.take_position());
+	// THE TERMINAL'S COLOURS: derived theme colours are made from them, once,
+	// here - and the frame drawn again when that changed a pen.
+	if ((reports & leshper::terminal_report::colors) != 0)
+		note_terminal_colors();
 	// THE ANSWER IS IN (#281): a Ctrl+Shift+letter binding init.lua made before
 	// it held its warning, and it is printed now if the answer is legacy - with
 	// the prompt up, so the frame is drawn again below it.
@@ -2179,13 +2212,17 @@ void event_loop::render() {
 	// on every repaint after the first - which is what keeps the repaint pin in
 	// allocation_tests.cpp at zero with highlighting in it.
 	if (_registry != nullptr) {
-		_theme.sync(_registry->styles, _registry->literal_pens);
 		// And the user's own opinion over it (#216), read live from the shell.
 		// AFTER the sync and not instead of it: `sync` decides what an id looks
 		// like by default and this decides whether the user disagreed, which is an
 		// order and not a preference - a name interned this very frame must have
 		// its default row in place before anything can restore it.
-		apply_theme_overrides(_registry->styles);
+		//
+		// AGAIN WHEN A SPEC NAMED A ROLE NOBODY HAD INTERNED (#381 follow-up):
+		// `lighten(ui.float.bg,0.1)` must read the user's `LESH_COLOR_UI_FLOAT`,
+		// so the pass interns `ui.float` and the next one binds it. Bounded by
+		// the chain's length, and only on a pass that read a changed value.
+		refresh_theme();
 		in.theme = &_theme;
 	}
 
@@ -2198,13 +2235,46 @@ void event_loop::render() {
 	// `history` or `directories`.
 	const bool popup = in.pager != nullptr && in.pager->showing()
 	                   && in.pager->menu == leshper::complete_menu::popup;
+	if (popup || !_state.panels.open.empty() || _state.picker.active) {
+		apply_chrome_settings();
+		in.chrome = &_component_chrome[0];
+		for (std::size_t c = 0; c < leshper::ui_component_count; ++c)
+			in.component_chrome[c] = &_component_chrome[c];
+	}
 	if ((!_state.panels.open.empty() || popup || _state.picker.active) && _registry != nullptr) {
 		if (!_state.panels.open.empty() || _state.picker.active)
 			leshper::attach_panels(in, _state, _registry->panels);
-		if (_registry->panels.roles_interned) {
-			leshper::resolve_panel_pens(_theme, _registry->panels.role_ids, _panel_pens);
-			in.panel_pen = &_panel_pens;
+		// EACH COMPONENT'S PENS, RESOLVED WHEN THE THEME CHANGED and read by
+		// pointer otherwise (#381 follow-up): a paint does no lookup at all.
+		for (std::size_t c = 0; c < leshper::ui_component_count; ++c) {
+			if (!_registry->panels.roles_interned[c])
+				continue;
+			if (_component_pens_generation[c] != _theme.generation()) {
+				leshper::resolve_panel_pens(_theme, _registry->panels.role_ids[c], _component_pens[c]);
+				_component_pens_generation[c] = _theme.generation();
+			}
+			in.component_pen[c] = &_component_pens[c];
 		}
+		in.panel_pen = in.component_pen[0];
+	}
+	// THE MENU BELOW THE LINE (`menu.*`): its three pens, interned the first
+	// time it shows and resolved when the theme changes, copied per paint.
+	if (in.pager != nullptr && in.pager->showing() && !popup && _registry != nullptr) {
+		if (_menu_ids[0] == 0) {
+			(void)lesh_style_intern(_registry, "menu", &_menu_ids[0]);
+			(void)lesh_style_intern(_registry, "menu.selection", &_menu_ids[1]);
+			(void)lesh_style_intern(_registry, "menu.header", &_menu_ids[2]);
+			_theme.sync(_registry->styles, _registry->literal_pens);
+			apply_theme_overrides(_registry->styles);
+		}
+		if (_menu_pens_generation != _theme.generation()) {
+			const leshper::pager_pens plain{};
+			_menu_pens.entry = _theme.over(_menu_ids[0], plain.entry);
+			_menu_pens.selected = _theme.over(_menu_ids[1], plain.selected);
+			_menu_pens.header = _theme.over(_menu_ids[2], plain.header);
+			_menu_pens_generation = _theme.generation();
+		}
+		in.pager_pen = _menu_pens;
 	}
 	in.reserve_rows = _line_reserve;
 	in.frame_top = _frame_top;
@@ -2415,6 +2485,16 @@ void event_loop::render() {
 // erased by the next frame, and a shell that printed a warning per repaint over
 // a typo in `~/.leshrc` would be unusable. The pen stays at its default and the
 // raw bytes are remembered so the cost is one parse, not one per frame.
+void event_loop::refresh_theme() {
+	for (;;) {
+		const std::size_t interned = _registry->styles.size();
+		_theme.sync(_registry->styles, _registry->literal_pens);
+		apply_theme_overrides(_registry->styles);
+		if (_registry->styles.size() == interned)
+			break;
+	}
+}
+
 void event_loop::apply_theme_overrides(
 	const tl::vector<tl::small_string>& names) {
 	// The rows for whatever has been interned since last time, appended in id
@@ -2444,6 +2524,19 @@ void event_loop::apply_theme_overrides(
 
 	if (_shell_knowledge == nullptr)
 		return;
+
+	// NOTHING MOVED, NOTHING TO READ (#381 follow-up): the shell counts its
+	// writes to the UI's variables, and with no write and no new id since the
+	// last pass the answers are the ones already bound. One compare a repaint,
+	// where the pass is a variable lookup per interned id.
+	std::uint64_t generation = 0;
+	const bool counted = _shell_knowledge->ui_settings_generation(generation);
+	if (counted && _theme_seen_valid && generation == _theme_seen
+	    && _theme_scanned == _theme_overrides.size())
+		return;
+	_theme_seen = generation;
+	_theme_seen_valid = counted;
+	_theme_scanned = _theme_overrides.size();
 
 	// ONE RESOLUTION for the whole pass, however many rows it binds.
 	_theme.begin_batch();
@@ -2493,9 +2586,59 @@ void event_loop::apply_theme_overrides(
 		// unset variable, which puts the default back.
 		// A THEME SPEC (#381 follow-up): the style grammar plus derived
 		// colours, evaluated here, once, and stored.
-		if (!_theme.bind_spec(static_cast<std::uint32_t>(id), value))
+		if (!_theme.bind_spec(static_cast<std::uint32_t>(id), value)) {
 			restore_default();
+			continue;
+		}
+		if (_registry != nullptr && value.find('(') != std::string_view::npos) {
+			const leshper::theme_spec_parse parsed = leshper::parse_theme_spec(value);
+			for (const std::string_view expr : {parsed.fg_expr, parsed.bg_expr})
+				leshper::for_each_color_reference(expr, [&](std::string_view role) {
+					const tl::small_string name{role};
+					std::uint32_t ignored = 0;
+					(void)lesh_style_intern(_registry, name.c_str(), &ignored);
+				});
+		}
 	}
+}
+
+// THE CHROME SETTINGS (#381 follow-up): `LESH_UI_CHROME` and each component's
+// `LESH_<SCOPE>_CHROME`, read under the same count as the theme and parsed only
+// when a value changed. Each component's chrome - the global one, the
+// component's default, the user's - is made here and read by pointer at paint.
+// A value that does not parse is that scope's default, silently, as a refused
+// `LESH_COLOR_*` is; the session reports it at the command boundary.
+void event_loop::apply_chrome_settings() {
+	bool changed = !_chrome_made;
+	if (_shell_knowledge != nullptr) {
+		std::uint64_t generation = 0;
+		const bool counted = _shell_knowledge->ui_settings_generation(generation);
+		if (!(counted && _chrome_seen_valid && generation == _chrome_seen)) {
+			_chrome_seen = generation;
+			_chrome_seen_valid = counted;
+			for (std::size_t c = 0; c < leshper::ui_component_count; ++c) {
+				chrome_row& row = _chrome_rows[c];
+				std::string_view value;
+				const bool present = _shell_knowledge->variable(leshper::chrome_variables[c], value);
+				if (present == row.present && (!present || value == std::string_view{row.last}))
+					continue;
+				row.present = present;
+				row.last.assign(present ? value : std::string_view{});
+				++_chrome_parses;
+				if (!present || !row.setting.assign(value))
+					row.setting.clear();
+				changed = true;
+			}
+		}
+	}
+	if (!changed)
+		return;
+	_chrome_made = true;
+	_component_chrome[0] = leshper::resolve_chrome(leshper::default_panel_chrome, _chrome_rows[0].setting.over());
+	for (std::size_t c = 1; c < leshper::ui_component_count; ++c)
+		_component_chrome[c] = leshper::component_chrome(
+			leshper::default_panel_chrome, static_cast<leshper::ui_component>(c), _chrome_rows[0].setting.over(),
+			_chrome_rows[c].setting.over());
 }
 
 event_loop::replaced_frame event_loop::frame_top_above_cursor() {

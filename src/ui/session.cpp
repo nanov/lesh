@@ -2,6 +2,8 @@
 #include "leshtl/clock.h"
 
 #include "leshper/abi.h"
+#include "leshper/chrome_setting.h"
+#include "leshper/theme_spec.h"
 #include "leshper/keymap.h"
 #include "leshper/registry.h"
 #include "lua/callbacks.h"
@@ -858,6 +860,32 @@ loop_options options_for(const provider_bundle& providers, bool manage_terminal)
 	return options;
 }
 
+namespace {
+
+// Why a `LESH_COLOR_*` or chrome value is refused, or null: the theme spec
+// grammar for a colour, the chrome grammar for the four chrome variables.
+// Worded into thread-local storage the refusal copies at once.
+const char* ui_setting_refusal(std::string_view name, std::string_view value) {
+	thread_local char why[96];
+	for (const std::string_view chrome : leshper::chrome_variables) {
+		if (name != chrome)
+			continue;
+		leshper::chrome_parse_error error;
+		if (leshper::check_chrome_setting(value, &error))
+			return nullptr;
+		std::snprintf(why, sizeof why, "at byte %zu: %.*s", error.at + 1, static_cast<int>(error.why.size()),
+		              error.why.data());
+		return why;
+	}
+	const leshper::theme_spec_parse parsed = leshper::parse_theme_spec(value);
+	if (parsed.ok)
+		return nullptr;
+	std::snprintf(why, sizeof why, "not a style (at byte %zu)", parsed.error_at + 1);
+	return why;
+}
+
+} // namespace
+
 session::session(runtime::shell_state& state, tl::buffer_pool& pool,
                  const provider_bundle& providers, int in, int out,
                  prompt_extension_installer install_extensions)
@@ -875,6 +903,10 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 	  _autosuggester(providers.history),
 	  _loop(loop_fds{in, out}, options_for(providers, true)),
 	  _cooperation(_loop) {
+	// THE UI SETTINGS' ONE VALIDATOR (#381 follow-up): `LESH_COLOR_*` and the
+	// chrome variables refused at assignment, in the grammar the loop reads.
+	_state.set_ui_setting_check(&ui_setting_refusal);
+
 	// UP/DOWN'S HISTORY (#253): the same read side the autosuggester walks, so
 	// the two agree on the order.
 	_host.set_history(providers.history);
@@ -1043,6 +1075,7 @@ session::session(runtime::shell_state& state, tl::buffer_pool& pool,
 }
 
 session::~session() {
+	_state.set_ui_setting_check(nullptr);
 	// Before the console dies, and before the context it points into does. A
 	// `bind` from a shell whose editor has gone is "no line editor", which is the
 	// truth (ADR-0007: the owner takes the view away as it takes the object).

@@ -83,6 +83,11 @@ using color_lookup = tl::function_ref<bool(std::string_view role, bool backgroun
 [[nodiscard]] bool eval_color_expr(std::string_view expr, const terminal_colors& term,
                                    color_lookup lookup, rgb& out);
 
+// Whether evaluating `expr` reads one of the sixteen palette slots, whose RGB
+// only the terminal knows (OSC 4): a slot named in it, or a role it reads
+// whose colour is one. `fg` and `bg` are not slots.
+[[nodiscard]] bool reads_palette(std::string_view expr, color_lookup lookup);
+
 // `value` as the terminal will be sent it: truecolor, or the nearest of the
 // 256-colour palette when the terminal draws no truecolor.
 [[nodiscard]] color stored_color(rgb value, const terminal_colors& term) noexcept;

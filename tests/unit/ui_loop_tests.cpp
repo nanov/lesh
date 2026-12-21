@@ -1,4 +1,5 @@
 #include "ui/history_search.h"
+#include "leshper/blit.h"
 #include "ui/reactors.h"
 #include "leshper/keymap.h"
 #include "ui/loop.h"
@@ -1532,6 +1533,7 @@ public:
 	[[nodiscard]] std::size_t parses() const noexcept {
 		return _loop->theme_specs_parsed();
 	}
+	[[nodiscard]] event_loop& loop() noexcept { return *_loop; }
 
 	lesh::testing::fake_knowledge knowledge;
 
@@ -4112,4 +4114,68 @@ TEST(UiLoopIdle, WorkOwedInsideACommandWaitsForTheNextFrame) {
 	EXPECT_EQ(job.ran, 1);
 	EXPECT_FALSE(loop.idle_work_owed());
 	loop.leave_read();
+}
+
+// ---------------------------------------------------------------------------
+// STORED ONCE (#381 follow-up, the hard rule): links, derivation and
+// quantization are resolved when an input changes, into the pens a paint
+// indexes. Keys and repaints resolve nothing; one assignment resolves once.
+// ---------------------------------------------------------------------------
+
+TEST(UiLoopTheme, ADerivedThemeResolvesOnceAndRepaintsResolveNothing) {
+	themed_line line{"keyword", /*truecolor=*/true};
+	line.knowledge.generation_known = true;
+	// A heavily derived theme: chains through links and other roles.
+	line.knowledge.set_variable("LESH_COLOR_UI_FLOAT", "+#1e1e2e");
+	line.knowledge.set_variable("LESH_COLOR_UI_MENU_SELECTION", "+lighten(ui.float.bg,0.12)");
+	line.knowledge.set_variable("LESH_COLOR_UI_HINT", "mix(ui.menu.selection.bg,#ffffff,0.5)");
+	line.knowledge.set_variable("LESH_COLOR_KEYWORD", "lighten(ui.menu.selection.bg,0)");
+	const std::string first = line.repaint();
+	EXPECT_NE(first.find("38;2;60;60;78"), std::string::npos) << "the derived pen: " << first;
+
+	const std::uint64_t resolved = line.loop().theme_resolutions();
+	const int reads = line.knowledge.variable_reads;
+	for (int i = 0; i < 50; ++i)
+		(void)line.repaint();
+	EXPECT_EQ(line.loop().theme_resolutions(), resolved) << "a repaint resolved the theme";
+	EXPECT_EQ(line.knowledge.variable_reads, reads) << "a repaint read a variable";
+
+	line.knowledge.set_variable("LESH_COLOR_UI_FLOAT", "+#000000");
+	(void)line.repaint();
+	EXPECT_EQ(line.loop().theme_resolutions(), resolved + 1) << "one assignment, one resolution";
+	for (int i = 0; i < 10; ++i)
+		(void)line.repaint();
+	EXPECT_EQ(line.loop().theme_resolutions(), resolved + 1);
+}
+
+TEST(UiLoopTheme, AComponentRoleWearsItsLinkUntilItIsSetAndAgainWhenUnset) {
+	// `popup.hint` links to `panel.hint`, which links to `ui.hint`.
+	themed_line line{"popup.hint"};
+	line.knowledge.set_variable("LESH_COLOR_UI_HINT", "blue");
+	EXPECT_NE(line.repaint().find(slot(4)), std::string::npos) << "the generic role did not reach the component";
+	line.knowledge.set_variable("LESH_COLOR_PANEL_HINT", "green");
+	EXPECT_NE(line.repaint().find(slot(2)), std::string::npos) << "the middle link did not win";
+	line.knowledge.set_variable("LESH_COLOR_POPUP_HINT", "red");
+	const std::string own = line.repaint();
+	EXPECT_NE(own.find(slot(1)), std::string::npos) << "the explicit pen did not win: " << own;
+	line.knowledge.unset_variable("LESH_COLOR_POPUP_HINT");
+	line.knowledge.unset_variable("LESH_COLOR_PANEL_HINT");
+	EXPECT_NE(line.repaint().find(slot(4)), std::string::npos) << "unsetting did not restore the link";
+}
+
+TEST(UiLoopTheme, WithoutTruecolorADerivedColourIsQuantizedOnce) {
+	themed_line line{"keyword"};
+	line.knowledge.set_variable("LESH_COLOR_KEYWORD", "lighten(#1e1e2e,0.12)");
+	const std::string painted = line.repaint();
+	const unsigned index = quantize_to_256(60, 60, 78);
+	EXPECT_NE(painted.find(slot(index)), std::string::npos) << "expected slot " << index << ": " << painted;
+	EXPECT_EQ(painted.find("38;2;"), std::string::npos) << painted;
+}
+
+TEST(UiLoopTheme, ADerivationFromAnUnknownTerminalColourKeepsItsFallback) {
+	// `bg` is the terminal's, unknown until OSC 11 is answered: the item
+	// before it stands.
+	themed_line line{"keyword"};
+	line.knowledge.set_variable("LESH_COLOR_KEYWORD", "6.lighten(bg,0.12)");
+	EXPECT_NE(line.repaint().find(slot(6)), std::string::npos);
 }
