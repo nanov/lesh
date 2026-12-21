@@ -175,7 +175,8 @@ static_assert(std::all_of(kTable.begin(), kTable.end(), [](const zsh_option& o) 
 //   errorabort           a refused readonly write is zsh's error abort: status
 //                        1, contained by the nearest `eval`, `.` or subshell;
 //                        an external command's prefix fails that command only
-//   lastpipe             a pipeline's last stage runs in the shell (inert: #331)
+//   lastpipe             a pipeline's last stage runs in the shell (#399); not
+//                        while the shell hands its jobs a terminal
 //   newerthanmissing     `-nt`/`-ot`: an existing file is newer than a missing
 //                        one, in `[[` and in `test` alike (D7)
 //   rematcherrorstatus   a `=~` regex that does not compile is status 2, not 1

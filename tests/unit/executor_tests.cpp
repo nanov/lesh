@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <deque>
@@ -450,6 +451,9 @@ TEST_F(ExecutorTest, ExecInAPipelineStageReplacesOnlyThatStage) {
 	// The stage's own process is replaced and the SHELL survives, so `exit 42`
 	// still runs. Without the dispatch in run_pipeline this printed nothing at
 	// all: try_run_builtin has no `exec` entry and reported success.
+	// POSIX's answer: under lastpipe (#399) the last stage is the shell, and
+	// `exec` there replaces it, as in zsh.
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(run("/usr/bin/true | exec /usr/bin/false"), 1);
 	EXPECT_EQ(run("/usr/bin/true | exec /usr/bin/false; exit 42"), 42);
 }
@@ -2149,7 +2153,9 @@ TEST_F(ExecutorTest, APipelineStageRunsItsOwnExitTrap) {
 	EXPECT_EQ(capture("{ trap 'echo S' EXIT; echo body; } | cat"), "body\nS\n");
 	// And on the way out of an `exit`, which is where a stage's cleanup matters.
 	EXPECT_EQ(capture("{ trap 'echo S' EXIT; exit 3; } | cat"), "S\n");
-	// The LAST stage too, which is the one that is not a writer to a pipe.
+	// The LAST stage too, which is the one that is not a writer to a pipe - a
+	// stage under sh; under lastpipe (#399) it is the shell, and so is its trap.
+	state.install_emulation({emulation::sh, true});
 	EXPECT_EQ(capture("echo a | { trap 'echo S' EXIT; cat; }"), "a\nS\n");
 }
 
@@ -2172,6 +2178,93 @@ TEST_F(ExecutorTest, APipelineStageInheritsTheShellsSpecialParameters) {
 	EXPECT_EQ(capture("p=$$; { [ \"$$\" = \"$p\" ] && echo same; } | cat"), "same\n");
 	EXPECT_EQ(capture("sleep 0 & b=$!; { [ \"$!\" = \"$b\" ] && echo inherited; } | cat; wait"),
 	          "inherited\n");
+}
+
+// --- the last stage in the shell (#399) ------------------------------------------
+//
+// zsh runs a pipeline's last stage in the shell, and so does the lesh preset,
+// through lesh's own `lastpipe` option. sh and bash keep the subshell. These
+// run with no terminal, which is where the option takes effect.
+
+TEST_F(ExecutorTest, TheLastStageRunsInTheShellUnderTheLeshPreset) {
+	EXPECT_EQ(capture("echo x | read v; echo $v"), "x\n");
+	EXPECT_EQ(capture("n=0; printf 'a\\nb\\nc\\n' | while read l; do n=$((n+1)); done; echo $n"),
+	          "3\n");
+	EXPECT_EQ(capture("f() { g=1; }; echo a | f; echo ${g-unset}"), "1\n");
+	EXPECT_EQ(capture("echo a | { h=2; }; echo ${h-unset}"), "2\n");
+	EXPECT_EQ(capture("echo a | ( k=3 ); echo ${k-unset}"), "unset\n");
+	EXPECT_EQ(capture("x=1; echo a | x=2 true; echo $x"), "1\n");
+}
+
+TEST_F(ExecutorTest, TheLastStageIsASubshellUnderShAndBash) {
+	for (const emulation e : {emulation::sh, emulation::bash}) {
+		state.install_emulation({e, true});
+		EXPECT_EQ(capture("v=old; echo x | read v; echo $v"), "old\n");
+		EXPECT_EQ(capture("echo a | { h=2; }; echo ${h-unset}"), "unset\n");
+	}
+	state.install_emulation({emulation::lesh, true});
+	EXPECT_EQ(capture("unsetopt lastpipe; v=old; echo x | read v; echo $v"), "old\n");
+}
+
+TEST_F(ExecutorTest, AnExternalLastStageExpandsItsEffectsInTheShell) {
+	// zsh's prefork: what a word leaves behind is the shell's; a glob that
+	// matches nothing and a redirection's operand are the child's.
+	EXPECT_EQ(capture("echo a | cat ${x:=1} 2>/dev/null; echo ${x-unset}"), "1\n");
+	EXPECT_EQ(capture("echo a | cat >${z:=/dev/null}; echo ${z-unset}"), "unset\n");
+	EXPECT_EQ(capture("echo a | cat; echo $?"), "a\n0\n");
+}
+
+TEST_F(ExecutorTest, TheLastStagesStatusAndPipefail) {
+	EXPECT_EQ(run("true | false"), 1);
+	EXPECT_EQ(run("false | true"), 0);
+	EXPECT_EQ(run("echo a | read v"), 0);
+	EXPECT_EQ(run(": | read v"), 1);
+	// The shell lets go of the pipe when the stage is done, so `yes` dies of
+	// SIGPIPE rather than filling the pipe forever.
+	EXPECT_EQ(run("yes | read v"), 0);
+	EXPECT_EQ(run("set -o pipefail; yes | read v"), 128 + SIGPIPE);
+	EXPECT_EQ(run("set -o pipefail; (exit 3) | true"), 3);
+	EXPECT_EQ(run("set -o pipefail; true | false"), 1);
+	EXPECT_EQ(run("set +o pipefail; ! echo a | read v"), 1);
+}
+
+TEST_F(ExecutorTest, ExitInTheLastStageLeavesWithoutWaiting) {
+	// zsh's answer: `exit` there ends the shell at once; `break` and `return`
+	// wait for the other stages.
+	// In a subshell, so the `sleep` left running is not this test process's
+	// child: an unreaped one would be waited on by a later test.
+	const auto start = std::chrono::steady_clock::now();
+	EXPECT_EQ(capture("(sleep 2 | exit 3; echo not-reached); echo $?"), "3\n");
+	EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(1500));
+	EXPECT_EQ(capture("f() { echo a | return 4; echo inside; }; f; echo $?"), "4\n");
+	EXPECT_EQ(capture("for i in 1 2; do echo a | break; echo no; done; echo out"), "out\n");
+}
+
+TEST_F(ExecutorTest, TheLastStageGivesTheShellItsStdinBack) {
+	struct stat before{};
+	ASSERT_EQ(fstat(STDIN_FILENO, &before), 0);
+	const int probe_before = fcntl(STDIN_FILENO, F_DUPFD, 0);
+	ASSERT_GE(probe_before, 0);
+	close(probe_before);
+	EXPECT_EQ(capture("echo a | read v; echo a | while read l; do :; done; "
+	                  "echo a | { read w; }; echo $v$w"),
+	          "aa\n");
+	struct stat after{};
+	ASSERT_EQ(fstat(STDIN_FILENO, &after), 0);
+	EXPECT_EQ(before.st_dev, after.st_dev);
+	EXPECT_EQ(before.st_ino, after.st_ino);
+	// And holds no descriptor of its own afterwards: the lowest free one is
+	// where it was.
+	const int probe_after = fcntl(STDIN_FILENO, F_DUPFD, 0);
+	EXPECT_EQ(probe_after, probe_before);
+	close(probe_after);
+	// The stage's own data comes off the pipe, and the shell's input after it.
+	const std::string input = scratch.file("lastpipe_stdin.txt");
+	{
+		std::ofstream out{input};
+		out << "L1\n";
+	}
+	EXPECT_EQ(capture("{ echo a | read v; read w; echo \"[$v][$w]\"; } < " + input), "[a][L1]\n");
 }
 
 // --- #62's redirection fd, now reached through the one parser (#63) ---

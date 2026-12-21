@@ -395,6 +395,10 @@ private:
 	// `background` is `a | b &` (#307): the stages are forked from this shell as
 	// a background job and not waited for. See run_async.
 	int run_pipeline(const syntax::tree& t, syntax::node_index n, bool background = false);
+	// A pipeline's last stage under lastpipe (#399): whether the shell runs it
+	// itself, and running it there with the pipe on fd 0.
+	[[nodiscard]] bool last_stage_in_shell(const syntax::tree& t, syntax::node_index stage) const;
+	int run_last_stage_in_shell(const syntax::tree& t, syntax::node_index stage, int input_fd);
 	int run_and_or(const syntax::tree& t, syntax::node_index n);
 	int run_compound_list(const syntax::tree& t, syntax::node_index n);
 	int run_if(const syntax::tree& t, syntax::node_index n);
