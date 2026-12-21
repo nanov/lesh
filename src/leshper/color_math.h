@@ -45,15 +45,20 @@ namespace color_math_detail {
 	return static_cast<std::uint8_t>(std::lround(c * 255.0));
 }
 
+// The cube root of a non-negative value (every LMS response here is one).
+// `pow` rather than `cbrt`, because `pow` is already among the release
+// binary's imports and `cbrt` would be one more (tools/dynamic_surface.py).
+[[nodiscard]] inline double cube_root(double x) noexcept { return x > 0 ? std::pow(x, 1.0 / 3.0) : 0.0; }
+
 } // namespace color_math_detail
 
 // Björn Ottosson's matrices (2020), from linear sRGB.
 [[nodiscard]] inline oklab to_oklab(rgb c) noexcept {
 	using namespace color_math_detail;
 	const double r = to_linear(c.r), g = to_linear(c.g), b = to_linear(c.b);
-	const double l = std::cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
-	const double m = std::cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
-	const double s = std::cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+	const double l = cube_root(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+	const double m = cube_root(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+	const double s = cube_root(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
 	return {0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
 	        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
 	        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s};
