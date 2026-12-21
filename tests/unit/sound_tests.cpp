@@ -552,7 +552,7 @@ TEST_F(SoundLua, MalformedCallsRaiseAtTheCallersLine) {
 		                "\nend)\n"
 		                "assert(not ok)\n"
 		                "assert(err:find('t:2:', 1, true), err)\n"
-		                "assert(err:find('" + message + "', 1, true), err)"))
+		                "assert(err:find([[" + message + "]], 1, true), err)"))
 			<< call << ": " << error();
 	};
 	raises("s.note('H4')", "lesh.sound.note: bad note 'H4'");
