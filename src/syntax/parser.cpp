@@ -241,7 +241,7 @@ public:
 		  _max_depth(context == parse_context::reactor ? kMaxReactorParseDepth
 		                                               : kMaxParseDepth) {
 		_global_aliases = aliases != nullptr && aliases->has_global_aliases();
-		const uint8_t grammar = aliases != nullptr ? aliases->grammar_options() : 0;
+		const uint16_t grammar = aliases != nullptr ? aliases->grammar_options() : 0;
 		_close_braces = (grammar & alias_source::close_brace_ends_command) != 0;
 		_word_groups = (grammar & alias_source::groups_in_words) != 0;
 		_zsh_loops = (grammar & alias_source::zsh_loop_forms) != 0;
@@ -253,6 +253,9 @@ public:
 		_lexer.allow_word_groups(_word_groups);
 		_lexer.allow_amp_redirects(_amp_redirects);
 		_lexer.allow_zsh_operators(_zsh_grammar);
+		_process_subs = (grammar & alias_source::process_substitution) != 0;
+		_equals_subs = (grammar & alias_source::equals_substitution) != 0;
+		_lexer.allow_process_subs(_process_subs, _equals_subs);
 		fill();
 	}
 
@@ -2373,6 +2376,7 @@ private:
 		l.allow_word_groups(_word_groups);
 		l.allow_amp_redirects(_amp_redirects);
 		l.allow_zsh_operators(_zsh_grammar);
+		l.allow_process_subs(_process_subs, _equals_subs);
 		return l;
 	}
 
@@ -3120,11 +3124,14 @@ private:
 		if (quote_nesting > 8 || from >= to)
 			return;
 		lexer scan{_tree.source().substr(0, to), from};
+		// A `<(...)` interior is shell input too (#400).
+		scan.allow_process_subs((_tree.token_at(word_token).flags & flag_process_sub) != 0,
+		                        true);
 		for (;;) {
 			const token s = scan.next(mode);
 			if (s.kind == token_kind::end || s.length == 0)
 				break;
-			if (s.kind == token_kind::seg_command_sub) {
+			if (s.kind == token_kind::seg_command_sub || s.kind == token_kind::seg_process_sub) {
 				uint32_t begin = 0, end = 0;
 				if (command_sub_interior(_tree.source(), s, begin, end))
 					_tree.add_sub_parse({.word_token = word_token,
@@ -3260,6 +3267,8 @@ private:
 	// amp_redirects).
 	bool _zsh_grammar = false;
 	bool _amp_redirects = false;
+	bool _process_subs = false;  // `<(...)` and `>(...)` (#400)
+	bool _equals_subs = false;   // zsh's `=(...)`
 	// zsh's `{` and `}` inside words: _close_braces in its grammar. See
 	// split_opening_brace.
 	bool _brace_words = false;

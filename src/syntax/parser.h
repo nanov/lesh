@@ -44,7 +44,7 @@ public:
 	// The OPTIONS the grammar reads (#347), through the same port because this
 	// is the shell's only channel into a parse. Asked once per parse; a parse
 	// without a source (completion, the highlighter) reads neither.
-	enum grammar_option : uint8_t {
+	enum grammar_option : uint16_t {
 		// zsh's rule that a sole unquoted `}` closes the brace group around it
 		// wherever it stands, so `{ echo x }` needs no `;`: neither ignorebraces
 		// nor ignoreclosebraces set.
@@ -68,8 +68,12 @@ public:
 		// `&>file` and `&>>file` (and `>&file` naming no descriptor) send
 		// standard output and standard error both: zsh's and bash's.
 		amp_redirects = 1u << 6,
+		// Process substitution (#400): zsh's and bash's `<(cmd)` and `>(cmd)`,
+		// and zsh's `=(cmd)`. See lexer::allow_process_subs.
+		process_substitution = 1u << 7,
+		equals_substitution = 1u << 8,
 	};
-	[[nodiscard]] virtual uint8_t grammar_options() const noexcept { return 0; }
+	[[nodiscard]] virtual uint16_t grammar_options() const noexcept { return 0; }
 };
 
 // Which stack the parse runs on, and so how deep it may nest (#271 B-2).

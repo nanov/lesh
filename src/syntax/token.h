@@ -99,6 +99,10 @@ enum class token_kind : uint16_t {
 	seg_command_sub,    // $(...) or `...`
 	seg_arithmetic,     // $((...))
 	seg_tilde,          // a leading ~ eligible for tilde expansion
+	// `<(...)`, `>(...)` and zsh's `=(...)` (#400): a process substitution,
+	// delimited as `$(...)` is and spanning its opener and its `)`. Emitted only
+	// by a lexer told the word holds one (allow_process_subs).
+	seg_process_sub,
 };
 
 // Errors are data, not failures. Lexing always produces a token; a malformed one
@@ -200,6 +204,11 @@ enum token_flags : uint8_t {
 	flag_open_bracket = 1 << 5,
 	// A literal word holding a `#` or `^`, which extendedglob makes a pattern.
 	flag_extended = 1 << 6,
+	// The word holds an unquoted process substitution, `<(...)`, `>(...)` or
+	// `=(...)` (#400). The lexer that splits the word into segments is told
+	// so, and only then looks for one: `$(( a<(b) ))` and every word without
+	// one read as they always did.
+	flag_process_sub = 1 << 7,
 };
 
 // 16 bytes, trivially copyable, owns nothing. Offsets rather than pointers so a

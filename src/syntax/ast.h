@@ -583,7 +583,11 @@ public:
 
 	// --- construction ---------------------------------------------------------
 
-	uint32_t add_token(const token& t) noexcept { return _tokens.push(t); }
+	uint32_t add_token(const token& t) noexcept {
+		if ((t.flags & flag_process_sub) != 0) [[unlikely]]
+			_process_subs = true;
+		return _tokens.push(t);
+	}
 
 	// Marks an already-recorded word as a reserved word the parser ACCEPTED (#105).
 	//
@@ -900,6 +904,10 @@ public:
 	[[nodiscard]] bool too_deep() const noexcept { return _too_deep; }
 	void set_too_deep(bool v) noexcept { _too_deep = v; }
 
+	// A token of this tree holds a process substitution (#400), noted as it is
+	// added: the one bit a command of a tree without any pays for them.
+	[[nodiscard]] bool has_process_subs() const noexcept { return _process_subs; }
+
 	// The first node carrying a defect, or no_node. Nodes are added as they are
 	// completed, so among defective ones the first is the earliest in the source -
 	// which is the one worth naming in a diagnostic.
@@ -986,6 +994,7 @@ private:
 	uint64_t _serial;
 	bool _incomplete = false;
 	bool _too_deep = false;
+	bool _process_subs = false;
 };
 
 // A redirect node's OPERATOR token: its first, or the one after an IO_NUMBER.

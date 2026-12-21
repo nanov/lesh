@@ -1947,11 +1947,11 @@ namespace {
 // The grammar a preset asks for, as the parser's one channel gives it.
 class zsh_grammar_source final : public alias_source {
 public:
-	explicit zsh_grammar_source(uint8_t bits) : _bits(bits) {}
+	explicit zsh_grammar_source(uint16_t bits) : _bits(bits) {}
 	bool lookup_alias(std::string_view, std::string_view&) const override { return false; }
-	[[nodiscard]] uint8_t grammar_options() const noexcept override { return _bits; }
+	[[nodiscard]] uint16_t grammar_options() const noexcept override { return _bits; }
 private:
-	uint8_t _bits;
+	uint16_t _bits;
 };
 
 constexpr uint8_t kZshBits = alias_source::close_brace_ends_command |

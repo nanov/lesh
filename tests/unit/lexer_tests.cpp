@@ -844,3 +844,138 @@ TEST(Lexer, AKeywordScanInsideACommandSubstitutionIsLinear) {
 	// A keyword spelled inside a longer word is not a keyword.
 	EXPECT_EQ(lex_all("echo $(echo xcase a in a) z")[1].text, "$(echo xcase a in a)");
 }
+
+// --- process substitution (#400) ------------------------------------------
+
+namespace {
+
+struct LexedFlags {
+	token_kind kind;
+	std::string text;
+	uint8_t flags;
+};
+
+std::vector<LexedFlags> lex_with_subs(std::string_view src, bool equals = true) {
+	lexer lx{src};
+	lx.allow_process_subs(true, equals);
+	std::vector<LexedFlags> out;
+	for (;;) {
+		const token t = lx.next();
+		if (t.kind == token_kind::end)
+			break;
+		out.push_back({t.kind, std::string(lx.text(t)), t.flags});
+	}
+	return out;
+}
+
+std::vector<Lexed> segments_of(std::string_view word, bool subs) {
+	lexer lx{word};
+	lx.allow_process_subs(subs, true);
+	std::vector<Lexed> out;
+	for (;;) {
+		const token t = lx.next(lex_mode::word_interior);
+		if (t.kind == token_kind::end)
+			break;
+		out.push_back({t.kind, std::string(lx.text(t))});
+	}
+	return out;
+}
+
+} // namespace
+
+TEST(LexerProcessSubstitution, IsOneWordWhereTheLexerWasTold) {
+	const auto got = lex_with_subs("cat <(ls -l) >(wc -c) =(echo x)");
+	ASSERT_EQ(got.size(), 4u);
+	EXPECT_EQ(got[1].text, "<(ls -l)");
+	EXPECT_EQ(got[2].text, ">(wc -c)");
+	EXPECT_EQ(got[3].text, "=(echo x)");
+	for (size_t i = 1; i < got.size(); ++i) {
+		EXPECT_EQ(got[i].kind, token_kind::word);
+		EXPECT_NE(got[i].flags & flag_process_sub, 0) << got[i].text;
+		EXPECT_EQ(got[i].flags & flag_literal, 0) << got[i].text;
+	}
+	EXPECT_EQ(got[0].flags & flag_process_sub, 0);
+}
+
+TEST(LexerProcessSubstitution, OffItIsTheOperatorAndAParen) {
+	EXPECT_EQ(kinds_of("cat <(ls)"),
+	          (std::vector<token_kind>{token_kind::word, token_kind::less, token_kind::lparen,
+	                                   token_kind::word, token_kind::rparen}));
+	// `=(` is zsh's alone: bash's preset reads `<(` and not `=(`.
+	const auto got = lex_with_subs("echo =(ls)", /*equals=*/false);
+	ASSERT_GE(got.size(), 3u);
+	EXPECT_EQ(got[1].text, "=");
+	EXPECT_EQ(got[2].kind, token_kind::lparen);
+}
+
+TEST(LexerProcessSubstitution, InsideAWordAndAfterADigit) {
+	const auto got = lex_with_subs("echo pre<(a)post 2>(b) x=<(c)");
+	ASSERT_EQ(got.size(), 4u);
+	EXPECT_EQ(got[1].text, "pre<(a)post");
+	EXPECT_EQ(got[2].text, "2>(b)");
+	EXPECT_EQ(got[2].kind, token_kind::word);
+	EXPECT_EQ(got[3].text, "x=<(c)");
+	// `=(` only where the word begins: `x=(a b)` is an array.
+	const auto array = lex_with_subs("x=(a b)");
+	ASSERT_GE(array.size(), 2u);
+	EXPECT_EQ(array[0].text, "x=");
+	EXPECT_EQ(array[1].kind, token_kind::lparen);
+}
+
+TEST(LexerProcessSubstitution, DelimitedAsACommandList) {
+	const auto got = lex_with_subs("cat <(echo \")\"; case a in a) echo ')';; esac) x");
+	ASSERT_EQ(got.size(), 3u);
+	EXPECT_EQ(got[1].text, "<(echo \")\"; case a in a) echo ')';; esac)");
+	EXPECT_EQ(got[2].text, "x");
+	const auto nested = lex_with_subs("diff <(cat <(ls)) $(x <(y))");
+	ASSERT_EQ(nested.size(), 3u);
+	EXPECT_EQ(nested[1].text, "<(cat <(ls))");
+	EXPECT_EQ(nested[2].text, "$(x <(y))");
+}
+
+TEST(LexerProcessSubstitution, UnterminatedIsIncompleteAndDefective) {
+	lexer lx{"cat <(ls"};
+	lx.allow_process_subs(true);
+	(void)lx.next();
+	const token t = lx.next();
+	EXPECT_EQ(t.error, token_error::unterminated_command_sub);
+	EXPECT_TRUE(lx.incomplete());
+}
+
+TEST(LexerProcessSubstitution, ARedirectionToOneIsTheOperatorThenTheWord) {
+	const auto got = lex_with_subs("cat < <(ls) <<(echo hd)");
+	ASSERT_EQ(got.size(), 5u);
+	EXPECT_EQ(got[1].kind, token_kind::less);
+	EXPECT_EQ(got[2].text, "<(ls)");
+	// zsh's `<<(cmd)`: a `<` from a process substitution.
+	EXPECT_EQ(got[3].kind, token_kind::less);
+	EXPECT_EQ(got[4].text, "<(echo hd)");
+}
+
+TEST(LexerProcessSubstitution, IsASegmentOnlyInAWordThatHoldsOne) {
+	const auto got = segments_of("pre<(a b)mid=(c)'<(q)'", true);
+	ASSERT_EQ(got.size(), 4u);
+	EXPECT_EQ(got[0].kind, token_kind::seg_literal);
+	EXPECT_EQ(got[1].kind, token_kind::seg_process_sub);
+	EXPECT_EQ(got[1].text, "<(a b)");
+	EXPECT_EQ(got[2].text, "mid=(c)");  // `=(` only where the word begins
+	EXPECT_EQ(got[3].kind, token_kind::seg_single_quoted);
+	const auto file = segments_of("=(ls)", true);
+	ASSERT_EQ(file.size(), 1u);
+	EXPECT_EQ(file[0].kind, token_kind::seg_process_sub);
+	// Arithmetic's text and every other word: bytes.
+	const auto off = segments_of("a<(b)", false);
+	ASSERT_EQ(off.size(), 1u);
+	EXPECT_EQ(off[0].kind, token_kind::seg_literal);
+}
+
+TEST(LexerProcessSubstitution, TheInteriorIsPastTheTwoByteOpener) {
+	const std::string src = "cat <(ls -l)";
+	lexer lx{src, 4};
+	lx.allow_process_subs(true);
+	const token seg = lx.next(lex_mode::word_interior);
+	ASSERT_EQ(seg.kind, token_kind::seg_process_sub);
+	uint32_t begin = 0, end = 0;
+	ASSERT_TRUE(command_sub_interior(src, seg, begin, end));
+	EXPECT_EQ(src.substr(begin, end - begin), "ls -l");
+}
